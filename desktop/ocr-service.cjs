@@ -19,6 +19,7 @@ const fields = [
 const maxPngBytes = 12 * 1024 * 1024;
 const profileSize = { width: 1920, height: 1080 };
 // Absolute source pixels calibrated in the legacy 1920×1080 capture profile.
+const shinyDialogDefault = { x: 6, y: 895, w: 1914, h: 175 };
 const reverseDefaults = new Map([
   ['nature', { x: 112, y: 203, w: 230, h: 64 }],
   ['characteristic', { x: 103, y: 569, w: 432, h: 64 }],
@@ -40,6 +41,8 @@ function defaultRect(id, { width, height }) {
   const reverse = reverseDefaults.get(id);
   if (reverse) return clipRect(reverse, { width, height });
   if (id === 'shinyDialog') {
+    const calibrated = clipRect(shinyDialogDefault, { width, height });
+    if (calibrated) return calibrated;
     const y = Math.floor(height / 2);
     return { x: 0, y, w: width, h: height - y };
   }

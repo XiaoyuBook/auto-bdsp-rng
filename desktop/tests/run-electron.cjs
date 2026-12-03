@@ -9,9 +9,11 @@ const script = path.join(__dirname, 'electron-e2e.cjs');
 fs.mkdirSync(temporary, { recursive: true });
 
 const automation = ['--test-devices', '--test-automation'];
+const starter = ['--test-starter-delay'];
 const scenarios = process.argv.includes('--automation-only') ? [automation]
   : process.argv.includes('--devices-only') ? [['--test-devices']]
-    : [[], ['--missing-runtime'], ['--test-devices'], automation];
+    : process.argv.includes('--starter-only') ? [starter]
+      : [[], ['--missing-runtime'], ['--test-devices'], automation, starter];
 for (const switches of scenarios) {
   const missingRuntime = switches.includes('--missing-runtime');
   const profile = fs.mkdtempSync(path.join(temporary, 'profile-'));

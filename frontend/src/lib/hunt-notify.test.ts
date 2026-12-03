@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SampleBackend } from '../sample/backend';
-import { huntShinyThreshold, shinyThresholdText } from './hunt';
+import { huntDelay, huntShinyThreshold, shinyThresholdText, starterDelayChanges } from './hunt';
 import { qqResultText } from './qq';
 
 beforeEach(() => vi.stubGlobal('Image', class {}));
@@ -15,10 +15,55 @@ describe('定点任务配置', () => {
     config.starterAuto = true;
     const checkDelay = async () => (await backend.request('hunt.preflight', { config })).find((item) => item.id === 'delay');
     expect(await checkDelay()).toMatchObject({ status: 'ok', delay: { base: 66, nextEstimate: 66 } });
-    config.starterDelay = { ...config.delay, base: 70, nextEstimate: 70 };
-    expect(await checkDelay()).toMatchObject({ status: 'ok', delay: { base: 70, nextEstimate: 70 } });
+    config.starterDelaysBySpecies = { 387: { ...config.delay, base: 74, nextEstimate: 74 } };
+    const saved = await backend.request('hunt.saveConfig', { config, starterDelayUpdates: config.starterDelaysBySpecies });
+    expect(saved.starterDelaysBySpecies?.[387]?.base).toBe(74);
+    expect(await checkDelay()).toMatchObject({ status: 'ok', delay: { base: 74, nextEstimate: 74 } });
+    config.target.species = 390;
+    expect(huntDelay(config, true).base).toBe(66);
+    expect(await checkDelay()).toMatchObject({ status: 'ok', delay: { base: 66, nextEstimate: 66 } });
+    const monkey = await backend.request('hunt.saveConfig', { config, starterDelayUpdates: {} });
+    const reopened = await backend.request('hunt.getConfig', {});
+    expect(monkey).toEqual(reopened);
+    expect(huntDelay(reopened, true, undefined, 387).base).toBe(74);
+    expect(huntDelay(reopened, true, undefined, 390).base).toBe(66);
     config.starterAuto = false;
     expect(await checkDelay()).toMatchObject({ status: 'ok', delay: { base: 100 } });
+  });
+
+  it('只提交草稿实际改过的策略，普通模式保存保留后端初始化值', async () => {
+    const backend = new SampleBackend();
+    const old = await backend.request('hunt.getConfig', {});
+    const target = { ...old.target, species: 387 };
+    const initialized = await backend.request('hunt.saveConfig', { config: { ...old, target, starterAuto: true }, starterDelayUpdates: {} });
+    const turtle = initialized.starterDelaysBySpecies?.[387];
+    expect(turtle?.base).toBe(66);
+    const stale = { ...old, target, starterDelaysBySpecies: { 387: { ...old.delay, base: 74 } } };
+    const saved = await backend.request('hunt.saveConfig', { config: stale, starterDelayUpdates: {} });
+    expect(saved.starterDelaysBySpecies?.[387]).toEqual(turtle);
+    const draft = { ...saved.starterDelaysBySpecies, 390: { ...old.delay, base: 72 } };
+    expect(starterDelayChanges(draft, saved.starterDelaysBySpecies)).toEqual({ 390: draft[390] });
+    expect(starterDelayChanges({ 390: { ...draft[390], nextEstimate: 99 } }, draft)).toEqual({});
+  });
+
+  it('运行页局部保存只修改运行物种的 Delay，并返回更新后的配置', async () => {
+    const backend = new SampleBackend();
+    const config = await backend.request('hunt.getConfig', {});
+    const turtle = { ...config.delay, base: 66, nextEstimate: 66 };
+    const monkey = { ...turtle, base: 74, nextEstimate: 74 };
+    const saved = await backend.request('hunt.saveConfig', { config, starterDelayUpdates: { 387: turtle, 390: monkey } });
+    const updated = await backend.request('hunt.saveConfig', { delayUpdate: { species: 387, starter: true, delay: { ...turtle, base: 72 } } });
+    expect(updated).toEqual({ ...saved, starterDelaysBySpecies: { 387: { ...turtle, base: 72, nextEstimate: 72 }, 390: monkey } });
+    await expect(backend.request('hunt.saveConfig', { delayUpdate: { species: 387, starter: true, delay: { ...turtle, base: 78 } } })).rejects.toThrow('78');
+    expect(await backend.request('hunt.getConfig', {})).toEqual(updated);
+  });
+
+  it.each([[true, 6.5, 4, 6.5], [false, 0, 0, 5]] as const)('按旧配置的活动模式迁移阈值 %s', async (activeStarter, legacyThreshold, normal, starter) => {
+    const backend = new SampleBackend();
+    backend.hunt = { ...backend.hunt, starterAuto: activeStarter, shinyThresholdSec: legacyThreshold, starterShinyThresholdSec: undefined };
+    const config = await backend.request('hunt.getConfig', {});
+    expect(huntShinyThreshold(config, false)).toBe(normal);
+    expect(huntShinyThreshold(config, true)).toBe(starter);
   });
 
   it('普通任务可设为 0，另行保存御三家阈值及同步性格', async () => {

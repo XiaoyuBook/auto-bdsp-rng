@@ -255,7 +255,8 @@ test('defaults ordinary and starter thresholds independently and projects all sy
     assert.equal(nativeConfig.parameters.filters[0].natures.filter(Boolean).length, 1);
   }
   const starter = { ...config, starterAuto: true, target: { species: 387, groups: [{}] }, shinyThresholdSec: 2.7 };
-  assert.equal((await resolver.prepare(starter)).nativeConfig.parameters.shiny_threshold_seconds, 5);
+  assert.equal((await resolver.prepare({ ...starter, shinyThresholdSec: undefined })).nativeConfig.parameters.shiny_threshold_seconds, 5);
+  assert.equal((await resolver.prepare(starter)).nativeConfig.parameters.shiny_threshold_seconds, 2.7);
   starter.starterShinyThresholdSec = 6.5;
   assert.equal((await resolver.prepare(starter)).nativeConfig.parameters.shiny_threshold_seconds, 6.5);
   assert.equal((await resolver.prepare({ ...starter, starterAuto: false })).nativeConfig.parameters.shiny_threshold_seconds, 2.7);
