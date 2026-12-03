@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PreviewFrame, Rect } from '../contract/types';
-import { api, applyEyeCanvas, cancelEyeCanvas, getState, patchFraming, toast, useStore } from '../store';
+import { api, applyEyeCanvas, cancelEyeCanvas, getState, patchFraming, setUi, useStore } from '../store';
 import { VideoStage, type StageHandle } from './VideoStage';
 import { I, Spinner } from './icons';
 import { NumInput } from './common';
 import { coverage } from '../lib/geometry';
 import type { Pt } from '../lib/geometry';
 import { scoreView } from './MatchScore';
+import { errorText, frameError, frameIdentity } from '../lib/frames';
 
 const TITLE = { roi: '框选眼睛范围', template: '截取眼睛模板' } as const;
 
@@ -26,7 +27,10 @@ export function FramingWorkspace() {
   const [zoom, setZoom] = useState(1);
   const [busy, setBusy] = useState(false);
   const [tplPending, setTplPending] = useState(false);
-  const debounce = useRef(0);
+  const [captureError, setCaptureError] = useState('');
+  const [previewError, setPreviewError] = useState('');
+  const operation = useRef(0);
+  useEffect(() => () => { operation.current++; }, []);
   useEffect(() => {
     (window as any).__framingStage = stage;
   });
@@ -37,7 +41,8 @@ export function FramingWorkspace() {
     setStill(getState().frame);
     setTplPending(false);
     // 默认显示完整画面与已有选区
-    setTimeout(() => stage.current?.fit(), 40);
+    const t = window.setTimeout(() => stage.current?.fit(), 40);
+    return () => clearTimeout(t);
   }, [openKey]);
   useEffect(() => {
     if (!still && live) setStill(live);
@@ -46,12 +51,24 @@ export function FramingWorkspace() {
   // 编辑期匹配反馈：按画布中的草稿计算
   useEffect(() => {
     if (!f) return;
-    clearTimeout(debounce.current);
-    debounce.current = window.setTimeout(() => {
+    let active = true;
+    const timeout = window.setTimeout(() => {
       const draftId = f.template?.draftId ?? f.prevTemplate?.draftId;
-      api().request('config.previewRoi', { configId: f.previewId, roi: f.roi, threshold: f.threshold, templateDraftId: draftId });
+      api().request('config.previewRoi', { configId: f.previewId, roi: f.roi, threshold: f.threshold, templateDraftId: draftId })
+        .then(() => { if (active) setPreviewError(''); })
+        .catch((error: unknown) => { if (active) setPreviewError(errorText(error)); });
     }, 80);
+    return () => { active = false; clearTimeout(timeout); };
   }, [f?.roi, f?.threshold, f?.template, f?.previewId]);
+
+  useEffect(() => {
+    if (!still || f?.mode !== 'template') return;
+    let active = true;
+    api().request('devices.pinFrame', frameIdentity(still)).catch((error: unknown) => {
+      if (active) setCaptureError(frameError(error, '请换成最新一帧并重新框选。'));
+    });
+    return () => { active = false; };
+  }, [still, f?.mode]);
 
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
@@ -83,9 +100,23 @@ export function FramingWorkspace() {
   }, [f, live, overlay.matchScore, overlay.matchReason, th, at]);
 
   if (!f) return null;
-  const sw = still?.sourceWidth ?? live?.sourceWidth ?? 1920;
-  const sh = still?.sourceHeight ?? live?.sourceHeight ?? 1080;
   const mode = f.mode;
+  const visibleFrame = mode === 'template' ? still : live;
+  const sw = visibleFrame?.sourceWidth ?? live?.sourceWidth ?? 1920;
+  const sh = visibleFrame?.sourceHeight ?? live?.sourceHeight ?? 1080;
+  const sourceLost = !!still && (!live || still.sourceId !== live.sourceId || still.sourceWidth !== live.sourceWidth || still.sourceHeight !== live.sourceHeight);
+  const stale = !!live && (!still || still.frameId !== live.frameId || sourceLost);
+  const useLatest = () => {
+    const frame = getState().frame;
+    if (!frame) return;
+    setCaptureError('');
+    setStill(frame);
+    if (sourceLost) {
+      patchFraming({ tplRect: null });
+      setTplPending(false);
+      stage.current?.fit();
+    }
+  };
   const baseTplUrl = f.prevTemplate?.url ?? seedEdit?.cfg.templateUrl;
   const baseTplSize = f.prevTemplate?.rect ?? seedEdit?.cfg.templateSize;
 
@@ -93,22 +124,32 @@ export function FramingWorkspace() {
     cancelEyeCanvas();
   }
   const capture = async (): Promise<boolean> => {
-    if (!f || !f.tplRect || !still) return false;
+    const rect = f?.tplRect;
+    if (!f || !rect || !still || busy) return false;
+    const active = getState().frame;
+    if (!active || active.sourceId !== still.sourceId) {
+      setCaptureError('原始帧已过期。请换成最新一帧并重新框选。');
+      return false;
+    }
+    const op = ++operation.current;
     setBusy(true);
+    setCaptureError('');
     try {
-      const d = await api().request('config.captureTemplate', { configId: f.previewId, rect: f.tplRect, frameId: still.frameId });
-      patchFraming({ template: d, touched: { ...getState().framing!.touched, template: true } });
+      const d = await api().request('config.captureTemplate', { configId: f.previewId, rect, ...frameIdentity(still) });
+      const current = getState().framing;
+      if (op !== operation.current || !current || current.tplRect !== rect) return false;
+      patchFraming({ template: d, touched: { ...current.touched, template: true } });
       setTplPending(false);
       return true;
     } catch (e) {
-      toast('截取失败：' + String((e as Error).message ?? e), 'error');
+      if (op === operation.current) setCaptureError(frameError(e, '请换成最新一帧并重新框选。'));
       return false;
     } finally {
-      setBusy(false);
+      if (op === operation.current) setBusy(false);
     }
   };
   const apply = async () => {
-    if (tplPending && mode === 'template') {
+    if (tplPending) {
       const ok = await capture();
       if (!ok) return;
     }
@@ -118,10 +159,11 @@ export function FramingWorkspace() {
   const setTplRect = (r: Rect) => {
     patchFraming({ tplRect: r });
     setTplPending(true);
+    setCaptureError('');
   };
   const setTh = (t: number) => patchFraming({ threshold: Math.round(t * 100) / 100, touched: { ...f.touched, threshold: true } });
   const setMode = (m: 'roi' | 'template') => {
-    if (m === 'template' && f.locked) return;
+    if (busy || (m === 'template' && f.locked)) return;
     patchFraming({ mode: m });
   };
 
@@ -133,11 +175,11 @@ export function FramingWorkspace() {
         ]
       : [
           { id: 'roi', rect: f.roi, color: 'rgba(79,216,196,0.7)', label: '眼睛范围', dashed: true },
-          ...(f.tplRect ? [{ id: 'tpl', rect: f.tplRect, color: '#f4c452', label: `模板 ${f.tplRect.w}×${f.tplRect.h}`, editable: true }] : []),
+          { id: 'tpl', rect: f.tplRect ?? { x: 0, y: 0, w: 0, h: 0 }, color: '#f4c452', label: f.tplRect ? `模板 ${f.tplRect.w}×${f.tplRect.h}` : undefined, editable: true },
         ];
 
   const changed = f.touched.roi || !!f.template || f.touched.threshold;
-  const stale = still && live && still.frameId !== live.frameId;
+
 
   return (
     <div className="framing" data-testid="framing" data-mode={mode}>
@@ -160,13 +202,14 @@ export function FramingWorkspace() {
         <span className="sp" />
         {changed && <span className="tag link nowrap">有改动 · 应用后写入草稿</span>}
         <button className="btn ghost" onClick={cancel} data-testid="framing-cancel" title="恢复进入画布前的草稿（Esc）">取消</button>
-        <button className="btn primary" onClick={apply} disabled={busy} data-testid="framing-apply">{busy ? <Spinner /> : <I.check s={14} />}应用并返回</button>
+        <button className="btn primary" onClick={apply} disabled={busy || (tplPending && sourceLost)} data-testid="framing-apply">{busy ? <Spinner /> : <I.check s={14} />}应用并返回</button>
       </div>
 
       <div className="framing-stage">
         <VideoStage
           ref={stage}
-          frame={mode === 'template' ? still : live}
+          frame={visibleFrame}
+          interactive={!busy && (mode !== 'template' || !sourceLost)}
           rects={rects}
           drawable
           onCursor={setCursor}
@@ -188,6 +231,9 @@ export function FramingWorkspace() {
       </div>
 
       <aside className="framing-side">
+        {!live && <button className="btn sm fix" onClick={() => setUi({ popover: 'video' })}>连接视频源</button>}
+        {previewError && <div className="callout warn" role="alert">{previewError}</div>}
+        {mode === 'roi' && tplPending && (captureError || sourceLost) && <div className="callout warn" role="alert">{captureError || '原始帧已过期，请到眼睛模板选项换帧。'}</div>}
         {mode === 'roi' ? (
           <>
             <section className="col" style={{ gap: 6 }}>
@@ -232,9 +278,10 @@ export function FramingWorkspace() {
                   <figcaption>{f.template ? `新模板 ${f.template.rect.w}×${f.template.rect.h}` : '新模板'}</figcaption>
                 </figure>
               </div>
-              <button className="btn primary" onClick={capture} disabled={busy || !f.tplRect || !still} data-testid="tpl-capture">
+              <button className="btn primary" onClick={capture} disabled={busy || !f.tplRect || !still || sourceLost} data-testid="tpl-capture">
                 {busy ? <Spinner /> : <I.crop s={14} />}{f.template && !tplPending ? '已截取 · 重新截取' : '截取选框内像素'}
               </button>
+              {(captureError || sourceLost) && <div className="callout warn" role="alert">{captureError || '视频源已切换或断开。请换成最新一帧后重新框选。'}</div>}
               {tplPending && f.template && <span className="warn-t tip">选框已移动，尚未重新截取；「应用并返回」时会按当前选框截取。</span>}
               <span className="dim tip">只截取定格帧的原始游戏像素，不含任何选框或文字。截取后右侧分数会按新模板重新计算。</span>
             </section>
@@ -242,7 +289,7 @@ export function FramingWorkspace() {
               <div className="row">
                 <div className="sec-t" style={{ margin: 0 }}>定格帧 #{still?.frameId ?? '—'}</div>
                 <span className="sp" />
-                <button className="btn ghost xs" disabled={!stale} onClick={() => setStill(live)} title="用最新一帧替换定格画面">{stale ? '换成最新一帧' : '已是最新'}</button>
+                <button className="btn ghost xs" disabled={busy || !stale} onClick={useLatest} title="用最新一帧替换定格画面">{stale ? '换成最新一帧' : live ? '已是最新' : '等待新帧'}</button>
               </div>
               <div className="row" style={{ alignItems: 'baseline', gap: 6 }}>
                 <span className="dim" style={{ fontSize: 12 }}>当前匹配</span>

@@ -1,0 +1,207 @@
+const { randomUUID } = require('node:crypto');
+const { startWorker } = require('./automation-worker.cjs');
+const { createAutomationController } = require('./automation-controller.cjs');
+const { createHuntSearch } = require('./hunt-search.cjs');
+const { createHuntEvents } = require('./hunt-events.cjs');
+
+const localStop = () => Object.assign(new Error('原生判闪已结束当前脚本。'), { code: 'HUNT_SCRIPT_STOP' });
+const taskKind = config => config?.starterAuto === true ? 'starter' : 'hunt';
+const defaultConfig = {
+  target: { species: 387, groups: [{ shiny: 'either' }] }, seedConfigId: 'config_bebe.json', range: 100_000, maxWait: 500,
+  start: 'capture', loop: { kind: 'once' }, delay: { strategy: 'fixed', base: 100, nextEstimate: 100, window: 5 },
+  scripts: {}, starterAuto: false, shinyThresholdSec: 4.5, escapeContinue: false,
+  correction: { maxAdv: 2000, attempts: 2, onFail: 'reseed', reseedAttempts: 2 }, transitionReserve: 500_000,
+};
+
+function createHuntService({ executable, createClient, controller, scripts, configAdapter, emit, setCandidates,
+  acquireRun, getVideo, workerFactory = startWorker, loadConfig = () => undefined, saveConfig = () => {},
+  loadDelay = () => [], saveDelay = () => {}, setActiveConfig = () => {}, now = Date.now }) {
+  let active, starting, closed = false;
+  const check = run => {
+    run.abort.signal.throwIfAborted();
+    if (run.videoId !== getVideo()?.sourceId) throw new Error('原视频源已断开或切换。');
+  };
+
+  async function execute(run, prepared) {
+    const signal = run.abort.signal;
+    let rng, ocr, search, io;
+    let configApplied = false;
+    const pending = new Set();
+    const earlyStops = new Set();
+    let currentScript, lastScriptId;
+    const abortClients = () => { rng?.terminate(); ocr?.terminate(); };
+
+    function play(text, name, scriptId, requestSignal) {
+      check(run);
+      if (earlyStops.delete(scriptId)) return;
+      if (currentScript) throw new Error('已有自动脚本正在运行。');
+      const script = { id: scriptId, stop: new AbortController() };
+      currentScript = script;
+      script.done = scripts.runTaskScript(name, { text, signal: AbortSignal.any([signal, requestSignal, script.stop.signal]),
+        onLog: message => run.events.log(message),
+        onBattle: () => {
+          if (scriptId && [481, 488].includes(run.config.target.species) && !signal.aborted) run.worker?.send({ event: 'battle', scriptId });
+        },
+      }).catch(error => {
+        if (script.stop.signal.aborted && !signal.aborted && error?.code === 'HUNT_SCRIPT_STOP') return;
+        throw error;
+      }).finally(() => {
+        lastScriptId = scriptId;
+        currentScript = undefined;
+      });
+      return script.done;
+    }
+
+    async function request(method, params, requestSignal) {
+      check(run);
+      requestSignal.throwIfAborted();
+      switch (method) {
+        case 'search': return search(params, requestSignal);
+        case 'ocr':
+          return ocr.call('ocr.inspect', { ...params, regions: prepared.ocrRegions }, 60_000);
+        case 'script': return play(params.text, params.name, params.scriptId, requestSignal);
+        case 'stop_script':
+          if (typeof params.scriptId !== 'string' || !params.scriptId) throw new Error('停止脚本标识无效。');
+          if (await io.stopScript(params.scriptId)) return;
+          if (currentScript?.id === params.scriptId) {
+            const script = currentScript;
+            script.stop.abort(localStop());
+            await script.done;
+          } else if (lastScriptId !== params.scriptId) earlyStops.add(params.scriptId);
+          return;
+        case 'controller_action': {
+          const script = prepared.scripts.record;
+          if (params.action === 'record_shiny' && script) return play(script.text, script.path, null, requestSignal);
+          return io.request(method, params, requestSignal);
+        }
+        case 'starter_action':
+          if (earlyStops.delete(params.scriptId)) return;
+          try { return await io.request(method, params, requestSignal); }
+          finally { if (params.scriptId) lastScriptId = params.scriptId; }
+        case 'delay_profile': return { config: prepared.delayConfig, samples: await loadDelay(run.config.target.species) };
+        case 'delay_record': return saveDelay(run.config.target.species, params.candidates);
+        default: throw new Error('原生自动流程请求无效。');
+      }
+    }
+
+    let result;
+    function track(fn) {
+      const operation = Promise.resolve().then(fn);
+      pending.add(operation);
+      void operation.then(() => pending.delete(operation), () => pending.delete(operation));
+      return operation;
+    }
+    try {
+      check(run);
+      rng = createClient('rng');
+      ocr = createClient('ocr', { startupTimeout: 30_000 });
+      search = createHuntSearch({ client: rng, config: run.config, nativeConfig: prepared.nativeConfig, profile: prepared.profile });
+      io = createAutomationController({ controller, speciesId: run.config.target.species, signal,
+        isCurrent: () => active === run && !signal.aborted });
+      signal.addEventListener('abort', abortClients, { once: true });
+      setActiveConfig(prepared.nativeConfig.parameters.blink_name);
+      configApplied = true;
+      run.worker = workerFactory(prepared.nativeConfig, {
+        executable, signal, request: (...args) => track(() => request(...args)),
+        event: event => {
+          if (signal.aborted) return;
+          if (event.event === 'keepalive' && !io.busy && !currentScript) {
+            void track(() => io.request('keepalive', {}, signal)).catch(error => {
+              if (!signal.aborted) run.events.log(`捕获保活失败：${error.message}`, 'warn');
+            });
+          } else run.events.onEvent(event);
+        },
+      });
+      result = await run.worker.done;
+    } catch (error) {
+      result = { status: 'failed', message: error.message };
+    } finally {
+      signal.removeEventListener('abort', abortClients);
+      const cleanup = await Promise.allSettled([
+        Promise.resolve().then(() => io?.close()), Promise.resolve().then(() => rng?.close()),
+        Promise.resolve().then(() => ocr?.close()), ...pending,
+      ]);
+      if (configApplied) setActiveConfig(null);
+      const failure = cleanup.slice(0, 3).find(item => item.status === 'rejected');
+      if (failure) run.events.log(`自动流程清理失败：${failure.reason.message}`, 'warn');
+    }
+    return result;
+  }
+
+  function stop(runId, reason = { code: 'user', message: '用户停止自动流程。' }) {
+    if (active?.id !== runId) return;
+    const run = active;
+    if (!run.reason) {
+      run.reason = reason;
+      emit({ type: 'run.stopping', runId, by: reason.code === 'user' ? 'user' : 'system' });
+      run.abort.abort(new Error(reason.message));
+    }
+    return run.done;
+  }
+
+  async function start(input) {
+    if (closed || active || starting) throw new Error('已有任务正在运行，或定点服务已关闭。');
+    const config = structuredClone(input);
+    const kind = taskKind(config);
+    const id = `HUNT-${randomUUID()}`;
+    const abort = new AbortController();
+    starting = abort;
+    let release;
+    try {
+      release = acquireRun(id, kind);
+      const prepared = await configAdapter.prepare(config, { signal: abort.signal });
+      abort.signal.throwIfAborted();
+      if (closed) throw new Error('定点服务已关闭。');
+      const run = { id, config, species: config.target.species, abort, videoId: prepared.video.sourceId,
+        events: createHuntEvents({ runId: id, kind, config, frozen: prepared.frozen, emit, setCandidates, now,
+          hasVideo: () => getVideo()?.sourceId === prepared.video.sourceId }) };
+      active = run;
+      run.done = Promise.resolve().then(() => execute(run, prepared)).catch(error => ({ status: 'failed', message: error.message }))
+        .then(result => {
+          let report;
+          try { report = run.events.report(result, run.reason); }
+          finally {
+            if (active === run) active = undefined;
+            release();
+          }
+          emit({ type: 'run.stopped', report });
+        });
+      emit({ type: 'run.started', runId: id, kind, startPoint: config.start, loop: config.loop, startedAt: now() });
+      return { runId: id };
+    } catch (error) {
+      release?.();
+      if (error.items) emit({ type: 'preflight', task: kind, items: error.items });
+      throw error;
+    } finally { starting = undefined; }
+  }
+
+  return {
+    async request(command, payload = {}) {
+      switch (command) {
+        case 'hunt.getConfig': return (await loadConfig()) ?? structuredClone(defaultConfig);
+        case 'hunt.saveConfig': return saveConfig(payload.config);
+        case 'hunt.preflight': {
+          const items = await configAdapter.preflight(payload.config);
+          emit({ type: 'preflight', task: taskKind(payload.config), items });
+          return items;
+        }
+        case 'hunt.start': return start(payload.config);
+        default: throw new Error('未知的定点流程命令。');
+      }
+    },
+    ownsRun: runId => active?.id === runId,
+    stop,
+    onDeviceLost(role, reason) {
+      if (active && (role === 'video' || role === 'controller')) {
+        return stop(active.id, { code: 'deviceLost', message: reason?.message || String(reason || '设备连接已中断。') });
+      }
+    },
+    async close() {
+      closed = true;
+      starting?.abort(new Error('桌面应用正在关闭。'));
+      if (active) await stop(active.id);
+    },
+  };
+}
+
+module.exports = { createHuntService };

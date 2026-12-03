@@ -18,6 +18,7 @@ export interface StageHandle {
   zoomTo(rect: Rect, pad?: number): void;
   zoomBy(f: number): void;
   view(): View | null;
+  displayedFrame(): PreviewFrame | null;
   /** 返回源像素在当前视图中的屏幕位置（测试/验收用） */
   screenOf(p: Pt): Pt | null;
 }
@@ -27,7 +28,9 @@ interface Props {
   rects: StageRect[];
   /** 允许在空白处拖出新的矩形（替换 editable 矩形） */
   drawable?: boolean;
-  onRectChange?: (id: string, r: Rect, final: boolean) => void;
+  onRectChange?: (id: string, r: Rect, final: boolean, frame: PreviewFrame) => void;
+  onRectStart?: (frame: PreviewFrame) => void;
+  onRectCancel?: (sourceLost?: boolean) => void;
   onCursor?: (p: Pt | null) => void;
   onViewChange?: (v: View, fit: boolean) => void;
   /** 交互启用：查看模式只支持缩放平移 */
@@ -38,22 +41,24 @@ interface Props {
   ariaLabel?: string;
 }
 
+type DecodedFrame = { frame: PreviewFrame; image: HTMLImageElement };
+
 const CURSORS: Record<string, string> = { n: 'ns-resize', s: 'ns-resize', e: 'ew-resize', w: 'ew-resize', ne: 'nesw-resize', sw: 'nesw-resize', nw: 'nwse-resize', se: 'nwse-resize', move: 'move' };
 
 export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
-  { frame, rects, drawable, onRectChange, onCursor, onViewChange, interactive = true, dim, children, className, ariaLabel },
+  { frame, rects, drawable, onRectChange, onRectStart, onRectCancel, onCursor, onViewChange, interactive = true, dim, children, className, ariaLabel },
   ref,
 ) {
   const wrap = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
-  const img = useRef<HTMLImageElement | null>(null);
+  const decoded = useRef<DecodedFrame | null>(null);
+  const painted = useRef<DecodedFrame | null>(null);
   const [imgReady, setImgReady] = useState(0);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const view = useRef<View | null>(null);
   const isFit = useRef(true);
-  const drag = useRef<null | { kind: 'pan' | 'draw' | 'move' | 'resize'; id?: string; handle?: Handle; start: Pt; startSrc: Pt; startRect?: Rect; startView: View }>(null);
+  const drag = useRef<null | { kind: 'pan' | 'draw' | 'move' | 'resize'; id?: string; handle?: Handle; start: Pt; startSrc: Pt; startRect?: Rect; startView: View; pinned?: DecodedFrame }>(null);
   const [cursor, setCursor] = useState('crosshair');
-  const raf = useRef(0);
   const spaceDown = useRef(false);
   const lastRects = useRef(rects);
   lastRects.current = rects;
@@ -63,14 +68,22 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
 
   // 加载帧
   useEffect(() => {
-    if (!frame) return;
-    const im = new Image();
-    im.onload = () => {
-      img.current = im;
+    if (!frame) {
+      decoded.current = null;
+      return;
+    }
+    if (decoded.current?.frame.url === frame.url) {
+      decoded.current = { ...decoded.current, frame };
+      return;
+    }
+    const image = new Image();
+    image.onload = () => {
+      decoded.current = { frame, image };
       setImgReady((n) => n + 1);
     };
-    im.src = frame.url;
-  }, [frame?.url]);
+    image.src = frame.url;
+    return () => { image.onload = null; };
+  }, [frame]);
 
   // 尺寸
   useEffect(() => {
@@ -101,91 +114,94 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
   }, [size.w, size.h, sw, sh]);
   const prevSize = useRef(size);
 
+  // Paint when React commits a frame or view change. A separate window can
+  // occlude this canvas and pause compositor animation callbacks in Electron.
   const draw = useCallback(() => {
-    cancelAnimationFrame(raf.current);
-    raf.current = requestAnimationFrame(() => {
-      const c = canvas.current;
-      const v = view.current;
-      if (!c || !v || !size.w) return;
-      const dpr = window.devicePixelRatio || 1;
-      if (c.width !== Math.round(size.w * dpr) || c.height !== Math.round(size.h * dpr)) {
-        c.width = Math.round(size.w * dpr);
-        c.height = Math.round(size.h * dpr);
+    const c = canvas.current;
+    const v = view.current;
+    if (!c || !v || !size.w || !size.h) return;
+    const dpr = window.devicePixelRatio || 1;
+    if (c.width !== Math.round(size.w * dpr) || c.height !== Math.round(size.h * dpr)) {
+      c.width = Math.round(size.w * dpr);
+      c.height = Math.round(size.h * dpr);
+    }
+    const g = c.getContext('2d')!;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, size.w, size.h);
+    g.fillStyle = '#05070a';
+    g.fillRect(0, 0, size.w, size.h);
+    const candidate = drag.current?.pinned ?? decoded.current;
+    const shown = frame && candidate
+      && candidate.frame.sourceId === frame.sourceId
+      && candidate.frame.sourceWidth === sw && candidate.frame.sourceHeight === sh ? candidate : null;
+    painted.current = shown;
+    if (shown) {
+      const im = shown.image;
+      // 放大到每源像素 ≥ 4 屏幕像素时关闭平滑，看清像素边界
+      g.imageSmoothingEnabled = v.scale < 3;
+      g.drawImage(im, v.ox, v.oy, sw * v.scale, sh * v.scale);
+      if (dim) {
+        g.fillStyle = 'rgba(5,7,10,0.55)';
+        g.fillRect(v.ox, v.oy, sw * v.scale, sh * v.scale);
       }
-      const g = c.getContext('2d')!;
-      g.setTransform(dpr, 0, 0, dpr, 0, 0);
-      g.clearRect(0, 0, size.w, size.h);
-      g.fillStyle = '#05070a';
-      g.fillRect(0, 0, size.w, size.h);
-      const im = img.current;
-      if (im && frame) {
-        // 放大到每源像素 ≥ 4 屏幕像素时关闭平滑，看清像素边界
-        g.imageSmoothingEnabled = v.scale * (sw / im.naturalWidth) < 4 / (sw / im.naturalWidth) ? true : false;
-        g.imageSmoothingEnabled = v.scale < 3;
-        g.drawImage(im, v.ox, v.oy, sw * v.scale, sh * v.scale);
-        if (dim) {
-          g.fillStyle = 'rgba(5,7,10,0.55)';
-          g.fillRect(v.ox, v.oy, sw * v.scale, sh * v.scale);
+      // 像素网格
+      if (v.scale >= 10) {
+        g.strokeStyle = 'rgba(255,255,255,0.08)';
+        g.lineWidth = 1;
+        g.beginPath();
+        const x0 = Math.max(0, Math.floor(-v.ox / v.scale));
+        const x1 = Math.min(sw, Math.ceil((size.w - v.ox) / v.scale));
+        const y0 = Math.max(0, Math.floor(-v.oy / v.scale));
+        const y1 = Math.min(sh, Math.ceil((size.h - v.oy) / v.scale));
+        for (let x = x0; x <= x1; x++) {
+          const sx = Math.round(x * v.scale + v.ox) + 0.5;
+          g.moveTo(sx, y0 * v.scale + v.oy);
+          g.lineTo(sx, y1 * v.scale + v.oy);
         }
-        // 像素网格
-        if (v.scale >= 10) {
-          g.strokeStyle = 'rgba(255,255,255,0.08)';
-          g.lineWidth = 1;
-          g.beginPath();
-          const x0 = Math.max(0, Math.floor(-v.ox / v.scale));
-          const x1 = Math.min(sw, Math.ceil((size.w - v.ox) / v.scale));
-          const y0 = Math.max(0, Math.floor(-v.oy / v.scale));
-          const y1 = Math.min(sh, Math.ceil((size.h - v.oy) / v.scale));
-          for (let x = x0; x <= x1; x++) {
-            const sx = Math.round(x * v.scale + v.ox) + 0.5;
-            g.moveTo(sx, y0 * v.scale + v.oy);
-            g.lineTo(sx, y1 * v.scale + v.oy);
-          }
-          for (let y = y0; y <= y1; y++) {
-            const sy = Math.round(y * v.scale + v.oy) + 0.5;
-            g.moveTo(x0 * v.scale + v.ox, sy);
-            g.lineTo(x1 * v.scale + v.ox, sy);
-          }
-          g.stroke();
+        for (let y = y0; y <= y1; y++) {
+          const sy = Math.round(y * v.scale + v.oy) + 0.5;
+          g.moveTo(x0 * v.scale + v.ox, sy);
+          g.lineTo(x1 * v.scale + v.ox, sy);
         }
+        g.stroke();
       }
-      // 矩形
-      for (const r of lastRects.current) {
-        const s = rectToScreen(v, r.rect);
-        if (r.fill) {
-          g.fillStyle = r.fill;
-          g.fillRect(s.x, s.y, s.w, s.h);
-        }
-        g.strokeStyle = r.color;
-        g.lineWidth = r.thin ? 1 : r.editable ? 2 : 1.5;
-        g.setLineDash(r.dashed ? [5, 4] : []);
-        // 让描边落在选区外侧：选区内的像素保持可见
-        const o = g.lineWidth / 2;
-        g.strokeRect(s.x - o, s.y - o, s.w + o * 2, s.h + o * 2);
-        g.setLineDash([]);
-        if (r.label) {
-          g.font = '500 11px MiSans, "Microsoft YaHei UI", sans-serif';
-          const tw = g.measureText(r.label).width + 10;
-          const ly = s.y - 18 < 2 ? s.y + s.h + 2 : s.y - 18;
-          g.fillStyle = r.color;
-          g.fillRect(s.x - o, ly, tw, 16);
+    }
+    // 矩形
+    for (const r of lastRects.current) {
+      const s = rectToScreen(v, r.rect);
+      if (r.fill) {
+        g.fillStyle = r.fill;
+        g.fillRect(s.x, s.y, s.w, s.h);
+      }
+      g.strokeStyle = r.color;
+      g.lineWidth = r.thin ? 1 : r.editable ? 2 : 1.5;
+      g.setLineDash(r.dashed ? [5, 4] : []);
+      // 让描边落在选区外侧：选区内的像素保持可见
+      const o = g.lineWidth / 2;
+      g.strokeRect(s.x - o, s.y - o, s.w + o * 2, s.h + o * 2);
+      g.setLineDash([]);
+      if (r.label) {
+        g.font = '500 11px MiSans, "Microsoft YaHei UI", sans-serif';
+        const tw = g.measureText(r.label).width + 10;
+        const ly = s.y - 18 < 2 ? s.y + s.h + 2 : s.y - 18;
+        g.fillStyle = r.color;
+        g.fillRect(s.x - o, ly, tw, 16);
+        g.fillStyle = '#05070a';
+        g.fillText(r.label, s.x - o + 5, ly + 12);
+      }
+      if (r.editable && interactive) {
+        const pts: Array<[number, number]> = [
+          [s.x, s.y], [s.x + s.w / 2, s.y], [s.x + s.w, s.y], [s.x + s.w, s.y + s.h / 2],
+          [s.x + s.w, s.y + s.h], [s.x + s.w / 2, s.y + s.h], [s.x, s.y + s.h], [s.x, s.y + s.h / 2],
+        ];
+        for (const [x, y] of pts) {
           g.fillStyle = '#05070a';
-          g.fillText(r.label, s.x - o + 5, ly + 12);
-        }
-        if (r.editable && interactive) {
-          const pts: Array<[number, number]> = [
-            [s.x, s.y], [s.x + s.w / 2, s.y], [s.x + s.w, s.y], [s.x + s.w, s.y + s.h / 2],
-            [s.x + s.w, s.y + s.h], [s.x + s.w / 2, s.y + s.h], [s.x, s.y + s.h], [s.x, s.y + s.h / 2],
-          ];
-          for (const [x, y] of pts) {
-            g.fillStyle = '#05070a';
-            g.fillRect(x - 4.5, y - 4.5, 9, 9);
-            g.fillStyle = r.color;
-            g.fillRect(x - 3, y - 3, 6, 6);
-          }
+          g.fillRect(x - 4.5, y - 4.5, 9, 9);
+          g.fillStyle = r.color;
+          g.fillRect(x - 3, y - 3, 6, 6);
         }
       }
-    });
+    }
   }, [size.w, size.h, frame, sw, sh, dim, interactive]);
 
   useEffect(draw, [draw, imgReady, rects]);
@@ -222,6 +238,7 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
       setView(z, z.scale <= minScale + 1e-9);
     },
     view: () => view.current,
+    displayedFrame: () => currentDisplayed()?.frame ?? null,
     screenOf(p) {
       const v = view.current;
       if (!v || !wrap.current) return null;
@@ -230,7 +247,17 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     },
   }));
 
+  function currentDisplayed() {
+    const shown = painted.current;
+    return frame && shown && shown.frame.sourceId === frame.sourceId
+      && shown.frame.sourceWidth === sw && shown.frame.sourceHeight === sh ? shown : null;
+  }
+
   const editable = rects.find((r) => r.editable);
+  const pinDrag = (next: NonNullable<typeof drag.current>) => {
+    drag.current = next;
+    if (next.pinned) onRectStart?.(next.pinned.frame);
+  };
 
   const onWheel = (e: React.WheelEvent) => {
     if (!view.current) return;
@@ -254,18 +281,19 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
       return;
     }
     if (e.button !== 0) return;
-    if (editable) {
+    const pinned = currentDisplayed();
+    if (editable && pinned) {
       const h = hitHandle(view.current, editable.rect, p);
       if (h === 'move') {
-        drag.current = { kind: 'move', id: editable.id, startRect: editable.rect, ...base };
+        pinDrag({ kind: 'move', id: editable.id, startRect: editable.rect, pinned, ...base });
         return;
       }
       if (h) {
-        drag.current = { kind: 'resize', id: editable.id, handle: h, startRect: editable.rect, ...base };
+        pinDrag({ kind: 'resize', id: editable.id, handle: h, startRect: editable.rect, pinned, ...base });
         return;
       }
       if (drawable) {
-        drag.current = { kind: 'draw', id: editable.id, ...base };
+        pinDrag({ kind: 'draw', id: editable.id, pinned, ...base });
         return;
       }
     }
@@ -290,28 +318,44 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
       setView({ ...d.startView, ox: d.startView.ox + p.x - d.start.x, oy: d.startView.oy + p.y - d.start.y }, isFit.current && false);
       return;
     }
-    if (!d.id) return;
+    if (!d.id || !d.pinned || d.pinned.frame.sourceId !== frame?.sourceId) return;
     let r: Rect;
     if (d.kind === 'draw') r = rectFromPoints(d.startSrc, src, sw, sh);
     else if (d.kind === 'move') r = moveRect(d.startRect!, Math.round(src.x - d.startSrc.x), Math.round(src.y - d.startSrc.y), sw, sh);
     else r = resizeRect(d.startRect!, d.handle!, src, sw, sh);
-    onRectChange?.(d.id, r, false);
+    onRectChange?.(d.id, r, false, d.pinned.frame);
   };
 
   const onPointerUp = (e: React.PointerEvent) => {
     const d = drag.current;
     drag.current = null;
     setCursor(drawable ? 'crosshair' : 'grab');
-    if (!d || !view.current || !d.id) return;
+    draw();
+    if (!d || !view.current || !d.id || !d.pinned) return;
+    if (!frame || d.pinned.frame.sourceId !== frame.sourceId || d.pinned.frame.sourceWidth !== sw || d.pinned.frame.sourceHeight !== sh) {
+      onRectCancel?.(true);
+      return;
+    }
     const src = toSource(view.current, local(e));
     let r: Rect;
     if (d.kind === 'draw') {
       // 单击（未拖动）不改变选区
-      if (Math.hypot(local(e).x - d.start.x, local(e).y - d.start.y) < 3) return;
+      if (Math.hypot(local(e).x - d.start.x, local(e).y - d.start.y) < 3) {
+        onRectCancel?.();
+        return;
+      }
       r = rectFromPoints(d.startSrc, src, sw, sh);
     } else if (d.kind === 'move') r = moveRect(d.startRect!, Math.round(src.x - d.startSrc.x), Math.round(src.y - d.startSrc.y), sw, sh);
     else r = resizeRect(d.startRect!, d.handle!, src, sw, sh);
-    onRectChange?.(d.id, r, true);
+    onRectChange?.(d.id, r, true, d.pinned.frame);
+  };
+
+  const cancelInteraction = () => {
+    if (!drag.current) return;
+    if (drag.current.id) onRectCancel?.();
+    drag.current = null;
+    setCursor(drawable ? 'crosshair' : 'grab');
+    draw();
   };
 
   const onKeyDown = (e: React.KeyboardEvent) => {
@@ -321,7 +365,8 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
       e.preventDefault();
       return;
     }
-    if (!editable || !interactive) return;
+    const shown = currentDisplayed();
+    if (!editable || !interactive || !shown || drag.current) return;
     const step = e.shiftKey ? 10 : 1;
     const r = editable.rect;
     const k = e.key;
@@ -331,7 +376,8 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     const dy = k === 'ArrowUp' ? -step : k === 'ArrowDown' ? step : 0;
     // Alt：调整尺寸（右/下边）
     const n = e.altKey ? resizeRect(r, 'se', { x: r.x + r.w + dx, y: r.y + r.h + dy }, sw, sh) : moveRect(r, dx, dy, sw, sh);
-    onRectChange?.(editable.id, n, true);
+    onRectStart?.(shown.frame);
+    onRectChange?.(editable.id, n, true, shown.frame);
   };
 
   return (
@@ -345,6 +391,9 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
+      onPointerCancel={cancelInteraction}
+      onLostPointerCapture={cancelInteraction}
+      onBlur={() => { spaceDown.current = false; }}
       onPointerLeave={() => onCursor?.(null)}
       onContextMenu={(e) => e.preventDefault()}
       onKeyDown={onKeyDown}

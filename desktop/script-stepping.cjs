@@ -1,0 +1,389 @@
+// The bundled ECS compiler validates every script. This stepper covers the
+// control-flow instructions it can pause and resume without replaying input.
+const { setImmediate } = require('node:timers/promises');
+const { performance } = require('node:perf_hooks');
+
+const KEYS = new Set('A B X Y L R ZL ZR PLUS MINUS LCLICK RCLICK HOME CAPTURE UP DOWN LEFT RIGHT TOP UP_LEFT UP_RIGHT DOWN_LEFT DOWN_RIGHT UPLEFT UPRIGHT DOWNLEFT DOWNRIGHT TOP_LEFT TOP_RIGHT'.split(' '));
+const STICKS = new Map(Object.entries({ RESET: [128, 128], UP: [128, 0], DOWN: [128, 255], LEFT: [0, 128], RIGHT: [255, 128], UPLEFT: [0, 0], UPRIGHT: [255, 0], DOWNLEFT: [0, 255], DOWNRIGHT: [255, 255] }));
+const MAX_DURATION = 24 * 60 * 60 * 1000;
+const CANCELLED = Symbol('script cancelled');
+const ARITHMETIC = ['+', '-', '*', '/', '\\', '%', '&', '|', '^', '<<', '>>'];
+const COMPARISON = ['==', '!=', '<', '<=', '>', '>='];
+
+function signature(node) {
+  return JSON.stringify(node, (key, value) => key === 'location' ? undefined : value);
+}
+
+function header(statement) { return statement?.body ? { ...statement, body: [] } : statement; }
+function functions(statements) { return new Map(statements.filter(s => s.node === 'FunctionDeclaration').map(s => [s.name, s])); }
+
+function integer(value) {
+  if (typeof value !== 'bigint') throw new Error('此操作需要整数。');
+  return value;
+}
+
+function duration(value) {
+  value = integer(value);
+  if (value < 0n || value > MAX_DURATION) throw new Error('时间必须在 0 至 86400000 毫秒之间。');
+  return Number(value);
+}
+
+function environment(parent, statements, defaults = false) {
+  const values = new Map();
+  function binding(name) { return values.get(name) || parent?.binding(name); }
+  function declare(nodes) {
+    for (const s of nodes) {
+      if (s.node === 'Assignment' && !binding(s.name)) values.set(s.name, { defaults });
+    }
+  }
+  declare(statements);
+  return {
+    binding, declare, defaults,
+    get(name) {
+      const entry = binding(name);
+      if (entry?.value !== undefined) return entry.value;
+      if (entry?.defaults) return 0n;
+      throw new Error(`变量 ${name} 尚未赋值。`);
+    },
+    assign(name, value, readonly = false) {
+      const entry = binding(name);
+      if (entry?.readonly) throw new Error(`变量 ${name} 是只读的。`);
+      if (entry?.value !== undefined && typeof entry.value !== typeof value) throw new Error(`变量 ${name} 的类型不匹配。`);
+      if (entry) Object.assign(entry, { value, readonly });
+      else values.set(name, { value, readonly });
+    },
+    local(name, value, readonly = false) { values.set(name, { value, readonly }); },
+  };
+}
+
+function canEvaluate(node) {
+  switch (node?.node) {
+    case 'Literal': return typeof node.value === 'string' || typeof node.value === 'boolean' || typeof node.value?.integer === 'string';
+    case 'Name': return ['constant', 'variable'].includes(node.kind);
+    case 'Unary': return ['-', '~', 'not'].includes(node.operator) && canEvaluate(node.operand);
+    case 'Binary': return [...ARITHMETIC, ...COMPARISON, 'and', 'or'].includes(node.operator) && canEvaluate(node.left) && canEvaluate(node.right);
+    default: return false;
+  }
+}
+
+const int32 = value => BigInt.asIntN(32, value);
+const format = value => String(value);
+function arithmetic(op, left, right) {
+  if (op === '+' && typeof left === 'string' && typeof right === 'string') return left + right;
+  if (op === '&' && (typeof left === 'string' || typeof right === 'string')) return format(left) + format(right);
+  const a = integer(left), b = integer(right);
+  switch (op) {
+    case '+': return int32(a + b);
+    case '-': return int32(a - b);
+    case '*': return int32(a * b);
+    case '&': return int32(a & b);
+    case '|': return int32(a | b);
+    case '^': return int32(a ^ b);
+    case '<<': return int32(a << (b & 31n));
+    case '>>': return int32(a >> (b & 31n));
+    case '/': return int32(a / b);
+    case '%': return int32(a - int32(a / b) * b);
+    case '\\': {
+      const quotient = a / b;
+      const remainder = a % b;
+      const roundAway = (remainder < 0n ? -remainder : remainder) * 2n >= (b < 0n ? -b : b);
+      return int32(roundAway ? quotient + ((a < 0n) === (b < 0n) ? 1n : -1n) : quotient);
+    }
+    default: throw new Error('此表达式无效。');
+  }
+}
+
+function compare(op, left, right) {
+  if (op === '==') return left === right;
+  if (op === '!=') return left !== right;
+  if (typeof left !== typeof right || !['string', 'bigint'].includes(typeof left)) throw new Error('比较两侧类型必须相同且支持排序。');
+  // UTF-8 ordering follows Unicode scalar order, unlike JavaScript UTF-16 order.
+  const order = typeof left === 'string' ? Buffer.compare(Buffer.from(left), Buffer.from(right)) : left < right ? -1 : left > right ? 1 : 0;
+  if (op === '<') return order < 0;
+  if (op === '<=') return order <= 0;
+  if (op === '>') return order > 0;
+  return order >= 0;
+}
+
+function evaluate(node, scope) {
+  if (node.node === 'Literal') return node.value?.integer !== undefined ? BigInt(node.value.integer) : node.value;
+  if (node.node === 'Name') return scope.get(node.name);
+  if (node.node === 'Unary') {
+    const operand = evaluate(node.operand, scope);
+    if (node.operator === 'not') return !operand;
+    return int32(node.operator === '-' ? -integer(operand) : ~integer(operand));
+  }
+  const left = evaluate(node.left, scope);
+  if (node.operator === 'and') return Boolean(left) && Boolean(evaluate(node.right, scope));
+  if (node.operator === 'or') return Boolean(left) || Boolean(evaluate(node.right, scope));
+  const right = evaluate(node.right, scope);
+  if (COMPARISON.includes(node.operator)) return compare(node.operator, left, right);
+  return arithmetic(node.operator, left, right);
+}
+
+function supports(program) {
+  if (program.metadata.requires_video || program.ast.libraries.length) return false;
+  const declarations = functions(program.ast.main.statements);
+  const supported = statements => statements.every(s => {
+    switch (s.node) {
+      case 'Assignment': return !s.indices.length && (s.operator === '=' || ARITHMETIC.includes(s.operator.slice(0, -1))) && canEvaluate(s.expression);
+      case 'Wait': return canEvaluate(s.duration);
+      case 'ButtonAction': return KEYS.has(s.button) && (!s.duration || canEvaluate(s.duration));
+      case 'StickAction': return STICKS.has(s.direction) && (!s.duration || canEvaluate(s.duration));
+      case 'ForStatement': return [s.count, s.lower, s.upper, s.step].every(part => part === null || canEvaluate(part)) && supported(s.body);
+      case 'FunctionDeclaration': return s.return_type === 'VOID' && s.parameters.every(p => ['INT', 'BOOL', 'STRING', null].includes(p.type_name)) && supported(s.body);
+      case 'CallStatement': return (s.name === 'PRINT' || declarations.has(s.name)) && s.arguments.every(canEvaluate);
+      default: return false;
+    }
+  });
+  return supported(program.ast.main.statements);
+}
+
+function forLoop(statement, frame) {
+  const scope = environment(frame.scope, [], frame.scope.defaults);
+  if (!statement.variable) {
+    const limit = statement.count ? integer(evaluate(statement.count, frame.scope)) : null;
+    return { limit, scope, next: iteration => limit === null || iteration <= limit };
+  }
+  const lower = integer(evaluate(statement.lower, frame.scope));
+  const upper = integer(evaluate(statement.upper, frame.scope));
+  const step = integer(evaluate(statement.step, frame.scope));
+  if (!step) throw new Error('FOR 步长不能为 0。');
+  const ordered = step > 0n ? lower <= upper : lower >= upper;
+  const limit = ordered ? (upper - lower) / step + 1n : 0n;
+  const binding = frame.scope.binding(statement.variable);
+  if (binding) frame.scope.assign(statement.variable, lower);
+  else scope.local(statement.variable, lower, true);
+  let current = lower;
+  return { limit, scope, next(iteration) {
+    if (iteration > 1n) current = int32(current + step);
+    if (step > 0n ? current > upper : current < upper) return false;
+    scope.binding(statement.variable).value = current;
+    return true;
+  } };
+}
+
+function createStepper(program, { controller, acquire, release, interruptSequence, progress, log, pauseReached }) {
+  let root = program.ast.main.statements;
+  let declarations = functions(root);
+  const global = environment(null, root, true);
+  const frames = [{ statements: root, next: 0, scope: global }];
+  const called = new Set();
+  const consumed = new WeakMap();
+  const heldButtons = new Set();
+  const heldSticks = new Map();
+  let cancelled = false;
+  let pauseRequested = false;
+  let interrupt;
+  let continueRun;
+  let location;
+  let owner;
+  let sequenceActive = false;
+
+  function stop() {
+    cancelled = true;
+    interrupt?.();
+    continueRun?.();
+    if (sequenceActive) interruptSequence();
+  }
+
+  function check() { if (cancelled) throw CANCELLED; }
+
+  function trace(frame, index, action, waitLeftMs) {
+    const loop = frames.findLast(item => item.loop);
+    const caller = frames.findLast(item => item.call)?.call;
+    const loopLine = loop?.parent.statements[loop.index].location.line;
+    return {
+      line: frame?.statements[index]?.location.line,
+      action, waitLeftMs,
+      loop: loop?.loop.limit && loop.loop.limit <= BigInt(Number.MAX_SAFE_INTEGER) ? { i: Number(loop.iteration), n: Number(loop.loop.limit), line: loopLine } : undefined,
+      caller: caller && { line: caller.frame.statements[caller.index].location.line },
+    };
+  }
+
+  async function restartInputs() {
+    for (const key of heldButtons) { check(); await keyAction(key, true); }
+    for (const [side, point] of heldSticks) { check(); await stickAction(side, point); }
+  }
+
+  async function checkpoint(frame, index, action = '即将执行', waitLeftMs) {
+    check();
+    while (pauseRequested) {
+      await controller.call('controller.reset', { owner });
+      check();
+      const gate = new Promise(resolve => { continueRun = resolve; });
+      pauseReached(trace(frame, index, action, waitLeftMs));
+      await gate;
+      continueRun = null;
+      check();
+      await restartInputs();
+    }
+  }
+
+  async function wait(frame, index, milliseconds) {
+    let remaining = milliseconds;
+    do {
+      await checkpoint(frame, index, '等待', remaining);
+      progress(trace(frame, index, '等待', remaining));
+      if (!remaining) break;
+      const started = performance.now();
+      await new Promise(resolve => {
+        const timer = setTimeout(resolve, remaining);
+        interrupt = () => { clearTimeout(timer); resolve(); };
+      });
+      interrupt = null;
+      remaining = Math.max(0, Math.ceil(remaining - (performance.now() - started)));
+      check();
+      if (!pauseRequested) break;
+    } while (true);
+  }
+
+  async function keyAction(key, down) {
+    await controller.call('controller.key', { owner, key, down });
+    if (down) heldButtons.add(key);
+    else heldButtons.delete(key);
+  }
+
+  async function stickAction(side, point) {
+    const [x, y] = point;
+    await controller.call('controller.stick', { owner, side, x, y });
+    if (x === 128 && y === 128) heldSticks.delete(side);
+    else heldSticks.set(side, point);
+  }
+
+  async function sequence(actions) {
+    sequenceActive = true;
+    try { await controller.sequence({ owner, actions }); }
+    finally { sequenceActive = false; }
+  }
+
+  async function executeStatement(s, frame, index) {
+    const value = expr => evaluate(expr, frame.scope);
+    switch (s.node) {
+      case 'FunctionDeclaration': return;
+      case 'Assignment': {
+        progress(trace(frame, index, `设置 ${s.name}`));
+        const result = value(s.expression);
+        frame.scope.assign(s.name, s.operator === '=' ? result : arithmetic(s.operator.slice(0, -1), frame.scope.get(s.name), result), s.constant);
+        return;
+      }
+      case 'Wait': return wait(frame, index, duration(value(s.duration)));
+      case 'ButtonAction': {
+        progress(trace(frame, index, `${s.button} ${s.action === 'up' ? '松开' : '按下'}`));
+        if (s.action !== 'click') return keyAction(s.button, s.action === 'down');
+        const ms = duration(value(s.duration));
+        await sequence([
+          { kind: 'button', key: s.button, down: true }, { kind: 'wait', duration_ms: ms }, { kind: 'button', key: s.button, down: false },
+        ]);
+        heldButtons.delete(s.button);
+        return;
+      }
+      case 'StickAction': {
+        progress(trace(frame, index, `${s.side} ${s.direction}`));
+        const side = s.side.startsWith('L') ? 'LS' : 'RS';
+        const point = STICKS.get(s.direction);
+        if (!s.duration) return stickAction(side, point);
+        const ms = duration(value(s.duration));
+        await sequence([
+          { kind: 'stick', side, x: point[0], y: point[1] }, { kind: 'wait', duration_ms: ms }, { kind: 'stick', side, x: 128, y: 128 },
+        ]);
+        heldSticks.delete(side);
+        return;
+      }
+      case 'ForStatement': {
+        const loop = forLoop(s, frame);
+        if ((loop.limit === null || loop.limit > 0n) && loop.next(1n)) {
+          loop.scope.declare(s.body);
+          frames.push({ statements: s.body, next: 0, scope: loop.scope, loop, parent: frame, index, iteration: 1n });
+        }
+        return;
+      }
+      case 'CallStatement': {
+        const args = s.arguments.map(value);
+        const declaration = declarations.get(s.name);
+        if (!declaration) { log(format(args[0] ?? '').replace(/\\$/, '')); return; }
+        if (frames.length >= 256) throw new Error('脚本调用层级超过限制。');
+        const scope = environment(global, []);
+        declaration.parameters.forEach((parameter, i) => scope.local(parameter.name, parameter.type_name === 'STRING' ? format(args[i]) : args[i]));
+        scope.declare(declaration.body);
+        called.add(declaration.name);
+        frames.push({ statements: declaration.body, next: 0, scope, call: { frame, index } });
+      }
+    }
+  }
+
+  async function execute() {
+    try {
+      owner = await acquire();
+      let steps = 0;
+      while (frames.length) {
+        if (++steps % 32 === 0) await setImmediate();
+        check();
+        const frame = frames.at(-1);
+        if (frame.next === frame.statements.length) {
+          if (frame.loop?.next(frame.iteration + 1n)) {
+            frame.iteration++;
+            frame.next = 0;
+          } else frames.pop();
+          continue;
+        }
+        await checkpoint(frame, frame.next);
+        if (frame.next === frame.statements.length) continue;
+        const index = frame.next++;
+        const statement = frame.statements[index];
+        consumed.set(frame.statements, Math.max(frame.next, consumed.get(frame.statements) || 0));
+        location = statement.location;
+        await executeStatement(statement, frame, index);
+      }
+    } catch (error) {
+      if (error !== CANCELLED && location) error.line ??= location.line;
+      throw error;
+    } finally { if (owner) await release(owner); }
+  }
+
+  function replace(program) {
+    const updates = new Map();
+    function merge(before, after) {
+      if (updates.has(before)) return;
+      const count = consumed.get(before) || 0;
+      if (after.length < count) throw new Error('不能删除已执行的语句。');
+      updates.set(before, after);
+      for (let index = 0; index < count; index++) {
+        const old = before[index];
+        const next = after[index];
+        if (signature(header(old)) !== signature(header(next))) throw new Error('请只修改尚未执行的语句。');
+        if (old.body) merge(old.body, next.body);
+      }
+    }
+
+    const replacement = program.ast.main.statements;
+    const nextFunctions = functions(replacement);
+    merge(root, replacement);
+    for (const name of called) {
+      const before = declarations.get(name);
+      const after = nextFunctions.get(name);
+      if (signature(header(before)) !== signature(header(after))) throw new Error('请保留已调用函数的声明。');
+      merge(before.body, after.body);
+    }
+    const active = frames.map(frame => {
+      const next = updates.get(frame.statements);
+      if (!next) throw new Error('无法定位暂停中的语句。');
+      return { frame, next };
+    });
+    for (const { frame, next } of active) {
+      frame.scope.declare(next);
+      frame.statements = next;
+    }
+    for (const [before, after] of updates) consumed.set(after, consumed.get(before) || 0);
+    root = replacement;
+    declarations = nextFunctions;
+  }
+
+  return {
+    execute, stop, replace,
+    pause: () => { pauseRequested = true; interrupt?.(); },
+    resume: () => { pauseRequested = false; continueRun?.(); },
+  };
+}
+
+module.exports = { createStepper, supports, KEYS, CANCELLED };

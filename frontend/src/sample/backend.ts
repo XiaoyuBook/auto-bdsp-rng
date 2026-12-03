@@ -44,7 +44,7 @@ export class SampleBackend implements Backend {
   speed = 1;
 
   devices: Devices = {
-    video: { status: 'connected', device: 'USB3.0 HD Video Capture', api: 'mf', sourceWidth: 1920, sourceHeight: 1080, fps: 30 },
+    video: { status: 'connected', sourceId: 'sample-0', device: 'USB3.0 HD Video Capture', api: 'mf', sourceWidth: 1920, sourceHeight: 1080, fps: 30 },
     easycon: { status: 'connected', port: 'COM3', busyBy: null },
     ports: ['COM3', 'COM5'],
     cameras: ['USB3.0 HD Video Capture', 'OBS Virtual Camera'],
@@ -132,6 +132,9 @@ export class SampleBackend implements Backend {
   } = null;
   private script: ScriptRunState = { status: 'idle', recording: 'off' };
   private scriptLines: string[] = [];
+  private savedScripts = new Map<string, string>();
+  private sourceSequence = 0;
+  private lastStopReport: StopReport | null = null;
   private staticJobs = new Map<string, { res: CompactResults; ctx: Parameters<typeof makeRow>[2]; sortKey?: string; sortIdx?: Uint32Array; done: boolean; cancelled?: boolean }>();
 
   constructor() {
@@ -165,6 +168,7 @@ export class SampleBackend implements Backend {
     return () => this.listeners.delete(l);
   }
   private emit(e: BackendEvent) {
+    if (e.type === 'run.stopped') this.lastStopReport = e.report;
     for (const l of this.listeners) l(e);
   }
   private after(ms: number, fn: () => void) {
@@ -222,7 +226,7 @@ export class SampleBackend implements Backend {
   }
 
   private emitFrame() {
-    this.emit({ type: 'frame', frame: { frameId: 1, ts: Date.now(), ...SAMPLE_FRAME } });
+    this.emit({ type: 'frame', frame: { frameId: 1, sourceId: this.devices.video.sourceId, ts: Date.now(), ...SAMPLE_FRAME } });
   }
 
   private startAdvTicker() {
@@ -264,21 +268,34 @@ export class SampleBackend implements Backend {
   }
   private lastSeed: [string, string] | null = ['52894F4C57C832DD', 'FB09215F46310E06'];
 
+  private checkFrame({ frameId, sourceId }: { frameId?: number; sourceId?: string }) {
+    if (this.devices.video.status !== 'connected' || (frameId !== undefined && frameId !== 1)
+      || (sourceId !== undefined && sourceId !== this.devices.video.sourceId)) throw new Error('FRAME_EXPIRED');
+  }
+
   // ───────────── 请求 ─────────────
   async request<K extends keyof Commands>(cmd: K, payload: Commands[K]['req']): Promise<Commands[K]['res']> {
     await new Promise((r) => setTimeout(r, 60 + Math.random() * 90));
     const p = payload as never as Record<string, any>;
     const r = (v: unknown) => v as Commands[K]['res'];
     switch (cmd) {
-      case 'devices.connectVideo': {
-        this.devices.video = { status: 'connecting', device: p.device, api: p.api };
+      case 'devices.list':
+        return r(structuredClone(this.devices));
+      case 'devices.pinFrame':
+        this.checkFrame(p);
+        return r(undefined);
+      case 'devices.connectVideo':
+      case 'devices.reconnectVideo': {
+        const device = p.device ?? this.devices.video.device ?? this.devices.cameras[0];
+        const api = p.api ?? this.devices.video.api ?? 'auto';
+        this.devices.video = { status: 'connecting', device, api };
         this.emit({ type: 'devices', devices: this.devices });
         setTimeout(() => {
-          this.devices.video = { status: 'connected', device: p.device, api: p.api, sourceWidth: 1920, sourceHeight: 1080, fps: 30 };
+          this.devices.video = { status: 'connected', device, api, sourceId: `sample-${++this.sourceSequence}`, sourceWidth: 1920, sourceHeight: 1080, fps: 30 };
           this.emit({ type: 'devices', devices: { ...this.devices } });
           this.emitFrame();
           this.pushOverlay();
-          this.log('capture', `视频源已连接：${p.device} · 1920×1080`);
+          this.log('capture', `视频源已连接：${device} · 1920×1080`);
         }, 900);
         return r(undefined);
       }
@@ -289,20 +306,27 @@ export class SampleBackend implements Backend {
         this.log('capture', '视频源已断开');
         return r(undefined);
       case 'devices.connectEasyCon':
-        this.devices.easycon = { status: 'connecting', port: p.port };
+      case 'devices.reconnectEasyCon': {
+        const port = p.port ?? this.devices.easycon.port ?? this.devices.ports[0];
+        this.devices.easycon = { status: 'connecting', port };
         this.emit({ type: 'devices', devices: { ...this.devices } });
         setTimeout(() => {
-          this.devices.easycon = { status: 'connected', port: p.port, busyBy: null };
+          this.devices.easycon = { status: 'connected', port, busyBy: null };
           this.emit({ type: 'devices', devices: { ...this.devices } });
-          this.log('easycon', `已连接 ${p.port}（115200）`);
+          this.log('easycon', `已连接 ${port}（115200）`);
           this.refreshPreflight();
         }, 700);
         return r(undefined);
+      }
       case 'devices.disconnectEasyCon':
         this.devices.easycon = { status: 'disconnected' };
         this.emit({ type: 'devices', devices: { ...this.devices } });
         this.log('easycon', '已断开伊机控');
         this.refreshPreflight();
+        return r(undefined);
+
+      case 'controller.key':
+      case 'controller.release':
         return r(undefined);
 
       case 'config.listSeed':
@@ -346,11 +370,12 @@ export class SampleBackend implements Backend {
       }
       case 'config.captureTemplate': {
         await this.matcher.ready;
+        this.checkFrame(p);
         const t = this.matcher.makeTemplate(p.rect);
         if (!t) throw new Error('当前没有可用画面');
         const draftId = 'T' + this.draftSeq++;
         this.drafts.set(draftId, t);
-        const draft: TemplateDraft = { draftId, frameId: p.frameId, rect: t.rect, url: t.url };
+        const draft: TemplateDraft = { draftId, frameId: p.frameId, sourceId: p.sourceId, rect: t.rect, url: t.url };
         return r(draft);
       }
       case 'config.previewRoi': {
@@ -362,10 +387,11 @@ export class SampleBackend implements Backend {
       }
 
       case 'scripts.list':
-        return r(structuredClone(SCRIPT_FILES));
+        return r(structuredClone([...SCRIPT_FILES, ...[...this.savedScripts.keys()].filter((path) => !SCRIPT_FILES.some((file) => file.path === path)).map((path) => ({ path, name: path.split('/').at(-1), category: 'misc', params: {} }))]));
       case 'scripts.read':
-        return r({ text: scriptText(p.path) });
+        return r({ text: this.savedScripts.get(p.path) ?? scriptText(p.path) });
       case 'scripts.save':
+        this.savedScripts.set(p.path, p.text);
         this.log('script', `已保存 ${p.path}`);
         return r(undefined);
       case 'scripts.run':
@@ -445,8 +471,14 @@ export class SampleBackend implements Backend {
         return r(structuredClone(this.rounds.filter((x) => !p.runId || x.runId === p.runId)));
       case 'records.candidates': {
         const all = this.candidates.get(`${p.runId}:${p.round}`) ?? [];
+        if (p.candidateId) {
+          const foundIndex = all.findIndex((candidate) => candidate.id === p.candidateId);
+          return r(foundIndex < 0 ? { total: all.length, rows: [] } : { total: all.length, rows: [all[foundIndex]], foundIndex });
+        }
         return r({ total: all.length, rows: all.slice(p.offset, p.offset + p.limit) });
       }
+      case 'records.stopReport':
+        return r(this.lastStopReport?.runId === p.runId && this.lastStopReport?.round === p.round ? this.lastStopReport : null);
       case 'records.timeline':
         return r(this.timeline.filter((t) => t.runId === p.runId && t.round === p.round));
       case 'logs.query': {
@@ -483,6 +515,7 @@ export class SampleBackend implements Backend {
       case 'ocr.regions':
         return r(structuredClone(this.ocrRegions));
       case 'ocr.setRegion': {
+        this.checkFrame(p);
         const reg = this.ocrRegions.find((x) => x.id === p.id);
         if (reg) {
           reg.rect = p.rect;
@@ -493,6 +526,7 @@ export class SampleBackend implements Backend {
       }
       case 'ocr.test': {
         await new Promise((res) => setTimeout(res, 500));
+        this.checkFrame(p);
         const sample: Record<string, string> = {
           nature: '固执', characteristic: '喜欢胡闹', hp: '173', atk: '161', def: '130', spa: '129', spd: '135', spe: '146',
           shinyDialog: '野生的阿尔宙斯出现了！', starterBattle: '战斗', displayTid: '000123',

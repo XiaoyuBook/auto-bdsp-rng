@@ -1,13 +1,15 @@
 import { scoreView } from './MatchScore';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { LogEntry, LogSource } from '../contract/types';
-import { api, etaNow, navigate, openLog, setUi, shallow, toast, useStore, getState, setState, type Page } from '../store';
+import type { Commands, LinkStatus, LogEntry, LogSource, VideoState } from '../contract/types';
+import { api, etaNow, navigate, openLog, refreshDevices, setUi, shallow, toast, useStore, getState, setState, type Page } from '../store';
 import { I, Spinner } from './icons';
 import { Popover, Seed, useNow, Modal, Seg } from './common';
 import { VideoStage } from './VideoStage';
 import { fmtClock, fmtDuration, fmtInt, copyText, downloadText, tid6 } from '../lib/format';
 import { phaseLabel } from '../sample/backend';
 import { spName } from '../data/game';
+import { isDesktop } from '../desktop/backend';
+import { errorText } from '../lib/frames';
 
 const SRC_LABEL: Record<LogSource, string> = { app: '应用', hunt: '定点', tid: 'TID', capture: '捕捉', ocr: 'OCR', easycon: '伊机控', script: '脚本' };
 
@@ -55,7 +57,7 @@ export function Rail() {
 }
 
 // ───────────────────────── 顶部 ─────────────────────────
-export function TopBar({ onScene }: { onScene: (id: string) => void }) {
+export function TopBar({ onScene, onPreview }: { onScene?: (id: string) => void; onPreview: () => void }) {
   const { sample, version, devices, popover, unseenWarn, notify, monitorOpen } = useStore(
     (s) => ({ sample: s.sample, version: s.version, devices: s.devices, popover: s.ui.popover, unseenWarn: s.unseenWarn, notify: s.notify, monitorOpen: s.ui.videoOpen }),
     shallow,
@@ -76,12 +78,12 @@ export function TopBar({ onScene }: { onScene: (id: string) => void }) {
         <span className="t">珍钻复刻自动乱数</span>
         <small>{version.split('-')[0]}</small>
       </div>
-      {sample && (
+      {sample && onScene && (
         <button ref={sRef} className="sample-badge" onClick={() => setUi({ popover: popover === 'sample' ? null : 'sample' })} title="当前为开发预览：所有数据来自本地样例与事件回放" data-testid="sample-badge">
           样例数据
         </button>
       )}
-      <Popover open={popover === 'sample'} onClose={close} anchorRef={sRef} style={{ top: 44, left: 170, width: 320 }}>
+      {sample && onScene && <Popover open={popover === 'sample'} onClose={close} anchorRef={sRef} style={{ top: 44, left: 170, width: 320 }}>
         <div className="pop-h">开发预览 · 场景回放</div>
         <div className="menu">
           {[
@@ -97,47 +99,32 @@ export function TopBar({ onScene }: { onScene: (id: string) => void }) {
           ))}
         </div>
         <div className="pop-b dim" style={{ fontSize: 11.5, borderTop: '1px solid var(--line)' }}>真实后端接入后此标记与菜单消失；业务结果以实际事件为准。</div>
-      </Popover>
+      </Popover>}
 
       <RunBeacon />
       <span className="sp" />
-
-      <button ref={vRef} className={'chip ' + (v.status !== 'connected' ? 'alert' : '')} onClick={() => setUi({ popover: popover === 'video' ? null : 'video' })} data-testid="chip-video">
-        <I.video s={15} />
-        <span className="hide-sm">视频源</span>
-        <span className={'dot ' + dot(v.status)} />
-        <b className="hide-xs">{v.status === 'connected' ? `${v.sourceHeight}p` : v.status === 'connecting' ? '连接中' : '未连接'}</b>
+      <button ref={vRef} className={'chip ' + (v.status !== 'connected' ? 'alert' : '')} onClick={() => setUi({ popover: popover === 'video' ? null : 'video' })} data-testid="chip-video" aria-label="视频源" aria-expanded={popover === 'video'} title={v.error}>
+        <I.video s={15} /><span className="hide-sm">视频源</span><span className={'dot ' + dot(v.status)} />
+        <b className="hide-xs">{v.status === 'connected' ? (v.sourceHeight ? `${v.sourceHeight}p` : '已连接') : LINK_LABEL[v.status]}</b>
       </button>
-      <button ref={eRef} className={'chip ' + (e.status !== 'connected' ? 'alert' : '')} onClick={() => setUi({ popover: popover === 'easycon' ? null : 'easycon' })} data-testid="chip-easycon">
-        <I.pad s={15} />
-        <span className="hide-sm">伊机控</span>
-        <span className={'dot ' + dot(e.status)} />
-        <b className="hide-xs">{e.status === 'connected' ? e.port : e.status === 'connecting' ? '连接中' : '未连接'}</b>
+      <button ref={eRef} className={'chip ' + (e.status !== 'connected' ? 'alert' : '')} onClick={() => setUi({ popover: popover === 'easycon' ? null : 'easycon' })} data-testid="chip-easycon" aria-label="伊机控" aria-expanded={popover === 'easycon'} title={e.error}>
+        <I.pad s={15} /><span className="hide-sm">伊机控</span><span className={'dot ' + dot(e.status)} />
+        <b className="hide-xs">{e.status === 'connected' && e.port ? e.port : LINK_LABEL[e.status]}</b>
       </button>
-      <button className={'btn icon ' + (monitorOpen ? 'on' : 'ghost')} title="视频与日志（监视栏）" onClick={() => setUi({ videoOpen: !getState().ui.videoOpen })} data-testid="toggle-monitor">
-        <I.layout s={16} />
-      </button>
-      <button ref={nRef} className="btn ghost icon" title="通知" onClick={() => setUi({ popover: popover === 'notify' ? null : 'notify' })} style={{ position: 'relative' }}>
-        <I.bell s={16} />
-        {notify.enabled && <span className="dot ok" style={{ position: 'absolute', top: 6, right: 6, width: 6, height: 6 }} />}
-      </button>
-      <button ref={hRef} className="btn ghost icon" title="帮助、日志与更新" onClick={() => setUi({ popover: popover === 'help' ? null : 'help' })} style={{ position: 'relative' }}>
-        <I.help s={16} />
-        {unseenWarn > 0 && <span className="tag warn" style={{ position: 'absolute', top: -2, right: -6, height: 16, padding: '0 5px', fontSize: 10 }}>{unseenWarn}</span>}
-      </button>
-
-      <Popover open={popover === 'video'} onClose={close} anchorRef={vRef} style={{ top: 44, right: 150, width: 340 }}>
-        <VideoPanel />
-      </Popover>
-      <Popover open={popover === 'easycon'} onClose={close} anchorRef={eRef} style={{ top: 44, right: 100, width: 320 }}>
-        <EasyConPanel />
-      </Popover>
-      <Popover open={popover === 'notify'} onClose={close} anchorRef={nRef} style={{ top: 44, right: 44, width: 320 }}>
-        <NotifyPanel />
-      </Popover>
-      <Popover open={popover === 'help'} onClose={close} anchorRef={hRef} style={{ top: 44, right: 8, width: 260 }}>
-        <HelpMenu />
-      </Popover>
+      {isDesktop && <button className="btn sm" onClick={onPreview}><I.ext s={13} />独立预览</button>}
+      <button className={'btn icon ' + (monitorOpen ? 'on' : 'ghost')} title="视频与日志（监视栏）" onClick={() => setUi({ videoOpen: !getState().ui.videoOpen })} data-testid="toggle-monitor"><I.layout s={16} /></button>
+      <>
+        <button ref={nRef} className="btn ghost icon" title="通知" onClick={() => setUi({ popover: popover === 'notify' ? null : 'notify' })} style={{ position: 'relative' }}>
+          <I.bell s={16} />{notify.enabled && <span className="dot ok" style={{ position: 'absolute', top: 6, right: 6, width: 6, height: 6 }} />}
+        </button>
+        <button ref={hRef} className="btn ghost icon" title="帮助、日志与更新" onClick={() => setUi({ popover: popover === 'help' ? null : 'help' })} style={{ position: 'relative' }}>
+          <I.help s={16} />{unseenWarn > 0 && <span className="tag warn" style={{ position: 'absolute', top: -2, right: -6, height: 16, padding: '0 5px', fontSize: 10 }}>{unseenWarn}</span>}
+        </button>
+        <Popover open={popover === 'notify'} onClose={close} anchorRef={nRef} style={{ top: 44, right: 44, width: 320 }}>{isDesktop ? <DesktopNotifyPanel /> : <NotifyPanel />}</Popover>
+        <Popover open={popover === 'help'} onClose={close} anchorRef={hRef} style={{ top: 44, right: 8, width: 260 }}><HelpMenu /></Popover>
+      </>
+      <Popover open={popover === 'video'} onClose={close} anchorRef={vRef} style={{ top: 44, right: 150, width: 'min(340px, calc(100vw - 162px))' }}><VideoPanel onPreview={onPreview} /></Popover>
+      <Popover open={popover === 'easycon'} onClose={close} anchorRef={eRef} style={{ top: 44, right: 100, width: 'min(320px, calc(100vw - 112px))' }}><EasyConPanel /></Popover>
     </header>
   );
 }
@@ -166,33 +153,68 @@ function RunBeacon() {
   );
 }
 
-function VideoPanel() {
-  const d = useStore((s) => s.devices);
-  const [dev, setDev] = useState(d.video.device ?? d.cameras[0] ?? '');
-  const [apiSel, setApi] = useState<'mf' | 'dshow' | 'auto' | 'obs'>(d.video.api ?? 'mf');
-  const v = d.video;
+const LINK_LABEL: Record<LinkStatus, string> = { disconnected: '未连接', connecting: '连接中', connected: '已连接', error: '连接错误' };
+
+function useDeviceAction() {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  const working = useRef(false);
+  const act = async (action: () => Promise<unknown>) => {
+    if (working.current) return;
+    working.current = true;
+    setPending(true);
+    setError('');
+    try {
+      await action();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      working.current = false;
+      setPending(false);
+    }
+  };
+  return { pending, error, act };
+}
+
+function DeviceTag({ status }: { status: LinkStatus }) {
+  return <span className={'tag ' + (status === 'connected' ? 'good' : status === 'error' ? 'bad' : '')}>{LINK_LABEL[status]}</span>;
+}
+
+function VideoPanel({ onPreview }: { onPreview: () => void }) {
+  const { video, cameras } = useStore((s) => s.devices);
+  const [selected, setSelected] = useState('');
+  const [apiSel, setApi] = useState<NonNullable<VideoState['api']>>(video.api ?? 'auto');
+  const { pending, error, act } = useDeviceAction();
+  useEffect(() => { if (isDesktop && !cameras.length) act(() => refreshDevices(apiSel)); }, []);
+  const device = cameras.includes(selected) ? selected : cameras.includes(video.device ?? '') ? video.device! : cameras[0] ?? '';
+  const connected = video.status === 'connected';
+  const busy = pending || video.status === 'connecting';
+  const changed = device !== video.device || apiSel !== video.api;
+  const message = error || video.error;
   return (
     <>
-      <div className="pop-h"><I.video s={15} />视频源<span className="sp" /><span className={'tag ' + (v.status === 'connected' ? 'good' : '')}>{v.status === 'connected' ? '已连接' : v.status === 'connecting' ? '连接中' : '未连接'}</span></div>
+      <div className="pop-h"><I.video s={15} />视频源<span className="sp" /><DeviceTag status={video.status} /></div>
       <div className="pop-b col" style={{ gap: 10 }}>
-        {v.status === 'connected' && <div className="dim" style={{ fontSize: 12 }}>{v.device} · {v.sourceWidth}×{v.sourceHeight} · {v.fps}fps</div>}
-        <div className="field"><label>采集设备</label>
-          <select className="sel" value={dev} onChange={(e) => setDev(e.target.value)}>{(d.cameras.length ? d.cameras : ['USB3.0 HD Video Capture', 'OBS Virtual Camera']).map((c) => <option key={c}>{c}</option>)}</select>
+        {connected && <div className="dim" style={{ fontSize: 12 }}>{[video.device, video.sourceWidth && video.sourceHeight ? `${video.sourceWidth}×${video.sourceHeight}` : '', video.fps ? `${video.fps}fps` : ''].filter(Boolean).join(' · ')}</div>}
+        {message && <div className="callout warn" role="alert">{message}</div>}
+        <div className="field"><label htmlFor="video-device">采集设备</label>
+          <div className="row"><select id="video-device" className="sel grow" value={device} disabled={busy || !cameras.length} onChange={(e) => setSelected(e.target.value)}>
+            {!cameras.length && <option value="">未发现视频设备</option>}
+            {cameras.map((camera) => <option key={camera} value={camera}>{camera}</option>)}
+          </select><button className="btn sm" disabled={pending} onClick={() => act(() => refreshDevices(apiSel))}>刷新</button></div>
         </div>
         <div className="field"><label>采集方式</label>
-          <Seg value={apiSel} onChange={setApi} options={[{ v: 'mf', l: 'Media Foundation' }, { v: 'dshow', l: 'DirectShow' }, { v: 'auto', l: '自动' }]} />
-          <span className="hint">优先 Media Foundation；设备不兼容时再试 DirectShow。</span>
+          <Seg value={apiSel} onChange={(next) => { setApi(next); act(() => refreshDevices(next)); }} options={[
+            { v: 'mf', l: 'Media Foundation' }, { v: 'dshow', l: 'DirectShow' }, { v: 'auto', l: '自动' },
+            ...(apiSel === 'obs' ? [{ v: 'obs' as const, l: 'OBS' }] : []),
+          ]} />
         </div>
-        <div className="row">
-          {v.status === 'connected' ? (
-            <button className="btn danger" onClick={() => api().request('devices.disconnectVideo', {})}>断开</button>
-          ) : (
-            <button className="btn primary" disabled={v.status === 'connecting'} onClick={() => api().request('devices.connectVideo', { device: dev || 'USB3.0 HD Video Capture', api: apiSel })}>{v.status === 'connecting' ? <Spinner /> : null}连接</button>
-          )}
+        <div className="row wrap">
+          {connected ? <button className="btn danger" disabled={pending} onClick={() => act(() => api().request('devices.disconnectVideo', {}))}>断开</button>
+            : <button className="btn primary" disabled={busy || !device} onClick={() => act(() => api().request('devices.connectVideo', { device, api: apiSel }))}>{busy && <Spinner />}连接</button>}
+          {(connected || video.device || video.status === 'error') && <button className="btn" disabled={busy || (!device && !video.device)} onClick={() => act(() => api().request('devices.reconnectVideo', device && changed ? { device, api: apiSel } : {}))}>{connected && changed && device ? '切换视频源' : '重连'}</button>}
           <span className="sp" />
-          <button className="btn ghost sm" onClick={() => { setUi({ popover: null }); window.open(location.href.split('#')[0] + '#/preview', 'preview', 'width=800,height=480'); }}>
-            独立预览 <I.ext s={13} />
-          </button>
+          <button className="btn ghost sm" onClick={() => { setUi({ popover: null }); onPreview(); }}>独立预览 <I.ext s={13} /></button>
         </div>
       </div>
     </>
@@ -200,33 +222,73 @@ function VideoPanel() {
 }
 
 function EasyConPanel() {
-  const d = useStore((s) => s.devices);
+  const { easycon, ports } = useStore((s) => s.devices);
   const pad = useStore((s) => s.ui.pad);
-  const rec = useStore((s) => s.script.recording);
-  const [port, setPort] = useState(d.easycon.port ?? d.ports[0] ?? 'COM3');
-  const e = d.easycon;
+  const recording = useStore((s) => s.script.recording ?? 'off');
+  const [selected, setSelected] = useState('');
+  const { pending, error, act } = useDeviceAction();
+  useEffect(() => { if (isDesktop && !ports.length) act(() => refreshDevices()); }, []);
+  const port = ports.includes(selected) ? selected : ports.includes(easycon.port ?? '') ? easycon.port! : ports[0] ?? '';
+  const connected = easycon.status === 'connected';
+  const busy = pending || easycon.status === 'connecting';
+  const changed = port !== easycon.port;
+  const message = error || easycon.error;
   return (
     <>
-      <div className="pop-h"><I.pad s={15} />伊机控<span className="sp" /><span className={'tag ' + (e.status === 'connected' ? 'good' : '')}>{e.status === 'connected' ? '已连接' : e.status === 'connecting' ? '连接中' : '未连接'}</span></div>
+      <div className="pop-h"><I.pad s={15} />伊机控<span className="sp" /><DeviceTag status={easycon.status} /></div>
       <div className="pop-b col" style={{ gap: 10 }}>
+        {message && <div className="callout warn" role="alert">{message}</div>}
         <div className="row">
-          <select className="sel grow" value={port} onChange={(ev) => setPort(ev.target.value)}>{(d.ports.length ? d.ports : ['COM3']).map((p) => <option key={p}>{p}</option>)}</select>
-          {e.status === 'connected' ? (
-            <button className="btn danger" onClick={() => api().request('devices.disconnectEasyCon', {})}>断开</button>
-          ) : (
-            <button className="btn primary" disabled={e.status === 'connecting'} onClick={() => api().request('devices.connectEasyCon', { port })}>{e.status === 'connecting' && <Spinner />}连接</button>
-          )}
+          <select className="sel grow" aria-label="串口" value={port} disabled={busy || !ports.length} onChange={(ev) => setSelected(ev.target.value)}>
+            {!ports.length && <option value="">未发现串口</option>}
+            {ports.map((p) => <option key={p} value={p}>{p}</option>)}
+          </select>
+          <button className="btn sm" disabled={pending} onClick={() => act(() => refreshDevices())}>刷新</button>
         </div>
-        {e.busyBy && <div className="callout"><I.info s={14} />正在运行{e.busyBy === 'editor' ? '脚本页的脚本' : e.busyBy === 'hunt' ? '定点任务脚本' : '任务脚本'}</div>}
+        <div className="row wrap">
+          {connected ? <button className="btn danger" disabled={pending} onClick={() => act(() => api().request('devices.disconnectEasyCon', {}))}>断开</button>
+            : <button className="btn primary" disabled={busy || !port} onClick={() => act(() => api().request('devices.connectEasyCon', { port }))}>{busy && <Spinner />}连接</button>}
+          {(connected || easycon.port || easycon.status === 'error') && <button className="btn" disabled={busy || (!port && !easycon.port)} onClick={() => act(() => api().request('devices.reconnectEasyCon', port && changed ? { port } : {}))}>{connected && changed && port ? '切换串口' : '重连'}</button>}
+        </div>
+        {easycon.busyBy && <div className="callout"><I.info s={14} />正在运行{easycon.busyBy === 'editor' ? '脚本页的脚本' : easycon.busyBy === 'hunt' ? '定点任务脚本' : '任务脚本'}</div>}
       </div>
       <div className="menu" style={{ borderTop: '1px solid var(--line)' }}>
-        <button disabled={e.status !== 'connected'} onClick={() => setUi({ pad: !pad, popover: null })}><I.pad s={15} />{pad ? '关闭虚拟手柄' : '打开虚拟手柄'}<small>Esc 切换</small></button>
+        <button disabled={!connected} onClick={() => setUi({ pad: !pad, popover: null })}><I.pad s={15} />{pad ? '关闭虚拟手柄' : '打开虚拟手柄'}<small>Esc 切换</small></button>
         <button onClick={() => setUi({ modal: 'keymap', popover: null })}><I.sliders s={15} />按键映射</button>
-        {rec !== 'off' && <button onClick={() => api().request('scripts.record', { action: 'stop' })}><I.rec s={12} className="bad-t" />停止录制</button>}
-        <button onClick={() => { setUi({ popover: null }); navigate('script'); }}><I.code s={15} />打开脚本</button>
+        {recording !== 'off' && <button disabled={pending} onClick={() => act(() => api().request('scripts.record', { action: 'stop' }))}><I.rec s={12} className="bad-t" />停止录制</button>}
+        <button onClick={() => navigate('script')}><I.code s={15} />打开脚本</button>
       </div>
     </>
   );
+}
+
+function DesktopNotifyPanel() {
+  const enabled = useStore((s) => s.notify.enabled);
+  const { act, error, pending } = useDeviceAction();
+  useEffect(() => {
+    act(async () => {
+      const settings = await api().request('notify.getSettings', {});
+      setState(() => ({ notify: settings }));
+    });
+  }, []);
+  return <>
+    <div className="pop-h"><I.bell s={15} />系统通知</div>
+    <div className="pop-b col" style={{ gap: 10 }}>
+      {error && <div className="callout warn" role="alert">{error}</div>}
+      <label className="chk"><input type="checkbox" checked={enabled} disabled={pending} onChange={(event) => {
+        const next = event.target.checked;
+        act(async () => {
+          const settings = await api().request('notify.saveSettings', { enabled: next });
+          setState(() => ({ notify: settings }));
+        });
+      }} />任务结束时发送系统通知</label>
+      <button className="btn sm" disabled={pending} onClick={() => act(async () => {
+        const result = await api().request('notify.test', {});
+        if (!result.ok) throw new Error(result.error ?? '无法发送系统通知');
+        toast('已发送测试通知', 'good');
+      })}>发送测试</button>
+    </div>
+  </>;
 }
 
 function NotifyPanel() {
@@ -255,20 +317,27 @@ function HelpMenu() {
   return (
     <div className="menu">
       <button onClick={() => openLog()}><I.log s={15} />完整日志{unseen > 0 && <span className="tag warn" style={{ marginLeft: 'auto' }}>{unseen} 条警告</span>}</button>
-      <button onClick={() => { toast('样例：将打开 logs/ 目录'); setUi({ popover: null }); }}><I.folder s={15} />打开日志目录</button>
+      <button onClick={() => {
+        if (isDesktop) api().request('app.openLogs', {}).catch((err: unknown) => toast(errorText(err), 'error'));
+        else toast('样例：将打开 logs/ 目录');
+        setUi({ popover: null });
+      }}><I.folder s={15} />打开日志目录</button>
       <hr />
       <button onClick={() => setUi({ modal: 'update', popover: null })}><I.update s={15} />检查更新…</button>
-      <button onClick={() => setState((s) => ({ autoUpdate: !s.autoUpdate }))}><I.check s={15} style={{ opacity: auto ? 1 : 0 }} />启动时自动检查更新</button>
-      <button onClick={() => setUi({ modal: 'scale', popover: null })}><I.fit s={15} />界面缩放<small>Ctrl ± / 0</small></button>
+      {!isDesktop && <button onClick={() => setState((s) => ({ autoUpdate: !s.autoUpdate }))}><I.check s={15} style={{ opacity: auto ? 1 : 0 }} />启动时自动检查更新</button>}
+      {!isDesktop && <button onClick={() => setUi({ modal: 'scale', popover: null })}><I.fit s={15} />界面缩放<small>Ctrl ± / 0</small></button>}
       <hr />
-      <button onClick={() => { window.open('https://github.com/XiaoyuBook/auto-bdsp-rng/blob/main/docs/USAGE.md', '_blank'); }}><I.help s={15} />使用指南<I.ext s={12} style={{ marginLeft: 'auto' }} /></button>
-      <button onClick={() => setUi({ modal: 'guide', popover: null })}><I.bell s={15} />QQ 通知教程</button>
+      <button onClick={() => {
+        if (isDesktop) api().request('app.openGuide', {}).catch((err: unknown) => toast(errorText(err), 'error'));
+        else window.open('https://github.com/XiaoyuBook/auto-bdsp-rng/blob/main/docs/USAGE.md', '_blank');
+      }}><I.help s={15} />使用指南<I.ext s={12} style={{ marginLeft: 'auto' }} /></button>
+      {!isDesktop && <button onClick={() => setUi({ modal: 'guide', popover: null })}><I.bell s={15} />QQ 通知教程</button>}
     </div>
   );
 }
 
 // ───────────────────────── 监视栏：视频 + 日志 ─────────────────────────
-export function Monitor({ logOnly, onCollapse }: { logOnly?: boolean; onCollapse?: () => void }) {
+export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean; onCollapse?: () => void; onPreview: () => void }) {
   const collapse = onCollapse && (
     <button className="btn ghost xs" title="收起监看栏（右侧边缘可再展开）" aria-label="收起监看栏" onClick={onCollapse} data-testid="mon-collapse">
       <I.chevron s={13} />
@@ -307,7 +376,7 @@ export function Monitor({ logOnly, onCollapse }: { logOnly?: boolean; onCollapse
         {stoppedPreserved && <span className="tag gold">已保留停机画面</span>}
         <span className="sp" />
         <label className="chk" style={{ fontSize: 12 }}><input type="checkbox" checked={showBoxes} onChange={(e) => setUi({ showBoxes: e.target.checked })} />识别框</label>
-        <button className="btn ghost xs" title="独立预览窗口" onClick={() => window.open(location.href.split('#')[0] + '#/preview', 'preview', 'width=800,height=480')}><I.ext s={13} /></button>
+        <button className="btn ghost xs" title="独立预览窗口" onClick={onPreview}><I.ext s={13} /></button>
         {collapse}
       </div>
       <div className="mon-video" style={{ aspectRatio: '16 / 9' }}>
@@ -386,23 +455,49 @@ export function LogModal() {
   const ctx = useStore((s) => s.ui.logContext);
   const live = useStore((s) => s.logs);
   const [rows, setRows] = useState<LogEntry[]>([]);
+  const [error, setError] = useState('');
   const [q, setQ] = useState('');
   const [lv, setLv] = useState<'all' | 'warn'>('all');
   const [scope, setScope] = useState<'round' | 'all'>(ctx?.runId ? 'round' : 'all');
+  const [exporting, setExporting] = useState(false);
+  const query: Commands['logs.query']['req'] = {
+    runId: scope === 'round' ? ctx?.runId : undefined,
+    round: scope === 'round' ? ctx?.round : undefined,
+    sources: ctx?.source ? [ctx.source as LogSource] : undefined,
+    q: q || undefined, minLevel: lv === 'warn' ? 'warn' : undefined,
+    limit: 10000,
+  };
   useEffect(() => {
-    api().request('logs.query', { runId: scope === 'round' ? ctx?.runId : undefined, round: scope === 'round' ? ctx?.round : undefined, sources: ctx?.source ? [ctx.source as LogSource] : undefined, q: q || undefined, limit: 10000 }).then(setRows);
-  }, [ctx, q, scope, live.length]);
+    let active = true;
+    api().request('logs.query', query)
+      .then((entries) => { if (active) { setRows(entries); setError(''); } })
+      .catch((err: unknown) => { if (active) setError(errorText(err)); });
+    return () => { active = false; };
+  }, [ctx, q, lv, scope, live.length]);
   const shown = lv === 'warn' ? rows.filter((r) => r.level === 'warn' || r.level === 'error') : rows;
   const text = () => shown.map((l) => `${fmtClock(l.ts)} [${SRC_LABEL[l.source]}]${l.round ? ` #${l.round}` : ''} ${l.text}`).join('\n');
+  const exportLogs = async () => {
+    if (!isDesktop) {
+      downloadText(`日志_${ctx?.runId ?? 'session'}.txt`, text(), 'text/plain;charset=utf-8');
+      return;
+    }
+    setExporting(true);
+    try {
+      const result = await api().request('logs.export', query);
+      if ('path' in result) toast(`已导出 ${result.rows} 条日志`, 'good');
+    } catch (err) { setError(errorText(err)); }
+    finally { setExporting(false); }
+  };
   return (
     <Modal title={<>完整日志 {scope === 'round' && ctx?.runId && <span className="tag sig" style={{ marginLeft: 8 }}>运行 {ctx.runId} · 第 {ctx.round} 轮</span>}</>} onClose={() => setUi({ modal: null })} width={860} height="82vh"
-      footer={<><span className="dim" style={{ marginRight: 'auto', fontSize: 12 }}>{shown.length} 条 · 关闭窗口不会停止日志采集</span><button className="btn sm" onClick={() => copyText(text()).then(() => toast('已复制', 'good'))}><I.copy s={13} />复制</button><button className="btn sm" onClick={() => downloadText(`日志_${ctx?.runId ?? 'session'}.txt`, text(), 'text/plain;charset=utf-8')}><I.download s={13} />导出</button></>}>
+      footer={<><span className="dim" style={{ marginRight: 'auto', fontSize: 12 }}>{shown.length} 条 · 关闭窗口不会停止日志采集</span><button className="btn sm" onClick={() => copyText(text()).then(() => toast('已复制', 'good'))}><I.copy s={13} />复制</button><button className="btn sm" disabled={exporting} onClick={exportLogs}><I.download s={13} />导出</button></>}>
       <div className="col" style={{ height: '100%' }}>
         <div className="row wrap">
           {ctx?.runId && <Seg value={scope} onChange={setScope} options={[{ v: 'round', l: '本轮' }, { v: 'all', l: '整个会话' }]} />}
           <Seg value={lv} onChange={setLv} options={[{ v: 'all', l: '全部级别' }, { v: 'warn', l: '仅警告/错误' }]} />
           <div className="row grow" style={{ position: 'relative' }}><I.search s={14} className="dim" style={{ position: 'absolute', left: 9 }} /><input className="inp grow" style={{ paddingLeft: 28 }} placeholder="搜索关键词" value={q} onChange={(e) => setQ(e.target.value)} /></div>
         </div>
+        {error && <div className="callout warn" role="alert">{error}</div>}
         <div className="tbl-wrap" style={{ flex: 1, padding: '4px 0' }} data-testid="log-modal-list">
           {shown.map((l) => <LogLine key={l.id} l={l} withRound />)}
           {!shown.length && <div className="empty">没有符合条件的日志</div>}
@@ -413,18 +508,29 @@ export function LogModal() {
 }
 
 export function UpdateModal() {
-  const [st, setSt] = useState<null | { latest: string; current: string; hasUpdate: boolean; notes: string }>(null);
+  const [result, setResult] = useState<Commands['app.checkUpdate']['res'] | null>(null);
+  const [error, setError] = useState('');
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    api().request('app.checkUpdate', {}).then(setSt);
-  }, []);
+    let active = true;
+    setResult(null);
+    setError('');
+    api().request('app.checkUpdate', {}).then((value) => { if (active) setResult(value); })
+      .catch((err: unknown) => { if (active) setError(errorText(err)); });
+    return () => { active = false; };
+  }, [attempt]);
+  const failed = error || result?.error;
   return (
     <Modal title="检查更新" onClose={() => setUi({ modal: null })} width={440}
-      footer={st?.hasUpdate ? <><button className="btn ghost" onClick={() => setUi({ modal: null })}>稍后</button><button className="btn primary" onClick={() => { toast('样例：将下载增量包并在退出后由升级器替换'); setUi({ modal: null }); }}>下载并在退出时安装</button></> : undefined}>
-      {!st ? <div className="row"><Spinner />正在检查…</div> : (
+      footer={failed ? <button className="btn" onClick={() => setAttempt((value) => value + 1)}>重试</button> : result?.hasUpdate ?
+        <button className="btn primary" onClick={() => {
+          if (isDesktop) api().request('app.openRelease', {}).catch((err: unknown) => setError(errorText(err)));
+          else toast('样例发布页');
+        }}>查看发布页</button> : undefined}>
+      {failed ? <div className="callout warn" role="alert">{failed}</div> : !result ? <div className="row"><Spinner />正在检查…</div> : (
         <div className="col">
-          <div>当前 <b className="mono">{st.current}</b> · 最新 <b className="mono">{st.latest}</b></div>
-          <pre className="callout" style={{ margin: 0, whiteSpace: 'pre-wrap', fontFamily: 'inherit' }}>{st.notes}</pre>
-          <div className="dim" style={{ fontSize: 12 }}>增量包校验 SHA-256；你修改过的脚本、日志、配置和眼图不会被覆盖。</div>
+          <div>当前 <b className="mono">{result.current}</b> · 最新 <b className="mono">{result.latest}</b></div>
+          <pre className="callout" style={{ margin: 0, whiteSpace: 'pre-wrap', fontFamily: 'inherit' }}>{result.notes}</pre>
         </div>
       )}
     </Modal>
@@ -444,13 +550,65 @@ export function ScaleModal() {
 }
 
 export function KeymapModal() {
+  return isDesktop ? <DesktopKeymapModal /> : <SampleKeymapModal />;
+}
+
+function DesktopKeymapModal() {
+  const [mapping, setMapping] = useState<Record<string, string> | null>(null);
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [selected, setSelected] = useState<string | null>(null);
+  const buttonNames = ['A', 'B', 'X', 'Y', 'L', 'R', 'ZL', 'ZR', 'LCLICK', 'RCLICK', 'UP', 'DOWN', 'LEFT', 'RIGHT', 'HOME', 'MINUS', 'PLUS', 'CAPTURE'];
+  useEffect(() => {
+    let active = true;
+    api().request('controller.getKeymap', {}).then(({ mapping: current }) => {
+      if (!active) return;
+      setMapping(current);
+      setState(() => ({ keymap: current }));
+    }).catch((err: unknown) => { if (active) setError(errorText(err)); });
+    return () => { active = false; };
+  }, []);
+  const save = async () => {
+    if (!mapping) return;
+    setSaving(true);
+    try {
+      const result = await api().request('controller.saveKeymap', { mapping });
+      setState(() => ({ keymap: result.mapping }));
+      setUi({ modal: null });
+    } catch (err) { setError(errorText(err)); }
+    finally { setSaving(false); }
+  };
+  return <Modal title="按键映射" onClose={() => setUi({ modal: null })} width={470}
+    footer={<button className="btn primary" disabled={!mapping || saving} onClick={save}>保存映射</button>}>
+    <p className="dim" style={{ marginTop: 0 }}>选择手柄按键，再按要绑定的键盘键。</p>
+    {error && <div className="callout warn" role="alert">{error}</div>}
+    {mapping && <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2,minmax(0,1fr))', gap: 6 }}>
+      {buttonNames.map((button) => {
+        const assigned = Object.entries(mapping).filter(([, mapped]) => mapped === button).map(([keyboard]) => keyboard);
+        const remove = () => Object.fromEntries(Object.entries(mapping).filter(([, mapped]) => mapped !== button));
+        return <div className="row" key={button}>
+          <button className="btn sm grow" aria-label={`绑定 ${button}`} onClick={() => setSelected(button)} onKeyDown={(event) => {
+            if (selected !== button || event.key === 'Escape' || event.ctrlKey || event.altKey || event.metaKey || ['Control', 'Shift', 'Alt', 'Meta', 'Tab'].includes(event.key)) return;
+            event.preventDefault();
+            const key = event.key.toLowerCase();
+            setMapping({ ...remove(), [key]: button });
+            setSelected(null);
+          }}>{button} · {selected === button ? '按键…' : assigned.join(' / ') || '未绑定'}</button>
+          <button className="btn ghost sm icon" aria-label={`清除 ${button}`} disabled={!assigned.length} onClick={() => setMapping(remove())}><I.x s={12} /></button>
+        </div>;
+      })}
+    </div>}
+  </Modal>;
+}
+
+function SampleKeymapModal() {
   const keys: Array<[string, string]> = [['A', 'L'], ['B', 'K'], ['X', 'I'], ['Y', 'J'], ['L', 'Q'], ['R', 'E'], ['ZL', '1'], ['ZR', '3'], ['十字 ↑', '↑'], ['十字 ↓', '↓'], ['十字 ←', '←'], ['十字 →', '→'], ['左摇杆', 'W A S D'], ['HOME', 'H'], ['+', 'Enter'], ['−', 'Backspace'], ['截图', 'C']];
   return (
     <Modal title="按键映射" onClose={() => setUi({ modal: null })} width={460}>
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px 18px' }}>
         {keys.map(([a, b]) => <div key={a} className="row" style={{ borderBottom: '1px dashed var(--line)', padding: '4px 0' }}><span className="grow">{a}</span><kbd>{b}</kbd></div>)}
       </div>
-      <div className="dim" style={{ fontSize: 12, marginTop: 10 }}>右键某行可删除映射。<kbd>Esc</kbd> 在启用与待机间切换，<kbd>Ctrl</kbd>+<kbd>Esc</kbd> 彻底关闭手柄。</div>
+      <div className="dim" style={{ fontSize: 12, marginTop: 10 }}><kbd>Esc</kbd> 在启用与待机间切换，<kbd>Ctrl</kbd>+<kbd>Esc</kbd> 彻底关闭手柄。</div>
     </Modal>
   );
 }
@@ -468,36 +626,117 @@ export function GuideModal() {
   );
 }
 
-/** 虚拟手柄浮窗：显示实际发送的按键 */
+const PAD_KEYS: Record<string, string> = {
+  l: 'A', k: 'B', i: 'X', j: 'Y', q: 'L', e: 'R', '1': 'ZL', '3': 'ZR',
+  arrowup: 'UP', arrowdown: 'DOWN', arrowleft: 'LEFT', arrowright: 'RIGHT',
+  h: 'HOME', enter: 'PLUS', backspace: 'MINUS', c: 'CAPTURE',
+};
+
+/** 虚拟手柄浮窗（键盘和指针共用同一按键状态）。 */
 export function VirtualPad() {
   const on = useStore((s) => s.ui.pad);
+  const savedKeymap = useStore((s) => s.keymap);
+  useEffect(() => {
+    if (!isDesktop || !on || savedKeymap) return;
+    let active = true;
+    api().request('controller.getKeymap', {}).then(({ mapping }) => {
+      if (active) setState(() => ({ keymap: mapping }));
+    }).catch((err: unknown) => { if (active) toast(errorText(err), 'error'); });
+    return () => { active = false; };
+  }, [on, savedKeymap]);
   const [active, setActive] = useState(true);
-  const [pressed, setPressed] = useState<string | null>(null);
-  const [pos, setPos] = useState({ x: window.innerWidth - 220, y: window.innerHeight - 260 });
+  const [display, setDisplay] = useState<string[]>([]);
+  const [pos, setPos] = useState({ x: Math.max(0, window.innerWidth - 220), y: Math.max(0, window.innerHeight - 260) });
   const drag = useRef<{ x: number; y: number } | null>(null);
+  const pressed = useRef(new Map<string, string>());
+  const queue = useRef(Promise.resolve());
+  const request = (action: () => Promise<void>) => {
+    if (!isDesktop) return;
+    queue.current = queue.current.then(action).catch((err: unknown) => {
+      if (getState().devices.easycon.status === 'connected') toast(errorText(err), 'error');
+    });
+  };
+  const release = () => {
+    if (!pressed.current.size) return;
+    pressed.current.clear();
+    setDisplay([]);
+    request(() => api().request('controller.release', {}));
+  };
+  const press = (input: string, key: string) => {
+    if (pressed.current.has(input)) return;
+    const held = [...pressed.current.values()].includes(key);
+    pressed.current.set(input, key);
+    setDisplay([...pressed.current.values()]);
+    if (!held) request(() => api().request('controller.key', { key, pressed: true }));
+  };
+  const lift = (input: string) => {
+    const key = pressed.current.get(input);
+    if (!key) return;
+    pressed.current.delete(input);
+    const held = [...pressed.current.values()];
+    setDisplay(held);
+    if (!held.includes(key)) request(() => api().request('controller.key', { key, pressed: false }));
+  };
   useEffect(() => {
     if (!on) return;
-    const k = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && e.ctrlKey) return setUi({ pad: false });
-      if (e.key === 'Escape' && !getState().ui.modal && !getState().framing) setActive((a) => !a);
+    const down = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && event.ctrlKey) return setUi({ pad: false });
+      const { ui, framing } = getState();
+      if (event.key === 'Escape' && !ui.modal && !ui.popover && !framing) {
+        if (!event.repeat) setActive((value) => !value);
+        event.preventDefault();
+        return;
+      }
+      if (!isDesktop || !active || ui.modal || ui.popover || framing || event.altKey || event.ctrlKey || event.metaKey) return;
+      if ((event.target as HTMLElement | null)?.closest('input, textarea, select, button, [contenteditable=true]')) return;
+      const key = (savedKeymap ?? PAD_KEYS)[event.key.toLowerCase()];
+      if (!key) return;
+      event.preventDefault();
+      press(`key-${event.code}`, key);
     };
-    document.addEventListener('keydown', k);
-    return () => document.removeEventListener('keydown', k);
-  }, [on]);
+    const up = (event: KeyboardEvent) => lift(`key-${event.code}`);
+    const visibility = () => { if (document.hidden) release(); };
+    document.addEventListener('keydown', down);
+    document.addEventListener('keyup', up);
+    document.addEventListener('visibilitychange', visibility);
+    window.addEventListener('blur', release);
+    return () => {
+      release();
+      document.removeEventListener('keydown', down);
+      document.removeEventListener('keyup', up);
+      document.removeEventListener('visibilitychange', visibility);
+      window.removeEventListener('blur', release);
+    };
+  }, [on, active, savedKeymap]);
   if (!on) return null;
-  const b = (l: string) => <button className={pressed === l ? 'on' : ''} onPointerDown={() => setPressed(l)} onPointerUp={() => setPressed(null)}>{l}</button>;
+  const button = (key: string, label = key) => key ? <button type="button" className={display.includes(key) ? 'on' : ''} aria-label={key}
+    onPointerDown={(event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      event.currentTarget.setPointerCapture(event.pointerId);
+      press(`pointer-${event.pointerId}`, key);
+    }}
+    onPointerUp={(event) => lift(`pointer-${event.pointerId}`)}
+    onPointerCancel={(event) => lift(`pointer-${event.pointerId}`)}
+    onLostPointerCapture={(event) => lift(`pointer-${event.pointerId}`)}
+    onKeyDown={(event) => {
+      if (event.key !== ' ' && event.key !== 'Enter') return;
+      event.preventDefault();
+      press(`key-${event.code}`, key);
+    }}>{label}</button> : <span />;
   return (
-    <div className="vpad" style={{ left: pos.x, top: pos.y }}
-      onPointerDown={(e) => { if (e.button === 2) { drag.current = { x: e.clientX - pos.x, y: e.clientY - pos.y }; (e.target as HTMLElement).setPointerCapture(e.pointerId); } }}
-      onPointerMove={(e) => drag.current && setPos({ x: e.clientX - drag.current.x, y: e.clientY - drag.current.y })}
-      onPointerUp={() => (drag.current = null)}
-      onContextMenu={(e) => e.preventDefault()}>
+    <div className="vpad" style={{ left: pos.x, top: pos.y }} aria-label="虚拟手柄"
+      onPointerDown={(event) => { if (event.button === 2) { drag.current = { x: event.clientX - pos.x, y: event.clientY - pos.y }; event.currentTarget.setPointerCapture(event.pointerId); } }}
+      onPointerMove={(event) => drag.current && setPos({ x: event.clientX - drag.current.x, y: event.clientY - drag.current.y })}
+      onPointerUp={() => { drag.current = null; }}
+      onPointerCancel={() => { drag.current = null; }}
+      onContextMenu={(event) => event.preventDefault()}>
       <div className="row" style={{ marginBottom: 8, fontSize: 12 }}>
-        <span className={'dot ' + (active ? 'sig' : '')} />{active ? '键盘控制中' : '待机（按键透传）'}<span className="sp" />
-        <button className="btn ghost xs" style={{ height: 20 }} onClick={() => setUi({ pad: false })}><I.x s={12} /></button>
+        <span className={'dot ' + (active ? 'sig' : '')} />{active ? '键盘控制中' : '键盘待机'}<span className="sp" />
+        <button className="btn ghost xs" style={{ height: 20 }} onClick={() => setUi({ pad: false })} aria-label="关闭虚拟手柄"><I.x s={12} /></button>
       </div>
-      <div className="vpad-g">{b('ZL')}{b('')}{b('ZR')}{b('L')}{b('HOME')}{b('R')}</div>
-      <div className="vpad-g" style={{ marginTop: 6 }}>{b('↑')}{b('X')}{b('')}{b('←')}{b('Y')}{b('A')}{b('↓')}{b('B')}{b('→')}</div>
+      <div className="vpad-g">{button('ZL')}{button('HOME')}{button('ZR')}{button('L')}{button('CAPTURE', '截图')}{button('R')}{button('MINUS', '−')}{button('')}{button('PLUS', '+')}</div>
+      <div className="vpad-g" style={{ marginTop: 6 }}>{button('UP', '↑')}{button('X')}{button('')}{button('LEFT', '←')}{button('Y')}{button('A')}{button('DOWN', '↓')}{button('B')}{button('RIGHT', '→')}</div>
       <div className="dim" style={{ fontSize: 10.5, marginTop: 6 }}>Esc 启用/待机 · 右键拖动 · Ctrl+Esc 关闭</div>
     </div>
   );
@@ -525,8 +764,8 @@ export function CommandPalette() {
     { l: '连接视频源', k: '设备', go: () => setUi({ popover: 'video' }) },
     { l: '连接伊机控', k: '设备', go: () => setUi({ popover: 'easycon' }) },
     { l: '虚拟手柄', k: '设备', go: () => setUi({ pad: !getState().ui.pad }) },
-    { l: '完整日志', k: '帮助', go: () => openLog() },
-    { l: '检查更新', k: '帮助', go: () => setUi({ modal: 'update' }) },
+      { l: '完整日志', k: '帮助', go: () => openLog() },
+      { l: '检查更新', k: '帮助', go: () => setUi({ modal: 'update' }) },
     { l: '通知设置', k: '帮助', go: () => setUi({ popover: 'notify' }) },
   ];
   const shown = items.filter((x) => !q || x.l.includes(q) || x.k.includes(q));

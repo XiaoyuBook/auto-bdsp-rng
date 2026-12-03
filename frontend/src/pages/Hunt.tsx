@@ -1,3 +1,4 @@
+import { errorText } from '../lib/frames';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DelayStrategy, HuntConfig, HuntScriptSlot, PreflightItem, StartPoint, TargetFilter } from '../contract/types';
 import { api, beginSeedEdit, clearFix, dismissTask, missingRequired, requestFix, setState, shallow, stopTask, toast, useStore, getState } from '../store';
@@ -21,13 +22,20 @@ export function HuntPage() {
   const [cfg, setCfg] = useState<HuntConfig | null>(null);
   const [savedJson, setSavedJson] = useState('');
   const connected = useStore((s) => s.connected);
+  const [loadError, setLoadError] = useState('');
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     if (!connected) return;
-    api().request('hunt.getConfig', {}).then((c) => {
-      setCfg(c);
-      setSavedJson(JSON.stringify(c));
-    });
-  }, [connected, task?.runId]);
+    let active = true;
+    api().request('hunt.getConfig', {}).then((config) => {
+      if (!active) return;
+      setCfg(config);
+      setLoadError('');
+      setSavedJson(JSON.stringify(config));
+    }).catch((error: unknown) => { if (active) setLoadError(errorText(error)); });
+    return () => { active = false; };
+  }, [connected, attempt]);
+  if (!cfg && loadError) return <div className="page"><div className="callout warn" role="alert">{loadError}<button className="btn sm" onClick={() => { setLoadError(''); setAttempt((value) => value + 1); }}>重试</button></div></div>;
   if (!cfg) return <div className="page"><Spinner /></div>;
   if (showRun) return <HuntRun cfg={cfg} />;
   return <HuntConfigView cfg={cfg} setCfg={setCfg} dirty={JSON.stringify(cfg) !== savedJson} onSaved={() => setSavedJson(JSON.stringify(cfg))} />;
@@ -35,8 +43,12 @@ export function HuntPage() {
 
 // ════════════════════════════ 配置 ════════════════════════════
 function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setCfg: (c: HuntConfig) => void; dirty: boolean; onSaved: () => void }) {
-  const preflight = useStore((s) => s.preflight.hunt);
+  const [preflight, setPreflight] = useState<PreflightItem[]>([]);
   const fix = useStore((s) => s.fixRequest);
+  const otherTask = useStore((s) => s.task?.status !== 'stopped' && !!s.task);
+  const [preflightError, setPreflightError] = useState('');
+  const [checkedConfig, setCheckedConfig] = useState<HuntConfig | null>(null);
+  const [preflightAttempt, setPreflightAttempt] = useState(0);
   const devices = useStore((s) => s.devices, shallow);
   const [starting, setStarting] = useState(false);
   const [focusSlot, setFocusSlot] = useState<{ slot: string; seq: number } | null>(null);
@@ -53,9 +65,16 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
 
   // 配置或设备变化 → 请求后端重算启动检查
   useEffect(() => {
-    const id = setTimeout(() => api().request('hunt.preflight', { config: cfg }), 120);
-    return () => clearTimeout(id);
-  }, [cfg, devices.video.status, devices.easycon.status, framing, seedCfgs]);
+    let active = true;
+    setCheckedConfig(null);
+    setPreflightError('');
+    const id = window.setTimeout(() => {
+      api().request('hunt.preflight', { config: cfg })
+        .then((items) => { if (active) { setPreflight(items); setCheckedConfig(cfg); } })
+        .catch((error: unknown) => { if (active) setPreflightError(errorText(error)); });
+    }, 120);
+    return () => { active = false; clearTimeout(id); };
+  }, [cfg, devices.video.status, devices.easycon.status, framing, seedCfgs, preflightAttempt]);
 
   // 处理“去补齐”
   useEffect(() => {
@@ -79,16 +98,19 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
       await api().request('hunt.saveConfig', { config: cfg });
       onSaved();
       await api().request('hunt.start', { config: cfg });
-    } catch (e) {
-      toast(String((e as Error).message ?? e), 'error');
+    } catch (error) {
+      toast(errorText(error), 'error');
+      setPreflightAttempt((value) => value + 1);
     } finally {
       setStarting(false);
     }
   };
   const save = async () => {
-    await api().request('hunt.saveConfig', { config: cfg });
-    onSaved();
-    toast('已保存任务配置', 'good');
+    try {
+      await api().request('hunt.saveConfig', { config: cfg });
+      onSaved();
+      toast('已保存任务配置', 'good');
+    } catch (error) { toast(errorText(error), 'error'); }
   };
 
   const stepState = (ids: string[]) => {
@@ -259,6 +281,8 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
           <div className="card launch-card">
             <div className="row">
               <b style={{ fontWeight: 500 }}>启动条件</b>
+            {otherTask && <div className="callout warn">另一个自动任务正在运行。</div>}
+            {preflightError && <div className="callout warn" role="alert">{preflightError}<button className="btn sm" onClick={() => setPreflightAttempt((value) => value + 1)}>重试检查</button></div>}
               <span className="sp" />
               <span className="dim" style={{ fontSize: 12 }}>{({ script: '从测种脚本开始', capture: '直接捕获 Seed', correction: '从校正开始' } as const)[cfg.start]}</span>
             </div>
@@ -286,7 +310,7 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
               <Seg value={cfg.loop.kind} onChange={(k) => set({ loop: k === 'count' ? { kind: 'count', count: (cfg.loop as any).count ?? 10 } : { kind: k } as any })} options={[{ v: 'once', l: '单次' }, { v: 'count', l: '指定次数' }, { v: 'infinite', l: '无限循环' }]} />
               {cfg.loop.kind === 'count' && <NumInput value={cfg.loop.count} min={1} max={9999} suffix="轮" onChange={(v) => set({ loop: { kind: 'count', count: v } })} />}
             </div>
-            <button className="btn primary lg" disabled={miss.length > 0 || starting} onClick={start} data-testid="start" title={miss.length ? `还差：${miss.map((m) => m.label).join('、')}` : undefined}>
+            <button className="btn primary lg" disabled={miss.length > 0 || starting || checkedConfig !== cfg || !!preflightError || otherTask} onClick={start} data-testid="start" title={miss.length ? `还差：${miss.map((m) => m.label).join('、')}` : undefined}>
               {starting ? <Spinner /> : <I.play s={15} />}
               开始{starter ? '御三家全自动' : ''}
             </button>
@@ -403,7 +427,15 @@ function RangePair({ lo, hi, min, max, onChange, nullable, label }: { lo: number
   );
 }
 
-function FilterModal({ species, index, isNew, value, onChange, onClose }: { species: number; index: number; isNew: boolean; value: TargetFilter; onChange: (f: TargetFilter) => void; onClose: () => void }) {
+export function FilterModal({ species, index, isNew, value, onChange, onClose, characteristics = CHARACTERISTICS }: {
+  species: number;
+  index: number;
+  isNew: boolean;
+  value: TargetFilter;
+  onChange: (f: TargetFilter) => void;
+  onClose: () => void;
+  characteristics?: string[][];
+}) {
   const [f, setF] = useState<TargetFilter>(value);
   const sp = speciesById.get(species);
   const ivMin = f.ivMin ?? [0, 0, 0, 0, 0, 0];
@@ -413,7 +445,7 @@ function FilterModal({ species, index, isNew, value, onChange, onClose }: { spec
   const height = f.height ?? [SIZE_RANGE.min, SIZE_RANGE.max];
   const weight = f.weight ?? [SIZE_RANGE.min, SIZE_RANGE.max];
   const natOpts = useMemo(() => natureOptions().map((o) => ({ value: o.value, label: o.label })), []);
-  const chOpts = useMemo(() => CHARACTERISTICS.flatMap((row, i) => row.map((c) => ({ value: c, group: `最高项：${STATS[i]}` }))), []);
+  const chOpts = useMemo(() => characteristics.flatMap((row, i) => row.map((c) => ({ value: c, group: `最高项：${STATS[i]}` }))), [characteristics]);
   const setAt = <T,>(arr: T[], i: number, v: T) => arr.map((x, j) => (j === i ? v : x));
   const preview = groupParts(f);
   return (
@@ -588,10 +620,7 @@ function HuntRun({ cfg }: { cfg: HuntConfig }) {
       setTimeout(() => toast('判闪阈值位于「时序与判闪」', 'info'), 100);
       return;
     }
-    if (a.kind === 'connectVideo') {
-      setState((st) => ({ ui: { ...st.ui, videoOpen: true } }));
-      return;
-    }
+    if (a.kind === 'pickScript' || a.kind === 'addTarget' || a.kind === 'enterSeed') dismissTask();
     requestFix(a);
   }, []);
 
@@ -671,7 +700,11 @@ function HuntRun({ cfg }: { cfg: HuntConfig }) {
           </div>
         </div>
       </div>
-      {delayOpen && <DelayModal cfg={cfg} onClose={() => setDelayOpen(false)} onChange={(d) => { api().request('hunt.saveConfig', { config: { ...cfg, delay: d } }); toast('delay 策略已更新，下一轮生效；本轮仍使用冻结值', 'good'); }} />}
+      {delayOpen && <DelayModal cfg={cfg} onClose={() => setDelayOpen(false)} onChange={(d) => {
+        api().request('hunt.saveConfig', { config: { ...cfg, delay: d } })
+          .then(() => toast('已保存 delay 设置', 'good'))
+          .catch((error: unknown) => toast(errorText(error), 'error'));
+      }} />}
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { Candidate, Phase, StopReport, TimelineItem } from '../contract/types';
 import { api, etaNow, navigate, openLog, type TaskView } from '../store';
+import { errorText } from '../lib/frames';
 import { fmtClock, fmtDuration, fmtElapsed, fmtInt, tid6 } from '../lib/format';
 import { I, Spinner } from './icons';
 import { IvCell, Seed, Shiny, Sprite, useNow } from './common';
@@ -244,11 +245,18 @@ const TONE: Record<string, string> = { reverseGuard: 'warn', shinyFound: 'warn',
 
 export function StopReportCard({ report, onBackToConfig, onFix }: { report: StopReport; onBackToConfig: () => void; onFix?: (a: StopReport['suggestions'][number]['action']) => void }) {
   const [cands, setCands] = useState<Candidate[]>([]);
+  const [error, setError] = useState('');
   useEffect(() => {
+    let active = true;
+    setCands([]);
+    setError('');
     if (!report.candidateIds.length) return;
-    api()
-      .request('records.candidates', { runId: report.runId, round: report.round, offset: 0, limit: 10000 })
-      .then((r) => setCands(r.rows.filter((c) => report.candidateIds.includes(c.id))));
+    Promise.all(report.candidateIds.map((candidateId) =>
+      api().request('records.candidates', { runId: report.runId, round: report.round, offset: 0, limit: 1, candidateId })
+    )).then((results) => {
+      if (active) setCands(results.flatMap((result) => result.rows));
+    }).catch((err: unknown) => { if (active) setError(errorText(err)); });
+    return () => { active = false; };
   }, [report]);
   const tone = TONE[report.code] ?? '';
   const Ic = tone === 'good' ? I.check : tone === 'warn' ? I.star : tone === 'bad' ? I.warn : I.stop;
@@ -276,6 +284,7 @@ export function StopReportCard({ report, onBackToConfig, onFix }: { report: Stop
           ))}
         </dl>
       )}
+      {error && <div className="callout warn" role="alert">{error}</div>}
       {cands.length > 0 && (
         <div style={{ padding: '12px 16px 0' }}>
           <div className="sec-t">触发保护的候选</div>
@@ -296,7 +305,7 @@ export function StopReportCard({ report, onBackToConfig, onFix }: { report: Stop
       )}
       <div className="report-f">
         <button className="btn" onClick={() => openLog({ runId: report.runId, round: report.round })} data-testid="open-round-log"><I.log s={14} />本轮日志</button>
-        <button className="btn" onClick={() => navigate('records', { runId: report.runId, round: report.round })}><I.history s={14} />轮次记录</button>
+        <button className="btn" onClick={() => navigate('records', { runId: report.runId, round: report.round, candidate: report.candidateIds[0] })}><I.history s={14} />轮次记录</button>
         {report.suggestions
           .filter((s) => s.action.kind !== 'openRecord')
           .map((s) => (
@@ -310,7 +319,7 @@ export function StopReportCard({ report, onBackToConfig, onFix }: { report: Stop
 }
 
 function Compare({ c }: { c: NonNullable<StopReport['evidence'][number]['compare']> }) {
-  const max = Math.max(c.threshold, c.measured) * 1.3;
+  const max = Math.max(1, c.threshold, c.measured) * 1.3;
   const th = (c.threshold / max) * 100;
   const me = (c.measured / max) * 100;
   return (

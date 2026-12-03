@@ -7,6 +7,7 @@ import { I, Spinner } from './icons';
 import { NumInput } from './common';
 import { scoreView } from './MatchScore';
 import { rectText } from '../lib/format';
+import { errorText } from '../lib/frames';
 
 const KIND_TEXT: Record<SeedConfigKind, string> = { normal: '普通', tid: 'TID', transition: '过场', starter: '御三家专用' };
 const NAME_RE = /^[\w\-.\u4e00-\u9fa5]+\.json$/;
@@ -16,7 +17,7 @@ export function useSeedConfigs() {
   const list = useStore((s) => s.seedConfigs);
   const connected = useStore((s) => s.connected);
   useEffect(() => {
-    if (connected && !list.length) refreshSeedConfigs();
+    if (connected && !list.length) refreshSeedConfigs().catch((err: unknown) => toast(errorText(err), 'error'));
   }, [connected]);
   return list;
 }
@@ -117,7 +118,10 @@ function SeedEditCard({ testId }: { testId: string }) {
   const overlay = useStore((s) => s.overlay);
   const framing = useStore((s) => s.framing);
   const { capture, result } = useStore((s) => ({ capture: s.capture, result: s.captureResult }), shallow);
+  const videoReady = useStore((s) => s.devices.video.status === 'connected');
   const [saving, setSaving] = useState(false);
+  const [previewError, setPreviewError] = useState('');
+  const [startingTest, setStartingTest] = useState(false);
   const [testAt, setTestAt] = useState<number | null>(null);
   const ref = useRef<HTMLDivElement>(null);
   const c = e.cfg;
@@ -131,10 +135,13 @@ function SeedEditCard({ testId }: { testId: string }) {
   // 按草稿计算匹配反馈（画布打开时由画布接管）
   useEffect(() => {
     if (framing) return;
+    let active = true;
     const t = setTimeout(() => {
-      api().request('config.previewRoi', { configId: previewId, roi: c.roi, threshold: c.threshold, templateDraftId: e.template?.draftId });
+      api().request('config.previewRoi', { configId: previewId, roi: c.roi, threshold: c.threshold, templateDraftId: e.template?.draftId })
+        .then(() => { if (active) setPreviewError(''); })
+        .catch((error: unknown) => { if (active) setPreviewError(errorText(error)); });
     }, 90);
-    return () => clearTimeout(t);
+    return () => { active = false; clearTimeout(t); };
   }, [c.roi, c.threshold, e.template, previewId, framing]);
 
   const nameErr =
@@ -159,9 +166,16 @@ function SeedEditCard({ testId }: { testId: string }) {
       setSaving(false);
     }
   };
-  const test = () => {
+  const test = async () => {
     setTestAt(Date.now());
-    api().request('capture.start', { configId: previewId, mode: c.kind === 'tid' ? 'tid' : 'seed' });
+    setStartingTest(true);
+    try {
+      await api().request('capture.start', { configId: previewId, mode: c.kind === 'tid' ? 'tid' : 'seed' });
+    } catch (err) {
+      toast(errorText(err), 'error');
+    } finally {
+      setStartingTest(false);
+    }
   };
   const testing = testAt !== null && !!capture;
   const testResult = testAt !== null && !capture && result && result.at >= testAt ? result : null;
@@ -236,6 +250,7 @@ function SeedEditCard({ testId }: { testId: string }) {
             <NumInput value={c.threshold} min={0.5} max={0.99} step={0.01} onChange={(v) => updateSeedEdit({ threshold: Math.round(v * 100) / 100 })} width={84} aria-label="匹配阈值" data-testid="seed-threshold" />
           </div>
         </div>
+        {previewError && <div className="callout warn" role="alert">{previewError}</div>}
         <div className="row live-score">
           <span className="dim">按草稿实时匹配</span>
           <b className={'num ' + sv.cls} title={sv.title} data-testid="seed-score">{sv.text}</b>
@@ -281,7 +296,7 @@ function SeedEditCard({ testId }: { testId: string }) {
         ) : testResult ? (
           <span className={'row ' + (testResult.ok ? 'good-t' : 'warn-t')} style={{ gap: 6, fontSize: 12 }} data-testid="seed-test-result">{testResult.ok ? <I.check s={13} /> : <I.warn s={13} />}{testResult.message}</span>
         ) : (
-          <button className="btn" onClick={test} data-testid="seed-test"><I.eye s={14} />测试捕捉</button>
+          <button className="btn" onClick={test} disabled={startingTest || !videoReady || !!capture || !base?.hasTemplate} title="使用已保存的配置捕捉 Seed" data-testid="seed-test">{startingTest ? <Spinner /> : <I.eye s={14} />}测试捕捉</button>
         )}
         <span className="sp" />
         {e.mode === 'edit' && base && base.usedBy.length > 1 && <span className="dim nowrap used-by" title={base.usedBy.join('、')}>影响 {base.usedBy.length} 个任务</span>}

@@ -1,7 +1,7 @@
 import { useSyncExternalStore, useRef, useCallback } from 'react';
 import type {
   Backend, BackendEvent, Candidate, Devices, FixAction, LogEntry, LoopMode, NamingResult, Phase, PreflightItem,
-  PreviewFrame, Progress, Rect, RoundSummary, ScriptRunState, SeedConfig, StartPoint, StopReport, TaskKind, TemplateDraft, TimelineItem, VideoOverlay,
+  PreviewFrame, Progress, Rect, RoundSummary, ScriptRunState, SeedConfig, StartPoint, VideoState, StopReport, TaskKind, TemplateDraft, TimelineItem, VideoOverlay,
 } from './contract/types';
 
 // ───────────────────────── 状态形状 ─────────────────────────
@@ -24,6 +24,7 @@ export interface TaskView {
   status: 'running' | 'stopping' | 'stopped';
   /** 用户点击停止后、后端回执前的本地标记 */
   stopRequestedAt?: number;
+  stopConfirmed?: boolean;
   round: number;
   phase: Phase;
   phaseLabel: string;
@@ -90,6 +91,7 @@ export interface AppState {
   connected: boolean;
   sample: boolean;
   version: string;
+  runtimeError?: string;
   devices: Devices;
   frame: PreviewFrame | null;
   overlay: VideoOverlay;
@@ -103,7 +105,7 @@ export interface AppState {
   recorded: string[];
   capture: { done: number; total: number; mode: string } | null;
   captureResult: { ok: boolean; message: string; seed0?: string; seed1?: string; seeds?: string[]; adv?: number; at: number } | null;
-  staticProgress: Record<string, { scanned: number; range: number; matched: number; done: boolean; cancelled?: boolean }>;
+  staticProgress: Record<string, Extract<BackendEvent, { type: 'static.progress' }>>;
   nav: Nav;
   framing: Framing | null;
   /** 已保存的 Seed 配置（所有选择器共用同一份） */
@@ -123,6 +125,7 @@ export interface AppState {
   };
   toasts: Toast[];
   notify: { enabled: boolean; qq?: string };
+  keymap: Record<string, string> | null;
   autoUpdate: boolean;
   uiScale: 'auto' | number;
 }
@@ -154,6 +157,7 @@ const initial: AppState = {
   ui: { videoOpen: false, popover: null, modal: null, pad: false, showBoxes: true },
   toasts: [],
   notify: { enabled: false },
+  keymap: null,
   autoUpdate: true,
   uiScale: 'auto',
 };
@@ -166,6 +170,8 @@ let backend: Backend | null = null;
 let toastId = 1;
 let navSeq = 1;
 let fixSeq = 1;
+let deviceRevision = 0;
+let seedConfigRequest: Promise<SeedConfig[]> | null = null;
 
 export function getState() {
   return state;
@@ -199,6 +205,18 @@ export const shallow = <T extends object>(a: T, b: T) => {
 export function api(): Backend {
   if (!backend) throw new Error('backend not connected');
   return backend;
+}
+
+export async function refreshDevices(captureApi?: VideoState['api']) {
+  const revision = deviceRevision;
+  const devices = await api().request('devices.list', { api: captureApi });
+  if (deviceRevision === revision) setState((s) => updateDevices(s, devices));
+}
+
+export function takeRecordedLines() {
+  const lines = state.recorded;
+  if (lines.length) setState(() => ({ recorded: [] }));
+  return lines;
 }
 
 // ───────────────────────── 动作 ─────────────────────────
@@ -235,10 +253,12 @@ export function clearFix() {
 }
 
 // ───────────── Seed 配置：共享列表、编辑草稿、眼睛画布 ─────────────
-export async function refreshSeedConfigs() {
-  const list = await api().request('config.listSeed', {});
-  setState(() => ({ seedConfigs: list }));
-  return list;
+export function refreshSeedConfigs() {
+  seedConfigRequest ??= api().request('config.listSeed', {}).then((list) => {
+    setState(() => ({ seedConfigs: list }));
+    return list;
+  }).finally(() => { seedConfigRequest = null; });
+  return seedConfigRequest;
 }
 
 function copyName(id: string, list: SeedConfig[]) {
@@ -279,8 +299,14 @@ export async function saveSeedEdit(): Promise<string | null> {
     templateDraftId: e.template?.draftId,
     copyTemplateFrom: e.mode === 'create' ? e.baseId : undefined,
   });
-  await refreshSeedConfigs();
-  setState(() => ({ seedEdit: null, seedSaved: { scope: e.scope, id: saved.id, seq: Date.now() } }));
+  setState((s) => ({
+    seedConfigs: s.seedConfigs.some((config) => config.id === saved.id)
+      ? s.seedConfigs.map((config) => config.id === saved.id ? saved : config)
+      : [...s.seedConfigs, saved],
+    seedEdit: s.seedEdit === e ? null : s.seedEdit,
+    seedSaved: { scope: e.scope, id: saved.id, seq: Date.now() },
+  }));
+  if (!state.seedEdit) api().request('config.previewRoi', { clear: true }).catch(() => {});
   return saved.id;
 }
 
@@ -342,8 +368,10 @@ export async function stopTask() {
   try {
     await api().request('task.stop', { runId: t.runId });
   } catch (e) {
-    setState((s) => ({ task: s.task && { ...s.task, status: 'running', stopRequestedAt: undefined } }));
-    toast('停止请求失败：' + String(e), 'error');
+    if (state.task?.runId === t.runId && state.task.status === 'stopping' && !state.task.stopConfirmed) {
+      setState((s) => ({ task: { ...s.task!, status: 'running', stopRequestedAt: undefined } }));
+      toast('停止请求失败：' + String(e), 'error');
+    }
   }
 }
 
@@ -352,13 +380,30 @@ export function dismissTask() {
 }
 
 // ───────────────────────── 事件归约 ─────────────────────────
+function updateDevices(s: AppState, devices: Devices): Partial<AppState> {
+  const { video, easycon } = devices;
+  const prior = s.devices.video;
+  const newVideo = video.status !== 'connected' || video.device !== prior.device || video.api !== prior.api
+    || (video.sourceId !== undefined && video.sourceId !== s.frame?.sourceId);
+  return {
+    devices,
+    ...(newVideo ? { frame: null, overlay: {} } : {}),
+    ...(easycon.status === 'connected' || !s.ui.pad ? {} : { ui: { ...s.ui, pad: false } }),
+  };
+}
+
 function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
   switch (e.type) {
     case 'hello':
-      return { connected: true, sample: e.sample, version: e.version };
+      return { connected: true, sample: e.sample, version: e.version, runtimeError: e.runtimeError };
     case 'devices':
-      return { devices: e.devices };
+    case 'device.status':
+      deviceRevision++;
+      return updateDevices(s, e.devices);
+    case 'frame.clear':
+      return { frame: null, overlay: {} };
     case 'frame':
+      if (s.devices.video.sourceId && e.frame.sourceId !== s.devices.video.sourceId) return {};
       return { frame: e.frame };
     case 'overlay':
       return { overlay: e.overlay };
@@ -381,7 +426,7 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       if (!t || t.runId !== e.summary.runId) return {};
       const history = t.summary && t.summary.round !== e.summary.round ? [...t.history.filter((h) => h.round !== t.summary!.round), t.summary] : t.history;
       return {
-        task: { ...t, round: e.summary.round, summary: e.summary, timeline: [], locked: undefined, researched: false, progress: undefined, capture: undefined, naming: undefined, history },
+        task: { ...t, round: e.summary.round, summary: e.summary, timeline: [], locked: undefined, researched: false, progress: undefined, capture: undefined, naming: undefined, tidMatches: undefined, history },
       };
     }
     case 'round.updated': {
@@ -397,7 +442,7 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
     }
     case 'progress': {
       const t = s.task;
-      if (!t || t.runId !== e.progress.runId) return {};
+      if (!t || t.runId !== e.progress.runId || t.round !== e.progress.round || t.status !== 'running') return {};
       const prev = t.progress;
       const waitStartAdv = prev && prev.round === e.progress.round && prev.targetAdv === e.progress.targetAdv ? prev.waitStartAdv : e.progress.currentAdv;
       return { task: { ...t, progress: { ...e.progress, receivedAt: Date.now(), waitStartAdv } } };
@@ -419,18 +464,18 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
     }
     case 'naming.result': {
       const t = s.task;
-      if (!t || t.runId !== e.result.runId) return {};
+      if (!t || t.runId !== e.result.runId || t.round !== e.result.round || t.status === 'stopped') return {};
       return { task: { ...t, naming: e.result } };
     }
     case 'tid.rows': {
       const t = s.task;
-      if (!t || t.runId !== e.runId) return {};
+      if (!t || t.runId !== e.runId || t.round !== e.round || t.status === 'stopped') return {};
       return { task: { ...t, tidMatches: e.matches } };
     }
     case 'run.stopping': {
       const t = s.task;
-      if (!t || t.runId !== e.runId) return {};
-      return { task: { ...t, status: 'stopping', stopRequestedAt: t.stopRequestedAt ?? Date.now() } };
+      if (!t || t.runId !== e.runId || t.status === 'stopped') return {};
+      return { task: { ...t, status: 'stopping', stopConfirmed: true, stopRequestedAt: t.stopRequestedAt ?? Date.now() } };
     }
     case 'run.stopped': {
       const t = s.task;
@@ -438,15 +483,21 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       return { task: { ...t, status: 'stopped', report: e.report, progress: undefined, phase: 'idle' } };
     }
     case 'capture.progress': {
+      const capture = { done: e.done, total: e.total, mode: e.mode };
       const t = s.task;
-      return { capture: { done: e.done, total: e.total, mode: e.mode }, task: t && t.status === 'running' ? { ...t, capture: { done: e.done, total: e.total, mode: e.mode } } : t };
+      if (e.runId !== undefined) {
+        if (!t || t.status !== 'running' || e.runId !== t.runId || e.round !== t.round) return {};
+        return { task: { ...t, capture } };
+      }
+      if (s.sample && t?.status === 'running' && t.phase === 'capture') return { task: { ...t, capture } };
+      return { capture };
     }
     case 'capture.result':
       return { captureResult: { ...e, at: Date.now() }, capture: null };
     case 'script.state':
       return { script: e.state };
     case 'script.recorded':
-      return { recorded: e.lines, recordedSeq: s.recordedSeq + 1 };
+      return { recorded: [...s.recorded, ...e.lines], recordedSeq: s.recordedSeq + 1 };
     case 'static.progress':
       return { staticProgress: { ...s.staticProgress, [e.jobId]: e } };
     case 'delay.estimate':
