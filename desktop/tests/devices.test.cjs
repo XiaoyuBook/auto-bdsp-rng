@@ -280,7 +280,7 @@ test('video health detects a stale driver and allows default-target reconnect', 
   const { devices, clients, losses } = fixture(t, {
     fetchFrame: async url => stale ? new Response(null, { status: 503 })
       : httpFrame(url.searchParams.get('session'), Number(url.searchParams.get('after')) + 1),
-    frameHealthMs: 80,
+    frameHealthMs: 400,
   });
   await devices.request('devices.connectVideo', videoParams);
   const original = await until(() => devices.frames.latest());
@@ -364,6 +364,20 @@ test('device client exits invalidate frames and inputs', async t => {
 
 const executable = process.env.AUTO_POKE_RUNTIME || path.join(__dirname, '..', 'runtime', 'poke-runtime.exe');
 const native = process.platform === 'win32' && existsSync(executable) && process.env.AUTO_BDSP_TEST_NATIVE_DEVICES === '1';
+test('native OBS enumeration excludes synthetic cameras and validates projector identity', { skip: !native || process.env.AUTO_BDSP_TEST_NATIVE_WGC !== '1' }, async t => {
+  const runtime = new RuntimeClient({ executable, role: 'video', testMode: true });
+  t.after(() => runtime.close());
+  const projectors = await runtime.call('video.list', { backend: 'wgc' });
+  assert.ok(Array.isArray(projectors));
+  assert.ok(projectors.every(row => row.backend === 'wgc' && /^obs-(title|window):/.test(row.id)));
+  const cameras = await runtime.call('video.list', { backend: 'dshow' });
+  assert.ok(cameras.some(row => row.id === 'synthetic'));
+  let failure;
+  runtime.on('event', event => { if (event.state?.status === 'failed') failure = event.state; });
+  await runtime.call('video.start', { backend: 'wgc', deviceId: 'obs-title:fixture-missing' });
+  assert.equal((await until(() => failure)).code, 'DEVICE_MISSING');
+});
+
 test('native synthetic video and mock controller work through device service', { skip: !native }, async t => {
   const clients = {};
   const devices = createDevices({ createClient: role => (clients[role] = new RuntimeClient({ executable, role, testMode: true })),

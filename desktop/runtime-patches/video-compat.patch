@@ -103,10 +103,10 @@ index 50756c5..c686113 100644
                      {"previewUrl","http://127.0.0.1:"+std::to_string(port_)+"/preview?token="+httplib::detail::encode_url(token_)+"&session="+httplib::detail::encode_url(frame->session)}});
 diff --git a/runtime/src/obs_window_capture.cpp b/runtime/src/obs_window_capture.cpp
 new file mode 100644
-index 0000000..7175c1d
+index 0000000..db8a958
 --- /dev/null
 +++ b/runtime/src/obs_window_capture.cpp
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,251 @@
 +#include "obs_window_capture.hpp"
 +#include <d3d11.h>
 +#include <dwmapi.h>
@@ -141,7 +141,7 @@ index 0000000..7175c1d
 +    if (CompareStringOrdinal(title.c_str(), -1, L"Projector", -1, TRUE) == CSTR_EQUAL) return true;
 +    for (const std::wstring_view prefix : {L"Windowed Projector", L"Fullscreen Projector", L"Projector (",
 +         L"Projector - ", L"Multiview", L"投影", L"窗口投影", L"全屏投影", L"視窗投影", L"全螢幕投影",
-+         L"多视图", L"多視圖", L"多檢視", L"プロジェクター", L"ウィンドウプロジェクター", L"全画面プロジェクター"}) {
++         L"多视图", L"多視圖", L"多檢視", L"マルチビュー", L"プロジェクター", L"ウィンドウプロジェクター", L"全画面プロジェクター"}) {
 +        if (title.size() >= prefix.size() && CompareStringOrdinal(title.data(), int(prefix.size()),
 +            prefix.data(), int(prefix.size()), TRUE) == CSTR_EQUAL) return true;
 +    }
@@ -182,9 +182,14 @@ index 0000000..7175c1d
 +            return TRUE;
 +        } catch (...) { result.error = std::current_exception(); return FALSE; }
 +    };
++    SetLastError(ERROR_SUCCESS);
 +    if (!EnumWindows(visit, reinterpret_cast<LPARAM>(&enumeration))) {
++        const auto error = GetLastError();
 +        if (enumeration.error) std::rethrow_exception(enumeration.error);
-+        throw Error("DEVICE_ENUMERATION", "无法枚举 OBS 投影窗口。");
++        // Some Windows sessions have no top-level windows to enumerate.
++        if (error != ERROR_SUCCESS) {
++            throw Error("DEVICE_ENUMERATION", "无法枚举 OBS 投影窗口（系统错误 " + std::to_string(error) + "）。");
++        }
 +    }
 +    // Preserve duplicate titles as distinct choices. A unique title survives OBS restarts.
 +    std::sort(enumeration.windows.begin(), enumeration.windows.end(), [](const auto& a, const auto& b) {
