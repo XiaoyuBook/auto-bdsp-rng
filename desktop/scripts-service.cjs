@@ -340,7 +340,7 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
   }
 
   function flushRecordedInputs() {
-    const lines = [...recordedButtons].map(key => `${key} UP`);
+    const lines = [...recordedButtons].map(key => `${key.replace('_', '')} UP`);
     for (const side of recordedSticks.keys()) lines.push(`${side} RESET`);
     recordedButtons.clear();
     recordedSticks.clear();
@@ -367,7 +367,7 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
       if (recordedButtons.has(key) === pressed) return;
       if (pressed) recordedButtons.add(key);
       else recordedButtons.delete(key);
-      line = `${key} ${pressed ? 'DOWN' : 'UP'}`;
+      line = `${key.replace('_', '')} ${pressed ? 'DOWN' : 'UP'}`;
     } else if (['LS', 'RS'].includes(side) && [x, y].every(value => Number.isInteger(value) && value >= 0 && value <= 255)) {
       const direction = x === 128 && y === 128 ? 'RESET' : (Math.round(Math.atan2(128 - y, x - 128) * 180 / Math.PI) + 360) % 360;
       if ((recordedSticks.get(side) ?? 'RESET') === direction) return;
