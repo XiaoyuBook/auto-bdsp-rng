@@ -226,6 +226,55 @@ test('windows share one connection and one frame identity across replay, switchi
   assert.equal(devices.getVideo().deviceId, 'device-b');
 });
 
+test('video preference restores stable identity with explicit connection and persists a successful switch', async t => {
+  const saved = { device: 'Capture A', id: 'device-a', api: 'dshow' };
+  const updates = [];
+  const { devices, clients } = fixture(t, { videoPreference: saved, onVideoPreference: value => updates.push(value) });
+  assert.equal(devices.getState().video.status, 'disconnected');
+  assert.deepEqual(devices.getState().videoPreference, saved);
+  assert.deepEqual(clients.video.calls, []);
+  const existing = clients.video.call.bind(clients.video);
+  clients.video.call = (method, args) => method === 'video.list'
+    ? [{ id: 'device-b', name: 'Capture A', index: 0 }, { id: 'device-a', name: 'Capture Renamed', index: 1 }]
+    : existing(method, args);
+  await devices.request('devices.reconnectVideo');
+  assert.equal(devices.getVideo().deviceId, 'device-a');
+  assert.equal(devices.getVideo().backend, 'dshow');
+  assert.deepEqual(updates, [{ ...saved, device: 'Capture Renamed' }]);
+  await devices.request('devices.reconnectVideo', { device: 'Capture A', api: 'dshow' });
+  assert.equal(devices.getVideo().deviceId, 'device-b');
+  assert.deepEqual(devices.getState().videoPreference, { ...saved, id: 'device-b' });
+  await devices.request('devices.disconnectVideo');
+  await assert.rejects(devices.request('devices.connectVideo', { device: 'Unknown', api: 'mf' }), { code: 'DEVICE_MISSING' });
+  assert.deepEqual(devices.getState().videoPreference, { ...saved, id: 'device-b' });
+  assert.equal(updates.length, 2);
+});
+
+test('OBS projects use exclusively WGC while OBS Virtual Camera remains a camera', async t => {
+  const { devices, clients } = fixture(t);
+  const enumerated = [];
+  const existing = clients.video.call.bind(clients.video);
+  const projector = { id: 'obs-title:Projector - Switch', name: 'Projector - Switch', index: 0 };
+  clients.video.call = (method, args) => {
+    if (method !== 'video.list') return existing(method, args);
+    enumerated.push(args.backend);
+    return args.backend === 'wgc' ? [projector] : [{ id: 'obs-vcam', name: 'OBS Virtual Camera', index: 0 }];
+  };
+  assert.deepEqual((await devices.refresh({ api: 'obs' })).cameras, [projector.name]);
+  assert.deepEqual(enumerated, ['wgc']);
+  await assert.rejects(devices.request('devices.connectVideo', { device: 'OBS Virtual Camera', api: 'obs' }), { code: 'DEVICE_MISSING' });
+  await devices.request('devices.connectVideo', { device: projector.name, api: 'obs' });
+  const projected = await until(() => devices.frames.latest());
+  assert.equal(devices.getVideo().backend, 'wgc');
+  assert.ok(devices.getVideo().sharedMemory);
+  assert.equal(devices.getState().videoPreference.id, projector.id);
+  assert.deepEqual((await devices.refresh({ api: 'auto' })).cameras, ['OBS Virtual Camera']);
+  assert.deepEqual(enumerated.slice(-2), ['msmf', 'dshow']);
+  await devices.request('devices.reconnectVideo', { device: 'OBS Virtual Camera', api: 'auto' });
+  assert.equal(devices.getVideo().backend, 'msmf');
+  assert.throws(() => devices.frames.get(projected), { code: 'FRAME_EXPIRED' });
+});
+
 test('video health detects a stale driver and allows default-target reconnect', async t => {
   let stale = false;
   const { devices, clients, losses } = fixture(t, {
@@ -313,7 +362,7 @@ test('device client exits invalidate frames and inputs', async t => {
   assert.throws(() => devices.frames.get(frame), { code: 'FRAME_EXPIRED' });
 });
 
-const executable = path.join(__dirname, '..', 'runtime', 'poke-runtime.exe');
+const executable = process.env.AUTO_POKE_RUNTIME || path.join(__dirname, '..', 'runtime', 'poke-runtime.exe');
 const native = process.platform === 'win32' && existsSync(executable) && process.env.AUTO_BDSP_TEST_NATIVE_DEVICES === '1';
 test('native synthetic video and mock controller work through device service', { skip: !native }, async t => {
   const clients = {};

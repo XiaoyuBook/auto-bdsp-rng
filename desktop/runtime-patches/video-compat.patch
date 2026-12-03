@@ -1,0 +1,355 @@
+diff --git a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
+index 034804d..8cf0368 100644
+--- a/runtime/CMakeLists.txt
++++ b/runtime/CMakeLists.txt
+@@ -78,6 +78,8 @@ endif()
+ add_library(runtime_core src/platform.cpp src/frame_hub.cpp src/shared_frames.cpp src/capture.cpp src/audio.cpp src/controller.cpp src/pokefinder_static.cpp src/pokefinder_iv.cpp src/frlg_rng.cpp src/frlg_data.cpp src/frlg_planner.cpp src/ocr.cpp src/ocr_business.cpp src/image_labels.cpp src/blink.cpp src/blink_recovery.cpp src/blink_timing.cpp src/keyboard.cpp)
+ add_library(boost_json STATIC src/boost_json.cpp)
+ target_sources(runtime_core PRIVATE src/shared_image.cpp)
++target_sources(runtime_core PRIVATE src/obs_window_capture.cpp)
++target_link_libraries(runtime_core PRIVATE d3d11 dwmapi windowsapp)
+ target_include_directories(boost_json PUBLIC "${DEPS}/boost_1_90_0")
+ target_compile_definitions(boost_json PUBLIC BOOST_JSON_NO_LIB BOOST_CONTAINER_NO_LIB)
+ target_sources(runtime_core PRIVATE src/image_label_assets.cpp src/frlg_script_compute.cpp src/frlg_script_tables.cpp src/frlg_script_stateful.cpp src/script_host.cpp src/frlg_precalibration.cpp src/frlg_project.cpp src/frlg_project_libraries.cpp src/frlg_project_overlays.cpp src/frlg_project_template.cpp)
+diff --git a/runtime/include/obs_window_capture.hpp b/runtime/include/obs_window_capture.hpp
+new file mode 100644
+index 0000000..54f8e3c
+--- /dev/null
++++ b/runtime/include/obs_window_capture.hpp
+@@ -0,0 +1,18 @@
++#pragma once
++#include "common.hpp"
++#include <opencv2/core.hpp>
++#include <memory>
++
++namespace poke {
++Json obs_window_devices();
++
++class ObsWindowCapture {
++    struct Impl;
++    std::unique_ptr<Impl> impl_;
++public:
++    explicit ObsWindowCapture(const std::string& id);
++    ~ObsWindowCapture();
++    const std::string& name() const;
++    bool read(cv::Mat& bgr);
++};
++}
+diff --git a/runtime/src/capture.cpp b/runtime/src/capture.cpp
+index 50756c5..c686113 100644
+--- a/runtime/src/capture.cpp
++++ b/runtime/src/capture.cpp
+@@ -1,4 +1,5 @@
+ #include "capture.hpp"
++#include "obs_window_capture.hpp"
+ #include <opencv2/videoio.hpp>
+ #include <opencv2/imgproc.hpp>
+ #include <opencv2/imgcodecs.hpp>
+@@ -30,8 +31,8 @@ void CaptureService::stop() {
+ Json CaptureService::command(const std::string& method,const Json& args) {
+     if (method=="video.list") {
+         auto backend=args.value("backend",std::string("msmf"));
+-        auto list=video_devices(backend);
+-        if (test_mode_) list.push_back({{"id","synthetic"},{"name","测试彩条（模拟）"},{"index",-1},{"backend",backend}});
++        auto list=backend=="wgc" ? obs_window_devices() : video_devices(backend);
++        if (test_mode_ && backend!="wgc") list.push_back({{"id","synthetic"},{"name","测试彩条（模拟）"},{"index",-1},{"backend",backend}});
+         return list;
+     }
+     if (method=="video.status") return status();
+@@ -45,9 +46,9 @@ Json CaptureService::command(const std::string& method,const Json& args) {
+         if (status().value("status","")=="connected" || !stop_) throw Error("BUSY","请先断开当前视频源");
+         integer(args,"width",1920,160,3840); integer(args,"height",1080,120,2160); integer(args,"fps",30,1,60);
+         auto backend=args.value("backend",std::string("msmf"));
+-        if (backend!="msmf" && backend!="dshow") throw Error("INVALID_ARGUMENT","不支持的采集后端");
++        if (backend!="msmf" && backend!="dshow" && backend!="wgc") throw Error("INVALID_ARGUMENT","不支持的采集后端");
+         if (!args.contains("deviceId") || !args["deviceId"].is_string()) throw Error("INVALID_ARGUMENT","请选择视频设备");
+-        if (args["deviceId"]=="synthetic" && !test_mode_) throw Error("INVALID_ARGUMENT","模拟设备仅供测试");
++        if (args["deviceId"]=="synthetic" && (!test_mode_ || backend=="wgc")) throw Error("INVALID_ARGUMENT","模拟设备仅供测试");
+         stop(); hub_.reset(); preview_encodes_=0;preview_encode_ns_=0;stop_=false;
+         state({{"status","connecting"},{"deviceId",args["deviceId"]},{"backend",backend}});
+         capture_=std::thread([this,args] { capture_loop(args); });
+@@ -67,7 +68,11 @@ void CaptureService::capture_loop(Json config) {
+         bool synthetic=config["deviceId"]=="synthetic";
+         std::string backend=config.value("backend",std::string("msmf")), name="测试彩条（模拟）";
+         cv::VideoCapture capture;
+-        if (!synthetic) {
++        std::unique_ptr<ObsWindowCapture> projector;
++        if (backend=="wgc") {
++            projector=std::make_unique<ObsWindowCapture>(config.at("deviceId").get<std::string>());
++            name=projector->name();
++        } else if (!synthetic) {
+             auto devices=video_devices(backend); int index=-1;
+             for (const auto& item:devices) if (item["id"]==config["deviceId"]) { index=item["index"]; name=item["name"]; break; }
+             if (index<0) throw Error("DEVICE_MISSING","视频设备已移除，请刷新设备列表");
+@@ -85,8 +90,8 @@ void CaptureService::capture_loop(Json config) {
+                 bgr=cv::Mat(height,width,CV_8UC3,cv::Scalar(35,45,50));
+                 for (int i=0;i<8;++i) cv::rectangle(bgr,{i*width/8,0,width/8,height/2},cv::Scalar((i*37)%255,(i*83)%255,(i*113)%255),cv::FILLED);
+                 cv::putText(bgr,"AUTO POKE RNG  /  "+std::to_string(++synthetic_frame),{25,height*3/4},cv::FONT_HERSHEY_SIMPLEX,1,cv::Scalar(220,230,230),2);
+-            } else if (!capture.read(bgr) || bgr.empty()) {
+-                if ((!shared && Clock::now()>first_deadline) || (shared && Clock::now()-last_frame>1s)) throw Error("NO_FRAMES","视频源没有新画面，请检查采集卡连接");
++            } else if (!(projector ? projector->read(bgr) : capture.read(bgr)) || bgr.empty()) {
++                if ((!shared && Clock::now()>first_deadline) || (shared && Clock::now()-last_frame>1s)) throw Error("NO_FRAMES",projector ? "OBS 投影窗口没有提供新画面，请确认投影窗口仍在显示。" : "视频源没有新画面，请检查采集卡连接");
+                 std::this_thread::sleep_for(10ms); continue;
+             }
+             if (stop_) break;
+@@ -98,7 +103,7 @@ void CaptureService::capture_loop(Json config) {
+                 shared=std::make_unique<SharedFrames>(*frame); actual_width=bgr.cols;actual_height=bgr.rows;
+                 shared->publish(*frame);
+                 state({{"status","connected"},{"deviceId",config["deviceId"]},{"name",name},{"backend",backend},
+-                    {"width",bgr.cols},{"height",bgr.rows},{"requestedFps",fps},{"reportedFps",synthetic ? double(fps) : capture.get(cv::CAP_PROP_FPS)},
++                    {"width",bgr.cols},{"height",bgr.rows},{"requestedFps",fps},{"reportedFps",synthetic ? double(fps) : projector ? 0.0 : capture.get(cv::CAP_PROP_FPS)},
+                     {"session",frame->session},{"sharedMemory",shared->descriptor()},
+                     {"baseUrl","http://127.0.0.1:"+std::to_string(port_)},{"token",token_},
+                     {"previewUrl","http://127.0.0.1:"+std::to_string(port_)+"/preview?token="+httplib::detail::encode_url(token_)+"&session="+httplib::detail::encode_url(frame->session)}});
+diff --git a/runtime/src/obs_window_capture.cpp b/runtime/src/obs_window_capture.cpp
+new file mode 100644
+index 0000000..7175c1d
+--- /dev/null
++++ b/runtime/src/obs_window_capture.cpp
+@@ -0,0 +1,246 @@
++#include "obs_window_capture.hpp"
++#include <d3d11.h>
++#include <dwmapi.h>
++#include <windows.graphics.capture.interop.h>
++#include <windows.graphics.directx.direct3d11.interop.h>
++#include <winrt/Windows.Foundation.h>
++#include <winrt/Windows.Foundation.Metadata.h>
++#include <winrt/Windows.Graphics.Capture.h>
++#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
++#include <opencv2/imgproc.hpp>
++#include <algorithm>
++#include <exception>
++#include <string_view>
++#include <map>
++#include <vector>
++
++namespace poke {
++namespace {
++namespace capture = winrt::Windows::Graphics::Capture;
++namespace graphics = winrt::Windows::Graphics;
++namespace directx = graphics::DirectX;
++
++struct Projector {
++    HWND window;
++    DWORD pid;
++    std::string title;
++    std::string id;
++};
++
++bool projector_title(const std::wstring& title) {
++    // A projector can use a different language from the application.
++    if (CompareStringOrdinal(title.c_str(), -1, L"Projector", -1, TRUE) == CSTR_EQUAL) return true;
++    for (const std::wstring_view prefix : {L"Windowed Projector", L"Fullscreen Projector", L"Projector (",
++         L"Projector - ", L"Multiview", L"投影", L"窗口投影", L"全屏投影", L"視窗投影", L"全螢幕投影",
++         L"多视图", L"多視圖", L"多檢視", L"プロジェクター", L"ウィンドウプロジェクター", L"全画面プロジェクター"}) {
++        if (title.size() >= prefix.size() && CompareStringOrdinal(title.data(), int(prefix.size()),
++            prefix.data(), int(prefix.size()), TRUE) == CSTR_EQUAL) return true;
++    }
++    return false;
++}
++
++bool obs_process(DWORD pid) {
++    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
++    if (!process.get()) return false;
++    std::wstring path(32768, L'\0');
++    DWORD length = DWORD(path.size());
++    if (!QueryFullProcessImageNameW(process.get(), 0, path.data(), &length)) return false;
++    path.resize(length);
++    const auto separator = path.find_last_of(L"\\/");
++    const auto name = path.substr(separator == std::wstring::npos ? 0 : separator + 1);
++    for (const auto executable : {L"obs.exe", L"obs64.exe", L"obs32.exe"}) {
++        if (CompareStringOrdinal(name.c_str(), -1, executable, -1, TRUE) == CSTR_EQUAL) return true;
++    }
++    return false;
++}
++
++std::vector<Projector> projectors() {
++    struct Enumeration { std::vector<Projector> windows; std::exception_ptr error; } enumeration;
++    const auto visit = [](HWND window, LPARAM parameter) -> BOOL {
++        auto& result = *reinterpret_cast<Enumeration*>(parameter);
++        try {
++            if (!IsWindowVisible(window)) return TRUE;
++            DWORD cloaked = 0;
++            if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
++            const auto length = GetWindowTextLengthW(window);
++            if (length <= 0 || length > 512) return TRUE;
++            std::wstring title(size_t(length) + 1, L'\0');
++            title.resize(GetWindowTextW(window, title.data(), int(title.size())));
++            if (!projector_title(title)) return TRUE;
++            DWORD pid = 0;
++            GetWindowThreadProcessId(window, &pid);
++            if (pid && obs_process(pid)) result.windows.push_back({window, pid, utf8(title), {}});
++            return TRUE;
++        } catch (...) { result.error = std::current_exception(); return FALSE; }
++    };
++    if (!EnumWindows(visit, reinterpret_cast<LPARAM>(&enumeration))) {
++        if (enumeration.error) std::rethrow_exception(enumeration.error);
++        throw Error("DEVICE_ENUMERATION", "无法枚举 OBS 投影窗口。");
++    }
++    // Preserve duplicate titles as distinct choices. A unique title survives OBS restarts.
++    std::sort(enumeration.windows.begin(), enumeration.windows.end(), [](const auto& a, const auto& b) {
++        if (a.title != b.title) return a.title < b.title;
++        return reinterpret_cast<uintptr_t>(a.window) < reinterpret_cast<uintptr_t>(b.window);
++    });
++    std::map<std::string, int> counts;
++    for (const auto& window : enumeration.windows) ++counts[window.title];
++    for (auto& window : enumeration.windows) {
++        if (counts[window.title] == 1) window.id = "obs-title:" + window.title;
++        else window.id = "obs-window:" + std::to_string(window.pid) + ":" +
++            std::to_string(reinterpret_cast<uintptr_t>(window.window)) + ":" + window.title;
++    }
++    return enumeration.windows;
++}
++
++struct CaptureThread {
++    DPI_AWARENESS_CONTEXT previous = nullptr;
++    CaptureThread() {
++        winrt::init_apartment(winrt::apartment_type::multi_threaded);
++        previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
++    }
++    ~CaptureThread() {
++        if (previous) SetThreadDpiAwarenessContext(previous);
++        winrt::uninit_apartment();
++    }
++};
++
++void check_window(const Projector& target) {
++    DWORD pid = 0;
++    if (!GetWindowThreadProcessId(target.window, &pid) || pid != target.pid || !IsWindowVisible(target.window))
++        throw Error("DEVICE_MISSING", "OBS 投影窗口已关闭，请刷新视频源列表。");
++    if (IsIconic(target.window)) throw Error("CAPTURE_OPEN", "OBS 投影窗口已最小化，请恢复后连接。");
++}
++
++cv::Rect client_bounds(HWND window, graphics::SizeInt32 frame) {
++    RECT outer{}, client{};
++    POINT origin{};
++    if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &outer, sizeof(outer))))
++        return {};
++    if (!GetClientRect(window, &client) || !ClientToScreen(window, &origin)) return {};
++    if (std::abs(frame.Width - (outer.right - outer.left)) > 1 || std::abs(frame.Height - (outer.bottom - outer.top)) > 1)
++        return {}; // Frame and Win32 geometry can differ briefly while resizing.
++    return cv::Rect(int(origin.x - outer.left), int(origin.y - outer.top), int(client.right), int(client.bottom)) &
++        cv::Rect(0, 0, frame.Width, frame.Height);
++}
++
++std::string capture_error(const winrt::hresult_error& error) {
++    return "Windows Graphics Capture: " + winrt::to_string(error.message());
++}
++}
++
++Json obs_window_devices() {
++    auto result = Json::array();
++    int index = 0;
++    for (const auto& window : projectors())
++        result.push_back({{"id", window.id}, {"name", window.title}, {"index", index++}, {"backend", "wgc"}});
++    return result;
++}
++
++struct ObsWindowCapture::Impl {
++    CaptureThread thread;
++    Projector target;
++    winrt::com_ptr<ID3D11Device> device;
++    winrt::com_ptr<ID3D11DeviceContext> context;
++    directx::Direct3D11::IDirect3DDevice direct_device{nullptr};
++    capture::GraphicsCaptureItem item{nullptr};
++    capture::Direct3D11CaptureFramePool pool{nullptr};
++    capture::GraphicsCaptureSession session{nullptr};
++    winrt::com_ptr<ID3D11Texture2D> staging;
++    graphics::SizeInt32 pool_size{};
++    cv::Size staging_size;
++
++    static constexpr auto format = directx::DirectXPixelFormat::B8G8R8A8UIntNormalized;
++
++    explicit Impl(const std::string& id) {
++        const auto windows = projectors();
++        const auto selected = std::find_if(windows.begin(), windows.end(), [&](const auto& window) { return window.id == id; });
++        if (selected == windows.end()) throw Error("DEVICE_MISSING", "OBS 投影窗口已关闭或名称已改变，请刷新视频源列表。");
++        target = *selected;
++        check_window(target);
++        if (!capture::GraphicsCaptureSession::IsSupported()) {
++            throw Error("CAPTURE_UNSUPPORTED", "当前系统不支持 Windows Graphics Capture 投影窗口捕获。");
++        }
++        constexpr unsigned options = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
++        auto status = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, options, nullptr, 0,
++            D3D11_SDK_VERSION, device.put(), nullptr, context.put());
++        if (FAILED(status)) {
++            device = nullptr;
++            context = nullptr;
++            winrt::check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, options, nullptr, 0,
++                D3D11_SDK_VERSION, device.put(), nullptr, context.put()));
++        }
++        winrt::com_ptr<::IInspectable> inspectable;
++        winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(device.as<IDXGIDevice>().get(), inspectable.put()));
++        direct_device = inspectable.as<directx::Direct3D11::IDirect3DDevice>();
++        auto factory = winrt::get_activation_factory<capture::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
++        winrt::check_hresult(factory->CreateForWindow(target.window, winrt::guid_of<capture::IGraphicsCaptureItem>(), winrt::put_abi(item)));
++        pool_size = item.Size();
++        pool = capture::Direct3D11CaptureFramePool::CreateFreeThreaded(direct_device, format, 2, pool_size);
++        session = pool.CreateCaptureSession(item);
++        using winrt::Windows::Foundation::Metadata::ApiInformation;
++        if (ApiInformation::IsPropertyPresent(L"Windows.Graphics.Capture.GraphicsCaptureSession", L"IsCursorCaptureEnabled"))
++            session.IsCursorCaptureEnabled(false);
++        session.StartCapture();
++    }
++
++    ~Impl() {
++        try { if (session) session.Close(); } catch (...) {}
++        try { if (pool) pool.Close(); } catch (...) {}
++    }
++
++    bool read(cv::Mat& bgr) {
++        check_window(target);
++        auto frame = pool.TryGetNextFrame();
++        if (!frame) return false;
++        const auto size = frame.ContentSize();
++        if (size.Width <= 0 || size.Height <= 0) return false;
++        if (size.Width != pool_size.Width || size.Height != pool_size.Height) {
++            frame.Close();
++            pool.Recreate(direct_device, format, 2, size);
++            pool_size = size;
++            return false;
++        }
++        const auto roi = client_bounds(target.window, size);
++        if (roi.empty()) return false;
++        if (roi.width > 3840 || roi.height > 2160)
++            throw Error("FRAME_FORMAT", "OBS 投影窗口客户区超过 3840×2160，请缩小窗口后连接。");
++        if (staging_size != roi.size()) {
++            D3D11_TEXTURE2D_DESC description{};
++            description.Width = roi.width;
++            description.Height = roi.height;
++            description.MipLevels = 1;
++            description.ArraySize = 1;
++            description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++            description.SampleDesc.Count = 1;
++            description.Usage = D3D11_USAGE_STAGING;
++            description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++            staging = nullptr;
++            winrt::check_hresult(device->CreateTexture2D(&description, nullptr, staging.put()));
++            staging_size = roi.size();
++        }
++        const auto surface = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
++        winrt::com_ptr<ID3D11Texture2D> texture;
++        winrt::check_hresult(surface->GetInterface(__uuidof(ID3D11Texture2D), texture.put_void()));
++        const D3D11_BOX box{UINT(roi.x), UINT(roi.y), 0, UINT(roi.x + roi.width), UINT(roi.y + roi.height), 1};
++        context->CopySubresourceRegion(staging.get(), 0, 0, 0, 0, texture.get(), 0, &box);
++        D3D11_MAPPED_SUBRESOURCE mapped{};
++        winrt::check_hresult(context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped));
++        struct Unmap {
++            ID3D11DeviceContext* context;
++            ID3D11Texture2D* staging;
++            ~Unmap() { context->Unmap(staging, 0); }
++        } unmap{context.get(), staging.get()};
++        cv::cvtColor(cv::Mat(roi.height, roi.width, CV_8UC4, mapped.pData, mapped.RowPitch), bgr, cv::COLOR_BGRA2BGR);
++        return true;
++    }
++};
++
++ObsWindowCapture::ObsWindowCapture(const std::string& id) try : impl_(std::make_unique<Impl>(id)) {}
++catch (const winrt::hresult_error& error) { throw Error("CAPTURE_OPEN", capture_error(error)); }
++ObsWindowCapture::~ObsWindowCapture() = default;
++const std::string& ObsWindowCapture::name() const { return impl_->target.title; }
++bool ObsWindowCapture::read(cv::Mat& bgr) {
++    try { return impl_->read(bgr); }
++    catch (const winrt::hresult_error& error) { throw Error("CAPTURE_FAILED", capture_error(error)); }
++}
++}
