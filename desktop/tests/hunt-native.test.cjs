@@ -6,8 +6,13 @@ const test = require('node:test');
 const { encodeBgrPng } = require('../frames.cjs');
 const { RuntimeClient, runtimeExecutable } = require('../runtime-client.cjs');
 const { createHuntSearch } = require('../src/hunt-search.cjs');
+const { projectDelay } = require('../src/hunt-config.cjs');
+const { startWorker } = require('../src/automation-worker.cjs');
 const { createHuntEvents } = require('../src/hunt-events.cjs');
 const { createRecordsLogs } = require('../src/records-logs-service.cjs');
+const { createDevices } = require('../devices.cjs');
+const { createHuntService } = require('../src/hunt-service.cjs');
+const { createScripts } = require('../scripts-service.cjs');
 
 const replayDirectory = process.env.AUTO_BDSP_REPLAY_DIR ?? (() => {
   const build = path.resolve(__dirname, '../.runtime-build');
@@ -108,6 +113,16 @@ function runnerInput(parameters = {}, more = {}) {
 }
 const row = advances => ({ advances, pid: 1, ec: 2, nature: 0 });
 
+test('ordinary native runner enters search from each supported start point', { skip: unavailable('static') }, () => {
+  const starts = ['script', 'capture', 'reidentify'];
+  const traces = replay('static', starts.map(start => runnerInput({ start }, { stop_service: 'search' })));
+  assert.deepEqual(traces.map(result => result.calls.filter(call => call.method !== 'stop_script').map(call => call.method)), [
+    ['delay', 'script', 'capture', 'search'],
+    ['delay', 'capture', 'search'],
+    ['delay', 'current', 'reidentify', 'search'],
+  ]);
+});
+
 test('native starter freezes each round’s trigger, reverse and record Delay before using the next strategy', { skip: unavailable('static') }, () => {
   const input = runnerInput({ loop_mode: 'count', loop_count: 2, starter_automation: true, auto_reverse: true, target_species: 387 }, {
     delay_batches: [66, 72], search_batches: [[row(420)], [row(420)]],
@@ -164,6 +179,32 @@ test('native zero threshold executes the hit script and optionally reverses with
 });
 
 const executable = runtimeExecutable({ packaged: false });
+test('all eight Delay strategies and their parameters reach the bundled estimator', { skip: !fs.existsSync(executable) }, async () => {
+  const samples = [[20], [40], [40], [44], [80, 100], [90]].map((candidates, index) => ({
+    candidates, round_number: index + 1, excluded: index === 5,
+  }));
+  const estimate = async (strategy, settings = {}, rows = samples) => {
+    const config = projectDelay({ strategy, base: 60, window: 5, multiCandidatePolicy: 'weighted',
+      ewmaAlpha: 0.25, denseIntervalWidth: 4, ...settings });
+    const result = await startWorker({ command: 'delay-estimate', profile: { config, samples: rows } }, { executable }).done;
+    assert.equal(result.status, 'completed', result.message);
+    return result.result;
+  };
+  const expected = [
+    ['fixed', 'fixed', 60], ['last', 'last', 44], ['mode', 'mode', 40], ['median', 'median', 40],
+    ['rolling', 'mean', 47], ['ema', 'ema', 56], ['trimmed', 'trimmed_mean', 41], ['dense', 'dense_interval', 40],
+  ];
+  for (const [strategy, effective, value] of expected) {
+    const result = await estimate(strategy);
+    assert.deepEqual([result.effective_strategy, result.value, result.used_fallback], [effective, value, false], strategy);
+  }
+  assert.equal((await estimate('rolling', { multiCandidatePolicy: 'ignore' })).value, 36);
+  assert.deepEqual((await estimate('rolling', { window: 2 })).used_round_numbers, [4, 5]);
+  assert.equal((await estimate('ema', { ewmaAlpha: 1 })).value, 90);
+  const clusters = [10, 11, 12, 42, 42].map((value, index) => ({ candidates: [value], round_number: index + 1 }));
+  assert.equal((await estimate('dense', { denseIntervalWidth: 0 }, clusters)).value, 42);
+  assert.equal((await estimate('dense', { denseIntervalWidth: 2 }, clusters)).value, 11);
+});
 test('fixed seed retains ordinary and synchronized candidate tables and reverse lead', { skip: !fs.existsSync(executable) }, async t => {
   const client = new RuntimeClient({ executable });
   t.after(() => client.close());
@@ -255,6 +296,68 @@ test('native runner chooses the earliest reachable candidate across pages and st
   assert.deepEqual(completed.calls.filter(call => call.method === 'search_page').map(call => call.start), [0, 4096]);
   assert.equal(completed.events.find(event => event.progress?.locked_target?.state).progress.locked_target.state.advances, 4100);
   assert.equal(stopped.events.some(event => event.progress?.locked_target?.state), false);
+});
+
+test('unique reverse shiny releases the native mock and rejects subsequent inputs', {
+  skip: unavailable('static') || !fs.existsSync(executable) || process.env.AUTO_BDSP_TEST_NATIVE_DEVICES !== '1',
+}, async t => {
+  const devices = createDevices({ createClient: role => new RuntimeClient({ executable, role, testMode: true }), emit: () => {} });
+  t.after(() => devices.close());
+  await devices.request('devices.connectEasyCon', { port: 'mock' });
+  const { controller } = devices;
+  const video = { sourceId: 'reverse-replay' };
+  const neutral = (await controller.call('controller.debug')).report;
+  const root = path.resolve(__dirname, '../.test-output');
+  await fs.promises.mkdir(root, { recursive: true });
+  const userData = await fs.promises.mkdtemp(path.join(root, 'hunt-controller-'));
+  t.after(() => fs.promises.rm(userData, { recursive: true, force: true }));
+  const scripts = createScripts({ executable, controller, userData, existingRoot: userData, emit: () => {} });
+  t.after(() => scripts.close());
+  for (const shiny of [1, 2]) {
+    const native = replay('static', [runnerInput({ start: 'script', loop_mode: 'infinite', auto_reverse: true, shiny_threshold_seconds: 2.8 }, {
+      search_batches: [[row(103)]],
+      reverse_batches: [{ candidates: [{ ...row(103), shiny }], delays: [] }],
+    })])[0];
+    assert.equal(native.progress.reverse_unique_shiny.shiny, shiny);
+    const commands = native.calls.filter(call => call.method === 'script');
+    assert.deepEqual(commands.map(call => call.name), ['seed.ecs']);
+    let worker;
+    let onStopped;
+    const reportReady = new Promise(resolve => { onStopped = resolve; });
+    const records = createRecordsLogs({ queryLogs: () => [] });
+    const service = createHuntService({
+      executable, controller, scripts, getVideo: () => video, acquireRun: () => () => {}, setCandidates: records.setCandidates,
+      createClient: role => new RuntimeClient({ executable, role }),
+      emit: event => { if (event.type === 'run.stopped') onStopped(event.report); },
+      configAdapter: { prepare: async () => ({ video, profile: { version: 'BD' }, frozen: { delay: 100 }, scripts: {},
+        nativeConfig: { parameters: { max_advances: 500 } } }) },
+      workerFactory: (_input, options) => {
+        worker = options;
+        return { done: (async () => {
+          for (const command of commands) {
+            await options.request('script', { name: command.name, text: command.text, scriptId: 'seed' }, options.signal);
+          }
+          for (const event of native.events) options.event(event);
+          return { status: 'completed' };
+        })() };
+      },
+    });
+    const before = await controller.call('controller.debug');
+    await service.request('hunt.start', { config: { target: { species: 387, groups: [{}] }, loop: { kind: 'infinite' } } });
+    const report = await reportReady;
+    assert.equal(report.code, 'reverseGuard', report.detail);
+    assert.equal(report.inputsStopped, true);
+    const state = await controller.call('controller.status');
+    assert.equal(state.owned, false);
+    assert.equal(state.running, false);
+    const stopped = await controller.call('controller.debug');
+    assert.deepEqual(stopped.report, neutral);
+    await assert.rejects(worker.request('controller_action', { action: 'reverse_page' }, worker.signal), /停止|原视频源|任务|当前/);
+    assert.deepEqual((await controller.call('controller.debug')).history, stopped.history);
+    const packets = stopped.history.slice(before.history.length).map(({ bytes }) => ((bytes[0] << 9) | (bytes[1] << 2) | (bytes[2] >> 5)) & 0xffff);
+    assert.deepEqual(packets.filter(Boolean), [1 << 2]);
+    await service.close();
+  }
 });
 
 test('automated and offline filters accept raw characteristic, non-shiny, hidden ability and genderless', async () => {

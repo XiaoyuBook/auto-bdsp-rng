@@ -89,7 +89,7 @@ app.whenReady().then(async () => {
 
   if (process.argv.includes('--test-automation')) {
     const { testAutomation } = require('./electron-automation.cjs');
-    await testAutomation({ main, ready: waitInterface, rpc, js, subscribe, waitFor, BrowserWindow });
+    await testAutomation({ main, ready: waitInterface, rpc, js, subscribe, waitFor, BrowserWindow, exportPath });
     return;
   }
   if (process.argv.includes('--test-devices')) {

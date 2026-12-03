@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
+const { readFile } = require('node:fs/promises');
 
-async function testAutomation({ main, ready, rpc, js, subscribe, waitFor, BrowserWindow }) {
+async function testAutomation({ main, ready, rpc, js, subscribe, waitFor, BrowserWindow, exportPath }) {
   const call = (command, payload = {}) => rpc(main, command, payload);
   const evaluate = code => js(main, code);
   const select = selector => `document.querySelector(${JSON.stringify(selector)})`;
@@ -124,7 +125,23 @@ async function testAutomation({ main, ready, rpc, js, subscribe, waitFor, Browse
   await awaitStop(runId, 'user');
   await show('[data-testid="stop-report"]', '定点停止报告');
   assert.equal((await call('records.stopReport', { runId, round: 1 })).code, 'user');
-  console.log('PASS 定点 40 次捕获启动、任务互斥、重载恢复及停止确认');
+  console.log('PASS 定点 40 次捕获启动、任务互斥、独立预览、重载恢复及停止确认');
+
+  await click('[data-nav="records"]', '轮次记录页面');
+  await click('[data-testid="round-list"] button', '打开本次定点轮次');
+  await waitFor(() => evaluate(`${select('[data-testid="record-round"]')}?.textContent.includes(${JSON.stringify(runId)})`), '本轮记录标题');
+  await show('[data-testid="record-report"]', '本轮停止证据');
+  await waitFor(() => evaluate(`Boolean(${button('导出整轮')} && !${button('导出整轮')}.disabled)`), '导出整轮按钮');
+  await evaluate(`${button('导出整轮')}.click()`);
+  const csv = await waitFor(async () => {
+    try { return await readFile(exportPath, 'utf8'); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }, '整轮 CSV 文件');
+  const [headers, record] = csv.trimEnd().split(/\r?\n/);
+  assert.match(headers, /stopCode,stopDetail,inputsStopped/);
+  assert.ok(record.includes(runId));
+  assert.match(record, /,user,/);
+  console.log('PASS 轮次列表可查到指定运行，并导出本轮 CSV 和停止证据');
 
   await click('[data-nav="tid"]', 'TID 页面');
   await click('[data-testid="tid-start"]', 'TID 启动按钮');
