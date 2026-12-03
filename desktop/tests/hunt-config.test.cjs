@@ -82,7 +82,7 @@ test('converts normal selector and freezes round-facing fields', async () => {
   assert.deepEqual(delayConfig, { strategy: 'mean', baseline_delay: 75, window_size: 10, multi_candidate_policy: 'ignore', ewma_alpha: 0.5, dense_interval_width: 2 });
   assert.deepEqual(ocrRegions, { shiny_dialog: [10, 20, 30, 40] });
   assert.deepEqual(profile, { version: 'BD', tid: 12345, sid: 54321 });
-  assert.deepEqual(frozen, { delay: 75, strategy: 'rolling', species: 493, target: config.target, scriptWaitFrames: 45 });
+  assert.deepEqual(frozen, { delay: 75, strategy: 'rolling', species: 493, target: config.target, scriptWaitFrames: 45, shinyThresholdSec: 3.2 });
   assert.equal(nativeConfig.blink.noisy, true);
   assert.equal(nativeConfig.blink.threshold, 0.85);
   assert.deepEqual(nativeConfig.blink.roi, { x: 300, y: 200, width: 50, height: 60 });
@@ -238,4 +238,58 @@ test('passes packaged starter scripts and converted seed data to real Windows ru
   const result = await worker.done;
   assert.equal(result.status, 'stopped');
   assert.ok(events.some(event => event.event === 'ready'));
+});
+
+
+test('defaults ordinary and starter thresholds independently and projects all sync modes', async () => {
+  const { resolver } = fixture();
+  const config = initial({ shinyThresholdSec: undefined, correction: undefined });
+  const normal = (await resolver.prepare(config)).nativeConfig.parameters;
+  assert.equal(normal.shiny_threshold_seconds, 4);
+  assert.deepEqual([normal.reseed_threshold_frames, normal.reidentify_max_attempts, normal.reidentify_failure_policy],
+    [900_000, 2, 'next_round']);
+  for (const [syncMode, expected] of [['off', 0], ['noSync', 1], ['sync', 2]]) {
+    const { nativeConfig } = await resolver.prepare({ ...config, syncMode, syncNature: '勤奋' });
+    assert.equal(nativeConfig.parameters.sync_mode, expected);
+    assert.equal(nativeConfig.parameters.sync_nature, expected ? '勤奋' : '');
+    assert.equal(nativeConfig.parameters.filters[0].natures.filter(Boolean).length, 1);
+  }
+  const starter = { ...config, starterAuto: true, target: { species: 387, groups: [{}] }, shinyThresholdSec: 2.7 };
+  assert.equal((await resolver.prepare(starter)).nativeConfig.parameters.shiny_threshold_seconds, 5);
+  starter.starterShinyThresholdSec = 6.5;
+  assert.equal((await resolver.prepare(starter)).nativeConfig.parameters.shiny_threshold_seconds, 6.5);
+  assert.equal((await resolver.prepare({ ...starter, starterAuto: false })).nativeConfig.parameters.shiny_threshold_seconds, 2.7);
+});
+
+test('resolves and checks the actual starter Delay using configured strategy and species samples', async () => {
+  const config = initial({ starterAuto: true, target: { species: 387, groups: [{}] }, delay: undefined });
+  const { resolver } = fixture();
+  assert.equal((await resolver.prepare(config)).nativeConfig.parameters.fixed_delay, 66);
+  assert.deepEqual((await resolver.preflight(config)).find(item => item.id === 'delay').delay,
+    { strategy: 'fixed', base: 66, window: 5, nextEstimate: 66 });
+  const starterDelay = { strategy: 'fixed', base: 68, window: 7, nextEstimate: 66 };
+  assert.equal((await resolver.prepare({ ...config, starterDelay })).nativeConfig.parameters.fixed_delay, 68);
+  assert.equal((await resolver.prepare({ ...config, delay: starterDelay })).nativeConfig.parameters.fixed_delay, 68);
+  let candidate = 77;
+  const sampled = fixture({ loadDelay(species) { assert.equal(species, 387); return [{ candidates: [candidate] }]; },
+    estimateDelay({ samples }) { return samples[0].candidates[0]; } }).resolver;
+  const dynamic = { ...config, delay: { strategy: 'last', base: 100, window: 5 } };
+  assert.equal((await sampled.preflight(dynamic)).find(item => item.id === 'delay').delay.nextEstimate, 77);
+  candidate = 78;
+  await assert.rejects(sampled.prepare(dynamic), /实际 Delay 小于 78/);
+});
+
+test('zero disables shiny OCR and preserves reverse OCR and escape restrictions', async () => {
+  const config = initial({ shinyThresholdSec: 0, target: { species: 387, groups: [{}] } });
+  const { resolver } = fixture({ ocr: { request: () => assert.fail('unneeded OCR request') }, ensureOcr: () => assert.fail('unneeded OCR initialization') });
+  const prepared = await resolver.prepare(config);
+  assert.equal(prepared.nativeConfig.parameters.shiny_threshold_seconds, 0);
+  assert.ok(prepared.nativeConfig.scripts.hit);
+  assert.deepEqual(prepared.ocrRegions, {});
+  const withReverse = { ...config, scripts: { ...config.scripts, reverse: 'reverse.txt' } };
+  const reverseOnly = fixture({ ocr: { request: () => ocrIds.slice(2).map(id => ({ id, rect: { x: 10, y: 20, w: 30, h: 40 } })) } }).resolver;
+  assert.equal(Object.keys((await reverseOnly.prepare(withReverse)).ocrRegions).length, 8);
+  const empty = fixture({ ocr: { request: () => [] } }).resolver;
+  assert.deepEqual(requiredFailures(await empty.preflight(withReverse)), ocrIds.slice(2).map(id => `ocr.${id}`));
+  await assert.rejects(resolver.prepare({ ...config, escapeContinue: true }), /逃跑续搜后必须将判闪阈值设为大于 0/);
 });

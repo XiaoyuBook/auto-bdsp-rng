@@ -8,6 +8,12 @@ const STARTER_ID = 'config_starter.json';
 const STARTER_SPECIES = new Set([387, 390, 393]);
 const STARTER_PACE = { timeDelay: 0, advanceDelay: 41, advanceDelay2: 48, timelineNpc: -1, pokemonNpc: 2 };
 const STARTER_DELAY_LIMIT = 200 - 2 * 11 - STARTER_PACE.advanceDelay - 11 - STARTER_PACE.advanceDelay2;
+const DEFAULT_DELAY = { strategy: 'fixed', base: 100, nextEstimate: 100, window: 5 };
+const DEFAULT_STARTER_DELAY = { ...DEFAULT_DELAY, base: 66, nextEstimate: 66 };
+const DEFAULT_SHINY_THRESHOLD = 4;
+const DEFAULT_STARTER_SHINY_THRESHOLD = 5;
+const DEFAULT_CORRECTION = { maxAdv: 900_000, attempts: 2, onFail: 'nextRound', reseedAttempts: 1 };
+const SYNC_MODES = { off: 0, noSync: 1, sync: 2 };
 const STARTER_PREFIX = '__builtin__/bdsp-starter/';
 const STARTS = { script: 'script', capture: 'capture', correction: 'reidentify' };
 const LOOPS = { once: 'single', count: 'count', infinite: 'infinite' };
@@ -170,8 +176,8 @@ function fixedScriptValue(text, name, required = false) {
 }
 
 function checkItem(items, { id, group, label, required = true, why, fix }, action) {
-  return Promise.resolve().then(action).then(({ value, detail } = {}) => {
-    items.push({ id, group, label, status: 'ok', required, ...(detail && { detail }), ...(why && { why }), ...(fix && { fix }) });
+  return Promise.resolve().then(action).then(({ value, detail, data } = {}) => {
+    items.push({ id, group, label, status: 'ok', required, ...data, ...(detail && { detail }), ...(why && { why }), ...(fix && { fix }) });
     return value;
   }, error => {
     items.push({ id, group, label, status: required ? 'missing' : 'warn', required, detail: error.message,
@@ -197,7 +203,7 @@ async function readStarterScript(root, name) {
 }
 
 function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scripts, ocr, starterRoot, getProfile,
-  scriptRoot, ensureOcr, isCaptureBusy } = {}) {
+  scriptRoot, ensureOcr, isCaptureBusy, loadDelay = () => [], estimateDelay } = {}) {
   async function inspect(input, { validateScripts = false, signal } = {}) {
     const config = structuredClone(input ?? {});
     const items = [];
@@ -227,24 +233,39 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
       const loopCount = loopMode === 'count' ? integer(config.loop.count, 1, 1_000_000, '循环次数') : 1;
       const maxAdvances = integer(config.range, 0, 1_000_000_000, '搜索帧数');
       const maxWait = integer(config.maxWait, 0, 1_000_000, '最大等待帧数');
-      const shinyThreshold = config.shinyThresholdSec;
-      if (!Number.isFinite(shinyThreshold) || shinyThreshold <= 0 || shinyThreshold > 300) throw new Error('判闪阈值须大于 0 且不超过 300 秒。');
-      const correction = object(config.correction, '校正参数');
-      const correctionMax = integer(correction.maxAdv, 0, 1_000_000, '校正上限');
+      const shinyThreshold = starter ? config.starterShinyThresholdSec ?? DEFAULT_STARTER_SHINY_THRESHOLD
+        : config.shinyThresholdSec ?? DEFAULT_SHINY_THRESHOLD;
+      if (!Number.isFinite(shinyThreshold) || shinyThreshold < 0 || shinyThreshold > 300 || (starter && shinyThreshold === 0)) {
+        throw new Error(starter ? '御三家判闪阈值须大于 0 且不超过 300 秒。' : '判闪阈值须在 0–300 秒之间。');
+      }
+      if (escape && shinyThreshold === 0) throw new Error('启用逃跑续搜后必须将判闪阈值设为大于 0。');
+      const correction = { ...DEFAULT_CORRECTION, ...config.correction };
+      const correctionMax = integer(correction.maxAdv, 0, 1_000_000, '过帧后重测阈值');
       const failurePolicy = option(correction.onFail, { nextRound: 'next_round', reseed: 'recapture_seed' }, '校正失败处理');
       const reseedAttempts = integer(correction.reseedAttempts, 1, 100, '重测尝试次数');
       const attempts = integer(correction.attempts, 1, 100, '校正尝试次数');
+      const syncMode = starter ? 0 : option(config.syncMode ?? 'off', SYNC_MODES, '首位精灵同步策略');
+      const syncNature = syncMode ? config.syncNature : '';
+      if (syncMode && !natures.includes(syncNature)) throw new Error('请选择同步精灵的性格。');
       const transitionReserve = hasTransition ? integer(config.transitionReserve, 0, 1_000_000_000, '过场预留帧数') : 0;
       return { value: { loopMode, loopCount, maxAdvances, maxWait, shinyThreshold, correctionMax, failurePolicy,
-        reseedAttempts, attempts, transitionReserve }, detail: '运行参数已就绪' };
+        reseedAttempts, attempts, transitionReserve, syncMode, syncNature }, detail: '运行参数已就绪' };
     });
-    const delayConfig = await getOption('delay', 'Delay 策略', () => {
-      const strategy = option(config.delay?.strategy, DELAYS, 'Delay 策略');
-      const baseline = integer(config.delay.base, 0, 1_000_000_000, '基础 Delay');
-      const windowSize = integer(config.delay.window, 1, 1_000_000, 'Delay 窗口');
-      if (starter && baseline >= STARTER_DELAY_LIMIT) throw new Error(`御三家固定 200 帧窗口要求基础 Delay 小于 ${STARTER_DELAY_LIMIT}。`);
-      return { value: { strategy, baseline_delay: baseline, multi_candidate_policy: 'ignore', window_size: windowSize,
-        ewma_alpha: 0.5, dense_interval_width: 2 }, detail: `基础 Delay ${baseline}` };
+    const delayConfig = await getOption('delay', 'Delay 策略', async () => {
+      const manual = config.delay ?? DEFAULT_DELAY;
+      const samples = targetState ? await loadDelay(targetState.target.speciesId) : [];
+      const selectedDelay = (starter && config.starterDelay) ||
+        (starter && !samples.length && isDefaultDelay(manual) ? DEFAULT_STARTER_DELAY : manual);
+      const strategy = option(selectedDelay.strategy, DELAYS, 'Delay 策略');
+      const baseline = integer(selectedDelay.base, 0, 1_000_000_000, '基础 Delay');
+      const windowSize = integer(selectedDelay.window, 1, 1_000_000, 'Delay 窗口');
+      const value = { strategy, baseline_delay: baseline, multi_candidate_policy: 'ignore', window_size: windowSize,
+        ewma_alpha: 0.5, dense_interval_width: 2 };
+      const nextEstimate = strategy === 'fixed' || !samples.length ? baseline
+        : (await estimateDelay?.({ config: value, samples }, signal)) ?? baseline;
+      if (starter && nextEstimate >= STARTER_DELAY_LIMIT) throw new Error(`御三家固定 200 帧窗口要求实际 Delay 小于 ${STARTER_DELAY_LIMIT}。`);
+      return { value, detail: `基础 Delay ${baseline} · 下轮预计 ${nextEstimate}`,
+        data: { delay: { strategy: selectedDelay.strategy, base: baseline, window: windowSize, nextEstimate } } };
     });
 
     await checkItem(items, { id: 'video', group: 'device', label: '视频源', fix: { kind: 'connectVideo' } }, () => {
@@ -328,10 +349,16 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
     if (!starter && selected.record) await readSlot('record', 'record', '录像脚本');
 
     const ocrRegions = {};
-    const requiredOcr = ['shinyDialog', ...(STARTER_SPECIES.has(config.target?.species) ? ['starterBattle'] : []),
+    const usesShinyOcr = (run?.shinyThreshold ?? (starter ? config.starterShinyThresholdSec ?? DEFAULT_STARTER_SHINY_THRESHOLD
+      : config.shinyThresholdSec ?? DEFAULT_SHINY_THRESHOLD)) > 0;
+    const requiredOcr = [...(usesShinyOcr ? ['shinyDialog', ...(STARTER_SPECIES.has(config.target?.species) ? ['starterBattle'] : [])] : []),
       ...(usesReverse ? REVERSE_FIELDS : [])];
     let regions;
-    try { regions = await ocr?.request('ocr.regions', {}); }
+    try {
+      if (requiredOcr.length) regions = await ocr?.request('ocr.regions', video ? {
+        width: video.sourceWidth ?? video.width, height: video.sourceHeight ?? video.height,
+      } : {});
+    }
     catch (error) {
       items.push({ id: 'ocr', group: 'ocr', label: 'OCR 区域', required: true, status: 'missing', detail: error.message, fix: { kind: 'openOcr' } });
     }
@@ -351,7 +378,7 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
         });
       }
     }
-    if (validateScripts && ensureOcr && !items.some(item => item.required && item.status === 'missing')) {
+    if (requiredOcr.length && validateScripts && ensureOcr && !items.some(item => item.required && item.status === 'missing')) {
       await checkItem(items, { id: 'ocr.runtime', group: 'ocr', label: 'OCR 运行时', fix: { kind: 'openOcr' } }, async () => {
         await ensureOcr();
         return { detail: '已就绪' };
@@ -376,7 +403,7 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
       reidentify_failure_policy: run.failurePolicy, reidentify_seed_max_attempts: run.reseedAttempts,
       reseeding_threshold: run.transitionReserve, reverse_lookup_window: 500,
       auto_reverse: Boolean(nativeScripts.reverse), escape_continue: escape,
-      sync_mode: 0, sync_nature: '', starter_automation: starter,
+      sync_mode: run.syncMode, sync_nature: run.syncNature, starter_automation: starter,
       shiny_threshold_seconds: run.shinyThreshold, record_shiny: starter || Boolean(record),
       blink_name: mainSeedId, exit_blink_name: hasTransition ? config.transitionConfigId : '',
       ...(seed ? { initial_advances: seed.advance } : {}),
@@ -384,8 +411,8 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
     const nativeConfig = { kind: 'static', species: target.speciesId, parameters, scripts: workerScripts,
       blink, ...(exitBlink ? { exitBlink } : {}), video: { sharedMemory: video.sharedMemory },
       ...(scriptRoot ? { scriptRoot: path.resolve(scriptRoot) } : {}) };
-    const frozen = { delay: delayConfig.baseline_delay, strategy: config.delay.strategy, species: target.speciesId,
-      target: config.target, scriptWaitFrames };
+    const frozen = { delay: delayConfig.baseline_delay, strategy: items.find(item => item.id === 'delay').delay.strategy, species: target.speciesId,
+      target: config.target, scriptWaitFrames, shinyThresholdSec: run.shinyThreshold };
     return { items, missing, nativeConfig, frozen, scripts: nativeScripts, target, profile, delayConfig, ocrRegions, video };
   }
 
@@ -402,4 +429,9 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
   };
 }
 
-module.exports = { createHuntConfig, projectBlink, STARTER_DELAY_LIMIT };
+function isDefaultDelay(delay = DEFAULT_DELAY) {
+  return delay.strategy === DEFAULT_DELAY.strategy && delay.base === DEFAULT_DELAY.base && delay.window === DEFAULT_DELAY.window;
+}
+
+module.exports = { createHuntConfig, projectBlink, isDefaultDelay, STARTER_SPECIES, STARTER_DELAY_LIMIT, DEFAULT_DELAY,
+  DEFAULT_STARTER_DELAY, DEFAULT_CORRECTION, DEFAULT_SHINY_THRESHOLD, DEFAULT_STARTER_SHINY_THRESHOLD };

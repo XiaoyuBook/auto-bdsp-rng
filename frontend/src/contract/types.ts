@@ -178,6 +178,8 @@ export interface TargetFilter {
 export interface HuntTarget { species: number; groups: TargetFilter[] }
 
 export type HuntScriptSlot = 'seed' | 'advance' | 'shiny' | 'reverse' | 'escape' | 'transition' | 'record';
+export type HuntSyncMode = 'off' | 'noSync' | 'sync';
+export type HuntDelay = { strategy: DelayStrategy; base: number; nextEstimate: number; window: number };
 export interface HuntConfig {
   target: HuntTarget;
   seedConfigId: string;
@@ -188,10 +190,18 @@ export interface HuntConfig {
   loop: LoopMode;
   /** 从校正开始时使用的已有 Seed */
   existingSeed?: { seed0: string; seed1: string; adv: number };
-  delay: { strategy: DelayStrategy; base: number; nextEstimate: number; window: number };
+  delay: HuntDelay;
+  /** 缺省由后端根据已有配置和样本决定，首次使用的基准为 66 帧。 */
+  starterDelay?: HuntDelay;
   scripts: Partial<Record<HuntScriptSlot, string | null>>;
   starterAuto: boolean;
+  /** 普通定点判闪阈值。0 表示关闭自动 OCR 判闪。 */
   shinyThresholdSec: number;
+  /** 御三家独立判闪阈值，缺省为 5 秒。 */
+  starterShinyThresholdSec?: number;
+  /** 普通定点的队首状态。同步性格与目标筛选性格独立配置。 */
+  syncMode?: HuntSyncMode;
+  syncNature?: string;
   escapeContinue: boolean;
   correction: { maxAdv: number; attempts: number; onFail: 'nextRound' | 'reseed'; reseedAttempts: number };
   transitionReserve: number;
@@ -226,6 +236,8 @@ export interface PreflightItem {
   detail?: string;
   /** 为什么需要（与起点相关，例如“从测种开始需要测种脚本”） */
   why?: string;
+  /** Delay 检查项返回的生效策略与样本估算。 */
+  delay?: HuntDelay;
   fix?: FixAction;
 }
 
@@ -277,6 +289,8 @@ export interface RoundFrozen {
   target?: HuntTarget;
   /** 撞闪脚本声明的 _闪帧，脚本内部等待 */
   scriptWaitFrames: number;
+  /** 本轮有效判闪阈值，仅用于定点和御三家。 */
+  shinyThresholdSec?: number;
 }
 
 /** 进度采样。前端在两次采样之间按 etaMs 本地插值倒计时，不推算 Adv。 */
@@ -459,6 +473,40 @@ export interface StaticPage {
   offset: number;
 }
 
+export type QqRecipient = 'user' | 'group';
+export interface QqSettingsInput {
+  appId: string;
+  secret?: string;
+  rememberSecret: boolean;
+  userEnabled: boolean;
+  groupEnabled: boolean;
+  enabled: boolean;
+  onCompleted: boolean;
+  onFailed: boolean;
+  onStopped: boolean;
+  attachImage: boolean;
+}
+export interface QqSettings extends Omit<QqSettingsInput, 'secret'> {
+  hasSecret: boolean;
+  userBound: boolean;
+  groupBound: boolean;
+  lastError?: string;
+}
+export interface QqResult {
+  ok: boolean;
+  error?: string;
+  message?: string;
+  deliveries?: Array<{ kind: QqRecipient; ok: boolean; error?: string; message?: string }>;
+}
+export interface QqBinding {
+  ok: boolean;
+  kind?: QqRecipient;
+  status: 'idle' | 'connecting' | 'waiting' | 'bound' | 'cancelled' | 'failed';
+  code?: string;
+  expiresAt?: number;
+  error?: string;
+}
+
 export interface Commands {
   'devices.list': { req: { api?: VideoState['api'] }; res: Devices };
   'devices.pinFrame': { req: { frameId: number; sourceId?: string }; res: void };
@@ -539,6 +587,14 @@ export interface Commands {
   'notify.getSettings': { req: {}; res: { enabled: boolean } };
   'notify.saveSettings': { req: { enabled: boolean }; res: { enabled: boolean } };
   'notify.test': { req: {}; res: { ok: boolean; error?: string } };
+  'notify.getQqSettings': { req: {}; res: QqSettings };
+  'notify.saveQqSettings': { req: QqSettingsInput; res: QqSettings };
+  'notify.verifyQq': { req: {}; res: QqResult };
+  'notify.testQq': { req: {}; res: QqResult };
+  'notify.startQqBinding': { req: { kind: QqRecipient }; res: QqBinding };
+  'notify.getQqBinding': { req: {}; res: QqBinding };
+  'notify.cancelQqBinding': { req: {}; res: QqBinding };
+  'notify.openQqGuide': { req: {}; res: { ok: boolean; error?: string } };
 }
 
 export interface OcrRegion { id: string; label: string; group: 'pokemon' | 'shiny' | 'tid'; rect: Rect; isDefault: boolean; lastResult?: string }

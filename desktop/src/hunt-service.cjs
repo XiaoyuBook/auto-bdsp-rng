@@ -3,14 +3,16 @@ const { startWorker } = require('./automation-worker.cjs');
 const { createAutomationController } = require('./automation-controller.cjs');
 const { createHuntSearch } = require('./hunt-search.cjs');
 const { createHuntEvents } = require('./hunt-events.cjs');
+const { DEFAULT_DELAY, DEFAULT_STARTER_DELAY, DEFAULT_CORRECTION, DEFAULT_SHINY_THRESHOLD,
+  DEFAULT_STARTER_SHINY_THRESHOLD, STARTER_SPECIES, isDefaultDelay } = require('./hunt-config.cjs');
 
 const localStop = () => Object.assign(new Error('原生判闪已结束当前脚本。'), { code: 'HUNT_SCRIPT_STOP' });
 const taskKind = config => config?.starterAuto === true ? 'starter' : 'hunt';
 const defaultConfig = {
   target: { species: 387, groups: [{ shiny: 'either' }] }, seedConfigId: 'config_bebe.json', range: 100_000, maxWait: 500,
-  start: 'capture', loop: { kind: 'once' }, delay: { strategy: 'fixed', base: 100, nextEstimate: 100, window: 5 },
-  scripts: {}, starterAuto: false, shinyThresholdSec: 4.5, escapeContinue: false,
-  correction: { maxAdv: 2000, attempts: 2, onFail: 'reseed', reseedAttempts: 2 }, transitionReserve: 500_000,
+  start: 'capture', loop: { kind: 'once' }, delay: DEFAULT_DELAY,
+  scripts: {}, starterAuto: false, shinyThresholdSec: DEFAULT_SHINY_THRESHOLD, starterShinyThresholdSec: DEFAULT_STARTER_SHINY_THRESHOLD,
+  syncMode: 'off', syncNature: '', escapeContinue: false, correction: DEFAULT_CORRECTION, transitionReserve: 500_000,
 };
 
 function createHuntService({ executable, createClient, controller, scripts, configAdapter, emit, setCandidates,
@@ -26,6 +28,7 @@ function createHuntService({ executable, createClient, controller, scripts, conf
     const signal = run.abort.signal;
     let rng, ocr, search, io;
     let configApplied = false;
+    const getOcr = () => ocr ??= createClient('ocr', { startupTimeout: 30_000 });
     const pending = new Set();
     const earlyStops = new Set();
     let currentScript, lastScriptId;
@@ -58,7 +61,7 @@ function createHuntService({ executable, createClient, controller, scripts, conf
       switch (method) {
         case 'search': return search(params, requestSignal);
         case 'ocr':
-          return ocr.call('ocr.inspect', { ...params, regions: prepared.ocrRegions }, 60_000);
+          return getOcr().call('ocr.inspect', { ...params, regions: prepared.ocrRegions }, 60_000);
         case 'script': return play(params.text, params.name, params.scriptId, requestSignal);
         case 'stop_script':
           if (typeof params.scriptId !== 'string' || !params.scriptId) throw new Error('停止脚本标识无效。');
@@ -94,7 +97,6 @@ function createHuntService({ executable, createClient, controller, scripts, conf
     try {
       check(run);
       rng = createClient('rng');
-      ocr = createClient('ocr', { startupTimeout: 30_000 });
       search = createHuntSearch({ client: rng, config: run.config, nativeConfig: prepared.nativeConfig, profile: prepared.profile });
       io = createAutomationController({ controller, speciesId: run.config.target.species, signal,
         isCurrent: () => active === run && !signal.aborted });
@@ -139,17 +141,31 @@ function createHuntService({ executable, createClient, controller, scripts, conf
     return run.done;
   }
 
+  async function withInitialStarterDelay(config) {
+    if (config?.starterAuto !== true || config.starterDelay || !STARTER_SPECIES.has(config.target?.species) ||
+        !isDefaultDelay(config.delay ?? DEFAULT_DELAY)) return config;
+    const saved = await loadConfig();
+    if (saved?.target?.species === config.target.species && saved.starterDelay) {
+      return { ...config, starterDelay: saved.starterDelay };
+    }
+    if ((await loadDelay(config.target.species)).length) return config;
+    return { ...config, starterDelay: { ...DEFAULT_STARTER_DELAY } };
+  }
+
   async function start(input) {
     if (closed || active || starting) throw new Error('已有任务正在运行，或定点服务已关闭。');
-    const config = structuredClone(input);
-    const kind = taskKind(config);
+    const submitted = structuredClone(input);
+    const kind = taskKind(submitted);
     const id = `HUNT-${randomUUID()}`;
     const abort = new AbortController();
     starting = abort;
     let release;
     try {
       release = acquireRun(id, kind);
+      const config = await withInitialStarterDelay(submitted);
       const prepared = await configAdapter.prepare(config, { signal: abort.signal });
+      abort.signal.throwIfAborted();
+      if (config !== submitted) await saveConfig(config);
       abort.signal.throwIfAborted();
       if (closed) throw new Error('定点服务已关闭。');
       const run = { id, config, species: config.target.species, abort, videoId: prepared.video.sourceId,
@@ -178,10 +194,13 @@ function createHuntService({ executable, createClient, controller, scripts, conf
   return {
     async request(command, payload = {}) {
       switch (command) {
-        case 'hunt.getConfig': return (await loadConfig()) ?? structuredClone(defaultConfig);
-        case 'hunt.saveConfig': return saveConfig(payload.config);
+        case 'hunt.getConfig': {
+          const saved = await loadConfig();
+          return structuredClone({ ...defaultConfig, ...saved, correction: { ...DEFAULT_CORRECTION, ...saved?.correction } });
+        }
+        case 'hunt.saveConfig': return saveConfig(await withInitialStarterDelay(payload.config));
         case 'hunt.preflight': {
-          const items = await configAdapter.preflight(payload.config);
+          const items = await configAdapter.preflight(await withInitialStarterDelay(payload.config));
           emit({ type: 'preflight', task: taskKind(payload.config), items });
           return items;
         }

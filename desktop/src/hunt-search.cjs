@@ -14,7 +14,8 @@ const MAX_AUTOMATION_ROWS = 200_000;
 
 function candidate(row, round, species, tags = []) {
   const resolvedSpecies = byKey.get(row.reverseSpecies)?.speciesId ?? species;
-  const id = resolvedSpecies === species ? `${round}:${row.advances}` : `${round}:${resolvedSpecies}:${row.advances}`;
+  const baseId = resolvedSpecies === species ? `${round}:${row.advances}` : `${round}:${resolvedSpecies}:${row.advances}`;
+  const id = tags.includes('synced') ? `${baseId}:sync` : baseId;
   return {
     id, adv: row.advances, species: resolvedSpecies, shiny: shiny[row.shiny],
     nature: natures[row.nature], characteristic: characteristics[row.characteristic],

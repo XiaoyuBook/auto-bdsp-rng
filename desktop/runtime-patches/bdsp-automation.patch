@@ -1,5 +1,5 @@
 diff --git a/runtime/include/bdsp_reverse.hpp b/runtime/include/bdsp_reverse.hpp
-index e8f1ea3..0c405e4 100644
+index e8f1ea393396e349ce7729b4b84e391f73379f29..0c405e4c258ae59d1e99199ad07275229e2c669f 100644
 --- a/runtime/include/bdsp_reverse.hpp
 +++ b/runtime/include/bdsp_reverse.hpp
 @@ -11,6 +11,7 @@ struct ReverseIo {
@@ -11,7 +11,7 @@ index e8f1ea3..0c405e4 100644
  Json reverse_lookup(const Json& script, const Json& seed, const Json& target, const Json& fixed_delay, const ReverseIo& io);
  }
 diff --git a/runtime/src/automation_host.cpp b/runtime/src/automation_host.cpp
-index b3c31ab..c867a57 100644
+index b3c31abd865b8f8b4845094d2233c27d0e24627d..d13a7445a01066cd8c8e4db0bba99375304af461 100644
 --- a/runtime/src/automation_host.cpp
 +++ b/runtime/src/automation_host.cpp
 @@ -214,7 +214,7 @@ struct Session {
@@ -41,7 +41,18 @@ index b3c31ab..c867a57 100644
          io.capture=[&]{return capture();};io.reidentify=[&](const Json& seed){return capture(seed);};io.exit_reidentify=[&](const Json& seed){return capture(seed,false,true);};
          io.search=[&](const Json& seed,const Json& lead,const Json& nature){return search_rows(seed,lead,nature,nullptr,[&](const std::string& method,const Json& params){return request(method,params);});};io.search_sync=io.search;
          io.script=[&](const std::string& text,const std::string& name){request("script",{{"text",text},{"name",name},{"scriptId",nullptr}});};
-@@ -270,10 +279,17 @@ struct Session {
+@@ -265,15 +274,27 @@ struct Session {
+         io.shiny=[&](const std::string& text,const std::string& name,double threshold){return shiny(text,name,threshold);};
+         io.reverse=[&](const Json& seed,const Json& target){return reverse(seed,target);};io.starter=[&](const Json& seed,const Json& target,int64_t delay){return starter(seed,target,delay);};
+         io.delay=[&]{const auto result=estimate_delay_profile(request("delay_profile",Json::object())).at("value");emit({{"event","delay"},{"value",result}});return ecs::integer(result).convert_to<int64_t>();};
+-        io.record=[&](const Json& values){request("delay_record",{{"candidates",values}});};io.zoom=[&]{return recover_zoom();};
++        io.record=[&](const Json& values){request("delay_record",{{"candidates",values}});};
++        const auto shiny_threshold = parameters.value("shiny_threshold_seconds", Json(nullptr));
++        if (parameters.value("starter_automation", false) || parameters.value("auto_reverse", false) ||
++            (!shiny_threshold.is_null() && shiny_threshold.get<double>() > 0)) {
++            io.zoom = [&] { return recover_zoom(); };
++        }
+         io.monotonic=[&]{return clock();};io.sleep=[&](double seconds){sleep(seconds);};io.log=[&](const std::string& message){log(message);};io.progress=[&](const Json& value){progress(value);};
          io.history=[&](const std::string& name,const Json& args){emit({{"event","history"},{"name",name},{"args",args}});};io.external_stop=[&]{return cancelled.load();};
          io.debug_time=[] {SYSTEMTIME time;GetLocalTime(&time);return std::format("{:02}:{:02}:{:02}",time.wHour,time.wMinute,time.wSecond);};
          fixed=std::make_unique<StaticRunner>(settings,io);emit({{"event","ready"}});
@@ -60,7 +71,7 @@ index b3c31ab..c867a57 100644
      void run_tid() {
          TidIo io;
          io.capture = [&] { return capture(nullptr, true); };
-@@ -297,10 +313,19 @@ struct Session {
+@@ -297,10 +318,19 @@ struct Session {
  }
  void run_host(std::istream& input, const Emit& emit, const Json& config, HostServices services) {
      const auto command = config.value("command", std::string());
@@ -81,8 +92,48 @@ index b3c31ab..c867a57 100644
      catch (const std::exception& error) { session->terminal={{"event", "done"}, {"status", session->cancelled ? "stopped" : "failed"}, {"message", error.what()}}; }
      session->shutdown();if(!session->terminal.is_null())emit(session->terminal);
  }
+diff --git a/runtime/src/bdsp_capture.cpp b/runtime/src/bdsp_capture.cpp
+index 256a64f55e8b3a36c0281521f2d7adad2a8d6118..47e978515180e55a8549a74228dab3f632b38d54 100644
+--- a/runtime/src/bdsp_capture.cpp
++++ b/runtime/src/bdsp_capture.cpp
+@@ -11,16 +11,20 @@ Json static_seed(const Json& seed, int64_t advances, int npc, const std::string&
+ }
+ namespace {
+ using Window = std::pair<int64_t, int64_t>;
+-std::vector<Window> windows(bool noisy, const Json& hint, int64_t max_advances, bool exit_scene) {
++std::vector<Window> windows(bool noisy, const Json& hint, bool exit_scene) {
++    constexpr int64_t regular_end = 1'000'001; // The regular solver uses an exclusive upper bound.
++    constexpr int64_t noisy_length = 100'000;
+     if (exit_scene) return {{0, 1'000'000}};
+-    const Window full{0, noisy ? 100'000 : std::max<int64_t>(100'000, max_advances)};
++    const Window full{0, noisy ? noisy_length : regular_end};
+     if (hint.is_null()) return {full};
+     const auto value = hint.get<int64_t>();
+-    if (value > INT64_MAX - 100'000 || value < INT64_MIN + 100'000) throw Error("OverflowError", "Blink search window exceeds native range");
++    if (!noisy && value >= regular_end + 10'000) return {full};
++    if (value > INT64_MAX - noisy_length || value < INT64_MIN + noisy_length) throw Error("OverflowError", "Blink search window exceeds native range");
+     const auto low = std::max<int64_t>(0, value - 10'000);
+-    std::vector<Window> result{{low, std::max<int64_t>(low + 1, value + 20'000)}};
+-    const auto broad = std::max<int64_t>(0, value - 100'000);
+-    for (const auto& window : noisy ? std::vector<Window>{{broad, broad + 100'000}, {value, value + 100'000}} : std::vector<Window>{full})
++    const auto high = std::max<int64_t>(low + 1, value + 20'000);
++    std::vector<Window> result{{low, noisy ? high : std::min(high, regular_end)}};
++    const auto broad = std::max<int64_t>(0, value - noisy_length);
++    for (const auto& window : noisy ? std::vector<Window>{{broad, broad + noisy_length}, {value, value + noisy_length}} : std::vector<Window>{full})
+         if (std::find(result.begin(), result.end(), window) == result.end()) result.push_back(window);
+     return result;
+ }
+@@ -80,7 +84,7 @@ Json capture_seed(const Json& config, const Json& previous, bool tid, bool exit_
+     }
+     emit_capture("solving", count);
+     const auto hint = previous.is_null() ? Json(nullptr) : previous.value("expected_advances_hint", Json(nullptr));
+-    const auto ranges = windows(blink.at("noisy"), hint, config.at("parameters").value("max_advances", int64_t(100'000)), exit_scene);
++    const auto ranges = windows(blink.at("noisy"), hint, exit_scene);
+     std::optional<BlinkRecovery> recovered;
+     for (const auto& [low, high] : ranges) {
+         io.check(); blink.update({{"searchMin", low}, {"searchMax", high}});
 diff --git a/runtime/src/bdsp_reverse.cpp b/runtime/src/bdsp_reverse.cpp
-index 54cc864..99f8d0c 100644
+index 54cc864457ce45d33dedea1bd200453b3aa7366b..99f8d0cbeae2c7ef113b475f69bb9e69520c44d9 100644
 --- a/runtime/src/bdsp_reverse.cpp
 +++ b/runtime/src/bdsp_reverse.cpp
 @@ -55,8 +55,9 @@ Json reverse_lookup(const Json& script, const Json& seed, const Json& target, co
@@ -97,10 +148,24 @@ index 54cc864..99f8d0c 100644
  }
  }
 diff --git a/runtime/src/bdsp_static.cpp b/runtime/src/bdsp_static.cpp
-index 3789cbe..b821555 100644
+index 3789cbe72f556bb58606f6635d71d9d6f3007f66..5cb715d9b43b536f0d4642371612944cb2e116a9 100644
 --- a/runtime/src/bdsp_static.cpp
 +++ b/runtime/src/bdsp_static.cpp
-@@ -323,10 +323,48 @@ void StaticRunner::reverse(){
+@@ -265,7 +265,12 @@ void StaticRunner::final_wait(){
+     set_progress(hit_phase,debug("活帧触发——目前帧数 "+current.str()+" 帧，启动撞闪脚本（"+label+"）"),{{"current_advances",ecs::integer_value(current)},{"final_flash_frames",fixed}});
+ }
+ std::string StaticRunner::teleport(const std::string& text)const{return setting("sync_mode")<1?text:prepare_teleport_script(text,flag("_is_sync_active")?1:2,parameters_.value("target_species",Json(nullptr)));}
+-Json StaticRunner::run_hit(const std::string& text,const std::string& name){const auto threshold=parameters_.value("shiny_threshold_seconds",Json(nullptr));if(!threshold.is_null()&&io_.shiny)return io_.shiny(text,name,threshold);io_.script(text,name);return nullptr;}
++Json StaticRunner::run_hit(const std::string& text, const std::string& name) {
++    const auto threshold = parameters_.value("shiny_threshold_seconds", Json(nullptr));
++    if (!threshold.is_null() && threshold.get<double>() > 0 && io_.shiny) return io_.shiny(text, name, threshold);
++    io_.script(text, name);
++    return nullptr;
++}
+ void StaticRunner::final_adjust(){
+     const auto captured=seed(),remaining=progress.at("remaining_to_trigger");if(flash().is_null()){set_progress(wait_phase,"脚本未声明 _闪帧，改由软件等待到启动点");return;}
+     if(remaining.is_null()||integer(remaining)<6){state_["_locked_target"]=nullptr;set_progress(search_phase,"还需过 "+string(remaining)+" 帧，不足 6 帧，无法动态调整闪帧");return;}
+@@ -323,10 +328,48 @@ void StaticRunner::reverse(){
      const auto interval=state_.at("_last_shiny_interval");const auto used=state_.at("_last_used_delay").is_null()?delay(locked):value("_last_used_delay");
      auto finish=[&]{history("cycle_result",{false,interval,nullptr,used});state_["_cycle_started"]=false;};
      if(!io_.reverse){finish();set_progress(loop_phase,"无反查服务，跳过反查");return;}if(script("reverse").is_null()){finish();set_progress(loop_phase,"未配置反查脚本，跳过反查");return;}
@@ -154,7 +219,7 @@ index 3789cbe..b821555 100644
  void StaticRunner::loop_check(){
      if(next_loop()){state_["_locked_target"]=nullptr;set_progress(seed_phase,text_option("loop_mode")=="infinite"?"进入下一轮无限循环，运行测种脚本":"进入下一轮循环，运行测种脚本",{{"loop_index",value("_completed_loops")}});return;}
 diff --git a/runtime/tests/bdsp_reverse_replay.cpp b/runtime/tests/bdsp_reverse_replay.cpp
-index db3a402..59466b2 100644
+index db3a402cda8ec8caa04f0c63fd0b28461977906d..59466b2b176229dbcfe4f0ac33f742abd0ec975f 100644
 --- a/runtime/tests/bdsp_reverse_replay.cpp
 +++ b/runtime/tests/bdsp_reverse_replay.cpp
 @@ -14,7 +14,7 @@ Json error(const std::exception& e){const auto typed=dynamic_cast<const Error*>(

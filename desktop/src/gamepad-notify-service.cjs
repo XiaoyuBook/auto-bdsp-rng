@@ -1,6 +1,7 @@
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { createQqNotify } = require('./qq-notify-service.cjs');
 
 const PROJECT = 'XiaoyuBook/auto-bdsp-rng';
 const RELEASE_PAGE = `https://github.com/${PROJECT}/releases`;
@@ -87,9 +88,14 @@ function latestDesktopRelease(releases) {
 }
 
 function createGamepadNotify({ devices, userData, app, Notification, shell, fetchRelease = globalThis.fetch,
-  notificationTimeoutMs = 4_000, updateTimeoutMs = 8_000, canUseManual = () => true }) {
+  notificationTimeoutMs = 4_000, updateTimeoutMs = 8_000, canUseManual = () => true,
+  safeStorage, nativeImage, frames, log, qqOptions }) {
   const keymapFile = path.join(userData, 'controller-keymap.json');
   const notifyFile = path.join(userData, 'notifications.json');
+  const qqFile = path.join(userData, 'qq-notifications.json');
+  const qq = createQqNotify({ safeStorage, nativeImage, frames, log, ...qqOptions,
+    read: () => readJson(qqFile, {}, value => value), save: value => saveJson(qqFile, value),
+  });
   let mapping = readJson(keymapFile, DEFAULT_MAPPING, value => normalizeMapping(value.mapping));
   let settings = readJson(notifyFile, { enabled: false }, normalizeNotify);
   let releasePage = RELEASE_PAGE;
@@ -133,13 +139,15 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
   }
 
   function onEvent(event) {
-    if (!settings.enabled) return;
+    const remote = qq.onEvent(event);
+    if (!settings.enabled) return remote;
     if (event.type === 'run.stopped' && event.report.code !== 'user' && event.report.code !== 'completed') {
       void showNotification(event.report.title, event.report.detail);
     } else if (event.type === 'naming.result' && event.result.status === 'done') {
       const id = String(event.result.targetTid).padStart(6, '0');
       void showNotification('取名完成', `目标 TID ${id}`);
     }
+    return remote;
   }
 
   async function fetchUpdate() {
@@ -194,6 +202,16 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
         settings = next;
         return { ...settings };
       }
+      case 'notify.getQqSettings': return qq.publicSettings();
+      case 'notify.saveQqSettings': return qq.saveSettings(payload);
+      case 'notify.verifyQq': return qq.verify();
+      case 'notify.testQq': return qq.test();
+      case 'notify.startQqBinding': return qq.startBinding(payload);
+      case 'notify.getQqBinding': return qq.getBinding();
+      case 'notify.cancelQqBinding': return qq.cancelBinding();
+      case 'notify.openQqGuide':
+        await shell.openExternal(`https://github.com/${PROJECT}/blob/main/docs/QQ_BOT_SETUP.md`);
+        return { ok: true };
       case 'app.getInfo': return { name: app.getName(), version: app.getVersion(), isPackaged: app.isPackaged };
       case 'app.checkUpdate': return checkUpdate();
       case 'app.openRelease':
@@ -213,7 +231,7 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
     }
   }
 
-  return { request, release, onDeviceLost, onEvent };
+  return { request, release, onDeviceLost, onEvent, close: qq.close };
 }
 
 module.exports = { createGamepadNotify };

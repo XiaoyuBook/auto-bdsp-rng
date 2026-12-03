@@ -1,6 +1,7 @@
 import { errorText } from '../lib/frames';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { DelayStrategy, HuntConfig, HuntScriptSlot, PreflightItem, StartPoint, TargetFilter } from '../contract/types';
+import type { DelayStrategy, HuntConfig, HuntDelay, HuntScriptSlot, HuntSyncMode, PreflightItem, StartPoint, TargetFilter } from '../contract/types';
+import { huntDelay, huntShinyThreshold, shinyThresholdText, STARTER_DELAY_LIMIT } from '../lib/hunt';
 import { api, beginSeedEdit, clearFix, dismissTask, missingRequired, requestFix, setState, shallow, stopTask, toast, useStore, getState } from '../store';
 import { I, Spinner } from '../ui/icons';
 import { Modal, NumInput, Seg, Sprite } from '../ui/common';
@@ -62,6 +63,9 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
 
   const canStarter = isStarter(cfg.target.species);
   const starter = cfg.starterAuto && canStarter;
+  const delay = huntDelay(cfg, starter, checkedConfig === cfg ? preflight.find((item) => item.id === 'delay')?.delay : undefined);
+  const threshold = huntShinyThreshold(cfg, starter);
+  const syncMode = cfg.syncMode ?? 'off';
 
   // 配置或设备变化 → 请求后端重算启动检查
   useEffect(() => {
@@ -144,12 +148,32 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
               <TargetEditor cfg={cfg} set={set} />
               {canStarter && (
                 <label className={'chk ' + (starter ? 'sig' : '')} style={{ padding: '8px 10px', borderRadius: 8, background: starter ? 'var(--sig-bg)' : 'var(--bg-0)', border: '1px solid ' + (starter ? 'rgba(79,216,196,0.4)' : 'var(--line)'), whiteSpace: 'normal', alignItems: 'flex-start' }} data-testid="starter-toggle">
-                  <input type="checkbox" checked={cfg.starterAuto} onChange={(e) => set({ starterAuto: e.target.checked })} style={{ marginTop: 2 }} />
+                  <input type="checkbox" checked={cfg.starterAuto} onChange={(e) => set({ starterAuto: e.target.checked, ...(e.target.checked && cfg.start === 'correction' ? { start: 'capture' } : {}) })} style={{ marginTop: 2 }} />
                   <span>
                     <b style={{ fontWeight: 500, color: 'var(--tx-1)' }}>御三家全自动</b>
                     <span className="dim" style={{ display: 'block', fontSize: 12 }}>程序接管固定对话、光标和精灵选择，自动绑定内置测种与反查脚本；你只需调整眼睛 ROI、匹配阈值、delay 和判闪阈值。</span>
                   </span>
                 </label>
+              )}
+              {!starter && (
+                <div className="fields">
+                  <div className="field">
+                    <label htmlFor="hunt-sync-mode">首位精灵同步策略</label>
+                    <select className="sel" id="hunt-sync-mode" value={syncMode} onChange={(e) => set({ syncMode: e.target.value as HuntSyncMode })}>
+                      <option value="off">关闭</option>
+                      <option value="noSync">首位普通精灵</option>
+                      <option value="sync">首位同步精灵</option>
+                    </select>
+                  </div>
+                  {syncMode !== 'off' && <div className="field">
+                    <label htmlFor="hunt-sync-nature">同步性格</label>
+                    <select className="sel" id="hunt-sync-nature" value={cfg.syncNature ?? ''} onChange={(e) => set({ syncNature: e.target.value })}>
+                      <option value="">选择同步性格</option>
+                      {natureOptions().map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                    </select>
+                    <span className="hint">队伍中同步精灵的性格，独立于目标筛选。</span>
+                  </div>}
+                </div>
               )}
             </div>
           </section>
@@ -237,7 +261,7 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
                   <div className={'slot ' + (slotMissing('escape') ? 'missing ' : '') + (focusSlot?.slot === 'escape' ? 'focus' : '')}>
                     <div className="lbl"><label className="chk"><input type="checkbox" checked={cfg.escapeContinue} onChange={(e) => set({ escapeContinue: e.target.checked })} /><b>逃跑续搜</b></label>{cfg.escapeContinue && <span className={'tag ' + (slotMissing('escape') ? 'warn' : 'req')}>必需</span>}</div>
                     {cfg.escapeContinue && <ScriptPicker value={cfg.scripts.escape} onChange={(v) => setScript('escape', v)} category="escape" autoOpen={focusSlot?.slot === 'escape' ? focusSlot.seq : undefined} missing={slotMissing('escape')} />}
-                    <span className="why">明确未出闪且还有后续候选时，逃跑并在本轮继续搜索</span>
+                    <span className="why">{threshold === 0 ? '开启逃跑续搜需要将判闪阈值设为大于 0。' : '明确未出闪且还有后续候选时，逃跑并在本轮继续搜索'}</span>
                   </div>
                   <div className="slot"><div className="lbl"><b>过场校正配置</b></div><select className="sel sm" value={cfg.transitionConfigId} onChange={(e) => set({ transitionConfigId: e.target.value })}>{seedCfgs.filter((c) => c.kind === 'transition').map((c) => <option key={c.id}>{c.id}</option>)}</select><span className="why">过场后最多校正 2 次，失败直接进入下一轮</span><button className="btn ghost xs" style={{ alignSelf: 'flex-start' }} onClick={() => cfg.transitionConfigId && beginSeedEdit('edit', cfg.transitionConfigId, 'hunt.seed')}>编辑此配置</button></div>
                 </div>
@@ -250,19 +274,19 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
             <div className="step-h">
               <span className="step-n ok"><I.check s={13} /></span>
               <h3>时序与判闪</h3>
-              <span className="summary">delay {STRATEGY[cfg.delay.strategy]} · 下轮预计 {cfg.delay.nextEstimate} · 判闪阈值 {cfg.shinyThresholdSec.toFixed(2)} 秒</span>
+              <span className="summary">delay {STRATEGY[delay.strategy]} · 下轮预计 {delay.nextEstimate} · {threshold === 0 ? shinyThresholdText(threshold) : `判闪阈值 ${shinyThresholdText(threshold)}`}</span>
             </div>
             <div className="step-b">
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10 }}>
                 <div className="field">
                   <label>delay 策略</label>
-                  <button className="sel" style={{ textAlign: 'left' }} onClick={() => setDelayOpen(true)} data-testid="delay-btn">{STRATEGY[cfg.delay.strategy]} · 下轮 <b className="num">{cfg.delay.nextEstimate}</b></button>
+                  <button className="sel" style={{ textAlign: 'left' }} onClick={() => setDelayOpen(true)} data-testid="delay-btn">{STRATEGY[delay.strategy]} · 下轮 <b className="num">{delay.nextEstimate}</b></button>
                   <span className="hint">每轮开始时冻结，按精灵独立保存</span>
                 </div>
                 <div className="field">
-                  <label>判闪阈值{starter && <span className="tag">御三家独立</span>}</label>
-                  <NumInput value={cfg.shinyThresholdSec} min={1} max={15} step={0.05} suffix="秒" onChange={(v) => set({ shinyThresholdSec: v })} />
-                  <span className="hint">{starter ? '「去吧/上吧」到战斗按钮' : '「出现了！」到「去吧/上吧」'}的间隔超过即判为出闪</span>
+                  <label htmlFor="hunt-shiny-threshold">{starter ? '御三家判闪阈值' : '普通定点判闪阈值'}</label>
+                  <NumInput id="hunt-shiny-threshold" value={threshold} min={starter ? 0.05 : 0} max={300} step={0.05} suffix="秒" onChange={(v) => set(starter ? { starterShinyThresholdSec: v } : { shinyThresholdSec: v })} />
+                  <span className="hint">{threshold === 0 ? '自动 OCR 判闪已关闭。撞闪脚本和已配置的反查仍会执行。' : starter ? '「去吧/上吧」到战斗按钮的间隔超过阈值即判为出闪。' : '「出现了！」到「去吧/上吧」的间隔超过阈值即判为出闪。设为 0 可关闭自动判闪。'}</span>
                 </div>
                 {!starter && (
                   <>
@@ -318,7 +342,7 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
           </div>
         </aside>
       </div>
-      {delayOpen && <DelayModal cfg={cfg} onClose={() => setDelayOpen(false)} onChange={(d) => set({ delay: d })} />}
+      {delayOpen && <DelayModal delay={delay} species={cfg.target.species} starter={starter} onClose={() => setDelayOpen(false)} onChange={(d) => set(starter ? { starterDelay: d } : { delay: d })} />}
       {corrOpen && <CorrectionModal cfg={cfg} onClose={() => setCorrOpen(false)} onChange={(c) => set({ correction: c.correction, transitionReserve: c.transitionReserve })} />}
     </div>
   );
@@ -533,33 +557,44 @@ function TargetRunCard({ target, matched }: { target: HuntConfig['target']; matc
   );
 }
 
-function DelayModal({ cfg, onChange, onClose }: { cfg: HuntConfig; onChange: (d: HuntConfig['delay']) => void; onClose: () => void }) {
-  const [d, setD] = useState(cfg.delay);
-  const [struck, setStruck] = useState<number[]>([]);
-  const samples = [
-    { round: 31, vals: [81] }, { round: 30, vals: [80] }, { round: 28, vals: [79, 82] }, { round: 27, vals: [80] }, { round: 25, vals: [78] },
-  ];
+function DelayModal({ delay, species, starter, onChange, onClose }: { delay: HuntDelay; species: number; starter: boolean; onChange: (d: HuntDelay) => void; onClose: () => void }) {
+  const [d, setD] = useState(delay);
+  const [samples, setSamples] = useState<Array<{ runId: string; round: number; actualDelay: number }>>([]);
+  const [sampleStatus, setSampleStatus] = useState('正在加载反查记录…');
+  useEffect(() => {
+    let active = true;
+    api().request('records.rounds', {}).then((rounds) => {
+      if (!active) return;
+      const rows = rounds.flatMap((round) => round.kind !== 'tid' && round.frozen.species === species && round.actualDelay !== undefined
+        ? [{ runId: round.runId, round: round.round, actualDelay: round.actualDelay, startedAt: round.startedAt }] : []);
+      rows.sort((a, b) => b.startedAt - a.startedAt);
+      setSamples(rows.slice(0, 5));
+      setSampleStatus('当前会话没有该精灵的反查 Delay 记录。');
+    }).catch((error: unknown) => { if (active) setSampleStatus(errorText(error)); });
+    return () => { active = false; };
+  }, [species]);
   return (
-    <Modal title={`delay 策略 · ${spName(cfg.target.species)}`} onClose={onClose} width={560} footer={<><span className="dim" style={{ marginRight: 'auto', fontSize: 12 }}>修改只影响下一轮</span><button className="btn ghost" onClick={onClose}>取消</button><button className="btn primary" onClick={() => { onChange(d); onClose(); }}>确定</button></>}>
+    <Modal title={`delay 策略 · ${spName(species)}`} onClose={onClose} width={560} footer={<><span className="dim" style={{ marginRight: 'auto', fontSize: 12 }}>修改只影响下一轮</span><button className="btn ghost" onClick={onClose}>取消</button><button className="btn primary" onClick={() => { onChange(d.strategy === 'fixed' ? { ...d, nextEstimate: d.base } : d); onClose(); }}>确定</button></>}>
       <div className="col" style={{ gap: 14 }}>
         <div className="field"><label>策略</label>
           <div className="row wrap" style={{ gap: 4 }}>{(Object.keys(STRATEGY) as DelayStrategy[]).map((k) => <button key={k} className={'btn sm ' + (d.strategy === k ? 'on' : '')} onClick={() => setD({ ...d, strategy: k })}>{STRATEGY[k]}</button>)}</div>
         </div>
         <div className="fields">
-          <div className="field" style={{ width: 140 }}><label>基准 delay</label><NumInput value={d.base} min={0} max={500} onChange={(v) => setD({ ...d, base: v })} /><span className="hint">没有有效样本时使用</span></div>
+          <div className="field" style={{ width: 140 }}><label htmlFor="hunt-base-delay">基准 delay</label><NumInput id="hunt-base-delay" value={d.base} min={0} max={starter ? STARTER_DELAY_LIMIT - 1 : 500} onChange={(v) => setD({ ...d, base: v })} /><span className="hint">没有有效样本时使用</span></div>
           <div className="field" style={{ width: 140 }}><label>统计窗口</label><NumInput value={d.window} min={1} max={100} suffix="轮" onChange={(v) => setD({ ...d, window: v })} /></div>
           <div className="field"><label>下轮预计</label><div style={{ fontSize: 22, fontWeight: 500 }} className="num sig">{d.strategy === 'fixed' ? d.base : d.nextEstimate}</div></div>
         </div>
         <div className="field">
-          <label>最近样本（来自成功的自动反查）</label>
-          <div className="tbl-wrap"><table className="tbl"><thead><tr><th>轮次</th><th>实际 delay</th><th className="r">操作</th></tr></thead><tbody>
-            {samples.map((s) => (
-              <tr key={s.round} style={struck.includes(s.round) ? { textDecoration: 'line-through', opacity: 0.5 } : undefined}>
-                <td className="num">#{s.round}</td><td className="num">{s.vals.join('、')}{s.vals.length > 1 && <span className="tag" style={{ marginLeft: 6 }}>多候选 · 默认忽略</span>}</td>
-                <td className="r"><button className="btn ghost xs" onClick={() => setStruck(struck.includes(s.round) ? struck.filter((x) => x !== s.round) : [...struck, s.round])}>{struck.includes(s.round) ? '恢复' : '划除'}</button></td>
-              </tr>
-            ))}
-          </tbody></table></div>
+          <label>当前会话的反查 Delay 记录</label>
+          {samples.length === 0 ? <span className="hint">{sampleStatus}</span> : (
+            <div className="tbl-wrap"><table className="tbl"><thead><tr><th>运行</th><th>轮次</th><th>实际 delay</th></tr></thead><tbody>
+              {samples.map(({ runId, round, actualDelay }) => (
+                <tr key={`${runId}:${round}`}>
+                  <td className="mono" title={runId}>{runId}</td><td className="num">#{round}</td><td className="num">{actualDelay}</td>
+                </tr>
+              ))}
+            </tbody></table></div>
+          )}
         </div>
       </div>
     </Modal>
@@ -588,8 +623,9 @@ function HuntRun({ cfg }: { cfg: HuntConfig }) {
   const est = useStore((s) => s.delayEstimate);
   const [delayOpen, setDelayOpen] = useState(false);
   const starter = task.kind === 'starter';
-  const phases = starter ? STARTER_PHASES : HUNT_PHASES;
   const s = task.summary;
+  const threshold = s?.frozen.shinyThresholdSec ?? huntShinyThreshold(cfg, starter);
+  const phases = starter ? STARTER_PHASES : threshold > 0 ? HUNT_PHASES : HUNT_PHASES.filter((item) => !item.k.includes('ocr'));
   const target = s?.frozen.target ?? cfg.target;
   const species = s?.frozen.species ?? target.species;
   const p = task.progress;
@@ -694,14 +730,14 @@ function HuntRun({ cfg }: { cfg: HuntConfig }) {
             <div className="card-b"><dl className="kv" style={{ margin: 0 }}>
               <dt>Seed</dt><dd><SeedLine s0={s?.seed0} s1={s?.seed1} /></dd>
               <dt>候选</dt><dd className="num">{s?.candidateCount ?? '—'} 个符合条件</dd>
-              <dt>判闪阈值</dt><dd className="num">{cfg.shinyThresholdSec.toFixed(2)} 秒</dd>
+              <dt>判闪阈值</dt><dd className="num">{shinyThresholdText(threshold)}</dd>
               {starter && <><dt>可调整</dt><dd className="dim" style={{ fontSize: 12 }}>眼睛 ROI 与匹配阈值、delay 策略、判闪阈值（停止后修改）</dd></>}
             </dl></div>
           </div>
         </div>
       </div>
-      {delayOpen && <DelayModal cfg={cfg} onClose={() => setDelayOpen(false)} onChange={(d) => {
-        api().request('hunt.saveConfig', { config: { ...cfg, delay: d } })
+      {delayOpen && <DelayModal delay={huntDelay(cfg, starter)} species={species} starter={starter} onClose={() => setDelayOpen(false)} onChange={(d) => {
+        api().request('hunt.saveConfig', { config: { ...cfg, ...(starter ? { starterDelay: d } : { delay: d }) } })
           .then(() => toast('已保存 delay 设置', 'good'))
           .catch((error: unknown) => toast(errorText(error), 'error'));
       }} />}

@@ -72,7 +72,7 @@ const fake = call => ({ call, terminate() {}, async close() {} });
 
 async function directory(t) {
   const dir = await mkdtemp(path.join(tmpdir(), 'bdsp-static-test-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }));
   return dir;
 }
 

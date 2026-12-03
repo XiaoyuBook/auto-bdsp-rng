@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs/promises');
+const { createServer } = require('node:http');
 const path = require('node:path');
 const { test } = require('node:test');
 const { createGamepadNotify } = require('../src/gamepad-notify-service.cjs');
@@ -163,4 +164,209 @@ test('update errors, older versions and missing releases are reported without a 
   assert.match(status.notes, /暂未发布/);
   await service.request('app.openRelease');
   assert.deepEqual(opened, ['https://github.com/XiaoyuBook/auto-bdsp-rng/releases']);
+});
+
+const qqImage = Buffer.from('qq-test-image');
+const storage = {
+  isEncryptionAvailable: () => true,
+  encryptString: value => Buffer.from([...Buffer.from(value)].map(byte => byte ^ 255)),
+  decryptString: value => Buffer.from([...value].map(byte => byte ^ 255)).toString(),
+};
+
+async function qqFixture(t, overrides = {}) {
+  const requests = [];
+  let failMessage = false;
+  const server = createServer(async (req, res) => {
+    const bytes = [];
+    for await (const chunk of req) bytes.push(chunk);
+    const body = Buffer.concat(bytes);
+    const data = req.headers['content-type'] === 'application/json' ? JSON.parse(body.toString()) : body;
+    requests.push({ url: req.url, method: req.method, authorization: req.headers.authorization, data });
+    const asset = `${base}/media`;
+    if (req.url === '/token') return res.end(JSON.stringify({ access_token: 'test-token', expires_in: 120 }));
+    if (req.url === '/gateway') return res.end(JSON.stringify({ url: 'ws://127.0.0.1/mock-gateway' }));
+    if (req.url === '/media') return res.end();
+    if (req.url.endsWith('/upload_prepare')) {
+      return res.end(JSON.stringify({ upload_id: 'upload-1', block_size: 100, parts: [{ index: 1, presigned_url: asset }] }));
+    }
+    if (req.url.endsWith('/upload_part_finish')) return res.end('{}');
+    if (req.url.endsWith('/files')) return res.end(JSON.stringify({ file_info: 'mock-image' }));
+    if (req.url.endsWith('/messages') && !(failMessage && req.url.includes('/groups/'))) return res.end('{"id":"message-id"}');
+    res.writeHead(403).end(JSON.stringify({ message: 'QQ 权限不足 test-secret test-token' }));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const logs = [];
+  const fixtureResult = await fixture(t, {
+    safeStorage: storage, log: entry => logs.push(entry),
+    qqOptions: { apiBase: base, tokenUrl: `${base}/token`, getImage: () => qqImage, ...overrides },
+  });
+  t.after(() => fixtureResult.service.close());
+  return { ...fixtureResult, requests, logs, fail() { failMessage = true; } };
+}
+
+const qqInputs = { appId: 'test-app', secret: 'test-secret', userOpenid: 'user/1', groupOpenid: 'group-1',
+  userEnabled: true, groupEnabled: true, onStopped: true, enabled: true };
+
+function messagePosts(requests) {
+  return requests.filter(request => request.url.endsWith('/messages') && request.data.msg_type === 0);
+}
+
+test('QQ settings persist independently and reload OS-protected credentials', async t => {
+  const { service, userData, options } = await qqFixture(t);
+  const defaults = await service.request('notify.getQqSettings');
+  assert.equal(defaults.enabled, false);
+  assert.equal(defaults.onCompleted, true);
+  assert.equal(defaults.onFailed, true);
+  assert.equal(defaults.onStopped, false);
+  assert.equal(defaults.attachImage, true);
+  assert.equal(defaults.hasSecret, false);
+  const stored = await service.request('notify.saveQqSettings', { ...qqInputs, rememberSecret: true });
+  assert.equal(stored.hasSecret, true);
+  assert.equal(stored.userBound, true);
+  assert.equal(stored.groupBound, true);
+  assert.equal(Object.hasOwn(stored, 'secret'), false);
+  const disk = await fs.readFile(path.join(userData, 'qq-notifications.json'), 'utf8');
+  assert.doesNotMatch(disk, /test-secret/);
+  assert.ok(JSON.parse(disk).protectedSecret);
+  const reopened = createGamepadNotify(options);
+  t.after(() => reopened.close());
+  assert.deepEqual(await reopened.request('notify.getQqSettings'), stored);
+  assert.equal((await reopened.request('notify.verifyQq')).ok, true);
+  assert.deepEqual(await reopened.request('notify.getSettings'), { enabled: false });
+  const withoutStorage = createGamepadNotify({ ...options, safeStorage: undefined });
+  t.after(() => withoutStorage.close());
+  assert.equal((await withoutStorage.request('notify.getQqSettings')).enabled, false);
+  await assert.rejects(withoutStorage.request('notify.saveQqSettings', { ...qqInputs, rememberSecret: true }), /保护 AppSecret/);
+  await service.request('notify.saveQqSettings', { rememberSecret: false });
+  const sessionOnly = createGamepadNotify(options);
+  t.after(() => sessionOnly.close());
+  assert.equal((await sessionOnly.request('notify.getQqSettings')).hasSecret, false);
+  assert.equal((await sessionOnly.request('notify.getQqSettings')).enabled, false);
+  assert.equal((await service.request('notify.getQqSettings')).hasSecret, true);
+});
+
+test('QQ verification and test send authenticated text and image to user and group', async t => {
+  const { service, requests, nativeNotifications, opened } = await qqFixture(t);
+  assert.match((await service.request('notify.testQq')).error, /填写 AppID/);
+  await service.request('notify.saveQqSettings', { ...qqInputs, enabled: false });
+  assert.equal((await service.request('notify.verifyQq')).ok, true);
+  const result = await service.request('notify.testQq');
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.deliveries.map(({ kind, ok }) => [kind, ok]), [['user', true], ['group', true]]);
+  assert.deepEqual(requests[0], { url: '/token', method: 'POST', authorization: undefined,
+    data: { appId: 'test-app', clientSecret: 'test-secret' } });
+  assert.equal(requests.filter(request => request.url === '/token').length, 1);
+  assert.deepEqual(messagePosts(requests).map(request => request.url), ['/v2/users/user%2F1/messages', '/v2/groups/group-1/messages']);
+  assert.ok(messagePosts(requests).every(request => request.data.content.includes('测试图片')));
+  const parts = requests.filter(request => request.url === '/media');
+  assert.equal(parts.length, 2);
+  assert.ok(parts.every(request => request.method === 'PUT' && !request.authorization && request.data.equals(qqImage)));
+  assert.equal(requests.filter(request => request.data?.media?.file_info === 'mock-image').length, 2);
+  assert.ok(requests.slice(1).filter(request => request.url !== '/media').every(request => request.authorization === 'QQBot test-token'));
+  assert.deepEqual(nativeNotifications, []);
+  assert.deepEqual(await service.request('notify.openQqGuide'), { ok: true });
+  assert.match(opened[0], /QQ_BOT_SETUP\.md$/);
+});
+
+test('QQ sends shiny, failed stop, manual stop, and naming completion through task events', async t => {
+  const { service, requests, fail, logs, nativeNotifications } = await qqFixture(t);
+  const report = (runId, code, title, detail = '任务状态详情') => ({ type: 'run.stopped', report: { runId, code, title, detail } });
+  await service.request('notify.saveQqSettings', { ...qqInputs, groupEnabled: false, attachImage: false, onStopped: false });
+  const userStop = report('manual-before', 'user', '已停止');
+  assert.equal(service.onEvent(userStop), undefined);
+  await service.request('notify.saveQqSettings', { onStopped: true });
+  service.onEvent({ type: 'run.started', runId: 'shiny', kind: 'starter' });
+  service.onEvent({ type: 'round.started', summary: { runId: 'shiny', frozen: { species: 387 } } });
+  assert.equal((await service.onEvent(report('shiny', 'starterShiny', '御三家疑似出闪'))).ok, true);
+  assert.equal((await service.onEvent(report('device', 'deviceLost', '设备连接已中断'))).ok, true);
+  assert.equal((await service.onEvent(report('manual', 'user', '用户停止'))).ok, true);
+  const naming = { type: 'naming.result', result: { runId: 'TID-run', status: 'done', targetTid: 12 } };
+  assert.equal((await service.onEvent(naming)).ok, true);
+  assert.equal(service.onEvent(report('TID-run', 'completed', '取名脚本已执行完毕')), undefined);
+  assert.equal(service.onEvent(naming), undefined);
+  assert.equal(messagePosts(requests).length, 4);
+  const messages = messagePosts(requests).map(item => item.data.content);
+  assert.match(messages[0], /御三家乱数 · 任务完成\n目标：图鉴编号 387\n结果：已完成\n详情：御三家疑似出闪/);
+  assert.match(messages[1], /任务异常[\s\S]*结果：失败[\s\S]*设备连接已中断/);
+  assert.match(messages[2], /手动停止[\s\S]*结果：已停止/);
+  assert.match(messages[3], /自动 TID 乱数 · 取名完成\n目标：TID 000012/);
+  assert.deepEqual(nativeNotifications, []);
+  assert.equal(requests.some(request => request.url.includes('upload')), false);
+  fail();
+  await service.request('notify.saveQqSettings', { groupEnabled: true });
+  const result = await service.onEvent(report('denied', 'shinyFound', '已判定出闪'));
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.deliveries.map(({ kind, ok }) => [kind, ok]), [['user', true], ['group', false]]);
+  assert.match(result.error, /HTTP 403[\s\S]*QQ 权限不足/);
+  assert.doesNotMatch(JSON.stringify(result), /test-secret|test-token/);
+  assert.equal((await service.request('notify.getQqSettings')).lastError, result.error);
+  assert.equal(logs.at(-1).level, 'error');
+  assert.equal(logs.at(-1).runId, 'denied');
+  const testResult = await service.request('notify.testQq');
+  assert.equal(testResult.ok, false);
+  assert.equal(testResult.deliveries[0].ok, true);
+  assert.match(testResult.deliveries[1].error, /HTTP 403/);
+});
+
+async function waitFor(check) {
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    const value = await check();
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.fail('Timed out waiting for QQ gateway state');
+}
+
+test('QQ binding uses the gateway and only saves a matching current code for the selected target', async t => {
+  const sockets = [];
+  class Gateway extends EventTarget {
+    sent = [];
+    readyState = 1;
+    constructor() { super(); sockets.push(this); }
+    send(data) { this.sent.push(JSON.parse(data)); }
+    message(data) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(data) })); }
+    close() { this.readyState = 3; }
+  }
+  let clock = Date.now();
+  const { service, options, requests } = await qqFixture(t, { WebSocketClass: Gateway, now: () => clock });
+  await service.request('notify.saveQqSettings', { appId: 'test-app', secret: 'test-secret', rememberSecret: true });
+  const status = () => service.request('notify.getQqBinding');
+  for (const [index, kind] of ['user', 'group'].entries()) {
+    assert.equal((await service.request('notify.startQqBinding', { kind })).status, 'connecting');
+    const socket = await waitFor(() => sockets[index]);
+    socket.message({ op: 10, d: { heartbeat_interval: 1000 } });
+    assert.deepEqual(socket.sent[0], { op: 2, d: { token: 'QQBot test-token', intents: 1 << 25, shard: [0, 1] } });
+    socket.message({ op: 0, t: 'READY' });
+    const first = await status();
+    assert.equal(first.status, 'waiting');
+    assert.match(first.code, /^\d{6}$/);
+    assert.equal(first.expiresAt, clock + 60_000);
+    const t = kind === 'user' ? 'C2C_MESSAGE_CREATE' : 'GROUP_AT_MESSAGE_CREATE';
+    const message = content => ({ op: 0, t, d: { author: { user_openid: 'private-bound' }, group_openid: 'group-bound', content } });
+    socket.message(message(`7${first.code}`));
+    assert.equal((await status()).status, 'waiting');
+    clock += 60_000;
+    socket.message(message(first.code));
+    const renewed = await status();
+    assert.equal(renewed.status, 'waiting');
+    assert.notEqual(renewed.code, first.code);
+    socket.message(message(`@bot ${renewed.code}`));
+    assert.equal((await status()).status, 'bound');
+    assert.equal(socket.readyState, 3);
+  }
+  assert.equal(requests.filter(request => request.url === '/gateway' && request.authorization === 'QQBot test-token').length, 2);
+  const reopened = createGamepadNotify(options);
+  t.after(() => reopened.close());
+  const settings = await reopened.request('notify.getQqSettings');
+  assert.deepEqual([settings.userOpenid, settings.groupOpenid], ['private-bound', 'group-bound']);
+  assert.equal(settings.groupEnabled, true);
+  assert.equal(settings.enabled, false);
+  await service.request('notify.startQqBinding', { kind: 'user' });
+  assert.equal((await service.request('notify.cancelQqBinding')).status, 'cancelled');
 });

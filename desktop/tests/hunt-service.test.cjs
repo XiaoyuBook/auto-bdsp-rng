@@ -16,7 +16,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-function harness(workerFactory, { createClient, scripts } = {}) {
+function harness(workerFactory, { createClient, scripts, ...storage } = {}) {
   const session = createSession('1');
   const records = createRecordsLogs({ queryLogs: session.queryLogs });
   const seen = [];
@@ -31,6 +31,7 @@ function harness(workerFactory, { createClient, scripts } = {}) {
         frozen: { delay: 90 }, scripts: {}, delayConfig: {}, ocrRegions: {} };
     } },
     getVideo: () => video,
+    ...storage,
     setActiveConfig: id => hooks.push(id),
     now: (() => { let value = 100; return () => ++value; })(),
     acquireRun() {
@@ -112,13 +113,13 @@ test('device loss aborts native requests and confirms stop only after script and
   const stopped = h.service.onDeviceLost('video', new Error('video disconnected'));
   assert.equal(workerOptions.signal.aborted, true);
   assert.equal(h.running, true);
-  assert.equal(killed, 2);
+  assert.equal(killed, 1);
   assert.equal(h.seen.at(-1).type, 'run.stopping');
   await assert.rejects(workerOptions.request('script', { name: 'next.ecs', text: 'A 10', scriptId: 'next' }, workerOptions.signal), /video disconnected/);
   assert.equal(starts, 1);
   release.resolve();
   await stopped;
-  assert.equal(closes, 2);
+  assert.equal(closes, 1);
   assert.equal(h.running, false);
   assert.equal(h.seen.at(-1).report.code, 'deviceLost');
   assert.equal(h.seen.at(-1).report.runId, runId);
@@ -144,4 +145,64 @@ test('native search batches inclusive bounds, preserves overlapping groups, and 
   assert.equal(calls[0].maxAdvances, 570);
   assert.equal(calls[0].filter.natures.filter(Boolean).length, 1);
   assert.equal(calls[0].profile, profile);
+});
+
+
+test('hunt config restores and preserves independent thresholds and lead settings', async () => {
+  let saved;
+  const { service } = harness(() => assert.fail('configuration should not launch a worker'), {
+    loadConfig: () => saved, saveConfig: config => { saved = structuredClone(config); },
+  });
+  const defaults = await service.request('hunt.getConfig');
+  assert.deepEqual([defaults.shinyThresholdSec, defaults.starterShinyThresholdSec, defaults.correction.maxAdv, defaults.correction.onFail],
+    [4, 5, 900_000, 'nextRound']);
+  const config = { ...defaults, shinyThresholdSec: 0, starterShinyThresholdSec: 6.1, syncMode: 'sync', syncNature: '固执' };
+  await service.request('hunt.saveConfig', { config });
+  assert.deepEqual(await service.request('hunt.getConfig'), config);
+  saved = { shinyThresholdSec: 0, correction: { maxAdv: 4000, onFail: 'reseed' } };
+  const restored = await service.request('hunt.getConfig');
+  assert.deepEqual([restored.shinyThresholdSec, restored.starterShinyThresholdSec, restored.correction.maxAdv, restored.correction.onFail, restored.correction.attempts],
+    [0, 5, 4000, 'reseed', 2]);
+});
+
+
+test('starter first enable persists the default before the first reverse sample', async () => {
+  let saved;
+  let samples = [];
+  const { service } = harness(() => assert.fail('saving should not launch a worker'), {
+    loadConfig: () => saved, saveConfig: config => { saved = structuredClone(config); }, loadDelay: () => samples,
+  });
+  const config = { ...await service.request('hunt.getConfig'), starterAuto: true };
+  await service.request('hunt.saveConfig', { config });
+  assert.equal(saved.delay.base, 100);
+  assert.equal(saved.starterDelay.base, 66);
+  samples = [{ candidates: [65] }];
+  await service.request('hunt.saveConfig', { config });
+  assert.equal(saved.starterDelay.base, 66);
+  saved = undefined;
+  await service.request('hunt.saveConfig', { config });
+  assert.equal(saved.starterDelay, undefined);
+});
+
+
+test('keeps ordinary and synchronized candidates at the same Adv and links synced reverse evidence', async () => {
+  const synced = { ...row, nature: 3 };
+  const result = deferred();
+  const h = harness((_config, { event }) => {
+    event({ event: 'history', name: 'cycle_start', args: [1] });
+    event({ event: 'history', name: 'candidates_found', args: [[row, synced], 1, ['no_sync', 'sync']] });
+    event({ event: 'progress', progress: { loop_index: 1, phase: '等待触发', locked_target: { state: synced, sync_source: 'sync' } } });
+    const matched = { ...synced, shiny: 1 };
+    event({ event: 'history', name: 'reverse_result', args: [[matched], []] });
+    event({ event: 'progress', progress: { loop_index: 1, phase: '已完成', result_kind: 'shiny', reverse_unique_shiny: matched } });
+    return { done: Promise.resolve({ status: 'completed' }) };
+  });
+  const detach = h.session.attach(({ event }) => { if (event.type === 'run.stopped') result.resolve(event.report); });
+  const { runId } = await h.service.request('hunt.start', { config });
+  assert.deepEqual((await result.promise).candidateIds, ['1:420:sync']);
+  detach();
+  const { rows: entries } = await h.records.request('records.candidates', { runId, round: 1, limit: 2 });
+  assert.deepEqual(entries.map(candidate => [candidate.id, candidate.nature, candidate.tags]), [
+    ['1:420', '勤奋', []], ['1:420:sync', '固执', ['synced', 'locked', 'matched']],
+  ]);
 });
