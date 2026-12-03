@@ -5677,7 +5677,8 @@ def test_main_window_auto_rng_reidentify_service_uses_project_xs(app, tmp_path, 
     monkeypatch.setattr(main_window_module.time, "perf_counter", lambda: 105.0)
     monkeypatch.setattr(main_window_module, "capture_player_blinks", fake_capture)
 
-    def fake_reidentify(current_state, actual_observation, **_kwargs):
+    def fake_reidentify(current_state, actual_observation, **kwargs):
+        assert (kwargs["search_min"], kwargs["search_max"]) == (0, 1_000_001)
         calls.append(current_state)
         passed_observations.append(actual_observation)
         return SimpleNamespace(state=seed_state, advances=42)
@@ -5699,7 +5700,14 @@ def test_main_window_auto_rng_reidentify_service_uses_project_xs(app, tmp_path, 
     assert not window._advance_timer.isActive()
 
 
-def test_main_window_auto_rng_reidentify_uses_hint_limited_regular_search_range(app, tmp_path, monkeypatch):
+@pytest.mark.parametrize(("hint", "expected_range"), [
+    (50_000, (40_000, 70_000)),
+    (1_000_000, (990_000, 1_000_001)),
+    (1_200_000, (0, 1_000_001)),
+])
+def test_main_window_auto_rng_reidentify_uses_hint_limited_regular_search_range(
+    app, tmp_path, monkeypatch, hint, expected_range,
+):
     window = MainWindow()
     seed_state = SeedState32(0xAAAAAAAA, 0xBBBBBBBB, 0xCCCCCCCC, 0xDDDDDDDD)
     observation = BlinkObservation.from_sequences([1, 0], [12, 24], offset_time=0.0)
@@ -5739,18 +5747,26 @@ def test_main_window_auto_rng_reidentify_uses_hint_limited_regular_search_range(
     services.reidentify(
         AutoRngSeedResult(
             seed=SeedPair64(0x1111111122222222, 0x3333333344444444),
-            expected_advances_hint=50_000,
+            expected_advances_hint=hint,
         )
     )
 
-    assert search_ranges == [(40_000, 70_000, 2)]
+    assert search_ranges == [(*expected_range, 2)]
 
 
-def test_main_window_auto_rng_reidentify_retries_wide_range_after_hint_miss(app, tmp_path, monkeypatch):
+@pytest.mark.parametrize(("intervals", "expected_frame"), [
+    ([0, 19, 5, 4, 6, 20, 2], 500_061),
+    ([0, 9, 8, 3, 11, 10, 1], 500_111),
+])
+def test_main_window_auto_rng_reidentify_retries_wide_range_after_hint_miss(
+    app, tmp_path, monkeypatch, intervals, expected_frame,
+):
     window = MainWindow()
-    seed_state = SeedState32(0xAAAAAAAA, 0xBBBBBBBB, 0xCCCCCCCC, 0xDDDDDDDD)
-    observation = BlinkObservation.from_sequences([1, 0], [12, 24], offset_time=0.0)
+    seed = SeedPair64(0xDE15C3C06E3C491D, 0x5679AE7823512BA9)
+    observation = BlinkObservation.from_sequences([], intervals)
     search_ranges: list[tuple[int, int]] = []
+    capture_counts: list[int] = []
+    reidentify = main_window_module.reidentify_seed_from_observation
 
     def fake_load_config(path, blink_count):
         return ProjectXsTrackingConfig(
@@ -5764,36 +5780,36 @@ def test_main_window_auto_rng_reidentify_retries_wide_range_after_hint_miss(app,
         )
 
     def fake_capture(config, *_args, **_kwargs):
+        capture_counts.append(config.blink_count)
         return observation
 
-    def fake_reidentify(current_state, _observation, **kwargs):
+    def record_reidentify(current_state, observation, **kwargs):
         search_ranges.append((kwargs["search_min"], kwargs["search_max"]))
-        if len(search_ranges) == 1:
-            raise ProjectXsIntegrationError("hint window miss")
-        return ProjectXsReidentifyResult(state=seed_state, observation=observation, advances=500_100)
+        return reidentify(current_state, observation, **kwargs)
 
     monkeypatch.setattr(main_window_module, "load_project_xs_config", fake_load_config)
     monkeypatch.setattr(main_window_module, "capture_player_blinks", fake_capture)
-    monkeypatch.setattr(main_window_module, "reidentify_seed_from_observation", fake_reidentify)
+    monkeypatch.setattr(main_window_module, "reidentify_seed_from_observation", record_reidentify)
 
     services = window._build_auto_rng_services(
         AutoRngConfig(
             script_dir=tmp_path,
             seed_config_path=str(tmp_path / "seed.json"),
             reidentify_config_path=str(tmp_path / "exit.json"),
-            max_advances=900_000,
+            max_advances=460_000,
         )
     )
 
     result = services.reidentify(
         AutoRngSeedResult(
-            seed=SeedPair64(0x1111111122222222, 0x3333333344444444),
-            expected_advances_hint=500_000,
+            seed=seed,
+            expected_advances_hint=450_000,
         )
     )
 
-    assert search_ranges == [(490_000, 520_000), (0, 900_000)]
-    assert result.current_advances == 500_100
+    assert capture_counts == [7]
+    assert search_ranges == [(440_000, 470_000), (0, 1_000_001)]
+    assert result.current_advances == expected_frame
 
 
 def test_main_window_auto_rng_reidentify_uses_hint_limited_noisy_search_window(app, tmp_path, monkeypatch):
