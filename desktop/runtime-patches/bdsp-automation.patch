@@ -1,7 +1,16 @@
 diff --git a/runtime/include/bdsp_reverse.hpp b/runtime/include/bdsp_reverse.hpp
-index e8f1ea393396e349ce7729b4b84e391f73379f29..0c405e4c258ae59d1e99199ad07275229e2c669f 100644
+index e8f1ea393396e349ce7729b4b84e391f73379f29..753f184975ccf3c752bf5d31c5d719fcc8de6038 100644
 --- a/runtime/include/bdsp_reverse.hpp
 +++ b/runtime/include/bdsp_reverse.hpp
+@@ -3,7 +3,7 @@
+ 
+ namespace poke::automation {
+ using AutomationRequest = std::function<Json(const std::string&, const Json&)>;
+-Json search_rows(const Json& seed, const Json& lead, const Json& nature, const Json& reverse, const AutomationRequest& request);
++Json search_rows(const Json& seed, const Json& lead, const Json& nature, const Json& reverse, const AutomationRequest& request, const Json& batch_start = nullptr);
+ std::string compute_characteristic(const Json& ec, const Json& ivs);
+ struct ReverseIo {
+     AutomationRequest request;
 @@ -11,6 +11,7 @@ struct ReverseIo {
      std::function<Json(const std::string&, int)> ocr;
      std::function<void(double)> sleep;
@@ -10,8 +19,20 @@ index e8f1ea393396e349ce7729b4b84e391f73379f29..0c405e4c258ae59d1e99199ad0727522
  };
  Json reverse_lookup(const Json& script, const Json& seed, const Json& target, const Json& fixed_delay, const ReverseIo& io);
  }
+diff --git a/runtime/include/bdsp_static.hpp b/runtime/include/bdsp_static.hpp
+index b8bb30462fd5efeb72c1a13ce080a44f869e4829..0a78ca68a97fb3f5caca35e414e1a851a52f3cd8 100644
+--- a/runtime/include/bdsp_static.hpp
++++ b/runtime/include/bdsp_static.hpp
+@@ -7,6 +7,7 @@ struct StaticIo {
+     std::function<Json()> current_seed, capture;
+     std::function<Json(const Json&)> reidentify, exit_reidentify;
+     std::function<Json(const Json&, const Json&, const Json&)> search, search_sync;
++    std::function<Json(const Json&, const Json&, const Json&, int64_t)> search_page;
+     std::function<void(const std::string&, const std::string&)> script;
+     std::function<void()> record_video;
+     std::function<Json(const std::string&, const std::string&, double)> shiny;
 diff --git a/runtime/src/automation_host.cpp b/runtime/src/automation_host.cpp
-index b3c31abd865b8f8b4845094d2233c27d0e24627d..d13a7445a01066cd8c8e4db0bba99375304af461 100644
+index b3c31abd865b8f8b4845094d2233c27d0e24627d..4cd362b8b8caf7d83ed8dd0d9c4bde0a29d35208 100644
 --- a/runtime/src/automation_host.cpp
 +++ b/runtime/src/automation_host.cpp
 @@ -214,7 +214,7 @@ struct Session {
@@ -23,7 +44,7 @@ index b3c31abd865b8f8b4845094d2233c27d0e24627d..d13a7445a01066cd8c8e4db0bba99375
          io.ocr=[&](const std::string& operation,int expansion){return ocr_operation(frame(),operation,operation=="stats"?Json{{"expansion",expansion}}:Json::object());};
          return reverse_lookup(config.at("scripts").at("reverse"),seed,target,config.at("parameters").value("fixed_delay",Json(100)),io);
      }
-@@ -257,7 +257,16 @@ struct Session {
+@@ -257,23 +257,50 @@ struct Session {
          }else validate_static_scripts(scripts,parameters);
          std::optional<BlinkRng> current;if(start=="reidentify")current.emplace(seed_words(required(required(config,"blink"),"seed")));
          StaticIo io;
@@ -40,8 +61,14 @@ index b3c31abd865b8f8b4845094d2233c27d0e24627d..d13a7445a01066cd8c8e4db0bba99375
 +        };
          io.capture=[&]{return capture();};io.reidentify=[&](const Json& seed){return capture(seed);};io.exit_reidentify=[&](const Json& seed){return capture(seed,false,true);};
          io.search=[&](const Json& seed,const Json& lead,const Json& nature){return search_rows(seed,lead,nature,nullptr,[&](const std::string& method,const Json& params){return request(method,params);});};io.search_sync=io.search;
++        if (parameters.value("paged_search", false)) {
++            io.search_page = [&](const Json& seed, const Json& lead, const Json& nature, int64_t start) {
++                return search_rows(seed, lead, nature, nullptr,
++                    [&](const std::string& method, const Json& params) { return request(method, params); }, start);
++            };
++        }
          io.script=[&](const std::string& text,const std::string& name){request("script",{{"text",text},{"name",name},{"scriptId",nullptr}});};
-@@ -265,15 +274,27 @@ struct Session {
+         io.record_video=[&]{request("controller_action",{{"action","record_shiny"}});};
          io.shiny=[&](const std::string& text,const std::string& name,double threshold){return shiny(text,name,threshold);};
          io.reverse=[&](const Json& seed,const Json& target){return reverse(seed,target);};io.starter=[&](const Json& seed,const Json& target,int64_t delay){return starter(seed,target,delay);};
          io.delay=[&]{const auto result=estimate_delay_profile(request("delay_profile",Json::object())).at("value");emit({{"event","delay"},{"value",result}});return ecs::integer(result).convert_to<int64_t>();};
@@ -71,12 +98,12 @@ index b3c31abd865b8f8b4845094d2233c27d0e24627d..d13a7445a01066cd8c8e4db0bba99375
      void run_tid() {
          TidIo io;
          io.capture = [&] { return capture(nullptr, true); };
-@@ -297,10 +318,19 @@ struct Session {
+@@ -297,10 +324,19 @@ struct Session {
  }
  void run_host(std::istream& input, const Emit& emit, const Json& config, HostServices services) {
      const auto command = config.value("command", std::string());
 +    if (command == "bdsp-automation-version") {
-+        emit({{"event", "result"}, {"result", {{"reverseGuard", 1}}}});
++        emit({{"event", "result"}, {"result", {{"reverseGuard", 1}, {"pagedSearch", 1}}}});
 +        return;
 +    }
      if (command == "tid-preview" || command == "delay-estimate") { run_utility_host(input, emit, config); return; }
@@ -133,10 +160,32 @@ index 256a64f55e8b3a36c0281521f2d7adad2a8d6118..47e978515180e55a8549a74228dab3f6
      for (const auto& [low, high] : ranges) {
          io.check(); blink.update({{"searchMin", low}, {"searchMax", high}});
 diff --git a/runtime/src/bdsp_reverse.cpp b/runtime/src/bdsp_reverse.cpp
-index 54cc864457ce45d33dedea1bd200453b3aa7366b..99f8d0cbeae2c7ef113b475f69bb9e69520c44d9 100644
+index 54cc864457ce45d33dedea1bd200453b3aa7366b..bba87e8b0717d5f538077d048976dd6f54a2844a 100644
 --- a/runtime/src/bdsp_reverse.cpp
 +++ b/runtime/src/bdsp_reverse.cpp
-@@ -55,8 +55,9 @@ Json reverse_lookup(const Json& script, const Json& seed, const Json& target, co
+@@ -5,10 +5,17 @@
+ #include <set>
+ 
+ namespace poke::automation {
+-Json search_rows(const Json& seed, const Json& lead, const Json& nature, const Json& reverse, const AutomationRequest& request) {
+-    auto rows=request("search", {{"seed",seed.at("seed")},{"lead",lead},{"nature",nature},{"reverse",reverse}});
+-    for(auto& row:rows)for(const auto key:{"pid","ec"})row[key]=ecs::integer_value(ecs::parse_integer(ecs::codepoints(row.at(key).get<std::string>()),16));
+-    return rows;
++Json search_rows(const Json& seed, const Json& lead, const Json& nature, const Json& reverse, const AutomationRequest& request, const Json& batch_start) {
++    Json params = {{"seed", seed.at("seed")}, {"lead", lead}, {"nature", nature}, {"reverse", reverse}};
++    if (!batch_start.is_null()) params["batchStart"] = batch_start;
++    auto response = request("search", params);
++    auto& rows = batch_start.is_null() ? response : response.at("rows");
++    for (auto& row : rows) {
++        for (const auto key : {"pid", "ec"}) {
++            row[key] = ecs::integer_value(ecs::parse_integer(ecs::codepoints(row.at(key).get<std::string>()), 16));
++        }
++    }
++    return response;
+ }
+ std::string compute_characteristic(const Json& ec, const Json& ivs) {
+     if(ivs.size()<6)return "";
+@@ -55,8 +62,9 @@ Json reverse_lookup(const Json& script, const Json& seed, const Json& target, co
      for(const auto& row:matches){ecs::Integer value=ecs::integer(row.at("advances"))-raw+delay;if(value>=0)unique.insert(value);}
      Json delays=Json::array();std::string list="[";
      for(const auto& value:unique){if(delays.size())list+=", ";list+=value.str();delays.push_back(ecs::integer_value(value));}list+="]";
@@ -148,10 +197,121 @@ index 54cc864457ce45d33dedea1bd200453b3aa7366b..99f8d0cbeae2c7ef113b475f69bb9e69
  }
  }
 diff --git a/runtime/src/bdsp_static.cpp b/runtime/src/bdsp_static.cpp
-index 3789cbe72f556bb58606f6635d71d9d6f3007f66..5cb715d9b43b536f0d4642371612944cb2e116a9 100644
+index 3789cbe72f556bb58606f6635d71d9d6f3007f66..449da4b4e3457f61ee156830dd84d2f4cdefec50 100644
 --- a/runtime/src/bdsp_static.cpp
 +++ b/runtime/src/bdsp_static.cpp
-@@ -265,7 +265,12 @@ void StaticRunner::final_wait(){
+@@ -134,27 +134,80 @@ void StaticRunner::search(){
+     const bool overrun=captured.at("after_exit_reseed").get<bool>()&&!state_.at("_locked_target").is_null()&&number(captured,"current_advances")>=number(target(),"raw_target_advances");
+     const auto nature=sync&&!text_option("sync_nature").empty()?nature_index(text_option("sync_nature")):Json(nullptr);
+     const auto primary=flag("_is_sync_active")&&!nature.is_null()?nature:Json(255);
+-    Json secondary=255,first=Json::array(),second=Json::array();
+-    if(sync&&io_.search_sync){first=io_.search_sync(captured,primary,flag("_is_sync_active")?nature:Json(nullptr));if(option("has_body_filters")){
+-        secondary=!flag("_is_sync_active")&&!nature.is_null()?nature:Json(255);second=io_.search_sync(captured,secondary,!flag("_is_sync_active")?nature:Json(nullptr));
+-    }}else first=io_.search(captured,nullptr,nullptr);
+-    auto source=[](const Json& lead){return integer(lead)>=0&&integer(lead)<=24?"sync":"no_sync";};
+-    std::vector<std::pair<Json,std::string>> rows;for(const auto& row:first)rows.emplace_back(row,source(primary));for(const auto& row:second)rows.emplace_back(row,source(secondary));
+-    std::stable_sort(rows.begin(),rows.end(),[](const auto& a,const auto& b){return number(a.first,"advances")<number(b.first,"advances");});
+-    const auto fixed=flash();const auto round_delay=value("_active_delay");Integer minimum=ecs::integer(captured.at("current_advances"))+round_delay+(fixed.is_null()?Integer(0):ecs::integer(fixed));
+-    if(was_missed)minimum=std::max(minimum,Integer(ecs::integer(state_.at("_missed_target_advance"))+1));
+-    Json reachable=Json::array(),flags=Json::array();std::set<std::string> seen;
+-    for(const auto& [row,from]:rows){
+-        const auto raw=number(row,"advances");bool reaches;
+-        if(option("starter_automation")){
+-            const auto elapsed=std::max(0.0,io_.monotonic()-measured_at(captured));const Integer step=ecs::integer(captured.at("npc"))+1;
+-            if(!step)throw Error("ZeroDivisionError","integer modulo by zero");
+-            const Integer current=ecs::integer(captured.at("current_advances"))+Integer(elapsed/1.018)*step,anchor=Integer(raw)-200;
+-            reaches=anchor>current&&(anchor-ecs::integer(captured.at("current_advances")))%step==0;
+-        }else reaches=raw>=minimum&&(captured.at("advance_mode")!="linear"||linear_trigger_reachable(raw,number(captured,"current_advances"),number(captured,"npc"),round_delay,fixed));
+-        if(!reaches)continue;
+-        const auto key=from+":"+std::to_string(number(row,"pid"))+":"+std::to_string(number(row,"ec"));
+-        if(seen.insert(key).second){reachable.push_back(row);flags.push_back(from);}
++    const bool body_search = sync && option("has_body_filters");
++    const Json secondary = body_search && !flag("_is_sync_active") && !nature.is_null() ? nature : Json(255);
++    auto source = [](const Json& lead) { return integer(lead) >= 0 && integer(lead) <= 24 ? "sync" : "no_sync"; };
++    const auto fixed = flash();
++    const auto round_delay = value("_active_delay");
++    const auto captured_adv = number(captured, "current_advances");
++    const auto capture_npc = number(captured, "npc");
++    Integer minimum = Integer(captured_adv) + round_delay + (fixed.is_null() ? Integer(0) : ecs::integer(fixed));
++    if (was_missed) minimum = std::max(minimum, Integer(ecs::integer(state_.at("_missed_target_advance")) + 1));
++    Json reachable = Json::array(), flags = Json::array();
++    int64_t later_candidates = 0;
++    int64_t chosen_advance = -1;
++    auto can_reach = [&](int64_t raw) {
++        if (option("starter_automation")) {
++            const auto elapsed = std::max(0.0, io_.monotonic() - measured_at(captured));
++            const Integer step = Integer(capture_npc) + 1;
++            if (!step) throw Error("ZeroDivisionError", "integer modulo by zero");
++            const Integer current = Integer(captured_adv) + Integer(elapsed / 1.018) * step;
++            const Integer anchor = Integer(raw) - 200;
++            return anchor > current && (anchor - captured_adv) % step == 0;
++        }
++        return raw >= minimum && (captured.at("advance_mode") != "linear" ||
++            linear_trigger_reachable(raw, captured_adv, capture_npc, round_delay, fixed));
++    };
++    if (io_.search_page) {
++        auto scan = [&](const Json& lead, const Json& filter_nature) {
++            int64_t start = 0;
++            while (!should_stop()) {
++                const auto page = io_.search_page(captured, lead, filter_nature, start);
++                for (const auto& row : page.at("rows")) {
++                    const auto raw = number(row, "advances");
++                    if (!can_reach(raw)) continue;
++                    if (chosen_advance < 0 || raw < chosen_advance) {
++                        if (chosen_advance >= 0) ++later_candidates;
++                        chosen_advance = raw;
++                        reachable = Json::array({row});
++                        flags = Json::array({source(lead)});
++                    } else if (raw > chosen_advance) {
++                        ++later_candidates;
++                    }
++                }
++                if (page.at("next").is_null()) break;
++                const auto next = number(page, "next");
++                if (next <= start) fail("定点搜索分页无效");
++                start = next;
++            }
++        };
++        scan(primary, sync && flag("_is_sync_active") ? nature : Json(nullptr));
++        if (body_search) scan(secondary, flag("_is_sync_active") ? Json(nullptr) : nature);
++        if (should_stop()) return;
++    } else {
++        Json first = Json::array(), second = Json::array();
++        if (sync && io_.search_sync) {
++            first = io_.search_sync(captured, primary, flag("_is_sync_active") ? nature : Json(nullptr));
++            if (body_search) second = io_.search_sync(captured, secondary, flag("_is_sync_active") ? Json(nullptr) : nature);
++        } else first = io_.search(captured, nullptr, nullptr);
++        std::vector<std::pair<Json, std::string>> rows;
++        for (const auto& row : first) rows.emplace_back(row, source(primary));
++        for (const auto& row : second) rows.emplace_back(row, source(secondary));
++        std::stable_sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
++            return number(a.first, "advances") < number(b.first, "advances");
++        });
++        std::set<std::string> seen;
++        for (const auto& [row, from] : rows) {
++            const auto raw = number(row, "advances");
++            if (!can_reach(raw)) continue;
++            const auto key = from + ":" + std::to_string(number(row, "pid")) + ":" + std::to_string(number(row, "ec"));
++            if (seen.insert(key).second) {
++                if (chosen_advance < 0) chosen_advance = raw;
++                else if (raw > chosen_advance) ++later_candidates;
++                reachable.push_back(row);
++                flags.push_back(from);
++            }
++        }
+     }
+     const auto decision=decide_static_search(reachable);
+     if(decision.at("kind")=="run_seed_script"){
+@@ -167,7 +220,7 @@ void StaticRunner::search(){
+         if(next_loop())set_progress(seed_phase,exhausted);else set_progress(complete_phase,value("_attempt_index")>0?exhausted+"，自动流程已完成":"无候选，自动流程已完成",{{"loop_index",value("_completed_loops")},{"result_kind","no_candidates"}});return;
+     }
+     state_["_last_no_candidate_seed_key"]=nullptr;state_["_repeated_no_candidate_seed_count"]=0;state_["_locked_target"]=decision.at("target");state_["_missed_target_advance"]=nullptr;state_["_last_search_was_missed"]=was_missed||overrun;
+-    const auto locked=number(target(),"raw_target_advances");state_["_later_candidate_count"]=std::count_if(reachable.begin(),reachable.end(),[&](const auto& row){return number(row,"advances")>locked;});
++    state_["_later_candidate_count"] = later_candidates;
+     const auto selected=sync&&io_.search_sync?flags[0].get<std::string>():"no_sync";const auto current_source=flag("_is_sync_active")&&!nature.is_null()?"sync":"no_sync";
+     state_["_need_sync_switch"]=sync&&io_.search_sync&&selected!=current_source;
+     state_["_locked_target"].update({{"sync_source",selected},{"sync_nature",selected=="sync"?nature:Json(nullptr)},{"used_delay",round_delay}});
+@@ -265,7 +318,12 @@ void StaticRunner::final_wait(){
      set_progress(hit_phase,debug("活帧触发——目前帧数 "+current.str()+" 帧，启动撞闪脚本（"+label+"）"),{{"current_advances",ecs::integer_value(current)},{"final_flash_frames",fixed}});
  }
  std::string StaticRunner::teleport(const std::string& text)const{return setting("sync_mode")<1?text:prepare_teleport_script(text,flag("_is_sync_active")?1:2,parameters_.value("target_species",Json(nullptr)));}
@@ -165,7 +325,7 @@ index 3789cbe72f556bb58606f6635d71d9d6f3007f66..5cb715d9b43b536f0d4642371612944c
  void StaticRunner::final_adjust(){
      const auto captured=seed(),remaining=progress.at("remaining_to_trigger");if(flash().is_null()){set_progress(wait_phase,"脚本未声明 _闪帧，改由软件等待到启动点");return;}
      if(remaining.is_null()||integer(remaining)<6){state_["_locked_target"]=nullptr;set_progress(search_phase,"还需过 "+string(remaining)+" 帧，不足 6 帧，无法动态调整闪帧");return;}
-@@ -323,10 +328,48 @@ void StaticRunner::reverse(){
+@@ -323,10 +381,48 @@ void StaticRunner::reverse(){
      const auto interval=state_.at("_last_shiny_interval");const auto used=state_.at("_last_used_delay").is_null()?delay(locked):value("_last_used_delay");
      auto finish=[&]{history("cycle_result",{false,interval,nullptr,used});state_["_cycle_started"]=false;};
      if(!io_.reverse){finish();set_progress(loop_phase,"无反查服务，跳过反查");return;}if(script("reverse").is_null()){finish();set_progress(loop_phase,"未配置反查脚本，跳过反查");return;}
@@ -231,3 +391,20 @@ index db3a402cda8ec8caa04f0c63fd0b28461977906d..59466b2b176229dbcfe4f0ac33f742ab
      io.request=[&](const std::string& method,const Json& params){
          check();trace.push_back({{"event","request"},{"id",++counter},{"method",method},{"params",params}});
          const auto count=++counts[method];if(data.value("cancel_method",std::string())==method&&count==data.value("at",1))cancelled=true;
+diff --git a/runtime/tests/bdsp_static_replay.cpp b/runtime/tests/bdsp_static_replay.cpp
+index 7dc82247fa0406accd0bda307266902dde4c0d81..1a18f0b8f3b18e3437d80620d7a412eebbbc2bc9 100644
+--- a/runtime/tests/bdsp_static_replay.cpp
++++ b/runtime/tests/bdsp_static_replay.cpp
+@@ -45,6 +45,12 @@ Json replay(const Json& data) {
+         return batch(name,Json::array({{{"advances",103},{"pid",1},{"ec",2},{"nature",3}},{{"advances",110},{"pid",4},{"ec",5},{"nature",6}}}));
+     };
+     if(!data.value("no_sync",false))io.search_sync=io.search;
++    if (data.contains("search_page_batches")) {
++        io.search_page = [&](const Json& seed, const Json& lead, const Json& nature, int64_t start) {
++            call("search_page", {{"seed", seed}, {"lead", lead}, {"nature", nature}, {"start", start}});
++            return batch("search_page", Json::object());
++        };
++    }
+     io.script=[&](const std::string& text,const std::string& name){call("script",{{"text",text},{"name",name}});};
+     // The frozen oracle represents this built-in operation as a script call.
+     io.record_video=[&]{io.script("CAPTURE 5000\n","auto_capture");};

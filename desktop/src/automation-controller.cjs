@@ -8,6 +8,7 @@ function actionsFor(method, speciesId, { action, durationMs = 100 } = {}) {
   if (method === 'keepalive') return tap('L', 50);
   if (method === 'controller_action') {
     switch (action) {
+      case 'ocr_page': return tap('RIGHT', 100);
       case 'reverse_page': return [...tap('RIGHT', 100), wait(2000)];
       case 'exit_zoom': return [wait(2000), ...tap('HOME', 100), wait(50), ...tap('HOME', 100), wait(1000)];
       case 'record_shiny': return tap('CAPTURE', 5000);

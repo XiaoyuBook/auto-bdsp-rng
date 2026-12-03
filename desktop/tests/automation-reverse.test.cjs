@@ -76,7 +76,7 @@ test('native version probe confirms the reverse guard without device configurati
   assert.equal(child.status, 0, child.stderr);
   assert.deepEqual(child.stdout.trim().split('\n').map(JSON.parse), [
     { event: 'runtime.ready', protocol: 1, role: 'automation' },
-    { event: 'result', result: { reverseGuard: 1 } },
+    { event: 'result', result: { reverseGuard: 1, pagedSearch: 1 } },
   ]);
 });
 

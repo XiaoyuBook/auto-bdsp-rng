@@ -6,6 +6,8 @@ const test = require('node:test');
 const { encodeBgrPng } = require('../frames.cjs');
 const { RuntimeClient, runtimeExecutable } = require('../runtime-client.cjs');
 const { createHuntSearch } = require('../src/hunt-search.cjs');
+const { createHuntEvents } = require('../src/hunt-events.cjs');
+const { createRecordsLogs } = require('../src/records-logs-service.cjs');
 
 const replayDirectory = process.env.AUTO_BDSP_REPLAY_DIR ?? (() => {
   const build = path.resolve(__dirname, '../.runtime-build');
@@ -204,4 +206,70 @@ test('native runner searches from the configured lead and switches only for an a
     const locked = output.events.find(event => event.progress?.locked_target?.sync_source)?.progress.locked_target;
     assert.deepEqual([locked?.sync_source, locked?.sync_nature], index >= 2 ? ['sync', 0] : ['no_sync', null]);
   }
+});
+
+
+test('real RNG pages archive all 200001 ordered candidates and stop during a later page', { skip: !fs.existsSync(executable), timeout: 90_000 }, async t => {
+  const client = new RuntimeClient({ executable });
+  t.after(() => client.close());
+  const profile = { version: 'BD', tid: 12345, sid: 54321 };
+  const config = { target: { species: 387, groups: [{}] }, shinyThresholdSec: 0 };
+  const search = createHuntSearch({ client, profile, config, nativeConfig: { parameters: { max_advances: 200_000 } } });
+  const seed = { pair: ['1234567887654321', '8765432112345678'] };
+  for (const stopDuringSearch of [false, true]) {
+    const records = createRecordsLogs({ queryLogs: () => [] });
+    const runId = stopDuringSearch ? 'stopped-search' : 'inclusive-search';
+    const frozen = { delay: 100, strategy: 'fixed', species: 387, scriptWaitFrames: 0 };
+    const runEvents = createHuntEvents({ runId, kind: 'hunt', frozen, config, emit: records.onEvent, setCandidates: records.setCandidates });
+    runEvents.onEvent({ event: 'history', name: 'cycle_start', args: [1] });
+    const abort = new AbortController();
+    let batchStart = 0;
+    while (batchStart !== null) {
+      if (stopDuringSearch && batchStart === 8192) {
+        abort.abort(new Error('stop during third page'));
+        await assert.rejects(search({ seed, batchStart }, abort.signal, runEvents.recordSearchBatch), /stop during third page/);
+        break;
+      }
+      ({ next: batchStart } = await search({ seed, batchStart }, abort.signal, runEvents.recordSearchBatch));
+    }
+    const [round] = await records.request('records.rounds', { runId });
+    const total = stopDuringSearch ? 8192 : 200001;
+    assert.equal(round.candidateCount, total);
+    for (const [offset, limit] of [[0, 3], [4094, 5], [total - 3, 3]]) {
+      const page = await records.request('records.candidates', { runId, round: 1, offset, limit });
+      assert.equal(page.total, total);
+      assert.deepEqual(page.rows.map(item => item.adv), Array.from({ length: limit }, (_, i) => offset + i));
+      assert.ok(page.rows.every(item => item.matchedGroups[0] === 0));
+    }
+  }
+});
+
+test('native runner chooses the earliest reachable candidate across pages and stops before a partial decision', { skip: unavailable('static') }, () => {
+  const input = runnerInput({ fixed_delay: 100 }, {
+    search_page_batches: [{ rows: [row(99)], next: 4096 }, { rows: [row(4100), row(4200)], next: null }],
+  });
+  const [completed, stopped] = replay('static', [
+    { ...input, stop_progress: { phase: '决策过帧' } },
+    { ...input, stop_service: 'search_page', stop_service_index: 2 },
+  ]);
+  assert.deepEqual(completed.calls.filter(call => call.method === 'search_page').map(call => call.start), [0, 4096]);
+  assert.equal(completed.events.find(event => event.progress?.locked_target?.state).progress.locked_target.state.advances, 4100);
+  assert.equal(stopped.events.some(event => event.progress?.locked_target?.state), false);
+});
+
+test('automated and offline filters accept raw characteristic, non-shiny, hidden ability and genderless', async () => {
+  const { characteristics } = require('../static-data/pokefinder-bdsp.json');
+  const { prepareFilter } = require('../static-jobs.cjs');
+  const id = characteristics.indexOf('有一点点爱慕虚荣');
+  assert.ok(id >= 0);
+  const matches = { advances: 25, shiny: 0, ability: 2, gender: 2, characteristic: id, nature: 0,
+    ec: '00000001', pid: '00000002', ivs: Array(6).fill(31), height: 50, weight: 50 };
+  const wrong = { ...matches, advances: 26, characteristic: (id + 1) % 30 };
+  const specific = { shiny: 'none', ability: 2, gender: 'genderless' };
+  const groups = [{ ...specific, characteristics: ['有一点点爱慕虚荣'] }, { ...specific, characteristicIds: [id] }, {}];
+  assert.deepEqual(groups.map(group => [prepareFilter(group).matches(matches), prepareFilter(group).matches(wrong)]), [[true, false], [true, false], [true, true]]);
+  const search = createHuntSearch({ client: { call: async () => [matches, wrong] }, profile: { version: 'BD' },
+    config: { target: { species: 493, groups } }, nativeConfig: { parameters: { max_advances: 30 } } });
+  const rows = await search({ seed: { pair: ['1234567887654321', '8765432112345678'] } }, new AbortController().signal);
+  assert.deepEqual(rows.map(row => row.matchedGroups), [[0, 1, 2], [2]]);
 });

@@ -4,33 +4,49 @@ const { createAutomationController } = require('./automation-controller.cjs');
 const { createHuntSearch } = require('./hunt-search.cjs');
 const { createHuntEvents } = require('./hunt-events.cjs');
 const { DEFAULT_DELAY, DEFAULT_STARTER_DELAY, DEFAULT_CORRECTION, DEFAULT_SHINY_THRESHOLD,
-  DEFAULT_STARTER_SHINY_THRESHOLD, STARTER_SPECIES, isDefaultDelay, projectDelay, shinyThresholds } = require('./hunt-config.cjs');
+  DEFAULT_STARTER_SHINY_THRESHOLD, DEFAULT_REVERSE_WINDOW, STARTER_SPECIES, isDefaultDelay, ordinaryDelay, projectDelay, selectedDelay, shinyThresholds } = require('./hunt-config.cjs');
+const { classifyDelaySamples, delayWindow } = require('./delay-samples.cjs');
 
 const localStop = () => Object.assign(new Error('原生判闪已结束当前脚本。'), { code: 'HUNT_SCRIPT_STOP' });
 const taskKind = config => config?.starterAuto === true ? 'starter' : 'hunt';
 const defaultConfig = {
   target: { species: 387, groups: [{ shiny: 'either' }] }, seedConfigId: 'config_bebe.json', range: 100_000, maxWait: 500,
-  start: 'capture', loop: { kind: 'once' }, delay: DEFAULT_DELAY,
+  start: 'capture', loop: { kind: 'once' }, delay: DEFAULT_DELAY, reverseWindow: DEFAULT_REVERSE_WINDOW,
+  delaysBySpecies: {}, starterDelaysBySpecies: {},
   scripts: {}, starterAuto: false, shinyThresholdSec: DEFAULT_SHINY_THRESHOLD, starterShinyThresholdSec: DEFAULT_STARTER_SHINY_THRESHOLD,
   syncMode: 'off', syncNature: '', escapeContinue: false, correction: DEFAULT_CORRECTION, transitionReserve: 500_000,
 };
 
 function normalizeConfig(input = {}) {
-  const { starterDelay, starterDelaysBySpecies, ...fields } = input;
-  const species = fields.target?.species;
-  const delays = {};
-  if (starterDelay && STARTER_SPECIES.has(species)) delays[species] = starterDelay;
+  const { starterDelay, starterDelaysBySpecies, delay, delaySpecies, delaysBySpecies, ...fields } = input;
+  const species = fields.target?.species ?? defaultConfig.target.species;
+  const starter = {};
+  if (starterDelay && STARTER_SPECIES.has(species)) starter[species] = starterDelay;
   for (const id of STARTER_SPECIES) {
-    if (starterDelaysBySpecies?.[id]) delays[id] = starterDelaysBySpecies[id];
+    if (starterDelaysBySpecies?.[id]) starter[id] = starterDelaysBySpecies[id];
   }
-  return { ...defaultConfig, ...fields, ...shinyThresholds(fields), correction: { ...DEFAULT_CORRECTION, ...fields.correction },
-    ...(Object.keys(delays).length && { starterDelaysBySpecies: delays }),
-    ...(!isDefaultDelay(fields.delay) && fields.delaySpecies == null && species !== undefined && { delaySpecies: species }) };
+  const normal = { ...delaysBySpecies };
+  const legacySpecies = delaySpecies ?? species;
+  if (delay && (delaySpecies !== undefined || !isDefaultDelay(delay)) && !normal[legacySpecies]) normal[legacySpecies] = delay;
+  return attachDelays({ ...defaultConfig, ...fields, ...shinyThresholds(fields),
+    correction: { ...DEFAULT_CORRECTION, ...fields.correction } }, normal, starter);
+}
+
+function attachDelays(config, delaysBySpecies, starterDelaysBySpecies) {
+  const { delaySpecies: _legacy, ...fields } = config;
+  const species = config.target.species;
+  return { ...fields, delaysBySpecies, starterDelaysBySpecies, delay: delaysBySpecies[species] ?? DEFAULT_DELAY,
+    ...(delaysBySpecies[species] && { delaySpecies: species }) };
+}
+
+function checkDelaySpecies(species, starter = false) {
+  if (!Number.isSafeInteger(species) || species < 1 || species > 493 || typeof starter !== 'boolean' ||
+      (starter && !STARTER_SPECIES.has(species))) throw new Error('Delay 物种无效。');
 }
 
 function createHuntService({ executable, createClient, controller, scripts, configAdapter, emit, setCandidates,
-  acquireRun, getVideo, workerFactory = startWorker, loadConfig = () => undefined, saveConfig = () => {},
-  loadDelay = () => [], saveDelay = () => {}, setActiveConfig = () => {}, now = Date.now }) {
+  acquireRun, getVideo, workerFactory = startWorker, loadConfig = () => undefined, saveConfig = () => {}, preserveFrame,
+  loadDelay = () => [], saveDelay = () => {}, setDelaySampleExcluded = () => {}, clearDelaySamples = () => {}, setActiveConfig = () => {}, now = Date.now }) {
   let active, starting, closed = false;
   let configWrites = Promise.resolve();
   const readConfig = async () => normalizeConfig(await loadConfig());
@@ -55,6 +71,7 @@ function createHuntService({ executable, createClient, controller, scripts, conf
     let firstDelay = true;
     const getOcr = () => ocr ??= createClient('ocr', { startupTimeout: 30_000 });
     const pending = new Set();
+    let controllerReleased = true;
     const earlyStops = new Set();
     let currentScript, lastScriptId;
     const abortClients = () => { rng?.terminate(); ocr?.terminate(); };
@@ -72,6 +89,7 @@ function createHuntService({ executable, createClient, controller, scripts, conf
         },
       }).catch(error => {
         if (script.stop.signal.aborted && !signal.aborted && error?.code === 'HUNT_SCRIPT_STOP') return;
+        if (['CONTROLLER_RELEASE_FAILED', 'CONTROLLER_LOST'].includes(error?.code)) controllerReleased = false;
         throw error;
       }).finally(() => {
         lastScriptId = scriptId;
@@ -84,7 +102,7 @@ function createHuntService({ executable, createClient, controller, scripts, conf
       check(run);
       requestSignal.throwIfAborted();
       switch (method) {
-        case 'search': return search(params, requestSignal);
+        case 'search': return search(params, requestSignal, run.events.recordSearchBatch);
         case 'ocr':
           return getOcr().call('ocr.inspect', { ...params, regions: prepared.ocrRegions }, 60_000);
         case 'script': return play(params.text, params.name, params.scriptId, requestSignal);
@@ -108,21 +126,19 @@ function createHuntService({ executable, createClient, controller, scripts, conf
           finally { if (params.scriptId) lastScriptId = params.scriptId; }
         case 'delay_profile': {
           const species = run.species;
-          const samples = await loadDelay(species);
           if (firstDelay) {
             firstDelay = false;
-            return { config: prepared.delayConfig, samples };
+            return { config: prepared.delayConfig,
+              samples: prepared.delaySamples ?? delayWindow(prepared.delayConfig, await loadDelay(species)) };
           }
           await configWrites;
           const saved = await readConfig();
-          const strategy = run.config.starterAuto ? saved.starterDelaysBySpecies?.[species]
-            : (saved.delaySpecies ?? saved.target.species) === species ? saved.delay : undefined;
-          if (strategy) {
-            const config = projectDelay(strategy);
-            run.events.setNextStrategy(strategy.strategy);
-            return { config, samples };
-          }
-          return { config: prepared.delayConfig, samples };
+          const samples = await loadDelay(species);
+          const starter = run.config.starterAuto === true;
+          const profile = selectedDelay({ ...saved, starterAuto: starter }, species, samples);
+          const config = projectDelay(profile);
+          run.events.setNextStrategy(profile.strategy);
+          return { config, samples: delayWindow(config, samples) };
         }
         case 'delay_record': return saveDelay(run.species, params.candidates);
         default: throw new Error('原生自动流程请求无效。');
@@ -166,10 +182,11 @@ function createHuntService({ executable, createClient, controller, scripts, conf
         Promise.resolve().then(() => ocr?.close()), ...pending,
       ]);
       if (configApplied) setActiveConfig(null);
+      controllerReleased &&= cleanup[0].status === 'fulfilled' && run.reason?.code !== 'deviceLost';
       const failure = cleanup.slice(0, 3).find(item => item.status === 'rejected');
       if (failure) run.events.log(`自动流程清理失败：${failure.reason.message}`, 'warn');
     }
-    return result;
+    return { ...result, inputsStopped: controllerReleased };
   }
 
   function stop(runId, reason = { code: 'user', message: '用户停止自动流程。' }) {
@@ -183,35 +200,72 @@ function createHuntService({ executable, createClient, controller, scripts, conf
     return run.done;
   }
 
-  async function mergeConfig(input, saved, updates) {
+  async function mergeConfig(input, saved, { updates, legacyUpdates, preview = false } = {}) {
     const config = normalizeConfig(input);
     const species = config.target.species;
-    const starterDelaysBySpecies = { ...saved.starterDelaysBySpecies };
+    const normal = { ...saved.delaysBySpecies };
+    const starter = { ...saved.starterDelaysBySpecies };
+    // Import a legacy profile only if its owner has never been saved. Full
+    // form snapshots can arrive after another window saves a newer profile.
+    if (!normal[species] && config.delaysBySpecies[species]) {
+      projectDelay(config.delaysBySpecies[species]);
+      normal[species] = config.delaysBySpecies[species];
+    }
+    if (config.starterAuto && !starter[species] && config.starterDelaysBySpecies[species]) {
+      projectDelay(config.starterDelaysBySpecies[species]);
+      starter[species] = config.starterDelaysBySpecies[species];
+    }
+    if (legacyUpdates) {
+      for (const [id, delay] of Object.entries(legacyUpdates)) {
+        await applyDelayUpdate(normal, starter, { species: Number(id), starter: true, delay }, preview);
+      }
+    }
     if (updates !== undefined) {
-      for (const id of STARTER_SPECIES) {
-        if (!Object.hasOwn(updates, id)) continue;
-        projectDelay(updates[id]);
-        starterDelaysBySpecies[id] = updates[id];
-      }
-    } else if (config.starterAuto && config.starterDelaysBySpecies?.[species]) {
-      starterDelaysBySpecies[species] = config.starterDelaysBySpecies[species];
+      if (!Array.isArray(updates) || updates.length > 493) throw new Error('Delay 更新列表无效。');
+      for (const update of updates) await applyDelayUpdate(normal, starter, update, preview);
     }
-    if (config.starterAuto && STARTER_SPECIES.has(species) && !starterDelaysBySpecies[species]) {
-      if (config.delaySpecies === species && !isDefaultDelay(config.delay)) {
-        starterDelaysBySpecies[species] = config.delay;
-      } else if (!(await loadDelay(species)).length) {
-        starterDelaysBySpecies[species] = { ...DEFAULT_STARTER_DELAY };
-      }
+    if (config.starterAuto && STARTER_SPECIES.has(species) && !starter[species]) {
+      if (normal[species]) starter[species] = normal[species];
+      else if (!(await loadDelay(species)).length) starter[species] = { ...DEFAULT_STARTER_DELAY };
     }
-    return { ...config, starterDelaysBySpecies };
+    return attachDelays(config, normal, starter);
   }
 
-  async function saveDelayUpdate(saved, { species, starter, delay }) {
-    if (!Number.isSafeInteger(species) || species < 1 || typeof starter !== 'boolean' ||
-        (starter && !STARTER_SPECIES.has(species))) throw new Error('Delay 物种无效。');
-    const resolved = await configAdapter.resolveDelay(delay, await loadDelay(species), starter);
-    if (!starter) return { ...saved, delay: resolved.delay, delaySpecies: species };
-    return { ...saved, starterDelaysBySpecies: { ...saved.starterDelaysBySpecies, [species]: resolved.delay } };
+  async function applyDelayUpdate(normal, profiles, { species, starter, delay }, preview) {
+    checkDelaySpecies(species, starter);
+    const samples = await loadDelay(species);
+    const resolved = await configAdapter.resolveDelay(delay, samples, starter).catch(error => {
+      if (preview && error.delay) return { delay: error.delay };
+      throw error;
+    });
+    (starter ? profiles : normal)[species] = resolved.delay;
+  }
+
+  async function saveDelayUpdate(saved, update) {
+    const normal = { ...saved.delaysBySpecies };
+    const starter = { ...saved.starterDelaysBySpecies };
+    await applyDelayUpdate(normal, starter, update, false);
+    return attachDelays(saved, normal, starter);
+  }
+
+  async function samplePage({ species, offset = 0, limit = 50, starter = false, delay }) {
+    checkDelaySpecies(species, starter);
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+      throw new Error('Delay 样本分页无效。');
+    }
+    await configWrites;
+    const samples = await loadDelay(species);
+    const saved = await readConfig();
+    const profile = delay ?? selectedDelay({ ...saved, starterAuto: starter }, species, samples);
+    const result = await configAdapter.resolveDelay(profile, samples, false);
+    const statuses = classifyDelaySamples(result.config, samples);
+    const rows = [];
+    for (let i = samples.length - 1 - offset; i >= 0 && rows.length < limit; i--) {
+      const sample = samples[i];
+      rows.push({ round: sample.round_number, observedAt: sample.observed_at, candidates: sample.candidates,
+        excluded: sample.excluded, status: statuses[i] });
+    }
+    return { rows, total: samples.length, delay: result.delay };
   }
 
   async function start(input) {
@@ -233,7 +287,8 @@ function createHuntService({ executable, createClient, controller, scripts, conf
       const profile = config.starterAuto && config.starterDelaysBySpecies[species];
       if (profile && !saved.starterDelaysBySpecies?.[species]) {
         await writeConfig(latest => latest.starterDelaysBySpecies?.[species] ? undefined : {
-          ...config, starterDelaysBySpecies: { ...latest.starterDelaysBySpecies, [species]: profile },
+          ...latest, starterDelaysBySpecies: { ...latest.starterDelaysBySpecies,
+            [species]: ordinaryDelay(latest, species) ?? profile },
         });
       }
       abort.signal.throwIfAborted();
@@ -243,9 +298,20 @@ function createHuntService({ executable, createClient, controller, scripts, conf
           hasVideo: () => getVideo()?.sourceId === prepared.video.sourceId }) };
       active = run;
       run.done = Promise.resolve().then(() => execute(run, prepared)).catch(error => ({ status: 'failed', message: error.message }))
-        .then(result => {
+        .then(async result => {
           let report;
-          try { report = run.events.report(result, run.reason); }
+          try {
+            report = run.events.report(result, run.reason);
+            if (preserveFrame && Object.hasOwn(report, 'framePreserved')) {
+              report.framePreserved = false;
+              try {
+                if (getVideo()?.sourceId === run.videoId) {
+                  report.framePath = await preserveFrame(run);
+                  report.framePreserved = Boolean(report.framePath);
+                }
+              } catch (error) { run.events.log(`保存原始画面失败：${error.message}`, 'warn'); }
+            }
+          }
           finally {
             if (active === run) active = undefined;
             release();
@@ -269,10 +335,19 @@ function createHuntService({ executable, createClient, controller, scripts, conf
           return structuredClone(await readConfig());
         case 'hunt.saveConfig':
           return writeConfig(saved => payload.delayUpdate ? saveDelayUpdate(saved, payload.delayUpdate)
-            : mergeConfig(payload.config, saved, payload.starterDelayUpdates));
+            : mergeConfig(payload.config, saved, { updates: payload.delayUpdates, legacyUpdates: payload.starterDelayUpdates }));
+        case 'hunt.delaySamples': return samplePage(payload);
+        case 'hunt.setDelaySampleExcluded': {
+          checkDelaySpecies(payload.species);
+          return setDelaySampleExcluded(payload.species, payload.round, payload.excluded);
+        }
+        case 'hunt.clearDelaySamples': {
+          checkDelaySpecies(payload.species);
+          return clearDelaySamples(payload.species);
+        }
         case 'hunt.preflight': {
           await configWrites;
-          const items = await configAdapter.preflight(await mergeConfig(payload.config, await readConfig()));
+          const items = await configAdapter.preflight(await mergeConfig(payload.config, await readConfig(), { updates: payload.delayUpdates, preview: true }));
           emit({ type: 'preflight', task: taskKind(payload.config), items });
           return items;
         }
