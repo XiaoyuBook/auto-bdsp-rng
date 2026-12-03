@@ -180,6 +180,8 @@ export interface HuntTarget { species: number; groups: TargetFilter[] }
 export type HuntScriptSlot = 'seed' | 'advance' | 'shiny' | 'reverse' | 'escape' | 'transition' | 'record';
 export type HuntSyncMode = 'off' | 'noSync' | 'sync';
 export type HuntDelay = { strategy: DelayStrategy; base: number; nextEstimate: number; window: number };
+export type StarterDelaysBySpecies = Partial<Record<number, HuntDelay>>;
+export interface HuntDelayUpdate { species: number; starter: boolean; delay: HuntDelay }
 export interface HuntConfig {
   target: HuntTarget;
   seedConfigId: string;
@@ -191,7 +193,11 @@ export interface HuntConfig {
   /** 从校正开始时使用的已有 Seed */
   existingSeed?: { seed0: string; seed1: string; adv: number };
   delay: HuntDelay;
-  /** 缺省由后端根据已有配置和样本决定，首次使用的基准为 66 帧。 */
+  /** 记录当前普通 Delay 最近为哪只精灵编辑，供同物种御三家首次启用时继承。 */
+  delaySpecies?: number;
+  /** 策略按御三家图鉴号独立保存，未配置时由后端结合反查样本解析。 */
+  starterDelaysBySpecies?: StarterDelaysBySpecies;
+  /** 旧配置字段，仅在后端迁移时读取。 */
   starterDelay?: HuntDelay;
   scripts: Partial<Record<HuntScriptSlot, string | null>>;
   starterAuto: boolean;
@@ -544,7 +550,7 @@ export interface Commands {
   'scripts.record': { req: { action: 'start' | 'pause' | 'resume' | 'stop' }; res: void };
 
   'hunt.getConfig': { req: {}; res: HuntConfig };
-  'hunt.saveConfig': { req: { config: HuntConfig }; res: void };
+  'hunt.saveConfig': { req: { config: HuntConfig; starterDelayUpdates?: StarterDelaysBySpecies } | { delayUpdate: HuntDelayUpdate }; res: HuntConfig };
   /** 重算本次配置的检查项，启动按钮使用此请求的返回值。 */
   'hunt.preflight': { req: { config: HuntConfig }; res: PreflightItem[] };
   'hunt.start': { req: { config: HuntConfig }; res: { runId: string } };

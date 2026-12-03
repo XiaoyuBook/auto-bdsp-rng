@@ -181,7 +181,7 @@ function checkItem(items, { id, group, label, required = true, why, fix }, actio
     return value;
   }, error => {
     items.push({ id, group, label, status: required ? 'missing' : 'warn', required, detail: error.message,
-      ...(why && { why }), ...(fix && { fix }) });
+      ...(id === 'delay' && error.delay && { delay: error.delay }), ...(why && { why }), ...(fix && { fix }) });
     return undefined;
   });
 }
@@ -202,14 +202,53 @@ async function readStarterScript(root, name) {
   throw new Error(`找不到御三家内置脚本 ${name}。`);
 }
 
+function shinyThresholds(config) {
+  const legacyStarter = config.starterAuto === true && config.starterShinyThresholdSec == null;
+  return {
+    shinyThresholdSec: legacyStarter ? DEFAULT_SHINY_THRESHOLD : config.shinyThresholdSec ?? DEFAULT_SHINY_THRESHOLD,
+    starterShinyThresholdSec: config.starterShinyThresholdSec ??
+      (legacyStarter ? config.shinyThresholdSec : undefined) ?? DEFAULT_STARTER_SHINY_THRESHOLD,
+  };
+}
+
+function selectedDelay(config, species, samples) {
+  const manual = config.delay ?? DEFAULT_DELAY;
+  if (!config.starterAuto || !STARTER_SPECIES.has(species)) return manual;
+  const configured = config.starterDelaysBySpecies?.[species] ??
+    (config.target?.species === species ? config.starterDelay : undefined);
+  if (configured) return configured;
+  if ((config.delaySpecies ?? config.target?.species) === species && !isDefaultDelay(manual)) return manual;
+  return samples.length ? DEFAULT_DELAY : DEFAULT_STARTER_DELAY;
+}
+
+function projectDelay(delay) {
+  const strategy = option(delay.strategy, DELAYS, 'Delay 策略');
+  const baseline_delay = integer(delay.base, 0, 1_000_000_000, '基础 Delay');
+  const window_size = integer(delay.window, 1, 1_000_000, 'Delay 窗口');
+  return { strategy, baseline_delay, multi_candidate_policy: 'ignore', window_size,
+    ewma_alpha: 0.5, dense_interval_width: 2 };
+}
+
 function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scripts, ocr, starterRoot, getProfile,
   scriptRoot, ensureOcr, isCaptureBusy, loadDelay = () => [], estimateDelay } = {}) {
+  async function resolveDelay(delay, samples, starter, signal) {
+    const config = projectDelay(delay);
+    const nextEstimate = config.strategy === 'fixed' || !samples.length ? config.baseline_delay
+      : (await estimateDelay?.({ config, samples }, signal)) ?? config.baseline_delay;
+    const resolved = { strategy: delay.strategy, base: config.baseline_delay, window: config.window_size, nextEstimate };
+    if (starter && nextEstimate >= STARTER_DELAY_LIMIT) {
+      throw Object.assign(new Error(`御三家固定 200 帧窗口要求实际 Delay 小于 ${STARTER_DELAY_LIMIT}。`), { delay: resolved });
+    }
+    return { config, delay: resolved };
+  }
   async function inspect(input, { validateScripts = false, signal } = {}) {
     const config = structuredClone(input ?? {});
     const items = [];
     const video = getVideo?.();
     const devices = getDevices();
     const starter = config.starterAuto === true;
+    const thresholds = shinyThresholds(config);
+    const shinyThreshold = starter ? thresholds.starterShinyThresholdSec : thresholds.shinyThresholdSec;
     const mainSeedId = starter ? STARTER_ID : config.seedConfigId;
     const selected = config.scripts ?? {};
     const hasTransition = !starter && Boolean(selected.transition);
@@ -233,8 +272,6 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
       const loopCount = loopMode === 'count' ? integer(config.loop.count, 1, 1_000_000, '循环次数') : 1;
       const maxAdvances = integer(config.range, 0, 1_000_000_000, '搜索帧数');
       const maxWait = integer(config.maxWait, 0, 1_000_000, '最大等待帧数');
-      const shinyThreshold = starter ? config.starterShinyThresholdSec ?? DEFAULT_STARTER_SHINY_THRESHOLD
-        : config.shinyThresholdSec ?? DEFAULT_SHINY_THRESHOLD;
       if (!Number.isFinite(shinyThreshold) || shinyThreshold < 0 || shinyThreshold > 300 || (starter && shinyThreshold === 0)) {
         throw new Error(starter ? '御三家判闪阈值须大于 0 且不超过 300 秒。' : '判闪阈值须在 0–300 秒之间。');
       }
@@ -252,20 +289,10 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
         reseedAttempts, attempts, transitionReserve, syncMode, syncNature }, detail: '运行参数已就绪' };
     });
     const delayConfig = await getOption('delay', 'Delay 策略', async () => {
-      const manual = config.delay ?? DEFAULT_DELAY;
-      const samples = targetState ? await loadDelay(targetState.target.speciesId) : [];
-      const selectedDelay = (starter && config.starterDelay) ||
-        (starter && !samples.length && isDefaultDelay(manual) ? DEFAULT_STARTER_DELAY : manual);
-      const strategy = option(selectedDelay.strategy, DELAYS, 'Delay 策略');
-      const baseline = integer(selectedDelay.base, 0, 1_000_000_000, '基础 Delay');
-      const windowSize = integer(selectedDelay.window, 1, 1_000_000, 'Delay 窗口');
-      const value = { strategy, baseline_delay: baseline, multi_candidate_policy: 'ignore', window_size: windowSize,
-        ewma_alpha: 0.5, dense_interval_width: 2 };
-      const nextEstimate = strategy === 'fixed' || !samples.length ? baseline
-        : (await estimateDelay?.({ config: value, samples }, signal)) ?? baseline;
-      if (starter && nextEstimate >= STARTER_DELAY_LIMIT) throw new Error(`御三家固定 200 帧窗口要求实际 Delay 小于 ${STARTER_DELAY_LIMIT}。`);
-      return { value, detail: `基础 Delay ${baseline} · 下轮预计 ${nextEstimate}`,
-        data: { delay: { strategy: selectedDelay.strategy, base: baseline, window: windowSize, nextEstimate } } };
+      const species = targetState?.target.speciesId ?? config.target?.species;
+      const samples = targetState ? await loadDelay(species) : [];
+      const { config: value, delay } = await resolveDelay(selectedDelay(config, species, samples), samples, starter, signal);
+      return { value, detail: `基础 Delay ${delay.base} · 下轮预计 ${delay.nextEstimate}`, data: { delay } };
     });
 
     await checkItem(items, { id: 'video', group: 'device', label: '视频源', fix: { kind: 'connectVideo' } }, () => {
@@ -349,8 +376,7 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
     if (!starter && selected.record) await readSlot('record', 'record', '录像脚本');
 
     const ocrRegions = {};
-    const usesShinyOcr = (run?.shinyThreshold ?? (starter ? config.starterShinyThresholdSec ?? DEFAULT_STARTER_SHINY_THRESHOLD
-      : config.shinyThresholdSec ?? DEFAULT_SHINY_THRESHOLD)) > 0;
+    const usesShinyOcr = shinyThreshold > 0;
     const requiredOcr = [...(usesShinyOcr ? ['shinyDialog', ...(STARTER_SPECIES.has(config.target?.species) ? ['starterBattle'] : [])] : []),
       ...(usesReverse ? REVERSE_FIELDS : [])];
     let regions;
@@ -417,6 +443,7 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
   }
 
   return {
+    resolveDelay,
     async preflight(config) { return (await inspect(config)).items; },
     async prepare(config, options = {}) {
       const output = await inspect(config, { ...options, validateScripts: true });
@@ -433,5 +460,6 @@ function isDefaultDelay(delay = DEFAULT_DELAY) {
   return delay.strategy === DEFAULT_DELAY.strategy && delay.base === DEFAULT_DELAY.base && delay.window === DEFAULT_DELAY.window;
 }
 
-module.exports = { createHuntConfig, projectBlink, isDefaultDelay, STARTER_SPECIES, STARTER_DELAY_LIMIT, DEFAULT_DELAY,
+module.exports = { createHuntConfig, projectBlink, projectDelay, selectedDelay, shinyThresholds, isDefaultDelay,
+  STARTER_SPECIES, STARTER_DELAY_LIMIT, DEFAULT_DELAY,
   DEFAULT_STARTER_DELAY, DEFAULT_CORRECTION, DEFAULT_SHINY_THRESHOLD, DEFAULT_STARTER_SHINY_THRESHOLD };

@@ -1,5 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { createHuntConfig, projectDelay } = require('../src/hunt-config.cjs');
 const { createHuntService } = require('../src/hunt-service.cjs');
 const { createHuntSearch } = require('../src/hunt-search.cjs');
 const { createRecordsLogs } = require('../src/records-logs-service.cjs');
@@ -26,9 +27,10 @@ function harness(workerFactory, { createClient, scripts, ...storage } = {}) {
   const service = createHuntService({
     executable: 'fixture', workerFactory, createClient: createClient ?? (() => ({ close() {}, terminate() {} })),
     controller: {}, scripts: scripts ?? { runTaskScript: () => { throw new Error('unexpected controller input'); } },
-    configAdapter: { async prepare() {
+    configAdapter: { ...createHuntConfig(), async prepare(config) {
       return { video, profile, nativeConfig: { parameters: { max_advances: 500, blink_name: 'eye' } },
-        frozen: { delay: 90 }, scripts: {}, delayConfig: {}, ocrRegions: {} };
+        frozen: { delay: config.starterDelaysBySpecies?.[config.target.species]?.base ?? 90 }, scripts: {},
+        delayConfig: projectDelay(config.starterDelaysBySpecies?.[config.target.species] ?? config.delay), ocrRegions: {} };
     } },
     getVideo: () => video,
     ...storage,
@@ -166,24 +168,91 @@ test('hunt config restores and preserves independent thresholds and lead setting
 });
 
 
-test('starter first enable persists the default before the first reverse sample', async () => {
-  let saved;
-  let samples = [];
-  const { service } = harness(() => assert.fail('saving should not launch a worker'), {
-    loadConfig: () => saved, saveConfig: config => { saved = structuredClone(config); }, loadDelay: () => samples,
-  });
-  const config = { ...await service.request('hunt.getConfig'), starterAuto: true };
-  await service.request('hunt.saveConfig', { config });
-  assert.equal(saved.delay.base, 100);
-  assert.equal(saved.starterDelay.base, 66);
-  samples = [{ candidates: [65] }];
-  await service.request('hunt.saveConfig', { config });
-  assert.equal(saved.starterDelay.base, 66);
-  saved = undefined;
-  await service.request('hunt.saveConfig', { config });
-  assert.equal(saved.starterDelay, undefined);
+test('legacy active mode owns its single shiny threshold across resaves and restarts', async () => {
+  let saved = { starterAuto: true, shinyThresholdSec: 6.5 };
+  const loadConfig = () => saved;
+  const saveConfig = config => { saved = structuredClone(config); };
+  const restart = () => harness(() => assert.fail('configuration should not launch a worker'), { loadConfig, saveConfig }).service;
+  const service = restart();
+  const restored = await service.request('hunt.getConfig');
+  assert.deepEqual([restored.shinyThresholdSec, restored.starterShinyThresholdSec], [4, 6.5]);
+  await service.request('hunt.saveConfig', { config: restored });
+  assert.deepEqual([saved.shinyThresholdSec, saved.starterShinyThresholdSec], [4, 6.5]);
+  assert.deepEqual(await restart().request('hunt.getConfig'), saved);
+  saved = { starterAuto: false, shinyThresholdSec: 3.5 };
+  const normal = await service.request('hunt.getConfig');
+  assert.deepEqual([normal.shinyThresholdSec, normal.starterShinyThresholdSec], [3.5, 5]);
+  saved = { starterAuto: true, shinyThresholdSec: 0, starterShinyThresholdSec: 6.5 };
+  const explicit = await service.request('hunt.getConfig');
+  assert.deepEqual([explicit.shinyThresholdSec, explicit.starterShinyThresholdSec], [0, 6.5]);
 });
 
+const fixed = base => ({ strategy: 'fixed', base, nextEstimate: base, window: 5 });
+
+test('starter delays persist by species and a stale ordinary save preserves the initialized strategy and sample', async () => {
+  let saved;
+  const samples = new Map();
+  const storage = { loadConfig: () => saved, saveConfig: config => { saved = structuredClone(config); },
+    loadDelay: species => samples.get(species) ?? [] };
+  const restart = () => harness(() => assert.fail('saving should not launch a worker'), storage).service;
+  const service = restart();
+  const normal = await service.request('hunt.getConfig');
+  const turtwig = { ...normal, starterAuto: true };
+  assert.equal((await service.request('hunt.saveConfig', { config: turtwig })).starterDelaysBySpecies[387].base, 66);
+  samples.set(387, [{ candidates: [65] }]);
+  assert.equal((await service.request('hunt.saveConfig', { config: normal })).starterDelaysBySpecies[387].base, 66);
+  assert.equal((await service.request('hunt.saveConfig', { config: turtwig })).starterDelaysBySpecies[387].base, 66);
+  assert.deepEqual(samples.get(387), [{ candidates: [65] }]);
+  await service.request('hunt.saveConfig', { config: turtwig, starterDelayUpdates: { 387: fixed(74) } });
+  const chimchar = { ...await service.request('hunt.getConfig'), target: { ...normal.target, species: 390 } };
+  assert.deepEqual((await service.request('hunt.saveConfig', { config: chimchar })).starterDelaysBySpecies,
+    { 387: fixed(74), 390: fixed(66) });
+  await service.request('hunt.saveConfig', { config: turtwig });
+  const reloaded = await restart().request('hunt.getConfig');
+  assert.deepEqual(reloaded.starterDelaysBySpecies, { 387: fixed(74), 390: fixed(66) });
+  assert.equal(reloaded.target.species, 387);
+  saved = { ...normal, starterDelay: fixed(74) };
+  const legacy = await restart().request('hunt.getConfig');
+  assert.equal(legacy.starterDelay, undefined);
+  assert.deepEqual(legacy.starterDelaysBySpecies, { 387: fixed(74) });
+  saved = undefined;
+  assert.equal((await service.request('hunt.saveConfig', { config: turtwig })).starterDelaysBySpecies[387], undefined);
+});
+
+test('native delay_profile requests load active-species edits between rounds and retain frozen evidence', async () => {
+  let saved;
+  const roundOne = deferred(), resume = deferred(), completed = deferred();
+  const h = harness((_config, { event, request, signal }) => ({ done: (async () => {
+    for (const [index, expected] of [66, 72].entries()) {
+      const round = index + 1;
+      const { config: delay } = await request('delay_profile', {}, signal);
+      assert.equal(delay.baseline_delay, expected);
+      event({ event: 'delay', value: delay.baseline_delay });
+      event({ event: 'history', name: 'cycle_start', args: [round] });
+      if (round === 1) { roundOne.resolve(); await resume.promise; }
+      event({ event: 'progress', progress: { loop_index: round, phase: '等待触发', fixed_delay: expected,
+        current_advances: 200, raw_target_advances: 420, trigger_advances: 420 - delay.baseline_delay } });
+      event({ event: 'history', name: 'cycle_result', args: [false, 1.25, 420 - expected, expected] });
+    }
+    return { status: 'completed' };
+  })() }), { loadConfig: () => saved, saveConfig: config => { saved = structuredClone(config); } });
+  const detach = h.session.attach(({ event }) => { if (event.type === 'run.stopped') completed.resolve(event.report); });
+  const starter = { ...await h.service.request('hunt.getConfig'), starterAuto: true, loop: { kind: 'count', count: 2 } };
+  const { runId } = await h.service.request('hunt.start', { config: starter });
+  await roundOne.promise;
+  await h.service.request('hunt.saveConfig', { config: { ...starter, target: { ...starter.target, species: 390 } } });
+  await assert.rejects(h.service.request('hunt.saveConfig', { delayUpdate: { species: 387, starter: true, delay: fixed(78) } }), /实际 Delay 小于 78/);
+  const updated = await h.service.request('hunt.saveConfig', { delayUpdate: { species: 387, starter: true, delay: fixed(72) } });
+  assert.equal(updated.target.species, 390);
+  assert.deepEqual(updated.starterDelaysBySpecies, { 387: fixed(72), 390: fixed(66) });
+  assert.equal((await h.records.request('records.rounds', { runId }))[0].frozen.delay, 66);
+  resume.resolve();
+  assert.equal((await completed.promise).code, 'completed');
+  detach();
+  const rounds = await h.records.request('records.rounds', { runId });
+  assert.deepEqual(rounds.map(record => [record.round, record.frozen.delay]).sort(), [[1, 66], [2, 72]]);
+  assert.deepEqual(h.seen.filter(event => event.type === 'progress').map(event => event.progress.triggerAdv), [354, 348]);
+});
 
 test('keeps ordinary and synchronized candidates at the same Adv and links synced reverse evidence', async () => {
   const synced = { ...row, nature: 3 };

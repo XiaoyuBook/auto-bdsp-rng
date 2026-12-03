@@ -88,6 +88,9 @@ interface Backend {
 - `Candidate.matchedGroups`：候选命中的组序号（从 0 开始）。运行页和记录页据此标出「命中第 n 组」。
 - `round.started.summary.frozen.target`（`RoundFrozen.target`）：本轮开始时冻结的目标。运行中修改条件只影响下一轮。
 - TID 目标池仍是多个 Display TID，不受影响。
+- `hunt.getConfig` 和 `hunt.saveConfig` 均返回规范化的 `HuntConfig`，包括已迁移的两个判闪阈值（普通定点允许为 `0`）。前端保存成功后用回执同步草稿。
+- 御三家的 `starterDelaysBySpecies` 以图鉴号为键。配置页发送 `hunt.saveConfig { config, starterDelayUpdates }`，物种更新表只包含草稿中实际修改的策略。`hunt.preflight` 中的 `delay` 项返回当前物种的有效策略和预计值。
+- 运行页发送 `hunt.saveConfig { delayUpdate: { species, starter, delay } }`，只修改对应的 Delay 配置。已冻结轮次继续使用其 `RoundFrozen.delay`，下一轮读取已保存的策略。
 
 ## 5b. Seed 配置的新增、编辑和眼睛画布
 

@@ -106,6 +106,24 @@ function runnerInput(parameters = {}, more = {}) {
 }
 const row = advances => ({ advances, pid: 1, ec: 2, nature: 0 });
 
+test('native starter freezes each round’s trigger, reverse and record Delay before using the next strategy', { skip: unavailable('static') }, () => {
+  const input = runnerInput({ loop_mode: 'count', loop_count: 2, starter_automation: true, auto_reverse: true, target_species: 387 }, {
+    delay_batches: [66, 72], search_batches: [[row(420)], [row(420)]],
+    starter_batches: [{ is_shiny: false, interval_seconds: 1.1 }, { is_shiny: false, interval_seconds: 1.2 }],
+    reverse_batches: [{ candidates: [], delays: [65] }, { candidates: [], delays: [71] }],
+  });
+  const [result, invalid] = replay('static', [input, { ...input, delay_batches: [66, 78] }]);
+  assert.equal(result.progress.phase, '已完成');
+  assert.deepEqual(result.calls.filter(call => call.method === 'starter').map(call => call.delay), [66, 72]);
+  assert.deepEqual(result.calls.filter(call => call.method === 'reverse').map(call => call.target.used_delay), [66, 72]);
+  assert.deepEqual(result.calls.filter(call => call.method === 'record').map(call => call.candidates), [[65], [71]]);
+  const locks = result.events.filter(event => event.progress?.starter_stage === 'start');
+  assert.deepEqual(locks.map(({ progress }) => [progress.loop_index, progress.trigger_advances]), [[1, 354], [2, 348]]);
+  assert.deepEqual(result.events.filter(event => event.name === 'cycle_result').map(event => event.args[3]), [66, 72]);
+  assert.deepEqual(invalid.calls.filter(call => call.method === 'starter').map(call => call.delay), [66]);
+  assert.match(JSON.stringify(invalid), /delay 小于 78/);
+});
+
 test('native overrun thresholds, retries, and explicit recovery policy', { skip: unavailable('static') }, () => {
   const cases = [
     { frames: 3000, next: 'reidentify' }, { frames: 900_000, next: 'reidentify' }, { frames: 900_001, next: 'capture' },

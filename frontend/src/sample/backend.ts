@@ -3,7 +3,7 @@
  * 只用于开发与验收；所有数据带「样例数据」标记，不代表真实计算结果。
  */
 import type {
-  Backend, BackendEvent, Candidate, Commands, Devices, HuntConfig, LogEntry, LogSource, Level, OcrRegion,
+  Backend, BackendEvent, Candidate, Commands, Devices, HuntConfig, HuntDelay, LogEntry, LogSource, Level, OcrRegion,
   Phase, PreflightItem, Progress, RoundSummary, ScriptRunState, SeedConfig, StaticRow, StopReport, TidConfig,
   TidRow, TimelineItem, StartPoint, TaskKind, NamingResult, Rect, SeedPreview, TemplateDraft,
 } from '../contract/types';
@@ -13,7 +13,7 @@ import { CompactResults, Xorshift128, makeRow, matchFilter, matchGroups, munchla
 import { SampleMatcher, type Template } from './match';
 import { fmtInt, tid6 } from '../lib/format';
 import { migrateTarget, targetDetail, targetSummary } from '../lib/target';
-import { huntDelay, huntShinyThreshold, STARTER_DELAY_LIMIT } from '../lib/hunt';
+import { DEFAULT_STARTER_DELAY, huntDelay, huntShinyThreshold, STARTER_DELAY_LIMIT } from '../lib/hunt';
 
 type Listener = (e: BackendEvent) => void;
 export type SceneId = 'setup' | 'waiting' | 'guard' | 'starter' | 'tid' | 'tidDone' | 'fresh';
@@ -435,19 +435,32 @@ export class SampleBackend implements Backend {
         return r(undefined);
 
       case 'hunt.getConfig':
-        return r(structuredClone(this.hunt));
-      case 'hunt.saveConfig':
-        this.hunt = this.normHunt(p.config);
+        return r(this.normHunt(this.hunt));
+      case 'hunt.saveConfig': {
+        const request = payload as Commands['hunt.saveConfig']['req'];
+        if ('delayUpdate' in request) {
+          const { delay, species, starter } = request.delayUpdate;
+          const next = this.estimateHuntDelay(delay, species);
+          if (starter && (!isStarter(species) || next.nextEstimate >= STARTER_DELAY_LIMIT)) {
+            throw new Error(`御三家实际 Delay 须小于 ${STARTER_DELAY_LIMIT} 帧。`);
+          }
+          this.hunt = starter
+            ? { ...this.hunt, starterDelaysBySpecies: { ...this.hunt.starterDelaysBySpecies, [species]: next } }
+            : { ...this.hunt, delay: next, delaySpecies: species };
+        } else {
+          this.hunt = this.mergeHuntConfig(request.config, request.starterDelayUpdates);
+        }
         this.log('hunt', '已保存定点任务配置');
         this.pushOverlay();
-        return r(undefined);
+        return r(structuredClone(this.hunt));
+      }
       case 'hunt.preflight': {
-        const items = this.huntPreflight(this.normHunt(p.config));
+        const items = this.huntPreflight(this.mergeHuntConfig(p.config));
         this.emit({ type: 'preflight', task: 'hunt', items });
         return r(items);
       }
       case 'hunt.start': {
-        this.hunt = this.normHunt(p.config);
+        this.hunt = this.mergeHuntConfig(p.config);
         const items = this.huntPreflight(this.hunt);
         if (items.some((i) => i.required && i.status === 'missing')) throw new Error('启动条件未满足');
         const runId = rid();
@@ -597,7 +610,37 @@ export class SampleBackend implements Backend {
     const x = structuredClone(c) as HuntConfig;
     x.target = migrateTarget(x);
     delete (x as any).targets;
+    if (x.starterDelay && isStarter(x.target.species)) {
+      x.starterDelaysBySpecies = { [x.target.species]: x.starterDelay, ...x.starterDelaysBySpecies };
+    }
+    delete x.starterDelay;
+    x.starterShinyThresholdSec = huntShinyThreshold(x, true);
+    x.shinyThresholdSec = huntShinyThreshold(c, false);
     return x;
+  }
+  private mergeHuntConfig(input: HuntConfig, updates?: HuntConfig['starterDelaysBySpecies']): HuntConfig {
+    const config = this.normHunt(input);
+    const species = config.target.species;
+    const starter = config.starterAuto && isStarter(species);
+    const starterDelaysBySpecies = { ...this.normHunt(this.hunt).starterDelaysBySpecies, ...updates };
+    const normalDelay = config.delay;
+    const hasNormalOverride = normalDelay.strategy !== 'fixed' || normalDelay.base !== 100 || normalDelay.window !== 5;
+    if (starter) {
+      const incoming = updates === undefined ? config.starterDelaysBySpecies?.[species] : undefined;
+      if (incoming) starterDelaysBySpecies[species] = incoming;
+      if (!starterDelaysBySpecies[species]) {
+        if (config.delaySpecies === species && hasNormalOverride) starterDelaysBySpecies[species] = normalDelay;
+        else if (!this.delaySamples(species).length) starterDelaysBySpecies[species] = { ...DEFAULT_STARTER_DELAY };
+      }
+    }
+    return { ...config, starterDelaysBySpecies };
+  }
+  private delaySamples(species: number) {
+    return this.rounds.flatMap((round) => round.frozen.species === species && round.actualDelay !== undefined ? [round.actualDelay] : []);
+  }
+  private estimateHuntDelay(delay: HuntDelay, species: number): HuntDelay {
+    const samples = this.delaySamples(species).slice(-delay.window);
+    return { ...delay, nextEstimate: delay.strategy === 'fixed' || !samples.length ? delay.base : delay.nextEstimate };
   }
   huntPreflight(c: HuntConfig): PreflightItem[] {
     const items: PreflightItem[] = [];
@@ -644,7 +687,7 @@ export class SampleBackend implements Backend {
         items.push({ id: 'escape', group: 'script', label: '逃跑脚本', status: s.escape ? 'ok' : 'missing', required: true,
           detail: s.escape ?? '未选择', why: '已开启逃跑续搜', fix: { kind: 'pickScript', slot: 'escape' } });
     }
-    const delay = huntDelay(c, starter);
+    const delay = this.estimateHuntDelay(huntDelay(c, starter), c.target.species);
     const invalidDelay = starter && delay.nextEstimate >= STARTER_DELAY_LIMIT;
     items.push({ id: 'delay', group: 'target', label: 'Delay 策略', status: invalidDelay ? 'missing' : 'ok', required: true, delay,
       detail: invalidDelay ? '御三家固定 200 帧窗口要求 Delay 小于 78 帧。' : '预计 Delay ' + delay.nextEstimate });
@@ -681,7 +724,7 @@ export class SampleBackend implements Backend {
   private newRound(round: number, kind: TaskKind, species: number, delay: number, waitFrames: number, startedAt = Date.now()): RoundSummary {
     return {
       runId: this.run!.runId, round, startedAt, kind, outcome: 'running',
-      frozen: { delay, strategy: huntDelay(this.hunt, kind === 'starter').strategy, species, scriptWaitFrames: waitFrames,
+      frozen: { delay, strategy: huntDelay(this.hunt, kind === 'starter', undefined, species).strategy, species, scriptWaitFrames: waitFrames,
         ...(kind === 'tid' ? {} : { target: structuredClone(this.hunt.target), shinyThresholdSec: huntShinyThreshold(this.hunt, kind === 'starter') }) },
       candidateCount: 0, warnings: [], researchCount: 0,
     };
@@ -769,10 +812,11 @@ export class SampleBackend implements Backend {
   private huntRound(round: number, species: number, kind: TaskKind) {
     if (!this.run) return;
     this.run.round = round;
-    const delay = huntDelay(this.hunt, kind === 'starter').nextEstimate;
+    const profile = this.estimateHuntDelay(huntDelay(this.hunt, kind === 'starter', undefined, species), species);
+    const delay = profile.nextEstimate;
     const waitFrames = Number(SCRIPT_FILES.find((s) => s.path === this.hunt.scripts.shiny)?.params._闪帧 ?? 0);
     this.beginRound(this.newRound(round, kind, species, delay, waitFrames));
-    this.tl('phase', `第 ${round} 轮开始，冻结 delay ${delay}（${huntDelay(this.hunt, kind === 'starter').strategy === 'fixed' ? '固定' : '中位数'}）`, { delay });
+    this.tl('phase', `第 ${round} 轮开始，冻结 delay ${delay}（${profile.strategy === 'fixed' ? '固定' : '中位数'}）`, { delay });
     this.log('hunt', `第 ${round} 轮开始：本轮 delay 冻结为 ${delay}`);
     const steps: Array<[Phase, number, () => void]> = [];
     const go = (i: number) => {
@@ -1079,7 +1123,7 @@ export class SampleBackend implements Backend {
     // 定点 / 御三家
     const starter = scene === 'starter';
     if (starter) {
-      this.hunt = { ...this.hunt, target: { species: 387, groups: [{ shiny: 'either' }] }, starterAuto: true, starterDelay: { strategy: 'median', base: 66, nextEstimate: 67, window: 10 } };
+      this.hunt = { ...this.hunt, target: { species: 387, groups: [{ shiny: 'either' }] }, starterAuto: true, starterDelaysBySpecies: { 387: { strategy: 'median', base: 66, nextEstimate: 67, window: 10 } } };
     } else {
       this.hunt = { ...this.hunt, target: { species: 493, groups: [{ shiny: 'star', natures: ['胆小'] }, { shiny: 'square', natures: ['内敛'] }] }, starterAuto: false, shinyThresholdSec: 5, delay: { strategy: 'median', base: 78, nextEstimate: 80, window: 10 }, scripts: { ...this.hunt.scripts, shiny: '阿尔宙斯.txt' } };
     }

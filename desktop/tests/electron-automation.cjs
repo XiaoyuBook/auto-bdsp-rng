@@ -69,6 +69,22 @@ async function testAutomation({ main, ready, rpc, js, subscribe, waitFor }) {
   await click('[data-testid="start"]', '定点启动按钮');
   const { runId } = await event('run.started', `e.kind === 'hunt'`, '定点启动');
   await waitCapture(runId, 'seed', 40);
+  const button = text => `[...document.querySelectorAll('button')].find(node => node.textContent.trim() === ${JSON.stringify(text)})`;
+  await waitFor(() => evaluate(`Boolean(${button('调整 delay 策略（下轮生效）')})`), '运行页 Delay 按钮');
+  await evaluate(`${button('调整 delay 策略（下轮生效）')}.click()`);
+  await show('#hunt-base-delay', '运行页 Delay 输入框');
+  await evaluate(`(() => {
+    const field = document.querySelector('#hunt-base-delay');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, '72');
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await evaluate(`document.querySelector('#hunt-base-delay').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`);
+  await evaluate(`${button('保存')}.click()`);
+  await waitFor(async () => (await call('hunt.getConfig')).delay.base === 72, '从真实运行页保存 Delay');
+  const [activeRound] = await call('records.rounds', { runId });
+  assert.equal(activeRound.frozen.delay, 100);
+  assert.match(await evaluate(`document.querySelector('[data-testid="frozen"]').textContent`), /本轮使用100\s*帧/);
+  console.log('PASS 运行页热改保存 72 且第一轮仍冻结 100');
   await assert.rejects(call('tid.start', { config: tid }), /已有任务|正在运行|运行中/);
   await assert.rejects(call('capture.start', { configId: hunt.seedConfigId, mode: 'seed' }), /已有任务|正在运行|运行中/);
 

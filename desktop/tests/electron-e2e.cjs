@@ -75,6 +75,18 @@ app.whenReady().then(async () => {
   assert.equal(hello.runtimeError, undefined);
   assert.deepEqual(await js(main, `window.testEvents.find(e => e.type === 'devices').devices.video`), { status: 'disconnected' });
 
+  if (process.argv.includes('--test-starter-delay')) {
+    const { testStarterDelay } = require('./electron-starter-delay.cjs');
+    await testStarterDelay({ evaluate: code => js(main, code), waitFor, call: (command, payload = {}) => rpc(main, command, payload),
+      async reload() {
+        const loaded = new Promise(resolve => main.webContents.once('did-finish-load', resolve));
+        main.reload();
+        await loaded;
+        await waitInterface(main);
+      } });
+    return;
+  }
+
   if (process.argv.includes('--test-automation')) {
     const { testAutomation } = require('./electron-automation.cjs');
     await testAutomation({ main, ready: waitInterface, rpc, js, subscribe, waitFor, BrowserWindow });

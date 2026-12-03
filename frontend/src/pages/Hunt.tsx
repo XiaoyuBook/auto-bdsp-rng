@@ -1,7 +1,7 @@
 import { errorText } from '../lib/frames';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { DelayStrategy, HuntConfig, HuntDelay, HuntScriptSlot, HuntSyncMode, PreflightItem, StartPoint, TargetFilter } from '../contract/types';
-import { huntDelay, huntShinyThreshold, shinyThresholdText, STARTER_DELAY_LIMIT } from '../lib/hunt';
+import type { DelayStrategy, HuntConfig, HuntDelay, HuntDelayUpdate, HuntScriptSlot, HuntSyncMode, PreflightItem, StartPoint, TargetFilter } from '../contract/types';
+import { huntDelay, huntShinyThreshold, shinyThresholdText, starterDelayChanges, STARTER_DELAY_LIMIT } from '../lib/hunt';
 import { api, beginSeedEdit, clearFix, dismissTask, missingRequired, requestFix, setState, shallow, stopTask, toast, useStore, getState } from '../store';
 import { I, Spinner } from '../ui/icons';
 import { Modal, NumInput, Seg, Sprite } from '../ui/common';
@@ -21,7 +21,7 @@ export function HuntPage() {
   const task = useStore((s) => s.task);
   const showRun = task && task.kind !== 'tid';
   const [cfg, setCfg] = useState<HuntConfig | null>(null);
-  const [savedJson, setSavedJson] = useState('');
+  const [savedConfig, setSavedConfig] = useState<HuntConfig | null>(null);
   const connected = useStore((s) => s.connected);
   const [loadError, setLoadError] = useState('');
   const [attempt, setAttempt] = useState(0);
@@ -32,18 +32,45 @@ export function HuntPage() {
       if (!active) return;
       setCfg(config);
       setLoadError('');
-      setSavedJson(JSON.stringify(config));
+      setSavedConfig(config);
     }).catch((error: unknown) => { if (active) setLoadError(errorText(error)); });
     return () => { active = false; };
   }, [connected, attempt]);
   if (!cfg && loadError) return <div className="page"><div className="callout warn" role="alert">{loadError}<button className="btn sm" onClick={() => { setLoadError(''); setAttempt((value) => value + 1); }}>重试</button></div></div>;
-  if (!cfg) return <div className="page"><Spinner /></div>;
-  if (showRun) return <HuntRun cfg={cfg} />;
-  return <HuntConfigView cfg={cfg} setCfg={setCfg} dirty={JSON.stringify(cfg) !== savedJson} onSaved={() => setSavedJson(JSON.stringify(cfg))} />;
+  if (!cfg || !savedConfig) return <div className="page"><Spinner /></div>;
+
+  const applySaved = (submitted: HuntConfig, saved: HuntConfig) => {
+    setSavedConfig(saved);
+    setCfg((draft) => {
+      if (!draft || draft === submitted) return saved;
+      // 保存期间继续编辑的字段仍是草稿。其余字段采用后端校准后的值。
+      const changes = Object.fromEntries(Object.entries(draft).filter(([key, value]) =>
+        key !== 'starterDelaysBySpecies' && value !== submitted[key as keyof HuntConfig]));
+      const delayChanges = starterDelayChanges(draft.starterDelaysBySpecies, submitted.starterDelaysBySpecies);
+      return {
+        ...saved,
+        ...changes,
+        ...(Object.keys(delayChanges).length ? { starterDelaysBySpecies: { ...saved.starterDelaysBySpecies, ...delayChanges } } : {}),
+      };
+    });
+  };
+  const saveConfig = async (config: HuntConfig) => {
+    const starterDelayUpdates = starterDelayChanges(config.starterDelaysBySpecies, savedConfig.starterDelaysBySpecies);
+    const saved = await api().request('hunt.saveConfig', { config, starterDelayUpdates });
+    applySaved(config, saved);
+    return saved;
+  };
+  const saveDelay = async (delayUpdate: HuntDelayUpdate) => {
+    const saved = await api().request('hunt.saveConfig', { delayUpdate });
+    applySaved(savedConfig, saved);
+    return saved;
+  };
+  if (showRun) return <HuntRun key={task.runId} cfg={savedConfig} saveDelay={saveDelay} />;
+  return <HuntConfigView cfg={cfg} setCfg={setCfg} dirty={JSON.stringify(cfg) !== JSON.stringify(savedConfig)} saveConfig={saveConfig} />;
 }
 
 // ════════════════════════════ 配置 ════════════════════════════
-function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setCfg: (c: HuntConfig) => void; dirty: boolean; onSaved: () => void }) {
+function HuntConfigView({ cfg, setCfg, dirty, saveConfig }: { cfg: HuntConfig; setCfg: (c: HuntConfig) => void; dirty: boolean; saveConfig: (c: HuntConfig) => Promise<HuntConfig> }) {
   const [preflight, setPreflight] = useState<PreflightItem[]>([]);
   const fix = useStore((s) => s.fixRequest);
   const otherTask = useStore((s) => s.task?.status !== 'stopped' && !!s.task);
@@ -52,6 +79,7 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
   const [preflightAttempt, setPreflightAttempt] = useState(0);
   const devices = useStore((s) => s.devices, shallow);
   const [starting, setStarting] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [focusSlot, setFocusSlot] = useState<{ slot: string; seq: number } | null>(null);
   const seedCfgs = useSeedConfigs();
   const [delayOpen, setDelayOpen] = useState(false);
@@ -99,9 +127,8 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
   const start = async () => {
     setStarting(true);
     try {
-      await api().request('hunt.saveConfig', { config: cfg });
-      onSaved();
-      await api().request('hunt.start', { config: cfg });
+      const saved = await saveConfig(cfg);
+      await api().request('hunt.start', { config: saved });
     } catch (error) {
       toast(errorText(error), 'error');
       setPreflightAttempt((value) => value + 1);
@@ -110,11 +137,15 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
     }
   };
   const save = async () => {
+    setSaving(true);
     try {
-      await api().request('hunt.saveConfig', { config: cfg });
-      onSaved();
+      await saveConfig(cfg);
       toast('已保存任务配置', 'good');
-    } catch (error) { toast(errorText(error), 'error'); }
+    } catch (error) {
+      toast(errorText(error), 'error');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const stepState = (ids: string[]) => {
@@ -133,7 +164,7 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
         <span className="sub">选择目标，确认起点和脚本，然后启动</span>
         <span className="sp" />
         {dirty && <span className="tag link">有未保存的修改</span>}
-        <button className="btn sm" onClick={save} disabled={!dirty}><I.save s={13} />保存配置</button>
+        <button className="btn sm" onClick={save} disabled={!dirty || saving || starting}><I.save s={13} />保存配置</button>
       </div>
       <div className="task-grid">
         <div className="steps">
@@ -281,7 +312,7 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
                 <div className="field">
                   <label>delay 策略</label>
                   <button className="sel" style={{ textAlign: 'left' }} onClick={() => setDelayOpen(true)} data-testid="delay-btn">{STRATEGY[delay.strategy]} · 下轮 <b className="num">{delay.nextEstimate}</b></button>
-                  <span className="hint">每轮开始时冻结，按精灵独立保存</span>
+                  <span className="hint">{starter ? '每轮开始时冻结，按御三家物种独立保存' : '每轮开始时冻结'}</span>
                 </div>
                 <div className="field">
                   <label htmlFor="hunt-shiny-threshold">{starter ? '御三家判闪阈值' : '普通定点判闪阈值'}</label>
@@ -334,7 +365,7 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
               <Seg value={cfg.loop.kind} onChange={(k) => set({ loop: k === 'count' ? { kind: 'count', count: (cfg.loop as any).count ?? 10 } : { kind: k } as any })} options={[{ v: 'once', l: '单次' }, { v: 'count', l: '指定次数' }, { v: 'infinite', l: '无限循环' }]} />
               {cfg.loop.kind === 'count' && <NumInput value={cfg.loop.count} min={1} max={9999} suffix="轮" onChange={(v) => set({ loop: { kind: 'count', count: v } })} />}
             </div>
-            <button className="btn primary lg" disabled={miss.length > 0 || starting || checkedConfig !== cfg || !!preflightError || otherTask} onClick={start} data-testid="start" title={miss.length ? `还差：${miss.map((m) => m.label).join('、')}` : undefined}>
+            <button className="btn primary lg" disabled={miss.length > 0 || starting || saving || checkedConfig !== cfg || !!preflightError || otherTask} onClick={start} data-testid="start" title={miss.length ? `还差：${miss.map((m) => m.label).join('、')}` : undefined}>
               {starting ? <Spinner /> : <I.play s={15} />}
               开始{starter ? '御三家全自动' : ''}
             </button>
@@ -342,7 +373,9 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
           </div>
         </aside>
       </div>
-      {delayOpen && <DelayModal delay={delay} species={cfg.target.species} starter={starter} onClose={() => setDelayOpen(false)} onChange={(d) => set(starter ? { starterDelay: d } : { delay: d })} />}
+      {delayOpen && <DelayModal delay={delay} species={cfg.target.species} starter={starter} onClose={() => setDelayOpen(false)} onChange={(d) => set(starter
+        ? { starterDelaysBySpecies: { ...cfg.starterDelaysBySpecies, [cfg.target.species]: d } }
+        : { delay: d, delaySpecies: cfg.target.species })} />}
       {corrOpen && <CorrectionModal cfg={cfg} onClose={() => setCorrOpen(false)} onChange={(c) => set({ correction: c.correction, transitionReserve: c.transitionReserve })} />}
     </div>
   );
@@ -557,8 +590,26 @@ function TargetRunCard({ target, matched }: { target: HuntConfig['target']; matc
   );
 }
 
-function DelayModal({ delay, species, starter, onChange, onClose }: { delay: HuntDelay; species: number; starter: boolean; onChange: (d: HuntDelay) => void; onClose: () => void }) {
-  const [d, setD] = useState(delay);
+function DelayModal({ delay, species, starter, onChange, onClose, saveImmediately = false }: {
+  delay: HuntDelay; species: number; starter: boolean; onChange: (d: HuntDelay) => void | Promise<void>;
+  onClose: () => void; saveImmediately?: boolean;
+}) {
+  const [draft, setDraft] = useState<HuntDelay | null>(null);
+  const [saving, setSaving] = useState(false);
+  const d = draft ?? delay;
+  const close = () => { if (!saving) onClose(); };
+  const confirm = async () => {
+    if (!draft) return onClose();
+    setSaving(true);
+    try {
+      await onChange(draft.strategy === 'fixed' ? { ...draft, nextEstimate: draft.base } : draft);
+      onClose();
+    } catch (error) {
+      toast(errorText(error), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
   const [samples, setSamples] = useState<Array<{ runId: string; round: number; actualDelay: number }>>([]);
   const [sampleStatus, setSampleStatus] = useState('正在加载反查记录…');
   useEffect(() => {
@@ -574,14 +625,18 @@ function DelayModal({ delay, species, starter, onChange, onClose }: { delay: Hun
     return () => { active = false; };
   }, [species]);
   return (
-    <Modal title={`delay 策略 · ${spName(species)}`} onClose={onClose} width={560} footer={<><span className="dim" style={{ marginRight: 'auto', fontSize: 12 }}>修改只影响下一轮</span><button className="btn ghost" onClick={onClose}>取消</button><button className="btn primary" onClick={() => { onChange(d.strategy === 'fixed' ? { ...d, nextEstimate: d.base } : d); onClose(); }}>确定</button></>}>
+    <Modal title={`delay 策略 · ${spName(species)}`} onClose={close} width={560} footer={<>
+      <span className="dim" style={{ marginRight: 'auto', fontSize: 12 }}>修改只影响下一轮</span>
+      <button className="btn ghost" onClick={close} disabled={saving}>取消</button>
+      <button className="btn primary" onClick={confirm} disabled={saving}>{saving ? '保存中…' : saveImmediately ? '保存' : '确定'}</button>
+    </>}>
       <div className="col" style={{ gap: 14 }}>
         <div className="field"><label>策略</label>
-          <div className="row wrap" style={{ gap: 4 }}>{(Object.keys(STRATEGY) as DelayStrategy[]).map((k) => <button key={k} className={'btn sm ' + (d.strategy === k ? 'on' : '')} onClick={() => setD({ ...d, strategy: k })}>{STRATEGY[k]}</button>)}</div>
+          <div className="row wrap" style={{ gap: 4 }}>{(Object.keys(STRATEGY) as DelayStrategy[]).map((k) => <button key={k} className={'btn sm ' + (d.strategy === k ? 'on' : '')} disabled={saving} onClick={() => setDraft({ ...d, strategy: k })}>{STRATEGY[k]}</button>)}</div>
         </div>
         <div className="fields">
-          <div className="field" style={{ width: 140 }}><label htmlFor="hunt-base-delay">基准 delay</label><NumInput id="hunt-base-delay" value={d.base} min={0} max={starter ? STARTER_DELAY_LIMIT - 1 : 500} onChange={(v) => setD({ ...d, base: v })} /><span className="hint">没有有效样本时使用</span></div>
-          <div className="field" style={{ width: 140 }}><label>统计窗口</label><NumInput value={d.window} min={1} max={100} suffix="轮" onChange={(v) => setD({ ...d, window: v })} /></div>
+          <div className="field" style={{ width: 140 }}><label htmlFor="hunt-base-delay">基准 delay</label><NumInput id="hunt-base-delay" disabled={saving} value={d.base} min={0} max={starter ? STARTER_DELAY_LIMIT - 1 : 500} onChange={(v) => setDraft({ ...d, base: v })} /><span className="hint">没有有效样本时使用</span></div>
+          <div className="field" style={{ width: 140 }}><label>统计窗口</label><NumInput disabled={saving} value={d.window} min={1} max={100} suffix="轮" onChange={(v) => setDraft({ ...d, window: v })} /></div>
           <div className="field"><label>下轮预计</label><div style={{ fontSize: 22, fontWeight: 500 }} className="num sig">{d.strategy === 'fixed' ? d.base : d.nextEstimate}</div></div>
         </div>
         <div className="field">
@@ -618,7 +673,7 @@ function CorrectionModal({ cfg, onChange, onClose }: { cfg: HuntConfig; onChange
 }
 
 // ════════════════════════════ 运行 ════════════════════════════
-function HuntRun({ cfg }: { cfg: HuntConfig }) {
+function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (update: HuntDelayUpdate) => Promise<HuntConfig> }) {
   const task = useStore((s) => s.task)!;
   const est = useStore((s) => s.delayEstimate);
   const [delayOpen, setDelayOpen] = useState(false);
@@ -628,6 +683,12 @@ function HuntRun({ cfg }: { cfg: HuntConfig }) {
   const phases = starter ? STARTER_PHASES : threshold > 0 ? HUNT_PHASES : HUNT_PHASES.filter((item) => !item.k.includes('ocr'));
   const target = s?.frozen.target ?? cfg.target;
   const species = s?.frozen.species ?? target.species;
+  const profile = huntDelay(cfg, starter, undefined, species);
+  const [estimateBeforeSave, setEstimateBeforeSave] = useState<typeof est>(null);
+  const liveEstimate = est?.species === species && est !== estimateBeforeSave ? est : null;
+  const nextEstimate = profile.strategy === 'fixed' ? profile.base : liveEstimate?.nextEstimate ?? profile.nextEstimate;
+  const nextReason = profile.strategy === 'fixed' ? '固定 delay，下轮生效' : liveEstimate ? `${liveEstimate.reason}，下轮生效` : undefined;
+  const delay = { ...profile, nextEstimate };
   const p = task.progress;
   const loopText = task.loop.kind === 'infinite' ? '无限循环' : task.loop.kind === 'count' ? `共 ${task.loop.count} 轮` : '单次';
   const stopped = task.status === 'stopped';
@@ -724,22 +785,22 @@ function HuntRun({ cfg }: { cfg: HuntConfig }) {
         <div className="col" style={{ gap: 12 }}>
           {task.locked && <CandidateCard c={task.locked} title="本轮锁定的目标" note={task.researched ? '重新搜索后' : undefined} />}
           <TargetRunCard target={target} matched={task.locked?.matchedGroups} />
-          <FrozenCard task={task} nextEstimate={est?.nextEstimate} nextReason={est ? est.reason + '，下轮生效' : undefined} onOpenDelay={() => setDelayOpen(true)} />
+          <FrozenCard task={task} nextEstimate={nextEstimate} nextReason={nextReason} onOpenDelay={() => setDelayOpen(true)} />
           <div className="card">
             <div className="card-h"><h3>本轮 Seed</h3></div>
             <div className="card-b"><dl className="kv" style={{ margin: 0 }}>
               <dt>Seed</dt><dd><SeedLine s0={s?.seed0} s1={s?.seed1} /></dd>
               <dt>候选</dt><dd className="num">{s?.candidateCount ?? '—'} 个符合条件</dd>
               <dt>判闪阈值</dt><dd className="num">{shinyThresholdText(threshold)}</dd>
-              {starter && <><dt>可调整</dt><dd className="dim" style={{ fontSize: 12 }}>眼睛 ROI 与匹配阈值、delay 策略、判闪阈值（停止后修改）</dd></>}
+              {starter && <><dt>可调整</dt><dd className="dim" style={{ fontSize: 12 }}>运行中可保存 delay 策略。眼睛 ROI、匹配阈值与判闪阈值可在停止后修改。</dd></>}
             </dl></div>
           </div>
         </div>
       </div>
-      {delayOpen && <DelayModal delay={huntDelay(cfg, starter)} species={species} starter={starter} onClose={() => setDelayOpen(false)} onChange={(d) => {
-        api().request('hunt.saveConfig', { config: { ...cfg, ...(starter ? { starterDelay: d } : { delay: d }) } })
-          .then(() => toast('已保存 delay 设置', 'good'))
-          .catch((error: unknown) => toast(errorText(error), 'error'));
+      {delayOpen && <DelayModal delay={delay} species={species} starter={starter} saveImmediately onClose={() => setDelayOpen(false)} onChange={async (d) => {
+        await saveDelay({ species, starter, delay: d });
+        setEstimateBeforeSave(est);
+        toast('已保存 delay 设置', 'good');
       }} />}
     </div>
   );

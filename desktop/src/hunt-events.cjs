@@ -14,7 +14,7 @@ const labels = {
 };
 
 function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, now = Date.now, hasVideo = () => true }) {
-  let summary, last, phase = 'idle', baseAdv = 0, npc = 0, nextDelay = frozen.delay;
+  let summary, last, phase = 'idle', baseAdv = 0, npc = 0, nextDelay = frozen.delay, nextStrategy = frozen.strategy;
   let rows = new Map(), lockedId, lockedSource, guard, interval, terminalKind, timelineId = 0;
   const species = config.target.species;
   const threshold = frozen.shinyThresholdSec ?? config.shinyThresholdSec;
@@ -44,7 +44,8 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
     phase = 'idle';
     baseAdv = 0;
     npc = 0;
-    summary = { runId, round: number, startedAt: now(), kind, outcome: 'running', frozen: { ...frozen, delay: nextDelay }, candidateCount: 0, warnings: [], researchCount: 0 };
+    summary = { runId, round: number, startedAt: now(), kind, outcome: 'running',
+      frozen: { ...frozen, delay: nextDelay, strategy: nextStrategy }, candidateCount: 0, warnings: [], researchCount: 0 };
     publishRound('round.started');
   }
   function storeRows(items, flags, tags) {
@@ -190,7 +191,8 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
       suggestions: round() ? [{ label: '查看本轮记录', action: { kind: 'openRecord' } }] : [],
       ...(captured ? { framePreserved: hasVideo() } : {}) };
   }
-  return { onEvent, report, log, get round() { return round(); }, get phase() { return phase; } };
+  return { onEvent, report, log, setNextStrategy(strategy) { nextStrategy = strategy; },
+    get round() { return round(); }, get phase() { return phase; } };
 }
 
 module.exports = { createHuntEvents };
