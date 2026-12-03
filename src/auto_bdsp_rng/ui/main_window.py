@@ -247,6 +247,7 @@ ROAMER_BATTLE_MATCH_THRESHOLD = 95
 AUTO_CAPTURE_WARMUP_DISCARD_SECONDS = 1.0
 REIDENTIFY_HINT_BEFORE_FRAMES = 10_000
 REIDENTIFY_HINT_AFTER_FRAMES = 20_000
+AUTO_REGULAR_REIDENTIFY_MAX_ADVANCE = 1_000_000
 NOISY_REIDENTIFY_MAX_SEARCH_FRAMES = 100_000
 EXIT_REIDENTIFY_SEARCH_FRAMES = 1_000_000
 PREVIEW_REFRESH_FPS = 30
@@ -9480,6 +9481,9 @@ class MainWindow(QMainWindow):
                 cancellation=search_cancellation,
             )
 
+        # Project_Xs takes an exclusive upper bound for regular searches.
+        regular_full_range = (0, AUTO_REGULAR_REIDENTIFY_MAX_ADVANCE + 1)
+
         def reidentify_search_args(
             source_config: ProjectXsTrackingConfig,
             hint: int | None,
@@ -9489,10 +9493,11 @@ class MainWindow(QMainWindow):
                 search_upper = max(search_min + 1, int(hint) + REIDENTIFY_HINT_AFTER_FRAMES)
                 if source_config.reidentify_1_pk_npc:
                     return search_min, max(1, search_upper - search_min)
-                return search_min, search_upper
+                if search_min < regular_full_range[1]:
+                    return search_min, min(search_upper, regular_full_range[1])
             if source_config.reidentify_1_pk_npc:
                 return 0, NOISY_REIDENTIFY_MAX_SEARCH_FRAMES
-            return 0, max(100_000, config.max_advances, search_criteria.max_advances)
+            return regular_full_range
 
         def log_reidentify_debug(
             label: str,
@@ -9507,7 +9512,7 @@ class MainWindow(QMainWindow):
             if source_config.reidentify_1_pk_npc:
                 search_text = f"{search_min}..{search_min + search_max}（窗口 {search_max}）"
             else:
-                search_text = f"{search_min}..{search_max}"
+                search_text = f"{search_min}..{search_max - 1}"
             backend = getattr(result, "backend", "unknown")
             self.auto_rng_tab.captureLog.emit(
                 f"{label} 搜索范围 {search_text}，后端 {backend}，计算耗时 {elapsed_seconds:.3f}s"
@@ -9618,13 +9623,8 @@ class MainWindow(QMainWindow):
                         candidate = (fallback_min, NOISY_REIDENTIFY_MAX_SEARCH_FRAMES)
                         if candidate not in search_attempts:
                             search_attempts.append(candidate)
-                else:
-                    candidate = (
-                        0,
-                        max(100_000, config.max_advances, search_criteria.max_advances),
-                    )
-                    if candidate not in search_attempts:
-                        search_attempts.append(candidate)
+                elif regular_full_range not in search_attempts:
+                    search_attempts.append(regular_full_range)
 
             result = None
             last_error: Exception | None = None
@@ -9643,7 +9643,7 @@ class MainWindow(QMainWindow):
                         attempt_end = (
                             attempt_min + attempt_max
                             if source_config.reidentify_1_pk_npc
-                            else attempt_max
+                            else attempt_max - 1
                         )
                         self.auto_rng_tab.captureLog.emit(
                             f"校正扩大搜索范围后成功：{attempt_min}..{attempt_end}"
@@ -9658,7 +9658,7 @@ class MainWindow(QMainWindow):
                         attempt_end = (
                             attempt_min + attempt_max
                             if source_config.reidentify_1_pk_npc
-                            else attempt_max
+                            else attempt_max - 1
                         )
                         self.auto_rng_tab.captureLog.emit(
                             f"校正范围 {attempt_min}..{attempt_end} 未命中，"
@@ -9671,8 +9671,8 @@ class MainWindow(QMainWindow):
             log_reidentify_debug(
                 "校正",
                 source_config,
-                search_min,
-                search_max,
+                attempt_min,
+                attempt_max,
                 time.perf_counter() - reidentify_started_at,
                 result,
             )
