@@ -73,13 +73,13 @@ async function template() {
   return `data:image/png;base64,${png.toString('base64')}`;
 }
 
-async function captureFixture(t) {
+async function captureFixture(t, options = {}) {
   const clients = [];
   const events = [];
   const activeConfigs = [];
   const config = {
     saved: { roi, threshold: 0.85, templateUrl: await template(), npc: 1, advanced: { timeDelay: 2 } },
-    get(id) { return id === 'config_cave' ? this.saved : undefined; },
+    get(id, { useDraft } = {}) { return id === 'config_cave' ? (useDraft ? this.draft : this.saved) : undefined; },
     setActive(id) { activeConfigs.push(id); },
   };
   const state = { video: { status: 'connected', sourceId: 'camera-a', width: 10, height: 6, sharedMemory: { name: 'mock' } } };
@@ -93,6 +93,7 @@ async function captureFixture(t) {
     config,
     getVideo: () => state.video,
     emit: event => events.push(event),
+    ...options,
   });
   t.after(() => service.close());
   return { service, clients, events, config, activeConfigs, state };
@@ -167,9 +168,15 @@ test('Seed and TID use the persisted eye, same native mapping, exact capture cou
     assert.equal(result.ok, true);
     assert.deepEqual(result.seeds, words);
     assert.deepEqual([result.seed0, result.seed1, result.adv], [...pair, 0]);
-    assert.deepEqual(client.calls.map(call => call.method), ['blink.start', 'blink.stop']);
-    assert.equal(client.closed, true);
+    assert.equal(result.mode, mode);
+    assert.ok(Math.abs(Date.now() - result.measuredAt) < 5_000);
+    assert.deepEqual(client.calls.map(call => call.method), ['blink.start']);
+    assert.equal(client.closed, false);
+    assert.equal(service.isBusy(), false);
   }
+  assert.equal(clients[0].closed, true);
+  await service.close();
+  assert.equal(clients[1].closed, true);
   assert.deepEqual(activeConfigs, ['config_cave', null, 'config_cave', null]);
 });
 
@@ -236,6 +243,85 @@ test('capture validates input, stops on a video switch and allows retry against 
   assert.equal(clients[1].closed, true);
   await assert.rejects(start(), /关闭/);
 });
+
+test('live state comes from native tracking and stop/reopen preserves the latest real state and accepted Seed', async t => {
+  const { service, clients, events, state, config } = await captureFixture(t);
+  const start = useDraft => service.request('capture.start', { mode: 'tid', configId: 'config_cave', useDraft });
+  await start(false);
+  const native = clients[0];
+  native.emit('event', { event: 'solving' });
+  native.emit('event', { event: 'result', result: { rawWords: words } });
+  const firstResult = events.at(-1);
+  const accepted = { mode: 'tid', seed0: pair[0], seed1: pair[1], adv: 0, measuredAt: firstResult.measuredAt };
+  assert.deepEqual(await service.request('capture.state'), { accepted, live: true, attempt: {
+    mode: 'tid', status: 'success', done: 64, total: 64, message: firstResult.message,
+  } });
+  const tracked = ['0001000200030004', '0005000600070008'];
+  const advance = advances => native.emit('event', { event: 'tracking', tracking: { advances, pair: tracked } });
+  advance(2);
+  assert.equal(events.at(-1).type, 'capture.live');
+  assert.equal(events.at(-1).active, true);
+  assert.deepEqual([events.at(-1).seed0, events.at(-1).seed1, events.at(-1).adv], [...tracked, 2]);
+  const tickCount = events.length;
+  advance(2);
+  assert.equal(events.length, tickCount);
+  await service.request('capture.liveStop');
+  assert.equal(events.at(-1).active, false);
+  assert.equal((await service.request('capture.state')).live, false);
+  advance(5);
+  assert.equal(events.at(-1).adv, 2);
+  await service.request('capture.liveStart');
+  assert.equal(events.at(-1).active, true);
+  assert.equal(events.at(-1).adv, 5);
+
+  config.draft = { ...config.saved, threshold: 0.91, roi: { x: 2, y: 2, w: 4, h: 3 } };
+  await start(true);
+  assert.equal(clients[1].calls[0].params.threshold, 0.91);
+  assert.deepEqual(clients[1].calls[0].params.roi, { x: 2, y: 2, width: 4, height: 3 });
+  assert.equal(events.at(-1).test, true);
+  clients[1].emit('event', { event: 'result', result: { rawWords: ['1', '2', '3', '4'] } });
+  await waitFor(() => events.at(-1)?.type === 'capture.result');
+  assert.equal(events.at(-1).test, true);
+  assert.deepEqual((await service.request('capture.state')).accepted, accepted);
+  assert.equal(clients[1].closed, true);
+  assert.equal(native.closed, false);
+
+  await start(false);
+  assert.equal(native.closed, true);
+  await service.request('capture.stop');
+  assert.deepEqual((await service.request('capture.state')).accepted, accepted);
+  assert.equal((await service.request('capture.state')).attempt.status, 'stopped');
+  state.video = null;
+  await assert.rejects(service.request('capture.liveStart'), /先成功/);
+});
+
+for (const [mode, total, expected] of [['correction', 20, 1], ['seed', 40, 3], ['tid', 64, 6]]) {
+  test(`${mode} sends ${expected} short L taps during ${total} blinks and ignores duplicate progress`, async t => {
+    const taps = [];
+    let connected = true;
+    const { service, clients } = await captureFixture(t, {
+      tapButton: async (key, ms, signal) => { signal.throwIfAborted(); taps.push([key, ms]); },
+      isControllerReady: () => connected,
+    });
+    if (mode === 'correction') await service.request('capture.correct', { ...input, npcMode: 'onePkNpc' });
+    else await service.request('capture.start', { mode, configId: 'config_cave' });
+    const blink = clients[0];
+    const progress = captured => blink.emit('event', { event: 'progress', captured });
+    for (let milestone = 10; milestone < total; milestone += 10) {
+      progress(milestone);
+      await waitFor(() => taps.length === milestone / 10);
+      progress(milestone);
+    }
+    progress(total);
+    await service.request('capture.stop');
+    assert.deepEqual(taps, Array.from({ length: expected }, () => ['L', 50]));
+    connected = false;
+    await service.request('capture.start', { mode: 'seed', configId: 'config_cave' });
+    clients[1].emit('event', { event: 'progress', captured: 15 });
+    await service.request('capture.stop');
+    assert.equal(taps.length, expected);
+  });
+}
 
 test('OCR submits the exact ROI from the requested raw frame and persists regions across restarts', async t => {
   const userData = await userDataFixture(t);

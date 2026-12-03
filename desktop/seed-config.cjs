@@ -324,10 +324,14 @@ function createSeedConfig({ frames, emit = () => {}, userData, existingRoot, cre
   const defaultRecord = () => records.get('config_cave.json') ?? [...records.values()].find(item => item.info.kind === 'normal')
     ?? records.values().next().value;
 
-  function get(configId) {
+  function get(configId, { useDraft = false } = {}) {
     const record = configId == null ? defaultRecord() : recordFor(configId);
     if (!record) return undefined;
-    return { ...visible(record), ...(record.template?.templatePath ? { templatePath: record.template.templatePath } : {}) };
+    const draft = useDraft && preview?.key === keyFor(record.info.id) ? preview : null;
+    if (useDraft && !draft) throw failure('CONFIG_DRAFT', '当前 Seed 配置的预览草稿已失效，请重新打开编辑器。');
+    const template = draft?.templateDraftId ? draftFor(draft.templateDraftId, record.info.id).template : record.template;
+    const info = draft ? { ...record.info, roi: draft.roi, threshold: draft.threshold } : record.info;
+    return { ...visible({ info, template }), ...(template?.templatePath ? { templatePath: template.templatePath } : {}) };
   }
 
   function setActive(id) {

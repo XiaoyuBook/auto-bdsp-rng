@@ -182,8 +182,13 @@ test('isolates draft and preview, persists only requested edits, and prefers dra
   const preview = await eventually(() => events.find(event => event.overlay?.matchPreview)?.overlay);
   assert.deepEqual(preview.matchRoi, exactRoi);
   assert.equal(preview.threshold, 0.83);
+  const activeDraft = service.get(CAVE, { useDraft: true });
+  assert.deepEqual(activeDraft.roi, preview.matchRoi);
+  assert.equal(activeDraft.threshold, preview.threshold);
+  assert.equal(activeDraft.templateUrl, initial.url);
   assert.deepEqual(service.get(CAVE), base);
   await service.request('config.previewRoi', { clear: true });
+  assert.throws(() => service.get(CAVE, { useDraft: true }), { code: 'CONFIG_DRAFT' });
   assert.deepEqual(service.get(CAVE), base);
   await assert.rejects(service.request('config.saveSeed', { mode: 'update', config: base, templateDraftId: initial.draftId }), { code: 'TEMPLATE_DRAFT' });
   assert.deepEqual(fs.readdirSync(path.join(userData, 'seed-config', 'configs')), []);
