@@ -46,11 +46,22 @@ export interface EasyConState {
   /** 正在运行的脚本（任意来源） */
   busyBy?: 'editor' | 'hunt' | 'tid' | 'ocr' | null;
 }
+export interface Preferences {
+  previewAlwaysOnTop: boolean;
+  previewShowRegions: boolean;
+  zoomFactor: number | null;
+  monitorCollapsed: boolean;
+  monitorWidth?: number | null;
+}
+export type ControllerStick = { x: number; y: number };
+export type ControllerOutput = { buttons: string[]; sticks: Record<'LS' | 'RS', ControllerStick> };
+export type ControllerKeyboard = { enabled: boolean; available: boolean };
 export interface Devices {
   video: VideoState;
   easycon: EasyConState;
   ports: string[];
   cameras: string[];
+  videoPreference?: { device: string; id: string; api: NonNullable<VideoState['api']> };
 }
 
 /** 预览帧。url 可以是 blob:/http:/data: 任一可被 <img> 加载的地址 */
@@ -154,11 +165,12 @@ export type DelayStrategy = 'fixed' | 'last' | 'mode' | 'median' | 'rolling' | '
  * 六项数组顺序固定为 HP / 攻击 / 防御 / 特攻 / 特防 / 速度。
  */
 export interface TargetFilter {
-  shiny?: 'any' | 'star' | 'square' | 'either';
+  shiny?: 'any' | 'none' | 'star' | 'square' | 'either';
   /** 性格，满足其一即可；空或缺省 = 不限 */
   natures?: string[];
   /** 个性（由最高个体值决定的描述），满足其一即可 */
   characteristics?: string[];
+  characteristicIds?: number[];
   /** 个体值 IV，取值 0~31 */
   ivMin?: number[];
   ivMax?: number[];
@@ -168,8 +180,8 @@ export interface TargetFilter {
   /** 身高 / 体重标量，取值 0~255，闭区间 */
   height?: [number, number];
   weight?: [number, number];
-  ability?: 0 | 1 | 'any';
-  gender?: 'any' | 'male' | 'female';
+  ability?: 0 | 1 | 2 | 'any';
+  gender?: 'any' | 'male' | 'female' | 'genderless';
 }
 /**
  * 自动定点目标：一次任务只针对一种宝可梦，可配置多组条件。
@@ -179,7 +191,23 @@ export interface HuntTarget { species: number; groups: TargetFilter[] }
 
 export type HuntScriptSlot = 'seed' | 'advance' | 'shiny' | 'reverse' | 'escape' | 'transition' | 'record';
 export type HuntSyncMode = 'off' | 'noSync' | 'sync';
-export type HuntDelay = { strategy: DelayStrategy; base: number; nextEstimate: number; window: number };
+export interface HuntDelay {
+  strategy: DelayStrategy;
+  base: number;
+  nextEstimate: number;
+  window: number;
+  multiCandidatePolicy?: 'ignore' | 'weighted';
+  ewmaAlpha?: number;
+  denseIntervalWidth?: number;
+  recommendedBase?: number;
+}
+export interface DelaySample {
+  round: number;
+  observedAt: string;
+  candidates: number[];
+  excluded: boolean;
+  status: 'excluded' | 'empty' | 'fixed_strategy' | 'ambiguous' | 'outside_window' | 'used';
+}
 export type StarterDelaysBySpecies = Partial<Record<number, HuntDelay>>;
 export interface HuntDelayUpdate { species: number; starter: boolean; delay: HuntDelay }
 export interface HuntConfig {
@@ -197,6 +225,8 @@ export interface HuntConfig {
   delaySpecies?: number;
   /** 策略按御三家图鉴号独立保存，未配置时由后端结合反查样本解析。 */
   starterDelaysBySpecies?: StarterDelaysBySpecies;
+  delaysBySpecies?: Partial<Record<number, HuntDelay>>;
+  reverseWindow?: number;
   /** 旧配置字段，仅在后端迁移时读取。 */
   starterDelay?: HuntDelay;
   scripts: Partial<Record<HuntScriptSlot, string | null>>;
@@ -274,6 +304,7 @@ export interface Candidate {
   shiny: 'none' | 'star' | 'square';
   nature: string;
   characteristic?: string;
+  characteristicId?: number;
   ivs: number[];
   ability: 0 | 1 | 2;
   gender: 'male' | 'female' | 'genderless';
@@ -282,7 +313,8 @@ export interface Candidate {
   height: number;
   weight: number;
   /** 本轮锁定 / 反查匹配 / 同步来源等标记 */
-  tags?: Array<'locked' | 'matched' | 'synced'>;
+  tags?: Array<'locked' | 'matched' | 'unique' | 'synced'>;
+  syncSource?: 'sync' | 'no_sync';
   /** 满足的条件组序号（0 起，对应本轮冻结的 target.groups） */
   matchedGroups?: number[];
 }
@@ -347,8 +379,10 @@ export interface StopReport {
   candidateIds: string[];
   /** 建议玩家做的事 */
   suggestions: Array<{ label: string; action: FixAction | { kind: 'openRecord' } | { kind: 'openThreshold' } }>;
-  /** 是否保留了当前画面供人工确认 */
+  inputsStopped?: boolean;
+  /** 当前画面已保存至磁盘。 */
   framePreserved?: boolean;
+  framePath?: string;
 }
 
 export type RoundOutcome =
@@ -404,13 +438,29 @@ export interface NamingResult {
   waitedMs: number;
 }
 
-export interface TidRow { adv: number; tid: number; sid: number; tsv: number; display: number; elapsedMs: number }
+export interface TidRow { adv: number; tid: number; sid: number; tsv: number; display: number; elapsedMs: number | null; arrivalAt?: number }
+export type TidSortKey = 'adv' | 'tid' | 'sid' | 'tsv' | 'display' | 'elapsedMs' | 'arrivalAt';
+export type TidTableSource = { tableId?: string; runId?: string; round?: number };
+export type TidTableQuery = { seed0: string; seed1: string; range: number; targets?: number[]; adv?: number; measuredAt?: number };
+export type TransferResult = { rows: number; path?: string; cancelled?: boolean };
+export type LogSettings = { autoSave: boolean; logDirectory: string; error?: string };
+export type LogFilter = { runId?: string; round?: number; sources?: LogSource[]; level?: Level; minLevel?: Level; q?: string; afterId?: number };
+export type CaptureMode = 'seed' | 'tid' | 'correction';
+export interface AcceptedCapture { mode: CaptureMode; seed0: string; seed1: string; adv: number; measuredAt: number }
+export interface CaptureAttempt { mode: CaptureMode; status: 'running' | 'success' | 'failed' | 'stopped'; done: number; total: number; message?: string }
+export interface CaptureResult { mode?: CaptureMode; seed0?: string; seed1?: string; seeds?: string[]; adv?: number; measuredAt?: number; ok: boolean; message: string; test?: boolean }
+export interface CaptureLive extends AcceptedCapture { active: boolean }
+export type UpdateStatus = { phase: 'idle' | 'checking' | 'downloading' | 'verifying' | 'staged' | 'installing' | 'updated' | 'rolledBack' | 'error'; mode?: 'incremental' | 'full'; progress?: number; message?: string; latest?: string };
+export type OcrTestResult = { text: string; ok: boolean };
 
 // ───────────────────────── 事件（后端 → 前端） ─────────────────────────
 export type BackendEvent =
   | { type: 'hello'; sample: boolean; version: string; runtimeError?: string }
   | { type: 'devices'; devices: Devices }
   | { type: 'device.status'; devices: Devices }
+  | { type: 'prefs.changed'; preferences: Preferences }
+  | ({ type: 'controller.output' } & ControllerOutput)
+  | { type: 'app.updateStatus'; status: UpdateStatus }
   | { type: 'frame.clear' }
   | { type: 'frame'; frame: PreviewFrame }
   | { type: 'overlay'; overlay: VideoOverlay }
@@ -428,8 +478,9 @@ export type BackendEvent =
   | { type: 'tid.rows'; runId: string; round: number; total: number; matches: number[] }
   | { type: 'run.stopping'; runId: string; by: 'user' | 'system' }
   | { type: 'run.stopped'; report: StopReport }
-  | { type: 'capture.progress'; runId?: string; round?: number; done: number; total: number; mode: 'seed' | 'tid' | 'correction' }
-  | { type: 'capture.result'; seed0?: string; seed1?: string; seeds?: string[]; adv?: number; ok: boolean; message: string }
+  | { type: 'capture.progress'; runId?: string; round?: number; done: number; total: number; mode: CaptureMode; test?: boolean }
+  | ({ type: 'capture.result' } & CaptureResult)
+  | ({ type: 'capture.live' } & CaptureLive)
   | { type: 'script.state'; state: ScriptRunState }
   /** 录制中每产生一条命令（含前置 WAIT）推送一次，前端追加到草稿末尾 */
   | { type: 'script.recorded'; lines: string[] }
@@ -447,7 +498,8 @@ export interface ScriptRunState {
   action?: string;
   waitLeftMs?: number;
   loop?: { i: number; n: number; line?: number };
-  caller?: { line: number };
+  source?: string;
+  caller?: { line: number; source?: string };
   error?: { line: number; file: string; message: string };
   recording?: 'off' | 'on' | 'paused';
 }
@@ -470,7 +522,10 @@ export interface StaticQuery {
 }
 export type StaticSortKey = 'adv' | 'shiny' | 'nature' | 'ivsum' | `iv${0 | 1 | 2 | 3 | 4 | 5}` | 'height' | 'weight';
 export interface StaticSort { key: StaticSortKey; dir: 1 | -1 }
-export interface StaticRow extends Omit<Candidate, 'id' | 'tags'> {}
+export interface StaticRow extends Omit<Candidate, 'id' | 'tags'> { stats?: number[] }
+export type StaticPreset = { name: string; filter: TargetFilter; groups?: TargetFilter[] };
+export type IvObservation = { level: number; stats: number[]; evs?: number[] };
+export type IvResult = { nature: string; ranges: Array<[number, number]>; nextLevels?: Array<number | null>; values?: number[][] };
 export interface StaticPage {
   jobId: string;
   total: number;
@@ -523,6 +578,12 @@ export interface Commands {
   'devices.reconnectEasyCon': { req: { port?: string }; res: void };
   'devices.disconnectEasyCon': { req: {}; res: void };
 
+  'prefs.get': { req: {}; res: Preferences };
+  'prefs.save': { req: Partial<Preferences>; res: Preferences };
+  'controller.stick': { req: { side: 'LS' | 'RS' } & ControllerStick; res: void };
+  'controller.getKeyboard': { req: {}; res: ControllerKeyboard };
+  'controller.setKeyboard': { req: { enabled: boolean }; res: ControllerKeyboard };
+  'controller.standby': { req: {}; res: void };
   'controller.key': { req: { key: string; pressed: boolean }; res: void };
   'controller.release': { req: {}; res: void };
   'controller.getKeymap': { req: {}; res: { mapping: Record<string, string> } };
@@ -549,47 +610,77 @@ export interface Commands {
   'scripts.stop': { req: {}; res: void };
   'scripts.record': { req: { action: 'start' | 'pause' | 'resume' | 'stop' }; res: void };
 
+  'hunt.delaySamples': { req: { species: number; offset: number; limit: number; starter?: boolean; delay?: HuntDelay }; res: { rows: DelaySample[]; total: number; delay: HuntDelay } };
+  'hunt.setDelaySampleExcluded': { req: { species: number; round: number; excluded: boolean }; res: { ok: true } };
+  'hunt.clearDelaySamples': { req: { species: number }; res: { ok: true } };
   'hunt.getConfig': { req: {}; res: HuntConfig };
-  'hunt.saveConfig': { req: { config: HuntConfig; starterDelayUpdates?: StarterDelaysBySpecies } | { delayUpdate: HuntDelayUpdate }; res: HuntConfig };
+  'hunt.saveConfig': { req: { config: HuntConfig; starterDelayUpdates?: StarterDelaysBySpecies; delayUpdates?: HuntDelayUpdate[] } | { delayUpdate: HuntDelayUpdate }; res: HuntConfig };
   /** 重算本次配置的检查项，启动按钮使用此请求的返回值。 */
-  'hunt.preflight': { req: { config: HuntConfig }; res: PreflightItem[] };
+  'hunt.preflight': { req: { config: HuntConfig; delayUpdates?: HuntDelayUpdate[] }; res: PreflightItem[] };
   'hunt.start': { req: { config: HuntConfig }; res: { runId: string } };
   'tid.getConfig': { req: {}; res: TidConfig };
   'tid.saveConfig': { req: { config: TidConfig }; res: void };
   'tid.preflight': { req: { config: TidConfig }; res: PreflightItem[] };
   'tid.start': { req: { config: TidConfig }; res: { runId: string } };
-  'tid.rows': { req: { runId: string; round: number; offset: number; limit: number; onlyTargets: boolean }; res: { total: number; rows: TidRow[] } };
+  'tid.table.generate': { req: TidTableQuery; res: { tableId: string; total: number; matches: number[]; matchCount?: number; targetAdv?: number } };
+  'tid.rows': { req: TidTableSource & { offset: number; limit: number; onlyTargets?: boolean; sort?: { key: TidSortKey; dir: 1 | -1 }; findPrefix?: string; targetAdv?: number }; res: { total: number; rows: TidRow[]; foundIndex?: number } };
+  'tid.table.cancelGeneration': { req: {}; res: void };
+  'tid.table.cancelTransfer': { req: {}; res: void };
+  'tid.table.copy': { req: TidTableSource & { adv?: number }; res: TransferResult };
+  'tid.table.export': { req: TidTableSource & { adv?: number }; res: TransferResult };
   'task.stop': { req: { runId: string }; res: void };
 
   'records.rounds': { req: { runId?: string }; res: RoundSummary[] };
-  'records.candidates': { req: { runId: string; round: number; offset: number; limit: number; candidateId?: string }; res: { total: number; rows: Candidate[]; foundIndex?: number } };
+  'records.candidates': { req: { runId: string; round: number; offset: number; limit: number; candidateId?: string; q?: string }; res: { total: number; rows: Candidate[]; foundIndex?: number } };
   'records.clear': { req: { runId?: string }; res: { cleared: number } };
   'records.stopReport': { req: { runId: string; round: number }; res: StopReport | null };
   'records.timeline': { req: { runId: string; round: number }; res: TimelineItem[] };
-  'logs.export': { req: { runId?: string; round?: number; sources?: LogSource[]; minLevel?: Level; q?: string; limit?: number }; res: { path: string; rows: number } | { cancelled: true } };
-  'logs.query': { req: { runId?: string; round?: number; sources?: LogSource[]; minLevel?: Level; q?: string; limit: number }; res: LogEntry[] };
+  'records.copy': { req: { runId?: string; round?: number; candidateId?: string }; res: TransferResult };
+  'records.export': { req: { runId?: string; round?: number; candidateId?: string }; res: TransferResult };
+  'logs.export': { req: LogFilter & { limit?: number }; res: { path: string; rows: number } | { cancelled: true } };
+  'logs.query': { req: LogFilter & { limit: number }; res: LogEntry[] };
+  'logs.settings': { req: {}; res: LogSettings };
+  'logs.saveSettings': { req: { autoSave: boolean }; res: LogSettings };
+  'logs.openFolder': { req: {}; res: { path: string } };
 
+  'static.copy': { req: { jobId: string; adv?: number }; res: TransferResult };
+  'static.presets': { req: {}; res: StaticPreset[] };
+  'static.savePreset': { req: StaticPreset; res: StaticPreset[] };
+  'static.deletePreset': { req: { name: string }; res: StaticPreset[] };
   'static.generate': { req: { query: StaticQuery }; res: { jobId: string } };
   'static.cancel': { req: { jobId: string }; res: void };
   'static.page': { req: { jobId: string; offset: number; limit: number; sort?: StaticSort; findPrefix?: string }; res: StaticPage & { foundIndex?: number } };
   /** 导出完整结果；真实后端弹出系统保存框并返回文件路径。样例实现直接下载 */
   'static.export': { req: { jobId: string; format: 'csv' | 'txt' }; res: { path: string; rows: number } | { cancelled: true } };
 
-  'capture.start': { req: { configId: string; mode: 'seed' | 'tid' }; res: void };
-  'capture.correct': { req: { configId: string; seed0: string; seed1: string; maxAdv: number; npcMode: 'normal' | 'onePkNpc' }; res: void };
+  'capture.start': { req: { configId: string; mode: 'seed' | 'tid'; useDraft?: boolean }; res: void };
+  'capture.correct': { req: { configId: string; seed0: string; seed1: string; maxAdv: number; npcMode: 'normal' | 'onePkNpc'; useDraft?: boolean }; res: void };
+  'capture.state': { req: {}; res: { accepted?: AcceptedCapture; live: boolean; attempt?: CaptureAttempt } };
+  'capture.liveStart': { req: {}; res: void };
+  'capture.liveStop': { req: {}; res: void };
   'capture.stop': { req: {}; res: void };
 
   'ocr.regions': { req: {}; res: OcrRegion[] };
   'ocr.setRegion': { req: { id: string; rect: Rect; frameId?: number; sourceId?: string }; res: void };
-  'ocr.test': { req: { id: string; frameId?: number; sourceId?: string }; res: { text: string; ok: boolean } };
+  'ocr.test': { req: { id: string; frameId?: number; sourceId?: string }; res: OcrTestResult };
+  'ocr.testAll': { req: { frameId?: number; sourceId?: string }; res: { results: Record<string, OcrTestResult> } };
+  'ocr.resetRegion': { req: { id: string }; res: void };
+  'ocr.cancel': { req: {}; res: void };
+  'ocr.calibrateShiny': { req: { frameId?: number; sourceId?: string; starter?: boolean; timeoutMs?: number }; res: { intervalMs: number } };
 
-  'iv.calc': { req: { species: number; level: number; nature: string | null; stats: number[]; evs: number[] }; res: Array<{ nature: string; ranges: Array<[number, number]> }> };
+  'iv.species': { req: {}; res: Array<{ id: number; name: string }> };
+  'iv.calc': { req: { species: number; level?: number; nature: string | null; stats?: number[]; evs?: number[]; observations?: IvObservation[]; characteristic?: string | number; hiddenPower?: string | number }; res: IvResult[] };
 
   'app.getInfo': { req: {}; res: { name: string; version: string; isPackaged: boolean } };
   'app.openLogs': { req: {}; res: { ok: true } };
   'app.openGuide': { req: {}; res: { ok: true } };
   'app.openRelease': { req: {}; res: { ok: true } };
-  'app.checkUpdate': { req: {}; res: { latest: string; current: string; hasUpdate: boolean; notes: string; error?: string } };
+  'app.checkUpdate': { req: {}; res: { latest: string; current: string; hasUpdate: boolean; notes: string; error?: string; canInstall?: boolean; installedBy?: 'incremental' | 'full' } };
+  'app.getUpdateStatus': { req: {}; res: UpdateStatus };
+  'app.getUpdateSettings': { req: {}; res: { autoCheck: boolean } };
+  'app.saveUpdateSettings': { req: { autoCheck: boolean }; res: { autoCheck: boolean } };
+  'app.stageUpdate': { req: { mode?: 'auto' | 'full' }; res: { latest: string; mode: 'incremental' | 'full' } };
+  'app.installUpdate': { req: {}; res: { ok: boolean; cancelled?: boolean } };
   'notify.getSettings': { req: {}; res: { enabled: boolean } };
   'notify.saveSettings': { req: { enabled: boolean }; res: { enabled: boolean } };
   'notify.test': { req: {}; res: { ok: boolean; error?: string } };

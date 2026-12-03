@@ -624,3 +624,15 @@ body.resizing iframe, body.resizing canvas { pointer-events: none; }
   .framing-h { padding: 5px 10px; }
   .framing-side { padding: 10px; gap: 10px; }
 }
+
+.ocr-workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(185px, 260px); gap: 12px; flex: 1; min-height: 0; }
+@media (max-width: 640px) {
+  .ocr-workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(220px, 1fr) minmax(200px, auto); }
+}
+
+.preview-controls { position: absolute; z-index: 1; left: 8px; bottom: 8px; }
+.preview-controls [aria-pressed="true"] { border-color: var(--sig); }
+
+.vpad .vpad-stick { position: relative; width: 42px; height: 42px; border-radius: 50%; touch-action: none; }
+.vpad-stick i { position: absolute; width: 9px; height: 9px; transform: translate(-50%, -50%); border-radius: 50%; background: var(--sig); pointer-events: none; }
+.vpad-stick span { position: absolute; inset: auto 0 -1px; line-height: 1.1; pointer-events: none; }

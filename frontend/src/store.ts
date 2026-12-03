@@ -1,6 +1,6 @@
 import { useSyncExternalStore, useRef, useCallback } from 'react';
 import type {
-  Backend, BackendEvent, Candidate, Devices, FixAction, LogEntry, LoopMode, NamingResult, Phase, PreflightItem,
+  AcceptedCapture, CaptureLive, CaptureMode, CaptureResult, ControllerOutput, Preferences, UpdateStatus, Backend, BackendEvent, Candidate, Devices, FixAction, LogEntry, LoopMode, NamingResult, Phase, PreflightItem,
   PreviewFrame, Progress, Rect, RoundSummary, ScriptRunState, SeedConfig, StartPoint, VideoState, StopReport, TaskKind, TemplateDraft, TimelineItem, VideoOverlay,
 } from './contract/types';
 
@@ -103,8 +103,14 @@ export interface AppState {
   script: ScriptRunState;
   recordedSeq: number;
   recorded: string[];
-  capture: { done: number; total: number; mode: string } | null;
-  captureResult: { ok: boolean; message: string; seed0?: string; seed1?: string; seeds?: string[]; adv?: number; at: number } | null;
+  capture: { done: number; total: number; mode: CaptureMode; test?: boolean } | null;
+  captureResult: (CaptureResult & { at: number }) | null;
+  captureTestResult: (CaptureResult & { at: number }) | null;
+  acceptedCapture: AcceptedCapture | null;
+  captureLive: CaptureLive | null;
+  preferences: Preferences | null;
+  controllerOutput: ControllerOutput | null;
+  updateStatus: UpdateStatus;
   staticProgress: Record<string, Extract<BackendEvent, { type: 'static.progress' }>>;
   nav: Nav;
   framing: Framing | null;
@@ -126,8 +132,6 @@ export interface AppState {
   toasts: Toast[];
   notify: { enabled: boolean; qqEnabled?: boolean };
   keymap: Record<string, string> | null;
-  autoUpdate: boolean;
-  uiScale: 'auto' | number;
 }
 
 const initial: AppState = {
@@ -147,6 +151,12 @@ const initial: AppState = {
   recorded: [],
   capture: null,
   captureResult: null,
+  captureTestResult: null,
+  acceptedCapture: null,
+  captureLive: null,
+  preferences: null,
+  controllerOutput: null,
+  updateStatus: { phase: 'idle' },
   staticProgress: {},
   nav: { page: 'hunt', seq: 0 },
   framing: null,
@@ -158,8 +168,6 @@ const initial: AppState = {
   toasts: [],
   notify: { enabled: false },
   keymap: null,
-  autoUpdate: true,
-  uiScale: 'auto',
 };
 
 // ───────────────────────── Store ─────────────────────────
@@ -228,12 +236,24 @@ export function toast(text: string, tone: Toast['tone'] = 'info', ms = 3600) {
 
 export function navigate(page: Page, params?: Record<string, any>) {
   const leaving = page !== state.nav.page;
-  if (leaving && state.seedEdit) api().request('config.previewRoi', { clear: true }).catch(() => {});
+  if (leaving && state.seedEdit) {
+    if (state.capture?.test) void api().request('capture.stop', {}).catch(() => {});
+    void api().request('config.previewRoi', { clear: true }).catch(() => {});
+  }
   setState((s) => ({ nav: { page, params, seq: navSeq++ }, ui: { ...s.ui, popover: null }, framing: leaving ? null : s.framing, seedEdit: leaving ? null : s.seedEdit }));
 }
 
 export function setUi(patch: Partial<AppState['ui']>) {
   setState((s) => ({ ui: { ...s.ui, ...patch } }));
+}
+
+export async function savePreferences(patch: Partial<Preferences>) {
+  try {
+    const preferences = await api().request('prefs.save', patch);
+    setState(() => ({ preferences }));
+  } catch (err) {
+    toast(err instanceof Error ? err.message : String(err), 'error');
+  }
 }
 
 export function openLog(ctx?: AppState['ui']['logContext']) {
@@ -387,6 +407,7 @@ function updateDevices(s: AppState, devices: Devices): Partial<AppState> {
     || (video.sourceId !== undefined && video.sourceId !== s.frame?.sourceId);
   return {
     devices,
+    ...(easycon.status === 'connected' ? {} : { controllerOutput: null }),
     ...(newVideo ? { frame: null, overlay: {} } : {}),
     ...(easycon.status === 'connected' || !s.ui.pad ? {} : { ui: { ...s.ui, pad: false } }),
   };
@@ -400,6 +421,12 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
     case 'device.status':
       deviceRevision++;
       return updateDevices(s, e.devices);
+    case 'prefs.changed':
+      return { preferences: e.preferences };
+    case 'controller.output':
+      return { controllerOutput: { buttons: e.buttons, sticks: e.sticks } };
+    case 'app.updateStatus':
+      return { updateStatus: e.status };
     case 'frame.clear':
       return { frame: null, overlay: {} };
     case 'frame':
@@ -408,7 +435,7 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
     case 'overlay':
       return { overlay: e.overlay };
     case 'log': {
-      const logs = s.logs.length >= 4000 ? [...s.logs.slice(-3000), e.entry] : [...s.logs, e.entry];
+      const logs = [...(s.logs.length >= 10_000 ? s.logs.slice(-9_999) : s.logs), e.entry];
       const warn = e.entry.level === 'warn' || e.entry.level === 'error';
       return { logs, unseenWarn: warn && s.ui.modal !== 'log' ? s.unseenWarn + 1 : s.unseenWarn };
     }
@@ -483,7 +510,7 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       return { task: { ...t, status: 'stopped', report: e.report, progress: undefined, phase: 'idle' } };
     }
     case 'capture.progress': {
-      const capture = { done: e.done, total: e.total, mode: e.mode };
+      const capture = { done: e.done, total: e.total, mode: e.mode, test: e.test };
       const t = s.task;
       if (e.runId !== undefined) {
         if (!t || t.status !== 'running' || e.runId !== t.runId || e.round !== t.round) return {};
@@ -492,8 +519,16 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       if (s.sample && t?.status === 'running' && t.phase === 'capture') return { task: { ...t, capture } };
       return { capture };
     }
-    case 'capture.result':
-      return { captureResult: { ...e, at: Date.now() }, capture: null };
+    case 'capture.result': {
+      const result = { ...e, at: Date.now() };
+      if (e.test) return { captureTestResult: result, capture: null };
+      const accepted = e.ok && e.seed0 && e.seed1 && e.mode && e.measuredAt !== undefined
+        ? { mode: e.mode, seed0: e.seed0, seed1: e.seed1, adv: e.adv ?? 0, measuredAt: e.measuredAt }
+        : null;
+      return { captureResult: result, capture: null, ...(accepted ? { acceptedCapture: accepted } : {}) };
+    }
+    case 'capture.live':
+      return { captureLive: e };
     case 'script.state':
       return { script: e.state };
     case 'script.recorded':

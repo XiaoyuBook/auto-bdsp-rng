@@ -6,6 +6,9 @@
 import { NATURES, calcStats, characteristicOf, speciesById } from '../data/game';
 import type { StaticRow, TargetFilter, TidRow } from '../contract/types';
 import { normSeed } from '../lib/format';
+import { characteristicOptions, filterCharacteristicIds } from '../lib/target';
+
+const characteristicIds = new Map(characteristicOptions().map(({ label, id }) => [label, id]));
 
 export class Xorshift128 {
   s = new Uint32Array(4);
@@ -84,12 +87,14 @@ export function makeRow(sub: number, adv: number, ctx: StaticCtx): StaticRow {
   else nature = NATURES[r() % 25];
   const height = (r() % 0x81) + (r() % 0x80);
   const weight = (r() % 0x81) + (r() % 0x80);
+  const characteristic = characteristicOf(ivs, ec);
   return {
     adv,
     species: ctx.species,
     shiny,
     nature,
-    characteristic: characteristicOf(ivs, ec),
+    characteristic,
+    characteristicId: characteristicIds.get(characteristic),
     ivs,
     ability,
     gender,
@@ -103,11 +108,14 @@ export function makeRow(sub: number, adv: number, ctx: StaticCtx): StaticRow {
 export function matchFilter(row: StaticRow, f: TargetFilter) {
   if (f.shiny && f.shiny !== 'any') {
     if (f.shiny === 'either' && row.shiny === 'none') return false;
+    if (f.shiny === 'none' && row.shiny !== 'none') return false;
     if (f.shiny === 'star' && row.shiny !== 'star') return false;
     if (f.shiny === 'square' && row.shiny !== 'square') return false;
   }
   if (f.natures && f.natures.length && !f.natures.includes(row.nature)) return false;
-  if (f.characteristics && f.characteristics.length && !f.characteristics.includes(row.characteristic ?? '')) return false;
+  const ids = filterCharacteristicIds(f);
+  if (ids.length && (row.characteristicId === undefined || !ids.includes(row.characteristicId))) return false;
+  if (!ids.length && f.characteristics?.length && !f.characteristics.includes(row.characteristic ?? '')) return false;
   if (f.ivMin) for (let i = 0; i < 6; i++) if (row.ivs[i] < f.ivMin[i]) return false;
   if (f.ivMax) for (let i = 0; i < 6; i++) if (row.ivs[i] > f.ivMax[i]) return false;
   if (f.statMin?.some((v) => v != null) || f.statMax?.some((v) => v != null)) {

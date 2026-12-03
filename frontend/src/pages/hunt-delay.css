@@ -1,0 +1,9 @@
+.hunt-delay { gap: 14px; }
+.hunt-delay-foot { align-self: center; margin-right: auto; font-size: 12px; }
+.hunt-delay-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(142px, 1fr)); gap: 10px; }
+.hunt-delay-estimate { display: flex; gap: 24px; margin: 0; padding: 8px 12px; background: var(--bg-0); border: 1px solid var(--line); border-radius: var(--r-2); }
+.hunt-delay-estimate dt { color: var(--tx-2); font-size: 12px; }
+.hunt-delay-estimate dd { margin: 2px 0 0; font-size: 19px; }
+.hunt-delay-candidates { max-width: 170px; white-space: normal; overflow-wrap: anywhere; }
+.hunt-delay-excluded .hunt-delay-candidates { text-decoration: line-through; color: var(--tx-2); }
+.hunt-delay-pagination { justify-content: flex-end; }

@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { connectBackend, getState, setState, setUi, useStore, shallow, toast } from './store';
+import { api, connectBackend, savePreferences, getState, setState, setUi, useStore, shallow, toast } from './store';
 import { SampleBackend, type SceneId } from './sample/backend';
 import { DesktopBackend, isDesktop } from './desktop/backend';
-import { CommandPalette, GuideModal, KeymapModal, LogModal, Monitor, Rail, ScaleModal, TopBar, UpdateModal, VirtualPad } from './ui/Shell';
+import { CommandPalette, GuideModal, KeymapModal, Monitor, Rail, ScaleModal, TopBar, UpdateModal, VirtualPad } from './ui/Shell';
+import { LogModal } from './ui/FullLogModal';
 import { FramingWorkspace } from './ui/Framing';
 import { scoreView } from './ui/MatchScore';
 import { I } from './ui/icons';
@@ -10,7 +11,8 @@ import { HuntPage } from './pages/Hunt';
 import { TidPage } from './pages/Tid';
 import { StaticPage } from './pages/Static';
 import { RecordsPage } from './pages/Records';
-import { CapturePage, IvPage, OcrPage, ScriptPage } from './pages/Tools';
+import { CapturePage, OcrPage, ScriptPage } from './pages/Tools';
+import { IvPage } from './pages/IvTool';
 import { useMedia } from './ui/common';
 import { VideoStage } from './ui/VideoStage';
 
@@ -66,6 +68,15 @@ export function App() {
     setBooted(true);
     return off;
   }, [preview]);
+  useEffect(() => {
+    if (!booted) return;
+    let active = true;
+    const original = getState().preferences;
+    api().request('prefs.get', {}).then((preferences) => {
+      if (active) setState((state) => state.preferences === original ? { preferences } : {});
+    }).catch((error: unknown) => { if (active) toast(`无法读取窗口偏好：${error instanceof Error ? error.message : String(error)}`, 'error'); });
+    return () => { active = false; };
+  }, [booted]);
   if (!booted) return null;
   return preview ? <PreviewWindow /> : <Shell />;
 }
@@ -84,14 +95,12 @@ function RuntimeStatus() {
 function Shell() {
   const { page, modal, framing, videoOpen, toasts } = useStore((s) => ({ page: s.nav.page, modal: s.ui.modal, framing: s.framing, videoOpen: s.ui.videoOpen, toasts: s.toasts }), shallow);
   const wide = useMedia('(min-width: 1180px)');
-  // 宽屏：监视栏常驻（可拖动宽度、可收起）；窄屏：抽屉
-  const [pinned, setPinned] = useState(!isDesktop);
-  useEffect(() => {
-    if (wide) setUi({ videoOpen: pinned });
-  }, [wide]);
-  useEffect(() => {
-    if (wide) setPinned(videoOpen);
-  }, [videoOpen]);
+  const collapsed = useStore((s) => s.preferences?.monitorCollapsed ?? isDesktop);
+  const monitorOpen = wide ? !collapsed : videoOpen;
+  const toggleMonitor = (open: boolean) => {
+    if (wide) void savePreferences({ monitorCollapsed: !open });
+    else setUi({ videoOpen: open });
+  };
   const mon = useMonitorWidth();
   const [scriptVisited, setScriptVisited] = useState(false);
   useEffect(() => {
@@ -99,15 +108,16 @@ function Shell() {
   }, [page]);
   // 大画布（眼睛选取 / OCR 区域）占用时只保留一份同源画面：监看栏收成日志栏
   const canvasBusy = !!framing || page === 'ocr';
-  const docked = wide && videoOpen;
+  const docked = wide && monitorOpen;
   const drawer = !wide && videoOpen && !canvasBusy;
 
   useEffect(() => {
-    if (isDesktop) return;
     const k = (e: KeyboardEvent) => {
-      if (!e.ctrlKey) return;
-      if (e.key === '=' || e.key === '+') { e.preventDefault(); toast('界面缩放将在重启后生效（样例）'); }
-      if (e.key === '-') { e.preventDefault(); toast('界面缩放将在重启后生效（样例）'); }
+      if (!e.ctrlKey || !['=', '+', '-', '0'].includes(e.key)) return;
+      e.preventDefault();
+      const current = getState().preferences?.zoomFactor || 1;
+      const zoomFactor = e.key === '0' ? 1 : Math.max(0.5, Math.min(1.25, Math.round((current + (e.key === '-' ? -0.05 : 0.05)) * 100) / 100));
+      void savePreferences({ zoomFactor });
     };
     document.addEventListener('keydown', k);
     return () => document.removeEventListener('keydown', k);
@@ -115,7 +125,7 @@ function Shell() {
 
   return (
     <div className="shell">
-      <TopBar onScene={sampleBackend ? applyScene : undefined} onPreview={openPreview} />
+      <TopBar onScene={sampleBackend ? applyScene : undefined} onPreview={openPreview} monitorOpen={monitorOpen} onToggleMonitor={() => toggleMonitor(!monitorOpen)} />
       <Rail />
       <div className={'body ' + (docked ? 'with-mon' : '')} style={docked ? { gridTemplateColumns: `minmax(0, 1fr) ${canvasBusy ? Math.min(mon.width, 320) : mon.width}px` } : undefined}>
         <div className="main-wrap">
@@ -139,11 +149,11 @@ function Shell() {
         {docked && (
           <div className="mon-wrap">
             {!canvasBusy && <MonResizer onDrag={mon.set} onReset={mon.reset} width={mon.width} min={mon.min} max={mon.max} />}
-            <Monitor onPreview={openPreview} logOnly={canvasBusy} onCollapse={() => setUi({ videoOpen: false })} />
+            <Monitor onPreview={openPreview} logOnly={canvasBusy} onCollapse={() => toggleMonitor(false)} />
           </div>
         )}
-        {wide && !videoOpen && (
-          <button className="mon-tab" onClick={() => setUi({ videoOpen: true })} title="展开监看栏（画面与日志）" data-testid="mon-expand">
+        {wide && !monitorOpen && (
+          <button className="mon-tab" onClick={() => toggleMonitor(true)} title="展开监看栏（画面与日志）" data-testid="mon-expand">
             <I.video s={15} />
             <span>画面与日志</span>
           </button>
@@ -174,20 +184,39 @@ function PreviewWindow() {
   const sample = useStore((s) => s.sample);
   const frame = useStore((s) => s.frame);
   const o = useStore((s) => s.overlay);
+  const live = useStore((s) => s.task?.status !== 'running' && s.captureLive?.active ? s.captureLive : null);
+  const preferences = useStore((s) => s.preferences);
+  const [saving, setSaving] = useState(false);
+  const update = async (patch: Parameters<typeof savePreferences>[0]) => {
+    setSaving(true);
+    try { await savePreferences(patch); } finally { setSaving(false); }
+  };
   const sv = scoreView(o.matchScore, o.threshold, o.matchReason);
+  const matchRects = [];
+  if (preferences?.previewShowRegions !== false) {
+    if (o.matchRoi) matchRects.push({ id: 'roi', rect: o.matchRoi, color: '#4fd8c4', label: '眼睛 ROI', dashed: true });
+    if (o.matchAt) matchRects.push({ id: 'match', rect: o.matchAt, color: sv.tone === 'good' ? '#63d68e' : '#ff6b6b', thin: true });
+  }
   return (
     <div style={{ position: 'fixed', inset: 0 }}>
-      <VideoStage frame={frame} rects={o.matchAt ? [{ id: 'm', rect: o.matchAt, color: sv.tone === 'good' ? '#63d68e' : '#ff6b6b', thin: true }] : []} interactive={false}>
-        <div className="ovl tl"><span className="pill">Adv <b className="num">{o.adv}</b></span></div>
+      <VideoStage frame={frame} rects={matchRects} interactive={false}>
+        <div className="ovl tl"><span className="pill">Adv <b className="num">{live?.adv ?? o.adv ?? '—'}</b></span></div>
         <div className="ovl tr"><span className="pill" title={sv.title}><span className={sv.cls}>{sv.text}</span> / {o.threshold !== undefined ? o.threshold.toFixed(2) : '—'}</span> {sample && !isDesktop && <span className="sample-badge" style={{ height: 20 }}>样例数据</span>}</div>
       </VideoStage>
+      <div className="preview-controls row wrap">
+        {isDesktop && <button className="btn sm" aria-pressed={preferences?.previewAlwaysOnTop ?? false} disabled={!preferences || saving} onClick={() => update({ previewAlwaysOnTop: !preferences?.previewAlwaysOnTop })}>置顶</button>}
+        <button className="btn sm" aria-pressed={preferences?.previewShowRegions ?? true} disabled={!preferences || saving} onClick={() => update({ previewShowRegions: !preferences?.previewShowRegions })}>显示识别框</button>
+      </div>
       {isDesktop && <div style={{ position: 'absolute', top: 32, left: 0, right: 0 }}><RuntimeStatus /></div>}
+      <div className="toasts" aria-live="polite"><PreviewToasts /></div>
     </div>
   );
 }
 
 // ───────────── 监看栏宽度：按窗口给默认值，拖动后记在本机 ─────────────
-const MON_KEY = 'mon.width';
+function PreviewToasts() {
+  return useStore((state) => state.toasts).map((toast) => <div key={toast.id} className={'toast ' + toast.tone}>{toast.text}</div>);
+}
 const RAIL_W = () => parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--rail-w')) || 168;
 function monBounds() {
   const vw = window.innerWidth;
@@ -198,10 +227,10 @@ function monBounds() {
   return { min, max, def };
 }
 function useMonitorWidth() {
-  const [saved, setSaved] = useState<number | null>(() => {
-    const v = Number(localStorage.getItem(MON_KEY));
-    return Number.isFinite(v) && v > 0 ? v : null;
-  });
+  const saved = useStore((s) => s.preferences?.monitorWidth);
+  const [draft, setDraft] = useState<number | null>(null);
+  const save = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(save.current), []);
   const [, setTick] = useState(0);
   useEffect(() => {
     const h = () => setTick((t) => t + 1);
@@ -209,19 +238,21 @@ function useMonitorWidth() {
     return () => window.removeEventListener('resize', h);
   }, []);
   const b = monBounds();
-  const width = Math.round(Math.min(b.max, Math.max(b.min, saved ?? b.def)));
+  const width = Math.round(Math.min(b.max, Math.max(b.min, draft ?? saved ?? b.def)));
   return {
     width,
     min: b.min,
     max: b.max,
     set: (w: number) => {
       const v = Math.round(Math.min(b.max, Math.max(b.min, w)));
-      setSaved(v);
-      localStorage.setItem(MON_KEY, String(v));
+      setDraft(v);
+      window.clearTimeout(save.current);
+      save.current = window.setTimeout(() => { void savePreferences({ monitorWidth: v }).finally(() => setDraft((current) => current === v ? null : current)); }, 150);
     },
     reset: () => {
-      setSaved(null);
-      localStorage.removeItem(MON_KEY);
+      window.clearTimeout(save.current);
+      setDraft(b.def);
+      void savePreferences({ monitorWidth: null }).finally(() => setDraft((current) => current === b.def ? null : current));
     },
   };
 }

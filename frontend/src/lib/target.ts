@@ -5,6 +5,7 @@
  */
 import type { HuntTarget, TargetFilter } from '../contract/types';
 import { spName, STATS_SHORT } from '../data/game';
+import { DESKTOP_CHARACTERISTICS } from '../desktop/characteristics';
 
 export const IV_RANGE = { min: 0, max: 31 } as const;
 export const STAT_RANGE = { min: 1, max: 999 } as const;
@@ -17,7 +18,37 @@ export const SHINY_TEXT: Record<NonNullable<TargetFilter['shiny']>, string> = {
   either: '星闪或方闪',
   star: '星闪',
   square: '方闪',
+  none: '非闪',
 };
+
+export const ABILITY_TEXT = { any: '不限', 0: '特性 1', 1: '特性 2', 2: '隐藏特性' } as const;
+export const GENDER_TEXT = { any: '不限', male: '雄性', female: '雌性', genderless: '无性别' } as const;
+
+// The stat display puts Speed last. PokeFinder assigns its five IDs before SpA/SpD.
+const RAW_CHARACTERISTIC_START = [0, 5, 10, 20, 25, 15];
+export function characteristicOptions(rows = DESKTOP_CHARACTERISTICS) {
+  return rows.flatMap((row, stat) => row.map((label, position) => ({ id: RAW_CHARACTERISTIC_START[stat] + position, label, stat })));
+}
+const namesById = new Map(characteristicOptions().map(({ id, label }) => [id, label]));
+const idsByName = new Map(characteristicOptions().map(({ id, label }) => [label, id]));
+const characteristicAliases = new Map([
+  ['喜欢跑步', 15], ['冒失', 17], ['有点轻浮', 18], ['非常讲究', 24],
+  ['意志坚强', 25], ['讨厌输', 27], ['有一点点爱逞强', 28], ['很爱面子', 29],
+]);
+
+export function characteristicName(id: number) {
+  return namesById.get(id);
+}
+
+export function filterCharacteristicIds(filter: TargetFilter) {
+  if (filter.characteristicIds?.length) return filter.characteristicIds;
+  return (filter.characteristics ?? []).flatMap((name) => {
+    const id = idsByName.get(name) ?? characteristicAliases.get(name);
+    return id === undefined ? [] : [id];
+  });
+}
+
+export const isShinyFilter = (shiny: TargetFilter['shiny']) => shiny === 'star' || shiny === 'square' || shiny === 'either';
 
 export function emptyGroup(): TargetFilter {
   return { shiny: 'either' };
@@ -28,7 +59,9 @@ export function activeFields(f: TargetFilter) {
   const n: string[] = [];
   if (f.shiny && f.shiny !== 'any') n.push('shiny');
   if (f.natures?.length) n.push('natures');
-  if (f.characteristics?.length) n.push('characteristics');
+  if (f.characteristicIds?.length || f.characteristics?.length) n.push('characteristics');
+  if (f.ability !== undefined && f.ability !== 'any') n.push('ability');
+  if (f.gender && f.gender !== 'any') n.push('gender');
   if (ivActive(f)) n.push('iv');
   if (statActive(f)) n.push('stat');
   if (f.height && (f.height[0] > SIZE_RANGE.min || f.height[1] < SIZE_RANGE.max)) n.push('height');
@@ -58,7 +91,10 @@ export function groupParts(f: TargetFilter): Array<{ k: string; label: string; t
   const out: Array<{ k: string; label: string; text: string }> = [];
   out.push({ k: 'shiny', label: '异色', text: SHINY_TEXT[f.shiny ?? 'any'] });
   if (f.natures?.length) out.push({ k: 'natures', label: '性格', text: f.natures.join(' / ') });
-  if (f.characteristics?.length) out.push({ k: 'characteristics', label: '个性', text: f.characteristics.join(' / ') });
+  const labels = f.characteristicIds?.length ? f.characteristicIds.map((id) => characteristicName(id) ?? `#${id}`) : f.characteristics;
+  if (labels?.length) out.push({ k: 'characteristics', label: '个性', text: labels.join(' / ') });
+  if (f.ability !== undefined && f.ability !== 'any') out.push({ k: 'ability', label: '特性', text: ABILITY_TEXT[f.ability] });
+  if (f.gender && f.gender !== 'any') out.push({ k: 'gender', label: '性别', text: GENDER_TEXT[f.gender] });
   if (ivActive(f)) {
     const t = STATS_SHORT.map((s, i) => {
       const r = rangeText(f.ivMin?.[i], f.ivMax?.[i], IV_RANGE.min, IV_RANGE.max);
