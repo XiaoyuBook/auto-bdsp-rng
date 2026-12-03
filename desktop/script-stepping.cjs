@@ -2,6 +2,7 @@
 // control-flow instructions it can pause and resume without replaying input.
 const { setImmediate } = require('node:timers/promises');
 const { performance } = require('node:perf_hooks');
+const path = require('node:path');
 
 const KEYS = new Set('A B X Y L R ZL ZR PLUS MINUS LCLICK RCLICK HOME CAPTURE UP DOWN LEFT RIGHT TOP UP_LEFT UP_RIGHT DOWN_LEFT DOWN_RIGHT UPLEFT UPRIGHT DOWNLEFT DOWNRIGHT TOP_LEFT TOP_RIGHT'.split(' '));
 const STICKS = new Map(Object.entries({ RESET: [128, 128], UP: [128, 0], DOWN: [128, 255], LEFT: [0, 128], RIGHT: [255, 128], UPLEFT: [0, 0], UPRIGHT: [255, 0], DOWNLEFT: [0, 255], DOWNRIGHT: [255, 255] }));
@@ -14,8 +15,29 @@ function signature(node) {
   return JSON.stringify(node, (key, value) => key === 'location' ? undefined : value);
 }
 
-function header(statement) { return statement?.body ? { ...statement, body: [] } : statement; }
-function functions(statements) { return new Map(statements.filter(s => s.node === 'FunctionDeclaration').map(s => [s.name, s])); }
+function header(statement) {
+  if (statement?.node === 'IfStatement') {
+    return { ...statement, branches: statement.branches.map(branch => ({ ...branch, body: [] })), else_body: [] };
+  }
+  return statement?.body ? { ...statement, body: [] } : statement;
+}
+function units(program) { return [...program.ast.libraries, program.ast.main]; }
+function functions(program) {
+  const declarations = new Map();
+  for (const unit of units(program)) {
+    for (const statement of unit.statements) {
+      if (statement.node === 'FunctionDeclaration') declarations.set(statement.name, { statement, unit });
+    }
+  }
+  return declarations;
+}
+function sourceName(source) {
+  if (!source || !path.isAbsolute(source)) return source;
+  return `lib/${path.basename(source)}`;
+}
+function locationInfo(location) {
+  return location && { line: location.line, source: sourceName(location.source) };
+}
 
 function integer(value) {
   if (typeof value !== 'bigint') throw new Error('此操作需要整数。');
@@ -122,8 +144,8 @@ function evaluate(node, scope) {
 }
 
 function supports(program) {
-  if (program.metadata.requires_video || program.ast.libraries.length) return false;
-  const declarations = functions(program.ast.main.statements);
+  if (program.metadata.requires_video) return false;
+  const declarations = functions(program);
   const supported = statements => statements.every(s => {
     switch (s.node) {
       case 'Assignment': return !s.indices.length && (s.operator === '=' || ARITHMETIC.includes(s.operator.slice(0, -1))) && canEvaluate(s.expression);
@@ -131,12 +153,15 @@ function supports(program) {
       case 'ButtonAction': return KEYS.has(s.button) && (!s.duration || canEvaluate(s.duration));
       case 'StickAction': return STICKS.has(s.direction) && (!s.duration || canEvaluate(s.duration));
       case 'ForStatement': return [s.count, s.lower, s.upper, s.step].every(part => part === null || canEvaluate(part)) && supported(s.body);
+      case 'IfStatement': return s.branches.every(branch => canEvaluate(branch.condition) && supported(branch.body)) && supported(s.else_body);
+      case 'WhileStatement': return canEvaluate(s.condition) && supported(s.body);
+      case 'BreakStatement': case 'ContinueStatement': case 'ImportStatement': return true;
       case 'FunctionDeclaration': return s.return_type === 'VOID' && s.parameters.every(p => ['INT', 'BOOL', 'STRING', null].includes(p.type_name)) && supported(s.body);
       case 'CallStatement': return (s.name === 'PRINT' || declarations.has(s.name)) && s.arguments.every(canEvaluate);
       default: return false;
     }
   });
-  return supported(program.ast.main.statements);
+  return units(program).every(unit => supported(unit.statements));
 }
 
 function forLoop(statement, frame) {
@@ -164,10 +189,16 @@ function forLoop(statement, frame) {
 }
 
 function createStepper(program, { controller, acquire, release, interruptSequence, progress, log, pauseReached }) {
-  let root = program.ast.main.statements;
-  let declarations = functions(root);
-  const global = environment(null, root, true);
-  const frames = [{ statements: root, next: 0, scope: global }];
+  let currentProgram = program;
+  let declarations = functions(program);
+  const globals = new Map();
+  const library = environment(null, [], true);
+  const frames = units(program).map(unit => {
+    const scope = unit.library ? library : environment(null, [], true);
+    scope.declare(unit.statements);
+    globals.set(unit.source, scope);
+    return { statements: unit.statements, next: 0, scope };
+  }).reverse();
   const called = new Set();
   const consumed = new WeakMap();
   const heldButtons = new Set();
@@ -194,10 +225,10 @@ function createStepper(program, { controller, acquire, release, interruptSequenc
     const caller = frames.findLast(item => item.call)?.call;
     const loopLine = loop?.parent.statements[loop.index].location.line;
     return {
-      line: frame?.statements[index]?.location.line,
+      ...locationInfo(frame?.statements[index]?.location),
       action, waitLeftMs,
       loop: loop?.loop.limit && loop.loop.limit <= BigInt(Number.MAX_SAFE_INTEGER) ? { i: Number(loop.iteration), n: Number(loop.loop.limit), line: loopLine } : undefined,
-      caller: caller && { line: caller.frame.statements[caller.index].location.line },
+      caller: caller && locationInfo(caller.frame.statements[caller.index].location),
     };
   }
 
@@ -260,7 +291,7 @@ function createStepper(program, { controller, acquire, release, interruptSequenc
   async function executeStatement(s, frame, index) {
     const value = expr => evaluate(expr, frame.scope);
     switch (s.node) {
-      case 'FunctionDeclaration': return;
+      case 'FunctionDeclaration': case 'ImportStatement': return;
       case 'Assignment': {
         progress(trace(frame, index, `设置 ${s.name}`));
         const result = value(s.expression);
@@ -290,6 +321,33 @@ function createStepper(program, { controller, acquire, release, interruptSequenc
         heldSticks.delete(side);
         return;
       }
+      case 'IfStatement': {
+        const selected = s.branches.find(branch => value(branch.condition));
+        const statements = selected?.body ?? s.else_body;
+        if (statements.length) frames.push({ statements, next: 0, scope: environment(frame.scope, statements, frame.scope.defaults) });
+        return;
+      }
+      case 'WhileStatement': {
+        const loop = { limit: null, next: () => Boolean(value(frame.statements[index].condition)) };
+        if (loop.next()) {
+          frame.scope.declare(s.body);
+          frames.push({ statements: s.body, next: 0, scope: frame.scope, loop, parent: frame, index, iteration: 1n });
+        }
+        return;
+      }
+      case 'BreakStatement': case 'ContinueStatement': {
+        let level = s.node === 'BreakStatement' ? s.level : 1;
+        for (let i = frames.length - 1; i >= 0; i--) {
+          if (frames[i].call) break;
+          if (!frames[i].loop || --level !== 0) continue;
+          if (s.node === 'ContinueStatement') {
+            frames.length = i + 1;
+            frames[i].next = frames[i].statements.length;
+          } else frames.length = i;
+          return;
+        }
+        throw new Error('循环控制语句不在有效的循环内。');
+      }
       case 'ForStatement': {
         const loop = forLoop(s, frame);
         if ((loop.limit === null || loop.limit > 0n) && loop.next(1n)) {
@@ -300,10 +358,11 @@ function createStepper(program, { controller, acquire, release, interruptSequenc
       }
       case 'CallStatement': {
         const args = s.arguments.map(value);
-        const declaration = declarations.get(s.name);
-        if (!declaration) { log(format(args[0] ?? '').replace(/\\$/, '')); return; }
-        if (frames.length >= 256) throw new Error('脚本调用层级超过限制。');
-        const scope = environment(global, []);
+        const found = declarations.get(s.name);
+        if (!found) { log(format(args[0] ?? '').replace(/\\$/, '')); return; }
+        const { statement: declaration, unit } = found;
+        if (frames.length >= 256 + globals.size) throw new Error('脚本调用层级超过限制。');
+        const scope = environment(globals.get(unit.source), []);
         declaration.parameters.forEach((parameter, i) => scope.local(parameter.name, parameter.type_name === 'STRING' ? format(args[i]) : args[i]));
         scope.declare(declaration.body);
         called.add(declaration.name);
@@ -321,6 +380,10 @@ function createStepper(program, { controller, acquire, release, interruptSequenc
         check();
         const frame = frames.at(-1);
         if (frame.next === frame.statements.length) {
+          if (frame.loop && !frame.statements.length) {
+            await checkpoint(frame.parent, frame.index);
+            if (frame.statements.length) continue;
+          }
           if (frame.loop?.next(frame.iteration + 1n)) {
             frame.iteration++;
             frame.next = 0;
@@ -336,7 +399,11 @@ function createStepper(program, { controller, acquire, release, interruptSequenc
         await executeStatement(statement, frame, index);
       }
     } catch (error) {
-      if (error !== CANCELLED && location) error.line ??= location.line;
+      if (error !== CANCELLED && location) {
+        const info = locationInfo(location);
+        error.line ??= info.line;
+        error.source ??= info.source;
+      }
       throw error;
     } finally { if (owner) await release(owner); }
   }
@@ -353,17 +420,27 @@ function createStepper(program, { controller, acquire, release, interruptSequenc
         const next = after[index];
         if (signature(header(old)) !== signature(header(next))) throw new Error('请只修改尚未执行的语句。');
         if (old.body) merge(old.body, next.body);
+        if (old.node === 'IfStatement') {
+          old.branches.forEach((branch, i) => merge(branch.body, next.branches[i].body));
+          merge(old.else_body, next.else_body);
+        }
       }
     }
 
-    const replacement = program.ast.main.statements;
-    const nextFunctions = functions(replacement);
-    merge(root, replacement);
+    const beforeUnits = units(currentProgram);
+    const afterUnits = units(program);
+    if (beforeUnits.length !== afterUnits.length || beforeUnits.some((unit, i) => unit.source !== afterUnits[i].source)) {
+      throw new Error('暂停时不能更换脚本库。');
+    }
+    beforeUnits.forEach((unit, i) => merge(unit.statements, afterUnits[i].statements));
+    const nextFunctions = functions(program);
     for (const name of called) {
       const before = declarations.get(name);
       const after = nextFunctions.get(name);
-      if (signature(header(before)) !== signature(header(after))) throw new Error('请保留已调用函数的声明。');
-      merge(before.body, after.body);
+      if (before.unit.source !== after?.unit.source || signature(header(before.statement)) !== signature(header(after.statement))) {
+        throw new Error('请保留已调用函数的声明。');
+      }
+      merge(before.statement.body, after.statement.body);
     }
     const active = frames.map(frame => {
       const next = updates.get(frame.statements);
@@ -375,7 +452,7 @@ function createStepper(program, { controller, acquire, release, interruptSequenc
       frame.statements = next;
     }
     for (const [before, after] of updates) consumed.set(after, consumed.get(before) || 0);
-    root = replacement;
+    currentProgram = program;
     declarations = nextFunctions;
   }
 

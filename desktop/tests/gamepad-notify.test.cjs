@@ -370,3 +370,42 @@ test('QQ binding uses the gateway and only saves a matching current code for the
   await service.request('notify.startQqBinding', { kind: 'user' });
   assert.equal((await service.request('notify.cancelQqBinding')).status, 'cancelled');
 });
+
+
+test('background keyboard only applies fresh input and standby releases output and ends recording', async t => {
+  let focused = true;
+  let allowed = true;
+  let send;
+  let stops = 0;
+  let recordingStops = 0;
+  const { service, calls } = await fixture(t, {
+    canUseManual: () => allowed,
+    isAppFocused: () => focused,
+    onStandby: () => { recordingStops++; },
+    keyboardSource: (_keys, sample) => { send = (...keys) => sample(new Set(keys)); return () => { stops++; }; },
+  });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(await service.request('controller.getKeyboard'), { enabled: false, available: true });
+  assert.deepEqual(await service.request('controller.setKeyboard', { enabled: true }), { enabled: true, available: true });
+  send('l'); await settle();
+  focused = false;
+  send('l'); await settle();
+  assert.deepEqual(calls, []);
+  send(); await settle();
+  send('l'); await settle();
+  assert.deepEqual(calls.at(-1), ['controller.key', { key: 'A', pressed: true }]);
+  allowed = false;
+  send('l'); await settle();
+  assert.deepEqual(calls.at(-1), ['controller.key', { key: 'A', pressed: false }]);
+  allowed = true;
+  send('l'); await settle();
+  assert.equal(calls.length, 2);
+  await service.request('controller.stick', { side: 'RS', x: 0, y: 128 });
+  assert.deepEqual(calls.at(-1), ['controller.stick', { side: 'RS', x: 0, y: 128 }]);
+  await service.request('controller.standby');
+  send('q'); await settle();
+  assert.equal(stops, 1);
+  assert.equal(recordingStops, 1);
+  assert.deepEqual(calls.at(-1), ['controller.release', {}]);
+  assert.deepEqual(await service.request('controller.getKeyboard'), { enabled: false, available: true });
+});

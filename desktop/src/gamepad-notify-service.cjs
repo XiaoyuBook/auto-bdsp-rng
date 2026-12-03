@@ -2,6 +2,7 @@ const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { createQqNotify } = require('./qq-notify-service.cjs');
+const { startKeyboard } = require('./gamepad-keyboard.cjs');
 
 const PROJECT = 'XiaoyuBook/auto-bdsp-rng';
 const RELEASE_PAGE = `https://github.com/${PROJECT}/releases`;
@@ -89,6 +90,7 @@ function latestDesktopRelease(releases) {
 
 function createGamepadNotify({ devices, userData, app, Notification, shell, fetchRelease = globalThis.fetch,
   notificationTimeoutMs = 4_000, updateTimeoutMs = 8_000, canUseManual = () => true,
+  onStandby = () => {}, isAppFocused = () => true, keyboardSource = process.platform === 'win32' ? startKeyboard : null,
   safeStorage, nativeImage, frames, log, qqOptions }) {
   const keymapFile = path.join(userData, 'controller-keymap.json');
   const notifyFile = path.join(userData, 'notifications.json');
@@ -101,13 +103,103 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
   let releasePage = RELEASE_PAGE;
   let updateCheck;
 
+  const rendererButtons = new Set();
+  const keyboardButtons = new Set();
+  const suppressed = new Set();
+  let stopKeyboard;
+  let sample = new Set();
+  let pendingSample = false;
+  let manualQueue = Promise.resolve();
+  let keyboardGeneration = 0;
+
+  function queueManual(action) {
+    const next = manualQueue.then(action);
+    manualQueue = next.catch(() => {});
+    return next;
+  }
+
+  function manualAvailable() {
+    const controller = devices.getState?.().easycon;
+    return canUseManual() && (!controller || (controller.status === 'connected' && !controller.busyBy));
+  }
+
+  async function changeButton(source, key, pressed) {
+    const other = source === rendererButtons ? keyboardButtons : rendererButtons;
+    if (source.has(key) === pressed && source === keyboardButtons) return;
+    if (!other.has(key)) await devices.request('controller.key', { key, pressed });
+    if (pressed) source.add(key);
+    else source.delete(key);
+  }
+
   function release() {
-    return devices.request('controller.release', {});
+    return queueManual(async () => {
+      for (const key of sample) suppressed.add(key);
+      rendererButtons.clear();
+      keyboardButtons.clear();
+      await devices.request('controller.release', {});
+    });
+  }
+
+  function keyboardState() {
+    return { enabled: Boolean(stopKeyboard), available: Boolean(keyboardSource) };
+  }
+
+  function discardKeyboard() {
+    ++keyboardGeneration;
+    stopKeyboard?.();
+    stopKeyboard = undefined;
+    sample = new Set();
+    suppressed.clear();
+  }
+
+  function updateSample(keys) {
+    sample = keys;
+    if (pendingSample) return;
+    pendingSample = true;
+    void queueManual(async () => {
+      pendingSample = false;
+      const current = sample;
+      for (const key of suppressed) if (!current.has(key)) suppressed.delete(key);
+      const canSend = stopKeyboard && !isAppFocused() && manualAvailable();
+      if (!canSend) for (const key of current) suppressed.add(key);
+      const desired = new Set(canSend ? [...current].filter(key => !suppressed.has(key)).map(key => mapping[key]).filter(Boolean) : []);
+      for (const key of keyboardButtons) if (!desired.has(key)) await changeButton(keyboardButtons, key, false);
+      for (const key of desired) {
+        if (!stopKeyboard || isAppFocused() || !manualAvailable()) break;
+        await changeButton(keyboardButtons, key, true);
+      }
+    }).catch(() => { keyboardButtons.clear(); });
+  }
+
+  function enableKeyboard() {
+    if (!keyboardSource) throw new Error('此平台不支持后台键盘控制。');
+    const generation = ++keyboardGeneration;
+    let first = true;
+    stopKeyboard = keyboardSource(Object.keys(mapping), keys => {
+      if (generation !== keyboardGeneration) return;
+      if (first) for (const key of keys) suppressed.add(key);
+      first = false;
+      updateSample(keys);
+    }, error => {
+      if (generation !== keyboardGeneration) return;
+      discardKeyboard();
+      void release().catch(() => {});
+      log?.({ source: 'easycon', level: 'warn', message: error.message });
+    });
+  }
+
+  async function standby() {
+    discardKeyboard();
+    try { await release(); }
+    finally { await onStandby(); }
   }
 
   function onDeviceLost(role) {
-    // devices clears manual input and resets the controller on serial disconnect.
-    if (role === 'video') void release().catch(() => {});
+    if (role === 'controller') {
+      discardKeyboard();
+      rendererButtons.clear();
+      keyboardButtons.clear();
+    } else if (role === 'video') void release().catch(() => {});
   }
 
   function showNotification(title, body) {
@@ -184,14 +276,40 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
         const { key, pressed } = payload;
         if (!BUTTONS.has(key) || typeof pressed !== 'boolean') throw new Error('按键或按键状态无效。');
         if (pressed && !canUseManual()) throw new Error('伊机控正在被自动任务使用。');
-        return devices.request(command, { key, pressed });
+        return queueManual(() => {
+          if (pressed && !canUseManual()) throw new Error('伊机控正在被自动任务使用。');
+          return changeButton(rendererButtons, key, pressed);
+        });
+      }
+      case 'controller.stick': {
+        const { side, x, y } = payload;
+        if (!['LS', 'RS'].includes(side) || ![x, y].every(value => Number.isInteger(value) && value >= 0 && value <= 255)) {
+          throw new Error('摇杆位置无效。');
+        }
+        return queueManual(() => {
+          if ((x !== 128 || y !== 128) && !canUseManual()) throw new Error('伊机控正在被自动任务使用。');
+          return devices.request(command, { side, x, y });
+        });
       }
       case 'controller.release': return release();
+      case 'controller.standby': return standby();
+      case 'controller.getKeyboard': return keyboardState();
+      case 'controller.setKeyboard': {
+        if (typeof payload.enabled !== 'boolean') throw new Error('键盘控制设置无效。');
+        if (!payload.enabled && stopKeyboard) await standby();
+        else if (payload.enabled && !stopKeyboard) enableKeyboard();
+        return keyboardState();
+      }
       case 'controller.getKeymap': return { mapping: { ...mapping } };
       case 'controller.saveKeymap': {
         const next = normalizeMapping(payload.mapping);
         saveJson(keymapFile, { mapping: next });
         mapping = next;
+        if (stopKeyboard) {
+          discardKeyboard();
+          await release();
+          enableKeyboard();
+        }
         return { mapping: { ...mapping } };
       }
       case 'notify.test': return showNotification('Auto BDSP RNG', '这是一条测试通知。');
@@ -231,7 +349,12 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
     }
   }
 
-  return { request, release, onDeviceLost, onEvent, close: qq.close };
+  async function close() {
+    try { await standby(); }
+    finally { await qq.close(); }
+  }
+
+  return { request, release, onDeviceLost, onEvent, close };
 }
 
 module.exports = { createGamepadNotify };

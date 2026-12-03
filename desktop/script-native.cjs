@@ -91,7 +91,7 @@ function runNative(executable, config, handlers) {
       void pipeline.then(() => {
         if (stopping) resolve();
         else if (error) reject(error);
-        else if (result?.status === 'failed') reject(Object.assign(new Error(result.message || '原生脚本运行失败。'), { line: result.line }));
+        else if (result?.status === 'failed') reject(Object.assign(new Error(result.message || '原生脚本运行失败。'), { line: result.line, source: result.source, column: result.column }));
         else if (result?.status === 'completed' || result?.status === 'cancelled') resolve();
         else reject(new Error(stderr || `原生脚本进程意外退出（${code ?? signal}）。`));
       }, reject);

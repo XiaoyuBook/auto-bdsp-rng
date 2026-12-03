@@ -6,18 +6,19 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { test } = require('node:test');
 const { RuntimeClient } = require('../runtime-client.cjs');
 const { createScripts } = require('../scripts-service.cjs');
+const { createStorage } = require('../script-storage.cjs');
 
 const executable = process.env.AUTO_POKE_RUNTIME || path.join(__dirname, '..', 'runtime', 'poke-runtime.exe');
 const native = { skip: !existsSync(executable) && '请先准备 poke-runtime.exe' };
 
-async function fixture(t, controller = {}) {
+async function fixture(t, controller = {}, options = {}) {
   const root = await fs.mkdtemp(path.join(__dirname, '..', '.test-output', 'scripts-').replace(/\\/g, path.sep));
   const userData = path.join(root, 'user');
   const existingRoot = path.join(root, 'original');
   await fs.mkdir(existingRoot);
   const events = [];
   const logs = [];
-  const service = createScripts({ executable, controller, emit: event => events.push(event), log: entry => logs.push(entry), userData, existingRoot });
+  const service = createScripts({ executable, controller, emit: event => events.push(event), log: entry => logs.push(entry), userData, existingRoot, ...options });
   t.after(async () => {
     await service.close();
     await controller.close?.();
@@ -166,7 +167,7 @@ test('hot edit inside a function preserves arguments and active FOR scope', nati
   await service.request('scripts.pause');
   const { state } = await until(events, e => e.state?.status === 'paused');
   assert.deepEqual(state.loop, { i: 1, n: 2, line: 5 });
-  assert.deepEqual(state.caller, { line: 6 });
+  assert.deepEqual(state.caller, { line: 6, source: 'function.ecs' });
   assert.deepEqual(await service.request('scripts.resume', { text: text.replace('PRINT $n', '$result = $n + 10\nPRINT $result') }), { ok: true });
   await until(events, e => e.state?.status === 'idle');
   assert.deepEqual(logs.map(e => e.message), ['11', '12', 'done']);
@@ -187,7 +188,7 @@ test('repeated edits remap active function and loop positions and insert a loop 
   events.length = 0;
   await service.request('scripts.pause');
   const { state } = await until(events, e => e.state?.status === 'paused');
-  assert.deepEqual(state.caller, { line: 8 });
+  assert.deepEqual(state.caller, { line: 8, source: 'remap.ecs' });
   assert.deepEqual(state.loop, { i: 1, n: 1, line: 7 });
   assert.equal((await service.request('scripts.resume', { text: first.replace('PRINT "old"', 'PRINT "new"\nPRINT "end"') })).ok, true);
   await until(events, e => e.state?.status === 'idle');
@@ -222,7 +223,7 @@ test('advanced scripts use the native host and failure or stop releases control'
   await ensureOutput();
   const controller = await mockController();
   const { service, events, logs } = await fixture(t, controller);
-  await service.request('scripts.run', { path: 'advanced.ecs', text: 'IF TRUE\nPRINT "native"\nA DOWN\nWAIT 20000\nENDIF' });
+  await service.request('scripts.run', { path: 'advanced.ecs', text: '$items = [1, 2]\nPRINT "native"\nA DOWN\nWAIT 20000' });
   assert.equal((await until(events, e => e.state?.status === 'running')).state.canPause, false);
   await assert.rejects(service.request('scripts.pause'), /只支持停止/);
   await until(logs, e => e.message.trim() === 'native');
@@ -337,4 +338,123 @@ test('recording appends accepted manual transitions with waits and closes open b
     ['A DOWN'], ['WAIT 30', 'B DOWN'], ['WAIT 30', 'A UP'], ['B UP'], ['Y DOWN'], ['Y UP'],
   ]);
   assert.equal(events.at(-1).state.recording, 'off');
+});
+
+
+test('existing scripts may use EXE-neighbor lib and .IL without overwriting legacy files', async t => {
+  await ensureOutput();
+  const { userData, root, existingRoot } = await fixture(t);
+  const legacyRoot = path.join(root, 'legacy');
+  await fs.mkdir(path.join(legacyRoot, 'script'), { recursive: true });
+  await fs.mkdir(path.join(legacyRoot, 'lib'));
+  const legacyScript = path.join(legacyRoot, 'script', '测种.txt');
+  const legacyLabel = path.join(legacyRoot, 'script', '对话.IL');
+  await fs.writeFile(legacyScript, 'IMPORT "helper.ecs"\r\nWAIT 1\r\n');
+  await fs.writeFile(legacyLabel, Buffer.from([1, 2, 3]));
+  await fs.writeFile(path.join(legacyRoot, 'lib', 'helper.ecs'), 'FUNC hello()\nENDFUNC');
+  const storage = createStorage({ userData, existingRoot, legacyRoot });
+  assert.equal((await storage.list()).some(script => script.path === '测种.txt'), true);
+  assert.match((await storage.read('测种.txt')).text, /IMPORT "helper.ecs"/);
+  const staged = await storage.stage('测种.txt');
+  try {
+    assert.deepEqual(await fs.readFile(path.join(staged.root, 'ImgLabel', '对话.IL')), Buffer.from([1, 2, 3]));
+    assert.match(await fs.readFile(path.join(staged.root, 'lib', 'helper.ecs'), 'utf8'), /FUNC hello/);
+  } finally { await staged.close(); }
+  await storage.save('测种.txt', 'WAIT 2');
+  assert.equal((await storage.read('测种.txt')).text, 'WAIT 2');
+  assert.equal(await fs.readFile(legacyScript, 'utf8'), 'IMPORT "helper.ecs"\r\nWAIT 1\r\n');
+  assert.deepEqual(await fs.readFile(legacyLabel), Buffer.from([1, 2, 3]));
+});
+
+test('pauses inside an imported IF/WHILE call and resumes an edited unexecuted suffix', native, async t => {
+  await ensureOutput();
+  const controller = await mockController();
+  const { service, events, logs, existingRoot } = await fixture(t, controller);
+  await fs.mkdir(path.join(existingRoot, 'lib'));
+  await fs.writeFile(path.join(existingRoot, 'lib', 'helper.ecs'), [
+    'FUNC held()', '$n = 0', 'WHILE $n < 2', '$n += 1', 'IF $n == 1', 'A DOWN', 'WAIT 250', 'A UP', 'ENDIF', 'END', 'ENDFUNC',
+  ].join('\n'));
+  const text = 'IMPORT "helper.ecs"\nheld()\nPRINT "before edit"';
+  await service.request('scripts.run', { path: 'import.ecs', text });
+  await until(events, e => e.state?.source === 'lib/helper.ecs' && e.state?.line === 7 && e.state.waitLeftMs > 0);
+  await service.request('scripts.pause');
+  const { state } = await until(events, e => e.state?.status === 'paused');
+  assert.equal(state.source, 'lib/helper.ecs');
+  assert.equal(state.line, 7);
+  assert.ok(state.waitLeftMs > 0 && state.waitLeftMs <= 250);
+  assert.deepEqual(state.caller, { line: 2, source: 'import.ecs' });
+  assert.equal((await controller.call('controller.status')).report.buttons, 0);
+  const edited = text.replace('before edit', 'after edit');
+  assert.deepEqual(await service.request('scripts.resume', { text: edited }), { ok: true });
+  await until(events, e => e.state?.status === 'idle');
+  assert.deepEqual(logs.map(e => e.message), ['after edit']);
+});
+
+test('reports compile and runtime errors at the imported source line without exposing the staging directory', native, async t => {
+  await ensureOutput();
+  const controller = await mockController();
+  const { service, events, existingRoot } = await fixture(t, controller);
+  await fs.mkdir(path.join(existingRoot, 'lib'));
+  const helper = path.join(existingRoot, 'lib', 'helper.ecs');
+  const text = 'IMPORT "helper.ecs"\nbroken()';
+  await fs.writeFile(helper, 'FUNC broken()\nWAIT -1\nENDFUNC');
+  await service.request('scripts.run', { path: 'errors.ecs', text });
+  const runtimeError = (await until(events, e => e.state?.status === 'error')).state.error;
+  assert.equal(runtimeError.file, 'lib/helper.ecs');
+  assert.equal(runtimeError.line, 2);
+  events.length = 0;
+  await fs.writeFile(helper, 'FUNC broken()\nWAIT');
+  await assert.rejects(service.request('scripts.run', { path: 'errors.ecs', text }));
+  const compileError = (await until(events, e => e.state?.status === 'error')).state.error;
+  assert.equal(compileError.file, 'lib/helper.ecs');
+  assert.doesNotMatch(compileError.message, /script-run-/);
+});
+
+test('comments mentioning TesserDetect do not require a video source', native, async t => {
+  await ensureOutput();
+  const controller = await mockController();
+  const { service, events } = await fixture(t, controller);
+  for (const text of ['WAIT 1', '# TesserDetect\nWAIT 1']) {
+    events.length = 0;
+    await service.request('scripts.run', { path: 'wait.ecs', text });
+    await until(events, e => e.state?.status === 'idle');
+    assert.equal(events.some(e => e.state?.status === 'error'), false);
+  }
+});
+
+test('standby or repeated controller disconnect closes a pending stick and button exactly once', async t => {
+  await ensureOutput();
+  const { events, service } = await fixture(t);
+  for (const terminate of [() => service.request('scripts.record', { action: 'stop' }), () => service.onDeviceLost('controller')]) {
+    events.length = 0;
+    await service.request('scripts.record', { action: 'start' });
+    service.onManualInput({ key: 'A', pressed: true, ts: 20 });
+    service.onManualInput({ side: 'LS', x: 128, y: 0, ts: 30 });
+    await terminate();
+    await terminate();
+    assert.deepEqual(events.filter(event => event.type === 'script.recorded').flatMap(event => event.lines),
+      ['A DOWN', 'WAIT 10', 'LS 90', 'A UP', 'LS RESET']);
+    assert.equal(events.filter(event => event.state?.recording === 'off').length, 1);
+  }
+});
+
+
+test('manual vision only requires a frame for evaluated statements and releases held input on failure', {
+  skip: !process.env.AUTO_BDSP_TEST_DEFER_VIDEO || native.skip,
+}, async t => {
+  await ensureOutput();
+  const controller = await mockController();
+  const { service, events } = await fixture(t, controller);
+  const status = () => controller.call('controller.status');
+  await service.request('scripts.run', { path: 'skip.ecs', text: 'IF FALSE\n$image = @未使用\n$text = OCR(0,0,1,1,"en")\nENDIF\nA 1' });
+  await until(events, event => event.state?.status === 'idle');
+  assert.equal(events.some(event => event.state?.status === 'error'), false);
+  events.length = 0;
+  await service.request('scripts.run', { path: 'missing.ecs', text: 'A DOWN\n$text = OCR(0,0,1,1,"en")\nB DOWN' });
+  const error = (await until(events, event => event.state?.status === 'error')).state.error;
+  assert.equal(error.line, 2);
+  assert.equal(error.file, 'missing.ecs');
+  assert.match(error.message, /连接视频源/);
+  assert.equal((await status()).report.buttons, 0);
+  assert.equal((await status()).owned, false);
 });

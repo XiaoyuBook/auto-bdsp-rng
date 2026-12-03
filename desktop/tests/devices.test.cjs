@@ -410,3 +410,31 @@ test('native synthetic video and mock controller work through device service', {
   assert.throws(() => devices.frames.get(restored), { code: 'FRAME_EXPIRED' });
   assert.ok(clients.video.child);
 });
+
+
+test('native stick output is neutralized before controller takeover', { skip: process.platform !== 'win32' ||
+  !existsSync(process.env.AUTO_POKE_RUNTIME || executable) }, async t => {
+  const binary = process.env.AUTO_POKE_RUNTIME || executable;
+  const events = [], inputs = [];
+  const devices = createDevices({ createClient: role => new RuntimeClient({ executable: binary, role, testMode: true }),
+    emit: event => events.push(event), onManualInput: input => inputs.push(input) });
+  t.after(() => devices.close());
+  await devices.request('devices.connectEasyCon', { port: 'mock' });
+  await devices.request('controller.key', { key: 'A', pressed: true });
+  await devices.request('controller.stick', { side: 'LS', x: 48, y: 61 });
+  const latest = () => events.findLast(event => event.type === 'controller.output');
+  assert.deepEqual(latest().buttons, ['A']);
+  assert.deepEqual(latest().sticks.LS, { x: 48, y: 61 });
+  const { owner } = await devices.controller.call('controller.acquire');
+  assert.deepEqual(latest().buttons, []);
+  assert.deepEqual(latest().sticks.LS, { x: 128, y: 128 });
+  assert.deepEqual(inputs.map(({ ts, ...input }) => input), [
+    { key: 'A', pressed: true }, { side: 'LS', x: 48, y: 61 },
+    { key: 'A', pressed: false }, { side: 'LS', x: 128, y: 128 },
+  ]);
+  await devices.controller.call('controller.release', { owner });
+  await devices.request('controller.stick', { side: 'RS', x: 255, y: 128 });
+  assert.deepEqual(latest().sticks.RS, { x: 255, y: 128 });
+  await devices.request('controller.release');
+  assert.deepEqual(latest().sticks.RS, { x: 128, y: 128 });
+});

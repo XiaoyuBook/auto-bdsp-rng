@@ -152,12 +152,13 @@ function params(text) {
   return Object.fromEntries(entries);
 }
 
-function createStorage({ userData, existingRoot, readOnly = false }) {
+function createStorage({ userData, existingRoot, legacyRoot, readOnly = false }) {
   const dataRoot = path.resolve(userData);
   const edited = path.join(dataRoot, 'script-overrides');
   const original = existingRoot ? path.resolve(existingRoot) : null;
+  const legacy = !readOnly && legacyRoot ? path.resolve(legacyRoot) : null;
+  const roots = [...new Set((readOnly ? [original] : [edited, legacy && path.join(legacy, 'script'), original]).filter(Boolean))];
   let pendingWrites = Promise.resolve();
-  const roots = (readOnly ? [original] : [edited, original]).filter(Boolean);
 
   async function find(relative) {
     const parts = scriptPath(relative).split('/');
@@ -232,16 +233,23 @@ function createStorage({ userData, existingRoot, readOnly = false }) {
       let totalBytes = 0;
       for (const [folder, extension] of [['lib', /\.ecs$/i], ['ImgLabel', /\.il$/i]]) {
         const subdir = [...parent, folder];
+        const sources = roots.map(source => [source, subdir]);
+        if (legacy) sources.push([legacy, [folder]]);
+        // Legacy projects may keep .IL files alongside the scripts or the EXE.
+        if (folder === 'ImgLabel') {
+          sources.push(...roots.map(source => [source, parent]));
+          if (legacy) sources.push([legacy, []]);
+        }
         const copied = new Set();
-        for (const source of roots) {
-          const directory = await inside(source, subdir, { directory: true });
+        for (const [source, parts] of sources) {
+          const directory = await inside(source, parts, { directory: true });
           if (!directory) continue;
           for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
             if (!extension.test(entry.name) || entry.name.startsWith('.') || INVALID_PART.test(entry.name)) continue;
             if (entry.isSymbolicLink()) throw new Error('脚本的库或图像标签不能使用链接。');
             const name = entry.name.toLowerCase();
             if (!entry.isFile() || copied.has(name)) continue;
-            const safeFile = await inside(source, [...subdir, entry.name]);
+            const safeFile = await inside(source, [...parts, entry.name]);
             if (!safeFile) continue;
             const bytes = await readFile(safeFile, folder === 'lib' ? MAX_TEXT : 8 * MAX_TEXT);
             totalBytes += bytes.length;
