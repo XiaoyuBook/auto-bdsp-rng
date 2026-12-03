@@ -1,227 +1,340 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { Candidate, RoundSummary, StopReport, TimelineItem } from '../contract/types';
-import { api, openLog, useStore } from '../store';
+import { api, openLog, toast, useStore } from '../store';
 import { I } from '../ui/icons';
 import { IvCell, Seed, Seg, Shiny, Sprite } from '../ui/common';
-import { OUTCOME, Timeline } from '../ui/run';
-import { copyText, downloadText, fmtClock, fmtInt } from '../lib/format';
+import { OUTCOME, Timeline, phaseName } from '../ui/run';
+import { fmtClock, fmtInt } from '../lib/format';
 import { errorText } from '../lib/frames';
-import { isDesktop } from '../desktop/backend';
 import { spName } from '../data/game';
+import './records.css';
+
+const PER_PAGE = 100;
+
+type RoundKey = Pick<RoundSummary, 'runId' | 'round'>;
+type RecordScope = Partial<RoundKey> & { candidateId?: string };
 
 export function RecordsPage() {
   const nav = useStore((s) => s.nav);
-  const task = useStore((s) => s.task);
-  const [rounds, setRounds] = useState<RoundSummary[]>([]);
-  const [sel, setSel] = useState<{ runId: string; round: number } | null>(null);
-  const [cands, setCands] = useState<Candidate[]>([]);
-  const [tl, setTl] = useState<TimelineItem[]>([]);
-  const [hl, setHl] = useState<string | null>(null);
-  const [filter, setFilter] = useState<'all' | 'issue'>('all');
-  const [q, setQ] = useState('');
-  const [error, setError] = useState('');
-  const [report, setReport] = useState<StopReport | null>(null);
-  const [page, setPage] = useState(0);
-  const [total, setTotal] = useState(0);
-  const [refresh, setRefresh] = useState(0);
-  const [clearing, setClearing] = useState(false);
-  const perPage = 100;
+  const { runId, round, candidate } = nav.params ?? {};
+  return <RecordsView key={nav.seq} initialRun={typeof runId === 'string' ? runId : undefined}
+    initialRound={typeof round === 'number' ? round : undefined} initialCandidate={typeof candidate === 'string' ? candidate : undefined} />;
+}
+
+function RecordsView({ initialRun, initialRound, initialCandidate }: { initialRun?: string; initialRound?: number; initialCandidate?: string }) {
+  const task = useStore((s) => s.task, (a, b) => a?.status === b?.status && a?.summary === b?.summary && a?.locked === b?.locked);
   const connected = useStore((s) => s.connected);
+  const [rounds, setRounds] = useState<RoundSummary[]>([]);
+  const [picked, setPicked] = useState<RoundKey | undefined>(
+    initialRun !== undefined && initialRound !== undefined ? { runId: initialRun, round: initialRound } : undefined,
+  );
+  const [filter, setFilter] = useState<'all' | 'issue'>('all');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [refresh, setRefresh] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const pickedRound = rounds.find(({ runId, round }) => runId === picked?.runId && round === picked?.round);
+  const current = pickedRound ?? (picked ? undefined : rounds.find((r) => r.runId === initialRun) ?? rounds[0]);
+  const visibleRounds = filter === 'all' ? rounds : rounds.filter((r) => !['notShiny', 'running', 'named'].includes(r.outcome));
+  const groupedRounds = new Map<string, RoundSummary[]>();
+  for (const row of visibleRounds) {
+    const group = groupedRounds.get(row.runId) ?? [];
+    if (!groupedRounds.has(row.runId)) groupedRounds.set(row.runId, group);
+    group.push(row);
+  }
 
   useEffect(() => {
     if (!connected) return;
     let active = true;
     api().request('records.rounds', {}).then((rows) => {
-      if (!active) return;
-      const latestFirst = [...rows].sort((a, b) => b.startedAt - a.startedAt || b.round - a.round);
-      setRounds(latestFirst);
-      setSel((current) => {
-        if (current && latestFirst.some((row) => row.runId === current.runId && row.round === current.round)) return current;
-        const { runId, round } = nav.params ?? {};
-        if (typeof runId === 'string' && typeof round === 'number') return current;
-        const latest = typeof runId === 'string' ? latestFirst.find((row) => row.runId === runId) : latestFirst[0];
-        return latest ? { runId: latest.runId, round: latest.round } : null;
-      });
+      if (active) setRounds([...rows].sort((a, b) => b.startedAt - a.startedAt || b.round - a.round));
     }).catch((err: unknown) => { if (active) setError(errorText(err)); });
     return () => { active = false; };
-  }, [connected, nav.seq, task?.summary, task?.status, refresh]);
+  }, [connected, task?.summary, task?.status, refresh]);
 
-  useEffect(() => {
-    const { runId, round, candidate } = nav.params ?? {};
-    setSel(typeof runId === 'string' && typeof round === 'number' ? { runId, round } : null);
-    setHl(typeof candidate === 'string' ? candidate : null);
-    setPage(0);
-    setQ('');
-    setFilter('all');
-    setError('');
-  }, [nav.seq]);
-
-  useEffect(() => {
-    if (!sel) { setReport(null); setTl([]); return; }
-    let active = true;
-    setReport(null);
-    setTl([]);
-    api().request('records.timeline', sel).then((rows) => { if (active) setTl(rows); })
-      .catch((err: unknown) => { if (active) setError(errorText(err)); });
-    api().request('records.stopReport', sel).then((result) => { if (active) setReport(result); })
-      .catch((err: unknown) => { if (active) setError(errorText(err)); });
-    return () => { active = false; };
-  }, [sel, task?.status]);
-
-  useEffect(() => {
-    if (!sel) { setCands([]); setTotal(0); return; }
-    let active = true;
-    setCands([]);
-    async function load() {
-      if (!sel) return;
-      if (hl && page === 0) {
-        const target = await api().request('records.candidates', { ...sel, offset: 0, limit: 1, candidateId: hl });
-        if (!active) return;
-        const location = Math.floor((target.foundIndex ?? 0) / perPage);
-        if (location > 0) { setPage(location); return; }
-      }
-      const result = await api().request('records.candidates', { ...sel, offset: page * perPage, limit: perPage });
-      if (!active) return;
-      setCands(result.rows);
-      setTotal(result.total);
-    }
-    load().catch((err: unknown) => { if (active) setError(errorText(err)); });
-    return () => { active = false; };
-  }, [sel, task?.summary?.candidateCount, task?.status, hl, page]);
-
-  useEffect(() => {
-    if (!hl || !cands.length) return;
-    const timeout = window.setTimeout(() => {
-      document.querySelector(`[data-cid="${CSS.escape(hl)}"]`)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    }, 100);
-    return () => clearTimeout(timeout);
-  }, [hl, cands]);
-
-  const clearRecords = async () => {
-    if (!confirm('清空当前会话的轮次记录？')) return;
-    setClearing(true);
+  const transfer = async (kind: 'copy' | 'export', scope: RecordScope) => {
+    setBusy(true);
     setError('');
     try {
-      await api().request('records.clear', {});
-      setSel(null);
-      setHl(null);
-      setPage(0);
-      setRefresh((value) => value + 1);
-    } catch (err) { setError(errorText(err)); }
-    finally { setClearing(false); }
+      const result = await api().request(kind === 'copy' ? 'records.copy' : 'records.export', scope);
+      if (!result.cancelled) toast(`已${kind === 'copy' ? '复制' : '导出'} ${fmtInt(result.rows)} 条记录`, 'good');
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const cur = rounds.find((r) => r.runId === sel?.runId && r.round === sel?.round);
-  const shownRounds = useMemo(() => rounds.filter((r) => filter === 'all' || !['notShiny', 'running', 'named'].includes(r.outcome)), [rounds, filter]);
-  const shownCands = cands.filter((c) => !q || String(c.adv).startsWith(q) || c.nature.includes(q) || c.pid.startsWith(q.toUpperCase()));
-  const runs = [...new Set(rounds.map((r) => r.runId))];
+  const clearRecords = async () => {
+    if (!confirm('清空当前会话的历史轮次？正在运行的任务及其记录将保留。')) return;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const result = await api().request('records.clear', {});
+      const remaining = await api().request('records.rounds', {});
+      setRounds(remaining);
+      if (picked && !remaining.some((row) => row.runId === picked.runId && row.round === picked.round)) setPicked(undefined);
+      setNotice(`已清空 ${fmtInt(result.cleared)} 轮历史记录`);
+      setRefresh((value) => value + 1);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
-    <div className="page wide" style={{ height: '100%', display: 'flex', flexDirection: 'column', paddingBottom: 12 }}>
-      <div className="page-h">
+    <div className="page wide records-page">
+      <div className="page-h records-heading">
         <h1>轮次记录</h1>
         <span className="sub">当前会话的 Seed、候选和结果。</span>
         <span className="sp" />
-        {isDesktop && <button className="btn danger sm" disabled={clearing || !rounds.length || (!!task && task.status !== 'stopped')} onClick={clearRecords}>清空记录</button>}
+        <div className="row wrap">
+          <TransferButtons scope={{}} label="会话" disabled={busy || !rounds.length} transfer={transfer} />
+          <button className="btn danger sm" disabled={busy || !rounds.length} onClick={clearRecords}>清空历史记录</button>
+        </div>
       </div>
+      {notice && <div className="dim" role="status">{notice}</div>}
       {error && <div className="callout warn" role="alert">{error}</div>}
-      <div className="split" style={{ flex: 1, minHeight: 0 }}>
-        <div className="card" style={{ display: 'flex', flexDirection: 'column', minHeight: 0 }}>
-          <div className="card-h"><Seg value={filter} onChange={setFilter} options={[{ v: 'all', l: '全部' }, { v: 'issue', l: '需关注' }]} /><span className="sp" /><span className="dim num" style={{ fontSize: 12 }}>{rounds.length} 轮</span></div>
-          <div className="list" style={{ overflow: 'auto', padding: 6 }} data-testid="round-list">
-            {runs.map((run) => (
-              <div key={run}>
-                <div className="picker-g">运行 <span className="mono">{run}</span></div>
-                {shownRounds.filter((r) => r.runId === run).map((r) => {
-                  const o = OUTCOME[r.outcome] ?? { l: r.outcome, tone: '' };
-                  const on = sel?.runId === r.runId && sel.round === r.round;
+      <div className="split records-split">
+        <div className="card records-sidebar">
+          <div className="card-h">
+            <Seg value={filter} onChange={setFilter} options={[{ v: 'all', l: '全部' }, { v: 'issue', l: '需关注' }]} />
+            <span className="sp" /><span className="dim num">{visibleRounds.length} 轮</span>
+          </div>
+          <div className="list records-rounds" data-testid="round-list">
+            {[...groupedRounds].map(([runId, rows]) => (
+              <div key={runId}>
+                <div className="picker-g">运行 <span className="mono">{runId}</span></div>
+                {rows.map((r) => {
+                  const outcome = OUTCOME[r.outcome] ?? { l: r.outcome, tone: '' };
+                  const selected = current?.runId === r.runId && current.round === r.round;
                   return (
-                    <div key={r.round} className={'list-i ' + (on ? 'on' : '')} onClick={() => { setSel({ runId: r.runId, round: r.round }); setHl(null); setPage(0); setQ(''); }}>
+                    <button key={r.round} type="button" className={'list-i records-round' + (selected ? ' on' : '')}
+                      aria-pressed={selected} onClick={() => setPicked({ runId: r.runId, round: r.round })}>
                       {r.frozen.species ? <Sprite id={r.frozen.species} size="sm" /> : <I.tid s={16} className="dim" />}
                       <span className="num">#{r.round}</span>
                       <span className="dim num" style={{ fontSize: 11.5 }}>{fmtClock(r.startedAt, false)}</span>
                       <span className="sp" />
-                      <span className={'tag ' + o.tone}>{o.l}</span>
-                    </div>
+                      <span className={'tag ' + outcome.tone}>{outcome.l}</span>
+                    </button>
                   );
                 })}
               </div>
             ))}
-            {!rounds.length && <div className="empty">还没有轮次记录</div>}
+            {!visibleRounds.length && <div className="empty">{rounds.length ? '没有需关注的轮次' : '还没有轮次记录'}</div>}
           </div>
         </div>
-
-        <div className="col" style={{ minHeight: 0, overflow: 'auto', gap: 12 }}>
-          {cur ? (
-            <>
-              <div className="card">
-                <div className="card-h">
-                  <h3 data-testid="record-round">运行 {cur.runId} · 第 {cur.round} 轮 · {cur.kind === 'tid' ? 'TID' : spName(cur.frozen.species)}</h3>
-                  <span className={'tag ' + OUTCOME[cur.outcome].tone}>{OUTCOME[cur.outcome].l}</span>
-                  {cur.researchCount > 0 && <span className="tag link">同轮重搜 ×{cur.researchCount}</span>}
-                  <span className="sp" />
-                  <button className="btn sm" onClick={() => openLog({ runId: cur.runId, round: cur.round })} data-testid="record-log"><I.log s={13} />查看本轮日志</button>
-                </div>
-                <div className="card-b">
-                  <dl className="kv" style={{ margin: 0, gridTemplateColumns: 'auto 1fr auto 1fr' }}>
-                    <dt>Seed0</dt><dd><Seed v={cur.seed0} label="Seed0" /></dd>
-                    <dt>本轮 delay</dt><dd className="num">{cur.frozen.delay}{cur.actualDelay !== undefined && <span className="dim">（反查实际 {cur.actualDelay}）</span>}</dd>
-                    <dt>Seed1</dt><dd><Seed v={cur.seed1} label="Seed1" /></dd>
-                    <dt>锁定 Adv</dt><dd className="num">{fmtInt(cur.lockedAdv)}</dd>
-                    <dt>开始</dt><dd className="num">{fmtClock(cur.startedAt)}</dd>
-                    <dt>候选</dt><dd className="num">{cur.candidateCount === 0 ? <span className="warn-t">无候选</span> : cur.candidateCount}</dd>
-                  </dl>
-                  {report && <div className="callout" data-testid="record-report" style={{ marginTop: 10 }}><I.info s={14} /><div><b>{report.title}</b><div>{report.detail}</div></div></div>}
-                  {cur.warnings.length > 0 && <div className="callout warn" style={{ marginTop: 10 }}><I.warn s={14} />{cur.warnings.join('；')}</div>}
-                </div>
-              </div>
-              <div className="card">
-                <div className="card-h"><h3>经过</h3></div>
-                <Timeline items={tl} emptyText="此轮没有记录事件" />
-              </div>
-              {cur.kind !== 'tid' && (
-                <div className="card" style={{ display: 'flex', flexDirection: 'column' }}>
-                  <div className="card-h">
-                    <h3>候选快照</h3>
-                    <span className="dim num" style={{ fontSize: 12 }}>{total} 条</span>
-                    <span className="sp" />
-                    <input className="inp sm" style={{ width: 150 }} placeholder="Adv / 性格 / PID" value={q} onChange={(e) => setQ(e.target.value)} />
-                    <button className="btn sm" onClick={() => copyText(cands.map((c) => [c.adv, c.shiny, c.nature, ...c.ivs, c.pid].join('\t')).join('\n'))}><I.copy s={13} />复制本页</button>
-                    <button className="btn sm" onClick={() => downloadText(`轮次_${cur.runId}_${cur.round}.csv`, ['Adv,异色,性格,个性,HP,攻,防,特攻,特防,速,PID,EC,标记'].concat(cands.map((c) => [c.adv, c.shiny, c.nature, c.characteristic, ...c.ivs, c.pid, c.ec, (c.tags ?? []).join('|')].join(','))).join('\r\n'))}><I.download s={13} />导出本页</button>
-                  </div>
-                  <div className="tbl-wrap" style={{ border: 0, borderRadius: 0, maxHeight: 420 }}>
-                    <table className="tbl" data-testid="record-cands">
-                      <thead><tr><th>状态</th><th className="r">Adv</th><th>异色</th><th>性格</th><th>个性</th>{['HP', '攻', '防', '特攻', '特防', '速'].map((n) => <th key={n} className="r">{n}</th>)}<th className="c">特性</th><th>PID</th></tr></thead>
-                      <tbody>
-                        {shownCands.map((c) => (
-                          <tr key={c.id} data-cid={c.id} className={(hl === c.id ? 'sel flash ' : '') + (c.shiny !== 'none' ? 'hl-gold' : c.tags?.includes('locked') ? 'hl' : '')}>
-                            <td>{c.tags?.includes('matched') ? <span className="tag gold">反查唯一匹配</span> : c.tags?.includes('locked') ? <span className="tag sig">锁定目标</span> : ''}</td>
-                            <td className="r num">{fmtInt(c.adv)}</td>
-                            <td><Shiny v={c.shiny} /></td>
-                            <td>{c.nature}</td>
-                            <td className="dim">{c.characteristic}</td>
-                            {c.ivs.map((v, i) => <td key={i} className="r"><IvCell v={v} /></td>)}
-                            <td className="c">{c.ability}</td>
-                            <td className="mono">{c.pid}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                    {!cands.length && !total && <div className="empty">本轮没有候选</div>}
-                  </div>
-                  {total > perPage && <div className="pager">
-                    <button className="btn xs" disabled={page === 0} onClick={() => { setHl(null); setPage((value) => value - 1); }}>上一页</button>
-                    <span>{page + 1} / {Math.ceil(total / perPage)}</span>
-                    <button className="btn xs" disabled={(page + 1) * perPage >= total} onClick={() => { setHl(null); setPage((value) => value + 1); }}>下一页</button>
-                  </div>}
-                </div>
-              )}
-            </>
-          ) : (
-            <div className="empty">选择左侧的轮次</div>
-          )}
-        </div>
+        {current ? <RoundDetails key={JSON.stringify([current.runId, current.round])} round={current} taskStatus={task?.status}
+          activeSummary={task?.summary} busy={busy} transfer={transfer} initialCandidate={current.runId === initialRun && current.round === initialRound ? initialCandidate : undefined} />
+          : <div className="empty">{picked && rounds.length ? '该轮次已不在历史记录中' : '选择左侧的轮次'}</div>}
       </div>
     </div>
   );
+}
+
+interface TransferProps {
+  transfer: (kind: 'copy' | 'export', scope: RecordScope) => void;
+  disabled: boolean;
+}
+
+function TransferButtons({ scope, label, disabled, transfer }: TransferProps & { scope: RecordScope; label: string }) {
+  return <>
+    <button className="btn sm" disabled={disabled} onClick={() => transfer('copy', scope)}><I.copy s={13} />复制{label}</button>
+    <button className="btn sm" disabled={disabled} onClick={() => transfer('export', scope)}><I.download s={13} />导出{label}</button>
+  </>;
+}
+
+function RoundDetails({ round, taskStatus, activeSummary, initialCandidate, busy, transfer }: {
+  round: RoundSummary;
+  taskStatus?: string;
+  activeSummary?: RoundSummary;
+  initialCandidate?: string;
+  busy: boolean;
+  transfer: TransferProps['transfer'];
+}) {
+  const { runId, round: roundNumber } = round;
+  const active = activeSummary?.runId === runId && activeSummary.round === roundNumber;
+  const activeRevision = active ? activeSummary : undefined;
+  const [timeline, setTimeline] = useState<TimelineItem[]>([]);
+  const [report, setReport] = useState<StopReport | null>(null);
+  const [error, setError] = useState('');
+  const [query, setQuery] = useState('');
+  const [page, setPage] = useState(0);
+  const [results, setResults] = useState<{ total: number; rows: Candidate[] }>({ total: 0, rows: [] });
+  const [loadedKey, setLoadedKey] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [selection, setSelection] = useState<string | undefined>(initialCandidate);
+  const [locate, setLocate] = useState<string | undefined>(initialCandidate);
+  const [scrollTarget, setScrollTarget] = useState<string>();
+  const table = useRef<HTMLTableElement>(null);
+  const resultKey = JSON.stringify([query.trim(), page]);
+  const visibleRows = loadedKey === resultKey ? results.rows : [];
+  const outcome = OUTCOME[round.outcome] ?? { l: round.outcome, tone: '' };
+  const key = { runId, round: roundNumber };
+
+  useEffect(() => {
+    let current = true;
+    const payload = { runId, round: roundNumber };
+    api().request('records.timeline', payload).then((entries) => { if (current) setTimeline(entries); })
+      .catch((err: unknown) => { if (current) setError(errorText(err)); });
+    api().request('records.stopReport', payload).then((value) => { if (current) setReport(value); })
+      .catch((err: unknown) => { if (current) setError(errorText(err)); });
+    return () => { current = false; };
+  }, [runId, roundNumber, activeRevision, taskStatus]);
+
+  useEffect(() => {
+    if (!locate || round.kind === 'tid') return;
+    let current = true;
+    api().request('records.candidates', { runId, round: roundNumber, offset: 0, limit: 1, candidateId: locate }).then(({ foundIndex }) => {
+      if (!current) return;
+      if (foundIndex !== undefined) {
+        setPage(Math.floor(foundIndex / PER_PAGE));
+        setScrollTarget(locate);
+      } else {
+        setSelection(undefined);
+        setError('该候选已不在本轮记录中。');
+      }
+      setLocate(undefined);
+    }).catch((err: unknown) => { if (current) { setError(errorText(err)); setLocate(undefined); } });
+    return () => { current = false; };
+  }, [runId, roundNumber, locate, round.kind]);
+
+  useEffect(() => {
+    if (round.kind === 'tid' || locate) return;
+    let current = true;
+    setLoading(true);
+    api().request('records.candidates', { runId, round: roundNumber, offset: page * PER_PAGE, limit: PER_PAGE, q: query.trim() || undefined }).then((result) => {
+      if (!current) return;
+      const lastPage = Math.max(0, Math.ceil(result.total / PER_PAGE) - 1);
+      if (page > lastPage) {
+        setPage(lastPage);
+        return;
+      }
+      setResults(result);
+      setLoadedKey(resultKey);
+      setLoading(false);
+    }).catch((err: unknown) => { if (current) { setError(errorText(err)); setLoading(false); } });
+    return () => { current = false; };
+  }, [runId, roundNumber, query, page, resultKey, locate, activeRevision, round.candidateCount, round.outcome, round.kind]);
+
+  useEffect(() => {
+    if (!scrollTarget || loadedKey !== resultKey || !table.current) return;
+    const target = Array.from(table.current.querySelectorAll('tr[data-cid]')).find((row) => (row as HTMLElement).dataset.cid === scrollTarget);
+    if (!target) return;
+    target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    setScrollTarget(undefined);
+  }, [scrollTarget, loadedKey, resultKey, results]);
+
+  const chooseEvidence = (candidateId: string) => {
+    setQuery('');
+    setSelection(candidateId);
+    setLocate(candidateId);
+    setError('');
+  };
+
+  return <div className="col records-detail">
+    {error && <div className="callout warn" role="alert">{error}</div>}
+    <section className="card">
+      <div className="card-h">
+        <h3 data-testid="record-round">运行 {runId} · 第 {roundNumber} 轮 · {round.kind === 'tid' ? 'TID' : spName(round.frozen.species)}</h3>
+        <span className={'tag ' + outcome.tone}>{outcome.l}</span>
+        {round.researchCount > 0 && <span className="tag link">同轮重搜 ×{round.researchCount}</span>}
+        <span className="sp" />
+        <button className="btn sm" onClick={() => openLog(key)} data-testid="record-log"><I.log s={13} />查看本轮日志</button>
+        <TransferButtons scope={key} label="整轮" disabled={busy} transfer={transfer} />
+      </div>
+      <div className="card-b">
+        <dl className="kv records-seed">
+          <dt>Seed0</dt><dd><Seed v={round.seed0} label="Seed0" /></dd>
+          <dt>本轮 delay</dt><dd className="num">{round.frozen.delay}{round.actualDelay !== undefined && <span className="dim">（反查实际 {round.actualDelay}）</span>}</dd>
+          <dt>Seed1</dt><dd><Seed v={round.seed1} label="Seed1" /></dd>
+          <dt>锁定 Adv</dt><dd className="num">{fmtInt(round.lockedAdv)}</dd>
+          <dt>开始</dt><dd className="num">{fmtClock(round.startedAt)}</dd>
+          <dt>候选</dt><dd className="num">{fmtInt(round.candidateCount)}</dd>
+        </dl>
+        {report && <RecordStopEvidence report={report} showCandidate={chooseEvidence} />}
+        {round.warnings.length > 0 && <div className="callout warn" style={{ marginTop: 10 }}><I.warn s={14} />{round.warnings.join('；')}</div>}
+      </div>
+    </section>
+    <section className="card">
+      <div className="card-h"><h3>经过</h3></div>
+      <Timeline items={timeline} emptyText="此轮没有记录事件" />
+    </section>
+    {round.kind !== 'tid' && <section className="card records-table-card">
+      <div className="card-h">
+        <h3>候选快照</h3>
+        <span className="dim num" style={{ fontSize: 12 }}>{loading || locate || loadedKey !== resultKey ? '查询中…' : `${fmtInt(results.total)} 条`}</span>
+        <span className="sp" />
+        <input className="inp sm" style={{ width: 160 }} aria-label="搜索本轮全部候选" placeholder="Adv / 性格 / PID" value={query} onChange={(e) => {
+          setQuery(e.target.value);
+          setPage(0);
+          setLocate(undefined);
+          setScrollTarget(undefined);
+          setError('');
+        }} />
+        <TransferButtons scope={{ ...key, candidateId: selection }} label="所选" disabled={busy || !selection} transfer={transfer} />
+      </div>
+      <div className="tbl-wrap records-table">
+        <table className="tbl" data-testid="record-cands" ref={table}>
+          <thead><tr><th scope="col">选择</th><th scope="col">状态</th><th scope="col" className="r">Adv</th><th scope="col">异色</th><th scope="col">性格</th><th scope="col">个性</th>
+            {['HP', '攻', '防', '特攻', '特防', '速'].map((name) => <th key={name} scope="col" className="r">{name}</th>)}
+            <th scope="col" className="c">特性</th><th scope="col">PID</th><th scope="col">EC</th><th scope="col">命中条件组</th><th scope="col">同步来源</th>
+          </tr></thead>
+          <tbody>{visibleRows.map((candidate) => {
+            const matched = candidate.tags?.includes('matched');
+            const unique = candidate.tags?.includes('unique');
+            const locked = candidate.tags?.includes('locked');
+            const syncLabel = candidate.syncSource === 'sync' || candidate.tags?.includes('synced') ? '同步' : candidate.syncSource === 'no_sync' ? '未同步' : '—';
+            const selected = selection === candidate.id;
+            return <tr key={candidate.id} data-cid={candidate.id}
+              className={`${selected ? 'sel ' : ''}${candidate.shiny !== 'none' ? 'hl-gold' : locked ? 'hl' : ''}`}
+              onClick={() => setSelection(candidate.id)}>
+              <td><input type="radio" name="record-selection" aria-label={`选择 Adv ${candidate.adv}`} checked={selected} onChange={() => setSelection(candidate.id)} /></td>
+              <td>
+                {matched && <span className={'tag ' + (unique ? 'gold' : 'sig')}>{unique ? '反查唯一匹配' : '反查匹配'}</span>}
+                {locked && <span className="tag sig">锁定目标</span>}
+              </td>
+              <td className="r num">{fmtInt(candidate.adv)}</td><td><Shiny v={candidate.shiny} /></td>
+              <td>{candidate.nature}</td><td className="dim">{candidate.characteristic}</td>
+              {candidate.ivs.map((v, i) => <td key={i} className="r"><IvCell v={v} /></td>)}
+              <td className="c">{candidate.ability}</td><td className="mono">{candidate.pid}</td><td className="mono">{candidate.ec}</td>
+              <td>{candidate.matchedGroups?.map((index) => index + 1).join('、') || '—'}</td>
+              <td>{syncLabel}</td>
+            </tr>;
+          })}</tbody>
+        </table>
+        {!loading && !locate && loadedKey === resultKey && !visibleRows.length && <div className="empty">{query.trim() ? '没有符合条件的候选' : '本轮没有候选'}</div>}
+      </div>
+      {loadedKey === resultKey && results.total > PER_PAGE && <div className="pager records-pager">
+        <button className="btn xs" disabled={page === 0 || loading} onClick={() => setPage((value) => value - 1)}>上一页</button>
+        <span className="num">{page + 1} / {Math.ceil(results.total / PER_PAGE)}</span>
+        <button className="btn xs" disabled={(page + 1) * PER_PAGE >= results.total || loading} onClick={() => setPage((value) => value + 1)}>下一页</button>
+      </div>}
+    </section>}
+  </div>;
+}
+
+function RecordStopEvidence({ report, showCandidate }: { report: StopReport; showCandidate: (id: string) => void }) {
+  return <section className="callout records-stop" data-testid="record-report">
+    <I.info s={14} />
+    <div className="col" style={{ gap: 5 }}>
+      <b>{report.title}</b>
+      <div>{report.detail}</div>
+      <dl className="kv" style={{ margin: 0 }}>
+        <dt>停止阶段</dt><dd>{phaseName(report.phase)}</dd>
+        <dt>后续输入</dt><dd>{report.inputsStopped === true ? '已停止后续输入' : report.inputsStopped === false ? '停止未确认' : '无确认记录'}</dd>
+        <dt>停机帧</dt><dd>{report.framePath ? <>已保存 <span className="mono">{report.framePath}</span></> : '无保存记录'}</dd>
+        {report.evidence.map((item, index) => <EvidencePair key={index} label={item.label} value={item.value} />)}
+      </dl>
+      {report.candidateIds.length > 0 && <div className="row wrap">
+        {report.candidateIds.map((id) => <button key={id} className="btn xs" onClick={() => showCandidate(id)}>定位候选 {id}</button>)}
+      </div>}
+    </div>
+  </section>;
+}
+
+function EvidencePair({ label, value }: { label: string; value: string }) {
+  return <><dt>{label}</dt><dd>{value}</dd></>;
 }

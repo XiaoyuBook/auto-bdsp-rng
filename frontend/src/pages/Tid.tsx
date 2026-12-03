@@ -1,37 +1,119 @@
 import { errorText } from '../lib/frames';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { PreflightItem, TidConfig, TidRow } from '../contract/types';
+import { TidIdTable, TidRows, type TidTableSeed } from './TidIdTable';
 import { api, clearFix, dismissTask, missingRequired, requestFix, stopTask, toast, useStore, shallow, etaNow, navigate, openLog } from '../store';
 import { I, Spinner } from '../ui/icons';
 import { NumInput, Seg, useNow } from '../ui/common';
 import { ScriptPicker } from '../ui/ScriptPicker';
 import { SeedConfigField } from '../ui/SeedConfigEditor';
-import { fmtDateTime, fmtDuration, fmtInt, tid6, copyText, downloadText } from '../lib/format';
+import { fmtDateTime, fmtDuration, fmtInt, tid6 } from '../lib/format';
 import { AdvAxis, Countdown, PhaseStrip, SeedLine, StopReportCard, StoppingNote, TID_PHASES, Timeline, RecentRounds } from '../ui/run';
+
+type TidView = 'run' | 'config' | 'id-table';
+const TID_MAX = 1_000_000_000;
+
+// App unmounts each page on navigation. The renderer keeps unsaved edits until it closes.
+let draft: TidConfig | null = null;
+let saved: TidConfig | null = null;
+let targetInput = '';
+let savePending: Promise<void> | null = null;
+let handledHandoff: number | undefined;
 
 export function TidPage() {
   const task = useStore((s) => s.task);
-  const [cfg, setCfg] = useState<TidConfig | null>(null);
-  const connected = useStore((s) => s.connected);
+  const nav = useStore((s) => s.nav);
+  const [cfg, setCfg] = useState(draft);
+  const [persisted, setPersisted] = useState(saved);
+  const [saving, setSaving] = useState(!!savePending);
   const [loadError, setLoadError] = useState('');
   const [attempt, setAttempt] = useState(0);
+  const connected = useStore((s) => s.connected);
+  const hasTidRun = task?.kind === 'tid';
+  const defaultView = () => hasTidRun ? 'run' : 'config';
+  const [view, setView] = useState<TidView>(defaultView);
+  const [handoff, setHandoff] = useState<TidTableSeed | undefined>();
+
   useEffect(() => {
-    if (!connected) return;
+    if (!connected || cfg) return;
     let active = true;
     api().request('tid.getConfig', {}).then((config) => {
       if (!active) return;
-      setCfg(config);
+      saved = config;
+      setPersisted(config);
+      draft ??= config;
+      setCfg(draft);
       setLoadError('');
     }).catch((error: unknown) => { if (active) setLoadError(errorText(error)); });
     return () => { active = false; };
-  }, [connected, attempt]);
-  if (!cfg && loadError) return <div className="page"><div className="callout warn" role="alert">{loadError}<button className="btn sm" onClick={() => { setLoadError(''); setAttempt((value) => value + 1); }}>重试</button></div></div>;
-  if (!cfg) return <div className="page"><Spinner /></div>;
-  if (task && task.kind === 'tid') return <TidRun cfg={cfg} />;
-  return <TidConfigView cfg={cfg} setCfg={setCfg} />;
+  }, [connected, attempt, cfg]);
+
+  useEffect(() => {
+    const pending = savePending;
+    if (!pending) return;
+    let active = true;
+    const refresh = () => {
+      if (active) {
+        setSaving(false);
+        setPersisted(saved);
+      }
+    };
+    void pending.then(refresh, refresh);
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (nav.params?.view !== 'id-table' || handledHandoff === nav.seq) return;
+    handledHandoff = nav.seq;
+    const { seed0, seed1, adv, measuredAt, capturedAt } = nav.params;
+    if (typeof seed0 === 'string' && typeof seed1 === 'string') {
+      setHandoff({ seed0, seed1, adv, measuredAt: measuredAt ?? capturedAt });
+    }
+    setView('id-table');
+  }, [nav.seq, nav.params]);
+
+  const updateDraft = (config: TidConfig) => {
+    draft = config;
+    setCfg(config);
+  };
+  const save = async (config: TidConfig) => {
+    if (savePending) return savePending;
+    setSaving(true);
+    const pending = api().request('tid.saveConfig', { config }).then(() => {
+      saved = config;
+      setPersisted(config);
+    }).finally(() => {
+      savePending = null;
+      setSaving(false);
+    });
+    savePending = pending;
+    return pending;
+  };
+  const tabs = <Seg<TidView> value={view === 'run' && !hasTidRun ? 'config' : view} onChange={setView} options={[
+    { v: 'config', l: '自动 TID' },
+    ...(hasTidRun ? [{ v: 'run', l: '运行状态' } as const] : []),
+    { v: 'id-table', l: '独立 ID 表' },
+  ]} />;
+
+  if (view === 'id-table') return <TidIdTable tabs={tabs} targets={cfg?.targets ?? (loadError ? [] : undefined)} handoff={handoff} consumeHandoff={() => setHandoff(undefined)} />;
+  if (view === 'run' && hasTidRun) return <TidRun tabs={tabs} onBack={() => { dismissTask(); setView('config'); }} />;
+  if (!cfg) return <div className="page">
+    <div className="page-h"><h1>TID 乱数</h1>{tabs}</div>
+    {loadError ? <div className="callout warn" role="alert">{loadError}<button className="btn sm" onClick={() => { setLoadError(''); setAttempt((value) => value + 1); }}>重试</button></div> : <Spinner />}
+  </div>;
+  return <TidConfigView cfg={cfg} setCfg={updateDraft} tabs={tabs} save={save} saving={saving}
+    dirty={cfg !== persisted} onStarted={() => setView('run')} />;
 }
 
-function TidConfigView({ cfg, setCfg }: { cfg: TidConfig; setCfg: (c: TidConfig) => void }) {
+function TidConfigView({ cfg, setCfg, tabs, save, saving, dirty, onStarted }: {
+  cfg: TidConfig;
+  setCfg: (config: TidConfig) => void;
+  tabs: ReactNode;
+  save: (config: TidConfig) => Promise<void>;
+  saving: boolean;
+  dirty: boolean;
+  onStarted: () => void;
+}) {
   const [preflight, setPreflight] = useState<PreflightItem[]>([]);
   const fix = useStore((s) => s.fixRequest);
   const otherTask = useStore((s) => s.task?.status !== 'stopped' && !!s.task);
@@ -39,7 +121,9 @@ function TidConfigView({ cfg, setCfg }: { cfg: TidConfig; setCfg: (c: TidConfig)
   const [checkedConfig, setCheckedConfig] = useState<TidConfig | null>(null);
   const [preflightAttempt, setPreflightAttempt] = useState(0);
   const devices = useStore((s) => s.devices, shallow);
-  const [input, setInput] = useState('');
+  const [input, setInput] = useState(targetInput);
+  const updateInput = (value: string) => { targetInput = value; setInput(value); };
+  const activeRun = useStore((s) => s.task?.kind === 'tid' && s.task.status !== 'stopped');
   const seedConfigs = useStore((s) => s.seedConfigs);
   const [focus, setFocus] = useState<{ slot: string; seq: number } | null>(null);
   const [starting, setStarting] = useState(false);
@@ -67,15 +151,17 @@ function TidConfigView({ cfg, setCfg }: { cfg: TidConfig; setCfg: (c: TidConfig)
     if (parsed === null || Number.isNaN(parsed)) return;
     if (cfg.targets.includes(parsed)) return toast(`${tid6(parsed)} 已在目标池中`, 'warn');
     set({ targets: [...cfg.targets, parsed] });
-    setInput('');
+    updateInput('');
   };
   const miss = missingRequired(preflight);
   const byId = (id: string) => preflight.find((p) => p.id === id);
   const start = async () => {
+    if (saving || starting) return;
     setStarting(true);
     try {
-      await api().request('tid.saveConfig', { config: cfg });
+      await save(cfg);
       await api().request('tid.start', { config: cfg });
+      onStarted();
     } catch (error) {
       toast(errorText(error), 'error');
       setPreflightAttempt((value) => value + 1);
@@ -85,14 +171,15 @@ function TidConfigView({ cfg, setCfg }: { cfg: TidConfig; setCfg: (c: TidConfig)
   };
   return (
     <div className="page">
-      <div className="page-h"><h1>TID 乱数</h1><span className="sub">把想要的 Display TID 加入目标池，程序选择搜索范围内最早命中的一个</span></div>
+      <div className="page-h"><h1>TID 乱数</h1><span className="sp" />{tabs}</div>
+      {activeRun && <div className="callout" style={{ marginBottom: 12 }}>当前运行使用启动时冻结的配置。保存的修改将在下次启动时生效。</div>}
       <div className="task-grid">
         <div className="steps">
           <section className={'step ' + (byId('targets')?.status === 'missing' ? 'missing' : '')}>
             <div className="step-h"><span className={'step-n ' + (cfg.targets.length ? 'ok' : 'miss')}>{cfg.targets.length ? <I.check s={13} /> : 1}</span><h3>目标 Display TID</h3><span className="summary">{cfg.targets.length} 个号码</span></div>
             <div className="step-b col">
               <div className="row">
-                <input ref={inputRef} className={'inp mono ' + (Number.isNaN(parsed) ? 'bad' : '')} style={{ width: 160, fontSize: 15, letterSpacing: '0.08em' }} placeholder="000000" maxLength={6} value={input} onChange={(e) => setInput(e.target.value.replace(/\D/g, '').slice(0, 6))} onKeyDown={(e) => e.key === 'Enter' && add()} data-testid="tid-input" />
+                <input ref={inputRef} className={'inp mono ' + (Number.isNaN(parsed) ? 'bad' : '')} style={{ width: 160, fontSize: 15, letterSpacing: '0.08em' }} placeholder="000000" maxLength={6} value={input} onChange={(e) => updateInput(e.target.value.replace(/\D/g, '').slice(0, 6))} onKeyDown={(e) => e.key === 'Enter' && add()} data-testid="tid-input" />
                 <button className="btn" onClick={add} disabled={parsed === null || Number.isNaN(parsed)}><I.plus s={14} />加入</button>
                 {parsed !== null && !Number.isNaN(parsed) && <span className="dim">将加入 <b className="mono" style={{ color: 'var(--tx-1)' }}>{tid6(parsed)}</b></span>}
               </div>
@@ -115,8 +202,8 @@ function TidConfigView({ cfg, setCfg }: { cfg: TidConfig; setCfg: (c: TidConfig)
                 <button className={'start ' + (cfg.start === 'capture' ? 'on' : '')} onClick={() => set({ start: 'capture' })}><b>直接捕获 Seed</b><span>已停在小卡比兽眨眼的画面</span></button>
               </div>
               <div className="fields">
-                <div className="field" style={{ width: 160 }}><label>搜索范围</label><NumInput value={cfg.range} min={100} max={1_000_000} step={1000} suffix="帧" onChange={(v) => set({ range: v })} /></div>
-                <div className="field" style={{ width: 140 }}><label>delay</label><NumInput value={cfg.delay} min={0} max={2000} suffix="帧" onChange={(v) => set({ delay: v })} /><span className="hint">取名脚本提前触发的帧数</span></div>
+                <div className="field" style={{ width: 160 }}><label>搜索范围</label><NumInput value={cfg.range} min={0} max={TID_MAX} step={1000} aria-label="搜索范围" suffix="帧" onChange={(v) => set({ range: v })} /></div>
+                <div className="field" style={{ width: 140 }}><label>delay</label><NumInput value={cfg.delay} min={0} max={TID_MAX} aria-label="delay" suffix="帧" onChange={(v) => set({ delay: v })} /><span className="hint">取名脚本提前触发的帧数</span></div>
               </div>
               <SeedConfigField scope="tid.seed" label="TID Seed 配置（眼睛识别）" value={cfg.seedConfigId} kinds={['tid']} onChange={(id) => set({ seedConfigId: id })} testId="tid-config" />
             </div>
@@ -141,7 +228,7 @@ function TidConfigView({ cfg, setCfg }: { cfg: TidConfig; setCfg: (c: TidConfig)
         <aside className="launch">
           <div className="card launch-card">
             <b style={{ fontWeight: 500 }}>启动条件</b>
-            {otherTask && <div className="callout warn">另一个自动任务正在运行。</div>}
+            {otherTask && !activeRun && <div className="callout warn">另一个自动任务正在运行。</div>}
             {preflightError && <div className="callout warn" role="alert">{preflightError}<button className="btn sm" onClick={() => setPreflightAttempt((value) => value + 1)}>重试检查</button></div>}
             <div>
               {preflight.map((p) => (
@@ -155,7 +242,13 @@ function TidConfigView({ cfg, setCfg }: { cfg: TidConfig; setCfg: (c: TidConfig)
             {miss.length === 1 && <div className="blocker"><b>还差 1 项：{miss[0].label}</b>{miss[0].fix && <button className="btn fix sm" onClick={() => requestFix(miss[0].fix!)}>补齐 {miss[0].label}</button>}</div>}
             <div className="field"><label>运行次数</label><Seg value={cfg.loop.kind} onChange={(k) => set({ loop: k === 'count' ? { kind: 'count', count: 5 } : ({ kind: k } as any) })} options={[{ v: 'once', l: '单次' }, { v: 'count', l: '指定次数' }, { v: 'infinite', l: '无限循环' }]} /></div>
             {cfg.loop.kind === 'count' && <NumInput value={cfg.loop.count} min={1} max={9999} suffix="轮" onChange={(count) => set({ loop: { kind: 'count', count } })} />}
-            <button data-testid="tid-start" className="btn primary lg" disabled={miss.length > 0 || starting || checkedConfig !== cfg || !!preflightError || otherTask} onClick={start}>{starting ? <Spinner /> : <I.play s={15} />}开始</button>
+            <div className="row wrap">
+              <button className="btn" data-testid="tid-save" disabled={saving || starting} onClick={() => {
+                void save(cfg).then(() => toast('已保存 TID 配置', 'good')).catch((error: unknown) => toast(errorText(error), 'error'));
+              }}>{saving ? <Spinner /> : <I.save s={14} />}保存配置</button>
+              {dirty && <span className="tag">未保存</span>}
+            </div>
+            <button data-testid="tid-start" className="btn primary lg" disabled={miss.length > 0 || starting || saving || checkedConfig !== cfg || !!preflightError || otherTask} onClick={start}>{starting ? <Spinner /> : <I.play s={15} />}开始</button>
           </div>
         </aside>
       </div>
@@ -163,7 +256,7 @@ function TidConfigView({ cfg, setCfg }: { cfg: TidConfig; setCfg: (c: TidConfig)
   );
 }
 
-function TidRun({ cfg }: { cfg: TidConfig }) {
+function TidRun({ tabs, onBack }: { tabs: ReactNode; onBack: () => void }) {
   const task = useStore((s) => s.task)!;
   const p = task.progress;
   const now = useNow(1000, !!p);
@@ -178,6 +271,7 @@ function TidRun({ cfg }: { cfg: TidConfig }) {
         <span className="tag">第 {task.round} 轮</span>
         <span className="tag">{task.loop.kind === 'infinite' ? '无限循环' : task.loop.kind === 'once' ? '单次' : `共 ${task.loop.count} 轮`}</span>
         <span className="sp" />
+        {tabs}
         {!stopped && <button className="btn danger" onClick={stopTask} disabled={task.status === 'stopping'} data-testid="stop">{task.status === 'stopping' ? <Spinner /> : <I.stop s={13} />}{task.status === 'stopping' ? '正在停止…' : '停止'}</button>}
       </div>
 
@@ -201,13 +295,13 @@ function TidRun({ cfg }: { cfg: TidConfig }) {
             <button className="btn" onClick={() => openLog({ runId: task.runId, round: task.naming!.round })}>本轮日志</button>
             <button className="btn" onClick={() => navigate('records', { runId: task.runId, round: task.naming!.round })}>轮次记录</button>
             <span className="sp" />
-            {stopped && task.naming.status === 'done' && <button className="btn primary" onClick={dismissTask}>返回配置</button>}
+            {stopped && task.naming.status === 'done' && <button className="btn primary" onClick={onBack}>返回配置</button>}
           </div>
         </section>
       )}
-      {stopped && task.report && task.naming?.status !== 'done' && <StopReportCard report={task.report} onBackToConfig={dismissTask} onFix={(action) => {
+      {stopped && task.report && task.naming?.status !== 'done' && <StopReportCard report={task.report} onBackToConfig={onBack} onFix={(action) => {
         if (action.kind === 'openRecord' || action.kind === 'openThreshold') return;
-        if (action.kind === 'pickScript' || action.kind === 'addTarget' || action.kind === 'editSeedConfig') dismissTask();
+        if (action.kind === 'pickScript' || action.kind === 'addTarget' || action.kind === 'editSeedConfig') onBack();
         requestFix(action);
       }} />}
       <StoppingNote task={task} />
@@ -225,7 +319,7 @@ function TidRun({ cfg }: { cfg: TidConfig }) {
             {p ? <Countdown task={task} label="距取名启动 · 预计" /> : task.capture ? <div className="big mono"><small>眨眼</small>{task.capture.done}/{task.capture.total}</div> : null}
           </div>
           <div style={{ padding: '0 18px 12px' }}><PhaseStrip phases={TID_PHASES} phase={task.phase} /></div>
-          {p && <div style={{ padding: '0 18px 10px' }}><AdvAxis p={p} delay={task.summary?.frozen.delay ?? cfg.delay} waitFrames={0} triggerLabel="运行取名脚本" /></div>}
+          {p && <div style={{ padding: '0 18px 10px' }}><AdvAxis p={p} delay={task.summary?.frozen.delay ?? 0} waitFrames={0} triggerLabel="运行取名脚本" /></div>}
           <dl className="metrics" style={{ margin: 0 }}>
             <div className="metric"><dt>当前 Adv <span className="dim" title="RNG 推进数">· 实时</span></dt><dd className="num sig">{fmtInt(p?.currentAdv)}</dd></div>
             <div className="metric"><dt>目标 Adv <span className="dim">· 号码所在帧</span></dt><dd className="num gold">{fmtInt(p?.targetAdv)}</dd></div>
@@ -237,7 +331,7 @@ function TidRun({ cfg }: { cfg: TidConfig }) {
 
       <div className="run-grid">
         <div className="col" style={{ gap: 12 }}>
-          <div className="card"><div className="card-h"><h3>第 {task.round} 轮经过</h3></div><Timeline items={task.timeline} nowText={task.status === 'stopping' ? '正在停止…' : !stopped ? (p ? `等待到触发帧 ${fmtInt(p.triggerAdv)}，届时运行 ${cfg.scripts.naming}` : task.phaseLabel) : undefined} /></div>
+          <div className="card"><div className="card-h"><h3>第 {task.round} 轮经过</h3></div><Timeline items={task.timeline} nowText={task.status === 'stopping' ? '正在停止…' : !stopped ? (p ? `等待到触发帧 ${fmtInt(p.triggerAdv)}，届时运行本轮取名脚本` : task.phaseLabel) : undefined} /></div>
           <RecentRounds task={task} />
         </div>
         <div className="col" style={{ gap: 12 }}>
@@ -245,7 +339,7 @@ function TidRun({ cfg }: { cfg: TidConfig }) {
             <dt>TID/SID Seed</dt><dd><SeedLine s0={task.summary?.seed0} s1={task.summary?.seed1} /></dd>
             <dt>命中目标</dt><dd>{task.tidMatches ? `${task.tidMatches.length} 处，选最早的一处` : '—'}</dd>
           </dl></div></div>
-          <TidTable runId={task.runId} round={task.round} matches={task.tidMatches} currentAdv={p?.currentAdv} target={task.summary?.lockedAdv} />
+          {task.tidMatches && <TidRows key={`${task.runId}:${task.round}`} source={{ runId: task.runId, round: task.round }} matches={task.tidMatches} currentAdv={p?.currentAdv} target={task.summary?.lockedAdv} defaultOnly />}
         </div>
       </div>
     </div>
@@ -256,66 +350,12 @@ function useTargetRow(runId: string, round: number, adv?: number) {
   const [row, setRow] = useState<TidRow | null>(null);
   useEffect(() => {
     if (adv === undefined) return setRow(null);
-    api().request('tid.rows', { runId, round, offset: adv, limit: 1, onlyTargets: false }).then((r) => setRow(r.rows[0] ?? null));
+    let current = true;
+    setRow(null);
+    void api().request('tid.rows', { runId, round, offset: adv, limit: 1, onlyTargets: false })
+      .then((response) => { if (current) setRow(response.rows[0] ?? null); })
+      .catch(() => { if (current) setRow(null); });
+    return () => { current = false; };
   }, [runId, round, adv]);
   return row;
-}
-
-function TidTable({ runId, round, matches, currentAdv, target }: { runId: string; round: number; matches?: number[]; currentAdv?: number; target?: number }) {
-  const [only, setOnly] = useState(true);
-  const [rows, setRows] = useState<TidRow[]>([]);
-  const [total, setTotal] = useState(0);
-  const [page, setPage] = useState(0);
-  const per = 200;
-  useEffect(() => {
-    if (!matches) return;
-    api().request('tid.rows', { runId, round, offset: page * per, limit: per, onlyTargets: only }).then((r) => {
-      setRows(r.rows);
-      setTotal(r.total);
-    });
-  }, [runId, round, only, page, matches]);
-  const locate = () => {
-    if (target === undefined) return;
-    setOnly(false);
-    setPage(Math.floor(target / per));
-    setTimeout(() => document.querySelector('[data-adv="' + target + '"]')?.scrollIntoView({ block: 'center' }), 200);
-  };
-  if (!matches) return null;
-  return (
-    <div className="card">
-      <div className="card-h">
-        <h3>ID 数据</h3>
-        <Seg value={only ? 'o' : 'a'} onChange={(v) => { setOnly(v === 'o'); setPage(0); }} options={[{ v: 'o', l: `仅目标 ${matches.length}` }, { v: 'a', l: '全部' }]} />
-        <span className="sp" />
-        <button className="btn ghost xs" onClick={locate}><I.target s={12} />定位目标</button>
-        <button className="btn ghost xs" onClick={async () => {
-          const all = await api().request('tid.rows', { runId, round, offset: 0, limit: 1e7, onlyTargets: false });
-          downloadText(`ID数据_第${round}轮.csv`, ['Adv,TID,SID,TSV,Display TID'].concat(all.rows.map((r) => `${r.adv},${r.tid},${r.sid},${r.tsv},${tid6(r.display)}`)).join('\r\n'));
-        }}><I.download s={12} />导出全部</button>
-      </div>
-      <div className="tbl-wrap" style={{ maxHeight: 260, border: 0, borderRadius: 0 }}>
-        <table className="tbl">
-          <thead><tr><th className="r">Adv</th><th>Display TID</th><th className="r">TID</th><th className="r">SID</th><th className="r">TSV</th><th>状态</th></tr></thead>
-          <tbody>
-            {rows.map((r) => (
-              <tr key={r.adv} data-adv={r.adv} className={(r.adv === target ? 'hl-gold ' : matches.includes(r.adv) ? 'hl ' : '') + (currentAdv !== undefined && r.adv < currentAdv ? 'past' : '')}>
-                <td className="r num">{fmtInt(r.adv)}</td>
-                <td className="mono" style={{ letterSpacing: '0.06em' }}>{tid6(r.display)}</td>
-                <td className="r num">{r.tid}</td><td className="r num">{r.sid}</td><td className="r num">{r.tsv}</td>
-                <td>{r.adv === target ? <span className="tag gold">本轮目标</span> : currentAdv !== undefined && r.adv < currentAdv ? <span className="dim">已过</span> : matches.includes(r.adv) ? <span className="tag sig">目标</span> : ''}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {total > per && (
-        <div className="pager" style={{ padding: '6px 14px' }}>
-          <button className="btn xs" disabled={page === 0} onClick={() => setPage(page - 1)}>上一页</button>
-          <span className="num">{page + 1} / {Math.ceil(total / per)}</span>
-          <button className="btn xs" disabled={(page + 1) * per >= total} onClick={() => setPage(page + 1)}>下一页</button>
-          <span className="sp" /><button className="btn ghost xs" onClick={() => copyText(rows.map((r) => `${r.adv}\t${tid6(r.display)}`).join('\n'))}>复制本页</button>
-        </div>
-      )}
-    </div>
-  );
 }

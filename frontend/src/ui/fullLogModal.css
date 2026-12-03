@@ -1,0 +1,28 @@
+.full-log-body {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  gap: 10px;
+}
+.full-log-filters { align-items: flex-end; }
+.full-log-filters label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.full-log-filters input { min-width: 0; }
+.full-log-keyword { flex: 1 1 170px; }
+.full-log-run { flex: 1 1 140px; }
+.full-log-round input { width: 66px; }
+.full-log-tools { gap: 6px 12px; }
+.full-log-list { flex: 1; min-height: 80px; padding: 4px 0; }
+.full-log-list .log-li { grid-template-columns: 123px 86px minmax(0, 1fr); }
+.full-log-list .log-li .txt { white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal; }
+.full-log-footer { width: 100%; }
+.full-log-context {
+  max-width: 100%;
+  display: inline-block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+@media (max-width: 650px) {
+  .full-log-list .log-li { grid-template-columns: 128px minmax(0, 1fr); }
+  .full-log-list .log-li .txt { grid-column: 1 / -1; }
+}

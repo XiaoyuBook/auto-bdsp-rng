@@ -1,0 +1,33 @@
+.iv-tool .fields > .field {
+  flex: 1 1 155px;
+  max-width: 260px;
+}
+
+.iv-observation {
+  min-width: 0;
+  margin: 0;
+  padding: 8px 12px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.iv-observation > legend {
+  padding: 0 5px;
+}
+
+.iv-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(86px, 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.iv-stat-grid .inp {
+  min-width: 0;
+  width: 100%;
+}
+
+.iv-next-level {
+  font-size: 11px;
+  white-space: nowrap;
+}

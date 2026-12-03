@@ -1,3 +1,4 @@
+import { DESKTOP_CHARACTERISTICS } from '../desktop/characteristics';
 export interface Species {
   id: number;
   name: string;
@@ -72,22 +73,15 @@ export const NATURES = [
 export const STATS = ['HP', '攻击', '防御', '特攻', '特防', '速度'];
 export const STATS_SHORT = ['HP', '攻', '防', '特攻', '特防', '速'];
 
-export const CHARACTERISTICS = [
-  ['非常喜欢吃东西', '经常睡午觉', '常常打瞌睡', '经常乱扔东西', '喜欢悠然自在'],
-  ['以力气大为傲', '喜欢胡闹', '有点容易生气', '喜欢打架', '血气方刚'],
-  ['身体强壮', '抗打能力强', '顽强不屈', '能吃苦耐劳', '善于忍耐'],
-  ['好奇心强', '喜欢恶作剧', '做事万无一失', '经常思考', '非常讲究'],
-  ['意志坚强', '有一点点固执', '讨厌输', '有一点点爱逞强', '很爱面子'],
-  ['喜欢跑步', '对声音敏感', '冒失', '有点轻浮', '逃得快'],
-];
+export const CHARACTERISTICS = DESKTOP_CHARACTERISTICS;
+const CHARACTERISTIC_SEARCH_ORDER = [0, 1, 2, 5, 3, 4];
 
 export function characteristicOf(ivs: number[], ec: number) {
-  // 从 EC % 6 起找最高 IV
   let best = -1;
   let idx = 0;
-  const start = ec % 6;
-  for (let k = 0; k < 6; k++) {
-    const i = (start + k) % 6;
+  const start = ec % CHARACTERISTIC_SEARCH_ORDER.length;
+  for (let k = 0; k < CHARACTERISTIC_SEARCH_ORDER.length; k++) {
+    const i = CHARACTERISTIC_SEARCH_ORDER[(start + k) % CHARACTERISTIC_SEARCH_ORDER.length];
     if (ivs[i] > best) {
       best = ivs[i];
       idx = i;

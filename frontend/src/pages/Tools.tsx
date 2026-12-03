@@ -1,12 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { OcrRegion, PreviewFrame, Rect, ScriptFile } from '../contract/types';
-import { api, setUi, takeRecordedLines, toast, useStore, shallow } from '../store';
+import { api, getState, navigate, setState, setUi, takeRecordedLines, toast, useStore, shallow } from '../store';
 import { I, Spinner } from '../ui/icons';
-import { Modal, NumInput, Seed, Seg } from '../ui/common';
+import { Modal, Seed, Seg } from '../ui/common';
 import { VideoStage, type StageHandle } from '../ui/VideoStage';
-import { STATS, spName } from '../data/game';
 import { SeedConfigField, useSeedConfigs } from '../ui/SeedConfigEditor';
-import { SearchSelect, natureOptions, speciesOptions } from '../ui/SearchSelect';
 import { scoreView } from '../ui/MatchScore';
 import { fmtInt, normSeed, rectText } from '../lib/format';
 import { listScripts } from '../ui/ScriptPicker';
@@ -15,7 +13,10 @@ import { isDesktop } from '../desktop/backend';
 
 // ════════════════ 测种与校正 ════════════════
 export function CapturePage() {
-  const { capture, result, devices, overlay } = useStore((s) => ({ capture: s.capture, result: s.captureResult, devices: s.devices, overlay: s.overlay }), shallow);
+  const { capture, result, accepted, live, devices, overlay, connected } = useStore((s) => ({
+    capture: s.capture, result: s.captureResult, accepted: s.acceptedCapture,
+    live: s.captureLive, devices: s.devices, overlay: s.overlay, connected: s.connected,
+  }), shallow);
   const task = useStore((s) => s.task);
   const cfgs = useSeedConfigs();
   const [cfgId, setCfgId] = useState('config_cave.json');
@@ -26,15 +27,24 @@ export function CapturePage() {
     setError('');
     try { await run(); } catch (err) { setError(errorText(err)); } finally { setPending(false); }
   };
+  useEffect(() => {
+    if (!connected) return;
+    let active = true;
+    const before = getState().acceptedCapture;
+    api().request('capture.state', {}).then(({ accepted }) => {
+      if (active && accepted) setState((state) => state.acceptedCapture === before ? { acceptedCapture: accepted } : {});
+    }).catch((err: unknown) => { if (active) setError(errorText(err)); });
+    return () => { active = false; };
+  }, [connected]);
   const [seed0, setS0] = useState('');
   const [seed1, setS1] = useState('');
   const [npc, setNpc] = useState<'normal' | 'onePkNpc'>('normal');
   useEffect(() => {
-    if (result?.ok && result.seed0 && result.seed1) {
-      setS0(result.seed0);
-      setS1(result.seed1);
+    if (accepted) {
+      setS0(accepted.seed0);
+      setS1(accepted.seed1);
     }
-  }, [result]);
+  }, [accepted]);
   const cfg = cfgs.find((c) => c.id === cfgId);
   useEffect(() => {
     if (!cfg && cfgs.length) setCfgId(cfgs.find((c) => c.kind === 'normal')?.id ?? cfgs[0].id);
@@ -94,61 +104,26 @@ export function CapturePage() {
             <div className="field"><label>Seed1</label><input className="inp mono" value={seed1} onChange={(e) => setS1(e.target.value.toUpperCase())} placeholder="16 位十六进制" /></div>
             <div className="field"><label>场景</label><Seg value={npc} onChange={setNpc} options={[{ v: 'normal', l: '普通' }, { v: 'onePkNpc', l: '1 PK NPC（noisy）' }]} /></div>
             <button className="btn" disabled={startDisabled || !validSeeds || !!capture} onClick={() => act(() => api().request('capture.correct', { configId: cfgId, seed0: normSeed(seed0), seed1: normSeed(seed1), maxAdv: 1_000_000, npcMode: npc }))}>开始校正</button>
-            {result?.ok && result.adv !== undefined && <div className="callout"><I.check s={14} />当前 Adv <b className="num">{fmtInt(result.adv)}</b></div>}
             {seed0 && <div className="dim" style={{ fontSize: 12 }}>当前 Seed：<Seed v={seed0} label="Seed0" /> <Seed v={seed1} label="Seed1" /></div>}
           </div>
         </div>
+        <div className="card">
+          <div className="card-h"><h3>最近成功测种或校正</h3></div>
+          <div className="card-b col" style={{ gap: 8 }}>
+            {accepted ? <>
+              <div className="row wrap"><b>Adv {fmtInt(accepted.adv)}</b><Seed v={accepted.seed0} label="Seed0" /><Seed v={accepted.seed1} label="Seed1" /></div>
+              {accepted.mode === 'tid' && <button className="btn" onClick={() => navigate('tid', { view: 'id-table', seed0: accepted.seed0, seed1: accepted.seed1, adv: accepted.adv, measuredAt: accepted.measuredAt })}>打开 ID 表</button>}
+            </> : <span className="dim">暂无成功结果</span>}
+          </div>
+        </div>
+        <div className="card">
+          <div className="card-h"><h3>实时活帧</h3><span className={'tag ' + (live?.active ? 'good' : '')}>{live?.active ? '推进中' : '已停止'}</span></div>
+          <div className="card-b col" style={{ gap: 8 }}>
+            {live && <div className="row wrap" data-testid="capture-live-values"><b>Adv {fmtInt(live.adv)}</b><Seed v={live.seed0} label="Seed0" /><Seed v={live.seed1} label="Seed1" /></div>}
+            <button className="btn" disabled={pending || !!capture || !accepted || (!live?.active && disabled)} onClick={() => act(() => api().request(live?.active ? 'capture.liveStop' : 'capture.liveStart', {}))}>{live?.active ? '停止活帧' : '开启活帧'}</button>
+          </div>
+        </div>
       </div>
-    </div>
-  );
-}
-
-// ════════════════ 个体值计算 ════════════════
-export function IvPage() {
-  const [sp, setSp] = useState(493);
-  const [lv, setLv] = useState(80);
-  const [nat, setNat] = useState<string>('');
-  const [stats, setStats] = useState([386, 268, 271, 289, 270, 280]);
-  const [evs] = useState([0, 0, 0, 0, 0, 0]);
-  const [res, setRes] = useState<Array<{ nature: string; ranges: Array<[number, number]> }> | null>(null);
-  const [calculating, setCalculating] = useState(false);
-  const [calcError, setCalcError] = useState('');
-  const calc = async () => {
-    setCalculating(true);
-    setCalcError('');
-    setRes(null);
-    try {
-      setRes(await api().request('iv.calc', { species: sp, level: lv, nature: nat || null, stats, evs }));
-    } catch (error) {
-      setCalcError(`计算失败：${error instanceof Error ? error.message : String(error)}`);
-    } finally {
-      setCalculating(false);
-    }
-  };
-  const spOpts = useMemo(() => speciesOptions(), []);
-  const natOpts = useMemo(() => natureOptions({ value: '', label: '未知性格', hint: '按全部倍率反算' }), []);
-  return (
-    <div className="page">
-      <div className="page-h"><h1>个体值计算</h1><span className="sub">PokeFinder 公式。性格未知时按所有可能倍率反算。</span></div>
-      <div className="card"><div className="card-b col" style={{ gap: 12 }}>
-        <div className="fields">
-          <div className="field" style={{ width: 210 }}><label>宝可梦</label><SearchSelect value={sp} options={spOpts} onChange={setSp} placeholder="名称片段或图鉴号" testId="iv-species" ariaLabel="宝可梦" /></div>
-          <div className="field" style={{ width: 90 }}><label>等级</label><NumInput value={lv} min={1} max={100} onChange={setLv} /></div>
-          <div className="field" style={{ width: 170 }}><label>性格</label><SearchSelect value={nat} options={natOpts} onChange={setNat} placeholder="性格片段" testId="iv-nature" ariaLabel="性格" /></div>
-        </div>
-        <div className="ivgrid">
-          <span>能力值</span>
-          {STATS.map((n, i) => <label key={n} className="col" style={{ gap: 2, fontSize: 11, color: 'var(--tx-3)' }}>{n}<NumInput value={stats[i]} min={1} max={999} onChange={(v) => setStats(stats.map((x, j) => (j === i ? v : x)))} /></label>)}
-        </div>
-        <div className="row"><button className="btn primary" disabled={calculating} onClick={calc}>{calculating && <Spinner />}计算</button></div>
-        {calcError && <div className="callout warn" role="alert">{calcError}</div>}
-        {res && (
-          <div className="tbl-wrap"><table className="tbl"><thead><tr><th>性格</th>{STATS.map((n) => <th key={n} className="c">{n}</th>)}</tr></thead><tbody>
-            {res.map((r) => <tr key={r.nature}><td>{r.nature}</td>{r.ranges.map(([a, b], i) => <td key={i} className="c num">{a === b ? <b className={a === 31 ? 'iv31' : ''}>{a}</b> : `${a}–${b}`}</td>)}</tr>)}
-            {!res.length && <tr><td colSpan={7} className="dim">没有可能的个体值组合，请检查等级与能力值（{spName(sp)}）。</td></tr>}
-          </tbody></table></div>
-        )}
-      </div></div>
     </div>
   );
 }
@@ -158,7 +133,6 @@ export function ScriptPage() {
   const st = useStore((s) => s.script);
   const recSeq = useStore((s) => s.recordedSeq);
   const easycon = useStore((s) => s.devices.easycon);
-  const video = useStore((s) => s.devices.video.status);
   const connected = useStore((s) => s.connected);
   const [files, setFiles] = useState<ScriptFile[]>([]);
   const [path, setPath] = useState(isDesktop ? '' : '我的/按住A连点.txt');
@@ -219,7 +193,6 @@ export function ScriptPage() {
   const recording = st.recording ?? 'off';
   const busy = executing || recording !== 'off' || !!pending;
   const execLine = st.file === path && executing ? st.line : undefined;
-  const needsVideo = /TesserDetect|\.IL|搜图|ImageDetect/i.test(text);
   const shown = files.filter((file) => file.path.toLowerCase().includes(query.toLowerCase()));
 
   const act = async (action: string, run: () => Promise<void>) => {
@@ -250,7 +223,7 @@ export function ScriptPage() {
       setCreateError('已有同名脚本，请填写其他名称。');
       return;
     }
-    if (!/\.(txt|rng|ecs)$/i.test(next) || next.split('/').some((part) => !part || part === '.' || part === '..' || /[<>:"|?*]/.test(part))) {
+    if (!/\.(txt|rng|ecs|il)$/i.test(next) || next.split('/').some((part) => !part || part === '.' || part === '..' || /[<>:"|?*]/.test(part))) {
       setCreateError('请输入有效的相对脚本路径。');
       return;
     }
@@ -264,7 +237,7 @@ export function ScriptPage() {
     if (action === 'start' && isDesktop) setUi({ pad: true });
   });
   const canSave = loaded && dirty && !!path && !pending && !running && !stopping && recording === 'off';
-  const canRun = loaded && !!path && !!text.trim() && !busy && easycon.status === 'connected' && (!needsVideo || video === 'connected');
+  const canRun = loaded && !!path && !!text.trim() && !busy && easycon.status === 'connected';
   return (
     <div className="page wide" style={{ height: '100%', display: 'flex', flexDirection: 'column', paddingBottom: 12 }}
       onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); if (canSave) save(); } }}>
@@ -291,7 +264,6 @@ export function ScriptPage() {
         <div className="col" style={{ minHeight: 0 }}>
           <div className="row wrap">
             <b className="mono">{path || '选择脚本'}</b>{dirty && <span className="tag link">未保存</span>}
-            {loaded && <span className="tag">{needsVideo ? '需要视频源 + 伊机控' : '使用伊机控'}</span>}
             <span className="sp" />
             {recording === 'off' ? <button className="btn sm" disabled={busy || !loaded || easycon.status !== 'connected'} onClick={() => record('start')}><I.rec s={11} className="bad-t" />开始录制</button> : <>
               <span className="tag bad"><I.rec s={9} />{recording === 'on' ? '录制中' : '录制已暂停'}</span>
@@ -301,7 +273,7 @@ export function ScriptPage() {
             </>}
             <button className="btn sm" onClick={save} disabled={!canSave}><I.save s={13} />保存</button>
             {!executing && <button className="btn sm primary" disabled={!canRun} onClick={() => act('run', () => api().request('scripts.run', { path, text }))} data-testid="script-run"><I.play s={12} />运行</button>}
-            {running && st.canPause !== false && <button className="btn sm" disabled={!!pending || st.status === 'pausing'} onClick={() => act('pause', () => api().request('scripts.pause', {}))}><I.pause s={12} />{st.status === 'pausing' ? '正在暂停…' : '暂停'}</button>}
+            {running && st.canPause === true && <button className="btn sm" disabled={!!pending || st.status === 'pausing'} onClick={() => act('pause', () => api().request('scripts.pause', {}))}><I.pause s={12} />{st.status === 'pausing' ? '正在暂停…' : '暂停'}</button>}
             {paused && <button className="btn sm primary" disabled={!!pending || st.file !== path} onClick={() => act('resume', async () => {
               setResumeError('');
               const result = await api().request('scripts.resume', { text });
@@ -309,7 +281,6 @@ export function ScriptPage() {
             })}><I.play s={12} />继续运行</button>}
             {executing && <button className="btn sm danger" disabled={!!pending || stopping} onClick={() => act('stop', () => api().request('scripts.stop', {}))}><I.stop s={11} />{stopping ? '正在停止…' : '停止'}</button>}
             {easycon.status !== 'connected' && <button className="btn sm fix" onClick={() => setUi({ popover: 'easycon' })}>连接伊机控</button>}
-            {needsVideo && video !== 'connected' && <button className="btn sm fix" onClick={() => setUi({ popover: 'video' })}>连接视频源</button>}
           </div>
           {running && st.canPause === false && <div className="callout"><I.info s={14} />当前脚本使用完整执行器，运行时可停止。</div>}
           {paused && <div className="callout"><I.info s={14} />已暂停{st.line ? `在第 ${st.line} 行` : ''}。可以编辑尚未执行的代码，再用当前草稿继续运行。游戏中的 RNG 会继续推进。</div>}
@@ -325,14 +296,14 @@ export function ScriptPage() {
             </div>
           </div>
           <div className="row dim" style={{ fontSize: 12 }}>
-            {executing ? <>{st.line ? `第 ${st.line} 行 · ` : ''}{st.action}{st.waitLeftMs ? ` · 等待剩余 ${(st.waitLeftMs / 1000).toFixed(1)} 秒` : ''}{st.loop ? ` · 循环 ${st.loop.i}/${st.loop.n}` : ''}{st.caller ? ` · 调用自第 ${st.caller.line} 行` : ''}</> : st.action === '完成' ? '上次运行已完成' : loaded ? '就绪' : '选择脚本后编辑'}
+            {executing ? <>{st.line ? `第 ${st.line} 行 · ` : ''}{st.action}{st.waitLeftMs ? ` · 等待剩余 ${(st.waitLeftMs / 1000).toFixed(1)} 秒` : ''}{st.loop ? ` · 循环 ${st.loop.i}/${st.loop.n}` : ''}{st.source && st.source !== path ? ` · ${st.source}` : ''}{st.caller ? ` · 调用自 ${st.caller.source ? `${st.caller.source} ` : ''}第 ${st.caller.line} 行` : ''}</> : st.action === '完成' ? '上次运行已完成' : loaded ? '就绪' : '选择脚本后编辑'}
             <span className="sp" /><kbd>Ctrl</kbd>+<kbd>S</kbd> 保存
           </div>
         </div>
       </div>
       {createPath !== null && <Modal title="新建脚本" onClose={() => setCreatePath(null)} footer={<button className="btn primary" onClick={createFile}>创建草稿</button>}>
         <div className="field">
-          <label htmlFor="new-script-path">相对路径（.txt、.rng 或 .ecs）</label>
+          <label htmlFor="new-script-path">相对路径（.txt、.rng、.ecs 或 .IL）</label>
           <input id="new-script-path" className="inp" autoFocus value={createPath} onChange={(event) => setCreatePath(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') createFile(); }} />
           {createError && <span className="warn-t" role="alert">{createError}</span>}
         </div>
@@ -347,6 +318,9 @@ export function OcrPage() {
   const connected = useStore((s) => s.connected);
   const video = useStore((s) => s.devices.video);
   const videoConnected = video.status === 'connected';
+  const controller = useStore((s) => s.devices.easycon.status);
+  const [starterShiny, setStarterShiny] = useState(false);
+  const [shinyInterval, setShinyInterval] = useState<number | null>(null);
   const nav = useStore((s) => s.nav);
   const [regions, setRegions] = useState<OcrRegion[]>([]);
   const [sel, setSel] = useState('nature');
@@ -395,32 +369,51 @@ export function OcrPage() {
       setFailed((ids) => ids.filter((failedId) => failedId !== id));
     });
   };
-  const test = (ids: string[]) => {
+  const applyResults = (results: Record<string, { text: string; ok: boolean }>) => {
+    setRegions((previous) => previous.map((region) => results[region.id] ? { ...region, lastResult: results[region.id].text } : region));
+    setFailed((previous) => [...previous.filter((id) => !(id in results)), ...Object.keys(results).filter((id) => !results[id].ok)]);
+  };
+  const test = (id: string) => {
     const origin = stage.current?.displayedFrame();
     if (!origin) { setError('等待当前视频画面显示后再测试。'); return; }
-    return act(ids.length === 1 ? ids[0] : '*', '请用当前画面重新测试。', async () => {
-      if (ids.length > 1) await api().request('devices.pinFrame', frameIdentity(origin));
-      for (const id of ids) {
-        const r = await api().request('ocr.test', { id, ...frameIdentity(origin) });
-        setRegions((rs) => rs.map((x) => x.id === id ? { ...x, lastResult: r.text } : x));
-        setFailed((previous) => r.ok ? previous.filter((p) => p !== id) : previous.includes(id) ? previous : [...previous, id]);
+    return act(id, '请用当前画面重新测试。', async () => {
+      if (id === '*') {
+        const { results } = await api().request('ocr.testAll', frameIdentity(origin));
+        applyResults(results);
+      } else {
+        applyResults({ [id]: await api().request('ocr.test', { id, ...frameIdentity(origin) }) });
       }
     });
   };
+  const reset = (id: string) => act(id, '请刷新后重试。', async () => {
+    await api().request('ocr.resetRegion', { id });
+    setRegions(await api().request('ocr.regions', {}));
+    setFailed((previous) => previous.filter((item) => item !== id));
+  });
+  const calibrate = () => {
+    const origin = stage.current?.displayedFrame();
+    if (!origin) { setError('等待当前视频画面显示后再校准。'); return; }
+    return act('shiny-interval', '请重新校准。', async () => {
+      setShinyInterval(null);
+      const { intervalMs } = await api().request('ocr.calibrateShiny', { ...frameIdentity(origin), starter: starterShiny });
+      setShinyInterval(intervalMs);
+    });
+  };
+  const cancel = () => api().request('ocr.cancel', {}).catch((err: unknown) => setError(errorText(err)));
   const rects = list.filter((r) => r.id === sel || hasArea(r.rect)).map((r) => ({
     id: r.id, rect: draft?.id === r.id ? draft.rect : r.rect,
     color: r.id === sel ? '#4fd8c4' : 'rgba(132,189,255,0.6)',
     label: (hasArea(r.rect) || draft?.id === r.id) ? r.label : undefined,
     editable: r.id === sel && !busy, dashed: r.id !== sel,
   }));
-  const testable = list.filter((r) => hasArea(r.rect)).map((r) => r.id);
+  const canTestAll = controller === 'connected' && list.some((region) => hasArea(region.rect));
   return (
     <div className="page wide" style={{ height: '100%', display: 'flex', flexDirection: 'column', paddingBottom: 12 }}>
       <div className="page-h"><h1>OCR 区域</h1><span className="sub">在画面上修改识别区域，松开后自动保存。</span><span className="sp" />
         <Seg value={group} onChange={(next) => { setGroup(next); setSel(regions.find((r) => r.group === next)?.id ?? ''); setDraft(null); }} options={[{ v: 'pokemon', l: '宝可梦信息' }, { v: 'shiny', l: '判闪计时' }, { v: 'tid', l: 'TID' }]} />
       </div>
       {error && <div className="callout warn" role="alert" style={{ marginBottom: 8 }}>{error}</div>}
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) 260px', gap: 12, flex: 1, minHeight: 0 }}>
+      <div className="ocr-workspace">
         <div className="card" style={{ overflow: 'hidden', position: 'relative', minHeight: 220 }}>
           <VideoStage ref={stage} frame={frame} rects={rects} drawable
             onRectStart={(origin) => {
@@ -440,11 +433,17 @@ export function OcrPage() {
           <div className="zoombar"><button className="btn ghost sm" onClick={() => stage.current?.fit()}><I.fit s={14} />全图</button>{cur && hasArea(cur.rect) && <button className="btn ghost sm" onClick={() => stage.current?.zoomTo(cur.rect, 0.4)}><I.target s={14} />选区</button>}</div>
         </div>
         <div className="card" style={{ display: 'flex', flexDirection: 'column', minHeight: 0 }}>
-          <div className="card-h"><h3>区域</h3><span className="sp" />{group === 'pokemon' && <button className="btn xs" disabled={!frame || !!busy || !testable.length} onClick={() => test(testable)}>{busy === '*' && <Spinner s={11} />}测试全部</button>}</div>
+          <div className="card-h row wrap"><h3>区域</h3><span className="sp" />
+            {group === 'pokemon' && <button className="btn xs" disabled={!frame || !!busy || !canTestAll} title={controller === 'connected' ? '识别第一页，按右翻页，再读取六项能力值' : '翻页需要连接伊机控'} onClick={() => test('*')}>{busy === '*' && <Spinner s={11} />}测试全部</button>}
+            {group === 'shiny' && <button className="btn xs" disabled={!frame || !!busy} onClick={calibrate}>{busy === 'shiny-interval' && <Spinner s={11} />}校准闪光间隔</button>}
+            {busy && (busy === '*' || busy === 'shiny-interval' || regions.some((region) => region.id === busy && region.group === 'tid')) && <button className="btn xs danger" onClick={cancel}>取消识别</button>}
+          </div>
+          {group === 'shiny' && <label className="chk" style={{ padding: '8px 10px' }}><input type="checkbox" checked={starterShiny} disabled={!!busy} onChange={(event) => { setStarterShiny(event.target.checked); setShinyInterval(null); }} />校准御三家闪光间隔</label>}
+          {group === 'shiny' && shinyInterval !== null && <div className="callout" role="status">实测闪光间隔 {(shinyInterval / 1000).toFixed(3)} 秒</div>}
           <div className="list" style={{ overflow: 'auto', padding: 6 }}>
             {list.map((r) => (
               <div key={r.id} className={'list-i ' + (r.id === sel ? 'on' : '')} onClick={() => { if (!busy) setSel(r.id); }} style={{ flexDirection: 'column', alignItems: 'stretch', gap: 3 }}>
-                <div className="row"><b style={{ fontWeight: 500 }}>{r.label}</b>{r.isDefault && <span className="tag">默认</span>}<span className="sp" /><button className="btn ghost xs" disabled={!frame || !!busy || !hasArea(r.rect)} onClick={(e) => { e.stopPropagation(); test([r.id]); }}>{busy === r.id ? <Spinner s={11} /> : '识别'}</button></div>
+                <div className="row wrap"><b style={{ fontWeight: 500 }}>{r.label}</b>{r.isDefault && <span className="tag">默认</span>}<span className="sp" /><button className="btn ghost xs" disabled={!!busy || r.isDefault} aria-label={`重置${r.label}`} onClick={(e) => { e.stopPropagation(); reset(r.id); }}>重置</button><button className="btn ghost xs" disabled={!frame || !!busy || !hasArea(r.rect)} onClick={(e) => { e.stopPropagation(); test(r.id); }}>{busy === r.id ? <Spinner s={11} /> : '识别'}</button></div>
                 <div className="row dim" style={{ fontSize: 11.5 }}><span className="mono">{hasArea(r.rect) ? rectText(r.rect) : '未设置'}</span>{r.lastResult !== undefined && <><span className="sp" /><span className={failed.includes(r.id) ? 'warn-t' : 'good-t'}>{r.lastResult ? `「${r.lastResult}」` : '未识别到内容'}</span></>}</div>
               </div>
             ))}

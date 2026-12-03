@@ -9,11 +9,14 @@ import { I, Spinner } from '../ui/icons';
 import { IvCell, NumInput, Seg, Shiny, Sprite } from '../ui/common';
 import { spName } from '../data/game';
 import { SearchSelect, natureOptions, speciesOptions } from '../ui/SearchSelect';
-import { copyText, fmtInt, normSeed } from '../lib/format';
+import { fmtInt, normSeed } from '../lib/format';
+import { StaticPresets } from './StaticPresets';
+import './static-table.css';
 
 const SEED_RE = /^[0-9a-fA-F]{1,16}$/;
 const PAGE_SIZE = 200;
 const MAX_GROUPS = 32;
+const SHINY_LABELS = { any: '不限异色', none: '仅非闪', either: '仅异色', star: '仅星闪', square: '仅方闪' };
 const IV_COLUMNS = [['iv0', 'HP'], ['iv1', '攻'], ['iv2', '防'], ['iv3', '特攻'], ['iv4', '特防'], ['iv5', '速']] as const;
 const DEFAULT_SORT: StaticSort = { key: 'adv', dir: 1 };
 const ADV_MAX = isDesktop ? 10_000_000 : Number.MAX_SAFE_INTEGER;
@@ -58,6 +61,7 @@ export function StaticPage() {
   const [starting, setStarting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [copying, setCopying] = useState(false);
   const [actionError, setActionError] = useState('');
   const [pageError, setPageError] = useState<{ key: string; message: string } | null>(null);
   const mounted = useRef(false);
@@ -202,6 +206,20 @@ export function StaticPage() {
     }
   };
 
+  const doCopy = async (adv?: number) => {
+    if (!job || copying || exporting) return;
+    setCopying(true);
+    setActionError('');
+    try {
+      const response = await api().request('static.copy', { jobId: job, adv });
+      if (mounted.current && !response.cancelled) toast(`已复制 ${fmtInt(response.rows)} 条候选`, 'good');
+    } catch (error) {
+      if (mounted.current) setActionError(`复制失败：${errorText(error)}`);
+    } finally {
+      if (mounted.current) setCopying(false);
+    }
+  };
+
   const doExport = async (format: 'csv' | 'txt') => {
     if (!job || starting) return;
     setExporting(true);
@@ -239,7 +257,8 @@ export function StaticPage() {
   const pct = prog && prog.range > 0 ? Math.min(100, (prog.scanned / prog.range) * 100) : 0;
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const error = actionError || progressError || (pageError?.key === tableKey ? pageError.message : '');
-  const summary = useMemo(() => `${spName(q.species)} · Adv ${fmtInt(q.initialAdv)} – ${fmtInt(q.initialAdv + q.extraAdv)}${q.lead === 'synchronize' ? ` · 同步 ${q.syncNature}` : isDesktop && q.lead === 'cuteCharm' ? ` · 迷人之躯 ${q.leadGender === 'male' ? '♂' : '♀'}` : ''} · ${{ any: '不限异色', either: '仅异色', star: '仅星闪', square: '仅方闪' }[q.filter.shiny ?? 'any']}`, [q]);
+  const summary = useMemo(() => `${spName(q.species)} · Adv ${fmtInt(q.initialAdv)} – ${fmtInt(q.initialAdv + q.extraAdv)}${q.lead === 'synchronize' ? ` · 同步 ${q.syncNature}` : isDesktop && q.lead === 'cuteCharm' ? ` · 迷人之躯 ${q.leadGender === 'male' ? '♂' : '♀'}` : ''} · ${SHINY_LABELS[q.filter.shiny ?? 'any']}`, [q]);
+  const selectedRow = sel === null ? undefined : rows[sel - page * PAGE_SIZE];
   const saveGroup = (filter: TargetFilter) => {
     if (editingGroup === null) return;
     setQ((current) => {
@@ -302,7 +321,7 @@ export function StaticPage() {
               </div>
             </div>
             <div className="fields">
-              <div className="field"><label>异色</label><Seg value={q.filter.shiny ?? 'any'} onChange={(v) => setQ({ ...q, filter: { ...q.filter, shiny: v } })} options={[{ v: 'any', l: '不限' }, { v: 'either', l: '星或方' }, { v: 'star', l: '星闪' }, { v: 'square', l: '方闪' }]} /></div>
+              <div className="field"><label>异色</label><Seg value={q.filter.shiny ?? 'any'} onChange={(v) => setQ({ ...q, filter: { ...q.filter, shiny: v } })} options={[{ v: 'any', l: '不限' }, { v: 'none', l: '非闪' }, { v: 'either', l: '星或方' }, { v: 'star', l: '星闪' }, { v: 'square', l: '方闪' }]} /></div>
               <div className="field">
                 <label>IV 下限</label>
                 <div className="row" style={{ gap: 4 }}>
@@ -313,8 +332,10 @@ export function StaticPage() {
               </div>
               <div className="field" style={{ width: 160 }}><label>筛选性格</label><SearchSelect value={q.filter.natures?.[0] ?? ''} options={natAny} onChange={(v) => setQ({ ...q, filter: { ...q.filter, natures: v ? [v] : undefined } })} placeholder="性格片段" testId="static-nature" ariaLabel="筛选性格" /></div>
               <span className="sp" />
-              <button className="btn primary lg field-btn" disabled={!ready || starting || exporting} onClick={run} data-testid="generate">{starting ? <Spinner /> : <I.play s={14} />}生成</button>
+              <button className="btn primary lg field-btn" disabled={!ready || starting || exporting || copying} onClick={run} data-testid="generate">{starting ? <Spinner /> : <I.play s={14} />}生成</button>
             </div>
+            {isDesktop && <span className="hint">每次最多保留 500 万条匹配结果。若超出上限，可缩小帧范围或收紧筛选。</span>}
+            <StaticPresets filter={q.filter} groups={groups} onApply={(filter, presetGroups) => setQ((current) => ({ ...current, filter, groups: presetGroups }))} />
             {isDesktop && (
               <div className="col" style={{ gap: 6 }}>
                 <div className="row wrap">
@@ -349,7 +370,7 @@ export function StaticPage() {
       {error && <div className="callout warn" role="alert" style={{ marginTop: 12 }}>{error}</div>}
       {job && (
         <section className="card" style={{ marginTop: 12, flex: 1, minHeight: 240, display: 'flex', flexDirection: 'column' }}>
-          <div className="card-h">
+          <div className="card-h static-result-tools">
             {!prog?.done ? (
               <>
                 <Spinner />
@@ -369,9 +390,10 @@ export function StaticPage() {
               <I.search s={13} className="dim" style={{ position: 'absolute', left: 8 }} />
               <input className="inp sm" style={{ width: 160, paddingLeft: 26 }} placeholder="Adv / PID / EC 前缀" value={find} disabled={!canSort} onChange={(e) => { findRevision.current += 1; setFind(e.target.value); }} onKeyDown={(e) => e.key === 'Enter' && doFind()} />
             </div>
-            <button className="btn sm" disabled={!rows.length || !!progressError || starting} onClick={() => copyText(rows.map((r) => [r.adv, r.shiny, r.nature, ...r.ivs, r.pid].join('\t')).join('\n')).then(() => toast('已复制本页', 'good')).catch((error: unknown) => toast(errorText(error), 'error'))}><I.copy s={13} />复制本页</button>
-            <button className="btn sm primary" disabled={!total || !canSort || prog?.cancelled || exporting} onClick={() => doExport('csv')} data-testid="export-csv">{exporting ? <Spinner /> : <I.download s={13} />}导出全部 CSV</button>
-            <button className="btn sm" disabled={!total || !canSort || prog?.cancelled || exporting} onClick={() => doExport('txt')}>TXT</button>
+            <button className="btn sm" disabled={!selectedRow || !canSort || copying || exporting} onClick={() => selectedRow && void doCopy(selectedRow.adv)}><I.copy s={13} />复制选中</button>
+            <button className="btn sm" disabled={!total || !canSort || copying || exporting} onClick={() => void doCopy()}>{copying && <Spinner s={12} />}复制全部</button>
+            <button className="btn sm primary" disabled={!total || !canSort || prog?.cancelled || exporting || copying} onClick={() => doExport('csv')} data-testid="export-csv">{exporting ? <Spinner /> : <I.download s={13} />}导出全部 CSV</button>
+            <button className="btn sm" disabled={!total || !canSort || prog?.cancelled || exporting || copying} onClick={() => doExport('txt')}>TXT</button>
           </div>
           <div className="tbl-wrap" style={{ flex: 1, border: 0, borderRadius: 0 }}>
             <table className="tbl" data-testid="static-table">
@@ -383,6 +405,7 @@ export function StaticPage() {
                   <th>个性</th>
                   {IV_COLUMNS.map(([key, label]) => th(key, label, 'r'))}
                   {th('ivsum', '总和', 'r')}
+                  <th className="c" title="捕获等级，努力值为 0。顺序为 HP、攻、防、特攻、特防、速">实际能力值</th>
                   <th className="c">特性</th>
                   <th className="c">性别</th>
                   <th>EC</th>
@@ -395,13 +418,14 @@ export function StaticPage() {
                 {rows.map((r, i) => {
                   const gi = page * PAGE_SIZE + i;
                   return (
-                    <tr key={r.adv + ':' + i} title={r.matchedGroups?.length ? `命中条件组 ${r.matchedGroups.map((index) => index + 1).join('、')}` : undefined} data-i={gi} className={(sel === gi ? 'sel ' : '') + (r.shiny !== 'none' ? 'hl-gold' : '')} onClick={() => setSel(gi)}>
+                    <tr key={r.adv + ':' + i} title={r.matchedGroups?.length ? `命中条件组 ${r.matchedGroups.map((index) => index + 1).join('、')}` : undefined} data-i={gi} tabIndex={0} aria-selected={sel === gi} className={(sel === gi ? 'sel ' : '') + (r.shiny !== 'none' ? 'hl-gold' : '')} onClick={() => setSel(gi)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSel(gi); } }}>
                       <td className="r num">{fmtInt(r.adv)}</td>
                       <td><Shiny v={r.shiny} /></td>
                       <td>{r.nature}</td>
                       <td className="dim">{r.characteristic}</td>
                       {r.ivs.map((v, k) => <td key={k} className="r"><IvCell v={v} /></td>)}
                       <td className="r num">{r.ivs.reduce((a, b) => a + b, 0)}</td>
+                      <td className="c num nowrap">{r.stats?.join(' / ') ?? '—'}</td>
                       <td className="c">{r.ability}</td>
                       <td className="c">{r.gender === 'male' ? '♂' : r.gender === 'female' ? '♀' : '—'}</td>
                       <td className="mono dim">{r.ec}</td>
@@ -421,6 +445,7 @@ export function StaticPage() {
               <button className="btn xs" disabled={page === 0} onClick={() => changePage(page - 1)}>上一页</button>
               <span className="num">第 {page + 1} / {pages} 页 · 每页 {PAGE_SIZE} 条</span>
               <button className="btn xs" disabled={page + 1 >= pages} onClick={() => changePage(page + 1)}>下一页</button>
+              <button className="btn xs" disabled={page + 1 >= pages} onClick={() => changePage(pages - 1)}>末页</button>
               <span className="sp" />
               <span className="dim">排序与查找覆盖全部 {fmtInt(total)} 条；导出包含全部结果</span>
             </div>

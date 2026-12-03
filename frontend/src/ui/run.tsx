@@ -267,7 +267,8 @@ export function StopReportCard({ report, onBackToConfig, onFix }: { report: Stop
         <div className="grow">
           <div className="dim" style={{ fontSize: 12, marginBottom: 2 }}>
             运行 <span className="mono">{report.runId}</span> · 第 {report.round} 轮 · 停在「{phaseName(report.phase)}」
-            {report.framePreserved && <> · <span className="gold">已保留当前画面</span></>}
+            {report.inputsStopped === true && <> · <span>已停止后续输入</span></>}
+            {report.framePath && <> · <span className="gold" title={report.framePath}>已保存停机帧</span></>}
           </div>
           <h2>{report.title}</h2>
           <p>{report.detail}</p>

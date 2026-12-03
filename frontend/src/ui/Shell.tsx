@@ -1,12 +1,12 @@
 import { scoreView } from './MatchScore';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Commands, LinkStatus, LogEntry, LogSource, VideoState } from '../contract/types';
-import { api, etaNow, navigate, openLog, refreshDevices, setUi, shallow, toast, useStore, getState, setState, type Page } from '../store';
+import type { Commands, ControllerKeyboard, ControllerStick, LinkStatus, LogEntry, LogSource, VideoState } from '../contract/types';
+import { api, etaNow, navigate, openLog, refreshDevices, savePreferences, setUi, shallow, toast, useStore, getState, setState, type Page } from '../store';
 import { I, Spinner } from './icons';
 import { Popover, Seed, useNow, Modal, Seg } from './common';
 import { QqNotifyPanel } from './QqNotifyPanel';
 import { VideoStage } from './VideoStage';
-import { fmtClock, fmtDuration, fmtInt, copyText, downloadText, tid6 } from '../lib/format';
+import { fmtClock, fmtDuration, fmtInt, tid6 } from '../lib/format';
 import { phaseLabel } from '../sample/backend';
 import { spName } from '../data/game';
 import { isDesktop } from '../desktop/backend';
@@ -58,9 +58,9 @@ export function Rail() {
 }
 
 // ───────────────────────── 顶部 ─────────────────────────
-export function TopBar({ onScene, onPreview }: { onScene?: (id: string) => void; onPreview: () => void }) {
-  const { sample, version, devices, popover, unseenWarn, notify, monitorOpen } = useStore(
-    (s) => ({ sample: s.sample, version: s.version, devices: s.devices, popover: s.ui.popover, unseenWarn: s.unseenWarn, notify: s.notify, monitorOpen: s.ui.videoOpen }),
+export function TopBar({ onScene, onPreview, monitorOpen, onToggleMonitor }: { onScene?: (id: string) => void; onPreview: () => void; monitorOpen: boolean; onToggleMonitor: () => void }) {
+  const { sample, version, devices, popover, unseenWarn, notify } = useStore(
+    (s) => ({ sample: s.sample, version: s.version, devices: s.devices, popover: s.ui.popover, unseenWarn: s.unseenWarn, notify: s.notify }),
     shallow,
   );
   const vRef = useRef<HTMLButtonElement>(null);
@@ -113,7 +113,7 @@ export function TopBar({ onScene, onPreview }: { onScene?: (id: string) => void;
         <b className="hide-xs">{e.status === 'connected' && e.port ? e.port : LINK_LABEL[e.status]}</b>
       </button>
       {isDesktop && <button className="btn sm" onClick={onPreview}><I.ext s={13} />独立预览</button>}
-      <button className={'btn icon ' + (monitorOpen ? 'on' : 'ghost')} title="视频与日志（监视栏）" onClick={() => setUi({ videoOpen: !getState().ui.videoOpen })} data-testid="toggle-monitor"><I.layout s={16} /></button>
+      <button className={'btn icon ' + (monitorOpen ? 'on' : 'ghost')} title="视频与日志（监视栏）" onClick={onToggleMonitor} data-testid="toggle-monitor"><I.layout s={16} /></button>
       <>
         <button ref={nRef} className="btn ghost icon" title="通知" aria-label="通知" aria-expanded={popover === 'notify'} onClick={() => setUi({ popover: popover === 'notify' ? null : 'notify' })} style={{ position: 'relative' }}>
           <I.bell s={16} />{(notify.enabled || notify.qqEnabled) && <span className="dot ok" style={{ position: 'absolute', top: 6, right: 6, width: 6, height: 6 }} />}
@@ -182,12 +182,12 @@ function DeviceTag({ status }: { status: LinkStatus }) {
 }
 
 function VideoPanel({ onPreview }: { onPreview: () => void }) {
-  const { video, cameras } = useStore((s) => s.devices);
+  const { video, cameras, videoPreference } = useStore((s) => s.devices);
   const [selected, setSelected] = useState('');
-  const [apiSel, setApi] = useState<NonNullable<VideoState['api']>>(video.api ?? 'auto');
+  const [apiSel, setApi] = useState<NonNullable<VideoState['api']>>(video.api ?? videoPreference?.api ?? 'auto');
   const { pending, error, act } = useDeviceAction();
-  useEffect(() => { if (isDesktop && !cameras.length) act(() => refreshDevices(apiSel)); }, []);
-  const device = cameras.includes(selected) ? selected : cameras.includes(video.device ?? '') ? video.device! : cameras[0] ?? '';
+  useEffect(() => { if (isDesktop) act(() => refreshDevices(apiSel)); }, []);
+  const device = [selected, video.device, videoPreference?.device].find((value) => value && cameras.includes(value)) ?? cameras[0] ?? '';
   const connected = video.status === 'connected';
   const busy = pending || video.status === 'connecting';
   const changed = device !== video.device || apiSel !== video.api;
@@ -200,14 +200,13 @@ function VideoPanel({ onPreview }: { onPreview: () => void }) {
         {message && <div className="callout warn" role="alert">{message}</div>}
         <div className="field"><label htmlFor="video-device">采集设备</label>
           <div className="row"><select id="video-device" className="sel grow" value={device} disabled={busy || !cameras.length} onChange={(e) => setSelected(e.target.value)}>
-            {!cameras.length && <option value="">未发现视频设备</option>}
+            {!cameras.length && <option value="">{apiSel === 'obs' ? '未发现 OBS 投影窗口' : '未发现视频设备'}</option>}
             {cameras.map((camera) => <option key={camera} value={camera}>{camera}</option>)}
           </select><button className="btn sm" disabled={pending} onClick={() => act(() => refreshDevices(apiSel))}>刷新</button></div>
         </div>
         <div className="field"><label>采集方式</label>
           <Seg value={apiSel} onChange={(next) => { setApi(next); act(() => refreshDevices(next)); }} options={[
-            { v: 'mf', l: 'Media Foundation' }, { v: 'dshow', l: 'DirectShow' }, { v: 'auto', l: '自动' },
-            ...(apiSel === 'obs' ? [{ v: 'obs' as const, l: 'OBS' }] : []),
+            { v: 'mf', l: 'MF' }, { v: 'dshow', l: 'DirectShow' }, { v: 'auto', l: '自动' }, { v: 'obs', l: 'OBS 投影 (WGC)' },
           ]} />
         </div>
         <div className="row wrap">
@@ -293,7 +292,6 @@ function DesktopNotifyPanel() {
 }
 
 function HelpMenu() {
-  const auto = useStore((s) => s.autoUpdate);
   const unseen = useStore((s) => s.unseenWarn);
   return (
     <div className="menu">
@@ -305,8 +303,7 @@ function HelpMenu() {
       }}><I.folder s={15} />打开日志目录</button>
       <hr />
       <button onClick={() => setUi({ modal: 'update', popover: null })}><I.update s={15} />检查更新…</button>
-      {!isDesktop && <button onClick={() => setState((s) => ({ autoUpdate: !s.autoUpdate }))}><I.check s={15} style={{ opacity: auto ? 1 : 0 }} />启动时自动检查更新</button>}
-      {!isDesktop && <button onClick={() => setUi({ modal: 'scale', popover: null })}><I.fit s={15} />界面缩放<small>Ctrl ± / 0</small></button>}
+      <button onClick={() => setUi({ modal: 'scale', popover: null })}><I.fit s={15} />界面缩放<small>Ctrl ± / 0</small></button>
       <hr />
       <button onClick={() => {
         if (isDesktop) api().request('app.openGuide', {}).catch((err: unknown) => toast(errorText(err), 'error'));
@@ -324,7 +321,8 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
       <I.chevron s={13} />
     </button>
   );
-  const { frame, overlay, devices, showBoxes, task } = useStore((s) => ({ frame: s.frame, overlay: s.overlay, devices: s.devices, showBoxes: s.ui.showBoxes, task: s.task }), shallow);
+  const { frame, overlay, devices, showBoxes, task, live } = useStore((s) => ({ frame: s.frame, overlay: s.overlay, devices: s.devices, showBoxes: s.ui.showBoxes, task: s.task, live: s.captureLive }), shallow);
+  const rng = task?.status === 'running' || !live?.active ? overlay : live;
   const connected = devices.video.status === 'connected';
   const stoppedPreserved = task?.status === 'stopped' && task.report?.framePreserved;
   const sv = scoreView(overlay.matchScore, overlay.threshold, overlay.matchReason);
@@ -354,7 +352,7 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
         <I.video s={15} className="dim" />
         <b>画面</b>
         {connected && <span className="dim num" style={{ fontSize: 11.5 }}>{devices.video.sourceWidth}×{devices.video.sourceHeight}</span>}
-        {stoppedPreserved && <span className="tag gold">已保留停机画面</span>}
+        {stoppedPreserved && <span className="tag gold">已保存停机帧</span>}
         <span className="sp" />
         <label className="chk" style={{ fontSize: 12 }}><input type="checkbox" checked={showBoxes} onChange={(e) => setUi({ showBoxes: e.target.checked })} />识别框</label>
         <button className="btn ghost xs" title="独立预览窗口" onClick={onPreview}><I.ext s={13} /></button>
@@ -364,9 +362,9 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
         {connected ? (
           <VideoStage frame={frame} rects={rects} interactive={false}>
             <div className="ovl tl">
-              <span className="pill"><span className="dim">Adv</span> <b className="num">{fmtInt(overlay.adv)}</b></span>
-              {overlay.seed0 && !(task?.phase === 'capture') && (
-                <div style={{ marginTop: 4 }}><span className="pill" style={{ fontSize: 11 }}><Seed v={overlay.seed0} label="Seed0" /></span><br /><span className="pill" style={{ fontSize: 11, marginTop: 2 }}><Seed v={overlay.seed1} label="Seed1" /></span></div>
+              <span className="pill"><span className="dim">Adv</span> <b className="num">{fmtInt(rng.adv)}</b></span>
+              {rng.seed0 && !(task?.phase === 'capture') && (
+                <div style={{ marginTop: 4 }}><span className="pill" style={{ fontSize: 11 }}><Seed v={rng.seed0} label="Seed0" /></span><br /><span className="pill" style={{ fontSize: 11, marginTop: 2 }}><Seed v={rng.seed1} label="Seed1" /></span></div>
               )}
             </div>
             <div className="ovl tr">
@@ -432,99 +430,89 @@ export function LogLine({ l, withRound }: { l: LogEntry; withRound?: boolean }) 
 }
 
 // ───────────────────────── 弹窗 ─────────────────────────
-export function LogModal() {
-  const ctx = useStore((s) => s.ui.logContext);
-  const live = useStore((s) => s.logs);
-  const [rows, setRows] = useState<LogEntry[]>([]);
+const UPDATE_LABELS = {
+  idle: '', checking: '正在检查版本', downloading: '正在下载', verifying: '正在校验',
+  staged: '校验通过，等待重启', installing: '正在重启并替换程序', updated: '新版启动已确认', rolledBack: '已回滚到旧版', error: '更新失败',
+};
+
+export function UpdateModal() {
+  const status = useStore((s) => s.updateStatus);
+  const [result, setResult] = useState<Commands['app.checkUpdate']['res'] | null>(null);
+  const [autoCheck, setAutoCheck] = useState<boolean | null>(null);
   const [error, setError] = useState('');
-  const [q, setQ] = useState('');
-  const [lv, setLv] = useState<'all' | 'warn'>('all');
-  const [scope, setScope] = useState<'round' | 'all'>(ctx?.runId ? 'round' : 'all');
-  const [exporting, setExporting] = useState(false);
-  const query: Commands['logs.query']['req'] = {
-    runId: scope === 'round' ? ctx?.runId : undefined,
-    round: scope === 'round' ? ctx?.round : undefined,
-    sources: ctx?.source ? [ctx.source as LogSource] : undefined,
-    q: q || undefined, minLevel: lv === 'warn' ? 'warn' : undefined,
-    limit: 10000,
+  const [pending, setPending] = useState('');
+  const busy = !!pending || ['checking', 'downloading', 'verifying', 'installing'].includes(status.phase);
+  const act = async (operation: string, run: () => Promise<void>) => {
+    setPending(operation);
+    setError('');
+    try { await run(); } catch (err) { setError(errorText(err)); }
+    finally { setPending(''); }
   };
+  const check = () => act('check', async () => setResult(await api().request('app.checkUpdate', {})));
   useEffect(() => {
     let active = true;
-    api().request('logs.query', query)
-      .then((entries) => { if (active) { setRows(entries); setError(''); } })
-      .catch((err: unknown) => { if (active) setError(errorText(err)); });
+    const initial = getState().updateStatus;
+    api().request('app.getUpdateStatus', {}).then((updateStatus) => {
+      if (active) setState((state) => state.updateStatus === initial ? { updateStatus } : {});
+    }).catch((err: unknown) => { if (active) setError(errorText(err)); });
+    api().request('app.getUpdateSettings', {}).then(({ autoCheck }) => {
+      if (active) setAutoCheck(autoCheck);
+    }).catch((err: unknown) => { if (active) setError(errorText(err)); });
     return () => { active = false; };
-  }, [ctx, q, lv, scope, live.length]);
-  const shown = lv === 'warn' ? rows.filter((r) => r.level === 'warn' || r.level === 'error') : rows;
-  const text = () => shown.map((l) => `${fmtClock(l.ts)} [${SRC_LABEL[l.source]}]${l.round ? ` #${l.round}` : ''} ${l.text}`).join('\n');
-  const exportLogs = async () => {
-    if (!isDesktop) {
-      downloadText(`日志_${ctx?.runId ?? 'session'}.txt`, text(), 'text/plain;charset=utf-8');
-      return;
-    }
-    setExporting(true);
-    try {
-      const result = await api().request('logs.export', query);
-      if ('path' in result) toast(`已导出 ${result.rows} 条日志`, 'good');
-    } catch (err) { setError(errorText(err)); }
-    finally { setExporting(false); }
-  };
+  }, []);
+  const stage = (mode: 'auto' | 'full') => act('download', async () => { await api().request('app.stageUpdate', { mode }); });
+  const mayDownload = result?.hasUpdate && result.canInstall;
   return (
-    <Modal title={<>完整日志 {scope === 'round' && ctx?.runId && <span className="tag sig" style={{ marginLeft: 8 }}>运行 {ctx.runId} · 第 {ctx.round} 轮</span>}</>} onClose={() => setUi({ modal: null })} width={860} height="82vh"
-      footer={<><span className="dim" style={{ marginRight: 'auto', fontSize: 12 }}>{shown.length} 条 · 关闭窗口不会停止日志采集</span><button className="btn sm" onClick={() => copyText(text()).then(() => toast('已复制', 'good'))}><I.copy s={13} />复制</button><button className="btn sm" disabled={exporting} onClick={exportLogs}><I.download s={13} />导出</button></>}>
-      <div className="col" style={{ height: '100%' }}>
-        <div className="row wrap">
-          {ctx?.runId && <Seg value={scope} onChange={setScope} options={[{ v: 'round', l: '本轮' }, { v: 'all', l: '整个会话' }]} />}
-          <Seg value={lv} onChange={setLv} options={[{ v: 'all', l: '全部级别' }, { v: 'warn', l: '仅警告/错误' }]} />
-          <div className="row grow" style={{ position: 'relative' }}><I.search s={14} className="dim" style={{ position: 'absolute', left: 9 }} /><input className="inp grow" style={{ paddingLeft: 28 }} placeholder="搜索关键词" value={q} onChange={(e) => setQ(e.target.value)} /></div>
-        </div>
-        {error && <div className="callout warn" role="alert">{error}</div>}
-        <div className="tbl-wrap" style={{ flex: 1, padding: '4px 0' }} data-testid="log-modal-list">
-          {shown.map((l) => <LogLine key={l.id} l={l} withRound />)}
-          {!shown.length && <div className="empty">没有符合条件的日志</div>}
-        </div>
+    <Modal title="程序更新" onClose={() => setUi({ modal: null })} width={490}
+      footer={<div className="row wrap">
+        <button className="btn" disabled={busy} onClick={check}>检查更新</button>
+        {mayDownload && status.phase !== 'staged' && <button className="btn primary" disabled={busy} onClick={() => stage('auto')}>下载更新</button>}
+        {mayDownload && (status.phase !== 'staged' || status.mode !== 'full') && <button className="btn" disabled={busy} onClick={() => stage('full')}>下载完整 ZIP</button>}
+        {status.phase === 'staged' && <button className="btn primary" disabled={busy} onClick={() => act('install', async () => {
+          const response = await api().request('app.installUpdate', {});
+          if (response.cancelled) toast('已取消重启，可稍后安装');
+          else if (!response.ok) setError('未能启动更新安装。');
+        })}>重启并安装</button>}
+      </div>}>
+      <div className="col" style={{ gap: 12 }}>
+        <label className="chk"><input type="checkbox" checked={autoCheck ?? false} disabled={autoCheck === null || !!pending} onChange={(event) => {
+          const enabled = event.currentTarget.checked;
+          void act('settings', async () => setAutoCheck((await api().request('app.saveUpdateSettings', { autoCheck: enabled })).autoCheck));
+        }} />启动时自动检查更新</label>
+        {status.phase !== 'idle' && <div className={'callout ' + (status.phase === 'error' || status.phase === 'rolledBack' ? 'warn' : '')} role="status">
+          {busy && <Spinner />}<div className="col"><b>{UPDATE_LABELS[status.phase]}{status.latest && ` · ${status.latest}`}</b>
+          {status.mode && <span>{status.mode === 'full' ? '完整 ZIP' : '增量更新'}</span>}
+          {status.progress !== undefined && <progress max={1} value={status.progress} aria-label="下载进度" />}
+          {status.message && <span>{status.message}</span>}</div>
+        </div>}
+        {(error || (pending === '' && result?.error)) && <div className="callout warn" role="alert">{error || result?.error}</div>}
+        {result && !result.error && <>
+          <div>当前 <b className="mono">{result.current}</b> · 最新 <b className="mono">{result.latest}</b>{!result.hasUpdate && ' · 已是最新版本'}</div>
+          {result.notes && <pre className="callout" style={{ margin: 0, whiteSpace: 'pre-wrap', fontFamily: 'inherit' }}>{result.notes}</pre>}
+          {result.hasUpdate && !result.canInstall && <span className="dim">该版本的发布页暂无可自动安装的桌面更新包。</span>}
+          {result.hasUpdate && <button className="btn" onClick={() => act('release', async () => { await api().request('app.openRelease', {}); })}>查看发布页</button>}
+        </>}
       </div>
     </Modal>
   );
 }
 
-export function UpdateModal() {
-  const [result, setResult] = useState<Commands['app.checkUpdate']['res'] | null>(null);
-  const [error, setError] = useState('');
-  const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    let active = true;
-    setResult(null);
-    setError('');
-    api().request('app.checkUpdate', {}).then((value) => { if (active) setResult(value); })
-      .catch((err: unknown) => { if (active) setError(errorText(err)); });
-    return () => { active = false; };
-  }, [attempt]);
-  const failed = error || result?.error;
-  return (
-    <Modal title="检查更新" onClose={() => setUi({ modal: null })} width={440}
-      footer={failed ? <button className="btn" onClick={() => setAttempt((value) => value + 1)}>重试</button> : result?.hasUpdate ?
-        <button className="btn primary" onClick={() => {
-          if (isDesktop) api().request('app.openRelease', {}).catch((err: unknown) => setError(errorText(err)));
-          else toast('样例发布页');
-        }}>查看发布页</button> : undefined}>
-      {failed ? <div className="callout warn" role="alert">{failed}</div> : !result ? <div className="row"><Spinner />正在检查…</div> : (
-        <div className="col">
-          <div>当前 <b className="mono">{result.current}</b> · 最新 <b className="mono">{result.latest}</b></div>
-          <pre className="callout" style={{ margin: 0, whiteSpace: 'pre-wrap', fontFamily: 'inherit' }}>{result.notes}</pre>
-        </div>
-      )}
-    </Modal>
-  );
-}
-
 export function ScaleModal() {
-  const v = useStore((s) => s.uiScale);
+  const value = useStore((s) => s.preferences?.zoomFactor ?? 'auto');
+  const [saving, setSaving] = useState(false);
+  const scale = async (zoomFactor: number | null) => {
+    setSaving(true);
+    try { await savePreferences({ zoomFactor }); } finally { setSaving(false); }
+  };
   return (
     <Modal title="界面缩放" onClose={() => setUi({ modal: null })} width={420}>
       <div className="col">
-        <Seg value={String(v)} onChange={(x) => setState(() => ({ uiScale: x === 'auto' ? 'auto' : +x }))} options={[{ v: 'auto', l: '自动' }, ...[0.8, 0.9, 1, 1.1, 1.25].map((n) => ({ v: String(n), l: `${Math.round(n * 100)}%` }))]} />
-        <div className="dim" style={{ fontSize: 12 }}>自动模式按所有显示器中最受限的工作区计算。<kbd>Ctrl</kbd>+<kbd>-</kbd>/<kbd>+</kbd> 以 5% 调整，<kbd>Ctrl</kbd>+<kbd>0</kbd> 恢复 100%。</div>
+        <label htmlFor="ui-scale">界面缩放比例</label>
+        <select id="ui-scale" className="sel" disabled={saving} value={value} onChange={(event) => scale(event.currentTarget.value === 'auto' ? null : Number(event.currentTarget.value))}>
+          <option value="auto">自动</option>
+          {[0.5, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1, 1.05, 1.10, 1.15, 1.20, 1.25].map((scale) => <option key={scale} value={scale}>{Math.round(scale * 100)}%</option>)}
+        </select>
+        <div className="dim" style={{ fontSize: 12 }}><kbd>Ctrl</kbd>+<kbd>-</kbd>/<kbd>+</kbd> 以 5% 调整，<kbd>Ctrl</kbd>+<kbd>0</kbd> 恢复 100%。</div>
       </div>
     </Modal>
   );
@@ -617,6 +605,18 @@ const PAD_KEYS: Record<string, string> = {
 export function VirtualPad() {
   const on = useStore((s) => s.ui.pad);
   const savedKeymap = useStore((s) => s.keymap);
+  const output = useStore((s) => s.controllerOutput);
+  const occupied = useStore((s) => (s.task !== null && s.task.status !== 'stopped') || ['running', 'paused', 'pausing', 'stopping'].includes(s.script.status) || !!s.devices.easycon.busyBy);
+  const deviceConnected = useStore((s) => s.devices.easycon.status === 'connected');
+  const [keyboard, setKeyboard] = useState<ControllerKeyboard | null>(null);
+  const [changingKeyboard, setChangingKeyboard] = useState(false);
+  useEffect(() => {
+    if (!on || !isDesktop) return;
+    let current = true;
+    api().request('controller.getKeyboard', {}).then((value) => { if (current) setKeyboard(value); })
+      .catch((err: unknown) => { if (current) toast(errorText(err), 'error'); });
+    return () => { current = false; };
+  }, [on, occupied]);
   useEffect(() => {
     if (!isDesktop || !on || savedKeymap) return;
     let active = true;
@@ -626,7 +626,10 @@ export function VirtualPad() {
     return () => { active = false; };
   }, [on, savedKeymap]);
   const [active, setActive] = useState(true);
-  const [display, setDisplay] = useState<string[]>([]);
+  const [demoPressed, setDemoPressed] = useState<string[]>([]);
+  const [demoSticks, setDemoSticks] = useState<Record<'LS' | 'RS', ControllerStick>>({ LS: { x: 128, y: 128 }, RS: { x: 128, y: 128 } });
+  const display = isDesktop ? output?.buttons ?? [] : demoPressed;
+  const sticks = isDesktop ? output?.sticks : demoSticks;
   const [pos, setPos] = useState({ x: Math.max(0, window.innerWidth - 220), y: Math.max(0, window.innerHeight - 260) });
   const drag = useRef<{ x: number; y: number } | null>(null);
   const pressed = useRef(new Map<string, string>());
@@ -637,17 +640,41 @@ export function VirtualPad() {
       if (getState().devices.easycon.status === 'connected') toast(errorText(err), 'error');
     });
   };
+  const draggingSticks = useRef(new Set<'LS' | 'RS'>());
   const release = () => {
-    if (!pressed.current.size) return;
+    if (!pressed.current.size && !draggingSticks.current.size) return;
     pressed.current.clear();
-    setDisplay([]);
+    draggingSticks.current.clear();
+    setDemoPressed([]);
+    setDemoSticks({ LS: { x: 128, y: 128 }, RS: { x: 128, y: 128 } });
     request(() => api().request('controller.release', {}));
   };
+  const standby = () => {
+    pressed.current.clear();
+    draggingSticks.current.clear();
+    setDemoPressed([]);
+    setActive(false);
+    if (!isDesktop) void api().request('controller.standby', {});
+    else request(async () => {
+      await api().request('controller.standby', {});
+      setKeyboard(await api().request('controller.getKeyboard', {}));
+    });
+  };
+  const close = () => setUi({ pad: false });
+  useEffect(() => {
+    if (on && (occupied || !deviceConnected)) setActive(false);
+  }, [occupied, on, deviceConnected]);
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    if (on && deviceConnected && !occupied) setActive(true);
+    if (!on && wasOpen.current && deviceConnected && !occupied) standby();
+    wasOpen.current = on;
+  }, [on]);
   const press = (input: string, key: string) => {
     if (pressed.current.has(input)) return;
     const held = [...pressed.current.values()].includes(key);
     pressed.current.set(input, key);
-    setDisplay([...pressed.current.values()]);
+    setDemoPressed([...pressed.current.values()]);
     if (!held) request(() => api().request('controller.key', { key, pressed: true }));
   };
   const lift = (input: string) => {
@@ -655,20 +682,20 @@ export function VirtualPad() {
     if (!key) return;
     pressed.current.delete(input);
     const held = [...pressed.current.values()];
-    setDisplay(held);
+    setDemoPressed(held);
     if (!held.includes(key)) request(() => api().request('controller.key', { key, pressed: false }));
   };
   useEffect(() => {
     if (!on) return;
     const down = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && event.ctrlKey) return setUi({ pad: false });
+      if (event.key === 'Escape' && event.ctrlKey) { event.preventDefault(); close(); return; }
       const { ui, framing } = getState();
       if (event.key === 'Escape' && !ui.modal && !ui.popover && !framing) {
-        if (!event.repeat) setActive((value) => !value);
+        if (!event.repeat && !occupied && deviceConnected) { if (active) standby(); else setActive(true); }
         event.preventDefault();
         return;
       }
-      if (!isDesktop || !active || ui.modal || ui.popover || framing || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (!active || occupied || !deviceConnected || ui.modal || ui.popover || framing || event.altKey || event.ctrlKey || event.metaKey) return;
       if ((event.target as HTMLElement | null)?.closest('input, textarea, select, button, [contenteditable=true]')) return;
       const key = (savedKeymap ?? PAD_KEYS)[event.key.toLowerCase()];
       if (!key) return;
@@ -688,9 +715,9 @@ export function VirtualPad() {
       document.removeEventListener('visibilitychange', visibility);
       window.removeEventListener('blur', release);
     };
-  }, [on, active, savedKeymap]);
+  }, [on, active, savedKeymap, occupied, deviceConnected]);
   if (!on) return null;
-  const button = (key: string, label = key) => key ? <button type="button" className={display.includes(key) ? 'on' : ''} aria-label={key}
+  const button = (key: string, label = key) => key ? <button type="button" disabled={occupied || !deviceConnected} className={display.includes(key) ? 'on' : ''} aria-label={key}
     onPointerDown={(event) => {
       if (event.button !== 0) return;
       event.preventDefault();
@@ -705,6 +732,28 @@ export function VirtualPad() {
       event.preventDefault();
       press(`key-${event.code}`, key);
     }}>{label}</button> : <span />;
+  const moveStick = (side: 'LS' | 'RS', position: ControllerStick) => {
+    if (!isDesktop) setDemoSticks((previous) => ({ ...previous, [side]: position }));
+    request(() => api().request('controller.stick', { side, ...position }));
+  };
+  const stick = (side: 'LS' | 'RS') => {
+    const { x, y } = sticks?.[side] ?? { x: 128, y: 128 };
+    const update = (event: React.PointerEvent<HTMLButtonElement>) => {
+      const bounds = event.currentTarget.getBoundingClientRect();
+      const scale = (value: number) => Math.round(Math.max(0, Math.min(1, value)) * 255);
+      moveStick(side, { x: scale((event.clientX - bounds.left) / bounds.width), y: scale((event.clientY - bounds.top) / bounds.height) });
+    };
+    return <button type="button" className="vpad-stick" aria-label={`${side} 摇杆`} title={`${side} ${x},${y}`} disabled={occupied || !deviceConnected}
+      onPointerDown={(event) => {
+        if (event.button !== 0) return;
+        event.currentTarget.setPointerCapture(event.pointerId);
+        draggingSticks.current.add(side);
+        update(event);
+      }} onPointerMove={(event) => { if (draggingSticks.current.has(side) && event.currentTarget.hasPointerCapture(event.pointerId)) update(event); }}
+      onLostPointerCapture={() => { if (draggingSticks.current.delete(side)) moveStick(side, { x: 128, y: 128 }); }}>
+      <span>{side}</span><i style={{ left: `${x / 255 * 76 + 12}%`, top: `${y / 255 * 76 + 12}%` }} />
+    </button>;
+  };
   return (
     <div className="vpad" style={{ left: pos.x, top: pos.y }} aria-label="虚拟手柄"
       onPointerDown={(event) => { if (event.button === 2) { drag.current = { x: event.clientX - pos.x, y: event.clientY - pos.y }; event.currentTarget.setPointerCapture(event.pointerId); } }}
@@ -713,11 +762,18 @@ export function VirtualPad() {
       onPointerCancel={() => { drag.current = null; }}
       onContextMenu={(event) => event.preventDefault()}>
       <div className="row" style={{ marginBottom: 8, fontSize: 12 }}>
-        <span className={'dot ' + (active ? 'sig' : '')} />{active ? '键盘控制中' : '键盘待机'}<span className="sp" />
-        <button className="btn ghost xs" style={{ height: 20 }} onClick={() => setUi({ pad: false })} aria-label="关闭虚拟手柄"><I.x s={12} /></button>
+        <span className={'dot ' + (active ? 'sig' : '')} />{occupied ? '任务正在控制' : active ? '键盘控制中' : '键盘待机'}<span className="sp" />
+        <button className="btn ghost xs" style={{ height: 20 }} onClick={close} aria-label="关闭虚拟手柄"><I.x s={12} /></button>
       </div>
       <div className="vpad-g">{button('ZL')}{button('HOME')}{button('ZR')}{button('L')}{button('CAPTURE', '截图')}{button('R')}{button('MINUS', '−')}{button('')}{button('PLUS', '+')}</div>
       <div className="vpad-g" style={{ marginTop: 6 }}>{button('UP', '↑')}{button('X')}{button('')}{button('LEFT', '←')}{button('Y')}{button('A')}{button('DOWN', '↓')}{button('B')}{button('RIGHT', '→')}</div>
+      <div className="row" style={{ justifyContent: 'space-around', marginTop: 8 }}>{stick('LS')}{stick('RS')}</div>
+      <div className="dim" style={{ fontSize: 10.5, marginTop: 6 }}>实际输出 {display.length ? display.join(' + ') : deviceConnected ? '无按键' : '未连接'}</div>
+      {isDesktop && <label className="chk" style={{ fontSize: 11, marginTop: 5 }}><input type="checkbox" checked={keyboard?.enabled ?? false} disabled={!keyboard?.available || !active || occupied || changingKeyboard} onChange={(event) => {
+        const enabled = event.target.checked;
+        setChangingKeyboard(true);
+        api().request('controller.setKeyboard', { enabled }).then(setKeyboard).catch((err: unknown) => toast(errorText(err), 'error')).finally(() => setChangingKeyboard(false));
+      }} />后台键盘控制</label>}
       <div className="dim" style={{ fontSize: 10.5, marginTop: 6 }}>Esc 启用/待机 · 右键拖动 · Ctrl+Esc 关闭</div>
     </div>
   );

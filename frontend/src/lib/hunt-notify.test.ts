@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SampleBackend } from '../sample/backend';
-import { huntDelay, huntShinyThreshold, shinyThresholdText, starterDelayChanges } from './hunt';
+import { applyHuntDelayUpdates, huntDelay, huntDelayUpdates, huntShinyThreshold, shinyThresholdText } from './hunt';
 import { qqResultText } from './qq';
 
 beforeEach(() => vi.stubGlobal('Image', class {}));
@@ -41,9 +41,27 @@ describe('定点任务配置', () => {
     const stale = { ...old, target, starterDelaysBySpecies: { 387: { ...old.delay, base: 74 } } };
     const saved = await backend.request('hunt.saveConfig', { config: stale, starterDelayUpdates: {} });
     expect(saved.starterDelaysBySpecies?.[387]).toEqual(turtle);
-    const draft = { ...saved.starterDelaysBySpecies, 390: { ...old.delay, base: 72 } };
-    expect(starterDelayChanges(draft, saved.starterDelaysBySpecies)).toEqual({ 390: draft[390] });
-    expect(starterDelayChanges({ 390: { ...draft[390], nextEstimate: 99 } }, draft)).toEqual({});
+    const delay = { ...old.delay, base: 72 };
+    const updates = [{ species: 390, starter: true, delay }];
+    const draft = applyHuntDelayUpdates(saved, updates);
+    expect(huntDelayUpdates(draft, saved)).toEqual(updates);
+    expect(huntDelayUpdates(applyHuntDelayUpdates(draft, [{ species: 390, starter: true, delay: { ...delay, nextEstimate: 99 } }]), draft)).toEqual([]);
+  });
+
+  it('普通模式显式保存过的 100 帧在首次启用御三家时保留，并阻止启动', async () => {
+    const backend = new SampleBackend();
+    const config = await backend.request('hunt.getConfig', {});
+    const target = { ...config.target, species: 393 };
+    for (const frames of [72, 100]) {
+      await backend.request('hunt.saveConfig', {
+        config: { ...config, target, starterAuto: false },
+        delayUpdates: [{ species: 393, starter: false, delay: { ...config.delay, base: frames } }],
+      });
+    }
+    const saved = await backend.request('hunt.saveConfig', { config: { ...config, target, starterAuto: true }, delayUpdates: [] });
+    const checks = await backend.request('hunt.preflight', { config: saved });
+    expect(saved.starterDelaysBySpecies?.[393]?.base).toBe(100);
+    expect(checks.find((item) => item.id === 'delay')).toMatchObject({ required: true, status: 'missing', delay: { base: 100, nextEstimate: 100 } });
   });
 
   it('运行页局部保存只修改运行物种的 Delay，并返回更新后的配置', async () => {

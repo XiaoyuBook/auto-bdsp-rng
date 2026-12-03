@@ -117,7 +117,7 @@ function SeedEditCard({ testId }: { testId: string }) {
   const list = useStore((s) => s.seedConfigs);
   const overlay = useStore((s) => s.overlay);
   const framing = useStore((s) => s.framing);
-  const { capture, result } = useStore((s) => ({ capture: s.capture, result: s.captureResult }), shallow);
+  const { capture, result, accepted } = useStore((s) => ({ capture: s.capture, result: s.captureTestResult, accepted: s.acceptedCapture }), shallow);
   const videoReady = useStore((s) => s.devices.video.status === 'connected');
   const [saving, setSaving] = useState(false);
   const [previewError, setPreviewError] = useState('');
@@ -170,14 +170,19 @@ function SeedEditCard({ testId }: { testId: string }) {
     setTestAt(Date.now());
     setStartingTest(true);
     try {
-      await api().request('capture.start', { configId: previewId, mode: c.kind === 'tid' ? 'tid' : 'seed' });
+      await api().request('config.previewRoi', { configId: previewId, roi: c.roi, threshold: c.threshold, templateDraftId: e.template?.draftId });
+      if (c.kind === 'transition' && accepted) {
+        await api().request('capture.correct', { configId: previewId, seed0: accepted.seed0, seed1: accepted.seed1, maxAdv: 1_000_000, npcMode: c.onePkNpc ? 'onePkNpc' : 'normal', useDraft: true });
+      } else {
+        await api().request('capture.start', { configId: previewId, mode: c.kind === 'tid' ? 'tid' : 'seed', useDraft: true });
+      }
     } catch (err) {
       toast(errorText(err), 'error');
     } finally {
       setStartingTest(false);
     }
   };
-  const testing = testAt !== null && !!capture;
+  const testing = testAt !== null && capture?.test === true;
   const testResult = testAt !== null && !capture && result && result.at >= testAt ? result : null;
 
   const adv = c.advanced;
@@ -291,17 +296,14 @@ function SeedEditCard({ testId }: { testId: string }) {
       </div>
 
       <div className="seed-edit-f">
-        {testing ? (
-          <span className="row" style={{ gap: 6 }}><Spinner />测试捕捉：眨眼 {capture!.done}/{capture!.total}</span>
-        ) : testResult ? (
-          <span className={'row ' + (testResult.ok ? 'good-t' : 'warn-t')} style={{ gap: 6, fontSize: 12 }} data-testid="seed-test-result">{testResult.ok ? <I.check s={13} /> : <I.warn s={13} />}{testResult.message}</span>
-        ) : (
-          <button className="btn" onClick={test} disabled={startingTest || !videoReady || !!capture || !base?.hasTemplate} title="使用已保存的配置捕捉 Seed" data-testid="seed-test">{startingTest ? <Spinner /> : <I.eye s={14} />}测试捕捉</button>
-        )}
+        {testing && <span className="row" style={{ gap: 6 }}><Spinner />测试捕捉：眨眼 {capture!.done}/{capture!.total}</span>}
+        {testResult && <span className={'row ' + (testResult.ok ? 'good-t' : 'warn-t')} style={{ gap: 6, fontSize: 12 }} data-testid="seed-test-result">{testResult.ok ? <I.check s={13} /> : <I.warn s={13} />}{testResult.message}</span>}
+        {testing
+          ? <button className="btn danger" onClick={() => api().request('capture.stop', {}).catch((error: unknown) => toast(errorText(error), 'error'))}>停止测试</button>
+          : <button className="btn" onClick={test} disabled={startingTest || !videoReady || !!capture || !(e.template || base?.hasTemplate) || (c.kind === 'transition' && !accepted)} title={c.kind === 'transition' && !accepted ? '需要先成功测种' : '使用当前未保存的配置草稿'} data-testid="seed-test">{startingTest ? <Spinner /> : <I.eye s={14} />}{testResult ? '再次测试' : '测试捕捉'}</button>}
         <span className="sp" />
-        {e.mode === 'edit' && base && base.usedBy.length > 1 && <span className="dim nowrap used-by" title={base.usedBy.join('、')}>影响 {base.usedBy.length} 个任务</span>}
-        <button className="btn ghost" onClick={cancelSeedEdit} data-testid="seed-cancel">取消</button>
-        <button className="btn primary" onClick={save} disabled={saving || !!nameErr || !dirty} data-testid="seed-save">{saving ? <Spinner /> : <I.save s={14} />}保存配置</button>
+        <button className="btn" disabled={saving || startingTest || testing} onClick={cancelSeedEdit} data-testid="seed-cancel">取消</button>
+        <button className="btn primary" disabled={saving || startingTest || testing || !dirty || !!nameErr} onClick={save} data-testid="seed-save">{saving ? <Spinner /> : <I.save s={14} />}保存配置</button>
       </div>
     </div>
   );

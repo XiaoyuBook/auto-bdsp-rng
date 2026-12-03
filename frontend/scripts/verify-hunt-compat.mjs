@@ -1,0 +1,138 @@
+// Start the project Vite server, then run this script with its local URL.
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright-core';
+
+const browser = await chromium.launch({ channel: 'msedge' });
+const url = process.argv[2] ?? 'http://127.0.0.1:5173/';
+const page = await browser.newPage({ viewport: { width: 1150, height: 900 } });
+const dialog = page.getByRole('dialog');
+const button = (name) => dialog.getByRole('button', { name, exact: true });
+const base = page.locator('#hunt-base-delay');
+const summary = page.getByTestId('delay-btn');
+const preview = page.getByTestId('hunt-delay-preview');
+const toggle = page.getByTestId('starter-toggle').getByRole('checkbox');
+const delayText = (value) => summary.getByText(String(value), { exact: true }).waitFor();
+const save = async () => {
+  await page.getByRole('button', { name: '保存配置', exact: true }).click();
+  await page.getByText('有未保存的修改', { exact: true }).waitFor({ state: 'hidden' });
+};
+const choose = async (id) => {
+  await page.getByTestId('change-species').click();
+  const search = page.getByRole('combobox', { name: '更换目标精灵' });
+  await search.fill(String(id));
+  await search.press('Enter');
+};
+const setDelay = async (value) => {
+  await summary.click();
+  await base.fill(String(value));
+  await button('确定').click();
+  await delayText(value);
+  await save();
+};
+const reopen = async () => {
+  await page.locator('[data-nav=static]').click();
+  await page.locator('[data-nav=hunt]').click();
+  await summary.waitFor();
+};
+
+try {
+  await page.goto(`${url}?scene=setup&page=hunt`);
+  await choose(493);
+  await setDelay(43);
+  await choose(491);
+  await setDelay(57);
+  await reopen();
+  await delayText(57);
+  await choose(493);
+  await delayText(43);
+
+  await choose(393);
+  await setDelay(72);
+  await setDelay(100);
+  await toggle.check();
+  await delayText(100);
+  await save();
+  await summary.click();
+  assert.equal(await base.inputValue(), '100');
+  await dialog.getByRole('alert').getByText('当前为 100', { exact: false }).waitFor();
+  await base.fill('78');
+  assert.equal(await button('确定').isDisabled(), true);
+  await base.fill('72');
+  await button('确定').click();
+  await save();
+  await delayText(72);
+
+  await toggle.uncheck();
+  await page.locator('#hunt-search-range').fill('1000000000');
+  await page.locator('#hunt-search-range').press('Tab');
+  await page.locator('#hunt-reverse-window').fill('10000');
+  await page.locator('#hunt-reverse-window').press('Tab');
+  await save();
+  await reopen();
+  assert.equal(await page.locator('#hunt-search-range').inputValue(), '1000000000');
+  assert.equal(await page.locator('#hunt-reverse-window').inputValue(), '10000');
+
+  await page.evaluate(() => {
+    const time = Date.now() - 1000;
+    for (let round = 1; round <= 201; round++) {
+      window.__backend.rounds.push({
+        runId: 'compat-samples', round, kind: 'hunt', startedAt: time + round,
+        frozen: { species: 393, delay: 100, strategy: 'fixed', scriptWaitFrames: 0 },
+        actualDelay: round === 1 ? 41 : (round === 201 ? 66 : 67),
+      });
+    }
+  });
+  await summary.click();
+  await dialog.getByText('共 201 轮', { exact: true }).waitFor();
+  await button('末页').click();
+  const oldest = dialog.getByRole('row').filter({ has: page.getByRole('cell', { name: '41', exact: true }) });
+  await oldest.getByText('固定策略不统计', { exact: true }).waitFor();
+  await oldest.getByRole('button', { name: /^划除第/ }).click();
+  await oldest.getByText('已划除', { exact: true }).waitFor();
+  await oldest.getByRole('button', { name: /^恢复第/ }).click();
+  await oldest.getByText('固定策略不统计', { exact: true }).waitFor();
+  await button('首页').click();
+  await button('上次实际').click();
+  await preview.filter({ hasText: /^66$/ }).waitFor();
+  const latest = dialog.getByRole('row').filter({ has: page.getByRole('cell', { name: '66', exact: true }) });
+  await latest.getByRole('button', { name: /^划除第/ }).click();
+  await preview.filter({ hasText: /^67$/ }).waitFor();
+  await button('指数平滑').click();
+  await page.locator('#hunt-delay-alpha').fill('63');
+  await page.locator('#hunt-delay-alpha').press('Tab');
+  await page.locator('#hunt-delay-multiple').selectOption('weighted');
+  await button('密集区间').click();
+  await page.locator('#hunt-delay-dense').fill('8');
+  await page.locator('#hunt-delay-dense').press('Tab');
+  await button('清空样本').click();
+  await button('保留样本').click();
+  await dialog.getByText('共 201 轮', { exact: true }).waitFor();
+  await button('清空样本').click();
+  await button('确认清空').click();
+  await dialog.getByText('当前物种暂无反查样本。', { exact: true }).waitFor();
+  await button('确定').click();
+  await save();
+  const savedProfile = await page.evaluate(async () => (await window.__backend.request('hunt.getConfig', {})).delaysBySpecies[393]);
+  assert.equal(savedProfile.ewmaAlpha, 0.63);
+  assert.equal(savedProfile.denseIntervalWidth, 8);
+  assert.equal(savedProfile.multiCandidatePolicy, 'weighted');
+
+  await page.getByTestId('edit-group').first().click();
+  await dialog.getByRole('tab', { name: '非闪', exact: true }).click();
+  await page.getByLabel('特性', { exact: true }).selectOption('2');
+  await page.getByLabel('性别', { exact: true }).selectOption('genderless');
+  const characteristics = page.getByTestId('char-multi');
+  await characteristics.getByRole('textbox').fill('爱慕虚荣');
+  await characteristics.getByRole('button', { name: '有一点点爱慕虚荣', exact: true }).click();
+  await page.getByTestId('group-ok').click();
+  await save();
+  const group = await page.evaluate(async () => (await window.__backend.request('hunt.getConfig', {})).target.groups[0]);
+  assert.equal(group.shiny, 'none');
+  assert.equal(group.ability, 2);
+  assert.equal(group.gender, 'genderless');
+  assert.deepEqual(group.characteristicIds, [26]);
+  assert.deepEqual(group.characteristics, ['有一点点爱慕虚荣']);
+  console.log('Hunt compatibility UI checks passed.');
+} finally {
+  await browser.close();
+}

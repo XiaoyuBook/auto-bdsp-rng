@@ -1,0 +1,35 @@
+.records-page {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding-bottom: 12px;
+}
+.records-heading { flex-wrap: wrap; }
+.records-split { flex: 1; min-height: 0; }
+.records-sidebar { display: flex; flex-direction: column; min-height: 0; }
+.records-rounds { overflow: auto; padding: 6px; }
+.records-round {
+  width: 100%;
+  color: inherit;
+  font: inherit;
+  background: transparent;
+  text-align: left;
+}
+.records-detail { min-width: 0; min-height: 0; overflow: auto; gap: 12px; }
+.records-seed { margin: 0; grid-template-columns: auto minmax(0, 1fr) auto minmax(0, 1fr); }
+.records-stop { margin-top: 10px; overflow-wrap: anywhere; }
+.records-table-card { display: flex; flex-direction: column; }
+.records-table { border: 0; border-radius: 0; max-height: 420px; }
+.records-table tbody tr { cursor: pointer; }
+.records-table td { white-space: nowrap; }
+.records-table td:first-child input { cursor: pointer; accent-color: var(--sig); }
+.records-table td .tag + .tag { margin-left: 4px; }
+.records-pager { padding: 8px 14px; }
+@media (max-width: 900px) {
+  .records-split { display: flex; flex-direction: column; overflow: auto; }
+  .records-sidebar { min-height: 120px; max-height: 220px; }
+  .records-detail { flex-shrink: 0; overflow: visible; }
+}
+@media (max-width: 560px) {
+  .records-seed { grid-template-columns: auto minmax(0, 1fr); }
+}
