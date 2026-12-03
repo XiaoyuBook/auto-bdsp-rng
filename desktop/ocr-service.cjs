@@ -18,8 +18,27 @@ const fields = [
 ];
 const maxPngBytes = 12 * 1024 * 1024;
 const profileSize = { width: 1920, height: 1080 };
+// Absolute source pixels calibrated in the legacy 1920×1080 capture profile.
+const reverseDefaults = new Map([
+  ['nature', { x: 112, y: 203, w: 230, h: 64 }],
+  ['characteristic', { x: 103, y: 569, w: 432, h: 64 }],
+  ['hp', { x: 517, y: 197, w: 54, h: 42 }],
+  ['atk', { x: 735, y: 315, w: 85, h: 64 }],
+  ['def', { x: 717, y: 478, w: 115, h: 54 }],
+  ['spa', { x: 224, y: 306, w: 63, h: 67 }],
+  ['spd', { x: 218, y: 487, w: 85, h: 42 }],
+  ['spe', { x: 475, y: 596, w: 85, h: 39 }],
+]);
+
+function clipRect(rect, { width, height }) {
+  const w = Math.min(rect.w, width - rect.x);
+  const h = Math.min(rect.h, height - rect.y);
+  return w > 0 && h > 0 ? { x: rect.x, y: rect.y, w, h } : null;
+}
 
 function defaultRect(id, { width, height }) {
+  const reverse = reverseDefaults.get(id);
+  if (reverse) return clipRect(reverse, { width, height });
   if (id === 'shinyDialog') {
     const y = Math.floor(height / 2);
     return { x: 0, y, w: width, h: height - y };
@@ -117,16 +136,25 @@ function createOcr({ createClient, frames, userData }) {
     }
   }
 
+  function resolve(id, size) {
+    const region = custom.get(id);
+    const customRect = region && (id === 'displayTid'
+      ? region.width === size.width && region.height === size.height && region.rect
+      : clipRect(region.rect, size));
+    if (customRect) return { rect: customRect, isDefault: false };
+    // A configured reverse ROI is authoritative, including when it no longer
+    // intersects the frame. Only the dynamic shiny regions have a fallback.
+    const fallback = region && reverseDefaults.has(id) ? null : defaultRect(id, size);
+    return { rect: fallback, isDefault: Boolean(fallback) };
+  }
+
   async function test(id, nativeField, payload) {
     if (testing) throw new Error('已有 OCR 识别正在运行，请稍后再试。');
     testing = true;
     try {
       const frame = selectFrame(payload);
       const region = custom.get(id);
-      if (region && (region.width !== frame.sourceWidth || region.height !== frame.sourceHeight)) {
-        throw new Error('视频分辨率与 OCR 区域不一致，请重新框选。');
-      }
-      const rect = region?.rect ?? defaultRect(id, frame);
+      const { rect } = resolve(id, frame);
       if (!validRect(rect, frame)) throw new Error('请先在当前视频画面中框选并保存 OCR 区域。');
       const png = await encodeBgrPng(cropBgr(frame, rect));
       if (png.length > maxPngBytes) throw new Error('OCR 区域图像过大，请缩小选区。');
@@ -157,14 +185,14 @@ function createOcr({ createClient, frames, userData }) {
     if (closed) throw new Error('OCR 服务已关闭。');
     if (command === 'ocr.regions') {
       const frame = frames.latest();
+      const size = validSize(payload) ? payload : frame ?? profileSize;
       return fields.map(([id, label, group]) => {
-        const fallback = defaultRect(id, frame ?? profileSize);
-        const region = custom.get(id);
+        const { rect, isDefault } = resolve(id, size);
         const previous = results.get(id);
         return {
-          id, label, group, rect: { ...(region?.rect ?? fallback ?? { x: 0, y: 0, w: 0, h: 0 }) },
-          isDefault: !region && !!fallback,
-          ...(frame && previous?.sourceId === frame.sourceId ? { lastResult: previous.text } : {}),
+          id, label, group, rect: { ...(rect ?? { x: 0, y: 0, w: 0, h: 0 }) }, isDefault,
+          ...(!rect ? { invalid: true } : {}),
+          ...(rect && frame && previous?.sourceId === frame.sourceId ? { lastResult: previous.text } : {}),
         };
       });
     }

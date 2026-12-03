@@ -13,6 +13,7 @@ import { CompactResults, Xorshift128, makeRow, matchFilter, matchGroups, munchla
 import { SampleMatcher, type Template } from './match';
 import { fmtInt, tid6 } from '../lib/format';
 import { migrateTarget, targetDetail, targetSummary } from '../lib/target';
+import { huntDelay, huntShinyThreshold, STARTER_DELAY_LIMIT } from '../lib/hunt';
 
 type Listener = (e: BackendEvent) => void;
 export type SceneId = 'setup' | 'waiting' | 'guard' | 'starter' | 'tid' | 'tidDone' | 'fresh';
@@ -89,12 +90,14 @@ export class SampleBackend implements Backend {
     maxWait: 300,
     start: 'script',
     loop: { kind: 'infinite' },
-    delay: { strategy: 'median', base: 78, nextEstimate: 80, window: 10 },
+    delay: { strategy: 'fixed', base: 100, nextEstimate: 100, window: 5 },
     scripts: { seed: 'BDSP测种.txt', advance: 'bdsp过帧.txt', shiny: null, reverse: '捕捉反查脚本.txt', record: '录屏.txt' },
     starterAuto: false,
-    shinyThresholdSec: 5,
+    starterShinyThresholdSec: 5,
+    syncMode: 'off',
+    shinyThresholdSec: 4,
     escapeContinue: false,
-    correction: { maxAdv: 900_000, attempts: 2, onFail: 'reseed', reseedAttempts: 1 },
+    correction: { maxAdv: 900_000, attempts: 2, onFail: 'nextRound', reseedAttempts: 1 },
     transitionReserve: 500_000,
   };
 
@@ -135,6 +138,12 @@ export class SampleBackend implements Backend {
   private savedScripts = new Map<string, string>();
   private sourceSequence = 0;
   private lastStopReport: StopReport | null = null;
+  private systemNotify = { enabled: false };
+  private qqNotify: Commands['notify.getQqSettings']['res'] = {
+    appId: '', hasSecret: false, rememberSecret: false, enabled: false, userBound: false, groupBound: false,
+    userEnabled: false, groupEnabled: false, onCompleted: true, onFailed: true, onStopped: false, attachImage: false,
+  };
+  private qqBinding: Commands['notify.getQqBinding']['res'] = { ok: true, status: 'idle' };
   private staticJobs = new Map<string, { res: CompactResults; ctx: Parameters<typeof makeRow>[2]; sortKey?: string; sortIdx?: Uint32Array; done: boolean; cancelled?: boolean }>();
 
   constructor() {
@@ -540,6 +549,42 @@ export class SampleBackend implements Backend {
       case 'app.checkUpdate':
         await new Promise((res) => setTimeout(res, 700));
         return r({ latest: '4.0.1', current: '4.0.0-ui-preview', hasUpdate: true, notes: '· 修复 TID 等待阶段倒计时偶发跳变\n· 轮次记录支持按停机原因筛选' });
+      case 'notify.getSettings': return r({ ...this.systemNotify });
+      case 'notify.saveSettings':
+        this.systemNotify = { enabled: p.enabled };
+        return r({ ...this.systemNotify });
+      case 'notify.getQqSettings': return r({ ...this.qqNotify });
+      case 'notify.saveQqSettings': {
+        const { secret, ...settings } = p as Commands['notify.saveQqSettings']['req'];
+        const hasSecret = !!secret || (settings.appId === this.qqNotify.appId && this.qqNotify.hasSecret);
+        const sameApp = settings.appId === this.qqNotify.appId;
+        this.qqNotify = { ...this.qqNotify, ...settings, hasSecret,
+          ...(!sameApp ? { userBound: false, groupBound: false, userEnabled: false, groupEnabled: false } : {}) };
+        return r({ ...this.qqNotify });
+      }
+      case 'notify.verifyQq': return r(this.qqNotify.appId && this.qqNotify.hasSecret
+        ? { ok: true, message: '样例验证成功' } : { ok: false, error: '机器人 AppID 或密钥未配置' });
+      case 'notify.startQqBinding':
+        this.qqBinding = { ok: true, kind: p.kind, status: 'waiting', code: '123456', expiresAt: Date.now() + 5000 };
+        return r({ ...this.qqBinding });
+      case 'notify.getQqBinding': {
+        if (this.qqBinding.status === 'waiting' && (this.qqBinding.expiresAt ?? 0) <= Date.now()) {
+          const kind = this.qqBinding.kind;
+          if (kind === 'user') Object.assign(this.qqNotify, { userBound: true, userEnabled: true });
+          if (kind === 'group') Object.assign(this.qqNotify, { groupBound: true, groupEnabled: true });
+          this.qqBinding = { ok: true, kind, status: 'bound' };
+        }
+        return r({ ...this.qqBinding });
+      }
+      case 'notify.cancelQqBinding':
+        this.qqBinding = { ok: true, status: 'cancelled' };
+        return r({ ...this.qqBinding });
+      case 'notify.testQq': {
+        const deliveries = [];
+        if (this.qqNotify.userEnabled && this.qqNotify.userBound) deliveries.push({ kind: 'user', ok: true });
+        if (this.qqNotify.groupEnabled && this.qqNotify.groupBound) deliveries.push({ kind: 'group', ok: true });
+        return r(deliveries.length ? { ok: true, message: '样例测试完成，未发送真实消息', deliveries } : { ok: false, error: '没有已启用且绑定的 QQ 接收方' });
+      }
       case 'notify.test':
         await new Promise((res) => setTimeout(res, 600));
         return r({ ok: true });
@@ -599,7 +644,15 @@ export class SampleBackend implements Backend {
         items.push({ id: 'escape', group: 'script', label: '逃跑脚本', status: s.escape ? 'ok' : 'missing', required: true,
           detail: s.escape ?? '未选择', why: '已开启逃跑续搜', fix: { kind: 'pickScript', slot: 'escape' } });
     }
-    items.push({ id: 'ocr', group: 'ocr', label: 'OCR 区域', status: 'ok', required: true, detail: '判闪对话、性格、个性、六项能力值', fix: { kind: 'openOcr' } });
+    const delay = huntDelay(c, starter);
+    const invalidDelay = starter && delay.nextEstimate >= STARTER_DELAY_LIMIT;
+    items.push({ id: 'delay', group: 'target', label: 'Delay 策略', status: invalidDelay ? 'missing' : 'ok', required: true, delay,
+      detail: invalidDelay ? '御三家固定 200 帧窗口要求 Delay 小于 78 帧。' : '预计 Delay ' + delay.nextEstimate });
+    if (!starter && c.syncMode && c.syncMode !== 'off' && !c.syncNature) items.push({ id: 'sync', group: 'target', label: '同步性格', status: 'missing', required: true, detail: '请选择同步精灵的性格。' });
+    const usesOcr = huntShinyThreshold(c, starter) > 0;
+    if (!starter && c.escapeContinue && !usesOcr) items.push({ id: 'parameters', group: 'target', label: '运行参数', status: 'missing', required: true, detail: '启用逃跑续搜后必须将判闪阈值设为大于 0。' });
+    if (usesOcr) items.push({ id: 'shinyDialog', group: 'ocr', label: 'OCR 判闪对话', status: 'ok', required: true, detail: starter ? '判闪对话与御三家战斗按钮' : '判闪对话', fix: { kind: 'openOcr', region: 'shinyDialog' } });
+    if (starter || c.scripts.reverse) items.push({ id: 'reverseOcr', group: 'ocr', label: '反查 OCR 区域', status: 'ok', required: true, detail: '性格、个性、六项能力值', fix: { kind: 'openOcr' } });
     return items;
   }
   tidPreflight(c: TidConfig): PreflightItem[] {
@@ -628,7 +681,8 @@ export class SampleBackend implements Backend {
   private newRound(round: number, kind: TaskKind, species: number, delay: number, waitFrames: number, startedAt = Date.now()): RoundSummary {
     return {
       runId: this.run!.runId, round, startedAt, kind, outcome: 'running',
-      frozen: { delay, strategy: this.hunt.delay.strategy, species, scriptWaitFrames: waitFrames, target: kind === 'tid' ? undefined : structuredClone(this.hunt.target) },
+      frozen: { delay, strategy: huntDelay(this.hunt, kind === 'starter').strategy, species, scriptWaitFrames: waitFrames,
+        ...(kind === 'tid' ? {} : { target: structuredClone(this.hunt.target), shinyThresholdSec: huntShinyThreshold(this.hunt, kind === 'starter') }) },
       candidateCount: 0, warnings: [], researchCount: 0,
     };
   }
@@ -715,10 +769,10 @@ export class SampleBackend implements Backend {
   private huntRound(round: number, species: number, kind: TaskKind) {
     if (!this.run) return;
     this.run.round = round;
-    const delay = this.hunt.delay.nextEstimate;
+    const delay = huntDelay(this.hunt, kind === 'starter').nextEstimate;
     const waitFrames = Number(SCRIPT_FILES.find((s) => s.path === this.hunt.scripts.shiny)?.params._闪帧 ?? 0);
     this.beginRound(this.newRound(round, kind, species, delay, waitFrames));
-    this.tl('phase', `第 ${round} 轮开始，冻结 delay ${delay}（${this.hunt.delay.strategy === 'fixed' ? '固定' : '中位数'}）`, { delay });
+    this.tl('phase', `第 ${round} 轮开始，冻结 delay ${delay}（${huntDelay(this.hunt, kind === 'starter').strategy === 'fixed' ? '固定' : '中位数'}）`, { delay });
     this.log('hunt', `第 ${round} 轮开始：本轮 delay 冻结为 ${delay}`);
     const steps: Array<[Phase, number, () => void]> = [];
     const go = (i: number) => {
@@ -767,13 +821,45 @@ export class SampleBackend implements Backend {
     if (!this.run) return;
     this.emit({ type: 'progress.clear', runId: this.run.runId });
     this.setPhase('shiny');
-    this.log('script', `到达触发帧，运行 ${this.hunt.scripts.shiny}`);
-    this.after(2500, () => {
-      this.setPhase('ocr');
-      this.after(1800, () => {
-        this.tl('result', 'OCR 判闪：未出闪（间隔 4.71 秒 < 阈值 5.00 秒）', { 间隔: '4.71s', 阈值: '5.00s' });
+    const starter = kind === 'starter';
+    const threshold = this.run.summary.frozen.shinyThresholdSec ?? huntShinyThreshold(this.hunt, starter);
+    const next = () => {
+      if (!this.run) return;
+      if (starter || this.hunt.scripts.reverse) {
         this.setPhase('reverse');
         this.after(2000, () => this.reverseGuardStop(round, species));
+        return;
+      }
+      this.updateRound({ outcome: threshold > 0 ? 'notShiny' : 'unknown', endedAt: Date.now() });
+      const loop = this.hunt.loop;
+      if (loop.kind === 'infinite' || loop.kind === 'count' && round < loop.count) {
+        this.huntRound(round + 1, species, kind);
+        return;
+      }
+      this.finishRun({ runId: this.run.runId, round, phase: this.run.phase, code: 'completed', title: '任务已完成',
+        detail: threshold === 0 ? '撞闪脚本已执行完毕。自动 OCR 判闪已关闭。' : '撞闪脚本已执行完毕。',
+        evidence: [], candidateIds: [], suggestions: [] });
+    };
+    this.log('script', starter ? '到达触发帧，选择御三家' : `到达触发帧，运行 ${this.hunt.scripts.shiny}`);
+    this.after(2500, () => {
+      if (!this.run) return;
+      if (threshold === 0) {
+        this.tl('info', '已跳过自动 OCR 判闪');
+        next();
+        return;
+      }
+      this.setPhase('ocr');
+      this.after(1800, () => {
+        if (!this.run) return;
+        const measured = 4.71;
+        const shiny = measured > threshold;
+        this.tl('result', `OCR 判闪：${shiny ? '出闪' : '未出闪'}（间隔 ${measured.toFixed(2)} 秒，阈值 ${threshold.toFixed(2)} 秒）`);
+        if (!shiny) return next();
+        this.updateRound({ outcome: 'shiny', endedAt: Date.now() });
+        this.finishRun({ runId: this.run.runId, round, phase: 'ocr', code: starter ? 'starterShiny' : 'shinyFound',
+          title: 'OCR 判定出闪', detail: '判闪间隔已超过阈值，请在画面上确认。',
+          evidence: [{ label: 'OCR 判闪间隔', value: `${measured.toFixed(2)} 秒`, compare: { measured, threshold, unit: '秒', higherMeans: '超过阈值判为出闪' } }],
+          candidateIds: [], suggestions: [], framePreserved: true });
       });
     });
   }
@@ -786,14 +872,16 @@ export class SampleBackend implements Backend {
     const hit: Candidate = { ...cands[idx], shiny: 'star', nature: '固执', characteristic: '喜欢胡闹', tags: ['matched'] };
     cands[idx] = hit;
     this.tl('warn', `自动反查只匹配到 1 个个体：Adv ${fmtInt(hit.adv)} ★ 星闪`, { Adv: hit.adv, 匹配: 1 });
-    this.log('hunt', `反查保护：OCR 初判未出闪，但唯一匹配个体 Adv ${hit.adv} 为星闪，停机`, 'warn');
+    const threshold = this.run.summary.frozen.shinyThresholdSec ?? huntShinyThreshold(this.hunt, this.run.kind === 'starter');
+    const cause = threshold > 0 ? 'OCR 初判未出闪' : '本轮关闭了自动 OCR 判闪';
+    this.log('hunt', `反查保护：${cause}，唯一匹配个体 Adv ${hit.adv} 为星闪，停机`, 'warn');
     this.updateRound({ outcome: 'reverseGuard', endedAt: Date.now(), actualDelay: 81 });
     const report: StopReport = {
       runId: this.run.runId, round, phase: 'reverse', code: 'reverseGuard',
       title: '反查保护停机：唯一匹配个体是星闪',
-      detail: `OCR 初判为未出闪，但自动反查只匹配到 1 个个体，且它是星闪。程序记录为出闪、立即停机，并保留当前画面供你确认。`,
+      detail: `${cause}，自动反查只匹配到 1 个星闪个体。程序已停机，并保留当前画面供你确认。`,
       evidence: [
-        { label: 'OCR 判闪间隔', value: '4.71 秒', compare: { measured: 4.71, threshold: this.hunt.shinyThresholdSec, unit: '秒', higherMeans: '超过阈值判为出闪' }, tone: 'warn' },
+        ...(threshold > 0 ? [{ label: 'OCR 判闪间隔', value: '4.71 秒', compare: { measured: 4.71, threshold, unit: '秒', higherMeans: '超过阈值判为出闪' }, tone: 'warn' as const }] : []),
         { label: '反查输入', value: '性格 固执 · 个性 喜欢胡闹 · 能力值 173/161/130/129/135/146' },
         { label: '匹配个体数', value: '1 个', tone: 'danger' },
         { label: '实际 delay', value: `81（本轮冻结 ${this.run.summary.frozen.delay}）` },
@@ -991,9 +1079,9 @@ export class SampleBackend implements Backend {
     // 定点 / 御三家
     const starter = scene === 'starter';
     if (starter) {
-      this.hunt = { ...this.hunt, target: { species: 387, groups: [{ shiny: 'either' }] }, starterAuto: true, delay: { ...this.hunt.delay, base: 66, nextEstimate: 67 } };
+      this.hunt = { ...this.hunt, target: { species: 387, groups: [{ shiny: 'either' }] }, starterAuto: true, starterDelay: { strategy: 'median', base: 66, nextEstimate: 67, window: 10 } };
     } else {
-      this.hunt = { ...this.hunt, target: { species: 493, groups: [{ shiny: 'star', natures: ['胆小'] }, { shiny: 'square', natures: ['内敛'] }] }, starterAuto: false, scripts: { ...this.hunt.scripts, shiny: '阿尔宙斯.txt' } };
+      this.hunt = { ...this.hunt, target: { species: 493, groups: [{ shiny: 'star', natures: ['胆小'] }, { shiny: 'square', natures: ['内敛'] }] }, starterAuto: false, shinyThresholdSec: 5, delay: { strategy: 'median', base: 78, nextEstimate: 80, window: 10 }, scripts: { ...this.hunt.scripts, shiny: '阿尔宙斯.txt' } };
     }
     const species = this.hunt.target.species;
     const kind: TaskKind = starter ? 'starter' : 'hunt';

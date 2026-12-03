@@ -124,7 +124,7 @@ export interface AppState {
     showBoxes: boolean;
   };
   toasts: Toast[];
-  notify: { enabled: boolean; qq?: string };
+  notify: { enabled: boolean; qqEnabled?: boolean };
   keymap: Record<string, string> | null;
   autoUpdate: boolean;
   uiScale: 'auto' | number;

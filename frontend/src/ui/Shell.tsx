@@ -4,6 +4,7 @@ import type { Commands, LinkStatus, LogEntry, LogSource, VideoState } from '../c
 import { api, etaNow, navigate, openLog, refreshDevices, setUi, shallow, toast, useStore, getState, setState, type Page } from '../store';
 import { I, Spinner } from './icons';
 import { Popover, Seed, useNow, Modal, Seg } from './common';
+import { QqNotifyPanel } from './QqNotifyPanel';
 import { VideoStage } from './VideoStage';
 import { fmtClock, fmtDuration, fmtInt, copyText, downloadText, tid6 } from '../lib/format';
 import { phaseLabel } from '../sample/backend';
@@ -114,13 +115,13 @@ export function TopBar({ onScene, onPreview }: { onScene?: (id: string) => void;
       {isDesktop && <button className="btn sm" onClick={onPreview}><I.ext s={13} />独立预览</button>}
       <button className={'btn icon ' + (monitorOpen ? 'on' : 'ghost')} title="视频与日志（监视栏）" onClick={() => setUi({ videoOpen: !getState().ui.videoOpen })} data-testid="toggle-monitor"><I.layout s={16} /></button>
       <>
-        <button ref={nRef} className="btn ghost icon" title="通知" onClick={() => setUi({ popover: popover === 'notify' ? null : 'notify' })} style={{ position: 'relative' }}>
-          <I.bell s={16} />{notify.enabled && <span className="dot ok" style={{ position: 'absolute', top: 6, right: 6, width: 6, height: 6 }} />}
+        <button ref={nRef} className="btn ghost icon" title="通知" aria-label="通知" aria-expanded={popover === 'notify'} onClick={() => setUi({ popover: popover === 'notify' ? null : 'notify' })} style={{ position: 'relative' }}>
+          <I.bell s={16} />{(notify.enabled || notify.qqEnabled) && <span className="dot ok" style={{ position: 'absolute', top: 6, right: 6, width: 6, height: 6 }} />}
         </button>
         <button ref={hRef} className="btn ghost icon" title="帮助、日志与更新" onClick={() => setUi({ popover: popover === 'help' ? null : 'help' })} style={{ position: 'relative' }}>
           <I.help s={16} />{unseenWarn > 0 && <span className="tag warn" style={{ position: 'absolute', top: -2, right: -6, height: 16, padding: '0 5px', fontSize: 10 }}>{unseenWarn}</span>}
         </button>
-        <Popover open={popover === 'notify'} onClose={close} anchorRef={nRef} style={{ top: 44, right: 44, width: 320 }}>{isDesktop ? <DesktopNotifyPanel /> : <NotifyPanel />}</Popover>
+        <Popover open={popover === 'notify'} onClose={close} anchorRef={nRef} style={{ top: 44, right: 44, width: 'min(390px, calc(100vw - 58px))', maxHeight: 'calc(100vh - 56px)', overflowY: 'auto' }}><DesktopNotifyPanel /><QqNotifyPanel desktop={isDesktop} /></Popover>
         <Popover open={popover === 'help'} onClose={close} anchorRef={hRef} style={{ top: 44, right: 8, width: 260 }}><HelpMenu /></Popover>
       </>
       <Popover open={popover === 'video'} onClose={close} anchorRef={vRef} style={{ top: 44, right: 150, width: 'min(340px, calc(100vw - 162px))' }}><VideoPanel onPreview={onPreview} /></Popover>
@@ -268,7 +269,7 @@ function DesktopNotifyPanel() {
   useEffect(() => {
     act(async () => {
       const settings = await api().request('notify.getSettings', {});
-      setState(() => ({ notify: settings }));
+      setState((state) => ({ notify: { ...state.notify, enabled: settings.enabled } }));
     });
   }, []);
   return <>
@@ -279,36 +280,16 @@ function DesktopNotifyPanel() {
         const next = event.target.checked;
         act(async () => {
           const settings = await api().request('notify.saveSettings', { enabled: next });
-          setState(() => ({ notify: settings }));
+          setState((state) => ({ notify: { ...state.notify, enabled: settings.enabled } }));
         });
       }} />任务结束时发送系统通知</label>
       <button className="btn sm" disabled={pending} onClick={() => act(async () => {
         const result = await api().request('notify.test', {});
         if (!result.ok) throw new Error(result.error ?? '无法发送系统通知');
-        toast('已发送测试通知', 'good');
-      })}>发送测试</button>
+        toast('已发送系统测试通知', 'good');
+      })}>发送系统测试</button>
     </div>
   </>;
-}
-
-function NotifyPanel() {
-  const n = useStore((s) => s.notify);
-  const [qq, setQq] = useState(n.qq ?? '');
-  const [testing, setTesting] = useState(false);
-  return (
-    <>
-      <div className="pop-h"><I.bell s={15} />通知</div>
-      <div className="pop-b col" style={{ gap: 10 }}>
-        <label className="chk"><input type="checkbox" checked={n.enabled} onChange={(e) => setState((s) => ({ notify: { ...s.notify, enabled: e.target.checked } }))} />出闪、停机和取名完成时发送 QQ 通知</label>
-        <div className="field"><label>接收 QQ</label><input className="inp" value={qq} placeholder="绑定后填写" onChange={(e) => setQq(e.target.value)} onBlur={() => setState((s) => ({ notify: { ...s.notify, qq } }))} /></div>
-        <div className="row">
-          <button className="btn sm" disabled={testing} onClick={async () => { setTesting(true); const r = await api().request('notify.test', {}); setTesting(false); toast(r.ok ? '测试通知已发送' : '发送失败', r.ok ? 'good' : 'error'); }}>{testing && <Spinner />}发送测试</button>
-          <span className="sp" />
-          <button className="btn link sm" onClick={() => setUi({ modal: 'guide', popover: null })}>注册与绑定教程</button>
-        </div>
-      </div>
-    </>
-  );
 }
 
 function HelpMenu() {
@@ -617,9 +598,9 @@ export function GuideModal() {
   return (
     <Modal title="QQ 通知：注册与绑定" onClose={() => setUi({ modal: null })} width={520}>
       <ol style={{ margin: 0, paddingLeft: 18, lineHeight: 1.9 }}>
-        <li>在 QQ 开放平台注册机器人并获取 AppID 与 Token。</li>
-        <li>把机器人加为好友，向它发送绑定码。</li>
-        <li>回到「通知」，填写接收 QQ 并发送测试。</li>
+        <li>在 QQ 开放平台注册机器人并获取 AppID 与 AppSecret。</li>
+        <li>在通知面板保存并验证凭据，然后选择绑定私聊或群聊。</li>
+        <li>按提示向机器人发送绑定码，绑定后回到通知面板发送测试。</li>
       </ol>
       <div className="dim" style={{ fontSize: 12, marginTop: 10 }}>完整图文教程沿用现有版本内容，由后端提供页面资源。</div>
     </Modal>

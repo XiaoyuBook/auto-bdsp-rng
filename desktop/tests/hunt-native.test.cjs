@@ -1,0 +1,189 @@
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const { encodeBgrPng } = require('../frames.cjs');
+const { RuntimeClient, runtimeExecutable } = require('../runtime-client.cjs');
+const { createHuntSearch } = require('../src/hunt-search.cjs');
+
+const replayDirectory = process.env.AUTO_BDSP_REPLAY_DIR ?? (() => {
+  const build = path.resolve(__dirname, '../.runtime-build');
+  const metadata = path.resolve(__dirname, '../runtime/runtime-build.json');
+  if (!fs.existsSync(metadata) || !fs.existsSync(build)) return undefined;
+  const { patch } = JSON.parse(fs.readFileSync(metadata, 'utf8'));
+  if (!patch) return undefined;
+  const checkout = fs.readdirSync(build).find(name => name.endsWith(`-${patch.sha256.slice(0, 20)}`));
+  return checkout ? path.join(build, checkout, 'runtime/build/Release') : undefined;
+})();
+const replayPath = name => replayDirectory && path.join(replayDirectory, `bdsp-${name}-replay.exe`);
+const unavailable = name => !replayPath(name) || !fs.existsSync(replayPath(name));
+const words = ['12345678', '87654321', '87654321', '12345678'];
+
+function replay(name, inputs, args = []) {
+  const input = inputs.map((params, id) => JSON.stringify({ id, method: 'replay', params })).join('\n') + '\n';
+  const child = spawnSync(replayPath(name), args, { input, encoding: 'utf8', windowsHide: true, timeout: 20_000, maxBuffer: 8 * 1024 * 1024 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  const [ready, ...responses] = child.stdout.trim().split('\n').map(JSON.parse);
+  assert.equal(ready.event, 'runtime.ready');
+  assert.equal(responses.length, inputs.length);
+  return responses.map((response, id) => {
+    assert.equal(response.id, id);
+    assert.equal(response.ok, true, JSON.stringify(response.error));
+    return response.result;
+  });
+}
+
+test('automatic correction reuses observations and finds Adv 550070 outside its 100k target scan', { skip: unavailable('capture') }, async t => {
+  const root = path.resolve(__dirname, '../.test-output');
+  await fs.promises.mkdir(root, { recursive: true });
+  const directory = await fs.promises.mkdtemp(path.join(root, 'hunt-capture-'));
+  t.after(() => fs.promises.rm(directory, { force: true, recursive: true }));
+  const side = 8;
+  async function image(name, levels) {
+    const pixels = Buffer.alloc(side * side * 3);
+    for (let i = 0; i < side * side; i++) pixels.fill(levels[i % levels.length], i * 3, i * 3 + 3);
+    const data = await encodeBgrPng({ width: side, height: side, pixels });
+    await fs.promises.writeFile(path.join(directory, `${name}.png`), data);
+    return data.toString('base64');
+  }
+  const eye = await image('open-frame', [0, 128, 255, 128]);
+  await image('closed-frame', [0, 255, 128, 128]);
+  await image('screen', [0, 128, 255, 128]);
+  function captureFrames(intervals) {
+    let at = 1000;
+    const blinkAt = intervals.map(interval => at += 1017 * interval);
+    const frames = [];
+    // The solver ignores the initial interval. Starting at 1 s clears the detector's warmup.
+    for (let time = 0; time <= at + 900; time += 20) {
+      const closed = blinkAt.some(blink => blink <= time && time < blink + 20);
+      frames.push({ timestamp_ns: time * 1_000_000, now: 100 + time / 1000, image: closed ? 'closed-frame' : 'open-frame' });
+    }
+    return frames;
+  }
+  const frames = captureFrames([0, 24, 2, 11, 12, 1, 12]);
+  const config = { parameters: { max_advances: 100_000 }, blink: {
+    seed: words, npc: 0, noisy: false, eye, threshold: 0.9, sourceWidth: side, sourceHeight: side,
+    roi: { x: 0, y: 0, width: side, height: side },
+  } };
+  const [direct, fallback, hinted] = replay('capture', [null, 10_000, 550_000].map(expected_advances_hint => ({
+    config, previous: { expected_advances_hint }, frames, solve_seconds: -1,
+  })), [directory]);
+  for (const [label, result] of [['hinted', hinted], ['direct', direct], ['fallback', fallback]]) {
+    assert.equal(result.error, undefined, `${label}: ${JSON.stringify(result.error)}`);
+    assert.equal(result.result.current_advances, 550_070);
+    assert.equal(result.events.filter(event => event.stage === 'start').length, 1);
+  }
+  assert.equal(direct.reads, fallback.reads);
+  assert.equal(direct.reads, hinted.reads);
+  assert.match(fallback.events.find(event => event.event === 'log').message, /0\.\.30000.*复用观测/);
+  assert.ok(!hinted.events.some(event => event.event === 'log'));
+
+  const boundaryFrames = captureFrames([0, 7, 7, 17, 1, 5, 1]);
+  const boundarySeeds = [
+    ['3F87F0FC', 'EECF6174', '12345678', '87654321'], // Unique match at 1,000,000.
+    ['405AB3CC', '3F87F0FC', 'EECF6174', '12345678'], // Same pattern one advance later.
+  ];
+  const [included, excluded] = replay('capture', boundarySeeds.map(seed => ({
+    config: { parameters: { max_advances: 2_000_000 }, blink: { ...config.blink, seed } },
+    previous: {}, frames: boundaryFrames, solve_seconds: -1,
+  })), [directory]);
+  assert.equal(included.result?.current_advances, 1_000_000, JSON.stringify(included.error));
+  assert.match(excluded.error?.message ?? '', /搜索范围内未找到匹配状态/);
+});
+
+function runnerInput(parameters = {}, more = {}) {
+  return { config: {
+    parameters: { start: 'capture', loop_mode: 'single', max_wait_frames: 300, fixed_delay: 100, ...parameters },
+    scripts: {
+      advance: { path: 'advance.ecs', text: '_目标帧数 = 300\n$精灵切换开关 = 0\nWAIT _目标帧数\n' },
+      seed: { path: 'seed.ecs', text: 'A 10\n' },
+      hit: { path: 'hit.ecs', text: 'B 30\n' },
+      reverse: { path: 'reverse.ecs', text: 'X 50\n' },
+    },
+  }, ...more };
+}
+const row = advances => ({ advances, pid: 1, ec: 2, nature: 0 });
+
+test('native overrun thresholds, retries, and explicit recovery policy', { skip: unavailable('static') }, () => {
+  const cases = [
+    { frames: 3000, next: 'reidentify' }, { frames: 900_000, next: 'reidentify' }, { frames: 900_001, next: 'capture' },
+    { frames: 3000, next: 'capture', parameters: { reseed_threshold_frames: 2999 } },
+  ];
+  const output = replay('static', cases.map(({ frames, next, parameters }) => runnerInput(parameters, {
+    search_batches: [[row(frames + 100)]], stop_service: next, stop_service_index: next === 'capture' ? 2 : 1,
+  })));
+  for (const [index, { frames, next }] of cases.entries()) {
+    const calls = output[index].calls;
+    const advance = calls.findIndex(call => call.name === 'advance.ecs');
+    assert.match(calls[advance].text, new RegExp(`_目标帧数 = ${frames}`));
+    assert.equal(calls[advance + 1].method, next);
+    if (next === 'reidentify') assert.equal(calls[advance + 1].seed.expected_advances_hint, frames);
+  }
+  const [defaults, explicit] = replay('static', [{}, { reidentify_max_attempts: 1, reidentify_failure_policy: 'recapture_seed' }].map(parameters => runnerInput(parameters, {
+    search_batches: [[row(3100)]], service_errors: { reidentify: { message: 'replay miss' } },
+    stop_progress: { phase: parameters.reidentify_failure_policy ? '捕获Seed' : '运行测种脚本', index: 6 },
+  })));
+  assert.equal(defaults.calls.filter(call => call.method === 'reidentify').length, 2);
+  assert.ok(defaults.events.some(event => /连续 2 次失败.*进入下一轮测种/.test(event.progress?.log_message)));
+  assert.equal(explicit.calls.filter(call => call.method === 'reidentify').length, 1);
+  assert.ok(explicit.events.some(event => /开始补救测 Seed/.test(event.progress?.log_message)));
+});
+
+test('native zero threshold executes the hit script and optionally reverses without OCR', { skip: unavailable('static') }, () => {
+  const output = replay('static', [false, true].map(auto_reverse => runnerInput({ shiny_threshold_seconds: 0, auto_reverse }, {
+    search_batches: [[row(103)]], reverse_batches: [{ candidates: [], delays: [] }],
+  })));
+  for (const [index, result] of output.entries()) {
+    assert.equal(result.progress.phase, '已完成');
+    assert.equal(result.calls.filter(call => call.method === 'script' && call.name === 'hit.ecs').length, 1);
+    assert.ok(!result.calls.some(call => call.method === 'shiny'));
+    assert.equal(result.calls.filter(call => call.method === 'reverse').length, index);
+  }
+});
+
+const executable = runtimeExecutable({ packaged: false });
+test('fixed seed retains ordinary and synchronized candidate tables and reverse lead', { skip: !fs.existsSync(executable) }, async t => {
+  const client = new RuntimeClient({ executable });
+  t.after(() => client.close());
+  const config = { target: { species: 493, groups: [{}] } };
+  const profile = { version: 'BD', tid: 12345, sid: 54321 };
+  const seed = { pair: ['1234567887654321', '8765432112345678'] };
+  const signal = new AbortController().signal;
+  const searchFor = groups => createHuntSearch({ client, config: { target: { ...config.target, groups } }, profile,
+    nativeConfig: { parameters: { max_advances: 16, reverse_lookup_window: 16, lead: 255 } } });
+  const search = searchFor([{}]);
+  const normal = await search({ seed, lead: 255 }, signal);
+  const sync = await search({ seed, lead: 0, nature: 0 }, signal);
+  // Frozen b6473dc StaticGenerator8 values: Synchronize changes both the nature and the body rolls.
+  const traits = row => [row.advances, row.nature, row.height, row.weight];
+  assert.deepEqual(normal.slice(0, 3).map(traits), [[0, 17, 48, 96], [1, 22, 124, 99], [2, 16, 69, 147]]);
+  assert.deepEqual(sync.slice(0, 3).map(traits), [[0, 0, 245, 124], [1, 0, 48, 96], [2, 0, 99, 96]]);
+  assert.equal(sync.length, normal.length);
+  assert.ok(sync.every(row => row.nature === 0));
+  assert.deepEqual(await searchFor([{ natures: ['固执'] }])({ seed, lead: 0, nature: 0 }, signal), []);
+  const reverse = await search({ seed, reverse: { nature: '勤奋', target: { raw_target_advances: 0, sync_source: 'sync', sync_nature: 0 } } }, signal);
+  assert.deepEqual(reverse.map(row => [row.advances, row.ec, row.pid]), sync.map(row => [row.advances, row.ec, row.pid]));
+});
+
+
+test('native runner searches from the configured lead and switches only for an alternate body match', { skip: unavailable('static') }, () => {
+  const inputs = [
+    runnerInput({ sync_mode: 0 }, { search_batches: [[row(3100)]] }),
+    runnerInput({ sync_mode: 1, sync_nature: '勤奋' }, { search_sync_batches: [[row(3100)]] }),
+    runnerInput({ sync_mode: 2, sync_nature: '勤奋' }, { search_sync_batches: [[row(3100)]] }),
+    runnerInput({ sync_mode: 1, sync_nature: '勤奋', has_body_filters: true }, { search_sync_batches: [[], [row(3100)]] }),
+  ].map(input => ({ ...input, stop_service: 'reidentify' }));
+  const outputs = replay('static', inputs);
+  const leadCalls = output => output.calls.filter(call => ['search', 'search_sync'].includes(call.method))
+    .map(call => [call.method, call.lead, call.nature]);
+  assert.deepEqual(outputs.map(leadCalls), [[['search', null, null]], [['search_sync', 255, null]],
+    [['search_sync', 0, 0]], [['search_sync', 255, null], ['search_sync', 0, 0]]]);
+  for (const [index, output] of outputs.entries()) {
+    const advance = output.calls.find(call => call.name === 'advance.ecs');
+    assert.match(advance.text, new RegExp(`\\$精灵切换开关 = ${index === 3 ? 1 : 0}`));
+    const locked = output.events.find(event => event.progress?.locked_target?.sync_source)?.progress.locked_target;
+    assert.deepEqual([locked?.sync_source, locked?.sync_nature], index >= 2 ? ['sync', 0] : ['no_sync', null]);
+  }
+});

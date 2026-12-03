@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, Notification, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Notification, shell, safeStorage, nativeImage } = require('electron');
 const path = require('node:path');
 const { uptime } = require('node:os');
 const { setTimeout: wait } = require('node:timers/promises');
@@ -166,16 +166,28 @@ function createServices() {
   });
   capture = createCapture({ createClient, config: seedConfig, getVideo, emit, log, isBusy: () => Boolean(activeRun) });
   ocr = createOcr({ createClient, frames, userData, emit, log });
-  gamepad = createGamepadNotify({ devices, userData, app, Notification, shell, canUseManual: () => !activeRun });
+  gamepad = createGamepadNotify({ devices, userData, app, Notification, shell, safeStorage, nativeImage, frames, log,
+    canUseManual: () => !activeRun });
 
   const stateDirectory = path.join(userData, 'automation');
   const huntState = jsonState(stateDirectory, 'hunt.json');
   const tidState = jsonState(stateDirectory, 'tid.json');
+  const delaySamples = createDelaySamples(stateDirectory);
+  async function estimateDelay(profile, signal) {
+    const result = await startWorker({ command: 'delay-estimate', profile }, {
+      executable, startupTimeoutMs: 5_000,
+      signal: AbortSignal.any([AbortSignal.timeout(8_000), ...(signal ? [signal] : [])]),
+    }).done;
+    if (result.status !== 'completed' || !Number.isSafeInteger(result.result?.value)) {
+      throw new Error(result.message || '无法估算下轮 Delay。');
+    }
+    return result.result.value;
+  }
   const configAdapter = createHuntConfig({ seedConfig, getVideo, getDevices: devices.getState, scripts, ocr,
-    isCaptureBusy: capture.isBusy });
+    isCaptureBusy: capture.isBusy, loadDelay: delaySamples.loadDelay, estimateDelay });
   hunt = createHuntService({ executable, controller, scripts, configAdapter, emit, acquireRun, getVideo, createClient,
     setCandidates: records.setCandidates, setActiveConfig: seedConfig.setActive,
-    loadConfig: huntState.read, saveConfig: huntState.write, ...createDelaySamples(stateDirectory) });
+    loadConfig: huntState.read, saveConfig: huntState.write, ...delaySamples });
 
   async function captureTaskSeed(configId, { signal, onProgress, runId, round }) {
     const video = getVideo();
@@ -374,7 +386,7 @@ app.on('before-quit', event => {
   if (shuttingDown) return;
   event.preventDefault();
   shuttingDown = true;
-  void Promise.allSettled([hunt?.close(), tid?.close()]).then(() => Promise.allSettled([
+  void Promise.allSettled([hunt?.close(), tid?.close(), gamepad?.close()]).then(() => Promise.allSettled([
     jobs.close(), ivClient.close(), scripts?.close(), capture?.close(), ocr?.close(), seedConfig?.close(),
   ])).then(() => devices?.close()).catch(error => console.error(error)).finally(() => app.quit());
 });

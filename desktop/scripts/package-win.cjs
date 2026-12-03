@@ -113,7 +113,7 @@ function copyTrackedAssets(app, resources) {
       }
     }
   }
-  extract(project, sourceRevision, app, ['script']);
+  extract(project, sourceRevision, app, ['script', 'docs/assets/app-icon.png']);
   const starter = 'src/auto_bdsp_rng/automation/auto_rng/starter_assets';
   extract(project, sourceRevision, path.join(app, 'desktop', 'data', 'bdsp-starter'),
     [`${starter}/seed.ecs`, `${starter}/reverse.ecs`], starter.split('/').length);

@@ -15,8 +15,10 @@ const labels = {
 
 function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, now = Date.now, hasVideo = () => true }) {
   let summary, last, phase = 'idle', baseAdv = 0, npc = 0, nextDelay = frozen.delay;
-  let rows = new Map(), lockedId, guard, interval, terminalKind, timelineId = 0;
+  let rows = new Map(), lockedId, lockedSource, guard, interval, terminalKind, timelineId = 0;
   const species = config.target.species;
+  const threshold = frozen.shinyThresholdSec ?? config.shinyThresholdSec;
+  const unchecked = threshold === 0 ? 'unknown' : 'notShiny';
   const round = () => summary?.round ?? 0;
   const publishRound = (type = 'round.updated') => emit({ type, summary: structuredClone(summary) });
   function updateRound(values) {
@@ -36,9 +38,9 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
   }
   function begin(number) {
     if (number <= round()) return;
-    end('notShiny');
+    end(unchecked);
     rows = new Map();
-    lockedId = guard = interval = terminalKind = undefined;
+    lockedId = lockedSource = guard = interval = terminalKind = undefined;
     phase = 'idle';
     baseAdv = 0;
     npc = 0;
@@ -74,15 +76,15 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
         return;
       }
       case 'reverse_result': {
-        const matches = storeRows(a, null, ['matched']);
+        const matches = storeRows(a, a.map(() => lockedSource), ['matched']);
         if (b?.length === 1) updateRound({ actualDelay: b[0] });
         timeline(`反查命中 ${matches.length} 个候选`, 'result', { matches: matches.length });
         return;
       }
       case 'cycle_result':
         interval = typeof b === 'number' ? b : interval;
-        terminalKind = a ? 'shiny' : 'notShiny';
-        if (!a) end('notShiny');
+        terminalKind = a ? 'shiny' : unchecked;
+        if (!a) end(unchecked);
         if (Number.isInteger(d)) timeline(`本轮使用 delay ${d}`, 'result');
         return;
       case 'cycle_no_candidate': return end('noCandidate');
@@ -103,7 +105,7 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
     const value = message.progress;
     if (value.loop_index > round()) begin(value.loop_index);
     last = value;
-    if (value.reverse_unique_shiny && round()) guard = storeRows([value.reverse_unique_shiny], null, ['matched'])[0];
+    if (value.reverse_unique_shiny && round()) guard = storeRows([value.reverse_unique_shiny], [lockedSource], ['matched'])[0];
     if (typeof value.fixed_delay === 'number') nextDelay = value.fixed_delay;
     const nextPhase = value.starter_stage ? 'starterDialog' : value.activity_kind === 'recovery_capture' ? 'reseed' : phases[value.phase];
     if (nextPhase && (nextPhase !== phase || value.log_message) && round()) {
@@ -114,10 +116,11 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
       if (changed) timeline(label, 'phase');
     }
     if (value.locked_target?.state && round()) {
-      const entry = candidate(value.locked_target.state, round(), species);
+      lockedSource = value.locked_target.sync_source;
+      const entry = candidate(value.locked_target.state, round(), species, lockedSource === 'sync' ? ['synced'] : []);
       if (entry.id !== lockedId) {
         lockedId = entry.id;
-        const [locked] = storeRows([value.locked_target.state], [value.locked_target.sync_source], ['locked']);
+        const [locked] = storeRows([value.locked_target.state], [lockedSource], ['locked']);
         updateRound({ lockedAdv: locked.adv });
         emit({ type: 'target.locked', runId, round: round(), candidate: locked, researched: summary.researchCount > 0 });
       }
@@ -176,11 +179,11 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
     const captured = ['reverseGuard', 'shinyFound', 'starterShiny', 'starterUnknown'].includes(code);
     const outcome = code === 'reverseGuard' ? 'reverseGuard' : captured && code !== 'starterUnknown' ? 'shiny'
       : code === 'starterUnknown' ? 'unknown' : code === 'missedTrigger' ? terminalKind === 'starterMissed' ? 'starterMissed' : 'missed'
-        : code === 'completed' ? terminalKind ?? (nativeKind === 'no_candidates' ? 'noCandidate' : nativeKind === 'unknown' ? 'unknown' : 'notShiny') : 'stopped';
+        : code === 'completed' ? terminalKind ?? (nativeKind === 'no_candidates' ? 'noCandidate' : nativeKind === 'unknown' ? 'unknown' : unchecked) : 'stopped';
     end(outcome);
     const evidence = [];
     if (guard && code === 'reverseGuard') evidence.push({ label: '反查匹配', value: `唯一候选 · Adv ${guard.adv} · ${guard.shiny === 'square' ? '方闪' : '星闪'}`, tone: 'good' });
-    if (Number.isFinite(interval) && config.shinyThresholdSec > 0) evidence.push({ label: '判闪间隔', value: `${interval.toFixed(3)} 秒`, compare: { measured: interval, threshold: config.shinyThresholdSec, unit: '秒', higherMeans: '出闪' } });
+    if (Number.isFinite(interval) && threshold > 0) evidence.push({ label: '判闪间隔', value: `${interval.toFixed(3)} 秒`, compare: { measured: interval, threshold, unit: '秒', higherMeans: '出闪' } });
     timeline(detail, result.status === 'failed' ? 'error' : 'result');
     return { runId, round: round(), phase, code, title: labels[code] ?? labels.scriptError, detail, evidence,
       candidateIds: code === 'reverseGuard' && guard ? [guard.id] : [],

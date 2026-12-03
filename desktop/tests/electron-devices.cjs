@@ -184,7 +184,8 @@ async function testOcrDrag({ main, preview, js, rpc, waitFor, sourceId, sourceWi
       throw new Error(`${error.message} (${JSON.stringify(diagnostic)})`, { cause: error });
     }
   }
-  const region = async () => (await rpc(main, 'ocr.regions', {})).find(item => item.id === 'nature').rect;
+  const natureRegion = async () => (await rpc(main, 'ocr.regions', {})).find(item => item.id === 'nature');
+  const region = async () => (await natureRegion()).rect;
   const fit = bounds => {
     const viewWidth = Math.round(bounds.width);
     const viewHeight = Math.round(bounds.height);
@@ -200,7 +201,10 @@ async function testOcrDrag({ main, preview, js, rpc, waitFor, sourceId, sourceWi
   main.webContents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...start });
   main.webContents.sendInputEvent({ type: 'mouseMove', button: 'left', ...end });
   main.webContents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...end });
-  const drawn = await waitFor(async () => { const saved = await region(); return saved.w > 0 ? saved : null; }, '真实拖动保存 OCR 区域');
+  const drawn = await waitFor(async () => {
+    const saved = await natureRegion();
+    return saved.rect.w > 0 && !saved.isDefault ? saved.rect : null;
+  }, '真实拖动保存 OCR 区域');
   for (const field of ['x', 'y', 'w', 'h']) {
     assert.ok(Number.isInteger(drawn[field]));
     assert.ok(Math.abs(drawn[field] - target[field]) <= Math.ceil(2 / view.scale), `${field} ${drawn[field]} vs ${target[field]}`);
