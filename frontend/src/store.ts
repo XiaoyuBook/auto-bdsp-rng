@@ -1,7 +1,7 @@
 import { useSyncExternalStore, useRef, useCallback } from 'react';
 import type {
   Backend, BackendEvent, Candidate, Devices, FixAction, LogEntry, LoopMode, NamingResult, Phase, PreflightItem,
-  PreviewFrame, Progress, Rect, RoundSummary, ScriptRunState, StartPoint, StopReport, TaskKind, TimelineItem, VideoOverlay,
+  PreviewFrame, Progress, Rect, RoundSummary, ScriptRunState, SeedConfig, StartPoint, StopReport, TaskKind, TemplateDraft, TimelineItem, VideoOverlay,
 } from './contract/types';
 
 // ───────────────────────── 状态形状 ─────────────────────────
@@ -43,13 +43,44 @@ export interface TaskView {
   history: RoundSummary[];
 }
 
+/**
+ * Seed 配置编辑草稿（新增或编辑）。保存前只存在于前端；
+ * 匹配反馈通过 config.previewRoi 让后端按草稿计算。
+ */
+export interface SeedEdit {
+  mode: 'create' | 'edit';
+  /** 打开编辑时选中的配置；新增以它为起点，取消新增回到它 */
+  baseId: string;
+  /** 草稿（新增时 id 为玩家输入的新名称） */
+  cfg: SeedConfig;
+  /** 本次截取、尚未保存的模板；null 表示沿用 baseId 的模板 */
+  template: TemplateDraft | null;
+  /** 发起编辑的页面与控件位置（同一页可有多个选择器） */
+  page: Page;
+  scope: string;
+}
+
+/** 眼睛选取画布：在大画布上编辑 Seed 草稿的 ROI 与模板。工作副本独立于草稿，应用后才写回。 */
 export interface Framing {
-  kind: 'seed';
+  kind: 'eye';
+  mode: 'roi' | 'template';
+  /** 画布标题中的配置名（新增时为新名称） */
   configId: string;
+  /** 匹配预览用的原配置 id（新增时为 baseId） */
+  previewId: string;
   roi: Rect;
   threshold: number;
-  /** 打开框选前所在页面，关闭后返回 */
+  /** 画布中的模板框（尚未截取时为建议位置） */
+  tplRect: Rect | null;
+  /** 本次在画布中截取的模板；null 表示沿用进入画布前的模板 */
+  template: TemplateDraft | null;
+  /** 进入画布前编辑器中的模板草稿，用于对比与取消恢复 */
+  prevTemplate: TemplateDraft | null;
+  /** 改动过哪些部分（用于「应用并返回」回显） */
+  touched: { roi: boolean; template: boolean; threshold: boolean };
+  /** 打开画布前所在页面 */
   from: Page;
+  scope: string;
   locked: boolean;
 }
 
@@ -75,6 +106,11 @@ export interface AppState {
   staticProgress: Record<string, { scanned: number; range: number; matched: number; done: boolean; cancelled?: boolean }>;
   nav: Nav;
   framing: Framing | null;
+  /** 已保存的 Seed 配置（所有选择器共用同一份） */
+  seedConfigs: SeedConfig[];
+  seedEdit: SeedEdit | null;
+  /** 最近一次保存的配置，发起编辑的选择器据此选中新项 */
+  seedSaved: { scope: string; id: string; seq: number } | null;
   /** 需要“就地补齐”的配置项，页面据此打开对应控件并高亮 */
   fixRequest: { action: FixAction; seq: number } | null;
   ui: {
@@ -111,6 +147,9 @@ const initial: AppState = {
   staticProgress: {},
   nav: { page: 'hunt', seq: 0 },
   framing: null,
+  seedConfigs: [],
+  seedEdit: null,
+  seedSaved: null,
   fixRequest: null,
   ui: { videoOpen: false, popover: null, modal: null, pad: false, showBoxes: true },
   toasts: [],
@@ -170,7 +209,9 @@ export function toast(text: string, tone: Toast['tone'] = 'info', ms = 3600) {
 }
 
 export function navigate(page: Page, params?: Record<string, any>) {
-  setState((s) => ({ nav: { page, params, seq: navSeq++ }, ui: { ...s.ui, popover: null }, framing: s.framing && page !== s.nav.page ? null : s.framing }));
+  const leaving = page !== state.nav.page;
+  if (leaving && state.seedEdit) api().request('config.previewRoi', { clear: true }).catch(() => {});
+  setState((s) => ({ nav: { page, params, seq: navSeq++ }, ui: { ...s.ui, popover: null }, framing: leaving ? null : s.framing, seedEdit: leaving ? null : s.seedEdit }));
 }
 
 export function setUi(patch: Partial<AppState['ui']>) {
@@ -186,22 +227,112 @@ export function requestFix(action: FixAction) {
   if (action.kind === 'connectVideo') return setUi({ popover: 'video' });
   if (action.kind === 'connectEasyCon') return setUi({ popover: 'easycon' });
   if (action.kind === 'openOcr') return navigate('ocr', { region: action.region });
-  if (action.kind === 'editSeedConfig') return openFraming(action.configId);
+  if (action.kind === 'editSeedConfig') return beginSeedEdit('edit', action.configId, `${state.nav.page}.seed`);
   setState(() => ({ fixRequest: { action, seq: fixSeq++ } }));
 }
 export function clearFix() {
   setState(() => ({ fixRequest: null }));
 }
 
-export async function openFraming(configId: string) {
+// ───────────── Seed 配置：共享列表、编辑草稿、眼睛画布 ─────────────
+export async function refreshSeedConfigs() {
   const list = await api().request('config.listSeed', {});
-  const c = list.find((x) => x.id === configId);
-  if (!c) return toast(`找不到配置 ${configId}`, 'error');
-  setState((s) => ({ framing: { kind: 'seed', configId, roi: c.roi, threshold: c.threshold, from: s.nav.page, locked: !!c.locked?.length } }));
+  setState(() => ({ seedConfigs: list }));
+  return list;
 }
-export function closeFraming() {
+
+function copyName(id: string, list: SeedConfig[]) {
+  const stem = id.replace(/\.json$/i, '').replace(/_copy\d*$/, '');
+  for (let i = 1; ; i++) {
+    const n = `${stem}_copy${i === 1 ? '' : i}.json`;
+    if (!list.some((c) => c.id === n)) return n;
+  }
+}
+
+/** 打开配置编辑。新增时以 baseId 的当前值为起点。 */
+export async function beginSeedEdit(mode: 'create' | 'edit', baseId: string, scope?: string) {
+  const list = state.seedConfigs.length ? state.seedConfigs : await refreshSeedConfigs();
+  const base = list.find((c) => c.id === baseId);
+  if (!base) return toast(`找不到配置 ${baseId}`, 'error');
+  if (mode === 'create' && base.locked?.length) return toast('御三家专用配置不能作为新配置的起点', 'warn');
+  const cfg: SeedConfig = structuredClone(base);
+  if (mode === 'create') {
+    cfg.id = copyName(base.id, list);
+    cfg.usedBy = [];
+  }
+  setState((s) => ({ seedEdit: { mode, baseId, cfg, template: null, page: s.nav.page, scope: scope ?? `${s.nav.page}.seed` }, framing: null }));
+}
+export function updateSeedEdit(patch: Partial<SeedConfig>) {
+  setState((s) => ({ seedEdit: s.seedEdit && { ...s.seedEdit, cfg: { ...s.seedEdit.cfg, ...patch } } }));
+}
+export function cancelSeedEdit() {
+  setState(() => ({ seedEdit: null, framing: null }));
+  api().request('config.previewRoi', { clear: true }).catch(() => {});
+}
+/** 提交草稿；返回保存后的配置 id */
+export async function saveSeedEdit(): Promise<string | null> {
+  const e = state.seedEdit;
+  if (!e) return null;
+  const saved = await api().request('config.saveSeed', {
+    config: e.cfg,
+    mode: e.mode === 'create' ? 'create' : 'update',
+    templateDraftId: e.template?.draftId,
+    copyTemplateFrom: e.mode === 'create' ? e.baseId : undefined,
+  });
+  await refreshSeedConfigs();
+  setState(() => ({ seedEdit: null, seedSaved: { scope: e.scope, id: saved.id, seq: Date.now() } }));
+  return saved.id;
+}
+
+/** 从配置编辑进入大画布，直接进入所点的选取模式 */
+export function openEyeCanvas(mode: 'roi' | 'template') {
+  const e = state.seedEdit;
+  if (!e) return;
+  const locked = !!e.cfg.locked?.includes('template');
+  const roi = e.cfg.roi;
+  const size = e.template?.rect ?? (e.cfg.templateSize ? { x: 0, y: 0, ...e.cfg.templateSize } : { x: 0, y: 0, w: 120, h: 50 });
+  const at = state.overlay.matchAt;
+  const tplRect: Rect = e.template?.rect ?? (at ? { ...at } : { x: Math.round(roi.x + (roi.w - size.w) / 2), y: Math.round(roi.y + (roi.h - size.h) / 2), w: size.w, h: size.h });
+  setState((s) => ({
+    framing: {
+      kind: 'eye',
+      mode: locked ? 'roi' : mode,
+      configId: e.cfg.id,
+      previewId: e.mode === 'create' ? e.baseId : e.cfg.id,
+      roi: { ...roi },
+      threshold: e.cfg.threshold,
+      tplRect,
+      template: null,
+      prevTemplate: e.template,
+      touched: { roi: false, template: false, threshold: false },
+      from: s.nav.page,
+      scope: e.scope,
+      locked,
+    },
+  }));
+}
+export function patchFraming(p: Partial<Framing>) {
+  setState((s) => ({ framing: s.framing && { ...s.framing, ...p } }));
+}
+/** 应用并返回：把画布结果写入配置草稿 */
+export function applyEyeCanvas() {
+  const f = state.framing;
+  const e = state.seedEdit;
+  if (!f || !e) return setState(() => ({ framing: null }));
+  setState(() => ({
+    framing: null,
+    seedEdit: { ...e, cfg: { ...e.cfg, roi: f.roi, threshold: f.threshold, ...(f.template ? { templateSize: { w: f.template.rect.w, h: f.template.rect.h } } : {}) }, template: f.template ?? e.template },
+  }));
+  const parts = [f.touched.roi && `ROI ${f.roi.w}×${f.roi.h}`, f.template && `眼睛模板 ${f.template.rect.w}×${f.template.rect.h}`, f.touched.threshold && `阈值 ${f.threshold.toFixed(2)}`].filter(Boolean);
+  toast(parts.length ? `已写入草稿：${parts.join('、')}。点「保存配置」后生效` : '未做修改', parts.length ? 'good' : 'info', 3000);
+}
+/** 取消或 Esc：回到原处，草稿保持进入画布前的样子 */
+export function cancelEyeCanvas() {
   setState(() => ({ framing: null }));
-  api().request('config.previewRoi', { configId: '', roi: { x: 0, y: 0, w: 0, h: 0 }, threshold: 0 }).catch(() => {});
+}
+/** 关闭画布（兼容旧调用） */
+export function closeFraming() {
+  cancelEyeCanvas();
 }
 
 export async function stopTask() {

@@ -70,25 +70,66 @@ export interface VideoOverlay {
   threshold?: number;
   /** 后端认定的最佳匹配位置（源像素坐标），用于画出“实际匹配到哪里” */
   matchAt?: Rect;
+  /** 本次匹配所用的配置与 ROI（编辑期为草稿值），前端据此画搜索范围 */
+  matchConfigId?: string;
+  matchRoi?: Rect;
+  /** 是否来自编辑期草稿（config.previewRoi） */
+  matchPreview?: boolean;
+  /** 没有分数时的原因，例如「ROI 比眼睛模板小」「模板未就绪」 */
+  matchReason?: string;
   blink?: { done: number; total: number };
 }
 
 // ───────────────────────── 配置 ─────────────────────────
 export type SeedConfigKind = 'normal' | 'tid' | 'transition' | 'starter';
+export interface SeedConfigAdvanced {
+  timeDelay: number;
+  /** Advance Delay（帧） */
+  advanceDelay: number;
+  /** Advance Delay 2（帧） */
+  advanceDelay2: number;
+  timelineNpc: number;
+  pokemonNpc: number;
+}
 export interface SeedConfig {
   id: string; // 文件名，如 config_cave.json
   kind: SeedConfigKind;
+  /** 程序搜索眼睛的区域（源像素） */
   roi: Rect;
   threshold: number;
   hasTemplate: boolean;
-  /** 模板缩略图地址（可选） */
+  /** 已保存模板的缩略图地址（原始像素，不含任何叠加） */
   templateUrl?: string;
+  /** 已保存模板的尺寸（源像素） */
+  templateSize?: { w: number; h: number };
   npc: number;
-  advanced: { timeDelay: number; advanceDelay: number; advanceDelay2: number; timelineNpc: number; pokemonNpc: number };
+  advanced: SeedConfigAdvanced;
+  /** 校正时按「1 PK NPC」（noisy）模型处理 */
+  onePkNpc: boolean;
   /** 被锁定、不可编辑的字段（御三家只允许 roi/threshold） */
-  locked?: Array<'template' | 'npc' | 'advanced'>;
+  locked?: Array<'template' | 'npc' | 'advanced' | 'onePkNpc'>;
+  /** 锁定原因，展示给玩家 */
+  lockedReason?: string;
   usedBy: string[]; // 哪些任务使用此文件，保存时提示影响面
 }
+
+/** 从某一帧原始画面截取、尚未保存的眼睛模板 */
+export interface TemplateDraft {
+  /** 后端分配的草稿 id；保存配置时提交 */
+  draftId: string;
+  /** 截取所用的帧 */
+  frameId: number;
+  /** 在该帧中的位置（源像素） */
+  rect: Rect;
+  /** 只含游戏像素的模板图（原始分辨率） */
+  url: string;
+}
+
+/** 编辑期的临时匹配参数：不落盘，只影响 overlay 中的匹配反馈 */
+export type SeedPreview =
+  | { configId: string; roi: Rect; threshold: number; /** 使用草稿模板；缺省使用该配置已保存的模板 */ templateDraftId?: string }
+  /** 结束编辑：恢复为当前生效配置的匹配反馈 */
+  | { clear: true };
 
 export interface ScriptFile {
   path: string; // 相对 script 目录
@@ -103,19 +144,37 @@ export type StartPoint = 'script' | 'capture' | 'correction';
 export type LoopMode = { kind: 'once' } | { kind: 'count'; count: number } | { kind: 'infinite' };
 export type DelayStrategy = 'fixed' | 'last' | 'mode' | 'median' | 'rolling' | 'ema' | 'trimmed' | 'dense';
 
+/**
+ * 一组筛选条件。组内所有已填写的字段必须同时满足（AND）；未填写的字段表示不限。
+ * 六项数组顺序固定为 HP / 攻击 / 防御 / 特攻 / 特防 / 速度。
+ */
 export interface TargetFilter {
   shiny?: 'any' | 'star' | 'square' | 'either';
+  /** 性格，满足其一即可；空或缺省 = 不限 */
   natures?: string[];
+  /** 个性（由最高个体值决定的描述），满足其一即可 */
+  characteristics?: string[];
+  /** 个体值 IV，取值 0~31 */
   ivMin?: number[];
   ivMax?: number[];
+  /** 实际能力值，取值 1~999，按目标等级、努力值 0 与性格修正计算；null 表示该项不限 */
+  statMin?: (number | null)[];
+  statMax?: (number | null)[];
+  /** 身高 / 体重标量，取值 0~255，闭区间 */
+  height?: [number, number];
+  weight?: [number, number];
   ability?: 0 | 1 | 'any';
   gender?: 'any' | 'male' | 'female';
 }
-export interface HuntTarget { species: number; filter: TargetFilter }
+/**
+ * 自动定点目标：一次任务只针对一种宝可梦，可配置多组条件。
+ * 命中规则：任一组满足即可（组间 OR）。groups 至少 1 组。
+ */
+export interface HuntTarget { species: number; groups: TargetFilter[] }
 
 export type HuntScriptSlot = 'seed' | 'advance' | 'shiny' | 'reverse' | 'escape' | 'transition' | 'record';
 export interface HuntConfig {
-  targets: HuntTarget[];
+  target: HuntTarget;
   seedConfigId: string;
   transitionConfigId?: string;
   range: number;
@@ -201,12 +260,16 @@ export interface Candidate {
   weight: number;
   /** 本轮锁定 / 反查匹配 / 同步来源等标记 */
   tags?: Array<'locked' | 'matched' | 'synced'>;
+  /** 满足的条件组序号（0 起，对应本轮冻结的 target.groups） */
+  matchedGroups?: number[];
 }
 
 export interface RoundFrozen {
   delay: number;
   strategy: DelayStrategy;
   species: number;
+  /** 本轮开始时冻结的目标与条件组（定点 / 御三家） */
+  target?: HuntTarget;
   /** 撞闪脚本声明的 _闪帧，脚本内部等待 */
   scriptWaitFrames: number;
 }
@@ -387,10 +450,16 @@ export interface Commands {
   'devices.disconnectEasyCon': { req: {}; res: void };
 
   'config.listSeed': { req: {}; res: SeedConfig[] };
-  'config.saveSeed': { req: { config: SeedConfig }; res: SeedConfig };
-  'config.captureTemplate': { req: { configId: string; roi: Rect; frameId: number }; res: { templateUrl: string } };
-  /** 编辑期临时应用 ROI / 阈值以获得匹配反馈（不落盘） */
-  'config.previewRoi': { req: { configId: string; roi: Rect; threshold: number }; res: void };
+  /**
+   * 保存配置。mode='create' 时 config.id 为新文件名，已存在则报错；mode='update' 覆盖同名文件。
+   * 锁定字段（config.locked）由后端忽略。
+   * 模板优先级：templateDraftId（草稿）＞ copyTemplateFrom（新建时复制来源配置的模板）＞ 原有模板。
+   */
+  'config.saveSeed': { req: { config: SeedConfig; mode: 'create' | 'update'; templateDraftId?: string; copyTemplateFrom?: string }; res: SeedConfig };
+  /** 从指定帧的原始画面截取模板，返回草稿（不改变任何已保存配置） */
+  'config.captureTemplate': { req: { configId: string; rect: Rect; frameId: number }; res: TemplateDraft };
+  /** 编辑期临时应用 ROI / 阈值 / 草稿模板以获得匹配反馈（不落盘）；clear 恢复生效配置 */
+  'config.previewRoi': { req: SeedPreview; res: void };
 
   'scripts.list': { req: {}; res: ScriptFile[] };
   'scripts.read': { req: { path: string }; res: { text: string } };

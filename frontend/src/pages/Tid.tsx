@@ -4,6 +4,7 @@ import { api, clearFix, dismissTask, missingRequired, requestFix, stopTask, toas
 import { I, Spinner } from '../ui/icons';
 import { NumInput, Seg, useNow } from '../ui/common';
 import { ScriptPicker } from '../ui/ScriptPicker';
+import { SeedConfigField } from '../ui/SeedConfigEditor';
 import { fmtDateTime, fmtDuration, fmtInt, tid6, copyText, downloadText } from '../lib/format';
 import { AdvAxis, Countdown, PhaseStrip, SeedLine, StopReportCard, StoppingNote, TID_PHASES, Timeline, RecentRounds } from '../ui/run';
 
@@ -87,10 +88,11 @@ function TidConfigView({ cfg, setCfg }: { cfg: TidConfig; setCfg: (c: TidConfig)
                 <button className={'start ' + (cfg.start === 'script' ? 'on' : '')} onClick={() => set({ start: 'script' })}><b>从测种脚本开始</b><span>运行 id 测种脚本后捕获 TID/SID Seed</span></button>
                 <button className={'start ' + (cfg.start === 'capture' ? 'on' : '')} onClick={() => set({ start: 'capture' })}><b>直接捕获 Seed</b><span>已停在小卡比兽眨眼的画面</span></button>
               </div>
-              <div className="row wrap">
+              <div className="fields">
                 <div className="field" style={{ width: 160 }}><label>搜索范围</label><NumInput value={cfg.range} min={100} max={1_000_000} step={1000} suffix="帧" onChange={(v) => set({ range: v })} /></div>
                 <div className="field" style={{ width: 140 }}><label>delay</label><NumInput value={cfg.delay} min={0} max={2000} suffix="帧" onChange={(v) => set({ delay: v })} /><span className="hint">取名脚本提前触发的帧数</span></div>
               </div>
+              <SeedConfigField scope="tid.seed" label="TID Seed 配置（眼睛识别）" value={cfg.seedConfigId} kinds={['tid']} onChange={(id) => set({ seedConfigId: id })} testId="tid-config" />
             </div>
           </section>
           <section className={'step ' + (miss.some((m) => m.group === 'script') ? 'missing' : '')}>

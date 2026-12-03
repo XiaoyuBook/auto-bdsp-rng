@@ -1,3 +1,4 @@
+import { scoreView } from './MatchScore';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { LogEntry, LogSource } from '../contract/types';
 import { api, etaNow, navigate, openLog, setUi, shallow, toast, useStore, getState, setState, type Page } from '../store';
@@ -267,19 +268,38 @@ function HelpMenu() {
 }
 
 // ───────────────────────── 监视栏：视频 + 日志 ─────────────────────────
-export function Monitor() {
-  const { frame, overlay, devices, framing, showBoxes, task } = useStore((s) => ({ frame: s.frame, overlay: s.overlay, devices: s.devices, framing: s.framing, showBoxes: s.ui.showBoxes, task: s.task }), shallow);
-  const [cfgRoi, setCfgRoi] = useState<{ roi: { x: number; y: number; w: number; h: number } } | null>(null);
-  useEffect(() => {
-    api().request('config.listSeed', {}).then((l) => setCfgRoi({ roi: l[0].roi }));
-  }, [framing]);
+export function Monitor({ logOnly, onCollapse }: { logOnly?: boolean; onCollapse?: () => void }) {
+  const collapse = onCollapse && (
+    <button className="btn ghost xs" title="收起监看栏（右侧边缘可再展开）" aria-label="收起监看栏" onClick={onCollapse} data-testid="mon-collapse">
+      <I.chevron s={13} />
+    </button>
+  );
+  const { frame, overlay, devices, showBoxes, task } = useStore((s) => ({ frame: s.frame, overlay: s.overlay, devices: s.devices, showBoxes: s.ui.showBoxes, task: s.task }), shallow);
   const connected = devices.video.status === 'connected';
   const stoppedPreserved = task?.status === 'stopped' && task.report?.framePreserved;
-  const rects = showBoxes && cfgRoi && connected
-    ? [{ id: 'roi', rect: cfgRoi.roi, color: 'rgba(79,216,196,0.7)', dashed: true }, ...(overlay.matchAt ? [{ id: 'm', rect: overlay.matchAt, color: (overlay.matchScore ?? 0) >= (overlay.threshold ?? 1) ? '#63d68e' : '#ff6b6b', thin: true }] : [])]
+  const sv = scoreView(overlay.matchScore, overlay.threshold, overlay.matchReason);
+  const rects = showBoxes && connected
+    ? [
+        ...(overlay.matchRoi ? [{ id: 'roi', rect: overlay.matchRoi, color: 'rgba(79,216,196,0.7)', dashed: true }] : []),
+        ...(overlay.matchAt ? [{ id: 'm', rect: overlay.matchAt, color: sv.tone === 'good' ? '#63d68e' : '#ff6b6b', thin: true }] : []),
+      ]
     : [];
+  if (logOnly) {
+    return (
+      <aside className="mon log-only" aria-label="日志" data-testid="mon-log-only">
+        <div className="mon-h">
+          <I.video s={15} className="dim" />
+          <b>画面</b>
+          <span className="dim" style={{ fontSize: 12 }}>正在主区大画布中显示</span>
+          <span className="sp" />
+          {collapse}
+        </div>
+        <LiveLog />
+      </aside>
+    );
+  }
   return (
-    <aside className="mon" aria-label="视频与日志">
+    <aside className="mon" aria-label="视频与日志" data-testid="monitor">
       <div className="mon-h">
         <I.video s={15} className="dim" />
         <b>画面</b>
@@ -288,6 +308,7 @@ export function Monitor() {
         <span className="sp" />
         <label className="chk" style={{ fontSize: 12 }}><input type="checkbox" checked={showBoxes} onChange={(e) => setUi({ showBoxes: e.target.checked })} />识别框</label>
         <button className="btn ghost xs" title="独立预览窗口" onClick={() => window.open(location.href.split('#')[0] + '#/preview', 'preview', 'width=800,height=480')}><I.ext s={13} /></button>
+        {collapse}
       </div>
       <div className="mon-video" style={{ aspectRatio: '16 / 9' }}>
         {connected ? (
@@ -301,9 +322,9 @@ export function Monitor() {
             <div className="ovl tr">
               {task?.phase === 'capture' && task.capture ? (
                 <span className="pill">眨眼 <b className="num">{task.capture.done}/{task.capture.total}</b></span>
-              ) : overlay.matchScore !== undefined ? (
-                <span className="pill"><span className={(overlay.matchScore ?? 0) >= (overlay.threshold ?? 1) ? 'good-t' : 'bad-t'}>{overlay.matchScore.toFixed(3)}</span><span className="dim">/ {overlay.threshold?.toFixed(2)}</span></span>
-              ) : null}
+              ) : (
+                <span className="pill" title={sv.title} data-testid="mon-score"><span className={sv.cls}>{sv.text}</span><span className="dim">/ {overlay.threshold !== undefined ? overlay.threshold.toFixed(2) : '—'}</span></span>
+              )}
             </div>
           </VideoStage>
         ) : (

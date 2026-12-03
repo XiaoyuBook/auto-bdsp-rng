@@ -9,7 +9,8 @@
     "build": "node scripts/copy-assets.mjs && tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
     "test": "vitest run",
-    "shots": "node scripts/shots.mjs"
+    "shots": "node scripts/shots.mjs",
+    "verify:r2": "node scripts/verify-r2.mjs"
   },
   "dependencies": {
     "react": "^18.3.1",

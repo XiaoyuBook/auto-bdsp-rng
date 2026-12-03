@@ -3,7 +3,7 @@
  * 只为前端提供可复现的样例结果，数值不代表 PokeFinder / Project_Xs 的真实输出，
  * 真实计算由后端负责。
  */
-import { NATURES, characteristicOf, speciesById } from '../data/game';
+import { NATURES, calcStats, characteristicOf, speciesById } from '../data/game';
 import type { StaticRow, TargetFilter, TidRow } from '../contract/types';
 import { normSeed } from '../lib/format';
 
@@ -107,11 +107,32 @@ export function matchFilter(row: StaticRow, f: TargetFilter) {
     if (f.shiny === 'square' && row.shiny !== 'square') return false;
   }
   if (f.natures && f.natures.length && !f.natures.includes(row.nature)) return false;
+  if (f.characteristics && f.characteristics.length && !f.characteristics.includes(row.characteristic ?? '')) return false;
   if (f.ivMin) for (let i = 0; i < 6; i++) if (row.ivs[i] < f.ivMin[i]) return false;
   if (f.ivMax) for (let i = 0; i < 6; i++) if (row.ivs[i] > f.ivMax[i]) return false;
+  if (f.statMin?.some((v) => v != null) || f.statMax?.some((v) => v != null)) {
+    const sp = speciesById.get(row.species);
+    const st = calcStats(row.species, sp?.level ?? 50, row.ivs, row.nature);
+    if (!st) return false;
+    for (let i = 0; i < 6; i++) {
+      const lo = f.statMin?.[i];
+      const hi = f.statMax?.[i];
+      if (lo != null && st[i] < lo) return false;
+      if (hi != null && st[i] > hi) return false;
+    }
+  }
+  if (f.height && (row.height < f.height[0] || row.height > f.height[1])) return false;
+  if (f.weight && (row.weight < f.weight[0] || row.weight > f.weight[1])) return false;
   if (f.ability !== undefined && f.ability !== 'any' && row.ability !== f.ability) return false;
   if (f.gender && f.gender !== 'any' && row.gender !== f.gender) return false;
   return true;
+}
+
+/** 条件组：组内 AND，组间 OR。返回满足的组序号；空数组表示不命中 */
+export function matchGroups(row: StaticRow, groups: TargetFilter[]) {
+  const hit: number[] = [];
+  groups.forEach((g, i) => matchFilter(row, g) && hit.push(i));
+  return hit;
 }
 
 /** 紧凑存储：只保留命中帧的 offset 与子种子，行内容按需重建 */

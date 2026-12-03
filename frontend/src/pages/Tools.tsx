@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { OcrRegion, Rect, ScriptFile, SeedConfig } from '../contract/types';
-import { api, openFraming, setUi, toast, useStore, shallow } from '../store';
+import type { OcrRegion, Rect, ScriptFile } from '../contract/types';
+import { api, setUi, toast, useStore, shallow } from '../store';
 import { I, Spinner } from '../ui/icons';
 import { NumInput, Seed, Seg } from '../ui/common';
 import { VideoStage, type StageHandle } from '../ui/VideoStage';
-import { NATURES, SPECIES, STATS, spName } from '../data/game';
+import { STATS, spName } from '../data/game';
+import { SeedConfigField, useSeedConfigs } from '../ui/SeedConfigEditor';
+import { SearchSelect, natureOptions, speciesOptions } from '../ui/SearchSelect';
+import { scoreView } from '../ui/MatchScore';
 import { fmtInt, normSeed, rectText } from '../lib/format';
 import { listScripts } from '../ui/ScriptPicker';
 
@@ -12,15 +15,11 @@ import { listScripts } from '../ui/ScriptPicker';
 export function CapturePage() {
   const { capture, result, devices, overlay } = useStore((s) => ({ capture: s.capture, result: s.captureResult, devices: s.devices, overlay: s.overlay }), shallow);
   const task = useStore((s) => s.task);
-  const [cfgs, setCfgs] = useState<SeedConfig[]>([]);
+  const cfgs = useSeedConfigs();
   const [cfgId, setCfgId] = useState('config_cave.json');
   const [seed0, setS0] = useState('');
   const [seed1, setS1] = useState('');
   const [npc, setNpc] = useState<'normal' | 'onePkNpc'>('normal');
-  const framing = useStore((s) => s.framing);
-  useEffect(() => {
-    api().request('config.listSeed', {}).then(setCfgs);
-  }, [framing]);
   useEffect(() => {
     if (result?.ok && result.seed0) {
       setS0(result.seed0);
@@ -28,6 +27,10 @@ export function CapturePage() {
     }
   }, [result]);
   const cfg = cfgs.find((c) => c.id === cfgId);
+  // 校正场景默认跟随配置中的「1 PK NPC 校正」
+  useEffect(() => {
+    if (cfg) setNpc(cfg.onePkNpc ? 'onePkNpc' : 'normal');
+  }, [cfg?.id, cfg?.onePkNpc]);
   const busyTask = task && task.status !== 'stopped';
   const noVideo = devices.video.status !== 'connected';
   return (
@@ -38,15 +41,11 @@ export function CapturePage() {
         <div className="card">
           <div className="card-h"><h3>捕获</h3></div>
           <div className="card-b col" style={{ gap: 12 }}>
-            <div className="field"><label>Seed 配置</label>
-              <div className="row"><select className="sel grow" value={cfgId} onChange={(e) => setCfgId(e.target.value)}>{cfgs.map((c) => <option key={c.id} value={c.id}>{c.id}{c.kind === 'tid' ? '（TID）' : c.kind === 'starter' ? '（御三家）' : c.kind === 'transition' ? '（过场）' : ''}</option>)}</select>
-                <button className="btn" onClick={() => openFraming(cfgId)}><I.crop s={14} />框选与测试</button></div>
-              {cfg && <span className="hint">ROI {rectText(cfg.roi)} · 阈值 {cfg.threshold.toFixed(2)} · NPC {cfg.npc}</span>}
-            </div>
+            <SeedConfigField scope="capture.seed" label="Seed 配置" value={cfgId} onChange={setCfgId} testId="capture-config" />
             <div className="row" style={{ gap: 14 }}>
               <span className="dim">当前匹配</span>
-              <b className={'num ' + ((overlay.matchScore ?? 0) >= (overlay.threshold ?? 1) ? 'good-t' : 'bad-t')}>{overlay.matchScore?.toFixed(3) ?? '—'}</b>
-              <span className="dim">阈值 {overlay.threshold?.toFixed(2)}</span>
+              {(() => { const v = scoreView(overlay.matchScore, overlay.threshold, overlay.matchReason); return <b className={'num ' + v.cls} title={v.title} data-testid="capture-score">{v.text}</b>; })()}
+              <span className="dim">阈值 {overlay.threshold !== undefined ? overlay.threshold.toFixed(2) : '—'}{overlay.matchConfigId ? ` · ${overlay.matchConfigId}` : ''}</span>
             </div>
             {capture ? (
               <div className="col" style={{ gap: 6 }}>
@@ -96,14 +95,16 @@ export function IvPage() {
   const [evs] = useState([0, 0, 0, 0, 0, 0]);
   const [res, setRes] = useState<Array<{ nature: string; ranges: Array<[number, number]> }> | null>(null);
   const calc = async () => setRes(await api().request('iv.calc', { species: sp, level: lv, nature: nat || null, stats, evs }));
+  const spOpts = useMemo(() => speciesOptions(), []);
+  const natOpts = useMemo(() => natureOptions({ value: '', label: '未知性格', hint: '按全部倍率反算' }), []);
   return (
     <div className="page">
       <div className="page-h"><h1>个体值计算</h1><span className="sub">PokeFinder 公式。性格未知时按所有可能倍率反算。</span></div>
       <div className="card"><div className="card-b col" style={{ gap: 12 }}>
-        <div className="row wrap" style={{ alignItems: 'flex-end' }}>
-          <div className="field" style={{ width: 180 }}><label>宝可梦</label><select className="sel" value={sp} onChange={(e) => setSp(+e.target.value)}>{SPECIES.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</select></div>
+        <div className="fields">
+          <div className="field" style={{ width: 210 }}><label>宝可梦</label><SearchSelect value={sp} options={spOpts} onChange={setSp} placeholder="名称片段或图鉴号" testId="iv-species" ariaLabel="宝可梦" /></div>
           <div className="field" style={{ width: 90 }}><label>等级</label><NumInput value={lv} min={1} max={100} onChange={setLv} /></div>
-          <div className="field" style={{ width: 120 }}><label>性格</label><select className="sel" value={nat} onChange={(e) => setNat(e.target.value)}><option value="">未知</option>{NATURES.map((n) => <option key={n}>{n}</option>)}</select></div>
+          <div className="field" style={{ width: 170 }}><label>性格</label><SearchSelect value={nat} options={natOpts} onChange={setNat} placeholder="性格片段" testId="iv-nature" ariaLabel="性格" /></div>
         </div>
         <div className="ivgrid">
           <span>能力值</span>

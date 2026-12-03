@@ -157,7 +157,8 @@ async function noHScroll(p, label) {
 // ─────────────── 5. 视频缩放后的框选精度 ───────────────
 {
   const p = await open('setup');
-  await p.click('[data-testid=open-framing]');
+  await p.click('[data-testid=seed-config-edit]');
+  await p.click('[data-testid=open-roi]');
   await p.waitForSelector('[data-testid=framing]');
   await p.waitForTimeout(900);
   const screenOf = (x, y) => p.evaluate(([x, y]) => window.__framingStage.current.screenOf({ x, y }), [x, y]);
@@ -179,7 +180,7 @@ async function noHScroll(p, label) {
   await p.waitForTimeout(500);
   const score = await text(p, '[data-testid=score]');
   const verdict = await text(p, '[data-testid=verdict]');
-  check('框选后立即给出匹配分数与结论', /[01]\.\d{3}/.test(score) && /阈值 0\.80/.test(verdict), `${score} · ${verdict}`);
+  check('框选后立即给出匹配分数与结论', /[01]\.\d{3}/.test(score) && /阈值 0\.80/.test(score + verdict + (await text(p, '.framing-side'))), `${score} · ${verdict}`);
   await shot(p, '05a-framing-1150');
   // 缩小 ROI 到不包含眼睛 → 应给出明确反馈
   await drag([600.5, 600.5], [760.5, 700.5]);
@@ -199,7 +200,7 @@ async function noHScroll(p, label) {
   check('854×480：选区框随画面缩放（屏幕位置按新比例换算）', tl && view.scale > 0, `scale=${view.scale.toFixed(3)}，ROI 左上角屏幕位置 (${tl.x.toFixed(1)}, ${tl.y.toFixed(1)})`);
   await shot(p, '05c-framing-854-fit');
   // 小窗下先放大到选区，再拖右下角微调，并用方向键移动 1px
-  await p.locator('.zoombar button', { hasText: '选区' }).click();
+  await p.click('[data-testid=zoom-sel]');
   await p.waitForTimeout(400);
   await drag([1120, 540], [1130.2, 550.2]);
   r = await roi();

@@ -1,270 +1,265 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Rect, SeedConfig } from '../contract/types';
-import { api, closeFraming, getState, setState, toast, useStore, shallow } from '../store';
-import { Loupe, VideoStage, type StageHandle } from './VideoStage';
+import type { PreviewFrame, Rect } from '../contract/types';
+import { api, applyEyeCanvas, cancelEyeCanvas, getState, patchFraming, toast, useStore } from '../store';
+import { VideoStage, type StageHandle } from './VideoStage';
 import { I, Spinner } from './icons';
 import { NumInput } from './common';
 import { coverage } from '../lib/geometry';
 import type { Pt } from '../lib/geometry';
+import { scoreView } from './MatchScore';
 
-type Tool = 'roi' | 'template';
+const TITLE = { roi: '框选眼睛范围', template: '截取眼睛模板' } as const;
 
+/**
+ * 眼睛选取画布：由 Seed 配置编辑发起，复用主区的大画布。
+ * 只显示本次相关的选框；结果先写入配置草稿，配置里点「保存配置」才提交。
+ */
 export function FramingWorkspace() {
-  const framing = useStore((s) => s.framing);
-  const frame = useStore((s) => s.frame);
+  const f = useStore((s) => s.framing);
+  const live = useStore((s) => s.frame);
   const overlay = useStore((s) => s.overlay);
-  const { capture, captureResult } = useStore((s) => ({ capture: s.capture, captureResult: s.captureResult }), shallow);
+  const seedEdit = useStore((s) => s.seedEdit);
   const stage = useRef<StageHandle>(null);
-  const [cfg, setCfg] = useState<SeedConfig | null>(null);
-  const [tool, setTool] = useState<Tool>('roi');
-  const [tpl, setTpl] = useState<Rect | null>(null);
-  const [tplUrl, setTplUrl] = useState<string | null>(null);
+  // 截取模板要用玩家框选的那一帧：进入画布时定格，玩家可主动换成最新一帧
+  const [still, setStill] = useState<PreviewFrame | null>(live);
   const [cursor, setCursor] = useState<Pt | null>(null);
   const [zoom, setZoom] = useState(1);
-  const [testing, setTesting] = useState<number | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [dirty, setDirty] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [tplPending, setTplPending] = useState(false);
   const debounce = useRef(0);
-  // 验收脚本用：读取当前视图，把源像素换算到屏幕坐标
   useEffect(() => {
     (window as any).__framingStage = stage;
   });
 
+  const openKey = f ? `${f.configId}|${f.from}` : '';
   useEffect(() => {
-    if (!framing) return;
-    api().request('config.listSeed', {}).then((l) => setCfg(l.find((c) => c.id === framing.configId) ?? null));
-    setDirty(false);
-    setTool('roi');
-    setTpl(null);
-    setTplUrl(null);
-    // 打开时把视图缩放到 ROI 附近，方便直接微调
-    setTimeout(() => stage.current?.zoomTo(framing.roi, 1.2), 60);
-  }, [framing?.configId]);
+    if (!f) return;
+    setStill(getState().frame);
+    setTplPending(false);
+    // 默认显示完整画面与已有选区
+    setTimeout(() => stage.current?.fit(), 40);
+  }, [openKey]);
+  useEffect(() => {
+    if (!still && live) setStill(live);
+  }, [live, still]);
 
+  // 编辑期匹配反馈：按画布中的草稿计算
   useEffect(() => {
-    if (!framing) return;
+    if (!f) return;
     clearTimeout(debounce.current);
     debounce.current = window.setTimeout(() => {
-      api().request('config.previewRoi', { configId: framing.configId, roi: framing.roi, threshold: framing.threshold });
-    }, 90);
-  }, [framing?.roi, framing?.threshold, framing?.configId]);
-
-  const sw = frame?.sourceWidth ?? 1920;
-  const sh = frame?.sourceHeight ?? 1080;
-  const locked = framing?.locked ?? false;
-
-  const score = overlay.matchScore;
-  const th = framing?.threshold ?? 0.8;
-  const at = overlay.matchAt;
-  const verdict = useMemo(() => {
-    if (!framing) return null;
-    if (!frame) return { tone: 'warn', text: '等待视频首帧。可按 Esc 取消。' } as const;
-    if (score === undefined) return { tone: 'warn', text: 'ROI 比眼睛模板还小，无法匹配。请把选区拉大到能完整包住眼睛。' } as const;
-    if (at && coverage(at, framing.roi) < 0.999) return { tone: 'warn', text: '最佳匹配贴着选区边缘，眨眼时可能被截断。建议四周各留出半个眼睛的余量。' } as const;
-    if (score >= th) {
-      const margin = score - th;
-      return margin < 0.04
-        ? ({ tone: 'warn', text: `能匹配，但分数 ${score.toFixed(3)} 只比阈值 ${th.toFixed(2)} 高 ${margin.toFixed(2)}，光线变化时可能丢帧。` } as const)
-        : ({ tone: 'ok', text: `匹配稳定：分数 ${score.toFixed(3)}，比阈值 ${th.toFixed(2)} 高 ${margin.toFixed(2)}。绿框就是程序认定的眼睛位置。` } as const);
-    }
-    return { tone: 'bad', text: `分数 ${score.toFixed(3)} 低于阈值 ${th.toFixed(2)}。确认绿框是否落在眼睛上；若位置正确，可重新截取模板或调低阈值。` } as const;
-  }, [framing, frame, score, th, at]);
+      const draftId = f.template?.draftId ?? f.prevTemplate?.draftId;
+      api().request('config.previewRoi', { configId: f.previewId, roi: f.roi, threshold: f.threshold, templateDraftId: draftId });
+    }, 80);
+  }, [f?.roi, f?.threshold, f?.template, f?.previewId]);
 
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && getState().framing && !getState().ui.modal) {
-        tryClose();
-      }
+      if (e.key !== 'Escape' || !getState().framing || getState().ui.modal) return;
+      if ((e.target as HTMLElement)?.closest?.('.ss-list')) return;
+      e.preventDefault();
+      cancel();
     };
     document.addEventListener('keydown', k);
     return () => document.removeEventListener('keydown', k);
   });
 
-  useEffect(() => {
-    if (testing && captureResult && captureResult.at > testing) setTesting(null);
-  }, [captureResult, testing]);
+  const th = f?.threshold ?? 0.8;
+  const sv = scoreView(overlay.matchScore, th, overlay.matchReason);
+  const at = overlay.matchAt;
+  const verdict = useMemo(() => {
+    if (!f) return null;
+    if (!live) return { tone: 'warn', text: '等待视频画面。可以先按 Esc 回到配置。' } as const;
+    if (overlay.matchScore === undefined) return { tone: 'warn', text: overlay.matchReason ?? '还没有匹配分数。确认 ROI 能完整包住眼睛，且模板已就绪。' } as const;
+    const score = overlay.matchScore;
+    if (at && coverage(at, f.roi) < 0.999) return { tone: 'warn', text: '最佳匹配贴着 ROI 边缘，眨眼时可能被截断。建议四周各留出半只眼睛的余量。' } as const;
+    if (score >= th) {
+      const margin = score - th;
+      return margin < 0.04
+        ? ({ tone: 'warn', text: `能匹配，但分数只比阈值高 ${margin.toFixed(3)}，光线变化时可能丢帧。` } as const)
+        : ({ tone: 'ok', text: `匹配稳定，比阈值高 ${margin.toFixed(3)}。细框是程序认定的眼睛位置。` } as const);
+    }
+    return { tone: 'bad', text: `低于阈值 ${th.toFixed(2)}。确认细框是否落在眼睛上；位置正确时可重新截取模板或调低阈值。` } as const;
+  }, [f, live, overlay.matchScore, overlay.matchReason, th, at]);
 
-  if (!framing) return null;
+  if (!f) return null;
+  const sw = still?.sourceWidth ?? live?.sourceWidth ?? 1920;
+  const sh = still?.sourceHeight ?? live?.sourceHeight ?? 1080;
+  const mode = f.mode;
+  const baseTplUrl = f.prevTemplate?.url ?? seedEdit?.cfg.templateUrl;
+  const baseTplSize = f.prevTemplate?.rect ?? seedEdit?.cfg.templateSize;
 
-  const setRoi = (r: Rect) => {
-    setState((s) => ({ framing: s.framing && { ...s.framing, roi: r } }));
-    setDirty(true);
-  };
-  const setTh = (t: number) => {
-    setState((s) => ({ framing: s.framing && { ...s.framing, threshold: Math.round(t * 100) / 100 } }));
-    setDirty(true);
-  };
-  function tryClose() {
-    if (dirty && !confirm('放弃本次框选与阈值修改？')) return;
-    closeFraming();
+  function cancel() {
+    cancelEyeCanvas();
   }
-  const save = async () => {
-    if (!cfg) return;
-    setSaving(true);
+  const capture = async (): Promise<boolean> => {
+    if (!f || !f.tplRect || !still) return false;
+    setBusy(true);
     try {
-      await api().request('config.saveSeed', { config: { ...cfg, roi: framing.roi, threshold: framing.threshold } });
-      toast(`已保存 ${cfg.id}${cfg.usedBy.length > 1 ? `（影响：${cfg.usedBy.join('、')}）` : ''}`, 'good');
-      setDirty(false);
-      closeFraming();
+      const d = await api().request('config.captureTemplate', { configId: f.previewId, rect: f.tplRect, frameId: still.frameId });
+      patchFraming({ template: d, touched: { ...getState().framing!.touched, template: true } });
+      setTplPending(false);
+      return true;
+    } catch (e) {
+      toast('截取失败：' + String((e as Error).message ?? e), 'error');
+      return false;
     } finally {
-      setSaving(false);
+      setBusy(false);
     }
   };
-  const captureTpl = async () => {
-    if (!tpl || !frame) return;
-    const r = await api().request('config.captureTemplate', { configId: framing.configId, roi: tpl, frameId: frame.frameId });
-    setTplUrl(r.templateUrl);
-    setTool('roi');
-    setDirty(true);
-    toast('已从当前画面截取眼睛模板', 'good');
+  const apply = async () => {
+    if (tplPending && mode === 'template') {
+      const ok = await capture();
+      if (!ok) return;
+    }
+    applyEyeCanvas();
   };
-  const test = () => {
-    setTesting(Date.now());
-    api().request('capture.start', { configId: framing.configId, mode: cfg?.kind === 'tid' ? 'tid' : 'seed' });
+  const setRoi = (r: Rect) => patchFraming({ roi: r, touched: { ...f.touched, roi: true } });
+  const setTplRect = (r: Rect) => {
+    patchFraming({ tplRect: r });
+    setTplPending(true);
+  };
+  const setTh = (t: number) => patchFraming({ threshold: Math.round(t * 100) / 100, touched: { ...f.touched, threshold: true } });
+  const setMode = (m: 'roi' | 'template') => {
+    if (m === 'template' && f.locked) return;
+    patchFraming({ mode: m });
   };
 
-  const rects = [
-    ...(tool === 'template' && tpl ? [{ id: 'tpl', rect: tpl, color: '#f4c452', label: '新模板', editable: true }] : []),
-    { id: 'roi', rect: framing.roi, color: '#4fd8c4', label: `ROI ${framing.roi.w}×${framing.roi.h}`, editable: tool === 'roi', dashed: tool !== 'roi' },
-    ...(at && tool === 'roi' ? [{ id: 'match', rect: at, color: score !== undefined && score >= th ? '#63d68e' : '#ff6b6b', label: score !== undefined ? `匹配 ${score.toFixed(3)}` : undefined, thin: true }] : []),
-  ];
+  const rects =
+    mode === 'roi'
+      ? [
+          { id: 'roi', rect: f.roi, color: '#4fd8c4', label: `眼睛范围 ${f.roi.w}×${f.roi.h}`, editable: true },
+          ...(at ? [{ id: 'match', rect: at, color: sv.tone === 'good' ? '#63d68e' : '#ff6b6b', label: overlay.matchScore !== undefined ? `匹配 ${overlay.matchScore.toFixed(3)}` : undefined, thin: true }] : []),
+        ]
+      : [
+          { id: 'roi', rect: f.roi, color: 'rgba(79,216,196,0.7)', label: '眼睛范围', dashed: true },
+          ...(f.tplRect ? [{ id: 'tpl', rect: f.tplRect, color: '#f4c452', label: `模板 ${f.tplRect.w}×${f.tplRect.h}`, editable: true }] : []),
+        ];
 
-  const pct = (v: number) => `${Math.max(0, Math.min(100, ((v - 0.5) / 0.5) * 100))}%`;
+  const changed = f.touched.roi || !!f.template || f.touched.threshold;
+  const stale = still && live && still.frameId !== live.frameId;
 
   return (
-    <div className="framing" data-testid="framing">
+    <div className="framing" data-testid="framing" data-mode={mode}>
       <div className="framing-h">
-        <button className="btn ghost sm" onClick={tryClose}>
-          <I.chevron s={14} style={{ transform: 'rotate(180deg)' }} /> 返回
-        </button>
-        <h2>眼睛识别区域</h2>
-        <span className="tag">{framing.configId}</span>
-        {locked && <span className="tag warn"><I.lock s={11} /> 御三家固定配置：只能调整 ROI 和阈值</span>}
-        {dirty && <span className="tag link">未保存</span>}
-        <span className="sp" />
-        <div className="seg">
-          <button className={tool === 'roi' ? 'on' : ''} onClick={() => setTool('roi')}>框选 ROI</button>
+        <h2 className="ellipsis" data-testid="framing-title">{TITLE[mode]} · <span className="mono">{f.configId}</span></h2>
+        <div className="seg" role="tablist" aria-label="选取内容">
+          <button role="tab" aria-selected={mode === 'roi'} className={mode === 'roi' ? 'on' : ''} onClick={() => setMode('roi')} data-testid="mode-roi">眼睛范围</button>
           <button
-            className={tool === 'template' ? 'on' : ''}
-            disabled={locked}
-            title={locked ? '御三家全自动使用内置眼睛模板' : '在画面上框出眼睛作为匹配模板'}
-            style={locked ? { opacity: 0.4, cursor: 'not-allowed' } : undefined}
-            onClick={() => {
-              if (locked) return;
-              setTool('template');
-              if (!tpl) setTpl(at ?? { x: framing.roi.x + 20, y: framing.roi.y + 20, w: 120, h: 50 });
-            }}
+            role="tab"
+            aria-selected={mode === 'template'}
+            className={mode === 'template' ? 'on' : ''}
+            disabled={f.locked}
+            title={f.locked ? '御三家专用配置使用内置眼睛模板，不能替换' : '在画面上框出单只眼睛作为匹配模板'}
+            onClick={() => setMode('template')}
+            data-testid="mode-template"
           >
-            截取模板
+            {f.locked && <I.lock s={11} />}眼睛模板
           </button>
         </div>
+        <span className="sp" />
+        {changed && <span className="tag link nowrap">有改动 · 应用后写入草稿</span>}
+        <button className="btn ghost" onClick={cancel} data-testid="framing-cancel" title="恢复进入画布前的草稿（Esc）">取消</button>
+        <button className="btn primary" onClick={apply} disabled={busy} data-testid="framing-apply">{busy ? <Spinner /> : <I.check s={14} />}应用并返回</button>
       </div>
 
       <div className="framing-stage">
         <VideoStage
           ref={stage}
-          frame={frame}
+          frame={mode === 'template' ? still : live}
           rects={rects}
           drawable
           onCursor={setCursor}
           onViewChange={(v) => setZoom(v.scale)}
-          ariaLabel="框选画面"
-          onRectChange={(id, r) => (id === 'roi' ? setRoi(r) : setTpl(r))}
+          ariaLabel={TITLE[mode]}
+          onRectChange={(id, r) => (id === 'roi' ? setRoi(r) : setTplRect(r))}
         />
         <div className="zoombar">
           <button className="btn ghost icon sm" title="缩小" onClick={() => stage.current?.zoomBy(1 / 1.5)}><I.zoomout s={15} /></button>
           <span className="num dim" style={{ width: 44, textAlign: 'center', fontSize: 12 }}>{Math.round(zoom * 100)}%</span>
           <button className="btn ghost icon sm" title="放大" onClick={() => stage.current?.zoomBy(1.5)}><I.zoomin s={15} /></button>
-          <button className="btn ghost sm" title="适应窗口（双击画面）" onClick={() => stage.current?.fit()}><I.fit s={14} />全图</button>
-          <button className="btn ghost sm" title="放大到选区" onClick={() => stage.current?.zoomTo(framing.roi, 1.2)}><I.target s={14} />选区</button>
+          <button className="btn ghost sm" title="完整画面（双击画面）" onClick={() => stage.current?.fit()}><I.fit s={14} />全图</button>
+          <button className="btn ghost sm" title="放大到当前选框" onClick={() => stage.current?.zoomTo(mode === 'template' && f.tplRect ? f.tplRect : f.roi, mode === 'template' ? 2.5 : 1.3)} data-testid="zoom-sel"><I.target s={14} />选框</button>
         </div>
         <div className="coord" data-testid="coord">
           {cursor ? `${Math.floor(cursor.x)}, ${Math.floor(cursor.y)}` : '—'} · 源 {sw}×{sh}
+          {mode === 'template' && still && <> · 定格帧 #{still.frameId}</>}
         </div>
       </div>
 
       <aside className="framing-side">
-        <section className="col" style={{ gap: 6 }}>
-          <div className="sec-t">匹配反馈</div>
-          <div className="row" style={{ alignItems: 'baseline' }}>
-            <span style={{ fontSize: 28, fontWeight: 500 }} className={'num ' + (score !== undefined && score >= th ? 'good-t' : 'bad-t')} data-testid="score">
-              {score !== undefined ? score.toFixed(3) : '—'}
-            </span>
-            <span className="dim">/ 阈值 {th.toFixed(2)}</span>
-          </div>
-          <div className="gauge" style={{ ['--th' as any]: pct(th), ['--me' as any]: pct(score ?? 0.5) }}>
-            <div className="g-bar" />
-            <div className="g-th" />
-            <div className="g-me" style={{ background: score !== undefined && score >= th ? 'var(--good)' : 'var(--bad)' }} />
-          </div>
-          <div className="row dim" style={{ fontSize: 11, justifyContent: 'space-between' }}>
-            <span>0.50</span><span>匹配越高越稳</span><span>1.00</span>
-          </div>
-          {verdict && (
-            <div className={'verdict ' + verdict.tone} data-testid="verdict">
-              {verdict.tone === 'ok' ? <I.check s={15} /> : <I.warn s={15} />}
-              <span>{verdict.text}</span>
-            </div>
-          )}
-        </section>
-
-        <section className="col" style={{ gap: 6 }}>
-          <div className="row">
-            <div className="sec-t" style={{ margin: 0 }}>识别阈值</div>
-            <span className="sp" />
-            <NumInput value={th} min={0.5} max={0.99} step={0.01} onChange={setTh} className="sm" width={70} />
-          </div>
-          <input type="range" min={0.5} max={0.99} step={0.01} value={th} onChange={(e) => setTh(+e.target.value)} aria-label="识别阈值" />
-        </section>
-
-        <section className="col" style={{ gap: 6 }}>
-          <div className="sec-t">{tool === 'roi' ? 'ROI（源画面像素）' : '新模板（源画面像素）'}</div>
-          <RectInputs
-            r={tool === 'roi' ? framing.roi : tpl ?? { x: 0, y: 0, w: 0, h: 0 }}
-            sw={sw}
-            sh={sh}
-            onChange={(r) => (tool === 'roi' ? setRoi(r) : setTpl(r))}
-          />
-          <div className="dim" style={{ fontSize: 11.5 }}>
-            拖动空白处重画，拖动边或角调整；方向键移动 1 px，<kbd>Shift</kbd> 10 px，<kbd>Alt</kbd> 改尺寸。滚轮缩放，右键或空格拖动平移。
-          </div>
-        </section>
-
-        <section className="col" style={{ gap: 6 }}>
-          <div className="sec-t">放大镜</div>
-          <Loupe frame={frame} at={cursor} rect={tool === 'roi' ? framing.roi : tpl ?? undefined} />
-        </section>
-
-        {tool === 'template' ? (
-          <section className="col" style={{ gap: 8 }}>
-            <div className="callout gold"><I.info s={15} /><span>框出单只眼睛（含眼白），尽量贴边。截取后会立即用新模板重新计算匹配分数。</span></div>
-            <button className="btn primary" onClick={captureTpl} disabled={!tpl}><I.crop s={14} />截取为眼睛模板</button>
-          </section>
+        {mode === 'roi' ? (
+          <>
+            <section className="col" style={{ gap: 6 }}>
+              <div className="sec-t">匹配反馈 <span className="dim">· 按本次草稿计算</span></div>
+              <div className="row" style={{ alignItems: 'baseline' }}>
+                <span style={{ fontSize: 26, fontWeight: 500 }} className={'num ' + sv.cls} data-testid="score">{sv.text}</span>
+                <span className="dim">/ 阈值 {th.toFixed(2)}</span>
+              </div>
+              {verdict && (
+                <div className={'verdict ' + verdict.tone} data-testid="verdict">
+                  {verdict.tone === 'ok' ? <I.check s={15} /> : <I.warn s={15} />}
+                  <span>{verdict.text}</span>
+                </div>
+              )}
+            </section>
+            <section className="col" style={{ gap: 6 }}>
+              <div className="row">
+                <div className="sec-t" style={{ margin: 0 }}>匹配阈值</div>
+                <span className="sp" />
+                <NumInput value={th} min={0.5} max={0.99} step={0.01} onChange={setTh} className="sm" width={70} aria-label="匹配阈值" />
+              </div>
+              <input type="range" min={0.5} max={0.99} step={0.01} value={th} onChange={(e) => setTh(+e.target.value)} aria-label="匹配阈值滑块" />
+            </section>
+            <section className="col" style={{ gap: 6 }}>
+              <div className="sec-t">眼睛范围 ROI（源画面像素）</div>
+              <RectInputs r={f.roi} sw={sw} sh={sh} onChange={setRoi} />
+              <div className="dim tip">程序在这个范围里搜索眼睛。四周给眨眼留出余量。</div>
+            </section>
+          </>
         ) : (
-          <section className="col" style={{ gap: 8 }}>
-            <div className="row">
-              <div className="sec-t" style={{ margin: 0 }}>眼睛模板</div>
-              <span className="sp" />
-              {tplUrl && <span className="tag link">已替换，未保存</span>}
-            </div>
-            {tplUrl ? <img src={tplUrl} alt="眼睛模板" style={{ width: '100%', imageRendering: 'pixelated', borderRadius: 6, border: '1px solid var(--line-2)' }} /> : <div className="dim" style={{ fontSize: 12 }}>{cfg?.hasTemplate ? '使用配置中已保存的模板' : '尚未截取模板'}</div>}
-          </section>
+          <>
+            <section className="col" style={{ gap: 8 }}>
+              <div className="sec-t">眼睛模板</div>
+              <div className="tpl-compare">
+                <figure>
+                  {baseTplUrl ? <img src={baseTplUrl} alt="原模板" /> : <span className="dim">无</span>}
+                  <figcaption>原模板{baseTplSize ? ` ${baseTplSize.w}×${baseTplSize.h}` : ''}</figcaption>
+                </figure>
+                <I.chevron s={14} className="dim" />
+                <figure className={f.template ? 'new' : ''}>
+                  {f.template ? <img src={f.template.url} alt="新模板" data-testid="tpl-new" /> : <span className="dim">未截取</span>}
+                  <figcaption>{f.template ? `新模板 ${f.template.rect.w}×${f.template.rect.h}` : '新模板'}</figcaption>
+                </figure>
+              </div>
+              <button className="btn primary" onClick={capture} disabled={busy || !f.tplRect || !still} data-testid="tpl-capture">
+                {busy ? <Spinner /> : <I.crop s={14} />}{f.template && !tplPending ? '已截取 · 重新截取' : '截取选框内像素'}
+              </button>
+              {tplPending && f.template && <span className="warn-t tip">选框已移动，尚未重新截取；「应用并返回」时会按当前选框截取。</span>}
+              <span className="dim tip">只截取定格帧的原始游戏像素，不含任何选框或文字。截取后右侧分数会按新模板重新计算。</span>
+            </section>
+            <section className="col" style={{ gap: 6 }}>
+              <div className="row">
+                <div className="sec-t" style={{ margin: 0 }}>定格帧 #{still?.frameId ?? '—'}</div>
+                <span className="sp" />
+                <button className="btn ghost xs" disabled={!stale} onClick={() => setStill(live)} title="用最新一帧替换定格画面">{stale ? '换成最新一帧' : '已是最新'}</button>
+              </div>
+              <div className="row" style={{ alignItems: 'baseline', gap: 6 }}>
+                <span className="dim" style={{ fontSize: 12 }}>当前匹配</span>
+                <b className={'num ' + sv.cls} data-testid="score">{sv.text}</b>
+                <span className="dim" style={{ fontSize: 12 }}>/ 阈值 {th.toFixed(2)}</span>
+              </div>
+            </section>
+            <section className="col" style={{ gap: 6 }}>
+              <div className="sec-t">模板选框（源画面像素）</div>
+              <RectInputs r={f.tplRect ?? { x: 0, y: 0, w: 0, h: 0 }} sw={sw} sh={sh} onChange={setTplRect} />
+              <div className="dim tip">框出单只眼睛（含眼白），尽量贴边。可放大后微调。</div>
+            </section>
+          </>
         )}
-
-        <section className="col" style={{ gap: 8, marginTop: 'auto' }}>
-          {testing && capture ? (
-            <div className="callout"><Spinner />测试捕捉中：眨眼 {capture.done}/{capture.total}</div>
-          ) : captureResult && testing === null && captureResult.at > Date.now() - 20000 ? (
-            <div className={'callout ' + (captureResult.ok ? '' : 'warn')}>{captureResult.ok ? <I.check s={15} /> : <I.warn s={15} />}<span>{captureResult.message}{captureResult.seed0 && <><br /><span className="mono" style={{ fontSize: 11.5 }}>{captureResult.seed0} {captureResult.seed1}</span></>}</span></div>
-          ) : null}
-          <div className="row">
-            <button className="btn" onClick={test} disabled={!!testing}><I.eye s={14} />测试捕捉</button>
-            <span className="sp" />
-            <button className="btn ghost" onClick={tryClose}>取消</button>
-            <button className="btn primary" onClick={save} disabled={saving || !dirty}>{saving ? <Spinner /> : <I.save s={14} />}保存</button>
-          </div>
-          {cfg && cfg.usedBy.length > 1 && <div className="dim" style={{ fontSize: 11.5 }}>保存会影响：{cfg.usedBy.join('、')}</div>}
-        </section>
+        <div className="dim tip" style={{ marginTop: 'auto' }}>
+          拖动空白处重画，拖边角调整；方向键移动 1 px，<kbd>Shift</kbd> 10 px，<kbd>Alt</kbd> 改尺寸。滚轮缩放，右键或空格拖动平移。<kbd>Esc</kbd> 取消。
+        </div>
       </aside>
     </div>
   );
