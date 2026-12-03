@@ -72,11 +72,16 @@ function validateLimits(min, max, label) {
 
 function prepareFilter(filter) {
   const f = object(filter, '筛选条件');
-  const shiny = option(f.shiny ?? 'any', { any: 255, star: 1, square: 2, either: 3 }, '异色');
+  const shiny = option(f.shiny ?? 'any', { any: 255, none: 0, star: 1, square: 2, either: 3 }, '异色');
   const ability = f.ability === undefined || f.ability === 'any' ? 255 : integer(f.ability, 0, 2, '特性');
-  const gender = option(f.gender ?? 'any', { any: 255, male: 0, female: 1 }, '性别');
+  const gender = option(f.gender ?? 'any', { any: 255, male: 0, female: 1, genderless: 2 }, '性别');
   const natureSet = positions(f.natures ?? [], value => natures.indexOf(value), natures.length, '性格');
-  const characteristicSet = positions(f.characteristics ?? [], value => CHARACTERISTIC_ID.get(value), characteristics.length, '个性');
+  const configuredCharacteristics = Array.isArray(f.characteristicIds) && !f.characteristicIds.length
+    ? (f.characteristics ?? []) : (f.characteristicIds ?? f.characteristics ?? []);
+  const characteristicSet = positions(configuredCharacteristics, value => {
+    if (Number.isInteger(value)) return value < characteristics.length ? value : undefined;
+    return CHARACTERISTIC_ID.get(value);
+  }, characteristics.length, '个性');
   const ivMin = bounds(f.ivMin, 6, 0, 31, '个体值下限');
   const ivMax = bounds(f.ivMax, 6, 0, 31, '个体值上限');
   const statMin = bounds(f.statMin, 6, 1, 999, '能力值下限', true);
@@ -88,10 +93,12 @@ function prepareFilter(filter) {
   return {
     // Native filtering saves the IPC transfer for rows failing the common filter.
     native: {
-      shiny, ability, gender, natures: natureSet, ivMin, ivMax,
+      // The native shiny bitmask cannot select non-shiny; apply it after transfer.
+      shiny: shiny === 0 ? 255 : shiny, ability, gender, natures: natureSet, ivMin, ivMax,
       heightMin: height?.[0], heightMax: height?.[1], weightMin: weight?.[0], weightMax: weight?.[1],
     },
     post(row) {
+      if (shiny === 0 && row.shiny !== 0) return false;
       if (characteristicSet && !characteristicSet[row.characteristic]) return false;
       if (statMin || statMax) {
         for (let i = 0; i < 6; i++) {
@@ -102,7 +109,7 @@ function prepareFilter(filter) {
       return true;
     },
     matches(row) {
-      if (shiny !== 255 && !(shiny & row.shiny)) return false;
+      if (shiny !== 255 && shiny !== 0 && !(shiny & row.shiny)) return false;
       if (ability !== 255 && ability !== row.ability) return false;
       if (gender !== 255 && gender !== row.gender) return false;
       if (natureSet && !natureSet[row.nature]) return false;
@@ -154,7 +161,8 @@ function prepareQuery(query) {
 // use the public HP/Atk/Def/SpA/SpD/Spe order.
 const ivAt = (packed, i) => (packed >>> ((5 - i) * 5)) & 31;
 const hex32 = value => value.toString(16).toUpperCase().padStart(8, '0');
-const WORDS = 6;
+const WORDS = 8;
+const packStats = (stats, start) => stats[start] | (stats[start + 1] << 10) | (stats[start + 2] << 20);
 
 class Results {
   constructor(species) {
@@ -179,11 +187,17 @@ class Results {
     block[offset + 4] = row.nature | (row.characteristic << 5) | (row.shiny << 10)
       | (row.ability << 12) | (row.gender << 14) | (row.height << 16) | (row.weight << 24);
     block[offset + 5] = groups;
+    block[offset + 6] = packStats(row.stats, 0);
+    block[offset + 7] = packStats(row.stats, 3);
     this.size++;
   }
 
   word(index, field) {
     return this.blocks[Math.floor(index / BATCH_SIZE)][(index % BATCH_SIZE) * WORDS + field];
+  }
+
+  stat(index, stat) {
+    return (this.word(index, stat < 3 ? 6 : 7) >>> ((stat % 3) * 10)) & 1023;
   }
 
   at(index) {
@@ -195,6 +209,7 @@ class Results {
       ivs: Array.from({ length: 6 }, (_, i) => ivAt(packed, i)), ability: (traits >>> 12) & 3,
       gender: GENDER[(traits >>> 14) & 3], ec: hex32(this.word(index, 1)), pid: hex32(this.word(index, 2)),
       height: (traits >>> 16) & 255, weight: traits >>> 24,
+      stats: Array.from({ length: 6 }, (_, i) => this.stat(index, i)),
     };
     const groups = this.word(index, 5);
     if (groups) {
@@ -235,7 +250,10 @@ const SORT_KEYS = {
     return sum;
   }],
 };
-for (let i = 0; i < 6; i++) SORT_KEYS[`iv${i}`] = [1, (data, row) => ivAt(data.word(row, 3), i)];
+for (let i = 0; i < 6; i++) {
+  SORT_KEYS[`iv${i}`] = [1, (data, row) => ivAt(data.word(row, 3), i)];
+  SORT_KEYS[`stat${i}`] = [2, (data, row) => data.stat(row, i)];
+}
 
 // Stable radix sorting preserves ascending Adv for ties in both directions.
 // Yield during large sorts so cancellation and the desktop stay responsive.
@@ -284,12 +302,73 @@ function exportRow(row, separator) {
   return fields.join(separator);
 }
 
-function createStaticJobs({ createClient, emit, showSaveDialog }) {
+function normalizePreset(value) {
+  const { name, filter, groups } = object(value, '筛选方案');
+  const label = typeof name === 'string' ? name.trim() : '';
+  if (!label || label.length > 80) throw new Error('筛选方案名称需为 1–80 个字符。');
+  prepareFilter(filter);
+  if (groups !== undefined) {
+    if (!Array.isArray(groups) || groups.length > MAX_GROUPS) throw new Error(`筛选条件组最多 ${MAX_GROUPS} 组。`);
+    groups.forEach(prepareFilter);
+  }
+  return structuredClone({ name: label, filter, ...(groups !== undefined && { groups }) });
+}
+
+function createStaticJobs({ createClient, emit, showSaveDialog, writeClipboard,
+  loadPresets = () => undefined, persistPresets = () => {} }) {
   let current;
   let closed = false;
   let saving;
+  let copying;
+  let loadedPresets;
+  let presetQueue = Promise.resolve();
   const closingClients = new Set();
   const sorting = new Set();
+
+  function ensurePresets() {
+    loadedPresets ??= Promise.resolve().then(loadPresets).then(value => {
+      if (value === undefined || value === null) return [];
+      if (!Array.isArray(value) || value.length > 100) throw new Error('保存的筛选方案无效。');
+      return value.map(normalizePreset);
+    }).catch(error => {
+      loadedPresets = undefined;
+      throw error;
+    });
+    return loadedPresets;
+  }
+
+  async function getPresets() {
+    await presetQueue;
+    return structuredClone(await ensurePresets());
+  }
+
+  function updatePresets(update) {
+    const writing = presetQueue.then(async () => {
+      const next = update(await ensurePresets());
+      await persistPresets(structuredClone(next));
+      loadedPresets = Promise.resolve(next);
+      return structuredClone(next);
+    });
+    presetQueue = writing.catch(() => {});
+    return writing;
+  }
+
+  function savePreset(payload) {
+    const preset = normalizePreset(payload);
+    return updatePresets(previous => {
+      const index = previous.findIndex(entry => entry.name === preset.name);
+      if (index === -1 && previous.length >= 100) throw new Error('最多保留 100 个筛选方案。');
+      const next = previous.slice();
+      if (index === -1) next.push(preset);
+      else next[index] = preset;
+      return next;
+    });
+  }
+
+  function deletePreset({ name }) {
+    if (typeof name !== 'string' || !name.trim()) throw new Error('筛选方案名称无效。');
+    return updatePresets(previous => previous.filter(entry => entry.name !== name.trim()));
+  }
 
   function progress(job, fields = {}) {
     if (closed || current !== job) return;
@@ -340,6 +419,7 @@ function createStaticJobs({ createClient, emit, showSaveDialog }) {
             if (query.groups[i].matches(row)) matchedGroups |= 1 << i;
           }
           if (query.groups.length && !matchedGroups) continue;
+          if (job.data.size === MAX_RESULTS) job.scanned = row.advances - query.initialAdvances + 1;
           job.data.push(row, matchedGroups);
         }
         scanned += count;
@@ -365,6 +445,7 @@ function createStaticJobs({ createClient, emit, showSaveDialog }) {
 
   function cancelJob(job) {
     if (saving?.job === job) saving.cancelled = true;
+    if (copying?.job === job) copying.cancelled = true;
     if (job?.status !== 'running') return;
     job.status = 'cancelled';
     const matched = job.data.size;
@@ -511,6 +592,45 @@ function createStaticJobs({ createClient, emit, showSaveDialog }) {
     }
   }
 
+  async function copy({ jobId, adv } = {}) {
+    const job = current;
+    if (closed || job?.id !== jobId || job?.status !== 'done') throw new Error('只有已完成的定点查询可以复制。');
+    if (copying) throw new Error('已有定点结果正在复制。');
+    const data = job.data;
+    let first = 0;
+    let end = data.size;
+    if (adv !== undefined) {
+      integer(adv, 0, Number.MAX_SAFE_INTEGER, '选中帧');
+      let low = 0;
+      let high = end;
+      while (low < high) {
+        const middle = Math.floor((low + high) / 2);
+        if (data.word(middle, 0) < adv) low = middle + 1;
+        else high = middle;
+      }
+      if (low === end || data.word(low, 0) !== adv) throw new Error('选中的 Adv 不存在。');
+      first = low;
+      end = low + 1;
+    }
+    const operation = { job, cancelled: false };
+    copying = operation;
+    try {
+      let text = `${EXPORT_HEADERS.join('\t')}\r\n`;
+      for (let i = first; i < end; i++) {
+        text += `${exportRow(data.at(i), '\t')}\r\n`;
+        if (text.length > 32_000_000) throw new Error('定点结果超出剪贴板容量，请使用文件导出。');
+        if ((i - first + 1) % 1024 === 0) {
+          await yieldNow();
+          if (closed || operation.cancelled || current !== job) return { cancelled: true };
+        }
+      }
+      writeClipboard(text);
+      return { rows: end - first };
+    } finally {
+      if (copying === operation) copying = undefined;
+    }
+  }
+
   async function close() {
     if (!closed) {
       closed = true;
@@ -518,10 +638,10 @@ function createStaticJobs({ createClient, emit, showSaveDialog }) {
       if (current) cancelJob(current);
       current = undefined;
     }
-    await Promise.allSettled([...closingClients, ...sorting, saving?.writing]);
+    await Promise.allSettled([...closingClients, ...sorting, saving?.writing, presetQueue]);
   }
 
-  return { generate, cancel, page, export: exportResults, close };
+  return { generate, cancel, page, export: exportResults, copy, getPresets, savePreset, deletePreset, close };
 }
 
 module.exports = { createStaticJobs, prepareFilter };

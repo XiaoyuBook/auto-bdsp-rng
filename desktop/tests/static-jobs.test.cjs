@@ -6,7 +6,7 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { setImmediate: yieldNow } = require('node:timers/promises');
 const { RuntimeClient, runtimeExecutable } = require('../runtime-client.cjs');
-const { createStaticJobs } = require('../static-jobs.cjs');
+const { createStaticJobs, prepareFilter } = require('../static-jobs.cjs');
 
 const QUERY = {
   seed0: '1234567887654321', seed1: '8765432112345678', species: 387,
@@ -39,11 +39,11 @@ function deferred() {
   return { promise, resolve };
 }
 
-function service(t, createClient, showSaveDialog = async () => ({ canceled: true })) {
+function service(t, createClient, showSaveDialog = async () => ({ canceled: true }), adapters = {}) {
   const done = new Map();
   const events = [];
   const jobs = createStaticJobs({
-    createClient, showSaveDialog,
+    createClient, showSaveDialog, ...adapters,
     emit(event) {
       events.push(event);
       if (event.done) done.get(event.jobId)?.resolve(event);
@@ -330,4 +330,43 @@ test('commit failure preserves existing destination content and removes temporar
   await assert.rejects(jobs.export({ jobId: job.jobId, format: 'csv' }));
   assert.deepEqual(await readdir(dir), ['existing.csv']);
   assert.equal(await readFile(nested, 'utf8'), 'original');
+});
+
+
+test('copies selected Adv from the 205-row final page and all rows in generated order with real stats', nativeOptions, async t => {
+  let clipboard = '';
+  const { jobs, generate } = service(t, nativeClient, undefined, { writeClipboard: value => { clipboard = value; } });
+  const job = generate({ extraAdv: 204 });
+  assert.equal((await job.completion).matched, 205);
+  const last = await page(jobs, job.jobId, { offset: 200 });
+  assert.deepEqual(last.rows.map(record => record.adv), [200, 201, 202, 203, 204]);
+  const first = (await page(jobs, job.jobId)).rows[0];
+  assert.deepEqual(first.stats, [20, 12, 12, 11, 12, 8]);
+  assert.deepEqual(await jobs.copy({ jobId: job.jobId, adv: 204 }), { rows: 1 });
+  assert.deepEqual(clipboard.trimEnd().split('\r\n').slice(1).map(line => Number(line.split('\t')[0])), [204]);
+  assert.deepEqual(await jobs.copy({ jobId: job.jobId }), { rows: 205 });
+  assert.deepEqual(clipboard.trimEnd().split('\r\n').slice(1).map(line => Number(line.split('\t')[0])),
+    Array.from({ length: 205 }, (_, i) => i));
+});
+
+test('loads, replaces and deletes saved filter presets and prefers raw characteristic IDs', async t => {
+  const none = prepareFilter({ shiny: 'none', gender: 'genderless', ability: 2, characteristics: ['坏数据'], characteristicIds: [26] });
+  const accepted = row(0, { shiny: 0, gender: 2, ability: 2, characteristic: 26 });
+  assert.equal(none.matches(accepted), true);
+  assert.equal(none.matches({ ...accepted, shiny: 1 }), false);
+  assert.equal(none.matches({ ...accepted, characteristic: 29 }), false);
+  assert.equal(prepareFilter({ characteristics: ['有一点点爱慕虚荣'] }).matches(accepted), true);
+  assert.throws(() => prepareFilter({ characteristicIds: [30] }), /个性/);
+  let stored;
+  const adapters = { loadPresets: () => stored, persistPresets: value => { stored = value; } };
+  const { jobs } = service(t, undefined, undefined, adapters);
+  const saved = { name: '能力筛选', filter: { statMin: [20, null, null, null, null, null] }, groups: [{ shiny: 'square' }] };
+  assert.deepEqual(await jobs.getPresets(), []);
+  assert.deepEqual(await jobs.savePreset(saved), [saved]);
+  const { jobs: restarted } = service(t, undefined, undefined, adapters);
+  assert.deepEqual(await restarted.getPresets(), [saved]);
+  const modified = { ...saved, groups: [] };
+  assert.deepEqual(await restarted.savePreset(modified), [modified]);
+  assert.deepEqual(await restarted.deletePreset({ name: saved.name }), []);
+  assert.deepEqual(stored, []);
 });

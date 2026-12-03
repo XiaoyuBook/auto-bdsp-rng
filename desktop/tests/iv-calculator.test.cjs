@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { calculateIvs } = require('../iv-calculator.cjs');
+const { calculateIvs, listIvSpecies } = require('../iv-calculator.cjs');
 
 const PIKACHU_BASE = [35, 55, 40, 50, 50, 90];
 const DEFAULT = {
@@ -117,4 +117,35 @@ test('propagates native errors and rejects missing or malformed native base stat
   await assert.rejects(calculateIvs({ call: async () => { throw nativeError; } }, DEFAULT), (error) => error === nativeError);
   await assert.rejects(calculateIvs({ call: async () => ({ possible: false }) }, DEFAULT), { code: 'RUNTIME_PROTOCOL_ERROR' });
   await assert.rejects(calculateIvs(mockRuntime([0, 55, 40, 50, 50, 90]), DEFAULT), { code: 'RUNTIME_PROTOCOL_ERROR' });
+});
+
+
+const PIKACHU_OBSERVATION = { level: 50, stats: [95, 60, 45, 55, 55, 95] };
+const PIKACHU = { species: 25, nature: '勤奋', observations: [PIKACHU_OBSERVATION] };
+
+test('offline catalog includes all 493 form-0 BDSP species and Pikachu IVs and next levels', async () => {
+  const catalog = listIvSpecies();
+  assert.equal(catalog.length, 493);
+  assert.deepEqual(catalog.map(row => row.id), Array.from({ length: 493 }, (_, i) => i + 1));
+  assert.deepEqual(catalog[24], { id: 25, name: '皮卡丘' });
+  assert.deepEqual(catalog[492], { id: 493, name: '阿尔宙斯' });
+  assert.deepEqual(await calculateIvs(null, PIKACHU), [{
+    nature: '勤奋', ranges: Array(6).fill([0, 1]), values: Array(6).fill([0, 1]),
+    nextLevels: [51, 55, 51, 100, 100, 51],
+  }]);
+  assert.ok((await calculateIvs(null, { ...PIKACHU, nature: null })).some(result => result.nature === '勤奋'));
+  assert.deepEqual(await calculateIvs(null, { ...PIKACHU, observations: [
+    PIKACHU_OBSERVATION, { level: 51, stats: [97, 61, 45, 56, 56, 97] },
+  ] }), [{
+    nature: '勤奋', ranges: [[1, 1], [0, 1], [0, 0], [0, 1], [0, 1], [1, 1]],
+    values: [[1], [0, 1], [0], [0, 1], [0, 1], [1]], nextLevels: [null, 55, null, 100, 100, null],
+  }]);
+});
+
+test('characteristic and Hidden Power constrain the same IV tuple before projecting', async () => {
+  const [fight] = await calculateIvs(null, { ...PIKACHU, characteristic: '经常睡午觉', hiddenPower: '格斗' });
+  assert.deepEqual(fight.values, [[1], [0, 1], [0], [0], [0], [0]]);
+  const [dark] = await calculateIvs(null, { ...PIKACHU, characteristic: 1, hiddenPower: 15 });
+  assert.deepEqual(dark.values, Array(6).fill([1]));
+  assert.deepEqual(await calculateIvs(null, { ...PIKACHU, characteristic: 0, hiddenPower: 15 }), []);
 });

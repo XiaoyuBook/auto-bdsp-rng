@@ -177,6 +177,7 @@ test('native export snapshots the filtered scope and atomically replaces a confi
   log(emit, 'below export threshold', 'info', 'hunt', 1);
   assert.deepEqual(await service.request('logs.export', { runId: 'hunt', round: 1, minLevel: 'warn' }, parent),
     { path: target, rows: 1 });
+  await service.flush();
   assert.equal(await fs.readFile(target, 'utf8'), '1970-01-01T00:00:00.000Z [WARN] [hunt] [hunt #1] 中文警告\r\n');
   assert.deepEqual(await fs.readdir(root), ['existing.txt', 'logs']);
 });
@@ -204,4 +205,192 @@ test('export cancellation, write failure and replace failure preserve the old fi
     assert.equal(await fs.readFile(target, 'utf8'), 'old data');
     assert.deepEqual(await fs.readdir(root), ['existing.txt']);
   }
+});
+
+
+test('cross-page search and round transfers cover late candidates and preserve evidence', async t => {
+  const root = await temporaryDirectory(t);
+  const target = path.join(root, 'records.csv');
+  const clipboard = [];
+  const { service, emit } = fixture({ showSaveDialog: async () => ({ filePath: target }), writeClipboard: text => clipboard.push(text) });
+  const targetConfig = { species: 387, groups: [{ nature: '勤奋' }, { shiny: 'star' }] };
+  const selected = { ...round('hunt-205', 2), seed0: '1234567887654321', seed1: '8765432112345678',
+    lockedAdv: 203, candidateCount: 205, frozen: { ...round().frozen, target: targetConfig } };
+  const empty = { ...round(selected.runId), outcome: 'noCandidate' };
+  const other = { ...round('another-run'), outcome: 'stopped' };
+  for (const summary of [selected, empty, other]) emit({ type: 'round.started', summary });
+  const rows = Array.from({ length: 205 }, (_, adv) => ({
+    id: `2:${adv}`, adv, pid: adv === 203 ? '0xFEDCBD00' : `ABCDE${adv}`, nature: adv === 203 ? '勤奋' : '怕寂寞',
+  }));
+  service.setCandidates({ ...selected, rows: rows.slice(200), append: true });
+  service.setCandidates({ ...selected, rows: rows.slice(0, 100), append: true });
+  service.setCandidates({ ...selected, rows: rows.slice(100, 200), append: true });
+  const matched = { ...rows[203], tags: ['locked', 'matched', 'synced'], matchedGroups: [0, 1], syncSource: 'sync' };
+  const secondMatch = { ...rows[204], tags: ['matched'], syncSource: 'no_sync' };
+  service.setCandidates({ ...selected, rows: [matched, secondMatch], append: true });
+  assert.equal((await service.request('records.candidates', { ...selected, offset: 200 })).rows.length, 5);
+  const multiple = await service.request('records.candidates', { ...selected, offset: 203 });
+  assert.deepEqual(multiple.rows.map(row => row.tags.includes('matched') && !row.tags.includes('unique')), [true, true]);
+  for (const q of ['fedcbd00', ' 0xFEDCBD00 ', '203', '勤奋']) {
+    const candidates = await service.request('records.candidates', { ...selected, q, offset: 0, limit: 100 });
+    assert.equal(candidates.total, 1);
+    assert.deepEqual(candidates.rows, [matched]);
+  }
+  const lookup = await service.request('records.candidates', { ...selected, candidateId: matched.id, q: 'irrelevant' });
+  assert.equal(lookup.foundIndex, 203);
+  assert.equal(lookup.total, 205);
+  // Authoritative upserts remove stale reverse tags as well as adding a unique tag.
+  const unique = { ...matched, tags: [...matched.tags, 'unique'] };
+  service.setCandidates({ ...selected, rows: [unique, { ...secondMatch, tags: [] }], append: true });
+  const report = { runId: selected.runId, round: selected.round, code: 'reverseGuard', inputsStopped: true, framePreserved: false,
+    candidateIds: [matched.id], detail: '控制器已停止输入，未保存画面' };
+  emit({ type: 'run.stopped', report });
+  assert.deepEqual(await service.request('records.stopReport', selected), report);
+
+  assert.deepEqual(await service.request('records.copy', { ...selected, candidateId: matched.id }), { rows: 1 });
+  assert.deepEqual(await service.request('records.copy', selected), { rows: 205 });
+  assert.deepEqual(await service.request('records.copy', { runId: selected.runId }), { rows: 206 });
+  assert.deepEqual(await service.request('records.copy'), { rows: 207 });
+  assert.match(clipboard[0], /FEDCBD00.*sync\tunique/);
+  assert.match(clipboard[3], /another-run/);
+  assert.deepEqual(await service.request('records.export'), { path: target, rows: 207 });
+  const csv = await fs.readFile(target, 'utf8');
+  const lines = csv.trimEnd().split('\r\n');
+  assert.equal(lines.length, 208);
+  assert.match(lines[0], /^\uFEFFrunId,round,/);
+  assert.match(lines[1], /1234567887654321,8765432112345678,.*387/);
+  assert.match(lines[204], /FEDCBD00.*"\[0,1\]",sync,unique.*reverseGuard,控制器已停止输入，未保存画面,true,false,/);
+  assert.match(lines[205], /2:204,204,/);
+  assert.match(lines[206], /^hunt-205,1,.*noCandidate/);
+  assert.match(lines[207], /^another-run,1,/);
+});
+
+test('canceling transfer or clearing while the save dialog is open keeps existing output', async t => {
+  const root = await temporaryDirectory(t);
+  const target = path.join(root, 'records.csv');
+  await fs.writeFile(target, 'existing');
+  let clipboard = 'old clipboard';
+  let canSave = false;
+  const { service, emit } = fixture({ writeClipboard: text => { clipboard = text; }, showSaveDialog: async () => {
+    if (!canSave) return { canceled: true, filePath: target };
+    await service.request('records.clear');
+    return { filePath: target };
+  } });
+  const summary = round();
+  emit({ type: 'round.started', summary });
+  assert.deepEqual(await service.request('records.export', summary), { rows: 0, cancelled: true });
+  canSave = true;
+  assert.deepEqual(await service.request('records.export', summary), { rows: 0, cancelled: true });
+  assert.equal(await fs.readFile(target, 'utf8'), 'existing');
+  emit({ type: 'round.started', summary: round(summary.runId, 2) });
+  const pending = service.request('records.copy');
+  await service.request('records.clear');
+  assert.deepEqual(await pending, { rows: 0, cancelled: true });
+  assert.equal(clipboard, 'old clipboard');
+});
+
+test('the session retains 10,000 logs and afterId only limits the requested view', async () => {
+  const { service, emit } = fixture();
+  for (let id = 1; id <= 1001; id++) log(emit, `line ${id}`, id === 1 ? 'warn' : 'info', 'hunt', 1);
+  assert.equal((await service.request('logs.query', { minLevel: 'warn', level: 'warn' }))[0].id, 1);
+  assert.equal((await service.request('logs.query', { limit: 10_000 })).length, 1001);
+  assert.deepEqual((await service.request('logs.query', { afterId: 1000 })).map(row => row.id), [1001]);
+  for (let id = 1002; id <= 10002; id++) log(emit, `line ${id}`);
+  const retained = await service.request('logs.query', { limit: 20_000 });
+  assert.equal(retained.length, 10_000);
+  assert.equal(retained[0].id, 3);
+  assert.equal(retained.at(-1).id, 10002);
+  assert.deepEqual(await service.request('logs.query', { afterId: 10002 }), []);
+  assert.equal((await service.request('logs.query', { limit: 10_000 })).length, 10_000);
+});
+
+test('daily files use local dates, append across app restarts, and retain seven calendar days', async t => {
+  const logDirectory = await temporaryDirectory(t);
+  let now = new Date(2026, 5, 11, 23, 59, 59, 900).getTime();
+  const seenFolders = [];
+  const settingsFile = path.join(logDirectory, 'settings.json');
+  const options = {
+    clock: () => now, logDirectory, openFolder: async directory => { seenFolders.push(directory); return ''; },
+    async loadSettings() {
+      try { return JSON.parse(await fs.readFile(settingsFile, 'utf8')); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+    },
+    saveSettings: value => fs.writeFile(settingsFile, JSON.stringify(value), 'utf8'),
+  };
+  for (const name of ['run_2026-06-04.log', 'run_2026-06-05.log', 'run_2026-06-06.log', 'run_2026-06-13.log',
+    'run_2026-02-31.log', 'notes.log']) await fs.writeFile(path.join(logDirectory, name), 'keep contents');
+  await fs.mkdir(path.join(logDirectory, 'run_2026-05-01.log'));
+  const first = fixture(options);
+  assert.deepEqual(await first.service.request('logs.settings'), { autoSave: true, logDirectory });
+  first.emit({ type: 'log', entry: { source: 'hunt', level: 'warn', text: '午夜前\n完整多行', runId: 'hunt', round: 2 } });
+  await first.service.flush();
+  assert.ok(!(await fs.readdir(logDirectory)).includes('run_2026-06-04.log'));
+  assert.ok((await fs.readdir(logDirectory)).includes('run_2026-06-05.log'));
+  now = new Date(2026, 5, 12, 0, 0, 0, 100).getTime();
+  const second = fixture(options);
+  for (const [instance, text] of [[first, 'after midnight'], [second, 'same day, next launch']]) {
+    instance.emit({ type: 'log', entry: { source: 'app', level: 'info', text } });
+    await instance.service.flush();
+  }
+  const firstDay = await fs.readFile(path.join(logDirectory, 'run_2026-06-11.log'), 'utf8');
+  assert.equal(firstDay, '2026-06-11 23:59:59.900 [WARN] [hunt] [hunt #2] 午夜前\n2026-06-11 23:59:59.900 [WARN] [hunt] [hunt #2] 完整多行\n');
+  const secondDay = path.join(logDirectory, 'run_2026-06-12.log');
+  const dayText = await fs.readFile(secondDay, 'utf8');
+  assert.match(dayText, /2026-06-12 00:00:00.100 \[INFO\] \[app\] after midnight\n.*same day, next launch\n/);
+  assert.deepEqual(await fs.readdir(logDirectory), ['notes.log', 'run_2026-02-31.log', 'run_2026-05-01.log',
+    'run_2026-06-06.log', 'run_2026-06-11.log', 'run_2026-06-12.log']);
+  assert.deepEqual(await second.service.request('logs.openFolder'), { path: logDirectory });
+  assert.deepEqual(seenFolders, [logDirectory]);
+  await second.service.request('logs.saveSettings', { autoSave: false });
+  const disabled = fixture(options);
+  assert.deepEqual(await disabled.service.request('logs.settings'), { autoSave: false, logDirectory });
+  log(disabled.emit, 'retained in session only');
+  await disabled.service.flush();
+  assert.equal((await disabled.service.request('logs.query'))[0].text, 'retained in session only');
+  assert.equal(await fs.readFile(secondDay, 'utf8'), dayText);
+  await disabled.service.request('logs.saveSettings', { autoSave: true });
+  disabled.emit({ type: 'log', entry: { source: 'app', level: 'info', text: 'enabled again' } });
+  await disabled.service.flush();
+  assert.match(await fs.readFile(secondDay, 'utf8'), /enabled again/);
+});
+
+test('daily append failure pauses disk saving while session logging continues and can be enabled again', async t => {
+  const logDirectory = await temporaryDirectory(t);
+  let fail = true;
+  const fileSystem = { ...fs, async appendFile(...args) {
+    if (fail) throw new Error('mock disk full');
+    return fs.appendFile(...args);
+  } };
+  const { service, emit } = fixture({ fileSystem, logDirectory, clock: () => new Date(2026, 5, 12).getTime() });
+  log(emit, 'survives disk failure');
+  await service.flush();
+  const stopped = await service.request('logs.settings');
+  assert.equal(stopped.autoSave, false);
+  assert.match(stopped.error, /mock disk full/);
+  assert.equal((await service.request('logs.query'))[0].text, 'survives disk failure');
+  fail = false;
+  assert.deepEqual(await service.request('logs.saveSettings', { autoSave: true }), { autoSave: true, logDirectory });
+  log(emit, 'after retry');
+  await service.flush();
+  assert.match(await fs.readFile(path.join(logDirectory, 'run_2026-06-12.log'), 'utf8'), /after retry/);
+});
+
+
+test('new windows replay current capture and controller output without retaining disconnected hardware state', () => {
+  const session = createSession('0.1.0');
+  const connected = { video: { status: 'connected', sourceId: 'camera-1' },
+    easycon: { status: 'connected', port: 'COM1' }, ports: [], cameras: [] };
+  const live = { type: 'capture.live', active: true, mode: 'seed', seed0: '1234', seed1: '5678', adv: 10, measuredAt: 0 };
+  const controls = { type: 'controller.output', buttons: ['A'], sticks: { LS: { x: 128, y: 128 }, RS: { x: 128, y: 128 } } };
+  session.publish({ type: 'devices', devices: connected });
+  session.publish(live);
+  session.publish(controls);
+  session.publish({ type: 'device.status', devices: { ...connected, easycon: { ...connected.easycon, busyBy: 'editor' } } });
+  assert.deepEqual(session.snapshot().events.slice(-2), [controls, live]);
+  const paused = { ...live, active: false };
+  session.publish(paused);
+  assert.deepEqual(session.snapshot().events.at(-1), paused);
+  session.publish({ type: 'device.status', devices: { ...connected,
+    video: { ...connected.video, sourceId: 'camera-2' }, easycon: { status: 'disconnected' } } });
+  assert.deepEqual(session.snapshot().events.map(event => event.type), ['hello', 'devices']);
 });
