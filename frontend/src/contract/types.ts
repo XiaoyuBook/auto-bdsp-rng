@@ -31,6 +31,8 @@ export type LinkStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
 export interface VideoState {
   status: LinkStatus;
   device?: string;
+  /** 每次打开视频源时分配的会话标识。 */
+  sourceId?: string;
   api?: 'mf' | 'dshow' | 'auto' | 'obs';
   sourceWidth?: number;
   sourceHeight?: number;
@@ -54,6 +56,8 @@ export interface Devices {
 /** 预览帧。url 可以是 blob:/http:/data: 任一可被 <img> 加载的地址 */
 export interface PreviewFrame {
   frameId: number;
+  /** 与原始帧缓存中的来源会话一致。 */
+  sourceId?: string;
   ts: number;
   url: string;
   sourceWidth: number;
@@ -117,8 +121,9 @@ export interface SeedConfig {
 export interface TemplateDraft {
   /** 后端分配的草稿 id；保存配置时提交 */
   draftId: string;
-  /** 截取所用的帧 */
+  /** 截取所用的原始帧及其来源会话。 */
   frameId: number;
+  sourceId?: string;
   /** 在该帧中的位置（源像素） */
   rect: Rect;
   /** 只含游戏像素的模板图（原始分辨率） */
@@ -252,7 +257,7 @@ export interface Candidate {
   nature: string;
   characteristic?: string;
   ivs: number[];
-  ability: 0 | 1;
+  ability: 0 | 1 | 2;
   gender: 'male' | 'female' | 'genderless';
   ec: string;
   pid: string;
@@ -383,8 +388,10 @@ export interface TidRow { adv: number; tid: number; sid: number; tsv: number; di
 
 // ───────────────────────── 事件（后端 → 前端） ─────────────────────────
 export type BackendEvent =
-  | { type: 'hello'; sample: boolean; version: string }
+  | { type: 'hello'; sample: boolean; version: string; runtimeError?: string }
   | { type: 'devices'; devices: Devices }
+  | { type: 'device.status'; devices: Devices }
+  | { type: 'frame.clear' }
   | { type: 'frame'; frame: PreviewFrame }
   | { type: 'overlay'; overlay: VideoOverlay }
   | { type: 'log'; entry: LogEntry }
@@ -401,23 +408,26 @@ export type BackendEvent =
   | { type: 'tid.rows'; runId: string; round: number; total: number; matches: number[] }
   | { type: 'run.stopping'; runId: string; by: 'user' | 'system' }
   | { type: 'run.stopped'; report: StopReport }
-  | { type: 'capture.progress'; done: number; total: number; mode: 'seed' | 'tid' | 'correction' }
+  | { type: 'capture.progress'; runId?: string; round?: number; done: number; total: number; mode: 'seed' | 'tid' | 'correction' }
   | { type: 'capture.result'; seed0?: string; seed1?: string; seeds?: string[]; adv?: number; ok: boolean; message: string }
   | { type: 'script.state'; state: ScriptRunState }
   /** 录制中每产生一条命令（含前置 WAIT）推送一次，前端追加到草稿末尾 */
   | { type: 'script.recorded'; lines: string[] }
-  | { type: 'static.progress'; jobId: string; scanned: number; range: number; matched: number; done: boolean; cancelled?: boolean }
+  | { type: 'static.progress'; jobId: string; scanned: number; range: number; matched: number; done: boolean; cancelled?: boolean; error?: string }
   /** 下轮 delay 预计值变化（新样本、改策略、划除样本） */
   | { type: 'delay.estimate'; species: number; nextEstimate: number; reason: string }
   | { type: 'notice'; tone: 'info' | 'warn' | 'error' | 'good'; text: string };
 
 export interface ScriptRunState {
   status: 'idle' | 'running' | 'pausing' | 'paused' | 'stopping' | 'error';
+  /** false 表示当前脚本的执行器不支持暂停。 */
+  canPause?: boolean;
   line?: number;
   file?: string;
   action?: string;
   waitLeftMs?: number;
-  loop?: { i: number; n: number };
+  loop?: { i: number; n: number; line?: number };
+  caller?: { line: number };
   error?: { line: number; file: string; message: string };
   recording?: 'off' | 'on' | 'paused';
 }
@@ -431,9 +441,15 @@ export interface StaticQuery {
   offset: number;
   species: number;
   lead: 'none' | 'synchronize' | 'cuteCharm';
+  /** 迷人之躯生效时的队首性别；未填写时默认为雌性。 */
+  leadGender?: 'male' | 'female';
   syncNature?: string;
   filter: TargetFilter;
+  /** 公共筛选 filter 必须满足。非空时还需至少满足其中一组。 */
+  groups?: TargetFilter[];
 }
+export type StaticSortKey = 'adv' | 'shiny' | 'nature' | 'ivsum' | `iv${0 | 1 | 2 | 3 | 4 | 5}` | 'height' | 'weight';
+export interface StaticSort { key: StaticSortKey; dir: 1 | -1 }
 export interface StaticRow extends Omit<Candidate, 'id' | 'tags'> {}
 export interface StaticPage {
   jobId: string;
@@ -444,10 +460,19 @@ export interface StaticPage {
 }
 
 export interface Commands {
+  'devices.list': { req: { api?: VideoState['api'] }; res: Devices };
+  'devices.pinFrame': { req: { frameId: number; sourceId?: string }; res: void };
   'devices.connectVideo': { req: { device: string; api: VideoState['api'] }; res: void };
+  'devices.reconnectVideo': { req: { device?: string; api?: VideoState['api'] }; res: void };
   'devices.disconnectVideo': { req: {}; res: void };
   'devices.connectEasyCon': { req: { port: string }; res: void };
+  'devices.reconnectEasyCon': { req: { port?: string }; res: void };
   'devices.disconnectEasyCon': { req: {}; res: void };
+
+  'controller.key': { req: { key: string; pressed: boolean }; res: void };
+  'controller.release': { req: {}; res: void };
+  'controller.getKeymap': { req: {}; res: { mapping: Record<string, string> } };
+  'controller.saveKeymap': { req: { mapping: Record<string, string> }; res: { mapping: Record<string, string> } };
 
   'config.listSeed': { req: {}; res: SeedConfig[] };
   /**
@@ -457,7 +482,7 @@ export interface Commands {
    */
   'config.saveSeed': { req: { config: SeedConfig; mode: 'create' | 'update'; templateDraftId?: string; copyTemplateFrom?: string }; res: SeedConfig };
   /** 从指定帧的原始画面截取模板，返回草稿（不改变任何已保存配置） */
-  'config.captureTemplate': { req: { configId: string; rect: Rect; frameId: number }; res: TemplateDraft };
+  'config.captureTemplate': { req: { configId: string; rect: Rect; frameId: number; sourceId?: string }; res: TemplateDraft };
   /** 编辑期临时应用 ROI / 阈值 / 草稿模板以获得匹配反馈（不落盘）；clear 恢复生效配置 */
   'config.previewRoi': { req: SeedPreview; res: void };
 
@@ -472,7 +497,7 @@ export interface Commands {
 
   'hunt.getConfig': { req: {}; res: HuntConfig };
   'hunt.saveConfig': { req: { config: HuntConfig }; res: void };
-  /** 配置变更后请求重算检查项，结果以 preflight 事件回传 */
+  /** 重算本次配置的检查项，启动按钮使用此请求的返回值。 */
   'hunt.preflight': { req: { config: HuntConfig }; res: PreflightItem[] };
   'hunt.start': { req: { config: HuntConfig }; res: { runId: string } };
   'tid.getConfig': { req: {}; res: TidConfig };
@@ -483,28 +508,37 @@ export interface Commands {
   'task.stop': { req: { runId: string }; res: void };
 
   'records.rounds': { req: { runId?: string }; res: RoundSummary[] };
-  'records.candidates': { req: { runId: string; round: number; offset: number; limit: number }; res: { total: number; rows: Candidate[] } };
+  'records.candidates': { req: { runId: string; round: number; offset: number; limit: number; candidateId?: string }; res: { total: number; rows: Candidate[]; foundIndex?: number } };
+  'records.clear': { req: { runId?: string }; res: { cleared: number } };
+  'records.stopReport': { req: { runId: string; round: number }; res: StopReport | null };
   'records.timeline': { req: { runId: string; round: number }; res: TimelineItem[] };
+  'logs.export': { req: { runId?: string; round?: number; sources?: LogSource[]; minLevel?: Level; q?: string; limit?: number }; res: { path: string; rows: number } | { cancelled: true } };
   'logs.query': { req: { runId?: string; round?: number; sources?: LogSource[]; minLevel?: Level; q?: string; limit: number }; res: LogEntry[] };
 
   'static.generate': { req: { query: StaticQuery }; res: { jobId: string } };
   'static.cancel': { req: { jobId: string }; res: void };
-  'static.page': { req: { jobId: string; offset: number; limit: number; sort?: { key: keyof StaticRow; dir: 1 | -1 }; findPrefix?: string }; res: StaticPage & { foundIndex?: number } };
+  'static.page': { req: { jobId: string; offset: number; limit: number; sort?: StaticSort; findPrefix?: string }; res: StaticPage & { foundIndex?: number } };
   /** 导出完整结果；真实后端弹出系统保存框并返回文件路径。样例实现直接下载 */
-  'static.export': { req: { jobId: string; format: 'csv' | 'txt' }; res: { path: string; rows: number } };
+  'static.export': { req: { jobId: string; format: 'csv' | 'txt' }; res: { path: string; rows: number } | { cancelled: true } };
 
   'capture.start': { req: { configId: string; mode: 'seed' | 'tid' }; res: void };
   'capture.correct': { req: { configId: string; seed0: string; seed1: string; maxAdv: number; npcMode: 'normal' | 'onePkNpc' }; res: void };
   'capture.stop': { req: {}; res: void };
 
   'ocr.regions': { req: {}; res: OcrRegion[] };
-  'ocr.setRegion': { req: { id: string; rect: Rect }; res: void };
-  'ocr.test': { req: { id: string }; res: { text: string; ok: boolean } };
+  'ocr.setRegion': { req: { id: string; rect: Rect; frameId?: number; sourceId?: string }; res: void };
+  'ocr.test': { req: { id: string; frameId?: number; sourceId?: string }; res: { text: string; ok: boolean } };
 
   'iv.calc': { req: { species: number; level: number; nature: string | null; stats: number[]; evs: number[] }; res: Array<{ nature: string; ranges: Array<[number, number]> }> };
 
-  'app.checkUpdate': { req: {}; res: { latest: string; current: string; hasUpdate: boolean; notes: string } };
-  'notify.test': { req: {}; res: { ok: boolean } };
+  'app.getInfo': { req: {}; res: { name: string; version: string; isPackaged: boolean } };
+  'app.openLogs': { req: {}; res: { ok: true } };
+  'app.openGuide': { req: {}; res: { ok: true } };
+  'app.openRelease': { req: {}; res: { ok: true } };
+  'app.checkUpdate': { req: {}; res: { latest: string; current: string; hasUpdate: boolean; notes: string; error?: string } };
+  'notify.getSettings': { req: {}; res: { enabled: boolean } };
+  'notify.saveSettings': { req: { enabled: boolean }; res: { enabled: boolean } };
+  'notify.test': { req: {}; res: { ok: boolean; error?: string } };
 }
 
 export interface OcrRegion { id: string; label: string; group: 'pokemon' | 'shiny' | 'tid'; rect: Rect; isDefault: boolean; lastResult?: string }

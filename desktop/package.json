@@ -1,0 +1,22 @@
+{
+  "name": "auto-bdsp-rng-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "main": "main.cjs",
+  "description": "Windows desktop host for the Auto BDSP RNG console",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "node scripts/launch.cjs",
+    "start": "node scripts/launch.cjs",
+    "build": "npm --prefix ../frontend run build",
+    "test": "node --test --test-concurrency=1 tests/*.test.cjs",
+    "test:electron": "node tests/run-electron.cjs",
+    "runtime:prepare": "node scripts/prepare-runtime.cjs",
+    "package:win": "node scripts/package-win.cjs"
+  },
+  "devDependencies": {
+    "electron": "44.4.3"
+  }
+}

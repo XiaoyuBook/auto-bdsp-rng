@@ -1,0 +1,193 @@
+const { candidate } = require('./hunt-search.cjs');
+
+const phases = {
+  运行测种脚本: 'seedScript', 捕获Seed: 'capture', 搜索目标: 'search', 决策过帧: 'search',
+  运行过帧脚本: 'advance', 运行过场脚本: 'transition', 校正位置: 'correction', 最终校准: 'correction',
+  等待触发: 'waitTrigger', 动态调整闪帧: 'waitTrigger', 运行撞闪脚本: 'shiny',
+  运行逃跑脚本: 'escape', 反查个体: 'reverse',
+};
+const labels = {
+  user: '已停止', completed: '自动流程完成', reverseGuard: '反查唯一候选为闪光',
+  shinyFound: '已判定出闪', starterShiny: '御三家疑似出闪', starterUnknown: '请确认御三家结果',
+  sameSeedNoCandidate: '重复捕获相同 Seed', missedTrigger: '错过触发时机',
+  deviceLost: '设备已断开', scriptError: '自动流程执行失败',
+};
+
+function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, now = Date.now, hasVideo = () => true }) {
+  let summary, last, phase = 'idle', baseAdv = 0, npc = 0, nextDelay = frozen.delay;
+  let rows = new Map(), lockedId, guard, interval, terminalKind, timelineId = 0;
+  const species = config.target.species;
+  const round = () => summary?.round ?? 0;
+  const publishRound = (type = 'round.updated') => emit({ type, summary: structuredClone(summary) });
+  function updateRound(values) {
+    if (!summary) return;
+    Object.assign(summary, values);
+    publishRound();
+  }
+  function timeline(text, kind = 'info', data) {
+    if (!round() || !text) return;
+    emit({ type: 'timeline', item: { id: ++timelineId, ts: now(), runId, round: round(), phase, kind, text, ...(data ? { data } : {}) } });
+  }
+  function log(text, level = 'info') {
+    if (text) emit({ type: 'log', entry: { runId, ...(round() ? { round: round() } : {}), source: 'hunt', level, text } });
+  }
+  function end(outcome) {
+    if (summary && !summary.endedAt) updateRound({ outcome, endedAt: now() });
+  }
+  function begin(number) {
+    if (number <= round()) return;
+    end('notShiny');
+    rows = new Map();
+    lockedId = guard = interval = terminalKind = undefined;
+    phase = 'idle';
+    baseAdv = 0;
+    npc = 0;
+    summary = { runId, round: number, startedAt: now(), kind, outcome: 'running', frozen: { ...frozen, delay: nextDelay }, candidateCount: 0, warnings: [], researchCount: 0 };
+    publishRound('round.started');
+  }
+  function storeRows(items, flags, tags) {
+    const added = items.map((row, index) => {
+      const entry = candidate(row, round(), species, flags?.[index] === 'sync' ? [...tags, 'synced'] : tags);
+      const previous = rows.get(entry.id);
+      entry.tags = [...new Set([...(previous?.tags ?? []), ...entry.tags])];
+      rows.set(entry.id, entry);
+      return entry;
+    });
+    setCandidates({ runId, round: round(), rows: [...rows.values()] });
+    return added;
+  }
+  function history(name, args = []) {
+    const [a, b, c, d] = args;
+    switch (name) {
+      case 'cycle_start': return begin(a);
+      case 'seed_captured': {
+        const [seed0, seed1] = String(a).split(/\s+/);
+        baseAdv = b;
+        npc = c ?? 0;
+        return updateRound({ seed0, seed1 });
+      }
+      case 'candidates_found':
+      case 'candidates_refiltered': {
+        const researched = name === 'candidates_refiltered';
+        const entries = storeRows(a, c, []);
+        updateRound({ candidateCount: entries.length, researchCount: summary.researchCount + Number(researched) });
+        return;
+      }
+      case 'reverse_result': {
+        const matches = storeRows(a, null, ['matched']);
+        if (b?.length === 1) updateRound({ actualDelay: b[0] });
+        timeline(`反查命中 ${matches.length} 个候选`, 'result', { matches: matches.length });
+        return;
+      }
+      case 'cycle_result':
+        interval = typeof b === 'number' ? b : interval;
+        terminalKind = a ? 'shiny' : 'notShiny';
+        if (!a) end('notShiny');
+        if (Number.isInteger(d)) timeline(`本轮使用 delay ${d}`, 'result');
+        return;
+      case 'cycle_no_candidate': return end('noCandidate');
+      case 'cycle_restart':
+        timeline(String(a), 'warn');
+        return end(terminalKind ?? 'noCandidate');
+      case 'target_missed':
+        timeline('已错过目标触发帧', 'warn', { targetAdv: a, currentAdv: b });
+        lockedId = undefined;
+        return;
+      case 'starter_missed':
+        terminalKind = 'starterMissed';
+        timeline(String(a), 'warn');
+        return end('starterMissed');
+    }
+  }
+  function progress(message) {
+    const value = message.progress;
+    if (value.loop_index > round()) begin(value.loop_index);
+    last = value;
+    if (value.reverse_unique_shiny && round()) guard = storeRows([value.reverse_unique_shiny], null, ['matched'])[0];
+    if (typeof value.fixed_delay === 'number') nextDelay = value.fixed_delay;
+    const nextPhase = value.starter_stage ? 'starterDialog' : value.activity_kind === 'recovery_capture' ? 'reseed' : phases[value.phase];
+    if (nextPhase && (nextPhase !== phase || value.log_message) && round()) {
+      const changed = nextPhase !== phase;
+      phase = nextPhase;
+      const label = value.log_message || value.phase;
+      emit({ type: 'phase', runId, round: round(), phase, label, attempt: value.attempt_index || undefined });
+      if (changed) timeline(label, 'phase');
+    }
+    if (value.locked_target?.state && round()) {
+      const entry = candidate(value.locked_target.state, round(), species);
+      if (entry.id !== lockedId) {
+        lockedId = entry.id;
+        const [locked] = storeRows([value.locked_target.state], [value.locked_target.sync_source], ['locked']);
+        updateRound({ lockedAdv: locked.adv });
+        emit({ type: 'target.locked', runId, round: round(), candidate: locked, researched: summary.researchCount > 0 });
+      }
+    }
+    if ([value.current_advances, value.raw_target_advances, value.trigger_advances].every(Number.isFinite) && round()) {
+      const advPerSec = Math.max(1, npc + 1) / 1.018;
+      const remaining = value.remaining_to_trigger ?? value.trigger_advances - value.current_advances;
+      emit({ type: 'progress', progress: { runId, round: round(), at: now(), currentAdv: value.current_advances, baseAdv,
+        targetAdv: value.raw_target_advances, triggerAdv: value.trigger_advances, etaMs: Math.max(0, remaining) / advPerSec * 1000, advPerSec } });
+    } else if (nextPhase === 'seedScript' || nextPhase === 'search') emit({ type: 'progress.clear', runId });
+  }
+  function onEvent(message) {
+    switch (message.event) {
+      case 'progress': return progress(message);
+      case 'history': return history(message.name, message.args);
+      case 'log': return log(message.message);
+      case 'delay':
+        nextDelay = message.value;
+        return emit({ type: 'delay.estimate', species, nextEstimate: nextDelay, reason: '原生 delay 策略计算' });
+      case 'capture':
+        if (round()) emit({ type: 'capture.progress', runId, round: round(), done: message.captured, total: message.target, mode: phase === 'correction' ? 'correction' : 'seed' });
+        return;
+      case 'seed': {
+        const [seed0, seed1] = message.seed.seed.pair;
+        npc = message.seed.npc;
+        baseAdv = message.seed.current_advances;
+        return updateRound({ seed0, seed1 });
+      }
+      case 'shiny':
+        if (message.kind === 'result') {
+          interval = message.intervalSeconds;
+          timeline(`OCR 判闪结果：${({ shiny: '出闪', not_shiny: '未出闪', unknown: '未知' })[message.status] ?? message.status}`, 'result');
+          if (phase !== 'ocr') {
+            phase = 'ocr';
+            emit({ type: 'phase', runId, round: round(), phase, label: 'OCR 判闪' });
+          }
+        }
+        return;
+    }
+  }
+  function report(result, reason) {
+    const detail = reason?.message || result.message || '自动流程完成。';
+    const nativeKind = last?.result_kind;
+    let code = reason?.code;
+    if (!code) {
+      if (guard) code = 'reverseGuard';
+      else if (nativeKind === 'shiny' || terminalKind === 'shiny') code = kind === 'starter' ? 'starterShiny' : 'shinyFound';
+      else if (kind === 'starter' && nativeKind === 'unknown') code = 'starterUnknown';
+      else if (nativeKind === 'missed' || terminalKind === 'starterMissed') code = 'missedTrigger';
+      else if (result.status === 'failed') {
+        if (/连续 3 次捕获到相同 seed/i.test(detail)) code = 'sameSeedNoCandidate';
+        else if (kind === 'starter' && (phase === 'starterDialog' || phase === 'ocr')) code = 'starterUnknown';
+        else code = 'scriptError';
+      } else code = result.status === 'stopped' ? 'user' : 'completed';
+    }
+    const captured = ['reverseGuard', 'shinyFound', 'starterShiny', 'starterUnknown'].includes(code);
+    const outcome = code === 'reverseGuard' ? 'reverseGuard' : captured && code !== 'starterUnknown' ? 'shiny'
+      : code === 'starterUnknown' ? 'unknown' : code === 'missedTrigger' ? terminalKind === 'starterMissed' ? 'starterMissed' : 'missed'
+        : code === 'completed' ? terminalKind ?? (nativeKind === 'no_candidates' ? 'noCandidate' : nativeKind === 'unknown' ? 'unknown' : 'notShiny') : 'stopped';
+    end(outcome);
+    const evidence = [];
+    if (guard && code === 'reverseGuard') evidence.push({ label: '反查匹配', value: `唯一候选 · Adv ${guard.adv} · ${guard.shiny === 'square' ? '方闪' : '星闪'}`, tone: 'good' });
+    if (Number.isFinite(interval) && config.shinyThresholdSec > 0) evidence.push({ label: '判闪间隔', value: `${interval.toFixed(3)} 秒`, compare: { measured: interval, threshold: config.shinyThresholdSec, unit: '秒', higherMeans: '出闪' } });
+    timeline(detail, result.status === 'failed' ? 'error' : 'result');
+    return { runId, round: round(), phase, code, title: labels[code] ?? labels.scriptError, detail, evidence,
+      candidateIds: code === 'reverseGuard' && guard ? [guard.id] : [],
+      suggestions: round() ? [{ label: '查看本轮记录', action: { kind: 'openRecord' } }] : [],
+      ...(captured ? { framePreserved: hasVideo() } : {}) };
+  }
+  return { onEvent, report, log, get round() { return round(); }, get phase() { return phase; } };
+}
+
+module.exports = { createHuntEvents };

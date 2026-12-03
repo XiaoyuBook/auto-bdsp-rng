@@ -9,7 +9,17 @@ interface Backend {
 }
 ```
 
-接入只需要实现这个接口，替换 [`src/App.tsx`](./src/App.tsx) 第 14 行的 `new SampleBackend()`（唯一接入点）。传输方式由后端决定，例如 WebSocket、pywebview/Qt WebChannel 桥或本地 HTTP+SSE。后端发送 `hello { sample: false }` 后，「样例数据」徽章和场景菜单会消失。`window.__backend` 和 `window.__store` 只用于验收脚本，正式构建时可以移除。
+[`src/App.tsx`](./src/App.tsx) 根据环境选择浏览器样例或 Electron 桌面后端。桌面通过 preload 暴露的 `window.desktop` 发送请求和订阅事件。每个窗口先取得同一主进程会话的快照，然后接收后续事件。`hello { sample: false }` 隐藏样例徽章和场景菜单，可用 `hello.runtimeError` 报告运行时启动失败。验收脚本的 `window.__backend` 和 `window.__store` 只在浏览器样例中提供。开发和打包命令见 [桌面版说明](../desktop/README.md)。
+
+桌面入口支持离线定点查询、个体值计算、视频和伊机控、脚本、手动测种与校正、Seed 配置、OCR、自动定点、御三家、自动 TID 与轮次记录。离线数值查询无需连接设备。自动流程启动前会核验原生运行时的反查保护版本，并检查与起点和任务相关的视频、伊机控、脚本和 OCR 区域。定点按目标选择 BD/SP，沿用默认 TID/SID `12345/54321`。
+
+- 桌面将条件组应用于原生定点行，保留命中的所有组。自动搜索候选上限为 20 万条。每轮冻结 delay，唯一反查匹配为星闪或方闪时结束整个任务。反查保护保留当前游戏画面，并将该候选附在停机记录上。
+- 自动 TID 使用原生 64 次眨眼测种，按六位 Display TID 匹配最早的 Adv。取名在 `targetAdv − delay` 触发，错过后记录原因并执行所选循环策略。
+- 窗口重载会恢复当前任务和最近轮次。记录与日志缓存在桌面会话内，可按运行和轮次查询并导出日志。
+
+- `static.generate` 返回 `jobId`，扫描范围包含首尾，因此 `extraAdv = 0` 仍扫描一帧。Offset 只作用于 RNG 起点。公共 `filter` 使用 AND，额外 `groups` 非空时还需命中至少一组。
+- `static.progress` 在终态发出 `done`，可用 `error` 或 `cancelled` 区分失败和主动取消。`static.page` 对完成任务进行全量排序、分页与前缀定位。结果上限为 500 万条，超过上限会返回失败终态。
+- `static.export` 通过系统保存框导出该任务按 Adv 排序的全部结果。取消返回 `{ cancelled: true }`。导出写入完成后才替换目标文件。
 
 ## 1. 基本原则
 
@@ -55,6 +65,8 @@ interface Backend {
 - 每个 `frame` 都必须带 `sourceWidth`/`sourceHeight`，即采集卡输出的原始分辨率，例如 1920×1080。预览图可以缩小或压缩，**分辨率只影响清晰度，不参与坐标换算**。
 - 所有 ROI、OCR 区域和模板区域都是**源画面整数像素**：原点在左上，`x+w ≤ sourceWidth`，`y+h ≤ sourceHeight`；矩形包含首尾像素，宽度为 w 个像素。
 - 前端负责缩放、平移和窗口尺寸变化下的坐标换算，发给后端的始终是源像素坐标。验收已覆盖 1150×900 → 854×480 缩放后 ROI 源坐标不变，以及控制点拖动和方向键 1px 微调。
+- 桌面 `frame` 携带 `frameId` 和 `sourceId`。框选捕获画布实际显示的帧，用 `devices.pinFrame { frameId, sourceId }` 临时保留编辑帧，再将同样的标识用于模板截取或 OCR 区域提交。后台只读取对应原始帧，换源或帧过期时提示重新取帧。
+- `devices.list` 刷新发现结果，`device.status` 发布同结构的状态变化。主窗负责发出设备命令，独立预览订阅同一会话的画面和叠加状态。`devices.reconnectVideo` 和 `devices.reconnectEasyCon` 可重新建立最近的连接。
 
 ## 5. 启动前检查 preflight
 
@@ -84,7 +96,7 @@ interface Backend {
 | `config.listSeed` | 返回完整列表。手动测种、定点、TID 选择器共用这一份 |
 | `SeedConfig` 新字段 | `onePkNpc`（1 PK NPC 校正）、`templateUrl`（已保存模板的原始像素缩略图）、`templateSize`、`locked[]`（不可编辑的字段：`template`/`npc`/`advanced`/`onePkNpc`）、`lockedReason`（显示给玩家的锁定原因）。锁定字段**也要返回实际值**，前端以只读方式展示 |
 | `config.saveSeed { config, mode, templateDraftId?, copyTemplateFrom? }` | `create`：`config.id` 是新文件名，已存在时报错，前端会提示玩家改名；`update`：覆盖同名文件。后端忽略 `locked` 中的字段。模板优先级：`templateDraftId` ＞ `copyTemplateFrom`（新建时复制起点配置的模板）＞ 原有模板。返回保存后的配置，前端会自动选中它 |
-| `config.captureTemplate { configId, rect, frameId }` | 从 `frameId` 那一帧的**原始画面**截取 `rect`（源像素），返回 `TemplateDraft { draftId, frameId, rect, url }`，不改动任何已保存配置。前端在玩家进入画布时定格当前帧，截取时引用它，所以后端需要**短时间保留最近若干帧**（建议至少 30 秒或 60 帧）；帧已过期时返回错误，前端会提示「换最新帧」 |
+| `config.captureTemplate { configId, rect, frameId, sourceId }` | 从对应来源的原始帧截取 `rect`（源像素），返回 `TemplateDraft { draftId, frameId, sourceId, rect, url }`。提交 `config.saveSeed` 后才更新保存的配置。帧已过期时，提示「换最新帧」 |
 | `config.previewRoi` | `{ configId, roi, threshold, templateDraftId? }`：编辑期临时套用草稿（不落盘），之后 overlay 按草稿出分；`{ clear: true }`：结束编辑或取消，恢复当前生效配置 |
 | overlay | `matchScore`（**没有有效分数时省略**，不要发 0。前端会显示「待匹配」）、`threshold`（实际使用的阈值）、`matchAt`、`matchRoi`、`matchConfigId`、`matchPreview`（是否来自草稿）、`matchReason`（没有分数的原因，例如「ROI 比模板小」）。分数确实为 0 时照常发送 0 |
 
@@ -92,7 +104,14 @@ interface Backend {
 
 监看栏的宽度、收起状态保存在浏览器 localStorage，不依赖后端。
 
-## 6. 需要后端新增的能力
+## 5c. 脚本、手动捕获与 OCR
+
+- `scripts.run` 从伊机控取得脚本专用控制权。纯按键脚本可以离线运行，搜图或依赖当前画面的 OCR 脚本在执行前检查视频。暂停、继续和停止通过 `script.state` 报告。可暂停脚本在暂停点保留执行位置、调用栈、循环进度和剩余等待。编辑后无法恢复当前位置时，`scripts.resume` 返回原因并保持暂停。
+- 通过原生脚本宿主执行的搜图、OCR 和扩展语法脚本会报告 `canPause: false`。停止脚本时释放该脚本持有的按键。录制由 `scripts.record` 管理，`script.recorded` 推送实际发送的手动输入与等待。
+- `capture.start` 使用已保存的识别配置。Seed 捕获需观测 40 次，小卡比兽测种需 64 次。`capture.correct` 使用输入 Seed 校正当前 Adv，通常需观测 7 次，1 PK NPC 模式需 20 次。通过 `capture.progress` 报告进度，通过 `capture.result` 报告结果或停止原因。
+- `ocr.regions` 返回现有区域，未设置且没有默认位置的区域以零尺寸表示。`ocr.setRegion` 与 `ocr.test` 应传入画布显示的 `frameId` 和 `sourceId`。OCR 结果来自对应的原始像素裁剪，视频源变更时要刷新区域和测试结果。
+
+## 6. 其余后端能力说明
 
 现有资料里没有下面这些数据，但新界面需要它们：
 

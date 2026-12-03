@@ -1,0 +1,404 @@
+const path = require('node:path');
+const { existsSync } = require('node:fs');
+const { RuntimeClient } = require('./runtime-client.cjs');
+const { createStorage, scriptPath, scriptText } = require('./script-storage.cjs');
+const { createStepper, supports, KEYS, CANCELLED } = require('./script-stepping.cjs');
+const { runNative } = require('./script-native.cjs');
+
+const MAX_WAIT = 24 * 60 * 60 * 1000;
+const BUILTIN_TASK = /^__builtin__\/bdsp-starter\/(seed|reverse)\.ecs$/;
+
+function defaultStarterRoot() {
+  const packaged = path.join(__dirname, 'data', 'bdsp-starter');
+  return existsSync(packaged) ? packaged : path.resolve(__dirname, '..', 'src', 'auto_bdsp_rng', 'automation', 'auto_rng', 'starter_assets');
+}
+
+function createScripts({ executable, controller, getVideo = () => null, emit, log = () => {},
+  userData, existingRoot, starterRoot = defaultStarterRoot(),
+  createClient = (role, options) => new RuntimeClient({ executable, role, ...options }) }) {
+  const storage = createStorage({ userData, existingRoot });
+  const starterStorage = createStorage({ userData, existingRoot: starterRoot, readOnly: true });
+  let compiler;
+  let closing = false;
+  let current;
+  let task;
+  let state = { status: 'idle', recording: 'off' };
+  let lastInputTs;
+  const recordedButtons = new Set();
+
+  function publish(update, reset = false) {
+    state = reset ? { recording: state.recording, ...update } : { ...state, ...update };
+    emit({ type: 'script.state', state: { ...state } });
+  }
+
+  function print(message, level = 'info') { log({ source: 'script', level, message }); }
+
+  async function compile(text, name, root, compileClient) {
+    if (closing) throw CANCELLED;
+    const client = compileClient || (compiler ??= createClient('script', { maxResponseLength: 16 * 1024 * 1024 }));
+    // Keep the preview alias accepted by the native script host and preserve source lines.
+    text = text.replace(/^([\t ]*)press[\t ]+([a-z_+\-]+)(?:[\t ]+(\d+))?[\t ]*$/gim,
+      (_line, indent, key, ms) => `${indent}${key.toUpperCase()} ${ms ?? 50}`);
+    return client.call('ecs.compile', { text, source: name, script_dir: root }, 15_000);
+  }
+
+  function check(run) { if (run.stopping || closing) throw CANCELLED; }
+
+  async function acquire(run) {
+    check(run);
+    const { owner } = await controller.call('controller.acquire');
+    run.owner = owner;
+    return owner;
+  }
+
+  async function release(run, owner) {
+    if (!owner || owner !== run.owner) return;
+    if (run.emergency) { await run.emergency; return; }
+    try { await controller.call('controller.release', { owner }); }
+    finally { if (run.owner === owner) run.owner = undefined; }
+  }
+
+  function emergencyRelease(run) {
+    if (!run.owner || run.emergency) return;
+    run.emergency = controller.call('controller.stop').catch(error => { run.failure ||= error.message; })
+      .finally(() => { run.owner = undefined; });
+  }
+
+  function checkTaskTiming(run) {
+    if (!run.beforeStart) return;
+    try { run.beforeStart(); }
+    catch (error) { run.startError = error; throw error; }
+    check(run);
+  }
+
+  async function nativeRequest(run, method, params) {
+    check(run);
+    if (run.startError) throw run.startError;
+    if (method === 'script.acquire') {
+      const owner = await acquire(run);
+      if (run.stopping) emergencyRelease(run);
+      check(run);
+      checkTaskTiming(run);
+      return { owner };
+    }
+    if (!run.owner) throw new Error('脚本没有伊机控控制权。');
+    const args = { ...params, owner: run.owner };
+    const directInput = method === 'controller.key' || method === 'controller.stick';
+    const sequence = method === 'controller.sequence';
+    if (!directInput && !sequence) throw new Error('脚本发出了不支持的设备调用。');
+    // ECS WAIT uses controller.sequence as well. Check again just before the
+    // first physical input, even when a script waits after taking its lease.
+    const sequenceInput = sequence && args.actions?.some(action => action.kind === 'button' || action.kind === 'stick');
+    if (!run.sentInput && (directInput || sequenceInput)) {
+      checkTaskTiming(run);
+      run.sentInput = true;
+    }
+    return sequence ? controller.sequence(args) : controller.call(method, args);
+  }
+
+  async function execute(run, text) {
+    let started = false;
+    let failure;
+    try {
+      run.staged = await storage.stage(run.path);
+      check(run);
+      const program = await compile(text, run.path, run.staged.root);
+      check(run);
+      run.videoDependent = Boolean(program.metadata.requires_video);
+      const video = run.videoDependent ? getVideo() : null;
+      if (run.videoDependent && (video?.status !== 'connected' || !video.sharedMemory)) {
+        throw new Error('脚本使用搜图或 OCR，请先连接视频源。');
+      }
+      const canPause = supports(program);
+      const report = update => { if (state.status === 'running') publish(update); };
+      if (canPause) {
+        run.stepper = createStepper(program, {
+          controller, acquire: () => acquire(run), release: owner => release(run, owner),
+          interruptSequence: () => emergencyRelease(run), progress: report, log: print,
+          pauseReached: info => { if (!run.stopping) publish({ status: 'paused', ...info }); },
+        });
+      } else {
+        run.native = runNative(executable, { text, name: run.path, scriptDir: run.staged.root, rootDirectory: run.staged.root, video: video || {} }, {
+          request: (method, params) => nativeRequest(run, method, params),
+          log: print,
+          progress: event => {
+            const loop = event.loops?.at(-1);
+            report({ line: event.line, action: event.action,
+              loop: Number.isSafeInteger(loop?.total) ? { i: loop.iteration, n: loop.total } : undefined });
+          },
+        });
+      }
+      started = true;
+      publish({ status: 'running', file: run.path, line: 1, canPause }, true);
+      run.startResolve();
+      if (run.stepper) await run.stepper.execute();
+      else await run.native.done;
+    } catch (error) {
+      if (error !== CANCELLED && !run.stopping) failure = error;
+    } finally {
+      try {
+        await run.emergency;
+        await release(run, run.owner);
+      } catch (error) { failure ??= error; }
+      try { await run.staged?.close(); }
+      catch (error) { failure ??= error; }
+      if (run.failure) failure = new Error(run.failure);
+      if (current === run) {
+        current = undefined;
+        if (failure) {
+          const line = failure.line || Number(/:(\d+):\d+:/.exec(failure.message)?.[1]) || state.line || 1;
+          publish({ status: 'error', file: run.path, line, error: { line, file: run.path, message: failure.message } }, true);
+          print(failure.message, 'error');
+        } else publish({ status: 'idle' }, true);
+      }
+      if (!started) {
+        if (failure) run.startReject(failure);
+        else run.startResolve();
+      }
+    }
+  }
+
+  function start(relative, text) {
+    if (current || task) throw new Error('已有脚本在执行。');
+    if (state.recording !== 'off') throw new Error('请先停止按键录制。');
+    const run = { path: scriptPath(relative), stopping: false };
+    text = scriptText(text);
+    const started = new Promise((resolve, reject) => { run.startResolve = resolve; run.startReject = reject; });
+    current = run;
+    run.done = execute(run, text);
+    return started;
+  }
+
+  const validations = new Set();
+
+  function taskSource(relative) {
+    relative = scriptPath(relative);
+    const builtin = BUILTIN_TASK.exec(relative);
+    if (builtin) return { source: starterStorage, file: `${builtin[1]}.ecs`, requireFile: true };
+    return { source: storage, file: relative, requireFile: false };
+  }
+
+  async function prepareTask(relative, { text, signal }, run) {
+    signal?.throwIfAborted();
+    const { source, file, requireFile } = taskSource(relative);
+    if (text === undefined || requireFile) {
+      const saved = await source.read(file);
+      text ??= saved.text;
+    }
+    text = scriptText(text);
+    signal?.throwIfAborted();
+    run.staged = await source.stage(file);
+    signal?.throwIfAborted();
+    if (run.stopping || closing) throw CANCELLED;
+    const compiler = createClient('script', { maxResponseLength: 16 * 1024 * 1024 });
+    const cancelCompile = () => compiler.terminate();
+    signal?.addEventListener('abort', cancelCompile, { once: true });
+    run.cancelCompile = cancelCompile;
+    try {
+      const program = await compile(text, relative, run.staged.root, compiler);
+      signal?.throwIfAborted();
+      return { text, requiresVideo: Boolean(program.metadata.requires_video) };
+    } finally {
+      signal?.removeEventListener('abort', cancelCompile);
+      run.cancelCompile = undefined;
+      await compiler.close();
+    }
+  }
+
+  function validateTaskScript(relative, options = {}) {
+    if (closing) throw new Error('脚本服务已关闭。');
+    const run = {};
+    validations.add(run);
+    run.done = (async () => {
+      try {
+        const { requiresVideo } = await prepareTask(relative, options, run);
+        return { requiresVideo };
+      } catch (error) {
+        options.signal?.throwIfAborted();
+        if (error === CANCELLED) throw new Error('脚本服务已关闭。');
+        throw error;
+      } finally {
+        validations.delete(run);
+        await run.staged?.close();
+      }
+    })();
+    return run.done;
+  }
+
+  function stopTask(run, reason) {
+    if (!run.stopping) {
+      run.stopping = true;
+      run.stopReason = reason ?? new Error('脚本已停止。');
+      run.cancelCompile?.();
+      run.native?.stop();
+      if (run.native) emergencyRelease(run);
+    }
+    return run.done;
+  }
+
+  function runTaskScript(relative, { text, signal, beforeStart, onLog, onBattle, onImageResult } = {}) {
+    if (closing) throw new Error('脚本服务已关闭。');
+    if (current || task) throw new Error('已有脚本在执行。');
+    if (state.recording !== 'off') throw new Error('请先停止按键录制。');
+    signal?.throwIfAborted();
+    const run = { path: scriptPath(relative), beforeStart };
+    const onAbort = () => { stopTask(run, signal.reason); };
+    task = run;
+    signal?.addEventListener('abort', onAbort, { once: true });
+    run.done = (async () => {
+      let failure;
+      try {
+        const prepared = await prepareTask(run.path, { text, signal }, run);
+        check(run);
+        run.videoDependent = prepared.requiresVideo;
+        const video = run.videoDependent ? getVideo() : null;
+        if (run.videoDependent && (video?.status !== 'connected' || !video.sharedMemory)) {
+          throw new Error('脚本使用搜图或 OCR，请先连接视频源。');
+        }
+        run.native = runNative(executable, {
+          text: prepared.text, name: run.path, scriptDir: run.staged.root, rootDirectory: run.staged.root, video: video || {},
+        }, {
+          request: (method, params) => nativeRequest(run, method, params),
+          log: message => onLog?.(message),
+          imageResult: message => {
+            onImageResult?.(message);
+            if (message.labelName === '宝可表' && Number.isInteger(message.scriptValue) && message.scriptValue < 95) onBattle?.(message);
+          },
+        });
+        await run.native.done;
+      } catch (error) {
+        failure = run.startError ?? error;
+      } finally {
+        signal?.removeEventListener('abort', onAbort);
+        try {
+          await run.emergency;
+          await release(run, run.owner);
+        } catch (error) { failure ??= error; }
+        try { await run.staged?.close(); }
+        catch (error) { failure ??= error; }
+        if (task === run) task = undefined;
+      }
+      if (run.stopping) throw run.stopReason;
+      if (run.failure) throw new Error(run.failure);
+      if (failure) throw failure;
+    })();
+    return run.done;
+  }
+
+  async function stop(reason) {
+    const run = current;
+    if (!run) return;
+    run.failure ||= reason;
+    if (!run.stopping) {
+      run.stopping = true;
+      publish({ status: 'stopping' });
+      run.stepper?.stop();
+      run.native?.stop();
+      if (run.native) emergencyRelease(run);
+    }
+    return run.done;
+  }
+
+  function pause() {
+    if (!current || state.status !== 'running') throw new Error('脚本当前无法暂停。');
+    if (!current.stepper) throw new Error('当前脚本由原生引擎执行，只支持停止。');
+    publish({ status: 'pausing' });
+    current.stepper.pause();
+  }
+
+  async function resume(text) {
+    const run = current;
+    if (!run?.stepper || state.status !== 'paused' || run.validating) return { ok: false, reason: '脚本当前无法继续。' };
+    run.validating = true;
+    try {
+      const program = await compile(scriptText(text), run.path, run.staged.root);
+      check(run);
+      if (!supports(program)) throw new Error('修改后的脚本超出暂停模式支持的语法。');
+      run.stepper.replace(program);
+      publish({ status: 'running' });
+      run.stepper.resume();
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, reason: error === CANCELLED ? '脚本已停止。' : error.message };
+    } finally { run.validating = false; }
+  }
+
+  function flushRecordedButtons() {
+    const lines = [...recordedButtons].map(key => `${key} UP`);
+    recordedButtons.clear();
+    if (lines.length) emit({ type: 'script.recorded', lines });
+    lastInputTs = undefined;
+  }
+
+  function record(action) {
+    const transition = { start: ['off', 'on'], pause: ['on', 'paused'], resume: ['paused', 'on'] }[action];
+    if (action === 'stop') { flushRecordedButtons(); publish({ recording: 'off' }); return; }
+    if (!Array.isArray(transition) || transition[0] !== state.recording) throw new Error('当前无法执行该录制操作。');
+    if (current || task) throw new Error('请先停止运行脚本。');
+    if (action === 'pause') flushRecordedButtons();
+    publish({ recording: transition[1] });
+  }
+
+  function onManualInput({ key, pressed, ts }) {
+    if (state.recording !== 'on' || !KEYS.has(key) || typeof pressed !== 'boolean' || recordedButtons.has(key) === pressed) return;
+    if (!Number.isFinite(ts)) ts = Date.now();
+    const wait = lastInputTs === undefined ? 0 : Math.round(Math.max(0, ts - lastInputTs));
+    lastInputTs = Math.max(ts, lastInputTs ?? ts);
+    const lines = [];
+    if (wait) lines.push(`WAIT ${Math.min(wait, MAX_WAIT)}`);
+    if (pressed) recordedButtons.add(key);
+    else recordedButtons.delete(key);
+    lines.push(`${key} ${pressed ? 'DOWN' : 'UP'}`);
+    emit({ type: 'script.recorded', lines });
+  }
+
+  async function onDeviceLost(role, reason) {
+    const pending = [];
+    if (role === 'controller') {
+      if (state.recording !== 'off') record('stop');
+      const message = reason?.message || String(reason || '伊机控已断开，脚本已停止。');
+      pending.push(stop(message));
+      if (task) pending.push(stopTask(task, new Error(message)));
+    } else if (role === 'video') {
+      const message = reason?.message || String(reason || '视频源已断开，脚本已停止。');
+      if (current?.videoDependent) pending.push(stop(message));
+      if (task?.videoDependent) pending.push(stopTask(task, new Error(message)));
+    }
+    await Promise.allSettled(pending);
+  }
+
+  async function request(command, payload = {}) {
+    if (closing) throw new Error('脚本服务已关闭。');
+    switch (command) {
+      case 'scripts.list': return storage.list();
+      case 'scripts.read': return storage.read(payload.path);
+      case 'scripts.save': return storage.save(payload.path, payload.text);
+      case 'scripts.run': return start(payload.path, payload.text);
+      case 'scripts.pause': return pause();
+      case 'scripts.resume': return resume(payload.text);
+      case 'scripts.stop': return stop();
+      case 'scripts.record': return record(payload.action);
+      default: throw new Error('未知的脚本操作。');
+    }
+  }
+
+  async function close() {
+    if (closing) return;
+    const stopping = stop();
+    const taskStopping = task && stopTask(task, new Error('脚本服务已关闭。'));
+    closing = true;
+    if (state.recording !== 'off') record('stop');
+    const validationStops = [...validations].map(run => {
+      run.cancelCompile?.();
+      return run.done;
+    });
+    await Promise.allSettled([stopping, taskStopping, ...validationStops, storage.close(), compiler?.close()]);
+  }
+
+  return {
+    request, close, onDeviceLost, onManualInput, runTaskScript, validateTaskScript,
+    isBusy: () => Boolean(current || task || state.recording !== 'off'),
+  };
+}
+
+module.exports = { createScripts };

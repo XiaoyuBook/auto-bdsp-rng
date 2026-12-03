@@ -1,0 +1,295 @@
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { createTidService, formatDisplayTid, generateRows } = require('../src/tid-service.cjs');
+
+const seed = { seed0: '1111111122222222', seed1: '3333333344444444', adv: 0 };
+// Fixed oracle from Python generate_ids and predict_tid_elapsed_seconds for this Seed.
+const earlier = { adv: 4, tid: 3684, sid: 23965, tsv: 1343, display: 573924, elapsedMs: 29932.06809903003 };
+const leadingZero = { adv: 13, tid: 43253, sid: 53223, tsv: 1649, display: 65781 };
+const frame2At = 14962.660903055777;
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(ok => { resolve = ok; });
+  return { promise, resolve };
+}
+
+function end(service, extra) {
+  return service.request('tid.start', { config: config(extra) });
+}
+
+function config(extra = {}) {
+  return {
+    targets: [leadingZero.display, earlier.display], seedConfigId: 'config_munchlax.json', range: 13, delay: 2,
+    start: 'capture', loop: { kind: 'once' }, scripts: { seed: 'seed.ecs', naming: 'name.ecs' }, ...extra,
+  };
+}
+
+function makeHarness(options = {}) {
+  let now = 100;
+  let locked = false;
+  let captureCount = 0;
+  const events = [];
+  const calls = [];
+  const stopped = deferred();
+  const sleeping = deferred();
+  const firstAction = deferred();
+  const clock = {
+    now: () => now,
+    wallNow: () => 1_700_000_000_000 + now,
+    sleep(ms, signal) {
+      sleeping.resolve();
+      if (options.holdSleep) return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+      signal.throwIfAborted();
+      now += ms + (options.sleepLag ?? 0);
+    },
+  };
+  const advance = ms => { now += ms; };
+  const adapter = {
+    emit: event => {
+      if (event.type === 'run.stopped') {
+        assert.equal(locked, false);
+        stopped.resolve(event.report);
+      }
+      events.push(event);
+    },
+    clock,
+    acquireRun: (id, kind) => {
+      assert.equal(locked, false);
+      assert.equal(kind, 'tid');
+      assert.equal(typeof id, 'string');
+      locked = true;
+      return () => { locked = false; };
+    },
+    checkVideo: () => true,
+    checkEasyCon: () => true,
+    getSeedConfig: async () => ({ kind: 'tid', templateUrl: 'data:image/png;base64,AA', roi: { w: 64, h: 64 }, threshold: 0.7 }),
+    getScript: async () => ({ text: 'A 100\n' }),
+    async runScript(path, args) {
+      if (args.kind === 'naming') {
+        advance(options.prepareLag ?? 0);
+        args.beforeStart();
+        advance(options.firstInputLag ?? 0);
+      }
+      args.beforeStart();
+      args.signal.throwIfAborted();
+      calls.push({ path, kind: args.kind, runId: args.runId, round: args.round, at: now });
+      if (args.kind === 'naming') {
+        firstAction.resolve();
+        if (options.holdNaming) await options.holdNaming(args);
+      }
+    },
+    captureSeed: async (id, args) => {
+      calls.push({ id, kind: 'capture', runId: args.runId, round: args.round, at: now });
+      args.onProgress(64);
+      if (options.capture) return options.capture(++captureCount, args, now, advance);
+      return { ...seed, measuredAt: now };
+    },
+    searchRows: async (seed, config, args) => {
+      const rows = await generateRows(seed, config, args);
+      advance(options.searchLag ?? 0);
+      return rows;
+    },
+    ...options.adapter,
+  };
+  const service = createTidService(adapter);
+  return { service, events, calls, advance, sleeping, firstAction, stopped: stopped.promise };
+}
+
+function eventList(events, type, container = undefined) {
+  return events.filter(event => event.type === type).map(event => container ? event[container] : event);
+}
+
+function closeTo(actual, expected) {
+  assert.ok(Math.abs(actual - expected) < 0.00001, `${actual} should equal ${expected}`);
+}
+
+test('target pool accepts six-digit strings, removes duplicates, and displays leading zeros', async () => {
+  let persisted;
+  const { service } = makeHarness({ adapter: {
+    loadConfig: () => config({ targets: ['000001', '999999'] }),
+    persistConfig: saved => { persisted = saved; },
+  } });
+  assert.deepEqual((await service.request('tid.getConfig')).targets, [1, 999999]);
+  await service.request('tid.saveConfig', { config: config({ targets: [65781, '065781', 0, '000001'] }) });
+  const saved = await service.request('tid.getConfig');
+  assert.deepEqual(saved.targets, [65781, 0, 1]);
+  assert.deepEqual(persisted.targets.map(formatDisplayTid), ['065781', '000000', '000001']);
+  saved.targets.push(2);
+  assert.deepEqual((await service.request('tid.getConfig')).targets, [65781, 0, 1]);
+  await assert.rejects(service.request('tid.saveConfig', { config: config({ targets: ['1234567'] }) }), /Display TID/);
+});
+
+test('preflight requires seed script only when the first or a retry round uses it', async () => {
+  const { service, events } = makeHarness({ adapter: { checkVideo: () => false } });
+  const base = config({ scripts: { seed: null, naming: 'name.ecs' } });
+  const once = await service.request('tid.preflight', { config: base });
+  for (const [id, required, status] of [['tidSeed', false, 'warn'], ['tidNaming', true, 'ok'], ['video', true, 'missing']]) {
+    const item = once.find(check => check.id === id);
+    assert.equal(item.required, required);
+    assert.equal(item.status, status);
+  }
+  for (const extra of [{ start: 'script' }, { loop: { kind: 'count', count: 2 } }, { loop: { kind: 'infinite' } }]) {
+    const checks = await service.request('tid.preflight', { config: { ...base, ...extra } });
+    assert.equal(checks.find(check => check.id === 'tidSeed').status, 'missing');
+  }
+  await assert.rejects(service.request('tid.start', { config: base }), /视频源/);
+  assert.equal(eventList(events, 'run.started').length, 0);
+});
+
+test('BDSP ID rows and Munchlax timing match the original Python vector', async () => {
+  const rows = await generateRows({ ...seed, measuredAt: 0 }, config(), { signal: new AbortController().signal });
+  assert.equal(rows.total, 14);
+  assert.deepEqual(rows.matches.map(match => match.adv), [4, 13]);
+  const [first, second] = rows.read(0, 2, true);
+  assert.deepEqual({ ...first, elapsedMs: earlier.elapsedMs }, earlier);
+  closeTo(first.elapsedMs, earlier.elapsedMs);
+  assert.deepEqual({ ...second, elapsedMs: undefined }, { ...leadingZero, elapsedMs: undefined });
+  assert.equal(formatDisplayTid(second.display), '065781');
+  closeTo(rows.read(2, 1, false)[0].elapsedMs, frame2At);
+  assert.equal(rows.read(13, 10, false).length, 1);
+});
+
+test('earliest matching advance wins and naming starts exactly at target minus delay', async () => {
+  const { service, events, calls, stopped } = makeHarness();
+  const { runId } = await end(service);
+  assert.equal((await stopped).code, 'completed');
+  assert.deepEqual(calls.map(call => call.kind), ['capture', 'naming']);
+  closeTo(calls[1].at - calls[0].at, frame2At);
+  const [result] = eventList(events, 'naming.result', 'result');
+  assert.deepEqual({ ...result, waitedMs: 0 }, {
+    runId, round: 1, status: 'done', targetTid: earlier.display, targetAdv: 4, triggerAdv: 2, actualAdv: 2, waitedMs: 0,
+  });
+  closeTo(result.waitedMs, frame2At);
+  const [firstSample, lastSample] = [eventList(events, 'progress', 'progress')[0], eventList(events, 'progress', 'progress').at(-1)];
+  assert.equal(firstSample.currentAdv, 0);
+  assert.equal(firstSample.baseAdv, 0);
+  closeTo(firstSample.etaMs, frame2At);
+  assert.equal(lastSample.currentAdv, 2);
+  closeTo(lastSample.etaMs, 0);
+  const hits = await service.request('tid.rows', { runId, round: 1, offset: 0, limit: 2, onlyTargets: true });
+  assert.deepEqual(hits.rows.map(row => row.adv), [4, 13]);
+  assert.equal(hits.total, 2);
+  assert.deepEqual(eventList(events, 'run.stopping').map(event => event.by), ['system']);
+});
+
+for (const [scenario, options] of [
+  ['search finishing after the trigger', { searchLag: 60_000 }],
+  ['timer firing late', { sleepLag: 60_000 }],
+  ['script setup finishing late', { prepareLag: 60_000 }],
+  ['the first input finishing preparation late', { firstInputLag: 60_000 }],
+]) {
+  test(`missed trigger does not send naming actions when ${scenario}`, async () => {
+    const { service, events, calls, stopped } = makeHarness(options);
+    const { runId } = await end(service);
+    const report = await stopped;
+    assert.equal(report.code, 'missedTrigger');
+    assert.deepEqual(calls.map(call => call.kind), ['capture']);
+    const [result] = eventList(events, 'naming.result', 'result');
+    assert.equal(result.status, 'skippedLate');
+    assert.equal(result.triggerAdv, 2);
+    assert.ok(result.actualAdv > result.triggerAdv);
+    assert.equal(report.runId, runId);
+    assert.equal(report.round, 1);
+  });
+}
+
+test('missed and retried rounds retain associated rows, results, logs and timelines', async () => {
+  const { service, events, calls, stopped } = makeHarness({ capture: (_attempt, args, now, advance) => {
+    if (args.round === 1) advance(60_000);
+    return { ...seed, measuredAt: now };
+  } });
+  const { runId } = await end(service, { loop: { kind: 'count', count: 2 } });
+  assert.equal((await stopped).round, 2);
+  assert.deepEqual(calls.map(call => [call.kind, call.round]), [['capture', 1], ['seed', 2], ['capture', 2], ['naming', 2]]);
+  assert.ok(calls.every(call => call.runId === runId));
+  assert.deepEqual(eventList(events, 'round.started', 'summary').map(summary => summary.round), [1, 2]);
+  const ended = eventList(events, 'round.updated', 'summary').filter(summary => summary.endedAt);
+  assert.deepEqual(ended.map(summary => [summary.round, summary.outcome, summary.lockedAdv, summary.frozen.delay]), [[1, 'missed', 4, 2], [2, 'named', 4, 2]]);
+  assert.deepEqual(eventList(events, 'naming.result', 'result').map(result => [result.round, result.status]), [[1, 'skippedLate'], [2, 'done']]);
+  for (const [type, container] of [['timeline', 'item'], ['log', 'entry'], ['phase'], ['progress', 'progress'], ['tid.rows'], ['round.updated', 'summary'], ['naming.result', 'result'], ['run.stopped', 'report']]) {
+    const payloads = eventList(events, type, container);
+    assert.ok(payloads.length > 0);
+    assert.ok(payloads.every(payload => payload.runId === runId && [1, 2].includes(payload.round)));
+  }
+  for (const round of [1, 2]) {
+    const hits = await service.request('tid.rows', { runId, round, offset: 1, limit: 1, onlyTargets: true });
+    assert.equal(formatDisplayTid(hits.rows[0].display), '065781');
+  }
+  service.clearRows(runId);
+  assert.deepEqual(await service.request('tid.rows', { runId, round: 1, offset: 0, limit: 1, onlyTargets: true }), { total: 0, rows: [] });
+});
+
+test('manual stop wakes a pending wait, suppresses all retries, and confirms stopping before stopped', async () => {
+  const { service, events, calls, sleeping, stopped } = makeHarness({ holdSleep: true });
+  const { runId } = await end(service, { loop: { kind: 'infinite' } });
+  await sleeping.promise;
+  await service.request('task.stop', { runId });
+  assert.equal((await stopped).code, 'user');
+  assert.equal(service.ownsRun(runId), false);
+  assert.deepEqual(calls.map(call => call.kind), ['capture']);
+  assert.equal(eventList(events, 'naming.result').length, 0);
+  const i = events.findIndex(event => event.type === 'run.stopping');
+  const j = events.findIndex(event => event.type === 'run.stopped');
+  assert.ok(i > 0 && j > i);
+  assert.equal(events[i].by, 'user');
+  assert.equal(events[j].report.phase, 'waitTrigger');
+});
+
+test('a round with no match retries the seed script and stops at the configured count', async () => {
+  const { service, events, calls, stopped } = makeHarness();
+  const { runId } = await end(service, { targets: [0], loop: { kind: 'count', count: 2 } });
+  const report = await stopped;
+  assert.deepEqual([report.runId, report.round, report.code], [runId, 2, 'completed']);
+  assert.deepEqual(calls.map(call => [call.kind, call.round]), [['capture', 1], ['seed', 2], ['capture', 2]]);
+  assert.deepEqual(eventList(events, 'round.updated', 'summary').filter(summary => summary.endedAt)
+    .map(summary => summary.outcome), ['noCandidate', 'noCandidate']);
+  assert.equal(eventList(events, 'naming.result').length, 0);
+});
+
+test('stop during capture suppresses a late result and waits for the capture to close', async () => {
+  const started = deferred();
+  const release = deferred();
+  const { service, events, calls, stopped } = makeHarness({ capture: async (_attempt, args, now) => {
+    started.resolve();
+    await release.promise;
+    args.onProgress(64);
+    return { ...seed, measuredAt: now };
+  } });
+  const { runId } = await end(service, { loop: { kind: 'infinite' } });
+  await started.promise;
+  const stopping = service.stop(runId);
+  assert.ok(service.ownsRun(runId));
+  assert.equal(eventList(events, 'run.stopped').length, 0);
+  const stopIndex = events.findIndex(event => event.type === 'run.stopping');
+  release.resolve();
+  await stopping;
+  assert.equal((await stopped).phase, 'capture');
+  assert.deepEqual(calls.map(call => call.kind), ['capture']);
+  assert.equal(eventList(events.slice(stopIndex + 1), 'capture.progress').length, 0);
+  assert.equal(eventList(events, 'tid.rows').length, 0);
+});
+
+test('stop during naming waits for controller cleanup and never reports success', async () => {
+  const release = deferred();
+  const signalled = deferred();
+  const { service, events, calls, firstAction, stopped } = makeHarness({ holdNaming: async ({ signal }) => {
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    signalled.resolve();
+    await release.promise;
+    signal.throwIfAborted();
+  } });
+  const { runId } = await end(service, { loop: { kind: 'infinite' } });
+  await firstAction.promise;
+  const stopping = service.stop(runId);
+  await signalled.promise;
+  assert.equal(eventList(events, 'run.stopped').length, 0);
+  assert.equal(service.ownsRun(runId), true);
+  release.resolve();
+  await stopping;
+  assert.equal((await stopped).code, 'user');
+  assert.deepEqual(calls.map(call => call.kind), ['capture', 'naming']);
+  assert.equal(eventList(events, 'naming.result').length, 0);
+});

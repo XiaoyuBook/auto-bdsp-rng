@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { connectBackend, getState, setState, setUi, useStore, shallow, toast } from './store';
 import { SampleBackend, type SceneId } from './sample/backend';
+import { DesktopBackend, isDesktop } from './desktop/backend';
 import { CommandPalette, GuideModal, KeymapModal, LogModal, Monitor, Rail, ScaleModal, TopBar, UpdateModal, VirtualPad } from './ui/Shell';
 import { FramingWorkspace } from './ui/Framing';
 import { scoreView } from './ui/MatchScore';
@@ -13,34 +14,78 @@ import { CapturePage, IvPage, OcrPage, ScriptPage } from './pages/Tools';
 import { useMedia } from './ui/common';
 import { VideoStage } from './ui/VideoStage';
 
-const backend = new SampleBackend();
-(window as any).__backend = backend;
-(window as any).__store = { getState, setState };
+const desktopBackend = isDesktop ? new DesktopBackend() : null;
+const sampleBackend = isDesktop ? null : new SampleBackend();
+if (sampleBackend) {
+  (window as any).__backend = sampleBackend;
+  (window as any).__store = { getState, setState };
+}
+
+function openPreview() {
+  if (desktopBackend) {
+    desktopBackend.openPreview().catch((error: unknown) =>
+      toast(`无法打开独立预览：${error instanceof Error ? error.message : String(error)}`, 'error'),
+    );
+  } else {
+    window.open(location.href.split('#')[0] + '#/preview', 'preview', 'width=800,height=480');
+  }
+}
+
+function applyScene(id: string) {
+  if (!sampleBackend) return;
+  sampleBackend.applyScene(id as SceneId);
+  if (id === 'fresh') sampleBackend.boot('fresh');
+  setState(() => ({ nav: { page: id.startsWith('tid') ? 'tid' : 'hunt', seq: Date.now() }, framing: null }));
+}
 
 export function App() {
   const [booted, setBooted] = useState(false);
+  const preview = location.hash === '#/preview';
   useEffect(() => {
-    const off = connectBackend(backend);
-    const scene = (new URLSearchParams(location.search).get('scene') as SceneId) || 'setup';
-    backend.boot(scene);
-    const page = new URLSearchParams(location.search).get('page');
-    if (page) setState(() => ({ nav: { page: page as any, seq: 99 } }));
-    else if (scene === 'tid' || scene === 'tidDone') setState(() => ({ nav: { page: 'tid', seq: 99 } }));
+    if (desktopBackend) {
+      if (!preview) setState(() => ({ nav: { page: 'static', seq: 0 } }));
+      let off: (() => void) | undefined;
+      try {
+        off = connectBackend(desktopBackend);
+      } catch (error) {
+        setState(() => ({ runtimeError: error instanceof Error ? error.message : String(error) }));
+      }
+      setBooted(true);
+      return off;
+    }
+    if (!sampleBackend) return;
+    const off = connectBackend(sampleBackend);
+    const params = new URLSearchParams(location.search);
+    const scene = preview ? 'setup' : (params.get('scene') as SceneId) || 'setup';
+    sampleBackend.boot(scene);
+    if (!preview) {
+      const page = params.get('page');
+      if (page) setState(() => ({ nav: { page: page as any, seq: 99 } }));
+      else if (scene === 'tid' || scene === 'tidDone') setState(() => ({ nav: { page: 'tid', seq: 99 } }));
+    }
     setBooted(true);
-    return () => {
-      off();
-    };
-  }, []);
-  if (location.hash === '#/preview') return <PreviewWindow />;
+    return off;
+  }, [preview]);
   if (!booted) return null;
-  return <Shell />;
+  return preview ? <PreviewWindow /> : <Shell />;
+}
+
+function RuntimeStatus() {
+  const { connected, error } = useStore((s) => ({ connected: s.connected, error: s.runtimeError }), shallow);
+  if (!isDesktop || (connected && !error)) return null;
+  return (
+    <div className={`callout${error ? ' warn' : ''}`} role={error ? 'alert' : 'status'} style={{ margin: '12px 12px 0', flexShrink: 0 }}>
+      <I.info s={15} />
+      {error ? <span>运行时不可用：{error}</span> : <span>正在连接桌面服务…</span>}
+    </div>
+  );
 }
 
 function Shell() {
   const { page, modal, framing, videoOpen, toasts } = useStore((s) => ({ page: s.nav.page, modal: s.ui.modal, framing: s.framing, videoOpen: s.ui.videoOpen, toasts: s.toasts }), shallow);
   const wide = useMedia('(min-width: 1180px)');
   // 宽屏：监视栏常驻（可拖动宽度、可收起）；窄屏：抽屉
-  const [pinned, setPinned] = useState(true);
+  const [pinned, setPinned] = useState(!isDesktop);
   useEffect(() => {
     if (wide) setUi({ videoOpen: pinned });
   }, [wide]);
@@ -48,12 +93,17 @@ function Shell() {
     if (wide) setPinned(videoOpen);
   }, [videoOpen]);
   const mon = useMonitorWidth();
+  const [scriptVisited, setScriptVisited] = useState(false);
+  useEffect(() => {
+    if (page === 'script') setScriptVisited(true);
+  }, [page]);
   // 大画布（眼睛选取 / OCR 区域）占用时只保留一份同源画面：监看栏收成日志栏
   const canvasBusy = !!framing || page === 'ocr';
   const docked = wide && videoOpen;
-  const drawer = !wide && videoOpen && !framing;
+  const drawer = !wide && videoOpen && !canvasBusy;
 
   useEffect(() => {
+    if (isDesktop) return;
     const k = (e: KeyboardEvent) => {
       if (!e.ctrlKey) return;
       if (e.key === '=' || e.key === '+') { e.preventDefault(); toast('界面缩放将在重启后生效（样例）'); }
@@ -65,26 +115,31 @@ function Shell() {
 
   return (
     <div className="shell">
-      <TopBar onScene={(id) => { backend.applyScene(id as SceneId); if (id === 'fresh') { backend.boot('fresh'); } setState(() => ({ nav: { page: id.startsWith('tid') ? 'tid' : 'hunt', seq: Date.now() }, framing: null })); }} />
+      <TopBar onScene={sampleBackend ? applyScene : undefined} onPreview={openPreview} />
       <Rail />
       <div className={'body ' + (docked ? 'with-mon' : '')} style={docked ? { gridTemplateColumns: `minmax(0, 1fr) ${canvasBusy ? Math.min(mon.width, 320) : mon.width}px` } : undefined}>
         <div className="main-wrap">
           <main className="main" id="main" aria-hidden={framing ? true : undefined}>
-            {page === 'hunt' && <HuntPage />}
-            {page === 'tid' && <TidPage />}
-            {page === 'static' && <StaticPage />}
-            {page === 'capture' && <CapturePage />}
-            {page === 'iv' && <IvPage />}
-            {page === 'script' && <ScriptPage />}
-            {page === 'ocr' && <OcrPage />}
-            {page === 'records' && <RecordsPage />}
+            <div className="main-layout">
+              {isDesktop && <RuntimeStatus />}
+              <div className="main-content">
+                {page === 'hunt' && <HuntPage />}
+                {page === 'tid' && <TidPage />}
+                {page === 'static' && <StaticPage />}
+                {page === 'capture' && <CapturePage />}
+                {page === 'iv' && <IvPage />}
+                {(scriptVisited || page === 'script') && <div style={{ height: '100%' }} hidden={page !== 'script'}><ScriptPage /></div>}
+                {page === 'ocr' && <OcrPage />}
+                {page === 'records' && <RecordsPage />}
+              </div>
+            </div>
           </main>
           {framing && <FramingWorkspace />}
         </div>
         {docked && (
           <div className="mon-wrap">
             {!canvasBusy && <MonResizer onDrag={mon.set} onReset={mon.reset} width={mon.width} min={mon.min} max={mon.max} />}
-            <Monitor logOnly={canvasBusy} onCollapse={() => setUi({ videoOpen: false })} />
+            <Monitor onPreview={openPreview} logOnly={canvasBusy} onCollapse={() => setUi({ videoOpen: false })} />
           </div>
         )}
         {wide && !videoOpen && (
@@ -96,7 +151,7 @@ function Shell() {
         {drawer && (
           <>
             <div className="drawer-mask" onClick={() => setUi({ videoOpen: false })} />
-            <div className="drawer"><Monitor /></div>
+            <div className="drawer"><Monitor onPreview={openPreview} /></div>
           </>
         )}
       </div>
@@ -116,13 +171,7 @@ function Shell() {
 
 /** 独立预览窗口：只显示画面与叠加信息，可置顶 */
 function PreviewWindow() {
-  const [, force] = useState(0);
-  useEffect(() => {
-    const off = connectBackend(backend);
-    backend.boot('setup');
-    force(1);
-    return () => { off(); };
-  }, []);
+  const sample = useStore((s) => s.sample);
   const frame = useStore((s) => s.frame);
   const o = useStore((s) => s.overlay);
   const sv = scoreView(o.matchScore, o.threshold, o.matchReason);
@@ -130,8 +179,9 @@ function PreviewWindow() {
     <div style={{ position: 'fixed', inset: 0 }}>
       <VideoStage frame={frame} rects={o.matchAt ? [{ id: 'm', rect: o.matchAt, color: sv.tone === 'good' ? '#63d68e' : '#ff6b6b', thin: true }] : []} interactive={false}>
         <div className="ovl tl"><span className="pill">Adv <b className="num">{o.adv}</b></span></div>
-        <div className="ovl tr"><span className="pill" title={sv.title}><span className={sv.cls}>{sv.text}</span> / {o.threshold !== undefined ? o.threshold.toFixed(2) : '—'}</span> <span className="sample-badge" style={{ height: 20 }}>样例数据</span></div>
+        <div className="ovl tr"><span className="pill" title={sv.title}><span className={sv.cls}>{sv.text}</span> / {o.threshold !== undefined ? o.threshold.toFixed(2) : '—'}</span> {sample && !isDesktop && <span className="sample-badge" style={{ height: 20 }}>样例数据</span>}</div>
       </VideoStage>
+      {isDesktop && <div style={{ position: 'absolute', top: 32, left: 0, right: 0 }}><RuntimeStatus /></div>}
     </div>
   );
 }

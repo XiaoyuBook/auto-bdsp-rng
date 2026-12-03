@@ -1,0 +1,168 @@
+diff --git a/runtime/include/bdsp_reverse.hpp b/runtime/include/bdsp_reverse.hpp
+index e8f1ea3..0c405e4 100644
+--- a/runtime/include/bdsp_reverse.hpp
++++ b/runtime/include/bdsp_reverse.hpp
+@@ -11,6 +11,7 @@ struct ReverseIo {
+     std::function<Json(const std::string&, int)> ocr;
+     std::function<void(double)> sleep;
+     Emit emit;
++    std::function<void()> check;
+ };
+ Json reverse_lookup(const Json& script, const Json& seed, const Json& target, const Json& fixed_delay, const ReverseIo& io);
+ }
+diff --git a/runtime/src/automation_host.cpp b/runtime/src/automation_host.cpp
+index b3c31ab..c867a57 100644
+--- a/runtime/src/automation_host.cpp
++++ b/runtime/src/automation_host.cpp
+@@ -214,7 +214,7 @@ struct Session {
+     }
+     Json reverse(const Json& seed,const Json& target){
+         ReverseIo io;io.emit=emit;io.request=[&](const std::string& method,const Json& params){return request(method,params);};
+-        io.sleep=[&](double seconds){sleep(seconds);};
++        io.check=[&]{check();};io.sleep=[&](double seconds){sleep(seconds);};
+         io.ocr=[&](const std::string& operation,int expansion){return ocr_operation(frame(),operation,operation=="stats"?Json{{"expansion",expansion}}:Json::object());};
+         return reverse_lookup(config.at("scripts").at("reverse"),seed,target,config.at("parameters").value("fixed_delay",Json(100)),io);
+     }
+@@ -257,7 +257,16 @@ struct Session {
+         }else validate_static_scripts(scripts,parameters);
+         std::optional<BlinkRng> current;if(start=="reidentify")current.emplace(seed_words(required(required(config,"blink"),"seed")));
+         StaticIo io;
+-        io.current_seed=[&]{const auto seed=current->payload();const auto pair=seed.at("pair");return static_seed(seed,0,config.at("blink").at("npc"),pair[0].get<std::string>()+" "+pair[1].get<std::string>(),clock());};
++        io.current_seed=[&]{
++            const auto& parameters=config.at("parameters");
++            const auto initial=parameters.value("initial_advances",Json(0));
++            if(!initial.is_number_integer() || (initial.is_number_unsigned() && initial>Json(uint64_t(INT64_MAX))))
++                throw Error("INVALID_ARGUMENT","起始 Adv 必须为非负整数");
++            const auto advance=initial.get<int64_t>();
++            if(advance<0) throw Error("INVALID_ARGUMENT","起始 Adv 必须为非负整数");
++            const auto seed=current->payload();const auto pair=seed.at("pair");
++            return static_seed(seed,advance,config.at("blink").at("npc"),pair[0].get<std::string>()+" "+pair[1].get<std::string>(),clock());
++        };
+         io.capture=[&]{return capture();};io.reidentify=[&](const Json& seed){return capture(seed);};io.exit_reidentify=[&](const Json& seed){return capture(seed,false,true);};
+         io.search=[&](const Json& seed,const Json& lead,const Json& nature){return search_rows(seed,lead,nature,nullptr,[&](const std::string& method,const Json& params){return request(method,params);});};io.search_sync=io.search;
+         io.script=[&](const std::string& text,const std::string& name){request("script",{{"text",text},{"name",name},{"scriptId",nullptr}});};
+@@ -270,10 +279,17 @@ struct Session {
+         io.history=[&](const std::string& name,const Json& args){emit({{"event","history"},{"name",name},{"args",args}});};io.external_stop=[&]{return cancelled.load();};
+         io.debug_time=[] {SYSTEMTIME time;GetLocalTime(&time);return std::format("{:02}:{:02}:{:02}",time.wHour,time.wMinute,time.wSecond);};
+         fixed=std::make_unique<StaticRunner>(settings,io);emit({{"event","ready"}});
+-        while(!cancelled){const auto& value=fixed->run();if(value.at("phase")=="已完成"||value.at("phase")=="失败"){
++        while(!cancelled){const auto& value=fixed->run();check();if(value.at("phase")=="已完成"||value.at("phase")=="失败"){
+             terminal={{"event","done"},{"status",value.at("phase")=="失败"?"failed":"completed"},{"message",value.at("log_message")}};return;
+         }}check();
+     }
++    void capture_tid() {
++        emit({{"event","ready"}});
++        auto result=capture(nullptr,true);
++        check();
++        emit({{"event","result"},{"result",result}});
++        terminal={{"event","done"},{"status","completed"},{"result",std::move(result)}};
++    }
+     void run_tid() {
+         TidIo io;
+         io.capture = [&] { return capture(nullptr, true); };
+@@ -297,10 +313,19 @@ struct Session {
+ }
+ void run_host(std::istream& input, const Emit& emit, const Json& config, HostServices services) {
+     const auto command = config.value("command", std::string());
++    if (command == "bdsp-automation-version") {
++        emit({{"event", "result"}, {"result", {{"reverseGuard", 1}}}});
++        return;
++    }
+     if (command == "tid-preview" || command == "delay-estimate") { run_utility_host(input, emit, config); return; }
+     auto session = std::make_shared<Session>(input, emit, config, std::move(services));
+     std::thread([session] { session->listen(); }).detach();
+-    try { if (command == "calibrate") session->calibrate(); else if(config.value("kind",std::string())=="tid")session->run_tid();else session->run_static(); }
++    try {
++        if(command=="calibrate") session->calibrate();
++        else if(command=="capture-tid") session->capture_tid();
++        else if(config.value("kind",std::string())=="tid") session->run_tid();
++        else session->run_static();
++    }
+     catch (const std::exception& error) { session->terminal={{"event", "done"}, {"status", session->cancelled ? "stopped" : "failed"}, {"message", error.what()}}; }
+     session->shutdown();if(!session->terminal.is_null())emit(session->terminal);
+ }
+diff --git a/runtime/src/bdsp_reverse.cpp b/runtime/src/bdsp_reverse.cpp
+index 54cc864..99f8d0c 100644
+--- a/runtime/src/bdsp_reverse.cpp
++++ b/runtime/src/bdsp_reverse.cpp
+@@ -55,8 +55,9 @@ Json reverse_lookup(const Json& script, const Json& seed, const Json& target, co
+     for(const auto& row:matches){ecs::Integer value=ecs::integer(row.at("advances"))-raw+delay;if(value>=0)unique.insert(value);}
+     Json delays=Json::array();std::string list="[";
+     for(const auto& value:unique){if(delays.size())list+=", ";list+=value.str();delays.push_back(ecs::integer_value(value));}list+="]";
++    if(io.check) io.check();
+     io.emit({{"event","history"},{"name","reverse_result"},{"args",{matches,delays}}});activity("complete");
+     io.emit({{"event","log"},{"message","反查完成："+std::to_string(matches.size())+" 个候选；实际 delay："+(delays.empty()?"未匹配":list)}});
+-    return delays;
++    return {{"candidates",std::move(matches)},{"delays",std::move(delays)}};
+ }
+ }
+diff --git a/runtime/src/bdsp_static.cpp b/runtime/src/bdsp_static.cpp
+index 3789cbe..b821555 100644
+--- a/runtime/src/bdsp_static.cpp
++++ b/runtime/src/bdsp_static.cpp
+@@ -323,10 +323,48 @@ void StaticRunner::reverse(){
+     const auto interval=state_.at("_last_shiny_interval");const auto used=state_.at("_last_used_delay").is_null()?delay(locked):value("_last_used_delay");
+     auto finish=[&]{history("cycle_result",{false,interval,nullptr,used});state_["_cycle_started"]=false;};
+     if(!io_.reverse){finish();set_progress(loop_phase,"无反查服务，跳过反查");return;}if(script("reverse").is_null()){finish();set_progress(loop_phase,"未配置反查脚本，跳过反查");return;}
+-    Json observed;try{observed=io_.reverse(captured,locked);}catch(const std::exception& e){state_["_locked_target"]=nullptr;finish();set_progress(loop_phase,"反查失败: "+std::string(e.what()));return;}
+-    const auto normalized=normalize_delay_candidates(observed);
+-    if(!normalized.empty()&&io_.record)try{io_.record(normalized);}catch(const std::exception& e){auto published=progress;published["log_message"]="delay 样本保存失败，本轮继续使用原策略: "+std::string(e.what());emit_progress(published);}
+-    state_["_locked_target"]=nullptr;finish();loop_check();
++    Json observed;
++    try {
++        observed=io_.reverse(captured,locked);
++    } catch(const std::exception& e) {
++        if(should_stop()) return;
++        state_["_locked_target"]=nullptr;
++        finish();
++        set_progress(loop_phase,"反查失败: "+std::string(e.what()));
++        return;
++    }
++    if(should_stop()) return;
++
++    Json unique_shiny=nullptr;
++    if(observed.is_object() && observed.contains("candidates")) {
++        const auto& candidates=observed.at("candidates");
++        if(candidates.is_array() && candidates.size()==1 && candidates.front().is_object()) {
++            const auto shiny=candidates.front().value("shiny",Json(nullptr));
++            if(shiny.is_number_integer() && (shiny==1 || shiny==2)) unique_shiny=candidates.front();
++        }
++    }
++    const auto normalized=normalize_delay_candidates(observed.is_object() ? observed.value("delays",Json::array()) : observed);
++    if(!normalized.empty() && io_.record) {
++        try {
++            io_.record(normalized);
++        } catch(const std::exception& e) {
++            if(should_stop()) return;
++            auto published=progress;
++            published["log_message"]="delay 样本保存失败，本轮继续使用原策略: "+std::string(e.what());
++            emit_progress(published);
++        }
++    }
++    if(should_stop()) return;
++    state_["_locked_target"]=nullptr;
++    if(!unique_shiny.is_null()) {
++        state_["_cycle_started"]=false;
++        history("cycle_result",{true,interval,progress.at("trigger_advances"),used});
++        set_progress(complete_phase,attempt()+" 反查唯一候选为闪光，已停止自动流程；请人工确认，并检查 OCR 判闪阈值",
++            {{"loop_index",value("_completed_loops")},{"result_kind","shiny"},{"reverse_unique_shiny",std::move(unique_shiny)}});
++        return;
++    }
++    finish();
++    loop_check();
+ }
+ void StaticRunner::loop_check(){
+     if(next_loop()){state_["_locked_target"]=nullptr;set_progress(seed_phase,text_option("loop_mode")=="infinite"?"进入下一轮无限循环，运行测种脚本":"进入下一轮循环，运行测种脚本",{{"loop_index",value("_completed_loops")}});return;}
+diff --git a/runtime/tests/bdsp_reverse_replay.cpp b/runtime/tests/bdsp_reverse_replay.cpp
+index db3a402..59466b2 100644
+--- a/runtime/tests/bdsp_reverse_replay.cpp
++++ b/runtime/tests/bdsp_reverse_replay.cpp
+@@ -14,7 +14,7 @@ Json error(const std::exception& e){const auto typed=dynamic_cast<const Error*>(
+ Json replay(const Json& data){
+     Json trace=Json::array(),result;int frames=0,counter=0;std::map<std::string,int> counts;double clock=100;bool cancelled=false;
+     auto check=[&]{if(cancelled)throw Error("Cancelled","自动流程已停止");};
+-    ReverseIo io;io.emit=[&](const Json& event){trace.push_back(event);};
++    ReverseIo io;io.check=check;io.emit=[&](const Json& event){trace.push_back(event);};
+     io.request=[&](const std::string& method,const Json& params){
+         check();trace.push_back({{"event","request"},{"id",++counter},{"method",method},{"params",params}});
+         const auto count=++counts[method];if(data.value("cancel_method",std::string())==method&&count==data.value("at",1))cancelled=true;

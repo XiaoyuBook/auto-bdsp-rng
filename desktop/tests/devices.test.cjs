@@ -1,0 +1,349 @@
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const { existsSync } = require('node:fs');
+const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
+const { inflateSync } = require('node:zlib');
+const { test } = require('node:test');
+const { createDevices } = require('../devices.cjs');
+const { createFrameStore, encodeBgrPng, readRuntimeFrame } = require('../frames.cjs');
+const { RuntimeClient } = require('../runtime-client.cjs');
+const { createSession } = require('../session.cjs');
+
+const bgr = Buffer.from([255, 0, 0, 0, 0, 255, 0, 255, 0, 10, 20, 30]);
+const videoParams = { device: 'Capture A', api: 'mf' };
+const mockCameras = [ { id: 'device-a', name: 'Capture A', index: 0 }, { id: 'device-b', name: 'Capture B', index: 1 } ];
+
+function readPng(png) {
+  const width = png.readUInt32BE(16), height = png.readUInt32BE(20);
+  let compressed = [];
+  for (let offset = 8; offset < png.length;) {
+    const length = png.readUInt32BE(offset);
+    if (png.toString('ascii', offset + 4, offset + 8) === 'IDAT') compressed.push(png.subarray(offset + 8, offset + 8 + length));
+    offset += length + 12;
+  }
+  const lines = inflateSync(Buffer.concat(compressed));
+  const rgb = Buffer.alloc(width * height * 3);
+  for (let y = 0; y < height; y++) {
+    const lineOffset = y * (width * 3 + 1);
+    assert.equal(lines[lineOffset], 1);
+    for (let x = 0; x < width * 3; x++) rgb[y * width * 3 + x] = lines[lineOffset + 1 + x] + (x < 3 ? 0 : rgb[y * width * 3 + x - 3]);
+  }
+  return { width, height, rgb: [...rgb] };
+}
+
+const readPreview = frame => readPng(Buffer.from(frame.url.split(',')[1], 'base64'));
+
+async function until(predicate) {
+  for (let i = 0; i < 300; i++) {
+    const result = predicate();
+    if (result) return result;
+    await delay(10);
+  }
+  assert.fail('Device state or frame did not arrive.');
+}
+
+class MockRuntime extends EventEmitter {
+  constructor(role) {
+    super();
+    this.role = role;
+    this.count = 0;
+    this.calls = [];
+    this.pressed = new Set();
+    this.state = { status: 'idle' };
+  }
+
+  change(state) {
+    this.state = state;
+    this.emit('event', { event: `${this.role}.state`, state });
+  }
+
+  async call(method, args = {}) {
+    this.calls.push({ method, args });
+    switch (method) {
+      case 'video.list': return mockCameras;
+      case 'video.start': {
+        this.change({ status: 'idle' });
+        this.change({ status: 'connecting' });
+        const session = `source-${++this.count}`;
+        this.change({ status: 'connected', deviceId: args.deviceId, backend: args.backend, width: 2, height: 2,
+          session, sharedMemory: { name: session }, baseUrl: 'http://127.0.0.1:12345', token: 'private', reportedFps: 60 });
+        return { accepted: true };
+      }
+      case 'video.stop': this.change({ status: 'idle' }); return this.state;
+      case 'controller.list': return [{ id: 'COM4' }, { id: 'COM8' }];
+      case 'controller.connect': {
+        ++this.count;
+        this.change({ status: 'idle' });
+        this.change({ status: 'connected', name: args.port, owned: false, running: false });
+        return this.state;
+      }
+      case 'controller.status': return this.state;
+      case 'controller.key': {
+        if (args.down) this.pressed.add(args.key);
+        else this.pressed.delete(args.key);
+        return this.state;
+      }
+      case 'controller.acquire': {
+        this.pressed.clear();
+        this.change({ ...this.state, owned: true });
+        return { owner: 'lease' };
+      }
+      case 'controller.sequence': {
+        this.emit('event', { event: 'controller.action.done', operation: 'finished', status: 'completed' });
+        return { operation: 'finished' };
+      }
+      case 'controller.release':
+      case 'controller.stop':
+      case 'controller.reset': {
+        this.pressed.clear();
+        this.change({ ...this.state, owned: false, running: false });
+        return this.state;
+      }
+      case 'controller.disconnect': {
+        assert.equal(this.pressed.size, 0);
+        this.change({ status: 'idle' });
+        return this.state;
+      }
+      default: throw new Error(`Unexpected mock RPC ${method}`);
+    }
+  }
+
+  terminate() { this.emit('offline', new Error(`${this.role} offline`)); }
+  async close() { this.state = { status: 'idle' }; }
+}
+
+function httpFrame(sourceId, sequence, headers = {}) {
+  return new Response(bgr, { headers: {
+    'content-length': String(bgr.length), 'x-frame-session': sourceId, 'x-frame-sequence': String(sequence),
+    'x-frame-timestamp-ns': String(sequence * 1000), 'x-frame-width': '2', 'x-frame-height': '2',
+    'x-frame-stride': '6', 'x-frame-format': 'BGR24', ...headers,
+  } });
+}
+
+function fixture(t, options = {}) {
+  const clients = Object.fromEntries(['video', 'controller'].map(role => [role, new MockRuntime(role)]));
+  const session = createSession('test');
+  const records = [], losses = [], events = [];
+  const devices = createDevices({
+    createClient: role => clients[role],
+    emit: event => { events.push(event); session.publish(event); },
+    onDisconnect: (...args) => losses.push(args), onManualInput: event => records.push(event),
+    fetchFrame: async (url, init) => {
+      assert.equal(init.headers.Authorization, 'Bearer private');
+      const source = url.searchParams.get('session');
+      return httpFrame(source, Number(url.searchParams.get('after')) + 1);
+    },
+    previewIntervalMs: 20, controllerPollMs: 40, ...options,
+  });
+  t.after(() => devices.close());
+  return { devices, clients, records, losses, events, session };
+}
+
+test('frame cache isolates raw bytes, honors pin/age/bytes and invalidates on source change', () => {
+  let clock = 0;
+  const frames = createFrameStore({ maxAgeMs: 30, maxBytes: 24, now: () => clock });
+  frames.setSource('camera-1');
+  const pixels = Buffer.from(bgr);
+  const first = frames.add({ sourceId: 'camera-1', pixels });
+  pixels.fill(0);
+  const ref = { frameId: first.frameId, sourceId: 'camera-1' };
+  frames.get(ref).pixels.fill(99);
+  assert.deepEqual(frames.get(ref).pixels, bgr);
+  frames.pin(ref);
+  clock = 10;
+  const old = frames.add({ sourceId: 'camera-1', pixels });
+  clock = 20;
+  const latest = frames.add({ sourceId: 'camera-1', pixels });
+  assert.throws(() => frames.get({ frameId: old.frameId }), { code: 'FRAME_EXPIRED' });
+  assert.deepEqual(frames.get(ref).pixels, bgr);
+  assert.equal(frames.latest().frameId, latest.frameId);
+  assert.throws(() => frames.get({ ...ref, sourceId: 'wrong-camera' }), { code: 'FRAME_EXPIRED' });
+  clock = 30;
+  assert.throws(() => frames.get(ref), { code: 'FRAME_EXPIRED' });
+  frames.setSource('camera-2');
+  assert.equal(frames.latest(), null);
+  assert.throws(() => frames.get(latest), { code: 'FRAME_EXPIRED' });
+  assert.ok(frames.add({ sourceId: 'camera-2', pixels }).frameId > latest.frameId);
+});
+
+test('PNG output maps BGR24 to RGB and respects source stride and preview scale', async () => {
+  const padded = Buffer.concat([bgr.subarray(0, 6), Buffer.from([88, 99]), bgr.subarray(6)]);
+  const Image = { width: 2, height: 2, stride: 8, pixels: padded };
+  assert.deepEqual(readPng(await encodeBgrPng(Image)), { width: 2, height: 2, rgb: [0, 0, 255, 255, 0, 0, 0, 255, 0, 30, 20, 10] });
+  assert.deepEqual(readPng(await encodeBgrPng(Image, { maxEdge: 1 })), { width: 1, height: 1, rgb: [0, 0, 255] });
+});
+
+test('runtime frames validate the current session, dimensions, byte count and sequence', async () => {
+  const video = { width: 2, height: 2, session: 'session', baseUrl: 'http://127.0.0.1:12345', token: 'private' };
+  const read = (response, after) => readRuntimeFrame(video, { fetchFrame: async () => response, after });
+  const raw = await read(httpFrame(video.session, 2), '1');
+  assert.equal(raw.sourceTimestampNs, '2000');
+  assert.deepEqual(raw.pixels, bgr);
+  assert.equal(await read(new Response(null, { status: 204 })), null);
+  await assert.rejects(read(new Response(null, { status: 409 })), { code: 'SESSION_CHANGED' });
+  await assert.rejects(read(httpFrame('other-session', 1)), { code: 'FRAME_FORMAT' });
+  await assert.rejects(read(httpFrame(video.session, 1), '1'), { code: 'FRAME_FORMAT' });
+  await assert.rejects(read(httpFrame(video.session, 1, { 'content-length': '1000' })), { code: 'FRAME_FORMAT' });
+});
+
+test('windows share one connection and one frame identity across replay, switching and stop', async t => {
+  const { devices, clients, losses, session } = fixture(t, { onFrame: frame => frame.pixels.fill(10) });
+  const main = [], preview = [];
+  session.attach(event => main.push(event));
+  const listed = await devices.refresh({ api: 'mf' });
+  assert.deepEqual(listed.cameras, ['Capture A', 'Capture B']);
+  assert.deepEqual(listed.ports, ['COM4', 'COM8']);
+  await Promise.all([devices.request('devices.connectVideo', videoParams), devices.request('devices.connectVideo', videoParams)]);
+  const first = await until(() => main.find(({ event }) => event.type === 'frame')?.event.frame);
+  assert.equal(clients.video.count, 1);
+  assert.deepEqual(readPreview(first), { width: 2, height: 2, rgb: [0, 0, 255, 255, 0, 0, 0, 255, 0, 30, 20, 10] });
+  assert.deepEqual(devices.frames.get(first).pixels, bgr);
+  assert.equal(devices.getVideo().sourceId, first.sourceId);
+  assert.equal(devices.getVideo().index, 0);
+  const firstSnapshot = session.snapshot();
+  assert.equal(firstSnapshot.events.find(event => event.type === 'frame').frame.sourceId, first.sourceId);
+  assert.doesNotMatch(JSON.stringify(firstSnapshot), /private|sharedMemory/);
+  session.attach(event => preview.push(event));
+  const live = await until(() => preview.find(({ event }) => event.type === 'frame'));
+  assert.deepEqual(live, main.find(({ sequence }) => sequence === live.sequence));
+  await devices.request('devices.pinFrame', first);
+  await assert.rejects(devices.request('devices.connectVideo', { ...videoParams, device: 'Capture B' }), { code: 'BUSY' });
+  await devices.request('devices.reconnectVideo', { ...videoParams, device: 'Capture B' });
+  const switched = await until(() => preview.find(({ event }) => event.type === 'frame' && event.frame.sourceId !== first.sourceId)?.event.frame);
+  assert.ok(switched.frameId > first.frameId);
+  assert.equal(devices.getVideo().index, 1);
+  assert.equal(clients.video.count, 2);
+  assert.throws(() => devices.frames.get(first), { code: 'FRAME_EXPIRED' });
+  assert.deepEqual(losses.map(([role]) => role), ['video']);
+  await devices.request('devices.disconnectVideo');
+  assert.throws(() => devices.frames.get(switched), { code: 'FRAME_EXPIRED' });
+  assert.equal(devices.getVideo(), null);
+  assert.equal(session.snapshot().events.find(event => event.type === 'frame'), undefined);
+  assert.equal(main.at(-1).event.type, 'device.status');
+  await devices.request('devices.reconnectVideo');
+  assert.equal(clients.video.count, 3);
+  assert.equal(devices.getVideo().deviceId, 'device-b');
+});
+
+test('video health detects a stale driver and allows default-target reconnect', async t => {
+  let stale = false;
+  const { devices, clients, losses } = fixture(t, {
+    fetchFrame: async url => stale ? new Response(null, { status: 503 })
+      : httpFrame(url.searchParams.get('session'), Number(url.searchParams.get('after')) + 1),
+    frameHealthMs: 80,
+  });
+  await devices.request('devices.connectVideo', videoParams);
+  const original = await until(() => devices.frames.latest());
+  stale = true;
+  await until(() => devices.getState().video.status === 'error');
+  assert.match(losses[0][1], /新画面/);
+  assert.throws(() => devices.frames.get(original), { code: 'FRAME_EXPIRED' });
+  stale = false;
+  await devices.request('devices.reconnectVideo');
+  assert.equal(clients.video.count, 2);
+  assert.notEqual((await until(() => devices.frames.latest())).sourceId, original.sourceId);
+});
+
+test('manual inputs are deduplicated, released and never replayed across reconnects', async t => {
+  const { devices, clients, records, losses } = fixture(t);
+  const { controller } = clients;
+  await devices.request('devices.connectEasyCon', { port: 'com4' });
+  await devices.request('devices.connectEasyCon', { port: 'COM4' });
+  assert.equal(controller.count, 1);
+  assert.equal(clients.video.count, 0);
+  await Promise.all([
+    devices.request('controller.key', { key: 'A', pressed: true }),
+    devices.request('controller.key', { key: 'A', pressed: true }),
+  ]);
+  await devices.request('controller.release');
+  assert.equal(controller.pressed.size, 0);
+  assert.equal(controller.calls.filter(({ method }) => method === 'controller.key').length, 1);
+  const { owner } = await controller.call('controller.acquire');
+  await assert.rejects(devices.request('controller.key', { key: 'B', pressed: true }), { code: 'BUSY' });
+  await devices.request('controller.release');
+  const sequence = await controller.sequence({ owner, actions: [{ kind: 'wait', duration_ms: 0 }] });
+  assert.equal(sequence.status, 'completed');
+  await controller.call('controller.release', { owner });
+  await devices.request('controller.key', { key: 'Y', pressed: true });
+  await devices.request('devices.reconnectEasyCon', { port: 'COM8' });
+  assert.deepEqual(records.map(({ key, pressed }) => [key, pressed]), [['A', true], ['A', false], ['Y', true], ['Y', false]]);
+  assert.deepEqual(losses.map(([role]) => role), ['controller']);
+  assert.equal(controller.count, 2);
+  assert.equal(controller.pressed.size, 0);
+  assert.equal(devices.getState().easycon.port, 'COM8');
+  const tail = controller.calls.map(({ method }) => method).filter(method => ['controller.stop', 'controller.disconnect', 'controller.connect'].includes(method));
+  assert.deepEqual(tail, ['controller.connect', 'controller.stop', 'controller.disconnect', 'controller.connect']);
+});
+
+test('same-port reconnect waits for old input cleanup before opening a new connection', async t => {
+  let finishCleanup;
+  const cleanup = new Promise(resolve => { finishCleanup = resolve; });
+  t.after(finishCleanup);
+  const { devices, clients } = fixture(t, { onDisconnect: () => cleanup });
+  await devices.request('devices.connectEasyCon', { port: 'COM4' });
+  await devices.request('controller.key', { key: 'A', pressed: true });
+  const reconnect = devices.request('devices.reconnectEasyCon');
+  const oldKey = assert.rejects(devices.request('controller.key', { key: 'Y', pressed: true }), { code: 'DEVICE_CHANGED' });
+  try {
+    await until(() => clients.controller.calls.some(({ method }) => method === 'controller.disconnect'));
+    assert.equal(clients.controller.count, 1);
+    assert.equal(clients.controller.pressed.size, 0);
+  } finally {
+    finishCleanup();
+  }
+  await Promise.all([reconnect, oldKey]);
+  assert.equal(clients.controller.count, 2);
+  assert.equal(clients.controller.pressed.size, 0);
+  assert.equal(devices.getState().easycon.port, 'COM4');
+});
+
+test('device client exits invalidate frames and inputs', async t => {
+  const { devices, clients, records, losses } = fixture(t);
+  await devices.request('devices.connectVideo', videoParams);
+  const frame = await until(() => devices.frames.latest());
+  await devices.request('devices.connectEasyCon', { port: 'COM4' });
+  await devices.request('controller.key', { key: 'A', pressed: true });
+  clients.controller.terminate();
+  clients.video.terminate();
+  assert.equal(devices.getState().video.status, 'error');
+  assert.equal(devices.getState().easycon.status, 'error');
+  assert.deepEqual(records.map(({ pressed }) => pressed), [true, false]);
+  assert.deepEqual(losses, [['controller', 'controller offline'], ['video', 'video offline']]);
+  assert.throws(() => devices.frames.get(frame), { code: 'FRAME_EXPIRED' });
+});
+
+const executable = path.join(__dirname, '..', 'runtime', 'poke-runtime.exe');
+const native = process.platform === 'win32' && existsSync(executable) && process.env.AUTO_BDSP_TEST_NATIVE_DEVICES === '1';
+test('native synthetic video and mock controller work through device service', { skip: !native }, async t => {
+  const clients = {};
+  const devices = createDevices({ createClient: role => (clients[role] = new RuntimeClient({ executable, role, testMode: true })),
+    emit: () => {}, videoOptions: { width: 320, height: 240 }, previewIntervalMs: 25 });
+  t.after(() => devices.close());
+  const listed = await devices.refresh({ api: 'mf' });
+  assert.ok(listed.cameras.some(camera => camera.includes('模拟')));
+  assert.ok(listed.ports.includes('mock'));
+  await devices.request('devices.connectVideo', { device: 'synthetic', api: 'mf' });
+  const frame = await until(() => devices.frames.latest());
+  assert.equal(frame.pixels.length, 320 * 240 * 3);
+  assert.ok(Number(frame.sequence) >= 1);
+  await devices.request('devices.connectEasyCon', { port: 'mock' });
+  const neutral = (await devices.controller.call('controller.debug')).report;
+  await devices.request('controller.key', { key: 'A', pressed: true });
+  assert.notDeepEqual((await devices.controller.call('controller.debug')).report, neutral);
+  await devices.request('controller.release');
+  assert.deepEqual((await devices.controller.call('controller.debug')).report, neutral);
+  const { owner } = await devices.controller.call('controller.acquire');
+  assert.equal((await devices.controller.sequence({ owner, actions: [
+    { kind: 'button', key: 'A', down: true }, { kind: 'wait', duration_ms: 30 },
+  ] })).status, 'completed');
+  await devices.controller.call('controller.stop');
+  assert.deepEqual((await devices.controller.call('controller.debug')).report, neutral);
+  await devices.request('devices.reconnectVideo');
+  const restored = await until(() => devices.frames.latest());
+  assert.notEqual(restored.sourceId, frame.sourceId);
+  assert.throws(() => devices.frames.get(frame), { code: 'FRAME_EXPIRED' });
+  await devices.request('devices.disconnectVideo');
+  assert.throws(() => devices.frames.get(restored), { code: 'FRAME_EXPIRED' });
+  assert.ok(clients.video.child);
+});

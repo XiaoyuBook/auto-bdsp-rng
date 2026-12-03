@@ -1,6 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
-import type { StaticQuery, StaticRow } from '../contract/types';
-import { api, useStore, toast } from '../store';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { StaticPage as StaticPageResponse, StaticQuery, StaticSort, StaticSortKey, TargetFilter } from '../contract/types';
+import { api, getState, useStore, toast } from '../store';
+import { isDesktop } from '../desktop/backend';
+import { DESKTOP_CHARACTERISTICS } from '../desktop/characteristics';
+import { groupParts } from '../lib/target';
+import { FilterModal } from './Hunt';
 import { I, Spinner } from '../ui/icons';
 import { IvCell, NumInput, Seg, Shiny, Sprite } from '../ui/common';
 import { spName } from '../data/game';
@@ -8,35 +12,84 @@ import { SearchSelect, natureOptions, speciesOptions } from '../ui/SearchSelect'
 import { copyText, fmtInt, normSeed } from '../lib/format';
 
 const SEED_RE = /^[0-9a-fA-F]{1,16}$/;
-type SortKey = 'adv' | 'shiny' | 'nature' | 'ivsum' | `iv${number}` | 'height' | 'weight';
+const PAGE_SIZE = 200;
+const MAX_GROUPS = 32;
+const IV_COLUMNS = [['iv0', 'HP'], ['iv1', '攻'], ['iv2', '防'], ['iv3', '特攻'], ['iv4', '特防'], ['iv5', '速']] as const;
+const DEFAULT_SORT: StaticSort = { key: 'adv', dir: 1 };
+const ADV_MAX = isDesktop ? 10_000_000 : Number.MAX_SAFE_INTEGER;
+const EXTRA_MAX = isDesktop ? 1_000_000_000 : 50_000_000;
+const OFFSET_MAX = isDesktop ? 1_000_000 : Number.MAX_SAFE_INTEGER;
+const DEFAULT_QUERY: StaticQuery = {
+  seed0: '', seed1: '', initialAdv: 0, extraAdv: 100000, offset: 0, species: 493, lead: 'none', filter: { shiny: 'any' },
+};
+
+function loadQuery(): StaticQuery {
+  try {
+    const saved = JSON.parse(localStorage.getItem('static.q') ?? 'null') as Partial<StaticQuery> | null;
+    return { ...DEFAULT_QUERY, ...saved, filter: { ...DEFAULT_QUERY.filter, ...saved?.filter } };
+  } catch {
+    return DEFAULT_QUERY;
+  }
+}
+
+const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+const inRange = (value: number, max: number) => Number.isInteger(value) && value >= 0 && value <= max;
 
 export function StaticPage() {
-  const [q, setQ] = useState<StaticQuery>(() => {
-    const saved = localStorage.getItem('static.q');
-    return saved
-      ? JSON.parse(saved)
-      : { seed0: '', seed1: '', initialAdv: 0, extraAdv: 100000, offset: 0, species: 493, lead: 'none', filter: { shiny: 'any' } };
-  });
+  const [q, setQ] = useState(loadQuery);
   const [paste, setPaste] = useState('');
-  const [job, setJob] = useState<string | null>(null);
-  const [rows, setRows] = useState<StaticRow[]>([]);
-  const [total, setTotal] = useState(0);
+  const [requestedJob, setRequestedJob] = useState<string | null>(null);
+  const latestJob = useStore((s) => {
+    if (!isDesktop) return undefined;
+    const ids = Object.keys(s.staticProgress);
+    return ids[ids.length - 1];
+  });
+  const job = requestedJob ?? latestJob;
+  const prog = useStore((s) => (job ? s.staticProgress[job] : undefined));
+  const lastSeed = useStore((s) => s.captureResult);
+  const [result, setResult] = useState<{ key: string; data: StaticPageResponse } | null>(null);
   const [page, setPage] = useState(0);
-  const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: 'adv', dir: 1 });
+  const [sort, setSort] = useState<StaticSort>(DEFAULT_SORT);
   const [sel, setSel] = useState<number | null>(null);
   const [find, setFind] = useState('');
   const [condOpen, setCondOpen] = useState(true);
+  const [editingGroup, setEditingGroup] = useState<number | null>(null);
+  const groups = q.groups ?? [];
+  const [starting, setStarting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [exporting, setExporting] = useState(false);
-  const prog = useStore((s) => (job ? s.staticProgress[job] : undefined));
-  const lastSeed = useStore((s) => s.captureResult);
-  const per = 200;
+  const [actionError, setActionError] = useState('');
+  const [pageError, setPageError] = useState<{ key: string; message: string } | null>(null);
+  const mounted = useRef(false);
+  const startingRef = useRef(false);
+  const viewRevision = useRef(0);
+  const findRevision = useRef(0);
+  const cancellation = useRef<{ jobId: string; promise: Promise<void> } | null>(null);
+  const tableBody = useRef<HTMLTableSectionElement>(null);
+  const scrollTarget = useRef<number | null>(null);
+  const collapsedJob = useRef<string | null>(null);
+  const tableKey = `${job}:${page}:${sort.key}:${sort.dir}`;
+  const rows = !prog?.error && result?.key === tableKey ? result.data.rows : [];
+  const total = result?.data.jobId === job ? result?.data.total ?? 0 : 0;
+  const requestSort = sort.key === 'adv' && sort.dir === 1 ? undefined : sort;
+  const hasProgress = !!prog;
+  const progressMatched = prog?.matched;
+  const progressDone = prog?.done;
+  const progressError = prog?.error;
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
   const spOpts = useMemo(() => speciesOptions(), []);
   const natAny = useMemo(() => natureOptions({ value: '', label: '不限' }), []);
   const natSync = useMemo(() => natureOptions(), []);
 
   const s0ok = SEED_RE.test(q.seed0);
   const s1ok = SEED_RE.test(q.seed1);
-  const ready = s0ok && s1ok;
+  const validRange = inRange(q.initialAdv, ADV_MAX) && inRange(q.extraAdv, EXTRA_MAX) && inRange(q.offset, OFFSET_MAX);
+  const ready = s0ok && s1ok && validRange;
 
   // 粘贴整段：支持 "Seed0 Seed1"、Seed[0-3] 四段 32 位
   const applyPaste = (txt: string) => {
@@ -47,57 +100,154 @@ export function StaticPage() {
     return true;
   };
 
-  const run = async () => {
-    if (!ready) return;
-    localStorage.setItem('static.q', JSON.stringify(q));
-    if (job && prog && !prog.done) await api().request('static.cancel', { jobId: job });
-    const r = await api().request('static.generate', { query: { ...q, seed0: normSeed(q.seed0), seed1: normSeed(q.seed1) } });
-    setJob(r.jobId);
-    setRows([]);
-    setTotal(0);
-    setPage(0);
-    setSel(null);
-  };
-
-  useEffect(() => {
-    if (!job || !prog) return;
-    if (prog.done && !prog.cancelled) setCondOpen(false);
-    api().request('static.page', { jobId: job, offset: page * per, limit: per, sort: sort.key === 'adv' && sort.dir === 1 ? undefined : { key: sort.key as any, dir: sort.dir } }).then((r) => {
-      setRows(r.rows);
-      setTotal(r.total);
+  function requestCancel(jobId: string) {
+    if (cancellation.current?.jobId === jobId) return cancellation.current.promise;
+    setCancelling(true);
+    const promise = api().request('static.cancel', { jobId }).finally(() => {
+      if (cancellation.current?.jobId === jobId) {
+        cancellation.current = null;
+        if (mounted.current) setCancelling(false);
+      }
     });
-  }, [job, prog?.done, prog?.matched, page, sort]);
+    cancellation.current = { jobId, promise };
+    return promise;
+  }
 
-  const doFind = async () => {
-    if (!job || !find) return;
-    const r = await api().request('static.page', { jobId: job, offset: 0, limit: 0, sort: sort.key === 'adv' && sort.dir === 1 ? undefined : { key: sort.key as any, dir: sort.dir }, findPrefix: find });
-    if (r.foundIndex === undefined) return toast(`没有以 ${find} 开头的 Adv / PID / EC`, 'warn');
-    setPage(Math.floor(r.foundIndex / per));
-    setSel(r.foundIndex);
-    setTimeout(() => document.querySelector(`[data-i="${r.foundIndex}"]`)?.scrollIntoView({ block: 'center' }), 150);
-  };
-
-  const doExport = async (format: 'csv' | 'txt') => {
+  const cancel = async () => {
     if (!job) return;
-    setExporting(true);
+    setActionError('');
+    const revision = viewRevision.current;
     try {
-      const r = await api().request('static.export', { jobId: job, format });
-      toast(`已导出 ${fmtInt(r.rows)} 条完整候选：${r.path}`, 'good', 5000);
-    } finally {
-      setExporting(false);
+      await requestCancel(job);
+    } catch (error) {
+      if (mounted.current && revision === viewRevision.current) setActionError(`取消失败：${errorText(error)}`);
     }
   };
 
-  const th = (k: SortKey, l: string, cls = '') => (
-    <th key={k} className={'sortable ' + cls} onClick={() => setSort((s) => ({ key: k, dir: s.key === k ? (-s.dir as 1 | -1) : k === 'adv' ? 1 : -1 }))}>
-      {l}
-      {sort.key === k && <span className="arr">{sort.dir === 1 ? '↑' : '↓'}</span>}
+  const run = async () => {
+    if (!ready || startingRef.current) return;
+    startingRef.current = true;
+    viewRevision.current += 1;
+    findRevision.current += 1;
+    scrollTarget.current = null;
+    setStarting(true);
+    setActionError('');
+    try {
+      const query = { ...q, seed0: normSeed(q.seed0), seed1: normSeed(q.seed1) };
+      if (job && !getState().staticProgress[job]?.done) await requestCancel(job);
+      if (!mounted.current) return;
+      const response = await api().request('static.generate', { query });
+      try { localStorage.setItem('static.q', JSON.stringify(q)); } catch { /* 查询不依赖本机存储。 */ }
+      if (!mounted.current) return;
+      setRequestedJob(response.jobId);
+      setResult(null);
+      setPageError(null);
+      setPage(0);
+      setSel(null);
+    } catch (error) {
+      if (mounted.current) setActionError(`生成失败：${errorText(error)}`);
+    } finally {
+      startingRef.current = false;
+      if (mounted.current) setStarting(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!job || !prog?.done || prog.cancelled || prog.error || collapsedJob.current === job) return;
+    collapsedJob.current = job;
+    setCondOpen(false);
+  }, [job, prog?.done, prog?.cancelled, prog?.error]);
+
+  useEffect(() => {
+    if (!job || !hasProgress || progressError || starting || (isDesktop && !progressDone)) return;
+    let current = true;
+    const revision = viewRevision.current;
+    api().request('static.page', { jobId: job, offset: page * PAGE_SIZE, limit: PAGE_SIZE, sort: requestSort }).then((data) => {
+      if (!current || revision !== viewRevision.current || data.jobId !== job) return;
+      setResult({ key: tableKey, data });
+      setPageError(null);
+    }).catch((error: unknown) => {
+      if (current && revision === viewRevision.current) setPageError({ key: tableKey, message: `读取结果失败：${errorText(error)}` });
+    });
+    return () => { current = false; };
+  }, [job, page, hasProgress, isDesktop ? undefined : progressMatched, progressDone, progressError, requestSort, starting, tableKey]);
+
+  useEffect(() => {
+    if (scrollTarget.current === null || result?.key !== tableKey) return;
+    const row = tableBody.current?.querySelector(`[data-i="${scrollTarget.current}"]`);
+    if (!row) return;
+    row.scrollIntoView({ block: 'center' });
+    scrollTarget.current = null;
+  }, [result, tableKey, sel]);
+
+  const doFind = async () => {
+    const prefix = find.trim();
+    if (!job || !prefix || !prog?.done || prog.error || starting) return;
+    const revision = ++findRevision.current;
+    setActionError('');
+    try {
+      const response = await api().request('static.page', { jobId: job, offset: 0, limit: 0, sort: requestSort, findPrefix: prefix });
+      if (!mounted.current || revision !== findRevision.current || response.jobId !== job) return;
+      if (response.foundIndex === undefined) {
+        toast(`没有以 ${prefix} 开头的 Adv / PID / EC`, 'warn');
+        return;
+      }
+      const nextPage = Math.floor(response.foundIndex / PAGE_SIZE);
+      if (nextPage !== page) viewRevision.current += 1;
+      scrollTarget.current = response.foundIndex;
+      setPage(nextPage);
+      setSel(response.foundIndex);
+    } catch (error) {
+      if (mounted.current && revision === findRevision.current) setActionError(`查找失败：${errorText(error)}`);
+    }
+  };
+
+  const doExport = async (format: 'csv' | 'txt') => {
+    if (!job || starting) return;
+    setExporting(true);
+    setActionError('');
+    try {
+      const response = await api().request('static.export', { jobId: job, format });
+      if (mounted.current && 'path' in response) toast(`已导出 ${fmtInt(response.rows)} 条完整候选：${response.path}`, 'good', 5000);
+    } catch (error) {
+      if (mounted.current) setActionError(`导出失败：${errorText(error)}`);
+    } finally {
+      if (mounted.current) setExporting(false);
+    }
+  };
+
+  const changePage = (next: number) => {
+    viewRevision.current += 1;
+    findRevision.current += 1;
+    scrollTarget.current = null;
+    setSel(null);
+    setPage(next);
+  };
+
+  const canSort = !!prog?.done && !prog.error && (!isDesktop || !prog.cancelled) && !starting;
+  const th = (key: StaticSortKey, label: string, cls = '') => (
+    <th key={key} className={(canSort ? 'sortable ' : '') + cls} aria-sort={sort.key === key ? sort.dir === 1 ? 'ascending' : 'descending' : 'none'}>
+      <button className="btn ghost xs" style={{ padding: 0, minWidth: 0, font: 'inherit' }} disabled={!canSort} onClick={() => {
+        changePage(0);
+        setSort((current) => ({ key, dir: current.key === key ? (current.dir === 1 ? -1 : 1) : key === 'adv' ? 1 : -1 }));
+      }}>
+        {label}{sort.key === key && <span className="arr">{sort.dir === 1 ? '↑' : '↓'}</span>}
+      </button>
     </th>
   );
 
-  const pct = prog ? Math.min(100, (prog.scanned / prog.range) * 100) : 0;
-  const pages = Math.max(1, Math.ceil(total / per));
-  const summary = useMemo(() => `${spName(q.species)} · Adv ${fmtInt(q.initialAdv)} – ${fmtInt(q.initialAdv + q.extraAdv)}${q.lead === 'synchronize' ? ` · 同步 ${q.syncNature}` : ''} · ${{ any: '不限异色', either: '仅异色', star: '仅星闪', square: '仅方闪' }[q.filter.shiny ?? 'any']}`, [q]);
+  const pct = prog && prog.range > 0 ? Math.min(100, (prog.scanned / prog.range) * 100) : 0;
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const error = actionError || progressError || (pageError?.key === tableKey ? pageError.message : '');
+  const summary = useMemo(() => `${spName(q.species)} · Adv ${fmtInt(q.initialAdv)} – ${fmtInt(q.initialAdv + q.extraAdv)}${q.lead === 'synchronize' ? ` · 同步 ${q.syncNature}` : isDesktop && q.lead === 'cuteCharm' ? ` · 迷人之躯 ${q.leadGender === 'male' ? '♂' : '♀'}` : ''} · ${{ any: '不限异色', either: '仅异色', star: '仅星闪', square: '仅方闪' }[q.filter.shiny ?? 'any']}`, [q]);
+  const saveGroup = (filter: TargetFilter) => {
+    if (editingGroup === null) return;
+    setQ((current) => {
+      const next = [...(current.groups ?? [])];
+      next[editingGroup] = filter;
+      return { ...current, groups: next };
+    });
+  };
 
   return (
     <div className="page wide" style={{ display: 'flex', flexDirection: 'column', height: '100%', paddingBottom: 12 }}>
@@ -136,14 +286,18 @@ export function StaticPage() {
                 <label>目标宝可梦</label>
                 <SearchSelect value={q.species} options={spOpts} onChange={(v) => setQ({ ...q, species: v })} placeholder="名称片段或图鉴号" testId="static-species" ariaLabel="目标宝可梦" />
               </div>
-              <div className="field" style={{ width: 120 }}><label>初始帧</label><NumInput value={q.initialAdv} min={0} onChange={(v) => setQ({ ...q, initialAdv: v })} /></div>
-              <div className="field" style={{ width: 130 }}><label>追加帧数</label><NumInput value={q.extraAdv} min={0} max={50_000_000} step={10000} onChange={(v) => setQ({ ...q, extraAdv: v })} /></div>
-              <div className="field" style={{ width: 90 }}><label>Offset</label><NumInput value={q.offset} min={0} onChange={(v) => setQ({ ...q, offset: v })} /></div>
+              <div className="field" style={{ width: 120 }}><label>初始帧</label><NumInput value={q.initialAdv} min={0} max={ADV_MAX} aria-label="初始帧" onChange={(v) => setQ({ ...q, initialAdv: v })} /></div>
+              <div className="field" style={{ width: 130 }}><label>追加帧数</label><NumInput value={q.extraAdv} min={0} max={EXTRA_MAX} step={10000} aria-label="追加帧数" onChange={(v) => setQ({ ...q, extraAdv: v })} /></div>
+              <div className="field" style={{ width: 90 }}><label>Offset</label><NumInput value={q.offset} min={0} max={OFFSET_MAX} aria-label="Offset" onChange={(v) => setQ({ ...q, offset: v })} /></div>
               <div className="field" style={{ flex: '1 1 230px' }}>
                 <label>队首{q.lead === 'synchronize' && <span className="dim">· 同步性格</span>}</label>
                 <div className="row">
-                  <select className="sel grow" value={q.lead} onChange={(e) => setQ({ ...q, lead: e.target.value as any, syncNature: e.target.value === 'synchronize' ? q.syncNature ?? '胆小' : undefined })}><option value="none">无</option><option value="synchronize">同步</option><option value="cuteCharm">迷人之躯</option></select>
+                  <select className="sel grow" aria-label="队首" value={q.lead} onChange={(e) => setQ({ ...q, lead: e.target.value as StaticQuery['lead'], syncNature: e.target.value === 'synchronize' ? q.syncNature ?? '胆小' : undefined })}><option value="none">无</option><option value="synchronize">同步</option><option value="cuteCharm">迷人之躯</option></select>
                   {q.lead === 'synchronize' && <SearchSelect value={q.syncNature ?? '胆小'} options={natSync} onChange={(v) => setQ({ ...q, syncNature: v })} width={130} placeholder="性格片段" testId="static-sync" ariaLabel="同步性格" />}
+                  {isDesktop && q.lead === 'cuteCharm' && (
+                    <Seg value={q.leadGender ?? 'female'} onChange={(leadGender) => setQ({ ...q, leadGender })}
+                      options={[{ v: 'female', l: '雌性 ♀' }, { v: 'male', l: '雄性 ♂' }]} />
+                  )}
                 </div>
               </div>
             </div>
@@ -159,35 +313,65 @@ export function StaticPage() {
               </div>
               <div className="field" style={{ width: 160 }}><label>筛选性格</label><SearchSelect value={q.filter.natures?.[0] ?? ''} options={natAny} onChange={(v) => setQ({ ...q, filter: { ...q.filter, natures: v ? [v] : undefined } })} placeholder="性格片段" testId="static-nature" ariaLabel="筛选性格" /></div>
               <span className="sp" />
-              <button className="btn primary lg field-btn" disabled={!ready} onClick={run} data-testid="generate"><I.play s={14} />生成</button>
+              <button className="btn primary lg field-btn" disabled={!ready || starting || exporting} onClick={run} data-testid="generate">{starting ? <Spinner /> : <I.play s={14} />}生成</button>
             </div>
+            {isDesktop && (
+              <div className="col" style={{ gap: 6 }}>
+                <div className="row wrap">
+                  <button className="btn sm" disabled={groups.length >= MAX_GROUPS} onClick={() => setEditingGroup(groups.length)} data-testid="static-add-group"><I.plus s={13} />添加条件组</button>
+                  <span className="dim" style={{ fontSize: 12 }}>先满足上方的公共筛选，再满足以下任意一组。每组条件均须满足。</span>
+                </div>
+                <ol className="tgt-groups" data-testid="static-groups">
+                  {groups.map((filter, index) => (
+                    <li className="tgt-g" key={index}>
+                      <span className="tgt-n">第 {index + 1} 组</span>
+                      <span className="tgt-parts">
+                        {groupParts(filter).map(({ k, label, text }) => <span className="tgt-p" key={k}>{k !== 'shiny' && <em>{label}</em>}{text}</span>)}
+                      </span>
+                      <span className="sp" />
+                      <button className="btn ghost xs" onClick={() => setEditingGroup(index)} aria-label={`编辑第 ${index + 1} 组`}>编辑</button>
+                      <button className="btn ghost xs" onClick={() => setQ({ ...q, groups: groups.filter((_, item) => item !== index) })} aria-label={`删除第 ${index + 1} 组`}>删除</button>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            )}
           </div>
         )}
       </section>
 
+      {editingGroup !== null && (
+        <FilterModal species={q.species} index={editingGroup} isNew={editingGroup === groups.length}
+          value={groups[editingGroup] ?? { shiny: 'any' }} characteristics={DESKTOP_CHARACTERISTICS}
+          onChange={saveGroup} onClose={() => setEditingGroup(null)} />
+      )}
+      {!validRange && <div className="callout warn" role="alert">初始帧、追加帧数和 Offset 必须为范围内的整数。</div>}
+      {error && <div className="callout warn" role="alert" style={{ marginTop: 12 }}>{error}</div>}
       {job && (
         <section className="card" style={{ marginTop: 12, flex: 1, minHeight: 240, display: 'flex', flexDirection: 'column' }}>
           <div className="card-h">
-            {prog && !prog.done ? (
+            {!prog?.done ? (
               <>
                 <Spinner />
-                <span>正在生成 <b className="num">{pct.toFixed(0)}%</b> · 已命中 <b className="num">{fmtInt(prog.matched)}</b></span>
-                <button className="btn ghost xs" onClick={() => api().request('static.cancel', { jobId: job })}>取消</button>
+                <span>正在生成 <b className="num">{pct.toFixed(0)}%</b> · 已命中 <b className="num">{fmtInt(prog?.matched ?? 0)}</b></span>
+                <button className="btn ghost xs" disabled={starting || cancelling} onClick={cancel}>{cancelling ? '取消中…' : '取消'}</button>
               </>
+            ) : prog.error ? (
+              <h3>生成失败</h3>
             ) : (
               <>
-                <h3 data-testid="result-count">{prog?.cancelled ? '已取消，' : ''}共 <span className="num">{fmtInt(total)}</span> 个候选</h3>
-                <span className="dim" style={{ fontSize: 12 }}>扫描 {fmtInt(prog?.range)} 帧</span>
+                <h3 data-testid="result-count">{prog.cancelled ? '已取消，' : ''}共 <span className="num">{fmtInt(isDesktop && !prog.cancelled ? prog.matched : total)}</span> 个候选</h3>
+                <span className="dim" style={{ fontSize: 12 }}>已扫描 {fmtInt(prog.scanned)} 帧</span>
               </>
             )}
             <span className="sp" />
             <div className="row" style={{ position: 'relative' }}>
               <I.search s={13} className="dim" style={{ position: 'absolute', left: 8 }} />
-              <input className="inp sm" style={{ width: 160, paddingLeft: 26 }} placeholder="Adv / PID / EC 前缀" value={find} onChange={(e) => setFind(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && doFind()} />
+              <input className="inp sm" style={{ width: 160, paddingLeft: 26 }} placeholder="Adv / PID / EC 前缀" value={find} disabled={!canSort} onChange={(e) => { findRevision.current += 1; setFind(e.target.value); }} onKeyDown={(e) => e.key === 'Enter' && doFind()} />
             </div>
-            <button className="btn sm" disabled={!total} onClick={() => copyText(rows.map((r) => [r.adv, r.shiny, r.nature, ...r.ivs, r.pid].join('\t')).join('\n')).then(() => toast('已复制本页', 'good'))}><I.copy s={13} />复制本页</button>
-            <button className="btn sm primary" disabled={!total || !prog?.done || exporting} onClick={() => doExport('csv')} data-testid="export-csv">{exporting ? <Spinner /> : <I.download s={13} />}导出全部 CSV</button>
-            <button className="btn sm" disabled={!total || !prog?.done || exporting} onClick={() => doExport('txt')}>TXT</button>
+            <button className="btn sm" disabled={!rows.length || !!progressError || starting} onClick={() => copyText(rows.map((r) => [r.adv, r.shiny, r.nature, ...r.ivs, r.pid].join('\t')).join('\n')).then(() => toast('已复制本页', 'good')).catch((error: unknown) => toast(errorText(error), 'error'))}><I.copy s={13} />复制本页</button>
+            <button className="btn sm primary" disabled={!total || !canSort || prog?.cancelled || exporting} onClick={() => doExport('csv')} data-testid="export-csv">{exporting ? <Spinner /> : <I.download s={13} />}导出全部 CSV</button>
+            <button className="btn sm" disabled={!total || !canSort || prog?.cancelled || exporting} onClick={() => doExport('txt')}>TXT</button>
           </div>
           <div className="tbl-wrap" style={{ flex: 1, border: 0, borderRadius: 0 }}>
             <table className="tbl" data-testid="static-table">
@@ -197,7 +381,7 @@ export function StaticPage() {
                   {th('shiny', '异色')}
                   {th('nature', '性格')}
                   <th>个性</th>
-                  {['HP', '攻', '防', '特攻', '特防', '速'].map((n, i) => th(`iv${i}`, n, 'r'))}
+                  {IV_COLUMNS.map(([key, label]) => th(key, label, 'r'))}
                   {th('ivsum', '总和', 'r')}
                   <th className="c">特性</th>
                   <th className="c">性别</th>
@@ -207,11 +391,11 @@ export function StaticPage() {
                   {th('weight', '体重', 'r')}
                 </tr>
               </thead>
-              <tbody>
+              <tbody ref={tableBody}>
                 {rows.map((r, i) => {
-                  const gi = page * per + i;
+                  const gi = page * PAGE_SIZE + i;
                   return (
-                    <tr key={r.adv + ':' + i} data-i={gi} className={(sel === gi ? 'sel ' : '') + (r.shiny !== 'none' ? 'hl-gold' : '')} onClick={() => setSel(gi)}>
+                    <tr key={r.adv + ':' + i} title={r.matchedGroups?.length ? `命中条件组 ${r.matchedGroups.map((index) => index + 1).join('、')}` : undefined} data-i={gi} className={(sel === gi ? 'sel ' : '') + (r.shiny !== 'none' ? 'hl-gold' : '')} onClick={() => setSel(gi)}>
                       <td className="r num">{fmtInt(r.adv)}</td>
                       <td><Shiny v={r.shiny} /></td>
                       <td>{r.nature}</td>
@@ -229,14 +413,14 @@ export function StaticPage() {
                 })}
               </tbody>
             </table>
-            {!rows.length && prog?.done && <div className="empty"><Sprite id={q.species} />搜索范围内没有符合条件的候选。可以放宽筛选或加大追加帧数。</div>}
+            {result?.key === tableKey && !rows.length && prog?.done && !prog.cancelled && !prog.error && <div className="empty"><Sprite id={q.species} />搜索范围内没有符合条件的候选。可以放宽筛选或加大追加帧数。</div>}
           </div>
-          {total > per && (
+          {total > PAGE_SIZE && !progressError && (
             <div className="pager" style={{ padding: '6px 14px', borderTop: '1px solid var(--line)' }}>
-              <button className="btn xs" disabled={page === 0} onClick={() => setPage(0)}>首页</button>
-              <button className="btn xs" disabled={page === 0} onClick={() => setPage(page - 1)}>上一页</button>
-              <span className="num">第 {page + 1} / {pages} 页 · 每页 {per} 条</span>
-              <button className="btn xs" disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>下一页</button>
+              <button className="btn xs" disabled={page === 0} onClick={() => changePage(0)}>首页</button>
+              <button className="btn xs" disabled={page === 0} onClick={() => changePage(page - 1)}>上一页</button>
+              <span className="num">第 {page + 1} / {pages} 页 · 每页 {PAGE_SIZE} 条</span>
+              <button className="btn xs" disabled={page + 1 >= pages} onClick={() => changePage(page + 1)}>下一页</button>
               <span className="sp" />
               <span className="dim">排序与查找覆盖全部 {fmtInt(total)} 条；导出包含全部结果</span>
             </div>

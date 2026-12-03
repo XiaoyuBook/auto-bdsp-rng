@@ -1,0 +1,113 @@
+const assert = require('node:assert/strict');
+
+async function testAutomation({ main, ready, rpc, js, subscribe, waitFor }) {
+  const call = (command, payload = {}) => rpc(main, command, payload);
+  const evaluate = code => js(main, code);
+  const select = selector => `document.querySelector(${JSON.stringify(selector)})`;
+  const show = (selector, label) => waitFor(() => evaluate(`Boolean(${select(selector)})`), label);
+  const click = async (selector, label) => {
+    await waitFor(() => evaluate(`Boolean(${select(selector)} && !${select(selector)}.disabled)`), label);
+    await evaluate(`${select(selector)}.click()`);
+  };
+  const events = (type, test = 'true') => `window.testEvents.filter(e => e.type === ${JSON.stringify(type)} && (${test}))`;
+  const event = (type, test, label) => waitFor(() => evaluate(`${events(type, test)}.at(-1)`), label);
+  const belongs = runId => `e.runId === ${JSON.stringify(runId)}`;
+  const stopsRun = runId => `e.report.runId === ${JSON.stringify(runId)}`;
+  const requiredMissing = items => items.filter(item => item.required && item.status === 'missing');
+  const waitCapture = (runId, mode, total, count = 1) => {
+    const filter = `${belongs(runId)} && e.round === 1 && e.mode === '${mode}' && e.total === ${total}`;
+    return waitFor(() => evaluate(`${events('capture.progress', filter)}.length >= ${count}`), `${mode} 原生捕获进度 ${total}`);
+  };
+  const awaitStop = async (runId, code) => {
+    const { report } = await event('run.stopped', stopsRun(runId), '任务停止确认');
+    assert.equal(report.code, code, report.detail);
+    assert.equal(report.round, 1);
+    const eventOrder = await evaluate(`window.testEvents.filter(e => (e.type === 'run.stopping' && ${belongs(runId)}) || (e.type === 'run.stopped' && ${stopsRun(runId)})).map(e => e.type)`);
+    assert.deepEqual(eventOrder, ['run.stopping', 'run.stopped']);
+    return report;
+  };
+
+  const hunt = {
+    ...await call('hunt.getConfig'), start: 'capture', starterAuto: false, loop: { kind: 'once' },
+    target: { species: 493, groups: [{ shiny: 'any' }] }, seedConfigId: 'electron-hunt.json',
+    scripts: { advance: 'bdsp过帧.txt', shiny: '阿尔宙斯.txt' },
+  };
+  const tid = {
+    ...await call('tid.getConfig'), start: 'capture', loop: { kind: 'once' },
+    targets: [123], seedConfigId: 'electron-tid.json', scripts: { seed: null, naming: '取名.txt' },
+  };
+  const devices = await call('devices.list', { api: 'mf' });
+  assert.equal(devices.video.status, 'disconnected');
+  const blocked = requiredMissing(await call('hunt.preflight', { config: hunt }));
+  assert.ok(blocked.some(item => item.id === 'video' && item.detail));
+  const camera = devices.cameras.find(name => name.includes('模拟'));
+  assert.ok(camera);
+  await call('devices.connectEasyCon', { port: 'mock' });
+  await call('devices.connectVideo', { device: camera, api: 'mf' });
+  const { frame } = await event('frame', 'true', '模拟源原始画面');
+  const identity = { frameId: frame.frameId, sourceId: frame.sourceId };
+  await call('devices.pinFrame', identity);
+  const rect = { x: 12, y: Math.floor(frame.sourceHeight * 0.75) - 24, w: 138, h: 28 };
+  const roi = { x: 1, y: rect.y - 7, w: 180, h: 60 };
+  const configs = await call('config.listSeed');
+  for (const [kind, id] of [['normal', hunt.seedConfigId], ['tid', tid.seedConfigId]]) {
+    const base = configs.find(config => config.kind === kind);
+    assert.ok(base, `缺少 ${kind} Seed 配置`);
+    const { draftId } = await call('config.captureTemplate', { configId: base.id, rect, ...identity });
+    await call('config.saveSeed', {
+      config: { ...base, id, roi, threshold: 0.7 }, mode: 'create',
+      copyTemplateFrom: base.id, templateDraftId: draftId,
+    });
+  }
+  await call('ocr.setRegion', { id: 'shinyDialog', rect: roi, ...identity });
+  await call('hunt.saveConfig', { config: hunt });
+  await call('tid.saveConfig', { config: tid });
+  assert.deepEqual(requiredMissing(await call('hunt.preflight', { config: hunt })), []);
+  assert.deepEqual(requiredMissing(await call('tid.preflight', { config: tid })), []);
+
+  await click('[data-nav="hunt"]', '定点页面');
+  await click('[data-testid="start"]', '定点启动按钮');
+  const { runId } = await event('run.started', `e.kind === 'hunt'`, '定点启动');
+  await waitCapture(runId, 'seed', 40);
+  await assert.rejects(call('tid.start', { config: tid }), /已有任务|正在运行|运行中/);
+  await assert.rejects(call('capture.start', { configId: hunt.seedConfigId, mode: 'seed' }), /已有任务|正在运行|运行中/);
+
+  const loaded = new Promise(resolve => main.webContents.once('did-finish-load', resolve));
+  main.reload();
+  await loaded;
+  await ready(main);
+  await subscribe(main);
+  await event('run.started', belongs(runId), '重载后同一运行');
+  await event('phase', `${belongs(runId)} && e.round === 1 && e.phase === 'capture'`, '重载后捕获阶段');
+  await waitCapture(runId, 'seed', 40);
+  await click('[data-testid="beacon"]', '重载后回到任务');
+  await show('[data-testid="hunt-run"]', '定点运行页');
+  await click('[data-testid="stop"]', '定点停止按钮');
+  await awaitStop(runId, 'user');
+  await show('[data-testid="stop-report"]', '定点停止报告');
+  assert.equal((await call('records.stopReport', { runId, round: 1 })).code, 'user');
+  console.log('PASS 定点 40 次捕获启动、任务互斥、重载恢复及停止确认');
+
+  await click('[data-nav="tid"]', 'TID 页面');
+  await click('[data-testid="tid-start"]', 'TID 启动按钮');
+  const { runId: tidRunId } = await event('run.started', `e.kind === 'tid'`, 'TID 启动');
+  // TID emits its own initial progress. The second event proves that the native worker also started.
+  await waitCapture(tidRunId, 'tid', 64, 2);
+  await click('[data-testid="stop"]', 'TID 停止按钮');
+  await awaitStop(tidRunId, 'user');
+  await show('[data-testid="stop-report"]', 'TID 停止报告');
+  assert.equal(await evaluate(`${events('naming.result', `e.result.runId === ${JSON.stringify(tidRunId)}`)}.length`), 0);
+  console.log('PASS TID 原生 64 次捕获启动并可停止');
+
+  const { runId: interruptedId } = await call('tid.start', { config: tid });
+  await waitCapture(interruptedId, 'tid', 64, 2);
+  await call('devices.disconnectVideo');
+  await awaitStop(interruptedId, 'deviceLost');
+  await event('device.status', `e.devices.video.status === 'disconnected'`, '视频断开');
+  assert.equal((await call('records.stopReport', { runId: interruptedId, round: 1 })).code, 'deviceLost');
+  assert.ok(requiredMissing(await call('tid.preflight', { config: tid })).some(item => item.id === 'video'));
+  await call('devices.disconnectEasyCon');
+  console.log('PASS 自动 TID 运行中视频断开，记录设备断开并阻止再次启动');
+}
+
+module.exports = { testAutomation };
