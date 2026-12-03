@@ -7,6 +7,8 @@ const { inflateSync } = require('node:zlib');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createCapture } = require('../capture-service.cjs');
+const { createDevices } = require('../devices.cjs');
+const { createAutomationController } = require('../src/automation-controller.cjs');
 const { createOcr } = require('../ocr-service.cjs');
 const { createFrameStore, encodeBgrPng, readRuntimeFrame } = require('../frames.cjs');
 const { RuntimeClient, runtimeExecutable } = require('../runtime-client.cjs');
@@ -390,6 +392,37 @@ test('OCR rejects evicted and foreign frames and ignores results from a source s
   response.resolve({ text: 'old source' });
   await lost;
   assert.equal((await service.request('ocr.regions')).find(x => x.id === 'shinyDialog').lastResult, undefined);
+});
+
+test('mock EasyCon receives only the six L button reports for a 64-blink manual TID capture', { skip: !nativeAvailable, timeout: 15_000 }, async t => {
+  const devices = createDevices({ createClient: role => new RuntimeClient({ executable, role, testMode: true }), emit: () => {} });
+  t.after(() => devices.close());
+  await devices.request('devices.connectEasyCon', { port: 'mock' });
+  const { controller } = devices;
+  const neutral = (await controller.call('controller.debug')).report;
+  const completed = [];
+  const { service, clients } = await captureFixture(t, {
+    isControllerReady: () => devices.getState().easycon.status === 'connected',
+    async tapButton(key, holdMs, signal) {
+      const actions = createAutomationController({ controller, signal });
+      try {
+        assert.deepEqual([key, holdMs], ['L', 50]);
+        await actions.request('keepalive');
+        completed.push(key);
+      } finally { await actions.close(); }
+    },
+  });
+  await service.request('capture.start', { mode: 'tid', configId: 'config_cave' });
+  for (let n = 10; n <= 60; n += 10) {
+    clients[0].emit('event', { event: 'progress', captured: n });
+    await waitFor(() => completed.length === n / 10);
+  }
+  clients[0].emit('event', { event: 'progress', captured: 64 });
+  await service.request('capture.stop');
+  const { history, report } = await controller.call('controller.debug');
+  const buttons = history.map(({ bytes }) => ((bytes[0] << 9) | (bytes[1] << 2) | (bytes[2] >> 5)) & 0xffff);
+  assert.deepEqual(buttons.filter(mask => mask !== 0), Array(6).fill(16));
+  assert.deepEqual(report, neutral);
 });
 
 test('packaged native blink consumes a shared synthetic video session and reaps on stop', { skip: !nativeAvailable, timeout: 55_000 }, async t => {
