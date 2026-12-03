@@ -1,0 +1,9 @@
+node_modules/
+dist/
+*.log
+.vite/
+
+# 以下资源与仓库 docs/assets 中的文件相同，由 scripts/copy-assets.mjs 在 dev/build 时自动补齐
+public/fonts/
+public/icon.png
+public/sprites/

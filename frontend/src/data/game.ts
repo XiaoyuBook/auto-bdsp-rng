@@ -1,0 +1,100 @@
+export interface Species {
+  id: number;
+  name: string;
+  level: number;
+  flawless: number; // 固定 31 的 IV 数
+  genderRatio: number; // 255 = 无性别，254 = 全母，0 = 全公，其余 0~253
+  kind: 'legend' | 'starter' | 'fossil' | 'gift' | 'roamer' | 'static';
+  group: string;
+}
+
+export const SPECIES: Species[] = [
+  { id: 387, name: '草苗龟', level: 5, flawless: 0, genderRatio: 31, kind: 'starter', group: '御三家' },
+  { id: 390, name: '小火焰猴', level: 5, flawless: 0, genderRatio: 31, kind: 'starter', group: '御三家' },
+  { id: 393, name: '波加曼', level: 5, flawless: 0, genderRatio: 31, kind: 'starter', group: '御三家' },
+  { id: 493, name: '阿尔宙斯', level: 80, flawless: 3, genderRatio: 255, kind: 'legend', group: '神奥传说' },
+  { id: 483, name: '帝牙卢卡', level: 47, flawless: 3, genderRatio: 255, kind: 'legend', group: '神奥传说' },
+  { id: 484, name: '帕路奇亚', level: 47, flawless: 3, genderRatio: 255, kind: 'legend', group: '神奥传说' },
+  { id: 487, name: '骑拉帝纳', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '神奥传说' },
+  { id: 491, name: '达克莱伊', level: 50, flawless: 3, genderRatio: 255, kind: 'legend', group: '神奥传说' },
+  { id: 492, name: '谢米', level: 30, flawless: 3, genderRatio: 255, kind: 'legend', group: '神奥传说' },
+  { id: 485, name: '席多蓝恩', level: 70, flawless: 3, genderRatio: 127, kind: 'legend', group: '神奥传说' },
+  { id: 486, name: '雷吉奇卡斯', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '神奥传说' },
+  { id: 480, name: '由克希', level: 50, flawless: 3, genderRatio: 255, kind: 'legend', group: '湖之三神' },
+  { id: 482, name: '亚克诺姆', level: 50, flawless: 3, genderRatio: 255, kind: 'legend', group: '湖之三神' },
+  { id: 481, name: '艾姆利多', level: 50, flawless: 3, genderRatio: 255, kind: 'roamer', group: '游走' },
+  { id: 488, name: '克雷色利亚', level: 50, flawless: 3, genderRatio: 254, kind: 'roamer', group: '游走' },
+  { id: 144, name: '急冻鸟', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '玫瑰公园' },
+  { id: 145, name: '闪电鸟', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '玫瑰公园' },
+  { id: 146, name: '火焰鸟', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '玫瑰公园' },
+  { id: 150, name: '超梦', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '玫瑰公园' },
+  { id: 243, name: '雷公', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '玫瑰公园' },
+  { id: 244, name: '炎帝', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '玫瑰公园' },
+  { id: 245, name: '水君', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '玫瑰公园' },
+  { id: 249, name: '洛奇亚', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '玫瑰公园' },
+  { id: 250, name: '凤王', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '玫瑰公园' },
+  { id: 380, name: '拉帝亚斯', level: 70, flawless: 3, genderRatio: 254, kind: 'legend', group: '玫瑰公园' },
+  { id: 381, name: '拉帝欧斯', level: 70, flawless: 3, genderRatio: 0, kind: 'legend', group: '玫瑰公园' },
+  { id: 382, name: '盖欧卡', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '玫瑰公园' },
+  { id: 383, name: '固拉多', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '玫瑰公园' },
+  { id: 384, name: '烈空坐', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '玫瑰公园' },
+  { id: 377, name: '雷吉洛克', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '玫瑰公园' },
+  { id: 378, name: '雷吉艾斯', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '玫瑰公园' },
+  { id: 379, name: '雷吉斯奇鲁', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '玫瑰公园' },
+  { id: 151, name: '梦幻', level: 1, flawless: 3, genderRatio: 255, kind: 'gift', group: '特典' },
+  { id: 385, name: '基拉祈', level: 5, flawless: 3, genderRatio: 255, kind: 'gift', group: '特典' },
+  { id: 479, name: '洛托姆', level: 15, flawless: 0, genderRatio: 255, kind: 'static', group: '定点' },
+  { id: 442, name: '花岩怪', level: 25, flawless: 0, genderRatio: 127, kind: 'static', group: '定点' },
+  { id: 425, name: '飘飘球', level: 22, flawless: 0, genderRatio: 127, kind: 'static', group: '定点' },
+  { id: 133, name: '伊布', level: 5, flawless: 0, genderRatio: 31, kind: 'gift', group: '赠送' },
+  { id: 440, name: '小福蛋', level: 1, flawless: 0, genderRatio: 254, kind: 'gift', group: '赠送' },
+  { id: 447, name: '利欧路', level: 1, flawless: 0, genderRatio: 31, kind: 'gift', group: '赠送' },
+  { id: 138, name: '菊石兽', level: 1, flawless: 0, genderRatio: 31, kind: 'fossil', group: '化石' },
+  { id: 140, name: '化石盔', level: 1, flawless: 0, genderRatio: 31, kind: 'fossil', group: '化石' },
+  { id: 142, name: '化石翼龙', level: 1, flawless: 0, genderRatio: 31, kind: 'fossil', group: '化石' },
+  { id: 345, name: '触手百合', level: 1, flawless: 0, genderRatio: 31, kind: 'fossil', group: '化石' },
+  { id: 347, name: '太古羽虫', level: 1, flawless: 0, genderRatio: 31, kind: 'fossil', group: '化石' },
+  { id: 408, name: '头盖龙', level: 1, flawless: 0, genderRatio: 31, kind: 'fossil', group: '化石' },
+  { id: 410, name: '盾甲龙', level: 1, flawless: 0, genderRatio: 31, kind: 'fossil', group: '化石' },
+];
+
+export const speciesById = new Map(SPECIES.map((s) => [s.id, s]));
+export const spName = (id: number) => speciesById.get(id)?.name ?? `#${id}`;
+export const spriteUrl = (id: number) => `./sprites/${id}.png`;
+export const isStarter = (id: number) => speciesById.get(id)?.kind === 'starter';
+
+export const NATURES = [
+  '勤奋', '怕寂寞', '勇敢', '固执', '顽皮', '大胆', '坦率', '悠闲', '淘气', '乐天',
+  '胆小', '急躁', '认真', '爽朗', '天真', '内敛', '慢吞吞', '冷静', '害羞', '马虎',
+  '温和', '温顺', '自大', '慎重', '浮躁',
+];
+
+export const STATS = ['HP', '攻击', '防御', '特攻', '特防', '速度'];
+export const STATS_SHORT = ['HP', '攻', '防', '特攻', '特防', '速'];
+
+export const CHARACTERISTICS = [
+  ['非常喜欢吃东西', '经常睡午觉', '常常打瞌睡', '经常乱扔东西', '喜欢悠然自在'],
+  ['以力气大为傲', '喜欢胡闹', '有点容易生气', '喜欢打架', '血气方刚'],
+  ['身体强壮', '抗打能力强', '顽强不屈', '能吃苦耐劳', '善于忍耐'],
+  ['好奇心强', '喜欢恶作剧', '做事万无一失', '经常思考', '非常讲究'],
+  ['意志坚强', '有一点点固执', '讨厌输', '有一点点爱逞强', '很爱面子'],
+  ['喜欢跑步', '对声音敏感', '冒失', '有点轻浮', '逃得快'],
+];
+
+export function characteristicOf(ivs: number[], ec: number) {
+  // 从 EC % 6 起找最高 IV
+  let best = -1;
+  let idx = 0;
+  const start = ec % 6;
+  for (let k = 0; k < 6; k++) {
+    const i = (start + k) % 6;
+    if (ivs[i] > best) {
+      best = ivs[i];
+      idx = i;
+    }
+  }
+  return CHARACTERISTICS[idx][best % 5];
+}
+
+export const SHINY_LABEL: Record<string, string> = { none: '—', star: '★ 星闪', square: '◆ 方闪' };
+export const GENDER_LABEL: Record<string, string> = { male: '♂', female: '♀', genderless: '无' };
