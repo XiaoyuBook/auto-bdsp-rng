@@ -11,6 +11,24 @@ const CANCELLED = Symbol('script cancelled');
 const ARITHMETIC = ['+', '-', '*', '/', '\\', '%', '&', '|', '^', '<<', '>>'];
 const COMPARISON = ['==', '!=', '<', '<=', '>', '>='];
 
+function stickPoint(direction) {
+  if (STICKS.has(direction)) return STICKS.get(direction);
+  const angle = Number(direction?.integer);
+  // The recorder emits degrees in this interval. Leave other numeric forms
+  // to the native evaluator, which also supports angles outside one revolution.
+  if (!Number.isInteger(angle) || angle < 0 || angle >= 360) return undefined;
+  const radians = angle * Math.PI / 180;
+  const tangent = Math.tan(radians);
+  const cosine = Math.cos(radians);
+  const sine = Math.sin(radians);
+  const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+  const unit = value => clamp(Number(value.toFixed(4)), -1, 1);
+  const y = unit(tangent * Math.sign(cosine));
+  const x = tangent === 0 ? Math.sign(cosine) : unit(Math.sign(sine) / tangent);
+  const byte = value => Math.trunc(clamp((1 + value) * 128, 0, 255));
+  return [byte(x), byte(-y)];
+}
+
 function signature(node) {
   return JSON.stringify(node, (key, value) => key === 'location' ? undefined : value);
 }
@@ -128,7 +146,7 @@ function compare(op, left, right) {
 }
 
 function evaluate(node, scope) {
-  if (node.node === 'Literal') return node.value?.integer !== undefined ? BigInt(node.value.integer) : node.value;
+  if (node.node === 'Literal') return node.value?.integer !== undefined ? int32(BigInt(node.value.integer)) : node.value;
   if (node.node === 'Name') return scope.get(node.name);
   if (node.node === 'Unary') {
     const operand = evaluate(node.operand, scope);
@@ -151,7 +169,7 @@ function supports(program) {
       case 'Assignment': return !s.indices.length && (s.operator === '=' || ARITHMETIC.includes(s.operator.slice(0, -1))) && canEvaluate(s.expression);
       case 'Wait': return canEvaluate(s.duration);
       case 'ButtonAction': return KEYS.has(s.button) && (!s.duration || canEvaluate(s.duration));
-      case 'StickAction': return STICKS.has(s.direction) && (!s.duration || canEvaluate(s.duration));
+      case 'StickAction': return Boolean(stickPoint(s.direction)) && (!s.duration || canEvaluate(s.duration));
       case 'ForStatement': return [s.count, s.lower, s.upper, s.step].every(part => part === null || canEvaluate(part)) && supported(s.body);
       case 'IfStatement': return s.branches.every(branch => canEvaluate(branch.condition) && supported(branch.body)) && supported(s.else_body);
       case 'WhileStatement': return canEvaluate(s.condition) && supported(s.body);
@@ -312,7 +330,7 @@ function createStepper(program, { controller, acquire, release, interruptSequenc
       case 'StickAction': {
         progress(trace(frame, index, `${s.side} ${s.direction}`));
         const side = s.side.startsWith('L') ? 'LS' : 'RS';
-        const point = STICKS.get(s.direction);
+        const point = stickPoint(s.direction);
         if (!s.duration) return stickAction(side, point);
         const ms = duration(value(s.duration));
         await sequence([

@@ -458,3 +458,26 @@ test('manual vision only requires a frame for evaluated statements and releases 
   assert.equal((await status()).report.buttons, 0);
   assert.equal((await status()).owned, false);
 });
+
+
+test('recorded diagonal buttons and stick angles replay in the pauseable interpreter', native, async t => {
+  await ensureOutput();
+  const controller = await mockController();
+  const { service, events } = await fixture(t, controller);
+  await service.request('scripts.record', { action: 'start' });
+  service.onManualInput({ key: 'UP_LEFT', pressed: true, ts: 0 });
+  service.onManualInput({ side: 'LS', x: 255, y: 128, ts: 50 });
+  service.onManualInput({ key: 'UP_LEFT', pressed: false, ts: 350 });
+  await service.request('scripts.record', { action: 'stop' });
+  const text = events.filter(event => event.type === 'script.recorded').flatMap(event => event.lines).join('\n');
+  assert.equal(text, 'UPLEFT DOWN\nWAIT 50\nLS 0\nWAIT 300\nUPLEFT UP\nLS RESET');
+  await service.request('scripts.run', { path: 'recorded.ecs', text });
+  await until(events, event => event.state?.canPause && event.state?.line === 4 && event.state?.waitLeftMs > 0);
+  assert.equal((await controller.call('controller.status')).report.lx, 255);
+  await service.request('scripts.pause');
+  await until(events, event => event.state?.status === 'paused');
+  assert.equal((await controller.call('controller.status')).report.lx, 128);
+  assert.deepEqual(await service.request('scripts.resume', { text }), { ok: true });
+  await until(events, event => event.state?.status === 'idle');
+  assert.equal((await controller.call('controller.status')).report.lx, 128);
+});
