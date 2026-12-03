@@ -1,11 +1,19 @@
 const { randomUUID } = require('node:crypto');
 const { performance } = require('node:perf_hooks');
 const { setImmediate: yieldTurn, setTimeout: wait } = require('node:timers/promises');
+const fs = require('node:fs/promises');
+const path = require('node:path');
 
-const MAX_RANGE = 1_000_000;
-const MAX_DELAY = 2_000;
+const MAX_RANGE = 1_000_000_000;
+const MAX_DELAY = 1_000_000_000;
 const MAX_ROUNDS = 9_999;
 const CHECKPOINT_SPAN = 1_024;
+const MAX_SORT_ROWS = 2_000_000;
+const MAX_INLINE_MATCHES = 10_000;
+const MAX_CLIPBOARD_CHARS = 32_000_000;
+const TABLE_CHUNK = 1_024;
+const TID_SORT_KEYS = new Set(['adv', 'tid', 'sid', 'tsv', 'display', 'elapsedMs', 'arrivalAt']);
+const TID_HEADERS = ['Adv', 'TID', 'SID', 'TSV', 'Display TID', '累计用时', '预计到达时间'];
 const LATE = 'tid.missedTrigger';
 const LOST = 'tid.deviceLost';
 const defaultConfig = {
@@ -35,8 +43,8 @@ function normalizeConfig(value) {
     if (!inRange(number, 0, 999_999)) throw new Error('Display TID 必须是 0–999999 的整数。');
     return number;
   });
-  if (!inRange(range, 0, MAX_RANGE)) throw new Error('搜索范围必须是 0–1,000,000 帧。');
-  if (!inRange(delay, 0, MAX_DELAY)) throw new Error('delay 必须是 0–2,000 帧。');
+  if (!inRange(range, 0, MAX_RANGE)) throw new Error('搜索范围必须是 0–1,000,000,000 帧。');
+  if (!inRange(delay, 0, MAX_DELAY)) throw new Error('Delay 必须是 0–1,000,000,000 帧。');
   if (start !== 'script' && start !== 'capture') throw new Error('TID 起点无效。');
   if (!['once', 'count', 'infinite'].includes(loop?.kind) || (loop.kind === 'count' && !inRange(loop.count, 1, MAX_ROUNDS))) {
     throw new Error('循环次数必须是 1–9,999。');
@@ -128,10 +136,11 @@ function makeAdvanceClock(seed) {
   };
 }
 
-function row(adv, sidtid, elapsedMs) {
+function row(adv, sidtid, elapsedMs, wallTime) {
   const tid = sidtid & 0xffff;
   const sid = sidtid >>> 16;
-  return { adv, tid, sid, tsv: (tid ^ sid) >>> 4, display: sidtid % 1_000_000, elapsedMs };
+  return { adv, tid, sid, tsv: (tid ^ sid) >>> 4, display: sidtid % 1_000_000, elapsedMs,
+    ...(wallTime !== undefined && elapsedMs !== null && { arrivalAt: wallTime + elapsedMs }) };
 }
 
 async function generateRows(seed, config, { signal }) {
@@ -139,61 +148,102 @@ async function generateRows(seed, config, { signal }) {
   const words = seedWords(seed);
   const idRng = new Xorshift(words);
   const timingRng = new Xorshift(words);
+  // Grow the checkpoint interval with range to bound memory for large rounds.
+  const span = CHECKPOINT_SPAN * Math.max(1, Math.ceil(range / (CHECKPOINT_SPAN * 65_536)));
+  const checkpointCount = Math.floor(range / span) + 1;
+  const checkpoints = new Float64Array(checkpointCount * 10);
   const pool = new Set(config.targets);
-  const checkpoints = [];
   const matches = [];
+  let matchCount = 0;
   let elapsedMs = 0;
   for (let adv = 0; adv <= range; adv++) {
-    if (adv % CHECKPOINT_SPAN === 0) {
-      // Store restart points so past rounds can be paged without retaining every generated row.
-      checkpoints.push({ idRng: idRng.copy(), timingRng: timingRng.copy(), elapsedMs });
-      if (adv % (CHECKPOINT_SPAN * 16) === 0 && adv !== 0) await yieldTurn(undefined, { signal });
+    if (adv % (CHECKPOINT_SPAN * 16) === 0) {
+      if (adv !== 0) await yieldTurn(undefined, { signal });
       signal.throwIfAborted();
     }
+    if (adv % span === 0) {
+      checkpoints.set([idRng.s0, idRng.s1, idRng.s2, idRng.s3,
+        timingRng.s0, timingRng.s1, timingRng.s2, timingRng.s3, elapsedMs, matchCount], adv / span * 10);
+    }
     const sidtid = nextSidtid(idRng);
-    if (pool.has(sidtid % 1_000_000)) matches.push({ adv, elapsedMs });
+    if (pool.size && pool.has(sidtid % 1_000_000)) {
+      if (matches.length < MAX_INLINE_MATCHES) matches.push({ adv, elapsedMs: adv < seed.adv ? null : elapsedMs });
+      matchCount++;
+    }
     if (adv >= seed.adv) elapsedMs += nextInterval(timingRng);
   }
+
+  function findMatchCheckpoint(offset) {
+    let low = 0;
+    let high = checkpointCount;
+    while (high - low > 1) {
+      const middle = Math.floor((high + low) / 2);
+      if (checkpoints[middle * 10 + 9] <= offset) low = middle;
+      else high = middle;
+    }
+    return low;
+  }
+
   return {
     total: range + 1,
     matches,
+    matchCount,
     read(offset, limit, onlyTargets) {
-      const end = Math.min(range + 1, offset + limit);
-      if (onlyTargets) return readMatches(matches.slice(offset, offset + limit));
+      const total = onlyTargets ? matchCount : range + 1;
+      const end = Math.min(total, offset + limit);
       if (offset >= end) return [];
-      const first = Math.floor(offset / CHECKPOINT_SPAN);
-      const checkpoint = checkpoints[first];
-      const ids = checkpoint.idRng.copy();
-      const timing = checkpoint.timingRng.copy();
+      if (onlyTargets && end <= matches.length) {
+        return matches.slice(offset, end).map(({ adv }) => this.read(adv, 1, false)[0]);
+      }
+      const first = onlyTargets ? findMatchCheckpoint(offset) : Math.floor(offset / span);
+      const base = first * 10;
+      const ids = new Xorshift(checkpoints.subarray(base, base + 4));
+      const timing = new Xorshift(checkpoints.subarray(base + 4, base + 8));
       const rows = [];
-      let elapsed = checkpoint.elapsedMs;
-      for (let adv = first * CHECKPOINT_SPAN; adv < end; adv++) {
+      let elapsed = checkpoints[base + 8];
+      let index = onlyTargets ? checkpoints[base + 9] : first * span;
+      for (let adv = first * span; adv <= range && index < end; adv++) {
         const sidtid = nextSidtid(ids);
-        if (adv >= offset) rows.push(row(adv, sidtid, elapsed));
+        if (!onlyTargets || pool.has(sidtid % 1_000_000)) {
+          if (index++ >= offset) rows.push(row(adv, sidtid, adv < seed.adv ? null : elapsed, seed.wallTime));
+        }
         if (adv >= seed.adv) elapsed += nextInterval(timing);
       }
       return rows;
     },
   };
+}
 
-  function readMatches(page) {
-    let cursor = 0;
-    let ids;
-    return page.map(({ adv, elapsedMs }) => {
-      const first = Math.floor(adv / CHECKPOINT_SPAN);
-      const start = first * CHECKPOINT_SPAN;
-      if (!ids || cursor < start) {
-        ids = checkpoints[first].idRng.copy();
-        cursor = start;
-      }
-      while (cursor < adv) {
-        ids.next();
-        cursor++;
-      }
-      cursor++;
-      return row(adv, nextSidtid(ids), elapsedMs);
-    });
-  }
+function rowMatchCount(rows) {
+  return rows.matchCount ?? rows.matches.length;
+}
+
+function rowMetadata(rows) {
+  const targetAdv = rows.matches[0]?.adv;
+  return { total: rows.total, matches: rows.matches.map(match => match.adv), matchCount: rowMatchCount(rows),
+    ...(targetAdv !== undefined && { targetAdv }) };
+}
+
+function formatDuration(elapsedMs) {
+  if (elapsedMs === null) return '—';
+  const tenths = Math.round(elapsedMs / 100);
+  const hours = Math.floor(tenths / 36_000);
+  const minutes = Math.floor(tenths / 600) % 60;
+  const seconds = Math.floor(tenths / 10) % 60;
+  const pad = value => String(value).padStart(2, '0');
+  return `${hours ? `${pad(hours)}:` : ''}${pad(minutes)}:${pad(seconds)}.${tenths % 10}`;
+}
+
+function formatArrival(arrivalAt) {
+  if (arrivalAt === undefined) return '—';
+  const date = new Date(arrivalAt);
+  const pad = value => String(value).padStart(2, '0');
+  return `${date.getFullYear()}.${pad(date.getMonth() + 1)}.${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function rowFields(item) {
+  return [item.adv, item.tid, item.sid, item.tsv, formatDisplayTid(item.display),
+    formatDuration(item.elapsedMs), formatArrival(item.arrivalAt)];
 }
 
 function codedError(code, message) {
@@ -202,7 +252,8 @@ function codedError(code, message) {
 
 function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyCon, getSeedConfig, getScript,
   acquireRun = () => () => {}, clock = defaultClock, searchRows = generateRows,
-  loadConfig = () => undefined, persistConfig = () => {}, recoverZoom }) {
+  loadConfig = () => undefined, persistConfig = () => {}, recoverZoom,
+  showSaveDialog, writeClipboard }) {
   let active;
   let starting = false;
   let closed = false;
@@ -211,6 +262,161 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
   let writeQueue = Promise.resolve();
   let timelineId = 0;
   const rowCaches = new Map();
+  const sortCaches = new WeakMap();
+  let manualTable;
+  let tableGeneration;
+  let transfer;
+
+  function lookupRows({ tableId, runId, round }) {
+    if (tableId !== undefined) return manualTable?.id === tableId ? manualTable.rows : undefined;
+    return rowCaches.get(runId)?.get(round);
+  }
+
+  async function generateTable(payload) {
+    const { seed0, seed1, adv = 0, measuredAt, range, targets = [] } = payload;
+    const config = normalizeConfig({ ...defaultConfig, range, targets });
+    const wallNow = clock.wallNow();
+    const seed = normalizeSeed({ seed0, seed1, adv, measuredAt }, wallNow);
+    if (measuredAt !== undefined) seed.wallTime = seed.measuredAt;
+    const id = randomUUID();
+    tableGeneration?.abort();
+    const generation = new AbortController();
+    tableGeneration = generation;
+    try {
+      const rows = await generateRows(seed, config, { signal: generation.signal });
+      generation.signal.throwIfAborted();
+      if (transfer?.rows === manualTable?.rows) transfer?.controller.abort();
+      manualTable = { id, rows };
+      return { tableId: id, ...rowMetadata(rows) };
+    } finally {
+      if (tableGeneration === generation) tableGeneration = undefined;
+    }
+  }
+
+  async function sortRows(rows, total, sort, onlyTargets) {
+    if (total > MAX_SORT_ROWS) throw new Error('非 Adv 排序最多支持 2,000,000 条。可以按 Adv 排序，或切换到仅目标。');
+    const key = `${Boolean(onlyTargets)}:${sort.key}:${sort.dir}`;
+    const cached = sortCaches.get(rows);
+    if (cached?.key === key) return cached.pending;
+    const pending = (async () => {
+      const keys = new Float64Array(total);
+      const order = new Uint32Array(total);
+      for (let start = 0; start < total; start += TABLE_CHUNK) {
+        const page = rows.read(start, TABLE_CHUNK, onlyTargets);
+        for (const [index, item] of page.entries()) {
+          keys[start + index] = item[sort.key] ?? -1;
+          order[start + index] = item.adv;
+        }
+        if (start + TABLE_CHUNK < total) await yieldTurn();
+      }
+      // Sort indices so no generated row objects need to be retained.
+      const indices = Uint32Array.from({ length: total }, (_, index) => index);
+      indices.sort((a, b) => sort.dir * (keys[a] - keys[b]) || a - b);
+      return indices.map(index => order[index]);
+    })();
+    sortCaches.set(rows, { key, pending });
+    return pending;
+  }
+
+  async function queryRows(payload) {
+    const { offset, limit, onlyTargets, sort, findPrefix, targetAdv } = payload;
+    if (!inRange(offset, 0, Number.MAX_SAFE_INTEGER) || !inRange(limit, 0, Number.MAX_SAFE_INTEGER)) {
+      throw new Error('TID 行分页参数无效。');
+    }
+    if (sort !== undefined && (!TID_SORT_KEYS.has(sort?.key) || ![1, -1].includes(sort.dir))) throw new Error('ID 表排序参数无效。');
+    if (findPrefix !== undefined && (typeof findPrefix !== 'string' || findPrefix.length > 32)) throw new Error('ID 表查找前缀无效。');
+    if (targetAdv !== undefined && !inRange(targetAdv, 0, MAX_RANGE)) throw new Error('ID 表目标 Adv 无效。');
+    const rows = lookupRows(payload);
+    if (!rows) return { total: 0, rows: [] };
+    const total = onlyTargets ? rowMatchCount(rows) : rows.total;
+    const order = sort && sort.key !== 'adv' ? await sortRows(rows, total, sort, onlyTargets) : undefined;
+    const read = (start, count) => {
+      count = Math.min(count, total - start);
+      if (count <= 0) return [];
+      if (order) return Array.from(order.subarray(start, start + count), adv => rows.read(adv, 1, false)[0]);
+      if (sort?.dir === -1) return rows.read(total - start - count, count, onlyTargets).reverse();
+      return rows.read(start, count, onlyTargets);
+    };
+    const result = { total, rows: read(offset, Math.min(limit, 1000)) };
+    const prefix = findPrefix?.trim().toLowerCase();
+    if (targetAdv !== undefined && !order && !onlyTargets && targetAdv < total) {
+      result.foundIndex = sort?.dir === -1 ? total - 1 - targetAdv : targetAdv;
+    } else if (targetAdv !== undefined || prefix) {
+      for (let start = 0; start < total; start += TABLE_CHUNK) {
+        if (lookupRows(payload) !== rows || closed) break;
+        const page = targetAdv !== undefined && order ? order.subarray(start, start + TABLE_CHUNK) : read(start, TABLE_CHUNK);
+        const index = page.findIndex(item => targetAdv !== undefined ? (order ? item : item.adv) === targetAdv
+          : rowFields(item).some(value => String(value).toLowerCase().startsWith(prefix)));
+        if (index !== -1) { result.foundIndex = start + index; break; }
+        if (start + TABLE_CHUNK < total) await yieldTurn();
+      }
+    }
+    return result;
+  }
+
+  async function transferRows(payload, parent, format) {
+    const rows = lookupRows(payload);
+    if (!rows) throw new Error('没有可复制或导出的 ID 表。');
+    if (transfer) throw new Error('已有 ID 表正在复制或导出。');
+    const { adv } = payload;
+    if (adv !== undefined && !inRange(adv, 0, rows.total - 1)) throw new Error('选中的 Adv 不存在。');
+    const start = adv ?? 0;
+    const count = adv === undefined ? rows.total : 1;
+    const controller = new AbortController();
+    const operation = { rows, controller, done: undefined };
+    transfer = operation;
+    const { signal } = controller;
+    const cancelled = () => signal.aborted || closed || lookupRows(payload) !== rows;
+    async function perform() {
+      const separator = format === 'csv' ? ',' : '\t';
+      const header = `${TID_HEADERS.join(separator)}\r\n`;
+      let destination;
+      let temp;
+      let handle;
+      let text = header;
+      try {
+        if (format === 'csv') {
+          const result = await showSaveDialog(parent, {
+            defaultPath: `ID 表_${count}条.csv`, filters: [{ name: 'CSV', extensions: ['csv'] }],
+          });
+          if (result?.canceled || !result?.filePath || cancelled()) return { cancelled: true };
+          operation.writing = true;
+          destination = path.resolve(result.filePath);
+          const candidate = path.join(path.dirname(destination), `.tid-${randomUUID()}.tmp`);
+          handle = await fs.open(candidate, 'wx', 0o600);
+          temp = candidate;
+          await handle.writeFile(`\uFEFF${header}`, 'utf8');
+        }
+        for (let i = start; i < start + count; i += TABLE_CHUNK) {
+          if (cancelled()) return { cancelled: true };
+          const page = rows.read(i, Math.min(TABLE_CHUNK, start + count - i), false);
+          const chunk = page.map(item => rowFields(item).join(separator)).join('\r\n') + '\r\n';
+          if (handle) await handle.writeFile(chunk, 'utf8');
+          else {
+            text += chunk;
+            if (text.length > MAX_CLIPBOARD_CHARS) throw new Error('ID 表超出剪贴板容量，请使用 CSV 导出。');
+            await yieldTurn();
+          }
+        }
+        if (handle) {
+          await handle.sync();
+          await handle.close();
+          handle = undefined;
+          if (cancelled()) return { cancelled: true };
+          await fs.rename(temp, destination);
+          temp = undefined;
+          return { path: destination, rows: count };
+        }
+        if (cancelled()) return { cancelled: true };
+        writeClipboard(text);
+        return { rows: count };
+      } finally {
+        try { await handle?.close(); } finally { if (temp) await fs.unlink(temp); }
+      }
+    }
+    operation.done = perform();
+    try { return await operation.done; } finally { if (transfer === operation) transfer = undefined; }
+  }
 
   async function getConfig() {
     if (!cachedConfig) {
@@ -235,7 +441,7 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
     return saving;
   }
 
-  async function preflight(config) {
+  async function preflight(config, scriptTexts) {
     const seedNeeded = config.start === 'script' || roundsAllowed(config.loop) > 1;
     async function checkScript(slot, path, label, required, why) {
       let readable = false;
@@ -244,6 +450,7 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
         try {
           const script = await getScript(path);
           readable = typeof script?.text === 'string' ? Boolean(script.text.trim()) : Boolean(script);
+          if (readable && typeof script?.text === 'string' && scriptTexts) scriptTexts[slot] = script.text;
           if (!readable) detail = '脚本为空或不存在。';
         } catch (error) { detail = error.message; }
       }
@@ -380,7 +587,7 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
         run.waitedMs = waited();
       };
       sample();
-      await runScript(run.config.scripts.naming, { ...context(run), signal: run.signal, kind: 'naming', beforeStart });
+      await runScript(run.config.scripts.naming, { ...context(run), signal: run.signal, kind: 'naming', text: run.scriptTexts.tidNaming, beforeStart });
       live(run);
       if (actualAdv === undefined) throw new Error('取名脚本未确认触发帧。');
       namingResult(run, 'done', actualAdv, run.waitedMs);
@@ -408,7 +615,7 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
         await recoverZoom({ ...context(run), signal });
         live(run);
       }
-      await runScript(config.scripts.seed, { ...context(run), signal, kind: 'seed', beforeStart: () => live(run) });
+      await runScript(config.scripts.seed, { ...context(run), signal, kind: 'seed', text: run.scriptTexts.tidSeed, beforeStart: () => live(run) });
     }
     live(run);
     phase(run, 'capture', 'TID/SID 测种');
@@ -424,7 +631,9 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
       onProgress(0);
       const captured = await captureSeed(config.seedConfigId, { ...context(run), signal, onProgress });
       live(run);
-      seed = normalizeSeed(captured, clock.now());
+      const now = clock.now();
+      seed = normalizeSeed(captured, now);
+      seed.wallTime = clock.wallNow() - (now - seed.measuredAt);
     } catch (error) {
       if (error.code === LOST || signal.aborted) throw error;
       live(run);
@@ -440,9 +649,9 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
     let runRows = rowCaches.get(run.id);
     if (!runRows) rowCaches.set(run.id, runRows = new Map());
     runRows.set(run.round, rows);
-    const matches = rows.matches.map(match => match.adv);
-    emit({ type: 'tid.rows', ...context(run), total: rows.total, matches });
-    const total = matches.length;
+    const metadata = rowMetadata(rows);
+    emit({ type: 'tid.rows', ...context(run), ...metadata });
+    const total = metadata.matchCount;
     if (!total) {
       updateRound(run, { candidateCount: 0 });
       return { outcome: 'noCandidate', code: 'completed', title: '搜索结束',
@@ -451,7 +660,8 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
     const target = rows.read(0, 1, true)[0];
     run.target = target;
     run.triggerAdv = target.adv - config.delay;
-    updateRound(run, { candidateCount: total, lockedAdv: target.adv });
+    updateRound(run, { candidateCount: total, lockedAdv: target.adv,
+      frozen: { ...run.summary.frozen, target: formatDisplayTid(target.display) } });
     note(run, 'result', `命中 ${total} 处，选择最早的 Display TID ${formatDisplayTid(target.display)}。`,
       { 'Display TID': formatDisplayTid(target.display), Adv: target.adv, '触发 Adv': run.triggerAdv });
     if (run.triggerAdv < seed.adv) {
@@ -496,6 +706,7 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
       if (run.currentAdv !== undefined) evidence.push({ label: '实际 Adv', value: String(run.currentAdv) });
       const { code, title, detail, phase: stopPhase } = run.stop;
       const report = { ...context(run), phase: stopPhase, code, title, detail, evidence, candidateIds: [],
+        inputsStopped: true, framePreserved: false,
         suggestions: [{ label: '查看本轮记录', action: { kind: 'openRecord' } }] };
       endRound(run, code === 'user' || code === 'deviceLost' ? 'stopped' : result?.outcome ?? 'unknown');
       emit({ type: 'progress.clear', ...context(run) });
@@ -512,14 +723,15 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
     if (closed || active || starting) throw new Error('已有任务正在运行，或 TID 服务已关闭。');
     starting = true;
     try {
-      const items = await preflight(config);
+      const scriptTexts = {};
+      const items = await preflight(config, scriptTexts);
       const missing = items.filter(item => item.required && item.status === 'missing');
       if (missing.length) throw new Error(`启动条件未满足：${missing.map(item => item.label).join('、')}。`);
       if (closed) throw new Error('TID 服务已关闭。');
       const id = `TID-${randomUUID()}`;
       const release = acquireRun(id, 'tid');
       const abort = new AbortController();
-      const run = { id, config, release, abort, signal: abort.signal, round: 0, phase: 'idle' };
+      const run = { id, config, scriptTexts, release, abort, signal: abort.signal, round: 0, phase: 'idle' };
       active = run;
       run.done = Promise.resolve().then(() => execute(run));
       emit({ type: 'run.started', runId: id, kind: 'tid', startPoint: config.start, loop: { ...config.loop }, startedAt: clock.wallNow() });
@@ -529,7 +741,7 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
     }
   }
 
-  async function request(command, payload = {}) {
+  async function request(command, payload = {}, parent) {
     switch (command) {
       case 'tid.getConfig': return getConfig();
       case 'tid.saveConfig': return saveConfig(payload.config);
@@ -539,16 +751,12 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
         return items;
       }
       case 'tid.start': return start(normalizeConfig(payload.config));
-      case 'tid.rows': {
-        const { runId, round, offset, limit, onlyTargets } = payload;
-        if (!inRange(offset, 0, Number.MAX_SAFE_INTEGER) || !inRange(limit, 0, Number.MAX_SAFE_INTEGER)) {
-          throw new Error('TID 行分页参数无效。');
-        }
-        const rows = rowCaches.get(runId)?.get(round);
-        if (!rows) return { total: 0, rows: [] };
-        const total = onlyTargets ? rows.matches.length : rows.total;
-        return { total, rows: rows.read(offset, Math.min(limit, MAX_RANGE + 1), onlyTargets) };
-      }
+      case 'tid.rows': return queryRows(payload);
+      case 'tid.table.generate': return generateTable(payload);
+      case 'tid.table.cancelGeneration': return void tableGeneration?.abort();
+      case 'tid.table.copy': return transferRows(payload, parent, 'txt');
+      case 'tid.table.export': return transferRows(payload, parent, 'csv');
+      case 'tid.table.cancelTransfer': return void transfer?.controller.abort();
       case 'task.stop': return stop(payload.runId);
       default: throw new Error('未知的 TID 命令。');
     }
@@ -572,8 +780,10 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
     },
     async close() {
       closed = true;
+      tableGeneration?.abort();
+      transfer?.controller.abort();
       if (active) await stop(active.id);
-      await writeQueue;
+      await Promise.allSettled([writeQueue, transfer?.writing ? transfer.done : undefined]);
     },
   };
 }

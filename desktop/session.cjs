@@ -1,3 +1,6 @@
+const LOG_CAPACITY = 10_000;
+const LOG_LEVELS = ['debug', 'info', 'warn', 'error'];
+
 function createSession(version) {
   let sequence = 0;
   let hello = { type: 'hello', sample: false, version };
@@ -15,7 +18,7 @@ function createSession(version) {
   const logs = [];
   let logId = 0;
   const shared = new Map();
-  const replayable = new Set(['frame', 'overlay', 'script.state', 'capture.progress', 'capture.result']);
+  const replayable = new Set(['frame', 'overlay', 'script.state', 'controller.output', 'capture.progress', 'capture.result', 'capture.live']);
   const taskFields = new Set(['phase', 'progress', 'target.locked', 'capture.progress', 'tid.rows', 'naming.result']);
   let task;
 
@@ -57,7 +60,7 @@ function createSession(version) {
     if (event.type === 'log') {
       const entry = { ...event.entry, id: ++logId, ts: event.entry.ts ?? Date.now() };
       logs.push(entry);
-      if (logs.length > 1000) logs.shift();
+      if (logs.length > LOG_CAPACITY) logs.shift();
       event = { type: 'log', entry };
     }
     if (event.type === 'hello') hello = event;
@@ -67,6 +70,12 @@ function createSession(version) {
       if (next.status !== 'connected' || previous.sourceId !== next.sourceId) {
         shared.delete('frame');
         shared.delete('overlay');
+        shared.delete('capture.live');
+      }
+      const previousController = devices.devices.easycon;
+      const nextController = event.devices.easycon;
+      if (nextController.status !== 'connected' || previousController.port !== nextController.port) {
+        shared.delete('controller.output');
       }
       devices = { type: 'devices', devices: event.devices };
     }
@@ -98,7 +107,8 @@ function createSession(version) {
 
   function snapshot() {
     const events = [hello, devices, ...progressByJob.values()];
-    for (const kind of ['frame', 'overlay', 'script.state', 'capture.progress', 'capture.result', 'preflight:hunt', 'preflight:starter', 'preflight:tid', 'delay.estimate']) {
+    for (const kind of ['controller.output', 'frame', 'overlay', 'script.state', 'capture.progress', 'capture.result',
+      'capture.live', 'preflight:hunt', 'preflight:starter', 'preflight:tid', 'delay.estimate']) {
       const event = shared.get(kind);
       if (event) events.push(event);
     }
@@ -113,17 +123,20 @@ function createSession(version) {
     return { sequence, events };
   }
 
-  function queryLogs({ runId, round, sources, minLevel, q, limit = 100 } = {}) {
-    const levels = ['debug', 'info', 'warn', 'error'];
-    const count = Number.isInteger(limit) ? Math.min(1000, Math.max(0, limit)) : 100;
+  function queryLogs({ runId, round, sources, level, minLevel, q, afterId, limit = 100 } = {}) {
+    const count = Number.isInteger(limit) ? Math.min(LOG_CAPACITY, Math.max(0, limit)) : 100;
     const search = typeof q === 'string' ? q.toLowerCase() : '';
+    const floor = LOG_LEVELS.indexOf(minLevel);
+    const selectedSources = Array.isArray(sources) ? new Set(sources) : null;
     if (!count) return [];
     return logs.filter(entry =>
+      (!Number.isSafeInteger(afterId) || entry.id > afterId) &&
       (runId === undefined || runId === entry.runId) &&
       (round === undefined || round === entry.round) &&
-      (!Array.isArray(sources) || sources.includes(entry.source)) &&
-      (!minLevel || levels.indexOf(entry.level) >= levels.indexOf(minLevel)) &&
-      (!search || entry.text.toLowerCase().includes(search)),
+      (!selectedSources || selectedSources.has(entry.source)) &&
+      (level === undefined || entry.level === level) &&
+      (floor < 0 || LOG_LEVELS.indexOf(entry.level) >= floor) &&
+      (!search || String(entry.text).toLowerCase().includes(search)),
     ).slice(-count);
   }
 

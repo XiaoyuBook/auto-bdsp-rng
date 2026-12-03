@@ -1,5 +1,8 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
+const { mkdtemp, readFile, writeFile, readdir, rm } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const path = require('node:path');
 const { createTidService, formatDisplayTid, generateRows } = require('../src/tid-service.cjs');
 
 const seed = { seed0: '1111111122222222', seed1: '3333333344444444', adv: 0 };
@@ -292,4 +295,127 @@ test('stop during naming waits for controller cleanup and never reports success'
   assert.equal((await stopped).code, 'user');
   assert.deepEqual(calls.map(call => call.kind), ['capture', 'naming']);
   assert.equal(eventList(events, 'naming.result').length, 0);
+});
+
+
+test('offline configuration survives restart and freezes values and script text at start', async () => {
+  let saved;
+  let text = 'A 100\n';
+  let executed;
+  const caught = deferred();
+  const resume = deferred();
+  const adapter = {
+    loadConfig: () => saved,
+    persistConfig: value => { saved = value; },
+    checkVideo: () => false,
+  };
+  const offline = makeHarness({ adapter }).service;
+  await offline.request('tid.saveConfig', { config: config({ range: 1_000_000_000, delay: 1_000_000_000 }) });
+  await offline.close();
+  const offlineRestart = makeHarness({ adapter }).service;
+  assert.deepEqual(await offlineRestart.request('tid.getConfig'), saved);
+  for (const field of ['range', 'delay']) {
+    await assert.rejects(offlineRestart.request('tid.saveConfig', { config: config({ [field]: 1_000_000_001 }) }), /1,000,000,000/);
+  }
+  const harness = makeHarness({ capture: async (_count, _args, now) => {
+    caught.resolve();
+    await resume.promise;
+    return { ...seed, measuredAt: now };
+  }, adapter: {
+    ...adapter,
+    checkVideo: () => true,
+    getScript: async () => ({ text }),
+    async runScript(script, options) {
+      options.beforeStart();
+      executed = { script, text: options.text };
+    },
+  } });
+  const starting = config({ delay: 0 });
+  await harness.service.request('tid.start', { config: starting });
+  await caught.promise;
+  text = 'B 100\n';
+  starting.scripts.naming = 'mutated.ecs';
+  await harness.service.request('tid.saveConfig', { config: config({ targets: [], range: 0, scripts: { seed: null, naming: 'later.ecs' } }) });
+  resume.resolve();
+  const report = await harness.stopped;
+  assert.deepEqual(executed, { script: 'name.ecs', text: 'A 100\n' });
+  assert.equal(report.inputsStopped, true);
+  assert.equal(report.framePreserved, false);
+  assert.equal((await harness.service.request('tid.getConfig')).scripts.naming, 'later.ecs');
+});
+
+test('independent 205-row table searches across pages and transfers original rows even with only targets', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'bdsp-tid-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const destination = path.join(directory, 'existing.csv');
+  await writeFile(destination, 'original');
+  let clipboard = 'prior';
+  let save = false;
+  const { service } = makeHarness({ adapter: {
+    checkVideo: () => false,
+    checkEasyCon: () => false,
+    writeClipboard(text) { clipboard = text; },
+    showSaveDialog: async () => ({ canceled: !save, filePath: destination }),
+  } });
+  t.after(() => service.close());
+  const generated = await service.request('tid.table.generate', { ...seed, range: 204, targets: [leadingZero.display] });
+  const input = { tableId: generated.tableId };
+  const page = (offset, extra = {}) => service.request('tid.rows', { ...input, offset, limit: 100, ...extra });
+  assert.equal(generated.total, 205);
+  assert.equal(generated.targetAdv, 13);
+  assert.equal(generated.matchCount, 1);
+  assert.deepEqual((await page(200)).rows.map(row => row.adv), [200, 201, 202, 203, 204]);
+  const sort = { key: 'tid', dir: -1 };
+  const originals = (await page(0, { limit: 205 })).rows;
+  const expected = originals.slice().sort((a, b) => b.tid - a.tid || a.adv - b.adv);
+  assert.deepEqual((await page(0, { sort })).rows, expected.slice(0, 100));
+  assert.deepEqual((await page(200, { sort })).rows, expected.slice(200));
+  assert.equal((await page(0, { sort, findPrefix: '065781' })).foundIndex, expected.findIndex(row => row.adv === 13));
+  assert.equal((await page(0, { sort, targetAdv: 204 })).foundIndex, expected.findIndex(row => row.adv === 204));
+  assert.equal((await page(0, { onlyTargets: true, targetAdv: 13 })).foundIndex, 0);
+  assert.equal(originals[0].elapsedMs, 0);
+  assert.equal(originals[2].arrivalAt, undefined);
+  closeTo(originals[2].elapsedMs, frame2At);
+
+  const copying = service.request('tid.table.copy', input);
+  await service.request('tid.table.cancelTransfer');
+  assert.deepEqual(await copying, { cancelled: true });
+  assert.equal(clipboard, 'prior');
+  assert.deepEqual(await service.request('tid.table.copy', { ...input, adv: 204 }), { rows: 1 });
+  assert.match(clipboard, /\r\n204\t/);
+  assert.deepEqual(await service.request('tid.table.copy', { ...input, onlyTargets: true }), { rows: 205 });
+  assert.equal(clipboard.trimEnd().split('\r\n').length, 206);
+
+  assert.deepEqual(await service.request('tid.table.export', { ...input, onlyTargets: true }), { cancelled: true });
+  assert.equal(await readFile(destination, 'utf8'), 'original');
+  save = true;
+  assert.deepEqual(await service.request('tid.table.export', { ...input, onlyTargets: true }), { path: destination, rows: 205 });
+  const csv = (await readFile(destination, 'utf8')).trimEnd().split('\r\n').map(line => line.split(','));
+  assert.equal(csv.length, 206);
+  assert.ok(csv.every(row => row.length === 7));
+  assert.deepEqual(csv.slice(1).map(row => Number(row[0])), originals.map(row => row.adv));
+  assert.equal(csv[14][4], '065781');
+  assert.equal(csv[14][6], '—');
+  assert.deepEqual(await readdir(directory), ['existing.csv']);
+
+  const measuredAt = new Date(2023, 10, 14, 11, 12, 1).getTime();
+  const small = await service.request('tid.table.generate', { ...seed, adv: 2, range: 4, measuredAt });
+  const observed = (await service.request('tid.rows', { tableId: small.tableId, offset: 0, limit: 5 })).rows;
+  assert.equal(observed[1].elapsedMs, null);
+  assert.equal(observed[1].arrivalAt, undefined);
+  assert.equal(observed[2].arrivalAt, measuredAt);
+  closeTo(observed[4].elapsedMs, frame2At);
+  assert.deepEqual(await service.request('tid.table.copy', { tableId: small.tableId }), { rows: 5 });
+  assert.match(clipboard, /2023\.11\.14 11:12:01/);
+  const zero = await service.request('tid.table.generate', { ...seed, range: 0 });
+  assert.equal(zero.total, 1);
+});
+
+test('a cancelled large table build keeps the completed table available', async () => {
+  const { service } = makeHarness();
+  const small = await service.request('tid.table.generate', { ...seed, range: 2 });
+  const building = service.request('tid.table.generate', { ...seed, range: 10_000_000 });
+  await service.request('tid.table.cancelGeneration');
+  await assert.rejects(building, { name: 'AbortError' });
+  assert.equal((await service.request('tid.rows', { tableId: small.tableId, offset: 0, limit: 3 })).total, 3);
 });
