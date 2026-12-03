@@ -59,7 +59,7 @@ function cameraRows(results) {
 function videoBackends(api) {
   if (!VIDEO_APIS.has(api)) throw deviceError('INVALID_ARGUMENT', '不支持的采集方式。');
   if (api === 'auto') return ['msmf', 'dshow'];
-  return [api === 'mf' ? 'msmf' : 'dshow'];
+  return [{ mf: 'msmf', dshow: 'dshow', obs: 'wgc' }[api]];
 }
 
 function captureDescriptor(state, selection) {
@@ -76,20 +76,22 @@ function captureDescriptor(state, selection) {
 
 function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = () => {}, onManualInput = () => {},
   fetchFrame, previewIntervalMs = 125, frameHealthMs = 3_500, connectTimeoutMs = 20_000,
-  controllerPollMs = 1_500, videoOptions = {}, frameOptions } = {}) {
+  controllerPollMs = 1_500, videoOptions = {}, frameOptions, videoPreference, onVideoPreference = () => {} } = {}) {
   const video = createClient('video');
   const controller = installSequenceApi(createClient('controller'));
   const frames = createFrameStore(frameOptions);
   let videoState = { status: 'disconnected' }, easycon = { status: 'disconnected' };
-  let cameraList = [], ports = [], listApi = 'auto', listVersion = 0;
-  let videoAttempt, lastVideo, videoInfo, videoStarted = false, videoTimer, framePump;
+  let savedVideo = videoPreference ? { ...videoPreference } : undefined;
+  let cameraList = [], ports = [], listApi = savedVideo?.api ?? 'auto', listVersion = 0;
+  let videoAttempt, lastVideo = savedVideo, videoInfo, videoStarted = false, videoTimer, framePump;
   let controllerAttempt, lastPort, controllerStarted = false, controllerTimer, controllerBusy = false;
   let videoQueue = Promise.resolve(), controllerQueue = Promise.resolve(), closing = false, closePromise;
   let videoLost = Promise.resolve(), controllerLost = Promise.resolve(), videoReaping = Promise.resolve();
   let manualEpoch = 0;
   const manualButtons = new Set();
 
-  const getState = () => ({ video: { ...videoState }, easycon: { ...easycon }, cameras: cameraList.map(row => row.label), ports: [...ports] });
+  const getState = () => ({ video: { ...videoState }, easycon: { ...easycon }, cameras: cameraList.map(row => row.label), ports: [...ports],
+    ...(savedVideo ? { videoPreference: { ...savedVideo } } : {}) });
   const getVideo = () => videoInfo ? structuredClone(videoInfo) : null;
   const publish = (type = 'devices') => { if (!closing) notify(emit, { type, devices: getState() }); };
   const ensureOpen = () => { if (closing) throw deviceError('CLOSED', '设备服务已关闭。'); };
@@ -168,7 +170,7 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
             url: `data:image/png;base64,${png.toString('base64')}` } });
           notify(onFrame, Object.freeze({ ...raw, frameId, ts }));
         }
-        if (performance.now() - lastFrame > frameHealthMs) throw deviceError('NO_FRAMES', '采集卡已停止提供新画面，请检查连接后重连。');
+        if (performance.now() - lastFrame > frameHealthMs) throw deviceError('NO_FRAMES', '视频源已停止提供新画面，请检查后重连。');
       } catch (error) {
         if (abort.signal.aborted) return;
         if (['FRAME_FORMAT', 'SESSION_CHANGED', 'NO_FRAMES'].includes(error.code) || performance.now() - lastFrame > frameHealthMs) {
@@ -210,7 +212,12 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
       clearTimeout(videoTimer);
       frames.setSource(info.sourceId);
       videoInfo = info;
-      const fps = state.reportedFps > 0 ? state.reportedFps : state.requestedFps;
+      const preference = { device, api, id };
+      if (!sameState(savedVideo, preference)) {
+        savedVideo = preference;
+        notify(onVideoPreference, { ...preference });
+      }
+      const fps = state.reportedFps > 0 ? state.reportedFps : backend === 'wgc' ? undefined : state.requestedFps;
       updateVideo({ status: 'connected', device, api, sourceId: info.sourceId, sourceWidth: info.width, sourceHeight: info.height,
         ...(Number.isFinite(fps) ? { fps } : {}) });
       framePump = new AbortController();
@@ -264,7 +271,6 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
     if (attempts.every(result => result.status === 'rejected')) throw attempts[0].reason;
     const byBackend = attempts.map((result, index) => result.status === 'fulfilled'
       ? result.value.map(row => ({ ...row, backend: backends[index] })) : []);
-    if (api === 'obs') return cameraRows(byBackend[0].filter(row => /\bOBS\b/i.test(row.name)));
     if (api !== 'auto') return cameraRows(byBackend[0]);
     const firstNames = new Set(byBackend[0].map(row => row.name));
     return cameraRows([...byBackend[0], ...byBackend[1].filter(row => !firstNames.has(row.name))]);
@@ -301,19 +307,21 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
     }
   }
 
-  async function connectVideo({ device, api = 'auto' }, reconnect) {
+  async function connectVideo({ device, api = 'auto', preferredId }, reconnect) {
     if (typeof device !== 'string' || !device.trim() || device.length > 2048) throw deviceError('INVALID_ARGUMENT', '请选择视频源。');
     videoBackends(api);
     if (!reconnect && videoAttempt?.api === api && (videoAttempt.device === device || videoAttempt.id === device)) return;
     await videoReaping;
     const choices = await enumerateCameras(api);
     ensureOpen();
-    const selection = choices.find(row => row.label === device || row.id === device);
+    const selection = preferredId
+      ? choices.find(row => row.id === preferredId)
+      : choices.find(row => row.id === device || row.label === device);
     if (!selection) {
       const error = deviceError('DEVICE_MISSING', '找不到所选视频源，请刷新设备列表。');
       if (!videoAttempt) {
         updateVideo(reportFailure({ device, api }, error));
-        lastVideo = { device, api };
+        if (!preferredId) lastVideo = { device, api };
       }
       throw error;
     }
@@ -322,7 +330,7 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
     if (videoStarted) await stopVideo();
     await Promise.all([videoLost, videoReaping]);
     ensureOpen();
-    lastVideo = { device: selection.id, api };
+    lastVideo = { device: selection.label, id: selection.id, api };
     videoAttempt = { ...selection, device: selection.label, api };
     const attempt = videoAttempt;
     videoStarted = true;
@@ -414,12 +422,20 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
     clearButtons();
   }
 
+  function selectionFor(payload, previous) {
+    const { device = previous?.device, api = previous?.api } = payload;
+    if (previous && api === previous.api && (device === previous.device || device === previous.id)) {
+      return { device, api, preferredId: previous.id };
+    }
+    return { device, api };
+  }
+
   async function request(command, payload = {}) {
     ensureOpen();
     switch (command) {
       case 'devices.list': return refresh(payload);
-      case 'devices.connectVideo': return queue('video', () => connectVideo(payload, false));
-      case 'devices.reconnectVideo': return queue('video', () => connectVideo({ ...lastVideo, ...payload }, true));
+      case 'devices.connectVideo': return queue('video', () => connectVideo(selectionFor(payload, savedVideo), false));
+      case 'devices.reconnectVideo': return queue('video', () => connectVideo(selectionFor(payload, lastVideo), true));
       case 'devices.disconnectVideo': return queue('video', stopVideo);
       case 'devices.connectEasyCon': return queue('controller', () => connectController(payload, false));
       case 'devices.reconnectEasyCon': return queue('controller', () => connectController({ port: lastPort, ...payload }, true));

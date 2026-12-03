@@ -1,0 +1,149 @@
+const DEFAULTS = Object.freeze({ previewAlwaysOnTop: true, previewShowRegions: true, zoomFactor: null, monitorCollapsed: true });
+const minimum = { width: 720, height: 480 };
+const videoApis = new Set(['auto', 'mf', 'dshow', 'obs']);
+const boolean = value => typeof value === 'boolean';
+const valid = {
+  previewAlwaysOnTop: boolean,
+  previewShowRegions: boolean,
+  zoomFactor: value => value === null || (Number.isFinite(value) && value >= 0.5 && value <= 1.25),
+  monitorCollapsed: boolean,
+  monitorWidth: value => value === null || (Number.isInteger(value) && value >= 200 && value <= 1000),
+};
+const plainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const validText = value => typeof value === 'string' && !!value.trim() && value.length <= 2048;
+
+function videoSelection(value) {
+  if (!plainObject(value) || !videoApis.has(value.api) || !validText(value.device) || !validText(value.id)) return;
+  return { device: value.device, id: value.id, api: value.api };
+}
+
+function windowBounds(value) {
+  if (!plainObject(value)) return;
+  const { x, y, width, height } = value;
+  if (![x, y, width, height].every(v => Number.isInteger(v) && Math.abs(v) <= 100_000) || width <= 0 || height <= 0) return;
+  return { x, y, width, height };
+}
+
+function fitMainBounds(saved, displays) {
+  if (!saved) return;
+  const areas = displays.map(display => windowBounds(display.workArea)).filter(Boolean);
+  if (!areas.length) return;
+  const overlap = area => Math.max(0, Math.min(saved.x + saved.width, area.x + area.width) - Math.max(saved.x, area.x)) *
+    Math.max(0, Math.min(saved.y + saved.height, area.y + area.height) - Math.max(saved.y, area.y));
+  const work = areas.reduce((best, area) => overlap(area) > overlap(best) ? area : best);
+  const width = Math.min(work.width, Math.max(minimum.width, saved.width));
+  const height = Math.min(work.height, Math.max(minimum.height, saved.height));
+  if (!overlap(work)) {
+    return { x: work.x + Math.floor((work.width - width) / 2), y: work.y + Math.floor((work.height - height) / 2), width, height };
+  }
+  const x = Math.max(work.x, Math.min(saved.x, work.x + work.width - width));
+  const y = Math.max(work.y, Math.min(saved.y, work.y + work.height - height));
+  return { x, y, width, height };
+}
+
+function createPreferences({ storage, emit = () => {}, onError = () => {}, boundsDebounceMs = 250 }) {
+  let state = { ...DEFAULTS };
+  let loading, main, timer, pending = Promise.resolve();
+  const windows = new Map();
+
+  function load() {
+    return loading ??= (async () => {
+      try {
+        const saved = await storage.read();
+        if (!plainObject(saved)) return;
+        for (const [key, validate] of Object.entries(valid)) {
+          if (validate(saved[key])) state[key] = saved[key];
+        }
+        state.video = videoSelection(saved.video);
+        state.mainBounds = windowBounds(saved.mainBounds);
+      } catch (error) { onError(error); }
+    })();
+  }
+
+  function get() {
+    return Object.fromEntries(Object.keys(valid).filter(key => key !== 'monitorWidth' || state[key] != null).map(key => [key, state[key]]));
+  }
+
+  function getVideo() { return state.video && { ...state.video }; }
+  function getMainBounds(displays) { return fitMainBounds(state.mainBounds, displays); }
+
+  function change(update, apply = () => {}) {
+    const writing = pending.then(async () => {
+      await load();
+      if (Object.entries(update).every(([key, value]) => JSON.stringify(state[key]) === JSON.stringify(value))) return;
+      const next = { ...state, ...update };
+      await storage.write(next);
+      state = next;
+      apply();
+    });
+    pending = writing.catch(onError);
+    return writing;
+  }
+
+  function saveVideo(value) {
+    const video = videoSelection(value);
+    if (!video) throw new Error('无效的视频设备偏好。');
+    return change({ video });
+  }
+
+  function applyWindow(window, isPreview) {
+    if (window.isDestroyed()) return;
+    if (isPreview) window.setAlwaysOnTop(state.previewAlwaysOnTop);
+    window.webContents.setZoomFactor(state.zoomFactor ?? 1);
+  }
+
+  async function request(command, payload = {}) {
+    await load();
+    if (command === 'prefs.get') { await pending; return get(); }
+    if (command !== 'prefs.save' || !plainObject(payload)) throw new Error('无效的桌面偏好请求。');
+    for (const [key, value] of Object.entries(payload)) {
+      if (!Object.hasOwn(valid, key) || !valid[key](value)) throw new Error(`无效的桌面偏好：${key}`);
+    }
+    await change(payload, () => {
+      for (const [window, isPreview] of windows) applyWindow(window, isPreview);
+      emit({ type: 'prefs.changed', preferences: get() });
+    });
+    return get();
+  }
+
+  function captureBounds(window) {
+    clearTimeout(timer);
+    if (window.isDestroyed()) return;
+    const mainBounds = windowBounds(window.getNormalBounds());
+    if (mainBounds) void change({ mainBounds }).catch(() => {});
+  }
+
+  function attachWindow(window, { isPreview = false, displays = () => [] } = {}) {
+    windows.set(window, isPreview);
+    applyWindow(window, isPreview);
+    // Chromium can reset a per-origin zoom on the first navigation.
+    window.webContents.on('did-finish-load', () => applyWindow(window, isPreview));
+    if (!isPreview) {
+      main = window;
+      const bounds = getMainBounds(displays());
+      if (bounds) window.setBounds(bounds);
+      const changed = () => {
+        if (window.isMinimized() || window.isMaximized() || window.isFullScreen()) return;
+        clearTimeout(timer);
+        timer = setTimeout(() => captureBounds(window), boundsDebounceMs);
+        timer.unref();
+      };
+      window.on('move', changed);
+      window.on('resize', changed);
+      window.on('close', () => captureBounds(window));
+    }
+    window.once('closed', () => {
+      windows.delete(window);
+      if (main === window) main = undefined;
+    });
+  }
+
+  async function close() {
+    if (main) captureBounds(main);
+    await pending;
+  }
+
+  return { load, get, getVideo, saveVideo, getMainBounds, attachWindow, request, close };
+}
+
+module.exports = { createPreferences, fitMainBounds };
