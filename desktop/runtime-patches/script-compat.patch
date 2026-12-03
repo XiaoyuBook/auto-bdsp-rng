@@ -1,0 +1,262 @@
+diff --git a/runtime/include/image_label_assets.hpp b/runtime/include/image_label_assets.hpp
+index 87a7de5874c6475af22dbee317c20ef1fe9e7872..de0b759bc876e168f00a0ada8d8023336f568e75 100644
+--- a/runtime/include/image_label_assets.hpp
++++ b/runtime/include/image_label_assets.hpp
+@@ -2,6 +2,8 @@
+ #include "image_labels.hpp"
+ #include <filesystem>
+ #include <map>
++#include <optional>
++#include <string_view>
+ 
+ namespace poke {
+ // Preserve the file's exact integer coordinates for diagnostics. A real OpenCV
+@@ -21,6 +23,7 @@ struct ImageLabelCollection {
+     size_t total_files = 0, duplicate_names = 0;
+     std::vector<std::filesystem::path> failed_files;
+ };
+-ImageLabelCollection load_image_labels(const std::vector<std::filesystem::path>& roots);
++ImageLabelCollection load_image_labels(const std::vector<std::filesystem::path>& roots,
++    std::optional<std::string_view> only_name = std::nullopt);
+ Json inspect_image_label_collection(const Json& params, const cv::Mat& frame);
+ }
+diff --git a/runtime/src/image_label_assets.cpp b/runtime/src/image_label_assets.cpp
+index b5dcc5a1dfa1df67decc9ecd5ca39d5bd449aa53..f71a25fdfa7aa5994ac742bb8bb981f685e09bd1 100644
+--- a/runtime/src/image_label_assets.cpp
++++ b/runtime/src/image_label_assets.cpp
+@@ -123,7 +123,8 @@ ImageLabel ImageLabelAsset::preflight(const cv::Mat& frame) const {
+     ImageLabel result{name,image_base64,method,range,target};
+     result.preflight(frame); return result;
+ }
+-ImageLabelCollection load_image_labels(const std::vector<std::filesystem::path>& roots) {
++ImageLabelCollection load_image_labels(const std::vector<std::filesystem::path>& roots,
++    std::optional<std::string_view> only_name) {
+     ImageLabelCollection result;
+     for (const auto& root : roots) {
+         const auto directory = root / L"ImgLabel";
+@@ -131,8 +132,9 @@ ImageLabelCollection load_image_labels(const std::vector<std::filesystem::path>&
+         if (!std::filesystem::is_directory(directory,error)) continue;
+         std::vector<std::filesystem::path> files;
+         for (std::filesystem::directory_iterator it(directory,error), end; !error && it != end; it.increment(error)) {
+-            const auto filename = ecs::casefold(ecs::codepoints(path_string(it->path().filename())));
+-            if (filename.ends_with(U".il")) files.push_back(it->path());
++            const auto& path = it->path();
++            const auto filename = ecs::casefold(ecs::codepoints(path_string(path.filename())));
++            if (filename.ends_with(U".il") && (!only_name || path_string(path.stem()) == *only_name)) files.push_back(path);
+         }
+         if (error) continue;
+         std::stable_sort(files.begin(),files.end(),[](const auto& a,const auto& b) {
+diff --git a/runtime/src/script_host.cpp b/runtime/src/script_host.cpp
+index b6637c0b7fa2d25c20083630722b7dbb3add67fc..0f46bd05f10e6a79438436f072f8e788419a19ba 100644
+--- a/runtime/src/script_host.cpp
++++ b/runtime/src/script_host.cpp
+@@ -187,7 +187,10 @@ void ScriptHost::run(const Json& config) {
+             video->bind(options);
+         }
+         channel->call("script.acquire",Json::object()); acquired=true;
+-        emit_({{"event","script.started"},{"requiresVideo",metadata.value("requires_video",false)},{"videoSession",metadata.value("requires_video",false)?config.value("video",Json::object()).value("session",Json(nullptr)):Json(nullptr)}});
++        const auto video_config = config.value("video", Json::object());
++        const auto requires_video = metadata.value("requires_video", false);
++        emit_({{"event", "script.started"}, {"requiresVideo", requires_video},
++            {"videoSession", requires_video && video_config.is_object() ? video_config.value("session", Json(nullptr)) : Json(nullptr)}});
+         if (config.value("audioDiagnostic", Json(false)) == true) {
+             try {
+                 std::wstring filename(32768, L'\0'); const auto length = GetModuleFileNameW(nullptr, filename.data(), DWORD(filename.size()));
+diff --git a/runtime/src/script_video.cpp b/runtime/src/script_video.cpp
+index fbf5b7adbdb861d4a9cdda8b637ff6228616485b..a29b908294cd8040ffe0481f380dfe5c98fbea57 100644
+--- a/runtime/src/script_video.cpp
++++ b/runtime/src/script_video.cpp
+@@ -15,59 +15,82 @@ struct ScriptVideo::Impl {
+     std::shared_ptr<const Frame> cached_frame;
+     std::map<std::string,ImageSearchResult> searches;
+     std::map<std::pair<LabelRect,std::string>,Json> recognitions;
+-    bool requires_ocr = false;
+-    bool diagnostics = false;
++    const Json video;
++    const Json external_labels;
++    const std::filesystem::path root;
++    const bool requires_ocr;
++    const bool diagnostics;
+     static Json frame_info(const Frame& frame) {
+         return {{"sequence", frame.sequence}, {"timestampNs", std::to_string(frame.timestamp_ns)}, {"width", frame.bgr.cols}, {"height", frame.bgr.rows}};
+     }
++    void open_video() {
++        if (!video.contains("sharedMemory") || video.at("sharedMemory").empty())
++            throw std::runtime_error("脚本需要搜图或 OCR，请先连接视频源");
++        try { frames = std::make_unique<SharedFrameReader>(video.at("sharedMemory")); }
++        catch (const SharedFrameSystemError& error) { throw legacy_windows_error(error.system_error); }
++    }
+     std::shared_ptr<const Frame> read_frame() {
++        if (!frames) open_video();
+         try {
+             auto frame = frames->latest().frame;
+             if (!frame) throw std::runtime_error("视频帧暂不可用");
++            if (!cached_frame) diagnostic({{"kind", "video.frame"}, {"videoFrame", frame_info(*frame)}});
+             if(frame!=cached_frame) { searches.clear();recognitions.clear();cached_frame=frame; }
+             return frame;
+         } catch (const SharedFrameSystemError& error) {
+             throw legacy_windows_error(error.system_error);
+         }
+     }
+-    Impl(const Json& config, const Json& metadata, const std::filesystem::path& root, Emit emit, Emit diagnostics_sink)
+-        : output(std::move(emit)), diagnostic(std::move(diagnostics_sink)), requires_ocr(metadata.value("has_ocr", false)), diagnostics(config.value("diagnostics", Json(false)) == true) {
+-        const auto video = config.value("video", Json::object());
+-        if (!video.contains("sharedMemory") || video.at("sharedMemory").empty())
+-            throw std::runtime_error("脚本需要搜图或 OCR，请先连接视频源");
+-        try { frames = std::make_unique<SharedFrameReader>(video.at("sharedMemory")); }
+-        catch (const SharedFrameSystemError& error) { throw legacy_windows_error(error.system_error); }
++    void open_ocr() {
++        if (ocr) return;
++        ocr = std::make_unique<OcrReader>();
++        if (diagnostics) diagnostic({{"kind", "ocr.model"}, {"model", "PP-OCRv6 small"}, {"files", ocr->model_files()}});
++    }
++    Impl(const Json& config, const Json& metadata, const std::filesystem::path& script_dir, Emit emit, Emit diagnostics_sink)
++        : output(std::move(emit)), diagnostic(std::move(diagnostics_sink)), video(config.value("video", Json::object())),
++          external_labels(metadata.at("external_labels")), root(script_dir), requires_ocr(metadata.value("has_ocr", false)),
++          diagnostics(config.value("diagnostics", Json(false)) == true) {
++        if (config.value("deferVideo", Json(false)) == true) return;
++        open_video();
+         ImageLabelCollection collection;
+         bool label_ocr = false;
+-        if (!metadata.at("external_labels").empty()) {
++        if (!external_labels.empty()) {
+             collection = load_image_labels({root});
+             std::string missing;
+-            for (const auto& item : metadata.at("external_labels")) {
++            for (const auto& item : external_labels) {
+                 const auto name = item.get<std::string>();
+                 if (!collection.labels.contains(name)) { if (!missing.empty()) missing += ", "; missing += name; }
+                 else if (collection.labels.at(name).method == 107) label_ocr = true;
+             }
+             if (!missing.empty()) throw std::runtime_error("找不到搜图标签: " + missing);
+         }
+-        // Loading models and validating all referenced images precede the lease.
+-        if (requires_ocr || label_ocr) {
+-            ocr = std::make_unique<OcrReader>();
+-            if (diagnostics) diagnostic({{"kind", "ocr.model"}, {"model", "PP-OCRv6 small"}, {"files", ocr->model_files()}});
+-        }
++        // Loading models and validating all referenced images precede the lease in strict mode.
++        if (requires_ocr || label_ocr) open_ocr();
+         const auto first = read_frame();
+-        diagnostic({{"kind", "video.frame"}, {"videoFrame", frame_info(*first)}});
+-        for (const auto& name : metadata.at("external_labels"))
+-            labels.emplace(name.get<std::string>(), collection.labels.at(name.get<std::string>()).preflight(first->bgr));
++        for (const auto& item : external_labels) {
++            const auto name = item.get<std::string>();
++            labels.emplace(name, collection.labels.at(name).preflight(first->bgr));
++        }
++    }
++    const ImageLabel& read_label(const std::string& name, const Frame& frame) {
++        if (const auto found = labels.find(name); found != labels.end()) return found->second;
++        const auto collection = load_image_labels({root}, std::string_view(name));
++        const auto asset = collection.labels.find(name);
++        if (asset == collection.labels.end()) throw std::runtime_error("找不到搜图标签: " + name);
++        auto label = asset->second.preflight(frame.bgr);
++        if (label.method == 107) open_ocr();
++        return labels.emplace(name, std::move(label)).first->second;
+     }
+     Json search(const std::string& name) {
+         const auto frame = read_frame();
++        const auto& label = read_label(name, *frame);
+         LabelOcrReader reader;
+         if (ocr) reader = [this](const cv::Mat& image) {
+             const auto result = ocr->read(image);
+             return std::pair<std::string, double>{result.at("text"), result.at("confidence")};
+         };
+         auto found=searches.find(name);
+-        if(found==searches.end())found=searches.emplace(name,labels.at(name).search(frame->bgr,reader)).first;
++        if(found==searches.end())found=searches.emplace(name,label.search(frame->bgr,reader)).first;
+         const auto& result=found->second;
+         output({{"event", "script.image-result"}, {"labelName", result.label_name},
+             {"hostTimestamp", std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()},
+@@ -85,6 +108,7 @@ struct ScriptVideo::Impl {
+                 + std::to_string(frame->bgr.cols) + "x" + std::to_string(frame->bgr.rows));
+         const auto region = Json::array({x.convert_to<int>(), y.convert_to<int>(), w.convert_to<int>(), h.convert_to<int>()});
+         const auto language = ecs::python_string(args.at(4));
++        open_ocr();
+         const auto started = now_ns();
+         diagnostic({{"kind", "ocr.inference.begin"}, {"region", region}, {"language", language}, {"videoFrame", frame_info(*frame)}});
+         const auto key=std::make_pair(LabelRect{x.convert_to<int>(),y.convert_to<int>(),w.convert_to<int>(),h.convert_to<int>()},language);
+@@ -105,7 +129,10 @@ ScriptVideo::ScriptVideo(const Json& config, const Json& metadata, const std::fi
+     : impl_(std::make_unique<Impl>(config, metadata, root, std::move(output), std::move(diagnostic))) {}
+ ScriptVideo::~ScriptVideo() = default;
+ void ScriptVideo::bind(ecs::RuntimeOptions& options) {
+-    for (const auto& [name, label] : impl_->labels) options.external_getters[name] = [this, name] { return impl_->search(name); };
++    for (const auto& item : impl_->external_labels) {
++        const auto name = item.get<std::string>();
++        options.external_getters[name] = [this, name] { return impl_->search(name); };
++    }
+     if (impl_->requires_ocr) options.extern_functions["OCR"] = [this](const Json& args) { return impl_->recognize(args); };
+ }
+ }
+diff --git a/tests/script-host-video-cpp.cjs b/tests/script-host-video-cpp.cjs
+index 65821eb87c372ccf8d7852d80ed4fee42bbf6bc6..87f1e1a96fc3a0885d1f7a3a21977e9cc497672f 100644
+--- a/tests/script-host-video-cpp.cjs
++++ b/tests/script-host-video-cpp.cjs
+@@ -44,7 +44,7 @@ async function replay(row, scripts, video, publisher) {
+         const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
+         let event; try { event = JSON.parse(line); } catch (error) { fail(error); return; }
+         if (event.event === 'runtime.ready') {
+-          child.stdin.write(JSON.stringify({ text: row.text, name: '入口.ecs', rootDirectory: scripts, scriptDir: scripts, video, diagnostics: true }) + '\n');
++          child.stdin.write(JSON.stringify({ text: row.text, name: '入口.ecs', rootDirectory: scripts, scriptDir: scripts, video, diagnostics: true, ...row.config }) + '\n');
+           continue;
+         }
+         if (event.event === 'script.progress') { progress.push(event); continue; }
+@@ -81,3 +81,57 @@ test('script host preserves real OCR, label scores, diagnostics and frame failur
+     });
+   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+ });
++
++test('manual scripts check video and legacy assets only when reached', async t => {
++  const scripts = fs.mkdtempSync(path.join(os.tmpdir(), '手动脚本-'));
++  const config = { deferVideo: true, diagnostics: false };
++  const requestMethods = events => events.filter(event => event.event === 'request').map(event => event.method);
++  try {
++    const skipped = 'IF false\n$image=@缺少标签\n$text=OCR(0,0,1,1,"en")\nENDIF\nA 1';
++    await t.test('strict scripts reject missing video before acquiring the controller', async () => {
++      const events = await replay({ id: 'strict', text: skipped, config: { diagnostics: false } }, scripts, {});
++      assert.deepEqual(requestMethods(events), []);
++      assert.equal(events.at(-1).status, 'failed');
++      assert.match(events.at(-1).message, /连接视频源/);
++    });
++    await t.test('manual scripts can skip image and OCR branches without video', async () => {
++      const events = await replay({ id: 'skip', text: skipped, config }, scripts, {});
++      assert.deepEqual(requestMethods(events), ['script.acquire', 'controller.sequence']);
++      assert.equal(events.at(-1).status, 'completed');
++    });
++    await t.test('missing video fails at the image expression and stops following actions', async () => {
++      const events = await replay({ id: 'image', text: 'A 1\n$image=@缺少标签\nB 1', config }, scripts, {});
++      assert.deepEqual(requestMethods(events), ['script.acquire', 'controller.sequence']);
++      const done = events.at(-1);
++      assert.equal(done.status, 'failed');
++      assert.equal(done.source, '入口.ecs');
++      assert.equal(done.line, 2);
++      assert.match(done.message, /连接视频源/);
++    });
++    await t.test('missing video reports OCR source and line inside an imported library', async () => {
++      fs.mkdirSync(path.join(scripts, 'lib'));
++      fs.writeFileSync(path.join(scripts, 'lib', '识别.ecs'), 'FUNC recognize(): STRING\nRETURN OCR(0,0,1,1,"en")\nENDFUNC');
++      const events = await replay({ id: 'ocr', text: 'IMPORT "识别.ecs"\n$text=recognize()\nB 1', config }, scripts, {});
++      assert.deepEqual(requestMethods(events), ['script.acquire']);
++      const done = events.at(-1);
++      assert.equal(done.status, 'failed');
++      assert.equal(done.source, 'lib/识别.ecs');
++      assert.equal(done.line, 2);
++      assert.match(done.message, /OCR.*连接视频源/);
++    });
++    await t.test('manual video runs load the requested legacy .IL and ignore unused labels', async () => {
++      const row = reference.cases.find(item => item.id === 'label/valid-method5');
++      fs.mkdirSync(path.join(scripts, 'ImgLabel'));
++      for (const [name, label] of Object.entries(row.labels)) fs.writeFileSync(path.join(scripts, 'ImgLabel', name + '.IL'), JSON.stringify(label));
++      const image = path.join(__dirname, 'fixtures', row.image);
++      const publisher = new NativeJsonl('script-frame-source', { executable: path.resolve(__dirname, '../runtime/build/Release/script-frame-source.exe'), args: [] });
++      try {
++        const video = await publisher.call('start', { path: image });
++        const events = await replay({ id: 'legacy-label', text: `${skipped}\n${row.text}`, config }, scripts, video);
++        const findImage = event => event.event === 'script.image-result';
++        assert.equal(events.at(-1).status, 'completed');
++        assert.equal(events.find(findImage).scriptValue, row.events.find(findImage).scriptValue);
++      } finally { await publisher.close(); }
++    });
++  } finally { fs.rmSync(scripts, { recursive: true, force: true }); }
++});
