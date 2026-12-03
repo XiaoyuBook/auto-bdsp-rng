@@ -1,0 +1,41 @@
+// 校验前端运行所需的静态资源。字体、图标与宝可梦图标与仓库 docs/assets 相同，不重复入库：
+// 缺失时从 docs/assets 补齐；若前端被单独拷出，则仅给出提示，界面回退到系统字体/占位图标，不阻断启动。
+import { existsSync, mkdirSync, copyFileSync, readdirSync } from 'node:fs';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const pub = resolve(root, 'public');
+const docs = resolve(root, '..', 'docs', 'assets');
+
+const wanted = [
+  ['fonts/MiSans-Regular.otf', 'fonts/MiSans-Regular.otf'],
+  ['fonts/MiSans-Medium.otf', 'fonts/MiSans-Medium.otf'],
+  ['fonts/MiSans-LICENSE.pdf', 'fonts/MiSans-LICENSE.pdf'],
+  ['icon.png', 'app-icon.png'],
+];
+
+let missing = 0;
+for (const [dst, src] of wanted) {
+  const target = resolve(pub, dst);
+  if (existsSync(target)) continue;
+  const from = resolve(docs, src);
+  if (existsSync(from)) {
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(from, target);
+    console.log(`[assets] 已补齐 ${dst}`);
+  } else {
+    missing++;
+    console.warn(`[assets] 缺少 ${dst}，界面将使用系统字体/占位图标`);
+  }
+}
+const spr = resolve(pub, 'sprites');
+if (!existsSync(spr) || readdirSync(spr).length === 0) {
+  const from = resolve(docs, 'pokemon');
+  if (existsSync(from)) {
+    mkdirSync(spr, { recursive: true });
+    for (const f of readdirSync(from)) if (f.endsWith('.png')) copyFileSync(resolve(from, f), resolve(spr, f));
+    console.log('[assets] 已补齐宝可梦图标');
+  }
+}
+if (!missing) console.log('[assets] 静态资源就绪');

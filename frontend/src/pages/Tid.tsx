@@ -1,0 +1,281 @@
+import { useEffect, useRef, useState } from 'react';
+import type { TidConfig, TidRow } from '../contract/types';
+import { api, clearFix, dismissTask, missingRequired, requestFix, stopTask, toast, useStore, shallow, etaNow } from '../store';
+import { I, Spinner } from '../ui/icons';
+import { NumInput, Seg, useNow } from '../ui/common';
+import { ScriptPicker } from '../ui/ScriptPicker';
+import { fmtDateTime, fmtDuration, fmtInt, tid6, copyText, downloadText } from '../lib/format';
+import { AdvAxis, Countdown, PhaseStrip, SeedLine, StopReportCard, StoppingNote, TID_PHASES, Timeline, RecentRounds } from '../ui/run';
+
+export function TidPage() {
+  const task = useStore((s) => s.task);
+  const [cfg, setCfg] = useState<TidConfig | null>(null);
+  const connected = useStore((s) => s.connected);
+  useEffect(() => {
+    if (connected) api().request('tid.getConfig', {}).then(setCfg);
+  }, [connected, task?.runId]);
+  if (!cfg) return <div className="page"><Spinner /></div>;
+  if (task && task.kind === 'tid') return <TidRun cfg={cfg} />;
+  return <TidConfigView cfg={cfg} setCfg={setCfg} />;
+}
+
+function TidConfigView({ cfg, setCfg }: { cfg: TidConfig; setCfg: (c: TidConfig) => void }) {
+  const preflight = useStore((s) => s.preflight.tid);
+  const fix = useStore((s) => s.fixRequest);
+  const devices = useStore((s) => s.devices, shallow);
+  const [input, setInput] = useState('');
+  const [focus, setFocus] = useState<{ slot: string; seq: number } | null>(null);
+  const [starting, setStarting] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const id = setTimeout(() => api().request('tid.preflight', { config: cfg }), 100);
+    return () => clearTimeout(id);
+  }, [cfg, devices.video.status, devices.easycon.status]);
+  useEffect(() => {
+    if (!fix) return;
+    if (fix.action.kind === 'pickScript') setFocus({ slot: fix.action.slot, seq: fix.seq });
+    if (fix.action.kind === 'addTarget') inputRef.current?.focus();
+    clearFix();
+  }, [fix]);
+  const set = (p: Partial<TidConfig>) => setCfg({ ...cfg, ...p });
+  const parsed = input.trim() === '' ? null : /^\d{1,6}$/.test(input.trim()) ? +input.trim() : NaN;
+  const add = () => {
+    if (parsed === null || Number.isNaN(parsed)) return;
+    if (cfg.targets.includes(parsed)) return toast(`${tid6(parsed)} 已在目标池中`, 'warn');
+    set({ targets: [...cfg.targets, parsed] });
+    setInput('');
+  };
+  const miss = missingRequired(preflight);
+  const byId = (id: string) => preflight.find((p) => p.id === id);
+  const start = async () => {
+    setStarting(true);
+    try {
+      await api().request('tid.saveConfig', { config: cfg });
+      await api().request('tid.start', { config: cfg });
+    } finally {
+      setStarting(false);
+    }
+  };
+  return (
+    <div className="page">
+      <div className="page-h"><h1>TID 乱数</h1><span className="sub">把想要的 Display TID 加入目标池，程序选择搜索范围内最早命中的一个</span></div>
+      <div className="task-grid">
+        <div className="steps">
+          <section className={'step ' + (byId('targets')?.status === 'missing' ? 'missing' : '')}>
+            <div className="step-h"><span className={'step-n ' + (cfg.targets.length ? 'ok' : 'miss')}>{cfg.targets.length ? <I.check s={13} /> : 1}</span><h3>目标 Display TID</h3><span className="summary">{cfg.targets.length} 个号码</span></div>
+            <div className="step-b col">
+              <div className="row">
+                <input ref={inputRef} className={'inp mono ' + (Number.isNaN(parsed) ? 'bad' : '')} style={{ width: 160, fontSize: 15, letterSpacing: '0.08em' }} placeholder="000000" maxLength={6} value={input} onChange={(e) => setInput(e.target.value.replace(/\D/g, '').slice(0, 6))} onKeyDown={(e) => e.key === 'Enter' && add()} data-testid="tid-input" />
+                <button className="btn" onClick={add} disabled={parsed === null || Number.isNaN(parsed)}><I.plus s={14} />加入</button>
+                {parsed !== null && !Number.isNaN(parsed) && <span className="dim">将加入 <b className="mono" style={{ color: 'var(--tx-1)' }}>{tid6(parsed)}</b></span>}
+              </div>
+              <div className="row wrap" style={{ gap: 6 }} data-testid="tid-pool">
+                {cfg.targets.map((t) => (
+                  <span key={t} className="target" style={{ padding: '4px 6px 4px 12px' }}>
+                    <b className="mono" style={{ fontSize: 16, letterSpacing: '0.08em', fontWeight: 500 }}>{tid6(t)}</b>
+                    <button className="btn ghost xs" onClick={() => set({ targets: cfg.targets.filter((x) => x !== t) })}><I.x s={12} /></button>
+                  </span>
+                ))}
+                {!cfg.targets.length && <span className="dim">输入 0–999999 之间的号码，按回车加入</span>}
+              </div>
+            </div>
+          </section>
+          <section className="step">
+            <div className="step-h"><span className="step-n ok"><I.check s={13} /></span><h3>起点与搜索</h3></div>
+            <div className="step-b col">
+              <div className="starts" style={{ gridTemplateColumns: 'repeat(2, minmax(0,1fr))' }}>
+                <button className={'start ' + (cfg.start === 'script' ? 'on' : '')} onClick={() => set({ start: 'script' })}><b>从测种脚本开始</b><span>运行 id 测种脚本后捕获 TID/SID Seed</span></button>
+                <button className={'start ' + (cfg.start === 'capture' ? 'on' : '')} onClick={() => set({ start: 'capture' })}><b>直接捕获 Seed</b><span>已停在小卡比兽眨眼的画面</span></button>
+              </div>
+              <div className="row wrap">
+                <div className="field" style={{ width: 160 }}><label>搜索范围</label><NumInput value={cfg.range} min={100} max={1_000_000} step={1000} suffix="帧" onChange={(v) => set({ range: v })} /></div>
+                <div className="field" style={{ width: 140 }}><label>delay</label><NumInput value={cfg.delay} min={0} max={2000} suffix="帧" onChange={(v) => set({ delay: v })} /><span className="hint">取名脚本提前触发的帧数</span></div>
+              </div>
+            </div>
+          </section>
+          <section className={'step ' + (miss.some((m) => m.group === 'script') ? 'missing' : '')}>
+            <div className="step-h"><span className={'step-n ' + (miss.some((m) => m.group === 'script') ? 'miss' : 'ok')}>{miss.some((m) => m.group === 'script') ? 3 : <I.check s={13} />}</span><h3>脚本</h3></div>
+            <div className="step-b slots">
+              {([['tidSeed', 'id 测种脚本', 'seed', 'seed'], ['tidNaming', '取名脚本', 'naming', 'naming']] as const).map(([id, l, cat, key]) => {
+                const it = byId(id);
+                const m = !!(it?.required && it.status === 'missing');
+                return (
+                  <div key={id} className={'slot ' + (m ? 'missing ' : '') + (focus?.slot === id ? 'focus' : '')}>
+                    <div className="lbl"><b>{l}</b><span className={'tag ' + (m ? 'warn' : 'req')}>{it?.required ? (m ? '缺少 · 必需' : '必需') : '可选'}</span></div>
+                    <ScriptPicker value={cfg.scripts[key]} onChange={(v) => set({ scripts: { ...cfg.scripts, [key]: v } })} category={cat} autoOpen={focus?.slot === id ? focus.seq : undefined} missing={m} />
+                    {it?.why && <span className="why">{it.why}</span>}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        </div>
+        <aside className="launch">
+          <div className="card launch-card">
+            <b style={{ fontWeight: 500 }}>启动条件</b>
+            <div>
+              {preflight.map((p) => (
+                <div className="check" key={p.id}>
+                  <span className="ic">{p.status === 'ok' ? <I.check s={14} className="good-t" /> : <I.warn s={14} className="warn-t" />}</span>
+                  <span className="t">{p.label}<small>{p.detail}</small></span>
+                  {p.status !== 'ok' && p.fix && <button className="btn xs fix" onClick={() => requestFix(p.fix!)}>去补齐</button>}
+                </div>
+              ))}
+            </div>
+            {miss.length === 1 && <div className="blocker"><b>还差 1 项：{miss[0].label}</b>{miss[0].fix && <button className="btn fix sm" onClick={() => requestFix(miss[0].fix!)}>补齐 {miss[0].label}</button>}</div>}
+            <div className="field"><label>运行次数</label><Seg value={cfg.loop.kind} onChange={(k) => set({ loop: k === 'count' ? { kind: 'count', count: 5 } : ({ kind: k } as any) })} options={[{ v: 'once', l: '单次' }, { v: 'count', l: '指定次数' }, { v: 'infinite', l: '无限循环' }]} /></div>
+            <button className="btn primary lg" disabled={miss.length > 0 || starting} onClick={start}>{starting ? <Spinner /> : <I.play s={15} />}开始</button>
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
+}
+
+function TidRun({ cfg }: { cfg: TidConfig }) {
+  const task = useStore((s) => s.task)!;
+  const p = task.progress;
+  const now = useNow(1000, !!p);
+  const stopped = task.status === 'stopped';
+  const targetRow = useTargetRow(task.runId, task.round, task.summary?.lockedAdv);
+  const eta = etaNow(p, now);
+  const arrive = p ? Date.now() + eta : undefined;
+  return (
+    <div className="page run" data-testid="tid-run">
+      <div className="page-h" style={{ marginBottom: 0 }}>
+        <h1>TID 乱数</h1>
+        <span className="tag">第 {task.round} 轮</span>
+        <span className="tag">{task.loop.kind === 'infinite' ? '无限循环' : task.loop.kind === 'once' ? '单次' : `共 ${task.loop.count} 轮`}</span>
+        <span className="sp" />
+        {!stopped && <button className="btn danger" onClick={stopTask} disabled={task.status === 'stopping'} data-testid="stop">{task.status === 'stopping' ? <Spinner /> : <I.stop s={13} />}{task.status === 'stopping' ? '正在停止…' : '停止'}</button>}
+      </div>
+
+      {task.naming && (
+        <section className="report good" data-testid="naming-result">
+          <div className="report-h">
+            <div className="report-ic"><I.check s={18} /></div>
+            <div className="grow">
+              <div className="dim" style={{ fontSize: 12 }}>已确认的执行结果 · 第 {task.naming.round} 轮</div>
+              <h2>取名脚本已执行完毕</h2>
+              <p>目标 <b className="mono" style={{ fontSize: 18, letterSpacing: '0.08em', color: 'var(--tx-1)' }}>{tid6(task.naming.targetTid)}</b>。请在游戏中查看训练家卡片确认 ID。</p>
+            </div>
+          </div>
+          <dl className="evidence" style={{ margin: 0 }}>
+            <div className="ev"><dt>计划触发帧</dt><dd className="num">{fmtInt(task.naming.triggerAdv)}</dd></div>
+            <div className="ev"><dt>实际触发 Adv</dt><dd className="num">{fmtInt(task.naming.actualAdv)} <span className="dim">（{task.naming.actualAdv - task.naming.triggerAdv >= 0 ? '+' : ''}{task.naming.actualAdv - task.naming.triggerAdv} 帧）</span></dd></div>
+            <div className="ev"><dt>目标 Adv</dt><dd className="num">{fmtInt(task.naming.targetAdv)}</dd></div>
+            <div className="ev"><dt>实际等待</dt><dd className="num">{fmtDuration(task.naming.waitedMs, false)}</dd></div>
+          </dl>
+          <div className="report-f"><span className="sp" /><button className="btn primary" onClick={dismissTask}>返回配置</button></div>
+        </section>
+      )}
+      {stopped && task.report && !task.naming && <StopReportCard report={task.report} onBackToConfig={dismissTask} />}
+      <StoppingNote task={task} />
+
+      {!stopped && (
+        <section className="card" style={{ overflow: 'hidden' }}>
+          <div className="now">
+            <div className="col" style={{ gap: 6 }}>
+              <div className="eyebrow">本轮目标</div>
+              <div className="what">
+                {targetRow ? <span className="mono" style={{ fontSize: 30, letterSpacing: '0.08em' }} data-testid="tid-target">{tid6(targetRow.display)}</span> : task.phaseLabel}
+                {targetRow && <small>TID {String(targetRow.tid).padStart(5, '0')} · SID {String(targetRow.sid).padStart(5, '0')}</small>}
+              </div>
+            </div>
+            {p ? <Countdown task={task} label="距取名启动 · 预计" /> : task.capture ? <div className="big mono"><small>眨眼</small>{task.capture.done}/{task.capture.total}</div> : null}
+          </div>
+          <div style={{ padding: '0 18px 12px' }}><PhaseStrip phases={TID_PHASES} phase={task.phase} /></div>
+          {p && <div style={{ padding: '0 18px 10px' }}><AdvAxis p={p} delay={task.summary?.frozen.delay ?? cfg.delay} waitFrames={0} triggerLabel="运行取名脚本" /></div>}
+          <dl className="metrics" style={{ margin: 0 }}>
+            <div className="metric"><dt>当前 Adv <span className="dim" title="RNG 推进数">· 实时</span></dt><dd className="num sig">{fmtInt(p?.currentAdv)}</dd></div>
+            <div className="metric"><dt>目标 Adv <span className="dim">· 号码所在帧</span></dt><dd className="num gold">{fmtInt(p?.targetAdv)}</dd></div>
+            <div className="metric"><dt>触发帧 <span className="dim">· 目标 − delay {task.summary?.frozen.delay}</span></dt><dd className="num" style={{ color: 'var(--link)' }}>{fmtInt(p?.triggerAdv)}</dd></div>
+            <div className="metric"><dt>预计到达</dt><dd className="num" style={{ fontSize: 15 }}>{arrive ? fmtDateTime(arrive).slice(11) : '—'}<small>{arrive ? fmtDateTime(arrive).slice(0, 10) : ''}</small></dd></div>
+          </dl>
+        </section>
+      )}
+
+      <div className="run-grid">
+        <div className="col" style={{ gap: 12 }}>
+          <div className="card"><div className="card-h"><h3>第 {task.round} 轮经过</h3></div><Timeline items={task.timeline} nowText={!stopped ? (p ? `等待到触发帧 ${fmtInt(p.triggerAdv)}，届时运行 ${cfg.scripts.naming}` : task.phaseLabel) : undefined} /></div>
+          <RecentRounds task={task} />
+        </div>
+        <div className="col" style={{ gap: 12 }}>
+          <div className="card"><div className="card-h"><h3>本轮 Seed</h3></div><div className="card-b"><dl className="kv" style={{ margin: 0 }}>
+            <dt>TID/SID Seed</dt><dd><SeedLine s0={task.summary?.seed0} s1={task.summary?.seed1} /></dd>
+            <dt>命中目标</dt><dd>{task.tidMatches ? `${task.tidMatches.length} 处，选最早的一处` : '—'}</dd>
+          </dl></div></div>
+          <TidTable runId={task.runId} round={task.round} matches={task.tidMatches} currentAdv={p?.currentAdv} target={task.summary?.lockedAdv} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function useTargetRow(runId: string, round: number, adv?: number) {
+  const [row, setRow] = useState<TidRow | null>(null);
+  useEffect(() => {
+    if (adv === undefined) return setRow(null);
+    api().request('tid.rows', { runId, round, offset: adv, limit: 1, onlyTargets: false }).then((r) => setRow(r.rows[0] ?? null));
+  }, [runId, round, adv]);
+  return row;
+}
+
+function TidTable({ runId, round, matches, currentAdv, target }: { runId: string; round: number; matches?: number[]; currentAdv?: number; target?: number }) {
+  const [only, setOnly] = useState(true);
+  const [rows, setRows] = useState<TidRow[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(0);
+  const per = 200;
+  useEffect(() => {
+    if (!matches) return;
+    api().request('tid.rows', { runId, round, offset: page * per, limit: per, onlyTargets: only }).then((r) => {
+      setRows(r.rows);
+      setTotal(r.total);
+    });
+  }, [runId, round, only, page, matches]);
+  const locate = () => {
+    if (target === undefined) return;
+    setOnly(false);
+    setPage(Math.floor(target / per));
+    setTimeout(() => document.querySelector('[data-adv="' + target + '"]')?.scrollIntoView({ block: 'center' }), 200);
+  };
+  if (!matches) return null;
+  return (
+    <div className="card">
+      <div className="card-h">
+        <h3>ID 数据</h3>
+        <Seg value={only ? 'o' : 'a'} onChange={(v) => { setOnly(v === 'o'); setPage(0); }} options={[{ v: 'o', l: `仅目标 ${matches.length}` }, { v: 'a', l: '全部' }]} />
+        <span className="sp" />
+        <button className="btn ghost xs" onClick={locate}><I.target s={12} />定位目标</button>
+        <button className="btn ghost xs" onClick={async () => {
+          const all = await api().request('tid.rows', { runId, round, offset: 0, limit: 1e7, onlyTargets: false });
+          downloadText(`ID数据_第${round}轮.csv`, ['Adv,TID,SID,TSV,Display TID'].concat(all.rows.map((r) => `${r.adv},${r.tid},${r.sid},${r.tsv},${tid6(r.display)}`)).join('\r\n'));
+        }}><I.download s={12} />导出全部</button>
+      </div>
+      <div className="tbl-wrap" style={{ maxHeight: 260, border: 0, borderRadius: 0 }}>
+        <table className="tbl">
+          <thead><tr><th className="r">Adv</th><th>Display TID</th><th className="r">TID</th><th className="r">SID</th><th className="r">TSV</th><th>状态</th></tr></thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.adv} data-adv={r.adv} className={(r.adv === target ? 'hl-gold ' : matches.includes(r.adv) ? 'hl ' : '') + (currentAdv !== undefined && r.adv < currentAdv ? 'past' : '')}>
+                <td className="r num">{fmtInt(r.adv)}</td>
+                <td className="mono" style={{ letterSpacing: '0.06em' }}>{tid6(r.display)}</td>
+                <td className="r num">{r.tid}</td><td className="r num">{r.sid}</td><td className="r num">{r.tsv}</td>
+                <td>{r.adv === target ? <span className="tag gold">本轮目标</span> : currentAdv !== undefined && r.adv < currentAdv ? <span className="dim">已过</span> : matches.includes(r.adv) ? <span className="tag sig">目标</span> : ''}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {total > per && (
+        <div className="pager" style={{ padding: '6px 14px' }}>
+          <button className="btn xs" disabled={page === 0} onClick={() => setPage(page - 1)}>上一页</button>
+          <span className="num">{page + 1} / {Math.ceil(total / per)}</span>
+          <button className="btn xs" disabled={(page + 1) * per >= total} onClick={() => setPage(page + 1)}>下一页</button>
+          <span className="sp" /><button className="btn ghost xs" onClick={() => copyText(rows.map((r) => `${r.adv}\t${tid6(r.display)}`).join('\n'))}>复制本页</button>
+        </div>
+      )}
+    </div>
+  );
+}

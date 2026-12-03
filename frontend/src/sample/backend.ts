@@ -1,0 +1,1191 @@
+/**
+ * 样例后端：实现 Backend 接口，用本地样例数据与事件回放驱动前端。
+ * 只用于开发与验收；所有数据带「样例数据」标记，不代表真实计算结果。
+ */
+import type {
+  Backend, BackendEvent, Candidate, Commands, Devices, HuntConfig, LogEntry, LogSource, Level, OcrRegion,
+  Phase, PreflightItem, Progress, RoundSummary, ScriptRunState, SeedConfig, StaticRow, StopReport, TidConfig,
+  TidRow, TimelineItem, StartPoint, TaskKind, NamingResult, Rect,
+} from '../contract/types';
+import { NATURES, isStarter, spName } from '../data/game';
+import { SCRIPT_FILES, scriptText } from './scripts';
+import { CompactResults, Xorshift128, makeRow, matchFilter, munchlaxIntervalMs, tidRowFrom } from './rng';
+import { SampleMatcher } from './match';
+import { fmtInt, tid6 } from '../lib/format';
+
+type Listener = (e: BackendEvent) => void;
+export type SceneId = 'setup' | 'waiting' | 'guard' | 'starter' | 'tid' | 'tidDone' | 'fresh';
+
+export const SAMPLE_FRAME = { url: './sample/frame-cave.jpg', sourceWidth: 1920, sourceHeight: 1080 };
+/** 样例帧中眼睛模板所在位置（源像素） */
+const EYE_TEMPLATE: Rect = { x: 884, y: 426, w: 156, h: 63 };
+
+const PHASE_LABEL: Record<Phase, string> = {
+  idle: '空闲', seedScript: '运行测种脚本', capture: '捕获 Seed', search: '搜索目标', advance: '过帧',
+  transition: '过场', correction: '校正', reseed: '补救重测', waitTrigger: '等待触发帧', shiny: '撞闪',
+  ocr: 'OCR 判闪', reverse: '自动反查', escape: '逃跑续搜', starterDialog: '御三家对话推进', naming: '取名',
+  stopping: '正在停止',
+};
+export const phaseLabel = (p: Phase) => PHASE_LABEL[p];
+
+const rid = () => 'R' + Date.now().toString(36).slice(-5).toUpperCase();
+
+export class SampleBackend implements Backend {
+  private listeners = new Set<Listener>();
+  private logId = 1;
+  private tlId = 1;
+  private logs: LogEntry[] = [];
+  private timeline: TimelineItem[] = [];
+  private rounds: RoundSummary[] = [];
+  private candidates = new Map<string, Candidate[]>(); // key `${runId}:${round}`
+  private timers = new Set<number>();
+  private tickers = new Set<number>();
+  speed = 1;
+
+  devices: Devices = {
+    video: { status: 'connected', device: 'USB3.0 HD Video Capture', api: 'mf', sourceWidth: 1920, sourceHeight: 1080, fps: 30 },
+    easycon: { status: 'connected', port: 'COM3', busyBy: null },
+    ports: ['COM3', 'COM5'],
+    cameras: ['USB3.0 HD Video Capture', 'OBS Virtual Camera'],
+  };
+
+  seedConfigs: SeedConfig[] = [
+    {
+      id: 'config_cave.json', kind: 'normal', roi: { x: 840, y: 392, w: 250, h: 128 }, threshold: 0.8, hasTemplate: true,
+      npc: 0, advanced: { timeDelay: 3, advanceDelay: 0, advanceDelay2: 0, timelineNpc: 0, pokemonNpc: 0 },
+      usedBy: ['定点乱数', '手动测种'],
+    },
+    {
+      id: 'config_bebe.json', kind: 'normal', roi: { x: 860, y: 400, w: 210, h: 110 }, threshold: 0.75, hasTemplate: true,
+      npc: 1, advanced: { timeDelay: 3, advanceDelay: 0, advanceDelay2: 0, timelineNpc: 0, pokemonNpc: 0 }, usedBy: [],
+    },
+    {
+      id: 'config_munchlax.json', kind: 'tid', roi: { x: 840, y: 392, w: 250, h: 128 }, threshold: 0.8, hasTemplate: true,
+      npc: 0, advanced: { timeDelay: 3, advanceDelay: 0, advanceDelay2: 0, timelineNpc: 0, pokemonNpc: 0 }, usedBy: ['TID 乱数'],
+    },
+    {
+      id: 'config_transition.json', kind: 'transition', roi: { x: 840, y: 392, w: 250, h: 128 }, threshold: 0.8, hasTemplate: true,
+      npc: 1, advanced: { timeDelay: 3, advanceDelay: 0, advanceDelay2: 0, timelineNpc: 0, pokemonNpc: 1 }, usedBy: ['定点乱数 · 过场'],
+    },
+    {
+      id: 'config_starter.json', kind: 'starter', roi: { x: 846, y: 398, w: 236, h: 118 }, threshold: 0.78, hasTemplate: true,
+      npc: 1, advanced: { timeDelay: 0, advanceDelay: 41, advanceDelay2: 48, timelineNpc: -1, pokemonNpc: 2 },
+      locked: ['template', 'npc', 'advanced'], usedBy: ['御三家全自动'],
+    },
+  ];
+
+  hunt: HuntConfig = {
+    targets: [{ species: 493, filter: { shiny: 'either' } }],
+    seedConfigId: 'config_cave.json',
+    transitionConfigId: 'config_transition.json',
+    range: 1_000_000,
+    maxWait: 300,
+    start: 'script',
+    loop: { kind: 'infinite' },
+    delay: { strategy: 'median', base: 78, nextEstimate: 80, window: 10 },
+    scripts: { seed: 'BDSP测种.txt', advance: 'bdsp过帧.txt', shiny: null, reverse: '捕捉反查脚本.txt', record: '录屏.txt' },
+    starterAuto: false,
+    shinyThresholdSec: 5,
+    escapeContinue: false,
+    correction: { maxAdv: 900_000, attempts: 2, onFail: 'reseed', reseedAttempts: 1 },
+    transitionReserve: 500_000,
+  };
+
+  tid: TidConfig = {
+    targets: [123, 777777, 202612],
+    seedConfigId: 'config_munchlax.json',
+    range: 30_000,
+    delay: 118,
+    start: 'script',
+    loop: { kind: 'infinite' },
+    scripts: { seed: 'id测种.txt', naming: '取名.txt' },
+  };
+
+  ocrRegions: OcrRegion[] = [
+    { id: 'nature', label: '性格', group: 'pokemon', rect: { x: 1320, y: 168, w: 260, h: 56 }, isDefault: true },
+    { id: 'characteristic', label: '个性', group: 'pokemon', rect: { x: 1180, y: 812, w: 560, h: 60 }, isDefault: true },
+    { id: 'hp', label: 'HP', group: 'pokemon', rect: { x: 1500, y: 300, w: 180, h: 50 }, isDefault: true },
+    { id: 'atk', label: '攻击', group: 'pokemon', rect: { x: 1500, y: 370, w: 180, h: 50 }, isDefault: true },
+    { id: 'def', label: '防御', group: 'pokemon', rect: { x: 1500, y: 440, w: 180, h: 50 }, isDefault: true },
+    { id: 'spa', label: '特攻', group: 'pokemon', rect: { x: 1500, y: 510, w: 180, h: 50 }, isDefault: true },
+    { id: 'spd', label: '特防', group: 'pokemon', rect: { x: 1500, y: 580, w: 180, h: 50 }, isDefault: true },
+    { id: 'spe', label: '速度', group: 'pokemon', rect: { x: 1500, y: 650, w: 180, h: 50 }, isDefault: true },
+    { id: 'shinyDialog', label: '判闪对话', group: 'shiny', rect: { x: 120, y: 860, w: 1680, h: 170 }, isDefault: true },
+    { id: 'starterBattle', label: '御三家战斗按钮', group: 'shiny', rect: { x: 1560, y: 700, w: 320, h: 320 }, isDefault: true },
+    { id: 'displayTid', label: 'Display TID', group: 'tid', rect: { x: 1290, y: 236, w: 300, h: 60 }, isDefault: false },
+  ];
+
+  private matcher = new SampleMatcher(SAMPLE_FRAME.url, SAMPLE_FRAME.sourceWidth, SAMPLE_FRAME.sourceHeight, EYE_TEMPLATE);
+  private overlayRoi: { roi: Rect; threshold: number } | null = null;
+  private advTicker = 0;
+  private liveAdv = 0;
+  private run: null | {
+    runId: string; kind: TaskKind; round: number; phase: Phase; startPoint: StartPoint; summary: RoundSummary;
+    progress?: Progress; stopping?: boolean;
+  } = null;
+  private script: ScriptRunState = { status: 'idle', recording: 'off' };
+  private scriptLines: string[] = [];
+  private staticJobs = new Map<string, { res: CompactResults; ctx: Parameters<typeof makeRow>[2]; sortKey?: string; sortIdx?: Uint32Array; done: boolean; cancelled?: boolean }>();
+
+  constructor() {
+    this.matcher.ready.then(() => this.pushOverlay());
+  }
+
+  // ───────────── 基础设施 ─────────────
+  subscribe(l: Listener) {
+    this.listeners.add(l);
+    return () => this.listeners.delete(l);
+  }
+  private emit(e: BackendEvent) {
+    for (const l of this.listeners) l(e);
+  }
+  private after(ms: number, fn: () => void) {
+    const id = window.setTimeout(() => {
+      this.timers.delete(id);
+      fn();
+    }, ms / this.speed);
+    this.timers.add(id);
+    return id;
+  }
+  private every(ms: number, fn: () => void) {
+    const id = window.setInterval(fn, ms);
+    this.tickers.add(id);
+    return id;
+  }
+  private clearRunTimers() {
+    for (const t of this.timers) clearTimeout(t);
+    this.timers.clear();
+    for (const t of this.tickers) clearInterval(t);
+    this.tickers.clear();
+  }
+  log(source: LogSource, text: string, level: Level = 'info', ts = Date.now()) {
+    const entry: LogEntry = { id: this.logId++, ts, level, source, text };
+    if (this.run) {
+      entry.runId = this.run.runId;
+      entry.round = this.run.round;
+    }
+    this.logs.push(entry);
+    if (this.logs.length > 10000) this.logs.shift();
+    this.emit({ type: 'log', entry });
+    return entry;
+  }
+  private tl(kind: TimelineItem['kind'], text: string, data?: TimelineItem['data'], ts = Date.now()) {
+    if (!this.run) return;
+    const item: TimelineItem = { id: this.tlId++, ts, runId: this.run.runId, round: this.run.round, phase: this.run.phase, kind, text, data };
+    this.timeline.push(item);
+    this.emit({ type: 'timeline', item });
+  }
+
+  /** 首次连接：推送当前全部状态 */
+  boot(scene: SceneId) {
+    this.emit({ type: 'hello', sample: true, version: '4.0.0-ui-preview' });
+    if (scene === 'fresh') {
+      this.devices.video = { status: 'disconnected' };
+      this.devices.easycon = { status: 'disconnected' };
+    }
+    this.emit({ type: 'devices', devices: this.devices });
+    if (this.devices.video.status === 'connected') this.emitFrame();
+    const t0 = Date.now() - 1000 * 60 * 42;
+    this.log('app', '样例后端已启动：所有数据均为本地样例', 'info', t0);
+    this.log('easycon', '已连接 COM3（115200）', 'info', t0 + 2000);
+    this.log('capture', '视频源已连接：USB3.0 HD Video Capture · Media Foundation · 1920×1080', 'info', t0 + 3000);
+    this.startAdvTicker();
+    this.applyScene(scene);
+  }
+
+  private emitFrame() {
+    this.emit({ type: 'frame', frame: { frameId: 1, ts: Date.now(), ...SAMPLE_FRAME } });
+  }
+
+  private startAdvTicker() {
+    clearInterval(this.advTicker);
+    this.advTicker = window.setInterval(() => {
+      if (this.devices.video.status !== 'connected') return;
+      this.liveAdv += 1 + Math.round(Math.random() * 2);
+      this.pushOverlay();
+    }, 1000);
+  }
+
+  private pushOverlay() {
+    if (this.devices.video.status !== 'connected') {
+      this.emit({ type: 'overlay', overlay: {} });
+      return;
+    }
+    const cfg = this.overlayRoi ?? { roi: this.seedConfigs[0].roi, threshold: this.seedConfigs[0].threshold };
+    const m = this.matcher.match(cfg.roi);
+    this.emit({
+      type: 'overlay',
+      overlay: {
+        adv: this.run?.progress?.currentAdv ?? this.liveAdv,
+        seed0: this.lastSeed?.[0],
+        seed1: this.lastSeed?.[1],
+        matchScore: m.score,
+        threshold: cfg.threshold,
+        matchAt: m.at,
+      },
+    });
+  }
+  private lastSeed: [string, string] | null = ['52894F4C57C832DD', 'FB09215F46310E06'];
+
+  // ───────────── 请求 ─────────────
+  async request<K extends keyof Commands>(cmd: K, payload: Commands[K]['req']): Promise<Commands[K]['res']> {
+    await new Promise((r) => setTimeout(r, 60 + Math.random() * 90));
+    const p = payload as never as Record<string, any>;
+    const r = (v: unknown) => v as Commands[K]['res'];
+    switch (cmd) {
+      case 'devices.connectVideo': {
+        this.devices.video = { status: 'connecting', device: p.device, api: p.api };
+        this.emit({ type: 'devices', devices: this.devices });
+        setTimeout(() => {
+          this.devices.video = { status: 'connected', device: p.device, api: p.api, sourceWidth: 1920, sourceHeight: 1080, fps: 30 };
+          this.emit({ type: 'devices', devices: { ...this.devices } });
+          this.emitFrame();
+          this.pushOverlay();
+          this.log('capture', `视频源已连接：${p.device} · 1920×1080`);
+        }, 900);
+        return r(undefined);
+      }
+      case 'devices.disconnectVideo':
+        this.devices.video = { status: 'disconnected' };
+        this.emit({ type: 'devices', devices: { ...this.devices } });
+        this.pushOverlay();
+        this.log('capture', '视频源已断开');
+        return r(undefined);
+      case 'devices.connectEasyCon':
+        this.devices.easycon = { status: 'connecting', port: p.port };
+        this.emit({ type: 'devices', devices: { ...this.devices } });
+        setTimeout(() => {
+          this.devices.easycon = { status: 'connected', port: p.port, busyBy: null };
+          this.emit({ type: 'devices', devices: { ...this.devices } });
+          this.log('easycon', `已连接 ${p.port}（115200）`);
+          this.refreshPreflight();
+        }, 700);
+        return r(undefined);
+      case 'devices.disconnectEasyCon':
+        this.devices.easycon = { status: 'disconnected' };
+        this.emit({ type: 'devices', devices: { ...this.devices } });
+        this.log('easycon', '已断开伊机控');
+        this.refreshPreflight();
+        return r(undefined);
+
+      case 'config.listSeed':
+        return r(structuredClone(this.seedConfigs));
+      case 'config.saveSeed': {
+        const c = p.config as SeedConfig;
+        const i = this.seedConfigs.findIndex((x) => x.id === c.id);
+        const prev = this.seedConfigs[i];
+        const next = prev.locked ? { ...prev, roi: c.roi, threshold: c.threshold } : { ...c };
+        this.seedConfigs[i] = next;
+        this.overlayRoi = null;
+        this.pushOverlay();
+        this.log('capture', `已保存 ${c.id}：ROI ${c.roi.x},${c.roi.y} ${c.roi.w}×${c.roi.h} · 阈值 ${c.threshold.toFixed(2)}`);
+        this.refreshPreflight();
+        return r(structuredClone(next));
+      }
+      case 'config.captureTemplate': {
+        await this.matcher.ready;
+        this.matcher.setTemplate(p.roi);
+        this.pushOverlay();
+        return r({ templateUrl: this.matcher.templateUrl });
+      }
+      case 'config.previewRoi':
+        this.overlayRoi = { roi: p.roi, threshold: p.threshold };
+        await this.matcher.ready;
+        this.pushOverlay();
+        return r(undefined);
+
+      case 'scripts.list':
+        return r(structuredClone(SCRIPT_FILES));
+      case 'scripts.read':
+        return r({ text: scriptText(p.path) });
+      case 'scripts.save':
+        this.log('script', `已保存 ${p.path}`);
+        return r(undefined);
+      case 'scripts.run':
+        this.runScript(p.path, p.text);
+        return r(undefined);
+      case 'scripts.pause':
+        this.setScript({ status: 'pausing' });
+        setTimeout(() => this.setScript({ status: 'paused' }), 300);
+        return r(undefined);
+      case 'scripts.resume': {
+        const lines = (p.text as string).split('\n');
+        const upto = (this.script.line ?? 1) - 1;
+        for (let i = 0; i < upto; i++) {
+          if ((lines[i] ?? '') !== (this.scriptLines[i] ?? ''))
+            return r({ ok: false, reason: `第 ${i + 1} 行已执行，不能修改；请只改动第 ${upto + 1} 行之后的代码` });
+        }
+        this.scriptLines = lines;
+        this.setScript({ status: 'running' });
+        return r({ ok: true });
+      }
+      case 'scripts.stop':
+        this.setScript({ status: 'stopping' });
+        setTimeout(() => {
+          this.setScript({ status: 'idle', action: undefined, waitLeftMs: undefined });
+          this.devices.easycon.busyBy = null;
+          this.emit({ type: 'devices', devices: { ...this.devices } });
+          this.log('script', '脚本已停止，已释放按键');
+        }, 400);
+        return r(undefined);
+      case 'scripts.record':
+        this.record(p.action);
+        return r(undefined);
+
+      case 'hunt.getConfig':
+        return r(structuredClone(this.hunt));
+      case 'hunt.saveConfig':
+        this.hunt = structuredClone(p.config);
+        this.log('hunt', '已保存定点任务配置');
+        return r(undefined);
+      case 'hunt.preflight': {
+        const items = this.huntPreflight(p.config);
+        this.emit({ type: 'preflight', task: 'hunt', items });
+        return r(items);
+      }
+      case 'hunt.start': {
+        this.hunt = structuredClone(p.config);
+        const items = this.huntPreflight(this.hunt);
+        if (items.some((i) => i.required && i.status === 'missing')) throw new Error('启动条件未满足');
+        const runId = rid();
+        this.after(250, () => this.startHuntRun(runId));
+        return r({ runId });
+      }
+      case 'tid.getConfig':
+        return r(structuredClone(this.tid));
+      case 'tid.saveConfig':
+        this.tid = structuredClone(p.config);
+        return r(undefined);
+      case 'tid.preflight': {
+        const items = this.tidPreflight(p.config);
+        this.emit({ type: 'preflight', task: 'tid', items });
+        return r(items);
+      }
+      case 'tid.start': {
+        this.tid = structuredClone(p.config);
+        const runId = rid();
+        this.after(250, () => this.startTidRun(runId));
+        return r({ runId });
+      }
+      case 'tid.rows':
+        return r(this.tidRows(p.offset, p.limit, p.onlyTargets));
+      case 'task.stop':
+        this.stopRun('user');
+        return r(undefined);
+
+      case 'records.rounds':
+        return r(structuredClone(this.rounds.filter((x) => !p.runId || x.runId === p.runId)));
+      case 'records.candidates': {
+        const all = this.candidates.get(`${p.runId}:${p.round}`) ?? [];
+        return r({ total: all.length, rows: all.slice(p.offset, p.offset + p.limit) });
+      }
+      case 'records.timeline':
+        return r(this.timeline.filter((t) => t.runId === p.runId && t.round === p.round));
+      case 'logs.query': {
+        let out = this.logs;
+        if (p.runId) out = out.filter((l) => l.runId === p.runId && (p.round === undefined || l.round === p.round));
+        if (p.sources?.length) out = out.filter((l) => p.sources.includes(l.source));
+        if (p.q) out = out.filter((l) => l.text.includes(p.q));
+        return r(out.slice(-p.limit));
+      }
+
+      case 'static.generate':
+        return r({ jobId: this.staticGenerate(p.query) });
+      case 'static.cancel': {
+        const j = this.staticJobs.get(p.jobId);
+        if (j) j.cancelled = true;
+        return r(undefined);
+      }
+      case 'static.page':
+        return r(this.staticPage(p.jobId, p.offset, p.limit, p.sort, p.findPrefix));
+      case 'static.export':
+        return r(this.staticExport(p.jobId, p.format));
+
+      case 'capture.start':
+        this.manualCapture(p.mode);
+        return r(undefined);
+      case 'capture.correct':
+        this.manualCorrect(p.seed0, p.seed1);
+        return r(undefined);
+      case 'capture.stop':
+        this.clearRunTimers();
+        this.emit({ type: 'capture.result', ok: false, message: '已停止捕捉，保留上次已接受的 Seed' });
+        return r(undefined);
+
+      case 'ocr.regions':
+        return r(structuredClone(this.ocrRegions));
+      case 'ocr.setRegion': {
+        const reg = this.ocrRegions.find((x) => x.id === p.id);
+        if (reg) {
+          reg.rect = p.rect;
+          reg.isDefault = false;
+        }
+        this.log('ocr', `已更新 OCR 区域「${reg?.label}」：${p.rect.x},${p.rect.y} ${p.rect.w}×${p.rect.h}`);
+        return r(undefined);
+      }
+      case 'ocr.test': {
+        await new Promise((res) => setTimeout(res, 500));
+        const sample: Record<string, string> = {
+          nature: '固执', characteristic: '喜欢胡闹', hp: '173', atk: '161', def: '130', spa: '129', spd: '135', spe: '146',
+          shinyDialog: '野生的阿尔宙斯出现了！', starterBattle: '战斗', displayTid: '000123',
+        };
+        const reg = this.ocrRegions.find((x) => x.id === p.id);
+        if (reg) reg.lastResult = sample[p.id];
+        return r({ text: sample[p.id] ?? '', ok: true });
+      }
+      case 'iv.calc':
+        return r(this.ivCalc(p as any));
+      case 'app.checkUpdate':
+        await new Promise((res) => setTimeout(res, 700));
+        return r({ latest: '4.0.1', current: '4.0.0-ui-preview', hasUpdate: true, notes: '· 修复 TID 等待阶段倒计时偶发跳变\n· 轮次记录支持按停机原因筛选' });
+      case 'notify.test':
+        await new Promise((res) => setTimeout(res, 600));
+        return r({ ok: true });
+    }
+    throw new Error('样例后端未实现：' + String(cmd));
+  }
+
+  // ───────────── 启动检查 ─────────────
+  huntPreflight(c: HuntConfig): PreflightItem[] {
+    const items: PreflightItem[] = [];
+    const starter = c.starterAuto && c.targets.length > 0 && c.targets.every((t) => isStarter(t.species));
+    const looping = c.loop.kind !== 'once';
+    const startWhy: Record<StartPoint, string> = {
+      script: '从测种脚本开始',
+      capture: '直接捕获 Seed',
+      correction: '用已有 Seed 从校正开始',
+    };
+    items.push({ id: 'target', group: 'target', label: '目标精灵', status: c.targets.length ? 'ok' : 'missing', required: true,
+      detail: c.targets.length ? c.targets.map((t) => spName(t.species)).join('、') : '至少选择 1 个目标', fix: { kind: 'addTarget' } });
+    const v = this.devices.video.status === 'connected';
+    items.push({ id: 'video', group: 'device', label: '视频源', status: v ? 'ok' : 'missing', required: c.start !== 'correction' || true,
+      detail: v ? `${this.devices.video.device}` : '未连接', why: '捕获 Seed、校正与 OCR 判闪需要画面', fix: { kind: 'connectVideo' } });
+    const e = this.devices.easycon.status === 'connected';
+    items.push({ id: 'easycon', group: 'device', label: '伊机控', status: e ? 'ok' : 'missing', required: true,
+      detail: e ? this.devices.easycon.port : '未连接', why: '运行脚本需要单片机', fix: { kind: 'connectEasyCon' } });
+    const cfgId = starter ? 'config_starter.json' : c.seedConfigId;
+    const cfg = this.seedConfigs.find((x) => x.id === cfgId);
+    items.push({ id: 'seedConfig', group: 'seed', label: 'Seed 配置', status: cfg?.hasTemplate ? 'ok' : 'missing', required: true,
+      detail: cfg ? `${cfg.id}${starter ? '（御三家固定）' : ''}` : '未选择', fix: { kind: 'editSeedConfig', configId: cfgId } });
+    if (c.start === 'correction') {
+      items.push({ id: 'existingSeed', group: 'seed', label: '已有 Seed', status: c.existingSeed?.seed0 ? 'ok' : 'missing', required: true,
+        detail: c.existingSeed?.seed0 ? `Adv ${fmtInt(c.existingSeed.adv)}` : '需要输入 Seed0 / Seed1 和当前 Adv', why: startWhy.correction + '需要', fix: { kind: 'enterSeed' } });
+    }
+    if (starter) {
+      items.push({ id: 'starterScripts', group: 'script', label: '御三家脚本', status: 'ok', required: true, detail: '已自动绑定内置测种与反查脚本（bdsp-starter-reverse 0.0.5）' });
+    } else {
+      const s = c.scripts;
+      const seedRequired = c.start === 'script' || looping;
+      items.push({ id: 'seed', group: 'script', label: '测种脚本', status: s.seed ? 'ok' : 'missing', required: seedRequired,
+        detail: s.seed ?? '未选择', why: c.start === 'script' ? '从测种脚本开始需要' : looping ? '循环的后续轮次需要重新测种' : '单次且不从测种开始时可不选', fix: { kind: 'pickScript', slot: 'seed' } });
+      items.push({ id: 'advance', group: 'script', label: '过帧脚本', status: s.advance ? 'ok' : 'missing', required: true,
+        detail: s.advance ?? '未选择', why: '把 RNG 推进到目标附近', fix: { kind: 'pickScript', slot: 'advance' } });
+      items.push({ id: 'shiny', group: 'script', label: '撞闪脚本', status: s.shiny ? 'ok' : 'missing', required: true,
+        detail: s.shiny ?? '未选择', why: '在触发帧与目标遭遇', fix: { kind: 'pickScript', slot: 'shiny' } });
+      items.push({ id: 'reverse', group: 'script', label: '捕捉反查脚本', status: s.reverse ? 'ok' : 'warn', required: false,
+        detail: s.reverse ?? '未选择：不出闪时不会反查，也不会产生 delay 样本', fix: { kind: 'pickScript', slot: 'reverse' } });
+      if (c.escapeContinue)
+        items.push({ id: 'escape', group: 'script', label: '逃跑脚本', status: s.escape ? 'ok' : 'missing', required: true,
+          detail: s.escape ?? '未选择', why: '已开启逃跑续搜', fix: { kind: 'pickScript', slot: 'escape' } });
+    }
+    items.push({ id: 'ocr', group: 'ocr', label: 'OCR 区域', status: 'ok', required: true, detail: '判闪对话、性格、个性、六项能力值', fix: { kind: 'openOcr' } });
+    return items;
+  }
+  tidPreflight(c: TidConfig): PreflightItem[] {
+    const v = this.devices.video.status === 'connected';
+    const e = this.devices.easycon.status === 'connected';
+    return [
+      { id: 'targets', group: 'target', label: '目标 Display TID', status: c.targets.length ? 'ok' : 'missing', required: true, detail: c.targets.length ? c.targets.map(tid6).join('、') : '至少加入 1 个号码', fix: { kind: 'addTarget' } },
+      { id: 'video', group: 'device', label: '视频源', status: v ? 'ok' : 'missing', required: true, detail: v ? this.devices.video.device : '未连接', fix: { kind: 'connectVideo' } },
+      { id: 'easycon', group: 'device', label: '伊机控', status: e ? 'ok' : 'missing', required: true, detail: e ? this.devices.easycon.port : '未连接', fix: { kind: 'connectEasyCon' } },
+      { id: 'seedConfig', group: 'seed', label: 'TID Seed 配置', status: 'ok', required: true, detail: c.seedConfigId, fix: { kind: 'editSeedConfig', configId: c.seedConfigId } },
+      { id: 'tidSeed', group: 'script', label: 'id 测种脚本', status: c.scripts.seed ? 'ok' : 'missing', required: c.start === 'script' || c.loop.kind !== 'once', detail: c.scripts.seed ?? '未选择', why: c.start === 'script' ? '从测种脚本开始需要' : '循环的后续轮次需要', fix: { kind: 'pickScript', slot: 'tidSeed' } },
+      { id: 'tidNaming', group: 'script', label: '取名脚本', status: c.scripts.naming ? 'ok' : 'missing', required: true, detail: c.scripts.naming ?? '未选择', why: '在触发帧运行', fix: { kind: 'pickScript', slot: 'tidNaming' } },
+    ];
+  }
+  private refreshPreflight() {
+    this.emit({ type: 'preflight', task: 'hunt', items: this.huntPreflight(this.hunt) });
+    this.emit({ type: 'preflight', task: 'tid', items: this.tidPreflight(this.tid) });
+  }
+
+  // ───────────── 运行模拟 ─────────────
+  private setPhase(phase: Phase, attempt?: number, of?: number, label?: string) {
+    if (!this.run) return;
+    this.run.phase = phase;
+    this.emit({ type: 'phase', runId: this.run.runId, round: this.run.round, phase, label: label ?? PHASE_LABEL[phase], attempt, of });
+  }
+  private newRound(round: number, kind: TaskKind, species: number, delay: number, waitFrames: number, startedAt = Date.now()): RoundSummary {
+    return {
+      runId: this.run!.runId, round, startedAt, kind, outcome: 'running', frozen: { delay, strategy: this.hunt.delay.strategy, species, scriptWaitFrames: waitFrames },
+      candidateCount: 0, warnings: [], researchCount: 0,
+    };
+  }
+  private updateRound(patch: Partial<RoundSummary>) {
+    if (!this.run) return;
+    Object.assign(this.run.summary, patch);
+    const i = this.rounds.findIndex((x) => x.runId === this.run!.runId && x.round === this.run!.round);
+    if (i >= 0) this.rounds[i] = { ...this.run.summary };
+    this.emit({ type: 'round.updated', summary: { ...this.run.summary } });
+  }
+  private beginRound(summary: RoundSummary) {
+    this.run!.summary = summary;
+    this.rounds.push({ ...summary });
+    this.emit({ type: 'round.started', summary: { ...summary } });
+  }
+
+  private genCandidates(seed: [string, string], species: number, n: number, base: number, mark?: { idx: number; shiny: 'star' | 'square' | 'none' }) {
+    const rng = new Xorshift128(seed[0], seed[1]);
+    const out: Candidate[] = [];
+    let adv = base;
+    for (let i = 0; i < n; i++) {
+      adv += 40 + (rng.next() % 9000);
+      const row = makeRow(rng.next(), adv, { species, lead: 'none' });
+      out.push({ ...row, id: `${this.run?.round ?? 0}:${adv}` });
+    }
+    if (mark) out[mark.idx] = { ...out[mark.idx], shiny: mark.shiny, tags: ['locked'] };
+    return out;
+  }
+
+  private startProgress(base: number, current: number, target: number, delay: number, waitFrames: number, rate: number, onArrive: () => void) {
+    if (!this.run) return;
+    const trigger = target - delay - waitFrames;
+    let cur = current;
+    const push = () => {
+      if (!this.run) return;
+      const remain = Math.max(0, trigger - cur);
+      const p: Progress = {
+        runId: this.run.runId, round: this.run.round, at: Date.now(), currentAdv: cur, baseAdv: base,
+        targetAdv: target, triggerAdv: trigger, etaMs: (remain / rate) * 1000, advPerSec: rate,
+      };
+      this.run.progress = p;
+      this.emit({ type: 'progress', progress: p });
+      this.pushOverlay();
+    };
+    push();
+    const id = this.every(1000, () => {
+      cur += Math.round(rate * this.speed * (0.92 + Math.random() * 0.16));
+      if (cur >= trigger) {
+        cur = trigger;
+        push();
+        clearInterval(id);
+        this.tickers.delete(id);
+        onArrive();
+        return;
+      }
+      push();
+    });
+  }
+
+  private startHuntRun(runId: string) {
+    const c = this.hunt;
+    const starter = c.starterAuto && c.targets.every((t) => isStarter(t.species));
+    const kind: TaskKind = starter ? 'starter' : 'hunt';
+    const species = c.targets[0]?.species ?? 493;
+    this.run = { runId, kind, round: 1, phase: 'idle', startPoint: c.start, summary: null as never };
+    this.emit({ type: 'run.started', runId, kind, startPoint: c.start, loop: c.loop, startedAt: Date.now() });
+    this.log(kind === 'starter' ? 'hunt' : 'hunt', `任务开始：${spName(species)} · 起点「${c.start === 'script' ? '测种脚本' : c.start === 'capture' ? '捕获 Seed' : '校正'}」`);
+    this.huntRound(1, species, kind);
+  }
+
+  private huntRound(round: number, species: number, kind: TaskKind) {
+    if (!this.run) return;
+    this.run.round = round;
+    const delay = this.hunt.delay.nextEstimate;
+    const waitFrames = Number(SCRIPT_FILES.find((s) => s.path === this.hunt.scripts.shiny)?.params._闪帧 ?? 0);
+    this.beginRound(this.newRound(round, kind, species, delay, waitFrames));
+    this.tl('phase', `第 ${round} 轮开始，冻结 delay ${delay}（${this.hunt.delay.strategy === 'fixed' ? '固定' : '中位数'}）`, { delay });
+    this.log('hunt', `第 ${round} 轮开始：本轮 delay 冻结为 ${delay}`);
+    const steps: Array<[Phase, number, () => void]> = [];
+    const go = (i: number) => {
+      if (!this.run || this.run.stopping) return;
+      if (i >= steps.length) return;
+      const [ph, ms, fn] = steps[i];
+      this.setPhase(ph);
+      fn();
+      this.after(ms, () => go(i + 1));
+    };
+    const seed: [string, string] = ['3A1F' + (round * 7919).toString(16).toUpperCase().padStart(12, '0'), 'C0DE' + (round * 104729).toString(16).toUpperCase().padStart(12, '0')];
+    if (this.run.startPoint === 'script' || round > 1) steps.push(['seedScript', 1800, () => this.log('script', `运行 ${this.hunt.scripts.seed}`)]);
+    steps.push(['capture', 3600, () => {
+      let done = 0;
+      const id = this.every(90, () => {
+        done = Math.min(40, done + 1);
+        this.emit({ type: 'capture.progress', done, total: 40, mode: 'seed' });
+        if (done >= 40) { clearInterval(id); this.tickers.delete(id); }
+      });
+    }]);
+    steps.push(['search', 900, () => {
+      this.lastSeed = seed;
+      this.updateRound({ seed0: seed[0], seed1: seed[1] });
+      this.tl('result', `捕获 Seed 成功`, { Seed0: seed[0], Seed1: seed[1] });
+    }]);
+    steps.push(['advance', 2200, () => {
+      const cands = this.genCandidates(seed, species, 24, 1000, { idx: 6, shiny: 'none' });
+      this.candidates.set(`${this.run!.runId}:${round}`, cands);
+      const locked = cands[6];
+      this.updateRound({ candidateCount: cands.length, lockedAdv: locked.adv });
+      this.emit({ type: 'target.locked', runId: this.run!.runId, round, candidate: locked, researched: false });
+      this.tl('result', `搜索到 ${cands.length} 个符合条件的候选，锁定最早可达的 Adv ${fmtInt(locked.adv)}`, { 候选: cands.length, 'Adv': locked.adv });
+      this.log('script', `运行 ${this.hunt.scripts.advance}`);
+    }]);
+    steps.push(['correction', 1600, () => this.tl('info', '校正：采集 20 次玩家眨眼')]);
+    steps.push(['waitTrigger', 0, () => {
+      const locked = this.run!.summary.lockedAdv!;
+      const cur = locked - 2600;
+      this.tl('result', `校正成功：当前 Adv ${fmtInt(cur)}`, { Adv: cur });
+      this.startProgress(0, cur, locked, delay, waitFrames, 14, () => this.huntAfterTrigger(round, species, kind));
+    }]);
+    go(0);
+  }
+
+  private huntAfterTrigger(round: number, species: number, kind: TaskKind) {
+    if (!this.run) return;
+    this.emit({ type: 'progress.clear', runId: this.run.runId });
+    this.setPhase('shiny');
+    this.log('script', `到达触发帧，运行 ${this.hunt.scripts.shiny}`);
+    this.after(2500, () => {
+      this.setPhase('ocr');
+      this.after(1800, () => {
+        this.tl('result', 'OCR 判闪：未出闪（间隔 4.71 秒 < 阈值 5.00 秒）', { 间隔: '4.71s', 阈值: '5.00s' });
+        this.setPhase('reverse');
+        this.after(2000, () => this.reverseGuardStop(round, species));
+      });
+    });
+  }
+
+  private reverseGuardStop(round: number, species: number) {
+    if (!this.run) return;
+    const key = `${this.run.runId}:${round}`;
+    const cands = this.candidates.get(key) ?? [];
+    const idx = Math.min(9, cands.length - 1);
+    const hit: Candidate = { ...cands[idx], shiny: 'star', nature: '固执', characteristic: '喜欢胡闹', tags: ['matched'] };
+    cands[idx] = hit;
+    this.tl('warn', `自动反查只匹配到 1 个个体：Adv ${fmtInt(hit.adv)} ★ 星闪`, { Adv: hit.adv, 匹配: 1 });
+    this.log('hunt', `反查保护：OCR 初判未出闪，但唯一匹配个体 Adv ${hit.adv} 为星闪，停机`, 'warn');
+    this.updateRound({ outcome: 'reverseGuard', endedAt: Date.now(), actualDelay: 81 });
+    const report: StopReport = {
+      runId: this.run.runId, round, phase: 'reverse', code: 'reverseGuard',
+      title: '反查保护停机：唯一匹配个体是星闪',
+      detail: `OCR 初判为未出闪，但自动反查只匹配到 1 个个体，且它是星闪。程序记录为出闪、立即停机，并保留当前画面供你确认。`,
+      evidence: [
+        { label: 'OCR 判闪间隔', value: '4.71 秒', compare: { measured: 4.71, threshold: this.hunt.shinyThresholdSec, unit: '秒', higherMeans: '超过阈值判为出闪' }, tone: 'warn' },
+        { label: '反查输入', value: '性格 固执 · 个性 喜欢胡闹 · 能力值 173/161/130/129/135/146' },
+        { label: '匹配个体数', value: '1 个', tone: 'danger' },
+        { label: '实际 delay', value: `81（本轮冻结 ${this.run.summary.frozen.delay}）` },
+      ],
+      candidateIds: [hit.id],
+      suggestions: [
+        { label: '在画面上人工确认', action: { kind: 'connectVideo' } },
+        { label: '调整判闪阈值', action: { kind: 'openThreshold' } },
+        { label: '打开轮次记录', action: { kind: 'openRecord' } },
+      ],
+      framePreserved: true,
+    };
+    this.finishRun(report);
+  }
+
+  private finishRun(report: StopReport) {
+    if (!this.run) return;
+    this.clearRunTimers();
+    this.emit({ type: 'progress.clear', runId: this.run.runId });
+    this.run.phase = 'idle';
+    this.emit({ type: 'run.stopped', report });
+    this.run = null;
+    this.pushOverlay();
+  }
+
+  private stopRun(by: 'user' | 'system') {
+    if (!this.run || this.run.stopping) return;
+    this.run.stopping = true;
+    const run = this.run;
+    this.emit({ type: 'run.stopping', runId: run.runId, by });
+    this.log(run.kind === 'tid' ? 'tid' : 'hunt', '收到停止请求：正在结束当前脚本…');
+    // 停止确认需要等待脚本释放按键，样例中延迟 1.4 秒
+    for (const t of this.timers) clearTimeout(t);
+    this.timers.clear();
+    for (const t of this.tickers) clearInterval(t);
+    this.tickers.clear();
+    window.setTimeout(() => {
+      if (this.run !== run) return;
+      this.tl('info', `用户在「${PHASE_LABEL[run.phase]}」阶段停止`);
+      this.updateRound({ outcome: 'stopped', endedAt: Date.now() });
+      this.log(run.kind === 'tid' ? 'tid' : 'hunt', '任务已停止，已释放按键');
+      this.finishRun({
+        runId: run.runId, round: run.round, phase: run.phase, code: 'user', title: '已停止',
+        detail: `你在「${PHASE_LABEL[run.phase]}」阶段停止了任务。脚本已结束并释放按键，不会触发后续重试或测种脚本。`,
+        evidence: [
+          { label: '停止阶段', value: PHASE_LABEL[run.phase] },
+          ...(run.progress ? [{ label: '停止时 Adv', value: fmtInt(run.progress.currentAdv) }] : []),
+        ],
+        candidateIds: [], suggestions: [],
+      });
+    }, 1400);
+  }
+
+  // ───────────── TID ─────────────
+  private tidSeed: [string, string] = ['7D3A19C24E81F05B', '0A55E6D1983BC247'];
+  private tidCache: TidRow[] | null = null;
+  private tidTargetIdx: number[] = [];
+  private computeTid() {
+    const rng = new Xorshift128(this.tidSeed[0], this.tidSeed[1]);
+    const rows: TidRow[] = [];
+    let t = 0;
+    const targets = new Set(this.tid.targets);
+    this.tidTargetIdx = [];
+    for (let a = 0; a < this.tid.range; a++) {
+      const v = rng.next();
+      let row = tidRowFrom(v, a, t);
+      // 样例：保证目标池中第一项在搜索范围内命中，方便演示
+      if (a === 18342) row = { ...row, display: this.tid.targets[0] ?? row.display };
+      if (targets.has(row.display)) this.tidTargetIdx.push(a);
+      rows.push(row);
+      t += munchlaxIntervalMs(a) / 16;
+    }
+    this.tidCache = rows;
+  }
+  private tidRows(offset: number, limit: number, only: boolean) {
+    if (!this.tidCache) this.computeTid();
+    if (only) {
+      const rows = this.tidTargetIdx.map((i) => this.tidCache![i]);
+      return { total: rows.length, rows: rows.slice(offset, offset + limit) };
+    }
+    return { total: this.tidCache!.length, rows: this.tidCache!.slice(offset, offset + limit) };
+  }
+  private startTidRun(runId: string) {
+    this.run = { runId, kind: 'tid', round: 1, phase: 'idle', startPoint: this.tid.start, summary: null as never };
+    this.emit({ type: 'run.started', runId, kind: 'tid', startPoint: this.tid.start, loop: this.tid.loop, startedAt: Date.now() });
+    this.tidRound(1, true);
+  }
+  private tidRound(round: number, fresh: boolean) {
+    if (!this.run) return;
+    this.run.round = round;
+    this.beginRound(this.newRound(round, 'tid', 0, this.tid.delay, 0));
+    this.log('tid', `第 ${round} 轮开始：delay ${this.tid.delay}`);
+    const steps: Array<[Phase, number, () => void]> = [];
+    if (fresh) steps.push(['seedScript', 1500, () => this.log('script', `运行 ${this.tid.scripts.seed}`)]);
+    steps.push(['capture', 3000, () => {
+      let done = 0;
+      const id = this.every(45, () => {
+        done = Math.min(64, done + 1);
+        this.emit({ type: 'capture.progress', done, total: 64, mode: 'tid' });
+        if (done >= 64) { clearInterval(id); this.tickers.delete(id); }
+      });
+    }]);
+    steps.push(['search', 800, () => {
+      this.updateRound({ seed0: this.tidSeed[0], seed1: this.tidSeed[1] });
+      this.computeTid();
+      this.tl('result', 'TID/SID Seed 捕获成功', { Seed0: this.tidSeed[0], Seed1: this.tidSeed[1] });
+    }]);
+    steps.push(['waitTrigger', 0, () => this.tidWait(round)]);
+    const go = (i: number) => {
+      if (!this.run || this.run.stopping || i >= steps.length) return;
+      const [ph, ms, fn] = steps[i];
+      this.setPhase(ph);
+      fn();
+      this.after(ms, () => go(i + 1));
+    };
+    go(0);
+  }
+  private tidWait(round: number) {
+    if (!this.run) return;
+    const first = this.tidTargetIdx[0];
+    const target = first ?? 18342;
+    const row = this.tidCache![target];
+    this.emit({ type: 'tid.rows', runId: this.run.runId, round, total: this.tidCache!.length, matches: this.tidTargetIdx });
+    this.updateRound({ lockedAdv: target, candidateCount: this.tidTargetIdx.length });
+    this.tl('result', `命中 ${this.tidTargetIdx.length} 个目标，选择最早的 ${tid6(row.display)}（Adv ${fmtInt(target)}）`, { 'Display TID': tid6(row.display), Adv: target });
+    const cur = target - this.tid.delay - 1460;
+    this.startProgress(0, cur, target, this.tid.delay, 0, 8.4, () => {
+      if (!this.run) return;
+      this.emit({ type: 'progress.clear', runId: this.run.runId });
+      this.setPhase('naming');
+      this.log('script', `到达触发帧 ${fmtInt(target - this.tid.delay)}，运行 ${this.tid.scripts.naming}`);
+      this.after(3200, () => {
+        if (!this.run) return;
+        const result: NamingResult = { runId: this.run.runId, round, status: 'done', targetTid: row.display, targetAdv: target, triggerAdv: target - this.tid.delay, actualAdv: target - this.tid.delay + 1, waitedMs: 174000 };
+        this.emit({ type: 'naming.result', result });
+        this.updateRound({ outcome: 'named', endedAt: Date.now() });
+        this.tl('result', `取名脚本执行完毕：在 Adv ${fmtInt(result.actualAdv)} 触发（计划 ${fmtInt(result.triggerAdv)}）`);
+        this.finishRun({
+          runId: this.run.runId, round, phase: 'naming', code: 'completed', title: '取名脚本已执行完毕',
+          detail: `目标 ${tid6(row.display)} 的取名脚本已按计划触发，请在游戏中确认训练家卡片上的 ID。`,
+          evidence: [{ label: '触发帧', value: `${fmtInt(result.triggerAdv)}（实际 ${fmtInt(result.actualAdv)}）`, tone: 'good' }],
+          candidateIds: [], suggestions: [],
+        });
+      });
+    });
+  }
+
+  // ───────────── 场景 ─────────────
+  applyScene(scene: SceneId) {
+    this.clearRunTimers();
+    this.run = null;
+    this.timeline = [];
+    this.rounds = [];
+    this.candidates.clear();
+    this.emit({ type: 'progress.clear', runId: '*' });
+    const now = Date.now();
+    if (scene === 'setup' || scene === 'fresh') {
+      this.refreshPreflight();
+      return;
+    }
+    if (scene === 'tid' || scene === 'tidDone') {
+      this.computeTid();
+      const runId = 'R7T2Q';
+      this.run = { runId, kind: 'tid', round: 2, phase: 'waitTrigger', startPoint: 'script', summary: null as never };
+      this.emit({ type: 'run.started', runId, kind: 'tid', startPoint: 'script', loop: this.tid.loop, startedAt: now - 9 * 60000 });
+      this.run.round = 1;
+      const r1 = this.newRound(1, 'tid', 0, this.tid.delay, 0, now - 9 * 60000);
+      this.beginRound({ ...r1, outcome: 'missed', endedAt: now - 5 * 60000, seed0: '1B0F3C9A7E2D4410', seed1: '9C3E02B7A1D5F688', warnings: ['搜索范围内未命中目标'] });
+      this.tl('warn', '搜索范围 30 000 内未命中目标，重新测种', {}, now - 5 * 60000);
+      this.run.round = 2;
+      this.beginRound(this.newRound(2, 'tid', 0, this.tid.delay, 0, now - 5 * 60000 + 1000));
+      this.tl('result', 'TID/SID Seed 捕获成功', { Seed0: this.tidSeed[0], Seed1: this.tidSeed[1] }, now - 3 * 60000);
+      this.updateRound({ seed0: this.tidSeed[0], seed1: this.tidSeed[1] });
+      this.emit({ type: 'phase', runId, round: 2, phase: 'waitTrigger', label: PHASE_LABEL.waitTrigger });
+      if (scene === 'tid') this.tidWait(2);
+      else {
+        this.tidWait(2);
+        this.clearRunTimers();
+        const target = this.tidTargetIdx[0];
+        const row = this.tidCache![target];
+        this.emit({ type: 'progress.clear', runId });
+        const result: NamingResult = { runId, round: 2, status: 'done', targetTid: row.display, targetAdv: target, triggerAdv: target - this.tid.delay, actualAdv: target - this.tid.delay + 1, waitedMs: 174300 };
+        this.emit({ type: 'naming.result', result });
+        this.updateRound({ outcome: 'named', endedAt: now });
+        this.tl('result', `取名脚本执行完毕：在 Adv ${fmtInt(result.actualAdv)} 触发（计划 ${fmtInt(result.triggerAdv)}）`);
+        this.finishRun({
+          runId, round: 2, phase: 'naming', code: 'completed', title: '取名脚本已执行完毕',
+          detail: `目标 ${tid6(row.display)} 的取名脚本已按计划触发，请在游戏中确认训练家卡片上的 ID。`,
+          evidence: [{ label: '触发帧', value: `${fmtInt(result.triggerAdv)}（实际 ${fmtInt(result.actualAdv)}）`, tone: 'good' }],
+          candidateIds: [], suggestions: [],
+        });
+      }
+      return;
+    }
+    // 定点 / 御三家
+    const starter = scene === 'starter';
+    if (starter) {
+      this.hunt = { ...this.hunt, targets: [{ species: 387, filter: { shiny: 'either' } }], starterAuto: true, delay: { ...this.hunt.delay, base: 66, nextEstimate: 67 } };
+    } else {
+      this.hunt = { ...this.hunt, scripts: { ...this.hunt.scripts, shiny: '阿尔宙斯.txt' } };
+    }
+    const species = this.hunt.targets[0].species;
+    const kind: TaskKind = starter ? 'starter' : 'hunt';
+    const runId = starter ? 'R5S8K' : 'R3M9A';
+    const t0 = now - 31 * 60000;
+    this.run = { runId, kind, round: 1, phase: 'idle', startPoint: 'script', summary: null as never };
+    this.emit({ type: 'run.started', runId, kind, startPoint: 'script', loop: this.hunt.loop, startedAt: t0 });
+    const histOutcomes: RoundSummary['outcome'][] = starter ? ['starterMissed', 'notShiny', 'notShiny'] : ['notShiny', 'noCandidate', 'notShiny'];
+    const delays = starter ? [66, 66, 67] : [78, 79, 80];
+    for (let i = 0; i < 3; i++) {
+      const rd = i + 1;
+      this.run.round = rd;
+      const st = t0 + i * 9 * 60000;
+      const seed: [string, string] = [`${(0x5a17c3 + rd * 977).toString(16).toUpperCase()}0C9B3D2E1`.slice(0, 16).padEnd(16, '7'), `${(0x8e21d4 + rd * 131).toString(16).toUpperCase()}4F6A7B8C9`.slice(0, 16).padEnd(16, '3')];
+      this.beginRound({ ...this.newRound(rd, kind, species, delays[i], starter ? 0 : 36, st), seed0: seed[0], seed1: seed[1] });
+      this.run.phase = 'search';
+      const outcome = histOutcomes[i];
+      const cands = outcome === 'noCandidate' ? [] : this.genCandidates(seed, species, 18 + i * 3, 1200, { idx: 3, shiny: 'none' });
+      this.candidates.set(`${runId}:${rd}`, cands);
+      this.tl('phase', `第 ${rd} 轮开始，冻结 delay ${delays[i]}`, { delay: delays[i] }, st);
+      if (outcome === 'starterMissed') this.tl('warn', '错过选择时机：到达「要选哪一只？」时已超过目标帧，不选择精灵，重新测种', {}, st + 6 * 60000);
+      else if (outcome === 'noCandidate') this.tl('warn', '搜索范围内没有符合条件的候选', {}, st + 60000);
+      else this.tl('result', 'OCR 判闪：未出闪；反查得到实际 delay ' + (delays[i] + 1), { 实际delay: delays[i] + 1 }, st + 8 * 60000);
+      this.updateRound({ outcome, endedAt: st + 8.5 * 60000, candidateCount: cands.length, lockedAdv: cands[3]?.adv, actualDelay: outcome === 'notShiny' ? delays[i] + 1 : undefined, warnings: outcome === 'starterMissed' ? ['错过选择时机'] : [] });
+      this.log('hunt', `第 ${rd} 轮结束：${outcome === 'notShiny' ? '未出闪' : outcome === 'noCandidate' ? '无候选' : '错过选择时机'}`, outcome === 'notShiny' ? 'info' : 'warn', st + 8.5 * 60000);
+    }
+    // 当前第 4 轮
+    const rd = 4;
+    this.run.round = rd;
+    const st = now - 4 * 60000;
+    const delay = starter ? 67 : 80;
+    const seed: [string, string] = ['E4C1A9077B2D53F0', '19A0BC77D3E2F481'];
+    this.lastSeed = seed;
+    this.beginRound({ ...this.newRound(rd, kind, species, delay, starter ? 0 : 36, st), seed0: seed[0], seed1: seed[1] });
+    const cands = this.genCandidates(seed, species, 27, 2000, { idx: 5, shiny: 'none' });
+    this.candidates.set(`${runId}:${rd}`, cands);
+    const locked = cands[5];
+    this.updateRound({ candidateCount: cands.length, lockedAdv: locked.adv, researchCount: starter ? 0 : 1 });
+    this.tl('phase', `第 ${rd} 轮开始，冻结 delay ${delay}（中位数，样本 9 轮）`, { delay }, st);
+    this.tl('result', '捕获 Seed 成功', { Seed0: seed[0], Seed1: seed[1] }, st + 50000);
+    if (!starter) {
+      this.tl('warn', `校正后目标 Adv ${fmtInt(cands[2].adv)} 已不可达，同轮重新搜索`, {}, st + 110000);
+      this.tl('result', `重新搜索：锁定 Adv ${fmtInt(locked.adv)}`, { Adv: locked.adv }, st + 112000);
+    } else {
+      this.tl('result', `锁定 Adv ${fmtInt(locked.adv)}；已预留退出放大模式、OCR 确认与对话时间`, { Adv: locked.adv }, st + 60000);
+    }
+    this.emit({ type: 'target.locked', runId, round: rd, candidate: locked, researched: !starter });
+    this.emit({ type: 'delay.estimate', species, nextEstimate: delay + 1, reason: '第 3 轮反查新增样本' });
+    if (scene === 'waiting') {
+      this.setPhase('waitTrigger');
+      this.tl('result', `校正成功：当前 Adv ${fmtInt(locked.adv - 3100)}`, {}, st + 150000);
+      this.startProgress(0, locked.adv - 3100 + 410, locked.adv, delay, 36, 14, () => this.huntAfterTrigger(rd, species, kind));
+    } else if (scene === 'starter') {
+      this.setPhase('starterDialog', 2, 4, '御三家对话推进 · 「博士……」');
+      this.startProgress(0, locked.adv - 900, locked.adv, delay, 0, 9, () => {
+        this.setPhase('ocr');
+        this.after(2400, () => {
+          this.updateRound({ outcome: 'unknown', endedAt: Date.now() });
+          this.finishRun({
+            runId, round: rd, phase: 'ocr', code: 'starterUnknown', title: '判定未知：未识别到战斗按钮',
+            detail: '「去吧/上吧」之后 8 秒内没有识别到战斗按钮，无法计算判闪间隔，程序已停机。', evidence: [{ label: '御三家战斗区域', value: '未识别' }],
+            candidateIds: [], suggestions: [{ label: '检查 OCR 区域', action: { kind: 'openOcr', region: 'starterBattle' } }],
+          });
+        });
+      });
+    } else if (scene === 'guard') {
+      this.run.phase = 'reverse';
+      this.tl('result', `校正成功：当前 Adv ${fmtInt(locked.adv - 3100)}`, {}, st + 150000);
+      this.tl('phase', `到达触发帧 ${fmtInt(locked.adv - delay - 36)}，运行 阿尔宙斯.txt`, {}, st + 200000);
+      this.tl('result', 'OCR 判闪：未出闪（间隔 4.71 秒 < 阈值 5.00 秒）', { 间隔: '4.71s', 阈值: '5.00s' }, st + 215000);
+      this.log('script', '运行 捕捉反查脚本.txt', 'info', st + 216000);
+      this.log('ocr', '性格=固执 个性=喜欢胡闹 能力值=173/161/130/129/135/146', 'info', st + 228000);
+      this.reverseGuardStop(rd, species);
+    }
+  }
+
+  // ───────────── 定点数据（离线） ─────────────
+  private staticGenerate(q: Commands['static.generate']['req']['query']) {
+    const jobId = 'J' + Math.random().toString(36).slice(2, 7);
+    const res = new CompactResults();
+    const ctx = { species: q.species, lead: q.lead, syncNature: q.syncNature };
+    this.staticJobs.set(jobId, { res, ctx, done: false });
+    const rng = new Xorshift128(q.seed0, q.seed1);
+    rng.advance(q.initialAdv + q.offset);
+    const total = q.extraAdv + 1;
+    let i = 0;
+    const chunk = () => {
+      const job = this.staticJobs.get(jobId)!;
+      if (job.cancelled) {
+        job.done = true;
+        this.emit({ type: 'static.progress', jobId, scanned: i, range: total, matched: res.n, done: true, cancelled: true });
+        return;
+      }
+      const end = Math.min(total, i + 40000);
+      for (; i < end; i++) {
+        const sub = (rng.s[0] ^ rng.s[3]) >>> 0;
+        const row = makeRow(sub, q.initialAdv + i, ctx);
+        if (matchFilter(row, q.filter)) res.push(q.initialAdv + i, sub);
+        rng.next();
+      }
+      const done = i >= total;
+      job.done = done;
+      this.emit({ type: 'static.progress', jobId, scanned: i, range: total, matched: res.n, done });
+      if (!done) setTimeout(chunk, 16);
+    };
+    setTimeout(chunk, 0);
+    return jobId;
+  }
+  private rowAt(job: { res: CompactResults; ctx: any }, i: number): StaticRow {
+    return makeRow(job.res.sub[i], job.res.adv[i], job.ctx);
+  }
+  private staticPage(jobId: string, offset: number, limit: number, sort?: { key: string; dir: 1 | -1 }, findPrefix?: string) {
+    const job = this.staticJobs.get(jobId);
+    if (!job) return { jobId, total: 0, scanned: 0, rows: [], offset };
+    const n = job.res.n;
+    let order: Uint32Array | null = null;
+    if (sort && sort.key !== 'adv') {
+      const k = `${sort.key}:${sort.dir}:${n}`;
+      if (job.sortKey !== k) {
+        const keys = new Float64Array(n);
+        const strs: string[] = [];
+        for (let i = 0; i < n; i++) {
+          const r = this.rowAt(job, i) as any;
+          const v = sort.key === 'ivsum' ? r.ivs.reduce((a: number, b: number) => a + b, 0) : sort.key.startsWith('iv') ? r.ivs[+sort.key.slice(2)] : sort.key === 'shiny' ? { none: 0, star: 1, square: 2 }[r.shiny as string] : r[sort.key];
+          if (typeof v === 'number') keys[i] = v;
+          else strs[i] = String(v);
+        }
+        const idx = new Uint32Array(n).map((_, i) => i);
+        const arr = Array.from(idx);
+        arr.sort((a, b) => (strs.length ? (strs[a] ?? '').localeCompare(strs[b] ?? '', 'zh') : keys[a] - keys[b]) * sort.dir || job.res.adv[a] - job.res.adv[b]);
+        job.sortIdx = Uint32Array.from(arr);
+        job.sortKey = k;
+      }
+      order = job.sortIdx!;
+    } else if (sort?.dir === -1) {
+      order = new Uint32Array(n).map((_, i) => n - 1 - i);
+    }
+    const at = (i: number) => (order ? order[i] : i);
+    let foundIndex: number | undefined;
+    if (findPrefix) {
+      for (let i = 0; i < n; i++) {
+        const r = this.rowAt(job, at(i));
+        if (String(r.adv).startsWith(findPrefix) || r.pid.startsWith(findPrefix.toUpperCase()) || r.ec.startsWith(findPrefix.toUpperCase())) {
+          foundIndex = i;
+          break;
+        }
+      }
+    }
+    const rows: StaticRow[] = [];
+    for (let i = offset; i < Math.min(n, offset + limit); i++) rows.push(this.rowAt(job, at(i)));
+    return { jobId, total: n, scanned: n, rows, offset, foundIndex };
+  }
+  private staticExport(jobId: string, format: 'csv' | 'txt') {
+    const job = this.staticJobs.get(jobId)!;
+    const sep = format === 'csv' ? ',' : '\t';
+    const head = ['Adv', '异色', '性格', '个性', 'HP', '攻击', '防御', '特攻', '特防', '速度', '特性', '性别', 'EC', 'PID', '身高', '体重'];
+    const lines = [head.join(sep)];
+    for (let i = 0; i < job.res.n; i++) {
+      const r = this.rowAt(job, i);
+      lines.push([r.adv, r.shiny === 'none' ? '' : r.shiny === 'star' ? '星闪' : '方闪', r.nature, r.characteristic, ...r.ivs, r.ability, r.gender === 'male' ? '♂' : r.gender === 'female' ? '♀' : '-', r.ec, r.pid, r.height, r.weight].join(sep));
+    }
+    const text = lines.join('\r\n');
+    const name = `定点候选_${spName(job.ctx.species)}_${job.res.n}条.${format}`;
+    // 样例实现：浏览器下载；真实后端弹系统保存框
+    const blob = new Blob(['\ufeff' + text], { type: 'text/plain;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    (window as any).__lastExport = { name, rows: job.res.n, bytes: text.length, head: lines.slice(0, 3) };
+    return { path: name, rows: job.res.n };
+  }
+
+  // ───────────── 手动测种 ─────────────
+  private manualCapture(mode: 'seed' | 'tid') {
+    const total = mode === 'tid' ? 64 : 40;
+    let done = 0;
+    this.log('capture', `开始${mode === 'tid' ? ' TID/SID 测种' : '捕获 Seed'}（${total} 次眨眼）`);
+    const id = this.every(80, () => {
+      done++;
+      this.emit({ type: 'capture.progress', done, total, mode });
+      if (done >= total) {
+        clearInterval(id);
+        this.tickers.delete(id);
+        const seeds = ['52894F4C', '57C832DD', 'FB09215F', '46310E06'];
+        this.lastSeed = ['52894F4C57C832DD', 'FB09215F46310E06'];
+        this.emit({ type: 'capture.result', ok: true, seeds, seed0: this.lastSeed[0], seed1: this.lastSeed[1], adv: 0, message: '捕获成功' });
+        this.log('capture', `捕获成功：Seed0 ${this.lastSeed[0]} Seed1 ${this.lastSeed[1]}`);
+        this.pushOverlay();
+      }
+    });
+  }
+  private manualCorrect(seed0: string, seed1: string) {
+    let done = 0;
+    const id = this.every(70, () => {
+      done++;
+      this.emit({ type: 'capture.progress', done, total: 20, mode: 'correction' });
+      if (done >= 20) {
+        clearInterval(id);
+        this.tickers.delete(id);
+        const adv = 48213 + Math.round(Math.random() * 300);
+        this.liveAdv = adv;
+        this.emit({ type: 'capture.result', ok: true, seed0, seed1, adv, message: `校正成功：当前 Adv ${fmtInt(adv)}` });
+        this.log('capture', `校正成功：Adv ${adv}`);
+      }
+    });
+  }
+
+  // ───────────── 脚本 ─────────────
+  private setScript(s: Partial<ScriptRunState>) {
+    this.script = { ...this.script, ...s };
+    this.emit({ type: 'script.state', state: { ...this.script } });
+  }
+  private runScript(path: string, text: string) {
+    this.scriptLines = text.split('\n');
+    this.devices.easycon.busyBy = 'editor';
+    this.emit({ type: 'devices', devices: { ...this.devices } });
+    this.log('script', `开始运行 ${path}`);
+    let line = 0;
+    let waitLeft = 0;
+    let loopI = 1;
+    this.setScript({ status: 'running', file: path, line: 1, loop: undefined, error: undefined });
+    const id = window.setInterval(() => {
+      if (this.script.status === 'paused' || this.script.status === 'pausing') return;
+      if (this.script.status !== 'running') {
+        clearInterval(id);
+        return;
+      }
+      if (waitLeft > 0) {
+        waitLeft = Math.max(0, waitLeft - 100);
+        this.setScript({ waitLeftMs: waitLeft });
+        return;
+      }
+      const lines = this.scriptLines;
+      while (line < lines.length && (!lines[line].trim() || lines[line].trim().startsWith('#'))) line++;
+      if (line >= lines.length) {
+        clearInterval(id);
+        this.setScript({ status: 'idle', action: '完成', waitLeftMs: undefined });
+        this.devices.easycon.busyBy = null;
+        this.emit({ type: 'devices', devices: { ...this.devices } });
+        this.log('script', `${path} 运行完成`);
+        return;
+      }
+      const src = lines[line].trim();
+      const m = src.match(/^WAIT\s+(\d+)/i);
+      if (m) waitLeft = +m[1];
+      if (/^NEXT/i.test(src) && loopI < 3) {
+        loopI++;
+        const back = lines.slice(0, line).map((l) => l.trim().toUpperCase()).lastIndexOf(lines.slice(0, line).map((l) => l.trim().toUpperCase()).reverse().find((l) => l.startsWith('FOR')) ?? '');
+        this.setScript({ line: line + 1, action: src, loop: { i: loopI, n: 3 } });
+        line = back + 1;
+        return;
+      }
+      if (/^PRINT/i.test(src)) this.log('script', src.replace(/^PRINT\s*/i, '').replace('{_次数}', '30'));
+      this.setScript({ line: line + 1, action: src, waitLeftMs: waitLeft || undefined });
+      line++;
+    }, 100);
+  }
+  private recordTimer = 0;
+  private record(action: 'start' | 'pause' | 'resume' | 'stop') {
+    clearInterval(this.recordTimer);
+    if (action === 'start' || action === 'resume') {
+      this.setScript({ recording: 'on' });
+      const keys = ['A', 'B', 'LS UP,200', 'X', 'A', 'DOWN', 'A'];
+      let i = 0;
+      this.recordTimer = window.setInterval(() => {
+        this.emit({ type: 'script.recorded', lines: [`WAIT ${300 + Math.round(Math.random() * 700)}`, keys[i++ % keys.length]] });
+      }, 1600);
+    } else if (action === 'pause') this.setScript({ recording: 'paused' });
+    else this.setScript({ recording: 'off' });
+  }
+
+  // ───────────── 个体值 ─────────────
+  private ivCalc(p: { species: number; level: number; nature: string | null; stats: number[]; evs: number[] }) {
+    const base = BASE[p.species];
+    if (!base) return [];
+    const natures = p.nature ? [p.nature] : NATURES;
+    const out: Array<{ nature: string; ranges: Array<[number, number]> }> = [];
+    for (const nat of natures) {
+      const ni = NATURES.indexOf(nat);
+      const up = Math.floor(ni / 5) + 1;
+      const down = (ni % 5) + 1;
+      const ranges: Array<[number, number]> = [];
+      let ok = true;
+      for (let s = 0; s < 6; s++) {
+        let lo = 99;
+        let hi = -1;
+        for (let iv = 0; iv <= 31; iv++) {
+          let v: number;
+          const core = Math.floor(((2 * base[s] + iv + Math.floor(p.evs[s] / 4)) * p.level) / 100);
+          if (s === 0) v = core + p.level + 10;
+          else {
+            const m = up === down ? 1 : s === up ? 1.1 : s === down ? 0.9 : 1;
+            v = Math.floor((core + 5) * m);
+          }
+          if (v === p.stats[s]) {
+            lo = Math.min(lo, iv);
+            hi = Math.max(hi, iv);
+          }
+        }
+        if (hi < 0) ok = false;
+        ranges.push([lo, hi]);
+      }
+      if (ok) out.push({ nature: nat, ranges });
+    }
+    return out;
+  }
+}
+
+/** 样例种族值（HP 攻 防 特攻 特防 速） */
+const BASE: Record<number, number[]> = {
+  387: [55, 68, 64, 45, 55, 31], 390: [44, 58, 44, 58, 44, 61], 393: [53, 51, 53, 61, 56, 40],
+  493: [120, 120, 120, 120, 120, 120], 483: [100, 120, 120, 150, 100, 90], 484: [90, 120, 100, 150, 120, 100],
+  487: [150, 100, 120, 100, 120, 90], 491: [70, 90, 90, 135, 90, 125], 492: [100, 100, 100, 100, 100, 100],
+  485: [91, 90, 106, 130, 106, 77], 486: [110, 160, 110, 80, 110, 100], 480: [75, 75, 130, 75, 130, 95],
+  481: [80, 105, 105, 105, 105, 80], 482: [75, 125, 70, 125, 70, 115], 488: [120, 70, 120, 75, 130, 85],
+  133: [55, 55, 50, 45, 65, 55], 447: [40, 70, 40, 35, 40, 60], 151: [100, 100, 100, 100, 100, 100],
+  385: [100, 100, 100, 100, 100, 100], 150: [106, 110, 90, 154, 90, 130],
+};

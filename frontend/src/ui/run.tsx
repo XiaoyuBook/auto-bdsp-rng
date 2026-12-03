@@ -1,0 +1,359 @@
+import { useEffect, useState } from 'react';
+import type { Candidate, Phase, StopReport, TimelineItem } from '../contract/types';
+import { api, etaNow, navigate, openLog, type TaskView } from '../store';
+import { fmtClock, fmtDuration, fmtElapsed, fmtInt, tid6 } from '../lib/format';
+import { I, Spinner } from './icons';
+import { IvCell, Seed, Shiny, Sprite, useNow } from './common';
+import { NATURES, STATS_SHORT, spName } from '../data/game';
+
+// ───────── 阶段条 ─────────
+export const HUNT_PHASES: Array<{ k: Phase[]; l: string }> = [
+  { k: ['seedScript'], l: '测种' },
+  { k: ['capture', 'reseed'], l: '捕获' },
+  { k: ['search'], l: '搜索' },
+  { k: ['advance', 'transition'], l: '过帧' },
+  { k: ['correction'], l: '校正' },
+  { k: ['waitTrigger'], l: '等待触发' },
+  { k: ['shiny'], l: '撞闪' },
+  { k: ['ocr'], l: '判闪' },
+  { k: ['reverse', 'escape'], l: '反查' },
+];
+export const STARTER_PHASES: Array<{ k: Phase[]; l: string }> = [
+  { k: ['seedScript'], l: '测种' },
+  { k: ['capture'], l: '捕获' },
+  { k: ['search'], l: '搜索' },
+  { k: ['starterDialog', 'waitTrigger'], l: '对话推进' },
+  { k: ['shiny'], l: '选择精灵' },
+  { k: ['ocr'], l: '判闪' },
+  { k: ['reverse'], l: '反查' },
+];
+export const TID_PHASES: Array<{ k: Phase[]; l: string }> = [
+  { k: ['seedScript'], l: '测种' },
+  { k: ['capture'], l: '捕获' },
+  { k: ['search'], l: '搜索' },
+  { k: ['waitTrigger'], l: '等待触发' },
+  { k: ['naming'], l: '取名' },
+];
+
+export function PhaseStrip({ phases, phase, stopped, startSkip }: { phases: Array<{ k: Phase[]; l: string }>; phase: Phase; stopped?: Phase; startSkip?: number }) {
+  const cur = phases.findIndex((p) => p.k.includes(stopped ?? phase));
+  return (
+    <div className="phases" role="list" aria-label="流程阶段">
+      {phases.map((p, i) => {
+        const cls = i < cur ? 'done' : i === cur ? (stopped ? 'stop' : 'cur') : startSkip !== undefined && i < startSkip ? 'skip' : '';
+        return (
+          <div key={p.l} className={'ph ' + cls} role="listitem" aria-current={i === cur}>
+            <i />
+            <span>{p.l}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+// ───────── Adv 轴 ─────────
+/**
+ * 等待区间：起点 → 触发帧 →（_闪帧）→（delay）→ 目标 Adv。
+ * 末段（脚本等待 + delay）通常只有几十帧，按真实比例会看不见；这里给末段至少 18% 的宽度并注明“末段放大”。
+ */
+export function AdvAxis({ p, delay, waitFrames, triggerLabel = '触发帧', targetLabel = '目标 Adv' }: { p: NonNullable<TaskView['progress']>; delay: number; waitFrames: number; triggerLabel?: string; targetLabel?: string }) {
+  const start = p.waitStartAdv;
+  const tail = p.targetAdv - p.triggerAdv;
+  const span = Math.max(1, p.targetAdv - start);
+  const z = Math.max(0.18, tail / span);
+  const pos = (a: number) => {
+    if (a <= p.triggerAdv) return ((a - start) / Math.max(1, p.triggerAdv - start)) * (1 - z);
+    return 1 - z + ((a - p.triggerAdv) / Math.max(1, tail)) * z;
+  };
+  const cur = Math.min(1, Math.max(0, pos(p.currentAdv)));
+  const pct = (x: number) => `${(x * 100).toFixed(3)}%`;
+  const amplified = z > tail / span + 0.01;
+  return (
+    <div>
+      <div className="axis" data-testid="adv-axis">
+        <div className="axis-track">
+          <div className="axis-fill" style={{ width: pct(cur) }} />
+          {waitFrames > 0 && <div className="axis-seg wait" style={{ left: pct(pos(p.triggerAdv)), width: pct(pos(p.triggerAdv + waitFrames) - pos(p.triggerAdv)) }} title={`撞闪脚本内部等待 _闪帧 ${waitFrames}`} />}
+          <div className="axis-seg delay" style={{ left: pct(pos(p.triggerAdv + waitFrames)), width: pct(1 - pos(p.triggerAdv + waitFrames)) }} title={`本轮 delay ${delay}`} />
+          <div className="axis-mark bottom" style={{ left: 0, transform: 'none', alignItems: 'flex-start' }}><span className="num">{fmtInt(start)}</span><span className="dim">开始等待</span></div>
+          <div className="axis-mark cur" style={{ left: pct(cur), top: -26, ...(cur < 0.1 ? { transform: 'none', alignItems: 'flex-start' } : cur > 0.9 ? { transform: 'translateX(-100%)', alignItems: 'flex-end' } : {}) }}><span className="num">当前 {fmtInt(p.currentAdv)}</span></div>
+          <div className="axis-mark trig bottom" style={{ left: pct(pos(p.triggerAdv)) }}><span className="num">{fmtInt(p.triggerAdv)}</span><span>{triggerLabel}</span></div>
+          <div className="axis-mark tgt bottom" style={{ left: '100%', transform: 'translateX(-100%)', alignItems: 'flex-end' }}><span className="num">{fmtInt(p.targetAdv)}</span><span>{targetLabel}</span></div>
+        </div>
+      </div>
+      <div className="axis-legend">
+        <span><i style={{ background: 'var(--sig)' }} />已推进</span>
+        {waitFrames > 0 && <span><i style={{ background: 'rgba(244,196,82,0.6)' }} />_闪帧 {waitFrames}（脚本内部等待）</span>}
+        <span><i style={{ background: 'rgba(132,189,255,0.6)' }} />delay {delay}（按键到遭遇的延迟）</span>
+        {amplified && <span className="dim">· 末段已放大显示</span>}
+      </div>
+    </div>
+  );
+}
+
+// ───────── 倒计时 ─────────
+export function Countdown({ task, label }: { task: TaskView; label: string }) {
+  const now = useNow(100, !!task.progress && task.status === 'running');
+  const eta = etaNow(task.progress, now);
+  return (
+    <div className="big mono" data-testid="countdown">
+      <small>{label}</small>
+      {task.progress ? fmtDuration(eta) : '—'}
+    </div>
+  );
+}
+
+// ───────── 时间线 ─────────
+export function Timeline({ items, nowText, emptyText = '本轮尚无事件' }: { items: TimelineItem[]; nowText?: string; emptyText?: string }) {
+  const [el, setEl] = useState<HTMLUListElement | null>(null);
+  useEffect(() => {
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [el, items.length, nowText]);
+  return (
+    <ul className="tl" ref={setEl} data-testid="timeline">
+      {items.map((t) => (
+        <li key={t.id} className={t.kind}>
+          <time>{fmtClock(t.ts)}</time>
+          <span className="bul" />
+          <span>{t.text}</span>
+        </li>
+      ))}
+      {nowText && (
+        <li className="now-li">
+          <time>现在</time>
+          <span className="bul" />
+          <span>{nowText}</span>
+        </li>
+      )}
+      {!items.length && !nowText && <li><span /><span /><span className="dim">{emptyText}</span></li>}
+    </ul>
+  );
+}
+
+// ───────── 候选卡 ─────────
+export function CandidateCard({ c, title, note }: { c: Candidate; title: string; note?: string }) {
+  return (
+    <div className="card">
+      <div className="card-h">
+        <h3>{title}</h3>
+        {note && <span className="tag link">{note}</span>}
+        <span className="sp" />
+        <Shiny v={c.shiny} />
+      </div>
+      <div className="card-b col" style={{ gap: 10 }}>
+        <div className="cand">
+          <Sprite id={c.species} size="lg" />
+          <div className="col" style={{ gap: 2 }}>
+            <div style={{ fontSize: 16, fontWeight: 500 }}>{spName(c.species)}</div>
+            <div className="dim" style={{ fontSize: 12 }}>
+              Adv <b className="num" style={{ color: 'var(--tx-1)' }}>{fmtInt(c.adv)}</b> · {c.nature} · {c.characteristic}
+            </div>
+          </div>
+        </div>
+        <div className="ivs">
+          {c.ivs.map((v, i) => (
+            <div key={i}>
+              <span>{STATS_SHORT[i]}</span>
+              <b><IvCell v={v} /></b>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ───────── 本轮冻结 ─────────
+export function FrozenCard({ task, nextEstimate, nextReason, onOpenDelay }: { task: TaskView; nextEstimate?: number; nextReason?: string; onOpenDelay?: () => void }) {
+  const s = task.summary;
+  if (!s) return null;
+  return (
+    <div className="card" data-testid="frozen">
+      <div className="card-h">
+        <h3>本轮 delay</h3>
+        <span className="tag"><I.lock s={11} />轮次开始时冻结</span>
+      </div>
+      <div className="freeze">
+        <div>
+          <dt>本轮使用</dt>
+          <dd className="num">
+            {s.frozen.delay} <small>帧</small>
+          </dd>
+          <div className="dim" style={{ fontSize: 11.5 }}>本轮重搜、续搜、补救测种都沿用此值</div>
+        </div>
+        <div>
+          <dt>下轮预计</dt>
+          <dd className="num" style={{ color: nextEstimate !== undefined && nextEstimate !== s.frozen.delay ? 'var(--link)' : undefined }}>
+            {nextEstimate ?? '—'} <small>帧</small>
+          </dd>
+          <div className="dim" style={{ fontSize: 11.5 }}>{nextReason ?? '新反查样本只影响下轮'}</div>
+        </div>
+      </div>
+      {onOpenDelay && (
+        <div style={{ padding: '0 14px 10px' }}>
+          <button className="btn link sm" onClick={onOpenDelay}>调整 delay 策略（下轮生效）</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ───────── 最近轮次 ─────────
+export const OUTCOME: Record<string, { l: string; tone: string }> = {
+  running: { l: '进行中', tone: 'sig' },
+  notShiny: { l: '未出闪', tone: '' },
+  shiny: { l: '出闪', tone: 'gold' },
+  noCandidate: { l: '无候选', tone: 'warn' },
+  missed: { l: '未命中', tone: 'warn' },
+  unknown: { l: '判定未知', tone: 'bad' },
+  stopped: { l: '已停止', tone: '' },
+  reverseGuard: { l: '反查保护', tone: 'gold' },
+  named: { l: '已取名', tone: 'good' },
+  starterMissed: { l: '错过选择时机', tone: 'warn' },
+};
+
+export function RecentRounds({ task }: { task: TaskView }) {
+  const all = [...task.history, ...(task.summary ? [task.summary] : [])].slice(-8);
+  if (!all.length) return null;
+  return (
+    <div className="card">
+      <div className="card-h">
+        <h3>本次运行</h3>
+        <span className="dim" style={{ fontSize: 12 }}>已运行 {fmtElapsed(Date.now() - task.startedAt)}</span>
+        <span className="sp" />
+        <button className="btn link sm" onClick={() => navigate('records', { runId: task.runId })}>全部记录</button>
+      </div>
+      <div className="card-b hist">
+        {all.map((r) => {
+          const o = OUTCOME[r.outcome];
+          return (
+            <button key={r.round} className="hist-i" onClick={() => navigate('records', { runId: r.runId, round: r.round })} title={`第 ${r.round} 轮：${o.l}`}>
+              <span className="dim num">#{r.round}</span>
+              <span className={'tag ' + o.tone}>{o.l}</span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// ───────── 停机报告 ─────────
+const TONE: Record<string, string> = { reverseGuard: 'warn', shinyFound: 'warn', starterShiny: 'warn', starterUnknown: 'bad', deviceLost: 'bad', scriptError: 'bad', sameSeedNoCandidate: 'bad', missedTrigger: 'bad', completed: 'good', user: '' };
+
+export function StopReportCard({ report, onBackToConfig, onFix }: { report: StopReport; onBackToConfig: () => void; onFix?: (a: StopReport['suggestions'][number]['action']) => void }) {
+  const [cands, setCands] = useState<Candidate[]>([]);
+  useEffect(() => {
+    if (!report.candidateIds.length) return;
+    api()
+      .request('records.candidates', { runId: report.runId, round: report.round, offset: 0, limit: 10000 })
+      .then((r) => setCands(r.rows.filter((c) => report.candidateIds.includes(c.id))));
+  }, [report]);
+  const tone = TONE[report.code] ?? '';
+  const Ic = tone === 'good' ? I.check : tone === 'warn' ? I.star : tone === 'bad' ? I.warn : I.stop;
+  return (
+    <section className={'report ' + tone} data-testid="stop-report" aria-live="polite">
+      <div className="report-h">
+        <div className="report-ic"><Ic s={18} /></div>
+        <div className="grow">
+          <div className="dim" style={{ fontSize: 12, marginBottom: 2 }}>
+            运行 <span className="mono">{report.runId}</span> · 第 {report.round} 轮 · 停在「{phaseName(report.phase)}」
+            {report.framePreserved && <> · <span className="gold">已保留当前画面</span></>}
+          </div>
+          <h2>{report.title}</h2>
+          <p>{report.detail}</p>
+        </div>
+      </div>
+      {report.evidence.length > 0 && (
+        <dl className="evidence" style={{ margin: 0 }}>
+          {report.evidence.map((e) => (
+            <div key={e.label} className={'ev ' + (e.tone ?? '')}>
+              <dt>{e.label}</dt>
+              <dd>{e.value}</dd>
+              {e.compare && <Compare c={e.compare} />}
+            </div>
+          ))}
+        </dl>
+      )}
+      {cands.length > 0 && (
+        <div style={{ padding: '12px 16px 0' }}>
+          <div className="sec-t">触发保护的候选</div>
+          {cands.map((c) => (
+            <div key={c.id} className="row wrap" style={{ gap: 14, padding: '8px 10px', borderRadius: 8, background: 'var(--gold-bg)', border: '1px solid rgba(244,196,82,0.35)' }} data-testid="guard-candidate">
+              <Sprite id={c.species} />
+              <span>Adv <b className="num">{fmtInt(c.adv)}</b></span>
+              <Shiny v={c.shiny} />
+              <span>{c.nature}</span>
+              <span className="dim">{c.characteristic}</span>
+              <span className="mono" style={{ fontSize: 12 }}>{c.ivs.join(' / ')}</span>
+              <span className="dim mono" style={{ fontSize: 11.5 }}>PID {c.pid}</span>
+              <span className="sp" />
+              <button className="btn sm" onClick={() => navigate('records', { runId: report.runId, round: report.round, candidate: c.id })}>在本轮候选中查看</button>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="report-f">
+        <button className="btn" onClick={() => openLog({ runId: report.runId, round: report.round })} data-testid="open-round-log"><I.log s={14} />本轮日志</button>
+        <button className="btn" onClick={() => navigate('records', { runId: report.runId, round: report.round })}><I.history s={14} />轮次记录</button>
+        {report.suggestions
+          .filter((s) => s.action.kind !== 'openRecord')
+          .map((s) => (
+            <button key={s.label} className="btn" onClick={() => onFix?.(s.action)}>{s.label}</button>
+          ))}
+        <span className="sp" />
+        <button className="btn primary" onClick={onBackToConfig}>返回配置</button>
+      </div>
+    </section>
+  );
+}
+
+function Compare({ c }: { c: NonNullable<StopReport['evidence'][number]['compare']> }) {
+  const max = Math.max(c.threshold, c.measured) * 1.3;
+  const th = (c.threshold / max) * 100;
+  const me = (c.measured / max) * 100;
+  return (
+    <div>
+      <div className="cmp" style={{ ['--th' as any]: `${th}%`, ['--me' as any]: `${me}%` }}>
+        <div className="bar" />
+        <div className="th" />
+        <div className="me" />
+      </div>
+      <div className="cmp-l">
+        <span>测得 {c.measured}{c.unit}</span>
+        <span className="gold">阈值 {c.threshold}{c.unit} · {c.higherMeans}</span>
+      </div>
+    </div>
+  );
+}
+
+const PH: Record<string, string> = { seedScript: '测种脚本', capture: '捕获 Seed', search: '搜索', advance: '过帧', transition: '过场', correction: '校正', reseed: '补救重测', waitTrigger: '等待触发帧', shiny: '撞闪', ocr: 'OCR 判闪', reverse: '自动反查', escape: '逃跑续搜', starterDialog: '御三家对话', naming: '取名', idle: '空闲', stopping: '停止' };
+export const phaseName = (p: string) => PH[p] ?? p;
+
+// ───────── 运行头部 ─────────
+export function StoppingNote({ task }: { task: TaskView }) {
+  if (task.status !== 'stopping') return null;
+  const now = Date.now();
+  return (
+    <div className="callout warn" data-testid="stopping">
+      <Spinner />
+      <span>
+        正在停止：已请求结束当前脚本并释放按键，等待任务确认停止…
+        {task.stopRequestedAt && <span className="dim"> 已等待 {((now - task.stopRequestedAt) / 1000).toFixed(0)} 秒</span>}
+      </span>
+    </div>
+  );
+}
+
+export function SeedLine({ s0, s1 }: { s0?: string; s1?: string }) {
+  if (!s0) return <span className="dim">尚未捕获</span>;
+  return (
+    <span className="col" style={{ gap: 0, fontSize: 12 }}>
+      <Seed v={s0} label="Seed0" />
+      <Seed v={s1} label="Seed1" />
+    </span>
+  );
+}
+
+export { NATURES, tid6 };

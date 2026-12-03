@@ -1,0 +1,178 @@
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { seedGroups, copyText, fmtInt } from '../lib/format';
+import { toast } from '../store';
+import { I } from './icons';
+import { spName, spriteUrl, SHINY_LABEL } from '../data/game';
+
+export function Seed({ v, label }: { v?: string; label?: string }) {
+  const g = seedGroups(v);
+  return (
+    <span
+      className="seed"
+      title={v ? `点击复制 ${label ?? 'Seed'}` : undefined}
+      onClick={() => v && copyText(v).then(() => toast(`已复制 ${label ?? 'Seed'}：${v}`, 'good', 2000))}
+    >
+      {g.map((x, i) => (
+        <i key={i}>{x}</i>
+      ))}
+    </span>
+  );
+}
+
+export function Num({ v, className }: { v?: number | null; className?: string }) {
+  return <span className={'num ' + (className ?? '')}>{fmtInt(v)}</span>;
+}
+
+export function Sprite({ id, size }: { id: number; size?: 'sm' | 'lg' }) {
+  const [err, setErr] = useState(false);
+  if (err) return <span className={'sprite ' + (size ?? '')} style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: 'var(--tx-4)' }}><I.target s={16} /></span>;
+  return <img className={'sprite ' + (size ?? '')} src={spriteUrl(id)} alt={spName(id)} onError={() => setErr(true)} />;
+}
+
+export function Shiny({ v }: { v: string }) {
+  if (v === 'none') return <span className="dim">—</span>;
+  return (
+    <span className="gold nowrap" style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+      {v === 'star' ? <I.star s={12} /> : <I.diamond s={11} />}
+      {SHINY_LABEL[v].slice(2)}
+    </span>
+  );
+}
+
+export function IvCell({ v }: { v: number }) {
+  return <span className={v === 31 ? 'iv31' : v === 0 ? 'iv0' : ''}>{v}</span>;
+}
+
+export function Seg<T extends string | number>({ value, options, onChange, size }: { value: T; options: Array<{ v: T; l: ReactNode; title?: string }>; onChange: (v: T) => void; size?: 'sm' }) {
+  return (
+    <div className="seg" role="tablist" style={size === 'sm' ? { fontSize: 12 } : undefined}>
+      {options.map((o) => (
+        <button key={String(o.v)} role="tab" aria-selected={o.v === value} className={o.v === value ? 'on' : ''} title={o.title} onClick={() => onChange(o.v)}>
+          {o.l}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** 点击外部关闭的浮层容器 */
+export function Popover({ open, onClose, children, style, className, anchorRef }: { open: boolean; onClose: () => void; children: ReactNode; style?: React.CSSProperties; className?: string; anchorRef?: React.RefObject<HTMLElement> }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const h = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (ref.current?.contains(t)) return;
+      if (anchorRef?.current?.contains(t)) return;
+      onClose();
+    };
+    const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    const id = setTimeout(() => document.addEventListener('mousedown', h));
+    document.addEventListener('keydown', k);
+    return () => {
+      clearTimeout(id);
+      document.removeEventListener('mousedown', h);
+      document.removeEventListener('keydown', k);
+    };
+  }, [open, onClose, anchorRef]);
+  if (!open) return null;
+  return (
+    <div ref={ref} className={'pop ' + (className ?? '')} style={style}>
+      {children}
+    </div>
+  );
+}
+
+export function Modal({ title, onClose, children, footer, width = 560, height }: { title: ReactNode; onClose: () => void; children: ReactNode; footer?: ReactNode; width?: number | string; height?: number | string }) {
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    document.addEventListener('keydown', k);
+    return () => document.removeEventListener('keydown', k);
+  }, [onClose]);
+  return (
+    <div className="modal-mask" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="modal" style={{ width, height }} role="dialog" aria-modal="true">
+        <div className="modal-h">
+          <h2>{title}</h2>
+          <span className="sp" />
+          <button className="btn ghost icon sm" onClick={onClose} aria-label="关闭">
+            <I.x s={15} />
+          </button>
+        </div>
+        <div className="modal-b" style={{ flex: 1 }}>{children}</div>
+        {footer && <div className="modal-f">{footer}</div>}
+      </div>
+    </div>
+  );
+}
+
+/** 每秒触发一次重绘（用于倒计时插值） */
+export function useNow(ms = 250, active = true) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!active) return;
+    const id = setInterval(() => setNow(Date.now()), ms);
+    return () => clearInterval(id);
+  }, [ms, active]);
+  return now;
+}
+
+export function useElementSize<T extends HTMLElement>() {
+  const ref = useRef<T>(null);
+  const [size, setSize] = useState({ w: 0, h: 0 });
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const ro = new ResizeObserver(([e]) => setSize({ w: e.contentRect.width, h: e.contentRect.height }));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  return [ref, size] as const;
+}
+
+export function useMedia(q: string) {
+  const [m, setM] = useState(() => window.matchMedia(q).matches);
+  useEffect(() => {
+    const mq = window.matchMedia(q);
+    const h = () => setM(mq.matches);
+    mq.addEventListener('change', h);
+    return () => mq.removeEventListener('change', h);
+  }, [q]);
+  return m;
+}
+
+export function NumInput({ value, onChange, min, max, step = 1, className, suffix, width, ...rest }: { value: number; onChange: (v: number) => void; min?: number; max?: number; step?: number; className?: string; suffix?: string; width?: number | string } & Omit<React.InputHTMLAttributes<HTMLInputElement>, 'value' | 'onChange'>) {
+  const [txt, setTxt] = useState(String(value));
+  useEffect(() => setTxt(String(value)), [value]);
+  const commit = () => {
+    let n = Number(txt.replace(/[^\d.-]/g, ''));
+    if (!Number.isFinite(n)) n = value;
+    if (min !== undefined) n = Math.max(min, n);
+    if (max !== undefined) n = Math.min(max, n);
+    setTxt(String(n));
+    if (n !== value) onChange(n);
+  };
+  return (
+    <span className="row" style={{ gap: 0, position: 'relative', width }}>
+      <input
+        {...rest}
+        className={'inp num ' + (className ?? '')}
+        inputMode="decimal"
+        value={txt}
+        style={{ width: '100%', paddingRight: suffix ? 28 : undefined }}
+        onChange={(e) => setTxt(e.target.value.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0)))}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') commit();
+          if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+            e.preventDefault();
+            const n = Math.min(max ?? Infinity, Math.max(min ?? -Infinity, value + (e.key === 'ArrowUp' ? step : -step)));
+            onChange(Number(n.toFixed(4)));
+          }
+        }}
+        onWheel={(e) => (e.target as HTMLInputElement).blur()}
+      />
+      {suffix && <span className="dim" style={{ position: 'absolute', right: 9, fontSize: 12, pointerEvents: 'none' }}>{suffix}</span>}
+    </span>
+  );
+}
