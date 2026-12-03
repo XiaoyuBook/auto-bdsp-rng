@@ -154,6 +154,24 @@ test('native search batches inclusive bounds, preserves overlapping groups, and 
 });
 
 
+test('ordinary reverse window accepts zero and includes both endpoints at radius 10000', async () => {
+  const calls = [];
+  const client = { async call(_method, { initialAdvances, maxAdvances }) {
+    calls.push([initialAdvances, initialAdvances + maxAdvances]);
+    return [];
+  } };
+  const reverse = { target: { raw_target_advances: 42_000 } };
+  const signal = new AbortController().signal;
+  for (const [radius, expected] of [[0, [[42_000, 42_000]]], [10_000, [
+    [32_000, 36_095], [36_096, 40_191], [40_192, 44_287], [44_288, 48_383], [48_384, 52_000],
+  ]]]) {
+    const hunt = createHuntSearch({ client, profile, config: { target: { species: 387, groups: [{}] } },
+      nativeConfig: { parameters: { max_advances: 1_000_000_000, reverse_lookup_window: radius } } });
+    await hunt({ seed, reverse }, signal);
+    assert.deepEqual(calls.splice(0), expected);
+  }
+});
+
 test('hunt config restores and preserves independent thresholds and lead settings', async () => {
   let saved;
   const { service } = harness(() => assert.fail('configuration should not launch a worker'), {
