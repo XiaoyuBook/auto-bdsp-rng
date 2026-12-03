@@ -5,13 +5,14 @@
 import type {
   Backend, BackendEvent, Candidate, Commands, Devices, HuntConfig, LogEntry, LogSource, Level, OcrRegion,
   Phase, PreflightItem, Progress, RoundSummary, ScriptRunState, SeedConfig, StaticRow, StopReport, TidConfig,
-  TidRow, TimelineItem, StartPoint, TaskKind, NamingResult, Rect,
+  TidRow, TimelineItem, StartPoint, TaskKind, NamingResult, Rect, SeedPreview, TemplateDraft,
 } from '../contract/types';
-import { NATURES, isStarter, spName } from '../data/game';
+import { BASE_STATS, NATURES, natureMods, isStarter, spName } from '../data/game';
 import { SCRIPT_FILES, scriptText } from './scripts';
-import { CompactResults, Xorshift128, makeRow, matchFilter, munchlaxIntervalMs, tidRowFrom } from './rng';
-import { SampleMatcher } from './match';
+import { CompactResults, Xorshift128, makeRow, matchFilter, matchGroups, munchlaxIntervalMs, tidRowFrom } from './rng';
+import { SampleMatcher, type Template } from './match';
 import { fmtInt, tid6 } from '../lib/format';
+import { migrateTarget, targetDetail, targetSummary } from '../lib/target';
 
 type Listener = (e: BackendEvent) => void;
 export type SceneId = 'setup' | 'waiting' | 'guard' | 'starter' | 'tid' | 'tidDone' | 'fresh';
@@ -52,30 +53,36 @@ export class SampleBackend implements Backend {
   seedConfigs: SeedConfig[] = [
     {
       id: 'config_cave.json', kind: 'normal', roi: { x: 840, y: 392, w: 250, h: 128 }, threshold: 0.8, hasTemplate: true,
-      npc: 0, advanced: { timeDelay: 3, advanceDelay: 0, advanceDelay2: 0, timelineNpc: 0, pokemonNpc: 0 },
+      npc: 0, advanced: { timeDelay: 3, advanceDelay: 0, advanceDelay2: 0, timelineNpc: 0, pokemonNpc: 0 }, onePkNpc: false,
       usedBy: ['定点乱数', '手动测种'],
     },
     {
       id: 'config_bebe.json', kind: 'normal', roi: { x: 860, y: 400, w: 210, h: 110 }, threshold: 0.75, hasTemplate: true,
-      npc: 1, advanced: { timeDelay: 3, advanceDelay: 0, advanceDelay2: 0, timelineNpc: 0, pokemonNpc: 0 }, usedBy: [],
+      npc: 1, advanced: { timeDelay: 3, advanceDelay: 0, advanceDelay2: 0, timelineNpc: 0, pokemonNpc: 0 }, onePkNpc: false, usedBy: [],
     },
     {
       id: 'config_munchlax.json', kind: 'tid', roi: { x: 840, y: 392, w: 250, h: 128 }, threshold: 0.8, hasTemplate: true,
-      npc: 0, advanced: { timeDelay: 3, advanceDelay: 0, advanceDelay2: 0, timelineNpc: 0, pokemonNpc: 0 }, usedBy: ['TID 乱数'],
+      npc: 0, advanced: { timeDelay: 3, advanceDelay: 0, advanceDelay2: 0, timelineNpc: 0, pokemonNpc: 0 }, onePkNpc: false, usedBy: ['TID 乱数'],
     },
     {
       id: 'config_transition.json', kind: 'transition', roi: { x: 840, y: 392, w: 250, h: 128 }, threshold: 0.8, hasTemplate: true,
-      npc: 1, advanced: { timeDelay: 3, advanceDelay: 0, advanceDelay2: 0, timelineNpc: 0, pokemonNpc: 1 }, usedBy: ['定点乱数 · 过场'],
+      npc: 1, advanced: { timeDelay: 3, advanceDelay: 0, advanceDelay2: 0, timelineNpc: 0, pokemonNpc: 1 }, onePkNpc: false, usedBy: ['定点乱数 · 过场'],
     },
     {
       id: 'config_starter.json', kind: 'starter', roi: { x: 846, y: 398, w: 236, h: 118 }, threshold: 0.78, hasTemplate: true,
-      npc: 1, advanced: { timeDelay: 0, advanceDelay: 41, advanceDelay2: 48, timelineNpc: -1, pokemonNpc: 2 },
-      locked: ['template', 'npc', 'advanced'], usedBy: ['御三家全自动'],
+      npc: 1, advanced: { timeDelay: 0, advanceDelay: 41, advanceDelay2: 48, timelineNpc: -1, pokemonNpc: 2 }, onePkNpc: false,
+      locked: ['template', 'npc', 'advanced', 'onePkNpc'],
+      lockedReason: '御三家全自动按录像验证的固定对话时序推进，眼睛模板随软件内置，时序参数在采集时临时应用、不写回文件。',
+      usedBy: ['御三家全自动'],
     },
   ];
+  /** 每份配置已保存的模板；草稿模板单独存放，保存配置时才写入 */
+  private templates = new Map<string, Template>();
+  private drafts = new Map<string, Template>();
+  private draftSeq = 1;
 
   hunt: HuntConfig = {
-    targets: [{ species: 493, filter: { shiny: 'either' } }],
+    target: { species: 493, groups: [{ shiny: 'star', natures: ['胆小'] }, { shiny: 'square', natures: ['内敛'] }] },
     seedConfigId: 'config_cave.json',
     transitionConfigId: 'config_transition.json',
     range: 1_000_000,
@@ -115,8 +122,8 @@ export class SampleBackend implements Backend {
     { id: 'displayTid', label: 'Display TID', group: 'tid', rect: { x: 1290, y: 236, w: 300, h: 60 }, isDefault: false },
   ];
 
-  private matcher = new SampleMatcher(SAMPLE_FRAME.url, SAMPLE_FRAME.sourceWidth, SAMPLE_FRAME.sourceHeight, EYE_TEMPLATE);
-  private overlayRoi: { roi: Rect; threshold: number } | null = null;
+  private matcher = new SampleMatcher(SAMPLE_FRAME.url, SAMPLE_FRAME.sourceWidth, SAMPLE_FRAME.sourceHeight);
+  private preview: { configId: string; roi: Rect; threshold: number; templateDraftId?: string } | null = null;
   private advTicker = 0;
   private liveAdv = 0;
   private run: null | {
@@ -128,7 +135,28 @@ export class SampleBackend implements Backend {
   private staticJobs = new Map<string, { res: CompactResults; ctx: Parameters<typeof makeRow>[2]; sortKey?: string; sortIdx?: Uint32Array; done: boolean; cancelled?: boolean }>();
 
   constructor() {
-    this.matcher.ready.then(() => this.pushOverlay());
+    this.matcher.ready.then(() => {
+      // 样例：内置配置的模板都取自样例帧中的同一只眼睛（御三家略有不同）
+      for (const c of this.seedConfigs) {
+        if (!c.hasTemplate) continue;
+        const r = c.kind === 'starter' ? { ...EYE_TEMPLATE, x: EYE_TEMPLATE.x + 4, y: EYE_TEMPLATE.y + 2, w: 148, h: 60 } : EYE_TEMPLATE;
+        const t = this.matcher.makeTemplate(r);
+        if (t) this.attachTemplate(c, t);
+      }
+      this.pushOverlay();
+    });
+  }
+  private attachTemplate(c: SeedConfig, t: Template) {
+    this.templates.set(c.id, t);
+    c.hasTemplate = true;
+    c.templateUrl = t.url;
+    c.templateSize = { w: t.rect.w, h: t.rect.h };
+  }
+  /** 实时画面使用的配置：运行中的任务优先，其次是定点任务当前选择 */
+  private activeConfigId() {
+    if (this.run?.kind === 'tid') return this.tid.seedConfigId;
+    if (this.run?.kind === 'starter' || (this.hunt.starterAuto && isStarter(this.hunt.target.species))) return 'config_starter.json';
+    return this.hunt.seedConfigId;
   }
 
   // ───────────── 基础设施 ─────────────
@@ -211,8 +239,13 @@ export class SampleBackend implements Backend {
       this.emit({ type: 'overlay', overlay: {} });
       return;
     }
-    const cfg = this.overlayRoi ?? { roi: this.seedConfigs[0].roi, threshold: this.seedConfigs[0].threshold };
-    const m = this.matcher.match(cfg.roi);
+    const p = this.preview;
+    const cfgId = p?.configId ?? this.activeConfigId();
+    const saved = this.seedConfigs.find((c) => c.id === cfgId) ?? this.seedConfigs[0];
+    const roi = p?.roi ?? saved.roi;
+    const threshold = p?.threshold ?? saved.threshold;
+    const tpl = p?.templateDraftId ? this.drafts.get(p.templateDraftId) : this.templates.get(saved.id);
+    const m = this.matcher.match(roi, tpl);
     this.emit({
       type: 'overlay',
       overlay: {
@@ -220,8 +253,12 @@ export class SampleBackend implements Backend {
         seed0: this.lastSeed?.[0],
         seed1: this.lastSeed?.[1],
         matchScore: m.score,
-        threshold: cfg.threshold,
+        threshold,
         matchAt: m.at,
+        matchConfigId: saved.id,
+        matchRoi: roi,
+        matchPreview: !!p,
+        matchReason: m.reason,
       },
     });
   }
@@ -269,30 +306,60 @@ export class SampleBackend implements Backend {
         return r(undefined);
 
       case 'config.listSeed':
+        await this.matcher.ready;
         return r(structuredClone(this.seedConfigs));
       case 'config.saveSeed': {
         const c = p.config as SeedConfig;
-        const i = this.seedConfigs.findIndex((x) => x.id === c.id);
+        const mode = p.mode as 'create' | 'update';
+        const id = String(c.id).trim();
+        if (!/^[\w\-.\u4e00-\u9fa5]+\.json$/.test(id)) throw new Error('配置名只能包含字母、数字、中文、- _ .，并以 .json 结尾');
+        const i = this.seedConfigs.findIndex((x) => x.id === id);
+        if (mode === 'create' && i >= 0) throw new Error(`已存在同名配置 ${id}`);
+        if (mode === 'update' && i < 0) throw new Error(`找不到配置 ${id}`);
         const prev = this.seedConfigs[i];
-        const next = prev.locked ? { ...prev, roi: c.roi, threshold: c.threshold } : { ...c };
-        this.seedConfigs[i] = next;
-        this.overlayRoi = null;
+        let next: SeedConfig;
+        if (prev?.locked?.length) {
+          // 锁定字段以文件为准，只接受 ROI 与阈值
+          next = { ...prev, roi: c.roi, threshold: c.threshold };
+        } else {
+          next = { ...c, id, locked: undefined, lockedReason: undefined, usedBy: prev?.usedBy ?? [] };
+          if (mode === 'create' && p.copyTemplateFrom) {
+            const src = this.templates.get(p.copyTemplateFrom);
+            if (src) this.templates.set(id, src);
+          }
+          const d = p.templateDraftId ? this.drafts.get(p.templateDraftId) : undefined;
+          if (d) {
+            this.templates.set(id, d);
+            this.drafts.delete(p.templateDraftId);
+          }
+          const t = this.templates.get(id);
+          if (t) this.attachTemplate(next, t);
+          else Object.assign(next, { hasTemplate: false, templateUrl: undefined, templateSize: undefined });
+        }
+        if (i >= 0) this.seedConfigs[i] = next;
+        else this.seedConfigs.push(next);
+        this.preview = null;
         this.pushOverlay();
-        this.log('capture', `已保存 ${c.id}：ROI ${c.roi.x},${c.roi.y} ${c.roi.w}×${c.roi.h} · 阈值 ${c.threshold.toFixed(2)}`);
+        this.log('capture', `已${mode === 'create' ? '新建' : '保存'} ${id}：ROI ${next.roi.x},${next.roi.y} ${next.roi.w}×${next.roi.h} · 阈值 ${next.threshold.toFixed(2)}${p.templateDraftId ? ' · 已更新眼睛模板' : ''}`);
         this.refreshPreflight();
         return r(structuredClone(next));
       }
       case 'config.captureTemplate': {
         await this.matcher.ready;
-        this.matcher.setTemplate(p.roi);
-        this.pushOverlay();
-        return r({ templateUrl: this.matcher.templateUrl });
+        const t = this.matcher.makeTemplate(p.rect);
+        if (!t) throw new Error('当前没有可用画面');
+        const draftId = 'T' + this.draftSeq++;
+        this.drafts.set(draftId, t);
+        const draft: TemplateDraft = { draftId, frameId: p.frameId, rect: t.rect, url: t.url };
+        return r(draft);
       }
-      case 'config.previewRoi':
-        this.overlayRoi = { roi: p.roi, threshold: p.threshold };
+      case 'config.previewRoi': {
+        const q = p as SeedPreview;
+        this.preview = 'clear' in q ? null : { configId: q.configId, roi: q.roi, threshold: q.threshold, templateDraftId: q.templateDraftId };
         await this.matcher.ready;
         this.pushOverlay();
         return r(undefined);
+      }
 
       case 'scripts.list':
         return r(structuredClone(SCRIPT_FILES));
@@ -335,16 +402,17 @@ export class SampleBackend implements Backend {
       case 'hunt.getConfig':
         return r(structuredClone(this.hunt));
       case 'hunt.saveConfig':
-        this.hunt = structuredClone(p.config);
+        this.hunt = this.normHunt(p.config);
         this.log('hunt', '已保存定点任务配置');
+        this.pushOverlay();
         return r(undefined);
       case 'hunt.preflight': {
-        const items = this.huntPreflight(p.config);
+        const items = this.huntPreflight(this.normHunt(p.config));
         this.emit({ type: 'preflight', task: 'hunt', items });
         return r(items);
       }
       case 'hunt.start': {
-        this.hunt = structuredClone(p.config);
+        this.hunt = this.normHunt(p.config);
         const items = this.huntPreflight(this.hunt);
         if (items.some((i) => i.required && i.status === 'missing')) throw new Error('启动条件未满足');
         const runId = rid();
@@ -446,17 +514,26 @@ export class SampleBackend implements Backend {
   }
 
   // ───────────── 启动检查 ─────────────
+  private normHunt(c: HuntConfig): HuntConfig {
+    const x = structuredClone(c) as HuntConfig;
+    x.target = migrateTarget(x);
+    delete (x as any).targets;
+    return x;
+  }
   huntPreflight(c: HuntConfig): PreflightItem[] {
     const items: PreflightItem[] = [];
-    const starter = c.starterAuto && c.targets.length > 0 && c.targets.every((t) => isStarter(t.species));
+    const t = c.target;
+    const starter = c.starterAuto && !!t && isStarter(t.species);
     const looping = c.loop.kind !== 'once';
     const startWhy: Record<StartPoint, string> = {
       script: '从测种脚本开始',
       capture: '直接捕获 Seed',
       correction: '用已有 Seed 从校正开始',
     };
-    items.push({ id: 'target', group: 'target', label: '目标精灵', status: c.targets.length ? 'ok' : 'missing', required: true,
-      detail: c.targets.length ? c.targets.map((t) => spName(t.species)).join('、') : '至少选择 1 个目标', fix: { kind: 'addTarget' } });
+    const hasT = !!t?.species && t.groups.length > 0;
+    items.push({ id: 'target', group: 'target', label: '目标精灵', status: hasT ? 'ok' : 'missing', required: true,
+      detail: hasT ? targetSummary(t) : t?.species ? `${spName(t.species)} · 至少需要 1 组条件` : '选择 1 种宝可梦',
+      why: hasT ? `${targetDetail(t)}。同组条件全部满足，任一组满足即可` : undefined, fix: { kind: 'addTarget' } });
     const v = this.devices.video.status === 'connected';
     items.push({ id: 'video', group: 'device', label: '视频源', status: v ? 'ok' : 'missing', required: c.start !== 'correction' || true,
       detail: v ? `${this.devices.video.device}` : '未连接', why: '捕获 Seed、校正与 OCR 判闪需要画面', fix: { kind: 'connectVideo' } });
@@ -516,7 +593,8 @@ export class SampleBackend implements Backend {
   }
   private newRound(round: number, kind: TaskKind, species: number, delay: number, waitFrames: number, startedAt = Date.now()): RoundSummary {
     return {
-      runId: this.run!.runId, round, startedAt, kind, outcome: 'running', frozen: { delay, strategy: this.hunt.delay.strategy, species, scriptWaitFrames: waitFrames },
+      runId: this.run!.runId, round, startedAt, kind, outcome: 'running',
+      frozen: { delay, strategy: this.hunt.delay.strategy, species, scriptWaitFrames: waitFrames, target: kind === 'tid' ? undefined : structuredClone(this.hunt.target) },
       candidateCount: 0, warnings: [], researchCount: 0,
     };
   }
@@ -533,16 +611,29 @@ export class SampleBackend implements Backend {
     this.emit({ type: 'round.started', summary: { ...summary } });
   }
 
-  private genCandidates(seed: [string, string], species: number, n: number, base: number, mark?: { idx: number; shiny: 'star' | 'square' | 'none' }) {
+  /** 样例候选：每个候选按条件组轮流构造成满足其中一组，并如实计算满足了哪些组 */
+  private genCandidates(seed: [string, string], species: number, n: number, base: number, mark?: { idx: number }) {
     const rng = new Xorshift128(seed[0], seed[1]);
+    const groups = this.hunt.target.groups;
     const out: Candidate[] = [];
     let adv = base;
     for (let i = 0; i < n; i++) {
       adv += 40 + (rng.next() % 9000);
       const row = makeRow(rng.next(), adv, { species, lead: 'none' });
-      out.push({ ...row, id: `${this.run?.round ?? 0}:${adv}` });
+      const g = groups[i % Math.max(1, groups.length)];
+      if (g) {
+        if (g.shiny === 'star' || g.shiny === 'either') row.shiny = g.shiny === 'either' && i % 3 === 1 ? 'square' : 'star';
+        if (g.shiny === 'square') row.shiny = 'square';
+        if (g.natures?.length) row.nature = g.natures[i % g.natures.length];
+        if (g.characteristics?.length) row.characteristic = g.characteristics[0];
+        if (g.ivMin) row.ivs = row.ivs.map((v, k) => Math.max(v, g.ivMin![k]));
+        if (g.ivMax) row.ivs = row.ivs.map((v, k) => Math.min(v, g.ivMax![k]));
+        if (g.height) row.height = Math.min(g.height[1], Math.max(g.height[0], row.height));
+        if (g.weight) row.weight = Math.min(g.weight[1], Math.max(g.weight[0], row.weight));
+      }
+      out.push({ ...row, id: `${this.run?.round ?? 0}:${adv}`, matchedGroups: matchGroups(row, groups) });
     }
-    if (mark) out[mark.idx] = { ...out[mark.idx], shiny: mark.shiny, tags: ['locked'] };
+    if (mark) out[mark.idx] = { ...out[mark.idx], tags: ['locked'] };
     return out;
   }
 
@@ -578,12 +669,12 @@ export class SampleBackend implements Backend {
 
   private startHuntRun(runId: string) {
     const c = this.hunt;
-    const starter = c.starterAuto && c.targets.every((t) => isStarter(t.species));
+    const starter = c.starterAuto && isStarter(c.target.species);
     const kind: TaskKind = starter ? 'starter' : 'hunt';
-    const species = c.targets[0]?.species ?? 493;
+    const species = c.target.species;
     this.run = { runId, kind, round: 1, phase: 'idle', startPoint: c.start, summary: null as never };
     this.emit({ type: 'run.started', runId, kind, startPoint: c.start, loop: c.loop, startedAt: Date.now() });
-    this.log(kind === 'starter' ? 'hunt' : 'hunt', `任务开始：${spName(species)} · 起点「${c.start === 'script' ? '测种脚本' : c.start === 'capture' ? '捕获 Seed' : '校正'}」`);
+    this.log('hunt', `任务开始：${targetSummary(c.target)}（${targetDetail(c.target)}）· 起点「${c.start === 'script' ? '测种脚本' : c.start === 'capture' ? '捕获 Seed' : '校正'}」`);
     this.huntRound(1, species, kind);
   }
 
@@ -620,7 +711,7 @@ export class SampleBackend implements Backend {
       this.tl('result', `捕获 Seed 成功`, { Seed0: seed[0], Seed1: seed[1] });
     }]);
     steps.push(['advance', 2200, () => {
-      const cands = this.genCandidates(seed, species, 24, 1000, { idx: 6, shiny: 'none' });
+      const cands = this.genCandidates(seed, species, 24, 1000, { idx: 6 });
       this.candidates.set(`${this.run!.runId}:${round}`, cands);
       const locked = cands[6];
       this.updateRound({ candidateCount: cands.length, lockedAdv: locked.adv });
@@ -866,11 +957,11 @@ export class SampleBackend implements Backend {
     // 定点 / 御三家
     const starter = scene === 'starter';
     if (starter) {
-      this.hunt = { ...this.hunt, targets: [{ species: 387, filter: { shiny: 'either' } }], starterAuto: true, delay: { ...this.hunt.delay, base: 66, nextEstimate: 67 } };
+      this.hunt = { ...this.hunt, target: { species: 387, groups: [{ shiny: 'either' }] }, starterAuto: true, delay: { ...this.hunt.delay, base: 66, nextEstimate: 67 } };
     } else {
-      this.hunt = { ...this.hunt, scripts: { ...this.hunt.scripts, shiny: '阿尔宙斯.txt' } };
+      this.hunt = { ...this.hunt, target: { species: 493, groups: [{ shiny: 'star', natures: ['胆小'] }, { shiny: 'square', natures: ['内敛'] }] }, starterAuto: false, scripts: { ...this.hunt.scripts, shiny: '阿尔宙斯.txt' } };
     }
-    const species = this.hunt.targets[0].species;
+    const species = this.hunt.target.species;
     const kind: TaskKind = starter ? 'starter' : 'hunt';
     const runId = starter ? 'R5S8K' : 'R3M9A';
     const t0 = now - 31 * 60000;
@@ -886,7 +977,7 @@ export class SampleBackend implements Backend {
       this.beginRound({ ...this.newRound(rd, kind, species, delays[i], starter ? 0 : 36, st), seed0: seed[0], seed1: seed[1] });
       this.run.phase = 'search';
       const outcome = histOutcomes[i];
-      const cands = outcome === 'noCandidate' ? [] : this.genCandidates(seed, species, 18 + i * 3, 1200, { idx: 3, shiny: 'none' });
+      const cands = outcome === 'noCandidate' ? [] : this.genCandidates(seed, species, 18 + i * 3, 1200, { idx: 3 });
       this.candidates.set(`${runId}:${rd}`, cands);
       this.tl('phase', `第 ${rd} 轮开始，冻结 delay ${delays[i]}`, { delay: delays[i] }, st);
       if (outcome === 'starterMissed') this.tl('warn', '错过选择时机：到达「要选哪一只？」时已超过目标帧，不选择精灵，重新测种', {}, st + 6 * 60000);
@@ -903,7 +994,7 @@ export class SampleBackend implements Backend {
     const seed: [string, string] = ['E4C1A9077B2D53F0', '19A0BC77D3E2F481'];
     this.lastSeed = seed;
     this.beginRound({ ...this.newRound(rd, kind, species, delay, starter ? 0 : 36, st), seed0: seed[0], seed1: seed[1] });
-    const cands = this.genCandidates(seed, species, 27, 2000, { idx: 5, shiny: 'none' });
+    const cands = this.genCandidates(seed, species, 27, 2000, { idx: 5 });
     this.candidates.set(`${runId}:${rd}`, cands);
     const locked = cands[5];
     this.updateRound({ candidateCount: cands.length, lockedAdv: locked.adv, researchCount: starter ? 0 : 1 });
@@ -1144,14 +1235,12 @@ export class SampleBackend implements Backend {
 
   // ───────────── 个体值 ─────────────
   private ivCalc(p: { species: number; level: number; nature: string | null; stats: number[]; evs: number[] }) {
-    const base = BASE[p.species];
+    const base = BASE_STATS[p.species];
     if (!base) return [];
     const natures = p.nature ? [p.nature] : NATURES;
     const out: Array<{ nature: string; ranges: Array<[number, number]> }> = [];
     for (const nat of natures) {
-      const ni = NATURES.indexOf(nat);
-      const up = Math.floor(ni / 5) + 1;
-      const down = (ni % 5) + 1;
+      const mods = natureMods(nat);
       const ranges: Array<[number, number]> = [];
       let ok = true;
       for (let s = 0; s < 6; s++) {
@@ -1162,8 +1251,7 @@ export class SampleBackend implements Backend {
           const core = Math.floor(((2 * base[s] + iv + Math.floor(p.evs[s] / 4)) * p.level) / 100);
           if (s === 0) v = core + p.level + 10;
           else {
-            const m = up === down ? 1 : s === up ? 1.1 : s === down ? 0.9 : 1;
-            v = Math.floor((core + 5) * m);
+            v = Math.floor((core + 5) * mods[s]);
           }
           if (v === p.stats[s]) {
             lo = Math.min(lo, iv);
@@ -1178,14 +1266,3 @@ export class SampleBackend implements Backend {
     return out;
   }
 }
-
-/** 样例种族值（HP 攻 防 特攻 特防 速） */
-const BASE: Record<number, number[]> = {
-  387: [55, 68, 64, 45, 55, 31], 390: [44, 58, 44, 58, 44, 61], 393: [53, 51, 53, 61, 56, 40],
-  493: [120, 120, 120, 120, 120, 120], 483: [100, 120, 120, 150, 100, 90], 484: [90, 120, 100, 150, 120, 100],
-  487: [150, 100, 120, 100, 120, 90], 491: [70, 90, 90, 135, 90, 125], 492: [100, 100, 100, 100, 100, 100],
-  485: [91, 90, 106, 130, 106, 77], 486: [110, 160, 110, 80, 110, 100], 480: [75, 75, 130, 75, 130, 95],
-  481: [80, 105, 105, 105, 105, 80], 482: [75, 125, 70, 125, 70, 115], 488: [120, 70, 120, 75, 130, 85],
-  133: [55, 55, 50, 45, 65, 55], 447: [40, 70, 40, 35, 40, 60], 151: [100, 100, 100, 100, 100, 100],
-  385: [100, 100, 100, 100, 100, 100], 150: [106, 110, 90, 154, 90, 130],
-};

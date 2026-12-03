@@ -1,30 +1,39 @@
 /**
  * 样例匹配器：在浏览器里对样例帧做归一化互相关（与 cv2.TM_CCOEFF_NORMED 同义），
  * 让开发预览中的 ROI / 模板调整得到真实可验证的反馈。真实环境中由后端计算并通过 overlay 事件下发。
+ *
+ * 模板按「来源帧 + 源像素矩形」保存；每份配置、每个草稿各自一份，互不影响。
  */
 import type { Rect } from '../contract/types';
 
 const DS = 4; // 源像素 → 匹配网格的降采样倍率
 
+export interface Template {
+  rect: Rect;
+  url: string;
+  data: Float32Array;
+  w: number;
+  h: number;
+  norm: number;
+}
+
 export class SampleMatcher {
   private gray: Float32Array | null = null;
   private gw = 0;
   private gh = 0;
-  private tpl: { data: Float32Array; w: number; h: number; mean: number; norm: number } | null = null;
+  private img: HTMLImageElement | null = null;
   ready: Promise<void>;
-  templateUrl = '';
 
   constructor(
     url: string,
     private sw: number,
-    _sh: number,
-    tplRect: Rect,
+    sh: number,
   ) {
     this.ready = new Promise((resolve) => {
       const img = new Image();
       img.onload = () => {
         this.gw = Math.round(sw / DS);
-        this.gh = Math.round(_sh / DS);
+        this.gh = Math.round(sh / DS);
         const c = document.createElement('canvas');
         c.width = this.gw;
         c.height = this.gh;
@@ -34,16 +43,15 @@ export class SampleMatcher {
         this.gray = new Float32Array(this.gw * this.gh);
         for (let i = 0; i < this.gray.length; i++) this.gray[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
         this.img = img;
-        this.setTemplate(tplRect);
         resolve();
       };
       img.src = url;
     });
   }
-  private img: HTMLImageElement | null = null;
 
-  setTemplate(r: Rect) {
-    if (!this.gray) return;
+  /** 从原始帧裁出模板：缩略图按源像素 1:1 输出，只含游戏像素 */
+  makeTemplate(r: Rect): Template | null {
+    if (!this.gray || !this.img) return null;
     const x0 = Math.round(r.x / DS);
     const y0 = Math.round(r.y / DS);
     const w = Math.max(2, Math.round(r.w / DS));
@@ -62,30 +70,25 @@ export class SampleMatcher {
       data[i] -= mean;
       n += data[i] * data[i];
     }
-    this.tpl = { data, w, h, mean, norm: Math.sqrt(n) };
-    if (this.img) {
-      const c = document.createElement('canvas');
-      c.width = r.w;
-      c.height = r.h;
-      const sx = this.img.naturalWidth / this.sw;
-      c.getContext('2d')!.drawImage(this.img, r.x * sx, r.y * sx, r.w * sx, r.h * sx, 0, 0, r.w, r.h);
-      this.templateUrl = c.toDataURL('image/png');
-    }
+    const c = document.createElement('canvas');
+    c.width = r.w;
+    c.height = r.h;
+    const k = this.img.naturalWidth / this.sw;
+    const g = c.getContext('2d')!;
+    g.imageSmoothingEnabled = false;
+    g.drawImage(this.img, r.x * k, r.y * k, r.w * k, r.h * k, 0, 0, r.w, r.h);
+    return { rect: { ...r }, url: c.toDataURL('image/png'), data, w, h, norm: Math.sqrt(n) };
   }
 
-  get templateSize() {
-    return this.tpl ? { w: this.tpl.w * DS, h: this.tpl.h * DS } : { w: 0, h: 0 };
-  }
-
-  /** 返回 ROI 内最佳匹配分数与位置（源像素） */
-  match(roi: Rect): { score: number; at?: Rect; reason?: string } {
-    if (!this.gray || !this.tpl) return { score: 0, reason: '模板未就绪' };
-    const t = this.tpl;
+  /** 返回 ROI 内最佳匹配分数与位置（源像素）。无法计算时 score 缺省并给出原因 */
+  match(roi: Rect, t: Template | null | undefined): { score?: number; at?: Rect; reason?: string } {
+    if (!this.gray) return { reason: '等待视频首帧' };
+    if (!t) return { reason: '尚未截取眼睛模板' };
     const rx = Math.max(0, Math.floor(roi.x / DS));
     const ry = Math.max(0, Math.floor(roi.y / DS));
     const rw = Math.min(this.gw - rx, Math.floor(roi.w / DS));
     const rh = Math.min(this.gh - ry, Math.floor(roi.h / DS));
-    if (rw < t.w || rh < t.h) return { score: 0, reason: 'ROI 比眼睛模板小' };
+    if (rw < t.w || rh < t.h) return { reason: 'ROI 比眼睛模板小，无法匹配' };
     const step = (rw - t.w) * (rh - t.h) > 40000 ? 2 : 1;
     let best = -1;
     let bx = 0;

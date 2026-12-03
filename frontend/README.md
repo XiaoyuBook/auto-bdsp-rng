@@ -16,6 +16,7 @@ npm run dev          # http://127.0.0.1:5173/
 | `npm run build` | 类型检查 + 生产构建到 `dist/` |
 | `npm test` | 单元测试（坐标换算、框选几何） |
 | `npm run shots` | 验收走查：用本机 Edge 无头浏览器走通关键情形，断言并截图到 `screenshots/`（需先 `npm run dev`；可用 `EDGE=` 指定浏览器路径） |
+| `npm run verify:r2` | 第二轮整改验收：条件组、Seed 配置新增/编辑与眼睛画布、搜索选择器、表单对齐、监看栏，截图到 `screenshots/r2/` |
 
 ## 样例场景
 
@@ -46,6 +47,7 @@ src/
   pages/              定点乱数、TID、定点数据、轮次记录、工具页
   sample/             样例后端：场景回放、浏览器内模板匹配、离线候选生成
 scripts/shots.mjs     验收走查脚本
+scripts/verify-r2.mjs 第二轮整改验收脚本
 screenshots/          最近一次走查的实际渲染截图与 results.json
 ```
 

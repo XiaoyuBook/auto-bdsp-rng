@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { DelayStrategy, HuntConfig, HuntScriptSlot, PreflightItem, SeedConfig, StartPoint } from '../contract/types';
-import { api, clearFix, dismissTask, missingRequired, openFraming, requestFix, setState, shallow, stopTask, toast, useStore, getState } from '../store';
+import type { DelayStrategy, HuntConfig, HuntScriptSlot, PreflightItem, StartPoint, TargetFilter } from '../contract/types';
+import { api, beginSeedEdit, clearFix, dismissTask, missingRequired, requestFix, setState, shallow, stopTask, toast, useStore, getState } from '../store';
 import { I, Spinner } from '../ui/icons';
-import { Modal, NumInput, Popover, Seg, Sprite } from '../ui/common';
+import { Modal, NumInput, Seg, Sprite } from '../ui/common';
 import { ScriptPicker } from '../ui/ScriptPicker';
-import { SPECIES, isStarter, spName, NATURES } from '../data/game';
+import { CHARACTERISTICS, STATS, isStarter, spName, speciesById } from '../data/game';
+import { SearchMulti, SearchSelect, natureOptions, speciesOptions } from '../ui/SearchSelect';
+import { SeedConfigField, useSeedConfigs } from '../ui/SeedConfigEditor';
+import { IV_RANGE, RULE_TEXT, SIZE_RANGE, STAT_RANGE, emptyGroup, groupParts, targetSummary } from '../lib/target';
 import { fmtInt, normSeed } from '../lib/format';
 import {
   AdvAxis, CandidateCard, Countdown, FrozenCard, HUNT_PHASES, PhaseStrip, RecentRounds, STARTER_PHASES, SeedLine, StopReportCard, StoppingNote, Timeline, phaseName,
@@ -37,7 +40,7 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
   const devices = useStore((s) => s.devices, shallow);
   const [starting, setStarting] = useState(false);
   const [focusSlot, setFocusSlot] = useState<{ slot: string; seq: number } | null>(null);
-  const [seedCfgs, setSeedCfgs] = useState<SeedConfig[]>([]);
+  const seedCfgs = useSeedConfigs();
   const [delayOpen, setDelayOpen] = useState(false);
   const [corrOpen, setCorrOpen] = useState(false);
   const [adv, setAdv] = useState(false);
@@ -45,17 +48,14 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
   const seedRef = useRef<HTMLDivElement>(null);
   const framing = useStore((s) => s.framing);
 
-  const starter = cfg.starterAuto && cfg.targets.length > 0 && cfg.targets.every((t) => isStarter(t.species));
-  const canStarter = cfg.targets.length > 0 && cfg.targets.every((t) => isStarter(t.species)) && new Set(cfg.targets.map((t) => t.species)).size === 1;
+  const canStarter = isStarter(cfg.target.species);
+  const starter = cfg.starterAuto && canStarter;
 
   // 配置或设备变化 → 请求后端重算启动检查
   useEffect(() => {
     const id = setTimeout(() => api().request('hunt.preflight', { config: cfg }), 120);
     return () => clearTimeout(id);
-  }, [cfg, devices.video.status, devices.easycon.status, framing]);
-  useEffect(() => {
-    api().request('config.listSeed', {}).then(setSeedCfgs);
-  }, [framing]);
+  }, [cfg, devices.video.status, devices.easycon.status, framing, seedCfgs]);
 
   // 处理“去补齐”
   useEffect(() => {
@@ -64,6 +64,7 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
     if (a.kind === 'pickScript') setFocusSlot({ slot: a.slot, seq: fix.seq });
     if (a.kind === 'addTarget') targetsRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
     if (a.kind === 'enterSeed') seedRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    if (a.kind === 'addTarget') setTimeout(() => document.querySelector<HTMLButtonElement>('[data-testid=add-group]')?.focus(), 300);
     clearFix();
   }, [fix]);
 
@@ -97,7 +98,6 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
     return '';
   };
 
-  const seedCfg = seedCfgs.find((c) => c.id === (starter ? 'config_starter.json' : cfg.seedConfigId));
   const slotMissing = (id: string) => byId(id)?.required && byId(id)?.status === 'missing';
 
   return (
@@ -116,7 +116,7 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
             <div className="step-h">
               <span className={'step-n ' + stepState(['target'])}>{stepState(['target']) === 'ok' ? <I.check s={13} /> : 1}</span>
               <h3>目标精灵</h3>
-              <span className="summary">{cfg.targets.length ? `${cfg.targets.length} 个目标，任一命中即锁定最早可达的候选` : '至少选择一个'}</span>
+              <span className="summary" data-testid="target-summary">{targetSummary(cfg.target)}<span className="dim"> · {RULE_TEXT}</span></span>
             </div>
             <div className="step-b col">
               <TargetEditor cfg={cfg} set={set} />
@@ -155,28 +155,19 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
                   ))}
               </div>
               {cfg.start === 'correction' && (
-                <div className="row wrap" style={{ alignItems: 'flex-end' }}>
+                <div className="fields">
                   <div className="field grow"><label>Seed0</label><input className={'inp mono ' + (slotMissing('existingSeed') ? 'bad' : '')} placeholder="16 位十六进制" value={cfg.existingSeed?.seed0 ?? ''} onChange={(e) => set({ existingSeed: { seed0: e.target.value.toUpperCase(), seed1: cfg.existingSeed?.seed1 ?? '', adv: cfg.existingSeed?.adv ?? 0 } })} /></div>
                   <div className="field grow"><label>Seed1</label><input className="inp mono" placeholder="16 位十六进制" value={cfg.existingSeed?.seed1 ?? ''} onChange={(e) => set({ existingSeed: { seed0: cfg.existingSeed?.seed0 ?? '', seed1: e.target.value.toUpperCase(), adv: cfg.existingSeed?.adv ?? 0 } })} /></div>
                   <div className="field" style={{ width: 130 }}><label>大约已推进 Adv</label><NumInput value={cfg.existingSeed?.adv ?? 0} min={0} onChange={(v) => set({ existingSeed: { seed0: cfg.existingSeed?.seed0 ?? '', seed1: cfg.existingSeed?.seed1 ?? '', adv: v } })} /></div>
                 </div>
               )}
-              <div className="row wrap">
-                <div className="field grow" style={{ minWidth: 220 }}>
-                  <label>Seed 配置（眼睛识别）{starter && <span className="tag warn"><I.lock s={10} />御三家固定</span>}</label>
-                  <div className="row">
-                    {starter ? (
-                      <div className="inp grow row" style={{ background: 'var(--bg-1)' }}>config_starter.json</div>
-                    ) : (
-                      <select className="sel grow" value={cfg.seedConfigId} onChange={(e) => set({ seedConfigId: e.target.value })}>
-                        {seedCfgs.filter((c) => c.kind === 'normal').map((c) => <option key={c.id}>{c.id}</option>)}
-                      </select>
-                    )}
-                    <button className="btn" onClick={() => openFraming(starter ? 'config_starter.json' : cfg.seedConfigId)} data-testid="open-framing"><I.crop s={14} />{starter ? '调整 ROI 与阈值' : '框选与测试'}</button>
-                  </div>
-                  {seedCfg && <span className="hint">ROI {seedCfg.roi.w}×{seedCfg.roi.h} · 阈值 {seedCfg.threshold.toFixed(2)}{starter && ' · 时序固定：Time Delay 0、Advance Delay 41 / 48、NPC 1'}</span>}
-                </div>
-              </div>
+              <SeedConfigField
+                scope="hunt.seed"
+                value={cfg.seedConfigId}
+                fixedId={starter ? 'config_starter.json' : undefined}
+                kinds={['normal']}
+                onChange={(id) => set({ seedConfigId: id })}
+              />
             </div>
           </section>
 
@@ -226,7 +217,7 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
                     {cfg.escapeContinue && <ScriptPicker value={cfg.scripts.escape} onChange={(v) => setScript('escape', v)} category="escape" autoOpen={focusSlot?.slot === 'escape' ? focusSlot.seq : undefined} missing={slotMissing('escape')} />}
                     <span className="why">明确未出闪且还有后续候选时，逃跑并在本轮继续搜索</span>
                   </div>
-                  <div className="slot"><div className="lbl"><b>过场校正配置</b></div><select className="sel sm" value={cfg.transitionConfigId} onChange={(e) => set({ transitionConfigId: e.target.value })}>{seedCfgs.filter((c) => c.kind === 'transition').map((c) => <option key={c.id}>{c.id}</option>)}</select><span className="why">过场后最多校正 2 次，失败直接进入下一轮</span></div>
+                  <div className="slot"><div className="lbl"><b>过场校正配置</b></div><select className="sel sm" value={cfg.transitionConfigId} onChange={(e) => set({ transitionConfigId: e.target.value })}>{seedCfgs.filter((c) => c.kind === 'transition').map((c) => <option key={c.id}>{c.id}</option>)}</select><span className="why">过场后最多校正 2 次，失败直接进入下一轮</span><button className="btn ghost xs" style={{ alignSelf: 'flex-start' }} onClick={() => cfg.transitionConfigId && beginSeedEdit('edit', cfg.transitionConfigId, 'hunt.seed')}>编辑此配置</button></div>
                 </div>
               )}
             </div>
@@ -310,95 +301,203 @@ function HuntConfigView({ cfg, setCfg, dirty, onSaved }: { cfg: HuntConfig; setC
 }
 
 function TargetEditor({ cfg, set }: { cfg: HuntConfig; set: (p: Partial<HuntConfig>) => void }) {
-  const [open, setOpen] = useState(false);
-  const [q, setQ] = useState('');
-  const [editing, setEditing] = useState<number | null>(null);
-  const btn = useRef<HTMLButtonElement>(null);
-  const list = SPECIES.filter((s) => !q || s.name.includes(q) || String(s.id).includes(q) || s.group.includes(q));
-  const groups = [...new Set(list.map((s) => s.group))];
-  const add = (id: number) => {
-    if (cfg.targets.some((t) => t.species === id)) return;
-    set({ targets: [...cfg.targets, { species: id, filter: { shiny: 'either' } }] });
-    setOpen(false);
-    setQ('');
-  };
+  const [picking, setPicking] = useState(false);
+  const [editing, setEditing] = useState<{ index: number | null; value: TargetFilter } | null>(null);
+  const t = cfg.target;
+  const sp = speciesById.get(t.species);
+  const opts = useMemo(() => speciesOptions(), []);
+  const setGroups = (groups: TargetFilter[]) => set({ target: { ...t, groups } });
   return (
-    <div className="target-list" style={{ position: 'relative' }}>
-      {cfg.targets.map((t, i) => (
-        <div className="target" key={t.species}>
-          <Sprite id={t.species} />
-          <div className="col" style={{ gap: 0 }}>
-            <b style={{ fontWeight: 500 }}>{spName(t.species)}</b>
-            <span className="f">{filterText(t.filter)}</span>
-          </div>
-          <button className="btn ghost xs" onClick={() => setEditing(i)} title="筛选条件"><I.sliders s={13} /></button>
-          <button className="btn ghost xs" onClick={() => set({ targets: cfg.targets.filter((_, j) => j !== i) })} title="移除"><I.x s={13} /></button>
+    <div className="tgt" data-testid="target-editor">
+      <div className="tgt-sp">
+        <Sprite id={t.species} />
+        <div className="col" style={{ gap: 1, minWidth: 0 }}>
+          {picking ? (
+            <SearchSelect
+              value={t.species}
+              options={opts}
+              autoOpen
+              width={220}
+              ariaLabel="更换目标精灵"
+              placeholder="名称片段或图鉴号"
+              testId="species-search"
+              onChange={(v) => set({ target: { species: v, groups: t.groups }, starterAuto: isStarter(v) ? cfg.starterAuto : false })}
+              onClose={() => setPicking(false)}
+            />
+          ) : (
+            <b style={{ fontWeight: 500, fontSize: 15 }} data-testid="target-name">{targetSummary(t)}</b>
+          )}
+          <span className="dim" style={{ fontSize: 12 }}>#{String(t.species).padStart(3, '0')}{sp ? ` · Lv.${sp.level} · ${sp.flawless ? `保底 ${sp.flawless}V` : '无保底 V'}` : ''}</span>
         </div>
-      ))}
-      <button ref={btn} className="btn" style={{ height: 40 }} onClick={() => setOpen(!open)} data-testid="add-target"><I.plus s={14} />添加目标</button>
-      <Popover open={open} onClose={() => setOpen(false)} anchorRef={btn} className="picker" style={{ top: 46, left: 0 }}>
-        <div style={{ padding: 8, borderBottom: '1px solid var(--line)' }}>
-          <input autoFocus className="inp sm" style={{ width: '100%' }} placeholder="名称 / 图鉴号 / 分组" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && list[0] && add(list[0].id)} />
-        </div>
-        <div className="picker-list">
-          {groups.map((g) => (
-            <div key={g}>
-              <div className="picker-g">{g}</div>
-              {list.filter((s) => s.group === g).map((s) => (
-                <div key={s.id} className="picker-item" onClick={() => add(s.id)} style={cfg.targets.some((t) => t.species === s.id) ? { opacity: 0.4 } : undefined}>
-                  <Sprite id={s.id} size="sm" />{s.name}<small>Lv.{s.level} · {s.flawless ? `${s.flawless}V` : '无保底'}</small>
-                </div>
+        <span className="sp" />
+        <button className="btn" onClick={() => setPicking(true)} disabled={picking} data-testid="change-species"><I.refresh s={13} />更换精灵</button>
+        <button className="btn" onClick={() => setEditing({ index: null, value: emptyGroup() })} data-testid="add-group"><I.plus s={14} />添加条件组</button>
+      </div>
+      <div className="tgt-rule"><I.info s={12} />{RULE_TEXT}。一次任务只刷一种宝可梦；换精灵时保留已有条件组。</div>
+      <ol className="tgt-groups" data-testid="target-groups">
+        {t.groups.map((g, i) => (
+          <li key={i} className="tgt-g" data-testid="target-group">
+            {i > 0 && <span className="tgt-or">或</span>}
+            <span className="tgt-n">第 {i + 1} 组</span>
+            <span className="tgt-parts">
+              {groupParts(g).map((p) => (
+                <span key={p.k} className={'tgt-p ' + (p.k === 'shiny' && g.shiny !== 'any' ? 'gold' : '')}>
+                  {p.k !== 'shiny' && p.k !== 'natures' && <em>{p.label}</em>}
+                  {p.text}
+                </span>
               ))}
-            </div>
-          ))}
-        </div>
-      </Popover>
-      {editing !== null && cfg.targets[editing] && (
+            </span>
+            <span className="sp" />
+            <button className="btn ghost xs" onClick={() => setEditing({ index: i, value: g })} data-testid="edit-group"><I.sliders s={12} />编辑</button>
+            <button
+              className="btn ghost xs"
+              disabled={t.groups.length <= 1}
+              title={t.groups.length <= 1 ? '至少保留 1 组条件' : '删除这组条件'}
+              onClick={() => setGroups(t.groups.filter((_, j) => j !== i))}
+              data-testid="del-group"
+            >
+              <I.x s={12} />删除
+            </button>
+          </li>
+        ))}
+      </ol>
+      {editing && (
         <FilterModal
-          species={cfg.targets[editing].species}
-          value={cfg.targets[editing].filter}
+          species={t.species}
+          index={editing.index ?? t.groups.length}
+          isNew={editing.index === null}
+          value={editing.value}
           onClose={() => setEditing(null)}
-          onChange={(f) => set({ targets: cfg.targets.map((t, j) => (j === editing ? { ...t, filter: f } : t)) })}
+          onChange={(f) => setGroups(editing.index === null ? [...t.groups, f] : t.groups.map((g, j) => (j === editing.index ? f : g)))}
         />
       )}
     </div>
   );
 }
 
-export function filterText(f: HuntConfig['targets'][number]['filter']) {
-  const parts: string[] = [];
-  parts.push({ any: '不限异色', either: '星闪或方闪', star: '仅星闪', square: '仅方闪' }[f.shiny ?? 'any']);
-  if (f.natures?.length) parts.push(f.natures.length > 2 ? `${f.natures.length} 种性格` : f.natures.join('/'));
-  if (f.ivMin?.some((v) => v > 0)) parts.push('IV ' + f.ivMin.map((v) => (v === 31 ? 'V' : v ? `≥${v}` : '·')).join(''));
-  return parts.join(' · ');
+function RangePair({ lo, hi, min, max, onChange, nullable, label }: { lo: number | null; hi: number | null; min: number; max: number; nullable?: boolean; label: string; onChange: (lo: number | null, hi: number | null) => void }) {
+  const cell = (v: number | null, which: 'lo' | 'hi') => {
+    const ph = which === 'lo' ? String(min) : String(max);
+    return (
+      <input
+        className="inp sm num"
+        inputMode="numeric"
+        aria-label={`${label}${which === 'lo' ? '最小' : '最大'}`}
+        placeholder={nullable ? '不限' : ph}
+        value={v ?? ''}
+        onChange={(e) => {
+          const raw = e.target.value.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0)).replace(/[^\d]/g, '');
+          const n = raw === '' ? null : Math.max(min, Math.min(max, Number(raw)));
+          const val = n === null && !nullable ? (which === 'lo' ? min : max) : n;
+          which === 'lo' ? onChange(val, hi) : onChange(lo, val);
+        }}
+      />
+    );
+  };
+  return (
+    <span className="rp">
+      {cell(lo, 'lo')}
+      <span className="dim">–</span>
+      {cell(hi, 'hi')}
+    </span>
+  );
 }
 
-function FilterModal({ species, value, onChange, onClose }: { species: number; value: HuntConfig['targets'][number]['filter']; onChange: (f: HuntConfig['targets'][number]['filter']) => void; onClose: () => void }) {
-  const [f, setF] = useState(value);
-  const mins = f.ivMin ?? [0, 0, 0, 0, 0, 0];
+function FilterModal({ species, index, isNew, value, onChange, onClose }: { species: number; index: number; isNew: boolean; value: TargetFilter; onChange: (f: TargetFilter) => void; onClose: () => void }) {
+  const [f, setF] = useState<TargetFilter>(value);
+  const sp = speciesById.get(species);
+  const ivMin = f.ivMin ?? [0, 0, 0, 0, 0, 0];
+  const ivMax = f.ivMax ?? [31, 31, 31, 31, 31, 31];
+  const stMin = f.statMin ?? [null, null, null, null, null, null];
+  const stMax = f.statMax ?? [null, null, null, null, null, null];
+  const height = f.height ?? [SIZE_RANGE.min, SIZE_RANGE.max];
+  const weight = f.weight ?? [SIZE_RANGE.min, SIZE_RANGE.max];
+  const natOpts = useMemo(() => natureOptions().map((o) => ({ value: o.value, label: o.label })), []);
+  const chOpts = useMemo(() => CHARACTERISTICS.flatMap((row, i) => row.map((c) => ({ value: c, group: `最高项：${STATS[i]}` }))), []);
+  const setAt = <T,>(arr: T[], i: number, v: T) => arr.map((x, j) => (j === i ? v : x));
+  const preview = groupParts(f);
   return (
-    <Modal title={`筛选条件 · ${spName(species)}`} onClose={onClose} width={520} footer={<><button className="btn ghost" onClick={onClose}>取消</button><button className="btn primary" onClick={() => { onChange(f); onClose(); }}>确定</button></>}>
-      <div className="col" style={{ gap: 14 }}>
-        <div className="field"><label>异色</label><Seg value={f.shiny ?? 'any'} onChange={(v) => setF({ ...f, shiny: v })} options={[{ v: 'either', l: '星闪或方闪' }, { v: 'star', l: '仅星闪' }, { v: 'square', l: '仅方闪' }, { v: 'any', l: '不限' }]} /></div>
+    <Modal
+      title={`${isNew ? '添加' : '编辑'}第 ${index + 1} 组条件 · ${spName(species)}`}
+      onClose={onClose}
+      width={640}
+      footer={
+        <>
+          <span className="dim ellipsis" style={{ marginRight: 'auto', fontSize: 12, minWidth: 0 }} title={preview.map((p) => p.text).join(' · ')}>同组全部满足：{preview.map((p) => p.text).join(' · ')}</span>
+          <button className="btn ghost" onClick={onClose}>取消</button>
+          <button className="btn primary" onClick={() => { onChange(f); onClose(); }} data-testid="group-ok">{isNew ? '添加' : '确定'}</button>
+        </>
+      }
+    >
+      <div className="col fm" style={{ gap: 16 }} data-testid="filter-modal">
         <div className="field">
-          <label>个体值下限</label>
-          <div className="ivgrid" style={{ gridTemplateColumns: 'repeat(6, minmax(0,1fr))' }}>
-            {['HP', '攻击', '防御', '特攻', '特防', '速度'].map((n, i) => (
-              <label key={n} className="col" style={{ gap: 3, fontSize: 11.5, color: 'var(--tx-3)' }}>{n}<NumInput value={mins[i]} min={0} max={31} onChange={(v) => setF({ ...f, ivMin: mins.map((m, j) => (j === i ? v : m)) })} className="sm" /></label>
+          <label>异色</label>
+          <Seg value={f.shiny ?? 'any'} onChange={(v) => setF({ ...f, shiny: v })} options={[{ v: 'either', l: '星闪或方闪' }, { v: 'star', l: '星闪' }, { v: 'square', l: '方闪' }, { v: 'any', l: '不限' }]} />
+        </div>
+        <div className="field">
+          <label>性格 <span className="dim">选中任一即可；不选表示不限</span></label>
+          <SearchMulti value={f.natures ?? []} options={natOpts} onChange={(v) => setF({ ...f, natures: v })} placeholder="输入性格片段，例如「胆」" testId="nature-multi" />
+        </div>
+        <div className="field">
+          <label>个性 <span className="dim">由最高个体值决定；选中任一即可</span></label>
+          <SearchMulti value={f.characteristics ?? []} options={chOpts} onChange={(v) => setF({ ...f, characteristics: v })} placeholder="输入个性片段，例如「喜欢」" testId="char-multi" />
+        </div>
+        <div className="field">
+          <label>个体值 IV <span className="dim">每项 {IV_RANGE.min}–{IV_RANGE.max}</span><span className="sp" /><button className="btn ghost xs" onClick={() => setF({ ...f, ivMin: undefined, ivMax: undefined })}>重置</button></label>
+          <div className="statgrid">
+            {STATS.map((n, i) => (
+              <label key={n}>
+                <span>{n}</span>
+                <RangePair label={`${n} IV`} lo={ivMin[i]} hi={ivMax[i]} min={IV_RANGE.min} max={IV_RANGE.max} onChange={(lo, hi) => setF({ ...f, ivMin: setAt(ivMin, i, lo ?? 0), ivMax: setAt(ivMax, i, hi ?? 31) })} />
+              </label>
             ))}
           </div>
         </div>
         <div className="field">
-          <label>性格（不选表示不限）</label>
-          <div className="row wrap" style={{ gap: 4 }}>
-            {NATURES.map((n) => {
-              const on = f.natures?.includes(n);
-              return <button key={n} className={'btn xs ' + (on ? 'on' : '')} onClick={() => setF({ ...f, natures: on ? f.natures!.filter((x) => x !== n) : [...(f.natures ?? []), n] })}>{n}</button>;
-            })}
+          <label>能力值 <span className="dim">实际数值 {STAT_RANGE.min}–{STAT_RANGE.max}，按 Lv.{sp?.level ?? '?'}、努力值 0 和性格修正计算；留空表示不限</span><span className="sp" /><button className="btn ghost xs" onClick={() => setF({ ...f, statMin: undefined, statMax: undefined })}>重置</button></label>
+          <div className="statgrid">
+            {STATS.map((n, i) => (
+              <label key={n}>
+                <span>{n}</span>
+                <RangePair label={`${n} 能力值`} nullable lo={stMin[i]} hi={stMax[i]} min={STAT_RANGE.min} max={STAT_RANGE.max} onChange={(lo, hi) => setF({ ...f, statMin: setAt(stMin, i, lo), statMax: setAt(stMax, i, hi) })} />
+              </label>
+            ))}
+          </div>
+        </div>
+        <div className="fields">
+          <div className="field">
+            <label>身高 <span className="dim">{SIZE_RANGE.min}–{SIZE_RANGE.max}</span></label>
+            <RangePair label="身高" lo={height[0]} hi={height[1]} min={SIZE_RANGE.min} max={SIZE_RANGE.max} onChange={(lo, hi) => setF({ ...f, height: [lo ?? 0, hi ?? 255] })} />
+          </div>
+          <div className="field">
+            <label>体重 <span className="dim">{SIZE_RANGE.min}–{SIZE_RANGE.max}</span></label>
+            <RangePair label="体重" lo={weight[0]} hi={weight[1]} min={SIZE_RANGE.min} max={SIZE_RANGE.max} onChange={(lo, hi) => setF({ ...f, weight: [lo ?? 0, hi ?? 255] })} />
           </div>
         </div>
       </div>
     </Modal>
+  );
+}
+
+/** 运行中的目标条件卡：标出本轮锁定候选满足的组 */
+function TargetRunCard({ target, matched }: { target: HuntConfig['target']; matched?: number[] }) {
+  return (
+    <div className="card" data-testid="target-run">
+      <div className="card-h"><h3>目标 · {targetSummary(target)}</h3><span className="sp" /><span className="dim" style={{ fontSize: 11.5 }}>{RULE_TEXT}</span></div>
+      <div className="card-b col" style={{ gap: 6 }}>
+        {target.groups.map((g, i) => {
+          const hit = matched?.includes(i);
+          return (
+            <div key={i} className={'tgt-g sm ' + (hit ? 'hit' : '')}>
+              <span className="tgt-n">第 {i + 1} 组</span>
+              <span className="tgt-parts">{groupParts(g).map((p) => <span key={p.k} className={'tgt-p ' + (p.k === 'shiny' && g.shiny !== 'any' ? 'gold' : '')}>{p.k !== 'shiny' && p.k !== 'natures' && <em>{p.label}</em>}{p.text}</span>)}</span>
+              {hit && <span className="tag good" style={{ marginLeft: 'auto' }}><I.check s={10} />锁定候选满足</span>}
+            </div>
+          );
+        })}
+        <span className="dim" style={{ fontSize: 11.5 }}>本轮开始时冻结；修改条件从下一轮生效。</span>
+      </div>
+    </div>
   );
 }
 
@@ -409,12 +508,12 @@ function DelayModal({ cfg, onChange, onClose }: { cfg: HuntConfig; onChange: (d:
     { round: 31, vals: [81] }, { round: 30, vals: [80] }, { round: 28, vals: [79, 82] }, { round: 27, vals: [80] }, { round: 25, vals: [78] },
   ];
   return (
-    <Modal title={`delay 策略 · ${spName(cfg.targets[0]?.species ?? 493)}`} onClose={onClose} width={560} footer={<><span className="dim" style={{ marginRight: 'auto', fontSize: 12 }}>修改只影响下一轮</span><button className="btn ghost" onClick={onClose}>取消</button><button className="btn primary" onClick={() => { onChange(d); onClose(); }}>确定</button></>}>
+    <Modal title={`delay 策略 · ${spName(cfg.target.species)}`} onClose={onClose} width={560} footer={<><span className="dim" style={{ marginRight: 'auto', fontSize: 12 }}>修改只影响下一轮</span><button className="btn ghost" onClick={onClose}>取消</button><button className="btn primary" onClick={() => { onChange(d); onClose(); }}>确定</button></>}>
       <div className="col" style={{ gap: 14 }}>
         <div className="field"><label>策略</label>
           <div className="row wrap" style={{ gap: 4 }}>{(Object.keys(STRATEGY) as DelayStrategy[]).map((k) => <button key={k} className={'btn sm ' + (d.strategy === k ? 'on' : '')} onClick={() => setD({ ...d, strategy: k })}>{STRATEGY[k]}</button>)}</div>
         </div>
-        <div className="row wrap">
+        <div className="fields">
           <div className="field" style={{ width: 140 }}><label>基准 delay</label><NumInput value={d.base} min={0} max={500} onChange={(v) => setD({ ...d, base: v })} /><span className="hint">没有有效样本时使用</span></div>
           <div className="field" style={{ width: 140 }}><label>统计窗口</label><NumInput value={d.window} min={1} max={100} suffix="轮" onChange={(v) => setD({ ...d, window: v })} /></div>
           <div className="field"><label>下轮预计</label><div style={{ fontSize: 22, fontWeight: 500 }} className="num sig">{d.strategy === 'fixed' ? d.base : d.nextEstimate}</div></div>
@@ -459,7 +558,8 @@ function HuntRun({ cfg }: { cfg: HuntConfig }) {
   const starter = task.kind === 'starter';
   const phases = starter ? STARTER_PHASES : HUNT_PHASES;
   const s = task.summary;
-  const species = s?.frozen.species ?? cfg.targets[0]?.species ?? 493;
+  const target = s?.frozen.target ?? cfg.target;
+  const species = s?.frozen.species ?? target.species;
   const p = task.progress;
   const loopText = task.loop.kind === 'infinite' ? '无限循环' : task.loop.kind === 'count' ? `共 ${task.loop.count} 轮` : '单次';
   const stopped = task.status === 'stopped';
@@ -500,6 +600,7 @@ function HuntRun({ cfg }: { cfg: HuntConfig }) {
       <div className="page-h" style={{ marginBottom: 0 }}>
         <Sprite id={species} />
         <h1>{starter ? '御三家全自动' : '定点乱数'} · {spName(species)}</h1>
+        <span className="tag gold" title={target.groups.map((g, i) => `第 ${i + 1} 组：${groupParts(g).map((x) => x.text).join(' · ')}`).join('\n')} data-testid="run-target">{target.groups.length} 组条件</span>
         <span className="tag">{loopText}</span>
         <span className="tag">第 {task.round} 轮</span>
         <span className="sp" />
@@ -557,6 +658,7 @@ function HuntRun({ cfg }: { cfg: HuntConfig }) {
         </div>
         <div className="col" style={{ gap: 12 }}>
           {task.locked && <CandidateCard c={task.locked} title="本轮锁定的目标" note={task.researched ? '重新搜索后' : undefined} />}
+          <TargetRunCard target={target} matched={task.locked?.matchedGroups} />
           <FrozenCard task={task} nextEstimate={est?.nextEstimate} nextReason={est ? est.reason + '，下轮生效' : undefined} onOpenDelay={() => setDelayOpen(true)} />
           <div className="card">
             <div className="card-h"><h3>本轮 Seed</h3></div>

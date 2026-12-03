@@ -98,3 +98,41 @@ export function characteristicOf(ivs: number[], ec: number) {
 
 export const SHINY_LABEL: Record<string, string> = { none: '—', star: '★ 星闪', square: '◆ 方闪' };
 export const GENDER_LABEL: Record<string, string> = { male: '♂', female: '♀', genderless: '无' };
+
+/** 样例种族值（HP 攻 防 特攻 特防 速），用于开发预览中的能力值换算 */
+export const BASE_STATS: Record<number, number[]> = {
+  387: [55, 68, 64, 45, 55, 31], 390: [44, 58, 44, 58, 44, 61], 393: [53, 51, 53, 61, 56, 40],
+  493: [120, 120, 120, 120, 120, 120], 483: [100, 120, 120, 150, 100, 90], 484: [90, 120, 100, 150, 120, 100],
+  487: [150, 100, 120, 100, 120, 90], 491: [70, 90, 90, 135, 90, 125], 492: [100, 100, 100, 100, 100, 100],
+  485: [91, 90, 106, 130, 106, 77], 486: [110, 160, 110, 80, 110, 100], 480: [75, 75, 130, 75, 130, 95],
+  481: [80, 105, 105, 105, 105, 80], 482: [75, 125, 70, 125, 70, 115], 488: [120, 70, 120, 75, 130, 85],
+  133: [55, 55, 50, 45, 65, 55], 447: [40, 70, 40, 35, 40, 60], 151: [100, 100, 100, 100, 100, 100],
+  385: [100, 100, 100, 100, 100, 100], 150: [106, 110, 90, 154, 90, 130],
+};
+
+/** 性格表列顺序（攻 防 速 特攻 特防）对应 STATS 下标 */
+const NATURE_COL = [1, 2, 5, 3, 4];
+/** 性格对六项能力值的修正（1.1 / 0.9 / 1） */
+export function natureMods(nature: string) {
+  const ni = NATURES.indexOf(nature);
+  const m = [1, 1, 1, 1, 1, 1];
+  if (ni < 0) return m;
+  const up = NATURE_COL[Math.floor(ni / 5)];
+  const down = NATURE_COL[ni % 5];
+  if (up !== down) {
+    m[up] = 1.1;
+    m[down] = 0.9;
+  }
+  return m;
+}
+
+/** 实际能力值（努力值缺省 0）。没有种族值数据时返回 null */
+export function calcStats(species: number, level: number, ivs: number[], nature: string, evs = [0, 0, 0, 0, 0, 0]) {
+  const base = BASE_STATS[species];
+  if (!base) return null;
+  const mods = natureMods(nature);
+  return base.map((b, s) => {
+    const core = Math.floor(((2 * b + ivs[s] + Math.floor(evs[s] / 4)) * level) / 100);
+    return s === 0 ? core + level + 10 : Math.floor((core + 5) * mods[s]);
+  });
+}

@@ -3,7 +3,8 @@ import type { StaticQuery, StaticRow } from '../contract/types';
 import { api, useStore, toast } from '../store';
 import { I, Spinner } from '../ui/icons';
 import { IvCell, NumInput, Seg, Shiny, Sprite } from '../ui/common';
-import { NATURES, SPECIES, spName } from '../data/game';
+import { spName } from '../data/game';
+import { SearchSelect, natureOptions, speciesOptions } from '../ui/SearchSelect';
 import { copyText, fmtInt, normSeed } from '../lib/format';
 
 const SEED_RE = /^[0-9a-fA-F]{1,16}$/;
@@ -29,6 +30,9 @@ export function StaticPage() {
   const prog = useStore((s) => (job ? s.staticProgress[job] : undefined));
   const lastSeed = useStore((s) => s.captureResult);
   const per = 200;
+  const spOpts = useMemo(() => speciesOptions(), []);
+  const natAny = useMemo(() => natureOptions({ value: '', label: '不限' }), []);
+  const natSync = useMemo(() => natureOptions(), []);
 
   const s0ok = SEED_RE.test(q.seed0);
   const s1ok = SEED_RE.test(q.seed1);
@@ -110,7 +114,7 @@ export function StaticPage() {
         </div>
         {condOpen && (
           <div className="card-b col" style={{ gap: 12 }}>
-            <div className="row wrap" style={{ alignItems: 'flex-end' }}>
+            <div className="fields">
               <div className="field" style={{ flex: '1 1 190px' }}>
                 <label>Seed0 {q.seed0 && !s0ok && <span className="bad-t">需为十六进制</span>}</label>
                 <input className={'inp mono ' + (q.seed0 && !s0ok ? 'bad' : '')} placeholder="例如 52894F4C57C832DD" value={q.seed0} onChange={(e) => setQ({ ...q, seed0: e.target.value.trim().toUpperCase() })} onPaste={(e) => { const t = e.clipboardData.getData('text'); if (t.match(/[0-9a-f]{8,}/gi)?.length! >= 2 && applyPaste(t)) e.preventDefault(); }} data-testid="seed0" />
@@ -119,30 +123,31 @@ export function StaticPage() {
                 <label>Seed1 {q.seed1 && !s1ok && <span className="bad-t">需为十六进制</span>}</label>
                 <input className={'inp mono ' + (q.seed1 && !s1ok ? 'bad' : '')} placeholder="例如 FB09215F46310E06" value={q.seed1} onChange={(e) => setQ({ ...q, seed1: e.target.value.trim().toUpperCase() })} data-testid="seed1" />
               </div>
-              <div className="row" style={{ flex: '0 1 auto' }}>
+              <div className="field" style={{ flex: '0 1 auto' }}>
+                <label>快速填入</label>
+                <div className="row">
                 <input className="inp" style={{ width: 150 }} placeholder="或粘贴 Seed[0-3]" value={paste} onChange={(e) => setPaste(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && (applyPaste(paste) ? setPaste('') : toast('没有识别到 Seed', 'warn'))} />
                 {lastSeed?.seed0 && <button className="btn sm" onClick={() => setQ({ ...q, seed0: lastSeed.seed0!, seed1: lastSeed.seed1! })} title="使用最近一次捕获的 Seed">用最近捕获</button>}
+                </div>
               </div>
             </div>
-            <div className="row wrap" style={{ alignItems: 'flex-end' }}>
-              <div className="field" style={{ flex: '1 1 160px' }}>
-                <label>目标</label>
-                <select className="sel" value={q.species} onChange={(e) => setQ({ ...q, species: +e.target.value })}>
-                  {[...new Set(SPECIES.map((s) => s.group))].map((g) => <optgroup key={g} label={g}>{SPECIES.filter((s) => s.group === g).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</optgroup>)}
-                </select>
+            <div className="fields">
+              <div className="field" style={{ flex: '1 1 180px' }}>
+                <label>目标宝可梦</label>
+                <SearchSelect value={q.species} options={spOpts} onChange={(v) => setQ({ ...q, species: v })} placeholder="名称片段或图鉴号" testId="static-species" ariaLabel="目标宝可梦" />
               </div>
               <div className="field" style={{ width: 120 }}><label>初始帧</label><NumInput value={q.initialAdv} min={0} onChange={(v) => setQ({ ...q, initialAdv: v })} /></div>
               <div className="field" style={{ width: 130 }}><label>追加帧数</label><NumInput value={q.extraAdv} min={0} max={50_000_000} step={10000} onChange={(v) => setQ({ ...q, extraAdv: v })} /></div>
               <div className="field" style={{ width: 90 }}><label>Offset</label><NumInput value={q.offset} min={0} onChange={(v) => setQ({ ...q, offset: v })} /></div>
-              <div className="field" style={{ flex: '1 1 150px' }}>
-                <label>队首</label>
+              <div className="field" style={{ flex: '1 1 230px' }}>
+                <label>队首{q.lead === 'synchronize' && <span className="dim">· 同步性格</span>}</label>
                 <div className="row">
                   <select className="sel grow" value={q.lead} onChange={(e) => setQ({ ...q, lead: e.target.value as any, syncNature: e.target.value === 'synchronize' ? q.syncNature ?? '胆小' : undefined })}><option value="none">无</option><option value="synchronize">同步</option><option value="cuteCharm">迷人之躯</option></select>
-                  {q.lead === 'synchronize' && <select className="sel" value={q.syncNature} onChange={(e) => setQ({ ...q, syncNature: e.target.value })}>{NATURES.map((n) => <option key={n}>{n}</option>)}</select>}
+                  {q.lead === 'synchronize' && <SearchSelect value={q.syncNature ?? '胆小'} options={natSync} onChange={(v) => setQ({ ...q, syncNature: v })} width={130} placeholder="性格片段" testId="static-sync" ariaLabel="同步性格" />}
                 </div>
               </div>
             </div>
-            <div className="row wrap" style={{ alignItems: 'flex-end' }}>
+            <div className="fields">
               <div className="field"><label>异色</label><Seg value={q.filter.shiny ?? 'any'} onChange={(v) => setQ({ ...q, filter: { ...q.filter, shiny: v } })} options={[{ v: 'any', l: '不限' }, { v: 'either', l: '星或方' }, { v: 'star', l: '星闪' }, { v: 'square', l: '方闪' }]} /></div>
               <div className="field">
                 <label>IV 下限</label>
@@ -152,9 +157,9 @@ export function StaticPage() {
                   ))}
                 </div>
               </div>
-              <div className="field" style={{ width: 120 }}><label>性格</label><select className="sel" value={q.filter.natures?.[0] ?? ''} onChange={(e) => setQ({ ...q, filter: { ...q.filter, natures: e.target.value ? [e.target.value] : undefined } })}><option value="">不限</option>{NATURES.map((n) => <option key={n}>{n}</option>)}</select></div>
+              <div className="field" style={{ width: 160 }}><label>筛选性格</label><SearchSelect value={q.filter.natures?.[0] ?? ''} options={natAny} onChange={(v) => setQ({ ...q, filter: { ...q.filter, natures: v ? [v] : undefined } })} placeholder="性格片段" testId="static-nature" ariaLabel="筛选性格" /></div>
               <span className="sp" />
-              <button className="btn primary lg" disabled={!ready} onClick={run} data-testid="generate"><I.play s={14} />生成</button>
+              <button className="btn primary lg field-btn" disabled={!ready} onClick={run} data-testid="generate"><I.play s={14} />生成</button>
             </div>
           </div>
         )}
