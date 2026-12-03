@@ -2,6 +2,7 @@ const { lstat, readFile } = require('node:fs/promises');
 const path = require('node:path');
 const { targets, natures, characteristics } = require('../static-data/pokefinder-bdsp.json');
 const { scriptPath, scriptText } = require('../script-storage.cjs');
+const { delayWindow } = require('./delay-samples.cjs');
 
 const TARGETS = new Map(targets.map(target => [target.speciesId, target]));
 const STARTER_ID = 'config_starter.json';
@@ -10,6 +11,7 @@ const STARTER_PACE = { timeDelay: 0, advanceDelay: 41, advanceDelay2: 48, timeli
 const STARTER_DELAY_LIMIT = 200 - 2 * 11 - STARTER_PACE.advanceDelay - 11 - STARTER_PACE.advanceDelay2;
 const DEFAULT_DELAY = { strategy: 'fixed', base: 100, nextEstimate: 100, window: 5 };
 const DEFAULT_STARTER_DELAY = { ...DEFAULT_DELAY, base: 66, nextEstimate: 66 };
+const DEFAULT_REVERSE_WINDOW = 500;
 const DEFAULT_SHINY_THRESHOLD = 4;
 const DEFAULT_STARTER_SHINY_THRESHOLD = 5;
 const DEFAULT_CORRECTION = { maxAdv: 900_000, attempts: 2, onFail: 'nextRound', reseedAttempts: 1 };
@@ -62,12 +64,15 @@ function projectFilter(value) {
   const group = object(value, '目标条件组');
   const requestedNatures = group.natures ?? [];
   const requestedCharacteristics = group.characteristics ?? [];
+  const requestedCharacteristicIds = group.characteristicIds ?? [];
   if (!Array.isArray(requestedNatures) || requestedNatures.length > 25 || requestedNatures.some(name => !natures.includes(name))) {
     throw new Error('性格条件有无效项目。');
   }
   if (!Array.isArray(requestedCharacteristics) || requestedCharacteristics.length > 30 || requestedCharacteristics.some(name => !CHARACTERISTIC_NAMES.has(name))) {
     throw new Error('个性条件有无效项目。');
   }
+  if (!Array.isArray(requestedCharacteristicIds) || requestedCharacteristicIds.length > 30) throw new Error('个性编号条件无效。');
+  const characteristicIds = requestedCharacteristicIds.map(id => integer(id, 0, 29, '个性编号'));
   const ivMin = vector(group.ivMin, Array(6).fill(0), 0, 31, '个体值下限');
   const ivMax = vector(group.ivMax, Array(6).fill(31), 0, 31, '个体值上限');
   const statMin = vector(group.statMin, Array(6).fill(null), 1, 999, '能力值下限', true);
@@ -78,11 +83,12 @@ function projectFilter(value) {
   rangeOrder(statMin, statMax, '能力值');
   rangeOrder([heightMin, weightMin], [heightMax, weightMax], '身高/体重');
   return {
-    shiny: option(group.shiny ?? 'any', { any: 255, star: 1, square: 2, either: 3 }, '异色条件'),
+    shiny: option(group.shiny ?? 'any', { any: 255, none: 0, star: 1, square: 2, either: 3 }, '异色条件'),
     ability: group.ability === undefined || group.ability === 'any' ? 255 : integer(group.ability, 0, 2, '特性编号'),
-    gender: option(group.gender ?? 'any', { any: 255, male: 0, female: 1 }, '性别条件'),
+    gender: option(group.gender ?? 'any', { any: 255, male: 0, female: 1, genderless: 2 }, '性别条件'),
     natures: natures.map(name => requestedNatures.length === 0 || requestedNatures.includes(name)),
     characteristics: requestedCharacteristics.slice(),
+    ...(characteristicIds.length ? { characteristicIds } : {}),
     ivMin, ivMax, statMin, statMax, heightMin, heightMax, weightMin, weightMax,
   };
 }
@@ -211,35 +217,49 @@ function shinyThresholds(config) {
   };
 }
 
+function ordinaryDelay(config, species) {
+  return config.delaysBySpecies?.[species] ??
+    ((config.delaySpecies === species || (config.delaySpecies == null && config.target?.species === species && !isDefaultDelay(config.delay)))
+      ? config.delay : undefined);
+}
+
 function selectedDelay(config, species, samples) {
-  const manual = config.delay ?? DEFAULT_DELAY;
-  if (!config.starterAuto || !STARTER_SPECIES.has(species)) return manual;
-  const configured = config.starterDelaysBySpecies?.[species] ??
-    (config.target?.species === species ? config.starterDelay : undefined);
-  if (configured) return configured;
-  if ((config.delaySpecies ?? config.target?.species) === species && !isDefaultDelay(manual)) return manual;
-  return samples.length ? DEFAULT_DELAY : DEFAULT_STARTER_DELAY;
+  const manual = ordinaryDelay(config, species);
+  if (!config.starterAuto || !STARTER_SPECIES.has(species)) return manual ?? DEFAULT_DELAY;
+  return config.starterDelaysBySpecies?.[species] ??
+    (config.target?.species === species ? config.starterDelay : undefined) ?? manual ??
+    (samples.length ? DEFAULT_DELAY : DEFAULT_STARTER_DELAY);
 }
 
 function projectDelay(delay) {
   const strategy = option(delay.strategy, DELAYS, 'Delay 策略');
-  const baseline_delay = integer(delay.base, 0, 1_000_000_000, '基础 Delay');
-  const window_size = integer(delay.window, 1, 1_000_000, 'Delay 窗口');
-  return { strategy, baseline_delay, multi_candidate_policy: 'ignore', window_size,
-    ewma_alpha: 0.5, dense_interval_width: 2 };
+  const baseline_delay = integer(delay.base, 0, 2_147_483_647, '基础 Delay');
+  const window_size = integer(delay.window, 1, 1000, 'Delay 窗口');
+  const multi_candidate_policy = option(delay.multiCandidatePolicy ?? 'ignore', { ignore: 'ignore', weighted: 'weighted' }, '多候选策略');
+  const ewma_alpha = delay.ewmaAlpha ?? 0.5;
+  if (!Number.isFinite(ewma_alpha) || ewma_alpha < 0.01 || ewma_alpha > 1) throw new Error('指数平滑系数须在 0.01–1 之间。');
+  const dense_interval_width = integer(delay.denseIntervalWidth ?? 2, 0, 100, '密集区间宽度');
+  return { strategy, baseline_delay, multi_candidate_policy, window_size, ewma_alpha, dense_interval_width };
 }
 
 function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scripts, ocr, starterRoot, getProfile,
   scriptRoot, ensureOcr, isCaptureBusy, loadDelay = () => [], estimateDelay } = {}) {
   async function resolveDelay(delay, samples, starter, signal) {
     const config = projectDelay(delay);
-    const nextEstimate = config.strategy === 'fixed' || !samples.length ? config.baseline_delay
-      : (await estimateDelay?.({ config, samples }, signal)) ?? config.baseline_delay;
-    const resolved = { strategy: delay.strategy, base: config.baseline_delay, window: config.window_size, nextEstimate };
+    const effectiveSamples = delayWindow(config, samples);
+    const nextEstimate = config.strategy === 'fixed' || !effectiveSamples.length ? config.baseline_delay
+      : (await estimateDelay?.({ config, samples: effectiveSamples }, signal)) ?? config.baseline_delay;
+    const resolved = { strategy: delay.strategy, base: config.baseline_delay, window: config.window_size, nextEstimate,
+      ...(delay.multiCandidatePolicy !== undefined && { multiCandidatePolicy: config.multi_candidate_policy }),
+      ...(delay.ewmaAlpha !== undefined && { ewmaAlpha: config.ewma_alpha }),
+      ...(delay.denseIntervalWidth !== undefined && { denseIntervalWidth: config.dense_interval_width }) };
+    // b6473dc defines a per-species recommendation table. It contains no entries.
+    // Keep the optional field available when that data is supplied.
+    if (Number.isInteger(delay.recommendedBase)) resolved.recommendedBase = delay.recommendedBase;
     if (starter && nextEstimate >= STARTER_DELAY_LIMIT) {
       throw Object.assign(new Error(`御三家固定 200 帧窗口要求实际 Delay 小于 ${STARTER_DELAY_LIMIT}。`), { delay: resolved });
     }
-    return { config, delay: resolved };
+    return { config, delay: resolved, samples: effectiveSamples };
   }
   async function inspect(input, { validateScripts = false, signal } = {}) {
     const config = structuredClone(input ?? {});
@@ -271,7 +291,8 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
       const loopMode = option(config.loop?.kind, LOOPS, '循环模式');
       const loopCount = loopMode === 'count' ? integer(config.loop.count, 1, 1_000_000, '循环次数') : 1;
       const maxAdvances = integer(config.range, 0, 1_000_000_000, '搜索帧数');
-      const maxWait = integer(config.maxWait, 0, 1_000_000, '最大等待帧数');
+      const maxWait = integer(config.maxWait, 0, 1_000_000_000, '最大等待帧数');
+      const reverseWindow = starter ? DEFAULT_REVERSE_WINDOW : integer(config.reverseWindow ?? DEFAULT_REVERSE_WINDOW, 0, 10_000, '反查窗口');
       if (!Number.isFinite(shinyThreshold) || shinyThreshold < 0 || shinyThreshold > 300 || (starter && shinyThreshold === 0)) {
         throw new Error(starter ? '御三家判闪阈值须大于 0 且不超过 300 秒。' : '判闪阈值须在 0–300 秒之间。');
       }
@@ -286,12 +307,13 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
       if (syncMode && !natures.includes(syncNature)) throw new Error('请选择同步精灵的性格。');
       const transitionReserve = hasTransition ? integer(config.transitionReserve, 0, 1_000_000_000, '过场预留帧数') : 0;
       return { value: { loopMode, loopCount, maxAdvances, maxWait, shinyThreshold, correctionMax, failurePolicy,
-        reseedAttempts, attempts, transitionReserve, syncMode, syncNature }, detail: '运行参数已就绪' };
+        reseedAttempts, attempts, transitionReserve, syncMode, syncNature, reverseWindow }, detail: '运行参数已就绪' };
     });
-    const delayConfig = await getOption('delay', 'Delay 策略', async () => {
+    const resolvedDelay = await getOption('delay', 'Delay 策略', async () => {
       const species = targetState?.target.speciesId ?? config.target?.species;
       const samples = targetState ? await loadDelay(species) : [];
-      const { config: value, delay } = await resolveDelay(selectedDelay(config, species, samples), samples, starter, signal);
+      const value = await resolveDelay(selectedDelay(config, species, samples), samples, starter, signal);
+      const { delay } = value;
       return { value, detail: `基础 Delay ${delay.base} · 下轮预计 ${delay.nextEstimate}`, data: { delay } };
     });
 
@@ -421,13 +443,14 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
     }
     const { target, filters, profile } = targetState;
     const { record, ...workerScripts } = nativeScripts;
+    const { config: delayConfig, delay, samples: delaySamples } = resolvedDelay;
     const parameters = {
       target: target.speciesKey, target_species: target.speciesId, filters, lead: 255,
-      start, loop_mode: run.loopMode, loop_count: run.loopCount, max_advances: run.maxAdvances,
-      fixed_delay: delayConfig.baseline_delay, max_wait_frames: run.maxWait,
+      start, loop_mode: run.loopMode, loop_count: run.loopCount, max_advances: run.maxAdvances, paged_search: true,
+      fixed_delay: delay.nextEstimate, max_wait_frames: run.maxWait,
       reseed_threshold_frames: run.correctionMax, reidentify_max_attempts: run.attempts,
       reidentify_failure_policy: run.failurePolicy, reidentify_seed_max_attempts: run.reseedAttempts,
-      reseeding_threshold: run.transitionReserve, reverse_lookup_window: 500,
+      reseeding_threshold: run.transitionReserve, reverse_lookup_window: run.reverseWindow,
       auto_reverse: Boolean(nativeScripts.reverse), escape_continue: escape,
       sync_mode: run.syncMode, sync_nature: run.syncNature, starter_automation: starter,
       shiny_threshold_seconds: run.shinyThreshold, record_shiny: starter || Boolean(record),
@@ -437,9 +460,9 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
     const nativeConfig = { kind: 'static', species: target.speciesId, parameters, scripts: workerScripts,
       blink, ...(exitBlink ? { exitBlink } : {}), video: { sharedMemory: video.sharedMemory },
       ...(scriptRoot ? { scriptRoot: path.resolve(scriptRoot) } : {}) };
-    const frozen = { delay: delayConfig.baseline_delay, strategy: items.find(item => item.id === 'delay').delay.strategy, species: target.speciesId,
+    const frozen = { delay: delay.nextEstimate, strategy: delay.strategy, species: target.speciesId,
       target: config.target, scriptWaitFrames, shinyThresholdSec: run.shinyThreshold };
-    return { items, missing, nativeConfig, frozen, scripts: nativeScripts, target, profile, delayConfig, ocrRegions, video };
+    return { items, missing, nativeConfig, frozen, scripts: nativeScripts, target, profile, delayConfig, delaySamples, ocrRegions, video };
   }
 
   return {
@@ -457,9 +480,10 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
 }
 
 function isDefaultDelay(delay = DEFAULT_DELAY) {
-  return delay.strategy === DEFAULT_DELAY.strategy && delay.base === DEFAULT_DELAY.base && delay.window === DEFAULT_DELAY.window;
+  return delay.strategy === DEFAULT_DELAY.strategy && delay.base === DEFAULT_DELAY.base && delay.window === DEFAULT_DELAY.window &&
+    (delay.multiCandidatePolicy ?? 'ignore') === 'ignore' && (delay.ewmaAlpha ?? 0.5) === 0.5 && (delay.denseIntervalWidth ?? 2) === 2;
 }
 
-module.exports = { createHuntConfig, projectBlink, projectDelay, selectedDelay, shinyThresholds, isDefaultDelay,
+module.exports = { createHuntConfig, projectBlink, projectDelay, selectedDelay, ordinaryDelay, shinyThresholds, isDefaultDelay, DEFAULT_REVERSE_WINDOW,
   STARTER_SPECIES, STARTER_DELAY_LIMIT, DEFAULT_DELAY,
   DEFAULT_STARTER_DELAY, DEFAULT_CORRECTION, DEFAULT_SHINY_THRESHOLD, DEFAULT_STARTER_SHINY_THRESHOLD };

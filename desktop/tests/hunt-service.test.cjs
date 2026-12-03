@@ -1,10 +1,14 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const path = require('node:path');
+const { mkdir, mkdtemp, rm, writeFile } = require('node:fs/promises');
 const { createHuntConfig, projectDelay } = require('../src/hunt-config.cjs');
 const { createHuntService } = require('../src/hunt-service.cjs');
 const { createHuntSearch } = require('../src/hunt-search.cjs');
 const { createRecordsLogs } = require('../src/records-logs-service.cjs');
 const { createSession } = require('../session.cjs');
+const { jsonState } = require('../src/task-state.cjs');
+const { createDelaySamples } = require('../src/delay-samples.cjs');
 
 const seed = { pair: ['1234567887654321', '8765432112345678'] };
 const profile = { version: 'BD', tid: 12345, sid: 54321 };
@@ -272,6 +276,69 @@ test('keeps ordinary and synchronized candidates at the same Adv and links synce
   detach();
   const { rows: entries } = await h.records.request('records.candidates', { runId, round: 1, limit: 2 });
   assert.deepEqual(entries.map(candidate => [candidate.id, candidate.nature, candidate.tags]), [
-    ['1:420', '勤奋', []], ['1:420:sync', '固执', ['synced', 'locked', 'matched']],
+    ['1:420', '勤奋', []], ['1:420:sync', '固执', ['synced', 'locked', 'matched', 'unique']],
   ]);
+});
+
+async function storageDirectory(t) {
+  const root = path.join(__dirname, '../.test-output');
+  await mkdir(root, { recursive: true });
+  const directory = await mkdtemp(path.join(root, 'hunt-delay-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+test('ordinary profiles survive target switching and restart, and explicit base 100 survives starter activation', async t => {
+  const directory = await storageDirectory(t);
+  const restart = () => {
+    const state = jsonState(directory, 'hunt.json');
+    return harness(() => assert.fail('saving should not launch a worker'), {
+      loadConfig: state.read, saveConfig: state.write, ...createDelaySamples(directory),
+    }).service;
+  };
+  const service = restart();
+  const original = await service.request('hunt.getConfig');
+  const choose = (species, starterAuto = false) => ({ ...original, target: { species, groups: [{}] }, starterAuto });
+  const save = (species, base) => service.request('hunt.saveConfig', {
+    config: choose(species), delayUpdates: [{ species, starter: false, delay: fixed(base) }],
+  });
+  await save(493, 43);
+  await save(491, 57);
+  const arceus = await service.request('hunt.saveConfig', { config: choose(493) });
+  assert.equal(arceus.delay.base, 43);
+  assert.deepEqual(arceus.delaysBySpecies, { 491: fixed(57), 493: fixed(43) });
+  assert.equal((await restart().request('hunt.getConfig')).delay.base, 43);
+  const stale = await save(393, 72);
+  await save(393, 100);
+  const piplup = await service.request('hunt.saveConfig', { config: { ...stale, starterAuto: true } });
+  assert.equal(piplup.starterDelaysBySpecies[393].base, 100);
+  const restored = await restart().request('hunt.getConfig');
+  assert.equal(restored.starterDelaysBySpecies[393].base, 100);
+  await assert.rejects(service.request('hunt.saveConfig', { delayUpdate: { species: 393, starter: true, delay: fixed(78) } }), /小于 78/);
+  assert.equal((await service.request('hunt.delaySamples', { species: 393, starter: true })).delay.base, 100);
+});
+
+test('per-species sample archive migrates old records and retains all 201 rounds through exclusion, restart and clear', async t => {
+  const directory = await storageDirectory(t);
+  await writeFile(path.join(directory, 'delay-samples.json'), JSON.stringify({ 493: [
+    { candidates: [43], round_number: 1, observed_at: '2026-12-01T00:00:00Z', excluded: false },
+  ] }), 'utf8');
+  const storage = createDelaySamples(directory);
+  await Promise.all(Array.from({ length: 200 }, (_, index) => storage.saveDelay(493, [index + 44, index + 44])));
+  await storage.saveDelay(491, [57]);
+  const restart = () => harness(() => assert.fail('sample queries should not launch a worker'), createDelaySamples(directory)).service;
+  const service = restart();
+  const query = { species: 493, delay: { ...fixed(100), strategy: 'last' } };
+  const newest = await service.request('hunt.delaySamples', { ...query, offset: 0, limit: 1 });
+  assert.deepEqual([newest.total, newest.rows[0].round, newest.rows[0].status], [201, 201, 'used']);
+  const oldest = await service.request('hunt.delaySamples', { ...query, offset: 200, limit: 1 });
+  assert.deepEqual(oldest.rows, [{ round: 1, candidates: [43], observedAt: '2026-12-01T00:00:00Z', excluded: false, status: 'outside_window' }]);
+  await service.request('hunt.setDelaySampleExcluded', { species: 493, round: 201, excluded: true });
+  const excluded = await restart().request('hunt.delaySamples', { ...query, limit: 2 });
+  assert.deepEqual(excluded.rows.map(row => row.status), ['excluded', 'used']);
+  await service.request('hunt.setDelaySampleExcluded', { species: 493, round: 201, excluded: false });
+  assert.equal((await restart().request('hunt.delaySamples', { ...query, limit: 1 })).rows[0].status, 'used');
+  await service.request('hunt.clearDelaySamples', { species: 493 });
+  assert.equal((await restart().request('hunt.delaySamples', query)).total, 0);
+  assert.equal((await service.request('hunt.delaySamples', { species: 491 })).total, 1);
 });

@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 
-async function testAutomation({ main, ready, rpc, js, subscribe, waitFor }) {
+async function testAutomation({ main, ready, rpc, js, subscribe, waitFor, BrowserWindow }) {
   const call = (command, payload = {}) => rpc(main, command, payload);
   const evaluate = code => js(main, code);
   const select = selector => `document.querySelector(${JSON.stringify(selector)})`;
@@ -22,6 +22,7 @@ async function testAutomation({ main, ready, rpc, js, subscribe, waitFor }) {
     const { report } = await event('run.stopped', stopsRun(runId), '任务停止确认');
     assert.equal(report.code, code, report.detail);
     assert.equal(report.round, 1);
+    assert.equal(report.inputsStopped, true);
     const eventOrder = await evaluate(`window.testEvents.filter(e => (e.type === 'run.stopping' && ${belongs(runId)}) || (e.type === 'run.stopped' && ${stopsRun(runId)})).map(e => e.type)`);
     assert.deepEqual(eventOrder, ['run.stopping', 'run.stopped']);
     return report;
@@ -85,8 +86,21 @@ async function testAutomation({ main, ready, rpc, js, subscribe, waitFor }) {
   assert.equal(activeRound.frozen.delay, 100);
   assert.match(await evaluate(`document.querySelector('[data-testid="frozen"]').textContent`), /本轮使用100\s*帧/);
   console.log('PASS 运行页热改保存 72 且第一轮仍冻结 100');
-  await assert.rejects(call('tid.start', { config: tid }), /已有任务|正在运行|运行中/);
-  await assert.rejects(call('capture.start', { configId: hunt.seedConfigId, mode: 'seed' }), /已有任务|正在运行|运行中/);
+  try {
+    await assert.rejects(call('tid.start', { config: tid }), /已有任务|正在运行|运行中/);
+    await assert.rejects(call('capture.start', { configId: hunt.seedConfigId, mode: 'seed' }), /已有任务|正在运行|运行中/);
+  } catch (error) {
+    console.error(await evaluate(`JSON.stringify(window.testEvents.filter(e => ['phase', 'run.stopping', 'run.stopped'].includes(e.type)))`));
+    console.error(await call('records.stopReport', { runId, round: 1 }));
+    throw error;
+  }
+
+  await evaluate(`window.desktop.openPreview()`);
+  const preview = await waitFor(() => BrowserWindow.getAllWindows().find(window => window !== main), '独立预览窗口');
+  await waitFor(() => js(preview, `Boolean(window.desktop && location.hash === '#/preview')`), '预览桥接');
+  await subscribe(preview);
+  await waitFor(() => js(preview, `${events('round.started', `e.summary.runId === ${JSON.stringify(runId)} && e.summary.round === 1`)}.length > 0`), '预览接回定点第 1 轮');
+  preview.close();
 
   const loaded = new Promise(resolve => main.webContents.once('did-finish-load', resolve));
   main.reload();
@@ -98,7 +112,15 @@ async function testAutomation({ main, ready, rpc, js, subscribe, waitFor }) {
   await waitCapture(runId, 'seed', 40);
   await click('[data-testid="beacon"]', '重载后回到任务');
   await show('[data-testid="hunt-run"]', '定点运行页');
-  await click('[data-testid="stop"]', '定点停止按钮');
+  try {
+    await click('[data-testid="stop"]', '定点停止按钮');
+  } catch (error) {
+    console.error(await evaluate(`JSON.stringify({
+      body: document.querySelector('[data-testid="hunt-run"]')?.innerText,
+      events: window.testEvents.filter(e => ['phase', 'run.stopping', 'run.stopped'].includes(e.type)),
+    })`));
+    throw error;
+  }
   await awaitStop(runId, 'user');
   await show('[data-testid="stop-report"]', '定点停止报告');
   assert.equal((await call('records.stopReport', { runId, round: 1 })).code, 'user');
@@ -122,8 +144,17 @@ async function testAutomation({ main, ready, rpc, js, subscribe, waitFor }) {
   await event('device.status', `e.devices.video.status === 'disconnected'`, '视频断开');
   assert.equal((await call('records.stopReport', { runId: interruptedId, round: 1 })).code, 'deviceLost');
   assert.ok(requiredMissing(await call('tid.preflight', { config: tid })).some(item => item.id === 'video'));
+  await call('devices.connectVideo', { device: camera, api: 'mf' });
+  const reconnected = await event('frame', `e.frame.sourceId !== ${JSON.stringify(identity.sourceId)}`, '重连视频的新画面');
+  assert.notEqual(reconnected.frame.sourceId, identity.sourceId);
+  assert.deepEqual(requiredMissing(await call('tid.preflight', { config: tid })), []);
+  const { runId: retryId } = await call('tid.start', { config: tid });
+  await waitCapture(retryId, 'tid', 64, 2);
+  await call('task.stop', { runId: retryId });
+  await awaitStop(retryId, 'user');
+  assert.equal(await evaluate(`${events('naming.result', `e.result.runId === ${JSON.stringify(interruptedId)} || e.result.runId === ${JSON.stringify(retryId)}`)}.length`), 0);
   await call('devices.disconnectEasyCon');
-  console.log('PASS 自动 TID 运行中视频断开，记录设备断开并阻止再次启动');
+  console.log('PASS 自动 TID 断开时停止，重连后可开启新任务，旧轮未补发取名');
 }
 
 module.exports = { testAutomation };

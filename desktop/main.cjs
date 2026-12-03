@@ -1,5 +1,6 @@
-const { app, BrowserWindow, dialog, ipcMain, Notification, shell, safeStorage, nativeImage } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Notification, screen, shell, safeStorage, nativeImage } = require('electron');
 const path = require('node:path');
+const { mkdir, writeFile } = require('node:fs/promises');
 const { uptime } = require('node:os');
 const { setTimeout: wait } = require('node:timers/promises');
 const { encodeBgrPng } = require('./frames.cjs');
@@ -7,7 +8,7 @@ const { pathToFileURL } = require('node:url');
 const { RuntimeClient, runtimeExecutable } = require('./runtime-client.cjs');
 const { createSession } = require('./session.cjs');
 const { createStaticJobs } = require('./static-jobs.cjs');
-const { calculateIvs } = require('./iv-calculator.cjs');
+const { calculateIvs, listIvSpecies } = require('./iv-calculator.cjs');
 const { createDevices } = require('./devices.cjs');
 const { createScripts } = require('./scripts-service.cjs');
 const { createSeedConfig } = require('./seed-config.cjs');
@@ -20,7 +21,10 @@ const { startWorker } = require('./src/automation-worker.cjs');
 const { createAutomationController } = require('./src/automation-controller.cjs');
 const { createRecordsLogs } = require('./src/records-logs-service.cjs');
 const { createGamepadNotify } = require('./src/gamepad-notify-service.cjs');
-const { jsonState, createDelaySamples } = require('./src/task-state.cjs');
+const { jsonState } = require('./src/task-state.cjs');
+const { createDelaySamples } = require('./src/delay-samples.cjs');
+const { createPreferences } = require('./src/prefs-service.cjs');
+const { createUpdater } = require('./src/updater-service.cjs');
 
 const index = path.join(__dirname, '..', 'frontend', 'dist', 'index.html');
 const dev = !app.isPackaged && process.argv.includes('--dev');
@@ -30,9 +34,15 @@ const executable = runtimeExecutable({ packaged: app.isPackaged, resourcesPath: 
 const testMode = !app.isPackaged && process.argv.includes('--test-devices');
 const createClient = (role = 'rng', options = {}) => new RuntimeClient({ ...options, executable, role, testMode });
 const ivClient = createClient();
+const automationState = userData => path.join(userData, 'automation');
+let staticPresets;
+const getStaticPresets = () => staticPresets ??= jsonState(automationState(app.getPath('userData')), 'static-presets.json');
 const jobs = createStaticJobs({
   createClient,
   emit: session.publish,
+  writeClipboard: text => clipboard.writeText(text),
+  loadPresets: () => getStaticPresets().read(),
+  persistPresets: value => getStaticPresets().write(value),
   showSaveDialog: (parent, options) => dialog.showSaveDialog(parent, options),
 });
 const windows = new Map();
@@ -45,6 +55,8 @@ let hunt;
 let tid;
 let records;
 let gamepad;
+let prefs;
+let updater;
 let activeRun;
 let manualStart;
 let automationProbe;
@@ -103,6 +115,10 @@ function createWindow(isPreview = false) {
     if (primary === window) primary = undefined;
     if (preview === window) preview = undefined;
   });
+  prefs?.attachWindow(window, { isPreview, displays: () => screen.getAllDisplays() });
+  if (!isPreview) contents.once('did-finish-load', () => {
+    if (trustedRenderer(contents.getURL())) void updater.startup(window);
+  });
   const hash = isPreview ? '#/preview' : '';
   void window.loadURL(rendererUrl + hash).catch(error => {
     if (window.isDestroyed()) return;
@@ -112,12 +128,18 @@ function createWindow(isPreview = false) {
   return window;
 }
 
-function createServices() {
+async function createServices() {
   const userData = app.getPath('userData');
+  const stateDirectory = automationState(userData);
   const existingRoot = path.join(__dirname, '..');
   const logDirectory = path.join(userData, 'logs');
+  const logState = jsonState(stateDirectory, 'logs.json');
   records = createRecordsLogs({ queryLogs: session.queryLogs, logDirectory,
-    showSaveDialog: (parent, options) => dialog.showSaveDialog(parent, options) });
+    showSaveDialog: (parent, options) => dialog.showSaveDialog(parent, options),
+    writeClipboard: text => clipboard.writeText(text), openFolder: folder => shell.openPath(folder),
+    loadSettings: logState.read, saveSettings: logState.write,
+    onLogError: text => session.publish({ type: 'log', entry: { source: 'app', level: 'warn', text } }),
+  });
   const emit = event => {
     records.onEvent(event);
     session.publish(event);
@@ -126,16 +148,22 @@ function createServices() {
   const log = ({ source, level, message, runId, round }) => emit({
     type: 'log', entry: { source, level, text: String(message), runId, round },
   });
+  prefs = createPreferences({ storage: jsonState(stateDirectory, 'desktop-preferences.json'), emit,
+    onError: error => log({ source: 'app', level: 'warn', message: error.message }) });
+  await prefs.load();
   let manualStarting = false;
+  updater = createUpdater({ app, userData, shell, dialog, emit,
+    log: (level, message) => log({ source: 'app', level, message }),
+    canInstallNow: () => !activeRun && !manualStarting && !scripts?.isBusy() && !capture?.isBusy() && !ocr?.isBusy() });
   function acquireRun(id, kind) {
-    if (activeRun || shuttingDown || manualStarting || scripts?.isBusy?.() || capture?.isBusy?.()) {
+    if (activeRun || shuttingDown || manualStarting || scripts?.isBusy?.() || capture?.isBusy?.() || ocr?.isBusy?.()) {
       throw new Error('已有任务、脚本或手动捕获正在运行，请停止后重试。');
     }
     activeRun = { id, kind };
     return () => { if (activeRun?.id === id) activeRun = undefined; };
   }
   manualStart = async action => {
-    if (activeRun || manualStarting) throw new Error('已有任务正在运行。');
+    if (activeRun || manualStarting || capture?.isBusy?.() || ocr?.isBusy?.()) throw new Error('已有任务正在运行。');
     manualStarting = true;
     try { return await action(); }
     finally { manualStarting = false; }
@@ -152,9 +180,11 @@ function createServices() {
   };
   devices = createDevices({
     createClient, emit, onDisconnect: deviceLost,
+    videoPreference: prefs.getVideo(), onVideoPreference: prefs.saveVideo,
     onFrame: frame => seedConfig?.onFrame(frame),
     onManualInput: input => scripts?.onManualInput(input),
   });
+  session.publish({ type: 'devices', devices: devices.getState() });
   const getVideo = () => devices.getVideo();
   const { controller, frames } = devices;
   seedConfig = createSeedConfig({
@@ -163,13 +193,26 @@ function createServices() {
   });
   scripts = createScripts({ executable, controller, getVideo, emit, log, userData, createClient,
     existingRoot: path.join(existingRoot, 'script'),
+    legacyRoot: app.isPackaged ? path.dirname(app.getPath('exe')) : undefined,
   });
-  capture = createCapture({ createClient, config: seedConfig, getVideo, emit, log, isBusy: () => Boolean(activeRun) });
-  ocr = createOcr({ createClient, frames, userData, emit, log });
+  const isControllerReady = () => devices.getState().easycon.status === 'connected';
+  async function tapButton(key, durationMs, signal) {
+    const io = createAutomationController({ controller, signal });
+    try {
+      if (key === 'L' && durationMs === 50) return await io.request('keepalive', {}, signal);
+      if (key === 'RIGHT' && durationMs === 100) return await io.request('controller_action', { action: 'ocr_page' }, signal);
+      throw new Error('手动识别控制动作无效。');
+    } finally { await io.close(); }
+  }
+  capture = createCapture({ createClient, config: seedConfig, getVideo, emit, log, tapButton, isControllerReady,
+    isBusy: () => Boolean(activeRun || scripts?.isBusy() || ocr?.isBusy()) });
+  ocr = createOcr({ createClient, frames, userData, tapButton, isControllerReady,
+    isBusy: () => Boolean(activeRun || manualStarting || scripts.isBusy() || capture.isBusy()) });
   gamepad = createGamepadNotify({ devices, userData, app, Notification, shell, safeStorage, nativeImage, frames, log,
-    canUseManual: () => !activeRun });
+    canUseManual: () => !activeRun && !manualStarting && !scripts.isExecuting?.() && !ocr.isBusy(),
+    onStandby: () => scripts.request('scripts.record', { action: 'stop' }),
+    isAppFocused: () => Boolean(BrowserWindow.getFocusedWindow()) });
 
-  const stateDirectory = path.join(userData, 'automation');
   const huntState = jsonState(stateDirectory, 'hunt.json');
   const tidState = jsonState(stateDirectory, 'tid.json');
   const delaySamples = createDelaySamples(stateDirectory);
@@ -185,8 +228,16 @@ function createServices() {
   }
   const configAdapter = createHuntConfig({ seedConfig, getVideo, getDevices: devices.getState, scripts, ocr,
     isCaptureBusy: capture.isBusy, loadDelay: delaySamples.loadDelay, estimateDelay });
+  async function preserveHuntFrame(run) {
+    const image = await encodeBgrPng(frames.get({ sourceId: run.videoId }));
+    const directory = path.join(userData, 'records', 'frames');
+    await mkdir(directory, { recursive: true });
+    const filename = path.join(directory, `${run.id}-${run.events.round}.png`);
+    await writeFile(filename, image, { flag: 'wx' });
+    return filename;
+  }
   hunt = createHuntService({ executable, controller, scripts, configAdapter, emit, acquireRun, getVideo, createClient,
-    setCandidates: records.setCandidates, setActiveConfig: seedConfig.setActive,
+    setCandidates: records.setCandidates, setActiveConfig: seedConfig.setActive, preserveFrame: preserveHuntFrame,
     loadConfig: huntState.read, saveConfig: huntState.write, ...delaySamples });
 
   async function captureTaskSeed(configId, { signal, onProgress, runId, round }) {
@@ -262,7 +313,9 @@ function createServices() {
     }
   }
 
-  tid = createTidService({ emit, acquireRun, captureSeed: captureTaskSeed, recoverZoom: recoverTidZoom,
+  tid = createTidService({
+    showSaveDialog: (parent, options) => dialog.showSaveDialog(parent, options),
+    writeClipboard: text => clipboard.writeText(text), emit, acquireRun, captureSeed: captureTaskSeed, recoverZoom: recoverTidZoom,
     clock: { now: () => uptime() * 1000, wallNow: Date.now, sleep: (ms, signal) => wait(Math.ceil(ms), undefined, { signal }) },
     checkVideo: () => devices.getState().video.status === 'connected',
     checkEasyCon: () => devices.getState().easycon.status === 'connected',
@@ -301,8 +354,8 @@ async function ensureAutomationRuntime() {
   }).done
     .finally(() => { automationProbe = undefined; });
   const result = await automationProbe;
-  if (result.status !== 'completed' || result.result?.reverseGuard !== 1) {
-    throw new Error('运行时不支持当前自动流程所需的反查保护。请按桌面版说明重新构建运行时。');
+  if (result.status !== 'completed' || result.result?.reverseGuard !== 1 || result.result?.pagedSearch !== 1) {
+    throw new Error('运行时不支持当前自动流程所需的反查保护与分页搜索。请按桌面版说明重新构建运行时。');
   }
 }
 
@@ -322,10 +375,17 @@ ipcMain.handle('backend:open-preview', event => {
 });
 
 ipcMain.handle('backend:request', async (event, command, payload) => {
-  const parent = requireWindow(event, true);
+  const parent = requireWindow(event, command !== 'prefs.get' && command !== 'prefs.save');
   if (shuttingDown) throw new Error('桌面应用正在关闭。');
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('请求参数无效。');
   switch (command) {
+    case 'app.checkUpdate':
+    case 'app.getUpdateSettings':
+    case 'app.saveUpdateSettings':
+    case 'app.getUpdateStatus':
+    case 'app.stageUpdate':
+    case 'app.installUpdate':
+    case 'app.openRelease': return updater.request(command, payload, parent);
     case 'static.generate':
       await ensureRuntime();
       return jobs.generate(payload);
@@ -335,9 +395,12 @@ ipcMain.handle('backend:request', async (event, command, payload) => {
       return jobs.page(payload);
     case 'static.export':
       return jobs.export(payload, parent);
-    case 'iv.calc':
-      await ensureRuntime();
-      return calculateIvs(ivClient, payload);
+    case 'static.copy': return jobs.copy(payload);
+    case 'static.presets': return jobs.getPresets();
+    case 'static.savePreset': return jobs.savePreset(payload);
+    case 'static.deletePreset': return jobs.deletePreset(payload);
+    case 'iv.species': return listIvSpecies();
+    case 'iv.calc': return calculateIvs(null, payload);
     case 'hunt.start':
       await ensureAutomationRuntime();
       return hunt.request(command, payload);
@@ -349,7 +412,7 @@ ipcMain.handle('backend:request', async (event, command, payload) => {
       else if (tid.ownsRun(payload.runId)) await tid.stop(payload.runId);
       return;
     case 'records.clear': {
-      const result = records.request(command, payload, parent);
+      const result = await records.request(command, payload, parent);
       tid.clearRows(payload.runId);
       return result;
     }
@@ -363,7 +426,7 @@ ipcMain.handle('backend:request', async (event, command, payload) => {
     default: {
       const domain = typeof command === 'string' ? command.split('.')[0] : '';
       const services = { devices, controller: gamepad, scripts, config: seedConfig, capture, ocr,
-        hunt, tid, records, logs: records, notify: gamepad, app: gamepad };
+        hunt, tid, prefs, records, logs: records, notify: gamepad, app: gamepad };
       if (!Object.hasOwn(services, domain) || !services[domain]) {
         throw new Error('当前桌面版本尚未提供此功能。');
       }
@@ -372,8 +435,9 @@ ipcMain.handle('backend:request', async (event, command, payload) => {
   }
 });
 
-app.whenReady().then(() => {
-  createServices();
+app.whenReady().then(async () => {
+  await createServices();
+  if (!await updater.beforeStartup()) return;
   primary = createWindow();
   void probeRuntime();
 }).catch(error => {
@@ -388,5 +452,6 @@ app.on('before-quit', event => {
   shuttingDown = true;
   void Promise.allSettled([hunt?.close(), tid?.close(), gamepad?.close()]).then(() => Promise.allSettled([
     jobs.close(), ivClient.close(), scripts?.close(), capture?.close(), ocr?.close(), seedConfig?.close(),
-  ])).then(() => devices?.close()).catch(error => console.error(error)).finally(() => app.quit());
+  ])).then(() => Promise.allSettled([devices?.close(), records?.flush(), prefs?.close()]))
+    .catch(error => console.error(error)).finally(() => app.quit());
 });

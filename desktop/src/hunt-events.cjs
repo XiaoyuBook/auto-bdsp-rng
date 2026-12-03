@@ -15,6 +15,7 @@ const labels = {
 
 function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, now = Date.now, hasVideo = () => true }) {
   let summary, last, phase = 'idle', baseAdv = 0, npc = 0, nextDelay = frozen.delay, nextStrategy = frozen.strategy;
+  let streamed = false, reverseIds = [];
   let rows = new Map(), lockedId, lockedSource, guard, interval, terminalKind, timelineId = 0;
   const species = config.target.species;
   const threshold = frozen.shinyThresholdSec ?? config.shinyThresholdSec;
@@ -40,6 +41,8 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
     if (number <= round()) return;
     end(unchecked);
     rows = new Map();
+    streamed = false;
+    reverseIds = [];
     lockedId = lockedSource = guard = interval = terminalKind = undefined;
     phase = 'idle';
     baseAdv = 0;
@@ -48,16 +51,34 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
       frozen: { ...frozen, delay: nextDelay, strategy: nextStrategy }, candidateCount: 0, warnings: [], researchCount: 0 };
     publishRound('round.started');
   }
-  function storeRows(items, flags, tags) {
+  function storeRows(items, flags, tags, removeTags = []) {
     const added = items.map((row, index) => {
-      const entry = candidate(row, round(), species, flags?.[index] === 'sync' ? [...tags, 'synced'] : tags);
+      const syncSource = flags?.[index];
+      const entry = candidate(row, round(), species, syncSource === 'sync' ? [...tags, 'synced'] : tags);
       const previous = rows.get(entry.id);
-      entry.tags = [...new Set([...(previous?.tags ?? []), ...entry.tags])];
+      entry.tags = [...new Set([...(previous?.tags ?? []).filter(tag => !removeTags.includes(tag)), ...entry.tags])];
+      entry.syncSource = syncSource ?? previous?.syncSource;
+      entry.matchedGroups ??= previous?.matchedGroups;
       rows.set(entry.id, entry);
       return entry;
     });
-    setCandidates({ runId, round: round(), rows: [...rows.values()] });
+    setCandidates({ runId, round: round(), rows: added, append: true });
     return added;
+  }
+  function recordSearchBatch(items, syncSource) {
+    if (!summary || !items.length) return;
+    streamed = true;
+    storeRows(items, items.map(() => syncSource), []);
+    updateRound({ candidateCount: rows.size });
+  }
+  function clearReverseTags() {
+    const changed = reverseIds.map(id => {
+      const entry = rows.get(id);
+      const next = { ...entry, tags: entry.tags.filter(tag => !['matched', 'unique'].includes(tag)) };
+      rows.set(id, next);
+      return next;
+    });
+    if (changed.length) setCandidates({ runId, round: round(), rows: changed, append: true });
   }
   function history(name, args = []) {
     const [a, b, c, d] = args;
@@ -72,12 +93,14 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
       case 'candidates_found':
       case 'candidates_refiltered': {
         const researched = name === 'candidates_refiltered';
-        const entries = storeRows(a, c, []);
-        updateRound({ candidateCount: entries.length, researchCount: summary.researchCount + Number(researched) });
+        const count = streamed ? summary.candidateCount : storeRows(a, c, []).length;
+        updateRound({ candidateCount: count, researchCount: summary.researchCount + Number(researched) });
         return;
       }
       case 'reverse_result': {
-        const matches = storeRows(a, a.map(() => lockedSource), ['matched']);
+        clearReverseTags();
+        const matches = storeRows(a, a.map(() => lockedSource), a.length === 1 ? ['matched', 'unique'] : ['matched']);
+        reverseIds = matches.map(entry => entry.id);
         if (b?.length === 1) updateRound({ actualDelay: b[0] });
         timeline(`反查命中 ${matches.length} 个候选`, 'result', { matches: matches.length });
         return;
@@ -106,7 +129,7 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
     const value = message.progress;
     if (value.loop_index > round()) begin(value.loop_index);
     last = value;
-    if (value.reverse_unique_shiny && round()) guard = storeRows([value.reverse_unique_shiny], [lockedSource], ['matched'])[0];
+    if (value.reverse_unique_shiny && round()) guard = storeRows([value.reverse_unique_shiny], [lockedSource], ['matched', 'unique'])[0];
     if (typeof value.fixed_delay === 'number') nextDelay = value.fixed_delay;
     const nextPhase = value.starter_stage ? 'starterDialog' : value.activity_kind === 'recovery_capture' ? 'reseed' : phases[value.phase];
     if (nextPhase && (nextPhase !== phase || value.log_message) && round()) {
@@ -189,9 +212,9 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
     return { runId, round: round(), phase, code, title: labels[code] ?? labels.scriptError, detail, evidence,
       candidateIds: code === 'reverseGuard' && guard ? [guard.id] : [],
       suggestions: round() ? [{ label: '查看本轮记录', action: { kind: 'openRecord' } }] : [],
-      ...(captured ? { framePreserved: hasVideo() } : {}) };
+      ...(captured && { framePreserved: hasVideo() }), ...(typeof result.inputsStopped === 'boolean' && { inputsStopped: result.inputsStopped }) };
   }
-  return { onEvent, report, log, setNextStrategy(strategy) { nextStrategy = strategy; },
+  return { onEvent, report, log, recordSearchBatch, setNextStrategy(strategy) { nextStrategy = strategy; },
     get round() { return round(); }, get phase() { return phase; } };
 }
 
