@@ -104,45 +104,111 @@ function toResult(job, result) {
   };
 }
 
-function createCapture({ createClient, config, getVideo, emit, isBusy = () => false }) {
-  let active = null;
-  let closed = false;
+function measuredAt(result) {
+  // Both clocks use QueryPerformanceCounter on Windows.
+  const age = Number(process.hrtime.bigint()) / 1e6 - result?.capturedAt * 1000;
+  return Math.round(Date.now() - (age >= 0 && age <= 120_000 ? age : 0));
+}
 
-  function finish(job, result) {
+function trackingState(job, tracking) {
+  const { advances, pair } = tracking ?? {};
+  if (!Number.isSafeInteger(advances) || advances < 0 || !Array.isArray(pair) || pair.length !== 2
+    || !pair.every(value => hex(value, 16)) || pair.every(value => /^0+$/.test(value))) return null;
+  const [seed0, seed1] = pair.map(value => value.toUpperCase().padStart(16, '0'));
+  return { mode: job.mode, seed0, seed1, adv: advances, measuredAt: Date.now() };
+}
+
+function createCapture({ createClient, config, getVideo, emit, isBusy = () => false,
+  isControllerReady = () => Boolean(tapButton), tapButton, log = () => {} }) {
+  let active, tracker, accepted, attempt, live, closed = false;
+
+  const snapshot = () => ({ ...(accepted ? { accepted: { ...accepted } } : {}),
+    ...(attempt ? { attempt: { ...attempt } } : {}), live: Boolean(tracker?.showLive) });
+
+  function showLive(job, show) {
+    if (job.showLive === show) return;
+    job.showLive = show;
+    if (live && !closed) emit({ type: 'capture.live', ...live, active: show });
+  }
+
+  function clearOverlay(job) {
+    if (!job.overlayActive) return;
+    job.overlayActive = false;
+    config.setActive?.(null);
+  }
+
+  function finish(job, result, status = 'failed') {
     if (job.completion) return job.completion;
     job.finishing = true;
+    job.inputSignal.abort();
     clearInterval(job.health);
     job.client?.removeListener('event', job.onEvent);
     job.client?.removeListener('offline', job.onOffline);
+    if (tracker === job) {
+      showLive(job, false);
+      tracker = undefined;
+      live = undefined;
+    }
     job.completion = Promise.resolve().then(async () => {
-      if (job.client) {
-        try {
-          if (job.sent && !job.offline) await job.client.call('blink.stop', {}, 2_000);
-        } catch {
-          job.client.terminate();
-        } finally {
-          await job.client.close();
-        }
+      try {
+        if (job.client && job.sent && !job.offline) await job.client.call('blink.stop', {}, 2_000);
+      } catch {
+        job.client?.terminate();
+      } finally {
+        await Promise.allSettled([job.client?.close(), job.keepalive]);
       }
     }).finally(() => {
       if (active !== job) return;
-      active = null;
-      if (job.overlayActive) config.setActive?.(null);
+      active = undefined;
+      clearOverlay(job);
       if (result && !closed) {
-        const liveResult = result.ok && !sameVideo(job.video, getVideo())
-          ? { type: 'capture.result', ok: false, message: '视频源已断开或切换，本次捕获已停止。' }
-          : result;
-        emit(liveResult);
+        if (result.ok && !sameVideo(job.video, getVideo())) {
+          publishResult(job, { type: 'capture.result', ok: false, message: '视频源已断开或切换，本次捕获已停止。' }, 'failed');
+        } else publishResult(job, result, status);
       }
     });
     return job.completion;
   }
 
-  function failed(job, message) {
-    return finish(job, { type: 'capture.result', ok: false, message });
+  function publishResult(job, result, status) {
+    attempt = { mode: job.mode, status, done: job.done, total: job.total, message: result.message,
+      ...(job.test ? { test: true } : {}) };
+    emit({ ...result, mode: job.mode, ...(job.test ? { test: true } : {}) });
   }
 
-  async function begin(mode, configId, correction) {
+  function failed(job, message, status) {
+    return finish(job, { type: 'capture.result', ok: false, message }, status);
+  }
+
+  function keepAwake(job, before, count) {
+    if (!tapButton || count >= job.total) return;
+    for (let milestone = (Math.floor(before / 10) + 1) * 10; milestone <= count; milestone += 10) {
+      job.keepalive = job.keepalive.then(async () => {
+        if (job.inputSignal.signal.aborted || job.done >= job.total || !isControllerReady()) return;
+        await tapButton('L', 50, job.inputSignal.signal);
+      }).catch(error => {
+        if (!job.inputSignal.signal.aborted) log({ source: 'capture', level: 'warn', message: error.message });
+      });
+    }
+  }
+
+  function acceptResult(job, nativeResult) {
+    const result = { ...toResult(job, nativeResult), measuredAt: measuredAt(nativeResult) };
+    if (job.test) {
+      void finish(job, result, 'success');
+      return;
+    }
+    const { seed0, seed1, adv, measuredAt: capturedAt } = result;
+    accepted = { mode: job.mode, seed0, seed1, adv, measuredAt: capturedAt };
+    job.inputSignal.abort();
+    clearOverlay(job);
+    active = undefined;
+    tracker = job;
+    job.showLive = true;
+    publishResult(job, result, 'success');
+  }
+
+  async function begin(mode, configId, correction, test) {
     if (closed) throw new Error('捕获服务已关闭。');
     if (active || isBusy()) throw new Error('已有任务正在运行，请停止后重试。');
     if (typeof configId !== 'string' || !configId) throw new Error('请选择 Seed 配置。');
@@ -151,14 +217,20 @@ function createCapture({ createClient, config, getVideo, emit, isBusy = () => fa
       throw new Error('请先连接视频源并等待画面。');
     }
     const total = mode === 'tid' ? 64 : mode === 'seed' ? 40 : correction.noisy ? 20 : 7;
-    const job = { mode, total, video, correction, done: 0 };
+    const job = { mode, total, video, correction, test, done: 0, inputSignal: new AbortController(), keepalive: Promise.resolve() };
     active = job;
-    const progress = done => emit({ type: 'capture.progress', mode, done, total });
+    const progress = () => {
+      attempt = { mode, status: 'running', done: job.done, total, ...(test ? { test: true } : {}) };
+      emit({ type: 'capture.progress', mode, done: job.done, total, ...(test ? { test: true } : {}) });
+    };
     try {
-      const saved = await config.get(configId);
+      const saved = await config.get(configId, { useDraft: test });
       if (job.finishing) return;
       if (!saved) throw new Error('未找到所选 Seed 配置。');
       const params = await nativeConfig(job, saved, correction);
+      if (job.finishing) return;
+      // A draft test may run alongside passive tracking of the last production seed.
+      if (tracker && !test) await finish(tracker);
       if (job.finishing) return;
       if (!sameVideo(video, getVideo())) throw new Error('视频源已断开或切换，请重新开始捕获。');
       job.client = createClient('blink');
@@ -167,32 +239,40 @@ function createCapture({ createClient, config, getVideo, emit, isBusy = () => fa
         void failed(job, `${modeLabel[mode]}运行时已退出：${error?.message || '连接已关闭'}`);
       };
       job.onEvent = event => {
-        if (job.finishing || active !== job) return;
+        if (job.finishing || (active !== job && tracker !== job)) return;
         if (!sameVideo(video, getVideo())) {
           void failed(job, '视频源已断开或切换，本次捕获已停止。');
+        } else if (event.event === 'error') {
+          void failed(job, `${modeLabel[mode]}失败：${event.message || '原生引擎返回错误'}`);
+        } else if (tracker === job) {
+          if (event.event !== 'tracking') return;
+          const next = trackingState(job, event.tracking);
+          if (!next || (live && live.adv === next.adv && live.seed0 === next.seed0 && live.seed1 === next.seed1)) return;
+          live = next;
+          if (job.showLive) emit({ type: 'capture.live', ...live, active: true });
         } else if (event.event === 'progress' && Number.isInteger(event.captured)) {
-          if (event.captured >= 0 && event.captured <= total && event.captured !== job.done) {
+          if (event.captured > job.done && event.captured <= total) {
+            const before = job.done;
             job.done = event.captured;
-            progress(job.done);
+            keepAwake(job, before, job.done);
+            progress();
           }
         } else if (event.event === 'solving' && job.done !== total) {
           job.done = total;
-          progress(total);
+          progress();
         } else if (event.event === 'result') {
           try {
-            void finish(job, toResult(job, event.result));
+            acceptResult(job, event.result);
           } catch (error) {
             void failed(job, error.message);
           }
-        } else if (event.event === 'error') {
-          void failed(job, `${modeLabel[mode]}失败：${event.message || '原生引擎返回错误'}`);
         }
       };
       job.client.on('event', job.onEvent);
       job.client.on('offline', job.onOffline);
       config.setActive?.(configId);
       job.overlayActive = true;
-      progress(0);
+      progress();
       job.health = setInterval(() => {
         if (!sameVideo(video, getVideo())) void failed(job, '视频源已断开或切换，本次捕获已停止。');
       }, 250);
@@ -214,11 +294,20 @@ function createCapture({ createClient, config, getVideo, emit, isBusy = () => fa
     switch (command) {
       case 'capture.start':
         if (payload.mode !== 'seed' && payload.mode !== 'tid') throw new Error('捕获模式无效。');
-        return begin(payload.mode, payload.configId);
+        return begin(payload.mode, payload.configId, undefined, payload.useDraft === true);
       case 'capture.correct':
-        return begin('correction', payload.configId, parseCorrection(payload));
+        return begin('correction', payload.configId, parseCorrection(payload), payload.useDraft === true);
       case 'capture.stop':
-        if (active) return failed(active, '已停止捕获，保留上次成功的 Seed。');
+        if (active) return failed(active, '已停止捕获，保留上次成功的 Seed。', 'stopped');
+        return;
+      case 'capture.state': return snapshot();
+      case 'capture.liveStart':
+        if (!tracker || !sameVideo(tracker.video, getVideo())) throw new Error('请先成功测种或校正。');
+        showLive(tracker, true);
+        return;
+      case 'capture.liveStop':
+        // Keep the native clock running so reopening shows the current RNG state.
+        if (tracker) showLive(tracker, false);
         return;
       default:
         throw new Error('未知的捕获命令。');
@@ -229,11 +318,15 @@ function createCapture({ createClient, config, getVideo, emit, isBusy = () => fa
     request,
     isBusy: () => Boolean(active),
     onDeviceLost(role, reason) {
-      if (role === 'video' && active) return failed(active, `${reason || '视频源已断开或切换'}，本次捕获已停止。`);
+      if (role !== 'video') return;
+      return Promise.allSettled([
+        active && failed(active, `${reason || '视频源已断开或切换'}，本次捕获已停止。`),
+        tracker && finish(tracker),
+      ]);
     },
     async close() {
       closed = true;
-      if (active) await finish(active);
+      await Promise.allSettled([active && finish(active), tracker && finish(tracker)]);
     },
   };
 }
