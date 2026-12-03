@@ -14,9 +14,9 @@ function defaultStarterRoot() {
 }
 
 function createScripts({ executable, controller, getVideo = () => null, emit, log = () => {},
-  userData, existingRoot, starterRoot = defaultStarterRoot(),
+  userData, existingRoot, legacyRoot, starterRoot = defaultStarterRoot(),
   createClient = (role, options) => new RuntimeClient({ executable, role, ...options }) }) {
-  const storage = createStorage({ userData, existingRoot });
+  const storage = createStorage({ userData, existingRoot, legacyRoot });
   const starterStorage = createStorage({ userData, existingRoot: starterRoot, readOnly: true });
   let compiler;
   let closing = false;
@@ -25,6 +25,7 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
   let state = { status: 'idle', recording: 'off' };
   let lastInputTs;
   const recordedButtons = new Set();
+  const recordedSticks = new Map();
 
   function publish(update, reset = false) {
     state = reset ? { recording: state.recording, ...update } : { ...state, ...update };
@@ -39,7 +40,20 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
     // Keep the preview alias accepted by the native script host and preserve source lines.
     text = text.replace(/^([\t ]*)press[\t ]+([a-z_+\-]+)(?:[\t ]+(\d+))?[\t ]*$/gim,
       (_line, indent, key, ms) => `${indent}${key.toUpperCase()} ${ms ?? 50}`);
-    return client.call('ecs.compile', { text, source: name, script_dir: root }, 15_000);
+    try {
+      return await client.call('ecs.compile', { text, source: name, script_dir: root }, 15_000);
+    } catch (error) {
+      const diagnostic = /^(.+?):(\d+):(\d+):/.exec(error.message);
+      if (diagnostic) {
+        const [, source, line, column] = diagnostic;
+        const relative = path.isAbsolute(source) ? path.relative(root, source) : source;
+        error.source = relative.replaceAll('\\', '/');
+        error.line = Number(line);
+        error.column = Number(column);
+        error.message = error.source + error.message.slice(source.length);
+      }
+      throw error;
+    }
   }
 
   function check(run) { if (run.stopping || closing) throw CANCELLED; }
@@ -105,10 +119,9 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
       const program = await compile(text, run.path, run.staged.root);
       check(run);
       run.videoDependent = Boolean(program.metadata.requires_video);
-      const video = run.videoDependent ? getVideo() : null;
-      if (run.videoDependent && (video?.status !== 'connected' || !video.sharedMemory)) {
-        throw new Error('脚本使用搜图或 OCR，请先连接视频源。');
-      }
+      const availableVideo = run.videoDependent ? getVideo() : null;
+      const video = availableVideo?.status === 'connected' && availableVideo.sharedMemory ? availableVideo : null;
+      run.videoAttached = Boolean(video);
       const canPause = supports(program);
       const report = update => { if (state.status === 'running') publish(update); };
       if (canPause) {
@@ -118,12 +131,13 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
           pauseReached: info => { if (!run.stopping) publish({ status: 'paused', ...info }); },
         });
       } else {
-        run.native = runNative(executable, { text, name: run.path, scriptDir: run.staged.root, rootDirectory: run.staged.root, video: video || {} }, {
+        run.native = runNative(executable, { text, name: run.path, scriptDir: run.staged.root, rootDirectory: run.staged.root,
+          video: video || {}, deferVideo: true }, {
           request: (method, params) => nativeRequest(run, method, params),
           log: print,
           progress: event => {
             const loop = event.loops?.at(-1);
-            report({ line: event.line, action: event.action,
+            report({ line: event.line, source: event.source, caller: event.caller, action: event.action,
               loop: Number.isSafeInteger(loop?.total) ? { i: loop.iteration, n: loop.total } : undefined });
           },
         });
@@ -146,8 +160,10 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
       if (current === run) {
         current = undefined;
         if (failure) {
-          const line = failure.line || Number(/:(\d+):\d+:/.exec(failure.message)?.[1]) || state.line || 1;
-          publish({ status: 'error', file: run.path, line, error: { line, file: run.path, message: failure.message } }, true);
+          const diagnostic = /(?:^|\n)(.+):(\d+):\d+:/.exec(failure.message);
+          const line = failure.line || Number(diagnostic?.[2]) || state.line || 1;
+          const source = failure.source || diagnostic?.[1] || state.source || run.path;
+          publish({ status: 'error', file: run.path, source, line, error: { line, file: source, message: failure.message } }, true);
           print(failure.message, 'error');
         } else publish({ status: 'idle' }, true);
       }
@@ -323,32 +339,48 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
     } finally { run.validating = false; }
   }
 
-  function flushRecordedButtons() {
+  function flushRecordedInputs() {
     const lines = [...recordedButtons].map(key => `${key} UP`);
+    for (const side of recordedSticks.keys()) lines.push(`${side} RESET`);
     recordedButtons.clear();
+    recordedSticks.clear();
     if (lines.length) emit({ type: 'script.recorded', lines });
     lastInputTs = undefined;
   }
 
   function record(action) {
     const transition = { start: ['off', 'on'], pause: ['on', 'paused'], resume: ['paused', 'on'] }[action];
-    if (action === 'stop') { flushRecordedButtons(); publish({ recording: 'off' }); return; }
+    if (action === 'stop') {
+      if (state.recording !== 'off') { flushRecordedInputs(); publish({ recording: 'off' }); }
+      return;
+    }
     if (!Array.isArray(transition) || transition[0] !== state.recording) throw new Error('当前无法执行该录制操作。');
     if (current || task) throw new Error('请先停止运行脚本。');
-    if (action === 'pause') flushRecordedButtons();
+    if (action === 'pause') flushRecordedInputs();
     publish({ recording: transition[1] });
   }
 
-  function onManualInput({ key, pressed, ts }) {
-    if (state.recording !== 'on' || !KEYS.has(key) || typeof pressed !== 'boolean' || recordedButtons.has(key) === pressed) return;
+  function onManualInput({ key, pressed, side, x, y, ts }) {
+    if (state.recording !== 'on') return;
+    let line;
+    if (KEYS.has(key) && typeof pressed === 'boolean') {
+      if (recordedButtons.has(key) === pressed) return;
+      if (pressed) recordedButtons.add(key);
+      else recordedButtons.delete(key);
+      line = `${key} ${pressed ? 'DOWN' : 'UP'}`;
+    } else if (['LS', 'RS'].includes(side) && [x, y].every(value => Number.isInteger(value) && value >= 0 && value <= 255)) {
+      const direction = x === 128 && y === 128 ? 'RESET' : (Math.round(Math.atan2(128 - y, x - 128) * 180 / Math.PI) + 360) % 360;
+      if ((recordedSticks.get(side) ?? 'RESET') === direction) return;
+      if (direction === 'RESET') recordedSticks.delete(side);
+      else recordedSticks.set(side, direction);
+      line = `${side} ${direction}`;
+    } else return;
     if (!Number.isFinite(ts)) ts = Date.now();
     const wait = lastInputTs === undefined ? 0 : Math.round(Math.max(0, ts - lastInputTs));
     lastInputTs = Math.max(ts, lastInputTs ?? ts);
     const lines = [];
     if (wait) lines.push(`WAIT ${Math.min(wait, MAX_WAIT)}`);
-    if (pressed) recordedButtons.add(key);
-    else recordedButtons.delete(key);
-    lines.push(`${key} ${pressed ? 'DOWN' : 'UP'}`);
+    lines.push(line);
     emit({ type: 'script.recorded', lines });
   }
 
@@ -361,7 +393,7 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
       if (task) pending.push(stopTask(task, new Error(message)));
     } else if (role === 'video') {
       const message = reason?.message || String(reason || '视频源已断开，脚本已停止。');
-      if (current?.videoDependent) pending.push(stop(message));
+      if (current?.videoAttached) pending.push(stop(message));
       if (task?.videoDependent) pending.push(stopTask(task, new Error(message)));
     }
     await Promise.allSettled(pending);
@@ -398,6 +430,7 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
   return {
     request, close, onDeviceLost, onManualInput, runTaskScript, validateTaskScript,
     isBusy: () => Boolean(current || task || state.recording !== 'off'),
+    isExecuting: () => Boolean(current || task),
   };
 }
 

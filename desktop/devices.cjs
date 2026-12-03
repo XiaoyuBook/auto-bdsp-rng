@@ -2,6 +2,9 @@ const { createFrameStore, encodeBgrPng, readRuntimeFrame } = require('./frames.c
 
 const VIDEO_APIS = new Set(['mf', 'dshow', 'auto', 'obs']);
 const BUTTONS = new Set('A B X Y L R ZL ZR MINUS PLUS LCLICK RCLICK HOME CAPTURE UP DOWN LEFT RIGHT UP_LEFT UP_RIGHT DOWN_LEFT DOWN_RIGHT'.split(' '));
+const BUTTON_MASK = 'Y B A X L R ZL ZR MINUS PLUS LCLICK RCLICK HOME CAPTURE'.split(' ');
+const HAT_BUTTONS = ['UP', 'UP_RIGHT', 'RIGHT', 'DOWN_RIGHT', 'DOWN', 'DOWN_LEFT', 'LEFT', 'UP_LEFT'];
+const pointValid = value => Number.isInteger(value) && value >= 0 && value <= 255;
 const messageOf = error => error?.message || String(error);
 const deviceError = (code, message) => Object.assign(new Error(message), { code });
 const reportFailure = (state, error) => ({ ...state, status: 'error', error: messageOf(error) });
@@ -89,6 +92,8 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
   let videoLost = Promise.resolve(), controllerLost = Promise.resolve(), videoReaping = Promise.resolve();
   let manualEpoch = 0;
   const manualButtons = new Set();
+  const manualSticks = new Map();
+  let output;
 
   const getState = () => ({ video: { ...videoState }, easycon: { ...easycon }, cameras: cameraList.map(row => row.label), ports: [...ports],
     ...(savedVideo ? { videoPreference: { ...savedVideo } } : {}) });
@@ -101,12 +106,30 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
     else controllerQueue = run.catch(() => {});
     return run;
   };
-  const record = (key, pressed) => notify(onManualInput, { key, pressed, ts: Date.now() });
-  const clearButtons = () => {
+  const record = input => notify(onManualInput, { ...input, ts: Date.now() });
+  const clearManual = () => {
     ++manualEpoch;
-    for (const button of manualButtons) record(button, false);
+    for (const key of manualButtons) record({ key, pressed: false });
+    for (const side of manualSticks.keys()) record({ side, x: 128, y: 128 });
     manualButtons.clear();
+    manualSticks.clear();
   };
+
+  function publishOutput(report) {
+    const valid = Number.isInteger(report?.buttons) && Number.isInteger(report.hat) &&
+      [report.lx, report.ly, report.rx, report.ry].every(pointValid);
+    const buttons = valid ? BUTTON_MASK.filter((_key, bit) => report.buttons & (1 << bit)) : [];
+    if (valid && HAT_BUTTONS[report.hat]) {
+      const direction = HAT_BUTTONS[report.hat];
+      buttons.push(direction);
+    }
+    const next = { type: 'controller.output', buttons, sticks: {
+      LS: { x: valid ? report.lx : 128, y: valid ? report.ly : 128 },
+      RS: { x: valid ? report.rx : 128, y: valid ? report.ry : 128 },
+    } };
+    if (!closing && !sameState(output, next)) notify(emit, next);
+    output = next;
+  }
 
   function updateVideo(state, reason) {
     if (state.status !== 'connected') {
@@ -136,7 +159,8 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
       clearInterval(controllerTimer);
       controllerTimer = undefined;
     }
-    if (lost || (!controllerBusy && busy)) clearButtons();
+    if (lost || (!controllerBusy && busy)) clearManual();
+    if (lost) publishOutput();
     controllerBusy = busy;
     const changed = !sameState(easycon, state);
     easycon = state;
@@ -248,6 +272,7 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
       updateController({ status: 'disconnected', port });
     } else if (state.status === 'connected' && state.name === port) {
       updateController({ status: 'connected', port, busyBy: state.owned || state.running ? 'editor' : null }, Boolean(state.owned || state.running));
+      if (state.report) publishOutput(state.report);
     }
   }
 
@@ -413,13 +438,27 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
     if (manualEpoch !== epoch || easycon.status !== 'connected') return;
     if (pressed) manualButtons.add(key);
     else manualButtons.delete(key);
-    record(key, pressed);
+    record({ key, pressed });
+  }
+
+  async function manualStick({ side, x, y }) {
+    if (!['LS', 'RS'].includes(side) || !pointValid(x) || !pointValid(y)) throw deviceError('INVALID_ARGUMENT', '摇杆位置无效。');
+    if (easycon.status !== 'connected') throw deviceError('NOT_CONNECTED', '请先连接伊机控。');
+    if (controllerBusy) throw deviceError('BUSY', '伊机控正在被脚本使用。');
+    const previous = manualSticks.get(side) ?? { x: 128, y: 128 };
+    if (previous.x === x && previous.y === y) return;
+    const epoch = manualEpoch;
+    await controller.call('controller.stick', { side, x, y });
+    if (manualEpoch !== epoch || easycon.status !== 'connected') return;
+    if (x === 128 && y === 128) manualSticks.delete(side);
+    else manualSticks.set(side, { x, y });
+    record({ side, x, y });
   }
 
   async function releaseManual() {
-    if (!manualButtons.size || easycon.status !== 'connected' || controllerBusy) return;
+    if ((!manualButtons.size && !manualSticks.size) || easycon.status !== 'connected' || controllerBusy) return;
     await controller.call('controller.reset');
-    clearButtons();
+    clearManual();
   }
 
   function selectionFor(payload, previous) {
@@ -441,11 +480,11 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
       case 'devices.reconnectEasyCon': return queue('controller', () => connectController({ port: lastPort, ...payload }, true));
       case 'devices.disconnectEasyCon': return queue('controller', stopController);
       case 'devices.pinFrame': frames.pin(payload); return;
-      case 'controller.key': {
+      case 'controller.key': case 'controller.stick': {
         const attempt = controllerAttempt;
         return queue('controller', () => {
           if (controllerAttempt !== attempt) throw deviceError('DEVICE_CHANGED', '伊机控连接已更换，请重新发送按键。');
-          return manualKey(payload);
+          return command === 'controller.key' ? manualKey(payload) : manualStick(payload);
         });
       }
       case 'controller.release': {
