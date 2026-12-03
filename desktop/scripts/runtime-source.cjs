@@ -14,10 +14,20 @@ function sha256(bytes) {
 }
 
 function readRuntimePatch() {
-  const file = path.join(desktop, 'runtime-patches', patchName);
-  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return null;
-  const bytes = fs.readFileSync(requirePath(file, 'file'));
-  if (!bytes.length) throw new Error(`Runtime patch is empty: ${file}`);
+  const directory = path.join(desktop, 'runtime-patches');
+  const base = path.join(directory, patchName);
+  if (!fs.lstatSync(base, { throwIfNoEntry: false })) return null;
+  const extensions = ['script-compat.patch', 'video-compat.patch'];
+  const names = [patchName, ...extensions.filter(name => fs.existsSync(path.join(directory, name)))];
+  const patches = names.map(name => {
+    const file = requirePath(path.join(directory, name), 'file');
+    const content = Buffer.from(fs.readFileSync(file, 'utf8').replaceAll('\r\n', '\n'));
+    if (!content.length) throw new Error(`Runtime patch is empty: ${file}`);
+    return content;
+  });
+  // git apply accepts consecutive diffs. Store exactly these bytes in the
+  // runtime manifest and distribution so any component change invalidates the build.
+  const bytes = Buffer.concat(patches.flatMap((patch, index) => index ? [Buffer.from('\n'), patch] : [patch]));
   return { name: patchName, sha256: sha256(bytes), bytes };
 }
 
