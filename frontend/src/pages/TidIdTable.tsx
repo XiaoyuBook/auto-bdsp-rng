@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { TidRow } from '../contract/types';
-import { api, toast } from '../store';
+import { api, toast, useStore } from '../store';
 import { errorText } from '../lib/frames';
 import { fmtDateTime, fmtDuration, fmtInt, normSeed, tid6 } from '../lib/format';
 import { NumInput, Seg } from '../ui/common';
@@ -17,6 +17,7 @@ type TableSource = { tableId: string } | { runId: string; round: number };
 type Generated = { tableId: string; total: number; matches: number[]; targetAdv?: number; matchCount?: number };
 const PAGE_SIZE = 200;
 const MAX_RANGE = 1_000_000_000;
+const MAX_SORT_ROWS = 2_000_000;
 const SEED = /^(?:0x)?[\da-f]{1,16}$/i;
 const COLUMNS = [
   ['adv', 'Adv'], ['tid', 'TID'], ['sid', 'SID'], ['tsv', 'TSV'], ['display', 'Display TID'],
@@ -127,12 +128,18 @@ export function TidRows({ source, matches, matchCount, target, currentAdv, defau
 }) {
   const [only, setOnly] = useState(defaultOnly);
   const [page, setPage] = useState(0);
-  const [sort, setSort] = useState<Sort>(DEFAULT_SORT);
+  const [selectedSort, setSort] = useState<Sort>(DEFAULT_SORT);
+  const [fullTotal, setFullTotal] = useState<number>();
+  const viewTotal = only ? matchCount ?? matches.length : fullTotal;
+  const overSortLimit = (viewTotal ?? 0) > MAX_SORT_ROWS;
+  const sort = overSortLimit && selectedSort.key !== 'adv' ? DEFAULT_SORT : selectedSort;
   const [result, setResult] = useState<{ key: string; total: number; rows: TidRow[] }>();
   const [selected, setSelected] = useState<number>();
   const [prefix, setPrefix] = useState('');
   const [error, setError] = useState('');
-  const [transfer, setTransfer] = useState(false);
+  const [transfer, setTransfer] = useState<string>();
+  const activity = useStore((s) => s.activity);
+  const saving = activity.blockers.some((item) => item.id === transfer && item.stage === 'saving');
   const [locating, setLocating] = useState(false);
   const view = useRef(0);
   const table = useRef<HTMLTableSectionElement>(null);
@@ -140,7 +147,15 @@ export function TidRows({ source, matches, matchCount, target, currentAdv, defau
   const tableId = 'tableId' in source ? source.tableId : undefined;
   const runId = 'runId' in source ? source.runId : undefined;
   const round = 'round' in source ? source.round : undefined;
-  const key = `${only}:${page}:${sort.key}:${sort.dir}`;
+  const key = `${tableId}:${runId}:${round}:${only}:${page}:${sort.key}:${sort.dir}`;
+  useEffect(() => {
+    let active = true;
+    setFullTotal(undefined);
+    api().request('tid.rows', { tableId, runId, round, offset: 0, limit: 0, onlyTargets: false }).then(({ total }) => {
+      if (active) setFullTotal(total);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [tableId, runId, round]);
   const total = result?.total ?? 0;
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const rows = result?.key === key ? result.rows : [];
@@ -175,21 +190,23 @@ export function TidRows({ source, matches, matchCount, target, currentAdv, defau
     const revision = ++view.current;
     const targeting = 'targetAdv' in query;
     const targetsOnly = !targeting && only;
+    const locateSort = !targetsOnly && (fullTotal ?? 0) > MAX_SORT_ROWS ? DEFAULT_SORT : sort;
     setLocating(true);
     setError('');
     try {
-      const response = await api().request('tid.rows', { ...source, ...query, offset: 0, limit: 0, sort, onlyTargets: targetsOnly });
+      const response = await api().request('tid.rows', { ...source, ...query, offset: 0, limit: 0, sort: locateSort, onlyTargets: targetsOnly });
       if (revision !== view.current) return;
       if (response.foundIndex === undefined) {
         toast('未找到匹配的 ID 表行', 'warn');
         return;
       }
       const offset = response.foundIndex;
-      const found = await api().request('tid.rows', { ...source, offset, limit: 1, sort, onlyTargets: targetsOnly });
+      const found = await api().request('tid.rows', { ...source, offset, limit: 1, sort: locateSort, onlyTargets: targetsOnly });
       if (revision !== view.current || !found.rows[0]) return;
       scrollTo.current = found.rows[0].adv;
       setSelected(found.rows[0].adv);
       setOnly(targetsOnly);
+      setSort(locateSort);
       setPage(Math.floor(offset / PAGE_SIZE));
     } catch (err) {
       if (revision === view.current) setError(errorText(err));
@@ -198,20 +215,21 @@ export function TidRows({ source, matches, matchCount, target, currentAdv, defau
     }
   };
   const send = async (command: 'tid.table.copy' | 'tid.table.export', adv?: number) => {
-    setTransfer(true);
+    const operationId = crypto.randomUUID();
+    setTransfer(operationId);
     setError('');
     try {
-      const response = await api().request(command, { ...source, adv });
+      const response = await api().request(command, { ...source, adv, operationId });
       if (response.cancelled) return;
       const action = command === 'tid.table.copy' ? '复制' : '导出';
       toast(`已${action} ${fmtInt(response.rows)} 条 ID 数据`, 'good');
     } catch (err) {
       setError(errorText(err));
     } finally {
-      setTransfer(false);
+      setTransfer(undefined);
     }
   };
-  const cancel = () => void api().request('tid.table.cancelTransfer', {}).catch((err: unknown) => setError(errorText(err)));
+  const cancel = () => void api().request('tid.table.cancelTransfer', { operationId: transfer }).catch((err: unknown) => setError(errorText(err)));
   const find = () => { if (prefix.trim()) void locate({ findPrefix: prefix.trim() }); };
   const go = (value: number) => { changeView(); setPage(value); };
   const matched = new Set(matches);
@@ -220,7 +238,8 @@ export function TidRows({ source, matches, matchCount, target, currentAdv, defau
     <section className="card" data-testid="tid-rows">
       <div className="card-h row wrap">
         <h3>ID 数据</h3>
-        <Seg value={only ? 'targets' : 'all'} onChange={(value) => { changeView(); setOnly(value === 'targets'); setPage(0); }}
+        <Seg value={only ? 'targets' : 'all'} onChange={(value) => { changeView(); setOnly(value === 'targets'); setPage(0);
+          if (value === 'all' && (fullTotal ?? 0) > MAX_SORT_ROWS) setSort(DEFAULT_SORT); }}
           options={[{ v: 'all', l: '全部' }, { v: 'targets', l: `仅目标 ${fmtInt(matchCount ?? matches.length)}` }]} />
         <input className="inp sm" style={{ width: 160 }} aria-label="查找 ID 表前缀" placeholder="Adv / Display TID 等前缀" maxLength={32} value={prefix}
           onChange={(event) => { view.current += 1; setLocating(false); setPrefix(event.target.value); }} onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) find(); }} />
@@ -228,18 +247,19 @@ export function TidRows({ source, matches, matchCount, target, currentAdv, defau
         <button className="btn sm" disabled={target === undefined || locating} onClick={() => target !== undefined && void locate({ targetAdv: target })}><I.target s={13} />定位目标</button>
       </div>
       <div className="row wrap" style={{ padding: '7px 14px' }}>
-        <button className="btn sm" disabled={!selectedRow || transfer} onClick={() => selectedRow && void send('tid.table.copy', selectedRow.adv)}><I.copy s={13} />复制选中</button>
-        <button className="btn sm" disabled={!hasData || transfer} onClick={() => void send('tid.table.copy')}>复制全部</button>
-        <button className="btn sm" disabled={!hasData || transfer} onClick={() => void send('tid.table.export')}><I.download s={13} />导出全部 CSV</button>
-        {transfer && <button className="btn sm" onClick={cancel}><Spinner s={12} />取消复制或导出</button>}
+        <button className="btn sm" disabled={!selectedRow || Boolean(transfer) || activity.mode !== 'normal'} onClick={() => selectedRow && void send('tid.table.copy', selectedRow.adv)}><I.copy s={13} />复制选中</button>
+        <button className="btn sm" disabled={!hasData || Boolean(transfer) || activity.mode !== 'normal'} onClick={() => void send('tid.table.copy')}>复制全部</button>
+        <button className="btn sm" disabled={!hasData || Boolean(transfer) || activity.mode !== 'normal'} onClick={() => void send('tid.table.export')}><I.download s={13} />导出全部 CSV</button>
+        {transfer && (saving ? <span role="status">保存中</span> : <button className="btn sm" onClick={cancel}><Spinner s={12} />取消准备</button>)}
         <span className="dim">{result?.key === key && `${fmtInt(total)} 条`}</span>
       </div>
+      <div className="dim card-b">{overSortLimit ? '当前结果超过 2,000,000 条。可仅看目标、缩小范围、按 Adv 排序或导出 CSV。' : '非 Adv 排序最多支持 2,000,000 条。'}</div>
       {error && <div className="callout warn" role="alert">{error}</div>}
       <div className="tbl-wrap" style={{ maxHeight: 390, border: 0, borderRadius: 0 }}>
         <table className="tbl" data-testid="tid-table">
           <thead><tr>{COLUMNS.map(([id, label]) => (
             <th key={id} aria-sort={sort.key === id ? sort.dir === 1 ? 'ascending' : 'descending' : 'none'}>
-              <button className="btn ghost xs" onClick={() => {
+              <button className="btn ghost xs" disabled={id !== 'adv' && (overSortLimit || viewTotal === undefined)} onClick={() => {
                 changeView(); setPage(0); setSort({ key: id, dir: sort.key === id && sort.dir === 1 ? -1 : 1 });
               }}>{label}{sort.key === id ? sort.dir === 1 ? ' ↑' : ' ↓' : ''}</button>
             </th>

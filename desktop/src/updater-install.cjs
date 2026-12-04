@@ -112,7 +112,8 @@ async function prepareOperations(install, stage, plan) {
 function transactionPaths(install, userData) {
   const work = path.join(install, WORK);
   return { work, journal: path.join(work, 'journal.json'), marker: path.join(work, 'started.json'),
-    backup: path.join(work, 'backup'), status: path.join(userData, 'updates', 'status.json') };
+    trialFailure: path.join(work, 'trial-failed.json'), backup: path.join(work, 'backup'),
+    status: path.join(userData, 'updates', 'status.json') };
 }
 
 async function readTransaction(install, userData) {
@@ -242,8 +243,10 @@ async function runTransaction({ install, userData, stage, token, parentPid, reco
       upgraded.child.kill();
       await until(() => upgraded.exited, 10_000, '等待新版退出超时。');
     }
+    const failed = await readJson(paths.trialFailure).catch(() => undefined);
+    const reason = failed?.token === token && typeof failed.message === 'string' ? failed.message : error.message;
     await rollback(install, paths, journal);
-    await finish(install, paths, journal, 'rolledBack', `${error.message} 已恢复上一版本。`);
+    await finish(install, paths, journal, 'rolledBack', `${reason} 已恢复上一版本。`);
     launch(undefined);
     return 'rolledBack';
   }

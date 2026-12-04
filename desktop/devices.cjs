@@ -1,4 +1,5 @@
 const { createFrameStore, encodeBgrPng, readRuntimeFrame } = require('./frames.cjs');
+const { neutralReceipt, mergeNeutral } = require('./src/automation-controller.cjs');
 
 const VIDEO_APIS = new Set(['mf', 'dshow', 'auto', 'obs']);
 const BUTTONS = new Set('A B X Y L R ZL ZR MINUS PLUS LCLICK RCLICK HOME CAPTURE UP DOWN LEFT RIGHT UP_LEFT UP_RIGHT DOWN_LEFT DOWN_RIGHT'.split(' '));
@@ -18,9 +19,10 @@ function notify(callback, ...args) {
 function installSequenceApi(controller) {
   controller.sequence = async args => {
     let operation, timeout, resolve;
+    const connectionGeneration = controller.getConnectionGeneration?.();
     const completions = new Map();
     const completed = new Promise(wake => { resolve = wake; });
-    const offline = error => resolve({ status: 'failed', message: messageOf(error) });
+    const offline = error => resolve({ status: 'failed', code: error?.code || 'CONTROLLER_LOST', message: messageOf(error) });
     const onEvent = event => {
       if (event.event !== 'controller.action.done') return;
       if (operation === undefined) completions.set(event.operation, event);
@@ -36,7 +38,10 @@ function installSequenceApi(controller) {
         controller.terminate();
       }, Math.min(deadline, 2_147_483_647));
       const result = completions.get(operation) ?? await completed;
-      if (result.status !== 'completed') throw deviceError('CONTROLLER_ACTION', result.message || '伊机控动作已取消。');
+      if (result.status !== 'completed') throw Object.assign(
+        deviceError(result.code || 'CONTROLLER_ACTION', result.message || '伊机控动作已取消。'),
+        { operationId: operation, ...(result.neutralReceipt && { controllerNeutral: neutralReceipt(result, { operationId: operation, connectionGeneration }) }) },
+      );
       return result;
     } finally {
       clearTimeout(timeout);
@@ -84,6 +89,9 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
   const controller = installSequenceApi(createClient('controller'));
   const frames = createFrameStore(frameOptions);
   let videoState = { status: 'disconnected' }, easycon = { status: 'disconnected' };
+  let videoGeneration = 0, controllerGeneration = 0;
+  const getDeviceGenerations = () => ({ videoGeneration, controllerGeneration });
+  controller.getConnectionGeneration = () => controllerGeneration;
   let savedVideo = videoPreference ? { ...videoPreference } : undefined;
   let cameraList = [], ports = [], listApi = savedVideo?.api ?? 'auto', listVersion = 0;
   let videoAttempt, lastVideo = savedVideo, videoInfo, videoStarted = false, videoTimer, framePump;
@@ -139,7 +147,8 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
       frames.setSource(undefined);
     }
     const lost = videoInfo && state.status !== 'connected';
-    if (lost) videoInfo = undefined;
+    if (lost) { ++videoGeneration; videoInfo = undefined; }
+    else if (state.status === 'connected' && videoState.status !== 'connected') ++videoGeneration;
     const changed = !sameState(videoState, state);
     videoState = state;
     if (changed) publish('device.status');
@@ -159,6 +168,7 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
       clearInterval(controllerTimer);
       controllerTimer = undefined;
     }
+    if (lost || (state.status === 'connected' && easycon.status !== 'connected')) ++controllerGeneration;
     if (lost || (!controllerBusy && busy)) clearManual();
     if (lost) publishOutput();
     controllerBusy = busy;
@@ -356,6 +366,7 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
     await Promise.all([videoLost, videoReaping]);
     ensureOpen();
     lastVideo = { device: selection.label, id: selection.id, api };
+    ++videoGeneration;
     videoAttempt = { ...selection, device: selection.label, api };
     const attempt = videoAttempt;
     videoStarted = true;
@@ -376,15 +387,29 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
 
   async function stopController() {
     const { port } = easycon;
+    const connectionGeneration = controllerGeneration;
+    const wasConnected = easycon.status === 'connected';
+    let receipt = { status: 'notNeeded' };
     controllerAttempt = undefined;
     updateController({ status: 'disconnected', ...(port !== undefined ? { port } : {}) });
-    if (!controllerStarted) return;
+    if (!controllerStarted) return wasConnected ? neutralReceipt(undefined, { connectionGeneration,
+      error: deviceError('CONTROLLER_LOST', '伊机控已断开，无法确认按键释放。') }) : receipt;
     try {
-      try { await controller.call('controller.stop', {}, 3_000); }
-      finally { if (controllerStarted) await controller.call('controller.disconnect', {}, 3_000); }
+      let stopError;
+      try { receipt = neutralReceipt(await controller.call('controller.stop', {}, 3_000), { connectionGeneration }); }
+      catch (error) { stopError = error; receipt = neutralReceipt(undefined, { error, connectionGeneration }); }
+      if (controllerStarted) {
+        const result = await controller.call('controller.disconnect', {}, 3_000);
+        if (result?.neutralReceipt) receipt = mergeNeutral(receipt, neutralReceipt(result, { connectionGeneration }));
+      }
+      if (stopError) throw stopError;
+      if (wasConnected) notify(emit, { type: 'controller.neutral', receipt });
+      return receipt;
     } catch (error) {
+      receipt = neutralReceipt(undefined, { error, connectionGeneration });
+      notify(emit, { type: 'controller.neutral', receipt });
       await controller.close().catch(() => {});
-      throw error;
+      throw Object.assign(error, { controllerNeutral: receipt });
     } finally {
       controllerStarted = false;
       await controllerLost;
@@ -402,6 +427,7 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
     await controllerLost;
     ensureOpen();
     lastPort = port;
+    ++controllerGeneration;
     controllerAttempt = { port };
     controllerStarted = true;
     updateController({ status: 'connecting', port });
@@ -456,9 +482,13 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
   }
 
   async function releaseManual() {
-    if ((!manualButtons.size && !manualSticks.size) || easycon.status !== 'connected' || controllerBusy) return;
-    await controller.call('controller.reset');
+    if ((!manualButtons.size && !manualSticks.size) || easycon.status !== 'connected' || controllerBusy) return { status: 'notNeeded' };
+    const connectionGeneration = controllerGeneration;
+    const result = await controller.call('controller.reset');
+    const receipt = neutralReceipt(result, { connectionGeneration });
     clearManual();
+    notify(emit, { type: 'controller.neutral', receipt });
+    return receipt;
   }
 
   function selectionFor(payload, previous) {
@@ -514,7 +544,7 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
     return closePromise;
   }
 
-  return { request, refresh, getState, getVideo, videoDescriptor: getVideo, controller, frames, close };
+  return { request, refresh, getState, getVideo, getDeviceGenerations, videoDescriptor: getVideo, controller, frames, close };
 }
 
 module.exports = { createDevices };

@@ -172,6 +172,28 @@ async function testAutomation({ main, ready, rpc, js, subscribe, waitFor, Browse
   assert.equal(await evaluate(`${events('naming.result', `e.result.runId === ${JSON.stringify(interruptedId)} || e.result.runId === ${JSON.stringify(retryId)}`)}.length`), 0);
   await call('devices.disconnectEasyCon');
   console.log('PASS 自动 TID 断开时停止，重连后可开启新任务，旧轮未补发取名');
+
+  await call('devices.reconnectEasyCon');
+  const { runId: closingHunt } = await call('hunt.start', { config: hunt });
+  await waitCapture(closingHunt, 'seed', 40);
+  await evaluate('window.desktop.openPreview()');
+  const closingPreview = await waitFor(() => BrowserWindow.getAllWindows().find(window => window !== main), '定点关闭测试预览');
+  await waitFor(() => js(closingPreview, `Boolean(window.desktop && location.hash === '#/preview')`), '预览加载完成');
+  const received = [];
+  const send = main.webContents.send.bind(main.webContents);
+  main.webContents.send = (channel, value) => {
+    if (channel === 'backend:event' && ['run.stopped', 'device.status'].includes(value.event.type)) received.push(value.event);
+    return send(channel, value);
+  };
+  const windowsClosed = Promise.all([main, closingPreview].map(window => new Promise(resolve => window.once('closed', resolve))));
+  main.close();
+  await windowsClosed;
+  const stopped = received.find(item => item.type === 'run.stopped' && item.report.runId === closingHunt);
+  assert.equal(stopped?.report.inputsStopped, true);
+  assert.ok(stopped.report.controllerNeutral?.status);
+  assert.ok(received.some(item => item.type === 'device.status' && item.devices.video.status === 'disconnected' &&
+    item.devices.easycon.status === 'disconnected'));
+  console.log('PASS 自动定点捕获时关闭主窗，任务、视频、手柄和独立预览完成收尾');
 }
 
 module.exports = { testAutomation };

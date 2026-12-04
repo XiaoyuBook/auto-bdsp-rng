@@ -39,7 +39,12 @@ function LogView({ initialRun, initialRound, initialSource }: { initialRun?: str
   const [level, setLevel] = useState<LogLevel>('');
   const [afterId, setAfterId] = useState<number>();
   const [page, setPage] = useState(0);
-  const [settings, setSettings] = useState<LogSettings>();
+  const [loadedSettings, setSettings] = useState<LogSettings>();
+  const liveSettings = useStore((s) => s.logSettings);
+  const settings = liveSettings ?? loadedSettings;
+  const [exportId, setExportId] = useState<string>();
+  const activity = useStore((s) => s.activity);
+  const savingExport = activity.blockers.some((item) => item.id === exportId && item.stage === 'saving');
   const [savingSettings, setSavingSettings] = useState(false);
   const [pending, setPending] = useState(false);
   const list = useRef<HTMLDivElement>(null);
@@ -159,7 +164,9 @@ function LogView({ initialRun, initialRound, initialSource }: { initialRun?: str
     setError('');
     try {
       if (isDesktop) {
-        const result = await api().request('logs.export', query);
+        const operationId = crypto.randomUUID();
+        setExportId(operationId);
+        const result = await api().request('logs.export', { ...query, operationId });
         if ('path' in result) toast(`已导出 ${fmtInt(result.rows)} 条日志`, 'good');
       } else {
         downloadText('会话日志.txt', formatLogs(rows), 'text/plain;charset=utf-8');
@@ -167,6 +174,7 @@ function LogView({ initialRun, initialRound, initialSource }: { initialRun?: str
     } catch (err) {
       setError(errorText(err));
     } finally {
+      setExportId(undefined);
       setPending(false);
     }
   };
@@ -177,7 +185,10 @@ function LogView({ initialRun, initialRound, initialSource }: { initialRun?: str
       <span className="dim" role="status">{showingQuery ? `${fmtInt(rows.length)} 条日志` : queryError ? '查询失败' : '正在查询…'}</span>
       <span className="sp" />
       <button className="btn sm" disabled={!showingQuery || !rows.length || pending} onClick={() => void copyLogs()}><I.copy s={13} />复制筛选结果</button>
-      <button className="btn sm" disabled={!showingQuery || !rows.length || pending} onClick={() => void exportLogs()}><I.download s={13} />导出筛选结果</button>
+      <button className="btn sm" disabled={!showingQuery || !rows.length || pending || activity.mode !== 'normal'} onClick={() => void exportLogs()}><I.download s={13} />导出筛选结果</button>
+      {exportId && (savingExport ? <span role="status">保存中</span> : <button className="btn sm" onClick={() => {
+        void api().request('logs.cancelTransfer', { operationId: exportId }).catch((err: unknown) => setError(errorText(err)));
+      }}>取消准备</button>)}
     </div>}>
     <div className="full-log-body">
       <div className="row wrap full-log-filters">
@@ -212,7 +223,11 @@ function LogView({ initialRun, initialRound, initialSource }: { initialRun?: str
         {afterId !== undefined && <button className="btn sm" onClick={() => { setAfterId(undefined); setPage(0); }}>恢复显示</button>}
         <button className="btn sm" disabled={pending} title="只清空当前窗口的显示" onClick={() => void clearView()}>清空视图</button>
       </div>
-      {(error || queryError || settings?.error) && <div className="callout warn" role="alert">{error || queryError || settings?.error}</div>}
+      {(error || queryError) && <div className="callout warn" role="alert">{error || queryError}</div>}
+      {(settings?.writeError || settings?.error) && <div className="callout warn" role="alert">
+        {settings.writeError ?? settings.error}<button className="btn xs" disabled={savingSettings} onClick={() => void saveAuto(true)}>恢复自动保存</button>
+      </div>}
+      {settings?.retentionWarning && <div className="callout warn" role="status">{settings.retentionWarning}{settings.autoSave && '。当日日志仍正常写入。'}</div>}
       <div className="tbl-wrap full-log-list" ref={list} data-testid="log-modal-list">
         {visible.map((entry) => <FullLogLine key={entry.id} entry={entry} />)}
         {showingQuery && !visible.length && <div className="empty">{afterId !== undefined ? '没有符合条件的新日志' : '没有符合条件的日志'}</div>}

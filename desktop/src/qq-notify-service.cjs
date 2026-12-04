@@ -45,21 +45,52 @@ function digest(algorithm, bytes) {
   return createHash(algorithm).update(bytes).digest('hex');
 }
 
+const TID_TERMINALS = Object.freeze({
+  named: ['onCompleted', '取名完成', '已完成'],
+  noCandidate: ['onCompleted', '搜索结束', '无候选'],
+  captureExhausted: ['onFailed', '测种失败', '失败'],
+  missedTrigger: ['onFailed', '错过取名触发帧', '失败'],
+  userStopped: ['onStopped', '手动停止', '已停止'],
+  deviceLost: ['onFailed', '设备连接已中断', '失败'],
+  scriptError: ['onFailed', '任务异常', '失败'],
+});
+
+function neutralWarning(receipt) {
+  if (receipt?.status !== 'unconfirmed' && receipt?.status !== 'failed') return '';
+  return [receipt.status === 'failed' ? '控制器中性释放失败。' : '控制器中性状态未确认。', receipt.reason, receipt.guidance]
+    .filter(Boolean).join(' ');
+}
+
+function tidTerminal(report, kind) {
+  if (kind !== 'tid' && report.kind !== 'tid' && !report.runId?.startsWith('TID-')) return null;
+  const outcome = report.tidOutcome ?? report.outcome;
+  let state = Object.hasOwn(TID_TERMINALS, outcome) ? TID_TERMINALS[outcome] : null;
+  if (!state && Object.hasOwn(TID_TERMINALS, report.code)) state = TID_TERMINALS[report.code];
+  if (!state && report.code === 'user') state = TID_TERMINALS.userStopped;
+  if (!state && report.code === 'completed') {
+    if (report.title?.includes('取名')) state = TID_TERMINALS.named;
+    else if (report.title?.includes('测种')) state = TID_TERMINALS.captureExhausted;
+    else state = TID_TERMINALS.noCandidate;
+  }
+  return state;
+}
+
 function getTerminalEvent(event, kind, now, target) {
-  if (event.type === 'naming.result' && event.result?.status === 'done') {
+  if (event.type === 'naming.result' && event.result?.status === 'done' && kind !== 'tid') {
     return { id: event.result.runId, key: 'onCompleted', title: '取名完成', task: '自动 TID 乱数',
       outcome: '已完成', target: `TID ${String(event.result.targetTid).padStart(6, '0')}`, detail: event.result.detail, now };
   }
   if (event.type !== 'run.stopped' || !event.report?.code) return null;
-  const { runId, code, title, detail, evidence } = event.report;
-  const tid = kind === 'tid' || runId?.startsWith('TID-');
+  const { runId, code, title, detail, evidence, controllerNeutral } = event.report;
+  const tid = kind === 'tid' || event.report.kind === 'tid' || runId?.startsWith('TID-');
   const task = tid ? '自动 TID 乱数' : kind === 'starter' ? '御三家乱数' : '自动定点乱数';
-  const state = code === 'user' ? ['onStopped', '手动停止', '已停止']
+  const state = tidTerminal(event.report, kind) ?? (code === 'user' ? ['onStopped', '手动停止', '已停止']
     : ['shinyFound', 'starterShiny', 'reverseGuard', 'completed'].includes(code) ? ['onCompleted', '任务完成', '已完成']
-      : ['onFailed', '任务异常', '失败'];
+      : ['onFailed', '任务异常', '失败']);
   const targetTid = evidence?.find(item => item.label === '目标 Display TID')?.value;
   return { id: runId, key: state[0], title: state[1], outcome: state[2], task,
-    target: targetTid ? `TID ${targetTid}` : target, detail: [title, detail].filter(Boolean).join('：'), now };
+    target: targetTid ? `TID ${targetTid}` : target,
+    detail: [[title, detail].filter(Boolean).join('：'), neutralWarning(controllerNeutral)].filter(Boolean).join(' '), now };
 }
 
 function taskText({ task, title, target, outcome, detail, now }) {
@@ -397,4 +428,4 @@ function createQqNotify({ read, save, safeStorage, nativeImage, frames, log, get
   };
 }
 
-module.exports = { createQqNotify };
+module.exports = { createQqNotify, tidTerminal, neutralWarning };

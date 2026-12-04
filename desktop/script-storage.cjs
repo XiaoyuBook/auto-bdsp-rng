@@ -224,12 +224,14 @@ function createStorage({ userData, existingRoot, legacyRoot, readOnly = false })
 
   // Native compilation eagerly reads lib/*.ecs and the video host loads ImgLabel/*.IL.
   // Make a per-run snapshot containing just regular files in those approved directories.
-  async function stage(relative) {
+  async function stage(relative, { signal } = {}) {
+    signal?.throwIfAborted();
     const parent = scriptPath(relative).split('/').slice(0, -1);
     await fs.mkdir(dataRoot, { recursive: true });
     const root = await fs.mkdtemp(path.join(dataRoot, 'script-run-'));
-    const close = () => fs.rm(root, { recursive: true, force: true });
+    const close = () => fs.rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 30 });
     try {
+      signal?.throwIfAborted();
       let totalBytes = 0;
       for (const [folder, extension] of [['lib', /\.ecs$/i], ['ImgLabel', /\.il$/i]]) {
         const subdir = [...parent, folder];
@@ -242,6 +244,7 @@ function createStorage({ userData, existingRoot, legacyRoot, readOnly = false })
         }
         const copied = new Set();
         for (const [source, parts] of sources) {
+          signal?.throwIfAborted();
           const directory = await inside(source, parts, { directory: true });
           if (!directory) continue;
           for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
@@ -251,7 +254,9 @@ function createStorage({ userData, existingRoot, legacyRoot, readOnly = false })
             if (!entry.isFile() || copied.has(name)) continue;
             const safeFile = await inside(source, [...parts, entry.name]);
             if (!safeFile) continue;
+            signal?.throwIfAborted();
             const bytes = await readFile(safeFile, folder === 'lib' ? MAX_TEXT : 8 * MAX_TEXT);
+            signal?.throwIfAborted();
             totalBytes += bytes.length;
             if (totalBytes > 32 * MAX_TEXT || copied.size >= 2000) throw new Error('脚本的库或图像标签超过容量限制。');
             const target = path.join(root, folder);
@@ -261,6 +266,7 @@ function createStorage({ userData, existingRoot, legacyRoot, readOnly = false })
           }
         }
       }
+      signal?.throwIfAborted();
       return { root, close };
     } catch (error) {
       await close();

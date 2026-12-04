@@ -19,15 +19,20 @@ function createSession(version) {
   let logId = 0;
   const shared = new Map();
   const replayable = new Set(['frame', 'overlay', 'script.state', 'controller.output', 'capture.progress', 'capture.result', 'capture.live']);
-  const taskFields = new Set(['phase', 'progress', 'target.locked', 'capture.progress', 'tid.rows', 'naming.result']);
+  const taskFields = new Set(['phase', 'progress', 'target.locked', 'capture.progress', 'tid.rows', 'naming.result', 'search.snapshot']);
   let task;
 
   function retainTask(event) {
-    if (event.type === 'run.started') {
-      task = { start: event, rounds: new Map(), fields: new Map(), timeline: [], round: 1 };
+    if (event.type === 'run.preparing' || event.type === 'run.started') {
+      const preparing = event.type === 'run.preparing';
+      if (preparing && task?.start.runId === event.runId) return;
+      const preparation = task?.start.runId === event.runId ? task.start : undefined;
+      const generation = event.deviceGeneration ?? preparation?.deviceGeneration;
+      const start = generation === event.deviceGeneration ? event : { ...event, deviceGeneration: generation };
+      task = { start, rounds: new Map(), fields: new Map(), timeline: [], round: preparing ? 0 : 1 };
       return;
     }
-    const data = event.summary ?? event.report ?? event.progress ?? event.item ?? event.result ?? event;
+    const data = event.summary ?? event.report ?? event.progress ?? event.item ?? event.result ?? event.snapshot ?? event;
     if (!task || (data.runId !== task.start.runId && !(event.type === 'progress.clear' && data.runId === '*'))) return;
     if (event.type === 'round.started' || event.type === 'round.updated') {
       if (event.type === 'round.started') {
@@ -49,6 +54,12 @@ function createSession(version) {
         if (task.timeline.length > 200) task.timeline.shift();
       } else if (event.type === 'progress.clear') {
         task.fields.delete('progress');
+      } else if (event.type === 'target.cleared') {
+        const roundState = task.rounds.get(data.round);
+        if (roundState && roundState.summary.lockedAdv !== undefined) {
+          task.rounds.set(data.round, { ...roundState, summary: { ...roundState.summary, lockedAdv: undefined } });
+        }
+        task.fields.set('target.locked', { sequence, event });
       } else if (taskFields.has(event.type)) {
         if (event.type === 'phase' && event.phase !== 'capture') task.fields.delete('capture.progress');
         task.fields.set(event.type, { sequence, event });
@@ -94,7 +105,7 @@ function createSession(version) {
       progressByJob.set(event.jobId, event);
     }
     if (event.type === 'preflight') shared.set(`preflight:${event.task}`, event);
-    if (event.type === 'delay.estimate') shared.set('delay.estimate', event);
+    if (event.type === 'delay.estimate' || event.type === 'app.activity' || event.type === 'logs.settings') shared.set(event.type, event);
     retainTask(event);
     const message = { sequence: ++sequence, event };
     for (const send of subscribers) send(message);
@@ -108,7 +119,7 @@ function createSession(version) {
   function snapshot() {
     const events = [hello, devices, ...progressByJob.values()];
     for (const kind of ['controller.output', 'frame', 'overlay', 'script.state', 'capture.progress', 'capture.result',
-      'capture.live', 'preflight:hunt', 'preflight:starter', 'preflight:tid', 'delay.estimate']) {
+      'capture.live', 'preflight:hunt', 'preflight:starter', 'preflight:tid', 'delay.estimate', 'app.activity', 'logs.settings']) {
       const event = shared.get(kind);
       if (event) events.push(event);
     }

@@ -59,7 +59,16 @@ function createDelaySamples(directory, { now = Date.now } = {}) {
     return operation;
   }
 
+  async function drainDelaySamples() {
+    let observed;
+    do {
+      observed = pending;
+      await observed;
+    } while (observed !== pending);
+  }
+
   return {
+    drainDelaySamples,
     async loadDelay(species) {
       await pending;
       return readSpecies(species);

@@ -4,6 +4,7 @@ const { mkdtemp, readFile, writeFile, readdir, rm } = require('node:fs/promises'
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { createTidService, formatDisplayTid, generateRows } = require('../src/tid-service.cjs');
+const { createActivityCoordinator } = require('../src/activity-coordinator.cjs');
 
 const seed = { seed0: '1111111122222222', seed1: '3333333344444444', adv: 0 };
 // Fixed oracle from Python generate_ids and predict_tid_elapsed_seconds for this Seed.
@@ -210,7 +211,7 @@ test('missed and retried rounds retain associated rows, results, logs and timeli
   assert.ok(calls.every(call => call.runId === runId));
   assert.deepEqual(eventList(events, 'round.started', 'summary').map(summary => summary.round), [1, 2]);
   const ended = eventList(events, 'round.updated', 'summary').filter(summary => summary.endedAt);
-  assert.deepEqual(ended.map(summary => [summary.round, summary.outcome, summary.lockedAdv, summary.frozen.delay]), [[1, 'missed', 4, 2], [2, 'named', 4, 2]]);
+  assert.deepEqual(ended.map(summary => [summary.round, summary.outcome, summary.lockedAdv, summary.frozen.delay]), [[1, 'missedTrigger', 4, 2], [2, 'named', 4, 2]]);
   assert.deepEqual(eventList(events, 'naming.result', 'result').map(result => [result.round, result.status]), [[1, 'skippedLate'], [2, 'done']]);
   for (const [type, container] of [['timeline', 'item'], ['log', 'entry'], ['phase'], ['progress', 'progress'], ['tid.rows'], ['round.updated', 'summary'], ['naming.result', 'result'], ['run.stopped', 'report']]) {
     const payloads = eventList(events, type, container);
@@ -222,7 +223,9 @@ test('missed and retried rounds retain associated rows, results, logs and timeli
     assert.equal(formatDisplayTid(hits.rows[0].display), '065781');
   }
   service.clearRows(runId);
-  assert.deepEqual(await service.request('tid.rows', { runId, round: 1, offset: 0, limit: 1, onlyTargets: true }), { total: 0, rows: [] });
+  assert.deepEqual(await service.request('tid.rows', { runId, round: 1, offset: 0, limit: 1, onlyTargets: true }), {
+    total: 0, rows: [], viewTotal: 0, nonAdvSortLimit: 2_000_000, canSortNonAdv: true,
+  });
 });
 
 test('manual stop wakes a pending wait, suppresses all retries, and confirms stopping before stopped', async () => {
@@ -346,7 +349,7 @@ test('offline configuration survives restart and freezes values and script text 
 
 test('independent 205-row table searches across pages and transfers original rows even with only targets', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'bdsp-tid-test-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 4, retryDelay: 30 }));
   const destination = path.join(directory, 'existing.csv');
   await writeFile(destination, 'original');
   let clipboard = 'prior';
@@ -418,4 +421,150 @@ test('a cancelled large table build keeps the completed table available', async 
   await service.request('tid.table.cancelGeneration');
   await assert.rejects(building, { name: 'AbortError' });
   assert.equal((await service.request('tid.rows', { tableId: small.tableId, offset: 0, limit: 3 })).total, 3);
+});
+
+
+test('TID captures keep the original eyes and ROI across rounds and a new run reads the saved values', async () => {
+  const oldEye = 'data:image/png;base64,b2xk';
+  const newEye = 'data:image/png;base64,bmV3';
+  const saved = { kind: 'tid', templateUrl: oldEye, roi: { x: 1, y: 5, w: 64, h: 64 }, threshold: 0.7 };
+  let reads = 0;
+  const blinks = [];
+  const adapter = {
+    getSeedConfig: () => { reads++; return saved; },
+    prepareBlink: ({ roi, templateUrl, threshold }) => ({ roi, eye: templateUrl, threshold }),
+  };
+  const make = () => makeHarness({ adapter, capture: (count, args, now) => {
+    blinks.push({ ...args.blink });
+    if (count === 1) Object.assign(saved, { threshold: 0.9, templateUrl: newEye, roi: { ...saved.roi, x: 6 } });
+    return { ...seed, measuredAt: now };
+  } });
+  const beforeEdit = make();
+  await end(beforeEdit.service, { targets: [999999], range: 1, loop: { kind: 'count', count: 2 } });
+  assert.equal((await beforeEdit.stopped).outcome, 'noCandidate');
+  const afterEdit = make();
+  await end(afterEdit.service, { targets: [999999], range: 1 });
+  await afterEdit.stopped;
+  assert.equal(reads, 2);
+  assert.deepEqual(blinks.map(({ threshold, eye, roi }) => [threshold, eye, roi.x]), [[0.7, oldEye, 1], [0.7, oldEye, 1], [0.9, newEye, 6]]);
+});
+
+test('TID preparation can stop or lose a same-port generation before capture starts', async () => {
+  for (const reason of ['stop', 'reconnect']) {
+    const reading = deferred();
+    const finish = deferred();
+    const activity = createActivityCoordinator();
+    let controllerGeneration = 4;
+    const { service, events, calls, stopped } = makeHarness({ adapter: {
+      activity,
+      getDeviceGenerations: () => ({ videoGeneration: 5, controllerGeneration }),
+      async getSeedConfig() { reading.resolve(); return finish.promise; },
+    } });
+    const runId = `tid-preparing-${reason}`;
+    const result = service.request('tid.start', { runId, config: config() });
+    const rejected = assert.rejects(result);
+    assert.equal(service.ownsRun(runId), true);
+    assert.equal(activity.getSnapshot().blockers[0].kind, 'prepare');
+    await reading.promise;
+    let stopDone;
+    if (reason === 'stop') stopDone = service.stop({ runId });
+    else controllerGeneration++;
+    finish.resolve({ kind: 'tid', templateUrl: 'data:image/png;base64,YQ==', roi: { w: 64, h: 64 }, threshold: 0.7 });
+    await Promise.all([rejected, stopDone]);
+    assert.equal((await stopped).outcome, reason === 'stop' ? 'userStopped' : 'deviceLost');
+    assert.equal(calls.length, 0);
+    assert.equal(events.some(event => event.type === 'round.started'), false);
+    assert.equal(activity.getSnapshot().busy, false);
+  }
+});
+
+test('the capture retry budget is counted within the round and has an abnormal terminal outcome', async () => {
+  const attempts = [];
+  const { service, events, stopped } = makeHarness({ capture: async (_count, args) => {
+    attempts.push([args.round, args.captureAttempt]);
+    throw new Error('unstable template');
+  } });
+  await end(service, { captureRetries: 2 });
+  const report = await stopped;
+  assert.deepEqual(attempts, [[1, 1], [1, 2], [1, 3]]);
+  assert.equal(report.code, 'captureExhausted');
+  assert.equal(report.outcome, 'captureExhausted');
+  assert.equal(events.filter(event => event.type === 'round.updated').at(-1).summary.captureAttempts, 3);
+});
+
+test('naming retains controller cleanup results and records disconnect with failed release details', async () => {
+  const confirmed = { status: 'confirmed', evidence: 'deviceAck', connectionGeneration: 7 };
+  const failed = { status: 'failed', evidence: 'none', reason: '串口断开', errorCode: 'SERIAL_WRITE', guidance: '请检查伊机控连接。' };
+  const successful = makeHarness({ holdNaming: async args => { args.onNeutral(confirmed); } });
+  await end(successful.service);
+  assert.deepEqual((await successful.stopped).controllerNeutral, confirmed);
+  const cleanup = deferred();
+  const broken = makeHarness({ holdNaming: async args => {
+    await cleanup.promise;
+    args.onNeutral(failed);
+    throw Object.assign(new Error(failed.reason), { code: 'CONTROLLER_RELEASE_FAILED', controllerNeutral: failed });
+  } });
+  await end(broken.service);
+  await broken.firstAction.promise;
+  const stopping = broken.service.onDeviceLost('controller', '伊机控已断开');
+  cleanup.resolve();
+  await stopping;
+  const report = await broken.stopped;
+  assert.equal(report.outcome, 'deviceLost');
+  assert.equal(report.inputsStopped, true);
+  assert.equal(report.controllerNeutral.status, 'failed');
+  assert.equal(report.controllerNeutral.cleanupError, failed.reason);
+  assert.ok(report.controllerNeutral.guidance);
+  assert.equal(eventList(broken.events, 'round.updated', 'summary').at(-1).outcome, 'deviceLost');
+  assert.equal(eventList(broken.events, 'naming.result').length, 0);
+});
+
+test('TID sort limit exposes view metadata and keeps the completed Adv view usable', async () => {
+  const { service } = makeHarness();
+  const { tableId, canSortNonAdv, nonAdvSortLimit, viewTotal } = await service.request('tid.table.generate', {
+    ...seed, range: 2_000_000, targets: [leadingZero.display],
+  });
+  assert.deepEqual([canSortNonAdv, nonAdvSortLimit, viewTotal], [false, 2_000_000, 2_000_001]);
+  const page = { tableId, offset: 0, limit: 1 };
+  await assert.rejects(service.request('tid.rows', { ...page, sort: { key: 'tid', dir: 1 } }), {
+    code: 'TID_NON_ADV_SORT_CAP_EXCEEDED', limit: 2_000_000, viewTotal: 2_000_001,
+  });
+  assert.equal((await service.request('tid.rows', page)).rows[0].adv, 0);
+  assert.equal((await service.request('tid.rows', { ...page, onlyTargets: true })).canSortNonAdv, true);
+  await service.shutdown();
+});
+
+test('a committed TID CSV survives table replacement, cancellation and shutdown', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'bdsp-tid-export-'));
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 4, retryDelay: 30 }));
+  const destination = path.join(directory, 'export.csv');
+  const writing = deferred(), write = deferred();
+  const disk = require('node:fs/promises');
+  const activity = createActivityCoordinator();
+  const { service } = makeHarness({ adapter: {
+    activity,
+    showSaveDialog: async () => ({ filePath: destination }),
+    fileSystem: { ...disk, async rename(from, to) {
+      writing.resolve();
+      await write.promise;
+      return disk.rename(from, to);
+    } },
+  } });
+  const { tableId } = await service.request('tid.table.generate', { ...seed, range: 12 });
+  const operationId = 'tid-saving';
+  const exported = service.request('tid.table.export', { tableId, operationId });
+  await writing.promise;
+  assert.deepEqual(service.getBusyActivities().map(({ id, stage, cancellable }) => [id, stage, cancellable]), [[operationId, 'saving', false]]);
+  assert.equal(activity.acquireExclusive('install').ok, false);
+  await service.request('tid.table.generate', { ...seed, range: 1 });
+  await service.request('tid.table.cancelTransfer', { operationId });
+  let closed = false;
+  const closing = service.shutdown().then(() => { closed = true; });
+  await Promise.resolve();
+  assert.equal(closed, false);
+  write.resolve();
+  assert.deepEqual(await exported, { path: destination, rows: 13 });
+  await closing;
+  assert.equal(activity.getSnapshot().busy, false);
+  assert.equal((await readFile(destination, 'utf8')).trimEnd().split('\r\n').length, 14);
 });

@@ -1,7 +1,7 @@
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { createQqNotify } = require('./qq-notify-service.cjs');
+const { createQqNotify, tidTerminal, neutralWarning } = require('./qq-notify-service.cjs');
 const { startKeyboard } = require('./gamepad-keyboard.cjs');
 
 const PROJECT = 'XiaoyuBook/auto-bdsp-rng';
@@ -230,12 +230,22 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
     });
   }
 
+  const tidRuns = new Set();
   function onEvent(event) {
     const remote = qq.onEvent(event);
-    if (!settings.enabled) return remote;
-    if (event.type === 'run.stopped' && event.report.code !== 'user' && event.report.code !== 'completed') {
-      void showNotification(event.report.title, event.report.detail);
-    } else if (event.type === 'naming.result' && event.result.status === 'done') {
+    if (event.type === 'run.started' && event.kind === 'tid') tidRuns.add(event.runId);
+    if (event.type === 'run.stopped') {
+      const { runId, code, title, detail, controllerNeutral } = event.report;
+      const kind = tidRuns.delete(runId) ? 'tid' : undefined;
+      if (!settings.enabled) return remote;
+      const terminal = tidTerminal(event.report, kind);
+      const warning = neutralWarning(controllerNeutral);
+      if (terminal ? terminal[0] !== 'onStopped' : !['user', 'completed'].includes(code)) {
+        void showNotification(terminal?.[1] ?? title, [detail, warning].filter(Boolean).join(' '));
+      } else if (warning) {
+        void showNotification(title, [detail, warning].filter(Boolean).join(' '));
+      }
+    } else if (settings.enabled && event.type === 'naming.result' && event.result.status === 'done' && !tidRuns.has(event.result.runId)) {
       const id = String(event.result.targetTid).padStart(6, '0');
       void showNotification('取名完成', `目标 TID ${id}`);
     }

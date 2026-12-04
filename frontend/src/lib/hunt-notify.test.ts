@@ -3,6 +3,8 @@ import { SampleBackend } from '../sample/backend';
 import { applyHuntDelayUpdates, huntDelay, huntDelayUpdates, huntShinyThreshold, shinyThresholdText } from './hunt';
 import { qqResultText } from './qq';
 
+const items = <T>(result: T[] | { items: T[] }) => Array.isArray(result) ? result : result.items;
+
 beforeEach(() => vi.stubGlobal('Image', class {}));
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
@@ -13,7 +15,7 @@ describe('定点任务配置', () => {
     config.target.species = 387;
     expect(config.delay.base).toBe(100);
     config.starterAuto = true;
-    const checkDelay = async () => (await backend.request('hunt.preflight', { config })).find((item) => item.id === 'delay');
+    const checkDelay = async () => items(await backend.request('hunt.preflight', { config })).find((item) => item.id === 'delay');
     expect(await checkDelay()).toMatchObject({ status: 'ok', delay: { base: 66, nextEstimate: 66 } });
     config.starterDelaysBySpecies = { 387: { ...config.delay, base: 74, nextEstimate: 74 } };
     const saved = await backend.request('hunt.saveConfig', { config, starterDelayUpdates: config.starterDelaysBySpecies });
@@ -59,7 +61,7 @@ describe('定点任务配置', () => {
       });
     }
     const saved = await backend.request('hunt.saveConfig', { config: { ...config, target, starterAuto: true }, delayUpdates: [] });
-    const checks = await backend.request('hunt.preflight', { config: saved });
+    const checks = items(await backend.request('hunt.preflight', { config: saved }));
     expect(saved.starterDelaysBySpecies?.[393]?.base).toBe(100);
     expect(checks.find((item) => item.id === 'delay')).toMatchObject({ required: true, status: 'missing', delay: { base: 100, nextEstimate: 100 } });
   });
@@ -100,7 +102,7 @@ describe('定点任务配置', () => {
     expect(reopened.target.groups[0].natures).toEqual(['胆小']);
     expect(huntShinyThreshold(reopened, true)).toBe(6.25);
     expect(shinyThresholdText(huntShinyThreshold(reopened, false))).toBe('自动 OCR 判闪已关闭');
-    const checks = await backend.request('hunt.preflight', { config: reopened });
+    const checks = items(await backend.request('hunt.preflight', { config: reopened }));
     expect(checks.some((item) => item.id === 'shinyDialog')).toBe(false);
     expect(checks.some((item) => item.id === 'reverseOcr')).toBe(true);
   });

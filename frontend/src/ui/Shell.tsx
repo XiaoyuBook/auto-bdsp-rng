@@ -1,7 +1,7 @@
 import { scoreView } from './MatchScore';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Commands, ControllerKeyboard, ControllerStick, LinkStatus, LogEntry, LogSource, VideoState } from '../contract/types';
-import { api, etaNow, navigate, openLog, refreshDevices, savePreferences, setUi, shallow, toast, useStore, getState, setState, type Page } from '../store';
+import { api, etaNow, navigate, openLog, refreshDevices, savePreferences, setUi, taskStopping, shallow, toast, useStore, getState, setState, type Page } from '../store';
 import { I, Spinner } from './icons';
 import { Popover, Seed, useNow, Modal, Seg } from './common';
 import { QqNotifyPanel } from './QqNotifyPanel';
@@ -140,11 +140,11 @@ function RunBeacon() {
   const pageOfTask = task.kind === 'tid' ? 'tid' : 'hunt';
   const total = p ? Math.max(1, p.triggerAdv - p.waitStartAdv) : 1;
   const done = p ? Math.min(1, Math.max(0, (p.currentAdv - p.waitStartAdv) / total)) : 0;
-  const cls = task.status === 'stopping' ? 'stopping' : task.status === 'stopped' ? 'stopped' : '';
-  const label = task.status === 'stopping' ? '正在停止…' : task.status === 'stopped' ? task.report?.title ?? '已停止' : `第 ${task.round} 轮 · ${task.phaseLabel}`;
+  const cls = taskStopping(task) ? 'stopping' : task.status === 'stopped' ? 'stopped' : '';
+  const label = taskStopping(task) ? '正在停止…' : task.status === 'preparing' ? '正在准备…' : task.status === 'stopped' ? task.report?.title ?? '已停止' : `第 ${task.round} 轮 · ${task.phaseLabel}`;
   return (
     <button className={'beacon ' + cls} onClick={() => navigate(pageOfTask)} title="回到任务" data-testid="beacon">
-      {task.status === 'running' ? <span className="dot sig" style={{ animation: 'blink 1.4s infinite' }} /> : task.status === 'stopping' ? <Spinner s={12} /> : <I.warn s={14} className="gold" />}
+      {task.status === 'running' ? <span className="dot sig" style={{ animation: 'blink 1.4s infinite' }} /> : taskStopping(task) || task.status === 'preparing' ? <Spinner s={12} /> : <I.warn s={14} className="gold" />}
       <span className="ph-t">{task.kind === 'tid' ? 'TID' : task.kind === 'starter' ? '御三家' : '定点'} · {label}</span>
       {p && task.status === 'running' && <span className="cd mono">{fmtDuration(eta)}</span>}
       {task.status === 'running' && task.capture && task.phase === 'capture' && <span className="cd mono">{task.capture.done}/{task.capture.total}</span>}
@@ -432,16 +432,17 @@ export function LogLine({ l, withRound }: { l: LogEntry; withRound?: boolean }) 
 // ───────────────────────── 弹窗 ─────────────────────────
 const UPDATE_LABELS = {
   idle: '', checking: '正在检查版本', downloading: '正在下载', verifying: '正在校验',
-  staged: '校验通过，等待重启', installing: '正在重启并替换程序', updated: '新版启动已确认', rolledBack: '已回滚到旧版', error: '更新失败',
+  staged: '校验通过，等待重启', installing: '正在重启并替换程序', trialChecking: '正在验证新版运行环境', updated: '新版启动已确认', rolledBack: '已回滚到旧版', error: '更新失败',
 };
 
 export function UpdateModal() {
   const status = useStore((s) => s.updateStatus);
+  const activity = useStore((s) => s.activity);
   const [result, setResult] = useState<Commands['app.checkUpdate']['res'] | null>(null);
   const [autoCheck, setAutoCheck] = useState<boolean | null>(null);
   const [error, setError] = useState('');
   const [pending, setPending] = useState('');
-  const busy = !!pending || ['checking', 'downloading', 'verifying', 'installing'].includes(status.phase);
+  const busy = !!pending || ['checking', 'downloading', 'verifying', 'installing', 'trialChecking'].includes(status.phase);
   const act = async (operation: string, run: () => Promise<void>) => {
     setPending(operation);
     setError('');
@@ -468,7 +469,7 @@ export function UpdateModal() {
         <button className="btn" disabled={busy} onClick={check}>检查更新</button>
         {mayDownload && status.phase !== 'staged' && <button className="btn primary" disabled={busy} onClick={() => stage('auto')}>下载更新</button>}
         {mayDownload && (status.phase !== 'staged' || status.mode !== 'full') && <button className="btn" disabled={busy} onClick={() => stage('full')}>下载完整 ZIP</button>}
-        {status.phase === 'staged' && <button className="btn primary" disabled={busy} onClick={() => act('install', async () => {
+        {status.phase === 'staged' && <button className="btn primary" disabled={busy || activity.busy} onClick={() => act('install', async () => {
           const response = await api().request('app.installUpdate', {});
           if (response.cancelled) toast('已取消重启，可稍后安装');
           else if (!response.ok) setError('未能启动更新安装。');
@@ -484,6 +485,11 @@ export function UpdateModal() {
           {status.mode && <span>{status.mode === 'full' ? '完整 ZIP' : '增量更新'}</span>}
           {status.progress !== undefined && <progress max={1} value={status.progress} aria-label="下载进度" />}
           {status.message && <span>{status.message}</span>}</div>
+        </div>}
+        {activity.blockers.length > 0 && <div className="callout" role="status">
+          <div className="col"><b>等待当前操作完成</b>{activity.blockers.map((item) => <span key={item.id}>
+            {item.label} · {item.stage === 'saving' ? '保存中' : item.stage === 'preparing' ? '准备中' : '运行中'}{item.cancellable ? ' · 可取消' : ''}
+          </span>)}</div>
         </div>}
         {(error || (pending === '' && result?.error)) && <div className="callout warn" role="alert">{error || result?.error}</div>}
         {result && !result.error && <>

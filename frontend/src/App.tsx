@@ -42,6 +42,9 @@ function applyScene(id: string) {
 
 export function App() {
   const [booted, setBooted] = useState(false);
+  const [preferencesLoaded, setPreferencesLoaded] = useState(false);
+  const snapshotVersion = useStore((s) => s.connected && !s.sample ? s.version : '');
+  const readinessSent = useRef(false);
   const preview = location.hash === '#/preview';
   useEffect(() => {
     if (desktopBackend) {
@@ -69,14 +72,22 @@ export function App() {
     return off;
   }, [preview]);
   useEffect(() => {
-    if (!booted) return;
+    if (!booted || (isDesktop && preview)) return;
     let active = true;
     const original = getState().preferences;
     api().request('prefs.get', {}).then((preferences) => {
-      if (active) setState((state) => state.preferences === original ? { preferences } : {});
+      if (active) {
+        setState((state) => state.preferences === original ? { preferences } : {});
+        setPreferencesLoaded(true);
+      }
     }).catch((error: unknown) => { if (active) toast(`无法读取窗口偏好：${error instanceof Error ? error.message : String(error)}`, 'error'); });
     return () => { active = false; };
-  }, [booted]);
+  }, [booted, preview]);
+  useEffect(() => {
+    if (!isDesktop || preview || !booted || !preferencesLoaded || !snapshotVersion || readinessSent.current) return;
+    readinessSent.current = true;
+    void api().request('app.rendererReady', { version: snapshotVersion }).catch(() => {});
+  }, [booted, preview, preferencesLoaded, snapshotVersion]);
   if (!booted) return null;
   return preview ? <PreviewWindow /> : <Shell />;
 }
@@ -93,6 +104,7 @@ function RuntimeStatus() {
 }
 
 function Shell() {
+  const activity = useStore((s) => s.activity);
   const { page, modal, framing, videoOpen, toasts } = useStore((s) => ({ page: s.nav.page, modal: s.ui.modal, framing: s.framing, videoOpen: s.ui.videoOpen, toasts: s.toasts }), shallow);
   const wide = useMedia('(min-width: 1180px)');
   const collapsed = useStore((s) => s.preferences?.monitorCollapsed ?? isDesktop);
@@ -126,6 +138,9 @@ function Shell() {
   return (
     <div className="shell">
       <TopBar onScene={sampleBackend ? applyScene : undefined} onPreview={openPreview} monitorOpen={monitorOpen} onToggleMonitor={() => toggleMonitor(!monitorOpen)} />
+      {activity.mode === 'shuttingDown' && <div className="callout" role="status">
+        正在关闭程序{activity.blockers.length > 0 && `，等待${activity.blockers.map((item) => item.stage === 'saving' ? `${item.label}保存完成` : item.label).join('、')}`}
+      </div>}
       <Rail />
       <div className={'body ' + (docked ? 'with-mon' : '')} style={docked ? { gridTemplateColumns: `minmax(0, 1fr) ${canvasBusy ? Math.min(mon.width, 320) : mon.width}px` } : undefined}>
         <div className="main-wrap">
@@ -185,15 +200,12 @@ function PreviewWindow() {
   const frame = useStore((s) => s.frame);
   const o = useStore((s) => s.overlay);
   const live = useStore((s) => s.task?.status !== 'running' && s.captureLive?.active ? s.captureLive : null);
-  const preferences = useStore((s) => s.preferences);
-  const [saving, setSaving] = useState(false);
-  const update = async (patch: Parameters<typeof savePreferences>[0]) => {
-    setSaving(true);
-    try { await savePreferences(patch); } finally { setSaving(false); }
-  };
+  const initialRegions = useStore((s) => s.preferences?.previewShowRegions ?? true);
+  const [regions, setRegions] = useState<boolean>();
+  const showRegions = regions ?? initialRegions;
   const sv = scoreView(o.matchScore, o.threshold, o.matchReason);
   const matchRects = [];
-  if (preferences?.previewShowRegions !== false) {
+  if (showRegions) {
     if (o.matchRoi) matchRects.push({ id: 'roi', rect: o.matchRoi, color: '#4fd8c4', label: '眼睛 ROI', dashed: true });
     if (o.matchAt) matchRects.push({ id: 'match', rect: o.matchAt, color: sv.tone === 'good' ? '#63d68e' : '#ff6b6b', thin: true });
   }
@@ -204,8 +216,7 @@ function PreviewWindow() {
         <div className="ovl tr"><span className="pill" title={sv.title}><span className={sv.cls}>{sv.text}</span> / {o.threshold !== undefined ? o.threshold.toFixed(2) : '—'}</span> {sample && !isDesktop && <span className="sample-badge" style={{ height: 20 }}>样例数据</span>}</div>
       </VideoStage>
       <div className="preview-controls row wrap">
-        {isDesktop && <button className="btn sm" aria-pressed={preferences?.previewAlwaysOnTop ?? false} disabled={!preferences || saving} onClick={() => update({ previewAlwaysOnTop: !preferences?.previewAlwaysOnTop })}>置顶</button>}
-        <button className="btn sm" aria-pressed={preferences?.previewShowRegions ?? true} disabled={!preferences || saving} onClick={() => update({ previewShowRegions: !preferences?.previewShowRegions })}>显示识别框</button>
+        <button className="btn sm" aria-pressed={showRegions} onClick={() => setRegions(!showRegions)}>显示识别框</button>
       </div>
       {isDesktop && <div style={{ position: 'absolute', top: 32, left: 0, right: 0 }}><RuntimeStatus /></div>}
       <div className="toasts" aria-live="polite"><PreviewToasts /></div>

@@ -3,6 +3,26 @@ const wait = duration_ms => ({ kind: 'wait', duration_ms });
 const tap = (key, duration) => [{ kind: 'button', key, down: true }, wait(duration), { kind: 'button', key, down: false }];
 const starterSlots = new Map([[387, 0], [390, 1], [393, 2]]);
 const errorWithCode = (code, message, options) => Object.assign(new Error(message, options), { code });
+const RELEASE_GUIDANCE = '请检查伊机控连接，并在游戏中确认所有按键和摇杆已回到中性。';
+
+function neutralReceipt(result, { error, operationId, connectionGeneration } = {}) {
+  const raw = result?.neutralReceipt;
+  const evidence = ['deviceAck', 'serialWrite'].includes(raw?.evidence) ? raw.evidence : 'none';
+  const status = error || raw?.ok === false ? 'failed' : raw?.ok === true && evidence === 'deviceAck' ? 'confirmed' : 'unconfirmed';
+  const reason = error?.message || raw?.error || (status === 'unconfirmed'
+    ? evidence === 'serialWrite' ? '中性报告已写入串口，未收到设备确认。' : '运行时未提供设备中性确认。' : undefined);
+  const generation = connectionGeneration ?? raw?.connectionGeneration;
+  return { status, evidence, ...(reason && { reason }), ...((error?.code || raw?.code) && { errorCode: error?.code || raw.code }),
+    ...(operationId && { operationId }), ...(generation !== undefined && { connectionGeneration: generation }),
+    ...(status !== 'confirmed' && { guidance: RELEASE_GUIDANCE }) };
+}
+
+function mergeNeutral(previous, current) {
+  if (!current || current.status === 'notNeeded') return previous ?? { status: 'notNeeded' };
+  if (previous?.status === 'failed') return previous;
+  return current;
+}
+
 
 function actionsFor(method, speciesId, { action, durationMs = 100 } = {}) {
   if (method === 'keepalive') return tap('L', 50);
@@ -36,10 +56,13 @@ function abortError(reason) {
   return errorWithCode('ABORT_ERR', message || '自动控制动作已停止。', reason instanceof Error ? { cause: reason } : undefined);
 }
 
-function createAutomationController({ controller, speciesId, signal, isCurrent = () => true, onDiagnostic = () => {} }) {
+function createAutomationController({ controller, speciesId, signal, isCurrent = () => true, onDiagnostic = () => {},
+  getConnectionGeneration = controller.getConnectionGeneration, expectedGeneration = getConnectionGeneration?.(), onNeutral = () => {} }) {
   let active;
   let closed = false;
   let closeTask;
+  let receipt = { status: 'notNeeded' };
+  const generationMatches = () => expectedGeneration === undefined || getConnectionGeneration?.() === expectedGeneration;
   const hasChild = 'child' in controller;
 
   const diagnostic = (action, actions, status, started, error) => {
@@ -50,20 +73,34 @@ function createAutomationController({ controller, speciesId, signal, isCurrent =
   };
 
   function assertCurrent(job) {
+    if (!generationMatches()) throw errorWithCode('CONTROLLER_LOST', '伊机控连接已更换，自动控制动作已停止。');
     if (job.aborted || closed || signal?.aborted || !isCurrent()) {
       throw abortError(job.reason ?? signal?.reason);
     }
   }
 
   function sameConnection(job) {
-    return !hasChild || Boolean(job.child && controller.child === job.child && !job.child.killed);
+    return generationMatches() && (!hasChild || Boolean(job.child && controller.child === job.child && !job.child.killed));
+  }
+
+  function publishReceipt(job, result, error) {
+    const next = neutralReceipt(result, { error, operationId: job.operationId, connectionGeneration: expectedGeneration });
+    receipt = mergeNeutral(receipt, next);
+    try { onNeutral(next); } catch { /* Receipt observers cannot interrupt release. */ }
+    return next;
+  }
+
+  async function finishLease(job, method, params) {
+    let next;
+    try {
+      if (!sameConnection(job)) throw errorWithCode('CONTROLLER_LOST', '伊机控已断开，无法确认按键释放。');
+      next = publishReceipt(job, await controller.call(method, params, 3_000));
+    } catch (error) { next = publishReceipt(job, undefined, error); }
+    if (next.status === 'failed') throw Object.assign(errorWithCode('CONTROLLER_RELEASE_FAILED', next.reason), { controllerNeutral: next });
   }
 
   function stopSequence(job) {
-    if (!sameConnection(job)) {
-      return Promise.reject(errorWithCode('CONTROLLER_LOST', '伊机控已断开，无法确认按键释放。'));
-    }
-    return controller.call('controller.stop', {}, 3_000);
+    return finishLease(job, 'controller.stop', {});
   }
 
   function cancel(job, reason, scriptOnly = false) {
@@ -92,8 +129,18 @@ function createAutomationController({ controller, speciesId, signal, isCurrent =
         assertCurrent(job);
         if (!job.scriptStopped) {
           job.sending = true;
-          try { await controller.sequence({ owner: job.owner, actions }); }
-          finally { job.sending = false; }
+          try {
+            const result = await controller.sequence({ owner: job.owner, actions });
+            job.operationId = result?.operation;
+            if (result?.neutralReceipt) publishReceipt(job, result);
+          } catch (error) {
+            job.operationId = error.operationId;
+            if (error.controllerNeutral) {
+              receipt = mergeNeutral(receipt, error.controllerNeutral);
+              try { onNeutral(error.controllerNeutral); } catch { /* Observational. */ }
+            }
+            throw error;
+          } finally { job.sending = false; }
         }
       }
     } catch (cause) {
@@ -102,15 +149,14 @@ function createAutomationController({ controller, speciesId, signal, isCurrent =
       if (job.stopTask) cleanupError = await job.stopTask;
       if (job.owner && (!job.stopTask || cleanupError)) {
         try {
-          if (!sameConnection(job)) throw errorWithCode('CONTROLLER_LOST', '伊机控已断开，无法确认按键释放。');
-          await controller.call('controller.release', { owner: job.owner }, 3_000);
+          await finishLease(job, 'controller.release', { owner: job.owner });
         } catch (cause) {
           cleanupError ??= cause;
         }
       }
     }
     if (cleanupError) {
-      const failure = errorWithCode('CONTROLLER_RELEASE_FAILED', `伊机控未能确认中性释放：${cleanupError.message}`, { cause: cleanupError });
+      const failure = Object.assign(errorWithCode('CONTROLLER_RELEASE_FAILED', `伊机控未能确认中性释放：${cleanupError.message}`, { cause: cleanupError }), { controllerNeutral: receipt });
       diagnostic(name, actions, 'failed', started, failure);
       throw failure;
     }
@@ -173,7 +219,7 @@ function createAutomationController({ controller, speciesId, signal, isCurrent =
     return closeTask;
   }
 
-  return { request, stopScript, close, get busy() { return Boolean(active); } };
+  return { request, stopScript, close, get neutralReceipt() { return receipt; }, get busy() { return Boolean(active); } };
 }
 
-module.exports = { createAutomationController };
+module.exports = { createAutomationController, neutralReceipt, mergeNeutral, RELEASE_GUIDANCE };

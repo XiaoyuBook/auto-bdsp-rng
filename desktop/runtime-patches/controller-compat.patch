@@ -1,0 +1,137 @@
+diff --git a/runtime/src/controller.cpp b/runtime/src/controller.cpp
+--- a/runtime/src/controller.cpp
++++ b/runtime/src/controller.cpp
+@@ -83,6 +83,29 @@
+     send(); emit_state();
+ }
+ void ControllerService::neutral() { report_={}; directions_.clear(); if(state_.value("status","")=="connected") send(); emit_state(); }
++// The legacy EasyCon firmware does not acknowledge individual reports. A
++// completed serial write is transport evidence only, not a device acknowledgement.
++template<class SendNeutral>
++static Json neutral_receipt(bool connected, bool mock, uint64_t generation, SendNeutral send_neutral) {
++    Json receipt={{"attempted",connected},{"ok",false},{"evidence","none"},{"connectionGeneration",generation}};
++    if(!connected) {
++        receipt["code"]="NOT_CONNECTED";
++        receipt["error"]="伊机控已断开，无法释放输入";
++        return receipt;
++    }
++    try {
++        send_neutral();
++        receipt["ok"]=true;
++        receipt["evidence"]=mock ? "none" : "serialWrite";
++    } catch(const Error& error) {
++        receipt["code"]=error.code;
++        receipt["error"]=error.what();
++    } catch(const std::exception& error) {
++        receipt["code"]="NEUTRAL_RELEASE";
++        receipt["error"]=error.what();
++    }
++    return receipt;
++}
+ void ControllerService::stop_actions() {
+     cancelled_=true; wake_.notify_all();
+     if(actions_.joinable()) actions_.join();
+@@ -95,7 +118,12 @@
+     state_={{"status","idle"}}; emit_state();
+ }
+ ControllerService::~ControllerService() { disconnect(); }
+-void ControllerService::emergency_release() { stop_actions(); std::lock_guard lock(mutex_); try { neutral(); } catch(...) {} }
++void ControllerService::emergency_release() {
++    stop_actions(); std::lock_guard lock(mutex_);
++    auto receipt=neutral_receipt(state_.value("status","")=="connected",mock_,connects_,[&]{neutral();});
++    owner_.clear(); emit_state();
++    emit_({{"event","controller.emergency.done"},{"neutralReceipt",receipt}});
++}
+ void ControllerService::validate_action(const Json& action) {
+     auto kind=action.at("kind").get<std::string>();
+     if(kind=="wait") integer(action,"duration_ms",0,0,24*60*60*1000);
+@@ -110,7 +138,8 @@
+     } else throw Error("INVALID_ARGUMENT","不支持的控制动作");
+ }
+ void ControllerService::action_loop(Json actions,std::string operation) {
+-    std::string outcome="completed",message;
++    std::string outcome="completed",message,code;
++    Json receipt=nullptr;
+     try {
+         for(const auto& action:actions) {
+             if(cancelled_) {outcome="cancelled";break;}
+@@ -126,18 +155,28 @@
+             }
+         }
+         if(cancelled_) outcome="cancelled";
+-    } catch(const std::exception& error) {outcome="failed";message=error.what();}
++    } catch(const Error& error) {outcome="failed";message=error.what();code=error.code;}
++      catch(const std::exception& error) {outcome="failed";message=error.what();code="CONTROLLER_ACTION";}
+     {
+         std::lock_guard lock(mutex_);
+-        if(outcome!="completed") try { neutral(); } catch(...) {}
++        if(outcome!="completed") receipt=neutral_receipt(state_.value("status","")=="connected",mock_,connects_,[&]{neutral();});
+         running_=false; emit_state();
+     }
+-    emit_({{"event","controller.action.done"},{"operation",operation},{"status",outcome},{"message",message}});
++    emit_({{"event","controller.action.done"},{"operation",operation},{"status",outcome},{"message",message},
++        {"code",code.empty() && outcome=="cancelled" ? "ABORT_ERR" : code},{"neutralReceipt",receipt}});
+ }
+ Json ControllerService::command(const std::string& method,const Json& args) {
+     if(method=="controller.list") {auto list=serial_devices();if(test_mode_) list.push_back({{"id","mock"},{"name","测试手柄（模拟）"}});return list;}
+-    if(method=="controller.disconnect") {disconnect();return {{"status","idle"}};}
+-    if(method=="controller.stop") {stop_actions();std::lock_guard lock(mutex_);neutral();owner_.clear();emit_state();return state_;}
++    if(method=="controller.disconnect" || method=="controller.stop") {
++        stop_actions(); std::lock_guard lock(mutex_);
++        auto receipt=neutral_receipt(state_.value("status","")=="connected",mock_,connects_,[&]{neutral();});
++        owner_.clear();
++        if(method=="controller.disconnect") {
++            serial_.reset(); port_.clear(); mock_=false; state_={{"status","idle"}};
++        }
++        emit_state();
++        auto result=state_; result["neutralReceipt"]=receipt; return result;
++    }
+     if(method=="controller.connect") {
+         auto port=args.at("port").get<std::string>();
+         if(port!="mock" && !std::regex_match(port,std::regex("COM[1-9][0-9]{0,3}",std::regex::icase))) throw Error("INVALID_ARGUMENT","串口名称无效");
+@@ -188,12 +227,21 @@
+     if(method=="controller.acquire") {
+         connected();if(!owner_.empty()||running_)throw Error("BUSY","伊机控已被占用");neutral();owner_=uuid();emit_state();return {{"owner",owner_}};
+     }
++    if(method=="controller.release" && state_.value("status","")!="connected") {
++        auto result=state_;
++        result["neutralReceipt"]=neutral_receipt(false,mock_,connects_,[&]{neutral();});
++        return result;
++    }
+     check_owner(args);
+     if(running_)throw Error("BUSY","已有控制动作正在执行");
+-    if(method=="controller.release") {neutral();owner_.clear();emit_state();return state_;}
++    if(method=="controller.release" || method=="controller.reset") {
++        auto receipt=neutral_receipt(true,mock_,connects_,[&]{neutral();});
++        if(method=="controller.release") owner_.clear();
++        emit_state();
++        auto result=state_; result["neutralReceipt"]=receipt; return result;
++    }
+     if(method=="controller.key") {validate_action({{"kind","button"},{"key",args.at("key")},{"down",args.at("down")}});button(args["key"],args["down"]);}
+     else if(method=="controller.stick") {validate_action({{"kind","stick"},{"side",args.at("side")},{"x",args.value("x",128)},{"y",args.value("y",128)}});stick(args["side"],args.value("x",128),args.value("y",128));}
+-    else if(method=="controller.reset") neutral();
+     else throw Error("METHOD_NOT_FOUND","Unknown controller method");
+     return state_;
+ }
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -58,13 +58,13 @@
+         StopWait parent_wait;
+         std::jthread guard([&](std::stop_token stop) {
+             if (parent_wait.wait(stop, INFINITE, parent_handle.get()) == WAIT_OBJECT_0 + 1) {
+-                // Best-effort neutral release; an unplugged or wedged controller cannot acknowledge it.
++                // The controller emits its release result if the serial call returns before the deadline.
+                 if(controller) {
+-                    std::atomic<bool> released=false;
+-                    std::thread([&] {controller->emergency_release();released=true;}).detach();
++                    std::atomic<bool> release_completed=false;
++                    std::thread([&] {controller->emergency_release();release_completed=true;}).detach();
+                     auto deadline=Clock::now()+2s;
+-                    while(!released && Clock::now()<deadline) std::this_thread::sleep_for(10ms);
+-                    ExitProcess(0); // Also bounds a wedged serial driver during emergency release.
++                    while(!release_completed && Clock::now()<deadline) std::this_thread::sleep_for(10ms);
++                    ExitProcess(release_completed ? 0 : ERROR_TIMEOUT);
+                 }
+                 ExitProcess(0);
+             }

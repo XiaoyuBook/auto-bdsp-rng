@@ -5,7 +5,12 @@ export function frameIdentity(frame: PreviewFrame) {
 }
 
 export function errorText(error: unknown) {
-  return error instanceof Error ? error.message : String(error);
+  if (!error || typeof error !== 'object' || !('message' in error) || typeof error.message !== 'string') {
+    return String(error);
+  }
+  const { message } = error;
+  const guidance = 'guidance' in error && typeof error.guidance === 'string' ? error.guidance : '';
+  return guidance && !message.includes(guidance) ? `${message} ${guidance}` : message;
 }
 
 export function frameError(error: unknown, retry: string) {

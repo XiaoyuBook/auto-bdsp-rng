@@ -2,13 +2,13 @@ import { errorText } from '../lib/frames';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { PreflightItem, TidConfig, TidRow } from '../contract/types';
 import { TidIdTable, TidRows, type TidTableSeed } from './TidIdTable';
-import { api, clearFix, dismissTask, missingRequired, requestFix, stopTask, toast, useStore, shallow, etaNow, navigate, openLog } from '../store';
+import { api, clearFix, dismissTask, missingRequired, preflightItems, taskStopping, requestFix, stopTask, toast, useStore, shallow, etaNow, navigate, openLog } from '../store';
 import { I, Spinner } from '../ui/icons';
 import { NumInput, Seg, useNow } from '../ui/common';
 import { ScriptPicker } from '../ui/ScriptPicker';
 import { SeedConfigField } from '../ui/SeedConfigEditor';
 import { fmtDateTime, fmtDuration, fmtInt, tid6 } from '../lib/format';
-import { AdvAxis, Countdown, PhaseStrip, SeedLine, StopReportCard, StoppingNote, TID_PHASES, Timeline, RecentRounds } from '../ui/run';
+import { AdvAxis, ControllerNeutralInfo, Countdown, PhaseStrip, SeedLine, StopReportCard, StoppingNote, TID_PHASES, Timeline, RecentRounds } from '../ui/run';
 
 type TidView = 'run' | 'config' | 'id-table';
 const TID_MAX = 1_000_000_000;
@@ -32,6 +32,8 @@ export function TidPage() {
   const hasTidRun = task?.kind === 'tid';
   const defaultView = () => hasTidRun ? 'run' : 'config';
   const [view, setView] = useState<TidView>(defaultView);
+  const tidRunId = hasTidRun ? task.runId : undefined;
+  useEffect(() => { if (tidRunId) setView('run'); }, [tidRunId]);
   const [handoff, setHandoff] = useState<TidTableSeed | undefined>();
 
   useEffect(() => {
@@ -116,7 +118,8 @@ function TidConfigView({ cfg, setCfg, tabs, save, saving, dirty, onStarted }: {
 }) {
   const [preflight, setPreflight] = useState<PreflightItem[]>([]);
   const fix = useStore((s) => s.fixRequest);
-  const otherTask = useStore((s) => s.task?.status !== 'stopped' && !!s.task);
+  const otherTask = useStore((s) => s.activity.mode !== 'normal' || Boolean(s.task && s.task.status !== 'stopped'));
+  const preflightRevision = useRef(0);
   const [preflightError, setPreflightError] = useState('');
   const [checkedConfig, setCheckedConfig] = useState<TidConfig | null>(null);
   const [preflightAttempt, setPreflightAttempt] = useState(0);
@@ -132,13 +135,18 @@ function TidConfigView({ cfg, setCfg, tabs, save, saving, dirty, onStarted }: {
     let active = true;
     setCheckedConfig(null);
     setPreflightError('');
+    const configRevision = ++preflightRevision.current;
+    const requestId = crypto.randomUUID();
     const id = window.setTimeout(() => {
-      api().request('tid.preflight', { config: cfg })
-        .then((items) => { if (active) { setPreflight(items); setCheckedConfig(cfg); } })
+      api().request('tid.preflight', { config: cfg, configRevision, requestId })
+        .then((result) => {
+          const items = active && preflightItems(result, requestId, configRevision);
+          if (items) { setPreflight(items); setCheckedConfig(cfg); }
+        })
         .catch((error: unknown) => { if (active) setPreflightError(errorText(error)); });
     }, 120);
     return () => { active = false; clearTimeout(id); };
-  }, [cfg, devices.video.status, devices.easycon.status, seedConfigs, preflightAttempt]);
+  }, [cfg, devices.video, devices.easycon, seedConfigs, preflightAttempt]);
   useEffect(() => {
     if (!fix) return;
     if (fix.action.kind === 'pickScript') setFocus({ slot: fix.action.slot, seq: fix.seq });
@@ -272,7 +280,7 @@ function TidRun({ tabs, onBack }: { tabs: ReactNode; onBack: () => void }) {
         <span className="tag">{task.loop.kind === 'infinite' ? '无限循环' : task.loop.kind === 'once' ? '单次' : `共 ${task.loop.count} 轮`}</span>
         <span className="sp" />
         {tabs}
-        {!stopped && <button className="btn danger" onClick={stopTask} disabled={task.status === 'stopping'} data-testid="stop">{task.status === 'stopping' ? <Spinner /> : <I.stop s={13} />}{task.status === 'stopping' ? '正在停止…' : '停止'}</button>}
+        {!stopped && <button className="btn danger" onClick={stopTask} disabled={taskStopping(task)} data-testid="stop">{taskStopping(task) ? <Spinner /> : <I.stop s={13} />}{taskStopping(task) ? '正在停止…' : task.status === 'preparing' ? '取消准备' : '停止'}</button>}
       </div>
 
       {task.naming && (
@@ -299,6 +307,7 @@ function TidRun({ tabs, onBack }: { tabs: ReactNode; onBack: () => void }) {
           </div>
         </section>
       )}
+      {stopped && task.naming?.status === 'done' && <ControllerNeutralInfo receipt={task.report?.controllerNeutral} />}
       {stopped && task.report && task.naming?.status !== 'done' && <StopReportCard report={task.report} onBackToConfig={onBack} onFix={(action) => {
         if (action.kind === 'openRecord' || action.kind === 'openThreshold') return;
         if (action.kind === 'pickScript' || action.kind === 'addTarget' || action.kind === 'editSeedConfig') onBack();
@@ -331,7 +340,7 @@ function TidRun({ tabs, onBack }: { tabs: ReactNode; onBack: () => void }) {
 
       <div className="run-grid">
         <div className="col" style={{ gap: 12 }}>
-          <div className="card"><div className="card-h"><h3>第 {task.round} 轮经过</h3></div><Timeline items={task.timeline} nowText={task.status === 'stopping' ? '正在停止…' : !stopped ? (p ? `等待到触发帧 ${fmtInt(p.triggerAdv)}，届时运行本轮取名脚本` : task.phaseLabel) : undefined} /></div>
+          <div className="card"><div className="card-h"><h3>第 {task.round} 轮经过</h3></div><Timeline items={task.timeline} nowText={taskStopping(task) ? '正在停止…' : !stopped ? (p ? `等待到触发帧 ${fmtInt(p.triggerAdv)}，届时运行本轮取名脚本` : task.phaseLabel) : undefined} /></div>
           <RecentRounds task={task} />
         </div>
         <div className="col" style={{ gap: 12 }}>

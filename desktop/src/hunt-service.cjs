@@ -1,6 +1,6 @@
 const { randomUUID } = require('node:crypto');
 const { startWorker } = require('./automation-worker.cjs');
-const { createAutomationController } = require('./automation-controller.cjs');
+const { createAutomationController, mergeNeutral, neutralReceipt } = require('./automation-controller.cjs');
 const { createHuntSearch } = require('./hunt-search.cjs');
 const { createHuntEvents } = require('./hunt-events.cjs');
 const { DEFAULT_DELAY, DEFAULT_STARTER_DELAY, DEFAULT_CORRECTION, DEFAULT_SHINY_THRESHOLD,
@@ -45,8 +45,10 @@ function checkDelaySpecies(species, starter = false) {
 }
 
 function createHuntService({ executable, createClient, controller, scripts, configAdapter, emit, setCandidates,
-  acquireRun, getVideo, workerFactory = startWorker, loadConfig = () => undefined, saveConfig = () => {}, preserveFrame,
-  loadDelay = () => [], saveDelay = () => {}, setDelaySampleExcluded = () => {}, clearDelaySamples = () => {}, setActiveConfig = () => {}, now = Date.now }) {
+  acquireRun, getVideo, getDeviceGenerations, candidateArchive, workerFactory = startWorker,
+  loadConfig = () => undefined, saveConfig = () => {}, preserveFrame,
+  loadDelay = () => [], saveDelay = () => {}, drainDelaySamples = () => {}, setDelaySampleExcluded = () => {},
+  clearDelaySamples = () => {}, setActiveConfig = () => {}, now = Date.now }) {
   let active, starting, closed = false;
   let configWrites = Promise.resolve();
   const readConfig = async () => normalizeConfig(await loadConfig());
@@ -59,9 +61,16 @@ function createHuntService({ executable, createClient, controller, scripts, conf
     configWrites = operation.catch(() => {});
     return operation;
   }
+  const generations = () => getDeviceGenerations?.() ?? {
+    videoGeneration: getVideo()?.sourceId, controllerGeneration: controller.getConnectionGeneration?.(),
+  };
+  const lost = message => Object.assign(new Error(message), { code: 'DEVICE_CHANGED' });
   const check = run => {
     run.abort.signal.throwIfAborted();
-    if (run.videoId !== getVideo()?.sourceId) throw new Error('原视频源已断开或切换。');
+    const current = generations();
+    if (run.expectedGenerations.videoGeneration !== current.videoGeneration ||
+        (run.videoId !== undefined && run.videoId !== getVideo()?.sourceId)) throw lost('原视频源已断开或切换。');
+    if (run.expectedGenerations.controllerGeneration !== current.controllerGeneration) throw lost('伊机控连接已断开或切换。');
   };
 
   async function execute(run, prepared) {
@@ -71,7 +80,8 @@ function createHuntService({ executable, createClient, controller, scripts, conf
     let firstDelay = true;
     const getOcr = () => ocr ??= createClient('ocr', { startupTimeout: 30_000 });
     const pending = new Set();
-    let controllerReleased = true;
+    let controllerNeutral = run.controllerNeutral ?? { status: 'notNeeded' };
+    const saveNeutral = receipt => { controllerNeutral = mergeNeutral(controllerNeutral, receipt); };
     const earlyStops = new Set();
     let currentScript, lastScriptId;
     const abortClients = () => { rng?.terminate(); ocr?.terminate(); };
@@ -82,14 +92,16 @@ function createHuntService({ executable, createClient, controller, scripts, conf
       if (currentScript) throw new Error('已有自动脚本正在运行。');
       const script = { id: scriptId, stop: new AbortController() };
       currentScript = script;
-      script.done = scripts.runTaskScript(name, { text, signal: AbortSignal.any([signal, requestSignal, script.stop.signal]),
+      script.done = scripts.runTaskScript(name, { text, snapshot: run.snapshots.get(name),
+        expectedControllerGeneration: run.expectedGenerations.controllerGeneration,
+        onNeutral: saveNeutral, signal: AbortSignal.any([signal, requestSignal, script.stop.signal]),
         onLog: message => run.events.log(message),
         onBattle: () => {
           if (scriptId && [481, 488].includes(run.config.target.species) && !signal.aborted) run.worker?.send({ event: 'battle', scriptId });
         },
-      }).catch(error => {
+      }).then(result => { saveNeutral(result?.controllerNeutral); }).catch(error => {
+        saveNeutral(error.controllerNeutral);
         if (script.stop.signal.aborted && !signal.aborted && error?.code === 'HUNT_SCRIPT_STOP') return;
-        if (['CONTROLLER_RELEASE_FAILED', 'CONTROLLER_LOST'].includes(error?.code)) controllerReleased = false;
         throw error;
       }).finally(() => {
         lastScriptId = scriptId;
@@ -157,7 +169,8 @@ function createHuntService({ executable, createClient, controller, scripts, conf
       rng = createClient('rng');
       search = createHuntSearch({ client: rng, config: run.config, nativeConfig: prepared.nativeConfig, profile: prepared.profile });
       io = createAutomationController({ controller, speciesId: run.config.target.species, signal,
-        isCurrent: () => active === run && !signal.aborted });
+        isCurrent: () => active === run && !signal.aborted, onNeutral: saveNeutral,
+        expectedGeneration: run.expectedGenerations.controllerGeneration });
       signal.addEventListener('abort', abortClients, { once: true });
       setActiveConfig(prepared.nativeConfig.parameters.blink_name);
       configApplied = true;
@@ -166,8 +179,8 @@ function createHuntService({ executable, createClient, controller, scripts, conf
         event: event => {
           if (signal.aborted) return;
           if (event.event === 'keepalive' && !io.busy && !currentScript) {
-            void track(() => io.request('keepalive', {}, signal)).catch(error => {
-              if (!signal.aborted) run.events.log(`捕获保活失败：${error.message}`, 'warn');
+            void track(() => { check(run); return io.request('keepalive', {}, signal); }).catch(error => {
+              if (!signal.aborted || error.controllerNeutral?.status === 'failed') run.events.log(`捕获保活失败：${error.message}`, 'warn');
             });
           } else run.events.onEvent(event);
         },
@@ -182,22 +195,29 @@ function createHuntService({ executable, createClient, controller, scripts, conf
         Promise.resolve().then(() => ocr?.close()), ...pending,
       ]);
       if (configApplied) setActiveConfig(null);
-      controllerReleased &&= cleanup[0].status === 'fulfilled' && run.reason?.code !== 'deviceLost';
+      if (run.reason?.role === 'controller' && controllerNeutral.status !== 'failed') {
+        saveNeutral(neutralReceipt(undefined, { error: Object.assign(new Error(run.reason.message), { code: 'CONTROLLER_LOST' }),
+          connectionGeneration: run.expectedGenerations.controllerGeneration }));
+      }
       const failure = cleanup.slice(0, 3).find(item => item.status === 'rejected');
       if (failure) run.events.log(`自动流程清理失败：${failure.reason.message}`, 'warn');
+      if (controllerNeutral.status === 'failed' || controllerNeutral.status === 'unconfirmed') {
+        run.events.log(`${controllerNeutral.reason} ${controllerNeutral.guidance ?? ''}`.trim(), 'warn');
+      }
     }
-    return { ...result, inputsStopped: controllerReleased };
+    return { ...result, inputsStopped: true, controllerNeutral };
   }
 
   function stop(runId, reason = { code: 'user', message: '用户停止自动流程。' }) {
-    if (active?.id !== runId) return;
-    const run = active;
+    if (runId && typeof runId === 'object') runId = runId.runId;
+    const run = active?.id === runId ? active : starting?.id === runId ? starting : undefined;
+    if (!run) return;
     if (!run.reason) {
       run.reason = reason;
       emit({ type: 'run.stopping', runId, by: reason.code === 'user' ? 'user' : 'system' });
       run.abort.abort(new Error(reason.message));
     }
-    return run.done;
+    return run.done ?? run.ready?.catch(() => {});
   }
 
   async function mergeConfig(input, saved, { updates, legacyUpdates, preview = false } = {}) {
@@ -268,21 +288,35 @@ function createHuntService({ executable, createClient, controller, scripts, conf
     return { rows, total: samples.length, delay: result.delay };
   }
 
-  async function start(input) {
+  function start(input, { runId, expectedGenerations = generations(), abortController = new AbortController() } = {}) {
     if (closed || active || starting) throw new Error('已有任务正在运行，或定点服务已关闭。');
     const submitted = structuredClone(input);
     const kind = taskKind(submitted);
-    const id = `HUNT-${randomUUID()}`;
-    const abort = new AbortController();
-    starting = abort;
-    let release;
-    try {
-      release = acquireRun(id, kind);
+    const id = runId ?? `HUNT-${randomUUID()}`;
+    const abort = abortController;
+    const run = { id, kind, abort, expectedGenerations: { ...expectedGenerations }, snapshots: new Map() };
+    const release = acquireRun(id, kind);
+    const assertCurrent = () => check(run);
+    starting = run;
+    run.ready = Promise.resolve().then(async () => {
+      assertCurrent();
       await configWrites;
+      assertCurrent();
       const saved = await readConfig();
+      assertCurrent();
       const config = await mergeConfig(submitted, saved);
-      const prepared = await configAdapter.prepare(config, { signal: abort.signal });
-      abort.signal.throwIfAborted();
+      assertCurrent();
+      const prepared = await configAdapter.prepare(config, { signal: abort.signal, assertCurrent });
+      assertCurrent();
+      run.videoId = prepared.video.sourceId;
+      if (scripts?.freezeTaskScript) {
+        for (const { path, text } of Object.values(prepared.scripts)) {
+          if (run.snapshots.has(path)) continue;
+          const snapshot = await scripts.freezeTaskScript(path, { text, signal: abort.signal });
+          run.snapshots.set(path, snapshot);
+          assertCurrent();
+        }
+      }
       const species = config.target.species;
       const profile = config.starterAuto && config.starterDelaysBySpecies[species];
       if (profile && !saved.starterDelaysBySpecies?.[species]) {
@@ -291,17 +325,17 @@ function createHuntService({ executable, createClient, controller, scripts, conf
             [species]: ordinaryDelay(latest, species) ?? profile },
         });
       }
-      abort.signal.throwIfAborted();
+      assertCurrent();
       if (closed) throw new Error('定点服务已关闭。');
-      const run = { id, config, species: config.target.species, abort, videoId: prepared.video.sourceId,
-        events: createHuntEvents({ runId: id, kind, config, frozen: prepared.frozen, emit, setCandidates, now,
-          hasVideo: () => getVideo()?.sourceId === prepared.video.sourceId }) };
+      Object.assign(run, { config, species: config.target.species,
+        events: createHuntEvents({ runId: id, kind, config, frozen: prepared.frozen, emit, setCandidates, candidateArchive, now,
+          hasVideo: () => getVideo()?.sourceId === prepared.video.sourceId }) });
       active = run;
       run.done = Promise.resolve().then(() => execute(run, prepared)).catch(error => ({ status: 'failed', message: error.message }))
         .then(async result => {
           let report;
           try {
-            report = run.events.report(result, run.reason);
+            report = { ...run.events.report(result, run.reason), controllerNeutral: result.controllerNeutral ?? { status: 'notNeeded' } };
             if (preserveFrame && Object.hasOwn(report, 'framePreserved')) {
               report.framePreserved = false;
               try {
@@ -313,6 +347,7 @@ function createHuntService({ executable, createClient, controller, scripts, conf
             }
           }
           finally {
+            await closeSnapshots(run);
             if (active === run) active = undefined;
             release();
           }
@@ -320,11 +355,38 @@ function createHuntService({ executable, createClient, controller, scripts, conf
         });
       emit({ type: 'run.started', runId: id, kind, startPoint: config.start, loop: config.loop, startedAt: now() });
       return { runId: id };
-    } catch (error) {
-      release?.();
-      if (error.items) emit({ type: 'preflight', task: kind, items: error.items });
+    }).catch(async error => {
+      await closeSnapshots(run);
+      release();
+      const reason = run.reason;
+      const code = reason?.code ?? (error.code === 'DEVICE_CHANGED' ? 'deviceLost' : abort.signal.aborted ? 'user' : 'preflightFailed');
+      if (error.items && !abort.signal.aborted) emit({ type: 'preflight', task: kind, items: error.items });
+      emit({ type: 'run.stopped', report: { runId: id, kind, round: 0, phase: 'preparing', code,
+        title: reason ? '已停止自动流程准备' : '未能启动自动流程', detail: reason?.message ?? error.message,
+        evidence: [], candidateIds: [], suggestions: [], inputsStopped: true, controllerNeutral: { status: 'notNeeded' } } });
       throw error;
-    } finally { starting = undefined; }
+    }).finally(() => { if (starting === run) starting = undefined; });
+    emit({ type: 'run.preparing', runId: id, kind, startPoint: submitted.start, loop: submitted.loop,
+      startedAt: now(), deviceGeneration: { ...run.expectedGenerations } });
+    return run.ready;
+  }
+
+  async function closeSnapshots(run) {
+    const cleanup = await Promise.allSettled([...run.snapshots.values()].map(snapshot => snapshot.close()));
+    for (const failure of cleanup) {
+      if (failure.status === 'rejected') {
+        const text = `任务脚本快照清理失败：${failure.reason.message}`;
+        if (run.events) run.events.log(text, 'warn');
+        else emit({ type: 'log', entry: { source: 'hunt', level: 'warn', text, runId: run.id } });
+      }
+    }
+  }
+
+  async function shutdown() {
+    closed = true;
+    const run = active ?? starting;
+    if (run) await stop(run.id, { code: 'user', message: '桌面应用正在关闭。' });
+    await Promise.all([configWrites, drainDelaySamples()]);
   }
 
   return {
@@ -346,27 +408,43 @@ function createHuntService({ executable, createClient, controller, scripts, conf
           return clearDelaySamples(payload.species);
         }
         case 'hunt.preflight': {
+          const { requestId, configRevision, deviceGeneration } = payload;
+          const expected = generations();
+          const context = { ...(requestId !== undefined && { requestId }), ...(configRevision !== undefined && { configRevision }),
+            ...(requestId !== undefined && { deviceGeneration: expected }) };
+          const checkPreflight = () => {
+            const current = generations();
+            if (closed || expected.videoGeneration !== current.videoGeneration || expected.controllerGeneration !== current.controllerGeneration ||
+                (deviceGeneration && (deviceGeneration.videoGeneration !== expected.videoGeneration ||
+                  deviceGeneration.controllerGeneration !== expected.controllerGeneration))) {
+              throw lost('设备连接已变化，请重新检查。');
+            }
+          };
+          checkPreflight();
           await configWrites;
-          const items = await configAdapter.preflight(await mergeConfig(payload.config, await readConfig(), { updates: payload.delayUpdates, preview: true }));
-          emit({ type: 'preflight', task: taskKind(payload.config), items });
-          return items;
+          const saved = await readConfig();
+          checkPreflight();
+          const config = await mergeConfig(payload.config, saved, { updates: payload.delayUpdates, preview: true });
+          checkPreflight();
+          const items = await configAdapter.preflight(config, { assertCurrent: checkPreflight });
+          checkPreflight();
+          emit({ type: 'preflight', task: taskKind(payload.config), items, ...context });
+          return requestId !== undefined ? { items, ...context } : items;
         }
-        case 'hunt.start': return start(payload.config);
+        case 'hunt.start': return start(payload.config, payload);
         default: throw new Error('未知的定点流程命令。');
       }
     },
-    ownsRun: runId => active?.id === runId,
+    ownsRun: runId => typeof runId === 'string' && (active?.id === runId || starting?.id === runId),
     stop,
     onDeviceLost(role, reason) {
-      if (active && (role === 'video' || role === 'controller')) {
-        return stop(active.id, { code: 'deviceLost', message: reason?.message || String(reason || '设备连接已中断。') });
+      const run = active ?? starting;
+      if (run && (role === 'video' || role === 'controller')) {
+        return stop(run.id, { code: 'deviceLost', role, message: reason?.message || String(reason || '设备连接已中断。') });
       }
     },
-    async close() {
-      closed = true;
-      starting?.abort(new Error('桌面应用正在关闭。'));
-      if (active) await stop(active.id);
-    },
+    close: shutdown,
+    shutdown,
   };
 }
 
