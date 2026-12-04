@@ -192,7 +192,11 @@ export function ScriptPage() {
   const executing = running || paused || stopping;
   const recording = st.recording ?? 'off';
   const busy = executing || recording !== 'off' || !!pending;
-  const execLine = st.file === path && executing ? st.line : undefined;
+  const sourceInEditor = !st.source || st.source === path;
+  const execLine = st.file === path && executing ? (sourceInEditor ? st.line : st.caller?.source === path ? st.caller.line : undefined) : undefined;
+  const location = st.line !== undefined ? `${st.source && st.source !== path ? `${st.source} · ` : ''}第 ${st.line} 行` : st.source;
+  const callerLocation = st.caller ? `${st.caller.source ?? st.file ?? ''} 第 ${st.caller.line} 行`.trim() : undefined;
+  const waitTime = st.waitLeftMs !== undefined ? `等待剩余 ${(st.waitLeftMs / 1000).toFixed(3).replace(/\.?0+$/, '')} 秒` : undefined;
   const shown = files.filter((file) => file.path.toLowerCase().includes(query.toLowerCase()));
 
   const act = async (action: string, run: () => Promise<void>) => {
@@ -283,7 +287,9 @@ export function ScriptPage() {
             {easycon.status !== 'connected' && <button className="btn sm fix" onClick={() => setUi({ popover: 'easycon' })}>连接伊机控</button>}
           </div>
           {running && st.canPause === false && <div className="callout"><I.info s={14} />当前脚本使用完整执行器，运行时可停止。</div>}
-          {paused && <div className="callout"><I.info s={14} />已暂停{st.line ? `在第 ${st.line} 行` : ''}。可以编辑尚未执行的代码，再用当前草稿继续运行。游戏中的 RNG 会继续推进。</div>}
+          {paused && <div className="callout" role="status"><I.info s={14} />
+            已暂停{location ? ` · ${location}` : ''}{waitTime ? ` · ${waitTime}（已冻结）` : ''}。可以编辑尚未执行的代码，再用当前草稿继续运行。游戏中的 RNG 会继续推进。
+          </div>}
           {(error || (paused && resumeError) || st.error) && <div className="callout warn" role="alert"><I.warn s={14} />{error || (paused && resumeError) || (st.error && `${st.error.file}${st.error.line ? `（第 ${st.error.line} 行）` : ''}：${st.error.message}`)}</div>}
           <div className="editor" style={{ flex: 1 }}>
             <div className="gutter">
@@ -296,7 +302,7 @@ export function ScriptPage() {
             </div>
           </div>
           <div className="row dim" style={{ fontSize: 12 }}>
-            {executing ? <>{st.line ? `第 ${st.line} 行 · ` : ''}{st.action}{st.waitLeftMs ? ` · 等待剩余 ${(st.waitLeftMs / 1000).toFixed(1)} 秒` : ''}{st.loop ? ` · 循环 ${st.loop.i}/${st.loop.n}` : ''}{st.source && st.source !== path ? ` · ${st.source}` : ''}{st.caller ? ` · 调用自 ${st.caller.source ? `${st.caller.source} ` : ''}第 ${st.caller.line} 行` : ''}</> : st.action === '完成' ? '上次运行已完成' : loaded ? '就绪' : '选择脚本后编辑'}
+            {executing ? [!paused && location, st.action, !paused && waitTime, st.loop && `循环 ${st.loop.i}${st.loop.n ? `/${st.loop.n}` : ''}`, callerLocation && `调用自 ${callerLocation}`].filter(Boolean).join(' · ') : st.action === '完成' ? '上次运行已完成' : loaded ? '就绪' : '选择脚本后编辑'}
             <span className="sp" /><kbd>Ctrl</kbd>+<kbd>S</kbd> 保存
           </div>
         </div>

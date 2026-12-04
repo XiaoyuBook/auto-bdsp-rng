@@ -28,14 +28,31 @@ class MockWindow extends EventEmitter {
 
 async function fixture(t) {
   const directory = await mkdtemp(path.join(tmpdir(), 'bdsp-prefs-'));
-  t.after(() => rm(directory, { force: true, recursive: true }));
-  return { directory, storage: jsonState(directory, 'preferences.json') };
+  const storage = jsonState(directory, 'preferences.json');
+  const services = [];
+  t.after(async () => {
+    try {
+      await Promise.all(services.map(prefs => prefs.close()));
+    } finally {
+      try {
+        await rm(directory, { force: true, recursive: true, maxRetries: 5, retryDelay: 25 });
+      } catch (error) {
+        t.diagnostic(`Preferences test directory: ${directory}`);
+        throw error;
+      }
+    }
+  });
+  return { directory, create(options) {
+    const prefs = createPreferences({ storage, ...options });
+    services.push(prefs);
+    return prefs;
+  } };
 }
 
 test('desktop options and video selection survive restart and update both windows', async t => {
-  const { storage } = await fixture(t);
+  const { create } = await fixture(t);
   const events = [];
-  const prefs = createPreferences({ storage, emit: event => events.push(event) });
+  const prefs = create({ emit: event => events.push(event) });
   await prefs.load();
   const main = new MockWindow();
   const preview = new MockWindow();
@@ -60,7 +77,7 @@ test('desktop options and video selection survive restart and update both window
   main.emit('resize');
   await prefs.close();
 
-  const restarted = createPreferences({ storage });
+  const restarted = create();
   await restarted.load();
   assert.deepEqual(restarted.getVideo(), video);
   assert.deepEqual(await restarted.request('prefs.get'), snapshot);
@@ -86,11 +103,11 @@ test('bounds restore onto an attached display and prevent an offscreen or oversi
 });
 
 test('older, malformed and invalid preferences load defaults and reject invalid writes', async t => {
-  const { directory, storage } = await fixture(t);
+  const { directory, create } = await fixture(t);
   const file = path.join(directory, 'preferences.json');
   await writeFile(file, JSON.stringify({ previewShowRegions: false, previewAlwaysOnTop: 'false',
     zoomFactor: 4, monitorWidth: 14, video: { id: 'incorrect' }, mainBounds: { width: -1 } }));
-  const prefs = createPreferences({ storage });
+  const prefs = create();
   assert.deepEqual(await prefs.request('prefs.get'), {
     previewAlwaysOnTop: true, previewShowRegions: false, zoomFactor: null, monitorCollapsed: true,
   });
@@ -99,9 +116,68 @@ test('older, malformed and invalid preferences load defaults and reject invalid 
   assert.equal(JSON.parse(await readFile(file, 'utf8')).previewAlwaysOnTop, 'false');
   await writeFile(file, '{');
   const errors = [];
-  const recovered = createPreferences({ storage, onError: error => errors.push(error) });
+  const recovered = create({ onError: error => errors.push(error) });
   assert.equal((await recovered.request('prefs.get')).previewShowRegions, true);
   assert.equal(errors.length, 1);
   await recovered.request('prefs.save', { previewShowRegions: false });
   assert.equal(JSON.parse(await readFile(file, 'utf8')).previewShowRegions, false);
+});
+
+test('preview preferences use an independent validated patch and survive restart', async t => {
+  const { create } = await fixture(t);
+  const prefs = create();
+  const main = new MockWindow();
+  const preview = new MockWindow();
+  await prefs.load();
+  prefs.attachWindow(main);
+  prefs.attachWindow(preview, { isPreview: true });
+  assert.deepEqual(await prefs.getPreviewPreferences(), { alwaysOnTop: true, showOverlay: true });
+  await Promise.all([
+    prefs.savePreviewPreferences({ alwaysOnTop: false }),
+    prefs.request('prefs.save', { zoomFactor: 0.8 }),
+    prefs.savePreviewPreferences({ showOverlay: false }),
+  ]);
+  for (const payload of [null, { showOverlay: 'false' }, { zoomFactor: 1 }, { video: {}, alwaysOnTop: true }]) {
+    await assert.rejects(prefs.savePreviewPreferences(payload), /Invalid preview preference/);
+  }
+  assert.deepEqual(await prefs.getPreviewPreferences(), { alwaysOnTop: false, showOverlay: false });
+  assert.equal(preview.onTop, false);
+  assert.equal(main.onTop, undefined);
+  assert.equal(preview.zoom, 0.8);
+  await prefs.close();
+  assert.deepEqual(await create().getPreviewPreferences(), { alwaysOnTop: false, showOverlay: false });
+});
+
+test('closing drains writes accepted before preference loading and cancels future bounds captures', async () => {
+  const loading = Promise.withResolvers();
+  const lockedWrite = Promise.withResolvers();
+  const firstWrite = Promise.withResolvers();
+  const written = [];
+  const prefs = createPreferences({ storage: {
+    read: () => loading.promise,
+    async write(value) {
+      firstWrite.resolve(value);
+      await lockedWrite.promise;
+      written.push(value);
+    },
+  } });
+  const main = new MockWindow();
+  prefs.attachWindow(main);
+  main.emit('resize');
+  const save = prefs.request('prefs.save', { monitorCollapsed: false });
+  const stopping = prefs.close();
+  assert.equal(prefs.close(), stopping);
+  loading.resolve(undefined);
+  assert.equal((await firstWrite.promise).monitorCollapsed, false);
+  assert.equal(await Promise.race([stopping, Promise.resolve('writing')]), 'writing');
+  lockedWrite.resolve();
+  await stopping;
+  assert.deepEqual(await save, prefs.get());
+  assert.equal(written.length, 2);
+  assert.deepEqual(written.at(-1).mainBounds, main.bounds);
+  main.bounds.width = 800;
+  main.emit('resize');
+  main.emit('close');
+  await assert.rejects(prefs.savePreviewPreferences({ showOverlay: false }), /preferences are closed/);
+  assert.equal(written.length, 2);
 });

@@ -409,3 +409,91 @@ test('background keyboard only applies fresh input and standby releases output a
   assert.deepEqual(calls.at(-1), ['controller.release', {}]);
   assert.deepEqual(await service.request('controller.getKeyboard'), { enabled: false, available: true });
 });
+
+
+test('controller leases disable global keyboard until explicitly re-enabled, through completion, stop and reconnect', async t => {
+  const { createDevices } = require('../devices.cjs');
+  const { userData } = await fixture(t);
+  const commands = [];
+  const keyboardEvents = [];
+  const samples = [];
+  const pressed = new Set();
+  let state = { status: 'idle' };
+  let gamepad;
+  let focused = false;
+  class Controller extends EventEmitter {
+    change(update) {
+      state = update;
+      this.emit('event', { event: 'controller.state', state });
+      return state;
+    }
+    async call(method, params) {
+      commands.push({ method, params });
+      if (method === 'controller.list') return [{ id: 'COM4' }];
+      if (method === 'controller.connect') return this.change({ status: 'connected', name: 'COM4', owned: false });
+      if (method === 'controller.status') return state;
+      if (method === 'controller.key') {
+        if (params.down) pressed.add(params.key);
+        else pressed.delete(params.key);
+        return state;
+      }
+      if (method === 'controller.reset') {
+        pressed.clear();
+        return { neutralReceipt: { status: 'confirmed' } };
+      }
+      if (method === 'controller.acquire') {
+        assert.equal(pressed.size, 0, 'manual output was released before acquire');
+        this.change({ ...state, owned: true });
+        return { owner: 'lease' };
+      }
+      if (method === 'controller.release' || method === 'controller.stop') {
+        pressed.clear();
+        return this.change({ ...state, owned: false });
+      }
+      if (method === 'controller.disconnect') return this.change({ status: 'idle' });
+      throw new Error(`Unexpected RPC ${method}`);
+    }
+    async close() {}
+  }
+  class Video extends EventEmitter { async close() {} }
+  const devices = createDevices({ createClient: role => role === 'controller' ? new Controller() : new Video(),
+    emit: () => {}, onDisconnect: role => gamepad?.onDeviceLost(role),
+    onControllerTakeover: () => gamepad?.disableKeyboardForTakeover() });
+  gamepad = createGamepadNotify({ devices, userData, isAppFocused: () => focused,
+    emit: event => keyboardEvents.push(event), keyboardSource: (_keys, sample) => { samples.push(sample); return () => {}; } });
+  t.after(async () => { await gamepad.close(); await devices.close(); });
+  await devices.request('devices.connectEasyCon', { port: 'COM4' });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  async function sample(...keys) { samples.at(-1)(new Set(keys)); await settle(); }
+  const pressedCalls = () => commands.filter(({ method, params }) => method === 'controller.key' && params.down).length;
+  const keyboardOff = { enabled: false, available: true };
+  for (const finish of ['controller.release', 'controller.stop', 'devices.reconnectEasyCon']) {
+    await gamepad.request('controller.setKeyboard', { enabled: true });
+    await sample();
+    await sample('l');
+    assert.deepEqual([...pressed], ['A']);
+    const before = pressedCalls();
+    const { owner } = await devices.controller.call('controller.acquire');
+    assert.deepEqual(keyboardEvents.at(-1), { type: 'controller.keyboard', state: keyboardOff });
+    assert.deepEqual(await gamepad.request('controller.getKeyboard'), keyboardOff);
+    await sample();
+    await assert.rejects(gamepad.request('controller.setKeyboard', { enabled: true }), /无法启用/);
+    if (finish.startsWith('devices.')) await devices.request(finish);
+    else await devices.controller.call(finish, { owner });
+    await sample('l');
+    assert.equal(pressedCalls(), before);
+    assert.deepEqual(await gamepad.request('controller.getKeyboard'), keyboardOff);
+    assert.equal(pressed.size, 0);
+  }
+  // Focus changes release foreground input while keeping an explicitly enabled listener.
+  focused = true;
+  await gamepad.request('controller.setKeyboard', { enabled: true });
+  await sample();
+  await gamepad.request('controller.key', { key: 'A', pressed: true });
+  focused = false;
+  await gamepad.request('controller.release');
+  assert.equal(pressed.size, 0);
+  assert.equal((await gamepad.request('controller.getKeyboard')).enabled, true);
+  await sample('l');
+  assert.deepEqual([...pressed], ['A']);
+});

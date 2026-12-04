@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Candidate, RecordScope, ReverseEvidence, RoundSummary, SearchSnapshot, StopReport, TimelineItem } from '../contract/types';
-import { api, openLog, toast, useStore } from '../store';
+import { api, getState, openLog, toast, useStore } from '../store';
 import { I } from '../ui/icons';
 import { IvCell, Seed, Seg, Shiny, Sprite } from '../ui/common';
 import { ControllerNeutralInfo, OUTCOME, Timeline, phaseName } from '../ui/run';
@@ -25,7 +25,10 @@ export function RecordsPage() {
 function RecordsView({ initialRun, initialRound, initialCandidate, initialSnapshot }: { initialRun?: string; initialRound?: number; initialCandidate?: string; initialSnapshot?: string }) {
   const task = useStore((s) => s.task, (a, b) => a?.status === b?.status && a?.summary === b?.summary && a?.locked === b?.locked && a?.searchSnapshot === b?.searchSnapshot);
   const connected = useStore((s) => s.connected);
-  const [rounds, setRounds] = useState<RoundSummary[]>([]);
+  const recordsRevision = useStore((s) => s.recordsRevision);
+  const initialRevision = useRef(recordsRevision);
+  const [roundList, setRoundList] = useState<{ revision: number; rows: RoundSummary[] }>();
+  const rounds = roundList?.revision === recordsRevision ? roundList.rows : [];
   const [picked, setPicked] = useState<RoundKey | undefined>(
     initialRun !== undefined && initialRound !== undefined ? { runId: initialRun, round: initialRound } : undefined,
   );
@@ -34,6 +37,8 @@ function RecordsView({ initialRun, initialRound, initialCandidate, initialSnapsh
   const [notice, setNotice] = useState('');
   const [refresh, setRefresh] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const clearRevision = useRef(0);
   const activity = useStore((s) => s.activity);
   const [operationId, setOperationId] = useState<string>();
   const saving = activity.blockers.some((item) => item.id === operationId && item.stage === 'saving');
@@ -48,13 +53,19 @@ function RecordsView({ initialRun, initialRound, initialCandidate, initialSnapsh
   }
 
   useEffect(() => {
-    if (!connected) return;
+    if (!connected || clearing) return;
     let active = true;
+    const revision = clearRevision.current;
+    const isCurrent = () => active && revision === clearRevision.current && getState().recordsRevision === recordsRevision;
     api().request('records.rounds', {}).then((rows) => {
-      if (active) setRounds([...rows].sort((a, b) => b.startedAt - a.startedAt || b.round - a.round));
-    }).catch((err: unknown) => { if (active) setError(errorText(err)); });
+      if (!isCurrent()) return;
+      setRoundList({ revision: recordsRevision, rows: [...rows].sort((a, b) => b.startedAt - a.startedAt || b.round - a.round) });
+      if (recordsRevision !== initialRevision.current) {
+        setPicked((previous) => previous && rows.some((row) => row.runId === previous.runId && row.round === previous.round) ? previous : undefined);
+      }
+    }).catch((err: unknown) => { if (isCurrent()) setError(errorText(err)); });
     return () => { active = false; };
-  }, [connected, task?.summary, task?.status, refresh]);
+  }, [connected, task?.summary, task?.status, recordsRevision, refresh, clearing]);
 
   const transfer = async (kind: 'copy' | 'export', scope: RecordScope) => {
     const id = crypto.randomUUID();
@@ -73,20 +84,22 @@ function RecordsView({ initialRun, initialRound, initialCandidate, initialSnapsh
   };
 
   const clearRecords = async () => {
-    if (!confirm('清空当前会话的历史轮次？正在运行的任务及其记录将保留。')) return;
+    if (busy || !confirm('将清空当前已展示的历史轮次与候选记录（包括正在执行轮次已产生的记录）。不影响正在运行任务的反查与停机保护，也不影响已进入保存阶段的导出。')) return;
     setBusy(true);
+    setClearing(true);
     setError('');
     setNotice('');
     try {
       const result = await api().request('records.clear', {});
-      const remaining = await api().request('records.rounds', {});
-      setRounds(remaining);
-      if (picked && !remaining.some((row) => row.runId === picked.runId && row.round === picked.round)) setPicked(undefined);
+      clearRevision.current++;
+      setRoundList(undefined);
+      setPicked(undefined);
       setNotice(`已清空 ${fmtInt(result.cleared)} 轮历史记录`);
       setRefresh((value) => value + 1);
     } catch (err) {
       setError(errorText(err));
     } finally {
+      setClearing(false);
       setBusy(false);
     }
   };
@@ -136,9 +149,10 @@ function RecordsView({ initialRun, initialRound, initialCandidate, initialSnapsh
             {!visibleRounds.length && <div className="empty">{rounds.length ? '没有需关注的轮次' : '还没有轮次记录'}</div>}
           </div>
         </div>
-        {current ? <RoundDetails key={JSON.stringify([current.runId, current.round])} round={current} taskStatus={task?.status}
+        {current ? <RoundDetails key={JSON.stringify([refresh, recordsRevision, current.runId, current.round])} round={current} taskStatus={task?.status}
           activeSummary={task?.summary} activeSnapshot={task?.searchSnapshot} busy={busy || activity.mode !== 'normal'} transfer={transfer}
-          initialSnapshot={current.runId === initialRun && current.round === initialRound ? initialSnapshot : undefined} initialCandidate={current.runId === initialRun && current.round === initialRound ? initialCandidate : undefined} />
+          initialSnapshot={!refresh && recordsRevision === initialRevision.current && current.runId === initialRun && current.round === initialRound ? initialSnapshot : undefined}
+          initialCandidate={!refresh && recordsRevision === initialRevision.current && current.runId === initialRun && current.round === initialRound ? initialCandidate : undefined} />
           : <div className="empty">{picked && rounds.length ? '该轮次已不在历史记录中' : '选择左侧的轮次'}</div>}
       </div>
     </div>

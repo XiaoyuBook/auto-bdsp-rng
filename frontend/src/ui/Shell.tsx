@@ -1,7 +1,7 @@
 import { scoreView } from './MatchScore';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Commands, ControllerKeyboard, ControllerStick, LinkStatus, LogEntry, LogSource, VideoState } from '../contract/types';
-import { api, etaNow, navigate, openLog, refreshDevices, savePreferences, setUi, taskStopping, shallow, toast, useStore, getState, setState, type Page } from '../store';
+import type { Commands, ControllerStick, LinkStatus, LogEntry, LogSource, VideoState } from '../contract/types';
+import { api, etaNow, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, useStore, getState, setState, type AppState, type Page } from '../store';
 import { I, Spinner } from './icons';
 import { Popover, Seed, useNow, Modal, Seg } from './common';
 import { QqNotifyPanel } from './QqNotifyPanel';
@@ -607,81 +607,66 @@ const PAD_KEYS: Record<string, string> = {
   h: 'HOME', enter: 'PLUS', backspace: 'MINUS', c: 'CAPTURE',
 };
 
+function controllerOccupied(s: AppState) {
+  return (s.task !== null && s.task.status !== 'stopped')
+    || ['running', 'paused', 'pausing', 'stopping'].includes(s.script.status)
+    || !!s.devices.easycon.busyBy;
+}
+
 /** 虚拟手柄浮窗（键盘和指针共用同一按键状态）。 */
 export function VirtualPad() {
   const on = useStore((s) => s.ui.pad);
+  const connected = useStore((s) => s.connected);
   const savedKeymap = useStore((s) => s.keymap);
   const output = useStore((s) => s.controllerOutput);
-  const occupied = useStore((s) => (s.task !== null && s.task.status !== 'stopped') || ['running', 'paused', 'pausing', 'stopping'].includes(s.script.status) || !!s.devices.easycon.busyBy);
+  const occupied = useStore(controllerOccupied);
   const deviceConnected = useStore((s) => s.devices.easycon.status === 'connected');
-  const [keyboard, setKeyboard] = useState<ControllerKeyboard | null>(null);
+  const keyboard = useStore((s) => s.controllerKeyboard);
   const [changingKeyboard, setChangingKeyboard] = useState(false);
   useEffect(() => {
-    if (!on || !isDesktop) return;
-    let current = true;
-    api().request('controller.getKeyboard', {}).then((value) => { if (current) setKeyboard(value); })
-      .catch((err: unknown) => { if (current) toast(errorText(err), 'error'); });
-    return () => { current = false; };
-  }, [on, occupied]);
+    if (!isDesktop || !connected) return;
+    void syncControllerKeyboard().catch((err: unknown) => toast(errorText(err), 'error'));
+  }, [connected]);
   useEffect(() => {
-    if (!isDesktop || !on || savedKeymap) return;
+    if (!isDesktop || !connected || savedKeymap || (!on && !keyboard?.enabled)) return;
     let active = true;
     api().request('controller.getKeymap', {}).then(({ mapping }) => {
-      if (active) setState(() => ({ keymap: mapping }));
+      if (active) setState((s) => s.keymap ? {} : { keymap: mapping });
     }).catch((err: unknown) => { if (active) toast(errorText(err), 'error'); });
     return () => { active = false; };
-  }, [on, savedKeymap]);
-  const [active, setActive] = useState(true);
+  }, [connected, on, savedKeymap, keyboard?.enabled]);
+  const [sampleActive, setSampleActive] = useState(true);
   const [demoPressed, setDemoPressed] = useState<string[]>([]);
   const [demoSticks, setDemoSticks] = useState<Record<'LS' | 'RS', ControllerStick>>({ LS: { x: 128, y: 128 }, RS: { x: 128, y: 128 } });
+  const active = isDesktop ? keyboard?.enabled === true : sampleActive;
   const display = isDesktop ? output?.buttons ?? [] : demoPressed;
   const sticks = isDesktop ? output?.sticks : demoSticks;
-  const [pos, setPos] = useState({ x: Math.max(0, window.innerWidth - 220), y: Math.max(0, window.innerHeight - 260) });
+  const [pos, setPos] = useState({ x: Math.max(0, window.innerWidth - 220), y: Math.max(0, window.innerHeight - 320) });
   const drag = useRef<{ x: number; y: number } | null>(null);
   const pressed = useRef(new Map<string, string>());
+  const draggingSticks = useRef(new Set<'LS' | 'RS'>());
   const queue = useRef(Promise.resolve());
   const request = (action: () => Promise<void>) => {
     if (!isDesktop) return;
     queue.current = queue.current.then(action).catch((err: unknown) => {
-      if (getState().devices.easycon.status === 'connected') toast(errorText(err), 'error');
+      const state = getState();
+      if (state.devices.easycon.status === 'connected' && !controllerOccupied(state)) toast(errorText(err), 'error');
     });
   };
-  const draggingSticks = useRef(new Set<'LS' | 'RS'>());
-  const release = () => {
-    if (!pressed.current.size && !draggingSticks.current.size) return;
-    pressed.current.clear();
-    draggingSticks.current.clear();
-    setDemoPressed([]);
-    setDemoSticks({ LS: { x: 128, y: 128 }, RS: { x: 128, y: 128 } });
-    request(() => api().request('controller.release', {}));
-  };
-  const standby = () => {
-    pressed.current.clear();
-    draggingSticks.current.clear();
-    setDemoPressed([]);
-    setActive(false);
-    if (!isDesktop) void api().request('controller.standby', {});
-    else request(async () => {
-      await api().request('controller.standby', {});
-      setKeyboard(await api().request('controller.getKeyboard', {}));
-    });
-  };
-  const close = () => setUi({ pad: false });
-  useEffect(() => {
-    if (on && (occupied || !deviceConnected)) setActive(false);
-  }, [occupied, on, deviceConnected]);
-  const wasOpen = useRef(false);
-  useEffect(() => {
-    if (on && deviceConnected && !occupied) setActive(true);
-    if (!on && wasOpen.current && deviceConnected && !occupied) standby();
-    wasOpen.current = on;
-  }, [on]);
+  const canSend = (state: AppState) => state.devices.easycon.status === 'connected' && !controllerOccupied(state);
   const press = (input: string, key: string) => {
-    if (pressed.current.has(input)) return;
+    const state = getState();
+    const keyboardInput = input.startsWith('key-');
+    if (pressed.current.has(input) || !canSend(state) || (isDesktop && keyboardInput && !state.controllerKeyboard?.enabled)) return;
     const held = [...pressed.current.values()].includes(key);
     pressed.current.set(input, key);
     setDemoPressed([...pressed.current.values()]);
-    if (!held) request(() => api().request('controller.key', { key, pressed: true }));
+    if (!held) request(async () => {
+      const current = getState();
+      if (canSend(current) && (!keyboardInput || (current.controllerKeyboard === state.controllerKeyboard && document.hasFocus()))) {
+        await api().request('controller.key', { key, pressed: true });
+      }
+    });
   };
   const lift = (input: string) => {
     const key = pressed.current.get(input);
@@ -689,26 +674,64 @@ export function VirtualPad() {
     pressed.current.delete(input);
     const held = [...pressed.current.values()];
     setDemoPressed(held);
-    if (!held.includes(key)) request(() => api().request('controller.key', { key, pressed: false }));
+    if (!held.includes(key)) request(async () => {
+      if (canSend(getState())) await api().request('controller.key', { key, pressed: false });
+    });
   };
+  const releaseInputs = (kind?: 'key-' | 'pointer-') => {
+    for (const input of pressed.current.keys()) if (!kind || input.startsWith(kind)) lift(input);
+    if (kind === 'key-') return;
+    for (const side of draggingSticks.current) moveStick(side, { x: 128, y: 128 });
+    draggingSticks.current.clear();
+  };
+  const standby = () => {
+    releaseInputs();
+    if (!isDesktop) {
+      setSampleActive(false);
+      void api().request('controller.standby', {});
+    } else {
+      request(() => api().request('controller.standby', {}));
+    }
+  };
+  const close = () => setUi({ pad: false });
   useEffect(() => {
-    if (!on) return;
+    if (!on) {
+      releaseInputs(isDesktop ? 'pointer-' : undefined);
+    } else if (!isDesktop) {
+      setSampleActive(deviceConnected && !occupied);
+    }
+  }, [on]);
+  useEffect(() => {
+    if (occupied || !deviceConnected) releaseInputs();
+    if (isDesktop && !active) releaseInputs('key-');
+    if (!isDesktop && (occupied || !deviceConnected)) setSampleActive(false);
+  }, [active, occupied, deviceConnected]);
+  useEffect(() => {
+    if (!isDesktop && !on) return;
     const down = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && event.ctrlKey) { event.preventDefault(); close(); return; }
-      const { ui, framing } = getState();
-      if (event.key === 'Escape' && !ui.modal && !ui.popover && !framing) {
-        if (!event.repeat && !occupied && deviceConnected) { if (active) standby(); else setActive(true); }
+      const state = getState();
+      const { ui, framing } = state;
+      if (event.key === 'Escape' && event.ctrlKey && ui.pad) { event.preventDefault(); close(); return; }
+      if (event.key === 'Escape' && ui.pad && !ui.modal && !ui.popover && !framing) {
+        if (!event.repeat && canSend(state)) {
+          if (isDesktop || sampleActive) standby();
+          else setSampleActive(true);
+        }
         event.preventDefault();
         return;
       }
-      if (!active || occupied || !deviceConnected || ui.modal || ui.popover || framing || event.altKey || event.ctrlKey || event.metaKey) return;
-      if ((event.target as HTMLElement | null)?.closest('input, textarea, select, button, [contenteditable=true]')) return;
-      const key = (savedKeymap ?? PAD_KEYS)[event.key.toLowerCase()];
+      if (!(isDesktop ? state.controllerKeyboard?.enabled && state.keymap : sampleActive) || !canSend(state) || ui.modal || ui.popover || framing
+        || event.defaultPrevented || event.isComposing || event.repeat || event.altKey || event.ctrlKey || event.metaKey) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest('input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable]:not([contenteditable=false])')) return;
+      if (target?.closest('button, input[type=checkbox], input[type=radio]') && (event.key === ' ' || event.key === 'Enter')) return;
+      const key = (isDesktop ? state.keymap : PAD_KEYS)?.[event.key.toLowerCase()];
       if (!key) return;
       event.preventDefault();
       press(`key-${event.code}`, key);
     };
     const up = (event: KeyboardEvent) => lift(`key-${event.code}`);
+    const release = () => releaseInputs();
     const visibility = () => { if (document.hidden) release(); };
     document.addEventListener('keydown', down);
     document.addEventListener('keyup', up);
@@ -721,7 +744,7 @@ export function VirtualPad() {
       document.removeEventListener('visibilitychange', visibility);
       window.removeEventListener('blur', release);
     };
-  }, [on, active, savedKeymap, occupied, deviceConnected]);
+  }, [isDesktop ? true : on, sampleActive]);
   if (!on) return null;
   const button = (key: string, label = key) => key ? <button type="button" disabled={occupied || !deviceConnected} className={display.includes(key) ? 'on' : ''} aria-label={key}
     onPointerDown={(event) => {
@@ -734,13 +757,15 @@ export function VirtualPad() {
     onPointerCancel={(event) => lift(`pointer-${event.pointerId}`)}
     onLostPointerCapture={(event) => lift(`pointer-${event.pointerId}`)}
     onKeyDown={(event) => {
-      if (event.key !== ' ' && event.key !== 'Enter') return;
+      if ((event.key !== ' ' && event.key !== 'Enter') || !active || event.repeat) return;
       event.preventDefault();
       press(`key-${event.code}`, key);
     }}>{label}</button> : <span />;
   const moveStick = (side: 'LS' | 'RS', position: ControllerStick) => {
     if (!isDesktop) setDemoSticks((previous) => ({ ...previous, [side]: position }));
-    request(() => api().request('controller.stick', { side, ...position }));
+    request(async () => {
+      if (canSend(getState())) await api().request('controller.stick', { side, ...position });
+    });
   };
   const stick = (side: 'LS' | 'RS') => {
     const { x, y } = sticks?.[side] ?? { x: 128, y: 128 };
@@ -775,12 +800,12 @@ export function VirtualPad() {
       <div className="vpad-g" style={{ marginTop: 6 }}>{button('UP', '↑')}{button('X')}{button('')}{button('LEFT', '←')}{button('Y')}{button('A')}{button('DOWN', '↓')}{button('B')}{button('RIGHT', '→')}</div>
       <div className="row" style={{ justifyContent: 'space-around', marginTop: 8 }}>{stick('LS')}{stick('RS')}</div>
       <div className="dim" style={{ fontSize: 10.5, marginTop: 6 }}>实际输出 {display.length ? display.join(' + ') : deviceConnected ? '无按键' : '未连接'}</div>
-      {isDesktop && <label className="chk" style={{ fontSize: 11, marginTop: 5 }}><input type="checkbox" checked={keyboard?.enabled ?? false} disabled={!keyboard?.available || !active || occupied || changingKeyboard} onChange={(event) => {
-        const enabled = event.target.checked;
+      {isDesktop && <label className="chk" style={{ fontSize: 11, marginTop: 5 }}><input type="checkbox" checked={active} disabled={!keyboard?.available || !deviceConnected || occupied || changingKeyboard} onChange={(event) => {
+        const enabled = event.currentTarget.checked;
         setChangingKeyboard(true);
-        api().request('controller.setKeyboard', { enabled }).then(setKeyboard).catch((err: unknown) => toast(errorText(err), 'error')).finally(() => setChangingKeyboard(false));
+        void syncControllerKeyboard(enabled).catch((err: unknown) => toast(errorText(err), 'error')).finally(() => setChangingKeyboard(false));
       }} />后台键盘控制</label>}
-      <div className="dim" style={{ fontSize: 10.5, marginTop: 6 }}>Esc 启用/待机 · 右键拖动 · Ctrl+Esc 关闭</div>
+      <div className="dim" style={{ fontSize: 10.5, marginTop: 6 }}>{isDesktop ? 'Esc 停用后台键盘' : 'Esc 启用/待机'} · 右键拖动 · Ctrl+Esc 关闭</div>
     </div>
   );
 }

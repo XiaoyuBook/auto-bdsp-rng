@@ -86,7 +86,7 @@ class CandidateBlockStore {
   }
 }
 
-function createCandidateArchive() {
+function createCandidateArchive({ isRoundVisible = () => true } = {}) {
   const snapshots = new Map();
   const preparations = new Set();
   const selected = ({ runId, round, snapshotId } = {}) => {
@@ -104,16 +104,15 @@ function createCandidateArchive() {
   const rowAt = (entry, index, revision = entry.revision, lockedRowId = entry.meta.lockedRowId) =>
     entry.data.at(index, entry.meta.snapshotId, revision, lockedRowId ?? null);
 
-  function begin(meta) {
-    if (snapshots.has(meta.snapshotId)) return get(meta.snapshotId);
+  function beginEntry(meta) {
+    if (snapshots.has(meta.snapshotId)) return snapshots.get(meta.snapshotId);
     const entry = { meta: { ...structuredClone(meta), status: 'searching', rawCount: 0, reachableCount: 0 },
       data: new CandidateBlockStore(), reverse: new CandidateBlockStore(), evidence: [], revision: 0 };
-    snapshots.set(meta.snapshotId, entry);
-    return metaOf(entry);
+    if (isRoundVisible(meta)) snapshots.set(meta.snapshotId, entry);
+    return entry;
   }
 
-  function append(snapshotId, rows) {
-    const entry = snapshots.get(snapshotId);
+  function append(entry, rows) {
     if (!entry || entry.meta.status !== 'searching') return undefined;
     const start = entry.data.size;
     for (const row of rows) {
@@ -128,8 +127,7 @@ function createCandidateArchive() {
     return start;
   }
 
-  function markReachable(snapshotId, start, mask) {
-    const entry = snapshots.get(snapshotId);
+  function markReachable(entry, start, mask) {
     if (!entry || entry.meta.status !== 'searching' || !Number.isSafeInteger(start) || start < 0
       || typeof mask !== 'string' || start + mask.length > entry.data.size || /[^01]/.test(mask)) return undefined;
     const revision = ++entry.revision;
@@ -142,8 +140,7 @@ function createCandidateArchive() {
     return metaOf(entry);
   }
 
-  function lock(snapshotId, rowId) {
-    const entry = snapshots.get(snapshotId);
+  function lock(entry, rowId) {
     if (!entry) return undefined;
     const index = sourceIndex(entry, rowId);
     if (index < 0) return undefined;
@@ -152,10 +149,9 @@ function createCandidateArchive() {
     return rowAt(entry, index);
   }
 
-  function finish(snapshotId, { status, lockedRowId } = {}) {
-    const entry = snapshots.get(snapshotId);
+  function finish(entry, { status, lockedRowId } = {}) {
     if (!entry || entry.meta.status !== 'searching') return metaOf(entry);
-    if (lockedRowId !== undefined) lock(snapshotId, lockedRowId);
+    if (lockedRowId !== undefined) lock(entry, lockedRowId);
     entry.meta.status = status ?? 'completed';
     return metaOf(entry);
   }
@@ -175,9 +171,9 @@ function createCandidateArchive() {
     return order;
   }
 
-  function addEvidence(snapshotId, { rows = [], ...details }) {
-    const entry = snapshots.get(snapshotId);
+  function addEvidence(entry, { rows = [], ...details }) {
     if (!entry) return undefined;
+    const { snapshotId } = entry.meta;
     const first = entry.reverse.size;
     for (const row of rows) entry.reverse.append({ ...row, source: 'reverse' });
     const item = { ...structuredClone(details), snapshotId, evidenceId: `${snapshotId}:reverse:${entry.evidence.length + 1}`,
@@ -285,11 +281,9 @@ function createCandidateArchive() {
       release() { preparations.delete(lease); } };
   }
 
-  function clear({ runId, keepRunIds = [] } = {}) {
-    const keep = new Set(keepRunIds);
+  function clear({ runId } = {}) {
     const removed = new Set();
     for (const entry of selected({ runId })) {
-      if (keep.has(entry.meta.runId) || entry.meta.status === 'searching') continue;
       snapshots.delete(entry.meta.snapshotId);
       removed.add(entry);
     }
@@ -299,7 +293,25 @@ function createCandidateArchive() {
     return removed.size;
   }
 
-  return { begin, append, markReachable, lock, finish, get, list, page, addEvidence, evidence, pin, clear };
+  // The hunt owns a handle to its current entry independently of the history index.
+  // Removing the index entry also leaves any saving export's pinned view intact.
+  function beginActive(meta) {
+    const entry = beginEntry(meta);
+    return {
+      meta: metaOf(entry),
+      append: rows => append(entry, rows),
+      markReachable: (start, mask) => markReachable(entry, start, mask),
+      lock: rowId => lock(entry, rowId),
+      finish: options => finish(entry, options),
+      addEvidence: details => addEvidence(entry, details),
+    };
+  }
+
+  return { beginActive, isRoundVisible, begin: meta => metaOf(beginEntry(meta)),
+    append: (id, rows) => append(snapshots.get(id), rows),
+    markReachable: (id, start, mask) => markReachable(snapshots.get(id), start, mask),
+    lock: (id, rowId) => lock(snapshots.get(id), rowId), finish: (id, options) => finish(snapshots.get(id), options),
+    addEvidence: (id, details) => addEvidence(snapshots.get(id), details), get, list, page, evidence, pin, clear };
 }
 
 module.exports = { createCandidateArchive, candidateRowId };

@@ -16,7 +16,7 @@ const labels = {
 function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates = () => {}, candidateArchive, now = Date.now, hasVideo = () => true }) {
   let summary, last, phase = 'idle', baseAdv = 0, npc = 0, nextDelay = frozen.delay, nextStrategy = frozen.strategy;
   let streamed = false, lockedId, lockedSource, lockedCandidate, guard, interval, terminalKind, timelineId = 0;
-  let snapshot, lastReverse, pendingReverse, legacySearch = 0, seedEpoch = 0;
+  let snapshot, activeSearch, lastReverse, pendingReverse, legacySearch = 0, seedEpoch = 0;
   const species = config.target.species;
   const threshold = frozen.shinyThresholdSec ?? config.shinyThresholdSec;
   const unchecked = threshold === 0 ? 'unknown' : 'notShiny';
@@ -42,7 +42,7 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates = (
     end(unchecked);
     flushReverse();
     finishSearch('completed');
-    snapshot = lastReverse = undefined;
+    snapshot = activeSearch = lastReverse = undefined;
     legacySearch = seedEpoch = 0;
     streamed = false;
     lockedId = lockedSource = lockedCandidate = guard = interval = terminalKind = undefined;
@@ -78,7 +78,8 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates = (
     snapshot = { snapshotId, runId, round: round(), searchId: meta.searchId, seedEpoch: meta.seedEpoch,
       kind: meta.mode, reason: meta.reason, parentSnapshotId, seed, createdAt: now(),
       status: 'searching', rawCount: 0, reachableCount: 0 };
-    if (candidateArchive) snapshot = candidateArchive.begin(snapshot);
+    activeSearch = candidateArchive?.beginActive(snapshot);
+    if (activeSearch) snapshot = activeSearch.meta;
     else if (meta.mode !== 'legacy') setCandidates({ runId, round: round(), rows: [], append: false });
     updateRound({ candidateCount: 0, snapshotId, actualDelay: undefined,
       ...(seed.seed0 && { seed0: seed.seed0, seed1: seed.seed1 }),
@@ -92,14 +93,14 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates = (
   }
   function finishSearch(status, lockedRowId) {
     if (!snapshot || snapshot.status !== 'searching') return;
-    snapshot = candidateArchive ? candidateArchive.finish(snapshot.snapshotId, { status, lockedRowId })
+    snapshot = activeSearch ? activeSearch.finish({ status, lockedRowId })
       : { ...snapshot, status, ...(lockedRowId && { lockedRowId }) };
     announceSnapshot();
   }
   function storeRows(items, flags, tags = [], reachable = false) {
     const added = items.map((row, index) => ({ ...makeRow(row, flags?.[index], tags), reachable }));
     const start = snapshot.rawCount;
-    if (candidateArchive) candidateArchive.append(snapshot.snapshotId, added);
+    if (activeSearch) activeSearch.append(added);
     else setCandidates({ runId, round: round(), rows: added, append: true });
     snapshot.rawCount += added.length;
     if (reachable) snapshot.reachableCount += added.length;
@@ -123,7 +124,7 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates = (
     ensureLegacySearch();
     const matchKind = items.length === 1 ? 'unique' : items.length > 1 ? 'multiple' : 'none';
     const rows = items.map(row => makeRow(row, lockedSource));
-    const evidence = candidateArchive.addEvidence(snapshot.snapshotId, { matchKind,
+    const evidence = activeSearch.addEvidence({ matchKind,
       shinyGuardTriggered: triggered, delays, ...(snapshot.lockedRowId && { lockedRowId: snapshot.lockedRowId }), rows });
     lastReverse = { evidenceId: evidence.evidenceId, candidate: evidence.rows[0] };
     return evidence;
@@ -159,7 +160,7 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates = (
       case 'search.begin': return beginSearch(a);
       case 'search.batch': {
         if (snapshot?.searchId !== a.searchId) return;
-        if (candidateArchive) snapshot = candidateArchive.markReachable(snapshot.snapshotId, a.start, a.mask) ?? snapshot;
+        if (activeSearch) snapshot = activeSearch.markReachable(a.start, a.mask) ?? snapshot;
         else snapshot.reachableCount += Array.from(a.mask).filter(value => value === '1').length;
         return;
       }
@@ -234,7 +235,7 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates = (
       const id = candidateArchive ? rowId ?? entry.id : entry.id;
       if (id !== lockedId) {
         lockedId = id;
-        if (candidateArchive && rowId) lockedCandidate = candidateArchive.lock(snapshot.snapshotId, rowId) ?? entry;
+        if (candidateArchive && rowId) lockedCandidate = activeSearch.lock(rowId) ?? entry;
         else if (candidateArchive) {
           lockedCandidate = entry;
           // Legacy workers may publish their lock before a candidate payload.
@@ -311,11 +312,13 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates = (
     if (guard && code === 'reverseGuard') evidence.push({ label: '反查匹配', value: `唯一候选 · Adv ${guard.adv} · ${guard.shiny === 'square' ? '方闪' : '星闪'}`, tone: 'good' });
     if (Number.isFinite(interval) && threshold > 0) evidence.push({ label: '判闪间隔', value: `${interval.toFixed(3)} 秒`, compare: { measured: interval, threshold, unit: '秒', higherMeans: '出闪' } });
     timeline(detail, result.status === 'failed' ? 'error' : 'result');
+    const historyVisible = round() && (candidateArchive?.isRoundVisible({ runId, round: round() }) ?? true);
+    activeSearch = undefined;
     return { runId, round: round(), phase, code, title: labels[code] ?? labels.scriptError, detail, evidence,
-      candidateIds: code === 'reverseGuard' && guard ? [guard.id] : [],
-      ...(code === 'reverseGuard' && guard?.snapshotId && { candidateRefs: [{ snapshotId: guard.snapshotId,
+      candidateIds: code === 'reverseGuard' && historyVisible && guard ? [guard.id] : [],
+      ...(code === 'reverseGuard' && historyVisible && guard?.snapshotId && { candidateRefs: [{ snapshotId: guard.snapshotId,
         rowId: guard.rowId, evidenceId: lastReverse?.evidenceId }] }),
-      suggestions: round() ? [{ label: '查看本轮记录', action: { kind: 'openRecord' } }] : [],
+      suggestions: historyVisible ? [{ label: '查看本轮记录', action: { kind: 'openRecord' } }] : [],
       ...(captured && { framePreserved: hasVideo() }), ...(typeof result.inputsStopped === 'boolean' && { inputsStopped: result.inputsStopped }) };
   }
   return { onEvent, report, log, recordSearchBatch, setNextStrategy(strategy) { nextStrategy = strategy; },

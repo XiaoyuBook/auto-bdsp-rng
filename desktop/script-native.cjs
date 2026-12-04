@@ -14,6 +14,8 @@ function runNative(executable, config, handlers) {
   let error;
   let killTimer;
   let pipeline = Promise.resolve();
+  let pendingPause = false;
+  let resumeReply;
   const startupTimer = setTimeout(() => fail(new Error('原生脚本启动或预检超时。')), 15_000);
 
   function fail(reason) {
@@ -33,12 +35,28 @@ function runNative(executable, config, handlers) {
     killTimer = setTimeout(() => child.kill(), 2_000);
   }
 
+  function pause() {
+    pendingPause = true;
+    if (ready && !stopping) write({ command: 'pause' });
+  }
+
+  function resume(text) {
+    if (stopping || result || error || !ready || resumeReply) return Promise.resolve({ ok: false, reason: '脚本当前无法继续。' });
+    const { promise, resolve } = Promise.withResolvers();
+    resumeReply = resolve;
+    write({ command: 'resume', text });
+    return promise;
+  }
+
   function messageReceived(message) {
     switch (message?.event) {
       case 'runtime.ready':
         if (ready || message.role !== 'script' || message.protocol !== 1) throw new Error('原生脚本协议不匹配。');
         ready = true;
-        if (!stopping) write(config);
+        if (!stopping) {
+          write(config);
+          if (pendingPause) write({ command: 'pause' });
+        }
         break;
       case 'runtime.fatal': throw new Error(message.message || '原生脚本运行时故障。');
       case 'request':
@@ -55,6 +73,16 @@ function runNative(executable, config, handlers) {
       case 'script.started': clearTimeout(startupTimer); break;
       case 'script.log': if (!stopping) handlers.log(message.message); break;
       case 'script.progress': if (!stopping) handlers.progress?.(message); break;
+      case 'script.paused':
+        pendingPause = false;
+        if (!stopping) handlers.paused?.(message);
+        break;
+      case 'script.resume-result': {
+        const resolve = resumeReply;
+        resumeReply = undefined;
+        resolve?.(message.ok ? { ok: true } : { ok: false, reason: message.reason });
+        break;
+      }
       case 'script.image-result': if (!stopping) handlers.imageResult?.(message); break;
       case 'script.done':
         result = message;
@@ -88,6 +116,8 @@ function runNative(executable, config, handlers) {
     child.once('close', (code, signal) => {
       clearTimeout(startupTimer);
       clearTimeout(killTimer);
+      resumeReply?.({ ok: false, reason: error?.message || result?.message || '脚本已停止。' });
+      resumeReply = undefined;
       void pipeline.then(() => {
         if (stopping) resolve();
         else if (error) reject(error);
@@ -98,7 +128,7 @@ function runNative(executable, config, handlers) {
     });
   });
 
-  return { done, stop };
+  return { done, stop, pause, resume };
 }
 
 module.exports = { runNative };

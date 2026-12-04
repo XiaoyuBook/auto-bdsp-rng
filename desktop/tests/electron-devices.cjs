@@ -17,12 +17,18 @@ async function testDevices({ main, ready, rpc, js, subscribe, waitFor, BrowserWi
   const mock = await waitEvent(main, `e.type === 'device.status' && e.devices.easycon.status === 'connected'`, '模拟伊机控');
   assert.equal(mock.devices.video.status, 'disconnected');
 
+  const initialKeyboard = await rpc(main, 'controller.getKeyboard', {});
+  assert.deepEqual(initialKeyboard, { enabled: false, available: true });
+  await rpc(main, 'controller.setKeyboard', { enabled: true });
+  await waitEvent(main, `e.type === 'controller.keyboard' && e.state.enabled`, '后台键盘开关事件');
   const script = 'electron-fixture.txt';
   const text = 'A 35\nWAIT 800\nPRINT("old-tail")\n';
   await rpc(main, 'scripts.save', { path: script, text });
   assert.equal((await rpc(main, 'scripts.read', { path: script })).text.replace(/\r\n/g, '\n'), text);
   await rpc(main, 'scripts.run', { path: script, text });
   await waitEvent(main, `e.type === 'script.state' && e.state.status === 'running' && e.state.line === 2`, '无视频脚本进入 WAIT');
+  await waitEvent(main, `e.type === 'controller.keyboard' && !e.state.enabled`, '手动脚本接管停用后台键盘');
+  assert.equal((await rpc(main, 'controller.getKeyboard', {})).enabled, false);
   await rpc(main, 'scripts.pause', {});
   assert.equal((await waitScript('paused')).state.line, 2);
   const badEdit = await rpc(main, 'scripts.resume', { text: 'NOT VALID!\n' });
@@ -79,7 +85,16 @@ async function testDevices({ main, ready, rpc, js, subscribe, waitFor, BrowserWi
   assert.equal((await waitVideo(preview)).frame.sourceId, sourceId);
   assert.deepEqual((await waitOverlay(preview, true)).overlay.matchRoi, roi);
   await assert.rejects(rpc(preview, 'devices.disconnectVideo', {}), /无权访问/);
+  await assert.rejects(rpc(preview, 'prefs.get', {}), /无权访问/);
   await assert.rejects(rpc(preview, 'prefs.save', { previewShowRegions: false }), /无权访问/);
+  await assert.rejects(rpc(preview, 'controller.setKeyboard', { enabled: true }), /无权访问/);
+  await assert.rejects(rpc(preview, 'preview.prefs.set', { zoomFactor: 0.75 }), /preview preference/);
+  assert.deepEqual(await rpc(preview, 'preview.prefs.get', {}), { alwaysOnTop: true, showOverlay: true });
+  assert.equal(preview.isAlwaysOnTop(), true);
+  assert.deepEqual(await rpc(preview, 'preview.prefs.set', { alwaysOnTop: false }), { alwaysOnTop: false, showOverlay: true });
+  assert.equal(preview.isAlwaysOnTop(), false);
+  assert.deepEqual(await rpc(preview, 'preview.prefs.set', { showOverlay: false }), { alwaysOnTop: false, showOverlay: false });
+  assert.equal((await rpc(main, 'prefs.get', {})).previewShowRegions, false);
   await assert.rejects(rpc(preview, 'task.stop', { runId: 'anything' }), /无权访问/);
   await assert.rejects(rpc(preview, 'records.export', {}), /无权访问/);
   for (const window of [preview, main]) {
@@ -90,6 +105,9 @@ async function testDevices({ main, ready, rpc, js, subscribe, waitFor, BrowserWi
     assert.equal((await waitVideo(window)).frame.sourceId, sourceId);
   }
   await ready(main);
+  assert.deepEqual(await rpc(preview, 'preview.prefs.get', {}), { alwaysOnTop: false, showOverlay: false });
+  assert.equal(preview.isAlwaysOnTop(), false);
+  await rpc(preview, 'preview.prefs.set', { alwaysOnTop: true, showOverlay: true });
   console.log('PASS 主窗和独立预览共享视频及草稿叠加层，两个窗口刷新后复用会话');
 
   await rpc(main, 'config.previewRoi', { clear: true });

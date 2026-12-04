@@ -67,10 +67,13 @@ async function testAutomation({ main, ready, rpc, js, subscribe, waitFor, Browse
   assert.deepEqual(requiredMissing(await call('hunt.preflight', { config: hunt })), []);
   assert.deepEqual(requiredMissing(await call('tid.preflight', { config: tid })), []);
 
+  await call('controller.setKeyboard', { enabled: true });
+  await event('controller.keyboard', 'e.state.enabled', '启动前后台键盘启用');
   await click('[data-nav="hunt"]', '定点页面');
   await click('[data-testid="start"]', '定点启动按钮');
   const { runId } = await event('run.started', `e.kind === 'hunt'`, '定点启动');
   await waitCapture(runId, 'seed', 40);
+  assert.equal((await call('controller.getKeyboard')).enabled, false);
   const button = text => `[...document.querySelectorAll('button')].find(node => node.textContent.trim() === ${JSON.stringify(text)})`;
   await waitFor(() => evaluate(`Boolean(${button('调整 delay 策略（下轮生效）')})`), '运行页 Delay 按钮');
   await evaluate(`${button('调整 delay 策略（下轮生效）')}.click()`);
@@ -143,11 +146,13 @@ async function testAutomation({ main, ready, rpc, js, subscribe, waitFor, Browse
   assert.match(record, /,user,/);
   console.log('PASS 轮次列表可查到指定运行，并导出本轮 CSV 和停止证据');
 
+  await call('controller.setKeyboard', { enabled: true });
   await click('[data-nav="tid"]', 'TID 页面');
   await click('[data-testid="tid-start"]', 'TID 启动按钮');
   const { runId: tidRunId } = await event('run.started', `e.kind === 'tid'`, 'TID 启动');
   // TID emits its own initial progress. The second event proves that the native worker also started.
   await waitCapture(tidRunId, 'tid', 64, 2);
+  assert.equal((await call('controller.getKeyboard')).enabled, false);
   await click('[data-testid="stop"]', 'TID 停止按钮');
   await awaitStop(tidRunId, 'user');
   await show('[data-testid="stop-report"]', 'TID 停止报告');
@@ -176,9 +181,17 @@ async function testAutomation({ main, ready, rpc, js, subscribe, waitFor, Browse
   await call('devices.reconnectEasyCon');
   const { runId: closingHunt } = await call('hunt.start', { config: hunt });
   await waitCapture(closingHunt, 'seed', 40);
+  assert.deepEqual(await call('records.clear', { runId: closingHunt }), { cleared: 1 });
+  await event('records.cleared', `${belongs(closingHunt)} && e.throughRound === 1`, '清空活动轮次历史');
+  assert.deepEqual(await call('records.rounds', { runId: closingHunt }), []);
+  assert.deepEqual(await call('records.snapshots', { runId: closingHunt }), []);
+  assert.deepEqual(await call('records.copy', { runId: closingHunt }), { rows: 0 });
   await evaluate('window.desktop.openPreview()');
   const closingPreview = await waitFor(() => BrowserWindow.getAllWindows().find(window => window !== main), '定点关闭测试预览');
   await waitFor(() => js(closingPreview, `Boolean(window.desktop && location.hash === '#/preview')`), '预览加载完成');
+  await subscribe(closingPreview);
+  await waitFor(() => js(closingPreview, `${events('records.cleared', `${belongs(closingHunt)} && e.throughRound === 1`)}.length > 0`), '新预览重放清空状态');
+  await waitFor(() => js(closingPreview, `${events('capture.progress', belongs(closingHunt))}.length > 0`), '新预览保留活动捕获状态');
   const received = [];
   const send = main.webContents.send.bind(main.webContents);
   main.webContents.send = (channel, value) => {
