@@ -79,7 +79,11 @@ const TRIAL_REQUESTS = new Set(['prefs.get', 'app.activity', 'app.rendererReady'
   'app.getUpdateStatus', 'static.presets', 'capture.state', 'controller.getKeyboard', 'controller.getKeymap',
   'config.listSeed', 'hunt.getConfig', 'tid.getConfig', 'records.rounds', 'logs.settings', 'ocr.regions', 'iv.species']);
 
+let lastActivityJson = '';
 function publishActivity(snapshot = activity.getSnapshot()) {
+  const serialized = JSON.stringify(snapshot);
+  if (serialized === lastActivityJson) return;
+  lastActivityJson = serialized;
   session.publish({ type: 'app.activity', activity: snapshot });
 }
 
