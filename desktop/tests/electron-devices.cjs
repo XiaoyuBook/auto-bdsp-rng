@@ -69,22 +69,32 @@ async function testDevices({ main, ready, rpc, js, subscribe, waitFor, BrowserWi
   }
   console.log('PASS 无视频时可热编辑视觉语句，跳过分支正常完成，进入分支在原生语句位置报错');
 
+  const gamepad = gamepadDriver({ main, rpc, js, waitFor, waitEvent, resetEvents });
+  await gamepad.open();
+  await gamepad.assertA(1);
   await resetEvents(main);
-  await js(main, `document.querySelector('[data-testid="chip-easycon"]').click()`);
-  await waitFor(() => js(main, `Boolean([...document.querySelectorAll('button')].find(button => button.textContent.includes('打开虚拟手柄')))`), '伊机控菜单');
-  await js(main, `[...document.querySelectorAll('button')].find(button => button.textContent.includes('打开虚拟手柄')).click()`);
-  const closePad = `document.querySelector('[aria-label="关闭虚拟手柄"]')`;
-  await waitFor(() => js(main, `Boolean(${closePad})`), '虚拟手柄浮窗');
-  await rpc(main, 'controller.setKeyboard', { enabled: true });
-  await rpc(main, 'scripts.record', { action: 'start' });
-  await rpc(main, 'controller.key', { key: 'B', pressed: true });
-  await js(main, `${closePad}.click()`);
-  await waitFor(() => js(main, `!${closePad}`), '统一关闭隐藏浮窗');
-  await waitEvent(main, `e.type === 'controller.gamepadClosed'`, '统一关闭事件');
-  await waitEvent(main, `e.type === 'script.recorded' && e.lines.includes('B UP')`, '关闭手柄释放录制按键');
-  await waitEvent(main, `e.type === 'script.state' && e.state.recording === 'off'`, '关闭手柄结束录制');
-  assert.equal((await rpc(main, 'controller.getKeyboard', {})).enabled, false);
-  console.log('PASS 浮窗关闭经真实 IPC 停用键盘、释放按键并结束录制');
+  await rpc(main, 'scripts.run', { path: script, text: 'B 35\nWAIT 60000\n' });
+  await waitEvent(main, `e.type === 'script.state' && e.state.status === 'running' && e.state.line === 2`, '持有控制器的脚本进入 WAIT');
+  await gamepad.waitKeyboard(false, '任务正在控制');
+  await gamepad.assertA(0);
+  await rpc(main, 'scripts.stop', {});
+  await waitScript('idle');
+  await gamepad.waitKeyboard(false);
+  await gamepad.assertA(0);
+  await gamepad.key('Escape');
+  await gamepad.waitKeyboard(true);
+  await gamepad.assertA(1);
+  await gamepad.key('Escape');
+  await gamepad.waitKeyboard(false);
+  await gamepad.assertA(0);
+  await gamepad.key('Escape');
+  await gamepad.waitKeyboard(true);
+  console.log('PASS 菜单打开无需 Esc，A DOWN=1；脚本接管中及停止后=0；Esc 单次恢复=1、切换待机=0');
+
+  for (const [entry, close] of gamepad.closeRoutes) {
+    await gamepad.assertClose(entry, close);
+    await gamepad.open();
+  }
 
   const camera = original.cameras.find(label => label.includes('模拟'));
   await rpc(main, 'devices.connectVideo', { device: camera, api: 'mf' });
@@ -111,8 +121,8 @@ async function testDevices({ main, ready, rpc, js, subscribe, waitFor, BrowserWi
   assert.equal(overlay.overlay.threshold, 0.7);
   assert.deepEqual((await rpc(main, 'config.listSeed', {})).find(item => item.id === base.id), base);
 
-  await js(main, 'window.desktop.openPreview()');
-  const preview = await waitFor(() => BrowserWindow.getAllWindows().find(window => window !== main), '独立预览');
+  const preview = await testGamepadBlur({ main, BrowserWindow, js, waitFor, gamepad });
+  await gamepad.assertClose(...gamepad.closeRoutes[0]);
   await waitFor(() => js(preview, `Boolean(window.desktop && location.hash === '#/preview')`), '预览桥接');
   await subscribe(preview);
   assert.equal((await waitVideo(preview)).frame.sourceId, sourceId);
@@ -239,6 +249,139 @@ async function testDevices({ main, ready, rpc, js, subscribe, waitFor, BrowserWi
   assert.equal(captureStopped.length, 1);
   assert.equal(captureStopped[0].ok, false);
   console.log('PASS 关闭独立预览时保留捕获，主窗退出时停止捕获并关闭独立预览');
+}
+
+const center = { x: 128, y: 128 };
+const neutral = { type: 'controller.output', buttons: [], sticks: { LS: center, RS: center } };
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function gamepadDriver({ main, rpc, js, waitFor, waitEvent, resetEvents }) {
+  const evaluate = code => js(main, code);
+  const call = (command, payload = {}) => rpc(main, command, payload);
+  const pad = `document.querySelector('.vpad')`;
+  const chip = `document.querySelector('[data-testid="chip-easycon"]')`;
+  const send = (type, keyCode, modifiers = []) => main.webContents.sendInputEvent({ type, keyCode, modifiers });
+  const key = async (keyCode, modifiers) => {
+    send('keyDown', keyCode, modifiers);
+    send('keyUp', keyCode, modifiers);
+  };
+  const focus = async () => {
+    main.show();
+    main.focus();
+    await waitFor(() => evaluate('document.hasFocus()'), '主窗真实焦点');
+  };
+  const waitKeyboard = async (enabled, label = enabled ? '键盘控制中' : '键盘待机') => {
+    await waitFor(() => evaluate(`${pad}?.textContent.includes(${JSON.stringify(label)})`), label);
+    assert.equal((await call('controller.getKeyboard')).enabled, enabled);
+  };
+  const menu = async (action) => {
+    const button = `[...document.querySelectorAll('button')].find(node => node.textContent.startsWith(${JSON.stringify(`${action}虚拟手柄`)}))`;
+    await evaluate(`${chip}.click()`);
+    await waitFor(() => evaluate(`Boolean(${button}?.matches(':enabled'))`), `${action}虚拟手柄菜单项`);
+    await evaluate(`${button}.click()`);
+  };
+  const open = async () => {
+    await focus();
+    await menu('打开');
+    await waitKeyboard(true);
+  };
+  const assertA = async count => {
+    const outputs = `window.testEvents.filter(e => e.type === 'controller.output')`;
+    const pos = await evaluate(`${outputs}.length`);
+    send('keyDown', 'L');
+    try {
+      if (count) await waitFor(() => evaluate(`${outputs}.slice(${pos}).some(e => e.buttons.includes('A'))`), 'L 产生 A DOWN');
+      else await delay(200);
+    } finally {
+      send('keyUp', 'L');
+    }
+    if (count) await waitFor(() => evaluate(`${outputs}.slice(${pos}).some((e, i, list) => !e.buttons.includes('A') && list[i - 1]?.buttons.includes('A'))`), 'L 松开产生 A UP');
+    assert.equal(await evaluate(`${outputs}.slice(${pos}).filter((e, i, list) => e.buttons.includes('A') && !list[i - 1]?.buttons.includes('A')).length`), count);
+  };
+  const closeRoutes = [
+    ['浮窗关闭按钮', () => evaluate(`document.querySelector('[aria-label="关闭虚拟手柄"]').click()`)],
+    ['菜单关闭', () => menu('关闭')],
+    ['Ctrl+Esc', () => key('Escape', ['control'])],
+  ];
+  const assertClose = async (entry, close) => {
+    await focus();
+    await resetEvents(main);
+    await call('scripts.record', { action: 'start' });
+    await call('controller.key', { key: 'B', pressed: true });
+    await call('controller.stick', { side: 'LS', x: 209, y: 82 });
+    await call('controller.stick', { side: 'RS', x: 51, y: 174 });
+    await waitEvent(main, `e.type === 'controller.output' && e.buttons.includes('B') && e.sticks.LS.x === 209 && e.sticks.RS.x === 51`, '关闭前持有按钮与摇杆');
+    await close();
+    await waitFor(() => evaluate(`!${pad}`), '关闭隐藏浮窗');
+    await waitEvent(main, `e.type === 'script.state' && e.state.recording === 'off'`, '关闭结束录制');
+    await waitFor(() => evaluate(`JSON.stringify(window.testEvents.findLast(e => e.type === 'controller.output')) === ${JSON.stringify(JSON.stringify(neutral))}`), '关闭后按钮释放、双摇杆回中');
+    assert.equal((await call('controller.getKeyboard')).enabled, false);
+    await assertA(0);
+    assert.equal(await evaluate(`window.testEvents.filter(e => e.type === 'controller.gamepadClosed').length`), 1);
+    assert.equal(await evaluate(`window.testEvents.filter(e => e.type === 'script.state' && e.state.recording === 'off').length`), 1);
+    assert.deepEqual(await evaluate(`window.testEvents.filter(e => e.type === 'script.recorded').flatMap(e => e.lines).filter(line => /^(B UP|LS RESET|RS RESET)$/.test(line))`), ['B UP', 'LS RESET', 'RS RESET']);
+    console.log(`PASS ${entry}停用键盘、释放按钮、双摇杆回中、仅停录一次、A DOWN=0`);
+  };
+  return { open, waitKeyboard, key, assertA, focus, send, closeRoutes, assertClose };
+}
+
+async function testGamepadBlur({ main, BrowserWindow, js, waitFor, gamepad }) {
+  const debuggerSession = main.webContents.debugger;
+  const currentOutput = () => js(main, `window.testEvents.findLast(e => e.type === 'controller.output')`);
+  const focusedPreview = () => BrowserWindow.getFocusedWindow() !== main && BrowserWindow.getFocusedWindow();
+  let preview;
+  debuggerSession.attach('1.3');
+  try {
+    for (const side of ['LS', 'RS']) {
+      if (preview) preview.hide();
+      await gamepad.focus();
+      await js(main, `(() => {
+        const trace = window.gamepadTrace = { blur: [], pointer: [], errors: [] };
+        window.addEventListener('blur', e => trace.blur.push(e.isTrusted), { once: true });
+        for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+          document.addEventListener(type, e => trace.pointer.push([e.type, e.isTrusted]), { once: true, capture: true });
+        }
+        window.addEventListener('error', e => trace.errors.push(e.message), { once: true });
+        window.addEventListener('unhandledrejection', e => trace.errors.push(String(e.reason)), { once: true });
+      })()`);
+      gamepad.send('keyDown', 'K');
+      const bounds = await js(main, `document.querySelector('[aria-label="${side} 摇杆"]').getBoundingClientRect().toJSON()`);
+      const point = (x, y) => ({ x: bounds.left + bounds.width * x / 255, y: bounds.top + bounds.height * y / 255 });
+      const target = point(209, 82);
+      const mouse = (type, coords, buttons) => debuggerSession.sendCommand('Input.dispatchMouseEvent', { type, ...coords, button: 'left', buttons, clickCount: 1 });
+      await mouse('mousePressed', point(128, 128), 1);
+      try {
+        await mouse('mouseMoved', target, 1);
+        await waitFor(async () => {
+          const report = await currentOutput();
+          return report?.buttons.includes('B') && report.sticks[side].x === 209 && report.sticks[side].y === 82;
+        }, `${side} 实际输出 (209, 82)`);
+        const blur = new Promise(resolve => main.once('blur', resolve));
+        await js(main, 'window.desktop.openPreview()');
+        await blur;
+        preview = await waitFor(focusedPreview, '独立预览获得焦点');
+        assert.ok(BrowserWindow.getAllWindows().includes(preview));
+        await waitFor(async () => (await js(main, 'window.gamepadTrace.blur.length')) === 1, '主窗收到 DOM blur');
+        const trace = await js(main, 'window.gamepadTrace');
+        assert.deepEqual(trace.errors, [], '失焦没有未捕获的渲染异常');
+        assert.deepEqual(trace.blur, [true]);
+        assert.deepEqual(trace.pointer, [], '还未发送鼠标释放，指针捕获也仍未丢失');
+        assert.equal(await js(main, 'document.hasFocus()'), false);
+        await waitFor(async () => JSON.stringify(await currentOutput()) === JSON.stringify(neutral), `${side} 切窗时释放 B 和双摇杆回中`, 450);
+        assert.deepEqual(await js(main, 'window.gamepadTrace.errors'), []);
+        console.log(`PASS ${side} (209, 82) 在鼠标仍按住时真实失焦，双摇杆 (128, 128)，B 释放，无渲染异常`);
+      } finally {
+        if (preview && side === 'LS') preview.hide();
+        await gamepad.focus();
+        await mouse('mouseReleased', target, 0);
+        gamepad.send('keyUp', 'K');
+      }
+    }
+    preview.show();
+    return preview;
+  } finally {
+    debuggerSession.detach();
+  }
 }
 
 async function testOcrDrag({ main, preview, js, rpc, waitFor, sourceId, sourceWidth, sourceHeight }) {

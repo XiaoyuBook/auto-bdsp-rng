@@ -424,7 +424,8 @@ export class SampleBackend implements Backend {
       case 'controller.toggleKeyboard': {
         const enabled = cmd === 'controller.toggleKeyboard' ? !this.keyboard.enabled : p.enabled;
         if (typeof enabled !== 'boolean') throw new Error('键盘控制设置无效。');
-        if (enabled && (this.devices.easycon.status !== 'connected' || this.devices.easycon.busyBy || this.run || this.preparing)) {
+        if (enabled && (this.devices.easycon.status !== 'connected' || this.devices.easycon.busyBy || this.run || this.preparing
+          || ['running', 'paused', 'pausing', 'stopping'].includes(this.script.status))) {
           throw new Error('当前无法启用后台键盘控制。');
         }
         if (!enabled && this.keyboard.enabled && this.script.recording !== 'off') this.record('stop');
