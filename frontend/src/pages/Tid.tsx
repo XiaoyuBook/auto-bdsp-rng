@@ -269,7 +269,7 @@ function TidRun({ tabs, onBack }: { tabs: ReactNode; onBack: () => void }) {
   const p = task.progress;
   const now = useNow(1000, !!p);
   const stopped = task.status === 'stopped';
-  const targetRow = useTargetRow(task.runId, task.round, task.summary?.lockedAdv);
+  const targetRow = useTargetRow(task.runId, task.round, stopped ? undefined : task.summary?.lockedAdv);
   const eta = etaNow(p, now);
   const arrive = p ? Date.now() + eta : undefined;
   return (

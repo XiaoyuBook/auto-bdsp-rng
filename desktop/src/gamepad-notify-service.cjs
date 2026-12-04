@@ -107,10 +107,14 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
   const keyboardButtons = new Set();
   const suppressed = new Set();
   let stopKeyboard;
+  let keyboardEnabled = false;
   let sample = new Set();
   let pendingSample = false;
   let manualQueue = Promise.resolve();
   let keyboardGeneration = 0;
+  let manualGeneration = 0;
+  let standbyCleanup;
+  let closingGamepad;
   let takeover;
   let closed = false;
 
@@ -143,10 +147,12 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
   }
 
   function keyboardState() {
-    return { enabled: Boolean(stopKeyboard), available: Boolean(keyboardSource) };
+    return { enabled: keyboardEnabled, available: Boolean(keyboardSource) };
   }
 
-  function publishKeyboard() {
+  function setKeyboardActive(enabled) {
+    if (keyboardEnabled === enabled) return;
+    keyboardEnabled = enabled;
     emit({ type: 'controller.keyboard', state: keyboardState() });
   }
 
@@ -157,10 +163,11 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
     sample = new Set();
     suppressed.clear();
     stop?.();
-    if (stop) publishKeyboard();
+    setKeyboardActive(false);
   }
 
   function disableKeyboardForTakeover() {
+    ++manualGeneration;
     discardKeyboard();
     if (!takeover) {
       takeover = release().then(receipt => {
@@ -178,39 +185,81 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
       pendingSample = false;
       const current = sample;
       for (const key of suppressed) if (!current.has(key)) suppressed.delete(key);
-      const canSend = stopKeyboard && !isAppFocused() && manualAvailable();
+      const canSend = keyboardEnabled && !isAppFocused() && manualAvailable();
       if (!canSend) for (const key of current) suppressed.add(key);
       const desired = new Set(canSend ? [...current].filter(key => !suppressed.has(key)).map(key => mapping[key]).filter(Boolean) : []);
+      const generation = keyboardGeneration;
       for (const key of keyboardButtons) if (!desired.has(key)) await changeButton(keyboardButtons, key, false);
       for (const key of desired) {
-        if (!stopKeyboard || isAppFocused() || !manualAvailable()) break;
+        if (generation !== keyboardGeneration || !keyboardEnabled || isAppFocused() || !manualAvailable()) break;
         await changeButton(keyboardButtons, key, true);
       }
     }).catch(() => { keyboardButtons.clear(); });
   }
 
-  function enableKeyboard() {
+  function enableKeyboard(enabled = true) {
+    if (closed || closingGamepad || standbyCleanup || takeover || !manualAvailable()) {
+      throw new Error('当前无法启用后台键盘控制。');
+    }
     if (!keyboardSource) throw new Error('此平台不支持后台键盘控制。');
-    const generation = ++keyboardGeneration;
-    let first = true;
-    stopKeyboard = keyboardSource(Object.keys(mapping), keys => {
-      if (generation !== keyboardGeneration) return;
-      if (first) for (const key of keys) suppressed.add(key);
-      first = false;
-      updateSample(keys);
-    }, error => {
-      if (generation !== keyboardGeneration) return;
-      discardKeyboard();
-      void release().catch(() => {});
-      log?.({ source: 'easycon', level: 'warn', message: error.message });
-    });
-    publishKeyboard();
+    if (!stopKeyboard) {
+      const generation = ++keyboardGeneration;
+      let first = true;
+      let escapeHeld = false;
+      stopKeyboard = keyboardSource([...Object.keys(mapping), 'escape', 'ctrl+escape', 'escape-held'], keys => {
+        if (generation !== keyboardGeneration) return;
+        const escape = keys.has('escape') || keys.has('ctrl+escape') || keys.has('escape-held');
+        const escapePressed = !first && escape && !escapeHeld;
+        escapeHeld = escape;
+        if (escapePressed && keys.has('ctrl+escape')) {
+          reportKeyboardError(closeGamepad());
+          return;
+        }
+        const toggle = escapePressed && keys.has('escape') && !isAppFocused() && manualAvailable();
+        const mapped = new Set([...keys].filter(key => Object.hasOwn(mapping, key)));
+        if (first || toggle) for (const key of mapped) suppressed.add(key);
+        first = false;
+        updateSample(mapped);
+        if (toggle) reportKeyboardError(toggleKeyboard());
+      }, error => {
+        if (generation !== keyboardGeneration) return;
+        discardKeyboard();
+        void release().catch(() => {});
+        log?.({ source: 'easycon', level: 'warn', message: error.message });
+      });
+    }
+    for (const key of sample) suppressed.add(key);
+    setKeyboardActive(enabled);
   }
 
-  async function standby() {
-    discardKeyboard();
-    try { await release(); }
-    finally { await onStandby(); }
+  function reportKeyboardError(action) {
+    void action.catch(error => log?.({ source: 'easycon', level: 'warn', message: error.message }));
+  }
+
+  function standby({ keepShortcuts = false } = {}) {
+    ++manualGeneration;
+    if (keepShortcuts) setKeyboardActive(false);
+    else discardKeyboard();
+    if (!standbyCleanup) {
+      standbyCleanup = release().then(receipt => {
+        if (receipt?.status === 'failed') throw new Error(receipt.reason);
+      }).finally(onStandby).finally(() => { standbyCleanup = undefined; });
+    }
+    return standbyCleanup;
+  }
+
+  function closeGamepad() {
+    if (!closingGamepad) {
+      closingGamepad = standby().finally(() => { closingGamepad = undefined; });
+      emit({ type: 'controller.gamepadClosed' });
+    }
+    return closingGamepad;
+  }
+
+  async function toggleKeyboard() {
+    if (keyboardEnabled) await standby({ keepShortcuts: true });
+    else enableKeyboard();
+    return keyboardState();
   }
 
   function onDeviceLost(role) {
@@ -305,7 +354,9 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
         const { key, pressed } = payload;
         if (!BUTTONS.has(key) || typeof pressed !== 'boolean') throw new Error('按键或按键状态无效。');
         if (pressed && !canUseManual()) throw new Error('伊机控正在被自动任务使用。');
+        const generation = manualGeneration;
         return queueManual(() => {
+          if (generation !== manualGeneration || standbyCleanup) return;
           if (pressed && !canUseManual()) throw new Error('伊机控正在被自动任务使用。');
           return changeButton(rendererButtons, key, pressed);
         });
@@ -315,23 +366,24 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
         if (!['LS', 'RS'].includes(side) || ![x, y].every(value => Number.isInteger(value) && value >= 0 && value <= 255)) {
           throw new Error('摇杆位置无效。');
         }
+        const generation = manualGeneration;
         return queueManual(() => {
+          if (generation !== manualGeneration || standbyCleanup) return;
           if ((x !== 128 || y !== 128) && !canUseManual()) throw new Error('伊机控正在被自动任务使用。');
           return devices.request(command, { side, x, y });
         });
       }
       case 'controller.release': return release();
       case 'controller.standby': return standby();
+      case 'controller.closeGamepad': return closeGamepad();
       case 'controller.getKeyboard': return keyboardState();
+      case 'controller.toggleKeyboard': return toggleKeyboard();
       case 'controller.setKeyboard': {
         if (typeof payload.enabled !== 'boolean') throw new Error('键盘控制设置无效。');
         if (!payload.enabled) {
-          if (stopKeyboard) await standby();
+          if (keyboardEnabled) await standby();
           else discardKeyboard(); // Invalidates a pending keymap-triggered restart.
-        } else if (!stopKeyboard) {
-          if (closed || takeover || !manualAvailable()) throw new Error('当前无法启用后台键盘控制。');
-          enableKeyboard();
-        }
+        } else if (!keyboardEnabled) enableKeyboard();
         return keyboardState();
       }
       case 'controller.getKeymap': return { mapping: { ...mapping } };
@@ -340,10 +392,11 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
         saveJson(keymapFile, { mapping: next });
         mapping = next;
         if (stopKeyboard) {
+          const wasEnabled = keyboardEnabled;
           discardKeyboard();
           const generation = keyboardGeneration;
           await release();
-          if (!closed && !takeover && generation === keyboardGeneration && manualAvailable()) enableKeyboard();
+          if (!closed && !standbyCleanup && !takeover && generation === keyboardGeneration && manualAvailable()) enableKeyboard(wasEnabled);
         }
         return { mapping: { ...mapping } };
       }

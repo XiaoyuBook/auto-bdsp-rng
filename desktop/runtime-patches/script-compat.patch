@@ -47,9 +47,16 @@ index b5dcc5a1dfa1df67decc9ecd5ca39d5bd449aa53..f71a25fdfa7aa5994ac742bb8bb981f6
          if (error) continue;
          std::stable_sort(files.begin(),files.end(),[](const auto& a,const auto& b) {
 diff --git a/runtime/include/ecs_runtime.hpp b/runtime/include/ecs_runtime.hpp
+index 1ed9e8e..21caf0c 100644
 --- a/runtime/include/ecs_runtime.hpp
 +++ b/runtime/include/ecs_runtime.hpp
-@@ -30,6 +30,9 @@
+@@ -25,11 +25,15 @@ struct ExecutionPoint {
+ struct RuntimeOptions {
+     std::function<void(const std::string&, const Json&)> device;
+     std::map<std::string, std::function<Json()>> external_getters;
++    std::function<Json(const std::string&)> external_getter;
+     std::map<std::string, std::function<Json(const Json&)>> extern_functions;
+     std::function<void(const std::string&, bool)> print;
      std::function<void(const std::string&)> alert;
      std::function<bool()> cancelled;
      std::function<void(int64_t)> wait;
@@ -59,16 +66,31 @@ diff --git a/runtime/include/ecs_runtime.hpp b/runtime/include/ecs_runtime.hpp
      std::function<void(int64_t, int64_t)> beep;
      std::function<void(const ExecutionPoint&)> trace;
      std::function<uint32_t()> random_word;
-@@ -41,3 +44,5 @@
+@@ -41,3 +45,5 @@ Json encode_value(const Json& value);
  Json evaluate(const Program& program, const RuntimeOptions& options = {});
  void cancellable_wait(int64_t milliseconds, const std::function<bool()>& cancelled);
  }
 +
 +namespace poke::ecs { Json evaluate_editable(Program program, const RuntimeOptions& options); }
+diff --git a/runtime/include/script_video.hpp b/runtime/include/script_video.hpp
+index f8c727c..d43ff8a 100644
+--- a/runtime/include/script_video.hpp
++++ b/runtime/include/script_video.hpp
+@@ -8,7 +8,8 @@ class ScriptVideo {
+     struct Impl;
+     std::unique_ptr<Impl> impl_;
+ public:
+-    ScriptVideo(const Json& config, const Json& metadata, const std::filesystem::path& script_dir, Emit output, Emit diagnostic);
++    ScriptVideo(const Json& config, const Json& metadata, const std::filesystem::path& script_dir, Emit output, Emit diagnostic,
++                std::function<Json()> video_source = {});
+     ~ScriptVideo();
+     void bind(ecs::RuntimeOptions& options);
+ };
 diff --git a/runtime/src/ecs_runtime.cpp b/runtime/src/ecs_runtime.cpp
+index 7be7175..286b68e 100644
 --- a/runtime/src/ecs_runtime.cpp
 +++ b/runtime/src/ecs_runtime.cpp
-@@ -71,7 +71,10 @@
+@@ -71,7 +71,10 @@ struct Environment {
      }
  };
  class Evaluator {
@@ -80,7 +102,7 @@ diff --git a/runtime/src/ecs_runtime.cpp b/runtime/src/ecs_runtime.cpp
      const RuntimeOptions& options_;
      Environment main_, library_;
      std::map<std::string, std::pair<Stmt, Environment*>> functions_;
-@@ -85,16 +88,116 @@
+@@ -85,16 +88,116 @@ class Evaluator {
      int64_t now() const { return options_.monotonic_ns ? options_.monotonic_ns() : int64_t(now_ns()); }
      bool cancelled() const { return options_.cancelled && options_.cancelled(); }
      void check(const std::optional<Location>& location = {}) const { if (cancelled()) throw ScriptError("ScriptCancelled", "脚本已取消", location); }
@@ -90,8 +112,6 @@ diff --git a/runtime/src/ecs_runtime.cpp b/runtime/src/ecs_runtime.cpp
 +    }
      void observe(const Location& location, const std::string& action, std::optional<int64_t> duration = {}) {
 -        if (options_.trace) options_.trace({location, action, double(now_ns()) / 1e9, duration, callers_.empty() ? std::optional<Location>{} : callers_.back(), loops_});
--    }
--    void sequence(const Sequence& body, Environment& environment, bool skip = false) {
 +        if (options_.trace) options_.trace(point(location, action, duration));
 +    }
 +    void checkpoint(const ExecutionPoint& current, int64_t remaining = 0) {
@@ -171,7 +191,8 @@ diff --git a/runtime/src/ecs_runtime.cpp b/runtime/src/ecs_runtime.cpp
 +        for (auto& [node, location] : locations) node->location = std::move(location);
 +        record_symbols();
 +        ++revision_;
-+    }
+     }
+-    void sequence(const Sequence& body, Environment& environment, bool skip = false) {
 +    void sequence(Sequence& body, Environment& environment, bool skip = false) {
          environment.declare(declarations(body));
 -        for (const auto& s : body) {
@@ -202,7 +223,21 @@ diff --git a/runtime/src/ecs_runtime.cpp b/runtime/src/ecs_runtime.cpp
          }
      }
      Json expression(const Expr& e, Environment& env) {
-@@ -165,7 +268,8 @@
+@@ -106,8 +209,11 @@ class Evaluator {
+                 if (e->name_kind != "external") return env.get(e->name, e->location);
+                 auto found = options_.external_getters.find(e->name);
+                 if (found == options_.external_getters.end() || !found->second) found = options_.external_getters.find("@" + e->name);
+-                if (found == options_.external_getters.end() || !found->second) runtime_error("找不到外部变量 " + e->name + " 的 getter", e->location);
+-                return int32(require_integer(found->second(), e->location, "外部变量 getter 返回值"));
++                Json value;
++                if (found != options_.external_getters.end() && found->second) value = found->second();
++                else if (options_.external_getter) value = options_.external_getter(e->name);
++                else runtime_error("找不到外部变量 " + e->name + " 的 getter", e->location);
++                return int32(require_integer(value, e->location, "外部变量 getter 返回值"));
+             }
+             case Expression::Unary: {
+                 const auto operand = expression(e->right, env);
+@@ -165,7 +271,8 @@ class Evaluator {
      Json call(const std::string& name, const Json& args, const Location& location) {
          check(location);
          if (const auto found = functions_.find(name); found != functions_.end()) {
@@ -212,7 +247,7 @@ diff --git a/runtime/src/ecs_runtime.cpp b/runtime/src/ecs_runtime.cpp
              if (args.size() != declaration->parameters.size()) runtime_error("函数 " + name + " 需要 " + std::to_string(declaration->parameters.size()) + " 个参数，实际为 " + std::to_string(args.size()), location);
              Environment locals; locals.parent = globals;
              for (size_t i = 0; i < args.size(); ++i) locals.values[declaration->parameters[i].name] = coerce(args[i], declaration->parameters[i].type_name);
-@@ -187,6 +291,7 @@
+@@ -187,6 +294,7 @@ class Evaluator {
          static const std::set<std::string> builtins = {"WAIT","PRINT","ALERT","RAND","TIME","AMIIBO","BEEP","APPEND","LEN"};
          if (builtins.contains(builtin)) return call_builtin(builtin, args, location);
          if (const auto found = externs_.find(name); found != externs_.end()) {
@@ -220,7 +255,7 @@ diff --git a/runtime/src/ecs_runtime.cpp b/runtime/src/ecs_runtime.cpp
              const auto callback = options_.extern_functions.find(name);
              if (callback == options_.extern_functions.end()) runtime_error("EXTERN 函数 " + name + " 没有运行时实现", location);
              try {
-@@ -257,7 +362,13 @@
+@@ -257,7 +365,13 @@ class Evaluator {
      void wait(int64_t duration, const Location& location) {
          if (duration < 0) runtime_error("等待时间不能小于 0", location);
          check(location); observe(location, "等待 " + std::format("{:.6g}", duration / 1000.0) + " 秒", duration);
@@ -235,7 +270,7 @@ diff --git a/runtime/src/ecs_runtime.cpp b/runtime/src/ecs_runtime.cpp
          catch (const ScriptError& error) { if (error.type == "ScriptCancelled" && !error.location) throw ScriptError(error.type, error.message, location); throw; }
          check(location);
      }
-@@ -289,14 +400,14 @@
+@@ -289,14 +403,14 @@ class Evaluator {
          }
          check(s.location);
      }
@@ -252,7 +287,7 @@ diff --git a/runtime/src/ecs_runtime.cpp b/runtime/src/ecs_runtime.cpp
          Environment local; local.parent = &env; local.default_unassigned = env.default_unassigned;
          if (!s.name.empty()) {
              auto current = require_integer(expression(s.lower, env), s.location, "FOR 下界");
-@@ -325,7 +436,7 @@
+@@ -325,7 +439,7 @@ class Evaluator {
              while (true) { check(s.location); if (loop_body(s, local, {s.location,++iteration,{}}, "继续循环")) return; }
          }
      }
@@ -261,7 +296,7 @@ diff --git a/runtime/src/ecs_runtime.cpp b/runtime/src/ecs_runtime.cpp
          try {
              static const std::map<Statement::Kind,std::string> actions = {{Statement::Assignment,"设置变量"},{Statement::Wait,"计算等待时间"},{Statement::Button,"执行按键"},{Statement::Stick,"操作摇杆"},{Statement::Call,"调用函数"},{Statement::If,"判断条件"},{Statement::For,"进入循环"},{Statement::While,"判断循环条件"},{Statement::Break,"退出循环"},{Statement::Continue,"继续下一轮"},{Statement::Return,"函数返回"}};
              auto action = actions.contains(s.kind) ? actions.at(s.kind) : "执行语句";
-@@ -364,8 +475,8 @@
+@@ -364,8 +478,8 @@ class Evaluator {
              case Statement::Stick: stick(s,env); return;
              case Statement::Call: last_ = call(s.name,arguments(s.arguments,env),s.location); return;
              case Statement::If: {
@@ -272,7 +307,7 @@ diff --git a/runtime/src/ecs_runtime.cpp b/runtime/src/ecs_runtime.cpp
                  Environment local; local.parent = &env; local.default_unassigned = env.default_unassigned; sequence(*body,local); return;
              }
              case Statement::For: for_loop(s,env); return;
-@@ -391,22 +502,13 @@
+@@ -391,22 +505,13 @@ class Evaluator {
          }
      }
  public:
@@ -298,13 +333,14 @@ diff --git a/runtime/src/ecs_runtime.cpp b/runtime/src/ecs_runtime.cpp
              sequence(unit.statements,library_,true);
              if (returned_) return *returned_;
          }
-@@ -416,4 +518,5 @@
+@@ -416,4 +521,5 @@ public:
  };
  }
  Json evaluate(const Program& program, const RuntimeOptions& options) { return Evaluator(program,options).run(); }
 +Json evaluate_editable(Program program, const RuntimeOptions& options) { return Evaluator(std::move(program), options).run(); }
  }
 diff --git a/runtime/src/script_host.cpp b/runtime/src/script_host.cpp
+index b6637c0..e1a9de5 100644
 --- a/runtime/src/script_host.cpp
 +++ b/runtime/src/script_host.cpp
 @@ -14,6 +14,7 @@
@@ -315,7 +351,7 @@ diff --git a/runtime/src/script_host.cpp b/runtime/src/script_host.cpp
  
  namespace poke {
  namespace {
-@@ -29,6 +30,39 @@
+@@ -29,6 +30,39 @@ struct Channel {
      Emit emit;
      Emit diagnostic;
      std::atomic<bool> cancelled=false;
@@ -355,7 +391,7 @@ diff --git a/runtime/src/script_host.cpp b/runtime/src/script_host.cpp
      std::atomic<uint64_t> next_id=1;
      std::mutex mutex;
      std::map<uint64_t,std::shared_ptr<Reply>> pending;
-@@ -41,16 +75,27 @@
+@@ -41,16 +75,27 @@ struct Channel {
          while (std::getline(*input,line)) {
              try {
                  const auto message=Json::parse(line);
@@ -379,15 +415,14 @@ diff --git a/runtime/src/script_host.cpp b/runtime/src/script_host.cpp
                  { std::lock_guard lock(reply->mutex); reply->ready=true; if(message.contains("error")) reply->error=message["error"].is_string()?message["error"].get<std::string>():message["error"].dump(); else reply->value=message.value("result",Json(nullptr)); }
                  reply->changed.notify_all();
 -            } catch (...) { cancelled=true; wake_cancelled(); }
--        }
--        cancelled=true; wake_cancelled();
 +            } catch (...) { cancel(); }
-+        }
+         }
+-        cancelled=true; wake_cancelled();
 +        cancel();
      }
      Json call(const std::string& method,const Json& params) {
          if (cancelled) throw ecs::ScriptError("ScriptCancelled","脚本已取消");
-@@ -129,7 +174,7 @@
+@@ -129,7 +174,7 @@ void ScriptHost::run(const Json& config) {
      bool compiled = false;
      try {
          const auto original_text = config.at("text").get<std::string>();
@@ -396,7 +431,7 @@ diff --git a/runtime/src/script_host.cpp b/runtime/src/script_host.cpp
          compiled = true;
          for (const auto& library : program.libraries) source_lines[library.source] = ecs::split_lines(library.text);
          source_lines[name] = ecs::split_lines(original_text);
-@@ -166,6 +211,44 @@
+@@ -166,6 +211,42 @@ void ScriptHost::run(const Json& config) {
              if (milliseconds < 0) throw std::invalid_argument("等待时间不能小于 0");
              channel->call("controller.sequence",{{"actions",Json::array({{{"kind","wait"},{"duration_ms",milliseconds}}})}});
          };
@@ -417,8 +452,6 @@ diff --git a/runtime/src/script_host.cpp b/runtime/src/script_host.cpp
 +                    try {
 +                        auto edit = ecs::compile(ecs::preview_aliases(text), name, script_dir);
 +                        preflight(edit.json());
-+                        if (edit.metadata().value("requires_video", false) && !metadata.value("requires_video", false))
-+                            ecs::compile_error("暂停后不能新增视频需求，请停止后重新运行", ecs::Location{name});
 +                        auto lines = ecs::split_lines(text);
 +                        apply(std::move(edit));
 +                        { std::lock_guard lock(trace_mutex); source_lines[name] = std::move(lines); }
@@ -441,7 +474,18 @@ diff --git a/runtime/src/script_host.cpp b/runtime/src/script_host.cpp
          options.beep=[](int64_t frequency,int64_t duration){if(!::Beep(DWORD(frequency),DWORD(std::max<int64_t>(0,duration)))) throw std::runtime_error("Failed to beep");};
          options.trace=[&](const ecs::ExecutionPoint& point){
              { std::lock_guard lock(trace_mutex); latest_point=point; ++trace_generation; }
-@@ -187,7 +270,10 @@
+@@ -182,12 +263,19 @@ void ScriptHost::run(const Json& config) {
+             throw std::runtime_error("当前运行时未提供 Amiibo 切换");
+         };
+         std::unique_ptr<ScriptVideo> video;
+-        if (metadata.value("requires_video", false)) {
+-            video = std::make_unique<ScriptVideo>(config, metadata, script_dir, emit_, diagnostic);
++        const auto defer_video = config.value("deferVideo", Json(false)) == true;
++        if (defer_video || metadata.value("requires_video", false)) {
++            std::function<Json()> video_source;
++            if (defer_video && config.value("requestVideo", Json(false)) == true)
++                video_source = [channel] { return channel->call("script.video", Json::object()); };
++            video = std::make_unique<ScriptVideo>(config, metadata, script_dir, emit_, diagnostic, std::move(video_source));
              video->bind(options);
          }
          channel->call("script.acquire",Json::object()); acquired=true;
@@ -453,7 +497,7 @@ diff --git a/runtime/src/script_host.cpp b/runtime/src/script_host.cpp
          if (config.value("audioDiagnostic", Json(false)) == true) {
              try {
                  std::wstring filename(32768, L'\0'); const auto length = GetModuleFileNameW(nullptr, filename.data(), DWORD(filename.size()));
-@@ -200,12 +286,18 @@
+@@ -200,12 +288,18 @@ void ScriptHost::run(const Json& config) {
          if (config.value("diagnostics", Json(false)) == true) phases = std::make_unique<ScriptPhases>(source_lines, diagnostic);
          reporter=std::jthread([&](std::stop_token stop) {
              while (trace_wait.wait(stop, 100) == WAIT_TIMEOUT) {
@@ -476,7 +520,7 @@ diff --git a/runtime/src/script_host.cpp b/runtime/src/script_host.cpp
      } catch(const ecs::ScriptError& error) {
          done["status"]=(error.type=="ScriptCancelled"?"cancelled":"failed");
          if (error.type != "ScriptCancelled") {
-@@ -221,7 +313,7 @@
+@@ -221,7 +315,7 @@ void ScriptHost::run(const Json& config) {
      if (final_point) emit_(point_event(*final_point,root,source_lines));
      if (phases) phases->close();
      if (audio_diagnostic) { try { audio_diagnostic->close(); } catch (...) { /* Log-only cleanup. */ } }
@@ -486,27 +530,30 @@ diff --git a/runtime/src/script_host.cpp b/runtime/src/script_host.cpp
      (void)acquired;
  }
 diff --git a/runtime/src/script_video.cpp b/runtime/src/script_video.cpp
-index fbf5b7adbdb861d4a9cdda8b637ff6228616485b..a29b908294cd8040ffe0481f380dfe5c98fbea57 100644
+index fbf5b7a..d64798c 100644
 --- a/runtime/src/script_video.cpp
 +++ b/runtime/src/script_video.cpp
-@@ -15,59 +15,82 @@ struct ScriptVideo::Impl {
+@@ -15,59 +15,87 @@ struct ScriptVideo::Impl {
      std::shared_ptr<const Frame> cached_frame;
      std::map<std::string,ImageSearchResult> searches;
      std::map<std::pair<LabelRect,std::string>,Json> recognitions;
 -    bool requires_ocr = false;
 -    bool diagnostics = false;
 +    const Json video;
++    const std::function<Json()> video_source;
 +    const Json external_labels;
 +    const std::filesystem::path root;
++    const bool defer_video;
 +    const bool requires_ocr;
 +    const bool diagnostics;
      static Json frame_info(const Frame& frame) {
          return {{"sequence", frame.sequence}, {"timestampNs", std::to_string(frame.timestamp_ns)}, {"width", frame.bgr.cols}, {"height", frame.bgr.rows}};
      }
 +    void open_video() {
-+        if (!video.contains("sharedMemory") || video.at("sharedMemory").empty())
++        const auto source = video_source ? video_source() : video;
++        if (!source.contains("sharedMemory") || source.at("sharedMemory").empty())
 +            throw std::runtime_error("脚本需要搜图或 OCR，请先连接视频源");
-+        try { frames = std::make_unique<SharedFrameReader>(video.at("sharedMemory")); }
++        try { frames = std::make_unique<SharedFrameReader>(source.at("sharedMemory")); }
 +        catch (const SharedFrameSystemError& error) { throw legacy_windows_error(error.system_error); }
 +    }
      std::shared_ptr<const Frame> read_frame() {
@@ -533,11 +580,13 @@ index fbf5b7adbdb861d4a9cdda8b637ff6228616485b..a29b908294cd8040ffe0481f380dfe5c
 +        ocr = std::make_unique<OcrReader>();
 +        if (diagnostics) diagnostic({{"kind", "ocr.model"}, {"model", "PP-OCRv6 small"}, {"files", ocr->model_files()}});
 +    }
-+    Impl(const Json& config, const Json& metadata, const std::filesystem::path& script_dir, Emit emit, Emit diagnostics_sink)
++    Impl(const Json& config, const Json& metadata, const std::filesystem::path& script_dir, Emit emit, Emit diagnostics_sink,
++         std::function<Json()> source)
 +        : output(std::move(emit)), diagnostic(std::move(diagnostics_sink)), video(config.value("video", Json::object())),
-+          external_labels(metadata.at("external_labels")), root(script_dir), requires_ocr(metadata.value("has_ocr", false)),
++          video_source(std::move(source)), external_labels(metadata.at("external_labels")), root(script_dir),
++          defer_video(config.value("deferVideo", Json(false)) == true), requires_ocr(metadata.value("has_ocr", false)),
 +          diagnostics(config.value("diagnostics", Json(false)) == true) {
-+        if (config.value("deferVideo", Json(false)) == true) return;
++        if (defer_video) return;
 +        open_video();
          ImageLabelCollection collection;
          bool label_ocr = false;
@@ -592,7 +641,7 @@ index fbf5b7adbdb861d4a9cdda8b637ff6228616485b..a29b908294cd8040ffe0481f380dfe5c
          const auto& result=found->second;
          output({{"event", "script.image-result"}, {"labelName", result.label_name},
              {"hostTimestamp", std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()},
-@@ -85,6 +108,7 @@ struct ScriptVideo::Impl {
+@@ -85,6 +113,7 @@ struct ScriptVideo::Impl {
                  + std::to_string(frame->bgr.cols) + "x" + std::to_string(frame->bgr.rows));
          const auto region = Json::array({x.convert_to<int>(), y.convert_to<int>(), w.convert_to<int>(), h.convert_to<int>()});
          const auto language = ecs::python_string(args.at(4));
@@ -600,20 +649,34 @@ index fbf5b7adbdb861d4a9cdda8b637ff6228616485b..a29b908294cd8040ffe0481f380dfe5c
          const auto started = now_ns();
          diagnostic({{"kind", "ocr.inference.begin"}, {"region", region}, {"language", language}, {"videoFrame", frame_info(*frame)}});
          const auto key=std::make_pair(LabelRect{x.convert_to<int>(),y.convert_to<int>(),w.convert_to<int>(),h.convert_to<int>()},language);
-@@ -105,7 +129,10 @@ ScriptVideo::ScriptVideo(const Json& config, const Json& metadata, const std::fi
-     : impl_(std::make_unique<Impl>(config, metadata, root, std::move(output), std::move(diagnostic))) {}
+@@ -101,11 +130,21 @@ struct ScriptVideo::Impl {
+         return result.at("text");
+     }
+ };
+-ScriptVideo::ScriptVideo(const Json& config, const Json& metadata, const std::filesystem::path& root, Emit output, Emit diagnostic)
+-    : impl_(std::make_unique<Impl>(config, metadata, root, std::move(output), std::move(diagnostic))) {}
++ScriptVideo::ScriptVideo(const Json& config, const Json& metadata, const std::filesystem::path& root, Emit output, Emit diagnostic,
++                         std::function<Json()> video_source)
++    : impl_(std::make_unique<Impl>(config, metadata, root, std::move(output), std::move(diagnostic), std::move(video_source))) {}
  ScriptVideo::~ScriptVideo() = default;
  void ScriptVideo::bind(ecs::RuntimeOptions& options) {
 -    for (const auto& [name, label] : impl_->labels) options.external_getters[name] = [this, name] { return impl_->search(name); };
-+    for (const auto& item : impl_->external_labels) {
-+        const auto name = item.get<std::string>();
-+        options.external_getters[name] = [this, name] { return impl_->search(name); };
+-    if (impl_->requires_ocr) options.extern_functions["OCR"] = [this](const Json& args) { return impl_->recognize(args); };
++    if (impl_->defer_video) {
++        // A hot edit may add a label after the original metadata was collected.
++        options.external_getter = [this](const std::string& name) { return impl_->search(name); };
++    } else {
++        for (const auto& item : impl_->external_labels) {
++            const auto name = item.get<std::string>();
++            options.external_getters[name] = [this, name] { return impl_->search(name); };
++        }
 +    }
-     if (impl_->requires_ocr) options.extern_functions["OCR"] = [this](const Json& args) { return impl_->recognize(args); };
++    if (impl_->defer_video || impl_->requires_ocr)
++        options.extern_functions["OCR"] = [this](const Json& args) { return impl_->recognize(args); };
  }
  }
 diff --git a/tests/script-host-video-cpp.cjs b/tests/script-host-video-cpp.cjs
-index 65821eb87c372ccf8d7852d80ed4fee42bbf6bc6..87f1e1a96fc3a0885d1f7a3a21977e9cc497672f 100644
+index 65821eb..87f1e1a 100644
 --- a/tests/script-host-video-cpp.cjs
 +++ b/tests/script-host-video-cpp.cjs
 @@ -44,7 +44,7 @@ async function replay(row, scripts, video, publisher) {

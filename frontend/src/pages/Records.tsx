@@ -25,6 +25,7 @@ export function RecordsPage() {
 function RecordsView({ initialRun, initialRound, initialCandidate, initialSnapshot }: { initialRun?: string; initialRound?: number; initialCandidate?: string; initialSnapshot?: string }) {
   const task = useStore((s) => s.task, (a, b) => a?.status === b?.status && a?.summary === b?.summary && a?.locked === b?.locked && a?.searchSnapshot === b?.searchSnapshot);
   const connected = useStore((s) => s.connected);
+  const hasStoppedTidRows = useStore((s) => s.task?.kind === 'tid' && s.task.status === 'stopped' && s.task.tidMatches !== undefined);
   const recordsRevision = useStore((s) => s.recordsRevision);
   const initialRevision = useRef(recordsRevision);
   const [roundList, setRoundList] = useState<{ revision: number; rows: RoundSummary[] }>();
@@ -115,7 +116,7 @@ function RecordsView({ initialRun, initialRound, initialCandidate, initialSnapsh
           {operationId && (saving ? <span role="status">保存中</span> : <button className="btn sm" onClick={() => {
             void api().request('records.cancelTransfer', { operationId }).catch((err: unknown) => setError(errorText(err)));
           }}>取消准备</button>)}
-          <button className="btn danger sm" disabled={busy || !rounds.length} onClick={clearRecords}>清空历史记录</button>
+          <button className="btn danger sm" disabled={busy || (!rounds.length && !hasStoppedTidRows)} onClick={clearRecords}>清空历史记录</button>
         </div>
       </div>
       {notice && <div className="dim" role="status">{notice}</div>}

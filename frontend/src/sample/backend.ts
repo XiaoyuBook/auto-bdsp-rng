@@ -228,13 +228,13 @@ export class SampleBackend implements Backend {
   private prepareRun(runId: string, kind: TaskKind, config: Pick<HuntConfig | TidConfig, 'start' | 'loop'>, run: () => void) {
     if (this.preparing || this.run) throw new Error('已有任务正在运行。');
     this.preparing = runId;
+    this.setKeyboard(false);
     this.announceActivity(runId, true);
     this.emit({ type: 'run.preparing', runId, kind, startPoint: config.start, loop: config.loop, startedAt: Date.now() });
     this.after(350, () => {
       if (this.preparing !== runId) return;
       this.preparing = undefined;
       this.announceActivity(runId);
-      this.setKeyboard(false);
       run();
     });
   }
@@ -421,16 +421,23 @@ export class SampleBackend implements Backend {
       }
       case 'controller.getKeyboard': return r({ ...this.keyboard });
       case 'controller.setKeyboard':
-        if (typeof p.enabled !== 'boolean') throw new Error('键盘控制设置无效。');
-        if (p.enabled && (this.devices.easycon.status !== 'connected' || this.devices.easycon.busyBy || this.run || this.preparing)) {
+      case 'controller.toggleKeyboard': {
+        const enabled = cmd === 'controller.toggleKeyboard' ? !this.keyboard.enabled : p.enabled;
+        if (typeof enabled !== 'boolean') throw new Error('键盘控制设置无效。');
+        if (enabled && (this.devices.easycon.status !== 'connected' || this.devices.easycon.busyBy || this.run || this.preparing)) {
           throw new Error('当前无法启用后台键盘控制。');
         }
-        return r(this.setKeyboard(p.enabled));
+        if (!enabled && this.keyboard.enabled && this.script.recording !== 'off') this.record('stop');
+        return r(this.setKeyboard(enabled));
+      }
       case 'controller.standby':
+      case 'controller.closeGamepad':
         this.setKeyboard(false);
         if (this.script.recording !== 'off') this.record('stop');
+        if (cmd === 'controller.closeGamepad') this.emit({ type: 'controller.gamepadClosed' });
         return r(undefined);
       case 'controller.key':
+      case 'controller.stick':
       case 'controller.release':
         return r(undefined);
 
@@ -624,6 +631,7 @@ export class SampleBackend implements Backend {
       case 'tid.table.export': {
         const request = p as Commands['tid.table.copy']['req'];
         const rows = this.pageTidTable({ ...request, offset: 0, limit: Number.MAX_SAFE_INTEGER }).rows.filter((row) => request.adv === undefined || row.adv === request.adv);
+        if (!rows.length && !request.tableId) return r({ rows: 0 });
         const text = ['帧数,TID,SID,TSV,Display TID,累计用时 (ms),预计到达时间', ...rows.map((row) => [row.adv, row.tid, row.sid, row.tsv, tid6(row.display), row.elapsedMs ?? '', row.arrivalAt ? new Date(row.arrivalAt).toLocaleString() : ''].join(','))].join('\n');
         if (cmd === 'tid.table.copy') await copyText(text); else downloadText('ID 表.csv', text);
         return r({ rows: rows.length });
@@ -661,8 +669,14 @@ export class SampleBackend implements Backend {
       case 'records.clear': {
         const before = this.rounds.length;
         const active = this.run;
-        const throughRound = active && (!p.runId || active.runId === p.runId)
-          ? this.rounds.filter((round) => round.runId === active.runId).at(-1)?.round : undefined;
+        const latestRun = active?.runId ?? this.lastStopReport?.runId;
+        let throughRound = this.rounds.filter((round) => round.runId === latestRun && (!p.runId || p.runId === latestRun)).at(-1)?.round;
+        for (const [key, table] of this.tidTables) {
+          if (p.runId && p.runId !== table.runId) continue;
+          if (active?.runId === table.runId && active.round === table.round) continue;
+          this.tidTables.delete(key);
+          if (!latestRun || latestRun === table.runId) throughRound = Math.max(throughRound ?? 0, table.round);
+        }
         for (const summary of this.rounds) {
           if (p.runId && p.runId !== summary.runId) continue;
           // The active sample round still needs its candidates for the reverse guard.
@@ -1296,24 +1310,23 @@ export class SampleBackend implements Backend {
 
   // ───────────── TID ─────────────
   private tidSeed: [string, string] = ['7D3A19C24E81F05B', '0A55E6D1983BC247'];
-  private tidCache: TidRow[] | null = null;
-  private tidTargetIdx: number[] = [];
-  private computeTid() {
+  private tidTables = new Map<string, { runId: string; round: number; rows: TidRow[]; targets: Set<number>; matches: number[] }>();
+  private computeTid(runId: string, round: number) {
     const rng = new Xorshift128(this.tidSeed[0], this.tidSeed[1]);
     const rows: TidRow[] = [];
     let t = 0;
     const targets = new Set(this.tid.targets);
-    this.tidTargetIdx = [];
+    const matches: number[] = [];
     for (let a = 0; a < this.tid.range; a++) {
       const v = rng.next();
       let row = tidRowFrom(v, a, t);
       // 样例：保证目标池中第一项在搜索范围内命中，方便演示
       if (a === 18342) row = { ...row, display: this.tid.targets[0] ?? row.display };
-      if (targets.has(row.display)) this.tidTargetIdx.push(a);
+      if (targets.has(row.display)) matches.push(a);
       rows.push(row);
       t += munchlaxIntervalMs(a) / 16;
     }
-    this.tidCache = rows;
+    this.tidTables.set(`${runId}:${round}`, { runId, round, rows, targets, matches });
   }
   private generateTidTable(query: Commands['tid.table.generate']['req']) {
     if (query.range > 250_000) throw new Error('样例 ID 表最多生成 250,000 帧。');
@@ -1338,12 +1351,13 @@ export class SampleBackend implements Backend {
     return { tableId, total: rows.length, matches, matchCount: matches.length, targetAdv: matches[0] };
   }
   private pageTidTable(query: Commands['tid.rows']['req']) {
-    const saved = query.tableId ? this.independentTables.get(query.tableId) : undefined;
-    if (query.tableId && !saved) throw new Error('找不到 ID 表，请重新生成。');
-    if (!saved && !this.tidCache) this.computeTid();
-    const targets = saved?.targets ?? new Set(this.tid.targets);
-    let rows = saved?.rows ?? this.tidCache!;
-    if (query.onlyTargets) rows = rows.filter((row) => targets.has(row.display));
+    const saved = query.tableId ? this.independentTables.get(query.tableId) : this.tidTables.get(`${query.runId}:${query.round}`);
+    if (!saved) {
+      if (query.tableId) throw new Error('找不到 ID 表，请重新生成。');
+      return { total: 0, rows: [] };
+    }
+    let rows = saved.rows;
+    if (query.onlyTargets) rows = rows.filter((row) => saved.targets.has(row.display));
     if (query.sort) {
       const { key, dir } = query.sort;
       rows = [...rows].sort((a, b) => ((a[key] ?? -1) - (b[key] ?? -1)) * dir || a.adv - b.adv);
@@ -1375,7 +1389,7 @@ export class SampleBackend implements Backend {
     }]);
     steps.push(['search', 800, () => {
       this.updateRound({ seed0: this.tidSeed[0], seed1: this.tidSeed[1] });
-      this.computeTid();
+      if (this.run) this.computeTid(this.run.runId, round);
       this.tl('result', 'TID/SID Seed 捕获成功', { Seed0: this.tidSeed[0], Seed1: this.tidSeed[1] });
     }]);
     steps.push(['waitTrigger', 0, () => this.tidWait(round)]);
@@ -1390,12 +1404,13 @@ export class SampleBackend implements Backend {
   }
   private tidWait(round: number) {
     if (!this.run) return;
-    const first = this.tidTargetIdx[0];
-    const target = first ?? 18342;
-    const row = this.tidCache![target];
-    this.emit({ type: 'tid.rows', runId: this.run.runId, round, total: this.tidCache!.length, matches: this.tidTargetIdx });
-    this.updateRound({ lockedAdv: target, candidateCount: this.tidTargetIdx.length });
-    this.tl('result', `命中 ${this.tidTargetIdx.length} 个目标，选择最早的 ${tid6(row.display)}（Adv ${fmtInt(target)}）`, { 'Display TID': tid6(row.display), Adv: target });
+    const table = this.tidTables.get(`${this.run.runId}:${round}`);
+    if (!table) return;
+    const target = table.matches[0] ?? Math.min(18342, table.rows.length - 1);
+    const row = table.rows[target];
+    this.emit({ type: 'tid.rows', runId: this.run.runId, round, total: table.rows.length, matches: table.matches });
+    this.updateRound({ lockedAdv: target, candidateCount: table.matches.length });
+    this.tl('result', `命中 ${table.matches.length} 个目标，选择最早的 ${tid6(row.display)}（Adv ${fmtInt(target)}）`, { 'Display TID': tid6(row.display), Adv: target });
     const cur = target - this.tid.delay - 1460;
     this.startProgress(0, cur, target, this.tid.delay, 0, 8.4, () => {
       if (!this.run) return;
@@ -1425,6 +1440,7 @@ export class SampleBackend implements Backend {
     this.timeline = [];
     this.rounds = [];
     this.candidates.clear();
+    this.tidTables.clear();
     this.emit({ type: 'progress.clear', runId: '*' });
     const now = Date.now();
     if (scene === 'setup' || scene === 'fresh') {
@@ -1432,8 +1448,8 @@ export class SampleBackend implements Backend {
       return;
     }
     if (scene === 'tid' || scene === 'tidDone') {
-      this.computeTid();
       const runId = 'R7T2Q';
+      this.computeTid(runId, 2);
       this.run = { runId, kind: 'tid', round: 2, phase: 'waitTrigger', startPoint: 'script', summary: null as never };
       this.emit({ type: 'run.started', runId, kind: 'tid', startPoint: 'script', loop: this.tid.loop, startedAt: now - 9 * 60000 });
       this.run.round = 1;
@@ -1449,8 +1465,9 @@ export class SampleBackend implements Backend {
       else {
         this.tidWait(2);
         this.clearRunTimers();
-        const target = this.tidTargetIdx[0];
-        const row = this.tidCache![target];
+        const { rows, matches } = this.tidTables.get(`${runId}:2`)!;
+        const target = matches[0] ?? Math.min(18342, rows.length - 1);
+        const row = rows[target];
         this.emit({ type: 'progress.clear', runId });
         const result: NamingResult = { runId, round: 2, status: 'done', targetTid: row.display, targetAdv: target, triggerAdv: target - this.tid.delay, actualAdv: target - this.tid.delay + 1, waitedMs: 174300 };
         this.emit({ type: 'naming.result', result });

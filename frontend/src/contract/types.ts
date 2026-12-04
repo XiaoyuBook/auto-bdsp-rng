@@ -486,6 +486,7 @@ export type BackendEvent =
   | { type: 'prefs.changed'; preferences: Preferences }
   | ({ type: 'controller.output' } & ControllerOutput)
   | { type: 'controller.keyboard'; state: ControllerKeyboard }
+  | { type: 'controller.gamepadClosed' }
   | { type: 'app.updateStatus'; status: UpdateStatus }
   | { type: 'app.activity'; activity: ActivitySnapshot }
   | { type: 'logs.settings'; settings: LogSettings }
@@ -623,7 +624,9 @@ export interface Commands {
   'controller.stick': { req: { side: 'LS' | 'RS' } & ControllerStick; res: void };
   'controller.getKeyboard': { req: {}; res: ControllerKeyboard };
   'controller.setKeyboard': { req: { enabled: boolean }; res: ControllerKeyboard };
+  'controller.toggleKeyboard': { req: {}; res: ControllerKeyboard };
   'controller.standby': { req: {}; res: void };
+  'controller.closeGamepad': { req: {}; res: void };
   'controller.key': { req: { key: string; pressed: boolean }; res: void };
   'controller.release': { req: {}; res: void };
   'controller.getKeymap': { req: {}; res: { mapping: Record<string, string> } };

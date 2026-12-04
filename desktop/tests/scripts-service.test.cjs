@@ -7,6 +7,7 @@ const { test } = require('node:test');
 const { RuntimeClient } = require('../runtime-client.cjs');
 const { createScripts } = require('../scripts-service.cjs');
 const { createStorage } = require('../script-storage.cjs');
+const { checkpointScript, editedVisionScript, frameFixture, publishFrame } = require('./script-host-video-cpp.cjs');
 
 const executable = process.env.AUTO_POKE_RUNTIME || path.join(__dirname, '..', 'runtime', 'poke-runtime.exe');
 const native = { skip: !existsSync(executable) && '请先准备 poke-runtime.exe' };
@@ -252,6 +253,65 @@ test('advanced WAIT freezes, releases and restores held inputs, and runs only th
   assert.equal((await controller.call('controller.status')).owned, false);
   await assert.rejects(service.request('scripts.run', { path: 'invalid.ecs', text: 'FOR 2\nA' }));
   assert.equal(events.at(-1).state.status, 'error');
+});
+
+test('advanced paused WAIT accepts a new visual statement and fetches a frame only when reached', native, async t => {
+  await ensureOutput();
+  const frame = frameFixture();
+  const name = 'vision.ecs';
+  for (const scenario of [
+    { name: 'A skips vision without a video source', takeBranch: false, logs: ['native', 'new'], videoRequests: 0 },
+    { name: 'B1 reads the connected video frame', takeBranch: true, logs: ['native', '100', 'new'], videoRequests: 1, publish: true },
+    { name: 'B2 fails at the visual expression and releases A', takeBranch: true, logs: ['native'], videoRequests: 1, error: true },
+  ]) await t.test(scenario.name, {
+    skip: scenario.publish && !frame && 'Build the native frame publisher with runtime:prepare --build.',
+  }, async child => {
+    const controller = await mockController();
+    let availableVideo;
+    const requestedAt = [];
+    const { service, events, logs, existingRoot } = await fixture(child, controller, {
+      getVideo() { requestedAt.push(performance.now()); return availableVideo; },
+    });
+    if (scenario.publish) {
+      await fs.mkdir(path.join(existingRoot, 'ImgLabel'));
+      await fs.writeFile(path.join(existingRoot, 'ImgLabel', '宝可表.IL'), JSON.stringify(frame.label));
+    }
+    const status = () => controller.call('controller.status');
+    await service.request('scripts.run', { path: name, text: checkpointScript });
+    await until(events, event => event.state?.line === 4 && event.state.action?.startsWith('等待 '));
+    const held = (await status()).report.buttons;
+    assert.notEqual(held, 0);
+    await service.request('scripts.pause');
+    const { state: paused } = await until(events, event => event.state?.status === 'paused');
+    assert.equal(paused.line, 4);
+    assert.ok(paused.waitLeftMs > 0 && paused.waitLeftMs <= 500);
+    const neutral = await status();
+    assert.equal(neutral.report.buttons, 0);
+    assert.equal(neutral.owned, true);
+    assert.equal(requestedAt.length, 0);
+    if (scenario.publish) ({ video: availableVideo } = await publishFrame(child, frame));
+
+    const resumedAt = performance.now();
+    assert.deepEqual(await service.request('scripts.resume', {
+      text: editedVisionScript(scenario.takeBranch, scenario.publish),
+    }), { ok: true });
+    assert.equal((await status()).report.buttons, held);
+    assert.equal(requestedAt.length, 0);
+    const { state: final } = await until(events, event => ['idle', 'error'].includes(event.state?.status));
+    assert.equal(final.status, scenario.error ? 'error' : 'idle');
+    assert.ok((requestedAt[0] ?? performance.now()) - resumedAt >= paused.waitLeftMs - 40);
+    assert.equal(requestedAt.length, scenario.videoRequests);
+    if (scenario.error) {
+      assert.equal(final.error.line, 6);
+      assert.equal(final.error.file, name);
+      assert.match(final.error.message, /连接视频源/);
+    }
+    assert.deepEqual(logs.filter(entry => entry.level === 'info').map(entry => entry.message.trim()), scenario.logs);
+    const released = await status();
+    assert.equal(released.report.buttons, 0);
+    assert.equal(released.owned, false);
+    child.diagnostic(`waitLeftMs=${paused.waitLeftMs}, videoRequests=${requestedAt.length}, logs=${JSON.stringify(scenario.logs)}, buttons=${released.report.buttons}, owned=${released.owned}${final.error ? `, error=${final.error.message}` : ''}`);
+  });
 });
 
 test('advanced FOR and WHILE keep their positions and use the edited nested tail', native, async t => {
@@ -502,7 +562,7 @@ test('standby or repeated controller disconnect closes a pending stick and butto
     await service.request('scripts.record', { action: 'start' });
     service.onManualInput({ key: 'A', pressed: true, ts: 20 });
     service.onManualInput({ side: 'LS', x: 128, y: 0, ts: 30 });
-    await terminate();
+    await Promise.all([terminate(), terminate()]);
     await terminate();
     assert.deepEqual(events.filter(event => event.type === 'script.recorded').flatMap(event => event.lines),
       ['A DOWN', 'WAIT 10', 'LS 90', 'A UP', 'LS RESET']);

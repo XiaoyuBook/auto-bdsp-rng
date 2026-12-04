@@ -122,6 +122,12 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
       return { owner };
     }
     if (!run.owner) throw new Error('脚本没有伊机控控制权。');
+    if (run.held && method === 'script.video') {
+      const video = getVideo();
+      if (video?.status !== 'connected' || !video.sharedMemory) return {};
+      run.videoAttached = true;
+      return { sharedMemory: video.sharedMemory };
+    }
     const args = { ...params, owner: run.owner };
     const held = run.held;
     if (held && method === 'script.neutral') return scriptInput(run, 'controller.reset', args);
@@ -185,10 +191,6 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
       check(run);
       const program = await compile(text, run.path, run.staged.root);
       check(run);
-      run.videoDependent = Boolean(program.metadata.requires_video);
-      const availableVideo = run.videoDependent ? getVideo() : null;
-      const video = availableVideo?.status === 'connected' && availableVideo.sharedMemory ? availableVideo : null;
-      run.videoAttached = Boolean(video);
       const report = update => { if (state.status === 'running') publish(update); };
       if (supports(program)) {
         run.stepper = createStepper(program, {
@@ -205,7 +207,7 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
             waitLeftMs: event.waitLeftMs, loop: activeLoop ? { i: activeLoop.iteration, n: activeLoop.total ?? 0 } : undefined };
         };
         run.native = runNative(executable, { text, name: run.path, scriptDir: run.staged.root, rootDirectory: run.staged.root,
-          video: video || {}, deferVideo: true, manualPause: true }, {
+          deferVideo: true, requestVideo: true, manualPause: true }, {
           request: (method, params) => nativeRequest(run, method, params),
           log: print,
           progress: event => report(nativeProgress(event)),

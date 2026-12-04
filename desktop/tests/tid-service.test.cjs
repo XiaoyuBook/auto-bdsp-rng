@@ -5,6 +5,8 @@ const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { createTidService, formatDisplayTid, generateRows } = require('../src/tid-service.cjs');
 const { createActivityCoordinator } = require('../src/activity-coordinator.cjs');
+const { createRecordsLogs } = require('../src/records-logs-service.cjs');
+const { createSession } = require('../session.cjs');
 
 const seed = { seed0: '1111111122222222', seed1: '3333333344444444', adv: 0 };
 // Fixed oracle from Python generate_ids and predict_tid_elapsed_seconds for this Seed.
@@ -58,6 +60,7 @@ function makeHarness(options = {}) {
         stopped.resolve(event.report);
       }
       events.push(event);
+      options.onEvent?.(event);
     },
     clock,
     acquireRun: (id, kind) => {
@@ -222,10 +225,123 @@ test('missed and retried rounds retain associated rows, results, logs and timeli
     const hits = await service.request('tid.rows', { runId, round, offset: 1, limit: 1, onlyTargets: true });
     assert.equal(formatDisplayTid(hits.rows[0].display), '065781');
   }
-  service.clearRows(runId);
+  assert.equal(service.clearRows(runId), true);
+  assert.equal(service.clearRows(runId), false);
   assert.deepEqual(await service.request('tid.rows', { runId, round: 1, offset: 0, limit: 1, onlyTargets: true }), {
     total: 0, rows: [], viewTotal: 0, nonAdvSortLimit: 2_000_000, canSortNonAdv: true,
   });
+});
+
+test('clearing records during a retry removes old TID rows and keeps a saving CSV intact', { timeout: 15_000 }, async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'bdsp-tid-clear-'));
+  const session = createSession('0.1.0');
+  const records = createRecordsLogs({ queryLogs: session.queryLogs });
+  const captureStarted = deferred(), finishCapture = deferred();
+  const openStarted = deferred(), finishOpen = deferred();
+  const disk = require('node:fs/promises');
+  let blockNextOpen = false;
+  let destination;
+  let dialogCalls = 0;
+  let clipboard;
+  const { service, events, stopped } = makeHarness({
+    onEvent(event) { records.onEvent(event); session.publish(event); },
+    async capture(_count, args, now) {
+      if (args.round === 1) return { ...seed, adv: 3, measuredAt: now };
+      captureStarted.resolve();
+      await finishCapture.promise;
+      return { ...seed, measuredAt: now };
+    },
+    adapter: {
+      writeClipboard(text) { clipboard = text; },
+      async showSaveDialog() { dialogCalls++; return { filePath: destination }; },
+      fileSystem: { ...disk, async open(...args) {
+        if (blockNextOpen) {
+          blockNextOpen = false;
+          openStarted.resolve();
+          await finishOpen.promise;
+        }
+        return disk.open(...args);
+      } },
+    },
+  });
+  t.after(async () => {
+    finishCapture.resolve();
+    finishOpen.resolve();
+    await service.shutdown();
+    await records.close();
+    await rm(directory, { recursive: true, force: true, maxRetries: 4, retryDelay: 30 });
+  });
+
+  const page = scope => service.request('tid.rows', { ...scope, offset: 0, limit: 100, sort: { key: 'tid', dir: 1 } });
+  const dataLines = text => text.trimEnd().split('\r\n').slice(1);
+  async function assertTable(scope, count, fileName) {
+    const result = await page(scope);
+    assert.equal(result.total, count);
+    assert.equal(result.rows.length, count);
+    assert.deepEqual(await service.request('tid.table.copy', scope), { rows: count });
+    assert.equal(dataLines(clipboard).length, count);
+    destination = path.join(directory, fileName);
+    assert.deepEqual(await service.request('tid.table.export', scope), { path: destination, rows: count });
+    const csv = await readFile(destination, 'utf8');
+    assert.deepEqual(dataLines(csv).map(line => Number(line.split(',')[0])), Array.from({ length: count }, (_, index) => index));
+    return csv;
+  }
+  async function assertEmpty(scope, tid = service) {
+    const clipboardBefore = clipboard;
+    const dialogCallsBefore = dialogCalls;
+    const result = await tid.request('tid.rows', { ...scope, offset: 0, limit: 100 });
+    assert.deepEqual([result.total, result.rows], [0, []]);
+    assert.deepEqual(await tid.request('tid.table.copy', { ...scope, adv: 4 }), { rows: 0 });
+    assert.deepEqual(await tid.request('tid.table.copy', scope), { rows: 0 });
+    assert.deepEqual(await tid.request('tid.table.export', scope), { rows: 0 });
+    assert.equal(clipboard, clipboardBefore);
+    assert.equal(dialogCalls, dialogCallsBefore);
+  }
+
+  const manual = await service.request('tid.table.generate', { ...seed, range: 6 });
+  const { runId } = await end(service, { loop: { kind: 'count', count: 2 } });
+  await captureStarted.promise;
+  const first = { runId, round: 1 };
+  const second = { runId, round: 2 };
+  assert.equal(eventList(events, 'round.updated', 'summary').find(summary => summary.endedAt).outcome, 'missedTrigger');
+  const capture = eventList(events, 'phase').at(-1);
+  assert.deepEqual([capture.runId, capture.round, capture.phase], [runId, 2, 'capture']);
+  const firstCsv = await assertTable(first, 14, 'before-clear.csv');
+
+  const savingPath = path.join(directory, 'already-saving.csv');
+  destination = savingPath;
+  blockNextOpen = true;
+  const saving = service.request('tid.table.export', { ...first, operationId: 'already-saving' });
+  await openStarted.promise;
+  assert.deepEqual(service.getBusyActivities().find(item => item.id === 'already-saving')?.stage, 'saving');
+  await assert.rejects(readFile(savingPath), { code: 'ENOENT' });
+
+  // Same dispatch order as the desktop records.clear command.
+  const cleared = await records.request('records.clear', {});
+  service.clearRows();
+  if (cleared.cleared > 0) session.clearRecords();
+  assert.deepEqual(cleared, { cleared: 2 });
+  await assertEmpty(first);
+  assert.equal(session.snapshot().events.some(event => event.type === 'tid.rows'), false);
+  finishOpen.resolve();
+  assert.deepEqual(await saving, { path: savingPath, rows: 14 });
+  assert.equal(await readFile(savingPath, 'utf8'), firstCsv);
+
+  finishCapture.resolve();
+  const report = await stopped;
+  assert.deepEqual([report.round, report.outcome], [2, 'named']);
+  assert.deepEqual(eventList(events, 'naming.result', 'result').map(result => [result.round, result.status]), [[1, 'skippedLate'], [2, 'done']]);
+  await assertTable(second, 14, 'round-two.csv');
+  await assertEmpty(first);
+  await assertTable({ tableId: manual.tableId }, 7, 'manual.csv');
+  assert.deepEqual(eventList(session.snapshot().events, 'tid.rows').map(event => event.round), [2]);
+  assert.deepEqual(await records.request('records.rounds'), []);
+  assert.deepEqual((await readdir(directory)).sort(), ['already-saving.csv', 'before-clear.csv', 'manual.csv', 'round-two.csv']);
+
+  const restarted = makeHarness({ adapter: { fileSystem: disk, showSaveDialog() { assert.fail('empty exports need no destination'); },
+    writeClipboard() { assert.fail('empty copies leave the clipboard alone'); } } }).service;
+  t.after(() => restarted.shutdown());
+  await assertEmpty(first, restarted);
 });
 
 test('manual stop wakes a pending wait, suppresses all retries, and confirms stopping before stopped', async () => {
