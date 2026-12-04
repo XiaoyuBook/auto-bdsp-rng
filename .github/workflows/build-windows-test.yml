@@ -1,0 +1,41 @@
+name: Build Windows Test Package
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: app
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: XiaoyuBook/auto-poke-rng
+          ref: da08804018bc4343635bb04756c282c92650f880
+          path: runtime-source
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: git submodule update --init --depth 1 third_party/Project_Xs_CHN
+      - run: npm.cmd --prefix frontend ci
+      - run: npm.cmd --prefix desktop ci
+      - run: npm.cmd --prefix desktop exec --no -- install-electron
+      - run: npm.cmd --prefix desktop run runtime:prepare -- --source "$env:GITHUB_WORKSPACE/runtime-source" --build
+      - run: npm.cmd --prefix frontend test
+      - run: npm.cmd --prefix desktop test
+      - run: npm.cmd --prefix desktop run package:win
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Auto-BDSP-RNG-windows-x64-test
+          path: app/desktop/dist/Auto-BDSP-RNG-*-win-x64/
+          if-no-files-found: error

@@ -47,7 +47,7 @@ function copyFrontendNotices(destination) {
 
 function copyDesktop(destination) {
   for (const entry of fs.readdirSync(desktop, { withFileTypes: true })) {
-    if (entry.name.endsWith('.cjs') || ['data', 'src', 'static-data'].includes(entry.name)) {
+    if (entry.name.endsWith('.cjs') || ['src', 'static-data'].includes(entry.name)) {
       copy(path.join(desktop, entry.name), path.join(destination, entry.name));
     }
   }
@@ -92,14 +92,14 @@ function copyTrackedAssets(app, resources) {
   }
   const destination = path.join(resources, vendorPath);
   fs.mkdirSync(destination, { recursive: true });
-  function extract(repository, revision, target, paths, strip = 0) {
+  function extract(repository, revision, target, paths) {
     const entries = git(repository, ['ls-tree', '-r', '-z', revision, '--', ...paths]).split('\0').filter(Boolean);
     if (!entries.length) throw new Error(`No tracked assets found for ${paths.join(', ')} at ${revision}.`);
     for (const entry of entries) {
       const parts = /^(100(?:644|755)) blob ([a-f\d]+)\t([^\0]+)$/.exec(entry);
       if (!parts) throw new Error(`Expected a regular tracked asset: ${entry}`);
       const [, , object, filename] = parts;
-      const components = filename.split('/').slice(strip);
+      const components = filename.split('/');
       if (!components.length || components.some(component => !component || component === '.' || component === '..' || /[<>:"\\|?*\x00-\x1f]/.test(component))) {
         throw new Error(`Invalid Windows asset path: ${filename}`);
       }
@@ -114,9 +114,9 @@ function copyTrackedAssets(app, resources) {
     }
   }
   extract(project, sourceRevision, app, ['script', 'docs/assets/app-icon.png']);
-  const starter = 'src/auto_bdsp_rng/automation/auto_rng/starter_assets';
-  extract(project, sourceRevision, path.join(app, 'desktop', 'data', 'bdsp-starter'),
-    [`${starter}/seed.ecs`, `${starter}/reverse.ecs`], starter.split('/').length);
+  for (const name of ['seed.ecs', 'reverse.ecs']) {
+    extract(project, sourceRevision, app, [`desktop/data/bdsp-starter/${name}`]);
+  }
   extract(vendor, projectXsRevision, destination, ['configs', 'images', 'LICENSE']);
   const sourceDirty = Boolean(git(project, ['status', '--porcelain', '--ignore-submodules=all', '--untracked-files=all']));
   return { sourceRevision, sourceDirty, projectXsRevision };

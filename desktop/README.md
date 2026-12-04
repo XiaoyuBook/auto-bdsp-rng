@@ -4,11 +4,14 @@
 
 ## 开发启动
 
+先按[准备原生运行时](#准备原生运行时)取得固定提交的 `auto-poke-rng`，放在本仓库旁边。使用其他路径时，在下面的 `runtime:prepare` 命令中加 `--source <路径>`。
+
 ```powershell
+git submodule update --init third_party/Project_Xs_CHN
 npm.cmd --prefix frontend ci
 npm.cmd --prefix desktop ci
 npm.cmd --prefix desktop exec --no -- install-electron
-npm.cmd --prefix desktop run runtime:prepare -- --source D:/project/auto-poke-rng --build
+npm.cmd --prefix desktop run runtime:prepare -- --build
 npm.cmd --prefix desktop run dev -- --build
 ```
 
@@ -40,17 +43,16 @@ npm.cmd --prefix desktop run dev -- --build --electron-dir D:/project/auto-poke-
 
 运行时来源为 [auto-poke-rng 固定提交](https://github.com/XiaoyuBook/auto-poke-rng/tree/da08804018bc4343635bb04756c282c92650f880)。`runtime:prepare` 默认查找本仓的邻仓 `auto-poke-rng`，也可用 `--source` 指定其他路径。脚本校验提交和已跟踪文件，复制 `runtime/bin/Release` 中的 exe、DLL、数据、OCR 模型、本地 VC143 CRT 及配套许可证。
 
-开发调试可直接复制已构建的 Release。`runtime-build.json` 记录输入 checkout、准备方式以及复制后每个文件的 SHA-256。已有 Release 文件可能早于该 checkout 的当前提交。发布前请在固定 checkout 运行源码构建。
+当前主线带有 BDSP 原生补丁，首次准备运行时需使用 `--build`。准备完成后可以重复使用 `desktop/runtime`。`runtime-build.json` 记录源码版本、有效补丁和随包文件的校验值。
 
 ```powershell
-git clone https://github.com/XiaoyuBook/auto-poke-rng.git D:/project/auto-poke-rng-runtime
-git -C D:/project/auto-poke-rng-runtime checkout --detach da08804018bc4343635bb04756c282c92650f880
-npm.cmd --prefix desktop run runtime:prepare -- --source D:/project/auto-poke-rng-runtime --build
+git clone https://github.com/XiaoyuBook/auto-poke-rng.git ../auto-poke-rng
+git -C ../auto-poke-rng checkout --detach da08804018bc4343635bb04756c282c92650f880
 ```
 
 `--build` 从固定提交创建或重用 `desktop/.runtime-build/` 内的独立源码副本，调用上游 `tools/build-runtime.ps1`。需要 Visual Studio 2022 的 C++ x64 工具、Windows SDK、CMake 3.24+ 和上游构建依赖。脚本从 Visual Studio 安装中查找可重分发的 x64 VC143 CRT。也可通过 `--crt-dir` 指定可重分发的 `Microsoft.VC143.CRT` 目录。
 
-仓库含有 `desktop/runtime-patches/bdsp-automation.patch` 时，`--build` 会在独立源码副本中应用补丁并编译。运行时清单和分发包都保留其 SHA-256，补丁副本位于 `resources/runtime/licenses/`。`package:win` 要求使用当前补丁所对应的构建产物。
+`--build` 在独立源码副本中应用 `desktop/runtime-patches/` 的自动化、脚本、视频和控制器补丁。运行时清单记录合并补丁的 SHA-256，测试包内的补丁副本位于 `resources/runtime/licenses/`。`package:win` 校验运行时是否对应当前补丁。
 
 已有专用源码副本时，可用 `--build --build-checkout <路径>` 复用编译缓存。该目录需位于 `desktop/.test-output/` 下，且已应用当前补丁。脚本在编译前后校验源码内容。
 
@@ -69,13 +71,15 @@ npm.cmd --prefix desktop run package:win
 
 `package:win` 默认重新构建前端，已有对应构建时可加 `--skip-build`。如果使用已有的官方 Electron 发行版，可加 `--electron-dir <目录>`。运行 Electron 回归测试时可将 `AUTO_BDSP_ELECTRON_EXE` 设为相同发行版的 `electron.exe` 路径。
 
-打包将当前提交的 `script/` 导入 `resources/app/script/`，同时从该提交记录的 Project_Xs 子模块版本导入 `configs/`、`images/` 和 `LICENSE`。打包前需初始化该子模块。分发使用原始提交中的素材，本地用户配置和自定义图片留在开发工作区。
+打包从当前提交读取 `script/` 和 `desktop/data/bdsp-starter/`，按相同的相对路径放入 `resources/app/`。御三家固定使用其中的 `seed.ecs` 和 `reverse.ecs`。Project_Xs 的 `configs/`、`images/` 和 `LICENSE` 来自该提交指定的子模块版本。打包前需初始化该子模块。
 
 ```powershell
 git submodule update --init third_party/Project_Xs_CHN
 ```
 
 输出为 `desktop/dist/Auto-BDSP-RNG-0.1.0-win-x64/`。分发或移动整个目录，双击其中的 `Auto-BDSP-RNG.exe` 即可启动。目标机器无需安装 Node.js、Python、Visual Studio 或另行部署运行时。再次生成同名分发包前，请移走已有目录。
+
+GitHub Actions 的 **Build Windows Test Package** 需手动运行，产物保存在该次运行的 Artifacts。玩家继续从 [v3.4.5 Release](https://github.com/XiaoyuBook/auto-bdsp-rng/releases/tag/v3.4.5) 下载正式版。
 
 ```text
 Auto-BDSP-RNG.exe

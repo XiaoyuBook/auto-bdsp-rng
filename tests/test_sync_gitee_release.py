@@ -295,11 +295,15 @@ def test_full_archive_is_not_required_or_advertised_as_a_domestic_asset(tmp_path
     body = calls[-1][2]['json']['body']
     assert '[GitHub 下载完整包](https://github.com/XiaoyuBook/auto-bdsp-rng/releases/tag/v3.3.1)' in body
     metadata = json.loads(body.split('<!-- auto-bdsp-update:')[1].split(' -->')[0])
-    assert len(metadata['assets']) == 1
-    assert metadata['assets'][0]['name'].endswith('.update.zip')
-    from auto_bdsp_rng.update_service import _normalize_gitee_releases, build_update_plan
-    releases = _normalize_gitee_releases([{'tag_name': 'v3.3.1', 'body': body}])
-    assert build_update_plan('3.3.0', releases).incremental_available
+    patch_name = 'auto-bdsp-rng-v3.3.0-to-v3.3.1-windows-x64.update.zip'
+    assert metadata == {
+        'schema_version': 1, 'tag_name': 'v3.3.1',
+        'assets': [{
+            'name': patch_name, 'size': len(b'release bytes'),
+            'digest': 'sha256:' + hashlib.sha256(b'release bytes').hexdigest(),
+            'browser_download_url': f'https://gitee.com/shekongsk/auto-bdsp-rng/releases/download/v3.3.1/{patch_name}',
+        }],
+    }
 
 
 def test_large_patch_is_downloaded_for_splitting_but_full_archive_is_excluded(tmp_path, monkeypatch):

@@ -2,6 +2,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 
+const STARTER_ROOT = path.join(__dirname, 'data', 'bdsp-starter');
 const MAX_TEXT = 1024 * 1024;
 const SCRIPT_EXTENSION = /\.(?:txt|rng|ecs)$/i;
 const INVALID_PART = /[\\:<>"|?*\x00-\x1f]|[. ]$|^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i;
@@ -277,4 +278,4 @@ function createStorage({ userData, existingRoot, legacyRoot, readOnly = false })
   return { read, list, save, stage, close: () => pendingWrites };
 }
 
-module.exports = { createStorage, scriptPath, scriptText };
+module.exports = { createStorage, scriptPath, scriptText, STARTER_ROOT };

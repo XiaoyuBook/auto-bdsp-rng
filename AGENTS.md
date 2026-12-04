@@ -9,4 +9,5 @@
 
 - Windows 环境优先使用 PowerShell 命令和 Windows 路径。
 - 修改包含中文的文件前，确认并保留 UTF-8 编码，避免引入乱码。
-- 保持现有 PySide6 UI、Project_Xs、EasyCon、PokeFinder 兼容逻辑，不做无关重构。
+- `main` 维护 Electron 桌面版（`frontend/`、`desktop/`），保留 Project_Xs、EasyCon 和 PokeFinder 的兼容行为。
+- 已停止维护的 PySide6 版保存在 `archive/pyside6`。桌面版需要的共享素材随主线维护。

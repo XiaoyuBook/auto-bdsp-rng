@@ -1,9 +1,6 @@
 name: Sync Gitee Release
 
 on:
-  workflow_run:
-    workflows: [Build Windows Release]
-    types: [completed]
   workflow_call:
     inputs:
       tag:
@@ -40,17 +37,11 @@ defaults:
     shell: bash
 
 concurrency:
-  group: gitee-release-${{ inputs.tag || github.event.workflow_run.head_branch }}
+  group: gitee-release-${{ inputs.tag }}
   cancel-in-progress: false
 
 jobs:
   sync:
-    if: >-
-      github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_repository.full_name == github.repository &&
-       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
-       startsWith(github.event.workflow_run.head_branch, 'v'))
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     # No custom total deadline; GitHub-hosted jobs retain the platform's 6-hour limit.
     steps:
