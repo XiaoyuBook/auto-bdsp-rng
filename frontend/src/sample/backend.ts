@@ -18,6 +18,17 @@ import { DEFAULT_STARTER_DELAY, huntDelay, huntShinyThreshold, STARTER_DELAY_LIM
 type Listener = (e: BackendEvent) => void;
 export type SceneId = 'setup' | 'waiting' | 'guard' | 'starter' | 'tid' | 'tidDone' | 'fresh';
 
+const PREVIEW_PREFERENCES_KEY = 'auto-bdsp-rng.sample.preview';
+
+function samplePreviewPreferences(): Commands['preview.prefs.get']['res'] {
+  try {
+    const saved = JSON.parse(globalThis.localStorage?.getItem(PREVIEW_PREFERENCES_KEY) ?? '{}');
+    return { alwaysOnTop: saved?.alwaysOnTop === true, showOverlay: saved?.showOverlay !== false };
+  } catch {
+    return { alwaysOnTop: false, showOverlay: true };
+  }
+}
+
 export const SAMPLE_FRAME = { url: './sample/frame-cave.jpg', sourceWidth: 1920, sourceHeight: 1080 };
 /** 样例帧中眼睛模板所在位置（源像素） */
 const EYE_TEMPLATE: Rect = { x: 884, y: 426, w: 156, h: 63 };
@@ -147,6 +158,8 @@ export class SampleBackend implements Backend {
   };
   private qqBinding: Commands['notify.getQqBinding']['res'] = { ok: true, status: 'idle' };
   private preferences: Commands['prefs.get']['res'] = { previewAlwaysOnTop: false, previewShowRegions: true, zoomFactor: null, monitorCollapsed: false };
+  private previewPreferences = samplePreviewPreferences();
+  private keyboard: Commands['controller.getKeyboard']['res'] = { enabled: false, available: true };
   private accepted: AcceptedCapture | undefined;
   private manualRunning: { id: number; mode: CaptureMode; test: boolean } | null = null;
   private manualLive = false;
@@ -196,6 +209,14 @@ export class SampleBackend implements Backend {
     for (const l of this.listeners) l(e);
   }
 
+  private setKeyboard(enabled: boolean) {
+    if (this.keyboard.enabled !== enabled) {
+      this.keyboard = { ...this.keyboard, enabled };
+      this.emit({ type: 'controller.keyboard', state: this.keyboard });
+    }
+    return { ...this.keyboard };
+  }
+
   private announceActivity(runId?: string, preparing = false) {
     const activity: ActivitySnapshot = { busy: Boolean(runId), mode: 'normal', blockers: runId ? [{
       id: runId, kind: preparing ? 'prepare' : 'run', label: preparing ? '正在准备任务' : '正在运行任务',
@@ -213,6 +234,7 @@ export class SampleBackend implements Backend {
       if (this.preparing !== runId) return;
       this.preparing = undefined;
       this.announceActivity(runId);
+      this.setKeyboard(false);
       run();
     });
   }
@@ -374,6 +396,7 @@ export class SampleBackend implements Backend {
         return r(undefined);
       }
       case 'devices.disconnectEasyCon':
+        this.setKeyboard(false);
         if (this.script.recording !== 'off') this.record('stop');
         this.devices.easycon = { status: 'disconnected' };
         this.emit({ type: 'devices', devices: { ...this.devices } });
@@ -386,7 +409,25 @@ export class SampleBackend implements Backend {
         this.preferences = { ...this.preferences, ...p };
         this.emit({ type: 'prefs.changed', preferences: { ...this.preferences } });
         return r({ ...this.preferences });
+      case 'preview.prefs.get': return r({ ...this.previewPreferences });
+      case 'preview.prefs.set': {
+        if (Object.entries(p).some(([key, value]) => !['alwaysOnTop', 'showOverlay'].includes(key) || typeof value !== 'boolean')) {
+          throw new Error('预览展示偏好无效。');
+        }
+        const next = { ...this.previewPreferences, ...p };
+        globalThis.localStorage?.setItem(PREVIEW_PREFERENCES_KEY, JSON.stringify(next));
+        this.previewPreferences = next;
+        return r({ ...next });
+      }
+      case 'controller.getKeyboard': return r({ ...this.keyboard });
+      case 'controller.setKeyboard':
+        if (typeof p.enabled !== 'boolean') throw new Error('键盘控制设置无效。');
+        if (p.enabled && (this.devices.easycon.status !== 'connected' || this.devices.easycon.busyBy || this.run || this.preparing)) {
+          throw new Error('当前无法启用后台键盘控制。');
+        }
+        return r(this.setKeyboard(p.enabled));
       case 'controller.standby':
+        this.setKeyboard(false);
         if (this.script.recording !== 'off') this.record('stop');
         return r(undefined);
       case 'controller.key':
@@ -462,16 +503,27 @@ export class SampleBackend implements Backend {
         this.runScript(p.path, p.text);
         return r(undefined);
       case 'scripts.pause':
+        if (this.script.status !== 'running') throw new Error('脚本未在运行。');
         this.setScript({ status: 'pausing' });
-        setTimeout(() => this.setScript({ status: 'paused' }), 300);
+        setTimeout(() => {
+          if (this.script.status === 'pausing') this.setScript({ status: 'paused' });
+        }, 300);
         return r(undefined);
       case 'scripts.resume': {
+        if (this.script.status !== 'paused') return r({ ok: false, reason: '脚本尚未暂停。' });
         const lines = (p.text as string).split('\n');
-        const upto = (this.script.line ?? 1) - 1;
+        const upto = this.script.line ?? 0;
         for (let i = 0; i < upto; i++) {
           if ((lines[i] ?? '') !== (this.scriptLines[i] ?? ''))
-            return r({ ok: false, reason: `第 ${i + 1} 行已执行，不能修改；请只改动第 ${upto + 1} 行之后的代码` });
+            return r({ ok: false, reason: `第 ${i + 1} 行已执行或正在等待，不能修改。请从第 ${upto + 1} 行开始编辑。` });
         }
+        // The demo only validates the basic instructions it simulates. The desktop uses the EasyCon compiler.
+        const invalid = lines.findIndex((line) => {
+          const source = line.trim();
+          return (/^WAIT\b/i.test(source) && !/^WAIT\s+\d+$/i.test(source))
+            || (/^PRINT\s+"/.test(source.toUpperCase()) && !/^PRINT\s+"(?:[^"\\]|\\.)*"$/i.test(source));
+        });
+        if (invalid !== -1) return r({ ok: false, reason: `第 ${invalid + 1} 行：指令格式无效。` });
         this.scriptLines = lines;
         this.setScript({ status: 'running' });
         return r({ ok: true });
@@ -592,6 +644,7 @@ export class SampleBackend implements Backend {
       case 'records.snapshots': return r(this.recordSnapshots(p.runId, p.round));
       case 'records.reverseEvidence': return r([]);
       case 'records.candidates': {
+        if (!this.rounds.some((round) => round.runId === p.runId && round.round === p.round)) return r({ total: 0, rows: [] });
         const snapshot = this.recordSnapshots(p.runId, p.round)[0];
         if (p.snapshotId && snapshot?.snapshotId !== p.snapshotId) return r({ total: 0, rows: [] });
         const all = (this.candidates.get(`${p.runId}:${p.round}`) ?? []).map((row) => ({ ...row,
@@ -607,8 +660,18 @@ export class SampleBackend implements Backend {
       }
       case 'records.clear': {
         const before = this.rounds.length;
-        for (const summary of this.rounds) if (!p.runId || p.runId === summary.runId) this.candidates.delete(`${summary.runId}:${summary.round}`);
+        const active = this.run;
+        const throughRound = active && (!p.runId || active.runId === p.runId)
+          ? this.rounds.filter((round) => round.runId === active.runId).at(-1)?.round : undefined;
+        for (const summary of this.rounds) {
+          if (p.runId && p.runId !== summary.runId) continue;
+          // The active sample round still needs its candidates for the reverse guard.
+          if (summary.runId === this.run?.runId && summary.round === this.run.round) continue;
+          this.candidates.delete(`${summary.runId}:${summary.round}`);
+        }
         this.rounds = this.rounds.filter((summary) => p.runId && p.runId !== summary.runId);
+        this.timeline = this.timeline.filter((item) => p.runId && p.runId !== item.runId);
+        this.emit({ type: 'records.cleared', ...(p.runId ? { runId: p.runId } : {}), ...(throughRound !== undefined ? { throughRound } : {}) });
         return r({ cleared: before - this.rounds.length });
       }
       case 'records.copy':
@@ -627,9 +690,11 @@ export class SampleBackend implements Backend {
         return r({ rows: lines.length });
       }
       case 'records.stopReport':
-        return r(this.lastStopReport?.runId === p.runId && this.lastStopReport?.round === p.round ? this.lastStopReport : null);
+        return r(this.rounds.some((round) => round.runId === p.runId && round.round === p.round)
+          && this.lastStopReport?.runId === p.runId && this.lastStopReport?.round === p.round ? this.lastStopReport : null);
       case 'records.timeline':
-        return r(this.timeline.filter((t) => t.runId === p.runId && t.round === p.round));
+        return r(this.rounds.some((round) => round.runId === p.runId && round.round === p.round)
+          ? this.timeline.filter((t) => t.runId === p.runId && t.round === p.round) : []);
       case 'logs.settings': return r({ ...this.logSettings });
       case 'logs.saveSettings':
         this.logSettings.autoSave = p.autoSave;
@@ -1643,13 +1708,14 @@ export class SampleBackend implements Backend {
   }
   private runScript(path: string, text: string) {
     this.scriptLines = text.split('\n');
+    this.setKeyboard(false);
     this.devices.easycon.busyBy = 'editor';
     this.emit({ type: 'devices', devices: { ...this.devices } });
     this.log('script', `开始运行 ${path}`);
     let line = 0;
     let waitLeft = 0;
     let loopI = 1;
-    this.setScript({ status: 'running', canPause: true, file: path, line: 1, loop: undefined, error: undefined });
+    this.setScript({ status: 'running', canPause: true, file: path, source: path, line: 1, action: undefined, waitLeftMs: undefined, loop: undefined, error: undefined });
     const id = window.setInterval(() => {
       if (this.script.status === 'paused' || this.script.status === 'pausing') return;
       if (this.script.status !== 'running') {

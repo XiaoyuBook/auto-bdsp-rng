@@ -74,7 +74,7 @@ let shutdownPromise;
 let exitAllowed = false;
 let rendererReady = Promise.withResolvers();
 const rendererChecks = new WeakMap();
-const PREVIEW_REQUESTS = new Set(['prefs.get', 'app.activity', 'capture.state']);
+const PREVIEW_REQUESTS = new Set(['preview.prefs.get', 'preview.prefs.set', 'app.activity', 'capture.state']);
 const TRIAL_REQUESTS = new Set(['prefs.get', 'app.activity', 'app.rendererReady', 'app.getUpdateSettings',
   'app.getUpdateStatus', 'static.presets', 'capture.state', 'controller.getKeyboard', 'controller.getKeymap',
   'config.listSeed', 'hunt.getConfig', 'tid.getConfig', 'records.rounds', 'logs.settings', 'ocr.regions', 'iv.species']);
@@ -167,7 +167,7 @@ function createWindow(isPreview = false) {
     height: isPreview ? 480 : 920,
     minWidth: isPreview ? 320 : 720,
     minHeight: isPreview ? 200 : 480,
-    alwaysOnTop: isPreview,
+    alwaysOnTop: isPreview && Boolean(prefs.get().previewAlwaysOnTop),
     backgroundColor: '#191a1a',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -254,6 +254,8 @@ async function createServices() {
       throw new Error('已有任务、脚本或手动捕获正在运行，请停止后重试。');
     }
     activeRun = { id, kind };
+    // Capture can run before the first controller lease. Stop the keyboard sampler as soon as automation takes over.
+    void gamepad.disableKeyboardForTakeover().catch(error => log({ source: 'easycon', level: 'warn', message: error.message, runId: id }));
     return () => { if (activeRun?.id === id) activeRun = undefined; };
   }
   manualStart = async action => {
@@ -277,6 +279,7 @@ async function createServices() {
     videoPreference: prefs.getVideo(), onVideoPreference: prefs.saveVideo,
     onFrame: frame => seedConfig?.onFrame(frame),
     onManualInput: input => scripts?.onManualInput(input),
+    onControllerTakeover: () => gamepad?.disableKeyboardForTakeover(),
   });
   session.publish({ type: 'devices', devices: devices.getState() });
   const getVideo = () => devices.getVideo();
@@ -302,7 +305,7 @@ async function createServices() {
     isBusy: () => Boolean(activeRun || scripts?.isBusy() || ocr?.isBusy()) });
   ocr = createOcr({ createClient, frames, userData, tapButton, isControllerReady,
     isBusy: () => Boolean(activeRun || manualStarting || scripts.isBusy() || capture.isBusy()) });
-  gamepad = createGamepadNotify({ devices, userData, app, Notification, shell, safeStorage, nativeImage, frames, log,
+  gamepad = createGamepadNotify({ devices, userData, app, Notification, shell, safeStorage, nativeImage, frames, log, emit,
     canUseManual: () => activity.canAccept() && !activeRun && !manualStarting && !scripts.isExecuting?.() && !ocr.isBusy(),
     onStandby: () => scripts.request('scripts.record', { action: 'stop' }),
     isAppFocused: () => Boolean(BrowserWindow.getFocusedWindow()) });
@@ -562,6 +565,15 @@ async function routeRequest(event, command, payload) {
       rendererReady.resolve();
       return;
     }
+    case 'preview.prefs.get':
+    case 'preview.prefs.set': {
+      if (parent !== preview) throw new Error('此窗口无权访问独立预览偏好。');
+      const value = command === 'preview.prefs.get'
+        ? await prefs.getPreviewPreferences()
+        : await prefs.savePreviewPreferences(payload);
+      // The serialized preference update applies the setting to the attached preview.
+      return { ...value, alwaysOnTop: parent.isDestroyed() ? value.alwaysOnTop : parent.isAlwaysOnTop() };
+    }
     case 'prefs.get': {
       const value = await prefs.request(command, payload);
       const proof = rendererChecks.get(event.sender);
@@ -614,6 +626,7 @@ async function routeRequest(event, command, payload) {
     case 'records.clear': {
       const result = await records.request(command, payload, parent);
       tid.clearRows(payload.runId);
+      if (result.cleared > 0) session.clearRecords(payload.runId);
       return result;
     }
     case 'scripts.run':

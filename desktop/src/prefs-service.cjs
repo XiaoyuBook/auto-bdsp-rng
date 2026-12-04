@@ -43,7 +43,7 @@ function fitMainBounds(saved, displays) {
 
 function createPreferences({ storage, emit = () => {}, onError = () => {}, boundsDebounceMs = 250 }) {
   let state = { ...DEFAULTS };
-  let loading, main, timer, pending = Promise.resolve();
+  let loading, main, timer, closing, pending = Promise.resolve();
   const windows = new Map();
 
   function load() {
@@ -68,6 +68,7 @@ function createPreferences({ storage, emit = () => {}, onError = () => {}, bound
   function getMainBounds(displays) { return fitMainBounds(state.mainBounds, displays); }
 
   function change(update, apply = () => {}) {
+    if (closing) return Promise.reject(new Error('Desktop preferences are closed.'));
     const writing = pending.then(async () => {
       await load();
       if (Object.entries(update).every(([key, value]) => JSON.stringify(state[key]) === JSON.stringify(value))) return;
@@ -93,8 +94,7 @@ function createPreferences({ storage, emit = () => {}, onError = () => {}, bound
   }
 
   async function request(command, payload = {}) {
-    await load();
-    if (command === 'prefs.get') { await pending; return get(); }
+    if (command === 'prefs.get') { await load(); await pending; return get(); }
     if (command !== 'prefs.save' || !plainObject(payload)) throw new Error('无效的桌面偏好请求。');
     for (const [key, value] of Object.entries(payload)) {
       if (!Object.hasOwn(valid, key) || !valid[key](value)) throw new Error(`无效的桌面偏好：${key}`);
@@ -106,9 +106,38 @@ function createPreferences({ storage, emit = () => {}, onError = () => {}, bound
     return get();
   }
 
+  function previewPreferences() {
+    return { alwaysOnTop: state.previewAlwaysOnTop, showOverlay: state.previewShowRegions };
+  }
+
+  async function getPreviewPreferences() {
+    await load();
+    await pending;
+    return previewPreferences();
+  }
+
+  async function savePreviewPreferences(payload) {
+    if (!plainObject(payload)) throw new Error('Invalid preview preferences.');
+    const update = {};
+    const keys = { alwaysOnTop: 'previewAlwaysOnTop', showOverlay: 'previewShowRegions' };
+    for (const [key, value] of Object.entries(payload)) {
+      if (!Object.hasOwn(keys, key) || !boolean(value)) throw new Error(`Invalid preview preference: ${key}`);
+      update[keys[key]] = value;
+    }
+    await change(update, () => {
+      if (Object.hasOwn(update, 'previewAlwaysOnTop')) {
+        for (const [window, isPreview] of windows) {
+          if (isPreview && !window.isDestroyed()) window.setAlwaysOnTop(state.previewAlwaysOnTop);
+        }
+      }
+      emit({ type: 'prefs.changed', preferences: get() });
+    });
+    return previewPreferences();
+  }
+
   function captureBounds(window) {
     clearTimeout(timer);
-    if (window.isDestroyed()) return;
+    if (closing || window.isDestroyed()) return;
     const mainBounds = windowBounds(window.getNormalBounds());
     if (mainBounds) void change({ mainBounds }).catch(() => {});
   }
@@ -123,7 +152,7 @@ function createPreferences({ storage, emit = () => {}, onError = () => {}, bound
       const bounds = getMainBounds(displays());
       if (bounds) window.setBounds(bounds);
       const changed = () => {
-        if (window.isMinimized() || window.isMaximized() || window.isFullScreen()) return;
+        if (closing || window.isMinimized() || window.isMaximized() || window.isFullScreen()) return;
         clearTimeout(timer);
         timer = setTimeout(() => captureBounds(window), boundsDebounceMs);
         timer.unref();
@@ -138,12 +167,17 @@ function createPreferences({ storage, emit = () => {}, onError = () => {}, bound
     });
   }
 
-  async function close() {
+  function close() {
+    if (closing) return closing;
     if (main) captureBounds(main);
-    await pending;
+    clearTimeout(timer);
+    // All writes enter pending synchronously, including writes waiting for the initial load.
+    closing = Promise.all([pending, loading]).then(() => {});
+    return closing;
   }
 
-  return { load, get, getVideo, saveVideo, getMainBounds, attachWindow, request, close };
+  return { load, get, getVideo, saveVideo, getMainBounds, attachWindow, request,
+    getPreviewPreferences, savePreviewPreferences, close };
 }
 
 module.exports = { createPreferences, fitMainBounds };

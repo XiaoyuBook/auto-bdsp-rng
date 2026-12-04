@@ -83,6 +83,7 @@ function captureDescriptor(state, selection) {
 }
 
 function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = () => {}, onManualInput = () => {},
+  onControllerTakeover = () => {},
   fetchFrame, previewIntervalMs = 125, frameHealthMs = 3_500, connectTimeoutMs = 20_000,
   controllerPollMs = 1_500, videoOptions = {}, frameOptions, videoPreference, onVideoPreference = () => {} } = {}) {
   const video = createClient('video');
@@ -113,6 +114,21 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
     if (role === 'video') videoQueue = run.catch(() => {});
     else controllerQueue = run.catch(() => {});
     return run;
+  };
+  // Drain in-flight manual input before granting any exclusive lease. The
+  // takeover hook may itself queue controller.release, so await it first.
+  const callController = controller.call.bind(controller);
+  controller.call = async (method, ...args) => {
+    if (method !== 'controller.acquire') return callController(method, ...args);
+    ensureOpen();
+    const attempt = controllerAttempt;
+    await onControllerTakeover();
+    return queue('controller', async () => {
+      if (controllerAttempt !== attempt) throw deviceError('DEVICE_CHANGED', '伊机控连接已更换，请重新启动任务。');
+      const receipt = await releaseManual();
+      if (receipt.status === 'failed') throw deviceError('CONTROLLER_RELEASE_FAILED', receipt.reason);
+      return callController(method, ...args);
+    });
   };
   const record = input => notify(onManualInput, { ...input, ts: Date.now() });
   const clearManual = () => {

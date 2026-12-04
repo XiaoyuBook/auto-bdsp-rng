@@ -15,6 +15,8 @@ import { CapturePage, OcrPage, ScriptPage } from './pages/Tools';
 import { IvPage } from './pages/IvTool';
 import { useMedia } from './ui/common';
 import { VideoStage } from './ui/VideoStage';
+import type { PreviewPreferences } from './contract/types';
+import { errorText } from './lib/frames';
 
 const desktopBackend = isDesktop ? new DesktopBackend() : null;
 const sampleBackend = isDesktop ? null : new SampleBackend();
@@ -72,7 +74,7 @@ export function App() {
     return off;
   }, [preview]);
   useEffect(() => {
-    if (!booted || (isDesktop && preview)) return;
+    if (!booted || preview) return;
     let active = true;
     const original = getState().preferences;
     api().request('prefs.get', {}).then((preferences) => {
@@ -200,12 +202,36 @@ function PreviewWindow() {
   const frame = useStore((s) => s.frame);
   const o = useStore((s) => s.overlay);
   const live = useStore((s) => s.task?.status !== 'running' && s.captureLive?.active ? s.captureLive : null);
-  const initialRegions = useStore((s) => s.preferences?.previewShowRegions ?? true);
-  const [regions, setRegions] = useState<boolean>();
-  const showRegions = regions ?? initialRegions;
+  const connected = useStore((s) => s.connected);
+  const [preferences, setPreferences] = useState<PreviewPreferences | null>(null);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  useEffect(() => {
+    if (!connected) return;
+    let active = true;
+    api().request('preview.prefs.get', {}).then((value) => {
+      if (active) setPreferences(value);
+    }).catch((error: unknown) => {
+      if (active) toast(`无法读取预览偏好：${errorText(error)}`, 'error');
+    });
+    return () => { active = false; };
+  }, [connected]);
+  const togglePreference = async (key: keyof PreviewPreferences) => {
+    if (!preferences || savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      setPreferences(await api().request('preview.prefs.set', { [key]: !preferences[key] }));
+    } catch (error) {
+      toast(`无法保存预览偏好：${errorText(error)}`, 'error');
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
   const sv = scoreView(o.matchScore, o.threshold, o.matchReason);
   const matchRects = [];
-  if (showRegions) {
+  if (preferences?.showOverlay) {
     if (o.matchRoi) matchRects.push({ id: 'roi', rect: o.matchRoi, color: '#4fd8c4', label: '眼睛 ROI', dashed: true });
     if (o.matchAt) matchRects.push({ id: 'match', rect: o.matchAt, color: sv.tone === 'good' ? '#63d68e' : '#ff6b6b', thin: true });
   }
@@ -216,7 +242,8 @@ function PreviewWindow() {
         <div className="ovl tr"><span className="pill" title={sv.title}><span className={sv.cls}>{sv.text}</span> / {o.threshold !== undefined ? o.threshold.toFixed(2) : '—'}</span> {sample && !isDesktop && <span className="sample-badge" style={{ height: 20 }}>样例数据</span>}</div>
       </VideoStage>
       <div className="preview-controls row wrap">
-        <button className="btn sm" aria-pressed={showRegions} onClick={() => setRegions(!showRegions)}>显示识别框</button>
+        <button className="btn sm" disabled={!preferences || saving} aria-pressed={preferences?.alwaysOnTop ?? false} onClick={() => void togglePreference('alwaysOnTop')}>置顶</button>
+        <button className="btn sm" disabled={!preferences || saving} aria-pressed={preferences?.showOverlay ?? false} onClick={() => void togglePreference('showOverlay')}>显示识别框</button>
       </div>
       {isDesktop && <div style={{ position: 'absolute', top: 32, left: 0, right: 0 }}><RuntimeStatus /></div>}
       <div className="toasts" aria-live="polite"><PreviewToasts /></div>

@@ -1,6 +1,6 @@
 import { useSyncExternalStore, useRef, useCallback } from 'react';
 import type {
-  ActivitySnapshot, LogSettings, SearchSnapshot, PreflightResult, AcceptedCapture, CaptureLive, CaptureMode, CaptureResult, ControllerOutput, Preferences, UpdateStatus, Backend, BackendEvent, Candidate, Devices, FixAction, LogEntry, LoopMode, NamingResult, Phase, PreflightItem,
+  ActivitySnapshot, LogSettings, SearchSnapshot, PreflightResult, AcceptedCapture, CaptureLive, CaptureMode, CaptureResult, ControllerKeyboard, ControllerOutput, Preferences, UpdateStatus, Backend, BackendEvent, Candidate, Devices, FixAction, LogEntry, LoopMode, NamingResult, Phase, PreflightItem,
   PreviewFrame, Progress, Rect, RoundSummary, ScriptRunState, SeedConfig, StartPoint, VideoState, StopReport, TaskKind, TemplateDraft, TimelineItem, VideoOverlay,
 } from './contract/types';
 
@@ -43,6 +43,7 @@ export interface TaskView {
   report?: StopReport;
   /** 已完成轮次的简要结果，用于显示最近几轮 */
   history: RoundSummary[];
+  historyClearedThrough?: number;
 }
 
 /**
@@ -100,6 +101,7 @@ export interface AppState {
   unseenWarn: number;
   preflight: { hunt: PreflightItem[]; tid: PreflightItem[] };
   task: TaskView | null;
+  recordsRevision: number;
   delayEstimate: { species: number; nextEstimate: number; reason: string } | null;
   script: ScriptRunState;
   recordedSeq: number;
@@ -110,6 +112,7 @@ export interface AppState {
   acceptedCapture: AcceptedCapture | null;
   captureLive: CaptureLive | null;
   preferences: Preferences | null;
+  controllerKeyboard: ControllerKeyboard | null;
   controllerOutput: ControllerOutput | null;
   updateStatus: UpdateStatus;
   activity: ActivitySnapshot;
@@ -148,6 +151,7 @@ const initial: AppState = {
   unseenWarn: 0,
   preflight: { hunt: [], tid: [] },
   task: null,
+  recordsRevision: 0,
   delayEstimate: null,
   script: { status: 'idle', recording: 'off' },
   recordedSeq: 0,
@@ -158,6 +162,7 @@ const initial: AppState = {
   acceptedCapture: null,
   captureLive: null,
   preferences: null,
+  controllerKeyboard: null,
   controllerOutput: null,
   updateStatus: { phase: 'idle' },
   activity: { busy: false, mode: 'normal', blockers: [] },
@@ -223,6 +228,18 @@ export async function refreshDevices(captureApi?: VideoState['api']) {
   const revision = deviceRevision;
   const devices = await api().request('devices.list', { api: captureApi });
   if (deviceRevision === revision) setState((s) => updateDevices(s, devices));
+}
+
+export async function syncControllerKeyboard(enabled?: boolean) {
+  const source = api();
+  const previous = state.controllerKeyboard;
+  const keyboard = enabled === undefined
+    ? await source.request('controller.getKeyboard', {})
+    : await source.request('controller.setKeyboard', { enabled });
+  // A takeover broadcast can arrive before an earlier IPC reply.
+  if (backend === source && state.controllerKeyboard === previous) {
+    setState(() => ({ controllerKeyboard: keyboard }));
+  }
 }
 
 export function takeRecordedLines() {
@@ -436,6 +453,8 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       return updateDevices(s, e.devices);
     case 'prefs.changed':
       return { preferences: e.preferences };
+    case 'controller.keyboard':
+      return { controllerKeyboard: e.state };
     case 'controller.output':
       return { controllerOutput: { buttons: e.buttons, sticks: e.sticks } };
     case 'app.updateStatus':
@@ -470,7 +489,9 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
     case 'round.started': {
       const t = s.task;
       if (!t || t.runId !== e.summary.runId) return {};
-      const history = t.summary && t.summary.round !== e.summary.round ? [...t.history.filter((h) => h.round !== t.summary!.round), t.summary] : t.history;
+      const previous = t.summary;
+      const archivePrevious = previous && previous.round !== e.summary.round && previous.round > (t.historyClearedThrough ?? 0);
+      const history = archivePrevious ? [...t.history.filter((h) => h.round !== previous.round), previous] : t.history;
       return {
         task: { ...t, round: e.summary.round, summary: e.summary, timeline: [], locked: undefined, searchSnapshot: undefined, researched: false, progress: undefined, capture: undefined, naming: undefined, tidMatches: undefined, history },
       };
@@ -480,6 +501,16 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       if (!t || t.runId !== e.summary.runId) return {};
       if (t.summary?.round === e.summary.round) return { task: { ...t, summary: e.summary } };
       return { task: { ...t, history: t.history.map((h) => (h.round === e.summary.round ? e.summary : h)) } };
+    }
+    case 'records.cleared': {
+      const recordsRevision = s.recordsRevision + 1;
+      const task = s.task;
+      if (!task || (e.runId && e.runId !== task.runId) || e.throughRound === undefined) return { recordsRevision };
+      const through = Math.max(e.throughRound, task.historyClearedThrough ?? 0);
+      return { recordsRevision, task: { ...task, historyClearedThrough: through,
+        history: task.history.filter((summary) => summary.round > through),
+        timeline: task.timeline.filter((entry) => entry.round > through),
+      } };
     }
     case 'phase': {
       const t = s.task;

@@ -123,6 +123,13 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
     }
     if (!run.owner) throw new Error('脚本没有伊机控控制权。');
     const args = { ...params, owner: run.owner };
+    const held = run.held;
+    if (held && method === 'script.neutral') return scriptInput(run, 'controller.reset', args);
+    if (held && method === 'script.restore') {
+      for (const key of held.buttons) await scriptInput(run, 'controller.key', { owner: run.owner, key, down: true });
+      for (const [side, point] of held.sticks) await scriptInput(run, 'controller.stick', { owner: run.owner, side, ...point });
+      return;
+    }
     const directInput = method === 'controller.key' || method === 'controller.stick';
     const sequence = method === 'controller.sequence';
     if (!directInput && !sequence) throw new Error('脚本发出了不支持的设备调用。');
@@ -133,7 +140,23 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
       checkTaskTiming(run);
       run.sentInput = true;
     }
-    return scriptInput(run, method, args);
+    const result = await scriptInput(run, method, args);
+    if (held) {
+      const actions = sequence ? args.actions : [{ kind: method === 'controller.key' ? 'button' : 'stick', ...args }];
+      for (const action of actions) {
+        if (action.kind === 'button') {
+          for (const key of action.key.split('+')) {
+            if (action.down) held.buttons.add(key);
+            else held.buttons.delete(key);
+          }
+        } else if (action.kind === 'stick') {
+          const { side, x, y } = action;
+          if (x === 128 && y === 128) held.sticks.delete(side);
+          else held.sticks.set(side, { x, y });
+        }
+      }
+    }
+    return result;
   }
 
   async function scriptInput(run, method, args) {
@@ -166,9 +189,8 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
       const availableVideo = run.videoDependent ? getVideo() : null;
       const video = availableVideo?.status === 'connected' && availableVideo.sharedMemory ? availableVideo : null;
       run.videoAttached = Boolean(video);
-      const canPause = supports(program);
       const report = update => { if (state.status === 'running') publish(update); };
-      if (canPause) {
+      if (supports(program)) {
         run.stepper = createStepper(program, {
           controller: { call: (method, args) => scriptInput(run, method, args), sequence: args => scriptInput(run, 'controller.sequence', args) },
           acquire: () => acquire(run), release: owner => release(run, owner),
@@ -176,19 +198,22 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
           pauseReached: info => { if (!run.stopping) publish({ status: 'paused', ...info }); },
         });
       } else {
+        run.held = { buttons: new Set(), sticks: new Map() };
+        const nativeProgress = event => {
+          const activeLoop = event.loops?.at(-1);
+          return { line: event.line, source: event.source, caller: event.caller || undefined, action: event.action,
+            waitLeftMs: event.waitLeftMs, loop: activeLoop ? { i: activeLoop.iteration, n: activeLoop.total ?? 0 } : undefined };
+        };
         run.native = runNative(executable, { text, name: run.path, scriptDir: run.staged.root, rootDirectory: run.staged.root,
-          video: video || {}, deferVideo: true }, {
+          video: video || {}, deferVideo: true, manualPause: true }, {
           request: (method, params) => nativeRequest(run, method, params),
           log: print,
-          progress: event => {
-            const loop = event.loops?.at(-1);
-            report({ line: event.line, source: event.source, caller: event.caller, action: event.action,
-              loop: Number.isSafeInteger(loop?.total) ? { i: loop.iteration, n: loop.total } : undefined });
-          },
+          progress: event => report(nativeProgress(event)),
+          paused: event => { if (!run.stopping) publish({ status: 'paused', ...nativeProgress(event) }); },
         });
       }
       started = true;
-      publish({ status: 'running', file: run.path, line: 1, canPause }, true);
+      publish({ status: 'running', file: run.path, line: 1, canPause: true }, true);
       run.startResolve();
       if (run.stepper) await run.stepper.execute();
       else await run.native.done;
@@ -410,17 +435,25 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
 
   function pause() {
     if (!current || state.status !== 'running') throw new Error('脚本当前无法暂停。');
-    if (!current.stepper) throw new Error('当前脚本由原生引擎执行，只支持停止。');
     publish({ status: 'pausing' });
-    current.stepper.pause();
+    (current.stepper || current.native).pause();
   }
 
   async function resume(text) {
     const run = current;
-    if (!run?.stepper || state.status !== 'paused' || run.validating) return { ok: false, reason: '脚本当前无法继续。' };
+    if (!run || state.status !== 'paused' || run.validating) return { ok: false, reason: '脚本当前无法继续。' };
     run.validating = true;
     try {
-      const program = await compile(scriptText(text), run.path, run.staged.root);
+      const validated = scriptText(text);
+      if (run.native) {
+        const result = await run.native.resume(validated);
+        if (result.ok) {
+          check(run);
+          publish({ status: 'running' });
+        }
+        return result;
+      }
+      const program = await compile(validated, run.path, run.staged.root);
       check(run);
       if (!supports(program)) throw new Error('修改后的脚本超出暂停模式支持的语法。');
       run.stepper.replace(program);

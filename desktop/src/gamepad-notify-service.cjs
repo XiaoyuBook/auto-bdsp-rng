@@ -91,7 +91,7 @@ function latestDesktopRelease(releases) {
 function createGamepadNotify({ devices, userData, app, Notification, shell, fetchRelease = globalThis.fetch,
   notificationTimeoutMs = 4_000, updateTimeoutMs = 8_000, canUseManual = () => true,
   onStandby = () => {}, isAppFocused = () => true, keyboardSource = process.platform === 'win32' ? startKeyboard : null,
-  safeStorage, nativeImage, frames, log, qqOptions }) {
+  safeStorage, nativeImage, frames, log, emit = () => {}, qqOptions }) {
   const keymapFile = path.join(userData, 'controller-keymap.json');
   const notifyFile = path.join(userData, 'notifications.json');
   const qqFile = path.join(userData, 'qq-notifications.json');
@@ -111,6 +111,8 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
   let pendingSample = false;
   let manualQueue = Promise.resolve();
   let keyboardGeneration = 0;
+  let takeover;
+  let closed = false;
 
   function queueManual(action) {
     const next = manualQueue.then(action);
@@ -136,7 +138,7 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
       for (const key of sample) suppressed.add(key);
       rendererButtons.clear();
       keyboardButtons.clear();
-      await devices.request('controller.release', {});
+      return devices.request('controller.release', {});
     });
   }
 
@@ -144,12 +146,28 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
     return { enabled: Boolean(stopKeyboard), available: Boolean(keyboardSource) };
   }
 
+  function publishKeyboard() {
+    emit({ type: 'controller.keyboard', state: keyboardState() });
+  }
+
   function discardKeyboard() {
+    const stop = stopKeyboard;
     ++keyboardGeneration;
-    stopKeyboard?.();
     stopKeyboard = undefined;
     sample = new Set();
     suppressed.clear();
+    stop?.();
+    if (stop) publishKeyboard();
+  }
+
+  function disableKeyboardForTakeover() {
+    discardKeyboard();
+    if (!takeover) {
+      takeover = release().then(receipt => {
+        if (receipt?.status === 'failed') throw new Error(receipt.reason);
+      }).finally(() => { takeover = undefined; });
+    }
+    return takeover;
   }
 
   function updateSample(keys) {
@@ -186,6 +204,7 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
       void release().catch(() => {});
       log?.({ source: 'easycon', level: 'warn', message: error.message });
     });
+    publishKeyboard();
   }
 
   async function standby() {
@@ -306,8 +325,13 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
       case 'controller.getKeyboard': return keyboardState();
       case 'controller.setKeyboard': {
         if (typeof payload.enabled !== 'boolean') throw new Error('键盘控制设置无效。');
-        if (!payload.enabled && stopKeyboard) await standby();
-        else if (payload.enabled && !stopKeyboard) enableKeyboard();
+        if (!payload.enabled) {
+          if (stopKeyboard) await standby();
+          else discardKeyboard(); // Invalidates a pending keymap-triggered restart.
+        } else if (!stopKeyboard) {
+          if (closed || takeover || !manualAvailable()) throw new Error('当前无法启用后台键盘控制。');
+          enableKeyboard();
+        }
         return keyboardState();
       }
       case 'controller.getKeymap': return { mapping: { ...mapping } };
@@ -317,8 +341,9 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
         mapping = next;
         if (stopKeyboard) {
           discardKeyboard();
+          const generation = keyboardGeneration;
           await release();
-          enableKeyboard();
+          if (!closed && !takeover && generation === keyboardGeneration && manualAvailable()) enableKeyboard();
         }
         return { mapping: { ...mapping } };
       }
@@ -360,11 +385,12 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
   }
 
   async function close() {
+    closed = true;
     try { await standby(); }
     finally { await qq.close(); }
   }
 
-  return { request, release, onDeviceLost, onEvent, close };
+  return { request, release, disableKeyboardForTakeover, onDeviceLost, onEvent, close };
 }
 
 module.exports = { createGamepadNotify };

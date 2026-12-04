@@ -55,6 +55,7 @@ export interface Preferences {
 }
 export type ControllerStick = { x: number; y: number };
 export type ControllerOutput = { buttons: string[]; sticks: Record<'LS' | 'RS', ControllerStick> };
+export type PreviewPreferences = { alwaysOnTop: boolean; showOverlay: boolean };
 export type ControllerKeyboard = { enabled: boolean; available: boolean };
 export interface Devices {
   video: VideoState;
@@ -484,6 +485,7 @@ export type BackendEvent =
   | { type: 'device.status'; devices: Devices }
   | { type: 'prefs.changed'; preferences: Preferences }
   | ({ type: 'controller.output' } & ControllerOutput)
+  | { type: 'controller.keyboard'; state: ControllerKeyboard }
   | { type: 'app.updateStatus'; status: UpdateStatus }
   | { type: 'app.activity'; activity: ActivitySnapshot }
   | { type: 'logs.settings'; settings: LogSettings }
@@ -497,6 +499,7 @@ export type BackendEvent =
   | { type: 'run.started'; runId: string; kind: TaskKind; startPoint: StartPoint; loop: LoopMode; startedAt: number }
   | { type: 'round.started'; summary: RoundSummary }
   | { type: 'round.updated'; summary: RoundSummary }
+  | { type: 'records.cleared'; runId?: string; throughRound?: number }
   | { type: 'phase'; runId: string; round: number; phase: Phase; label: string; attempt?: number; of?: number }
   | { type: 'progress'; progress: Progress }
   | { type: 'progress.clear'; runId: string }
@@ -615,6 +618,8 @@ export interface Commands {
 
   'prefs.get': { req: {}; res: Preferences };
   'prefs.save': { req: Partial<Preferences>; res: Preferences };
+  'preview.prefs.get': { req: {}; res: PreviewPreferences };
+  'preview.prefs.set': { req: Partial<PreviewPreferences>; res: PreviewPreferences };
   'controller.stick': { req: { side: 'LS' | 'RS' } & ControllerStick; res: void };
   'controller.getKeyboard': { req: {}; res: ControllerKeyboard };
   'controller.setKeyboard': { req: { enabled: boolean }; res: ControllerKeyboard };

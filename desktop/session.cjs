@@ -18,7 +18,7 @@ function createSession(version) {
   const logs = [];
   let logId = 0;
   const shared = new Map();
-  const replayable = new Set(['frame', 'overlay', 'script.state', 'controller.output', 'capture.progress', 'capture.result', 'capture.live']);
+  const replayable = new Set(['frame', 'overlay', 'script.state', 'controller.output', 'controller.keyboard', 'capture.progress', 'capture.result', 'capture.live']);
   const taskFields = new Set(['phase', 'progress', 'target.locked', 'capture.progress', 'tid.rows', 'naming.result', 'search.snapshot']);
   let task;
 
@@ -36,7 +36,8 @@ function createSession(version) {
     if (!task || (data.runId !== task.start.runId && !(event.type === 'progress.clear' && data.runId === '*'))) return;
     if (event.type === 'round.started' || event.type === 'round.updated') {
       if (event.type === 'round.started') {
-        if (data.round < task.round) return;
+        if (data.round < task.round || data.round <= (task.cleared?.throughRound ?? -1)) return;
+        if (task.round <= (task.cleared?.throughRound ?? -1)) task.rounds.delete(task.round);
         task.round = data.round;
         task.fields.clear();
         task.timeline = [];
@@ -67,7 +68,17 @@ function createSession(version) {
     }
   }
 
+  function withoutHistoryLinks(event) {
+    const { candidateRefs, ...report } = event.report;
+    return { ...event, report: { ...report, candidateIds: [],
+      suggestions: report.suggestions?.filter(item => item.action.kind !== 'openRecord') ?? [] } };
+  }
+
   function publish(event) {
+    if (event.type === 'run.stopped' && task?.start.runId === event.report.runId &&
+        event.report.round <= (task.cleared?.throughRound ?? -1)) {
+      event = withoutHistoryLinks(event);
+    }
     if (event.type === 'log') {
       const entry = { ...event.entry, id: ++logId, ts: event.entry.ts ?? Date.now() };
       logs.push(entry);
@@ -118,7 +129,7 @@ function createSession(version) {
 
   function snapshot() {
     const events = [hello, devices, ...progressByJob.values()];
-    for (const kind of ['controller.output', 'frame', 'overlay', 'script.state', 'capture.progress', 'capture.result',
+    for (const kind of ['controller.output', 'controller.keyboard', 'frame', 'overlay', 'script.state', 'capture.progress', 'capture.result',
       'capture.live', 'preflight:hunt', 'preflight:starter', 'preflight:tid', 'delay.estimate', 'app.activity', 'logs.settings']) {
       const event = shared.get(kind);
       if (event) events.push(event);
@@ -126,12 +137,28 @@ function createSession(version) {
     if (task) {
       events.push(task.start, ...task.rounds.values());
       const fields = [...task.fields.values()].sort((a, b) => a.sequence - b.sequence);
-      events.push(...fields.map(field => field.event), ...task.timeline);
+      events.push(...fields.map(field => field.event));
+      if (task.cleared) events.push(task.cleared);
+      events.push(...task.timeline);
       if (task.stopping) events.push(task.stopping);
       if (task.stopped) events.push(task.stopped);
     }
     for (const entry of logs.slice(-100)) events.push({ type: 'log', entry });
     return { sequence, events };
+  }
+
+  function clearRecords(runId) {
+    const event = { type: 'records.cleared', ...(runId !== undefined && { runId }) };
+    if (task?.rounds.size && (runId === undefined || task.start.runId === runId)) {
+      event.throughRound = task.round;
+      task.cleared = event;
+      for (const round of task.rounds.keys()) {
+        if (round !== task.round) task.rounds.delete(round);
+      }
+      task.timeline = [];
+      if (task.stopped) task.stopped = withoutHistoryLinks(task.stopped);
+    }
+    publish(event);
   }
 
   function queryLogs({ runId, round, sources, level, minLevel, q, afterId, limit = 100 } = {}) {
@@ -156,7 +183,7 @@ function createSession(version) {
     if (hello.runtimeError !== runtimeError) publish({ type: 'hello', sample: false, version, runtimeError });
   }
 
-  return { publish, attach, snapshot, setRuntimeError, queryLogs };
+  return { publish, attach, snapshot, setRuntimeError, queryLogs, clearRecords };
 }
 
 module.exports = { createSession };

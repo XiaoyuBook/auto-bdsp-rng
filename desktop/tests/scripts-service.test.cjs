@@ -220,22 +220,72 @@ test('stop interrupts a long timed button and restores the neutral report', nati
   assert.equal(events.at(-1).state.status, 'idle');
 });
 
-test('advanced scripts use the native host and failure or stop releases control', native, async t => {
+test('advanced WAIT freezes, releases and restores held inputs, and runs only the edited suffix', native, async t => {
   await ensureOutput();
   const controller = await mockController();
   const { service, events, logs } = await fixture(t, controller);
-  await service.request('scripts.run', { path: 'advanced.ecs', text: '$items = [1, 2]\nPRINT "native"\nA DOWN\nWAIT 20000' });
-  assert.equal((await until(events, e => e.state?.status === 'running')).state.canPause, false);
-  await assert.rejects(service.request('scripts.pause'), /只支持停止/);
-  await until(logs, e => e.message.trim() === 'native');
-  await until(events, e => e.state?.status === 'running' && e.state?.line === 4);
-  assert.notEqual((await controller.call('controller.status')).report.buttons, 0);
-  await service.request('scripts.stop');
-  assert.equal(events.at(-1).state.status, 'idle');
+  const text = '$items = [1, 2]\nPRINT "native"\nA DOWN\nWAIT 20000\nPRINT "old"';
+  await service.request('scripts.run', { path: 'advanced.ecs', text });
+  assert.equal((await until(events, e => e.state?.status === 'running')).state.canPause, true);
+  await until(events, e => e.state?.status === 'running' && e.state?.line === 4 && e.state?.action?.startsWith('等待 '));
+  const held = (await controller.call('controller.status')).report.buttons;
+  assert.notEqual(held, 0);
+  await service.request('scripts.pause');
+  const { state } = await until(events, e => e.state?.status === 'paused');
+  assert.equal(state.line, 4);
+  assert.equal(state.source, 'advanced.ecs');
+  assert.ok(state.waitLeftMs > 18_000 && state.waitLeftMs <= 20_000);
+  assert.equal((await controller.call('controller.status')).report.buttons, 0);
+  assert.equal((await service.request('scripts.resume', { text: text.replace('PRINT "old"', 'FOR 2') })).ok, false);
+  assert.equal((await service.request('scripts.resume', { text: text.replace('A DOWN', 'B DOWN') })).ok, false);
+  await delay(200);
+  assert.equal(events.at(-1).state.waitLeftMs, state.waitLeftMs);
+  assert.equal(events.at(-1).state.status, 'paused');
+  const resumedAt = performance.now();
+  assert.deepEqual(await service.request('scripts.resume', { text: text.replace('"old"', '"new"') }), { ok: true });
+  assert.equal((await controller.call('controller.status')).report.buttons, held);
+  const deadline = AbortSignal.timeout(state.waitLeftMs + 4_000);
+  while (events.at(-1).state.status !== 'idle') await delay(25, undefined, { signal: deadline });
+  assert.ok(performance.now() - resumedAt >= state.waitLeftMs - 40);
+  assert.deepEqual(logs.map(entry => entry.message.trim()), ['native', 'new']);
   assert.equal((await controller.call('controller.status')).report.buttons, 0);
   assert.equal((await controller.call('controller.status')).owned, false);
   await assert.rejects(service.request('scripts.run', { path: 'invalid.ecs', text: 'FOR 2\nA' }));
   assert.equal(events.at(-1).state.status, 'error');
+});
+
+test('advanced FOR and WHILE keep their positions and use the edited nested tail', native, async t => {
+  await ensureOutput();
+  const { service, events, logs } = await fixture(t, await mockController());
+  const text = '$items = [1, 2]\nFOR 2\n$i = 0\nWHILE $i < LEN($items)\n$i += 1\nWAIT 260\nPRINT "old"\nEND\nNEXT\nPRINT "end-old"';
+  await service.request('scripts.run', { path: 'loops.ecs', text });
+  await until(events, e => e.state?.line === 6 && e.state?.action?.startsWith('等待 '));
+  await service.request('scripts.pause');
+  const { state } = await until(events, e => e.state?.status === 'paused');
+  assert.equal(state.line, 6);
+  assert.equal(state.loop.i, 1);
+  assert.deepEqual(await service.request('scripts.resume', { text: text.replace('"old"', '"nested-new"').replace('"end-old"', '"end-new"') }), { ok: true });
+  await until(events, e => e.state?.status === 'idle');
+  assert.deepEqual(logs.map(entry => entry.message.trim()), ['nested-new', 'nested-new', 'nested-new', 'nested-new', 'end-new']);
+});
+
+test('advanced imported pauses carry the library location and can be stopped while neutral', native, async t => {
+  await ensureOutput();
+  const controller = await mockController();
+  const { service, events } = await fixture(t, controller);
+  await service.request('scripts.save', { path: 'lib/helper.ecs', text: 'FUNC held()\n$items = [1, 2]\nA DOWN\nWAIT 20000\nENDFUNC' });
+  const text = 'IMPORT "helper.ecs"\nheld()\nPRINT "old"';
+  await service.request('scripts.run', { path: 'import-native.ecs', text });
+  await until(events, e => e.state?.line === 4 && e.state?.source === 'lib/helper.ecs');
+  await service.request('scripts.pause');
+  const { state } = await until(events, e => e.state?.status === 'paused');
+  assert.deepEqual(state.caller, { line: 2, source: 'import-native.ecs' });
+  assert.equal(state.source, 'lib/helper.ecs');
+  assert.equal(state.line, 4);
+  assert.equal((await controller.call('controller.status')).report.buttons, 0);
+  await service.request('scripts.stop');
+  assert.equal((await controller.call('controller.status')).owned, false);
+  assert.equal(events.at(-1).state.status, 'idle');
 });
 
 test('automated scripts observe timing guards before inputs and settle only after control release', native, async t => {

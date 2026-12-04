@@ -3,6 +3,7 @@ const { test } = require('node:test');
 const { createHuntEvents } = require('../src/hunt-events.cjs');
 const { createHuntSearch } = require('../src/hunt-search.cjs');
 const { createCandidateArchive } = require('../src/candidate-archive.cjs');
+const { createRecordsLogs } = require('../src/records-logs-service.cjs');
 
 const config = { target: { species: 387, groups: [{}] }, shinyThresholdSec: 0 };
 const row = (advances, changes = {}) => ({ advances, ec: 'ABCDEF00', pid: 'AABBCCDD',
@@ -83,3 +84,85 @@ test('unique shiny reverse report points at evidence and preserves the raw hit',
   assert.equal((await archive.page(ref)).rows[0].shiny, 'square');
   assert.equal((await archive.page({ snapshotId: ref.snapshotId })).rows[0].shiny, 'none');
 });
+
+for (const [kind, values, guarded] of [
+  ['star', [1], true], ['square', [2], true], ['ordinary', [0], false], ['multiple', [2, 1], false],
+]) {
+  test(`clearing active history preserves reverse decisions for ${kind}`, async () => {
+    const runId = 'run';
+    const clipboard = [];
+    const records = createRecordsLogs({ writeClipboard: text => clipboard.push(text),
+      showSaveDialog: () => assert.fail('removed records opened a save dialog') });
+    const handler = createHuntEvents({ runId, kind: 'hunt', config, frozen: { delay: 50 },
+      candidateArchive: records.getCandidateArchive(), emit: records.onEvent });
+    const history = (name, ...args) => handler.onEvent({ event: 'history', name, args });
+    const progress = value => handler.onEvent({ event: 'progress', progress: value });
+    const begin = (round, advances, pid) => {
+      history('cycle_start', round);
+      return search(round, advances, pid, 'initial');
+    };
+    const search = (round, advances, pid, mode) => {
+      history('search.begin', { searchId: advances, seedEpoch: 1, mode });
+      const target = row(advances, { pid });
+      const { snapshotId, start } = handler.recordSearchBatch([target], 'sync', { searchId: advances });
+      return { round, searchId: advances, target, snapshotId, start };
+    };
+    const lock = ({ round, searchId, target, snapshotId, start }) => {
+      const snapshotRowId = `${snapshotId}/${searchId}:387:sync:${target.pid}:${target.ec}:${start}`;
+      history('search.batch', { searchId, start, mask: '1' });
+      history('search.finish', { searchId, status: 'completed', lockedRowId: snapshotRowId });
+      progress({ loop_index: round, locked_target: { state: { ...target, snapshotRowId }, sync_source: 'sync' } });
+    };
+    records.onEvent({ type: 'run.started', runId });
+    const first = begin(1, 100, 'AABBCC11');
+    lock(first);
+    const current = begin(2, 200, 'AABBCC22');
+    // Exercise both a search whose lock is already selected and one still receiving pages.
+    const lockedBeforeClear = kind === 'square' || kind === 'star';
+    if (lockedBeforeClear) lock(current);
+    assert.deepEqual((await records.request('records.rounds')).map(entry => entry.round), [2, 1]);
+    assert.equal((await records.request('records.snapshots')).length, 2);
+    assert.equal((await records.request('records.candidates', { runId, ...current })).rows[0].pid, 'AABBCC22');
+    const matches = values.map((shiny, i) => ({ ...current.target, advances: 200 + i, shiny }));
+    if (kind === 'star') history('reverse_result', matches, [50]);
+    assert.deepEqual(await records.request('records.clear'), { cleared: 2 });
+    assert.deepEqual(await records.request('records.rounds'), []);
+    assert.deepEqual(await records.request('records.snapshots'), []);
+    for (const { round, snapshotId } of [first, current]) {
+      const scope = { runId, round, snapshotId };
+      assert.deepEqual(await records.request('records.candidates', scope), { total: 0, rows: [] });
+      assert.deepEqual(await records.request('records.copy', scope), { rows: 0 });
+      assert.deepEqual(await records.request('records.export', scope), { rows: 0 });
+    }
+    if (!lockedBeforeClear) lock(current);
+    if (kind !== 'star') history('reverse_result', matches, [50]);
+    if (guarded) {
+      progress({ reverse_unique_shiny: matches[0], result_kind: 'shiny' });
+      const report = handler.report({ status: 'completed', inputsStopped: true });
+      records.onEvent({ type: 'run.stopped', report });
+      assert.equal(report.code, 'reverseGuard');
+      assert.equal(report.inputsStopped, true);
+      assert.match(report.evidence[0].value, kind === 'star' ? /\u661f\u95ea/ : /\u65b9\u95ea/);
+      assert.equal(report.candidateRefs, undefined);
+      assert.deepEqual(report.candidateIds, []);
+      assert.deepEqual(report.suggestions, []);
+      assert.equal(await records.request('records.stopReport', { runId, round: 2 }), null);
+    } else {
+      const refilter = search(2, 250, 'AABBCC25', 'refilter');
+      lock(refilter);
+      assert.deepEqual(await records.request('records.snapshots'), []);
+      const next = begin(3, 300, 'AABBCC33');
+      lock(next);
+      const report = handler.report({ status: 'completed' });
+      records.onEvent({ type: 'run.stopped', report });
+      assert.equal(report.code, 'completed');
+      assert.deepEqual((await records.request('records.rounds')).map(entry => entry.round), [3]);
+      assert.deepEqual((await records.request('records.snapshots')).map(entry => entry.snapshotId), [next.snapshotId]);
+      assert.equal((await records.request('records.candidates', { runId, round: 3 })).rows[0].pid, 'AABBCC33');
+      assert.deepEqual(await records.request('records.copy', { runId }), { rows: 1 });
+      assert.match(clipboard[0], /AABBCC33/);
+      assert.doesNotMatch(clipboard[0], /AABBCC11|AABBCC22|AABBCC25/);
+    }
+    assert.deepEqual(await records.request('records.reverseEvidence', current), []);
+  });
+}

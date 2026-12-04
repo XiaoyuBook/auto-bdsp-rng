@@ -11,7 +11,7 @@
     "dev": "node scripts/launch.cjs",
     "start": "node scripts/launch.cjs",
     "build": "npm --prefix ../frontend run build",
-    "test": "node --test --test-concurrency=1 tests/*.test.cjs",
+    "test": "node --import=\"data:text/javascript,process.env.AUTO_BDSP_TEST_DEFER_VIDEO='1'\" --test --test-concurrency=1 tests/*.test.cjs",
     "test:electron": "node tests/run-electron.cjs",
     "runtime:prepare": "node scripts/prepare-runtime.cjs",
     "package:win": "node scripts/package-win.cjs"

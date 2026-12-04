@@ -1,15 +1,28 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 
-const replayDirectory = process.env.AUTO_BDSP_REPLAY_DIR
-  ?? path.resolve(__dirname, '../.test-output/pinned-runtime-source/runtime/build/Release');
-const staticReplay = path.join(replayDirectory, 'bdsp-static-replay.exe');
-const reverseReplay = path.join(replayDirectory, 'bdsp-reverse-replay.exe');
-const nativeExecutable = process.env.AUTO_BDSP_REPLAY_RUNTIME
-  ?? path.resolve(replayDirectory, '../../bin/Release/poke-runtime.exe');
+const { startWorker } = require('../src/automation-worker.cjs');
+const desktop = path.resolve(__dirname, '..');
+const packagedExecutable = path.join(desktop, 'dist', `Auto-BDSP-RNG-${require('../package.json').version}-win-x64`,
+  'resources', 'runtime', 'poke-runtime.exe');
+const explicitExecutable = process.env.AUTO_POKE_RUNTIME || process.env.AUTO_BDSP_REPLAY_RUNTIME;
+const candidateExecutable = explicitExecutable || (fs.existsSync(packagedExecutable) ? packagedExecutable
+  : path.join(desktop, 'runtime', 'poke-runtime.exe'));
+const metadataPath = path.join(path.dirname(path.resolve(candidateExecutable)), 'runtime-build.json');
+const replayDirectory = process.env.AUTO_BDSP_REPLAY_DIR || (() => {
+  if (!fs.existsSync(metadataPath)) return undefined;
+  const { checkoutRevision, patch } = JSON.parse(fs.readFileSync(metadataPath, 'utf8'));
+  if (!checkoutRevision || !patch?.sha256) return undefined;
+  return path.join(desktop, '.runtime-build', `${checkoutRevision.slice(0, 12)}-${patch.sha256.slice(0, 20)}`,
+    'runtime', 'build', 'Release');
+})();
+const staticReplay = replayDirectory && path.join(replayDirectory, 'bdsp-static-replay.exe');
+const reverseReplay = replayDirectory && path.join(replayDirectory, 'bdsp-reverse-replay.exe');
+const sha256 = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 function replay(executable, inputs) {
   const args = inputs.map((params, index) => JSON.stringify({ version: 1, id: index + 1, method: 'replay', params }));
@@ -67,17 +80,32 @@ function replaySkip(executable) {
   return !fs.existsSync(executable) && 'Build the fixed-source runtime replay targets';
 }
 
-test('native version probe confirms the reverse guard without device configuration', { skip: replaySkip(nativeExecutable) }, () => {
-  const child = spawnSync(nativeExecutable, ['--role', 'automation', '--run', '--parent-pid', String(process.pid)], {
-    input: `${JSON.stringify({ command: 'bdsp-automation-version' })}\n`,
-    encoding: 'utf8', windowsHide: true, timeout: 10_000,
-  });
-  assert.ifError(child.error);
-  assert.equal(child.status, 0, child.stderr);
-  assert.deepEqual(child.stdout.trim().split('\n').map(JSON.parse), [
-    { event: 'runtime.ready', protocol: 1, role: 'automation' },
-    { event: 'result', result: { reverseGuard: 1, pagedSearch: 1 } },
-  ]);
+test('candidate native runtime reports all Hunt capabilities and matches the reverse replay build', {
+  skip: process.platform !== 'win32' || (!explicitExecutable && !fs.existsSync(candidateExecutable)),
+}, async t => {
+  const host = path.resolve(candidateExecutable);
+  assert.ok(fs.existsSync(host), `Candidate runtime executable missing: ${host}`);
+  const outcome = await startWorker({ command: 'bdsp-automation-version' }, {
+    executable: host, startupTimeoutMs: 10_000, signal: AbortSignal.timeout(15_000),
+  }).done;
+  assert.equal(outcome.status, 'completed', outcome.message);
+  for (const capability of ['reverseGuard', 'pagedSearch', 'searchSnapshots']) {
+    assert.equal(outcome.result?.[capability], 1, `${capability} in ${host}`);
+  }
+
+  const runtimeDirectory = path.dirname(host);
+  const manifest = JSON.parse(fs.readFileSync(metadataPath, 'utf8'));
+  assert.equal(manifest.preparation, 'built-from-checkout');
+  assert.match(manifest.checkoutRevision, /^[0-9a-f]{40}$/);
+  assert.match(manifest.patch?.sha256, /^[0-9a-f]{64}$/);
+  assert.equal(manifest.patch.name, 'bdsp-automation.patch');
+  assert.equal(sha256(path.join(runtimeDirectory, 'licenses', manifest.patch.name)), manifest.patch.sha256);
+  const binaryHash = sha256(host);
+  assert.equal(manifest.files.find(file => file.path === 'poke-runtime.exe')?.sha256, binaryHash);
+  assert.ok(reverseReplay && fs.existsSync(reverseReplay), `Matching reverse replay executable missing in ${replayDirectory ?? '(no build metadata)'}`);
+  const replayRuntime = path.resolve(replayDirectory, '..', '..', 'bin', 'Release', 'poke-runtime.exe');
+  assert.equal(sha256(replayRuntime), binaryHash, `Reverse replay checkout runtime differs from candidate: ${replayRuntime}`);
+  t.diagnostic(`patch=${manifest.patch.sha256} runtime=${host} replay=${reverseReplay}`);
 });
 
 test('native reverse returns the full evidence even when calculated delays are empty', { skip: replaySkip(reverseReplay) }, () => {

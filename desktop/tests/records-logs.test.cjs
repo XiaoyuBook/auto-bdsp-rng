@@ -115,34 +115,24 @@ test('clear only deletes round records and later updates for removed rounds stay
   assert.equal((await service.request('logs.query', first)).length, 1);
 });
 
-test('clearing retains every round of an active run through stopping until a terminal event', async () => {
+test('clearing a selected active run removes its full history without restoring late events', async () => {
   const { service, emit } = fixture();
-  const active = round('active');
-  const current = round(active.runId, 2);
-  const finished = round('finished');
-  for (const first of [active, finished]) {
-    emit({ type: 'run.started', runId: first.runId });
-    emit({ type: 'round.started', summary: first });
-  }
-  emit({ type: 'round.updated', summary: { ...active, outcome: 'notShiny' } });
+  const first = round('active');
+  const current = round(first.runId, 2);
+  const other = round('other');
+  emit({ type: 'run.started', runId: first.runId });
+  for (const summary of [first, current, other]) emit({ type: 'round.started', summary });
+  emit({ type: 'timeline', item: { ...first, text: 'first-round evidence' } });
+  service.setCandidates({ ...first, rows: [{ id: 'candidate' }] });
+  emit({ type: 'run.stopping', runId: first.runId, by: 'user' });
+
+  assert.deepEqual(await service.request('records.clear', { runId: first.runId }), { cleared: 2 });
   emit({ type: 'round.started', summary: current });
-  emit({ type: 'timeline', item: { ...active, text: 'first-round evidence' } });
-  service.setCandidates({ ...active, rows: [{ id: 'candidate' }] });
-  emit({ type: 'run.stopped', report: { ...finished, code: 'completed' } });
-  emit({ type: 'run.stopping', runId: active.runId, by: 'user' });
-
-  assert.deepEqual(await service.request('records.clear', { runId: active.runId }), { cleared: 0 });
-  assert.deepEqual(await service.request('records.clear'), { cleared: 1 });
-  assert.deepEqual((await service.request('records.rounds')).map(row => [row.runId, row.round, row.outcome]), [
-    [active.runId, 2, 'running'], [active.runId, 1, 'notShiny'],
-  ]);
-  assert.deepEqual(await service.request('records.candidates', active), { total: 1, rows: [{ id: 'candidate' }] });
-  assert.equal((await service.request('records.timeline', active))[0].text, 'first-round evidence');
-
   emit({ type: 'run.stopped', report: { ...current, code: 'user' } });
-  assert.equal((await service.request('records.stopReport', current)).code, 'user');
-  assert.deepEqual(await service.request('records.clear', { runId: active.runId }), { cleared: 2 });
-  assert.deepEqual(await service.request('records.rounds'), []);
+  assert.deepEqual((await service.request('records.rounds')).map(row => row.runId), [other.runId]);
+  assert.deepEqual(await service.request('records.candidates', first), { total: 0, rows: [] });
+  assert.deepEqual(await service.request('records.timeline', first), []);
+  assert.equal(await service.request('records.stopReport', current), null);
 });
 
 test('logs query applies source, level, run, round and case-insensitive text filters to the same entries', async () => {
@@ -452,9 +442,9 @@ test('records archive keeps initial, refilter and replacement Seed scopes indepe
   assert.equal(lines.length, 7);
   assert.ok(lines.some(line => line.includes(',new-seed,2,reseed,')));
   assert.ok(lines.some(line => line.includes(',refilter,1,refilter,') && line.includes(',unique,true,')));
-  assert.deepEqual(await service.request('records.clear', summary), { cleared: 0 });
-  emit({ type: 'run.stopped', report: { runId: summary.runId, round: 1, code: 'user' } });
   assert.deepEqual(await service.request('records.clear', summary), { cleared: 1 });
+  emit({ type: 'run.stopped', report: { runId: summary.runId, round: 1, code: 'user' } });
+  assert.deepEqual(await service.request('records.clear', summary), { cleared: 0 });
   assert.deepEqual(await service.request('records.snapshots', summary), []);
 });
 
@@ -485,26 +475,31 @@ test('records and logs defer shutdown until confirmed saves finish and cancel op
   const target = path.join(root, 'confirmed.csv');
   const logTarget = path.join(root, 'confirmed.log');
   const entered = Promise.withResolvers();
-  const allowRename = Promise.withResolvers();
+  const allowOpen = Promise.withResolvers();
   const activity = createActivityCoordinator();
   const { service, emit } = fixture({ activity,
     showSaveDialog: async (_parent, data) => data.defaultPath.endsWith('.csv') ? { filePath: target } : { filePath: logTarget },
-    fileSystem: { ...fs, async rename(from, to) {
-      if (to === target) {
+    fileSystem: { ...fs, async open(file, ...args) {
+      if (path.dirname(file) === root && path.basename(file).startsWith('.logs-')) {
         entered.resolve();
-        await allowRename.promise;
+        await allowOpen.promise;
       }
-      return fs.rename(from, to);
+      return fs.open(file, ...args);
     } },
   });
   const summary = round();
+  emit({ type: 'run.started', runId: summary.runId });
   emit({ type: 'round.started', summary });
+  const search = service.getCandidateArchive().beginActive({ ...summary, snapshotId: 'pinned' });
+  search.append([{ adv: 10, species: 387, pid: 'DEADBEEF', ec: 'A0AAAA00' }]);
   log(emit, 'session fault', 'warn');
   const writing = service.request('records.export', { ...summary, operationId: 'saving-1' });
   await entered.promise;
   assert.equal(activity.getSnapshot().blockers[0].stage, 'saving');
   assert.deepEqual(await service.request('records.cancelTransfer', { operationId: 'saving-1' }), { cancelled: false });
   assert.deepEqual(await service.request('records.clear'), { cleared: 1 });
+  assert.deepEqual(await service.request('records.snapshots', summary), []);
+  search.append([{ adv: 20, species: 387, pid: 'FEEDFACE', ec: 'B0BBBB00' }]);
   const pendingLog = service.request('logs.export', { operationId: 'preparing-2' });
   const shutdown = activity.acquireExclusive('shutdown', { drain: service.close });
   assert.equal(shutdown.ok, true);
@@ -513,9 +508,11 @@ test('records and logs defer shutdown until confirmed saves finish and cancel op
   void shutdown.done.then(() => { closed = true; });
   await Promise.resolve();
   assert.equal(closed, false);
-  allowRename.resolve();
+  allowOpen.resolve();
   await shutdown.done;
   assert.deepEqual(await writing, { path: target, rows: 1 });
-  assert.match(await fs.readFile(target, 'utf8'), /hunt:1,1,/);
+  const csv = await fs.readFile(target, 'utf8');
+  assert.match(csv, /hunt:1,1,.*DEADBEEF/);
+  assert.doesNotMatch(csv, /FEEDFACE/);
   assert.deepEqual(await fs.readdir(root), ['confirmed.csv']);
 });

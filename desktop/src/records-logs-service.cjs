@@ -91,7 +91,6 @@ async function writeTextAtomic(destination, write, fileSystem) {
 
 function createRecordsLogs({ queryLogs, showSaveDialog, writeClipboard, logDirectory, openFolder,
   loadSettings, saveSettings, onLogError, emit, onLogSettings, activity, clock = Date.now, fileSystem = fs }) {
-  const candidateArchive = createCandidateArchive();
   const runs = new Map();
   const activeRuns = new Map();
   const operations = new Map();
@@ -105,9 +104,10 @@ function createRecordsLogs({ queryLogs, showSaveDialog, writeClipboard, logDirec
   if (emit || onLogSettings) void writer.getSettings().then(publishLogSettings).catch(() => {});
 
   const getRecord = ({ runId, round }) => runs.get(runId)?.get(round);
+  const candidateArchive = createCandidateArchive({ isRoundVisible: scope => Boolean(getRecord(scope)) });
 
   function startRound(summary) {
-    if (!validKey(summary.runId, summary.round)) return;
+    if (!validKey(summary.runId, summary.round) || summary.round <= (activeRuns.get(summary.runId)?.clearedThroughRound ?? -1)) return;
     let run = runs.get(summary.runId);
     if (!run) {
       run = new Map();
@@ -156,12 +156,12 @@ function createRecordsLogs({ queryLogs, showSaveDialog, writeClipboard, logDirec
       case 'run.stopped': {
         const { runId, round, outcome } = event.report;
         const started = activeRuns.get(runId);
-        activeRuns.delete(runId);
         if (round === 0 && !getRecord(event.report)) {
           startRound({ runId, round, startedAt: started?.startedAt ?? clock(), kind: started?.kind ?? event.report.kind ?? 'hunt',
             outcome: 'running', frozen: {}, candidateCount: 0, warnings: [], researchCount: 0,
             ...(started?.deviceGeneration && { deviceGeneration: started.deviceGeneration }) });
         }
+        activeRuns.delete(runId);
         const record = getRecord(event.report);
         if (!record || record.report) break;
         record.report = structuredClone(event.report);
@@ -246,7 +246,11 @@ function createRecordsLogs({ queryLogs, showSaveDialog, writeClipboard, logDirec
     let cleared = 0;
     const removed = new Set();
     for (const [id, rounds] of runs) {
-      if (activeRuns.has(id) || (runId !== undefined && runId !== id)) continue;
+      if (runId !== undefined && runId !== id) continue;
+      const active = activeRuns.get(id);
+      if (active) {
+        for (const round of rounds.keys()) active.clearedThroughRound = Math.max(active.clearedThroughRound ?? -1, round);
+      }
       cleared += rounds.size;
       runs.delete(id);
       removed.add(id);
@@ -254,7 +258,7 @@ function createRecordsLogs({ queryLogs, showSaveDialog, writeClipboard, logDirec
     for (const operation of operations.values()) {
       if (operation.scope?.some(id => removed.has(id))) cancel(operation);
     }
-    candidateArchive.clear({ runId, keepRunIds: activeRuns.keys() });
+    candidateArchive.clear({ runId });
     return { cleared };
   }
 
