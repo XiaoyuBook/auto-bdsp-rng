@@ -1,4 +1,4 @@
-const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, screen, shell, safeStorage, nativeImage } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, Notification, protocol, screen, shell, safeStorage, nativeImage } = require('electron');
 const path = require('node:path');
 const { mkdir, writeFile } = require('node:fs/promises');
 const { randomUUID } = require('node:crypto');
@@ -27,6 +27,9 @@ const { createDelaySamples } = require('./src/delay-samples.cjs');
 const { createPreferences } = require('./src/prefs-service.cjs');
 const { createUpdater } = require('./src/updater-service.cjs');
 const { createActivityCoordinator } = require('./src/activity-coordinator.cjs');
+const { PREVIEW_SCHEME, PREVIEW_PRIVILEGES, createPreviewStream } = require('./preview-stream.cjs');
+
+protocol.registerSchemesAsPrivileged([{ scheme: PREVIEW_SCHEME, privileges: PREVIEW_PRIVILEGES }]);
 
 const index = path.join(__dirname, '..', 'frontend', 'dist', 'index.html');
 const dev = !app.isPackaged && process.argv.includes('--dev');
@@ -55,6 +58,7 @@ const jobs = createStaticJobs({
 });
 const windows = new Map();
 let devices;
+const previewStream = createPreviewStream({ getVideo: () => devices?.getVideo() ?? null });
 let scripts;
 let seedConfig;
 let capture;
@@ -131,6 +135,7 @@ function beginShutdown({ fromInstall = false } = {}) {
     await Promise.allSettled([hunt?.shutdown(), tid?.shutdown()]);
     await Promise.allSettled([jobs.close(), ivClient.close(), scripts?.close(), capture?.close(), ocr?.close(), seedConfig?.close()]);
     await Promise.allSettled([gamepad?.close()]);
+    previewStream.closeAll();
     await Promise.allSettled([devices?.close(), records?.close(), prefs?.close()]);
     if (devices) session.publish({ type: 'device.status', devices: devices.getState() });
   } });
@@ -165,14 +170,29 @@ function requireWindow(event, mainOnly = false) {
   return owner;
 }
 
+const TITLEBAR_BG = '#0e1218';
+const TITLEBAR_SYMBOL_ACTIVE = '#8c98a8';
+const TITLEBAR_SYMBOL_INACTIVE = '#5a6575';
+const TITLEBAR_BASE_HEIGHT = 42;
+
 function createWindow(isPreview = false) {
+  const zoom = prefs?.get().zoomFactor ?? 1;
+  const overlayHeight = Math.max(30, Math.round(TITLEBAR_BASE_HEIGHT * zoom));
   const window = new BrowserWindow({
     width: isPreview ? 800 : 1440,
     height: isPreview ? 480 : 920,
     minWidth: isPreview ? 320 : 720,
     minHeight: isPreview ? 200 : 480,
     alwaysOnTop: isPreview && Boolean(prefs.get().previewAlwaysOnTop),
-    backgroundColor: '#191a1a',
+    backgroundColor: isPreview ? '#0c0f14' : TITLEBAR_BG,
+    ...(isPreview ? {} : {
+      titleBarStyle: 'hidden',
+      titleBarOverlay: {
+        color: TITLEBAR_BG,
+        symbolColor: TITLEBAR_SYMBOL_ACTIVE,
+        height: overlayHeight,
+      },
+    }),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -180,6 +200,15 @@ function createWindow(isPreview = false) {
       sandbox: true,
     },
   });
+  if (!isPreview && typeof window.setTitleBarOverlay === 'function') {
+    const syncOverlaySymbol = symbolColor => {
+      if (window.isDestroyed()) return;
+      const height = Math.max(30, Math.round(TITLEBAR_BASE_HEIGHT * (prefs?.get().zoomFactor ?? 1)));
+      try { window.setTitleBarOverlay({ color: TITLEBAR_BG, symbolColor, height }); } catch {}
+    };
+    window.on('focus', () => syncOverlaySymbol(TITLEBAR_SYMBOL_ACTIVE));
+    window.on('blur', () => syncOverlaySymbol(TITLEBAR_SYMBOL_INACTIVE));
+  }
   const contents = window.webContents;
   const id = contents.id;
   let closingWindow = false;
@@ -269,7 +298,10 @@ async function createServices() {
     finally { manualStarting = false; }
   };
   const deviceLost = (role, reason) => {
-    if (role === 'video') seedConfig?.onFrame(null);
+    if (role === 'video') {
+      previewStream.closeAll();
+      seedConfig?.onFrame(null);
+    }
     gamepad?.onDeviceLost(role);
     return Promise.allSettled([
       Promise.resolve().then(() => scripts?.onDeviceLost(role, reason)),
@@ -280,6 +312,7 @@ async function createServices() {
   };
   devices = createDevices({
     createClient, emit, onDisconnect: deviceLost,
+    previewUrlFor: previewStream.urlFor,
     videoPreference: prefs.getVideo(), onVideoPreference: prefs.saveVideo,
     onFrame: frame => seedConfig?.onFrame(frame),
     onManualInput: input => scripts?.onManualInput(input),
@@ -679,7 +712,9 @@ ipcMain.handle('backend:request', async (event, command, payload) => {
 });
 
 app.whenReady().then(async () => {
+  nativeTheme.themeSource = 'dark';
   Menu.setApplicationMenu(null);
+  protocol.handle(PREVIEW_SCHEME, previewStream.handle);
   await createServices();
   if (!await updater.beforeStartup()) return;
   primary = createWindow();

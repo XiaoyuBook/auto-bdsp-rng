@@ -131,7 +131,7 @@ export interface AppState {
   ui: {
     videoOpen: boolean;
     popover: null | 'video' | 'easycon' | 'notify' | 'help' | 'sample' | 'beacon';
-    modal: null | 'log' | 'update' | 'save' | 'scale' | 'guide' | 'keymap';
+    modal: null | 'log' | 'update' | 'save' | 'scale' | 'guide' | 'keymap' | 'command';
     logContext?: { runId?: string; round?: number; source?: string };
     pad: boolean;
     showBoxes: boolean;

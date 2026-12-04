@@ -37,6 +37,8 @@ export interface VideoState {
   sourceWidth?: number;
   sourceHeight?: number;
   fps?: number;
+  /** 原生 MJPEG 实时预览流地址（不暴露底层令牌） */
+  previewUrl?: string;
   error?: string;
 }
 export interface EasyConState {

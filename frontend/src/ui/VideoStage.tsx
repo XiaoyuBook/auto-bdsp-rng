@@ -25,6 +25,11 @@ export interface StageHandle {
 
 interface Props {
   frame: PreviewFrame | null;
+  /** 原生 MJPEG 实时预览流地址；传入时在未定格/未拖拽状态下优先显示原生流畅流 */
+  streamUrl?: string;
+  /** 源画面分辨率（首帧 PNG 到达前也可用于适配与流定位） */
+  sourceWidth?: number;
+  sourceHeight?: number;
   rects: StageRect[];
   /** 允许在空白处拖出新的矩形（替换 editable 矩形） */
   drawable?: boolean;
@@ -44,13 +49,21 @@ interface Props {
 type DecodedFrame = { frame: PreviewFrame; image: HTMLImageElement };
 
 const CURSORS: Record<string, string> = { n: 'ns-resize', s: 'ns-resize', e: 'ew-resize', w: 'ew-resize', ne: 'nesw-resize', sw: 'nesw-resize', nw: 'nwse-resize', se: 'nwse-resize', move: 'move' };
+let nextStreamInstance = 1;
 
 export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
-  { frame, rects, drawable, onRectChange, onRectStart, onRectCancel, onCursor, onViewChange, interactive = true, dim, children, className, ariaLabel },
+  { frame, streamUrl, sourceWidth, sourceHeight, rects, drawable, onRectChange, onRectStart, onRectCancel, onCursor, onViewChange, interactive = true, dim, children, className, ariaLabel },
   ref,
 ) {
   const wrap = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
+  const streamImg = useRef<HTMLImageElement>(null);
+  const instanceId = useRef(nextStreamInstance++);
+  const streamReadyRef = useRef(false);
+  const [streamReady, setStreamReady] = useState(false);
+  const [streamFailed, setStreamFailed] = useState(false);
+  const [retrySeq, setRetrySeq] = useState(0);
+  const retryTimer = useRef<number | undefined>(undefined);
   const decoded = useRef<DecodedFrame | null>(null);
   const painted = useRef<DecodedFrame | null>(null);
   const [imgReady, setImgReady] = useState(0);
@@ -63,15 +76,63 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
   const lastRects = useRef(rects);
   lastRects.current = rects;
 
-  const sw = frame?.sourceWidth ?? 1920;
-  const sh = frame?.sourceHeight ?? 1080;
+  const sw = frame?.sourceWidth ?? sourceWidth ?? 1920;
+  const sh = frame?.sourceHeight ?? sourceHeight ?? 1080;
 
-  // 加载帧
+  useEffect(() => {
+    window.clearTimeout(retryTimer.current);
+    streamReadyRef.current = false;
+    setStreamReady(false);
+    setStreamFailed(false);
+    setRetrySeq(0);
+  }, [streamUrl]);
+
+  const resolvedStreamUrl = streamUrl && !streamFailed
+    ? `${streamUrl}${streamUrl.includes('?') ? '&' : '?'}v=${instanceId.current}-${retrySeq}`
+    : undefined;
+
+  useEffect(() => {
+    const el = streamImg.current;
+    if (!el || !resolvedStreamUrl) return;
+    streamReadyRef.current = false;
+    setStreamReady(false);
+    el.src = resolvedStreamUrl;
+    return () => {
+      window.clearTimeout(retryTimer.current);
+      streamReadyRef.current = false;
+      el.src = '';
+      el.removeAttribute('src');
+    };
+  }, [resolvedStreamUrl]);
+
+  const handleStreamLoad = () => {
+    if (!resolvedStreamUrl) return;
+    if (!streamReadyRef.current) {
+      streamReadyRef.current = true;
+      setStreamReady(true);
+    }
+  };
+
+  const handleStreamError = () => {
+    if (!resolvedStreamUrl || !streamImg.current?.getAttribute('src')) return;
+    streamReadyRef.current = false;
+    setStreamReady(false);
+    if (retrySeq < 3) {
+      window.clearTimeout(retryTimer.current);
+      retryTimer.current = window.setTimeout(() => setRetrySeq((n) => n + 1), 800);
+    } else {
+      setStreamFailed(true);
+    }
+  };
+
+  // 加载定格/回退帧（非交互视图在原生流就绪后跳过冗余 PNG 解码）
+  const needStill = interactive || !resolvedStreamUrl || !streamReady || streamFailed;
   useEffect(() => {
     if (!frame) {
       decoded.current = null;
       return;
     }
+    if (!needStill) return;
     if (decoded.current?.frame.url === frame.url) {
       decoded.current = { ...decoded.current, frame };
       return;
@@ -83,7 +144,7 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     };
     image.src = frame.url;
     return () => { image.onload = null; };
-  }, [frame]);
+  }, [frame, needStill]);
 
   // 尺寸
   useEffect(() => {
@@ -127,19 +188,34 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     }
     const g = c.getContext('2d')!;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.clearRect(0, 0, size.w, size.h);
-    g.fillStyle = '#05070a';
-    g.fillRect(0, 0, size.w, size.h);
     const candidate = drag.current?.pinned ?? decoded.current;
     const shown = frame && candidate
       && candidate.frame.sourceId === frame.sourceId
       && candidate.frame.sourceWidth === sw && candidate.frame.sourceHeight === sh ? candidate : null;
     painted.current = shown;
-    if (shown) {
-      const im = shown.image;
-      // 放大到每源像素 ≥ 4 屏幕像素时关闭平滑，看清像素边界
-      g.imageSmoothingEnabled = v.scale < 3;
-      g.drawImage(im, v.ox, v.oy, sw * v.scale, sh * v.scale);
+
+    const useLiveStream = Boolean(resolvedStreamUrl && streamReadyRef.current && !streamFailed && !drag.current?.pinned);
+    const imgEl = streamImg.current;
+    if (imgEl) {
+      imgEl.style.width = `${sw * v.scale}px`;
+      imgEl.style.height = `${sh * v.scale}px`;
+      imgEl.style.transform = `translate3d(${v.ox}px, ${v.oy}px, 0)`;
+      imgEl.style.imageRendering = v.scale >= 3 ? 'pixelated' : 'auto';
+      imgEl.style.opacity = useLiveStream ? '1' : '0';
+    }
+
+    g.clearRect(0, 0, size.w, size.h);
+    if (!useLiveStream) {
+      g.fillStyle = '#05070a';
+      g.fillRect(0, 0, size.w, size.h);
+      if (shown) {
+        const im = shown.image;
+        // 放大到每源像素 ≥ 4 屏幕像素时关闭平滑，看清像素边界
+        g.imageSmoothingEnabled = v.scale < 3;
+        g.drawImage(im, v.ox, v.oy, sw * v.scale, sh * v.scale);
+      }
+    }
+    if (useLiveStream || shown) {
       if (dim) {
         g.fillStyle = 'rgba(5,7,10,0.55)';
         g.fillRect(v.ox, v.oy, sw * v.scale, sh * v.scale);
@@ -202,7 +278,7 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
         }
       }
     }
-  }, [size.w, size.h, frame, sw, sh, dim, interactive]);
+  }, [size.w, size.h, frame, sw, sh, dim, interactive, resolvedStreamUrl, streamReady, streamFailed]);
 
   useEffect(draw, [draw, imgReady, rects]);
 
@@ -257,6 +333,7 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
   const pinDrag = (next: NonNullable<typeof drag.current>) => {
     drag.current = next;
     if (next.pinned) onRectStart?.(next.pinned.frame);
+    draw();
   };
 
   const onWheel = (e: React.WheelEvent) => {
@@ -405,6 +482,16 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
         setView(fitContain(sw, sh, size.w, size.h), true);
       }}
     >
+      {streamUrl && (
+        <img
+          ref={streamImg}
+          className="stage-stream"
+          alt=""
+          draggable={false}
+          onLoad={handleStreamLoad}
+          onError={handleStreamError}
+        />
+      )}
       <canvas ref={canvas} />
       {children}
     </div>

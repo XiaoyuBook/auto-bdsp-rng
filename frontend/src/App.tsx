@@ -138,16 +138,16 @@ function Shell() {
   }, []);
 
   return (
-    <div className="shell">
-      <TopBar onScene={sampleBackend ? applyScene : undefined} onPreview={openPreview} monitorOpen={monitorOpen} onToggleMonitor={() => toggleMonitor(!monitorOpen)} />
-      {activity.mode === 'shuttingDown' && <div className="callout" role="status">
-        正在关闭程序{activity.blockers.length > 0 && `，等待${activity.blockers.map((item) => item.stage === 'saving' ? `${item.label}保存完成` : item.label).join('、')}`}
-      </div>}
-      <Rail />
+    <div className={'shell' + (isDesktop ? ' desktop-shell' : '')}>
+      <Rail onScene={sampleBackend ? applyScene : undefined} onPreview={openPreview} />
+      <TopBar onPreview={openPreview} monitorOpen={monitorOpen} onToggleMonitor={() => toggleMonitor(!monitorOpen)} />
       <div className={'body ' + (docked ? 'with-mon' : '')} style={docked ? { gridTemplateColumns: `minmax(0, 1fr) ${canvasBusy ? Math.min(mon.width, 320) : mon.width}px` } : undefined}>
         <div className="main-wrap">
           <main className="main" id="main" aria-hidden={framing ? true : undefined}>
             <div className="main-layout">
+              {activity.mode === 'shuttingDown' && <div className="callout" role="status" style={{ margin: '12px 12px 0', flexShrink: 0 }}>
+                正在关闭程序{activity.blockers.length > 0 && `，等待${activity.blockers.map((item) => item.stage === 'saving' ? `${item.label}保存完成` : item.label).join('、')}`}
+              </div>}
               {isDesktop && <RuntimeStatus />}
               <div className="main-content">
                 {page === 'hunt' && <HuntPage />}
@@ -200,6 +200,7 @@ function Shell() {
 function PreviewWindow() {
   const sample = useStore((s) => s.sample);
   const frame = useStore((s) => s.frame);
+  const video = useStore((s) => s.devices.video);
   const o = useStore((s) => s.overlay);
   const live = useStore((s) => s.task?.status !== 'running' && s.captureLive?.active ? s.captureLive : null);
   const connected = useStore((s) => s.connected);
@@ -237,7 +238,7 @@ function PreviewWindow() {
   }
   return (
     <div style={{ position: 'fixed', inset: 0 }}>
-      <VideoStage frame={frame} rects={matchRects} interactive={false}>
+      <VideoStage frame={frame} streamUrl={video.status === 'connected' ? video.previewUrl : undefined} sourceWidth={video.sourceWidth} sourceHeight={video.sourceHeight} rects={matchRects} interactive={false}>
         <div className="ovl tl"><span className="pill">Adv <b className="num">{live?.adv ?? o.adv ?? '—'}</b></span></div>
         <div className="ovl tr"><span className="pill" title={sv.title}><span className={sv.cls}>{sv.text}</span> / {o.threshold !== undefined ? o.threshold.toFixed(2) : '—'}</span> {sample && !isDesktop && <span className="sample-badge" style={{ height: 20 }}>样例数据</span>}</div>
       </VideoStage>

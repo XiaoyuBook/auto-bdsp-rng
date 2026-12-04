@@ -15,117 +15,212 @@ import { errorText } from '../lib/frames';
 const SRC_LABEL: Record<LogSource, string> = { app: '应用', hunt: '定点', tid: 'TID', capture: '捕捉', ocr: 'OCR', easycon: '伊机控', script: '脚本' };
 
 // ───────────────────────── 左侧导航 ─────────────────────────
-const NAV: Array<{ g: string; items: Array<{ p: Page; l: string; ic: keyof typeof I }> }> = [
+const NAV: Array<{ g: string; items: Array<{ p: Page; l: string; ic: keyof typeof I; offline?: boolean }> }> = [
   { g: '自动任务', items: [{ p: 'hunt', l: '定点乱数', ic: 'hunt' }, { p: 'tid', l: 'TID 乱数', ic: 'tid' }] },
   { g: '单项工具', items: [
-    { p: 'static', l: '定点数据', ic: 'table' },
+    { p: 'static', l: '定点数据', ic: 'table', offline: true },
     { p: 'capture', l: '测种与校正', ic: 'eye' },
-    { p: 'iv', l: '个体值计算', ic: 'calc' },
+    { p: 'iv', l: '个体值计算', ic: 'calc', offline: true },
     { p: 'script', l: '脚本', ic: 'code' },
     { p: 'ocr', l: 'OCR 区域', ic: 'ocr' },
   ] },
-  { g: '记录', items: [{ p: 'records', l: '轮次记录', ic: 'history' }] },
+  { g: '记录', items: [{ p: 'records', l: '轮次记录', ic: 'history', offline: true }] },
 ];
 
-export function Rail() {
-  const page = useStore((s) => s.nav.page);
-  const task = useStore((s) => (s.task ? { kind: s.task.kind, status: s.task.status, code: s.task.report?.code } : null), (a, b) => JSON.stringify(a) === JSON.stringify(b));
-  const scriptBusy = useStore((s) => s.script.status === 'running' || s.script.status === 'paused');
-  return (
-    <nav className="rail" aria-label="主导航">
-      {NAV.map((g) => (
-        <div key={g.g} style={{ display: 'contents' }}>
-          <h6>{g.g}</h6>
-          {g.items.map((it) => {
-            const Ic = I[it.ic];
-            const live = task && ((it.p === 'hunt' && task.kind !== 'tid') || (it.p === 'tid' && task.kind === 'tid'));
-            return (
-              <button key={it.p} className={'nav ' + (page === it.p ? 'on' : '')} onClick={() => navigate(it.p)} title={it.l} data-nav={it.p}>
-                <Ic s={17} />
-                <span className="lbl-t">{it.l}</span>
-                {live && <i className={'live ' + (task!.status === 'stopped' ? (task!.code === 'user' || task!.code === 'completed' ? 'stopped' : 'bad') : '')} />}
-                {it.p === 'script' && scriptBusy && <i className="live" />}
-              </button>
-            );
-          })}
-        </div>
-      ))}
-      <div className="rail-foot">
-        <div>键盘：<kbd>Ctrl</kbd>+<kbd>K</kbd> 跳转</div>
-      </div>
-    </nav>
-  );
+function findNavMeta(page: Page) {
+  for (const g of NAV) {
+    for (const it of g.items) {
+      if (it.p === page) return { group: g.g, ...it };
+    }
+  }
+  return { group: '单项工具', p: page, l: '定点数据', ic: 'table' as keyof typeof I, offline: true };
 }
 
-// ───────────────────────── 顶部 ─────────────────────────
-export function TopBar({ onScene, onPreview, monitorOpen, onToggleMonitor }: { onScene?: (id: string) => void; onPreview: () => void; monitorOpen: boolean; onToggleMonitor: () => void }) {
-  const { sample, version, devices, popover, unseenWarn, notify } = useStore(
-    (s) => ({ sample: s.sample, version: s.version, devices: s.devices, popover: s.ui.popover, unseenWarn: s.unseenWarn, notify: s.notify }),
+export function Rail({ onScene, onPreview }: { onScene?: (id: string) => void; onPreview: () => void }) {
+  const { page, sample, version, devices, popover } = useStore(
+    (s) => ({ page: s.nav.page, sample: s.sample, version: s.version, devices: s.devices, popover: s.ui.popover }),
     shallow,
   );
+  const task = useStore((s) => (s.task ? { kind: s.task.kind, status: s.task.status, code: s.task.report?.code } : null), (a, b) => JSON.stringify(a) === JSON.stringify(b));
+  const scriptBusy = useStore((s) => s.script.status === 'running' || s.script.status === 'paused');
   const vRef = useRef<HTMLButtonElement>(null);
   const eRef = useRef<HTMLButtonElement>(null);
-  const nRef = useRef<HTMLButtonElement>(null);
-  const hRef = useRef<HTMLButtonElement>(null);
   const sRef = useRef<HTMLButtonElement>(null);
   const close = () => setUi({ popover: null });
   const v = devices.video;
   const e = devices.easycon;
-  const dot = (st: string) => (st === 'connected' ? 'ok' : st === 'connecting' ? 'busy' : st === 'error' ? 'bad' : '');
+  const meta = findNavMeta(page);
+  const warnDisconnected = !meta.offline;
+  const dotCls = (st: LinkStatus) => (
+    st === 'connected' ? 'ok'
+      : st === 'connecting' ? 'busy'
+        : st === 'error' ? 'bad'
+          : warnDisconnected ? 'warn' : ''
+  );
+  const statusTone = (st: LinkStatus) => (
+    st === 'connected' ? 'connected'
+      : st === 'error' ? 'bad'
+        : st === 'disconnected' && warnDisconnected ? 'warn'
+          : 'muted'
+  );
   return (
-    <header className="top">
-      <div className="brand">
+    <aside className="rail" aria-label="主导航">
+      <div className="rail-brand">
         <img src="./icon.png" alt="" />
         <span className="t">珍钻复刻自动乱数</span>
-        <small>{version.split('-')[0]}</small>
       </div>
       {sample && onScene && (
-        <button ref={sRef} className="sample-badge" onClick={() => setUi({ popover: popover === 'sample' ? null : 'sample' })} title="当前为开发预览：所有数据来自本地样例与事件回放" data-testid="sample-badge">
-          样例数据
-        </button>
-      )}
-      {sample && onScene && <Popover open={popover === 'sample'} onClose={close} anchorRef={sRef} style={{ top: 44, left: 170, width: 320 }}>
-        <div className="pop-h">开发预览 · 场景回放</div>
-        <div className="menu">
-          {[
-            ['setup', '配置任务：缺一个撞闪脚本'],
-            ['waiting', '定点：等待触发帧（第 4 轮）'],
-            ['guard', '定点：反查保护停机'],
-            ['starter', '御三家全自动：对话推进中'],
-            ['tid', 'TID：等待取名触发帧'],
-            ['tidDone', 'TID：取名脚本已执行'],
-            ['fresh', '首次使用：设备未连接'],
-          ].map(([id, l]) => (
-            <button key={id} onClick={() => { close(); onScene(id); }} data-scene={id}>{l}</button>
-          ))}
+        <div className="rail-sample">
+          <button ref={sRef} className="sample-badge" onClick={() => setUi({ popover: popover === 'sample' ? null : 'sample' })} title="当前为开发预览：所有数据来自本地样例与事件回放" data-testid="sample-badge">
+            样例数据
+          </button>
+          <Popover open={popover === 'sample'} onClose={close} anchorRef={sRef} className="sample-pop">
+            <div className="pop-h">开发预览 · 场景回放</div>
+            <div className="menu">
+              {[
+                ['setup', '配置任务：缺一个撞闪脚本'],
+                ['waiting', '定点：等待触发帧（第 4 轮）'],
+                ['guard', '定点：反查保护停机'],
+                ['starter', '御三家全自动：对话推进中'],
+                ['tid', 'TID：等待取名触发帧'],
+                ['tidDone', 'TID：取名脚本已执行'],
+                ['fresh', '首次使用：设备未连接'],
+              ].map(([id, l]) => (
+                <button key={id} onClick={() => { close(); onScene(id); }} data-scene={id}>{l}</button>
+              ))}
+            </div>
+            <div className="pop-b dim" style={{ fontSize: 11.5, borderTop: '1px solid var(--line)' }}>真实后端接入后此标记与菜单消失；业务结果以实际事件为准。</div>
+          </Popover>
         </div>
-        <div className="pop-b dim" style={{ fontSize: 11.5, borderTop: '1px solid var(--line)' }}>真实后端接入后此标记与菜单消失；业务结果以实际事件为准。</div>
-      </Popover>}
+      )}
+      <nav className="rail-nav" aria-label="功能导航">
+        {NAV.map((g) => (
+          <div key={g.g} style={{ display: 'contents' }}>
+            <h6>{g.g}</h6>
+            {g.items.map((it) => {
+              const Ic = I[it.ic];
+              const live = task && ((it.p === 'hunt' && task.kind !== 'tid') || (it.p === 'tid' && task.kind === 'tid'));
+              return (
+                <button key={it.p} className={'nav ' + (page === it.p ? 'on' : '')} onClick={() => navigate(it.p)} title={it.l} data-nav={it.p}>
+                  <Ic s={16} />
+                  <span className="lbl-t">{it.l}</span>
+                  {live && <i className={'live ' + (task!.status === 'stopped' ? (task!.code === 'user' || task!.code === 'completed' ? 'stopped' : 'bad') : '')} />}
+                  {it.p === 'script' && scriptBusy && <i className="live" />}
+                </button>
+              );
+            })}
+          </div>
+        ))}
+      </nav>
+      <div className="rail-dock">
+        <div className="dock-card">
+          <div className="dock-h">
+            <span>硬件连接</span>
+            {version && <small className="mono">v{version.split('-')[0]}</small>}
+          </div>
+          <button
+            ref={vRef}
+            className={'dock-row ' + (popover === 'video' ? 'open ' : '') + statusTone(v.status)}
+            onClick={() => setUi({ popover: popover === 'video' ? null : 'video' })}
+            data-testid="chip-video"
+            aria-label="视频源"
+            aria-expanded={popover === 'video'}
+            title={v.error || `视频源：${v.status === 'connected' ? (v.sourceHeight ? `${v.sourceHeight}p` : '已连接') : LINK_LABEL[v.status]}`}
+          >
+            <span className="dock-k"><I.video s={14} /><span className="dock-l">视频源</span></span>
+            <span className="dock-v">
+              <span className={'dot ' + dotCls(v.status)} />
+              <b className="dock-s">{v.status === 'connected' ? (v.sourceHeight ? `${v.sourceHeight}p` : '已连接') : LINK_LABEL[v.status]}</b>
+            </span>
+          </button>
+          <button
+            ref={eRef}
+            className={'dock-row ' + (popover === 'easycon' ? 'open ' : '') + statusTone(e.status)}
+            onClick={() => setUi({ popover: popover === 'easycon' ? null : 'easycon' })}
+            data-testid="chip-easycon"
+            aria-label="伊机控"
+            aria-expanded={popover === 'easycon'}
+            title={e.error || `伊机控：${e.status === 'connected' && e.port ? e.port : LINK_LABEL[e.status]}`}
+          >
+            <span className="dock-k"><I.pad s={14} /><span className="dock-l">伊机控</span></span>
+            <span className="dock-v">
+              <span className={'dot ' + dotCls(e.status)} />
+              <b className="dock-s">{e.status === 'connected' && e.port ? e.port : LINK_LABEL[e.status]}</b>
+            </span>
+          </button>
+        </div>
+        <Popover open={popover === 'video'} onClose={close} anchorRef={vRef} className="dock-pop" style={{ width: 'min(340px, calc(100vw - 24px))' }}>
+          <VideoPanel onPreview={onPreview} />
+        </Popover>
+        <Popover open={popover === 'easycon'} onClose={close} anchorRef={eRef} className="dock-pop" style={{ width: 'min(320px, calc(100vw - 24px))' }}>
+          <EasyConPanel />
+        </Popover>
+      </div>
+    </aside>
+  );
+}
 
-      <RunBeacon />
-      <span className="sp" />
-      <button ref={vRef} className={'chip ' + (v.status !== 'connected' ? 'alert' : '')} onClick={() => setUi({ popover: popover === 'video' ? null : 'video' })} data-testid="chip-video" aria-label="视频源" aria-expanded={popover === 'video'} title={v.error}>
-        <I.video s={15} /><span className="hide-sm">视频源</span><span className={'dot ' + dot(v.status)} />
-        <b className="hide-xs">{v.status === 'connected' ? (v.sourceHeight ? `${v.sourceHeight}p` : '已连接') : LINK_LABEL[v.status]}</b>
-      </button>
-      <button ref={eRef} className={'chip ' + (e.status !== 'connected' ? 'alert' : '')} onClick={() => setUi({ popover: popover === 'easycon' ? null : 'easycon' })} data-testid="chip-easycon" aria-label="伊机控" aria-expanded={popover === 'easycon'} title={e.error}>
-        <I.pad s={15} /><span className="hide-sm">伊机控</span><span className={'dot ' + dot(e.status)} />
-        <b className="hide-xs">{e.status === 'connected' && e.port ? e.port : LINK_LABEL[e.status]}</b>
-      </button>
-      {isDesktop && <button className="btn sm" onClick={onPreview}><I.ext s={13} />独立预览</button>}
-      <button className={'btn icon ' + (monitorOpen ? 'on' : 'ghost')} title="视频与日志（监视栏）" onClick={onToggleMonitor} data-testid="toggle-monitor"><I.layout s={16} /></button>
-      <>
-        <button ref={nRef} className="btn ghost icon" title="通知" aria-label="通知" aria-expanded={popover === 'notify'} onClick={() => setUi({ popover: popover === 'notify' ? null : 'notify' })} style={{ position: 'relative' }}>
-          <I.bell s={16} />{(notify.enabled || notify.qqEnabled) && <span className="dot ok" style={{ position: 'absolute', top: 6, right: 6, width: 6, height: 6 }} />}
+// ───────────────────────── 顶部 ─────────────────────────
+export function TopBar({ onPreview, monitorOpen, onToggleMonitor }: { onPreview: () => void; monitorOpen: boolean; onToggleMonitor: () => void }) {
+  const { page, task, popover, unseenWarn, notify } = useStore(
+    (s) => ({ page: s.nav.page, task: s.task, popover: s.ui.popover, unseenWarn: s.unseenWarn, notify: s.notify }),
+    shallow,
+  );
+  const nRef = useRef<HTMLButtonElement>(null);
+  const hRef = useRef<HTMLButtonElement>(null);
+  const close = () => setUi({ popover: null });
+  const meta = findNavMeta(page);
+  return (
+    <header className="top">
+      <div className="top-crumb" aria-label="当前位置">
+        <span className="g">{meta.group}</span>
+        <span className="slash">/</span>
+        <span className="cur">{meta.l}</span>
+      </div>
+
+      <div className="top-center">
+        {task ? (
+          <RunBeacon />
+        ) : (
+          <button
+            className="cmd-trigger"
+            onClick={() => setUi({ modal: 'command', popover: null })}
+            title="快速跳转页面、设备或工具（Ctrl+K）"
+            data-testid="cmd-trigger"
+          >
+            <span className="cmd-l">
+              <I.search s={13} />
+              <span className="ellipsis">跳转页面、设备或快捷操作…</span>
+            </span>
+            <kbd>Ctrl K</kbd>
+          </button>
+        )}
+      </div>
+
+      <div className="top-tools">
+        {isDesktop && (
+          <button className="btn ghost icon top-ic" title="独立预览" aria-label="独立预览" onClick={onPreview} data-testid="btn-preview">
+            <I.ext s={15} />
+          </button>
+        )}
+        <button className={'btn icon top-ic ' + (monitorOpen ? 'on' : 'ghost')} title="视频与日志（监视栏）" aria-label="视频与日志" onClick={onToggleMonitor} data-testid="toggle-monitor">
+          <I.layout s={15} />
         </button>
-        <button ref={hRef} className="btn ghost icon" title="帮助、日志与更新" onClick={() => setUi({ popover: popover === 'help' ? null : 'help' })} style={{ position: 'relative' }}>
-          <I.help s={16} />{unseenWarn > 0 && <span className="tag warn" style={{ position: 'absolute', top: -2, right: -6, height: 16, padding: '0 5px', fontSize: 10 }}>{unseenWarn}</span>}
+        <button ref={nRef} className="btn ghost icon top-ic" title="通知" aria-label="通知" aria-expanded={popover === 'notify'} onClick={() => setUi({ popover: popover === 'notify' ? null : 'notify' })} style={{ position: 'relative' }}>
+          <I.bell s={15} />{(notify.enabled || notify.qqEnabled) && <span className="dot ok" style={{ position: 'absolute', top: 5, right: 5, width: 6, height: 6 }} />}
         </button>
-        <Popover open={popover === 'notify'} onClose={close} anchorRef={nRef} style={{ top: 44, right: 44, width: 'min(390px, calc(100vw - 58px))', maxHeight: 'calc(100vh - 56px)', overflowY: 'auto' }}><DesktopNotifyPanel /><QqNotifyPanel desktop={isDesktop} /></Popover>
-        <Popover open={popover === 'help'} onClose={close} anchorRef={hRef} style={{ top: 44, right: 8, width: 260 }}><HelpMenu /></Popover>
-      </>
-      <Popover open={popover === 'video'} onClose={close} anchorRef={vRef} style={{ top: 44, right: 150, width: 'min(340px, calc(100vw - 162px))' }}><VideoPanel onPreview={onPreview} /></Popover>
-      <Popover open={popover === 'easycon'} onClose={close} anchorRef={eRef} style={{ top: 44, right: 100, width: 'min(320px, calc(100vw - 112px))' }}><EasyConPanel /></Popover>
+        <button ref={hRef} className="btn ghost icon top-ic" title="帮助、日志与更新" aria-label="帮助、日志与更新" onClick={() => setUi({ popover: popover === 'help' ? null : 'help' })} style={{ position: 'relative' }}>
+          <I.help s={15} />{unseenWarn > 0 && <span className="tag warn" style={{ position: 'absolute', top: -2, right: -6, height: 16, padding: '0 5px', fontSize: 10 }}>{unseenWarn}</span>}
+        </button>
+        {isDesktop && <span className="top-sep" aria-hidden="true" />}
+        <Popover open={popover === 'notify'} onClose={close} anchorRef={nRef} className="top-pop" style={{ width: 'min(390px, calc(100vw - 24px))', maxHeight: 'calc(100vh - 56px)', overflowY: 'auto' }}>
+          <DesktopNotifyPanel />
+          <QqNotifyPanel desktop={isDesktop} />
+        </Popover>
+        <Popover open={popover === 'help'} onClose={close} anchorRef={hRef} className="top-pop" style={{ width: 260 }}>
+          <HelpMenu />
+        </Popover>
+      </div>
     </header>
   );
 }
@@ -360,7 +455,7 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
       </div>
       <div className="mon-video" style={{ aspectRatio: '16 / 9' }}>
         {connected ? (
-          <VideoStage frame={frame} rects={rects} interactive={false}>
+          <VideoStage frame={frame} streamUrl={devices.video.previewUrl} sourceWidth={devices.video.sourceWidth} sourceHeight={devices.video.sourceHeight} rects={rects} interactive={false}>
             <div className="ovl tl">
               <span className="pill"><span className="dim">Adv</span> <b className="num">{fmtInt(rng.adv)}</b></span>
               {rng.seed0 && !(task?.phase === 'capture') && (
@@ -798,16 +893,18 @@ export function VirtualPad() {
 
 /** Ctrl+K 快速跳转 */
 export function CommandPalette() {
-  const [open, setOpen] = useState(false);
+  const open = useStore((s) => s.ui.modal === 'command');
   const [q, setQ] = useState('');
   const [i, setI] = useState(0);
+  const close = () => setUi({ modal: null });
+  useEffect(() => {
+    if (open) { setQ(''); setI(0); }
+  }, [open]);
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        setOpen((o) => !o);
-        setQ('');
-        setI(0);
+        setUi({ modal: getState().ui.modal === 'command' ? null : 'command', popover: null });
       }
     };
     document.addEventListener('keydown', k);
@@ -818,26 +915,26 @@ export function CommandPalette() {
     { l: '连接视频源', k: '设备', go: () => setUi({ popover: 'video' }) },
     { l: '连接伊机控', k: '设备', go: () => setUi({ popover: 'easycon' }) },
     { l: '虚拟手柄', k: '设备', go: toggleVirtualPad },
-      { l: '完整日志', k: '帮助', go: () => openLog() },
-      { l: '检查更新', k: '帮助', go: () => setUi({ modal: 'update' }) },
+    { l: '完整日志', k: '帮助', go: () => openLog() },
+    { l: '检查更新', k: '帮助', go: () => setUi({ modal: 'update' }) },
     { l: '通知设置', k: '帮助', go: () => setUi({ popover: 'notify' }) },
   ];
   const shown = items.filter((x) => !q || x.l.includes(q) || x.k.includes(q));
   if (!open) return null;
   return (
-    <div className="modal-mask" style={{ alignItems: 'flex-start', paddingTop: '12vh' }} onMouseDown={(e) => e.target === e.currentTarget && setOpen(false)}>
+    <div className="modal-mask" style={{ alignItems: 'flex-start', paddingTop: '12vh' }} onMouseDown={(e) => e.target === e.currentTarget && close()}>
       <div className="modal" style={{ width: 440 }}>
         <input autoFocus className="inp" style={{ border: 0, height: 44, borderBottom: '1px solid var(--line)', borderRadius: '12px 12px 0 0', background: 'transparent', fontSize: 14, boxShadow: 'none' }} placeholder="跳转到…" value={q}
           onChange={(e) => { setQ(e.target.value); setI(0); }}
           onKeyDown={(e) => {
-            if (e.key === 'Escape') setOpen(false);
+            if (e.key === 'Escape') close();
             if (e.key === 'ArrowDown') setI((n) => Math.min(shown.length - 1, n + 1));
             if (e.key === 'ArrowUp') setI((n) => Math.max(0, n - 1));
-            if (e.key === 'Enter' && shown[i]) { shown[i].go(); setOpen(false); }
+            if (e.key === 'Enter' && shown[i]) { close(); shown[i].go(); }
           }} />
         <div className="menu" style={{ maxHeight: 340, overflow: 'auto' }}>
           {shown.map((x, n) => (
-            <button key={x.l} style={n === i ? { background: 'var(--bg-3)' } : undefined} onMouseEnter={() => setI(n)} onClick={() => { x.go(); setOpen(false); }}>{x.l}<small>{x.k}</small></button>
+            <button key={x.l} style={n === i ? { background: 'var(--bg-3)' } : undefined} onMouseEnter={() => setI(n)} onClick={() => { close(); x.go(); }}>{x.l}<small>{x.k}</small></button>
           ))}
         </div>
       </div>

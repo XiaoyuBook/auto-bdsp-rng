@@ -18,6 +18,7 @@ const TITLE = { roi: '框选眼睛范围', template: '截取眼睛模板' } as c
 export function FramingWorkspace() {
   const f = useStore((s) => s.framing);
   const live = useStore((s) => s.frame);
+  const video = useStore((s) => s.devices.video);
   const overlay = useStore((s) => s.overlay);
   const seedEdit = useStore((s) => s.seedEdit);
   const stage = useRef<StageHandle>(null);
@@ -209,6 +210,9 @@ export function FramingWorkspace() {
         <VideoStage
           ref={stage}
           frame={visibleFrame}
+          streamUrl={mode === 'roi' && video.status === 'connected' ? video.previewUrl : undefined}
+          sourceWidth={sw}
+          sourceHeight={sh}
           interactive={!busy && (mode !== 'template' || !sourceLost)}
           rects={rects}
           drawable
