@@ -5,6 +5,7 @@ const SPECIAL_KEYS = {
   ' ': 0x20, backspace: 0x08, enter: 0x0d, pageup: 0x21, pagedown: 0x22,
   end: 0x23, home: 0x24, arrowleft: 0x25, arrowup: 0x26, arrowright: 0x27, arrowdown: 0x28,
   insert: 0x2d, delete: 0x2e,
+  escape: 0x1b, 'ctrl+escape': 0x1b, 'escape-held': 0x1b,
 };
 
 function keyCode(key) {
@@ -32,10 +33,20 @@ $keys = @($config.keys | ForEach-Object {
 })
 while (!$parentProcess.HasExited) {
   $shift = ([PadInput]::GetAsyncKeyState(0x10) -band 0x8000) -ne 0
-  $mod = (([PadInput]::GetAsyncKeyState(0x11) -bor [PadInput]::GetAsyncKeyState(0x12) -bor [PadInput]::GetAsyncKeyState(0x5B) -bor [PadInput]::GetAsyncKeyState(0x5C)) -band 0x8000) -ne 0
+  $ctrl = ([PadInput]::GetAsyncKeyState(0x11) -band 0x8000) -ne 0
+  $otherMod = (([PadInput]::GetAsyncKeyState(0x12) -bor [PadInput]::GetAsyncKeyState(0x5B) -bor [PadInput]::GetAsyncKeyState(0x5C)) -band 0x8000) -ne 0
+  $mod = $ctrl -or $otherMod
+  $escape = ([PadInput]::GetAsyncKeyState(0x1B) -band 0x8000) -ne 0
   $pressed = for ($i = 0; $i -lt $keys.Count; $i++) {
-    $code = $keys[$i]
-    if ($code -ge 0 -and ($code -band 0x600) -eq 0 -and (!$mod) -and (($code -band 0x100) -eq 0 -or $shift) -and ([PadInput]::GetAsyncKeyState($code -band 0xFF) -band 0x8000) -ne 0) { $i }
+    switch ($config.keys[$i].key) {
+      'escape' { if ($escape -and !$mod -and !$shift) { $i } }
+      'ctrl+escape' { if ($escape -and $ctrl -and !$otherMod -and !$shift) { $i } }
+      'escape-held' { if ($escape) { $i } }
+      default {
+        $code = $keys[$i]
+        if ($code -ge 0 -and ($code -band 0x600) -eq 0 -and (!$mod) -and (($code -band 0x100) -eq 0 -or $shift) -and ([PadInput]::GetAsyncKeyState($code -band 0xFF) -band 0x8000) -ne 0) { $i }
+      }
+    }
   }
   [Console]::WriteLine([string]::Join(',', [string[]]@($pressed)))
   Start-Sleep -Milliseconds 30

@@ -157,7 +157,15 @@ async function testAutomation({ main, ready, rpc, js, subscribe, waitFor, Browse
   await awaitStop(tidRunId, 'user');
   await show('[data-testid="stop-report"]', 'TID 停止报告');
   assert.equal(await evaluate(`${events('naming.result', `e.result.runId === ${JSON.stringify(tidRunId)}`)}.length`), 0);
-  console.log('PASS TID 原生 64 次捕获启动并可停止');
+  const { tableId } = await call('tid.table.generate', { seed0: '1', seed1: '2', range: 4 });
+  const manualRows = { tableId, offset: 0, limit: 5 };
+  const manualPage = await call('tid.rows', manualRows);
+  assert.equal(manualPage.total, 5);
+  assert.deepEqual(await call('records.clear', { runId: tidRunId }), { cleared: 1 });
+  await event('records.cleared', `${belongs(tidRunId)} && e.throughRound === 1`, '清空已结束 TID 轮次');
+  assert.deepEqual(await call('records.rounds', { runId: tidRunId }), []);
+  assert.deepEqual(await call('tid.rows', manualRows), manualPage);
+  console.log('PASS TID 原生 64 次捕获启动并可停止，清空已结束 TID 轮次时保留手动 ID 表');
 
   const { runId: interruptedId } = await call('tid.start', { config: tid });
   await waitCapture(interruptedId, 'tid', 64, 2);

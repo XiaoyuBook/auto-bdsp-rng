@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { checkpointScript, editedVisionScript } = require('./script-host-video-cpp.cjs');
 
 async function testDevices({ main, ready, rpc, js, subscribe, waitFor, BrowserWindow }) {
   const latest = (window, filter) => js(window, `window.testEvents.findLast(e => ${filter})`);
@@ -52,6 +53,38 @@ async function testDevices({ main, ready, rpc, js, subscribe, waitFor, BrowserWi
   await rpc(main, 'scripts.record', { action: 'stop' });
   await waitEvent(main, `e.type === 'script.recorded' && e.lines.includes('B UP')`, '录制释放按键');
   console.log('PASS 无视频纯按键脚本、暂停时拒绝无效改动、继续执行新尾部、停止后可操作与录制');
+
+  for (const taken of [false, true]) {
+    await resetEvents(main);
+    await rpc(main, 'scripts.run', { path: 'electron-vision.ecs', text: checkpointScript });
+    await waitEvent(main, `e.type === 'script.state' && e.state.status === 'running' && e.state.line === 4`, '原生视觉夹具进入 WAIT');
+    await rpc(main, 'scripts.pause', {});
+    assert.equal((await waitScript('paused')).state.line, 4);
+    assert.deepEqual(await rpc(main, 'scripts.resume', { text: editedVisionScript(taken) }), { ok: true });
+    const { state } = await waitScript(taken ? 'error' : 'idle');
+    if (taken) {
+      assert.equal(state.error.line, 6);
+      assert.match(state.error.message, /连接视频源/);
+    }
+  }
+  console.log('PASS 无视频时可热编辑视觉语句，跳过分支正常完成，进入分支在原生语句位置报错');
+
+  await resetEvents(main);
+  await js(main, `document.querySelector('[data-testid="chip-easycon"]').click()`);
+  await waitFor(() => js(main, `Boolean([...document.querySelectorAll('button')].find(button => button.textContent.includes('打开虚拟手柄')))`), '伊机控菜单');
+  await js(main, `[...document.querySelectorAll('button')].find(button => button.textContent.includes('打开虚拟手柄')).click()`);
+  const closePad = `document.querySelector('[aria-label="关闭虚拟手柄"]')`;
+  await waitFor(() => js(main, `Boolean(${closePad})`), '虚拟手柄浮窗');
+  await rpc(main, 'controller.setKeyboard', { enabled: true });
+  await rpc(main, 'scripts.record', { action: 'start' });
+  await rpc(main, 'controller.key', { key: 'B', pressed: true });
+  await js(main, `${closePad}.click()`);
+  await waitFor(() => js(main, `!${closePad}`), '统一关闭隐藏浮窗');
+  await waitEvent(main, `e.type === 'controller.gamepadClosed'`, '统一关闭事件');
+  await waitEvent(main, `e.type === 'script.recorded' && e.lines.includes('B UP')`, '关闭手柄释放录制按键');
+  await waitEvent(main, `e.type === 'script.state' && e.state.recording === 'off'`, '关闭手柄结束录制');
+  assert.equal((await rpc(main, 'controller.getKeyboard', {})).enabled, false);
+  console.log('PASS 浮窗关闭经真实 IPC 停用键盘、释放按键并结束录制');
 
   const camera = original.cameras.find(label => label.includes('模拟'));
   await rpc(main, 'devices.connectVideo', { device: camera, api: 'mf' });

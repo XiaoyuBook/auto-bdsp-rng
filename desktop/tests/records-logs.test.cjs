@@ -135,6 +135,25 @@ test('clearing a selected active run removes its full history without restoring 
   assert.equal(await service.request('records.stopReport', current), null);
 });
 
+test('clearing a completed TID round drops old ID table metadata from session replay', async () => {
+  const session = createSession('0.1.0');
+  const records = createRecordsLogs({ queryLogs: session.queryLogs });
+  const summary = { ...round('finished-tid'), kind: 'tid' };
+  const { runId } = summary;
+  const rows = { type: 'tid.rows', runId, round: 1, total: 14, matches: [4, 13] };
+  for (const event of [{ type: 'run.started', runId, kind: 'tid' }, { type: 'round.started', summary }, rows,
+    { type: 'run.stopped', report: { runId, round: 1, outcome: 'named' } }]) {
+    records.onEvent(event);
+    session.publish(event);
+  }
+  assert.ok(session.snapshot().events.includes(rows));
+  assert.deepEqual(await records.request('records.clear', { runId }), { cleared: 1 });
+  session.clearRecords(runId);
+  const replay = session.snapshot().events;
+  assert.equal(replay.some(event => event.type === 'tid.rows'), false);
+  assert.ok(replay.some(event => event.type === 'records.cleared' && event.throughRound === 1));
+});
+
 test('logs query applies source, level, run, round and case-insensitive text filters to the same entries', async () => {
   const { service, emit } = fixture();
   log(emit, 'NEEDLE warning', 'warn', 'hunt', 1);

@@ -156,7 +156,10 @@ function createSession(version) {
         if (round !== task.round) task.rounds.delete(round);
       }
       task.timeline = [];
-      if (task.stopped) task.stopped = withoutHistoryLinks(task.stopped);
+      if (task.stopped) {
+        task.fields.delete('tid.rows');
+        task.stopped = withoutHistoryLinks(task.stopped);
+      }
     }
     publish(event);
   }

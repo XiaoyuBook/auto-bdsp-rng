@@ -1,7 +1,7 @@
 import { scoreView } from './MatchScore';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Commands, ControllerStick, LinkStatus, LogEntry, LogSource, VideoState } from '../contract/types';
-import { api, etaNow, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, useStore, getState, setState, type AppState, type Page } from '../store';
+import { api, closeVirtualPad, controllerOccupied, etaNow, handleVirtualPadShortcut, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, toggleVirtualPad, useStore, getState, setState, type AppState, type Page } from '../store';
 import { I, Spinner } from './icons';
 import { Popover, Seed, useNow, Modal, Seg } from './common';
 import { QqNotifyPanel } from './QqNotifyPanel';
@@ -253,7 +253,7 @@ function EasyConPanel() {
         {easycon.busyBy && <div className="callout"><I.info s={14} />正在运行{easycon.busyBy === 'editor' ? '脚本页的脚本' : easycon.busyBy === 'hunt' ? '定点任务脚本' : '任务脚本'}</div>}
       </div>
       <div className="menu" style={{ borderTop: '1px solid var(--line)' }}>
-        <button disabled={!connected} onClick={() => setUi({ pad: !pad, popover: null })}><I.pad s={15} />{pad ? '关闭虚拟手柄' : '打开虚拟手柄'}<small>Esc 切换</small></button>
+        <button disabled={!connected} onClick={() => { toggleVirtualPad(); setUi({ popover: null }); }}><I.pad s={15} />{pad ? '关闭虚拟手柄' : '打开虚拟手柄'}<small>Esc 切换</small></button>
         <button onClick={() => setUi({ modal: 'keymap', popover: null })}><I.sliders s={15} />按键映射</button>
         {recording !== 'off' && <button disabled={pending} onClick={() => act(() => api().request('scripts.record', { action: 'stop' }))}><I.rec s={12} className="bad-t" />停止录制</button>}
         <button onClick={() => navigate('script')}><I.code s={15} />打开脚本</button>
@@ -607,12 +607,6 @@ const PAD_KEYS: Record<string, string> = {
   h: 'HOME', enter: 'PLUS', backspace: 'MINUS', c: 'CAPTURE',
 };
 
-function controllerOccupied(s: AppState) {
-  return (s.task !== null && s.task.status !== 'stopped')
-    || ['running', 'paused', 'pausing', 'stopping'].includes(s.script.status)
-    || !!s.devices.easycon.busyBy;
-}
-
 /** 虚拟手柄浮窗（键盘和指针共用同一按键状态）。 */
 export function VirtualPad() {
   const on = useStore((s) => s.ui.pad);
@@ -624,7 +618,7 @@ export function VirtualPad() {
   const keyboard = useStore((s) => s.controllerKeyboard);
   const [changingKeyboard, setChangingKeyboard] = useState(false);
   useEffect(() => {
-    if (!isDesktop || !connected) return;
+    if (!connected) return;
     void syncControllerKeyboard().catch((err: unknown) => toast(errorText(err), 'error'));
   }, [connected]);
   useEffect(() => {
@@ -635,10 +629,9 @@ export function VirtualPad() {
     }).catch((err: unknown) => { if (active) toast(errorText(err), 'error'); });
     return () => { active = false; };
   }, [connected, on, savedKeymap, keyboard?.enabled]);
-  const [sampleActive, setSampleActive] = useState(true);
   const [demoPressed, setDemoPressed] = useState<string[]>([]);
   const [demoSticks, setDemoSticks] = useState<Record<'LS' | 'RS', ControllerStick>>({ LS: { x: 128, y: 128 }, RS: { x: 128, y: 128 } });
-  const active = isDesktop ? keyboard?.enabled === true : sampleActive;
+  const active = keyboard?.enabled === true;
   const display = isDesktop ? output?.buttons ?? [] : demoPressed;
   const sticks = isDesktop ? output?.sticks : demoSticks;
   const [pos, setPos] = useState({ x: Math.max(0, window.innerWidth - 220), y: Math.max(0, window.innerHeight - 320) });
@@ -657,13 +650,14 @@ export function VirtualPad() {
   const press = (input: string, key: string) => {
     const state = getState();
     const keyboardInput = input.startsWith('key-');
-    if (pressed.current.has(input) || !canSend(state) || (isDesktop && keyboardInput && !state.controllerKeyboard?.enabled)) return;
+    if (!state.ui.pad || pressed.current.has(input) || !canSend(state) || (keyboardInput && !state.controllerKeyboard?.enabled)) return;
     const held = [...pressed.current.values()].includes(key);
     pressed.current.set(input, key);
     setDemoPressed([...pressed.current.values()]);
     if (!held) request(async () => {
       const current = getState();
-      if (canSend(current) && (!keyboardInput || (current.controllerKeyboard === state.controllerKeyboard && document.hasFocus()))) {
+      if (current.ui.pad && canSend(current) && pressed.current.get(input) === key
+        && (!keyboardInput || (current.controllerKeyboard === state.controllerKeyboard && document.hasFocus()))) {
         await api().request('controller.key', { key, pressed: true });
       }
     });
@@ -675,7 +669,7 @@ export function VirtualPad() {
     const held = [...pressed.current.values()];
     setDemoPressed(held);
     if (!held.includes(key)) request(async () => {
-      if (canSend(getState())) await api().request('controller.key', { key, pressed: false });
+      if (getState().ui.pad && canSend(getState())) await api().request('controller.key', { key, pressed: false });
     });
   };
   const releaseInputs = (kind?: 'key-' | 'pointer-') => {
@@ -684,43 +678,25 @@ export function VirtualPad() {
     for (const side of draggingSticks.current) moveStick(side, { x: 128, y: 128 });
     draggingSticks.current.clear();
   };
-  const standby = () => {
-    releaseInputs();
-    if (!isDesktop) {
-      setSampleActive(false);
-      void api().request('controller.standby', {});
-    } else {
-      request(() => api().request('controller.standby', {}));
-    }
-  };
-  const close = () => setUi({ pad: false });
   useEffect(() => {
-    if (!on) {
-      releaseInputs(isDesktop ? 'pointer-' : undefined);
-    } else if (!isDesktop) {
-      setSampleActive(deviceConnected && !occupied);
-    }
+    if (on) return;
+    // Closing the pad already neutralizes hardware input in one backend operation.
+    pressed.current.clear();
+    draggingSticks.current.clear();
+    drag.current = null;
+    setDemoPressed([]);
+    setDemoSticks({ LS: { x: 128, y: 128 }, RS: { x: 128, y: 128 } });
   }, [on]);
   useEffect(() => {
     if (occupied || !deviceConnected) releaseInputs();
-    if (isDesktop && !active) releaseInputs('key-');
-    if (!isDesktop && (occupied || !deviceConnected)) setSampleActive(false);
+    if (!active) releaseInputs('key-');
   }, [active, occupied, deviceConnected]);
   useEffect(() => {
-    if (!isDesktop && !on) return;
     const down = (event: KeyboardEvent) => {
       const state = getState();
       const { ui, framing } = state;
-      if (event.key === 'Escape' && event.ctrlKey && ui.pad) { event.preventDefault(); close(); return; }
-      if (event.key === 'Escape' && ui.pad && !ui.modal && !ui.popover && !framing) {
-        if (!event.repeat && canSend(state)) {
-          if (isDesktop || sampleActive) standby();
-          else setSampleActive(true);
-        }
-        event.preventDefault();
-        return;
-      }
-      if (!(isDesktop ? state.controllerKeyboard?.enabled && state.keymap : sampleActive) || !canSend(state) || ui.modal || ui.popover || framing
+      if (handleVirtualPadShortcut(event)) return;
+      if (!ui.pad || !state.controllerKeyboard?.enabled || !canSend(state) || ui.modal || ui.popover || framing
         || event.defaultPrevented || event.isComposing || event.repeat || event.altKey || event.ctrlKey || event.metaKey) return;
       const target = event.target instanceof Element ? event.target : null;
       if (target?.closest('input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable]:not([contenteditable=false])')) return;
@@ -744,7 +720,7 @@ export function VirtualPad() {
       document.removeEventListener('visibilitychange', visibility);
       window.removeEventListener('blur', release);
     };
-  }, [isDesktop ? true : on, sampleActive]);
+  }, []);
   if (!on) return null;
   const button = (key: string, label = key) => key ? <button type="button" disabled={occupied || !deviceConnected} className={display.includes(key) ? 'on' : ''} aria-label={key}
     onPointerDown={(event) => {
@@ -764,7 +740,7 @@ export function VirtualPad() {
   const moveStick = (side: 'LS' | 'RS', position: ControllerStick) => {
     if (!isDesktop) setDemoSticks((previous) => ({ ...previous, [side]: position }));
     request(async () => {
-      if (canSend(getState())) await api().request('controller.stick', { side, ...position });
+      if (getState().ui.pad && canSend(getState())) await api().request('controller.stick', { side, ...position });
     });
   };
   const stick = (side: 'LS' | 'RS') => {
@@ -794,7 +770,7 @@ export function VirtualPad() {
       onContextMenu={(event) => event.preventDefault()}>
       <div className="row" style={{ marginBottom: 8, fontSize: 12 }}>
         <span className={'dot ' + (active ? 'sig' : '')} />{occupied ? '任务正在控制' : active ? '键盘控制中' : '键盘待机'}<span className="sp" />
-        <button className="btn ghost xs" style={{ height: 20 }} onClick={close} aria-label="关闭虚拟手柄"><I.x s={12} /></button>
+        <button className="btn ghost xs" style={{ height: 20 }} onClick={closeVirtualPad} aria-label="关闭虚拟手柄"><I.x s={12} /></button>
       </div>
       <div className="vpad-g">{button('ZL')}{button('HOME')}{button('ZR')}{button('L')}{button('CAPTURE', '截图')}{button('R')}{button('MINUS', '−')}{button('')}{button('PLUS', '+')}</div>
       <div className="vpad-g" style={{ marginTop: 6 }}>{button('UP', '↑')}{button('X')}{button('')}{button('LEFT', '←')}{button('Y')}{button('A')}{button('DOWN', '↓')}{button('B')}{button('RIGHT', '→')}</div>
@@ -805,7 +781,7 @@ export function VirtualPad() {
         setChangingKeyboard(true);
         void syncControllerKeyboard(enabled).catch((err: unknown) => toast(errorText(err), 'error')).finally(() => setChangingKeyboard(false));
       }} />后台键盘控制</label>}
-      <div className="dim" style={{ fontSize: 10.5, marginTop: 6 }}>{isDesktop ? 'Esc 停用后台键盘' : 'Esc 启用/待机'} · 右键拖动 · Ctrl+Esc 关闭</div>
+      <div className="dim" style={{ fontSize: 10.5, marginTop: 6 }}>Esc 启用/待机 · 右键拖动 · Ctrl+Esc 关闭</div>
     </div>
   );
 }
@@ -831,7 +807,7 @@ export function CommandPalette() {
     ...NAV.flatMap((g) => g.items.map((it) => ({ l: it.l, k: g.g, go: () => navigate(it.p) }))),
     { l: '连接视频源', k: '设备', go: () => setUi({ popover: 'video' }) },
     { l: '连接伊机控', k: '设备', go: () => setUi({ popover: 'easycon' }) },
-    { l: '虚拟手柄', k: '设备', go: () => setUi({ pad: !getState().ui.pad }) },
+    { l: '虚拟手柄', k: '设备', go: toggleVirtualPad },
       { l: '完整日志', k: '帮助', go: () => openLog() },
       { l: '检查更新', k: '帮助', go: () => setUi({ modal: 'update' }) },
     { l: '通知设置', k: '帮助', go: () => setUi({ popover: 'notify' }) },

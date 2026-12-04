@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { BackendEvent, Commands, ControllerKeyboard, RoundSummary } from '../contract/types';
 import { SampleBackend } from '../sample/backend';
-import { connectBackend, getState, setState, syncControllerKeyboard } from '../store';
+import { closeVirtualPad, connectBackend, getState, handleVirtualPadShortcut, setState, setUi, syncControllerKeyboard, toggleVirtualPad } from '../store';
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -34,6 +34,68 @@ it('预览两个开关可独立保存，并在新窗口恢复', async () => {
   await expect(request(preview, 'preview.prefs.set', { alwaysOnTop: true })).resolves.toEqual({ alwaysOnTop: true, showOverlay: false });
   await expect(request(preview, 'preview.prefs.set', { zoomFactor: 0.8 } as never)).rejects.toThrow('预览展示偏好无效');
   await expect(request(new SampleBackend(), 'preview.prefs.get', {})).resolves.toEqual({ alwaysOnTop: true, showOverlay: false });
+});
+
+const escapeKey = (patch: Partial<KeyboardEvent> = {}) => ({
+  key: 'Escape', preventDefault: vi.fn(), ...patch,
+}) as unknown as KeyboardEvent;
+
+it.each([
+  ['浮窗关闭按钮', closeVirtualPad],
+  ['伊机控菜单和命令面板', toggleVirtualPad],
+  ['Ctrl+Esc', () => handleVirtualPadShortcut(escapeKey({ ctrlKey: true }))],
+] as const)('%s 关闭手柄并发送一次关闭命令', async (_entry, close) => {
+  const backend = new SampleBackend();
+  const off = connectBackend(backend);
+  const commands = vi.spyOn(backend, 'request');
+  try {
+    await request(backend, 'controller.setKeyboard', { enabled: true });
+    await request(backend, 'scripts.record', { action: 'start' });
+    setUi({ pad: true });
+    close();
+    closeVirtualPad(); // A second close while the first request is pending must be a no-op.
+    expect(getState().ui.pad).toBe(false);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(getState().controllerKeyboard?.enabled).toBe(false);
+    expect(getState().script.recording).toBe('off');
+    expect(commands.mock.calls.filter(([cmd]) => cmd === 'controller.closeGamepad')).toEqual([['controller.closeGamepad', {}]]);
+    expect(commands.mock.calls.filter(([cmd]) => cmd === 'controller.toggleKeyboard')).toHaveLength(0);
+    const lines = getState().recordedSeq;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(getState().recordedSeq - lines).toBe(0);
+  } finally {
+    off();
+  }
+});
+
+it('Esc 切换启用与待机，按住时不重复切换，收到后台关闭事件时隐藏浮窗', async () => {
+  let push: (event: BackendEvent) => void = () => {};
+  const backend = new SampleBackend();
+  const off = connectBackend({ request: backend.request.bind(backend), subscribe(listener) { push = listener; return backend.subscribe(listener); } });
+  const devices = await request(backend, 'devices.list', {});
+  try {
+    setState(() => ({ devices, controllerKeyboard: { enabled: false, available: true } }));
+    setUi({ pad: true, popover: null, modal: null });
+    expect(handleVirtualPadShortcut(escapeKey())).toBe(true);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(getState().controllerKeyboard?.enabled).toBe(true);
+    expect(handleVirtualPadShortcut(escapeKey({ repeat: true }))).toBe(true);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(getState().controllerKeyboard?.enabled).toBe(true);
+    setUi({ popover: 'easycon' });
+    expect(handleVirtualPadShortcut(escapeKey())).toBe(false);
+    setUi({ popover: null });
+    expect(handleVirtualPadShortcut(escapeKey())).toBe(true);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(getState().controllerKeyboard?.enabled).toBe(false);
+    expect(getState().ui.pad).toBe(true);
+    push({ type: 'controller.gamepadClosed' });
+    expect(getState().ui.pad).toBe(false);
+    expect(handleVirtualPadShortcut(escapeKey())).toBe(false);
+  } finally {
+    off();
+    setUi({ pad: false });
+  }
 });
 
 it('任务接管广播优先于迟到的启用响应，任务结束与重连不会覆盖停用状态', async () => {
@@ -86,6 +148,35 @@ it('脚本接管停用键盘，暂停等待冻结，无效草稿可修正后继�
   await expect(request(backend, 'controller.getKeyboard', {})).resolves.toMatchObject({ enabled: false });
 });
 
+it.each(['hunt', 'tid'] as const)('%s 接管和结束不会自动恢复键盘，Esc 可主动重新启用', async (kind) => {
+  const backend = new SampleBackend();
+  const off = connectBackend(backend);
+  try {
+    setState(() => ({ devices: backend.devices, task: null }));
+    setUi({ pad: true, popover: null, modal: null });
+    await request(backend, 'controller.setKeyboard', { enabled: true });
+    const { runId } = kind === 'hunt'
+      ? await request(backend, 'hunt.start', { config: { ...backend.hunt, scripts: { ...backend.hunt.scripts, shiny: '触发.txt' } } })
+      : await request(backend, 'tid.start', { config: backend.tid });
+    expect(getState().task?.status).toBe('preparing');
+    expect(getState().controllerKeyboard?.enabled).toBe(false);
+    handleVirtualPadShortcut(escapeKey());
+    await vi.advanceTimersByTimeAsync(500);
+    expect(getState().task?.status).toBe('running');
+    expect(getState().controllerKeyboard?.enabled).toBe(false);
+    await request(backend, 'task.stop', { runId });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(getState().task?.status).toBe('stopped');
+    expect(getState().controllerKeyboard?.enabled).toBe(false);
+    handleVirtualPadShortcut(escapeKey());
+    await vi.advanceTimersByTimeAsync(150);
+    expect(getState().controllerKeyboard?.enabled).toBe(true);
+  } finally {
+    off();
+    setState((s) => ({ ui: { ...s.ui, pad: false }, task: null }));
+  }
+});
+
 it('清空后活跃轮次继续接收更新，但此后不会进入已展示历史', () => {
   const push = (event: BackendEvent) => emit(event);
   let emit: (event: BackendEvent) => void = () => {};
@@ -107,6 +198,43 @@ it('清空后活跃轮次继续接收更新，但此后不会进入已展示历�
     expect(getState().task?.history).toEqual([]);
     push({ type: 'round.started', summary: round(4) });
     expect(getState().task?.history.map((item) => item.round)).toEqual([3]);
+  } finally {
+    off();
+    setState(() => ({ task: null }));
+  }
+});
+
+it('清空只卸载已停止且轮次匹配的自动 TID 行表，保留活跃和手动生成的表', async () => {
+  const backend = new SampleBackend();
+  const off = connectBackend(backend);
+  try {
+    backend.applyScene('tid');
+    const { runId, round } = getState().task!;
+    const active = { runId, round, offset: 0, limit: 1 };
+    const { tableId } = await request(backend, 'tid.table.generate', { seed0: '1', seed1: '2', range: 4 });
+    const manual = { tableId, offset: 0, limit: 5 };
+    const rows = await request(backend, 'tid.rows', active);
+    const matches = getState().task?.tidMatches;
+    expect(rows.rows).toHaveLength(1);
+    expect(matches?.length).toBeGreaterThan(0);
+    const revision = getState().recordsRevision;
+    await request(backend, 'records.clear', { runId });
+    expect(getState().recordsRevision).toBe(revision + 1);
+    expect(getState().task?.tidMatches).toBe(matches);
+    await expect(request(backend, 'tid.rows', active)).resolves.toEqual(rows);
+    await expect(request(backend, 'tid.rows', { ...active, round: round - 1 })).resolves.toEqual({ total: 0, rows: [] });
+    await request(backend, 'task.stop', { runId });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(getState().task?.status).toBe('stopped');
+    await request(backend, 'records.clear', { runId: 'another-run' });
+    expect(getState().task?.tidMatches).toBe(matches);
+    await expect(request(backend, 'records.clear', { runId })).resolves.toEqual({ cleared: 0 });
+    expect(getState().task?.tidMatches).toBeUndefined();
+    await expect(request(backend, 'tid.rows', active)).resolves.toEqual({ total: 0, rows: [] });
+    for (const name of ['tid.table.copy', 'tid.table.export'] as const) {
+      await expect(request(backend, name, { runId, round })).resolves.toEqual({ rows: 0 });
+    }
+    await expect(request(backend, 'tid.rows', manual)).resolves.toMatchObject({ total: 5 });
   } finally {
     off();
     setState(() => ({ task: null }));

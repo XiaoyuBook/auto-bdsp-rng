@@ -1,4 +1,5 @@
 import { useSyncExternalStore, useRef, useCallback } from 'react';
+import { errorText } from './lib/frames';
 import type {
   ActivitySnapshot, LogSettings, SearchSnapshot, PreflightResult, AcceptedCapture, CaptureLive, CaptureMode, CaptureResult, ControllerKeyboard, ControllerOutput, Preferences, UpdateStatus, Backend, BackendEvent, Candidate, Devices, FixAction, LogEntry, LoopMode, NamingResult, Phase, PreflightItem,
   PreviewFrame, Progress, Rect, RoundSummary, ScriptRunState, SeedConfig, StartPoint, VideoState, StopReport, TaskKind, TemplateDraft, TimelineItem, VideoOverlay,
@@ -230,12 +231,14 @@ export async function refreshDevices(captureApi?: VideoState['api']) {
   if (deviceRevision === revision) setState((s) => updateDevices(s, devices));
 }
 
-export async function syncControllerKeyboard(enabled?: boolean) {
+export async function syncControllerKeyboard(enabled?: boolean | 'toggle') {
   const source = api();
   const previous = state.controllerKeyboard;
   const keyboard = enabled === undefined
     ? await source.request('controller.getKeyboard', {})
-    : await source.request('controller.setKeyboard', { enabled });
+    : enabled === 'toggle'
+      ? await source.request('controller.toggleKeyboard', {})
+      : await source.request('controller.setKeyboard', { enabled });
   // A takeover broadcast can arrive before an earlier IPC reply.
   if (backend === source && state.controllerKeyboard === previous) {
     setState(() => ({ controllerKeyboard: keyboard }));
@@ -266,6 +269,39 @@ export function navigate(page: Page, params?: Record<string, any>) {
 
 export function setUi(patch: Partial<AppState['ui']>) {
   setState((s) => ({ ui: { ...s.ui, ...patch } }));
+}
+
+export function controllerOccupied(s: AppState) {
+  return (s.task !== null && s.task.status !== 'stopped')
+    || ['running', 'paused', 'pausing', 'stopping'].includes(s.script.status)
+    || !!s.devices.easycon.busyBy;
+}
+
+export function closeVirtualPad() {
+  if (!state.ui.pad) return;
+  setUi({ pad: false });
+  void api().request('controller.closeGamepad', {}).catch((err: unknown) => toast(errorText(err), 'error'));
+}
+
+export function toggleVirtualPad() {
+  if (state.ui.pad) closeVirtualPad();
+  else setUi({ pad: true });
+}
+
+export function handleVirtualPadShortcut(event: KeyboardEvent) {
+  const { ui, framing } = state;
+  if (event.key !== 'Escape' || !ui.pad || event.altKey || event.metaKey || event.shiftKey || event.isComposing) return false;
+  if (event.ctrlKey) {
+    event.preventDefault();
+    if (!event.repeat) closeVirtualPad();
+    return true;
+  }
+  if (ui.modal || ui.popover || framing || event.defaultPrevented) return false;
+  event.preventDefault();
+  if (!event.repeat && state.devices.easycon.status === 'connected' && !controllerOccupied(state) && state.controllerKeyboard?.available) {
+    void syncControllerKeyboard('toggle').catch((err: unknown) => toast(errorText(err), 'error'));
+  }
+  return true;
 }
 
 export async function savePreferences(patch: Partial<Preferences>) {
@@ -455,6 +491,8 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       return { preferences: e.preferences };
     case 'controller.keyboard':
       return { controllerKeyboard: e.state };
+    case 'controller.gamepadClosed':
+      return s.ui.pad ? { ui: { ...s.ui, pad: false } } : {};
     case 'controller.output':
       return { controllerOutput: { buttons: e.buttons, sticks: e.sticks } };
     case 'app.updateStatus':
@@ -507,7 +545,9 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       const task = s.task;
       if (!task || (e.runId && e.runId !== task.runId) || e.throughRound === undefined) return { recordsRevision };
       const through = Math.max(e.throughRound, task.historyClearedThrough ?? 0);
+      const clearTidMatches = task.kind === 'tid' && task.status === 'stopped' && task.round <= e.throughRound;
       return { recordsRevision, task: { ...task, historyClearedThrough: through,
+        ...(clearTidMatches && { tidMatches: undefined }),
         history: task.history.filter((summary) => summary.round > through),
         timeline: task.timeline.filter((entry) => entry.round > through),
       } };

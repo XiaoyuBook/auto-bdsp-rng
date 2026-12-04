@@ -625,8 +625,8 @@ async function routeRequest(event, command, payload) {
       return;
     case 'records.clear': {
       const result = await records.request(command, payload, parent);
-      tid.clearRows(payload.runId);
-      if (result.cleared > 0) session.clearRecords(payload.runId);
+      const clearedTidRows = tid.clearRows(payload.runId);
+      if (result.cleared > 0 || clearedTidRows) session.clearRecords(payload.runId);
       return result;
     }
     case 'scripts.run':

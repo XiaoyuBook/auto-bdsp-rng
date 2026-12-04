@@ -225,6 +225,10 @@ function sortMetadata(viewTotal) {
   return { viewTotal, nonAdvSortLimit: MAX_SORT_ROWS, canSortNonAdv: viewTotal <= MAX_SORT_ROWS };
 }
 
+function emptyRowPage() {
+  return { total: 0, rows: [], ...sortMetadata(0) };
+}
+
 function rowMetadata(rows) {
   const targetAdv = rows.matches[0]?.adv;
   return { total: rows.total, matches: rows.matches.map(match => match.adv), matchCount: rowMatchCount(rows), ...sortMetadata(rows.total),
@@ -279,6 +283,24 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
   function lookupRows({ tableId, runId, round }) {
     if (tableId !== undefined) return manualTable?.id === tableId ? manualTable.rows : undefined;
     return rowCaches.get(runId)?.get(round);
+  }
+
+  function clearRows(runId) {
+    let removed = false;
+    for (const [id, rounds] of rowCaches) {
+      if (runId !== undefined && runId !== id) continue;
+      for (const [round, rows] of rounds) {
+        // Retain the current round while the run owns it; prior rounds are history.
+        if (active?.id === id && active.round === round) continue;
+        rounds.delete(round);
+        removed = true;
+        sortCaches.delete(rows);
+        // A saving export owns its rows until the atomic write finishes.
+        if (transfer?.rows === rows) transfer.cancel();
+      }
+      if (!rounds.size) rowCaches.delete(id);
+    }
+    return removed;
   }
 
   async function generateTable(payload) {
@@ -349,9 +371,10 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
     if (findPrefix !== undefined && (typeof findPrefix !== 'string' || findPrefix.length > 32)) throw new Error('ID 表查找前缀无效。');
     if (targetAdv !== undefined && !inRange(targetAdv, 0, MAX_RANGE)) throw new Error('ID 表目标 Adv 无效。');
     const rows = lookupRows(payload);
-    if (!rows) return { total: 0, rows: [], ...sortMetadata(0) };
+    if (!rows) return emptyRowPage();
     const total = onlyTargets ? rowMatchCount(rows) : rows.total;
     const order = sort && sort.key !== 'adv' ? await sortRows(rows, total, sort, onlyTargets) : undefined;
+    if (lookupRows(payload) !== rows) return emptyRowPage();
     const read = (start, count) => {
       count = Math.min(count, total - start);
       if (count <= 0) return [];
@@ -373,12 +396,18 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
         if (start + TABLE_CHUNK < total) await yieldTurn();
       }
     }
-    return result;
+    return lookupRows(payload) === rows ? result : emptyRowPage();
   }
 
   async function transferRows(payload, parent, format) {
     const rows = lookupRows(payload);
-    if (!rows) throw new Error('没有可复制或导出的 ID 表。');
+    if (!rows) {
+      const { tableId, runId, round } = payload;
+      if (tableId === undefined && typeof runId === 'string' && runId && inRange(round, 0, Number.MAX_SAFE_INTEGER)) {
+        return { rows: 0 };
+      }
+      throw new Error('没有可复制或导出的 ID 表。');
+    }
     if (transfer) throw new Error('已有 ID 表正在复制或导出。');
     const { adv } = payload;
     if (adv !== undefined && !inRange(adv, 0, rows.total - 1)) throw new Error('选中的 Adv 不存在。');
@@ -962,15 +991,8 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
   }
 
   return {
-    request, stop, getBusyActivities, shutdown, close: shutdown,
+    request, stop, getBusyActivities, shutdown, close: shutdown, clearRows,
     ownsRun: runId => typeof runId === 'string' && (active?.id === runId || starting?.id === runId),
-    clearRows(runId) {
-      if (runId !== undefined) {
-        if (runId !== active?.id) rowCaches.delete(runId);
-      } else {
-        for (const id of rowCaches.keys()) if (id !== active?.id) rowCaches.delete(id);
-      }
-    },
     onDeviceLost(role, reason) {
       const run = active ?? starting;
       if (!run || !['video', 'controller', 'easycon'].includes(role)) return;

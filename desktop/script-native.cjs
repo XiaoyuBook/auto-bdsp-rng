@@ -84,6 +84,7 @@ function runNative(executable, config, handlers) {
         break;
       }
       case 'script.image-result': if (!stopping) handlers.imageResult?.(message); break;
+      case 'script.diagnostic': if (!stopping) handlers.diagnostic?.(message); break;
       case 'script.done':
         result = message;
         child.stdin.end();
