@@ -11,7 +11,7 @@
 更新 `steps.js` 后，在项目根目录运行下面的命令同步 Markdown 图文版：
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\build_qq_bot_guide.py
+python scripts/build_qq_bot_guide.py
 ```
 
-主程序通过 `ui/qq_guide.py` 读取同一份 `steps.js` 与原图，由软件内的 WebView 展示，无需外部浏览器。第一步可点击进入 QQ 开放平台，第六步可点击打开软件头像图片。教程内的「连接与绑定」与接入设置共用凭据／接收方表单，「图文验证」共用图文测试面板。独立 HTML 版本保留为可选离线阅读入口；图文版入口为 `docs/QQ_BOT_SETUP.md`。
+桌面版通知面板的「注册与绑定教程」打开[图文版](../../QQ_BOT_SETUP.md)。在本地打开 `index.html` 可以逐步放大原图。

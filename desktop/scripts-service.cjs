@@ -1,7 +1,7 @@
 const path = require('node:path');
 const { existsSync } = require('node:fs');
 const { RuntimeClient } = require('./runtime-client.cjs');
-const { createStorage, scriptPath, scriptText } = require('./script-storage.cjs');
+const { createStorage, scriptPath, scriptText, STARTER_ROOT } = require('./script-storage.cjs');
 const { createStepper, supports, KEYS, CANCELLED } = require('./script-stepping.cjs');
 const { runNative } = require('./script-native.cjs');
 const { neutralReceipt, mergeNeutral } = require('./src/automation-controller.cjs');
@@ -10,13 +10,8 @@ const MAX_WAIT = 24 * 60 * 60 * 1000;
 const WAIT_TICK_MS = 100;
 const BUILTIN_TASK = /^__builtin__\/bdsp-starter\/(seed|reverse)\.ecs$/;
 
-function defaultStarterRoot() {
-  const packaged = path.join(__dirname, 'data', 'bdsp-starter');
-  return existsSync(packaged) ? packaged : path.resolve(__dirname, '..', 'src', 'auto_bdsp_rng', 'automation', 'auto_rng', 'starter_assets');
-}
-
 function createScripts({ executable, controller, getVideo = () => null, emit, log = () => {},
-  userData, existingRoot, legacyRoot, starterRoot = defaultStarterRoot(),
+  userData, existingRoot, legacyRoot, starterRoot = STARTER_ROOT,
   createClient = (role, options) => new RuntimeClient({ executable, role, ...options }) }) {
   const storage = createStorage({ userData, existingRoot, legacyRoot });
   const starterStorage = createStorage({ userData, existingRoot: starterRoot, readOnly: true });

@@ -15,5 +15,5 @@
 .gitattributes text eol=lf
 .gitmodules text eol=lf
 
-src/auto_bdsp_rng/automation/auto_rng/starter_assets/*.ecs -text
+desktop/data/bdsp-starter/*.ecs -text
 script/御三家反查.txt -text

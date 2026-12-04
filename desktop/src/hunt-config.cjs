@@ -1,7 +1,7 @@
 const { lstat, readFile } = require('node:fs/promises');
 const path = require('node:path');
 const { targets, natures, characteristics } = require('../static-data/pokefinder-bdsp.json');
-const { scriptPath, scriptText } = require('../script-storage.cjs');
+const { scriptPath, scriptText, STARTER_ROOT } = require('../script-storage.cjs');
 const { delayWindow } = require('./delay-samples.cjs');
 
 const TARGETS = new Map(targets.map(target => [target.speciesId, target]));
@@ -193,19 +193,15 @@ function checkItem(items, { id, group, label, required = true, why, fix }, actio
 }
 
 async function readStarterScript(root, name) {
-  const desired = root ? [root] : [path.join(__dirname, '..', 'data', 'bdsp-starter'),
-    path.join(__dirname, '../../src/auto_bdsp_rng/automation/auto_rng/starter_assets')];
-  for (const directory of desired) {
-    const file = path.join(directory, name);
-    try {
-      const info = await lstat(file);
-      if (!info.isFile() || info.size > 1024 * 1024) throw new Error(`固定脚本 ${name} 无效。`);
-      return await readFile(file, 'utf8');
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
+  const file = path.join(root || STARTER_ROOT, name);
+  try {
+    const info = await lstat(file);
+    if (!info.isFile() || info.size > 1024 * 1024) throw new Error(`固定脚本 ${name} 无效。`);
+    return await readFile(file, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new Error(`找不到御三家内置脚本 ${name}。`);
+    throw error;
   }
-  throw new Error(`找不到御三家内置脚本 ${name}。`);
 }
 
 function shinyThresholds(config) {

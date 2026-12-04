@@ -20,7 +20,6 @@ const scripts = {
   'hit.txt': '_闪帧 = 45 # Example\nWAIT 100\n', 'reverse.txt': 'A 100\n',
   'transition.txt': 'B 100\n', 'escape.txt': 'A 100\n', 'record.txt': 'CAPTURE 2000\n',
 };
-const starterRoot = path.resolve(__dirname, '../../src/auto_bdsp_rng/automation/auto_rng/starter_assets');
 
 function initial(patch = {}) {
   return {
@@ -43,7 +42,6 @@ function fixture(overrides = {}) {
       async validateTaskScript(relative, { text }) { validated.push({ relative, text }); },
     },
     ocr: { async request() { return ocrIds.map(id => ({ id, label: id, rect: { x: 10, y: 20, w: 30, h: 40 } })); } },
-    starterRoot,
     ...overrides,
   });
   return { resolver, read, validated, checkedSeeds };
@@ -221,7 +219,7 @@ test('passes packaged starter scripts and converted seed data to real Windows ru
   const userData = fs.mkdtempSync(path.join(output, 'hunt-config-'));
   const realSeed = createSeedConfig({ userData, existingRoot });
   const realScripts = createScripts({ executable, userData, existingRoot: path.join(existingRoot, 'script'),
-    starterRoot, controller: {}, getVideo: () => video, emit: () => {} });
+    controller: {}, getVideo: () => video, emit: () => {} });
   t.after(async () => {
     await Promise.allSettled([realSeed.close(), realScripts.close()]);
     fs.rmSync(userData, { recursive: true, force: true });

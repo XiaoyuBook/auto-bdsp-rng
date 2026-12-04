@@ -1,5 +1,0 @@
-"""auto_bdsp_rng package."""
-
-__all__ = ["__version__"]
-
-__version__ = "3.4.5"
