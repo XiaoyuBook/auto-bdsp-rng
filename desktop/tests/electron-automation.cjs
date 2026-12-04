@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const { readFile } = require('node:fs/promises');
+const { ordinaryCheckpointScript, editedVisionScript } = require('./script-host-video-cpp.cjs');
 
 async function testAutomation({ main, ready, rpc, js, subscribe, waitFor, BrowserWindow, exportPath }) {
   const call = (command, payload = {}) => rpc(main, command, payload);
@@ -45,6 +46,21 @@ async function testAutomation({ main, ready, rpc, js, subscribe, waitFor, Browse
   const camera = devices.cameras.find(name => name.includes('模拟'));
   assert.ok(camera);
   await call('devices.connectEasyCon', { port: 'mock' });
+  const script = 'electron-ordinary-vision.ecs';
+  const scriptLogs = () => call('logs.query', { sources: ['script'], level: 'info' });
+  const previousLogs = new Set((await scriptLogs()).map(entry => entry.id));
+  const idleBefore = await evaluate(`${events('script.state', "e.state.status === 'idle'")}.length`);
+  await call('scripts.run', { path: script, text: ordinaryCheckpointScript });
+  await event('script.state', `e.state.file === '${script}' && e.state.status === 'running' && e.state.line === 3 && e.state.waitLeftMs > 0`, '普通脚本进入 WAIT');
+  await call('scripts.pause');
+  const { state: paused } = await event('script.state', `e.state.file === '${script}' && e.state.status === 'paused'`, '普通脚本已暂停');
+  assert.equal(paused.line, 3);
+  assert.ok(paused.waitLeftMs > 0 && paused.waitLeftMs <= 1000);
+  assert.deepEqual(await call('scripts.resume', { text: editedVisionScript(false, false, ordinaryCheckpointScript) }), { ok: true });
+  await waitFor(() => evaluate(`${events('script.state', "e.state.status === 'idle'")}.length > ${idleBefore}`), '普通脚本跳过视觉分支后结束');
+  assert.deepEqual((await scriptLogs()).filter(entry => !previousLogs.has(entry.id)).map(entry => entry.text), ['before', 'new']);
+  assert.equal((await call('devices.list', { api: 'mf' })).video.status, 'disconnected');
+  console.log('PASS 普通按键脚本通过 Electron IPC 暂停、追加未执行的视觉分支并正常继续');
   await call('devices.connectVideo', { device: camera, api: 'mf' });
   const { frame } = await event('frame', 'true', '模拟源原始画面');
   const identity = { frameId: frame.frameId, sourceId: frame.sourceId };

@@ -622,13 +622,13 @@ export function VirtualPad() {
     void syncControllerKeyboard().catch((err: unknown) => toast(errorText(err), 'error'));
   }, [connected]);
   useEffect(() => {
-    if (!isDesktop || !connected || savedKeymap || (!on && !keyboard?.enabled)) return;
+    if (!isDesktop || !connected || !deviceConnected || savedKeymap) return;
     let active = true;
     api().request('controller.getKeymap', {}).then(({ mapping }) => {
       if (active) setState((s) => s.keymap ? {} : { keymap: mapping });
     }).catch((err: unknown) => { if (active) toast(errorText(err), 'error'); });
     return () => { active = false; };
-  }, [connected, on, savedKeymap, keyboard?.enabled]);
+  }, [connected, deviceConnected, savedKeymap]);
   const [demoPressed, setDemoPressed] = useState<string[]>([]);
   const [demoSticks, setDemoSticks] = useState<Record<'LS' | 'RS', ControllerStick>>({ LS: { x: 128, y: 128 }, RS: { x: 128, y: 128 } });
   const active = keyboard?.enabled === true;
@@ -637,7 +637,7 @@ export function VirtualPad() {
   const [pos, setPos] = useState({ x: Math.max(0, window.innerWidth - 220), y: Math.max(0, window.innerHeight - 320) });
   const drag = useRef<{ x: number; y: number } | null>(null);
   const pressed = useRef(new Map<string, string>());
-  const draggingSticks = useRef(new Set<'LS' | 'RS'>());
+  const draggingSticks = useRef(new Map<'LS' | 'RS', { pointerId: number }>());
   const queue = useRef(Promise.resolve());
   const request = (action: () => Promise<void>) => {
     if (!isDesktop) return;
@@ -672,11 +672,23 @@ export function VirtualPad() {
       if (getState().ui.pad && canSend(getState())) await api().request('controller.key', { key, pressed: false });
     });
   };
-  const releaseInputs = (kind?: 'key-' | 'pointer-') => {
+  const moveStick = (side: 'LS' | 'RS', position: ControllerStick, pointer?: { pointerId: number }) => {
+    if (!isDesktop) setDemoSticks((previous) => ({ ...previous, [side]: position }));
+    request(async () => {
+      const state = getState();
+      if (state.ui.pad && canSend(state) && (!pointer || draggingSticks.current.get(side) === pointer)) {
+        await api().request('controller.stick', { side, ...position });
+      }
+    });
+  };
+  const stopStick = (side: 'LS' | 'RS') => {
+    if (draggingSticks.current.delete(side)) moveStick(side, { x: 128, y: 128 });
+  };
+  const releaseInputs = (kind?: 'key-') => {
     for (const input of pressed.current.keys()) if (!kind || input.startsWith(kind)) lift(input);
     if (kind === 'key-') return;
-    for (const side of draggingSticks.current) moveStick(side, { x: 128, y: 128 });
-    draggingSticks.current.clear();
+    for (const side of draggingSticks.current.keys()) stopStick(side);
+    drag.current = null;
   };
   useEffect(() => {
     if (on) return;
@@ -737,27 +749,25 @@ export function VirtualPad() {
       event.preventDefault();
       press(`key-${event.code}`, key);
     }}>{label}</button> : <span />;
-  const moveStick = (side: 'LS' | 'RS', position: ControllerStick) => {
-    if (!isDesktop) setDemoSticks((previous) => ({ ...previous, [side]: position }));
-    request(async () => {
-      if (getState().ui.pad && canSend(getState())) await api().request('controller.stick', { side, ...position });
-    });
-  };
   const stick = (side: 'LS' | 'RS') => {
     const { x, y } = sticks?.[side] ?? { x: 128, y: 128 };
     const update = (event: React.PointerEvent<HTMLButtonElement>) => {
+      const pointer = draggingSticks.current.get(side);
+      if (pointer?.pointerId !== event.pointerId) return;
       const bounds = event.currentTarget.getBoundingClientRect();
       const scale = (value: number) => Math.round(Math.max(0, Math.min(1, value)) * 255);
-      moveStick(side, { x: scale((event.clientX - bounds.left) / bounds.width), y: scale((event.clientY - bounds.top) / bounds.height) });
+      moveStick(side, { x: scale((event.clientX - bounds.left) / bounds.width), y: scale((event.clientY - bounds.top) / bounds.height) }, pointer);
+    };
+    const stop = (event: React.PointerEvent<HTMLButtonElement>) => {
+      if (draggingSticks.current.get(side)?.pointerId === event.pointerId) stopStick(side);
     };
     return <button type="button" className="vpad-stick" aria-label={`${side} 摇杆`} title={`${side} ${x},${y}`} disabled={occupied || !deviceConnected}
       onPointerDown={(event) => {
-        if (event.button !== 0) return;
+        if (event.button !== 0 || draggingSticks.current.has(side)) return;
         event.currentTarget.setPointerCapture(event.pointerId);
-        draggingSticks.current.add(side);
+        draggingSticks.current.set(side, { pointerId: event.pointerId });
         update(event);
-      }} onPointerMove={(event) => { if (draggingSticks.current.has(side) && event.currentTarget.hasPointerCapture(event.pointerId)) update(event); }}
-      onLostPointerCapture={() => { if (draggingSticks.current.delete(side)) moveStick(side, { x: 128, y: 128 }); }}>
+      }} onPointerMove={update} onPointerUp={stop} onPointerCancel={stop} onLostPointerCapture={stop}>
       <span>{side}</span><i style={{ left: `${x / 255 * 76 + 12}%`, top: `${y / 255 * 76 + 12}%` }} />
     </button>;
   };

@@ -592,6 +592,8 @@ test('controller leases disable global keyboard until explicitly re-enabled, thr
   gamepad = createGamepadNotify({ devices, userData, isAppFocused: () => focused,
     emit: event => keyboardEvents.push(event), keyboardSource: (_keys, sample) => { samples.push(sample); return () => {}; } });
   t.after(async () => { await gamepad.close(); await devices.close(); });
+  const enableKeyboard = () => gamepad.request('controller.setKeyboard', { enabled: true });
+  await assert.rejects(enableKeyboard(), /无法启用/, 'opening without a connected controller cannot enable');
   await devices.request('devices.connectEasyCon', { port: 'COM4' });
   const settle = () => new Promise(resolve => setImmediate(resolve));
   async function sample(...keys) { samples.at(-1)(new Set(keys)); await settle(); }

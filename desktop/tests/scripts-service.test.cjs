@@ -7,7 +7,7 @@ const { test } = require('node:test');
 const { RuntimeClient } = require('../runtime-client.cjs');
 const { createScripts } = require('../scripts-service.cjs');
 const { createStorage } = require('../script-storage.cjs');
-const { checkpointScript, editedVisionScript, frameFixture, publishFrame } = require('./script-host-video-cpp.cjs');
+const { checkpointScript, ordinaryCheckpointScript, editedVisionScript, frameFixture, publishFrame } = require('./script-host-video-cpp.cjs');
 
 const executable = process.env.AUTO_POKE_RUNTIME || path.join(__dirname, '..', 'runtime', 'poke-runtime.exe');
 const native = { skip: !existsSync(executable) && '请先准备 poke-runtime.exe' };
@@ -82,6 +82,36 @@ test('script storage shadows originals, preserves BOM and newline, and rejects u
   }
   await fs.symlink(root, path.join(existingRoot, 'link'), 'junction');
   await assert.rejects(service.request('scripts.read', { path: 'link/safe.txt' }), /包含链接/);
+});
+
+test('uses the JS checkpoint executor when only a compiler client is available', async t => {
+  await ensureOutput();
+  const controllerCalls = [];
+  const controller = { async call(method) {
+    controllerCalls.push(method);
+    return method === 'controller.acquire' ? { owner: 'fallback-test' } : undefined;
+  } };
+  const source = 'fallback.ecs';
+  const compile = {
+    async call(method, { text }) {
+      assert.equal(method, 'ecs.compile');
+      return { metadata: { requires_video: false }, ast: { libraries: [], main: { source, statements: [
+        { node: 'Wait', location: { source, line: 1 }, duration: { node: 'Literal', value: { integer: '250' } } },
+        { node: 'CallStatement', name: 'PRINT', location: { source, line: 2 },
+          arguments: [{ node: 'Literal', value: text.split('"')[1] }] },
+      ] } } };
+    },
+    async close() {},
+  };
+  const { service, events, logs } = await fixture(t, controller, { executable: undefined, createClient: () => compile });
+  await service.request('scripts.run', { path: source, text: 'WAIT 250\nPRINT "old"' });
+  await until(events, e => e.state?.waitLeftMs > 0);
+  await service.request('scripts.pause');
+  await until(events, e => e.state?.status === 'paused');
+  assert.deepEqual(await service.request('scripts.resume', { text: 'WAIT 250\nPRINT "new"' }), { ok: true });
+  await until(events, e => e.state?.status === 'idle');
+  assert.deepEqual(logs.map(entry => entry.message), ['new']);
+  assert.deepEqual(controllerCalls, ['controller.acquire', 'controller.reset', 'controller.release']);
 });
 
 test('pure keys need no video, pause resets controller, and edited suffix resumes in the same loop', native, async t => {
@@ -255,14 +285,17 @@ test('advanced WAIT freezes, releases and restores held inputs, and runs only th
   assert.equal(events.at(-1).state.status, 'error');
 });
 
-test('advanced paused WAIT accepts a new visual statement and fetches a frame only when reached', native, async t => {
+for (const [mode, text, firstLog, waitLine, waitMs] of [
+  ['ordinary', ordinaryCheckpointScript, 'before', 3, 1000],
+  ['advanced', checkpointScript, 'native', 4, 500],
+]) test(`${mode} paused WAIT accepts a new visual statement and fetches a frame only when reached`, native, async t => {
   await ensureOutput();
   const frame = frameFixture();
   const name = 'vision.ecs';
   for (const scenario of [
-    { name: 'A skips vision without a video source', takeBranch: false, logs: ['native', 'new'], videoRequests: 0 },
-    { name: 'B1 reads the connected video frame', takeBranch: true, logs: ['native', '100', 'new'], videoRequests: 1, publish: true },
-    { name: 'B2 fails at the visual expression and releases A', takeBranch: true, logs: ['native'], videoRequests: 1, error: true },
+    { name: 'A skips vision without a video source', takeBranch: false, logs: [firstLog, 'new'], videoRequests: 0 },
+    { name: 'B1 reads the connected video frame', takeBranch: true, logs: [firstLog, '100', 'new'], videoRequests: 1, publish: true },
+    { name: 'B2 fails at the visual expression and releases A', takeBranch: true, logs: [firstLog], videoRequests: 1, error: true },
   ]) await t.test(scenario.name, {
     skip: scenario.publish && !frame && 'Build the native frame publisher with runtime:prepare --build.',
   }, async child => {
@@ -277,14 +310,14 @@ test('advanced paused WAIT accepts a new visual statement and fetches a frame on
       await fs.writeFile(path.join(existingRoot, 'ImgLabel', '宝可表.IL'), JSON.stringify(frame.label));
     }
     const status = () => controller.call('controller.status');
-    await service.request('scripts.run', { path: name, text: checkpointScript });
-    await until(events, event => event.state?.line === 4 && event.state.action?.startsWith('等待 '));
+    await service.request('scripts.run', { path: name, text });
+    await until(events, event => event.state?.line === waitLine && event.state.action?.startsWith('等待 '));
     const held = (await status()).report.buttons;
     assert.notEqual(held, 0);
     await service.request('scripts.pause');
     const { state: paused } = await until(events, event => event.state?.status === 'paused');
-    assert.equal(paused.line, 4);
-    assert.ok(paused.waitLeftMs > 0 && paused.waitLeftMs <= 500);
+    assert.equal(paused.line, waitLine);
+    assert.ok(paused.waitLeftMs > 0 && paused.waitLeftMs <= waitMs);
     const neutral = await status();
     assert.equal(neutral.report.buttons, 0);
     assert.equal(neutral.owned, true);
@@ -293,7 +326,7 @@ test('advanced paused WAIT accepts a new visual statement and fetches a frame on
 
     const resumedAt = performance.now();
     assert.deepEqual(await service.request('scripts.resume', {
-      text: editedVisionScript(scenario.takeBranch, scenario.publish),
+      text: editedVisionScript(scenario.takeBranch, scenario.publish, text),
     }), { ok: true });
     assert.equal((await status()).report.buttons, held);
     assert.equal(requestedAt.length, 0);
@@ -302,7 +335,7 @@ test('advanced paused WAIT accepts a new visual statement and fetches a frame on
     assert.ok((requestedAt[0] ?? performance.now()) - resumedAt >= paused.waitLeftMs - 40);
     assert.equal(requestedAt.length, scenario.videoRequests);
     if (scenario.error) {
-      assert.equal(final.error.line, 6);
+      assert.equal(final.error.line, waitLine + 2);
       assert.equal(final.error.file, name);
       assert.match(final.error.message, /连接视频源/);
     }
@@ -310,7 +343,7 @@ test('advanced paused WAIT accepts a new visual statement and fetches a frame on
     const released = await status();
     assert.equal(released.report.buttons, 0);
     assert.equal(released.owned, false);
-    child.diagnostic(`waitLeftMs=${paused.waitLeftMs}, videoRequests=${requestedAt.length}, logs=${JSON.stringify(scenario.logs)}, buttons=${released.report.buttons}, owned=${released.owned}${final.error ? `, error=${final.error.message}` : ''}`);
+    child.diagnostic(`waitLeftMs=${paused.waitLeftMs}, heldButtons=${held}, videoRequests=${requestedAt.length}, logs=${JSON.stringify(scenario.logs)}, buttons=${released.report.buttons}, owned=${released.owned}${final.error ? `, error=${final.error.message}` : ''}`);
   });
 });
 
@@ -603,6 +636,7 @@ test('recorded diagonal buttons and stick angles replay in the pauseable interpr
   await service.request('scripts.record', { action: 'stop' });
   const text = events.filter(event => event.type === 'script.recorded').flatMap(event => event.lines).join('\n');
   assert.equal(text, 'UPLEFT DOWN\nWAIT 50\nLS 0\nWAIT 300\nUPLEFT UP\nLS RESET');
+  events.length = 0; // Ignore the idle state from stopping the recorder.
   await service.request('scripts.run', { path: 'recorded.ecs', text });
   await until(events, event => event.state?.canPause && event.state?.line === 4 && event.state?.waitLeftMs > 0);
   assert.equal((await controller.call('controller.status')).report.lx, 255);

@@ -87,10 +87,10 @@ index f8c727c..d43ff8a 100644
      void bind(ecs::RuntimeOptions& options);
  };
 diff --git a/runtime/src/ecs_runtime.cpp b/runtime/src/ecs_runtime.cpp
-index 7be7175..286b68e 100644
+index 7be7175..616b293 100644
 --- a/runtime/src/ecs_runtime.cpp
 +++ b/runtime/src/ecs_runtime.cpp
-@@ -71,7 +71,10 @@ struct Environment {
+@@ -71,13 +71,35 @@
      }
  };
  class Evaluator {
@@ -102,16 +102,48 @@ index 7be7175..286b68e 100644
      const RuntimeOptions& options_;
      Environment main_, library_;
      std::map<std::string, std::pair<Stmt, Environment*>> functions_;
-@@ -85,16 +88,116 @@ class Evaluator {
+     std::map<std::string, Stmt> externs_;
+-    std::vector<Location> callers_;
+-    std::vector<LoopProgress> loops_;
++    struct ActiveCaller {
++        const Statement* statement;
++        Location location;
++        Location original_statement;
++        Location current_location() const {
++            if (!statement) return location;
++            auto current = location;
++            current.line += statement->location.line - original_statement.line;
++            if (location.line == original_statement.line)
++                current.column += statement->location.column - original_statement.column;
++            return current;
++        }
++    };
++    struct ActiveLoop {
++        const Statement* statement;
++        int64_t iteration;
++        Json total;
++    };
++    const Statement* current_statement_ = nullptr;
++    std::vector<ActiveCaller> callers_;
++    std::vector<ActiveLoop> loops_;
+     Json last_;
+     std::optional<Json> returned_;
+     int64_t started_;
+@@ -85,16 +107,119 @@
      int64_t now() const { return options_.monotonic_ns ? options_.monotonic_ns() : int64_t(now_ns()); }
      bool cancelled() const { return options_.cancelled && options_.cancelled(); }
      void check(const std::optional<Location>& location = {}) const { if (cancelled()) throw ScriptError("ScriptCancelled", "脚本已取消", location); }
 +    ExecutionPoint point(const Location& location, const std::string& action, std::optional<int64_t> duration = {}) const {
++        auto loops = std::vector<LoopProgress>{};
++        loops.reserve(loops_.size());
++        for (const auto& loop : loops_) loops.push_back({loop.statement->location, loop.iteration, loop.total});
 +        return {location, action, double(now_ns()) / 1e9, duration,
-+            callers_.empty() ? std::optional<Location>{} : callers_.back(), loops_};
++            callers_.empty() ? std::optional<Location>{} : callers_.back().current_location(), std::move(loops)};
 +    }
      void observe(const Location& location, const std::string& action, std::optional<int64_t> duration = {}) {
 -        if (options_.trace) options_.trace({location, action, double(now_ns()) / 1e9, duration, callers_.empty() ? std::optional<Location>{} : callers_.back(), loops_});
+-    }
+-    void sequence(const Sequence& body, Environment& environment, bool skip = false) {
 +        if (options_.trace) options_.trace(point(location, action, duration));
 +    }
 +    void checkpoint(const ExecutionPoint& current, int64_t remaining = 0) {
@@ -191,8 +223,7 @@ index 7be7175..286b68e 100644
 +        for (auto& [node, location] : locations) node->location = std::move(location);
 +        record_symbols();
 +        ++revision_;
-     }
--    void sequence(const Sequence& body, Environment& environment, bool skip = false) {
++    }
 +    void sequence(Sequence& body, Environment& environment, bool skip = false) {
          environment.declare(declarations(body));
 -        for (const auto& s : body) {
@@ -204,7 +235,7 @@ index 7be7175..286b68e 100644
 +                // There is no borrowed element/iterator across a checkpoint.
 +                const auto& next = body[i];
 +                if (!skip || (next->kind != Statement::Function && next->kind != Statement::Extern && next->kind != Statement::Import))
-+                    checkpoint(point(next->location, "准备执行"));
++                    checkpoint(point(next->location, "即将执行"));
 +                if (revision != revision_) {
 +                    environment.declare(declarations(body));
 +                    revision = revision_;
@@ -223,7 +254,7 @@ index 7be7175..286b68e 100644
          }
      }
      Json expression(const Expr& e, Environment& env) {
-@@ -106,8 +209,11 @@ class Evaluator {
+@@ -106,8 +231,11 @@
                  if (e->name_kind != "external") return env.get(e->name, e->location);
                  auto found = options_.external_getters.find(e->name);
                  if (found == options_.external_getters.end() || !found->second) found = options_.external_getters.find("@" + e->name);
@@ -237,7 +268,7 @@ index 7be7175..286b68e 100644
              }
              case Expression::Unary: {
                  const auto operand = expression(e->right, env);
-@@ -165,7 +271,8 @@ class Evaluator {
+@@ -165,12 +293,13 @@
      Json call(const std::string& name, const Json& args, const Location& location) {
          check(location);
          if (const auto found = functions_.find(name); found != functions_.end()) {
@@ -247,7 +278,13 @@ index 7be7175..286b68e 100644
              if (args.size() != declaration->parameters.size()) runtime_error("函数 " + name + " 需要 " + std::to_string(declaration->parameters.size()) + " 个参数，实际为 " + std::to_string(args.size()), location);
              Environment locals; locals.parent = globals;
              for (size_t i = 0; i < args.size(); ++i) locals.values[declaration->parameters[i].name] = coerce(args[i], declaration->parameters[i].type_name);
-@@ -187,6 +294,7 @@ class Evaluator {
+             auto previous_return = std::move(returned_); returned_.reset();
+-            callers_.push_back(location);
++            callers_.push_back({current_statement_, location, current_statement_ ? current_statement_->location : location});
+             Finally pop{[&] {callers_.pop_back(); returned_ = std::move(previous_return);}};
+             sequence(declaration->body, locals);
+             if (returned_) return coerce(*returned_, declaration->return_type);
+@@ -187,6 +316,7 @@
          static const std::set<std::string> builtins = {"WAIT","PRINT","ALERT","RAND","TIME","AMIIBO","BEEP","APPEND","LEN"};
          if (builtins.contains(builtin)) return call_builtin(builtin, args, location);
          if (const auto found = externs_.find(name); found != externs_.end()) {
@@ -255,7 +292,7 @@ index 7be7175..286b68e 100644
              const auto callback = options_.extern_functions.find(name);
              if (callback == options_.extern_functions.end()) runtime_error("EXTERN 函数 " + name + " 没有运行时实现", location);
              try {
-@@ -257,7 +365,13 @@ class Evaluator {
+@@ -257,7 +387,13 @@
      void wait(int64_t duration, const Location& location) {
          if (duration < 0) runtime_error("等待时间不能小于 0", location);
          check(location); observe(location, "等待 " + std::format("{:.6g}", duration / 1000.0) + " 秒", duration);
@@ -270,13 +307,15 @@ index 7be7175..286b68e 100644
          catch (const ScriptError& error) { if (error.type == "ScriptCancelled" && !error.location) throw ScriptError(error.type, error.message, location); throw; }
          check(location);
      }
-@@ -289,14 +403,14 @@ class Evaluator {
+@@ -289,14 +425,15 @@
          }
          check(s.location);
      }
 -    bool loop_body(const Statement& s, Environment& env, const LoopProgress& progress, const std::string& action) {
-+    bool loop_body(Statement& s, Environment& env, const LoopProgress& progress, const std::string& action) {
-         loops_.push_back(progress); Finally pop{[&] {loops_.pop_back();}};
+-        loops_.push_back(progress); Finally pop{[&] {loops_.pop_back();}};
++    bool loop_body(Statement& s, Environment& env, int64_t iteration, Json total, const std::string& action) {
++        loops_.push_back({&s, iteration, std::move(total)});
++        Finally pop{[&] {loops_.pop_back();}};
          try { observe(s.location, action); sequence(s.body, env); }
          catch (const ContinueSignal&) { return false; }
          catch (const BreakSignal& signal) { if (signal.level == 1) return true; throw BreakSignal{signal.level - 1}; }
@@ -287,16 +326,40 @@ index 7be7175..286b68e 100644
          Environment local; local.parent = &env; local.default_unassigned = env.default_unassigned;
          if (!s.name.empty()) {
              auto current = require_integer(expression(s.lower, env), s.location, "FOR 下界");
-@@ -325,7 +439,7 @@ class Evaluator {
-             while (true) { check(s.location); if (loop_body(s, local, {s.location,++iteration,{}}, "继续循环")) return; }
-         }
-     }
+@@ -311,21 +448,26 @@
+             int64_t iteration = 0;
+             while (step > 0 ? current <= upper : current >= upper) {
+                 check(s.location); owner->values[s.name] = integer_value(current);
+-                if (loop_body(s, local, {s.location, ++iteration, integer_value(total)}, "循环 · $" + s.name + " = " + current.str())) return;
++                if (loop_body(s, local, ++iteration, integer_value(total), "循环 · $" + s.name + " = " + current.str())) return;
+                 current = int32(current + step);
+             }
+         } else if (s.count) {
+             const auto count = require_integer(expression(s.count, env), s.location, "FOR 次数");
+             for (int64_t i = 0; i < count; ++i) {
+                 check(s.location);
+-                if (loop_body(s, local, {s.location,i + 1,integer_value(count)}, "循环 " + std::to_string(i + 1) + " / " + count.str())) return;
++                if (loop_body(s, local, i + 1, integer_value(count), "循环 " + std::to_string(i + 1) + " / " + count.str())) return;
+             }
+         } else {
+             int64_t iteration = 0;
+-            while (true) { check(s.location); if (loop_body(s, local, {s.location,++iteration,{}}, "继续循环")) return; }
+-        }
+-    }
 -    void statement(const Statement& s, Environment& env) {
++            while (true) { check(s.location); if (loop_body(s, local, ++iteration, {}, "继续循环")) return; }
++        }
++    }
 +    void statement(Statement& s, Environment& env) {
++        // A consumed statement survives draft application. Follow its updated
++        // location for active loops and relative call-expression positions.
++        const auto previous = current_statement_;
++        current_statement_ = &s;
++        Finally restore{[&] { current_statement_ = previous; }};
          try {
              static const std::map<Statement::Kind,std::string> actions = {{Statement::Assignment,"设置变量"},{Statement::Wait,"计算等待时间"},{Statement::Button,"执行按键"},{Statement::Stick,"操作摇杆"},{Statement::Call,"调用函数"},{Statement::If,"判断条件"},{Statement::For,"进入循环"},{Statement::While,"判断循环条件"},{Statement::Break,"退出循环"},{Statement::Continue,"继续下一轮"},{Statement::Return,"函数返回"}};
              auto action = actions.contains(s.kind) ? actions.at(s.kind) : "执行语句";
-@@ -364,8 +478,8 @@ class Evaluator {
+@@ -364,8 +506,8 @@
              case Statement::Stick: stick(s,env); return;
              case Statement::Call: last_ = call(s.name,arguments(s.arguments,env),s.location); return;
              case Statement::If: {
@@ -307,7 +370,16 @@ index 7be7175..286b68e 100644
                  Environment local; local.parent = &env; local.default_unassigned = env.default_unassigned; sequence(*body,local); return;
              }
              case Statement::For: for_loop(s,env); return;
-@@ -391,22 +505,13 @@ class Evaluator {
+@@ -373,7 +515,7 @@
+                 int64_t iteration = 0;
+                 while (true) {
+                     observe(s.location,"判断循环条件"); if (!truth(expression(s.expression,env))) return;
+-                    check(s.location); if (loop_body(s,env,{s.location,++iteration,{}},"进入本次循环")) return;
++                    check(s.location); if (loop_body(s, env, ++iteration, {}, "进入本次循环")) return;
+                 }
+             }
+             case Statement::Break: throw BreakSignal{s.level};
+@@ -391,22 +533,13 @@
          }
      }
  public:
@@ -333,14 +405,14 @@ index 7be7175..286b68e 100644
              sequence(unit.statements,library_,true);
              if (returned_) return *returned_;
          }
-@@ -416,4 +521,5 @@ public:
+@@ -416,4 +549,5 @@
  };
  }
  Json evaluate(const Program& program, const RuntimeOptions& options) { return Evaluator(program,options).run(); }
 +Json evaluate_editable(Program program, const RuntimeOptions& options) { return Evaluator(std::move(program), options).run(); }
  }
 diff --git a/runtime/src/script_host.cpp b/runtime/src/script_host.cpp
-index b6637c0..e1a9de5 100644
+index b6637c0..866b650 100644
 --- a/runtime/src/script_host.cpp
 +++ b/runtime/src/script_host.cpp
 @@ -14,6 +14,7 @@
@@ -351,7 +423,7 @@ index b6637c0..e1a9de5 100644
  
  namespace poke {
  namespace {
-@@ -29,6 +30,39 @@ struct Channel {
+@@ -29,6 +30,39 @@
      Emit emit;
      Emit diagnostic;
      std::atomic<bool> cancelled=false;
@@ -391,7 +463,7 @@ index b6637c0..e1a9de5 100644
      std::atomic<uint64_t> next_id=1;
      std::mutex mutex;
      std::map<uint64_t,std::shared_ptr<Reply>> pending;
-@@ -41,16 +75,27 @@ struct Channel {
+@@ -41,16 +75,27 @@
          while (std::getline(*input,line)) {
              try {
                  const auto message=Json::parse(line);
@@ -415,14 +487,23 @@ index b6637c0..e1a9de5 100644
                  { std::lock_guard lock(reply->mutex); reply->ready=true; if(message.contains("error")) reply->error=message["error"].is_string()?message["error"].get<std::string>():message["error"].dump(); else reply->value=message.value("result",Json(nullptr)); }
                  reply->changed.notify_all();
 -            } catch (...) { cancelled=true; wake_cancelled(); }
-+            } catch (...) { cancel(); }
-         }
+-        }
 -        cancelled=true; wake_cancelled();
++            } catch (...) { cancel(); }
++        }
 +        cancel();
      }
      Json call(const std::string& method,const Json& params) {
          if (cancelled) throw ecs::ScriptError("ScriptCancelled","脚本已取消");
-@@ -129,7 +174,7 @@ void ScriptHost::run(const Json& config) {
+@@ -90,6 +135,7 @@
+                 const std::map<std::string,std::vector<std::string>>& source_lines) {
+     Json loops=Json::array(); for(const auto& loop:point.loops) loops.push_back({{"source",source_name(loop.location.source,root)},{"line",loop.location.line},{"column",loop.location.column},{"iteration",loop.iteration},{"total",loop.total}});
+     Json result={{"event","script.progress"},{"source",source_name(point.location.source,root)},{"line",point.location.line},{"column",point.location.column},{"action",point.action},{"loops",loops},{"text",""}};
++    if (point.duration_ms && point.action.starts_with("等待 ")) result["waitLeftMs"] = *point.duration_ms;
+     if (const auto found=source_lines.find(point.location.source); found!=source_lines.end() && point.location.line>0 && static_cast<size_t>(point.location.line)<=found->second.size()) result["text"]=found->second[point.location.line-1];
+     if(point.caller) result["caller"]={{"source",source_name(point.caller->source,root)},{"line",point.caller->line}}; else result["caller"]=nullptr;
+     return result;
+@@ -129,7 +175,7 @@
      bool compiled = false;
      try {
          const auto original_text = config.at("text").get<std::string>();
@@ -431,7 +512,7 @@ index b6637c0..e1a9de5 100644
          compiled = true;
          for (const auto& library : program.libraries) source_lines[library.source] = ecs::split_lines(library.text);
          source_lines[name] = ecs::split_lines(original_text);
-@@ -166,6 +211,42 @@ void ScriptHost::run(const Json& config) {
+@@ -166,6 +212,42 @@
              if (milliseconds < 0) throw std::invalid_argument("等待时间不能小于 0");
              channel->call("controller.sequence",{{"actions",Json::array({{{"kind","wait"},{"duration_ms",milliseconds}}})}});
          };
@@ -474,7 +555,7 @@ index b6637c0..e1a9de5 100644
          options.beep=[](int64_t frequency,int64_t duration){if(!::Beep(DWORD(frequency),DWORD(std::max<int64_t>(0,duration)))) throw std::runtime_error("Failed to beep");};
          options.trace=[&](const ecs::ExecutionPoint& point){
              { std::lock_guard lock(trace_mutex); latest_point=point; ++trace_generation; }
-@@ -182,12 +263,19 @@ void ScriptHost::run(const Json& config) {
+@@ -182,12 +264,19 @@
              throw std::runtime_error("当前运行时未提供 Amiibo 切换");
          };
          std::unique_ptr<ScriptVideo> video;
@@ -497,7 +578,7 @@ index b6637c0..e1a9de5 100644
          if (config.value("audioDiagnostic", Json(false)) == true) {
              try {
                  std::wstring filename(32768, L'\0'); const auto length = GetModuleFileNameW(nullptr, filename.data(), DWORD(filename.size()));
-@@ -200,12 +288,18 @@ void ScriptHost::run(const Json& config) {
+@@ -200,12 +289,18 @@
          if (config.value("diagnostics", Json(false)) == true) phases = std::make_unique<ScriptPhases>(source_lines, diagnostic);
          reporter=std::jthread([&](std::stop_token stop) {
              while (trace_wait.wait(stop, 100) == WAIT_TIMEOUT) {
@@ -520,7 +601,7 @@ index b6637c0..e1a9de5 100644
      } catch(const ecs::ScriptError& error) {
          done["status"]=(error.type=="ScriptCancelled"?"cancelled":"failed");
          if (error.type != "ScriptCancelled") {
-@@ -221,7 +315,7 @@ void ScriptHost::run(const Json& config) {
+@@ -221,7 +316,7 @@
      if (final_point) emit_(point_event(*final_point,root,source_lines));
      if (phases) phases->close();
      if (audio_diagnostic) { try { audio_diagnostic->close(); } catch (...) { /* Log-only cleanup. */ } }

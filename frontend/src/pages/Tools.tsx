@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { OcrRegion, PreviewFrame, Rect, ScriptFile } from '../contract/types';
-import { api, getState, navigate, setState, setUi, takeRecordedLines, toast, useStore, shallow } from '../store';
+import { api, getState, navigate, openVirtualPad, setState, setUi, takeRecordedLines, toast, useStore, shallow } from '../store';
 import { I, Spinner } from '../ui/icons';
 import { Modal, Seed, Seg } from '../ui/common';
 import { VideoStage, type StageHandle } from '../ui/VideoStage';
@@ -273,7 +273,7 @@ export function ScriptPage() {
               <span className="tag bad"><I.rec s={9} />{recording === 'on' ? '录制中' : '录制已暂停'}</span>
               <button className="btn sm" disabled={!!pending} onClick={() => record(recording === 'on' ? 'pause' : 'resume')}>{recording === 'on' ? '暂停录制' : '继续录制'}</button>
               <button className="btn sm" disabled={!!pending} onClick={() => record('stop')}>停止录制</button>
-              {isDesktop && <button className="btn sm" onClick={() => setUi({ pad: true })}>打开虚拟手柄</button>}
+              {isDesktop && <button className="btn sm" onClick={openVirtualPad}>打开虚拟手柄</button>}
             </>}
             <button className="btn sm" onClick={save} disabled={!canSave}><I.save s={13} />保存</button>
             {!executing && <button className="btn sm primary" disabled={!canRun} onClick={() => act('run', () => api().request('scripts.run', { path, text }))} data-testid="script-run"><I.play s={12} />运行</button>}

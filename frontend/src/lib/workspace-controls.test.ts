@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { BackendEvent, Commands, ControllerKeyboard, RoundSummary } from '../contract/types';
 import { SampleBackend } from '../sample/backend';
-import { closeVirtualPad, connectBackend, getState, handleVirtualPadShortcut, setState, setUi, syncControllerKeyboard, toggleVirtualPad } from '../store';
+import { closeVirtualPad, connectBackend, getState, handleVirtualPadShortcut, openVirtualPad, setState, setUi, syncControllerKeyboard, toggleVirtualPad } from '../store';
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -65,6 +65,50 @@ it.each([
     expect(getState().recordedSeq - lines).toBe(0);
   } finally {
     off();
+  }
+});
+
+it.each([toggleVirtualPad, openVirtualPad])('主动打开虚拟手柄立即请求启用键盘，自动显示只显示浮窗', async (open) => {
+  const backend = new SampleBackend();
+  const off = connectBackend(backend);
+  const commands = vi.spyOn(backend, 'request');
+  const original = getState();
+  try {
+    setState(() => ({ devices: backend.devices, controllerKeyboard: { enabled: false, available: true } }));
+    setUi({ pad: true });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(commands).not.toHaveBeenCalled();
+    expect(getState().controllerKeyboard?.enabled).toBe(false);
+    setUi({ pad: false });
+    open();
+    expect(getState().ui.pad).toBe(true);
+    expect(commands.mock.calls).toEqual([['controller.setKeyboard', { enabled: true }]]);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(getState().controllerKeyboard?.enabled).toBe(true);
+  } finally {
+    off();
+    setState(() => original);
+  }
+});
+
+it('无设备、平台不支持或脚本占用时，主动打开不会请求启用', () => {
+  const backend = new SampleBackend();
+  const off = connectBackend(backend);
+  const commands = vi.spyOn(backend, 'request');
+  const original = getState();
+  try {
+    setState(() => ({ devices: { ...backend.devices, easycon: { status: 'disconnected' } } }));
+    openVirtualPad();
+    setState(() => ({ devices: backend.devices, controllerKeyboard: { enabled: false, available: false } }));
+    openVirtualPad();
+    setState((s) => ({ script: { ...s.script, status: 'running' }, controllerKeyboard: { enabled: false, available: true } }));
+    openVirtualPad();
+    expect(getState().ui.pad).toBe(true);
+    expect(getState().controllerKeyboard?.enabled).toBe(false);
+    expect(commands).not.toHaveBeenCalled();
+  } finally {
+    off();
+    setState(() => original);
   }
 });
 

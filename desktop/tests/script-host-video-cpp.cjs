@@ -8,8 +8,9 @@ const { runNative } = require('../script-native.cjs');
 const desktop = path.resolve(__dirname, '..');
 const staged = path.join(desktop, 'runtime');
 const checkpointScript = '$items = [1, 2]\nPRINT "native"\nA DOWN\nWAIT 500\nPRINT "old"';
-function editedVisionScript(takeBranch, printResult = false) {
-  return checkpointScript.replace('PRINT "old"', [
+const ordinaryCheckpointScript = 'PRINT "before"\nA DOWN\nWAIT 1000\nPRINT "old"';
+function editedVisionScript(takeBranch, printResult = false, text = checkpointScript) {
+  return text.replace('PRINT "old"', [
     `IF ${takeBranch ? 'TRUE' : 'FALSE'}`, '$text = @宝可表',
     ...(printResult ? ['PRINT $text'] : []), 'ENDIF', 'PRINT "new"',
   ].join('\n'));
@@ -45,7 +46,10 @@ if (require.main === module) {
   assert.ok(frame, 'Run desktop runtime:prepare --build before the native video suite.');
   require(path.join(runtimeCheckout(), 'tests', 'script-host-video-cpp.cjs'));
 
-  test('native host reads the first frame at the hot-edited expression', async t => {
+  for (const [mode, text, firstLog, waitLine, waitMs] of [
+    ['ordinary', ordinaryCheckpointScript, 'before', 3, 1000],
+    ['advanced', checkpointScript, 'native', 4, 500],
+  ]) test(`native ${mode} script reads the first frame at the hot-edited expression`, async t => {
     const output = path.join(desktop, '.test-output');
     fs.mkdirSync(output, { recursive: true });
     const root = fs.mkdtempSync(path.join(output, 'native-vision-'));
@@ -69,7 +73,7 @@ if (require.main === module) {
       const requests = [];
       let pauseSent = false;
       const run = runNative(path.join(staged, 'poke-runtime.exe'), {
-        text: checkpointScript, name, rootDirectory: root, scriptDir: root,
+        text, name, rootDirectory: root, scriptDir: root,
         manualPause: true, deferVideo: true, requestVideo: true, diagnostics: true,
       }, {
         request(method) {
@@ -77,7 +81,7 @@ if (require.main === module) {
           return method === 'script.video' ? source?.video ?? {} : {};
         },
         progress(event) {
-          if (!pauseSent && event.line === 4 && event.action.startsWith('等待 ')) {
+          if (!pauseSent && event.line === waitLine && event.action.startsWith('等待 ')) {
             pauseSent = true;
             run.pause();
           }
@@ -89,29 +93,29 @@ if (require.main === module) {
       });
       child.after(async () => { run.stop(); await run.done.catch(() => {}); });
       const point = await Promise.race([paused.promise, run.done.then(() => assert.fail('Script completed without pausing'))]);
-      assert.equal(point.line, 4);
-      assert.ok(point.waitLeftMs > 0 && point.waitLeftMs <= 500);
+      assert.equal(point.line, waitLine);
+      assert.ok(point.waitLeftMs > 0 && point.waitLeftMs <= waitMs);
       assert.deepEqual(requests, ['script.acquire', 'controller.key', 'script.neutral']);
       assert.equal(visualDiagnostics.length, 0);
-      assert.deepEqual(await run.resume(editedVisionScript(scenario.takeBranch, scenario.publish)), { ok: true });
+      assert.deepEqual(await run.resume(editedVisionScript(scenario.takeBranch, scenario.publish, text)), { ok: true });
       if (scenario.error) {
         await assert.rejects(run.done, error => {
           assert.equal(error.source, name);
-          assert.equal(error.line, 6);
+          assert.equal(error.line, waitLine + 2);
           assert.match(error.message, scenario.error);
           return true;
         });
       } else await run.done;
-      assert.deepEqual(logs, scenario.error ? ['native'] : scenario.publish ? ['native', '100', 'new'] : ['native', 'new']);
+      assert.deepEqual(logs, scenario.error ? [firstLog] : scenario.publish ? [firstLog, '100', 'new'] : [firstLog, 'new']);
       assert.deepEqual(requests, ['script.acquire', 'controller.key', 'script.neutral', 'script.restore',
         ...Array(scenario.videoRequests).fill('script.video')]);
       assert.equal(visualDiagnostics.length, scenario.frameReads);
       assert.deepEqual(images.map(event => [event.labelName, event.scriptValue]),
         scenario.frameReads ? [['宝可表', frame.scriptValue]] : []);
-      if (scenario.frameReads) assert.equal(visualDiagnostics[0].location.line, 6);
-      child.diagnostic(`frameReads=${visualDiagnostics.length}, videoRequests=${scenario.videoRequests}, logs=${JSON.stringify(logs)}`);
+      if (scenario.frameReads) assert.equal(visualDiagnostics[0].location.line, waitLine + 2);
+      child.diagnostic(`waitLeftMs=${point.waitLeftMs}, frameReads=${visualDiagnostics.length}, videoRequests=${scenario.videoRequests}, logs=${JSON.stringify(logs)}`);
     });
   });
 }
 
-module.exports = { checkpointScript, editedVisionScript, frameFixture, publishFrame };
+module.exports = { checkpointScript, ordinaryCheckpointScript, editedVisionScript, frameFixture, publishFrame };

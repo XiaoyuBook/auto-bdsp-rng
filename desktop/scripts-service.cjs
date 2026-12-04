@@ -192,7 +192,10 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
       const program = await compile(text, run.path, run.staged.root);
       check(run);
       const report = update => { if (state.status === 'running') publish(update); };
-      if (supports(program)) {
+      // A paused run keeps its interpreter and checkpoint. Use the native host
+      // even for plain buttons so an edited suffix can use the full ECS grammar.
+      if (!executable || !existsSync(executable)) {
+        if (!supports(program)) throw new Error('此脚本需要原生脚本运行时。');
         run.stepper = createStepper(program, {
           controller: { call: (method, args) => scriptInput(run, method, args), sequence: args => scriptInput(run, 'controller.sequence', args) },
           acquire: () => acquire(run), release: owner => release(run, owner),
@@ -204,12 +207,13 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
         const nativeProgress = event => {
           const activeLoop = event.loops?.at(-1);
           return { line: event.line, source: event.source, caller: event.caller || undefined, action: event.action,
-            waitLeftMs: event.waitLeftMs, loop: activeLoop ? { i: activeLoop.iteration, n: activeLoop.total ?? 0 } : undefined };
+            waitLeftMs: event.waitLeftMs,
+            loop: activeLoop ? { i: activeLoop.iteration, n: activeLoop.total ?? 0, line: activeLoop.line } : undefined };
         };
         run.native = runNative(executable, { text, name: run.path, scriptDir: run.staged.root, rootDirectory: run.staged.root,
           deferVideo: true, requestVideo: true, manualPause: true }, {
           request: (method, params) => nativeRequest(run, method, params),
-          log: print,
+          log: message => print(message.replace(/\n$/, '')),
           progress: event => report(nativeProgress(event)),
           paused: event => { if (!run.stopping) publish({ status: 'paused', ...nativeProgress(event) }); },
         });
