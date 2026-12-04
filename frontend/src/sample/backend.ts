@@ -3,7 +3,7 @@
  * 只用于开发与验收；所有数据带「样例数据」标记，不代表真实计算结果。
  */
 import type {
-  AcceptedCapture, CaptureMode, HuntDelayUpdate, Backend, BackendEvent, Candidate, Commands, Devices, HuntConfig, HuntDelay, LogEntry, LogSource, Level, OcrRegion,
+  ActivitySnapshot, AppliedStaticProfile, SearchSnapshot, AcceptedCapture, CaptureMode, HuntDelayUpdate, Backend, BackendEvent, Candidate, Commands, Devices, HuntConfig, HuntDelay, LogEntry, LogSource, Level, OcrRegion,
   Phase, PreflightItem, Progress, RoundSummary, ScriptRunState, SeedConfig, StaticRow, StopReport, TidConfig,
   TidRow, TimelineItem, StartPoint, TaskKind, NamingResult, Rect, SeedPreview, TemplateDraft,
 } from '../contract/types';
@@ -130,6 +130,7 @@ export class SampleBackend implements Backend {
   private preview: { configId: string; roi: Rect; threshold: number; templateDraftId?: string } | null = null;
   private advTicker = 0;
   private liveAdv = 0;
+  private preparing?: string;
   private run: null | {
     runId: string; kind: TaskKind; round: number; phase: Phase; startPoint: StartPoint; summary: RoundSummary;
     progress?: Progress; stopping?: boolean;
@@ -158,7 +159,7 @@ export class SampleBackend implements Backend {
   private excludedSamples = new Map<number, Set<number>>();
   private clearedSamples = new Map<number, Set<number>>();
   private ocrSequence = 0;
-  private staticJobs = new Map<string, { res: CompactResults; ctx: Parameters<typeof makeRow>[2]; sortKey?: string; sortIdx?: Uint32Array; done: boolean; cancelled?: boolean }>();
+  private staticJobs = new Map<string, { res: CompactResults; ctx: Parameters<typeof makeRow>[2]; appliedProfile: AppliedStaticProfile; sortKey?: string; sortIdx?: Uint32Array; done: boolean; cancelled?: boolean }>();
 
   constructor() {
     this.matcher.ready.then(() => {
@@ -193,6 +194,37 @@ export class SampleBackend implements Backend {
   private emit(e: BackendEvent) {
     if (e.type === 'run.stopped') this.lastStopReport = e.report;
     for (const l of this.listeners) l(e);
+  }
+
+  private announceActivity(runId?: string, preparing = false) {
+    const activity: ActivitySnapshot = { busy: Boolean(runId), mode: 'normal', blockers: runId ? [{
+      id: runId, kind: preparing ? 'prepare' : 'run', label: preparing ? '正在准备任务' : '正在运行任务',
+      stage: preparing ? 'preparing' : 'running', cancellable: true,
+    }] : [] };
+    this.emit({ type: 'app.activity', activity });
+  }
+
+  private prepareRun(runId: string, kind: TaskKind, config: Pick<HuntConfig | TidConfig, 'start' | 'loop'>, run: () => void) {
+    if (this.preparing || this.run) throw new Error('已有任务正在运行。');
+    this.preparing = runId;
+    this.announceActivity(runId, true);
+    this.emit({ type: 'run.preparing', runId, kind, startPoint: config.start, loop: config.loop, startedAt: Date.now() });
+    this.after(350, () => {
+      if (this.preparing !== runId) return;
+      this.preparing = undefined;
+      this.announceActivity(runId);
+      run();
+    });
+  }
+
+  private recordSnapshots(runId: string, round: number): SearchSnapshot[] {
+    const summary = this.rounds.find((item) => item.runId === runId && item.round === round);
+    const rows = this.candidates.get(`${runId}:${round}`);
+    if (!summary || !rows) return [];
+    const lockedRowId = rows.find((row) => row.tags?.includes('locked'))?.id;
+    return [{ snapshotId: `${runId}:${round}:sample`, runId, round, searchId: 'sample', seedEpoch: 1,
+      kind: 'initial', seed: { seed0: summary.seed0, seed1: summary.seed1 }, createdAt: summary.startedAt,
+      status: 'completed', rawCount: rows.length, reachableCount: rows.length, lockedRowId }];
   }
   private after(ms: number, fn: () => void) {
     const id = window.setTimeout(() => {
@@ -503,15 +535,16 @@ export class SampleBackend implements Backend {
       }
       case 'hunt.preflight': {
         const items = this.huntPreflight(this.mergeHuntConfig(p.config, undefined, p.delayUpdates));
-        this.emit({ type: 'preflight', task: 'hunt', items });
-        return r(items);
+        const meta = { requestId: p.requestId, configRevision: p.configRevision };
+        this.emit({ type: 'preflight', task: 'hunt', items, ...meta });
+        return r(p.requestId ? { items, ...meta } : items);
       }
       case 'hunt.start': {
         this.hunt = this.mergeHuntConfig(p.config);
         const items = this.huntPreflight(this.hunt);
         if (items.some((i) => i.required && i.status === 'missing')) throw new Error('启动条件未满足');
         const runId = rid();
-        this.after(250, () => this.startHuntRun(runId));
+        this.prepareRun(runId, this.hunt.starterAuto ? 'starter' : 'hunt', this.hunt, () => this.startHuntRun(runId));
         return r({ runId });
       }
       case 'tid.getConfig':
@@ -521,18 +554,19 @@ export class SampleBackend implements Backend {
         return r(undefined);
       case 'tid.preflight': {
         const items = this.tidPreflight(p.config);
-        this.emit({ type: 'preflight', task: 'tid', items });
-        return r(items);
+        const meta = { requestId: p.requestId, configRevision: p.configRevision };
+        this.emit({ type: 'preflight', task: 'tid', items, ...meta });
+        return r(p.requestId ? { items, ...meta } : items);
       }
       case 'tid.start': {
         this.tid = structuredClone(p.config);
         const runId = rid();
-        this.after(250, () => this.startTidRun(runId));
+        this.prepareRun(runId, 'tid', this.tid, () => this.startTidRun(runId));
         return r({ runId });
       }
       case 'tid.table.generate': return r(this.generateTidTable(p as Commands['tid.table.generate']['req']));
-      case 'tid.table.cancelGeneration':
-      case 'tid.table.cancelTransfer': return r(undefined);
+      case 'tid.table.cancelGeneration': return r(undefined);
+      case 'tid.table.cancelTransfer': return r({ cancelled: false });
       case 'tid.rows': return r(this.pageTidTable(p as Commands['tid.rows']['req']));
       case 'tid.table.copy':
       case 'tid.table.export': {
@@ -543,15 +577,28 @@ export class SampleBackend implements Backend {
         return r({ rows: rows.length });
       }
       case 'task.stop':
-        this.stopRun('user');
+        if (this.preparing === p.runId) {
+          this.preparing = undefined;
+          const report: StopReport = { runId: p.runId, round: 0, phase: 'idle', code: 'user', title: '已取消准备',
+            detail: '任务已取消。', inputsStopped: true, controllerNeutral: { status: 'notNeeded' },
+            evidence: [], candidateIds: [], suggestions: [] };
+          this.announceActivity();
+          this.emit({ type: 'run.stopped', report });
+        } else if (this.run?.runId === p.runId) this.stopRun('user');
         return r(undefined);
 
       case 'records.rounds':
         return r(structuredClone(this.rounds.filter((x) => !p.runId || x.runId === p.runId)));
+      case 'records.snapshots': return r(this.recordSnapshots(p.runId, p.round));
+      case 'records.reverseEvidence': return r([]);
       case 'records.candidates': {
-        const all = this.candidates.get(`${p.runId}:${p.round}`) ?? [];
-        if (p.candidateId) {
-          const foundIndex = all.findIndex((candidate) => candidate.id === p.candidateId);
+        const snapshot = this.recordSnapshots(p.runId, p.round)[0];
+        if (p.snapshotId && snapshot?.snapshotId !== p.snapshotId) return r({ total: 0, rows: [] });
+        const all = (this.candidates.get(`${p.runId}:${p.round}`) ?? []).map((row) => ({ ...row,
+          snapshotId: snapshot?.snapshotId, rowId: row.id }));
+        const rowId = p.rowId ?? p.candidateId;
+        if (rowId) {
+          const foundIndex = all.findIndex((candidate) => candidate.id === rowId);
           return r(foundIndex < 0 ? { total: all.length, rows: [] } : { total: all.length, rows: [all[foundIndex]], foundIndex });
         }
         const query = String(p.q ?? '').trim().toLowerCase();
@@ -569,7 +616,9 @@ export class SampleBackend implements Backend {
         const lines: string[] = [];
         for (const round of this.rounds) {
           if ((p.runId && round.runId !== p.runId) || (p.round !== undefined && p.round !== round.round)) continue;
-          const candidates = (this.candidates.get(`${round.runId}:${round.round}`) ?? []).filter((row) => !p.candidateId || row.id === p.candidateId);
+          if (p.snapshotId && p.snapshotId !== this.recordSnapshots(round.runId, round.round)[0]?.snapshotId) continue;
+          const rowId = p.rowId ?? p.candidateId;
+          const candidates = (this.candidates.get(`${round.runId}:${round.round}`) ?? []).filter((row) => !rowId || row.id === rowId);
           for (const row of candidates) lines.push([round.runId, round.round, row.adv, row.nature, row.pid, row.tags?.join(' ')].join(','));
           if (!candidates.length && !p.candidateId) lines.push(`${round.runId},${round.round},,,,`);
         }
@@ -584,6 +633,7 @@ export class SampleBackend implements Backend {
       case 'logs.settings': return r({ ...this.logSettings });
       case 'logs.saveSettings':
         this.logSettings.autoSave = p.autoSave;
+        this.emit({ type: 'logs.settings', settings: { ...this.logSettings } });
         return r({ ...this.logSettings });
       case 'logs.openFolder': return r({ path: this.logSettings.logDirectory });
       case 'logs.query':
@@ -690,6 +740,15 @@ export class SampleBackend implements Backend {
       }
       case 'iv.species': return r(await this.sampleIvSpecies());
       case 'iv.calc': return r(await this.ivCalc(p as Commands['iv.calc']['req']));
+      case 'app.activity': {
+        const id = this.preparing ?? this.run?.runId;
+        return r({ busy: Boolean(id), mode: 'normal', blockers: id ? [{ id, label: this.preparing ? '正在准备任务' : '正在运行任务',
+          kind: this.preparing ? 'prepare' : 'run', stage: this.preparing ? 'preparing' : 'running', cancellable: true }] : [] });
+      }
+      case 'app.rendererReady': return r(undefined);
+      case 'transfer.cancel':
+      case 'records.cancelTransfer':
+      case 'logs.cancelTransfer': return r({ cancelled: false });
       case 'app.getUpdateStatus': return r({ ...this.updateStatus });
       case 'app.getUpdateSettings': return r({ ...this.updateSettings });
       case 'app.saveUpdateSettings': this.updateSettings.autoCheck = p.autoCheck; return r({ ...this.updateSettings });
@@ -1137,6 +1196,7 @@ export class SampleBackend implements Backend {
     this.run.phase = 'idle';
     this.emit({ type: 'run.stopped', report });
     this.run = null;
+    this.announceActivity();
     this.pushOverlay();
   }
 
@@ -1145,6 +1205,7 @@ export class SampleBackend implements Backend {
     this.run.stopping = true;
     const run = this.run;
     this.emit({ type: 'run.stopping', runId: run.runId, by });
+    this.emit({ type: 'run.releasing', runId: run.runId });
     this.log(run.kind === 'tid' ? 'tid' : 'hunt', '收到停止请求：正在结束当前脚本…');
     // 停止确认需要等待脚本释放按键，样例中延迟 1.4 秒
     for (const t of this.timers) clearTimeout(t);
@@ -1283,7 +1344,7 @@ export class SampleBackend implements Backend {
         this.updateRound({ outcome: 'named', endedAt: Date.now() });
         this.tl('result', `取名脚本执行完毕：在 Adv ${fmtInt(result.actualAdv)} 触发（计划 ${fmtInt(result.triggerAdv)}）`);
         this.finishRun({
-          runId: this.run.runId, round, phase: 'naming', code: 'completed', title: '取名脚本已执行完毕',
+          runId: this.run.runId, round, phase: 'naming', code: 'completed', outcome: 'named', title: '取名脚本已执行完毕',
           detail: `目标 ${tid6(row.display)} 的取名脚本已按计划触发，请在游戏中确认训练家卡片上的 ID。`,
           evidence: [{ label: '触发帧', value: `${fmtInt(result.triggerAdv)}（实际 ${fmtInt(result.actualAdv)}）`, tone: 'good' }],
           candidateIds: [], suggestions: [],
@@ -1331,7 +1392,7 @@ export class SampleBackend implements Backend {
         this.updateRound({ outcome: 'named', endedAt: now });
         this.tl('result', `取名脚本执行完毕：在 Adv ${fmtInt(result.actualAdv)} 触发（计划 ${fmtInt(result.triggerAdv)}）`);
         this.finishRun({
-          runId, round: 2, phase: 'naming', code: 'completed', title: '取名脚本已执行完毕',
+          runId, round: 2, phase: 'naming', code: 'completed', outcome: 'named', title: '取名脚本已执行完毕',
           detail: `目标 ${tid6(row.display)} 的取名脚本已按计划触发，请在游戏中确认训练家卡片上的 ID。`,
           evidence: [{ label: '触发帧', value: `${fmtInt(result.triggerAdv)}（实际 ${fmtInt(result.actualAdv)}）`, tone: 'good' }],
           candidateIds: [], suggestions: [],
@@ -1426,7 +1487,9 @@ export class SampleBackend implements Backend {
     const jobId = 'J' + Math.random().toString(36).slice(2, 7);
     const res = new CompactResults();
     const ctx = { species: q.species, lead: q.lead, syncNature: q.syncNature };
-    this.staticJobs.set(jobId, { res, ctx, done: false });
+    const appliedProfile: AppliedStaticProfile = { version: q.profile?.version ?? 'BD', tid: q.profile?.tid ?? 12345,
+      sid: q.profile?.sid ?? 54321, pid: q.pid?.toUpperCase() };
+    this.staticJobs.set(jobId, { res, ctx, appliedProfile, done: false });
     const rng = new Xorshift128(q.seed0, q.seed1);
     rng.advance(q.initialAdv + q.offset);
     const total = q.extraAdv + 1;
@@ -1442,12 +1505,21 @@ export class SampleBackend implements Backend {
       for (; i < end; i++) {
         const sub = (rng.s[0] ^ rng.s[3]) >>> 0;
         const row = makeRow(sub, q.initialAdv + i, ctx);
-        if (matchFilter(row, q.filter)) res.push(q.initialAdv + i, sub);
+        if ((!appliedProfile.pid || row.pid === appliedProfile.pid) && matchFilter(row, q.filter)) {
+          if (res.n >= 5_000_000) {
+            job.done = true;
+            const guidance = '请缩小帧范围或收紧筛选。';
+            this.emit({ type: 'static.progress', jobId, scanned: i + 1, range: total, matched: res.n, done: true,
+              error: '匹配结果超出上限', errorDetails: { code: 'STATIC_RESULT_CAP_EXCEEDED', limit: 5_000_000, guidance } });
+            return;
+          }
+          res.push(q.initialAdv + i, sub);
+        }
         rng.next();
       }
       const done = i >= total;
       job.done = done;
-      this.emit({ type: 'static.progress', jobId, scanned: i, range: total, matched: res.n, done });
+      this.emit({ type: 'static.progress', jobId, scanned: i, range: total, matched: res.n, done, ...(done && { appliedProfile }) });
       if (!done) setTimeout(chunk, 16);
     };
     setTimeout(chunk, 0);
@@ -1496,7 +1568,7 @@ export class SampleBackend implements Backend {
     }
     const rows: StaticRow[] = [];
     for (let i = offset; i < Math.min(n, offset + limit); i++) rows.push(this.rowAt(job, at(i)));
-    return { jobId, total: n, scanned: n, rows, offset, foundIndex };
+    return { jobId, total: n, scanned: n, rows, offset, foundIndex, appliedProfile: job.appliedProfile };
   }
   private staticExport(jobId: string, format: 'csv' | 'txt') {
     const job = this.staticJobs.get(jobId)!;

@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import type { Candidate, RoundSummary, StopReport, TimelineItem } from '../contract/types';
+import type { Candidate, RecordScope, ReverseEvidence, RoundSummary, SearchSnapshot, StopReport, TimelineItem } from '../contract/types';
 import { api, openLog, toast, useStore } from '../store';
 import { I } from '../ui/icons';
 import { IvCell, Seed, Seg, Shiny, Sprite } from '../ui/common';
-import { OUTCOME, Timeline, phaseName } from '../ui/run';
+import { ControllerNeutralInfo, OUTCOME, Timeline, phaseName } from '../ui/run';
 import { fmtClock, fmtInt } from '../lib/format';
 import { errorText } from '../lib/frames';
 import { spName } from '../data/game';
@@ -12,17 +12,18 @@ import './records.css';
 const PER_PAGE = 100;
 
 type RoundKey = Pick<RoundSummary, 'runId' | 'round'>;
-type RecordScope = Partial<RoundKey> & { candidateId?: string };
+const SNAPSHOT_LABELS = { initial: '首次搜索', refilter: '重新筛选', reseed: '换 Seed', legacy: '本轮候选' };
+const REVERSE_LABELS = { none: '无匹配', unique: '唯一匹配', multiple: '多重匹配' };
 
 export function RecordsPage() {
   const nav = useStore((s) => s.nav);
-  const { runId, round, candidate } = nav.params ?? {};
+  const { runId, round, candidate, snapshotId } = nav.params ?? {};
   return <RecordsView key={nav.seq} initialRun={typeof runId === 'string' ? runId : undefined}
-    initialRound={typeof round === 'number' ? round : undefined} initialCandidate={typeof candidate === 'string' ? candidate : undefined} />;
+    initialRound={typeof round === 'number' ? round : undefined} initialSnapshot={typeof snapshotId === 'string' ? snapshotId : undefined} initialCandidate={typeof candidate === 'string' ? candidate : undefined} />;
 }
 
-function RecordsView({ initialRun, initialRound, initialCandidate }: { initialRun?: string; initialRound?: number; initialCandidate?: string }) {
-  const task = useStore((s) => s.task, (a, b) => a?.status === b?.status && a?.summary === b?.summary && a?.locked === b?.locked);
+function RecordsView({ initialRun, initialRound, initialCandidate, initialSnapshot }: { initialRun?: string; initialRound?: number; initialCandidate?: string; initialSnapshot?: string }) {
+  const task = useStore((s) => s.task, (a, b) => a?.status === b?.status && a?.summary === b?.summary && a?.locked === b?.locked && a?.searchSnapshot === b?.searchSnapshot);
   const connected = useStore((s) => s.connected);
   const [rounds, setRounds] = useState<RoundSummary[]>([]);
   const [picked, setPicked] = useState<RoundKey | undefined>(
@@ -33,6 +34,9 @@ function RecordsView({ initialRun, initialRound, initialCandidate }: { initialRu
   const [notice, setNotice] = useState('');
   const [refresh, setRefresh] = useState(0);
   const [busy, setBusy] = useState(false);
+  const activity = useStore((s) => s.activity);
+  const [operationId, setOperationId] = useState<string>();
+  const saving = activity.blockers.some((item) => item.id === operationId && item.stage === 'saving');
   const pickedRound = rounds.find(({ runId, round }) => runId === picked?.runId && round === picked?.round);
   const current = pickedRound ?? (picked ? undefined : rounds.find((r) => r.runId === initialRun) ?? rounds[0]);
   const visibleRounds = filter === 'all' ? rounds : rounds.filter((r) => !['notShiny', 'running', 'named'].includes(r.outcome));
@@ -53,15 +57,18 @@ function RecordsView({ initialRun, initialRound, initialCandidate }: { initialRu
   }, [connected, task?.summary, task?.status, refresh]);
 
   const transfer = async (kind: 'copy' | 'export', scope: RecordScope) => {
+    const id = crypto.randomUUID();
+    setOperationId(id);
     setBusy(true);
     setError('');
     try {
-      const result = await api().request(kind === 'copy' ? 'records.copy' : 'records.export', scope);
+      const result = await api().request(kind === 'copy' ? 'records.copy' : 'records.export', { ...scope, operationId: id });
       if (!result.cancelled) toast(`已${kind === 'copy' ? '复制' : '导出'} ${fmtInt(result.rows)} 条记录`, 'good');
     } catch (err) {
       setError(errorText(err));
     } finally {
       setBusy(false);
+      setOperationId(undefined);
     }
   };
 
@@ -91,7 +98,10 @@ function RecordsView({ initialRun, initialRound, initialCandidate }: { initialRu
         <span className="sub">当前会话的 Seed、候选和结果。</span>
         <span className="sp" />
         <div className="row wrap">
-          <TransferButtons scope={{}} label="会话" disabled={busy || !rounds.length} transfer={transfer} />
+          <TransferButtons scope={{ scope: 'session' }} label="会话" disabled={busy || !rounds.length || activity.mode !== 'normal'} transfer={transfer} />
+          {operationId && (saving ? <span role="status">保存中</span> : <button className="btn sm" onClick={() => {
+            void api().request('records.cancelTransfer', { operationId }).catch((err: unknown) => setError(errorText(err)));
+          }}>取消准备</button>)}
           <button className="btn danger sm" disabled={busy || !rounds.length} onClick={clearRecords}>清空历史记录</button>
         </div>
       </div>
@@ -127,7 +137,8 @@ function RecordsView({ initialRun, initialRound, initialCandidate }: { initialRu
           </div>
         </div>
         {current ? <RoundDetails key={JSON.stringify([current.runId, current.round])} round={current} taskStatus={task?.status}
-          activeSummary={task?.summary} busy={busy} transfer={transfer} initialCandidate={current.runId === initialRun && current.round === initialRound ? initialCandidate : undefined} />
+          activeSummary={task?.summary} activeSnapshot={task?.searchSnapshot} busy={busy || activity.mode !== 'normal'} transfer={transfer}
+          initialSnapshot={current.runId === initialRun && current.round === initialRound ? initialSnapshot : undefined} initialCandidate={current.runId === initialRun && current.round === initialRound ? initialCandidate : undefined} />
           : <div className="empty">{picked && rounds.length ? '该轮次已不在历史记录中' : '选择左侧的轮次'}</div>}
       </div>
     </div>
@@ -146,11 +157,13 @@ function TransferButtons({ scope, label, disabled, transfer }: TransferProps & {
   </>;
 }
 
-function RoundDetails({ round, taskStatus, activeSummary, initialCandidate, busy, transfer }: {
+function RoundDetails({ round, taskStatus, activeSummary, activeSnapshot, initialCandidate, initialSnapshot, busy, transfer }: {
   round: RoundSummary;
   taskStatus?: string;
   activeSummary?: RoundSummary;
+  activeSnapshot?: SearchSnapshot;
   initialCandidate?: string;
+  initialSnapshot?: string;
   busy: boolean;
   transfer: TransferProps['transfer'];
 }) {
@@ -161,6 +174,13 @@ function RoundDetails({ round, taskStatus, activeSummary, initialCandidate, busy
   const [report, setReport] = useState<StopReport | null>(null);
   const [error, setError] = useState('');
   const [query, setQuery] = useState('');
+  const [snapshots, setSnapshots] = useState<SearchSnapshot[]>([]);
+  const [pickedSnapshot, setPickedSnapshot] = useState(initialSnapshot);
+  const [evidence, setEvidence] = useState<{ snapshotId: string; rows: ReverseEvidence[] }>();
+  const snapshotId = pickedSnapshot ?? round.snapshotId ?? snapshots.at(-1)?.snapshotId;
+  const snapshot = snapshots.find((item) => item.snapshotId === snapshotId);
+  const evidenceRows = evidence?.snapshotId === snapshotId ? evidence?.rows : undefined;
+  const snapshotRevision = active && activeSnapshot?.runId === runId && activeSnapshot.round === roundNumber ? activeSnapshot : undefined;
   const [page, setPage] = useState(0);
   const [results, setResults] = useState<{ total: number; rows: Candidate[] }>({ total: 0, rows: [] });
   const [loadedKey, setLoadedKey] = useState('');
@@ -169,10 +189,30 @@ function RoundDetails({ round, taskStatus, activeSummary, initialCandidate, busy
   const [locate, setLocate] = useState<string | undefined>(initialCandidate);
   const [scrollTarget, setScrollTarget] = useState<string>();
   const table = useRef<HTMLTableElement>(null);
-  const resultKey = JSON.stringify([query.trim(), page]);
+  const resultKey = JSON.stringify([snapshotId, query.trim(), page]);
   const visibleRows = loadedKey === resultKey ? results.rows : [];
   const outcome = OUTCOME[round.outcome] ?? { l: round.outcome, tone: '' };
   const key = { runId, round: roundNumber };
+  const snapshotScope: RecordScope = snapshotId ? { ...key, snapshotId, scope: 'snapshot' } : key;
+  const selectedScope = snapshotId ? { ...snapshotScope, rowId: selection } : { ...key, candidateId: selection };
+
+  useEffect(() => {
+    if (round.kind === 'tid') return;
+    let current = true;
+    api().request('records.snapshots', { runId, round: roundNumber }).then((items) => {
+      if (current) setSnapshots(items);
+    }).catch((err: unknown) => { if (current) setError(errorText(err)); });
+    return () => { current = false; };
+  }, [runId, roundNumber, round.kind, round.snapshotId, snapshotRevision, taskStatus]);
+
+  useEffect(() => {
+    if (!snapshotId) return;
+    let current = true;
+    api().request('records.reverseEvidence', { snapshotId }).then((rows) => {
+      if (current) setEvidence({ snapshotId, rows });
+    }).catch((err: unknown) => { if (current) setError(errorText(err)); });
+    return () => { current = false; };
+  }, [snapshotId, snapshot, snapshotRevision, taskStatus]);
 
   useEffect(() => {
     let current = true;
@@ -187,25 +227,25 @@ function RoundDetails({ round, taskStatus, activeSummary, initialCandidate, busy
   useEffect(() => {
     if (!locate || round.kind === 'tid') return;
     let current = true;
-    api().request('records.candidates', { runId, round: roundNumber, offset: 0, limit: 1, candidateId: locate }).then(({ foundIndex }) => {
+    api().request('records.candidates', { runId, round: roundNumber, offset: 0, limit: 1, ...(snapshotId ? { snapshotId, rowId: locate } : { candidateId: locate }) }).then(({ foundIndex, rows }) => {
       if (!current) return;
       if (foundIndex !== undefined) {
         setPage(Math.floor(foundIndex / PER_PAGE));
         setScrollTarget(locate);
-      } else {
+      } else if (!rows.length) {
         setSelection(undefined);
         setError('该候选已不在本轮记录中。');
       }
       setLocate(undefined);
     }).catch((err: unknown) => { if (current) { setError(errorText(err)); setLocate(undefined); } });
     return () => { current = false; };
-  }, [runId, roundNumber, locate, round.kind]);
+  }, [runId, roundNumber, locate, round.kind, snapshotId]);
 
   useEffect(() => {
     if (round.kind === 'tid' || locate) return;
     let current = true;
     setLoading(true);
-    api().request('records.candidates', { runId, round: roundNumber, offset: page * PER_PAGE, limit: PER_PAGE, q: query.trim() || undefined }).then((result) => {
+    api().request('records.candidates', { runId, round: roundNumber, offset: page * PER_PAGE, limit: PER_PAGE, snapshotId, q: query.trim() || undefined }).then((result) => {
       if (!current) return;
       const lastPage = Math.max(0, Math.ceil(result.total / PER_PAGE) - 1);
       if (page > lastPage) {
@@ -217,7 +257,7 @@ function RoundDetails({ round, taskStatus, activeSummary, initialCandidate, busy
       setLoading(false);
     }).catch((err: unknown) => { if (current) { setError(errorText(err)); setLoading(false); } });
     return () => { current = false; };
-  }, [runId, roundNumber, query, page, resultKey, locate, activeRevision, round.candidateCount, round.outcome, round.kind]);
+  }, [runId, roundNumber, query, page, resultKey, locate, activeRevision, round.candidateCount, round.outcome, round.kind, snapshotId, snapshot, snapshotRevision]);
 
   useEffect(() => {
     if (!scrollTarget || loadedKey !== resultKey || !table.current) return;
@@ -227,7 +267,8 @@ function RoundDetails({ round, taskStatus, activeSummary, initialCandidate, busy
     setScrollTarget(undefined);
   }, [scrollTarget, loadedKey, resultKey, results]);
 
-  const chooseEvidence = (candidateId: string) => {
+  const chooseEvidence = (candidateId: string, candidateSnapshot?: string) => {
+    if (candidateSnapshot) setPickedSnapshot(candidateSnapshot);
     setQuery('');
     setSelection(candidateId);
     setLocate(candidateId);
@@ -243,7 +284,7 @@ function RoundDetails({ round, taskStatus, activeSummary, initialCandidate, busy
         {round.researchCount > 0 && <span className="tag link">同轮重搜 ×{round.researchCount}</span>}
         <span className="sp" />
         <button className="btn sm" onClick={() => openLog(key)} data-testid="record-log"><I.log s={13} />查看本轮日志</button>
-        <TransferButtons scope={key} label="整轮" disabled={busy} transfer={transfer} />
+        <TransferButtons scope={{ ...key, scope: 'round' }} label="整轮" disabled={busy} transfer={transfer} />
       </div>
       <div className="card-b">
         <dl className="kv records-seed">
@@ -265,6 +306,17 @@ function RoundDetails({ round, taskStatus, activeSummary, initialCandidate, busy
     {round.kind !== 'tid' && <section className="card records-table-card">
       <div className="card-h">
         <h3>候选快照</h3>
+        {snapshots.length > 0 && <label className="row">
+          <span className="sr-only">搜索快照</span><select className="sel sm" aria-label="搜索快照" value={snapshotId ?? ''} onChange={(event) => {
+            setPickedSnapshot(event.target.value);
+            setPage(0);
+            setSelection(undefined);
+            setLocate(undefined);
+            setScrollTarget(undefined);
+          }}>
+            {snapshots.map((item, index) => <option key={item.snapshotId} value={item.snapshotId}>{SNAPSHOT_LABELS[item.kind]} · {index + 1} · {fmtInt(item.rawCount)} 条</option>)}
+          </select>
+        </label>}
         <span className="dim num" style={{ fontSize: 12 }}>{loading || locate || loadedKey !== resultKey ? '查询中…' : `${fmtInt(results.total)} 条`}</span>
         <span className="sp" />
         <input className="inp sm" style={{ width: 160 }} aria-label="搜索本轮全部候选" placeholder="Adv / 性格 / PID" value={query} onChange={(e) => {
@@ -274,8 +326,21 @@ function RoundDetails({ round, taskStatus, activeSummary, initialCandidate, busy
           setScrollTarget(undefined);
           setError('');
         }} />
-        <TransferButtons scope={{ ...key, candidateId: selection }} label="所选" disabled={busy || !selection} transfer={transfer} />
+        {snapshotId && <TransferButtons scope={snapshotScope} label="快照" disabled={busy} transfer={transfer} />}
+        <TransferButtons scope={selectedScope} label="所选" disabled={busy || !selection} transfer={transfer} />
       </div>
+      {snapshot && <div className="row wrap card-b">
+        <Seed label="Seed0" v={snapshot.seed.seed0} /><Seed label="Seed1" v={snapshot.seed.seed1} />
+        <span>候选 {fmtInt(snapshot.rawCount)} · 可触发 {fmtInt(snapshot.reachableCount)}</span>
+        {snapshot.lockedRowId && <button className="btn xs" onClick={() => chooseEvidence(snapshot.lockedRowId!, snapshotId)}>定位锁定目标{snapshot.lockedAdv !== undefined ? ` · Adv ${fmtInt(snapshot.lockedAdv)}` : ''}</button>}
+      </div>}
+      {evidenceRows?.length ? <div className="card-b col">
+        {evidenceRows.map((item) => <div className="row wrap" key={item.evidenceId}>
+          <span className="tag sig">反查 · {REVERSE_LABELS[item.matchKind]}</span>
+          {item.rows?.map((row) => <button className="btn xs" key={row.id} aria-pressed={selection === row.id}
+            onClick={() => setSelection(row.rowId ?? row.id)}>Adv {fmtInt(row.adv)} · PID {row.pid}</button>)}
+        </div>)}
+      </div> : null}
       <div className="tbl-wrap records-table">
         <table className="tbl" data-testid="record-cands" ref={table}>
           <thead><tr><th scope="col">选择</th><th scope="col">状态</th><th scope="col" className="r">Adv</th><th scope="col">异色</th><th scope="col">性格</th><th scope="col">个性</th>
@@ -286,7 +351,7 @@ function RoundDetails({ round, taskStatus, activeSummary, initialCandidate, busy
             const matched = candidate.tags?.includes('matched');
             const unique = candidate.tags?.includes('unique');
             const locked = candidate.tags?.includes('locked');
-            const syncLabel = candidate.syncSource === 'sync' || candidate.tags?.includes('synced') ? '同步' : candidate.syncSource === 'no_sync' ? '未同步' : '—';
+            const syncLabel = candidate.syncSource === 'sync' || candidate.tags?.includes('synced') ? '同步' : candidate.source === 'reverse' ? '反查' : candidate.syncSource === 'no_sync' || candidate.source === 'normal' ? '未同步' : '—';
             const selected = selection === candidate.id;
             return <tr key={candidate.id} data-cid={candidate.id}
               className={`${selected ? 'sel ' : ''}${candidate.shiny !== 'none' ? 'hl-gold' : locked ? 'hl' : ''}`}
@@ -316,7 +381,7 @@ function RoundDetails({ round, taskStatus, activeSummary, initialCandidate, busy
   </div>;
 }
 
-function RecordStopEvidence({ report, showCandidate }: { report: StopReport; showCandidate: (id: string) => void }) {
+function RecordStopEvidence({ report, showCandidate }: { report: StopReport; showCandidate: (id: string, snapshotId?: string) => void }) {
   return <section className="callout records-stop" data-testid="record-report">
     <I.info s={14} />
     <div className="col" style={{ gap: 5 }}>
@@ -328,7 +393,10 @@ function RecordStopEvidence({ report, showCandidate }: { report: StopReport; sho
         <dt>停机帧</dt><dd>{report.framePath ? <>已保存 <span className="mono">{report.framePath}</span></> : '无保存记录'}</dd>
         {report.evidence.map((item, index) => <EvidencePair key={index} label={item.label} value={item.value} />)}
       </dl>
-      {report.candidateIds.length > 0 && <div className="row wrap">
+      <ControllerNeutralInfo receipt={report.controllerNeutral} />
+      {report.candidateRefs?.length ? <div className="row wrap">
+        {report.candidateRefs.map((ref, index) => <button key={ref.rowId} className="btn xs" onClick={() => showCandidate(ref.rowId, ref.snapshotId)}>定位反查候选 {index + 1}</button>)}
+      </div> : report.candidateIds.length > 0 && <div className="row wrap">
         {report.candidateIds.map((id) => <button key={id} className="btn xs" onClick={() => showCandidate(id)}>定位候选 {id}</button>)}
       </div>}
     </div>

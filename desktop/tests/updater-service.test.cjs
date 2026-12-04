@@ -8,6 +8,7 @@ const path = require('node:path');
 const test = require('node:test');
 const { crc32, deflateRawSync } = require('node:zlib');
 const { createUpdater, releasePlan } = require('../src/updater-service.cjs');
+const { createActivityCoordinator } = require('../src/activity-coordinator.cjs');
 const { readJson, runTransaction, transactionPaths, writeJson } = require('../src/updater-install.cjs');
 
 const CURRENT = '0.1.0';
@@ -85,7 +86,7 @@ function asset(name, bytes, digest = sha(bytes)) {
 
 async function fixture(t, { archives = {}, assets, confirmation = 0, canInstallNow = () => true } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'bdsp updater '));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 }));
   const install = path.join(root, 'install');
   const userData = path.join(root, 'User Data');
   const calls = { downloads: [], prompts: [], events: [], quit: 0, checks: 0, launches: [], urls: [] };
@@ -115,15 +116,20 @@ async function fixture(t, { archives = {}, assets, confirmation = 0, canInstallN
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => { server.closeAllConnections(); server.close(); });
+  t.after(() => new Promise(resolve => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
   const url = `http://127.0.0.1:${server.address().port}`;
-  function service({ version = CURRENT, argv } = {}) {
-    return createUpdater({ argv, userData, canInstallNow,
-      app: { isPackaged: true, getPath: () => path.join(install, EXE), getVersion: () => version, quit: () => { calls.quit++; } },
+  function service({ version = CURRENT, argv, activity, beforeLaunch, onQuit } = {}) {
+    return createUpdater({ argv, userData, canInstallNow, activity,
+      app: { isPackaged: true, getPath: () => path.join(install, EXE), getVersion: () => version,
+        quit: () => { calls.quit++; onQuit?.(); } },
       checkTimeoutMs: 30_000, fetchRelease: (target, options) => fetch(url + (target.startsWith('https://api.github.com/') ? '/releases' : `/${target.split('/').at(-1)}`), options),
       shell: { openExternal: value => calls.urls.push(value) },
       dialog: { showMessageBox: async (_, options) => { calls.prompts.push(options.title); return { response: confirmation }; } },
-      launchHelper: async options => { calls.launches.push(options); }, emit: event => calls.events.push(event.status.phase),
+      launchHelper: async options => { calls.launches.push(options); await beforeLaunch?.(options); },
+      emit: event => calls.events.push(event.status.phase),
     });
   }
   async function assertUserFiles() {
@@ -166,7 +172,20 @@ test('incremental updates replace only managed files after confirmation and pers
     const launched = {};
     void (async () => {
       assert.equal(await next.beforeStartup(), true);
+      assert.equal(next.isTrial(), true);
       await next.startup();
+      const paths = transactionPaths(f.install, f.userData);
+      assert.equal(await readJson(paths.marker), undefined);
+      const stages = [];
+      const check = name => async signal => {
+        assert.equal(signal.aborted, false);
+        assert.equal(await readJson(paths.marker), undefined);
+        stages.push(name);
+      };
+      assert.equal(await next.runTrialHealthCheck({ waitRendererReady: check('renderer'), checkIpcRoundTrip: check('ipc'),
+        checkRuntimeHandshake: check('runtime'), checkAutomationCapabilities: check('automation') }), true);
+      assert.equal(next.isTrial(), false);
+      assert.deepEqual(stages, ['renderer', 'ipc', 'runtime', 'automation']);
     })().catch(error => { launched.error = error; });
     return launched;
   } });
@@ -284,4 +303,72 @@ test('release discovery accepts eligible official assets and rejects look-alikes
   assert.equal(result.latest, NEXT);
   assert.equal(result.full, undefined);
   assert.equal(result.patch.from, CURRENT);
+});
+
+
+test('trial failures keep the confirmation marker absent and restore the old app with a specific reason', async t => {
+  const cases = [
+    ['waitRendererReady', /渲染器初始化.*未完成/, () => { throw new Error('初始化未完成'); }],
+    ['checkIpcRoundTrip', /IPC 往返.*快照过期/, () => { throw new Error('快照过期'); }],
+    ['checkRuntimeHandshake', /原生运行时握手.*协议不兼容/, () => { throw new Error('协议不兼容'); }],
+    ['checkAutomationCapabilities', /自动化协议能力.*检查未通过/, () => false],
+    ['waitRendererReady', /渲染器初始化.*检查超时/, () => new Promise(() => {})],
+  ];
+  for (const [stage, reason, fail] of cases) {
+    await t.test(String(reason), async t => {
+      const f = await fixture(t, { archives: { [FULL]: full() } });
+      const updater = f.service();
+      await updater.request('app.stageUpdate');
+      await updater.request('app.installUpdate');
+      const job = f.calls.launches[0];
+      const paths = transactionPaths(f.install, f.userData);
+      const launches = [];
+      const result = await runTransaction({ ...job, waitParent: async () => {}, confirmationTimeoutMs: 5_000, launch: token => {
+        launches.push(token);
+        const running = { exited: false };
+        if (!token) return running;
+        const next = f.service({ version: NEXT, argv: [`--auto-bdsp-update-token=${token}`],
+          onQuit: () => { running.exited = true; } });
+        void (async () => {
+          assert.equal(await next.beforeStartup(), true);
+          const ok = () => true;
+          assert.equal(await next.runTrialHealthCheck({ waitRendererReady: ok, checkIpcRoundTrip: ok,
+            checkRuntimeHandshake: ok, checkAutomationCapabilities: ok, timeoutMs: 25, [stage]: fail }), false);
+          assert.equal(await readJson(paths.marker), undefined);
+        })().catch(error => { running.error = error; });
+        return running;
+      } });
+      assert.equal(result, 'rolledBack');
+      assert.deepEqual(launches, [job.token, undefined]);
+      assert.equal(await fs.readFile(path.join(f.install, EXE), 'utf8'), 'old exe');
+      assert.equal(await fs.readFile(path.join(f.install, MAIN), 'utf8'), 'old main');
+      assert.match((await f.service().request('app.getUpdateStatus')).message, reason);
+      await f.assertUserFiles();
+    });
+  }
+});
+
+test('installer reserves admission before asynchronous work and unfreezes on helper failure', async t => {
+  const f = await fixture(t, { archives: { [FULL]: full() } });
+  const activity = createActivityCoordinator();
+  const launching = Promise.withResolvers();
+  const failLaunch = Promise.withResolvers();
+  const updater = f.service({ activity, beforeLaunch: () => { launching.resolve(); return failLaunch.promise; } });
+  await updater.request('app.stageUpdate');
+  const lease = { id: 'prepare', kind: 'prepare', label: '正在准备任务', stage: 'preparing', cancellable: true };
+  const release = activity.register(lease);
+  await assert.rejects(updater.request('app.installUpdate'), /正在准备任务/);
+  assert.deepEqual(f.calls.prompts, []);
+  release();
+  const installation = updater.request('app.installUpdate');
+  await launching.promise;
+  assert.equal(activity.getSnapshot().mode, 'installing');
+  assert.equal(activity.canAccept('staticQuery'), false);
+  assert.equal(activity.canAccept('export'), false);
+  assert.throws(() => activity.register(lease), /暂不接受/);
+  failLaunch.reject(new Error('helper unavailable'));
+  await assert.rejects(installation, /helper unavailable/);
+  assert.equal(activity.getSnapshot().mode, 'normal');
+  assert.equal(activity.canAccept('run'), true);
+  assert.equal(f.calls.quit, 0);
 });

@@ -4,6 +4,7 @@ import { api, getState, useStore, toast } from '../store';
 import { isDesktop } from '../desktop/backend';
 import { DESKTOP_CHARACTERISTICS } from '../desktop/characteristics';
 import { groupParts } from '../lib/target';
+import { errorText } from '../lib/frames';
 import { FilterModal } from './Hunt';
 import { I, Spinner } from '../ui/icons';
 import { IvCell, NumInput, Seg, Shiny, Sprite } from '../ui/common';
@@ -35,7 +36,6 @@ function loadQuery(): StaticQuery {
   }
 }
 
-const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const inRange = (value: number, max: number) => Number.isInteger(value) && value >= 0 && value <= max;
 
 export function StaticPage() {
@@ -47,7 +47,13 @@ export function StaticPage() {
     const ids = Object.keys(s.staticProgress);
     return ids[ids.length - 1];
   });
-  const job = requestedJob ?? latestJob;
+  const queryJob = requestedJob ?? latestJob;
+  const queryProgress = useStore((s) => queryJob ? s.staticProgress[queryJob] : undefined);
+  const completedJob = useStore((s) => Object.values(s.staticProgress).reverse().find((item) => item.done && !item.cancelled && !item.error)?.jobId);
+  const job = completedJob ?? queryJob;
+  const activity = useStore((s) => s.activity);
+  const [transferId, setTransferId] = useState<string>();
+  const saving = activity.blockers.some((item) => item.id === transferId && item.stage === 'saving');
   const prog = useStore((s) => (job ? s.staticProgress[job] : undefined));
   const lastSeed = useStore((s) => s.captureResult);
   const [result, setResult] = useState<{ key: string; data: StaticPageResponse } | null>(null);
@@ -93,7 +99,8 @@ export function StaticPage() {
   const s0ok = SEED_RE.test(q.seed0);
   const s1ok = SEED_RE.test(q.seed1);
   const validRange = inRange(q.initialAdv, ADV_MAX) && inRange(q.extraAdv, EXTRA_MAX) && inRange(q.offset, OFFSET_MAX);
-  const ready = s0ok && s1ok && validRange;
+  const validPid = !q.pid || /^[0-9A-F]{8}$/i.test(q.pid);
+  const ready = s0ok && s1ok && validRange && validPid;
 
   // 粘贴整段：支持 "Seed0 Seed1"、Seed[0-3] 四段 32 位
   const applyPaste = (txt: string) => {
@@ -118,11 +125,11 @@ export function StaticPage() {
   }
 
   const cancel = async () => {
-    if (!job) return;
+    if (!queryJob) return;
     setActionError('');
     const revision = viewRevision.current;
     try {
-      await requestCancel(job);
+      await requestCancel(queryJob);
     } catch (error) {
       if (mounted.current && revision === viewRevision.current) setActionError(`取消失败：${errorText(error)}`);
     }
@@ -138,16 +145,12 @@ export function StaticPage() {
     setActionError('');
     try {
       const query = { ...q, seed0: normSeed(q.seed0), seed1: normSeed(q.seed1) };
-      if (job && !getState().staticProgress[job]?.done) await requestCancel(job);
+      if (queryJob && !getState().staticProgress[queryJob]?.done) await requestCancel(queryJob);
       if (!mounted.current) return;
       const response = await api().request('static.generate', { query });
       try { localStorage.setItem('static.q', JSON.stringify(q)); } catch { /* 查询不依赖本机存储。 */ }
       if (!mounted.current) return;
       setRequestedJob(response.jobId);
-      setResult(null);
-      setPageError(null);
-      setPage(0);
-      setSel(null);
     } catch (error) {
       if (mounted.current) setActionError(`生成失败：${errorText(error)}`);
     } finally {
@@ -155,6 +158,15 @@ export function StaticPage() {
       if (mounted.current) setStarting(false);
     }
   };
+
+  useEffect(() => {
+    viewRevision.current += 1;
+    findRevision.current += 1;
+    scrollTarget.current = null;
+    setPage(0);
+    setSel(null);
+    setPageError(null);
+  }, [job]);
 
   useEffect(() => {
     if (!job || !prog?.done || prog.cancelled || prog.error || collapsedJob.current === job) return;
@@ -221,16 +233,18 @@ export function StaticPage() {
   };
 
   const doExport = async (format: 'csv' | 'txt') => {
-    if (!job || starting) return;
+    if (!job || exporting || activity.mode !== 'normal') return;
+    const operationId = crypto.randomUUID();
+    setTransferId(operationId);
     setExporting(true);
     setActionError('');
     try {
-      const response = await api().request('static.export', { jobId: job, format });
+      const response = await api().request('static.export', { jobId: job, format, operationId });
       if (mounted.current && 'path' in response) toast(`已导出 ${fmtInt(response.rows)} 条完整候选：${response.path}`, 'good', 5000);
     } catch (error) {
       if (mounted.current) setActionError(`导出失败：${errorText(error)}`);
     } finally {
-      if (mounted.current) setExporting(false);
+      if (mounted.current) { setExporting(false); setTransferId(undefined); }
     }
   };
 
@@ -242,7 +256,7 @@ export function StaticPage() {
     setPage(next);
   };
 
-  const canSort = !!prog?.done && !prog.error && (!isDesktop || !prog.cancelled) && !starting;
+  const canSort = !!prog?.done && !prog.error && !prog.cancelled;
   const th = (key: StaticSortKey, label: string, cls = '') => (
     <th key={key} className={(canSort ? 'sortable ' : '') + cls} aria-sort={sort.key === key ? sort.dir === 1 ? 'ascending' : 'descending' : 'none'}>
       <button className="btn ghost xs" style={{ padding: 0, minWidth: 0, font: 'inherit' }} disabled={!canSort} onClick={() => {
@@ -254,9 +268,10 @@ export function StaticPage() {
     </th>
   );
 
-  const pct = prog && prog.range > 0 ? Math.min(100, (prog.scanned / prog.range) * 100) : 0;
+  const pct = queryProgress && queryProgress.range > 0 ? Math.min(100, (queryProgress.scanned / queryProgress.range) * 100) : 0;
+  const profile = result?.data.jobId === job ? result?.data.appliedProfile ?? prog?.appliedProfile : prog?.appliedProfile;
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const error = actionError || progressError || (pageError?.key === tableKey ? pageError.message : '');
+  const error = actionError || queryProgress?.errorDetails?.guidance || queryProgress?.error || progressError || (pageError?.key === tableKey ? pageError.message : '');
   const summary = useMemo(() => `${spName(q.species)} · Adv ${fmtInt(q.initialAdv)} – ${fmtInt(q.initialAdv + q.extraAdv)}${q.lead === 'synchronize' ? ` · 同步 ${q.syncNature}` : isDesktop && q.lead === 'cuteCharm' ? ` · 迷人之躯 ${q.leadGender === 'male' ? '♂' : '♀'}` : ''} · ${SHINY_LABELS[q.filter.shiny ?? 'any']}`, [q]);
   const selectedRow = sel === null ? undefined : rows[sel - page * PAGE_SIZE];
   const saveGroup = (filter: TargetFilter) => {
@@ -332,9 +347,23 @@ export function StaticPage() {
               </div>
               <div className="field" style={{ width: 160 }}><label>筛选性格</label><SearchSelect value={q.filter.natures?.[0] ?? ''} options={natAny} onChange={(v) => setQ({ ...q, filter: { ...q.filter, natures: v ? [v] : undefined } })} placeholder="性格片段" testId="static-nature" ariaLabel="筛选性格" /></div>
               <span className="sp" />
-              <button className="btn primary lg field-btn" disabled={!ready || starting || exporting || copying} onClick={run} data-testid="generate">{starting ? <Spinner /> : <I.play s={14} />}生成</button>
+              <button className="btn primary lg field-btn" disabled={!ready || starting || exporting || copying || activity.mode !== 'normal'} onClick={run} data-testid="generate">{starting ? <Spinner /> : <I.play s={14} />}生成</button>
             </div>
-            {isDesktop && <span className="hint">每次最多保留 500 万条匹配结果。若超出上限，可缩小帧范围或收紧筛选。</span>}
+            <div className="row wrap">
+              <label className="field"><span>精确 PID</span><input className="inp mono" maxLength={8} placeholder="8 位十六进制" value={q.pid ?? ''}
+                onChange={(event) => setQ({ ...q, pid: event.target.value.trim().toUpperCase() || undefined })} /></label>
+              <label className="field"><span>游戏版本</span><select className="sel" value={q.profile?.version ?? ''}
+                onChange={(event) => setQ({ ...q, profile: { ...q.profile, version: (event.target.value || undefined) as 'BD' | 'SP' | undefined } })}>
+                <option value="">默认</option><option value="BD">BD</option><option value="SP">SP</option>
+              </select></label>
+              {(['tid', 'sid'] as const).map((id) => <label className="field" key={id}><span>{id.toUpperCase()}</span>
+                <input className="inp mono" inputMode="numeric" placeholder="默认" value={q.profile?.[id] ?? ''} onChange={(event) => {
+                  const value = event.target.value;
+                  if (value === '' || (/^\d{1,5}$/.test(value) && Number(value) <= 65_535)) setQ({ ...q, profile: { ...q.profile, [id]: value === '' ? undefined : Number(value) } });
+                }} /></label>)}
+            </div>
+            <span className="hint">每次最多保留 5,000,000 条匹配结果。超出上限时可缩小帧范围或收紧筛选。</span>
+            {!validPid && <span className="hint warn-t">精确 PID 必须为 8 位十六进制字符。</span>}
             <StaticPresets filter={q.filter} groups={groups} onApply={(filter, presetGroups) => setQ((current) => ({ ...current, filter, groups: presetGroups }))} />
             {isDesktop && (
               <div className="col" style={{ gap: 6 }}>
@@ -368,6 +397,10 @@ export function StaticPage() {
       )}
       {!validRange && <div className="callout warn" role="alert">初始帧、追加帧数和 Offset 必须为范围内的整数。</div>}
       {error && <div className="callout warn" role="alert" style={{ marginTop: 12 }}>{error}</div>}
+      {queryJob && !queryProgress?.done && queryJob !== job && <div className="callout" role="status">
+        <Spinner /> 正在生成新结果 {pct.toFixed(0)}%，当前表仍可用。
+        <button className="btn xs" disabled={cancelling} onClick={cancel}>取消生成</button>
+      </div>}
       {job && (
         <section className="card" style={{ marginTop: 12, flex: 1, minHeight: 240, display: 'flex', flexDirection: 'column' }}>
           <div className="card-h static-result-tools">
@@ -385,6 +418,7 @@ export function StaticPage() {
                 <span className="dim" style={{ fontSize: 12 }}>已扫描 {fmtInt(prog.scanned)} 帧</span>
               </>
             )}
+            {profile && <span className="dim">{profile.version} · TID {profile.tid} · SID {profile.sid} · PID {profile.pid ?? '不限'}</span>}
             <span className="sp" />
             <div className="row" style={{ position: 'relative' }}>
               <I.search s={13} className="dim" style={{ position: 'absolute', left: 8 }} />
@@ -392,8 +426,11 @@ export function StaticPage() {
             </div>
             <button className="btn sm" disabled={!selectedRow || !canSort || copying || exporting} onClick={() => selectedRow && void doCopy(selectedRow.adv)}><I.copy s={13} />复制选中</button>
             <button className="btn sm" disabled={!total || !canSort || copying || exporting} onClick={() => void doCopy()}>{copying && <Spinner s={12} />}复制全部</button>
-            <button className="btn sm primary" disabled={!total || !canSort || prog?.cancelled || exporting || copying} onClick={() => doExport('csv')} data-testid="export-csv">{exporting ? <Spinner /> : <I.download s={13} />}导出全部 CSV</button>
-            <button className="btn sm" disabled={!total || !canSort || prog?.cancelled || exporting || copying} onClick={() => doExport('txt')}>TXT</button>
+            <button className="btn sm primary" disabled={!canSort || prog?.cancelled || exporting || copying || activity.mode !== 'normal'} onClick={() => doExport('csv')} data-testid="export-csv">{exporting ? <Spinner /> : <I.download s={13} />}导出全部 CSV</button>
+            <button className="btn sm" disabled={!canSort || prog?.cancelled || exporting || copying || activity.mode !== 'normal'} onClick={() => doExport('txt')}>TXT</button>
+            {exporting && (saving ? <span role="status">保存中</span> : transferId && <button className="btn sm" onClick={() => {
+              void api().request('transfer.cancel', { operationId: transferId }).catch((err: unknown) => setActionError(errorText(err)));
+            }}>取消导出准备</button>)}
           </div>
           <div className="tbl-wrap" style={{ flex: 1, border: 0, borderRadius: 0 }}>
             <table className="tbl" data-testid="static-table">

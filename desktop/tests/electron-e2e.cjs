@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const { app, BrowserWindow, dialog } = require('electron');
 
@@ -9,6 +10,15 @@ app.setPath('userData', work);
 const exportPath = path.join(work, '定点测试.csv');
 const cancelPath = path.join(work, '不覆盖.csv');
 let cancelSave = false;
+let blockedRename;
+const originalRename = fs.rename;
+fs.rename = async (from, to) => {
+  if (blockedRename && to === exportPath) {
+    blockedRename.entered.resolve();
+    await blockedRename.release.promise;
+  }
+  return originalRename(from, to);
+};
 dialog.showSaveDialog = async () => cancelSave
   ? { canceled: true, filePath: cancelPath }
   : { canceled: false, filePath: exportPath };
@@ -198,6 +208,55 @@ app.whenReady().then(async () => {
   assert.ok((await terminal(main, first.jobId)).cancelled);
   assert.equal((await rpc(main, 'static.page', { jobId: next.jobId, offset: 0, limit: 1 })).rows[0].ec, hex(original[0][1]));
   console.log('PASS 取消后立即发起新任务');
+
+  const pid = hex(original[0][2]);
+  const profile = { version: 'SP', tid: 12345, sid: 54321 };
+  const exact = await runQuery(main, { ...request, pid: pid.toLowerCase(), profile });
+  const exactPage = await rpc(main, 'static.page', { jobId: exact.jobId, offset: 0, limit: 12 });
+  assert.deepEqual(exactPage.appliedProfile, { ...profile, pid });
+  assert.ok(exactPage.rows.length && exactPage.rows.every(row => row.pid === pid));
+  const table = await rpc(main, 'tid.table.generate', { seed0: request.seed0, seed1: request.seed1, range: 2_000_000 });
+  const limitError = await js(main, `window.desktop.request('tid.rows', ${JSON.stringify({ tableId: table.tableId,
+    sort: { key: 'tid', dir: 1 }, offset: 0, limit: 10 })}).then(() => null, error => ({
+      code: error.code, limit: error.limit, viewTotal: error.viewTotal, hasGuidance: !!error.guidance
+    }))`);
+  assert.deepEqual(limitError, { code: 'TID_NON_ADV_SORT_CAP_EXCEEDED', limit: 2_000_000, viewTotal: 2_000_001, hasGuidance: true });
+  assert.equal((await rpc(main, 'tid.rows', { tableId: table.tableId, offset: 0, limit: 1 })).rows.length, 1);
+  console.log('PASS 精确 PID 元数据与 TID 排序上限通过真实预加载桥传输');
+
+  blockedRename = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
+  cancelSave = false;
+  await fs.writeFile(exportPath, 'prior export');
+  const transferId = 'electron-confirmed-static';
+  const saving = rpc(main, 'static.export', { jobId: exact.jobId, format: 'csv', operationId: transferId });
+  await Promise.race([blockedRename.entered.promise, saving.then(() => { throw new Error('导出未等待原子替换。'); })]);
+  try {
+    const activity = await rpc(main, 'app.activity', {});
+    assert.equal(activity.blockers.find(item => item.id === transferId)?.stage, 'saving');
+    assert.deepEqual(await rpc(main, 'transfer.cancel', { operationId: transferId }), { cancelled: false });
+    const closed = new Promise(resolve => main.once('closed', resolve));
+    app.once('will-quit', event => {
+      try {
+        assert.match(readFileSync(exportPath, 'utf8'), new RegExp(`,SP,12345,54321,${pid}`));
+        console.log('PASS 主窗等待已确认的保存，再关闭并拒绝新查询');
+      } catch (error) {
+        event.preventDefault();
+        console.error(error);
+        app.exit(1);
+      }
+    });
+    main.close();
+    assert.equal((await rpc(main, 'app.activity', {})).mode, 'shuttingDown');
+    await assert.rejects(rpc(main, 'static.generate', { query: request }), /正在退出/);
+    assert.equal(await fs.readFile(exportPath, 'utf8'), 'prior export');
+    blockedRename.release.resolve();
+    // Electron may destroy the calling renderer before the resolved IPC is delivered.
+    void saving.catch(() => {});
+    await closed;
+  } finally {
+    blockedRename.release.resolve();
+    fs.rename = originalRename;
+  }
 }).then(() => {
   clearTimeout(timeout);
   app.quit();

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import type { Candidate, Phase, StopReport, TimelineItem } from '../contract/types';
-import { api, etaNow, navigate, openLog, type TaskView } from '../store';
+import type { Candidate, ControllerNeutral, Phase, StopReport, TimelineItem } from '../contract/types';
+import { api, etaNow, navigate, openLog, taskStopping, type TaskView } from '../store';
 import { errorText } from '../lib/frames';
 import { fmtClock, fmtDuration, fmtElapsed, fmtInt, tid6 } from '../lib/format';
 import { I, Spinner } from './icons';
@@ -205,7 +205,12 @@ export const OUTCOME: Record<string, { l: string; tone: string }> = {
   running: { l: '进行中', tone: 'sig' },
   notShiny: { l: '未出闪', tone: '' },
   shiny: { l: '出闪', tone: 'gold' },
-  noCandidate: { l: '无候选', tone: 'warn' },
+  noCandidate: { l: '无候选', tone: '' },
+  captureExhausted: { l: '测种耗尽', tone: 'bad' },
+  missedTrigger: { l: '错过触发帧', tone: 'warn' },
+  userStopped: { l: '用户停止', tone: '' },
+  deviceLost: { l: '设备断开', tone: 'bad' },
+  scriptError: { l: '脚本失败', tone: 'bad' },
   missed: { l: '未命中', tone: 'warn' },
   unknown: { l: '判定未知', tone: 'bad' },
   stopped: { l: '已停止', tone: '' },
@@ -241,7 +246,19 @@ export function RecentRounds({ task }: { task: TaskView }) {
 }
 
 // ───────── 停机报告 ─────────
-const TONE: Record<string, string> = { reverseGuard: 'warn', shinyFound: 'warn', starterShiny: 'warn', starterUnknown: 'bad', deviceLost: 'bad', scriptError: 'bad', sameSeedNoCandidate: 'bad', missedTrigger: 'bad', completed: 'good', user: '' };
+const TONE: Record<string, string> = { reverseGuard: 'warn', shinyFound: 'warn', starterShiny: 'warn', starterUnknown: 'bad', deviceLost: 'bad', scriptError: 'bad', sameSeedNoCandidate: 'bad', missedTrigger: 'bad', captureExhausted: 'bad', completed: 'good', user: '' };
+
+export function ControllerNeutralInfo({ receipt }: { receipt?: ControllerNeutral }) {
+  if (!receipt || receipt.status === 'notNeeded') return null;
+  const label = { pending: '正在确认控制器释放', confirmed: '已确认控制器回到中性',
+    unconfirmed: '控制器中性状态未确认', failed: '控制器释放失败' }[receipt.status];
+  const warn = receipt.status === 'unconfirmed' || receipt.status === 'failed';
+  return <div className={warn ? 'callout warn' : 'dim'} role={warn ? 'status' : undefined}>
+    <b>{label}</b>{receipt.reason && <div>{receipt.reason}</div>}
+    {receipt.cleanupError && <div>{receipt.cleanupError}</div>}
+    {receipt.guidance && <div>{receipt.guidance}</div>}
+  </div>;
+}
 
 export function StopReportCard({ report, onBackToConfig, onFix }: { report: StopReport; onBackToConfig: () => void; onFix?: (a: StopReport['suggestions'][number]['action']) => void }) {
   const [cands, setCands] = useState<Candidate[]>([]);
@@ -250,15 +267,16 @@ export function StopReportCard({ report, onBackToConfig, onFix }: { report: Stop
     let active = true;
     setCands([]);
     setError('');
-    if (!report.candidateIds.length) return;
-    Promise.all(report.candidateIds.map((candidateId) =>
-      api().request('records.candidates', { runId: report.runId, round: report.round, offset: 0, limit: 1, candidateId })
+    const refs = report.candidateRefs?.length ? report.candidateRefs : report.candidateIds.map((candidateId) => ({ candidateId }));
+    if (!refs.length) return;
+    Promise.all(refs.map((ref) =>
+      api().request('records.candidates', { runId: report.runId, round: report.round, offset: 0, limit: 1, ...ref })
     )).then((results) => {
       if (active) setCands(results.flatMap((result) => result.rows));
     }).catch((err: unknown) => { if (active) setError(errorText(err)); });
     return () => { active = false; };
   }, [report]);
-  const tone = TONE[report.code] ?? '';
+  const tone = report.outcome === 'named' || report.outcome === 'noCandidate' ? 'good' : TONE[report.outcome ?? report.code] ?? '';
   const Ic = tone === 'good' ? I.check : tone === 'warn' ? I.star : tone === 'bad' ? I.warn : I.stop;
   return (
     <section className={'report ' + tone} data-testid="stop-report" aria-live="polite">
@@ -274,6 +292,8 @@ export function StopReportCard({ report, onBackToConfig, onFix }: { report: Stop
           <p>{report.detail}</p>
         </div>
       </div>
+      <ControllerNeutralInfo receipt={report.controllerNeutral} />
+      {(report.outcome === 'named' || report.code === 'named') && <div className="callout">请在游戏中核对实际 TID。</div>}
       {report.evidence.length > 0 && (
         <dl className="evidence" style={{ margin: 0 }}>
           {report.evidence.map((e) => (
@@ -299,14 +319,14 @@ export function StopReportCard({ report, onBackToConfig, onFix }: { report: Stop
               <span className="mono" style={{ fontSize: 12 }}>{c.ivs.join(' / ')}</span>
               <span className="dim mono" style={{ fontSize: 11.5 }}>PID {c.pid}</span>
               <span className="sp" />
-              <button className="btn sm" onClick={() => navigate('records', { runId: report.runId, round: report.round, candidate: c.id })}>在本轮候选中查看</button>
+              <button className="btn sm" onClick={() => navigate('records', { runId: report.runId, round: report.round, candidate: c.rowId ?? c.id, snapshotId: c.snapshotId })}>在本轮候选中查看</button>
             </div>
           ))}
         </div>
       )}
       <div className="report-f">
         <button className="btn" onClick={() => openLog({ runId: report.runId, round: report.round })} data-testid="open-round-log"><I.log s={14} />本轮日志</button>
-        <button className="btn" onClick={() => navigate('records', { runId: report.runId, round: report.round, candidate: report.candidateIds[0] })}><I.history s={14} />轮次记录</button>
+        <button className="btn" onClick={() => navigate('records', { runId: report.runId, round: report.round, candidate: report.candidateRefs?.[0]?.rowId ?? report.candidateIds[0], snapshotId: report.candidateRefs?.[0]?.snapshotId })}><I.history s={14} />轮次记录</button>
         {report.suggestions
           .filter((s) => s.action.kind !== 'openRecord')
           .map((s) => (
@@ -343,13 +363,14 @@ export const phaseName = (p: string) => PH[p] ?? p;
 
 // ───────── 运行头部 ─────────
 export function StoppingNote({ task }: { task: TaskView }) {
-  if (task.status !== 'stopping') return null;
+  if (task.status === 'preparing') return <div className="callout" role="status"><Spinner />正在准备</div>;
+  if (!taskStopping(task)) return null;
   const now = Date.now();
   return (
     <div className="callout warn" data-testid="stopping">
       <Spinner />
       <span>
-        正在停止：已请求结束当前脚本并释放按键，等待任务确认停止…
+        {task.status === 'releasing' ? '正在释放控制器和其他资源…' : '正在取消，等待任务确认…'}
         {task.stopRequestedAt && <span className="dim"> 已等待 {((now - task.stopRequestedAt) / 1000).toFixed(0)} 秒</span>}
       </span>
     </div>

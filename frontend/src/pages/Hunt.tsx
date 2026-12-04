@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { HuntConfig, HuntDelayUpdate, HuntScriptSlot, HuntSyncMode, PreflightItem, StartPoint, TargetFilter } from '../contract/types';
 import { applyHuntDelayUpdates, huntDelay, huntDelayUpdates, huntShinyThreshold, MAX_HUNT_REVERSE_WINDOW, MAX_HUNT_SEARCH_RANGE, shinyThresholdText, STRATEGY } from '../lib/hunt';
 import { HuntDelayModal } from './HuntDelayModal';
-import { api, beginSeedEdit, clearFix, dismissTask, missingRequired, requestFix, setState, shallow, stopTask, toast, useStore, getState } from '../store';
+import { api, beginSeedEdit, clearFix, dismissTask, missingRequired, preflightItems, taskStopping, requestFix, setState, shallow, stopTask, toast, useStore, getState } from '../store';
 import { I, Spinner } from '../ui/icons';
 import { Modal, NumInput, Seg, Sprite } from '../ui/common';
 import { ScriptPicker } from '../ui/ScriptPicker';
@@ -67,7 +67,8 @@ export function HuntPage() {
 function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: { cfg: HuntConfig; savedConfig: HuntConfig; setCfg: (c: HuntConfig) => void; dirty: boolean; saveConfig: (c: HuntConfig) => Promise<HuntConfig> }) {
   const [preflight, setPreflight] = useState<PreflightItem[]>([]);
   const fix = useStore((s) => s.fixRequest);
-  const otherTask = useStore((s) => s.task?.status !== 'stopped' && !!s.task);
+  const otherTask = useStore((s) => s.activity.mode !== 'normal' || Boolean(s.task && s.task.status !== 'stopped'));
+  const preflightRevision = useRef(0);
   const [preflightError, setPreflightError] = useState('');
   const [checkedConfig, setCheckedConfig] = useState<HuntConfig | null>(null);
   const [preflightAttempt, setPreflightAttempt] = useState(0);
@@ -98,13 +99,18 @@ function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: { cfg: 
     let active = true;
     setCheckedConfig(null);
     setPreflightError('');
+    const configRevision = ++preflightRevision.current;
+    const requestId = crypto.randomUUID();
     const id = window.setTimeout(() => {
-      api().request('hunt.preflight', { config: cfg, delayUpdates })
-        .then((items) => { if (active) { setPreflight(items); setCheckedConfig(cfg); } })
+      api().request('hunt.preflight', { config: cfg, delayUpdates, configRevision, requestId })
+        .then((result) => {
+          const items = active && preflightItems(result, requestId, configRevision);
+          if (items) { setPreflight(items); setCheckedConfig(cfg); }
+        })
         .catch((error: unknown) => { if (active) setPreflightError(errorText(error)); });
     }, 120);
     return () => { active = false; clearTimeout(id); };
-  }, [cfg, delayUpdates, devices.video.status, devices.easycon.status, framing, seedCfgs, preflightAttempt]);
+  }, [cfg, delayUpdates, devices.video, devices.easycon, framing, seedCfgs, preflightAttempt]);
 
   // 处理“去补齐”
   useEffect(() => {
@@ -655,7 +661,7 @@ function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (update: Hunt
 
   const nowText = useMemo(() => {
     if (stopped) return undefined;
-    if (task.status === 'stopping') return '正在停止…';
+    if (taskStopping(task)) return '正在停止…';
     switch (task.phase) {
       case 'capture': return task.capture ? `正在捕获 Seed：眨眼 ${task.capture.done}/${task.capture.total}` : '正在捕获 Seed';
       case 'waitTrigger': return p ? `等待 RNG 推进到触发帧 ${fmtInt(p.triggerAdv)}，届时运行撞闪脚本` : '等待触发帧';
@@ -665,7 +671,7 @@ function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (update: Hunt
   }, [task, p, stopped]);
 
   const headline = (() => {
-    if (task.status === 'stopping') return { what: '正在停止', sub: '等待任务确认' };
+    if (taskStopping(task)) return { what: '正在停止', sub: '等待任务确认' };
     if (task.phase === 'waitTrigger' || task.phase === 'starterDialog') return { what: starter ? '等待选择时机' : '等待触发帧', sub: starter ? '到点自动按 A → 上 → A' : `到点运行 ${cfg.scripts.shiny ?? '撞闪脚本'}` };
     if (task.phase === 'capture') return { what: '捕获 Seed', sub: task.capture ? `眨眼 ${task.capture.done}/${task.capture.total}` : '' };
     return { what: task.phaseLabel, sub: '' };
@@ -691,9 +697,9 @@ function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (update: Hunt
         <span className="tag">第 {task.round} 轮</span>
         <span className="sp" />
         {stopped ? null : (
-          <button className="btn danger" onClick={stopTask} disabled={task.status === 'stopping'} data-testid="stop">
-            {task.status === 'stopping' ? <Spinner /> : <I.stop s={13} />}
-            {task.status === 'stopping' ? '正在停止…' : '停止'}
+          <button className="btn danger" onClick={stopTask} disabled={taskStopping(task)} data-testid="stop">
+            {taskStopping(task) ? <Spinner /> : <I.stop s={13} />}
+            {taskStopping(task) ? '正在停止…' : task.status === 'preparing' ? '取消准备' : '停止'}
           </button>
         )}
       </div>
@@ -703,7 +709,7 @@ function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (update: Hunt
 
       {!stopped && (
         <section className={'card'} style={{ overflow: 'hidden' }}>
-          <div className={'now ' + (task.status === 'stopping' ? 'stopping' : '')}>
+          <div className={'now ' + (taskStopping(task) ? 'stopping' : '')}>
             <div className="col" style={{ gap: 6 }}>
               <div className="eyebrow">
                 <span>本轮正在</span>
@@ -750,7 +756,7 @@ function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (update: Hunt
             <div className="card-h"><h3>本轮 Seed</h3></div>
             <div className="card-b"><dl className="kv" style={{ margin: 0 }}>
               <dt>Seed</dt><dd><SeedLine s0={s?.seed0} s1={s?.seed1} /></dd>
-              <dt>候选</dt><dd className="num">{s?.candidateCount ?? '—'} 个符合条件</dd>
+              <dt>候选</dt><dd className="num">{task.searchSnapshot ? `${task.searchSnapshot.rawCount} 个匹配 · ${task.searchSnapshot.reachableCount} 个可触发` : `${s?.candidateCount ?? '—'} 个符合条件`}</dd>
               <dt>判闪阈值</dt><dd className="num">{shinyThresholdText(threshold)}</dd>
               {starter && <><dt>可调整</dt><dd className="dim" style={{ fontSize: 12 }}>运行中可保存 delay 策略。眼睛 ROI、匹配阈值与判闪阈值可在停止后修改。</dd></>}
             </dl></div>

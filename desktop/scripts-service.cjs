@@ -4,6 +4,7 @@ const { RuntimeClient } = require('./runtime-client.cjs');
 const { createStorage, scriptPath, scriptText } = require('./script-storage.cjs');
 const { createStepper, supports, KEYS, CANCELLED } = require('./script-stepping.cjs');
 const { runNative } = require('./script-native.cjs');
+const { neutralReceipt, mergeNeutral } = require('./src/automation-controller.cjs');
 
 const MAX_WAIT = 24 * 60 * 60 * 1000;
 const BUILTIN_TASK = /^__builtin__\/bdsp-starter\/(seed|reverse)\.ecs$/;
@@ -56,7 +57,32 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
     }
   }
 
-  function check(run) { if (run.stopping || closing) throw CANCELLED; }
+  const connectionGeneration = () => controller.getConnectionGeneration?.();
+  const sameConnection = run => run.connectionGeneration === undefined || run.connectionGeneration === connectionGeneration();
+  const lostConnection = () => Object.assign(new Error('伊机控连接已断开或更换。'), { code: 'CONTROLLER_LOST' });
+  function check(run) {
+    if (run.stopping || closing) throw CANCELLED;
+    if (!sameConnection(run)) throw lostConnection();
+  }
+
+  function reportRelease(run, result, error) {
+    const receipt = neutralReceipt(result, { error, connectionGeneration: run.connectionGeneration });
+    run.controllerNeutral = mergeNeutral(run.controllerNeutral, receipt);
+    try { run.onNeutral?.(receipt); } catch { /* Receipt observers cannot interrupt cleanup. */ }
+    return receipt;
+  }
+
+  async function finishLease(run, method, params) {
+    let receipt;
+    try {
+      if (!sameConnection(run)) throw lostConnection();
+      receipt = reportRelease(run, await controller.call(method, params));
+    } catch (error) { receipt = reportRelease(run, undefined, error); }
+    if (receipt.status === 'failed') {
+      throw Object.assign(new Error(`伊机控未能释放输入：${receipt.reason} ${receipt.guidance}`),
+        { code: 'CONTROLLER_RELEASE_FAILED', controllerNeutral: receipt });
+    }
+  }
 
   async function acquire(run) {
     check(run);
@@ -68,13 +94,13 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
   async function release(run, owner) {
     if (!owner || owner !== run.owner) return;
     if (run.emergency) { await run.emergency; return; }
-    try { await controller.call('controller.release', { owner }); }
+    try { await finishLease(run, 'controller.release', { owner }); }
     finally { if (run.owner === owner) run.owner = undefined; }
   }
 
   function emergencyRelease(run) {
     if (!run.owner || run.emergency) return;
-    run.emergency = controller.call('controller.stop').catch(error => { run.failure ||= error.message; })
+    run.emergency = finishLease(run, 'controller.stop').catch(error => { run.cleanupError = error; })
       .finally(() => { run.owner = undefined; });
   }
 
@@ -107,7 +133,25 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
       checkTaskTiming(run);
       run.sentInput = true;
     }
-    return sequence ? controller.sequence(args) : controller.call(method, args);
+    return scriptInput(run, method, args);
+  }
+
+  async function scriptInput(run, method, args) {
+    check(run);
+    try {
+      if (method === 'controller.reset') {
+        await finishLease(run, method, args);
+        return;
+      }
+      return await (method === 'controller.sequence' ? controller.sequence(args) : controller.call(method, args));
+    }
+    catch (error) {
+      if (error.controllerNeutral) {
+        run.controllerNeutral = mergeNeutral(run.controllerNeutral, error.controllerNeutral);
+        try { run.onNeutral?.(error.controllerNeutral); } catch { /* Observational. */ }
+      }
+      throw error;
+    }
   }
 
   async function execute(run, text) {
@@ -126,7 +170,8 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
       const report = update => { if (state.status === 'running') publish(update); };
       if (canPause) {
         run.stepper = createStepper(program, {
-          controller, acquire: () => acquire(run), release: owner => release(run, owner),
+          controller: { call: (method, args) => scriptInput(run, method, args), sequence: args => scriptInput(run, 'controller.sequence', args) },
+          acquire: () => acquire(run), release: owner => release(run, owner),
           interruptSequence: () => emergencyRelease(run), progress: report, log: print,
           pauseReached: info => { if (!run.stopping) publish({ status: 'paused', ...info }); },
         });
@@ -156,16 +201,26 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
       } catch (error) { failure ??= error; }
       try { await run.staged?.close(); }
       catch (error) { failure ??= error; }
-      if (run.failure) failure = new Error(run.failure);
+      if (run.controllerNeutral?.status === 'failed' && !run.cleanupError) {
+        run.cleanupError = Object.assign(new Error(`${run.controllerNeutral.reason} ${run.controllerNeutral.guidance}`), {
+          code: 'CONTROLLER_RELEASE_FAILED', controllerNeutral: run.controllerNeutral,
+        });
+      }
+      if (run.cleanupError) failure = run.cleanupError;
+      else if (run.failure) failure = new Error(run.failure);
+      const controllerNeutral = run.controllerNeutral ?? { status: 'notNeeded' };
       if (current === run) {
         current = undefined;
         if (failure) {
           const diagnostic = /(?:^|\n)(.+):(\d+):\d+:/.exec(failure.message);
           const line = failure.line || Number(diagnostic?.[2]) || state.line || 1;
           const source = failure.source || diagnostic?.[1] || state.source || run.path;
-          publish({ status: 'error', file: run.path, source, line, error: { line, file: source, message: failure.message } }, true);
+          publish({ status: 'error', file: run.path, source, line, controllerNeutral, error: { line, file: source, message: failure.message } }, true);
           print(failure.message, 'error');
-        } else publish({ status: 'idle' }, true);
+        } else {
+          publish({ status: 'idle', controllerNeutral }, true);
+          if (controllerNeutral.status === 'unconfirmed') print(`${controllerNeutral.reason} ${controllerNeutral.guidance}`, 'warn');
+        }
       }
       if (!started) {
         if (failure) run.startReject(failure);
@@ -177,7 +232,7 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
   function start(relative, text) {
     if (current || task) throw new Error('已有脚本在执行。');
     if (state.recording !== 'off') throw new Error('请先停止按键录制。');
-    const run = { path: scriptPath(relative), stopping: false };
+    const run = { path: scriptPath(relative), stopping: false, connectionGeneration: connectionGeneration() };
     text = scriptText(text);
     const started = new Promise((resolve, reject) => { run.startResolve = resolve; run.startReject = reject; });
     current = run;
@@ -186,6 +241,7 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
   }
 
   const validations = new Set();
+  const taskSnapshots = new Map();
 
   function taskSource(relative) {
     relative = scriptPath(relative);
@@ -203,7 +259,7 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
     }
     text = scriptText(text);
     signal?.throwIfAborted();
-    run.staged = await source.stage(file);
+    run.staged = await source.stage(file, { signal });
     signal?.throwIfAborted();
     if (run.stopping || closing) throw CANCELLED;
     const compiler = createClient('script', { maxResponseLength: 16 * 1024 * 1024 });
@@ -241,6 +297,30 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
     return run.done;
   }
 
+  async function freezeTaskScript(relative, options = {}) {
+    if (closing) throw new Error('脚本服务已关闭。');
+    relative = scriptPath(relative);
+    const run = {};
+    validations.add(run);
+    run.done = (async () => {
+      try {
+        const prepared = await prepareTask(relative, options, run);
+        options.signal?.throwIfAborted();
+        if (closing) throw CANCELLED;
+        const snapshot = Object.freeze({ path: relative, ...prepared, async close() {
+          if (taskSnapshots.delete(snapshot)) await run.staged.close();
+        } });
+        taskSnapshots.set(snapshot, run.staged);
+        return snapshot;
+      } catch (error) {
+        await run.staged?.close();
+        if (error === CANCELLED) throw new Error('脚本服务已关闭。');
+        throw error;
+      } finally { validations.delete(run); }
+    })();
+    return run.done;
+  }
+
   function stopTask(run, reason) {
     if (!run.stopping) {
       run.stopping = true;
@@ -252,27 +332,33 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
     return run.done;
   }
 
-  function runTaskScript(relative, { text, signal, beforeStart, onLog, onBattle, onImageResult } = {}) {
+  function runTaskScript(relative, { text, snapshot, signal, beforeStart, onLog, onBattle, onImageResult, onNeutral,
+    expectedControllerGeneration = connectionGeneration() } = {}) {
     if (closing) throw new Error('脚本服务已关闭。');
     if (current || task) throw new Error('已有脚本在执行。');
     if (state.recording !== 'off') throw new Error('请先停止按键录制。');
     signal?.throwIfAborted();
-    const run = { path: scriptPath(relative), beforeStart };
+    const run = { path: scriptPath(relative), beforeStart, onNeutral, connectionGeneration: expectedControllerGeneration };
+    check(run);
+    const frozen = snapshot && taskSnapshots.get(snapshot);
+    if (snapshot && (!frozen || snapshot.path !== run.path)) throw new Error('任务脚本快照已失效。');
     const onAbort = () => { stopTask(run, signal.reason); };
     task = run;
     signal?.addEventListener('abort', onAbort, { once: true });
     run.done = (async () => {
       let failure;
       try {
-        const prepared = await prepareTask(run.path, { text, signal }, run);
+        const prepared = snapshot ? { ...snapshot, text: text === undefined ? snapshot.text : scriptText(text) }
+          : await prepareTask(run.path, { text, signal }, run);
         check(run);
         run.videoDependent = prepared.requiresVideo;
         const video = run.videoDependent ? getVideo() : null;
         if (run.videoDependent && (video?.status !== 'connected' || !video.sharedMemory)) {
           throw new Error('脚本使用搜图或 OCR，请先连接视频源。');
         }
+        const root = (frozen ?? run.staged).root;
         run.native = runNative(executable, {
-          text: prepared.text, name: run.path, scriptDir: run.staged.root, rootDirectory: run.staged.root, video: video || {},
+          text: prepared.text, name: run.path, scriptDir: root, rootDirectory: root, video: video || {},
         }, {
           request: (method, params) => nativeRequest(run, method, params),
           log: message => onLog?.(message),
@@ -289,14 +375,21 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
         try {
           await run.emergency;
           await release(run, run.owner);
-        } catch (error) { failure ??= error; }
+        } catch (error) { run.cleanupError = error; }
         try { await run.staged?.close(); }
         catch (error) { failure ??= error; }
         if (task === run) task = undefined;
       }
-      if (run.stopping) throw run.stopReason;
-      if (run.failure) throw new Error(run.failure);
-      if (failure) throw failure;
+      const controllerNeutral = run.controllerNeutral ?? { status: 'notNeeded' };
+      if (run.cleanupError) throw Object.assign(run.cleanupError, { controllerNeutral });
+      if (controllerNeutral.status === 'failed') {
+        throw Object.assign(new Error(`${controllerNeutral.reason} ${controllerNeutral.guidance}`), {
+          code: 'CONTROLLER_RELEASE_FAILED', controllerNeutral,
+        });
+      }
+      const primary = run.stopping ? run.stopReason : failure;
+      if (primary) throw Object.assign(primary instanceof Error ? primary : new Error(String(primary)), { controllerNeutral });
+      return { controllerNeutral };
     })();
     return run.done;
   }
@@ -424,11 +517,13 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
       run.cancelCompile?.();
       return run.done;
     });
-    await Promise.allSettled([stopping, taskStopping, ...validationStops, storage.close(), compiler?.close()]);
+    await Promise.allSettled([stopping, taskStopping, ...validationStops, compiler?.close()]);
+    await Promise.allSettled([...taskSnapshots.keys()].map(snapshot => snapshot.close()));
+    await storage.close();
   }
 
   return {
-    request, close, onDeviceLost, onManualInput, runTaskScript, validateTaskScript,
+    request, close, onDeviceLost, onManualInput, runTaskScript, validateTaskScript, freezeTaskScript,
     isBusy: () => Boolean(current || task || state.recording !== 'off'),
     isExecuting: () => Boolean(current || task),
   };

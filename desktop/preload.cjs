@@ -34,8 +34,20 @@ function subscribe(listener) {
   return dispose;
 }
 
+async function request(command, payload) {
+  const response = await ipcRenderer.invoke('backend:request', command, payload);
+  const details = response?.__desktopError;
+  if (details) {
+    const { message, ...metadata } = details;
+    // Electron's context bridge strips custom Error properties. Preserve the
+    // structured fields as enumerable data for the renderer's error handler.
+    return Promise.reject({ name: 'Error', message, ...metadata });
+  }
+  return response;
+}
+
 contextBridge.exposeInMainWorld('desktop', {
-  request: (command, payload) => ipcRenderer.invoke('backend:request', command, payload),
+  request,
   subscribe,
   openPreview: () => ipcRenderer.invoke('backend:open-preview'),
 });

@@ -1,7 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const { mkdir, mkdtemp, rm, writeFile } = require('node:fs/promises');
+const { mkdir, mkdtemp, rm, stat, writeFile } = require('node:fs/promises');
 const { createHuntConfig, projectDelay } = require('../src/hunt-config.cjs');
 const { createHuntService } = require('../src/hunt-service.cjs');
 const { createHuntSearch } = require('../src/hunt-search.cjs');
@@ -302,7 +302,11 @@ async function storageDirectory(t) {
   const root = path.join(__dirname, '../.test-output');
   await mkdir(root, { recursive: true });
   const directory = await mkdtemp(path.join(root, 'hunt-delay-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  t.after(async () => {
+    try { await rm(directory, { recursive: true, force: true, maxRetries: 4, retryDelay: 30 }); }
+    catch (cause) { throw new Error(`无法清理 Delay 测试目录 ${directory}：${cause.message}`, { cause }); }
+    await assert.rejects(stat(directory), { code: 'ENOENT' });
+  });
   return directory;
 }
 
@@ -342,7 +346,10 @@ test('per-species sample archive migrates old records and retains all 201 rounds
     { candidates: [43], round_number: 1, observed_at: '2026-12-01T00:00:00Z', excluded: false },
   ] }), 'utf8');
   const storage = createDelaySamples(directory);
-  await Promise.all(Array.from({ length: 200 }, (_, index) => storage.saveDelay(493, [index + 44, index + 44])));
+  const writes = await Promise.allSettled(Array.from({ length: 200 }, (_, index) => storage.saveDelay(493, [index + 44, index + 44])));
+  await storage.drainDelaySamples();
+  const failed = writes.find(write => write.status === 'rejected');
+  if (failed) throw failed.reason;
   await storage.saveDelay(491, [57]);
   const restart = () => harness(() => assert.fail('sample queries should not launch a worker'), createDelaySamples(directory)).service;
   const service = restart();

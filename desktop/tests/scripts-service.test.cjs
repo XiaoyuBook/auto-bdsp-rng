@@ -18,13 +18,14 @@ async function fixture(t, controller = {}, options = {}) {
   await fs.mkdir(existingRoot);
   const events = [];
   const logs = [];
-  const service = createScripts({ executable, controller, emit: event => events.push(event), log: entry => logs.push(entry), userData, existingRoot, ...options });
+  const warnings = [];
+  const service = createScripts({ executable, controller, emit: event => events.push(event), log: entry => (entry.level === 'warn' ? warnings : logs).push(entry), userData, existingRoot, ...options });
   t.after(async () => {
     await service.close();
     await controller.close?.();
-    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 });
   });
-  return { service, events, logs, root, userData, existingRoot };
+  return { service, events, logs, warnings, root, userData, existingRoot };
 }
 
 async function until(events, predicate) {
@@ -316,6 +317,27 @@ test('automated scripts resolve trusted built-in assets and use their original d
   await service.runTaskScript('my/test.ecs', { text: 'IMPORT "common.ecs"\nf()', onLog: text => logs.push(text.trim()) });
   assert.deepEqual(logs, ['library']);
   assert.deepEqual((await fs.readdir(userData)).sort(), ['script-overrides']);
+});
+
+test('task script snapshots preserve the saved text and imported library across edits', native, async t => {
+  await ensureOutput();
+  const controller = await mockController();
+  const { service, existingRoot } = await fixture(t, controller);
+  const library = path.join(existingRoot, 'lib');
+  const relative = 'snapshot.ecs';
+  await fs.mkdir(library);
+  await fs.writeFile(path.join(library, 'common.ecs'), 'FUNC f()\nPRINT "original library"\nENDFUNC');
+  await service.request('scripts.save', { path: relative, text: 'IMPORT "common.ecs"\nf()\nPRINT "original script"' });
+  const snapshot = await service.freezeTaskScript(relative);
+  try {
+    await fs.writeFile(path.join(library, 'common.ecs'), 'FUNC f()\nPRINT "changed library"\nENDFUNC');
+    await service.request('scripts.save', { path: relative, text: 'PRINT "changed script"' });
+    const output = [];
+    const result = await service.runTaskScript(relative, { snapshot, onLog: text => output.push(text.trim()) });
+    assert.deepEqual(output, ['original library', 'original script']);
+    assert.ok(['unconfirmed', 'confirmed'].includes(result.controllerNeutral.status));
+  } finally { await snapshot.close(); }
+  assert.throws(() => service.runTaskScript(relative, { snapshot }), /快照已失效/);
 });
 
 test('recording appends accepted manual transitions with waits and closes open buttons on pause', async t => {

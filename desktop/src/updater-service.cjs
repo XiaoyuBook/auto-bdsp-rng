@@ -108,7 +108,8 @@ async function download(fetchRelease, asset, destination, status, idleTimeoutMs)
 }
 
 function createUpdater({ app, userData, shell, dialog, log = () => {}, emit = () => {},
-  canInstallNow = () => true, fetchRelease = globalThis.fetch, launchHelper = spawnHelper,
+  activity, canInstallNow = () => true, fetchRelease = globalThis.fetch, launchHelper = spawnHelper,
+  quitForInstall = () => app.quit(),
   argv = process.argv, checkTimeoutMs = 8_000, downloadIdleMs = 60_000 }) {
   const directory = path.join(userData, 'updates');
   const preferences = path.join(directory, 'settings.json');
@@ -230,7 +231,14 @@ function createUpdater({ app, userData, shell, dialog, log = () => {}, emit = ()
   }
 
   async function installUpdate(parent) {
-    requireValid(packaged && canInstallNow() && !staging && !installing, '请结束当前任务后再安装更新。');
+    const assertIdle = () => {
+      const snapshot = activity?.getSnapshot();
+      requireValid(canInstallNow() && !snapshot?.busy,
+        snapshot?.blockers.length ? `请等待当前操作完成：${snapshot.blockers.map(blocker => blocker.label).join('、')}。`
+          : '请结束当前任务后再安装更新。');
+    };
+    requireValid(packaged && !staging && !installing, '当前无法安装更新。');
+    assertIdle();
     installing = (async () => {
       const ready = await readStaged();
       requireValid(ready, '请先下载并校验更新。');
@@ -238,11 +246,15 @@ function createUpdater({ app, userData, shell, dialog, log = () => {}, emit = ()
         message: `安装 ${ready.latest} 并重新启动？`, detail: '应用会退出并替换程序文件。新版若无法启动，将恢复当前版本。',
         buttons: ['退出并安装', '取消'], defaultId: 1, cancelId: 1, noLink: true });
       if (selection.response !== 0) return { ok: false, cancelled: true };
-      requireValid(canInstallNow(), '请结束当前任务后再安装更新。');
+      assertIdle();
+      const reservation = activity?.acquireExclusive('install');
+      requireValid(!reservation || reservation.ok, '请等待当前操作完成后再安装更新。');
       const stage = path.join(directory, `stage-${ready.token}`, 'payload');
-      await prepareOperations(install, stage, ready);
-      await fsp.mkdir(locations.work);
+      let ownsWork = false;
       try {
+        await prepareOperations(install, stage, ready);
+        await fsp.mkdir(locations.work);
+        ownsWork = true;
         const journal = { ...ready, begun: 0, owner: process.pid, phase: 'prepared' };
         await writeJson(locations.journal, journal);
         const next = { phase: 'installing', latest: ready.latest, mode: ready.mode };
@@ -251,11 +263,13 @@ function createUpdater({ app, userData, shell, dialog, log = () => {}, emit = ()
         if (Number.isInteger(pid) && pid > 0) await writeJson(locations.journal, { ...journal, owner: pid });
         setStatus(next);
       } catch (error) {
-        await fsp.rm(locations.work, { recursive: true, force: true });
-        await writeJson(locations.status, { phase: 'error', message: error.message });
+        try {
+          if (ownsWork) await fsp.rm(locations.work, { recursive: true, force: true });
+          await writeJson(locations.status, { phase: 'error', message: error.message });
+        } finally { reservation?.release(); }
         throw error;
       }
-      setImmediate(() => app.quit());
+      setImmediate(() => quitForInstall());
       return { ok: true };
     })();
     try { return await installing; }
@@ -285,24 +299,72 @@ function createUpdater({ app, userData, shell, dialog, log = () => {}, emit = ()
     return false;
   }
 
+  let trialTask;
+  let trialConfirmed = false;
+  const isTrial = () => Boolean(journalToConfirm && !trialConfirmed);
+
+  function runTrialHealthCheck({ waitRendererReady, checkIpcRoundTrip, checkRuntimeHandshake,
+    checkAutomationCapabilities, timeoutMs = 24_000 } = {}) {
+    if (!journalToConfirm) return Promise.resolve(true);
+    if (trialTask) return trialTask;
+    trialTask = Promise.resolve().then(async () => {
+      const journal = journalToConfirm;
+      const abort = new AbortController();
+      let timer;
+      let step = '渲染器初始化';
+      try {
+        setStatus({ phase: 'trialChecking', latest: current, mode: journal.mode, message: '正在验证新版运行环境。' });
+        const deadline = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const error = new Error('检查超时');
+            abort.abort(error);
+            reject(error);
+          }, timeoutMs);
+        });
+        const checks = async () => {
+          for (const [label, check] of [
+            ['渲染器初始化', waitRendererReady], ['桌面 IPC 往返', checkIpcRoundTrip],
+            ['原生运行时握手', checkRuntimeHandshake], ['自动化协议能力', checkAutomationCapabilities],
+          ]) {
+            abort.signal.throwIfAborted();
+            step = label;
+            requireValid(typeof check === 'function', '未提供检查');
+            requireValid(await check(abort.signal) !== false, '检查未通过');
+          }
+        };
+        await Promise.race([checks(), deadline]);
+        abort.signal.throwIfAborted();
+        clearTimeout(timer);
+        step = '写入新版确认记录';
+        await writeJson(locations.marker, { token: journal.token });
+      } catch (error) {
+        const message = `新版试运行失败（${step}）：${error.message ?? error}`;
+        try { await writeJson(locations.trialFailure, { token: journal.token, message }); }
+        catch (writeError) { log('warn', `无法保存新版试运行诊断：${writeError.message}`); }
+        try { setStatus({ phase: 'error', latest: current, mode: journal.mode, message }); }
+        finally { app.quit(); }
+        return false;
+      } finally { clearTimeout(timer); }
+      trialConfirmed = true;
+      setStatus({ phase: 'updated', latest: current, mode: journal.mode, message: '更新已完成。' });
+      return true;
+    });
+    return trialTask;
+  }
+
   async function startup(parent) {
-    if (started) return;
+    if (started || journalToConfirm) return;
     started = true;
     try {
-      if (journalToConfirm) {
-        await writeJson(locations.marker, { token: journalToConfirm.token });
-        setStatus({ phase: 'updated', latest: current, mode: journalToConfirm.mode, message: '更新已完成。' });
-      } else {
-        const durable = await getStatus();
-        if (durable.phase === 'rolledBack') {
-          setStatus(durable);
-          await dialog.showMessageBox(parent, { type: 'warning', title: '更新已回滚', message: durable.message });
-        } else if (durable.phase === 'installing') {
-          const ready = await readStaged();
-          setStatus(ready ? { phase: 'staged', latest: ready.latest, mode: ready.mode, progress: 1 } : defaults);
-        }
+      const durable = await getStatus();
+      if (durable.phase === 'rolledBack') {
+        setStatus(durable);
+        await dialog.showMessageBox(parent, { type: 'warning', title: '更新已回滚', message: durable.message });
+      } else if (durable.phase === 'installing') {
+        const ready = await readStaged();
+        setStatus(ready ? { phase: 'staged', latest: ready.latest, mode: ready.mode, progress: 1 } : defaults);
       }
-      if (!packaged || !(await getSettings()).autoCheck || journalToConfirm) return;
+      if (!packaged || !(await getSettings()).autoCheck) return;
       const result = await checkUpdate();
       if (!result.hasUpdate || parent?.isDestroyed?.()) return;
       const selection = await dialog.showMessageBox(parent, { type: 'info', title: '发现新版本',
@@ -334,7 +396,7 @@ function createUpdater({ app, userData, shell, dialog, log = () => {}, emit = ()
     }
   }
 
-  return { request, beforeStartup, startup };
+  return { request, beforeStartup, startup, isTrial, runTrialHealthCheck };
 }
 
 module.exports = { createUpdater, releasePlan };

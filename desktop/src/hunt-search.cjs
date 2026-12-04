@@ -1,4 +1,5 @@
 const { prepareFilter } = require('../static-jobs.cjs');
+const { candidateRowId } = require('./candidate-archive.cjs');
 const { targets, natures, characteristics } = require('../static-data/pokefinder-bdsp.json');
 
 const byId = new Map(targets.map(target => [target.speciesId, target]));
@@ -29,7 +30,7 @@ function createHuntSearch({ client, config, nativeConfig, profile }) {
   if (!encounter) throw new Error('定点目标不存在。');
   const groupFilters = config.target.groups.map(prepareFilter);
   const settings = nativeConfig.parameters;
-  return async function search({ seed, reverse, lead, nature, batchStart }, signal, onBatch) {
+  return async function search({ seed, reverse, lead, nature, batchStart, searchId }, signal, onBatch) {
     signal.throwIfAborted();
     const [seed0, seed1] = seed.pair;
     const center = reverse?.target.raw_target_advances;
@@ -75,8 +76,19 @@ function createHuntSearch({ client, config, nativeConfig, profile }) {
             if (matchedGroups.length) matching.push({ ...row, matchedGroups });
           }
         }
-        if (!reverse && matching.length) onBatch?.(matching, source);
-        if (paged) return { rows: matching, next: start + BATCH_SIZE <= end ? start + BATCH_SIZE : null };
+        let archiveStart;
+        if (!reverse && matching.length) {
+          const placement = onBatch?.(matching, source, { searchId });
+          archiveStart = placement?.start;
+          if (searchId !== undefined && Number.isSafeInteger(archiveStart)) {
+            for (const [index, row] of matching.entries()) {
+              row.snapshotRowId = candidateRowId({ adv: row.advances, pid: row.pid, ec: row.ec, species: encounter.speciesId,
+                source: source === 'sync' ? 'sync' : 'normal' }, archiveStart + index, placement.snapshotId);
+            }
+          }
+        }
+        if (paged) return { rows: matching, next: start + BATCH_SIZE <= end ? start + BATCH_SIZE : null,
+          ...(Number.isSafeInteger(archiveStart) && { archiveStart }) };
         for (const row of matching) rows.push(row);
       }
     }

@@ -81,6 +81,7 @@ test('native PokeFinder Turtwig reproduces the first ten complete fixture keys',
   const job = generate();
   assert.deepEqual(await job.completion, {
     type: 'static.progress', jobId: job.jobId, scanned: 10, range: 10, matched: 10, done: true,
+    appliedProfile: { version: 'BD', tid: 12345, sid: 54321 },
   });
   assert.equal(events[0].scanned, 0);
   const result = await page(jobs, job.jobId);
@@ -295,7 +296,7 @@ test('replacement, cancellation, and service close discard pending exports befor
   assert.deepEqual(await readdir(dir), ['existing.csv']);
 });
 
-test('closing during streaming preserves the previous file and removes the temporary output', async t => {
+test('closing during confirmed saving awaits atomically replacing the destination', async t => {
   const dir = await directory(t);
   const destination = path.join(dir, 'existing.csv');
   await writeFile(destination, 'original');
@@ -310,11 +311,16 @@ test('closing during streaming preserves the previous file and removes the tempo
       if (event.filename?.endsWith('.tmp')) return;
     }
   })();
-  const saving = jobs.export({ jobId: job.jobId, format: 'csv' });
+  const saving = jobs.export({ jobId: job.jobId, format: 'csv', operationId: 'confirmed-save' });
   await temporaryFile;
+  assert.equal(jobs.getBusyActivities().find(item => item.id === 'confirmed-save')?.stage, 'saving');
+  assert.deepEqual(jobs.cancelTransfer('confirmed-save'), { cancelled: false });
+  const nextJob = generate({ extraAdv: 0 });
+  await nextJob.completion;
+  assert.equal((await page(jobs, nextJob.jobId)).total, 1);
   await jobs.close();
-  assert.deepEqual(await saving, { cancelled: true });
-  assert.equal(await readFile(destination, 'utf8'), 'original');
+  assert.deepEqual(await saving, { path: destination, rows: 100_000 });
+  assert.match(await readFile(destination, 'utf8'), /\r\n99999,/);
   assert.deepEqual(await readdir(dir), ['existing.csv']);
 });
 
@@ -369,4 +375,64 @@ test('loads, replaces and deletes saved filter presets and prefers raw character
   assert.deepEqual(await restarted.savePreset(modified), [modified]);
   assert.deepEqual(await restarted.deletePreset({ name: saved.name }), []);
   assert.deepEqual(stored, []);
+});
+
+
+test('the 5,000,001st match rejects the scan and preserves the completed table', async t => {
+  const gate = deferred();
+  const { jobs, generate } = service(t, () => fake(async (_method, { initialAdvances, maxAdvances }) => {
+    if (initialAdvances === 10) await gate.promise;
+    const batch = new Array(maxAdvances + 1);
+    // Exercise the complete packing/scan path without leaving a test allocation
+    // behind for every generated native row.
+    batch[Symbol.iterator] = function* () {
+      const item = row(initialAdvances);
+      for (let index = 0; index < batch.length; index++) {
+        item.advances = initialAdvances + index;
+        yield item;
+      }
+    };
+    return batch;
+  }));
+  const first = generate({ extraAdv: 2 });
+  assert.equal((await first.completion).matched, 3);
+  const wide = generate({ initialAdv: 10, extraAdv: 5_000_000 });
+  assert.equal((await page(jobs, first.jobId)).total, 3);
+  assert.ok(jobs.getBusyActivities().find(item => item.id === wide.jobId));
+  gate.resolve();
+  const failure = await wide.completion;
+  assert.deepEqual(failure.errorDetails, { code: 'STATIC_RESULT_CAP_EXCEEDED', limit: 5_000_000, guidance: '请缩小搜索范围或增加筛选条件。' });
+  assert.equal(failure.scanned, 5_000_001);
+  assert.equal((await page(jobs, wide.jobId)).total, 0);
+  assert.equal((await page(jobs, first.jobId)).total, 3);
+  const cancelled = generate();
+  jobs.cancel(cancelled);
+  assert.equal((await cancelled.completion).cancelled, true);
+  assert.equal((await page(jobs, first.jobId)).total, 3);
+});
+
+test('exact PID filters by equality and the applied trainer/game metadata reaches page and transfers', async t => {
+  const dir = await directory(t);
+  const destination = path.join(dir, 'exact-pid.csv');
+  let calledProfile;
+  let clipboard;
+  const { jobs, generate } = service(t, () => fake(async (_method, options) => {
+    calledProfile = options.profile;
+    return [row(0, { pid: '0BADBEE0', ec: '0BADBEEF' }), row(1, { pid: '0BADBEEF' })];
+  }), async () => ({ canceled: false, filePath: destination }), { writeClipboard: text => { clipboard = text; } });
+  const profile = { version: 'SP', tid: 17, sid: 65_535 };
+  assert.throws(() => generate({ pid: 'BADBEEF' }), /8/);
+  assert.throws(() => generate({ profile: { sid: 65_536 } }), /SID/);
+  const job = generate({ extraAdv: 1, pid: '0badbeef', profile });
+  const completion = await job.completion;
+  const applied = { ...profile, pid: '0BADBEEF' };
+  assert.deepEqual(calledProfile, profile);
+  assert.deepEqual(completion.appliedProfile, applied);
+  const result = await page(jobs, job.jobId);
+  assert.deepEqual(result.appliedProfile, applied);
+  assert.deepEqual(result.rows.map(item => item.adv), [1]);
+  await jobs.copy({ jobId: job.jobId });
+  assert.match(clipboard, /\tSP\t17\t65535\t0BADBEEF\r\n$/);
+  await jobs.export({ jobId: job.jobId, format: 'csv' });
+  assert.match(await readFile(destination, 'utf8'), /,SP,17,65535,0BADBEEF\r\n$/);
 });

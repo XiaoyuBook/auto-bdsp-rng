@@ -144,14 +144,27 @@ function prepareQuery(query) {
   } else {
     lead = option(q.lead, { none: 255 }, '队首');
   }
+  let pid;
+  if (q.pid !== undefined) {
+    pid = typeof q.pid === 'string' ? q.pid.trim().toUpperCase() : '';
+    if (!/^[0-9A-F]{8}$/.test(pid)) throw new Error('精确 PID 必须为 8 位十六进制字符。');
+  }
+  const inputProfile = q.profile === undefined ? {} : object(q.profile, '定点查询资料');
+  const version = inputProfile.version === undefined ? (target.version === 'SP' ? 'SP' : 'BD') : inputProfile.version;
+  if (version !== 'BD' && version !== 'SP') throw new Error('游戏版本必须为 BD 或 SP。');
+  if ((target.version === 'BD' || target.version === 'SP') && target.version !== version) throw new Error('当前游戏版本不包含该定点目标。');
+  const profile = { version,
+    tid: integer(inputProfile.tid === undefined ? 12345 : inputProfile.tid, 0, 65_535, 'TID'),
+    sid: integer(inputProfile.sid === undefined ? 54321 : inputProfile.sid, 0, 65_535, 'SID') };
+  const appliedProfile = Object.freeze({ ...profile, ...(pid !== undefined && { pid }) });
   const filter = prepareFilter(q.filter ?? {});
   const groups = q.groups ?? [];
   if (!Array.isArray(groups) || groups.length > MAX_GROUPS) throw new Error(`筛选条件组最多 ${MAX_GROUPS} 组。`);
   return {
-    target, initialAdvances, range: extraAdvances + 1, filter, groups: Array.from(groups, prepareFilter),
+    target, initialAdvances, range: extraAdvances + 1, filter, groups: Array.from(groups, prepareFilter), appliedProfile, pid: pid === undefined ? undefined : Number.parseInt(pid, 16),
     native: {
       seed0, seed1, offset, lead, target: target.speciesKey, filter: filter.native,
-      profile: { version: target.version === 'SP' ? 'SP' : 'BD', tid: 12345, sid: 54321 },
+      profile,
     },
   };
 }
@@ -172,9 +185,6 @@ class Results {
   }
 
   push(row, groups) {
-    if (this.size >= MAX_RESULTS) {
-      throw new Error('匹配结果超过 5,000,000 条，本次查询未保留结果。请缩小搜索范围或增加筛选条件。');
-    }
     const offset = (this.size % BATCH_SIZE) * WORDS;
     if (offset === 0) this.blocks.push(new Uint32Array(BATCH_SIZE * WORDS));
     const block = this.blocks[this.blocks.length - 1];
@@ -292,12 +302,14 @@ async function buildIndex(data, sort, isCurrent) {
   return order;
 }
 
-const EXPORT_HEADERS = ['Adv', '异色', '性格', '个性', 'HP', '攻击', '防御', '特攻', '特防', '速度', '特性', '性别', 'EC', 'PID', '身高', '体重'];
+const EXPORT_HEADERS = ['Adv', '异色', '性格', '个性', 'HP', '攻击', '防御', '特攻', '特防', '速度', '特性', '性别', 'EC', 'PID', '身高', '体重', 'Game Version', 'Trainer TID', 'Trainer SID', 'Exact PID'];
 
-function exportRow(row, separator) {
+function exportRow(row, separator, { version, tid, sid, pid }) {
+  const profile = [version, tid, sid, pid ?? ''];
+  if (!row) return [...new Array(EXPORT_HEADERS.length - profile.length).fill(''), ...profile].join(separator);
   const shiny = { none: '', star: '星闪', square: '方闪' }[row.shiny];
   const gender = { male: '♂', female: '♀', genderless: '-' }[row.gender];
-  const fields = [row.adv, shiny, row.nature, row.characteristic, ...row.ivs, row.ability, gender, row.ec, row.pid, row.height, row.weight];
+  const fields = [row.adv, shiny, row.nature, row.characteristic, ...row.ivs, row.ability, gender, row.ec, row.pid, row.height, row.weight, ...profile];
   if (separator === ',') return fields.map(value => /[",\r\n]/.test(value) ? `"${String(value).replaceAll('"', '""')}"` : value).join(separator);
   return fields.join(separator);
 }
@@ -316,7 +328,8 @@ function normalizePreset(value) {
 
 function createStaticJobs({ createClient, emit, showSaveDialog, writeClipboard,
   loadPresets = () => undefined, persistPresets = () => {} }) {
-  let current;
+  let activeJob;
+  let lastCompletedJob;
   let closed = false;
   let saving;
   let copying;
@@ -371,10 +384,11 @@ function createStaticJobs({ createClient, emit, showSaveDialog, writeClipboard,
   }
 
   function progress(job, fields = {}) {
-    if (closed || current !== job) return;
+    if (closed) return;
     emit({
       type: 'static.progress', jobId: job.id, scanned: job.scanned, range: job.query.range,
-      matched: job.data?.size ?? 0, done: job.status !== 'running', ...fields,
+      matched: job.data?.size ?? 0, done: job.status !== 'running',
+      ...fields,
     });
   }
 
@@ -392,11 +406,11 @@ function createStaticJobs({ createClient, emit, showSaveDialog, writeClipboard,
 
   async function scan(job) {
     await yieldNow();
-    if (job.status !== 'running' || current !== job || closed) return;
+    if (job.status !== 'running' || activeJob !== job || closed) return;
     const query = job.query;
     try {
       progress(job);
-      if (job.status !== 'running' || current !== job || closed) return;
+      if (job.status !== 'running' || activeJob !== job || closed) return;
       job.client = createClient();
       let lastProgress = Date.now();
       for (let scanned = 0; scanned < query.range;) {
@@ -405,7 +419,7 @@ function createStaticJobs({ createClient, emit, showSaveDialog, writeClipboard,
         const batch = await job.client.call('static.generate', {
           ...query.native, initialAdvances, maxAdvances: count - 1,
         }, 30_000);
-        if (job.status !== 'running' || current !== job || closed) return;
+        if (job.status !== 'running' || activeJob !== job || closed) return;
         if (!Array.isArray(batch) || batch.length > count) throw new Error('定点生成返回的结果无效。');
         let previousAdv = initialAdvances - 1;
         for (const row of batch) {
@@ -413,13 +427,20 @@ function createStaticJobs({ createClient, emit, showSaveDialog, writeClipboard,
             throw new Error('定点生成返回的推进帧无效。');
           }
           previousAdv = row.advances;
+          if (query.pid !== undefined && Number.parseInt(row.pid, 16) !== query.pid) continue;
           if (!query.filter.post(row)) continue;
           let matchedGroups = 0;
           for (let i = 0; i < query.groups.length; i++) {
             if (query.groups[i].matches(row)) matchedGroups |= 1 << i;
           }
           if (query.groups.length && !matchedGroups) continue;
-          if (job.data.size === MAX_RESULTS) job.scanned = row.advances - query.initialAdvances + 1;
+          if (job.data.size === MAX_RESULTS) {
+            job.scanned = row.advances - query.initialAdvances + 1;
+            const guidance = '请缩小搜索范围或增加筛选条件。';
+            const errorDetails = { code: 'STATIC_RESULT_CAP_EXCEEDED', limit: MAX_RESULTS, guidance };
+            const message = `匹配结果超过 ${MAX_RESULTS.toLocaleString('en-US')} 条，本次查询未保留结果。${guidance}`;
+            throw Object.assign(new Error(message), { errorDetails });
+          }
           job.data.push(row, matchedGroups);
         }
         scanned += count;
@@ -428,26 +449,29 @@ function createStaticJobs({ createClient, emit, showSaveDialog, writeClipboard,
         if (scanned < query.range && now - lastProgress >= PROGRESS_MS) {
           lastProgress = now;
           progress(job);
-          if (job.status !== 'running' || current !== job || closed) return;
+          if (job.status !== 'running' || activeJob !== job || closed) return;
         }
       }
       job.status = 'done';
-      progress(job);
+      lastCompletedJob = job;
+      activeJob = undefined;
+      progress(job, { appliedProfile: query.appliedProfile });
     } catch (error) {
-      if (job.status !== 'running' || current !== job || closed) return;
+      if (job.status !== 'running' || activeJob !== job || closed) return;
       job.status = 'error';
+      activeJob = undefined;
       job.data = undefined;
-      progress(job, { error: `PokeFinder：${error?.message ?? String(error)}` });
+      progress(job, { error: `PokeFinder：${error?.message ?? String(error)}`,
+        ...(error.errorDetails && { errorDetails: error.errorDetails }) });
     } finally {
       dispose(job);
     }
   }
 
   function cancelJob(job) {
-    if (saving?.job === job) saving.cancelled = true;
-    if (copying?.job === job) copying.cancelled = true;
     if (job?.status !== 'running') return;
     job.status = 'cancelled';
+    if (activeJob === job) activeJob = undefined;
     const matched = job.data.size;
     job.data = undefined;
     dispose(job, true);
@@ -456,26 +480,49 @@ function createStaticJobs({ createClient, emit, showSaveDialog, writeClipboard,
 
   function generate({ query } = {}) {
     if (closed) throw new Error('定点查询服务已关闭。');
-    if (current?.status === 'running') throw new Error('已有定点查询正在进行，请先取消。');
+    if (activeJob?.status === 'running') throw new Error('已有定点查询正在进行，请先取消。');
     if (closingClients.size >= 4) throw new Error('正在关闭多个定点运行时，请稍后重试。');
     const prepared = prepareQuery(query);
-    if (saving) saving.cancelled = true;
+    cancelTransfer(saving?.id);
+    cancelTransfer(copying?.id);
     const job = {
       id: randomUUID(), query: prepared, scanned: 0, status: 'running',
       data: new Results(prepared.target.speciesId),
     };
-    current = job;
-    void scan(job);
+    activeJob = job;
+    job.done = scan(job);
     return { jobId: job.id };
   }
 
   function cancel({ jobId } = {}) {
-    if (current && current.id === jobId) cancelJob(current);
+    if (activeJob?.id === jobId) cancelJob(activeJob);
+    for (const operation of [saving, copying]) {
+      if (operation?.job.id === jobId) cancelTransfer(operation.id);
+    }
+  }
+
+  function cancelTransfer(operationId) {
+    if (!operationId) return { cancelled: false };
+    const operation = [saving, copying].find(item => item?.id === operationId);
+    if (!operation || operation.stage !== 'preparing') return { cancelled: false };
+    operation.controller.abort();
+    return { cancelled: true };
+  }
+
+  function getBusyActivities() {
+    const job = activeJob;
+    const hasActiveJob = job && { id: job.id, kind: 'staticQuery', label: '定点查询', stage: 'running',
+      cancellable: true, cancel: () => cancelJob(job), done: job.done };
+    const transfers = [saving, copying].filter(operation => operation && !operation.controller.signal.aborted).map(operation => ({
+      id: operation.id, kind: 'export', label: operation === saving ? '导出定点结果' : '复制定点结果', stage: operation.stage,
+      cancellable: operation.stage === 'preparing', cancel: () => cancelTransfer(operation.id), done: operation.done,
+    }));
+    return hasActiveJob ? [hasActiveJob, ...transfers] : transfers;
   }
 
   async function sortedOrder(job, sort) {
     const key = `${sort.key}:${sort.dir}`;
-    const isCurrent = () => current === job && !closed;
+    const isCurrent = () => lastCompletedJob === job && !closed;
     // Keep at most one cached index and one builder, including during replacement.
     while (isCurrent()) {
       if (job.index?.key === key) return job.index.order;
@@ -501,14 +548,14 @@ function createStaticJobs({ createClient, emit, showSaveDialog, writeClipboard,
       throw new Error('定点查询排序参数无效。');
     }
     if (findPrefix !== undefined && (typeof findPrefix !== 'string' || findPrefix.length > 32)) throw new Error('查找前缀无效。');
-    const job = current;
-    const empty = { jobId, offset, total: 0, scanned: job?.id === jobId ? job.scanned : 0, rows: [] };
+    const job = lastCompletedJob;
+    const empty = { jobId, offset, total: 0, scanned: job?.id === jobId ? job.scanned : activeJob?.id === jobId ? activeJob.scanned : 0, rows: [] };
     if (closed || job?.id !== jobId || job?.status !== 'done') return empty;
     const data = job.data;
     const order = sort && sort.key !== 'adv' && sort.key !== 'species' ? await sortedOrder(job, sort) : undefined;
-    if (current !== job || closed) return empty;
+    if (lastCompletedJob !== job || closed) return empty;
     const at = i => order ? order[i] : sort?.key === 'adv' && sort.dir === -1 ? data.size - 1 - i : i;
-    const result = { ...empty, total: data.size };
+    const result = { ...empty, total: data.size, appliedProfile: job.query.appliedProfile };
     const prefix = findPrefix?.trim().toUpperCase();
     const decimalPrefix = prefix && /^(?:0|[1-9][0-9]{0,9})$/.test(prefix);
     const hexPrefix = prefix && /^[0-9A-F]{1,8}$/.test(prefix);
@@ -527,7 +574,7 @@ function createStaticJobs({ createClient, emit, showSaveDialog, writeClipboard,
         }
         if (result.foundIndex !== undefined) break;
         if (end < data.size) await yieldNow();
-        if (current !== job || closed) return empty;
+        if (lastCompletedJob !== job || closed) return empty;
       }
     }
     for (let i = offset; i < Math.min(data.size, offset + limit); i++) result.rows.push(data.at(at(i)));
@@ -536,7 +583,6 @@ function createStaticJobs({ createClient, emit, showSaveDialog, writeClipboard,
 
   async function writeExport(operation, destination, format) {
     const { job } = operation;
-    const cancelled = () => closed || operation.cancelled || current !== job;
     const separator = format === 'csv' ? ',' : '\t';
     const destinationPath = path.resolve(destination);
     const temp = path.join(path.dirname(destinationPath), `.static-${randomUUID()}.tmp`);
@@ -547,24 +593,20 @@ function createStaticJobs({ createClient, emit, showSaveDialog, writeClipboard,
       ownsTemp = true;
       const data = job.data;
       await file.writeFile(`${format === 'csv' ? '\uFEFF' : ''}${EXPORT_HEADERS.join(separator)}\r\n`, 'utf8');
+      if (!data.size) await file.writeFile(`${exportRow(undefined, separator, job.query.appliedProfile)}\r\n`, 'utf8');
       for (let start = 0; start < data.size; start += 1024) {
-        if (cancelled()) return { cancelled: true };
         let text = '';
-        for (let i = start; i < Math.min(data.size, start + 1024); i++) text += `${exportRow(data.at(i), separator)}\r\n`;
+        for (let i = start; i < Math.min(data.size, start + 1024); i++) text += `${exportRow(data.at(i), separator, job.query.appliedProfile)}\r\n`;
         await file.writeFile(text, 'utf8');
       }
       await file.sync();
       await file.close();
       file = undefined;
-      if (cancelled()) return { cancelled: true };
       // This rename is the commit point. The prior destination survives any
       // failure before or during it, including attempts to replace a directory.
       await rename(temp, destinationPath);
       ownsTemp = false;
       return { path: destination, rows: data.size };
-    } catch (error) {
-      if (cancelled()) return { cancelled: true };
-      throw error;
     } finally {
       try { await file?.close(); } finally {
         if (ownsTemp) await unlink(temp).catch(error => { if (error.code !== 'ENOENT') throw error; });
@@ -572,28 +614,38 @@ function createStaticJobs({ createClient, emit, showSaveDialog, writeClipboard,
     }
   }
 
-  async function exportResults({ jobId, format } = {}, parent) {
+  async function exportResults({ jobId, format, operationId = randomUUID() } = {}, parent) {
     if (format !== 'csv' && format !== 'txt') throw new Error('导出格式无效。');
-    const job = current;
+    const job = lastCompletedJob;
     if (closed || job?.id !== jobId || job?.status !== 'done') throw new Error('只有已完成的定点查询可以导出。');
     if (saving) throw new Error('已有定点结果正在导出。');
-    const operation = { job, cancelled: false };
+    if (typeof operationId !== 'string' || !operationId || operationId === copying?.id) throw new Error('导出标识无效。');
+    const operation = { id: operationId, job, stage: 'preparing', controller: new AbortController() };
     saving = operation;
-    try {
-      const result = await showSaveDialog(parent, {
-        defaultPath: `定点候选_${job.query.target.species}_${job.data.size}条.${format}`,
-        filters: [{ name: format === 'csv' ? 'CSV' : '文本', extensions: [format] }],
-      });
-      if (closed || operation.cancelled || current !== job || result?.canceled || !result?.filePath) return { cancelled: true };
-      operation.writing = writeExport(operation, result.filePath, format);
-      return await operation.writing;
-    } finally {
-      if (saving === operation) saving = undefined;
-    }
+    const { signal } = operation.controller;
+    let notifyCancelled;
+    const cancelled = new Promise(resolve => { notifyCancelled = () => resolve({ canceled: true }); });
+    signal.addEventListener('abort', notifyCancelled, { once: true });
+    operation.done = (async () => {
+      try {
+        const dialog = showSaveDialog(parent, {
+          defaultPath: `定点候选_${job.query.target.species}_${job.data.size}条.${format}`,
+          filters: [{ name: format === 'csv' ? 'CSV' : '文本', extensions: [format] }],
+        });
+        const result = await Promise.race([dialog, cancelled]);
+        if (closed || signal.aborted || result?.canceled || !result?.filePath) return { cancelled: true };
+        operation.stage = 'saving';
+        return await writeExport(operation, result.filePath, format);
+      } finally {
+        signal.removeEventListener('abort', notifyCancelled);
+        if (saving === operation) saving = undefined;
+      }
+    })();
+    return operation.done;
   }
 
-  async function copy({ jobId, adv } = {}) {
-    const job = current;
+  async function copy({ jobId, adv, operationId = randomUUID() } = {}) {
+    const job = lastCompletedJob;
     if (closed || job?.id !== jobId || job?.status !== 'done') throw new Error('只有已完成的定点查询可以复制。');
     if (copying) throw new Error('已有定点结果正在复制。');
     const data = job.data;
@@ -612,36 +664,46 @@ function createStaticJobs({ createClient, emit, showSaveDialog, writeClipboard,
       first = low;
       end = low + 1;
     }
-    const operation = { job, cancelled: false };
+    if (typeof operationId !== 'string' || !operationId || operationId === saving?.id) throw new Error('复制标识无效。');
+    const operation = { id: operationId, job, stage: 'preparing', controller: new AbortController() };
     copying = operation;
-    try {
-      let text = `${EXPORT_HEADERS.join('\t')}\r\n`;
-      for (let i = first; i < end; i++) {
-        text += `${exportRow(data.at(i), '\t')}\r\n`;
-        if (text.length > 32_000_000) throw new Error('定点结果超出剪贴板容量，请使用文件导出。');
-        if ((i - first + 1) % 1024 === 0) {
-          await yieldNow();
-          if (closed || operation.cancelled || current !== job) return { cancelled: true };
+    operation.done = (async () => {
+      try {
+        let text = `${EXPORT_HEADERS.join('\t')}\r\n`;
+        if (!data.size) text += `${exportRow(undefined, '\t', job.query.appliedProfile)}\r\n`;
+        for (let i = first; i < end; i++) {
+          text += `${exportRow(data.at(i), '\t', job.query.appliedProfile)}\r\n`;
+          if (text.length > 32_000_000) throw new Error('定点结果超出剪贴板容量，请使用文件导出。');
+          if ((i - first + 1) % 1024 === 0) {
+            await yieldNow();
+            if (operation.controller.signal.aborted) return { cancelled: true };
+          }
         }
+        writeClipboard(text);
+        return { rows: end - first };
+      } finally {
+        if (copying === operation) copying = undefined;
       }
-      writeClipboard(text);
-      return { rows: end - first };
-    } finally {
-      if (copying === operation) copying = undefined;
-    }
+    })();
+    return operation.done;
   }
 
   async function close() {
+    const job = activeJob;
+    const savedOperation = saving;
+    const copyOperation = copying;
     if (!closed) {
       closed = true;
-      if (saving) saving.cancelled = true;
-      if (current) cancelJob(current);
-      current = undefined;
+      cancelTransfer(savedOperation?.id);
+      cancelTransfer(copyOperation?.id);
+      if (job) cancelJob(job);
+      lastCompletedJob = undefined;
     }
-    await Promise.allSettled([...closingClients, ...sorting, saving?.writing, presetQueue]);
+    await Promise.allSettled([job?.done, savedOperation?.done, copyOperation?.done, ...closingClients, ...sorting, presetQueue]);
   }
 
-  return { generate, cancel, page, export: exportResults, copy, getPresets, savePreset, deletePreset, close };
+  return { generate, cancel, page, export: exportResults, copy, cancelTransfer, getBusyActivities,
+    getPresets, savePreset, deletePreset, close };
 }
 
 module.exports = { createStaticJobs, prepareFilter };

@@ -13,10 +13,10 @@ const labels = {
   deviceLost: '设备已断开', scriptError: '自动流程执行失败',
 };
 
-function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, now = Date.now, hasVideo = () => true }) {
+function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates = () => {}, candidateArchive, now = Date.now, hasVideo = () => true }) {
   let summary, last, phase = 'idle', baseAdv = 0, npc = 0, nextDelay = frozen.delay, nextStrategy = frozen.strategy;
-  let streamed = false, reverseIds = [];
-  let rows = new Map(), lockedId, lockedSource, guard, interval, terminalKind, timelineId = 0;
+  let streamed = false, lockedId, lockedSource, lockedCandidate, guard, interval, terminalKind, timelineId = 0;
+  let snapshot, lastReverse, pendingReverse, legacySearch = 0, seedEpoch = 0;
   const species = config.target.species;
   const threshold = frozen.shinyThresholdSec ?? config.shinyThresholdSec;
   const unchecked = threshold === 0 ? 'unknown' : 'notShiny';
@@ -40,10 +40,12 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
   function begin(number) {
     if (number <= round()) return;
     end(unchecked);
-    rows = new Map();
+    flushReverse();
+    finishSearch('completed');
+    snapshot = lastReverse = undefined;
+    legacySearch = seedEpoch = 0;
     streamed = false;
-    reverseIds = [];
-    lockedId = lockedSource = guard = interval = terminalKind = undefined;
+    lockedId = lockedSource = lockedCandidate = guard = interval = terminalKind = undefined;
     phase = 'idle';
     baseAdv = 0;
     npc = 0;
@@ -51,34 +53,94 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
       frozen: { ...frozen, delay: nextDelay, strategy: nextStrategy }, candidateCount: 0, warnings: [], researchCount: 0 };
     publishRound('round.started');
   }
-  function storeRows(items, flags, tags, removeTags = []) {
-    const added = items.map((row, index) => {
-      const syncSource = flags?.[index];
-      const entry = candidate(row, round(), species, syncSource === 'sync' ? [...tags, 'synced'] : tags);
-      const previous = rows.get(entry.id);
-      entry.tags = [...new Set([...(previous?.tags ?? []).filter(tag => !removeTags.includes(tag)), ...entry.tags])];
-      entry.syncSource = syncSource ?? previous?.syncSource;
-      entry.matchedGroups ??= previous?.matchedGroups;
-      rows.set(entry.id, entry);
+  function makeRow(row, source, tags = []) {
+    return { ...candidate(row, round(), species, source === 'sync' ? ['synced', ...tags] : tags), syncSource: source };
+  }
+  function announceSnapshot() {
+    if (candidateArchive && snapshot) emit({ type: 'search.snapshot', snapshot: structuredClone(snapshot) });
+  }
+  function clearLock() {
+    if (!lockedId && summary?.lockedAdv === undefined) return;
+    lockedId = lockedCandidate = lockedSource = undefined;
+    updateRound({ lockedAdv: undefined });
+    emit({ type: 'target.cleared', runId, round: round() });
+  }
+  function beginSearch(meta) {
+    if (!summary || !meta || snapshot?.searchId === meta.searchId) return;
+    flushReverse();
+    finishSearch('completed');
+    clearLock();
+    streamed = false;
+    lastReverse = undefined;
+    const snapshotId = `${runId}:${round()}:${meta.searchId}`;
+    const parentSnapshotId = meta.parentSearchId === undefined ? undefined : `${runId}:${round()}:${meta.parentSearchId}`;
+    const seed = meta.seed ?? { seed0: summary.seed0, seed1: summary.seed1 };
+    snapshot = { snapshotId, runId, round: round(), searchId: meta.searchId, seedEpoch: meta.seedEpoch,
+      kind: meta.mode, reason: meta.reason, parentSnapshotId, seed, createdAt: now(),
+      status: 'searching', rawCount: 0, reachableCount: 0 };
+    if (candidateArchive) snapshot = candidateArchive.begin(snapshot);
+    else if (meta.mode !== 'legacy') setCandidates({ runId, round: round(), rows: [], append: false });
+    updateRound({ candidateCount: 0, snapshotId, actualDelay: undefined,
+      ...(seed.seed0 && { seed0: seed.seed0, seed1: seed.seed1 }),
+      researchCount: summary.researchCount + Number(meta.mode === 'refilter') });
+    announceSnapshot();
+  }
+  function ensureLegacySearch() {
+    if (!snapshot || (snapshot.kind === 'legacy' && snapshot.seedEpoch !== seedEpoch)) {
+      beginSearch({ searchId: `legacy-${++legacySearch}`, seedEpoch, mode: 'legacy', parentSearchId: snapshot?.searchId });
+    }
+  }
+  function finishSearch(status, lockedRowId) {
+    if (!snapshot || snapshot.status !== 'searching') return;
+    snapshot = candidateArchive ? candidateArchive.finish(snapshot.snapshotId, { status, lockedRowId })
+      : { ...snapshot, status, ...(lockedRowId && { lockedRowId }) };
+    announceSnapshot();
+  }
+  function storeRows(items, flags, tags = [], reachable = false) {
+    const added = items.map((row, index) => ({ ...makeRow(row, flags?.[index], tags), reachable }));
+    const start = snapshot.rawCount;
+    if (candidateArchive) candidateArchive.append(snapshot.snapshotId, added);
+    else setCandidates({ runId, round: round(), rows: added, append: true });
+    snapshot.rawCount += added.length;
+    if (reachable) snapshot.reachableCount += added.length;
+    updateRound({ candidateCount: snapshot.rawCount });
+    return start;
+  }
+  function recordSearchBatch(items, syncSource, { searchId } = {}) {
+    if (!summary || !items.length) return;
+    if (searchId !== undefined && snapshot?.searchId !== searchId) return;
+    ensureLegacySearch();
+    if (snapshot.status !== 'searching') return;
+    streamed = true;
+    return { start: storeRows(items, items.map(() => syncSource)), snapshotId: snapshot.snapshotId };
+  }
+  function flushReverse(triggered = false, fallback) {
+    const batch = pendingReverse ?? fallback;
+    pendingReverse = undefined;
+    if (batch) return archiveReverse(batch.rows, batch.delays, triggered);
+  }
+  function archiveReverse(items, delays, triggered) {
+    ensureLegacySearch();
+    const matchKind = items.length === 1 ? 'unique' : items.length > 1 ? 'multiple' : 'none';
+    const rows = items.map(row => makeRow(row, lockedSource));
+    const evidence = candidateArchive.addEvidence(snapshot.snapshotId, { matchKind,
+      shinyGuardTriggered: triggered, delays, ...(snapshot.lockedRowId && { lockedRowId: snapshot.lockedRowId }), rows });
+    lastReverse = { evidenceId: evidence.evidenceId, candidate: evidence.rows[0] };
+    return evidence;
+  }
+  function legacyReverse(items) {
+    const matches = items.map(row => {
+      const entry = makeRow(row, lockedSource);
+      if (entry.id === lockedCandidate?.id) {
+        entry.tags = [...lockedCandidate.tags];
+        entry.matchedGroups ??= lockedCandidate.matchedGroups;
+      }
+      entry.tags.push('matched');
+      if (items.length === 1) entry.tags.push('unique');
       return entry;
     });
-    setCandidates({ runId, round: round(), rows: added, append: true });
-    return added;
-  }
-  function recordSearchBatch(items, syncSource) {
-    if (!summary || !items.length) return;
-    streamed = true;
-    storeRows(items, items.map(() => syncSource), []);
-    updateRound({ candidateCount: rows.size });
-  }
-  function clearReverseTags() {
-    const changed = reverseIds.map(id => {
-      const entry = rows.get(id);
-      const next = { ...entry, tags: entry.tags.filter(tag => !['matched', 'unique'].includes(tag)) };
-      rows.set(id, next);
-      return next;
-    });
-    if (changed.length) setCandidates({ runId, round: round(), rows: changed, append: true });
+    setCandidates({ runId, round: round(), rows: matches, append: true });
+    return matches;
   }
   function history(name, args = []) {
     const [a, b, c, d] = args;
@@ -88,21 +150,43 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
         const [seed0, seed1] = String(a).split(/\s+/);
         baseAdv = b;
         npc = c ?? 0;
-        return updateRound({ seed0, seed1 });
+        seedEpoch++;
+        flushReverse();
+        finishSearch('completed');
+        clearLock();
+        return updateRound({ seed0, seed1, snapshotId: undefined, candidateCount: 0 });
+      }
+      case 'search.begin': return beginSearch(a);
+      case 'search.batch': {
+        if (snapshot?.searchId !== a.searchId) return;
+        if (candidateArchive) snapshot = candidateArchive.markReachable(snapshot.snapshotId, a.start, a.mask) ?? snapshot;
+        else snapshot.reachableCount += Array.from(a.mask).filter(value => value === '1').length;
+        return;
+      }
+      case 'search.finish': {
+        if (snapshot?.searchId !== a.searchId) return;
+        return finishSearch(a.status, a.lockedRowId);
       }
       case 'candidates_found':
       case 'candidates_refiltered': {
+        ensureLegacySearch();
+        if (snapshot.kind !== 'legacy') return;
         const researched = name === 'candidates_refiltered';
-        const count = streamed ? summary.candidateCount : storeRows(a, c, []).length;
-        updateRound({ candidateCount: count, researchCount: summary.researchCount + Number(researched) });
+        if (researched || snapshot.status !== 'searching') {
+          beginSearch({ searchId: `legacy-${++legacySearch}`, seedEpoch, mode: 'legacy', parentSearchId: snapshot.searchId });
+        }
+        if (!streamed) storeRows(a, c, [], true);
+        if (researched) updateRound({ researchCount: summary.researchCount + 1 });
         return;
       }
       case 'reverse_result': {
-        clearReverseTags();
-        const matches = storeRows(a, a.map(() => lockedSource), a.length === 1 ? ['matched', 'unique'] : ['matched']);
-        reverseIds = matches.map(entry => entry.id);
-        if (b?.length === 1) updateRound({ actualDelay: b[0] });
-        timeline(`反查命中 ${matches.length} 个候选`, 'result', { matches: matches.length });
+        if (candidateArchive) {
+          flushReverse();
+          if (a.length === 1 && [1, 2].includes(a[0].shiny)) pendingReverse = { rows: a, delays: b };
+          else archiveReverse(a, b, false);
+        } else legacyReverse(a);
+        updateRound({ actualDelay: b?.length === 1 ? b[0] : undefined });
+        timeline(`反查命中 ${a.length} 个候选`, 'result', { matches: a.length });
         return;
       }
       case 'cycle_result':
@@ -111,13 +195,13 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
         if (!a) end(unchecked);
         if (Number.isInteger(d)) timeline(`本轮使用 delay ${d}`, 'result');
         return;
-      case 'cycle_no_candidate': return end('noCandidate');
+      case 'cycle_no_candidate': finishSearch('noCandidate'); return end('noCandidate');
       case 'cycle_restart':
         timeline(String(a), 'warn');
         return end(terminalKind ?? 'noCandidate');
       case 'target_missed':
         timeline('已错过目标触发帧', 'warn', { targetAdv: a, currentAdv: b });
-        lockedId = undefined;
+        clearLock();
         return;
       case 'starter_missed':
         terminalKind = 'starterMissed';
@@ -129,7 +213,10 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
     const value = message.progress;
     if (value.loop_index > round()) begin(value.loop_index);
     last = value;
-    if (value.reverse_unique_shiny && round()) guard = storeRows([value.reverse_unique_shiny], [lockedSource], ['matched', 'unique'])[0];
+    if (value.reverse_unique_shiny && round() && !guard) {
+      if (candidateArchive) guard = flushReverse(true, { rows: [value.reverse_unique_shiny] }).rows[0];
+      else guard = legacyReverse([value.reverse_unique_shiny])[0];
+    }
     if (typeof value.fixed_delay === 'number') nextDelay = value.fixed_delay;
     const nextPhase = value.starter_stage ? 'starterDialog' : value.activity_kind === 'recovery_capture' ? 'reseed' : phases[value.phase];
     if (nextPhase && (nextPhase !== phase || value.log_message) && round()) {
@@ -141,14 +228,27 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
     }
     if (value.locked_target?.state && round()) {
       lockedSource = value.locked_target.sync_source;
-      const entry = candidate(value.locked_target.state, round(), species, lockedSource === 'sync' ? ['synced'] : []);
-      if (entry.id !== lockedId) {
-        lockedId = entry.id;
-        const [locked] = storeRows([value.locked_target.state], [lockedSource], ['locked']);
-        updateRound({ lockedAdv: locked.adv });
-        emit({ type: 'target.locked', runId, round: round(), candidate: locked, researched: summary.researchCount > 0 });
+      const entry = makeRow(value.locked_target.state, lockedSource, ['locked']);
+      ensureLegacySearch();
+      const rowId = value.locked_target.state.snapshotRowId ?? snapshot.lockedRowId;
+      const id = candidateArchive ? rowId ?? entry.id : entry.id;
+      if (id !== lockedId) {
+        lockedId = id;
+        if (candidateArchive && rowId) lockedCandidate = candidateArchive.lock(snapshot.snapshotId, rowId) ?? entry;
+        else if (candidateArchive) {
+          lockedCandidate = entry;
+          // Legacy workers may publish their lock before a candidate payload.
+          // Keeping the lock card does not require duplicating candidate storage.
+        } else {
+          lockedCandidate = entry;
+          setCandidates({ runId, round: round(), rows: [entry], append: true });
+        }
+        updateRound({ lockedAdv: lockedCandidate.adv });
+        emit({ type: 'target.locked', runId, round: round(), snapshotId: candidateArchive ? snapshot.snapshotId : undefined,
+          candidate: lockedCandidate, researched: summary.researchCount > 0 });
       }
     }
+
     if ([value.current_advances, value.raw_target_advances, value.trigger_advances].every(Number.isFinite) && round()) {
       const advPerSec = Math.max(1, npc + 1) / 1.018;
       const remaining = value.remaining_to_trigger ?? value.trigger_advances - value.current_advances;
@@ -186,6 +286,8 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
     }
   }
   function report(result, reason) {
+    flushReverse();
+    finishSearch(result.status === 'stopped' ? 'cancelled' : result.status === 'failed' ? 'failed' : 'completed');
     const detail = reason?.message || result.message || '自动流程完成。';
     const nativeKind = last?.result_kind;
     let code = reason?.code;
@@ -211,6 +313,8 @@ function createHuntEvents({ runId, kind, config, frozen, emit, setCandidates, no
     timeline(detail, result.status === 'failed' ? 'error' : 'result');
     return { runId, round: round(), phase, code, title: labels[code] ?? labels.scriptError, detail, evidence,
       candidateIds: code === 'reverseGuard' && guard ? [guard.id] : [],
+      ...(code === 'reverseGuard' && guard?.snapshotId && { candidateRefs: [{ snapshotId: guard.snapshotId,
+        rowId: guard.rowId, evidenceId: lastReverse?.evidenceId }] }),
       suggestions: round() ? [{ label: '查看本轮记录', action: { kind: 'openRecord' } }] : [],
       ...(captured && { framePreserved: hasVideo() }), ...(typeof result.inputsStopped === 'boolean' && { inputsStopped: result.inputsStopped }) };
   }

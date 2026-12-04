@@ -79,6 +79,9 @@ async function testDevices({ main, ready, rpc, js, subscribe, waitFor, BrowserWi
   assert.equal((await waitVideo(preview)).frame.sourceId, sourceId);
   assert.deepEqual((await waitOverlay(preview, true)).overlay.matchRoi, roi);
   await assert.rejects(rpc(preview, 'devices.disconnectVideo', {}), /无权访问/);
+  await assert.rejects(rpc(preview, 'prefs.save', { previewShowRegions: false }), /无权访问/);
+  await assert.rejects(rpc(preview, 'task.stop', { runId: 'anything' }), /无权访问/);
+  await assert.rejects(rpc(preview, 'records.export', {}), /无权访问/);
   for (const window of [preview, main]) {
     const loaded = new Promise(resolve => window.webContents.once('did-finish-load', resolve));
     window.reload();
@@ -154,6 +157,37 @@ async function testDevices({ main, ready, rpc, js, subscribe, waitFor, BrowserWi
   await waitEvent(main, `e.type === 'device.status' && e.devices.easycon.status === 'connected'`, '伊机控重连');
   preview.close();
   console.log('PASS 主窗与预览同步切换源，旧帧失效，视频和伊机控均可重连');
+
+  await resetEvents(main);
+  await rpc(main, 'devices.connectVideo', { device: camera, api: 'mf' });
+  await waitVideo(main);
+  await rpc(main, 'capture.start', { configId: saved.id, mode: 'seed' });
+  await waitEvent(main, `e.type === 'capture.progress'`, '打开预览前的手动捕获');
+  await js(main, 'window.desktop.openPreview()');
+  const firstPreview = await waitFor(() => BrowserWindow.getAllWindows().find(window => window !== main), '捕获期间独立预览');
+  await waitFor(() => js(firstPreview, `Boolean(window.desktop && location.hash === '#/preview')`), '首个预览加载');
+  const captureStopped = [];
+  const originalSend = main.webContents.send.bind(main.webContents);
+  main.webContents.send = (channel, value) => {
+    if (channel === 'backend:event' && value.event.type === 'capture.result') captureStopped.push(value.event);
+    return originalSend(channel, value);
+  };
+  const dismissed = new Promise(resolve => firstPreview.once('closed', resolve));
+  firstPreview.close();
+  await dismissed;
+  assert.ok(!main.isDestroyed());
+  assert.equal(captureStopped.length, 0);
+  main.show();
+  main.focus();
+  await js(main, 'window.desktop.openPreview()');
+  const secondPreview = await waitFor(() => BrowserWindow.getAllWindows().find(window => window !== main), '重新打开预览');
+  await waitFor(() => js(secondPreview, `Boolean(window.desktop && location.hash === '#/preview')`), '第二个预览加载');
+  const windowsClosed = Promise.all([main, secondPreview].map(window => new Promise(resolve => window.once('closed', resolve))));
+  main.close();
+  await windowsClosed;
+  assert.equal(captureStopped.length, 1);
+  assert.equal(captureStopped[0].ok, false);
+  console.log('PASS 关闭独立预览时保留捕获，主窗退出时停止捕获并关闭独立预览');
 }
 
 async function testOcrDrag({ main, preview, js, rpc, waitFor, sourceId, sourceWidth, sourceHeight }) {

@@ -1,6 +1,6 @@
 import { useSyncExternalStore, useRef, useCallback } from 'react';
 import type {
-  AcceptedCapture, CaptureLive, CaptureMode, CaptureResult, ControllerOutput, Preferences, UpdateStatus, Backend, BackendEvent, Candidate, Devices, FixAction, LogEntry, LoopMode, NamingResult, Phase, PreflightItem,
+  ActivitySnapshot, LogSettings, SearchSnapshot, PreflightResult, AcceptedCapture, CaptureLive, CaptureMode, CaptureResult, ControllerOutput, Preferences, UpdateStatus, Backend, BackendEvent, Candidate, Devices, FixAction, LogEntry, LoopMode, NamingResult, Phase, PreflightItem,
   PreviewFrame, Progress, Rect, RoundSummary, ScriptRunState, SeedConfig, StartPoint, VideoState, StopReport, TaskKind, TemplateDraft, TimelineItem, VideoOverlay,
 } from './contract/types';
 
@@ -20,11 +20,11 @@ export interface TaskView {
   startPoint: StartPoint;
   loop: LoopMode;
   startedAt: number;
-  /** running：运行中；stopping：已请求停止，等待后端确认；stopped：已收到停止确认 */
-  status: 'running' | 'stopping' | 'stopped';
+  status: 'preparing' | 'running' | 'cancelling' | 'releasing' | 'stopped';
   /** 用户点击停止后、后端回执前的本地标记 */
   stopRequestedAt?: number;
   stopConfirmed?: boolean;
+  stopOrigin?: 'preparing' | 'running';
   round: number;
   phase: Phase;
   phaseLabel: string;
@@ -33,6 +33,7 @@ export interface TaskView {
   phaseSince: number;
   progress?: Progress & { receivedAt: number; waitStartAdv: number };
   locked?: Candidate;
+  searchSnapshot?: SearchSnapshot;
   researched?: boolean;
   summary?: RoundSummary;
   timeline: TimelineItem[];
@@ -111,6 +112,8 @@ export interface AppState {
   preferences: Preferences | null;
   controllerOutput: ControllerOutput | null;
   updateStatus: UpdateStatus;
+  activity: ActivitySnapshot;
+  logSettings?: LogSettings;
   staticProgress: Record<string, Extract<BackendEvent, { type: 'static.progress' }>>;
   nav: Nav;
   framing: Framing | null;
@@ -157,6 +160,7 @@ const initial: AppState = {
   preferences: null,
   controllerOutput: null,
   updateStatus: { phase: 'idle' },
+  activity: { busy: false, mode: 'normal', blockers: [] },
   staticProgress: {},
   nav: { page: 'hunt', seq: 0 },
   framing: null,
@@ -381,15 +385,24 @@ export function closeFraming() {
   cancelEyeCanvas();
 }
 
+export function preflightItems(result: PreflightResult, requestId: string, configRevision: number): PreflightItem[] | undefined {
+  if (Array.isArray(result)) return result;
+  if (result.requestId === requestId && result.configRevision === configRevision) return result.items;
+}
+
+export function taskStopping(task: TaskView) {
+  return task.status === 'cancelling' || task.status === 'releasing';
+}
+
 export async function stopTask() {
   const t = state.task;
-  if (!t || t.status !== 'running') return;
-  setState((s) => ({ task: s.task && { ...s.task, status: 'stopping', stopRequestedAt: Date.now() } }));
+  if (!t || (t.status !== 'running' && t.status !== 'preparing')) return;
+  setState(() => ({ task: { ...t, status: 'cancelling', stopOrigin: t.status === 'preparing' ? 'preparing' : 'running', stopRequestedAt: Date.now() } }));
   try {
     await api().request('task.stop', { runId: t.runId });
   } catch (e) {
-    if (state.task?.runId === t.runId && state.task.status === 'stopping' && !state.task.stopConfirmed) {
-      setState((s) => ({ task: { ...s.task!, status: 'running', stopRequestedAt: undefined } }));
+    if (state.task?.runId === t.runId && state.task.status === 'cancelling' && !state.task.stopConfirmed) {
+      setState((s) => ({ task: { ...s.task!, status: t.status, stopRequestedAt: undefined, stopOrigin: undefined } }));
       toast('停止请求失败：' + String(e), 'error');
     }
   }
@@ -427,6 +440,10 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       return { controllerOutput: { buttons: e.buttons, sticks: e.sticks } };
     case 'app.updateStatus':
       return { updateStatus: e.status };
+    case 'app.activity':
+      return { activity: e.activity };
+    case 'logs.settings':
+      return { logSettings: e.settings };
     case 'frame.clear':
       return { frame: null, overlay: {} };
     case 'frame':
@@ -441,11 +458,13 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
     }
     case 'preflight':
       return { preflight: { ...s.preflight, [e.task === 'starter' ? 'hunt' : e.task]: e.items } };
+    case 'run.preparing':
     case 'run.started':
+      if (s.task?.runId === e.runId && (taskStopping(s.task) || s.task.status === 'stopped')) return {};
       return {
         task: {
-          runId: e.runId, kind: e.kind, startPoint: e.startPoint, loop: e.loop, startedAt: e.startedAt, status: 'running',
-          round: 1, phase: 'idle', phaseLabel: '准备中', phaseSince: Date.now(), timeline: [], history: [],
+          runId: e.runId, kind: e.kind, startPoint: e.startPoint, loop: e.loop, startedAt: e.startedAt, status: e.type === 'run.preparing' ? 'preparing' : 'running',
+          round: e.type === 'run.preparing' ? 0 : 1, phase: 'idle', phaseLabel: '准备中', phaseSince: Date.now(), timeline: [], history: [],
         },
       };
     case 'round.started': {
@@ -453,7 +472,7 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       if (!t || t.runId !== e.summary.runId) return {};
       const history = t.summary && t.summary.round !== e.summary.round ? [...t.history.filter((h) => h.round !== t.summary!.round), t.summary] : t.history;
       return {
-        task: { ...t, round: e.summary.round, summary: e.summary, timeline: [], locked: undefined, researched: false, progress: undefined, capture: undefined, naming: undefined, tidMatches: undefined, history },
+        task: { ...t, round: e.summary.round, summary: e.summary, timeline: [], locked: undefined, searchSnapshot: undefined, researched: false, progress: undefined, capture: undefined, naming: undefined, tidMatches: undefined, history },
       };
     }
     case 'round.updated': {
@@ -484,9 +503,23 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       if (!t || t.runId !== e.item.runId || t.round !== e.item.round) return {};
       return { task: { ...t, timeline: [...t.timeline, e.item] } };
     }
+    case 'search.snapshot': {
+      const t = s.task;
+      const snapshot = e.snapshot;
+      if (!t || t.runId !== snapshot.runId || t.round !== snapshot.round) return {};
+      const changedSnapshot = t.searchSnapshot?.snapshotId !== snapshot.snapshotId;
+      return { task: { ...t, searchSnapshot: snapshot, ...(changedSnapshot && { locked: undefined, researched: false }) } };
+    }
+    case 'target.cleared': {
+      const t = s.task;
+      if (!t || t.runId !== e.runId || t.round !== e.round) return {};
+      return { task: { ...t, locked: undefined, researched: false, progress: undefined,
+        summary: t.summary && { ...t.summary, lockedAdv: undefined } } };
+    }
     case 'target.locked': {
       const t = s.task;
       if (!t || t.runId !== e.runId) return {};
+      if (t.round !== e.round || (e.snapshotId && e.snapshotId !== t.searchSnapshot?.snapshotId)) return {};
       return { task: { ...t, locked: e.candidate, researched: e.researched } };
     }
     case 'naming.result': {
@@ -499,10 +532,11 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       if (!t || t.runId !== e.runId || t.round !== e.round || t.status === 'stopped') return {};
       return { task: { ...t, tidMatches: e.matches } };
     }
+    case 'run.releasing':
     case 'run.stopping': {
       const t = s.task;
       if (!t || t.runId !== e.runId || t.status === 'stopped') return {};
-      return { task: { ...t, status: 'stopping', stopConfirmed: true, stopRequestedAt: t.stopRequestedAt ?? Date.now() } };
+      return { task: { ...t, status: e.type === 'run.releasing' || t.status === 'running' || t.status === 'releasing' || t.stopOrigin === 'running' ? 'releasing' : 'cancelling', stopConfirmed: true, stopRequestedAt: t.stopRequestedAt ?? Date.now() } };
     }
     case 'run.stopped': {
       const t = s.task;

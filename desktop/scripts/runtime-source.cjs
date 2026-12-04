@@ -17,7 +17,7 @@ function readRuntimePatch() {
   const directory = path.join(desktop, 'runtime-patches');
   const base = path.join(directory, patchName);
   if (!fs.lstatSync(base, { throwIfNoEntry: false })) return null;
-  const extensions = ['script-compat.patch', 'video-compat.patch'];
+  const extensions = ['script-compat.patch', 'video-compat.patch', 'controller-compat.patch'];
   const names = [patchName, ...extensions.filter(name => fs.existsSync(path.join(directory, name)))];
   const patches = names.map(name => {
     const file = requirePath(path.join(directory, name), 'file');

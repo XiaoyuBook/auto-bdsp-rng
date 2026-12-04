@@ -261,7 +261,8 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
     }
     return { config, delay: resolved, samples: effectiveSamples };
   }
-  async function inspect(input, { validateScripts = false, signal } = {}) {
+  async function inspect(input, { validateScripts = false, signal, assertCurrent = () => signal?.throwIfAborted() } = {}) {
+    assertCurrent();
     const config = structuredClone(input ?? {});
     const items = [];
     const video = getVideo?.();
@@ -341,6 +342,7 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
       return checkItem(items, { id, group: 'seed', label, fix: { kind: 'editSeedConfig', configId: configId ?? '' } }, async () => {
         if (!configId) throw new Error('请选择 Seed 配置。');
         const saved = await seedConfig?.get(configId);
+        assertCurrent();
         return { value: projectBlink(saved, video, options), detail: `${saved.id}${options.starter ? '（御三家固定）' : ''}` };
       });
     }
@@ -358,6 +360,7 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
         const relative = scriptPath(selected[slot]);
         if (relative.startsWith(STARTER_PREFIX)) throw new Error('所选脚本必须来自用户脚本目录。');
         const text = scriptText((await scripts.request('scripts.read', { path: relative })).text);
+        assertCurrent();
         if (!text.trim()) throw new Error('所选脚本没有内容。');
         if (nativeSlot === 'advance' && scriptParameter(text, '_目标帧数') === undefined) throw new Error('过帧脚本缺少 _目标帧数 参数。');
         let flash;
@@ -366,6 +369,7 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
           if ([481, 488].includes(config.target?.species)) fixedScriptValue(text, '_瞬移精灵槽位', true);
         }
         if (validateScripts && scripts?.validateTaskScript) await scripts.validateTaskScript(relative, { text, signal });
+        assertCurrent();
         if (flash !== undefined) scriptWaitFrames = flash;
         return { value: { path: relative, text }, detail: relative };
       });
@@ -378,8 +382,10 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
           signal?.throwIfAborted();
           const relative = STARTER_PREFIX + filename;
           const text = scriptText(await readStarterScript(starterRoot, filename));
+          assertCurrent();
           if (!text.trim()) throw new Error(`内置御三家脚本 ${filename} 没有内容。`);
           if (validateScripts && scripts?.validateTaskScript) await scripts.validateTaskScript(relative, { text, signal });
+          assertCurrent();
           entries.push([slot, { path: relative, text }]);
         }
         return { value: Object.fromEntries(entries), detail: '已绑定内置测种和反查脚本' };
@@ -429,10 +435,11 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
     if (requiredOcr.length && validateScripts && ensureOcr && !items.some(item => item.required && item.status === 'missing')) {
       await checkItem(items, { id: 'ocr.runtime', group: 'ocr', label: 'OCR 运行时', fix: { kind: 'openOcr' } }, async () => {
         await ensureOcr();
+        assertCurrent();
         return { detail: '已就绪' };
       });
     }
-    signal?.throwIfAborted();
+    assertCurrent();
     const missing = items.filter(item => item.required && item.status === 'missing');
     if (missing.length) return { items, missing };
     const currentVideo = getVideo?.();
@@ -467,7 +474,7 @@ function createHuntConfig({ seedConfig, getVideo, getDevices = () => ({}), scrip
 
   return {
     resolveDelay,
-    async preflight(config) { return (await inspect(config)).items; },
+    async preflight(config, options) { return (await inspect(config, options)).items; },
     async prepare(config, options = {}) {
       const output = await inspect(config, { ...options, validateScripts: true });
       if (output.missing.length) {

@@ -3,10 +3,12 @@ const { performance } = require('node:perf_hooks');
 const { setImmediate: yieldTurn, setTimeout: wait } = require('node:timers/promises');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { mergeNeutral, neutralReceipt } = require('./automation-controller.cjs');
 
 const MAX_RANGE = 1_000_000_000;
 const MAX_DELAY = 1_000_000_000;
 const MAX_ROUNDS = 9_999;
+const MAX_CAPTURE_RETRIES = 99;
 const CHECKPOINT_SPAN = 1_024;
 const MAX_SORT_ROWS = 2_000_000;
 const MAX_INLINE_MATCHES = 10_000;
@@ -36,7 +38,7 @@ function inRange(value, min, max) {
 
 function normalizeConfig(value) {
   if (!value || typeof value !== 'object') throw new Error('TID 配置无效。');
-  const { targets, range, delay, start, loop, scripts, seedConfigId } = value;
+  const { targets, range, delay, start, loop, scripts, seedConfigId, captureRetries = 0 } = value;
   if (!Array.isArray(targets) || targets.length > 1_000_000) throw new Error('Display TID 目标池无效。');
   const pool = targets.map(target => {
     const number = typeof target === 'string' && /^\d{1,6}$/.test(target.trim()) ? Number(target) : target;
@@ -46,11 +48,12 @@ function normalizeConfig(value) {
   if (!inRange(range, 0, MAX_RANGE)) throw new Error('搜索范围必须是 0–1,000,000,000 帧。');
   if (!inRange(delay, 0, MAX_DELAY)) throw new Error('Delay 必须是 0–1,000,000,000 帧。');
   if (start !== 'script' && start !== 'capture') throw new Error('TID 起点无效。');
+  if (!inRange(captureRetries, 0, MAX_CAPTURE_RETRIES)) throw new Error('测种重试次数必须是 0–99。');
   if (!['once', 'count', 'infinite'].includes(loop?.kind) || (loop.kind === 'count' && !inRange(loop.count, 1, MAX_ROUNDS))) {
     throw new Error('循环次数必须是 1–9,999。');
   }
   return {
-    targets: [...new Set(pool)], seedConfigId: typeof seedConfigId === 'string' ? seedConfigId : '', range, delay, start,
+    targets: [...new Set(pool)], seedConfigId: typeof seedConfigId === 'string' ? seedConfigId : '', range, delay, start, captureRetries,
     loop: loop.kind === 'count' ? { kind: loop.kind, count: loop.count } : { kind: loop.kind },
     scripts: { seed: validScriptId(scripts?.seed), naming: validScriptId(scripts?.naming) },
   };
@@ -218,9 +221,13 @@ function rowMatchCount(rows) {
   return rows.matchCount ?? rows.matches.length;
 }
 
+function sortMetadata(viewTotal) {
+  return { viewTotal, nonAdvSortLimit: MAX_SORT_ROWS, canSortNonAdv: viewTotal <= MAX_SORT_ROWS };
+}
+
 function rowMetadata(rows) {
   const targetAdv = rows.matches[0]?.adv;
-  return { total: rows.total, matches: rows.matches.map(match => match.adv), matchCount: rowMatchCount(rows),
+  return { total: rows.total, matches: rows.matches.map(match => match.adv), matchCount: rowMatchCount(rows), ...sortMetadata(rows.total),
     ...(targetAdv !== undefined && { targetAdv }) };
 }
 
@@ -253,9 +260,10 @@ function codedError(code, message) {
 function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyCon, getSeedConfig, getScript,
   acquireRun = () => () => {}, clock = defaultClock, searchRows = generateRows,
   loadConfig = () => undefined, persistConfig = () => {}, recoverZoom,
-  showSaveDialog, writeClipboard }) {
+  activity, getDeviceGenerations = () => ({}), prepareBlink, freezeTaskScript,
+  showSaveDialog, writeClipboard, fileSystem = fs }) {
   let active;
-  let starting = false;
+  let starting;
   let closed = false;
   let cachedConfig;
   let loadedConfig;
@@ -265,6 +273,7 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
   const sortCaches = new WeakMap();
   let manualTable;
   let tableGeneration;
+  const tableJobs = new Map();
   let transfer;
 
   function lookupRows({ tableId, runId, round }) {
@@ -279,22 +288,35 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
     const seed = normalizeSeed({ seed0, seed1, adv, measuredAt }, wallNow);
     if (measuredAt !== undefined) seed.wallTime = seed.measuredAt;
     const id = randomUUID();
-    tableGeneration?.abort();
-    const generation = new AbortController();
-    tableGeneration = generation;
-    try {
-      const rows = await generateRows(seed, config, { signal: generation.signal });
-      generation.signal.throwIfAborted();
-      if (transfer?.rows === manualTable?.rows) transfer?.controller.abort();
-      manualTable = { id, rows };
-      return { tableId: id, ...rowMetadata(rows) };
-    } finally {
-      if (tableGeneration === generation) tableGeneration = undefined;
-    }
+    tableGeneration?.cancel();
+    const controller = new AbortController();
+    const job = { id, kind: 'tidBuild', stage: 'running', label: '生成 TID 表', cancellable: true, cancel: () => controller.abort() };
+    const release = activity?.register(job);
+    tableJobs.set(id, job);
+    tableGeneration = job;
+    const { signal } = controller;
+    job.done = (async () => {
+      try {
+        const rows = await generateRows(seed, config, { signal });
+        signal.throwIfAborted();
+        if (transfer && transfer.rows === manualTable?.rows && transfer.stage !== 'saving') transfer.cancel();
+        manualTable = { id, rows };
+        return { tableId: id, ...rowMetadata(rows) };
+      } finally {
+        if (tableGeneration === job) tableGeneration = undefined;
+        tableJobs.delete(id);
+        release?.();
+      }
+    })();
+    return job.done;
   }
 
   async function sortRows(rows, total, sort, onlyTargets) {
-    if (total > MAX_SORT_ROWS) throw new Error('非 Adv 排序最多支持 2,000,000 条。可以按 Adv 排序，或切换到仅目标。');
+    if (total > MAX_SORT_ROWS) {
+      const guidance = '请按 Adv 排序、切换到仅目标，或直接导出 CSV。';
+      throw Object.assign(codedError('TID_NON_ADV_SORT_CAP_EXCEEDED', `非 Adv 排序最多支持 2,000,000 条。${guidance}`),
+        { limit: MAX_SORT_ROWS, viewTotal: total, guidance });
+    }
     const key = `${Boolean(onlyTargets)}:${sort.key}:${sort.dir}`;
     const cached = sortCaches.get(rows);
     if (cached?.key === key) return cached.pending;
@@ -327,7 +349,7 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
     if (findPrefix !== undefined && (typeof findPrefix !== 'string' || findPrefix.length > 32)) throw new Error('ID 表查找前缀无效。');
     if (targetAdv !== undefined && !inRange(targetAdv, 0, MAX_RANGE)) throw new Error('ID 表目标 Adv 无效。');
     const rows = lookupRows(payload);
-    if (!rows) return { total: 0, rows: [] };
+    if (!rows) return { total: 0, rows: [], ...sortMetadata(0) };
     const total = onlyTargets ? rowMatchCount(rows) : rows.total;
     const order = sort && sort.key !== 'adv' ? await sortRows(rows, total, sort, onlyTargets) : undefined;
     const read = (start, count) => {
@@ -337,7 +359,7 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
       if (sort?.dir === -1) return rows.read(total - start - count, count, onlyTargets).reverse();
       return rows.read(start, count, onlyTargets);
     };
-    const result = { total, rows: read(offset, Math.min(limit, 1000)) };
+    const result = { total, rows: read(offset, Math.min(limit, 1000)), ...sortMetadata(total) };
     const prefix = findPrefix?.trim().toLowerCase();
     if (targetAdv !== undefined && !order && !onlyTargets && targetAdv < total) {
       result.foundIndex = sort?.dir === -1 ? total - 1 - targetAdv : targetAdv;
@@ -363,10 +385,27 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
     const start = adv ?? 0;
     const count = adv === undefined ? rows.total : 1;
     const controller = new AbortController();
-    const operation = { rows, controller, done: undefined };
+    const id = typeof payload.operationId === 'string' && payload.operationId ? payload.operationId : randomUUID();
+    const operation = { id, kind: 'export', stage: 'preparing', label: format === 'csv' ? '导出 TID 表' : '复制 TID 表',
+      cancellable: true, rows, done: undefined,
+      cancel: () => { if (operation.stage !== 'saving') controller.abort(); } };
+    const release = activity?.register(operation);
     transfer = operation;
     const { signal } = controller;
-    const cancelled = () => signal.aborted || closed || lookupRows(payload) !== rows;
+    const cancelled = () => operation.stage !== 'saving' && (signal.aborted || closed || lookupRows(payload) !== rows);
+    const announce = () => emit({ type: 'tid.table.transfer', operationId: id, stage: operation.stage, format });
+    async function selectDestination() {
+      let abort;
+      const cancelledDialog = new Promise(resolve => {
+        abort = () => resolve({ canceled: true });
+        signal.addEventListener('abort', abort, { once: true });
+      });
+      try {
+        return await Promise.race([cancelledDialog, showSaveDialog(parent, {
+          defaultPath: `ID 表_${count}条.csv`, filters: [{ name: 'CSV', extensions: ['csv'] }],
+        })]);
+      } finally { signal.removeEventListener('abort', abort); }
+    }
     async function perform() {
       const separator = format === 'csv' ? ',' : '\t';
       const header = `${TID_HEADERS.join(separator)}\r\n`;
@@ -376,14 +415,15 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
       let text = header;
       try {
         if (format === 'csv') {
-          const result = await showSaveDialog(parent, {
-            defaultPath: `ID 表_${count}条.csv`, filters: [{ name: 'CSV', extensions: ['csv'] }],
-          });
+          const result = await selectDestination();
           if (result?.canceled || !result?.filePath || cancelled()) return { cancelled: true };
-          operation.writing = true;
+          if (activity && !activity.updateStage(id, 'saving', { cancellable: false })) return { cancelled: true };
+          operation.stage = 'saving';
+          operation.cancellable = false;
+          announce();
           destination = path.resolve(result.filePath);
           const candidate = path.join(path.dirname(destination), `.tid-${randomUUID()}.tmp`);
-          handle = await fs.open(candidate, 'wx', 0o600);
+          handle = await fileSystem.open(candidate, 'wx', 0o600);
           temp = candidate;
           await handle.writeFile(`\uFEFF${header}`, 'utf8');
         }
@@ -402,8 +442,7 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
           await handle.sync();
           await handle.close();
           handle = undefined;
-          if (cancelled()) return { cancelled: true };
-          await fs.rename(temp, destination);
+          await fileSystem.rename(temp, destination);
           temp = undefined;
           return { path: destination, rows: count };
         }
@@ -411,11 +450,18 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
         writeClipboard(text);
         return { rows: count };
       } finally {
-        try { await handle?.close(); } finally { if (temp) await fs.unlink(temp); }
+        try { await handle?.close(); } finally { if (temp) await fileSystem.rm(temp, { force: true }); }
       }
     }
-    operation.done = perform();
-    try { return await operation.done; } finally { if (transfer === operation) transfer = undefined; }
+    operation.done = Promise.resolve().then(() => cancelled() ? { cancelled: true } : perform());
+    announce();
+    try { return await operation.done; }
+    finally {
+      if (transfer === operation) transfer = undefined;
+      release?.();
+      operation.stage = 'finished';
+      announce();
+    }
   }
 
   async function getConfig() {
@@ -441,37 +487,65 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
     return saving;
   }
 
-  async function preflight(config, scriptTexts) {
+  async function preflight(config, { run, assertCurrent = () => {} } = {}) {
+    assertCurrent();
     const seedNeeded = config.start === 'script' || roundsAllowed(config.loop) > 1;
     async function checkScript(slot, path, label, required, why) {
       let readable = false;
       let detail;
       if (path) {
         try {
-          const script = await getScript(path);
+          const script = run && freezeTaskScript ? await freezeTaskScript(path, { signal: run.signal })
+            : await getScript(path, { signal: run?.signal });
+          if (run && freezeTaskScript && script) run.snapshots[slot] = script;
+          assertCurrent();
           readable = typeof script?.text === 'string' ? Boolean(script.text.trim()) : Boolean(script);
-          if (readable && typeof script?.text === 'string' && scriptTexts) scriptTexts[slot] = script.text;
+          if (readable && typeof script?.text === 'string' && run) run.scriptTexts[slot] = script.text;
           if (!readable) detail = '脚本为空或不存在。';
         } catch (error) { detail = error.message; }
       }
       return check(slot, 'script', label, readable, required, why, { kind: 'pickScript', slot }, detail);
     }
-    const prepared = await Promise.all([
-      config.seedConfigId ? Promise.resolve().then(() => getSeedConfig(config.seedConfigId)).catch(() => undefined) : undefined,
+    let seedConfig;
+    let seedDetail;
+    if (config.seedConfigId) {
+      try {
+        seedConfig = structuredClone(await getSeedConfig(config.seedConfigId, { signal: run?.signal }));
+        assertCurrent();
+        if (seedConfig && run && !seedConfig.templateUrl && seedConfig.templatePath) {
+          const bytes = await fileSystem.readFile(seedConfig.templatePath, { signal: run.signal });
+          assertCurrent();
+          seedConfig.templateUrl = `data:image/png;base64,${Buffer.from(bytes).toString('base64')}`;
+        }
+      } catch (error) { seedDetail = error.message; }
+    }
+    assertCurrent();
+    const [seedScript, namingScript] = await Promise.all([
       checkScript('tidSeed', config.scripts.seed, 'id 测种脚本', seedNeeded,
         config.start === 'script' ? '当前起点需要先运行测种脚本。' : seedNeeded ? '从第二轮起需用测种脚本重新进入捕获画面。' : '本轮直接从捕获 Seed 开始。'),
       checkScript('tidNaming', config.scripts.naming, '取名脚本', true, '到达触发帧后执行取名。'),
     ]);
-    const [seedConfig, seedScript, namingScript] = prepared;
+    assertCurrent();
     const roi = seedConfig?.roi;
-    const seedReady = seedConfig?.kind === 'tid' && Boolean(seedConfig.templatePath || seedConfig.templateUrl) &&
+    let seedReady = seedConfig?.kind === 'tid' && Boolean(run ? seedConfig.templateUrl : seedConfig.templatePath || seedConfig.templateUrl) &&
       roi?.w >= 2 && roi?.h >= 2 && seedConfig.threshold > 0.4 && seedConfig.threshold < 1;
+    if (run && seedReady) {
+      try {
+        const projected = prepareBlink ? await prepareBlink(seedConfig, {
+          signal: run.signal, expectedGenerations: run.expectedGenerations,
+        }) : { ...seedConfig, eye: seedConfig.templateUrl };
+        assertCurrent();
+        const blink = structuredClone(projected);
+        run.blink = Object.freeze({ ...blink, roi: Object.freeze({ ...blink.roi }) });
+      } catch (error) { seedReady = false; seedDetail = error.message; }
+      assertCurrent();
+    }
     return [
       check('targets', 'target', '目标 Display TID', config.targets.length > 0, true, '至少添加一个目标号码。', { kind: 'addTarget' }),
       check('video', 'device', '视频源', checkVideo(), true, '捕获小卡比兽的眨眼需要视频。', { kind: 'connectVideo' }),
       check('easycon', 'device', '伊机控', checkEasyCon(), true, '脚本需要伊机控发送按键。', { kind: 'connectEasyCon' }),
       check('seedConfig', 'seed', 'TID Seed 配置', seedReady, true, '需配置小卡比兽的眼睛模板、识别区域及匹配阈值。',
-        { kind: 'editSeedConfig', configId: config.seedConfigId }),
+        { kind: 'editSeedConfig', configId: config.seedConfigId }, seedDetail),
       seedScript,
       namingScript,
     ];
@@ -504,10 +578,49 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
     emit({ type: 'round.updated', summary: structuredClone(run.summary) });
   }
 
+  function assertGenerations(expected) {
+    const current = getDeviceGenerations();
+    if (expected.videoGeneration !== current.videoGeneration) throw codedError(LOST, '原视频源已断开或切换。');
+    if (expected.controllerGeneration !== current.controllerGeneration) throw codedError(LOST, '伊机控连接已断开或切换。');
+  }
+
   function live(run) {
     run.signal.throwIfAborted();
+    assertGenerations(run.expectedGenerations);
     if (!checkVideo()) throw codedError(LOST, '视频源已断开，本次 TID 运行已停止。');
     if (!checkEasyCon()) throw codedError(LOST, '伊机控已断开，本次 TID 运行已停止。');
+  }
+
+  function recordNeutral(run, receipt) {
+    if (!receipt) return;
+    const previous = run.controllerNeutral;
+    if (previous?.status === 'failed' && receipt.status === 'failed' && receipt.reason && previous.reason !== receipt.reason) {
+      run.controllerNeutral = { ...previous, cleanupError: receipt.reason };
+    } else run.controllerNeutral = mergeNeutral(previous, receipt);
+    run.roundNeutral = mergeNeutral(run.roundNeutral, receipt);
+    if (receipt.status === 'failed' || receipt.status === 'unconfirmed') {
+      note(run, 'warn', [receipt.reason, receipt.guidance].filter(Boolean).join(' ') || '控制器中性状态未确认。');
+    }
+  }
+
+  async function performInput(run, operation, options = {}) {
+    live(run);
+    const onNeutral = receipt => recordNeutral(run, receipt);
+    const args = { ...context(run), signal: run.signal, expectedGenerations: { ...run.expectedGenerations },
+      expectedControllerGeneration: run.expectedGenerations.controllerGeneration, onNeutral, ...options };
+    run.pendingInputs++;
+    try {
+      const result = await operation(args);
+      if (result?.controllerNeutral && result.controllerNeutral !== run.controllerNeutral) onNeutral(result.controllerNeutral);
+      live(run);
+      if (run.roundNeutral?.status === 'failed') {
+        throw codedError('CONTROLLER_RELEASE_FAILED', run.roundNeutral.reason ?? '控制器中性释放失败。');
+      }
+      return result;
+    } catch (error) {
+      if (error.controllerNeutral && error.controllerNeutral !== run.controllerNeutral) onNeutral(error.controllerNeutral);
+      throw error;
+    } finally { run.pendingInputs--; }
   }
 
   function stopRequested(run, code, title, detail) {
@@ -519,10 +632,11 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
   }
 
   function stop(runId) {
-    if (active?.id !== runId || !active) return;
-    const run = active;
+    if (runId && typeof runId === 'object') runId = runId.runId;
+    const run = active?.id === runId ? active : starting?.id === runId ? starting : undefined;
+    if (!run) return;
     stopRequested(run, 'user', '已停止自动 TID', '玩家主动停止了本次运行。');
-    return run.done;
+    return run.done ?? run.ready?.catch(() => {});
   }
 
   function beginRound(run) {
@@ -531,8 +645,10 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
     run.target = undefined;
     run.triggerAdv = undefined;
     run.currentAdv = undefined;
+    run.roundNeutral = { status: 'notNeeded' };
     run.summary = { ...context(run), startedAt: clock.wallNow(), kind: 'tid', outcome: 'running',
       candidateCount: 0, warnings: [], researchCount: 0,
+      captureAttempts: 0, captureRetries: run.config.captureRetries, controllerNeutral: run.roundNeutral,
       frozen: { delay: run.config.delay, strategy: 'fixed', species: 0, scriptWaitFrames: 0 } };
     emit({ type: 'round.started', summary: structuredClone(run.summary) });
   }
@@ -540,7 +656,7 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
   function endRound(run, outcome, warning) {
     if (run.summary?.outcome !== 'running') return;
     const warnings = warning ? [...run.summary.warnings, warning] : run.summary.warnings;
-    updateRound(run, { outcome, warnings, endedAt: clock.wallNow() });
+    updateRound(run, { outcome, warnings, endedAt: clock.wallNow(), controllerNeutral: run.roundNeutral });
   }
 
   function progress(run, currentAdv, baseAdv, remaining) {
@@ -587,7 +703,9 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
         run.waitedMs = waited();
       };
       sample();
-      await runScript(run.config.scripts.naming, { ...context(run), signal: run.signal, kind: 'naming', text: run.scriptTexts.tidNaming, beforeStart });
+      await performInput(run, args => runScript(run.config.scripts.naming, args), {
+        kind: 'naming', text: run.scriptTexts.tidNaming, snapshot: run.snapshots.tidNaming, beforeStart,
+      });
       live(run);
       if (actualAdv === undefined) throw new Error('取名脚本未确认触发帧。');
       namingResult(run, 'done', actualAdv, run.waitedMs);
@@ -597,7 +715,7 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
       if (run.signal.aborted || error.code === LOST) throw error;
       if (error.code === LATE) {
         namingResult(run, 'skippedLate', run.currentAdv, waited());
-        return { outcome: 'missed', code: 'missedTrigger', title: '已错过取名触发帧', detail: error.message };
+        return { outcome: 'missedTrigger', code: 'missedTrigger', title: '已错过取名触发帧', detail: error.message };
       }
       namingResult(run, 'failed', actualAdv ?? run.currentAdv, run.waitedMs ?? waited());
       throw error;
@@ -612,10 +730,12 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
       phase(run, 'seedScript', '运行 id 测种脚本');
       live(run);
       if (run.round > 1 && recoverZoom) {
-        await recoverZoom({ ...context(run), signal });
+        await performInput(run, recoverZoom);
         live(run);
       }
-      await runScript(config.scripts.seed, { ...context(run), signal, kind: 'seed', text: run.scriptTexts.tidSeed, beforeStart: () => live(run) });
+      await performInput(run, args => runScript(config.scripts.seed, args), {
+        kind: 'seed', text: run.scriptTexts.tidSeed, snapshot: run.snapshots.tidSeed, beforeStart: () => live(run),
+      });
     }
     live(run);
     phase(run, 'capture', 'TID/SID 测种');
@@ -626,18 +746,27 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
       }
     };
     let seed;
-    try {
+    for (let attempt = 1; attempt <= config.captureRetries + 1; attempt++) {
       live(run);
-      onProgress(0);
-      const captured = await captureSeed(config.seedConfigId, { ...context(run), signal, onProgress });
-      live(run);
-      const now = clock.now();
-      seed = normalizeSeed(captured, now);
-      seed.wallTime = clock.wallNow() - (now - seed.measuredAt);
-    } catch (error) {
-      if (error.code === LOST || signal.aborted) throw error;
-      live(run);
-      return { outcome: 'unknown', code: 'completed', title: '未完成 TID/SID 测种', detail: `TID/SID 测种失败：${error.message}` };
+      updateRound(run, { captureAttempts: attempt });
+      try {
+        onProgress(0);
+        const captured = await performInput(run, args => captureSeed(config.seedConfigId, args), {
+          onProgress, blink: run.blink, captureAttempt: attempt,
+        });
+        const now = clock.now();
+        seed = normalizeSeed(captured, now);
+        seed.wallTime = clock.wallNow() - (now - seed.measuredAt);
+        break;
+      } catch (error) {
+        if ([LOST, 'CONTROLLER_LOST', 'CONTROLLER_RELEASE_FAILED'].includes(error.code) || signal.aborted) throw error;
+        live(run);
+        const detail = `TID/SID 测种失败（第 ${attempt} 次）：${error.message}`;
+        if (attempt > config.captureRetries) {
+          return { outcome: 'captureExhausted', code: 'captureExhausted', title: 'TID/SID 测种次数已耗尽', detail };
+        }
+        note(run, 'warn', detail);
+      }
     }
     updateRound(run, { seed0: seed.seed0, seed1: seed.seed1 });
     note(run, 'result', `TID/SID 测种成功，起点 Adv ${seed.adv}。`, { Seed0: seed.seed0, Seed1: seed.seed1, Adv: seed.adv });
@@ -667,7 +796,7 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
     if (run.triggerAdv < seed.adv) {
       run.currentAdv = makeAdvanceClock(seed).sample(clock.now());
       namingResult(run, 'skippedLate', run.currentAdv, 0);
-      return { outcome: 'missed', code: 'missedTrigger', title: '已错过取名触发帧',
+      return { outcome: 'missedTrigger', code: 'missedTrigger', title: '已错过取名触发帧',
         detail: `触发帧 ${run.triggerAdv} 早于测种起点 Adv ${seed.adv}。` };
     }
     const elapsedMs = run.triggerAdv === target.adv ? target.elapsedMs : rows.read(run.triggerAdv, 1, false)[0].elapsedMs;
@@ -678,25 +807,28 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
     let result;
     try {
       while (run.round < roundsAllowed(run.config.loop)) {
-        if (run.round !== 0) run.signal.throwIfAborted();
+        live(run);
         beginRound(run);
         run.waitedMs = undefined;
         result = await runRound(run);
         run.signal.throwIfAborted();
-        const warning = result.outcome === 'named' ? undefined : result.detail;
+        const warning = ['named', 'noCandidate'].includes(result.outcome) ? undefined : result.detail;
         if (warning) note(run, 'warn', warning);
+        else if (result.outcome === 'noCandidate') note(run, 'result', result.detail);
         endRound(run, result.outcome, warning);
         if (result.outcome === 'named') break;
       }
     } catch (error) {
       if (!run.stop) {
-        const deviceLost = error.code === LOST;
-        result = { outcome: deviceLost ? 'stopped' : 'unknown', code: deviceLost ? 'deviceLost' : 'scriptError',
+        const deviceLost = [LOST, 'CONTROLLER_LOST'].includes(error.code);
+        if (deviceLost && !checkEasyCon()) recordLostController(run, error.message);
+        result = { outcome: deviceLost ? 'deviceLost' : 'scriptError', code: deviceLost ? 'deviceLost' : 'scriptError',
           title: deviceLost ? '设备连接已中断' : '自动 TID 执行失败', detail: error.message };
         note(run, 'error', result.detail);
       }
     } finally {
       if (!run.stop) stopRequested(run, result.code, result.title, result.detail);
+      await closeSnapshots(run);
       const evidence = [];
       if (run.target) {
         evidence.push({ label: '目标 Display TID', value: formatDisplayTid(run.target.display) });
@@ -705,10 +837,11 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
       }
       if (run.currentAdv !== undefined) evidence.push({ label: '实际 Adv', value: String(run.currentAdv) });
       const { code, title, detail, phase: stopPhase } = run.stop;
-      const report = { ...context(run), phase: stopPhase, code, title, detail, evidence, candidateIds: [],
-        inputsStopped: true, framePreserved: false,
+      const outcome = code === 'user' ? 'userStopped' : code === 'deviceLost' ? 'deviceLost' : result?.outcome ?? 'scriptError';
+      const report = { ...context(run), kind: 'tid', phase: stopPhase, code, outcome, title, detail, evidence, candidateIds: [],
+        inputsStopped: run.signal.aborted && run.pendingInputs === 0, controllerNeutral: run.controllerNeutral, framePreserved: false,
         suggestions: [{ label: '查看本轮记录', action: { kind: 'openRecord' } }] };
-      endRound(run, code === 'user' || code === 'deviceLost' ? 'stopped' : result?.outcome ?? 'unknown');
+      endRound(run, outcome);
       emit({ type: 'progress.clear', ...context(run) });
       run.finished = true;
       try { run.release(); }
@@ -719,52 +852,118 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
     }
   }
 
-  async function start(config) {
-    if (closed || active || starting) throw new Error('已有任务正在运行，或 TID 服务已关闭。');
-    starting = true;
-    try {
-      const scriptTexts = {};
-      const items = await preflight(config, scriptTexts);
-      const missing = items.filter(item => item.required && item.status === 'missing');
-      if (missing.length) throw new Error(`启动条件未满足：${missing.map(item => item.label).join('、')}。`);
-      if (closed) throw new Error('TID 服务已关闭。');
-      const id = `TID-${randomUUID()}`;
-      const release = acquireRun(id, 'tid');
-      const abort = new AbortController();
-      const run = { id, config, scriptTexts, release, abort, signal: abort.signal, round: 0, phase: 'idle' };
-      active = run;
-      run.done = Promise.resolve().then(() => execute(run));
-      emit({ type: 'run.started', runId: id, kind: 'tid', startPoint: config.start, loop: { ...config.loop }, startedAt: clock.wallNow() });
-      return { runId: id };
-    } finally {
-      starting = false;
+  async function closeSnapshots(run) {
+    const cleanup = await Promise.allSettled(Object.values(run.snapshots).map(snapshot => snapshot.close()));
+    for (const item of cleanup) {
+      if (item.status === 'rejected') note(run, 'warn', `任务脚本快照清理失败：${item.reason.message}`);
     }
   }
 
+  function start(config, { runId, expectedGenerations = getDeviceGenerations(), abortController = new AbortController(), validateRuntime } = {}) {
+    if (closed || active || starting) throw new Error('已有任务正在运行，或 TID 服务已关闭。');
+    const id = runId ?? `TID-${randomUUID()}`;
+    const releaseRun = acquireRun(id, 'tid');
+    const abort = abortController;
+    const startedAt = clock.wallNow();
+    const run = { id, config, scriptTexts: {}, snapshots: {}, abort, signal: abort.signal, round: 0, phase: 'preparing',
+      expectedGenerations: { ...expectedGenerations }, controllerNeutral: { status: 'notNeeded' }, pendingInputs: 0 };
+    try {
+      const releaseActivity = activity?.register({ id, kind: 'prepare', stage: 'preparing', label: '准备自动 TID',
+        cancellable: true, cancel: () => stop(id) });
+      run.release = () => { releaseActivity?.(); releaseRun(); };
+    } catch (error) { releaseRun(); throw error; }
+    starting = run;
+    const assertCurrent = () => { run.signal.throwIfAborted(); assertGenerations(run.expectedGenerations); };
+    run.ready = Promise.resolve().then(async () => {
+      assertCurrent();
+      if (validateRuntime) await validateRuntime(run.signal);
+      assertCurrent();
+      const items = await preflight(config, { run, assertCurrent });
+      assertCurrent();
+      const missing = items.filter(item => item.required && item.status === 'missing');
+      if (missing.length) throw new Error(`启动条件未满足：${missing.map(item => item.label).join('、')}。`);
+      live(run);
+      if (closed || (activity && !activity.canAccept())) throw new Error('桌面应用正在关闭。');
+      active = run;
+      run.phase = 'idle';
+      run.done = Promise.resolve().then(() => execute(run));
+      activity?.updateStage(id, 'running', { kind: 'run', label: '自动 TID', done: run.done });
+      emit({ type: 'run.started', runId: id, kind: 'tid', startPoint: config.start, loop: { ...config.loop }, startedAt });
+      return { runId: id };
+    }).catch(async error => {
+      await closeSnapshots(run);
+      if (starting === run) starting = undefined;
+      run.release();
+      const code = run.stop?.code ?? (error.code === LOST ? 'deviceLost' : abort.signal.aborted ? 'user' : 'scriptError');
+      const outcome = code === 'user' ? 'userStopped' : code;
+      emit({ type: 'run.stopped', report: { ...context(run), kind: 'tid', phase: 'preparing', code, outcome,
+        title: run.stop?.title ?? '未能启动自动 TID', detail: run.stop?.detail ?? error.message,
+        inputsStopped: run.pendingInputs === 0, controllerNeutral: run.controllerNeutral, evidence: [], candidateIds: [], suggestions: [] } });
+      throw error;
+    }).finally(() => { if (starting === run) starting = undefined; });
+    emit({ type: 'run.preparing', runId: id, kind: 'tid', startPoint: config.start, loop: { ...config.loop }, startedAt,
+      deviceGeneration: { ...run.expectedGenerations } });
+    return run.ready;
+  }
+
   async function request(command, payload = {}, parent) {
+    if (closed && !['task.stop', 'tid.table.cancelTransfer', 'tid.table.cancelGeneration'].includes(command)) {
+      throw new Error('TID 服务已关闭。');
+    }
     switch (command) {
       case 'tid.getConfig': return getConfig();
       case 'tid.saveConfig': return saveConfig(payload.config);
       case 'tid.preflight': {
-        const items = await preflight(normalizeConfig(payload.config));
-        emit({ type: 'preflight', task: 'tid', items });
-        return items;
+        const { requestId, configRevision, deviceGeneration = getDeviceGenerations() } = payload;
+        const assertCurrent = () => assertGenerations(deviceGeneration);
+        const items = await preflight(normalizeConfig(payload.config), { assertCurrent });
+        const metadata = requestId === undefined ? {} : { requestId, configRevision, deviceGeneration };
+        emit({ type: 'preflight', task: 'tid', items, ...metadata });
+        return requestId === undefined ? items : { items, ...metadata };
       }
-      case 'tid.start': return start(normalizeConfig(payload.config));
+      case 'tid.start': return start(normalizeConfig(payload.config), payload);
       case 'tid.rows': return queryRows(payload);
       case 'tid.table.generate': return generateTable(payload);
-      case 'tid.table.cancelGeneration': return void tableGeneration?.abort();
+      case 'tid.table.cancelGeneration': return void tableGeneration?.cancel();
       case 'tid.table.copy': return transferRows(payload, parent, 'txt');
       case 'tid.table.export': return transferRows(payload, parent, 'csv');
-      case 'tid.table.cancelTransfer': return void transfer?.controller.abort();
+      case 'tid.table.cancelTransfer': {
+        if (transfer && (payload.operationId === undefined || payload.operationId === transfer.id)) transfer.cancel();
+        return;
+      }
       case 'task.stop': return stop(payload.runId);
       default: throw new Error('未知的 TID 命令。');
     }
   }
 
+  function recordLostController(run, detail) {
+    recordNeutral(run, neutralReceipt(undefined, { error: codedError('CONTROLLER_LOST', detail),
+      connectionGeneration: run.expectedGenerations.controllerGeneration }));
+  }
+
+  function getBusyActivities() {
+    const run = active ?? starting;
+    return [...(run ? [{ id: run.id, kind: active ? 'run' : 'prepare', label: '自动 TID',
+      stage: active ? 'running' : 'preparing', cancellable: true }] : []),
+    ...tableJobs.values(), ...(transfer ? [transfer] : [])].map(({ id, kind, label, stage, cancellable }) => ({ id, kind, label, stage, cancellable }));
+  }
+
+  let closing;
+  function shutdown() {
+    if (closing) return closing;
+    closed = true;
+    const run = active ?? starting;
+    const jobs = [...tableJobs.values()];
+    for (const job of jobs) job.cancel();
+    const operation = transfer;
+    operation?.cancel();
+    closing = Promise.allSettled([run && stop(run.id), writeQueue, ...jobs.map(job => job.done), operation?.done]).then(() => {});
+    return closing;
+  }
+
   return {
-    request, stop,
-    ownsRun: runId => Boolean(active && active.id === runId),
+    request, stop, getBusyActivities, shutdown, close: shutdown,
+    ownsRun: runId => typeof runId === 'string' && (active?.id === runId || starting?.id === runId),
     clearRows(runId) {
       if (runId !== undefined) {
         if (runId !== active?.id) rowCaches.delete(runId);
@@ -773,17 +972,12 @@ function createTidService({ emit, captureSeed, runScript, checkVideo, checkEasyC
       }
     },
     onDeviceLost(role, reason) {
-      if (!active || !['video', 'controller', 'easycon'].includes(role)) return;
-      const run = active;
-      stopRequested(run, 'deviceLost', '设备连接已中断', String(reason?.message || reason || '设备连接已中断。'));
-      return run.done;
-    },
-    async close() {
-      closed = true;
-      tableGeneration?.abort();
-      transfer?.controller.abort();
-      if (active) await stop(active.id);
-      await Promise.allSettled([writeQueue, transfer?.writing ? transfer.done : undefined]);
+      const run = active ?? starting;
+      if (!run || !['video', 'controller', 'easycon'].includes(role)) return;
+      const detail = String(reason?.message || reason || '设备连接已中断。');
+      if (role !== 'video' && active === run) recordLostController(run, detail);
+      stopRequested(run, 'deviceLost', '设备连接已中断', detail);
+      return run.done ?? run.ready?.catch(() => {});
     },
   };
 }
