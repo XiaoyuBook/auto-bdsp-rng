@@ -827,3 +827,49 @@ index 65821eb..87f1e1a 100644
 +    });
 +  } finally { fs.rmSync(scripts, { recursive: true, force: true }); }
 +});
+diff --git a/runtime/tests/image_frame_work_tests.cpp b/runtime/tests/image_frame_work_tests.cpp
+index 796c053..100535a 100644
+--- a/runtime/tests/image_frame_work_tests.cpp
++++ b/runtime/tests/image_frame_work_tests.cpp
+@@ -39,8 +39,11 @@
+         std::ofstream(dir/"ImgLabel/sample.IL")<<label.dump();
+         Frame frame{uuid(),1,now_ns(),image};auto publisher=std::make_unique<SharedFrames>(frame);publisher->publish(frame);
+         SharedFrameReader reader(publisher->descriptor());
++        SharedFrameReader expired_reader(publisher->descriptor());
+         const auto first=reader.latest().frame, second=reader.latest().frame;
+         CHECK(first&&second&&first->sequence==second->sequence);
++        const auto expired_first=expired_reader.read(true);
++        CHECK(expired_first.frame&&expired_first.frame->sequence==1);
+         const bool reused_pixels=first->bgr.data==second->bgr.data;
+         CHECK(!reader.read(true).frame);
+         std::jthread refresh([&](std::stop_token stop){while(!stop.stop_requested()){auto tick=frame;tick.timestamp_ns=now_ns();publisher->publish(tick);std::this_thread::sleep_for(10ms);}});
+@@ -75,8 +78,27 @@
+         different=args;different[0]=1;different[2]=image.cols-1;counter.allocations=0;options.extern_functions.at("OCR")(different);CHECK(counter.allocations>0);
+         frame.bgr=cv::Mat::zeros(image.size(),CV_8UC3);++frame.sequence;frame.timestamp_ns=now_ns();publisher->publish(frame);
+         CHECK(options.extern_functions.at("OCR")(args)=="");
+-        const auto next=reader.read(true);CHECK(next.frame&&next.frame->sequence==2&&next.skipped==0);
+-        CHECK(reader.read(true).frame->sequence==3);CHECK(!reader.read(true).frame);
++        // Republish after OCR so frame ordering does not depend on inference time.
++        Frame frame_two{frame.session,2,0,image};
++        const auto fresh_now=now_ns();
++        frame_two.timestamp_ns=fresh_now;
++        frame.timestamp_ns=fresh_now;
++        publisher->publish(frame_two);
++        publisher->publish(frame);
++        const auto next=reader.read(true);
++        CHECK(next.frame&&next.frame->sequence==2&&next.skipped==0);
++        const auto third=reader.read(true);
++        CHECK(third.frame&&third.frame->sequence==3&&third.skipped==0);
++        CHECK(!reader.read(true).frame);
++
++        const auto expired_now=now_ns();
++        frame_two.timestamp_ns=expired_now>2'000'000'000ULL?expired_now-2'000'000'000ULL:0;
++        frame.timestamp_ns=expired_now;
++        publisher->publish(frame_two);
++        publisher->publish(frame);
++        const auto after_expired=expired_reader.read(true);
++        CHECK(after_expired.frame&&after_expired.frame->sequence==3&&after_expired.skipped==1);
++        CHECK(!expired_reader.read(true).frame);
+         frame.sequence+=4;frame.timestamp_ns=now_ns();publisher->publish(frame);
+         const auto gap=reader.read(true);CHECK(gap.frame&&gap.skipped==3);
+         auto bad=args;bad[2]=image.cols+1;bool invalid=false;try{options.extern_functions.at("OCR")(bad);}catch(const std::exception&){invalid=true;}CHECK(invalid);

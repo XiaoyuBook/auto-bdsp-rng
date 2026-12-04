@@ -7,6 +7,7 @@ const { runNative } = require('./script-native.cjs');
 const { neutralReceipt, mergeNeutral } = require('./src/automation-controller.cjs');
 
 const MAX_WAIT = 24 * 60 * 60 * 1000;
+const WAIT_TICK_MS = 100;
 const BUILTIN_TASK = /^__builtin__\/bdsp-starter\/(seed|reverse)\.ecs$/;
 
 function defaultStarterRoot() {
@@ -24,6 +25,8 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
   let current;
   let task;
   let state = { status: 'idle', recording: 'off' };
+  let waitTimer;
+  let waitAnchor;
   let lastInputTs;
   const recordedButtons = new Set();
   const recordedSticks = new Map();
@@ -31,6 +34,36 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
   function publish(update, reset = false) {
     state = reset ? { recording: state.recording, ...update } : { ...state, ...update };
     emit({ type: 'script.state', state: { ...state } });
+  }
+
+  function clearWaitCountdown() {
+    if (waitTimer) clearInterval(waitTimer);
+    waitTimer = undefined;
+    waitAnchor = undefined;
+  }
+
+  function currentWaitLeftMs() {
+    if (!waitAnchor) return state.waitLeftMs;
+    return Math.max(0, Math.round(waitAnchor.initialMs - (performance.now() - waitAnchor.startedAt)));
+  }
+
+  function startWaitCountdown(run, waitLeftMs) {
+    clearWaitCountdown();
+    if (!run || current !== run || state.status !== 'running'
+      || typeof waitLeftMs !== 'number' || !Number.isFinite(waitLeftMs) || waitLeftMs <= 0) {
+      return;
+    }
+    waitAnchor = { run, initialMs: waitLeftMs, startedAt: performance.now() };
+    waitTimer = setInterval(() => {
+      if (!waitAnchor || current !== waitAnchor.run || state.status !== 'running') {
+        clearWaitCountdown();
+        return;
+      }
+      const remaining = currentWaitLeftMs();
+      if (remaining !== state.waitLeftMs) publish({ waitLeftMs: remaining });
+      if (remaining === 0) clearWaitCountdown();
+    }, WAIT_TICK_MS);
+    waitTimer.unref?.();
   }
 
   function print(message, level = 'info') { log({ source: 'script', level, message }); }
@@ -191,7 +224,17 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
       check(run);
       const program = await compile(text, run.path, run.staged.root);
       check(run);
-      const report = update => { if (state.status === 'running') publish(update); };
+      const report = update => {
+        if (current !== run || state.status !== 'running') return;
+        clearWaitCountdown();
+        publish(update);
+        startWaitCountdown(run, update.waitLeftMs);
+      };
+      const onPaused = info => {
+        if (current !== run || run.stopping) return;
+        clearWaitCountdown();
+        publish({ status: 'paused', ...info });
+      };
       // A paused run keeps its interpreter and checkpoint. Use the native host
       // even for plain buttons so an edited suffix can use the full ECS grammar.
       if (!executable || !existsSync(executable)) {
@@ -200,7 +243,7 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
           controller: { call: (method, args) => scriptInput(run, method, args), sequence: args => scriptInput(run, 'controller.sequence', args) },
           acquire: () => acquire(run), release: owner => release(run, owner),
           interruptSequence: () => emergencyRelease(run), progress: report, log: print,
-          pauseReached: info => { if (!run.stopping) publish({ status: 'paused', ...info }); },
+          pauseReached: onPaused,
         });
       } else {
         run.held = { buttons: new Set(), sticks: new Map() };
@@ -215,10 +258,11 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
           request: (method, params) => nativeRequest(run, method, params),
           log: message => print(message.replace(/\n$/, '')),
           progress: event => report(nativeProgress(event)),
-          paused: event => { if (!run.stopping) publish({ status: 'paused', ...nativeProgress(event) }); },
+          paused: event => onPaused(nativeProgress(event)),
         });
       }
       started = true;
+      clearWaitCountdown();
       publish({ status: 'running', file: run.path, line: 1, canPause: true }, true);
       run.startResolve();
       if (run.stepper) await run.stepper.execute();
@@ -242,6 +286,7 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
       const controllerNeutral = run.controllerNeutral ?? { status: 'notNeeded' };
       if (current === run) {
         current = undefined;
+        clearWaitCountdown();
         if (failure) {
           const diagnostic = /(?:^|\n)(.+):(\d+):\d+:/.exec(failure.message);
           const line = failure.line || Number(diagnostic?.[2]) || state.line || 1;
@@ -431,7 +476,9 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
     run.failure ||= reason;
     if (!run.stopping) {
       run.stopping = true;
-      publish({ status: 'stopping' });
+      const waitLeftMs = waitAnchor?.run === run ? currentWaitLeftMs() : undefined;
+      clearWaitCountdown();
+      publish({ status: 'stopping', ...(waitLeftMs !== undefined ? { waitLeftMs } : {}) });
       run.stepper?.stop();
       run.native?.stop();
       if (run.native) emergencyRelease(run);
@@ -441,7 +488,9 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
 
   function pause() {
     if (!current || state.status !== 'running') throw new Error('脚本当前无法暂停。');
-    publish({ status: 'pausing' });
+    const waitLeftMs = waitAnchor?.run === current ? currentWaitLeftMs() : undefined;
+    clearWaitCountdown();
+    publish({ status: 'pausing', ...(waitLeftMs !== undefined ? { waitLeftMs } : {}) });
     (current.stepper || current.native).pause();
   }
 
@@ -456,6 +505,7 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
         if (result.ok) {
           check(run);
           publish({ status: 'running' });
+          startWaitCountdown(run, state.waitLeftMs);
         }
         return result;
       }
@@ -464,6 +514,7 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
       if (!supports(program)) throw new Error('修改后的脚本超出暂停模式支持的语法。');
       run.stepper.replace(program);
       publish({ status: 'running' });
+      startWaitCountdown(run, state.waitLeftMs);
       run.stepper.resume();
       return { ok: true };
     } catch (error) {
@@ -551,6 +602,7 @@ function createScripts({ executable, controller, getVideo = () => null, emit, lo
     const stopping = stop();
     const taskStopping = task && stopTask(task, new Error('脚本服务已关闭。'));
     closing = true;
+    clearWaitCountdown();
     if (state.recording !== 'off') record('stop');
     const validationStops = [...validations].map(run => {
       run.cancelCompile?.();

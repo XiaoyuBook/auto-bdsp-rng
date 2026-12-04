@@ -647,3 +647,75 @@ test('recorded diagonal buttons and stick angles replay in the pauseable interpr
   await until(events, event => event.state?.status === 'idle');
   assert.equal((await controller.call('controller.status')).report.lx, 128);
 });
+
+test('native WAIT waitLeftMs ticks down while running, freezes when paused, and keeps ticking after resume', native, async t => {
+  await ensureOutput();
+  const controller = await mockController();
+  const { service, events } = await fixture(t, controller);
+  const text = 'WAIT 1500\nPRINT "done"';
+  await service.request('scripts.run', { path: 'countdown.ecs', text });
+  const initial = (await until(events, event => event.state?.status === 'running' && event.state?.waitLeftMs === 1500)).state;
+  const ticked = (await until(events, event => event.state?.status === 'running' && event.state?.waitLeftMs > 0 && event.state.waitLeftMs < initial.waitLeftMs - 150)).state;
+  assert.ok(ticked.waitLeftMs < initial.waitLeftMs);
+  await service.request('scripts.pause');
+  const paused = (await until(events, event => event.state?.status === 'paused')).state;
+  assert.ok(paused.waitLeftMs > 0 && paused.waitLeftMs < initial.waitLeftMs);
+  const pausedCount = events.length;
+  await delay(250);
+  assert.equal(events.length, pausedCount);
+  assert.equal(events.at(-1).state.waitLeftMs, paused.waitLeftMs);
+  assert.equal((await service.request('scripts.resume', { text: 'WAIT 100\nPRINT "done"' })).ok, false);
+  await delay(150);
+  assert.equal(events.at(-1).state.status, 'paused');
+  assert.equal(events.at(-1).state.waitLeftMs, paused.waitLeftMs);
+  const resumeIndex = events.length;
+  assert.deepEqual(await service.request('scripts.resume', { text }), { ok: true });
+  const resumedTick = (await until(events, (event, index) => index >= resumeIndex
+    && event.state?.status === 'running'
+    && typeof event.state?.waitLeftMs === 'number'
+    && event.state.waitLeftMs < paused.waitLeftMs - 150)).state;
+  assert.ok(resumedTick.waitLeftMs < paused.waitLeftMs);
+  await until(events, event => event.state?.status === 'idle');
+  const idleCount = events.length;
+  await delay(150);
+  assert.equal(events.length, idleCount);
+});
+
+test('JS stepper WAIT waitLeftMs ticks down while running, freezes when paused, and keeps ticking after resume', async t => {
+  await ensureOutput();
+  const controller = { async call(method) {
+    return method === 'controller.acquire' ? { owner: 'stepper-countdown' } : undefined;
+  } };
+  const source = 'stepper-countdown.ecs';
+  const compile = {
+    async call() {
+      return { metadata: { requires_video: false }, ast: { libraries: [], main: { source, statements: [
+        { node: 'Wait', location: { source, line: 1 }, duration: { node: 'Literal', value: { integer: '900' } } },
+        { node: 'CallStatement', name: 'PRINT', location: { source, line: 2 }, arguments: [{ node: 'Literal', value: 'ok' }] },
+      ] } } };
+    },
+    async close() {},
+  };
+  const { service, events } = await fixture(t, controller, { executable: undefined, createClient: () => compile });
+  await service.request('scripts.run', { path: source, text: 'WAIT 900\nPRINT "ok"' });
+  await until(events, event => event.state?.status === 'running' && event.state?.waitLeftMs === 900);
+  const ticked = (await until(events, event => event.state?.status === 'running' && event.state?.waitLeftMs > 0 && event.state.waitLeftMs < 750)).state;
+  assert.ok(ticked.waitLeftMs < 900);
+  await service.request('scripts.pause');
+  const paused = (await until(events, event => event.state?.status === 'paused')).state;
+  const pausedCount = events.length;
+  await delay(250);
+  assert.equal(events.length, pausedCount);
+  assert.equal(events.at(-1).state.waitLeftMs, paused.waitLeftMs);
+  const resumeIndex = events.length;
+  assert.deepEqual(await service.request('scripts.resume', { text: 'WAIT 900\nPRINT "ok"' }), { ok: true });
+  const resumedTick = (await until(events, (event, index) => index >= resumeIndex
+    && event.state?.status === 'running'
+    && typeof event.state?.waitLeftMs === 'number'
+    && event.state.waitLeftMs < paused.waitLeftMs - 150)).state;
+  assert.ok(resumedTick.waitLeftMs < paused.waitLeftMs);
+  await until(events, event => event.state?.status === 'idle');
+  const idleCount = events.length;
+  await delay(150);
+  assert.equal(events.length, idleCount);
+});
