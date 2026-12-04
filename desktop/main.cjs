@@ -1,4 +1,4 @@
-const { app, BrowserWindow, clipboard, dialog, ipcMain, Notification, screen, shell, safeStorage, nativeImage } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, screen, shell, safeStorage, nativeImage } = require('electron');
 const path = require('node:path');
 const { mkdir, writeFile } = require('node:fs/promises');
 const { randomUUID } = require('node:crypto');
@@ -679,6 +679,7 @@ ipcMain.handle('backend:request', async (event, command, payload) => {
 });
 
 app.whenReady().then(async () => {
+  Menu.setApplicationMenu(null);
   await createServices();
   if (!await updater.beforeStartup()) return;
   primary = createWindow();
