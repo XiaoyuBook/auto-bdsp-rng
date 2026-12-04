@@ -1,12 +1,14 @@
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { existsSync } = require('node:fs');
+const http = require('node:http');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { inflateSync } = require('node:zlib');
 const { test } = require('node:test');
 const { createDevices } = require('../devices.cjs');
 const { createFrameStore, encodeBgrPng, readRuntimeFrame } = require('../frames.cjs');
+const { createPreviewStream } = require('../preview-stream.cjs');
 const { RuntimeClient } = require('../runtime-client.cjs');
 const { createSession } = require('../session.cjs');
 
@@ -437,4 +439,78 @@ test('native stick output is neutralized before controller takeover', { skip: pr
   assert.deepEqual(latest().sticks.RS, { x: 255, y: 128 });
   await devices.request('controller.release');
   assert.deepEqual(latest().sticks.RS, { x: 128, y: 128 });
+});
+
+test('preview stream proxies native multipart MJPEG with private auth and closes upstream on cancel', async t => {
+  let upstreamAuth = '';
+  let upstreamSession = '';
+  let upstreamClosed = false;
+  let activeResponse = null;
+  const server = http.createServer((req, res) => {
+    const parsed = new URL(req.url, 'http://127.0.0.1');
+    upstreamAuth = req.headers.authorization || '';
+    upstreamSession = parsed.searchParams.get('session') || '';
+    if (parsed.pathname !== '/preview' || upstreamAuth !== 'Bearer secret-token' || upstreamSession !== 'sess-1') {
+      res.writeHead(401).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'multipart/x-mixed-replace; boundary=pokeframe' });
+    activeResponse = res;
+    res.on('close', () => { upstreamClosed = true; });
+    res.write('--pokeframe\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\nJPG1\r\n');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { activeResponse?.destroy(); server.close(resolve); }));
+  const { port } = server.address();
+  let currentVideo = { session: 'sess-1', sourceId: 'sess-1', baseUrl: `http://127.0.0.1:${port}`, token: 'secret-token' };
+  const stream = createPreviewStream({ getVideo: () => currentVideo });
+  const previewUrl = stream.urlFor(currentVideo);
+  assert.equal(previewUrl, 'bdsp-preview://live/sess-1');
+  assert.doesNotMatch(previewUrl, /secret-token/);
+
+  const wrongSession = await stream.handle(new Request('bdsp-preview://live/other'));
+  assert.equal(wrongSession.status, 409);
+
+  const response = await stream.handle(new Request(`${previewUrl}?v=1`));
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /^multipart\/x-mixed-replace/);
+  assert.equal(upstreamAuth, 'Bearer secret-token');
+  assert.equal(upstreamSession, 'sess-1');
+  assert.equal(stream.activeCount(), 1);
+
+  const reader = response.body.getReader();
+  const firstChunk = await reader.read();
+  assert.equal(firstChunk.done, false);
+  assert.match(Buffer.from(firstChunk.value).toString('utf8'), /JPG1/);
+
+  activeResponse.write('--pokeframe\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\nJPG2\r\n');
+  const secondChunk = await reader.read();
+  assert.equal(secondChunk.done, false);
+  assert.match(Buffer.from(secondChunk.value).toString('utf8'), /JPG2/);
+
+  await reader.cancel();
+  await until(() => upstreamClosed && stream.activeCount() === 0);
+
+  currentVideo = null;
+  const disconnected = await stream.handle(new Request(previewUrl));
+  assert.equal(disconnected.status, 404);
+});
+
+test('devices exposes previewUrl without leaking token and throttles still PNG emission while keeping raw frames flowing', async t => {
+  let rawCount = 0;
+  const { devices, events, session } = fixture(t, {
+    previewUrlFor: info => `bdsp-preview://live/${encodeURIComponent(info.sourceId)}`,
+    previewIntervalMs: 15,
+    stillIntervalMs: 120,
+    onFrame: () => { rawCount++; },
+  });
+  await devices.refresh({ api: 'mf' });
+  await devices.request('devices.connectVideo', videoParams);
+  const first = await until(() => events.find(e => e.type === 'frame')?.frame);
+  assert.equal(devices.getState().video.previewUrl, `bdsp-preview://live/${first.sourceId}`);
+  assert.doesNotMatch(JSON.stringify(session.snapshot()), /private|sharedMemory/);
+  await delay(100);
+  const frameEmits = events.filter(e => e.type === 'frame').length;
+  assert.ok(rawCount >= 3, `expected raw frames to flow quickly, got ${rawCount}`);
+  assert.ok(frameEmits < rawCount, `expected PNG emits (${frameEmits}) < raw frames (${rawCount})`);
 });

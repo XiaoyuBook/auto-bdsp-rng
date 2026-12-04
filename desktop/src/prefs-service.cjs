@@ -90,7 +90,13 @@ function createPreferences({ storage, emit = () => {}, onError = () => {}, bound
   function applyWindow(window, isPreview) {
     if (window.isDestroyed()) return;
     if (isPreview) window.setAlwaysOnTop(state.previewAlwaysOnTop);
-    window.webContents.setZoomFactor(state.zoomFactor ?? 1);
+    const zoom = state.zoomFactor ?? 1;
+    window.webContents.setZoomFactor(zoom);
+    if (!isPreview && typeof window.setTitleBarOverlay === 'function') {
+      const height = Math.max(30, Math.round(42 * zoom));
+      const symbolColor = typeof window.isFocused === 'function' && !window.isFocused() ? '#5a6575' : '#8c98a8';
+      try { window.setTitleBarOverlay({ color: '#0e1218', symbolColor, height }); } catch {}
+    }
   }
 
   async function request(command, payload = {}) {

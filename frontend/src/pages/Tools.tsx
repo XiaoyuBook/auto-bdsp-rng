@@ -421,7 +421,7 @@ export function OcrPage() {
       {error && <div className="callout warn" role="alert" style={{ marginBottom: 8 }}>{error}</div>}
       <div className="ocr-workspace">
         <div className="card" style={{ overflow: 'hidden', position: 'relative', minHeight: 220 }}>
-          <VideoStage ref={stage} frame={frame} rects={rects} drawable
+          <VideoStage ref={stage} frame={frame} streamUrl={videoConnected ? video.previewUrl : undefined} sourceWidth={video.sourceWidth} sourceHeight={video.sourceHeight} rects={rects} drawable
             onRectStart={(origin) => {
               const pending = api().request('devices.pinFrame', frameIdentity(origin));
               pin.current = pending;

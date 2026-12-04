@@ -84,8 +84,9 @@ function captureDescriptor(state, selection) {
 
 function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = () => {}, onManualInput = () => {},
   onControllerTakeover = () => {},
-  fetchFrame, previewIntervalMs = 125, frameHealthMs = 3_500, connectTimeoutMs = 20_000,
+  fetchFrame, previewIntervalMs = 125, stillIntervalMs, previewUrlFor, frameHealthMs = 3_500, connectTimeoutMs = 20_000,
   controllerPollMs = 1_500, videoOptions = {}, frameOptions, videoPreference, onVideoPreference = () => {} } = {}) {
+  const frameEmitIntervalMs = stillIntervalMs ?? (previewUrlFor ? 400 : previewIntervalMs);
   const video = createClient('video');
   const controller = installSequenceApi(createClient('controller'));
   const frames = createFrameStore(frameOptions);
@@ -202,7 +203,7 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
   }
 
   async function pumpFrames(info, abort) {
-    let after = '0', lastFrame = performance.now();
+    let after = '0', lastFrame = performance.now(), lastStill = -Infinity;
     const pump = async () => {
       if (abort.signal.aborted) return;
       const began = performance.now();
@@ -211,13 +212,16 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
         if (abort.signal.aborted) return;
         if (raw) {
           lastFrame = performance.now();
-          const png = await encodeBgrPng(raw, { maxEdge: 960 });
-          if (abort.signal.aborted) return;
           after = raw.sequence;
           const { frameId, ts } = frames.add(raw);
-          const { sourceId, sourceWidth, sourceHeight } = raw;
-          notify(emit, { type: 'frame', frame: { frameId, sourceId, sourceWidth, sourceHeight, ts,
-            url: `data:image/png;base64,${png.toString('base64')}` } });
+          if (lastFrame - lastStill >= frameEmitIntervalMs) {
+            const png = await encodeBgrPng(raw, { maxEdge: 960 });
+            if (abort.signal.aborted) return;
+            lastStill = performance.now();
+            const { sourceId, sourceWidth, sourceHeight } = raw;
+            notify(emit, { type: 'frame', frame: { frameId, sourceId, sourceWidth, sourceHeight, ts,
+              url: `data:image/png;base64,${png.toString('base64')}` } });
+          }
           notify(onFrame, Object.freeze({ ...raw, frameId, ts }));
         }
         if (performance.now() - lastFrame > frameHealthMs) throw deviceError('NO_FRAMES', '视频源已停止提供新画面，请检查后重连。');
@@ -268,8 +272,10 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
         notify(onVideoPreference, { ...preference });
       }
       const fps = state.reportedFps > 0 ? state.reportedFps : backend === 'wgc' ? undefined : state.requestedFps;
+      const previewUrl = previewUrlFor?.(info);
       updateVideo({ status: 'connected', device, api, sourceId: info.sourceId, sourceWidth: info.width, sourceHeight: info.height,
-        ...(Number.isFinite(fps) ? { fps } : {}) });
+        ...(Number.isFinite(fps) ? { fps } : {}),
+        ...(previewUrl ? { previewUrl } : {}) });
       framePump = new AbortController();
       void pumpFrames(info, framePump);
     } catch (error) {

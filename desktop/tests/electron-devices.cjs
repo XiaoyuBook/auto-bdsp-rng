@@ -103,6 +103,12 @@ async function testDevices({ main, ready, rpc, js, subscribe, waitFor, BrowserWi
   const identity = { frameId, sourceId };
   assert.ok(sourceId && sourceWidth >= 150 && sourceHeight >= 150);
   assert.match(frame.url, /^data:image\/png;base64,/);
+  const streamReadyMain = await waitFor(() => js(main, `(() => {
+    const img = document.querySelector('img.stage-stream');
+    return img && img.naturalWidth > 0 && img.naturalHeight > 0 && img.style.opacity === '1' ? { src: img.src, w: img.naturalWidth, h: img.naturalHeight } : null;
+  })()`), '主窗口原生 MJPEG 实时流');
+  assert.match(streamReadyMain.src, /^bdsp-preview:\/\/live\//);
+  console.log(`PASS 主窗口原生 MJPEG 预览流就绪 (${streamReadyMain.w}x${streamReadyMain.h})`);
   await rpc(main, 'devices.pinFrame', identity);
   const configs = await rpc(main, 'config.listSeed', {});
   const base = configs.find(item => item.kind === 'normal');
@@ -126,6 +132,12 @@ async function testDevices({ main, ready, rpc, js, subscribe, waitFor, BrowserWi
   await waitFor(() => js(preview, `Boolean(window.desktop && location.hash === '#/preview')`), '预览桥接');
   await subscribe(preview);
   assert.equal((await waitVideo(preview)).frame.sourceId, sourceId);
+  const streamReadyPreview = await waitFor(() => js(preview, `(() => {
+    const img = document.querySelector('img.stage-stream');
+    return img && img.naturalWidth > 0 && img.naturalHeight > 0 && img.style.opacity === '1' ? { src: img.src, w: img.naturalWidth, h: img.naturalHeight } : null;
+  })()`), '独立预览原生 MJPEG 实时流');
+  assert.match(streamReadyPreview.src, /^bdsp-preview:\/\/live\//);
+  console.log(`PASS 独立预览窗口原生 MJPEG 预览流就绪 (${streamReadyPreview.w}x${streamReadyPreview.h})`);
   assert.deepEqual((await waitOverlay(preview, true)).overlay.matchRoi, roi);
   await assert.rejects(rpc(preview, 'devices.disconnectVideo', {}), /无权访问/);
   await assert.rejects(rpc(preview, 'prefs.get', {}), /无权访问/);
