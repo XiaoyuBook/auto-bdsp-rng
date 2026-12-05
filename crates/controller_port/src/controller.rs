@@ -345,6 +345,50 @@ impl ControllerLease {
         }
     }
 
+    /// 在已确认当前连接同代、无排队及在途写入且控制器状态已全中立时，静默释放独占租约。
+    /// 适用于脚本因首键前迟到复核被拒（`attempted_input == false`）或暂停已归中后的零报文退出；
+    /// 释放后 `Drop` 不会补发任何串口字节，手动通道仍保持待机直到显式启用。
+    /// 若仍有未完成写入或当前非中立状态，返回 `Busy`，调用方应改用 `release_with_deadline`。
+    pub fn release_neutral(&self) -> Result<(), ControllerError> {
+        let shared = &self.port.handle.shared;
+        let mut state = shared.state.lock().unwrap();
+        let mut stop = self.owner.stop.lock().unwrap();
+        match &*stop {
+            Stop::Done(NeutralReceipt::SerialWrite { .. } | NeutralReceipt::DeviceAck { .. }) => {
+                return Ok(());
+            }
+            Stop::Done(NeutralReceipt::Failed { error, .. }) => return Err(error.clone()),
+            Stop::Pending(_) => return Err(ControllerError::Busy),
+            Stop::Active => {}
+        }
+        let generation = state.match_owner(&self.owner)?;
+        let has_pending_lease_op = state.jobs.iter().any(|job| {
+            matches!(
+                job,
+                Job::Run {
+                    generation: g,
+                    operation: Operation::Report(_, None) | Operation::Amiibo(_) | Operation::Neutral(_),
+                    ..
+                } if *g == generation
+            )
+        });
+        if state.in_flight_ops > 0
+            || has_pending_lease_op
+            || state.output.report != SwitchReport::NEUTRAL
+        {
+            return Err(ControllerError::Busy);
+        }
+        *stop = Stop::Done(NeutralReceipt::SerialWrite {
+            connection_generation: generation,
+        });
+        drop(stop);
+        state.owner = None;
+        state.output.lease_active = false;
+        state.bump_revision();
+        shared.changed.notify_all();
+        Ok(())
+    }
+
     fn execute(&self, operation: Operation) -> Result<(), ControllerError> {
         let shared = &self.port.handle.shared;
         let mut state = shared.state.lock().unwrap();
@@ -472,6 +516,7 @@ struct State {
     last_edge_seq: Option<u64>,
     next_lease_id: u64,
     owner: Option<Arc<LeaseState>>,
+    in_flight_ops: usize,
     jobs: VecDeque<Job>,
     manual_taps: Vec<mpsc::Sender<ManualTap>>,
     shutdown: bool,
@@ -493,6 +538,7 @@ impl Default for State {
             last_edge_seq: None,
             next_lease_id: 0,
             owner: None,
+            in_flight_ops: 0,
             jobs: VecDeque::new(),
             manual_taps: Vec::new(),
             shutdown: false,
@@ -670,7 +716,11 @@ impl Shared {
                     state = self.changed.wait(state).unwrap();
                 }
                 // 出队即提交给串口线程。接管或换代能取消尚未出队的动作，无法撤回已提交到旧端点的写。
-                state.jobs.pop_front()
+                let next = state.jobs.pop_front();
+                if matches!(next, Some(Job::Run { .. })) {
+                    state.in_flight_ops += 1;
+                }
+                next
             };
             match job {
                 None => break,
@@ -728,8 +778,9 @@ impl Shared {
             _ => None,
         };
         let (deadline, release_deadline) = {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             if state.output.connection_generation != generation {
+                state.in_flight_ops = state.in_flight_ops.saturating_sub(1);
                 return;
             }
             let now = Instant::now();
@@ -765,6 +816,7 @@ impl Shared {
             Err(ControllerError::ControllerLost)
         };
         let mut state = self.state.lock().unwrap();
+        state.in_flight_ops = state.in_flight_ops.saturating_sub(1);
         if state.output.connection_generation != generation {
             return;
         }

@@ -565,3 +565,29 @@ fn drop_requests_one_fallback_neutral() {
         ]
     );
 }
+
+#[test]
+fn release_neutral_releases_without_extra_packet_when_already_neutral_and_rejects_active_press() {
+    let (port, mock, _) = connected();
+    let lease = port.acquire().unwrap();
+    let writes_after_acquire = mock.writes().len();
+    lease.release_neutral().unwrap();
+    // 重复调用幂等，Drop 也不会补发额外归中报文
+    lease.release_neutral().unwrap();
+    drop(lease);
+    assert!(!port.output().lease_active);
+    assert_eq!(port.output().manual_state, ManualChannelState::Standby);
+    assert_eq!(mock.writes().len(), writes_after_acquire);
+
+    // 非中立时拒绝静默释放，需先归中再释放
+    let lease2 = port.acquire().unwrap();
+    lease2.send_report(report(&[SwitchButton::A])).unwrap();
+    assert_eq!(lease2.release_neutral(), Err(ControllerError::Busy));
+    assert!(port.output().lease_active);
+    let _ = lease2.neutral_keep_lease();
+    let writes_after_neutral = mock.writes().len();
+    lease2.release_neutral().unwrap();
+    drop(lease2);
+    assert!(!port.output().lease_active);
+    assert_eq!(mock.writes().len(), writes_after_neutral);
+}
