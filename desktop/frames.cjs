@@ -49,7 +49,7 @@ const expired = () => Object.assign(new Error('画面已过期或视频源已切
 
 function createFrameStore({ maxAgeMs = 30_000, maxBytes = 128 * 1024 * 1024, now = Date.now } = {}) {
   const history = new Map();
-  let sourceId, totalBytes = 0, frameId = 0, latestId, pinnedId;
+  let sourceId, totalBytes = 0, frameId = 0, latestId, pinnedId, held;
 
   const remove = (id, frame) => {
     history.delete(id);
@@ -62,7 +62,8 @@ function createFrameStore({ maxAgeMs = 30_000, maxBytes = 128 * 1024 * 1024, now
   };
   const find = ({ frameId: id, sourceId: requestedSource } = {}) => {
     expire();
-    const frame = history.get(id ?? latestId);
+    let frame = history.get(id ?? latestId);
+    if (!frame && held && (id === undefined || held.frameId === id)) frame = held;
     if (!frame || (requestedSource !== undefined && requestedSource !== frame.sourceId)) throw expired();
     return frame;
   };
@@ -73,7 +74,7 @@ function createFrameStore({ maxAgeMs = 30_000, maxBytes = 128 * 1024 * 1024, now
       sourceId = id;
       history.clear();
       totalBytes = 0;
-      latestId = pinnedId = undefined;
+      latestId = pinnedId = held = undefined;
     },
     add(raw) {
       if (!sourceId || sourceId !== raw.sourceId) throw expired();
@@ -96,6 +97,8 @@ function createFrameStore({ maxAgeMs = 30_000, maxBytes = 128 * 1024 * 1024, now
       return frame ? copy(frame) : null;
     },
     pin(ref) { pinnedId = find(ref).frameId; },
+    hold(ref) { held = copy(find(ref)); },
+    releaseHold() { held = undefined; },
   };
 }
 

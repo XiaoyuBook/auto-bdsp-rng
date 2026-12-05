@@ -64,7 +64,7 @@ export function CapturePage() {
       <div className="page-h"><h1>测种与校正</h1><span className="sub">手动捕获 Seed、TID/SID 测种和校正当前位置。捕获的 Seed 可以用于定点数据查询。</span></div>
       {error && <div className="callout warn" role="alert" style={{ marginBottom: 12 }}>{error}</div>}
       {busyTask && <div className="callout warn" style={{ marginBottom: 12 }}><I.warn s={14} />自动任务正在使用视频源与伊机控，手动测种暂不可用。</div>}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 12 }}>
+      <div className="capture-stack">
         <div className="card">
           <div className="card-h"><h3>捕获</h3></div>
           <div className="card-b col" style={{ gap: 12 }}>
@@ -107,20 +107,22 @@ export function CapturePage() {
             {seed0 && <div className="dim" style={{ fontSize: 12 }}>当前 Seed：<Seed v={seed0} label="Seed0" /> <Seed v={seed1} label="Seed1" /></div>}
           </div>
         </div>
-        <div className="card">
-          <div className="card-h"><h3>最近成功测种或校正</h3></div>
-          <div className="card-b col" style={{ gap: 8 }}>
-            {accepted ? <>
-              <div className="row wrap"><b>Adv {fmtInt(accepted.adv)}</b><Seed v={accepted.seed0} label="Seed0" /><Seed v={accepted.seed1} label="Seed1" /></div>
-              {accepted.mode === 'tid' && <button className="btn" onClick={() => navigate('tid', { view: 'id-table', seed0: accepted.seed0, seed1: accepted.seed1, adv: accepted.adv, measuredAt: accepted.measuredAt })}>打开 ID 表</button>}
-            </> : <span className="dim">暂无成功结果</span>}
+        <div className="capture-status-grid">
+          <div className="card">
+            <div className="card-h"><h3>最近成功测种或校正</h3></div>
+            <div className="card-b col" style={{ gap: 8 }}>
+              {accepted ? <>
+                <div className="row wrap"><b>Adv {fmtInt(accepted.adv)}</b><Seed v={accepted.seed0} label="Seed0" /><Seed v={accepted.seed1} label="Seed1" /></div>
+                {accepted.mode === 'tid' && <button className="btn" onClick={() => navigate('tid', { view: 'id-table', seed0: accepted.seed0, seed1: accepted.seed1, adv: accepted.adv, measuredAt: accepted.measuredAt })}>打开 ID 表</button>}
+              </> : <span className="dim">暂无成功结果</span>}
+            </div>
           </div>
-        </div>
-        <div className="card">
-          <div className="card-h"><h3>实时活帧</h3><span className={'tag ' + (live?.active ? 'good' : '')}>{live?.active ? '推进中' : '已停止'}</span></div>
-          <div className="card-b col" style={{ gap: 8 }}>
-            {live && <div className="row wrap" data-testid="capture-live-values"><b>Adv {fmtInt(live.adv)}</b><Seed v={live.seed0} label="Seed0" /><Seed v={live.seed1} label="Seed1" /></div>}
-            <button className="btn" disabled={pending || !!capture || !accepted || (!live?.active && disabled)} onClick={() => act(() => api().request(live?.active ? 'capture.liveStop' : 'capture.liveStart', {}))}>{live?.active ? '停止活帧' : '开启活帧'}</button>
+          <div className="card">
+            <div className="card-h"><h3>实时活帧</h3><span className={'tag ' + (live?.active ? 'good' : '')}>{live?.active ? '推进中' : '已停止'}</span></div>
+            <div className="card-b col" style={{ gap: 8 }}>
+              {live && <div className="row wrap" data-testid="capture-live-values"><b>Adv {fmtInt(live.adv)}</b><Seed v={live.seed0} label="Seed0" /><Seed v={live.seed1} label="Seed1" /></div>}
+              <button className="btn" disabled={pending || !!capture || !accepted || (!live?.active && disabled)} onClick={() => act(() => api().request(live?.active ? 'capture.liveStop' : 'capture.liveStart', {}))}>{live?.active ? '停止活帧' : '开启活帧'}</button>
+            </div>
           </div>
         </div>
       </div>

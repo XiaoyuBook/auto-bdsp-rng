@@ -163,6 +163,11 @@ test('frame cache isolates raw bytes, honors pin/age/bytes and invalidates on so
   assert.throws(() => frames.get({ ...ref, sourceId: 'wrong-camera' }), { code: 'FRAME_EXPIRED' });
   clock = 30;
   assert.throws(() => frames.get(ref), { code: 'FRAME_EXPIRED' });
+  frames.hold({ frameId: latest.frameId, sourceId: 'camera-1' });
+  clock = 1000;
+  assert.equal(frames.get({ frameId: latest.frameId, sourceId: 'camera-1' }).frameId, latest.frameId);
+  frames.releaseHold();
+  assert.throws(() => frames.get({ frameId: latest.frameId, sourceId: 'camera-1' }), { code: 'FRAME_EXPIRED' });
   frames.setSource('camera-2');
   assert.equal(frames.latest(), null);
   assert.throws(() => frames.get(latest), { code: 'FRAME_EXPIRED' });
@@ -210,6 +215,11 @@ test('windows share one connection and one frame identity across replay, switchi
   const live = await until(() => preview.find(({ event }) => event.type === 'frame'));
   assert.deepEqual(live, main.find(({ sequence }) => sequence === live.sequence));
   await devices.request('devices.pinFrame', first);
+  const still = await devices.request('devices.captureSnapshot', {});
+  assert.equal(still.sourceId, first.sourceId);
+  assert.deepEqual(readPreview(still), { width: 2, height: 2, rgb: [0, 0, 255, 255, 0, 0, 0, 255, 0, 30, 20, 10] });
+  assert.deepEqual(devices.frames.get(still).pixels, bgr);
+  await devices.request('devices.releaseSnapshot', {});
   await assert.rejects(devices.request('devices.connectVideo', { ...videoParams, device: 'Capture B' }), { code: 'BUSY' });
   await devices.request('devices.reconnectVideo', { ...videoParams, device: 'Capture B' });
   const switched = await until(() => preview.find(({ event }) => event.type === 'frame' && event.frame.sourceId !== first.sourceId)?.event.frame);

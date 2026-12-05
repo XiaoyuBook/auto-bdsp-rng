@@ -64,7 +64,7 @@ test('desktop options and video selection survive restart and update both window
   const [_, snapshot] = await Promise.all([
     prefs.saveVideo(video),
     prefs.request('prefs.save', { previewAlwaysOnTop: false, previewShowRegions: false,
-      zoomFactor: 0.8, monitorCollapsed: false, monitorWidth: 500 }),
+      zoomFactor: 0.8, monitorCollapsed: true, monitorWidth: 500 }),
   ]);
   assert.deepEqual(events, [{ type: 'prefs.changed', preferences: snapshot }]);
   assert.equal(preview.onTop, false);
@@ -109,7 +109,7 @@ test('older, malformed and invalid preferences load defaults and reject invalid 
     zoomFactor: 4, monitorWidth: 14, video: { id: 'incorrect' }, mainBounds: { width: -1 } }));
   const prefs = create();
   assert.deepEqual(await prefs.request('prefs.get'), {
-    previewAlwaysOnTop: true, previewShowRegions: false, zoomFactor: null, monitorCollapsed: true,
+    previewAlwaysOnTop: true, previewShowRegions: false, zoomFactor: null, monitorCollapsed: false,
   });
   assert.equal(prefs.getVideo(), undefined);
   await assert.rejects(prefs.request('prefs.save', { previewAlwaysOnTop: false, mainBounds: primary.workArea }), /mainBounds/);
@@ -164,11 +164,11 @@ test('closing drains writes accepted before preference loading and cancels futur
   const main = new MockWindow();
   prefs.attachWindow(main);
   main.emit('resize');
-  const save = prefs.request('prefs.save', { monitorCollapsed: false });
+  const save = prefs.request('prefs.save', { monitorCollapsed: true });
   const stopping = prefs.close();
   assert.equal(prefs.close(), stopping);
   loading.resolve(undefined);
-  assert.equal((await firstWrite.promise).monitorCollapsed, false);
+  assert.equal((await firstWrite.promise).monitorCollapsed, true);
   assert.equal(await Promise.race([stopping, Promise.resolve('writing')]), 'writing');
   lockedWrite.resolve();
   await stopping;

@@ -1,4 +1,4 @@
-const DEFAULTS = Object.freeze({ previewAlwaysOnTop: true, previewShowRegions: true, zoomFactor: null, monitorCollapsed: true });
+const DEFAULTS = Object.freeze({ previewAlwaysOnTop: true, previewShowRegions: true, zoomFactor: null, monitorCollapsed: false });
 const minimum = { width: 720, height: 480 };
 const videoApis = new Set(['auto', 'mf', 'dshow', 'obs']);
 const boolean = value => typeof value === 'boolean';

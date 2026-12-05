@@ -86,6 +86,8 @@ export interface Framing {
   from: Page;
   scope: string;
   locked: boolean;
+  /** 每次从配置点击打开自增，用于触发即时静帧抓拍 */
+  seq: number;
 }
 
 export interface Toast { id: number; tone: 'info' | 'warn' | 'error' | 'good'; text: string }
@@ -188,6 +190,7 @@ let backend: Backend | null = null;
 let toastId = 1;
 let navSeq = 1;
 let fixSeq = 1;
+let framingSeq = 1;
 let deviceRevision = 0;
 let seedConfigRequest: Promise<SeedConfig[]> | null = null;
 
@@ -260,6 +263,9 @@ export function toast(text: string, tone: Toast['tone'] = 'info', ms = 3600) {
 
 export function navigate(page: Page, params?: Record<string, any>) {
   const leaving = page !== state.nav.page;
+  if (leaving && state.framing) {
+    void api().request('devices.releaseSnapshot', {}).catch(() => {});
+  }
   if (leaving && state.seedEdit) {
     if (state.capture?.test) void api().request('capture.stop', {}).catch(() => {});
     void api().request('config.previewRoi', { clear: true }).catch(() => {});
@@ -370,6 +376,7 @@ export function updateSeedEdit(patch: Partial<SeedConfig>) {
   setState((s) => ({ seedEdit: s.seedEdit && { ...s.seedEdit, cfg: { ...s.seedEdit.cfg, ...patch } } }));
 }
 export function cancelSeedEdit() {
+  if (state.framing) void api().request('devices.releaseSnapshot', {}).catch(() => {});
   setState(() => ({ seedEdit: null, framing: null }));
   api().request('config.previewRoi', { clear: true }).catch(() => {});
 }
@@ -394,7 +401,7 @@ export async function saveSeedEdit(): Promise<string | null> {
   return saved.id;
 }
 
-/** 从配置编辑进入大画布，直接进入所点的选取模式 */
+/** 从配置编辑进入右侧视频源框选模式，点击瞬间抓拍静帧 */
 export function openEyeCanvas(mode: 'roi' | 'template') {
   const e = state.seedEdit;
   if (!e) return;
@@ -418,16 +425,18 @@ export function openEyeCanvas(mode: 'roi' | 'template') {
       from: s.nav.page,
       scope: e.scope,
       locked,
+      seq: framingSeq++,
     },
   }));
 }
 export function patchFraming(p: Partial<Framing>) {
   setState((s) => ({ framing: s.framing && { ...s.framing, ...p } }));
 }
-/** 应用并返回：把画布结果写入配置草稿 */
+/** 应用并返回：把框选结果写入配置草稿 */
 export function applyEyeCanvas() {
   const f = state.framing;
   const e = state.seedEdit;
+  void api().request('devices.releaseSnapshot', {}).catch(() => {});
   if (!f || !e) return setState(() => ({ framing: null }));
   setState(() => ({
     framing: null,
@@ -436,8 +445,9 @@ export function applyEyeCanvas() {
   const parts = [f.touched.roi && `ROI ${f.roi.w}×${f.roi.h}`, f.template && `眼睛模板 ${f.template.rect.w}×${f.template.rect.h}`, f.touched.threshold && `阈值 ${f.threshold.toFixed(2)}`].filter(Boolean);
   toast(parts.length ? `已写入草稿：${parts.join('、')}。点「保存配置」后生效` : '未做修改', parts.length ? 'good' : 'info', 3000);
 }
-/** 取消或 Esc：回到原处，草稿保持进入画布前的样子 */
+/** 取消或 Esc：回到监视状态，草稿保持进入框选前的样子 */
 export function cancelEyeCanvas() {
+  if (state.framing) void api().request('devices.releaseSnapshot', {}).catch(() => {});
   setState(() => ({ framing: null }));
 }
 /** 关闭画布（兼容旧调用） */
