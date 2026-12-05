@@ -1,0 +1,827 @@
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Condvar, Mutex, MutexGuard, mpsc},
+    thread,
+    time::Instant,
+};
+
+use crate::{
+    ControllerError, LeaseToken, ManualChannelState, ManualInputChange, ManualInputEdge,
+    NeutralReceipt, SERIAL_TIMEOUT, SerialTransport, SwitchReport, SystemSerialTransport,
+    protocol::{ACK, AMIIBO_COMMAND, BAUD_RATES, HELLO, HELLO_REPLY, exchange, io_error},
+};
+
+/// 当前连接和手柄输出的快照。`report` 为最后一帧成功写入的状态，断开时重置为中立。
+/// `baud_rate` 的单位为位/秒，未通过握手时为 `None`。
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct ControllerOutput {
+    /// 当前连接代数。断开、重连或传输故障时递增。
+    pub connection_generation: u64,
+    /// 握手成功后的波特率（位/秒）。断开或握手期间为 `None`。
+    pub baud_rate: Option<u32>,
+    /// 手动通道当前开放状态。
+    pub manual_state: ManualChannelState,
+    /// 每次封存此前手动输入时递增。
+    pub manual_epoch: u64,
+    /// 已保留独占控制权，包含接管归中和有界释放期间。
+    pub lease_active: bool,
+    /// 最新成功写入的报告。断开后为全中立。
+    pub report: SwitchReport,
+}
+
+/// 已写出的手动状态变化，按串口发送次序发布。`edge.observed_at_ms` 保留输入源的原始单调时间。
+/// 强制归中、握手和自动动作由输出快照观察，不是录制用的人为输入边沿。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManualTap {
+    /// 实际发送的输入边沿。
+    pub edge: ManualInputEdge,
+    /// 该边沿生效后的完整手柄状态。
+    pub report: SwitchReport,
+}
+
+/// 最新状态订阅。每位读者独立观察版本，读取缓慢时合并中间快照，串口线程不等待读者。
+pub struct ControllerOutputSubscription {
+    shared: Arc<Shared>,
+    seen_revision: Option<u64>,
+}
+
+impl ControllerOutputSubscription {
+    /// 首次读取返回当时的最新快照。之后等待新版本，超出绝对单调截止时间或控制器销毁时返回 `None`。
+    pub fn next_until(&mut self, deadline: Instant) -> Option<ControllerOutput> {
+        let mut state = self.shared.state.lock().unwrap();
+        loop {
+            if self.seen_revision != Some(state.revision) {
+                self.seen_revision = Some(state.revision);
+                return Some(state.output.clone());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || state.shutdown {
+                return None;
+            }
+            (state, _) = self.shared.changed.wait_timeout(state, remaining).unwrap();
+        }
+    }
+}
+
+/// 生产手柄入口。克隆共享一条独占串口线程及其仲裁状态，使用同一连接代数。
+#[derive(Clone)]
+pub struct ControllerPort {
+    handle: Arc<Handle>,
+}
+
+impl Default for ControllerPort {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ControllerPort {
+    /// 启动单个串口线程，初始连接代数为 `0`，手动通道关闭。
+    pub fn new() -> Self {
+        let shared = Arc::new(Shared::default());
+        let worker = Arc::clone(&shared);
+        thread::Builder::new()
+            .name("easycon-serial".into())
+            .spawn(move || worker.run())
+            .expect("无法启动伊机控串口线程");
+        Self {
+            handle: Arc::new(Handle { shared }),
+        }
+    }
+
+    /// 在串口线程打开真实端口并握手，成功返回新连接代数。调用会等待握手，不应在键盘钩子调用。
+    pub fn connect(&self, port: &str) -> Result<u64, ControllerError> {
+        self.connect_with(port, Box::new(SystemSerialTransport::new()))
+    }
+
+    /// 在串口线程打开注入的端口并握手，成功返回新连接代数。
+    /// 每次调用先废弃旧代，待当前 I/O 结束并关闭旧端点，再依次试 `115200` 和 `9600` 位/秒。
+    /// 空端口名直接报错。两档均失败或被并发换代时返回错误，手动通道保持关闭。
+    pub fn connect_with(
+        &self,
+        port: &str,
+        transport: Box<dyn SerialTransport>,
+    ) -> Result<u64, ControllerError> {
+        let port = port.trim();
+        if port.is_empty() {
+            return Err(ControllerError::WriteFailed("串口名不能为空".into()));
+        }
+        let shared = &self.handle.shared;
+        let done = Arc::new(Completion::default());
+        let mut state = shared.state.lock().unwrap();
+        state.invalidate();
+        let generation = state.output.connection_generation;
+        state.jobs.push_back(Job::Connect {
+            generation,
+            port: port.to_owned(),
+            transport,
+            done: Arc::clone(&done),
+        });
+        shared.changed.notify_all();
+        shared.wait(state, generation, &done).map(|()| generation)
+    }
+
+    /// 立即隔离旧连接及其排队动作，并请求串口线程关闭其端点。
+    /// 正常停止先用当前持有者归中，再调用本方法。正在执行的驱动 I/O 仍受传输截止时间约束。
+    pub fn disconnect(&self) {
+        let shared = &self.handle.shared;
+        let mut state = shared.state.lock().unwrap();
+        state.invalidate();
+        state.jobs.push_back(Job::Close);
+        shared.changed.notify_all();
+    }
+
+    /// 读取最新状态。已掉线时 `baud_rate` 为 `None`。
+    pub fn output(&self) -> ControllerOutput {
+        self.handle.shared.state.lock().unwrap().output.clone()
+    }
+
+    /// 从订阅后的首次读取开始接收最新状态。慢读者会跳过中间快照。
+    pub fn subscribe_output(&self) -> ControllerOutputSubscription {
+        ControllerOutputSubscription {
+            shared: Arc::clone(&self.handle.shared),
+            seen_revision: None,
+        }
+    }
+
+    /// 订阅成功写出的手动边沿。流保留全部事件，录制结束时应丢弃接收端。
+    pub fn subscribe_manual_tap(&self) -> mpsc::Receiver<ManualTap> {
+        let (tx, rx) = mpsc::channel();
+        self.handle
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .manual_taps
+            .push(tx);
+        rx
+    }
+
+    /// 返回共享的低优先级输入通道。初始及换代后需要显式启用。
+    pub fn manual_channel(&self) -> ManualChannel {
+        ManualChannel { port: self.clone() }
+    }
+
+    /// 请求高优先级控制权。在仲裁锁内切待机、丢弃未开始写入的手动边沿并排入归中。
+    /// 已开始的写保留原顺序。归中写成功后返回租约，无连接返回 `ControllerLost`，已有持有者返回 `Busy`。
+    pub fn acquire(&self) -> Result<ControllerLease, ControllerError> {
+        let shared = &self.handle.shared;
+        let mut state = shared.state.lock().unwrap();
+        let generation = state.connected_generation()?;
+        if state.owner.is_some() {
+            return Err(ControllerError::Busy);
+        }
+        state.fence_manual();
+        state.output.manual_state = ManualChannelState::Standby;
+        state.next_lease_id += 1;
+        let owner = Arc::new(LeaseState {
+            token: LeaseToken {
+                connection_generation: generation,
+                lease_id: state.next_lease_id,
+            },
+            stop: Mutex::new(Stop::Active),
+        });
+        state.owner = Some(Arc::clone(&owner));
+        state.output.lease_active = true;
+        state.bump_revision();
+        shared.enqueue_and_wait(state, generation, Operation::Neutral(None))?;
+        Ok(ControllerLease {
+            port: self.clone(),
+            owner,
+        })
+    }
+
+    /// 无独占租约时清空手动按住状态、封存旧手动输入，并同步等待归中回执。
+    /// 已有持有者返回 `Failed`，持有者应调用自己的 `neutral_keep_lease()`。
+    pub fn send_neutral(&self) -> NeutralReceipt {
+        let shared = &self.handle.shared;
+        let mut state = shared.state.lock().unwrap();
+        let generation = state.output.connection_generation;
+        let result = state.connected_generation().and_then(|_| {
+            if state.owner.is_some() {
+                return Err(ControllerError::Busy);
+            }
+            state.fence_manual();
+            state.bump_revision();
+            shared.enqueue_and_wait(state, generation, Operation::Neutral(None))
+        });
+        receipt(generation, result)
+    }
+}
+
+/// 低优先级手动入口。宿主负责按键映射、焦点与输入框检测、透传和序号生成。
+#[derive(Clone)]
+pub struct ManualChannel {
+    port: ControllerPort,
+}
+
+impl ManualChannel {
+    /// 设置手动状态。进入待机或关闭会清空此前排队及已按住的状态，并在串口线程请求归中。
+    /// 归中接到已开始的写之后。重复相同状态没有额外报文。
+    /// 失焦、输入框或弹窗应从宿主调用此方法切待机。归中完成可通过输出订阅观察。
+    /// 有独占租约时禁止启用。断开时禁止启用，其余状态仅更新本地状态。
+    pub fn set_state(&self, target: ManualChannelState) -> Result<(), ControllerError> {
+        let shared = &self.port.handle.shared;
+        let mut state = shared.state.lock().unwrap();
+        if target == ManualChannelState::Enabled {
+            state.connected_generation()?;
+            if state.owner.is_some() {
+                return Err(ControllerError::Busy);
+            }
+        }
+        if state.output.manual_state == target {
+            return Ok(());
+        }
+        state.fence_manual();
+        state.output.manual_state = target;
+        state.bump_revision();
+        if target != ManualChannelState::Enabled
+            && state.owner.is_none()
+            && let Ok(generation) = state.connected_generation()
+        {
+            state.jobs.push_back(Job::Run {
+                generation,
+                operation: Operation::Neutral(None),
+                done: None,
+            });
+        }
+        shared.changed.notify_all();
+        Ok(())
+    }
+
+    /// 提交一个手动边沿。排队成功返回 `true`，重复序号、无变化、待机或已被租约接管时返回 `false`。
+    /// 序号必须在同一连接代内严格递增，包含拦截的边沿。连接失效或边沿代数不符时返回 `ControllerLost`。
+    /// 本方法仅操作短时状态锁，不等待串口。前序慢写期间每次跃迁都有独立的不可变帧。
+    pub fn submit(&self, edge: ManualInputEdge) -> Result<bool, ControllerError> {
+        let shared = &self.port.handle.shared;
+        let mut state = shared.state.lock().unwrap();
+        let generation = state.connected_generation()?;
+        if edge.connection_generation != generation {
+            return Err(ControllerError::ControllerLost);
+        }
+        if state.last_edge_seq.is_some_and(|seq| seq >= edge.edge_seq) {
+            return Ok(false);
+        }
+        state.last_edge_seq = Some(edge.edge_seq);
+        if state.owner.is_some() || state.output.manual_state != ManualChannelState::Enabled {
+            return Ok(false);
+        }
+        if !apply_edge(&mut state.manual_report, edge.change) {
+            return Ok(false);
+        }
+        let report = state.manual_report.clone();
+        state.jobs.push_back(Job::Run {
+            generation,
+            operation: Operation::Report(report, Some(edge)),
+            done: None,
+        });
+        shared.changed.notify_all();
+        Ok(true)
+    }
+}
+
+/// 当前连接内的独占写入许可。暂停沿用原实例，多个停止调用可共享同一个 `Arc<ControllerLease>`。
+/// 正常结束请显式等待释放回执。丢弃时异步请求兜底归中，保留已经产生的回执。
+pub struct ControllerLease {
+    port: ControllerPort,
+    owner: Arc<LeaseState>,
+}
+
+impl ControllerLease {
+    /// 返回本次持有的租约标识。暂停后标识不变，换代或释放后旧标识无法写入。
+    pub fn token(&self) -> LeaseToken {
+        self.owner.token
+    }
+
+    /// 同步写出一次完整报告，成功表示主机写完串口。掉线或换代返回 `ControllerLost`。
+    /// 已释放或正在停止后返回 `LeaseExpired`，暂停归中清掉的排队写返回 `Busy`。
+    pub fn send_report(&self, report: SwitchReport) -> Result<(), ControllerError> {
+        self.execute(Operation::Report(report, None))
+    }
+
+    /// 在当前租约内切换 `0..=15` 的 Amiibo 槽位。收到本命令的 `0xFF` 后才返回成功。
+    /// 非法槽位直接报错且不发字节。应答超时废弃连接并返回 `ControllerLost`。
+    pub fn change_amiibo(&self, slot: u8) -> Result<(), ControllerError> {
+        if slot > 15 {
+            return Err(ControllerError::WriteFailed(
+                "Amiibo 槽位应在 0..=15 内".into(),
+            ));
+        }
+        self.execute(Operation::Amiibo(slot))
+    }
+
+    /// 封住此前排队的自动输入并等待中立帧写入。成功后仍持有原租约，手动输入继续拦截。
+    /// 恢复时调用方可沿用本租约重放其需保持的按键或摇杆状态。
+    pub fn neutral_keep_lease(&self) -> NeutralReceipt {
+        receipt(
+            self.token().connection_generation,
+            self.execute(Operation::Neutral(None)),
+        )
+    }
+
+    /// 停止接受当前租约的动作，清空未开始写入的动作，等待归中并释放租约。
+    /// 截止时间为单调时钟 `Instant`。并发调用共享同一次操作和最终回执，采用最早提交的截止时间。
+    /// 超期即隔离当前连接，同时缓存失败回执，避免新持有者接到未知手柄状态。释放后仍须显式启用手动。
+    pub fn release_with_deadline(&self, deadline: Instant) -> NeutralReceipt {
+        let shared = &self.port.handle.shared;
+        let mut state = shared.state.lock().unwrap();
+        self.begin_stop(&mut state, deadline);
+        shared.changed.notify_all();
+        loop {
+            let expires = match &*self.owner.stop.lock().unwrap() {
+                Stop::Done(result) => return result.clone(),
+                Stop::Pending(expires) => *expires,
+                Stop::Active => unreachable!("停止必须进入等待或终态"),
+            };
+            let left = expires.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                state.finish_stop(&self.owner, Err(ControllerError::TimedOut));
+                shared.changed.notify_all();
+            } else {
+                (state, _) = shared.changed.wait_timeout(state, left).unwrap();
+            }
+        }
+    }
+
+    fn execute(&self, operation: Operation) -> Result<(), ControllerError> {
+        let shared = &self.port.handle.shared;
+        let mut state = shared.state.lock().unwrap();
+        let generation = state.check_owner(&self.owner)?;
+        if matches!(operation, Operation::Neutral(_)) {
+            state.cancel_actions(ControllerError::Busy);
+        }
+        shared.enqueue_and_wait(state, generation, operation)
+    }
+
+    fn begin_stop(&self, state: &mut State, deadline: Instant) {
+        let mut stop = self.owner.stop.lock().unwrap();
+        let generation = self.token().connection_generation;
+        match &mut *stop {
+            Stop::Done(_) => return,
+            Stop::Pending(previous) => {
+                *previous = (*previous).min(deadline);
+                return;
+            }
+            Stop::Active => {}
+        }
+        if let Err(error) = state.match_owner(&self.owner) {
+            *stop = Stop::Done(receipt(generation, Err(error)));
+            return;
+        }
+        *stop = Stop::Pending(deadline);
+        state.cancel_actions(ControllerError::LeaseExpired);
+        state.jobs.push_back(Job::Run {
+            generation,
+            operation: Operation::Neutral(Some(Arc::clone(&self.owner))),
+            done: None,
+        });
+    }
+}
+
+impl Drop for ControllerLease {
+    fn drop(&mut self) {
+        let shared = &self.port.handle.shared;
+        let mut state = shared.state.lock().unwrap();
+        self.begin_stop(&mut state, Instant::now() + SERIAL_TIMEOUT);
+        shared.changed.notify_all();
+    }
+}
+
+fn apply_edge(report: &mut SwitchReport, change: ManualInputChange) -> bool {
+    fn replace<T: Eq>(current: &mut T, next: T) -> bool {
+        if *current == next {
+            return false;
+        }
+        *current = next;
+        true
+    }
+    match change {
+        ManualInputChange::Button { button, pressed } => match (
+            report.buttons.iter().position(|key| *key == button),
+            pressed,
+        ) {
+            (Some(index), false) => {
+                report.buttons.remove(index);
+                true
+            }
+            (None, true) => {
+                report.buttons.push(button);
+                true
+            }
+            _ => false,
+        },
+        ManualInputChange::Hat(hat) => replace(&mut report.hat, hat),
+        ManualInputChange::LeftStick(pos) => replace(&mut report.left_stick, pos),
+        ManualInputChange::RightStick(pos) => replace(&mut report.right_stick, pos),
+    }
+}
+
+fn receipt(connection_generation: u64, result: Result<(), ControllerError>) -> NeutralReceipt {
+    match result {
+        Ok(()) => NeutralReceipt::SerialWrite {
+            connection_generation,
+        },
+        Err(error) => NeutralReceipt::Failed {
+            connection_generation,
+            error,
+        },
+    }
+}
+
+#[derive(Default)]
+struct Completion(Mutex<Option<Result<(), ControllerError>>>);
+
+struct LeaseState {
+    token: LeaseToken,
+    stop: Mutex<Stop>,
+}
+
+enum Stop {
+    Active,
+    Pending(Instant),
+    Done(NeutralReceipt),
+}
+
+enum Job {
+    Connect {
+        generation: u64,
+        port: String,
+        transport: Box<dyn SerialTransport>,
+        done: Arc<Completion>,
+    },
+    Run {
+        generation: u64,
+        operation: Operation,
+        done: Option<Arc<Completion>>,
+    },
+    Close,
+}
+
+enum Operation {
+    Report(SwitchReport, Option<ManualInputEdge>),
+    Amiibo(u8),
+    Neutral(Option<Arc<LeaseState>>),
+}
+
+struct State {
+    output: ControllerOutput,
+    revision: u64,
+    manual_report: SwitchReport,
+    last_edge_seq: Option<u64>,
+    next_lease_id: u64,
+    owner: Option<Arc<LeaseState>>,
+    jobs: VecDeque<Job>,
+    manual_taps: Vec<mpsc::Sender<ManualTap>>,
+    shutdown: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            output: ControllerOutput {
+                connection_generation: 0,
+                baud_rate: None,
+                manual_state: ManualChannelState::Closed,
+                manual_epoch: 0,
+                lease_active: false,
+                report: SwitchReport::NEUTRAL,
+            },
+            revision: 0,
+            manual_report: SwitchReport::NEUTRAL,
+            last_edge_seq: None,
+            next_lease_id: 0,
+            owner: None,
+            jobs: VecDeque::new(),
+            manual_taps: Vec::new(),
+            shutdown: false,
+        }
+    }
+}
+
+impl State {
+    fn bump_revision(&mut self) {
+        self.revision += 1;
+    }
+
+    fn connected_generation(&self) -> Result<u64, ControllerError> {
+        self.output
+            .baud_rate
+            .map(|_| self.output.connection_generation)
+            .ok_or(ControllerError::ControllerLost)
+    }
+
+    fn match_owner(&self, owner: &LeaseState) -> Result<u64, ControllerError> {
+        let generation = self.connected_generation()?;
+        if generation != owner.token.connection_generation {
+            return Err(ControllerError::ControllerLost);
+        }
+        if self
+            .owner
+            .as_ref()
+            .is_none_or(|current| current.token != owner.token)
+        {
+            return Err(ControllerError::LeaseExpired);
+        }
+        Ok(generation)
+    }
+
+    fn check_owner(&self, owner: &LeaseState) -> Result<u64, ControllerError> {
+        let generation = self.match_owner(owner)?;
+        if !matches!(*owner.stop.lock().unwrap(), Stop::Active) {
+            return Err(ControllerError::LeaseExpired);
+        }
+        Ok(generation)
+    }
+
+    fn fence_manual(&mut self) {
+        self.output.manual_epoch += 1;
+        self.manual_report = SwitchReport::NEUTRAL;
+        self.jobs.retain(|job| {
+            !matches!(
+                job,
+                Job::Run {
+                    operation: Operation::Report(_, Some(_)),
+                    ..
+                }
+            )
+        });
+    }
+
+    fn cancel_actions(&mut self, error: ControllerError) {
+        self.jobs.retain(|job| {
+            if let Job::Run {
+                operation: Operation::Report(_, None) | Operation::Amiibo(_),
+                done,
+                ..
+            } = job
+            {
+                if let Some(done) = done {
+                    *done.0.lock().unwrap() = Some(Err(error.clone()));
+                }
+                return false;
+            }
+            true
+        });
+    }
+
+    fn invalidate(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            let mut stop = owner.stop.lock().unwrap();
+            if matches!(*stop, Stop::Pending(_)) {
+                *stop = Stop::Done(receipt(
+                    owner.token.connection_generation,
+                    Err(ControllerError::ControllerLost),
+                ));
+            }
+        }
+        self.jobs.clear();
+        self.output.connection_generation += 1;
+        self.output.baud_rate = None;
+        self.output.manual_state = ManualChannelState::Closed;
+        self.output.lease_active = false;
+        self.output.report = SwitchReport::NEUTRAL;
+        self.last_edge_seq = None;
+        self.fence_manual();
+        self.bump_revision();
+    }
+
+    fn finish_stop(&mut self, owner: &LeaseState, result: Result<(), ControllerError>) {
+        let failed = result.is_err();
+        {
+            let mut stop = owner.stop.lock().unwrap();
+            if !matches!(*stop, Stop::Pending(_)) {
+                return;
+            }
+            *stop = Stop::Done(receipt(owner.token.connection_generation, result));
+        }
+        if failed {
+            self.invalidate();
+            self.jobs.push_back(Job::Close);
+        } else {
+            self.owner = None;
+            self.output.lease_active = false;
+            self.bump_revision();
+        }
+    }
+}
+
+struct Handle {
+    shared: Arc<Shared>,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let mut state = self.shared.state.lock().unwrap();
+        // 租约的 Drop 可能刚排入兜底归中。串口线程排空后退出。
+        state.shutdown = true;
+        state.manual_taps.clear();
+        self.shared.changed.notify_all();
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn enqueue_and_wait(
+        &self,
+        mut state: MutexGuard<'_, State>,
+        generation: u64,
+        operation: Operation,
+    ) -> Result<(), ControllerError> {
+        let done = Arc::new(Completion::default());
+        state.jobs.push_back(Job::Run {
+            generation,
+            operation,
+            done: Some(Arc::clone(&done)),
+        });
+        self.changed.notify_all();
+        self.wait(state, generation, &done)
+    }
+
+    fn wait(
+        &self,
+        mut state: MutexGuard<'_, State>,
+        generation: u64,
+        done: &Completion,
+    ) -> Result<(), ControllerError> {
+        loop {
+            if let Some(result) = done.0.lock().unwrap().take() {
+                return result;
+            }
+            if state.output.connection_generation != generation {
+                return Err(ControllerError::ControllerLost);
+            }
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+
+    fn run(&self) {
+        let mut active: Option<Box<dyn SerialTransport>> = None;
+        loop {
+            let job = {
+                let mut state = self.state.lock().unwrap();
+                while state.jobs.is_empty() && !state.shutdown {
+                    state = self.changed.wait(state).unwrap();
+                }
+                // 出队即提交给串口线程。接管或换代能取消尚未出队的动作，无法撤回已提交到旧端点的写。
+                state.jobs.pop_front()
+            };
+            match job {
+                None => break,
+                Some(Job::Close) => close(&mut active),
+                Some(Job::Connect {
+                    generation,
+                    port,
+                    mut transport,
+                    done,
+                }) => {
+                    close(&mut active);
+                    let result = handshake(transport.as_mut(), &port);
+                    let mut state = self.state.lock().unwrap();
+                    if state.output.connection_generation == generation {
+                        match result {
+                            Ok(baud_rate) => {
+                                state.output.baud_rate = Some(baud_rate);
+                                state.bump_revision();
+                                *done.0.lock().unwrap() = Some(Ok(()));
+                                active = Some(transport);
+                                self.changed.notify_all();
+                                continue;
+                            }
+                            Err(error) => {
+                                *done.0.lock().unwrap() = Some(Err(error));
+                                state.invalidate();
+                            }
+                        }
+                    }
+                    self.changed.notify_all();
+                    drop(state);
+                    transport.close();
+                }
+                Some(Job::Run {
+                    generation,
+                    operation,
+                    done,
+                }) => {
+                    self.run_operation(generation, operation, done.as_deref(), &mut active);
+                }
+            }
+        }
+        close(&mut active);
+    }
+
+    fn run_operation(
+        &self,
+        generation: u64,
+        operation: Operation,
+        done: Option<&Completion>,
+        active: &mut Option<Box<dyn SerialTransport>>,
+    ) {
+        let release = match &operation {
+            Operation::Neutral(Some(release)) => Some(release),
+            _ => None,
+        };
+        let (deadline, release_deadline) = {
+            let state = self.state.lock().unwrap();
+            if state.output.connection_generation != generation {
+                return;
+            }
+            let now = Instant::now();
+            let mut deadline = now + SERIAL_TIMEOUT;
+            let release_deadline = release.map(|owner| match *owner.stop.lock().unwrap() {
+                Stop::Pending(expires) => expires,
+                _ => unreachable!("同代归中操作必须正在停止"),
+            });
+            if let Some(expires) = release_deadline {
+                deadline = deadline.min(expires);
+            }
+            (deadline, release_deadline)
+        };
+        let report = match &operation {
+            Operation::Report(report, _) => Some(report),
+            Operation::Neutral(_) => Some(&SwitchReport::NEUTRAL),
+            Operation::Amiibo(_) => None,
+        };
+        let mut result = if release_deadline.is_some_and(|expires| Instant::now() >= expires) {
+            Err(ControllerError::TimedOut)
+        } else if let Some(transport) = active.as_deref_mut() {
+            match &operation {
+                Operation::Amiibo(slot) => {
+                    exchange(transport, &[0xA5, *slot, AMIIBO_COMMAND], ACK, deadline)
+                }
+                _ => transport.write_all(
+                    &report.expect("应发送手柄报告").to_easycon_bytes(),
+                    deadline,
+                ),
+            }
+            .map_err(io_error)
+        } else {
+            Err(ControllerError::ControllerLost)
+        };
+        let mut state = self.state.lock().unwrap();
+        if state.output.connection_generation != generation {
+            return;
+        }
+        if let Some(owner) = release
+            && result.is_ok()
+            && matches!(*owner.stop.lock().unwrap(), Stop::Pending(expires) if Instant::now() >= expires)
+        {
+            result = Err(ControllerError::TimedOut);
+        }
+        if result.is_ok()
+            && let Some(report) = report
+        {
+            state.output.report = report.clone();
+            state.bump_revision();
+            if let Operation::Report(_, Some(edge)) = operation {
+                let tap = ManualTap {
+                    edge,
+                    report: state.output.report.clone(),
+                };
+                state.manual_taps.retain(|tx| tx.send(tap.clone()).is_ok());
+            }
+        }
+        let failed = result.is_err();
+        if let Some(done) = done {
+            *done.0.lock().unwrap() = Some(result.clone());
+        }
+        if let Some(owner) = release {
+            state.finish_stop(owner, result);
+        } else if failed {
+            // 部分帧或丢失应答会使设备状态不确定，旧租约和旧端点一起隔离。
+            state.invalidate();
+            state.jobs.push_back(Job::Close);
+        }
+        self.changed.notify_all();
+    }
+}
+
+fn close(active: &mut Option<Box<dyn SerialTransport>>) {
+    if let Some(mut old) = active.take() {
+        old.close();
+    }
+}
+
+fn handshake(transport: &mut dyn SerialTransport, port: &str) -> Result<u32, ControllerError> {
+    let mut error = ControllerError::ControllerLost;
+    for baud_rate in BAUD_RATES {
+        let deadline = Instant::now() + SERIAL_TIMEOUT;
+        match transport
+            .open(port, baud_rate, deadline)
+            .and_then(|()| exchange(transport, &HELLO, HELLO_REPLY, deadline))
+        {
+            Ok(()) => return Ok(baud_rate),
+            Err(reason) => {
+                error = io_error(reason);
+                transport.close();
+            }
+        }
+    }
+    Err(error)
+}
