@@ -27,7 +27,18 @@ use crate::{
 };
 
 const MAX_ADV: u64 = 1_000_000;
+/// 手动 40 眨测种与校正超时预算（10 分钟）。
 const CAPTURE_TIMEOUT_MS: u64 = 600_000;
+/// 手动小卡比兽 64 眨测种超时预算（20 分钟，覆盖长间隔 64 眨回放与实机采集）。
+const TID_CAPTURE_TIMEOUT_MS: u64 = 1_200_000;
+
+fn manual_capture_timeout_ms(mode: Mode) -> u64 {
+    if matches!(mode, Mode::Tid) {
+        TID_CAPTURE_TIMEOUT_MS
+    } else {
+        CAPTURE_TIMEOUT_MS
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct CaptureState(Mutex<CaptureSession>);
@@ -297,7 +308,7 @@ impl CoreGateway {
                 region: vision_rect(seed.config.roi),
                 threshold: seed.config.threshold,
                 entry: BlinkEntryMode::ManualOrConfigTest,
-                timeout_ms: CAPTURE_TIMEOUT_MS,
+                timeout_ms: manual_capture_timeout_ms(mode),
             },
             keepalive: lease.as_ref(),
         };
@@ -498,4 +509,16 @@ fn parse_seed_word(value: &str) -> Result<u64, GatewayError> {
         ));
     }
     u64::from_str_radix(value, 16).map_err(GatewayError::from_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_capture_timeout_extends_for_munchlax_64_blinks() {
+        assert_eq!(manual_capture_timeout_ms(Mode::Seed), 600_000);
+        assert_eq!(manual_capture_timeout_ms(Mode::Correction), 600_000);
+        assert_eq!(manual_capture_timeout_ms(Mode::Tid), 1_200_000);
+    }
 }

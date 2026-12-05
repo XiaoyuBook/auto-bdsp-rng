@@ -142,6 +142,19 @@ struct HuntAssets {
     existing_seed: Option<(SeedPair64, u64)>,
 }
 
+/// 自动测种超时预算（毫秒）：40 眨玩家/宝可梦通常 2–4 分钟，取 10 分钟兜底；
+/// 小卡比兽 64 眨（每眨 100–370 帧 @30fps）可达 13 分钟以上，取 20 分钟避免正常测种被误判超时。
+const AUTOMATED_CAPTURE_TIMEOUT_MS: u64 = 600_000;
+const AUTOMATED_TID_CAPTURE_TIMEOUT_MS: u64 = 1_200_000;
+
+fn automated_capture_timeout_ms(kind: SeedKind) -> u64 {
+    if matches!(kind, SeedKind::Tid) {
+        AUTOMATED_TID_CAPTURE_TIMEOUT_MS
+    } else {
+        AUTOMATED_CAPTURE_TIMEOUT_MS
+    }
+}
+
 impl CoreGateway {
     pub(crate) fn request_automation(
         &self,
@@ -431,7 +444,7 @@ impl CoreGateway {
                     region,
                     threshold: config.threshold,
                     entry: BlinkEntryMode::Automated,
-                    timeout_ms: 120_000,
+                    timeout_ms: automated_capture_timeout_ms(config.kind),
                 },
                 npc: u8::try_from(config.npc).map_err(error)?,
                 one_pk_npc: config.one_pk_npc,
@@ -1347,5 +1360,13 @@ mod tests {
         );
         assert_eq!(naming["detail"], "脚本第一行无效");
         assert!(item("displayTid").is_none());
+    }
+
+    #[test]
+    fn automated_capture_timeout_covers_40_and_64_blink_replays() {
+        assert_eq!(automated_capture_timeout_ms(SeedKind::Normal), 600_000);
+        assert_eq!(automated_capture_timeout_ms(SeedKind::Transition), 600_000);
+        assert_eq!(automated_capture_timeout_ms(SeedKind::Starter), 600_000);
+        assert_eq!(automated_capture_timeout_ms(SeedKind::Tid), 1_200_000);
     }
 }
