@@ -621,3 +621,94 @@ fn project_terminal(report: &StopReport) -> TerminalEvent {
         detail,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use bdsp_ledger::{
+        ControllerNeutral, DelayStrategy, Phase, RoundFrozen, RoundKey, RoundOutcome, RunLedger,
+        TaskKind,
+    };
+
+    use super::*;
+
+    fn submit(ledger: &RunLedger, run_id: &str, code: StopCode) -> LedgerTerminalEvent {
+        let key = RoundKey::new(run_id, 1);
+        ledger
+            .start_round(
+                key.clone(),
+                TaskKind::Hunt,
+                Phase::Reverse,
+                10,
+                RoundFrozen {
+                    delay: 100,
+                    strategy: DelayStrategy::Fixed,
+                    species: 491,
+                    target: None,
+                    script_wait_frames: 0,
+                    shiny_threshold_sec: Some(4.0),
+                },
+            )
+            .unwrap();
+        ledger
+            .finish_run(
+                20,
+                RoundOutcome::ReverseGuard,
+                StopReport {
+                    key,
+                    phase: Phase::Reverse,
+                    code,
+                    title: "结束".into(),
+                    detail: "运行详情".into(),
+                    evidence: Vec::new(),
+                    candidate_ids: Vec::new(),
+                    suggestions: Vec::new(),
+                    outcome: None,
+                    inputs_stopped: Some(true),
+                    candidate_refs: Vec::new(),
+                    controller_neutral: Some(ControllerNeutral {
+                        status: NeutralStatus::Unconfirmed,
+                        evidence: None,
+                        reason: Some("设备没有返回确认。".into()),
+                        error_code: None,
+                        cleanup_error: None,
+                        guidance: None,
+                    }),
+                    frame_preserved: None,
+                    frame_path: None,
+                },
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn protects_reverse_guard_and_preserves_neutral_warning() {
+        let ledger = RunLedger::default();
+        let terminal = terminal_for(&submit(&ledger, "protected", StopCode::ReverseGuard));
+        assert_eq!(terminal.status, TerminalStatus::ProtectedStop);
+        assert_eq!(terminal.code, "reverseGuard");
+        assert!(terminal.detail.contains("伊机控归中尚未确认"));
+
+        let terminal = terminal_for(&submit(&ledger, "cancelled", StopCode::UserStopped));
+        assert_eq!(terminal.status, TerminalStatus::Stopped);
+        assert!(terminal.detail.contains("设备没有返回确认"));
+    }
+
+    #[test]
+    fn startup_preserves_events_on_both_sides_of_the_snapshot() {
+        let ledger = RunLedger::default();
+        let (send, incoming) = mpsc::channel();
+        let first = submit(&ledger, "first", StopCode::Completed);
+        let snapshot = submit(&ledger, "snapshot", StopCode::Completed);
+        let newer = submit(&ledger, "newer", StopCode::Completed);
+        send.send(first.clone()).unwrap();
+        send.send(snapshot.clone()).unwrap();
+        send.send(newer.clone()).unwrap();
+        let mut received = Vec::new();
+        let after =
+            drain_before_snapshot(&incoming, &snapshot, &mut |event| received.push(event.seq));
+        assert_eq!(received, [first.seq, snapshot.seq]);
+        assert_eq!(after.unwrap().seq, newer.seq);
+    }
+}

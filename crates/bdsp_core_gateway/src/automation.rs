@@ -1144,3 +1144,57 @@ impl AutomationSink for CoreGateway {
         self.logs.publish(message);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readiness_replays_correlations_and_tid_slot_fix() {
+        let config = TidConfig::default();
+        let request = Correlation {
+            request_id: Some("tab-1".into()),
+            config_revision: Some(7),
+            device_generation: Some(GenerationWire {
+                video: 2,
+                controller: 6,
+            }),
+        };
+        let devices = PreflightDevices {
+            generation: DeviceGeneration {
+                video: 3,
+                controller: 6,
+            },
+            video_size: Some((1920, 1080)),
+            controller_ready: true,
+            ocr_ready: false,
+        };
+        let result = preflight::tid_preflight(&TidPreflight {
+            request: &request.request(devices.generation),
+            devices,
+            config: &config,
+            template: None,
+            scripts: &FrozenScripts::new(),
+            ocr_region_ready: false,
+        });
+        let failures = BTreeMap::from([("naming".into(), "脚本第一行无效".into())]);
+        let wire = preflight_wire(&result, None, Some(&config), None, &failures);
+        assert_eq!(wire["requestId"], "tab-1");
+        assert_eq!(wire["configRevision"], 7);
+        assert_eq!(
+            wire["deviceGeneration"],
+            json!({"video": 2, "controller": 6})
+        );
+        let items = wire["items"].as_array().unwrap();
+        let item = |id| items.iter().find(|row| row["id"] == id);
+        assert_eq!(item("video").unwrap()["status"], "missing");
+        let naming = item("tidNaming").unwrap();
+        assert_eq!(naming["group"], "script");
+        assert_eq!(
+            naming["fix"],
+            json!({"kind": "pickScript", "slot": "tidNaming"})
+        );
+        assert_eq!(naming["detail"], "脚本第一行无效");
+        assert!(item("displayTid").is_none());
+    }
+}
