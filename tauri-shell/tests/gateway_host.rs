@@ -1,0 +1,159 @@
+#![cfg(windows)]
+
+use std::sync::Arc;
+
+use bdsp_core_gateway::{
+    CoreGateway, GatewayOptions, SYNTHETIC_VIDEO_ID, SYNTHETIC_VIDEO_NAME, VIRTUAL_EASYCON_PORT,
+};
+use serde_json::json;
+use tauri::http::{Request, StatusCode};
+use tauri_shell::host::{host_commands::HostState, protocol::ProtocolState};
+
+#[test]
+fn synthetic_gateway_through_host() {
+    let root = tempfile::tempdir().unwrap();
+    let mut options = GatewayOptions::new(root.path(), root.path().join("scripts"));
+    options.synthetic.enabled = true;
+    let gateway = Arc::new(CoreGateway::new(options).unwrap());
+    let host = HostState::default();
+    host.attach_gateway(gateway.clone());
+    let preview = ProtocolState::from_gateway(gateway.clone());
+    let events = gateway.subscribe_events();
+
+    let snapshot = host.snapshot_value("host-test").unwrap();
+    let epoch = snapshot["sessionEpoch"].as_str().unwrap();
+    assert!(!epoch.is_empty());
+    assert!(
+        snapshot["watermarks"]["devices"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .is_ok()
+    );
+    assert!(
+        snapshot["cursors"]["log"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .is_ok()
+    );
+    let replay = snapshot["events"].as_array().unwrap();
+    assert_eq!(
+        replay[0],
+        json!({"type": "hello", "sample": false, "version": "host-test"})
+    );
+    for kind in [
+        "devices",
+        "prefs.changed",
+        "controller.keyboard",
+        "app.updateStatus",
+    ] {
+        assert!(replay.iter().any(|event| event["type"] == kind), "{kind}");
+    }
+    let request = |cmd, payload| host.request_core("main", cmd, payload).unwrap();
+    let devices = request("devices.list", json!({}));
+    assert!(
+        devices["cameras"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(SYNTHETIC_VIDEO_NAME))
+    );
+    assert!(
+        devices["ports"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(VIRTUAL_EASYCON_PORT))
+    );
+    for label in ["preview", "pad", "external"] {
+        let error = host
+            .request_core(label, "devices.list", json!({}))
+            .unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("WINDOW_FORBIDDEN"));
+    }
+    assert!(
+        host.request_core("preview", "app.activity", json!({}))
+            .is_ok()
+    );
+    assert!(
+        host.request_typing_in_input("main", json!({"typing": true}))
+            .is_ok()
+    );
+    assert!(
+        host.request_typing_in_input("main", json!({"typingInInput": false}))
+            .is_ok()
+    );
+    assert!(
+        host.request_typing_in_input("pad", json!({"typing": true}))
+            .is_err()
+    );
+    let invalid = host
+        .request_core("main", "devices.connectEasyCon", json!({}))
+        .unwrap_err();
+    assert_eq!(
+        serde_json::to_value(invalid).unwrap()["code"],
+        "INVALID_PAYLOAD"
+    );
+
+    request(
+        "devices.connectEasyCon",
+        json!({"port": VIRTUAL_EASYCON_PORT}),
+    );
+    request(
+        "devices.connectVideo",
+        json!({"api": "auto", "device": SYNTHETIC_VIDEO_ID}),
+    );
+    let generation = gateway.frame_hub().generation();
+    let live_url = format!("http://bdsp-preview.localhost/live/{generation}");
+    let respond = |url: &str| preview.respond(&Request::builder().uri(url).body(()).unwrap());
+    let live = respond(&live_url);
+    assert_eq!(live.status(), StatusCode::OK);
+    assert_eq!(live.headers()["content-type"], "image/jpeg");
+    assert_eq!(
+        live.headers()["x-stream-gen"].to_str().unwrap(),
+        generation.to_string()
+    );
+    assert!(
+        live.headers()["x-frame-seq"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .is_ok()
+    );
+    assert!(live.body().starts_with(b"\xff\xd8\xff"));
+    assert!(
+        events
+            .try_iter()
+            .any(|event| event.session_epoch == epoch && event.event["type"] == "devices")
+    );
+
+    let frame = request("devices.captureSnapshot", json!({}));
+    let image = respond(frame["url"].as_str().unwrap());
+    assert_eq!(image.status(), StatusCode::OK);
+    assert!(image.body().starts_with(b"\x89PNG"));
+    let draft = request(
+        "config.captureTemplate",
+        json!({
+            "configId": "config_synthetic.json", "rect": {"x": 904, "y": 488, "w": 16, "h": 16},
+            "frameId": frame["frameId"], "sourceId": frame["sourceId"],
+        }),
+    );
+    let png = respond(draft["url"].as_str().unwrap());
+    assert_eq!(png.status(), StatusCode::OK);
+    assert_eq!(png.headers()["content-type"], "image/png");
+    assert!(png.body().starts_with(b"\x89PNG"));
+
+    host.shutdown_drain().unwrap();
+    let activity = request("app.activity", json!({}));
+    assert_eq!(activity["mode"], "shuttingDown");
+    assert!(
+        host.request_core("main", "devices.list", json!({}))
+            .is_err()
+    );
+}
+
+#[test]
+fn unmounted_host_returns_legacy_snapshot() {
+    let snapshot = HostState::default().snapshot_value("host-test").unwrap();
+    assert!(snapshot["video"]["seq"].is_string());
+    assert!(snapshot.get("sessionEpoch").is_none());
+}

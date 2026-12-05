@@ -1,11 +1,13 @@
 //! 更新排空和原生系统桥接。下载与校验由发行包接入层负责。
 
 use arbiter::{DrainContext, DrainGate, DrainOutcome, FlushHook, NeutralOperation, NeutralReceipt};
+use bdsp_core_gateway::GatewayError;
+use serde_json::{Value, json};
 use std::{
     fmt,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -14,6 +16,38 @@ use tauri::{AppHandle, Manager, Runtime, Url, WebviewWindow, async_runtime::chan
 use tauri_plugin_clipboard_manager::Clipboard;
 use tauri_plugin_dialog::{Dialog, FileDialogBuilder};
 use tauri_plugin_opener::Opener;
+
+pub(crate) const UPDATE_UNAVAILABLE: &str = "此 Tauri 构建尚未配置经签名的更新源，请前往发行页。";
+
+/// 更新 IPC 的展示状态。发行包接入前，安装请求返回明确错误，不触发排空。
+#[derive(Default)]
+pub(crate) struct UpdateState {
+    error: Mutex<Option<&'static str>>,
+    coordinator: Option<UpdateCoordinator>,
+}
+
+impl UpdateState {
+    pub(crate) fn status(&self) -> Value {
+        if self.is_installing() {
+            json!({"phase": "installing"})
+        } else if let Some(message) = *self.error.lock().unwrap() {
+            json!({"phase": "error", "message": message})
+        } else {
+            json!({"phase": "idle"})
+        }
+    }
+
+    pub(crate) fn is_installing(&self) -> bool {
+        self.coordinator
+            .as_ref()
+            .is_some_and(|coordinator| coordinator.active.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn unavailable(&self) -> GatewayError {
+        *self.error.lock().unwrap() = Some(UPDATE_UNAVAILABLE);
+        GatewayError::coded("UPDATE_UNAVAILABLE", UPDATE_UNAVAILABLE)
+    }
+}
 
 /// 当前连接的归中计划及其预期连接代数。
 /// 调用方应在更新期间禁止重新连接及手动启用，并在操作内按截止时间释放当前租约或封住手动输出。
@@ -95,6 +129,7 @@ impl std::error::Error for UpdateError {}
 pub struct UpdateCoordinator {
     gate: DrainGate,
     claimed: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
 }
 
 impl UpdateCoordinator {
@@ -103,6 +138,7 @@ impl UpdateCoordinator {
         Self {
             gate,
             claimed: Arc::new(AtomicBool::new(false)),
+            active: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -124,6 +160,7 @@ impl UpdateCoordinator {
         if self.claimed.swap(true, Ordering::Relaxed) {
             return Err(UpdateError::AlreadyClaimed);
         }
+        let _active = InstallActivity::start(&self.active);
         if self.gate.is_closed() {
             return Err(UpdateError::AlreadyDraining);
         }
@@ -179,6 +216,21 @@ impl UpdateCoordinator {
             app.request_restart();
             Ok(())
         })
+    }
+}
+
+struct InstallActivity<'a>(&'a AtomicBool);
+
+impl<'a> InstallActivity<'a> {
+    fn start(active: &'a AtomicBool) -> Self {
+        active.store(true, Ordering::Release);
+        Self(active)
+    }
+}
+
+impl Drop for InstallActivity<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 

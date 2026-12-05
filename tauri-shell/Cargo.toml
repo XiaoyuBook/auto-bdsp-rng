@@ -7,6 +7,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [features]
+default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]

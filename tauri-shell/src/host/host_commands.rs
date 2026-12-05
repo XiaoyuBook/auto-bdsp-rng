@@ -2,13 +2,16 @@
 
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    thread::{self, JoinHandle},
+    time::Duration,
 };
 
-use bdsp_core_gateway::CoreSnapshot;
+use bdsp_core_gateway::{CoreGateway, CoreSnapshot, GatewayError};
 use controller_port::{ControllerPort, ManualChannelState};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -16,6 +19,7 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindow, async_runtime};
 
 use super::{
     keyboard_hook::{InputBlock, KeyboardActions, KeyboardHook, Keymap},
+    preferences::PreferencesStore,
     updater,
     windows::{self, MAIN, PAD, PREVIEW, PreviewPatch, Windows, error},
 };
@@ -43,6 +47,57 @@ pub trait CoreHost: Send + Sync + 'static {
     }
 }
 
+#[derive(Clone)]
+enum CoreService {
+    Gateway(Arc<CoreGateway>),
+    Legacy(Arc<dyn CoreHost>),
+}
+
+impl CoreService {
+    fn request(&self, command: &str, payload: Value) -> Result<Value, GatewayError> {
+        match self {
+            Self::Gateway(gateway) => gateway.request(command, payload),
+            Self::Legacy(core) => core.request(command, payload).map_err(GatewayError::new),
+        }
+    }
+
+    fn emergency_stop(&self) {
+        match self {
+            Self::Gateway(gateway) => gateway.emergency_stop(),
+            Self::Legacy(core) => core.emergency_stop(),
+        }
+    }
+
+    fn gamepad_closed(&self) {
+        match self {
+            Self::Gateway(gateway) => gateway.gamepad_closed(),
+            Self::Legacy(core) => core.gamepad_closed(),
+        }
+    }
+
+    fn shutdown(&self) -> Result<(), GatewayError> {
+        match self {
+            // 网关持有实际的 DrainGate、归中回执和日志刷盘计划。
+            Self::Gateway(gateway) => gateway.shutdown_drain(),
+            Self::Legacy(core) => core.shutdown().map_err(GatewayError::new),
+        }
+    }
+}
+
+struct EventForwarder {
+    stopping: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for EventForwarder {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 #[derive(Default)]
 struct InputStates {
     focused: Option<(String, isize)>,
@@ -64,7 +119,12 @@ pub struct HostState {
     keyboard: Mutex<Option<KeyboardHook>>,
     keymap: Mutex<Keymap>,
     controller: Mutex<Option<ControllerPort>>,
-    core: RwLock<Option<Arc<dyn CoreHost>>>,
+    core: RwLock<Option<CoreService>>,
+    forwarder: Mutex<Option<EventForwarder>>,
+    prefs: OnceLock<PreferencesStore>,
+    data_root: OnceLock<PathBuf>,
+    updates: updater::UpdateState,
+    drain_failed: AtomicBool,
     modal_depth: AtomicUsize,
     closing: AtomicBool,
 }
@@ -73,6 +133,16 @@ impl HostState {
     /// 将当前控制器的手动通道与权威业务服务挂入宿主。应在 setup 或业务服务初始化时调用。
     /// 当前浮窗存在时切换到新控制器，需由玩家再次启用键盘控制。
     pub fn attach_core(&self, core: Arc<dyn CoreHost>, controller: ControllerPort) {
+        self.attach(CoreService::Legacy(core), controller);
+    }
+
+    /// 挂入正式网关及其手动通道。应先完成挂载和事件转发，再创建窗口。
+    pub fn attach_gateway(&self, gateway: Arc<CoreGateway>) {
+        let controller = gateway.controller_port();
+        self.attach(CoreService::Gateway(gateway), controller);
+    }
+
+    fn attach(&self, core: CoreService, controller: ControllerPort) {
         *self.core.write().unwrap() = Some(core);
         let keyboard = self.keyboard.lock().unwrap();
         *self.controller.lock().unwrap() = Some(controller.clone());
@@ -92,8 +162,170 @@ impl HostState {
         }
     }
 
-    fn core(&self) -> Option<Arc<dyn CoreHost>> {
+    fn core(&self) -> Option<CoreService> {
         self.core.read().unwrap().clone()
+    }
+
+    pub(crate) fn configure(
+        &self,
+        app: &AppHandle,
+        data_root: PathBuf,
+    ) -> Result<(), GatewayError> {
+        let prefs = PreferencesStore::load(&data_root).map_err(GatewayError::new)?;
+        let preview = prefs.preview_preferences();
+        self.windows
+            .set_preview_preferences(
+                app,
+                PreviewPatch {
+                    always_on_top: Some(preview.always_on_top),
+                    show_overlay: Some(preview.show_overlay),
+                },
+            )
+            .map_err(GatewayError::from_error)?;
+        if self.prefs.set(prefs).is_err() || self.data_root.set(data_root).is_err() {
+            return Err(GatewayError::new("宿主目录已经初始化。"));
+        }
+        Ok(())
+    }
+
+    fn prefs(&self) -> &PreferencesStore {
+        self.prefs.get_or_init(PreferencesStore::default)
+    }
+
+    pub(crate) fn forward_events(
+        &self,
+        app: AppHandle,
+        gateway: &CoreGateway,
+    ) -> std::io::Result<()> {
+        let events = gateway.subscribe_events();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = stopping.clone();
+        let thread = thread::Builder::new()
+            .name("tauri-core-events".into())
+            .spawn(move || {
+                use std::sync::mpsc::RecvTimeoutError;
+                let mut last_keyboard = None;
+                while !stop.load(Ordering::Acquire) {
+                    match events.recv_timeout(Duration::from_millis(50)) {
+                        Ok(envelope) => {
+                            let _ = app.emit(BACKEND_EVENT, &envelope);
+                            if matches!(
+                                envelope.event["type"].as_str(),
+                                Some("devices" | "device.status" | "controller.output")
+                            ) && let Some(host) = app.try_state::<HostState>()
+                            {
+                                let state = host.keyboard_status();
+                                if last_keyboard.replace(state) != Some(state) {
+                                    let _ = app.emit(BACKEND_EVENT, keyboard_event(state));
+                                }
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })?;
+        *self.forwarder.lock().unwrap() = Some(EventForwarder {
+            stopping,
+            thread: Some(thread),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn teardown(&self) {
+        self.forwarder.lock().unwrap().take();
+        self.teardown_keyboard();
+        self.core.write().unwrap().take();
+    }
+
+    /// 基于生产网关的事件快照补齐宿主状态。兼容早期宿主的五切片快照。
+    pub fn snapshot_value(&self, version: &str) -> Result<Value, GatewayError> {
+        let legacy = match self.core() {
+            Some(CoreService::Gateway(gateway)) => {
+                let mut bundle = gateway.snapshot_bundle();
+                let events = &mut bundle.events;
+                events.retain(|event| {
+                    !matches!(
+                        event["type"].as_str(),
+                        Some(
+                            "hello" | "prefs.changed" | "controller.keyboard" | "app.updateStatus"
+                        )
+                    )
+                });
+                if let Some(event) = events
+                    .iter_mut()
+                    .find(|event| event["type"] == "app.activity")
+                {
+                    self.merge_activity(&mut event["activity"]);
+                }
+                events.insert(
+                    0,
+                    json!({"type": "hello", "sample": false, "version": version}),
+                );
+                events.push(self.preferences_event());
+                events.push(keyboard_event(self.keyboard_status()));
+                events.push(json!({"type": "app.updateStatus", "status": self.updates.status()}));
+                return serde_json::to_value(bundle).map_err(GatewayError::from_error);
+            }
+            Some(CoreService::Legacy(core)) => core.snapshot(),
+            None => CoreSnapshot::default(),
+        };
+        serde_json::to_value(legacy).map_err(GatewayError::from_error)
+    }
+
+    fn preferences_event(&self) -> Value {
+        json!({"type": "prefs.changed", "preferences": self.prefs().get()})
+    }
+
+    fn merge_activity(&self, activity: &mut Value) {
+        if self.closing.load(Ordering::Acquire) || self.drain_failed.load(Ordering::Acquire) {
+            activity["mode"] = json!("shuttingDown");
+            activity["busy"] = json!(true);
+        } else if self.updates.is_installing() {
+            activity["mode"] = json!("installing");
+            activity["busy"] = json!(true);
+        }
+    }
+
+    fn activity(&self) -> Result<Value, GatewayError> {
+        let mut activity = if let Some(core) = self.core() {
+            core.request("app.activity", json!({}))?
+        } else {
+            json!({"busy": false, "mode": "normal", "blockers": []})
+        };
+        self.merge_activity(&mut activity);
+        Ok(activity)
+    }
+
+    /// 在工作线程分发已授权的核心命令。保留网关错误的全部字段。
+    pub fn request_core(
+        &self,
+        label: &str,
+        command: &str,
+        payload: Value,
+    ) -> Result<Value, GatewayError> {
+        authorize(label, command)?;
+        if command == "app.activity" {
+            return self.activity();
+        }
+        self.check_admission(command)?;
+        self.core()
+            .ok_or_else(|| GatewayError::new(format!("宿主服务未接入命令 {command}。")))?
+            .request(command, payload)
+    }
+
+    fn check_admission(&self, command: &str) -> Result<(), GatewayError> {
+        if command != "app.activity"
+            && (self.closing.load(Ordering::Acquire) || self.updates.is_installing())
+        {
+            return Err(GatewayError::coded("SHUTTING_DOWN", "宿主正在排空。"));
+        }
+        Ok(())
+    }
+
+    /// 在工作线程排空实际核心服务。失败保留结构化原因。
+    pub fn shutdown_drain(&self) -> Result<(), GatewayError> {
+        self.core().map_or(Ok(()), |core| core.shutdown())
     }
 
     /// 原生文件框及应用模态弹窗持有此守卫，最后一层关闭时恢复输入过滤。
@@ -143,6 +375,46 @@ impl HostState {
         {
             self.refresh_input(&input);
         }
+    }
+
+    /// 校验窗口和布尔输入态，同时接受旧版字段 `typingInInput`。
+    pub fn request_typing_in_input(&self, label: &str, payload: Value) -> Result<(), GatewayError> {
+        authorize(label, "controller.setTypingInInput")?;
+        let TypingInInput { typing_in_input } = payload_as(payload).map_err(GatewayError::new)?;
+        self.set_typing_in_input(label, typing_in_input);
+        Ok(())
+    }
+
+    fn save_preview(
+        &self,
+        app: &AppHandle,
+        patch: PreviewPatch,
+        payload: &Value,
+    ) -> Result<Value, String> {
+        let previous = self.windows.preview_preferences();
+        self.windows
+            .set_preview_preferences(app, patch)
+            .map_err(error)?;
+        match self.prefs().save_preview_preferences(payload) {
+            Ok(prefs) => {
+                let _ = app.emit(BACKEND_EVENT, self.preferences_event());
+                Ok(json!(prefs))
+            }
+            Err(reason) => {
+                let _ = self.windows.set_preview_preferences(
+                    app,
+                    PreviewPatch {
+                        always_on_top: Some(previous.always_on_top),
+                        show_overlay: Some(previous.show_overlay),
+                    },
+                );
+                Err(reason)
+            }
+        }
+    }
+
+    pub(crate) fn apply_saved_zoom(&self, app: &AppHandle) -> tauri::Result<()> {
+        apply_zoom(app, self.prefs().get().zoom_factor)
     }
 
     fn set_typing_in_input(&self, label: &str, typing_in_input: bool) {
@@ -203,10 +475,17 @@ impl HostState {
     }
 
     fn emit_keyboard(&self, app: &AppHandle) {
-        let _ = app.emit(
-            BACKEND_EVENT,
-            json!({"type": "controller.keyboard", "state": self.keyboard_status()}),
-        );
+        let _ = app.emit(BACKEND_EVENT, keyboard_event(self.keyboard_status()));
+    }
+
+    /// 任务接管时同步封存按住的边沿。归中失败由网关中止接管。
+    pub(crate) fn standby_keyboard(&self, app: &AppHandle) -> Result<(), GatewayError> {
+        if let Some(hook) = self.keyboard.lock().unwrap().as_ref() {
+            hook.set_mode(ManualChannelState::Standby)
+                .map_err(GatewayError::from_error)?;
+        }
+        self.emit_keyboard(app);
+        Ok(())
     }
 
     pub(crate) fn open_pad(&self, app: &AppHandle) -> Result<(), String> {
@@ -284,17 +563,22 @@ impl HostState {
             return;
         }
         self.close_pad(app);
-        let core = self.core();
         let app = app.clone();
         async_runtime::spawn_blocking(move || {
-            if let Err(text) = core.map_or(Ok(()), |core| core.shutdown()) {
-                app.state::<HostState>()
-                    .closing
-                    .store(false, Ordering::Release);
+            let host = app.state::<HostState>();
+            if let Ok(activity) = host.activity() {
                 let _ = app.emit(
                     BACKEND_EVENT,
-                    json!({"type": "notice", "tone": "error", "text": text}),
+                    json!({"type": "app.activity", "activity": activity}),
                 );
+            }
+            if let Err(failure) = host.shutdown_drain() {
+                // 网关一旦开始排空就不再接收硬件请求。保留窗口和失败原因供用户查看。
+                host.drain_failed.store(true, Ordering::Release);
+                host.closing.store(false, Ordering::Release);
+                let _ = app.emit(BACKEND_EVENT, json!({
+                    "type": "notice", "tone": "error", "text": failure.message, "code": failure.code,
+                }));
             } else {
                 app.exit(0);
             }
@@ -352,10 +636,14 @@ impl Drop for ModalGuard<'_> {
     }
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 struct KeyboardStatus {
     enabled: bool,
     available: bool,
+}
+
+fn keyboard_event(state: KeyboardStatus) -> Value {
+    json!({"type": "controller.keyboard", "state": state})
 }
 
 #[derive(Deserialize)]
@@ -366,6 +654,7 @@ struct EnableKeyboard {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TypingInInput {
+    #[serde(alias = "typing")]
     typing_in_input: bool,
 }
 
@@ -406,16 +695,54 @@ pub(crate) fn ensure_local(window: &WebviewWindow) -> Result<(), String> {
     }
 }
 
+fn authorize(label: &str, command: &str) -> Result<(), GatewayError> {
+    let allowed = match label {
+        PREVIEW => matches!(
+            command,
+            "preview.prefs.get" | "preview.prefs.set" | "app.activity" | "capture.state"
+        ),
+        PAD => matches!(
+            command,
+            "controller.toggleKeyboard"
+                | "controller.closeGamepad"
+                | "controller.getKeyboard"
+                | "pad.move"
+                | "pad.resetPosition"
+        ),
+        MAIN => !matches!(
+            command,
+            "preview.prefs.get" | "preview.prefs.set" | "pad.move" | "pad.resetPosition"
+        ),
+        _ => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(GatewayError::coded(
+            "WINDOW_FORBIDDEN",
+            "此窗口无权访问桌面服务。",
+        ))
+    }
+}
+
 /// 前端 `Backend.request` 的 Tauri 路由。窗口原生命令在 UI 线程处理，业务调用在工作线程执行。
 #[tauri::command]
 pub async fn host_request(
     window: WebviewWindow,
     command: String,
     payload: Value,
-) -> Result<Value, String> {
-    ensure_local(&window)?;
+) -> Result<Value, GatewayError> {
+    let label = window.label().to_owned();
+    authorize(&label, &command)?;
+    if !payload.is_object() {
+        return Err(GatewayError::coded(
+            "INVALID_PAYLOAD",
+            "请求参数必须是对象。",
+        ));
+    }
     let app = window.app_handle().clone();
     let host = app.state::<HostState>();
+    host.check_admission(&command)?;
     match command.as_str() {
         "preview.open" => {
             windows::on_main(app.clone(), |app| {
@@ -425,45 +752,65 @@ pub async fn host_request(
                     .map(|_| ())
                     .map_err(error)
             })
-            .await?;
+            .await
+            .map_err(GatewayError::new)?;
         }
-        "preview.prefs.get" => return Ok(json!(host.windows.preview_preferences())),
+        "preview.prefs.get" => return Ok(json!(host.prefs().preview_preferences())),
         "preview.prefs.set" => {
-            let patch: PreviewPatch = payload_as(payload)?;
+            let patch: PreviewPatch = payload_as(payload.clone()).map_err(GatewayError::new)?;
             return windows::on_main(app.clone(), move |app| {
-                app.state::<HostState>()
-                    .windows
-                    .set_preview_preferences(app, patch)
-                    .map(|prefs| json!(prefs))
-                    .map_err(error)
+                app.state::<HostState>().save_preview(app, patch, &payload)
             })
-            .await;
+            .await
+            .map_err(GatewayError::new);
         }
         "controller.getKeyboard" => return Ok(json!(host.keyboard_status())),
         "controller.setKeyboard" => {
-            return Ok(json!(host.set_keyboard(
-                &app,
-                payload_as::<EnableKeyboard>(payload)?.enabled,
-                false
-            )?));
+            return Ok(json!(
+                host.set_keyboard(
+                    &app,
+                    payload_as::<EnableKeyboard>(payload)
+                        .map_err(GatewayError::new)?
+                        .enabled,
+                    false
+                )
+                .map_err(GatewayError::new)?
+            ));
         }
-        "controller.toggleKeyboard" => return Ok(json!(host.set_keyboard(&app, false, true)?)),
+        "controller.toggleKeyboard" => {
+            return Ok(json!(
+                host.set_keyboard(&app, false, true)
+                    .map_err(GatewayError::new)?
+            ));
+        }
         "controller.standby" => {
-            host.set_keyboard(&app, false, false)?;
+            host.standby_keyboard(&app)?;
         }
-        "controller.release" => host.neutralize(),
+        "controller.release" => {
+            host.neutralize();
+            if host.core().is_some() {
+                return forward_request(app, label, command, payload).await;
+            }
+        }
         "controller.setTypingInInput" => {
-            let TypingInInput { typing_in_input } = payload_as(payload)?;
-            host.set_typing_in_input(window.label(), typing_in_input);
+            host.request_typing_in_input(&label, payload)?;
         }
         "controller.getKeymap" => {
             return Ok(json!({"mapping": host.keymap.lock().unwrap().bindings()}));
         }
         "controller.saveKeymap" => {
-            return host.set_keymap(payload_as::<KeyboardMapping>(payload)?.mapping);
+            return host
+                .set_keymap(
+                    payload_as::<KeyboardMapping>(payload)
+                        .map_err(GatewayError::new)?
+                        .mapping,
+                )
+                .map_err(GatewayError::new);
         }
         "controller.openGamepad" => {
-            windows::on_main(app.clone(), |app| app.state::<HostState>().open_pad(app)).await?;
+            windows::on_main(app.clone(), |app| app.state::<HostState>().open_pad(app))
+                .await
+                .map_err(GatewayError::new)?;
             return Ok(json!({"open": true}));
         }
         "controller.closeGamepad" => {
@@ -471,18 +818,20 @@ pub async fn host_request(
                 app.state::<HostState>().close_pad(app);
                 Ok(())
             })
-            .await?;
+            .await
+            .map_err(GatewayError::new)?;
         }
-        "pad.move" if window.label() == PAD => {
-            let PadMove { dx, dy, drag_id } = payload_as(payload)?;
+        "pad.move" => {
+            let PadMove { dx, dy, drag_id } = payload_as(payload).map_err(GatewayError::new)?;
             windows::on_main(app.clone(), move |app| {
                 app.state::<HostState>()
                     .windows
                     .move_pad(app, dx, dy, drag_id)
             })
-            .await?;
+            .await
+            .map_err(GatewayError::new)?;
         }
-        "pad.resetPosition" if window.label() == PAD => {
+        "pad.resetPosition" => {
             windows::on_main(app.clone(), |app| {
                 let window = app.get_webview_window(PAD).ok_or("手柄窗口未打开。")?;
                 app.state::<HostState>()
@@ -490,9 +839,9 @@ pub async fn host_request(
                     .reset_pad(&window)
                     .map_err(error)
             })
-            .await?;
+            .await
+            .map_err(GatewayError::new)?;
         }
-        "pad.move" | "pad.resetPosition" => return Err("只允许从手柄浮窗操作此命令。".into()),
         "app.getInfo" => {
             return Ok(
                 json!({"name": app.package_info().name, "version": app.package_info().version.to_string(), "isPackaged": app.config().bundle.active && !tauri::is_dev()}),
@@ -502,30 +851,59 @@ pub async fn host_request(
             updater::open_url(
                 &app,
                 "https://github.com/XiaoyuBook/auto-bdsp-rng/blob/main/docs/USAGE.md",
-            )?;
+            )
+            .map_err(GatewayError::new)?;
             return Ok(json!({"ok": true}));
         }
         "app.openRelease" => {
             updater::open_url(
                 &app,
                 "https://github.com/XiaoyuBook/auto-bdsp-rng/releases/latest",
-            )?;
+            )
+            .map_err(GatewayError::new)?;
             return Ok(json!({"ok": true}));
         }
-        "app.openLogs" => {
-            let path = app.path().app_log_dir().map_err(error)?;
-            std::fs::create_dir_all(&path).map_err(error)?;
-            updater::open_folder(&app, &path)?;
-            return Ok(json!({"ok": true}));
+        "notify.openQqGuide" => {
+            let result = updater::open_url(
+                &app,
+                "https://github.com/XiaoyuBook/auto-bdsp-rng/blob/main/docs/QQ_BOT_SETUP.md",
+            );
+            return Ok(match result {
+                Ok(()) => json!({"ok": true}),
+                Err(error) => json!({"ok": false, "error": error}),
+            });
         }
-        "host.writeClipboard" => {
-            updater::write_clipboard(&app, &payload_as::<Clipboard>(payload)?.text)?
+        "app.openLogs" | "logs.openFolder" => {
+            let path = match host.data_root.get() {
+                Some(root) => root.join("logs"),
+                None => app.path().app_log_dir().map_err(GatewayError::from_error)?,
+            };
+            let path = async_runtime::spawn_blocking(move || {
+                std::fs::create_dir_all(&path)?;
+                path.canonicalize()
+            })
+            .await
+            .map_err(GatewayError::from_error)?
+            .map_err(GatewayError::from_error)?;
+            updater::open_folder(&app, &path).map_err(GatewayError::new)?;
+            return Ok(if command == "logs.openFolder" {
+                json!({"path": path})
+            } else {
+                json!({"ok": true})
+            });
         }
+        "host.writeClipboard" => updater::write_clipboard(
+            &app,
+            &payload_as::<Clipboard>(payload)
+                .map_err(GatewayError::new)?
+                .text,
+        )
+        .map_err(GatewayError::new)?,
         "host.pickFile" => {
             let OpenDialog {
                 filter_name,
                 extensions,
-            } = payload_as(payload)?;
+            } = payload_as(payload).map_err(GatewayError::new)?;
             let extensions: Vec<_> = extensions
                 .as_ref()
                 .into_iter()
@@ -536,35 +914,103 @@ pub async fn host_request(
                 .as_deref()
                 .map(|name| (name, extensions.as_slice()));
             let _guard = host.block_modal();
-            return Ok(json!(updater::pick_file(&window, None, filter).await?));
+            return Ok(json!(
+                updater::pick_file(&window, None, filter)
+                    .await
+                    .map_err(GatewayError::new)?
+            ));
         }
         "demo.start" | "demo.generation" | "demo.freeze" | "demo.stop" => {
             return async_runtime::spawn_blocking(move || super::demo::request(&app, &command))
                 .await
-                .map_err(error)?;
+                .map_err(GatewayError::from_error)?
+                .map_err(GatewayError::new);
         }
-        "app.activity" if host.core().is_none() => {
-            return Ok(json!({"busy": false, "mode": "normal", "blockers": []}));
+        "prefs.get" => return Ok(json!(host.prefs().get())),
+        "prefs.save" => {
+            return windows::on_main(app.clone(), move |app| {
+                let host = app.state::<HostState>();
+                let previous = host.prefs().get();
+                let prefs = host.prefs().save(&payload)?;
+                let preview = host.prefs().preview_preferences();
+                host.windows
+                    .set_preview_preferences(
+                        app,
+                        PreviewPatch {
+                            always_on_top: Some(preview.always_on_top),
+                            show_overlay: Some(preview.show_overlay),
+                        },
+                    )
+                    .map_err(error)?;
+                apply_zoom(app, prefs.zoom_factor).map_err(error)?;
+                if json!(previous) != json!(prefs) {
+                    let _ = app.emit(BACKEND_EVENT, host.preferences_event());
+                }
+                Ok(json!(prefs))
+            })
+            .await
+            .map_err(GatewayError::new);
         }
-        "app.getUpdateStatus" if host.core().is_none() => return Ok(json!({"phase": "idle"})),
-        "app.getUpdateSettings" if host.core().is_none() => return Ok(json!({"autoCheck": false})),
-        "app.checkUpdate" if host.core().is_none() => {
+        "app.rendererReady" => {
+            let version = app.package_info().version.to_string();
+            if payload["version"].as_str() != Some(version.as_str()) {
+                return Err(GatewayError::coded(
+                    "RENDERER_VERSION",
+                    "渲染器版本与宿主不一致。",
+                ));
+            }
+        }
+        "app.getUpdateStatus" => return Ok(host.updates.status()),
+        "app.getUpdateSettings" => return Ok(json!(host.prefs().update_settings())),
+        "app.saveUpdateSettings" => {
+            return async_runtime::spawn_blocking(move || {
+                app.state::<HostState>()
+                    .prefs()
+                    .save_update_settings(&payload)
+                    .map(|settings| json!(settings))
+                    .map_err(GatewayError::new)
+            })
+            .await
+            .map_err(GatewayError::from_error)?;
+        }
+        "app.checkUpdate" => {
             let current = app.package_info().version.to_string();
             return Ok(
-                json!({"latest": current, "current": current, "hasUpdate": false, "notes": "", "error": "尚未配置更新源。", "canInstall": false}),
+                json!({"latest": current, "current": current, "hasUpdate": false, "notes": "", "error": updater::UPDATE_UNAVAILABLE, "canInstall": false}),
             );
         }
-        "app.rendererReady" if host.core().is_none() => {}
-        _ => {
-            let core = host
-                .core()
-                .ok_or_else(|| format!("宿主服务未接入命令 {command}。"))?;
-            return async_runtime::spawn_blocking(move || core.request(&command, payload))
-                .await
-                .map_err(error)?;
+        "app.stageUpdate" | "app.installUpdate" => {
+            let failure = host.updates.unavailable();
+            let _ = app.emit(
+                BACKEND_EVENT,
+                json!({"type": "app.updateStatus", "status": host.updates.status()}),
+            );
+            return Err(failure);
         }
+        _ => return forward_request(app, label, command, payload).await,
     }
     Ok(Value::Null)
+}
+
+async fn forward_request(
+    app: AppHandle,
+    label: String,
+    command: String,
+    payload: Value,
+) -> Result<Value, GatewayError> {
+    async_runtime::spawn_blocking(move || {
+        app.state::<HostState>()
+            .request_core(&label, &command, payload)
+    })
+    .await
+    .map_err(GatewayError::from_error)?
+}
+
+fn apply_zoom(app: &AppHandle, zoom_factor: Option<f64>) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window(MAIN) {
+        window.set_zoom(zoom_factor.unwrap_or(1.0))?;
+    }
+    Ok(())
 }
 
 /// 原生键盘的每窗输入过滤状态。仅接收输入框、IME 和指针取消，不接收任意键码。
@@ -581,15 +1027,15 @@ pub fn host_input(window: WebviewWindow, command: String, payload: Value) -> Res
     Ok(())
 }
 
-/// 取得当前权威快照的 Tauri 命令。网关尚未挂接时返回错误。
+/// 返回正式快照和事件水位。没有网关时安全回退到旧五切片契约。
 #[tauri::command]
-pub async fn host_snapshot(window: WebviewWindow) -> Result<CoreSnapshot, String> {
-    ensure_local(&window)?;
-    let core = window
-        .state::<HostState>()
-        .core()
-        .ok_or("业务网关尚未接入。")?;
-    async_runtime::spawn_blocking(move || core.snapshot())
-        .await
-        .map_err(error)
+pub async fn host_snapshot(window: WebviewWindow) -> Result<Value, GatewayError> {
+    ensure_local(&window).map_err(GatewayError::new)?;
+    let app = window.app_handle().clone();
+    async_runtime::spawn_blocking(move || {
+        app.state::<HostState>()
+            .snapshot_value(&app.package_info().version.to_string())
+    })
+    .await
+    .map_err(GatewayError::from_error)?
 }
