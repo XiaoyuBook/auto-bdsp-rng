@@ -1,0 +1,966 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use ecs_assets::{ScriptBundle, ScriptLocation, import_path, strip_comment};
+
+use crate::{
+    StickSide,
+    expr::{self, Expr, Value},
+};
+
+/// 编译、运行、适配器或热改错误。`location` 的行号从 1 起算，`code` 可用于分类。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScriptError {
+    pub code: String,
+    pub message: String,
+    pub location: ScriptLocation,
+}
+
+impl ScriptError {
+    pub(crate) fn new(code: &str, message: impl Into<String>, location: &ScriptLocation) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            location: location.clone(),
+        }
+    }
+}
+
+impl fmt::Display for ScriptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}:{}: {}",
+            self.location.file, self.location.line, self.message
+        )
+    }
+}
+impl std::error::Error for ScriptError {}
+
+pub(crate) type Address = Vec<usize>;
+
+#[derive(Clone, Debug)]
+pub(crate) enum Op {
+    Mark,
+    Push(Value),
+    Read(String),
+    Set(String),
+    Unary(String),
+    Binary(String),
+    Bool,
+    Branch {
+        truth: bool,
+        target: usize,
+    },
+    Jump(usize),
+    Call(String, usize),
+    Array(usize),
+    Concat(usize),
+    Index,
+    Slice,
+    Pop,
+    Wait,
+    Button {
+        key: String,
+        pressed: bool,
+        timed: bool,
+    },
+    Stick {
+        side: StickSide,
+        polar: bool,
+        timed: bool,
+    },
+    Amiibo,
+    Output {
+        alert: bool,
+    },
+    LoopInit(Option<String>),
+    LoopTest {
+        owner: Address,
+        target: usize,
+    },
+    LoopNext(Address),
+    LoopDrop(Address),
+    Return,
+    Halt,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Instruction {
+    pub op: Op,
+    pub address: Address,
+    pub phase: usize,
+    pub location: ScriptLocation,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Function {
+    pub entry: usize,
+    pub parameters: Vec<(String, String)>,
+    pub returns: String,
+    pub external_module: Option<String>,
+}
+
+/// 已编译的脚本 AST 所生成的可执行程序。可在多个运行之间克隆和复用。
+/// 编译阶段只处理字符串及包内路径，视觉标签的实际求值由运行时负责。
+#[derive(Clone, Debug)]
+pub struct ScriptProgram {
+    pub(crate) code: Vec<Instruction>,
+    pub(crate) signatures: BTreeMap<Address, String>,
+    pub(crate) positions: BTreeMap<(Address, usize), usize>,
+    pub(crate) functions: BTreeMap<String, Function>,
+    pub(crate) units: Vec<String>,
+    pub(crate) labels: BTreeSet<String>,
+}
+
+impl ScriptProgram {
+    /// 静态出现过的标签名，供自动任务预检使用。手动运行可能不会执行到这些标签。
+    pub fn label_references(&self) -> &BTreeSet<String> {
+        &self.labels
+    }
+}
+
+/// 编译不含导入的脚本文本。`file` 用于原文定位。解析失败返回对应行和原因。
+/// 带有 `IMPORT` 的脚本应先打包，再调用 `compile_bundle`。
+pub fn compile_text(file: &str, text: &str) -> Result<ScriptProgram, ScriptError> {
+    compile_bundle(&ScriptBundle::standalone(file, text))
+}
+
+/// 编译内存包中的依赖和入口，定位信息保留包内文件名及物理行号。
+/// 可以引用尚未配置的标签。实际执行到相应表达式时才检查求值结果。
+pub fn compile_bundle(bundle: &ScriptBundle) -> Result<ScriptProgram, ScriptError> {
+    let mut builder = Builder {
+        program: ScriptProgram {
+            code: Vec::new(),
+            signatures: BTreeMap::new(),
+            positions: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            units: Vec::new(),
+            labels: BTreeSet::new(),
+        },
+        phases: BTreeMap::new(),
+    };
+    let available: BTreeSet<_> = bundle
+        .libraries
+        .iter()
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect();
+    for (i, (name, doc)) in bundle
+        .libraries
+        .iter()
+        .map(|(name, doc)| (name, doc))
+        .chain(std::iter::once((&bundle.entry, &bundle.main)))
+        .enumerate()
+    {
+        builder.program.units.push(name.clone());
+        let lines = doc
+            .text()
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .enumerate()
+            .filter_map(|(i, text)| {
+                let text = strip_comment(text).trim();
+                (!text.is_empty()).then_some(Line {
+                    text,
+                    number: (i + 1) as u32,
+                })
+            })
+            .collect();
+        let mut unit = Unit {
+            lines,
+            file: name,
+            cursor: 0,
+            builder: &mut builder,
+            loops: Vec::new(),
+            in_function: false,
+            available: &available,
+            depth: 0,
+        };
+        unit.emit(&vec![i], &unit.loc(1), Op::Mark);
+        unit.block(&[i], &[])?;
+        if i == bundle.libraries.len() {
+            unit.emit(&vec![i], &unit.loc(1), Op::Halt);
+        }
+    }
+    for ins in &builder.program.code {
+        if let Op::Call(name, argc) = &ins.op {
+            let arity = match name.to_ascii_uppercase().as_str() {
+                "WAIT" | "PRINT" | "RAND" => Some((0, 1)),
+                "TIME" => Some((0, 0)),
+                "ALERT" | "AMIIBO" | "LEN" => Some((1, 1)),
+                "APPEND" | "BEEP" => Some((2, 2)),
+                _ => builder
+                    .program
+                    .functions
+                    .get(name)
+                    .map(|f| (f.parameters.len(), f.parameters.len())),
+            };
+            let Some((min, max)) = arity else {
+                return Err(ScriptError::new(
+                    "SCRIPT_COMPILE",
+                    format!("未知函数 {name}"),
+                    &ins.location,
+                ));
+            };
+            if !(min..=max).contains(argc) {
+                return Err(ScriptError::new(
+                    "SCRIPT_COMPILE",
+                    format!("函数 {name} 需要 {min}..={max} 个参数，收到 {argc} 个"),
+                    &ins.location,
+                ));
+            }
+        }
+    }
+    Ok(builder.program)
+}
+
+struct Builder {
+    program: ScriptProgram,
+    phases: BTreeMap<Address, usize>,
+}
+
+#[derive(Clone, Copy)]
+struct Line<'a> {
+    text: &'a str,
+    number: u32,
+}
+
+struct LoopScope {
+    owner: Option<Address>,
+    breaks: Vec<usize>,
+    continues: Vec<usize>,
+}
+
+struct Unit<'a, 'b> {
+    lines: Vec<Line<'a>>,
+    file: &'a str,
+    cursor: usize,
+    builder: &'b mut Builder,
+    loops: Vec<LoopScope>,
+    in_function: bool,
+    available: &'b BTreeSet<String>,
+    depth: usize,
+}
+
+const CLOSERS: &[&str] = &[
+    "ELIF", "ELSE", "ENDIF", "NEXT", "END", "ENDWHILE", "ENDFUNC",
+];
+
+fn head(text: &str) -> (String, &str) {
+    let (name, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    (name.to_ascii_uppercase(), rest.trim())
+}
+
+fn child(parent: &[usize], index: usize) -> Address {
+    parent.iter().copied().chain([index]).collect()
+}
+
+pub(crate) fn button_key(key: &str) -> Option<&str> {
+    match key {
+        "LS" => Some("LCLICK"),
+        "RS" => Some("RCLICK"),
+        "A" | "B" | "X" | "Y" | "L" | "R" | "ZL" | "ZR" | "PLUS" | "MINUS" | "HOME" | "CAPTURE"
+        | "LCLICK" | "RCLICK" | "UP" | "DOWN" | "LEFT" | "RIGHT" | "UPLEFT" | "UPRIGHT"
+        | "DOWNLEFT" | "DOWNRIGHT" => Some(key),
+        _ => None,
+    }
+}
+
+impl Unit<'_, '_> {
+    fn loc(&self, line: u32) -> ScriptLocation {
+        ScriptLocation {
+            file: self.file.into(),
+            line,
+        }
+    }
+    fn err(&self, loc: &ScriptLocation, msg: impl Into<String>) -> ScriptError {
+        ScriptError::new("SCRIPT_COMPILE", msg, loc)
+    }
+    fn emit(&mut self, addr: &Address, loc: &ScriptLocation, op: Op) -> usize {
+        let pc = self.builder.program.code.len();
+        let phase = self.builder.phases.entry(addr.clone()).or_default();
+        self.builder.program.code.push(Instruction {
+            op,
+            address: addr.clone(),
+            phase: *phase,
+            location: loc.clone(),
+        });
+        self.builder
+            .program
+            .positions
+            .insert((addr.clone(), *phase), pc);
+        *phase += 1;
+        pc
+    }
+    fn patch(&mut self, pc: usize, target: usize) {
+        match &mut self.builder.program.code[pc].op {
+            Op::Branch { target: dest, .. }
+            | Op::LoopTest { target: dest, .. }
+            | Op::Jump(dest) => *dest = target,
+            _ => unreachable!(),
+        }
+    }
+    fn signature(&mut self, addr: &Address, text: &str) {
+        self.builder
+            .program
+            .signatures
+            .insert(addr.clone(), text.to_owned());
+    }
+    fn current(&self) -> Option<Line<'_>> {
+        self.lines.get(self.cursor).copied()
+    }
+    fn consume(&mut self, words: &[&str], opening: &ScriptLocation) -> Result<(), ScriptError> {
+        let Some(line) = self.current() else {
+            return Err(self.err(opening, format!("缺少 {}", words.join(" 或 "))));
+        };
+        let (key, rest) = head(line.text);
+        if !words.contains(&key.as_str()) || !rest.is_empty() {
+            return Err(self.err(
+                &self.loc(line.number),
+                format!("需要 {}", words.join(" 或 ")),
+            ));
+        }
+        self.cursor += 1;
+        Ok(())
+    }
+    fn lower(&mut self, addr: &Address, loc: &ScriptLocation, expr: Expr) {
+        let op = match expr {
+            Expr::Value(v) => Op::Push(v),
+            Expr::Read(name) => {
+                if let Some(label) = name.strip_prefix('@') {
+                    self.builder.program.labels.insert(label.into());
+                }
+                Op::Read(name)
+            }
+            Expr::Unary(op, value) => {
+                self.lower(addr, loc, *value);
+                Op::Unary(op)
+            }
+            Expr::Binary(op, left, right) => {
+                self.lower(addr, loc, *left);
+                if matches!(op.as_str(), "and" | "or") {
+                    let truth = op == "or";
+                    let branch = self.emit(addr, loc, Op::Branch { truth, target: 0 });
+                    self.lower(addr, loc, *right);
+                    self.emit(addr, loc, Op::Bool);
+                    let jump = self.emit(addr, loc, Op::Jump(0));
+                    let skip = self.emit(addr, loc, Op::Push(Value::Bool(truth)));
+                    self.patch(branch, skip);
+                    let end = self.emit(addr, loc, Op::Mark);
+                    self.patch(jump, end);
+                    return;
+                }
+                self.lower(addr, loc, *right);
+                Op::Binary(op)
+            }
+            Expr::Call(name, values) => {
+                let n = values.len();
+                for value in values {
+                    self.lower(addr, loc, value);
+                }
+                Op::Call(name, n)
+            }
+            Expr::Array(values) => {
+                let n = values.len();
+                for value in values {
+                    self.lower(addr, loc, value);
+                }
+                Op::Array(n)
+            }
+            Expr::Index(value, index) => {
+                self.lower(addr, loc, *value);
+                self.lower(addr, loc, *index);
+                Op::Index
+            }
+            Expr::Slice(value, start, end) => {
+                self.lower(addr, loc, *value);
+                for boundary in [start, end] {
+                    self.lower(addr, loc, boundary.map_or(Expr::Value(Value::Void), |e| *e));
+                }
+                Op::Slice
+            }
+        };
+        self.emit(addr, loc, op);
+    }
+    fn expression(
+        &mut self,
+        addr: &Address,
+        loc: &ScriptLocation,
+        text: &str,
+    ) -> Result<(), ScriptError> {
+        self.lower(
+            addr,
+            loc,
+            expr::parse(text).map_err(|msg| self.err(loc, msg))?,
+        );
+        Ok(())
+    }
+    fn block(&mut self, parent: &[usize], stoppers: &[&str]) -> Result<(), ScriptError> {
+        self.depth += 1;
+        let mut index = 0;
+        let mut imports = self.depth == 1;
+        while let Some(Line { text, number }) = self.lines.get(self.cursor).copied() {
+            let (key, rest) = head(text);
+            if stoppers.contains(&key.as_str()) {
+                break;
+            }
+            let loc = self.loc(number);
+            if self.depth > 128 {
+                return Err(self.err(&loc, "语句嵌套过深"));
+            }
+            if CLOSERS.contains(&key.as_str()) {
+                return Err(self.err(&loc, format!("意外的 {key}")));
+            }
+            let addr = child(parent, index);
+            index += 1;
+            self.cursor += 1;
+            self.signature(&addr, text);
+            match key.as_str() {
+                "IMPORT" if imports => {
+                    let path = import_path(text)
+                        .map_err(|e| self.err(&loc, e.to_string()))?
+                        .expect("已识别 IMPORT");
+                    if !self.available.contains(&path.to_ascii_lowercase()) {
+                        return Err(self.err(&loc, format!("脚本包缺少 {path}")));
+                    }
+                    self.emit(&addr, &loc, Op::Mark);
+                }
+                "IMPORT" => return Err(self.err(&loc, "IMPORT 只能位于脚本开头")),
+                "IF" => self.conditional(&addr, &loc, rest)?,
+                "FOR" | "WHILE" => self.loop_block(&addr, &loc, &key, rest)?,
+                "FUNC" => self.function(&addr, &loc, rest, false)?,
+                "EXTERN" => {
+                    let (keyword, header) = head(rest);
+                    if keyword != "FUNC" {
+                        return Err(self.err(&loc, "EXTERN 后需要 FUNC 声明"));
+                    }
+                    self.function(&addr, &loc, header, true)?;
+                }
+                _ => self.simple(&addr, &loc, &key, rest, text)?,
+            }
+            imports &= key == "IMPORT";
+        }
+        self.depth -= 1;
+        Ok(())
+    }
+    fn conditional(
+        &mut self,
+        addr: &Address,
+        loc: &ScriptLocation,
+        condition: &str,
+    ) -> Result<(), ScriptError> {
+        self.emit(addr, loc, Op::Mark);
+        let mut jumps = Vec::new();
+        let mut condition = condition.to_owned();
+        let mut marker = loc.clone();
+        let mut branch = 0;
+        loop {
+            let gate = child(addr, branch * 2);
+            self.signature(&gate, &condition);
+            self.emit(&gate, &marker, Op::Mark);
+            self.expression(&gate, &marker, &condition)?;
+            let missed = self.emit(
+                &gate,
+                &marker,
+                Op::Branch {
+                    truth: false,
+                    target: 0,
+                },
+            );
+            self.block(&child(addr, branch * 2 + 1), &["ELIF", "ELSE", "ENDIF"])?;
+            jumps.push(self.emit(&gate, &marker, Op::Jump(0)));
+            let remain = self.emit(&gate, &marker, Op::Mark);
+            self.patch(missed, remain);
+            let Some(line) = self.current() else {
+                break;
+            };
+            let (key, rest) = head(line.text);
+            let rest = rest.to_owned();
+            marker = self.loc(line.number);
+            match key.as_str() {
+                "ELIF" => {
+                    self.cursor += 1;
+                    condition = rest;
+                    branch += 1;
+                }
+                "ELSE" => {
+                    self.consume(&["ELSE"], loc)?;
+                    let gate = child(addr, branch * 2 + 2);
+                    // 暂停在 ELSE 中时，不能把已选择的分支替换成同位置的 ELIF。
+                    self.signature(&gate, "ELSE");
+                    self.emit(&gate, &marker, Op::Mark);
+                    self.block(&child(addr, branch * 2 + 3), &["ENDIF"])?;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        self.consume(&["ENDIF"], loc)?;
+        let end = self.emit(addr, loc, Op::Mark);
+        for jump in jumps {
+            self.patch(jump, end);
+        }
+        Ok(())
+    }
+    fn loop_block(
+        &mut self,
+        addr: &Address,
+        loc: &ScriptLocation,
+        key: &str,
+        condition: &str,
+    ) -> Result<(), ScriptError> {
+        let is_for = key == "FOR";
+        let counted = is_for && !condition.is_empty();
+        if counted {
+            let variable = if let Some((var, range)) = condition.split_once('=')
+                && var.trim().starts_with('$')
+                && expr::variable(var.trim())
+            {
+                let (lower, upper) =
+                    split_keyword(range, "TO").ok_or_else(|| self.err(loc, "FOR 范围缺少 TO"))?;
+                let (upper, step) = split_keyword(upper, "STEP").unwrap_or((upper, "1"));
+                for value in [lower, upper, step] {
+                    self.expression(addr, loc, value)?;
+                }
+                Some(var.trim().to_owned())
+            } else {
+                self.expression(addr, loc, condition)?;
+                None
+            };
+            self.emit(addr, loc, Op::LoopInit(variable));
+        }
+        let check = self.emit(addr, loc, Op::Mark);
+        let branch = if counted {
+            Some(self.emit(
+                addr,
+                loc,
+                Op::LoopTest {
+                    owner: addr.clone(),
+                    target: 0,
+                },
+            ))
+        } else if !is_for {
+            self.expression(addr, loc, condition)?;
+            Some(self.emit(
+                addr,
+                loc,
+                Op::Branch {
+                    truth: false,
+                    target: 0,
+                },
+            ))
+        } else {
+            None
+        };
+        self.loops.push(LoopScope {
+            owner: counted.then(|| addr.clone()),
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
+        let closers: &[_] = if is_for {
+            &["NEXT"]
+        } else {
+            &["END", "ENDWHILE"]
+        };
+        self.block(&child(addr, 0), closers)?;
+        self.consume(closers, loc)?;
+        let scope = self.loops.pop().expect("有循环作用域");
+        let next = self.emit(addr, loc, Op::Mark);
+        if counted {
+            self.emit(addr, loc, Op::LoopNext(addr.clone()));
+        }
+        self.emit(addr, loc, Op::Jump(check));
+        let end = self.emit(addr, loc, Op::Mark);
+        if counted {
+            self.emit(addr, loc, Op::LoopDrop(addr.clone()));
+        }
+        if let Some(branch) = branch {
+            self.patch(branch, end);
+        }
+        for pc in scope.breaks {
+            self.patch(pc, end);
+        }
+        for pc in scope.continues {
+            self.patch(pc, next);
+        }
+        Ok(())
+    }
+    fn function(
+        &mut self,
+        addr: &Address,
+        loc: &ScriptLocation,
+        header: &str,
+        external: bool,
+    ) -> Result<(), ScriptError> {
+        if self.depth != 1 {
+            return Err(self.err(loc, "FUNC 必须位于顶层"));
+        }
+        let split = header
+            .find(|c: char| c == '(' || c == ':' || c.is_whitespace())
+            .unwrap_or(header.len());
+        let name = &header[..split];
+        if !valid_function_name(name) {
+            return Err(self.err(loc, "无效函数名"));
+        }
+        let mut tail = header[split..].trim();
+        let mut parameters = Vec::new();
+        if let Some(raw) = tail.strip_prefix('(') {
+            let (args, rest) = raw
+                .split_once(')')
+                .ok_or_else(|| self.err(loc, "FUNC 参数缺少 )"))?;
+            tail = rest.trim();
+            if !args.trim().is_empty() {
+                for arg in expr::split(args, ',') {
+                    let (raw_name, ty) = arg.split_once(':').unwrap_or((arg, "INT"));
+                    let param = raw_name.trim();
+                    let ty = ty.trim().to_ascii_uppercase();
+                    if !param.starts_with('$')
+                        || !expr::variable(param)
+                        || !valid_type(&ty, false)
+                        || parameters.iter().any(|(old, _)| old == param)
+                    {
+                        return Err(self.err(loc, format!("无效或重复的参数 {arg}")));
+                    }
+                    parameters.push((param.to_owned(), ty));
+                }
+            }
+        }
+        let external_module = if external {
+            // FROM 在参数列表和返回类型之后，路径按原文传给宿主绑定表。
+            let (kind, module) = split_keyword(tail, "FROM")
+                .ok_or_else(|| self.err(loc, "EXTERN FUNC 声明缺少 FROM"))?;
+            tail = kind;
+            if !tail.starts_with(':') {
+                return Err(self.err(loc, "EXTERN FUNC 需要返回类型"));
+            }
+            match expr::parse(module) {
+                Ok(Expr::Value(Value::Text(module))) if !module.is_empty() => Some(module),
+                _ => return Err(self.err(loc, "FROM 需要非空字符串")),
+            }
+        } else {
+            None
+        };
+        let returns = if tail.is_empty() {
+            "VOID".into()
+        } else {
+            tail.strip_prefix(':')
+                .ok_or_else(|| self.err(loc, "FUNC 声明格式无效"))?
+                .trim()
+                .to_ascii_uppercase()
+        };
+        if !valid_type(&returns, true) {
+            return Err(self.err(loc, format!("未知返回类型 {returns}")));
+        }
+        let skip = (!external).then(|| self.emit(addr, loc, Op::Jump(0)));
+        let entry = self.emit(addr, loc, Op::Mark);
+        if self
+            .builder
+            .program
+            .functions
+            .insert(
+                name.into(),
+                Function {
+                    entry,
+                    parameters,
+                    returns,
+                    external_module,
+                },
+            )
+            .is_some()
+        {
+            return Err(self.err(loc, format!("重复函数 {name}")));
+        }
+        let Some(skip) = skip else {
+            return Ok(());
+        };
+        self.in_function = true;
+        self.block(&child(addr, 0), &["ENDFUNC"])?;
+        self.in_function = false;
+        self.consume(&["ENDFUNC"], loc)?;
+        self.emit(addr, loc, Op::Push(Value::Void));
+        self.emit(addr, loc, Op::Return);
+        let end = self.emit(addr, loc, Op::Mark);
+        self.patch(skip, end);
+        Ok(())
+    }
+    fn simple(
+        &mut self,
+        addr: &Address,
+        loc: &ScriptLocation,
+        key: &str,
+        rest: &str,
+        text: &str,
+    ) -> Result<(), ScriptError> {
+        if let Some((name, assign, value)) = assignment(text) {
+            if assign != "=" {
+                self.emit(addr, loc, Op::Read(name.to_owned()));
+            }
+            self.expression(addr, loc, value)?;
+            if assign != "=" {
+                self.emit(addr, loc, Op::Binary(assign.trim_end_matches('=').into()));
+            }
+            self.emit(addr, loc, Op::Set(name.into()));
+            return Ok(());
+        }
+        if text.bytes().all(|c| c.is_ascii_digit()) {
+            return self.wait(addr, loc, text);
+        }
+        match key {
+            "WAIT" => return self.wait(addr, loc, rest),
+            "RETURN" => {
+                if !self.in_function {
+                    return Err(self.err(loc, "RETURN 只能用于函数内"));
+                }
+                if rest.is_empty() {
+                    self.emit(addr, loc, Op::Push(Value::Void));
+                } else {
+                    self.expression(addr, loc, rest)?;
+                }
+                self.emit(addr, loc, Op::Return);
+            }
+            "BREAK" | "CONTINUE" => {
+                let level: usize = if rest.is_empty() {
+                    1
+                } else if key == "BREAK" {
+                    rest.parse()
+                        .map_err(|_| self.err(loc, "无效的 BREAK 层级"))?
+                } else {
+                    return Err(self.err(loc, "CONTINUE 不接受参数"));
+                };
+                if level == 0 || level > self.loops.len() || level > 3 {
+                    return Err(self.err(loc, "跳转超出当前循环深度"));
+                }
+                let target = self.loops.len() - level;
+                let abandoned: Vec<_> = self.loops[target + 1..]
+                    .iter()
+                    .filter_map(|l| l.owner.clone())
+                    .collect();
+                for owner in abandoned {
+                    self.emit(addr, loc, Op::LoopDrop(owner));
+                }
+                let jump = self.emit(addr, loc, Op::Jump(0));
+                let scope = &mut self.loops[target];
+                if key == "BREAK" {
+                    scope.breaks.push(jump);
+                } else {
+                    scope.continues.push(jump);
+                }
+            }
+            "PRINT" | "ALERT" => {
+                let parts = expr::split(rest, '&');
+                for part in parts {
+                    let value = if expr::variable(part) || part.starts_with(['\'', '"', '(']) {
+                        expr::parse(part).map_err(|msg| self.err(loc, msg))?
+                    } else {
+                        Expr::Value(Value::Text(part.into()))
+                    };
+                    self.lower(addr, loc, value);
+                }
+                // 前置空串强制 PRINT 的 & 按文本拼接；变量为数字时也保留十进制表示。
+                self.emit(addr, loc, Op::Concat(expr::split(rest, '&').len()));
+                self.emit(
+                    addr,
+                    loc,
+                    Op::Output {
+                        alert: key == "ALERT",
+                    },
+                );
+            }
+            "AMIIBO" => {
+                self.expression(addr, loc, rest)?;
+                self.emit(addr, loc, Op::Amiibo);
+            }
+            "LS" | "RS"
+                if !rest.is_empty()
+                    && !rest.eq_ignore_ascii_case("UP RELEASE")
+                    && !rest.eq_ignore_ascii_case("PRESS") =>
+            {
+                let button_mode = rest.eq_ignore_ascii_case("CLICK");
+                if button_mode {
+                    self.button(addr, loc, key, "")?;
+                } else {
+                    self.stick(addr, loc, key, rest)?;
+                }
+            }
+            "DOWN" | "UP" if button_key(&rest.to_ascii_uppercase()).is_some() => {
+                self.button(addr, loc, &rest.to_ascii_uppercase(), key)?
+            }
+            key if button_key(key).is_some() => self.button(addr, loc, key, rest)?,
+            _ => {
+                let call = if key == "CALL" { rest } else { text };
+                let end = call
+                    .find(|c: char| c == '(' || c.is_whitespace())
+                    .unwrap_or(call.len());
+                let name = &call[..end];
+                if !valid_function_name(name) {
+                    return Err(self.err(loc, format!("未知语句 {text}")));
+                }
+                let tail = call[end..].trim();
+                if tail.starts_with('(') {
+                    self.expression(addr, loc, call)?;
+                } else {
+                    let args = if tail.is_empty() {
+                        Vec::new()
+                    } else {
+                        expr::split(tail, ',')
+                    };
+                    let argc = args.len();
+                    for arg in args {
+                        self.expression(addr, loc, arg)?;
+                    }
+                    self.emit(addr, loc, Op::Call(name.into(), argc));
+                }
+                self.emit(addr, loc, Op::Pop);
+            }
+        }
+        Ok(())
+    }
+    fn wait(
+        &mut self,
+        addr: &Address,
+        loc: &ScriptLocation,
+        rest: &str,
+    ) -> Result<(), ScriptError> {
+        self.expression(addr, loc, if rest.is_empty() { "50" } else { rest })?;
+        self.emit(addr, loc, Op::Wait);
+        Ok(())
+    }
+    fn button(
+        &mut self,
+        addr: &Address,
+        loc: &ScriptLocation,
+        key: &str,
+        rest: &str,
+    ) -> Result<(), ScriptError> {
+        let key = button_key(key).expect("按键已验证").to_owned();
+        let mode = rest.to_ascii_uppercase();
+        if matches!(mode.as_str(), "DOWN" | "UP" | "PRESS" | "UP RELEASE") {
+            self.emit(
+                addr,
+                loc,
+                Op::Button {
+                    key,
+                    pressed: matches!(mode.as_str(), "DOWN" | "PRESS"),
+                    timed: false,
+                },
+            );
+        } else {
+            self.expression(addr, loc, if rest.is_empty() { "50" } else { rest })?;
+            self.emit(
+                addr,
+                loc,
+                Op::Button {
+                    key,
+                    pressed: true,
+                    timed: true,
+                },
+            );
+        }
+        Ok(())
+    }
+    fn stick(
+        &mut self,
+        addr: &Address,
+        loc: &ScriptLocation,
+        key: &str,
+        rest: &str,
+    ) -> Result<(), ScriptError> {
+        let side = if key == "LS" {
+            StickSide::Left
+        } else {
+            StickSide::Right
+        };
+        let fields = expr::split(rest, ',');
+        let direction = fields[0].to_ascii_uppercase();
+        let named = match direction.as_str() {
+            "RIGHT" => Some(0),
+            "UPRIGHT" => Some(45),
+            "UP" => Some(90),
+            "UPLEFT" => Some(135),
+            "LEFT" => Some(180),
+            "DOWNLEFT" => Some(225),
+            "DOWN" => Some(270),
+            "DOWNRIGHT" => Some(315),
+            "RESET" => Some(-1),
+            _ => None,
+        };
+        let coordinates = fields[0]
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .map(|s| expr::split(s, ','))
+            .filter(|xy| xy.len() == 2);
+        let (polar, duration) = if let Some(xy) = coordinates {
+            if fields.len() > 2 {
+                return Err(self.err(loc, "摇杆坐标参数过多"));
+            }
+            for item in xy {
+                self.expression(addr, loc, item)?;
+            }
+            (false, fields.get(1).copied())
+        } else if named.is_none() && fields.len() == 3 {
+            self.expression(addr, loc, fields[0])?;
+            self.expression(addr, loc, fields[1])?;
+            (false, Some(fields[2]))
+        } else {
+            if fields.len() > 2 || (direction == "RESET" && fields.len() > 1) {
+                return Err(self.err(loc, "摇杆参数无效"));
+            }
+            if let Some(degrees) = named {
+                self.emit(addr, loc, Op::Push(Value::Int(degrees)));
+            } else {
+                self.expression(addr, loc, fields[0])?;
+            }
+            (true, fields.get(1).copied())
+        };
+        if let Some(duration) = duration {
+            self.expression(addr, loc, duration)?;
+        }
+        self.emit(
+            addr,
+            loc,
+            Op::Stick {
+                side,
+                polar,
+                timed: duration.is_some(),
+            },
+        );
+        Ok(())
+    }
+}
+
+fn assignment(text: &str) -> Option<(&str, &str, &str)> {
+    let end = text.find(|c: char| !expr::name_char(c) && c != '$')?;
+    let name = &text[..end];
+    if !name.starts_with(['$', '_']) || !expr::variable(name) {
+        return None;
+    }
+    let rest = text[end..].trim_start();
+    let op = [
+        "<<=", ">>=", "+=", "-=", "*=", "/=", "\\=", "%=", "&=", "|=", "^=", "=",
+    ]
+    .into_iter()
+    .find(|op| rest.starts_with(op))?;
+    Some((name, op, rest[op.len()..].trim()))
+}
+
+fn split_keyword<'a>(text: &'a str, keyword: &str) -> Option<(&'a str, &'a str)> {
+    let mut offset = 0;
+    for part in text.split_inclusive(char::is_whitespace) {
+        if part.trim().eq_ignore_ascii_case(keyword) {
+            return Some((text[..offset].trim(), text[offset + part.len()..].trim()));
+        }
+        offset += part.len();
+    }
+    None
+}
+
+fn valid_function_name(name: &str) -> bool {
+    name.chars().next().is_some_and(char::is_alphabetic) && name.chars().all(expr::name_char)
+}
+
+fn valid_type(name: &str, allow_void: bool) -> bool {
+    matches!(
+        name.strip_suffix("[]").unwrap_or(name),
+        "INT" | "DOUBLE" | "BOOL" | "STRING" | "PTR"
+    ) || (allow_void && name == "VOID")
+}

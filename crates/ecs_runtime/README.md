@@ -1,0 +1,11 @@
+# EasyCon 脚本运行时
+
+`compile_bundle(&bundle)` 编译入口及导入库，`compile_text(文件名, 正文)` 编译独立脚本。编译错误带包内文件名和物理行号。`ScriptProgram::label_references()` 提供自动任务预检所需的标签列表，手动运行由解释器执行到标签表达式后再求值。
+
+将编译后的程序、单调时钟和当前输入租约对应的适配器传给 `ScriptRuntime::new`。宿主用 `poll(budget)` 分片驱动脚本。`Runnable` 表示应尽快再次驱动，`Waiting(ms)` 表示等待剩余毫秒。等待期间宿主可响应控制消息并定时读取 `state()`。`Paused` 等待继续或停止，`Finished` 对应已经清理过的终态。
+
+`pause()` 在当前调度边界冻结位置、等待时间、变量、调用与循环状态。已开始写入时，先通过 `GamepadSink::neutral_for_pause()` 归中并保留原租约。暂停状态下可调用 `live_edit()` 安装新程序。已执行或正在执行的语句及导入顺序须保持兼容，允许移动原文行号。`resume()` 按顺序恢复按住键和摇杆，走完冻结的等待，再执行后缀。停止、错误或运行被丢弃时，运行时清理输入并调用 `GamepadSink::release_after_run()`，宿主实现该方法时应使用同一代租约。
+
+`with_before_first_input` 注册首个物理输入前的复核，拒绝时适配器应归还未使用的租约并保持串口零报文。`with_output` 供宿主挂接日志、告警和蜂鸣。`EXTERN FUNC` 通过 `with_external` 交给宿主的已注册绑定，`FROM` 字符串用于选择绑定。缺帧由 `LabelEvaluator` 返回错误，运行时报告实际表达式所在行，再清理输入。`ScriptRecorder` 接收手动输入边沿和单调毫秒值，输出可立即追加到编辑器中的录制行。
+
+从工作区运行 `cargo test -p ecs_assets -p ecs_runtime --all-features` 和 `cargo clippy -p ecs_assets -p ecs_runtime --all-features -- -D warnings`。测试运行二十三份随包脚本，并核对五个归档玩家入口的输入动作与等待时序。虚拟时钟回归覆盖暂停热改、视觉分支和首键复核。实体手柄租约与采集帧由宿主联调验收。

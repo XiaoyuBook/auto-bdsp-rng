@@ -1,0 +1,548 @@
+use std::{cell::RefCell, fs, path::Path, rc::Rc};
+
+use ecs_assets::{ScriptBundle, ScriptLocation, TextDocument};
+use ecs_runtime::{
+    AdapterError, GamepadSink, LabelEvaluator, RuntimeClock, ScriptInput, ScriptOutput,
+    ScriptProgress, ScriptRecorder, ScriptRuntime, ScriptStatus, StickSide, VirtualClock,
+    compile_bundle, compile_text,
+};
+
+#[derive(Debug, PartialEq, Eq)]
+enum Event {
+    Input(u64, ScriptInput),
+    Pause,
+    Settled(bool, bool),
+    Label(String, u32),
+    Print(String),
+    Alert(String),
+}
+
+type Events = Rc<RefCell<Vec<Event>>>;
+
+struct Pad(Events, VirtualClock);
+impl GamepadSink for Pad {
+    fn apply(&mut self, input: &ScriptInput) -> Result<(), AdapterError> {
+        self.0
+            .borrow_mut()
+            .push(Event::Input(self.1.now_ms(), input.clone()));
+        Ok(())
+    }
+    fn neutral_for_pause(&mut self) -> Result<(), AdapterError> {
+        self.0.borrow_mut().push(Event::Pause);
+        Ok(())
+    }
+    fn release_after_run(&mut self, started: bool, neutral: bool) -> Result<(), AdapterError> {
+        self.0.borrow_mut().push(Event::Settled(started, neutral));
+        Ok(())
+    }
+}
+
+struct Labels(Events, Option<u8>);
+impl LabelEvaluator for Labels {
+    fn evaluate(&mut self, name: &str, from: &ScriptLocation) -> Result<u8, AdapterError> {
+        self.0
+            .borrow_mut()
+            .push(Event::Label(name.into(), from.line));
+        self.1.ok_or_else(|| AdapterError {
+            code: "NO_FRAME".into(),
+            message: "无可用画面".into(),
+        })
+    }
+}
+
+struct Output(Events);
+impl ScriptOutput for Output {
+    fn print(&mut self, message: &str, _: &ScriptLocation) -> Result<(), AdapterError> {
+        self.0.borrow_mut().push(Event::Print(message.into()));
+        Ok(())
+    }
+    fn alert(&mut self, message: &str, _: &ScriptLocation) -> Result<(), AdapterError> {
+        self.0.borrow_mut().push(Event::Alert(message.into()));
+        Ok(())
+    }
+}
+
+fn button(key: &str, pressed: bool) -> ScriptInput {
+    ScriptInput::Button {
+        key: key.into(),
+        pressed,
+    }
+}
+
+fn fixtures() -> (Events, VirtualClock, Pad, Labels, Output) {
+    let events = Events::default();
+    let clock = VirtualClock::default();
+    (
+        events.clone(),
+        clock.clone(),
+        Pad(events.clone(), clock),
+        Labels(events.clone(), None),
+        Output(events),
+    )
+}
+
+fn drain(
+    runtime: &mut ScriptRuntime<'_, VirtualClock>,
+    clock: &VirtualClock,
+) -> Result<(), ecs_runtime::ScriptError> {
+    for _ in 0..100_000 {
+        match runtime.poll(256)? {
+            ScriptProgress::Runnable => {}
+            ScriptProgress::Waiting(ms) => {
+                clock.advance(u64::from(ms));
+            }
+            ScriptProgress::Finished => return Ok(()),
+            ScriptProgress::Paused => panic!("未继续暂停脚本"),
+        }
+    }
+    panic!("超出测试执行预算 {:?}", runtime.state().position);
+}
+
+// 位置标签命中，进入战斗后界面标签消失，使轮询脚本走到正常终态。
+struct EncounterLabels;
+impl LabelEvaluator for EncounterLabels {
+    fn evaluate(&mut self, label: &str, _: &ScriptLocation) -> Result<u8, AdapterError> {
+        Ok(if matches!(label, "宝可表" | "喷雾消失了") {
+            0
+        } else {
+            100
+        })
+    }
+}
+
+#[test]
+fn all_shipped_scripts_compile_and_execute() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../script");
+    let mut count = 0;
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+        {
+            continue;
+        }
+        let doc = TextDocument::read(&path).unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let program = compile_text(name, doc.text()).unwrap_or_else(|error| panic!("{error}"));
+        let (events, clock, mut pad, _, mut output) = fixtures();
+        let mut labels = EncounterLabels;
+        let mut runtime =
+            ScriptRuntime::new("fixture", program, clock.clone(), &mut pad, &mut labels)
+                .with_output(&mut output);
+        drain(&mut runtime, &clock).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(runtime.state().status, ScriptStatus::Idle, "{name}");
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|event| matches!(event, Event::Input(_, _))),
+            "{name}"
+        );
+        count += 1;
+    }
+    assert_eq!(count, 23);
+}
+
+#[test]
+fn pause_retains_lease_freezes_wait_and_replays_held_on_edited_resume() {
+    let (events, clock, mut pad, mut labels, mut output) = fixtures();
+    let program = compile_text("script.ecs", "A DOWN\nLS LEFT\nWAIT 100\nA UP\nPRINT old").unwrap();
+    let mut runtime = ScriptRuntime::new("run-7", program, clock.clone(), &mut pad, &mut labels)
+        .with_output(&mut output);
+    assert_eq!(runtime.poll(40).unwrap(), ScriptProgress::Waiting(100));
+    clock.advance(27);
+    assert_eq!(runtime.state().wait_left_ms, Some(73));
+    let snapshot = runtime.pause().unwrap();
+    assert_eq!(snapshot, runtime.pause().unwrap());
+    assert_eq!(snapshot.position.line, 3);
+    assert_eq!(snapshot.wait_left_ms, Some(73));
+    assert_eq!(
+        snapshot.held_inputs,
+        [
+            button("A", true),
+            ScriptInput::Stick {
+                side: StickSide::Left,
+                x: 0,
+                y: 128
+            }
+        ]
+    );
+    assert_eq!(events.borrow().last(), Some(&Event::Pause));
+    clock.advance(3000);
+    assert_eq!(runtime.state().wait_left_ms, Some(73));
+    let incompatible = compile_text("script.ecs", "B DOWN\nLS LEFT\nWAIT 100\nB UP").unwrap();
+    assert_eq!(
+        runtime.live_edit(incompatible).unwrap_err().location.line,
+        1
+    );
+    assert_eq!(runtime.pause_snapshot(), Some(snapshot));
+    let updated = compile_text("script.ecs", "# remap position\nA DOWN\nLS LEFT\nWAIT 100\nIF FALSE\n  A @missing\nENDIF\nA UP\nLS RESET\nPRINT new").unwrap();
+    runtime.live_edit(updated).unwrap();
+    assert_eq!(runtime.pause_snapshot().unwrap().position.line, 4);
+    runtime.resume().unwrap();
+    assert_eq!(runtime.poll(40).unwrap(), ScriptProgress::Waiting(73));
+    clock.advance(72);
+    assert_eq!(runtime.poll(40).unwrap(), ScriptProgress::Waiting(1));
+    clock.advance(1);
+    drain(&mut runtime, &clock).unwrap();
+    assert_eq!(
+        *events.borrow(),
+        [
+            Event::Input(0, button("A", true)),
+            Event::Input(
+                0,
+                ScriptInput::Stick {
+                    side: StickSide::Left,
+                    x: 0,
+                    y: 128
+                }
+            ),
+            Event::Pause,
+            Event::Input(3027, button("A", true)),
+            Event::Input(
+                3027,
+                ScriptInput::Stick {
+                    side: StickSide::Left,
+                    x: 0,
+                    y: 128
+                }
+            ),
+            Event::Input(3100, button("A", false)),
+            Event::Input(
+                3100,
+                ScriptInput::Stick {
+                    side: StickSide::Left,
+                    x: 128,
+                    y: 128
+                }
+            ),
+            Event::Print("new".into()),
+            Event::Settled(true, true),
+        ]
+    );
+}
+
+#[test]
+fn accessed_label_failure_reports_its_line_and_releases_all_held_inputs() {
+    let (events, clock, mut pad, mut labels, _) = fixtures();
+    let program = compile_text(
+        "visual.ecs",
+        "A DOWN\nB DOWN\nIF TRUE\n  IF @画面 > 50\n    X 10\n  ENDIF\nENDIF",
+    )
+    .unwrap();
+    assert!(program.label_references().contains("画面"));
+    assert!(events.borrow().is_empty());
+    let mut runtime = ScriptRuntime::new("id", program, clock.clone(), &mut pad, &mut labels);
+    let error = drain(&mut runtime, &clock).unwrap_err();
+    assert_eq!(
+        (
+            error.code.as_str(),
+            error.location.file.as_str(),
+            error.location.line
+        ),
+        ("NO_FRAME", "visual.ecs", 4)
+    );
+    assert_eq!(runtime.state().status, ScriptStatus::Error);
+    runtime.stop().unwrap();
+    assert_eq!(
+        *events.borrow(),
+        [
+            Event::Input(0, button("A", true)),
+            Event::Input(0, button("B", true)),
+            Event::Label("画面".into(), 4),
+            Event::Input(0, button("A", false)),
+            Event::Input(0, button("B", false)),
+            Event::Settled(true, true)
+        ]
+    );
+}
+
+#[test]
+fn before_first_input_guard_can_abort_after_wait_with_zero_reports() {
+    let (events, clock, mut pad, mut labels, mut output) = fixtures();
+    let program = compile_text("test.ecs", "WAIT 50\nALERT 准备好\nA DOWN\nWAIT 100").unwrap();
+    let clock_at_hook = clock.clone();
+    let mut runtime = ScriptRuntime::new("id", program, clock.clone(), &mut pad, &mut labels)
+        .with_output(&mut output)
+        .with_before_first_input(move |loc| {
+            assert_eq!(loc.line, 3);
+            assert_eq!(clock_at_hook.now_ms(), 1000);
+            Err(AdapterError {
+                code: "TOO_LATE".into(),
+                message: "触发点已过".into(),
+            })
+        });
+    assert_eq!(runtime.poll(40).unwrap(), ScriptProgress::Waiting(50));
+    runtime.pause().unwrap();
+    runtime.resume().unwrap();
+    clock.advance(1000);
+    assert_eq!(runtime.poll(40).unwrap_err().code, "TOO_LATE");
+    assert_eq!(
+        *events.borrow(),
+        [Event::Alert("准备好".into()), Event::Settled(false, true)]
+    );
+}
+
+#[test]
+fn imported_function_keeps_caller_expression_and_nested_loop_frames() {
+    let (events, clock, mut pad, mut labels, mut output) = fixtures();
+    let main = "IMPORT 'helper.ecs'\n$result = 10 + calc(3)\nPRINT old & $result";
+    let old_library = "FUNC calc($n: INT): INT\n$sum = 0\nFOR $i = 1 TO $n\n  WAIT 10\n  IF $i == 2\n    CONTINUE\n  ENDIF\n  $sum += $i\nNEXT\nRETURN $sum\nENDFUNC";
+    let compile = |main, library| {
+        let mut bundle = ScriptBundle::standalone("test.ecs", main);
+        bundle
+            .libraries
+            .push(("lib/helper.ecs".into(), TextDocument::new(library)));
+        compile_bundle(&bundle).unwrap()
+    };
+    let mut runtime = ScriptRuntime::new(
+        "id",
+        compile(main, old_library),
+        clock.clone(),
+        &mut pad,
+        &mut labels,
+    )
+    .with_output(&mut output);
+    assert_eq!(runtime.poll(256).unwrap(), ScriptProgress::Waiting(10));
+    clock.advance(5);
+    assert_eq!(runtime.pause().unwrap().position.file, "lib/helper.ecs");
+    let new_main = main.replace("PRINT old", "PRINT new");
+    let new_lib = old_library.replace("$sum += $i", "$sum += $i * 2");
+    runtime.live_edit(compile(&new_main, &new_lib)).unwrap();
+    runtime.resume().unwrap();
+    drain(&mut runtime, &clock).unwrap();
+    assert_eq!(clock.now_ms(), 30);
+    assert_eq!(
+        *events.borrow(),
+        [Event::Print("new18".into()), Event::Settled(false, true)]
+    );
+}
+
+#[test]
+fn ocr_threshold_and_short_circuit_only_read_the_entered_label() {
+    let (events, clock, mut pad, mut labels, _) = fixtures();
+    labels.1 = Some(50);
+    let program = compile_text(
+        "test.ecs",
+        "IF FALSE AND @隐藏\n  X\nELIF @文字 >= 50\n  Y 5\nELSE\n  B\nENDIF",
+    )
+    .unwrap();
+    let mut runtime = ScriptRuntime::new("id", program, clock.clone(), &mut pad, &mut labels);
+    drain(&mut runtime, &clock).unwrap();
+    assert_eq!(
+        *events.borrow(),
+        [
+            Event::Label("文字".into(), 3),
+            Event::Input(0, button("Y", true)),
+            Event::Input(5, button("Y", false)),
+            Event::Settled(true, true)
+        ]
+    );
+}
+
+#[test]
+fn recording_folds_repeated_input_and_round_trips() {
+    let mut recorder = ScriptRecorder::new(10);
+    assert_eq!(recorder.record(10, &button("A", true)).unwrap(), ["A DOWN"]);
+    assert!(recorder.record(15, &button("A", true)).unwrap().is_empty());
+    assert_eq!(
+        recorder.record(30, &button("A", false)).unwrap(),
+        ["WAIT 20", "A UP"]
+    );
+    let stick = ScriptInput::Stick {
+        side: StickSide::Right,
+        x: 50,
+        y: 210,
+    };
+    assert_eq!(
+        recorder.record(35, &stick).unwrap(),
+        ["WAIT 5", "RS (50,210)"]
+    );
+    let text = recorder.finish(45).unwrap();
+    assert_eq!(
+        text,
+        "A DOWN\nWAIT 20\nA UP\nWAIT 5\nRS (50,210)\nWAIT 10\nRS RESET"
+    );
+    let (events, clock, mut pad, mut labels, _) = fixtures();
+    let program = compile_text("recording.ecs", &text).unwrap();
+    let mut runtime = ScriptRuntime::new("id", program, clock.clone(), &mut pad, &mut labels);
+    drain(&mut runtime, &clock).unwrap();
+    assert_eq!(
+        *events.borrow(),
+        [
+            Event::Input(0, button("A", true)),
+            Event::Input(20, button("A", false)),
+            Event::Input(25, stick),
+            Event::Input(
+                35,
+                ScriptInput::Stick {
+                    side: StickSide::Right,
+                    x: 128,
+                    y: 128
+                }
+            ),
+            Event::Settled(true, true)
+        ]
+    );
+}
+
+#[test]
+fn stop_during_pause_terminates_once_without_restoring_keys() {
+    let (events, clock, mut pad, mut labels, _) = fixtures();
+    let program = compile_text("test.ecs", "A 500\nB 10").unwrap();
+    let mut runtime = ScriptRuntime::new("id", program, clock, &mut pad, &mut labels);
+    assert_eq!(runtime.poll(256).unwrap(), ScriptProgress::Waiting(500));
+    runtime.pause().unwrap();
+    runtime.stop().unwrap();
+    runtime.stop().unwrap();
+    assert!(runtime.resume().is_err());
+    assert_eq!(runtime.poll(256).unwrap(), ScriptProgress::Finished);
+    assert_eq!(
+        *events.borrow(),
+        [
+            Event::Input(0, button("A", true)),
+            Event::Pause,
+            Event::Settled(true, true)
+        ]
+    );
+}
+
+#[test]
+fn reference_traces_match_archived_player_entry() {
+    // 从迁移回放语料的 actions/reports/waits 提取的数量与 FNV-1a 摘要。
+    // 操作的绝对时间以虚拟时钟零点为基准，手柄协议字节由宿主适配器编码。
+    let fixtures = [
+        (
+            "阿尔宙斯.txt",
+            84248,
+            356,
+            0x6f2cad2f4ebfb0fe,
+            356,
+            0xfdc960ee511c8e6f,
+        ),
+        (
+            "冥王龙.txt",
+            15085,
+            66,
+            0xb870c0824dd9b685,
+            75,
+            0xe251fa9a9ed9f03d,
+        ),
+        (
+            "御三家测种.txt",
+            61947,
+            58,
+            0x5424c221b705ea12,
+            57,
+            0x349aeb3285988258,
+        ),
+        (
+            "御三家撞帧.txt",
+            34483,
+            36,
+            0x7a35a4e33252ccaf,
+            39,
+            0x4cd0ad6de21a6405,
+        ),
+        (
+            "取名.txt",
+            9185,
+            42,
+            0xa3be435f1c6ffb46,
+            41,
+            0x5d7daaa6f8f1d307,
+        ),
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../script");
+    for (name, elapsed, action_count, action_digest, wait_count, wait_digest) in fixtures {
+        let text = TextDocument::read(root.join(name)).unwrap();
+        let (events, clock, mut pad, mut labels, _) = self::fixtures();
+        let program = compile_text(name, text.text()).unwrap();
+        let mut runtime =
+            ScriptRuntime::new("archive", program, clock.clone(), &mut pad, &mut labels);
+        let mut waits = Vec::new();
+        loop {
+            match runtime.poll(256).unwrap() {
+                ScriptProgress::Runnable => {}
+                ScriptProgress::Waiting(ms) => {
+                    waits.push(format!("{}:{ms}\n", clock.now_ms()));
+                    clock.advance(u64::from(ms));
+                }
+                ScriptProgress::Finished => break,
+                ScriptProgress::Paused => panic!("脚本未暂停"),
+            }
+            assert!(waits.len() <= wait_count, "{name}");
+        }
+        let events = events.borrow();
+        let actions: Vec<_> = events
+            .iter()
+            .filter_map(|event| {
+                let Event::Input(at, input) = event else {
+                    return None;
+                };
+                let action = match input {
+                    ScriptInput::Button { key, pressed } => {
+                        format!("{} {key}", if *pressed { "Down" } else { "Up" })
+                    }
+                    ScriptInput::Stick { side, x, y } => format!(
+                        "Stick {} ({x},{y})",
+                        if *side == StickSide::Left { "LS" } else { "RS" }
+                    ),
+                    ScriptInput::Amiibo { slot } => format!("Amiibo {slot}"),
+                };
+                Some(format!("{at}:{action}\n"))
+            })
+            .collect();
+        assert_eq!(clock.now_ms(), elapsed, "{name}");
+        assert_eq!(actions.len(), action_count, "{name}");
+        assert_eq!(trace_digest(&actions), action_digest, "{name}");
+        assert_eq!(waits.len(), wait_count, "{name}");
+        assert_eq!(trace_digest(&waits), wait_digest, "{name}");
+    }
+}
+
+fn trace_digest(trace: &[String]) -> u64 {
+    trace
+        .iter()
+        .flat_map(|line| line.bytes())
+        .fold(0xcbf29ce484222325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        })
+}
+
+#[test]
+fn external_calls_use_host_binding_and_work_inside_a_while_expression() {
+    use ecs_runtime::{ScriptExternal, ScriptValue};
+
+    #[derive(Default)]
+    struct Bindings(Vec<i32>);
+
+    impl ScriptExternal for Bindings {
+        fn call(
+            &mut self,
+            module: &str,
+            name: &str,
+            args: &[ScriptValue],
+            location: &ScriptLocation,
+        ) -> Result<ScriptValue, AdapterError> {
+            assert_eq!((module, name, location.line), ("registered", "advance", 4));
+            let [ScriptValue::Int(x)] = args else {
+                panic!("参数类型有误")
+            };
+            self.0.push(*x);
+            Ok(ScriptValue::Int(*x + 1))
+        }
+    }
+
+    let (_, clock, mut pad, mut labels, _) = fixtures();
+    let mut bindings = Bindings::default();
+    let code = "EXTERN FUNC advance($n:INT):INT FROM 'registered'\n$n = 0\nWHILE $n < 3\n$n = advance($n)\nENDWHILE";
+    let program = compile_text("extern.ecs", code).unwrap();
+    {
+        let mut runtime = ScriptRuntime::new("test", program, clock.clone(), &mut pad, &mut labels)
+            .with_external(&mut bindings);
+        drain(&mut runtime, &clock).unwrap();
+    }
+    assert_eq!(bindings.0, [0, 1, 2]);
+}

@@ -12,5 +12,8 @@ specta = [
 ]
 
 [dependencies]
+encoding_rs = "0.8.35"
 serde.workspace = true
+serde_json.workspace = true
+tempfile = "3.27.0"
 specta = { workspace = true, optional = true }
