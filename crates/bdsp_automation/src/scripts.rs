@@ -75,11 +75,14 @@ impl FrozenScript {
         if let Some(check) = before_lease {
             check()?;
         }
-        let lease = ctx.lease()?;
-        let mut gamepad = GuardedGamepad {
-            ctx,
-            inner: LeaseGamepadSink::new(lease),
+        // 当存在首键门禁（例如 TID 取名触发帧复核）时，延迟到门禁通过后的首次物理输入
+        // 再申请控制器租约；否则在首键前先归中会写出 8 字节串口报文，违背“首次发键迟到零报文”。
+        let inner = if before_first_input.is_some() {
+            None
+        } else {
+            Some(LeaseGamepadSink::new(ctx.lease()?))
         };
+        let mut gamepad = GuardedGamepad { ctx, inner };
         let mut runtime = ScriptRuntime::new(
             ctx.permit.run_id(),
             program,
@@ -154,7 +157,7 @@ impl RuntimeClock for ScriptClock<'_, '_> {
 
 struct GuardedGamepad<'a, 'ctx> {
     ctx: &'a AutomationContext<'ctx>,
-    inner: LeaseGamepadSink,
+    inner: Option<LeaseGamepadSink>,
 }
 
 fn adapter_failure(error: WorkflowFailure) -> AdapterError {
@@ -173,11 +176,21 @@ impl GamepadSink for GuardedGamepad<'_, '_> {
     fn apply(&mut self, input: &ScriptInput) -> Result<(), AdapterError> {
         // OCR 或单个脚本轮询可能阻塞，实际输入还需复查设备代数。
         self.ctx.check().map_err(adapter_failure)?;
-        self.inner.apply(input)
+        let inner = match self.inner.as_mut() {
+            Some(inner) => inner,
+            None => {
+                let lease = self.ctx.lease().map_err(adapter_failure)?;
+                self.inner.insert(LeaseGamepadSink::new(lease))
+            }
+        };
+        inner.apply(input)
     }
 
     fn neutral_for_pause(&mut self) -> Result<(), AdapterError> {
-        self.inner.neutral_for_pause()
+        match self.inner.as_mut() {
+            Some(inner) => inner.neutral_for_pause(),
+            None => Ok(()),
+        }
     }
 
     fn release_after_run(
@@ -185,7 +198,10 @@ impl GamepadSink for GuardedGamepad<'_, '_> {
         attempted_input: bool,
         neutral: bool,
     ) -> Result<(), AdapterError> {
-        // 即使已经取消，也让原租约完成清理。首次输入被拒绝会静默释放。
-        self.inner.release_after_run(attempted_input, neutral)
+        // 即使已经取消，也让原租约完成清理。首键门禁拒绝前未申请租约，保持严格零报文。
+        match self.inner.as_mut() {
+            Some(inner) => inner.release_after_run(attempted_input, neutral),
+            None => Ok(()),
+        }
     }
 }

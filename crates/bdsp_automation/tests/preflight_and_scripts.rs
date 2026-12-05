@@ -12,7 +12,7 @@ use arbiter::{
 };
 use bdsp_actions::{
     blink::{BlinkCaptureConfig, BlinkEntryMode, EyeTemplate},
-    controller_port::{ControllerPort, MockEasyConTransport, SwitchReport},
+    controller_port::{ControllerPort, MockEasyConTransport},
     video_hub::{
         CaptureSource, FrameHub, LatestFrameHub, RawFrame, VideoError,
         synthetic::{Fault, SyntheticSource},
@@ -289,7 +289,7 @@ fn first_input_guard_releases_without_extra_report_or_video_access() {
     assert_eq!(transport.reports().len(), last_reports);
     let mut fence = |_: &ecs_runtime::ScriptLocation| {
         assert_eq!(clock.now_ms(), 25);
-        assert_eq!(transport.reports().len(), last_reports + 1);
+        assert_eq!(transport.reports().len(), last_reports);
         Err(AdapterError {
             code: "MISSED_TRIGGER".into(),
             message: "首键迟到".into(),
@@ -299,13 +299,10 @@ fn first_input_guard_releases_without_extra_report_or_video_access() {
         naming.run(&ctx, Some(&mut fence)).unwrap_err().code,
         StopCode::MissedTrigger
     );
-    assert_eq!(
-        &transport.reports()[last_reports..],
-        &[SwitchReport::NEUTRAL]
-    );
+    assert!(transport.reports()[last_reports..].is_empty());
     assert!(!controller.output().lease_active);
     assert_eq!(hub.reads.load(Ordering::Relaxed), 0);
 
     ctx.abort_run(StopCode::MissedTrigger);
-    assert_eq!(transport.reports().len(), last_reports + 1);
+    assert_eq!(transport.reports().len(), last_reports);
 }
