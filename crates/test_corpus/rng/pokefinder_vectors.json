@@ -1,0 +1,3196 @@
+{
+  "schemaVersion": 1,
+  "source": [
+    "pyside6:src/auto_bdsp_rng/gen8_static/generator.py",
+    "pyside6:src/auto_bdsp_rng/gen8_id/generator.py",
+    "pyside6:src/auto_bdsp_rng/automation/auto_rng/delay_strategy.py",
+    "electron:desktop/iv-calculator.cjs",
+    "electron:desktop/src/hunt-search.cjs"
+  ],
+  "profile": {
+    "name": "-",
+    "version": "BDSP",
+    "tid": 12345,
+    "sid": 54321,
+    "national_dex": false,
+    "shiny_charm": false,
+    "oval_charm": false
+  },
+  "static": [
+    {
+      "name": "starter_turtwig",
+      "template": {
+        "species": 387,
+        "form": 0,
+        "shiny": 0,
+        "ability": 255,
+        "gender": 255,
+        "iv_count": 0,
+        "level": 5,
+        "fateful": false,
+        "roamer": false,
+        "info": {
+          "gender_ratio": 31,
+          "ability_count": 2
+        },
+        "version": "BDSP"
+      },
+      "seed": [
+        "1234567887654321",
+        "8765432112345678"
+      ],
+      "initialAdvances": 0,
+      "maxAdvances": 9,
+      "shinyFilter": null,
+      "take": null,
+      "rows": [
+        {
+          "advances": 0,
+          "ec": 570639824,
+          "sidtid": 2412930810,
+          "pid": 570642538,
+          "ivs": [
+            4,
+            23,
+            15,
+            30,
+            19,
+            26
+          ],
+          "ability": 0,
+          "gender": 0,
+          "level": 5,
+          "nature": 22,
+          "shiny": 0,
+          "height": 124,
+          "weight": 99
+        },
+        {
+          "advances": 1,
+          "ec": 2412930810,
+          "sidtid": 570642538,
+          "pid": 2452903364,
+          "ivs": [
+            23,
+            15,
+            30,
+            19,
+            26,
+            18
+          ],
+          "ability": 1,
+          "gender": 0,
+          "level": 5,
+          "nature": 2,
+          "shiny": 0,
+          "height": 96,
+          "weight": 69
+        },
+        {
+          "advances": 2,
+          "ec": 570642538,
+          "sidtid": 2452903364,
+          "pid": 715243415,
+          "ivs": [
+            15,
+            30,
+            19,
+            26,
+            18,
+            25
+          ],
+          "ability": 1,
+          "gender": 0,
+          "level": 5,
+          "nature": 5,
+          "shiny": 0,
+          "height": 99,
+          "weight": 96
+        },
+        {
+          "advances": 3,
+          "ec": 2452903364,
+          "sidtid": 715243415,
+          "pid": 3067672975,
+          "ivs": [
+            30,
+            19,
+            26,
+            18,
+            25,
+            27
+          ],
+          "ability": 0,
+          "gender": 0,
+          "level": 5,
+          "nature": 16,
+          "shiny": 0,
+          "height": 69,
+          "weight": 147
+        },
+        {
+          "advances": 4,
+          "ec": 715243415,
+          "sidtid": 3067672975,
+          "pid": 249593662,
+          "ivs": [
+            19,
+            26,
+            18,
+            25,
+            27,
+            16
+          ],
+          "ability": 0,
+          "gender": 0,
+          "level": 5,
+          "nature": 9,
+          "shiny": 0,
+          "height": 96,
+          "weight": 103
+        },
+        {
+          "advances": 5,
+          "ec": 3067672975,
+          "sidtid": 249593662,
+          "pid": 3200942419,
+          "ivs": [
+            26,
+            18,
+            25,
+            27,
+            16,
+            12
+          ],
+          "ability": 0,
+          "gender": 0,
+          "level": 5,
+          "nature": 3,
+          "shiny": 0,
+          "height": 147,
+          "weight": 67
+        },
+        {
+          "advances": 6,
+          "ec": 249593662,
+          "sidtid": 3200942419,
+          "pid": 422632474,
+          "ivs": [
+            18,
+            25,
+            27,
+            16,
+            12,
+            0
+          ],
+          "ability": 1,
+          "gender": 0,
+          "level": 5,
+          "nature": 3,
+          "shiny": 0,
+          "height": 103,
+          "weight": 115
+        },
+        {
+          "advances": 7,
+          "ec": 3200942419,
+          "sidtid": 422632474,
+          "pid": 3906296370,
+          "ivs": [
+            25,
+            27,
+            16,
+            12,
+            0,
+            15
+          ],
+          "ability": 1,
+          "gender": 1,
+          "level": 5,
+          "nature": 17,
+          "shiny": 0,
+          "height": 67,
+          "weight": 129
+        },
+        {
+          "advances": 8,
+          "ec": 422632474,
+          "sidtid": 3906296370,
+          "pid": 1698808217,
+          "ivs": [
+            27,
+            16,
+            12,
+            0,
+            15,
+            29
+          ],
+          "ability": 0,
+          "gender": 0,
+          "level": 5,
+          "nature": 1,
+          "shiny": 0,
+          "height": 115,
+          "weight": 245
+        },
+        {
+          "advances": 9,
+          "ec": 3906296370,
+          "sidtid": 1698808217,
+          "pid": 267060347,
+          "ivs": [
+            16,
+            12,
+            0,
+            15,
+            29,
+            20
+          ],
+          "ability": 0,
+          "gender": 0,
+          "level": 5,
+          "nature": 11,
+          "shiny": 0,
+          "height": 129,
+          "weight": 95
+        }
+      ]
+    },
+    {
+      "name": "starter_390",
+      "template": {
+        "species": 390,
+        "form": 0,
+        "shiny": 0,
+        "ability": 255,
+        "gender": 255,
+        "iv_count": 0,
+        "level": 5,
+        "fateful": false,
+        "roamer": false,
+        "info": {
+          "gender_ratio": 31,
+          "ability_count": 2
+        },
+        "version": "BDSP"
+      },
+      "seed": [
+        "1234567887654321",
+        "8765432112345678"
+      ],
+      "initialAdvances": 0,
+      "maxAdvances": 3,
+      "shinyFilter": null,
+      "take": null,
+      "rows": [
+        {
+          "advances": 0,
+          "ec": 570639824,
+          "sidtid": 2412930810,
+          "pid": 570642538,
+          "ivs": [
+            4,
+            23,
+            15,
+            30,
+            19,
+            26
+          ],
+          "ability": 0,
+          "gender": 0,
+          "level": 5,
+          "nature": 22,
+          "shiny": 0,
+          "height": 124,
+          "weight": 99
+        },
+        {
+          "advances": 1,
+          "ec": 2412930810,
+          "sidtid": 570642538,
+          "pid": 2452903364,
+          "ivs": [
+            23,
+            15,
+            30,
+            19,
+            26,
+            18
+          ],
+          "ability": 1,
+          "gender": 0,
+          "level": 5,
+          "nature": 2,
+          "shiny": 0,
+          "height": 96,
+          "weight": 69
+        },
+        {
+          "advances": 2,
+          "ec": 570642538,
+          "sidtid": 2452903364,
+          "pid": 715243415,
+          "ivs": [
+            15,
+            30,
+            19,
+            26,
+            18,
+            25
+          ],
+          "ability": 1,
+          "gender": 0,
+          "level": 5,
+          "nature": 5,
+          "shiny": 0,
+          "height": 99,
+          "weight": 96
+        },
+        {
+          "advances": 3,
+          "ec": 2452903364,
+          "sidtid": 715243415,
+          "pid": 3067672975,
+          "ivs": [
+            30,
+            19,
+            26,
+            18,
+            25,
+            27
+          ],
+          "ability": 0,
+          "gender": 0,
+          "level": 5,
+          "nature": 16,
+          "shiny": 0,
+          "height": 69,
+          "weight": 147
+        }
+      ]
+    },
+    {
+      "name": "starter_393",
+      "template": {
+        "species": 393,
+        "form": 0,
+        "shiny": 0,
+        "ability": 255,
+        "gender": 255,
+        "iv_count": 0,
+        "level": 5,
+        "fateful": false,
+        "roamer": false,
+        "info": {
+          "gender_ratio": 31,
+          "ability_count": 2
+        },
+        "version": "BDSP"
+      },
+      "seed": [
+        "1234567887654321",
+        "8765432112345678"
+      ],
+      "initialAdvances": 0,
+      "maxAdvances": 3,
+      "shinyFilter": null,
+      "take": null,
+      "rows": [
+        {
+          "advances": 0,
+          "ec": 570639824,
+          "sidtid": 2412930810,
+          "pid": 570642538,
+          "ivs": [
+            4,
+            23,
+            15,
+            30,
+            19,
+            26
+          ],
+          "ability": 0,
+          "gender": 0,
+          "level": 5,
+          "nature": 22,
+          "shiny": 0,
+          "height": 124,
+          "weight": 99
+        },
+        {
+          "advances": 1,
+          "ec": 2412930810,
+          "sidtid": 570642538,
+          "pid": 2452903364,
+          "ivs": [
+            23,
+            15,
+            30,
+            19,
+            26,
+            18
+          ],
+          "ability": 1,
+          "gender": 0,
+          "level": 5,
+          "nature": 2,
+          "shiny": 0,
+          "height": 96,
+          "weight": 69
+        },
+        {
+          "advances": 2,
+          "ec": 570642538,
+          "sidtid": 2452903364,
+          "pid": 715243415,
+          "ivs": [
+            15,
+            30,
+            19,
+            26,
+            18,
+            25
+          ],
+          "ability": 1,
+          "gender": 0,
+          "level": 5,
+          "nature": 5,
+          "shiny": 0,
+          "height": 99,
+          "weight": 96
+        },
+        {
+          "advances": 3,
+          "ec": 2452903364,
+          "sidtid": 715243415,
+          "pid": 3067672975,
+          "ivs": [
+            30,
+            19,
+            26,
+            18,
+            25,
+            27
+          ],
+          "ability": 0,
+          "gender": 0,
+          "level": 5,
+          "nature": 16,
+          "shiny": 0,
+          "height": 69,
+          "weight": 147
+        }
+      ]
+    },
+    {
+      "name": "normal_roamer",
+      "template": {
+        "species": 481,
+        "form": 0,
+        "shiny": 0,
+        "ability": 255,
+        "gender": 255,
+        "iv_count": 3,
+        "level": 50,
+        "fateful": false,
+        "roamer": true,
+        "info": {
+          "gender_ratio": 255,
+          "ability_count": 1
+        },
+        "version": "BDSP"
+      },
+      "seed": [
+        "1234567887654321",
+        "8765432112345678"
+      ],
+      "initialAdvances": 0,
+      "maxAdvances": 2,
+      "shinyFilter": null,
+      "take": null,
+      "rows": [
+        {
+          "advances": 0,
+          "ec": 570639824,
+          "sidtid": 1305360193,
+          "pid": 408037119,
+          "ivs": [
+            13,
+            31,
+            7,
+            3,
+            31,
+            31
+          ],
+          "ability": 1,
+          "gender": 2,
+          "level": 50,
+          "nature": 10,
+          "shiny": 0,
+          "height": 194,
+          "weight": 73
+        },
+        {
+          "advances": 1,
+          "ec": 2412930810,
+          "sidtid": 1903011167,
+          "pid": 2142114103,
+          "ivs": [
+            31,
+            16,
+            23,
+            31,
+            12,
+            31
+          ],
+          "ability": 1,
+          "gender": 2,
+          "level": 50,
+          "nature": 14,
+          "shiny": 0,
+          "height": 116,
+          "weight": 91
+        },
+        {
+          "advances": 2,
+          "ec": 570642538,
+          "sidtid": 501572081,
+          "pid": 2187529905,
+          "ivs": [
+            19,
+            31,
+            31,
+            31,
+            29,
+            1
+          ],
+          "ability": 0,
+          "gender": 2,
+          "level": 50,
+          "nature": 11,
+          "shiny": 0,
+          "height": 185,
+          "weight": 166
+        }
+      ]
+    },
+    {
+      "name": "stationary_square",
+      "template": {
+        "species": 492,
+        "form": 0,
+        "shiny": 0,
+        "ability": 255,
+        "gender": 255,
+        "iv_count": 3,
+        "level": 30,
+        "fateful": true,
+        "roamer": false,
+        "info": {
+          "gender_ratio": 255,
+          "ability_count": 2
+        },
+        "version": "BDSP"
+      },
+      "seed": [
+        "F60D851240A516EB",
+        "0F478CC49CA821A1"
+      ],
+      "initialAdvances": 14113,
+      "maxAdvances": 0,
+      "shinyFilter": 2,
+      "take": null,
+      "rows": [
+        {
+          "advances": 14113,
+          "ec": 944082652,
+          "sidtid": 302964095,
+          "pid": 3836805305,
+          "ivs": [
+            31,
+            31,
+            31,
+            9,
+            23,
+            31
+          ],
+          "ability": 1,
+          "gender": 2,
+          "level": 30,
+          "nature": 16,
+          "shiny": 2,
+          "height": 165,
+          "weight": 135
+        }
+      ]
+    },
+    {
+      "name": "stationary_star",
+      "template": {
+        "species": 483,
+        "form": 0,
+        "shiny": 0,
+        "ability": 255,
+        "gender": 255,
+        "iv_count": 3,
+        "level": 47,
+        "fateful": false,
+        "roamer": false,
+        "info": {
+          "gender_ratio": 255,
+          "ability_count": 2
+        },
+        "version": "BDSP"
+      },
+      "seed": [
+        "F60D851240A516EB",
+        "0F478CC49CA821A1"
+      ],
+      "initialAdvances": 0,
+      "maxAdvances": 100000,
+      "shinyFilter": 1,
+      "take": 2,
+      "rows": [
+        {
+          "advances": 12836,
+          "ec": 3405028427,
+          "sidtid": 60155402,
+          "pid": 304739872,
+          "ivs": [
+            31,
+            31,
+            31,
+            26,
+            6,
+            0
+          ],
+          "ability": 1,
+          "gender": 2,
+          "level": 47,
+          "nature": 16,
+          "shiny": 1,
+          "height": 81,
+          "weight": 226
+        },
+        {
+          "advances": 14113,
+          "ec": 944082652,
+          "sidtid": 302964095,
+          "pid": 3836739769,
+          "ivs": [
+            31,
+            31,
+            31,
+            9,
+            23,
+            31
+          ],
+          "ability": 1,
+          "gender": 2,
+          "level": 47,
+          "nature": 16,
+          "shiny": 1,
+          "height": 165,
+          "weight": 135
+        }
+      ]
+    },
+    {
+      "name": "stationary_normal",
+      "template": {
+        "species": 487,
+        "form": 0,
+        "shiny": 0,
+        "ability": 255,
+        "gender": 255,
+        "iv_count": 3,
+        "level": 70,
+        "fateful": false,
+        "roamer": false,
+        "info": {
+          "gender_ratio": 255,
+          "ability_count": 2
+        },
+        "version": "BDSP"
+      },
+      "seed": [
+        "1234567887654321",
+        "8765432112345678"
+      ],
+      "initialAdvances": 0,
+      "maxAdvances": 3,
+      "shinyFilter": 0,
+      "take": null,
+      "rows": [
+        {
+          "advances": 0,
+          "ec": 570639824,
+          "sidtid": 2412930810,
+          "pid": 570642538,
+          "ivs": [
+            30,
+            31,
+            31,
+            19,
+            26,
+            31
+          ],
+          "ability": 0,
+          "gender": 2,
+          "level": 70,
+          "nature": 17,
+          "shiny": 0,
+          "height": 48,
+          "weight": 96
+        },
+        {
+          "advances": 1,
+          "ec": 2412930810,
+          "sidtid": 570642538,
+          "pid": 2452903364,
+          "ivs": [
+            19,
+            31,
+            26,
+            18,
+            31,
+            31
+          ],
+          "ability": 1,
+          "gender": 2,
+          "level": 70,
+          "nature": 22,
+          "shiny": 0,
+          "height": 124,
+          "weight": 99
+        },
+        {
+          "advances": 2,
+          "ec": 570642538,
+          "sidtid": 2452903364,
+          "pid": 715243415,
+          "ivs": [
+            31,
+            31,
+            25,
+            27,
+            31,
+            16
+          ],
+          "ability": 0,
+          "gender": 2,
+          "level": 70,
+          "nature": 16,
+          "shiny": 0,
+          "height": 69,
+          "weight": 147
+        },
+        {
+          "advances": 3,
+          "ec": 2452903364,
+          "sidtid": 715243415,
+          "pid": 3067672975,
+          "ivs": [
+            31,
+            31,
+            25,
+            27,
+            31,
+            16
+          ],
+          "ability": 0,
+          "gender": 2,
+          "level": 70,
+          "nature": 16,
+          "shiny": 0,
+          "height": 69,
+          "weight": 147
+        }
+      ]
+    },
+    {
+      "name": "ramanas_144",
+      "template": {
+        "species": 144,
+        "form": 0,
+        "shiny": 0,
+        "ability": 2,
+        "gender": 255,
+        "iv_count": 3,
+        "level": 70,
+        "fateful": false,
+        "roamer": false,
+        "info": {
+          "gender_ratio": 255,
+          "ability_count": 2
+        },
+        "version": "SP"
+      },
+      "seed": [
+        "1234567887654321",
+        "8765432112345678"
+      ],
+      "initialAdvances": 100,
+      "maxAdvances": 1,
+      "shinyFilter": null,
+      "take": null,
+      "rows": [
+        {
+          "advances": 100,
+          "ec": 1613386295,
+          "sidtid": 2804475517,
+          "pid": 3550346189,
+          "ivs": [
+            4,
+            17,
+            31,
+            21,
+            31,
+            31
+          ],
+          "ability": 2,
+          "gender": 2,
+          "level": 70,
+          "nature": 18,
+          "shiny": 0,
+          "height": 236,
+          "weight": 106
+        },
+        {
+          "advances": 101,
+          "ec": 2804475517,
+          "sidtid": 3550346189,
+          "pid": 2805126941,
+          "ivs": [
+            31,
+            17,
+            31,
+            21,
+            31,
+            14
+          ],
+          "ability": 2,
+          "gender": 2,
+          "level": 70,
+          "nature": 12,
+          "shiny": 0,
+          "height": 128,
+          "weight": 244
+        }
+      ]
+    },
+    {
+      "name": "ramanas_145",
+      "template": {
+        "species": 145,
+        "form": 0,
+        "shiny": 0,
+        "ability": 2,
+        "gender": 255,
+        "iv_count": 3,
+        "level": 70,
+        "fateful": false,
+        "roamer": false,
+        "info": {
+          "gender_ratio": 255,
+          "ability_count": 2
+        },
+        "version": "SP"
+      },
+      "seed": [
+        "1234567887654321",
+        "8765432112345678"
+      ],
+      "initialAdvances": 100,
+      "maxAdvances": 1,
+      "shinyFilter": null,
+      "take": null,
+      "rows": [
+        {
+          "advances": 100,
+          "ec": 1613386295,
+          "sidtid": 2804475517,
+          "pid": 3550346189,
+          "ivs": [
+            4,
+            17,
+            31,
+            21,
+            31,
+            31
+          ],
+          "ability": 2,
+          "gender": 2,
+          "level": 70,
+          "nature": 18,
+          "shiny": 0,
+          "height": 236,
+          "weight": 106
+        },
+        {
+          "advances": 101,
+          "ec": 2804475517,
+          "sidtid": 3550346189,
+          "pid": 2805126941,
+          "ivs": [
+            31,
+            17,
+            31,
+            21,
+            31,
+            14
+          ],
+          "ability": 2,
+          "gender": 2,
+          "level": 70,
+          "nature": 12,
+          "shiny": 0,
+          "height": 128,
+          "weight": 244
+        }
+      ]
+    },
+    {
+      "name": "ramanas_146",
+      "template": {
+        "species": 146,
+        "form": 0,
+        "shiny": 0,
+        "ability": 2,
+        "gender": 255,
+        "iv_count": 3,
+        "level": 70,
+        "fateful": false,
+        "roamer": false,
+        "info": {
+          "gender_ratio": 255,
+          "ability_count": 2
+        },
+        "version": "SP"
+      },
+      "seed": [
+        "1234567887654321",
+        "8765432112345678"
+      ],
+      "initialAdvances": 100,
+      "maxAdvances": 1,
+      "shinyFilter": null,
+      "take": null,
+      "rows": [
+        {
+          "advances": 100,
+          "ec": 1613386295,
+          "sidtid": 2804475517,
+          "pid": 3550346189,
+          "ivs": [
+            4,
+            17,
+            31,
+            21,
+            31,
+            31
+          ],
+          "ability": 2,
+          "gender": 2,
+          "level": 70,
+          "nature": 18,
+          "shiny": 0,
+          "height": 236,
+          "weight": 106
+        },
+        {
+          "advances": 101,
+          "ec": 2804475517,
+          "sidtid": 3550346189,
+          "pid": 2805126941,
+          "ivs": [
+            31,
+            17,
+            31,
+            21,
+            31,
+            14
+          ],
+          "ability": 2,
+          "gender": 2,
+          "level": 70,
+          "nature": 12,
+          "shiny": 0,
+          "height": 128,
+          "weight": 244
+        }
+      ]
+    },
+    {
+      "name": "ramanas_243",
+      "template": {
+        "species": 243,
+        "form": 0,
+        "shiny": 0,
+        "ability": 2,
+        "gender": 255,
+        "iv_count": 3,
+        "level": 70,
+        "fateful": false,
+        "roamer": false,
+        "info": {
+          "gender_ratio": 255,
+          "ability_count": 2
+        },
+        "version": "BD"
+      },
+      "seed": [
+        "1234567887654321",
+        "8765432112345678"
+      ],
+      "initialAdvances": 100,
+      "maxAdvances": 1,
+      "shinyFilter": null,
+      "take": null,
+      "rows": [
+        {
+          "advances": 100,
+          "ec": 1613386295,
+          "sidtid": 2804475517,
+          "pid": 3550346189,
+          "ivs": [
+            4,
+            17,
+            31,
+            21,
+            31,
+            31
+          ],
+          "ability": 2,
+          "gender": 2,
+          "level": 70,
+          "nature": 18,
+          "shiny": 0,
+          "height": 236,
+          "weight": 106
+        },
+        {
+          "advances": 101,
+          "ec": 2804475517,
+          "sidtid": 3550346189,
+          "pid": 2805126941,
+          "ivs": [
+            31,
+            17,
+            31,
+            21,
+            31,
+            14
+          ],
+          "ability": 2,
+          "gender": 2,
+          "level": 70,
+          "nature": 12,
+          "shiny": 0,
+          "height": 128,
+          "weight": 244
+        }
+      ]
+    },
+    {
+      "name": "ramanas_244",
+      "template": {
+        "species": 244,
+        "form": 0,
+        "shiny": 0,
+        "ability": 2,
+        "gender": 255,
+        "iv_count": 3,
+        "level": 70,
+        "fateful": false,
+        "roamer": false,
+        "info": {
+          "gender_ratio": 255,
+          "ability_count": 2
+        },
+        "version": "BD"
+      },
+      "seed": [
+        "1234567887654321",
+        "8765432112345678"
+      ],
+      "initialAdvances": 100,
+      "maxAdvances": 1,
+      "shinyFilter": null,
+      "take": null,
+      "rows": [
+        {
+          "advances": 100,
+          "ec": 1613386295,
+          "sidtid": 2804475517,
+          "pid": 3550346189,
+          "ivs": [
+            4,
+            17,
+            31,
+            21,
+            31,
+            31
+          ],
+          "ability": 2,
+          "gender": 2,
+          "level": 70,
+          "nature": 18,
+          "shiny": 0,
+          "height": 236,
+          "weight": 106
+        },
+        {
+          "advances": 101,
+          "ec": 2804475517,
+          "sidtid": 3550346189,
+          "pid": 2805126941,
+          "ivs": [
+            31,
+            17,
+            31,
+            21,
+            31,
+            14
+          ],
+          "ability": 2,
+          "gender": 2,
+          "level": 70,
+          "nature": 12,
+          "shiny": 0,
+          "height": 128,
+          "weight": 244
+        }
+      ]
+    },
+    {
+      "name": "ramanas_245",
+      "template": {
+        "species": 245,
+        "form": 0,
+        "shiny": 0,
+        "ability": 2,
+        "gender": 255,
+        "iv_count": 3,
+        "level": 70,
+        "fateful": false,
+        "roamer": false,
+        "info": {
+          "gender_ratio": 255,
+          "ability_count": 2
+        },
+        "version": "BD"
+      },
+      "seed": [
+        "1234567887654321",
+        "8765432112345678"
+      ],
+      "initialAdvances": 100,
+      "maxAdvances": 1,
+      "shinyFilter": null,
+      "take": null,
+      "rows": [
+        {
+          "advances": 100,
+          "ec": 1613386295,
+          "sidtid": 2804475517,
+          "pid": 3550346189,
+          "ivs": [
+            4,
+            17,
+            31,
+            21,
+            31,
+            31
+          ],
+          "ability": 2,
+          "gender": 2,
+          "level": 70,
+          "nature": 18,
+          "shiny": 0,
+          "height": 236,
+          "weight": 106
+        },
+        {
+          "advances": 101,
+          "ec": 2804475517,
+          "sidtid": 3550346189,
+          "pid": 2805126941,
+          "ivs": [
+            31,
+            17,
+            31,
+            21,
+            31,
+            14
+          ],
+          "ability": 2,
+          "gender": 2,
+          "level": 70,
+          "nature": 12,
+          "shiny": 0,
+          "height": 128,
+          "weight": 244
+        }
+      ]
+    },
+    {
+      "name": "ramanas_377",
+      "template": {
+        "species": 377,
+        "form": 0,
+        "shiny": 0,
+        "ability": 2,
+        "gender": 255,
+        "iv_count": 3,
+        "level": 70,
+        "fateful": false,
+        "roamer": false,
+        "info": {
+          "gender_ratio": 255,
+          "ability_count": 2
+        },
+        "version": "BDSP"
+      },
+      "seed": [
+        "1234567887654321",
+        "8765432112345678"
+      ],
+      "initialAdvances": 100,
+      "maxAdvances": 1,
+      "shinyFilter": null,
+      "take": null,
+      "rows": [
+        {
+          "advances": 100,
+          "ec": 1613386295,
+          "sidtid": 2804475517,
+          "pid": 3550346189,
+          "ivs": [
+            4,
+            17,
+            31,
+            21,
+            31,
+            31
+          ],
+          "ability": 2,
+          "gender": 2,
+          "level": 70,
+          "nature": 18,
+          "shiny": 0,
+          "height": 236,
+          "weight": 106
+        },
+        {
+          "advances": 101,
+          "ec": 2804475517,
+          "sidtid": 3550346189,
+          "pid": 2805126941,
+          "ivs": [
+            31,
+            17,
+            31,
+            21,
+            31,
+            14
+          ],
+          "ability": 2,
+          "gender": 2,
+          "level": 70,
+          "nature": 12,
+          "shiny": 0,
+          "height": 128,
+          "weight": 244
+        }
+      ]
+    },
+    {
+      "name": "ramanas_378",
+      "template": {
+        "species": 378,
+        "form": 0,
+        "shiny": 0,
+        "ability": 2,
+        "gender": 255,
+        "iv_count": 3,
+        "level": 70,
+        "fateful": false,
+        "roamer": false,
+        "info": {
+          "gender_ratio": 255,
+          "ability_count": 2
+        },
+        "version": "BDSP"
+      },
+      "seed": [
+        "1234567887654321",
+        "8765432112345678"
+      ],
+      "initialAdvances": 100,
+      "maxAdvances": 1,
+      "shinyFilter": null,
+      "take": null,
+      "rows": [
+        {
+          "advances": 100,
+          "ec": 1613386295,
+          "sidtid": 2804475517,
+          "pid": 3550346189,
+          "ivs": [
+            4,
+            17,
+            31,
+            21,
+            31,
+            31
+          ],
+          "ability": 2,
+          "gender": 2,
+          "level": 70,
+          "nature": 18,
+          "shiny": 0,
+          "height": 236,
+          "weight": 106
+        },
+        {
+          "advances": 101,
+          "ec": 2804475517,
+          "sidtid": 3550346189,
+          "pid": 2805126941,
+          "ivs": [
+            31,
+            17,
+            31,
+            21,
+            31,
+            14
+          ],
+          "ability": 2,
+          "gender": 2,
+          "level": 70,
+          "nature": 12,
+          "shiny": 0,
+          "height": 128,
+          "weight": 244
+        }
+      ]
+    },
+    {
+      "name": "ramanas_379",
+      "template": {
+        "species": 379,
+        "form": 0,
+        "shiny": 0,
+        "ability": 2,
+        "gender": 255,
+        "iv_count": 3,
+        "level": 70,
+        "fateful": false,
+        "roamer": false,
+        "info": {
+          "gender_ratio": 255,
+          "ability_count": 2
+        },
+        "version": "BDSP"
+      },
+      "seed": [
+        "1234567887654321",
+        "8765432112345678"
+      ],
+      "initialAdvances": 100,
+      "maxAdvances": 1,
+      "shinyFilter": null,
+      "take": null,
+      "rows": [
+        {
+          "advances": 100,
+          "ec": 1613386295,
+          "sidtid": 2804475517,
+          "pid": 3550346189,
+          "ivs": [
+            4,
+            17,
+            31,
+            21,
+            31,
+            31
+          ],
+          "ability": 2,
+          "gender": 2,
+          "level": 70,
+          "nature": 18,
+          "shiny": 0,
+          "height": 236,
+          "weight": 106
+        },
+        {
+          "advances": 101,
+          "ec": 2804475517,
+          "sidtid": 3550346189,
+          "pid": 2805126941,
+          "ivs": [
+            31,
+            17,
+            31,
+            21,
+            31,
+            14
+          ],
+          "ability": 2,
+          "gender": 2,
+          "level": 70,
+          "nature": 12,
+          "shiny": 0,
+          "height": 128,
+          "weight": 244
+        }
+      ]
+    },
+    {
+      "name": "ramanas_380",
+      "template": {
+        "species": 380,
+        "form": 0,
+        "shiny": 0,
+        "ability": 255,
+        "gender": 255,
+        "iv_count": 3,
+        "level": 70,
+        "fateful": false,
+        "roamer": false,
+        "info": {
+          "gender_ratio": 254,
+          "ability_count": 2
+        },
+        "version": "BDSP"
+      },
+      "seed": [
+        "1234567887654321",
+        "8765432112345678"
+      ],
+      "initialAdvances": 100,
+      "maxAdvances": 1,
+      "shinyFilter": null,
+      "take": null,
+      "rows": [
+        {
+          "advances": 100,
+          "ec": 1613386295,
+          "sidtid": 2804475517,
+          "pid": 3550346189,
+          "ivs": [
+            4,
+            17,
+            31,
+            21,
+            31,
+            31
+          ],
+          "ability": 0,
+          "gender": 1,
+          "level": 70,
+          "nature": 18,
+          "shiny": 0,
+          "height": 236,
+          "weight": 106
+        },
+        {
+          "advances": 101,
+          "ec": 2804475517,
+          "sidtid": 3550346189,
+          "pid": 2805126941,
+          "ivs": [
+            31,
+            17,
+            31,
+            21,
+            31,
+            14
+          ],
+          "ability": 0,
+          "gender": 1,
+          "level": 70,
+          "nature": 12,
+          "shiny": 0,
+          "height": 128,
+          "weight": 244
+        }
+      ]
+    },
+    {
+      "name": "ramanas_381",
+      "template": {
+        "species": 381,
+        "form": 0,
+        "shiny": 0,
+        "ability": 255,
+        "gender": 255,
+        "iv_count": 3,
+        "level": 70,
+        "fateful": false,
+        "roamer": false,
+        "info": {
+          "gender_ratio": 0,
+          "ability_count": 2
+        },
+        "version": "BDSP"
+      },
+      "seed": [
+        "1234567887654321",
+        "8765432112345678"
+      ],
+      "initialAdvances": 100,
+      "maxAdvances": 1,
+      "shinyFilter": null,
+      "take": null,
+      "rows": [
+        {
+          "advances": 100,
+          "ec": 1613386295,
+          "sidtid": 2804475517,
+          "pid": 3550346189,
+          "ivs": [
+            4,
+            17,
+            31,
+            21,
+            31,
+            31
+          ],
+          "ability": 0,
+          "gender": 0,
+          "level": 70,
+          "nature": 18,
+          "shiny": 0,
+          "height": 236,
+          "weight": 106
+        },
+        {
+          "advances": 101,
+          "ec": 2804475517,
+          "sidtid": 3550346189,
+          "pid": 2805126941,
+          "ivs": [
+            31,
+            17,
+            31,
+            21,
+            31,
+            14
+          ],
+          "ability": 0,
+          "gender": 0,
+          "level": 70,
+          "nature": 12,
+          "shiny": 0,
+          "height": 128,
+          "weight": 244
+        }
+      ]
+    }
+  ],
+  "id": {
+    "seed": [
+      "1111111122222222",
+      "3333333344444444"
+    ],
+    "initialAdvances": 0,
+    "maxAdvances": 14,
+    "rows": [
+      {
+        "advances": 0,
+        "tid": 19524,
+        "sid": 23876,
+        "tsv": 272,
+        "display_tid": 757060,
+        "displayTidText": "757060"
+      },
+      {
+        "advances": 1,
+        "tid": 22268,
+        "sid": 28228,
+        "tsv": 907,
+        "display_tid": 972476,
+        "displayTidText": "972476"
+      },
+      {
+        "advances": 2,
+        "tid": 19116,
+        "sid": 50244,
+        "tsv": 2286,
+        "display_tid": 809900,
+        "displayTidText": "809900"
+      },
+      {
+        "advances": 3,
+        "tid": 16388,
+        "sid": 41540,
+        "tsv": 3620,
+        "display_tid": 381828,
+        "displayTidText": "381828"
+      },
+      {
+        "advances": 4,
+        "tid": 3684,
+        "sid": 23965,
+        "tsv": 1343,
+        "display_tid": 573924,
+        "displayTidText": "573924"
+      },
+      {
+        "advances": 5,
+        "tid": 20637,
+        "sid": 37282,
+        "tsv": 3091,
+        "display_tid": 333789,
+        "displayTidText": "333789"
+      },
+      {
+        "advances": 6,
+        "tid": 26927,
+        "sid": 63445,
+        "tsv": 2543,
+        "display_tid": 958447,
+        "displayTidText": "958447"
+      },
+      {
+        "advances": 7,
+        "tid": 17329,
+        "sid": 63377,
+        "tsv": 2882,
+        "display_tid": 492401,
+        "displayTidText": "492401"
+      },
+      {
+        "advances": 8,
+        "tid": 36105,
+        "sid": 49738,
+        "tsv": 1268,
+        "display_tid": 665673,
+        "displayTidText": "665673"
+      },
+      {
+        "advances": 9,
+        "tid": 7013,
+        "sid": 49519,
+        "tsv": 3488,
+        "display_tid": 284197,
+        "displayTidText": "284197"
+      },
+      {
+        "advances": 10,
+        "tid": 40566,
+        "sid": 7471,
+        "tsv": 2101,
+        "display_tid": 660022,
+        "displayTidText": "660022"
+      },
+      {
+        "advances": 11,
+        "tid": 51881,
+        "sid": 57438,
+        "tsv": 687,
+        "display_tid": 308649,
+        "displayTidText": "308649"
+      },
+      {
+        "advances": 12,
+        "tid": 8558,
+        "sid": 63082,
+        "tsv": 3440,
+        "display_tid": 150510,
+        "displayTidText": "150510"
+      },
+      {
+        "advances": 13,
+        "tid": 43253,
+        "sid": 53223,
+        "tsv": 1649,
+        "display_tid": 65781,
+        "displayTidText": "065781"
+      }
+    ]
+  },
+  "ramanasReverseRequests": [
+    {
+      "seed0": "1234567887654321",
+      "seed1": "8765432112345678",
+      "target": "Articuno",
+      "profile": {
+        "version": "SP"
+      },
+      "lead": 255,
+      "filter": {},
+      "offset": 0,
+      "initialAdvances": 99,
+      "maxAdvances": 2
+    },
+    {
+      "seed0": "1234567887654321",
+      "seed1": "8765432112345678",
+      "target": "Zapdos",
+      "profile": {
+        "version": "SP"
+      },
+      "lead": 255,
+      "filter": {},
+      "offset": 0,
+      "initialAdvances": 99,
+      "maxAdvances": 2
+    },
+    {
+      "seed0": "1234567887654321",
+      "seed1": "8765432112345678",
+      "target": "Moltres",
+      "profile": {
+        "version": "SP"
+      },
+      "lead": 255,
+      "filter": {},
+      "offset": 0,
+      "initialAdvances": 99,
+      "maxAdvances": 2
+    }
+  ],
+  "multiFilter": {
+    "groups": [
+      {
+        "ivMin": [
+          0,
+          15,
+          0,
+          0,
+          0,
+          0
+        ],
+        "statMin": [
+          22,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "statMax": [
+          26,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      },
+      {
+        "statMin": [
+          23,
+          15,
+          null,
+          null,
+          null,
+          null
+        ],
+        "statMax": [
+          27,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      },
+      {
+        "statMin": [
+          99,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      }
+    ],
+    "rows": [
+      {
+        "advances": 0,
+        "ec": 570639824,
+        "sidtid": 2412930810,
+        "pid": 570642538,
+        "ivs": [
+          4,
+          23,
+          15,
+          30,
+          19,
+          26
+        ],
+        "ability": 0,
+        "gender": 0,
+        "level": 5,
+        "nature": 22,
+        "shiny": 0,
+        "height": 124,
+        "weight": 99,
+        "stats": [
+          20,
+          11,
+          10,
+          10,
+          10,
+          10
+        ]
+      },
+      {
+        "advances": 1,
+        "ec": 2412930810,
+        "sidtid": 570642538,
+        "pid": 2452903364,
+        "ivs": [
+          23,
+          15,
+          30,
+          19,
+          26,
+          18
+        ],
+        "ability": 1,
+        "gender": 0,
+        "level": 5,
+        "nature": 2,
+        "shiny": 0,
+        "height": 96,
+        "weight": 69,
+        "stats": [
+          21,
+          12,
+          10,
+          10,
+          10,
+          10
+        ]
+      },
+      {
+        "advances": 2,
+        "ec": 570642538,
+        "sidtid": 2452903364,
+        "pid": 715243415,
+        "ivs": [
+          15,
+          30,
+          19,
+          26,
+          18,
+          25
+        ],
+        "ability": 1,
+        "gender": 0,
+        "level": 5,
+        "nature": 5,
+        "shiny": 0,
+        "height": 99,
+        "weight": 96,
+        "stats": [
+          22,
+          13,
+          10,
+          10,
+          10,
+          10
+        ]
+      },
+      {
+        "advances": 3,
+        "ec": 2452903364,
+        "sidtid": 715243415,
+        "pid": 3067672975,
+        "ivs": [
+          30,
+          19,
+          26,
+          18,
+          25,
+          27
+        ],
+        "ability": 0,
+        "gender": 0,
+        "level": 5,
+        "nature": 16,
+        "shiny": 0,
+        "height": 69,
+        "weight": 147,
+        "stats": [
+          23,
+          14,
+          10,
+          10,
+          10,
+          10
+        ]
+      },
+      {
+        "advances": 4,
+        "ec": 715243415,
+        "sidtid": 3067672975,
+        "pid": 249593662,
+        "ivs": [
+          19,
+          26,
+          18,
+          25,
+          27,
+          16
+        ],
+        "ability": 0,
+        "gender": 0,
+        "level": 5,
+        "nature": 9,
+        "shiny": 0,
+        "height": 96,
+        "weight": 103,
+        "stats": [
+          24,
+          15,
+          10,
+          10,
+          10,
+          10
+        ]
+      },
+      {
+        "advances": 5,
+        "ec": 3067672975,
+        "sidtid": 249593662,
+        "pid": 3200942419,
+        "ivs": [
+          26,
+          18,
+          25,
+          27,
+          16,
+          12
+        ],
+        "ability": 0,
+        "gender": 0,
+        "level": 5,
+        "nature": 3,
+        "shiny": 0,
+        "height": 147,
+        "weight": 67,
+        "stats": [
+          25,
+          16,
+          10,
+          10,
+          10,
+          10
+        ]
+      },
+      {
+        "advances": 6,
+        "ec": 249593662,
+        "sidtid": 3200942419,
+        "pid": 422632474,
+        "ivs": [
+          18,
+          25,
+          27,
+          16,
+          12,
+          0
+        ],
+        "ability": 1,
+        "gender": 0,
+        "level": 5,
+        "nature": 3,
+        "shiny": 0,
+        "height": 103,
+        "weight": 115,
+        "stats": [
+          26,
+          17,
+          10,
+          10,
+          10,
+          10
+        ]
+      },
+      {
+        "advances": 7,
+        "ec": 3200942419,
+        "sidtid": 422632474,
+        "pid": 3906296370,
+        "ivs": [
+          25,
+          27,
+          16,
+          12,
+          0,
+          15
+        ],
+        "ability": 1,
+        "gender": 1,
+        "level": 5,
+        "nature": 17,
+        "shiny": 0,
+        "height": 67,
+        "weight": 129,
+        "stats": [
+          27,
+          18,
+          10,
+          10,
+          10,
+          10
+        ]
+      },
+      {
+        "advances": 8,
+        "ec": 422632474,
+        "sidtid": 3906296370,
+        "pid": 1698808217,
+        "ivs": [
+          27,
+          16,
+          12,
+          0,
+          15,
+          29
+        ],
+        "ability": 0,
+        "gender": 0,
+        "level": 5,
+        "nature": 1,
+        "shiny": 0,
+        "height": 115,
+        "weight": 245,
+        "stats": [
+          28,
+          19,
+          10,
+          10,
+          10,
+          10
+        ]
+      },
+      {
+        "advances": 9,
+        "ec": 3906296370,
+        "sidtid": 1698808217,
+        "pid": 267060347,
+        "ivs": [
+          16,
+          12,
+          0,
+          15,
+          29,
+          20
+        ],
+        "ability": 0,
+        "gender": 0,
+        "level": 5,
+        "nature": 11,
+        "shiny": 0,
+        "height": 129,
+        "weight": 95,
+        "stats": [
+          29,
+          20,
+          10,
+          10,
+          10,
+          10
+        ]
+      }
+    ],
+    "result": {
+      "requests": [
+        {
+          "seed0": "1234567887654321",
+          "seed1": "8765432112345678",
+          "target": "Turtwig",
+          "profile": {
+            "version": "BD"
+          },
+          "lead": 255,
+          "filter": {},
+          "offset": 0,
+          "initialAdvances": 0,
+          "maxAdvances": 9
+        }
+      ],
+      "filtered": {
+        "rows": [
+          {
+            "advances": 2,
+            "ec": 570642538,
+            "sidtid": 2452903364,
+            "pid": 715243415,
+            "ivs": [
+              15,
+              30,
+              19,
+              26,
+              18,
+              25
+            ],
+            "ability": 1,
+            "gender": 0,
+            "level": 5,
+            "nature": 5,
+            "shiny": 0,
+            "height": 99,
+            "weight": 96,
+            "stats": [
+              22,
+              13,
+              10,
+              10,
+              10,
+              10
+            ],
+            "matchedGroups": [
+              0
+            ]
+          },
+          {
+            "advances": 3,
+            "ec": 2452903364,
+            "sidtid": 715243415,
+            "pid": 3067672975,
+            "ivs": [
+              30,
+              19,
+              26,
+              18,
+              25,
+              27
+            ],
+            "ability": 0,
+            "gender": 0,
+            "level": 5,
+            "nature": 16,
+            "shiny": 0,
+            "height": 69,
+            "weight": 147,
+            "stats": [
+              23,
+              14,
+              10,
+              10,
+              10,
+              10
+            ],
+            "matchedGroups": [
+              0
+            ]
+          },
+          {
+            "advances": 4,
+            "ec": 715243415,
+            "sidtid": 3067672975,
+            "pid": 249593662,
+            "ivs": [
+              19,
+              26,
+              18,
+              25,
+              27,
+              16
+            ],
+            "ability": 0,
+            "gender": 0,
+            "level": 5,
+            "nature": 9,
+            "shiny": 0,
+            "height": 96,
+            "weight": 103,
+            "stats": [
+              24,
+              15,
+              10,
+              10,
+              10,
+              10
+            ],
+            "matchedGroups": [
+              0,
+              1
+            ]
+          },
+          {
+            "advances": 5,
+            "ec": 3067672975,
+            "sidtid": 249593662,
+            "pid": 3200942419,
+            "ivs": [
+              26,
+              18,
+              25,
+              27,
+              16,
+              12
+            ],
+            "ability": 0,
+            "gender": 0,
+            "level": 5,
+            "nature": 3,
+            "shiny": 0,
+            "height": 147,
+            "weight": 67,
+            "stats": [
+              25,
+              16,
+              10,
+              10,
+              10,
+              10
+            ],
+            "matchedGroups": [
+              0,
+              1
+            ]
+          },
+          {
+            "advances": 6,
+            "ec": 249593662,
+            "sidtid": 3200942419,
+            "pid": 422632474,
+            "ivs": [
+              18,
+              25,
+              27,
+              16,
+              12,
+              0
+            ],
+            "ability": 1,
+            "gender": 0,
+            "level": 5,
+            "nature": 3,
+            "shiny": 0,
+            "height": 103,
+            "weight": 115,
+            "stats": [
+              26,
+              17,
+              10,
+              10,
+              10,
+              10
+            ],
+            "matchedGroups": [
+              0,
+              1
+            ]
+          },
+          {
+            "advances": 7,
+            "ec": 3200942419,
+            "sidtid": 422632474,
+            "pid": 3906296370,
+            "ivs": [
+              25,
+              27,
+              16,
+              12,
+              0,
+              15
+            ],
+            "ability": 1,
+            "gender": 1,
+            "level": 5,
+            "nature": 17,
+            "shiny": 0,
+            "height": 67,
+            "weight": 129,
+            "stats": [
+              27,
+              18,
+              10,
+              10,
+              10,
+              10
+            ],
+            "matchedGroups": [
+              1
+            ]
+          }
+        ],
+        "next": null
+      }
+    }
+  },
+  "ivReverse": [
+    {
+      "input": {
+        "species": 25,
+        "level": 100,
+        "nature": null,
+        "stats": [
+          195,
+          147,
+          100,
+          110,
+          120,
+          200
+        ],
+        "evs": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "characteristic": null
+      },
+      "rows": [
+        {
+          "nature": "怕寂寞",
+          "ranges": [
+            [
+              15,
+              15
+            ],
+            [
+              19,
+              19
+            ],
+            [
+              27,
+              27
+            ],
+            [
+              5,
+              5
+            ],
+            [
+              15,
+              15
+            ],
+            [
+              15,
+              15
+            ]
+          ]
+        },
+        {
+          "nature": "固执",
+          "ranges": [
+            [
+              15,
+              15
+            ],
+            [
+              19,
+              19
+            ],
+            [
+              15,
+              15
+            ],
+            [
+              18,
+              18
+            ],
+            [
+              15,
+              15
+            ],
+            [
+              15,
+              15
+            ]
+          ]
+        },
+        {
+          "nature": "顽皮",
+          "ranges": [
+            [
+              15,
+              15
+            ],
+            [
+              19,
+              19
+            ],
+            [
+              15,
+              15
+            ],
+            [
+              5,
+              5
+            ],
+            [
+              29,
+              29
+            ],
+            [
+              15,
+              15
+            ]
+          ]
+        }
+      ],
+      "calls": [
+        [
+          "iv.calculate",
+          {
+            "species": 25,
+            "nature": 255,
+            "entries": [
+              {
+                "level": 100,
+                "stats": [
+                  195,
+                  147,
+                  100,
+                  110,
+                  120,
+                  200
+                ]
+              }
+            ]
+          }
+        ]
+      ]
+    },
+    {
+      "input": {
+        "species": 25,
+        "level": 50,
+        "nature": "爽朗",
+        "stats": [
+          110,
+          62,
+          48,
+          64,
+          63,
+          156
+        ],
+        "evs": [
+          3,
+          0,
+          0,
+          12,
+          1,
+          252
+        ]
+      },
+      "rows": [
+        {
+          "nature": "爽朗",
+          "ranges": [
+            [
+              30,
+              31
+            ],
+            [
+              4,
+              5
+            ],
+            [
+              6,
+              7
+            ],
+            [
+              31,
+              31
+            ],
+            [
+              16,
+              17
+            ],
+            [
+              31,
+              31
+            ]
+          ]
+        }
+      ],
+      "calls": [
+        [
+          "iv.calculate",
+          {
+            "species": 25,
+            "nature": 13,
+            "entries": [
+              {
+                "level": 50,
+                "stats": [
+                  110,
+                  62,
+                  48,
+                  64,
+                  63,
+                  156
+                ]
+              }
+            ]
+          }
+        ]
+      ]
+    },
+    {
+      "input": {
+        "species": 25,
+        "nature": "勤奋",
+        "observations": [
+          {
+            "level": 50,
+            "stats": [
+              95,
+              60,
+              45,
+              55,
+              55,
+              95
+            ]
+          }
+        ],
+        "characteristic": "经常睡午觉",
+        "hiddenPower": "格斗"
+      },
+      "rows": [
+        {
+          "nature": "勤奋",
+          "ranges": [
+            [
+              1,
+              1
+            ],
+            [
+              0,
+              1
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              0
+            ]
+          ],
+          "values": [
+            [
+              1
+            ],
+            [
+              0,
+              1
+            ],
+            [
+              0
+            ],
+            [
+              0
+            ],
+            [
+              0
+            ],
+            [
+              0
+            ]
+          ],
+          "nextLevels": [
+            null,
+            55,
+            null,
+            null,
+            null,
+            null
+          ]
+        }
+      ],
+      "calls": [
+        [
+          "iv.calculate",
+          {
+            "species": 25,
+            "nature": 0,
+            "entries": [
+              {
+                "level": 50,
+                "stats": [
+                  95,
+                  60,
+                  45,
+                  55,
+                  55,
+                  95
+                ]
+              }
+            ]
+          }
+        ]
+      ]
+    }
+  ],
+  "delay": {
+    "samples": [
+      {
+        "candidates": [
+          77
+        ],
+        "round_number": 1,
+        "observed_at": null,
+        "excluded": false
+      },
+      {
+        "candidates": [
+          99
+        ],
+        "round_number": 2,
+        "observed_at": null,
+        "excluded": false
+      },
+      {
+        "candidates": [
+          100
+        ],
+        "round_number": 3,
+        "observed_at": null,
+        "excluded": false
+      },
+      {
+        "candidates": [
+          104,
+          106
+        ],
+        "round_number": 4,
+        "observed_at": null,
+        "excluded": false
+      },
+      {
+        "candidates": [
+          102
+        ],
+        "round_number": 5,
+        "observed_at": null,
+        "excluded": false
+      },
+      {
+        "candidates": [
+          102
+        ],
+        "round_number": 6,
+        "observed_at": null,
+        "excluded": false
+      },
+      {
+        "candidates": [
+          5
+        ],
+        "round_number": 7,
+        "observed_at": null,
+        "excluded": true
+      },
+      {
+        "candidates": [
+          135
+        ],
+        "round_number": 8,
+        "observed_at": null,
+        "excluded": false
+      },
+      {
+        "candidates": [],
+        "round_number": 9,
+        "observed_at": null,
+        "excluded": false
+      }
+    ],
+    "algorithms": [
+      {
+        "name": "fixed",
+        "config": {
+          "strategy": "fixed",
+          "baseline_delay": 103,
+          "multi_candidate_policy": "weighted",
+          "window_size": 7,
+          "ewma_alpha": 0.4,
+          "dense_interval_width": 3
+        },
+        "output": {
+          "value": 103,
+          "strategy": "fixed",
+          "effective_strategy": "fixed",
+          "valid_round_count": 0,
+          "candidate_count": 0,
+          "used_fallback": false
+        },
+        "statuses": [
+          "fixed_strategy",
+          "fixed_strategy",
+          "fixed_strategy",
+          "fixed_strategy",
+          "fixed_strategy",
+          "fixed_strategy",
+          "excluded",
+          "fixed_strategy",
+          "empty"
+        ]
+      },
+      {
+        "name": "fixed",
+        "config": {
+          "strategy": "fixed",
+          "baseline_delay": 103,
+          "multi_candidate_policy": "ignore",
+          "window_size": 7,
+          "ewma_alpha": 0.4,
+          "dense_interval_width": 3
+        },
+        "output": {
+          "value": 103,
+          "strategy": "fixed",
+          "effective_strategy": "fixed",
+          "valid_round_count": 0,
+          "candidate_count": 0,
+          "used_fallback": false
+        },
+        "statuses": [
+          "fixed_strategy",
+          "fixed_strategy",
+          "fixed_strategy",
+          "fixed_strategy",
+          "fixed_strategy",
+          "fixed_strategy",
+          "excluded",
+          "fixed_strategy",
+          "empty"
+        ]
+      },
+      {
+        "name": "last",
+        "config": {
+          "strategy": "last",
+          "baseline_delay": 103,
+          "multi_candidate_policy": "weighted",
+          "window_size": 7,
+          "ewma_alpha": 0.4,
+          "dense_interval_width": 3
+        },
+        "output": {
+          "value": 135,
+          "strategy": "last",
+          "effective_strategy": "last",
+          "valid_round_count": 1,
+          "candidate_count": 1,
+          "used_fallback": false
+        },
+        "statuses": [
+          "outside_window",
+          "outside_window",
+          "outside_window",
+          "ambiguous",
+          "outside_window",
+          "outside_window",
+          "excluded",
+          "used",
+          "empty"
+        ]
+      },
+      {
+        "name": "last",
+        "config": {
+          "strategy": "last",
+          "baseline_delay": 103,
+          "multi_candidate_policy": "ignore",
+          "window_size": 7,
+          "ewma_alpha": 0.4,
+          "dense_interval_width": 3
+        },
+        "output": {
+          "value": 135,
+          "strategy": "last",
+          "effective_strategy": "last",
+          "valid_round_count": 1,
+          "candidate_count": 1,
+          "used_fallback": false
+        },
+        "statuses": [
+          "outside_window",
+          "outside_window",
+          "outside_window",
+          "ambiguous",
+          "outside_window",
+          "outside_window",
+          "excluded",
+          "used",
+          "empty"
+        ]
+      },
+      {
+        "name": "mode",
+        "config": {
+          "strategy": "mode",
+          "baseline_delay": 103,
+          "multi_candidate_policy": "weighted",
+          "window_size": 7,
+          "ewma_alpha": 0.4,
+          "dense_interval_width": 3
+        },
+        "output": {
+          "value": 102,
+          "strategy": "mode",
+          "effective_strategy": "mode",
+          "valid_round_count": 7,
+          "candidate_count": 8,
+          "used_fallback": false
+        },
+        "statuses": [
+          "used",
+          "used",
+          "used",
+          "used",
+          "used",
+          "used",
+          "excluded",
+          "used",
+          "empty"
+        ]
+      },
+      {
+        "name": "mode",
+        "config": {
+          "strategy": "mode",
+          "baseline_delay": 103,
+          "multi_candidate_policy": "ignore",
+          "window_size": 7,
+          "ewma_alpha": 0.4,
+          "dense_interval_width": 3
+        },
+        "output": {
+          "value": 102,
+          "strategy": "mode",
+          "effective_strategy": "mode",
+          "valid_round_count": 6,
+          "candidate_count": 6,
+          "used_fallback": false
+        },
+        "statuses": [
+          "used",
+          "used",
+          "used",
+          "ambiguous",
+          "used",
+          "used",
+          "excluded",
+          "used",
+          "empty"
+        ]
+      },
+      {
+        "name": "median",
+        "config": {
+          "strategy": "median",
+          "baseline_delay": 103,
+          "multi_candidate_policy": "weighted",
+          "window_size": 7,
+          "ewma_alpha": 0.4,
+          "dense_interval_width": 3
+        },
+        "output": {
+          "value": 102,
+          "strategy": "median",
+          "effective_strategy": "median",
+          "valid_round_count": 7,
+          "candidate_count": 8,
+          "used_fallback": false
+        },
+        "statuses": [
+          "used",
+          "used",
+          "used",
+          "used",
+          "used",
+          "used",
+          "excluded",
+          "used",
+          "empty"
+        ]
+      },
+      {
+        "name": "median",
+        "config": {
+          "strategy": "median",
+          "baseline_delay": 103,
+          "multi_candidate_policy": "ignore",
+          "window_size": 7,
+          "ewma_alpha": 0.4,
+          "dense_interval_width": 3
+        },
+        "output": {
+          "value": 101,
+          "strategy": "median",
+          "effective_strategy": "median",
+          "valid_round_count": 6,
+          "candidate_count": 6,
+          "used_fallback": false
+        },
+        "statuses": [
+          "used",
+          "used",
+          "used",
+          "ambiguous",
+          "used",
+          "used",
+          "excluded",
+          "used",
+          "empty"
+        ]
+      },
+      {
+        "name": "rolling",
+        "config": {
+          "strategy": "mean",
+          "baseline_delay": 103,
+          "multi_candidate_policy": "weighted",
+          "window_size": 7,
+          "ewma_alpha": 0.4,
+          "dense_interval_width": 3
+        },
+        "output": {
+          "value": 103,
+          "strategy": "mean",
+          "effective_strategy": "mean",
+          "valid_round_count": 7,
+          "candidate_count": 8,
+          "used_fallback": false
+        },
+        "statuses": [
+          "used",
+          "used",
+          "used",
+          "used",
+          "used",
+          "used",
+          "excluded",
+          "used",
+          "empty"
+        ]
+      },
+      {
+        "name": "rolling",
+        "config": {
+          "strategy": "mean",
+          "baseline_delay": 103,
+          "multi_candidate_policy": "ignore",
+          "window_size": 7,
+          "ewma_alpha": 0.4,
+          "dense_interval_width": 3
+        },
+        "output": {
+          "value": 103,
+          "strategy": "mean",
+          "effective_strategy": "mean",
+          "valid_round_count": 6,
+          "candidate_count": 6,
+          "used_fallback": false
+        },
+        "statuses": [
+          "used",
+          "used",
+          "used",
+          "ambiguous",
+          "used",
+          "used",
+          "excluded",
+          "used",
+          "empty"
+        ]
+      },
+      {
+        "name": "ema",
+        "config": {
+          "strategy": "ema",
+          "baseline_delay": 103,
+          "multi_candidate_policy": "weighted",
+          "window_size": 7,
+          "ewma_alpha": 0.4,
+          "dense_interval_width": 3
+        },
+        "output": {
+          "value": 115,
+          "strategy": "ema",
+          "effective_strategy": "ema",
+          "valid_round_count": 7,
+          "candidate_count": 8,
+          "used_fallback": false
+        },
+        "statuses": [
+          "used",
+          "used",
+          "used",
+          "used",
+          "used",
+          "used",
+          "excluded",
+          "used",
+          "empty"
+        ]
+      },
+      {
+        "name": "ema",
+        "config": {
+          "strategy": "ema",
+          "baseline_delay": 103,
+          "multi_candidate_policy": "ignore",
+          "window_size": 7,
+          "ewma_alpha": 0.4,
+          "dense_interval_width": 3
+        },
+        "output": {
+          "value": 114,
+          "strategy": "ema",
+          "effective_strategy": "ema",
+          "valid_round_count": 6,
+          "candidate_count": 6,
+          "used_fallback": false
+        },
+        "statuses": [
+          "used",
+          "used",
+          "used",
+          "ambiguous",
+          "used",
+          "used",
+          "excluded",
+          "used",
+          "empty"
+        ]
+      },
+      {
+        "name": "trimmed",
+        "config": {
+          "strategy": "trimmed_mean",
+          "baseline_delay": 103,
+          "multi_candidate_policy": "weighted",
+          "window_size": 7,
+          "ewma_alpha": 0.4,
+          "dense_interval_width": 3
+        },
+        "output": {
+          "value": 102,
+          "strategy": "trimmed_mean",
+          "effective_strategy": "trimmed_mean",
+          "valid_round_count": 7,
+          "candidate_count": 8,
+          "used_fallback": false
+        },
+        "statuses": [
+          "used",
+          "used",
+          "used",
+          "used",
+          "used",
+          "used",
+          "excluded",
+          "used",
+          "empty"
+        ]
+      },
+      {
+        "name": "trimmed",
+        "config": {
+          "strategy": "trimmed_mean",
+          "baseline_delay": 103,
+          "multi_candidate_policy": "ignore",
+          "window_size": 7,
+          "ewma_alpha": 0.4,
+          "dense_interval_width": 3
+        },
+        "output": {
+          "value": 101,
+          "strategy": "trimmed_mean",
+          "effective_strategy": "trimmed_mean",
+          "valid_round_count": 6,
+          "candidate_count": 6,
+          "used_fallback": false
+        },
+        "statuses": [
+          "used",
+          "used",
+          "used",
+          "ambiguous",
+          "used",
+          "used",
+          "excluded",
+          "used",
+          "empty"
+        ]
+      },
+      {
+        "name": "dense",
+        "config": {
+          "strategy": "dense_interval",
+          "baseline_delay": 103,
+          "multi_candidate_policy": "weighted",
+          "window_size": 7,
+          "ewma_alpha": 0.4,
+          "dense_interval_width": 3
+        },
+        "output": {
+          "value": 101,
+          "strategy": "dense_interval",
+          "effective_strategy": "dense_interval",
+          "valid_round_count": 7,
+          "candidate_count": 8,
+          "used_fallback": false
+        },
+        "statuses": [
+          "used",
+          "used",
+          "used",
+          "used",
+          "used",
+          "used",
+          "excluded",
+          "used",
+          "empty"
+        ]
+      },
+      {
+        "name": "dense",
+        "config": {
+          "strategy": "dense_interval",
+          "baseline_delay": 103,
+          "multi_candidate_policy": "ignore",
+          "window_size": 7,
+          "ewma_alpha": 0.4,
+          "dense_interval_width": 3
+        },
+        "output": {
+          "value": 101,
+          "strategy": "dense_interval",
+          "effective_strategy": "dense_interval",
+          "valid_round_count": 6,
+          "candidate_count": 6,
+          "used_fallback": false
+        },
+        "statuses": [
+          "used",
+          "used",
+          "used",
+          "ambiguous",
+          "used",
+          "used",
+          "excluded",
+          "used",
+          "empty"
+        ]
+      }
+    ]
+  }
+}

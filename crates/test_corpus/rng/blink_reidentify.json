@@ -1,0 +1,188 @@
+{
+  "schemaVersion": 1,
+  "source": [
+    "pyside6:src/auto_bdsp_rng/blink_detection/project_xs.py",
+    "Project_Xs:src/rngtool.py#reidentiy_by_intervals",
+    "Project_Xs:src/rngtool.py#reidentiy_by_intervals_noisy",
+    "pyside6:src/auto_bdsp_rng/ui/main_window.py#L9482"
+  ],
+  "cases": [
+    {
+      "name": "normal_7",
+      "seed": [
+        "12345678",
+        "9ABCDEF0",
+        "11111111",
+        "22222222"
+      ],
+      "observation": {
+        "blinks": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "intervals": [
+          0,
+          1,
+          11,
+          11,
+          4,
+          9,
+          1
+        ],
+        "offset_time": 0.0
+      },
+      "searchMaxMeaning": "exclusive_upper_bound",
+      "attempts": [
+        {
+          "bounds": [
+            1100,
+            2000
+          ],
+          "outcome": "match",
+          "advances": 1237,
+          "state": [
+            "118EB8A5",
+            "2FA9B8AD",
+            "E0C80A92",
+            "AAAB3F70"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "one_pokemon_noise_20",
+      "seed": [
+        "12345678",
+        "9ABCDEF0",
+        "11111111",
+        "22222222"
+      ],
+      "observation": {
+        "blinks": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "intervals": [
+          0,
+          1,
+          10,
+          11,
+          4,
+          9,
+          1,
+          5,
+          7,
+          1,
+          5,
+          7,
+          18,
+          1,
+          6,
+          9,
+          2,
+          1,
+          3,
+          11
+        ],
+        "offset_time": 0.0
+      },
+      "injectedNoiseGapIndex": 1,
+      "searchMaxMeaning": "window_length",
+      "attempts": [
+        {
+          "bounds": [
+            1100,
+            1050
+          ],
+          "outcome": "match",
+          "advances": 1314,
+          "state": [
+            "DD5BA42A",
+            "8D1802E4",
+            "9722CB66",
+            "D9BE2100"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "hint_miss_at_inclusive_limit",
+      "seed": [
+        "57A2CC4D",
+        "3C366431",
+        "325D221B",
+        "633FE81D"
+      ],
+      "observation": {
+        "blinks": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "intervals": [
+          0,
+          4,
+          2,
+          5,
+          21,
+          9,
+          3
+        ],
+        "offset_time": 0.0
+      },
+      "hint": 30000,
+      "searchMaxMeaning": "exclusive_upper_bound",
+      "attempts": [
+        {
+          "bounds": [
+            20000,
+            50000
+          ],
+          "outcome": "miss",
+          "legacyException": "ProjectXsIntegrationError"
+        },
+        {
+          "bounds": [
+            0,
+            1000001
+          ],
+          "outcome": "match",
+          "advances": 1000000,
+          "state": [
+            "781BCA27",
+            "CDFD4790",
+            "78ED25FA",
+            "8C77B6DB"
+          ]
+        }
+      ]
+    }
+  ]
+}

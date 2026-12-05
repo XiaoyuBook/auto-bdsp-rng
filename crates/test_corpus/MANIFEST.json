@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "revisions": {
+    "pyside6": "4aeb2263325852aa3da7dda8929750821276238b",
+    "electron": "35b8388e69517b87542e68e878bf9cef8361917b",
+    "electron-edge": "c2f8a8faed46a3b3faf2b60ba91b19dbf9f46d2e",
+    "assets": "c1345e00e5031cf560b1fcf79017706b09c5609a",
+    "Project_Xs": "b6cfaaeca8aa6a95e2f07ccaef606e301fa8ad7a",
+    "PokeFinder": "2d5c6afed9240f2bdb98634b5b8b1fab352aefa5",
+    "EasyCon": {
+      "version": "1.6.3",
+      "tree": "4100f76a528db4926004c11b695d4fb2333caa4b",
+      "lastChangeAtArchive": "80f40f76b0a2049824c45f23c0cb9d5299c8a119",
+      "versionSource": "third_party/EasyCon/Directory.Build.props"
+    },
+    "electronCppUpstream": "da08804018bc4343635bb04756c282c92650f880"
+  },
+  "vectors": [
+    {"path":"actions/first_blink_entry_diff.json","required":["cases","frameScoreColumns"],"entry":"归档主窗口选参数，测试直接运行受控玩家/宝可梦评分状态机"},
+    {"path":"config/legacy_config_and_delay_qsettings.json","required":["qsettings","projectXs","scriptEncodings"],"entry":"Project_Xs load/save 和 DelayProfile encode/decode，QSettings 使用临时 INI，脚本内容由仓库 Git 对象取出"},
+    {"path":"controller/easycon_protocol_and_keepalive.json","required":["handshake","operations","replies","keepalive","aCore"],"entry":"NintendoSwitchDevice + VirtualWire，主窗口保活闭包，Electron 手柄服务"},
+    {"path":"rng/blink_40_seed.json","required":["frameScores","observation","recoveredState","progress"],"entry":"PySide6 受控采样 + Project_Xs recov"},
+    {"path":"rng/blink_64_munchlax.json","required":["frameScores","observation","recoveredState","counter"],"entry":"PySide6 受控采样 + Project_Xs recov_by_munchlax + 归档 TID Counter"},
+    {"path":"rng/blink_reidentify.json","required":["cases"],"entry":"PySide6 适配器的 Project_Xs Python 校正后端"},
+    {"path":"rng/pokefinder_vectors.json","required":["static","id","ramanasReverseRequests","multiFilter","ivReverse","delay"],"entry":"PySide6 StaticGenerator8/IDGenerator8/Delay，Electron createHuntSearch 和 calculateIvs"},
+    {"path":"scenarios/tid_and_hunt_golden.json","required":["tidTiming","tidHistoryClear","namingFirstAction","namingFirstReport","hunt","tidScreenVerification"],"entry":"Electron TID runner，归档 Hunt/reverse、StarterFlow、缩放恢复。可选取名后 OCR 为迁移契约"},
+    {"path":"scripts/ecs_and_il_vectors.json","required":["scripts","imageLabels","textLabel","scenarioD"],"entry":"EasyConScriptEngine 和标签算子，原生后端暂停恢复"},
+    {"path":"vision/pixel_and_ncc_vectors.json","required":["frames","ncc","duplicateGrayRoi"],"entry":"OpenCV 字节转换与 NCC，归档眨眼 ROI 去重"}
+  ],
+  "compatibility": [
+    {"case":"首眨","pyside6":"试测和手动测种保留，定点测种脚本起步/直接捕获/校正及 TID 捕获舍弃 <= 1 秒的首眨","electron":"捕获服务与桥接测试使用另外的 RPC 和开始时间边界，缺少对应的同序列比较基线","migration":"按归档玩家入口区分。§4.12"},
+    {"case":"保活","pyside6":"L 100ms，按成功计入的眨眼进度计数","electron":"automation-controller.cjs 请求 L 50ms","migration":"采用 100ms。§4.12"},
+    {"case":"普通校正","pyside6":"提示窗未命中时复用观测，以 1000001 为排他上界；噪声接口使用窗口长度","electron":"手动校正保留基础 Seed 与命中 Adv，有独立回归入口","migration":"采用归档范围与 Electron 手动校正兼容。§4.6"},
+    {"case":"手柄接管","pyside6":"本地串口 SwitchReport 编码、最终归中与暂停续按","electron":"c2f8a8f 保留慢写期间按放边沿，接管丢弃未发手动输入并释放，保持待机","migration":"兼容协议和 Electron 接管回归。§4.4、§5.2 A-core"},
+    {"case":"TID","pyside6":"默认准点取名后人工核对，历史 OCR 为单独 Delay 校准流程","electron":"四个迟到准备点统一 missedTrigger，运行与轮次共同确定表的归属","migration":"保留四检查点，新增可选的取名后 OCR。§4.13"},
+    {"case":"静态搜索","pyside6":"PokeFinder 兼容生成器与多条件搜索","electron":"能力区间与 matchedGroups，玫瑰公园同组反查","migration":"保留归档计算并兼容 Electron 的完整筛选条件。§4.6"},
+    {"case":"撞闪和收尾","pyside6":"判闪与反查唯一候选触发完成，御三家 Observer 与定拍分开","electron":"reverseGuard 维护运行账本与保护证据","migration":"原地保护并保留证据，继续使用两段 150ms 定拍边界。§4.13"},
+    {"case":"脚本读取","pyside6":"归档本地解释器入口读取 UTF-8 BOM/UTF-8","electron":"脚本服务支持多编码导入","migration":"同时保留 GB18030/CRLF 与 UTF-8 的资产兼容。§4.7"},
+    {"case":"OCR 算子","pyside6":"OpenCV、PaddleOCR，以及 .IL 的 EasyCon Tesseract 后端","electron":"运行时桥接搜图和 OCR，轻量桌面测试以 RPC/模拟帧为主","migration":"读取真帧测试新的进程内模型；保留 EasyCon 文字相似度语义。§4.5、§5.1"}
+  ],
+  "assets": {
+    "trackedAtAssetsRevision": {
+      "scriptLabelDir": "script/ImgLabel",
+      "scriptLabelCount": 7,
+      "operatorUiScreenshotDir": "frontend/screenshots",
+      "operatorUiScreenshotCount": 53,
+      "gameImageSamples": [
+        {"path":"frontend/public/sample/frame-cave.jpg","dimensions":[1280,720],"purpose":"前端示例静帧，mock 声明采样尺寸为 1920×1080"}
+      ],
+      "projectImageFiles": [],
+      "onnxModels": [],
+      "gameVideoRecordings": []
+    },
+    "pyside6Archive": [
+      {"path":"docs/assets/guide-eye/screenshot.jpg","dimensions":[1586,1280],"purpose":"框选教程插图"},
+      {"path":"docs/assets/guide-ocr/notes.jpg","dimensions":[1280,720],"purpose":"归档笔记页教程图，供参考用裁切"},
+      {"path":"docs/assets/screenshots/workspace.png","purpose":"PySide6 界面截图"}
+    ],
+    "projectXs": {
+      "imageDir":"images",
+      "eyeImageCount":23,
+      "rootImages":["Nursery.png","Repel.png"],
+      "configsDir":"configs"
+    },
+    "missingRealCaptures": [
+      "1080p 带单调时间戳的原始游戏序列，含 40 次玩家眨眼、64 次小卡比兽眨眼及 7/20 次校正",
+      "1080p 红字笔记页与能力页原始双页帧，含 OCR 掉位与扩框前后对照",
+      "连续两帧 Switch 放大模式提示与退出后连续清洁帧",
+      "御三家白底对话框和两段定拍完整序列",
+      "真实取名结束画面和 TID OCR 正负样本",
+      "可发布的 ONNX 检测及识别模型与模型校验散列"
+    ]
+  }
+}
