@@ -19,12 +19,22 @@ fn dpapi_round_trip_persists_ciphertext_in_unicode_path() {
 }
 
 #[test]
-fn dpapi_rejects_tampered_and_truncated_ciphertext() {
+fn dpapi_rejects_tampered_extended_and_truncated_ciphertext() {
     let encrypted = DpapiCipher.encrypt(b"notification-secret").unwrap();
-    let mut tampered = encrypted.clone();
-    *tampered.last_mut().unwrap() ^= 1;
+    // 逐字节翻转覆盖封装头、标签和 Windows 自身忽略的 DPAPI 头字段。
+    for offset in 0..encrypted.len() {
+        let mut tampered = encrypted.clone();
+        tampered[offset] ^= 1;
+        assert_eq!(
+            DpapiCipher.decrypt(&tampered).unwrap_err().code,
+            "dpapi_unprotect",
+            "改动偏移 {offset} 后仍应拒绝解密",
+        );
+    }
+    let mut extended = encrypted.clone();
+    extended.push(0);
     assert_eq!(
-        DpapiCipher.decrypt(&tampered).unwrap_err().code,
+        DpapiCipher.decrypt(&extended).unwrap_err().code,
         "dpapi_unprotect"
     );
     assert_eq!(
