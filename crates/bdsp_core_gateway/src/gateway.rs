@@ -114,6 +114,11 @@ pub trait GatewayHostPorts: Send + Sync + 'static {
     fn next_manual_edge(&self) -> u64 {
         next_manual_edge()
     }
+    /// 可选覆盖 QQ 鉴权与 API 根地址（`(auth_base_url, api_base_url)`），仅用于本地回环 HTTP 测试接收端；
+    /// 生产宿主返回 `None`，继续使用 `notifier::QqSettings` 的官方默认地址。
+    fn qq_endpoints(&self) -> Option<(String, String)> {
+        None
+    }
 }
 
 /// 分配同一进程的手动输入边沿号，供直接使用手动通道的宿主输入器共享。

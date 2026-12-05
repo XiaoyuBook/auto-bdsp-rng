@@ -380,7 +380,7 @@ impl CoreGateway {
                 if send {
                     loaded.validate()?;
                 }
-                loaded.client(self.host.secret_cipher())
+                loaded.client(self.host.secret_cipher(), self.host.qq_endpoints())
             })
         };
         let result = client.and_then(|client| {
@@ -445,9 +445,11 @@ impl CoreGateway {
                 on_stopped: qq.persisted.on_stopped,
                 ..DispatchSettings::default()
             };
-            match qq.client(self.host.secret_cipher()).and_then(|client| {
-                NotificationDispatcher::new(callbacks, None, Some(Arc::new(client)))
-            }) {
+            match qq
+                .client(self.host.secret_cipher(), self.host.qq_endpoints())
+                .and_then(|client| {
+                    NotificationDispatcher::new(callbacks, None, Some(Arc::new(client)))
+                }) {
                 Ok(dispatcher) => qq.dispatcher = Some(dispatcher),
                 Err(error) => self.warn_notification(&error.message),
             }
@@ -527,21 +529,24 @@ impl LoadedQq {
     fn client(
         &self,
         cipher: Arc<dyn notifier::SecretCipher>,
+        endpoints: Option<(String, String)>,
     ) -> Result<QqClient, NotificationError> {
         let settings = &self.persisted;
-        QqClient::new(
-            QqSettings {
-                app_id: settings.app_id.clone(),
-                app_secret: self.secret.clone(),
-                attach_image: settings.attach_image,
-                user_enabled: settings.user_enabled,
-                group_enabled: settings.group_enabled,
-                user_openid: settings.user_openid.clone(),
-                group_openid: settings.group_openid.clone(),
-                ..QqSettings::default()
-            },
-            cipher,
-        )
+        let mut qq = QqSettings {
+            app_id: settings.app_id.clone(),
+            app_secret: self.secret.clone(),
+            attach_image: settings.attach_image,
+            user_enabled: settings.user_enabled,
+            group_enabled: settings.group_enabled,
+            user_openid: settings.user_openid.clone(),
+            group_openid: settings.group_openid.clone(),
+            ..QqSettings::default()
+        };
+        if let Some((auth_base_url, api_base_url)) = endpoints {
+            qq.auth_base_url = auth_base_url;
+            qq.api_base_url = api_base_url;
+        }
+        QqClient::new(qq, cipher)
     }
 }
 
