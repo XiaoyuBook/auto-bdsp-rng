@@ -30,7 +30,7 @@ function findNode(node: ReactNode, predicate: (props: Record<string, unknown>) =
 
 afterEach(() => vi.unstubAllGlobals());
 
-it.each(['blur', 'visibilitychange'])('桌面版主窗在 %s 时释放按住的键盘按键并由独立浮窗展示手柄', async (event) => {
+function mountPad() {
   hooks.ref = 0;
   hooks.refs.length = 0;
   hooks.effects.length = 0;
@@ -40,39 +40,59 @@ it.each(['blur', 'visibilitychange'])('桌面版主窗在 %s 时释放按住的�
   vi.stubGlobal('window', windowTarget);
   vi.stubGlobal('document', documentTarget);
   vi.stubGlobal('Element', class {});
-  const request = vi.fn(async () => ({ enabled: true, available: true }) as never);
+  const request = vi.fn(async (_cmd: string, _payload: unknown) => ({ enabled: true, available: true }) as never);
   const original = getState();
   const off = connectBackend({ request, subscribe: () => () => {} });
   setState((s) => ({
     connected: false,
-    keymap: { k: 'B' },
+    keymap: { k: 'B', h: 'HOME' },
     controllerKeyboard: { enabled: true, available: true },
     devices: { ...s.devices, easycon: { status: 'connected' } },
     ui: { ...s.ui, pad: false },
   }));
   expect(VirtualPad()).toBeNull();
   const cleanups = hooks.effects.map((effect) => effect());
-  try {
-    hooks.ref = 0;
-    hooks.mounting = false;
-    openVirtualPad();
-    expect(VirtualPad()).toBeNull();
-    await vi.waitFor(() => expect(request).toHaveBeenCalledWith('controller.openGamepad', {}));
-
-    const keyDown = Object.assign(new Event('keydown', { cancelable: true }), {
-      key: 'k', code: 'KeyK', repeat: false, altKey: false, ctrlKey: false, metaKey: false, isComposing: false,
-    });
-    documentTarget.dispatchEvent(keyDown);
-    await vi.waitFor(() => expect(request).toHaveBeenCalledWith('controller.key', { key: 'B', pressed: true }));
-
-    documentTarget.hidden = true;
-    (event === 'blur' ? windowTarget : documentTarget).dispatchEvent(new Event(event));
-    await vi.waitFor(() => expect(request).toHaveBeenCalledWith('controller.key', { key: 'B', pressed: false }));
-  } finally {
+  hooks.ref = 0;
+  hooks.mounting = false;
+  openVirtualPad();
+  expect(VirtualPad()).toBeNull();
+  function key(type: 'keydown' | 'keyup', letter: string, repeat = false) {
+    documentTarget.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), {
+      key: letter, code: `Key${letter.toUpperCase()}`, repeat,
+    }));
+  }
+  function dispose() {
     for (const cleanup of cleanups) cleanup?.();
     off();
     setState(() => original);
   }
+  return { request, key, windowTarget, documentTarget, dispose };
+}
+
+it.each(['blur', 'visibilitychange'])('桌面版主窗在 %s 时释放按住的键盘按键并由独立浮窗展示手柄', async (event) => {
+  const { request, key, windowTarget, documentTarget, dispose } = mountPad();
+  try {
+    expect(request).toHaveBeenCalledWith('controller.openGamepad', {});
+    key('keydown', 'k');
+    await vi.waitFor(() => expect(request).toHaveBeenCalledWith('controller.key', { key: 'B', pressed: true }));
+    documentTarget.hidden = true;
+    (event === 'blur' ? windowTarget : documentTarget).dispatchEvent(new Event(event));
+    await vi.waitFor(() => expect(request).toHaveBeenCalledWith('controller.key', { key: 'B', pressed: false }));
+  } finally { dispose(); }
+});
+
+it('快速双按 HOME 发出两组按下和松开，长按产生的自动重复不额外触发', async () => {
+  const { request, key, dispose } = mountPad();
+  try {
+    key('keydown', 'h');
+    key('keydown', 'h', true);
+    key('keyup', 'h');
+    key('keydown', 'h');
+    key('keyup', 'h');
+    await vi.waitFor(() => expect(request.mock.calls.filter(([cmd]) => cmd === 'controller.key')).toEqual(
+      [true, false, true, false].map(pressed => ['controller.key', { key: 'HOME', pressed }]),
+    ));
+  } finally { dispose(); }
 });
 
 it('JoyConPad 正确同步单键、斜向十字键、摇杆偏移与待机状态', () => {

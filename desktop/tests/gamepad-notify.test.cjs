@@ -413,6 +413,62 @@ test('background keyboard only applies fresh input and standby releases output a
 
 const settleInput = () => new Promise(resolve => setImmediate(resolve));
 
+for (const interrupt of [false, true]) {
+  test(`busy transport preserves HOME double taps${interrupt ? ' until controller takeover' : ''}`, async t => {
+    let sample;
+    const commands = [];
+    const firstWrite = Promise.withResolvers();
+    const { service } = await fixture(t, {
+      keyboardSource: (_keys, emit) => { sample = (...keys) => emit(new Set(keys)); return () => {}; },
+      isAppFocused: () => false,
+      devices: { async request(cmd, payload) {
+        commands.push([cmd, payload]);
+        if (commands.length === 1) await firstWrite.promise;
+      } },
+    });
+    await service.request('controller.setKeyboard', { enabled: true });
+    sample();
+    sample('h');
+    await settleInput();
+    assert.deepEqual(commands, [['controller.key', { key: 'HOME', pressed: true }]]);
+    sample('h'); // a held key isn't another tap
+    sample();
+    sample('h');
+    sample();
+    const takeover = interrupt ? service.disableKeyboardForTakeover() : undefined;
+    firstWrite.resolve();
+    await takeover;
+    await settleInput();
+    const edges = interrupt ? [true] : [true, false, true, false];
+    const expected = edges.map(pressed => ['controller.key', { key: 'HOME', pressed }]);
+    if (interrupt) expected.push(['controller.release', {}]);
+    assert.deepEqual(commands, expected);
+  });
+}
+
+test('taking focus releases background input even when no new key event arrives', async t => {
+  let focused = false;
+  let sample;
+  const { service, calls } = await fixture(t, {
+    keyboardSource: (_keys, emit) => { sample = (...keys) => emit(new Set(keys)); return () => {}; },
+    isAppFocused: () => focused,
+  });
+  await service.request('controller.setKeyboard', { enabled: true });
+  sample();
+  sample('h');
+  await settleInput();
+  focused = true;
+  service.onWindowFocus();
+  focused = false;
+  sample('h'); // already held across the focus change
+  await settleInput();
+  assert.deepEqual(calls, [['controller.key', { key: 'HOME', pressed: true }], ['controller.release', {}]]);
+  sample();
+  sample('h');
+  await settleInput();
+  assert.deepEqual(calls.at(-1), ['controller.key', { key: 'HOME', pressed: true }]);
+});
+
 for (const entry of ['float close button', 'menu close', 'background Ctrl+Esc']) {
   test(`${entry} disarms keyboard and emits one recording tail with held inputs`, async t => {
     const { createDevices } = require('../devices.cjs');
