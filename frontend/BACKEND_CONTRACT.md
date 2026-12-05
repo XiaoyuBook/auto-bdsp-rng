@@ -9,19 +9,28 @@ interface Backend {
 }
 ```
 
-[`src/App.tsx`](./src/App.tsx) 根据环境选择浏览器样例或 Electron 桌面后端。桌面通过 preload 暴露的 `window.desktop` 发送请求和订阅事件。每个窗口先取得同一主进程会话的快照，然后接收后续事件。`hello { sample: false }` 隐藏样例徽章和场景菜单，可用 `hello.runtimeError` 报告运行时启动失败。验收脚本的 `window.__backend` 和 `window.__store` 只在浏览器样例中提供。开发和打包命令见 [桌面版说明](../desktop/README.md)。
+[`src/App.tsx`](./src/App.tsx) 按环境选择 Tauri v2、Electron 或浏览器样例。Tauri 通过 `window.__TAURI_INTERNALS__` 识别宿主，Electron 通过 preload 暴露的 `window.desktop` 发送请求和订阅快照及后续事件。`hello { sample: false }` 隐藏样例徽章和场景菜单，`hello.runtimeError` 可报告运行时启动失败。验收脚本的 `window.__backend` 和 `window.__store` 只在浏览器样例中提供。构建与验收命令见 [前端说明](./README.md#启动)。
 
 桌面入口支持离线定点查询、个体值计算、视频和伊机控、脚本、手动测种与校正、Seed 配置、OCR、自动定点、御三家、自动 TID 与轮次记录。离线数值查询无需连接设备。自动流程启动前会核验原生运行时的反查保护版本，并检查与起点和任务相关的视频、伊机控、脚本和 OCR 区域。定点按目标选择 BD/SP，沿用默认 TID/SID `12345/54321`。
 
 - 桌面将条件组应用于原生定点行，保留命中的所有组。自动搜索候选上限为 20 万条。每轮冻结 delay，唯一反查匹配为星闪或方闪时结束整个任务。反查保护保留当前游戏画面，并将该候选附在停机记录上。
-- 自动 TID 使用原生 64 次眨眼测种，按六位 Display TID 匹配最早的 Adv。取名在 `targetAdv − delay` 触发，错过后记录原因并执行所选循环策略。
+- 自动 TID 使用原生 64 次眨眼测种，按六位 Display TID 匹配最早的 Adv。取名在 `targetAdv − delay` 触发，错过后记录原因并执行所选循环策略。Tauri 的 `ocrEnabled` 缺省为 `false`，取名后结果为 `done`，玩家人工核对。启用时后端返回 `verified`、`mismatch` 或 `unreadable`，前两者携带保留前导零的 `verifiedTid`，无法读取时保留现场并提示人工核对。
 - 窗口重载会恢复当前任务和最近轮次。记录与日志缓存在桌面会话内，可按运行和轮次查询并导出日志。
 
 - `static.generate` 返回 `jobId`，扫描范围包含首尾，因此 `extraAdv = 0` 仍扫描一帧。Offset 只作用于 RNG 起点。公共 `filter` 使用 AND，额外 `groups` 非空时还需命中至少一组。
 - `static.progress` 在终态发出 `done`，可用 `error` 或 `cancelled` 区分失败和主动取消。`static.page` 对完成任务进行全量排序、分页与前缀定位。结果上限为 500 万条，超过上限会返回失败终态。
 - `static.export` 通过系统保存框导出该任务按 Adv 排序的全部结果。取消返回 `{ cancelled: true }`。导出写入完成后才替换目标文件。
 
-Rust 迁移的首批快照切片由 Specta 生成到 [`core-contract.ts`](./src/contract/generated/core-contract.ts)。它描述新宿主的 `CoreSnapshot`。每个切片的 `seq` 是独立的十进制字符串，用 `BigInt(seq)` 与同会话、同切片的序号比较。窗口先订阅并暂存增量，再取快照，丢弃已包含的事件。现有 `Backend` 仍由上文的入口提供。[生成与校验命令](../crates/README.md#重新生成-typescript-契约)
+## Tauri 宿主适配
+
+- `request(command, payload)` 映射为 `host_request { command, payload }`。独立预览使用 `preview.open {}`。浮窗走原有 `controller.*Gamepad`、`pad.move` / `pad.resetPosition`，位置变化以相对拖动起点的屏幕像素为单位。
+- 先注册 `backend-event` 并缓冲，再调用 `host_snapshot`。快照 `{ sessionEpoch, watermarks, cursors, snapshot }` 的 `snapshot` 可为按因果顺序排列的 `BackendEvent[]` 或 `{ events: BackendEvent[] }`，早期版本也可在顶层给 `events`。7 个切片分别为 `devices`、`controller`、`activity`、`capture`、`script`、`run`、`prefs`。`sessionEpoch` 换代时清除旧读模型并重放快照。
+- 网关增量 `{ sessionEpoch, slice?, sliceSeq?, stream?, cursor?, gap?, event }` 按同代同切片的 `BigInt` 水位去重。`log`、`timeline`、`recorded` 独立走追加游标，`stream` 缺省时由 `event.type` 推断。日志游标发生 `LogGap` 时携带 `gap` 和 `log.reset { entries }` 替换日志窗口，也可把第一个新条目作为 `log` 并随后续传。原生宿主的键盘状态和浮窗关闭可直发 `BackendEvent`。
+- 首批五切片结构 [`core-contract.ts`](./src/contract/generated/core-contract.ts) 仍可读取基础视频、控制器输出和脚本状态。该格式的 Rust 生成方式见 [契约生成与校验](../crates/README.md#重新生成-typescript-契约)。
+- 浏览器编辑态 `controller.setTypingInInput { typing }` 在 Tauri 发送 `{ typingInInput }`，原生注入脚本经 `host_input { command: 'state', payload: { typingInInput, ime } }` 处理窗口编辑与 IME。`host_input { command: 'cancel', payload: {} }` 用于异常丢失指针捕获，原生探针也会处理指针取消和窗口失焦。Tauri 游戏键由原生钩子发送。
+- 视频路径为 `http://bdsp-preview.localhost/live/<generation>`、`frame/<generation>/<frameId>`、`pinned/<generation>/<frameId>` 和 `draft/<draftId>`。`live` 每次返回一张 JPEG，前端根据 `X-Frame-Seq` 确定帧号。切换视频代数时取消旧请求。模板和画面继续可使用宿主显式给出的地址。
+- Seed 配置只锁定 `locked` 列出的字段。Tauri 御三家允许玩家截取模板。`needsTemplateCapture` 表示尚缺模板，UI 提示截取睁眼画面并保存。
+
 
 ## 1. 基本原则
 

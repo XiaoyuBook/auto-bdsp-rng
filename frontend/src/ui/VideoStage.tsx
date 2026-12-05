@@ -1,5 +1,6 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import type { PreviewFrame, Rect } from '../contract/types';
+import { isTauriLiveUrl } from '../desktop/preview';
 import { clampPan, fitContain, hitHandle, moveRect, rectFromPoints, rectToScreen, resizeRect, toSource, zoomAt, type Handle, type Pt, type View } from '../lib/geometry';
 
 export interface StageRect {
@@ -52,9 +53,11 @@ const CURSORS: Record<string, string> = { n: 'ns-resize', s: 'ns-resize', e: 'ew
 let nextStreamInstance = 1;
 
 export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
-  { frame, streamUrl, sourceWidth, sourceHeight, rects, drawable, onRectChange, onRectStart, onRectCancel, onCursor, onViewChange, interactive = true, dim, children, className, ariaLabel },
+  { frame, streamUrl: previewUrl, sourceWidth, sourceHeight, rects, drawable, onRectChange, onRectStart, onRectCancel, onCursor, onViewChange, interactive = true, dim, children, className, ariaLabel },
   ref,
 ) {
+  // Tauri 的 JPEG 由窗口统一轮询并通过 frame 传入。这里继续处理 Electron 的连续流。
+  const streamUrl = isTauriLiveUrl(previewUrl) ? undefined : previewUrl;
   const wrap = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const streamImg = useRef<HTMLImageElement>(null);

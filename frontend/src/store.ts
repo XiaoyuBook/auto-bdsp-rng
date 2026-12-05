@@ -499,6 +499,15 @@ function updateDevices(s: AppState, devices: Devices): Partial<AppState> {
 
 function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
   switch (e.type) {
+    case 'sync.reset':
+      deviceRevision++;
+      return {
+        ...initial, nav: s.nav, toasts: s.toasts,
+        ui: { ...s.ui, pad: false }, recordsRevision: s.recordsRevision + 1,
+        recordedSeq: s.recordedSeq + 1, logSettings: undefined,
+      };
+    case 'log.reset':
+      return { logs: e.entries.slice(-10_000), unseenWarn: 0 };
     case 'hello':
       return { connected: true, sample: e.sample, version: e.version, runtimeError: e.runtimeError };
     case 'devices':

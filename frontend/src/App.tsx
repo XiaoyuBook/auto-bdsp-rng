@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, cancelEyeCanvas, connectBackend, controllerOccupied, savePreferences, getState, setState, setUi, useStore, shallow, toast } from './store';
 import { SampleBackend, type SceneId } from './sample/backend';
-import { DesktopBackend, isDesktop } from './desktop/backend';
+import { createDesktopBackend, isDesktop, cancelTauriInput } from './desktop/backend';
+import { useTauriPreview } from './desktop/live-preview';
 import { CommandPalette, GuideModal, KeymapModal, Monitor, Rail, ScaleModal, TopBar, UpdateModal, VirtualPad } from './ui/Shell';
 import { JoyConPad } from './ui/JoyConPad';
 import { LogModal } from './ui/FullLogModal';
@@ -18,7 +19,7 @@ import { VideoStage } from './ui/VideoStage';
 import type { PreviewPreferences } from './contract/types';
 import { errorText } from './lib/frames';
 
-const desktopBackend = isDesktop ? new DesktopBackend() : null;
+const desktopBackend = createDesktopBackend();
 const sampleBackend = isDesktop ? null : new SampleBackend();
 if (sampleBackend) {
   (window as any).__backend = sampleBackend;
@@ -50,6 +51,7 @@ export function App() {
   const preview = location.hash === '#/preview';
   const padOverlay = location.hash === '#/pad';
   const secondary = preview || padOverlay;
+  useTauriPreview(booted && !padOverlay);
   useEffect(() => {
     if (desktopBackend) {
       if (!secondary) setState(() => ({ nav: { page: 'static', seq: 0 } }));
@@ -312,7 +314,11 @@ function PadOverlayWindow() {
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={cancelDrag}
-      onLostPointerCapture={cancelDrag}
+      onLostPointerCapture={() => {
+        // pointerup 已清空拖拽。异常丢失捕获则取消宿主里的旧拖动和手柄输入。
+        if (drag.current) cancelTauriInput();
+        cancelDrag();
+      }}
       onMouseDown={(event) => {
         if (event.button === 1) {
           event.preventDefault();

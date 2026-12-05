@@ -1,0 +1,197 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vitest';
+import type { BackendEvent, Devices, SeedConfig, TidConfig } from '../contract/types';
+import { beginSeedEdit, connectBackend, getState, openEyeCanvas, setState } from '../store';
+import { SeedConfigField } from '../ui/SeedConfigEditor';
+import { createDesktopBackend } from './backend';
+import { TauriBackend, type TauriEvent, type TauriRuntime, type TauriSnapshot } from './tauri';
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(r => { resolve = r; });
+  return { promise, resolve };
+}
+
+function host() {
+  let deliver: ((event: { payload: unknown }) => void) | undefined;
+  const off = vi.fn();
+  const registration = deferred<typeof off>();
+  const listen = vi.fn((_event: string, handler: (event: { payload: unknown }) => void) => {
+    deliver = handler;
+    return registration.promise;
+  });
+  const invoke = vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>();
+  const runtime = { invokeApi: { invoke }, eventApi: { listen } } as TauriRuntime;
+  return { runtime, invoke, listen, off, registration, send: (payload: BackendEvent | TauriEvent) => deliver!({ payload }) };
+}
+
+const hello: BackendEvent = { type: 'hello', sample: false, version: '1.0.0' };
+const disconnected: Devices = { video: { status: 'disconnected' }, easycon: { status: 'disconnected' }, cameras: [], ports: [] };
+const synthetic: Devices = {
+  video: { status: 'connected', device: 'synthetic:live-blink', sourceId: '17', sourceWidth: 1920, sourceHeight: 1080 },
+  easycon: { status: 'connected', port: 'VIRTUAL-EASYCON' }, cameras: ['synthetic:live-blink'], ports: ['VIRTUAL-EASYCON'],
+};
+const keyboard: BackendEvent = { type: 'controller.keyboard', state: { enabled: false, available: true } };
+const log = (id: number): BackendEvent => ({ type: 'log', entry: { id, ts: 0, level: 'info', source: 'app', text: String(id) } });
+const snapshot = (patch: Partial<TauriSnapshot> = {}): TauriSnapshot => ({ sessionEpoch: 'a', watermarks: {}, cursors: {}, snapshot: [hello], ...patch });
+const starter: SeedConfig = {
+  id: 'starter.json', kind: 'starter', roi: { x: 900, y: 480, w: 120, h: 80 }, threshold: 0.8, hasTemplate: false,
+  npc: 1, advanced: { timeDelay: 0, advanceDelay: 41, advanceDelay2: 48, timelineNpc: -1, pokemonNpc: 2 }, onePkNpc: false,
+  locked: ['npc', 'advanced', 'onePkNpc'], needsTemplateCapture: true, usedBy: [],
+};
+
+describe('Tauri 宿主适配器', () => {
+  it('优先选择 Tauri，映射请求、编辑态、悬浮窗与独立预览命令', async () => {
+    const h = host();
+    h.invoke.mockResolvedValue(null);
+    const electronRequest = vi.fn();
+    const backend = createDesktopBackend({ __TAURI_INTERNALS__: h.runtime.invokeApi, __TAURI__: { event: h.runtime.eventApi }, desktop: { request: electronRequest } } as unknown as Window)!;
+    await backend.request('devices.connectVideo', { device: 'synthetic:live-blink', api: 'auto' });
+    await backend.request('devices.connectEasyCon', { port: 'VIRTUAL-EASYCON' });
+    await backend.request('controller.setTypingInInput', { typing: true });
+    await backend.request('pad.move', { dx: 12, dy: -8, dragId: 'a' });
+    await backend.openPreview();
+    expect(h.invoke.mock.calls).toEqual([
+      ['host_request', { command: 'devices.connectVideo', payload: { device: 'synthetic:live-blink', api: 'auto' } }],
+      ['host_request', { command: 'devices.connectEasyCon', payload: { port: 'VIRTUAL-EASYCON' } }],
+      ['host_request', { command: 'controller.setTypingInInput', payload: { typingInInput: true } }],
+      ['host_request', { command: 'pad.move', payload: { dx: 12, dy: -8, dragId: 'a' } }],
+      ['host_request', { command: 'preview.open', payload: {} }],
+    ]);
+    expect(electronRequest).not.toHaveBeenCalled();
+  });
+
+  it('监听注册成功后获取快照，以 BigInt 分别比较切片水位并分发原生事件', async () => {
+    const h = host();
+    const read = deferred<TauriSnapshot>();
+    h.invoke.mockReturnValue(read.promise);
+    const receive = vi.fn();
+    const off = new TauriBackend(h.runtime).subscribe(receive);
+    expect(h.listen).toHaveBeenCalledWith('backend-event', expect.any(Function));
+    expect(h.invoke).not.toHaveBeenCalled();
+    h.registration.resolve(h.off);
+    await vi.waitFor(() => expect(h.invoke).toHaveBeenCalledWith('host_snapshot'));
+    const old = { type: 'devices', devices: disconnected } as const;
+    const live = { type: 'device.status', devices: synthetic } as const;
+    h.send({ sessionEpoch: 'a', slice: 'devices', sliceSeq: '9007199254740993', event: old });
+    h.send({ sessionEpoch: 'a', slice: 'devices', sliceSeq: '9007199254740994', event: live });
+    h.send(keyboard);
+    read.resolve(snapshot({ watermarks: { devices: '9007199254740993' }, snapshot: { events: [hello, old] } }));
+    await vi.waitFor(() => expect(receive).toHaveBeenCalledTimes(4));
+    h.send({ sessionEpoch: 'a', slice: 'devices', sliceSeq: '9007199254740994', event: live });
+    expect(receive.mock.calls.flat()).toEqual([hello, old, {
+      ...live, devices: { ...synthetic, video: { ...synthetic.video, previewUrl: 'http://bdsp-preview.localhost/live/17' } },
+    }, keyboard]);
+    off();
+    h.send(keyboard);
+    await vi.waitFor(() => expect(h.off).toHaveBeenCalledOnce());
+    expect(receive).toHaveBeenCalledTimes(4);
+  });
+
+  it('按流比较日志、时间轴和录制游标，遇到 Ahead 时替换旧日志窗口', async () => {
+    const h = host();
+    h.invoke.mockResolvedValue(snapshot({ cursors: { log: 100, timeline: 3, recorded: 9 }, events: [hello, log(100)] }));
+    h.registration.resolve(h.off);
+    const receive = vi.fn();
+    const off = new TauriBackend(h.runtime).subscribe(receive);
+    await vi.waitFor(() => expect(receive).toHaveBeenCalledTimes(2));
+    const timeline: BackendEvent = { type: 'timeline', item: { id: 4, runId: 'run', round: 1, ts: 0, phase: 'capture', kind: 'info', text: '捕获' } };
+    const recorded: BackendEvent = { type: 'script.recorded', lines: ['WAIT 100'] };
+    h.send({ sessionEpoch: 'a', cursor: 100, event: log(100) });
+    h.send({ sessionEpoch: 'a', slice: 'run', sliceSeq: 50, cursor: 3, event: timeline });
+    h.send({ sessionEpoch: 'a', cursor: 4, event: timeline });
+    h.send({ sessionEpoch: 'a', cursor: 9, event: recorded });
+    h.send({ sessionEpoch: 'a', cursor: 10, event: recorded });
+    const gap: TauriEvent = { sessionEpoch: 'a', cursor: 2, gap: 'Ahead', event: log(2) };
+    h.send(gap);
+    h.send(log(3));
+    h.send(gap);
+    expect(receive.mock.calls.flat()).toEqual([hello, log(100), timeline, recorded, { type: 'log.reset', entries: [] }, log(2), log(3)]);
+    off();
+  });
+
+  it('收到不同会话时读取新快照，清除旧读模型并忽略迟到旧事件', async () => {
+    const h = host();
+    h.invoke.mockResolvedValueOnce(snapshot({ events: [hello, log(100)] }))
+      .mockResolvedValueOnce(snapshot({ sessionEpoch: 'b', cursors: { log: 1 }, events: [hello, log(1)] }));
+    h.registration.resolve(h.off);
+    const receive = vi.fn();
+    const off = new TauriBackend(h.runtime).subscribe(receive);
+    await vi.waitFor(() => expect(receive).toHaveBeenCalledTimes(2));
+    h.send({ sessionEpoch: 'b', cursor: 2, event: log(2) });
+    await vi.waitFor(() => expect(receive.mock.calls.flat()).toEqual([hello, log(100), { type: 'sync.reset' }, hello, log(1), log(2)]));
+    h.send({ sessionEpoch: 'a', cursor: 101, event: log(101) });
+    expect(h.invoke).toHaveBeenCalledTimes(2);
+    off();
+  });
+
+  it('一个窗口在监听注册期间关闭时不会再拉快照', async () => {
+    const h = host();
+    const stop = new TauriBackend(h.runtime).subscribe(vi.fn());
+    stop();
+    h.registration.resolve(h.off);
+    await vi.waitFor(() => expect(h.off).toHaveBeenCalledOnce());
+    expect(h.invoke).not.toHaveBeenCalled();
+  });
+
+  it('使用按需预览协议并给旧 TID 配置补齐关闭默认值', async () => {
+    const h = host();
+    const frame = { frameId: 40, sourceId: '17', ts: 10, sourceWidth: 1920, sourceHeight: 1080 };
+    const tid: TidConfig = { targets: [], seedConfigId: 'tid.json', range: 100, delay: 0, start: 'capture', loop: { kind: 'once' }, scripts: {} };
+    h.invoke.mockResolvedValueOnce(synthetic).mockResolvedValueOnce(frame).mockResolvedValueOnce({ draftId: '2' })
+      .mockResolvedValueOnce(tid).mockResolvedValueOnce({ ...tid, ocrEnabled: true });
+    const backend = new TauriBackend(h.runtime);
+    expect((await backend.request('devices.list', {})).video.previewUrl).toBe('http://bdsp-preview.localhost/live/17');
+    expect((await backend.request('devices.captureSnapshot', {})).url).toBe('http://bdsp-preview.localhost/pinned/17/40');
+    expect((await backend.request('config.captureTemplate', { configId: starter.id, rect: starter.roi, frameId: 40, sourceId: '17' })).url).toBe('http://bdsp-preview.localhost/draft/2');
+    expect((await backend.request('tid.getConfig', {})).ocrEnabled).toBe(false);
+    expect((await backend.request('tid.getConfig', {})).ocrEnabled).toBe(true);
+  });
+
+  it('御三家可截取模板，Electron 原有锁定仍适用', async () => {
+    const h = host();
+    h.invoke.mockResolvedValueOnce([starter]).mockResolvedValueOnce([{ ...starter, hasTemplate: true, locked: ['template', ...starter.locked!] }]);
+    const backend = new TauriBackend(h.runtime);
+    const previous = getState();
+    try {
+      setState(() => ({ seedConfigs: [] }));
+      const list = await backend.request('config.listSeed', {});
+      setState(() => ({ seedConfigs: list }));
+      await beginSeedEdit('edit', starter.id, 'hunt.seed');
+      const field = () => renderToStaticMarkup(createElement(SeedConfigField, { value: starter.id, scope: 'hunt.seed' }));
+      expect(field()).toContain('data-testid="open-template"');
+      expect(field()).toContain('data-testid="seed-needs-template"');
+      openEyeCanvas('template');
+      expect(getState().framing).toMatchObject({ mode: 'template', locked: false });
+      const oldList = await backend.request('config.listSeed', {});
+      setState(() => ({ seedConfigs: oldList }));
+      await beginSeedEdit('edit', starter.id, 'hunt.seed');
+      expect(field()).not.toContain('data-testid="open-template"');
+    } finally {
+      setState(() => previous);
+    }
+  });
+
+  it('复用 Electron preload 订阅、请求和预览方法，浏览器仍使用样例入口', async () => {
+    const request = vi.fn().mockResolvedValue(disconnected);
+    const openPreview = vi.fn().mockResolvedValue(undefined);
+    const unlisten = vi.fn();
+    const subscribe = vi.fn((receive: (e: BackendEvent) => void) => { receive(hello); return unlisten; });
+    const previous = getState();
+    const backend = createDesktopBackend({ desktop: { request, openPreview, subscribe } } as unknown as Window)!;
+    const stop = connectBackend(backend);
+    try {
+      expect(getState().connected).toBe(true);
+      expect(await backend.request('devices.list', {})).toBe(disconnected);
+      await backend.openPreview();
+      expect(request).toHaveBeenCalledWith('devices.list', {});
+      expect(openPreview).toHaveBeenCalledOnce();
+      expect(createDesktopBackend({ navigator: { userAgent: 'Chrome' } } as Window)).toBeNull();
+    } finally {
+      stop();
+      setState(() => previous);
+    }
+    expect(unlisten).toHaveBeenCalledOnce();
+  });
+});
