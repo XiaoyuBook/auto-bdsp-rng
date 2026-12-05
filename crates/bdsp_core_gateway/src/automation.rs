@@ -31,11 +31,11 @@ use bdsp_automation::{
 use bdsp_config_store::{
     configs::{ConfigStore, HuntConfig, HuntDelay, HuntDelayUpdate, TidConfig},
     delay_store::{DelayStore, DelayStrategy, MultiCandidatePolicy},
-    seed_config::SeedKind,
+    seed_config::{STARTER_ID, SeedKind},
 };
 use bdsp_ledger::{Phase, RoundKey, RoundOutcome, StopCode, StopReport, TaskKind};
 use bdsp_rng::{SeedPair64, generator::TrainerProfile};
-use ecs_assets::ScriptRepository;
+use ecs_assets::{ScriptBundle, ScriptRepository};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use table_and_logs::{LogLevel, LogMessage};
@@ -447,19 +447,54 @@ impl CoreGateway {
         let _edit = self.automation.edit.lock().unwrap();
         let saved = self.config.hunt().map_err(error)?;
         merge_delay_draft(&saved, &mut payload);
-        let config = &payload.config;
+        let effective = effective_hunt_config(payload.config.clone());
+        let config = &effective;
         let devices = self.automation_devices();
         let request = payload.correlation.request(devices.generation);
-        let transition_id = config
-            .extra
-            .get("transitionConfigId")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty());
-        let (scripts, script_errors) = self.freeze_scripts(&config.scripts);
+        let seed_id = if config.starter_auto {
+            STARTER_ID
+        } else {
+            &config.seed_config_id
+        };
+        // 普通配置可能预存过场模板。只有选了过场脚本才冻结和校验该模板。
+        let transition_id = (!config.starter_auto
+            && config
+                .scripts
+                .get("transition")
+                .and_then(Option::as_deref)
+                .is_some_and(|path| !path.trim().is_empty()))
+        .then(|| {
+            config
+                .extra
+                .get("transitionConfigId")
+                .and_then(Value::as_str)
+        })
+        .flatten()
+        .filter(|id| !id.is_empty());
+        let (scripts, script_errors) = if config.starter_auto {
+            let mut record_slot = BTreeMap::new();
+            if let Some(record) = config.scripts.get("record") {
+                record_slot.insert("record".into(), record.clone());
+            }
+            let (mut scripts, mut failures) = self.freeze_scripts(&record_slot);
+            for (slot, script) in managed_starter_scripts() {
+                match script {
+                    Ok(script) => {
+                        scripts.insert(slot.into(), script);
+                    }
+                    Err(error) => {
+                        failures.insert(slot.into(), error.message);
+                    }
+                }
+            }
+            (scripts, failures)
+        } else {
+            self.freeze_scripts(&config.scripts)
+        };
         let assets = HuntAssets {
             scripts,
             script_errors,
-            seed: self.freeze_seed(&config.seed_config_id).ok(),
+            seed: self.freeze_seed(seed_id).ok(),
             transition: transition_id.and_then(|id| self.freeze_seed(id).ok()),
             delay: self
                 .estimate(
@@ -487,6 +522,27 @@ impl CoreGateway {
             existing_seed: assets.existing_seed,
         };
         let mut result = preflight::hunt_preflight(&context);
+        if config.starter_auto {
+            let ready =
+                assets.scripts.contains_key("seed") && assets.scripts.contains_key("reverse");
+            result.items.push(ReadinessCheckItem {
+                id: "starterScripts".into(),
+                label: "御三家脚本".into(),
+                required: true,
+                status: if ready {
+                    ReadinessCheckStatus::Ok
+                } else {
+                    ReadinessCheckStatus::Missing
+                },
+                why: if ready {
+                    "已绑定内置测种和反查脚本"
+                } else {
+                    "内置测种或反查脚本编译失败"
+                }
+                .into(),
+                fix: None,
+            });
+        }
         if assets.scripts.contains_key("reverse") && assets.regions.summary.is_none() {
             result.items.push(ReadinessCheckItem {
                 id: "reverseOcr".into(),
@@ -543,7 +599,7 @@ impl CoreGateway {
                 controller_generation: devices.generation.controller,
                 ocr_regions: assets.regions,
             };
-            HuntRunFrozen::new(&committed, prepared).map_err(error)
+            HuntRunFrozen::new(&effective_hunt_config(committed), prepared).map_err(error)
         })();
         match prepared {
             Ok(frozen) => {
@@ -875,6 +931,33 @@ fn error(cause: impl std::fmt::Display) -> GatewayError {
     GatewayError::from_error(cause)
 }
 
+fn effective_hunt_config(mut config: HuntConfig) -> HuntConfig {
+    // 页面会保留普通定点的同步与逃跑设置，托管配方固定使用无同步且不执行逃跑脚本。
+    if config.starter_auto {
+        config.sync_mode = "off".into();
+        config.escape_continue = false;
+    }
+    config
+}
+
+fn managed_starter_scripts() -> [(&'static str, Result<FrozenScript, WorkflowFailure>); 2] {
+    // 与旧版使用同一份随包脚本，托管配方不从用户覆盖目录重新读取这两个槽位。
+    [
+        (
+            "seed",
+            include_str!("../../../desktop/data/bdsp-starter/seed.ecs"),
+        ),
+        (
+            "reverse",
+            include_str!("../../../desktop/data/bdsp-starter/reverse.ecs"),
+        ),
+    ]
+    .map(|(slot, text)| {
+        let bundle = ScriptBundle::standalone(format!("__builtin__/bdsp-starter/{slot}.ecs"), text);
+        (slot, FrozenScript::compile(&bundle))
+    })
+}
+
 fn bucket(starter: bool) -> &'static str {
     if starter { "starter" } else { "normal" }
 }
@@ -991,7 +1074,7 @@ fn preflight_wire(
             "video" | "easycon" | "deviceGeneration" => "device",
             "seedConfig" | "transitionConfig" | "existingSeed" => "seed",
             "ocr" | "displayTid" | "reverseOcr" => "ocr",
-            "seed" | "tidSeed" | "tidNaming" | "advance" | "shiny" | "reverse" | "transition" | "escape" | "record" => "script",
+            "seed" | "tidSeed" | "tidNaming" | "advance" | "shiny" | "reverse" | "transition" | "escape" | "record" | "starterScripts" => "script",
             _ => "target",
         };
         let mut row = json!({"id": id, "group": group, "label": item.label, "required": item.required, "status": item.status, "why": item.why});
@@ -1005,12 +1088,14 @@ fn preflight_wire(
         let fix = match id {
             "video" => Some(json!({"kind": "connectVideo"})),
             "easycon" => Some(json!({"kind": "connectEasyCon"})),
-            "seedConfig" => hunt.map(|config| config.seed_config_id.as_str()).or_else(|| tid.map(|config| config.seed_config_id.as_str())).map(|id| json!({"kind":"editSeedConfig", "configId": id})),
+            "seedConfig" => hunt.map(|config| if config.starter_auto { STARTER_ID } else { config.seed_config_id.as_str() }).or_else(|| tid.map(|config| config.seed_config_id.as_str())).map(|id| json!({"kind":"editSeedConfig", "configId": id})),
             "transitionConfig" => hunt.and_then(|config| config.extra.get("transitionConfigId")).map(|id| json!({"kind":"editSeedConfig", "configId": id})),
             "existingSeed" => Some(json!({"kind":"enterSeed"})),
             "target" | "targets" => Some(json!({"kind":"addTarget"})),
             "displayTid" => Some(json!({"kind":"openOcr", "region":"displayTid"})),
             "ocr" | "reverseOcr" => Some(json!({"kind":"openOcr"})),
+            "starterScripts" => None,
+            "seed" | "reverse" if hunt.is_some_and(|config| config.starter_auto) => None,
             slot if group == "script" => Some(json!({"kind":"pickScript", "slot":slot})),
             _ => None,
         };
@@ -1043,6 +1128,11 @@ impl AutomationSink for CoreGateway {
                 video_gen,
                 controller_gen,
             } => {
+                let mut last = self.automation.last_preparing.lock().unwrap();
+                if last.as_deref() == Some(run_id.as_str()) {
+                    return;
+                }
+                *last = Some(run_id.clone());
                 json!({"type":"run.preparing", "runId":run_id, "kind":kind, "startPoint":start_point, "loop":loop_mode, "startedAt":started_at, "deviceGeneration":{"video":video_gen,"controller":controller_gen}})
             }
             WorkflowEvent::RunStarted {
@@ -1198,6 +1288,17 @@ impl AutomationSink for CoreGateway {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_starter_scripts_compile() {
+        for (slot, compiled) in managed_starter_scripts() {
+            assert!(
+                compiled.is_ok(),
+                "御三家 {slot} 脚本编译失败：{:?}",
+                compiled.err()
+            );
+        }
+    }
 
     #[test]
     fn readiness_replays_correlations_and_tid_slot_fix() {
