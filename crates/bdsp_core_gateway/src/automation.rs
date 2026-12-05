@@ -18,8 +18,8 @@ use bdsp_automation::{
         StoreRoundConfigProvider,
     },
     ports::{
-        AutomationContext, AutomationSink, CaptureWireMode, NamingStatus, SearchSnapshotKind,
-        WorkflowEvent, WorkflowFailure,
+        AutomationContext, AutomationSink, CaptureWireMode, NamingStatus, RunInfo,
+        SearchSnapshotKind, WorkflowEvent, WorkflowFailure,
     },
     preflight::{
         self, DeviceGeneration, HuntPreflight, PreflightDevices, PreflightRequest, PreflightResult,
@@ -33,7 +33,7 @@ use bdsp_config_store::{
     delay_store::{DelayStore, DelayStrategy, MultiCandidatePolicy},
     seed_config::SeedKind,
 };
-use bdsp_ledger::{Phase, RoundKey};
+use bdsp_ledger::{Phase, RoundKey, RoundOutcome, StopCode, StopReport, TaskKind};
 use bdsp_rng::{SeedPair64, generator::TrainerProfile};
 use ecs_assets::ScriptRepository;
 use serde::Deserialize;
@@ -54,6 +54,7 @@ pub(crate) struct AutomationState {
     edit: Mutex<()>,
     delay: OnceLock<Mutex<DelayStore>>,
     active: Mutex<Option<RunPermit>>,
+    last_preparing: Mutex<Option<String>>,
     last_stopping: Mutex<Option<String>>,
 }
 
@@ -279,7 +280,7 @@ impl CoreGateway {
                 let status = if sample.excluded { "excluded" }
                 else if sample.candidates.is_empty() { "empty" }
                 else if delay.strategy == DelayStrategy::Fixed { "fixed_strategy" }
-                else if sample.candidates.len() > 1 && delay.multi_candidate_policy.unwrap_or_default() == MultiCandidatePolicy::Ignore { "ambiguous" }
+                else if sample.candidates.len() > 1 && (delay.strategy == DelayStrategy::Last || delay.multi_candidate_policy.unwrap_or_default() == MultiCandidatePolicy::Ignore) { "ambiguous" }
                 else {
                     effective += 1;
                     let window = if delay.strategy == DelayStrategy::Last { 1 } else { delay.window };
@@ -463,6 +464,16 @@ impl CoreGateway {
             &self.arbiter,
             StopPlan::default(),
         ))?;
+        let info = RunInfo {
+            kind: if config.starter_auto {
+                TaskKind::Starter
+            } else {
+                TaskKind::Hunt
+            },
+            start_point: config.start,
+            loop_mode: config.loop_mode,
+            started_at: wall_ms(),
+        };
         let prepared = (|| {
             let committed =
                 self.save_hunt_request(&mut ConfigStore::new(&self.config_dir), payload)?;
@@ -486,7 +497,7 @@ impl CoreGateway {
         })();
         match prepared {
             Ok(frozen) => {
-                self.launch_automation(permit, devices.generation, move |gateway, context| {
+                self.launch_automation(permit, devices.generation, info, move |gateway, context| {
                     let store = gateway.delay_store().map_err(WorkflowFailure::script)?;
                     let provider = StoreRoundConfigProvider::new(&gateway.config, store);
                     HuntRunner::new(frozen, &provider).run(context).map(|_| ())
@@ -539,6 +550,12 @@ impl CoreGateway {
             &self.arbiter,
             StopPlan::default(),
         ))?;
+        let info = RunInfo {
+            kind: TaskKind::Tid,
+            start_point: config.start,
+            loop_mode: config.loop_mode,
+            started_at: wall_ms(),
+        };
         let prepared = (|| {
             let config = ConfigStore::new(&self.config_dir)
                 .save_tid(config)
@@ -558,9 +575,11 @@ impl CoreGateway {
             .map_err(error)
         })();
         match prepared {
-            Ok(frozen) => self.launch_automation(permit, devices.generation, move |_, context| {
-                TidRunner.run(context, &frozen).map(|_| ())
-            }),
+            Ok(frozen) => {
+                self.launch_automation(permit, devices.generation, info, move |_, context| {
+                    TidRunner.run(context, &frozen).map(|_| ())
+                })
+            }
             Err(err) => {
                 self.drain_automation_permit(&permit);
                 Err(err)
@@ -642,6 +661,7 @@ impl CoreGateway {
         &self,
         permit: RunPermit,
         generation: DeviceGeneration,
+        info: RunInfo,
         run: impl FnOnce(&CoreGateway, &AutomationContext<'_>) -> Result<(), WorkflowFailure>
         + Send
         + 'static,
@@ -651,11 +671,14 @@ impl CoreGateway {
             return Err(err);
         }
         let id = permit.run_id().to_owned();
-        *self.automation.active.lock().unwrap() = Some(permit.clone());
-        self.sync_activity();
         let gateway = self.clone();
         let worker_permit = permit.clone();
+        let (begin, starting) = std::sync::mpsc::sync_channel(1);
         if let Err(err) = self.spawn("automation-run", move || {
+            // 先让前端收到 Preparing，再开始运行，确保立即停止也能关联同一次任务。
+            if starting.recv().is_err() {
+                return;
+            }
             let generation_now = || gateway.frames.generation();
             let frames: Arc<dyn FrameHub> = gateway.frames.clone();
             let context = AutomationContext {
@@ -684,10 +707,23 @@ impl CoreGateway {
             gateway.sync_activity();
         }) {
             self.drain_automation_permit(&permit);
-            self.automation.active.lock().unwrap().take();
             self.sync_activity();
             return Err(err);
         }
+        {
+            let mut active = self.automation.active.lock().unwrap();
+            *active = Some(permit);
+            self.on_event(WorkflowEvent::RunPreparing {
+                run_id: id.clone(),
+                kind: info.kind,
+                start_point: info.start_point,
+                loop_mode: info.loop_mode,
+                started_at: info.started_at,
+                video_gen: generation.video,
+                controller_gen: generation.controller,
+            });
+        }
+        let _ = begin.send(());
         Ok(json!({"runId": id}))
     }
 
@@ -700,14 +736,67 @@ impl CoreGateway {
     }
 
     fn automation_failed(&self, context: &AutomationContext<'_>, failure: WorkflowFailure) {
-        self.logs.publish(LogMessage::new(
-            wall_ms(),
-            LogLevel::Error,
-            "app",
-            failure.to_string(),
-        ));
-        self.emit(json!({"type":"notice", "tone":"error", "text":failure.to_string()}));
+        let run_id = context.permit.run_id();
+        let snapshot = self.ledger.snapshot();
+        if snapshot
+            .last_terminal()
+            .is_some_and(|event| event.report.key.run_id == run_id)
+        {
+            return;
+        }
+        let stopped = matches!(failure.code, StopCode::User | StopCode::UserStopped);
+        if !stopped {
+            self.logs.publish(LogMessage::new(
+                wall_ms(),
+                LogLevel::Error,
+                "app",
+                failure.to_string(),
+            ));
+            self.emit(json!({"type":"notice", "tone":"error", "text":failure.to_string()}));
+        }
+        let active = snapshot
+            .active()
+            .filter(|round| round.summary.key.run_id == run_id);
+        let key = active.map_or_else(
+            || RoundKey::new(run_id, 0),
+            |round| round.summary.key.clone(),
+        );
+        let report = StopReport {
+            key: key.clone(),
+            phase: active.map_or(Phase::Idle, |round| round.phase),
+            code: failure.code,
+            title: if stopped {
+                "运行已停止"
+            } else {
+                "运行异常结束"
+            }
+            .into(),
+            detail: failure.message,
+            evidence: Vec::new(),
+            candidate_ids: Vec::new(),
+            suggestions: Vec::new(),
+            outcome: None,
+            inputs_stopped: None,
+            controller_neutral: None,
+            candidate_refs: Vec::new(),
+            frame_preserved: None,
+            frame_path: None,
+        };
+        if active.is_some() {
+            let outcome = match failure.code {
+                StopCode::User | StopCode::UserStopped => RoundOutcome::UserStopped,
+                StopCode::DeviceLost => RoundOutcome::DeviceLost,
+                _ => RoundOutcome::ScriptError,
+            };
+            if context.finish_run(&key, outcome, report.clone()).is_ok() {
+                return;
+            }
+        }
+        // 准备阶段尚无账本轮次时，发 UI 终态解除取消状态。
         context.abort_run(failure.code);
+        self.on_event(WorkflowEvent::RunStopped {
+            report: Arc::new(report),
+        });
     }
 
     pub(crate) fn automation_active(&self) -> bool {
@@ -852,11 +941,16 @@ fn preflight_wire(
             "video" | "easycon" | "deviceGeneration" => "device",
             "seedConfig" | "transitionConfig" | "existingSeed" => "seed",
             "ocr" | "displayTid" | "reverseOcr" => "ocr",
-            "seed" | "naming" | "advance" | "shiny" | "reverse" | "transition" | "escape" | "record" => "script",
+            "seed" | "tidSeed" | "tidNaming" | "advance" | "shiny" | "reverse" | "transition" | "escape" | "record" => "script",
             _ => "target",
         };
         let mut row = json!({"id": id, "group": group, "label": item.label, "required": item.required, "status": item.status, "why": item.why});
-        if let Some(reason) = failures.get(id) { row["detail"] = json!(reason); }
+        let asset_slot = match id {
+            "tidSeed" => "seed",
+            "tidNaming" => "naming",
+            _ => id,
+        };
+        if let Some(reason) = failures.get(asset_slot) { row["detail"] = json!(reason); }
         if id == "delay" && let Some(delay) = delay { row["delay"] = json!(delay); }
         let fix = match id {
             "video" => Some(json!({"kind": "connectVideo"})),
@@ -867,8 +961,6 @@ fn preflight_wire(
             "target" | "targets" => Some(json!({"kind":"addTarget"})),
             "displayTid" => Some(json!({"kind":"openOcr", "region":"displayTid"})),
             "ocr" | "reverseOcr" => Some(json!({"kind":"openOcr"})),
-            "seed" if tid.is_some() => Some(json!({"kind":"pickScript", "slot":"tidSeed"})),
-            "naming" => Some(json!({"kind":"pickScript", "slot":"tidNaming"})),
             slot if group == "script" => Some(json!({"kind":"pickScript", "slot":slot})),
             _ => None,
         };
