@@ -825,11 +825,10 @@ impl Dispatch {
             Target::Direction(..) => ManualInputChange::Hat(self.hat()),
         };
         if let (Some(port), Some(stamp)) = (&self.port, self.stamp) {
-            // 共享进程序号，重新打开浮窗后同一连接里的输入序号仍单调递增。
-            static NEXT_EDGE: AtomicU64 = AtomicU64::new(1);
+            // 键盘与页内虚拟手柄共享进程序号，重开浮窗也不会让序号回退。
             let _ = port.manual_channel().submit(ManualInputEdge {
                 connection_generation: stamp.generation,
-                edge_seq: NEXT_EDGE.fetch_add(1, Relaxed),
+                edge_seq: bdsp_core_gateway::next_manual_edge(),
                 observed_at_ms: edge.at_ms,
                 change,
             });
