@@ -10,9 +10,11 @@
 
 ## 测试新版桌面应用
 
-`main` 是正在测试的 Electron 桌面版。拿到 Windows x64 测试包后，在独立目录中保留整包文件，运行 **Auto-BDSP-RNG.exe**。自动定点、御三家全自动和自动 TID 可从相应任务页进入。先在顶部连接视频源与伊机控，再按启动检查配置本轮需要的资源。[桌面版使用指南](docs/USAGE.md) · [QQ 通知设置](docs/QQ_BOT_SETUP.md)
+Rust + Tauri 迁移直接在 `main` 开发，沿用现有 React 界面。迁移期间可继续使用 Electron 测试版。[迁移设计与验收安排](docs/RUST_TAURI_ARCHITECTURE.md)
 
-从源码运行或自行打包，请看[桌面开发与构建说明](desktop/README.md)。只做界面开发时，可以[启动浏览器样例](frontend/README.md)。桌面服务与前端的接口见[后端契约](frontend/BACKEND_CONTRACT.md)。
+拿到 Electron 的 Windows x64 测试包后，在独立目录中保留整包文件，运行 **Auto-BDSP-RNG.exe**。自动定点、御三家全自动和自动 TID 可从相应任务页进入。先在顶部连接视频源与伊机控，再按启动检查配置本轮需要的资源。[桌面版使用指南](docs/USAGE.md) · [QQ 通知设置](docs/QQ_BOT_SETUP.md)
+
+从源码运行或打包 Electron 测试版，可按桌面开发说明操作。只开发界面时可直接启动浏览器样例。[Electron 开发与构建](desktop/README.md) · [前端开发说明](frontend/README.md) · [后端契约](frontend/BACKEND_CONTRACT.md)
 
 ## 反馈与致谢
 
