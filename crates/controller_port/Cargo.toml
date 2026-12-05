@@ -12,5 +12,6 @@ specta = [
 ]
 
 [dependencies]
+serialport = { version = "4.10.1", default-features = false }
 serde.workspace = true
 specta = { workspace = true, optional = true }

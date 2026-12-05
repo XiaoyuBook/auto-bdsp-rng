@@ -2,6 +2,18 @@
 
 use std::fmt;
 
+mod controller;
+mod mock;
+mod protocol;
+mod serial;
+
+pub use controller::{
+    ControllerLease, ControllerOutput, ControllerOutputSubscription, ControllerPort, ManualChannel,
+    ManualTap,
+};
+pub use mock::{MockEasyConTransport, MockWriteGate};
+pub use serial::{SERIAL_TIMEOUT, SerialTransport, SystemSerialTransport};
+
 /// 数字按键。方向键通过 `HatDir` 表示，串口位序由协议编码器负责。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -49,6 +61,7 @@ pub struct StickPos {
 }
 
 impl StickPos {
+    /// 双轴均为原始坐标 `128`，表示摇杆归中。
     pub const CENTER: Self = Self { x: 128, y: 128 };
 }
 
@@ -121,6 +134,7 @@ pub enum NeutralReceipt {
     SerialWrite { connection_generation: u64 },
     /// 支持设备确认的协议已确认本次操作。其他命令的确认不得复用。
     DeviceAck { connection_generation: u64 },
+    /// 归中未能在当前连接内完成，包含失败原因。
     Failed {
         connection_generation: u64,
         error: ControllerError,
@@ -128,6 +142,7 @@ pub enum NeutralReceipt {
 }
 
 impl NeutralReceipt {
+    /// 返回执行归中时的连接代数。失败也保留请求所绑定的旧代。
     pub fn connection_generation(&self) -> u64 {
         match *self {
             Self::SerialWrite {
@@ -144,13 +159,18 @@ impl NeutralReceipt {
     }
 }
 
+/// 控制器传输或控制权操作失败的原因。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ControllerError {
     /// I/O 掉线或请求绑定了旧连接代数。不得向新连接重试旧动作。
     ControllerLost,
+    /// 同一连接里的租约已停止或已释放。
     LeaseExpired,
+    /// 当前控制权被占用，或队列中的动作被归中屏障取消。
     Busy,
+    /// 调用方设定的归中截止时间到期。
     TimedOut,
+    /// 参数无效、端口操作失败，或驱动返回未归类的写入错误。字符串保留诊断详情。
     WriteFailed(String),
 }
 
