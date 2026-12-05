@@ -34,7 +34,8 @@ const DEFAULT_JPEG_QUALITY: u8 = 80;
 // 与草稿池容量相同。这里只保存元数据，PNG 的生命期由配置库维护。
 const MAX_DRAFTS: usize = 16;
 const MAX_IN_FLIGHT: usize = 4;
-const LIVE_WAIT: Duration = Duration::from_millis(1100);
+// 首次 1080p JPEG 转码在低性能设备或调试构建中可能超过 1 秒。
+const LIVE_WAIT: Duration = Duration::from_millis(2500);
 const LIVE_POLL: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy)]
