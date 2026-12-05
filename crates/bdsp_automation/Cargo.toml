@@ -13,3 +13,4 @@ bdsp_config_store = { path = "../bdsp_config_store" }
 bdsp_ledger = { path = "../bdsp_ledger" }
 ecs_runtime = { path = "../ecs_runtime" }
 arbiter = { path = "../arbiter" }
+serde_json.workspace = true
