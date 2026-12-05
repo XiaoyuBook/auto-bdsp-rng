@@ -21,3 +21,6 @@ bdsp_actions = { path = "../bdsp_actions" }
 bdsp_automation = { path = "../bdsp_automation" }
 bdsp_ledger = { path = "../bdsp_ledger" }
 bdsp_core_gateway = { path = "../bdsp_core_gateway" }
+
+[dev-dependencies]
+serde_json.workspace = true
