@@ -1,6 +1,21 @@
 //! 脚本执行、暂停热改与外部输入适配接口。
 
+#![forbid(unsafe_code)]
+
+mod compile;
+mod expr;
+mod recorder;
+mod runtime;
+
 use ecs_assets::ScriptLocation;
+
+pub use compile::{ScriptError, ScriptProgram, compile_bundle, compile_text};
+pub use expr::ScriptValue;
+pub use recorder::ScriptRecorder;
+pub use runtime::{
+    MonotonicClock, RuntimeClock, ScriptExternal, ScriptOutput, ScriptProgress, ScriptRuntime,
+    VirtualClock,
+};
 
 /// 脚本执行器使用的动作。适配器在命令下发前检查它绑定的手柄租约。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -28,6 +43,17 @@ pub trait GamepadSink {
     /// 暂停时有界归中，保留当前租约。重复暂停共享结果，成功后才进入 `Paused`。
     /// 终止时的归中与释放由运行所有者完成。
     fn neutral_for_pause(&mut self) -> Result<(), AdapterError>;
+
+    /// 终态释放原租约的回调，每次运行最多调用一次。默认由外部租约所有者负责释放。
+    /// `attempted_input` 为假时释放不得发送任何报文，`neutral` 为真时无需重复发送归中。
+    /// 若尚未归中，适配器在同一代租约内完成归中和释放。失败返回适配器错误。
+    fn release_after_run(
+        &mut self,
+        _attempted_input: bool,
+        _neutral: bool,
+    ) -> Result<(), AdapterError> {
+        Ok(())
+    }
 }
 
 /// 注入的搜图或文字标签求值器。资源和帧通过实现者获取。
