@@ -1,0 +1,1054 @@
+//! 定点及 TID 网关入口。自动化执行、时钟复核与硬件租约由运行器负责。
+
+use std::{
+    collections::BTreeMap,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+use arbiter::{ReadinessCheckItem, ReadinessCheckStatus, ReadinessDecision, RunPermit, StopPlan};
+use bdsp_actions::{
+    blink::{BlinkCaptureConfig, BlinkEntryMode},
+    ocr_panels::{NotesRegions, SummaryRegions, TextInk, TextRegion},
+};
+use bdsp_automation::{
+    hunt::{
+        HuntOcrRegions, HuntPreparation, HuntRunFrozen, HuntRunner, HuntSeedTemplate,
+        StoreRoundConfigProvider,
+    },
+    ports::{
+        AutomationContext, AutomationSink, CaptureWireMode, NamingStatus, SearchSnapshotKind,
+        WorkflowEvent, WorkflowFailure,
+    },
+    preflight::{
+        self, DeviceGeneration, HuntPreflight, PreflightDevices, PreflightRequest, PreflightResult,
+        TemplateReadiness, TidPreflight,
+    },
+    scripts::{FrozenScript, FrozenScripts},
+    tid::{TidRunFrozen, TidRunner, TidVerification},
+};
+use bdsp_config_store::{
+    configs::{ConfigStore, HuntConfig, HuntDelay, HuntDelayUpdate, TidConfig},
+    delay_store::{DelayStore, DelayStrategy, MultiCandidatePolicy},
+    seed_config::SeedKind,
+};
+use bdsp_ledger::{Phase, RoundKey};
+use bdsp_rng::{SeedPair64, generator::TrainerProfile};
+use ecs_assets::ScriptRepository;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use table_and_logs::{LogLevel, LogMessage};
+use video_hub::{FrameHub, RectPx};
+use vision_ops::pixel::Rect;
+
+use crate::data::{
+    candidate_wire, progress_wire, round_summary_wire, stop_report_wire, timeline_wire,
+};
+use crate::{CoreGateway, GatewayError, decode, encode, wall_ms};
+
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub(crate) struct AutomationState {
+    edit: Mutex<()>,
+    delay: OnceLock<Mutex<DelayStore>>,
+    active: Mutex<Option<RunPermit>>,
+    last_stopping: Mutex<Option<String>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Correlation {
+    request_id: Option<String>,
+    config_revision: Option<u64>,
+    device_generation: Option<GenerationWire>,
+}
+
+#[derive(Deserialize)]
+struct GenerationWire {
+    video: u64,
+    controller: u64,
+}
+
+impl Correlation {
+    fn request(&self, current: DeviceGeneration) -> PreflightRequest {
+        PreflightRequest {
+            request_id: self.request_id.clone(),
+            config_revision: self.config_revision,
+            device_generation: Some(
+                self.device_generation
+                    .as_ref()
+                    .map_or(current, |requested| DeviceGeneration {
+                        video: requested.video,
+                        controller: requested.controller,
+                    }),
+            ),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HuntRequest {
+    config: HuntConfig,
+    #[serde(default)]
+    starter_delay_updates: BTreeMap<u32, HuntDelay>,
+    #[serde(default)]
+    delay_updates: Vec<HuntDelayUpdate>,
+    #[serde(flatten)]
+    correlation: Correlation,
+}
+
+#[derive(Deserialize)]
+struct TidRequest {
+    config: TidConfig,
+    #[serde(flatten)]
+    correlation: Correlation,
+}
+
+#[derive(Deserialize)]
+struct DelayPageRequest {
+    species: u32,
+    #[serde(default)]
+    starter: bool,
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+    delay: Option<HuntDelay>,
+}
+
+struct HuntAssets {
+    scripts: FrozenScripts,
+    script_errors: BTreeMap<String, String>,
+    seed: Option<(SeedKind, HuntSeedTemplate)>,
+    transition: Option<(SeedKind, HuntSeedTemplate)>,
+    delay: Option<HuntDelay>,
+    regions: HuntOcrRegions,
+    existing_seed: Option<(SeedPair64, u64)>,
+}
+
+impl CoreGateway {
+    pub(crate) fn request_automation(
+        &self,
+        command: &str,
+        payload: Value,
+    ) -> Result<Value, GatewayError> {
+        match command {
+            "hunt.getConfig" => encode(self.hunt_config_wire(self.config.hunt().map_err(error)?)?),
+            "hunt.saveConfig" => {
+                let _edit = self.automation.edit.lock().unwrap();
+                let mut store = ConfigStore::new(&self.config_dir);
+                let saved = if let Some(update) = payload.get("delayUpdate") {
+                    store
+                        .update_hunt_delay(decode(update.clone())?)
+                        .map_err(error)?
+                } else {
+                    self.save_hunt_request(&mut store, decode(payload)?)?
+                };
+                let saved = self.hunt_config_wire(saved)?;
+                self.emit_current_delay(saved.target.species, saved.starter_auto, "strategy")?;
+                encode(saved)
+            }
+            "hunt.delaySamples" => self.delay_samples(decode(payload)?),
+            "hunt.setDelaySampleExcluded" => self.set_delay_excluded(payload),
+            "hunt.clearDelaySamples" => self.clear_delay_samples(payload),
+            "hunt.preflight" => self.hunt_preflight_route(decode(payload)?, false),
+            "hunt.start" => self.hunt_preflight_route(decode(payload)?, true),
+            "tid.getConfig" => encode(self.config.tid().map_err(error)?),
+            "tid.saveConfig" => {
+                let _edit = self.automation.edit.lock().unwrap();
+                let request: TidRequest = decode(payload)?;
+                ConfigStore::new(&self.config_dir)
+                    .save_tid(request.config)
+                    .map_err(error)?;
+                Ok(Value::Null)
+            }
+            "tid.preflight" => self.tid_preflight_route(decode(payload)?, false),
+            "tid.start" => self.tid_preflight_route(decode(payload)?, true),
+            "task.stop" => {
+                let id = payload
+                    .get("runId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| GatewayError::new("缺少运行编号"))?;
+                self.stop_automation(Some(id));
+                Ok(Value::Null)
+            }
+            _ => Err(GatewayError::coded("UNKNOWN_COMMAND", command)),
+        }
+    }
+
+    fn delay_store(&self) -> Result<&Mutex<DelayStore>, GatewayError> {
+        if let Some(store) = self.automation.delay.get() {
+            return Ok(store);
+        }
+        let store = DelayStore::open(&self.config_dir).map_err(error)?;
+        Ok(self.automation.delay.get_or_init(|| Mutex::new(store)))
+    }
+
+    fn save_hunt_request(
+        &self,
+        store: &mut ConfigStore,
+        request: HuntRequest,
+    ) -> Result<HuntConfig, GatewayError> {
+        let mut config = request.config;
+        let mut starters = request.starter_delay_updates;
+        // 先校验全部策略，避免坏草稿导致此前的策略已写盘。
+        for update in &request.delay_updates {
+            if !(1..=493).contains(&update.species)
+                || (update.starter && ![387, 390, 393].contains(&update.species))
+            {
+                return Err(GatewayError::new("Delay 配置的物种无效"));
+            }
+            update.delay.strategy_config().map_err(error)?;
+            if update.starter {
+                starters.insert(update.species, update.delay.clone());
+            } else {
+                config
+                    .delays_by_species
+                    .insert(update.species, update.delay.clone());
+            }
+        }
+        let mut saved = store.save_hunt(config, &starters).map_err(error)?;
+        for update in request
+            .delay_updates
+            .into_iter()
+            .filter(|update| !update.starter)
+        {
+            saved = store.update_hunt_delay(update).map_err(error)?;
+        }
+        Ok(saved)
+    }
+
+    fn hunt_config_wire(&self, mut config: HuntConfig) -> Result<HuntConfig, GatewayError> {
+        let species = config.target.species;
+        config.delay = self.estimate(species, false, pick_delay(&config, species, false))?;
+        if config.starter_auto {
+            let delay = self.estimate(species, true, pick_delay(&config, species, true))?;
+            config.extra.insert("starterDelay".into(), encode(delay)?);
+        }
+        Ok(config)
+    }
+
+    fn estimate(
+        &self,
+        species: u32,
+        starter: bool,
+        mut delay: HuntDelay,
+    ) -> Result<HuntDelay, GatewayError> {
+        let store = self.delay_store()?.lock().unwrap();
+        delay.next_estimate = delay
+            .strategy_config()
+            .map_err(error)?
+            .estimate(
+                store
+                    .legacy_baseline(species)
+                    .into_iter()
+                    .flat_map(|baseline| &baseline.samples)
+                    .chain(store.mode_samples(species, bucket(starter))),
+                delay.recommended_base,
+            )
+            .map_err(error)?;
+        Ok(delay)
+    }
+
+    fn delay_samples(&self, request: DelayPageRequest) -> Result<Value, GatewayError> {
+        let config = self.config.hunt().map_err(error)?;
+        let delay = self.estimate(
+            request.species,
+            request.starter,
+            request
+                .delay
+                .unwrap_or_else(|| pick_delay(&config, request.species, request.starter)),
+        )?;
+        let store = self.delay_store()?.lock().unwrap();
+        let samples: Vec<_> = store
+            .mode_samples(request.species, bucket(request.starter))
+            .iter()
+            .rev()
+            .chain(
+                store
+                    .legacy_baseline(request.species)
+                    .into_iter()
+                    .flat_map(|baseline| baseline.samples.iter().rev()),
+            )
+            .collect();
+        let mut effective = 0usize;
+        let rows: Vec<_> = samples.iter().enumerate().take(request.offset.saturating_add(request.limit.unwrap_or(100).clamp(1, 500)))
+            .filter_map(|(index, sample)| {
+                let status = if sample.excluded { "excluded" }
+                else if sample.candidates.is_empty() { "empty" }
+                else if delay.strategy == DelayStrategy::Fixed { "fixed_strategy" }
+                else if sample.candidates.len() > 1 && delay.multi_candidate_policy.unwrap_or_default() == MultiCandidatePolicy::Ignore { "ambiguous" }
+                else {
+                    effective += 1;
+                    let window = if delay.strategy == DelayStrategy::Last { 1 } else { delay.window };
+                    if effective > window { "outside_window" } else { "used" }
+                };
+                (index >= request.offset).then(|| json!({"round": sample.round_number, "observedAt": sample.observed_at.as_deref().unwrap_or_default(), "candidates": sample.candidates, "excluded": sample.excluded, "status": status}))
+            }).collect();
+        Ok(json!({"rows": rows, "total": samples.len(), "delay": delay}))
+    }
+
+    fn set_delay_excluded(&self, _payload: Value) -> Result<Value, GatewayError> {
+        Err(GatewayError::coded(
+            "DELAY_EDIT_UNAVAILABLE",
+            "当前样本仓库不支持修改排除状态",
+        ))
+    }
+
+    fn clear_delay_samples(&self, _payload: Value) -> Result<Value, GatewayError> {
+        Err(GatewayError::coded(
+            "DELAY_EDIT_UNAVAILABLE",
+            "当前样本仓库不支持清除观测样本",
+        ))
+    }
+
+    fn emit_current_delay(
+        &self,
+        species: u32,
+        starter: bool,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        let config = self.config.hunt().map_err(error)?;
+        let delay = self.estimate(species, starter, pick_delay(&config, species, starter))?;
+        self.emit(json!({"type": "delay.estimate", "species": species, "nextEstimate": delay.next_estimate, "reason": reason}));
+        Ok(())
+    }
+
+    fn automation_devices(&self) -> PreflightDevices {
+        let video = self.frames.generation();
+        let controller = self.controller.output();
+        PreflightDevices {
+            generation: DeviceGeneration {
+                video,
+                controller: controller.connection_generation,
+            },
+            video_size: self
+                .frames
+                .latest(video)
+                .ok()
+                .map(|frame| (frame.width, frame.height)),
+            controller_ready: controller.baud_rate.is_some(),
+            ocr_ready: self.ocr.is_some(),
+        }
+    }
+
+    fn freeze_scripts(
+        &self,
+        paths: &BTreeMap<String, Option<String>>,
+    ) -> (FrozenScripts, BTreeMap<String, String>) {
+        let repo =
+            ScriptRepository::new(&self.scripts_dir, self.config_dir.join("script-overrides"));
+        let mut scripts = FrozenScripts::new();
+        let mut errors = BTreeMap::new();
+        for (slot, path) in paths.iter().filter_map(|(slot, path)| {
+            path.as_deref()
+                .filter(|path| !path.is_empty())
+                .map(|path| (slot, path))
+        }) {
+            match repo
+                .bundle(path)
+                .map_err(error)
+                .and_then(|bundle| FrozenScript::compile(&bundle).map_err(error))
+            {
+                Ok(script) => {
+                    scripts.insert(slot.clone(), script);
+                }
+                Err(reason) => {
+                    errors.insert(slot.clone(), reason.message);
+                }
+            }
+        }
+        (scripts, errors)
+    }
+
+    fn freeze_seed(&self, id: &str) -> Result<(SeedKind, HuntSeedTemplate), GatewayError> {
+        let resolved = self.resolve_seed(id, false)?;
+        let config = resolved.config;
+        let region = Rect {
+            x: config.roi.x,
+            y: config.roi.y,
+            width: config.roi.w,
+            height: config.roi.h,
+        };
+        Ok((
+            config.kind,
+            HuntSeedTemplate {
+                template: resolved.template,
+                capture: BlinkCaptureConfig {
+                    region,
+                    threshold: config.threshold,
+                    entry: BlinkEntryMode::Automated,
+                    timeout_ms: 120_000,
+                },
+                npc: u8::try_from(config.npc).map_err(error)?,
+                one_pk_npc: config.one_pk_npc,
+            },
+        ))
+    }
+
+    fn hunt_preflight_route(
+        &self,
+        mut payload: HuntRequest,
+        start: bool,
+    ) -> Result<Value, GatewayError> {
+        let _edit = self.automation.edit.lock().unwrap();
+        let saved = self.config.hunt().map_err(error)?;
+        merge_delay_draft(&saved, &mut payload);
+        let config = &payload.config;
+        let devices = self.automation_devices();
+        let request = payload.correlation.request(devices.generation);
+        let transition_id = config
+            .extra
+            .get("transitionConfigId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        let (scripts, script_errors) = self.freeze_scripts(&config.scripts);
+        let assets = HuntAssets {
+            scripts,
+            script_errors,
+            seed: self.freeze_seed(&config.seed_config_id).ok(),
+            transition: transition_id.and_then(|id| self.freeze_seed(id).ok()),
+            delay: self
+                .estimate(
+                    config.target.species,
+                    config.starter_auto,
+                    pick_delay(config, config.target.species, config.starter_auto),
+                )
+                .ok(),
+            regions: self.hunt_regions(devices.video_size)?,
+            existing_seed: existing_seed(config),
+        };
+        let profile = TrainerProfile::default();
+        let context = HuntPreflight {
+            request: &request,
+            devices,
+            config,
+            version: profile.version,
+            template: assets.seed.as_ref().map(template_readiness),
+            transition_template: assets.transition.as_ref().map(template_readiness),
+            scripts: &assets.scripts,
+            estimated_delay: assets
+                .delay
+                .as_ref()
+                .map(|delay| i64::from(delay.next_estimate)),
+            existing_seed: assets.existing_seed,
+        };
+        let mut result = preflight::hunt_preflight(&context);
+        if assets.scripts.contains_key("reverse") && assets.regions.summary.is_none() {
+            result.items.push(ReadinessCheckItem {
+                id: "reverseOcr".into(),
+                label: "反查 OCR".into(),
+                required: true,
+                status: ReadinessCheckStatus::Missing,
+                why: "请标定性格、个性和六项能力区域".into(),
+                fix: Some("openOcr".into()),
+            });
+        }
+        let wire = preflight_wire(
+            &result,
+            Some(config),
+            None,
+            assets.delay.as_ref(),
+            &assets.script_errors,
+        );
+        if !start {
+            return Ok(wire);
+        }
+        require_ready(&result)?;
+        self.require_idle_automation()?;
+        let permit = admission(preflight::prepare_hunt(
+            &context,
+            &self.arbiter,
+            StopPlan::default(),
+        ))?;
+        let prepared = (|| {
+            let committed =
+                self.save_hunt_request(&mut ConfigStore::new(&self.config_dir), payload)?;
+            let rounds = StoreRoundConfigProvider::new(&self.config, self.delay_store()?);
+            let first_round = rounds.freeze_first_round(&committed).map_err(error)?;
+            let prepared = HuntPreparation {
+                scripts: assets.scripts,
+                seed: assets
+                    .seed
+                    .ok_or_else(|| GatewayError::new("缺少测种模板"))?
+                    .1,
+                transition: assets.transition.map(|(_, template)| template),
+                profile,
+                first_round,
+                existing_seed: assets.existing_seed,
+                video_generation: devices.generation.video,
+                controller_generation: devices.generation.controller,
+                ocr_regions: assets.regions,
+            };
+            HuntRunFrozen::new(&committed, prepared).map_err(error)
+        })();
+        match prepared {
+            Ok(frozen) => {
+                self.launch_automation(permit, devices.generation, move |gateway, context| {
+                    let store = gateway.delay_store().map_err(WorkflowFailure::script)?;
+                    let provider = StoreRoundConfigProvider::new(&gateway.config, store);
+                    HuntRunner::new(frozen, &provider).run(context).map(|_| ())
+                })
+            }
+            Err(err) => {
+                self.drain_automation_permit(&permit);
+                Err(err)
+            }
+        }
+    }
+
+    fn tid_preflight_route(&self, payload: TidRequest, start: bool) -> Result<Value, GatewayError> {
+        let _edit = self.automation.edit.lock().unwrap();
+        let config = payload.config;
+        let devices = self.automation_devices();
+        let request = payload.correlation.request(devices.generation);
+        let seed = self.freeze_seed(&config.seed_config_id).ok();
+        let (mut scripts, failures) = self.freeze_scripts(&config.scripts);
+        let ocr = if config.ocr_enabled {
+            self.ocr_pixels(devices.video_size)?
+                .get("displayTid")
+                .copied()
+                .map(TidVerification::new)
+        } else {
+            None
+        };
+        let context = TidPreflight {
+            request: &request,
+            devices,
+            config: &config,
+            template: seed.as_ref().map(template_readiness),
+            scripts: &scripts,
+            ocr_region_ready: ocr.is_some(),
+        };
+        let result = preflight::tid_preflight(&context);
+        if !start {
+            return Ok(preflight_wire(
+                &result,
+                None,
+                Some(&config),
+                None,
+                &failures,
+            ));
+        }
+        require_ready(&result)?;
+        self.require_idle_automation()?;
+        let permit = admission(preflight::prepare_tid(
+            &context,
+            &self.arbiter,
+            StopPlan::default(),
+        ))?;
+        let prepared = (|| {
+            let config = ConfigStore::new(&self.config_dir)
+                .save_tid(config)
+                .map_err(error)?;
+            let (_, seed) = seed.ok_or_else(|| GatewayError::new("缺少 TID 测种模板"))?;
+            let naming = scripts
+                .remove("naming")
+                .ok_or_else(|| GatewayError::new("缺少取名脚本"))?;
+            TidRunFrozen::new(
+                config,
+                seed.template,
+                seed.capture,
+                scripts.remove("seed"),
+                naming,
+                ocr,
+            )
+            .map_err(error)
+        })();
+        match prepared {
+            Ok(frozen) => self.launch_automation(permit, devices.generation, move |_, context| {
+                TidRunner.run(context, &frozen).map(|_| ())
+            }),
+            Err(err) => {
+                self.drain_automation_permit(&permit);
+                Err(err)
+            }
+        }
+    }
+
+    fn ocr_pixels(
+        &self,
+        size: Option<(u32, u32)>,
+    ) -> Result<BTreeMap<String, RectPx>, GatewayError> {
+        let Some((width, height)) = size else {
+            return Ok(BTreeMap::new());
+        };
+        Ok(self
+            .config
+            .ocr_regions(Some((width, height)))
+            .map_err(error)?
+            .into_iter()
+            .filter_map(|(name, region)| {
+                let r = region.rect;
+                (r.w > 0 && r.h > 0).then_some((
+                    name,
+                    RectPx {
+                        x: r.x,
+                        y: r.y,
+                        w: r.w,
+                        h: r.h,
+                    },
+                ))
+            })
+            .collect())
+    }
+
+    fn hunt_regions(&self, size: Option<(u32, u32)>) -> Result<HuntOcrRegions, GatewayError> {
+        let pixels = self.ocr_pixels(size)?;
+        let summary = (|| {
+            let line = |name| {
+                pixels.get(name).copied().map(|region| TextRegion {
+                    region,
+                    ink: TextInk::Red,
+                })
+            };
+            let notes = NotesRegions {
+                panel: None,
+                nature: Some(line("nature")?),
+                characteristic: Some(line("characteristic")?),
+            };
+            Some(SummaryRegions {
+                notes,
+                stats: [
+                    *pixels.get("hp")?,
+                    *pixels.get("atk")?,
+                    *pixels.get("def")?,
+                    *pixels.get("spa")?,
+                    *pixels.get("spd")?,
+                    *pixels.get("spe")?,
+                ],
+                ability: None,
+                gender: None,
+                shiny_mark: None,
+            })
+        })();
+        Ok(HuntOcrRegions {
+            dialog: pixels.get("shinyDialog").copied(),
+            starter_battle: pixels.get("starterBattle").copied(),
+            summary,
+        })
+    }
+
+    fn require_idle_automation(&self) -> Result<(), GatewayError> {
+        if self.automation.active.lock().unwrap().is_some() || self.stopping() {
+            return Err(GatewayError::coded("RUN_BUSY", "自动化仍在运行或收尾"));
+        }
+        Ok(())
+    }
+
+    fn launch_automation(
+        &self,
+        permit: RunPermit,
+        generation: DeviceGeneration,
+        run: impl FnOnce(&CoreGateway, &AutomationContext<'_>) -> Result<(), WorkflowFailure>
+        + Send
+        + 'static,
+    ) -> Result<Value, GatewayError> {
+        if let Err(err) = self.takeover() {
+            self.drain_automation_permit(&permit);
+            return Err(err);
+        }
+        let id = permit.run_id().to_owned();
+        *self.automation.active.lock().unwrap() = Some(permit.clone());
+        self.sync_activity();
+        let gateway = self.clone();
+        let worker_permit = permit.clone();
+        if let Err(err) = self.spawn("automation-run", move || {
+            let generation_now = || gateway.frames.generation();
+            let frames: Arc<dyn FrameHub> = gateway.frames.clone();
+            let context = AutomationContext {
+                permit: &worker_permit,
+                slot: &gateway.arbiter,
+                clock: &gateway.clock,
+                wall_now_ms: &wall_ms,
+                frame_hub: &frames,
+                video_generation: &generation_now,
+                expected_video_gen: generation.video,
+                controller: &gateway.controller,
+                expected_controller_gen: generation.controller,
+                ocr: gateway.ocr.as_ref(),
+                ledger: &gateway.ledger,
+                sink: &gateway,
+                sleeper: None,
+            };
+            match catch_unwind(AssertUnwindSafe(|| run(&gateway, &context))) {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => gateway.automation_failed(&context, err),
+                Err(_) => gateway
+                    .automation_failed(&context, WorkflowFailure::script("自动化工作线程异常终止")),
+            }
+            gateway.drain_automation_permit(&worker_permit);
+            gateway.automation.active.lock().unwrap().take();
+            gateway.sync_activity();
+        }) {
+            self.drain_automation_permit(&permit);
+            self.automation.active.lock().unwrap().take();
+            self.sync_activity();
+            return Err(err);
+        }
+        Ok(json!({"runId": id}))
+    }
+
+    fn drain_automation_permit(&self, permit: &RunPermit) {
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        // 运行器与脚本租约自身归中。这里的兜底排空不追加串口报文，避免覆盖保护停机现场。
+        if let Some(ticket) = self.arbiter.request_stop(permit, deadline) {
+            ticket.wait_until(deadline);
+        }
+    }
+
+    fn automation_failed(&self, context: &AutomationContext<'_>, failure: WorkflowFailure) {
+        self.logs.publish(LogMessage::new(
+            wall_ms(),
+            LogLevel::Error,
+            "app",
+            failure.to_string(),
+        ));
+        self.emit(json!({"type":"notice", "tone":"error", "text":failure.to_string()}));
+        context.abort_run(failure.code);
+    }
+
+    pub(crate) fn automation_active(&self) -> bool {
+        self.automation.active.lock().unwrap().is_some()
+    }
+
+    pub(crate) fn stop_automation_current(&self) {
+        self.stop_automation(None);
+    }
+
+    fn stop_automation(&self, id: Option<&str>) {
+        let permit = self.automation.active.lock().unwrap().clone();
+        if let Some(permit) = permit.filter(|permit| id.is_none_or(|id| permit.run_id() == id)) {
+            self.on_event(WorkflowEvent::RunStopping {
+                run_id: permit.run_id().to_owned(),
+                by_user: true,
+            });
+            self.arbiter
+                .request_stop(&permit, Instant::now() + STOP_TIMEOUT);
+            self.sync_activity();
+        }
+    }
+}
+
+fn error(cause: impl std::fmt::Display) -> GatewayError {
+    GatewayError::from_error(cause)
+}
+
+fn bucket(starter: bool) -> &'static str {
+    if starter { "starter" } else { "normal" }
+}
+
+fn pick_delay(config: &HuntConfig, species: u32, starter: bool) -> HuntDelay {
+    let ordinary = config.delays_by_species.get(&species).or_else(|| {
+        (config.delay_species == Some(species)
+            || (config.target.species == species
+                && config.delay_species.is_none()
+                && config.delay != HuntDelay::default()))
+        .then_some(&config.delay)
+    });
+    if starter {
+        config
+            .starter_delays_by_species
+            .get(&species)
+            .or(ordinary)
+            .cloned()
+            .unwrap_or_else(|| HuntDelay {
+                base: 66,
+                next_estimate: 66,
+                ..HuntDelay::default()
+            })
+    } else {
+        ordinary.cloned().unwrap_or_default()
+    }
+}
+
+fn merge_delay_draft(saved: &HuntConfig, request: &mut HuntRequest) {
+    // 已保存的策略优先于页面里的旧副本，只有显式草稿更新可以覆盖。
+    request
+        .config
+        .delays_by_species
+        .extend(saved.delays_by_species.clone());
+    request
+        .config
+        .starter_delays_by_species
+        .extend(saved.starter_delays_by_species.clone());
+    request
+        .config
+        .starter_delays_by_species
+        .extend(request.starter_delay_updates.clone());
+    for update in &request.delay_updates {
+        let table = if update.starter {
+            &mut request.config.starter_delays_by_species
+        } else {
+            &mut request.config.delays_by_species
+        };
+        table.insert(update.species, update.delay.clone());
+    }
+}
+
+fn existing_seed(config: &HuntConfig) -> Option<(SeedPair64, u64)> {
+    let seed = config.extra.get("existingSeed")?;
+    let word = |name| {
+        let text = seed.get(name)?.as_str()?.trim();
+        u64::from_str_radix(
+            text.strip_prefix("0x")
+                .or_else(|| text.strip_prefix("0X"))
+                .unwrap_or(text),
+            16,
+        )
+        .ok()
+    };
+    let (s0, s1) = (word("seed0")?, word("seed1")?);
+    (s0 != 0 || s1 != 0).then_some((SeedPair64(s0, s1), seed.get("adv")?.as_u64()?))
+}
+
+fn template_readiness((kind, template): &(SeedKind, HuntSeedTemplate)) -> TemplateReadiness<'_> {
+    TemplateReadiness {
+        kind: *kind,
+        template: &template.template,
+        capture: template.capture,
+    }
+}
+
+fn require_ready(result: &PreflightResult) -> Result<(), GatewayError> {
+    if result.ready() {
+        Ok(())
+    } else {
+        Err(missing_required(&result.items))
+    }
+}
+
+fn missing_required(items: &[ReadinessCheckItem]) -> GatewayError {
+    let details = items
+        .iter()
+        .filter(|item| item.required && item.status == ReadinessCheckStatus::Missing)
+        .map(|item| format!("{}：{}", item.label, item.why))
+        .collect::<Vec<_>>()
+        .join("；");
+    GatewayError::coded("PREFLIGHT_BLOCKED", details)
+}
+
+fn admission(decision: ReadinessDecision) -> Result<RunPermit, GatewayError> {
+    decision.admission.map_err(|rejection| match rejection {
+        arbiter::ReadinessRejection::MissingRequired => missing_required(&decision.items),
+        arbiter::ReadinessRejection::Admission(err) => {
+            GatewayError::coded("RUN_BUSY", format!("无法取得自动化槽位：{err:?}"))
+        }
+    })
+}
+
+fn preflight_wire(
+    result: &PreflightResult,
+    hunt: Option<&HuntConfig>,
+    tid: Option<&TidConfig>,
+    delay: Option<&HuntDelay>,
+    failures: &BTreeMap<String, String>,
+) -> Value {
+    let items: Vec<_> = result.items.iter().map(|item| {
+        let id = item.id.as_str();
+        let group = match id {
+            "video" | "easycon" | "deviceGeneration" => "device",
+            "seedConfig" | "transitionConfig" | "existingSeed" => "seed",
+            "ocr" | "displayTid" | "reverseOcr" => "ocr",
+            "seed" | "naming" | "advance" | "shiny" | "reverse" | "transition" | "escape" | "record" => "script",
+            _ => "target",
+        };
+        let mut row = json!({"id": id, "group": group, "label": item.label, "required": item.required, "status": item.status, "why": item.why});
+        if let Some(reason) = failures.get(id) { row["detail"] = json!(reason); }
+        if id == "delay" && let Some(delay) = delay { row["delay"] = json!(delay); }
+        let fix = match id {
+            "video" => Some(json!({"kind": "connectVideo"})),
+            "easycon" => Some(json!({"kind": "connectEasyCon"})),
+            "seedConfig" => hunt.map(|config| config.seed_config_id.as_str()).or_else(|| tid.map(|config| config.seed_config_id.as_str())).map(|id| json!({"kind":"editSeedConfig", "configId": id})),
+            "transitionConfig" => hunt.and_then(|config| config.extra.get("transitionConfigId")).map(|id| json!({"kind":"editSeedConfig", "configId": id})),
+            "existingSeed" => Some(json!({"kind":"enterSeed"})),
+            "target" | "targets" => Some(json!({"kind":"addTarget"})),
+            "displayTid" => Some(json!({"kind":"openOcr", "region":"displayTid"})),
+            "ocr" | "reverseOcr" => Some(json!({"kind":"openOcr"})),
+            "seed" if tid.is_some() => Some(json!({"kind":"pickScript", "slot":"tidSeed"})),
+            "naming" => Some(json!({"kind":"pickScript", "slot":"tidNaming"})),
+            slot if group == "script" => Some(json!({"kind":"pickScript", "slot":slot})),
+            _ => None,
+        };
+        if item.status != ReadinessCheckStatus::Ok && let Some(fix) = fix { row["fix"] = fix; }
+        row
+    }).collect();
+    let mut projection = json!({"items": items});
+    if let Some(id) = &result.request_id {
+        projection["requestId"] = json!(id);
+    }
+    if let Some(revision) = result.config_revision {
+        projection["configRevision"] = json!(revision);
+    }
+    if let Some(generation) = result.device_generation {
+        projection["deviceGeneration"] =
+            json!({"video": generation.video, "controller": generation.controller});
+    }
+    projection
+}
+
+impl AutomationSink for CoreGateway {
+    fn on_event(&self, event: WorkflowEvent) {
+        let wire = match event {
+            WorkflowEvent::RunPreparing {
+                run_id,
+                kind,
+                start_point,
+                loop_mode,
+                started_at,
+                video_gen,
+                controller_gen,
+            } => {
+                json!({"type":"run.preparing", "runId":run_id, "kind":kind, "startPoint":start_point, "loop":loop_mode, "startedAt":started_at, "deviceGeneration":{"video":video_gen,"controller":controller_gen}})
+            }
+            WorkflowEvent::RunStarted {
+                run_id,
+                kind,
+                start_point,
+                loop_mode,
+                started_at,
+            } => {
+                json!({"type":"run.started", "runId":run_id, "kind":kind, "startPoint":start_point, "loop":loop_mode, "startedAt":started_at})
+            }
+            WorkflowEvent::RoundStarted { summary } => {
+                json!({"type":"round.started", "summary":round_summary_wire(&summary)})
+            }
+            WorkflowEvent::RoundUpdated { summary } => {
+                json!({"type":"round.updated", "summary":round_summary_wire(&summary)})
+            }
+            WorkflowEvent::PhaseChanged {
+                key,
+                phase,
+                label,
+                attempt,
+                of,
+            } => {
+                let mut event = json!({"type":"phase", "runId":key.run_id, "round":key.round, "phase":phase, "label":label});
+                if let Some(attempt) = attempt {
+                    event["attempt"] = json!(attempt);
+                }
+                if let Some(of) = of {
+                    event["of"] = json!(of);
+                }
+                event
+            }
+            WorkflowEvent::CaptureProgress {
+                key,
+                done,
+                total,
+                mode,
+            } => {
+                json!({"type":"capture.progress", "runId":key.run_id, "round":key.round, "done":done, "total":total, "mode":match mode { CaptureWireMode::Seed=>"seed", CaptureWireMode::Tid=>"tid", CaptureWireMode::Correction=>"correction" }})
+            }
+            WorkflowEvent::SearchSnapshotPublished { snapshot } => {
+                let mut wire = json!({"runId":snapshot.run_id, "round":snapshot.round, "snapshotId":snapshot.snapshot_id, "seedEpoch":snapshot.seed_epoch,
+                    "kind":match snapshot.kind { SearchSnapshotKind::Initial=>"initial", SearchSnapshotKind::Refilter=>"refilter", SearchSnapshotKind::Reseed=>"reseed", SearchSnapshotKind::Legacy=>"legacy" },
+                    "createdAt":snapshot.created_at, "status":snapshot.status, "rawCount":snapshot.raw_count, "reachableCount":snapshot.reachable_count});
+                if let Some(reason) = snapshot.reason {
+                    wire["reason"] = json!(reason);
+                }
+                if let Some(parent) = snapshot.parent_snapshot_id {
+                    wire["parentSnapshotId"] = json!(parent);
+                }
+                if let Some(seed) = snapshot.seed0 {
+                    wire["seed0"] = json!(seed);
+                }
+                if let Some(seed) = snapshot.seed1 {
+                    wire["seed1"] = json!(seed);
+                }
+                if let Some(id) = snapshot.locked_row_id {
+                    wire["lockedRowId"] = json!(id);
+                }
+                if let Some(adv) = snapshot.locked_adv {
+                    wire["lockedAdv"] = json!(adv);
+                }
+                self.remember_search(
+                    &snapshot.snapshot_id,
+                    &snapshot.run_id,
+                    snapshot.round,
+                    wire.clone(),
+                );
+                json!({"type":"search.snapshot", "snapshot":wire})
+            }
+            WorkflowEvent::TargetLocked {
+                key,
+                candidate,
+                researched,
+                snapshot_id,
+            } => {
+                json!({"type":"target.locked", "runId":key.run_id, "round":key.round, "candidate":candidate_wire(&candidate), "researched":researched, "snapshotId":snapshot_id})
+            }
+            WorkflowEvent::TargetCleared { key } => {
+                json!({"type":"target.cleared", "runId":key.run_id, "round":key.round})
+            }
+            WorkflowEvent::ProgressUpdated { progress } => {
+                json!({"type":"progress", "progress":progress_wire(&progress)})
+            }
+            WorkflowEvent::ProgressCleared { run_id } => {
+                json!({"type":"progress.clear", "runId":run_id})
+            }
+            WorkflowEvent::TimelineAppended { item } => {
+                json!({"type":"timeline", "item":timeline_wire(&item)})
+            }
+            WorkflowEvent::NamingFinished { result } => {
+                let mut wire = json!({"runId":result.run_id, "round":result.round, "targetTid":result.target_tid, "targetAdv":result.target_adv,
+                    "triggerAdv":result.trigger_adv, "actualAdv":result.actual_adv, "waitedMs":result.waited_ms,
+                    "status":match result.status { NamingStatus::Done=>"done", NamingStatus::SkippedLate=>"skippedLate", NamingStatus::Failed=>"failed", NamingStatus::Verified=>"verified", NamingStatus::Mismatch=>"mismatch", NamingStatus::Unreadable=>"unreadable" }});
+                if let Some(tid) = result.verified_tid {
+                    wire["verifiedTid"] = json!(tid);
+                }
+                json!({"type":"naming.result", "result":wire})
+            }
+            WorkflowEvent::TidRowsPublished {
+                key,
+                total,
+                matches,
+            } => {
+                self.remember_tid_targets(&key, &matches);
+                json!({"type":"tid.rows", "runId":key.run_id, "round":key.round, "total":total, "matches":matches})
+            }
+            WorkflowEvent::DelayEstimateChanged {
+                species,
+                next_estimate,
+                reason,
+            } => {
+                json!({"type":"delay.estimate", "species":species, "nextEstimate":next_estimate, "reason":reason})
+            }
+            WorkflowEvent::RunStopping { run_id, by_user } => {
+                let mut last = self.automation.last_stopping.lock().unwrap();
+                if last.as_deref() == Some(&run_id) {
+                    return;
+                }
+                *last = Some(run_id.clone());
+                json!({"type":"run.stopping", "runId":run_id, "by":if by_user {"user"} else {"system"}})
+            }
+            WorkflowEvent::RunReleasing { run_id } => {
+                json!({"type":"run.releasing", "runId":run_id})
+            }
+            WorkflowEvent::RunStopped { report } => {
+                json!({"type":"run.stopped", "report":stop_report_wire(&report)})
+            }
+        };
+        let activity = matches!(
+            wire["type"].as_str(),
+            Some(
+                "run.preparing" | "run.started" | "run.stopping" | "run.releasing" | "run.stopped"
+            )
+        );
+        self.emit(wire);
+        if activity {
+            self.sync_activity();
+        }
+    }
+
+    fn on_log(&self, _phase: Phase, source: &'static str, key: Option<&RoundKey>, text: String) {
+        let mut message = LogMessage::new(wall_ms(), LogLevel::Info, source, text);
+        if let Some(key) = key {
+            message.run_id = Some(key.run_id.clone());
+            message.round = Some(key.round);
+        }
+        self.logs.publish(message);
+    }
+}
