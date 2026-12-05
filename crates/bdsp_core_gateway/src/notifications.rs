@@ -219,7 +219,7 @@ impl CoreGateway {
                     ok: false,
                     status: "failed",
                     kind: Some(kind),
-                    error: Some("当前 Rust 宿主未提供 QQ 网关绑定能力。".into()),
+                    error: Some("此版本暂未接入 QQ 接收人绑定。可先点击「验证凭据」，并使用旧版客户端完成接收人绑定后打开本版本测试。".into()),
                 };
                 encode(&settings.binding)
             }
