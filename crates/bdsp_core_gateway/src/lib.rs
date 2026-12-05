@@ -1,4 +1,29 @@
-//! 权威状态切片的快照契约与前端类型导出入口。
+//! 无 GUI 的 BDSP 业务入口、权威状态快照与前端契约导出。
+
+mod automation;
+mod capture;
+mod data;
+mod devices;
+mod events;
+mod gateway;
+mod notifications;
+mod ocr;
+mod script;
+mod seed;
+mod synthetic;
+
+pub use events::{
+    GatewayCursors, GatewayEventEnvelope, GatewaySlice, GatewaySnapshotBundle, GatewayStream,
+    GatewayWatermarks,
+};
+pub use gateway::{
+    CoreGateway, GatewayError, GatewayHostPorts, GatewayOptions, HeadlessHostPorts, PREVIEW_ORIGIN,
+    TemplateDrafts, next_manual_edge,
+};
+pub(crate) use gateway::{decode, encode, wall_ms};
+pub use synthetic::{
+    SYNTHETIC_VIDEO_ID, SYNTHETIC_VIDEO_NAME, SyntheticOptions, VIRTUAL_EASYCON_PORT,
+};
 
 use arbiter::RunSlotState;
 use controller_port::{ManualChannelState, SwitchReport};

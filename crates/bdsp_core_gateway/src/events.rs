@@ -1,0 +1,587 @@
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Mutex, mpsc},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use table_and_logs::{LogHub, LogPage, LogQuery};
+
+use crate::{GatewayError, data::log_entry_wire};
+
+/// 前端覆盖式状态切片。同一个切片内的水位才可比较。
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GatewaySlice {
+    Devices,
+    Controller,
+    Activity,
+    Capture,
+    Script,
+    Run,
+    Prefs,
+}
+
+/// 追加式事件的独立游标。
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GatewayStream {
+    Log,
+    Timeline,
+    Recorded,
+}
+
+/// 每个状态切片的水位。JSON 统一用十进制字符串保留 `u64` 精度。
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GatewayWatermarks {
+    #[serde(with = "crate::decimal_u64")]
+    pub devices: u64,
+    #[serde(with = "crate::decimal_u64")]
+    pub controller: u64,
+    #[serde(with = "crate::decimal_u64")]
+    pub activity: u64,
+    #[serde(with = "crate::decimal_u64")]
+    pub capture: u64,
+    #[serde(with = "crate::decimal_u64")]
+    pub script: u64,
+    #[serde(with = "crate::decimal_u64")]
+    pub run: u64,
+    #[serde(with = "crate::decimal_u64")]
+    pub prefs: u64,
+}
+
+impl GatewayWatermarks {
+    fn get_mut(&mut self, slice: GatewaySlice) -> &mut u64 {
+        match slice {
+            GatewaySlice::Devices => &mut self.devices,
+            GatewaySlice::Controller => &mut self.controller,
+            GatewaySlice::Activity => &mut self.activity,
+            GatewaySlice::Capture => &mut self.capture,
+            GatewaySlice::Script => &mut self.script,
+            GatewaySlice::Run => &mut self.run,
+            GatewaySlice::Prefs => &mut self.prefs,
+        }
+    }
+}
+
+/// 当前会话里三个追加流的末尾位置。
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GatewayCursors {
+    #[serde(with = "crate::decimal_u64")]
+    pub log: u64,
+    #[serde(with = "crate::decimal_u64")]
+    pub timeline: u64,
+    #[serde(with = "crate::decimal_u64")]
+    pub recorded: u64,
+}
+
+/// 前端先订阅，再读取快照并按顺序回放 `events`，最后处理订阅期间缓冲的更新。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewaySnapshotBundle {
+    pub session_epoch: String,
+    pub watermarks: GatewayWatermarks,
+    pub cursors: GatewayCursors,
+    pub events: Vec<Value>,
+}
+
+/// 单条增量。`gap` 为真时以 `log.reset` 替换窗口，游标允许回退。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayEventEnvelope {
+    pub session_epoch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slice: Option<GatewaySlice>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_decimal"
+    )]
+    pub slice_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<GatewayStream>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_decimal"
+    )]
+    pub cursor: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap: Option<bool>,
+    pub event: Value,
+}
+
+mod optional_decimal {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    pub fn serialize<S: Serializer>(value: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(n) => crate::decimal_u64::serialize(n, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u64>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|s| {
+                if s.is_empty() || !s.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(D::Error::custom("expected unsigned decimal u64"));
+                }
+                s.parse().map_err(D::Error::custom)
+            })
+            .transpose()
+    }
+}
+
+const LOG_WINDOW: usize = 100;
+const ROUND_WINDOW: usize = 50;
+const TIMELINE_WINDOW: usize = 1_000;
+const RECORDED_WINDOW: usize = 2_000;
+
+pub(crate) struct EventHub {
+    epoch: String,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    watermarks: GatewayWatermarks,
+    cursors: GatewayCursors,
+    listeners: Vec<mpsc::Sender<GatewayEventEnvelope>>,
+    current: BTreeMap<String, Value>,
+    rounds: BTreeMap<u64, Value>,
+    timeline: VecDeque<Value>,
+    recorded: VecDeque<Value>,
+}
+
+impl EventHub {
+    pub(crate) fn new() -> Result<Self, GatewayError> {
+        let mut uuid = [0u8; 16];
+        getrandom::fill(&mut uuid).map_err(GatewayError::from_error)?;
+        uuid[6] = (uuid[6] & 15) | 64;
+        uuid[8] = (uuid[8] & 63) | 128;
+        let hex: String = uuid.iter().map(|byte| format!("{byte:02x}")).collect();
+        let epoch = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        );
+        Ok(Self {
+            epoch,
+            state: Mutex::default(),
+        })
+    }
+
+    pub(crate) fn subscribe(&self) -> mpsc::Receiver<GatewayEventEnvelope> {
+        let (tx, rx) = mpsc::channel();
+        self.state.lock().unwrap().listeners.push(tx);
+        rx
+    }
+
+    pub(crate) fn emit(&self, event: Value, ledger_epoch: u64) {
+        let Some(kind) = event["type"].as_str() else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        let mut envelope = GatewayEventEnvelope {
+            session_epoch: self.epoch.clone(),
+            slice: None,
+            slice_seq: None,
+            stream: None,
+            cursor: None,
+            gap: None,
+            event: event.clone(),
+        };
+        match kind {
+            "timeline" => {
+                state.cursors.timeline += 1;
+                envelope.stream = Some(GatewayStream::Timeline);
+                envelope.cursor = Some(state.cursors.timeline);
+                push_bounded(&mut state.timeline, event, TIMELINE_WINDOW);
+            }
+            "script.recorded" => {
+                state.cursors.recorded += 1;
+                envelope.stream = Some(GatewayStream::Recorded);
+                envelope.cursor = Some(state.cursors.recorded);
+                push_bounded(&mut state.recorded, event, RECORDED_WINDOW);
+            }
+            "notice" => {}
+            _ => {
+                let slice = slice_of(kind, &event);
+                if !state.remember(kind, &event) {
+                    return;
+                }
+                let watermark = state.watermarks.get_mut(slice);
+                // 账本更新与发布存在短暂间隔。快照只声明已进入读模型的账本水位；
+                // 同一账本更新可触发数条不同事件，每条仍必须严格大于前一条。
+                let base = if slice == GatewaySlice::Run {
+                    ledger_epoch.saturating_mul(16)
+                } else {
+                    0
+                };
+                *watermark = watermark.saturating_add(1).max(base);
+                envelope.slice = Some(slice);
+                envelope.slice_seq = Some(*watermark);
+            }
+        }
+        Self::publish(&mut state, envelope);
+    }
+
+    fn publish(state: &mut State, event: GatewayEventEnvelope) {
+        state
+            .listeners
+            .retain(|sender| sender.send(event.clone()).is_ok());
+    }
+
+    pub(crate) fn sync_logs(&self, logs: &LogHub) {
+        let mut state = self.state.lock().unwrap();
+        let page = logs.query(LogQuery {
+            since_seq: Some(state.cursors.log),
+            ..Default::default()
+        });
+        self.publish_logs(&mut state, page);
+    }
+
+    fn publish_logs(&self, state: &mut State, page: LogPage) {
+        if page.gap.is_some() {
+            let entries: Vec<_> = recent_logs(&page).map(log_entry_wire).collect();
+            self.log_event(
+                state,
+                page.latest_seq,
+                true,
+                json!({"type":"log.reset", "entries": entries}),
+            );
+        } else {
+            for entry in &page.entries {
+                self.log_event(
+                    state,
+                    entry.log_seq,
+                    false,
+                    json!({"type":"log", "entry": log_entry_wire(entry)}),
+                );
+            }
+        }
+        state.cursors.log = page.latest_seq;
+    }
+
+    fn log_event(&self, state: &mut State, cursor: u64, gap: bool, event: Value) {
+        Self::publish(
+            state,
+            GatewayEventEnvelope {
+                session_epoch: self.epoch.clone(),
+                slice: None,
+                slice_seq: None,
+                stream: Some(GatewayStream::Log),
+                cursor: Some(cursor),
+                gap: gap.then_some(true),
+                event,
+            },
+        );
+    }
+
+    pub(crate) fn snapshot(&self, logs: &LogHub) -> GatewaySnapshotBundle {
+        let state = self.state.lock().unwrap();
+        let page = logs.query(LogQuery::default());
+        let mut events = Vec::new();
+        state.replay(&mut events);
+        events.extend(
+            recent_logs(&page).map(|entry| json!({"type":"log", "entry":log_entry_wire(entry)})),
+        );
+        let mut cursors = state.cursors.clone();
+        cursors.log = page.latest_seq;
+        GatewaySnapshotBundle {
+            session_epoch: self.epoch.clone(),
+            watermarks: state.watermarks.clone(),
+            cursors,
+            events,
+        }
+    }
+
+    pub(crate) fn watermarks(&self) -> GatewayWatermarks {
+        self.state.lock().unwrap().watermarks.clone()
+    }
+}
+
+fn recent_logs(page: &LogPage) -> impl Iterator<Item = &table_and_logs::LogEntry> {
+    page.entries
+        .iter()
+        .skip(page.entries.len().saturating_sub(LOG_WINDOW))
+        .map(AsRef::as_ref)
+}
+
+fn push_bounded(queue: &mut VecDeque<Value>, event: Value, limit: usize) {
+    if queue.len() == limit {
+        queue.pop_front();
+    }
+    queue.push_back(event);
+}
+
+fn slice_of(kind: &str, event: &Value) -> GatewaySlice {
+    use GatewaySlice::*;
+    match kind {
+        "devices" | "device.status" | "frame" | "frame.clear" | "overlay" => Devices,
+        "controller.output" | "controller.keyboard" | "controller.gamepadClosed" => Controller,
+        "app.activity" => Activity,
+        "capture.progress" if event.get("runId").is_some() => Run,
+        "capture.progress" | "capture.result" | "capture.live" => Capture,
+        "script.state" => Script,
+        "phase" | "progress" | "progress.clear" | "naming.result" | "tid.rows"
+        | "target.locked" | "target.cleared" | "search.snapshot" | "records.cleared" => Run,
+        k if k.starts_with("run.") || k.starts_with("round.") => Run,
+        _ => Prefs,
+    }
+}
+
+impl State {
+    fn remember(&mut self, kind: &str, event: &Value) -> bool {
+        const ROUND_EVENTS: &[&str] = &[
+            "phase",
+            "search.snapshot",
+            "target.locked",
+            "target.cleared",
+            "progress",
+            "progress.clear",
+            "tid.rows",
+            "naming.result",
+            "run.capture",
+        ];
+        match kind {
+            "frame.clear" => {
+                self.current.remove("frame");
+                self.current.remove("overlay");
+            }
+            "frame" => {
+                self.current.remove("frame.clear");
+            }
+            "run.preparing" => {
+                self.rounds.clear();
+                self.timeline.clear();
+                for key in ROUND_EVENTS.iter().copied().chain([
+                    "run.started",
+                    "run.stopping",
+                    "run.releasing",
+                    "run.stopped",
+                    "records.cleared",
+                ]) {
+                    self.current.remove(key);
+                }
+            }
+            "run.started" => {
+                self.current.remove("run.preparing");
+            }
+            "round.started" | "round.updated" => {
+                if let Some(round) = event["summary"]["round"].as_u64() {
+                    if kind == "round.started" {
+                        self.timeline.clear();
+                        for key in ROUND_EVENTS {
+                            self.current.remove(*key);
+                        }
+                    }
+                    self.rounds.insert(
+                        round,
+                        json!({"type":"round.started", "summary":event["summary"]}),
+                    );
+                    if self.rounds.len() > ROUND_WINDOW {
+                        self.rounds.pop_first();
+                    }
+                }
+                return true;
+            }
+            "records.cleared" => {
+                let current_id = self
+                    .current
+                    .get("run.started")
+                    .or_else(|| self.current.get("run.preparing"))
+                    .and_then(|event| event["runId"].as_str());
+                if event["runId"]
+                    .as_str()
+                    .is_none_or(|id| Some(id) == current_id)
+                    && let Some(through) = event["throughRound"].as_u64()
+                {
+                    // 保留界面当前摘要。它仍需要作为停止报告和活跃轮的上下文。
+                    let last = self.rounds.last_key_value().map(|(round, _)| *round);
+                    self.rounds
+                        .retain(|round, _| *round > through || last == Some(*round));
+                    self.timeline.retain(|item| {
+                        item["item"]["round"]
+                            .as_u64()
+                            .is_some_and(|round| round > through)
+                    });
+                }
+            }
+            "target.locked" => {
+                self.current.remove("target.cleared");
+            }
+            "target.cleared" => {
+                self.current.remove("target.locked");
+            }
+            "progress" => {
+                self.current.remove("progress.clear");
+            }
+            "progress.clear" => {
+                self.current.remove("progress");
+            }
+            "run.stopped" => {
+                self.current.remove("run.stopping");
+                self.current.remove("run.releasing");
+            }
+            "script.state"
+                if event["state"]["recording"] == "on"
+                    && self.current.get("script.state").is_none_or(|old| {
+                        old["state"]["recording"] != "paused" && old["state"]["recording"] != "on"
+                    }) =>
+            {
+                self.recorded.clear()
+            }
+            "controller.gamepadClosed" => return true,
+            _ => {}
+        }
+        let key = match kind {
+            "preflight" if event["task"] == "tid" => "preflight.tid".into(),
+            "preflight" => "preflight.hunt".into(),
+            "delay.estimate" => format!("delay.estimate.{}", event["species"]),
+            "static.progress" => format!("static.progress.{}", event["jobId"]),
+            "capture.progress" if event.get("runId").is_some() => "run.capture".into(),
+            _ => kind.to_owned(),
+        };
+        if self.current.get(&key) == Some(event) {
+            return false;
+        }
+        if kind == "static.progress"
+            && self
+                .current
+                .keys()
+                .filter(|old| old.starts_with("static.progress."))
+                .count()
+                >= 32
+            && let Some(old) = self
+                .current
+                .keys()
+                .find(|old| old.starts_with("static.progress."))
+                .cloned()
+        {
+            self.current.remove(&old);
+        }
+        self.current.insert(key, event.clone());
+        true
+    }
+
+    fn replay(&self, events: &mut Vec<Value>) {
+        const INTRO: &[&str] = &[
+            "hello",
+            "devices",
+            "device.status",
+            "prefs.changed",
+            "controller.keyboard",
+            "controller.output",
+            "app.activity",
+            "logs.settings",
+            "frame.clear",
+            "frame",
+            "overlay",
+            "script.state",
+            "capture.result",
+            "capture.live",
+            "capture.progress",
+            "preflight.hunt",
+            "preflight.tid",
+            "app.updateStatus",
+        ];
+        const RUN: &[&str] = &[
+            "phase",
+            "run.capture",
+            "search.snapshot",
+            "target.locked",
+            "target.cleared",
+            "progress",
+            "progress.clear",
+            "tid.rows",
+            "naming.result",
+        ];
+        let extend = |events: &mut Vec<Value>, keys: &[&str]| {
+            events.extend(
+                keys.iter()
+                    .filter_map(|key| self.current.get(*key))
+                    .cloned(),
+            )
+        };
+        extend(events, INTRO);
+        events.extend(
+            self.current
+                .iter()
+                .filter(|(key, _)| {
+                    key.starts_with("static.progress.") || key.starts_with("delay.estimate.")
+                })
+                .map(|(_, value)| value.clone()),
+        );
+        extend(events, &["run.preparing", "run.started"]);
+        events.extend(self.rounds.values().cloned());
+        extend(events, RUN);
+        events.extend(self.timeline.iter().cloned());
+        extend(
+            events,
+            &[
+                "run.stopping",
+                "run.releasing",
+                "run.stopped",
+                "records.cleared",
+            ],
+        );
+        if self.current.get("script.state").is_some_and(|event| {
+            matches!(event["state"]["recording"].as_str(), Some("on" | "paused"))
+        }) {
+            events.extend(self.recorded.iter().cloned());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use table_and_logs::{LogLevel, LogMessage};
+
+    #[test]
+    fn watermark_linearizes_snapshot_and_subscription() {
+        let hub = EventHub::new().unwrap();
+        let logs = LogHub::new(2);
+        let rx = hub.subscribe();
+        hub.emit(json!({"type":"frame", "frame":{"frameId":1}}), 0);
+        let snapshot = hub.snapshot(&logs);
+        hub.emit(json!({"type":"frame.clear"}), 0);
+        assert_eq!(snapshot.events[0]["frame"]["frameId"], 1);
+        assert_eq!(
+            rx.recv().unwrap().slice_seq,
+            Some(snapshot.watermarks.devices)
+        );
+        let later = rx.recv().unwrap();
+        assert_eq!(later.session_epoch, snapshot.session_epoch);
+        assert_eq!(later.slice_seq, Some(snapshot.watermarks.devices + 1));
+        assert_eq!(serde_json::to_value(later).unwrap()["sliceSeq"], "2");
+        assert_eq!(hub.snapshot(&logs).events, [json!({"type":"frame.clear"})]);
+    }
+
+    #[test]
+    fn eviction_and_ahead_reset_the_log_cursor() {
+        let hub = EventHub::new().unwrap();
+        let logs = LogHub::new(2);
+        let rx = hub.subscribe();
+        hub.sync_logs(&logs);
+        for i in 1..=3 {
+            logs.publish(LogMessage::new(i, LogLevel::Info, "app", i.to_string()));
+        }
+        hub.sync_logs(&logs);
+        let reset = rx.recv().unwrap();
+        assert_eq!(reset.stream, Some(GatewayStream::Log));
+        assert_eq!(reset.gap, Some(true));
+        assert_eq!(reset.event["type"], "log.reset");
+        assert_eq!(reset.event["entries"][0]["id"], 2);
+        assert_eq!(hub.snapshot(&logs).cursors.log, 3);
+        hub.sync_logs(&LogHub::new(2));
+        let reset = rx.recv().unwrap();
+        assert_eq!(reset.cursor, Some(0));
+        assert_eq!(reset.gap, Some(true));
+    }
+}
