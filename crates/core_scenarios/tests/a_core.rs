@@ -232,6 +232,18 @@ fn real_snapshot_seeds_tauri_watermarks_and_replays_task_in_causal_order() {
     );
     assert_eq!(events.last().unwrap()["type"], "log");
 
+    // 保存在仓库中的前端样本来自本剧本的实际快照。比对稳定的脚本字段，会话号和墙钟值独立生成。
+    let fixture = serde_json::from_str::<bdsp_core_gateway::GatewaySnapshotBundle>(include_str!(
+        "fixtures/tauri_snapshot.json"
+    ))
+    .unwrap();
+    for kind in ["script.state", "script.recorded"] {
+        assert_eq!(
+            events[position(events, kind)],
+            fixture.events[position(&fixture.events, kind)]
+        );
+    }
+
     // 缓冲区里的旧游标已被快照覆盖，同会话的下一次松键必须能通过前端增量门禁。
     assert!(clock.advance_to(26));
     request(

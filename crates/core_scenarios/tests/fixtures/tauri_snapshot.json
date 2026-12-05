@@ -1,0 +1,227 @@
+{
+    "cursors":  {
+                    "log":  "4",
+                    "recorded":  "1",
+                    "timeline":  "0"
+                },
+    "events":  [
+                   {
+                       "sample":  false,
+                       "type":  "hello",
+                       "version":  "0.1.0"
+                   },
+                   {
+                       "devices":  {
+                                       "cameras":  [
+                                                       "测试彩条 · 实时眨眼模拟 (Synthetic)"
+                                                   ],
+                                       "easycon":  {
+                                                       "port":  "VIRTUAL-EASYCON",
+                                                       "status":  "connected"
+                                                   },
+                                       "ports":  [
+                                                     "VIRTUAL-EASYCON"
+                                                 ],
+                                       "video":  {
+                                                     "api":  "auto",
+                                                     "device":  "测试彩条 · 实时眨眼模拟 (Synthetic)",
+                                                     "previewUrl":  "http://bdsp-preview.localhost/live/1",
+                                                     "sourceHeight":  1080,
+                                                     "sourceId":  "1",
+                                                     "sourceWidth":  1920,
+                                                     "status":  "connected"
+                                                 },
+                                       "videoPreference":  {
+                                                               "api":  "auto",
+                                                               "device":  "测试彩条 · 实时眨眼模拟 (Synthetic)",
+                                                               "id":  "synthetic:live-blink"
+                                                           }
+                                   },
+                       "type":  "device.status"
+                   },
+                   {
+                       "buttons":  [
+                                       "A"
+                                   ],
+                       "sticks":  {
+                                      "LS":  {
+                                                 "x":  128,
+                                                 "y":  128
+                                             },
+                                      "RS":  {
+                                                 "x":  128,
+                                                 "y":  128
+                                             }
+                                  },
+                       "type":  "controller.output"
+                   },
+                   {
+                       "activity":  {
+                                        "blockers":  [
+
+                                                     ],
+                                        "busy":  false,
+                                        "mode":  "normal"
+                                    },
+                       "type":  "app.activity"
+                   },
+                   {
+                       "settings":  {
+                                        "autoSave":  false,
+                                        "logDirectory":  "C:\\Users\\sk\\AppData\\Local\\Temp\\BDSP 无头回放 29736 0\\配置 库\\logs"
+                                    },
+                       "type":  "logs.settings"
+                   },
+                   {
+                       "frame":  {
+                                     "frameId":  45,
+                                     "sourceHeight":  1080,
+                                     "sourceId":  "1",
+                                     "sourceWidth":  1920,
+                                     "ts":  1,
+                                     "url":  "http://bdsp-preview.localhost/frame/1/45"
+                                 },
+                       "type":  "frame"
+                   },
+                   {
+                       "overlay":  {
+
+                                   },
+                       "type":  "overlay"
+                   },
+                   {
+                       "state":  {
+                                     "canPause":  true,
+                                     "recording":  "on",
+                                     "status":  "idle"
+                                 },
+                       "type":  "script.state"
+                   },
+                   {
+                       "kind":  "tid",
+                       "loop":  {
+                                    "kind":  "once"
+                                },
+                       "runId":  "1",
+                       "startPoint":  "script",
+                       "startedAt":  1796501016080,
+                       "type":  "run.started"
+                   },
+                   {
+                       "summary":  {
+                                       "candidateCount":  0,
+                                       "endedAt":  1796501016111,
+                                       "frozen":  {
+                                                      "delay":  0,
+                                                      "scriptWaitFrames":  0,
+                                                      "species":  0,
+                                                      "strategy":  "fixed"
+                                                  },
+                                       "kind":  "tid",
+                                       "outcome":  "userStopped",
+                                       "researchCount":  0,
+                                       "round":  1,
+                                       "runId":  "1",
+                                       "startedAt":  1796501016080,
+                                       "warnings":  [
+
+                                                    ]
+                                   },
+                       "type":  "round.started"
+                   },
+                   {
+                       "label":  "运行 TID 测种脚本",
+                       "phase":  "seedScript",
+                       "round":  1,
+                       "runId":  "1",
+                       "type":  "phase"
+                   },
+                   {
+                       "round":  1,
+                       "runId":  "1",
+                       "type":  "target.cleared"
+                   },
+                   {
+                       "runId":  "1",
+                       "type":  "progress.clear"
+                   },
+                   {
+                       "report":  {
+                                      "candidateIds":  [
+
+                                                       ],
+                                      "code":  "userStopped",
+                                      "detail":  "运行已取消",
+                                      "evidence":  [
+
+                                                   ],
+                                      "inputsStopped":  true,
+                                      "outcome":  "userStopped",
+                                      "phase":  "seedScript",
+                                      "round":  1,
+                                      "runId":  "1",
+                                      "suggestions":  [
+
+                                                      ],
+                                      "title":  "自动 TID 已停止"
+                                  },
+                       "type":  "run.stopped"
+                   },
+                   {
+                       "lines":  [
+                                     "A DOWN"
+                                 ],
+                       "type":  "script.recorded"
+                   },
+                   {
+                       "entry":  {
+                                     "id":  1,
+                                     "level":  "debug",
+                                     "source":  "easycon",
+                                     "text":  "VIRTUAL-EASYCON: 00 00 01 08 04 02 01 80",
+                                     "ts":  1796501016082
+                                 },
+                       "type":  "log"
+                   },
+                   {
+                       "entry":  {
+                                     "id":  2,
+                                     "level":  "debug",
+                                     "source":  "easycon",
+                                     "text":  "VIRTUAL-EASYCON: 00 01 01 08 04 02 01 80",
+                                     "ts":  1796501016084
+                                 },
+                       "type":  "log"
+                   },
+                   {
+                       "entry":  {
+                                     "id":  3,
+                                     "level":  "debug",
+                                     "source":  "easycon",
+                                     "text":  "VIRTUAL-EASYCON: 00 00 01 08 04 02 01 80",
+                                     "ts":  1796501016104
+                                 },
+                       "type":  "log"
+                   },
+                   {
+                       "entry":  {
+                                     "id":  4,
+                                     "level":  "debug",
+                                     "source":  "easycon",
+                                     "text":  "VIRTUAL-EASYCON: 00 01 01 08 04 02 01 80",
+                                     "ts":  1796501016112
+                                 },
+                       "type":  "log"
+                   }
+               ],
+    "sessionEpoch":  "c58b7f53-96fa-4e6f-b9d2-7d52a93d8351",
+    "watermarks":  {
+                       "activity":  "5",
+                       "capture":  "0",
+                       "controller":  "2",
+                       "devices":  "12",
+                       "prefs":  "2",
+                       "run":  "51",
+                       "script":  "2"
+                   }
+}

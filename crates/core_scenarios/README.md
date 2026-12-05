@@ -18,7 +18,7 @@ powershell -ExecutionPolicy Bypass -File scripts/check-rust-architecture.ps1 -Of
 
 ## 导出真实宿主快照
 
-以下测试通过真实 `CoreGateway::snapshot_bundle()` 导出 UTF-8 JSON。可用完整对象作为前端 `TauriBackend` 测试的 `host_snapshot` 返回值。新会话的 `sessionEpoch` 及日历时间每次生成，测试对比七个切片的十进制字符串水位、三个追加流的十进制字符串游标，以及事件依赖与游标前后关系。
+[tauri_snapshot.json](tests/fixtures/tauri_snapshot.json) 来自真实 `CoreGateway::snapshot_bundle()`，设备清单保留合成相机和虚拟串口。可用完整对象作为前端 `TauriBackend` 测试的 `host_snapshot` 返回值。新会话的 `sessionEpoch` 及日历时间每次生成，测试对比七个切片的十进制字符串水位、三个追加流的十进制字符串游标，以及事件依赖与游标前后关系。以下命令可重新导出 UTF-8 JSON。
 
 ```powershell
 $env:BDSP_SCENARIO_SNAPSHOT_OUT = Join-Path (Resolve-Path crates/core_scenarios) 'snapshot.local.json'
