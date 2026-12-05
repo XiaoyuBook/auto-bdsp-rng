@@ -5,7 +5,9 @@
   "identifier": "org.xiaoyubook.auto-bdsp-rng",
   "build": { "frontendDist": "bootstrap" },
   "app": {
-    "windows": [{ "title": "Auto BDSP RNG · Tauri", "width": 800, "height": 600 }]
+    "withGlobalTauri": true,
+    "windows": [{ "label": "main", "title": "Auto BDSP RNG · Tauri", "width": 1000, "height": 720, "create": false }],
+    "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost http://bdsp-preview.localhost; img-src 'self' data: blob: http://bdsp-preview.localhost; style-src 'self' 'unsafe-inline'" }
   },
   "bundle": {
     "active": false,

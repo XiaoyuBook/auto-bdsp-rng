@@ -1,3 +1,9 @@
 fn main() {
-    tauri_build::build();
+    let attributes =
+        tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
+            "host_request",
+            "host_input",
+            "host_snapshot",
+        ]));
+    tauri_build::try_build(attributes).expect("无法生成 Tauri 宿主清单");
 }
