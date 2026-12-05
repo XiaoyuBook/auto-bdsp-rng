@@ -192,7 +192,7 @@ impl CoreGateway {
             .arbiter
             .interactive_tools()
             .try_acquire()
-            .map_err(GatewayError::from_error)?;
+            .map_err(crate::capture::interactive_admission_error)?;
         let token = permit.cancel_token();
         self.ocr_state.0.lock().unwrap().active = Some(token.clone());
         self.sync_activity();

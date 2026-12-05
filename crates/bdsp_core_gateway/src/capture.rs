@@ -38,8 +38,6 @@ struct CaptureSession {
     live: Option<CancelToken>,
     accepted: Option<Accepted>,
     attempt: Option<Value>,
-    latest_event: Option<Value>,
-    latest_live_event: Option<Value>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -171,23 +169,13 @@ impl CoreGateway {
         wire
     }
 
-    pub(crate) fn capture_snapshot_events(&self) -> Vec<Value> {
-        let state = self.capture.0.lock().unwrap();
-        state
-            .latest_event
-            .iter()
-            .chain(state.latest_live_event.iter())
-            .cloned()
-            .collect()
-    }
-
     /// 隐藏实时推进，保留测量锚点供同一视频代重新打开。
     pub(crate) fn stop_capture_live(&self) {
         let mut state = self.capture.0.lock().unwrap();
         if let Some(cancel) = state.live.take() {
             cancel.cancel();
             if let Some(accepted) = state.accepted {
-                self.publish_live(&mut state, accepted, false);
+                self.publish_live(accepted, false);
             }
         }
     }
@@ -242,7 +230,7 @@ impl CoreGateway {
             .arbiter
             .interactive_tools()
             .try_acquire()
-            .map_err(GatewayError::from_error)?;
+            .map_err(crate::capture::interactive_admission_error)?;
         let cancel = permit.cancel_token();
         let gateway = self.clone();
         let mut state = self.capture.0.lock().unwrap();
@@ -255,7 +243,7 @@ impl CoreGateway {
         if !test && let Some(live) = state.live.take() {
             live.cancel();
             if let Some(accepted) = state.accepted {
-                self.publish_live(&mut state, accepted, false);
+                self.publish_live(accepted, false);
             }
         }
         drop(state);
@@ -276,8 +264,19 @@ impl CoreGateway {
         correction: Option<Correction>,
     ) {
         let token = permit.cancel_token();
+        {
+            // 等待入口发布进度后才提交识别参数，也避免启动前就发生设备接管。
+            let _state = self.capture.0.lock().unwrap();
+            if !token.is_cancelled() && self.frames.generation() == generation {
+                self.set_capture_overlay(generation, Some(&seed));
+            }
+        }
         let controller = self.controller.output();
-        let lease = if total >= 40 && controller.baud_rate.is_some() {
+        let lease = if total >= 40
+            && controller.baud_rate.is_some()
+            && !token.is_cancelled()
+            && self.frames.generation() == generation
+        {
             self.controller.acquire().ok()
         } else {
             None
@@ -409,14 +408,15 @@ impl CoreGateway {
         }
         state.capture = None;
         state.attempt = Some(attempt);
-        state.latest_event = Some(event.clone());
         self.emit(event);
         if !test && let Some(accepted) = accepted {
             state.accepted = Some(accepted);
             let _ = self.start_live(&mut state);
         }
+        self.set_capture_overlay(generation, None);
         permit.complete();
         drop(state);
+        self.publish_current_overlay();
         self.sync_activity();
     }
 
@@ -436,7 +436,6 @@ impl CoreGateway {
         attempt["status"] = json!("running");
         event["type"] = json!("capture.progress");
         state.attempt = Some(attempt);
-        state.latest_event = Some(event.clone());
         self.emit(event);
     }
 
@@ -459,25 +458,36 @@ impl CoreGateway {
                 }
                 if gateway.stopping() || gateway.frames.generation() != accepted.generation {
                     state.live = None;
-                    gateway.publish_live(&mut state, accepted, false);
+                    gateway.publish_live(accepted, false);
                     return;
                 }
-                gateway.publish_live(&mut state, accepted, true);
+                gateway.publish_live(accepted, true);
             }
         })?;
         state.live = Some(cancel);
-        self.publish_live(state, accepted, true);
+        self.publish_live(accepted, true);
         Ok(())
     }
 
-    fn publish_live(&self, state: &mut CaptureSession, accepted: Accepted, active: bool) {
+    fn publish_live(&self, accepted: Accepted, active: bool) {
         let adv = project_adv(&accepted.anchor, self.clock.now_ms() as f64 / 1000.0)
             .unwrap_or(accepted.anchor.advances);
         let mut event = accepted.wire(adv);
         event["type"] = json!("capture.live");
         event["active"] = json!(active);
-        state.latest_live_event = Some(event.clone());
         self.emit(event);
+    }
+}
+
+/// 将交互槽的准入失败转为桌面可显示的错误。
+pub(crate) fn interactive_admission_error(error: arbiter::AdmissionError) -> GatewayError {
+    use arbiter::AdmissionError;
+    match error {
+        AdmissionError::Closed => GatewayError::coded("SHUTTING_DOWN", "业务入口正在排空。"),
+        AdmissionError::AutomationBusy | AdmissionError::InteractiveBusy => {
+            GatewayError::coded("TOOL_BUSY", "已有任务正在运行，请停止后重试。")
+        }
+        AdmissionError::IdExhausted => GatewayError::new("任务编号已用尽，请重启应用。"),
     }
 }
 

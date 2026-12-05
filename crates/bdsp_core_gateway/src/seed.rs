@@ -27,6 +27,7 @@ pub(crate) struct SeedState(Mutex<SeedSession>);
 struct SeedSession {
     store: SeedStore,
     preview: Option<SeedPreview>,
+    active: Option<(u64, SeedPreview)>,
 }
 
 #[derive(Clone)]
@@ -42,6 +43,7 @@ pub(crate) struct ResolvedSeed {
     pub(crate) config: SeedConfig,
     pub(crate) template: EyeTemplate,
     pub(crate) template_size: (u32, u32),
+    overlay: SeedPreview,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +85,7 @@ impl SeedState {
         Self(Mutex::new(SeedSession {
             store: SeedStore::new(config_dir, legacy_root),
             preview: None,
+            active: None,
         }))
     }
 
@@ -126,6 +129,8 @@ impl CoreGateway {
                     )
                     .map_err(GatewayError::from_error)?;
                 session.preview = None;
+                drop(session);
+                self.publish_current_overlay();
                 encode(saved)
             }
             "config.captureTemplate" => {
@@ -207,12 +212,7 @@ impl CoreGateway {
                     });
                 }
                 drop(session);
-                if let Ok(frame) = self.lookup_frame(None, None) {
-                    let event = self
-                        .frame_overlay(&frame)
-                        .unwrap_or_else(|| json!({"type":"overlay","overlay":{}}));
-                    self.emit(event);
-                }
+                self.publish_current_overlay();
                 Ok(Value::Null)
             }
             _ => Err(GatewayError::new("未知的 Seed 配置命令。")),
@@ -246,18 +246,51 @@ impl CoreGateway {
             preview.and_then(|preview| preview.draft.as_deref()),
         )?;
         let template_size = (image.width(), image.height());
+        let matcher = NccTemplate::new(image.clone()).map_err(GatewayError::from_error)?;
+        let overlay = SeedPreview {
+            id: config.id.clone(),
+            roi: config.roi,
+            threshold: config.threshold,
+            template: Ok((Arc::new(matcher), template_size.0, template_size.1)),
+            draft: None,
+        };
         let template = EyeTemplate::new(image).map_err(GatewayError::from_error)?;
         Ok(ResolvedSeed {
             config,
             template,
             template_size,
+            overlay,
         })
     }
 
-    /// 为指定原始帧生成草稿匹配事件。画面上的定位始终是原始像素坐标。
+    pub(crate) fn set_capture_overlay(&self, generation: u64, seed: Option<&ResolvedSeed>) {
+        self.seed.0.lock().unwrap().active = seed.map(|seed| (generation, seed.overlay.clone()));
+    }
+
+    pub(crate) fn publish_current_overlay(&self) {
+        let event = self
+            .lookup_frame(None, None)
+            .ok()
+            .and_then(|frame| self.frame_overlay(&frame))
+            .unwrap_or_else(|| json!({"type":"overlay","overlay":{}}));
+        self.emit(event);
+    }
+
+    /// 为指定原始帧生成眼睛匹配事件。编辑期草稿优先，否则使用当前视频代的采集参数。
     pub(crate) fn frame_overlay(&self, frame: &RawFrame) -> Option<Value> {
-        let preview = self.seed.0.lock().unwrap().preview.clone()?;
-        let mut overlay = json!({"matchConfigId":preview.id,"matchRoi":preview.roi,"threshold":preview.threshold,"matchPreview":true});
+        let (preview, editing) = {
+            let session = self.seed.0.lock().unwrap();
+            if let Some(preview) = &session.preview {
+                (preview.clone(), true)
+            } else {
+                let (generation, active) = session.active.as_ref()?;
+                if *generation != frame.video_generation {
+                    return None;
+                }
+                (active.clone(), false)
+            }
+        };
+        let mut overlay = json!({"matchConfigId":preview.id,"matchRoi":preview.roi,"threshold":preview.threshold,"matchPreview":editing});
         let result = preview
             .template
             .map_err(GatewayError::new)
