@@ -43,7 +43,7 @@ fn synthetic_gateway_through_host() {
         json!({"type": "hello", "sample": false, "version": "host-test"})
     );
     for kind in [
-        "devices",
+        "device.status",
         "prefs.changed",
         "controller.keyboard",
         "app.updateStatus",
