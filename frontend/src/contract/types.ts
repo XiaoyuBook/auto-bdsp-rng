@@ -630,7 +630,10 @@ export interface Commands {
   'controller.setKeyboard': { req: { enabled: boolean }; res: ControllerKeyboard };
   'controller.toggleKeyboard': { req: {}; res: ControllerKeyboard };
   'controller.standby': { req: {}; res: void };
+  'controller.openGamepad': { req: {}; res: { open: boolean } };
   'controller.closeGamepad': { req: {}; res: void };
+  'pad.move': { req: { dx: number; dy: number; dragId?: string }; res: void };
+  'pad.resetPosition': { req: {}; res: void };
   'controller.key': { req: { key: string; pressed: boolean }; res: void };
   'controller.release': { req: {}; res: void };
   'controller.getKeymap': { req: {}; res: { mapping: Record<string, string> } };

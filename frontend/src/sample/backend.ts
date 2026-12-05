@@ -436,6 +436,11 @@ export class SampleBackend implements Backend {
         if (!enabled && this.keyboard.enabled && this.script.recording !== 'off') this.record('stop');
         return r(this.setKeyboard(enabled));
       }
+      case 'controller.openGamepad':
+        return r({ open: true });
+      case 'pad.move':
+      case 'pad.resetPosition':
+        return r(undefined);
       case 'controller.standby':
       case 'controller.closeGamepad':
         this.setKeyboard(false);
