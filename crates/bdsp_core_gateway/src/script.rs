@@ -3,7 +3,7 @@
 use std::{
     io,
     sync::{Mutex, mpsc},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use arbiter::{CancelToken, InteractivePermit};
@@ -103,9 +103,9 @@ impl CoreGateway {
                         .map(|parameter| {
                             let value = parameter
                                 .value
-                                .parse::<f64>()
+                                .parse::<i64>()
                                 .ok()
-                                .filter(|number| number.is_finite())
+                                .filter(|number| number.unsigned_abs() <= 9_007_199_254_740_991)
                                 .map_or_else(|| json!(parameter.value), |number| json!(number));
                             (parameter.name, value)
                         })
@@ -218,7 +218,7 @@ impl CoreGateway {
             .arbiter
             .interactive_tools()
             .try_acquire()
-            .map_err(GatewayError::from_error)?;
+            .map_err(crate::capture::interactive_admission_error)?;
         if self.controller.output().baud_rate.is_none() {
             return Err(GatewayError::new("请先连接伊机控。"));
         }
@@ -233,6 +233,8 @@ impl CoreGateway {
         let gateway = self.clone();
         let mut session = self.script.0.lock().unwrap();
         self.spawn("editor-script", move || {
+            // 入口先发布初始运行态，再允许第一条指令写手柄。
+            drop(gateway.script.0.lock().unwrap());
             gateway.run_editor_script(permit, lease, bundle, program, generation, receiver)
         })?;
         session.runtime = ScriptRunState {
@@ -540,13 +542,36 @@ fn button_key(button: SwitchButton) -> &'static str {
 fn hat_key(hat: HatDir) -> Option<&'static str> {
     Some(match hat {
         HatDir::Up => "UP",
-        HatDir::UpRight => "UP_RIGHT",
+        HatDir::UpRight => "UPRIGHT",
         HatDir::Right => "RIGHT",
-        HatDir::DownRight => "DOWN_RIGHT",
+        HatDir::DownRight => "DOWNRIGHT",
         HatDir::Down => "DOWN",
-        HatDir::DownLeft => "DOWN_LEFT",
+        HatDir::DownLeft => "DOWNLEFT",
         HatDir::Left => "LEFT",
-        HatDir::UpLeft => "UP_LEFT",
+        HatDir::UpLeft => "UPLEFT",
         HatDir::Center => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direction_changes_record_compilable_keys() {
+        let mut recorder = ScriptRecorder::new(10);
+        for (at, hat, pressed) in [
+            (20, HatDir::UpRight, true),
+            (30, HatDir::UpRight, false),
+            (30, HatDir::DownLeft, true),
+        ] {
+            recorder
+                .record(at, &button_input(hat_key(hat).unwrap(), pressed))
+                .unwrap();
+        }
+        let text = recorder.finish(40).unwrap();
+        assert!(text.contains("UPRIGHT DOWN\nWAIT 10\nUPRIGHT UP\nDOWNLEFT DOWN"));
+        assert!(text.ends_with("DOWNLEFT UP"));
+        assert!(compile_bundle(&ScriptBundle::standalone("recorded.txt", text)).is_ok());
+    }
 }
