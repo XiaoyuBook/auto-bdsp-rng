@@ -1,0 +1,358 @@
+//! Seed 配置、眼睛模板草稿和源像素预览。
+
+use std::{
+    io::Cursor,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use bdsp_actions::{blink::EyeTemplate, timing::frame_image};
+use bdsp_config_store::{
+    Rect,
+    seed_config::{PixelFormat, SaveMode, SeedConfig, SeedStore, SourceFrame},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use video_hub::RawFrame;
+use vision_ops::{
+    pixel::{GrayImage, Rect as VisionRect, rgb_to_gray},
+    template::NccTemplate,
+};
+
+use crate::{CoreGateway, GatewayError, decode, encode};
+
+pub(crate) struct SeedState(Mutex<SeedSession>);
+
+struct SeedSession {
+    store: SeedStore,
+    preview: Option<SeedPreview>,
+}
+
+#[derive(Clone)]
+struct SeedPreview {
+    id: String,
+    roi: Rect,
+    threshold: f64,
+    template: Result<(Arc<NccTemplate>, u32, u32), String>,
+    draft: Option<String>,
+}
+
+pub(crate) struct ResolvedSeed {
+    pub(crate) config: SeedConfig,
+    pub(crate) template: EyeTemplate,
+    pub(crate) template_size: (u32, u32),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveRequest {
+    config: SeedConfig,
+    mode: SeedSaveMode,
+    template_draft_id: Option<String>,
+    copy_template_from: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum SeedSaveMode {
+    Create,
+    Update,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TemplateRequest {
+    config_id: String,
+    rect: Rect,
+    frame_id: u64,
+    source_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewRequest {
+    config_id: String,
+    roi: Rect,
+    threshold: f64,
+    template_draft_id: Option<String>,
+}
+
+impl SeedState {
+    pub(crate) fn new(config_dir: &Path, legacy_root: Option<&Path>) -> Self {
+        Self(Mutex::new(SeedSession {
+            store: SeedStore::new(config_dir, legacy_root),
+            preview: None,
+        }))
+    }
+
+    /// 读取有效的草稿 PNG，过期或清空后返回 `None`。
+    pub(crate) fn draft_png(&self, id: &str) -> Option<Arc<[u8]>> {
+        self.0.lock().unwrap().store.drafts().png(id).map(Arc::from)
+    }
+}
+
+impl CoreGateway {
+    pub(crate) fn request_seed(
+        &self,
+        command: &str,
+        payload: Value,
+    ) -> Result<Value, GatewayError> {
+        match command {
+            "config.listSeed" => {
+                let (configs, _) = self
+                    .seed
+                    .0
+                    .lock()
+                    .unwrap()
+                    .store
+                    .list_seed()
+                    .map_err(GatewayError::from_error)?;
+                encode(configs)
+            }
+            "config.saveSeed" => {
+                let request: SaveRequest = decode(payload)?;
+                let mut session = self.seed.0.lock().unwrap();
+                let saved = session
+                    .store
+                    .save_seed(
+                        &request.config,
+                        match request.mode {
+                            SeedSaveMode::Create => SaveMode::Create,
+                            SeedSaveMode::Update => SaveMode::Update,
+                        },
+                        request.template_draft_id.as_deref(),
+                        request.copy_template_from.as_deref(),
+                    )
+                    .map_err(GatewayError::from_error)?;
+                session.preview = None;
+                encode(saved)
+            }
+            "config.captureTemplate" => {
+                let request: TemplateRequest = decode(payload)?;
+                let frame =
+                    self.lookup_frame(Some(request.frame_id), request.source_id.as_deref())?;
+                if !(2..=512).contains(&request.rect.w) || !(2..=512).contains(&request.rect.h) {
+                    return Err(GatewayError::new("眼睛模板的宽和高必须在 2–512 像素之间。"));
+                }
+                let rgba = frame_image(&frame)
+                    .map_err(GatewayError::from_error)?
+                    .crop_rgba(vision_rect(request.rect))
+                    .map_err(GatewayError::from_error)?;
+                NccTemplate::new(rgba.to_gray()).map_err(GatewayError::from_error)?;
+                let pixels: Vec<u8> = rgba
+                    .bytes()
+                    .chunks_exact(4)
+                    .flat_map(|rgb| [rgb[0], rgb[1], rgb[2]])
+                    .collect();
+                let source = SourceFrame {
+                    frame_id: frame.frame_id,
+                    source_id: &frame.source_id,
+                    width: request.rect.w,
+                    height: request.rect.h,
+                    stride: request.rect.w as usize * 3,
+                    format: PixelFormat::Rgb24,
+                    pixels: &pixels,
+                };
+                // 视频源可为 YUV 或四通道。只转换实际选区，再还原草稿的源像素坐标。
+                let local_rect = Rect {
+                    x: 0,
+                    y: 0,
+                    ..request.rect
+                };
+                let mut session = self.seed.0.lock().unwrap();
+                let mut draft = session
+                    .store
+                    .capture_template(&request.config_id, &source, local_rect)
+                    .map_err(GatewayError::from_error)?;
+                draft.rect = request.rect;
+                draft.url = format!("{}/draft/{}", crate::PREVIEW_ORIGIN, draft.draft_id);
+                encode(draft)
+            }
+            "config.previewRoi" => {
+                let mut session = self.seed.0.lock().unwrap();
+                if payload.get("clear").and_then(Value::as_bool) == Some(true) {
+                    session
+                        .store
+                        .select_config(None)
+                        .map_err(GatewayError::from_error)?;
+                    session.preview = None;
+                } else {
+                    let request: PreviewRequest = decode(payload)?;
+                    if !(0.0..=1.0).contains(&request.threshold) {
+                        return Err(GatewayError::new("匹配阈值必须在 0–1 之间。"));
+                    }
+                    session
+                        .store
+                        .select_config(Some(&request.config_id))
+                        .map_err(GatewayError::from_error)?;
+                    let template = seed_image(
+                        &session.store,
+                        &request.config_id,
+                        request.template_draft_id.as_deref(),
+                    )
+                    .and_then(|image| {
+                        let (w, h) = (image.width(), image.height());
+                        NccTemplate::new(image)
+                            .map(|template| (Arc::new(template), w, h))
+                            .map_err(GatewayError::from_error)
+                    })
+                    .map_err(|error| error.to_string());
+                    session.preview = Some(SeedPreview {
+                        id: request.config_id,
+                        roi: request.roi,
+                        threshold: request.threshold,
+                        template,
+                        draft: request.template_draft_id,
+                    });
+                }
+                drop(session);
+                if let Ok(frame) = self.lookup_frame(None, None) {
+                    let event = self
+                        .frame_overlay(&frame)
+                        .unwrap_or_else(|| json!({"type":"overlay","overlay":{}}));
+                    self.emit(event);
+                }
+                Ok(Value::Null)
+            }
+            _ => Err(GatewayError::new("未知的 Seed 配置命令。")),
+        }
+    }
+
+    /// 读取生效配置及受后端保护的模板元数据。名称无效或不存在时返回错误。
+    pub(crate) fn saved_seed(&self, id: &str) -> Result<SeedConfig, GatewayError> {
+        saved(&self.seed.0.lock().unwrap().store, id)
+    }
+
+    /// 冻结本次动作的 Seed 参数与模板。试测仅可使用对应配置的编辑草稿。
+    pub(crate) fn resolve_seed(
+        &self,
+        id: &str,
+        use_draft: bool,
+    ) -> Result<ResolvedSeed, GatewayError> {
+        let session = self.seed.0.lock().unwrap();
+        let mut config = saved(&session.store, id)?;
+        let preview = use_draft
+            .then_some(session.preview.as_ref())
+            .flatten()
+            .filter(|preview| preview.id.eq_ignore_ascii_case(id));
+        if let Some(preview) = preview {
+            config.roi = preview.roi;
+            config.threshold = preview.threshold;
+        }
+        let image = seed_image(
+            &session.store,
+            id,
+            preview.and_then(|preview| preview.draft.as_deref()),
+        )?;
+        let template_size = (image.width(), image.height());
+        let template = EyeTemplate::new(image).map_err(GatewayError::from_error)?;
+        Ok(ResolvedSeed {
+            config,
+            template,
+            template_size,
+        })
+    }
+
+    /// 为指定原始帧生成草稿匹配事件。画面上的定位始终是原始像素坐标。
+    pub(crate) fn frame_overlay(&self, frame: &RawFrame) -> Option<Value> {
+        let preview = self.seed.0.lock().unwrap().preview.clone()?;
+        let mut overlay = json!({"matchConfigId":preview.id,"matchRoi":preview.roi,"threshold":preview.threshold,"matchPreview":true});
+        let result = preview
+            .template
+            .map_err(GatewayError::new)
+            .and_then(|(template, w, h)| {
+                let image = frame_image(frame)
+                    .map_err(GatewayError::from_error)?
+                    .crop_gray(vision_rect(preview.roi))
+                    .map_err(GatewayError::from_error)?;
+                template
+                    .find(&image)
+                    .map(|hit| (hit, w, h))
+                    .map_err(GatewayError::from_error)
+            });
+        match result {
+            Ok((hit, w, h)) => {
+                overlay["matchScore"] = json!(hit.score.clamp(0.0, 1.0));
+                // 预览框须展示模板范围，NCC 返回的是裁剪图中的左上角。
+                overlay["matchAt"] = json!(Rect {
+                    x: preview.roi.x + hit.x,
+                    y: preview.roi.y + hit.y,
+                    w,
+                    h
+                });
+            }
+            Err(error) => overlay["matchReason"] = json!(error.to_string()),
+        }
+        Some(json!({"type":"overlay","overlay":overlay}))
+    }
+}
+
+fn saved(store: &SeedStore, id: &str) -> Result<SeedConfig, GatewayError> {
+    store
+        .get(id)
+        .map_err(GatewayError::from_error)?
+        .ok_or_else(|| GatewayError::new("找不到 Seed 配置。"))
+}
+
+fn seed_image(store: &SeedStore, id: &str, draft: Option<&str>) -> Result<GrayImage, GatewayError> {
+    if let Some(draft) = draft {
+        return decode_template(
+            store
+                .drafts()
+                .png(draft)
+                .ok_or_else(|| GatewayError::new("模板草稿已失效，请重新截图。"))?,
+        );
+    }
+    let config = saved(store, id)?;
+    let data = config
+        .template_url
+        .as_deref()
+        .and_then(|url| url.strip_prefix("data:image/png;base64,"))
+        .ok_or_else(|| GatewayError::new("请先截取并保存眼睛模板。"))?;
+    let bytes = STANDARD.decode(data).map_err(GatewayError::from_error)?;
+    decode_template(&bytes)
+}
+
+fn decode_template(bytes: &[u8]) -> Result<GrayImage, GatewayError> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(GatewayError::from_error)?;
+    let (width, height) = reader.info().size();
+    if !(2..=512).contains(&width) || !(2..=512).contains(&height) {
+        return Err(GatewayError::new("眼睛模板的宽和高必须在 2–512 像素之间。"));
+    }
+    let mut data = vec![
+        0;
+        reader
+            .output_buffer_size()
+            .ok_or_else(|| GatewayError::new("模板尺寸无效。"))?
+    ];
+    let info = reader
+        .next_frame(&mut data)
+        .map_err(GatewayError::from_error)?;
+    let data = &data[..info.buffer_size()];
+    let pixels = match info.color_type {
+        png::ColorType::Grayscale => data.to_vec(),
+        png::ColorType::GrayscaleAlpha => data.chunks_exact(2).map(|color| color[0]).collect(),
+        png::ColorType::Rgb => data
+            .chunks_exact(3)
+            .map(|color| rgb_to_gray(color[0], color[1], color[2]))
+            .collect(),
+        png::ColorType::Rgba => data
+            .chunks_exact(4)
+            .map(|color| rgb_to_gray(color[0], color[1], color[2]))
+            .collect(),
+        png::ColorType::Indexed => return Err(GatewayError::new("无法解析眼睛模板的调色板。")),
+    };
+    GrayImage::new(width, height, pixels).map_err(GatewayError::from_error)
+}
+
+pub(crate) fn vision_rect(rect: Rect) -> VisionRect {
+    VisionRect {
+        x: rect.x,
+        y: rect.y,
+        width: rect.w,
+        height: rect.h,
+    }
+}
