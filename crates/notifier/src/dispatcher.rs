@@ -23,8 +23,8 @@ pub struct DispatchSettings {
     pub queue_capacity: usize,
     /// 是否通知正常结束，默认开启。
     pub on_completed: bool,
-    /// 是否通知反查保护终止，默认开启。
-    pub on_reverse_guard: bool,
+    /// 是否通知保护终止，默认开启。
+    pub on_protected_stop: bool,
     /// 是否通知异常终止，默认开启。
     pub on_failed: bool,
     /// 是否通知手动停止，默认关闭。
@@ -38,7 +38,7 @@ impl Default for DispatchSettings {
         Self {
             queue_capacity: 20,
             on_completed: true,
-            on_reverse_guard: true,
+            on_protected_stop: true,
             on_failed: true,
             on_stopped: false,
             on_custom: true,
@@ -50,7 +50,7 @@ impl DispatchSettings {
     fn accepts(self, status: TerminalStatus) -> bool {
         match status {
             TerminalStatus::Completed => self.on_completed,
-            TerminalStatus::ReverseGuard => self.on_reverse_guard,
+            TerminalStatus::ProtectedStop => self.on_protected_stop,
             TerminalStatus::Failed => self.on_failed,
             TerminalStatus::Stopped => self.on_stopped,
             TerminalStatus::Custom => self.on_custom,
