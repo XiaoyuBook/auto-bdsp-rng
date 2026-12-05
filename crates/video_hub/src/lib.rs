@@ -1,0 +1,240 @@
+//! 视频源、原始帧与代数隔离的只读帧共享接口。
+
+use std::{fmt, sync::Arc};
+
+/// 解码后的内存像素格式。MJPEG 等压缩数据由采集端先解码。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "lowercase")]
+pub enum PixelFormat {
+    Bgra8,
+    Rgba8,
+    Gray8,
+    /// 每两个水平像素共享色度，按 Y0 U Y1 V 排列。宽度为偶数。
+    Yuy2,
+    /// 全尺寸 Y 平面及交错 UV 平面，UV 高度为原高的一半。宽高均为偶数。
+    Nv12,
+}
+
+/// 从共享缓冲区起点到平面首字节的偏移，以及相邻行起点的距离，单位均为字节。
+/// `stride` 可以包含行尾填充。各行按源画面从上至下存放。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlaneLayout {
+    pub offset: usize,
+    pub stride: usize,
+}
+
+/// 源画面整数像素坐标。左上是 `(0, 0)`，右下边缘不包含在区域内。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct RectPx {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl RectPx {
+    /// 空区域、坐标加法溢出或超出源画面宽高时返回 `false`。
+    pub fn fits_in(self, width: u32, height: u32) -> bool {
+        self.w != 0
+            && self.h != 0
+            && self.x.checked_add(self.w).is_some_and(|end| end <= width)
+            && self.y.checked_add(self.h).is_some_and(|end| end <= height)
+    }
+}
+
+/// 用于解析定格帧的完整标识。即使重新打开同一设备，也要使用新的代数。
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct FrameKey {
+    pub video_generation: u64,
+    pub frame_id: u64,
+}
+
+/// 多读者共享的不可变原始帧。帧号用于定位原图，帧序号用于判断是否有新帧。
+#[derive(Clone, Debug)]
+pub struct RawFrame {
+    /// 本次打开视频源的会话标识。
+    pub source_id: String,
+    pub frame_id: u64,
+    /// 同一代内严格递增。新代可以重新从 1 开始。重复读取同一帧不会增加序号。
+    pub frame_seq: u64,
+    pub video_generation: u64,
+    /// 采集时刻，单位毫秒，从进程共享单调时钟原点起算。用于帧间时间比较。
+    pub captured_at_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: PixelFormat,
+    /// NV12 依次为 Y、UV，其余格式仅有一个平面。
+    pub planes: Vec<PlaneLayout>,
+    pub bytes: Arc<[u8]>,
+}
+
+impl RawFrame {
+    pub fn key(&self) -> FrameKey {
+        FrameKey {
+            video_generation: self.video_generation,
+            frame_id: self.frame_id,
+        }
+    }
+
+    /// 发布前检查尺寸、平面数、行距和缓冲区范围。行尾填充允许省略最后一行的尾部。
+    /// 返回 `InvalidFrame` 时调用方丢弃该帧，继续保留上次发布结果。
+    pub fn validate_layout(&self) -> Result<(), VideoError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(VideoError::InvalidFrame);
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let packed = |bytes_per_pixel| {
+            w.checked_mul(bytes_per_pixel)
+                .ok_or(VideoError::InvalidFrame)
+        };
+        let layouts = match self.pixel_format {
+            PixelFormat::Bgra8 | PixelFormat::Rgba8 => [(packed(4)?, h), (0, 0)],
+            PixelFormat::Gray8 => [(w, h), (0, 0)],
+            PixelFormat::Yuy2 if w.is_multiple_of(2) => [(packed(2)?, h), (0, 0)],
+            PixelFormat::Nv12 if w.is_multiple_of(2) && h.is_multiple_of(2) => [(w, h), (w, h / 2)],
+            _ => return Err(VideoError::InvalidFrame),
+        };
+        let count = if self.pixel_format == PixelFormat::Nv12 {
+            2
+        } else {
+            1
+        };
+        if self.planes.len() != count {
+            return Err(VideoError::InvalidFrame);
+        }
+        let mut previous_end = 0;
+        for (plane, (row_bytes, rows)) in self.planes.iter().zip(layouts) {
+            if plane.stride < row_bytes || plane.offset < previous_end {
+                return Err(VideoError::InvalidFrame);
+            }
+            previous_end = plane
+                .stride
+                .checked_mul(rows - 1)
+                .and_then(|span| plane.offset.checked_add(span))
+                .and_then(|last_row| last_row.checked_add(row_bytes))
+                .filter(|end| *end <= self.bytes.len())
+                .ok_or(VideoError::InvalidFrame)?;
+        }
+        Ok(())
+    }
+}
+
+/// 单一已打开的视频源。调用者驱动采集，并在源切换或重连时重新分配代数。
+pub trait CaptureSource: Send {
+    /// 最多等待 `timeout_ms` 毫秒取得下一帧。`0` 表示只轮询。
+    /// 等待到期返回 `NoFrames`，断开后返回 `SourceLost`。
+    fn next_frame(&mut self, timeout_ms: u64) -> Result<Arc<RawFrame>, VideoError>;
+
+    /// 请求停止并释放源，等待上限为 `timeout_ms` 毫秒。重复停止返回同一次释放结果。
+    fn stop(&mut self, timeout_ms: u64) -> Result<(), VideoError>;
+}
+
+/// 进程内一写多读的帧共享边界。读者复制 `Arc`，共享同一份像素缓冲区。
+/// 实现者在换源时清空最新帧并切换代数。迟到的发布不能恢复已关闭的代数。
+pub trait FrameHub: Send + Sync {
+    /// 同一代发布时校验布局与帧序号。重复序号返回 `StaleFrame`，旧代返回 `FrameExpired`。
+    fn publish(&self, frame: Arc<RawFrame>) -> Result<(), VideoError>;
+
+    /// 非阻塞地读该代的最新帧。尚无帧返回 `NoFrames`，非当前代返回 `FrameExpired`。
+    fn latest(&self, video_generation: u64) -> Result<Arc<RawFrame>, VideoError>;
+}
+
+/// 与帧总线共享当前代数的定格帧缓存。代数切换立即使旧标识失效。
+/// 已取得的 `Arc` 仍可供原读者完成处理。
+pub trait PinnedFrames: Send + Sync {
+    /// 保存当前代帧的引用。重复锁定仍在池内的同一帧，返回相同标识。
+    fn pin(&self, frame: Arc<RawFrame>) -> Result<FrameKey, VideoError>;
+
+    /// 仅返回当前代且仍在池内的帧。旧代和已释放标识均返回 `FrameExpired`。
+    fn get(&self, key: FrameKey) -> Result<Arc<RawFrame>, VideoError>;
+
+    /// 移除池内的引用。重复释放或释放旧代标识没有副作用。
+    fn release(&self, key: FrameKey);
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VideoError {
+    FrameExpired,
+    StaleFrame,
+    InvalidFrame,
+    NoFrames,
+    SourceLost,
+    StopTimedOut,
+    Backend(String),
+}
+
+impl fmt::Display for VideoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FrameExpired => f.write_str("FRAME_EXPIRED"),
+            Self::StaleFrame => f.write_str("STALE_FRAME"),
+            Self::InvalidFrame => f.write_str("INVALID_FRAME"),
+            Self::NoFrames => f.write_str("NO_FRAMES"),
+            Self::SourceLost => f.write_str("SOURCE_LOST"),
+            Self::StopTimedOut => f.write_str("VIDEO_STOP_TIMEOUT"),
+            Self::Backend(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for VideoError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nv12_allows_padding_but_rejects_overlapping_or_truncated_planes() {
+        let mut frame = RawFrame {
+            source_id: "source-1".into(),
+            frame_id: 1,
+            frame_seq: 1,
+            video_generation: 1,
+            captured_at_ms: 10,
+            width: 4,
+            height: 2,
+            pixel_format: PixelFormat::Nv12,
+            planes: vec![
+                PlaneLayout {
+                    offset: 0,
+                    stride: 8,
+                },
+                PlaneLayout {
+                    offset: 16,
+                    stride: 8,
+                },
+            ],
+            bytes: Arc::from([0; 20]),
+        };
+        assert_eq!(frame.validate_layout(), Ok(()));
+        frame.planes[1].offset = 11;
+        assert_eq!(frame.validate_layout(), Err(VideoError::InvalidFrame));
+        frame.planes[1].offset = 17;
+        assert_eq!(frame.validate_layout(), Err(VideoError::InvalidFrame));
+    }
+
+    #[test]
+    fn crop_rejects_overflow_and_accepts_exact_source_edge() {
+        assert!(
+            RectPx {
+                x: 1,
+                y: 1,
+                w: 2,
+                h: 2
+            }
+            .fits_in(3, 3)
+        );
+        assert!(
+            !RectPx {
+                x: u32::MAX,
+                y: 0,
+                w: 1,
+                h: 1
+            }
+            .fits_in(u32::MAX, 3)
+        );
+    }
+}

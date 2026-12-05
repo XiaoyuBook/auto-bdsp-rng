@@ -1,0 +1,48 @@
+[package]
+name = "bdsp_core_gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+specta = [
+    "dep:specta",
+    "dep:specta-serde",
+    "dep:specta-typescript",
+    "video_hub/specta",
+    "controller_port/specta",
+    "vision_ops/specta",
+    "ecs_assets/specta",
+    "table_and_logs/specta",
+    "arbiter/specta",
+    "ecs_runtime/specta",
+    "notifier/specta",
+]
+
+[dependencies]
+video_hub = { path = "../video_hub" }
+controller_port = { path = "../controller_port" }
+vision_ops = { path = "../vision_ops" }
+ecs_assets = { path = "../ecs_assets" }
+table_and_logs = { path = "../table_and_logs" }
+arbiter = { path = "../arbiter" }
+ecs_runtime = { path = "../ecs_runtime" }
+notifier = { path = "../notifier" }
+bdsp_rng = { path = "../bdsp_rng" }
+bdsp_config_store = { path = "../bdsp_config_store" }
+bdsp_actions = { path = "../bdsp_actions" }
+bdsp_automation = { path = "../bdsp_automation" }
+bdsp_ledger = { path = "../bdsp_ledger" }
+serde.workspace = true
+specta = { workspace = true, optional = true }
+specta-serde = { workspace = true, optional = true }
+specta-typescript = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[[bin]]
+name = "export-core-contract"
+required-features = ["specta"]

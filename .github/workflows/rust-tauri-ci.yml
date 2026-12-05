@@ -1,0 +1,67 @@
+name: Rust and Tauri CI
+
+on:
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'tauri-shell/**'
+      - 'docs/assets/app-icon.ico'
+      - 'docs/assets/app-icon.png'
+      - 'rust-toolchain.toml'
+      - 'frontend/src/contract/generated/**'
+      - 'scripts/test-affected.ps1'
+      - 'scripts/check-rust-architecture.ps1'
+      - '.github/workflows/rust-tauri-ci.yml'
+  push:
+    paths:
+      - 'crates/**'
+      - 'tauri-shell/**'
+      - 'docs/assets/app-icon.ico'
+      - 'docs/assets/app-icon.png'
+      - 'rust-toolchain.toml'
+      - 'frontend/src/contract/generated/**'
+      - 'scripts/test-affected.ps1'
+      - 'scripts/check-rust-architecture.ps1'
+      - '.github/workflows/rust-tauri-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  affected-tests:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Use repository Rust toolchain
+        run: cargo --version
+      - name: Run affected tests
+        env:
+          CHANGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CHANGE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $full = $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -or $env:CHANGE_BASE -notmatch '^[0-9a-f]{40}$' -or $env:CHANGE_BASE -match '^0+$'
+          if (-not $full) {
+            $range = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+              "$($env:CHANGE_BASE)...$($env:CHANGE_HEAD)"
+            } else {
+              "$($env:CHANGE_BASE)..$($env:CHANGE_HEAD)"
+            }
+            $changed = @(git -c core.quotepath=false diff --name-only --no-renames $range --)
+            $full = $LASTEXITCODE -ne 0
+          }
+          if ($full) {
+            cargo fetch --locked --manifest-path crates/Cargo.toml
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            cargo fetch --locked --manifest-path tauri-shell/Cargo.toml --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            .\scripts\test-affected.ps1 -Full
+          } else {
+            .\scripts\test-affected.ps1 -ChangedFiles $changed
+          }
