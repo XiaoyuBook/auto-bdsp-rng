@@ -1,6 +1,66 @@
 //! 视频源、原始帧与代数隔离的只读帧共享接口。
 
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
+
+#[cfg(windows)]
+pub mod dshow;
+mod hub;
+#[cfg(windows)]
+pub mod msmf;
+mod pixels;
+pub mod synthetic;
+pub mod wgc;
+mod worker;
+
+pub use hub::{
+    CaptureStatus, JpegFrame, LatestFrameHub, PreviewSubscription, RawSubscription, VideoCapture,
+};
+pub use worker::CaptureCancellation;
+
+/// Windows 采集设备。`id` 为稳定设备路径，`name` 供界面显示。
+#[cfg(windows)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CaptureDevice {
+    pub id: String,
+    pub name: String,
+}
+
+/// Windows 设备请求的采集模式。宽高为像素，帧率为 FPS（分子除以分母）。
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeviceMode {
+    pub width: u32,
+    pub height: u32,
+    pub fps_numerator: u32,
+    pub fps_denominator: u32,
+}
+
+#[cfg(windows)]
+impl DeviceMode {
+    fn validate(self) -> Result<(), VideoError> {
+        if [
+            self.width,
+            self.height,
+            self.fps_numerator,
+            self.fps_denominator,
+        ]
+        .contains(&0)
+        {
+            return Err(VideoError::Backend("采集尺寸或帧率无效".into()));
+        }
+        Ok(())
+    }
+}
+
+/// 取进程单调时钟读数，单位毫秒。可与 `RawFrame::captured_at_ms` 直接比较。
+pub fn monotonic_ms() -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
 
 /// 解码后的内存像素格式。MJPEG 等压缩数据由采集端先解码。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -71,6 +131,7 @@ pub struct RawFrame {
 }
 
 impl RawFrame {
+    /// 取得本帧的完整定格标识。标识随连接代数失效。
     pub fn key(&self) -> FrameKey {
         FrameKey {
             video_generation: self.video_generation,
@@ -124,7 +185,13 @@ impl RawFrame {
 
 /// 单一已打开的视频源。调用者驱动采集，并在源切换或重连时重新分配代数。
 pub trait CaptureSource: Send {
+    /// 可选的跨线程取消句柄，用于唤醒正等待帧的读取。默认源依靠 `next_frame` 的超时退出。
+    fn cancellation(&self) -> Option<CaptureCancellation> {
+        None
+    }
+
     /// 最多等待 `timeout_ms` 毫秒取得下一帧。`0` 表示只轮询。
+    /// 后端在帧抵达时记录单调时间，在同一会话内分配严格递增的帧号及序号。
     /// 等待到期返回 `NoFrames`，断开后返回 `SourceLost`。
     fn next_frame(&mut self, timeout_ms: u64) -> Result<Arc<RawFrame>, VideoError>;
 
@@ -132,10 +199,24 @@ pub trait CaptureSource: Send {
     fn stop(&mut self, timeout_ms: u64) -> Result<(), VideoError>;
 }
 
+impl<T: CaptureSource + ?Sized> CaptureSource for Box<T> {
+    fn cancellation(&self) -> Option<CaptureCancellation> {
+        (**self).cancellation()
+    }
+
+    fn next_frame(&mut self, timeout_ms: u64) -> Result<Arc<RawFrame>, VideoError> {
+        (**self).next_frame(timeout_ms)
+    }
+
+    fn stop(&mut self, timeout_ms: u64) -> Result<(), VideoError> {
+        (**self).stop(timeout_ms)
+    }
+}
+
 /// 进程内一写多读的帧共享边界。读者复制 `Arc`，共享同一份像素缓冲区。
 /// 实现者在换源时清空最新帧并切换代数。迟到的发布不能恢复已关闭的代数。
 pub trait FrameHub: Send + Sync {
-    /// 同一代发布时校验布局与帧序号。重复序号返回 `StaleFrame`，旧代返回 `FrameExpired`。
+    /// 同一代发布时校验布局、帧号和帧序号。编号未递增返回 `StaleFrame`，旧代返回 `FrameExpired`。
     fn publish(&self, frame: Arc<RawFrame>) -> Result<(), VideoError>;
 
     /// 非阻塞地读该代的最新帧。尚无帧返回 `NoFrames`，非当前代返回 `FrameExpired`。
@@ -155,6 +236,7 @@ pub trait PinnedFrames: Send + Sync {
     fn release(&self, key: FrameKey);
 }
 
+/// 视频读取、发布及释放的失败结果。`Display` 返回可记录的状态码或后端详情。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VideoError {
     FrameExpired,
@@ -162,6 +244,10 @@ pub enum VideoError {
     InvalidFrame,
     NoFrames,
     SourceLost,
+    /// 指定的窗口存在，但处于最小化状态。
+    WindowMinimized,
+    /// 指定的窗口已关闭或原句柄已经失效。
+    WindowClosed,
     StopTimedOut,
     Backend(String),
 }
@@ -174,6 +260,8 @@ impl fmt::Display for VideoError {
             Self::InvalidFrame => f.write_str("INVALID_FRAME"),
             Self::NoFrames => f.write_str("NO_FRAMES"),
             Self::SourceLost => f.write_str("SOURCE_LOST"),
+            Self::WindowMinimized => f.write_str("VIDEO_WINDOW_MINIMIZED"),
+            Self::WindowClosed => f.write_str("VIDEO_WINDOW_CLOSED"),
             Self::StopTimedOut => f.write_str("VIDEO_STOP_TIMEOUT"),
             Self::Backend(message) => f.write_str(message),
         }

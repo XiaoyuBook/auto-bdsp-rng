@@ -1,0 +1,179 @@
+use std::{
+    num::NonZeroUsize,
+    sync::{Arc, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+use video_hub::{
+    CaptureSource, CaptureStatus, FrameHub, LatestFrameHub, PinnedFrames, RawFrame, VideoCapture,
+    VideoError,
+    synthetic::{Fault, SyntheticSource},
+};
+
+fn bars(fault: Fault) -> SyntheticSource {
+    SyntheticSource::color_bars("bars", 1, 64, 24, 60, fault).unwrap()
+}
+
+fn capture() -> VideoCapture {
+    VideoCapture::new(NonZeroUsize::new(2).unwrap(), 15, 80).unwrap()
+}
+
+fn wait_for<T>(mut value: impl FnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(value) = value() {
+            return value;
+        }
+        assert!(start.elapsed() < Duration::from_secs(4));
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn abandoned_slow_previews_drop_old_frames_and_unsubscribed_does_not_encode() {
+    let mut capture = capture();
+    let generation = capture.start(bars(Fault::None), 300).unwrap();
+    let hub = capture.hub();
+    let mut a = hub.subscribe();
+    let mut b = hub.subscribe();
+    let raw = wait_for(|| a.try_next().unwrap());
+    let fixed = bars(Fault::NoFramesAfter(1)).next_frame(0).unwrap();
+    let isolated = Arc::new(LatestFrameHub::new(NonZeroUsize::MIN));
+    isolated.publish(fixed.clone()).unwrap();
+    let left = isolated.subscribe().try_next().unwrap().unwrap();
+    let right = isolated.subscribe().try_next().unwrap().unwrap();
+    assert!(Arc::ptr_eq(&left, &right));
+    let _ = b.try_next().unwrap();
+    wait_for(|| (hub.latest(generation).ok()?.frame_seq >= raw.frame_seq + 5).then_some(()));
+    assert_eq!(capture.preview_encodes(), 0);
+
+    let mut slow = capture.subscribe_preview();
+    let first = wait_for(|| slow.try_next().unwrap());
+    let pinned = slow.pin_frame(&first).unwrap();
+    assert_eq!(pinned, first.key);
+    wait_for(|| (hub.latest(generation).ok()?.frame_seq >= first.frame_seq + 15).then_some(()));
+    let newer = wait_for(|| slow.try_next().unwrap());
+    assert!(newer.frame_seq > first.frame_seq + 1);
+    assert_eq!(hub.get(pinned).unwrap().frame_seq, first.frame_seq);
+    assert_eq!(image::load_from_memory(&newer.bytes).unwrap().width(), 64);
+    drop(slow);
+    let encodes = capture.preview_encodes();
+    let last = hub.latest(generation).unwrap().frame_seq;
+    wait_for(|| (hub.latest(generation).ok()?.frame_seq >= last + 6).then_some(()));
+    assert_eq!(capture.preview_encodes(), encodes);
+    capture.stop(500).unwrap();
+}
+
+#[test]
+fn no_frames_alerts_for_first_and_running_timeouts_then_tracks_disconnect() {
+    let mut capture = capture();
+    let generation = capture.start(bars(Fault::NoFramesAfter(0)), 20).unwrap();
+    let hub = capture.hub();
+    wait_for(|| (hub.status(generation).unwrap() == CaptureStatus::NoFrames).then_some(()));
+    assert!(matches!(hub.latest(generation), Err(VideoError::NoFrames)));
+    capture.stop(300).unwrap();
+
+    let generation = capture.start(bars(Fault::NoFramesAfter(1)), 300).unwrap();
+    wait_for(|| (hub.status(generation).unwrap() == CaptureStatus::Live).then_some(()));
+    let first_observed = Instant::now();
+    wait_for(|| (hub.status(generation).unwrap() == CaptureStatus::NoFrames).then_some(()));
+    assert!(first_observed.elapsed() >= Duration::from_millis(900));
+    assert!(hub.latest(generation).is_ok());
+    capture.stop(300).unwrap();
+
+    let generation = capture.start(bars(Fault::DisconnectAfter(1)), 300).unwrap();
+    wait_for(|| {
+        (hub.status(generation).unwrap() == CaptureStatus::Failed(VideoError::SourceLost))
+            .then_some(())
+    });
+}
+
+#[test]
+fn stalled_read_cancels_and_reopens_generation() {
+    let mut capture = capture();
+    let generation = capture.start(bars(Fault::StallAfter(1)), 300).unwrap();
+    let hub = capture.hub();
+    let frame = wait_for(|| hub.latest(generation).ok());
+    let id = hub.pin_latest(frame.key()).unwrap();
+    let old_preview = capture.subscribe_preview();
+    assert!(Arc::ptr_eq(&hub.get(id).unwrap(), &frame));
+    thread::sleep(Duration::from_millis(25));
+    capture.stop(300).unwrap();
+    assert!(matches!(hub.get(id), Err(VideoError::FrameExpired)));
+    assert!(matches!(
+        hub.latest(generation),
+        Err(VideoError::FrameExpired)
+    ));
+    let gen2 = capture.start(bars(Fault::None), 300).unwrap();
+    assert!(gen2 > generation);
+    let r = wait_for(|| hub.latest(gen2).ok());
+    assert_eq!(r.video_generation, gen2);
+    let preview_encodes = capture.preview_encodes();
+    wait_for(|| (hub.latest(gen2).ok()?.frame_seq >= r.frame_seq + 6).then_some(()));
+    assert_eq!(capture.preview_encodes(), preview_encodes);
+    drop(old_preview);
+    assert_eq!(hub.pin(r).unwrap().video_generation, gen2);
+}
+
+#[test]
+fn evicted_id_never_resolves_again() {
+    let hub = LatestFrameHub::new(NonZeroUsize::MIN);
+    let mut source = bars(Fault::None);
+    let first = source.next_frame(100).unwrap();
+    let next = source.next_frame(100).unwrap();
+    let id = hub.pin(first.clone()).unwrap();
+    let next_id = hub.pin(next.clone()).unwrap();
+    assert!(matches!(hub.get(id), Err(VideoError::FrameExpired)));
+    assert_eq!(hub.pin(first), Err(VideoError::FrameExpired));
+    assert!(Arc::ptr_eq(&hub.get(next_id).unwrap(), &next));
+    hub.release(next_id);
+    assert!(matches!(hub.get(next_id), Err(VideoError::FrameExpired)));
+}
+
+#[test]
+fn noncooperative_reader_is_detached_at_deadline_and_late_result_cannot_publish() {
+    struct Hung {
+        entered: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+        frame: Arc<RawFrame>,
+    }
+    impl CaptureSource for Hung {
+        fn next_frame(&mut self, _: u64) -> Result<Arc<RawFrame>, VideoError> {
+            self.entered.send(()).unwrap();
+            self.resume.recv().unwrap();
+            Ok(self.frame.clone())
+        }
+        fn stop(&mut self, _: u64) -> Result<(), VideoError> {
+            Ok(())
+        }
+    }
+    let (entered, waiting) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let mut capture = capture();
+    let frame = bars(Fault::None).next_frame(0).unwrap();
+    let generation = capture
+        .start(
+            Hung {
+                entered,
+                resume,
+                frame,
+            },
+            300,
+        )
+        .unwrap();
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    let start = Instant::now();
+    assert_eq!(capture.stop(15), Err(VideoError::StopTimedOut));
+    assert!(start.elapsed() < Duration::from_millis(250));
+    assert_eq!(capture.stop(15), Err(VideoError::StopTimedOut));
+    let gen2 = capture.start(bars(Fault::NoFramesAfter(0)), 20).unwrap();
+    release.send(()).unwrap();
+    let hub = capture.hub();
+    wait_for(|| (hub.status(gen2).unwrap() == CaptureStatus::NoFrames).then_some(()));
+    assert!(matches!(
+        hub.latest(generation),
+        Err(VideoError::FrameExpired)
+    ));
+    assert!(matches!(hub.latest(gen2), Err(VideoError::NoFrames)));
+}

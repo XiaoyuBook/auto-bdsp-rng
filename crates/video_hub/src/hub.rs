@@ -1,0 +1,596 @@
+use std::{
+    collections::VecDeque,
+    num::NonZeroUsize,
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use arc_swap::{ArcSwap, ArcSwapOption};
+
+use crate::{
+    CaptureCancellation, CaptureSource, FrameHub, FrameKey, PinnedFrames, RawFrame, VideoError,
+    pixels::jpeg,
+    worker::{join_until, spawn},
+};
+
+const RUNNING_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
+const CAPTURE_POLL_MS: u64 = 20;
+const FALLBACK_STOP_MS: u64 = 1500;
+
+/// 发布源的实时可读状态。`NoFrames` 可在下一张有效帧抵达时自动恢复。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CaptureStatus {
+    Idle,
+    WaitingForFirstFrame,
+    Live,
+    /// 首帧超时，或已运行的源连续 1 秒无新帧。告警码为 `NO_FRAMES`。
+    NoFrames,
+    Failed(VideoError),
+}
+
+#[derive(Clone)]
+struct Snapshot {
+    generation: u64,
+    current: Option<Arc<RawFrame>>,
+    updated: Instant,
+    phase: Phase,
+}
+
+#[derive(Clone)]
+enum Phase {
+    Idle,
+    Active(Duration),
+    Failed(VideoError),
+}
+
+struct PinState {
+    generation: u64,
+    expired_through: u64,
+    frames: VecDeque<Arc<RawFrame>>,
+}
+
+/// 基于原子快照的帧总线和有界定格帧池。帧发布与最新帧的读取不拿定格池锁。
+pub struct LatestFrameHub {
+    snapshot: ArcSwap<Snapshot>,
+    pin_capacity: NonZeroUsize,
+    pins: Mutex<PinState>,
+}
+
+impl LatestFrameHub {
+    /// 建立代数为 1 的空总线。容量为同一时刻在池内保留的最多帧数。
+    pub fn new(pin_capacity: NonZeroUsize) -> Self {
+        Self {
+            snapshot: ArcSwap::from_pointee(Snapshot {
+                generation: 1,
+                current: None,
+                updated: Instant::now(),
+                phase: Phase::Idle,
+            }),
+            pin_capacity,
+            pins: Mutex::new(PinState {
+                generation: 1,
+                expired_through: 0,
+                frames: VecDeque::new(),
+            }),
+        }
+    }
+
+    /// 读取当前连接代数。此代数可用于绑定一个只读取当前连接的订阅者。
+    pub fn generation(&self) -> u64 {
+        self.snapshot.load().generation
+    }
+
+    /// 清空当前帧并递增连接代数，原子失效所有旧帧标识。请由单一源控制方调用。
+    pub fn advance_generation(&self) -> u64 {
+        let previous = self.snapshot.rcu(|old| {
+            Arc::new(Snapshot {
+                generation: old.generation.checked_add(1).expect("视频连接代数耗尽"),
+                current: None,
+                updated: Instant::now(),
+                phase: Phase::Idle,
+            })
+        });
+        let generation = previous.generation + 1;
+        let mut pins = self.pins.lock().unwrap();
+        if pins.generation < generation {
+            pins.generation = generation;
+            pins.expired_through = 0;
+            pins.frames.clear();
+        }
+        generation
+    }
+
+    /// 读取给定代数的当前状态。首次等待与无帧时限均由单调时钟计算。
+    pub fn status(&self, generation: u64) -> Result<CaptureStatus, VideoError> {
+        let state = self.snapshot.load();
+        if state.generation != generation {
+            return Err(VideoError::FrameExpired);
+        }
+        Ok(match &state.phase {
+            Phase::Failed(error) => CaptureStatus::Failed(error.clone()),
+            Phase::Idle if state.current.is_none() => CaptureStatus::Idle,
+            Phase::Active(first_timeout) if state.current.is_none() => {
+                if state.updated.elapsed() >= *first_timeout {
+                    CaptureStatus::NoFrames
+                } else {
+                    CaptureStatus::WaitingForFirstFrame
+                }
+            }
+            _ if state.updated.elapsed() >= RUNNING_FRAME_TIMEOUT => CaptureStatus::NoFrames,
+            _ => CaptureStatus::Live,
+        })
+    }
+
+    /// 订阅当前代数。每次读取只返回未读的最新帧，无排队或背压。
+    pub fn subscribe(self: &Arc<Self>) -> RawSubscription {
+        RawSubscription {
+            hub: self.clone(),
+            generation: self.generation(),
+            seen: None,
+        }
+    }
+
+    /// 锁定当前最新帧。标识与最新帧不匹配时返回 `FrameExpired`。
+    /// 若调用者已保存其他帧的 `Arc`，可用 `PinnedFrames::pin` 直接锁定它。
+    pub fn pin_latest(&self, key: FrameKey) -> Result<FrameKey, VideoError> {
+        let frame = self.latest(key.video_generation).map_err(|error| {
+            if error == VideoError::NoFrames {
+                VideoError::FrameExpired
+            } else {
+                error
+            }
+        })?;
+        if frame.key() != key {
+            return Err(VideoError::FrameExpired);
+        }
+        self.pin(frame)
+    }
+
+    fn set_phase(&self, generation: u64, phase: Phase, updated: Instant) {
+        self.snapshot.rcu(|old| {
+            if old.generation == generation {
+                Arc::new(Snapshot {
+                    phase: phase.clone(),
+                    updated,
+                    ..(**old).clone()
+                })
+            } else {
+                old.clone()
+            }
+        });
+    }
+}
+
+impl FrameHub for LatestFrameHub {
+    fn publish(&self, frame: Arc<RawFrame>) -> Result<(), VideoError> {
+        let received = Instant::now();
+        frame.validate_layout()?;
+        loop {
+            let current = self.snapshot.load();
+            if frame.video_generation != current.generation
+                || matches!(current.phase, Phase::Failed(_))
+            {
+                return Err(VideoError::FrameExpired);
+            }
+            if current.current.as_ref().is_some_and(|old| {
+                old.frame_seq >= frame.frame_seq || old.frame_id >= frame.frame_id
+            }) {
+                return Err(VideoError::StaleFrame);
+            }
+            let next = Arc::new(Snapshot {
+                current: Some(frame.clone()),
+                updated: received,
+                ..(**current).clone()
+            });
+            let previous = self.snapshot.compare_and_swap(&current, next);
+            if Arc::ptr_eq(&previous, &current) {
+                return Ok(());
+            }
+        }
+    }
+
+    fn latest(&self, generation: u64) -> Result<Arc<RawFrame>, VideoError> {
+        let state = self.snapshot.load();
+        if state.generation != generation {
+            return Err(VideoError::FrameExpired);
+        }
+        state.current.clone().ok_or(VideoError::NoFrames)
+    }
+}
+
+impl PinnedFrames for LatestFrameHub {
+    fn pin(&self, frame: Arc<RawFrame>) -> Result<FrameKey, VideoError> {
+        let key = frame.key();
+        let mut pins = self.pins.lock().unwrap();
+        let generation = self.generation();
+        if key.video_generation != generation {
+            return Err(VideoError::FrameExpired);
+        }
+        // 换代先原子发布，清理池子随后取得锁。并发 pin 可以先完成新代的初始化。
+        if pins.generation != generation {
+            pins.generation = generation;
+            pins.expired_through = 0;
+            pins.frames.clear();
+        }
+        if pins.frames.iter().any(|entry| entry.key() == key) {
+            return Ok(key);
+        }
+        // 失效高水位有界。旧于已淘汰或释放帧号的未定格帧也不再接受。
+        if key.frame_id <= pins.expired_through {
+            return Err(VideoError::FrameExpired);
+        }
+        frame.validate_layout()?;
+        pins.frames.push_back(frame);
+        if pins.frames.len() > self.pin_capacity.get()
+            && let Some(old) = pins.frames.pop_front()
+        {
+            pins.expired_through = pins.expired_through.max(old.frame_id);
+        }
+        Ok(key)
+    }
+
+    fn get(&self, key: FrameKey) -> Result<Arc<RawFrame>, VideoError> {
+        let pins = self.pins.lock().unwrap();
+        if key.video_generation != self.generation() || pins.generation != key.video_generation {
+            return Err(VideoError::FrameExpired);
+        }
+        pins.frames
+            .iter()
+            .find(|frame| frame.key() == key)
+            .cloned()
+            .ok_or(VideoError::FrameExpired)
+    }
+
+    fn release(&self, key: FrameKey) {
+        let mut pins = self.pins.lock().unwrap();
+        if key.video_generation != self.generation() || pins.generation != key.video_generation {
+            return;
+        }
+        if let Some(index) = pins.frames.iter().position(|frame| frame.key() == key) {
+            pins.frames.remove(index);
+            pins.expired_through = pins.expired_through.max(key.frame_id);
+        }
+    }
+}
+
+/// 每个读者拥有独立的读取进度。读者间共享像素与帧元数据。
+pub struct RawSubscription {
+    hub: Arc<LatestFrameHub>,
+    generation: u64,
+    seen: Option<u64>,
+}
+
+impl RawSubscription {
+    /// 非阻塞读取当前代最新的未读帧。无新帧返回 `Ok(None)`，换代返回 `FrameExpired`。
+    pub fn try_next(&mut self) -> Result<Option<Arc<RawFrame>>, VideoError> {
+        let frame = match self.hub.latest(self.generation) {
+            Ok(frame) => frame,
+            Err(VideoError::NoFrames) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if self.seen == Some(frame.frame_seq) {
+            return Ok(None);
+        }
+        self.seen = Some(frame.frame_seq);
+        Ok(Some(frame))
+    }
+}
+
+/// 某张原始帧对应的共享 JPEG。宽高单位为像素，时间沿用原始帧时间。
+#[derive(Debug)]
+pub struct JpegFrame {
+    pub key: FrameKey,
+    pub frame_seq: u64,
+    pub captured_at_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Arc<[u8]>,
+    raw: Arc<RawFrame>,
+    owner: Weak<LatestFrameHub>,
+}
+
+#[derive(Default)]
+struct PreviewReaders {
+    count: usize,
+    epoch: u64,
+    generation: u64,
+}
+
+struct Preview {
+    readers: Mutex<PreviewReaders>,
+    latest: ArcSwapOption<JpegFrame>,
+    attempts: AtomicU64,
+    closed: AtomicBool,
+}
+
+/// 按需 JPEG 预览订阅。析构最后一位读者时停止安排新的编码工作。
+pub struct PreviewSubscription {
+    hub: Arc<LatestFrameHub>,
+    preview: Arc<Preview>,
+    generation: u64,
+    seen: Option<u64>,
+}
+
+impl PreviewSubscription {
+    /// 非阻塞读取本代最新的未读 JPEG。换代返回 `FrameExpired`，尚无新图返回 `Ok(None)`。
+    pub fn try_next(&mut self) -> Result<Option<Arc<JpegFrame>>, VideoError> {
+        if self.hub.generation() != self.generation {
+            return Err(VideoError::FrameExpired);
+        }
+        let frame = self.preview.latest.load_full().filter(|frame| {
+            frame.key.video_generation == self.generation && self.seen != Some(frame.frame_seq)
+        });
+        if let Some(frame) = &frame {
+            self.seen = Some(frame.frame_seq);
+        }
+        Ok(frame)
+    }
+
+    /// 保存这张预览对应的原始帧。即使最新帧已更新，仍可定格当前显示的原图。
+    /// 换代或原始帧标识已释放时返回 `FrameExpired`。
+    pub fn pin_frame(&self, frame: &JpegFrame) -> Result<FrameKey, VideoError> {
+        if frame.key.video_generation != self.generation
+            || !Weak::ptr_eq(&Arc::downgrade(&self.hub), &frame.owner)
+        {
+            return Err(VideoError::FrameExpired);
+        }
+        self.hub.pin(frame.raw.clone())
+    }
+}
+
+impl Drop for PreviewSubscription {
+    fn drop(&mut self) {
+        let mut readers = self.preview.readers.lock().unwrap();
+        if readers.generation != self.generation {
+            return;
+        }
+        readers.count -= 1;
+        if readers.count == 0 {
+            readers.epoch = readers.epoch.wrapping_add(1);
+            self.preview.latest.store(None);
+        }
+    }
+}
+
+fn encode_preview(hub: Weak<LatestFrameHub>, preview: Arc<Preview>, period: Duration, quality: u8) {
+    let mut seen = None;
+    while !preview.closed.load(Ordering::Acquire) {
+        let started = Instant::now();
+        let Some(hub) = hub.upgrade() else {
+            break;
+        };
+        let active = {
+            let readers = preview.readers.lock().unwrap();
+            (readers.count > 0).then_some((readers.generation, readers.epoch))
+        };
+        let Some((generation, epoch)) =
+            active.filter(|(generation, _)| *generation == hub.generation())
+        else {
+            // 首位有效订阅者负责唤醒线程。没有读者时无需周期性调度编码器。
+            thread::park();
+            continue;
+        };
+        if let Ok(frame) = hub.latest(generation)
+            && seen != Some((frame.key(), epoch))
+        {
+            {
+                let readers = preview.readers.lock().unwrap();
+                if readers.count == 0 || readers.epoch != epoch || hub.generation() != generation {
+                    continue;
+                }
+                preview.attempts.fetch_add(1, Ordering::Relaxed);
+            }
+            seen = Some((frame.key(), epoch));
+            if let Ok(bytes) = jpeg(&frame, quality) {
+                let readers = preview.readers.lock().unwrap();
+                if readers.epoch == epoch && hub.generation() == frame.video_generation {
+                    preview.latest.store(Some(Arc::new(JpegFrame {
+                        key: frame.key(),
+                        frame_seq: frame.frame_seq,
+                        captured_at_ms: frame.captured_at_ms,
+                        width: frame.width,
+                        height: frame.height,
+                        bytes,
+                        raw: frame,
+                        owner: Arc::downgrade(&hub),
+                    })));
+                }
+            }
+        }
+        thread::park_timeout(period.saturating_sub(started.elapsed()));
+    }
+}
+
+struct Running {
+    cancel: CaptureCancellation,
+    source_cancel: Option<CaptureCancellation>,
+    deadline: Arc<OnceLock<(Instant, Duration)>>,
+    worker: JoinHandle<Result<(), VideoError>>,
+}
+
+/// 持有单个采集会话及独立的预览线程，负责源切换、取消和限时等待释放。
+pub struct VideoCapture {
+    hub: Arc<LatestFrameHub>,
+    preview: Arc<Preview>,
+    preview_worker: JoinHandle<()>,
+    running: Option<Running>,
+    last_stop: Option<Result<(), VideoError>>,
+}
+
+impl VideoCapture {
+    /// 初始化空会话，预览 FPS 取 1 至 240，JPEG 质量取 1 至 100。
+    /// 创建线程失败或参数超界时返回 `Backend`。
+    pub fn new(
+        pin_capacity: NonZeroUsize,
+        preview_fps: u32,
+        jpeg_quality: u8,
+    ) -> Result<Self, VideoError> {
+        if !(1..=240).contains(&preview_fps) || !(1..=100).contains(&jpeg_quality) {
+            return Err(VideoError::Backend("无效的 JPEG 预览帧率或质量".into()));
+        }
+        let hub = Arc::new(LatestFrameHub::new(pin_capacity));
+        let preview = Arc::new(Preview {
+            readers: Mutex::default(),
+            latest: ArcSwapOption::empty(),
+            attempts: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+        });
+        let weak = Arc::downgrade(&hub);
+        let encoder = preview.clone();
+        let period = Duration::from_secs_f64(1.0 / f64::from(preview_fps));
+        let preview_worker = spawn("video-preview", move || {
+            encode_preview(weak, encoder, period, jpeg_quality)
+        })?;
+        Ok(Self {
+            hub,
+            preview,
+            preview_worker,
+            running: None,
+            last_stop: None,
+        })
+    }
+
+    /// 取得公开的帧总线和定格池。消费者应通过所需 trait 读取。
+    pub fn hub(&self) -> Arc<LatestFrameHub> {
+        self.hub.clone()
+    }
+
+    /// 将已打开的源连接到当前代数并启动读取。传入首帧时限，单位毫秒。
+    /// 已有会话时返回 `Backend`。换源时先调用 `stop`，再打开并接入新源。
+    pub fn start(
+        &mut self,
+        mut source: impl CaptureSource + 'static,
+        first_frame_timeout_ms: u64,
+    ) -> Result<u64, VideoError> {
+        if self.running.is_some() {
+            return Err(VideoError::Backend("视频源仍处于连接状态".into()));
+        }
+        let generation = self.hub.generation();
+        self.hub.set_phase(
+            generation,
+            Phase::Active(Duration::from_millis(first_frame_timeout_ms)),
+            Instant::now(),
+        );
+        let hub = self.hub.clone();
+        let cancel = CaptureCancellation::default();
+        let source_cancel = source.cancellation();
+        let run_cancel = cancel.clone();
+        let deadline = Arc::new(OnceLock::<(Instant, Duration)>::new());
+        let run_deadline = deadline.clone();
+        let worker = spawn("video-capture", move || {
+            while !run_cancel.is_cancelled() {
+                let result = source.next_frame(CAPTURE_POLL_MS);
+                if run_cancel.is_cancelled() {
+                    break;
+                }
+                match result {
+                    Ok(frame) => {
+                        // 保留源的单调时间与序号。改代时仅复制帧头，共用像素缓冲区。
+                        let frame = if frame.video_generation == generation {
+                            frame
+                        } else {
+                            let mut header = Arc::unwrap_or_clone(frame);
+                            header.video_generation = generation;
+                            Arc::new(header)
+                        };
+                        if hub.publish(frame) == Err(VideoError::FrameExpired) {
+                            break;
+                        }
+                    }
+                    Err(VideoError::NoFrames) => {
+                        run_cancel.wait(Duration::from_millis(1));
+                    }
+                    Err(error) => {
+                        hub.set_phase(generation, Phase::Failed(error), Instant::now());
+                        break;
+                    }
+                }
+            }
+            let remaining = run_deadline
+                .get()
+                .map_or(FALLBACK_STOP_MS, |(begin, limit)| {
+                    limit.saturating_sub(begin.elapsed()).as_millis() as u64
+                });
+            source.stop(remaining)
+        })
+        .inspect_err(|error| {
+            self.hub
+                .set_phase(generation, Phase::Failed(error.clone()), Instant::now())
+        })?;
+        self.last_stop = None;
+        self.running = Some(Running {
+            cancel,
+            source_cancel,
+            deadline,
+            worker,
+        });
+        Ok(generation)
+    }
+
+    /// 订阅当前代的 JPEG。预览只保留一张图，慢读者会跳过旧图。
+    pub fn subscribe_preview(&self) -> PreviewSubscription {
+        let mut readers = self.preview.readers.lock().unwrap();
+        let generation = self.hub.generation();
+        if readers.generation != generation {
+            readers.count = 0;
+            readers.generation = generation;
+            readers.epoch = readers.epoch.wrapping_add(1);
+        }
+        if readers.count == 0 {
+            self.preview_worker.thread().unpark();
+        }
+        readers.count += 1;
+        PreviewSubscription {
+            hub: self.hub.clone(),
+            preview: self.preview.clone(),
+            generation,
+            seen: None,
+        }
+    }
+
+    /// 返回自创建以来安排的 JPEG 编码次数，含失败的尝试，可用于诊断按需编码。
+    pub fn preview_encodes(&self) -> u64 {
+        self.preview.attempts.load(Ordering::Relaxed)
+    }
+
+    /// 立即推进代数并请求停止。只在给定毫秒时限内等待释放。
+    /// 超时返回 `StopTimedOut`，随后仍可尝试打开新源。重复调用返回同一次释放结果。
+    pub fn stop(&mut self, timeout_ms: u64) -> Result<(), VideoError> {
+        if let Some(run) = self.running.take() {
+            let started = Instant::now();
+            let limit = Duration::from_millis(timeout_ms);
+            let generation = self.hub.advance_generation();
+            {
+                let mut readers = self.preview.readers.lock().unwrap();
+                readers.count = 0;
+                readers.generation = generation;
+                readers.epoch = readers.epoch.wrapping_add(1);
+                self.preview.latest.store(None);
+            }
+            let _ = run.deadline.set((started, limit));
+            run.cancel.cancel();
+            if let Some(signal) = run.source_cancel {
+                signal.cancel();
+            }
+            self.last_stop = Some(join_until(
+                run.worker,
+                limit.saturating_sub(started.elapsed()),
+            ));
+        }
+        self.last_stop.clone().unwrap_or(Ok(()))
+    }
+}
+
+impl Drop for VideoCapture {
+    fn drop(&mut self) {
+        if self.running.is_some() {
+            let _ = self.stop(0);
+        }
+        self.preview.closed.store(true, Ordering::Release);
+        self.preview_worker.thread().unpark();
+    }
+}
