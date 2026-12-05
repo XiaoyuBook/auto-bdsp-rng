@@ -219,6 +219,7 @@ dependencies = [
  "bdsp_ledger",
  "bdsp_rng",
  "ecs_runtime",
+ "serde_json",
 ]
 
 [[package]]

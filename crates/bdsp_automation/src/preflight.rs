@@ -12,7 +12,7 @@ use bdsp_config_store::{
 use bdsp_ledger::{AbilityFilter, HuntTarget, TargetFilter};
 use bdsp_rng::{
     SeedPair64,
-    species::{GameVersion, encounter},
+    species::{CHARACTERISTICS, GameVersion, NATURES, encounter},
 };
 use serde_json::Value;
 
@@ -168,7 +168,18 @@ pub fn decode_target(
                     .into_iter()
                     .flatten()
                     .any(|[low, high]| low > high)
-                || filter.characteristic_ids.iter().any(|id| *id >= 30)
+                || filter
+                    .characteristic_ids
+                    .iter()
+                    .any(|id| usize::from(*id) >= CHARACTERISTICS.len())
+                || filter
+                    .natures
+                    .iter()
+                    .any(|name| !NATURES.contains(&name.trim()))
+                || filter
+                    .characteristics
+                    .iter()
+                    .any(|name| !CHARACTERISTICS.contains(&name.trim()))
                 || matches!(filter.ability, Some(AbilityFilter::Index(3..)))
             {
                 return Err(WorkflowFailure::script("目标条件包含无效索引或区间"));
@@ -225,9 +236,11 @@ fn hunt_checker<'a>() -> ReadinessChecker<HuntPreflight<'a>> {
         ))
     });
     checker.register(|ctx| {
-        let valid = ctx
-            .estimated_delay
-            .is_some_and(|delay| delay >= 0 && (!ctx.config.starter_auto || delay < 78));
+        let valid = ctx.estimated_delay.is_some_and(|delay| {
+            delay >= 0
+                && (!ctx.config.starter_auto
+                    || crate::starter::validate_starter_delay(delay).is_ok())
+        });
         Some(condition(
             "delay",
             "Delay 策略",
@@ -354,7 +367,7 @@ fn tid_checker<'a>() -> ReadinessChecker<TidPreflight<'a>> {
                 && ctx.config.capture_retries <= 99
                 && ctx.config.range <= MAX_TID_RANGE
                 && ctx.config.delay <= 1_000_000_000
-                && !matches!(ctx.config.loop_mode, LoopMode::Count { count: 0 }),
+                && !matches!(ctx.config.loop_mode, LoopMode::Count { count } if !(1..=9_999).contains(&count)),
             "请检查起点、范围（最多 999999 帧）、循环次数或重试次数",
             "调整运行参数",
         ))
