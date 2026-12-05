@@ -75,7 +75,7 @@ export function SeedConfigField({
           <button
             className="btn"
             disabled={!cfg || lockedCfg || editingHere}
-            title={lockedCfg ? '御三家专用配置的模板与时序固定，不能作为新配置的起点' : '以当前配置的值为起点，另存为新的配置文件'}
+            title={lockedCfg ? '御三家专用配置不能作为新配置的起点' : '以当前配置的值为起点，另存为新的配置文件'}
             onClick={() => beginSeedEdit('create', id, scope)}
             data-testid={testId + '-new'}
           >
@@ -127,6 +127,7 @@ function SeedEditCard({ testId }: { testId: string }) {
   const c = e.cfg;
   const base = list.find((x) => x.id === e.baseId);
   const lock = new Set(c.locked ?? []);
+  const needsTemplate = !e.template && (c.needsTemplateCapture ?? !c.hasTemplate) && !lock.has('template');
   const previewId = e.mode === 'create' ? e.baseId : c.id;
 
   useEffect(() => {
@@ -208,7 +209,7 @@ function SeedEditCard({ testId }: { testId: string }) {
       {lock.size > 0 && (
         <div className="callout warn" data-testid="seed-locked-note">
           <I.lock s={14} />
-          <span>{c.lockedReason ?? '此配置的部分参数由程序固定。'}可以调整眼睛范围 ROI 和匹配阈值；下方锁定项显示的是实际使用的值。</span>
+          <span>{c.lockedReason ?? '此配置的部分参数由程序固定。'}可以调整眼睛范围 ROI 和匹配阈值{!lock.has('template') && '，也可以自行截取眼睛模板'}。</span>
         </div>
       )}
 
@@ -222,6 +223,9 @@ function SeedEditCard({ testId }: { testId: string }) {
 
       <div className="seed-sec">
         <div className="sec-t">眼睛识别</div>
+        {needsTemplate && <div className="callout warn" role="status" data-testid="seed-needs-template">
+          <I.warn s={14} />首次使用此配置前，请连接视频，截取一张睁眼画面的模板并保存。
+        </div>}
         <div className="eye-rows">
           <div className="eye-row">
             <div className="eye-k">眼睛范围 ROI<small>程序搜索眼睛的区域</small></div>

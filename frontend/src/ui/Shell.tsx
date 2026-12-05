@@ -11,7 +11,7 @@ import { JoyConPad } from './JoyConPad';
 import { fmtClock, fmtDuration, fmtInt, tid6 } from '../lib/format';
 import { phaseLabel } from '../sample/backend';
 import { spName } from '../data/game';
-import { isDesktop } from '../desktop/backend';
+import { isDesktop, isTauri } from '../desktop/backend';
 import { errorText } from '../lib/frames';
 
 const SRC_LABEL: Record<LogSource, string> = { app: '应用', hunt: '定点', tid: 'TID', capture: '捕捉', ocr: 'OCR', easycon: '伊机控', script: '脚本' };
@@ -716,6 +716,47 @@ export function VirtualPad() {
   const occupied = useStore(controllerOccupied);
   const deviceConnected = useStore((s) => s.devices.easycon.status === 'connected');
   const keyboard = useStore((s) => s.controllerKeyboard);
+  const blockTyping = useStore(s => Boolean(s.ui.modal || s.ui.popover || s.framing));
+  const editingContext = useRef(blockTyping);
+  editingContext.current = blockTyping;
+  const refreshEditing = useRef<(() => void) | undefined>();
+  useEffect(() => {
+    if (!isTauri) return;
+    let composing = false;
+    let disposed = false;
+    let pending = Promise.resolve();
+    const report = () => {
+      if (disposed) return;
+      const el = document.activeElement;
+      const typing = document.hasFocus() && (composing || editingContext.current || (el instanceof HTMLElement && (
+        el.isContentEditable || el.matches('textarea, select, input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]):not([type=range]), [role=textbox]')
+      )));
+      // 按焦点与 IME 事件的先后顺序上报。否则延迟的失焦消息可能解除新输入框的抑制。
+      pending = pending.then(() => disposed ? undefined : api().request('controller.setTypingInInput', { typing })).catch(() => {});
+    };
+    const start = () => { composing = true; report(); };
+    const end = () => { composing = false; report(); };
+    const blur = () => { composing = false; queueMicrotask(report); };
+    const refresh = () => queueMicrotask(report);
+    refreshEditing.current = refresh;
+    document.addEventListener('focusin', refresh, true);
+    document.addEventListener('focusout', refresh, true);
+    document.addEventListener('compositionstart', start, true);
+    document.addEventListener('compositionend', end, true);
+    window.addEventListener('focus', refresh);
+    window.addEventListener('blur', blur);
+    return () => {
+      disposed = true;
+      refreshEditing.current = undefined;
+      document.removeEventListener('focusin', refresh, true);
+      document.removeEventListener('focusout', refresh, true);
+      document.removeEventListener('compositionstart', start, true);
+      document.removeEventListener('compositionend', end, true);
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('blur', blur);
+    };
+  }, []);
+  useEffect(() => { refreshEditing.current?.(); }, [blockTyping]);
   useEffect(() => {
     if (!connected) return;
     void syncControllerKeyboard().catch((err: unknown) => toast(errorText(err), 'error'));
@@ -780,6 +821,8 @@ export function VirtualPad() {
     if (!active) releaseInputs('key-');
   }, [active, occupied, deviceConnected]);
   useEffect(() => {
+    // Windows 钩子是 Tauri 窗口唯一的游戏键来源，也处理 Esc 和 Ctrl+Esc。
+    if (isTauri) return;
     const down = (event: KeyboardEvent) => {
       const state = getState();
       const { ui, framing } = state;

@@ -1,6 +1,7 @@
 import { errorText } from '../lib/frames';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { PreflightItem, TidConfig, TidRow } from '../contract/types';
+import type { NamingResult, PreflightItem, TidConfig, TidRow } from '../contract/types';
+import { isTauri } from '../desktop/backend';
 import { TidIdTable, TidRows, type TidTableSeed } from './TidIdTable';
 import { api, clearFix, dismissTask, missingRequired, preflightItems, taskStopping, requestFix, stopTask, toast, useStore, shallow, etaNow, navigate, openLog } from '../store';
 import { I, Spinner } from '../ui/icons';
@@ -213,6 +214,13 @@ function TidConfigView({ cfg, setCfg, tabs, save, saving, dirty, onStarted }: {
                 <div className="field" style={{ width: 160 }}><label>搜索范围</label><NumInput value={cfg.range} min={0} max={TID_MAX} step={1000} aria-label="搜索范围" suffix="帧" onChange={(v) => set({ range: v })} /></div>
                 <div className="field" style={{ width: 140 }}><label>delay</label><NumInput value={cfg.delay} min={0} max={TID_MAX} aria-label="delay" suffix="帧" onChange={(v) => set({ delay: v })} /><span className="hint">取名脚本提前触发的帧数</span></div>
               </div>
+              {isTauri && <div className="field">
+                <label className="row">
+                  <input type="checkbox" checked={cfg.ocrEnabled ?? false} onChange={e => set({ ocrEnabled: e.target.checked })} data-testid="tid-ocr-enabled" />
+                  启用屏幕 TID OCR 核对
+                </label>
+                <span className="hint">默认关闭。关闭时请在取名后查看训练家卡片并人工核对。</span>
+              </div>}
               <SeedConfigField scope="tid.seed" label="TID Seed 配置（眼睛识别）" value={cfg.seedConfigId} kinds={['tid']} onChange={(id) => set({ seedConfigId: id })} testId="tid-config" />
             </div>
           </section>
@@ -264,11 +272,21 @@ function TidConfigView({ cfg, setCfg, tabs, save, saving, dirty, onStarted }: {
   );
 }
 
+const namingCopy: Record<NamingResult['status'], { title: string; detail: string; good?: boolean }> = {
+  done: { title: '取名脚本已执行完毕', detail: '请在游戏中查看训练家卡片确认 ID。', good: true },
+  verified: { title: '屏幕 TID 核对通过', detail: '屏幕上识别的 TID 已匹配。', good: true },
+  mismatch: { title: '屏幕 TID 不匹配', detail: '请查看本轮记录中的目标和识别结果。' },
+  unreadable: { title: '无法识别屏幕 TID', detail: '已保留现场，请人工核对训练家卡片。' },
+  skippedLate: { title: '错过触发帧', detail: '本轮已跳过取名动作。' },
+  failed: { title: '取名脚本执行失败', detail: '请查看本轮日志。' },
+};
+
 function TidRun({ tabs, onBack }: { tabs: ReactNode; onBack: () => void }) {
   const task = useStore((s) => s.task)!;
   const p = task.progress;
   const now = useNow(1000, !!p);
   const stopped = task.status === 'stopped';
+  const naming = task.naming && namingCopy[task.naming.status];
   const targetRow = useTargetRow(task.runId, task.round, stopped ? undefined : task.summary?.lockedAdv);
   const eta = etaNow(p, now);
   const arrive = p ? Date.now() + eta : undefined;
@@ -283,14 +301,14 @@ function TidRun({ tabs, onBack }: { tabs: ReactNode; onBack: () => void }) {
         {!stopped && <button className="btn danger" onClick={stopTask} disabled={taskStopping(task)} data-testid="stop">{taskStopping(task) ? <Spinner /> : <I.stop s={13} />}{taskStopping(task) ? '正在停止…' : task.status === 'preparing' ? '取消准备' : '停止'}</button>}
       </div>
 
-      {task.naming && (
-        <section className={`report ${task.naming.status === 'done' ? 'good' : 'warn'}`} data-testid="naming-result">
+      {task.naming && naming && (
+        <section className={`report ${naming.good ? 'good' : 'warn'}`} data-testid="naming-result">
           <div className="report-h">
-            <div className="report-ic">{task.naming.status === 'done' ? <I.check s={18} /> : <I.warn s={18} />}</div>
+            <div className="report-ic">{naming.good ? <I.check s={18} /> : <I.warn s={18} />}</div>
             <div className="grow">
               <div className="dim" style={{ fontSize: 12 }}>已确认的执行结果 · 第 {task.naming.round} 轮</div>
-              <h2>{task.naming.status === 'done' ? '取名脚本已执行完毕' : task.naming.status === 'skippedLate' ? '错过触发帧' : '取名脚本执行失败'}</h2>
-              <p>目标 <b className="mono" style={{ fontSize: 18, letterSpacing: '0.08em', color: 'var(--tx-1)' }}>{tid6(task.naming.targetTid)}</b>。{task.naming.status === 'done' ? '请在游戏中查看训练家卡片确认 ID。' : task.naming.status === 'skippedLate' ? '本轮已跳过取名动作。' : '请查看本轮日志。'}</p>
+              <h2>{naming.title}</h2>
+              <p>目标 <b className="mono" style={{ fontSize: 18, letterSpacing: '0.08em', color: 'var(--tx-1)' }}>{tid6(task.naming.targetTid)}</b>。{task.naming.verifiedTid && <>识别到 <b className="mono">{task.naming.verifiedTid}</b>。</>}{naming.detail}</p>
             </div>
           </div>
           <dl className="evidence" style={{ margin: 0 }}>
@@ -303,12 +321,12 @@ function TidRun({ tabs, onBack }: { tabs: ReactNode; onBack: () => void }) {
             <button className="btn" onClick={() => openLog({ runId: task.runId, round: task.naming!.round })}>本轮日志</button>
             <button className="btn" onClick={() => navigate('records', { runId: task.runId, round: task.naming!.round })}>轮次记录</button>
             <span className="sp" />
-            {stopped && task.naming.status === 'done' && <button className="btn primary" onClick={onBack}>返回配置</button>}
+            {stopped && naming.good && <button className="btn primary" onClick={onBack}>返回配置</button>}
           </div>
         </section>
       )}
-      {stopped && task.naming?.status === 'done' && <ControllerNeutralInfo receipt={task.report?.controllerNeutral} />}
-      {stopped && task.report && task.naming?.status !== 'done' && <StopReportCard report={task.report} onBackToConfig={onBack} onFix={(action) => {
+      {stopped && naming?.good && <ControllerNeutralInfo receipt={task.report?.controllerNeutral} />}
+      {stopped && task.report && !naming?.good && <StopReportCard report={task.report} onBackToConfig={onBack} onFix={(action) => {
         if (action.kind === 'openRecord' || action.kind === 'openThreshold') return;
         if (action.kind === 'pickScript' || action.kind === 'addTarget' || action.kind === 'editSeedConfig') onBack();
         requestFix(action);

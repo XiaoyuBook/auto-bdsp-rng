@@ -9,6 +9,7 @@ const hooks = vi.hoisted(() => ({
   refs: [] as Array<{ current: unknown }>,
   effects: [] as Array<() => void | (() => void)>,
   mounting: true,
+  tauri: false,
 }));
 vi.mock('react', async (load) => ({
   ...await load<typeof import('react')>(),
@@ -19,7 +20,7 @@ vi.mock('react', async (load) => ({
   useId: () => ':joycon:',
   useSyncExternalStore: (_subscribe: unknown, snapshot: () => unknown) => snapshot(),
 }));
-vi.mock('../desktop/backend', () => ({ isDesktop: true }));
+vi.mock('../desktop/backend', () => ({ isDesktop: true, get isTauri() { return hooks.tauri; } }));
 
 function findNode(node: ReactNode, predicate: (props: Record<string, unknown>) => boolean): Record<string, unknown> | undefined {
   if (!isValidElement<Record<string, unknown>>(node)) return;
@@ -28,7 +29,7 @@ function findNode(node: ReactNode, predicate: (props: Record<string, unknown>) =
     .map((child) => findNode(child, predicate)).find(Boolean);
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { hooks.tauri = false; vi.unstubAllGlobals(); });
 
 function mountPad() {
   hooks.ref = 0;
@@ -36,10 +37,11 @@ function mountPad() {
   hooks.effects.length = 0;
   hooks.mounting = true;
   const windowTarget = Object.assign(new EventTarget(), { innerWidth: 1200, innerHeight: 800 });
-  const documentTarget = Object.assign(new EventTarget(), { hidden: false, hasFocus: () => true });
+  const documentTarget = Object.assign(new EventTarget(), { activeElement: null as HTMLElement | null, hidden: false, hasFocus: () => true });
   vi.stubGlobal('window', windowTarget);
   vi.stubGlobal('document', documentTarget);
   vi.stubGlobal('Element', class {});
+  vi.stubGlobal('HTMLElement', class { matches() { return true; } });
   const request = vi.fn(async (_cmd: string, _payload: unknown) => ({ enabled: true, available: true }) as never);
   const original = getState();
   const off = connectBackend({ request, subscribe: () => () => {} });
@@ -92,6 +94,26 @@ it('快速双按 HOME 发出两组按下和松开，长按产生的自动重复�
     await vi.waitFor(() => expect(request.mock.calls.filter(([cmd]) => cmd === 'controller.key')).toEqual(
       [true, false, true, false].map(pressed => ['controller.key', { key: 'HOME', pressed }]),
     ));
+  } finally { dispose(); }
+});
+
+it('Tauri 主窗同步编辑与组合态，DOM 键盘不会重复向游戏发包', async () => {
+  hooks.tauri = true;
+  const { request, key, documentTarget, dispose } = mountPad();
+  try {
+    await vi.waitFor(() => expect(request).toHaveBeenCalledWith('controller.setTypingInInput', { typing: false }));
+    request.mockClear();
+    documentTarget.activeElement = new HTMLElement();
+    documentTarget.dispatchEvent(new Event('focusin'));
+    await vi.waitFor(() => expect(request).toHaveBeenLastCalledWith('controller.setTypingInInput', { typing: true }));
+    documentTarget.dispatchEvent(new Event('compositionstart'));
+    documentTarget.activeElement = null;
+    documentTarget.dispatchEvent(new Event('focusout'));
+    documentTarget.dispatchEvent(new Event('compositionend'));
+    key('keydown', 'h');
+    key('keyup', 'h');
+    await vi.waitFor(() => expect(request).toHaveBeenLastCalledWith('controller.setTypingInInput', { typing: false }));
+    expect(request.mock.calls.some(([command]) => command === 'controller.key')).toBe(false);
   } finally { dispose(); }
 });
 

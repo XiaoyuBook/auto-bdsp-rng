@@ -37,7 +37,7 @@ export interface VideoState {
   sourceWidth?: number;
   sourceHeight?: number;
   fps?: number;
-  /** 原生 MJPEG 实时预览流地址（不暴露底层令牌） */
+  /** 实时预览地址。Electron 为 MJPEG 流，Tauri 为按需 JPEG。 */
   previewUrl?: string;
   error?: string;
 }
@@ -124,8 +124,10 @@ export interface SeedConfig {
   advanced: SeedConfigAdvanced;
   /** 校正时按「1 PK NPC」（noisy）模型处理 */
   onePkNpc: boolean;
-  /** 被锁定、不可编辑的字段（御三家只允许 roi/threshold） */
+  /** 被后端锁定的字段。旧宿主可锁定模板，Tauri 御三家允许自采。 */
   locked?: Array<'template' | 'npc' | 'advanced' | 'onePkNpc'>;
+  /** 缺少可用模板时提示玩家截取眼睛。 */
+  needsTemplateCapture?: boolean;
   /** 锁定原因，展示给玩家 */
   lockedReason?: string;
   usedBy: string[]; // 哪些任务使用此文件，保存时提示影响面
@@ -248,6 +250,8 @@ export interface HuntConfig {
 
 export interface TidConfig {
   targets: number[]; // Display TID 0~999999
+  /** 取名后核对屏幕 Display TID。缺省为 false，由玩家人工核对。 */
+  ocrEnabled?: boolean;
   seedConfigId: string;
   range: number;
   delay: number;
@@ -454,8 +458,10 @@ export interface RoundSummary {
 export interface NamingResult {
   runId: string;
   round: number;
-  /** 后端确认的取名脚本执行结果 */
-  status: 'done' | 'skippedLate' | 'failed';
+  /** 取名脚本与可选 OCR 的后端结果；done 表示需人工核对。 */
+  status: 'done' | 'verified' | 'mismatch' | 'unreadable' | 'skippedLate' | 'failed';
+  /** OCR 识别出的六位 Display TID，保留前导零。 */
+  verifiedTid?: string;
   targetTid: number;
   targetAdv: number;
   triggerAdv: number;
@@ -482,6 +488,10 @@ export type OcrTestResult = { text: string; ok: boolean };
 
 // ───────────────────────── 事件（后端 → 前端） ─────────────────────────
 export type BackendEvent =
+  /** Tauri 适配器在进程会话更换时清理前一个会话的读模型。 */
+  | { type: 'sync.reset' }
+  /** 日志游标缺口后替换本地窗口，后续增量从新水位开始。 */
+  | { type: 'log.reset'; entries: LogEntry[] }
   | { type: 'hello'; sample: boolean; version: string; runtimeError?: string }
   | { type: 'devices'; devices: Devices }
   | { type: 'device.status'; devices: Devices }
@@ -632,6 +642,8 @@ export interface Commands {
   'controller.standby': { req: {}; res: void };
   'controller.openGamepad': { req: {}; res: { open: boolean } };
   'controller.closeGamepad': { req: {}; res: void };
+  /** 同步编辑/组合态，启用时归中原生键盘输入。失败时拒绝请求。 */
+  'controller.setTypingInInput': { req: { typing: boolean }; res: void };
   'pad.move': { req: { dx: number; dy: number; dragId?: string }; res: void };
   'pad.resetPosition': { req: {}; res: void };
   'controller.key': { req: { key: string; pressed: boolean }; res: void };
