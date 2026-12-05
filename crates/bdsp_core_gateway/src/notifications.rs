@@ -302,11 +302,11 @@ impl CoreGateway {
                 loaded.last_error = Some("无法解密 AppSecret，请重新填写。".into());
             }
         }
-        if loaded.persisted.enabled {
-            if let Err(error) = loaded.validate() {
-                loaded.persisted.enabled = false;
-                loaded.last_error.get_or_insert(error.message);
-            }
+        if loaded.persisted.enabled
+            && let Err(error) = loaded.validate()
+        {
+            loaded.persisted.enabled = false;
+            loaded.last_error.get_or_insert(error.message);
         }
         loaded
     }
