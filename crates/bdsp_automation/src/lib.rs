@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod hunt;
 pub mod ports;
 pub mod preflight;
 pub mod scripts;
+pub mod starter;
+pub mod tid;

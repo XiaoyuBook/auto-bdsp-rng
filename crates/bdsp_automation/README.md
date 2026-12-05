@@ -1,0 +1,28 @@
+# BDSP 自动工作流
+
+`bdsp_automation` 承接定点、御三家和 TID 的轮次运行，不依赖桌面壳层。三条流程共用 `arbiter` 主槽、单调时钟、设备代数检查及 `RunLedger`。网关通过 `AutomationSink` 接收增量事件。
+
+## 网关接入
+
+1. 读取已提交的配置，解析源像素区域并构造 `EyeTemplate`。用 `FrozenScript::compile` 从已打包的 EasyCon 脚本冻结程序和 `.IL` 标签。`_闪帧` 缺省为零，若提供则必须是 `0..=1000000` 的固定整数。
+2. 通过 `hunt_preflight` 或 `tid_preflight` 读取检查结果，按请求原样回显 `request_id`、`config_revision` 和设备代数。启动时调用 `prepare_hunt` 或 `prepare_tid` 复核并取得 `RunPermit`。仅必需项 `Missing` 阻止签发。
+3. 在工作线程创建 `AutomationContext` 并调用 `HuntRunner::run` 或 `TidRunner::run`。实际采集用 `VideoClock` 或具有相同单调原点的实现，`video_generation` 单独读取视频代数。墙钟只用于账本记录时间。回放可用 `VirtualClock` 及 `sleeper` 注入时钟推进和帧发布。
+4. 动作持有自己的设备租约，有效取消后在原代数归中。宿主的 `StopPlan` 应只接管仍持有的输入。已经静默移交的中立租约无需再发归中包。对用户主动停止调用 `AutomationRunSlot::request_stop`，并等待工作线程提交终态。
+
+## 运行规则
+
+- 定点的物种、配方、脚本、模板和设备代数在准备时冻结。每轮另行锁定该轮目标与 Delay。使用 `StoreRoundConfigProvider` 时，后续轮读取最新配置和实测样本。连续五次测种失败或连续三轮以同一 Seed 搜不到候选会停机。
+- 未闪但反查唯一命中闪光时，先记录该轮实测 Delay，再保留现场并结束。保护分支不会发出逃跑或重开输入。
+- 御三家将原始目标 Adv 向前 200 帧作为 Timeline 锚点，并在 `target_adv - delay` 选球。此计算沿用黄金语料中 `401 / 40 → 201 / 361` 的归档时序。Delay 需小于 78 帧。两段归零超过 150 毫秒，或光标定位未赶上选球帧，都使当前轮结束为 `StarterMissed`。
+- TID 在申请脚本租约前和首条物理输入前，用同一单调时钟复核触发帧。租约接管本身会发送归中包。首键被拒绝后，脚本适配器静默释放该租约。TID 表当前逐行保存，搜索上限为 999999 帧，含零帧共 100 万行。
+- TID 默认关闭 OCR。取名完成后直接停机，供玩家手动核对。启用 OCR 后，明确读到不匹配的六位数字才允许按循环策略续跑。辨认失败时停机保留现场。
+
+## 验证
+
+```powershell
+cargo test --manifest-path crates/Cargo.toml -p bdsp_automation --all-features
+cargo clippy --manifest-path crates/Cargo.toml -p bdsp_automation --all-features --all-targets -- -D warnings
+powershell -ExecutionPolicy Bypass -File scripts/check-rust-architecture.ps1
+```
+
+离线用例使用 `crates/test_corpus/scenarios/tid_and_hunt_golden.json`。实际采集卡画面、OCR 模型表现及真机串口调度精度仍需实机确认。
