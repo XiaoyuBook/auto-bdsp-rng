@@ -12,7 +12,7 @@ use arbiter::{
 };
 use bdsp_actions::{
     blink::{BlinkCaptureConfig, BlinkEntryMode, EyeTemplate},
-    controller_port::{ControllerPort, MockEasyConTransport, SwitchButton, SwitchReport},
+    controller_port::{ControllerPort, MockEasyConTransport, SwitchButton},
     video_hub::{
         CaptureSource, FrameHub, LatestFrameHub, PixelFormat, PlaneLayout, RawFrame, RectPx,
         VideoError,
@@ -400,15 +400,12 @@ fn naming_replays_all_four_late_paths_and_reports_no_input_after_fence() {
             0 => {
                 assert_eq!(event.status, NamingStatus::SkippedLate);
                 assert_eq!(result.report.code, StopCode::MissedTrigger);
-                // 通过租约申请的首键迟到仅允许申请时的交接归中帧。
-                let acquired = options["firstInputLag"].is_number();
-                assert_eq!(result.serial_since_search.len(), usize::from(acquired));
-                if acquired {
-                    assert_eq!(
-                        result.serial_since_search[0],
-                        SwitchReport::NEUTRAL.to_easycon_bytes()
-                    );
-                }
+                // 四条迟到路径（含首键前脚本等待超时）在触发门禁拒绝后均不得写出任何串口报文。
+                assert!(
+                    result.serial_since_search.is_empty(),
+                    "迟到路径不应写出任何串口报文：{options}: {:?}",
+                    result.serial_since_search
+                );
             }
             _ => unreachable!(),
         }
