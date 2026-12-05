@@ -295,26 +295,27 @@ fn delay_bucket(starter_auto: bool) -> &'static str {
 
 fn delay_policy(config: &HuntConfig, species: u16, starter_auto: bool) -> HuntDelay {
     let species = u32::from(species);
+    // 旧版首次启用托管配方时沿用同物种显式保存的普通设置；两种模式仍各自写样本。
+    let ordinary = config.delays_by_species.get(&species).or_else(|| {
+        (config.delay_species == Some(species)
+            || (config.target.species == species
+                && config.delay_species.is_none()
+                && config.delay != HuntDelay::default()))
+        .then_some(&config.delay)
+    });
     if starter_auto {
         config
             .starter_delays_by_species
             .get(&species)
+            .or(ordinary)
             .cloned()
             .unwrap_or_else(|| HuntDelay {
-                base: 40,
-                next_estimate: 40,
+                base: 66,
+                next_estimate: 66,
                 ..HuntDelay::default()
             })
-    } else if config.target.species == species
-        && config.delay_species.is_none_or(|value| value == species)
-    {
-        config.delay.clone()
     } else {
-        config
-            .delays_by_species
-            .get(&species)
-            .cloned()
-            .unwrap_or_default()
+        ordinary.cloned().unwrap_or_default()
     }
 }
 
@@ -2023,6 +2024,29 @@ mod tests {
             delays,
             (1452..1457).map(|delay| (delay, 10)).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn starter_delay_uses_saved_species_policy_or_desktop_default() {
+        let mut config = HuntConfig::default();
+        assert_eq!(delay_policy(&config, 387, true).base, 66);
+        config.delays_by_species.insert(
+            387,
+            HuntDelay {
+                base: 40,
+                ..HuntDelay::default()
+            },
+        );
+        assert_eq!(delay_policy(&config, 387, true).base, 40);
+        config.starter_delays_by_species.insert(
+            387,
+            HuntDelay {
+                base: 70,
+                ..HuntDelay::default()
+            },
+        );
+        assert_eq!(delay_policy(&config, 387, true).base, 70);
+        assert_eq!(delay_policy(&config, 387, false).base, 40);
     }
 
     #[test]
