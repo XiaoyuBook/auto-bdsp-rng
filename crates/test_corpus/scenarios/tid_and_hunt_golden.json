@@ -1,0 +1,1818 @@
+{
+  "schemaVersion": 1,
+  "source": [
+    "electron-edge:desktop/tests/tid-service.test.cjs",
+    "pyside6:tests/automation/test_auto_rng_runner.py",
+    "pyside6:tests/automation/test_zoom_recovery.py",
+    "pyside6:tests/automation/test_starter_flow.py",
+    "pyside6:src/auto_bdsp_rng/automation/auto_rng/pokemon_info_ocr.py",
+    "migration:docs/RUST_TAURI_ARCHITECTURE.md#4.13"
+  ],
+  "tidTiming": [
+    {
+      "options": {},
+      "code": "completed",
+      "namingStarts": 1,
+      "result": {
+        "round": 1,
+        "status": "done",
+        "targetTid": 573924,
+        "targetAdv": 4,
+        "triggerAdv": 2,
+        "actualAdv": 2,
+        "waitedMs": 14962.660903055777
+      },
+      "calls": [
+        {
+          "kind": "capture",
+          "round": 1,
+          "atMs": 100
+        },
+        {
+          "kind": "naming",
+          "round": 1,
+          "atMs": 15062.660903055777
+        }
+      ]
+    },
+    {
+      "options": {
+        "searchLag": 60000
+      },
+      "code": "missedTrigger",
+      "namingStarts": 0,
+      "result": {
+        "round": 1,
+        "status": "skippedLate",
+        "targetTid": 573924,
+        "targetAdv": 4,
+        "triggerAdv": 2,
+        "actualAdv": 7,
+        "waitedMs": 60000
+      },
+      "calls": [
+        {
+          "kind": "capture",
+          "round": 1,
+          "atMs": 100
+        }
+      ]
+    },
+    {
+      "options": {
+        "sleepLag": 60000
+      },
+      "code": "missedTrigger",
+      "namingStarts": 0,
+      "result": {
+        "round": 1,
+        "status": "skippedLate",
+        "targetTid": 573924,
+        "targetAdv": 4,
+        "triggerAdv": 2,
+        "actualAdv": 7,
+        "waitedMs": 60750
+      },
+      "calls": [
+        {
+          "kind": "capture",
+          "round": 1,
+          "atMs": 100
+        }
+      ]
+    },
+    {
+      "options": {
+        "prepareLag": 60000
+      },
+      "code": "missedTrigger",
+      "namingStarts": 0,
+      "result": {
+        "round": 1,
+        "status": "skippedLate",
+        "targetTid": 573924,
+        "targetAdv": 4,
+        "triggerAdv": 2,
+        "actualAdv": 9,
+        "waitedMs": 74962.66090305577
+      },
+      "calls": [
+        {
+          "kind": "capture",
+          "round": 1,
+          "atMs": 100
+        }
+      ]
+    },
+    {
+      "options": {
+        "firstInputLag": 60000
+      },
+      "code": "missedTrigger",
+      "namingStarts": 0,
+      "result": {
+        "round": 1,
+        "status": "skippedLate",
+        "targetTid": 573924,
+        "targetAdv": 4,
+        "triggerAdv": 2,
+        "actualAdv": 9,
+        "waitedMs": 74962.66090305577
+      },
+      "calls": [
+        {
+          "kind": "capture",
+          "round": 1,
+          "atMs": 100
+        }
+      ]
+    }
+  ],
+  "tidHistoryClear": {
+    "beforeClearRound1": 14,
+    "cleared": {
+      "cleared": 2
+    },
+    "afterClear": {
+      "oldRoundRows": 0,
+      "activeRoundRows": 14,
+      "manualRows": 7
+    },
+    "finalRound": 2,
+    "naming": [
+      [
+        1,
+        "skippedLate"
+      ],
+      [
+        2,
+        "done"
+      ]
+    ]
+  },
+  "namingFirstAction": "Down A",
+  "namingFirstReport": [
+    0,
+    "0001010804020180"
+  ],
+  "hunt": {
+    "reverse": [
+      {
+        "shiny": 0,
+        "hitAdv": 2000,
+        "inputDelays": [
+          1452
+        ],
+        "loopMode": "infinite",
+        "output": {
+          "phase": "运行测种脚本",
+          "log": "进入下一轮无限循环，运行测种脚本",
+          "writtenDelayRounds": [
+            [
+              1452
+            ]
+          ],
+          "history": [
+            [
+              "cycle_result",
+              [
+                false,
+                2.3,
+                null,
+                1452
+              ]
+            ]
+          ],
+          "scripts": []
+        }
+      },
+      {
+        "shiny": 1,
+        "hitAdv": 2000,
+        "inputDelays": [
+          1452
+        ],
+        "loopMode": "infinite",
+        "output": {
+          "phase": "已完成",
+          "log": "[第 1 轮 / 第 0 次] 反查唯一候选为闪光，已停止自动流程；请人工确认，并检查 OCR 判闪阈值",
+          "writtenDelayRounds": [
+            [
+              1452
+            ]
+          ],
+          "history": [
+            [
+              "cycle_result",
+              [
+                true,
+                2.3,
+                null,
+                1452
+              ]
+            ]
+          ],
+          "scripts": []
+        }
+      },
+      {
+        "shiny": 2,
+        "hitAdv": 2000,
+        "inputDelays": [
+          1452
+        ],
+        "loopMode": "infinite",
+        "output": {
+          "phase": "已完成",
+          "log": "[第 1 轮 / 第 0 次] 反查唯一候选为闪光，已停止自动流程；请人工确认，并检查 OCR 判闪阈值",
+          "writtenDelayRounds": [
+            [
+              1452
+            ]
+          ],
+          "history": [
+            [
+              "cycle_result",
+              [
+                true,
+                2.3,
+                null,
+                1452
+              ]
+            ]
+          ],
+          "scripts": []
+        }
+      }
+    ],
+    "zoom": {
+      "frames": [
+        "zoom-1",
+        "zoom-2",
+        "clear-1",
+        "clear-2"
+      ],
+      "sleepsSec": [
+        0.1,
+        0.1
+      ],
+      "recovered": true,
+      "scripts": [
+        [
+          "WAIT 2000\nHOME DOWN\nWAIT 100\nHOME UP\nWAIT 50\nHOME DOWN\nWAIT 100\nHOME UP\nWAIT 1000\n",
+          "自动退出放大模式"
+        ]
+      ],
+      "result": null,
+      "elapsedMs": 3250,
+      "waits": [
+        [
+          0,
+          2000
+        ],
+        [
+          2000,
+          100
+        ],
+        [
+          2100,
+          50
+        ],
+        [
+          2150,
+          100
+        ],
+        [
+          2250,
+          1000
+        ]
+      ],
+      "trace": [
+        {
+          "atMs": 0,
+          "line": 1,
+          "action": "计算等待时间",
+          "durationMs": null,
+          "loops": []
+        },
+        {
+          "atMs": 0,
+          "line": 1,
+          "action": "等待 2 秒",
+          "durationMs": 2000,
+          "loops": []
+        },
+        {
+          "atMs": 2000,
+          "line": 2,
+          "action": "执行按键",
+          "durationMs": null,
+          "loops": []
+        },
+        {
+          "atMs": 2000,
+          "line": 2,
+          "action": "按下 HOME（持续按住）",
+          "durationMs": null,
+          "loops": []
+        },
+        {
+          "atMs": 2000,
+          "line": 3,
+          "action": "计算等待时间",
+          "durationMs": null,
+          "loops": []
+        },
+        {
+          "atMs": 2000,
+          "line": 3,
+          "action": "等待 0.1 秒",
+          "durationMs": 100,
+          "loops": []
+        },
+        {
+          "atMs": 2100,
+          "line": 4,
+          "action": "执行按键",
+          "durationMs": null,
+          "loops": []
+        },
+        {
+          "atMs": 2100,
+          "line": 4,
+          "action": "松开 HOME",
+          "durationMs": null,
+          "loops": []
+        },
+        {
+          "atMs": 2100,
+          "line": 5,
+          "action": "计算等待时间",
+          "durationMs": null,
+          "loops": []
+        },
+        {
+          "atMs": 2100,
+          "line": 5,
+          "action": "等待 0.05 秒",
+          "durationMs": 50,
+          "loops": []
+        },
+        {
+          "atMs": 2150,
+          "line": 6,
+          "action": "执行按键",
+          "durationMs": null,
+          "loops": []
+        },
+        {
+          "atMs": 2150,
+          "line": 6,
+          "action": "按下 HOME（持续按住）",
+          "durationMs": null,
+          "loops": []
+        },
+        {
+          "atMs": 2150,
+          "line": 7,
+          "action": "计算等待时间",
+          "durationMs": null,
+          "loops": []
+        },
+        {
+          "atMs": 2150,
+          "line": 7,
+          "action": "等待 0.1 秒",
+          "durationMs": 100,
+          "loops": []
+        },
+        {
+          "atMs": 2250,
+          "line": 8,
+          "action": "执行按键",
+          "durationMs": null,
+          "loops": []
+        },
+        {
+          "atMs": 2250,
+          "line": 8,
+          "action": "松开 HOME",
+          "durationMs": null,
+          "loops": []
+        },
+        {
+          "atMs": 2250,
+          "line": 9,
+          "action": "计算等待时间",
+          "durationMs": null,
+          "loops": []
+        },
+        {
+          "atMs": 2250,
+          "line": 9,
+          "action": "等待 1 秒",
+          "durationMs": 1000,
+          "loops": []
+        }
+      ],
+      "reports": [
+        [
+          2000,
+          "0800010804020180"
+        ],
+        [
+          2100,
+          "0000010804020180"
+        ],
+        [
+          2150,
+          "0800010804020180"
+        ],
+        [
+          2250,
+          "0000010804020180"
+        ]
+      ],
+      "actions": [
+        "Down HOME",
+        "Up HOME",
+        "Down HOME",
+        "Up HOME"
+      ]
+    },
+    "starter": [
+      {
+        "species": 387,
+        "delay": 40,
+        "injectLatenessMs": 0,
+        "injectedAt": null,
+        "scripts": [
+          [
+            "御三家·起点对话",
+            0.0,
+            3
+          ],
+          [
+            "御三家·固定推进博士对话",
+            3.54,
+            9
+          ],
+          [
+            "御三家·固定推进博士对话",
+            5.410999999999993,
+            13
+          ],
+          [
+            "御三家·固定推进博士对话",
+            6.310999999999994,
+            15
+          ],
+          [
+            "御三家·固定推进博士对话",
+            7.180999999999994,
+            17
+          ],
+          [
+            "御三家·固定推进博士对话",
+            7.850999999999994,
+            17
+          ],
+          [
+            "御三家·固定推进博士对话",
+            12.850999999999994,
+            27
+          ],
+          [
+            "御三家·固定推进博士对话",
+            13.990999999999994,
+            29
+          ],
+          [
+            "御三家·第一段归零",
+            111.98000000000006,
+            223
+          ],
+          [
+            "御三家·固定推进遭遇对话",
+            115.45000000000006,
+            264
+          ],
+          [
+            "御三家·第二段归零",
+            158.52412262977634,
+            274
+          ],
+          [
+            "御三家·固定推进精灵球对话",
+            163.36412262977635,
+            323
+          ]
+        ],
+        "cursor": [
+          {
+            "species": 387,
+            "dialogue": 12,
+            "started": 163.60412262977636,
+            "advances": 323,
+            "completed": 164.04412262977635,
+            "completed_advances": 323
+          }
+        ],
+        "timing": [
+          {
+            "name": "御三家·起点对话",
+            "hold_ms": 200,
+            "elapsed_ms": 0.0,
+            "since_previous_press_ms": null,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 3540.0,
+            "since_previous_press_ms": 3540.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 5411.0,
+            "since_previous_press_ms": 1871.0,
+            "late_ms": 1.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 6311.0,
+            "since_previous_press_ms": 900.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 7181.0,
+            "since_previous_press_ms": 870.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 7851.0,
+            "since_previous_press_ms": 670.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 12851.0,
+            "since_previous_press_ms": 5000.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 13991.0,
+            "since_previous_press_ms": 1140.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·第一段归零",
+            "hold_ms": 100,
+            "elapsed_ms": 111980.0,
+            "since_previous_press_ms": 97989.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 100.0
+          },
+          {
+            "name": "御三家·固定推进遭遇对话",
+            "hold_ms": 200,
+            "elapsed_ms": 115450.0,
+            "since_previous_press_ms": 3470.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·第二段归零",
+            "hold_ms": 100,
+            "elapsed_ms": 158524.123,
+            "since_previous_press_ms": 43074.123,
+            "late_ms": 0.0,
+            "controller_request_ms": 100.0
+          },
+          {
+            "name": "御三家·固定推进精灵球对话",
+            "hold_ms": 200,
+            "elapsed_ms": 163364.123,
+            "since_previous_press_ms": 4840.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          }
+        ],
+        "status": "selected",
+        "result": "A 50\nWAIT 800\nUP 50\nWAIT 100\nA 50\n",
+        "stageTransitions": [
+          [
+            "start",
+            3,
+            0.0
+          ],
+          [
+            "doctor",
+            3,
+            0.22
+          ],
+          [
+            "anchor",
+            29,
+            14.230999999999993
+          ],
+          [
+            "first_countdown",
+            201,
+            100.80200000000005
+          ],
+          [
+            "second",
+            223,
+            112.10000000000005
+          ],
+          [
+            "second_countdown",
+            264,
+            115.69000000000005
+          ],
+          [
+            "balls",
+            274,
+            158.64412262977635
+          ],
+          [
+            "position",
+            323,
+            163.60412262977636
+          ],
+          [
+            "selection",
+            323,
+            164.06412262977636
+          ],
+          [
+            "confirm",
+            361,
+            301.9331980477809
+          ]
+        ]
+      },
+      {
+        "species": 390,
+        "delay": 40,
+        "injectLatenessMs": 0,
+        "injectedAt": null,
+        "scripts": [
+          [
+            "御三家·起点对话",
+            0.0,
+            3
+          ],
+          [
+            "御三家·固定推进博士对话",
+            3.54,
+            9
+          ],
+          [
+            "御三家·固定推进博士对话",
+            5.410999999999993,
+            13
+          ],
+          [
+            "御三家·固定推进博士对话",
+            6.310999999999994,
+            15
+          ],
+          [
+            "御三家·固定推进博士对话",
+            7.180999999999994,
+            17
+          ],
+          [
+            "御三家·固定推进博士对话",
+            7.850999999999994,
+            17
+          ],
+          [
+            "御三家·固定推进博士对话",
+            12.850999999999994,
+            27
+          ],
+          [
+            "御三家·固定推进博士对话",
+            13.990999999999994,
+            29
+          ],
+          [
+            "御三家·第一段归零",
+            111.98000000000006,
+            223
+          ],
+          [
+            "御三家·固定推进遭遇对话",
+            115.45000000000006,
+            264
+          ],
+          [
+            "御三家·第二段归零",
+            158.52412262977634,
+            274
+          ],
+          [
+            "御三家·固定推进精灵球对话",
+            163.36412262977635,
+            323
+          ]
+        ],
+        "cursor": [
+          {
+            "species": 390,
+            "dialogue": 12,
+            "started": 163.60412262977636,
+            "advances": 323,
+            "completed": 164.04412262977635,
+            "completed_advances": 323
+          }
+        ],
+        "timing": [
+          {
+            "name": "御三家·起点对话",
+            "hold_ms": 200,
+            "elapsed_ms": 0.0,
+            "since_previous_press_ms": null,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 3540.0,
+            "since_previous_press_ms": 3540.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 5411.0,
+            "since_previous_press_ms": 1871.0,
+            "late_ms": 1.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 6311.0,
+            "since_previous_press_ms": 900.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 7181.0,
+            "since_previous_press_ms": 870.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 7851.0,
+            "since_previous_press_ms": 670.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 12851.0,
+            "since_previous_press_ms": 5000.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 13991.0,
+            "since_previous_press_ms": 1140.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·第一段归零",
+            "hold_ms": 100,
+            "elapsed_ms": 111980.0,
+            "since_previous_press_ms": 97989.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 100.0
+          },
+          {
+            "name": "御三家·固定推进遭遇对话",
+            "hold_ms": 200,
+            "elapsed_ms": 115450.0,
+            "since_previous_press_ms": 3470.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·第二段归零",
+            "hold_ms": 100,
+            "elapsed_ms": 158524.123,
+            "since_previous_press_ms": 43074.123,
+            "late_ms": 0.0,
+            "controller_request_ms": 100.0
+          },
+          {
+            "name": "御三家·固定推进精灵球对话",
+            "hold_ms": 200,
+            "elapsed_ms": 163364.123,
+            "since_previous_press_ms": 4840.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          }
+        ],
+        "status": "selected",
+        "result": "A 50\nWAIT 800\nUP 50\nWAIT 100\nA 50\n",
+        "stageTransitions": [
+          [
+            "start",
+            3,
+            0.0
+          ],
+          [
+            "doctor",
+            3,
+            0.22
+          ],
+          [
+            "anchor",
+            29,
+            14.230999999999993
+          ],
+          [
+            "first_countdown",
+            201,
+            100.80200000000005
+          ],
+          [
+            "second",
+            223,
+            112.10000000000005
+          ],
+          [
+            "second_countdown",
+            264,
+            115.69000000000005
+          ],
+          [
+            "balls",
+            274,
+            158.64412262977635
+          ],
+          [
+            "position",
+            323,
+            163.60412262977636
+          ],
+          [
+            "selection",
+            323,
+            164.06412262977636
+          ],
+          [
+            "confirm",
+            361,
+            301.9331980477809
+          ]
+        ]
+      },
+      {
+        "species": 393,
+        "delay": 40,
+        "injectLatenessMs": 0,
+        "injectedAt": null,
+        "scripts": [
+          [
+            "御三家·起点对话",
+            0.0,
+            3
+          ],
+          [
+            "御三家·固定推进博士对话",
+            3.54,
+            9
+          ],
+          [
+            "御三家·固定推进博士对话",
+            5.410999999999993,
+            13
+          ],
+          [
+            "御三家·固定推进博士对话",
+            6.310999999999994,
+            15
+          ],
+          [
+            "御三家·固定推进博士对话",
+            7.180999999999994,
+            17
+          ],
+          [
+            "御三家·固定推进博士对话",
+            7.850999999999994,
+            17
+          ],
+          [
+            "御三家·固定推进博士对话",
+            12.850999999999994,
+            27
+          ],
+          [
+            "御三家·固定推进博士对话",
+            13.990999999999994,
+            29
+          ],
+          [
+            "御三家·第一段归零",
+            111.98000000000006,
+            223
+          ],
+          [
+            "御三家·固定推进遭遇对话",
+            115.45000000000006,
+            264
+          ],
+          [
+            "御三家·第二段归零",
+            158.52412262977634,
+            274
+          ],
+          [
+            "御三家·固定推进精灵球对话",
+            163.36412262977635,
+            323
+          ]
+        ],
+        "cursor": [
+          {
+            "species": 393,
+            "dialogue": 12,
+            "started": 163.60412262977636,
+            "advances": 323,
+            "completed": 164.04412262977635,
+            "completed_advances": 323
+          }
+        ],
+        "timing": [
+          {
+            "name": "御三家·起点对话",
+            "hold_ms": 200,
+            "elapsed_ms": 0.0,
+            "since_previous_press_ms": null,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 3540.0,
+            "since_previous_press_ms": 3540.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 5411.0,
+            "since_previous_press_ms": 1871.0,
+            "late_ms": 1.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 6311.0,
+            "since_previous_press_ms": 900.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 7181.0,
+            "since_previous_press_ms": 870.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 7851.0,
+            "since_previous_press_ms": 670.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 12851.0,
+            "since_previous_press_ms": 5000.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 13991.0,
+            "since_previous_press_ms": 1140.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·第一段归零",
+            "hold_ms": 100,
+            "elapsed_ms": 111980.0,
+            "since_previous_press_ms": 97989.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 100.0
+          },
+          {
+            "name": "御三家·固定推进遭遇对话",
+            "hold_ms": 200,
+            "elapsed_ms": 115450.0,
+            "since_previous_press_ms": 3470.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·第二段归零",
+            "hold_ms": 100,
+            "elapsed_ms": 158524.123,
+            "since_previous_press_ms": 43074.123,
+            "late_ms": 0.0,
+            "controller_request_ms": 100.0
+          },
+          {
+            "name": "御三家·固定推进精灵球对话",
+            "hold_ms": 200,
+            "elapsed_ms": 163364.123,
+            "since_previous_press_ms": 4840.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          }
+        ],
+        "status": "selected",
+        "result": "A 50\nWAIT 800\nUP 50\nWAIT 100\nA 50\n",
+        "stageTransitions": [
+          [
+            "start",
+            3,
+            0.0
+          ],
+          [
+            "doctor",
+            3,
+            0.22
+          ],
+          [
+            "anchor",
+            29,
+            14.230999999999993
+          ],
+          [
+            "first_countdown",
+            201,
+            100.80200000000005
+          ],
+          [
+            "second",
+            223,
+            112.10000000000005
+          ],
+          [
+            "second_countdown",
+            264,
+            115.69000000000005
+          ],
+          [
+            "balls",
+            274,
+            158.64412262977635
+          ],
+          [
+            "position",
+            323,
+            163.60412262977636
+          ],
+          [
+            "selection",
+            323,
+            164.06412262977636
+          ],
+          [
+            "confirm",
+            361,
+            301.9331980477809
+          ]
+        ]
+      },
+      {
+        "species": 387,
+        "delay": 40,
+        "injectLatenessMs": 200,
+        "injectedAt": "first",
+        "scripts": [
+          [
+            "御三家·起点对话",
+            0.0,
+            3
+          ],
+          [
+            "御三家·固定推进博士对话",
+            3.54,
+            9
+          ],
+          [
+            "御三家·固定推进博士对话",
+            5.410999999999993,
+            13
+          ],
+          [
+            "御三家·固定推进博士对话",
+            6.310999999999994,
+            15
+          ],
+          [
+            "御三家·固定推进博士对话",
+            7.180999999999994,
+            17
+          ],
+          [
+            "御三家·固定推进博士对话",
+            7.850999999999994,
+            17
+          ],
+          [
+            "御三家·固定推进博士对话",
+            12.850999999999994,
+            27
+          ],
+          [
+            "御三家·固定推进博士对话",
+            13.990999999999994,
+            29
+          ]
+        ],
+        "cursor": [],
+        "timing": [
+          {
+            "name": "御三家·起点对话",
+            "hold_ms": 200,
+            "elapsed_ms": 0.0,
+            "since_previous_press_ms": null,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 3540.0,
+            "since_previous_press_ms": 3540.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 5411.0,
+            "since_previous_press_ms": 1871.0,
+            "late_ms": 1.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 6311.0,
+            "since_previous_press_ms": 900.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 7181.0,
+            "since_previous_press_ms": 870.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 7851.0,
+            "since_previous_press_ms": 670.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 12851.0,
+            "since_previous_press_ms": 5000.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 13991.0,
+            "since_previous_press_ms": 1140.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          }
+        ],
+        "status": "missed",
+        "detail": "御三家第一段倒计时按键超时，本轮不选精灵"
+      },
+      {
+        "species": 387,
+        "delay": 40,
+        "injectLatenessMs": 200,
+        "injectedAt": "second",
+        "scripts": [
+          [
+            "御三家·起点对话",
+            0.0,
+            3
+          ],
+          [
+            "御三家·固定推进博士对话",
+            3.54,
+            9
+          ],
+          [
+            "御三家·固定推进博士对话",
+            5.410999999999993,
+            13
+          ],
+          [
+            "御三家·固定推进博士对话",
+            6.310999999999994,
+            15
+          ],
+          [
+            "御三家·固定推进博士对话",
+            7.180999999999994,
+            17
+          ],
+          [
+            "御三家·固定推进博士对话",
+            7.850999999999994,
+            17
+          ],
+          [
+            "御三家·固定推进博士对话",
+            12.850999999999994,
+            27
+          ],
+          [
+            "御三家·固定推进博士对话",
+            13.990999999999994,
+            29
+          ],
+          [
+            "御三家·第一段归零",
+            111.98000000000006,
+            223
+          ],
+          [
+            "御三家·固定推进遭遇对话",
+            115.45000000000006,
+            264
+          ]
+        ],
+        "cursor": [],
+        "timing": [
+          {
+            "name": "御三家·起点对话",
+            "hold_ms": 200,
+            "elapsed_ms": 0.0,
+            "since_previous_press_ms": null,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 3540.0,
+            "since_previous_press_ms": 3540.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 5411.0,
+            "since_previous_press_ms": 1871.0,
+            "late_ms": 1.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 6311.0,
+            "since_previous_press_ms": 900.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 7181.0,
+            "since_previous_press_ms": 870.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 7851.0,
+            "since_previous_press_ms": 670.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 12851.0,
+            "since_previous_press_ms": 5000.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·固定推进博士对话",
+            "hold_ms": 200,
+            "elapsed_ms": 13991.0,
+            "since_previous_press_ms": 1140.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          },
+          {
+            "name": "御三家·第一段归零",
+            "hold_ms": 100,
+            "elapsed_ms": 111980.0,
+            "since_previous_press_ms": 97989.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 100.0
+          },
+          {
+            "name": "御三家·固定推进遭遇对话",
+            "hold_ms": 200,
+            "elapsed_ms": 115450.0,
+            "since_previous_press_ms": 3470.0,
+            "late_ms": 0.0,
+            "controller_request_ms": 200.0
+          }
+        ],
+        "status": "missed",
+        "detail": "御三家第二段倒计时按键超时，本轮不选精灵"
+      }
+    ],
+    "panelOcr": {
+      "notes": {
+        "frameShape": [
+          200,
+          100,
+          3
+        ],
+        "backgroundBgr": [
+          0,
+          0,
+          0
+        ],
+        "redBgr": [
+          0,
+          0,
+          210
+        ],
+        "redBandHeight": 12,
+        "redBandStarts": [
+          10,
+          110
+        ],
+        "rows": [
+          {
+            "text": "自大的性格。",
+            "bbox": [
+              [
+                0,
+                10
+              ],
+              [
+                100,
+                10
+              ],
+              [
+                100,
+                22
+              ],
+              [
+                0,
+                22
+              ]
+            ],
+            "confidence": 0.99
+          },
+          {
+            "text": "2026年05月12日",
+            "bbox": [
+              [
+                0,
+                30
+              ],
+              [
+                100,
+                30
+              ],
+              [
+                100,
+                42
+              ],
+              [
+                0,
+                42
+              ]
+            ],
+            "confidence": 0.99
+          },
+          {
+            "text": "在花之乐园，",
+            "bbox": [
+              [
+                0,
+                50
+              ],
+              [
+                100,
+                50
+              ],
+              [
+                100,
+                62
+              ],
+              [
+                0,
+                62
+              ]
+            ],
+            "confidence": 0.99
+          },
+          {
+            "text": "命中注定般地遇见了当时Lv.30的它。",
+            "bbox": [
+              [
+                0,
+                70
+              ],
+              [
+                100,
+                70
+              ],
+              [
+                100,
+                82
+              ],
+              [
+                0,
+                82
+              ]
+            ],
+            "confidence": 0.99
+          },
+          {
+            "text": "经常睡午觉。",
+            "bbox": [
+              [
+                0,
+                90
+              ],
+              [
+                100,
+                90
+              ],
+              [
+                100,
+                102
+              ],
+              [
+                0,
+                102
+              ]
+            ],
+            "confidence": 0.99
+          },
+          {
+            "text": "喜欢苦味。",
+            "bbox": [
+              [
+                0,
+                110
+              ],
+              [
+                100,
+                110
+              ],
+              [
+                100,
+                122
+              ],
+              [
+                0,
+                122
+              ]
+            ],
+            "confidence": 0.99
+          }
+        ],
+        "nature": "自大",
+        "characteristic": "经常睡午觉"
+      },
+      "pageChange": [
+        [
+          "sleepSec",
+          0.1
+        ],
+        [
+          "RIGHT",
+          true
+        ],
+        [
+          "sleepSec",
+          0.1
+        ]
+      ],
+      "stats": [
+        {
+          "case": "expanded",
+          "statsFrameShape": [
+            100,
+            200,
+            3
+          ],
+          "regions": {
+            "hp": [
+              20,
+              30,
+              10,
+              10
+            ],
+            "attack": [
+              40,
+              30,
+              10,
+              10
+            ],
+            "defense": [
+              60,
+              30,
+              10,
+              10
+            ],
+            "sp_attack": [
+              80,
+              30,
+              10,
+              10
+            ],
+            "sp_defense": [
+              100,
+              30,
+              10,
+              10
+            ],
+            "speed": [
+              120,
+              30,
+              10,
+              10
+            ]
+          },
+          "expansionLevel": 1,
+          "ocrText": [
+            "HP 18/20",
+            "攻击11",
+            "防御10",
+            "特攻11",
+            "特防9",
+            "速度11"
+          ],
+          "roiCalls": [
+            [
+              0.08,
+              0.17,
+              0.26,
+              0.44
+            ],
+            [
+              0.18,
+              0.27,
+              0.26,
+              0.44
+            ],
+            [
+              0.28,
+              0.37,
+              0.26,
+              0.44
+            ],
+            [
+              0.38,
+              0.47,
+              0.26,
+              0.44
+            ],
+            [
+              0.48,
+              0.57,
+              0.26,
+              0.44
+            ],
+            [
+              0.58,
+              0.67,
+              0.26,
+              0.44
+            ]
+          ],
+          "result": {
+            "stats": {
+              "HP": 20,
+              "攻击": 11,
+              "防御": 10,
+              "特攻": 11,
+              "特防": 9,
+              "速度": 11
+            },
+            "nature": null,
+            "characteristic": null
+          }
+        },
+        {
+          "case": "digit_drop",
+          "statsFrameShape": [
+            100,
+            200,
+            3
+          ],
+          "regions": {
+            "hp": [
+              20,
+              30,
+              10,
+              10
+            ],
+            "attack": [
+              40,
+              30,
+              10,
+              10
+            ],
+            "defense": [
+              60,
+              30,
+              10,
+              10
+            ],
+            "sp_attack": [
+              80,
+              30,
+              10,
+              10
+            ],
+            "sp_defense": [
+              100,
+              30,
+              10,
+              10
+            ],
+            "speed": [
+              120,
+              30,
+              10,
+              10
+            ]
+          },
+          "expansionLevel": 0,
+          "ocrText": [
+            "108",
+            "6",
+            "65",
+            "74",
+            "74",
+            "9"
+          ],
+          "roiCalls": [
+            [
+              0.1,
+              0.15,
+              0.3,
+              0.4
+            ],
+            [
+              0.2,
+              0.25,
+              0.3,
+              0.4
+            ],
+            [
+              0.3,
+              0.35,
+              0.3,
+              0.4
+            ],
+            [
+              0.4,
+              0.45,
+              0.3,
+              0.4
+            ],
+            [
+              0.5,
+              0.55,
+              0.3,
+              0.4
+            ],
+            [
+              0.6,
+              0.65,
+              0.3,
+              0.4
+            ]
+          ],
+          "result": {
+            "stats": null,
+            "nature": null,
+            "characteristic": null
+          }
+        }
+      ]
+    },
+    "shiny": {
+      "monitor": [
+        {
+          "script": "谢米.txt",
+          "thresholdSec": 3.5,
+          "intervalSec": 4.2,
+          "isShiny": true
+        }
+      ],
+      "phase": "已完成",
+      "round": 1,
+      "log": "[第 1 轮 / 第 1 次] 疑似出闪，间隔 4.200s，已录像并停止自动流程"
+    }
+  },
+  "tidScreenVerification": {
+    "evidence": "migration_contract",
+    "targetDisplayTid": "065781",
+    "cases": [
+      {
+        "enabled": false,
+        "read": null,
+        "expected": "manualVerification",
+        "reads": 0
+      },
+      {
+        "enabled": true,
+        "read": "065781",
+        "expected": "verifiedHit",
+        "reads": 1
+      },
+      {
+        "enabled": true,
+        "read": "065782",
+        "expected": "reverseLookupThenMissPolicy",
+        "reads": 1
+      },
+      {
+        "enabled": true,
+        "read": null,
+        "expected": "manualVerificationPreserveScene",
+        "reads": 1
+      }
+    ]
+  }
+}
