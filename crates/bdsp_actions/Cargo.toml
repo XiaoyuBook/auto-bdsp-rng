@@ -12,3 +12,7 @@ vision_ops = { path = "../vision_ops" }
 video_hub = { path = "../video_hub" }
 controller_port = { path = "../controller_port" }
 ecs_runtime = { path = "../ecs_runtime" }
+base64 = "0.23.1"
+
+[dev-dependencies]
+serde_json.workspace = true
