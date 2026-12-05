@@ -119,6 +119,19 @@ struct DelayPageRequest {
     delay: Option<HuntDelay>,
 }
 
+#[derive(Deserialize)]
+struct DelayExclusionRequest {
+    species: u32,
+    round: u64,
+    excluded: bool,
+    starter: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct DelayClearRequest {
+    species: u32,
+}
+
 struct HuntAssets {
     scripts: FrozenScripts,
     script_errors: BTreeMap<String, String>,
@@ -152,8 +165,8 @@ impl CoreGateway {
                 encode(saved)
             }
             "hunt.delaySamples" => self.delay_samples(decode(payload)?),
-            "hunt.setDelaySampleExcluded" => self.set_delay_excluded(payload),
-            "hunt.clearDelaySamples" => self.clear_delay_samples(payload),
+            "hunt.setDelaySampleExcluded" => self.set_delay_excluded(decode(payload)?),
+            "hunt.clearDelaySamples" => self.clear_delay_samples(decode(payload)?),
             "hunt.preflight" => self.hunt_preflight_route(decode(payload)?, false),
             "hunt.start" => self.hunt_preflight_route(decode(payload)?, true),
             "tid.getConfig" => encode(self.config.tid().map_err(error)?),
@@ -291,18 +304,55 @@ impl CoreGateway {
         Ok(json!({"rows": rows, "total": samples.len(), "delay": delay}))
     }
 
-    fn set_delay_excluded(&self, _payload: Value) -> Result<Value, GatewayError> {
-        Err(GatewayError::coded(
-            "DELAY_EDIT_UNAVAILABLE",
-            "当前样本仓库不支持修改排除状态",
-        ))
+    fn set_delay_excluded(&self, request: DelayExclusionRequest) -> Result<Value, GatewayError> {
+        let config = self.config.hunt().map_err(error)?;
+        let active_mode = config.target.species == request.species && config.starter_auto;
+        {
+            let mut store = self.delay_store()?.lock().unwrap();
+            // 早期前端只有物种和轮号。两桶都有该轮时使用已保存的配方，
+            // 若仅一桶存在该轮则使用该桶。新调用方可明确指定模式。
+            let starter = request.starter.unwrap_or_else(|| {
+                let contains = |starter| {
+                    store
+                        .mode_samples(request.species, bucket(starter))
+                        .iter()
+                        .any(|sample| sample.round_number == request.round)
+                };
+                match (contains(false), contains(true)) {
+                    (true, false) => false,
+                    (false, true) => true,
+                    _ => active_mode,
+                }
+            });
+            if !store
+                .set_sample_excluded(
+                    request.species,
+                    bucket(starter),
+                    request.round,
+                    request.excluded,
+                )
+                .map_err(error)?
+            {
+                return Err(GatewayError::coded(
+                    "DELAY_SAMPLE_NOT_EDITABLE",
+                    "该轮样本已清除或属于只读旧版基线",
+                ));
+            }
+        }
+        self.emit_current_delay(request.species, active_mode, "excluded")?;
+        Ok(json!({"ok": true}))
     }
 
-    fn clear_delay_samples(&self, _payload: Value) -> Result<Value, GatewayError> {
-        Err(GatewayError::coded(
-            "DELAY_EDIT_UNAVAILABLE",
-            "当前样本仓库不支持清除观测样本",
-        ))
+    fn clear_delay_samples(&self, request: DelayClearRequest) -> Result<Value, GatewayError> {
+        let config = self.config.hunt().map_err(error)?;
+        self.delay_store()?
+            .lock()
+            .unwrap()
+            .clear_species_samples(request.species)
+            .map_err(error)?;
+        let active_mode = config.target.species == request.species && config.starter_auto;
+        self.emit_current_delay(request.species, active_mode, "cleared")?;
+        Ok(json!({"ok": true}))
     }
 
     fn emit_current_delay(
