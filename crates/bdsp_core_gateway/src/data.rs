@@ -280,6 +280,12 @@ struct PageSort<K> {
     dir: i8,
 }
 
+fn job_admission(error: arbiter::AdmissionError) -> GatewayError {
+    GatewayError::coded(
+        "BACKGROUND_JOB_REJECTED",
+        format!("无法登记后台作业：{error:?}"),
+    )
+}
 fn direction(dir: i8) -> Result<SortDirection, GatewayError> {
     match dir {
         1 => Ok(SortDirection::Ascending),
@@ -684,9 +690,7 @@ impl CoreGateway {
         let permit = {
             let mut state = self.data.tid.lock().unwrap();
             let registry = self.arbiter.background_jobs();
-            let permit = registry
-                .register("tid.generate")
-                .map_err(GatewayError::from_error)?;
+            let permit = registry.register("tid.generate").map_err(job_admission)?;
             if let Some(id) = state.generating.replace(permit.job_id()) {
                 registry.cancel(id);
             }
@@ -777,7 +781,7 @@ impl CoreGateway {
             self.ledger.remove_manual_tid(old);
         }
         let mut result = json!({"tableId": table_id, "total": total, "matches": matches, "matchCount": cursor.matches,
-            "sortLimit": TID_SORT_LIMIT, "canSortNonAdv": total <= TID_SORT_LIMIT});
+            "nonAdvSortLimit": TID_SORT_LIMIT, "viewTotal": total, "canSortNonAdv": total <= TID_SORT_LIMIT});
         if let Some(first) = matches.first() {
             result["targetAdv"] = json!(first);
         }
@@ -893,7 +897,7 @@ impl CoreGateway {
         };
         let index = index.map(|index| if descending { total - 1 - index } else { index });
         Ok(with_index(
-            json!({"total": total, "rows": rows, "sortLimit": TID_SORT_LIMIT, "canSortNonAdv": total <= TID_SORT_LIMIT}),
+            json!({"total": total, "rows": rows, "nonAdvSortLimit": TID_SORT_LIMIT, "viewTotal": total, "canSortNonAdv": total <= TID_SORT_LIMIT}),
             index,
         ))
     }
@@ -1451,9 +1455,9 @@ impl ColumnStore for StaticColumns {
 
 fn static_wire(row: &StaticRow) -> Value {
     json!({"adv": row.advances, "ec": format!("{:08X}", row.ec), "pid": format!("{:08X}", row.pid),
-        "shiny": ["none", "star", "square"][row.shiny as usize], "nature": NATURES[row.nature as usize],
+        "shiny": (["none", "star", "square"][row.shiny as usize]), "nature": NATURES[row.nature as usize],
         "characteristic": CHARACTERISTICS[row.characteristic as usize], "characteristicId": row.characteristic,
-        "gender": ["male", "female", "genderless"][row.gender as usize], "ability": row.ability, "species": row.species,
+        "gender": (["male", "female", "genderless"][row.gender as usize]), "ability": row.ability, "species": row.species,
         "ivs": row.ivs, "stats": row.stats, "height": row.height, "weight": row.weight, "matchedGroups": row.matched_groups})
 }
 
@@ -1552,7 +1556,7 @@ impl CoreGateway {
             let mut state = self.data.static_jobs.lock().unwrap();
             let permit = registry
                 .register("static.generate")
-                .map_err(GatewayError::from_error)?;
+                .map_err(job_admission)?;
             if let Some((id, _)) = state.active.replace((permit.job_id(), 0)) {
                 registry.cancel(id);
             }
@@ -1975,7 +1979,7 @@ impl CoreGateway {
                 .arbiter
                 .background_jobs()
                 .register(format!("{domain}.transfer"))
-                .map_err(GatewayError::from_error)?;
+                .map_err(job_admission)?;
             transfers.insert(
                 id.clone(),
                 TransferHandle {
