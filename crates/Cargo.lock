@@ -557,6 +557,7 @@ dependencies = [
  "ecs_assets",
  "ecs_runtime",
  "notifier",
+ "serde_json",
  "table_and_logs",
  "video_hub",
  "vision_ops",
