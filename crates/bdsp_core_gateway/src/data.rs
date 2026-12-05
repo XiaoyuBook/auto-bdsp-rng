@@ -68,6 +68,7 @@ struct ArchivedSearch {
 struct StaticJobs {
     active: Option<(u64, u64)>,
     completed: Option<StaticCompleted>,
+    sorted: Option<(String, StaticSort, SortDirection, StaticTable)>,
 }
 
 #[derive(Clone)]
@@ -1124,6 +1125,9 @@ impl CoreGateway {
             } else if let Some(active) = snapshot.active() {
                 event["runId"] = json!(active.summary.key.run_id);
                 event["throughRound"] = json!(active.summary.key.round.saturating_sub(1));
+            } else if let Some(terminal) = before.last_terminal() {
+                event["runId"] = json!(terminal.report.key.run_id);
+                event["throughRound"] = json!(terminal.report.key.round);
             }
             self.emit(event);
         }
@@ -1673,6 +1677,7 @@ impl CoreGateway {
                 }) {
                     self.data.static_tables.remove(&TableSource::Manual(old.id));
                 }
+                state.sorted = None;
                 event["appliedProfile"] = scan.profile;
             }
             event
@@ -1713,10 +1718,32 @@ impl CoreGateway {
             (job.unwrap(), table.unwrap())
         };
         let descending = matches!(sort, Some((StaticSort::Adv, SortDirection::Descending)));
-        let view = sort.filter(|(key, _)| *key != StaticSort::Adv).map_or_else(
-            || (*table).clone(),
-            |(key, dir)| table.sorted(&[key.key(dir)]),
-        );
+        let view = if let Some((key, dir)) = sort.filter(|(key, _)| *key != StaticSort::Adv) {
+            let cached = self
+                .data
+                .static_jobs
+                .lock()
+                .unwrap()
+                .sorted
+                .as_ref()
+                .filter(|(job, cached_key, cached_dir, _)| {
+                    job == &id && *cached_key == key && *cached_dir == dir
+                })
+                .map(|(_, _, _, table)| table.clone());
+            if let Some(cached) = cached {
+                cached
+            } else {
+                // 对百万行排序时释放作业锁，允许新结果正常发布。
+                let sorted = table.sorted(&[key.key(dir)]);
+                let mut state = self.data.static_jobs.lock().unwrap();
+                if state.completed.as_ref().is_some_and(|job| job.id == id) {
+                    state.sorted = Some((id.clone(), key, dir, sorted.clone()));
+                }
+                sorted
+            }
+        } else {
+            (*table).clone()
+        };
         let limit = request
             .limit
             .min(PAGE_LIMIT)
@@ -2465,4 +2492,135 @@ fn record_fields(
         .into_iter()
         .map(|key| cell(&summary[key]))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tid_checkpoint_preserves_id_sequence_and_anchor_timing() {
+        use bdsp_rng::prng::Xorshift128;
+        let seed = SeedPair64(0x0000_0001_0000_0002, 0x0000_0003_0000_0004);
+        let checkpoint = TidCheckpoint {
+            ids: Xorshift128::new(seed),
+            timing: Xorshift128::new(seed),
+            elapsed_ms: 0.0,
+            matches: 0,
+        };
+        let mut cursor = checkpoint;
+        let expected = generator::generate_ids(
+            seed,
+            ScanRange {
+                initial_adv: 0,
+                extra_adv: 7,
+                offset: 0,
+            },
+            generator::IdFilter::default(),
+            None,
+        )
+        .unwrap();
+        let mut check = vec![checkpoint];
+        let mut targets = HashSet::new();
+        for (index, expected) in expected.iter().enumerate() {
+            if index == 4 {
+                check.push(cursor);
+            }
+            let row = cursor.next(index as u64, 2, 1_000.0);
+            assert_eq!(
+                (row.tid, row.sid, row.tsv, row.display),
+                (
+                    expected.tid,
+                    expected.sid,
+                    expected.tsv,
+                    expected.display_tid
+                )
+            );
+            if index == 1 {
+                assert_eq!(row.arrival_at, None);
+            }
+            if index == 2 {
+                assert_eq!(row.arrival_at, Some(1_000));
+            }
+            if index == 5 {
+                targets.insert(row.display);
+            }
+        }
+        let table = VirtualTid {
+            span: 4,
+            checkpoint: check,
+            total: 8,
+            matches: 1,
+            targets,
+            anchor_adv: 2,
+            measured_at: 1_000.0,
+        };
+        assert_eq!(
+            table.rows_from(5, false).next().unwrap().display,
+            expected[5].display_tid
+        );
+        assert_eq!(table.rows_from(0, true).next().unwrap().adv, 5);
+    }
+
+    #[test]
+    fn static_filters_use_common_predicate_and_report_all_groups() {
+        let query = json!({"seed0":"1","seed1":"2","initialAdv":0,"extraAdv":0,"offset":0,"species":387,
+            "lead":"none","filter":{},"groups":[{},{}]});
+        let scan = StaticScan::new(decode(query.clone()).unwrap()).unwrap();
+        let row = generator::generate_static(&scan.request, &[], None)
+            .unwrap()
+            .remove(0);
+        assert_eq!(scan.group_mask(&row), Some(3));
+        let mut reject = query;
+        reject["filter"]["ability"] = json!((row.ability + 1) % 3);
+        assert_eq!(
+            StaticScan::new(decode(reject).unwrap())
+                .unwrap()
+                .group_mask(&row),
+            None
+        );
+        let mut columns = StaticColumns {
+            species: row.species,
+            ..Default::default()
+        };
+        columns.push(row.clone(), 3);
+        let output = static_wire(&columns.row(0));
+        assert_eq!(output["ec"], format!("{:08X}", row.ec));
+        assert_eq!(output["nature"], NATURES[row.nature as usize]);
+        assert_eq!(output["matchedGroups"], json!([0, 1]));
+    }
+
+    #[test]
+    fn log_query_uses_frontend_names_and_exact_round() {
+        let request: LogFilter = decode(json!({"runId":"run","round":3,"sources":["tid"],"minLevel":"info","afterId":1,"q":"命中", "limit":100})).unwrap();
+        let sources = Some(vec!["tid"]);
+        let hub = table_and_logs::LogHub::new(10);
+        let log = |round| {
+            table_and_logs::LogMessage::new(100, LogLevel::Info, "tid", "命中一行")
+                .with_round(&RoundKey::new("run", round))
+        };
+        hub.publish(log(3));
+        hub.publish(log(1));
+        hub.publish(log(3));
+        let page = hub.query(request.query(&sources));
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(
+            log_entry_wire(&page.entries[0]),
+            json!({"id":3,"ts":100,"source":"tid","level":"info","text":"命中一行","runId":"run","round":3})
+        );
+    }
+
+    #[test]
+    fn iv_projection_returns_public_stat_order_and_nature_label() {
+        let stats =
+            iv_calc::calculate_stats(25, 0, 100, 0, [31, 30, 29, 28, 27, 26], [0; 6]).unwrap();
+        let input =
+            json!({"species":25,"nature":NATURES[0],"observations":[{"level":100,"stats":stats}]});
+        let result = calculate_ivs(decode(input).unwrap()).unwrap();
+        assert_eq!(result[0]["nature"], NATURES[0]);
+        assert_eq!(
+            result[0]["ranges"],
+            json!([[31, 31], [30, 30], [29, 29], [28, 28], [27, 27], [26, 26]])
+        );
+    }
 }
