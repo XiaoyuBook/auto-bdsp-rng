@@ -274,6 +274,13 @@ dependencies = [
 [[package]]
 name = "bdsp_rng"
 version = "0.1.0"
+dependencies = [
+ "num-bigint",
+ "num-rational",
+ "rayon",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "bit_field"
