@@ -452,7 +452,10 @@ fn skipped_ocr_branch_makes_zero_label_requests_and_zero_frame_reads() {
     assert_eq!(failed["file"], SCRIPT_PATH);
     assert_eq!(failed["line"], 2);
     assert!(
-        failed["error"].as_str().unwrap().contains("NO_FRAMES"),
+        failed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("NO_FRAMES"),
         "{failed}"
     );
     idle(&rx);
@@ -529,10 +532,11 @@ fn tid_takeover_keeps_keyboard_in_standby_after_cancel() {
     let mut source =
         SyntheticSource::color_bars("TID 回放", hub.generation(), 32, 24, 60, Fault::None).unwrap();
     hub.publish(source.next_frame(0).unwrap()).unwrap();
+    let frame = replay.request("devices.captureSnapshot", Value::Null);
     let rect = json!({"x":0, "y":0, "w":16, "h":16});
     let draft = replay.request(
         "config.captureTemplate",
-        json!({"configId":"config_tid.json", "rect":rect}),
+        json!({"configId":"config_tid.json", "rect":rect, "frameId":frame["frameId"], "sourceId":frame["sourceId"]}),
     );
     let saved = replay.request("config.saveSeed", json!({"mode":"create", "templateDraftId":draft["draftId"], "config":{"id":"config_tid.json", "kind":"tid", "roi":rect,"threshold":0.85,"npc":0}}));
     assert_eq!(saved["hasTemplate"], true);

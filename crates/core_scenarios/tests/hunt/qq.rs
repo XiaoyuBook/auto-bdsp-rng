@@ -111,7 +111,7 @@ impl LocalQq {
 
     pub fn configure(&self, options: &mut GatewayOptions, toast: mpsc::Sender<TerminalEvent>) {
         // 由真实配置仓库保存既有的绑定，AppSecret 仍使用公开命令交给生产密钥逻辑。
-        let binding = json!({"userOpenid":"player"});
+        let binding = json!({"appId":"fixture","userOpenid":"player"});
         ConfigStore::new(&options.config_dir)
             .save_notifications(true, binding.as_object().unwrap())
             .unwrap();

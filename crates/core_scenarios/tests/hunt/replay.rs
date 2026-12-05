@@ -125,7 +125,7 @@ pub fn golden_seed(corpus: &Value) -> SeedPair64 {
 
 // SyntheticSource 负责文件解码。帧号和帧时间由回放驱动统一写入网关的真实视频总线。
 fn recorded_frames(root: &Path) -> Vec<Arc<RawFrame>> {
-    let entries = (0..6)
+    let entries = (0..7)
         .map(|kind| {
             let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
             for y in 0..SIZE {
@@ -134,8 +134,9 @@ fn recorded_frames(root: &Path) -> Vec<Arc<RawFrame>> {
                         let a = (x.wrapping_mul(13) ^ y.wrapping_mul(23)) as u8;
                         let b = (x.wrapping_mul(79).wrapping_add(y.wrapping_mul(71))
                             ^ y.wrapping_mul(13)) as u8;
-                        let gray = if kind == 1 {
-                            ((u16::from(a) + u16::from(b) * 2) / 3) as u8
+                        let gray = if matches!(kind, 1 | 6) {
+                            (((u16::from(a) + u16::from(b) * 2) / 3) as u8)
+                                .saturating_add(u8::from(kind == 6))
                         } else {
                             a
                         };
@@ -279,18 +280,31 @@ impl Replay {
         for sample in corpus["frameScores"].as_array().unwrap() {
             let offset = as_ms(&sample[0]);
             let at = start + offset;
-            let next_blink = offset == as_ms(&progress[done][0]);
+            let next_blink = progress
+                .get(done)
+                .is_some_and(|item| offset == as_ms(&item[0]));
             let before = self.reports().len();
-            self.frame(at, usize::from(sample[1].as_f64().unwrap() < 0.9));
+            let closed = sample[1].as_f64().unwrap() < 0.9;
+            // 第二段闭眼保持相同匹配分数，亮度偏移使 ROI 去重不吞双眨。
+            self.frame(
+                at,
+                if !closed {
+                    0
+                } else if next_blink {
+                    1
+                } else {
+                    6
+                },
+            );
+            if done == 40 && !closed {
+                return at;
+            }
             if next_blink {
                 done += 1;
                 self.event("capture.progress", |event| {
                     event["round"] == round && event["done"] == done && event["mode"] == "seed"
                 });
-                if done == 40 {
-                    return at;
-                }
-                if done % 10 == 0 {
+                if done < 40 && done % 10 == 0 {
                     self.release_after(before, |r| r.buttons == [SwitchButton::L]);
                 } else {
                     self.clock.observed_reads(2);
@@ -307,25 +321,54 @@ impl Replay {
     }
 
     #[track_caller]
-    pub fn release_after(&self, before: usize, is_expected: impl Fn(&SwitchReport) -> bool) {
-        assert!(
-            self.serial
-                .wait_for_reports(before + 1, Instant::now() + WAIT)
-        );
-        let first = self.reports();
-        assert!(
-            is_expected(&first[before]),
-            "意外串口报告 {:?}",
-            first[before]
-        );
+    pub fn pressed_index(
+        &self,
+        before: usize,
+        is_expected: impl Fn(&SwitchReport) -> bool,
+    ) -> usize {
+        let deadline = Instant::now() + WAIT;
+        for index in before.. {
+            assert!(
+                self.serial.wait_for_reports(index + 1, deadline),
+                "没有发出按键，报文：{:?}",
+                self.reports()
+            );
+            let reports = self.reports();
+            if reports[index] != SwitchReport::NEUTRAL {
+                assert!(
+                    is_expected(&reports[index]),
+                    "意外串口报告 {:?}",
+                    reports[index]
+                );
+                return index;
+            }
+        }
+        unreachable!()
+    }
+
+    #[track_caller]
+    pub fn release_after(
+        &self,
+        before: usize,
+        is_expected: impl Fn(&SwitchReport) -> bool,
+    ) -> usize {
+        let pressed = self.pressed_index(before, is_expected);
         // 按下成功后，等待脚本建立租期，再推进虚拟时钟直至松开。
-        self.clock.observed_reads(2);
-        self.clock.tick_to(self.clock.now_ms() + 110);
-        assert!(
-            self.serial
-                .wait_for_reports(before + 2, Instant::now() + WAIT)
-        );
-        assert_eq!(self.reports()[before + 1], SwitchReport::NEUTRAL);
+        for _ in 0..3 {
+            if self.reports().len() > pressed + 1 {
+                break;
+            }
+            self.clock.observed_reads(3);
+            self.clock.tick_to(self.clock.now_ms() + 110);
+            if self
+                .serial
+                .wait_for_reports(pressed + 2, Instant::now() + Duration::from_millis(30))
+            {
+                break;
+            }
+        }
+        assert_eq!(self.reports()[pressed + 1], SwitchReport::NEUTRAL);
+        pressed + 2
     }
 
     pub fn shutdown(&self) {

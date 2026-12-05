@@ -15,7 +15,7 @@ use std::{
 use arbiter::{Clock, VirtualClock};
 use bdsp_core_gateway::{CoreGateway, GatewayEventEnvelope, GatewayOptions, VIRTUAL_EASYCON_PORT};
 use bdsp_rng::{SeedPair64, Xorshift128};
-use controller_port::{HatDir, MockEasyConTransport, SwitchButton, SwitchReport};
+use controller_port::{MockEasyConTransport, SwitchButton, SwitchReport};
 use serde_json::{Value, json};
 use video_hub::{
     CaptureSource, FrameHub, LatestFrameHub, PixelFormat, PlaneLayout, RawFrame,
@@ -168,13 +168,10 @@ fn blink_frames() -> Vec<(u64, bool)> {
     rng.rewind(63);
     let mut time = 2.0;
     let mut frames = vec![(0, false), (100, true), (850, false)];
-    for index in 0..64 {
+    for _ in 0..64 {
         let at = (time * 1000.0_f64).round() as u64;
-        if index != 63 {
-            frames.extend([(at, true), (at + 710, false)]);
-        } else {
-            frames.push((at, true));
-        }
+        // 末眨计数后仍需睁眼帧完成分类。
+        frames.extend([(at, true), (at + 710, false)]);
         time += rng.rangefloat(100.0, 370.0) / 30.0 - 0.048;
     }
     frames
@@ -307,7 +304,10 @@ impl Driver {
                     .writes_at_search
                     .last()
                     .unwrap();
-                if self.transport.writes().len() > search {
+                if self.transport.writes()[search..]
+                    .iter()
+                    .any(|packet| packet.as_slice() == [0, 1, 1, 8, 4, 2, 1, 128])
+                {
                     assert!(clock.advance_by(Duration::from_millis(20)));
                 }
             }
@@ -341,10 +341,10 @@ impl Fixture {
         let scripts = directory.0.join("scripts");
         let naming = if scenario == Scenario::FirstInputLate {
             "WAIT 60000
-Down A 100
+A 100
 "
         } else {
-            "Down A 100
+            "A 100
 "
         };
         fs::write(scripts.join("naming.ecs"), naming).unwrap();
@@ -360,6 +360,9 @@ Down A 100
         let mut options = GatewayOptions::new(directory.0.join("config"), scripts);
         options.clock = Some(clock.clone());
         options.ocr = Some(Arc::new(MockOcrEngine::new(move |_, path| {
+            if path == OcrPath::DetRec {
+                return Ok((String::new(), 0.99));
+            }
             assert_eq!(path, OcrPath::RecOnly);
             let index = count.fetch_add(1, Ordering::Relaxed);
             let reading = match (scenario, index) {
@@ -559,9 +562,11 @@ fn default_naming_keeps_the_scene_without_ocr() {
     ] {
         assert_eq!(actual[0][key], expected[key], "{key}");
     }
+    let waited = actual[0]["waitedMs"].as_f64().unwrap();
+    let expected_wait = expected["waitedMs"].as_f64().unwrap();
     assert!(
-        (actual[0]["waitedMs"].as_f64().unwrap() - expected["waitedMs"].as_f64().unwrap()).abs()
-            <= 3.0
+        (waited - expected_wait).abs() <= 3.0,
+        "{waited} ms vs {expected_wait} ms"
     );
     assert!(
         !events
@@ -572,7 +577,10 @@ fn default_naming_keeps_the_scene_without_ocr() {
     let observations = fixture.observations.lock().unwrap();
     assert_eq!(observations.ocr_frames_published, 0);
     let writes = fixture.transport.writes();
-    let first = writes[observations.writes_at_search[0]]
+    let first = writes[observations.writes_at_search[0]..]
+        .iter()
+        .find(|packet| packet.as_slice() != [0, 0, 1, 8, 4, 2, 1, 128])
+        .unwrap()
         .iter()
         .map(|byte| format!("{byte:02X}"))
         .collect::<Vec<_>>()
@@ -669,6 +677,30 @@ fn mismatch_reverses_and_reopens_then_clear_preserves_active_and_manual_rows() {
             .collect::<Vec<_>>(),
         ["mismatch", "verified"]
     );
+    // 前端回放需先重建活跃轮，再追加同轮时间轴并应用终态。
+    let snapshot = serde_json::to_value(core.snapshot_bundle()).unwrap();
+    let replay = snapshot["events"].as_array().unwrap();
+    let round = replay
+        .iter()
+        .position(|e| e["type"] == "round.started" && e["summary"]["round"] == 2)
+        .unwrap();
+    let timeline = replay
+        .iter()
+        .position(|e| e["type"] == "timeline" && e["item"]["round"] == 2)
+        .unwrap();
+    let terminal = replay
+        .iter()
+        .position(|e| e["type"] == "run.stopped")
+        .unwrap();
+    assert!(round < timeline && timeline < terminal);
+    assert!(
+        snapshot["cursors"]["timeline"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
     assert!(events.iter().any(|event| event["type"] == "records.cleared"
         && event["runId"] == run
         && event["throughRound"] == 1));
@@ -686,7 +718,7 @@ fn mismatch_reverses_and_reopens_then_clear_preserves_active_and_manual_rows() {
             .transport
             .reports()
             .iter()
-            .filter(|report| report.buttons == [SwitchButton::A] && report.hat == HatDir::Down)
+            .filter(|report| report.buttons == [SwitchButton::A])
             .count(),
         2
     );

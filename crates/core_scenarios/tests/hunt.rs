@@ -8,7 +8,7 @@ use controller_port::{HatDir, SwitchButton};
 use replay::{Replay, corpus, golden_seed};
 use serde_json::{Value, json};
 
-const SPECIES: u32 = 151;
+const SPECIES: u32 = 483;
 
 fn config(groups: Vec<Value>) -> Value {
     json!({"target":{"species":SPECIES,"groups":groups},"seedConfigId":"config_hunt_replay.json",
@@ -22,7 +22,13 @@ fn config(groups: Vec<Value>) -> Value {
 fn same_seed_zero_candidates_breaks_after_three_rounds() {
     let corpus = corpus();
     let seed = golden_seed(&corpus);
-    let mut replay = Replay::new(|_, _, _| panic!("零候选轮不读 OCR"), |_| {});
+    let mut replay = Replay::new(
+        |image, path, _| {
+            assert_eq!((image.width(), path), (64, OcrPath::DetRec));
+            String::new()
+        },
+        |_| {},
+    );
     let mut config = config(vec![json!({"ivMin": [31, 31, 31, 31, 31, 31]})]);
     config["scripts"]["reverse"] = Value::Null;
     let run = replay.request("hunt.start", json!({"config":config}));
@@ -32,7 +38,7 @@ fn same_seed_zero_candidates_breaks_after_three_rounds() {
         replay.event("round.started", |e| e["summary"]["round"] == round);
         if round > 1 {
             // 两次重开均经真实脚本发送 ZL，然后回到同一组眼睛时序。
-            replay.release_after(fence, |r| r.buttons == [SwitchButton::ZL]);
+            replay.release_after(fence, |r| r.buttons == [SwitchButton::Zl]);
         }
         replay.capture(round, &corpus);
         fence = replay.reports().len();
@@ -51,7 +57,7 @@ fn same_seed_zero_candidates_breaks_after_three_rounds() {
         replay
             .reports()
             .iter()
-            .filter(|r| r.buttons == [SwitchButton::ZL])
+            .filter(|r| r.buttons == [SwitchButton::Zl])
             .count(),
         2
     );
@@ -122,25 +128,28 @@ fn run_reverse(
     let eta = progress["progress"]["etaMs"].as_f64().unwrap();
     assert_eq!(replay.clock.now_ms(), anchor);
     replay.clock.tick_to(anchor + eta.ceil() as u64);
-    replay.release_after(before, |r| r.buttons == [SwitchButton::A]);
+    let after_shiny = replay.release_after(before, |r| r.buttons == [SwitchButton::A]);
     // 两条新对话相距 300 ms，低于判闪阈值。第二条必须在第一条识别后才发布。
+    replay.event("phase", |event| event["label"] == "测量对话判闪间隔");
+    replay.clock.observed_reads(3);
     replay.frame(replay.clock.now_ms() + 20, 4);
     assert_eq!(read.recv_timeout(replay::WAIT).unwrap().0, OcrPath::DetRec);
+    replay.clock.observed_reads(3);
     replay.frame(replay.clock.now_ms() + 300, 5);
     assert_eq!(read.recv_timeout(replay::WAIT).unwrap().0, OcrPath::DetRec);
-    let reverse = before + 2;
-    assert!(
-        replay
-            .serial
-            .wait_for_reports(reverse + 1, std::time::Instant::now() + replay::WAIT)
-    );
+    let reverse = replay.pressed_index(after_shiny, |r| r.buttons == [SwitchButton::X]);
     replay.frame(replay.clock.now_ms(), 2);
-    replay.release_after(reverse, |r| r.buttons == [SwitchButton::X]);
+    let after_reverse = replay.release_after(reverse, |r| r.buttons == [SwitchButton::X]);
     for width in 11..=12 {
-        let (path, observed, _) = read.recv_timeout(replay::WAIT).unwrap();
+        let (path, observed, _) = loop {
+            let sample = read.recv_timeout(replay::WAIT).unwrap();
+            if sample.0 != OcrPath::DetRec {
+                break sample;
+            }
+        };
         assert_eq!((path, observed), (OcrPath::RecOnly, width));
     }
-    replay.release_after(reverse + 2, |r| r.hat == HatDir::Right);
+    replay.release_after(after_reverse, |r| r.hat == HatDir::Right);
     replay.clock.observed_reads(2);
     replay.frame(replay.clock.now_ms() + 130, 3);
     let mut bytes = 0;
@@ -170,6 +179,7 @@ fn normal_reverse_freezes_filter_then_shiny_reverse_stops_without_more_bytes() {
             let width = image.width();
             let row = &observed[current.load(Ordering::Relaxed)];
             let text = match (path, width) {
+                (OcrPath::DetRec, 64) => String::new(),
                 (OcrPath::DetRec, 10) if image.bytes()[0] == 140 => "出现了！".into(),
                 (OcrPath::DetRec, 10) => "去吧".into(),
                 (OcrPath::RecOnly, 11) => NATURES[row.nature as usize].into(),
@@ -219,9 +229,9 @@ fn normal_reverse_freezes_filter_then_shiny_reverse_stops_without_more_bytes() {
     let reports = replay.reports();
     let restart = reports
         .iter()
-        .position(|r| r.buttons == [SwitchButton::ZL])
+        .position(|r| r.buttons == [SwitchButton::Zl])
         .unwrap_or(reports.len());
-    replay.release_after(restart, |r| r.buttons == [SwitchButton::ZL]);
+    replay.release_after(restart, |r| r.buttons == [SwitchButton::Zl]);
     ocr_round.store(1, Ordering::Relaxed);
     let anchor = replay.capture(2, &corpus);
     let fence = run_reverse(&mut replay, 2, anchor, next_target, 10, &ocr_rx);
