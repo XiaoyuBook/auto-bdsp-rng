@@ -219,11 +219,6 @@ impl CoreGateway {
         }
     }
 
-    /// 读取生效配置及受后端保护的模板元数据。名称无效或不存在时返回错误。
-    pub(crate) fn saved_seed(&self, id: &str) -> Result<SeedConfig, GatewayError> {
-        saved(&self.seed.0.lock().unwrap().store, id)
-    }
-
     /// 冻结本次动作的 Seed 参数与模板。试测仅可使用对应配置的编辑草稿。
     pub(crate) fn resolve_seed(
         &self,
