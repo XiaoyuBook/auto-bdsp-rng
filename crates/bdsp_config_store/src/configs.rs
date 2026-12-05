@@ -1,0 +1,778 @@
+use crate::{
+    Rect, StoreError, atomic,
+    delay_store::{DelayStrategy, DelayStrategyConfig, MultiCandidatePolicy},
+    invalid,
+};
+use serde::{Deserialize, Serialize, de::Error as _};
+use serde_json::{Map, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+const STARTER_SPECIES: [u32; 3] = [387, 390, 393];
+const DEFAULT_SHINY_THRESHOLD: f64 = 4.0;
+const DEFAULT_STARTER_SHINY_THRESHOLD: f64 = 5.0;
+const FRAME_1080P: (u32, u32) = (1920, 1080);
+const OCR_FIELDS: [&str; 11] = [
+    "nature",
+    "characteristic",
+    "hp",
+    "atk",
+    "def",
+    "spa",
+    "spd",
+    "spe",
+    "shinyDialog",
+    "starterBattle",
+    "displayTid",
+];
+
+/// OCR 区域和标定该区域所用的原始画面尺寸。单位均为像素。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcrRegion {
+    /// 标定帧宽度。
+    pub width: u32,
+    /// 标定帧高度。
+    pub height: u32,
+    /// 原始帧裁剪范围，保存时必须在标定画面内。
+    pub rect: Rect,
+}
+
+/// 在指定视频尺寸上解析后的 OCR 区域。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedOcrRegion {
+    /// 源像素位置。未设置且无默认区域时返回零尺寸。
+    pub rect: Rect,
+    /// 区域是否来自默认配置。
+    pub is_default: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Regions {
+    version: u32,
+    regions: BTreeMap<String, OcrRegion>,
+}
+
+/// 一种目标宝可梦和按 OR 匹配的筛选条件组。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HuntTarget {
+    /// 全国图鉴编号。
+    pub species: u32,
+    /// 按前端格式保留条件组，组中各字段为 AND。细项由定点预检解释。
+    pub groups: Vec<Map<String, Value>>,
+}
+
+impl Default for HuntTarget {
+    fn default() -> Self {
+        Self {
+            species: 387,
+            groups: vec![Map::from_iter([("shiny".into(), Value::from("either"))])],
+        }
+    }
+}
+
+/// 工作流启动方式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StartPoint {
+    /// 从脚本开始。
+    Script,
+    /// 从测种开始。
+    #[default]
+    Capture,
+    /// 从已有 Seed 校正开始，限定点模式。
+    Correction,
+}
+
+/// 工作流轮次数设置。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum LoopMode {
+    /// 运行一轮。
+    #[default]
+    Once,
+    /// 运行指定轮数。
+    Count {
+        /// 计划轮数，保存时至少为 1。
+        count: u32,
+    },
+    /// 直到停止事件。
+    Infinite,
+}
+
+/// 前端定点 Delay 策略，配方中使用的默认值由流程结合校准样本决定。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HuntDelay {
+    /// 估算方法，序列化时用前端策略名。
+    #[serde(with = "frontend_strategy")]
+    pub strategy: DelayStrategy,
+    /// 基准 Delay（帧）。
+    pub base: u32,
+    /// 上次回显的预计 Delay（帧），下一轮由运行逻辑重新计算。
+    pub next_estimate: u32,
+    /// 最近有效的观测轮数。
+    pub window: usize,
+    /// 多候选轮的计算方式，默认为忽略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multi_candidate_policy: Option<MultiCandidatePolicy>,
+    /// EMA 的最新一轮权重，默认 `0.5`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ewma_alpha: Option<f64>,
+    /// 密集区间宽度（帧），默认 `2`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dense_interval_width: Option<u32>,
+    /// 校准建议基准值（帧），仅用于显示。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommended_base: Option<u32>,
+}
+
+mod frontend_strategy {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        strategy: &DelayStrategy,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let name = match strategy {
+            DelayStrategy::Fixed => "fixed",
+            DelayStrategy::Last => "last",
+            DelayStrategy::Mode => "mode",
+            DelayStrategy::Median => "median",
+            DelayStrategy::Mean => "rolling",
+            DelayStrategy::Ema => "ema",
+            DelayStrategy::TrimmedMean => "trimmed",
+            DelayStrategy::DenseInterval => "dense",
+        };
+        serializer.serialize_str(name)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<DelayStrategy, D::Error> {
+        DelayStrategy::deserialize(deserializer)
+    }
+}
+
+impl Default for HuntDelay {
+    fn default() -> Self {
+        Self {
+            strategy: DelayStrategy::Fixed,
+            base: 100,
+            next_estimate: 100,
+            window: 5,
+            multi_candidate_policy: None,
+            ewma_alpha: None,
+            dense_interval_width: None,
+            recommended_base: None,
+        }
+    }
+}
+
+impl HuntDelay {
+    /// 转换为不含前端展示字段的 Delay 策略。窗口或 EMA 参数非法时返回错误。
+    pub fn strategy_config(&self) -> Result<DelayStrategyConfig, StoreError> {
+        let config = DelayStrategyConfig {
+            strategy: self.strategy,
+            baseline_delay: self.base,
+            multi_candidate_policy: self.multi_candidate_policy.unwrap_or_default(),
+            window_size: self.window,
+            ewma_alpha: self.ewma_alpha.unwrap_or(0.5),
+            dense_interval_width: self.dense_interval_width.unwrap_or(2),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn is_default(&self) -> bool {
+        self.strategy == DelayStrategy::Fixed
+            && self.base == 100
+            && self.window == 5
+            && self.multi_candidate_policy.unwrap_or_default() == MultiCandidatePolicy::Ignore
+            && self.ewma_alpha.unwrap_or(0.5) == 0.5
+            && self.dense_interval_width.unwrap_or(2) == 2
+    }
+}
+
+/// 本轮反查校正设置。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct HuntCorrection {
+    /// 校正所能搜索的最大 RNG 帧数。
+    pub max_adv: u32,
+    /// 校正尝试次数。
+    pub attempts: u32,
+    /// 校正失败策略，`nextRound` 或 `reseed`。
+    pub on_fail: String,
+    /// 重新测种尝试次数。
+    pub reseed_attempts: u32,
+}
+
+impl Default for HuntCorrection {
+    fn default() -> Self {
+        Self {
+            max_adv: 900_000,
+            attempts: 2,
+            on_fail: "nextRound".into(),
+            reseed_attempts: 1,
+        }
+    }
+}
+
+/// 已规范化的定点流程设置。仓库管理 Delay 策略的物种归属，流程预检验证运行条件。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct HuntConfig {
+    /// 目标物种与筛选组。
+    pub target: HuntTarget,
+    /// Seed 配置文件名。
+    pub seed_config_id: String,
+    /// 搜索范围（RNG 帧）。
+    pub range: u32,
+    /// 最大等待帧数。
+    pub max_wait: u32,
+    /// 起点。
+    pub start: StartPoint,
+    /// 循环方式。
+    #[serde(rename = "loop")]
+    pub loop_mode: LoopMode,
+    /// 当前物种的普通 Delay 策略，随目标切换更新。
+    pub delay: HuntDelay,
+    /// `delay` 的实际归属物种，无独立配置时为空。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay_species: Option<u32>,
+    /// 已保存的普通 Delay 策略，以全国图鉴号为键。
+    pub delays_by_species: BTreeMap<u32, HuntDelay>,
+    /// 已保存的御三家 Delay 策略，以全国图鉴号 `387`/`390`/`393` 为键。
+    pub starter_delays_by_species: BTreeMap<u32, HuntDelay>,
+    /// 反查窗口（帧）。
+    pub reverse_window: u32,
+    /// 插槽到脚本路径的映射。
+    pub scripts: BTreeMap<String, Option<String>>,
+    /// 是否使用御三家托管配方。
+    pub starter_auto: bool,
+    /// 普通定点判闪阈值（秒），`0` 关闭自动 OCR 判闪。
+    pub shiny_threshold_sec: f64,
+    /// 御三家独立判闪阈值（秒）。
+    pub starter_shiny_threshold_sec: f64,
+    /// 队首同步模式，`off`/`noSync`/`sync`。
+    pub sync_mode: String,
+    /// 队首同步性格名。
+    pub sync_nature: String,
+    /// 是否开启逃跑续搜。
+    pub escape_continue: bool,
+    /// 反查校正参数。
+    pub correction: HuntCorrection,
+    /// 过场预留 RNG 帧数。
+    pub transition_reserve: u32,
+    /// 其余前端兼容字段，例如 `transitionConfigId` 或 `existingSeed`。
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for HuntConfig {
+    fn default() -> Self {
+        Self {
+            target: HuntTarget::default(),
+            seed_config_id: "config_bebe.json".into(),
+            range: 100_000,
+            max_wait: 500,
+            start: StartPoint::Capture,
+            loop_mode: LoopMode::Once,
+            delay: HuntDelay::default(),
+            delay_species: None,
+            delays_by_species: BTreeMap::new(),
+            starter_delays_by_species: BTreeMap::new(),
+            reverse_window: 500,
+            scripts: BTreeMap::new(),
+            starter_auto: false,
+            shiny_threshold_sec: DEFAULT_SHINY_THRESHOLD,
+            starter_shiny_threshold_sec: DEFAULT_STARTER_SHINY_THRESHOLD,
+            sync_mode: "off".into(),
+            sync_nature: String::new(),
+            escape_continue: false,
+            correction: HuntCorrection::default(),
+            transition_reserve: 500_000,
+            extra: Map::new(),
+        }
+    }
+}
+
+impl HuntConfig {
+    /// 从旧版或当前 JSON 解析定点设置，迁移单一判闪阈值及旧 Delay 字段。
+    /// 允许普通阈值为零，返回显式的两个阈值与当前普通 Delay。字段损坏时返回错误。
+    pub fn normalize(mut value: Value) -> Result<Self, StoreError> {
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| invalid("定点配置必须为对象。"))?;
+        let legacy_starter = object.get("starterAuto").and_then(Value::as_bool) == Some(true)
+            && object
+                .get("starterShinyThresholdSec")
+                .is_none_or(Value::is_null);
+        let legacy_delay = object
+            .remove("starterDelay")
+            .filter(|value| !value.is_null());
+        let shiny = object
+            .remove("shinyThresholdSec")
+            .filter(|value| !value.is_null());
+        if legacy_starter {
+            object.remove("starterShinyThresholdSec");
+            if let Some(shiny) = shiny {
+                object.insert("starterShinyThresholdSec".into(), shiny);
+            }
+        } else {
+            if object
+                .get("starterShinyThresholdSec")
+                .is_some_and(Value::is_null)
+            {
+                object.remove("starterShinyThresholdSec");
+            }
+            if let Some(shiny) = shiny {
+                object.insert("shinyThresholdSec".into(), shiny);
+            }
+        }
+        let mut config: Self = serde_json::from_value(value)?;
+        config
+            .starter_delays_by_species
+            .retain(|id, _| STARTER_SPECIES.contains(id));
+        if STARTER_SPECIES.contains(&config.target.species)
+            && let Some(legacy_delay) = legacy_delay
+            && let std::collections::btree_map::Entry::Vacant(entry) = config
+                .starter_delays_by_species
+                .entry(config.target.species)
+        {
+            entry.insert(serde_json::from_value(legacy_delay)?);
+        }
+        if config.delay_species.is_some() || !config.delay.is_default() {
+            config
+                .delays_by_species
+                .entry(config.delay_species.unwrap_or(config.target.species))
+                .or_insert_with(|| config.delay.clone());
+        }
+        config.attach_delay();
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn attach_delay(&mut self) {
+        let delay = self.delays_by_species.get(&self.target.species);
+        self.delay = delay.cloned().unwrap_or_default();
+        self.delay_species = delay.map(|_| self.target.species);
+    }
+
+    fn validate(&self) -> Result<(), StoreError> {
+        validate_hunt_species(self.target.species, false)?;
+        if self.target.groups.is_empty() {
+            return Err(invalid("定点至少需要一组目标条件。"));
+        }
+        if !(0.0..=300.0).contains(&self.shiny_threshold_sec)
+            || !(0.0..=300.0).contains(&self.starter_shiny_threshold_sec)
+        {
+            return Err(invalid("判闪阈值必须为 0–300 秒。"));
+        }
+        validate_loop(self.loop_mode, u32::MAX)?;
+        for (&species, delay) in &self.delays_by_species {
+            validate_hunt_species(species, false)?;
+            delay.strategy_config()?;
+        }
+        for (&species, delay) in &self.starter_delays_by_species {
+            validate_hunt_species(species, true)?;
+            delay.strategy_config()?;
+        }
+        Ok(())
+    }
+}
+
+/// 修改某个物种的单个 Delay 策略，适用于运行页快捷配置。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HuntDelayUpdate {
+    /// 目标物种全国图鉴号。
+    pub species: u32,
+    /// `true` 修改御三家策略，`false` 修改该物种普通定点策略。
+    pub starter: bool,
+    /// 完整 Delay 策略参数。
+    pub delay: HuntDelay,
+}
+
+/// TID 流程持久配置。没有 `ocrEnabled` 字段的旧文件默认禁用 OCR。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TidConfig {
+    /// Display TID 列表，单位为整数 ID，取值 `0..=999999`。
+    #[serde(deserialize_with = "tid_targets")]
+    pub targets: Vec<u32>,
+    /// 识别用 Seed 配置文件名。
+    pub seed_config_id: String,
+    /// 搜索范围（RNG 帧）。
+    pub range: u32,
+    /// 触发 Delay（帧）。
+    pub delay: u32,
+    /// 起点，仅接受脚本或测种。
+    pub start: StartPoint,
+    /// 循环方式。
+    #[serde(rename = "loop")]
+    pub loop_mode: LoopMode,
+    /// TID 脚本路径映射，常用 `seed`/`naming`。
+    pub scripts: BTreeMap<String, Option<String>>,
+    /// 测种失败后可重试的次数（0–99）。
+    pub capture_retries: u32,
+    /// 是否启用 TID OCR。全新设置和旧配置缺省均为 `false`。
+    pub ocr_enabled: bool,
+}
+
+impl Default for TidConfig {
+    fn default() -> Self {
+        Self {
+            targets: Vec::new(),
+            seed_config_id: "config_munchlax.json".into(),
+            range: 300,
+            delay: 0,
+            start: StartPoint::Script,
+            loop_mode: LoopMode::Once,
+            scripts: BTreeMap::from([("seed".into(), None), ("naming".into(), None)]),
+            capture_retries: 0,
+            ocr_enabled: false,
+        }
+    }
+}
+
+impl TidConfig {
+    fn normalize(mut self) -> Result<Self, StoreError> {
+        if self.targets.len() > 1_000_000 || self.targets.iter().any(|target| *target > 999_999) {
+            return Err(invalid("Display TID 必须为 0–999999 的整数。"));
+        }
+        if self.range > 1_000_000_000
+            || self.delay > 1_000_000_000
+            || self.capture_retries > 99
+            || self.start == StartPoint::Correction
+        {
+            return Err(invalid("TID 范围、Delay、重试次数或起点不合法。"));
+        }
+        validate_loop(self.loop_mode, 9_999)?;
+        let mut seen = BTreeSet::new();
+        self.targets.retain(|target| seen.insert(*target));
+        for slot in ["seed", "naming"] {
+            let path = self.scripts.entry(slot.into()).or_default();
+            if path.as_ref().is_some_and(|path| path.trim().is_empty()) {
+                *path = None;
+            }
+        }
+        Ok(self)
+    }
+}
+
+fn tid_targets<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<u32>, D::Error> {
+    Vec::<Value>::deserialize(deserializer)?
+        .into_iter()
+        .map(|value| {
+            if let Some(number) = value.as_u64().and_then(|number| u32::try_from(number).ok()) {
+                return Ok(number);
+            }
+            if let Some(text) = value.as_str().map(str::trim)
+                && (1..=6).contains(&text.len())
+                && text.bytes().all(|b| b.is_ascii_digit())
+            {
+                return text.parse().map_err(D::Error::custom);
+            }
+            Err(D::Error::custom(
+                "Display TID 必须为整数或由 1–6 位数字组成。",
+            ))
+        })
+        .collect()
+}
+
+fn validate_hunt_species(species: u32, starter: bool) -> Result<(), StoreError> {
+    if !(1..=493).contains(&species) || (starter && !STARTER_SPECIES.contains(&species)) {
+        return Err(invalid("Delay 配置的物种图鉴号无效。"));
+    }
+    Ok(())
+}
+
+fn validate_loop(mode: LoopMode, max: u32) -> Result<(), StoreError> {
+    if let LoopMode::Count { count } = mode
+        && !(1..=max).contains(&count)
+    {
+        return Err(invalid("流程循环次数无效。"));
+    }
+    Ok(())
+}
+
+/// 桌面业务设置仓库，沿用 Electron 用户数据子目录。宿主应通过一个实例串行写入同一目录。
+pub struct ConfigStore {
+    root: PathBuf,
+}
+
+impl ConfigStore {
+    /// 设置应用用户数据根目录。构造时无 I/O。
+    pub fn new(user_data: impl AsRef<Path>) -> Self {
+        Self {
+            root: user_data.as_ref().to_path_buf(),
+        }
+    }
+
+    fn automation_path(&self, file: &str) -> PathBuf {
+        self.root.join("automation").join(file)
+    }
+
+    fn regions_path(&self) -> PathBuf {
+        self.root.join("ocr").join("regions-v1.json")
+    }
+
+    fn read_regions(&self) -> Result<Regions, StoreError> {
+        let document = atomic::read_json::<Regions>(&self.regions_path())?.unwrap_or(Regions {
+            version: 1,
+            regions: BTreeMap::new(),
+        });
+        if document.version != 1 {
+            return Err(invalid("不支持此 OCR 区域配置版本。"));
+        }
+        for region in document.regions.values() {
+            validate_region(*region)?;
+        }
+        Ok(document)
+    }
+
+    /// 获取各 OCR 插槽的生效区域。`source_size` 为 `(宽, 高)`，单位像素，缺省使用 1920×1080。
+    /// 画面尺寸、文件格式或访问失败时返回错误。
+    pub fn ocr_regions(
+        &self,
+        source_size: Option<(u32, u32)>,
+    ) -> Result<BTreeMap<String, ResolvedOcrRegion>, StoreError> {
+        let (width, height) = source_size.unwrap_or(FRAME_1080P);
+        validate_size(width, height)?;
+        let configured = self.read_regions()?.regions;
+        Ok(OCR_FIELDS
+            .into_iter()
+            .map(|id| {
+                (
+                    id.to_owned(),
+                    resolve_region(id, configured.get(id), width, height),
+                )
+            })
+            .collect())
+    }
+
+    /// 保存或重置指定 OCR 插槽。保存前宿主应确认标定尺寸对应所选源帧。
+    /// `None` 删除用户覆盖，恢复默认或零尺寸。失败时保留旧文件。
+    pub fn set_ocr_region(
+        &mut self,
+        id: &str,
+        region: Option<OcrRegion>,
+    ) -> Result<(), StoreError> {
+        if !OCR_FIELDS.contains(&id) {
+            return Err(invalid("未知的 OCR 区域插槽。"));
+        }
+        let mut document = self.read_regions()?;
+        if let Some(region) = region {
+            validate_region(region)?;
+            document.regions.insert(id.to_owned(), region);
+        } else {
+            document.regions.remove(id);
+        }
+        atomic::write_json(&self.regions_path(), &document, false)
+    }
+
+    /// 读取并迁移 `hunt.json`。文件缺失返回默认设置，解析失败返回错误。
+    pub fn hunt(&self) -> Result<HuntConfig, StoreError> {
+        atomic::read_json(&self.automation_path("hunt.json"))?
+            .map_or_else(|| Ok(HuntConfig::default()), HuntConfig::normalize)
+    }
+
+    /// 保存定点页面配置并返回规范化结果。新提交的御三家修改按图鉴号合并。
+    /// 全量草稿的 Delay 表可初始化当前物种的空槽，已保存的策略只接受显式更新，避免陈旧窗口回写。
+    /// 读取、校验或写盘失败时保留旧设置。
+    pub fn save_hunt(
+        &mut self,
+        config: HuntConfig,
+        starter_delay_updates: &BTreeMap<u32, HuntDelay>,
+    ) -> Result<HuntConfig, StoreError> {
+        config.validate()?;
+        let saved = self.hunt()?;
+        let mut next = HuntConfig::normalize(serde_json::to_value(config)?)?;
+        let species = next.target.species;
+        let mut ordinary = saved.delays_by_species;
+        let mut starters = saved.starter_delays_by_species;
+        if let Some(delay) = next.delays_by_species.remove(&species) {
+            ordinary.entry(species).or_insert(delay);
+        }
+        if next.starter_auto
+            && let Some(delay) = next.starter_delays_by_species.remove(&species)
+        {
+            starters.entry(species).or_insert(delay);
+        }
+        starters.extend(
+            starter_delay_updates
+                .iter()
+                .map(|(&id, delay)| (id, delay.clone())),
+        );
+        next.delays_by_species = ordinary;
+        next.starter_delays_by_species = starters;
+        self.commit_hunt(next)
+    }
+
+    /// 只更新指定物种与模式的 Delay 策略，返回规范化全量设置。当前运行轮次由宿主维持原快照。
+    /// 物种、参数或写盘失败时保留旧设置。
+    pub fn update_hunt_delay(&mut self, update: HuntDelayUpdate) -> Result<HuntConfig, StoreError> {
+        validate_hunt_species(update.species, update.starter)?;
+        let mut next = self.hunt()?;
+        let profiles = if update.starter {
+            &mut next.starter_delays_by_species
+        } else {
+            &mut next.delays_by_species
+        };
+        profiles.insert(update.species, update.delay);
+        self.commit_hunt(next)
+    }
+
+    fn commit_hunt(&mut self, mut next: HuntConfig) -> Result<HuntConfig, StoreError> {
+        next.attach_delay();
+        next.validate()?;
+        atomic::write_json(&self.automation_path("hunt.json"), &next, false)?;
+        Ok(next)
+    }
+
+    /// 读取 `tid.json`，应用默认值和目标去重。文件缺失返回默认设置，坏文件返回错误。
+    pub fn tid(&self) -> Result<TidConfig, StoreError> {
+        atomic::read_json::<TidConfig>(&self.automation_path("tid.json"))?
+            .unwrap_or_default()
+            .normalize()
+    }
+
+    /// 按 TID 契约校验并原子保存设置，返回已规范化的目标池与其他字段。失败时保留旧设置。
+    pub fn save_tid(&mut self, config: TidConfig) -> Result<TidConfig, StoreError> {
+        let config = config.normalize()?;
+        atomic::write_json(&self.automation_path("tid.json"), &config, false)?;
+        Ok(config)
+    }
+
+    /// 读取 `static-presets.json` 中的定点预设，缺失返回 `None`。JSON 内容由上层解释。
+    pub fn static_presets(&self) -> Result<Option<Value>, StoreError> {
+        atomic::read_json(&self.automation_path("static-presets.json"))
+    }
+
+    /// 原子保存定点预设。接收前端配置的完整 JSON，写入失败时保留旧设置。
+    pub fn save_static_presets(&mut self, value: &Value) -> Result<(), StoreError> {
+        atomic::write_json(&self.automation_path("static-presets.json"), value, false)
+    }
+
+    /// 读取 `desktop-preferences.json` 中的上次设备选择及其他偏好。缺失返回 `None`。
+    pub fn device_preferences(&self) -> Result<Option<Map<String, Value>>, StoreError> {
+        atomic::read_json(&self.automation_path("desktop-preferences.json"))
+    }
+
+    /// 原子保存上次设备偏好。接受完整配置对象，写入失败时保留旧设置。
+    pub fn save_device_preferences(
+        &mut self,
+        value: &Map<String, Value>,
+    ) -> Result<(), StoreError> {
+        atomic::write_json(
+            &self.automation_path("desktop-preferences.json"),
+            value,
+            false,
+        )
+    }
+
+    /// 读取桌面通知设置。`qq` 为 `true` 时读取 QQ 专用设置。缺失返回 `None`。
+    pub fn notifications(&self, qq: bool) -> Result<Option<Map<String, Value>>, StoreError> {
+        atomic::read_json(&self.notification_path(qq))
+    }
+
+    /// 原子保存通知设置对象。`qq` 为 `true` 时写入 QQ 专用设置。失败时保留旧设置。
+    pub fn save_notifications(
+        &mut self,
+        qq: bool,
+        value: &Map<String, Value>,
+    ) -> Result<(), StoreError> {
+        atomic::write_json(&self.notification_path(qq), value, false)
+    }
+
+    fn notification_path(&self, qq: bool) -> PathBuf {
+        self.root.join(if qq {
+            "qq-notifications.json"
+        } else {
+            "notifications.json"
+        })
+    }
+}
+
+fn validate_size(width: u32, height: u32) -> Result<(), StoreError> {
+    if !(1..=3840).contains(&width) || !(1..=2160).contains(&height) {
+        return Err(invalid("原始画面尺寸无效。"));
+    }
+    Ok(())
+}
+
+fn validate_region(region: OcrRegion) -> Result<(), StoreError> {
+    validate_size(region.width, region.height)?;
+    if !region.rect.fits(region.width, region.height) {
+        return Err(invalid("OCR 区域不在标定画面内。"));
+    }
+    Ok(())
+}
+
+fn resolve_region(
+    id: &str,
+    custom: Option<&OcrRegion>,
+    width: u32,
+    height: u32,
+) -> ResolvedOcrRegion {
+    const fn rect(x: u32, y: u32, w: u32, h: u32) -> Rect {
+        Rect { x, y, w, h }
+    }
+    let reverse = match id {
+        "nature" => Some(rect(112, 203, 230, 64)),
+        "characteristic" => Some(rect(103, 569, 432, 64)),
+        "hp" => Some(rect(517, 197, 54, 42)),
+        "atk" => Some(rect(735, 315, 85, 64)),
+        "def" => Some(rect(717, 478, 115, 54)),
+        "spa" => Some(rect(224, 306, 63, 67)),
+        "spd" => Some(rect(218, 487, 85, 42)),
+        "spe" => Some(rect(475, 596, 85, 39)),
+        _ => None,
+    };
+    if let Some(custom) = custom {
+        let region = if id == "displayTid" {
+            (custom.width == width && custom.height == height).then_some(custom.rect)
+        } else {
+            custom.rect.clip(width, height)
+        };
+        if let Some(rect) = region {
+            return ResolvedOcrRegion {
+                rect,
+                is_default: false,
+            };
+        }
+    }
+    let fallback = match id {
+        "shinyDialog" => {
+            let lower = rect(0, height / 2, width, height - height / 2);
+            Some(if custom.is_some() {
+                lower
+            } else {
+                rect(6, 895, 1914, 175).clip(width, height).unwrap_or(lower)
+            })
+        }
+        "starterBattle" => {
+            let scale = |size, edge, base| (size * edge + base / 2) / base;
+            let x = (width - 1).min(scale(width, 1540, FRAME_1080P.0));
+            let y = (height - 1).min(scale(height, 620, FRAME_1080P.1));
+            let right = (x + 1).max(scale(width, 1710, FRAME_1080P.0));
+            let bottom = (y + 1).max(scale(height, 715, FRAME_1080P.1));
+            Some(rect(x, y, right - x, bottom - y))
+        }
+        _ => {
+            if custom.is_some() {
+                None
+            } else {
+                reverse.and_then(|rect| rect.clip(width, height))
+            }
+        }
+    };
+    ResolvedOcrRegion {
+        rect: fallback.unwrap_or_default(),
+        is_default: fallback.is_some(),
+    }
+}
