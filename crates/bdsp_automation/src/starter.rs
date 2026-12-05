@@ -1002,6 +1002,23 @@ mod tests {
     }
 
     #[test]
+    fn countdown_allows_exactly_150_ms_and_rejects_151_ms() {
+        for lag in [150, 151] {
+            with_replay(|replay| {
+                replay.late_zero = Some((111_980, lag));
+                let result = run_replay(replay, 387, 40);
+                if lag == 150 {
+                    result.unwrap();
+                    assert_eq!(replay.commands[8].0, 111_980 + lag);
+                } else {
+                    assert_eq!(result.unwrap_err().code, StopCode::MissedTrigger);
+                    assert_eq!(replay.commands.len(), 8);
+                }
+            });
+        }
+    }
+
+    #[test]
     fn cursor_must_start_and_finish_before_selection_frame() {
         for on_write in [false, true] {
             with_replay(|replay| {
@@ -1087,7 +1104,7 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let ocr = Arc::new(MockOcrEngine::new(move |image, path| {
             assert_eq!(path, OcrPath::DetRec);
-            assert_eq!((image.width, image.height), (48, 10));
+            assert_eq!((image.width(), image.height()), (48, 10));
             let i = calls.fetch_add(1, Ordering::Relaxed);
             entered_tx.send(i).unwrap();
             release_rx
