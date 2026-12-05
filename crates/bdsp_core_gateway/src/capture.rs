@@ -1,0 +1,491 @@
+//! 手动测种与校正。仅实际接受的结果可更新实时推进锚点。
+
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+use arbiter::{CancelToken, InteractivePermit};
+use bdsp_actions::{
+    blink::{
+        BlinkCapture, BlinkCaptureConfig, BlinkEntryMode, BlinkEvent, capture_player_blinks,
+        capture_seed_40, capture_seed_munchlax_64,
+    },
+    timing::{ActionContext, ClockFns},
+};
+use bdsp_rng::{
+    blink::{AdvAnchor, AdvanceMode, project_adv, reidentify_noisy, reidentify_regular},
+    prng::SeedPair64,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    CoreGateway, GatewayError, decode,
+    seed::{ResolvedSeed, vision_rect},
+    wall_ms,
+};
+
+const MAX_ADV: u64 = 1_000_000;
+const CAPTURE_TIMEOUT_MS: u64 = 600_000;
+
+#[derive(Default)]
+pub(crate) struct CaptureState(Mutex<CaptureSession>);
+
+#[derive(Default)]
+struct CaptureSession {
+    capture: Option<CancelToken>,
+    live: Option<CancelToken>,
+    accepted: Option<Accepted>,
+    attempt: Option<Value>,
+    latest_event: Option<Value>,
+    latest_live_event: Option<Value>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Mode {
+    Seed,
+    Tid,
+    Correction,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartRequest {
+    config_id: String,
+    mode: Mode,
+    #[serde(default)]
+    use_draft: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CorrectRequest {
+    config_id: String,
+    seed0: String,
+    seed1: String,
+    max_adv: u64,
+    npc_mode: NpcMode,
+    #[serde(default)]
+    use_draft: bool,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum NpcMode {
+    Normal,
+    OnePkNpc,
+}
+
+#[derive(Clone, Copy)]
+struct Correction {
+    seed: SeedPair64,
+    max_adv: u64,
+    npc_mode: NpcMode,
+}
+
+#[derive(Clone, Copy)]
+struct Accepted {
+    generation: u64,
+    mode: Mode,
+    seed: SeedPair64,
+    anchor: AdvAnchor,
+    measured_at: u64,
+}
+
+impl Accepted {
+    fn wire(self, adv: u64) -> Value {
+        json!({"mode":self.mode,"seed0":format!("{:016X}",self.seed.0),"seed1":format!("{:016X}",self.seed.1),"adv":adv,"measuredAt":self.measured_at})
+    }
+}
+
+impl CoreGateway {
+    pub(crate) fn request_capture(
+        &self,
+        command: &str,
+        payload: Value,
+    ) -> Result<Value, GatewayError> {
+        match command {
+            "capture.start" => {
+                let request: StartRequest = decode(payload)?;
+                if matches!(request.mode, Mode::Correction) {
+                    return Err(GatewayError::new("捕获模式无效。"));
+                }
+                self.start_capture(request.mode, &request.config_id, request.use_draft, None)?;
+            }
+            "capture.correct" => {
+                let request: CorrectRequest = decode(payload)?;
+                let seed = SeedPair64(
+                    parse_seed_word(&request.seed0)?,
+                    parse_seed_word(&request.seed1)?,
+                );
+                if seed == SeedPair64(0, 0) {
+                    return Err(GatewayError::new("Seed 不能全为零。"));
+                }
+                if !(1..=MAX_ADV).contains(&request.max_adv) {
+                    return Err(GatewayError::new(
+                        "最大搜索 Adv 必须是 1–1,000,000 的整数。",
+                    ));
+                }
+                self.start_capture(
+                    Mode::Correction,
+                    &request.config_id,
+                    request.use_draft,
+                    Some(Correction {
+                        seed,
+                        max_adv: request.max_adv,
+                        npc_mode: request.npc_mode,
+                    }),
+                )?;
+            }
+            "capture.stop" => {
+                if let Some(cancel) = &self.capture.0.lock().unwrap().capture {
+                    cancel.cancel();
+                }
+            }
+            "capture.state" => return Ok(self.capture_state_wire()),
+            "capture.liveStart" => {
+                let mut state = self.capture.0.lock().unwrap();
+                self.start_live(&mut state)?;
+            }
+            "capture.liveStop" => self.stop_capture_live(),
+            _ => return Err(GatewayError::new("未知的捕获命令。")),
+        }
+        Ok(Value::Null)
+    }
+
+    pub(crate) fn active_capture(&self) -> bool {
+        self.capture.0.lock().unwrap().capture.is_some()
+    }
+
+    pub(crate) fn capture_state_wire(&self) -> Value {
+        let state = self.capture.0.lock().unwrap();
+        let mut wire = json!({"live":state.live.is_some()});
+        if let Some(accepted) = state.accepted {
+            wire["accepted"] = accepted.wire(accepted.anchor.advances);
+        }
+        if let Some(attempt) = &state.attempt {
+            wire["attempt"] = attempt.clone();
+        }
+        wire
+    }
+
+    pub(crate) fn capture_snapshot_events(&self) -> Vec<Value> {
+        let state = self.capture.0.lock().unwrap();
+        state
+            .latest_event
+            .iter()
+            .chain(state.latest_live_event.iter())
+            .cloned()
+            .collect()
+    }
+
+    /// 隐藏实时推进，保留测量锚点供同一视频代重新打开。
+    pub(crate) fn stop_capture_live(&self) {
+        let mut state = self.capture.0.lock().unwrap();
+        if let Some(cancel) = state.live.take() {
+            cancel.cancel();
+            if let Some(accepted) = state.accepted {
+                self.publish_live(&mut state, accepted, false);
+            }
+        }
+    }
+
+    fn start_capture(
+        &self,
+        mode: Mode,
+        config_id: &str,
+        test: bool,
+        correction: Option<Correction>,
+    ) -> Result<(), GatewayError> {
+        let frame = self.lookup_frame(None, None)?;
+        let generation = frame.video_generation;
+        let seed = self.resolve_seed(config_id, test)?;
+        let region = seed.config.roi;
+        let threshold = seed.config.threshold;
+        let template_size = seed.template_size;
+        let minimum = if matches!(mode, Mode::Tid) { 0.4 } else { 0.01 };
+        if !(threshold > minimum && threshold < 1.0) {
+            return Err(GatewayError::new(
+                "匹配阈值无效。玩家需大于 0.01，小卡比兽需大于 0.4，且都需小于 1。",
+            ));
+        }
+        if region.w < template_size.0
+            || region.h < template_size.1
+            || region
+                .x
+                .checked_add(region.w)
+                .is_none_or(|right| right > frame.width)
+            || region
+                .y
+                .checked_add(region.h)
+                .is_none_or(|bottom| bottom > frame.height)
+        {
+            return Err(GatewayError::new(
+                "眼睛模板和识别区域须完整放入当前视频画面。",
+            ));
+        }
+        let npc = if matches!(mode, Mode::Tid) {
+            0
+        } else {
+            u8::try_from(seed.config.npc)
+                .map_err(|_| GatewayError::new("NPC 数必须在 0–255 之间。"))?
+        };
+        let total = match (mode, correction.map(|value| value.npc_mode)) {
+            (Mode::Seed, _) => 40,
+            (Mode::Tid, _) => 64,
+            (_, Some(NpcMode::OnePkNpc)) => 20,
+            _ => 7,
+        };
+        let permit = self
+            .arbiter
+            .interactive_tools()
+            .try_acquire()
+            .map_err(GatewayError::from_error)?;
+        let cancel = permit.cancel_token();
+        let gateway = self.clone();
+        let mut state = self.capture.0.lock().unwrap();
+        // 前一轮在发布终态前仍持有交互槽。任务开始后从该锁读到完整进度。
+        self.spawn("manual-capture", move || {
+            gateway.run_capture(permit, mode, generation, seed, npc, total, test, correction)
+        })?;
+        state.capture = Some(cancel);
+        self.publish_capture_progress(&mut state, mode, 0, total, test);
+        if !test && let Some(live) = state.live.take() {
+            live.cancel();
+            if let Some(accepted) = state.accepted {
+                self.publish_live(&mut state, accepted, false);
+            }
+        }
+        drop(state);
+        self.sync_activity();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_capture(
+        &self,
+        permit: InteractivePermit,
+        mode: Mode,
+        generation: u64,
+        seed: ResolvedSeed,
+        npc: u8,
+        total: usize,
+        test: bool,
+        correction: Option<Correction>,
+    ) {
+        let token = permit.cancel_token();
+        let controller = self.controller.output();
+        let lease = if total >= 40 && controller.baud_rate.is_some() {
+            self.controller.acquire().ok()
+        } else {
+            None
+        };
+        let clock = ClockFns {
+            now_ms: || self.clock.now_ms(),
+            sleep: |duration| {
+                token.wait_cancelled_until(Instant::now() + duration);
+            },
+        };
+        let cancelled = || token.is_cancelled() || self.frames.generation() != generation;
+        let capture = BlinkCapture {
+            ctx: ActionContext::new(&clock, &cancelled),
+            hub: self.frames.as_ref(),
+            video_generation: generation,
+            template: &seed.template,
+            config: BlinkCaptureConfig {
+                region: vision_rect(seed.config.roi),
+                threshold: seed.config.threshold,
+                entry: BlinkEntryMode::ManualOrConfigTest,
+                timeout_ms: CAPTURE_TIMEOUT_MS,
+            },
+            keepalive: lease.as_ref(),
+        };
+        let mut done = 0;
+        let on_event = |event| {
+            if let BlinkEvent::Progress(progress) = event {
+                done = progress.done;
+                if !cancelled() {
+                    let mut state = self.capture.0.lock().unwrap();
+                    self.publish_capture_progress(&mut state, mode, done, total, test);
+                }
+            }
+        };
+        let result = match (mode, correction) {
+            (Mode::Seed, _) => capture_seed_40(&capture, npc, on_event)
+                .map(|result| (result.anchor.state.into(), result.anchor)),
+            (Mode::Tid, _) => capture_seed_munchlax_64(&capture, on_event)
+                .map(|result| (result.anchor.state.into(), result.anchor)),
+            (Mode::Correction, Some(correction)) => {
+                capture_player_blinks(&capture, total, on_event).and_then(|observation| {
+                    // 手动校正按 UI 的绝对上限搜索，包含上限帧。自动校正的提示回退窗口独立处理。
+                    let state = correction.seed.into();
+                    let end = correction.max_adv + 1;
+                    let result = match correction.npc_mode {
+                        NpcMode::Normal => reidentify_regular(state, &observation, npc, 0..end),
+                        NpcMode::OnePkNpc => reidentify_noisy(state, &observation, 0, end),
+                    }
+                    .ok_or(bdsp_actions::blink::BlinkActionError::ReidentifyNotFound)?;
+                    let adv_mode = match correction.npc_mode {
+                        NpcMode::Normal => AdvanceMode::Player { npc },
+                        NpcMode::OnePkNpc => AdvanceMode::Timeline {
+                            npc,
+                            pokemon_npc: 1,
+                        },
+                    };
+                    Ok((
+                        correction.seed,
+                        AdvAnchor {
+                            state: result.state,
+                            advances: result.advances,
+                            measured_at_sec: result.measured_at_sec,
+                            mode: adv_mode,
+                        },
+                    ))
+                })
+            }
+            _ => Err(bdsp_actions::blink::BlinkActionError::InvalidConfig),
+        };
+        if let Some(lease) = lease {
+            let _ = lease.release_neutral().or_else(|_| {
+                lease.release_with_deadline(Instant::now() + Duration::from_millis(500));
+                Ok::<(), controller_port::ControllerError>(())
+            });
+        }
+        let mut state = self.capture.0.lock().unwrap();
+        let (status, message, accepted) = if token.is_cancelled() {
+            (
+                "stopped",
+                "已停止捕获，保留上次成功的 Seed。".to_owned(),
+                None,
+            )
+        } else if self.frames.generation() != generation {
+            (
+                "failed",
+                "视频源已断开或切换，本次捕获已停止。".to_owned(),
+                None,
+            )
+        } else {
+            match result {
+                Ok((seed, anchor)) => {
+                    let age_ms = self
+                        .clock
+                        .now_ms()
+                        .saturating_sub((anchor.measured_at_sec * 1000.0).round() as u64);
+                    let accepted = Accepted {
+                        generation,
+                        mode,
+                        seed,
+                        anchor,
+                        measured_at: wall_ms().saturating_sub(age_ms),
+                    };
+                    let message = match mode {
+                        Mode::Seed => "Seed 捕获成功".to_owned(),
+                        Mode::Tid => "TID/SID 测种成功".to_owned(),
+                        Mode::Correction => format!("校正成功，当前 Adv {}", anchor.advances),
+                    };
+                    ("success", message, Some(accepted))
+                }
+                Err(error) => ("failed", error.to_string(), None),
+            }
+        };
+        let mut event = accepted.map_or_else(
+            || json!({"mode":mode}),
+            |accepted| accepted.wire(accepted.anchor.advances),
+        );
+        if let Some(accepted) = accepted.filter(|_| !matches!(mode, Mode::Correction)) {
+            let words = bdsp_rng::prng::SeedState32::from(accepted.seed).0;
+            event["seeds"] = json!(words.map(|word| format!("{word:08X}")));
+        }
+        event["type"] = json!("capture.result");
+        event["ok"] = json!(accepted.is_some());
+        event["message"] = json!(message);
+        let mut attempt =
+            json!({"mode":mode,"done":done,"total":total,"status":status,"message":message});
+        if test {
+            event["test"] = json!(true);
+            attempt["test"] = json!(true);
+        }
+        state.capture = None;
+        state.attempt = Some(attempt);
+        state.latest_event = Some(event.clone());
+        self.emit(event);
+        if !test && let Some(accepted) = accepted {
+            state.accepted = Some(accepted);
+            let _ = self.start_live(&mut state);
+        }
+        permit.complete();
+        drop(state);
+        self.sync_activity();
+    }
+
+    fn publish_capture_progress(
+        &self,
+        state: &mut CaptureSession,
+        mode: Mode,
+        done: usize,
+        total: usize,
+        test: bool,
+    ) {
+        let mut attempt = json!({"mode":mode,"done":done,"total":total});
+        if test {
+            attempt["test"] = json!(true);
+        }
+        let mut event = attempt.clone();
+        attempt["status"] = json!("running");
+        event["type"] = json!("capture.progress");
+        state.attempt = Some(attempt);
+        state.latest_event = Some(event.clone());
+        self.emit(event);
+    }
+
+    fn start_live(&self, state: &mut CaptureSession) -> Result<(), GatewayError> {
+        let accepted = state
+            .accepted
+            .filter(|accepted| accepted.generation == self.frames.generation())
+            .ok_or_else(|| GatewayError::new("请先成功测种或校正。"))?;
+        if state.live.is_some() {
+            return Ok(());
+        }
+        let cancel = CancelToken::default();
+        let token = cancel.clone();
+        let gateway = self.clone();
+        self.spawn("manual-capture-live", move || {
+            while !token.wait_cancelled_until(Instant::now() + Duration::from_millis(200)) {
+                let mut state = gateway.capture.0.lock().unwrap();
+                if token.is_cancelled() {
+                    return;
+                }
+                if gateway.stopping() || gateway.frames.generation() != accepted.generation {
+                    state.live = None;
+                    gateway.publish_live(&mut state, accepted, false);
+                    return;
+                }
+                gateway.publish_live(&mut state, accepted, true);
+            }
+        })?;
+        state.live = Some(cancel);
+        self.publish_live(state, accepted, true);
+        Ok(())
+    }
+
+    fn publish_live(&self, state: &mut CaptureSession, accepted: Accepted, active: bool) {
+        let adv = project_adv(&accepted.anchor, self.clock.now_ms() as f64 / 1000.0)
+            .unwrap_or(accepted.anchor.advances);
+        let mut event = accepted.wire(adv);
+        event["type"] = json!("capture.live");
+        event["active"] = json!(active);
+        state.latest_live_event = Some(event.clone());
+        self.emit(event);
+    }
+}
+
+fn parse_seed_word(value: &str) -> Result<u64, GatewayError> {
+    if value.is_empty() || value.len() > 16 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(GatewayError::new(
+            "Seed0 和 Seed1 必须分别是 1–16 位十六进制数。",
+        ));
+    }
+    u64::from_str_radix(value, 16).map_err(GatewayError::from_error)
+}
