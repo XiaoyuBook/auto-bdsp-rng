@@ -91,7 +91,7 @@ fn synthetic_gateway_through_host() {
         .unwrap_err();
     assert_eq!(
         serde_json::to_value(invalid).unwrap()["code"],
-        "INVALID_PAYLOAD"
+        "CONTROLLER_PORT_REQUIRED"
     );
 
     request(
