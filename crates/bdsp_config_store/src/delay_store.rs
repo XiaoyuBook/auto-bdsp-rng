@@ -459,6 +459,80 @@ impl DelayStore {
         Ok(sample)
     }
 
+    /// 更新指定物种与模式桶内某轮新样本的排除标记并原子落盘。
+    /// 不修改只读旧版基线。找到并更新目标轮返回 `Ok(true)`，不存在返回 `Ok(false)`。
+    pub fn set_sample_excluded(
+        &mut self,
+        species: u32,
+        mode: &str,
+        round_number: u64,
+        excluded: bool,
+    ) -> Result<bool, StoreError> {
+        validate_species(species)?;
+        validate_mode(mode)?;
+        let Some(existing) = self
+            .document
+            .modes
+            .get(&species)
+            .and_then(|buckets| buckets.get(mode))
+            .and_then(|samples| samples.iter().find(|s| s.round_number == round_number))
+        else {
+            return Ok(false);
+        };
+        if existing.excluded == excluded {
+            return Ok(true);
+        }
+        let mut next = self.document.clone();
+        if let Some(sample) = next
+            .modes
+            .get_mut(&species)
+            .and_then(|buckets| buckets.get_mut(mode))
+            .and_then(|samples| samples.iter_mut().find(|s| s.round_number == round_number))
+        {
+            sample.excluded = excluded;
+        }
+        self.commit(next)?;
+        Ok(true)
+    }
+
+    /// 清空指定物种在某模式下的全部新观测样本并原子落盘，保留旧版只读基线。
+    /// 返回清除的样本条数；原本为空时不写盘并返回 `Ok(0)`。
+    pub fn clear_mode_samples(&mut self, species: u32, mode: &str) -> Result<usize, StoreError> {
+        validate_species(species)?;
+        validate_mode(mode)?;
+        let removed = self.mode_samples(species, mode).len();
+        if removed == 0 {
+            return Ok(0);
+        }
+        let mut next = self.document.clone();
+        if let Some(buckets) = next.modes.get_mut(&species) {
+            buckets.remove(mode);
+            if buckets.is_empty() {
+                next.modes.remove(&species);
+            }
+        }
+        self.commit(next)?;
+        Ok(removed)
+    }
+
+    /// 清空指定物种在全部模式下的新观测样本并原子落盘，保留旧版只读基线。
+    /// 返回清除的样本总条数；原本为空时不写盘并返回 `Ok(0)`。
+    pub fn clear_species_samples(&mut self, species: u32) -> Result<usize, StoreError> {
+        validate_species(species)?;
+        let removed: usize = self
+            .document
+            .modes
+            .get(&species)
+            .map_or(0, |buckets| buckets.values().map(Vec::len).sum());
+        if removed == 0 {
+            return Ok(0);
+        }
+        let mut next = self.document.clone();
+        next.modes.remove(&species);
+        self.commit(next)?;
+        Ok(removed)
+    }
+
     /// 导入 Windows QSettings `delay_profiles_json` 的文本值，可用于无注册表环境。
     /// 顶层 JSON 损坏时返回错误。每个物种独立校验，通过一次原子提交写入可用基线。
     pub fn import_qsettings_text(&mut self, text: &str) -> Result<ImportReport, StoreError> {
@@ -656,4 +730,48 @@ fn normalize_baseline(baseline: &mut LegacyBaseline) -> Result<(), StoreError> {
             .ok_or_else(|| invalid("旧版 Delay 轮号已超出可表示范围。"))?,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+
+    #[test]
+    fn exclude_and_clear_mode_samples_preserve_atomic_store_and_legacy_baseline() {
+        let dir = std::env::temp_dir().join(format!(
+            "bdsp_delay_mut_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = DelayStore::open(&dir).unwrap();
+        let legacy = serde_json::json!({
+            "schema_version": 1,
+            "profiles": {
+                "487": {
+                    "config": { "strategy": "median", "baseline_delay": 100, "window_size": 5 },
+                    "samples": [{ "round_number": 1, "candidates": [99], "excluded": false }],
+                    "next_round_number": 2
+                }
+            }
+        });
+        store.import_qsettings_json(&legacy).unwrap();
+        let s2 = store.append(487, "hunt", vec![104], None, false).unwrap();
+        let s3 = store.append(487, "hunt", vec![106], None, false).unwrap();
+        assert_eq!(s2.round_number, 2);
+        assert_eq!(s3.round_number, 3);
+
+        assert!(store.set_sample_excluded(487, "hunt", 3, true).unwrap());
+        assert!(!store.set_sample_excluded(487, "hunt", 1, true).unwrap());
+        let reopened = DelayStore::open(&dir).unwrap();
+        assert!(reopened.mode_samples(487, "hunt")[1].excluded);
+        assert!(!reopened.legacy_baseline(487).unwrap().samples[0].excluded);
+
+        assert_eq!(store.clear_mode_samples(487, "hunt").unwrap(), 2);
+        let reopened = DelayStore::open(&dir).unwrap();
+        assert!(reopened.mode_samples(487, "hunt").is_empty());
+        assert_eq!(reopened.legacy_baseline(487).unwrap().samples.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
