@@ -286,7 +286,7 @@ fn dispatches_cached_png_to_both_enabled_targets_once() {
     let dispatcher =
         NotificationDispatcher::new(DispatchSettings::default(), Some(toast.clone()), Some(qq))
             .unwrap();
-    let terminal = event("single-run", TerminalStatus::ReverseGuard);
+    let terminal = event("single-run", TerminalStatus::ProtectedStop);
     let receipt = queued(dispatcher.dispatch(
         terminal.clone(),
         Some(NotificationImage::new(ImageFormat::Png, PNG)),
@@ -296,7 +296,7 @@ fn dispatches_cached_png_to_both_enabled_targets_once() {
         DispatchOutcome::Duplicate
     ));
     let report = receipt.wait(WAIT).unwrap();
-    assert_eq!(report.status, TerminalStatus::ReverseGuard);
+    assert_eq!(report.status, TerminalStatus::ProtectedStop);
     assert_eq!(report.toast, DeliveryState::Sent);
     assert!(report.qq_error.is_none());
     assert_eq!(

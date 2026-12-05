@@ -20,8 +20,8 @@ pub use sinks::{MemorySecretCipher, MemoryToastSink, NoopToastSink};
 pub enum TerminalStatus {
     /// 运行正常完成。
     Completed,
-    /// 运行因调用方的反查保护条件而结束。
-    ReverseGuard,
+    /// 运行因调用方的保护条件而结束。
+    ProtectedStop,
     /// 运行因错误结束。
     Failed,
     /// 运行应操作请求结束。
