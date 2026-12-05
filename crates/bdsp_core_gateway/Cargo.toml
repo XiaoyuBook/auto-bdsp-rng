@@ -36,12 +36,13 @@ bdsp_actions = { path = "../bdsp_actions" }
 bdsp_automation = { path = "../bdsp_automation" }
 bdsp_ledger = { path = "../bdsp_ledger" }
 serde.workspace = true
+serde_json.workspace = true
+base64 = "0.23.1"
+png = "0.18.1"
+getrandom = "0.4.3"
 specta = { workspace = true, optional = true }
 specta-serde = { workspace = true, optional = true }
 specta-typescript = { workspace = true, optional = true }
-
-[dev-dependencies]
-serde_json.workspace = true
 
 [[bin]]
 name = "export-core-contract"

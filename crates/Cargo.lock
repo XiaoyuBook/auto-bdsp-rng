@@ -243,6 +243,7 @@ name = "bdsp_core_gateway"
 version = "0.1.0"
 dependencies = [
  "arbiter",
+ "base64 0.23.1",
  "bdsp_actions",
  "bdsp_automation",
  "bdsp_config_store",
@@ -251,7 +252,9 @@ dependencies = [
  "controller_port",
  "ecs_assets",
  "ecs_runtime",
+ "getrandom 0.4.3",
  "notifier",
+ "png",
  "serde",
  "serde_json",
  "specta",

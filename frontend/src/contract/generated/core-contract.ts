@@ -17,17 +17,23 @@ export type CoreSnapshot = {
 	terminal: SliceEnvelope<TerminalEvent | null>,
 };
 
-/**  某资源排空失败的结构化原因。归中回执由手柄适配器保留并关联，不在此处推断成功。 */
+/**  某项资源排空失败的结构化原因，适用于归中、落盘和任务退出等阶段。 */
 export type DrainFailure = {
+	/**  出错的资源或钩子标识。 */
 	resource: string,
+	/**  稳定错误码。内置超时使用 `timed_out`。 */
 	code: string,
+	/**  调用者可展示或记录的失败原因。 */
 	message: string,
 };
 
-/**  一个运行的最终排空结果。超时或部分失败仍产生报告，并记录尚未完成的资源。 */
+/**  最终排空报告。超时或部分失败仍产生报告，并记录尚未完成的资源。 */
 export type DrainReport = {
+	/**  排空涉及的运行编号。无自动化会话时为空字符串。 */
 	runId: string,
+	/**  是否有操作在真实单调时钟截止时间前未完成。 */
 	timedOut: boolean,
+	/**  每个出错或尚未完成的资源与对应原因。 */
 	failures: DrainFailure[],
 };
 
@@ -53,15 +59,22 @@ export type PixelFormat = "bgra8" | "rgba8" | "gray8" |
 /**  全尺寸 Y 平面及交错 UV 平面，UV 高度为原高的一半。宽高均为偶数。 */
 "nv12";
 
+/**  给既有网关使用的预检结果。完整状态、标签与修复建议见 [`ReadinessCheckItem`]。 */
 export type ReadinessItem = {
 	/**  预检器定义的机器可读标识。 */
 	code: string,
+	/**  用于准入的二态结果。 */
 	status: ReadinessStatus,
+	/**  当前状态或失败原因的说明。 */
 	message: string,
 };
 
-/**  一次只读预检的结果。仅当所有适用项为 `Ok` 时才允许尝试原子签发运行资格。 */
-export type ReadinessStatus = "ok" | "blocked";
+/**  既有网关的二态预检契约。详细检查结果可投影到此类型。 */
+export type ReadinessStatus =
+/**  此项不阻塞启动。 */
+"ok" |
+/**  必需条件缺失，阻塞启动。 */
+"blocked";
 
 /**  源画面整数像素坐标。左上是 `(0, 0)`，右下边缘不包含在区域内。 */
 export type RectPx = {
@@ -72,10 +85,18 @@ export type RectPx = {
 };
 
 /**
- *  独占槽先预检再运行。取消或失败进入 `Stopping`，完成有界排空后回到 `Idle`。
+ *  主槽的状态。取消或失败进入 `Stopping`，完成有界排空后回到 `Idle`。
  *  `Stopping` 期间的重复停止共享排空结果，不能启动下一次运行。
  */
-export type RunSlotState = "idle" | "preparing" | "running" | "stopping";
+export type RunSlotState =
+/**  当前无自动化会话。 */
+"idle" |
+/**  已签发令牌，正在初始化运行。 */
+"preparing" |
+/**  初始化成功，任务正在运行。 */
+"running" |
+/**  已请求停止，正在等待归中和待写数据收尾。 */
+"stopping";
 
 /**  脚本原始文档的位置。`file` 是脚本包内路径，`line` 从 1 开始。 */
 export type ScriptLocation = {
@@ -129,14 +150,30 @@ export type SwitchReport = {
  *  整次运行用唯一 `run_id` 去重。通知失败不得改变或重复发布运行终态。
  */
 export type TerminalEvent = {
+	/**  本次运行的唯一标识，在这次运行的所有终态投递中保持一致。 */
 	runId: string,
+	/**  业务已提交的终态。 */
 	status: TerminalStatus,
+	/**  调用方负责定义的结果码或自定义终态名称。 */
 	code: string,
+	/**  面向接收方的通知标题。 */
 	title: string,
+	/**  面向接收方的结果详情，请勿放入任何凭据。 */
 	detail: string,
 };
 
-export type TerminalStatus = "completed" | "failed" | "stopped";
+/**  已由业务提交的运行结果。自定义状态的业务名称通过 [`TerminalEvent::code`] 传递。 */
+export type TerminalStatus =
+/**  运行正常完成。 */
+"completed" |
+/**  运行因调用方的保护条件而结束。 */
+"protectedStop" |
+/**  运行因错误结束。 */
+"failed" |
+/**  运行应操作请求结束。 */
+"stopped" |
+/**  运行因调用方定义的终态结束。 */
+"custom";
 
 /**  原始视频源状态。没有首帧时尺寸数据由上游决定是否发布。 */
 export type VideoSnapshot = {
