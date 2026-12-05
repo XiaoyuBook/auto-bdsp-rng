@@ -1,0 +1,471 @@
+//! BDSP 静态、御三家、漫游和训练家 ID 的有序扫描。
+
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::filter::{TargetFilter, matching_groups};
+use crate::iv_calc::{ObservedPanel, characteristic, compute_stats};
+use crate::prng::{SeedPair64, SeedState32, Xoroshiro128Plus, Xorshift128};
+use crate::species::{Encounter, GameVersion, PersonalInfo, personal, reverse_encounters};
+
+const CHUNK_SIZE: u64 = 4096;
+
+/// 扫描使用闭区间。`offset` 只移动 RNG 起点，输出 Adv 保持在该闭区间。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanRange {
+    /// 第一帧的 Adv。
+    pub initial_adv: u64,
+    /// 在首帧之外额外扫描的帧数，零仍扫描一帧。
+    pub extra_adv: u64,
+    /// RNG 起点的额外推进次数。
+    pub offset: u64,
+}
+
+/// 玩家训练家 ID 与版本。默认双版本通用，并沿用桌面默认 TID/SID。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrainerProfile {
+    /// 普通版或限定版的游戏版本。
+    pub version: GameVersion,
+    /// 训练家公开 ID，区别于六位展示 ID。
+    pub tid: u16,
+    /// 训练家秘密 ID。
+    pub sid: u16,
+}
+impl Default for TrainerProfile {
+    fn default() -> Self {
+        Self {
+            version: GameVersion::Bdsp,
+            tid: 12345,
+            sid: 54321,
+        }
+    }
+}
+
+/// 领队特性及其参数，决定性格或性别相关的随机数调用。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Lead {
+    /// 普通领队。
+    #[default]
+    None,
+    /// 同步性格，索引为 0–24。
+    Synchronize(u8),
+    /// 雌性迷人之躯，倾向生成雄性遭遇。
+    CuteCharmFemale,
+    /// 雄性迷人之躯，倾向生成雌性遭遇。
+    CuteCharmMale,
+}
+
+/// 静态/漫游扫描输入。
+#[derive(Debug, Clone, Copy)]
+pub struct StaticRequest {
+    /// RNG 起始种子。
+    pub seed: SeedPair64,
+    /// 闭区间和 RNG 偏移。
+    pub range: ScanRange,
+    /// 遭遇模板。御三家通过全国编号 387、390 或 393 的预设生成。
+    pub encounter: Encounter,
+    /// 训练家 ID、SID 与版本。
+    pub profile: TrainerProfile,
+    /// 扫描使用的领队特性。
+    pub lead: Lead,
+}
+
+/// BDSP 生成的一行候选。计算后的特性槽、个性和能力值可直接用于筛选与反查。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaticRow {
+    /// 相对于起始种子的报告帧号，不含偏移。
+    pub advances: u64,
+    /// 加密常量。
+    pub ec: u32,
+    /// 本次遭遇生成的原始 TID/SID 字。
+    pub sidtid: u32,
+    /// 按玩家训练家 ID 调整后的 PID。
+    pub pid: u32,
+    /// 六维 IV，按 HP、攻击、防御、特攻、特防、速度排列。
+    pub ivs: [u8; 6],
+    /// 0/1 为普通特性槽，2 为隐藏特性槽。
+    pub ability: u8,
+    /// 0 为雄性、1 为雌性、2 为无性别。
+    pub gender: u8,
+    /// 遭遇等级。
+    pub level: u8,
+    /// 性格索引，0–24。
+    pub nature: u8,
+    /// 0 为普通、1 为星闪、2 为方闪。
+    pub shiny: u8,
+    /// 身高随机标量，0–255。
+    pub height: u8,
+    /// 体重随机标量，0–255。
+    pub weight: u8,
+    /// 与这行对应的物种图鉴编号。
+    pub species: u16,
+    /// PokeFinder 个性索引，0–29。
+    pub characteristic: u8,
+    /// 0 努力值条件下的面板能力值，顺序与 IV 相同。
+    pub stats: [u16; 6],
+    /// 零基命中组索引；无筛选条件时为空。
+    pub matched_groups: Vec<usize>,
+}
+
+/// 训练家 ID 生成的一行候选。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdRow {
+    /// 报告帧号，不含偏移。
+    pub advances: u64,
+    /// 公开 TID。
+    pub tid: u16,
+    /// 秘密 SID。
+    pub sid: u16,
+    /// ID 闪光值 `(TID xor SID) >> 4`。
+    pub tsv: u16,
+    /// 展示用 TID 的整数值。
+    pub display_tid: u32,
+    /// 六位展示 TID 文本，保留前导零。
+    #[serde(rename = "displayTidText")]
+    pub display_tid_text: String,
+}
+
+/// 可选的 ID 精确筛选条件。组内字段按 AND 比较，`None` 表示不限。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IdFilter {
+    /// 公开 TID。
+    pub tid: Option<u16>,
+    /// 秘密 SID。
+    pub sid: Option<u16>,
+    /// ID 闪光值。
+    pub tsv: Option<u16>,
+    /// 展示 TID 数值（范围为 0–999999）。
+    pub display_tid: Option<u32>,
+}
+
+/// 扫描失败时整个结果无效，调用方可重试或区分取消。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanError {
+    /// 扫描范围、偏移、遭遇或领队参数无效。
+    InvalidRequest,
+    /// 原子取消令牌已置位。
+    Cancelled,
+}
+
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), ScanError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        Err(ScanError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn scan<T: Send>(
+    seed: SeedPair64,
+    range: ScanRange,
+    cancel: Option<&AtomicBool>,
+    draw: impl Fn(u64, Xorshift128) -> Option<T> + Sync,
+) -> Result<Vec<T>, ScanError> {
+    check_cancel(cancel)?;
+    let count = range
+        .extra_adv
+        .checked_add(1)
+        .ok_or(ScanError::InvalidRequest)?;
+    let start = range
+        .initial_adv
+        .checked_add(range.offset)
+        .ok_or(ScanError::InvalidRequest)?;
+    start
+        .checked_add(range.extra_adv)
+        .ok_or(ScanError::InvalidRequest)?;
+    if SeedState32::from(seed).0 == [0; 4] {
+        return Err(ScanError::InvalidRequest);
+    }
+    let chunks =
+        usize::try_from(count.div_ceil(CHUNK_SIZE)).map_err(|_| ScanError::InvalidRequest)?;
+    let base = Xorshift128::new(seed).advanced(start);
+    let groups: Result<Vec<_>, _> = (0..chunks)
+        .into_par_iter()
+        .map(|chunk| {
+            check_cancel(cancel)?;
+            let from = chunk as u64 * CHUNK_SIZE;
+            let mut rng = base.advanced(from);
+            let mut found = Vec::new();
+            for i in 0..(count - from).min(CHUNK_SIZE) {
+                if i % 64 == 0 {
+                    check_cancel(cancel)?;
+                }
+                if let Some(row) = draw(range.initial_adv + from + i, rng) {
+                    found.push(row);
+                }
+                rng.next_u32();
+            }
+            Ok(found)
+        })
+        .collect();
+    let rows = groups?.into_iter().flatten().collect();
+    check_cancel(cancel)?;
+    Ok(rows)
+}
+
+fn static_draw(rng: &mut Xorshift128) -> u32 {
+    (rng.next_u32() % u32::MAX).wrapping_add(0x8000_0000)
+}
+fn xor_halves(value: u32) -> u16 {
+    (value as u16) ^ ((value >> 16) as u16)
+}
+fn shiny_code(pid: u32, tsv: u16) -> u8 {
+    match xor_halves(pid) ^ tsv {
+        0 => 2,
+        1..=15 => 1,
+        _ => 0,
+    }
+}
+fn adjust_pid(pid: u32, tsv: u16, shiny: u8) -> u32 {
+    let existing = shiny_code(pid, tsv);
+    if existing == shiny {
+        return pid;
+    }
+    if shiny == 0 {
+        return pid ^ 0x1000_0000;
+    }
+    let low = pid as u16;
+    let high = low ^ tsv ^ u16::from(2 - shiny);
+    (u32::from(high) << 16) | u32::from(low)
+}
+
+fn ivs(next: &mut impl FnMut(u32) -> u32, fixed: u8) -> [u8; 6] {
+    let mut result = [u8::MAX; 6];
+    let mut remaining = fixed;
+    while remaining > 0 {
+        let item = &mut result[next(6) as usize];
+        if *item == u8::MAX {
+            *item = 31;
+            remaining -= 1;
+        }
+    }
+    for item in &mut result {
+        if *item == u8::MAX {
+            *item = next(32) as u8;
+        }
+    }
+    result
+}
+
+fn nature(next: &mut impl FnMut(u32) -> u32, lead: Lead) -> u8 {
+    match lead {
+        Lead::Synchronize(nature) => nature,
+        _ => next(25) as u8,
+    }
+}
+fn gender(next: &mut impl FnMut(u32) -> u32, lead: Lead, ratio: u8) -> u8 {
+    match ratio {
+        0 => 0,
+        254 => 1,
+        255 => 2,
+        _ if matches!(lead, Lead::CuteCharmFemale | Lead::CuteCharmMale) && next(3) > 0 => {
+            u8::from(lead == Lead::CuteCharmMale)
+        }
+        _ => u8::from(next(253) + 1 < u32::from(ratio)),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GeneratorPersonal {
+    pub gender_ratio: u8,
+    pub ability_slots: u8,
+}
+
+fn draw_static(
+    advances: u64,
+    mut rng: Xorshift128,
+    request: &StaticRequest,
+    info: PersonalInfo,
+    sampling: GeneratorPersonal,
+) -> StaticRow {
+    let entry = request.encounter;
+    let ec = static_draw(&mut rng);
+    let mut roamer = Xoroshiro128Plus::from_bdsp_seed(u64::from(ec));
+    let mut draw = || {
+        if entry.roamer {
+            roamer.next_high_u32()
+        } else {
+            static_draw(&mut rng)
+        }
+    };
+    let sidtid = if entry.roamer {
+        draw() % u32::MAX
+    } else {
+        draw()
+    };
+    let original_pid = if entry.roamer {
+        draw() % u32::MAX
+    } else {
+        draw()
+    };
+    let mut shiny = shiny_code(original_pid, xor_halves(sidtid));
+    if !entry.roamer {
+        if entry.shiny == 1 {
+            shiny = 0;
+        } else if entry.fateful && shiny != 0 {
+            shiny = 2;
+        }
+    }
+    let pid = adjust_pid(
+        original_pid,
+        request.profile.tid ^ request.profile.sid,
+        shiny,
+    );
+    let mut next = |bound| {
+        let value = draw();
+        if bound == 0 { value } else { value % bound }
+    };
+    let ivs = ivs(&mut next, if entry.roamer { 3 } else { entry.iv_count });
+    let ability = if entry.roamer {
+        next(2) as u8
+    } else {
+        match entry.ability {
+            fixed @ (0 | 1) => fixed,
+            2 => {
+                next(0);
+                2
+            }
+            _ => next(u32::from(sampling.ability_slots)) as u8,
+        }
+    };
+    let gender = if entry.roamer {
+        if entry.species == 488 { 1 } else { 2 }
+    } else {
+        gender(&mut next, request.lead, sampling.gender_ratio)
+    };
+    let nature = nature(&mut next, request.lead);
+    let height = (next(129) + next(128)) as u8;
+    let weight = (next(129) + next(128)) as u8;
+    StaticRow {
+        advances,
+        ec,
+        sidtid,
+        pid,
+        ivs,
+        ability,
+        gender,
+        level: entry.level,
+        nature,
+        shiny,
+        height,
+        weight,
+        species: entry.species,
+        characteristic: characteristic(ec, ivs),
+        stats: compute_stats(
+            entry.species,
+            info.base_stats,
+            entry.level,
+            nature,
+            ivs,
+            [0; 6],
+        ),
+        matched_groups: Vec::new(),
+    }
+}
+
+/// 扫描静态、御三家或漫游候选。组与组之间按 OR 筛选，空组列表保留全部结果。
+/// Rayon 按连续帧分块，结果严格按 Adv 升序。`cancel` 置位时整次扫描返回 `Cancelled`。
+pub fn generate_static(
+    request: &StaticRequest,
+    filters: &[TargetFilter],
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<StaticRow>, ScanError> {
+    generate_static_with(request, cancel, |mut row| {
+        row.matched_groups = matching_groups(&row, filters);
+        (filters.is_empty() || !row.matched_groups.is_empty()).then_some(row)
+    })
+}
+
+fn generate_static_with(
+    request: &StaticRequest,
+    cancel: Option<&AtomicBool>,
+    accept: impl Fn(StaticRow) -> Option<StaticRow> + Sync,
+) -> Result<Vec<StaticRow>, ScanError> {
+    let entry = request.encounter;
+    if !(1..=100).contains(&entry.level)
+        || entry.iv_count > 6
+        || !matches!(entry.ability, 0..=2 | 255)
+        || matches!(request.lead, Lead::Synchronize(25..))
+    {
+        return Err(ScanError::InvalidRequest);
+    }
+    let info = personal(entry.species, entry.form).ok_or(ScanError::InvalidRequest)?;
+    // PokeFinder 为随机特性抽取两个普通槽位，即使它们映射到同一个实际特性。
+    let sampling = GeneratorPersonal {
+        gender_ratio: info.gender_ratio,
+        ability_slots: 2,
+    };
+    scan(request.seed, request.range, cancel, |advances, rng| {
+        accept(draw_static(advances, rng, request, info, sampling))
+    })
+}
+
+/// 在闭区间内扫描训练家 ID，选择符合 `filter` 的帧。
+/// 每个候选最多报告一个 ID，零原始 ID 会按游戏规则继续抽取。返回 Adv 升序结果。
+/// 取消后丢弃所有部分结果。
+pub fn generate_ids(
+    seed: SeedPair64,
+    range: ScanRange,
+    filter: IdFilter,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<IdRow>, ScanError> {
+    scan(seed, range, cancel, |advances, mut rng| {
+        let mut sidtid = static_draw(&mut rng);
+        while sidtid == 0 {
+            sidtid = static_draw(&mut rng);
+        }
+        let tid = sidtid as u16;
+        let sid = (sidtid >> 16) as u16;
+        let tsv = (tid ^ sid) >> 4;
+        let display_tid = sidtid % 1_000_000;
+        if filter.tid.is_some_and(|value| value != tid)
+            || filter.sid.is_some_and(|value| value != sid)
+            || filter.tsv.is_some_and(|value| value != tsv)
+            || filter.display_tid.is_some_and(|value| value != display_tid)
+        {
+            return None;
+        }
+        Some(IdRow {
+            advances,
+            tid,
+            sid,
+            tsv,
+            display_tid,
+            display_tid_text: format!("{display_tid:06}"),
+        })
+    })
+}
+
+/// 在指定闭区间内按实测面板反查。使用请求的领队、训练家和偏移，尝试同版本玫瑰公园同组预设。
+/// 返回所有匹配帧，按 Adv 升序。同 Adv 保持预设顺序，以便调用方处理唯一性或保护停机。
+/// 输入的面板无效或取消时返回错误。
+pub fn reverse_lookup(
+    request: &StaticRequest,
+    panel: &ObservedPanel,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<StaticRow>, ScanError> {
+    if !panel.is_valid() {
+        return Err(ScanError::InvalidRequest);
+    }
+    check_cancel(cancel)?;
+    let mut found = Vec::new();
+    let alternatives = reverse_encounters(request.encounter.species, request.profile.version);
+    if alternatives.len() <= 1 {
+        return generate_static_with(request, cancel, |row| {
+            panel.matches(&row, request.encounter.form).then_some(row)
+        });
+    }
+    for &&encounter in &alternatives {
+        let next = StaticRequest {
+            encounter,
+            ..*request
+        };
+        found.extend(generate_static_with(&next, cancel, |row| {
+            panel.matches(&row, encounter.form).then_some(row)
+        })?);
+    }
+    found.sort_by_key(|row| row.advances);
+    check_cancel(cancel)?;
+    Ok(found)
+}
