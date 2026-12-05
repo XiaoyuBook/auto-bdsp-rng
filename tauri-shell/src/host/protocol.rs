@@ -1,4 +1,4 @@
-//! 宿主的 `bdsp-preview` 二进制预览协议。
+﻿//! 宿主的 `bdsp-preview` 二进制预览协议。
 //!
 //! Windows 使用 `http://bdsp-preview.localhost`，Wry 会在进入回调前还原为
 //! `bdsp-preview://localhost`。`sourceId` 是十进制连接代数，换源或重连后不可复用。
@@ -17,6 +17,7 @@ use std::{
 };
 
 use bdsp_config_store::seed_config::{SeedStore, TemplateDraft};
+use bdsp_core_gateway::CoreGateway;
 use tauri::{
     Manager,
     http::{Method, Request, Response, StatusCode, Uri, header},
@@ -42,13 +43,21 @@ struct FrameStamp {
     seq: u64,
 }
 
-/// 同一宿主内共享的视频会话、定格池与 Seed 配置库。
+#[derive(Clone)]
+enum PreviewSource {
+    Gateway(Arc<CoreGateway>),
+    Standalone {
+        seed_store: Arc<Mutex<SeedStore>>,
+        draft_stamps: Arc<Mutex<VecDeque<(u64, FrameStamp)>>>,
+    },
+}
+
+/// 同一宿主内共享的视频会话、定格池与草稿来源。
 #[derive(Clone)]
 pub struct ProtocolState {
     capture: Arc<Mutex<VideoCapture>>,
     hub: Arc<LatestFrameHub>,
-    seed_store: Arc<Mutex<SeedStore>>,
-    draft_stamps: Arc<Mutex<VecDeque<(u64, FrameStamp)>>>,
+    source: PreviewSource,
     in_flight: Arc<AtomicUsize>,
 }
 
@@ -60,8 +69,20 @@ impl ProtocolState {
         Self {
             capture,
             hub,
-            seed_store,
-            draft_stamps: Arc::default(),
+            source: PreviewSource::Standalone {
+                seed_store,
+                draft_stamps: Arc::default(),
+            },
+            in_flight: Arc::default(),
+        }
+    }
+
+    /// 复用网关的采集会话、定格池和草稿池，构造时不打开设备或创建视频订阅。
+    pub fn from_gateway(gateway: Arc<CoreGateway>) -> Self {
+        Self {
+            capture: gateway.video_capture(),
+            hub: gateway.frame_hub(),
+            source: PreviewSource::Gateway(gateway),
             in_flight: Arc::default(),
         }
     }
@@ -73,7 +94,7 @@ impl ProtocolState {
         Ok(Self::new(Arc::new(Mutex::new(capture)), seed_store))
     }
 
-    /// 返回当前共享采集会话。宿主可持锁启停或取得帧总线，释放锁后再等待读帧。
+    /// 返回共享采集会话。独立模式由宿主持锁启停，网关模式由网关负责设备切换。
     pub fn capture(&self) -> &Arc<Mutex<VideoCapture>> {
         &self.capture
     }
@@ -90,19 +111,24 @@ impl ProtocolState {
 
     /// 将刚通过 `SeedStore::capture_template` 生成的 PNG 绑定到经宿主验证的原始帧。
     /// `draft.source_id` 使用帧的十进制代数。草稿的帧号为 `frame_id`，响应头为 `frame_seq`。
-    /// 应在释放配置库锁后调用。旧代、已移除草稿或标识不匹配返回 `FrameExpired`。
+    /// 适用于独立模式，应在释放配置库锁后调用。网关模式、旧代、已移除草稿或标识不匹配返回 `FrameExpired`。
     pub fn bind_draft(&self, draft: &TemplateDraft, frame: &RawFrame) -> Result<(), VideoError> {
+        let PreviewSource::Standalone {
+            seed_store,
+            draft_stamps,
+        } = &self.source
+        else {
+            return Err(VideoError::FrameExpired);
+        };
         let id = decimal_id(&draft.draft_id).ok_or(VideoError::FrameExpired)?;
         let generation = frame.video_generation;
         if draft.frame_id != frame.frame_id || decimal_id(&draft.source_id) != Some(generation) {
             return Err(VideoError::FrameExpired);
         }
-        let store = self
-            .seed_store
+        let store = seed_store
             .lock()
             .map_err(|_| VideoError::Backend("草稿池状态不可用".into()))?;
-        let mut stamps = self
-            .draft_stamps
+        let mut stamps = draft_stamps
             .lock()
             .map_err(|_| VideoError::Backend("草稿元数据状态不可用".into()))?;
         if store.drafts().png(&draft.draft_id).is_none() || !self.is_current(generation) {
@@ -124,7 +150,7 @@ impl ProtocolState {
 
     /// 在工作线程处理只读请求。`live` 最多等待约 1.1 秒取得 JPEG。
     /// 旧代、失效定格或草稿返回 `409 FRAME_EXPIRED`，暂时无实时帧返回 `503 NO_FRAMES`。
-    /// 每张成功图片带十进制帧序号、连接代数及 `Cache-Control: no-store`。
+    /// 所有响应均禁用缓存。视频帧和独立模式的草稿带十进制帧序号和连接代数，网关草稿返回 PNG。
     pub fn respond<T>(&self, request: &Request<T>) -> Response<Vec<u8>> {
         let response = self.read(request).unwrap_or_else(|error| error.response());
         with_origin(request, response)
@@ -138,13 +164,19 @@ impl ProtocolState {
             Route::Live(generation) => self.live(generation),
             Route::Frame(key) => {
                 self.require_current(key.video_generation)?;
-                let frame = self
-                    .hub
-                    .latest(key.video_generation)
-                    .ok()
-                    .filter(|frame| frame.key() == key)
-                    .map_or_else(|| self.hub.get(key), Ok)
-                    .map_err(|_| ProtocolError::Expired)?;
+                let frame = match &self.source {
+                    // 界面收到的 frame 事件可能已落后于最新帧，按网关公布的帧键读取。
+                    PreviewSource::Gateway(gateway) => gateway
+                        .preview_frame(key)
+                        .map_err(|_| ProtocolError::Expired)?,
+                    PreviewSource::Standalone { .. } => self
+                        .hub
+                        .latest(key.video_generation)
+                        .ok()
+                        .filter(|frame| frame.key() == key)
+                        .map_or_else(|| self.hub.get(key), Ok)
+                        .map_err(|_| ProtocolError::Expired)?,
+                };
                 let bytes = pixel::encode_jpeg(&rgba(&frame)?, DEFAULT_JPEG_QUALITY)
                     .map_err(|_| ProtocolError::Encode)?;
                 self.frame_response(&frame, "image/jpeg", bytes)
@@ -155,13 +187,26 @@ impl ProtocolState {
                 let bytes = pixel::encode_png(&rgba(&frame)?).map_err(|_| ProtocolError::Encode)?;
                 self.frame_response(&frame, "image/png", bytes)
             }
-            Route::Draft(id, name) => {
-                let store = self
-                    .seed_store
-                    .lock()
-                    .map_err(|_| ProtocolError::Internal)?;
-                let stamp = self
-                    .draft_stamps
+            Route::Draft(id, name) => self.draft(id, name),
+        }
+    }
+
+    fn draft(&self, id: u64, name: &str) -> Result<Response<Vec<u8>>, ProtocolError> {
+        match &self.source {
+            PreviewSource::Gateway(gateway) => {
+                // 网关编辑会话控制草稿有效期，草稿接口仅返回 PNG 字节。
+                let bytes = gateway
+                    .template_drafts()
+                    .png(name)
+                    .ok_or(ProtocolError::Expired)?;
+                Ok(image_response("image/png", None, bytes.to_vec()))
+            }
+            PreviewSource::Standalone {
+                seed_store,
+                draft_stamps,
+            } => {
+                let store = seed_store.lock().map_err(|_| ProtocolError::Internal)?;
+                let stamp = draft_stamps
                     .lock()
                     .map_err(|_| ProtocolError::Internal)?
                     .iter()
@@ -174,7 +219,7 @@ impl ProtocolState {
                     .ok_or(ProtocolError::Expired)?
                     .to_vec();
                 self.require_current(stamp.generation)?;
-                Ok(image_response("image/png", stamp, bytes))
+                Ok(image_response("image/png", Some(stamp), bytes))
             }
         }
     }
@@ -205,10 +250,10 @@ impl ProtocolState {
                 self.require_current(generation)?;
                 return Ok(image_response(
                     "image/jpeg",
-                    FrameStamp {
+                    Some(FrameStamp {
                         generation,
                         seq: frame.frame_seq,
-                    },
+                    }),
                     bytes,
                 ));
             }
@@ -242,10 +287,10 @@ impl ProtocolState {
         self.require_current(frame.video_generation)?;
         Ok(image_response(
             mime,
-            FrameStamp {
+            Some(FrameStamp {
                 generation: frame.video_generation,
                 seq: frame.frame_seq,
-            },
+            }),
             bytes,
         ))
     }
@@ -416,12 +461,186 @@ impl ProtocolError {
     }
 }
 
-fn image_response(mime: &'static str, stamp: FrameStamp, bytes: Vec<u8>) -> Response<Vec<u8>> {
-    Response::builder()
+fn image_response(
+    mime: &'static str,
+    stamp: Option<FrameStamp>,
+    bytes: Vec<u8>,
+) -> Response<Vec<u8>> {
+    let mut response = Response::builder()
         .header(header::CONTENT_TYPE, mime)
-        .header(header::CACHE_CONTROL, "no-store")
-        .header("x-frame-seq", stamp.seq.to_string())
-        .header("x-stream-gen", stamp.generation.to_string())
-        .body(bytes)
-        .expect("固定响应头与十进制序号")
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Some(stamp) = stamp {
+        response = response
+            .header("x-frame-seq", stamp.seq.to_string())
+            .header("x-stream-gen", stamp.generation.to_string());
+    }
+    response.body(bytes).expect("固定响应头与十进制序号")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bdsp_core_gateway::{GatewayOptions, PREVIEW_ORIGIN};
+    use serde_json::json;
+    use video_hub::PlaneLayout;
+
+    fn publish(hub: &LatestFrameHub, frame_id: u64, frame_seq: u64) -> Arc<RawFrame> {
+        let frame = Arc::new(RawFrame {
+            source_id: "test-video".into(),
+            video_generation: hub.generation(),
+            frame_id,
+            frame_seq,
+            captured_at_ms: 0,
+            width: 2,
+            height: 2,
+            pixel_format: PixelFormat::Bgra8,
+            planes: vec![PlaneLayout {
+                offset: 0,
+                stride: 8,
+            }],
+            bytes: Arc::from([
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+            ]),
+        });
+        hub.publish(frame.clone()).unwrap();
+        frame
+    }
+
+    fn get(state: &ProtocolState, url: &str) -> Response<Vec<u8>> {
+        state.respond(&Request::get(url).body(()).unwrap())
+    }
+
+    fn assert_frame(response: &Response<Vec<u8>>, mime: &str, frame: &RawFrame) {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], mime);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response.headers()["x-frame-seq"],
+            frame.frame_seq.to_string()
+        );
+        assert_eq!(
+            response.headers()["x-stream-gen"],
+            frame.video_generation.to_string()
+        );
+    }
+
+    fn assert_expired(response: Response<Vec<u8>>) {
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.body(), b"FRAME_EXPIRED");
+    }
+
+    #[test]
+    fn gateway_serves_live_advertised_and_pinned_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Arc::new(
+            CoreGateway::new(GatewayOptions::new(dir.path(), dir.path().join("scripts"))).unwrap(),
+        );
+        let state = ProtocolState::from_gateway(gateway.clone());
+        let hub = gateway.frame_hub();
+        let generation = hub.generation();
+        let live_url = format!("{PREVIEW_ORIGIN}/live/{generation}?v=3");
+        let idle = get(&state, &live_url);
+        assert_eq!(idle.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(idle.body(), b"NO_FRAMES");
+        let events = gateway.subscribe_events();
+        let advertised = publish(&hub, 4, u64::MAX - 1);
+        // 等待网关公布第一帧，再发布新帧，复现窗口消费较旧事件的情况。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let advertised_url = loop {
+            let event = events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("网关未公布测试帧")
+                .event;
+            if event["type"] == "frame" && event["frame"]["frameId"] == advertised.frame_id {
+                break event["frame"]["url"].as_str().unwrap().to_owned();
+            }
+        };
+        let latest = publish(&hub, 5, u64::MAX);
+        let still = get(&state, &advertised_url);
+        assert_frame(&still, "image/jpeg", &advertised);
+        assert!(still.body().starts_with(&[0xff, 0xd8]));
+        assert_expired(get(
+            &state,
+            &format!("{PREVIEW_ORIGIN}/pinned/{generation}/4"),
+        ));
+        let live = get(&state, &live_url);
+        assert_frame(&live, "image/jpeg", &latest);
+        assert!(live.body().starts_with(&[0xff, 0xd8]));
+        let snapshot = gateway
+            .request("devices.captureSnapshot", json!({}))
+            .unwrap();
+        let pinned_url = snapshot["url"].as_str().unwrap();
+        let pinned = get(&state, pinned_url);
+        assert_frame(&pinned, "image/png", &latest);
+        assert!(pinned.body().starts_with(b"\x89PNG"));
+        gateway
+            .request("devices.releaseSnapshot", json!({}))
+            .unwrap();
+        assert_expired(get(&state, pinned_url));
+
+        hub.advance_generation();
+        assert_expired(get(&state, &live_url));
+        assert_expired(get(&state, &advertised_url));
+        gateway.shutdown_drain().unwrap();
+    }
+
+    #[test]
+    fn gateway_draft_obeys_editor_lifetime_and_protocol_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Arc::new(
+            CoreGateway::new(GatewayOptions::new(dir.path(), dir.path().join("scripts"))).unwrap(),
+        );
+        let state = ProtocolState::from_gateway(gateway.clone());
+        let frame = publish(&gateway.frame_hub(), 3, 17);
+        let draft = gateway
+            .request(
+                "config.captureTemplate",
+                json!({
+                    "configId": "config_preview.json",
+                    "frameId": frame.frame_id,
+                    "sourceId": frame.video_generation.to_string(),
+                    "rect": {"x": 0, "y": 0, "w": 2, "h": 2}
+                }),
+            )
+            .unwrap();
+        let id = draft["draftId"].as_str().unwrap();
+        let url = draft["url"].as_str().unwrap();
+        let bytes = gateway.template_drafts().png(id).unwrap();
+        let draft_image = state.respond(
+            &Request::get(url)
+                .header(header::ORIGIN, "http://tauri.localhost")
+                .body(())
+                .unwrap(),
+        );
+        assert_eq!(draft_image.status(), StatusCode::OK);
+        assert_eq!(draft_image.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(draft_image.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            draft_image.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "http://tauri.localhost"
+        );
+        assert_eq!(draft_image.body().as_slice(), bytes.as_ref());
+        let foreign_origin = state.respond(
+            &Request::get(url)
+                .header(header::ORIGIN, "https://tauri.localhost.invalid")
+                .body(())
+                .unwrap(),
+        );
+        assert!(
+            !foreign_origin
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+        let post = state.respond(&Request::post(url).body(()).unwrap());
+        assert_eq!(post.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(post.headers()[header::ALLOW], "GET");
+        let malformed = get(&state, &format!("{PREVIEW_ORIGIN}/draft/0{id}"));
+        assert_eq!(malformed.status(), StatusCode::NOT_FOUND);
+
+        gateway
+            .request("config.previewRoi", json!({"clear": true}))
+            .unwrap();
+        assert_expired(get(&state, url));
+        gateway.shutdown_drain().unwrap();
+    }
 }
