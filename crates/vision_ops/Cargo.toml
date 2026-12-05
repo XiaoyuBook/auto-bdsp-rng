@@ -12,5 +12,19 @@ specta = [
 ]
 
 [dependencies]
-serde.workspace = true
-specta = { workspace = true, optional = true }
+fast_image_resize = "6.2.0"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+oar-ocr = { version = "0.11.2", default-features = false, features = ["simd"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24"] }
+yuv = "0.8.21"
+zune-jpeg = "0.5.15"
+
+[target.'cfg(windows)'.dependencies]
+oar-ocr = { version = "0.11.2", default-features = false, features = ["directml"] }
+
+[dependencies.serde]
+workspace = true
+
+[dependencies.specta]
+workspace = true
+optional = true
