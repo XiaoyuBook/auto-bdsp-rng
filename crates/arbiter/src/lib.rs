@@ -1,150 +1,109 @@
-//! 任务准入、单调时钟、取消与停机排空契约。
+//! 跨游戏任务准入、单调时钟、取消与停机排空。
+//!
+//! 使用 [`AutomationRunSlot`] 创建一组共享准入状态，由 [`ReadinessChecker`] 签发运行令牌。
+//! 同一组的交互槽和后台表由主槽取得。关窗或更新时，从同组 [`DrainGate`] 发起不可逆的排空。
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-    time::Instant,
+mod cancel;
+mod clock;
+mod readiness;
+mod shutdown;
+mod slot;
+
+pub use cancel::{CancelSource, CancelToken};
+pub use clock::{Clock, MonotonicClock, SystemClock, VirtualClock};
+pub use readiness::{
+    ReadinessCheckItem, ReadinessCheckStatus, ReadinessChecker, ReadinessDecision,
+    ReadinessRejection,
+};
+pub use shutdown::{
+    DrainContext, DrainGate, DrainOutcome, FlushHook, FlushOutcome, NeutralOperation,
+    NeutralReceipt, StopOutcome, StopPlan,
+};
+pub use slot::{
+    AdmissionError, AutomationRunSlot, BackgroundJobRegistry, InteractivePermit,
+    InteractiveToolSlot, JobId, JobPermit, JobProgress, JobSnapshot, ReadOnlyTool, RunPermit,
+    StopTicket,
 };
 
-/// 进程共享的单调时钟。返回自同一个原点起算的整数毫秒。
-/// 同毫秒允许重复返回同一值。不同原点的结果不能直接比较。
-pub trait Clock: Send + Sync {
-    fn now_ms(&self) -> u64;
-}
-
-/// 调用方建立一次并在各线程共享，确保帧、输入与定拍相对同一原点。
-#[derive(Clone, Debug)]
-pub struct MonotonicClock {
-    origin: Instant,
-}
-
-impl Default for MonotonicClock {
-    fn default() -> Self {
-        Self {
-            origin: Instant::now(),
-        }
-    }
-}
-
-impl Clock for MonotonicClock {
-    fn now_ms(&self) -> u64 {
-        self.origin
-            .elapsed()
-            .as_millis()
-            .try_into()
-            .unwrap_or(u64::MAX)
-    }
-}
-
-/// 由离线回放显式推进的时钟。初始值为 `0 ms`，读取不会推进时间。
-#[derive(Debug, Default)]
-pub struct VirtualClock(AtomicU64);
-
-impl VirtualClock {
-    /// 将时钟推进到 `target_ms` 毫秒。相同值返回 `true`，尝试回拨返回 `false`。
-    pub fn advance_to(&self, target_ms: u64) -> bool {
-        self.0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (target_ms >= current).then_some(target_ms)
-            })
-            .is_ok()
-    }
-}
-
-impl Clock for VirtualClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
-    }
-}
-
-/// 一个运行或后台任务的协作取消信号。克隆共享取消状态，新运行创建新令牌。
-/// 此信号不会中断阻塞 I/O。调用方在等待及不可逆输出前检查并有界收尾。
-#[derive(Clone, Debug, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
-
-impl CancelToken {
-    /// 首次取消返回 `true`。重复取消返回 `false`，状态不可复位。
-    pub fn cancel(&self) -> bool {
-        !self.0.swap(true, Ordering::AcqRel)
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-}
-
-/// 独占槽先预检再运行。取消或失败进入 `Stopping`，完成有界排空后回到 `Idle`。
+/// 主槽的状态。取消或失败进入 `Stopping`，完成有界排空后回到 `Idle`。
 /// `Stopping` 期间的重复停止共享排空结果，不能启动下一次运行。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub enum RunSlotState {
+    /// 当前无自动化会话。
     #[default]
     Idle,
+    /// 已签发令牌，正在初始化运行。
     Preparing,
+    /// 初始化成功，任务正在运行。
     Running,
+    /// 已请求停止，正在等待归中和待写数据收尾。
     Stopping,
 }
 
-/// 一次只读预检的结果。仅当所有适用项为 `Ok` 时才允许尝试原子签发运行资格。
+/// 既有网关的二态预检契约。详细检查结果可投影到此类型。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub enum ReadinessStatus {
+    /// 此项不阻塞启动。
     Ok,
+    /// 必需条件缺失，阻塞启动。
     Blocked,
 }
 
+/// 给既有网关使用的预检结果。完整状态、标签与修复建议见 [`ReadinessCheckItem`]。
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct ReadinessItem {
     /// 预检器定义的机器可读标识。
     pub code: String,
+    /// 用于准入的二态结果。
     pub status: ReadinessStatus,
+    /// 当前状态或失败原因的说明。
     pub message: String,
 }
 
-/// 某资源排空失败的结构化原因。归中回执由手柄适配器保留并关联，不在此处推断成功。
+/// 某项资源排空失败的结构化原因，适用于归中、落盘和任务退出等阶段。
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct DrainFailure {
+    /// 出错的资源或钩子标识。
     pub resource: String,
+    /// 稳定错误码。内置超时使用 `timed_out`。
     pub code: String,
+    /// 调用者可展示或记录的失败原因。
     pub message: String,
 }
 
-/// 一个运行的最终排空结果。超时或部分失败仍产生报告，并记录尚未完成的资源。
+impl DrainFailure {
+    /// 记录指定资源、错误码和可读失败原因。
+    pub fn new(
+        resource: impl Into<String>,
+        code: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            resource: resource.into(),
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+/// 最终排空报告。超时或部分失败仍产生报告，并记录尚未完成的资源。
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct DrainReport {
+    /// 排空涉及的运行编号。无自动化会话时为空字符串。
     pub run_id: String,
+    /// 是否有操作在真实单调时钟截止时间前未完成。
     pub timed_out: bool,
+    /// 每个出错或尚未完成的资源与对应原因。
     pub failures: Vec<DrainFailure>,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn virtual_clock_does_not_rewind() {
-        let clock = VirtualClock::default();
-        assert!(clock.advance_to(100));
-        assert!(clock.advance_to(100));
-        assert!(!clock.advance_to(99));
-        assert_eq!(clock.now_ms(), 100);
-    }
-
-    #[test]
-    fn cancellation_is_shared_only_by_clones() {
-        let token = CancelToken::default();
-        let clone = token.clone();
-        assert!(clone.cancel());
-        assert!(token.is_cancelled());
-        assert!(!token.cancel());
-        assert!(!CancelToken::default().is_cancelled());
-    }
-}
+mod tests;
