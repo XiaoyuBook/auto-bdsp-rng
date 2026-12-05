@@ -1034,6 +1034,21 @@ impl KeyboardHook {
         });
     }
 
+    /// 同时更新输入框和 IME 两个抑制位。组合态与输入框切换交错时，不会瞬间重新接受按键。
+    pub fn set_editor_blocks(&self, typing: bool, ime: bool) {
+        self.update(|state, _| {
+            let typing_mask = InputBlock::Typing as u8;
+            let ime_mask = InputBlock::Ime as u8;
+            state.block &= !(typing_mask | ime_mask);
+            if typing {
+                state.block |= typing_mask;
+            }
+            if ime {
+                state.block |= ime_mask;
+            }
+        });
+    }
+
     /// 在松键或摇杆拖拽无法正常完成时请求全键归中。刷新输入代数，后续新边沿仍可生效。
     pub fn neutralize(&self) {
         self.update(Dispatch::neutralize);

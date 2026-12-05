@@ -6,8 +6,35 @@ rust-version = "1.97.1"
 license = "GPL-3.0-or-later"
 publish = false
 
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = "2"
 
 [dependencies]
-tauri = { version = "2", default-features = false, features = ["wry"] }
+arbiter = { path = "../crates/arbiter" }
+bdsp_config_store = { path = "../crates/bdsp_config_store" }
+bdsp_core_gateway = { path = "../crates/bdsp_core_gateway" }
+controller_port = { path = "../crates/controller_port" }
+notifier = { path = "../crates/notifier" }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "=2.13.0", default-features = false, features = ["wry"] }
+tauri-plugin-clipboard-manager = "2.5.0"
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-notification = "2.8.1"
+tauri-plugin-opener = "2.7.3"
+video_hub = { path = "../crates/video_hub" }
+vision_ops = { path = "../crates/vision_ops" }
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_LibraryLoader",
+    "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"

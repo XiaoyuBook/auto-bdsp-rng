@@ -1,6 +1,26 @@
 <!doctype html>
 <html lang="zh-CN">
   <meta charset="utf-8">
-  <title>Auto BDSP RNG · Tauri</title>
-  <p>Tauri 宿主骨架</p>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Auto BDSP RNG · 宿主测试</title>
+  <style>
+    body { font: 16px system-ui, sans-serif; margin: 12px; background: #17212d; color: #eef3f7; }
+    main { max-width: 850px; margin: auto; }
+    button { font: inherit; margin: 4px; padding: 4px 8px; }
+    img { width: 100%; max-width: 640px; display: block; }
+    [hidden] { display: none; }
+  </style>
+  <main>
+    <section id="player">
+      <button id="start">播放彩条</button><button id="stop">停止</button>
+      <button id="freeze">定格</button><button id="resume">继续预览</button>
+      <button id="preview">独立预览</button><button id="pad">打开手柄</button>
+      <p id="status" role="status"></p>
+      <img id="frame" alt="预览" hidden>
+    </section>
+    <section id="overlay" hidden>
+      <button id="drag">移动</button><button id="close">关闭</button>
+    </section>
+  </main>
+  <script src="bootstrap.js" defer></script>
 </html>
