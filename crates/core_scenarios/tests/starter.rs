@@ -21,7 +21,7 @@ use bdsp_rng::{
     prng::{SeedPair64, Xorshift128},
 };
 use controller_port::{HatDir, MockEasyConTransport, SwitchButton, SwitchReport};
-use serde_json::{Value, json};
+use serde_json::json;
 use video_hub::{
     CaptureSource, FrameHub, LatestFrameHub, PixelFormat, PlaneLayout, RawFrame,
     synthetic::{Fault, SyntheticSource},
@@ -427,8 +427,8 @@ fn run(case: Case) {
     let request = json!({
         "config": {
             "starterAuto": true, "start": "capture", "loop": {"kind": "once"},
-            "target": {"species": 390, "groups": [{"shiny": "either"}]}, "range": 400, "maxWait": 400,
-            "starterDelaysBySpecies": {"390": {"strategy": "fixed", "base": DELAY}},
+            "target": {"species": 390, "groups": [{"shiny": "any"}]}, "range": 400, "maxWait": 400,
+            "starterDelaysBySpecies": {"390": {"strategy": "fixed", "base": DELAY, "nextEstimate": DELAY, "window": 5}},
 
         }
     });
@@ -488,8 +488,14 @@ fn run(case: Case) {
         Case::OnTime => {
             assert_eq!(stage(FIRST).1, timeline.first_us + 150_000);
             assert_eq!(stage(SECOND).1, timeline.second_us);
-            assert_eq!(pressed(stage(FIRST).2, stage(SECOND_DIALOG).2), [a.clone()]);
-            assert_eq!(pressed(stage(SECOND).2, stage(BALLS).2), [a.clone()]);
+            assert_eq!(
+                pressed(stage(FIRST).2, stage(SECOND_DIALOG).2),
+                std::slice::from_ref(&a)
+            );
+            assert_eq!(
+                pressed(stage(SECOND).2, stage(BALLS).2),
+                std::slice::from_ref(&a)
+            );
             assert_eq!(stage(SELECT).1, timeline.select_us);
             assert_eq!(stage(CONFIRM).1, timeline.select_us);
             assert_eq!(pressed(stage(POSITION).2, stage(SELECT).2), [right]);

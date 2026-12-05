@@ -204,9 +204,9 @@ impl Rig {
         self.call(cmd, json!({"device":SYNTHETIC_VIDEO_ID,"api":"auto"}));
         let hub = self.core.frame_hub();
         let generation = hub.generation();
+        let source_id = generation.to_string();
         wait_for(&events, |e| {
-            e["type"] == "device.status"
-                && e["devices"]["video"]["sourceId"] == generation.to_string()
+            e["type"] == "device.status" && e["devices"]["video"]["sourceId"] == source_id
         });
         assert_eq!(hub.latest(generation).unwrap().bytes.as_ref(), &OPEN);
     }
@@ -632,7 +632,7 @@ fn five_failed_captures_trip_hunt_circuit_breaker() {
         assert_eq!(phase["round"], round);
         let steps = rig.clock.arm("automation-run");
         steps.tick(0);
-        steps.tick(120_001);
+        steps.tick(600_001);
         drop(steps);
     }
     let stop = wait_for(&events, |e| {
@@ -667,7 +667,7 @@ fn five_failed_captures_trip_hunt_circuit_breaker() {
             .all(|r| r.buttons.is_empty() || r.buttons == [SwitchButton::B])
     );
     let terminal_count = reports(&writes).len();
-    rig.clock.advance(rig.clock.time() + 120_001);
+    rig.clock.advance(rig.clock.time() + 600_001);
     assert_eq!(rig.call("app.activity", json!({}))["busy"], false);
     assert_eq!(reports(&writes).len(), terminal_count);
     rig.core.shutdown_drain().unwrap();
