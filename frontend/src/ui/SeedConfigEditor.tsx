@@ -230,7 +230,7 @@ function SeedEditCard({ testId }: { testId: string }) {
               <span className="dim mono" style={{ fontSize: 11.5 }}>@ {c.roi.x},{c.roi.y}</span>
               {roiChanged && <span className="tag link">已改</span>}
             </div>
-            <button className="btn" onClick={() => openEyeCanvas('roi')} data-testid="open-roi"><I.crop s={14} />框选眼睛范围</button>
+            <button className={'btn' + (framing?.mode === 'roi' ? ' on' : '')} onClick={() => openEyeCanvas('roi')} data-testid="open-roi"><I.crop s={14} />框选眼睛范围</button>
           </div>
           <div className="eye-row">
             <div className="eye-k">眼睛模板<small>用于匹配的单只眼睛小图</small></div>
@@ -243,7 +243,7 @@ function SeedEditCard({ testId }: { testId: string }) {
             {lock.has('template') ? (
               <span className="dim lock-why">内置模板，固定不变</span>
             ) : (
-              <button className="btn" onClick={() => openEyeCanvas('template')} data-testid="open-template"><I.eye s={14} />截取眼睛模板</button>
+              <button className={'btn' + (framing?.mode === 'template' ? ' on' : '')} onClick={() => openEyeCanvas('template')} data-testid="open-template"><I.eye s={14} />截取眼睛模板</button>
             )}
           </div>
           <div className="eye-row">

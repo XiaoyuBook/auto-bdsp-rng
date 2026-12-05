@@ -1,10 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, connectBackend, savePreferences, getState, setState, setUi, useStore, shallow, toast } from './store';
+import { api, cancelEyeCanvas, connectBackend, savePreferences, getState, setState, setUi, useStore, shallow, toast } from './store';
 import { SampleBackend, type SceneId } from './sample/backend';
 import { DesktopBackend, isDesktop } from './desktop/backend';
 import { CommandPalette, GuideModal, KeymapModal, Monitor, Rail, ScaleModal, TopBar, UpdateModal, VirtualPad } from './ui/Shell';
 import { LogModal } from './ui/FullLogModal';
-import { FramingWorkspace } from './ui/Framing';
 import { scoreView } from './ui/MatchScore';
 import { I } from './ui/icons';
 import { HuntPage } from './pages/Hunt';
@@ -109,8 +108,8 @@ function Shell() {
   const activity = useStore((s) => s.activity);
   const { page, modal, framing, videoOpen, toasts } = useStore((s) => ({ page: s.nav.page, modal: s.ui.modal, framing: s.framing, videoOpen: s.ui.videoOpen, toasts: s.toasts }), shallow);
   const wide = useMedia('(min-width: 1180px)');
-  const collapsed = useStore((s) => s.preferences?.monitorCollapsed ?? isDesktop);
-  const monitorOpen = wide ? !collapsed : videoOpen;
+  const collapsed = useStore((s) => s.preferences?.monitorCollapsed ?? false);
+  const monitorOpen = wide ? (!collapsed || !!framing) : (videoOpen || !!framing);
   const toggleMonitor = (open: boolean) => {
     if (wide) void savePreferences({ monitorCollapsed: !open });
     else setUi({ videoOpen: open });
@@ -120,10 +119,10 @@ function Shell() {
   useEffect(() => {
     if (page === 'script') setScriptVisited(true);
   }, [page]);
-  // 大画布（眼睛选取 / OCR 区域）占用时只保留一份同源画面：监看栏收成日志栏
-  const canvasBusy = !!framing || page === 'ocr';
+  // OCR 大画布占用时只保留一份同源画面：监看栏收成日志栏；眼睛框选直接在右侧监看栏视频区进行
+  const canvasBusy = page === 'ocr';
   const docked = wide && monitorOpen;
-  const drawer = !wide && videoOpen && !canvasBusy;
+  const drawer = !wide && monitorOpen && !canvasBusy;
 
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
@@ -143,7 +142,7 @@ function Shell() {
       <TopBar onPreview={openPreview} monitorOpen={monitorOpen} onToggleMonitor={() => toggleMonitor(!monitorOpen)} />
       <div className={'body ' + (docked ? 'with-mon' : '')} style={docked ? { gridTemplateColumns: `minmax(0, 1fr) ${canvasBusy ? Math.min(mon.width, 320) : mon.width}px` } : undefined}>
         <div className="main-wrap">
-          <main className="main" id="main" aria-hidden={framing ? true : undefined}>
+          <main className="main" id="main">
             <div className="main-layout">
               {activity.mode === 'shuttingDown' && <div className="callout" role="status" style={{ margin: '12px 12px 0', flexShrink: 0 }}>
                 正在关闭程序{activity.blockers.length > 0 && `，等待${activity.blockers.map((item) => item.stage === 'saving' ? `${item.label}保存完成` : item.label).join('、')}`}
@@ -161,7 +160,6 @@ function Shell() {
               </div>
             </div>
           </main>
-          {framing && <FramingWorkspace />}
         </div>
         {docked && (
           <div className="mon-wrap">
@@ -177,7 +175,7 @@ function Shell() {
         )}
         {drawer && (
           <>
-            <div className="drawer-mask" onClick={() => setUi({ videoOpen: false })} />
+            <div className="drawer-mask" onClick={() => { if (framing) cancelEyeCanvas(); setUi({ videoOpen: false }); }} />
             <div className="drawer"><Monitor onPreview={openPreview} /></div>
           </>
         )}

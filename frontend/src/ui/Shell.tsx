@@ -6,6 +6,7 @@ import { I, Spinner } from './icons';
 import { Popover, Seed, useNow, Modal, Seg } from './common';
 import { QqNotifyPanel } from './QqNotifyPanel';
 import { VideoStage } from './VideoStage';
+import { FramingWorkspace } from './Framing';
 import { fmtClock, fmtDuration, fmtInt, tid6 } from '../lib/format';
 import { phaseLabel } from '../sample/backend';
 import { spName } from '../data/game';
@@ -416,7 +417,7 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
       <I.chevron s={13} />
     </button>
   );
-  const { frame, overlay, devices, showBoxes, task, live } = useStore((s) => ({ frame: s.frame, overlay: s.overlay, devices: s.devices, showBoxes: s.ui.showBoxes, task: s.task, live: s.captureLive }), shallow);
+  const { frame, overlay, devices, showBoxes, task, live, framing } = useStore((s) => ({ frame: s.frame, overlay: s.overlay, devices: s.devices, showBoxes: s.ui.showBoxes, task: s.task, live: s.captureLive, framing: s.framing }), shallow);
   const rng = task?.status === 'running' || !live?.active ? overlay : live;
   const connected = devices.video.status === 'connected';
   const stoppedPreserved = task?.status === 'stopped' && task.report?.framePreserved;
@@ -440,6 +441,9 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
         <LiveLog />
       </aside>
     );
+  }
+  if (framing) {
+    return <FramingWorkspace onCollapse={onCollapse} />;
   }
   return (
     <aside className="mon" aria-label="视频与日志" data-testid="monitor">

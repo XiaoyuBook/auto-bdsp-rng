@@ -521,6 +521,37 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
     return { device, api };
   }
 
+  async function captureSnapshot() {
+    if (videoState.status !== 'connected' || !videoInfo) {
+      throw deviceError('VIDEO_NOT_CONNECTED', '视频源未连接。');
+    }
+    const info = videoInfo;
+    let frame = null;
+    try {
+      const raw = await readRuntimeFrame(info, { fetchFrame, after: '0', signal: AbortSignal.timeout(1500) });
+      if (raw && videoInfo?.sourceId === info.sourceId) {
+        const { frameId, ts } = frames.add(raw);
+        frame = { ...raw, frameId, ts };
+      }
+    } catch {
+      // Fall back to the freshest cached raw frame if a transient read misses.
+    }
+    if (!frame) frame = frames.latest();
+    if (!frame || frame.sourceId !== videoInfo?.sourceId) {
+      throw deviceError('NO_FRAMES', '尚未收到可用视频画面，请稍后再试。');
+    }
+    frames.hold({ frameId: frame.frameId, sourceId: frame.sourceId });
+    const png = await encodeBgrPng(frame);
+    return {
+      frameId: frame.frameId,
+      sourceId: frame.sourceId,
+      sourceWidth: frame.sourceWidth ?? frame.width,
+      sourceHeight: frame.sourceHeight ?? frame.height,
+      ts: frame.ts,
+      url: `data:image/png;base64,${png.toString('base64')}`,
+    };
+  }
+
   async function request(command, payload = {}) {
     ensureOpen();
     switch (command) {
@@ -532,6 +563,8 @@ function createDevices({ createClient, emit, onDisconnect = () => {}, onFrame = 
       case 'devices.reconnectEasyCon': return queue('controller', () => connectController({ port: lastPort, ...payload }, true));
       case 'devices.disconnectEasyCon': return queue('controller', stopController);
       case 'devices.pinFrame': frames.pin(payload); return;
+      case 'devices.captureSnapshot': return captureSnapshot();
+      case 'devices.releaseSnapshot': frames.releaseHold(); return;
       case 'controller.key': case 'controller.stick': {
         const attempt = controllerAttempt;
         return queue('controller', () => {

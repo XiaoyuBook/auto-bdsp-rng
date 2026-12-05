@@ -361,6 +361,11 @@ export class SampleBackend implements Backend {
       case 'devices.pinFrame':
         this.checkFrame(p);
         return r(undefined);
+      case 'devices.captureSnapshot':
+        this.checkFrame({});
+        return r({ frameId: 1, sourceId: this.devices.video.sourceId, ts: Date.now(), ...SAMPLE_FRAME });
+      case 'devices.releaseSnapshot':
+        return r(undefined);
       case 'devices.connectVideo':
       case 'devices.reconnectVideo': {
         const device = p.device ?? this.devices.video.device ?? this.devices.cameras[0];

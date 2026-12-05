@@ -71,6 +71,7 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
   const view = useRef<View | null>(null);
   const isFit = useRef(true);
   const drag = useRef<null | { kind: 'pan' | 'draw' | 'move' | 'resize'; id?: string; handle?: Handle; start: Pt; startSrc: Pt; startRect?: Rect; startView: View; pinned?: DecodedFrame }>(null);
+  const hoverHandle = useRef<Handle | 'move' | null>(null);
   const [cursor, setCursor] = useState('crosshair');
   const spaceDown = useRef(false);
   const lastRects = useRef(rects);
@@ -244,38 +245,70 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     }
     // 矩形
     for (const r of lastRects.current) {
+      if (r.rect.w <= 0 || r.rect.h <= 0) continue;
       const s = rectToScreen(v, r.rect);
       if (r.fill) {
         g.fillStyle = r.fill;
         g.fillRect(s.x, s.y, s.w, s.h);
       }
-      g.strokeStyle = r.color;
-      g.lineWidth = r.thin ? 1 : r.editable ? 2 : 1.5;
-      g.setLineDash(r.dashed ? [5, 4] : []);
-      // 让描边落在选区外侧：选区内的像素保持可见
-      const o = g.lineWidth / 2;
-      g.strokeRect(s.x - o, s.y - o, s.w + o * 2, s.h + o * 2);
-      g.setLineDash([]);
+      if (r.editable && interactive) {
+        const dragging = !!drag.current && drag.current.kind !== 'pan';
+        const activeH = drag.current?.kind === 'resize' ? drag.current.handle : (!dragging ? hoverHandle.current : null);
+        // 1px 暗影外轮廓 + 1px 主题细线，完全落在选区外侧，不遮挡选区内像素
+        g.setLineDash([]);
+        g.strokeStyle = 'rgba(0, 0, 0, 0.72)';
+        g.lineWidth = 1;
+        g.strokeRect(s.x - 1.5, s.y - 1.5, s.w + 3, s.h + 3);
+        g.strokeStyle = r.color;
+        g.lineWidth = 1;
+        g.strokeRect(s.x - 0.5, s.y - 0.5, s.w + 1, s.h + 1);
+        // 非拖拽且选框尺寸足够时，只画外置极细 L 角标，去掉遮挡眼睛的 8 个实心方块
+        if (!dragging && Math.min(s.w, s.h) >= 24) {
+          const L = Math.min(8, Math.floor(Math.min(s.w, s.h) * 0.22));
+          g.strokeStyle = r.color;
+          g.lineWidth = 2;
+          g.beginPath();
+          g.moveTo(s.x - 1, s.y - 1 + L); g.lineTo(s.x - 1, s.y - 1); g.lineTo(s.x - 1 + L, s.y - 1);
+          g.moveTo(s.x + s.w + 1 - L, s.y - 1); g.lineTo(s.x + s.w + 1, s.y - 1); g.lineTo(s.x + s.w + 1, s.y - 1 + L);
+          g.moveTo(s.x + s.w + 1, s.y + s.h + 1 - L); g.lineTo(s.x + s.w + 1, s.y + s.h + 1); g.lineTo(s.x + s.w + 1 - L, s.y + s.h + 1);
+          g.moveTo(s.x - 1 + L, s.y + s.h + 1); g.lineTo(s.x - 1, s.y + s.h + 1); g.lineTo(s.x - 1, s.y + s.h + 1 - L);
+          g.stroke();
+        }
+        // 悬停或拖动某条边/角时，仅高亮当前操作的边/角
+        if (activeH && activeH !== 'move') {
+          g.strokeStyle = '#ffffff';
+          g.lineWidth = 2.5;
+          g.beginPath();
+          if (activeH === 'n') { g.moveTo(s.x, s.y - 1); g.lineTo(s.x + s.w, s.y - 1); }
+          else if (activeH === 's') { g.moveTo(s.x, s.y + s.h + 1); g.lineTo(s.x + s.w, s.y + s.h + 1); }
+          else if (activeH === 'w') { g.moveTo(s.x - 1, s.y); g.lineTo(s.x - 1, s.y + s.h); }
+          else if (activeH === 'e') { g.moveTo(s.x + s.w + 1, s.y); g.lineTo(s.x + s.w + 1, s.y + s.h); }
+          else {
+            const cx = activeH.includes('w') ? s.x - 1 : s.x + s.w + 1;
+            const cy = activeH.includes('n') ? s.y - 1 : s.y + s.h + 1;
+            const dx = activeH.includes('w') ? 10 : -10;
+            const dy = activeH.includes('n') ? 10 : -10;
+            g.moveTo(cx, cy + dy); g.lineTo(cx, cy); g.lineTo(cx + dx, cy);
+          }
+          g.stroke();
+        }
+      } else {
+        g.strokeStyle = r.color;
+        g.lineWidth = r.thin ? 1 : 1.5;
+        g.setLineDash(r.dashed ? [5, 4] : []);
+        const o = g.lineWidth / 2;
+        g.strokeRect(s.x - o, s.y - o, s.w + o * 2, s.h + o * 2);
+        g.setLineDash([]);
+      }
       if (r.label) {
         g.font = '500 11px MiSans, "Microsoft YaHei UI", sans-serif';
         const tw = g.measureText(r.label).width + 10;
+        const o = r.editable && interactive ? 1 : (r.thin ? 0.5 : 0.75);
         const ly = s.y - 18 < 2 ? s.y + s.h + 2 : s.y - 18;
         g.fillStyle = r.color;
         g.fillRect(s.x - o, ly, tw, 16);
         g.fillStyle = '#05070a';
         g.fillText(r.label, s.x - o + 5, ly + 12);
-      }
-      if (r.editable && interactive) {
-        const pts: Array<[number, number]> = [
-          [s.x, s.y], [s.x + s.w / 2, s.y], [s.x + s.w, s.y], [s.x + s.w, s.y + s.h / 2],
-          [s.x + s.w, s.y + s.h], [s.x + s.w / 2, s.y + s.h], [s.x, s.y + s.h], [s.x, s.y + s.h / 2],
-        ];
-        for (const [x, y] of pts) {
-          g.fillStyle = '#05070a';
-          g.fillRect(x - 4.5, y - 4.5, 9, 9);
-          g.fillStyle = r.color;
-          g.fillRect(x - 3, y - 3, 6, 6);
-        }
       }
     }
   }, [size.w, size.h, frame, sw, sh, dim, interactive, resolvedStreamUrl, streamReady, streamFailed]);
@@ -386,8 +419,15 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     const d = drag.current;
     if (!d) {
       if (!interactive) return setCursor('grab');
-      if (spaceDown.current) return setCursor('grab');
+      if (spaceDown.current) {
+        if (hoverHandle.current) { hoverHandle.current = null; draw(); }
+        return setCursor('grab');
+      }
       const h = editable ? hitHandle(view.current, editable.rect, p) : null;
+      if (h !== hoverHandle.current) {
+        hoverHandle.current = h;
+        draw();
+      }
       setCursor(h ? CURSORS[h] : drawable ? 'crosshair' : 'grab');
       return;
     }
@@ -471,7 +511,10 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
       onPointerCancel={cancelInteraction}
       onLostPointerCapture={cancelInteraction}
       onBlur={() => { spaceDown.current = false; }}
-      onPointerLeave={() => onCursor?.(null)}
+      onPointerLeave={() => {
+        onCursor?.(null);
+        if (hoverHandle.current) { hoverHandle.current = null; draw(); }
+      }}
       onContextMenu={(e) => e.preventDefault()}
       onKeyDown={onKeyDown}
       onKeyUp={(e) => {

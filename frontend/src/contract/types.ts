@@ -612,6 +612,8 @@ export interface QqBinding {
 export interface Commands {
   'devices.list': { req: { api?: VideoState['api'] }; res: Devices };
   'devices.pinFrame': { req: { frameId: number; sourceId?: string }; res: void };
+  'devices.captureSnapshot': { req: {}; res: PreviewFrame };
+  'devices.releaseSnapshot': { req: {}; res: void };
   'devices.connectVideo': { req: { device: string; api: VideoState['api'] }; res: void };
   'devices.reconnectVideo': { req: { device?: string; api?: VideoState['api'] }; res: void };
   'devices.disconnectVideo': { req: {}; res: void };

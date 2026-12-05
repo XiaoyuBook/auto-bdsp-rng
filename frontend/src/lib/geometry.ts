@@ -97,15 +97,17 @@ export function resizeRect(r: Rect, h: Handle, p: Pt, sw: number, sh: number, mi
   return clampRect({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, sw, sh, min);
 }
 
-/** 屏幕坐标命中矩形的哪个控制点（tol 为屏幕像素） */
+/** 屏幕坐标命中矩形的哪个控制点（tol 为屏幕像素；小选框自动收窄容差避免遮挡内部拖动） */
 export function hitHandle(v: View, r: Rect, p: Pt, tol = 7): Handle | 'move' | null {
+  if (r.w <= 0 || r.h <= 0) return null;
   const s = rectToScreen(v, r);
-  const nearL = Math.abs(p.x - s.x) <= tol;
-  const nearR = Math.abs(p.x - (s.x + s.w)) <= tol;
-  const nearT = Math.abs(p.y - s.y) <= tol;
-  const nearB = Math.abs(p.y - (s.y + s.h)) <= tol;
-  const inX = p.x >= s.x - tol && p.x <= s.x + s.w + tol;
-  const inY = p.y >= s.y - tol && p.y <= s.y + s.h + tol;
+  const edgeTol = Math.min(tol, Math.max(3, Math.min(s.w, s.h) * 0.25));
+  const nearL = Math.abs(p.x - s.x) <= edgeTol;
+  const nearR = Math.abs(p.x - (s.x + s.w)) <= edgeTol;
+  const nearT = Math.abs(p.y - s.y) <= edgeTol;
+  const nearB = Math.abs(p.y - (s.y + s.h)) <= edgeTol;
+  const inX = p.x >= s.x - edgeTol && p.x <= s.x + s.w + edgeTol;
+  const inY = p.y >= s.y - edgeTol && p.y <= s.y + s.h + edgeTol;
   if (!inX || !inY) return null;
   if (nearT && nearL) return 'nw';
   if (nearT && nearR) return 'ne';
