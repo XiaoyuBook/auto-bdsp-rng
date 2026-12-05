@@ -1,0 +1,1273 @@
+//! Windows 手动游戏输入。原生回调仅处理已配置按键，不留存文本或输出扫描码。
+
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    fmt, io,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use controller_port::{
+    ControllerError, ControllerOutput, ControllerPort, HatDir, ManualChannelState,
+    ManualInputChange, ManualInputEdge, SwitchButton,
+};
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        Threading::{GetCurrentProcessId, GetCurrentThreadId},
+    },
+    UI::{
+        Input::KeyboardAndMouse::{GetAsyncKeyState, VkKeyScanW},
+        WindowsAndMessaging::{
+            CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION,
+            KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW,
+            PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+            WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        },
+    },
+};
+
+use ManualChannelState::{Closed, Enabled, Standby};
+use Ordering::{Acquire, Relaxed, Release};
+
+const KEYS: usize = 256;
+const ESC: u8 = 0x1B;
+const ESC_DEBOUNCE_MS: u64 = 200;
+const CAPACITY: usize = 256;
+const DISPATCH_INTERVAL: Duration = Duration::from_millis(4);
+const WATCHDOG_MS: u32 = 100;
+const ESC_ONLY: u8 = 1;
+const GAMEPLAY: u8 = 2;
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// 安装、线程退出、映射校验或手动通道状态切换的失败原因。
+#[derive(Debug)]
+pub enum KeyboardHookError {
+    AlreadyInstalled,
+    Thread(io::Error),
+    Win32(windows::core::Error),
+    ThreadExited,
+    InvalidMapping,
+    Controller(ControllerError),
+}
+
+impl fmt::Display for KeyboardHookError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyInstalled => f.write_str("键盘钩子已安装"),
+            Self::Thread(error) => write!(f, "无法启动键盘线程：{error}"),
+            Self::Win32(error) => write!(f, "无法安装键盘钩子：{error}"),
+            Self::ThreadExited => f.write_str("键盘消息线程已退出"),
+            Self::InvalidMapping => f.write_str("映射包含不支持或重复的按键"),
+            Self::Controller(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for KeyboardHookError {}
+
+impl From<ControllerError> for KeyboardHookError {
+    fn from(error: ControllerError) -> Self {
+        Self::Controller(error)
+    }
+}
+
+/// 相互独立的输入抑制原因。必须释放全部原因才恢复已经启用的手动输入。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InputBlock {
+    Typing = 1,
+    Ime = 2,
+    Modal = 4,
+}
+
+/// 回调在输入分发线程调用。回调应迅速转交给宿主事件循环，尤其不能同步关闭或销毁钩子。
+#[derive(Clone)]
+pub struct KeyboardActions {
+    /// 普通 Esc 进入待机，或独占控制中收到显式停止请求。
+    pub emergency_stop: Arc<dyn Fn() + Send + Sync>,
+    /// Ctrl+Esc 已将手动通道置为关闭，由宿主执行浮窗与录制清理并销毁钩子。
+    pub close: Arc<dyn Fn() + Send + Sync>,
+    /// 用户可见的持久模式变化。短暂的焦点、IME、文本框抑制不改变此模式。
+    pub mode_changed: Arc<dyn Fn(ManualChannelState) + Send + Sync>,
+}
+
+impl Default for KeyboardActions {
+    fn default() -> Self {
+        Self {
+            emergency_stop: Arc::new(|| {}),
+            close: Arc::new(|| {}),
+            mode_changed: Arc::new(|_| {}),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Target {
+    Button(SwitchButton),
+    Direction(i8, i8),
+}
+
+type KeyTable = [[Option<Target>; KEYS]; 2];
+
+/// 旧版键名和手柄动作的映射。物理按键使用 Windows VK，符号按当前 Windows 键盘布局解析。
+#[derive(Clone)]
+pub struct Keymap {
+    bindings: BTreeMap<String, String>,
+    targets: KeyTable,
+}
+
+impl Keymap {
+    /// 键名大小写不敏感，动作沿用旧版大写名。空表允许，超过 128 项、未知键、未知动作或冲突返回错误。
+    pub fn from_bindings(bindings: &BTreeMap<String, String>) -> Result<Self, KeyboardHookError> {
+        let invalid = KeyboardHookError::InvalidMapping;
+        if bindings.len() > 128 {
+            return Err(invalid);
+        }
+        let mut map = Self {
+            bindings: BTreeMap::new(),
+            targets: [[None; KEYS]; 2],
+        };
+        for (key, action) in bindings {
+            let key = key.to_ascii_lowercase();
+            let (vk, shift) = virtual_key(&key).ok_or(KeyboardHookError::InvalidMapping)?;
+            let target = target(action).ok_or(KeyboardHookError::InvalidMapping)?;
+            for (index, table) in map.targets.iter_mut().enumerate() {
+                if shift.is_none_or(|shift| usize::from(shift) == index)
+                    && table[usize::from(vk)].replace(target).is_some()
+                {
+                    return Err(invalid);
+                }
+            }
+            map.bindings.insert(key, action.clone());
+        }
+        Ok(map)
+    }
+
+    /// 返回已正规化的旧版键名与动作，可直接作为宿主命令响应。
+    pub fn bindings(&self) -> &BTreeMap<String, String> {
+        &self.bindings
+    }
+}
+
+impl Default for Keymap {
+    fn default() -> Self {
+        Self::from_bindings(
+            &[
+                ("l", "A"),
+                ("k", "B"),
+                ("i", "X"),
+                ("j", "Y"),
+                ("q", "L"),
+                ("e", "R"),
+                ("1", "ZL"),
+                ("3", "ZR"),
+                ("arrowup", "UP"),
+                ("arrowdown", "DOWN"),
+                ("arrowleft", "LEFT"),
+                ("arrowright", "RIGHT"),
+                ("h", "HOME"),
+                ("enter", "PLUS"),
+                ("backspace", "MINUS"),
+                ("c", "CAPTURE"),
+            ]
+            .into_iter()
+            .map(|(key, action)| (key.to_owned(), action.to_owned()))
+            .collect(),
+        )
+        .expect("内置按键映射使用固定 VK")
+    }
+}
+
+fn virtual_key(key: &str) -> Option<(u8, Option<bool>)> {
+    let vk = match key {
+        "backspace" => 0x08,
+        "enter" => 0x0D,
+        " " => 0x20,
+        "pageup" => 0x21,
+        "pagedown" => 0x22,
+        "end" => 0x23,
+        "home" => 0x24,
+        "arrowleft" => 0x25,
+        "arrowup" => 0x26,
+        "arrowright" => 0x27,
+        "arrowdown" => 0x28,
+        "insert" => 0x2D,
+        "delete" => 0x2E,
+        _ => match key.as_bytes() {
+            [letter @ b'a'..=b'z'] => letter.to_ascii_uppercase(),
+            [digit @ b'0'..=b'9'] => return Some((*digit, Some(false))),
+            [symbol @ b'!'..=b'~'] => {
+                // SAFETY: 单个 UTF-16 代码单元按值传入，无指针或线程间数据。
+                let raw = unsafe { VkKeyScanW(u16::from(*symbol)) };
+                if !(0..=0x01FF).contains(&raw) || raw as u8 == ESC {
+                    return None;
+                }
+                return Some((raw as u8, Some((raw & 0x100) != 0)));
+            }
+            [b'f', digit @ b'1'..=b'9'] => 0x70 + digit - b'1',
+            [b'f', b'1', digit @ b'0'..=b'2'] => 0x79 + digit - b'0',
+            _ => return None,
+        },
+    };
+    Some((vk, None))
+}
+
+fn target(action: &str) -> Option<Target> {
+    use SwitchButton::*;
+    Some(Target::Button(match action {
+        "A" => A,
+        "B" => B,
+        "X" => X,
+        "Y" => Y,
+        "L" => L,
+        "R" => R,
+        "ZL" => Zl,
+        "ZR" => Zr,
+        "MINUS" => Minus,
+        "PLUS" => Plus,
+        "LCLICK" => LStick,
+        "RCLICK" => RStick,
+        "HOME" => Home,
+        "CAPTURE" => Capture,
+        "UP" => return Some(Target::Direction(0, -1)),
+        "DOWN" => return Some(Target::Direction(0, 1)),
+        "LEFT" => return Some(Target::Direction(-1, 0)),
+        "RIGHT" => return Some(Target::Direction(1, 0)),
+        "UP_LEFT" => return Some(Target::Direction(-1, -1)),
+        "UP_RIGHT" => return Some(Target::Direction(1, -1)),
+        "DOWN_LEFT" => return Some(Target::Direction(-1, 1)),
+        "DOWN_RIGHT" => return Some(Target::Direction(1, 1)),
+        _ => return None,
+    }))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Edge {
+    epoch: u64,
+    at_ms: u64,
+    vk: u8,
+    down: bool,
+    shifted: bool,
+    ctrl: bool,
+}
+
+struct Slot {
+    data: AtomicU64,
+    at_ms: AtomicU64,
+}
+
+// 单生产者（Win32 回调）、单消费者（分发线程）。索引用 Release/Acquire 发布和回收槽位，
+// 两个槽位字段只做 Relaxed 读写。钩子不用通用队列的接收唤醒锁，也不等待空位。
+struct EdgeRing {
+    slots: [Slot; CAPACITY],
+    read: AtomicUsize,
+    write: AtomicUsize,
+}
+
+impl EdgeRing {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| Slot {
+                data: AtomicU64::new(0),
+                at_ms: AtomicU64::new(0),
+            }),
+            read: AtomicUsize::new(0),
+            write: AtomicUsize::new(0),
+        }
+    }
+
+    fn push(&self, edge: Edge) -> bool {
+        let write = self.write.load(Relaxed);
+        if write.wrapping_sub(self.read.load(Acquire)) == CAPACITY {
+            return false;
+        }
+        let slot = &self.slots[write % CAPACITY];
+        let data = (edge.epoch << 16)
+            | (u64::from(edge.ctrl) << 10)
+            | (u64::from(edge.shifted) << 9)
+            | (u64::from(edge.down) << 8)
+            | u64::from(edge.vk);
+        slot.data.store(data, Relaxed);
+        slot.at_ms.store(edge.at_ms, Relaxed);
+        self.write.store(write.wrapping_add(1), Release);
+        true
+    }
+
+    fn pop(&self) -> Option<Edge> {
+        let read = self.read.load(Relaxed);
+        if read == self.write.load(Acquire) {
+            return None;
+        }
+        let slot = &self.slots[read % CAPACITY];
+        let data = slot.data.load(Relaxed);
+        let at_ms = slot.at_ms.load(Relaxed);
+        self.read.store(read.wrapping_add(1), Release);
+        Some(Edge {
+            epoch: data >> 16,
+            at_ms,
+            vk: data as u8,
+            down: data & (1 << 8) != 0,
+            shifted: data & (1 << 9) != 0,
+            ctrl: data & (1 << 10) != 0,
+        })
+    }
+}
+
+struct HookGate {
+    hwnd: AtomicIsize,
+    mode: AtomicU8,
+    epoch: AtomicU64,
+    vk_mask: [[AtomicU64; 4]; 2],
+    reset_pending: AtomicBool,
+    stop: AtomicBool,
+    edges: EdgeRing,
+}
+
+impl HookGate {
+    fn new() -> Self {
+        Self {
+            hwnd: AtomicIsize::new(0),
+            mode: AtomicU8::new(0),
+            epoch: AtomicU64::new(1),
+            vk_mask: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            reset_pending: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            edges: EdgeRing::new(),
+        }
+    }
+
+    fn publish_mapping(&self, map: &Keymap) {
+        for (shift, table) in map.targets.iter().enumerate() {
+            for (index, group) in table.chunks_exact(64).enumerate() {
+                let bits = group.iter().enumerate().fold(0, |bits, (i, target)| {
+                    bits | (u64::from(target.is_some()) << i)
+                });
+                self.vk_mask[shift][index].store(bits, Relaxed);
+            }
+        }
+    }
+
+    fn mapped(&self, vk: usize, shifted: bool) -> bool {
+        self.vk_mask[usize::from(shifted)][vk / 64].load(Relaxed) & (1 << (vk % 64)) != 0
+    }
+
+    fn fence(&self) {
+        self.mode.store(0, Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+struct Producer {
+    gate: Arc<HookGate>,
+    origin: Instant,
+    down_epoch: [u64; KEYS],
+}
+
+#[derive(Clone, Copy)]
+struct NativeKey {
+    vk: u8,
+    down: bool,
+    at_ms: u64,
+    shifted: bool,
+    ctrl: bool,
+    other_modifier: bool,
+    already_down: bool,
+    foreground: isize,
+}
+
+impl Producer {
+    fn offer(&mut self, key: NativeKey) -> bool {
+        let index = usize::from(key.vk);
+        let previous = self.down_epoch[index];
+        if !key.down {
+            self.down_epoch[index] = 0;
+        }
+        let epoch = self.gate.epoch.load(Acquire);
+        let mode = self.gate.mode.load(Acquire);
+        if mode == 0 || self.gate.reset_pending.load(Acquire) {
+            return false;
+        }
+        if key.foreground == 0 || key.foreground != self.gate.hwnd.load(Acquire) {
+            // 前台切出再切回可能发生在两次轮询之间。若在外窗松键，仍须归中。
+            if !key.down && previous == epoch && key.vk != ESC {
+                self.gate.reset_pending.store(true, Release);
+            }
+            return false;
+        }
+        let escape = key.vk == ESC;
+        if key.down && previous != 0 {
+            return escape || (mode == GAMEPLAY && previous == epoch);
+        }
+        if !key.down && (previous == 0 || (!escape && (previous != epoch || mode != GAMEPLAY))) {
+            return false;
+        }
+        if key.down
+            && (key.already_down
+                || key.other_modifier
+                || if escape {
+                    key.shifted
+                } else {
+                    mode != GAMEPLAY || key.ctrl || !self.gate.mapped(index, key.shifted)
+                })
+        {
+            return false;
+        }
+        if epoch != self.gate.epoch.load(Acquire) {
+            return false;
+        }
+        if !self.gate.edges.push(Edge {
+            epoch,
+            at_ms: key.at_ms,
+            vk: key.vk,
+            down: key.down,
+            shifted: key.shifted,
+            ctrl: key.ctrl,
+        }) {
+            // 丢失松键无法用后续边沿修复，立即透传，分发线程封存该代并归中。
+            self.gate.reset_pending.store(true, Release);
+            return false;
+        }
+        if key.down {
+            self.down_epoch[index] = epoch;
+        }
+        true
+    }
+
+    fn hardware(&mut self, vk: u8, down: bool) -> bool {
+        // 仅查询已映射按键及必要的修饰键。其他应用的输入与未配置的键均不入队。
+        let configured = vk == ESC
+            || self.down_epoch[usize::from(vk)] != 0
+            || (self.gate.mode.load(Acquire) == GAMEPLAY
+                && (self.gate.mapped(usize::from(vk), false)
+                    || self.gate.mapped(usize::from(vk), true)));
+        if !configured {
+            return false;
+        }
+        let foreground = foreground_window();
+        let in_scope = foreground != 0 && foreground == self.gate.hwnd.load(Acquire);
+        let modifiers = in_scope && down && self.down_epoch[usize::from(vk)] == 0;
+        self.offer(NativeKey {
+            vk,
+            down,
+            at_ms: self.origin.elapsed().as_millis() as u64,
+            shifted: modifiers && key_down(0x10),
+            ctrl: modifiers && key_down(0x11),
+            other_modifier: modifiers && (key_down(0x12) || key_down(0x5B) || key_down(0x5C)),
+            // LL 回调先于本次系统按键状态更新。之前已按下表示跨窗口或抑制边界的连发。
+            already_down: modifiers && key_down(i32::from(vk)),
+            foreground,
+        })
+    }
+}
+
+fn key_down(vk: i32) -> bool {
+    // SAFETY: VK 以值传递，调用仅读取当前按下位。
+    unsafe { GetAsyncKeyState(vk) < 0 }
+}
+
+fn foreground_window() -> isize {
+    // SAFETY: 仅取得窗口身份用于比较，不解引用句柄。
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+fn app_owns_window(hwnd: isize) -> bool {
+    let mut owner = 0;
+    // SAFETY: HWND 以值传递，Win32 校验有效性。进程 ID 写入当前栈上的 u32。
+    unsafe {
+        GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut owner)) != 0
+            && owner == GetCurrentProcessId()
+    }
+}
+
+thread_local! {
+    static PRODUCER: RefCell<Option<Producer>> = const { RefCell::new(None) };
+}
+
+unsafe extern "system" fn hook_proc(code: i32, message: WPARAM, detail: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32
+        && let Some(down) = match message.0 as u32 {
+            WM_KEYDOWN | WM_SYSKEYDOWN => Some(true),
+            WM_KEYUP | WM_SYSKEYUP => Some(false),
+            _ => None,
+        }
+    {
+        // SAFETY: HC_ACTION 为规范的 WH_KEYBOARD_LL 事件，指针在本次回调期间有效。
+        let data = unsafe { &*(detail.0 as *const KBDLLHOOKSTRUCT) };
+        if !data.flags.contains(LLKHF_INJECTED)
+            && let Ok(vk) = u8::try_from(data.vkCode)
+            && PRODUCER.with(|slot| {
+                slot.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut slot| slot.as_mut().map(|producer| producer.hardware(vk, down)))
+                    .unwrap_or(false)
+            })
+        {
+            return LRESULT(1);
+        }
+    }
+    // SAFETY: 原样交给系统钩子链，包括非 HC_ACTION 与范围外的输入。
+    unsafe { CallNextHookEx(None, code, message, detail) }
+}
+
+fn run_hook(
+    gate: Arc<HookGate>,
+    origin: Instant,
+    ready: mpsc::SyncSender<Result<u32, KeyboardHookError>>,
+) {
+    // SAFETY: 消息队列与定时器仅属于当前线程，钩子回调常驻可执行模块，卸载也在此线程执行。
+    unsafe {
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        let installed = (|| {
+            let module = GetModuleHandleW(None)?;
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), Some(module.into()), 0)
+        })();
+        let hook = match installed {
+            Ok(hook) => hook,
+            Err(error) => {
+                let _ = ready.send(Err(KeyboardHookError::Win32(error)));
+                return;
+            }
+        };
+        // WM_QUIT 正常唤醒。若投递失败，线程私有定时器再次检查停止位。
+        let timer = SetTimer(None, 0, WATCHDOG_MS, None);
+        if timer == 0 {
+            let error = windows::core::Error::from_thread();
+            let _ = UnhookWindowsHookEx(hook);
+            let _ = ready.send(Err(KeyboardHookError::Win32(error)));
+            return;
+        }
+        PRODUCER.with(|slot| {
+            *slot.borrow_mut() = Some(Producer {
+                gate: Arc::clone(&gate),
+                origin,
+                down_epoch: [0; KEYS],
+            });
+        });
+        if ready.send(Ok(GetCurrentThreadId())).is_ok() {
+            while !gate.stop.load(Acquire) {
+                // GetMessageW 阻塞并派送发送给低级钩子的系统消息。无需处理其他线程消息。
+                if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
+                    break;
+                }
+            }
+        }
+        gate.stop.store(true, Release);
+        let _ = UnhookWindowsHookEx(hook);
+        let _ = KillTimer(None, timer);
+        PRODUCER.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PortStamp {
+    generation: u64,
+    epoch: u64,
+    state: ManualChannelState,
+    connected: bool,
+    leased: bool,
+}
+
+impl From<ControllerOutput> for PortStamp {
+    fn from(output: ControllerOutput) -> Self {
+        Self {
+            generation: output.connection_generation,
+            epoch: output.manual_epoch,
+            state: output.manual_state,
+            connected: output.baud_rate.is_some(),
+            leased: output.lease_active,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Action {
+    Stop,
+    Close,
+}
+
+struct Dispatch {
+    gate: Arc<HookGate>,
+    port: Option<ControllerPort>,
+    stamp: Option<PortStamp>,
+    mode: ManualChannelState,
+    focused: isize,
+    block: u8,
+    eligible: bool,
+    map: Keymap,
+    held: [Option<Target>; KEYS],
+    last_escape_ms: Option<u64>,
+}
+
+impl Dispatch {
+    fn new(gate: Arc<HookGate>) -> Self {
+        let map = Keymap::default();
+        gate.publish_mapping(&map);
+        Self {
+            gate,
+            port: None,
+            stamp: None,
+            mode: Closed,
+            focused: 0,
+            block: 0,
+            eligible: false,
+            map,
+            held: [None; KEYS],
+            last_escape_ms: None,
+        }
+    }
+
+    fn fence(&mut self) {
+        self.gate.fence();
+        self.held.fill(None);
+    }
+
+    fn replace_port(&mut self, port: Option<ControllerPort>) {
+        self.fence();
+        if let Some(old) = self.port.take() {
+            let _ = old.manual_channel().set_state(Closed);
+        }
+        self.stamp = port.as_ref().map(|port| port.output().into());
+        self.port = port;
+        if self.mode == Enabled {
+            self.mode = Standby;
+        }
+    }
+
+    fn sync_port(&mut self) {
+        let stamp = self.port.as_ref().map(|port| port.output().into());
+        if stamp != self.stamp {
+            self.fence();
+            if self.mode == Enabled {
+                // 自动化可能在两次轮询之间取得并释放租约。比较代数可识别这种交接。
+                self.mode = Standby;
+            }
+            self.stamp = stamp;
+        }
+    }
+
+    fn apply_port_mode(&mut self, target: ManualChannelState) -> Result<(), ControllerError> {
+        let (Some(port), Some(before)) = (&self.port, self.stamp) else {
+            return Ok(());
+        };
+        if before.state == target {
+            return Ok(());
+        }
+        let channel = port.manual_channel();
+        let result = channel.set_state(target);
+        let after: PortStamp = port.output().into();
+        self.stamp = Some(after);
+        result?;
+        // set_state 只推进一代。若租约/重连夹在快照与写入之间，立即封存该次启用。
+        if target == Enabled
+            && (before.generation != after.generation
+                || before.epoch.wrapping_add(1) != after.epoch
+                || after.state != target
+                || after.leased)
+        {
+            channel.set_state(Standby)?;
+            self.stamp = Some(port.output().into());
+            return Err(ControllerError::Busy);
+        }
+        // 临时抑制正好撞上了租约时，仍不能通过焦点恢复自动启用。
+        if self.mode == Enabled
+            && target == Standby
+            && (before.generation != after.generation
+                || before.epoch.wrapping_add(1) != after.epoch
+                || after.leased)
+        {
+            self.mode = Standby;
+        }
+        Ok(())
+    }
+
+    fn reconcile(&mut self, foreground: isize) {
+        self.sync_port();
+        let eligible = self.block == 0 && self.focused != 0 && self.focused == foreground;
+        if self.eligible != eligible {
+            self.eligible = eligible;
+            self.fence();
+        }
+        let target = if self.mode == Enabled && !eligible {
+            Standby
+        } else {
+            self.mode
+        };
+        if self.apply_port_mode(target).is_err() {
+            self.mode = Standby;
+            self.fence();
+        }
+        self.gate.hwnd.store(self.focused, Relaxed);
+        let mode = if !eligible || self.gate.stop.load(Acquire) {
+            0
+        } else {
+            match self.mode {
+                Closed => 0,
+                Standby => ESC_ONLY,
+                Enabled => GAMEPLAY,
+            }
+        };
+        self.gate.mode.store(mode, Release);
+    }
+
+    fn set_mode(
+        &mut self,
+        mode: ManualChannelState,
+        foreground: isize,
+    ) -> Result<(), ControllerError> {
+        self.sync_port();
+        if mode == Enabled {
+            let stamp = self.stamp.ok_or(ControllerError::ControllerLost)?;
+            if !stamp.connected {
+                return Err(ControllerError::ControllerLost);
+            }
+            if stamp.leased {
+                return Err(ControllerError::Busy);
+            }
+        }
+        if self.mode != mode {
+            self.mode = mode;
+            self.fence();
+        }
+        self.reconcile(foreground);
+        if mode == Enabled && self.mode != Enabled {
+            return Err(ControllerError::Busy);
+        }
+        Ok(())
+    }
+
+    fn neutralize(&mut self, foreground: isize) {
+        self.sync_port();
+        self.fence();
+        if self.mode == Enabled {
+            let _ = self.apply_port_mode(Standby);
+        }
+        self.reconcile(foreground);
+    }
+
+    fn process(&mut self, edge: Edge, foreground: isize) -> Option<Action> {
+        self.reconcile(foreground);
+        if !self.eligible || self.mode == Closed || edge.epoch != self.gate.epoch.load(Acquire) {
+            return None;
+        }
+        if edge.vk == ESC {
+            if !edge.down {
+                return None;
+            }
+            if edge.ctrl {
+                let _ = self.set_mode(Closed, foreground);
+                return Some(Action::Close);
+            }
+            if self
+                .last_escape_ms
+                .is_some_and(|last| edge.at_ms.saturating_sub(last) < ESC_DEBOUNCE_MS)
+            {
+                return None;
+            }
+            self.last_escape_ms = Some(edge.at_ms);
+            return match self.mode {
+                Enabled => {
+                    let _ = self.set_mode(Standby, foreground);
+                    Some(Action::Stop)
+                }
+                Standby => self
+                    .set_mode(Enabled, foreground)
+                    .is_err()
+                    .then_some(Action::Stop),
+                Closed => None,
+            };
+        }
+        if self.mode == Enabled {
+            self.mapped_edge(edge);
+        }
+        None
+    }
+
+    fn mapped_edge(&mut self, edge: Edge) {
+        let index = usize::from(edge.vk);
+        let target = if edge.down {
+            let Some(target) = self.map.targets[usize::from(edge.shifted)][index] else {
+                return;
+            };
+            if self.held[index].replace(target).is_some() {
+                return;
+            }
+            target
+        } else {
+            let Some(target) = self.held[index].take() else {
+                return;
+            };
+            target
+        };
+        let change = match target {
+            Target::Button(button) => {
+                // 同一手柄按键可由多个物理键持有，最后一个松开才发松键。
+                if self
+                    .held
+                    .iter()
+                    .enumerate()
+                    .any(|(i, held)| i != index && *held == Some(target))
+                {
+                    return;
+                }
+                ManualInputChange::Button {
+                    button,
+                    pressed: edge.down,
+                }
+            }
+            Target::Direction(..) => ManualInputChange::Hat(self.hat()),
+        };
+        if let (Some(port), Some(stamp)) = (&self.port, self.stamp) {
+            // 共享进程序号，重新打开浮窗后同一连接里的输入序号仍单调递增。
+            static NEXT_EDGE: AtomicU64 = AtomicU64::new(1);
+            let _ = port.manual_channel().submit(ManualInputEdge {
+                connection_generation: stamp.generation,
+                edge_seq: NEXT_EDGE.fetch_add(1, Relaxed),
+                observed_at_ms: edge.at_ms,
+                change,
+            });
+        }
+    }
+
+    fn hat(&self) -> HatDir {
+        let (mut left, mut right, mut up, mut down) = (false, false, false, false);
+        for target in self.held.iter().flatten() {
+            if let Target::Direction(x, y) = *target {
+                left |= x < 0;
+                right |= x > 0;
+                up |= y < 0;
+                down |= y > 0;
+            }
+        }
+        match (
+            i8::from(right) - i8::from(left),
+            i8::from(down) - i8::from(up),
+        ) {
+            (-1, -1) => HatDir::UpLeft,
+            (0, -1) => HatDir::Up,
+            (1, -1) => HatDir::UpRight,
+            (-1, 0) => HatDir::Left,
+            (1, 0) => HatDir::Right,
+            (-1, 1) => HatDir::DownLeft,
+            (0, 1) => HatDir::Down,
+            (1, 1) => HatDir::DownRight,
+            _ => HatDir::Center,
+        }
+    }
+}
+
+fn run_dispatch(gate: Arc<HookGate>, dispatch: Arc<Mutex<Dispatch>>, actions: KeyboardActions) {
+    let mut reported = Closed;
+    while !gate.stop.load(Acquire) {
+        let (mode, action, remaining) = {
+            let mut state = dispatch.lock().unwrap();
+            let foreground = foreground_window();
+            if gate.reset_pending.swap(false, Ordering::AcqRel) {
+                state.neutralize(foreground);
+            }
+            state.reconcile(foreground);
+            let edge = gate.edges.pop();
+            let action = edge.and_then(|edge| state.process(edge, foreground));
+            (state.mode, action, edge.is_some())
+        };
+        if mode != reported {
+            (actions.mode_changed)(mode);
+            reported = mode;
+        }
+        match action {
+            Some(Action::Stop) => (actions.emergency_stop)(),
+            Some(Action::Close) => (actions.close)(),
+            None => {}
+        }
+        if !remaining {
+            // 原生回调不唤醒、不争用分发线程的等待锁。宿主命令可主动唤醒以发布状态。
+            thread::park_timeout(DISPATCH_INTERVAL);
+        }
+    }
+    let _ = dispatch.lock().unwrap().set_mode(Closed, 0);
+}
+
+/// 唯一的进程内 Windows 键盘钩子。控制权、键图和焦点由宿主注入。
+/// Drop 先停止接收并关闭手动通道，再退出、卸钩及等待两个线程完成。
+pub struct KeyboardHook {
+    gate: Arc<HookGate>,
+    dispatch: Arc<Mutex<Dispatch>>,
+    thread_id: u32,
+    native: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<()>>,
+    owns_installation: bool,
+}
+
+impl KeyboardHook {
+    /// 创建原生消息队列、安装钩子并启动分发线程。初始关闭，未附加控制器。
+    /// 安装失败或重复安装返回错误，已启动的线程会被回收。
+    pub fn start(actions: KeyboardActions) -> Result<Self, KeyboardHookError> {
+        Self::start_at(actions, Instant::now())
+    }
+
+    /// 与 `start` 一致，输入观察时间使用宿主共享的单调原点，单位毫秒。
+    pub fn start_at(actions: KeyboardActions, origin: Instant) -> Result<Self, KeyboardHookError> {
+        if INSTALLED.swap(true, Ordering::AcqRel) {
+            return Err(KeyboardHookError::AlreadyInstalled);
+        }
+        let result = Self::start_threads(actions, origin);
+        if result.is_err() {
+            INSTALLED.store(false, Release);
+        }
+        result
+    }
+
+    fn start_threads(actions: KeyboardActions, origin: Instant) -> Result<Self, KeyboardHookError> {
+        let gate = Arc::new(HookGate::new());
+        let dispatch = Arc::new(Mutex::new(Dispatch::new(Arc::clone(&gate))));
+        let (tx, rx) = mpsc::sync_channel(1);
+        let native = {
+            let gate = Arc::clone(&gate);
+            thread::Builder::new()
+                .name("bdsp-keyboard-win32".into())
+                .spawn(move || run_hook(gate, origin, tx))
+                .map_err(KeyboardHookError::Thread)?
+        };
+        let thread_id = match rx.recv() {
+            Ok(Ok(thread_id)) => thread_id,
+            other => {
+                let _ = native.join();
+                return Err(match other {
+                    Ok(Err(error)) => error,
+                    _ => KeyboardHookError::ThreadExited,
+                });
+            }
+        };
+        let mut hook = Self {
+            gate,
+            dispatch,
+            thread_id,
+            native: Some(native),
+            worker: None,
+            owns_installation: false,
+        };
+        let gate = Arc::clone(&hook.gate);
+        let dispatch = Arc::clone(&hook.dispatch);
+        hook.worker = Some(
+            thread::Builder::new()
+                .name("bdsp-keyboard-dispatch".into())
+                .spawn(move || run_dispatch(gate, dispatch, actions))
+                .map_err(KeyboardHookError::Thread)?,
+        );
+        hook.owns_installation = true;
+        Ok(hook)
+    }
+
+    fn update<T>(&self, operation: impl FnOnce(&mut Dispatch, isize) -> T) -> T {
+        let mut dispatch = self.dispatch.lock().unwrap();
+        let foreground = foreground_window();
+        let result = operation(&mut dispatch, foreground);
+        dispatch.reconcile(foreground);
+        drop(dispatch);
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
+        result
+    }
+
+    /// 替换连接提供方。先关闭旧通道与封存旧边沿，原控制态降为待机，重新启用由玩家决定。
+    pub fn attach(&self, port: Option<ControllerPort>) {
+        self.update(|state, _| state.replace_port(port));
+    }
+
+    /// 设置用户模式。启用需要已连接且无自动化租约，失败保留安全状态。
+    /// 关闭与待机触发归中。关闭浮窗后还应丢弃此实例以卸载原生钩子。
+    pub fn set_mode(&self, mode: ManualChannelState) -> Result<(), KeyboardHookError> {
+        if self.gate.stop.load(Acquire) {
+            return Err(KeyboardHookError::ThreadExited);
+        }
+        self.update(|state, fg| state.set_mode(mode, fg))?;
+        Ok(())
+    }
+
+    /// 返回用户模式，同时核对连接与租约。短暂抑制保留用户模式。
+    pub fn mode(&self) -> ManualChannelState {
+        self.update(|state, fg| {
+            state.reconcile(fg);
+            state.mode
+        })
+    }
+
+    /// 标记可接收游戏输入的窗口 HWND（以 isize 表示）。必须同时匹配系统前台窗口。
+    /// `None`、无效或外进程窗口均清除焦点并封存按住状态。应用窗口切换也会执行归中。
+    pub fn set_focused_window(&self, hwnd: Option<isize>) {
+        self.update(|state, fg| {
+            let hwnd = hwnd.filter(|hwnd| app_owns_window(*hwnd)).unwrap_or(0);
+            if state.focused != hwnd {
+                state.focused = hwnd;
+                state.neutralize(fg);
+            }
+        });
+    }
+
+    /// 仅在失焦通知来自当前目标时清除，避免迟到的失焦事件抹掉新窗口焦点。
+    pub fn clear_focused_window(&self, hwnd: isize) {
+        self.update(|state, fg| {
+            if state.focused == hwnd && hwnd != 0 {
+                state.focused = 0;
+                state.neutralize(fg);
+            }
+        });
+    }
+
+    /// 更新一个输入抑制原因。进入抑制时归中并透传，所有原因解除后才可恢复游戏输入。
+    pub fn set_block(&self, reason: InputBlock, blocked: bool) {
+        self.update(|state, _| {
+            let mask = reason as u8;
+            if blocked {
+                state.block |= mask;
+            } else {
+                state.block &= !mask;
+            }
+        });
+    }
+
+    /// 在松键或摇杆拖拽无法正常完成时请求全键归中。刷新输入代数，后续新边沿仍可生效。
+    pub fn neutralize(&self) {
+        self.update(Dispatch::neutralize);
+    }
+
+    /// 应用映射，先释放当前手动状态。仍按住的旧键等待物理松开，新按键使用此映射。
+    pub fn set_keymap(&self, map: Keymap) {
+        self.update(|state, fg| {
+            state.fence();
+            state.gate.publish_mapping(&map);
+            state.map = map;
+            state.neutralize(fg);
+        });
+    }
+}
+
+impl Drop for KeyboardHook {
+    fn drop(&mut self) {
+        self.gate.stop.store(true, Release);
+        self.update(|state, _| {
+            let _ = state.set_mode(Closed, 0);
+        });
+        // SAFETY: thread_id 由原生线程在建立消息队列后发送，失败时线程的定时器负责唤醒。
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(native) = self.native.take() {
+            let _ = native.join();
+        }
+        if let Some(worker) = self.worker.take()
+            && worker.thread().id() != thread::current().id()
+        {
+            let _ = worker.join();
+        }
+        if self.owns_installation {
+            INSTALLED.store(false, Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use controller_port::{MockEasyConTransport, SwitchReport};
+
+    const APP: isize = 42;
+
+    struct Fixture {
+        state: Dispatch,
+        input: Producer,
+        transport: MockEasyConTransport,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let gate = Arc::new(HookGate::new());
+            let mut state = Dispatch::new(Arc::clone(&gate));
+            let port = ControllerPort::new();
+            let transport = MockEasyConTransport::new();
+            port.connect_with("COM-test", Box::new(transport.clone()))
+                .unwrap();
+            state.replace_port(Some(port));
+            state.focused = APP;
+            state.set_mode(Enabled, APP).unwrap();
+            Self {
+                state,
+                transport,
+                input: Producer {
+                    gate,
+                    origin: Instant::now(),
+                    down_epoch: [0; KEYS],
+                },
+            }
+        }
+
+        fn event(
+            &mut self,
+            vk: u8,
+            down: bool,
+            at_ms: u64,
+            ctrl: bool,
+            foreground: isize,
+        ) -> (bool, Option<Action>) {
+            let consumed = self.input.offer(NativeKey {
+                vk,
+                down,
+                at_ms,
+                ctrl,
+                foreground,
+                shifted: false,
+                other_modifier: false,
+                already_down: false,
+            });
+            let action = self
+                .state
+                .gate
+                .edges
+                .pop()
+                .and_then(|edge| self.state.process(edge, foreground));
+            (consumed, action)
+        }
+
+        fn report_ends_in(&self, count: usize, report: &SwitchReport) {
+            assert!(
+                self.transport
+                    .wait_for_reports(count, Instant::now() + Duration::from_secs(2))
+            );
+            assert_eq!(self.transport.reports().last(), Some(report));
+        }
+    }
+
+    #[test]
+    fn escape_is_edge_triggered_and_debounced_without_blocking_close() {
+        let mut f = Fixture::new();
+        assert!(f.event(ESC, true, 1, false, APP).1 == Some(Action::Stop));
+        assert_eq!(f.state.mode, Standby);
+        assert!(f.event(ESC, true, 250, false, APP).0);
+        assert_eq!(f.state.mode, Standby);
+        assert!(!f.event(b'H', true, 251, false, APP).0);
+        assert!(f.event(ESC, false, 252, false, APP).0);
+        assert!(f.event(ESC, true, 253, false, APP).0);
+        assert_eq!(f.state.mode, Enabled);
+        f.event(ESC, false, 254, false, APP);
+        assert!(f.event(ESC, true, 255, false, APP).1.is_none());
+        assert_eq!(f.state.mode, Enabled);
+        f.event(ESC, false, 256, false, APP);
+        assert!(f.event(ESC, true, 257, true, APP).1 == Some(Action::Close));
+        assert_eq!(f.state.mode, Closed);
+        assert!(!f.event(ESC, true, 258, true, APP).0);
+    }
+
+    #[test]
+    fn independently_blocked_input_keeps_old_keys_released() {
+        let mut f = Fixture::new();
+        let pressed = SwitchReport {
+            buttons: vec![SwitchButton::Home],
+            ..SwitchReport::NEUTRAL
+        };
+        let first = f.transport.reports().len();
+        assert!(f.event(b'H', true, 10, false, APP).0);
+        f.report_ends_in(first + 1, &pressed);
+
+        f.state.block = InputBlock::Typing as u8 | InputBlock::Ime as u8 | InputBlock::Modal as u8;
+        f.state.reconcile(APP);
+        f.report_ends_in(first + 2, &SwitchReport::NEUTRAL);
+        assert!(!f.event(b'H', true, 11, false, APP).0);
+        assert!(!f.event(ESC, true, 12, false, APP).0);
+        f.state.block &= !(InputBlock::Typing as u8 | InputBlock::Ime as u8);
+        f.state.reconcile(APP);
+        assert!(!f.event(b'H', true, 13, false, APP).0);
+        f.state.block = 0;
+        f.state.reconcile(APP);
+        assert!(!f.event(b'H', true, 14, false, APP).0);
+        assert!(!f.event(b'H', false, 15, false, APP).0);
+        assert!(f.event(b'H', true, 16, false, APP).0);
+        f.report_ends_in(first + 3, &pressed);
+
+        // 前台在两次轮询之间切出并切回，外窗松键通过失效位通知，不投递按键内容。
+        assert!(!f.event(b'H', false, 17, false, APP + 1).0);
+        assert!(f.state.gate.reset_pending.swap(false, Ordering::AcqRel));
+        f.state.neutralize(APP);
+        f.report_ends_in(first + 4, &SwitchReport::NEUTRAL);
+    }
+
+    #[test]
+    fn pointer_cancel_fences_pending_edges_and_centers_external_stick() {
+        use controller_port::StickPos;
+        let mut f = Fixture::new();
+        let port = f.state.port.as_ref().unwrap();
+        let first = f.transport.reports().len();
+        let stick = StickPos { x: 20, y: 10 };
+        port.manual_channel()
+            .submit(ManualInputEdge {
+                connection_generation: port.output().connection_generation,
+                edge_seq: 0,
+                observed_at_ms: 0,
+                change: ManualInputChange::LeftStick(stick),
+            })
+            .unwrap();
+        f.report_ends_in(
+            first + 1,
+            &SwitchReport {
+                left_stick: stick,
+                ..SwitchReport::NEUTRAL
+            },
+        );
+        let stale = Edge {
+            epoch: f.state.gate.epoch.load(Acquire),
+            at_ms: 1,
+            vk: b'H',
+            down: true,
+            shifted: false,
+            ctrl: false,
+        };
+        f.state.neutralize(APP);
+        f.state.process(stale, APP);
+        f.report_ends_in(first + 2, &SwitchReport::NEUTRAL);
+        assert_eq!(f.transport.reports().len(), first + 2);
+        assert_eq!(f.state.mode, Enabled);
+    }
+
+    #[test]
+    fn bounded_queue_preserves_edge_order_and_fails_open_when_full() {
+        let mut f = Fixture::new();
+        let key = NativeKey {
+            vk: b'H',
+            down: true,
+            at_ms: 0,
+            shifted: false,
+            ctrl: false,
+            other_modifier: false,
+            already_down: false,
+            foreground: APP,
+        };
+        for i in 0..CAPACITY {
+            assert!(f.input.offer(NativeKey {
+                at_ms: i as u64,
+                down: i % 2 == 0,
+                ..key
+            }));
+        }
+        assert!(!f.input.offer(key));
+        assert!(f.state.gate.reset_pending.swap(false, Ordering::AcqRel));
+        let epoch = f.state.gate.epoch.load(Acquire);
+        f.state.neutralize(APP);
+        for i in 0..CAPACITY {
+            let edge = f.state.gate.edges.pop().unwrap();
+            assert_eq!(edge.at_ms, i as u64);
+            assert_eq!(edge.epoch, epoch);
+            assert_eq!(edge.down, i % 2 == 0);
+            f.state.process(edge, APP);
+        }
+        assert!(f.state.gate.edges.pop().is_none());
+        assert!(f.input.offer(key));
+        assert!(f.state.gate.edges.pop().unwrap().epoch > epoch);
+    }
+}
