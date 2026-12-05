@@ -1,10 +1,9 @@
 import { Children, isValidElement, type ReactNode } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
-import { connectBackend, getState, setState, setUi } from '../store';
+import { connectBackend, getState, openVirtualPad, setState } from '../store';
 import { VirtualPad } from '../ui/Shell';
+import { JoyConPad } from '../ui/JoyConPad';
 
-// Run the real component's mount effect in the Node test environment. Its blur
-// listener must retain the same refs and initial closure across later renders.
 const hooks = vi.hoisted(() => ({
   ref: 0,
   refs: [] as Array<{ current: unknown }>,
@@ -15,35 +14,39 @@ vi.mock('react', async (load) => ({
   ...await load<typeof import('react')>(),
   useRef: (current: unknown) => hooks.refs[hooks.ref++] ?? (hooks.refs[hooks.ref - 1] = { current }),
   useEffect: (effect: () => void | (() => void)) => { if (hooks.mounting) hooks.effects.push(effect); },
-  useState: (initial: unknown) => [initial, () => {}],
+  useState: (initial: unknown) => [typeof initial === 'function' ? (initial as () => unknown)() : initial, () => {}],
   useCallback: (callback: () => unknown) => callback,
+  useId: () => ':joycon:',
   useSyncExternalStore: (_subscribe: unknown, snapshot: () => unknown) => snapshot(),
 }));
 vi.mock('../desktop/backend', () => ({ isDesktop: true }));
 
-function findControl(node: ReactNode, label: string): Record<string, unknown> | undefined {
+function findNode(node: ReactNode, predicate: (props: Record<string, unknown>) => boolean): Record<string, unknown> | undefined {
   if (!isValidElement<Record<string, unknown>>(node)) return;
-  if (node.props['aria-label'] === label) return node.props;
+  if (predicate(node.props)) return node.props;
   return Children.toArray(node.props.children as ReactNode)
-    .map((child) => findControl(child, label)).find(Boolean);
+    .map((child) => findNode(child, predicate)).find(Boolean);
 }
 
 afterEach(() => vi.unstubAllGlobals());
 
-it.each(['blur', 'visibilitychange'])('首次隐藏时已挂载的 %s 监听释放两根摇杆与按钮', async (event) => {
+it.each(['blur', 'visibilitychange'])('桌面版主窗在 %s 时释放按住的键盘按键并由独立浮窗展示手柄', async (event) => {
   hooks.ref = 0;
   hooks.refs.length = 0;
   hooks.effects.length = 0;
   hooks.mounting = true;
   const windowTarget = Object.assign(new EventTarget(), { innerWidth: 1200, innerHeight: 800 });
-  const documentTarget = Object.assign(new EventTarget(), { hidden: false });
+  const documentTarget = Object.assign(new EventTarget(), { hidden: false, hasFocus: () => true });
   vi.stubGlobal('window', windowTarget);
   vi.stubGlobal('document', documentTarget);
-  const request = vi.fn(async () => undefined as never);
+  vi.stubGlobal('Element', class {});
+  const request = vi.fn(async () => ({ enabled: true, available: true }) as never);
   const original = getState();
   const off = connectBackend({ request, subscribe: () => () => {} });
   setState((s) => ({
     connected: false,
+    keymap: { k: 'B' },
+    controllerKeyboard: { enabled: true, available: true },
     devices: { ...s.devices, easycon: { status: 'connected' } },
     ui: { ...s.ui, pad: false },
   }));
@@ -52,37 +55,45 @@ it.each(['blur', 'visibilitychange'])('首次隐藏时已挂载的 %s 监听释�
   try {
     hooks.ref = 0;
     hooks.mounting = false;
-    setUi({ pad: true });
-    const pad = VirtualPad();
-    const pointer = (pointerId: number) => ({
-      button: 0, pointerId, clientX: 209, clientY: 82, preventDefault() {},
-      currentTarget: {
-        setPointerCapture() {}, hasPointerCapture: () => true,
-        getBoundingClientRect: () => ({ left: 0, top: 0, width: 255, height: 255 }),
-      },
+    openVirtualPad();
+    expect(VirtualPad()).toBeNull();
+    await vi.waitFor(() => expect(request).toHaveBeenCalledWith('controller.openGamepad', {}));
+
+    const keyDown = Object.assign(new Event('keydown', { cancelable: true }), {
+      key: 'k', code: 'KeyK', repeat: false, altKey: false, ctrlKey: false, metaKey: false, isComposing: false,
     });
-    for (const [label, id] of [['LS 摇杆', 1], ['RS 摇杆', 2], ['B', 3]] as const) {
-      const control = findControl(pad, label)!;
-      (control.onPointerDown as (p: ReturnType<typeof pointer>) => void)(pointer(id));
-    }
-    await vi.waitFor(() => expect(request.mock.calls).toEqual([
-      ['controller.stick', { side: 'LS', x: 209, y: 82 }],
-      ['controller.stick', { side: 'RS', x: 209, y: 82 }],
-      ['controller.key', { key: 'B', pressed: true }],
-    ]));
+    documentTarget.dispatchEvent(keyDown);
+    await vi.waitFor(() => expect(request).toHaveBeenCalledWith('controller.key', { key: 'B', pressed: true }));
 
     documentTarget.hidden = true;
     (event === 'blur' ? windowTarget : documentTarget).dispatchEvent(new Event(event));
-    const stick = findControl(pad, 'LS 摇杆')!;
-    (stick.onPointerMove as (p: ReturnType<typeof pointer>) => void)(pointer(1));
-    await vi.waitFor(() => expect(request.mock.calls.slice(3)).toEqual([
-      ['controller.key', { key: 'B', pressed: false }],
-      ['controller.stick', { side: 'LS', x: 128, y: 128 }],
-      ['controller.stick', { side: 'RS', x: 128, y: 128 }],
-    ]));
+    await vi.waitFor(() => expect(request).toHaveBeenCalledWith('controller.key', { key: 'B', pressed: false }));
   } finally {
     for (const cleanup of cleanups) cleanup?.();
     off();
     setState(() => original);
   }
+});
+
+it('JoyConPad 正确同步单键、斜向十字键、摇杆偏移与待机状态', () => {
+  hooks.ref = 0;
+  hooks.refs.length = 0;
+  hooks.effects.length = 0;
+  hooks.mounting = false;
+  const tree = JoyConPad({
+    active: false,
+    running: true,
+    output: {
+      buttons: ['A', 'ZL', 'UP_RIGHT'],
+      sticks: { LS: { x: 255, y: 0 }, RS: { x: 128, y: 128 } },
+    },
+  });
+  expect(tree.props['data-active']).toBe(false);
+  expect(findNode(tree, (p) => p['data-control'] === 'A')?.['data-pressed']).toBe(true);
+  expect(findNode(tree, (p) => p['data-control'] === 'B')?.['data-pressed']).toBe(false);
+  expect(findNode(tree, (p) => p['data-control'] === 'ZL')?.['data-pressed']).toBe(true);
+  expect(findNode(tree, (p) => p['data-control'] === 'UP')?.['data-pressed']).toBe(true);
+  expect(findNode(tree, (p) => p['data-control'] === 'RIGHT')?.['data-pressed']).toBe(true);
+  expect(findNode(tree, (p) => p['data-stick'] === 'LS')?.['data-moved']).toBe(true);
+  expect(findNode(tree, (p) => p['data-stick'] === 'RS')?.['data-moved']).toBe(false);
 });

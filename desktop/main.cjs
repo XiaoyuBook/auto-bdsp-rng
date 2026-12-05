@@ -22,6 +22,7 @@ const { startWorker } = require('./src/automation-worker.cjs');
 const { createAutomationController } = require('./src/automation-controller.cjs');
 const { createRecordsLogs } = require('./src/records-logs-service.cjs');
 const { createGamepadNotify } = require('./src/gamepad-notify-service.cjs');
+const { createPadWindow } = require('./src/pad-window.cjs');
 const { jsonState } = require('./src/task-state.cjs');
 const { createDelaySamples } = require('./src/delay-samples.cjs');
 const { createPreferences } = require('./src/prefs-service.cjs');
@@ -73,12 +74,14 @@ let activeRun;
 let manualStart;
 let primary;
 let preview;
+let padWindow;
 let probe;
 let shutdownPromise;
 let exitAllowed = false;
 let rendererReady = Promise.withResolvers();
 const rendererChecks = new WeakMap();
 const PREVIEW_REQUESTS = new Set(['preview.prefs.get', 'preview.prefs.set', 'app.activity', 'capture.state']);
+const PAD_REQUESTS = new Set(['controller.toggleKeyboard', 'controller.closeGamepad', 'controller.getKeyboard', 'pad.move', 'pad.resetPosition']);
 const TRIAL_REQUESTS = new Set(['prefs.get', 'app.activity', 'app.rendererReady', 'app.getUpdateSettings',
   'app.getUpdateStatus', 'static.presets', 'capture.state', 'controller.getKeyboard', 'controller.getKeymap',
   'config.listSeed', 'hunt.getConfig', 'tid.getConfig', 'records.rounds', 'logs.settings', 'ocr.regions', 'iv.species']);
@@ -144,6 +147,7 @@ function beginShutdown({ fromInstall = false } = {}) {
     console.error(error);
   }).finally(() => {
     exitAllowed = true;
+    padWindow?.close();
     if (preview && !preview.isDestroyed()) preview.close();
     app.quit();
   });
@@ -269,6 +273,10 @@ async function createServices() {
       activity.release(event.report.runId);
     }
     gamepad?.onEvent(event);
+    if (event.type === 'controller.gamepadClosed' ||
+        ((event.type === 'devices' || event.type === 'device.status') && event.devices?.easycon?.status !== 'connected')) {
+      padWindow?.hide();
+    }
     if (['script.state', 'capture.result', 'capture.progress'].includes(event.type)) publishActivity();
   };
   const log = ({ source, level, message, runId, round }) => emit({
@@ -346,6 +354,19 @@ async function createServices() {
     canUseManual: () => activity.canAccept() && !activeRun && !manualStarting && !scripts.isExecuting?.() && !ocr.isBusy(),
     onStandby: () => scripts.request('scripts.record', { action: 'stop' }),
     isAppFocused: () => Boolean(BrowserWindow.getFocusedWindow()) });
+  padWindow = createPadWindow({
+    BrowserWindow,
+    screen,
+    preload: path.join(__dirname, 'preload.cjs'),
+    rendererUrl,
+    trustedRenderer,
+    windows,
+    session,
+    getPrimaryWindow: () => primary,
+    onClosed: () => {
+      void gamepad?.request('controller.closeGamepad', {}).catch(() => {});
+    },
+  });
 
   const huntState = jsonState(stateDirectory, 'hunt.json');
   const tidState = jsonState(stateDirectory, 'tid.json');
@@ -585,8 +606,10 @@ ipcMain.handle('backend:open-preview', event => {
 
 async function routeRequest(event, command, payload) {
   const parent = requireWindow(event);
+  const padWin = padWindow?.getWindow();
   if (parent === preview && !PREVIEW_REQUESTS.has(command)) throw new Error('此窗口无权访问桌面服务。');
-  if (parent !== primary && parent !== preview) throw new Error('此窗口无权访问桌面服务。');
+  if (parent === padWin && !PAD_REQUESTS.has(command)) throw new Error('此窗口无权访问桌面服务。');
+  if (parent !== primary && parent !== preview && parent !== padWin) throw new Error('此窗口无权访问桌面服务。');
   if (command !== 'app.activity') assertAdmission();
   if (updater.isTrial() && !TRIAL_REQUESTS.has(command)) throw new Error('新版正在验证运行环境。');
   if (typeof command !== 'string' || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
@@ -679,6 +702,22 @@ async function routeRequest(event, command, payload) {
       if (payload.action === 'stop') return scripts.request(command, payload);
       return runActivity('script', '准备脚本录制', () => manualStart(() => scripts.request(command, payload)),
         () => scripts.request('scripts.record', { action: 'stop' }));
+    case 'controller.openGamepad': {
+      padWindow?.show();
+      return { open: true };
+    }
+    case 'controller.closeGamepad': {
+      padWindow?.hide();
+      return gamepad.request(command, payload, parent);
+    }
+    case 'pad.move': {
+      padWindow?.moveBy(payload.dx, payload.dy, payload.dragId);
+      return;
+    }
+    case 'pad.resetPosition': {
+      padWindow?.resetPosition();
+      return;
+    }
     case 'ocr.test':
     case 'ocr.testAll':
     case 'ocr.calibrateShiny':

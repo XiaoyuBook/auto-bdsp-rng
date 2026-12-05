@@ -291,8 +291,9 @@ export function closeVirtualPad() {
 
 export function openVirtualPad() {
   setUi({ pad: true });
-  if (state.devices.easycon.status !== 'connected' || controllerOccupied(state)
-    || state.controllerKeyboard?.available === false || state.controllerKeyboard?.enabled) return;
+  if (state.devices.easycon.status !== 'connected') return;
+  void api().request('controller.openGamepad', {}).catch((err: unknown) => toast(errorText(err), 'error'));
+  if (controllerOccupied(state) || state.controllerKeyboard?.available === false || state.controllerKeyboard?.enabled) return;
   void syncControllerKeyboard(true).catch((err: unknown) => toast(errorText(err), 'error'));
 }
 

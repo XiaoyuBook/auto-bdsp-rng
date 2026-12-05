@@ -7,6 +7,7 @@ import { Popover, Seed, useNow, Modal, Seg } from './common';
 import { QqNotifyPanel } from './QqNotifyPanel';
 import { VideoStage } from './VideoStage';
 import { FramingWorkspace } from './Framing';
+import { JoyConPad } from './JoyConPad';
 import { fmtClock, fmtDuration, fmtInt, tid6 } from '../lib/format';
 import { phaseLabel } from '../sample/backend';
 import { spName } from '../data/game';
@@ -706,7 +707,7 @@ const PAD_KEYS: Record<string, string> = {
   h: 'HOME', enter: 'PLUS', backspace: 'MINUS', c: 'CAPTURE',
 };
 
-/** 虚拟手柄浮窗（键盘和指针共用同一按键状态）。 */
+/** 虚拟手柄控制桥：桌面版由独立透明置顶窗口渲染，主窗保留键盘与失焦释放逻辑；样例模式在页内渲染同款 100×100 Joy-Con。 */
 export function VirtualPad() {
   const on = useStore((s) => s.ui.pad);
   const connected = useStore((s) => s.connected);
@@ -715,7 +716,6 @@ export function VirtualPad() {
   const occupied = useStore(controllerOccupied);
   const deviceConnected = useStore((s) => s.devices.easycon.status === 'connected');
   const keyboard = useStore((s) => s.controllerKeyboard);
-  const [changingKeyboard, setChangingKeyboard] = useState(false);
   useEffect(() => {
     if (!connected) return;
     void syncControllerKeyboard().catch((err: unknown) => toast(errorText(err), 'error'));
@@ -730,13 +730,11 @@ export function VirtualPad() {
   }, [connected, deviceConnected, savedKeymap]);
   const [demoPressed, setDemoPressed] = useState<string[]>([]);
   const [demoSticks, setDemoSticks] = useState<Record<'LS' | 'RS', ControllerStick>>({ LS: { x: 128, y: 128 }, RS: { x: 128, y: 128 } });
-  const active = keyboard?.enabled === true;
-  const display = isDesktop ? output?.buttons ?? [] : demoPressed;
-  const sticks = isDesktop ? output?.sticks : demoSticks;
-  const [pos, setPos] = useState({ x: Math.max(0, window.innerWidth - 220), y: Math.max(0, window.innerHeight - 320) });
-  const drag = useRef<{ x: number; y: number } | null>(null);
+  const active = keyboard?.enabled === true && !occupied;
+  const [pos, setPos] = useState(() => ({ x: Math.max(12, window.innerWidth - 132), y: Math.max(12, window.innerHeight - 132) }));
+  const drag = useRef<{ pointerId: number; button: number; startX: number; startY: number; originX: number; originY: number; moved: boolean } | null>(null);
+  const middleDown = useRef(false);
   const pressed = useRef(new Map<string, string>());
-  const draggingSticks = useRef(new Map<'LS' | 'RS', { pointerId: number }>());
   const queue = useRef(Promise.resolve());
   const request = (action: () => Promise<void>) => {
     if (!isDesktop) return;
@@ -771,29 +769,15 @@ export function VirtualPad() {
       if (getState().ui.pad && canSend(getState())) await api().request('controller.key', { key, pressed: false });
     });
   };
-  const moveStick = (side: 'LS' | 'RS', position: ControllerStick, pointer?: { pointerId: number }) => {
-    if (!isDesktop) setDemoSticks((previous) => ({ ...previous, [side]: position }));
-    request(async () => {
-      const state = getState();
-      if (state.ui.pad && canSend(state) && (!pointer || draggingSticks.current.get(side) === pointer)) {
-        await api().request('controller.stick', { side, ...position });
-      }
-    });
-  };
-  const stopStick = (side: 'LS' | 'RS') => {
-    if (draggingSticks.current.delete(side)) moveStick(side, { x: 128, y: 128 });
-  };
   const releaseInputs = (kind?: 'key-') => {
     for (const input of pressed.current.keys()) if (!kind || input.startsWith(kind)) lift(input);
     if (kind === 'key-') return;
-    for (const side of draggingSticks.current.keys()) stopStick(side);
     drag.current = null;
   };
   useEffect(() => {
     if (on) return;
     // Closing the pad already neutralizes hardware input in one backend operation.
     pressed.current.clear();
-    draggingSticks.current.clear();
     drag.current = null;
     setDemoPressed([]);
     setDemoSticks({ LS: { x: 128, y: 128 }, RS: { x: 128, y: 128 } });
@@ -832,65 +816,55 @@ export function VirtualPad() {
       window.removeEventListener('blur', release);
     };
   }, []);
-  if (!on) return null;
-  const button = (key: string, label = key) => key ? <button type="button" disabled={occupied || !deviceConnected} className={display.includes(key) ? 'on' : ''} aria-label={key}
-    onPointerDown={(event) => {
-      if (event.button !== 0) return;
-      event.preventDefault();
-      event.currentTarget.setPointerCapture(event.pointerId);
-      press(`pointer-${event.pointerId}`, key);
-    }}
-    onPointerUp={(event) => lift(`pointer-${event.pointerId}`)}
-    onPointerCancel={(event) => lift(`pointer-${event.pointerId}`)}
-    onLostPointerCapture={(event) => lift(`pointer-${event.pointerId}`)}
-    onKeyDown={(event) => {
-      if ((event.key !== ' ' && event.key !== 'Enter') || !active || event.repeat) return;
-      event.preventDefault();
-      press(`key-${event.code}`, key);
-    }}>{label}</button> : <span />;
-  const stick = (side: 'LS' | 'RS') => {
-    const { x, y } = sticks?.[side] ?? { x: 128, y: 128 };
-    const update = (event: React.PointerEvent<HTMLButtonElement>) => {
-      const pointer = draggingSticks.current.get(side);
-      if (pointer?.pointerId !== event.pointerId) return;
-      const bounds = event.currentTarget.getBoundingClientRect();
-      const scale = (value: number) => Math.round(Math.max(0, Math.min(1, value)) * 255);
-      moveStick(side, { x: scale((event.clientX - bounds.left) / bounds.width), y: scale((event.clientY - bounds.top) / bounds.height) }, pointer);
-    };
-    const stop = (event: React.PointerEvent<HTMLButtonElement>) => {
-      if (draggingSticks.current.get(side)?.pointerId === event.pointerId) stopStick(side);
-    };
-    return <button type="button" className="vpad-stick" aria-label={`${side} 摇杆`} title={`${side} ${x},${y}`} disabled={occupied || !deviceConnected}
-      onPointerDown={(event) => {
-        if (event.button !== 0 || draggingSticks.current.has(side)) return;
-        event.currentTarget.setPointerCapture(event.pointerId);
-        draggingSticks.current.set(side, { pointerId: event.pointerId });
-        update(event);
-      }} onPointerMove={update} onPointerUp={stop} onPointerCancel={stop} onLostPointerCapture={stop}>
-      <span>{side}</span><i style={{ left: `${x / 255 * 76 + 12}%`, top: `${y / 255 * 76 + 12}%` }} />
-    </button>;
-  };
+  if (!on || isDesktop) return null;
+  const resetSamplePos = () => setPos({
+    x: Math.max(12, Math.round(window.innerWidth / 2 - 50)),
+    y: Math.max(12, Math.round(window.innerHeight / 2 - 50)),
+  });
   return (
-    <div className="vpad" style={{ left: pos.x, top: pos.y }} aria-label="虚拟手柄"
-      onPointerDown={(event) => { if (event.button === 2) { drag.current = { x: event.clientX - pos.x, y: event.clientY - pos.y }; event.currentTarget.setPointerCapture(event.pointerId); } }}
-      onPointerMove={(event) => drag.current && setPos({ x: event.clientX - drag.current.x, y: event.clientY - drag.current.y })}
-      onPointerUp={() => { drag.current = null; }}
+    <div
+      className={`vpad-floating ${active ? 'active' : 'standby'}`}
+      style={{ left: pos.x, top: pos.y }}
+      role="application"
+      aria-label="虚拟手柄"
+      title="左键：控制 / 待机；右键拖动，单击复位；中键或 Ctrl+Esc 关闭；Esc 切换控制 / 待机"
+      onPointerDown={(event) => {
+        if (event.button !== 0 && event.button !== 2) return;
+        event.preventDefault();
+        drag.current = { pointerId: event.pointerId, button: event.button, startX: event.clientX, startY: event.clientY, originX: pos.x, originY: pos.y, moved: false };
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }}
+      onPointerMove={(event) => {
+        const current = drag.current;
+        if (!current || current.pointerId !== event.pointerId) return;
+        const dx = event.clientX - current.startX;
+        const dy = event.clientY - current.startY;
+        if (!current.moved && Math.hypot(dx, dy) < 4) return;
+        current.moved = true;
+        setPos({
+          x: Math.max(0, Math.min(window.innerWidth - 100, current.originX + dx)),
+          y: Math.max(0, Math.min(window.innerHeight - 100, current.originY + dy)),
+        });
+      }}
+      onPointerUp={(event) => {
+        const current = drag.current;
+        if (!current || current.pointerId !== event.pointerId || current.button !== event.button) return;
+        drag.current = null;
+        if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+        if (!current.moved) {
+          if (current.button === 0 && deviceConnected && !occupied) {
+            void syncControllerKeyboard('toggle').catch((err: unknown) => toast(errorText(err), 'error'));
+          } else if (current.button === 2) {
+            resetSamplePos();
+          }
+        }
+      }}
       onPointerCancel={() => { drag.current = null; }}
-      onContextMenu={(event) => event.preventDefault()}>
-      <div className="row" style={{ marginBottom: 8, fontSize: 12 }}>
-        <span className={'dot ' + (active ? 'sig' : '')} />{occupied ? '任务正在控制' : active ? '键盘控制中' : '键盘待机'}<span className="sp" />
-        <button className="btn ghost xs" style={{ height: 20 }} onClick={closeVirtualPad} aria-label="关闭虚拟手柄"><I.x s={12} /></button>
-      </div>
-      <div className="vpad-g">{button('ZL')}{button('HOME')}{button('ZR')}{button('L')}{button('CAPTURE', '截图')}{button('R')}{button('MINUS', '−')}{button('')}{button('PLUS', '+')}</div>
-      <div className="vpad-g" style={{ marginTop: 6 }}>{button('UP', '↑')}{button('X')}{button('')}{button('LEFT', '←')}{button('Y')}{button('A')}{button('DOWN', '↓')}{button('B')}{button('RIGHT', '→')}</div>
-      <div className="row" style={{ justifyContent: 'space-around', marginTop: 8 }}>{stick('LS')}{stick('RS')}</div>
-      <div className="dim" style={{ fontSize: 10.5, marginTop: 6 }}>实际输出 {display.length ? display.join(' + ') : deviceConnected ? '无按键' : '未连接'}</div>
-      {isDesktop && <label className="chk" style={{ fontSize: 11, marginTop: 5 }}><input type="checkbox" checked={active} disabled={!keyboard?.available || !deviceConnected || occupied || changingKeyboard} onChange={(event) => {
-        const enabled = event.currentTarget.checked;
-        setChangingKeyboard(true);
-        void syncControllerKeyboard(enabled).catch((err: unknown) => toast(errorText(err), 'error')).finally(() => setChangingKeyboard(false));
-      }} />后台键盘控制</label>}
-      <div className="dim" style={{ fontSize: 10.5, marginTop: 6 }}>Esc 启用/待机 · 右键拖动 · Ctrl+Esc 关闭</div>
+      onMouseDown={(event) => { if (event.button === 1) { event.preventDefault(); middleDown.current = true; } }}
+      onMouseUp={(event) => { if (event.button === 1 && middleDown.current) { event.preventDefault(); middleDown.current = false; closeVirtualPad(); } }}
+      onContextMenu={(event) => event.preventDefault()}
+    >
+      <JoyConPad output={output ?? { buttons: demoPressed, sticks: demoSticks }} running={deviceConnected && occupied} active={active} />
     </div>
   );
 }

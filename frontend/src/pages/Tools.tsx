@@ -240,7 +240,7 @@ export function ScriptPage() {
   };
   const record = (action: 'start' | 'stop' | 'pause' | 'resume') => act('record', async () => {
     await api().request('scripts.record', { action });
-    if (action === 'start' && isDesktop) setUi({ pad: true });
+    if (action === 'start' && isDesktop) openVirtualPad();
   });
   const canSave = loaded && dirty && !!path && !pending && !running && !stopping && recording === 'off';
   const canRun = loaded && !!path && !!text.trim() && !busy && easycon.status === 'connected';

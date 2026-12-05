@@ -82,7 +82,10 @@ it.each([toggleVirtualPad, openVirtualPad])('主动打开虚拟手柄立即请�
     setUi({ pad: false });
     open();
     expect(getState().ui.pad).toBe(true);
-    expect(commands.mock.calls).toEqual([['controller.setKeyboard', { enabled: true }]]);
+    expect(commands.mock.calls).toEqual([
+      ['controller.openGamepad', {}],
+      ['controller.setKeyboard', { enabled: true }],
+    ]);
     await vi.advanceTimersByTimeAsync(150);
     expect(getState().controllerKeyboard?.enabled).toBe(true);
   } finally {
@@ -105,7 +108,10 @@ it('无设备、平台不支持或脚本占用时，主动打开不会请求启�
     openVirtualPad();
     expect(getState().ui.pad).toBe(true);
     expect(getState().controllerKeyboard?.enabled).toBe(false);
-    expect(commands).not.toHaveBeenCalled();
+    expect(commands.mock.calls).toEqual([
+      ['controller.openGamepad', {}],
+      ['controller.openGamepad', {}],
+    ]);
   } finally {
     off();
     setState(() => original);

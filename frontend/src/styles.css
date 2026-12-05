@@ -514,11 +514,49 @@ table.tbl { border-collapse: separate; border-spacing: 0; width: 100%; font-size
 .editor .hl-line { position: absolute; left: 0; right: 0; height: 20px; background: rgba(79, 216, 196, 0.12); border-left: 2px solid var(--sig); pointer-events: none; }
 .editor .lock-band { position: absolute; left: 0; right: 0; top: 8px; background: rgba(255, 255, 255, 0.025); pointer-events: none; }
 
-/* 虚拟手柄浮窗 */
-.vpad { position: fixed; z-index: 70; width: 176px; padding: 10px; border-radius: 14px; background: rgba(18, 22, 29, 0.94); box-shadow: var(--sh-pop); user-select: none; }
-.vpad-g { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
-.vpad button { height: 26px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--bg-3); color: var(--tx-2); font-size: 11px; cursor: pointer; }
-.vpad button.on { background: var(--sig); color: #04211d; border-color: var(--sig); }
+/* 虚拟手柄独立透明置顶窗口与页内浮窗 */
+html.pad-window-root,
+html.pad-window-root body,
+html.pad-window-root #root {
+  background: transparent !important;
+  overflow: hidden;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+.pad-overlay-host {
+  width: 100vw;
+  height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  user-select: none;
+  touch-action: none;
+  cursor: pointer;
+  transition: opacity 140ms ease;
+}
+.pad-overlay-host.standby { opacity: 0.5; }
+.pad-overlay-host.active { opacity: 1; }
+.vpad-floating {
+  position: fixed;
+  z-index: 70;
+  width: 100px;
+  height: 100px;
+  user-select: none;
+  touch-action: none;
+  cursor: pointer;
+  transition: opacity 140ms ease;
+}
+.vpad-floating.standby { opacity: 0.5; }
+.vpad-floating.active { opacity: 1; }
+.joycon-pad {
+  width: 100%;
+  height: 100%;
+  display: block;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.36));
+}
 
 .split { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 12px; min-height: 0; }
 .list { display: flex; flex-direction: column; gap: 2px; }
@@ -693,7 +731,3 @@ body.resizing iframe, body.resizing canvas { pointer-events: none; }
 
 .preview-controls { position: absolute; z-index: 1; left: 8px; bottom: 8px; }
 .preview-controls [aria-pressed="true"] { border-color: var(--sig); }
-
-.vpad .vpad-stick { position: relative; width: 42px; height: 42px; border-radius: 50%; touch-action: none; }
-.vpad-stick i { position: absolute; width: 9px; height: 9px; transform: translate(-50%, -50%); border-radius: 50%; background: var(--sig); pointer-events: none; }
-.vpad-stick span { position: absolute; inset: auto 0 -1px; line-height: 1.1; pointer-events: none; }

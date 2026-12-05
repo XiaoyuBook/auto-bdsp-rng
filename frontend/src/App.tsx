@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, cancelEyeCanvas, connectBackend, savePreferences, getState, setState, setUi, useStore, shallow, toast } from './store';
+import { api, cancelEyeCanvas, connectBackend, controllerOccupied, savePreferences, getState, setState, setUi, useStore, shallow, toast } from './store';
 import { SampleBackend, type SceneId } from './sample/backend';
 import { DesktopBackend, isDesktop } from './desktop/backend';
 import { CommandPalette, GuideModal, KeymapModal, Monitor, Rail, ScaleModal, TopBar, UpdateModal, VirtualPad } from './ui/Shell';
+import { JoyConPad } from './ui/JoyConPad';
 import { LogModal } from './ui/FullLogModal';
 import { scoreView } from './ui/MatchScore';
 import { I } from './ui/icons';
@@ -47,9 +48,11 @@ export function App() {
   const snapshotVersion = useStore((s) => s.connected && !s.sample ? s.version : '');
   const readinessSent = useRef(false);
   const preview = location.hash === '#/preview';
+  const padOverlay = location.hash === '#/pad';
+  const secondary = preview || padOverlay;
   useEffect(() => {
     if (desktopBackend) {
-      if (!preview) setState(() => ({ nav: { page: 'static', seq: 0 } }));
+      if (!secondary) setState(() => ({ nav: { page: 'static', seq: 0 } }));
       let off: (() => void) | undefined;
       try {
         off = connectBackend(desktopBackend);
@@ -62,18 +65,18 @@ export function App() {
     if (!sampleBackend) return;
     const off = connectBackend(sampleBackend);
     const params = new URLSearchParams(location.search);
-    const scene = preview ? 'setup' : (params.get('scene') as SceneId) || 'setup';
+    const scene = secondary ? 'setup' : (params.get('scene') as SceneId) || 'setup';
     sampleBackend.boot(scene);
-    if (!preview) {
+    if (!secondary) {
       const page = params.get('page');
       if (page) setState(() => ({ nav: { page: page as any, seq: 99 } }));
       else if (scene === 'tid' || scene === 'tidDone') setState(() => ({ nav: { page: 'tid', seq: 99 } }));
     }
     setBooted(true);
     return off;
-  }, [preview]);
+  }, [secondary]);
   useEffect(() => {
-    if (!booted || preview) return;
+    if (!booted || secondary) return;
     let active = true;
     const original = getState().preferences;
     api().request('prefs.get', {}).then((preferences) => {
@@ -83,13 +86,14 @@ export function App() {
       }
     }).catch((error: unknown) => { if (active) toast(`无法读取窗口偏好：${error instanceof Error ? error.message : String(error)}`, 'error'); });
     return () => { active = false; };
-  }, [booted, preview]);
+  }, [booted, secondary]);
   useEffect(() => {
-    if (!isDesktop || preview || !booted || !preferencesLoaded || !snapshotVersion || readinessSent.current) return;
+    if (!isDesktop || secondary || !booted || !preferencesLoaded || !snapshotVersion || readinessSent.current) return;
     readinessSent.current = true;
     void api().request('app.rendererReady', { version: snapshotVersion }).catch(() => {});
-  }, [booted, preview, preferencesLoaded, snapshotVersion]);
+  }, [booted, secondary, preferencesLoaded, snapshotVersion]);
   if (!booted) return null;
+  if (padOverlay) return <PadOverlayWindow />;
   return preview ? <PreviewWindow /> : <Shell />;
 }
 
@@ -191,6 +195,142 @@ function Shell() {
         {toasts.map((t) => <div key={t.id} className={'toast ' + t.tone}>{t.text}</div>)}
       </div>
     </div>
+  );
+}
+
+/** 独立透明置顶虚拟手柄窗口（100×100 Joy-Con 状态浮窗） */
+function PadOverlayWindow() {
+  const connected = useStore((s) => s.devices.easycon.status === 'connected');
+  const output = useStore((s) => s.controllerOutput);
+  const keyboard = useStore((s) => s.controllerKeyboard);
+  const occupied = useStore(controllerOccupied);
+  const active = keyboard?.enabled === true && !occupied;
+
+  const drag = useRef<{ id: string; pointerId: number; button: number; x: number; y: number; sentX: number; sentY: number; moved: boolean } | null>(null);
+  const movement = useRef<{ dx: number; dy: number; id: string } | null>(null);
+  const raf = useRef<number | null>(null);
+  const middlePressed = useRef(false);
+
+  const flushMove = () => {
+    if (raf.current !== null) cancelAnimationFrame(raf.current);
+    raf.current = null;
+    const pending = movement.current;
+    movement.current = null;
+    const current = drag.current;
+    if (!pending || current?.id !== pending.id) return;
+    if (pending.dx === current.sentX && pending.dy === current.sentY) return;
+    current.sentX = pending.dx;
+    current.sentY = pending.dy;
+    void api().request('pad.move', { dx: pending.dx, dy: pending.dy, dragId: pending.id }).catch(() => {});
+  };
+
+  const cancelDrag = () => {
+    middlePressed.current = false;
+    drag.current = null;
+    movement.current = null;
+    if (raf.current !== null) cancelAnimationFrame(raf.current);
+    raf.current = null;
+  };
+
+  useEffect(() => {
+    document.documentElement.classList.add('pad-window-root');
+    const prevBodyBg = document.body.style.background;
+    document.body.style.background = 'transparent';
+    window.addEventListener('blur', cancelDrag);
+    return () => {
+      document.documentElement.classList.remove('pad-window-root');
+      document.body.style.background = prevBodyBg;
+      window.removeEventListener('blur', cancelDrag);
+      cancelDrag();
+    };
+  }, []);
+
+  const onPointerDown = (event: React.PointerEvent<HTMLElement>) => {
+    if (event.button !== 0 && event.button !== 2) return;
+    event.preventDefault();
+    cancelDrag();
+    drag.current = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      pointerId: event.pointerId,
+      button: event.button,
+      x: event.screenX,
+      y: event.screenY,
+      sentX: 0,
+      sentY: 0,
+      moved: false,
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  const onPointerMove = (event: React.PointerEvent<HTMLElement>) => {
+    const current = drag.current;
+    if (!current || event.pointerId !== current.pointerId) return;
+    if (!(event.buttons & (current.button === 0 ? 1 : 2))) { cancelDrag(); return; }
+    const dx = event.screenX - current.x;
+    const dy = event.screenY - current.y;
+    if (!current.moved && Math.hypot(dx, dy) < 4) return;
+    current.moved = true;
+    movement.current = { dx, dy, id: current.id };
+    if (raf.current === null) raf.current = requestAnimationFrame(flushMove);
+  };
+
+  const onPointerUp = (event: React.PointerEvent<HTMLElement>) => {
+    const current = drag.current;
+    if (!current || event.pointerId !== current.pointerId || event.button !== current.button) return;
+    const dx = event.screenX - current.x;
+    const dy = event.screenY - current.y;
+    if (current.moved || Math.hypot(dx, dy) >= 4) {
+      current.moved = true;
+      movement.current = { dx, dy, id: current.id };
+    }
+    flushMove();
+    drag.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    if (!current.moved) {
+      if (current.button === 0) {
+        if (connected && !occupied && keyboard?.available) {
+          void api().request('controller.toggleKeyboard', {}).catch(() => {});
+        }
+      } else if (current.button === 2) {
+        void api().request('pad.resetPosition', {}).catch(() => {});
+      }
+    }
+  };
+
+  return (
+    <main
+      className={`pad-overlay-host ${active ? 'active' : 'standby'}`}
+      role="application"
+      aria-label="虚拟手柄悬浮窗"
+      data-testid="pad-overlay"
+      data-active={active}
+      data-occupied={occupied}
+      title="左键：控制 / 待机；右键拖动，单击复位；中键或 Ctrl+Esc 关闭；Esc 切换控制 / 待机"
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={cancelDrag}
+      onLostPointerCapture={cancelDrag}
+      onMouseDown={(event) => {
+        if (event.button === 1) {
+          event.preventDefault();
+          cancelDrag();
+          middlePressed.current = true;
+        }
+      }}
+      onMouseUp={(event) => {
+        if (event.button === 1 && middlePressed.current) {
+          event.preventDefault();
+          cancelDrag();
+          void api().request('controller.closeGamepad', {}).catch(() => {});
+        }
+      }}
+      onContextMenu={(event) => event.preventDefault()}
+    >
+      <JoyConPad output={connected ? output : null} running={connected && occupied} active={active} />
+    </main>
   );
 }
 
