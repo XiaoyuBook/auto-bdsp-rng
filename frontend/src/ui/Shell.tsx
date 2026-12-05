@@ -712,7 +712,7 @@ export function VirtualPad() {
   const on = useStore((s) => s.ui.pad);
   const connected = useStore((s) => s.connected);
   const savedKeymap = useStore((s) => s.keymap);
-  const output = useStore((s) => s.controllerOutput);
+  const output = useStore((s) => isDesktop ? null : s.controllerOutput);
   const occupied = useStore(controllerOccupied);
   const deviceConnected = useStore((s) => s.devices.easycon.status === 'connected');
   const keyboard = useStore((s) => s.controllerKeyboard);
@@ -735,10 +735,10 @@ export function VirtualPad() {
   const drag = useRef<{ pointerId: number; button: number; startX: number; startY: number; originX: number; originY: number; moved: boolean } | null>(null);
   const middleDown = useRef(false);
   const pressed = useRef(new Map<string, string>());
-  const queue = useRef(Promise.resolve());
-  const request = (action: () => Promise<void>) => {
+  const sendKey = (key: string, down: boolean) => {
     if (!isDesktop) return;
-    queue.current = queue.current.then(action).catch((err: unknown) => {
+    // The main process serializes device writes. Submit each edge while handling the DOM event.
+    void api().request('controller.key', { key, pressed: down }).catch((err: unknown) => {
       const state = getState();
       if (state.devices.easycon.status === 'connected' && !controllerOccupied(state)) toast(errorText(err), 'error');
     });
@@ -747,27 +747,20 @@ export function VirtualPad() {
   const press = (input: string, key: string) => {
     const state = getState();
     const keyboardInput = input.startsWith('key-');
-    if (!state.ui.pad || pressed.current.has(input) || !canSend(state) || (keyboardInput && !state.controllerKeyboard?.enabled)) return;
+    if (!state.ui.pad || pressed.current.has(input) || !canSend(state)
+      || (keyboardInput && (!state.controllerKeyboard?.enabled || !document.hasFocus()))) return;
     const held = [...pressed.current.values()].includes(key);
     pressed.current.set(input, key);
-    setDemoPressed([...pressed.current.values()]);
-    if (!held) request(async () => {
-      const current = getState();
-      if (current.ui.pad && canSend(current) && pressed.current.get(input) === key
-        && (!keyboardInput || (current.controllerKeyboard === state.controllerKeyboard && document.hasFocus()))) {
-        await api().request('controller.key', { key, pressed: true });
-      }
-    });
+    if (!isDesktop) setDemoPressed([...pressed.current.values()]);
+    if (!held) sendKey(key, true);
   };
   const lift = (input: string) => {
     const key = pressed.current.get(input);
     if (!key) return;
     pressed.current.delete(input);
     const held = [...pressed.current.values()];
-    setDemoPressed(held);
-    if (!held.includes(key)) request(async () => {
-      if (getState().ui.pad && canSend(getState())) await api().request('controller.key', { key, pressed: false });
-    });
+    if (!isDesktop) setDemoPressed(held);
+    if (!held.includes(key) && getState().ui.pad && canSend(getState())) sendKey(key, false);
   };
   const releaseInputs = (kind?: 'key-') => {
     for (const input of pressed.current.keys()) if (!kind || input.startsWith(kind)) lift(input);

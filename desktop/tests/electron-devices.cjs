@@ -73,6 +73,12 @@ async function testDevices({ main, ready, rpc, js, subscribe, waitFor, BrowserWi
   await gamepad.open();
   await gamepad.assertA(1);
   await resetEvents(main);
+  for (const type of ['keyDown', 'keyUp', 'keyDown', 'keyUp']) gamepad.send(type, 'H');
+  const homeOutput = () => js(main, `window.testEvents.filter(e => e.type === 'controller.output').map(e => e.buttons.includes('HOME'))`);
+  await waitFor(async () => (await homeOutput()).length >= 4, '双按 H 产生四次 HOME 状态变化');
+  assert.deepEqual(await homeOutput(), [true, false, true, false]);
+  console.log('PASS 主窗快速双按 H，模拟伊机控收到两组 HOME 按下和松开');
+  await resetEvents(main);
   await rpc(main, 'scripts.run', { path: script, text: 'B 35\nWAIT 60000\n' });
   await waitEvent(main, `e.type === 'script.state' && e.state.status === 'running' && e.state.line === 2`, '持有控制器的脚本进入 WAIT');
   await gamepad.waitKeyboard(false, 'occupied');

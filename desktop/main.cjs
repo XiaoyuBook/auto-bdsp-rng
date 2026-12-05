@@ -353,7 +353,11 @@ async function createServices() {
   gamepad = createGamepadNotify({ devices, userData, app, Notification, shell, safeStorage, nativeImage, frames, log, emit,
     canUseManual: () => activity.canAccept() && !activeRun && !manualStarting && !scripts.isExecuting?.() && !ocr.isBusy(),
     onStandby: () => scripts.request('scripts.record', { action: 'stop' }),
-    isAppFocused: () => Boolean(BrowserWindow.getFocusedWindow()) });
+    isAppFocused: () => {
+      // The primary renderer handles DOM key events. The standalone preview uses the native listener.
+      const focused = BrowserWindow.getFocusedWindow();
+      return Boolean(focused && focused !== preview);
+    } });
   padWindow = createPadWindow({
     BrowserWindow,
     screen,
@@ -765,6 +769,7 @@ app.whenReady().then(async () => {
   app.quit();
 });
 
+app.on('browser-window-focus', () => gamepad?.onWindowFocus());
 app.on('window-all-closed', () => { if (!exitAllowed) void beginShutdown(); });
 app.on('before-quit', event => {
   if (exitAllowed) return;

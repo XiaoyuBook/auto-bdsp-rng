@@ -109,7 +109,6 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
   let stopKeyboard;
   let keyboardEnabled = false;
   let sample = new Set();
-  let pendingSample = false;
   let manualQueue = Promise.resolve();
   let keyboardGeneration = 0;
   let manualGeneration = 0;
@@ -132,14 +131,17 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
   async function changeButton(source, key, pressed) {
     const other = source === rendererButtons ? keyboardButtons : rendererButtons;
     if (source.has(key) === pressed && source === keyboardButtons) return;
+    const generation = manualGeneration;
     if (!other.has(key)) await devices.request('controller.key', { key, pressed });
+    if (generation !== manualGeneration) return;
     if (pressed) source.add(key);
     else source.delete(key);
   }
 
   function release() {
-    return queueManual(async () => {
-      for (const key of sample) suppressed.add(key);
+    ++manualGeneration;
+    for (const key of sample) suppressed.add(key);
+    return queueManual(() => {
       rendererButtons.clear();
       keyboardButtons.clear();
       return devices.request('controller.release', {});
@@ -167,7 +169,6 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
   }
 
   function disableKeyboardForTakeover() {
-    ++manualGeneration;
     discardKeyboard();
     if (!takeover) {
       takeover = release().then(receipt => {
@@ -177,24 +178,39 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
     return takeover;
   }
 
+  function backgroundInputAllowed() {
+    return keyboardEnabled && !isAppFocused() && manualAvailable();
+  }
+
+  function keyboardFailed(error) {
+    discardKeyboard();
+    reportKeyboardError(release());
+    log?.({ source: 'easycon', level: 'warn', message: error.message });
+  }
+
   function updateSample(keys) {
     sample = keys;
-    if (pendingSample) return;
-    pendingSample = true;
+    for (const key of suppressed) if (!keys.has(key)) suppressed.delete(key);
+    if (!backgroundInputAllowed()) for (const key of keys) suppressed.add(key);
+    // Freeze this transition before joining the serial write queue. Later samples may
+    // already contain the next press (or release) by the time this one can be written.
+    const desired = new Set([...keys].filter(key => !suppressed.has(key)).map(key => mapping[key]));
+    const generation = manualGeneration;
     void queueManual(async () => {
-      pendingSample = false;
-      const current = sample;
-      for (const key of suppressed) if (!current.has(key)) suppressed.delete(key);
-      const canSend = keyboardEnabled && !isAppFocused() && manualAvailable();
-      if (!canSend) for (const key of current) suppressed.add(key);
-      const desired = new Set(canSend ? [...current].filter(key => !suppressed.has(key)).map(key => mapping[key]).filter(Boolean) : []);
-      const generation = keyboardGeneration;
-      for (const key of keyboardButtons) if (!desired.has(key)) await changeButton(keyboardButtons, key, false);
+      for (const key of keyboardButtons) {
+        if (generation !== manualGeneration) return;
+        if (!desired.has(key)) await changeButton(keyboardButtons, key, false);
+      }
       for (const key of desired) {
-        if (generation !== keyboardGeneration || !keyboardEnabled || isAppFocused() || !manualAvailable()) break;
+        if (generation !== manualGeneration || !backgroundInputAllowed()) return;
         await changeButton(keyboardButtons, key, true);
       }
-    }).catch(() => { keyboardButtons.clear(); });
+    }).catch(error => { if (generation === manualGeneration) keyboardFailed(error); });
+  }
+
+  function onWindowFocus() {
+    // A held key no longer produces samples. Don't wait for another keystroke to neutralize it.
+    if (stopKeyboard) reportKeyboardError(release());
   }
 
   function enableKeyboard(enabled = true) {
@@ -223,9 +239,7 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
         if (toggle) reportKeyboardError(toggleKeyboard());
       }, error => {
         if (generation !== keyboardGeneration) return;
-        discardKeyboard();
-        void release().catch(() => {});
-        log?.({ source: 'easycon', level: 'warn', message: error.message });
+        keyboardFailed(error);
       });
     }
     for (const key of sample) suppressed.add(key);
@@ -237,7 +251,6 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
   }
 
   function standby({ keepShortcuts = false } = {}) {
-    ++manualGeneration;
     if (keepShortcuts) setKeyboardActive(false);
     else discardKeyboard();
     if (!standbyCleanup) {
@@ -264,6 +277,7 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
 
   function onDeviceLost(role) {
     if (role === 'controller') {
+      ++manualGeneration;
       discardKeyboard();
       rendererButtons.clear();
       keyboardButtons.clear();
@@ -443,7 +457,7 @@ function createGamepadNotify({ devices, userData, app, Notification, shell, fetc
     finally { await qq.close(); }
   }
 
-  return { request, release, disableKeyboardForTakeover, onDeviceLost, onEvent, close };
+  return { request, release, disableKeyboardForTakeover, onWindowFocus, onDeviceLost, onEvent, close };
 }
 
 module.exports = { createGamepadNotify };
