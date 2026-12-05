@@ -1,0 +1,18 @@
+[package]
+name = "ecs_runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+specta = [
+    "dep:specta",
+    "ecs_assets/specta",
+]
+
+[dependencies]
+ecs_assets = { path = "../ecs_assets" }
+serde.workspace = true
+specta = { workspace = true, optional = true }

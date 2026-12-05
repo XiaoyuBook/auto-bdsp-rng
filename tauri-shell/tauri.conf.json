@@ -1,0 +1,14 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Auto BDSP RNG",
+  "version": "0.1.0",
+  "identifier": "org.xiaoyubook.auto-bdsp-rng",
+  "build": { "frontendDist": "bootstrap" },
+  "app": {
+    "windows": [{ "title": "Auto BDSP RNG · Tauri", "width": 800, "height": 600 }]
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["../docs/assets/app-icon.ico", "../docs/assets/app-icon.png"]
+  }
+}

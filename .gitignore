@@ -18,3 +18,9 @@ docs/superpowers/
 .claude/
 AGENT_PROJECT_CONTEXT.md
 start_latest_app.cmd
+
+# Rust / Tauri 编译产物
+/target/
+/crates/target/
+/tauri-shell/target/
+/tauri-shell/gen/schemas/

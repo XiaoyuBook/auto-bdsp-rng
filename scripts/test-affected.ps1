@@ -1,0 +1,132 @@
+﻿[CmdletBinding()]
+param(
+    [AllowEmptyCollection()]
+    [string[]]$ChangedFiles,
+    [string[]]$PublicContract = @(),
+    [switch]$DryRun,
+    [switch]$Full
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+# 每个模块的契约消费者和无头场景。内部位置改变行为时用 -PublicContract 显式扩测。
+$contracts = [ordered]@{
+    video_hub = @{ Consumers = @('vision_ops', 'bdsp_actions', 'bdsp_core_gateway'); Scenarios = @('b_hunt', 'c_tid', 'd_script') }
+    controller_port = @{ Consumers = @('bdsp_actions', 'bdsp_core_gateway'); Scenarios = @('a_core') }
+    vision_ops = @{ Consumers = @('bdsp_actions', 'bdsp_core_gateway'); Scenarios = @('b_hunt', 'c_tid', 'd_script') }
+    ecs_assets = @{ Consumers = @('ecs_runtime', 'bdsp_core_gateway'); Scenarios = @('d_script') }
+    table_and_logs = @{ Consumers = @('bdsp_ledger', 'bdsp_core_gateway'); Scenarios = @('b_hunt', 'c_tid') }
+    arbiter = @{ Consumers = @('bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('b_hunt', 'c_tid') }
+    ecs_runtime = @{ Consumers = @('bdsp_actions', 'bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('b_hunt', 'c_tid', 'd_script') }
+    notifier = @{ Consumers = @('bdsp_core_gateway'); Scenarios = @('b_hunt') }
+    bdsp_rng = @{ Consumers = @('bdsp_actions', 'bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('b_hunt', 'c_tid') }
+    bdsp_config_store = @{ Consumers = @('bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('b_hunt', 'c_tid') }
+    bdsp_actions = @{ Consumers = @('bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('a_core', 'b_hunt', 'c_tid') }
+    bdsp_automation = @{ Consumers = @('bdsp_core_gateway'); Scenarios = @('b_hunt', 'c_tid') }
+    bdsp_ledger = @{ Consumers = @('bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('b_hunt', 'c_tid') }
+    bdsp_core_gateway = @{ Consumers = @(); Scenarios = @('b_hunt', 'c_tid', 'd_script') }
+    core_scenarios = @{ Consumers = @(); Scenarios = @() }
+}
+$packages = [System.Collections.Generic.HashSet[string]]::new()
+$scenarios = [System.Collections.Generic.HashSet[string]]::new()
+$checkCore = $Full.IsPresent
+$allCore = $Full.IsPresent
+$checkShell = $Full.IsPresent
+$checkWindows = $Full.IsPresent
+$offline = $Full.IsPresent
+
+function Add-ContractTests([string]$Name) {
+    if (-not $contracts.Contains($Name)) { throw "Unknown Rust crate: $Name" }
+    [void]$packages.Add($Name)
+    foreach ($consumer in $contracts[$Name].Consumers) { [void]$packages.Add($consumer) }
+    foreach ($scenario in $contracts[$Name].Scenarios) { [void]$scenarios.Add($scenario) }
+}
+
+function Invoke-CargoTestPlan([string[]]$CargoArguments) {
+    Write-Host ('cargo ' + ($CargoArguments -join ' '))
+    if (-not $DryRun) {
+        & cargo @CargoArguments
+        if ($LASTEXITCODE -ne 0) { throw "Cargo failed with exit code $LASTEXITCODE." }
+    }
+}
+
+Push-Location -LiteralPath $root
+try {
+    if (-not $Full -and -not $PSBoundParameters.ContainsKey('ChangedFiles')) {
+        # HEAD 对比同时覆盖已暂存和未暂存改动。未跟踪文件来自第二条命令。
+        $tracked = & git -c core.quotepath=false diff --name-only --no-renames HEAD --
+        if ($LASTEXITCODE -ne 0) { throw 'Could not read Git diff.' }
+        $untracked = & git -c core.quotepath=false ls-files --others --exclude-standard
+        if ($LASTEXITCODE -ne 0) { throw 'Could not list untracked files.' }
+        $ChangedFiles = @($tracked) + @($untracked)
+    }
+
+    foreach ($name in $PublicContract) { Add-ContractTests $name; $checkCore = $true }
+    foreach ($path in $ChangedFiles) {
+        $file = $path -replace '\\', '/' -replace '^\./', ''
+        if ($file -in @('rust-toolchain.toml', 'scripts/test-affected.ps1', 'scripts/check-rust-architecture.ps1', '.github/workflows/rust-tauri-ci.yml')) {
+            $checkCore = $allCore = $checkShell = $true
+        } elseif ($file -match '^crates/(Cargo\.(?:toml|lock)$|test_corpus/)') {
+            $checkCore = $allCore = $true
+        } elseif ($file -match '^crates/([^/]+)/(.+)$' -and $contracts.Contains($Matches[1])) {
+            $checkCore = $true
+            $crate = $Matches[1]
+            $relative = $Matches[2]
+            if ($crate -eq 'core_scenarios' -and $relative -match '^tests/(a_core|b_hunt|c_tid|d_script)\.rs$') {
+                [void]$scenarios.Add($Matches[1])
+            } elseif ($relative -match '^(Cargo\.toml$|src/(?:lib\.rs$|(?:public|api|contracts?|types|protocol)(?:/|\.rs$)))') {
+                Add-ContractTests $crate
+            } else {
+                [void]$packages.Add($crate)
+            }
+        } elseif ($file -eq 'frontend/src/contract/generated/core-contract.ts') {
+            $checkCore = $true
+            [void]$packages.Add('bdsp_core_gateway')
+        } elseif ($file -match '^(?:tauri-shell/|docs/assets/app-icon\.(?:ico|png)$)') {
+            $checkShell = $true
+            if ($file -match '(keyboard|hook|focus|manual[_-]?input)') {
+                $checkWindows = $checkCore = $true
+                [void]$scenarios.Add('a_core')
+            }
+        }
+    }
+
+    if ($checkCore) {
+        $auditArgs = @{}
+        if ($offline) { $auditArgs.Offline = $true }
+        $suffix = if ($offline) { ' -Offline' } else { '' }
+        Write-Host ('.\scripts\check-rust-architecture.ps1' + $suffix)
+        if (-not $DryRun) { & (Join-Path $PSScriptRoot 'check-rust-architecture.ps1') @auditArgs }
+    }
+
+    $coreArgs = @('test', '--manifest-path', 'crates/Cargo.toml', '--locked')
+    if ($offline) { $coreArgs += '--offline' }
+    if ($allCore) {
+        Invoke-CargoTestPlan ($coreArgs + @('--workspace', '--all-features'))
+    } else {
+        foreach ($crate in $contracts.Keys) {
+            if (-not $packages.Contains($crate)) { continue }
+            $arguments = $coreArgs + @('-p', $crate)
+            if ($crate -eq 'bdsp_core_gateway') { $arguments += @('--features', 'specta') }
+            Invoke-CargoTestPlan $arguments
+        }
+        if (-not $packages.Contains('core_scenarios')) {
+            $names = [ordered]@{ a_core = 'A-core'; b_hunt = 'B'; c_tid = 'C'; d_script = 'D' }
+            foreach ($group in $names.Keys) {
+                if ($scenarios.Contains($group)) {
+                    Write-Host ('Scenario ' + $names[$group])
+                    Invoke-CargoTestPlan ($coreArgs + @('-p', 'core_scenarios', '--test', $group))
+                }
+            }
+        }
+    }
+    if ($checkShell) {
+        $shellArgs = @('check', '--manifest-path', 'tauri-shell/Cargo.toml', '--locked')
+        if ($offline) { $shellArgs += '--offline' }
+        Invoke-CargoTestPlan $shellArgs
+    }
+    if ($checkWindows) { Write-Host 'Scenario A-win requires interactive Windows acceptance.' }
+    if (-not ($checkCore -or $checkShell)) { Write-Host 'No Rust/Tauri tests selected.' }
+} finally {
+    Pop-Location
+}

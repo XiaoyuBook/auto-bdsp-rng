@@ -21,6 +21,8 @@ interface Backend {
 - `static.progress` 在终态发出 `done`，可用 `error` 或 `cancelled` 区分失败和主动取消。`static.page` 对完成任务进行全量排序、分页与前缀定位。结果上限为 500 万条，超过上限会返回失败终态。
 - `static.export` 通过系统保存框导出该任务按 Adv 排序的全部结果。取消返回 `{ cancelled: true }`。导出写入完成后才替换目标文件。
 
+Rust 迁移的首批快照切片由 Specta 生成到 [`core-contract.ts`](./src/contract/generated/core-contract.ts)。它描述新宿主的 `CoreSnapshot`。每个切片的 `seq` 是独立的十进制字符串，用 `BigInt(seq)` 与同会话、同切片的序号比较。窗口先订阅并暂存增量，再取快照，丢弃已包含的事件。现有 `Backend` 仍由上文的入口提供。[生成与校验命令](../crates/README.md#重新生成-typescript-契约)
+
 ## 1. 基本原则
 
 - **业务结果以后端事件为准。** 前端只做两件本地的事：倒计时插值和停止中的过渡显示。已停止、已取名、候选、Seed、Adv 都要以后端事件为准。

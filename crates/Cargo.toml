@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = [
+    "video_hub",
+    "controller_port",
+    "vision_ops",
+    "ecs_assets",
+    "table_and_logs",
+    "arbiter",
+    "ecs_runtime",
+    "notifier",
+    "bdsp_rng",
+    "bdsp_config_store",
+    "bdsp_actions",
+    "bdsp_automation",
+    "bdsp_ledger",
+    "bdsp_core_gateway",
+    "core_scenarios",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+specta = { version = "=2.0.0-rc.28", features = ["derive"] }
+specta-serde = "=0.0.15"
+specta-typescript = "=0.0.15"

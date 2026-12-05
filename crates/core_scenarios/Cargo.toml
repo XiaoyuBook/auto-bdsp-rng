@@ -1,0 +1,23 @@
+[package]
+name = "core_scenarios"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+video_hub = { path = "../video_hub" }
+controller_port = { path = "../controller_port" }
+vision_ops = { path = "../vision_ops" }
+ecs_assets = { path = "../ecs_assets" }
+table_and_logs = { path = "../table_and_logs" }
+arbiter = { path = "../arbiter" }
+ecs_runtime = { path = "../ecs_runtime" }
+notifier = { path = "../notifier" }
+bdsp_rng = { path = "../bdsp_rng" }
+bdsp_config_store = { path = "../bdsp_config_store" }
+bdsp_actions = { path = "../bdsp_actions" }
+bdsp_automation = { path = "../bdsp_automation" }
+bdsp_ledger = { path = "../bdsp_ledger" }
+bdsp_core_gateway = { path = "../bdsp_core_gateway" }

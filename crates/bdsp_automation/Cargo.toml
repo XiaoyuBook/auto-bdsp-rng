@@ -1,0 +1,15 @@
+[package]
+name = "bdsp_automation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bdsp_actions = { path = "../bdsp_actions" }
+bdsp_rng = { path = "../bdsp_rng" }
+bdsp_config_store = { path = "../bdsp_config_store" }
+bdsp_ledger = { path = "../bdsp_ledger" }
+ecs_runtime = { path = "../ecs_runtime" }
+arbiter = { path = "../arbiter" }
