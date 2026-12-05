@@ -67,11 +67,8 @@ impl FrozenScript {
     ) -> Result<(), WorkflowFailure> {
         ctx.check()?;
         let program = (*self.program).clone();
-        let mut labels = VisionLabelEvaluator::new(
-            ctx.frame_hub.as_ref(),
-            ctx.expected_video_gen,
-            &self.labels,
-        );
+        let mut labels =
+            VisionLabelEvaluator::new(ctx.frame_hub.as_ref(), ctx.expected_video_gen, &self.labels);
         if let Some(ocr) = ctx.ocr {
             labels = labels.with_ocr(ocr.as_ref());
         }
@@ -79,10 +76,18 @@ impl FrozenScript {
             check()?;
         }
         let lease = ctx.lease()?;
-        let mut gamepad = GuardedGamepad { ctx, inner: LeaseGamepadSink::new(lease) };
+        let mut gamepad = GuardedGamepad {
+            ctx,
+            inner: LeaseGamepadSink::new(lease),
+        };
         let mut runtime = ScriptRuntime::new(
-            ctx.permit.run_id(), program, ScriptClock(ctx), &mut gamepad, &mut labels,
-        ).with_before_first_input(|location| {
+            ctx.permit.run_id(),
+            program,
+            ScriptClock(ctx),
+            &mut gamepad,
+            &mut labels,
+        )
+        .with_before_first_input(|location| {
             ctx.check().map_err(adapter_failure)?;
             if let Some(check) = before_first_input.as_mut() {
                 check(location)?;
@@ -125,9 +130,15 @@ impl FrozenScript {
 fn fixed_wait_frames(text: &str) -> Result<u64, WorkflowFailure> {
     for line in text.lines() {
         let code = line.split('#').next().unwrap_or_default();
-        let Some((key, value)) = code.split_once('=') else { continue; };
+        let Some((key, value)) = code.split_once('=') else {
+            continue;
+        };
         if key.trim() == "_闪帧" {
-            return value.trim().parse::<u64>().ok().filter(|value| *value <= 1_000_000)
+            return value
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|value| *value <= 1_000_000)
                 .ok_or_else(|| WorkflowFailure::script("_闪帧 必须是 0 至 1000000 的固定整数"));
         }
     }
@@ -136,7 +147,9 @@ fn fixed_wait_frames(text: &str) -> Result<u64, WorkflowFailure> {
 
 struct ScriptClock<'a, 'ctx>(&'a AutomationContext<'ctx>);
 impl RuntimeClock for ScriptClock<'_, '_> {
-    fn now_ms(&self) -> u64 { self.0.clock.now_ms() }
+    fn now_ms(&self) -> u64 {
+        self.0.clock.now_ms()
+    }
 }
 
 struct GuardedGamepad<'a, 'ctx> {
@@ -150,7 +163,10 @@ fn adapter_failure(error: WorkflowFailure) -> AdapterError {
         StopCode::User | StopCode::UserStopped => "USER_STOPPED",
         _ => "SCRIPT_ERROR",
     };
-    AdapterError { code: code.into(), message: error.message }
+    AdapterError {
+        code: code.into(),
+        message: error.message,
+    }
 }
 
 impl GamepadSink for GuardedGamepad<'_, '_> {
@@ -164,7 +180,11 @@ impl GamepadSink for GuardedGamepad<'_, '_> {
         self.inner.neutral_for_pause()
     }
 
-    fn release_after_run(&mut self, attempted_input: bool, neutral: bool) -> Result<(), AdapterError> {
+    fn release_after_run(
+        &mut self,
+        attempted_input: bool,
+        neutral: bool,
+    ) -> Result<(), AdapterError> {
         // 即使已经取消，也让原租约完成清理。首次输入被拒绝会静默释放。
         self.inner.release_after_run(attempted_input, neutral)
     }

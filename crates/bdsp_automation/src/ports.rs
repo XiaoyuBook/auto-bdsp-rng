@@ -1,25 +1,45 @@
 //! 自动流程与设备、计时、账本和宿主事件的边界。
 
-use std::{fmt, sync::Arc, time::{Duration, Instant}};
+use std::{
+    fmt,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use arbiter::{AutomationRunSlot, CancelToken, Clock, NeutralReceipt, RunPermit};
 use bdsp_actions::{
     controller_port::{ControllerError, ControllerLease, ControllerPort},
     timing::{ActionClock, ActionContext, ActionError, CancelCheck, FrameCursor, frame_image},
     video_hub::{FrameHub, VideoError},
-    vision_ops::{ocr::OcrEngine, pixel::{Rect, encode_png}},
+    vision_ops::{
+        ocr::OcrEngine,
+        pixel::{Rect, encode_png},
+    },
     zoom::{ZoomError, detect_zoom_overlay, recover_zoom_overlay},
 };
 use bdsp_config_store::configs::{LoopMode, StartPoint};
-use bdsp_ledger::{Candidate, ControllerNeutral, FrameSnapshot, LedgerError, NeutralStatus, Phase, Progress, RoundFrozen, RoundKey, RoundOutcome, RoundSummary, RunLedger, StopCode, StopReport, TaskKind, TimelineItem};
+use bdsp_ledger::{
+    Candidate, ControllerNeutral, FrameSnapshot, LedgerError, NeutralStatus, Phase, Progress,
+    RoundFrozen, RoundKey, RoundOutcome, RoundSummary, RunLedger, StopCode, StopReport, TaskKind,
+    TimelineItem,
+};
 
 /// 采集进度的用途。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CaptureWireMode { Seed, Tid, Correction }
+pub enum CaptureWireMode {
+    Seed,
+    Tid,
+    Correction,
+}
 
 /// 搜索快照的产生原因。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SearchSnapshotKind { Initial, Refilter, Reseed, Legacy }
+pub enum SearchSnapshotKind {
+    Initial,
+    Refilter,
+    Reseed,
+    Legacy,
+}
 
 /// 可投影到桌面契约的候选表元数据。时间为 Unix epoch 毫秒，推进量为帧。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,7 +63,14 @@ pub struct SearchSnapshotWire {
 
 /// 取名完成、双时钟门禁或可选屏幕复核的结果。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NamingStatus { Done, SkippedLate, Failed, Verified, Mismatch, Unreadable }
+pub enum NamingStatus {
+    Done,
+    SkippedLate,
+    Failed,
+    Verified,
+    Mismatch,
+    Unreadable,
+}
 
 /// 取名结果。推进量单位为帧，等待时间单位为毫秒，OCR 文本保留前导零。
 #[derive(Clone, Debug, PartialEq)]
@@ -62,24 +89,85 @@ pub struct NamingResultWire {
 /// 与账本提交顺序一致的运行增量，由网关投影到桌面契约。
 #[derive(Clone, Debug)]
 pub enum WorkflowEvent {
-    RunPreparing { run_id: String, kind: TaskKind, start_point: StartPoint, loop_mode: LoopMode, started_at: u64, video_gen: u64, controller_gen: u64 },
-    RunStarted { run_id: String, kind: TaskKind, start_point: StartPoint, loop_mode: LoopMode, started_at: u64 },
-    RoundStarted { summary: Arc<RoundSummary> },
-    RoundUpdated { summary: Arc<RoundSummary> },
-    PhaseChanged { key: RoundKey, phase: Phase, label: String, attempt: Option<u32>, of: Option<u32> },
-    CaptureProgress { key: RoundKey, done: u32, total: u32, mode: CaptureWireMode },
-    SearchSnapshotPublished { snapshot: SearchSnapshotWire },
-    TargetLocked { key: RoundKey, candidate: Candidate, researched: bool, snapshot_id: String },
-    TargetCleared { key: RoundKey },
-    ProgressUpdated { progress: Progress },
-    ProgressCleared { run_id: String },
-    TimelineAppended { item: TimelineItem },
-    NamingFinished { result: NamingResultWire },
-    TidRowsPublished { key: RoundKey, total: usize, matches: Vec<u64> },
-    DelayEstimateChanged { species: u16, next_estimate: u32, reason: String },
-    RunStopping { run_id: String, by_user: bool },
-    RunReleasing { run_id: String },
-    RunStopped { report: Arc<StopReport> },
+    RunPreparing {
+        run_id: String,
+        kind: TaskKind,
+        start_point: StartPoint,
+        loop_mode: LoopMode,
+        started_at: u64,
+        video_gen: u64,
+        controller_gen: u64,
+    },
+    RunStarted {
+        run_id: String,
+        kind: TaskKind,
+        start_point: StartPoint,
+        loop_mode: LoopMode,
+        started_at: u64,
+    },
+    RoundStarted {
+        summary: Arc<RoundSummary>,
+    },
+    RoundUpdated {
+        summary: Arc<RoundSummary>,
+    },
+    PhaseChanged {
+        key: RoundKey,
+        phase: Phase,
+        label: String,
+        attempt: Option<u32>,
+        of: Option<u32>,
+    },
+    CaptureProgress {
+        key: RoundKey,
+        done: u32,
+        total: u32,
+        mode: CaptureWireMode,
+    },
+    SearchSnapshotPublished {
+        snapshot: SearchSnapshotWire,
+    },
+    TargetLocked {
+        key: RoundKey,
+        candidate: Candidate,
+        researched: bool,
+        snapshot_id: String,
+    },
+    TargetCleared {
+        key: RoundKey,
+    },
+    ProgressUpdated {
+        progress: Progress,
+    },
+    ProgressCleared {
+        run_id: String,
+    },
+    TimelineAppended {
+        item: TimelineItem,
+    },
+    NamingFinished {
+        result: NamingResultWire,
+    },
+    TidRowsPublished {
+        key: RoundKey,
+        total: usize,
+        matches: Vec<u64>,
+    },
+    DelayEstimateChanged {
+        species: u16,
+        next_estimate: u32,
+        reason: String,
+    },
+    RunStopping {
+        run_id: String,
+        by_user: bool,
+    },
+    RunReleasing {
+        run_id: String,
+    },
+    RunStopped {
+        report: Arc<StopReport>,
+    },
 }
 
 /// 同步、线程安全的运行事件出口。回调应快速返回。
@@ -106,7 +194,10 @@ pub struct WorkflowFailure {
 
 impl WorkflowFailure {
     pub fn new(code: StopCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self {
+            code,
+            message: message.into(),
+        }
     }
 
     pub fn script(error: impl fmt::Display) -> Self {
@@ -115,13 +206,18 @@ impl WorkflowFailure {
 }
 
 impl fmt::Display for WorkflowFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.message) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 impl std::error::Error for WorkflowFailure {}
 
 impl From<ControllerError> for WorkflowFailure {
     fn from(error: ControllerError) -> Self {
-        if matches!(error, ControllerError::ControllerLost | ControllerError::LeaseExpired) {
+        if matches!(
+            error,
+            ControllerError::ControllerLost | ControllerError::LeaseExpired
+        ) {
             Self::new(StopCode::DeviceLost, error.to_string())
         } else {
             Self::script(error)
@@ -130,7 +226,10 @@ impl From<ControllerError> for WorkflowFailure {
 }
 impl From<VideoError> for WorkflowFailure {
     fn from(error: VideoError) -> Self {
-        if matches!(error, VideoError::FrameExpired | VideoError::SourceLost | VideoError::WindowClosed) {
+        if matches!(
+            error,
+            VideoError::FrameExpired | VideoError::SourceLost | VideoError::WindowClosed
+        ) {
             Self::new(StopCode::DeviceLost, error.to_string())
         } else {
             Self::script(error)
@@ -148,11 +247,23 @@ impl From<ActionError> for WorkflowFailure {
     }
 }
 impl From<LedgerError> for WorkflowFailure {
-    fn from(error: LedgerError) -> Self { Self::script(error) }
+    fn from(error: LedgerError) -> Self {
+        Self::script(error)
+    }
 }
 
 /// 回放可推进单调时钟并发布到期帧。允许提前醒来，并应响应取消。
 pub type AutomationSleeper<'a> = dyn Fn(Duration, &CancelToken) + Send + Sync + 'a;
+
+/// 桌面流程使用的视频采集单调时钟。当前视频端口提供毫秒精度。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VideoClock;
+
+impl Clock for VideoClock {
+    fn now_ms(&self) -> u64 {
+        bdsp_actions::video_hub::monotonic_ms()
+    }
+}
 
 /// 每次运行注入的端口。视频采集与 `clock` 必须共享时间原点。
 /// `video_generation` 只读取连接状态，使默认 TID 校验路径无需请求画面。
@@ -185,13 +296,18 @@ impl AutomationContext<'_> {
             || controller.connection_generation != self.expected_controller_gen
             || controller.baud_rate.is_none()
         {
-            return Err(WorkflowFailure::new(StopCode::DeviceLost, "运行绑定的设备已经断开或换代"));
+            return Err(WorkflowFailure::new(
+                StopCode::DeviceLost,
+                "运行绑定的设备已经断开或换代",
+            ));
         }
         Ok(())
     }
 
     /// 相同单调原点的秒数，保留微秒精度用于触发帧比较。
-    pub fn now_sec(&self) -> f64 { self.clock.now_us() as f64 / 1_000_000.0 }
+    pub fn now_sec(&self) -> f64 {
+        self.clock.now_us() as f64 / 1_000_000.0
+    }
 
     /// 等待指定毫秒，期间轮询取消和设备代数。
     pub fn wait_ms(&self, millis: u64) -> Result<(), WorkflowFailure> {
@@ -205,7 +321,9 @@ impl AutomationContext<'_> {
     }
 
     /// 将同一时钟、取消及代数门禁桥接给单步动作。
-    pub fn action_context(&self) -> ActionContext<'_> { ActionContext::new(self, self) }
+    pub fn action_context(&self) -> ActionContext<'_> {
+        ActionContext::new(self, self)
+    }
 
     /// 获取动作租约并完成接管归中。等待握手后重新核验代数和取消。
     pub fn lease(&self) -> Result<ControllerLease, WorkflowFailure> {
@@ -213,7 +331,10 @@ impl AutomationContext<'_> {
         let lease = self.controller.acquire()?;
         if lease.token().connection_generation != self.expected_controller_gen {
             let _ = lease.release_neutral();
-            return Err(WorkflowFailure::new(StopCode::DeviceLost, "控制器接管期间换代"));
+            return Err(WorkflowFailure::new(
+                StopCode::DeviceLost,
+                "控制器接管期间换代",
+            ));
         }
         if let Err(error) = self.check() {
             let _ = lease.release_neutral();
@@ -225,15 +346,25 @@ impl AutomationContext<'_> {
     /// 轮前检测并恢复 Switch 缩放。OCR 未配置时跳过；在当前代缺帧时由后续采集处理。
     pub fn recover_zoom(&self) -> Result<(), WorkflowFailure> {
         self.check()?;
-        let Some(ocr) = self.ocr else { return Ok(()); };
+        let Some(ocr) = self.ocr else {
+            return Ok(());
+        };
         let lease = self.lease()?;
         let mut cursor = FrameCursor::new(self.frame_hub.as_ref(), self.expected_video_gen);
-        let result = recover_zoom_overlay(self.action_context(), &mut cursor, &lease, 1_000,
-            |frame| detect_zoom_overlay(frame, ocr.as_ref()));
+        let result =
+            recover_zoom_overlay(self.action_context(), &mut cursor, &lease, 1_000, |frame| {
+                detect_zoom_overlay(frame, Some(ocr.as_ref()))
+            });
         let released = lease.release_neutral();
         self.check()?;
         match result {
-            Ok(_) | Err(ZoomError::Action(ActionError::TimedOut | ActionError::Video(VideoError::NoFrames))) => { released?; Ok(()) }
+            Ok(_)
+            | Err(ZoomError::Action(
+                ActionError::TimedOut | ActionError::Video(VideoError::NoFrames),
+            )) => {
+                released?;
+                Ok(())
+            }
             Err(ZoomError::Action(error)) => Err(error.into()),
             Err(error) => Err(WorkflowFailure::script(error)),
         }
@@ -245,54 +376,108 @@ impl AutomationContext<'_> {
         let frame = self.frame_hub.latest(self.expected_video_gen)?;
         let frame_age = self.clock.now_ms().saturating_sub(frame.captured_at_ms);
         let captured_at = (self.wall_now_ms)().saturating_sub(frame_age);
-        let image = frame_image(&frame)?.crop_rgba(Rect { x: 0, y: 0, width: frame.width, height: frame.height }).map_err(WorkflowFailure::script)?;
+        let image = frame_image(&frame)?
+            .crop_rgba(Rect {
+                x: 0,
+                y: 0,
+                width: frame.width,
+                height: frame.height,
+            })
+            .map_err(WorkflowFailure::script)?;
         let bytes = encode_png(&image).map_err(WorkflowFailure::script)?;
         self.check()?;
         let snapshot = FrameSnapshot::from_png(captured_at, bytes)
             .ok_or_else(|| WorkflowFailure::script("现场 PNG 编码为空"))?;
-        self.ledger.preserve_frame(key, snapshot)?;
+        self.ledger.preserve_frame(key, Arc::new(snapshot))?;
         Ok(())
     }
 
     /// 签发后的准备阶段转运行阶段。失败时调用方应调用 `abort_run` 排空槽位。
     pub fn start_run(&self, info: RunInfo) -> Result<(), WorkflowFailure> {
-        let RunInfo { kind, start_point, loop_mode, started_at } = info;
+        let RunInfo {
+            kind,
+            start_point,
+            loop_mode,
+            started_at,
+        } = info;
         let run_id = self.permit.run_id();
-        self.sink.on_event(WorkflowEvent::RunPreparing { run_id: run_id.into(), kind, start_point, loop_mode, started_at, video_gen: self.expected_video_gen, controller_gen: self.expected_controller_gen });
+        self.sink.on_event(WorkflowEvent::RunPreparing {
+            run_id: run_id.into(),
+            kind,
+            start_point,
+            loop_mode,
+            started_at,
+            video_gen: self.expected_video_gen,
+            controller_gen: self.expected_controller_gen,
+        });
         self.check()?;
         if !self.slot.mark_running(self.permit) {
-            return Err(WorkflowFailure::new(StopCode::UserStopped, "主槽未进入运行状态"));
+            return Err(WorkflowFailure::new(
+                StopCode::UserStopped,
+                "主槽未进入运行状态",
+            ));
         }
-        self.sink.on_event(WorkflowEvent::RunStarted { run_id: run_id.into(), kind, start_point, loop_mode, started_at });
+        self.sink.on_event(WorkflowEvent::RunStarted {
+            run_id: run_id.into(),
+            kind,
+            start_point,
+            loop_mode,
+            started_at,
+        });
         Ok(())
     }
 
     /// 锁定轮次参数并发布相同快照。时间由注入的墙钟提供。
-    pub fn start_round(&self, key: &RoundKey, kind: TaskKind, phase: Phase, frozen: RoundFrozen) -> Result<(), WorkflowFailure> {
-        self.ledger.start_round(key.clone(), kind, phase, (self.wall_now_ms)(), frozen)?;
+    pub fn start_round(
+        &self,
+        key: &RoundKey,
+        kind: TaskKind,
+        phase: Phase,
+        frozen: RoundFrozen,
+    ) -> Result<(), WorkflowFailure> {
+        self.ledger
+            .start_round(key.clone(), kind, phase, (self.wall_now_ms)(), frozen)?;
         let view = self.ledger.snapshot();
-        let round = view.round(key).ok_or_else(|| WorkflowFailure::script("新轮次未写入账本"))?;
-        self.sink.on_event(WorkflowEvent::RoundStarted { summary: round.summary.clone() });
+        let round = view
+            .round(key)
+            .ok_or_else(|| WorkflowFailure::script("新轮次未写入账本"))?;
+        self.sink.on_event(WorkflowEvent::RoundStarted {
+            summary: round.summary.clone(),
+        });
         Ok(())
     }
 
     /// 同时更新账本阶段与推送阶段标签。
     pub fn phase(&self, key: &RoundKey, phase: Phase, label: &str) -> Result<(), WorkflowFailure> {
         self.ledger.set_phase(key, phase)?;
-        self.sink.on_event(WorkflowEvent::PhaseChanged { key: key.clone(), phase, label: label.into(), attempt: None, of: None });
+        self.sink.on_event(WorkflowEvent::PhaseChanged {
+            key: key.clone(),
+            phase,
+            label: label.into(),
+            attempt: None,
+            of: None,
+        });
         Ok(())
     }
 
     /// 从账本推送轮次的最新摘要。
     pub fn round_updated(&self, key: &RoundKey) {
         if let Some(round) = self.ledger.snapshot().round(key) {
-            self.sink.on_event(WorkflowEvent::RoundUpdated { summary: round.summary.clone() });
+            self.sink.on_event(WorkflowEvent::RoundUpdated {
+                summary: round.summary.clone(),
+            });
         }
     }
 
     /// 归档本轮，保留运行槽位供下一轮继续。
-    pub fn finish_round(&self, key: &RoundKey, outcome: RoundOutcome) -> Result<(), WorkflowFailure> {
-        let summary = self.ledger.finish_round(key, (self.wall_now_ms)(), outcome)?;
+    pub fn finish_round(
+        &self,
+        key: &RoundKey,
+        outcome: RoundOutcome,
+    ) -> Result<(), WorkflowFailure> {
+        let summary = self
+            .ledger
+            .finish_round(key, (self.wall_now_ms)(), outcome)?;
         self.sink.on_event(WorkflowEvent::RoundUpdated { summary });
         Ok(())
     }
@@ -303,45 +488,86 @@ impl AutomationContext<'_> {
     }
 
     /// 排空后提交停机报告与最终轮次。宿主归中计划应只接管未释放的输入，避免保护停机后追加报文。
-    pub fn finish_run(&self, key: &RoundKey, outcome: RoundOutcome, mut report: StopReport) -> Result<Arc<StopReport>, WorkflowFailure> {
+    pub fn finish_run(
+        &self,
+        key: &RoundKey,
+        outcome: RoundOutcome,
+        mut report: StopReport,
+    ) -> Result<Arc<StopReport>, WorkflowFailure> {
         if report.key != *key || key.run_id != self.permit.run_id() {
             return Err(WorkflowFailure::script("停机报告不属于当前运行轮次"));
         }
         if let Some(stopped) = self.release_run(report.code) {
-            report.inputs_stopped = Some(!self.controller.output().lease_active || report.code == StopCode::DeviceLost);
+            report.inputs_stopped =
+                Some(!self.controller.output().lease_active || report.code == StopCode::DeviceLost);
             if let Some(neutral) = stopped.neutral.as_ref() {
                 report.controller_neutral = Some(match neutral {
-                    NeutralReceipt::SerialWrite { .. } => neutral_status(NeutralStatus::Unconfirmed, None, None),
-                    NeutralReceipt::DeviceAck { .. } => neutral_status(NeutralStatus::Confirmed, None, None),
-                    NeutralReceipt::Failed { failure, .. } => neutral_status(NeutralStatus::Failed, Some(failure.message.clone()), Some(failure.code.clone())),
+                    NeutralReceipt::SerialWrite { .. } => {
+                        neutral_status(NeutralStatus::Unconfirmed, None, None)
+                    }
+                    NeutralReceipt::DeviceAck { .. } => {
+                        neutral_status(NeutralStatus::Confirmed, None, None)
+                    }
+                    NeutralReceipt::Failed { failure, .. } => neutral_status(
+                        NeutralStatus::Failed,
+                        Some(failure.message.clone()),
+                        Some(failure.code.clone()),
+                    ),
                 });
             }
         }
-        let terminal = self.ledger.finish_run((self.wall_now_ms)(), outcome, report)?;
-        self.sink.on_event(WorkflowEvent::RoundUpdated { summary: terminal.summary });
-        self.sink.on_event(WorkflowEvent::TargetCleared { key: key.clone() });
-        self.sink.on_event(WorkflowEvent::ProgressCleared { run_id: key.run_id.clone() });
-        self.sink.on_event(WorkflowEvent::RunStopped { report: terminal.report.clone() });
+        let terminal = self
+            .ledger
+            .finish_run((self.wall_now_ms)(), outcome, report)?;
+        self.sink.on_event(WorkflowEvent::RoundUpdated {
+            summary: terminal.summary,
+        });
+        self.sink
+            .on_event(WorkflowEvent::TargetCleared { key: key.clone() });
+        self.sink.on_event(WorkflowEvent::ProgressCleared {
+            run_id: key.run_id.clone(),
+        });
+        self.sink.on_event(WorkflowEvent::RunStopped {
+            report: terminal.report.clone(),
+        });
         Ok(terminal.report)
     }
 
     fn release_run(&self, code: StopCode) -> Option<Arc<arbiter::StopOutcome>> {
         let run_id = self.permit.run_id();
         let by_user = matches!(code, StopCode::User | StopCode::UserStopped);
-        self.sink.on_event(WorkflowEvent::RunStopping { run_id: run_id.into(), by_user });
+        self.sink.on_event(WorkflowEvent::RunStopping {
+            run_id: run_id.into(),
+            by_user,
+        });
         let deadline = Instant::now() + Duration::from_secs(5);
         let ticket = self.slot.request_stop(self.permit, deadline)?;
-        self.sink.on_event(WorkflowEvent::RunReleasing { run_id: run_id.into() });
+        self.sink.on_event(WorkflowEvent::RunReleasing {
+            run_id: run_id.into(),
+        });
         ticket.wait_until(deadline)
     }
 }
 
-fn neutral_status(status: NeutralStatus, reason: Option<String>, error_code: Option<String>) -> ControllerNeutral {
-    ControllerNeutral { status, evidence: None, reason, error_code, cleanup_error: None, guidance: None }
+fn neutral_status(
+    status: NeutralStatus,
+    reason: Option<String>,
+    error_code: Option<String>,
+) -> ControllerNeutral {
+    ControllerNeutral {
+        status,
+        evidence: None,
+        reason,
+        error_code,
+        cleanup_error: None,
+        guidance: None,
+    }
 }
 
 impl ActionClock for AutomationContext<'_> {
-    fn now_ms(&self) -> u64 { self.clock.now_ms() }
+    fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
 
     fn sleep(&self, duration: Duration) {
         let token = self.permit.cancel_token();
@@ -354,5 +580,7 @@ impl ActionClock for AutomationContext<'_> {
 }
 
 impl CancelCheck for AutomationContext<'_> {
-    fn is_cancelled(&self) -> bool { self.check().is_err() }
+    fn is_cancelled(&self) -> bool {
+        self.check().is_err()
+    }
 }

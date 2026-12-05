@@ -1,0 +1,536 @@
+//! 自动定点和 TID 的只读预检与原子准入。
+
+use arbiter::{
+    AutomationRunSlot, ReadinessCheckItem, ReadinessCheckStatus, ReadinessChecker,
+    ReadinessDecision, StopPlan,
+};
+use bdsp_actions::blink::{BlinkCaptureConfig, EyeTemplate};
+use bdsp_config_store::{
+    configs::{HuntConfig, LoopMode, StartPoint, TidConfig},
+    seed_config::SeedKind,
+};
+use bdsp_ledger::{AbilityFilter, HuntTarget, TargetFilter};
+use bdsp_rng::{
+    SeedPair64,
+    species::{GameVersion, encounter},
+};
+use serde_json::Value;
+
+use crate::{ports::WorkflowFailure, scripts::FrozenScripts};
+
+/// TID 表逐行存储。限制搜索帧上界，防止请求耗尽进程内存。
+pub const MAX_TID_RANGE: u32 = 999_999;
+
+/// 请求方所观察到的设备代数。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeviceGeneration {
+    pub video: u64,
+    pub controller: u64,
+}
+
+/// 可选关联字段，预检原样回显，供前端丢弃旧响应。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PreflightRequest {
+    pub request_id: Option<String>,
+    pub config_revision: Option<u64>,
+    pub device_generation: Option<DeviceGeneration>,
+}
+
+/// 已按显示顺序排列的检查结果。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreflightResult {
+    pub request_id: Option<String>,
+    pub config_revision: Option<u64>,
+    pub device_generation: Option<DeviceGeneration>,
+    pub items: Vec<ReadinessCheckItem>,
+}
+
+impl PreflightResult {
+    /// 仅必需项缺失时阻塞运行。真正签发时还要竞争运行槽位。
+    pub fn ready(&self) -> bool {
+        !self
+            .items
+            .iter()
+            .any(|item| item.required && item.status == ReadinessCheckStatus::Missing)
+    }
+}
+
+/// 宿主采样的只读设备状态。`video_size` 为已就绪画面的原始像素尺寸。
+#[derive(Clone, Copy, Debug)]
+pub struct PreflightDevices {
+    pub generation: DeviceGeneration,
+    pub video_size: Option<(u32, u32)>,
+    pub controller_ready: bool,
+    pub ocr_ready: bool,
+}
+
+/// 已投影到源像素且预编译为 NCC 的测种模板。
+#[derive(Clone, Copy, Debug)]
+pub struct TemplateReadiness<'a> {
+    pub kind: SeedKind,
+    pub template: &'a EyeTemplate,
+    pub capture: BlinkCaptureConfig,
+}
+
+/// 定点预检使用提交的配置和与该版本匹配的准备结果，不会再次读取磁盘资产。
+pub struct HuntPreflight<'a> {
+    pub request: &'a PreflightRequest,
+    pub devices: PreflightDevices,
+    pub config: &'a HuntConfig,
+    pub version: GameVersion,
+    pub template: Option<TemplateReadiness<'a>>,
+    pub transition_template: Option<TemplateReadiness<'a>>,
+    pub scripts: &'a FrozenScripts,
+    /// 由该物种和配方对应的样本估算，单位为帧。
+    pub estimated_delay: Option<i64>,
+    /// `Correction` 起点要求非全零 Seed，推进量单位为帧。
+    pub existing_seed: Option<(SeedPair64, u64)>,
+}
+
+/// TID 预检使用提交的配置，默认无需 OCR 引擎或识别区域。
+pub struct TidPreflight<'a> {
+    pub request: &'a PreflightRequest,
+    pub devices: PreflightDevices,
+    pub config: &'a TidConfig,
+    pub template: Option<TemplateReadiness<'a>>,
+    pub scripts: &'a FrozenScripts,
+    /// 调用方已将 `displayTid` 投影到当前代的有效像素区域。
+    pub ocr_region_ready: bool,
+}
+
+/// 生成定点预检结果，不竞争槽位且不发设备报文。
+pub fn hunt_preflight(ctx: &HuntPreflight<'_>) -> PreflightResult {
+    response(ctx.request, hunt_checker().check(ctx))
+}
+
+/// 生成 TID 预检结果，不竞争槽位且不发设备报文。
+pub fn tid_preflight(ctx: &TidPreflight<'_>) -> PreflightResult {
+    response(ctx.request, tid_checker().check(ctx))
+}
+
+/// 对即将进入 `Preparing` 的定点配置再次执行预检，并原子竞争运行槽位。
+pub fn prepare_hunt(
+    ctx: &HuntPreflight<'_>,
+    slot: &AutomationRunSlot,
+    plan: StopPlan,
+) -> ReadinessDecision {
+    hunt_checker().check_and_prepare(ctx, slot, plan)
+}
+
+/// 对即将进入 `Preparing` 的 TID 配置再次执行预检，并原子竞争运行槽位。
+pub fn prepare_tid(
+    ctx: &TidPreflight<'_>,
+    slot: &AutomationRunSlot,
+    plan: StopPlan,
+) -> ReadinessDecision {
+    tid_checker().check_and_prepare(ctx, slot, plan)
+}
+
+fn response(request: &PreflightRequest, items: Vec<ReadinessCheckItem>) -> PreflightResult {
+    PreflightResult {
+        request_id: request.request_id.clone(),
+        config_revision: request.config_revision,
+        device_generation: request.device_generation,
+        items,
+    }
+}
+
+/// 将 DTO 筛选转换为可冻结的账本目标，拒绝无效物种、条件数和倒置区间。
+pub fn decode_target(
+    config: &bdsp_config_store::configs::HuntTarget,
+) -> Result<HuntTarget, WorkflowFailure> {
+    let species = u16::try_from(config.species)
+        .ok()
+        .filter(|species| *species != 0)
+        .ok_or_else(|| WorkflowFailure::script("请选择有效的定点物种"))?;
+    if !(1..=20).contains(&config.groups.len()) {
+        return Err(WorkflowFailure::script("请设置 1 至 20 组目标条件"));
+    }
+    let groups = config
+        .groups
+        .iter()
+        .map(|group| {
+            let filter: TargetFilter = serde_json::from_value(Value::Object(group.clone()))
+                .map_err(WorkflowFailure::script)?;
+            let min = filter.iv_min.unwrap_or([0; 6]);
+            let max = filter.iv_max.unwrap_or([31; 6]);
+            let stat_min = filter.stat_min.unwrap_or([None; 6]);
+            let stat_max = filter.stat_max.unwrap_or([None; 6]);
+            if min
+                .into_iter()
+                .zip(max)
+                .any(|(low, high)| low > high || high > 31)
+                || stat_min
+                    .into_iter()
+                    .zip(stat_max)
+                    .any(|(low, high)| low.zip(high).is_some_and(|(low, high)| low > high))
+                || [filter.height, filter.weight]
+                    .into_iter()
+                    .flatten()
+                    .any(|[low, high]| low > high)
+                || filter.characteristic_ids.iter().any(|id| *id >= 30)
+                || matches!(filter.ability, Some(AbilityFilter::Index(3..)))
+            {
+                return Err(WorkflowFailure::script("目标条件包含无效索引或区间"));
+            }
+            Ok(filter)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(HuntTarget { species, groups })
+}
+
+fn hunt_checker<'a>() -> ReadinessChecker<HuntPreflight<'a>> {
+    let mut checker = ReadinessChecker::<HuntPreflight<'a>>::default();
+    checker.register(|ctx| {
+        let target = decode_target(&ctx.config.target).and_then(|target| {
+            let found = encounter(target.species, ctx.version).is_some();
+            let starter_allowed =
+                !ctx.config.starter_auto || matches!(target.species, 387 | 390 | 393);
+            if found && starter_allowed {
+                Ok(())
+            } else {
+                Err(WorkflowFailure::script("所选版本或配方不支持该物种"))
+            }
+        });
+        let issue = target.err().map(|error| error.message);
+        Some(check_item(
+            "target",
+            "目标精灵",
+            true,
+            issue,
+            "添加目标条件",
+        ))
+    });
+    checker.register(|ctx| {
+        let config = ctx.config;
+        let threshold = if config.starter_auto {
+            config.starter_shiny_threshold_sec
+        } else {
+            config.shiny_threshold_sec
+        };
+        let valid = (0.0..=300.0).contains(&threshold)
+            && (!(config.escape_continue || config.starter_auto) || threshold > 0.0)
+            && !(config.starter_auto && config.start == StartPoint::Correction)
+            && config.range <= 1_000_000_000
+            && config.max_wait <= 1_000_000_000
+            && config.reverse_window <= 10_000
+            && !matches!(config.loop_mode, LoopMode::Count { count: 0 });
+        Some(condition(
+            "parameters",
+            "运行参数",
+            true,
+            valid,
+            "请检查起点、范围、循环次数或判闪阈值",
+            "调整运行参数",
+        ))
+    });
+    checker.register(|ctx| {
+        let valid = ctx
+            .estimated_delay
+            .is_some_and(|delay| delay >= 0 && (!ctx.config.starter_auto || delay < 78));
+        Some(condition(
+            "delay",
+            "Delay 策略",
+            true,
+            valid,
+            "Delay 估算不可用，御三家要求 0 至 77 帧",
+            "调整 Delay 策略",
+        ))
+    });
+    checker.register(|ctx| Some(video_item(ctx.request, ctx.devices)));
+    checker.register(|ctx| Some(controller_item(ctx.request, ctx.devices)));
+    checker.register(|ctx| {
+        (ctx.config.start == StartPoint::Correction).then(|| {
+            condition(
+                "existingSeed",
+                "已有 Seed",
+                true,
+                ctx.existing_seed
+                    .is_some_and(|(seed, _)| seed != SeedPair64(0, 0)),
+                "校正需要非全零的已有 Seed",
+                "输入已有 Seed",
+            )
+        })
+    });
+    checker.register(|ctx| {
+        Some(template_item(
+            "seedConfig",
+            "Seed 配置",
+            ctx.template,
+            ctx.devices,
+            if ctx.config.starter_auto {
+                SeedKind::Starter
+            } else {
+                SeedKind::Normal
+            },
+        ))
+    });
+    checker.register(|ctx| {
+        transition_configured(ctx).then(|| {
+            template_item(
+                "transitionConfig",
+                "过场 Seed 配置",
+                ctx.transition_template,
+                ctx.devices,
+                SeedKind::Transition,
+            )
+        })
+    });
+    checker.register(|ctx| {
+        let required = ctx.config.start == StartPoint::Script || repeats(ctx.config.loop_mode);
+        Some(script_item(
+            ctx.scripts,
+            "seed",
+            "seed",
+            "测种脚本",
+            required,
+        ))
+    });
+    checker.register(|ctx| {
+        (!ctx.config.starter_auto)
+            .then(|| script_item(ctx.scripts, "shiny", "shiny", "撞闪脚本", true))
+    });
+    checker.register(|ctx| {
+        (!ctx.config.starter_auto)
+            .then(|| script_item(ctx.scripts, "advance", "advance", "过帧脚本", false))
+    });
+    checker.register(|ctx| {
+        Some(script_item(
+            ctx.scripts,
+            "reverse",
+            "reverse",
+            "捕捉反查脚本",
+            ctx.config.starter_auto || selected(ctx, "reverse"),
+        ))
+    });
+    checker.register(|ctx| {
+        transition_configured(ctx)
+            .then(|| script_item(ctx.scripts, "transition", "transition", "过场脚本", true))
+    });
+    checker.register(|ctx| {
+        (!ctx.config.starter_auto && ctx.config.escape_continue)
+            .then(|| script_item(ctx.scripts, "escape", "escape", "逃跑脚本", true))
+    });
+    checker.register(|ctx| {
+        selected(ctx, "record")
+            .then(|| script_item(ctx.scripts, "record", "record", "录像脚本", true))
+    });
+    checker.register(|ctx| {
+        let needs_ocr = ctx.config.starter_auto
+            || ctx.config.shiny_threshold_sec > 0.0
+            || ctx.scripts.contains_key("reverse");
+        needs_ocr.then(|| {
+            condition(
+                "ocr",
+                "OCR 引擎",
+                true,
+                ctx.devices.ocr_ready,
+                "判闪、反查或御三家对话需要 OCR",
+                "配置 OCR 引擎",
+            )
+        })
+    });
+    checker
+}
+
+fn tid_checker<'a>() -> ReadinessChecker<TidPreflight<'a>> {
+    let mut checker = ReadinessChecker::<TidPreflight<'a>>::default();
+    checker.register(|ctx| {
+        Some(condition(
+            "targets",
+            "目标 Display TID",
+            true,
+            !ctx.config.targets.is_empty() && ctx.config.targets.iter().all(|tid| *tid <= 999_999),
+            "至少需要一个 0 至 999999 的目标号码",
+            "添加目标号码",
+        ))
+    });
+    checker.register(|ctx| {
+        Some(condition(
+            "parameters",
+            "运行参数",
+            true,
+            ctx.config.start != StartPoint::Correction
+                && ctx.config.capture_retries <= 99
+                && ctx.config.range <= MAX_TID_RANGE
+                && ctx.config.delay <= 1_000_000_000
+                && !matches!(ctx.config.loop_mode, LoopMode::Count { count: 0 }),
+            "请检查起点、范围（最多 999999 帧）、循环次数或重试次数",
+            "调整运行参数",
+        ))
+    });
+    checker.register(|ctx| Some(video_item(ctx.request, ctx.devices)));
+    checker.register(|ctx| Some(controller_item(ctx.request, ctx.devices)));
+    checker.register(|ctx| {
+        Some(template_item(
+            "seedConfig",
+            "TID Seed 配置",
+            ctx.template,
+            ctx.devices,
+            SeedKind::Tid,
+        ))
+    });
+    checker.register(|ctx| {
+        Some(script_item(
+            ctx.scripts,
+            "seed",
+            "tidSeed",
+            "TID 测种脚本",
+            ctx.config.start == StartPoint::Script || repeats(ctx.config.loop_mode),
+        ))
+    });
+    checker.register(|ctx| {
+        Some(script_item(
+            ctx.scripts,
+            "naming",
+            "tidNaming",
+            "取名脚本",
+            true,
+        ))
+    });
+    checker.register(|ctx| {
+        ctx.config.ocr_enabled.then(|| {
+            condition(
+                "displayTid",
+                "Display TID OCR",
+                true,
+                ctx.devices.ocr_ready && ctx.ocr_region_ready,
+                "请配置 OCR 引擎和 Display TID 区域",
+                "配置 Display TID OCR",
+            )
+        })
+    });
+    checker
+}
+
+fn repeats(mode: LoopMode) -> bool {
+    matches!(mode, LoopMode::Infinite | LoopMode::Count { count: 2.. })
+}
+
+fn selected(ctx: &HuntPreflight<'_>, slot: &str) -> bool {
+    ctx.config
+        .scripts
+        .get(slot)
+        .and_then(Option::as_ref)
+        .is_some_and(|path| !path.trim().is_empty())
+}
+
+fn transition_configured(ctx: &HuntPreflight<'_>) -> bool {
+    !ctx.config.starter_auto
+        && (selected(ctx, "transition") || ctx.scripts.contains_key("transition"))
+}
+
+fn video_item(request: &PreflightRequest, devices: PreflightDevices) -> ReadinessCheckItem {
+    let same_gen = request
+        .device_generation
+        .is_none_or(|expected| expected.video == devices.generation.video);
+    condition(
+        "video",
+        "视频源",
+        true,
+        same_gen && devices.video_size.is_some_and(|(w, h)| w >= 2 && h >= 2),
+        "视频未就绪或已经换代",
+        "连接视频源并等待画面",
+    )
+}
+
+fn controller_item(request: &PreflightRequest, devices: PreflightDevices) -> ReadinessCheckItem {
+    let same_gen = request
+        .device_generation
+        .is_none_or(|expected| expected.controller == devices.generation.controller);
+    condition(
+        "easycon",
+        "伊机控",
+        true,
+        same_gen && devices.controller_ready,
+        "伊机控未就绪或已换代",
+        "连接伊机控并停止占用手柄的任务",
+    )
+}
+
+fn template_item(
+    id: &str,
+    label: &str,
+    seed: Option<TemplateReadiness<'_>>,
+    devices: PreflightDevices,
+    kind: SeedKind,
+) -> ReadinessCheckItem {
+    let valid = seed.is_some_and(|seed| {
+        let cfg = seed.capture;
+        let region = cfg.region;
+        seed.kind == kind
+            && cfg.threshold > 0.4
+            && cfg.threshold < 1.0
+            && cfg.timeout_ms > 0
+            && region.width >= 2
+            && region.height >= 2
+            && devices.video_size.is_some_and(|(width, height)| {
+                region
+                    .x
+                    .checked_add(region.width)
+                    .is_some_and(|right| right <= width)
+                    && region
+                        .y
+                        .checked_add(region.height)
+                        .is_some_and(|bottom| bottom <= height)
+            })
+    });
+    condition(
+        id,
+        label,
+        true,
+        valid,
+        "模板、像素范围、类型或阈值无效",
+        "编辑当前用途的 Seed 配置",
+    )
+}
+
+fn script_item(
+    scripts: &FrozenScripts,
+    slot: &str,
+    id: &str,
+    label: &str,
+    required: bool,
+) -> ReadinessCheckItem {
+    condition(
+        id,
+        label,
+        required,
+        scripts.contains_key(slot),
+        "脚本未选择或编译失败",
+        "选择可编译的脚本",
+    )
+}
+
+fn condition(
+    id: &str,
+    label: &str,
+    required: bool,
+    valid: bool,
+    why: &str,
+    fix: &str,
+) -> ReadinessCheckItem {
+    check_item(id, label, required, (!valid).then(|| why.to_string()), fix)
+}
+
+fn check_item(
+    id: &str,
+    label: &str,
+    required: bool,
+    issue: Option<String>,
+    fix: &str,
+) -> ReadinessCheckItem {
+    let status = match (issue.is_some(), required) {
+        (false, _) => ReadinessCheckStatus::Ok,
+        (true, true) => ReadinessCheckStatus::Missing,
+        (true, false) => ReadinessCheckStatus::Warn,
+    };
+    ReadinessCheckItem {
+        id: id.to_string(),
+        label: label.to_string(),
+        required,
+        status,
+        fix: issue.as_ref().map(|_| fix.to_string()),
+        why: issue.unwrap_or_else(|| "已就绪".into()),
+    }
+}
