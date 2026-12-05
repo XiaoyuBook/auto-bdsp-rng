@@ -65,6 +65,8 @@ struct Replay {
     frames: Vec<(u64, bool)>,
     frame: RawFrame,
     cursor: AtomicUsize,
+    capture_started_ms: std::sync::atomic::AtomicU64,
+    next_seq: std::sync::atomic::AtomicU64,
     latest_calls: AtomicUsize,
     fresh_screen: AtomicBool,
 }
@@ -82,23 +84,35 @@ impl Replay {
             frames: blink_frames(),
             frame,
             cursor: AtomicUsize::new(0),
+            capture_started_ms: std::sync::atomic::AtomicU64::new(0),
+            next_seq: std::sync::atomic::AtomicU64::new(1),
             latest_calls: AtomicUsize::new(0),
             fresh_screen: AtomicBool::new(false),
         }
     }
 
+    fn restart_capture(&self) {
+        self.fresh_screen.store(false, Ordering::Relaxed);
+        self.capture_started_ms
+            .store(self.clock.now_ms(), Ordering::Relaxed);
+        self.cursor.store(0, Ordering::Relaxed);
+        self.publish_due();
+    }
+
     fn publish_due(&self) {
-        let now = self.clock.now_ms();
+        let origin = self.capture_started_ms.load(Ordering::Relaxed);
+        let now = self.clock.now_ms() - origin;
         loop {
             let index = self.cursor.load(Ordering::Relaxed);
             let Some(&(at, closed)) = self.frames.get(index).filter(|&&(at, _)| at <= now) else {
                 break;
             };
             let pixels = if closed { [0, 128, 128, 255] } else { OPEN };
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
             let frame = RawFrame {
-                frame_id: index as u64 + 1,
-                frame_seq: index as u64 + 1,
-                captured_at_ms: at,
+                frame_id: seq,
+                frame_seq: seq,
+                captured_at_ms: origin + at,
                 pixel_format: PixelFormat::Gray8,
                 planes: vec![PlaneLayout {
                     offset: 0,
@@ -146,6 +160,10 @@ struct Events {
 impl AutomationSink for Events {
     fn on_event(&self, event: WorkflowEvent) {
         match &event {
+            WorkflowEvent::RoundStarted { .. } => {
+                self.replay.fresh_screen.store(false, Ordering::Relaxed);
+            }
+            WorkflowEvent::CaptureProgress { done: 0, .. } => self.replay.restart_capture(),
             WorkflowEvent::TidRowsPublished { .. } => {
                 self.before_naming_writes
                     .store(self.mock.writes().len(), Ordering::Relaxed);
@@ -189,6 +207,7 @@ struct ReplayResult {
     serial_since_search: Vec<Vec<u8>>,
     reads_since_search: usize,
     reads_ocr: usize,
+    seed_restarts: usize,
     ledger: RunLedger,
 }
 
@@ -292,8 +311,13 @@ fn run(
             .iter()
             .filter(|r| r.buttons == [SwitchButton::L])
             .count(),
-        6
+        6 * report.key.round as usize
     );
+    let seed_restarts = mock
+        .reports()
+        .iter()
+        .filter(|r| r.buttons == [SwitchButton::B])
+        .count();
     let naming = sink
         .events
         .into_inner()
@@ -314,6 +338,7 @@ fn run(
         serial_since_search,
         reads_since_search,
         reads_ocr: reads_ocr.load(Ordering::Relaxed),
+        seed_restarts,
         ledger,
     }
 }
@@ -454,4 +479,35 @@ fn no_fresh_ocr_frame_stops_and_preserves_last_picture() {
     assert_eq!(result.report.frame_preserved, Some(true));
     assert_eq!(result.report.key.round, 1);
     assert_eq!(result.serial_since_search.len(), 3);
+}
+
+#[test]
+fn known_mismatch_records_actual_advance_and_reopens_once() {
+    let mut config = config(vec![65_781]);
+    config.ocr_enabled = true;
+    config.loop_mode = LoopMode::Count { count: 2 };
+    // 语料中 573924 由 Adv 4 生成，和本轮锁定的目标 Adv 13 不同。
+    let result = run(&Value::Null, config, Some("573924"), false);
+    assert_eq!(result.report.key.round, 2);
+    assert_eq!(result.seed_restarts, 1);
+    assert_eq!(result.reads_ocr, 2);
+    assert_eq!(result.report.code, StopCode::NoCandidate);
+    assert_eq!(
+        result
+            .naming
+            .iter()
+            .map(|event| (event.round, event.status))
+            .collect::<Vec<_>>(),
+        [(1, NamingStatus::Mismatch), (2, NamingStatus::Mismatch)],
+    );
+    let snapshot = result.ledger.snapshot();
+    let first = snapshot
+        .round(&RoundKey::new(&result.report.key.run_id, 1))
+        .unwrap();
+    assert_eq!(first.summary.actual_delay, Some(4 - 11));
+    assert!(
+        first
+            .timeline()
+            .any(|item| item.phase == Phase::Reverse && item.text.ends_with("：4。"))
+    );
 }
