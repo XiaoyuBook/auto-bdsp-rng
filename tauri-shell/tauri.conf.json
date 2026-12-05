@@ -3,7 +3,7 @@
   "productName": "Auto BDSP RNG",
   "version": "0.1.0",
   "identifier": "org.xiaoyubook.auto-bdsp-rng",
-  "build": { "frontendDist": "bootstrap" },
+  "build": { "frontendDist": "../frontend/dist" },
   "app": {
     "withGlobalTauri": true,
     "windows": [{ "label": "main", "title": "Auto BDSP RNG · Tauri", "width": 1000, "height": 720, "create": false }],
@@ -11,6 +11,13 @@
   },
   "bundle": {
     "active": false,
-    "icon": ["../docs/assets/app-icon.ico", "../docs/assets/app-icon.png"]
+    "icon": ["../docs/assets/app-icon.ico", "../docs/assets/app-icon.png"],
+    "resources": {
+      "../script": "script",
+      "../desktop/data/bdsp-starter": "data/bdsp-starter",
+      "../third_party/Project_Xs_CHN/configs": "config/configs",
+      "../third_party/Project_Xs_CHN/images": "config/images",
+      "../third_party/Project_Xs_CHN/LICENSE": "config/LICENSE"
+    }
   }
 }
