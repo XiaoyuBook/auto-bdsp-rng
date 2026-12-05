@@ -1,6 +1,9 @@
 #![cfg(windows)]
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use bdsp_core_gateway::{
     CoreGateway, GatewayOptions, SYNTHETIC_VIDEO_ID, SYNTHETIC_VIDEO_NAME, VIRTUAL_EASYCON_PORT,
@@ -105,8 +108,21 @@ fn synthetic_gateway_through_host() {
     let generation = gateway.frame_hub().generation();
     let live_url = format!("http://bdsp-preview.localhost/live/{generation}");
     let respond = |url: &str| preview.respond(&Request::builder().uri(url).body(()).unwrap());
-    let live = respond(&live_url);
-    assert_eq!(live.status(), StatusCode::OK);
+    // 连接命令在采集线程开始后返回，首帧到达前协议可响应 NO_FRAMES。
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let live = loop {
+        let response = respond(&live_url);
+        if response.body() != b"NO_FRAMES" || Instant::now() >= deadline {
+            break response;
+        }
+        std::thread::park_timeout(Duration::from_millis(20));
+    };
+    assert_eq!(
+        live.status(),
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(live.body())
+    );
     assert_eq!(live.headers()["content-type"], "image/jpeg");
     assert_eq!(
         live.headers()["x-stream-gen"].to_str().unwrap(),

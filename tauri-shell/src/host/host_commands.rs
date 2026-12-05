@@ -188,6 +188,10 @@ impl HostState {
         Ok(())
     }
 
+    pub(crate) fn attach_updater(&self, coordinator: updater::UpdateCoordinator) {
+        self.updates.attach(coordinator);
+    }
+
     fn prefs(&self) -> &PreferencesStore {
         self.prefs.get_or_init(PreferencesStore::default)
     }
@@ -559,7 +563,7 @@ impl HostState {
     }
 
     pub(crate) fn request_exit(&self, app: &AppHandle) {
-        if self.closing.swap(true, Ordering::AcqRel) {
+        if self.updates.is_installing() || self.closing.swap(true, Ordering::AcqRel) {
             return;
         }
         self.close_pad(app);

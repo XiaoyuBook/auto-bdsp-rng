@@ -7,7 +7,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -23,10 +23,14 @@ pub(crate) const UPDATE_UNAVAILABLE: &str = "此 Tauri 构建尚未配置经签�
 #[derive(Default)]
 pub(crate) struct UpdateState {
     error: Mutex<Option<&'static str>>,
-    coordinator: Option<UpdateCoordinator>,
+    coordinator: OnceLock<UpdateCoordinator>,
 }
 
 impl UpdateState {
+    pub(crate) fn attach(&self, coordinator: UpdateCoordinator) {
+        let _ = self.coordinator.set(coordinator);
+    }
+
     pub(crate) fn status(&self) -> Value {
         if self.is_installing() {
             json!({"phase": "installing"})
@@ -39,7 +43,7 @@ impl UpdateState {
 
     pub(crate) fn is_installing(&self) -> bool {
         self.coordinator
-            .as_ref()
+            .get()
             .is_some_and(|coordinator| coordinator.active.load(Ordering::Acquire))
     }
 

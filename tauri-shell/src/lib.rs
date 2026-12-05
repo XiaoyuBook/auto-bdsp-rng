@@ -54,6 +54,10 @@ pub fn run_with_setup(
         ])
         .setup(move |app| {
             setup(app)?;
+            if let Some(coordinator) = app.try_state::<host::updater::UpdateCoordinator>() {
+                app.state::<host_commands::HostState>()
+                    .attach_updater(coordinator.inner().clone());
+            }
             if app.try_state::<protocol::ProtocolState>().is_none() {
                 let seed_store =
                     Arc::new(Mutex::new(bdsp_config_store::seed_config::SeedStore::new(
