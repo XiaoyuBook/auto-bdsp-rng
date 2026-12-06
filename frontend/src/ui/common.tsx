@@ -141,7 +141,7 @@ export function useMedia(q: string) {
   return m;
 }
 
-export function NumInput({ value, onChange, min, max, step = 1, className, suffix, width, ...rest }: { value: number; onChange: (v: number) => void; min?: number; max?: number; step?: number; className?: string; suffix?: string; width?: number | string } & Omit<React.InputHTMLAttributes<HTMLInputElement>, 'value' | 'onChange'>) {
+export function NumInput({ value, onChange, min, max, step = 1, className, suffix, width, onBlur, onKeyDown, ...rest }: { value: number; onChange: (v: number) => void; min?: number; max?: number; step?: number; className?: string; suffix?: string; width?: number | string } & Omit<React.InputHTMLAttributes<HTMLInputElement>, 'value' | 'onChange'>) {
   const [txt, setTxt] = useState(String(value));
   useEffect(() => setTxt(String(value)), [value]);
   const commit = () => {
@@ -161,7 +161,10 @@ export function NumInput({ value, onChange, min, max, step = 1, className, suffi
         value={txt}
         style={{ width: '100%', paddingRight: suffix ? 28 : undefined }}
         onChange={(e) => setTxt(e.target.value.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0)))}
-        onBlur={commit}
+        onBlur={(e) => {
+          commit();
+          onBlur?.(e);
+        }}
         onKeyDown={(e) => {
           if (e.key === 'Enter') commit();
           if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
@@ -169,6 +172,7 @@ export function NumInput({ value, onChange, min, max, step = 1, className, suffi
             const n = Math.min(max ?? Infinity, Math.max(min ?? -Infinity, value + (e.key === 'ArrowUp' ? step : -step)));
             onChange(Number(n.toFixed(4)));
           }
+          onKeyDown?.(e);
         }}
         onWheel={(e) => (e.target as HTMLInputElement).blur()}
       />

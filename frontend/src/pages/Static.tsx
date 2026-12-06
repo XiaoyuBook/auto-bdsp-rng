@@ -1,24 +1,27 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import type { StaticPage as StaticPageResponse, StaticQuery, StaticSort, StaticSortKey, TargetFilter } from '../contract/types';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import type { StaticPage as StaticPageResponse, StaticQuery, StaticSort, StaticSortKey } from '../contract/types';
 import { api, getState, useStore, toast } from '../store';
 import { isDesktop } from '../desktop/backend';
-import { DESKTOP_CHARACTERISTICS } from '../desktop/characteristics';
-import { groupParts } from '../lib/target';
 import { errorText } from '../lib/frames';
-import { FilterModal } from './Hunt';
 import { I, Spinner } from '../ui/icons';
 import { IvCell, NumInput, Seg, Shiny, Sprite } from '../ui/common';
 import { spName } from '../data/game';
 import { SearchSelect, natureOptions, speciesOptions } from '../ui/SearchSelect';
 import { fmtInt, normSeed } from '../lib/format';
-import { StaticPresets } from './StaticPresets';
 import './static-table.css';
 
 const SEED_RE = /^[0-9a-fA-F]{1,16}$/;
 const PAGE_SIZE = 200;
-const MAX_GROUPS = 32;
 const SHINY_LABELS = { any: '不限异色', none: '仅非闪', either: '仅异色', star: '仅星闪', square: '仅方闪' };
 const IV_COLUMNS = [['iv0', 'HP'], ['iv1', '攻'], ['iv2', '防'], ['iv3', '特攻'], ['iv4', '特防'], ['iv5', '速']] as const;
+const IV_RANGE_FIELDS = [
+  ['HP', 'HP'],
+  ['攻', '攻击'],
+  ['防', '防御'],
+  ['特攻', '特攻'],
+  ['特防', '特防'],
+  ['速', '速度'],
+] as const;
 const DEFAULT_SORT: StaticSort = { key: 'adv', dir: 1 };
 const ADV_MAX = isDesktop ? 10_000_000 : Number.MAX_SAFE_INTEGER;
 const EXTRA_MAX = isDesktop ? 1_000_000_000 : 50_000_000;
@@ -30,7 +33,8 @@ const DEFAULT_QUERY: StaticQuery = {
 function loadQuery(): StaticQuery {
   try {
     const saved = JSON.parse(localStorage.getItem('static.q') ?? 'null') as Partial<StaticQuery> | null;
-    return { ...DEFAULT_QUERY, ...saved, filter: { ...DEFAULT_QUERY.filter, ...saved?.filter } };
+    // 定点数据页已精简掉精确 PID、存档覆写与额外条件组入口，加载旧缓存时主动清理，避免产生隐藏条件。
+    return { ...DEFAULT_QUERY, ...saved, pid: undefined, profile: undefined, groups: undefined, filter: { ...DEFAULT_QUERY.filter, ...saved?.filter } };
   } catch {
     return DEFAULT_QUERY;
   }
@@ -62,8 +66,6 @@ export function StaticPage() {
   const [sel, setSel] = useState<number | null>(null);
   const [find, setFind] = useState('');
   const [condOpen, setCondOpen] = useState(true);
-  const [editingGroup, setEditingGroup] = useState<number | null>(null);
-  const groups = q.groups ?? [];
   const [starting, setStarting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -76,6 +78,7 @@ export function StaticPage() {
   const findRevision = useRef(0);
   const cancellation = useRef<{ jobId: string; promise: Promise<void> } | null>(null);
   const tableBody = useRef<HTMLTableSectionElement>(null);
+  const ivBarRef = useRef<HTMLDivElement>(null);
   const scrollTarget = useRef<number | null>(null);
   const collapsedJob = useRef<string | null>(null);
   const tableKey = `${job}:${page}:${sort.key}:${sort.dir}`;
@@ -99,8 +102,7 @@ export function StaticPage() {
   const s0ok = SEED_RE.test(q.seed0);
   const s1ok = SEED_RE.test(q.seed1);
   const validRange = inRange(q.initialAdv, ADV_MAX) && inRange(q.extraAdv, EXTRA_MAX) && inRange(q.offset, OFFSET_MAX);
-  const validPid = !q.pid || /^[0-9A-F]{8}$/i.test(q.pid);
-  const ready = s0ok && s1ok && validRange && validPid;
+  const ready = s0ok && s1ok && validRange;
 
   // 粘贴整段：支持 "Seed0 Seed1"、Seed[0-3] 四段 32 位
   const applyPaste = (txt: string) => {
@@ -274,13 +276,59 @@ export function StaticPage() {
   const error = actionError || queryProgress?.errorDetails?.guidance || queryProgress?.error || progressError || (pageError?.key === tableKey ? pageError.message : '');
   const summary = useMemo(() => `${spName(q.species)} · Adv ${fmtInt(q.initialAdv)} – ${fmtInt(q.initialAdv + q.extraAdv)}${q.lead === 'synchronize' ? ` · 同步 ${q.syncNature}` : isDesktop && q.lead === 'cuteCharm' ? ` · 迷人之躯 ${q.leadGender === 'male' ? '♂' : '♀'}` : ''} · ${SHINY_LABELS[q.filter.shiny ?? 'any']}`, [q]);
   const selectedRow = sel === null ? undefined : rows[sel - page * PAGE_SIZE];
-  const saveGroup = (filter: TargetFilter) => {
-    if (editingGroup === null) return;
-    setQ((current) => {
-      const next = [...(current.groups ?? [])];
-      next[editingGroup] = filter;
-      return { ...current, groups: next };
+  const ivMin = q.filter.ivMin ?? [0, 0, 0, 0, 0, 0];
+  const ivMax = q.filter.ivMax ?? [31, 31, 31, 31, 31, 31];
+  const hasIvFilter = ivMin.some((v) => v > 0) || ivMax.some((v) => v < 31);
+  // 保持每项下限不超过上限，避免提交到后端时触发 ivMin > ivMax 校验失败；全部为默认 0–31 时回落为 undefined。
+  const updateIvBound = (index: number, which: 'min' | 'max', value: number) => {
+    const nextMin = [...ivMin];
+    const nextMax = [...ivMax];
+    if (which === 'min') {
+      nextMin[index] = value;
+      if (value > nextMax[index]) nextMax[index] = value;
+    } else {
+      nextMax[index] = value;
+      if (value < nextMin[index]) nextMin[index] = value;
+    }
+    setQ({
+      ...q,
+      filter: {
+        ...q.filter,
+        ivMin: nextMin.some((v) => v > 0) ? nextMin : undefined,
+        ivMax: nextMax.some((v) => v < 31) ? nextMax : undefined,
+      },
     });
+  };
+  // 在 12 个 IV 格之间按回车顺移或按 ← / → 跳转；渲染后再全选一次，避免上下限联动改值后光标落到末尾。
+  const moveIvSlot = (slot: number, delta: -1 | 1) => {
+    const inputs = ivBarRef.current?.querySelectorAll<HTMLInputElement>('input');
+    const target = inputs?.[slot + delta];
+    if (!target) return false;
+    target.focus();
+    target.select();
+    requestAnimationFrame(() => {
+      if (document.activeElement === target) target.select();
+    });
+    return true;
+  };
+  const handleIvKeyDown = (slot: number) => (event: KeyboardEvent<HTMLInputElement>) => {
+    const input = event.currentTarget;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      if (!moveIvSlot(slot, 1)) input.blur();
+      return;
+    }
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      const start = input.selectionStart ?? 0;
+      const end = input.selectionEnd ?? 0;
+      const len = input.value.length;
+      const allSelected = start === 0 && end === len;
+      const atEdge = event.key === 'ArrowLeft' ? start === 0 && end === 0 : start === len && end === len;
+      if (allSelected || atEdge) {
+        event.preventDefault();
+        moveIvSlot(slot, event.key === 'ArrowLeft' ? -1 : 1);
+      }
+    }
   };
 
   return (
@@ -297,7 +345,7 @@ export function StaticPage() {
           {job && <I.down s={14} style={{ transform: condOpen ? 'rotate(180deg)' : undefined }} />}
         </div>
         {condOpen && (
-          <div className="card-b col" style={{ gap: 12 }}>
+          <div className="card-b col static-query" style={{ gap: 12 }}>
             <div className="fields">
               <div className="field" style={{ flex: '1 1 190px' }}>
                 <label>Seed0 {q.seed0 && !s0ok && <span className="bad-t">需为十六进制</span>}</label>
@@ -310,20 +358,20 @@ export function StaticPage() {
               <div className="field" style={{ flex: '0 1 auto' }}>
                 <label>快速填入</label>
                 <div className="row">
-                <input className="inp" style={{ width: 150 }} placeholder="或粘贴 Seed[0-3]" value={paste} onChange={(e) => setPaste(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && (applyPaste(paste) ? setPaste('') : toast('没有识别到 Seed', 'warn'))} />
-                {lastSeed?.seed0 && <button className="btn sm" onClick={() => setQ({ ...q, seed0: lastSeed.seed0!, seed1: lastSeed.seed1! })} title="使用最近一次捕获的 Seed">用最近捕获</button>}
+                  <input className="inp" style={{ width: 150 }} placeholder="或粘贴 Seed[0-3]" value={paste} onChange={(e) => setPaste(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && (applyPaste(paste) ? setPaste('') : toast('没有识别到 Seed', 'warn'))} />
+                  {lastSeed?.seed0 && <button className="btn sm" onClick={() => setQ({ ...q, seed0: lastSeed.seed0!, seed1: lastSeed.seed1! })} title="使用最近一次捕获的 Seed">用最近捕获</button>}
                 </div>
               </div>
             </div>
             <div className="fields">
-              <div className="field" style={{ flex: '1 1 180px' }}>
+              <div className="field" style={{ flex: '1.3 1 160px' }}>
                 <label>目标宝可梦</label>
                 <SearchSelect value={q.species} options={spOpts} onChange={(v) => setQ({ ...q, species: v })} placeholder="名称片段或图鉴号" testId="static-species" ariaLabel="目标宝可梦" />
               </div>
-              <div className="field" style={{ width: 120 }}><label>初始帧</label><NumInput value={q.initialAdv} min={0} max={ADV_MAX} aria-label="初始帧" onChange={(v) => setQ({ ...q, initialAdv: v })} /></div>
-              <div className="field" style={{ width: 130 }}><label>追加帧数</label><NumInput value={q.extraAdv} min={0} max={EXTRA_MAX} step={10000} aria-label="追加帧数" onChange={(v) => setQ({ ...q, extraAdv: v })} /></div>
-              <div className="field" style={{ width: 90 }}><label>Offset</label><NumInput value={q.offset} min={0} max={OFFSET_MAX} aria-label="Offset" onChange={(v) => setQ({ ...q, offset: v })} /></div>
-              <div className="field" style={{ flex: '1 1 230px' }}>
+              <div className="field" style={{ width: 104 }}><label>初始帧</label><NumInput value={q.initialAdv} min={0} max={ADV_MAX} aria-label="初始帧" onChange={(v) => setQ({ ...q, initialAdv: v })} /></div>
+              <div className="field" style={{ width: 116 }}><label>追加帧数</label><NumInput value={q.extraAdv} min={0} max={EXTRA_MAX} step={10000} aria-label="追加帧数" onChange={(v) => setQ({ ...q, extraAdv: v })} /></div>
+              <div className="field" style={{ width: 82 }}><label>Offset</label><NumInput value={q.offset} min={0} max={OFFSET_MAX} aria-label="Offset" onChange={(v) => setQ({ ...q, offset: v })} /></div>
+              <div className="field" style={{ flex: q.lead === 'none' ? '1 1 140px' : '1.4 1 240px' }}>
                 <label>队首{q.lead === 'synchronize' && <span className="dim">· 同步性格</span>}</label>
                 <div className="row">
                   <select className="sel grow" aria-label="队首" value={q.lead} onChange={(e) => setQ({ ...q, lead: e.target.value as StaticQuery['lead'], syncNature: e.target.value === 'synchronize' ? q.syncNature ?? '胆小' : undefined })}><option value="none">无</option><option value="synchronize">同步</option><option value="cuteCharm">迷人之躯</option></select>
@@ -335,66 +383,83 @@ export function StaticPage() {
                 </div>
               </div>
             </div>
-            <div className="fields">
-              <div className="field"><label>异色</label><Seg value={q.filter.shiny ?? 'any'} onChange={(v) => setQ({ ...q, filter: { ...q.filter, shiny: v } })} options={[{ v: 'any', l: '不限' }, { v: 'none', l: '非闪' }, { v: 'either', l: '星或方' }, { v: 'star', l: '星闪' }, { v: 'square', l: '方闪' }]} /></div>
-              <div className="field">
-                <label>IV 下限</label>
-                <div className="row" style={{ gap: 4 }}>
-                  {['HP', '攻', '防', '特攻', '特防', '速'].map((n, i) => (
-                    <label key={n} className="col" style={{ gap: 1, fontSize: 10.5, color: 'var(--tx-3)', width: 44 }}>{n}<NumInput value={q.filter.ivMin?.[i] ?? 0} min={0} max={31} className="sm" onChange={(v) => { const m = [...(q.filter.ivMin ?? [0, 0, 0, 0, 0, 0])]; m[i] = v; setQ({ ...q, filter: { ...q.filter, ivMin: m } }); }} /></label>
-                  ))}
+            {/* 筛选条件分区：高频筛选（异色 / 筛选性格 + 整行个体值上下限） */}
+            <div className="static-section col">
+              <div className="fields static-filter-row">
+                <div className="field static-shiny-field">
+                  <label>异色</label>
+                  <Seg value={q.filter.shiny ?? 'any'} onChange={(v) => setQ({ ...q, filter: { ...q.filter, shiny: v } })} options={[{ v: 'any', l: '不限' }, { v: 'none', l: '非闪' }, { v: 'either', l: '闪光' }, { v: 'star', l: '星闪' }, { v: 'square', l: '方闪' }]} />
+                </div>
+                <div className="field static-nature-field">
+                  <label>筛选性格</label>
+                  <SearchSelect value={q.filter.natures?.[0] ?? ''} options={natAny} onChange={(v) => setQ({ ...q, filter: { ...q.filter, natures: v ? [v] : undefined } })} placeholder="性格片段" testId="static-nature" ariaLabel="筛选性格" />
                 </div>
               </div>
-              <div className="field" style={{ width: 160 }}><label>筛选性格</label><SearchSelect value={q.filter.natures?.[0] ?? ''} options={natAny} onChange={(v) => setQ({ ...q, filter: { ...q.filter, natures: v ? [v] : undefined } })} placeholder="性格片段" testId="static-nature" ariaLabel="筛选性格" /></div>
-              <span className="sp" />
-              <button className="btn primary lg field-btn" disabled={!ready || starting || exporting || copying || activity.mode !== 'normal'} onClick={run} data-testid="generate">{starting ? <Spinner /> : <I.play s={14} />}生成</button>
-            </div>
-            <div className="row wrap">
-              <label className="field"><span>精确 PID</span><input className="inp mono" maxLength={8} placeholder="8 位十六进制" value={q.pid ?? ''}
-                onChange={(event) => setQ({ ...q, pid: event.target.value.trim().toUpperCase() || undefined })} /></label>
-              <label className="field"><span>游戏版本</span><select className="sel" value={q.profile?.version ?? ''}
-                onChange={(event) => setQ({ ...q, profile: { ...q.profile, version: (event.target.value || undefined) as 'BD' | 'SP' | undefined } })}>
-                <option value="">默认</option><option value="BD">BD</option><option value="SP">SP</option>
-              </select></label>
-              {(['tid', 'sid'] as const).map((id) => <label className="field" key={id}><span>{id.toUpperCase()}</span>
-                <input className="inp mono" inputMode="numeric" placeholder="默认" value={q.profile?.[id] ?? ''} onChange={(event) => {
-                  const value = event.target.value;
-                  if (value === '' || (/^\d{1,5}$/.test(value) && Number(value) <= 65_535)) setQ({ ...q, profile: { ...q.profile, [id]: value === '' ? undefined : Number(value) } });
-                }} /></label>)}
-            </div>
-            <span className="hint">每次最多保留 5,000,000 条匹配结果。超出上限时可缩小帧范围或收紧筛选。</span>
-            {!validPid && <span className="hint warn-t">精确 PID 必须为 8 位十六进制字符。</span>}
-            <StaticPresets filter={q.filter} groups={groups} onApply={(filter, presetGroups) => setQ((current) => ({ ...current, filter, groups: presetGroups }))} />
-            {isDesktop && (
-              <div className="col" style={{ gap: 6 }}>
-                <div className="row wrap">
-                  <button className="btn sm" disabled={groups.length >= MAX_GROUPS} onClick={() => setEditingGroup(groups.length)} data-testid="static-add-group"><I.plus s={13} />添加条件组</button>
-                  <span className="dim" style={{ fontSize: 12 }}>先满足上方的公共筛选，再满足以下任意一组。每组条件均须满足。</span>
+              <div className="field static-iv-field">
+                <label>
+                  <span>个体值 IV</span>
+                  <span className="dim">下限 – 上限</span>
+                  {hasIvFilter && (
+                    <button
+                      type="button"
+                      className="static-iv-reset"
+                      onClick={() => setQ({ ...q, filter: { ...q.filter, ivMin: undefined, ivMax: undefined } })}
+                    >
+                      重置
+                    </button>
+                  )}
+                </label>
+                <div ref={ivBarRef} className="iv-range-bar" role="group" aria-label="个体值 IV 范围">
+                  {IV_RANGE_FIELDS.map(([short, full], i) => {
+                    const lo = ivMin[i];
+                    const hi = ivMax[i];
+                    const isMax = lo === 31 && hi === 31;
+                    const isZero = lo === 0 && hi === 0;
+                    const isSet = lo > 0 || hi < 31;
+                    return (
+                      <div
+                        key={short}
+                        className={'iv-range-cell' + (isMax ? ' max' : isZero ? ' zero' : isSet ? ' set' : '')}
+                        title={`${full} IV 范围（0–31，回车顺移，←/→ 切换，↑/↓ 微调）`}
+                      >
+                        <span className="iv-range-k">{short}</span>
+                        <span className="iv-range-pair">
+                          <NumInput
+                            value={lo}
+                            min={0}
+                            max={31}
+                            className={'iv-bound lo' + (lo > 0 ? ' active' : '')}
+                            aria-label={`${full} IV 下限`}
+                            onFocus={(e) => e.currentTarget.select()}
+                            onKeyDown={handleIvKeyDown(i * 2)}
+                            onChange={(v) => updateIvBound(i, 'min', v)}
+                          />
+                          <span className="iv-range-sep" aria-hidden="true">–</span>
+                          <NumInput
+                            value={hi}
+                            min={0}
+                            max={31}
+                            className={'iv-bound hi' + (hi < 31 ? ' active' : '')}
+                            aria-label={`${full} IV 上限`}
+                            onFocus={(e) => e.currentTarget.select()}
+                            onKeyDown={handleIvKeyDown(i * 2 + 1)}
+                            onChange={(v) => updateIvBound(i, 'max', v)}
+                          />
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
-                <ol className="tgt-groups" data-testid="static-groups">
-                  {groups.map((filter, index) => (
-                    <li className="tgt-g" key={index}>
-                      <span className="tgt-n">第 {index + 1} 组</span>
-                      <span className="tgt-parts">
-                        {groupParts(filter).map(({ k, label, text }) => <span className="tgt-p" key={k}>{k !== 'shiny' && <em>{label}</em>}{text}</span>)}
-                      </span>
-                      <span className="sp" />
-                      <button className="btn ghost xs" onClick={() => setEditingGroup(index)} aria-label={`编辑第 ${index + 1} 组`}>编辑</button>
-                      <button className="btn ghost xs" onClick={() => setQ({ ...q, groups: groups.filter((_, item) => item !== index) })} aria-label={`删除第 ${index + 1} 组`}>删除</button>
-                    </li>
-                  ))}
-                </ol>
               </div>
-            )}
+            </div>
+            <div className="static-actions">
+              <span className="hint">每次最多保留 5,000,000 条匹配结果。超出上限时可缩小帧范围或收紧筛选。</span>
+              <button className="btn primary static-generate-btn" disabled={!ready || starting || exporting || copying || activity.mode !== 'normal'} onClick={run} data-testid="generate">{starting ? <Spinner /> : <I.play s={14} />}生成</button>
+            </div>
           </div>
         )}
       </section>
 
-      {editingGroup !== null && (
-        <FilterModal species={q.species} index={editingGroup} isNew={editingGroup === groups.length}
-          value={groups[editingGroup] ?? { shiny: 'any' }} characteristics={DESKTOP_CHARACTERISTICS}
-          onChange={saveGroup} onClose={() => setEditingGroup(null)} />
-      )}
       {!validRange && <div className="callout warn" role="alert">初始帧、追加帧数和 Offset 必须为范围内的整数。</div>}
       {error && <div className="callout warn" role="alert" style={{ marginTop: 12 }}>{error}</div>}
       {queryJob && !queryProgress?.done && queryJob !== job && <div className="callout" role="status">
@@ -418,7 +483,7 @@ export function StaticPage() {
                 <span className="dim" style={{ fontSize: 12 }}>已扫描 {fmtInt(prog.scanned)} 帧</span>
               </>
             )}
-            {profile && <span className="dim">{profile.version} · TID {profile.tid} · SID {profile.sid} · PID {profile.pid ?? '不限'}</span>}
+            {profile && <span className="dim">{profile.version} · TID {profile.tid} · SID {profile.sid}{profile.pid ? ` · PID ${profile.pid}` : ''}</span>}
             <span className="sp" />
             <div className="row" style={{ position: 'relative' }}>
               <I.search s={13} className="dim" style={{ position: 'absolute', left: 8 }} />
