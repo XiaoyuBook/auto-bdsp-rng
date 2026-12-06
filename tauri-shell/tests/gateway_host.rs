@@ -222,6 +222,9 @@ fn second_close_retries_recoverable_log_flush() {
         json!({"port":VIRTUAL_EASYCON_PORT}),
     )
     .unwrap();
+    // 关窗的归中与刷盘并行，先同步写一帧虚拟串口报告，让刷盘开始前已有日志。
+    host.request_core("main", "controller.release", json!({}))
+        .unwrap();
     assert_eq!(
         host.shutdown_drain().unwrap_err().code.as_deref(),
         Some("DRAIN_FAILED")
