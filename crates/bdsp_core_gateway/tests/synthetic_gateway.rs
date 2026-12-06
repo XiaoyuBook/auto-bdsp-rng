@@ -241,3 +241,47 @@ fn synthetic_devices_template_capture_script_and_preflight() {
     }
     core.shutdown_drain().unwrap();
 }
+
+#[test]
+fn delayed_duplicate_pad_close_preserves_the_next_recording() {
+    let dir = Temp::new();
+    let mut options = GatewayOptions::new(&dir.0, dir.0.join("scripts"));
+    options.synthetic.enabled = true;
+    let core = CoreGateway::new(options).unwrap();
+    let events = core.subscribe_events();
+    request(
+        &core,
+        "devices.connectEasyCon",
+        json!({"port":VIRTUAL_EASYCON_PORT}),
+    );
+    core.gamepad_opened(1);
+    request(&core, "scripts.record", json!({"action":"start"}));
+    let (release, gate) = mpsc::channel();
+    let closing_core = core.clone();
+    let parked_close = thread::spawn(move || {
+        gate.recv().unwrap();
+        closing_core.gamepad_closed(1);
+        closing_core.gamepad_closed(1);
+    });
+    core.gamepad_opened(2);
+    request(&core, "scripts.record", json!({"action":"start"}));
+    release.send(()).unwrap();
+    parked_close.join().unwrap();
+    request(&core, "controller.key", json!({"key":"A","pressed":true}));
+    wait_for(&events, |e| {
+        e["type"] == "script.recorded" && e["lines"].as_array().unwrap().contains(&json!("A DOWN"))
+    });
+    core.gamepad_closed(2);
+    core.gamepad_closed(2);
+    wait_for(&events, |e| {
+        e["type"] == "script.recorded" && e["lines"].as_array().unwrap().contains(&json!("A UP"))
+    });
+    assert_eq!(
+        events
+            .try_iter()
+            .filter(|e| e.event["type"] == "script.state" && e.event["state"]["recording"] == "off")
+            .count(),
+        1
+    );
+    core.shutdown_drain().unwrap();
+}

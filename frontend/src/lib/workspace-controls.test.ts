@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { BackendEvent, Commands, ControllerKeyboard, RoundSummary } from '../contract/types';
 import { SampleBackend } from '../sample/backend';
-import { closeVirtualPad, connectBackend, getState, handleVirtualPadShortcut, openVirtualPad, setState, setUi, syncControllerKeyboard, toggleVirtualPad } from '../store';
+import { closeVirtualPad, connectBackend, getState, handleVirtualPadShortcut, openVirtualPad, showRecordingPad, setState, setUi, syncControllerKeyboard, toggleVirtualPad } from '../store';
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -68,54 +68,78 @@ it.each([
   }
 });
 
-it.each([toggleVirtualPad, openVirtualPad])('主动打开虚拟手柄立即请求启用键盘，自动显示只显示浮窗', async (open) => {
+it.each([toggleVirtualPad, openVirtualPad])('手动开窗成功后启用，自动显示保留待机或已启用状态', async (open) => {
   const backend = new SampleBackend();
   const off = connectBackend(backend);
   const commands = vi.spyOn(backend, 'request');
   const original = getState();
   try {
     setState(() => ({ devices: backend.devices, controllerKeyboard: { enabled: false, available: true } }));
-    setUi({ pad: true });
-    await vi.advanceTimersByTimeAsync(150);
-    expect(commands).not.toHaveBeenCalled();
-    expect(getState().controllerKeyboard?.enabled).toBe(false);
     setUi({ pad: false });
     open();
-    expect(getState().ui.pad).toBe(true);
+    expect(getState().ui.pad).toBe(false);
+    expect(commands.mock.calls).toEqual([['controller.openGamepad', {}]]);
+    await vi.advanceTimersByTimeAsync(300);
     expect(commands.mock.calls).toEqual([
       ['controller.openGamepad', {}],
       ['controller.setKeyboard', { enabled: true }],
     ]);
-    await vi.advanceTimersByTimeAsync(150);
+    expect(getState().ui.pad).toBe(true);
     expect(getState().controllerKeyboard?.enabled).toBe(true);
-  } finally {
-    off();
-    setState(() => original);
-  }
+    for (const enabled of [false, true]) {
+      setState(s => ({ controllerKeyboard: { enabled, available: true }, script: { ...s.script, recording: 'on' } }));
+      commands.mockClear();
+      const recording = showRecordingPad();
+      await vi.advanceTimersByTimeAsync(150);
+      await recording;
+      expect(commands.mock.calls).toEqual([['controller.openGamepad', {}]]);
+      expect(getState().controllerKeyboard?.enabled).toBe(enabled);
+    }
+  } finally { off(); setState(() => original); }
 });
 
-it('无设备、平台不支持或脚本占用时，主动打开不会请求启用', () => {
+it('无设备、平台不支持或租约占用时，手动打开不接管键盘', async () => {
   const backend = new SampleBackend();
   const off = connectBackend(backend);
   const commands = vi.spyOn(backend, 'request');
   const original = getState();
   try {
-    setState(() => ({ devices: { ...backend.devices, easycon: { status: 'disconnected' } } }));
-    openVirtualPad();
-    setState(() => ({ devices: backend.devices, controllerKeyboard: { enabled: false, available: false } }));
-    openVirtualPad();
-    setState((s) => ({ script: { ...s.script, status: 'running' }, controllerKeyboard: { enabled: false, available: true } }));
-    openVirtualPad();
+    for (const [status, available, busy] of [['disconnected', false, false], ['connected', false, false], ['connected', true, true]] as const) {
+      setState(s => ({
+        devices: { ...backend.devices, easycon: { status } },
+        controllerKeyboard: { enabled: false, available },
+        script: { ...s.script, status: busy ? 'running' : 'idle' },
+      }));
+      commands.mockClear();
+      const open = openVirtualPad();
+      await vi.advanceTimersByTimeAsync(150);
+      await open;
+      expect(commands.mock.calls).toEqual(status === 'connected' ? [['controller.openGamepad', {}]] : []);
+      expect(getState().controllerKeyboard?.enabled).toBe(false);
+    }
+  } finally { off(); setState(() => original); }
+});
+
+it.each(['controller.openGamepad', 'controller.setKeyboard'])('浮窗 %s 失败回滚，随后可重试', async (failure) => {
+  const original = getState();
+  let fail = true;
+  const request = vi.fn(async (command: string) => {
+    if (fail && command === failure) throw new Error('fixture');
+    return (command === 'controller.openGamepad' ? { open: true } : { enabled: true, available: true }) as never;
+  });
+  const off = connectBackend({ request, subscribe: () => () => {} });
+  try {
+    setUi({ pad: false });
+    setState(s => ({ devices: { ...s.devices, easycon: { status: 'connected' } }, controllerKeyboard: { enabled: false, available: true } }));
+    await openVirtualPad();
+    expect(getState().ui.pad).toBe(false);
+    expect(request.mock.calls.map(([cmd]) => cmd)).toEqual(failure === 'controller.openGamepad'
+      ? [failure] : ['controller.openGamepad', failure, 'controller.closeGamepad']);
+    fail = false;
+    await openVirtualPad();
     expect(getState().ui.pad).toBe(true);
-    expect(getState().controllerKeyboard?.enabled).toBe(false);
-    expect(commands.mock.calls).toEqual([
-      ['controller.openGamepad', {}],
-      ['controller.openGamepad', {}],
-    ]);
-  } finally {
-    off();
-    setState(() => original);
-  }
+    expect(getState().controllerKeyboard?.enabled).toBe(true);
+  } finally { off(); setState(() => original); }
 });
 
 it('Esc 切换启用与待机，按住时不重复切换，收到后台关闭事件时隐藏浮窗', async () => {

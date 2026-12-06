@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { OcrRegion, PreviewFrame, Rect, ScriptFile } from '../contract/types';
-import { api, getState, navigate, openVirtualPad, setState, setUi, takeRecordedLines, toast, useStore, shallow } from '../store';
+import { api, getState, navigate, openVirtualPad, showRecordingPad, setState, setUi, takeRecordedLines, toast, useStore, shallow } from '../store';
 import { I, Spinner } from '../ui/icons';
 import { Modal, Seed, Seg } from '../ui/common';
 import { VideoStage, type StageHandle } from '../ui/VideoStage';
@@ -239,8 +239,8 @@ export function ScriptPage() {
     setCreatePath(null);
   };
   const record = (action: 'start' | 'stop' | 'pause' | 'resume') => act('record', async () => {
+    if (action === 'start' && isDesktop) await showRecordingPad();
     await api().request('scripts.record', { action });
-    if (action === 'start' && isDesktop) openVirtualPad();
   });
   const canSave = loaded && dirty && !!path && !pending && !running && !stopping && recording === 'off';
   const canRun = loaded && !!path && !!text.trim() && !busy && easycon.status === 'connected';

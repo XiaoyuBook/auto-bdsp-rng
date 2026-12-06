@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock, RwLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -68,16 +68,23 @@ impl CoreService {
         }
     }
 
-    fn gamepad_closed(&self) {
+    fn gamepad_opened(&self, generation: u64) {
+        if let Self::Gateway(gateway) = self {
+            gateway.gamepad_opened(generation);
+        }
+    }
+
+    fn gamepad_closed(&self, generation: u64) {
         match self {
-            Self::Gateway(gateway) => gateway.gamepad_closed(),
+            Self::Gateway(gateway) => gateway.gamepad_closed(generation),
             Self::Legacy(core) => core.gamepad_closed(),
         }
     }
 
-    fn shutdown(&self) -> Result<(), GatewayError> {
+    fn shutdown(&self, confirmed: bool) -> Result<(), GatewayError> {
         match self {
             // 网关持有实际的 DrainGate、归中回执和日志刷盘计划。
+            Self::Gateway(gateway) if confirmed => gateway.confirm_shutdown_exit(),
             Self::Gateway(gateway) => gateway.shutdown_drain(),
             Self::Legacy(core) => core.shutdown().map_err(GatewayError::new),
         }
@@ -102,6 +109,20 @@ impl Drop for EventForwarder {
 struct InputStates {
     focused: Option<(String, isize)>,
     editors: BTreeMap<String, EditorInput>,
+    react_blocks: BTreeMap<String, bool>,
+}
+
+impl InputStates {
+    fn editor_blocks(&self) -> (bool, bool) {
+        let Some((label, _)) = &self.focused else {
+            return (false, false);
+        };
+        let editor = self.editors.get(label).copied().unwrap_or_default();
+        (
+            editor.typing_in_input || self.react_blocks.get(label) == Some(&true),
+            editor.ime,
+        )
+    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -126,6 +147,7 @@ pub struct HostState {
     updates: updater::UpdateState,
     drain_failed: AtomicBool,
     modal_depth: AtomicUsize,
+    pad_generation: AtomicU64,
     closing: AtomicBool,
 }
 
@@ -152,6 +174,10 @@ impl HostState {
         }
     }
 
+    pub(crate) fn track_main_geometry(&self, window: &WebviewWindow) {
+        self.windows.track_main_geometry(window);
+    }
+
     pub(crate) fn show_preview(&self, app: &AppHandle) -> tauri::Result<()> {
         self.windows.show_preview(app).map(|_| ())
     }
@@ -172,6 +198,11 @@ impl HostState {
         data_root: PathBuf,
     ) -> Result<(), GatewayError> {
         let prefs = PreferencesStore::load(&data_root).map_err(GatewayError::new)?;
+        let keymap = prefs
+            .load_keymap()
+            .map_err(GatewayError::new)?
+            .and_then(|mapping| Keymap::from_bindings(&mapping).ok())
+            .unwrap_or_default();
         let preview = prefs.preview_preferences();
         self.windows
             .set_preview_preferences(
@@ -185,6 +216,7 @@ impl HostState {
         if self.prefs.set(prefs).is_err() || self.data_root.set(data_root).is_err() {
             return Err(GatewayError::new("宿主目录已经初始化。"));
         }
+        *self.keymap.lock().unwrap() = keymap;
         Ok(())
     }
 
@@ -192,7 +224,7 @@ impl HostState {
         self.updates.attach(coordinator);
     }
 
-    fn prefs(&self) -> &PreferencesStore {
+    pub(crate) fn prefs(&self) -> &PreferencesStore {
         self.prefs.get_or_init(PreferencesStore::default)
     }
 
@@ -320,7 +352,9 @@ impl HostState {
 
     fn check_admission(&self, command: &str) -> Result<(), GatewayError> {
         if command != "app.activity"
-            && (self.closing.load(Ordering::Acquire) || self.updates.is_installing())
+            && (self.closing.load(Ordering::Acquire)
+                || self.drain_failed.load(Ordering::Acquire)
+                || self.updates.is_installing())
         {
             return Err(GatewayError::coded("SHUTTING_DOWN", "宿主正在排空。"));
         }
@@ -329,7 +363,12 @@ impl HostState {
 
     /// 在工作线程排空实际核心服务。失败保留结构化原因。
     pub fn shutdown_drain(&self) -> Result<(), GatewayError> {
-        self.core().map_or(Ok(()), |core| core.shutdown())
+        let confirmed = self.drain_failed.load(Ordering::Acquire);
+        let result = self.core().map_or(Ok(()), |core| core.shutdown(confirmed));
+        if result.is_err() {
+            self.drain_failed.store(true, Ordering::Release);
+        }
+        result
     }
 
     /// 原生文件框及应用模态弹窗持有此守卫，最后一层关闭时恢复输入过滤。
@@ -366,6 +405,7 @@ impl HostState {
     pub(crate) fn reset_editor(&self, label: &str) {
         let mut input = self.input.lock().unwrap();
         input.editors.remove(label);
+        input.react_blocks.remove(label);
         self.refresh_input(&input);
     }
 
@@ -381,7 +421,7 @@ impl HostState {
         }
     }
 
-    /// 校验窗口和布尔输入态，同时接受旧版字段 `typingInInput`。
+    /// 更新 React 界面阻塞，与 `host_input` 上报的 DOM 编辑和输入法状态独立。
     pub fn request_typing_in_input(&self, label: &str, payload: Value) -> Result<(), GatewayError> {
         authorize(label, "controller.setTypingInInput")?;
         let TypingInInput { typing_in_input } = payload_as(payload).map_err(GatewayError::new)?;
@@ -423,11 +463,7 @@ impl HostState {
 
     fn set_typing_in_input(&self, label: &str, typing_in_input: bool) {
         let mut input = self.input.lock().unwrap();
-        input
-            .editors
-            .entry(label.to_owned())
-            .or_default()
-            .typing_in_input = typing_in_input;
+        input.react_blocks.insert(label.to_owned(), typing_in_input);
         if input
             .focused
             .as_ref()
@@ -439,13 +475,9 @@ impl HostState {
 
     fn refresh_input(&self, input: &InputStates) {
         if let Some(keyboard) = self.keyboard.lock().unwrap().as_ref() {
-            let label = input.focused.as_ref().map(|(label, _)| label);
-            let editor = label
-                .and_then(|label| input.editors.get(label))
-                .copied()
-                .unwrap_or_default();
+            let (typing, ime) = input.editor_blocks();
             // 先抑制尚未放开的键，再更新顶层窗口。键盘线程还会核对实际前台 HWND。
-            keyboard.set_editor_blocks(editor.typing_in_input, editor.ime);
+            keyboard.set_editor_blocks(typing, ime);
             keyboard.set_focused_window(input.focused.as_ref().map(|(_, hwnd)| *hwnd));
         }
     }
@@ -497,6 +529,7 @@ impl HostState {
             return Err("应用正在关闭。".into());
         }
         if self.keyboard.lock().unwrap().is_none() {
+            let generation = self.pad_generation.fetch_add(1, Ordering::AcqRel) + 1;
             let stop_app = app.clone();
             let close_app = app.clone();
             let mode_app = app.clone();
@@ -511,8 +544,12 @@ impl HostState {
                 }),
                 close: Arc::new(move || {
                     let app = close_app.clone();
-                    let _ = close_app
-                        .run_on_main_thread(move || app.state::<HostState>().close_pad(&app));
+                    let _ = close_app.run_on_main_thread(move || {
+                        let host = app.state::<HostState>();
+                        if host.pad_generation.load(Ordering::Acquire) == generation {
+                            host.close_pad(&app);
+                        }
+                    });
                 }),
                 mode_changed: Arc::new(move |_| {
                     let app = mode_app.clone();
@@ -521,25 +558,33 @@ impl HostState {
                 }),
             })
             .map_err(error)?;
-            // 与 attach_core 使用同一锁次序，避免服务切换与浮窗打开交错。
-            let mut stored = self.keyboard.lock().unwrap();
-            keyboard.attach(self.controller.lock().unwrap().clone());
-            keyboard.set_keymap(self.keymap.lock().unwrap().clone());
-            keyboard.set_block(
-                InputBlock::Modal,
-                self.modal_depth.load(Ordering::Acquire) > 0,
-            );
-            keyboard
-                .set_mode(ManualChannelState::Standby)
-                .map_err(error)?;
-            *stored = Some(keyboard);
+            self.install_pad_hook(keyboard)?;
         }
         if let Err(err) = self.windows.show_pad(app) {
             self.close_pad(app);
             return Err(error(err));
         }
+        if let Some(core) = self.core() {
+            core.gamepad_opened(self.pad_generation.load(Ordering::Acquire));
+        }
         self.refresh_input(&self.input.lock().unwrap());
         self.emit_keyboard(app);
+        Ok(())
+    }
+
+    fn install_pad_hook(&self, keyboard: KeyboardHook) -> Result<(), String> {
+        // 与 attach_core 使用同一锁次序。打开浮窗初始化为待机，显式启用由独立命令处理。
+        let mut stored = self.keyboard.lock().unwrap();
+        keyboard.attach(self.controller.lock().unwrap().clone());
+        keyboard.set_keymap(self.keymap.lock().unwrap().clone());
+        keyboard.set_block(
+            InputBlock::Modal,
+            self.modal_depth.load(Ordering::Acquire) > 0,
+        );
+        keyboard
+            .set_mode(ManualChannelState::Standby)
+            .map_err(error)?;
+        *stored = Some(keyboard);
         Ok(())
     }
 
@@ -550,10 +595,23 @@ impl HostState {
             // 关闭只发一次归中。从锁外卸钩并回收两个线程。
             let _ = hook.set_mode(ManualChannelState::Closed);
             drop(hook);
-            if let Some(core) = self.core() {
-                async_runtime::spawn_blocking(move || core.gamepad_closed());
-            }
-            let _ = app.emit(BACKEND_EVENT, json!({"type": "controller.gamepadClosed"}));
+            let generation = self.pad_generation.load(Ordering::Acquire);
+            let core = self.core();
+            let worker_app = app.clone();
+            async_runtime::spawn_blocking(move || {
+                if let Some(core) = core {
+                    core.gamepad_closed(generation);
+                }
+                let event_app = worker_app.clone();
+                let _ = worker_app.run_on_main_thread(move || {
+                    let host = event_app.state::<HostState>();
+                    // 新窗口已经可见时，旧关闭事件不能修改它的 UI。
+                    if host.pad_generation.load(Ordering::Acquire) == generation {
+                        let _ = event_app
+                            .emit(BACKEND_EVENT, json!({"type": "controller.gamepadClosed"}));
+                    }
+                });
+            });
             self.emit_keyboard(app);
         }
         self.focus(app, PAD, false);
@@ -565,6 +623,9 @@ impl HostState {
     pub(crate) fn request_exit(&self, app: &AppHandle) {
         if self.updates.is_installing() || self.closing.swap(true, Ordering::AcqRel) {
             return;
+        }
+        if let Some(window) = app.get_webview_window(MAIN) {
+            self.windows.save_main_geometry(&window, self.prefs());
         }
         self.close_pad(app);
         let app = app.clone();
@@ -578,7 +639,6 @@ impl HostState {
             }
             if let Err(failure) = host.shutdown_drain() {
                 // 网关一旦开始排空就不再接收硬件请求。保留窗口和失败原因供用户查看。
-                host.drain_failed.store(true, Ordering::Release);
                 host.closing.store(false, Ordering::Release);
                 let _ = app.emit(BACKEND_EVENT, json!({
                     "type": "notice", "tone": "error", "text": failure.message, "code": failure.code,
@@ -617,11 +677,13 @@ impl HostState {
     fn set_keymap(&self, mapping: BTreeMap<String, String>) -> Result<Value, String> {
         let keymap = Keymap::from_bindings(&mapping).map_err(error)?;
         let keyboard = self.keyboard.lock().unwrap();
+        self.prefs().save_keymap(keymap.bindings())?;
         if let Some(hook) = keyboard.as_ref() {
             hook.set_keymap(keymap.clone());
         }
+        let response = json!({"mapping": keymap.bindings()});
         *self.keymap.lock().unwrap() = keymap;
-        Ok(json!({ "mapping": mapping }))
+        Ok(response)
     }
 }
 
@@ -815,11 +877,15 @@ pub async fn host_request(
             windows::on_main(app.clone(), |app| app.state::<HostState>().open_pad(app))
                 .await
                 .map_err(GatewayError::new)?;
-            return Ok(json!({"open": true}));
+            return Ok(json!({"open": true, "keyboard": host.keyboard_status()}));
         }
         "controller.closeGamepad" => {
-            windows::on_main(app.clone(), |app| {
-                app.state::<HostState>().close_pad(app);
+            let generation = host.pad_generation.load(Ordering::Acquire);
+            windows::on_main(app.clone(), move |app| {
+                let host = app.state::<HostState>();
+                if host.pad_generation.load(Ordering::Acquire) == generation {
+                    host.close_pad(app);
+                }
                 Ok(())
             })
             .await
@@ -1042,4 +1108,115 @@ pub async fn host_snapshot(window: WebviewWindow) -> Result<Value, GatewayError>
     })
     .await
     .map_err(GatewayError::from_error)?
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn react_and_dom_edit_blocks_do_not_overwrite_each_other() {
+        for dom_first in [false, true] {
+            let host = HostState::default();
+            host.input.lock().unwrap().focused = Some((MAIN.into(), 42));
+            let dom_clear = || host.set_editor(MAIN, EditorInput::default());
+            let react_open = || {
+                host.request_typing_in_input(MAIN, json!({"typing": true}))
+                    .unwrap()
+            };
+            if dom_first {
+                dom_clear();
+                react_open();
+            } else {
+                react_open();
+                dom_clear();
+            }
+            assert_eq!(host.input.lock().unwrap().editor_blocks(), (true, false));
+            host.set_editor(
+                MAIN,
+                EditorInput {
+                    typing_in_input: false,
+                    ime: true,
+                },
+            );
+            host.request_typing_in_input(MAIN, json!({"typing": false}))
+                .unwrap();
+            assert_eq!(host.input.lock().unwrap().editor_blocks(), (false, true));
+            dom_clear();
+            assert_eq!(host.input.lock().unwrap().editor_blocks(), (false, false));
+        }
+    }
+
+    #[test]
+    fn opening_pad_starts_in_standby_even_while_leased_or_recording() {
+        let root = tempfile::tempdir().unwrap();
+        let mut options = bdsp_core_gateway::GatewayOptions::new(root.path(), root.path());
+        options.synthetic.enabled = true;
+        let gateway = Arc::new(CoreGateway::new(options).unwrap());
+        let host = HostState::default();
+        host.attach_gateway(gateway.clone());
+        gateway
+            .request(
+                "devices.connectEasyCon",
+                json!({"port":bdsp_core_gateway::VIRTUAL_EASYCON_PORT}),
+            )
+            .unwrap();
+        let port = gateway.controller_port();
+        let lease = port.acquire().unwrap();
+        host.install_pad_hook(KeyboardHook::start(KeyboardActions::default()).unwrap())
+            .unwrap();
+        assert_eq!(
+            json!(host.keyboard_status()),
+            json!({"enabled": false, "available": false})
+        );
+        drop(lease);
+        host.teardown_keyboard();
+        gateway
+            .request("scripts.record", json!({"action":"start"}))
+            .unwrap();
+        host.install_pad_hook(KeyboardHook::start(KeyboardActions::default()).unwrap())
+            .unwrap();
+        assert_eq!(
+            json!(host.keyboard_status()),
+            json!({"enabled": false, "available": true})
+        );
+        assert_eq!(
+            host.keyboard.lock().unwrap().as_ref().unwrap().mode(),
+            ManualChannelState::Standby
+        );
+        host.teardown_keyboard();
+        gateway.shutdown_drain().unwrap();
+    }
+
+    #[test]
+    fn keymap_persists_electron_format_and_keeps_old_mapping_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("中文目录");
+        let host = HostState::default();
+        assert!(
+            host.prefs
+                .set(PreferencesStore::load(&data).unwrap())
+                .is_ok()
+        );
+        let mapping = BTreeMap::from([("g".to_owned(), "A".to_owned())]);
+        host.set_keymap(mapping.clone()).unwrap();
+        let file = data.join("controller-keymap.json");
+        let wire: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(wire, json!({"mapping": mapping}));
+        assert_eq!(
+            PreferencesStore::load(&data)
+                .unwrap()
+                .load_keymap()
+                .unwrap(),
+            Some(mapping.clone())
+        );
+        let invalid = BTreeMap::from([("INVALID".to_owned(), "A".to_owned())]);
+        assert!(host.set_keymap(invalid).is_err());
+        assert_eq!(host.keymap.lock().unwrap().bindings(), &mapping);
+        std::fs::rename(&file, data.join("old-keymap.json")).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let next = BTreeMap::from([("h".to_owned(), "B".to_owned())]);
+        assert!(host.set_keymap(next).is_err());
+        assert_eq!(host.keymap.lock().unwrap().bindings(), &mapping);
+    }
 }

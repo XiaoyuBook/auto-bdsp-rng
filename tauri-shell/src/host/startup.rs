@@ -89,13 +89,15 @@ impl StartupOptions {
     ) -> Result<GatewayOptions, StartupError> {
         let exe = env::current_exe()?;
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent();
-        self.gateway_options_from_roots(
+        let mut options = self.gateway_options_from_roots(
             data_root,
             resource_dir
                 .into_iter()
                 .chain(exe.parent())
                 .chain(workspace),
-        )
+        )?;
+        options.resource_dir = resource_dir.map(Path::to_path_buf);
+        Ok(options)
     }
 
     fn gateway_options_from_roots<'a>(

@@ -13,6 +13,7 @@
     "active": false,
     "icon": ["../docs/assets/app-icon.ico", "../docs/assets/app-icon.png"],
     "resources": {
+      "resources/ocr-manifest.json": "ocr-manifest.json",
       "../script": "script",
       "../desktop/data/bdsp-starter": "data/bdsp-starter",
       "../third_party/Project_Xs_CHN/configs": "config/configs",

@@ -1,6 +1,7 @@
 //! 宿主的界面、独立预览及更新检查偏好。
 
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -13,8 +14,10 @@ use std::{
 use serde::Serialize;
 use serde_json::Value;
 
-use super::windows::PreviewPreferences;
+use super::windows::{MainGeometry, PreviewPreferences};
 
+const GEOMETRY_FILE: &str = "main-window.json";
+const KEYMAP_FILE: &str = "controller-keymap.json";
 const UI_FILE: &str = "host-preferences.json";
 const LEGACY_UI_FILE: &str = "automation/desktop-preferences.json";
 const UPDATE_FILE: &str = "updates/settings.json";
@@ -126,6 +129,35 @@ impl PreferencesStore {
             preferences: Mutex::new(preferences),
             updates: Mutex::new(UpdateSettings { auto_check }),
         })
+    }
+
+    pub(crate) fn main_geometry(&self) -> Result<Option<MainGeometry>, String> {
+        let Some(data_dir) = &self.data_dir else {
+            return Ok(None);
+        };
+        Ok(read_json(&data_dir.join(GEOMETRY_FILE))?.and_then(|saved| {
+            serde_json::from_value::<MainGeometry>(saved)
+                .ok()
+                .filter(MainGeometry::valid)
+        }))
+    }
+
+    pub(crate) fn save_main_geometry(&self, geometry: &MainGeometry) -> Result<(), String> {
+        self.persist(GEOMETRY_FILE, geometry)
+    }
+
+    /// 读取兼容 Electron 的键位文件。未知或损坏的映射由宿主回退到默认键位。
+    pub(crate) fn load_keymap(&self) -> Result<Option<BTreeMap<String, String>>, String> {
+        let Some(data_dir) = &self.data_dir else {
+            return Ok(None);
+        };
+        Ok(read_json(&data_dir.join(KEYMAP_FILE))?
+            .and_then(|value| serde_json::from_value(value.get("mapping")?.clone()).ok()))
+    }
+
+    /// 原子保存完整映射，写盘失败时原文件与运行中的键位继续有效。
+    pub(crate) fn save_keymap(&self, mapping: &BTreeMap<String, String>) -> Result<(), String> {
+        self.persist(KEYMAP_FILE, &serde_json::json!({"mapping": mapping}))
     }
 
     /// 读取最后一次成功提交的完整界面偏好。

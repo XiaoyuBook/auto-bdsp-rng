@@ -161,6 +161,8 @@ impl GatewayHostPorts for HeadlessHostPorts {
 pub struct GatewayOptions {
     pub config_dir: PathBuf,
     pub scripts_dir: PathBuf,
+    /// 只读应用资源根目录，可包含 `ocr/`。
+    pub resource_dir: Option<PathBuf>,
     pub legacy_root: Option<PathBuf>,
     /// 可选旧 QSettings JSON 值的文本文件，未指定时在 Windows 读取当前用户注册表。
     pub legacy_delay_file: Option<PathBuf>,
@@ -176,6 +178,7 @@ impl GatewayOptions {
         Self {
             config_dir: config_dir.into(),
             scripts_dir: scripts_dir.into(),
+            resource_dir: None,
             legacy_root: None,
             legacy_delay_file: None,
             synthetic: SyntheticOptions::default(),
@@ -227,7 +230,7 @@ pub struct GatewayInner {
     pub(crate) ocr_state: OcrState,
     events: EventHub,
     workers: Mutex<Vec<JoinHandle<()>>>,
-    shutdown: Mutex<Option<Result<(), GatewayError>>>,
+    shutdown: Mutex<Option<ShutdownState>>,
     closing: AtomicBool,
     stopped: AtomicBool,
 }
@@ -239,6 +242,12 @@ impl Deref for CoreGateway {
     }
 }
 
+struct ShutdownState {
+    result: Result<(), GatewayError>,
+    retry_logs: bool,
+    resources_released: bool,
+}
+
 impl CoreGateway {
     /// 打开生产服务，完成终态订阅后才返回可用入口。构造时不打开视频或串口。
     /// 若提供了 OCR 注入则优先采用它。配置目录下发现完整模型和运行时后加载本地 OCR。
@@ -246,6 +255,7 @@ impl CoreGateway {
         let GatewayOptions {
             config_dir,
             scripts_dir,
+            resource_dir,
             legacy_root,
             legacy_delay_file,
             synthetic,
@@ -258,7 +268,11 @@ impl CoreGateway {
             .map_err(GatewayError::from_error)?;
         let frames = video.hub();
         let logs = Arc::new(LogHub::new(10_000));
-        let ocr = ocr.or_else(|| load_ocr(&config_dir, &logs));
+        let exe = std::env::current_exe().ok();
+        let roots = std::iter::once(config_dir.as_path())
+            .chain(resource_dir.as_deref())
+            .chain(exe.as_deref().and_then(Path::parent));
+        let ocr = ocr.or_else(|| load_ocr(roots, &logs));
         let gateway = Self {
             inner: Arc::new(GatewayInner {
                 config: Arc::new(ConfigStore::new(&config_dir)),
@@ -422,9 +436,8 @@ impl CoreGateway {
         self.stop_automation_current();
     }
     /// 浮窗关闭时停止手动录制。调用可重复，归中由改变键盘通道状态的宿主负责。
-    pub fn gamepad_closed(&self) {
-        self.stop_recording();
-        self.emit(json!({"type":"controller.gamepadClosed"}));
+    pub fn gamepad_closed(&self, generation: u64) {
+        self.close_recording_pad(generation);
     }
 
     /// 禁止新任务，取消并等待活动任务、确认当前串口归中、刷新日志并释放视频。
@@ -433,11 +446,27 @@ impl CoreGateway {
         self.shutdown_until(Instant::now() + DEFAULT_DRAIN_TIMEOUT)
     }
 
+    /// 用户已看到第一次排空失败并再次请求退出。保留首次结果，禁止重新开放硬件。
+    /// 仅在设备与后台任务均已释放时重试尚可恢复的刷盘步骤。
+    pub fn confirm_shutdown_exit(&self) -> Result<(), GatewayError> {
+        let mut shutdown = self.shutdown.lock().unwrap();
+        let state = shutdown
+            .as_mut()
+            .ok_or_else(|| GatewayError::new("尚未执行首次排空。"))?;
+        if !state.resources_released {
+            return state.result.clone();
+        }
+        if state.retry_logs && self.retry_shutdown_flush()? {
+            state.retry_logs = false;
+        }
+        Ok(())
+    }
+
     /// 使用给定真实单调截止时刻排空。虚拟测试时钟不会延长设备 I/O 的时间预算。
     pub fn shutdown_until(&self, deadline: Instant) -> Result<(), GatewayError> {
         let mut previous = self.shutdown.lock().unwrap();
         if let Some(result) = previous.as_ref() {
-            return result.clone();
+            return result.result.clone();
         }
         self.closing.store(true, Ordering::Release);
         self.sync_activity();
@@ -508,7 +537,9 @@ impl CoreGateway {
             .iter()
             .map(|failure| failure.message.clone())
             .collect();
+        let mut resources_released = !drained.report.timed_out;
         if let Err(error) = self.video.lock().unwrap().stop(remaining_ms(deadline)) {
+            resources_released = false;
             failures.push(error.to_string());
         }
         self.controller.disconnect();
@@ -524,6 +555,7 @@ impl CoreGateway {
                 );
             }
             if !handle.is_finished() {
+                resources_released = false;
                 failures.push("后台任务未在排空期限内退出".into());
             } else if handle.join().is_err() {
                 failures.push("后台任务异常退出".into());
@@ -534,7 +566,16 @@ impl CoreGateway {
         } else {
             Err(GatewayError::coded("DRAIN_FAILED", failures.join("；")))
         };
-        *previous = Some(result.clone());
+        let retry_logs = drained
+            .report
+            .failures
+            .iter()
+            .any(|failure| failure.resource == "logs");
+        *previous = Some(ShutdownState {
+            result: result.clone(),
+            retry_logs,
+            resources_released,
+        });
         result
     }
 
@@ -654,28 +695,141 @@ fn remaining_ms(deadline: Instant) -> u64 {
         .as_millis() as u64
 }
 
-fn load_ocr(config_dir: &Path, logs: &LogHub) -> Option<Arc<dyn OcrEngine>> {
-    let dir = config_dir.join("ocr");
-    if !dir.join("rec.onnx").is_file() {
-        return None;
-    }
-    let name = if cfg!(target_os = "windows") {
-        "onnxruntime.dll"
-    } else if cfg!(target_os = "macos") {
-        "libonnxruntime.dylib"
-    } else {
-        "libonnxruntime.so"
-    };
-    match OrtPaddleOcrEngine::open(&dir, dir.join(name), OcrBackend::DirectMl) {
-        Ok(engine) => Some(Arc::new(engine)),
-        Err(error) => {
-            logs.publish(LogMessage::new(
-                wall_ms(),
-                LogLevel::Warn,
-                "ocr",
-                format!("OCR 模型初始化失败：{error}"),
-            ));
-            None
+const OCR_RUNTIME_NAME: &str = if cfg!(target_os = "windows") {
+    "onnxruntime.dll"
+} else if cfg!(target_os = "macos") {
+    "libonnxruntime.dylib"
+} else {
+    "libonnxruntime.so"
+};
+
+fn load_ocr<'a>(
+    roots: impl Iterator<Item = &'a Path>,
+    logs: &LogHub,
+) -> Option<Arc<dyn OcrEngine>> {
+    discover_ocr(roots, logs, |dir| {
+        OrtPaddleOcrEngine::open(dir, dir.join(OCR_RUNTIME_NAME), OcrBackend::DirectMl)
+            .map(|engine| Arc::new(engine) as Arc<dyn OcrEngine>)
+            .map_err(|error| error.to_string())
+    })
+}
+
+fn discover_ocr<'a, T>(
+    roots: impl Iterator<Item = &'a Path>,
+    logs: &LogHub,
+    open: impl Fn(&Path) -> Result<T, String>,
+) -> Option<T> {
+    let mut checked = Vec::new();
+    let mut failures = Vec::new();
+    for dir in roots.map(|root| root.join("ocr")) {
+        if checked.contains(&dir) {
+            continue;
         }
+        let errors: Vec<_> = ["det.onnx", "rec.onnx", "dict.txt", OCR_RUNTIME_NAME]
+            .into_iter()
+            .filter_map(|name| match fs::metadata(dir.join(name)) {
+                Ok(info) if info.is_file() && info.len() != 0 => None,
+                Ok(_) => Some(format!("{name} 空文件或无效文件")),
+                Err(error) => Some(format!("{name}: {error}")),
+            })
+            .collect();
+        let result = if errors.is_empty() {
+            open(&dir)
+        } else {
+            Err(errors.join("，"))
+        };
+        match result {
+            Ok(engine) => {
+                if !failures.is_empty() {
+                    logs.publish(LogMessage::new(
+                        wall_ms(),
+                        LogLevel::Warn,
+                        "ocr",
+                        format!(
+                            "OCR 已从 {} 加载；跳过 {}",
+                            dir.display(),
+                            failures.join("；")
+                        ),
+                    ));
+                }
+                return Some(engine);
+            }
+            Err(error) => failures.push(format!("{}: {error}", dir.display())),
+        }
+        checked.push(dir);
+    }
+    logs.publish(LogMessage::new(
+        wall_ms(),
+        LogLevel::Warn,
+        "ocr",
+        format!("本地 OCR 不可用；{}", failures.join("；")),
+    ));
+    None
+}
+
+#[cfg(test)]
+mod ocr_discovery_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_ocr_directory_reports_all_missing_assets_and_uses_chinese_resource_path() {
+        let path = std::env::temp_dir().join(format!("bdsp-ocr-discovery-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        let writable = path.join("新用户");
+        let resources = path.join("应用资源");
+        let exe = path.join("程序目录");
+        fs::create_dir_all(&writable).unwrap();
+        let roots = [&writable, &resources, &exe].map(PathBuf::as_path);
+        let logs = LogHub::new(10);
+        assert!(
+            discover_ocr::<()>(roots.into_iter(), &logs, |_| panic!(
+                "缺失文件时不得启动运行时"
+            ))
+            .is_none()
+        );
+        let entries = logs.query(Default::default()).entries;
+        let diagnostic = &entries.last().unwrap().message.summary;
+        for name in ["det.onnx", "rec.onnx", "dict.txt", OCR_RUNTIME_NAME] {
+            assert!(diagnostic.contains(name), "{diagnostic}");
+        }
+        assert!(diagnostic.contains("新用户"));
+        for root in [&writable, &resources] {
+            fs::create_dir_all(root.join("ocr")).unwrap();
+            for name in ["det.onnx", "rec.onnx", "dict.txt", OCR_RUNTIME_NAME] {
+                fs::write(root.join("ocr").join(name), "fixture").unwrap();
+            }
+        }
+        fs::write(writable.join("ocr/det.onnx"), []).unwrap();
+        let selected = discover_ocr(roots.into_iter(), &logs, |dir| Ok(dir.to_path_buf())).unwrap();
+        assert_eq!(selected, resources.join("ocr"));
+        assert!(
+            logs.query(Default::default())
+                .entries
+                .last()
+                .unwrap()
+                .message
+                .summary
+                .contains("det.onnx 空文件")
+        );
+        fs::write(writable.join("ocr/det.onnx"), "fixture").unwrap();
+        let selected = discover_ocr(roots.into_iter(), &logs, |dir| {
+            if dir.starts_with(&writable) {
+                Err("rec.onnx 损坏".into())
+            } else {
+                Ok(dir.to_path_buf())
+            }
+        })
+        .unwrap();
+        assert_eq!(selected, resources.join("ocr"));
+        assert!(
+            logs.query(Default::default())
+                .entries
+                .last()
+                .unwrap()
+                .message
+                .summary
+                .contains("rec.onnx 损坏")
+        );
+        fs::remove_dir_all(path).unwrap();
     }
 }

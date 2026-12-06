@@ -1,6 +1,8 @@
+/// <reference types="vite/client" />
 import { Children, isValidElement, type ReactNode } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
-import { connectBackend, getState, openVirtualPad, setState } from '../store';
+import inputProbe from '../../../tauri-shell/src/host/window_input.js?raw';
+import { connectBackend, getState, openVirtualPad, setState, setUi } from '../store';
 import { VirtualPad } from '../ui/Shell';
 import { JoyConPad } from '../ui/JoyConPad';
 
@@ -31,7 +33,7 @@ function findNode(node: ReactNode, predicate: (props: Record<string, unknown>) =
 
 afterEach(() => { hooks.tauri = false; vi.unstubAllGlobals(); });
 
-function mountPad() {
+async function mountPad() {
   hooks.ref = 0;
   hooks.refs.length = 0;
   hooks.effects.length = 0;
@@ -42,11 +44,12 @@ function mountPad() {
   vi.stubGlobal('document', documentTarget);
   vi.stubGlobal('Element', class {});
   vi.stubGlobal('HTMLElement', class { matches() { return true; } });
-  const request = vi.fn(async (_cmd: string, _payload: unknown) => ({ enabled: true, available: true }) as never);
+  const request = vi.fn(async (cmd: string, _payload: unknown) => (cmd === 'controller.openGamepad'
+    ? { open: true } : { enabled: true, available: true }) as never);
   const original = getState();
   const off = connectBackend({ request, subscribe: () => () => {} });
   setState((s) => ({
-    connected: false,
+    connected: hooks.tauri,
     keymap: { k: 'B', h: 'HOME' },
     controllerKeyboard: { enabled: true, available: true },
     devices: { ...s.devices, easycon: { status: 'connected' } },
@@ -56,7 +59,7 @@ function mountPad() {
   const cleanups = hooks.effects.map((effect) => effect());
   hooks.ref = 0;
   hooks.mounting = false;
-  openVirtualPad();
+  await openVirtualPad();
   expect(VirtualPad()).toBeNull();
   function key(type: 'keydown' | 'keyup', letter: string, repeat = false) {
     documentTarget.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), {
@@ -72,7 +75,7 @@ function mountPad() {
 }
 
 it.each(['blur', 'visibilitychange'])('桌面版主窗在 %s 时释放按住的键盘按键并由独立浮窗展示手柄', async (event) => {
-  const { request, key, windowTarget, documentTarget, dispose } = mountPad();
+  const { request, key, windowTarget, documentTarget, dispose } = await mountPad();
   try {
     expect(request).toHaveBeenCalledWith('controller.openGamepad', {});
     key('keydown', 'k');
@@ -84,7 +87,7 @@ it.each(['blur', 'visibilitychange'])('桌面版主窗在 %s 时释放按住的�
 });
 
 it('快速双按 HOME 发出两组按下和松开，长按产生的自动重复不额外触发', async () => {
-  const { request, key, dispose } = mountPad();
+  const { request, key, dispose } = await mountPad();
   try {
     key('keydown', 'h');
     key('keydown', 'h', true);
@@ -97,23 +100,48 @@ it('快速双按 HOME 发出两组按下和松开，长按产生的自动重复�
   } finally { dispose(); }
 });
 
-it('Tauri 主窗同步编辑与组合态，DOM 键盘不会重复向游戏发包', async () => {
+it.each([true, false])('Tauri 模态与 DOM 焦点独立报告，DOM false 先到=%s', async (domFirst) => {
   hooks.tauri = true;
-  const { request, key, documentTarget, dispose } = mountPad();
+  const { request, key, documentTarget, windowTarget, dispose } = await mountPad();
   try {
-    await vi.waitFor(() => expect(request).toHaveBeenCalledWith('controller.setTypingInInput', { typing: false }));
-    request.mockClear();
+    const arrivals: string[] = [];
+    const invoke = vi.fn(async (_command: string, data: { payload: { typingInInput: boolean; ime: boolean } }) => {
+      if (!data.payload.typingInInput) arrivals.push('DOM');
+    });
+    Object.assign(windowTarget, { __TAURI_INTERNALS__: { invoke } });
+    // 同时执行实际的注入探针与 React 组件副作用。
+    new Function(inputProbe)();
     documentTarget.activeElement = new HTMLElement();
     documentTarget.dispatchEvent(new Event('focusin'));
-    await vi.waitFor(() => expect(request).toHaveBeenLastCalledWith('controller.setTypingInInput', { typing: true }));
-    documentTarget.dispatchEvent(new Event('compositionstart'));
-    documentTarget.activeElement = null;
-    documentTarget.dispatchEvent(new Event('focusout'));
-    documentTarget.dispatchEvent(new Event('compositionend'));
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(1));
+    request.mockImplementation(async (command, payload) => {
+      if (command === 'controller.setTypingInInput' && (payload as { typing: boolean }).typing) arrivals.push('React');
+      return { enabled: true, available: true } as never;
+    });
+    const renderBlock = async (blocked: boolean) => {
+      setUi({ popover: blocked ? 'easycon' : null });
+      hooks.ref = 0;
+      hooks.effects.length = 0;
+      hooks.mounting = true;
+      VirtualPad();
+      hooks.effects[0]();
+      await vi.waitFor(() => expect(request).toHaveBeenCalledWith('controller.setTypingInInput', { typing: blocked }));
+    };
+    const blurDom = async () => {
+      documentTarget.activeElement = null;
+      documentTarget.dispatchEvent(new Event('focusout'));
+      await vi.waitFor(() => expect(invoke).toHaveBeenLastCalledWith('host_input', {
+        command: 'state', payload: { typingInInput: false, ime: false },
+      }));
+    };
+    if (domFirst) { await blurDom(); await renderBlock(true); }
+    else { await renderBlock(true); await blurDom(); }
+    expect(arrivals).toEqual(domFirst ? ['DOM', 'React'] : ['React', 'DOM']);
     key('keydown', 'h');
     key('keyup', 'h');
-    await vi.waitFor(() => expect(request).toHaveBeenLastCalledWith('controller.setTypingInInput', { typing: false }));
     expect(request.mock.calls.some(([command]) => command === 'controller.key')).toBe(false);
+    request.mockClear();
+    await renderBlock(false);
   } finally { dispose(); }
 });
 

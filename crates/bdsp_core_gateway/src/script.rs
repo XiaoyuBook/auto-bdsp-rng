@@ -27,6 +27,8 @@ struct ScriptSession {
     runtime: ScriptRunState,
     active: Option<ScriptWorker>,
     recording: Recording,
+    pad_generation: u64,
+    pad_open: bool,
 }
 
 struct ScriptWorker {
@@ -49,6 +51,7 @@ enum Recording {
 
 struct Tape {
     recorder: ScriptRecorder,
+    started_ms: u64,
     last_ms: u64,
     hat: HatDir,
     generation: u64,
@@ -389,8 +392,36 @@ impl CoreGateway {
         let _ = self.set_recording("stop");
     }
 
-    fn set_recording(&self, action: &str) -> Result<(), GatewayError> {
+    /// 登记浮窗会话。重开时同步结束旧窗口录制，随后迟到的旧关闭不再改变录制。
+    pub fn gamepad_opened(&self, generation: u64) {
         let mut session = self.script.0.lock().unwrap();
+        if generation <= session.pad_generation {
+            return;
+        }
+        if session.pad_open {
+            let _ = self.update_recording(&mut session, "stop");
+        }
+        session.pad_generation = generation;
+        session.pad_open = true;
+    }
+
+    pub(crate) fn close_recording_pad(&self, generation: u64) {
+        let mut session = self.script.0.lock().unwrap();
+        if session.pad_open && session.pad_generation == generation {
+            session.pad_open = false;
+            let _ = self.update_recording(&mut session, "stop");
+        }
+    }
+
+    fn set_recording(&self, action: &str) -> Result<(), GatewayError> {
+        self.update_recording(&mut self.script.0.lock().unwrap(), action)
+    }
+
+    fn update_recording(
+        &self,
+        session: &mut ScriptSession,
+        action: &str,
+    ) -> Result<(), GatewayError> {
         let now = self.clock.now_ms();
         match action {
             "start" | "resume" => {
@@ -408,6 +439,7 @@ impl CoreGateway {
                 }
                 session.recording = Recording::On(Tape {
                     recorder: ScriptRecorder::new(now),
+                    started_ms: now,
                     last_ms: now,
                     hat: HatDir::Center,
                     generation: output.connection_generation,
@@ -446,10 +478,12 @@ impl CoreGateway {
             return;
         };
         let edge = tap.edge;
-        if edge.connection_generation != tape.generation || edge.observed_at_ms < tape.last_ms {
+        if edge.connection_generation != tape.generation || edge.observed_at_ms < tape.started_ms {
             return;
         }
-        tape.last_ms = edge.observed_at_ms;
+        // 录制沿串口成功写入顺序。排队中的原生边沿可能晚于页内按键送出，
+        // 保留该边沿并将其等待时间钳到同一时刻，避免负等待或吞键。
+        tape.last_ms = tape.last_ms.max(edge.observed_at_ms);
         let inputs = match edge.change {
             ManualInputChange::Button { button, pressed } => {
                 vec![button_input(button_key(button), pressed)]
@@ -478,7 +512,7 @@ impl CoreGateway {
         };
         let mut lines = Vec::new();
         for input in inputs {
-            if let Ok(written) = tape.recorder.record(edge.observed_at_ms, &input) {
+            if let Ok(written) = tape.recorder.record(tape.last_ms, &input) {
                 lines.extend_from_slice(written);
             }
         }
