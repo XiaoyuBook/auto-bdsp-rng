@@ -8,8 +8,8 @@ use std::{
 use arbiter::{CancelToken, InteractivePermit};
 use bdsp_actions::{
     blink::{
-        BlinkCapture, BlinkCaptureConfig, BlinkEntryMode, BlinkEvent, capture_player_blinks,
-        capture_seed_40, capture_seed_munchlax_64,
+        BlinkCapture, BlinkCaptureConfig, BlinkEntryMode, BlinkEvent, blink_keepalive_due,
+        capture_player_blinks, capture_seed_40, capture_seed_munchlax_64,
     },
     timing::{ActionContext, ClockFns},
 };
@@ -283,7 +283,7 @@ impl CoreGateway {
             }
         }
         let controller = self.controller.output();
-        let lease = if total >= 40
+        let lease = if blink_keepalive_due(10, total)
             && controller.baud_rate.is_some()
             && !token.is_cancelled()
             && self.frames.generation() == generation

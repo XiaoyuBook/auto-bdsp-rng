@@ -145,6 +145,9 @@ pub(crate) fn log_entry_wire(entry: &LogEntry) -> Value {
     if let Some(round) = entry.message.round {
         value["round"] = json!(round);
     }
+    if !entry.message.context.is_empty() {
+        value["context"] = json!(entry.message.context);
+    }
     value
 }
 
@@ -335,7 +338,7 @@ impl CoreGateway {
             "records.snapshots" => Ok(self.record_snapshots(decode(payload)?)),
             "records.reverseEvidence" => Ok(self.reverse_evidence(decode(payload)?)),
             "records.candidates" => self.page_candidates(decode(payload)?),
-            "records.clear" => Ok(self.clear_records(decode(payload)?)),
+            "records.clear" => self.clear_records(decode(payload)?),
             "records.stopReport" | "records.timeline" => {
                 let scope: Scope = decode(payload)?;
                 let snapshot = self.ledger.snapshot();
@@ -1098,40 +1101,58 @@ impl CoreGateway {
         Ok(json!({"total": total, "rows": rows.iter().map(candidate_wire).collect::<Vec<_>>()}))
     }
 
-    fn clear_records(&self, scope: Scope) -> Value {
+    fn clear_records(&self, scope: Scope) -> Result<Value, GatewayError> {
         let run_id = scope.run_id.as_deref();
+        let exact = scope.key();
+        if scope.round.is_some() && exact.is_none() {
+            return Err(GatewayError::coded(
+                "INVALID_PAYLOAD",
+                "按轮清理需要运行编号",
+            ));
+        }
         let mut searches = self.data.searches.lock().unwrap();
-        let before = self.ledger.snapshot();
-        let through = before
-            .history(run_id)
-            .map(|round| round.summary.key.round)
-            .max();
-        let cleared = self.ledger.clear_history(run_id);
+        let removed = match exact.as_ref() {
+            Some(key) if self.ledger.clear_round(key) => vec![key.clone()],
+            Some(_) => Vec::new(),
+            None => self.ledger.clear_history_keys(run_id),
+        };
         let snapshot = self.ledger.snapshot();
         searches.retain(|_, item| snapshot.round(&item.key).is_some());
-        drop(searches);
         self.data
             .tid_targets
             .lock()
             .unwrap()
-            .retain(|key, _| self.ledger.snapshot().round(key).is_some());
-        if cleared > 0 {
-            let mut event = json!({"type": "records.cleared"});
-            if let Some(id) = run_id {
+            .retain(|key, _| snapshot.round(key).is_some());
+        if let Some(key) = exact.filter(|_| !removed.is_empty()) {
+            self.emit(json!({"type":"records.cleared", "runId":key.run_id, "round":key.round}));
+        } else if !removed.is_empty() {
+            let current_run = snapshot
+                .active()
+                .map(|round| round.summary.key.run_id.as_str())
+                .or_else(|| {
+                    snapshot
+                        .last_terminal()
+                        .map(|terminal| terminal.report.key.run_id.as_str())
+                });
+            let target_run = run_id.or(current_run);
+            let through = target_run.and_then(|id| {
+                removed
+                    .iter()
+                    .filter(|key| key.run_id == id)
+                    .map(|key| key.round)
+                    .max()
+            });
+            let mut event = json!({"type":"records.cleared"});
+            if let Some(id) = target_run {
                 event["runId"] = json!(id);
-                if let Some(through) = through {
-                    event["throughRound"] = json!(through);
-                }
-            } else if let Some(active) = snapshot.active() {
-                event["runId"] = json!(active.summary.key.run_id);
-                event["throughRound"] = json!(active.summary.key.round.saturating_sub(1));
-            } else if let Some(terminal) = before.last_terminal() {
-                event["runId"] = json!(terminal.report.key.run_id);
-                event["throughRound"] = json!(terminal.report.key.round);
+            }
+            if let Some(through) = through {
+                event["throughRound"] = json!(through);
             }
             self.emit(event);
         }
-        json!({"cleared": cleared})
+        drop(searches);
+        Ok(json!({"cleared": removed.len()}))
     }
 }
 
@@ -2497,6 +2518,115 @@ fn record_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_history_clear_and_concurrent_archive_share_the_committed_watermark() {
+        use bdsp_ledger::{DelayStrategy, Phase, RoundFrozen, RoundOutcome, TaskKind};
+        let dir =
+            std::env::temp_dir().join(format!("bdsp-history-regression-{}", std::process::id()));
+        let core = CoreGateway::new(crate::GatewayOptions::new(&dir, &dir)).unwrap();
+        let rpc = |command, payload| core.request(command, payload).unwrap();
+        let frozen = RoundFrozen {
+            delay: 0,
+            strategy: DelayStrategy::Fixed,
+            species: 0,
+            target: None,
+            script_wait_frames: 0,
+            shiny_threshold_sec: None,
+        };
+        let events = core.subscribe_events();
+        core.emit(json!({"type":"run.started","runId":"target"}));
+        let start = |run, round| {
+            let key = RoundKey::new(run, round);
+            core.ledger
+                .start_round(
+                    key.clone(),
+                    TaskKind::Tid,
+                    Phase::Capture,
+                    1,
+                    frozen.clone(),
+                )
+                .unwrap();
+            if run == "target" {
+                core.emit(json!({"type":"round.started","summary":{"runId":run,"round":round}}));
+                core.emit(json!({"type":"timeline","item":{"runId":run,"round":round}}));
+            }
+            key
+        };
+        let finish = |key: &RoundKey| {
+            core.ledger
+                .finish_round(key, 2, RoundOutcome::Named)
+                .unwrap()
+        };
+        finish(&start("other", 2));
+        finish(&start("target", 1));
+        finish(&start("target", 2));
+        let active = start("target", 3);
+        let manual = rpc(
+            "tid.table.generate",
+            json!({"seed0":"1","seed1":"2","range":6}),
+        );
+        let manual_page = || rpc("tid.rows", json!({"tableId":manual["tableId"]}));
+        let rounds = |run| rpc("records.rounds", json!({"runId":run}));
+        let snapshot_rounds = || {
+            core.snapshot_bundle()
+                .events
+                .iter()
+                .filter(|e| e["type"] == "timeline")
+                .map(|e| e["item"]["round"].as_u64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rpc("records.clear", json!({"runId":"target","round":2}))["cleared"],
+            1
+        );
+        assert_eq!(
+            rpc("records.clear", json!({"runId":"target","round":3}))["cleared"],
+            0
+        );
+        let before = rounds("target");
+        let retained: Vec<_> = before
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["round"].as_u64().unwrap())
+            .collect();
+        assert_eq!(retained, [3, 1]);
+        assert_eq!(rounds("other")[0]["round"], 2);
+        assert_eq!(manual_page()["total"], 7);
+        assert!(snapshot_rounds().iter().all(|round| *round != 2));
+        let gate = std::sync::Barrier::new(2);
+        let cleared = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                gate.wait();
+                finish(&active);
+            });
+            gate.wait();
+            rpc("records.clear", json!({"runId":"target"}))["cleared"]
+                .as_u64()
+                .unwrap()
+        });
+        let emitted: Vec<_> = events
+            .try_iter()
+            .filter(|e| e.event["type"] == "records.cleared")
+            .collect();
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0].event["round"], 2);
+        assert!(emitted[0].event["throughRound"].is_null());
+        assert_eq!(
+            emitted[1].event["throughRound"],
+            if cleared == 2 { 3 } else { 1 }
+        );
+        assert_eq!(
+            rounds("target").as_array().unwrap().len(),
+            (2 - cleared) as usize
+        );
+        assert_eq!(snapshot_rounds().contains(&3), cleared == 1);
+        assert_eq!(rounds("other")[0]["round"], 2);
+        assert_eq!(manual_page()["total"], 7);
+        core.shutdown_drain().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn tid_checkpoint_preserves_id_sequence_and_anchor_timing() {
