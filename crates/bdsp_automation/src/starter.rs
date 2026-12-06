@@ -219,58 +219,68 @@ fn observe_dialogs(
     ocr: &dyn OcrEngine,
     video_gen: u64,
 ) {
-    let mut previous: Option<(u64, String)> = None;
+    let mut previous: Option<(u64, String, u64)> = None;
+    let mut seen = None;
     while !cancel.is_cancelled() {
         let (enabled, generation) = {
             let state = state.lock().unwrap();
             (state.enabled, state.generation)
         };
-        if enabled {
-            let current = read_dialog(hub, ocr, video_gen);
-            let observed_at = clock.now_ms();
-            let mut state = state.lock().unwrap();
-            if cancel.is_cancelled() {
-                break;
+        if !enabled {
+            thread::park_timeout(OBSERVER_INTERVAL);
+            continue;
+        }
+        let frame = hub.latest(video_gen);
+        let observation = match frame {
+            Ok(frame) => {
+                let id = (frame.video_generation, frame.frame_seq);
+                if seen == Some(id) {
+                    cancel.wait_cancelled_until(std::time::Instant::now() + OBSERVER_INTERVAL);
+                    continue;
+                }
+                // 同一帧即使跨观察阶段，也不能重新贡献一次稳定计数。
+                seen = Some(id);
+                let captured = frame.captured_at_ms;
+                read_dialog(&frame, ocr).map(|text| (text, captured))
             }
-            if state.enabled && state.generation == generation {
-                match current {
-                    Ok(current) => {
-                        state.latest = current.as_ref().and_then(|text| {
-                            previous
-                                .as_ref()
-                                .is_some_and(|(previous_gen, previous_text)| {
-                                    *previous_gen == generation && previous_text == text
-                                })
-                                .then(|| (text.clone(), observed_at))
-                        });
-                        previous = current.map(|text| (generation, text));
-                    }
-                    Err(err) => {
-                        state.error = Some((err.code, err.message));
-                        break;
-                    }
+            Err(VideoError::NoFrames) => Ok((None, 0)),
+            Err(error) => Err(error.into()),
+        };
+        let now = clock.now_ms();
+        let mut state = state.lock().unwrap();
+        if cancel.is_cancelled() {
+            break;
+        }
+        // 旧代推理在恢复观察后才返回时，不能污染新锚点或阻塞定拍。
+        if state.enabled && state.generation == generation {
+            match observation {
+                Ok((text, captured)) => {
+                    let fresh = text.filter(|_| now.saturating_sub(captured) <= OBSERVATION_TTL_MS);
+                    state.latest = fresh.as_ref().and_then(|text| {
+                        previous
+                            .as_ref()
+                            .is_some_and(|(old_generation, old_text, old_at)| {
+                                *old_generation == generation
+                                    && old_text == text
+                                    && now.saturating_sub(*old_at) <= OBSERVATION_TTL_MS
+                            })
+                            .then(|| (text.clone(), captured))
+                    });
+                    previous = fresh.map(|text| (generation, text, captured));
+                }
+                Err(err) => {
+                    state.error = Some((err.code, err.message));
+                    break;
                 }
             }
-            // 旧代推理在恢复观察后才返回时，不能污染新锚点或阻塞定拍。
-            drop(state);
-            cancel.wait_cancelled_until(std::time::Instant::now() + OBSERVER_INTERVAL);
-        } else {
-            thread::park_timeout(OBSERVER_INTERVAL);
         }
+        drop(state);
+        cancel.wait_cancelled_until(std::time::Instant::now() + OBSERVER_INTERVAL);
     }
 }
 
-fn read_dialog(
-    hub: &dyn FrameHub,
-    ocr: &dyn OcrEngine,
-    video_gen: u64,
-) -> Result<Option<String>, WorkflowFailure> {
-    let frame = match hub.latest(video_gen) {
-        Ok(frame) => frame,
-        Err(VideoError::NoFrames) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let Some(image) = crop_starter_dialog(&frame)? else {
+fn read_dialog(frame: &RawFrame, ocr: &dyn OcrEngine) -> Result<Option<String>, WorkflowFailure> {
+    let Some(image) = crop_starter_dialog(frame)? else {
         return Ok(None);
     };
     match ocr.recognize(&image, OcrPath::DetRec, OcrConstraint::FreeText, 0.0) {
@@ -522,7 +532,15 @@ impl StarterIo for LiveStarterIo<'_, '_> {
     }
 
     fn latest_dialog(&mut self) -> Result<Option<String>, WorkflowFailure> {
-        self.observer.latest(self.ctx.clock.now_ms())
+        let now = self.ctx.clock.now_ms();
+        let live = self.ctx.frame_hub.latest(self.ctx.expected_video_gen)?;
+        if now.saturating_sub(live.captured_at_ms) > OBSERVATION_TTL_MS {
+            return Err(WorkflowFailure::new(
+                StopCode::DeviceLost,
+                "御三家视频停帧超过 2 秒，已停止对话推进",
+            ));
+        }
+        self.observer.latest(now)
     }
 
     fn observe(&mut self, enabled: bool) {

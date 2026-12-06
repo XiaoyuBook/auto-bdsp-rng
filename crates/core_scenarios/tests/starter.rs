@@ -51,6 +51,7 @@ enum Case {
     OnTime,
     LateFirst,
     LateCursor,
+    SingleStaleBalls,
 }
 
 struct FixtureDir(PathBuf);
@@ -347,6 +348,18 @@ impl ReplayClock {
                     START | DOCTOR | SECOND_DIALOG | BALLS | POSITION | CONFIRM => {
                         // 受限步进给观察线程留出两次稳定识别的机会，同时加快固定按键间隙。
                         self.time.advance_by(Duration::from_millis(10));
+                        let level = match d.phase.as_str() {
+                            START => Some(206),
+                            DOCTOR => Some(207),
+                            SECOND_DIALOG => Some(208),
+                            BALLS => Some(209),
+                            _ => None,
+                        };
+                        if let Some(level) = level
+                            && !(self.case == Case::SingleStaleBalls && d.phase == BALLS)
+                        {
+                            d.frames.publish(self.time.now_ms(), OPEN, Some(level));
+                        }
                         thread::sleep(Duration::from_millis(1));
                     }
                     "" => {}
@@ -390,13 +403,19 @@ fn run(case: Case) {
     let mut options = GatewayOptions::new(dir.0.join("config"), dir.0.join("scripts"));
     options.legacy_root = Some(dir.0.join("legacy"));
     options.clock = Some(clock.clone());
-    options.ocr = Some(Arc::new(MockOcrEngine::new(|image, path| {
+    let ocr_clock = clock.clone();
+    options.ocr = Some(Arc::new(MockOcrEngine::new(move |image, path| {
         let text = if path == OcrPath::DetRec && (image.width(), image.height()) == (48, 10) {
             match image.bytes()[0] {
                 206 => "怎麼回事？剛才那兩人……",
                 207 => "想還給博士",
                 208 => "搞什麼啊",
-                209 => "要選哪隻",
+                209 => {
+                    if case == Case::SingleStaleBalls {
+                        ocr_clock.time.advance_by(Duration::from_millis(2100));
+                    }
+                    "要選哪隻"
+                }
                 _ => "",
             }
         } else {
@@ -504,6 +523,25 @@ fn run(case: Case) {
                 [a.clone(), up, a]
             );
         }
+        Case::SingleStaleBalls => {
+            assert!(
+                terminal["report"]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("视频停帧"),
+                "{terminal}"
+            );
+            assert!(
+                drive
+                    .phase_reports
+                    .iter()
+                    .all(|(label, _, _)| label != POSITION && label != CONFIRM)
+            );
+            let after_balls = pressed(stage(BALLS).2, raw.len());
+            assert!(after_balls.iter().all(|report| *report == a));
+            // 允许进入精灵球界面的尾部固定 A，选择序列还需要定位和确认。
+            assert!(after_balls.len() <= 1, "{after_balls:?}");
+        }
         Case::LateFirst | Case::LateCursor => {
             assert_eq!(terminal["report"]["code"], "missedTrigger", "{terminal}");
             assert!(
@@ -521,7 +559,7 @@ fn run(case: Case) {
             let (boundary, detail) = match case {
                 Case::LateFirst => (FIRST, "第一段倒计时按键超时"),
                 Case::LateCursor => (POSITION, "尚未开始光标定位"),
-                Case::OnTime => unreachable!(),
+                _ => unreachable!(),
             };
             assert!(
                 terminal["report"]["detail"]
@@ -548,4 +586,9 @@ fn managed_starter_skips_when_countdown_is_over_150_ms_late() {
 #[test]
 fn managed_starter_skips_when_cursor_reaches_selection_frame() {
     run(Case::LateCursor);
+}
+
+#[test]
+fn managed_starter_rejects_one_stopped_frame_with_delayed_ocr() {
+    run(Case::SingleStaleBalls);
 }
