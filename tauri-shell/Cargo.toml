@@ -19,7 +19,6 @@ bdsp_config_store = { path = "../crates/bdsp_config_store" }
 bdsp_core_gateway = { path = "../crates/bdsp_core_gateway" }
 controller_port = { path = "../crates/controller_port" }
 notifier = { path = "../crates/notifier" }
-percent-encoding = "2"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

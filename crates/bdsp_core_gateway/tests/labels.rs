@@ -1,5 +1,6 @@
 use std::{fs, sync::Arc};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use bdsp_core_gateway::{CoreGateway, GatewayOptions};
 use ecs_assets::ScriptRepository;
 use serde_json::{Value, json};
@@ -37,6 +38,33 @@ fn publish(core: &CoreGateway, id: u64, bytes: Vec<u8>) -> String {
     generation.to_string()
 }
 
+fn template_image(label: &Value) -> vision_ops::pixel::RgbaImage {
+    let url = label["templateUrl"].as_str().unwrap();
+    let bytes = STANDARD
+        .decode(url.strip_prefix("data:image/png;base64,").unwrap())
+        .unwrap();
+    assert!(bytes.starts_with(b"\x89PNG"));
+    decode_image(&bytes).unwrap()
+}
+
+#[test]
+fn label_list_embeds_every_bundled_template_without_preview_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../script");
+    let core = CoreGateway::new(GatewayOptions::new(dir.path(), scripts)).unwrap();
+    let labels = request(&core, "labels.list", json!({}));
+    let labels = labels.as_array().unwrap();
+    assert!(labels.len() > 4);
+    for label in labels.iter().filter(|label| label["method"] != 107) {
+        let img = template_image(label);
+        assert_eq!(
+            label["templateSize"],
+            json!({"w": img.width(), "h": img.height()})
+        );
+    }
+    core.shutdown_drain().unwrap();
+}
+
 #[test]
 fn pinned_image_label_round_trip_and_script_visibility() {
     let dir = tempfile::tempdir().unwrap();
@@ -52,7 +80,7 @@ fn pinned_image_label_round_trip_and_script_visibility() {
     let labels = request(&core, "labels.list", json!({}));
     assert_eq!(labels.as_array().unwrap().len(), 1);
     assert_eq!(labels[0]["templateSize"], json!({"w": 31, "h": 76}));
-    let img = decode_image(&core.label_preview_png("宝可表").unwrap()).unwrap();
+    let img = template_image(&labels[0]);
     assert_eq!((img.width(), img.height()), (31, 76));
     fs::remove_file(legacy.join("坏文件.IL")).unwrap();
 

@@ -3,7 +3,7 @@
 //! Windows 使用 `http://bdsp-preview.localhost`，Wry 会在进入回调前还原为
 //! `bdsp-preview://localhost`。`sourceId` 是十进制连接代数，换源或重连后不可复用。
 //! Tauri 2 的协议响应体是一次性缓冲区，`live` 每次请求返回一张 JPEG；连续刷新使用
-//! 新请求。`frame` 只返回指定帧号的 JPEG，`pinned`、`draft` 和 `label` 返回原尺寸 PNG。
+//! 新请求。`frame` 只返回指定帧号的 JPEG，`pinned` 和 `draft` 返回原尺寸 PNG。
 
 use std::{
     collections::VecDeque,
@@ -18,7 +18,6 @@ use std::{
 
 use bdsp_config_store::seed_config::{SeedStore, TemplateDraft};
 use bdsp_core_gateway::CoreGateway;
-use percent_encoding::percent_decode_str;
 use tauri::{
     Manager,
     http::{Method, Request, Response, StatusCode, Uri, header},
@@ -192,18 +191,6 @@ impl ProtocolState {
                 self.frame_response(&frame, "image/png", bytes)
             }
             Route::Draft(id, name) => self.draft(id, name),
-            Route::Label(name) => {
-                let PreviewSource::Gateway(gateway) = &self.source else {
-                    return Err(ProtocolError::Route);
-                };
-                let name = percent_decode_str(name)
-                    .decode_utf8()
-                    .map_err(|_| ProtocolError::Route)?;
-                let png = gateway
-                    .label_preview_png(&name)
-                    .map_err(|_| ProtocolError::Route)?;
-                Ok(image_response("image/png", None, png))
-            }
         }
     }
 
@@ -382,7 +369,6 @@ enum Route<'a> {
     Frame(FrameKey),
     Pinned(FrameKey),
     Draft(u64, &'a str),
-    Label(&'a str),
 }
 
 impl<'a> Route<'a> {
@@ -394,14 +380,11 @@ impl<'a> Route<'a> {
                 parts.next()?
             }
             SCHEME if authority.eq_ignore_ascii_case("localhost") => parts.next()?,
-            SCHEME if matches!(authority, "live" | "frame" | "pinned" | "draft" | "label") => {
-                authority
-            }
+            SCHEME if matches!(authority, "live" | "frame" | "pinned" | "draft") => authority,
             _ => return None,
         };
         let name = parts.next()?;
         let parsed = match route {
-            "label" if !name.is_empty() => Self::Label(name),
             "live" => Self::Live(decimal_id(name)?),
             "draft" => Self::Draft(decimal_id(name)?, name),
             "frame" | "pinned" => {
@@ -636,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn gateway_label_template_serves_png_by_unicode_name() {
+    fn gateway_label_draft_uses_preview_protocol_until_saved() {
         let dir = tempfile::tempdir().unwrap();
         let gateway = Arc::new(
             CoreGateway::new(GatewayOptions::new(dir.path(), dir.path().join("scripts"))).unwrap(),
@@ -659,20 +642,20 @@ mod tests {
                 }),
             )
             .unwrap();
-        let url = saved["templateUrl"].as_str().unwrap();
-        let preview = get(&state, url);
-        assert_eq!(preview.status(), StatusCode::OK);
-        assert_eq!(preview.headers()[header::CONTENT_TYPE], "image/png");
-        assert!(preview.body().starts_with(b"\x89PNG"));
-        assert_expired(get(&state, draft_url));
-        assert_eq!(
-            get(&state, &format!("{PREVIEW_ORIGIN}/label/%2e%2e%2fX")).status(),
-            StatusCode::NOT_FOUND
+        assert!(
+            saved["templateUrl"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
         );
+        assert_expired(get(&state, draft_url));
         gateway
             .request("labels.delete", json!({"name": name}))
             .unwrap();
-        assert_eq!(get(&state, url).status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            gateway.request("labels.list", json!({})).unwrap(),
+            json!([])
+        );
         gateway.shutdown_drain().unwrap();
     }
 
