@@ -42,11 +42,11 @@ function Add-ContractTests([string]$Name) {
     foreach ($scenario in $contracts[$Name].Scenarios) { [void]$scenarios.Add($scenario) }
 }
 
-function Invoke-CargoTestPlan([string[]]$CargoArguments) {
-    Write-Host ('cargo ' + ($CargoArguments -join ' '))
+function Invoke-TestPlan([string]$Command, [string[]]$Arguments) {
+    Write-Host ($Command + ' ' + ($Arguments -join ' '))
     if (-not $DryRun) {
-        & cargo @CargoArguments
-        if ($LASTEXITCODE -ne 0) { throw "Cargo failed with exit code $LASTEXITCODE." }
+        & $Command @Arguments
+        if ($LASTEXITCODE -ne 0) { throw "$Command failed with exit code $LASTEXITCODE." }
     }
 }
 
@@ -61,10 +61,14 @@ try {
         $ChangedFiles = @($tracked) + @($untracked)
     }
 
-    foreach ($name in $PublicContract) { Add-ContractTests $name; $checkCore = $true }
+    foreach ($name in $PublicContract) {
+        Add-ContractTests $name
+        $checkCore = $true
+        if ($name -eq 'bdsp_core_gateway') { $checkShell = $true }
+    }
     foreach ($path in $ChangedFiles) {
         $file = $path -replace '\\', '/' -replace '^\./', ''
-        if ($file -in @('rust-toolchain.toml', 'scripts/test-affected.ps1', 'scripts/check-rust-architecture.ps1', '.github/workflows/rust-tauri-ci.yml')) {
+        if ($file -in @('rust-toolchain.toml', 'scripts/test-affected.ps1', 'scripts/test-affected.Tests.ps1', 'scripts/check-rust-architecture.ps1', '.github/workflows/rust-tauri-ci.yml')) {
             $checkCore = $allCore = $checkShell = $true
         } elseif ($file -match '^crates/(Cargo\.(?:toml|lock)$|test_corpus/)') {
             $checkCore = $allCore = $true
@@ -72,6 +76,8 @@ try {
             $checkCore = $true
             $crate = $Matches[1]
             $relative = $Matches[2]
+            # 网关直接接入宿主 IPC，所以网关自身的变更也测试宿主。
+            if ($crate -eq 'bdsp_core_gateway') { $checkShell = $true }
             if ($crate -eq 'core_scenarios' -and $relative -match '^tests/(a_core|b_hunt|c_tid|d_script)\.rs$') {
                 [void]$scenarios.Add($Matches[1])
             } elseif ($relative -match '^(Cargo\.toml$|src/(?:lib\.rs$|(?:public|api|contracts?|types|protocol)(?:/|\.rs$)))') {
@@ -79,16 +85,23 @@ try {
             } else {
                 [void]$packages.Add($crate)
             }
-        } elseif ($file -eq 'frontend/src/contract/generated/core-contract.ts') {
-            $checkCore = $true
-            [void]$packages.Add('bdsp_core_gateway')
-        } elseif ($file -match '^(?:tauri-shell/|docs/assets/app-icon\.(?:ico|png)$)') {
+        } elseif ($file -match '^(?:(?:frontend|tauri-shell|docs/assets|script|desktop/data/bdsp-starter)/|desktop/src/iv-species-bdsp\.json$|third_party/Project_Xs_CHN(?:/|$)|\.gitmodules$)') {
             $checkShell = $true
-            if ($file -match '(keyboard|hook|focus|manual[_-]?input)') {
+            if ($file -eq 'frontend/src/contract/generated/core-contract.ts') {
+                $checkCore = $true
+                [void]$packages.Add('bdsp_core_gateway')
+            }
+            if ($file -match '^tauri-shell/.*(?:keyboard|hook|focus|manual[_-]?input)') {
                 $checkWindows = $checkCore = $true
                 [void]$scenarios.Add('a_core')
             }
         }
+    }
+
+    if ($checkShell) {
+        # 宿主会编译嵌入 React 产物，先验证前端并生成最新的 dist。
+        Invoke-TestPlan 'npm.cmd' @('--prefix', 'frontend', 'test')
+        Invoke-TestPlan 'npm.cmd' @('--prefix', 'frontend', 'run', 'build')
     }
 
     if ($checkCore) {
@@ -102,28 +115,26 @@ try {
     $coreArgs = @('test', '--manifest-path', 'crates/Cargo.toml', '--locked')
     if ($offline) { $coreArgs += '--offline' }
     if ($allCore) {
-        Invoke-CargoTestPlan ($coreArgs + @('--workspace', '--all-features'))
+        Invoke-TestPlan 'cargo' ($coreArgs + @('--workspace', '--all-features'))
     } else {
         foreach ($crate in $contracts.Keys) {
             if (-not $packages.Contains($crate)) { continue }
             $arguments = $coreArgs + @('-p', $crate)
             if ($crate -eq 'bdsp_core_gateway') { $arguments += @('--features', 'specta') }
-            Invoke-CargoTestPlan $arguments
+            Invoke-TestPlan 'cargo' $arguments
         }
         if (-not $packages.Contains('core_scenarios')) {
             $names = [ordered]@{ a_core = 'A-core'; b_hunt = 'B'; c_tid = 'C'; d_script = 'D' }
             foreach ($group in $names.Keys) {
                 if ($scenarios.Contains($group)) {
                     Write-Host ('Scenario ' + $names[$group])
-                    Invoke-CargoTestPlan ($coreArgs + @('-p', 'core_scenarios', '--test', $group))
+                    Invoke-TestPlan 'cargo' ($coreArgs + @('-p', 'core_scenarios', '--test', $group))
                 }
             }
         }
     }
     if ($checkShell) {
-        $shellArgs = @('check', '--manifest-path', 'tauri-shell/Cargo.toml', '--locked')
-        if ($offline) { $shellArgs += '--offline' }
-        Invoke-CargoTestPlan $shellArgs
+        Invoke-TestPlan 'cargo' @('test', '--offline', '-j', '4', '--manifest-path', 'tauri-shell/Cargo.toml', '--locked')
     }
     if ($checkWindows) { Write-Host 'Scenario A-win requires interactive Windows acceptance.' }
     if (-not ($checkCore -or $checkShell)) { Write-Host 'No Rust/Tauri tests selected.' }

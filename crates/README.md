@@ -7,31 +7,45 @@
 从仓库根目录在 PowerShell 执行：
 
 ```powershell
-cargo test --locked --manifest-path crates/Cargo.toml --workspace
+cargo test --locked --manifest-path crates/Cargo.toml --workspace --all-features
 cargo test --locked --manifest-path crates/Cargo.toml -p ecs_runtime --features specta
-cargo check --locked --manifest-path tauri-shell/Cargo.toml
 ```
 
-运行 Tauri 占位窗口需要 Windows MSVC 构建工具和 WebView2 Runtime。执行 `cargo run --locked --manifest-path tauri-shell/Cargo.toml`。宿主先加载 `bootstrap/index.html`，React、原生钩子和设备链路由后续工作包接入。Electron 使用[现有入口](../desktop/README.md)。
+`tauri-shell` 的默认入口使用内置的 `frontend/dist` React 页面和 Rust 核心网关。Windows 构建需要 MSVC 构建工具和 Node.js/npm，运行窗口需要 WebView2 Runtime。干净检出后，从仓库根目录准备资源并构建、测试宿主。
+
+```powershell
+git submodule update --init --recursive third_party/Project_Xs_CHN
+npm.cmd --prefix frontend ci
+npm.cmd --prefix frontend run build
+cargo test --locked --manifest-path tauri-shell/Cargo.toml
+cargo build --locked --manifest-path tauri-shell/Cargo.toml --release
+```
+
+也可运行 `cargo run --locked --manifest-path tauri-shell/Cargo.toml` 启动。合成设备与发布包启动方法见 [Tauri 宿主说明](../tauri-shell/README.md#启动与无外设验收)。仓库继续使用 [Electron 入口](../desktop/README.md)，待 M3 实机验收通过并经用户确认后再切换。
 
 ## 本地和 CI 选测
 
 ```powershell
 .\scripts\test-affected.ps1
-.\scripts\test-affected.ps1 -DryRun -ChangedFiles 'crates/bdsp_rng/src/internal.rs'
+.\scripts\test-affected.ps1 -DryRun -ChangedFiles 'crates/bdsp_rng/src/blink.rs'
 .\scripts\test-affected.ps1 -DryRun -ChangedFiles 'crates/controller_port/src/lib.rs'
-.\scripts\test-affected.ps1 -DryRun -ChangedFiles 'tauri-shell/src/keyboard_hook.rs'
+.\scripts\test-affected.ps1 -DryRun -ChangedFiles 'tauri-shell/src/host/keyboard_hook.rs'
+.\scripts\test-affected.ps1 -DryRun -ChangedFiles 'frontend/src/desktop/tauri.ts'
+.\scripts\test-affected.Tests.ps1
 ```
 
-- 省略 `-ChangedFiles` 时，脚本检查相对于 `HEAD` 的暂存、未暂存和未跟踪文件。CI 传入 PR 或推送的文件列表。
-- 首例只测 `bdsp_rng`。第二例加测 `controller_port`、`bdsp_actions`、`bdsp_core_gateway` 和 A-core。第三例运行 A-core、检查 Tauri 编译并标记 A-win 交互式验收。
+- 省略 `-ChangedFiles` 时，脚本检查相对于 `HEAD` 的暂存、未暂存和未跟踪文件。`-DryRun` 只输出计划。
+- `bdsp_rng` 的实现文件仅测试该 crate。`controller_port` 的 `src/lib.rs` 加测 `bdsp_actions`、`bdsp_core_gateway` 和 A-core。Windows 键盘钩子加测 A-core 并标记 A-win 交互式验收。
+- 前端、Tauri 宿主、网关自身或共享资源改动会先执行 Vitest、构建前端，再执行宿主的离线 `cargo test`。初次执行前按上节初始化子模块和安装前端依赖，并按下方命令填充 Cargo 缓存。
 - `Cargo.toml`、`src/lib.rs` 和 `src/api`、`src/contract`、`src/types` 等契约文件默认联动测试调用方。若在实现文件改动时间单位、排队顺序、失败或重试语义，用 `-PublicContract <crate>` 显式扩测。
 - `core_scenarios` 按 `a_core`、`b_hunt`、`c_tid`、`d_script` 分为四个 Rust 集成测试目标。T02 交付各组契约冒烟，业务语料回放和 A-win 真机验收按迁移规范第 5 节接续。
 - Rust 内核改动会运行 `check-rust-architecture.ps1`。它检查 15 个成员、单向依赖、通用底座的可选特性、工作区 GUI 依赖及 8 个底座的领域词表。
 
-发布候选运行完整离线套件。新环境先填充两套锁文件对应的依赖缓存：
+Windows CI 先运行选测脚本的回归断言，再运行 `-Full`。发布候选也用同一命令，Rust 测试离线执行。新环境先准备子模块、安装前端依赖，并填充两份 Cargo 锁文件对应的依赖缓存。
 
 ```powershell
+git submodule update --init --recursive third_party/Project_Xs_CHN
+npm.cmd --prefix frontend ci
 cargo fetch --locked --manifest-path crates/Cargo.toml
 cargo fetch --locked --manifest-path tauri-shell/Cargo.toml --target x86_64-pc-windows-msvc
 .\scripts\test-affected.ps1 -Full

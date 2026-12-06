@@ -5,22 +5,30 @@ on:
     paths:
       - 'crates/**'
       - 'tauri-shell/**'
-      - 'docs/assets/app-icon.ico'
-      - 'docs/assets/app-icon.png'
+      - 'frontend/**'
+      - 'script/**'
+      - 'desktop/data/bdsp-starter/**'
+      - 'desktop/src/iv-species-bdsp.json'
+      - 'docs/assets/**'
+      - 'third_party/Project_Xs_CHN'
+      - '.gitmodules'
       - 'rust-toolchain.toml'
-      - 'frontend/src/contract/generated/**'
-      - 'scripts/test-affected.ps1'
+      - 'scripts/test-affected*.ps1'
       - 'scripts/check-rust-architecture.ps1'
       - '.github/workflows/rust-tauri-ci.yml'
   push:
     paths:
       - 'crates/**'
       - 'tauri-shell/**'
-      - 'docs/assets/app-icon.ico'
-      - 'docs/assets/app-icon.png'
+      - 'frontend/**'
+      - 'script/**'
+      - 'desktop/data/bdsp-starter/**'
+      - 'desktop/src/iv-species-bdsp.json'
+      - 'docs/assets/**'
+      - 'third_party/Project_Xs_CHN'
+      - '.gitmodules'
       - 'rust-toolchain.toml'
-      - 'frontend/src/contract/generated/**'
-      - 'scripts/test-affected.ps1'
+      - 'scripts/test-affected*.ps1'
       - 'scripts/check-rust-architecture.ps1'
       - '.github/workflows/rust-tauri-ci.yml'
   workflow_dispatch:
@@ -37,31 +45,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
           persist-credentials: false
+      - name: Initialize Project_Xs resources
+        run: git submodule update --init --recursive third_party/Project_Xs_CHN
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
       - name: Use repository Rust toolchain
         run: cargo --version
-      - name: Run affected tests
-        env:
-          CHANGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          CHANGE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates -> target
+            tauri-shell -> target
+      - name: Verify test selection
+        run: .\scripts\test-affected.Tests.ps1
+      - name: Install locked frontend dependencies
+        run: npm.cmd --prefix frontend ci
+      - name: Fetch locked Rust dependencies
         run: |
-          $full = $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -or $env:CHANGE_BASE -notmatch '^[0-9a-f]{40}$' -or $env:CHANGE_BASE -match '^0+$'
-          if (-not $full) {
-            $range = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
-              "$($env:CHANGE_BASE)...$($env:CHANGE_HEAD)"
-            } else {
-              "$($env:CHANGE_BASE)..$($env:CHANGE_HEAD)"
-            }
-            $changed = @(git -c core.quotepath=false diff --name-only --no-renames $range --)
-            $full = $LASTEXITCODE -ne 0
-          }
-          if ($full) {
-            cargo fetch --locked --manifest-path crates/Cargo.toml
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            cargo fetch --locked --manifest-path tauri-shell/Cargo.toml --target x86_64-pc-windows-msvc
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            .\scripts\test-affected.ps1 -Full
-          } else {
-            .\scripts\test-affected.ps1 -ChangedFiles $changed
-          }
+          cargo fetch --locked --manifest-path crates/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fetch --locked --manifest-path tauri-shell/Cargo.toml --target x86_64-pc-windows-msvc
+      # 先运行 Vitest、生成 React dist，再检查架构并离线测试 Rust 工作区和 Tauri 宿主。
+      - name: Build frontend and run full test suite
+        run: .\scripts\test-affected.ps1 -Full
