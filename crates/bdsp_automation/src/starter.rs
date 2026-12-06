@@ -1077,23 +1077,25 @@ mod tests {
         });
     }
 
-    struct SingleFrame(Arc<RawFrame>);
+    struct SingleFrame(Mutex<Arc<RawFrame>>);
 
     impl FrameHub for SingleFrame {
-        fn publish(&self, _: Arc<RawFrame>) -> Result<(), VideoError> {
-            unreachable!()
+        fn publish(&self, frame: Arc<RawFrame>) -> Result<(), VideoError> {
+            *self.0.lock().unwrap() = frame;
+            Ok(())
         }
 
         fn latest(&self, generation: u64) -> Result<Arc<RawFrame>, VideoError> {
-            if generation == self.0.video_generation {
-                Ok(Arc::clone(&self.0))
+            let frame = self.0.lock().unwrap();
+            if generation == frame.video_generation {
+                Ok(Arc::clone(&frame))
             } else {
                 Err(VideoError::FrameExpired)
             }
         }
     }
 
-    fn synthetic_dialog() -> Arc<dyn FrameHub> {
+    fn synthetic_dialog() -> Arc<SingleFrame> {
         let mut source =
             SyntheticSource::color_bars("test-dialog", 7, 64, 100, 60, Fault::None).unwrap();
         let frame = source.next_frame(100).unwrap();
@@ -1102,7 +1104,8 @@ mod tests {
             // 206 触发御三家白底阈值，但低于普通对话框探针的 211。
             row[8..56].fill(206);
         }
-        Arc::new(SingleFrame(Arc::new(RawFrame {
+        Arc::new(SingleFrame(Mutex::new(Arc::new(RawFrame {
+            captured_at_ms: 0,
             pixel_format: PixelFormat::Gray8,
             planes: vec![PlaneLayout {
                 offset: 0,
@@ -1110,7 +1113,7 @@ mod tests {
             }],
             bytes: pixels.into(),
             ..(*frame).clone()
-        })))
+        }))))
     }
 
     #[test]
@@ -1132,24 +1135,29 @@ mod tests {
                 .unwrap();
             Ok(("怎麼回事？剛才那兩人……".into(), 1.0))
         }));
-        let observer = DialogObserver::spawn(
-            clock.clone(),
-            synthetic_dialog(),
-            ocr,
-            7,
-            CancelToken::default(),
-        )
-        .unwrap();
+        let hub = synthetic_dialog();
+        let publish_next = || {
+            let mut frame = (*hub.latest(7).unwrap()).clone();
+            frame.frame_id += 1;
+            frame.frame_seq += 1;
+            hub.publish(Arc::new(frame)).unwrap();
+        };
+        let observer =
+            DialogObserver::spawn(clock.clone(), hub.clone(), ocr, 7, CancelToken::default())
+                .unwrap();
         let wait = || entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         observer.set_enabled(true);
         assert_eq!(wait(), 0);
         observer.set_enabled(false);
         observer.set_enabled(true);
+        publish_next();
         release_tx.send(()).unwrap();
         assert_eq!(wait(), 1);
+        publish_next();
         release_tx.send(()).unwrap();
         assert_eq!(wait(), 2);
         assert!(observer.latest(0).unwrap().is_none());
+        publish_next();
         release_tx.send(()).unwrap();
         assert_eq!(wait(), 3);
         assert!(observer.latest(0).unwrap().is_some());
