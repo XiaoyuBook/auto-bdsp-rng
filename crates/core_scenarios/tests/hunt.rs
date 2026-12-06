@@ -246,7 +246,10 @@ fn normal_reverse_freezes_filter_then_shiny_reverse_stops_without_more_bytes() {
     let samples = replay.request("hunt.delaySamples", json!({"species":SPECIES}));
     assert_eq!(samples["rows"][0]["candidates"], json!([12]), "{samples}");
     assert_eq!(samples["rows"][1]["candidates"], json!([10]), "{samples}");
-    replay.event("app.activity", |e| e["activity"]["busy"] == false);
+    // 设备观察器可能先于 run.stopped 发布空闲。终态读取不依赖这两个事件的先后。
+    if replay.request("app.activity", json!({}))["busy"] != false {
+        replay.event("app.activity", |e| e["activity"]["busy"] == false);
+    }
     let toast = toast_rx.recv_timeout(replay::WAIT).unwrap();
     assert_eq!(toast.run_id, run_id.as_str().unwrap());
     assert_eq!(toast.status, notifier::TerminalStatus::ProtectedStop);

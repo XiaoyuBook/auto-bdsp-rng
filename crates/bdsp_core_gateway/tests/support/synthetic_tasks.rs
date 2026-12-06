@@ -152,36 +152,43 @@ pub fn replay(core: &CoreGateway, scenario: &str, request: impl Fn(&str, Value) 
         });
         expected.push(SwitchReport::NEUTRAL);
     }
+    let packet = |report: SwitchReport| {
+        let hex = report
+            .to_easycon_bytes()
+            .map(|b| format!("{b:02X}"))
+            .join(" ");
+        format!("{VIRTUAL_EASYCON_PORT}: {hex}")
+    };
+    let neutral = packet(SwitchReport::NEUTRAL);
+    let expected: Vec<_> = expected.into_iter().map(packet).collect();
     let deadline = Instant::now() + Duration::from_secs(12);
-    let logs = loop {
+    loop {
         let logs = request("logs.query", query.clone());
-        if logs.as_array().unwrap().len() >= expected.len() {
-            break logs;
+        let rows = logs.as_array().unwrap();
+        let mut observed = Vec::new();
+        for entry in rows {
+            assert_eq!(entry["runId"], run);
+            assert_eq!(entry["round"], number);
+            let text = entry["text"].as_str().unwrap();
+            // 托管脚本初始化可能额外归中。相邻归中可合并，按下和释放的顺序仍需完全一致。
+            if text != neutral || observed.last() != Some(&text) {
+                observed.push(text);
+            }
+        }
+        assert!(
+            rows.windows(2)
+                .all(|pair| pair[0]["id"].as_u64().unwrap() < pair[1]["id"].as_u64().unwrap())
+        );
+        if observed.len() >= expected.len() {
+            assert_eq!(&observed[..expected.len()], expected, "{scenario}: {logs}");
+            break;
         }
         assert!(
             Instant::now() < deadline,
             "串口动作未到达：{scenario}, {logs}"
         );
         std::thread::park_timeout(Duration::from_millis(5));
-    };
-    let rows = logs.as_array().unwrap();
-    for (entry, report) in rows.iter().zip(expected) {
-        let packet = report
-            .to_easycon_bytes()
-            .map(|b| format!("{b:02X}"))
-            .join(" ");
-        assert_eq!(
-            entry["text"],
-            format!("{VIRTUAL_EASYCON_PORT}: {packet}"),
-            "{logs}"
-        );
-        assert_eq!(entry["runId"], run);
-        assert_eq!(entry["round"], number);
     }
-    assert!(
-        rows.windows(2)
-            .all(|pair| pair[0]["id"].as_u64().unwrap() < pair[1]["id"].as_u64().unwrap())
-    );
     request("task.stop", json!({"runId":run}));
     let stopped = event(&rx, |e| {
         e["type"] == "run.stopped" && e["report"]["runId"] == run
