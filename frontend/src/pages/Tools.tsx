@@ -247,7 +247,7 @@ export function ScriptPage() {
   return (
     <div className="page wide" style={{ height: '100%', display: 'flex', flexDirection: 'column', paddingBottom: 12 }}
       onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); if (canSave) save(); } }}>
-      <div className="page-h"><h1>脚本</h1><span className="sub">编辑并运行伊机控脚本。纯按键脚本只需要连接伊机控。</span></div>
+      <div className="page-h"><h1>脚本</h1><span className="sub">编辑并运行伊机控脚本。纯按键脚本只需要连接伊机控。</span><span className="sp" /><button className="btn sm" onClick={() => navigate('label')} title="管理脚本中 @名称 引用的搜图标签（.IL）"><I.label s={14} />搜图标签</button></div>
       <div className="split" style={{ flex: 1, minHeight: 0, gridTemplateColumns: '220px minmax(0,1fr)' }}>
         <div className="card" style={{ display: 'flex', flexDirection: 'column', minHeight: 0 }}>
           <div className="row" style={{ padding: 8, borderBottom: '1px solid var(--line)' }}>

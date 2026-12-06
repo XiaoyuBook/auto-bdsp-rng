@@ -13,6 +13,7 @@ import { TidPage } from './pages/Tid';
 import { StaticPage } from './pages/Static';
 import { RecordsPage } from './pages/Records';
 import { CapturePage, OcrPage, ScriptPage } from './pages/Tools';
+import { LabelPage } from './pages/LabelEditor';
 import { IvPage } from './pages/IvTool';
 import { useMedia } from './ui/common';
 import { VideoStage } from './ui/VideoStage';
@@ -125,8 +126,8 @@ function Shell() {
   useEffect(() => {
     if (page === 'script') setScriptVisited(true);
   }, [page]);
-  // OCR 大画布占用时只保留一份同源画面：监看栏收成日志栏；眼睛框选直接在右侧监看栏视频区进行
-  const canvasBusy = page === 'ocr';
+  // OCR / 搜图标签大画布占用时只保留一份同源画面：监看栏收成日志栏；眼睛框选直接在右侧监看栏视频区进行
+  const canvasBusy = page === 'ocr' || page === 'label';
   const docked = wide && monitorOpen;
   const drawer = !wide && monitorOpen && !canvasBusy;
 
@@ -162,6 +163,7 @@ function Shell() {
                 {page === 'iv' && <IvPage />}
                 {(scriptVisited || page === 'script') && <div style={{ height: '100%' }} hidden={page !== 'script'}><ScriptPage /></div>}
                 {page === 'ocr' && <OcrPage />}
+                {page === 'label' && <LabelPage />}
                 {page === 'records' && <RecordsPage />}
               </div>
             </div>

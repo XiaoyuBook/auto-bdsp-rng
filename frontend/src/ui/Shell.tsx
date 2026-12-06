@@ -26,6 +26,7 @@ const NAV: Array<{ g: string; items: Array<{ p: Page; l: string; ic: keyof typeo
     { p: 'iv', l: '个体值计算', ic: 'calc', offline: true },
     { p: 'script', l: '脚本', ic: 'code' },
     { p: 'ocr', l: 'OCR 区域', ic: 'ocr' },
+    { p: 'label', l: '搜图标签', ic: 'label' },
   ] },
   { g: '记录', items: [{ p: 'records', l: '轮次记录', ic: 'history', offline: true }] },
 ];
