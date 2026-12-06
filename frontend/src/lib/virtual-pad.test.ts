@@ -2,8 +2,9 @@
 import { Children, isValidElement, type ReactNode } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import inputProbe from '../../../tauri-shell/src/host/window_input.js?raw';
+import keyboardHookSource from '../../../tauri-shell/src/host/keyboard_hook.rs?raw';
 import { connectBackend, getState, openVirtualPad, setState, setUi } from '../store';
-import { VirtualPad } from '../ui/Shell';
+import { DEFAULT_KEYMAP, resolveSampleSticks, VirtualPad } from '../ui/Shell';
 import { JoyConPad } from '../ui/JoyConPad';
 
 const hooks = vi.hoisted(() => ({
@@ -166,4 +167,41 @@ it('JoyConPad 正确同步单键、斜向十字键、摇杆偏移与待机状态
   expect(findNode(tree, (p) => p['data-control'] === 'RIGHT')?.['data-pressed']).toBe(true);
   expect(findNode(tree, (p) => p['data-stick'] === 'LS')?.['data-moved']).toBe(true);
   expect(findNode(tree, (p) => p['data-stick'] === 'RS')?.['data-moved']).toBe(false);
+});
+
+it('前端默认键位表与 Rust 宿主 Keymap::default() 及 PySide6 保持完全一致', () => {
+  const defaultBlock = /impl Default for Keymap\s*\{[\s\S]*?fn default\(\) -> Self\s*\{([\s\S]*?)\n    \}/m.exec(keyboardHookSource);
+  expect(defaultBlock, '未在 keyboard_hook.rs 找到 impl Default for Keymap').not.toBeNull();
+  const rustDefaults: Record<string, string> = {};
+  for (const [, key, action] of defaultBlock![1].matchAll(/\("([^"]+)",\s*"([^"]+)"\)/g)) {
+    rustDefaults[key] = action;
+  }
+  const pyside6Defaults: Record<string, string> = {
+    l: 'A', k: 'B', i: 'X', j: 'Y',
+    g: 'L', t: 'R', f: 'ZL', r: 'ZR',
+    q: 'LCLICK', e: 'RCLICK',
+    '+': 'PLUS', '-': 'MINUS',
+    z: 'CAPTURE', c: 'HOME',
+    w: 'LS_UP', s: 'LS_DOWN', a: 'LS_LEFT', d: 'LS_RIGHT',
+    arrowup: 'RS_UP', arrowdown: 'RS_DOWN', arrowleft: 'RS_LEFT', arrowright: 'RS_RIGHT',
+  };
+  expect(rustDefaults).toEqual(pyside6Defaults);
+  expect(DEFAULT_KEYMAP).toEqual(rustDefaults);
+  // 十字键默认未绑定，避免覆盖右摇杆方向键。
+  expect(Object.values(DEFAULT_KEYMAP)).not.toEqual(expect.arrayContaining(['UP', 'DOWN', 'LEFT', 'RIGHT']));
+});
+
+it('样例模式摇杆方向计算支持斜向、对向归中与松开归中', () => {
+  expect(resolveSampleSticks(['LS_UP', 'LS_RIGHT'])).toEqual({
+    LS: { x: 255, y: 0 },
+    RS: { x: 128, y: 128 },
+  });
+  expect(resolveSampleSticks(['LS_LEFT', 'LS_RIGHT', 'RS_UP', 'RS_LEFT'])).toEqual({
+    LS: { x: 128, y: 128 },
+    RS: { x: 0, y: 0 },
+  });
+  expect(resolveSampleSticks([])).toEqual({
+    LS: { x: 128, y: 128 },
+    RS: { x: 128, y: 128 },
+  });
 });

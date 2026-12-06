@@ -15,8 +15,8 @@ use windows::Win32::{
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
     },
     UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, SW_SHOWNOACTIVATE, SetWindowLongPtrW, ShowWindow,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        GWL_EXSTYLE, GetMenu, GetWindowLongPtrW, SW_SHOWNOACTIVATE, SetMenu, SetWindowLongPtrW,
+        ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     },
 };
 
@@ -112,6 +112,41 @@ impl MainGeometry {
     }
 }
 
+/// 100×100 悬浮手柄窗的静态窗口参数，集中声明以便宿主创建与回归测试共享同一真源。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PadWindowSpec {
+    pub width: f64,
+    pub height: f64,
+    pub decorations: bool,
+    pub shadow: bool,
+    pub always_on_top: bool,
+    pub skip_taskbar: bool,
+    pub resizable: bool,
+    pub focused: bool,
+    pub focusable: bool,
+    pub transparent: bool,
+    pub background_color: tauri::window::Color,
+    pub visible: bool,
+}
+
+/// 返回 100×100 无边框、无阴影、全透明、不抢焦点的悬浮手柄窗配置（对齐 PySide6 `controller_overlay.py`）。
+pub const fn pad_window_spec() -> PadWindowSpec {
+    PadWindowSpec {
+        width: 100.0,
+        height: 100.0,
+        decorations: false,
+        shadow: false,
+        always_on_top: true,
+        skip_taskbar: true,
+        resizable: false,
+        focused: false,
+        focusable: false,
+        transparent: true,
+        background_color: tauri::window::Color(0, 0, 0, 0),
+        visible: false,
+    }
+}
+
 /// 悬浮手柄窗扩展样式：不抢占前台焦点，同时按工具浮窗隐藏在 Alt+Tab 之外（对齐 PySide6 `Qt.WindowType.Tool`）。
 fn pad_ex_style(style: isize) -> isize {
     style | WS_EX_NOACTIVATE.0 as isize | WS_EX_TOOLWINDOW.0 as isize
@@ -127,7 +162,7 @@ fn disable_pad_frame_effects(hwnd: HWND) {
         (DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE),
     ];
     for (attribute, value) in attributes {
-        // SAFETY: `hwnd` 来自当前窗口线程拥有的 Tauri 窗口，`value` 为该属性要求的 4 字节 DWORD。
+        // SAFETY: `hwnd` 来自当前窗口线程拥有的 Win32 窗口，`value` 为该属性要求的 4 字节 DWORD。
         // 旧版 Windows（如 Win10 不支持圆角/描边属性）返回错误时忽略即可。
         unsafe {
             let _ = DwmSetWindowAttribute(
@@ -138,6 +173,40 @@ fn disable_pad_frame_effects(hwnd: HWND) {
             );
         }
     }
+}
+
+/// 对真实 Win32 悬浮手柄 `HWND` 应用原生防回归样式：
+/// 1. 剥离意外挂接的原生菜单栏（防止窄浮窗内出现白底折行菜单）；
+/// 2. 关闭 Windows 11 DWM 非客户区渲染、圆角与窗口描边；
+/// 3. 追加 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` 扩展样式。
+///
+/// 必须在拥有 `hwnd` 的窗口线程调用；读取或修改 `GWL_EXSTYLE` 失败时返回系统 IO 错误。
+pub fn apply_pad_native_window_styles(hwnd: HWND) -> std::io::Result<()> {
+    // SAFETY: `hwnd` 由调用方保证为当前线程拥有的有效窗口句柄；
+    // 若窗口意外挂有原生 HMENU，仅解除关联（不销毁，避免误释放外部共享菜单句柄）。
+    unsafe {
+        if !GetMenu(hwnd).is_invalid() {
+            let _ = SetMenu(hwnd, None);
+        }
+    }
+    disable_pad_frame_effects(hwnd);
+    // SAFETY: `hwnd` 为有效顶层窗口句柄，调用发生在其拥有线程。0 是可用的旧样式值。
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if style == 0 && GetLastError().0 != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if pad_ex_style(style) != style {
+            SetLastError(WIN32_ERROR(0));
+            if SetWindowLongPtrW(hwnd, GWL_EXSTYLE, pad_ex_style(style)) == 0
+                && GetLastError().0 != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 窗口偏好及当前拖动基点。窗口对象仍由 Tauri 维护。
@@ -223,20 +292,21 @@ impl Windows {
         let window = match app.get_webview_window(PAD) {
             Some(window) => window,
             None => {
+                let spec = pad_window_spec();
                 let window =
                     WebviewWindowBuilder::new(app, PAD, WebviewUrl::App("index.html#/pad".into()))
                         .title("Auto BDSP RNG · 手柄")
-                        .inner_size(100.0, 100.0)
-                        .decorations(false)
-                        .shadow(false)
-                        .always_on_top(true)
-                        .skip_taskbar(true)
-                        .resizable(false)
-                        .focused(false)
-                        .focusable(false)
-                        .transparent(true)
-                        .background_color(tauri::window::Color(0, 0, 0, 0))
-                        .visible(false)
+                        .inner_size(spec.width, spec.height)
+                        .decorations(spec.decorations)
+                        .shadow(spec.shadow)
+                        .always_on_top(spec.always_on_top)
+                        .skip_taskbar(spec.skip_taskbar)
+                        .resizable(spec.resizable)
+                        .focused(spec.focused)
+                        .focusable(spec.focusable)
+                        .transparent(spec.transparent)
+                        .background_color(spec.background_color)
+                        .visible(spec.visible)
                         .initialization_script(INPUT_SCRIPT)
                         .build()?;
                 self.reset_pad(&window)?;
@@ -244,22 +314,9 @@ impl Windows {
             }
         };
         let hwnd = window.hwnd()?;
-        disable_pad_frame_effects(hwnd);
-        // SAFETY: HWND 来自当前 Tauri 窗口，调用发生在其拥有线程。0 是可用的旧样式值。
+        apply_pad_native_window_styles(hwnd).map_err(tauri::Error::Io)?;
+        // SAFETY: `hwnd` 来自当前窗口线程拥有的 Tauri 窗口，按非激活方式显示浮窗。
         unsafe {
-            SetLastError(WIN32_ERROR(0));
-            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            if style == 0 && GetLastError().0 != 0 {
-                return Err(tauri::Error::Io(std::io::Error::last_os_error()));
-            }
-            if pad_ex_style(style) != style {
-                SetLastError(WIN32_ERROR(0));
-                if SetWindowLongPtrW(hwnd, GWL_EXSTYLE, pad_ex_style(style)) == 0
-                    && GetLastError().0 != 0
-                {
-                    return Err(tauri::Error::Io(std::io::Error::last_os_error()));
-                }
-            }
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
         Ok(window)
