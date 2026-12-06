@@ -69,7 +69,8 @@ export interface Devices {
 
 /** 预览帧。url 可以是 blob:/http:/data: 任一可被 <img> 加载的地址 */
 export interface PreviewFrame {
-  frameId: number;
+  frameSequence?: string;
+  frameId: number | string;
   /** 与原始帧缓存中的来源会话一致。 */
   sourceId?: string;
   ts: number;
@@ -138,7 +139,7 @@ export interface TemplateDraft {
   /** 后端分配的草稿 id；保存配置时提交 */
   draftId: string;
   /** 截取所用的原始帧及其来源会话。 */
-  frameId: number;
+  frameId: number | string;
   sourceId?: string;
   /** 在该帧中的位置（源像素） */
   rect: Rect;
@@ -621,7 +622,7 @@ export interface QqBinding {
 
 export interface Commands {
   'devices.list': { req: { api?: VideoState['api'] }; res: Devices };
-  'devices.pinFrame': { req: { frameId: number; sourceId?: string }; res: void };
+  'devices.pinFrame': { req: { frameId: number | string; sourceId?: string }; res: void };
   'devices.captureSnapshot': { req: {}; res: PreviewFrame };
   'devices.releaseSnapshot': { req: {}; res: void };
   'devices.connectVideo': { req: { device: string; api: VideoState['api'] }; res: void };
@@ -640,7 +641,7 @@ export interface Commands {
   'controller.setKeyboard': { req: { enabled: boolean }; res: ControllerKeyboard };
   'controller.toggleKeyboard': { req: {}; res: ControllerKeyboard };
   'controller.standby': { req: {}; res: void };
-  'controller.openGamepad': { req: {}; res: { open: boolean } };
+  'controller.openGamepad': { req: {}; res: { open: boolean; keyboard?: ControllerKeyboard } };
   'controller.closeGamepad': { req: {}; res: void };
   /** 同步编辑/组合态，启用时归中原生键盘输入。失败时拒绝请求。 */
   'controller.setTypingInInput': { req: { typing: boolean }; res: void };
@@ -659,7 +660,7 @@ export interface Commands {
    */
   'config.saveSeed': { req: { config: SeedConfig; mode: 'create' | 'update'; templateDraftId?: string; copyTemplateFrom?: string }; res: SeedConfig };
   /** 从指定帧的原始画面截取模板，返回草稿（不改变任何已保存配置） */
-  'config.captureTemplate': { req: { configId: string; rect: Rect; frameId: number; sourceId?: string }; res: TemplateDraft };
+  'config.captureTemplate': { req: { configId: string; rect: Rect; frameId: number | string; sourceId?: string }; res: TemplateDraft };
   /** 编辑期临时应用 ROI / 阈值 / 草稿模板以获得匹配反馈（不落盘）；clear 恢复生效配置 */
   'config.previewRoi': { req: SeedPreview; res: void };
 
@@ -728,12 +729,12 @@ export interface Commands {
   'capture.stop': { req: {}; res: void };
 
   'ocr.regions': { req: {}; res: OcrRegion[] };
-  'ocr.setRegion': { req: { id: string; rect: Rect; frameId?: number; sourceId?: string }; res: void };
-  'ocr.test': { req: { id: string; frameId?: number; sourceId?: string }; res: OcrTestResult };
-  'ocr.testAll': { req: { frameId?: number; sourceId?: string }; res: { results: Record<string, OcrTestResult> } };
+  'ocr.setRegion': { req: { id: string; rect: Rect; frameId?: number | string; sourceId?: string }; res: void };
+  'ocr.test': { req: { id: string; frameId?: number | string; sourceId?: string }; res: OcrTestResult };
+  'ocr.testAll': { req: { frameId?: number | string; sourceId?: string }; res: { results: Record<string, OcrTestResult> } };
   'ocr.resetRegion': { req: { id: string }; res: void };
   'ocr.cancel': { req: {}; res: void };
-  'ocr.calibrateShiny': { req: { frameId?: number; sourceId?: string; starter?: boolean; timeoutMs?: number }; res: { intervalMs: number } };
+  'ocr.calibrateShiny': { req: { frameId?: number | string; sourceId?: string; starter?: boolean; timeoutMs?: number }; res: { intervalMs: number } };
 
   'iv.species': { req: {}; res: Array<{ id: number; name: string }> };
   'iv.calc': { req: { species: number; level?: number; nature: string | null; stats?: number[]; evs?: number[]; observations?: IvObservation[]; characteristic?: string | number; hiddenPower?: string | number }; res: IvResult[] };

@@ -25,6 +25,7 @@ const OPEN_MS: u64 = 1_500;
 const STOP_MS: u64 = 1_500;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(125);
 const RECENT_FRAMES: usize = 4;
+const DELIVERED_FRAMES: usize = 12;
 
 pub(crate) struct DeviceState {
     /// 串行化连接、换代和关闭。帧发布观察只尝试获取此锁，避免等待驱动打开。
@@ -55,6 +56,7 @@ struct Devices {
     cameras: Vec<Camera>,
     ports: Vec<String>,
     advertised: VecDeque<Arc<RawFrame>>,
+    delivered: VecDeque<Arc<RawFrame>>,
     last_emit: Option<Instant>,
     snapshot: Option<FrameKey>,
     directions: BTreeSet<&'static str>,
@@ -100,11 +102,57 @@ struct PortRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FrameRequest {
-    frame_id: Option<u64>,
+    #[serde(default)]
+    frame_id: Option<FrameId>,
     source_id: Option<String>,
 }
 
+/// 传输使用十进制字符串。旧客户端在安全整数范围内仍可发送 JSON 数字。
+#[derive(Deserialize)]
+#[serde(try_from = "WireFrameId")]
+pub(crate) struct FrameId(pub u64);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireFrameId {
+    Decimal(String),
+    Legacy(u64),
+}
+
+impl TryFrom<WireFrameId> for FrameId {
+    type Error = &'static str;
+
+    fn try_from(wire: WireFrameId) -> Result<Self, Self::Error> {
+        match wire {
+            WireFrameId::Decimal(id)
+                if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                id.parse().map(Self).map_err(|_| "帧号超出范围")
+            }
+            WireFrameId::Legacy(id) if id <= 9_007_199_254_740_991 => Ok(Self(id)),
+            _ => Err("帧号必须是十进制字符串或安全整数"),
+        }
+    }
+}
+
 impl CoreGateway {
+    /// 保留通过实时预览交付的原帧。只保存当前代最近 12 帧，独立于显式定格池。
+    pub fn retain_live_frame(&self, frame: Arc<RawFrame>) -> Result<(), video_hub::VideoError> {
+        let mut state = self.devices.state.lock().unwrap();
+        let generation = self.frames.generation();
+        if frame.video_generation != generation {
+            return Err(video_hub::VideoError::FrameExpired);
+        }
+        state
+            .delivered
+            .retain(|old| old.video_generation == generation && old.key() != frame.key());
+        if state.delivered.len() == DELIVERED_FRAMES {
+            state.delivered.pop_front();
+        }
+        state.delivered.push_back(frame);
+        Ok(())
+    }
+
     pub(crate) fn request_device(
         &self,
         command: &str,
@@ -151,7 +199,8 @@ impl CoreGateway {
                 } else {
                     Some(
                         req.frame_id
-                            .ok_or_else(|| GatewayError::coded("INVALID_PAYLOAD", "缺少帧号"))?,
+                            .ok_or_else(|| GatewayError::coded("INVALID_PAYLOAD", "缺少帧号"))?
+                            .0,
                     )
                 };
                 let frame = self.lookup_frame(key, req.source_id.as_deref())?;
@@ -340,6 +389,7 @@ impl CoreGateway {
         let mut state = self.devices.state.lock().unwrap();
         let was_connected = state.current_video.take().is_some();
         state.advertised.clear();
+        state.delivered.clear();
         state.last_emit = None;
         state.snapshot = None;
         state.video_error = None;
@@ -477,6 +527,7 @@ impl CoreGateway {
             && self.frames.latest(self.frames.generation()).is_err()
         {
             state.advertised.clear();
+            state.delivered.clear();
             self.emit(json!({"type":"frame.clear"}));
         }
     }
@@ -573,12 +624,11 @@ impl CoreGateway {
         if let Ok(frame) = self.frames.get(key) {
             return Ok(frame);
         }
-        self.devices
-            .state
-            .lock()
-            .unwrap()
+        let state = self.devices.state.lock().unwrap();
+        state
             .advertised
             .iter()
+            .chain(&state.delivered)
             .find(|frame| frame.key() == key)
             .cloned()
             .ok_or_else(|| video_error(video_hub::VideoError::FrameExpired))
@@ -695,7 +745,7 @@ impl CoreGateway {
 fn frame_wire(frame: &RawFrame, route: &str) -> Value {
     let generation = frame.video_generation;
     let id = frame.frame_id;
-    json!({"frameId":id, "sourceId":generation.to_string(), "ts":frame.captured_at_ms,
+    json!({"frameId":id.to_string(), "sourceId":generation.to_string(), "ts":frame.captured_at_ms,
         "sourceWidth":frame.width, "sourceHeight":frame.height, "url":format!("{PREVIEW_ORIGIN}/{route}/{generation}/{id}")})
 }
 

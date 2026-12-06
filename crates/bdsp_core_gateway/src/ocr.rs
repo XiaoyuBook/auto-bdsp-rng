@@ -56,7 +56,7 @@ struct LastResult {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FrameRequest {
-    frame_id: Option<u64>,
+    frame_id: Option<crate::devices::FrameId>,
     source_id: Option<String>,
 }
 
@@ -138,7 +138,10 @@ impl CoreGateway {
     }
 
     fn ocr_frame(&self, request: FrameRequest) -> Result<Arc<RawFrame>, GatewayError> {
-        self.lookup_frame(request.frame_id, request.source_id.as_deref())
+        self.lookup_frame(
+            request.frame_id.map(|id| id.0),
+            request.source_id.as_deref(),
+        )
     }
 
     fn write_region(&self, id: &str, region: Option<OcrRegion>) -> Result<(), GatewayError> {

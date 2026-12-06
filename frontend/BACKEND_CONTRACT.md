@@ -28,7 +28,7 @@ interface Backend {
 - 网关增量 `{ sessionEpoch, slice?, sliceSeq?, stream?, cursor?, gap?, event }` 按同代同切片的 `BigInt` 水位去重。`log`、`timeline`、`recorded` 独立走追加游标，`stream` 缺省时由 `event.type` 推断。日志游标发生 `LogGap` 时携带 `gap` 和 `log.reset { entries }` 替换日志窗口，也可把第一个新条目作为 `log` 并随后续传。原生宿主的键盘状态和浮窗关闭可直发 `BackendEvent`。
 - 首批五切片结构 [`core-contract.ts`](./src/contract/generated/core-contract.ts) 仍可读取基础视频、控制器输出和脚本状态。该格式的 Rust 生成方式见 [契约生成与校验](../crates/README.md#重新生成-typescript-契约)。
 - 浏览器编辑态 `controller.setTypingInInput { typing }` 在 Tauri 发送 `{ typingInInput }`，原生注入脚本经 `host_input { command: 'state', payload: { typingInInput, ime } }` 处理窗口编辑与 IME。`host_input { command: 'cancel', payload: {} }` 用于异常丢失指针捕获，原生探针也会处理指针取消和窗口失焦。Tauri 游戏键由原生钩子发送。
-- 视频路径为 `http://bdsp-preview.localhost/live/<generation>`、`frame/<generation>/<frameId>`、`pinned/<generation>/<frameId>` 和 `draft/<draftId>`。`live` 每次返回一张 JPEG，前端根据 `X-Frame-Seq` 确定帧号。切换视频代数时取消旧请求。模板和画面继续可使用宿主显式给出的地址。
+- 视频路径为 `http://bdsp-preview.localhost/live/<generation>`、`frame/<generation>/<frameId>`、`pinned/<generation>/<frameId>` 和 `draft/<draftId>`。`live` 每次返回一张 JPEG。`X-Frame-Key` 是编辑请求中的原始帧号，`X-Frame-Seq` 是用于比较显示顺序的序号，二者独立并以无符号十进制字符串传输。旧 Electron 安全整数帧号仍兼容。切换视频代数时取消旧请求。模板和画面继续可使用宿主显式给出的地址。
 - Seed 配置只锁定 `locked` 列出的字段。Tauri 御三家允许玩家截取模板。`needsTemplateCapture` 表示尚缺模板，UI 提示截取睁眼画面并保存。
 
 

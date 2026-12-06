@@ -345,7 +345,7 @@ export class SampleBackend implements Backend {
   }
   private lastSeed: [string, string] | null = ['52894F4C57C832DD', 'FB09215F46310E06'];
 
-  private checkFrame({ frameId, sourceId }: { frameId?: number; sourceId?: string }) {
+  private checkFrame({ frameId, sourceId }: { frameId?: number | string; sourceId?: string }) {
     if (this.devices.video.status !== 'connected' || (frameId !== undefined && frameId !== 1)
       || (sourceId !== undefined && sourceId !== this.devices.video.sourceId)) throw new Error('FRAME_EXPIRED');
   }

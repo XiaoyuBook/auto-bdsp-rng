@@ -330,15 +330,21 @@ impl PreviewSubscription {
         Ok(frame)
     }
 
-    /// 保存这张预览对应的原始帧。即使最新帧已更新，仍可定格当前显示的原图。
-    /// 换代或原始帧标识已释放时返回 `FrameExpired`。
-    pub fn pin_frame(&self, frame: &JpegFrame) -> Result<FrameKey, VideoError> {
+    /// 取得本订阅读取的 JPEG 所对应的原帧。旧代及其他采集会话的帧返回 `FrameExpired`。
+    pub fn raw_frame(&self, frame: &JpegFrame) -> Result<Arc<RawFrame>, VideoError> {
         if frame.key.video_generation != self.generation
+            || self.hub.generation() != self.generation
             || !Weak::ptr_eq(&Arc::downgrade(&self.hub), &frame.owner)
         {
             return Err(VideoError::FrameExpired);
         }
-        self.hub.pin(frame.raw.clone())
+        Ok(frame.raw.clone())
+    }
+
+    /// 保存这张预览对应的原始帧。即使最新帧已更新，仍可定格当前显示的原图。
+    /// 换代或原始帧标识已释放时返回 `FrameExpired`。
+    pub fn pin_frame(&self, frame: &JpegFrame) -> Result<FrameKey, VideoError> {
+        self.hub.pin(self.raw_frame(frame)?)
     }
 }
 
