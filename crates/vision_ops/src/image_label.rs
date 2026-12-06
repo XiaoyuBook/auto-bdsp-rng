@@ -25,6 +25,8 @@ pub enum SearchMethod {
     EdgeDetectXy = 11,
     EdgeDetectLaplacian = 12,
     EdgeDetectCanny = 13,
+    /// 旧标签可保存此编号，当前没有对应的可用算子。
+    Reserved14 = 14,
     TesserDetect = 107,
 }
 
@@ -48,6 +50,7 @@ impl TryFrom<u16> for SearchMethod {
             11 => EdgeDetectXy,
             12 => EdgeDetectLaplacian,
             13 => EdgeDetectCanny,
+            14 => Reserved14,
             107 => TesserDetect,
             _ => return Err(LabelError::UnknownMethod(value)),
         })
@@ -75,6 +78,15 @@ impl ImageLabelMatch {
     /// 图像标签脚本整数值按 EasyCon 原生适配器向上取整；超过 i64 范围时饱和。
     pub fn script_value(self) -> i64 {
         self.score.ceil() as i64
+    }
+
+    /// ECS 有符号整数分数。非归一化方法 2 和 4 向零取整，溢出时返回错误。
+    pub fn ecs_value(self, method: SearchMethod) -> Result<i32, std::num::TryFromIntError> {
+        let value = match method {
+            SearchMethod::Ccorr | SearchMethod::Ccoeff => self.score as i64,
+            _ => self.script_value(),
+        };
+        i32::try_from(value)
     }
 }
 
@@ -142,7 +154,7 @@ pub fn match_image_label(
         method,
         StrictMatch | StrictMatchRandom | OpacityDiff | SimilarMatch | EdgeDetectCanny
     );
-    if extended && mode == ExtendedMode::Compatible {
+    if method == Reserved14 || (extended && mode == ExtendedMode::Compatible) {
         return Ok(NO_MATCH);
     }
     if template.width() > range.width || template.height() > range.height {

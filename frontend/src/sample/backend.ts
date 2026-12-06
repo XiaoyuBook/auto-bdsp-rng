@@ -877,7 +877,7 @@ export class SampleBackend implements Backend {
           const score = want ? Math.trunc((hit / Math.max(want.length, text.length)) * 0.96 * 100) : 0;
           return r({ text, score, elapsedMs: Math.round(performance.now() - started), reason: want ? undefined : '尚未填写期望文字' });
         }
-        if ([6, 7, 8, 9, 13].includes(label.method)) return r({ score: 0, reason: '该方法在兼容模式下始终返回 0' });
+        if ([6, 7, 8, 9, 13, 14].includes(label.method)) return r({ score: 0, reason: '该方法在兼容模式下始终返回 0' });
         const tpl = p.templateDraftId ? this.drafts.get(p.templateDraftId) : this.labelTemplates.get(label.name);
         const m = this.matcher.match(label.range, tpl);
         return r({ score: m.score === undefined ? undefined : Math.round(m.score * 1000) / 10, at: m.at,

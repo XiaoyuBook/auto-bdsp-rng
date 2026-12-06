@@ -1128,6 +1128,18 @@ mod regression_tests {
     use super::*;
 
     #[test]
+    fn label_commands_are_main_window_only() {
+        for command in ["list", "captureTemplate", "test", "save", "delete"] {
+            let command = format!("labels.{command}");
+            assert!(authorize(MAIN, &command).is_ok());
+            for window in [PREVIEW, PAD] {
+                let error = authorize(window, &command).unwrap_err();
+                assert_eq!(error.code.as_deref(), Some("WINDOW_FORBIDDEN"));
+            }
+        }
+    }
+
+    #[test]
     fn react_and_dom_edit_blocks_do_not_overwrite_each_other() {
         for dom_first in [false, true] {
             let host = HostState::default();

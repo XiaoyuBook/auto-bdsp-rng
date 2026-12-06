@@ -33,6 +33,7 @@ export const LABEL_METHODS: LabelMethod[] = [
   { id: 8, name: '透明度差异', hint: '扩展模式方法，兼容模式下始终返回 0。', supported: false, score: '—' },
   { id: 9, name: '相似匹配', hint: '扩展模式方法，兼容模式下始终返回 0。', supported: false, score: '—' },
   { id: 13, name: '边缘检测 Canny', hint: '扩展模式方法，兼容模式下始终返回 0。', supported: false, score: '—' },
+  { id: 14, name: '保留方法 14', hint: '兼容旧标签的编号，始终返回 0。', supported: false, score: '—' },
 ];
 
 export const methodInfo = (id: number) => LABEL_METHODS.find((m) => m.id === id);

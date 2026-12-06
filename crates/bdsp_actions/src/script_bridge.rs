@@ -288,13 +288,8 @@ impl<'a> VisionLabelEvaluator<'a> {
             .map_err(video_error)?;
         let score = match_image_label(frame_view(&frame)?, range, template, method, self.mode)
             .map_err(|error| adapter_error("LABEL_INVALID", error.to_string()))?;
-        // 文本法保持百分制，非归一化图像法保留原始分数。
-        let value = match method {
-            // 归档图像法的相关和系数分数向零取整，保留原始量级。
-            SearchMethod::Ccorr | SearchMethod::Ccoeff => score.score as i64,
-            _ => score.script_value(),
-        };
-        i32::try_from(value)
+        score
+            .ecs_value(method)
             .map_err(|_| adapter_error("LABEL_INVALID", "图像标签分数超出 ECS 有符号整数范围"))
     }
 }

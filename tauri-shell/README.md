@@ -44,13 +44,15 @@ cargo run --manifest-path tauri-shell/Cargo.toml -- --synthetic --data-dir '.\�
 
 在设备列表连接「测试彩条 · 实时眨眼模拟 (Synthetic)」和 `VIRTUAL-EASYCON`。观察预览帧更新并试用定格、继续预览和独立预览。默认主角时序可在 `(904, 488, 16, 16)` 选择睁眼模板，用相同大小的 ROI、阈值 `0.85` 和 `npc=0` 测 Seed。虚拟串口的报告可在 `easycon` 调试日志中查看。
 
+在「单项工具 / 搜图标签」中新建标签，在定格画面框选目标并测试，再保存、改名和删除。标签改动保存在数据目录的 `script-overrides/ImgLabel/`，下次运行脚本时生效。107 方法的识别效果需使用安装包中的 OCR 模型和实际采集画面验收。
+
 宿主依次在 Tauri 资源目录、可执行文件同级目录和开发工作区查找 `script/` 与 Project_Xs 只读配置。脚本目录缺失会中止启动。旧配置可缺省，用户配置仍保存在数据目录。真实采集卡、实体手柄、中文输入法组合态和跨显示器切窗需在交互式 Windows 桌面验收。
 
 ## 前端与服务接线
 
 - 前端将 `request(cmd, payload)` 映射为 `invoke('host_request', { command: cmd, payload })`，将 `openPreview()` 映射为 `preview.open`。订阅 `backend-event` 后调用 `invoke('host_snapshot')`，使用 `sessionEpoch`、`watermarks` 和 `cursors` 去重。原生 DOM 探针通过 `host_input` 上报输入框、IME 与指针取消。摇杆取消也可调用 `controller.release`。
 - 主窗、独立预览和手柄浮窗按各自的权限白名单调用宿主命令。剪贴板和打开文件分别使用 `host.writeClipboard` 与 `host.pickFile`。文件框取消返回 JSON `null`。网关保存框在打开期间阻止键盘手柄误触。
-- Windows 预览地址使用 `http://bdsp-preview.localhost/live/<generation>`、`frame/<generation>/<frameId>`、`pinned/<generation>/<frameId>` 或 `draft/<draftId>`。`live` 和 `frame` 返回 JPEG，`pinned` 和 `draft` 返回 PNG。视频帧响应包含 `X-Frame-Seq` 与 `X-Stream-Gen`。打开或重连会改变视频代数，旧代定格返回 `409 FRAME_EXPIRED`。模板草稿由核心编辑会话管理。
+- Windows 预览地址使用 `http://bdsp-preview.localhost/live/<generation>`、`frame/<generation>/<frameId>`、`pinned/<generation>/<frameId>` 或 `draft/<draftId>`。`live` 和 `frame` 返回 JPEG，`pinned` 和 `draft` 返回 PNG。视频帧响应包含 `X-Frame-Seq` 与 `X-Stream-Gen`。打开或重连会改变视频代数，旧代定格返回 `409 FRAME_EXPIRED`。模板草稿由核心编辑会话管理。已保存的搜图标签通过 `label/<编码后的名称>?v=<版本>` 获取原尺寸 PNG，`labels.*` 业务命令仅主窗可调用。
 - 主窗关闭触发网关排空。排空失败时主窗保留并显示错误，硬件任务准入保持关闭。更新偏好保存在数据目录。当前 Tauri 构建尚未接入经签名的更新源，安装入口会返回 `UPDATE_UNAVAILABLE`，可从发行页手动获取更新。
 - 主窗配置为 `decorations: false`，以免 Windows 浅色原生标题栏露在深色界面上方。顶栏空白处可拖动窗口，双击切换最大化，右侧按钮负责最小化、最大化和关闭。这些操作通过宿主命令 `window.*` 完成（`host/windows.rs` 的 `apply_main_chrome`），WebView 不需要窗口插件权限。只有主窗可以调用，独立预览和手柄浮窗会被拒绝。关闭按钮调用 `window.close`，与系统关闭相同，由 `CloseRequested` 拦截并进入排空。边缘缩放、`Win+方向键` 贴靠和窗口阴影由 Tauri 无边框窗口提供，但自绘的最大化按钮不会弹出 Win11 贴靠布局。拖动、缩放、最大化后的工作区边界和高 DPI 显示需在实机上确认。独立预览窗保留原生标题栏，并使用深色主题。
 

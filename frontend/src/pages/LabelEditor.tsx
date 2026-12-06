@@ -127,7 +127,10 @@ export function LabelPage() {
     const origin = stage.current?.displayedFrame();
     if (!edit || !origin) { setError('等待当前视频画面显示后再测试。'); return; }
     return act('test', '请用当前画面重新测试。', async () => {
-      setResult(await api().request('labels.test', { label: edit, templateDraftId: draft?.draftId, ...frameIdentity(origin) }));
+      await pin.current;
+      // 尚未保存改名时，旧模板仍以已保存的文件名读取。
+      const label = !ocr && !draft && saved ? { ...edit, name: saved.name } : edit;
+      setResult(await api().request('labels.test', { label, templateDraftId: draft?.draftId, ...frameIdentity(origin) }));
     });
   };
   const save = () => {

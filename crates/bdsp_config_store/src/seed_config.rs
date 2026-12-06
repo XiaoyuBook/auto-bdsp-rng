@@ -150,7 +150,7 @@ pub struct SourceFrame<'a> {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TemplateDraft {
-    /// 进程内唯一草稿标识。切换或取消编辑后失效。
+    /// 进程内唯一草稿标识。被草稿池移除后失效。
     pub draft_id: String,
     /// 原始帧编号。
     pub frame_id: u64,
@@ -174,7 +174,7 @@ impl Image {
     }
 }
 
-/// 纯内存模板草稿池，保留最近 16 个草稿。由 `SeedStore` 按编辑配置隔离。
+/// 纯内存模板草稿池，保留最近 16 个草稿。`SeedStore` 还会按编辑配置隔离。
 #[derive(Default)]
 pub struct TemplateDraftPool {
     config_key: Option<String>,
@@ -190,6 +190,56 @@ impl TemplateDraftPool {
     /// 取得尚有效的草稿 PNG（源像素），供宿主临时匹配。草稿失效时返回 `None`。
     pub fn png(&self, draft_id: &str) -> Option<&[u8]> {
         self.image(draft_id).map(|image| image.bytes.as_slice())
+    }
+
+    /// 登记调用方已验证的 PNG。`rect` 为原始帧中的源像素矩形，尺寸须与 PNG 一致。
+    /// 超出池容量时淘汰最旧草稿。无磁盘操作，调用方负责验证和编码像素。
+    pub fn insert_png(
+        &mut self,
+        frame_id: u64,
+        source_id: &str,
+        rect: Rect,
+        bytes: Vec<u8>,
+    ) -> TemplateDraft {
+        self.insert(
+            frame_id,
+            source_id,
+            rect,
+            Image {
+                bytes,
+                size: TemplateSize {
+                    w: rect.w,
+                    h: rect.h,
+                },
+            },
+        )
+    }
+
+    /// 移除已成功保存的草稿。草稿不存在时无操作。
+    pub fn remove(&mut self, id: &str) {
+        self.drafts.retain(|(key, _)| key != id);
+    }
+
+    fn insert(
+        &mut self,
+        frame_id: u64,
+        source_id: &str,
+        rect: Rect,
+        image: Image,
+    ) -> TemplateDraft {
+        let draft_id = NEXT_DRAFT.fetch_add(1, Ordering::Relaxed).to_string();
+        let url = image.url();
+        if self.drafts.len() == MAX_DRAFTS {
+            self.drafts.pop_front();
+        }
+        self.drafts.push_back((draft_id.clone(), image));
+        TemplateDraft {
+            draft_id,
+            frame_id,
+            source_id: source_id.to_owned(),
+            rect,
+            url,
+        }
     }
 
     fn select(&mut self, key: String) {
@@ -299,20 +349,10 @@ impl SeedStore {
     ) -> Result<TemplateDraft, StoreError> {
         let key = config_key(config_id)?;
         let image = crop_png(frame, rect)?;
-        let draft_id = NEXT_DRAFT.fetch_add(1, Ordering::Relaxed).to_string();
-        let url = image.url();
         self.drafts.select(key);
-        if self.drafts.drafts.len() == MAX_DRAFTS {
-            self.drafts.drafts.pop_front();
-        }
-        self.drafts.drafts.push_back((draft_id.clone(), image));
-        Ok(TemplateDraft {
-            draft_id,
-            frame_id: frame.frame_id,
-            source_id: frame.source_id.to_owned(),
-            rect,
-            url,
-        })
+        Ok(self
+            .drafts
+            .insert(frame.frame_id, frame.source_id, rect, image))
     }
 
     /// 保存兼容 Project_Xs 的 JSON，并返回生效配置。模板来源依次为草稿、显式复制源、旧模板。

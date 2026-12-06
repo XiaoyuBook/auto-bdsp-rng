@@ -6,6 +6,7 @@ mod data;
 mod devices;
 mod events;
 mod gateway;
+mod labels;
 mod notifications;
 mod ocr;
 mod script;

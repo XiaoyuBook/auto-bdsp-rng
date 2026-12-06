@@ -133,6 +133,47 @@ fn checked(root: &Path, name: &str, create_parents: bool) -> io::Result<PathBuf>
     Ok(path)
 }
 
+fn label_filename(name: &str) -> io::Result<String> {
+    if name.is_empty() || name.contains(['/', '\\']) {
+        return Err(denied(format!("无效的标签名 {name:?}")));
+    }
+    validate_asset_path(&format!("{name}.IL"))
+}
+
+fn labels_in(root: &Path) -> io::Result<BTreeMap<String, String>> {
+    let mut labels = BTreeMap::new();
+    let dir = checked(root, "ImgLabel", false)?;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(labels),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let path = Path::new(&name);
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("IL"))
+            && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
+        {
+            let kind = entry.file_type()?;
+            if !kind.is_file() && !kind.is_symlink() {
+                continue;
+            }
+            let filename = name.to_str().expect("已验证 UTF-8");
+            // 同层存在仅大小写不同的遗留文件时，使用固定顺序选择。
+            let selected = labels
+                .entry(stem.to_lowercase())
+                .or_insert_with(|| filename.to_owned());
+            if filename < selected.as_str() {
+                *selected = filename.to_owned();
+            }
+        }
+    }
+    Ok(labels)
+}
+
 /// 一份已打包的脚本。键为 `/` 分隔的包内路径，库按依赖优先顺序排列。
 /// 标签键不含扩展名。包只含内存数据，可在磁盘资源不可写的环境中使用。
 #[derive(Clone, Debug)]
@@ -244,6 +285,132 @@ impl ScriptRepository {
         }
     }
 
+    fn label_tombstone(&self, key: &str, create: bool) -> io::Result<PathBuf> {
+        let name = validate_asset_path(&format!("ImgLabel/{}.deleted", label_filename(key)?))?;
+        checked(&self.overrides, &name, create)
+    }
+
+    fn visible_labels(&self) -> io::Result<BTreeMap<String, (&Path, String)>> {
+        let mut labels = BTreeMap::new();
+        for (key, name) in labels_in(&self.builtin)? {
+            if !self.label_tombstone(&key, false)?.try_exists()? {
+                labels.insert(key, (self.builtin.as_path(), name));
+            }
+        }
+        for (key, name) in labels_in(&self.overrides)? {
+            labels.insert(key, (self.overrides.as_path(), name));
+        }
+        Ok(labels)
+    }
+
+    /// 列出可见 `.IL`，逐文件返回解析结果，便于编辑器记录坏文件并继续加载。
+    pub fn list_labels(&self) -> io::Result<Vec<(String, io::Result<ImageLabel>)>> {
+        let mut labels: Vec<_> = self.visible_labels()?.into_values().collect();
+        labels.sort_unstable_by(|(_, a), (_, b)| a.cmp(b));
+        Ok(labels
+            .into_iter()
+            .map(|(root, file)| {
+                let result = Self::read_label_at(root, &file);
+                (file, result)
+            })
+            .collect())
+    }
+
+    /// 读取可见 `.IL`，并用磁盘文件名作为脚本可引用的标签名。找不到时返回 `NotFound`。
+    pub fn read_label(&self, name: &str) -> io::Result<ImageLabel> {
+        label_filename(name)?;
+        let labels = self.visible_labels()?;
+        let (root, name) = labels
+            .get(&name.to_lowercase())
+            .ok_or_else(|| missing_label(name))?;
+        Self::read_label_at(root, name)
+    }
+
+    fn read_label_at(root: &Path, filename: &str) -> io::Result<ImageLabel> {
+        let stem = Path::new(filename)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .expect("已验证 UTF-8");
+        let path = checked(
+            root,
+            &format!("ImgLabel/{}", validate_asset_path(filename)?),
+            false,
+        )?;
+        if !fs::metadata(&path)?.is_file() {
+            return Err(denied(format!("标签资产不是普通文件 {}", path.display())));
+        }
+        let mut label = ImageLabel::read(path)?;
+        label.name = stem.to_owned();
+        Ok(label)
+    }
+
+    /// 在用户层原子保存标签。`previous` 缺省时必须新建，否则更新或改名。
+    /// 改名先保存新文件，再删除旧标签。删除失败时尝试撤回新文件。
+    /// 调用方应在同一锁内串行保存、删除及打包。
+    pub fn write_label(&self, label: &ImageLabel, previous: Option<&str>) -> io::Result<()> {
+        label_filename(&label.name)?;
+        let labels = self.visible_labels()?;
+        let key = label.name.to_lowercase();
+        let (filename, rename) = if let Some(previous) = previous {
+            label_filename(previous)?;
+            let (_, filename) = labels
+                .get(&previous.to_lowercase())
+                .ok_or_else(|| missing_label(previous))?;
+            let stem = Path::new(filename)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .expect("已验证 UTF-8");
+            if label.name == stem {
+                (filename.clone(), None)
+            } else {
+                (label_filename(&label.name)?, Some(stem))
+            }
+        } else {
+            (label_filename(&label.name)?, None)
+        };
+        if (previous.is_none() || rename.is_some()) && labels.contains_key(&key) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("标签「{}」已存在。", label.name),
+            ));
+        }
+        let target = checked(&self.overrides, &format!("ImgLabel/{filename}"), true)?;
+        label.write(&target)?;
+        if let Some(old) = rename
+            && let Err(error) = self.delete_label(old)
+        {
+            return match fs::remove_file(target) {
+                Ok(()) => Err(error),
+                Err(rollback) => Err(io::Error::new(
+                    error.kind(),
+                    format!("{error}，且无法撤回新文件：{rollback}"),
+                )),
+            };
+        }
+        Ok(())
+    }
+
+    /// 删除用户文件，对内置标签写入持久删除标记。找不到可见标签时返回 `NotFound`。
+    pub fn delete_label(&self, name: &str) -> io::Result<()> {
+        label_filename(name)?;
+        let key = name.to_lowercase();
+        let labels = self.visible_labels()?;
+        let (root, filename) = labels.get(&key).ok_or_else(|| missing_label(name))?;
+        let path = checked(
+            root,
+            &format!("ImgLabel/{}", validate_asset_path(filename)?),
+            false,
+        )?;
+        if labels_in(&self.builtin)?.contains_key(&key) {
+            // 覆盖文件优先于标记。若删除覆盖失败，标签仍可访问，删除可以重试。
+            atomic_write_bytes(self.label_tombstone(&key, true)?, b"")?;
+        }
+        if *root == self.overrides.as_path() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
     /// 打包主脚本、递归 IMPORT 和 `ImgLabel` 中的标签。不创建任何磁盘副本。
     pub fn bundle(&self, entry: &str) -> io::Result<ScriptBundle> {
         let main = self.read(entry)?;
@@ -257,13 +424,9 @@ impl ScriptRepository {
         let mut stack = BTreeSet::new();
         self.load_imports(&entry, &main, &mut stack, &mut libraries)?;
         let mut labels = BTreeMap::new();
-        for name in self.list_files(Some("ImgLabel"), &["IL"])? {
-            let path = self.resolved(&format!("ImgLabel/{name}"))?;
-            let stem = Path::new(&name)
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .expect("已验证 UTF-8");
-            labels.insert(stem.to_owned(), ImageLabel::read(path)?);
+        for (root, filename) in self.visible_labels()?.into_values() {
+            let label = Self::read_label_at(root, &filename)?;
+            labels.insert(label.name.clone(), label);
         }
         Ok(ScriptBundle {
             entry,
@@ -305,6 +468,10 @@ impl ScriptRepository {
         stack.remove(&file.to_lowercase());
         Ok(())
     }
+}
+
+fn missing_label(name: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, format!("找不到标签「{name}」。"))
 }
 
 /// 从一行解析 `IMPORT`，返回 `lib/` 下的已校验 `.ecs` 路径。
