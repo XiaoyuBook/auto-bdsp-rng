@@ -1,4 +1,4 @@
-﻿//! 宿主的 `bdsp-preview` 二进制预览协议。
+//! 宿主的 `bdsp-preview` 二进制预览协议。
 //!
 //! Windows 使用 `http://bdsp-preview.localhost`，Wry 会在进入回调前还原为
 //! `bdsp-preview://localhost`。`sourceId` 是十进制连接代数，换源或重连后不可复用。
@@ -41,6 +41,7 @@ const LIVE_POLL: Duration = Duration::from_millis(5);
 #[derive(Clone, Copy)]
 struct FrameStamp {
     generation: u64,
+    id: u64,
     seq: u64,
 }
 
@@ -143,6 +144,7 @@ impl ProtocolState {
             id,
             FrameStamp {
                 generation,
+                id: frame.frame_id,
                 seq: frame.frame_seq,
             },
         ));
@@ -248,11 +250,20 @@ impl ProtocolState {
                 .map_err(|_| ProtocolError::Expired)?
             {
                 let bytes = frame.bytes.to_vec();
+                if let PreviewSource::Gateway(gateway) = &self.source {
+                    let raw = subscription
+                        .raw_frame(&frame)
+                        .map_err(|_| ProtocolError::Expired)?;
+                    gateway
+                        .retain_live_frame(raw)
+                        .map_err(|_| ProtocolError::Expired)?;
+                }
                 self.require_current(generation)?;
                 return Ok(image_response(
                     "image/jpeg",
                     Some(FrameStamp {
                         generation,
+                        id: frame.key.frame_id,
                         seq: frame.frame_seq,
                     }),
                     bytes,
@@ -290,6 +301,7 @@ impl ProtocolState {
             mime,
             Some(FrameStamp {
                 generation: frame.video_generation,
+                id: frame.frame_id,
                 seq: frame.frame_seq,
             }),
             bytes,
@@ -338,7 +350,7 @@ fn with_origin<T>(request: &Request<T>, mut response: Response<Vec<u8>>) -> Resp
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
         headers.insert(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            header::HeaderValue::from_static("X-Frame-Seq, X-Stream-Gen"),
+            header::HeaderValue::from_static("X-Frame-Key, X-Frame-Seq, X-Stream-Gen"),
         );
     }
     response
@@ -472,6 +484,7 @@ fn image_response(
         .header(header::CACHE_CONTROL, "no-store");
     if let Some(stamp) = stamp {
         response = response
+            .header("x-frame-key", stamp.id.to_string())
             .header("x-frame-seq", stamp.seq.to_string())
             .header("x-stream-gen", stamp.generation.to_string());
     }
@@ -516,6 +529,10 @@ mod tests {
         assert_eq!(response.headers()[header::CONTENT_TYPE], mime);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(
+            response.headers()["x-frame-key"],
+            frame.frame_id.to_string()
+        );
+        assert_eq!(
             response.headers()["x-frame-seq"],
             frame.frame_seq.to_string()
         );
@@ -544,7 +561,7 @@ mod tests {
         assert_eq!(idle.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(idle.body(), b"NO_FRAMES");
         let events = gateway.subscribe_events();
-        let advertised = publish(&hub, 4, u64::MAX - 1);
+        let advertised = publish(&hub, 4, u64::MAX - 2);
         // 等待网关公布第一帧，再发布新帧，复现窗口消费较旧事件的情况。
         let deadline = Instant::now() + Duration::from_secs(5);
         let advertised_url = loop {
@@ -552,11 +569,13 @@ mod tests {
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .expect("网关未公布测试帧")
                 .event;
-            if event["type"] == "frame" && event["frame"]["frameId"] == advertised.frame_id {
+            if event["type"] == "frame"
+                && event["frame"]["frameId"] == advertised.frame_id.to_string()
+            {
                 break event["frame"]["url"].as_str().unwrap().to_owned();
             }
         };
-        let latest = publish(&hub, 5, u64::MAX);
+        let latest = publish(&hub, u64::MAX - 81, u64::MAX - 1);
         let still = get(&state, &advertised_url);
         assert_frame(&still, "image/jpeg", &advertised);
         assert!(still.body().starts_with(&[0xff, 0xd8]));
@@ -567,12 +586,26 @@ mod tests {
         let live = get(&state, &live_url);
         assert_frame(&live, "image/jpeg", &latest);
         assert!(live.body().starts_with(&[0xff, 0xd8]));
+        let next = publish(&hub, u64::MAX - 80, u64::MAX);
+        gateway
+            .request(
+                "devices.pinFrame",
+                json!({
+                    "frameId": live.headers()["x-frame-key"].to_str().unwrap(),
+                    "sourceId": generation.to_string(),
+                }),
+            )
+            .unwrap();
+        use video_hub::PinnedFrames;
+        let original = gateway.pinned_frames().get(latest.key()).unwrap();
+        assert!(Arc::ptr_eq(&original, &latest));
+        assert_eq!(original.bytes, latest.bytes);
         let snapshot = gateway
             .request("devices.captureSnapshot", json!({}))
             .unwrap();
         let pinned_url = snapshot["url"].as_str().unwrap();
         let pinned = get(&state, pinned_url);
-        assert_frame(&pinned, "image/png", &latest);
+        assert_frame(&pinned, "image/png", &next);
         assert!(pinned.body().starts_with(b"\x89PNG"));
         gateway
             .request("devices.releaseSnapshot", json!({}))

@@ -67,7 +67,7 @@ enum SeedSaveMode {
 struct TemplateRequest {
     config_id: String,
     rect: Rect,
-    frame_id: u64,
+    frame_id: crate::devices::FrameId,
     source_id: Option<String>,
 }
 
@@ -136,7 +136,7 @@ impl CoreGateway {
             "config.captureTemplate" => {
                 let request: TemplateRequest = decode(payload)?;
                 let frame =
-                    self.lookup_frame(Some(request.frame_id), request.source_id.as_deref())?;
+                    self.lookup_frame(Some(request.frame_id.0), request.source_id.as_deref())?;
                 if !(2..=512).contains(&request.rect.w) || !(2..=512).contains(&request.rect.h) {
                     return Err(GatewayError::new("眼睛模板的宽和高必须在 2–512 像素之间。"));
                 }
