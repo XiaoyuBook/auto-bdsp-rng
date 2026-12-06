@@ -154,7 +154,11 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
   useEffect(() => {
     const el = wrap.current;
     if (!el) return;
-    const ro = new ResizeObserver(([e]) => setSize({ w: Math.round(e.contentRect.width), h: Math.round(e.contentRect.height) }));
+    const ro = new ResizeObserver(([e]) => {
+      const w = Math.round(e.contentRect.width);
+      const h = Math.round(e.contentRect.height);
+      setSize((old) => old.w === w && old.h === h ? old : { w, h });
+    });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
@@ -174,7 +178,7 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     }
     prevSize.current = size;
     onViewChange?.(view.current, isFit.current);
-    draw();
+    // 由下方绘制 effect 使用更新后的视图，避免同一尺寸提交重复绘制。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [size.w, size.h, sw, sh]);
   const prevSize = useRef(size);
@@ -185,13 +189,6 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     const c = canvas.current;
     const v = view.current;
     if (!c || !v || !size.w || !size.h) return;
-    const dpr = window.devicePixelRatio || 1;
-    if (c.width !== Math.round(size.w * dpr) || c.height !== Math.round(size.h * dpr)) {
-      c.width = Math.round(size.w * dpr);
-      c.height = Math.round(size.h * dpr);
-    }
-    const g = c.getContext('2d')!;
-    g.setTransform(dpr, 0, 0, dpr, 0, 0);
     const candidate = drag.current?.pinned ?? decoded.current;
     const shown = frame && candidate
       && candidate.frame.sourceId === frame.sourceId
@@ -207,6 +204,24 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
       imgEl.style.imageRendering = v.scale >= 3 ? 'pixelated' : 'auto';
       imgEl.style.opacity = useLiveStream ? '1' : '0';
     }
+
+    // 实时视频流由独立 <img> 合成且无任何叠加层时，跳过画布缓冲区重分配，减少窗口缩放时的 GPU 纹理重建。
+    const hasVisibleRects = lastRects.current.some((r) => r.rect.w > 0 && r.rect.h > 0);
+    const needsCanvas = !useLiveStream || dim || v.scale >= 10 || hasVisibleRects;
+    if (!needsCanvas) {
+      if (c.width !== 0) c.width = 0;
+      if (c.height !== 0) c.height = 0;
+      return;
+    }
+
+    const dpr = window.devicePixelRatio || 1;
+    const width = Math.round(size.w * dpr);
+    const height = Math.round(size.h * dpr);
+    // Canvas 即使写入相同尺寸也会重置缓冲区，只改动实际变化的轴。
+    if (c.width !== width) c.width = width;
+    if (c.height !== height) c.height = height;
+    const g = c.getContext('2d')!;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     g.clearRect(0, 0, size.w, size.h);
     if (!useLiveStream) {

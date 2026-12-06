@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type RefObject } from 'react';
 import { api, cancelEyeCanvas, connectBackend, controllerOccupied, savePreferences, getState, setState, setUi, useStore, shallow, toast } from './store';
 import { SampleBackend, type SceneId } from './sample/backend';
 import { createDesktopBackend, isDesktop, isTauri, cancelTauriInput } from './desktop/backend';
@@ -19,6 +19,7 @@ import { useMedia } from './ui/common';
 import { VideoStage } from './ui/VideoStage';
 import type { PreviewPreferences } from './contract/types';
 import { errorText } from './lib/frames';
+import { clampMonitorWidth, createZoomCoalescer, monitorWidthBounds, type ZoomShortcutKey } from './lib/workspace-layout';
 
 const desktopBackend = createDesktopBackend();
 const sampleBackend = isDesktop ? null : new SampleBackend();
@@ -113,15 +114,18 @@ function RuntimeStatus() {
 
 function Shell() {
   const activity = useStore((s) => s.activity);
-  const { page, modal, framing, videoOpen, toasts } = useStore((s) => ({ page: s.nav.page, modal: s.ui.modal, framing: s.framing, videoOpen: s.ui.videoOpen, toasts: s.toasts }), shallow);
+  const { page, modal, framing, videoOpen } = useStore((s) => ({ page: s.nav.page, modal: s.ui.modal, framing: s.framing, videoOpen: s.ui.videoOpen }), shallow);
   const wide = useMedia('(min-width: 1180px)');
   const collapsed = useStore((s) => s.preferences?.monitorCollapsed ?? false);
+  const savedMonitorWidth = useStore((s) => s.preferences?.monitorWidth);
   const monitorOpen = wide ? (!collapsed || !!framing) : (videoOpen || !!framing);
   const toggleMonitor = (open: boolean) => {
     if (wide) void savePreferences({ monitorCollapsed: !open });
     else setUi({ videoOpen: open });
   };
-  const mon = useMonitorWidth();
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const monWrapRef = useRef<HTMLDivElement>(null);
+  const monOverrideRef = useRef(false);
   const [scriptVisited, setScriptVisited] = useState(false);
   useEffect(() => {
     if (page === 'script') setScriptVisited(true);
@@ -131,23 +135,37 @@ function Shell() {
   const docked = wide && monitorOpen;
   const drawer = !wide && monitorOpen && !canvasBusy;
 
+  // 仅在偏好变化且未处于本地拖动/待保存态时同步 CSS 变量，窗口尺寸变化由 CSS 自动计算。
+  useLayoutEffect(() => {
+    const body = bodyRef.current;
+    if (!body || monOverrideRef.current) return;
+    if (savedMonitorWidth != null) body.style.setProperty('--mon-w-target', `${savedMonitorWidth}px`);
+    else body.style.removeProperty('--mon-w-target');
+  }, [savedMonitorWidth, docked]);
+
   useEffect(() => {
+    const zoom = createZoomCoalescer({
+      getCurrent: () => getState().preferences?.zoomFactor,
+      commit: (zoomFactor) => savePreferences({ zoomFactor }),
+    });
     const k = (e: KeyboardEvent) => {
-      if (!e.ctrlKey || !['=', '+', '-', '0'].includes(e.key)) return;
+      if (!e.ctrlKey || e.altKey || e.metaKey) return;
+      if (e.key !== '=' && e.key !== '+' && e.key !== '-' && e.key !== '0') return;
       e.preventDefault();
-      const current = getState().preferences?.zoomFactor || 1;
-      const zoomFactor = e.key === '0' ? 1 : Math.max(0.5, Math.min(1.25, Math.round((current + (e.key === '-' ? -0.05 : 0.05)) * 100) / 100));
-      void savePreferences({ zoomFactor });
+      zoom.step(e.key as ZoomShortcutKey);
     };
     document.addEventListener('keydown', k);
-    return () => document.removeEventListener('keydown', k);
+    return () => {
+      zoom.dispose();
+      document.removeEventListener('keydown', k);
+    };
   }, []);
 
   return (
     <div className={'shell' + (isDesktop ? ' desktop-shell' : '') + (isTauri ? ' tauri-shell' : '')}>
       <Rail onScene={sampleBackend ? applyScene : undefined} onPreview={openPreview} />
       <TopBar onPreview={openPreview} monitorOpen={monitorOpen} onToggleMonitor={() => toggleMonitor(!monitorOpen)} />
-      <div className={'body ' + (docked ? 'with-mon' : '')} style={docked ? { gridTemplateColumns: `minmax(0, 1fr) ${canvasBusy ? Math.min(mon.width, 320) : mon.width}px` } : undefined}>
+      <div ref={bodyRef} className={'body' + (docked ? ' with-mon' : '') + (docked && canvasBusy ? ' canvas-busy' : '')}>
         <div className="main-wrap">
           <main className="main" id="main">
             <div className="main-layout">
@@ -170,8 +188,8 @@ function Shell() {
           </main>
         </div>
         {docked && (
-          <div className="mon-wrap">
-            {!canvasBusy && <MonResizer onDrag={mon.set} onReset={mon.reset} width={mon.width} min={mon.min} max={mon.max} />}
+          <div ref={monWrapRef} className="mon-wrap">
+            {!canvasBusy && <MonResizer bodyRef={bodyRef} monWrapRef={monWrapRef} overrideRef={monOverrideRef} savedWidth={savedMonitorWidth} />}
             <Monitor onPreview={openPreview} logOnly={canvasBusy} onCollapse={() => toggleMonitor(false)} />
           </div>
         )}
@@ -195,9 +213,7 @@ function Shell() {
       {modal === 'guide' && <GuideModal />}
       <VirtualPad />
       <CommandPalette />
-      <div className="toasts" aria-live="polite">
-        {toasts.map((t) => <div key={t.id} className={'toast ' + t.tone}>{t.text}</div>)}
-      </div>
+      <div className="toasts" aria-live="polite"><Toasts /></div>
     </div>
   );
 }
@@ -377,11 +393,14 @@ function PreviewWindow() {
     }
   };
   const sv = scoreView(o.matchScore, o.threshold, o.matchReason);
-  const matchRects = [];
-  if (preferences?.showOverlay) {
-    if (o.matchRoi) matchRects.push({ id: 'roi', rect: o.matchRoi, color: '#4fd8c4', label: '眼睛 ROI', dashed: true });
-    if (o.matchAt) matchRects.push({ id: 'match', rect: o.matchAt, color: sv.tone === 'good' ? '#63d68e' : '#ff6b6b', thin: true });
-  }
+  const showOverlay = preferences?.showOverlay ?? false;
+  const matchRects = useMemo(() => {
+    if (!showOverlay) return [];
+    const list = [];
+    if (o.matchRoi) list.push({ id: 'roi', rect: o.matchRoi, color: '#4fd8c4', label: '眼睛 ROI', dashed: true });
+    if (o.matchAt) list.push({ id: 'match', rect: o.matchAt, color: sv.tone === 'good' ? '#63d68e' : '#ff6b6b', thin: true });
+    return list;
+  }, [showOverlay, o.matchRoi, o.matchAt, sv.tone]);
   return (
     <div style={{ position: 'fixed', inset: 0 }}>
       <VideoStage frame={frame} streamUrl={video.status === 'connected' ? video.previewUrl : undefined} sourceWidth={video.sourceWidth} sourceHeight={video.sourceHeight} rects={matchRects} interactive={false}>
@@ -393,86 +412,177 @@ function PreviewWindow() {
         <button className="btn sm" disabled={!preferences || saving} aria-pressed={preferences?.showOverlay ?? false} onClick={() => void togglePreference('showOverlay')}>显示识别框</button>
       </div>
       {isDesktop && <div style={{ position: 'absolute', top: 32, left: 0, right: 0 }}><RuntimeStatus /></div>}
-      <div className="toasts" aria-live="polite"><PreviewToasts /></div>
+      <div className="toasts" aria-live="polite"><Toasts /></div>
     </div>
   );
 }
 
-// ───────────── 监看栏宽度：按窗口给默认值，拖动后记在本机 ─────────────
-function PreviewToasts() {
-  return useStore((state) => state.toasts).map((toast) => <div key={toast.id} className={'toast ' + toast.tone}>{toast.text}</div>);
-}
-const RAIL_W = () => parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--rail-w')) || 168;
-function monBounds() {
-  const vw = window.innerWidth;
-  const min = 300;
-  // 主区至少保留 560px，监看栏最多 720px
-  const max = Math.max(min, Math.min(720, vw - RAIL_W() - 560));
-  const def = Math.round(Math.min(max, Math.max(320, Math.min(520, vw * 0.27))));
-  return { min, max, def };
-}
-function useMonitorWidth() {
-  const saved = useStore((s) => s.preferences?.monitorWidth);
-  const [draft, setDraft] = useState<number | null>(null);
-  const save = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(save.current), []);
-  const [, setTick] = useState(0);
-  useEffect(() => {
-    const h = () => setTick((t) => t + 1);
-    window.addEventListener('resize', h);
-    return () => window.removeEventListener('resize', h);
-  }, []);
-  const b = monBounds();
-  const width = Math.round(Math.min(b.max, Math.max(b.min, draft ?? saved ?? b.def)));
-  return {
-    width,
-    min: b.min,
-    max: b.max,
-    set: (w: number) => {
-      const v = Math.round(Math.min(b.max, Math.max(b.min, w)));
-      setDraft(v);
-      window.clearTimeout(save.current);
-      save.current = window.setTimeout(() => { void savePreferences({ monitorWidth: v }).finally(() => setDraft((current) => current === v ? null : current)); }, 150);
-    },
-    reset: () => {
-      window.clearTimeout(save.current);
-      setDraft(b.def);
-      void savePreferences({ monitorWidth: null }).finally(() => setDraft((current) => current === b.def ? null : current));
-    },
-  };
+// ───────────── 通知与监看栏拖动（直接驱动 CSS 变量，避免拖动或缩放触发整页重渲染） ─────────────
+function Toasts() {
+  return useStore((state) => state.toasts).map((item) => <div key={item.id} className={'toast ' + item.tone}>{item.text}</div>);
 }
 
-function MonResizer({ width, min, max, onDrag, onReset }: { width: number; min: number; max: number; onDrag: (w: number) => void; onReset: () => void }) {
-  const start = useRef<{ x: number; w: number } | null>(null);
+function MonResizer({
+  bodyRef,
+  monWrapRef,
+  overrideRef,
+  savedWidth,
+}: {
+  bodyRef: RefObject<HTMLDivElement>;
+  monWrapRef: RefObject<HTMLDivElement>;
+  overrideRef: MutableRefObject<boolean>;
+  savedWidth: number | null | undefined;
+}) {
+  const resizerRef = useRef<HTMLDivElement>(null);
+  const start = useRef<{ pointerId: number; x: number; w: number; min: number; max: number; last: number; moved: boolean } | null>(null);
+  const pendingWidth = useRef<number | null>(null);
+  const raf = useRef<number | null>(null);
+  const saveTimer = useRef<number | undefined>(undefined);
+  const editSeq = useRef(0);
+  const localWidth = useRef<number | null>(null);
+
+  const syncAria = (width: number, min: number, max: number) => {
+    const el = resizerRef.current;
+    if (!el) return;
+    el.setAttribute('aria-valuenow', String(width));
+    el.setAttribute('aria-valuemin', String(min));
+    el.setAttribute('aria-valuemax', String(max));
+  };
+
+  const applyCssWidth = (width: number | null, bounds = monitorWidthBounds(window.innerWidth)) => {
+    const body = bodyRef.current;
+    if (body) {
+      if (width != null) body.style.setProperty('--mon-w-target', `${width}px`);
+      else body.style.removeProperty('--mon-w-target');
+    }
+    localWidth.current = width;
+    syncAria(clampMonitorWidth(width, window.innerWidth), bounds.min, bounds.max);
+  };
+
+  const commitWidth = (width: number | null) => {
+    const seq = ++editSeq.current;
+    overrideRef.current = true;
+    void savePreferences({ monitorWidth: width }).then((ok) => {
+      if (editSeq.current !== seq) return;
+      overrideRef.current = false;
+      localWidth.current = null;
+      if (!ok) {
+        const persisted = getState().preferences?.monitorWidth ?? null;
+        applyCssWidth(persisted);
+      }
+    });
+  };
+
+  const flushFrame = () => {
+    raf.current = null;
+    const width = pendingWidth.current;
+    pendingWidth.current = null;
+    if (width == null) return;
+    const cur = start.current;
+    applyCssWidth(width, cur ? { min: cur.min, max: cur.max, def: width } : monitorWidthBounds(window.innerWidth));
+  };
+
+  const finishDrag = (commit: boolean) => {
+    const cur = start.current;
+    if (!cur) return;
+    start.current = null;
+    if (raf.current !== null) {
+      cancelAnimationFrame(raf.current);
+      raf.current = null;
+    }
+    document.body.classList.remove('resizing');
+    const el = resizerRef.current;
+    if (el?.hasPointerCapture(cur.pointerId)) {
+      el.releasePointerCapture(cur.pointerId);
+    }
+    if (pendingWidth.current != null && commit) {
+      applyCssWidth(pendingWidth.current, { min: cur.min, max: cur.max, def: cur.last });
+    }
+    pendingWidth.current = null;
+    if (commit && cur.moved) {
+      commitWidth(cur.last);
+    } else if (!cur.moved) {
+      overrideRef.current = false;
+    } else {
+      // pointercancel 放弃本次拖动，恢复到已保存宽度。
+      overrideRef.current = false;
+      applyCssWidth(getState().preferences?.monitorWidth ?? null);
+    }
+  };
+
+  useEffect(() => () => {
+    if (raf.current !== null) cancelAnimationFrame(raf.current);
+    window.clearTimeout(saveTimer.current);
+    document.body.classList.remove('resizing');
+    overrideRef.current = false;
+  }, [overrideRef]);
+
+  const initialBounds = monitorWidthBounds(window.innerWidth);
+  const initialWidth = clampMonitorWidth(savedWidth, window.innerWidth);
+
   return (
     <div
+      ref={resizerRef}
       className="mon-resizer"
       role="separator"
       aria-orientation="vertical"
       aria-label="调整监看栏宽度"
-      aria-valuenow={width}
-      aria-valuemin={min}
-      aria-valuemax={max}
+      aria-valuenow={initialWidth}
+      aria-valuemin={initialBounds.min}
+      aria-valuemax={initialBounds.max}
       tabIndex={0}
       title="拖动调整宽度，双击恢复默认"
       data-testid="mon-resizer"
+      onFocus={() => {
+        const bounds = monitorWidthBounds(window.innerWidth);
+        const shown = monWrapRef.current ? Math.round(monWrapRef.current.getBoundingClientRect().width) : clampMonitorWidth(localWidth.current ?? savedWidth, window.innerWidth);
+        syncAria(shown, bounds.min, bounds.max);
+      }}
       onPointerDown={(e) => {
-        (e.target as HTMLElement).setPointerCapture(e.pointerId);
-        start.current = { x: e.clientX, w: width };
+        if (e.button !== 0) return;
+        window.clearTimeout(saveTimer.current);
+        const bounds = monitorWidthBounds(window.innerWidth);
+        const currentWidth = monWrapRef.current
+          ? Math.round(monWrapRef.current.getBoundingClientRect().width)
+          : clampMonitorWidth(localWidth.current ?? savedWidth, window.innerWidth);
+        e.currentTarget.setPointerCapture(e.pointerId);
+        overrideRef.current = true;
+        start.current = { pointerId: e.pointerId, x: e.clientX, w: currentWidth, min: bounds.min, max: bounds.max, last: currentWidth, moved: false };
         document.body.classList.add('resizing');
       }}
       onPointerMove={(e) => {
-        if (!start.current) return;
-        onDrag(start.current.w + (start.current.x - e.clientX));
+        const cur = start.current;
+        if (!cur || e.pointerId !== cur.pointerId) return;
+        const next = Math.round(Math.min(cur.max, Math.max(cur.min, cur.w + (cur.x - e.clientX))));
+        if (next === cur.last) return;
+        cur.last = next;
+        cur.moved = true;
+        pendingWidth.current = next;
+        if (raf.current === null) raf.current = requestAnimationFrame(flushFrame);
       }}
-      onPointerUp={() => {
-        start.current = null;
-        document.body.classList.remove('resizing');
+      onPointerUp={(e) => {
+        if (start.current?.pointerId === e.pointerId) finishDrag(true);
       }}
-      onDoubleClick={onReset}
+      onPointerCancel={() => finishDrag(false)}
+      onLostPointerCapture={() => {
+        if (start.current) finishDrag(true);
+      }}
+      onDoubleClick={() => {
+        window.clearTimeout(saveTimer.current);
+        applyCssWidth(null);
+        commitWidth(null);
+      }}
       onKeyDown={(e) => {
-        if (e.key === 'ArrowLeft') onDrag(width + (e.shiftKey ? 40 : 10));
-        if (e.key === 'ArrowRight') onDrag(width - (e.shiftKey ? 40 : 10));
+        if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+        e.preventDefault();
+        const bounds = monitorWidthBounds(window.innerWidth);
+        const current = localWidth.current ?? (monWrapRef.current ? Math.round(monWrapRef.current.getBoundingClientRect().width) : clampMonitorWidth(savedWidth, window.innerWidth));
+        const delta = (e.key === 'ArrowLeft' ? 1 : -1) * (e.shiftKey ? 40 : 10);
+        const next = Math.round(Math.min(bounds.max, Math.max(bounds.min, current + delta)));
+        overrideRef.current = true;
+        applyCssWidth(next, bounds);
+        window.clearTimeout(saveTimer.current);
+        saveTimer.current = window.setTimeout(() => commitWidth(next), 150);
       }}
     />
   );

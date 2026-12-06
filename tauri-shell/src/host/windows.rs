@@ -178,8 +178,9 @@ impl Windows {
                 WebviewUrl::App("index.html#/preview".into()),
             )
             .title("Auto BDSP RNG · 预览")
-            // 独立预览保留原生标题栏，深色主题避免亮色标题栏压在画面上方。
+            // 独立预览保留原生标题栏，深色主题与暗色背景避免亮色标题栏或缩放白边压在画面上方。
             .theme(Some(tauri::Theme::Dark))
+            .background_color(tauri::window::Color(12, 15, 20, 255))
             .inner_size(800.0, 480.0)
             .always_on_top(self.preview_preferences().always_on_top)
             .initialization_script(INPUT_SCRIPT)
@@ -234,7 +235,7 @@ impl Windows {
     }
 
     /// 移动/缩放只缓存正常位置，正常关窗再原子刷盘，避开窗口拖动期间的磁盘写入。
-    pub(crate) fn track_main_geometry(&self, window: &WebviewWindow) {
+    pub(crate) fn track_main_geometry(&self, window: &Window) {
         if !matches!(window.is_maximized(), Ok(false))
             || !matches!(window.is_minimized(), Ok(false))
         {
@@ -253,13 +254,16 @@ impl Windows {
                 scale,
             };
             if next.valid() {
-                *self.normal_geometry.lock().unwrap() = Some(next);
+                let mut stored = self.normal_geometry.lock().unwrap();
+                if *stored != Some(next) {
+                    *stored = Some(next);
+                }
             }
         }
     }
 
     pub(crate) fn save_main_geometry(&self, window: &WebviewWindow, prefs: &PreferencesStore) {
-        self.track_main_geometry(window);
+        self.track_main_geometry(&window.as_ref().window());
         if let Some(geometry) = *self.normal_geometry.lock().unwrap()
             && let Err(error) = prefs.save_main_geometry(&geometry)
         {
@@ -403,14 +407,14 @@ pub(crate) fn handle_event(window: &Window, event: &WindowEvent) {
     };
     let label = window.label();
     match event {
-        WindowEvent::Moved(_)
-        | WindowEvent::Resized(_)
-        | WindowEvent::ScaleFactorChanged { .. }
-            if label == MAIN =>
-        {
-            if let Some(window) = app.get_webview_window(MAIN) {
-                host.track_main_geometry(&window);
+        WindowEvent::Resized(size) if label == MAIN => {
+            // 最小化时客户端尺寸归零，直接跳过几何查询。
+            if size.width > 0 && size.height > 0 {
+                host.track_main_geometry(window);
             }
+        }
+        WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } if label == MAIN => {
+            host.track_main_geometry(window);
         }
         WindowEvent::Focused(focused) => host.focus(app, label, *focused),
         WindowEvent::CloseRequested { api, .. } if label == PREVIEW => {

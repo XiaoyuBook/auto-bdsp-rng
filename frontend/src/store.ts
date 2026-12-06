@@ -346,12 +346,15 @@ export function handleVirtualPadShortcut(event: KeyboardEvent) {
   return true;
 }
 
-export async function savePreferences(patch: Partial<Preferences>) {
+/** 保存界面偏好并同步到前端 store；保存成功返回 `true`，失败弹出提示并返回 `false`。 */
+export async function savePreferences(patch: Partial<Preferences>): Promise<boolean> {
   try {
     const preferences = await api().request('prefs.save', patch);
     setState(() => ({ preferences }));
+    return true;
   } catch (err) {
     toast(err instanceof Error ? err.message : String(err), 'error');
+    return false;
   }
 }
 

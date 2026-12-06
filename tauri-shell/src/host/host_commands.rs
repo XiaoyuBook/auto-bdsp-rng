@@ -15,7 +15,7 @@ use bdsp_core_gateway::{CoreGateway, CoreSnapshot, GatewayError};
 use controller_port::{ControllerPort, ManualChannelState};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow, async_runtime};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow, Window, async_runtime};
 
 use super::{
     keyboard_hook::{InputBlock, KeyboardActions, KeyboardHook, Keymap},
@@ -143,6 +143,7 @@ pub struct HostState {
     core: RwLock<Option<CoreService>>,
     forwarder: Mutex<Option<EventForwarder>>,
     prefs: OnceLock<PreferencesStore>,
+    prefs_requests: async_runtime::Mutex<()>,
     data_root: OnceLock<PathBuf>,
     updates: updater::UpdateState,
     drain_failed: AtomicBool,
@@ -174,7 +175,7 @@ impl HostState {
         }
     }
 
-    pub(crate) fn track_main_geometry(&self, window: &WebviewWindow) {
+    pub(crate) fn track_main_geometry(&self, window: &Window) {
         self.windows.track_main_geometry(window);
     }
 
@@ -825,6 +826,7 @@ pub async fn host_request(
         "preview.prefs.get" => return Ok(json!(host.prefs().preview_preferences())),
         "preview.prefs.set" => {
             let patch: PreviewPatch = payload_as(payload.clone()).map_err(GatewayError::new)?;
+            let _request = host.prefs_requests.lock().await;
             return windows::on_main(app.clone(), move |app| {
                 app.state::<HostState>().save_preview(app, patch, &payload)
             })
@@ -999,28 +1001,86 @@ pub async fn host_request(
         }
         "prefs.get" => return Ok(json!(host.prefs().get())),
         "prefs.save" => {
-            return windows::on_main(app.clone(), move |app| {
-                let host = app.state::<HostState>();
-                let previous = host.prefs().get();
-                let prefs = host.prefs().save(&payload)?;
-                let preview = host.prefs().preview_preferences();
-                host.windows
-                    .set_preview_preferences(
-                        app,
-                        PreviewPatch {
-                            always_on_top: Some(preview.always_on_top),
-                            show_overlay: Some(preview.show_overlay),
-                        },
-                    )
-                    .map_err(error)?;
-                apply_zoom(app, prefs.zoom_factor).map_err(error)?;
-                if json!(previous) != json!(prefs) {
-                    let _ = app.emit(BACKEND_EVENT, host.preferences_event());
-                }
-                Ok(json!(prefs))
+            // 主窗和独立预览的偏好提交共用顺序，避免较早请求的窗口状态覆盖新设置。
+            let _request = host.prefs_requests.lock().await;
+            let (previous, planned) = host
+                .prefs()
+                .preview_save(&payload)
+                .map_err(GatewayError::new)?;
+            if previous == planned {
+                return Ok(json!(planned));
+            }
+            let preview_patch = PreviewPatch {
+                always_on_top: (previous.preview_always_on_top != planned.preview_always_on_top)
+                    .then_some(planned.preview_always_on_top),
+                show_overlay: (previous.preview_show_regions != planned.preview_show_regions)
+                    .then_some(planned.preview_show_regions),
+            };
+            let preview_changed =
+                preview_patch.always_on_top.is_some() || preview_patch.show_overlay.is_some();
+            let zoom_changed = previous.zoom_factor != planned.zoom_factor;
+            // 先在窗口线程即时应用倍率或预览变化，再在工作线程原子写盘，避免磁盘 fsync 拖慢缩放响应。
+            if preview_changed || zoom_changed {
+                windows::on_main(app.clone(), move |app| {
+                    let host = app.state::<HostState>();
+                    if preview_changed {
+                        host.windows
+                            .set_preview_preferences(app, preview_patch)
+                            .map_err(error)?;
+                    }
+                    if zoom_changed
+                        && let Err(zoom_err) = apply_zoom(app, planned.zoom_factor)
+                    {
+                        if preview_changed {
+                            let _ = host.windows.set_preview_preferences(
+                                app,
+                                PreviewPatch {
+                                    always_on_top: Some(previous.preview_always_on_top),
+                                    show_overlay: Some(previous.preview_show_regions),
+                                },
+                            );
+                        }
+                        return Err(error(zoom_err));
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(GatewayError::new)?;
+            }
+            let save_app = app.clone();
+            let saved = async_runtime::spawn_blocking(move || {
+                save_app.state::<HostState>().prefs().save(&payload)
             })
             .await
-            .map_err(GatewayError::new);
+            .map_err(GatewayError::from_error)?;
+            match saved {
+                Ok(prefs) => {
+                    let _ = app.emit(BACKEND_EVENT, host.preferences_event());
+                    return Ok(json!(prefs));
+                }
+                Err(reason) => {
+                    if preview_changed || zoom_changed {
+                        let _ = windows::on_main(app.clone(), move |app| {
+                            let host = app.state::<HostState>();
+                            if preview_changed {
+                                let _ = host.windows.set_preview_preferences(
+                                    app,
+                                    PreviewPatch {
+                                        always_on_top: Some(previous.preview_always_on_top),
+                                        show_overlay: Some(previous.preview_show_regions),
+                                    },
+                                );
+                            }
+                            if zoom_changed {
+                                let _ = apply_zoom(app, previous.zoom_factor);
+                            }
+                            Ok(())
+                        })
+                        .await;
+                    }
+                    return Err(GatewayError::new(reason));
+                }
+            }
         }
         "app.rendererReady" => {
             let version = app.package_info().version.to_string();

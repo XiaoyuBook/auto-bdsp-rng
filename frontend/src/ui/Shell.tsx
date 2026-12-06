@@ -5,7 +5,7 @@ import { api, closeVirtualPad, controllerOccupied, etaNow, handleVirtualPadShort
 import { I, Spinner } from './icons';
 import { Popover, Seed, useNow, Modal, Seg } from './common';
 import { QqNotifyPanel } from './QqNotifyPanel';
-import { VideoStage } from './VideoStage';
+import { VideoStage, type StageRect } from './VideoStage';
 import { FramingWorkspace } from './Framing';
 import { JoyConPad } from './JoyConPad';
 import { fmtClock, fmtDuration, fmtInt, tid6 } from '../lib/format';
@@ -219,7 +219,6 @@ export function TopBar({ onPreview, monitorOpen, onToggleMonitor }: { onPreview:
         {isDesktop && <span className="top-sep" aria-hidden="true" />}
         {isTauri && <WindowControls />}
         <Popover open={popover === 'notify'} onClose={close} anchorRef={nRef} className="top-pop" style={{ width: 'min(390px, calc(100vw - 24px))', maxHeight: 'calc(100vh - 56px)', overflowY: 'auto' }}>
-        {isTauri && <WindowControls />}
           <DesktopNotifyPanel />
           <QqNotifyPanel desktop={isDesktop} />
         </Popover>
@@ -456,6 +455,8 @@ function HelpMenu() {
 }
 
 // ───────────────────────── 监视栏：视频 + 日志 ─────────────────────────
+const EMPTY_STAGE_RECTS: StageRect[] = [];
+
 export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean; onCollapse?: () => void; onPreview: () => void }) {
   const collapse = onCollapse && (
     <button className="btn ghost xs" title="收起监看栏（右侧边缘可再展开）" aria-label="收起监看栏" onClick={onCollapse} data-testid="mon-collapse">
@@ -467,12 +468,14 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
   const connected = devices.video.status === 'connected';
   const stoppedPreserved = task?.status === 'stopped' && task.report?.framePreserved;
   const sv = scoreView(overlay.matchScore, overlay.threshold, overlay.matchReason);
-  const rects = showBoxes && connected
-    ? [
-        ...(overlay.matchRoi ? [{ id: 'roi', rect: overlay.matchRoi, color: 'rgba(79,216,196,0.7)', dashed: true }] : []),
-        ...(overlay.matchAt ? [{ id: 'm', rect: overlay.matchAt, color: sv.tone === 'good' ? '#63d68e' : '#ff6b6b', thin: true }] : []),
-      ]
-    : [];
+  // 保持 rects 引用稳定，避免无关状态刷新触发 VideoStage 重复重绘整张画布。
+  const rects = useMemo(() => {
+    if (!showBoxes || !connected || (!overlay.matchRoi && !overlay.matchAt)) return EMPTY_STAGE_RECTS;
+    const list: StageRect[] = [];
+    if (overlay.matchRoi) list.push({ id: 'roi', rect: overlay.matchRoi, color: 'rgba(79,216,196,0.7)', dashed: true });
+    if (overlay.matchAt) list.push({ id: 'm', rect: overlay.matchAt, color: sv.tone === 'good' ? '#63d68e' : '#ff6b6b', thin: true });
+    return list;
+  }, [showBoxes, connected, overlay.matchRoi, overlay.matchAt, sv.tone]);
   if (logOnly) {
     return (
       <aside className="mon log-only" aria-label="日志" data-testid="mon-log-only">
