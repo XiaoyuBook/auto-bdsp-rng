@@ -775,6 +775,7 @@ fn authorize(label: &str, command: &str) -> Result<(), GatewayError> {
                 | "pad.move"
                 | "pad.resetPosition"
         ),
+        // window.* 只在主窗标题栏使用，预览和浮窗仍由系统或各自命令管理。
         MAIN => !matches!(
             command,
             "preview.prefs.get" | "preview.prefs.set" | "pad.move" | "pad.resetPosition"
@@ -1031,6 +1032,18 @@ pub async fn host_request(
             }
         }
         "app.getUpdateStatus" => return Ok(host.updates.status()),
+        "window.minimize" | "window.toggleMaximize" | "window.startDragging" | "window.close"
+        | "window.state" => {
+            // 自绘标题栏只作用于主窗，窗口操作必须在 UI 线程执行。
+            return windows::on_main(app.clone(), move |app| {
+                let window = app.get_webview_window(MAIN).ok_or("主窗口未打开。")?;
+                windows::apply_main_chrome(&window, &command)
+                    .map(|maximized| json!({"maximized": maximized}))
+                    .map_err(error)
+            })
+            .await
+            .map_err(GatewayError::new);
+        }
         "app.getUpdateSettings" => return Ok(json!(host.prefs().update_settings())),
         "app.saveUpdateSettings" => {
             return async_runtime::spawn_blocking(move || {

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, cancelEyeCanvas, connectBackend, controllerOccupied, savePreferences, getState, setState, setUi, useStore, shallow, toast } from './store';
 import { SampleBackend, type SceneId } from './sample/backend';
-import { createDesktopBackend, isDesktop, cancelTauriInput } from './desktop/backend';
+import { createDesktopBackend, isDesktop, isTauri, cancelTauriInput } from './desktop/backend';
 import { useTauriPreview } from './desktop/live-preview';
 import { CommandPalette, GuideModal, KeymapModal, Monitor, Rail, ScaleModal, TopBar, UpdateModal, VirtualPad } from './ui/Shell';
 import { JoyConPad } from './ui/JoyConPad';
@@ -143,7 +143,7 @@ function Shell() {
   }, []);
 
   return (
-    <div className={'shell' + (isDesktop ? ' desktop-shell' : '')}>
+    <div className={'shell' + (isDesktop ? ' desktop-shell' : '') + (isTauri ? ' tauri-shell' : '')}>
       <Rail onScene={sampleBackend ? applyScene : undefined} onPreview={openPreview} />
       <TopBar onPreview={openPreview} monitorOpen={monitorOpen} onToggleMonitor={() => toggleMonitor(!monitorOpen)} />
       <div className={'body ' + (docked ? 'with-mon' : '')} style={docked ? { gridTemplateColumns: `minmax(0, 1fr) ${canvasBusy ? Math.min(mon.width, 320) : mon.width}px` } : undefined}>

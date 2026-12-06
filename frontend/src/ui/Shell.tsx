@@ -12,6 +12,7 @@ import { fmtClock, fmtDuration, fmtInt, tid6 } from '../lib/format';
 import { phaseLabel } from '../sample/backend';
 import { spName } from '../data/game';
 import { isDesktop, isTauri } from '../desktop/backend';
+import { windowDragStart } from '../desktop/window-chrome';
 import { errorText } from '../lib/frames';
 
 const SRC_LABEL: Record<LogSource, string> = { app: '应用', hunt: '定点', tid: 'TID', capture: '捕捉', ocr: 'OCR', easycon: '伊机控', script: '脚本' };
@@ -67,7 +68,7 @@ export function Rail({ onScene, onPreview }: { onScene?: (id: string) => void; o
   );
   return (
     <aside className="rail" aria-label="主导航">
-      <div className="rail-brand">
+      <div className="rail-brand" onMouseDown={windowDragStart}>
         <img src="./icon.png" alt="" />
         <span className="t">珍钻复刻自动乱数</span>
       </div>
@@ -173,7 +174,7 @@ export function TopBar({ onPreview, monitorOpen, onToggleMonitor }: { onPreview:
   const close = () => setUi({ popover: null });
   const meta = findNavMeta(page);
   return (
-    <header className="top">
+    <header className="top" onMouseDown={windowDragStart}>
       <div className="top-crumb" aria-label="当前位置">
         <span className="g">{meta.group}</span>
         <span className="slash">/</span>
@@ -215,7 +216,9 @@ export function TopBar({ onPreview, monitorOpen, onToggleMonitor }: { onPreview:
           <I.help s={15} />{unseenWarn > 0 && <span className="tag warn" style={{ position: 'absolute', top: -2, right: -6, height: 16, padding: '0 5px', fontSize: 10 }}>{unseenWarn}</span>}
         </button>
         {isDesktop && <span className="top-sep" aria-hidden="true" />}
+        {isTauri && <WindowControls />}
         <Popover open={popover === 'notify'} onClose={close} anchorRef={nRef} className="top-pop" style={{ width: 'min(390px, calc(100vw - 24px))', maxHeight: 'calc(100vh - 56px)', overflowY: 'auto' }}>
+        {isTauri && <WindowControls />}
           <DesktopNotifyPanel />
           <QqNotifyPanel desktop={isDesktop} />
         </Popover>
@@ -252,6 +255,46 @@ function RunBeacon() {
 }
 
 const LINK_LABEL: Record<LinkStatus, string> = { disconnected: '未连接', connecting: '连接中', connected: '已连接', error: '连接错误' };
+
+/**
+ * 无边框主窗的最小化 / 最大化 / 关闭。只在 Tauri 宿主渲染。
+ * 最大化状态以宿主返回值为准，窗口尺寸变化后重新查询（覆盖 Win+方向键和双击标题栏）。
+ * 关闭按钮与系统关闭一致，由宿主拦截后进入排空流程。
+ */
+function WindowControls() {
+  const [maximized, setMaximized] = useState(false);
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    const sync = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        api().request('window.state', {}).then((state) => { if (active) setMaximized(state.maximized); }).catch(() => {});
+      }, 80);
+    };
+    sync();
+    window.addEventListener('resize', sync);
+    return () => { active = false; window.clearTimeout(timer); window.removeEventListener('resize', sync); };
+  }, []);
+  const run = (command: 'window.minimize' | 'window.toggleMaximize' | 'window.close') => {
+    api().request(command, {}).then((state) => setMaximized(state.maximized)).catch((err: unknown) => toast(errorText(err), 'error'));
+  };
+  return (
+    <div className="win-ctl" data-testid="window-controls">
+      <button type="button" className="win-btn" title="最小化" aria-label="最小化" onClick={() => run('window.minimize')}>
+        <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5.5h10" stroke="currentColor" /></svg>
+      </button>
+      <button type="button" className="win-btn" title={maximized ? '还原' : '最大化'} aria-label={maximized ? '还原' : '最大化'} onClick={() => run('window.toggleMaximize')}>
+        {maximized
+          ? <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" fill="none" stroke="currentColor"><path d="M2.5 2.5V.5h7v7h-2" /><rect x=".5" y="2.5" width="7" height="7" /></svg>
+          : <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" fill="none" stroke="currentColor"><rect x=".5" y=".5" width="9" height="9" /></svg>}
+      </button>
+      <button type="button" className="win-btn close" title="关闭" aria-label="关闭" onClick={() => run('window.close')}>
+        <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M.5.5l9 9M9.5.5l-9 9" stroke="currentColor" /></svg>
+      </button>
+    </div>
+  );
+}
 
 function useDeviceAction() {
   const [pending, setPending] = useState(false);
