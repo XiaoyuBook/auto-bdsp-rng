@@ -72,6 +72,8 @@ impl LocalQq {
             while !server_stop.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // Windows 的 accept 可继承监听端的非阻塞模式。已连接套接字使用读写超时。
+                        stream.set_nonblocking(false).unwrap();
                         stream.set_read_timeout(Some(WAIT)).unwrap();
                         stream.set_write_timeout(Some(WAIT)).unwrap();
                         let request = read_request(&mut stream);
