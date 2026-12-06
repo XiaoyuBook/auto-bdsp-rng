@@ -2566,7 +2566,12 @@ mod tests {
             "tid.table.generate",
             json!({"seed0":"1","seed1":"2","range":6}),
         );
-        let manual_page = || rpc("tid.rows", json!({"tableId":manual["tableId"]}));
+        let manual_page = || {
+            rpc(
+                "tid.rows",
+                json!({"tableId":manual["tableId"], "offset":0, "limit":14}),
+            )
+        };
         let rounds = |run| rpc("records.rounds", json!({"runId":run}));
         let snapshot_rounds = || {
             core.snapshot_bundle()
