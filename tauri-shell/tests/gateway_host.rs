@@ -72,6 +72,11 @@ fn synthetic_gateway_through_host() {
             .request_core(label, "devices.list", json!({}))
             .unwrap_err();
         assert_eq!(error.code.as_deref(), Some("WINDOW_FORBIDDEN"));
+        // 自绘标题栏命令只属于无边框主窗，预览和浮窗不能借此移动或关闭主窗。
+        for command in ["window.minimize", "window.toggleMaximize", "window.startDragging", "window.close", "window.state"] {
+            let error = host.request_core(label, command, json!({})).unwrap_err();
+            assert_eq!(error.code.as_deref(), Some("WINDOW_FORBIDDEN"), "{label} {command}");
+        }
     }
     assert!(
         host.request_core("preview", "app.activity", json!({}))

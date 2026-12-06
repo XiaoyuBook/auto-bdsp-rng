@@ -740,6 +740,15 @@ export interface Commands {
   'iv.calc': { req: { species: number; level?: number; nature: string | null; stats?: number[]; evs?: number[]; observations?: IvObservation[]; characteristic?: string | number; hiddenPower?: string | number }; res: IvResult[] };
 
   'app.getInfo': { req: {}; res: { name: string; version: string; isPackaged: boolean } };
+  /**
+   * Tauri 无边框主窗的自绘标题栏，只允许主窗调用，返回操作后的最大化状态。
+   * `window.close` 与系统关闭按钮一致，宿主拦截后走排空退出流程。
+   */
+  'window.minimize': { req: {}; res: { maximized: boolean } };
+  'window.toggleMaximize': { req: {}; res: { maximized: boolean } };
+  'window.startDragging': { req: {}; res: { maximized: boolean } };
+  'window.close': { req: {}; res: { maximized: boolean } };
+  'window.state': { req: {}; res: { maximized: boolean } };
   'app.openLogs': { req: {}; res: { ok: true } };
   'app.openGuide': { req: {}; res: { ok: true } };
   'app.openRelease': { req: {}; res: { ok: true } };

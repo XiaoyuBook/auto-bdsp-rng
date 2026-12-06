@@ -178,6 +178,8 @@ impl Windows {
                 WebviewUrl::App("index.html#/preview".into()),
             )
             .title("Auto BDSP RNG · 预览")
+            // 独立预览保留原生标题栏，深色主题避免亮色标题栏压在画面上方。
+            .theme(Some(tauri::Theme::Dark))
             .inner_size(800.0, 480.0)
             .always_on_top(self.preview_preferences().always_on_top)
             .initialization_script(INPUT_SCRIPT)
@@ -317,6 +319,28 @@ impl Windows {
         }
         Ok(())
     }
+}
+
+/// 主窗自绘标题栏的窗口操作，返回操作后的最大化状态。
+///
+/// 主窗使用无边框窗口，拖动、最小化、最大化和关闭由宿主代办，不向 WebView 开放窗口插件权限。
+/// `window.close` 只发出关闭请求，仍由 [`handle_event`] 拦截并走排空流程，与系统关闭按钮行为一致。
+/// `window.state` 只查询状态。未知命令不会进入此函数。
+pub(crate) fn apply_main_chrome(window: &WebviewWindow, command: &str) -> tauri::Result<bool> {
+    match command {
+        "window.minimize" => window.minimize()?,
+        "window.toggleMaximize" => {
+            if window.is_maximized()? {
+                window.unmaximize()?;
+            } else {
+                window.maximize()?;
+            }
+        }
+        "window.startDragging" => window.start_dragging()?,
+        "window.close" => window.close()?,
+        _ => {}
+    }
+    window.is_maximized()
 }
 
 fn restore_main_geometry(window: &WebviewWindow, saved: MainGeometry) -> tauri::Result<()> {

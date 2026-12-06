@@ -30,6 +30,7 @@ interface Backend {
 - 浏览器编辑态 `controller.setTypingInInput { typing }` 在 Tauri 发送 `{ typingInInput }`，原生注入脚本经 `host_input { command: 'state', payload: { typingInInput, ime } }` 处理窗口编辑与 IME。`host_input { command: 'cancel', payload: {} }` 用于异常丢失指针捕获，原生探针也会处理指针取消和窗口失焦。Tauri 游戏键由原生钩子发送。
 - 视频路径为 `http://bdsp-preview.localhost/live/<generation>`、`frame/<generation>/<frameId>`、`pinned/<generation>/<frameId>` 和 `draft/<draftId>`。`live` 每次返回一张 JPEG。`X-Frame-Key` 是编辑请求中的原始帧号，`X-Frame-Seq` 是用于比较显示顺序的序号，二者独立并以无符号十进制字符串传输。旧 Electron 安全整数帧号仍兼容。切换视频代数时取消旧请求。模板和画面继续可使用宿主显式给出的地址。
 - Seed 配置只锁定 `locked` 列出的字段。Tauri 御三家允许玩家截取模板。`needsTemplateCapture` 表示尚缺模板，UI 提示截取睁眼画面并保存。
+- 主窗为无边框窗口，顶栏自绘最小化、最大化和关闭。`window.minimize`、`window.toggleMaximize`、`window.startDragging`、`window.close`、`window.state` 均为 `{}` → `{ maximized }`，只允许主窗调用，独立预览和手柄浮窗返回 `WINDOW_FORBIDDEN`。`window.close` 与系统关闭按钮一致，仍走排空退出。浏览器样例与 Electron 不显示这些按钮，也不发送这些请求。
 
 
 ## 1. 基本原则

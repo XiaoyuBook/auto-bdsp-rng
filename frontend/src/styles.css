@@ -124,6 +124,15 @@ kbd { font: 11px var(--mono); padding: 0 5px; border: 1px solid var(--line-2); b
 .top { grid-column: 2; grid-row: 1; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 10px; padding: 0 10px 0 14px; background: var(--shell-bg); min-width: 0; -webkit-app-region: drag; user-select: none; }
 .desktop-shell .top { padding-right: calc(var(--win-ctrl-w) + 4px); }
 .top button, .top .pop { -webkit-app-region: no-drag; }
+/* Tauri 无边框主窗：窗口三键画在顶栏里，贴紧右上角，与 Windows 原生按钮同尺寸。 */
+.tauri-shell .top { padding-right: 0; }
+.win-ctl { display: flex; align-self: stretch; margin-left: 2px; }
+.win-btn { width: 46px; height: var(--top-h); display: inline-flex; align-items: center; justify-content: center; border: 0; background: transparent; color: var(--tx-2); cursor: default; transition: background 0.1s, color 0.1s; }
+.win-btn:hover { background: #1c2430; color: var(--tx-1); }
+.win-btn:active { background: #232d3b; }
+.win-btn.close:hover { background: #c42b1c; color: #fff; }
+.win-btn.close:active { background: #a52618; color: #fff; }
+.win-btn svg { shape-rendering: crispEdges; }
 
 .top-crumb { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--tx-3); min-width: 0; white-space: nowrap; overflow: hidden; }
 .top-crumb .slash { color: var(--tx-4); }
