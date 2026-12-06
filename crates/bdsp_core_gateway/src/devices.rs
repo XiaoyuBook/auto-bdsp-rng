@@ -448,8 +448,10 @@ impl CoreGateway {
         self.emit(json!({"type":"device.status", "devices":self.devices_wire(&state)}));
         drop(state);
         let result = if port == VIRTUAL_EASYCON_PORT {
-            self.controller
-                .connect_with(&port, Box::new(LoggingMock::new(self.logs.clone())))
+            self.controller.connect_with(
+                &port,
+                Box::new(LoggingMock::new(self.logs.clone(), self.ledger.clone())),
+            )
         } else {
             self.controller.connect(&port)
         };
