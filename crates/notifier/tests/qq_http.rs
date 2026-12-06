@@ -356,7 +356,7 @@ fn remote_failures_record_500_and_timeout_without_touching_terminal_state() {
     let terminal = event("already-committed", TerminalStatus::Completed);
     let pending = queued(dispatcher.dispatch(terminal.clone(), None));
     ready.recv_timeout(WAIT).unwrap();
-    assert_eq!(toast.events(), [terminal.clone()]);
+    assert_eq!(toast.events().as_slice(), std::slice::from_ref(&terminal));
     let report = pending.wait(WAIT).unwrap();
     release.send(()).unwrap();
     assert_eq!(report.status, TerminalStatus::Completed);
