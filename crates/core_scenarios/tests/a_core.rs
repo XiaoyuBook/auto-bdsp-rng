@@ -182,9 +182,12 @@ fn real_snapshot_seeds_tauri_watermarks_and_replays_task_in_causal_order() {
     });
     gateway.emergency_stop();
     let terminal = wait_for(&rx, "run.stopped", |_| true);
-    wait_for(&rx, "app.activity", |event| {
-        event["activity"]["busy"] == false
-    });
+    // 观察器可能先于终态发布空闲广播，网关会合并重复状态。先查询槽位是否已空闲。
+    if request(&gateway, "app.activity", json!({}))["busy"] != false {
+        wait_for(&rx, "app.activity", |event| {
+            event["activity"]["busy"] == false
+        });
+    }
 
     request(&gateway, "scripts.record", json!({"action":"start"}));
     request(

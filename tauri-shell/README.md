@@ -69,3 +69,5 @@ cargo run --manifest-path tauri-shell/Cargo.toml -- --synthetic --data-dir '.\�
 3. 按清单下载官方 Windows x64 CPU 运行时，解压 `lib/onnxruntime.dll`。使用 DirectML 发行版时同时放置它所需的 `DirectML.dll`。将所需文件复制到离线机器的任一候选 `ocr/` 目录，重新启动桌面版，再用实际采集画面检查识别。
 
 键位使用兼容 Electron 的 `controller-keymap.json`。主窗在正常关闭时保存位置和大小，重启会按当前显示器工作区和 DPI 进行恢复。排空首次失败保留告警和窗口，再次关闭会尝试恢复日志刷盘。设备及后台任务已释放后，可以确认退出。初次归中失败仍保留在排空结果中。
+
+宿主集成测试 `second_close_retries_recoverable_log_flush` 用同名文件阻止创建日志目录，在关窗前生成虚拟串口日志。移除该文件后，再次关窗应写出会话日志。
