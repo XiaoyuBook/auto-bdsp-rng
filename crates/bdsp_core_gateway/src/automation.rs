@@ -35,7 +35,7 @@ use bdsp_config_store::{
 };
 use bdsp_ledger::{Phase, RoundKey, RoundOutcome, StopCode, StopReport, TaskKind};
 use bdsp_rng::{SeedPair64, generator::TrainerProfile};
-use ecs_assets::{ScriptBundle, ScriptRepository};
+use ecs_assets::ScriptBundle;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use table_and_logs::{LogLevel, LogMessage};
@@ -455,8 +455,8 @@ impl CoreGateway {
         &self,
         paths: &BTreeMap<String, Option<String>>,
     ) -> (FrozenScripts, BTreeMap<String, String>) {
-        let repo =
-            ScriptRepository::new(&self.scripts_dir, self.config_dir.join("script-overrides"));
+        let _labels = self.labels.lock_files();
+        let repo = self.script_repository();
         let mut scripts = FrozenScripts::new();
         let mut errors = BTreeMap::new();
         for (slot, path) in paths.iter().filter_map(|(slot, path)| {

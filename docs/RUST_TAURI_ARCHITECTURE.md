@@ -170,7 +170,7 @@ flowchart TD
 - **三窗口生命周期**：主工作台窗口、`#/preview` 独立可置顶预览窗、`#/pad` 100x100 透明无边框不抢焦点（`NoActivate`）置顶 Joy-Con 状态浮窗（完整还原 `pyside6` `controller_overlay.py`：展示实时输出灯效、左键或 `Esc` 切换键盘控制/待机、右键拖拽/单击复位、中键或 `Ctrl+Esc` 关闭）；
 - **外观偏好** `zoomFactor`、窗口尺寸位置、`previewAlwaysOnTop`、`monitorCollapsed`、`monitorWidth` 由 `tauri-shell/` 持久化。
 - **薄系统桥接（`ShellBridge`）与宿主窄接口注入**：原生保存路径选择框 `pickSavePath`（导出大表前先选路径）、系统剪贴板文本写入、打开外部目录/链接、自更新安装器，并向 `notifier` 注入 Windows 原生 `ToastSink` 与 DPAPI `SecretCipher` 实现；
-- **预览协议** `bdsp-preview://` 提供 `live`、`pinned/<frameId>` 和 `draft/<draftId>` 的二进制图像。首条真机链路验证 WebView2 能持续刷新、读者退出能停止编码、换源后旧帧失效。`Arc<RawFrame>` 的共享范围是进程内读者，WebView 展示另计编码与传输耗时。
+- **预览协议** `bdsp-preview://` 提供 `live`、`pinned/<frameId>` 、`draft/<draftId>` 和 `label/<编码后的名称>` 的二进制图像。首条真机链路验证 WebView2 能持续刷新、读者退出能停止编码、换源后旧帧失效。`Arc<RawFrame>` 的共享范围是进程内读者，WebView 展示另计编码与传输耗时。
 - 主窗在正常关闭时原子保存正常窗口位置、尺寸及 DPI。显示器变化时按当前工作区恢复。手柄映射使用兼容 Electron 的数据目录文件 `controller-keymap.json`。
 - `live` 在交付 JPEG 时保留本代最近 12 张原帧。`X-Frame-Key` 是编辑接口使用的十进制帧号。`X-Frame-Seq` 用于显示排序。换源后，两种标识都须与新代匹配。
 - **唯一原生 `WH_KEYBOARD_LL` 键盘钩子（根治虚拟手柄双轨制与粘键 Bug）**：
@@ -248,7 +248,7 @@ flowchart TD
 与 `bdsp_config_store` 共用 **同目录临时文件 + `fsync` + 原子 `rename`** 安全写盘工具：
 - `.txt / .rng / .ecs` 多编码（`GB18030 / UTF-8 / UTF-8 BOM / UTF-16LE / UTF-16BE`）与原换行符（`CRLF / LF`）无损往返读写；拦截路径穿越、符号链接与 Windows 保留设备名；
 - 内置只读脚本目录 + 用户 `script-overrides` 覆盖层 + 一键还原；解析与回写脚本顶部 `_参数 = 值`；
-- 纯内存组装 `ScriptBundle`（一次性打包主脚本、`lib/*.ecs`、`ImgLabel/*.IL`，废除磁盘 `mkdtemp` 临时目录拷贝），并提供 `.IL` 结构化读写接口。
+- 纯内存组装 `ScriptBundle`（一次性打包主脚本、`lib/*.ecs`、`ImgLabel/*.IL`，废除磁盘 `mkdtemp` 临时目录拷贝），并提供 `.IL` 结构化读写接口。标签编辑与打包读取同一覆盖层。内置标签删除时写 `.IL.deleted` 标记，改名先写新标签，再移除旧标签。已启动脚本继续使用其内存快照。
 
 ---
 

@@ -207,15 +207,17 @@ impl CoreGateway {
         self.script.0.lock().unwrap().event()
     }
 
-    fn script_repository(&self) -> ScriptRepository {
+    pub(crate) fn script_repository(&self) -> ScriptRepository {
         ScriptRepository::new(&self.scripts_dir, self.config_dir.join("script-overrides"))
     }
 
     fn start_editor_script(&self, request: EditRequest) -> Result<(), GatewayError> {
-        let bundle = self
-            .script_repository()
-            .bundle_document(&request.path, TextDocument::new(request.text))
-            .map_err(GatewayError::from_error)?;
+        let bundle = {
+            let _labels = self.labels.lock_files();
+            self.script_repository()
+                .bundle_document(&request.path, TextDocument::new(request.text))
+                .map_err(GatewayError::from_error)?
+        };
         let program = compile_bundle(&bundle).map_err(GatewayError::from_error)?;
         let permit = self
             .arbiter

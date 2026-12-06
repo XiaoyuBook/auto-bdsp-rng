@@ -572,7 +572,7 @@ pub fn connected_components(
     components
 }
 
-/// 按文件头自动解码 PNG/JPEG，返回紧密 RGBA 像素。其他格式和坏数据返回 `Codec`。
+/// 按文件头自动解码 PNG/JPEG/BMP，返回紧密 RGBA 像素。其他格式和坏数据返回 `Codec`。
 pub fn decode_image(bytes: &[u8]) -> Result<RgbaImage, PixelError> {
     let error = |message: String| PixelError::Codec(message);
     match image::guess_format(bytes).map_err(|err| error(err.to_string()))? {
@@ -594,13 +594,13 @@ pub fn decode_image(bytes: &[u8]) -> Result<RgbaImage, PixelError> {
             }
             RgbaImage::new(width, height, data)
         }
-        image::ImageFormat::Png => {
-            let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        format @ (image::ImageFormat::Png | image::ImageFormat::Bmp) => {
+            let img = image::load_from_memory_with_format(bytes, format)
                 .map_err(|err| error(err.to_string()))?
                 .into_rgba8();
             RgbaImage::new(img.width(), img.height(), img.into_raw())
         }
-        _ => Err(error("仅支持 PNG 或 JPEG".into())),
+        _ => Err(error("仅支持 PNG、JPEG 或 BMP".into())),
     }
 }
 

@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use video_hub::RawFrame;
 use vision_ops::{
-    pixel::{GrayImage, Rect as VisionRect, rgb_to_gray},
+    pixel::{GrayImage, Rect as VisionRect, RgbaImage, rgb_to_gray},
     template::NccTemplate,
 };
 
@@ -140,10 +140,7 @@ impl CoreGateway {
                 if !(2..=512).contains(&request.rect.w) || !(2..=512).contains(&request.rect.h) {
                     return Err(GatewayError::new("眼睛模板的宽和高必须在 2–512 像素之间。"));
                 }
-                let rgba = frame_image(&frame)
-                    .map_err(GatewayError::from_error)?
-                    .crop_rgba(vision_rect(request.rect))
-                    .map_err(GatewayError::from_error)?;
+                let rgba = crop_template_pixels(&frame, request.rect)?;
                 NccTemplate::new(rgba.to_gray()).map_err(GatewayError::from_error)?;
                 let pixels: Vec<u8> = rgba
                     .bytes()
@@ -374,6 +371,17 @@ fn decode_template(bytes: &[u8]) -> Result<GrayImage, GatewayError> {
         png::ColorType::Indexed => return Err(GatewayError::new("无法解析眼睛模板的调色板。")),
     };
     GrayImage::new(width, height, pixels).map_err(GatewayError::from_error)
+}
+
+/// 只转换实际选区，保留源像素和可用的颜色通道。越界或空选区返回错误。
+pub(crate) fn crop_template_pixels(
+    frame: &RawFrame,
+    rect: Rect,
+) -> Result<RgbaImage, GatewayError> {
+    frame_image(frame)
+        .map_err(GatewayError::from_error)?
+        .crop_rgba(vision_rect(rect))
+        .map_err(GatewayError::from_error)
 }
 
 pub(crate) fn vision_rect(rect: Rect) -> VisionRect {

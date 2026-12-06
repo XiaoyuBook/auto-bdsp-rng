@@ -26,8 +26,8 @@ use vision_ops::ocr::{OcrBackend, OcrEngine, OrtPaddleOcrEngine};
 use crate::{
     ControllerSnapshot, CoreSnapshot, GatewayEventEnvelope, GatewaySnapshotBundle, SliceEnvelope,
     SyntheticOptions, VideoSnapshot, automation::AutomationState, capture::CaptureState,
-    data::DataState, devices::DeviceState, events::EventHub, notifications::NotificationState,
-    ocr::OcrState, script::ScriptState, seed::SeedState,
+    data::DataState, devices::DeviceState, events::EventHub, labels::LabelState,
+    notifications::NotificationState, ocr::OcrState, script::ScriptState, seed::SeedState,
 };
 
 /// Windows WebView2 自定义协议的 HTTP 源。源代数和帧号均以十进制编码。
@@ -195,7 +195,10 @@ pub struct TemplateDrafts(CoreGateway);
 
 impl TemplateDrafts {
     pub fn png(&self, draft_id: &str) -> Option<Arc<[u8]>> {
-        self.0.seed.draft_png(draft_id)
+        self.0
+            .seed
+            .draft_png(draft_id)
+            .or_else(|| self.0.labels.draft_png(draft_id))
     }
 }
 
@@ -226,6 +229,7 @@ pub struct GatewayInner {
     pub(crate) notifications: NotificationState,
     pub(crate) seed: SeedState,
     pub(crate) script: ScriptState,
+    pub(crate) labels: LabelState,
     pub(crate) capture: CaptureState,
     pub(crate) ocr_state: OcrState,
     events: EventHub,
@@ -304,6 +308,7 @@ impl CoreGateway {
                 automation: AutomationState::default(),
                 notifications: NotificationState::default(),
                 script: ScriptState::default(),
+                labels: LabelState::default(),
                 capture: CaptureState::default(),
                 ocr_state: OcrState::default(),
                 events: EventHub::new()?,
@@ -340,6 +345,7 @@ impl CoreGateway {
             "devices" | "controller" => self.request_device(command, payload),
             "config" => self.request_seed(command, payload),
             "scripts" => self.request_script(command, payload),
+            "labels" => self.request_labels(command, payload),
             "capture" => self.request_capture(command, payload),
             "ocr" => self.request_ocr(command, payload),
             "records" | "static" | "iv" | "transfer" | "logs" => {

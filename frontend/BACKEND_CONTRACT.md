@@ -132,13 +132,15 @@ interface Backend {
 
 | 请求 | 约定 |
 | --- | --- |
-| `labels.list {}` | 返回 `ImageLabel[]`，按名称排序。模板方法给出 `templateUrl`（源像素 1:1 PNG）和 `templateSize`。`usedBy` 为引用 `@名称` 的脚本路径，可省略。无法解析的文件不返回，只写日志 |
+| `labels.list {}` | 返回 `ImageLabel[]`，按名称排序。模板方法给出 `templateUrl`（Windows 下为 `http://bdsp-preview.localhost/label/<编码后的名称>?v=<版本>`，返回源像素 1:1 PNG）和 `templateSize`。`usedBy` 为可选字段，Tauri 目前省略。无法解析的文件跳过并记日志 |
 | `labels.captureTemplate { rect, frameId, sourceId }` | 与 `config.captureTemplate` 相同，从定格的原始帧裁出模板并返回 `TemplateDraft`。不修改已保存标签。帧过期时报 `FRAME_EXPIRED` |
-| `labels.test { label, templateDraftId?, frameId, sourceId }` | 用编辑中的参数在该帧上试匹配，不落盘。草稿优先，其次使用 `label.name` 已保存的模板。返回 `{ score?, at?, text?, elapsedMs?, reason? }`，`score` 与脚本 `@名称` 得到的值一致（`ImageLabelMatch::script_value` 或 `score_text_label`），非归一化方法可能超出 0~100。`at` 为源像素绝对坐标，即 `range` 左上角加上匹配位置，未命中时省略。无法计算时省略 `score` 并给出 `reason` |
+| `labels.test { label, templateDraftId?, frameId, sourceId }` | 用编辑中的参数在该帧上试匹配，不落盘。草稿优先，其次使用 `label.name` 已保存的模板。返回 `{ score?, at?, text?, elapsedMs?, reason? }`，`score` 与脚本 `@名称` 得到的值一致（方法 2 和 4 向零取整，其他图像方法用 `script_value()`，107 用 `score_text_label`），非归一化方法可能超出 0~100。帧过期时报 `FRAME_EXPIRED`。`at` 为源像素绝对坐标，即 `range` 左上角加上匹配位置，未命中时省略。无法计算时省略 `score` 并给出 `reason` |
 | `labels.save { label, mode, previousName?, templateDraftId? }` | `create` 遇同名文件报错。`update` 覆盖 `previousName`（缺省为 `label.name`），两者不同表示改名，新名已存在时报错。非 107 方法须有模板。保留文件中前端未知的字段。返回保存后的标签 |
 | `labels.delete { name }` | 删除文件，不存在时报错。脚本引用由前端按 `usedBy` 提示 |
 
-标签名只能包含文字、数字和下划线。目标区域须在搜索范围内。生产环境使用兼容模式，方法 6~9 和 13 始终返回 0，前端将其标为不可用。前端规则见 [`lib/labels.ts`](./src/lib/labels.ts)，后端保存时仍需重新校验。
+`labels.*` 仅主窗可用。标签名只能包含 Unicode 字母、数字和下划线，长度为 1–40 个 UTF-16 代码单元。目标区域须在搜索范围内。模板大于搜索范围时，测试返回 `reason`，保存报错。生产环境使用兼容模式，方法 6–9、13 和保留编号 14 返回 0 且省略 `at`。前端规则见 [`lib/labels.ts`](./src/lib/labels.ts)，后端保存时仍需重新校验。
+
+Tauri 将编辑写入 `<数据目录>/script-overrides/ImgLabel/`。删除或改名内置标签会在覆盖层记录 `.IL.deleted` 标记。已经启动的脚本使用其打包快照，后续运行读取更新后的标签。
 
 ## 6. 其余后端能力说明
 
