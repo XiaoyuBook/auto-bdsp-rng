@@ -1,13 +1,13 @@
 # 珍钻复刻自动乱数 · 新版前端
 
-中文前端使用 React 18、TypeScript 和 Vite。Tauri v2 和 Electron 共享这套页面。单独在浏览器中打开时，左上角显示「样例数据」，界面使用 `src/sample/` 的本地数据和事件回放。桌面开发入口见 [Tauri 宿主](../tauri-shell/README.md#react-与分发准备)和 [Electron 桌面版](../desktop/README.md#开发启动)。
+中文前端使用 React 18、TypeScript 和 Vite。Tauri v2 和 Electron 共享这套页面。单独在浏览器中打开时，左上角显示「样例数据」，界面使用 `src/sample/` 的本地数据和事件回放。Electron 开发入口见[桌面版说明](../desktop/README.md#开发启动)。
 
 ## 启动
 
 ```powershell
 cd frontend
-npm install
-npm run dev          # http://127.0.0.1:5173/
+npm.cmd ci
+npm.cmd run dev      # http://127.0.0.1:5173/
 ```
 
 | 命令 | 作用 |
@@ -18,7 +18,18 @@ npm run dev          # http://127.0.0.1:5173/
 | `npm run shots` | 验收走查：用本机 Edge 无头浏览器走通关键情形，断言并截图到 `screenshots/`（需先 `npm run dev`；可用 `EDGE=` 指定浏览器路径） |
 | `npm run verify:r2` | 第二轮整改验收：条件组、Seed 配置新增/编辑与眼睛画布、搜索选择器、表单对齐、监看栏，截图到 `screenshots/r2/` |
 
-在仓库根目录执行 `npm.cmd --prefix frontend run build` 生成共享静态产物。Windows Tauri CLI 从 `tauri-shell` 目录使用 `--config tauri.frontend.conf.json` 选择 React 构建目录。默认 Rust 入口仍启动宿主自测页，生产业务联调需要挂接网关的 Tauri 入口。
+## 构建 Windows Tauri 桌面应用
+
+`tauri-shell` 的默认入口加载 `frontend/dist` 中内置的 React 页面，并连接 Rust 核心网关。干净检出后，在仓库根目录执行以下 PowerShell 命令。需要 MSVC 构建工具、Node.js/npm 和 WebView2 Runtime。
+
+```powershell
+git submodule update --init --recursive third_party/Project_Xs_CHN
+npm.cmd --prefix frontend ci
+npm.cmd --prefix frontend run build
+cargo build --locked --manifest-path tauri-shell/Cargo.toml --release
+```
+
+用 `tauri-shell/target/release/tauri-shell.exe` 启动后可离线加载 React 界面。若设置了 `CARGO_TARGET_DIR`，在该目录的 `release/` 下查找。启动参数与分发步骤见 [Tauri 宿主说明](../tauri-shell/README.md)。仓库继续使用 Electron 入口，待 M3 实机验收通过并经用户确认后再切换。详见[迁移安排](../docs/RUST_TAURI_ARCHITECTURE.md)。
 
 T26 接入后，在合成设备模式连接 `synthetic:live-blink` 与 `VIRTUAL-EASYCON`，确认主窗和独立预览都能连续刷新，定格后可以框选并保存模板。再检查手动测种、脚本与自动任务预检，从自动任务页面点击「开始」并打开「轮次记录」。Tauri 自动 TID 的 OCR 核对开关默认关闭，取名后由玩家人工检查。需要实际 Windows WebView2 确认切窗、输入法组合期间的按键过滤以及这些合成设备的 IPC 行为。
 

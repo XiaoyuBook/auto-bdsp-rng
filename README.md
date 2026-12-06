@@ -10,7 +10,7 @@
 
 ## 测试新版桌面应用
 
-Rust + Tauri 迁移直接在 `main` 开发，沿用现有 React 界面。迁移期间可继续使用 Electron 测试版。[迁移设计与验收安排](docs/RUST_TAURI_ARCHITECTURE.md)
+Rust + Tauri 迁移直接在 `main` 开发。Tauri 宿主的默认入口已加载共享的 React 界面，可按源码构建说明试用。仓库继续使用 Electron 入口，待 M3 实机验收通过并经用户确认后再切换。[Tauri 源码构建](frontend/README.md#构建-windows-tauri-桌面应用) · [迁移设计与验收安排](docs/RUST_TAURI_ARCHITECTURE.md)
 
 拿到 Electron 的 Windows x64 测试包后，在独立目录中保留整包文件，运行 **Auto-BDSP-RNG.exe**。自动定点、御三家全自动和自动 TID 可从相应任务页进入。先在顶部连接视频源与伊机控，再按启动检查配置本轮需要的资源。[桌面版使用指南](docs/USAGE.md) · [QQ 通知设置](docs/QQ_BOT_SETUP.md)
 
