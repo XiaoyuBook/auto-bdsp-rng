@@ -285,3 +285,17 @@ fn delayed_duplicate_pad_close_preserves_the_next_recording() {
     );
     core.shutdown_drain().unwrap();
 }
+
+#[path = "support/synthetic_tasks.rs"]
+mod synthetic_tasks;
+
+#[test]
+fn synthetic_hunt_starter_and_tid_replay_through_gateway() {
+    for scenario in ["hunt", "starter", "tid_punctual"] {
+        let root = Temp::new();
+        let core = Arc::new(CoreGateway::new(synthetic_tasks::options(&root.0, scenario)).unwrap());
+
+        synthetic_tasks::replay(&core, scenario, |cmd, payload| request(&core, cmd, payload));
+        core.shutdown_drain().unwrap();
+    }
+}

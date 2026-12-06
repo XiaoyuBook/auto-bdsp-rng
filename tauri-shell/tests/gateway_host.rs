@@ -241,3 +241,22 @@ fn second_close_retries_recoverable_log_flush() {
             .any(|item| std::fs::metadata(item.unwrap().path()).unwrap().len() > 0)
     );
 }
+
+#[path = "../../crates/bdsp_core_gateway/tests/support/synthetic_tasks.rs"]
+mod synthetic_tasks;
+
+#[test]
+fn synthetic_hunt_starter_and_tid_replay_through_host() {
+    for scenario in ["hunt", "starter", "tid_punctual"] {
+        let root = tempfile::tempdir().unwrap();
+        let core =
+            Arc::new(CoreGateway::new(synthetic_tasks::options(root.path(), scenario)).unwrap());
+        let host = HostState::default();
+        host.attach_gateway(core.clone());
+        synthetic_tasks::replay(&core, scenario, |cmd, payload| {
+            host.request_core("main", cmd, payload)
+                .unwrap_or_else(|error| panic!("{cmd}: {error:?}"))
+        });
+        core.shutdown_drain().unwrap();
+    }
+}

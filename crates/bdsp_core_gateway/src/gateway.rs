@@ -272,7 +272,17 @@ impl CoreGateway {
         let roots = std::iter::once(config_dir.as_path())
             .chain(resource_dir.as_deref())
             .chain(exe.as_deref().and_then(Path::parent));
-        let ocr = ocr.or_else(|| load_ocr(roots, &logs));
+        let ocr = ocr.or_else(|| {
+            if synthetic.enabled && synthetic.scenario.as_deref() == Some("starter") {
+                // 显式测试场景允许在没有发行模型的机器上走御三家预检及脚本。
+                Some(
+                    Arc::new(vision_ops::ocr::MockOcrEngine::fixed("草苗龟", 1.0))
+                        as Arc<dyn OcrEngine>,
+                )
+            } else {
+                load_ocr(roots, &logs)
+            }
+        });
         let gateway = Self {
             inner: Arc::new(GatewayInner {
                 config: Arc::new(ConfigStore::new(&config_dir)),

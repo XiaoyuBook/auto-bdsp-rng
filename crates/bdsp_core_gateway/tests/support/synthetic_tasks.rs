@@ -1,0 +1,197 @@
+//! 使用与页面相同的命令及预检，在等待脚本时取消，有界等待每个串口动作实际到达。
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+use bdsp_core_gateway::{
+    CoreGateway, GatewayEventEnvelope, GatewayOptions, SYNTHETIC_VIDEO_ID, VIRTUAL_EASYCON_PORT,
+};
+use controller_port::{SwitchButton, SwitchReport};
+use serde_json::{Value, json};
+
+pub fn options(root: &std::path::Path, scenario: &str) -> GatewayOptions {
+    let mut options = GatewayOptions::new(root, root.join("scripts"));
+    options.synthetic.enabled = true;
+    options.synthetic.scenario = Some(scenario.into());
+    options
+}
+
+#[track_caller]
+fn event(rx: &mpsc::Receiver<GatewayEventEnvelope>, matches: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let current = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("等待任务事件超时")
+            .event;
+        if matches(&current) {
+            return current;
+        }
+    }
+}
+
+pub fn replay(core: &CoreGateway, scenario: &str, request: impl Fn(&str, Value) -> Value) {
+    let rx = core.subscribe_events();
+    request(
+        "devices.connectEasyCon",
+        json!({"port":VIRTUAL_EASYCON_PORT}),
+    );
+    request(
+        "devices.connectVideo",
+        json!({"api":"auto","device":SYNTHETIC_VIDEO_ID}),
+    );
+    event(&rx, |e| e["type"] == "frame");
+    let snapshot = request("devices.captureSnapshot", json!({}));
+    let rect = json!({"x":904,"y":488,"w":16,"h":16});
+    let (id, kind, mode) = match scenario {
+        "starter" => ("config_starter.json", "starter", "update"),
+        "tid_punctual" => ("config_fixture_tid.json", "tid", "create"),
+        _ => ("config_fixture_hunt.json", "normal", "create"),
+    };
+    let draft = request(
+        "config.captureTemplate",
+        json!({"configId":id, "rect":rect,
+        "frameId":snapshot["frameId"], "sourceId":snapshot["sourceId"]}),
+    );
+    let seed = request(
+        "config.saveSeed",
+        json!({"mode":mode, "templateDraftId":draft["draftId"],
+        "config":{"id":id,"kind":kind,"roi":rect,"threshold":0.85,"npc":0}}),
+    );
+    assert_eq!(seed["hasTemplate"], true, "{seed}");
+    if scenario == "starter" {
+        for field in [
+            "nature",
+            "characteristic",
+            "hp",
+            "atk",
+            "def",
+            "spa",
+            "spd",
+            "spe",
+        ] {
+            request(
+                "ocr.setRegion",
+                json!({"id":field, "rect":rect,
+                "frameId":snapshot["frameId"], "sourceId":snapshot["sourceId"]}),
+            );
+        }
+    }
+    request("devices.releaseSnapshot", json!({}));
+    request(
+        "scripts.save",
+        json!({"path":"task-fixture.txt", "text":"A 20\nB 20\nWAIT 60000\n"}),
+    );
+    let (task, config, expected_buttons) = match scenario {
+        "tid_punctual" => (
+            "tid",
+            json!({"targets":[123456], "seedConfigId":id, "ocrEnabled":false,
+            "start":"script", "scripts":{"seed":"task-fixture.txt","naming":"task-fixture.txt"}}),
+            vec![SwitchButton::A, SwitchButton::B],
+        ),
+        "starter" => (
+            "hunt",
+            json!({"starterAuto":true,"start":"script", "seedConfigId":id}),
+            vec![SwitchButton::LStick],
+        ),
+        _ => (
+            "hunt",
+            json!({"seedConfigId":id,"start":"script","shinyThresholdSec":0,
+            "scripts":{"seed":"task-fixture.txt","shiny":"task-fixture.txt","advance":"task-fixture.txt"}}),
+            vec![SwitchButton::A, SwitchButton::B],
+        ),
+    };
+    let payload = json!({"config":config,"requestId":scenario,"configRevision":1});
+    let check = request(&format!("{task}.preflight"), payload.clone());
+    assert_eq!(check["requestId"], scenario);
+    assert!(
+        check["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["required"] != true || item["status"] == "ok"),
+        "{scenario}: {check}"
+    );
+    if scenario == "tid_punctual" {
+        assert!(
+            check["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["id"] != "displayTid")
+        );
+        let mut enabled = payload.clone();
+        enabled["config"]["ocrEnabled"] = json!(true);
+        let with_ocr = request("tid.preflight", enabled);
+        let item = with_ocr["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "displayTid")
+            .unwrap();
+        assert_eq!(item["required"], true);
+        assert_eq!(item["status"], "missing");
+    }
+    let started = request(&format!("{task}.start"), payload);
+    let run = started["runId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .unwrap();
+    let round = event(&rx, |e| {
+        e["type"] == "round.started" && e["summary"]["runId"] == run
+    });
+    let number = round["summary"]["round"].as_u64().unwrap();
+    let query = json!({"runId":run,"round":number,"sources":["easycon"],"limit":64});
+    // 脚本先将租约输出归中，再发出第一个按键。
+    let mut expected = vec![SwitchReport::NEUTRAL];
+    for button in expected_buttons {
+        expected.push(SwitchReport {
+            buttons: vec![button],
+            ..SwitchReport::NEUTRAL
+        });
+        expected.push(SwitchReport::NEUTRAL);
+    }
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let logs = loop {
+        let logs = request("logs.query", query.clone());
+        if logs.as_array().unwrap().len() >= expected.len() {
+            break logs;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "串口动作未到达：{scenario}, {logs}"
+        );
+        std::thread::park_timeout(Duration::from_millis(5));
+    };
+    let rows = logs.as_array().unwrap();
+    for (entry, report) in rows.iter().zip(expected) {
+        let packet = report
+            .to_easycon_bytes()
+            .map(|b| format!("{b:02X}"))
+            .join(" ");
+        assert_eq!(
+            entry["text"],
+            format!("{VIRTUAL_EASYCON_PORT}: {packet}"),
+            "{logs}"
+        );
+        assert_eq!(entry["runId"], run);
+        assert_eq!(entry["round"], number);
+    }
+    assert!(
+        rows.windows(2)
+            .all(|pair| pair[0]["id"].as_u64().unwrap() < pair[1]["id"].as_u64().unwrap())
+    );
+    request("task.stop", json!({"runId":run}));
+    let stopped = event(&rx, |e| {
+        e["type"] == "run.stopped" && e["report"]["runId"] == run
+    });
+    assert_eq!(stopped["report"]["runId"], run);
+    let record = request("records.rounds", json!({"runId":run}));
+    let records = record.as_array().unwrap();
+    assert_eq!(records.len(), 1, "{record}");
+    assert_eq!(records[0]["runId"], run);
+    assert_eq!(records[0]["round"], number);
+    assert_eq!(records[0]["outcome"], "userStopped", "{record}");
+    assert!(records[0]["endedAt"].is_u64());
+}

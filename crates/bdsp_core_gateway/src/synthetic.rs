@@ -280,13 +280,15 @@ fn hash_pixel(x: u32, y: u32, salt: u32) -> i32 {
 pub(crate) struct LoggingMock {
     transport: MockEasyConTransport,
     logs: Arc<LogHub>,
+    ledger: Arc<bdsp_ledger::RunLedger>,
 }
 
 impl LoggingMock {
-    pub(crate) fn new(logs: Arc<LogHub>) -> Self {
+    pub(crate) fn new(logs: Arc<LogHub>, ledger: Arc<bdsp_ledger::RunLedger>) -> Self {
         Self {
             transport: MockEasyConTransport::new(),
             logs,
+            ledger,
         }
     }
 }
@@ -303,12 +305,17 @@ impl SerialTransport for LoggingMock {
                 .map(|byte| format!("{byte:02X}"))
                 .collect::<Vec<_>>()
                 .join(" ");
-            self.logs.publish(LogMessage::new(
+            let mut message = LogMessage::new(
                 wall_ms(),
                 LogLevel::Debug,
                 "easycon",
                 format!("{VIRTUAL_EASYCON_PORT}: {hex}"),
-            ));
+            );
+            // 记录写入时的轮次。握手、手动输入和轮次结束后的清理没有轮次归属。
+            if let Some(round) = self.ledger.snapshot().active() {
+                message = message.with_round(&round.summary.key);
+            }
+            self.logs.publish(message);
         }
         Ok(())
     }
