@@ -237,7 +237,7 @@ fn preview_rejects_unknown_urls_and_limits_cors() {
     );
     assert_eq!(
         allowed.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
-        "X-Frame-Seq, X-Stream-Gen"
+        "X-Frame-Key, X-Frame-Seq, X-Stream-Gen"
     );
     assert!(
         !cors("https://example.invalid")

@@ -509,12 +509,12 @@ A 100
                     )
                 })
                 .event;
-            let idle = event["type"] == "app.activity" && event["activity"]["busy"] == false;
             events.push(event);
-            if idle
-                && events.iter().any(|event| {
-                    event["type"] == "run.stopped" && event["report"]["runId"] == run_id
-                })
+            // 空闲广播可能早于终态事件，收到终态后以即时查询核实槽位是否已释放。
+            if events
+                .iter()
+                .any(|event| event["type"] == "run.stopped" && event["report"]["runId"] == run_id)
+                && request(&self.core, "app.activity", json!({}))["busy"] == false
             {
                 break;
             }
