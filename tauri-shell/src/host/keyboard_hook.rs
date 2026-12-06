@@ -15,7 +15,7 @@ use std::{
 
 use controller_port::{
     ControllerError, ControllerOutput, ControllerPort, HatDir, ManualChannelState,
-    ManualInputChange, ManualInputEdge, SwitchButton,
+    ManualInputChange, ManualInputEdge, StickPos, SwitchButton,
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -112,6 +112,8 @@ impl Default for KeyboardActions {
 enum Target {
     Button(SwitchButton),
     Direction(i8, i8),
+    LeftStick(i8, i8),
+    RightStick(i8, i8),
 }
 
 type KeyTable = [[Option<Target>; KEYS]; 2];
@@ -136,13 +138,15 @@ impl Keymap {
         };
         for (key, action) in bindings {
             let key = key.to_ascii_lowercase();
-            let (vk, shift) = virtual_key(&key).ok_or(KeyboardHookError::InvalidMapping)?;
+            let vks = virtual_keys(&key).ok_or(KeyboardHookError::InvalidMapping)?;
             let target = target(action).ok_or(KeyboardHookError::InvalidMapping)?;
-            for (index, table) in map.targets.iter_mut().enumerate() {
-                if shift.is_none_or(|shift| usize::from(shift) == index)
-                    && table[usize::from(vk)].replace(target).is_some()
-                {
-                    return Err(invalid);
+            for (vk, shift) in vks.into_iter().flatten() {
+                for (index, table) in map.targets.iter_mut().enumerate() {
+                    if shift.is_none_or(|shift| usize::from(shift) == index)
+                        && table[usize::from(vk)].replace(target).is_some()
+                    {
+                        return Err(invalid);
+                    }
                 }
             }
             map.bindings.insert(key, action.clone());
@@ -157,6 +161,9 @@ impl Keymap {
 }
 
 impl Default for Keymap {
+    /// 对齐 PySide6 版 `DEFAULT_KEY_MAPPING`：
+    /// ABXY=L/K/I/J，肩键 L/R/ZL/ZR=G/T/F/R，摇杆按下=Q/E，+/-=+ / -，截图/Home=Z/C，
+    /// 左摇杆=W/S/A/D，右摇杆=方向键，十字键默认未绑定。
     fn default() -> Self {
         Self::from_bindings(
             &[
@@ -164,18 +171,24 @@ impl Default for Keymap {
                 ("k", "B"),
                 ("i", "X"),
                 ("j", "Y"),
-                ("q", "L"),
-                ("e", "R"),
-                ("1", "ZL"),
-                ("3", "ZR"),
-                ("arrowup", "UP"),
-                ("arrowdown", "DOWN"),
-                ("arrowleft", "LEFT"),
-                ("arrowright", "RIGHT"),
-                ("h", "HOME"),
-                ("enter", "PLUS"),
-                ("backspace", "MINUS"),
-                ("c", "CAPTURE"),
+                ("g", "L"),
+                ("t", "R"),
+                ("f", "ZL"),
+                ("r", "ZR"),
+                ("q", "LCLICK"),
+                ("e", "RCLICK"),
+                ("+", "PLUS"),
+                ("-", "MINUS"),
+                ("z", "CAPTURE"),
+                ("c", "HOME"),
+                ("w", "LS_UP"),
+                ("s", "LS_DOWN"),
+                ("a", "LS_LEFT"),
+                ("d", "LS_RIGHT"),
+                ("arrowup", "RS_UP"),
+                ("arrowdown", "RS_DOWN"),
+                ("arrowleft", "RS_LEFT"),
+                ("arrowright", "RS_RIGHT"),
             ]
             .into_iter()
             .map(|(key, action)| (key.to_owned(), action.to_owned()))
@@ -185,7 +198,16 @@ impl Default for Keymap {
     }
 }
 
-fn virtual_key(key: &str) -> Option<(u8, Option<bool>)> {
+type VirtualKeyBinding = (u8, Option<bool>);
+
+/// 将配置键名解析为一个或多个 `(VK, Option<Shift>)`。
+/// `+` / `-` 对齐 PySide6：同时响应主键盘 `VK_OEM_PLUS`/`VK_OEM_MINUS`（不区分 Shift）与小键盘 `VK_ADD`/`VK_SUBTRACT`。
+fn virtual_keys(key: &str) -> Option<[Option<VirtualKeyBinding>; 2]> {
+    match key {
+        "+" => return Some([Some((0xBB, None)), Some((0x6B, None))]),
+        "-" => return Some([Some((0xBD, None)), Some((0x6D, None))]),
+        _ => {}
+    }
     let vk = match key {
         "backspace" => 0x08,
         "enter" => 0x0D,
@@ -202,21 +224,21 @@ fn virtual_key(key: &str) -> Option<(u8, Option<bool>)> {
         "delete" => 0x2E,
         _ => match key.as_bytes() {
             [letter @ b'a'..=b'z'] => letter.to_ascii_uppercase(),
-            [digit @ b'0'..=b'9'] => return Some((*digit, Some(false))),
+            [digit @ b'0'..=b'9'] => return Some([Some((*digit, Some(false))), None]),
             [symbol @ b'!'..=b'~'] => {
                 // SAFETY: 单个 UTF-16 代码单元按值传入，无指针或线程间数据。
                 let raw = unsafe { VkKeyScanW(u16::from(*symbol)) };
                 if !(0..=0x01FF).contains(&raw) || raw as u8 == ESC {
                     return None;
                 }
-                return Some((raw as u8, Some((raw & 0x100) != 0)));
+                return Some([Some((raw as u8, Some((raw & 0x100) != 0))), None]);
             }
             [b'f', digit @ b'1'..=b'9'] => 0x70 + digit - b'1',
             [b'f', b'1', digit @ b'0'..=b'2'] => 0x79 + digit - b'0',
             _ => return None,
         },
     };
-    Some((vk, None))
+    Some([Some((vk, None)), None])
 }
 
 fn target(action: &str) -> Option<Target> {
@@ -244,6 +266,14 @@ fn target(action: &str) -> Option<Target> {
         "UP_RIGHT" => return Some(Target::Direction(1, -1)),
         "DOWN_LEFT" => return Some(Target::Direction(-1, 1)),
         "DOWN_RIGHT" => return Some(Target::Direction(1, 1)),
+        "LS_UP" => return Some(Target::LeftStick(0, -1)),
+        "LS_DOWN" => return Some(Target::LeftStick(0, 1)),
+        "LS_LEFT" => return Some(Target::LeftStick(-1, 0)),
+        "LS_RIGHT" => return Some(Target::LeftStick(1, 0)),
+        "RS_UP" => return Some(Target::RightStick(0, -1)),
+        "RS_DOWN" => return Some(Target::RightStick(0, 1)),
+        "RS_LEFT" => return Some(Target::RightStick(-1, 0)),
+        "RS_RIGHT" => return Some(Target::RightStick(1, 0)),
         _ => return None,
     }))
 }
@@ -829,6 +859,8 @@ impl Dispatch {
                 }
             }
             Target::Direction(..) => ManualInputChange::Hat(self.hat()),
+            Target::LeftStick(..) => ManualInputChange::LeftStick(self.stick(true)),
+            Target::RightStick(..) => ManualInputChange::RightStick(self.stick(false)),
         };
         if let (Some(port), Some(stamp)) = (&self.port, self.stamp) {
             // 键盘与页内虚拟手柄共享进程序号，重开浮窗也不会让序号回退。
@@ -864,6 +896,32 @@ impl Dispatch {
             (0, 1) => HatDir::Down,
             (1, 1) => HatDir::DownRight,
             _ => HatDir::Center,
+        }
+    }
+
+    fn stick(&self, left_side: bool) -> StickPos {
+        let (mut left, mut right, mut up, mut down) = (false, false, false, false);
+        for target in self.held.iter().flatten() {
+            let (x, y) = match (*target, left_side) {
+                (Target::LeftStick(x, y), true) | (Target::RightStick(x, y), false) => (x, y),
+                _ => continue,
+            };
+            left |= x < 0;
+            right |= x > 0;
+            up |= y < 0;
+            down |= y > 0;
+        }
+        StickPos {
+            x: match (left, right) {
+                (true, false) => 0,
+                (false, true) => 255,
+                _ => 128,
+            },
+            y: match (up, down) {
+                (true, false) => 0,
+                (false, true) => 255,
+                _ => 128,
+            },
         }
     }
 }
@@ -1268,7 +1326,7 @@ mod tests {
         assert_eq!(f.state.mode, Standby);
         assert!(f.event(ESC, true, 250, false, APP).0);
         assert_eq!(f.state.mode, Standby);
-        assert!(!f.event(b'H', true, 251, false, APP).0);
+        assert!(!f.event(b'C', true, 251, false, APP).0);
         assert!(f.event(ESC, false, 252, false, APP).0);
         assert!(f.event(ESC, true, 253, false, APP).0);
         assert_eq!(f.state.mode, Enabled);
@@ -1289,26 +1347,26 @@ mod tests {
             ..SwitchReport::NEUTRAL
         };
         let first = f.transport.reports().len();
-        assert!(f.event(b'H', true, 10, false, APP).0);
+        assert!(f.event(b'C', true, 10, false, APP).0);
         f.report_ends_in(first + 1, &pressed);
 
         f.state.block = InputBlock::Typing as u8 | InputBlock::Ime as u8 | InputBlock::Modal as u8;
         f.state.reconcile(APP);
         f.report_ends_in(first + 2, &SwitchReport::NEUTRAL);
-        assert!(!f.event(b'H', true, 11, false, APP).0);
+        assert!(!f.event(b'C', true, 11, false, APP).0);
         assert!(!f.event(ESC, true, 12, false, APP).0);
         f.state.block &= !(InputBlock::Typing as u8 | InputBlock::Ime as u8);
         f.state.reconcile(APP);
-        assert!(!f.event(b'H', true, 13, false, APP).0);
+        assert!(!f.event(b'C', true, 13, false, APP).0);
         f.state.block = 0;
         f.state.reconcile(APP);
-        assert!(!f.event(b'H', true, 14, false, APP).0);
-        assert!(!f.event(b'H', false, 15, false, APP).0);
-        assert!(f.event(b'H', true, 16, false, APP).0);
+        assert!(!f.event(b'C', true, 14, false, APP).0);
+        assert!(!f.event(b'C', false, 15, false, APP).0);
+        assert!(f.event(b'C', true, 16, false, APP).0);
         f.report_ends_in(first + 3, &pressed);
 
         // 前台在两次轮询之间切出并切回，外窗松键通过失效位通知，不投递按键内容。
-        assert!(!f.event(b'H', false, 17, false, APP + 1).0);
+        assert!(!f.event(b'C', false, 17, false, APP + 1).0);
         assert!(f.state.gate.reset_pending.swap(false, Ordering::AcqRel));
         f.state.neutralize(APP);
         f.report_ends_in(first + 4, &SwitchReport::NEUTRAL);
@@ -1316,7 +1374,6 @@ mod tests {
 
     #[test]
     fn pointer_cancel_fences_pending_edges_and_centers_external_stick() {
-        use controller_port::StickPos;
         let mut f = Fixture::new();
         let port = f.state.port.as_ref().unwrap();
         let first = f.transport.reports().len();
@@ -1339,7 +1396,7 @@ mod tests {
         let stale = Edge {
             epoch: f.state.gate.epoch.load(Acquire),
             at_ms: 1,
-            vk: b'H',
+            vk: b'C',
             down: true,
             shifted: false,
             ctrl: false,
@@ -1355,7 +1412,7 @@ mod tests {
     fn bounded_queue_preserves_edge_order_and_fails_open_when_full() {
         let mut f = Fixture::new();
         let key = NativeKey {
-            vk: b'H',
+            vk: b'C',
             down: true,
             at_ms: 0,
             shifted: false,
@@ -1385,5 +1442,91 @@ mod tests {
         assert!(f.state.gate.edges.pop().is_none());
         assert!(f.input.offer(key));
         assert!(f.state.gate.edges.pop().unwrap().epoch > epoch);
+    }
+
+    #[test]
+    fn pyside6_default_keymap_drives_sticks_shoulders_and_plus_minus() {
+        let mut f = Fixture::new();
+        let mut count = f.transport.reports().len();
+
+        // 左摇杆 W+D 斜向，再同时按 A 抵消水平轴，最后全松开归中。
+        assert!(f.event(b'W', true, 10, false, APP).0);
+        count += 1;
+        f.report_ends_in(
+            count,
+            &SwitchReport {
+                left_stick: StickPos { x: 128, y: 0 },
+                ..SwitchReport::NEUTRAL
+            },
+        );
+        assert!(f.event(b'D', true, 20, false, APP).0);
+        count += 1;
+        f.report_ends_in(
+            count,
+            &SwitchReport {
+                left_stick: StickPos { x: 255, y: 0 },
+                ..SwitchReport::NEUTRAL
+            },
+        );
+        assert!(f.event(b'A', true, 30, false, APP).0);
+        count += 1;
+        f.report_ends_in(
+            count,
+            &SwitchReport {
+                left_stick: StickPos { x: 128, y: 0 },
+                ..SwitchReport::NEUTRAL
+            },
+        );
+        for (vk, at_ms) in [(b'W', 40), (b'D', 50), (b'A', 60)] {
+            assert!(f.event(vk, false, at_ms, false, APP).0);
+            count += 1;
+        }
+        f.report_ends_in(count, &SwitchReport::NEUTRAL);
+
+        // 右摇杆方向键（ArrowUp=0x26, ArrowLeft=0x25）。
+        assert!(f.event(0x26, true, 70, false, APP).0);
+        count += 1;
+        assert!(f.event(0x25, true, 80, false, APP).0);
+        count += 1;
+        f.report_ends_in(
+            count,
+            &SwitchReport {
+                right_stick: StickPos { x: 0, y: 0 },
+                ..SwitchReport::NEUTRAL
+            },
+        );
+        assert!(f.event(0x26, false, 90, false, APP).0);
+        assert!(f.event(0x25, false, 100, false, APP).0);
+        count += 2;
+        f.report_ends_in(count, &SwitchReport::NEUTRAL);
+
+        // PySide6 肩键/功能键与主键盘/小键盘 +/-。
+        for (vk, button, at_ms) in [
+            (b'G', SwitchButton::L, 110),
+            (b'T', SwitchButton::R, 120),
+            (b'F', SwitchButton::Zl, 130),
+            (b'R', SwitchButton::Zr, 140),
+            (b'Q', SwitchButton::LStick, 150),
+            (b'E', SwitchButton::RStick, 160),
+            (b'Z', SwitchButton::Capture, 170),
+            (b'C', SwitchButton::Home, 180),
+            (0xBB, SwitchButton::Plus, 190),
+            (0x6B, SwitchButton::Plus, 200),
+            (0xBD, SwitchButton::Minus, 210),
+            (0x6D, SwitchButton::Minus, 220),
+        ] {
+            assert!(f.event(vk, true, at_ms, false, APP).0);
+            count += 1;
+            f.report_ends_in(
+                count,
+                &SwitchReport {
+                    buttons: vec![button],
+                    ..SwitchReport::NEUTRAL
+                },
+            );
+            assert!(f.event(vk, false, at_ms + 5, false, APP).0);
+            count += 1;
+            f.report_ends_in(count, &SwitchReport::NEUTRAL);
+        }
     }
 }

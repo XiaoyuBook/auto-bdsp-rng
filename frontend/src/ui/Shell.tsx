@@ -695,6 +695,39 @@ export function ScaleModal() {
   );
 }
 
+/** 对齐 PySide6 `DEFAULT_KEY_MAPPING` 的默认键位表。 */
+const DEFAULT_KEYMAP: Record<string, string> = {
+  l: 'A', k: 'B', i: 'X', j: 'Y',
+  g: 'L', t: 'R', f: 'ZL', r: 'ZR',
+  q: 'LCLICK', e: 'RCLICK',
+  '+': 'PLUS', '-': 'MINUS',
+  z: 'CAPTURE', c: 'HOME',
+  w: 'LS_UP', s: 'LS_DOWN', a: 'LS_LEFT', d: 'LS_RIGHT',
+  arrowup: 'RS_UP', arrowdown: 'RS_DOWN', arrowleft: 'RS_LEFT', arrowright: 'RS_RIGHT',
+};
+
+const KEYMAP_CONTROLS: ReadonlyArray<readonly [string, string]> = [
+  ['A', 'A'], ['B', 'B'], ['X', 'X'], ['Y', 'Y'],
+  ['L', 'L'], ['R', 'R'], ['ZL', 'ZL'], ['ZR', 'ZR'],
+  ['LCLICK', '左摇杆按下'], ['RCLICK', '右摇杆按下'],
+  ['PLUS', '+'], ['MINUS', '−'],
+  ['CAPTURE', '截图'], ['HOME', 'HOME'],
+  ['LS_UP', '左摇杆 ↑'], ['LS_DOWN', '左摇杆 ↓'], ['LS_LEFT', '左摇杆 ←'], ['LS_RIGHT', '左摇杆 →'],
+  ['RS_UP', '右摇杆 ↑'], ['RS_DOWN', '右摇杆 ↓'], ['RS_LEFT', '右摇杆 ←'], ['RS_RIGHT', '右摇杆 →'],
+  ['UP', '十字 ↑'], ['DOWN', '十字 ↓'], ['LEFT', '十字 ←'], ['RIGHT', '十字 →'],
+];
+
+function formatKeyName(key: string): string {
+  switch (key) {
+    case 'arrowup': return '↑';
+    case 'arrowdown': return '↓';
+    case 'arrowleft': return '←';
+    case 'arrowright': return '→';
+    case ' ': return 'Space';
+    default: return key.length === 1 ? key.toUpperCase() : key;
+  }
+}
+
 export function KeymapModal() {
   return isDesktop ? <DesktopKeymapModal /> : <SampleKeymapModal />;
 }
@@ -704,7 +737,6 @@ function DesktopKeymapModal() {
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
-  const buttonNames = ['A', 'B', 'X', 'Y', 'L', 'R', 'ZL', 'ZR', 'LCLICK', 'RCLICK', 'UP', 'DOWN', 'LEFT', 'RIGHT', 'HOME', 'MINUS', 'PLUS', 'CAPTURE'];
   useEffect(() => {
     let active = true;
     api().request('controller.getKeymap', {}).then(({ mapping: current }) => {
@@ -724,13 +756,16 @@ function DesktopKeymapModal() {
     } catch (err) { setError(errorText(err)); }
     finally { setSaving(false); }
   };
-  return <Modal title="按键映射" onClose={() => setUi({ modal: null })} width={470}
-    footer={<button className="btn primary" disabled={!mapping || saving} onClick={save}>保存映射</button>}>
+  return <Modal title="按键映射" onClose={() => setUi({ modal: null })} width={500}
+    footer={<>
+      <button className="btn ghost" disabled={!mapping || saving} onClick={() => { setError(''); setSelected(null); setMapping({ ...DEFAULT_KEYMAP }); }}>恢复默认</button>
+      <button className="btn primary" disabled={!mapping || saving} onClick={save}>保存映射</button>
+    </>}>
     <p className="dim" style={{ marginTop: 0 }}>选择手柄按键，再按要绑定的键盘键。</p>
     {error && <div className="callout warn" role="alert">{error}</div>}
-    {mapping && <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2,minmax(0,1fr))', gap: 6 }}>
-      {buttonNames.map((button) => {
-        const assigned = Object.entries(mapping).filter(([, mapped]) => mapped === button).map(([keyboard]) => keyboard);
+    {mapping && <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2,minmax(0,1fr))', gap: 6, maxHeight: '58vh', overflowY: 'auto', paddingRight: 2 }}>
+      {KEYMAP_CONTROLS.map(([button, label]) => {
+        const assigned = Object.entries(mapping).filter(([, mapped]) => mapped === button).map(([keyboard]) => formatKeyName(keyboard));
         const remove = () => Object.fromEntries(Object.entries(mapping).filter(([, mapped]) => mapped !== button));
         return <div className="row" key={button}>
           <button className="btn sm grow" aria-label={`绑定 ${button}`} onClick={() => setSelected(button)} onKeyDown={(event) => {
@@ -739,7 +774,7 @@ function DesktopKeymapModal() {
             const key = event.key.toLowerCase();
             setMapping({ ...remove(), [key]: button });
             setSelected(null);
-          }}>{button} · {selected === button ? '按键…' : assigned.join(' / ') || '未绑定'}</button>
+          }}>{label} · {selected === button ? '按键…' : assigned.join(' / ') || '未绑定'}</button>
           <button className="btn ghost sm icon" aria-label={`清除 ${button}`} disabled={!assigned.length} onClick={() => setMapping(remove())}><I.x s={12} /></button>
         </div>;
       })}
@@ -748,7 +783,14 @@ function DesktopKeymapModal() {
 }
 
 function SampleKeymapModal() {
-  const keys: Array<[string, string]> = [['A', 'L'], ['B', 'K'], ['X', 'I'], ['Y', 'J'], ['L', 'Q'], ['R', 'E'], ['ZL', '1'], ['ZR', '3'], ['十字 ↑', '↑'], ['十字 ↓', '↓'], ['十字 ←', '←'], ['十字 →', '→'], ['左摇杆', 'W A S D'], ['HOME', 'H'], ['+', 'Enter'], ['−', 'Backspace'], ['截图', 'C']];
+  const keys: Array<[string, string]> = [
+    ['A', 'L'], ['B', 'K'], ['X', 'I'], ['Y', 'J'],
+    ['L', 'G'], ['R', 'T'], ['ZL', 'F'], ['ZR', 'R'],
+    ['左摇杆按下', 'Q'], ['右摇杆按下', 'E'],
+    ['左摇杆', 'W A S D'], ['右摇杆', '↑ ↓ ← →'],
+    ['+', '+'], ['−', '-'], ['截图', 'Z'], ['HOME', 'C'],
+    ['十字键', '默认未绑定'],
+  ];
   return (
     <Modal title="按键映射" onClose={() => setUi({ modal: null })} width={460}>
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px 18px' }}>
@@ -772,11 +814,16 @@ export function GuideModal() {
   );
 }
 
-const PAD_KEYS: Record<string, string> = {
-  l: 'A', k: 'B', i: 'X', j: 'Y', q: 'L', e: 'R', '1': 'ZL', '3': 'ZR',
-  arrowup: 'UP', arrowdown: 'DOWN', arrowleft: 'LEFT', arrowright: 'RIGHT',
-  h: 'HOME', enter: 'PLUS', backspace: 'MINUS', c: 'CAPTURE',
-};
+const PAD_KEYS: Record<string, string> = DEFAULT_KEYMAP;
+
+function resolveSampleSticks(held: Iterable<string>): Record<'LS' | 'RS', ControllerStick> {
+  const set = new Set(held);
+  const axis = (neg: string, pos: string) => (set.has(neg) && !set.has(pos) ? 0 : set.has(pos) && !set.has(neg) ? 255 : 128);
+  return {
+    LS: { x: axis('LS_LEFT', 'LS_RIGHT'), y: axis('LS_UP', 'LS_DOWN') },
+    RS: { x: axis('RS_LEFT', 'RS_RIGHT'), y: axis('RS_UP', 'RS_DOWN') },
+  };
+}
 
 /** 虚拟手柄控制桥：桌面版由独立透明置顶窗口渲染，主窗保留键盘与失焦释放逻辑；样例模式在页内渲染同款 100×100 Joy-Con。 */
 export function VirtualPad() {
@@ -831,7 +878,11 @@ export function VirtualPad() {
       || (keyboardInput && (!state.controllerKeyboard?.enabled || !document.hasFocus()))) return;
     const held = [...pressed.current.values()].includes(key);
     pressed.current.set(input, key);
-    if (!isDesktop) setDemoPressed([...pressed.current.values()]);
+    if (!isDesktop) {
+      const values = [...pressed.current.values()];
+      setDemoPressed(values.filter((v) => !v.startsWith('LS_') && !v.startsWith('RS_')));
+      setDemoSticks(resolveSampleSticks(values));
+    }
     if (!held) sendKey(key, true);
   };
   const lift = (input: string) => {
@@ -839,7 +890,10 @@ export function VirtualPad() {
     if (!key) return;
     pressed.current.delete(input);
     const held = [...pressed.current.values()];
-    if (!isDesktop) setDemoPressed(held);
+    if (!isDesktop) {
+      setDemoPressed(held.filter((v) => !v.startsWith('LS_') && !v.startsWith('RS_')));
+      setDemoSticks(resolveSampleSticks(held));
+    }
     if (!held.includes(key) && getState().ui.pad && canSend(getState())) sendKey(key, false);
   };
   const releaseInputs = (kind?: 'key-') => {

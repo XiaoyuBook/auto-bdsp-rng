@@ -65,6 +65,6 @@ cargo run --manifest-path tauri-shell/Cargo.toml -- --synthetic --data-dir '.\�
 
 仓内 `resources/ocr-dict.txt` 为锁定识别模型的 `metadata_props.character` 原始 UTF-8 字节。Windows x64 CPU 运行时从清单锁定的 Microsoft NuGet 包提取。手动部署 DirectML 发行版时同时提供它所需的 `DirectML.dll`，并在目标机器用实际采集画面验收。
 
-键位使用兼容 Electron 的 `controller-keymap.json`。主窗在正常关闭时保存位置和大小，重启会按当前显示器工作区和 DPI 进行恢复。排空首次失败保留告警和窗口，再次关闭会尝试恢复日志刷盘。设备及后台任务已释放后，可以确认退出。初次归中失败仍保留在排空结果中。
+键位持久化沿用 `controller-keymap.json`，默认键位对齐 PySide6 版（`A/B/X/Y`=`L/K/I/J`、`L/R/ZL/ZR`=`G/T/F/R`、左右摇杆按下=`Q/E`、`+`/`-`=`+`/`-`（同时兼容小键盘）、截图/HOME=`Z/C`、左摇杆=`W/S/A/D`、右摇杆=方向键、十字键默认未绑定）。100×100 手柄浮窗关闭阴影并调用 `DwmSetWindowAttribute` 禁用 Windows 11 边框与圆角，不再挂接全局原生菜单栏（无框透明与实机按键手感仍需交互式桌面实机确认）。主窗在正常关闭时保存位置和大小，重启会按当前显示器工作区和 DPI 进行恢复。排空首次失败保留告警和窗口，再次关闭会尝试恢复日志刷盘。设备及后台任务已释放后，可以确认退出。初次归中失败仍保留在排空结果中。
 
 宿主集成测试 `second_close_retries_recoverable_log_flush` 用同名文件阻止创建日志目录，在关窗前生成虚拟串口日志。移除该文件后，再次关窗应写出会话日志。

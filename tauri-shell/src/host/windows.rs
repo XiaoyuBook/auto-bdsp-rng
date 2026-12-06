@@ -9,10 +9,14 @@ use tauri::{
 };
 
 use windows::Win32::{
-    Foundation::{GetLastError, SetLastError, WIN32_ERROR},
+    Foundation::{GetLastError, HWND, SetLastError, WIN32_ERROR},
+    Graphics::Dwm::{
+        DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+    },
     UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongPtrW, SW_SHOWNOACTIVATE, SetWindowLongPtrW, ShowWindow,
-        WS_EX_NOACTIVATE,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     },
 };
 
@@ -108,8 +112,32 @@ impl MainGeometry {
     }
 }
 
+/// 悬浮手柄窗扩展样式：不抢占前台焦点，同时按工具浮窗隐藏在 Alt+Tab 之外（对齐 PySide6 `Qt.WindowType.Tool`）。
 fn pad_ex_style(style: isize) -> isize {
-    style | WS_EX_NOACTIVATE.0 as isize
+    style | WS_EX_NOACTIVATE.0 as isize | WS_EX_TOOLWINDOW.0 as isize
+}
+
+/// 关闭 Windows 11 DWM 非客户区渲染、圆角与窗口描边（对齐 PySide6 `controller_overlay.py`），
+/// 防止透明无边框 100×100 手柄浮窗周围出现系统灰框或阴影。
+fn disable_pad_frame_effects(hwnd: HWND) {
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+    let attributes = [
+        (DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED.0 as u32),
+        (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0 as u32),
+        (DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE),
+    ];
+    for (attribute, value) in attributes {
+        // SAFETY: `hwnd` 来自当前窗口线程拥有的 Tauri 窗口，`value` 为该属性要求的 4 字节 DWORD。
+        // 旧版 Windows（如 Win10 不支持圆角/描边属性）返回错误时忽略即可。
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                attribute,
+                (&raw const value).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
 }
 
 /// 窗口偏好及当前拖动基点。窗口对象仍由 Tauri 维护。
@@ -200,12 +228,14 @@ impl Windows {
                         .title("Auto BDSP RNG · 手柄")
                         .inner_size(100.0, 100.0)
                         .decorations(false)
+                        .shadow(false)
                         .always_on_top(true)
                         .skip_taskbar(true)
                         .resizable(false)
                         .focused(false)
                         .focusable(false)
                         .transparent(true)
+                        .background_color(tauri::window::Color(0, 0, 0, 0))
                         .visible(false)
                         .initialization_script(INPUT_SCRIPT)
                         .build()?;
@@ -214,6 +244,7 @@ impl Windows {
             }
         };
         let hwnd = window.hwnd()?;
+        disable_pad_frame_effects(hwnd);
         // SAFETY: HWND 来自当前 Tauri 窗口，调用发生在其拥有线程。0 是可用的旧样式值。
         unsafe {
             SetLastError(WIN32_ERROR(0));
@@ -487,9 +518,9 @@ mod tests {
 
     #[test]
     fn pad_style_sets_no_activate_and_preserves_existing_extended_styles() {
-        let other = 0x0000_0088;
+        let other = 0x0000_0008;
         let style = pad_ex_style(other);
-        assert_eq!(style, other | 0x0800_0000);
+        assert_eq!(style, other | 0x0800_0000 | 0x0000_0080);
         assert_eq!(pad_ex_style(style), style);
     }
 }
