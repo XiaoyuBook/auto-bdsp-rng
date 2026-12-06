@@ -6,7 +6,7 @@ import type {
 } from './contract/types';
 
 // ───────────────────────── 状态形状 ─────────────────────────
-export type Page = 'hunt' | 'tid' | 'static' | 'capture' | 'iv' | 'script' | 'ocr' | 'records';
+export type Page = 'hunt' | 'tid' | 'static' | 'capture' | 'iv' | 'script' | 'ocr' | 'label' | 'records';
 export interface Nav {
   page: Page;
   /** 页面参数（例如轮次记录要定位的运行/轮次/候选） */

@@ -5,7 +5,7 @@
 import type {
   ActivitySnapshot, AppliedStaticProfile, SearchSnapshot, AcceptedCapture, CaptureMode, HuntDelayUpdate, Backend, BackendEvent, Candidate, Commands, Devices, HuntConfig, HuntDelay, LogEntry, LogSource, Level, OcrRegion,
   Phase, PreflightItem, Progress, RoundSummary, ScriptRunState, SeedConfig, StaticRow, StopReport, TidConfig,
-  TidRow, TimelineItem, StartPoint, TaskKind, NamingResult, Rect, SeedPreview, TemplateDraft,
+  TidRow, TimelineItem, StartPoint, TaskKind, NamingResult, Rect, SeedPreview, TemplateDraft, ImageLabel,
 } from '../contract/types';
 import { BASE_STATS, NATURES, natureMods, isStarter, spName, calcStats, speciesById } from '../data/game';
 import { SCRIPT_FILES, scriptText } from './scripts';
@@ -14,6 +14,7 @@ import { SampleMatcher, type Template } from './match';
 import { copyText, downloadText, fmtInt, tid6 } from '../lib/format';
 import { migrateTarget, targetDetail, targetSummary } from '../lib/target';
 import { DEFAULT_STARTER_DELAY, huntDelay, huntShinyThreshold, STARTER_DELAY_LIMIT } from '../lib/hunt';
+import { labelProblems } from '../lib/labels';
 
 type Listener = (e: BackendEvent) => void;
 export type SceneId = 'setup' | 'waiting' | 'guard' | 'starter' | 'tid' | 'tidDone' | 'fresh';
@@ -172,6 +173,20 @@ export class SampleBackend implements Backend {
   private excludedSamples = new Map<number, Set<number>>();
   private clearedSamples = new Map<number, Set<number>>();
   private ocrSequence = 0;
+  /** 样例搜图标签：名称与坐标取自仓库 script/ImgLabel，模板从样例帧同位置裁出 */
+  private labels: ImageLabel[] = [
+    ['上吧嘴', [149, 893, 372, 78], [163, 901, 58, 61], ['红圣菇.txt', '美梦神.txt']],
+    ['喷雾消失了', [416, 893, 288, 69], [433, 901, 58, 52], []],
+    ['宝可表', [1850, 170, 60, 150], [1864, 199, 31, 76], ['红圣菇.txt', '美梦神.txt']],
+    ['站在艾姆利多面前', [872, 305, 177, 105], [922, 334, 82, 55], []],
+    ['艾姆利多出现了', [146, 890, 441, 84], [163, 898, 58, 61], []],
+    ['艾姆利多在202路', [1478, 218, 75, 69], [1501, 241, 25, 25], []],
+    ['艾姆利多在水域', [1454, 194, 66, 78], [1471, 220, 25, 28], []],
+  ].map(([name, range, target, usedBy]) => {
+    const rect = (v: unknown) => { const [x, y, w, h] = v as number[]; return { x, y, w, h }; };
+    return { name: name as string, method: 1, range: rect(range), target: rect(target), matchDegree: 101, usedBy: usedBy as string[] };
+  });
+  private labelTemplates = new Map<string, Template>();
   private staticJobs = new Map<string, { res: CompactResults; ctx: Parameters<typeof makeRow>[2]; appliedProfile: AppliedStaticProfile; sortKey?: string; sortIdx?: Uint32Array; done: boolean; cancelled?: boolean }>();
 
   constructor() {
@@ -183,8 +198,17 @@ export class SampleBackend implements Backend {
         const t = this.matcher.makeTemplate(r);
         if (t) this.attachTemplate(c, t);
       }
+      for (const label of this.labels) {
+        const t = this.matcher.makeTemplate(label.target);
+        if (t) this.attachLabelTemplate(label, t);
+      }
       this.pushOverlay();
     });
+  }
+  private attachLabelTemplate(label: ImageLabel, t: Template) {
+    this.labelTemplates.set(label.name, t);
+    label.templateUrl = t.url;
+    label.templateSize = { w: t.rect.w, h: t.rect.h };
   }
   private attachTemplate(c: SeedConfig, t: Template) {
     this.templates.set(c.id, t);
@@ -828,6 +852,68 @@ export class SampleBackend implements Backend {
         const result = (id: string) => ({ text: sample[id] ?? '', ok: id in sample });
         return r(cmd === 'ocr.testAll' ? { results: Object.fromEntries(this.ocrRegions.filter((region) => region.group === 'pokemon').map((region) => [region.id, result(region.id)])) } : result(p.id));
       }
+      case 'labels.list':
+        await this.matcher.ready;
+        return r(structuredClone([...this.labels].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))));
+      case 'labels.captureTemplate': {
+        await this.matcher.ready;
+        this.checkFrame(p);
+        const t = this.matcher.makeTemplate(p.rect);
+        if (!t) throw new Error('当前没有可用画面');
+        const draftId = 'L' + this.draftSeq++;
+        this.drafts.set(draftId, t);
+        return r({ draftId, frameId: p.frameId, sourceId: p.sourceId, rect: t.rect, url: t.url } satisfies TemplateDraft);
+      }
+      case 'labels.test': {
+        await this.matcher.ready;
+        this.checkFrame(p);
+        const label = p.label as ImageLabel;
+        const started = performance.now();
+        if (label.method === 107) {
+          // 样例没有 OCR：固定返回一段文字，按字符重合率粗略估分（真实后端为编辑距离相似度 × 置信度）
+          const text = '野生的阿尔宙斯出现了！';
+          const want = (label.text ?? '').trim();
+          const hit = [...want].filter((c) => text.includes(c)).length;
+          const score = want ? Math.trunc((hit / Math.max(want.length, text.length)) * 0.96 * 100) : 0;
+          return r({ text, score, elapsedMs: Math.round(performance.now() - started), reason: want ? undefined : '尚未填写期望文字' });
+        }
+        if ([6, 7, 8, 9, 13].includes(label.method)) return r({ score: 0, reason: '该方法在兼容模式下始终返回 0' });
+        const tpl = p.templateDraftId ? this.drafts.get(p.templateDraftId) : this.labelTemplates.get(label.name);
+        const m = this.matcher.match(label.range, tpl);
+        return r({ score: m.score === undefined ? undefined : Math.round(m.score * 1000) / 10, at: m.at,
+          reason: tpl ? m.reason?.replace('眼睛', '') : '尚未截取模板', elapsedMs: Math.round(performance.now() - started) });
+      }
+      case 'labels.save': {
+        const label = structuredClone(p.label as ImageLabel);
+        const previous = (p.previousName as string | undefined) ?? label.name;
+        const exists = (name: string) => this.labels.some((item) => item.name === name);
+        if (p.mode === 'create' && exists(label.name)) throw new Error(`标签「${label.name}」已存在。`);
+        if (p.mode === 'update' && !exists(previous)) throw new Error(`找不到标签「${previous}」。`);
+        if (p.mode === 'update' && previous !== label.name && exists(label.name)) throw new Error(`标签「${label.name}」已存在。`);
+        const draft = p.templateDraftId ? this.drafts.get(p.templateDraftId) : undefined;
+        if (p.templateDraftId && !draft) throw new Error('模板草稿已失效，请重新截取。');
+        const oldTemplate = this.labelTemplates.get(previous);
+        const problems = labelProblems(label, { hasTemplate: !!(draft ?? oldTemplate) });
+        if (problems.length) throw new Error(problems[0]);
+        const old = this.labels.find((item) => item.name === previous);
+        delete label.templateUrl;
+        delete label.templateSize;
+        label.usedBy = old?.usedBy ?? [];
+        this.labels = [...this.labels.filter((item) => item.name !== previous), label];
+        this.labelTemplates.delete(previous);
+        if (label.method !== 107 && (draft ?? oldTemplate)) this.attachLabelTemplate(label, (draft ?? oldTemplate)!);
+        if (p.templateDraftId) this.drafts.delete(p.templateDraftId);
+        this.log('script', `已${p.mode === 'create' ? '新建' : '保存'}搜图标签 ${label.name}.IL`);
+        return r(structuredClone(label));
+      }
+      case 'labels.delete': {
+        if (!this.labels.some((item) => item.name === p.name)) throw new Error(`找不到标签「${p.name}」。`);
+        this.labels = this.labels.filter((item) => item.name !== p.name);
+        this.labelTemplates.delete(p.name);
+        this.log('script', `已删除搜图标签 ${p.name}.IL`);
+        return r(undefined);
+      }
+
       case 'iv.species': return r(await this.sampleIvSpecies());
       case 'iv.calc': return r(await this.ivCalc(p as Commands['iv.calc']['req']));
       case 'app.activity': {

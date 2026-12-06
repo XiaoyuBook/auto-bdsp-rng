@@ -11,6 +11,7 @@ export const I = {
   calc: ({ s, ...p }: P) => (<svg {...base(s, p)}><rect x="5" y="3" width="14" height="18" rx="2" /><path d="M8.5 7.5h7M8.5 12h.01M12 12h.01M15.5 12h.01M8.5 15.5h.01M12 15.5h.01M15.5 15.5h.01" /></svg>),
   code: ({ s, ...p }: P) => (<svg {...base(s, p)}><path d="M8.5 7 3.5 12l5 5M15.5 7l5 5-5 5M13.5 4.5l-3 15" /></svg>),
   ocr: ({ s, ...p }: P) => (<svg {...base(s, p)}><path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16M8 9.5h8M8 12h8M8 14.5h5" /></svg>),
+  label: ({ s, ...p }: P) => (<svg {...base(s, p)}><rect x="3.5" y="4.5" width="17" height="15" rx="2" /><path d="M3.5 15.5l4.5-4.5 3.5 3.5 2.5-2.5 6.5 6.5" /><rect x="13" y="7.5" width="4.5" height="4" rx="0.8" strokeDasharray="2 1.5" /></svg>),
   history: ({ s, ...p }: P) => (<svg {...base(s, p)}><path d="M3.5 12a8.5 8.5 0 1 0 2.5-6M3.5 4v4h4" /><path d="M12 8v4.5l3 1.8" /></svg>),
   video: ({ s, ...p }: P) => (<svg {...base(s, p)}><rect x="2.5" y="6" width="13.5" height="12" rx="2" /><path d="m16 10.5 5.5-3v9l-5.5-3" /></svg>),
   pad: ({ s, ...p }: P) => (<svg {...base(s, p)}><path d="M7 7h10a5 5 0 0 1 4.6 7l-1.1 2.6a2.3 2.3 0 0 1-3.8.6L14.5 15h-5l-2.2 2.2a2.3 2.3 0 0 1-3.8-.6L2.4 14A5 5 0 0 1 7 7z" /><path d="M7.5 10v3M6 11.5h3M15.5 11h.01M17.5 12.5h.01" /></svg>),

@@ -126,6 +126,20 @@ interface Backend {
 - `capture.start` 使用已保存的识别配置。Seed 捕获需观测 40 次，小卡比兽测种需 64 次。`capture.correct` 使用输入 Seed 校正当前 Adv，通常需观测 7 次，1 PK NPC 模式需 20 次。通过 `capture.progress` 报告进度，通过 `capture.result` 报告结果或停止原因。
 - `ocr.regions` 返回现有区域，未设置且没有默认位置的区域以零尺寸表示。`ocr.setRegion` 与 `ocr.test` 应传入画布显示的 `frameId` 和 `sourceId`。OCR 结果来自对应的原始像素裁剪，视频源变更时要刷新区域和测试结果。
 
+## 5d. 搜图标签（.IL）
+
+「搜图标签」页编辑 `script/ImgLabel/<名称>.IL`，脚本用 `$n = @名称` 读取匹配度。所有矩形为源像素，`range` 对应 `RangeX/Y/Width/Height`，`target` 对应 `TargetX/Y/Width/Height`，`method` 对应 `searchMethod`。107 为文字识别，`text` 写入 `ImgBase64`；其余方法的模板 PNG 写入 `ImgBase64`。
+
+| 请求 | 约定 |
+| --- | --- |
+| `labels.list {}` | 返回 `ImageLabel[]`，按名称排序。模板方法给出 `templateUrl`（源像素 1:1 PNG）和 `templateSize`。`usedBy` 为引用 `@名称` 的脚本路径，可省略。无法解析的文件不返回，只写日志 |
+| `labels.captureTemplate { rect, frameId, sourceId }` | 与 `config.captureTemplate` 相同，从定格的原始帧裁出模板并返回 `TemplateDraft`。不修改已保存标签。帧过期时报 `FRAME_EXPIRED` |
+| `labels.test { label, templateDraftId?, frameId, sourceId }` | 用编辑中的参数在该帧上试匹配，不落盘。草稿优先，其次使用 `label.name` 已保存的模板。返回 `{ score?, at?, text?, elapsedMs?, reason? }`，`score` 与脚本 `@名称` 得到的值一致（`ImageLabelMatch::script_value` 或 `score_text_label`），非归一化方法可能超出 0~100。`at` 为源像素绝对坐标，即 `range` 左上角加上匹配位置，未命中时省略。无法计算时省略 `score` 并给出 `reason` |
+| `labels.save { label, mode, previousName?, templateDraftId? }` | `create` 遇同名文件报错。`update` 覆盖 `previousName`（缺省为 `label.name`），两者不同表示改名，新名已存在时报错。非 107 方法须有模板。保留文件中前端未知的字段。返回保存后的标签 |
+| `labels.delete { name }` | 删除文件，不存在时报错。脚本引用由前端按 `usedBy` 提示 |
+
+标签名只能包含文字、数字和下划线。目标区域须在搜索范围内。生产环境使用兼容模式，方法 6~9 和 13 始终返回 0，前端将其标为不可用。前端规则见 [`lib/labels.ts`](./src/lib/labels.ts)，后端保存时仍需重新校验。
+
 ## 6. 其余后端能力说明
 
 现有资料里没有下面这些数据，但新界面需要它们：

@@ -736,6 +736,24 @@ export interface Commands {
   'ocr.cancel': { req: {}; res: void };
   'ocr.calibrateShiny': { req: { frameId?: number | string; sourceId?: string; starter?: boolean; timeoutMs?: number }; res: { intervalMs: number } };
 
+  /** 列出 script/ImgLabel 下全部标签，按名称排序。读取失败的文件不返回，由后端写日志。 */
+  'labels.list': { req: {}; res: ImageLabel[] };
+  /** 从指定帧原始画面截取模板草稿（rect 为源像素），不修改任何已保存标签。帧过期时报 FRAME_EXPIRED。 */
+  'labels.captureTemplate': { req: { rect: Rect; frameId: number | string; sourceId?: string }; res: TemplateDraft };
+  /**
+   * 用编辑中的参数在指定帧上试匹配，不落盘。templateDraftId 缺省时使用 label.name 已保存的模板；
+   * 两者都没有时返回 reason。帧过期时报 FRAME_EXPIRED。
+   */
+  'labels.test': { req: { label: ImageLabel; templateDraftId?: string; frameId: number | string; sourceId?: string }; res: LabelTestResult };
+  /**
+   * 保存标签。mode='create' 时同名文件已存在则报错；mode='update' 覆盖 previousName（缺省为 label.name）对应的文件，
+   * previousName 与 label.name 不同表示改名，新名称已存在时报错。非 107 方法必须有模板（草稿或已保存）。
+   * 保留 `.IL` 中前端未识别的字段。返回保存后的标签。
+   */
+  'labels.save': { req: { label: ImageLabel; mode: 'create' | 'update'; previousName?: string; templateDraftId?: string }; res: ImageLabel };
+  /** 删除标签文件。文件不存在时报错；不检查脚本引用，由前端按 usedBy 提示。 */
+  'labels.delete': { req: { name: string }; res: void };
+
   'iv.species': { req: {}; res: Array<{ id: number; name: string }> };
   'iv.calc': { req: { species: number; level?: number; nature: string | null; stats?: number[]; evs?: number[]; observations?: IvObservation[]; characteristic?: string | number; hiddenPower?: string | number }; res: IvResult[] };
 
@@ -771,6 +789,45 @@ export interface Commands {
   'notify.getQqBinding': { req: {}; res: QqBinding };
   'notify.cancelQqBinding': { req: {}; res: QqBinding };
   'notify.openQqGuide': { req: {}; res: { ok: boolean; error?: string } };
+}
+
+/**
+ * 伊机控搜图标签，对应 `script/ImgLabel/<name>.IL`，脚本中以 `@名称` 取得匹配度。
+ * 坐标均为源像素（采集原始分辨率，通常 1920×1080），与 `.IL` 文件中的 Range / Target 一致。
+ */
+export interface ImageLabel {
+  /** 标签名即文件名（不含扩展名）：只能包含文字、数字和下划线，不能有空格或标点。 */
+  name: string;
+  /** 搜索方法编号，见 LABEL_METHODS；107 为文字识别，其余为模板匹配。 */
+  method: number;
+  /** 搜索范围：只在此区域内寻找目标。 */
+  range: Rect;
+  /** 目标区域：截取模板的位置（107 时为识别文字的区域），必须位于搜索范围内。 */
+  target: Rect;
+  /** method=107 时期望识别到的文字；其余方法忽略。 */
+  text?: string;
+  /** 已保存模板的缩略图地址（源像素 1:1）；107 或尚无模板时缺省。 */
+  templateUrl?: string;
+  templateSize?: { w: number; h: number };
+  /** 匹配度参考值（0~100），写入 `.IL` 的 matchDegree，仅供脚本作者参考，不参与匹配。 */
+  matchDegree?: number;
+  /** 引用该标签的脚本路径（相对 script 目录），删除和改名时提示影响面。 */
+  usedBy?: string[];
+}
+
+/**
+ * 单次测试结果。score 与脚本 `$n = @名称` 得到的值一致：图像方法向上取整，
+ * 归一化方法为 0~100，非归一化方法（0/2/4）可能超出该范围；脚本中常写作 `IF $2 >= 95`。
+ */
+export interface LabelTestResult {
+  /** 无法计算时缺省，并给出 reason */
+  score?: number;
+  /** 最佳匹配位置（源像素），107 或无结果时缺省 */
+  at?: Rect;
+  /** method=107 时实际识别到的文字 */
+  text?: string;
+  elapsedMs?: number;
+  reason?: string;
 }
 
 export interface OcrRegion { id: string; label: string; group: 'pokemon' | 'shiny' | 'tid'; rect: Rect; isDefault: boolean; lastResult?: string }
