@@ -1,5 +1,5 @@
 import { scoreView } from './MatchScore';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Commands, ControllerStick, LinkStatus, LogEntry, LogSource, VideoState } from '../contract/types';
 import { api, closeVirtualPad, controllerOccupied, etaNow, handleVirtualPadShortcut, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, toggleVirtualPad, useStore, getState, setState, type AppState, type Page } from '../store';
 import { I, Spinner } from './icons';
@@ -16,6 +16,8 @@ import { windowDragStart } from '../desktop/window-chrome';
 import { errorText } from '../lib/frames';
 
 const SRC_LABEL: Record<LogSource, string> = { app: '应用', hunt: '定点', tid: 'TID', capture: '捕捉', ocr: 'OCR', easycon: '伊机控', script: '脚本' };
+/** 后端内部模块日志（如 Delay 基线迁移）不在筛选枚举内，但实时日志行需显示可读中文来源。 */
+const EXTRA_SRC_LABEL: Record<string, string> = { delay: '校准' };
 
 // ───────────────────────── 左侧导航 ─────────────────────────
 const NAV: Array<{ g: string; items: Array<{ p: Page; l: string; ic: keyof typeof I; offline?: boolean }> }> = [
@@ -459,13 +461,14 @@ const EMPTY_STAGE_RECTS: StageRect[] = [];
 
 export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean; onCollapse?: () => void; onPreview: () => void }) {
   const collapse = onCollapse && (
-    <button className="btn ghost xs" title="收起监看栏（右侧边缘可再展开）" aria-label="收起监看栏" onClick={onCollapse} data-testid="mon-collapse">
+    <button className="btn ghost xs mon-collapse-btn" title="收起监看栏（右侧边缘可再展开）" aria-label="收起监看栏" onClick={onCollapse} data-testid="mon-collapse">
       <I.chevron s={13} />
     </button>
   );
   const { frame, overlay, devices, showBoxes, task, live, framing } = useStore((s) => ({ frame: s.frame, overlay: s.overlay, devices: s.devices, showBoxes: s.ui.showBoxes, task: s.task, live: s.captureLive, framing: s.framing }), shallow);
   const rng = task?.status === 'running' || !live?.active ? overlay : live;
-  const connected = devices.video.status === 'connected';
+  const video = devices.video;
+  const connected = video.status === 'connected';
   const stoppedPreserved = task?.status === 'stopped' && task.report?.framePreserved;
   const sv = scoreView(overlay.matchScore, overlay.threshold, overlay.matchReason);
   // 保持 rects 引用稳定，避免无关状态刷新触发 VideoStage 重复重绘整张画布。
@@ -477,16 +480,33 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
     return list;
   }, [showBoxes, connected, overlay.matchRoi, overlay.matchAt, sv.tone]);
   if (logOnly) {
+    const dotTone = connected ? 'ok' : video.status === 'connecting' ? 'busy' : video.status === 'error' ? 'bad' : '';
+    const resText = connected && video.sourceWidth && video.sourceHeight ? ` · ${video.sourceWidth}×${video.sourceHeight}` : '';
+    const stageText = connected
+      ? `画面已在主画布展开${resText}`
+      : video.status === 'connecting'
+        ? '正在连接视频源 · 主画布显示'
+        : video.status === 'error'
+          ? '视频源连接异常 · 主画布显示'
+          : '画面位于左侧主画布 · 未连接';
     return (
       <aside className="mon log-only" aria-label="日志" data-testid="mon-log-only">
-        <div className="mon-h">
-          <I.video s={15} className="dim" />
-          <b>画面</b>
-          <span className="dim" style={{ fontSize: 12 }}>正在主区大画布中显示</span>
-          <span className="sp" />
-          {collapse}
-        </div>
-        <LiveLog />
+        <LiveLog
+          topBar
+          trailing={collapse}
+          banner={(
+            <div className="mon-canvas-note" data-testid="mon-canvas-note">
+              <span className="mon-note-status" title={stageText}>
+                <span className={'dot ' + dotTone} />
+                <span className="ellipsis num">{stageText}</span>
+              </span>
+              <button type="button" className="btn link mon-note-link" onClick={onPreview} title="打开独立预览窗口">
+                <span>独立预览</span>
+                <I.ext s={11} />
+              </button>
+            </div>
+          )}
+        />
       </aside>
     );
   }
@@ -531,7 +551,7 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
   );
 }
 
-function LiveLog() {
+function LiveLog({ topBar = false, trailing, banner }: { topBar?: boolean; trailing?: ReactNode; banner?: ReactNode } = {}) {
   const logs = useStore((s) => s.logs);
   const task = useStore((s) => (s.task ? { runId: s.task.runId, round: s.task.round } : null), (a, b) => a?.runId === b?.runId && a?.round === b?.round);
   const [src, setSrc] = useState<'all' | LogSource>('all');
@@ -543,17 +563,20 @@ function LiveLog() {
   }, [shown, follow]);
   return (
     <div className="mon-log">
-      <div className="mon-h" style={{ borderTop: '1px solid var(--line)' }}>
-        <I.log s={15} className="dim" />
+      <div className="mon-h mon-log-h" style={topBar ? undefined : { borderTop: '1px solid var(--line)' }}>
+        <I.log s={15} className="dim mon-log-ic" />
         <b>实时日志</b>
-        <select className="sel sm" value={src} onChange={(e) => setSrc(e.target.value as any)} style={{ width: 92 }}>
+        <select className="sel sm mon-log-sel" aria-label="日志来源" value={src} onChange={(e) => setSrc(e.target.value as any)}>
           <option value="all">全部来源</option>
           {Object.entries(SRC_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
         </select>
-        <span className="sp" />
-        <label className="chk" style={{ fontSize: 12 }}><input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} />跟随</label>
-        <button className="btn ghost xs" onClick={() => openLog(task ? { runId: task.runId, round: task.round } : src !== 'all' ? { source: src } : undefined)} title={task ? '查看本轮完整日志' : '查看完整日志'}>完整 <I.ext s={12} /></button>
+        <div className="mon-h-end">
+          <label className="chk" style={{ fontSize: 12 }}><input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} />跟随</label>
+          <button className="btn ghost xs" onClick={() => openLog(task ? { runId: task.runId, round: task.round } : src !== 'all' ? { source: src } : undefined)} title={task ? '查看本轮完整日志' : '查看完整日志'}>完整 <I.ext s={12} /></button>
+          {trailing}
+        </div>
       </div>
+      {banner}
       <div className="log-list" ref={list} onScroll={(e) => {
         const el = e.currentTarget;
         const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 12;
@@ -567,10 +590,11 @@ function LiveLog() {
 }
 
 export function LogLine({ l, withRound }: { l: LogEntry; withRound?: boolean }) {
+  const srcText = SRC_LABEL[l.source] ?? EXTRA_SRC_LABEL[l.source] ?? l.source;
   return (
     <div className={'log-li ' + l.level}>
       <time>{fmtClock(l.ts)}</time>
-      <span className="src">{SRC_LABEL[l.source]}{withRound && l.round ? ` #${l.round}` : ''}</span>
+      <span className="src">{srcText}{withRound && l.round ? ` #${l.round}` : ''}</span>
       <span className="txt">{l.text}</span>
     </div>
   );

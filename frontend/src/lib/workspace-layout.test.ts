@@ -22,6 +22,11 @@ describe('workspace-layout', () => {
     expect(monitorWidthBounds(2400)).toEqual({ min: 300, max: 720, def: 520 });
     // 超窄视口保持最小 300
     expect(monitorWidthBounds(800)).toEqual({ min: 300, max: 300, def: 300 });
+
+    // 主区大画布占用（OCR / 搜图标签）：1440px 默认窗宽下默认宽度与普通页同为 389px（0px 跳变），上限按主区 680px 保底收至 574px
+    expect(monitorWidthBounds(1440)).toEqual({ min: 300, max: 694, def: 389 });
+    expect(monitorWidthBounds(1440, { canvasBusy: true })).toEqual({ min: 300, max: 574, def: 389 });
+    expect(monitorWidthBounds(1180, { canvasBusy: true })).toEqual({ min: 300, max: 314, def: 314 });
   });
 
   it('按当前视口范围裁剪监看栏目标宽度', () => {
@@ -30,6 +35,8 @@ describe('workspace-layout', () => {
     expect(clampMonitorWidth(220, 1600)).toBe(300);
     expect(clampMonitorWidth(900, 1600)).toBe(720);
     expect(clampMonitorWidth(500, 1180)).toBe(434);
+    expect(clampMonitorWidth(420, 1440, { canvasBusy: true })).toBe(420);
+    expect(clampMonitorWidth(640, 1440, { canvasBusy: true })).toBe(574);
   });
 
   it('按 5% 步进并裁剪界面缩放倍率', () => {

@@ -3,6 +3,8 @@
 export const MONITOR_MIN_WIDTH = 300;
 export const MONITOR_MAX_WIDTH = 720;
 export const MAIN_MIN_WIDTH = 560;
+/** OCR 区域 / 搜图标签页内含「大画布 + 右侧属性卡」双栏布局，主区至少保留 680px 以免挤压画布。 */
+export const CANVAS_BUSY_MAIN_MIN_WIDTH = 680;
 
 export const ZOOM_MIN = 0.5;
 export const ZOOM_MAX = 1.25;
@@ -20,20 +22,27 @@ export function railWidthForViewport(viewportWidth: number): number {
   return 186;
 }
 
+export interface MonitorLayoutOptions {
+  /** 主区大画布双栏页面激活时提高主区保底宽度，与 `.body.with-mon.canvas-busy` 的 `--main-min` 一致。 */
+  canvasBusy?: boolean;
+}
+
 /**
  * 计算当前视口宽度下右侧监看栏的最小、最大和默认宽度（CSS 像素）。
- * 公式与 `.body.with-mon` 中的 CSS `min()/max()/clamp()` 保持一致：主区至少保留 560px，监看栏上限 720px。
+ * 公式与 `.body.with-mon` 中的 CSS `min()/max()/clamp()` 保持一致：普通页主区至少保留 560px，
+ * 大画布双栏页至少保留 680px，监看栏上限 720px，常规宽屏下切页保持同一默认/目标宽度不跳变。
  */
-export function monitorWidthBounds(viewportWidth: number) {
+export function monitorWidthBounds(viewportWidth: number, options?: MonitorLayoutOptions) {
+  const mainMin = options?.canvasBusy ? CANVAS_BUSY_MAIN_MIN_WIDTH : MAIN_MIN_WIDTH;
   const min = MONITOR_MIN_WIDTH;
-  const max = Math.max(min, Math.min(MONITOR_MAX_WIDTH, viewportWidth - railWidthForViewport(viewportWidth) - MAIN_MIN_WIDTH));
+  const max = Math.max(min, Math.min(MONITOR_MAX_WIDTH, viewportWidth - railWidthForViewport(viewportWidth) - mainMin));
   const def = Math.round(Math.min(max, Math.max(320, Math.min(520, viewportWidth * 0.27))));
   return { min, max, def };
 }
 
 /** 将目标宽度（`null`/`undefined` 表示使用默认宽度）裁剪到当前视口允许区间内。 */
-export function clampMonitorWidth(width: number | null | undefined, viewportWidth: number): number {
-  const bounds = monitorWidthBounds(viewportWidth);
+export function clampMonitorWidth(width: number | null | undefined, viewportWidth: number, options?: MonitorLayoutOptions): number {
+  const bounds = monitorWidthBounds(viewportWidth, options);
   return Math.round(Math.min(bounds.max, Math.max(bounds.min, width ?? bounds.def)));
 }
 

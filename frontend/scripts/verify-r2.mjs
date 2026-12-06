@@ -283,10 +283,13 @@ const state = (p, f) => p.evaluate(f);
   await p.waitForTimeout(250);
   const w3 = await p.locator('.mon-wrap').evaluate((el) => el.getBoundingClientRect().width);
   check('展开后恢复上次宽度', Math.abs(w3 - w1) <= 1);
-  // OCR 页：只保留一份画面
+  // OCR 页：只保留一份画面，保持侧栏宽度与可拖拽分隔线，日志顶栏单行不折行
   await p.evaluate(() => window.__store.setState(() => ({ nav: { page: 'ocr', seq: Date.now() } })));
   await p.waitForTimeout(400);
-  check('OCR 大画布时监看栏仅日志', (await p.locator('[data-testid=mon-log-only]').count()) === 1);
+  const wOcr = await p.locator('.mon-wrap').evaluate((el) => el.getBoundingClientRect().width);
+  const logTitleH = await p.locator('.mon-log-h b').evaluate((el) => el.getBoundingClientRect().height);
+  check('OCR 大画布时监看栏仅日志且保留提示条与拖拽', (await p.locator('[data-testid=mon-log-only]').count()) === 1 && (await p.locator('[data-testid=mon-canvas-note]').count()) === 1 && (await p.locator('[data-testid=mon-resizer]').count()) === 1);
+  check('OCR 大画布切页保持监看栏宽度且日志标题不折行', Math.abs(wOcr - w1) <= 1 && logTitleH <= 24, `width=${Math.round(wOcr)}px, titleH=${Math.round(logTitleH)}px`);
   await shot(p, '16-ocr-log-only');
   check('1920×1080 无横向溢出', await noHScroll(p));
   await ctx.close();
