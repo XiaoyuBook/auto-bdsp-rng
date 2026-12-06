@@ -238,4 +238,31 @@ mod tests {
         assert_eq!(result.legacy_root, Some(bundle_config));
         Ok(())
     }
+
+    #[test]
+    fn bundled_project_xs_resources_only_include_json_configs() -> io::Result<()> {
+        let conf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+        let conf: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&conf_path)?).map_err(io::Error::other)?;
+        let resources = conf["bundle"]["resources"]
+            .as_object()
+            .expect("bundle.resources 必须是对象映射");
+        assert_eq!(
+            resources
+                .get("../third_party/Project_Xs_CHN/configs")
+                .and_then(serde_json::Value::as_str),
+            Some("config/configs")
+        );
+        // 仅携带预设 JSON，不再随包复制上游 PNG 模板和 LICENSE 文件。
+        for (source, target) in resources {
+            assert!(
+                !source.contains("Project_Xs_CHN/images")
+                    && !source.contains("Project_Xs_CHN/LICENSE")
+                    && target.as_str() != Some("config/images")
+                    && target.as_str() != Some("config/LICENSE"),
+                "不应随包携带 Project_Xs 的 PNG 或 LICENSE：{source} -> {target}"
+            );
+        }
+        Ok(())
+    }
 }
