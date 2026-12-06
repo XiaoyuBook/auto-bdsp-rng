@@ -56,7 +56,7 @@ cargo run --manifest-path tauri-shell/Cargo.toml -- --synthetic --data-dir '.\�
 - 主窗、独立预览和手柄浮窗按各自的权限白名单调用宿主命令。剪贴板和打开文件分别使用 `host.writeClipboard` 与 `host.pickFile`。文件框取消返回 JSON `null`。网关保存框在打开期间阻止键盘手柄误触。
 - Windows 预览地址使用 `http://bdsp-preview.localhost/live/<generation>`、`frame/<generation>/<frameId>`、`pinned/<generation>/<frameId>` 或 `draft/<draftId>`。`live` 和 `frame` 返回 JPEG，`pinned` 和 `draft` 返回 PNG。视频帧响应包含 `X-Frame-Seq` 与 `X-Stream-Gen`。打开或重连会改变视频代数，旧代定格返回 `409 FRAME_EXPIRED`。模板草稿由核心编辑会话管理。已保存的搜图标签随 `labels.list` 或 `labels.save` 返回原尺寸 PNG data URL，不占用视频预览并发名额。`labels.*` 业务命令仅主窗可调用。
 - 主窗关闭触发网关排空。排空失败时主窗保留并显示错误，硬件任务准入保持关闭。更新偏好保存在数据目录。当前 Tauri 构建尚未接入经签名的更新源，安装入口会返回 `UPDATE_UNAVAILABLE`，可从发行页手动获取更新。
-- 主窗配置为 `decorations: false`，以免 Windows 浅色原生标题栏露在深色界面上方。顶栏空白处可拖动窗口，双击切换最大化，右侧按钮负责最小化、最大化和关闭。这些操作通过宿主命令 `window.*` 完成（`host/windows.rs` 的 `apply_main_chrome`），WebView 不需要窗口插件权限。只有主窗可以调用，独立预览和手柄浮窗会被拒绝。关闭按钮调用 `window.close`，与系统关闭相同，由 `CloseRequested` 拦截并进入排空。边缘缩放、`Win+方向键` 贴靠和窗口阴影由 Tauri 无边框窗口提供，但自绘的最大化按钮不会弹出 Win11 贴靠布局。拖动、缩放、最大化后的工作区边界和高 DPI 显示需在实机上确认。独立预览窗保留原生标题栏，并使用深色主题。
+- 主窗配置为 `decorations: false` 和暗色背景 `#0e1218`（独立预览使用暗色主题和 `#0c0f14` 背景），以免 Windows 浅色原生标题栏或缩放期间的未合成白边露在深色界面上。顶栏空白处可拖动窗口，双击切换最大化，右侧按钮负责最小化、最大化和关闭。这些操作通过宿主命令 `window.*` 完成（`host/windows.rs` 的 `apply_main_chrome`），WebView 不需要窗口插件权限。只有主窗可以调用，独立预览和手柄浮窗会被拒绝。主窗界面倍率通过 `prefs.save` 保存，先校验并在窗口线程即时应用变更后的倍率，再在工作线程原子写盘（写盘失败时回滚窗口倍率）。关闭按钮调用 `window.close`，与系统关闭相同，由 `CloseRequested` 拦截并进入排空。边缘缩放、`Win+方向键` 贴靠和窗口阴影由 Tauri 无边框窗口提供，但自绘的最大化按钮不会弹出 Win11 贴靠布局。拖动、缩放流畅度、最大化后的工作区边界和高 DPI 显示需在实机上确认。独立预览窗保留原生标题栏，并使用深色主题。
 
 
 ### OCR 资源加载

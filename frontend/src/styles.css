@@ -151,7 +151,14 @@ kbd { font: 11px var(--mono); padding: 0 5px; border: 1px solid var(--line-2); b
 
 /* 右侧圆角内嵌内容画布（Linear 质感核心） */
 .body { grid-column: 2; grid-row: 2; display: grid; grid-template-columns: 1fr; min-width: 0; min-height: 0; position: relative; background: var(--bg-0); border-top: 1px solid var(--line); border-left: 1px solid var(--line); border-top-left-radius: 12px; overflow: hidden; }
-.body.with-mon { grid-template-columns: minmax(0, 1fr) var(--mon-w); }
+/* 监看栏宽度由纯 CSS 响应式计算：主区至少保留 560px，监看栏范围 [300px, 720px]，窗口缩放时不触发 React 重渲染。 */
+.body.with-mon {
+  --mon-max: max(300px, min(720px, calc(100vw - var(--rail-w) - 560px)));
+  --mon-def: min(var(--mon-max), clamp(320px, 27vw, 520px));
+  --mon-w: max(300px, min(var(--mon-max), var(--mon-w-target, var(--mon-def))));
+  grid-template-columns: minmax(0, 1fr) var(--mon-w);
+}
+.body.with-mon.canvas-busy { grid-template-columns: minmax(0, 1fr) min(320px, var(--mon-w)); }
 .main-wrap { position: relative; min-width: 0; min-height: 0; }
 .main { overflow: auto; min-width: 0; min-height: 0; position: absolute; inset: 0; }
 .main-layout { display: flex; flex-direction: column; height: 100%; }
@@ -470,7 +477,8 @@ table.tbl { border-collapse: separate; border-spacing: 0; width: 100%; font-size
 .stage .ovl { position: absolute; pointer-events: none; font-size: 12px; text-shadow: 0 1px 2px #000; }
 .stage .ovl.tl { left: 8px; top: 8px; }
 .stage .ovl.tr { right: 8px; top: 8px; text-align: right; }
-.stage .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 6px; background: rgba(5, 8, 12, 0.72); backdrop-filter: blur(4px); pointer-events: auto; }
+/* 去掉视频画布上的 backdrop-filter 模糊，避免窗口缩放和视频帧合成时触发 GPU 回读。 */
+.stage .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 6px; background: rgba(12, 15, 20, 0.84); border: 1px solid rgba(255, 255, 255, 0.08); pointer-events: auto; }
 .stage .no-video { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--tx-3); }
 
 /* 眼睛选取：直接复用右侧监视栏视频区域 */

@@ -103,6 +103,7 @@ impl Default for UpdateSettings {
 pub struct PreferencesStore {
     data_dir: Option<PathBuf>,
     preferences: Mutex<Preferences>,
+    preferences_writer: Mutex<()>,
     updates: Mutex<UpdateSettings>,
 }
 
@@ -127,6 +128,7 @@ impl PreferencesStore {
         Ok(Self {
             data_dir: Some(data_dir.to_owned()),
             preferences: Mutex::new(preferences),
+            preferences_writer: Mutex::default(),
             updates: Mutex::new(UpdateSettings { auto_check }),
         })
     }
@@ -163,6 +165,19 @@ impl PreferencesStore {
     /// 读取最后一次成功提交的完整界面偏好。
     pub fn get(&self) -> Preferences {
         *self.preferences.lock().unwrap()
+    }
+
+    /// 校验并预览补丁应用后的完整界面偏好，不写入磁盘也不修改已提交状态。
+    /// 返回 `(当前偏好, 变更后偏好)`；字段未知或值越界时返回错误。
+    pub fn preview_save(&self, patch: &Value) -> Result<(Preferences, Preferences), String> {
+        let patch = patch.as_object().ok_or("无效的桌面偏好请求。")?;
+        let current = self.get();
+        let mut next = current;
+        for (key, value) in patch {
+            next.apply_field(key, value)
+                .ok_or_else(|| format!("无效的桌面偏好：{key}"))?;
+        }
+        Ok((current, next))
     }
 
     /// 部分更新并返回完整界面偏好。字段未知、值无效或写盘失败时保留全部旧值。
@@ -225,12 +240,14 @@ impl PreferencesStore {
         &self,
         apply: impl FnOnce(&mut Preferences) -> Result<(), String>,
     ) -> Result<Preferences, String> {
-        let mut current = self.preferences.lock().unwrap();
-        let mut next = *current;
+        // 写入串行，但读取已提交偏好时不等待磁盘同步。
+        let _writer = self.preferences_writer.lock().unwrap();
+        let current = self.get();
+        let mut next = current;
         apply(&mut next)?;
-        if next != *current {
+        if next != current {
             self.persist(UI_FILE, &next)?;
-            *current = next;
+            *self.preferences.lock().unwrap() = next;
         }
         Ok(next)
     }
@@ -409,6 +426,26 @@ mod tests {
             PreferencesStore::load(root.path()).unwrap().get(),
             Preferences::default()
         );
+    }
+
+    #[test]
+    fn preview_save_validates_without_mutating_memory_or_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let store = PreferencesStore::load(root.path()).unwrap();
+        let (previous, planned) = store
+            .preview_save(&json!({"zoomFactor": 1.15, "monitorCollapsed": true}))
+            .unwrap();
+        assert_eq!(previous, Preferences::default());
+        assert_eq!(planned.zoom_factor, Some(1.15));
+        assert!(planned.monitor_collapsed);
+        assert_eq!(store.get(), Preferences::default());
+        assert!(!root.path().join(UI_FILE).exists());
+        assert!(
+            store
+                .preview_save(&json!({"monitorCollapsed": true, "zoomFactor": 2.0}))
+                .is_err()
+        );
+        assert_eq!(store.get(), Preferences::default());
     }
 
     #[test]
