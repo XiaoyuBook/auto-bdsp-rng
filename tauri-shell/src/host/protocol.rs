@@ -570,7 +570,8 @@ mod tests {
                 .expect("网关未公布测试帧")
                 .event;
             if event["type"] == "frame"
-                && event["frame"]["frameId"] == advertised.frame_id.to_string()
+                && event["frame"]["frameId"].as_str().and_then(decimal_id)
+                    == Some(advertised.frame_id)
             {
                 break event["frame"]["url"].as_str().unwrap().to_owned();
             }
