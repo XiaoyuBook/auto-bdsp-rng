@@ -5,8 +5,6 @@ pub mod host;
 
 #[cfg(windows)]
 use std::sync::{Arc, Mutex};
-#[cfg(all(windows, debug_assertions))]
-use tauri::menu::MenuBuilder;
 #[cfg(windows)]
 use tauri::{Manager, RunEvent, Wry};
 
@@ -68,14 +66,6 @@ pub fn run_with_setup(
                 app.manage(seed_store);
                 app.manage(host::demo::Enabled);
             }
-            #[cfg(debug_assertions)]
-            app.handle().set_menu(
-                MenuBuilder::new(app)
-                    .text("host-preview", "打开预览")
-                    .text("host-pad", "打开手柄")
-                    .text("host-close-pad", "关闭手柄")
-                    .build()?,
-            )?;
             windows::Windows::create_main(app.handle())?;
             app.state::<host_commands::HostState>()
                 .apply_saved_zoom(app.handle())?;
@@ -87,19 +77,6 @@ pub fn run_with_setup(
                 && let Some(host) = webview.try_state::<host_commands::HostState>()
             {
                 host.reset_editor(webview.label());
-            }
-        })
-        .on_menu_event(|app, event| {
-            let host = app.state::<host_commands::HostState>();
-            match event.id().as_ref() {
-                "host-preview" => {
-                    let _ = host.show_preview(app);
-                }
-                "host-pad" => {
-                    let _ = host.open_pad(app);
-                }
-                "host-close-pad" => host.close_pad(app),
-                _ => {}
             }
         });
     let app = protocol::register_managed(builder).build(context)?;

@@ -738,9 +738,12 @@ fn discover_ocr<'a, T>(
     let mut checked = Vec::new();
     let mut failures = Vec::new();
     for dir in roots.map(|root| root.join("ocr")) {
-        if checked.contains(&dir) {
+        let key = ocr_dir_dedup_key(&dir);
+        if checked.contains(&key) {
             continue;
         }
+        checked.push(key);
+        let display_dir = display_ocr_dir(&dir);
         let errors: Vec<_> = ["det.onnx", "rec.onnx", "dict.txt", OCR_RUNTIME_NAME]
             .into_iter()
             .filter_map(|name| match fs::metadata(dir.join(name)) {
@@ -762,17 +765,15 @@ fn discover_ocr<'a, T>(
                         LogLevel::Warn,
                         "ocr",
                         format!(
-                            "OCR 已从 {} 加载；跳过 {}",
-                            dir.display(),
+                            "OCR 已从 {display_dir} 加载；跳过 {}",
                             failures.join("；")
                         ),
                     ));
                 }
                 return Some(engine);
             }
-            Err(error) => failures.push(format!("{}: {error}", dir.display())),
+            Err(error) => failures.push(format!("{display_dir}: {error}")),
         }
-        checked.push(dir);
     }
     logs.publish(LogMessage::new(
         wall_ms(),
@@ -781,6 +782,78 @@ fn discover_ocr<'a, T>(
         format!("本地 OCR 不可用；{}", failures.join("；")),
     ));
     None
+}
+
+/// 规范化 OCR 候选目录用于去重：
+/// Windows 下 Tauri `resource_dir()` 常带 `\\?\` 扩展前缀，而 `current_exe().parent()` 为普通盘符路径，
+/// 保持底层文件访问使用原始路径（兼容超长路径），去重和日志展示则归一为同一标准形式，避免重复检查与重复报错。
+fn ocr_dir_dedup_key(dir: &Path) -> String {
+    #[cfg(windows)]
+    {
+        normalize_windows_ocr_dir(dir)
+            .to_string_lossy()
+            .to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        dir.components()
+            .filter(|component| !matches!(component, std::path::Component::CurDir))
+            .collect::<PathBuf>()
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+fn display_ocr_dir(dir: &Path) -> String {
+    #[cfg(windows)]
+    {
+        normalize_windows_ocr_dir(dir).display().to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        dir.display().to_string()
+    }
+}
+
+#[cfg(windows)]
+fn normalize_windows_ocr_dir(dir: &Path) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let mut components = dir.components().peekable();
+    let mut normalized = PathBuf::new();
+    if let Some(Component::Prefix(prefix)) = components.peek().copied() {
+        components.next();
+        let rewritten = match prefix.kind() {
+            Prefix::VerbatimDisk(drive) | Prefix::Disk(drive) => {
+                if matches!(components.peek(), Some(Component::RootDir)) {
+                    components.next();
+                    Some(format!("{}:\\", drive as char))
+                } else {
+                    Some(format!("{}:", drive as char))
+                }
+            }
+            Prefix::VerbatimUNC(server, share) | Prefix::UNC(server, share) => {
+                if matches!(components.peek(), Some(Component::RootDir)) {
+                    components.next();
+                }
+                Some(format!(
+                    r"\\{}\{}\",
+                    server.to_string_lossy(),
+                    share.to_string_lossy()
+                ))
+            }
+            _ => None,
+        };
+        match rewritten {
+            Some(base) => normalized.push(base),
+            None => normalized.push(prefix.as_os_str()),
+        }
+    }
+    for component in components {
+        if !matches!(component, Component::CurDir) {
+            normalized.push(component.as_os_str());
+        }
+    }
+    normalized
 }
 
 #[cfg(test)]
@@ -847,5 +920,31 @@ mod ocr_discovery_tests {
                 .contains("rec.onnx 损坏")
         );
         fs::remove_dir_all(path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_verbatim_and_plain_ocr_roots_deduplicate_in_diagnostics() {
+        let path = std::env::temp_dir().join(format!(
+            "bdsp-ocr-verbatim-dedup-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        let plain = path.join("TargetDir");
+        let verbatim = PathBuf::from(format!(r"\\?\{}", plain.display()));
+        let lower_slash = PathBuf::from(plain.display().to_string().replace('\\', "/").to_lowercase());
+        let roots = [&verbatim, &plain, &lower_slash].map(PathBuf::as_path);
+        let logs = LogHub::new(10);
+        assert!(
+            discover_ocr::<()>(roots.into_iter(), &logs, |_| panic!(
+                "缺失文件时不得启动运行时"
+            ))
+            .is_none()
+        );
+        let entries = logs.query(Default::default()).entries;
+        let diagnostic = &entries.last().unwrap().message.summary;
+        let expected_dir = plain.join("ocr").display().to_string();
+        assert!(!diagnostic.contains(r"\\?\"), "{diagnostic}");
+        assert_eq!(diagnostic.matches(&expected_dir).count(), 1, "{diagnostic}");
     }
 }

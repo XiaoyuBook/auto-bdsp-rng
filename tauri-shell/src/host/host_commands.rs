@@ -179,10 +179,6 @@ impl HostState {
         self.windows.track_main_geometry(window);
     }
 
-    pub(crate) fn show_preview(&self, app: &AppHandle) -> tauri::Result<()> {
-        self.windows.show_preview(app).map(|_| ())
-    }
-
     pub(crate) fn teardown_keyboard(&self) {
         if let Some(hook) = self.keyboard.lock().unwrap().take() {
             let _ = hook.set_mode(ManualChannelState::Closed);
