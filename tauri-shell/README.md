@@ -11,7 +11,7 @@ cargo clippy --manifest-path tauri-shell/Cargo.toml --all-targets -- -D warnings
 cargo build --manifest-path tauri-shell/Cargo.toml --release
 ```
 
-默认 Tauri 配置嵌入 `../frontend/dist` 的 React 静态产物。前端有修改时重新执行 npm 构建，再构建宿主。`cargo build --release` 在 `tauri-shell/target/release/` 生成 `tauri-shell.exe` 和随包资源，设置了 `CARGO_TARGET_DIR` 时在对应目标目录下查找。可执行文件旁保留 `script/`、`data/bdsp-starter/` 和 `config/`，也保留构建生成的运行时文件。`config/` 内的 `configs/`、`images/` 和 `LICENSE` 来自固定版本的 Project_Xs 子模块。
+默认 Tauri 配置嵌入 `../frontend/dist` 的 React 静态产物。前端有修改时重新执行 npm 构建，再构建宿主。`cargo build --release` 在 `tauri-shell/target/release/` 生成 `tauri-shell.exe` 和随包资源，设置了 `CARGO_TARGET_DIR` 时在对应目标目录下查找。可执行文件旁保留 `script/`、`data/bdsp-starter/` 和 `config/`，也保留构建生成的运行时文件。`config/configs/` 内的预设 JSON 来自固定版本的 Project_Xs 子模块（不再携带上游 PNG 模板与 LICENSE，玩家可直接在界面截取自己的睁眼模板）。
 
 需要 NSIS 候选包时，先完成上述前端构建和子模块初始化，再在 `tauri-shell` 目录调用 Tauri 2 CLI。
 
