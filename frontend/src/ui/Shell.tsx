@@ -465,7 +465,7 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
       <I.chevron s={13} />
     </button>
   );
-  const { frame, overlay, devices, showBoxes, task, live, framing } = useStore((s) => ({ frame: s.frame, overlay: s.overlay, devices: s.devices, showBoxes: s.ui.showBoxes, task: s.task, live: s.captureLive, framing: s.framing }), shallow);
+  const { frame, overlay, devices, showBoxes, task, live, framing } = useStore((s) => ({ frame: logOnly || s.framing ? null : s.frame, overlay: s.overlay, devices: s.devices, showBoxes: s.ui.showBoxes, task: s.task, live: s.captureLive, framing: s.framing }), shallow);
   const rng = task?.status === 'running' || !live?.active ? overlay : live;
   const video = devices.video;
   const connected = video.status === 'connected';
@@ -696,7 +696,7 @@ export function ScaleModal() {
 }
 
 /** 对齐 PySide6 `DEFAULT_KEY_MAPPING` 的默认键位表。 */
-const DEFAULT_KEYMAP: Record<string, string> = {
+export const DEFAULT_KEYMAP: Record<string, string> = {
   l: 'A', k: 'B', i: 'X', j: 'Y',
   g: 'L', t: 'R', f: 'ZL', r: 'ZR',
   q: 'LCLICK', e: 'RCLICK',
@@ -816,7 +816,7 @@ export function GuideModal() {
 
 const PAD_KEYS: Record<string, string> = DEFAULT_KEYMAP;
 
-function resolveSampleSticks(held: Iterable<string>): Record<'LS' | 'RS', ControllerStick> {
+export function resolveSampleSticks(held: Iterable<string>): Record<'LS' | 'RS', ControllerStick> {
   const set = new Set(held);
   const axis = (neg: string, pos: string) => (set.has(neg) && !set.has(pos) ? 0 : set.has(pos) && !set.has(neg) ? 255 : 128);
   return {

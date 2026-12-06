@@ -5,6 +5,8 @@
 mod dpapi;
 #[path = "host_windows/keyboard.rs"]
 mod keyboard;
+#[path = "host_windows/pad_window.rs"]
+mod pad_window;
 #[path = "host_windows/preview.rs"]
 mod preview;
 #[path = "host_windows/updater.rs"]
