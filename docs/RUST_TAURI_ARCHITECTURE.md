@@ -170,7 +170,7 @@ flowchart TD
 - **三窗口生命周期**：主工作台窗口、`#/preview` 独立可置顶预览窗、`#/pad` 100x100 透明无边框不抢焦点（`NoActivate`）置顶 Joy-Con 状态浮窗（完整还原 `pyside6` `controller_overlay.py`：展示实时输出灯效、左键或 `Esc` 切换键盘控制/待机、右键拖拽/单击复位、中键或 `Ctrl+Esc` 关闭）；
 - **外观偏好** `zoomFactor`、窗口尺寸位置、`previewAlwaysOnTop`、`monitorCollapsed`、`monitorWidth` 由 `tauri-shell/` 持久化。
 - **薄系统桥接（`ShellBridge`）与宿主窄接口注入**：原生保存路径选择框 `pickSavePath`（导出大表前先选路径）、系统剪贴板文本写入、打开外部目录/链接、自更新安装器，并向 `notifier` 注入 Windows 原生 `ToastSink` 与 DPAPI `SecretCipher` 实现；
-- **预览协议** `bdsp-preview://` 提供 `live`、`pinned/<frameId>` 、`draft/<draftId>` 和 `label/<编码后的名称>` 的二进制图像。首条真机链路验证 WebView2 能持续刷新、读者退出能停止编码、换源后旧帧失效。`Arc<RawFrame>` 的共享范围是进程内读者，WebView 展示另计编码与传输耗时。
+- **预览协议** `bdsp-preview://` 提供 `live`、`pinned/<frameId>` 和 `draft/<draftId>` 的二进制图像。已保存搜图标签的 PNG 随标签响应返回，避免占用视频预览请求名额。首条真机链路验证 WebView2 能持续刷新、读者退出能停止编码、换源后旧帧失效。`Arc<RawFrame>` 的共享范围是进程内读者，WebView 展示另计编码与传输耗时。
 - 主窗在正常关闭时原子保存正常窗口位置、尺寸及 DPI。显示器变化时按当前工作区恢复。手柄映射使用兼容 Electron 的数据目录文件 `controller-keymap.json`。
 - `live` 在交付 JPEG 时保留本代最近 12 张原帧。`X-Frame-Key` 是编辑接口使用的十进制帧号。`X-Frame-Seq` 用于显示排序。换源后，两种标识都须与新代匹配。
 - **唯一原生 `WH_KEYBOARD_LL` 键盘钩子（根治虚拟手柄双轨制与粘键 Bug）**：

@@ -1,7 +1,6 @@
 //! 搜图标签的编辑命令、模板预览和定格帧试匹配。
 
 use std::{
-    hash::{DefaultHasher, Hash, Hasher},
     io,
     sync::{Arc, LazyLock, Mutex, MutexGuard},
     time::Instant,
@@ -11,7 +10,6 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use bdsp_actions::timing::frame_image;
 use bdsp_config_store::{Rect, seed_config::TemplateDraftPool};
 use ecs_assets::{ImageLabel, LabelRect};
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -190,19 +188,6 @@ impl CoreGateway {
 
     fn label_frame(&self, request: FrameRequest) -> Result<Arc<RawFrame>, GatewayError> {
         self.lookup_frame(Some(request.frame_id.0), request.source_id.as_deref())
-    }
-
-    /// 读取当前可见标签的原尺寸 PNG。坏文件、文字标签和不存在的标签返回错误。
-    pub fn label_preview_png(&self, name: &str) -> Result<Vec<u8>, GatewayError> {
-        validate_name(name)?;
-        let _files = self.labels.lock_files();
-        let label = self
-            .script_repository()
-            .read_label(name)
-            .map_err(file_error)?;
-        let image = saved_template(&label)?
-            .ok_or_else(|| GatewayError::coded("LABEL_NOT_FOUND", "该标签没有模板。"))?;
-        encode_png(&image).map_err(GatewayError::from_error)
     }
 
     fn test_label(
@@ -414,14 +399,9 @@ fn label_wire(label: &ImageLabel, template: Option<&RgbaImage>) -> Result<Value,
         "range": rect(label.range_rect())?, "target": rect(label.target_rect())?,
     });
     if let Some(image) = template {
-        // 内容改变后刷新同名标签的浏览器图片地址。
-        let mut version = DefaultHasher::new();
-        label.image_base64.hash(&mut version);
-        let name = utf8_percent_encode(&label.name, NON_ALPHANUMERIC);
-        wire["templateUrl"] = json!(format!(
-            "{PREVIEW_ORIGIN}/label/{name}?v={:x}",
-            version.finish()
-        ));
+        // 随标签元数据返回静态 PNG，避免列表批量加载占用实时预览的并发名额。
+        let png = encode_png(image).map_err(GatewayError::from_error)?;
+        wire["templateUrl"] = json!(format!("data:image/png;base64,{}", STANDARD.encode(png)));
         wire["templateSize"] = json!({"w": image.width(), "h": image.height()});
     } else {
         wire["text"] = json!(label.image_base64);

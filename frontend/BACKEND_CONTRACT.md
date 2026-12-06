@@ -132,7 +132,7 @@ interface Backend {
 
 | 请求 | 约定 |
 | --- | --- |
-| `labels.list {}` | 返回 `ImageLabel[]`，按名称排序。模板方法给出 `templateUrl`（Windows 下为 `http://bdsp-preview.localhost/label/<编码后的名称>?v=<版本>`，返回源像素 1:1 PNG）和 `templateSize`。`usedBy` 为可选字段，Tauri 目前省略。无法解析的文件跳过并记日志 |
+| `labels.list {}` | 返回 `ImageLabel[]`，按名称排序。模板方法给出 `templateUrl`（Tauri 返回源像素 1:1 PNG data URL，不占用视频预览并发名额）和 `templateSize`。`usedBy` 为可选字段，Tauri 目前省略。无法解析的文件跳过并记日志 |
 | `labels.captureTemplate { rect, frameId, sourceId }` | 与 `config.captureTemplate` 相同，从定格的原始帧裁出模板并返回 `TemplateDraft`。不修改已保存标签。帧过期时报 `FRAME_EXPIRED` |
 | `labels.test { label, templateDraftId?, frameId, sourceId }` | 用编辑中的参数在该帧上试匹配，不落盘。草稿优先，其次使用 `label.name` 已保存的模板。返回 `{ score?, at?, text?, elapsedMs?, reason? }`，`score` 与脚本 `@名称` 得到的值一致（方法 2 和 4 向零取整，其他图像方法用 `script_value()`，107 用 `score_text_label`），非归一化方法可能超出 0~100。帧过期时报 `FRAME_EXPIRED`。`at` 为源像素绝对坐标，即 `range` 左上角加上匹配位置，未命中时省略。无法计算时省略 `score` 并给出 `reason` |
 | `labels.save { label, mode, previousName?, templateDraftId? }` | `create` 遇同名文件报错。`update` 覆盖 `previousName`（缺省为 `label.name`），两者不同表示改名，新名已存在时报错。非 107 方法须有模板。保留文件中前端未知的字段。返回保存后的标签 |

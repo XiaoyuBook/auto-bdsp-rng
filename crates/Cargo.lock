@@ -254,7 +254,6 @@ dependencies = [
  "ecs_runtime",
  "getrandom 0.4.3",
  "notifier",
- "percent-encoding",
  "png",
  "regex",
  "serde",
