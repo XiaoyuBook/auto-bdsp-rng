@@ -97,7 +97,7 @@ impl ControllerPort {
     }
 
     /// 在串口线程打开注入的端口并握手，成功返回新连接代数。
-    /// 每次调用先废弃旧代，待当前 I/O 结束并关闭旧端点，再依次试 `115200` 和 `9600` 位/秒。
+    /// 先废弃旧代、归中并关闭旧端点，再依次试 `115200` 和 `9600` 位/秒。旧端点归中失败时不打开新端口。
     /// 空端口名直接报错。两档均失败或被并发换代时返回错误，手动通道保持关闭。
     pub fn connect_with(
         &self,
@@ -109,9 +109,10 @@ impl ControllerPort {
             return Err(ControllerError::WriteFailed("串口名不能为空".into()));
         }
         let shared = &self.handle.shared;
+        let _transition = shared.transition.lock().unwrap();
+        self.retire_endpoint()?;
         let done = Arc::new(Completion::default());
         let mut state = shared.state.lock().unwrap();
-        state.invalidate();
         let generation = state.output.connection_generation;
         state.jobs.push_back(Job::Connect {
             generation,
@@ -131,6 +132,38 @@ impl ControllerPort {
         state.invalidate();
         state.jobs.push_back(Job::Close);
         shared.changed.notify_all();
+    }
+
+    /// 主动断开。先封存旧代的输入，再等待旧端点写出中立报告并关闭。
+    /// I/O 错误或超过串口截止时间时返回失败，旧租约仍然失效。
+    pub fn disconnect_neutral(&self) -> Result<(), ControllerError> {
+        let _transition = self.handle.shared.transition.lock().unwrap();
+        self.retire_endpoint()
+    }
+
+    fn retire_endpoint(&self) -> Result<(), ControllerError> {
+        let shared = &self.handle.shared;
+        let mut state = shared.state.lock().unwrap();
+        let neutralize = state.output.baud_rate.is_some();
+        state.invalidate();
+        let done = Arc::new(Completion::default());
+        let deadline = Instant::now() + SERIAL_TIMEOUT * 2;
+        state.jobs.push_back(Job::Retire {
+            neutralize,
+            deadline,
+            done: Arc::clone(&done),
+        });
+        shared.changed.notify_all();
+        loop {
+            if let Some(result) = done.0.lock().unwrap().take() {
+                return result;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(ControllerError::TimedOut);
+            }
+            (state, _) = shared.changed.wait_timeout(state, left).unwrap();
+        }
     }
 
     /// 读取最新状态。已掉线时 `baud_rate` 为 `None`。
@@ -170,27 +203,52 @@ impl ControllerPort {
         let shared = &self.handle.shared;
         let mut state = shared.state.lock().unwrap();
         let generation = state.connected_generation()?;
-        if state.owner.is_some() {
-            return Err(ControllerError::Busy);
-        }
-        state.fence_manual();
-        state.output.manual_state = ManualChannelState::Standby;
-        state.next_lease_id += 1;
-        let owner = Arc::new(LeaseState {
-            token: LeaseToken {
-                connection_generation: generation,
-                lease_id: state.next_lease_id,
-            },
-            stop: Mutex::new(Stop::Active),
-        });
-        state.owner = Some(Arc::clone(&owner));
-        state.output.lease_active = true;
-        state.bump_revision();
+        let owner = state.reserve(generation)?;
         shared.enqueue_and_wait(state, generation, Operation::Neutral(None))?;
         Ok(ControllerLease {
             port: self.clone(),
             owner,
         })
+    }
+
+    /// 等待既有写入完成，只在同代、已中立且队列空闲时无报文接管。
+    /// 连线丢失返回 `ControllerLost`，非中立返回 `Busy`，写入超时返回 `TimedOut`。
+    pub fn acquire_neutral(&self) -> Result<ControllerLease, ControllerError> {
+        let shared = &self.handle.shared;
+        let mut state = shared.state.lock().unwrap();
+        let generation = state.connected_generation()?;
+        let deadline = Instant::now() + SERIAL_TIMEOUT;
+        loop {
+            if state.connected_generation()? != generation {
+                return Err(ControllerError::ControllerLost);
+            }
+            if state.owner.is_some() {
+                return Err(ControllerError::Busy);
+            }
+            // 封存未开始的手动输入，已经出队的写仍按原顺序结算。
+            if state.output.manual_state == ManualChannelState::Enabled {
+                state.fence_manual();
+                state.output.manual_state = ManualChannelState::Standby;
+                state.bump_revision();
+                shared.changed.notify_all();
+            }
+            if state.in_flight_ops == 0 && state.jobs.is_empty() {
+                if state.output.report != SwitchReport::NEUTRAL {
+                    return Err(ControllerError::Busy);
+                }
+                let owner = state.reserve(generation)?;
+                shared.changed.notify_all();
+                return Ok(ControllerLease {
+                    port: self.clone(),
+                    owner,
+                });
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(ControllerError::TimedOut);
+            }
+            (state, _) = shared.changed.wait_timeout(state, left).unwrap();
+        }
     }
 
     /// 无独占租约时清空手动按住状态、封存旧手动输入，并同步等待归中回执。
@@ -500,6 +558,11 @@ enum Job {
         operation: Operation,
         done: Option<Arc<Completion>>,
     },
+    Retire {
+        neutralize: bool,
+        deadline: Instant,
+        done: Arc<Completion>,
+    },
     Close,
 }
 
@@ -549,6 +612,26 @@ impl Default for State {
 impl State {
     fn bump_revision(&mut self) {
         self.revision += 1;
+    }
+
+    fn reserve(&mut self, generation: u64) -> Result<Arc<LeaseState>, ControllerError> {
+        if self.owner.is_some() {
+            return Err(ControllerError::Busy);
+        }
+        self.fence_manual();
+        self.output.manual_state = ManualChannelState::Standby;
+        self.next_lease_id += 1;
+        let owner = Arc::new(LeaseState {
+            token: LeaseToken {
+                connection_generation: generation,
+                lease_id: self.next_lease_id,
+            },
+            stop: Mutex::new(Stop::Active),
+        });
+        self.owner = Some(Arc::clone(&owner));
+        self.output.lease_active = true;
+        self.bump_revision();
+        Ok(owner)
     }
 
     fn connected_generation(&self) -> Result<u64, ControllerError> {
@@ -669,6 +752,7 @@ impl Drop for Handle {
 
 #[derive(Default)]
 struct Shared {
+    transition: Mutex<()>,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -725,6 +809,31 @@ impl Shared {
             match job {
                 None => break,
                 Some(Job::Close) => close(&mut active),
+                Some(Job::Retire {
+                    neutralize,
+                    deadline,
+                    done,
+                }) => {
+                    // 此写排在已出队的旧报文之后。旧代已封存，不可能有后续按键。
+                    let result = if !neutralize {
+                        Ok(())
+                    } else if Instant::now() >= deadline {
+                        Err(ControllerError::TimedOut)
+                    } else {
+                        active
+                            .as_deref_mut()
+                            .ok_or(ControllerError::ControllerLost)
+                            .and_then(|transport| {
+                                transport
+                                    .write_all(&SwitchReport::NEUTRAL.to_easycon_bytes(), deadline)
+                                    .map_err(io_error)
+                            })
+                    };
+                    close(&mut active);
+                    let _state = self.state.lock().unwrap();
+                    *done.0.lock().unwrap() = Some(result);
+                    self.changed.notify_all();
+                }
                 Some(Job::Connect {
                     generation,
                     port,

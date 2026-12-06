@@ -267,13 +267,18 @@ impl CoreGateway {
             evaluator = evaluator.with_ocr(ocr.as_ref());
         }
         let mut sink = LeaseGamepadSink::new(lease);
+        let mut output = |alert, message: &str, location: &ecs_runtime::ScriptLocation| {
+            self.publish_script_output(alert, message, location, None);
+            Ok(())
+        };
         let mut runtime = ScriptRuntime::new(
             "editor",
             program,
             ScriptClock(self.clock.as_ref()),
             &mut sink,
             &mut evaluator,
-        );
+        )
+        .with_output(&mut output);
         let mut pending = None;
         loop {
             if cancel.is_cancelled()
@@ -348,6 +353,38 @@ impl CoreGateway {
     }
 
     /// 外部手动通道关闭时完成录制，并为仍按住的输入补齐释放动作。
+    pub(crate) fn publish_script_output(
+        &self,
+        alert: bool,
+        text: &str,
+        location: &ecs_runtime::ScriptLocation,
+        round: Option<&bdsp_ledger::RoundKey>,
+    ) {
+        use table_and_logs::{LogLevel, LogMessage};
+        let level = if alert {
+            LogLevel::Warn
+        } else {
+            LogLevel::Info
+        };
+        let mut entry = LogMessage::new(crate::wall_ms(), level, "script", text);
+        entry.context.insert(
+            "command".into(),
+            json!(if alert { "ALERT" } else { "PRINT" }),
+        );
+        entry.context.insert("location".into(), json!(location));
+        if let Some(round) = round {
+            entry = entry.with_round(round);
+        }
+        self.logs.publish(entry);
+        self.sync_logs();
+    }
+
+    pub(crate) fn cancel_editor_script(&self) {
+        if let Some(active) = &self.script.0.lock().unwrap().active {
+            active.cancel.cancel();
+        }
+    }
+
     pub(crate) fn stop_recording(&self) {
         let _ = self.set_recording("stop");
     }

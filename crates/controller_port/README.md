@@ -5,7 +5,7 @@
 - 宿主持有 `port.manual_channel()`，显式设为 `Enabled` 后调用 `submit`。输入的连接代数取自 `port.output()`，序号由宿主递增分配，观察时间单位为毫秒。失焦、文本框或退出手动控制时设为 `Standby` 或 `Closed`。宿主负责抑制旧物理按键的重复事件，直至收到对应松开。
 - 自动动作先 `port.acquire()`，待抢占归中成功后使用 `lease.send_report(report)`。调用 `lease.neutral_keep_lease()` 暂停，归中成功后可用同一租约继续。停止后用 `lease.release_with_deadline(deadline)` 读取共享归中回执。普通归中成功为 `SerialWrite`。达到截止时间且不能确认写出时废弃旧连接，重连前不能继续发键。
 - `port.subscribe_output()` 提供最新状态快照，适用于页内手柄和状态浮窗。`port.subscribe_manual_tap()` 提供成功写出的手动边沿及当时状态，保留输入的单调时间戳，适用于录制。
-- 抢占和换代立即封存队列。已经交给驱动的写入可能在旧端点上完成，替换端口只在旧端点关闭后开始握手。释放后手动通道保持待机或关闭，需重新启用。正常关闭应先归中，再调用 `port.disconnect()`。
+- `port.acquire_neutral()` 等待先前写入结算，只在同一连接已中立且无在途写入时零报文接管。主动断开使用 `port.disconnect_neutral()`。断开和换口封存旧输入，在旧端点最后写入中立报告，再关闭或开始新端点握手。I/O 失败会隔离旧端点并返回错误。`port.disconnect()` 用于已经归中的关闭路径或立即隔离。
 
 无硬件回放可用同一入口 `port.connect_with("COM3", Box::new(mock.clone()))` 注入 `MockEasyConTransport`。在生产路径上使用 `block_next_write()` 注入慢写，并通过 `writes()`、`reports()` 和输出快照核对顺序。
 

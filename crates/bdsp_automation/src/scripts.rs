@@ -1,12 +1,12 @@
 //! 准备阶段编译脚本和 `.IL`，运行阶段只读取冻结资产。
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 use bdsp_actions::script_bridge::{LeaseGamepadSink, VisionLabelEvaluator};
 use bdsp_ledger::StopCode;
 use ecs_runtime::{
     AdapterError, GamepadSink, ImageLabel, RuntimeClock, ScriptBundle, ScriptInput, ScriptLocation,
-    ScriptProgram, ScriptProgress, ScriptRuntime, compile_bundle,
+    ScriptProgram, ScriptProgress, ScriptRuntime, ScriptValue, compile_bundle,
 };
 
 use crate::ports::{AutomationContext, WorkflowFailure};
@@ -63,7 +63,26 @@ impl FrozenScript {
         &self,
         ctx: &AutomationContext<'_>,
         before_lease: Option<&mut dyn FnMut() -> Result<(), WorkflowFailure>>,
+        before_first_input: Option<&mut FirstInputCheck<'_>>,
+    ) -> Result<(), WorkflowFailure> {
+        self.execute(ctx, before_lease, before_first_input, [])
+    }
+
+    /// 执行冻结脚本并为本轮注入只读 ECS 参数。
+    pub fn run_with_parameters<const N: usize>(
+        &self,
+        ctx: &AutomationContext<'_>,
+        parameters: [(String, ScriptValue); N],
+    ) -> Result<(), WorkflowFailure> {
+        self.execute(ctx, None, None, parameters)
+    }
+
+    fn execute(
+        &self,
+        ctx: &AutomationContext<'_>,
+        before_lease: Option<&mut dyn FnMut() -> Result<(), WorkflowFailure>>,
         mut before_first_input: Option<&mut FirstInputCheck<'_>>,
+        parameters: impl IntoIterator<Item = (String, ScriptValue)>,
     ) -> Result<(), WorkflowFailure> {
         ctx.check()?;
         let program = (*self.program).clone();
@@ -75,14 +94,21 @@ impl FrozenScript {
         if let Some(check) = before_lease {
             check()?;
         }
-        // 当存在首键门禁（例如 TID 取名触发帧复核）时，延迟到门禁通过后的首次物理输入
-        // 再申请控制器租约；否则在首键前先归中会写出 8 字节串口报文，违背“首次发键迟到零报文”。
-        let inner = if before_first_input.is_some() {
+        let lease = RefCell::new(if before_first_input.is_some() {
             None
         } else {
             Some(LeaseGamepadSink::new(ctx.lease()?))
+        });
+        let mut gamepad = GuardedGamepad { ctx, inner: &lease };
+        let snapshot = ctx.ledger.snapshot();
+        let key = snapshot
+            .active()
+            .map(|round| &round.summary.key)
+            .filter(|key| key.run_id == ctx.permit.run_id());
+        let mut output = |alert, message: &str, location: &ScriptLocation| {
+            ctx.sink.on_script_output(alert, message, location, key);
+            Ok(())
         };
-        let mut gamepad = GuardedGamepad { ctx, inner };
         let mut runtime = ScriptRuntime::new(
             ctx.permit.run_id(),
             program,
@@ -90,9 +116,17 @@ impl FrozenScript {
             &mut gamepad,
             &mut labels,
         )
+        .with_output(&mut output)
+        .with_parameter_overrides(parameters)
         .with_before_first_input(|location| {
             ctx.check().map_err(adapter_failure)?;
             if let Some(check) = before_first_input.as_mut() {
+                // 等待旧写结算后才读触发时钟。取名窗口内接管不额外发送归中包。
+                let acquired = ctx
+                    .controller
+                    .acquire_neutral()
+                    .map_err(|error| adapter_failure(error.into()))?;
+                *lease.borrow_mut() = Some(LeaseGamepadSink::new(acquired));
                 check(location)?;
             }
             Ok(())
@@ -157,7 +191,7 @@ impl RuntimeClock for ScriptClock<'_, '_> {
 
 struct GuardedGamepad<'a, 'ctx> {
     ctx: &'a AutomationContext<'ctx>,
-    inner: Option<LeaseGamepadSink>,
+    inner: &'a RefCell<Option<LeaseGamepadSink>>,
 }
 
 fn adapter_failure(error: WorkflowFailure) -> AdapterError {
@@ -176,18 +210,15 @@ impl GamepadSink for GuardedGamepad<'_, '_> {
     fn apply(&mut self, input: &ScriptInput) -> Result<(), AdapterError> {
         // OCR 或单个脚本轮询可能阻塞，实际输入还需复查设备代数。
         self.ctx.check().map_err(adapter_failure)?;
-        let inner = match self.inner.as_mut() {
-            Some(inner) => inner,
-            None => {
-                let lease = self.ctx.lease().map_err(adapter_failure)?;
-                self.inner.insert(LeaseGamepadSink::new(lease))
-            }
-        };
-        inner.apply(input)
+        self.inner
+            .borrow_mut()
+            .as_mut()
+            .expect("首键门禁已接管")
+            .apply(input)
     }
 
     fn neutral_for_pause(&mut self) -> Result<(), AdapterError> {
-        match self.inner.as_mut() {
+        match self.inner.borrow_mut().as_mut() {
             Some(inner) => inner.neutral_for_pause(),
             None => Ok(()),
         }
@@ -198,8 +229,8 @@ impl GamepadSink for GuardedGamepad<'_, '_> {
         attempted_input: bool,
         neutral: bool,
     ) -> Result<(), AdapterError> {
-        // 即使已经取消，也让原租约完成清理。首键门禁拒绝前未申请租约，保持严格零报文。
-        match self.inner.as_mut() {
+        // 即使已经取消，也让原租约完成清理。首键门禁拒绝后静默释放确认中立的租约。
+        match self.inner.borrow_mut().as_mut() {
             Some(inner) => inner.release_after_run(attempted_input, neutral),
             None => Ok(()),
         }

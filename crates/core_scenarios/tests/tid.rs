@@ -15,7 +15,9 @@ use std::{
 use arbiter::{Clock, VirtualClock};
 use bdsp_core_gateway::{CoreGateway, GatewayEventEnvelope, GatewayOptions, VIRTUAL_EASYCON_PORT};
 use bdsp_rng::{SeedPair64, Xorshift128};
-use controller_port::{MockEasyConTransport, SwitchButton, SwitchReport};
+use controller_port::{
+    ControllerPort, ManualChannelState, MockEasyConTransport, SwitchButton, SwitchReport,
+};
 use serde_json::{Value, json};
 use video_hub::{
     CaptureSource, FrameHub, LatestFrameHub, PixelFormat, PlaneLayout, RawFrame,
@@ -35,6 +37,8 @@ enum Scenario {
     WaitLate,
     PrepareLate,
     FirstInputLate,
+    SlowHandoff,
+    ScriptOutput,
     Verified,
     MismatchThenVerified,
     Unreadable,
@@ -86,7 +90,7 @@ impl Drop for Directory {
 // 只在自动化工作线程读取时推进。网关事件由该线程发布，因而阶段切换和注入时间的顺序固定。
 #[derive(Default)]
 struct ReplayClock {
-    clock: VirtualClock,
+    clock: Arc<VirtualClock>,
     driver: Mutex<Option<Driver>>,
 }
 
@@ -188,6 +192,7 @@ struct Driver {
     scenario: Scenario,
     events: Receiver<GatewayEventEnvelope>,
     transport: MockEasyConTransport,
+    port: ControllerPort,
     frames: Frames,
     blink_frames: Vec<(u64, bool)>,
     observations: Arc<Mutex<Observations>>,
@@ -204,7 +209,7 @@ struct Driver {
 }
 
 impl Driver {
-    fn step(&mut self, clock: &VirtualClock, precise: bool) {
+    fn step(&mut self, clock: &Arc<VirtualClock>, precise: bool) {
         while let Ok(envelope) = self.events.try_recv() {
             let event = envelope.event;
             match event["type"].as_str() {
@@ -214,6 +219,36 @@ impl Driver {
                         self.observations.lock().unwrap().writes_at_prepare =
                             Some(self.transport.writes().len());
                         assert!(clock.advance_by(Duration::from_secs(60)));
+                    }
+                    if self.phase == "waitTrigger" && self.scenario == Scenario::SlowHandoff {
+                        self.port
+                            .manual_channel()
+                            .set_state(ManualChannelState::Enabled)
+                            .unwrap();
+                        let gate = self.transport.block_next_write_completion();
+                        let port = self.port.clone();
+                        let pending = thread::spawn(move || port.send_neutral());
+                        let mut states = self.port.subscribe_output();
+                        assert!(gate.wait_until_entered(Instant::now() + TIMEOUT));
+                        self.observations.lock().unwrap().writes_at_prepare =
+                            Some(self.transport.writes().len());
+                        let clock = Arc::clone(clock);
+                        thread::spawn(move || {
+                            let deadline = Instant::now() + TIMEOUT;
+                            loop {
+                                let state =
+                                    states.next_until(deadline).expect("取名接管未封存手动输入");
+                                if state.manual_state == ManualChannelState::Standby {
+                                    break;
+                                }
+                            }
+                            assert!(clock.advance_by(Duration::from_secs(60)));
+                            gate.release();
+                            assert!(matches!(
+                                pending.join().unwrap(),
+                                controller_port::NeutralReceipt::SerialWrite { .. }
+                            ));
+                        });
                     }
                     if self.phase == "ocr" {
                         self.first_ocr_tick = true;
@@ -343,6 +378,8 @@ impl Fixture {
             "WAIT 60000
 A 100
 "
+        } else if scenario == Scenario::ScriptOutput {
+            "PRINT 自动化进度\nALERT 自动化告警\nA 100\n"
         } else {
             "A 100
 "
@@ -409,6 +446,7 @@ A 100
             scenario,
             events: core.subscribe_events(),
             transport: transport.clone(),
+            port: core.controller_port(),
             frames,
             blink_frames: blink_frames(),
             observations: observations.clone(),
@@ -703,7 +741,8 @@ fn mismatch_reverses_and_reopens_then_clear_preserves_active_and_manual_rows() {
     );
     assert!(events.iter().any(|event| event["type"] == "records.cleared"
         && event["runId"] == run
-        && event["throughRound"] == 1));
+        && event["round"] == 1
+        && event["throughRound"].is_null()));
     assert_eq!(
         fixture
             .transport
@@ -735,5 +774,64 @@ fn mismatch_reverses_and_reopens_then_clear_preserves_active_and_manual_rows() {
             .count(),
         12
     );
+    fixture.core.shutdown_drain().unwrap();
+}
+
+#[test]
+fn naming_slow_handoff_crosses_frame_without_sending_any_bytes_in_window() {
+    let fixture = Fixture::new(Scenario::SlowHandoff, None);
+    let run = fixture.start(Scenario::SlowHandoff);
+    let events = fixture.finish(&run);
+    let result = naming(&events);
+    assert_eq!(result[0]["status"], "skippedLate");
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "run.stopped"
+                && event["report"]["code"] == "missedTrigger")
+    );
+    assert!(result[0]["actualAdv"].as_u64().unwrap() > result[0]["triggerAdv"].as_u64().unwrap());
+    let boundary = fixture
+        .observations
+        .lock()
+        .unwrap()
+        .writes_at_prepare
+        .unwrap();
+    assert_eq!(
+        fixture.transport.writes()[boundary..]
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>(),
+        0
+    );
+    fixture.core.shutdown_drain().unwrap();
+}
+
+#[test]
+fn automation_print_and_alert_keep_script_position_and_round() {
+    let fixture = Fixture::new(Scenario::ScriptOutput, None);
+    let run = fixture.start(Scenario::ScriptOutput);
+    let events = fixture.finish(&run);
+    for (command, text, level, line) in [
+        ("PRINT", "自动化进度", "info", 1),
+        ("ALERT", "自动化告警", "warn", 2),
+    ] {
+        let matching: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "log" && e["entry"]["text"] == text)
+            .collect();
+        let [event] = matching.as_slice() else {
+            panic!("{command}: {matching:?}")
+        };
+        let entry = &event["entry"];
+        assert_eq!(entry["runId"], run);
+        assert_eq!(entry["round"], 1);
+        assert_eq!(entry["level"], level);
+        assert_eq!(entry["context"]["command"], command);
+        assert_eq!(
+            entry["context"]["location"],
+            json!({"file":"naming.ecs","line":line})
+        );
+    }
     fixture.core.shutdown_drain().unwrap();
 }

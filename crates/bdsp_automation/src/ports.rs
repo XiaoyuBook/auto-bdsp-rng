@@ -174,6 +174,15 @@ pub enum WorkflowEvent {
 pub trait AutomationSink: Send + Sync {
     fn on_event(&self, event: WorkflowEvent);
     fn on_log(&self, phase: Phase, source: &'static str, key: Option<&RoundKey>, text: String);
+    /// 转发脚本输出及原始位置。自动化调用附带对应轮次。
+    fn on_script_output(
+        &self,
+        _alert: bool,
+        _message: &str,
+        _location: &ecs_runtime::ScriptLocation,
+        _key: Option<&RoundKey>,
+    ) {
+    }
 }
 
 /// 运行启动时冻结的任务元数据，时间为 Unix epoch 毫秒。

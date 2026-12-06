@@ -389,7 +389,7 @@ struct LabelRequests<'a> {
 }
 
 impl LabelEvaluator for LabelRequests<'_> {
-    fn evaluate(&mut self, label: &str, location: &ScriptLocation) -> Result<u8, AdapterError> {
+    fn evaluate(&mut self, label: &str, location: &ScriptLocation) -> Result<i32, AdapterError> {
         self.requests += 1;
         self.evaluator.evaluate(label, location)
     }
@@ -592,4 +592,155 @@ fn tid_takeover_keeps_keyboard_in_standby_after_cancel() {
             .all(|report| report == "0000010804020180"),
         "{writes:?}"
     );
+}
+
+#[test]
+fn disconnect_and_replacement_neutralize_a_held_editor_key() {
+    for replace in [false, true] {
+        let replay = Replay::new(None);
+        let events = replay.core.subscribe_events();
+        replay.start_script("A DOWN\nWAIT 60000\nB DOWN\n");
+        script_state(&events, |state| state["waitLeftMs"] == 60000);
+        assert_eq!(
+            replay.serial.reports().last().unwrap().buttons,
+            [SwitchButton::A]
+        );
+        let new = MockEasyConTransport::new();
+        if replace {
+            replay
+                .core
+                .controller_port()
+                .connect_with("COM18", Box::new(new.clone()))
+                .unwrap();
+        } else {
+            replay.request("devices.disconnectEasyCon", json!({}));
+        }
+        idle(&events);
+        assert_eq!(replay.serial.reports().last(), Some(&SwitchReport::NEUTRAL));
+        assert!(new.reports().is_empty());
+    }
+}
+
+#[test]
+fn disconnect_reports_failure_when_the_old_endpoint_is_unplugged() {
+    let replay = Replay::new(None);
+    let events = replay.core.subscribe_events();
+    replay.start_script("A DOWN\nWAIT 60000\n");
+    script_state(&events, |state| state["waitLeftMs"] == 60000);
+    replay.serial.set_disconnected(true);
+    assert!(
+        replay
+            .core
+            .request("devices.disconnectEasyCon", json!({}))
+            .is_err()
+    );
+    assert!(replay.core.controller_port().output().baud_rate.is_none());
+    idle(&events);
+}
+
+#[test]
+fn editor_print_and_alert_reach_the_live_log_once_with_source_lines() {
+    let replay = Replay::new(None);
+    let events = replay.core.subscribe_events();
+    replay.start_script("PRINT \"编辑器日志\"\nALERT \"编辑器告警\"\n");
+    for (command, summary, level, line) in [
+        ("PRINT", "编辑器日志", "info", 1),
+        ("ALERT", "编辑器告警", "warn", 2),
+    ] {
+        let output = wait_event(&events, |e| {
+            e["type"] == "log" && e["entry"]["text"] == summary
+        });
+        let entry = &output["entry"];
+        assert_eq!(entry["level"], level);
+        assert_eq!(entry["context"]["command"], command);
+        assert_eq!(
+            entry["context"]["location"],
+            json!({"file":SCRIPT_PATH,"line":line})
+        );
+        assert!(entry["runId"].is_null());
+    }
+    idle(&events);
+    assert!(
+        !events
+            .try_iter()
+            .any(|e| e.event["entry"]["source"] == "script")
+    );
+}
+
+#[test]
+fn archive_raw_image_scores_drive_both_ecs_button_branches() {
+    let corpus: Value = serde_json::from_str(SCRIPT_GOLDEN).unwrap();
+    let golden = &corpus["imageLabels"];
+    let replay = Replay::new(None);
+    let dir = replay.root.join("内置 脚本").join("ImgLabel");
+    fs::create_dir_all(&dir).unwrap();
+    for (method, name) in [(2, "raw2"), (4, "raw4")] {
+        let label = ImageLabel {
+            name: name.into(),
+            search_method: method,
+            image_base64: golden["templatePngBase64"].as_str().unwrap().into(),
+            range_x: 0,
+            range_y: 0,
+            range_width: 12,
+            range_height: 12,
+            target_x: 2,
+            target_y: 4,
+            target_width: 3,
+            target_height: 3,
+            extra: Default::default(),
+        };
+        fs::write(
+            dir.join(format!("{name}.IL")),
+            serde_json::to_vec(&label).unwrap(),
+        )
+        .unwrap();
+    }
+    let hub = replay.core.frame_hub();
+    let hex = golden["frameBgrHex"].as_str().unwrap();
+    let pixels = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect::<Vec<_>>();
+    let generation = hub.generation();
+    hub.publish(Arc::new(RawFrame {
+        source_id: "golden".into(),
+        frame_id: 1,
+        frame_seq: 1,
+        video_generation: generation,
+        captured_at_ms: 0,
+        width: 12,
+        height: 12,
+        pixel_format: video_hub::PixelFormat::Bgra8,
+        planes: vec![video_hub::PlaneLayout {
+            offset: 0,
+            stride: 48,
+        }],
+        bytes: pixels
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect::<Vec<_>>()
+            .into(),
+    }))
+    .unwrap();
+    let mut eval_labels = std::collections::BTreeMap::new();
+    for label in ["raw2", "raw4"] {
+        let raw = fs::read(dir.join(format!("{label}.IL"))).unwrap();
+        eval_labels.insert(label.to_owned(), serde_json::from_slice(&raw).unwrap());
+    }
+    let mut evaluator = VisionLabelEvaluator::new(hub.as_ref(), generation, &eval_labels);
+    let location = ScriptLocation {
+        file: SCRIPT_PATH.into(),
+        line: 1,
+    };
+    assert_eq!(evaluator.evaluate("raw4", &location).unwrap(), 7391883);
+    let events = replay.core.subscribe_events();
+    replay.start_script("IF @raw2 > 100 && @raw2 == 35272200\n A DOWN\n A UP\nENDIF\nIF @raw4 > 100 && @raw4 == 7391883\n B DOWN\n B UP\nENDIF");
+    idle(&events);
+    let buttons: Vec<_> = replay
+        .serial
+        .reports()
+        .into_iter()
+        .filter_map(|report| (!report.buttons.is_empty()).then_some(report.buttons))
+        .collect();
+    assert_eq!(buttons, [vec![SwitchButton::A], vec![SwitchButton::B]]);
 }
