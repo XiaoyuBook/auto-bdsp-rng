@@ -189,7 +189,7 @@ function Shell() {
         </div>
         {docked && (
           <div ref={monWrapRef} className="mon-wrap">
-            {!canvasBusy && <MonResizer bodyRef={bodyRef} monWrapRef={monWrapRef} overrideRef={monOverrideRef} savedWidth={savedMonitorWidth} />}
+            <MonResizer bodyRef={bodyRef} monWrapRef={monWrapRef} overrideRef={monOverrideRef} savedWidth={savedMonitorWidth} canvasBusy={canvasBusy} />
             <Monitor onPreview={openPreview} logOnly={canvasBusy} onCollapse={() => toggleMonitor(false)} />
           </div>
         )}
@@ -427,11 +427,13 @@ function MonResizer({
   monWrapRef,
   overrideRef,
   savedWidth,
+  canvasBusy = false,
 }: {
   bodyRef: RefObject<HTMLDivElement>;
   monWrapRef: RefObject<HTMLDivElement>;
   overrideRef: MutableRefObject<boolean>;
   savedWidth: number | null | undefined;
+  canvasBusy?: boolean;
 }) {
   const resizerRef = useRef<HTMLDivElement>(null);
   const start = useRef<{ pointerId: number; x: number; w: number; min: number; max: number; last: number; moved: boolean } | null>(null);
@@ -440,6 +442,7 @@ function MonResizer({
   const saveTimer = useRef<number | undefined>(undefined);
   const editSeq = useRef(0);
   const localWidth = useRef<number | null>(null);
+  const layoutOpts = useMemo(() => ({ canvasBusy }), [canvasBusy]);
 
   const syncAria = (width: number, min: number, max: number) => {
     const el = resizerRef.current;
@@ -449,14 +452,14 @@ function MonResizer({
     el.setAttribute('aria-valuemax', String(max));
   };
 
-  const applyCssWidth = (width: number | null, bounds = monitorWidthBounds(window.innerWidth)) => {
+  const applyCssWidth = (width: number | null, bounds = monitorWidthBounds(window.innerWidth, layoutOpts)) => {
     const body = bodyRef.current;
     if (body) {
       if (width != null) body.style.setProperty('--mon-w-target', `${width}px`);
       else body.style.removeProperty('--mon-w-target');
     }
     localWidth.current = width;
-    syncAria(clampMonitorWidth(width, window.innerWidth), bounds.min, bounds.max);
+    syncAria(clampMonitorWidth(width, window.innerWidth, layoutOpts), bounds.min, bounds.max);
   };
 
   const commitWidth = (width: number | null) => {
@@ -479,7 +482,7 @@ function MonResizer({
     pendingWidth.current = null;
     if (width == null) return;
     const cur = start.current;
-    applyCssWidth(width, cur ? { min: cur.min, max: cur.max, def: width } : monitorWidthBounds(window.innerWidth));
+    applyCssWidth(width, cur ? { min: cur.min, max: cur.max, def: width } : monitorWidthBounds(window.innerWidth, layoutOpts));
   };
 
   const finishDrag = (commit: boolean) => {
@@ -517,8 +520,8 @@ function MonResizer({
     overrideRef.current = false;
   }, [overrideRef]);
 
-  const initialBounds = monitorWidthBounds(window.innerWidth);
-  const initialWidth = clampMonitorWidth(savedWidth, window.innerWidth);
+  const initialBounds = monitorWidthBounds(window.innerWidth, layoutOpts);
+  const initialWidth = clampMonitorWidth(savedWidth, window.innerWidth, layoutOpts);
 
   return (
     <div
@@ -534,17 +537,17 @@ function MonResizer({
       title="拖动调整宽度，双击恢复默认"
       data-testid="mon-resizer"
       onFocus={() => {
-        const bounds = monitorWidthBounds(window.innerWidth);
-        const shown = monWrapRef.current ? Math.round(monWrapRef.current.getBoundingClientRect().width) : clampMonitorWidth(localWidth.current ?? savedWidth, window.innerWidth);
+        const bounds = monitorWidthBounds(window.innerWidth, layoutOpts);
+        const shown = monWrapRef.current ? Math.round(monWrapRef.current.getBoundingClientRect().width) : clampMonitorWidth(localWidth.current ?? savedWidth, window.innerWidth, layoutOpts);
         syncAria(shown, bounds.min, bounds.max);
       }}
       onPointerDown={(e) => {
         if (e.button !== 0) return;
         window.clearTimeout(saveTimer.current);
-        const bounds = monitorWidthBounds(window.innerWidth);
+        const bounds = monitorWidthBounds(window.innerWidth, layoutOpts);
         const currentWidth = monWrapRef.current
           ? Math.round(monWrapRef.current.getBoundingClientRect().width)
-          : clampMonitorWidth(localWidth.current ?? savedWidth, window.innerWidth);
+          : clampMonitorWidth(localWidth.current ?? savedWidth, window.innerWidth, layoutOpts);
         e.currentTarget.setPointerCapture(e.pointerId);
         overrideRef.current = true;
         start.current = { pointerId: e.pointerId, x: e.clientX, w: currentWidth, min: bounds.min, max: bounds.max, last: currentWidth, moved: false };
@@ -575,8 +578,8 @@ function MonResizer({
       onKeyDown={(e) => {
         if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
         e.preventDefault();
-        const bounds = monitorWidthBounds(window.innerWidth);
-        const current = localWidth.current ?? (monWrapRef.current ? Math.round(monWrapRef.current.getBoundingClientRect().width) : clampMonitorWidth(savedWidth, window.innerWidth));
+        const bounds = monitorWidthBounds(window.innerWidth, layoutOpts);
+        const current = localWidth.current ?? (monWrapRef.current ? Math.round(monWrapRef.current.getBoundingClientRect().width) : clampMonitorWidth(savedWidth, window.innerWidth, layoutOpts));
         const delta = (e.key === 'ArrowLeft' ? 1 : -1) * (e.shiftKey ? 40 : 10);
         const next = Math.round(Math.min(bounds.max, Math.max(bounds.min, current + delta)));
         overrideRef.current = true;
