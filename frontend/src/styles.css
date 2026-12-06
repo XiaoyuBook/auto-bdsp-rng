@@ -85,11 +85,11 @@ kbd { font: 11px var(--mono); padding: 0 5px; border: 1px solid var(--line-2); b
 .shell { display: grid; grid-template-columns: var(--rail-w) minmax(0, 1fr); grid-template-rows: var(--top-h) minmax(0, 1fr); height: 100%; background: var(--shell-bg); }
 
 .rail { grid-column: 1; grid-row: 1 / -1; background: var(--shell-bg); display: flex; flex-direction: column; min-height: 0; overflow: hidden; user-select: none; }
-.rail-brand { height: var(--top-h); display: flex; align-items: center; gap: 9px; padding: 0 12px; flex: none; font-weight: 500; font-size: 13.5px; letter-spacing: 0.02em; white-space: nowrap; -webkit-app-region: drag; }
+.rail-brand { height: var(--top-h); display: flex; align-items: center; gap: 9px; padding: 0 12px; flex: none; font-weight: 500; font-size: 13.5px; letter-spacing: 0.02em; white-space: nowrap; }
 .rail-brand .t { overflow: hidden; text-overflow: ellipsis; color: var(--tx-1); }
 .rail-brand img { width: 22px; height: 22px; border-radius: 6px; flex: none; }
 .rail-sample { padding: 0 10px 6px; position: relative; }
-.sample-badge { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 9px; border-radius: 999px; font-size: 11.5px; color: #1a1300; background: repeating-linear-gradient(-45deg, #f4c452 0 8px, #e9b53d 8px 16px); font-weight: 500; border: 0; cursor: pointer; white-space: nowrap; -webkit-app-region: no-drag; }
+.sample-badge { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 9px; border-radius: 999px; font-size: 11.5px; color: #1a1300; background: repeating-linear-gradient(-45deg, #f4c452 0 8px, #e9b53d 8px 16px); font-weight: 500; border: 0; cursor: pointer; white-space: nowrap; }
 .pop.sample-pop { position: fixed; top: calc(var(--top-h) + 28px); left: 10px; width: 320px; }
 
 .rail-nav { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 4px 8px 8px; display: flex; flex-direction: column; gap: 2px; }
@@ -121,9 +121,16 @@ kbd { font: 11px var(--mono); padding: 0 5px; border: 1px solid var(--line-2); b
 .pop.dock-pop { position: fixed; left: 10px; bottom: 112px; max-height: calc(100vh - 132px); overflow-y: auto; }
 
 /* 顶部融合控制栏（VS Code 居中双态中枢 + 原生窗口三键预留） */
-.top { grid-column: 2; grid-row: 1; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 10px; padding: 0 10px 0 14px; background: var(--shell-bg); min-width: 0; -webkit-app-region: drag; user-select: none; }
+.top { grid-column: 2; grid-row: 1; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 10px; padding: 0 10px 0 14px; background: var(--shell-bg); min-width: 0; user-select: none; }
 .desktop-shell .top { padding-right: calc(var(--win-ctrl-w) + 4px); }
-.top button, .top .pop { -webkit-app-region: no-drag; }
+/* 仅 Electron 主窗（titleBarStyle: hidden + titleBarOverlay）依赖 CSS 拖动区域。
+ * Tauri 主窗同时带有 desktop-shell 与 tauri-shell，拖动与双击最大化由 windowDragStart -> window.* 宿主命令接管；
+ * 避免在 WebView2 中生效 -webkit-app-region，以免窗口缩放或倍率切换时反复重算非客户区拖动区域导致高延迟。 */
+.desktop-shell:not(.tauri-shell) .rail-brand,
+.desktop-shell:not(.tauri-shell) .top { -webkit-app-region: drag; }
+.desktop-shell:not(.tauri-shell) .sample-badge,
+.desktop-shell:not(.tauri-shell) .top button,
+.desktop-shell:not(.tauri-shell) .top .pop { -webkit-app-region: no-drag; }
 /* Tauri 无边框主窗：窗口三键画在顶栏里，贴紧右上角，与 Windows 原生按钮同尺寸。 */
 .tauri-shell .top { padding-right: 0; }
 .win-ctl { display: flex; align-self: stretch; margin-left: 2px; }
