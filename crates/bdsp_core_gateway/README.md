@@ -11,6 +11,13 @@
 - `controller_port()` 提供共享手柄。宿主和页面使用 `next_manual_edge()` 分配同一手动输入序号。`GatewayHostPorts::takeover()` 将宿主键盘切至待机，网关结束录制。
 - `emergency_stop()` 请求停止当前自动化，`gamepad_closed()` 停止录制，`shutdown_drain()` 在 5 秒真实单调时间内关闭准入、取消任务、核对归中回执、刷新日志并停止采集。失败返回 `DRAIN_FAILED`。
 
+## 兼容行为
+
+- `records.clear` 接收可选 `runId`。同时指定 `runId` 和 `round` 时只删除该已结束轮，事件通过 `round` 指示精确删除。按运行清理时，`throughRound` 为同一次提交删除的最大轮次。
+- 旧 Windows QSettings 的 Delay 基线在样本库首次打开时导入。测试或离线回放可以在 `GatewayOptions.legacy_delay_file` 提供旧 `delay_profiles_json` 的文件路径。导入结果按物种写入日志。
+- 编辑器和自动化脚本都通过 `log` 流发布 `PRINT` 与 `ALERT`。`entry.context` 提供 `command` 和 `location`，自动化输出还带 `runId` 及 `round`。
+- `devices.disconnectEasyCon` 或换口连接先封存旧输入并确认旧端点归中写入。归中失败时返回串口错误。手动 20、40 和 64 眨采集在手柄可用时每满 10 眨且采集未结束发一次 100 ms 的 L。
+
 ## 无硬件验证
 
 启用 `SyntheticOptions.enabled` 后，`devices.list` 提供 `测试彩条 · 实时眨眼模拟 (Synthetic)` 和 `VIRTUAL-EASYCON`。合成视频为 1920×1080 BGRA8。在 `(904, 488, 16, 16)` 可选取睁眼模板。用相同大小的 ROI、阈值 `0.85` 和 `npc=0` 测普通主角 Seed。`blink64` 或 `tid_punctual` 选择小卡比兽时序。虚拟串口的八字节手柄报告进入 `easycon` 调试日志。

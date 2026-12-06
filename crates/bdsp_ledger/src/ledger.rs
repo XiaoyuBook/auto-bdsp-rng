@@ -446,36 +446,44 @@ impl RunLedger {
         true
     }
 
-    /// 清理指定运行的历史，或在缺省时清理整个会话的历史，返回删除的已结束轮次数。
-    /// 活跃轮与手动表保持可用。大范围匹配在写锁外执行，写锁内只提交新版本。
-    pub fn clear_history(&self, run_id: Option<&str>) -> usize {
+    /// 清理指定运行的历史，或在缺省时清理整个会话历史，返回实际删除键。
+    /// 返回键和删除是同次提交，包含提交前归档且匹配的轮；活跃轮和手动表保持可用。
+    pub fn clear_history_keys(&self, run_id: Option<&str>) -> Vec<RoundKey> {
         loop {
             let snapshot = self.version.load_full();
             let before = &snapshot.history;
+            let removed: Vec<_> = before
+                .keys()
+                .filter(|key| run_id.is_none_or(|id| key.run_id == id))
+                .cloned()
+                .collect();
             let mut retained = History::new();
-            if let Some(run_id) = run_id {
+            if run_id.is_some() {
                 retained = (**before).clone();
-                for (key, _) in before.iter().filter(|(key, _)| key.run_id == run_id) {
+                for key in &removed {
                     retained.remove(key);
                 }
             }
-            let removed = before.len() - retained.len();
             let writer = self.writers.lock().expect("账本写锁中毒");
             let current = self.version.load_full();
             if !Arc::ptr_eq(before, &current.history) {
                 drop(writer);
                 continue;
             }
-            if removed == 0 {
-                return 0;
+            if !removed.is_empty() {
+                let mut next = (*current).clone();
+                next.history = Arc::new(retained);
+                self.publish_clear(next);
             }
-            let mut next = (*current).clone();
-            next.history = Arc::new(retained);
-            self.publish_clear(next);
             drop(writer);
             drop(current);
             return removed;
         }
+    }
+
+    /// 清理历史并返回删除轮次数。需提交水位的调用方使用 `clear_history_keys`。
+    pub fn clear_history(&self, run_id: Option<&str>) -> usize {
+        self.clear_history_keys(run_id).len()
     }
 
     /// 按精确轮次返回候选分页。`offset` 从 0 开始，`limit` 为最大行数。

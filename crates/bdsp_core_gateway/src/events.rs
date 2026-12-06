@@ -399,16 +399,20 @@ impl State {
                 if event["runId"]
                     .as_str()
                     .is_none_or(|id| Some(id) == current_id)
-                    && let Some(through) = event["throughRound"].as_u64()
                 {
-                    // 保留界面当前摘要。它仍需要作为停止报告和活跃轮的上下文。
+                    let exact = event["round"].as_u64();
+                    let through = event["throughRound"].as_u64();
+                    let deleted = |round| {
+                        exact == Some(round) || through.is_some_and(|through| round <= through)
+                    };
+                    // 保留当前摘要供停机报告关联。历史列表及时间轴只裁掉实际删除范围。
                     let last = self.rounds.last_key_value().map(|(round, _)| *round);
                     self.rounds
-                        .retain(|round, _| *round > through || last == Some(*round));
+                        .retain(|round, _| !deleted(*round) || last == Some(*round));
                     self.timeline.retain(|item| {
                         item["item"]["round"]
                             .as_u64()
-                            .is_some_and(|round| round > through)
+                            .is_none_or(|round| !deleted(round))
                     });
                 }
             }

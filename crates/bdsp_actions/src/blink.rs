@@ -207,8 +207,7 @@ impl BlinkCapture<'_> {
                 }));
                 self.ctx.check()?;
                 // 仅按实际计入的眨眼触发，一次运行中每个序号最多到达一次。
-                if progress.done < count
-                    && progress.done.is_multiple_of(10)
+                if blink_keepalive_due(progress.done, count)
                     && let Some(lease) = self.keepalive
                 {
                     let pressed = SwitchReport {
@@ -279,6 +278,12 @@ pub fn capture_seed_40(
         observation,
         anchor,
     })
+}
+
+/// 返回总眨数 `total` 在第 `done` 眨后是否需要发 L 保活。
+/// 只在采集尚未完成时保活，避免最终眨眼后多发输入。
+pub fn blink_keepalive_due(done: usize, total: usize) -> bool {
+    done > 0 && done < total && done.is_multiple_of(10)
 }
 
 /// 64 眨测得的观测、RNG 锚点和从零推进开始的小卡比兽计数器。

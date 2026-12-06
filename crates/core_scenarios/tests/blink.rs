@@ -672,3 +672,71 @@ fn five_failed_captures_trip_hunt_circuit_breaker() {
     assert_eq!(reports(&writes).len(), terminal_count);
     rig.core.shutdown_drain().unwrap();
 }
+
+#[test]
+fn manual_one_pokemon_npc_correction_keeps_alive_on_blink_ten_only() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../test_corpus/rng/blink_reidentify.json")).unwrap();
+    let case = &fixture["cases"][1];
+    let observation: bdsp_rng::blink::BlinkObservation =
+        serde_json::from_value(case["observation"].clone()).unwrap();
+    assert_eq!(observation.blinks.len(), 20);
+    for connected in [false, true] {
+        let rig = Rig::new();
+        let serial = connected.then(|| rig.connect_port());
+        rig.template(json!(0.9));
+        let events = rig.core.subscribe_events();
+        let steps = rig.clock.arm("manual-capture");
+        let start = rig.clock.time();
+        rig.call("capture.correct", json!({"configId":CONFIG,"seed0":"123456789ABCDEF0","seed1":"1111111122222222","maxAdv":2000,"npcMode":"onePkNpc"}));
+        steps.tick(0);
+        rig.step_frame(&steps, start, OPEN);
+        let mut at = 2.0;
+        let mut keepalive_at = None;
+        for (index, (&interval, &blink)) in observation
+            .intervals
+            .iter()
+            .zip(&observation.blinks)
+            .enumerate()
+        {
+            at += interval as f64 * bdsp_rng::blink::PLAYER_PERIOD_SEC;
+            let millis = |sec: f64| start + (sec * 1000.0).round() as u64;
+            let at_ms = millis(at);
+            rig.step_frame(&steps, at_ms, CLOSED[0]);
+            let done = index + 1;
+            let progress = wait_for(&events, |e| {
+                e["type"] == "capture.progress" && e["done"] != 0
+            });
+            assert_eq!(progress["done"], done, "{progress}");
+            if done == 10 && serial.is_some() {
+                steps.tick(0);
+                for _ in 0..10 {
+                    steps.tick(10);
+                }
+                keepalive_at = Some(at_ms);
+            }
+            if blink == 1 {
+                rig.step_frame(&steps, millis(at + 0.32), CLOSED[1]);
+            }
+            rig.step_frame(&steps, millis(at + 0.71), OPEN);
+        }
+        drop(steps);
+        let result = wait_for(&events, |e| e["type"] == "capture.result");
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["adv"], 1314);
+        if let Some((port, writes)) = serial {
+            let decoded = port.reports();
+            let packets = reports(&writes);
+            let l: Vec<_> = decoded
+                .iter()
+                .enumerate()
+                .filter(|(_, report)| report.buttons == [SwitchButton::L])
+                .collect();
+            assert_eq!(l.len(), 1);
+            let down = l[0].0;
+            assert_eq!(decoded[down + 1], SwitchReport::NEUTRAL);
+            assert_eq!(packets[down + 1].0 - packets[down].0, 100);
+            assert_eq!(packets[down].0, keepalive_at.unwrap());
+        }
+    }
+}
