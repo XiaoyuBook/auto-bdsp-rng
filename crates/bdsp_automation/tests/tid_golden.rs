@@ -392,10 +392,14 @@ fn naming_replays_all_four_late_paths_and_reports_no_input_after_fence() {
                 assert_eq!(event.status, NamingStatus::Done);
                 assert_eq!(result.report.code, StopCode::Completed);
                 assert_eq!(
-                    hex(&result.serial_since_search[1]),
+                    hex(&result.serial_since_search[0]),
                     fixture["namingFirstReport"][1].as_str().unwrap()
                 );
-                assert_eq!(result.serial_since_search.len(), 3);
+                assert_eq!(result.serial_since_search.len(), 2);
+                assert_eq!(
+                    hex(result.serial_since_search.last().unwrap()),
+                    "0000010804020180"
+                );
             }
             0 => {
                 assert_eq!(event.status, NamingStatus::SkippedLate);
@@ -457,7 +461,11 @@ fn screen_ocr_matches_golden_and_unreadable_keeps_scene() {
                 assert_eq!(event.status, NamingStatus::Unreadable);
                 assert!(row.frame.is_some());
                 assert_eq!(result.report.key.round, 1);
-                assert_eq!(result.serial_since_search.len(), 3);
+                assert_eq!(result.serial_since_search.len(), 2);
+                assert_eq!(
+                    hex(result.serial_since_search.last().unwrap()),
+                    "0000010804020180"
+                );
             }
             _ => unreachable!(),
         }
@@ -475,7 +483,11 @@ fn no_fresh_ocr_frame_stops_and_preserves_last_picture() {
     assert_eq!(result.report.code, StopCode::Completed);
     assert_eq!(result.report.frame_preserved, Some(true));
     assert_eq!(result.report.key.round, 1);
-    assert_eq!(result.serial_since_search.len(), 3);
+    assert_eq!(result.serial_since_search.len(), 2);
+    assert_eq!(
+        hex(result.serial_since_search.last().unwrap()),
+        "0000010804020180"
+    );
 }
 
 #[test]

@@ -83,7 +83,19 @@ impl MockEasyConTransport {
 
     /// 挂起下一次写入，直到门控放行、设备掉线或写入到期。再次设置会替换尚未开始的门控。
     pub fn block_next_write(&self) -> MockWriteGate {
-        let gate = Arc::new(GateState::default());
+        self.block_write(false)
+    }
+
+    /// 记录下一次写入的字节后挂起其完成回执，用于模拟串口写入阻塞在返回阶段。
+    pub fn block_next_write_completion(&self) -> MockWriteGate {
+        self.block_write(true)
+    }
+
+    fn block_write(&self, after_send: bool) -> MockWriteGate {
+        let gate = Arc::new(GateState {
+            after_send,
+            ..GateState::default()
+        });
         self.shared.state.lock().unwrap().gate = Some(Arc::clone(&gate));
         MockWriteGate {
             shared: Arc::clone(&self.shared),
@@ -124,11 +136,12 @@ impl MockEasyConTransport {
 
 #[derive(Default)]
 struct GateState {
+    after_send: bool,
     // 修改与检查均持有虚拟设备状态锁，避免错过条件变量通知。
     state: Mutex<(bool, bool)>,
 }
 
-/// 一次慢写门控。可等到写期间注入操作，放行后写入才记录。
+/// 一次慢写门控。可在串口接收字节前或等待完成回执时挂起。
 /// 丢弃句柄等效于放行，避免失败的测试留下挂起线程。
 pub struct MockWriteGate {
     shared: Arc<MockShared>,
@@ -183,7 +196,8 @@ impl SerialTransport for MockEasyConTransport {
     fn write_all(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<()> {
         let baud_rate = self.baud_rate.ok_or(io::ErrorKind::NotConnected)?;
         let mut state = self.shared.state.lock().unwrap();
-        if let Some(gate) = state.gate.take() {
+        let gate = state.gate.take();
+        if let Some(gate) = gate.as_ref().filter(|gate| !gate.after_send) {
             gate.state.lock().unwrap().0 = true;
             self.shared.changed.notify_all();
             (state, _) = self
@@ -227,6 +241,25 @@ impl SerialTransport for MockEasyConTransport {
                 {
                     state.reports.push(report);
                 }
+            }
+        }
+        if let Some(gate) = gate.filter(|gate| gate.after_send) {
+            gate.state.lock().unwrap().0 = true;
+            self.shared.changed.notify_all();
+            (state, _) = self
+                .shared
+                .changed
+                .wait_timeout_while(
+                    state,
+                    deadline.saturating_duration_since(Instant::now()),
+                    |state| !state.disconnected && !gate.state.lock().unwrap().1,
+                )
+                .unwrap();
+            if state.disconnected {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
             }
         }
         self.shared.changed.notify_all();

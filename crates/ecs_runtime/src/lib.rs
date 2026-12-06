@@ -57,9 +57,9 @@ pub trait GamepadSink {
 
 /// 注入的搜图或文字标签求值器。资源和帧通过实现者获取。
 pub trait LabelEvaluator {
-    /// 仅在进入含标签的表达式时调用。`label` 是资产名称，返回兼容脚本的 `0..=100` 整数分值。
+    /// 仅在进入含标签的表达式时调用。`label` 是资产名称，返回原始有符号整数分值，文字标签使用百分制。
     /// 无可用帧或标签损坏时返回错误，运行时在 `location` 对应行报告失败并触发清理。
-    fn evaluate(&mut self, label: &str, location: &ScriptLocation) -> Result<u8, AdapterError>;
+    fn evaluate(&mut self, label: &str, location: &ScriptLocation) -> Result<i32, AdapterError>;
 }
 
 /// 适配器的结构化错误。`code` 用于调用方分类，`message` 用于诊断。

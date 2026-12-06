@@ -37,9 +37,9 @@ impl GamepadSink for Pad {
     }
 }
 
-struct Labels(Events, Option<u8>);
+struct Labels(Events, Option<i32>);
 impl LabelEvaluator for Labels {
-    fn evaluate(&mut self, name: &str, from: &ScriptLocation) -> Result<u8, AdapterError> {
+    fn evaluate(&mut self, name: &str, from: &ScriptLocation) -> Result<i32, AdapterError> {
         self.0
             .borrow_mut()
             .push(Event::Label(name.into(), from.line));
@@ -101,7 +101,7 @@ fn drain(
 // 位置标签命中，进入战斗后界面标签消失，使轮询脚本走到正常终态。
 struct EncounterLabels;
 impl LabelEvaluator for EncounterLabels {
-    fn evaluate(&mut self, label: &str, _: &ScriptLocation) -> Result<u8, AdapterError> {
+    fn evaluate(&mut self, label: &str, _: &ScriptLocation) -> Result<i32, AdapterError> {
         Ok(if matches!(label, "宝可表" | "喷雾消失了") {
             0
         } else {

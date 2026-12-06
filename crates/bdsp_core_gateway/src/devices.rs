@@ -132,11 +132,16 @@ impl CoreGateway {
             }
             "devices.disconnectEasyCon" => {
                 self.stop_recording();
-                let receipt = self.release_manual();
-                self.controller.disconnect();
+                let receipt = self
+                    .controller
+                    .disconnect_neutral()
+                    .map_err(GatewayError::from_error);
+                self.stop_automation_current();
+                self.cancel_editor_script();
                 let mut state = self.devices.state.lock().unwrap();
                 state.port = None;
                 state.port_error = None;
+                state.directions.clear();
                 receipt.map(|()| Value::Null)
             }
             "devices.pinFrame" | "devices.captureSnapshot" => {
@@ -384,9 +389,7 @@ impl CoreGateway {
             ));
         }
         self.stop_recording();
-        if self.controller.output().baud_rate.is_some() {
-            let _ = self.release_manual();
-        }
+        let replacing = self.controller.output().baud_rate.is_some();
         let mut state = self.devices.state.lock().unwrap();
         state.port = Some(port.clone());
         state.port_error = None;
@@ -400,6 +403,10 @@ impl CoreGateway {
         } else {
             self.controller.connect(&port)
         };
+        if replacing {
+            self.stop_automation_current();
+            self.cancel_editor_script();
+        }
         let mut state = self.devices.state.lock().unwrap();
         state.port_opening = false;
         match result {

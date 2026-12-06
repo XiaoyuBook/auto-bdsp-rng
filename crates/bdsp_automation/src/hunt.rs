@@ -45,6 +45,33 @@ use crate::{
     },
 };
 
+#[derive(Debug, PartialEq, Eq)]
+enum AdvanceRecovery {
+    Relocate { hint: u64 },
+    Recapture,
+}
+
+fn advance_and_plan(
+    script: &FrozenScript,
+    ctx: &AutomationContext<'_>,
+    current: u64,
+    frames: u64,
+    threshold: u32,
+) -> Result<AdvanceRecovery, WorkflowFailure> {
+    let parameter = i32::try_from(frames).map_err(WorkflowFailure::script)?;
+    script.run_with_parameters(
+        ctx,
+        [("_目标帧数".into(), ecs_runtime::ScriptValue::Int(parameter))],
+    )?;
+    Ok(if frames > u64::from(threshold) {
+        AdvanceRecovery::Recapture
+    } else {
+        AdvanceRecovery::Relocate {
+            hint: current.saturating_add(frames),
+        }
+    })
+}
+
 const MAX_CAPTURE_FAILURES: u32 = 5;
 const MAX_SAME_SEED_EMPTY: u32 = 3;
 const MAX_CANDIDATES: usize = 200_000;
@@ -704,7 +731,8 @@ impl HuntRound<'_, '_, '_> {
                 )));
             };
             guard.searched(position.seed, false);
-            let remaining = selection.trigger.saturating_sub(self.current(&position)?);
+            let current = self.current(&position)?;
+            let remaining = selection.trigger.saturating_sub(current);
             let mut relocation = None;
             if !attempted_transition
                 && remaining > u64::from(run.config.transition_reserve)
@@ -723,16 +751,36 @@ impl HuntRound<'_, '_, '_> {
                         "剩余推进超过最大等待帧数，检查过帧脚本或增大等待范围",
                     ));
                 }
-                // 过帧脚本在 Preparing 已编译，执行后用新画面重定位实际推进。
-                self.script("advance", Phase::Advance, "运行过帧脚本")?;
+                self.phase(Phase::Advance, "运行过帧脚本")?;
+                let recovery = advance_and_plan(
+                    self.get_script("advance")?,
+                    self.ctx,
+                    current,
+                    remaining,
+                    run.config.correction.max_adv,
+                )?;
                 advanced = true;
-                let template = Self::active_template(&run.prepared, passed_transition);
-                relocation = Some(self.relocate(
-                    position.seed,
-                    self.current(&position)?,
-                    template,
-                    run.config.correction.attempts,
-                )?);
+                if recovery == AdvanceRecovery::Recapture {
+                    // 跨越重定位预算时直接重测，独立于常规校正失败策略。
+                    if let Some(next) = self.recapture_seed(guard)? {
+                        position = next;
+                        search_kind = SearchSnapshotKind::Reseed;
+                        after_adv = None;
+                        passed_transition = false;
+                        effective_npc = run.prepared.seed.npc;
+                        continue;
+                    }
+                    return Ok(missed("过帧后未能重新测种"));
+                }
+                if let AdvanceRecovery::Relocate { hint } = recovery {
+                    let template = Self::active_template(&run.prepared, passed_transition);
+                    relocation = Some(self.relocate(
+                        position.seed,
+                        hint,
+                        template,
+                        run.config.correction.attempts,
+                    )?);
+                }
             }
             let template = Self::active_template(&run.prepared, passed_transition);
             if relocation.is_some() {
@@ -1005,7 +1053,14 @@ impl HuntRound<'_, '_, '_> {
         if correction.on_fail != "reseed" {
             return Ok(None);
         }
-        for _ in 0..correction.reseed_attempts {
+        self.recapture_seed(guard)
+    }
+
+    fn recapture_seed(
+        &mut self,
+        guard: &mut HuntGuard,
+    ) -> Result<Option<Position>, WorkflowFailure> {
+        for _ in 0..self.runner.frozen.config.correction.reseed_attempts {
             if let Some(seed) = self.capture_with_guard(guard, true)? {
                 return Ok(Some(seed));
             }
@@ -1815,6 +1870,47 @@ mod tests {
     use ecs_runtime::ScriptBundle;
     use serde_json::Value;
     use std::num::NonZeroUsize;
+
+    #[test]
+    fn one_frozen_advance_script_gets_current_frames_and_selects_the_recovery_route() {
+        use AdvanceRecovery::{Recapture, Relocate};
+        use bdsp_actions::controller_port::SwitchButton;
+        let harness = Harness::new();
+        let sleeper = |duration, _: &arbiter::CancelToken| {
+            harness.now.advance_by(duration);
+        };
+        let ctx = harness.context(&sleeper);
+        let frozen = FrozenScript::compile(&ScriptBundle::standalone("advance.ecs", "_目标帧数 = 1000\nIF _目标帧数 == 3000\n A DOWN\n A UP\nELIF _目标帧数 == 900000\n B DOWN\n B UP\nELIF _目标帧数 == 900001\n X DOWN\n X UP\nELIF _目标帧数 == 1000\n Y DOWN\n Y UP\nENDIF")).unwrap();
+        let limit = HuntCorrection::default().max_adv;
+        assert_eq!(limit, 900_000);
+        for (frames, threshold, next, button) in [
+            (3000, limit, Relocate { hint: 3000 }, SwitchButton::A),
+            (900_000, limit, Relocate { hint: 900_000 }, SwitchButton::B),
+            (900_001, limit, Recapture, SwitchButton::X),
+            (3000, 2999, Recapture, SwitchButton::A),
+        ] {
+            let before = harness.transport.reports().len();
+            assert_eq!(
+                advance_and_plan(&frozen, &ctx, 0, frames, threshold).unwrap(),
+                next
+            );
+            assert_eq!(
+                harness.transport.reports()[before..]
+                    .iter()
+                    .filter(|r| !r.buttons.is_empty())
+                    .map(|r| r.buttons.as_slice())
+                    .collect::<Vec<_>>(),
+                [&[button][..]]
+            );
+        }
+        let before = harness.transport.reports().len();
+        frozen.run(&ctx, None).unwrap();
+        assert!(
+            harness.transport.reports()[before..]
+                .iter()
+                .any(|r| r.buttons == [SwitchButton::Y])
+        );
+    }
 
     #[derive(Default)]
     struct Provider {

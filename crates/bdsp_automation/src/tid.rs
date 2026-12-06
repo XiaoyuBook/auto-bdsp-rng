@@ -602,7 +602,8 @@ fn wait_and_name(
         Some(&mut |_| {
             // 租约交接及首个输入的运行时准备也可能耗时。拒绝时由 LeaseGamepadSink
             // 静默释放已归中的租约，不写首键，也不追加归中报文。
-            let actual_adv = check_trigger(ctx, &mut counter.borrow_mut(), target.trigger)
+            let now = ctx.now_sec();
+            let actual_adv = check_trigger_at(ctx, &mut counter.borrow_mut(), target.trigger, now)
                 .map_err(|error| AdapterError {
                     code: if error.code == StopCode::MissedTrigger {
                         "MISSED_TRIGGER"
@@ -614,7 +615,7 @@ fn wait_and_name(
                 })?;
             first = Some(TimingSample {
                 actual_adv,
-                waited_ms: ((ctx.now_sec() - anchor.measured_at_sec) * 1000.0).max(0.0),
+                waited_ms: ((now - anchor.measured_at_sec) * 1000.0).max(0.0),
             });
             Ok(())
         }),
@@ -628,8 +629,17 @@ fn check_trigger(
     counter: &mut MunchlaxAdvanceCounter,
     trigger: u64,
 ) -> Result<u64, WorkflowFailure> {
+    check_trigger_at(ctx, counter, trigger, ctx.now_sec())
+}
+
+fn check_trigger_at(
+    ctx: &AutomationContext<'_>,
+    counter: &mut MunchlaxAdvanceCounter,
+    trigger: u64,
+    now: f64,
+) -> Result<u64, WorkflowFailure> {
     ctx.check()?;
-    advance(counter, ctx.now_sec())?;
+    advance(counter, now)?;
     let actual = counter.current_advances();
     if actual > trigger {
         return Err(WorkflowFailure::new(

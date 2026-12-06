@@ -26,3 +26,7 @@ powershell -ExecutionPolicy Bypass -File scripts/check-rust-architecture.ps1
 ```
 
 离线用例使用 `crates/test_corpus/scenarios/tid_and_hunt_golden.json`。实际采集卡画面、OCR 模型表现及真机串口调度精度仍需实机确认。
+
+取名脚本在首键门控内等待已经开始的串口写入结算，从已中立状态无报文接管，并使用同一次单调时钟读数记录触发推进和等待毫秒。御三家对话需两张不同序号的帧，2 秒有效期从采集时刻计量。
+
+自定义定点的冻结 `advance` 脚本接收本轮 `_目标帧数`。过帧量超过 `correction.maxAdv`（默认 900,000 帧）进入补救重测，其他情况按计划到达的绝对推进重定位。

@@ -84,6 +84,20 @@ pub trait ScriptOutput {
     }
 }
 
+/// 通过闭包将解释器输出接到宿主。第一个参数表示 `ALERT`，否则为 `PRINT`。
+impl<F> ScriptOutput for F
+where
+    F: FnMut(bool, &str, &ScriptLocation) -> Result<(), AdapterError>,
+{
+    fn print(&mut self, message: &str, location: &ScriptLocation) -> Result<(), AdapterError> {
+        self(false, message, location)
+    }
+
+    fn alert(&mut self, message: &str, location: &ScriptLocation) -> Result<(), AdapterError> {
+        self(true, message, location)
+    }
+}
+
 /// 宿主显式注册的 `EXTERN FUNC` 回调。模块字符串来自 `FROM`，由宿主选择已注册的绑定。
 /// `args` 按声明顺序传入。缺少绑定和调用失败均由解释器在调用行报告并释放输入。
 pub trait ScriptExternal {
@@ -164,6 +178,7 @@ pub struct ScriptRuntime<'a, C: RuntimeClock> {
     last: Option<usize>,
     values: Vec<Value>,
     frames: Vec<Frame>,
+    parameter_overrides: BTreeMap<String, Value>,
     visited: BTreeSet<Address>,
     wait: Option<Waiting>,
     held: Vec<ScriptInput>,
@@ -203,6 +218,7 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
             last: None,
             values: Vec::new(),
             frames: vec![Frame::default()],
+            parameter_overrides: BTreeMap::new(),
             visited: BTreeSet::new(),
             wait: None,
             held: Vec::new(),
@@ -212,6 +228,19 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
             settled: false,
             random: started_at ^ 0x9e3779b97f4a7c15,
         }
+    }
+
+    /// 为本次执行覆盖脚本 `_` 参数的声明值。冻结程序和其他运行保持独立。
+    pub fn with_parameter_overrides(
+        mut self,
+        overrides: impl IntoIterator<Item = (String, crate::ScriptValue)>,
+    ) -> Self {
+        self.parameter_overrides.extend(
+            overrides
+                .into_iter()
+                .filter(|(name, _)| name.starts_with('_')),
+        );
+        self
     }
 
     /// 设置可选的日志、告警和声音接收器。未设置时依然执行表达式并忽略输出。
@@ -564,7 +593,7 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
                         .labels
                         .evaluate(label, &loc)
                         .map_err(|err| adapter(err, &loc))?;
-                    Value::Int(i32::from(score))
+                    Value::Int(score)
                 } else if name.eq_ignore_ascii_case("$$TIME") {
                     Value::Int(self.clock.now_ms().saturating_sub(self.started_at) as i32)
                 } else {
@@ -580,7 +609,16 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
                 self.values.push(value);
             }
             Op::Set(name) => {
-                let value = self.pop();
+                let mut value = self.pop();
+                if self.frames.len() == 1
+                    && !self.frames[0].vars.contains_key(&name)
+                    && let Some(overridden) = self.parameter_overrides.get(&name)
+                {
+                    if std::mem::discriminant(overridden) != std::mem::discriminant(&value) {
+                        return Err(script(format!("参数 {name} 的覆盖类型不匹配")));
+                    }
+                    value = overridden.clone();
+                }
                 if self
                     .frame()
                     .loops

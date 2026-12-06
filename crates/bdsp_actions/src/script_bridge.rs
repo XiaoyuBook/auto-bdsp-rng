@@ -206,7 +206,7 @@ impl<'a> VisionLabelEvaluator<'a> {
         self
     }
 
-    fn score(&mut self, name: &str) -> Result<u8, AdapterError> {
+    fn score(&mut self, name: &str) -> Result<i32, AdapterError> {
         let (name, label) = self
             .labels
             .get_key_value(name)
@@ -260,7 +260,7 @@ impl<'a> VisionLabelEvaluator<'a> {
                 Err(error) => return Err(adapter_error("LABEL_OCR_FAILED", error.to_string())),
             };
             return score_text_label(&label.image_base64, &reading.raw_text, reading.confidence)
-                .map(|score| score.points())
+                .map(|score| i32::from(score.points()))
                 .map_err(|error| adapter_error("LABEL_OCR_FAILED", error.to_string()));
         }
 
@@ -288,13 +288,19 @@ impl<'a> VisionLabelEvaluator<'a> {
             .map_err(video_error)?;
         let score = match_image_label(frame_view(&frame)?, range, template, method, self.mode)
             .map_err(|error| adapter_error("LABEL_INVALID", error.to_string()))?;
-        // 视觉算子保留原始分数，ECS 只接受 0..=100 的评分点。
-        Ok(score.script_value().clamp(0, 100) as u8)
+        // 文本法保持百分制，非归一化图像法保留原始分数。
+        let value = match method {
+            // 归档图像法的相关和系数分数向零取整，保留原始量级。
+            SearchMethod::Ccorr | SearchMethod::Ccoeff => score.score as i64,
+            _ => score.script_value(),
+        };
+        i32::try_from(value)
+            .map_err(|_| adapter_error("LABEL_INVALID", "图像标签分数超出 ECS 有符号整数范围"))
     }
 }
 
 impl LabelEvaluator for VisionLabelEvaluator<'_> {
-    fn evaluate(&mut self, label: &str, _location: &ScriptLocation) -> Result<u8, AdapterError> {
+    fn evaluate(&mut self, label: &str, _location: &ScriptLocation) -> Result<i32, AdapterError> {
         self.score(label).map_err(|mut error| {
             error.message = format!("标签 {label}：{}", error.message);
             error
