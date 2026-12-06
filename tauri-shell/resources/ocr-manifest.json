@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "family": "PP-OCRv6 small",
+  "modelLicense": "Apache-2.0",
+  "modelSource": "https://github.com/RapidAI/RapidOCR/tree/v3.9.2",
+  "models": [
+    {
+      "file": "det.onnx",
+      "upstreamFile": "PP-OCRv6_det_small.onnx",
+      "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/PP-OCRv6/det/PP-OCRv6_det_small.onnx",
+      "sha256": "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f"
+    },
+    {
+      "file": "rec.onnx",
+      "upstreamFile": "PP-OCRv6_rec_small.onnx",
+      "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx",
+      "sha256": "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884"
+    }
+  ],
+  "dictionary": {
+    "file": "dict.txt",
+    "source": "rec.onnx metadata_props.character (UTF-8, exact bytes)",
+    "sha256": "f7aa897ca828a4c7c9e2739c30f9161a33306d532f020bcdb91dcfb664a5507e"
+  },
+  "runtime": {
+    "file": "onnxruntime.dll",
+    "source": "https://github.com/microsoft/onnxruntime/releases/tag/v1.30.0",
+    "archive": "onnxruntime-win-x64-1.30.0.zip",
+    "license": "MIT",
+    "minimumApiVersion": 24
+  }
+}

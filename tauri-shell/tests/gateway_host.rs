@@ -173,3 +173,71 @@ fn unmounted_host_returns_legacy_snapshot() {
     assert!(snapshot["video"]["seq"].is_string());
     assert!(snapshot.get("sessionEpoch").is_none());
 }
+
+#[test]
+fn confirmed_close_after_neutral_failure_keeps_hardware_admission_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = Arc::new(CoreGateway::new(GatewayOptions::new(dir.path(), dir.path())).unwrap());
+    let transport = controller_port::MockEasyConTransport::new();
+    gateway
+        .controller_port()
+        .connect_with("COM-test", Box::new(transport.clone()))
+        .unwrap();
+    transport.fail_next_write(std::io::Error::other("fixture neutral failure"));
+    let host = HostState::default();
+    host.attach_gateway(gateway.clone());
+    let failure = host.shutdown_drain().unwrap_err();
+    assert_eq!(failure.code.as_deref(), Some("DRAIN_FAILED"));
+    assert!(
+        failure.message.contains("fixture neutral failure"),
+        "{failure:?}"
+    );
+    assert!(gateway.controller_port().output().baud_rate.is_none());
+    assert_eq!(
+        host.request_core("main", "devices.connectEasyCon", json!({}))
+            .unwrap_err()
+            .code
+            .as_deref(),
+        Some("SHUTTING_DOWN")
+    );
+    host.shutdown_drain().unwrap();
+    assert_eq!(gateway.shutdown_drain().unwrap_err(), failure);
+}
+
+#[test]
+fn second_close_retries_recoverable_log_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    std::fs::write(&logs, "blocked by fixture").unwrap();
+    let mut options = GatewayOptions::new(dir.path(), dir.path());
+    options.synthetic.enabled = true;
+    let gateway = Arc::new(CoreGateway::new(options).unwrap());
+    let host = HostState::default();
+    host.attach_gateway(gateway.clone());
+    host.request_core("main", "logs.saveSettings", json!({"autoSave":true}))
+        .unwrap();
+    host.request_core(
+        "main",
+        "devices.connectEasyCon",
+        json!({"port":VIRTUAL_EASYCON_PORT}),
+    )
+    .unwrap();
+    assert_eq!(
+        host.shutdown_drain().unwrap_err().code.as_deref(),
+        Some("DRAIN_FAILED")
+    );
+    assert_eq!(
+        host.request_core("main", "devices.list", json!({}))
+            .unwrap_err()
+            .code
+            .as_deref(),
+        Some("SHUTTING_DOWN")
+    );
+    std::fs::remove_file(&logs).unwrap();
+    host.shutdown_drain().unwrap();
+    assert!(
+        logs.read_dir()
+            .unwrap()
+            .any(|item| std::fs::metadata(item.unwrap().path()).unwrap().len() > 0)
+    );
+}

@@ -163,7 +163,7 @@ flowchart TD
 ### 4.1 `frontend/`（React 桌面工作台）
 
 - 基于轻量级 `useSyncExternalStore` 订阅水位线状态切片；负责页面路由、预览画布缩放/平移与源像素坐标系的双向换算、未保存表单与框选草稿、基于 `etaMs` 的本地平滑倒计时插值、“正在停止”按钮锁定过渡态；
-- 设备/脚本页内提供随时可用鼠标直接点击按键与推摇杆的面板控件；开启“键盘控制”时联动呼出 `#/pad` 置顶状态浮窗；编辑框或下拉菜单打开期间向宿主同步布尔值 `isTypingInInput`。
+- 设备/脚本页内提供随时可用鼠标直接点击按键与推摇杆的面板控件；开启“键盘控制”时联动呼出 `#/pad` 置顶状态浮窗；宿主分别保存 DOM 文本编辑、IME 组合态和 React 模态阻塞，只要其中一项生效就抑制映射键。
 
 ### 4.2 `tauri-shell/`（超薄系统宿主外壳）
 
@@ -171,6 +171,8 @@ flowchart TD
 - **外观偏好** `zoomFactor`、窗口尺寸位置、`previewAlwaysOnTop`、`monitorCollapsed`、`monitorWidth` 由 `tauri-shell/` 持久化。
 - **薄系统桥接（`ShellBridge`）与宿主窄接口注入**：原生保存路径选择框 `pickSavePath`（导出大表前先选路径）、系统剪贴板文本写入、打开外部目录/链接、自更新安装器，并向 `notifier` 注入 Windows 原生 `ToastSink` 与 DPAPI `SecretCipher` 实现；
 - **预览协议** `bdsp-preview://` 提供 `live`、`pinned/<frameId>` 和 `draft/<draftId>` 的二进制图像。首条真机链路验证 WebView2 能持续刷新、读者退出能停止编码、换源后旧帧失效。`Arc<RawFrame>` 的共享范围是进程内读者，WebView 展示另计编码与传输耗时。
+- 主窗在正常关闭时原子保存正常窗口位置、尺寸及 DPI。显示器变化时按当前工作区恢复。手柄映射使用兼容 Electron 的数据目录文件 `controller-keymap.json`。
+- `live` 在交付 JPEG 时保留本代最近 12 张原帧。`X-Frame-Key` 是编辑接口使用的十进制帧号。`X-Frame-Seq` 用于显示排序。换源后，两种标识都须与新代匹配。
 - **唯一原生 `WH_KEYBOARD_LL` 键盘钩子（根治虚拟手柄双轨制与粘键 Bug）**：
   - 严禁使用网页 DOM `keydown` 控制手柄，严禁拉起外部 PowerShell/C# 子进程；在 `tauri-shell` 进程内直接读取硬件 `VK_CODE`（天然免疫中文输入法 `'Process'` 吞键问题），走唯一通道调用 `controller_port` 手动输入接口，并严格执行 `pyside6` 验证的三条硬约束：
   1. **控制、待机、关闭**。玩家从菜单、命令面板或工具页主动打开手柄，设备就绪且无任务占用时即进入控制态。控制和待机期间保留钩子。待机放行普通键，仍接收 `Esc` 与 `Ctrl+Esc`。浮窗关闭按钮、菜单关闭与 `Ctrl+Esc` 共用一次关闭操作，释放输入、停录一次并卸钩。录制自动显示浮窗只影响可见性。[归档待机用例](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/tests/test_windows_keyboard_hook.py#L333)

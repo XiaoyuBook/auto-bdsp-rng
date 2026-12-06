@@ -289,12 +289,40 @@ export function closeVirtualPad() {
   void api().request('controller.closeGamepad', {}).catch((err: unknown) => toast(errorText(err), 'error'));
 }
 
+async function showVirtualPad(enable: boolean) {
+  const source = api();
+  const wasOpen = state.ui.pad;
+  if (state.devices.easycon.status !== 'connected') {
+    if (enable) setUi({ pad: true });
+    return;
+  }
+  let opened = false;
+  try {
+    const result = await source.request('controller.openGamepad', {});
+    if (!result.open) throw new Error('未能打开手柄窗口。');
+    opened = true;
+    if (backend !== source) return;
+    const keyboard = result.keyboard ?? state.controllerKeyboard;
+    if (enable && state.devices.easycon.status === 'connected' && !controllerOccupied(state)
+      && keyboard?.available !== false && !keyboard?.enabled) {
+      await syncControllerKeyboard(true);
+    }
+    if (backend === source) setUi({ pad: true });
+  } catch (error) {
+    if (backend !== source) return;
+    setUi({ pad: wasOpen });
+    if (opened && !wasOpen) await source.request('controller.closeGamepad', {}).catch(() => {});
+    throw error;
+  }
+}
+
 export function openVirtualPad() {
-  setUi({ pad: true });
-  if (state.devices.easycon.status !== 'connected') return;
-  void api().request('controller.openGamepad', {}).catch((err: unknown) => toast(errorText(err), 'error'));
-  if (controllerOccupied(state) || state.controllerKeyboard?.available === false || state.controllerKeyboard?.enabled) return;
-  void syncControllerKeyboard(true).catch((err: unknown) => toast(errorText(err), 'error'));
+  return showVirtualPad(true).catch((err: unknown) => toast(errorText(err), 'error'));
+}
+
+// 自动显示仅创建窗口，保留原有键盘接管状态。
+export function showRecordingPad() {
+  return showVirtualPad(false);
 }
 
 export function toggleVirtualPad() {

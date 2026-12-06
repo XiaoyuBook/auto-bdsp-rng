@@ -717,46 +717,14 @@ export function VirtualPad() {
   const deviceConnected = useStore((s) => s.devices.easycon.status === 'connected');
   const keyboard = useStore((s) => s.controllerKeyboard);
   const blockTyping = useStore(s => Boolean(s.ui.modal || s.ui.popover || s.framing));
-  const editingContext = useRef(blockTyping);
-  editingContext.current = blockTyping;
-  const refreshEditing = useRef<(() => void) | undefined>();
+  const pendingEditorState = useRef(Promise.resolve());
   useEffect(() => {
-    if (!isTauri) return;
-    let composing = false;
-    let disposed = false;
-    let pending = Promise.resolve();
-    const report = () => {
-      if (disposed) return;
-      const el = document.activeElement;
-      const typing = document.hasFocus() && (composing || editingContext.current || (el instanceof HTMLElement && (
-        el.isContentEditable || el.matches('textarea, select, input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]):not([type=range]), [role=textbox]')
-      )));
-      // 按焦点与 IME 事件的先后顺序上报。否则延迟的失焦消息可能解除新输入框的抑制。
-      pending = pending.then(() => disposed ? undefined : api().request('controller.setTypingInInput', { typing })).catch(() => {});
-    };
-    const start = () => { composing = true; report(); };
-    const end = () => { composing = false; report(); };
-    const blur = () => { composing = false; queueMicrotask(report); };
-    const refresh = () => queueMicrotask(report);
-    refreshEditing.current = refresh;
-    document.addEventListener('focusin', refresh, true);
-    document.addEventListener('focusout', refresh, true);
-    document.addEventListener('compositionstart', start, true);
-    document.addEventListener('compositionend', end, true);
-    window.addEventListener('focus', refresh);
-    window.addEventListener('blur', blur);
-    return () => {
-      disposed = true;
-      refreshEditing.current = undefined;
-      document.removeEventListener('focusin', refresh, true);
-      document.removeEventListener('focusout', refresh, true);
-      document.removeEventListener('compositionstart', start, true);
-      document.removeEventListener('compositionend', end, true);
-      window.removeEventListener('focus', refresh);
-      window.removeEventListener('blur', blur);
-    };
-  }, []);
-  useEffect(() => { refreshEditing.current?.(); }, [blockTyping]);
+    if (!isTauri || !connected) return;
+    // DOM 焦点和输入法由宿主探针独立报告。React 只上报自己的模态状态。
+    pendingEditorState.current = pendingEditorState.current
+      .then(() => api().request('controller.setTypingInInput', { typing: blockTyping }))
+      .catch(() => {});
+  }, [blockTyping, connected]);
   useEffect(() => {
     if (!connected) return;
     void syncControllerKeyboard().catch((err: unknown) => toast(errorText(err), 'error'));

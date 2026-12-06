@@ -4,11 +4,19 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window,
-    WindowEvent, async_runtime,
+    AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, Window, WindowEvent, async_runtime,
 };
 
-use super::host_commands::HostState;
+use windows::Win32::{
+    Foundation::{GetLastError, SetLastError, WIN32_ERROR},
+    UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SW_SHOWNOACTIVATE, SetWindowLongPtrW, ShowWindow,
+        WS_EX_NOACTIVATE,
+    },
+};
+
+use super::{host_commands::HostState, preferences::PreferencesStore};
 
 /// 主窗口标签。
 pub const MAIN: &str = "main";
@@ -44,11 +52,72 @@ pub struct PreviewPatch {
     pub show_overlay: Option<bool>,
 }
 
+/// 主窗正常状态的外框位置和客户区尺寸，均为物理像素。
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+pub(crate) struct MainGeometry {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    scale: f64,
+}
+
+impl MainGeometry {
+    pub(crate) fn valid(&self) -> bool {
+        self.width > 0 && self.height > 0 && (0.5..=10.0).contains(&self.scale)
+    }
+
+    fn fit(
+        self,
+        area: &tauri::PhysicalRect<i32, u32>,
+        scale: f64,
+        chrome: PhysicalSize<u32>,
+        reset_position: bool,
+    ) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
+        let ratio = scale / self.scale;
+        let fit_axis = |inner: u32, decoration: u32, span: u32, start: i32, saved: i32| {
+            let inner = ((f64::from(inner) * ratio).round() as u32)
+                .clamp(1, span.saturating_sub(decoration).max(1));
+            let spare = span.saturating_sub(inner.saturating_add(decoration));
+            let end = start.saturating_add_unsigned(spare);
+            let position = if reset_position {
+                start.saturating_add_unsigned(spare / 2)
+            } else {
+                saved.clamp(start, end)
+            };
+            (position, inner)
+        };
+        let (x, width) = fit_axis(
+            self.width,
+            chrome.width,
+            area.size.width,
+            area.position.x,
+            self.x,
+        );
+        let (y, height) = fit_axis(
+            self.height,
+            chrome.height,
+            area.size.height,
+            area.position.y,
+            self.y,
+        );
+        (
+            PhysicalPosition::new(x, y),
+            PhysicalSize::new(width, height),
+        )
+    }
+}
+
+fn pad_ex_style(style: isize) -> isize {
+    style | WS_EX_NOACTIVATE.0 as isize
+}
+
 /// 窗口偏好及当前拖动基点。窗口对象仍由 Tauri 维护。
 #[derive(Default)]
 pub struct Windows {
     preferences: Mutex<PreviewPreferences>,
     drag_origin: Mutex<Option<(String, PhysicalPosition<i32>)>>,
+    normal_geometry: Mutex<Option<MainGeometry>>,
 }
 
 impl Windows {
@@ -85,9 +154,18 @@ impl Windows {
             .iter()
             .find(|config| config.label == MAIN)
             .expect("Tauri 配置必须包含主窗口");
-        WebviewWindowBuilder::from_config(app, config)?
+        let window = WebviewWindowBuilder::from_config(app, config)?
+            .visible(false)
             .initialization_script(INPUT_SCRIPT)
-            .build()
+            .build()?;
+        let host = app.state::<HostState>();
+        match host.prefs().main_geometry() {
+            Ok(Some(saved)) => restore_main_geometry(&window, saved)?,
+            Ok(None) => {}
+            Err(error) => eprintln!("恢复主窗位置失败：{error}"),
+        }
+        window.show()?;
+        Ok(window)
     }
 
     /// 在窗口线程打开或恢复独立预览，沿用会话置顶偏好。
@@ -123,6 +201,8 @@ impl Windows {
                         .skip_taskbar(true)
                         .resizable(false)
                         .focused(false)
+                        .focusable(false)
+                        .transparent(true)
                         .visible(false)
                         .initialization_script(INPUT_SCRIPT)
                         .build()?;
@@ -130,8 +210,59 @@ impl Windows {
                 window
             }
         };
-        window.show()?;
+        let hwnd = window.hwnd()?;
+        // SAFETY: HWND 来自当前 Tauri 窗口，调用发生在其拥有线程。0 是可用的旧样式值。
+        unsafe {
+            SetLastError(WIN32_ERROR(0));
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if style == 0 && GetLastError().0 != 0 {
+                return Err(tauri::Error::Io(std::io::Error::last_os_error()));
+            }
+            if pad_ex_style(style) != style {
+                SetLastError(WIN32_ERROR(0));
+                if SetWindowLongPtrW(hwnd, GWL_EXSTYLE, pad_ex_style(style)) == 0
+                    && GetLastError().0 != 0
+                {
+                    return Err(tauri::Error::Io(std::io::Error::last_os_error()));
+                }
+            }
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
         Ok(window)
+    }
+
+    /// 移动/缩放只缓存正常位置，正常关窗再原子刷盘，避开窗口拖动期间的磁盘写入。
+    pub(crate) fn track_main_geometry(&self, window: &WebviewWindow) {
+        if !matches!(window.is_maximized(), Ok(false))
+            || !matches!(window.is_minimized(), Ok(false))
+        {
+            return;
+        }
+        if let (Ok(pos), Ok(size), Ok(scale)) = (
+            window.outer_position(),
+            window.inner_size(),
+            window.scale_factor(),
+        ) {
+            let next = MainGeometry {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+                scale,
+            };
+            if next.valid() {
+                *self.normal_geometry.lock().unwrap() = Some(next);
+            }
+        }
+    }
+
+    pub(crate) fn save_main_geometry(&self, window: &WebviewWindow, prefs: &PreferencesStore) {
+        self.track_main_geometry(window);
+        if let Some(geometry) = *self.normal_geometry.lock().unwrap()
+            && let Err(error) = prefs.save_main_geometry(&geometry)
+        {
+            eprintln!("保存主窗位置失败：{error}");
+        }
     }
 
     /// 在窗口线程移动浮窗。带 `drag_id` 时 `(dx,dy)` 是相对此次拖动起点的屏幕逻辑像素，无 ID 为相对当前窗位置。
@@ -188,6 +319,31 @@ impl Windows {
     }
 }
 
+fn restore_main_geometry(window: &WebviewWindow, saved: MainGeometry) -> tauri::Result<()> {
+    let monitor = window.available_monitors()?.into_iter().find(|monitor| {
+        let area = monitor.work_area();
+        let x = i64::from(saved.x) - i64::from(area.position.x);
+        let y = i64::from(saved.y) - i64::from(area.position.y);
+        (0..i64::from(area.size.width)).contains(&x)
+            && (0..i64::from(area.size.height)).contains(&y)
+    });
+    let reset = monitor.is_none();
+    if let Some(monitor) = monitor.or(window.primary_monitor()?) {
+        let outer = window.outer_size()?;
+        let inner = window.inner_size()?;
+        let ratio = monitor.scale_factor() / window.scale_factor()?;
+        let chrome = PhysicalSize::new(
+            (f64::from(outer.width.saturating_sub(inner.width)) * ratio).ceil() as u32,
+            (f64::from(outer.height.saturating_sub(inner.height)) * ratio).ceil() as u32,
+        );
+        let (position, size) =
+            saved.fit(monitor.work_area(), monitor.scale_factor(), chrome, reset);
+        window.set_position(position)?;
+        window.set_size(size)?;
+    }
+    Ok(())
+}
+
 fn restore(window: &WebviewWindow) -> tauri::Result<()> {
     window.show()?;
     if window.is_minimized()? {
@@ -223,6 +379,15 @@ pub(crate) fn handle_event(window: &Window, event: &WindowEvent) {
     };
     let label = window.label();
     match event {
+        WindowEvent::Moved(_)
+        | WindowEvent::Resized(_)
+        | WindowEvent::ScaleFactorChanged { .. }
+            if label == MAIN =>
+        {
+            if let Some(window) = app.get_webview_window(MAIN) {
+                host.track_main_geometry(&window);
+            }
+        }
         WindowEvent::Focused(focused) => host.focus(app, label, *focused),
         WindowEvent::CloseRequested { api, .. } if label == PREVIEW => {
             api.prevent_close();
@@ -246,4 +411,57 @@ pub(crate) fn handle_event(window: &Window, event: &WindowEvent) {
 #[cfg(windows)]
 pub(crate) fn native_window(app: &AppHandle, label: &str) -> Option<isize> {
     Some(app.get_webview_window(label)?.hwnd().ok()?.0 as isize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn main_geometry_round_trips_and_clamps_to_primary_work_area_after_dpi_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = PreferencesStore::load(dir.path()).unwrap();
+        let geometry = MainGeometry {
+            x: -1600,
+            y: 200,
+            width: 1440,
+            height: 1000,
+            scale: 2.0,
+        };
+        prefs.save_main_geometry(&geometry).unwrap();
+        let saved = PreferencesStore::load(dir.path())
+            .unwrap()
+            .main_geometry()
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved, geometry);
+        let second = tauri::PhysicalRect {
+            position: PhysicalPosition::new(-1920, 0),
+            size: PhysicalSize::new(1920, 1200),
+        };
+        let chrome = PhysicalSize::new(20, 40);
+        assert_eq!(
+            saved.fit(&second, 2.0, chrome, false),
+            (
+                PhysicalPosition::new(-1600, 160),
+                PhysicalSize::new(1440, 1000)
+            )
+        );
+        let primary = tauri::PhysicalRect {
+            position: PhysicalPosition::new(0, 32),
+            size: PhysicalSize::new(800, 600),
+        };
+        assert_eq!(
+            saved.fit(&primary, 1.25, chrome, true),
+            (PhysicalPosition::new(0, 32), PhysicalSize::new(780, 560))
+        );
+    }
+
+    #[test]
+    fn pad_style_sets_no_activate_and_preserves_existing_extended_styles() {
+        let other = 0x0000_0088;
+        let style = pad_ex_style(other);
+        assert_eq!(style, other | 0x0800_0000);
+        assert_eq!(pad_ex_style(style), style);
+    }
 }

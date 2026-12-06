@@ -52,3 +52,20 @@ cargo run --manifest-path tauri-shell/Cargo.toml -- --synthetic --data-dir '.\�
 - 主窗、独立预览和手柄浮窗按各自的权限白名单调用宿主命令。剪贴板和打开文件分别使用 `host.writeClipboard` 与 `host.pickFile`。文件框取消返回 JSON `null`。网关保存框在打开期间阻止键盘手柄误触。
 - Windows 预览地址使用 `http://bdsp-preview.localhost/live/<generation>`、`frame/<generation>/<frameId>`、`pinned/<generation>/<frameId>` 或 `draft/<draftId>`。`live` 和 `frame` 返回 JPEG，`pinned` 和 `draft` 返回 PNG。视频帧响应包含 `X-Frame-Seq` 与 `X-Stream-Gen`。打开或重连会改变视频代数，旧代定格返回 `409 FRAME_EXPIRED`。模板草稿由核心编辑会话管理。
 - 主窗关闭触发网关排空。排空失败时主窗保留并显示错误，硬件任务准入保持关闭。更新偏好保存在数据目录。当前 Tauri 构建尚未接入经签名的更新源，安装入口会返回 `UPDATE_UNAVAILABLE`，可从发行页手动获取更新。
+
+
+### 离线部署 OCR
+
+`ocr/` 文件夹的查找顺序为应用可写数据目录、Tauri 只读资源目录、可执行文件同级目录。每个位置需提供同一套 `det.onnx`、`rec.onnx`、`dict.txt` 和 `onnxruntime.dll`。缺失或初始化失败可在「日志」查看。未配置 OCR 时仍可正常打开界面与使用不依赖 OCR 的流程。TID 可在任务配置中独立开启识别校验。
+
+1. 从 [OCR 清单](resources/ocr-manifest.json) 的固定版本地址下载两份 Apache-2.0 模型。分别重命名为 `det.onnx` 和 `rec.onnx`，使用 PowerShell `Get-FileHash -Algorithm SHA256` 核对清单哈希。
+2. 在能联网的准备机安装 Python 的 `onnx` 包。从 `rec.onnx` 提取 UTF-8 字典并校验，保留原有字节与换行。
+
+   ```powershell
+   python -c "from pathlib import Path; import onnx; model = onnx.load('rec.onnx'); Path('dict.txt').write_bytes(next(item.value for item in model.metadata_props if item.key == 'character').encode('utf-8'))"
+   Get-FileHash -Algorithm SHA256 dict.txt
+   ```
+
+3. 按清单下载官方 Windows x64 CPU 运行时，解压 `lib/onnxruntime.dll`。使用 DirectML 发行版时同时放置它所需的 `DirectML.dll`。将所需文件复制到离线机器的任一候选 `ocr/` 目录，重新启动桌面版，再用实际采集画面检查识别。
+
+键位使用兼容 Electron 的 `controller-keymap.json`。主窗在正常关闭时保存位置和大小，重启会按当前显示器工作区和 DPI 进行恢复。排空首次失败保留告警和窗口，再次关闭会尝试恢复日志刷盘。设备及后台任务已释放后，可以确认退出。初次归中失败仍保留在排空结果中。

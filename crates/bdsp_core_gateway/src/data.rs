@@ -517,6 +517,18 @@ impl CoreGateway {
         }
     }
 
+    /// 重试打开日志或完成 `flush`/`sync_all`。曾经部分写入的文件不能盲目重放。
+    pub(crate) fn retry_shutdown_flush(&self) -> Result<bool, GatewayError> {
+        if let Some(log) = self.data.log.lock().unwrap().as_mut() {
+            if log.write_error.is_some() && log.file.is_some() {
+                return Ok(false);
+            }
+            log.write_error = None;
+        }
+        self.flush_logs()?;
+        Ok(true)
+    }
+
     pub(crate) fn flush_logs(&self) -> Result<(), GatewayError> {
         self.persist_logs();
         self.logs.flush().map_err(GatewayError::from_error)?;

@@ -10,7 +10,7 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use controller_port::{
@@ -366,7 +366,7 @@ impl HookGate {
 
 struct Producer {
     gate: Arc<HookGate>,
-    origin: Instant,
+    now_ms: fn() -> u64,
     down_epoch: [u64; KEYS],
 }
 
@@ -440,6 +440,12 @@ impl Producer {
         true
     }
 
+    fn offer_observed(&mut self, mut key: NativeKey) -> bool {
+        // 原生回调与页内输入使用同一个进程时钟，创建新钩子不会改变时间原点。
+        key.at_ms = (self.now_ms)();
+        self.offer(key)
+    }
+
     fn hardware(&mut self, vk: u8, down: bool) -> bool {
         // 仅查询已映射按键及必要的修饰键。其他应用的输入与未配置的键均不入队。
         let configured = vk == ESC
@@ -453,10 +459,10 @@ impl Producer {
         let foreground = foreground_window();
         let in_scope = foreground != 0 && foreground == self.gate.hwnd.load(Acquire);
         let modifiers = in_scope && down && self.down_epoch[usize::from(vk)] == 0;
-        self.offer(NativeKey {
+        self.offer_observed(NativeKey {
             vk,
             down,
-            at_ms: self.origin.elapsed().as_millis() as u64,
+            at_ms: 0,
             shifted: modifiers && key_down(0x10),
             ctrl: modifiers && key_down(0x11),
             other_modifier: modifiers && (key_down(0x12) || key_down(0x5B) || key_down(0x5C)),
@@ -518,7 +524,7 @@ unsafe extern "system" fn hook_proc(code: i32, message: WPARAM, detail: LPARAM) 
 
 fn run_hook(
     gate: Arc<HookGate>,
-    origin: Instant,
+    now_ms: fn() -> u64,
     ready: mpsc::SyncSender<Result<u32, KeyboardHookError>>,
 ) {
     // SAFETY: 消息队列与定时器仅属于当前线程，钩子回调常驻可执行模块，卸载也在此线程执行。
@@ -547,7 +553,7 @@ fn run_hook(
         PRODUCER.with(|slot| {
             *slot.borrow_mut() = Some(Producer {
                 gate: Arc::clone(&gate),
-                origin,
+                now_ms,
                 down_epoch: [0; KEYS],
             });
         });
@@ -908,22 +914,20 @@ impl KeyboardHook {
     /// 创建原生消息队列、安装钩子并启动分发线程。初始关闭，未附加控制器。
     /// 安装失败或重复安装返回错误，已启动的线程会被回收。
     pub fn start(actions: KeyboardActions) -> Result<Self, KeyboardHookError> {
-        Self::start_at(actions, Instant::now())
-    }
-
-    /// 与 `start` 一致，输入观察时间使用宿主共享的单调原点，单位毫秒。
-    pub fn start_at(actions: KeyboardActions, origin: Instant) -> Result<Self, KeyboardHookError> {
         if INSTALLED.swap(true, Ordering::AcqRel) {
             return Err(KeyboardHookError::AlreadyInstalled);
         }
-        let result = Self::start_threads(actions, origin);
+        let result = Self::start_threads(actions, video_hub::monotonic_ms);
         if result.is_err() {
             INSTALLED.store(false, Release);
         }
         result
     }
 
-    fn start_threads(actions: KeyboardActions, origin: Instant) -> Result<Self, KeyboardHookError> {
+    fn start_threads(
+        actions: KeyboardActions,
+        now_ms: fn() -> u64,
+    ) -> Result<Self, KeyboardHookError> {
         let gate = Arc::new(HookGate::new());
         let dispatch = Arc::new(Mutex::new(Dispatch::new(Arc::clone(&gate))));
         let (tx, rx) = mpsc::sync_channel(1);
@@ -931,7 +935,7 @@ impl KeyboardHook {
             let gate = Arc::clone(&gate);
             thread::Builder::new()
                 .name("bdsp-keyboard-win32".into())
-                .spawn(move || run_hook(gate, origin, tx))
+                .spawn(move || run_hook(gate, now_ms, tx))
                 .map_err(KeyboardHookError::Thread)?
         };
         let thread_id = match rx.recv() {
@@ -1092,6 +1096,7 @@ impl Drop for KeyboardHook {
 mod tests {
     use super::*;
     use controller_port::{MockEasyConTransport, SwitchReport};
+    use std::time::Instant;
 
     const APP: isize = 42;
 
@@ -1117,7 +1122,7 @@ mod tests {
                 transport,
                 input: Producer {
                     gate,
-                    origin: Instant::now(),
+                    now_ms: video_hub::monotonic_ms,
                     down_epoch: [0; KEYS],
                 },
             }
@@ -1157,6 +1162,103 @@ mod tests {
             );
             assert_eq!(self.transport.reports().last(), Some(report));
         }
+    }
+
+    #[test]
+    fn recording_preserves_native_and_page_edges_after_reopening() {
+        use arbiter::VirtualClock;
+        use bdsp_core_gateway::{CoreGateway, GatewayOptions};
+        use std::sync::atomic::AtomicU64;
+
+        static NATIVE_MS: AtomicU64 = AtomicU64::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(VirtualClock::default());
+        let mut options = GatewayOptions::new(dir.path(), dir.path());
+        options.clock = Some(clock.clone());
+        let core = CoreGateway::new(options).unwrap();
+        let port = core.controller_port();
+        let transport = MockEasyConTransport::new();
+        port.connect_with("COM-test", Box::new(transport.clone()))
+            .unwrap();
+        let events = core.subscribe_events();
+        let request = |cmd, payload| core.request(cmd, payload).unwrap();
+        for (generation, opening) in [(1, 60_000), (2, 120_000)] {
+            clock.advance_to(opening);
+            let mut f = Fixture::new();
+            f.state.replace_port(Some(port.clone()));
+            f.state.set_mode(Enabled, APP).unwrap();
+            f.input.now_ms = || NATIVE_MS.load(Acquire);
+            core.gamepad_opened(generation);
+            let start = opening + 1_000;
+            clock.advance_to(start);
+            request("scripts.record", serde_json::json!({"action": "start"}));
+            let report_count = transport.reports().len();
+            let mut lines = Vec::new();
+            for (offset, down, native) in [
+                (10, true, true),
+                (20, true, false),
+                (30, false, true),
+                (40, false, false),
+            ] {
+                clock.advance_to(start + offset);
+                if native {
+                    NATIVE_MS.store(start + offset, Release);
+                    assert!(f.input.offer_observed(NativeKey {
+                        vk: b'L',
+                        down,
+                        at_ms: 0,
+                        shifted: false,
+                        ctrl: false,
+                        other_modifier: false,
+                        already_down: false,
+                        foreground: APP,
+                    }));
+                    let edge = f.state.gate.edges.pop().unwrap();
+                    assert_eq!(edge.at_ms, start + offset);
+                    f.state.process(edge, APP);
+                } else {
+                    request(
+                        "controller.key",
+                        serde_json::json!({"key": "B", "pressed": down}),
+                    );
+                }
+                loop {
+                    let event = events.recv_timeout(Duration::from_secs(2)).unwrap().event;
+                    if event["type"] == "script.recorded" {
+                        lines.extend(
+                            event["lines"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|line| line.as_str().unwrap().to_owned()),
+                        );
+                        break;
+                    }
+                }
+            }
+            assert_eq!(
+                lines,
+                [
+                    "WAIT 10", "A DOWN", "WAIT 10", "B DOWN", "WAIT 10", "A UP", "WAIT 10", "B UP"
+                ]
+            );
+            let reports = transport.reports();
+            assert_eq!(
+                reports[report_count..]
+                    .iter()
+                    .map(|report| report.buttons.clone())
+                    .collect::<Vec<_>>(),
+                [
+                    vec![SwitchButton::A],
+                    vec![SwitchButton::B, SwitchButton::A],
+                    vec![SwitchButton::B],
+                    vec![]
+                ]
+            );
+            core.gamepad_closed(generation);
+            f.state.set_mode(Closed, APP).unwrap();
+        }
+        core.shutdown_drain().unwrap();
     }
 
     #[test]
