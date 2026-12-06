@@ -1,4 +1,22 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "bundle": { "active": true, "targets": ["nsis"] }
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "resources": {
+      "target/windows-package/resources/ocr/det.onnx": "ocr/det.onnx",
+      "target/windows-package/resources/ocr/rec.onnx": "ocr/rec.onnx",
+      "target/windows-package/resources/ocr/dict.txt": "ocr/dict.txt",
+      "target/windows-package/resources/ocr/onnxruntime.dll": "ocr/onnxruntime.dll",
+      "target/windows-package/resources/ocr/onnxruntime_providers_shared.dll": "ocr/onnxruntime_providers_shared.dll",
+      "target/windows-package/resources/ocr/RapidOCR-LICENSE.txt": "ocr/RapidOCR-LICENSE.txt",
+      "target/windows-package/resources/ocr/RapidOCR-MODEL-LICENSES.md": "ocr/RapidOCR-MODEL-LICENSES.md",
+      "target/windows-package/resources/ocr/ONNXRuntime-LICENSE.txt": "ocr/ONNXRuntime-LICENSE.txt",
+      "target/windows-package/resources/ocr/ONNXRuntime-ThirdPartyNotices.txt": "ocr/ONNXRuntime-ThirdPartyNotices.txt",
+      "target/windows-package/resources/crt/msvcp140.dll": "msvcp140.dll",
+      "target/windows-package/resources/crt/msvcp140_1.dll": "msvcp140_1.dll",
+      "target/windows-package/resources/crt/vcruntime140.dll": "vcruntime140.dll",
+      "target/windows-package/resources/crt/vcruntime140_1.dll": "vcruntime140_1.dll"
+    }
+  }
 }

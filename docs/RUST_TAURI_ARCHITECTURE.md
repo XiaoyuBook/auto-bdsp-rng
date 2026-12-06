@@ -417,6 +417,8 @@ flowchart TD
 
 ### Phase 5 · 分发验收与切换
 
+Windows x64 候选包由 `scripts/package-tauri-windows.ps1` 生成，交付便携 ZIP 和 NSIS 安装包。两种包使用同一份资源映射，随包部署锁定的 PP-OCRv6 small 模型、字典、CPU 版 ONNX Runtime 和 Windows 加载依赖。[构建与资源说明](../tauri-shell/README.md#windows-x64-发布打包)
+
 迁移直接在 `main` 开发。夜间从干净检出构建 Windows x64 候选包，用回放源和虚拟串口启动包内应用，验证实际玩家入口。将已验提交普通推送到 `origin/main`，交付该提交号、PowerShell 构建及启动命令、模型与资源获取方式、回放入口和包位置。跨机实机操作单给出设备条件、步骤、预期现象和日志位置。用户次日用同一提交做 M3，补验 MSMF、DirectShow、WGC、实体 EasyCon 和真实任务。包内离线验收覆盖的中文及空格路径、旧配置导入、关窗和更新结果随提交保留。
 
 **旧版归档与回退**。用 `archive/electron-cpp` 一起保存能配套构建的 Electron 桌面版和 C++ 原生运行时。迁移前源码基线为 `35b8388e69517b87542e68e878bf9cef8361917b`。归档含该版 React 源码、桌面胶水、测试、构建脚本、依赖锁、许可和 `desktop/runtime-patches/`。外部 `auto-poke-rng` 按归档构建工作流固定到 `da08804018bc4343635bb04756c282c92650f880`。从独立检出验证能取得该提交、还原 BDSP 补丁并调用原构建入口。已有的 `archive/pyside6` 继续作为独立行为基线。[旧版构建入口](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/35b8388e69517b87542e68e878bf9cef8361917b/.github/workflows/build-windows-test.yml#L19)

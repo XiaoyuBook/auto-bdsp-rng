@@ -17,6 +17,18 @@
       "sha256": "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884"
     }
   ],
+  "modelNotices": [
+    {
+      "file": "RapidOCR-LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/RapidAI/RapidOCR/v3.9.2/LICENSE",
+      "sha256": "3e0af25fdd06aa9586ae97adb00ea927ebe5a3805ac77d2d3a81ce5f55693333"
+    },
+    {
+      "file": "RapidOCR-MODEL-LICENSES.md",
+      "url": "https://raw.githubusercontent.com/RapidAI/RapidOCR/v3.10.0/python/MODEL_LICENSES.md",
+      "sha256": "c5fd0e8603d3df743355b546121e6fe0f4ef8ff455c5a85c1681fd3ae520e153"
+    }
+  ],
   "dictionary": {
     "file": "dict.txt",
     "source": "rec.onnx metadata_props.character (UTF-8, exact bytes)",
@@ -24,8 +36,16 @@
   },
   "runtime": {
     "file": "onnxruntime.dll",
-    "source": "https://github.com/microsoft/onnxruntime/releases/tag/v1.30.0",
-    "archive": "onnxruntime-win-x64-1.30.0.zip",
+    "source": "https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.30.0",
+    "archive": "microsoft.ml.onnxruntime.1.30.0.nupkg",
+    "url": "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.30.0/microsoft.ml.onnxruntime.1.30.0.nupkg",
+    "sha256": "30df119bd9164eaa187666d93147448fdd4a9a1a3caf83f1505daf7af2d1c5d2",
+    "entries": {
+      "runtimes/win-x64/native/onnxruntime.dll": "onnxruntime.dll",
+      "runtimes/win-x64/native/onnxruntime_providers_shared.dll": "onnxruntime_providers_shared.dll",
+      "LICENSE": "ONNXRuntime-LICENSE.txt",
+      "ThirdPartyNotices.txt": "ONNXRuntime-ThirdPartyNotices.txt"
+    },
     "license": "MIT",
     "minimumApiVersion": 24
   }

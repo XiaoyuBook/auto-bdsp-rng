@@ -13,18 +13,18 @@ cargo build --manifest-path tauri-shell/Cargo.toml --release
 
 默认 Tauri 配置嵌入 `../frontend/dist` 的 React 静态产物。前端有修改时重新执行 npm 构建，再构建宿主。`cargo build --release` 在 `tauri-shell/target/release/` 生成 `tauri-shell.exe` 和随包资源，设置了 `CARGO_TARGET_DIR` 时在对应目标目录下查找。可执行文件旁保留 `script/`、`data/bdsp-starter/` 和 `config/`，也保留构建生成的运行时文件。`config/configs/` 内的预设 JSON 来自固定版本的 Project_Xs 子模块（不再携带上游 PNG 模板与 LICENSE，玩家可直接在界面截取自己的睁眼模板）。
 
-需要 NSIS 候选包时，先完成上述前端构建和子模块初始化，再在 `tauri-shell` 目录调用 Tauri 2 CLI。
+## Windows x64 发布打包
+
+从仓库根目录执行以下命令。打包需要联网，并要求 Visual Studio Build Tools 提供 x64 MSVC 和配套的 VC Redistributable 文件。
 
 ```powershell
-Push-Location tauri-shell
-try {
-    cargo tauri build --config tauri.nsis.conf.json
-} finally {
-    Pop-Location
-}
+git submodule update --init third_party/Project_Xs_CHN
+.\scripts\package-tauri-windows.ps1
 ```
 
-NSIS 候选包位于目标目录下的 `release/bundle/nsis/`。现有 `--config tauri.frontend.conf.json` 参数也使用同一份静态前端。安装器、更新签名以及跨机运行需单独验收。
+脚本按 [OCR 清单](resources/ocr-manifest.json) 下载并校验模型、运行时和许可文件，验证仓内字典的 SHA-256，构建前端并临时调用 Tauri CLI 2.13.0。下载文件缓存在 `tauri-shell/target/windows-package/downloads/`，校验通过即可复用。成功构建后，脚本会打印 `tauri-shell/target/windows-package/artifacts/` 下本次便携 ZIP 和 NSIS 安装包的路径与字节数。
+
+两种发布包共用 `tauri.nsis.conf.json` 的资源映射。程序同级的 `ocr/` 包含 PP-OCRv6 small 模型、字典、Windows x64 CPU 版 ONNX Runtime 及其配套文件和许可说明。依赖的 x64 VC Redistributable DLL 放在可执行文件同级。便携版需完整解压后启动 `tauri-shell.exe`。安装器、更新签名、无开发环境的 Windows 跨机运行以及实机采集画面仍需单独验收。
 
 ## 启动与无外设验收
 
@@ -44,7 +44,7 @@ cargo run --manifest-path tauri-shell/Cargo.toml -- --synthetic --data-dir '.\�
 
 在设备列表连接「测试彩条 · 实时眨眼模拟 (Synthetic)」和 `VIRTUAL-EASYCON`。观察预览帧更新并试用定格、继续预览和独立预览。默认主角时序可在 `(904, 488, 16, 16)` 选择睁眼模板，用相同大小的 ROI、阈值 `0.85` 和 `npc=0` 测 Seed。虚拟串口的报告可在 `easycon` 调试日志中查看。
 
-宿主依次在 Tauri 资源目录、可执行文件同级目录和开发工作区查找 `script/` 与 Project_Xs 只读配置。脚本目录缺失会中止启动。旧配置可缺省，用户配置仍保存在数据目录。可选 OCR 模型和 ONNX Runtime 由网关从数据目录的 `ocr/` 加载，Windows 下需要 `det.onnx`、`rec.onnx`、`dict.txt` 和 `onnxruntime.dll`。模型、真实采集卡、实体手柄、中文输入法组合态和跨显示器切窗均需在交互式 Windows 桌面验收。
+宿主依次在 Tauri 资源目录、可执行文件同级目录和开发工作区查找 `script/` 与 Project_Xs 只读配置。脚本目录缺失会中止启动。旧配置可缺省，用户配置仍保存在数据目录。真实采集卡、实体手柄、中文输入法组合态和跨显示器切窗需在交互式 Windows 桌面验收。
 
 ## 前端与服务接线
 
@@ -54,19 +54,11 @@ cargo run --manifest-path tauri-shell/Cargo.toml -- --synthetic --data-dir '.\�
 - 主窗关闭触发网关排空。排空失败时主窗保留并显示错误，硬件任务准入保持关闭。更新偏好保存在数据目录。当前 Tauri 构建尚未接入经签名的更新源，安装入口会返回 `UPDATE_UNAVAILABLE`，可从发行页手动获取更新。
 
 
-### 离线部署 OCR
+### OCR 资源加载
 
-`ocr/` 文件夹的查找顺序为应用可写数据目录、Tauri 只读资源目录、可执行文件同级目录。每个位置需提供同一套 `det.onnx`、`rec.onnx`、`dict.txt` 和 `onnxruntime.dll`。缺失或初始化失败可在「日志」查看。未配置 OCR 时仍可正常打开界面与使用不依赖 OCR 的流程。TID 可在任务配置中独立开启识别校验。
+`ocr/` 文件夹的查找顺序为应用可写数据目录、Tauri 只读资源目录、可执行文件同级目录。每个位置需提供同一套 `det.onnx`、`rec.onnx`、`dict.txt` 和 `onnxruntime.dll`。默认发布包完成部署，开发者可在应用数据目录提供兼容的模型和运行库。缺失或初始化失败可在「日志」查看。TID 可在任务配置中独立开启识别校验。
 
-1. 从 [OCR 清单](resources/ocr-manifest.json) 的固定版本地址下载两份 Apache-2.0 模型。分别重命名为 `det.onnx` 和 `rec.onnx`，使用 PowerShell `Get-FileHash -Algorithm SHA256` 核对清单哈希。
-2. 在能联网的准备机安装 Python 的 `onnx` 包。从 `rec.onnx` 提取 UTF-8 字典并校验，保留原有字节与换行。
-
-   ```powershell
-   python -c "from pathlib import Path; import onnx; model = onnx.load('rec.onnx'); Path('dict.txt').write_bytes(next(item.value for item in model.metadata_props if item.key == 'character').encode('utf-8'))"
-   Get-FileHash -Algorithm SHA256 dict.txt
-   ```
-
-3. 按清单下载官方 Windows x64 CPU 运行时，解压 `lib/onnxruntime.dll`。使用 DirectML 发行版时同时放置它所需的 `DirectML.dll`。将所需文件复制到离线机器的任一候选 `ocr/` 目录，重新启动桌面版，再用实际采集画面检查识别。
+仓内 `resources/ocr-dict.txt` 为锁定识别模型的 `metadata_props.character` 原始 UTF-8 字节。Windows x64 CPU 运行时从清单锁定的 Microsoft NuGet 包提取。手动部署 DirectML 发行版时同时提供它所需的 `DirectML.dll`，并在目标机器用实际采集画面验收。
 
 键位使用兼容 Electron 的 `controller-keymap.json`。主窗在正常关闭时保存位置和大小，重启会按当前显示器工作区和 DPI 进行恢复。排空首次失败保留告警和窗口，再次关闭会尝试恢复日志刷盘。设备及后台任务已释放后，可以确认退出。初次归中失败仍保留在排空结果中。
 
