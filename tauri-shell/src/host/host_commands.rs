@@ -1419,7 +1419,8 @@ mod regression_tests {
             json!(occupied),
             json!({"enabled": false, "available": false, "revision": occupied.revision})
         );
-        drop(lease);
+        // 录制要求归中完成，等待串口回执后再模拟用户开始录制。
+        lease.release_neutral().unwrap();
         host.teardown_keyboard();
         gateway
             .request("scripts.record", json!({"action":"start"}))
@@ -1912,7 +1913,10 @@ mod regression_tests {
                 .set(PreferencesStore::load(&data).unwrap())
                 .is_ok()
         );
-        let mapping = BTreeMap::from([("g".to_owned(), "A".to_owned())]);
+        let mapping = BTreeMap::from([
+            ("g".to_owned(), "A".to_owned()),
+            ("2".to_owned(), "UP_RIGHT".to_owned()),
+        ]);
         host.set_keymap(mapping.clone()).unwrap();
         let file = data.join("controller-keymap.json");
         let wire: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();

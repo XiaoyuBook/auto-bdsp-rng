@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type RefObject } from 'react';
 import { api, cancelEyeCanvas, connectBackend, controllerOccupied, savePreferences, getState, setState, setUi, syncControllerKeyboard, useStore, shallow, toast } from './store';
 import { SampleBackend, type SceneId } from './sample/backend';
-import { createDesktopBackend, isDesktop, isTauri, cancelTauriInput } from './desktop/backend';
+import { createDesktopBackend, isTauri, cancelTauriInput } from './desktop/backend';
 import { usePadGestures } from './lib/pad-gestures';
 import { mainPreviewSurface, useTauriPreview } from './desktop/live-preview';
 import { CommandPalette, GuideModal, KeymapModal, Monitor, Rail, ScaleModal, TopBar, UpdateModal, VirtualPad } from './ui/Shell';
@@ -23,7 +23,7 @@ import { errorText } from './lib/frames';
 import { clampMonitorWidth, createZoomCoalescer, monitorWidthBounds, type ZoomShortcutKey } from './lib/workspace-layout';
 
 const desktopBackend = createDesktopBackend();
-const sampleBackend = isDesktop ? null : new SampleBackend();
+const sampleBackend = isTauri ? null : new SampleBackend();
 if (sampleBackend) {
   (window as any).__backend = sampleBackend;
   (window as any).__store = { getState, setState };
@@ -92,7 +92,7 @@ export function App() {
     return () => { active = false; };
   }, [booted, secondary]);
   useEffect(() => {
-    if (!isDesktop || secondary || !booted || !preferencesLoaded || !snapshotVersion || readinessSent.current) return;
+    if (!isTauri || secondary || !booted || !preferencesLoaded || !snapshotVersion || readinessSent.current) return;
     readinessSent.current = true;
     void api().request('app.rendererReady', { version: snapshotVersion }).catch(() => {});
   }, [booted, secondary, preferencesLoaded, snapshotVersion]);
@@ -103,7 +103,7 @@ export function App() {
 
 function RuntimeStatus() {
   const { connected, error } = useStore((s) => ({ connected: s.connected, error: s.runtimeError }), shallow);
-  if (!isDesktop || (connected && !error)) return null;
+  if (!isTauri || (connected && !error)) return null;
   return (
     <div className={`callout${error ? ' warn' : ''}`} role={error ? 'alert' : 'status'} style={{ margin: '12px 12px 0', flexShrink: 0 }}>
       <I.info s={15} />
@@ -165,7 +165,7 @@ function Shell() {
   }, []);
 
   return (
-    <div className={'shell' + (isDesktop ? ' desktop-shell' : '') + (isTauri ? ' tauri-shell' : '')}>
+    <div className={'shell' + (isTauri ? ' tauri-shell' : '')}>
       <Rail onScene={sampleBackend ? applyScene : undefined} onPreview={openPreview} />
       <TopBar onPreview={openPreview} monitorOpen={monitorOpen} onToggleMonitor={() => toggleMonitor(!monitorOpen)} />
       <div ref={bodyRef} className={'body' + (docked ? ' with-mon' : '') + (docked && canvasBusy ? ' canvas-busy' : '')}>
@@ -175,7 +175,7 @@ function Shell() {
               {activity.mode === 'shuttingDown' && <div className="callout" role="status" style={{ margin: '12px 12px 0', flexShrink: 0 }}>
                 正在关闭程序{activity.blockers.length > 0 && `，等待${activity.blockers.map((item) => item.stage === 'saving' ? `${item.label}保存完成` : item.label).join('、')}`}
               </div>}
-              {isDesktop && <RuntimeStatus />}
+              {isTauri && <RuntimeStatus />}
               <div className="main-content">
                 {page === 'hunt' && <HuntPage />}
                 {page === 'tid' && <TidPage />}
@@ -261,9 +261,7 @@ function PadOverlayWindow() {
       data-testid="pad-overlay"
       data-active={active}
       data-occupied={occupied}
-      title={isTauri
-        ? `${active ? '全局键盘控制已启用' : '键盘控制待机'}。左键切换，右键拖动或单击复位，中键关闭。控制时按 Esc 关闭。`
-        : '左键：控制 / 待机；右键拖动，单击复位；中键或 Ctrl+Esc 关闭；Esc 切换控制 / 待机'}
+      title={`${active ? '全局键盘控制已启用' : '键盘控制待机'}。左键切换，右键拖动或单击复位，中键关闭。控制时按 Esc 关闭。`}
       {...gestures}
     >
       <JoyConPad output={connected ? output : null} running={connected && running} active={active} />
@@ -317,15 +315,15 @@ function PreviewWindow() {
   }, [showOverlay, o.matchRoi, o.matchAt, sv.tone]);
   return (
     <div style={{ position: 'fixed', inset: 0 }}>
-      <VideoStage frame={frame} streamUrl={video.status === 'connected' ? video.previewUrl : undefined} sourceWidth={video.sourceWidth} sourceHeight={video.sourceHeight} rects={matchRects} interactive={false}>
+      <VideoStage frame={frame} sourceWidth={video.sourceWidth} sourceHeight={video.sourceHeight} rects={matchRects} interactive={false}>
         <div className="ovl tl"><span className="pill">Adv <b className="num">{live?.adv ?? o.adv ?? '—'}</b></span></div>
-        <div className="ovl tr"><span className="pill" title={sv.title}><span className={sv.cls}>{sv.text}</span> / {o.threshold !== undefined ? o.threshold.toFixed(2) : '—'}</span> {sample && !isDesktop && <span className="sample-badge" style={{ height: 20 }}>样例数据</span>}</div>
+        <div className="ovl tr"><span className="pill" title={sv.title}><span className={sv.cls}>{sv.text}</span> / {o.threshold !== undefined ? o.threshold.toFixed(2) : '—'}</span> {sample && !isTauri && <span className="sample-badge" style={{ height: 20 }}>样例数据</span>}</div>
       </VideoStage>
       <div className="preview-controls row wrap">
         <button className="btn sm" disabled={!preferences || saving} aria-pressed={preferences?.alwaysOnTop ?? false} onClick={() => void togglePreference('alwaysOnTop')}>置顶</button>
         <button className="btn sm" disabled={!preferences || saving} aria-pressed={preferences?.showOverlay ?? false} onClick={() => void togglePreference('showOverlay')}>显示识别框</button>
       </div>
-      {isDesktop && <div style={{ position: 'absolute', top: 32, left: 0, right: 0 }}><RuntimeStatus /></div>}
+      {isTauri && <div style={{ position: 'absolute', top: 32, left: 0, right: 0 }}><RuntimeStatus /></div>}
       <div className="toasts" aria-live="polite"><Toasts /></div>
     </div>
   );

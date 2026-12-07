@@ -24,7 +24,7 @@ function Assert-Plan([string]$Name, [hashtable]$Options, [string[]]$Expected) {
 Assert-Plan 'frontend bridge' @{ ChangedFiles = @('frontend/src/desktop/tauri.ts') } $frontendAndShell
 Assert-Plan 'Tauri integration test' @{ ChangedFiles = @('tauri-shell/tests/gateway_host.rs') } $frontendAndShell
 Assert-Plan 'Project_Xs gitlink' @{ ChangedFiles = @('third_party/Project_Xs_CHN') } $frontendAndShell
-Assert-Plan 'other shared assets' @{ ChangedFiles = @('script/a.ecs', 'desktop/data/bdsp-starter/seed.ecs') } $frontendAndShell
+Assert-Plan 'other shared assets' @{ ChangedFiles = @('script/a.ecs', 'data/bdsp-starter/seed.ecs') } $frontendAndShell
 Assert-Plan 'RNG public API' @{ ChangedFiles = @('crates/bdsp_rng/src/lib.rs') } @(
     $architecture
     "$coreTest -p bdsp_rng"

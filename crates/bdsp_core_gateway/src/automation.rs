@@ -1011,11 +1011,11 @@ fn managed_starter_scripts() -> [(&'static str, Result<FrozenScript, WorkflowFai
     [
         (
             "seed",
-            include_str!("../../../desktop/data/bdsp-starter/seed.ecs"),
+            include_str!("../../../data/bdsp-starter/seed.ecs"),
         ),
         (
             "reverse",
-            include_str!("../../../desktop/data/bdsp-starter/reverse.ecs"),
+            include_str!("../../../data/bdsp-starter/reverse.ecs"),
         ),
     ]
     .map(|(slot, text)| {

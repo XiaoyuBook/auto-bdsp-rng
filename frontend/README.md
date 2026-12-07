@@ -1,6 +1,6 @@
 # 珍钻复刻自动乱数 · 新版前端
 
-中文前端使用 React 18、TypeScript 和 Vite。Tauri v2 和 Electron 共享这套页面。单独在浏览器中打开时，左上角显示「样例数据」，界面使用 `src/sample/` 的本地数据和事件回放。Electron 开发入口见[桌面版说明](../desktop/README.md#开发启动)。
+中文前端使用 React 18、TypeScript 和 Vite。Tauri v2 加载构建后的页面。单独在浏览器打开时，左上角显示「样例数据」，使用 `src/sample/` 的本地数据和事件回放。
 
 ## 启动
 
@@ -29,7 +29,7 @@ npm.cmd --prefix frontend run build
 cargo build --locked --manifest-path tauri-shell/Cargo.toml --release
 ```
 
-用 `tauri-shell/target/release/tauri-shell.exe` 启动后可离线加载 React 界面。若设置了 `CARGO_TARGET_DIR`，在该目录的 `release/` 下查找。启动参数与分发步骤见 [Tauri 宿主说明](../tauri-shell/README.md)。仓库继续使用 Electron 入口，待 M3 实机验收通过并经用户确认后再切换。详见[迁移安排](../docs/RUST_TAURI_ARCHITECTURE.md)。
+用 `tauri-shell/target/release/tauri-shell.exe` 启动后可离线加载 React 界面。若设置了 `CARGO_TARGET_DIR`，在该目录的 `release/` 下查找。启动参数与分发步骤见 [Tauri 宿主说明](../tauri-shell/README.md)。实机验收以 PySide6 为基准，见[验收安排](../docs/RUST_TAURI_ARCHITECTURE.md)。
 
 T26 接入后，在合成设备模式连接 `synthetic:live-blink` 与 `VIRTUAL-EASYCON`，确认主窗和独立预览都能连续刷新，定格后可以框选并保存模板。再检查手动测种、脚本与自动任务预检，从自动任务页面点击「开始」并打开「轮次记录」。Tauri 自动 TID 的 OCR 核对开关默认关闭，取名后由玩家人工检查。需要实际 Windows WebView2 确认切窗、输入法组合期间的按键过滤以及这些合成设备的 IPC 行为。
 

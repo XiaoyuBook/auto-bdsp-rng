@@ -1,6 +1,6 @@
 # T01 离线黄金语料
 
-语料覆盖 BDSP 核心迁移的 A-core、B、C、D 及各模块输入。每份 JSON 的 `source` 指向参考入口，提交和版本在 [MANIFEST.json](MANIFEST.json)。测试注入的帧、时钟、OCR 文本、串口和服务响应随案例保存。基准顺序见 [迁移规范](../../docs/RUST_TAURI_ARCHITECTURE.md) §1.1、§4、§5、§7.1。
+语料覆盖 BDSP 核心迁移的 A-core、B、C、D 及各模块输入。每份 JSON 的 `source` 指向参考入口，提交和版本在 [MANIFEST.json](MANIFEST.json)。PySide6 是已验证的实机基准。Electron 来源的值记录归档实现的离线输出。测试注入的帧、时钟、OCR 文本、串口和服务响应随案例保存。基准顺序见 [迁移规范](../../docs/RUST_TAURI_ARCHITECTURE.md) §1.1、§4、§5、§7.1。
 
 ## 提取与自检
 

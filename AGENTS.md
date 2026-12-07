@@ -12,5 +12,5 @@
 
 - Windows 环境优先使用 PowerShell 命令和 Windows 路径。
 - 修改包含中文的文件前，确认并保留 UTF-8 编码，避免引入乱码。
-- Rust + Tauri 迁移直接在 `main` 开发，沿用 `frontend/` 的 React 界面及 Project_Xs、EasyCon、PokeFinder 的兼容行为。迁移期间保留 Electron 启动入口。旧 Electron 与配套 C++ 的归档分支约定为 `archive/electron-cpp`，切换默认入口的条件见[迁移规范](docs/RUST_TAURI_ARCHITECTURE.md)。
-- 已停止维护的 PySide6 版保存在 `archive/pyside6`。桌面版需要的共享素材随主线维护。
+- `main` 维护 Rust + Tauri 桌面入口与 React 界面，沿用 Project_Xs、EasyCon、PokeFinder 兼容行为。Electron 与专用 C++ 构建链归档在 `archive/electron-cpp`，主线需要的脚本、数据和许可随主线维护。
+- 实机行为以 `archive/pyside6` 为基准。Electron 用例仅作离线参考。Tauri 实机结果按设备、候选提交和操作记录，见[验收安排](docs/RUST_TAURI_ARCHITECTURE.md)。

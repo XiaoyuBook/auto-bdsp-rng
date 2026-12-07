@@ -1,6 +1,6 @@
 # QQ 机器人注册与通知配置
 
-本页对应 Electron 桌面测试版。使用 PySide6 正式版的玩家请看 [v3.4.5 通知设置指南](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/v3.4.5/docs/QQ_BOT_SETUP.md)。
+本页对应 Tauri 桌面测试版。使用 PySide6 正式版的玩家请看 [v3.4.5 通知设置指南](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/v3.4.5/docs/QQ_BOT_SETUP.md)。
 
 点击主窗口右上角的铃铛，在「QQ 机器人通知」中保存凭据、绑定接收方并发送测试。已有可用凭据时，可直接跳到[验证凭据并绑定接收方](#验证凭据并绑定接收方)。
 

@@ -38,7 +38,7 @@ if (!existsSync(spr) || readdirSync(spr).length === 0) {
     console.log('[assets] 已补齐宝可梦图标');
   }
 }
-const ivCatalog = resolve(root, '..', 'desktop', 'src', 'iv-species-bdsp.json');
+const ivCatalog = resolve(root, '..', 'data', 'pokefinder', 'iv-species-bdsp.json');
 if (existsSync(ivCatalog)) {
   mkdirSync(resolve(pub, 'sample'), { recursive: true });
   copyFileSync(ivCatalog, resolve(pub, 'sample', 'iv-species-bdsp.json'));

@@ -122,16 +122,6 @@ kbd { font: 11px var(--mono); padding: 0 5px; border: 1px solid var(--line-2); b
 
 /* 顶部融合控制栏（VS Code 居中双态中枢 + 原生窗口三键预留） */
 .top { grid-column: 2; grid-row: 1; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 10px; padding: 0 10px 0 14px; background: var(--shell-bg); min-width: 0; user-select: none; }
-.desktop-shell .top { padding-right: calc(var(--win-ctrl-w) + 4px); }
-/* 仅 Electron 主窗（titleBarStyle: hidden + titleBarOverlay）依赖 CSS 拖动区域。
- * Tauri 主窗同时带有 desktop-shell 与 tauri-shell，拖动与双击最大化由 windowDragStart -> window.* 宿主命令接管；
- * 避免在 WebView2 中生效 -webkit-app-region，以免窗口缩放或倍率切换时反复重算非客户区拖动区域导致高延迟。 */
-.desktop-shell:not(.tauri-shell) .rail-brand,
-.desktop-shell:not(.tauri-shell) .top { -webkit-app-region: drag; }
-.desktop-shell:not(.tauri-shell) .sample-badge,
-.desktop-shell:not(.tauri-shell) .top button,
-.desktop-shell:not(.tauri-shell) .top .pop { -webkit-app-region: no-drag; }
-/* Tauri 无边框主窗：窗口三键画在顶栏里，贴紧右上角，与 Windows 原生按钮同尺寸。 */
 .tauri-shell .top { padding-right: 0; }
 .win-ctl { display: flex; align-self: stretch; margin-left: 2px; }
 .win-btn { width: 46px; height: var(--top-h); display: inline-flex; align-items: center; justify-content: center; border: 0; background: transparent; color: var(--tx-2); cursor: default; transition: background 0.1s, color 0.1s; }
@@ -494,7 +484,6 @@ table.tbl { border-collapse: separate; border-spacing: 0; width: 100%; font-size
 
 /* ───────── 视频舞台 ───────── */
 .stage { position: relative; width: 100%; height: 100%; overflow: hidden; background: #05070a; touch-action: none; outline: none; }
-.stage .stage-stream { position: absolute; left: 0; top: 0; transform-origin: 0 0; max-width: none; max-height: none; display: block; pointer-events: none; user-select: none; will-change: transform; opacity: 0; }
 .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .stage .ovl { position: absolute; pointer-events: none; font-size: 12px; text-shadow: 0 1px 2px #000; }
 .stage .ovl.tl { left: 8px; top: 8px; }

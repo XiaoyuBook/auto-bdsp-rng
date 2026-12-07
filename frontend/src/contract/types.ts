@@ -37,7 +37,7 @@ export interface VideoState {
   sourceWidth?: number;
   sourceHeight?: number;
   fps?: number;
-  /** 实时预览地址。Electron 为 MJPEG 流，Tauri 为按需 JPEG。 */
+  /** Tauri 实时预览地址，每次请求返回一张 JPEG。 */
   previewUrl?: string;
   error?: string;
 }

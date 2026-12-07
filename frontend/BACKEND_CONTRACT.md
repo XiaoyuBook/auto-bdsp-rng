@@ -9,9 +9,9 @@ interface Backend {
 }
 ```
 
-[`src/App.tsx`](./src/App.tsx) 按环境选择 Tauri v2、Electron 或浏览器样例。Tauri 通过 `window.__TAURI_INTERNALS__` 识别宿主，Electron 通过 preload 暴露的 `window.desktop` 发送请求和订阅快照及后续事件。`hello { sample: false }` 隐藏样例徽章和场景菜单，`hello.runtimeError` 可报告运行时启动失败。验收脚本的 `window.__backend` 和 `window.__store` 只在浏览器样例中提供。构建与验收命令见 [前端说明](./README.md#启动)。
+[`src/App.tsx`](./src/App.tsx) 在 Tauri v2 中通过 `window.__TAURI_INTERNALS__` 发送命令，并通过 Tauri 事件接口订阅更新。在普通浏览器中使用样例后端。`hello { sample: false }` 隐藏样例徽章和场景菜单，`hello.runtimeError` 可报告运行时启动失败。验收脚本的 `window.__backend` 和 `window.__store` 只在浏览器样例中提供。构建与验收命令见 [前端说明](./README.md#启动)。
 
-桌面入口支持离线定点查询、个体值计算、视频和伊机控、脚本、手动测种与校正、Seed 配置、OCR、自动定点、御三家、自动 TID 与轮次记录。离线数值查询无需连接设备。自动流程启动前会核验原生运行时的反查保护版本，并检查与起点和任务相关的视频、伊机控、脚本和 OCR 区域。定点按目标选择 BD/SP，沿用默认 TID/SID `12345/54321`。
+桌面入口支持离线定点查询、个体值计算、视频和伊机控、脚本、手动测种与校正、Seed 配置、OCR、自动定点、御三家、自动 TID 与轮次记录。离线数值查询无需连接设备。自动流程启动前会检查与起点和任务相关的视频、伊机控、脚本和 OCR 区域。定点按目标选择 BD/SP，沿用默认 TID/SID `12345/54321`。
 
 - 桌面将条件组应用于原生定点行，保留命中的所有组。自动搜索候选上限为 20 万条。每轮冻结 delay，唯一反查匹配为星闪或方闪时结束整个任务。反查保护保留当前游戏画面，并将该候选附在停机记录上。
 - 自动 TID 使用原生 64 次眨眼测种，按六位 Display TID 匹配最早的 Adv。取名在 `targetAdv − delay` 触发，错过后记录原因并执行所选循环策略。Tauri 的 `ocrEnabled` 缺省为 `false`，取名后结果为 `done`，玩家人工核对。启用时后端返回 `verified`、`mismatch` 或 `unreadable`，前两者携带保留前导零的 `verifiedTid`，无法读取时保留现场并提示人工核对。
@@ -30,7 +30,7 @@ interface Backend {
 - Tauri 主窗页面、控件焦点和弹窗都沿用玩家选定的键盘模式。旧主窗命令 `controller.setTypingInInput` 兼容原载荷，不切换模式。`host_input { command: 'cancel', payload: {} }` 用于指针取消和异常丢失指针捕获。`host_input { command: 'padKeydown', payload: { shortcut } }` 仅供主窗和浮窗报告两种验收按键的到达，宿主在手柄会话中累计计数。Tauri 游戏键由原生钩子发送。
 - 视频路径为 `http://bdsp-preview.localhost/live/<generation>`、`frame/<generation>/<frameId>`、`pinned/<generation>/<frameId>` 和 `draft/<draftId>`。`live` 每次返回一张 JPEG。`X-Frame-Key` 是编辑请求中的原始帧号，`X-Frame-Seq` 是用于比较显示顺序的序号，二者独立并以无符号十进制字符串传输。旧 Electron 安全整数帧号仍兼容。切换视频代数时取消旧请求。模板和画面继续可使用宿主显式给出的地址。
 - Seed 配置只锁定 `locked` 列出的字段。Tauri 御三家允许玩家截取模板。`needsTemplateCapture` 表示尚缺模板，UI 提示截取睁眼画面并保存。
-- 主窗为无边框窗口，顶栏自绘最小化、最大化和关闭。`window.minimize`、`window.toggleMaximize`、`window.startDragging`、`window.close`、`window.state` 均为 `{}` → `{ maximized }`，只允许主窗调用，独立预览和手柄浮窗返回 `WINDOW_FORBIDDEN`。`window.close` 与系统关闭按钮一致，仍走排空退出。浏览器样例与 Electron 不显示这些按钮，也不发送这些请求。
+- 主窗为无边框窗口，顶栏自绘最小化、最大化和关闭。`window.minimize`、`window.toggleMaximize`、`window.startDragging`、`window.close`、`window.state` 均为 `{}` → `{ maximized }`，只允许主窗调用，独立预览和手柄浮窗返回 `WINDOW_FORBIDDEN`。`window.close` 与系统关闭按钮一致，仍走排空退出。浏览器样例不显示这些按钮，也不发送这些请求。
 
 
 ## 1. 基本原则

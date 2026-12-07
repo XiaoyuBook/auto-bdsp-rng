@@ -85,7 +85,7 @@ try {
             } else {
                 [void]$packages.Add($crate)
             }
-        } elseif ($file -match '^(?:(?:frontend|tauri-shell|docs/assets|script|desktop/data/bdsp-starter)/|desktop/src/iv-species-bdsp\.json$|third_party/Project_Xs_CHN(?:/|$)|\.gitmodules$)') {
+        } elseif ($file -match '^(?:(?:frontend|tauri-shell|docs/assets|script|data)/|third_party/Project_Xs_CHN(?:/|$)|\.gitmodules$)') {
             $checkShell = $true
             if ($file -eq 'frontend/src/contract/generated/core-contract.ts') {
                 $checkCore = $true

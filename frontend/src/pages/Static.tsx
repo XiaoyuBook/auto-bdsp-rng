@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import type { StaticPage as StaticPageResponse, StaticQuery, StaticSort, StaticSortKey } from '../contract/types';
 import { api, getState, useStore, toast } from '../store';
-import { isDesktop } from '../desktop/backend';
+import { isTauri } from '../desktop/backend';
 import { errorText } from '../lib/frames';
 import { I, Spinner } from '../ui/icons';
 import { IvCell, NumInput, Seg, Shiny, Sprite } from '../ui/common';
@@ -23,9 +23,9 @@ const IV_RANGE_FIELDS = [
   ['速', '速度'],
 ] as const;
 const DEFAULT_SORT: StaticSort = { key: 'adv', dir: 1 };
-const ADV_MAX = isDesktop ? 10_000_000 : Number.MAX_SAFE_INTEGER;
-const EXTRA_MAX = isDesktop ? 1_000_000_000 : 50_000_000;
-const OFFSET_MAX = isDesktop ? 1_000_000 : Number.MAX_SAFE_INTEGER;
+const ADV_MAX = isTauri ? 10_000_000 : Number.MAX_SAFE_INTEGER;
+const EXTRA_MAX = isTauri ? 1_000_000_000 : 50_000_000;
+const OFFSET_MAX = isTauri ? 1_000_000 : Number.MAX_SAFE_INTEGER;
 const DEFAULT_QUERY: StaticQuery = {
   seed0: '', seed1: '', initialAdv: 0, extraAdv: 100000, offset: 0, species: 493, lead: 'none', filter: { shiny: 'any' },
 };
@@ -47,7 +47,7 @@ export function StaticPage() {
   const [paste, setPaste] = useState('');
   const [requestedJob, setRequestedJob] = useState<string | null>(null);
   const latestJob = useStore((s) => {
-    if (!isDesktop) return undefined;
+    if (!isTauri) return undefined;
     const ids = Object.keys(s.staticProgress);
     return ids[ids.length - 1];
   });
@@ -177,7 +177,7 @@ export function StaticPage() {
   }, [job, prog?.done, prog?.cancelled, prog?.error]);
 
   useEffect(() => {
-    if (!job || !hasProgress || progressError || starting || (isDesktop && !progressDone)) return;
+    if (!job || !hasProgress || progressError || starting || (isTauri && !progressDone)) return;
     let current = true;
     const revision = viewRevision.current;
     api().request('static.page', { jobId: job, offset: page * PAGE_SIZE, limit: PAGE_SIZE, sort: requestSort }).then((data) => {
@@ -188,7 +188,7 @@ export function StaticPage() {
       if (current && revision === viewRevision.current) setPageError({ key: tableKey, message: `读取结果失败：${errorText(error)}` });
     });
     return () => { current = false; };
-  }, [job, page, hasProgress, isDesktop ? undefined : progressMatched, progressDone, progressError, requestSort, starting, tableKey]);
+  }, [job, page, hasProgress, isTauri ? undefined : progressMatched, progressDone, progressError, requestSort, starting, tableKey]);
 
   useEffect(() => {
     if (scrollTarget.current === null || result?.key !== tableKey) return;
@@ -274,7 +274,7 @@ export function StaticPage() {
   const profile = result?.data.jobId === job ? result?.data.appliedProfile ?? prog?.appliedProfile : prog?.appliedProfile;
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const error = actionError || queryProgress?.errorDetails?.guidance || queryProgress?.error || progressError || (pageError?.key === tableKey ? pageError.message : '');
-  const summary = useMemo(() => `${spName(q.species)} · Adv ${fmtInt(q.initialAdv)} – ${fmtInt(q.initialAdv + q.extraAdv)}${q.lead === 'synchronize' ? ` · 同步 ${q.syncNature}` : isDesktop && q.lead === 'cuteCharm' ? ` · 迷人之躯 ${q.leadGender === 'male' ? '♂' : '♀'}` : ''} · ${SHINY_LABELS[q.filter.shiny ?? 'any']}`, [q]);
+  const summary = useMemo(() => `${spName(q.species)} · Adv ${fmtInt(q.initialAdv)} – ${fmtInt(q.initialAdv + q.extraAdv)}${q.lead === 'synchronize' ? ` · 同步 ${q.syncNature}` : isTauri && q.lead === 'cuteCharm' ? ` · 迷人之躯 ${q.leadGender === 'male' ? '♂' : '♀'}` : ''} · ${SHINY_LABELS[q.filter.shiny ?? 'any']}`, [q]);
   const selectedRow = sel === null ? undefined : rows[sel - page * PAGE_SIZE];
   const ivMin = q.filter.ivMin ?? [0, 0, 0, 0, 0, 0];
   const ivMax = q.filter.ivMax ?? [31, 31, 31, 31, 31, 31];
@@ -376,7 +376,7 @@ export function StaticPage() {
                 <div className="row">
                   <select className="sel grow" aria-label="队首" value={q.lead} onChange={(e) => setQ({ ...q, lead: e.target.value as StaticQuery['lead'], syncNature: e.target.value === 'synchronize' ? q.syncNature ?? '胆小' : undefined })}><option value="none">无</option><option value="synchronize">同步</option><option value="cuteCharm">迷人之躯</option></select>
                   {q.lead === 'synchronize' && <SearchSelect value={q.syncNature ?? '胆小'} options={natSync} onChange={(v) => setQ({ ...q, syncNature: v })} width={130} placeholder="性格片段" testId="static-sync" ariaLabel="同步性格" />}
-                  {isDesktop && q.lead === 'cuteCharm' && (
+                  {isTauri && q.lead === 'cuteCharm' && (
                     <Seg value={q.leadGender ?? 'female'} onChange={(leadGender) => setQ({ ...q, leadGender })}
                       options={[{ v: 'female', l: '雌性 ♀' }, { v: 'male', l: '雄性 ♂' }]} />
                   )}
@@ -479,7 +479,7 @@ export function StaticPage() {
               <h3>生成失败</h3>
             ) : (
               <>
-                <h3 data-testid="result-count">{prog.cancelled ? '已取消，' : ''}共 <span className="num">{fmtInt(isDesktop && !prog.cancelled ? prog.matched : total)}</span> 个候选</h3>
+                <h3 data-testid="result-count">{prog.cancelled ? '已取消，' : ''}共 <span className="num">{fmtInt(isTauri && !prog.cancelled ? prog.matched : total)}</span> 个候选</h3>
                 <span className="dim" style={{ fontSize: 12 }}>已扫描 {fmtInt(prog.scanned)} 帧</span>
               </>
             )}

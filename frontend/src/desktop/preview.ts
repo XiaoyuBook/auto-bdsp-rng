@@ -3,7 +3,7 @@ import type { PreviewFrame, VideoState } from '../contract/types';
 const PREVIEW_ORIGIN = 'http://bdsp-preview.localhost';
 const LIVE_PREFIX = `${PREVIEW_ORIGIN}/live/`;
 
-/** Tauri 按需预览地址的代数由后端分配。Electron 的 MJPEG 地址无此路径。 */
+/** Tauri 按需预览地址的代数由后端分配。 */
 export function isTauriLiveUrl(url: string | undefined): url is `${typeof LIVE_PREFIX}${string}` {
   return !!url?.startsWith(LIVE_PREFIX);
 }

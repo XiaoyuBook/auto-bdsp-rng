@@ -38,7 +38,7 @@ vi.mock('react', async (load) => ({
   useId: () => ':joycon:',
   useSyncExternalStore: (_subscribe: unknown, snapshot: () => unknown) => snapshot(),
 }));
-vi.mock('../desktop/backend', () => ({ isDesktop: true, get isTauri() { return hooks.tauri; } }));
+vi.mock('../desktop/backend', () => ({ get isTauri() { return hooks.tauri; } }));
 
 function findNode(node: ReactNode, predicate: (props: Record<string, unknown>) => boolean): Record<string, unknown> | undefined {
   if (!isValidElement<Record<string, unknown>>(node)) return;
@@ -89,32 +89,6 @@ async function mountPad() {
   }
   return { request, key, windowTarget, documentTarget, dispose };
 }
-
-it.each(['blur', 'visibilitychange'])('Electron 兼容版主窗在 %s 时释放页面按住的键', async (event) => {
-  const { request, key, windowTarget, documentTarget, dispose } = await mountPad();
-  try {
-    expect(request).toHaveBeenCalledWith('controller.openGamepad', {});
-    key('keydown', 'k');
-    await vi.waitFor(() => expect(request).toHaveBeenCalledWith('controller.key', { key: 'B', pressed: true }));
-    documentTarget.hidden = true;
-    (event === 'blur' ? windowTarget : documentTarget).dispatchEvent(new Event(event));
-    await vi.waitFor(() => expect(request).toHaveBeenCalledWith('controller.key', { key: 'B', pressed: false }));
-  } finally { dispose(); }
-});
-
-it('Electron 兼容版快速双按 HOME 发出两组按下和松开，长按只触发一次', async () => {
-  const { request, key, dispose } = await mountPad();
-  try {
-    key('keydown', 'h');
-    key('keydown', 'h', true);
-    key('keyup', 'h');
-    key('keydown', 'h');
-    key('keyup', 'h');
-    await vi.waitFor(() => expect(request.mock.calls.filter(([cmd]) => cmd === 'controller.key')).toEqual(
-      [true, false, true, false].map(pressed => ['controller.key', { key: 'HOME', pressed }]),
-    ));
-  } finally { dispose(); }
-});
 
 it('Tauri 切换焦点或打开改键面板时，键盘沿用宿主控制态', async () => {
   hooks.tauri = true;
@@ -334,8 +308,8 @@ it('左键移动 5px 只切换，中键释放只关闭，右键首个 1px 即拖
   expect(move).toHaveBeenCalledTimes(2);
 });
 
-it.each([true, false])('图示可保存斜向绑定与清除键位，Tauri=%s', async (tauri) => {
-  hooks.tauri = tauri;
+it('图示可保存斜向绑定与清除键位', async () => {
+  hooks.tauri = true;
   hooks.states = [];
   hooks.effects.length = 0;
   hooks.mounting = true;
@@ -363,7 +337,7 @@ it.each([true, false])('图示可保存斜向绑定与清除键位，Tauri=%s', 
       expect(event.preventDefault).toHaveBeenCalled();
       expect(event.stopPropagation).toHaveBeenCalled();
     };
-    expect(hotspot('LS_UP')?.disabled).toBe(!tauri);
+    expect(hotspot('LS_UP')?.disabled).toBe(false);
     for (const action of ['UP_LEFT', 'UP_RIGHT', 'DOWN_LEFT', 'DOWN_RIGHT']) expect(hotspot(action)?.disabled).toBe(false);
     click(hotspot('UP_RIGHT'));
     keyboard('Escape');
