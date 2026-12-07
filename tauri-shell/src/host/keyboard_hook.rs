@@ -14,22 +14,23 @@ use std::{
 };
 
 use controller_port::{
-    ControllerError, ControllerOutput, ControllerPort, HatDir, ManualChannelState,
-    ManualInputChange, ManualInputEdge, StickPos, SwitchButton,
+    ControllerError, ControllerOutput, ControllerPort, HatDir, MANUAL_INPUT_MAX_AGE,
+    ManualChannelState, ManualInputChange, ManualInputEdge, StickPos, SwitchButton,
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::{
         LibraryLoader::GetModuleHandleW,
+        SystemInformation::GetTickCount64,
         Threading::{GetCurrentProcessId, GetCurrentThreadId},
     },
     UI::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, VkKeyScanW},
         WindowsAndMessaging::{
             CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION,
-            KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW,
-            PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-            WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+            KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, MSG, PM_NOREMOVE,
+            PeekMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx,
+            WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
         },
     },
 };
@@ -39,12 +40,16 @@ use Ordering::{Acquire, Relaxed, Release};
 
 const KEYS: usize = 256;
 const ESC: u8 = 0x1B;
-const ESC_DEBOUNCE_MS: u64 = 200;
+// 映射键或 Esc 的这次按下已透传，必须等它松开才接管下一次按下。
+const PASSED_DOWN: u64 = u64::MAX;
+const DEVICE_WAKE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 37;
 const CAPACITY: usize = 256;
 const DISPATCH_INTERVAL: Duration = Duration::from_millis(4);
 const WATCHDOG_MS: u32 = 100;
 const ESC_ONLY: u8 = 1;
 const GAMEPLAY: u8 = 2;
+const LEASED_SHORTCUTS: u8 = 3;
+const CLOSE_ONLY: u8 = 4;
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// 安装、线程退出、映射校验或手动通道状态切换的失败原因。
@@ -82,20 +87,23 @@ impl From<ControllerError> for KeyboardHookError {
 /// 相互独立的输入抑制原因。必须释放全部原因才恢复已经启用的手动输入。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InputBlock {
-    Typing = 1,
-    Ime = 2,
+    Ui = 1,
     Modal = 4,
 }
 
 /// 回调在输入分发线程调用。回调应迅速转交给宿主事件循环，尤其不能同步关闭或销毁钩子。
 #[derive(Clone)]
 pub struct KeyboardActions {
-    /// 普通 Esc 进入待机，或独占控制中收到显式停止请求。
+    /// 独占控制中本应用前台收到显式停止请求。
     pub emergency_stop: Arc<dyn Fn() + Send + Sync>,
-    /// Ctrl+Esc 已将手动通道置为关闭，由宿主执行浮窗与录制清理并销毁钩子。
+    /// Esc 已将手动通道置为关闭，由宿主执行浮窗与录制清理并销毁钩子。
     pub close: Arc<dyn Fn() + Send + Sync>,
-    /// 用户可见的持久模式变化。短暂的焦点、IME、文本框抑制不改变此模式。
+    /// 用户可见的持久模式变化。本应用的显式模态抑制不改变此模式。
     pub mode_changed: Arc<dyn Fn(ManualChannelState) + Send + Sync>,
+    /// 映射键首次到达各处理阶段时由分发线程报告，不附带物理键值或文本。
+    pub pad_input: Arc<dyn Fn(&'static str) + Send + Sync>,
+    /// 类别在同一前台类型中首次出现时报告，不携带按键值。
+    pub hook_probe: Arc<dyn Fn(&'static str, &'static str) + Send + Sync>,
 }
 
 impl Default for KeyboardActions {
@@ -104,6 +112,8 @@ impl Default for KeyboardActions {
             emergency_stop: Arc::new(|| {}),
             close: Arc::new(|| {}),
             mode_changed: Arc::new(|_| {}),
+            pad_input: Arc::new(|_| {}),
+            hook_probe: Arc::new(|_, _| {}),
         }
     }
 }
@@ -151,6 +161,16 @@ impl Keymap {
             }
             map.bindings.insert(key, action.clone());
         }
+        // EasyCon 以物理 VK 接管，同一 VK 只有一个动作时，加 Shift 仍执行它。
+        // 若已有配置分别绑定了普通符号与 Shift 符号，保留两个显式动作。
+        let [plain, shifted] = &mut map.targets;
+        for (plain, shifted) in plain.iter_mut().zip(shifted) {
+            match (*plain, *shifted) {
+                (Some(target), None) => *shifted = Some(target),
+                (None, Some(target)) => *plain = Some(target),
+                _ => {}
+            }
+        }
         Ok(map)
     }
 
@@ -161,8 +181,8 @@ impl Keymap {
 }
 
 impl Default for Keymap {
-    /// 对齐 PySide6 版 `DEFAULT_KEY_MAPPING`：
-    /// ABXY=L/K/I/J，肩键 L/R/ZL/ZR=G/T/F/R，摇杆按下=Q/E，+/-=+ / -，截图/Home=Z/C，
+    /// 默认键位对齐 EasyCon：
+    /// ABXY=L/K/I/J，肩键 L/R/ZL/ZR=G/T/F/R，摇杆按下=Q/E，+/-=小键盘加 / 减，截图/Home=Z/C，
     /// 左摇杆=W/S/A/D，右摇杆=方向键，十字键默认未绑定。
     fn default() -> Self {
         Self::from_bindings(
@@ -177,8 +197,8 @@ impl Default for Keymap {
                 ("r", "ZR"),
                 ("q", "LCLICK"),
                 ("e", "RCLICK"),
-                ("+", "PLUS"),
-                ("-", "MINUS"),
+                ("numpadadd", "PLUS"),
+                ("numpadsubtract", "MINUS"),
                 ("z", "CAPTURE"),
                 ("c", "HOME"),
                 ("w", "LS_UP"),
@@ -201,7 +221,7 @@ impl Default for Keymap {
 type VirtualKeyBinding = (u8, Option<bool>);
 
 /// 将配置键名解析为一个或多个 `(VK, Option<Shift>)`。
-/// `+` / `-` 对齐 PySide6：同时响应主键盘 `VK_OEM_PLUS`/`VK_OEM_MINUS`（不区分 Shift）与小键盘 `VK_ADD`/`VK_SUBTRACT`。
+/// 旧配置 `+` / `-` 兼容主键盘及小键盘。新配置用独立的 OEM 和 numpad 键名。
 fn virtual_keys(key: &str) -> Option<[Option<VirtualKeyBinding>; 2]> {
     match key {
         "+" => return Some([Some((0xBB, None)), Some((0x6B, None))]),
@@ -209,6 +229,10 @@ fn virtual_keys(key: &str) -> Option<[Option<VirtualKeyBinding>; 2]> {
         _ => {}
     }
     let vk = match key {
+        "oemplus" => 0xBB,
+        "oemminus" => 0xBD,
+        "numpadadd" => 0x6B,
+        "numpadsubtract" => 0x6D,
         "backspace" => 0x08,
         "enter" => 0x0D,
         " " => 0x20,
@@ -282,6 +306,8 @@ fn target(action: &str) -> Option<Target> {
 struct Edge {
     epoch: u64,
     at_ms: u64,
+    // Win32 启动毫秒用于判定积压，独立于录制使用的进程时钟 at_ms。
+    event_tick_ms: u64,
     vk: u8,
     down: bool,
     shifted: bool,
@@ -291,10 +317,11 @@ struct Edge {
 struct Slot {
     data: AtomicU64,
     at_ms: AtomicU64,
+    event_tick_ms: AtomicU64,
 }
 
 // 单生产者（Win32 回调）、单消费者（分发线程）。索引用 Release/Acquire 发布和回收槽位，
-// 两个槽位字段只做 Relaxed 读写。钩子不用通用队列的接收唤醒锁，也不等待空位。
+// 槽位字段只做 Relaxed 读写。钩子不用通用队列的接收唤醒锁，也不等待空位。
 struct EdgeRing {
     slots: [Slot; CAPACITY],
     read: AtomicUsize,
@@ -307,6 +334,7 @@ impl EdgeRing {
             slots: std::array::from_fn(|_| Slot {
                 data: AtomicU64::new(0),
                 at_ms: AtomicU64::new(0),
+                event_tick_ms: AtomicU64::new(0),
             }),
             read: AtomicUsize::new(0),
             write: AtomicUsize::new(0),
@@ -326,6 +354,7 @@ impl EdgeRing {
             | u64::from(edge.vk);
         slot.data.store(data, Relaxed);
         slot.at_ms.store(edge.at_ms, Relaxed);
+        slot.event_tick_ms.store(edge.event_tick_ms, Relaxed);
         self.write.store(write.wrapping_add(1), Release);
         true
     }
@@ -338,10 +367,12 @@ impl EdgeRing {
         let slot = &self.slots[read % CAPACITY];
         let data = slot.data.load(Relaxed);
         let at_ms = slot.at_ms.load(Relaxed);
+        let event_tick_ms = slot.event_tick_ms.load(Relaxed);
         self.read.store(read.wrapping_add(1), Release);
         Some(Edge {
             epoch: data >> 16,
             at_ms,
+            event_tick_ms,
             vk: data as u8,
             down: data & (1 << 8) != 0,
             shifted: data & (1 << 9) != 0,
@@ -350,11 +381,66 @@ impl EdgeRing {
     }
 }
 
+// 每次安装独享一个阶段位图。Win32 回调只置位，分发线程在业务锁外一次性报告。
+#[derive(Clone, Copy)]
+enum InputStage {
+    HookAccepted,
+    HookBlockedUi,
+    HookStandby,
+    HookInjected,
+    HookHeld,
+    ShortcutAccepted,
+    ShortcutPassed,
+    HookQueueReset,
+    DispatchStale,
+    DispatchFenced,
+    SubmitAccepted,
+    SubmitRejected,
+}
+
+const INPUT_STAGES: &[(InputStage, &str)] = &[
+    (InputStage::HookAccepted, "hookAccepted"),
+    (InputStage::HookBlockedUi, "hookBlockedUi"),
+    (InputStage::HookStandby, "hookStandby"),
+    (InputStage::HookInjected, "hookInjected"),
+    (InputStage::HookHeld, "hookHeld"),
+    (InputStage::ShortcutAccepted, "shortcutAccepted"),
+    (InputStage::ShortcutPassed, "shortcutPassed"),
+    (InputStage::HookQueueReset, "hookQueueReset"),
+    (InputStage::DispatchStale, "dispatchStale"),
+    (InputStage::DispatchFenced, "dispatchFenced"),
+    (InputStage::SubmitAccepted, "submitAccepted"),
+    (InputStage::SubmitRejected, "submitRejected"),
+];
+
+const FOREGROUND_NAMES: [&str; 4] = ["none", "main", "pad", "external"];
+const PROBE_NAMES: [&str; 9] = [
+    "entry",
+    "mapped",
+    "processKey",
+    "packet",
+    "unmapped",
+    "shortcut",
+    "injected",
+    "blockedUi",
+    "standby",
+];
+
 struct HookGate {
+    // 前台事件循环单写，Win32 钩子线程单读。与向分发线程输出的环互相独立。
+    device_edges: EdgeRing,
+    seen_stages: AtomicU64,
+    // 首见位图按前台窗口类别划分，回调只写原子位，不采集应用名或输入内容。
+    seen_probe: AtomicU64,
+    probe_active: AtomicBool,
     hwnd: AtomicIsize,
+    pad_hwnd: AtomicIsize,
+    block: AtomicU8,
     mode: AtomicU8,
     epoch: AtomicU64,
     vk_mask: [[AtomicU64; 4]; 2],
+    // 安装或换图时已经按住的映射键，由 Win32 回调在实际松开时清除。
+    initially_held: [AtomicU64; 4],
     reset_pending: AtomicBool,
     stop: AtomicBool,
     edges: EdgeRing,
@@ -363,13 +449,51 @@ struct HookGate {
 impl HookGate {
     fn new() -> Self {
         Self {
+            device_edges: EdgeRing::new(),
+            seen_stages: AtomicU64::new(0),
+            seen_probe: AtomicU64::new(0),
+            probe_active: AtomicBool::new(false),
             hwnd: AtomicIsize::new(0),
+            pad_hwnd: AtomicIsize::new(0),
+            block: AtomicU8::new(0),
             mode: AtomicU8::new(0),
             epoch: AtomicU64::new(1),
             vk_mask: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            initially_held: std::array::from_fn(|_| AtomicU64::new(0)),
             reset_pending: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             edges: EdgeRing::new(),
+        }
+    }
+
+    fn mark_stage(&self, stage: InputStage) {
+        self.seen_stages.fetch_or(1 << stage as u8, Relaxed);
+    }
+
+    fn mark_probe(&self, foreground: isize, categories: u64) {
+        if !self.probe_active.load(Acquire) || self.stop.load(Relaxed) {
+            return;
+        }
+        let window = if foreground == 0 {
+            0
+        } else if foreground == self.hwnd.load(Relaxed) {
+            1
+        } else if foreground == self.pad_hwnd.load(Relaxed) {
+            2
+        } else {
+            3
+        };
+        self.seen_probe
+            .fetch_or(categories << (window * PROBE_NAMES.len()), Relaxed);
+    }
+
+    fn sample_held(&self, vk: usize, pressed: impl FnOnce(i32) -> bool) {
+        let word = &self.initially_held[vk / 64];
+        let mask = 1 << (vk % 64);
+        // 先标记再采样；采样时并发到达的物理松键有权清除此位。
+        word.fetch_or(mask, Relaxed);
+        if !pressed(vk as i32) {
+            word.fetch_and(!mask, Relaxed);
         }
     }
 
@@ -388,8 +512,8 @@ impl HookGate {
         self.vk_mask[usize::from(shifted)][vk / 64].load(Relaxed) & (1 << (vk % 64)) != 0
     }
 
-    fn fence(&self) {
-        self.mode.store(0, Release);
+    fn fence(&self, interim_mode: u8) {
+        self.mode.store(interim_mode, Release);
         self.epoch.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -398,109 +522,301 @@ struct Producer {
     gate: Arc<HookGate>,
     now_ms: fn() -> u64,
     down_epoch: [u64; KEYS],
+    // 已由 LL 处理的物理按下/松开时间。Tao 可能在一次完整轻点后才交付相同的设备副本。
+    native_press: [Option<u64>; KEYS],
+    native_release: [Option<u64>; KEYS],
 }
 
 #[derive(Clone, Copy)]
 struct NativeKey {
+    remapped: bool,
     vk: u8,
     down: bool,
     at_ms: u64,
+    event_tick_ms: u64,
     shifted: bool,
     ctrl: bool,
-    other_modifier: bool,
-    already_down: bool,
     foreground: isize,
 }
 
 impl Producer {
     fn offer(&mut self, key: NativeKey) -> bool {
         let index = usize::from(key.vk);
+        let note = |stage| {
+            if !key.down {
+                return;
+            }
+            if key.vk == ESC {
+                self.gate
+                    .mark_stage(if matches!(stage, InputStage::HookAccepted) {
+                        InputStage::ShortcutAccepted
+                    } else {
+                        InputStage::ShortcutPassed
+                    });
+            } else if self.gate.mapped(index, key.shifted) {
+                self.gate.mark_stage(stage);
+            }
+        };
+        // 对齐 EasyCon KeyEvent：保存首按处理结果，连发复用这个结果，真实松开清除记录。
+        // 代数另外区分租约交接和手动停用前的旧键，防止重新启用时补按。
         let previous = self.down_epoch[index];
+        let initial = &self.gate.initially_held[index / 64];
+        let mask = 1 << (index % 64);
+        if initial.load(Relaxed) & mask != 0 {
+            if !key.down {
+                initial.fetch_and(!mask, Relaxed);
+                self.down_epoch[index] = 0;
+            }
+            note(InputStage::HookHeld);
+            return false;
+        }
         if !key.down {
             self.down_epoch[index] = 0;
+            // 原版 Esc 只有按下处理关闭，松开总是交还给前台。
+            if key.vk == ESC {
+                return false;
+            }
+        } else if previous == 0 && (key.vk == ESC || self.gate.mapped(index, key.shifted)) {
+            // 先标记已见首按，成功接管才写入代数；被抑制的首按保持透传直到松开。
+            self.down_epoch[index] = PASSED_DOWN;
+        }
+        if previous == PASSED_DOWN {
+            note(InputStage::HookHeld);
+            return false;
         }
         let epoch = self.gate.epoch.load(Acquire);
         let mode = self.gate.mode.load(Acquire);
-        if mode == 0 || self.gate.reset_pending.load(Acquire) {
+        if key.remapped && mode != GAMEPLAY {
+            note(InputStage::HookInjected);
             return false;
         }
-        if key.foreground == 0 || key.foreground != self.gate.hwnd.load(Acquire) {
-            // 前台切出再切回可能发生在两次轮询之间。若在外窗松键，仍须归中。
-            if !key.down && previous == epoch && key.vk != ESC {
+        // Esc 首按会让分发线程先关通道，再由窗口线程卸钩。其间的物理连发沿用首按结果。
+        if mode == 0 && key.vk == ESC && key.down && previous != 0 && !self.gate.stop.load(Acquire)
+        {
+            return true;
+        }
+        if mode == 0 || self.gate.reset_pending.load(Acquire) {
+            note(if mode == 0 {
+                InputStage::HookStandby
+            } else {
+                InputStage::HookQueueReset
+            });
+            return false;
+        }
+        if key.down && previous != 0 {
+            if previous != epoch {
+                note(InputStage::HookHeld);
+            }
+            return previous == epoch;
+        }
+        let main = self.gate.hwnd.load(Acquire);
+        let block = self.gate.block.load(Acquire);
+        if !matches!(mode, GAMEPLAY | CLOSE_ONLY)
+            && input_blocked(block, main, key.foreground, app_owns_window)
+        {
+            self.gate.mark_probe(key.foreground, 1 << 7);
+            note(InputStage::HookBlockedUi);
+            if previous == epoch && !key.down && key.vk != ESC {
                 self.gate.reset_pending.store(true, Release);
             }
             return false;
         }
         let escape = key.vk == ESC;
-        if key.down && previous != 0 {
-            return escape || (mode == GAMEPLAY && previous == epoch);
-        }
-        if !key.down && (previous == 0 || (!escape && (previous != epoch || mode != GAMEPLAY))) {
+        // EasyCon 的活动 Esc 在所有普通窗口关闭手柄。待机不从其它应用抢走 Esc；
+        // 只有本应用内的 Ctrl+Esc 关闭与独占中的 Esc 紧停仍可接收。
+        if escape
+            && key.down
+            && mode != GAMEPLAY
+            && mode != CLOSE_ONLY
+            && (!(key.ctrl || mode == LEASED_SHORTCUTS)
+                || !(key.foreground != 0
+                    && (main == key.foreground || app_owns_window(key.foreground))))
+        {
+            note(InputStage::HookStandby);
             return false;
         }
-        if key.down
-            && (key.already_down
-                || key.other_modifier
-                || if escape {
-                    key.shifted
-                } else {
-                    mode != GAMEPLAY || key.ctrl || !self.gate.mapped(index, key.shifted)
-                })
-        {
+        if !key.down && previous == 0 {
+            // EasyCon 的已注册松键处理器在控制态返回 true；未持有动作时无需排入串口。
+            return mode == GAMEPLAY && self.gate.mapped(index, key.shifted);
+        }
+        if !key.down && (previous != epoch || mode != GAMEPLAY) {
+            return false;
+        }
+        if key.down && !escape && (mode != GAMEPLAY || !self.gate.mapped(index, key.shifted)) {
+            note(InputStage::HookStandby);
             return false;
         }
         if epoch != self.gate.epoch.load(Acquire) {
+            note(InputStage::DispatchFenced);
             return false;
         }
         if !self.gate.edges.push(Edge {
             epoch,
             at_ms: key.at_ms,
+            event_tick_ms: key.event_tick_ms,
             vk: key.vk,
             down: key.down,
             shifted: key.shifted,
             ctrl: key.ctrl,
         }) {
             // 丢失松键无法用后续边沿修复，立即透传，分发线程封存该代并归中。
+            note(InputStage::HookQueueReset);
             self.gate.reset_pending.store(true, Release);
             return false;
         }
         if key.down {
+            note(InputStage::HookAccepted);
             self.down_epoch[index] = epoch;
         }
         true
     }
 
-    fn offer_observed(&mut self, mut key: NativeKey) -> bool {
-        // 原生回调与页内输入使用同一个进程时钟，创建新钩子不会改变时间原点。
-        key.at_ms = (self.now_ms)();
+    fn offer_observed(&mut self, mut key: NativeKey, callback_tick_ms: u64) -> bool {
+        // 转换到页内输入共用的进程时钟。串口按输入年龄估算生效时刻，故先减去
+        // 物理按键到回调的等待，避免在录制时间中重复计入。首次采样最早记为零。
+        key.at_ms =
+            (self.now_ms)().saturating_sub(callback_tick_ms.saturating_sub(key.event_tick_ms));
         self.offer(key)
     }
 
-    fn hardware(&mut self, vk: u8, down: bool) -> bool {
-        // 仅查询已映射按键及必要的修饰键。其他应用的输入与未配置的键均不入队。
-        let configured = vk == ESC
-            || self.down_epoch[usize::from(vk)] != 0
-            || (self.gate.mode.load(Acquire) == GAMEPLAY
-                && (self.gate.mapped(usize::from(vk), false)
-                    || self.gate.mapped(usize::from(vk), true)));
-        if !configured {
+    fn drain_device(&mut self) {
+        // 唯一的环写入者仍是原生线程。先排完早到的设备边沿，才能用同一份按住状态处理跨来源松开。
+        for _ in 0..CAPACITY {
+            let Some(edge) = self.gate.device_edges.pop() else {
+                break;
+            };
+            let epoch = self.gate.epoch.load(Acquire);
+            let previous = self.down_epoch[usize::from(edge.vk)];
+            if edge.epoch != epoch {
+                if !edge.down && previous == edge.epoch {
+                    self.down_epoch[usize::from(edge.vk)] = 0;
+                }
+                continue;
+            }
+            if self.gate.mode.load(Acquire) != GAMEPLAY {
+                if !edge.down {
+                    self.down_epoch[usize::from(edge.vk)] = 0;
+                } else if previous == 0 {
+                    self.down_epoch[usize::from(edge.vk)] = PASSED_DOWN;
+                }
+                continue;
+            }
+            let index = usize::from(edge.vk);
+            // LL 已观察到这一时刻的松开，等时或更早的设备按下不能重新按住。
+            if edge.down
+                && self.native_release[index].is_some_and(|release| edge.event_tick_ms <= release)
+            {
+                continue;
+            }
+            if !edge.down
+                && self.native_press[index].is_some_and(|press| edge.event_tick_ms < press)
+            {
+                continue;
+            }
+            self.offer(NativeKey {
+                remapped: false,
+                vk: edge.vk,
+                down: edge.down,
+                at_ms: edge.at_ms,
+                event_tick_ms: edge.event_tick_ms,
+                shifted: edge.shifted,
+                ctrl: edge.ctrl,
+                foreground: 0,
+            });
+        }
+    }
+
+    fn hardware(
+        &mut self,
+        data: &KBDLLHOOKSTRUCT,
+        down: bool,
+        foreground_window: impl FnOnce() -> isize,
+        key_down: impl Fn(i32) -> bool,
+    ) -> bool {
+        self.drain_device();
+        // 活动映射与窗口无关。仅待机快捷键或已开启的诊断需要读取前台身份。
+        let foreground =
+            if self.gate.mode.load(Acquire) != GAMEPLAY || self.gate.probe_active.load(Relaxed) {
+                foreground_window()
+            } else {
+                0
+            };
+        let vk = u8::try_from(data.vkCode).ok();
+        let injected = data.flags.contains(LLKHF_INJECTED);
+        let mapped = vk.is_some_and(|vk| {
+            self.gate.mapped(usize::from(vk), false) || self.gate.mapped(usize::from(vk), true)
+        });
+        let category = match data.vkCode {
+            0xE5 => 2,
+            0xE7 => 3,
+            code if code == u32::from(ESC) => 5,
+            _ if mapped => 1,
+            _ => 4,
+        };
+        let standby = self.gate.mode.load(Acquire) != GAMEPLAY;
+        self.gate.mark_probe(
+            foreground,
+            (1 << category) | (u64::from(injected) << 6) | (u64::from(standby) << 8),
+        );
+        let Some(vk) = vk else { return false };
+        let index = usize::from(vk);
+        // Windows 已标记为较低完整性级别的输入始终透传，也不能清除已接管按键的生命周期。
+        if data.flags.contains(LLKHF_LOWER_IL_INJECTED) {
+            if down && vk == ESC {
+                self.gate.mark_stage(InputStage::ShortcutPassed);
+            } else if down && mapped {
+                self.gate.mark_stage(InputStage::HookInjected);
+            }
             return false;
         }
-        let foreground = foreground_window();
-        let in_scope = foreground != 0 && foreground == self.gate.hwnd.load(Acquire);
-        let modifiers = in_scope && down && self.down_epoch[usize::from(vk)] == 0;
-        self.offer_observed(NativeKey {
-            vk,
-            down,
-            at_ms: 0,
-            shifted: modifiers && key_down(0x10),
-            ctrl: modifiers && key_down(0x11),
-            other_modifier: modifiers && (key_down(0x12) || key_down(0x5B) || key_down(0x5C)),
-            // LL 回调先于本次系统按键状态更新。之前已按下表示跨窗口或抑制边界的连发。
-            already_down: modifiers && key_down(i32::from(vk)),
-            foreground,
-        })
+        if vk != ESC
+            && self.down_epoch[index] == 0
+            && !mapped
+            && self.gate.initially_held[index / 64].load(Relaxed) & (1 << (index % 64)) == 0
+        {
+            return false;
+        }
+        let modifiers = down && self.down_epoch[index] == 0;
+        let callback_tick_ms = system_tick_ms();
+        let event_tick_ms = expand_event_tick(data.time, callback_tick_ms);
+        if !injected && self.gate.mode.load(Acquire) == GAMEPLAY {
+            if down && self.down_epoch[index] == 0 {
+                self.native_press[index] = Some(event_tick_ms);
+            } else if !down {
+                self.native_release[index] = Some(event_tick_ms);
+            }
+        }
+        self.offer_observed(
+            NativeKey {
+                remapped: injected,
+                vk,
+                down,
+                at_ms: 0,
+                event_tick_ms,
+                shifted: modifiers && key_down(0x10),
+                ctrl: vk == ESC && modifiers && key_down(0x11),
+                foreground,
+            },
+            callback_tick_ms,
+        )
     }
+}
+
+fn system_tick_ms() -> u64 {
+    // SAFETY: 仅读取系统启动至今的毫秒数，无指针和句柄。
+    unsafe { GetTickCount64() }
+}
+
+fn expand_event_tick(event_tick: u32, now_tick_ms: u64) -> u64 {
+    // KBDLLHOOKSTRUCT.time 与 GetTickCount 共用时基，但只有低 32 位。先按 u32 回绕求差，
+    // 再还原到 64 位时基；环内积压或系统休眠跨越回绕点也能计算年龄。
+    let now_low = now_tick_ms as u32;
+    // 系统计时器的采样粒度可达 16ms，消息略领先时按回调时刻计。更远的值按旧事件处理。
+    if event_tick.wrapping_sub(now_low) <= 16 {
+        return now_tick_ms;
+    }
+    let age = now_low.wrapping_sub(event_tick);
+    now_tick_ms.saturating_sub(u64::from(age))
 }
 
 fn key_down(vk: i32) -> bool {
@@ -511,6 +827,19 @@ fn key_down(vk: i32) -> bool {
 fn foreground_window() -> isize {
     // SAFETY: 仅取得窗口身份用于比较，不解引用句柄。
     unsafe { GetForegroundWindow().0 as isize }
+}
+
+// UI 菜单/改键只抑制所属主窗，原生文件框还包括该进程的对话框 HWND。
+// 切到其它应用时，旧主窗的模态状态不能中断已启用的游戏输入。
+fn input_blocked(
+    block: u8,
+    main: isize,
+    foreground: isize,
+    owns: impl FnOnce(isize) -> bool,
+) -> bool {
+    foreground != 0
+        && ((foreground == main && block != 0)
+            || (block & InputBlock::Modal as u8 != 0 && owns(foreground)))
 }
 
 fn app_owns_window(hwnd: isize) -> bool {
@@ -524,27 +853,41 @@ fn app_owns_window(hwnd: isize) -> bool {
 
 thread_local! {
     static PRODUCER: RefCell<Option<Producer>> = const { RefCell::new(None) };
+    static PROBE_GATE: std::cell::OnceCell<Arc<HookGate>> = const { std::cell::OnceCell::new() };
+}
+
+fn message_down(message: u32) -> Option<bool> {
+    match message {
+        WM_KEYDOWN | WM_SYSKEYDOWN => Some(true),
+        WM_KEYUP | WM_SYSKEYUP => Some(false),
+        _ => None,
+    }
 }
 
 unsafe extern "system" fn hook_proc(code: i32, message: WPARAM, detail: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32
-        && let Some(down) = match message.0 as u32 {
-            WM_KEYDOWN | WM_SYSKEYDOWN => Some(true),
-            WM_KEYUP | WM_SYSKEYUP => Some(false),
-            _ => None,
+    let foreground = std::cell::OnceCell::new();
+    let sample = || *foreground.get_or_init(foreground_window);
+    PROBE_GATE.with(|slot| {
+        if let Some(gate) = slot.get()
+            && gate.probe_active.load(Relaxed)
+        {
+            gate.mark_probe(sample(), 1);
         }
+    });
+    if code == HC_ACTION as i32
+        && let Some(down) = message_down(message.0 as u32)
     {
         // SAFETY: HC_ACTION 为规范的 WH_KEYBOARD_LL 事件，指针在本次回调期间有效。
         let data = unsafe { &*(detail.0 as *const KBDLLHOOKSTRUCT) };
-        if !data.flags.contains(LLKHF_INJECTED)
-            && let Ok(vk) = u8::try_from(data.vkCode)
-            && PRODUCER.with(|slot| {
-                slot.try_borrow_mut()
-                    .ok()
-                    .and_then(|mut slot| slot.as_mut().map(|producer| producer.hardware(vk, down)))
-                    .unwrap_or(false)
-            })
-        {
+        if PRODUCER.with(|slot| {
+            slot.try_borrow_mut()
+                .ok()
+                .and_then(|mut slot| {
+                    slot.as_mut()
+                        .map(|producer| producer.hardware(data, down, sample, key_down))
+                })
+                .unwrap_or(false)
+        }) {
             return LRESULT(1);
         }
     }
@@ -555,16 +898,22 @@ unsafe extern "system" fn hook_proc(code: i32, message: WPARAM, detail: LPARAM) 
 fn run_hook(
     gate: Arc<HookGate>,
     now_ms: fn() -> u64,
+    install_native: bool,
     ready: mpsc::SyncSender<Result<u32, KeyboardHookError>>,
 ) {
     // SAFETY: 消息队列与定时器仅属于当前线程，钩子回调常驻可执行模块，卸载也在此线程执行。
     unsafe {
         let mut msg = MSG::default();
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-        let installed = (|| {
-            let module = GetModuleHandleW(None)?;
-            SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), Some(module.into()), 0)
-        })();
+        PROBE_GATE.with(|slot| {
+            let _ = slot.set(Arc::clone(&gate));
+        });
+        let installed = install_native
+            .then(|| {
+                let module = GetModuleHandleW(None)?;
+                SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), Some(module.into()), 0)
+            })
+            .transpose();
         let hook = match installed {
             Ok(hook) => hook,
             Err(error) => {
@@ -576,27 +925,46 @@ fn run_hook(
         let timer = SetTimer(None, 0, WATCHDOG_MS, None);
         if timer == 0 {
             let error = windows::core::Error::from_thread();
-            let _ = UnhookWindowsHookEx(hook);
+            if let Some(hook) = hook {
+                let _ = UnhookWindowsHookEx(hook);
+            }
             let _ = ready.send(Err(KeyboardHookError::Win32(error)));
             return;
+        }
+        // 安装前已按住的实体键不会有首按回调。仅采样已配置键及 Esc，之后以收到的消息为准。
+        for vk in 0..KEYS {
+            if install_native
+                && (vk == usize::from(ESC) || gate.mapped(vk, false) || gate.mapped(vk, true))
+            {
+                gate.sample_held(vk, key_down);
+            }
         }
         PRODUCER.with(|slot| {
             *slot.borrow_mut() = Some(Producer {
                 gate: Arc::clone(&gate),
                 now_ms,
                 down_epoch: [0; KEYS],
+                native_press: [None; KEYS],
+                native_release: [None; KEYS],
             });
         });
         if ready.send(Ok(GetCurrentThreadId())).is_ok() {
             while !gate.stop.load(Acquire) {
-                // GetMessageW 阻塞并派送发送给低级钩子的系统消息。无需处理其他线程消息。
+                // 定时器也会唤醒设备队列。私有消息仅作唤醒，边沿取自本进程的有界通道。
                 if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
                     break;
                 }
+                PRODUCER.with(|slot| {
+                    if let Some(producer) = slot.borrow_mut().as_mut() {
+                        producer.drain_device();
+                    }
+                });
             }
         }
         gate.stop.store(true, Release);
-        let _ = UnhookWindowsHookEx(hook);
+        if let Some(hook) = hook {
+            let _ = UnhookWindowsHookEx(hook);
+        }
         let _ = KillTimer(None, timer);
         PRODUCER.with(|slot| *slot.borrow_mut() = None);
     }
@@ -606,6 +974,7 @@ fn run_hook(
 struct PortStamp {
     generation: u64,
     epoch: u64,
+    hard_fence_epoch: u64,
     state: ManualChannelState,
     connected: bool,
     leased: bool,
@@ -616,6 +985,7 @@ impl From<ControllerOutput> for PortStamp {
         Self {
             generation: output.connection_generation,
             epoch: output.manual_epoch,
+            hard_fence_epoch: output.hard_fence_epoch,
             state: output.manual_state,
             connected: output.baud_rate.is_some(),
             leased: output.lease_active,
@@ -639,7 +1009,8 @@ struct Dispatch {
     eligible: bool,
     map: Keymap,
     held: [Option<Target>; KEYS],
-    last_escape_ms: Option<u64>,
+    // 普通封存同时废弃快捷键。仅游戏边沿超时时，已观察到的 Esc 仍可停机或关闭。
+    first_shortcut_epoch: u64,
 }
 
 impl Dispatch {
@@ -647,6 +1018,7 @@ impl Dispatch {
         let map = Keymap::default();
         gate.publish_mapping(&map);
         Self {
+            first_shortcut_epoch: gate.epoch.load(Acquire),
             gate,
             port: None,
             stamp: None,
@@ -656,12 +1028,16 @@ impl Dispatch {
             eligible: false,
             map,
             held: [None; KEYS],
-            last_escape_ms: None,
         }
     }
 
     fn fence(&mut self) {
-        self.gate.fence();
+        self.fence_gameplay(0);
+        self.first_shortcut_epoch = self.gate.epoch.load(Acquire);
+    }
+
+    fn fence_gameplay(&mut self, interim_mode: u8) {
+        self.gate.fence(interim_mode);
         self.held.fill(None);
     }
 
@@ -680,10 +1056,22 @@ impl Dispatch {
     fn sync_port(&mut self) {
         let stamp = self.port.as_ref().map(|port| port.output().into());
         if stamp != self.stamp {
-            self.fence();
-            if self.mode == Enabled {
-                // 自动化可能在两次轮询之间取得并释放租约。比较代数可识别这种交接。
-                self.mode = Standby;
+            let only_keyboard_timeout = self.stamp.zip(stamp).is_some_and(|(before, after)| {
+                before.state == Enabled
+                    && after.state == Enabled
+                    && before.generation == after.generation
+                    && before.epoch != after.epoch
+                    && before.hard_fence_epoch == after.hard_fence_epoch
+            });
+            if only_keyboard_timeout {
+                // 丢掉前代按住与排队游戏键，已观察到的活动 Esc 仍可关闭。
+                self.fence_gameplay(CLOSE_ONLY);
+            } else {
+                self.fence();
+                if self.mode == Enabled {
+                    // 两次轮询之间取得又释放租约也属于控制权交接。
+                    self.mode = Standby;
+                }
             }
             self.stamp = stamp;
         }
@@ -712,13 +1100,14 @@ impl Dispatch {
             self.stamp = Some(port.output().into());
             return Err(ControllerError::Busy);
         }
-        // 临时抑制正好撞上了租约时，仍不能通过焦点恢复自动启用。
+        // 临时抑制或超时归中正好撞上租约时，同时封存旧快捷键，恢复焦点不能自动启用。
         if self.mode == Enabled
             && target == Standby
             && (before.generation != after.generation
                 || before.epoch.wrapping_add(1) != after.epoch
                 || after.leased)
         {
+            self.fence();
             self.mode = Standby;
         }
         Ok(())
@@ -726,26 +1115,25 @@ impl Dispatch {
 
     fn reconcile(&mut self, foreground: isize) {
         self.sync_port();
-        let eligible = self.block == 0 && self.focused != 0 && self.focused == foreground;
-        if self.eligible != eligible {
-            self.eligible = eligible;
+        self.gate.hwnd.store(self.focused, Release);
+        self.gate.block.store(self.block, Release);
+        // 显式控制在所有前台窗口接管。模态过滤仅限定待机时的本应用快捷键。
+        let eligible = self.mode == Enabled
+            || !input_blocked(self.block, self.focused, foreground, app_owns_window);
+        if self.eligible && !eligible {
             self.fence();
         }
-        let target = if self.mode == Enabled && !eligible {
-            Standby
-        } else {
-            self.mode
-        };
-        if self.apply_port_mode(target).is_err() {
+        self.eligible = eligible;
+        if self.apply_port_mode(self.mode).is_err() {
             self.mode = Standby;
             self.fence();
         }
-        self.gate.hwnd.store(self.focused, Relaxed);
-        let mode = if !eligible || self.gate.stop.load(Acquire) {
+        let mode = if self.gate.stop.load(Acquire) {
             0
         } else {
             match self.mode {
                 Closed => 0,
+                Standby if self.stamp.is_some_and(|stamp| stamp.leased) => LEASED_SHORTCUTS,
                 Standby => ESC_ONLY,
                 Enabled => GAMEPLAY,
             }
@@ -782,67 +1170,95 @@ impl Dispatch {
     fn neutralize(&mut self, foreground: isize) {
         self.sync_port();
         self.fence();
+        self.reset_output(foreground);
+    }
+
+    fn reset_output(&mut self, foreground: isize) {
         if self.mode == Enabled {
             let _ = self.apply_port_mode(Standby);
         }
         self.reconcile(foreground);
     }
 
-    fn process(&mut self, edge: Edge, foreground: isize) -> Option<Action> {
+    fn process(
+        &mut self,
+        edge: Edge,
+        foreground: isize,
+        tick_ms: impl FnOnce() -> u64,
+    ) -> Option<Action> {
         self.reconcile(foreground);
-        if !self.eligible || self.mode == Closed || edge.epoch != self.gate.epoch.load(Acquire) {
+        if !self.eligible || self.mode == Closed {
+            if edge.down && edge.vk != ESC {
+                self.gate.mark_stage(InputStage::DispatchFenced);
+            }
             return None;
         }
         if edge.vk == ESC {
-            if !edge.down {
+            if !edge.down || edge.epoch < self.first_shortcut_epoch {
                 return None;
             }
-            if edge.ctrl {
-                let _ = self.set_mode(Closed, foreground);
-                return Some(Action::Close);
-            }
-            if self
-                .last_escape_ms
-                .is_some_and(|last| edge.at_ms.saturating_sub(last) < ESC_DEBOUNCE_MS)
-            {
-                return None;
-            }
-            self.last_escape_ms = Some(edge.at_ms);
             return match self.mode {
                 Enabled => {
-                    let _ = self.set_mode(Standby, foreground);
-                    Some(Action::Stop)
+                    let _ = self.set_mode(Closed, foreground);
+                    Some(Action::Close)
                 }
-                Standby => self
-                    .set_mode(Enabled, foreground)
-                    .is_err()
-                    .then_some(Action::Stop),
-                Closed => None,
+                Standby if edge.ctrl => {
+                    let _ = self.set_mode(Closed, foreground);
+                    Some(Action::Close)
+                }
+                Standby if self.stamp.is_some_and(|stamp| stamp.leased) => Some(Action::Stop),
+                _ => None,
             };
         }
-        if self.mode == Enabled {
-            self.mapped_edge(edge);
+        if self.mode == Enabled && edge.epoch == self.gate.epoch.load(Acquire) {
+            let change = self.mapped_change(edge);
+            let age = Duration::from_millis(tick_ms().saturating_sub(edge.event_tick_ms));
+            if age >= MANUAL_INPUT_MAX_AGE {
+                // 丢失过期松键会卡住手柄。封存同代待发游戏边沿、清空已按状态，再接受新按键。
+                self.fence_gameplay(CLOSE_ONLY);
+                if edge.down {
+                    self.gate.mark_stage(InputStage::DispatchStale);
+                }
+                self.reset_output(foreground);
+            } else if let (Some(change), Some(port), Some(stamp)) = (change, &self.port, self.stamp)
+            {
+                // 键盘与页内输入共享进程序号和录制时钟。串口排队沿用剩余时间预算。
+                let submitted = port.manual_channel().submit_keyboard_in_epoch(
+                    ManualInputEdge {
+                        connection_generation: stamp.generation,
+                        edge_seq: bdsp_core_gateway::next_manual_edge(),
+                        observed_at_ms: edge.at_ms,
+                        change,
+                    },
+                    age,
+                    stamp.epoch,
+                );
+                if edge.down {
+                    self.gate.mark_stage(if matches!(submitted, Ok(true)) {
+                        InputStage::SubmitAccepted
+                    } else {
+                        InputStage::SubmitRejected
+                    });
+                }
+            }
+        } else if edge.down {
+            self.gate.mark_stage(InputStage::DispatchFenced);
         }
         None
     }
 
-    fn mapped_edge(&mut self, edge: Edge) {
+    fn mapped_change(&mut self, edge: Edge) -> Option<ManualInputChange> {
         let index = usize::from(edge.vk);
         let target = if edge.down {
-            let Some(target) = self.map.targets[usize::from(edge.shifted)][index] else {
-                return;
-            };
+            let target = self.map.targets[usize::from(edge.shifted)][index]?;
             if self.held[index].replace(target).is_some() {
-                return;
+                return None;
             }
             target
         } else {
-            let Some(target) = self.held[index].take() else {
-                return;
-            };
-            target
+            self.held[index].take()?
         };
-        let change = match target {
+        Some(match target {
             Target::Button(button) => {
                 // 同一手柄按键可由多个物理键持有，最后一个松开才发松键。
                 if self
@@ -851,7 +1267,7 @@ impl Dispatch {
                     .enumerate()
                     .any(|(i, held)| i != index && *held == Some(target))
                 {
-                    return;
+                    return None;
                 }
                 ManualInputChange::Button {
                     button,
@@ -861,16 +1277,7 @@ impl Dispatch {
             Target::Direction(..) => ManualInputChange::Hat(self.hat()),
             Target::LeftStick(..) => ManualInputChange::LeftStick(self.stick(true)),
             Target::RightStick(..) => ManualInputChange::RightStick(self.stick(false)),
-        };
-        if let (Some(port), Some(stamp)) = (&self.port, self.stamp) {
-            // 键盘与页内虚拟手柄共享进程序号，重开浮窗也不会让序号回退。
-            let _ = port.manual_channel().submit(ManualInputEdge {
-                connection_generation: stamp.generation,
-                edge_seq: bdsp_core_gateway::next_manual_edge(),
-                observed_at_ms: edge.at_ms,
-                change,
-            });
-        }
+        })
     }
 
     fn hat(&self) -> HatDir {
@@ -926,10 +1333,27 @@ impl Dispatch {
     }
 }
 
+fn report_probe(gate: &HookGate, actions: &KeyboardActions, reported: &mut u64) {
+    let seen = gate.seen_probe.load(Relaxed);
+    let new = seen & !*reported;
+    if new != 0 {
+        for (window, foreground) in FOREGROUND_NAMES.into_iter().enumerate() {
+            for (index, category) in PROBE_NAMES.into_iter().enumerate() {
+                if new & (1 << (window * PROBE_NAMES.len() + index)) != 0 {
+                    (actions.hook_probe)(foreground, category);
+                }
+            }
+        }
+        *reported = seen;
+    }
+}
+
 fn run_dispatch(gate: Arc<HookGate>, dispatch: Arc<Mutex<Dispatch>>, actions: KeyboardActions) {
-    let mut reported = Closed;
+    let mut reported = (Closed, gate.epoch.load(Acquire));
+    let mut reported_stages = 0;
+    let mut reported_probe = 0;
     while !gate.stop.load(Acquire) {
-        let (mode, action, remaining) = {
+        let (snapshot, action, remaining) = {
             let mut state = dispatch.lock().unwrap();
             let foreground = foreground_window();
             if gate.reset_pending.swap(false, Ordering::AcqRel) {
@@ -937,12 +1361,26 @@ fn run_dispatch(gate: Arc<HookGate>, dispatch: Arc<Mutex<Dispatch>>, actions: Ke
             }
             state.reconcile(foreground);
             let edge = gate.edges.pop();
-            let action = edge.and_then(|edge| state.process(edge, foreground));
-            (state.mode, action, edge.is_some())
+            let action = edge.and_then(|edge| state.process(edge, foreground, system_tick_ms));
+            (
+                (state.mode, gate.epoch.load(Acquire)),
+                action,
+                edge.is_some(),
+            )
         };
-        if mode != reported {
-            (actions.mode_changed)(mode);
-            reported = mode;
+        report_probe(&gate, &actions, &mut reported_probe);
+        let stages = gate.seen_stages.load(Relaxed);
+        if stages != reported_stages {
+            for &(stage, name) in INPUT_STAGES {
+                if (stages & !reported_stages) & (1 << stage as u8) != 0 {
+                    (actions.pad_input)(name);
+                }
+            }
+            reported_stages = stages;
+        }
+        if snapshot.0 != reported.0 || (snapshot.0 == Enabled && snapshot.1 != reported.1) {
+            (actions.mode_changed)(snapshot.0);
+            reported = snapshot;
         }
         match action {
             Some(Action::Stop) => (actions.emergency_stop)(),
@@ -954,10 +1392,11 @@ fn run_dispatch(gate: Arc<HookGate>, dispatch: Arc<Mutex<Dispatch>>, actions: Ke
             thread::park_timeout(DISPATCH_INTERVAL);
         }
     }
+    report_probe(&gate, &actions, &mut reported_probe);
     let _ = dispatch.lock().unwrap().set_mode(Closed, 0);
 }
 
-/// 唯一的进程内 Windows 键盘钩子。控制权、键图和焦点由宿主注入。
+/// 唯一的进程内 Windows 游戏键盘钩子。宿主提供控制权、键图和主窗模态状态。
 /// Drop 先停止接收并关闭手动通道，再退出、卸钩及等待两个线程完成。
 pub struct KeyboardHook {
     gate: Arc<HookGate>,
@@ -975,7 +1414,7 @@ impl KeyboardHook {
         if INSTALLED.swap(true, Ordering::AcqRel) {
             return Err(KeyboardHookError::AlreadyInstalled);
         }
-        let result = Self::start_threads(actions, video_hub::monotonic_ms);
+        let result = Self::start_threads(actions, video_hub::monotonic_ms, true);
         if result.is_err() {
             INSTALLED.store(false, Release);
         }
@@ -985,6 +1424,7 @@ impl KeyboardHook {
     fn start_threads(
         actions: KeyboardActions,
         now_ms: fn() -> u64,
+        install_native: bool,
     ) -> Result<Self, KeyboardHookError> {
         let gate = Arc::new(HookGate::new());
         let dispatch = Arc::new(Mutex::new(Dispatch::new(Arc::clone(&gate))));
@@ -993,7 +1433,7 @@ impl KeyboardHook {
             let gate = Arc::clone(&gate);
             thread::Builder::new()
                 .name("bdsp-keyboard-win32".into())
-                .spawn(move || run_hook(gate, now_ms, tx))
+                .spawn(move || run_hook(gate, now_ms, install_native, tx))
                 .map_err(KeyboardHookError::Thread)?
         };
         let thread_id = match rx.recv() {
@@ -1022,7 +1462,7 @@ impl KeyboardHook {
                 .spawn(move || run_dispatch(gate, dispatch, actions))
                 .map_err(KeyboardHookError::Thread)?,
         );
-        hook.owns_installation = true;
+        hook.owns_installation = install_native;
         Ok(hook)
     }
 
@@ -1036,6 +1476,71 @@ impl KeyboardHook {
             worker.thread().unpark();
         }
         result
+    }
+
+    /// 供本应用窗口同步拦截默认文本输入。仅在当前游戏控制代提供已注册的 VK。
+    pub(super) fn window_keys(&self) -> (u64, Vec<u8>) {
+        self.update(|state, fg| {
+            state.reconcile(fg);
+            let gate = &state.gate;
+            let epoch = gate.epoch.load(Acquire);
+            let keys = if gate.mode.load(Acquire) == GAMEPLAY {
+                (0..=u8::MAX)
+                    .filter(|&vk| {
+                        vk == ESC
+                            || gate.mapped(usize::from(vk), false)
+                            || gate.mapped(usize::from(vk), true)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (epoch, keys)
+        })
+    }
+
+    /// 本应用前台从 Tao 收到设备按键后调用，vk 和 down 来自 Windows 原始设备输入。
+    pub(super) fn device_key(&self, vk: u8, down: bool) {
+        let gate = &self.gate;
+        let index = usize::from(vk);
+        let epoch = gate.epoch.load(Acquire);
+        if gate.stop.load(Acquire)
+            || (vk != ESC
+                && !gate.mapped(index, false)
+                && !gate.mapped(index, true)
+                && gate.initially_held[index / 64].load(Relaxed) & (1 << (index % 64)) == 0)
+        {
+            return;
+        }
+        // Tao 的设备事件在 WM_INPUT 所属 UI 线程交付，使用消息入队时间与 LL 时间戳比对。
+        let now = system_tick_ms();
+        let tick = unsafe { windows::Win32::UI::WindowsAndMessaging::GetMessageTime() } as u32;
+        let event_tick_ms = if tick == 0 {
+            now
+        } else {
+            expand_event_tick(tick, now)
+        };
+        self.queue_device(Edge {
+            epoch,
+            vk,
+            down,
+            at_ms: video_hub::monotonic_ms().saturating_sub(now.saturating_sub(event_tick_ms)),
+            event_tick_ms,
+            shifted: down && key_down(0x10),
+            ctrl: vk == ESC && down && key_down(0x11),
+        });
+    }
+
+    fn queue_device(&self, edge: Edge) {
+        let gate = &self.gate;
+        if !gate.device_edges.push(edge) {
+            gate.reset_pending.store(true, Release);
+        }
+        if self.native.is_some() {
+            // SAFETY: 目标是创建本实例的消息线程。消息本身不能提交按键。
+            let _ =
+                unsafe { PostThreadMessageW(self.thread_id, DEVICE_WAKE, WPARAM(0), LPARAM(0)) };
+        }
     }
 
     /// 替换连接提供方。先关闭旧通道与封存旧边沿，原控制态降为待机，重新启用由玩家决定。
@@ -1061,29 +1566,26 @@ impl KeyboardHook {
         })
     }
 
-    /// 标记可接收游戏输入的窗口 HWND（以 isize 表示）。必须同时匹配系统前台窗口。
-    /// `None`、无效或外进程窗口均清除焦点并封存按住状态。应用窗口切换也会执行归中。
-    pub fn set_focused_window(&self, hwnd: Option<isize>) {
-        self.update(|state, fg| {
-            let hwnd = hwnd.filter(|hwnd| app_owns_window(*hwnd)).unwrap_or(0);
-            if state.focused != hwnd {
-                state.focused = hwnd;
-                state.neutralize(fg);
-            }
+    /// 设置主窗 HWND 与待机快捷键的界面过滤状态。手动控制启用后始终处理映射键。
+    pub fn set_main_ui(&self, main: Option<isize>, blocked: bool) {
+        self.update(|state, _| {
+            state.focused = main.filter(|hwnd| app_owns_window(*hwnd)).unwrap_or(0);
+            state.block = (state.block & !(InputBlock::Ui as u8))
+                | if blocked { InputBlock::Ui as u8 } else { 0 };
         });
     }
 
-    /// 仅在失焦通知来自当前目标时清除，避免迟到的失焦事件抹掉新窗口焦点。
-    pub fn clear_focused_window(&self, hwnd: isize) {
-        self.update(|state, fg| {
-            if state.focused == hwnd && hwnd != 0 {
-                state.focused = 0;
-                state.neutralize(fg);
-            }
-        });
+    /// 网关登记窗口后启用诊断，避免分发线程先消费尚无归属的样本。
+    pub(super) fn start_probe(&self) {
+        self.gate.probe_active.store(true, Release);
     }
 
-    /// 更新一个输入抑制原因。进入抑制时归中并透传，所有原因解除后才可恢复游戏输入。
+    /// 登记浮窗句柄，仅用于区分前台诊断类别。
+    pub(super) fn set_pad_hwnd(&self, hwnd: Option<isize>) {
+        self.gate.pad_hwnd.store(hwnd.unwrap_or(0), Release);
+    }
+
+    /// 更新待机快捷键的抑制状态。玩家已经启用的游戏键可以跨模态和焦点切换。
     pub fn set_block(&self, reason: InputBlock, blocked: bool) {
         self.update(|state, _| {
             let mask = reason as u8;
@@ -1091,21 +1593,6 @@ impl KeyboardHook {
                 state.block |= mask;
             } else {
                 state.block &= !mask;
-            }
-        });
-    }
-
-    /// 同时更新输入框和 IME 两个抑制位。组合态与输入框切换交错时，不会瞬间重新接受按键。
-    pub fn set_editor_blocks(&self, typing: bool, ime: bool) {
-        self.update(|state, _| {
-            let typing_mask = InputBlock::Typing as u8;
-            let ime_mask = InputBlock::Ime as u8;
-            state.block &= !(typing_mask | ime_mask);
-            if typing {
-                state.block |= typing_mask;
-            }
-            if ime {
-                state.block |= ime_mask;
             }
         });
     }
@@ -1119,6 +1606,15 @@ impl KeyboardHook {
     pub fn set_keymap(&self, map: Keymap) {
         self.update(|state, fg| {
             state.fence();
+            // 钩子先以默认图安装。载入自定义映射时，只为新增的映射键采样当前按住状态。
+            for vk in 0..KEYS {
+                if (map.targets[0][vk].is_some() || map.targets[1][vk].is_some())
+                    && !state.gate.mapped(vk, false)
+                    && !state.gate.mapped(vk, true)
+                {
+                    state.gate.sample_held(vk, key_down);
+                }
+            }
             state.gate.publish_mapping(&map);
             state.map = map;
             state.neutralize(fg);
@@ -1132,11 +1628,11 @@ impl Drop for KeyboardHook {
         self.update(|state, _| {
             let _ = state.set_mode(Closed, 0);
         });
-        // SAFETY: thread_id 由原生线程在建立消息队列后发送，失败时线程的定时器负责唤醒。
-        unsafe {
-            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
-        }
         if let Some(native) = self.native.take() {
+            // SAFETY: thread_id 由原生线程在建立消息队列后发送，失败时线程的定时器负责唤醒。
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
             let _ = native.join();
         }
         if let Some(worker) = self.worker.take()
@@ -1149,6 +1645,113 @@ impl Drop for KeyboardHook {
         }
     }
 }
+
+/// 用于在宿主显示浮窗的精确时刻驱动真实的边沿队列和分发逻辑。仅模拟 Win32 观察与调度。
+#[cfg(test)]
+pub(super) struct TestKeyboardInput {
+    producer: Producer,
+    dispatch: Arc<Mutex<Dispatch>>,
+}
+
+#[cfg(test)]
+impl KeyboardHook {
+    /// 窗口回归仅用受控边沿生产者取代桌面输入，生产分发线程和宿主回调按正常方式运行。
+    pub(super) fn test_dispatcher(actions: KeyboardActions) -> Result<Self, KeyboardHookError> {
+        Self::start_threads(actions, video_hub::monotonic_ms, false)
+    }
+
+    pub(super) fn test_input(&self) -> TestKeyboardInput {
+        TestKeyboardInput {
+            producer: Producer {
+                gate: Arc::clone(&self.gate),
+                now_ms: video_hub::monotonic_ms,
+                down_epoch: [0; KEYS],
+                native_press: [None; KEYS],
+                native_release: [None; KEYS],
+            },
+            dispatch: Arc::clone(&self.dispatch),
+        }
+    }
+
+    pub(super) fn test_fixture() -> (Self, TestKeyboardInput) {
+        let gate = Arc::new(HookGate::new());
+        let dispatch = Arc::new(Mutex::new(Dispatch::new(Arc::clone(&gate))));
+        let input = TestKeyboardInput {
+            producer: Producer {
+                gate: Arc::clone(&gate),
+                now_ms: video_hub::monotonic_ms,
+                down_epoch: [0; KEYS],
+                native_press: [None; KEYS],
+                native_release: [None; KEYS],
+            },
+            dispatch: Arc::clone(&dispatch),
+        };
+        let hook = Self {
+            gate,
+            dispatch,
+            thread_id: 0,
+            native: None,
+            worker: None,
+            owns_installation: false,
+        };
+        (hook, input)
+    }
+}
+
+#[cfg(test)]
+impl TestKeyboardInput {
+    /// 使用调用方指定的前台采样源执行 Win32 路由；边沿只进入测试钩子的队列。
+    pub(super) fn enqueue_in_foreground(
+        &mut self,
+        vk: u8,
+        down: bool,
+        foreground: impl FnOnce() -> isize,
+    ) -> bool {
+        self.producer.hardware(
+            &KBDLLHOOKSTRUCT {
+                vkCode: u32::from(vk),
+                time: system_tick_ms() as u32,
+                ..Default::default()
+            },
+            down,
+            foreground,
+            |_| false,
+        )
+    }
+
+    pub(super) fn enqueue(&mut self, vk: u8, down: bool, foreground: isize) -> bool {
+        let tick = system_tick_ms();
+        self.producer.offer_observed(
+            NativeKey {
+                remapped: false,
+                vk,
+                down,
+                at_ms: 0,
+                event_tick_ms: tick,
+                shifted: false,
+                ctrl: false,
+                foreground,
+            },
+            tick,
+        )
+    }
+
+    /// 输入未带修饰键的 VK 按下或松开，返回生产回调是否吞键。分发使用同一毫秒观察值以固定调度。
+    pub(super) fn edge(&mut self, vk: u8, down: bool, foreground: isize) -> bool {
+        let consumed = self.enqueue(vk, down, foreground);
+        if let Some(edge) = self.producer.gate.edges.pop() {
+            let tick = edge.event_tick_ms;
+            self.dispatch
+                .lock()
+                .unwrap()
+                .process(edge, foreground, || tick);
+        }
+        consumed
+    }
+}
+
+#[cfg(test)]
+mod easycon_capture_parity;
 
 #[cfg(test)]
 mod tests {
@@ -1182,6 +1785,8 @@ mod tests {
                     gate,
                     now_ms: video_hub::monotonic_ms,
                     down_epoch: [0; KEYS],
+                    native_press: [None; KEYS],
+                    native_release: [None; KEYS],
                 },
             }
         }
@@ -1194,23 +1799,45 @@ mod tests {
             ctrl: bool,
             foreground: isize,
         ) -> (bool, Option<Action>) {
+            self.state.reconcile(foreground);
             let consumed = self.input.offer(NativeKey {
+                remapped: false,
                 vk,
                 down,
                 at_ms,
+                event_tick_ms: at_ms,
                 ctrl,
                 foreground,
                 shifted: false,
-                other_modifier: false,
-                already_down: false,
             });
             let action = self
                 .state
                 .gate
                 .edges
                 .pop()
-                .and_then(|edge| self.state.process(edge, foreground));
+                .and_then(|edge| self.state.process(edge, foreground, || at_ms));
             (consumed, action)
+        }
+
+        fn queue_key(&mut self, vk: u8, down: bool, ctrl: bool, tick: u32, callback_ms: u64) {
+            assert!(self.input.offer_observed(
+                NativeKey {
+                    remapped: false,
+                    vk,
+                    down,
+                    ctrl,
+                    at_ms: 0,
+                    event_tick_ms: expand_event_tick(tick, callback_ms),
+                    shifted: false,
+                    foreground: APP,
+                },
+                callback_ms
+            ));
+        }
+
+        fn dispatch_at(&mut self, tick_ms: u64) -> Option<Action> {
+            let edge = self.state.gate.edges.pop().unwrap();
+            self.state.process(edge, APP, || tick_ms)
         }
 
         fn report_ends_in(&self, count: usize, report: &SwitchReport) {
@@ -1260,20 +1887,24 @@ mod tests {
             ] {
                 clock.advance_to(start + offset);
                 if native {
-                    NATIVE_MS.store(start + offset, Release);
-                    assert!(f.input.offer_observed(NativeKey {
-                        vk: b'L',
-                        down,
-                        at_ms: 0,
-                        shifted: false,
-                        ctrl: false,
-                        other_modifier: false,
-                        already_down: false,
-                        foreground: APP,
-                    }));
+                    // 消息泵晚 7 ms 收到按键；脚本 WAIT 使用回推后的物理观察时刻。
+                    NATIVE_MS.store(start + offset + 7, Release);
+                    assert!(f.input.offer_observed(
+                        NativeKey {
+                            remapped: false,
+                            vk: b'L',
+                            down,
+                            at_ms: 0,
+                            event_tick_ms: 100 + offset,
+                            shifted: false,
+                            ctrl: false,
+                            foreground: APP,
+                        },
+                        100 + offset + 7
+                    ));
                     let edge = f.state.gate.edges.pop().unwrap();
                     assert_eq!(edge.at_ms, start + offset);
-                    f.state.process(edge, APP);
+                    f.state.process(edge, APP, || 100 + offset + 7);
                 } else {
                     request(
                         "controller.key",
@@ -1320,56 +1951,882 @@ mod tests {
     }
 
     #[test]
-    fn escape_is_edge_triggered_and_debounced_without_blocking_close() {
+    fn recording_clock_saturates_for_an_event_before_process_clock_initialization() {
         let mut f = Fixture::new();
-        assert!(f.event(ESC, true, 1, false, APP).1 == Some(Action::Stop));
-        assert_eq!(f.state.mode, Standby);
-        assert!(f.event(ESC, true, 250, false, APP).0);
-        assert_eq!(f.state.mode, Standby);
-        assert!(!f.event(b'C', true, 251, false, APP).0);
-        assert!(f.event(ESC, false, 252, false, APP).0);
-        assert!(f.event(ESC, true, 253, false, APP).0);
-        assert_eq!(f.state.mode, Enabled);
-        f.event(ESC, false, 254, false, APP);
-        assert!(f.event(ESC, true, 255, false, APP).1.is_none());
-        assert_eq!(f.state.mode, Enabled);
-        f.event(ESC, false, 256, false, APP);
-        assert!(f.event(ESC, true, 257, true, APP).1 == Some(Action::Close));
-        assert_eq!(f.state.mode, Closed);
-        assert!(!f.event(ESC, true, 258, true, APP).0);
+        f.input.now_ms = || 0;
+        f.queue_key(b'L', true, false, 100, 130);
+        assert_eq!(f.state.gate.edges.pop().unwrap().at_ms, 0);
     }
 
     #[test]
-    fn independently_blocked_input_keeps_old_keys_released() {
+    fn event_tick_handles_wrap_and_bounded_timer_skew() {
+        const WRAP: u64 = 1 << 32;
+        assert_eq!(expand_event_tick(u32::MAX - 9, WRAP + 20), WRAP - 10);
+        assert_eq!(expand_event_tick(116, WRAP + 100), WRAP + 100);
+        assert_eq!(expand_event_tick(117, WRAP + 100), 117);
+        assert_eq!(expand_event_tick(4, WRAP - 2), WRAP - 2);
+    }
+
+    #[test]
+    fn legacy_pad_release_matches_wire_and_never_replays_an_old_tap() {
+        // 六帧取自归档 PySide6 4aeb226 的 MemoryTransport，并以 EasyCon ECKeyUtil + GetBytes 复核。
+        // 按实际键位 L=A、D=左摇杆右、K=B。
+        // 直接比对线上 8 字节，避免用当前编码器同时生成实测值与期望值。
+        const A: u64 = 0x0001_0108_0402_0180;
+        const A_RIGHT: u64 = 0x0001_010f_7c02_0180;
+        const RIGHT: u64 = 0x0000_010f_7c02_0180;
+        const NEUTRAL: u64 = 0x0000_0108_0402_0180;
+        const B: u64 = 0x0000_4108_0402_0180;
+
         let mut f = Fixture::new();
+        let start = f.transport.writes().len(); // 跳过握手
+        let taps = f.state.port.as_ref().unwrap().subscribe_manual_tap();
+        let timeout = Duration::from_secs(2);
+        for (vk, down, ms, changes_state) in [
+            (b'L', true, 100, true),
+            (b'L', true, 140, false), // 系统长按连发不会改变状态
+            (b'D', true, 180, true),
+            (b'L', false, 220, true), // 只释放 A，方向仍保持
+            (b'D', false, 260, true),
+        ] {
+            assert!(f.event(vk, down, ms, false, APP).0);
+            if changes_state {
+                taps.recv_timeout(timeout).expect("等待本次按键状态成帧");
+            }
+        }
+
+        // HOME 已按下又松开。三秒内未再触键，在恢复分发时排完环队列。
+        f.queue_key(b'C', true, false, 400, 400);
+        f.queue_key(b'C', false, false, 450, 450);
+        assert!(f.dispatch_at(3450).is_none());
+        assert!(f.dispatch_at(3450).is_none());
+        assert!(f.state.gate.edges.pop().is_none());
+
+        // 用下一次真实 B 的写出作为 FIFO 屏障，防止只检查某一瞬间的中立快照而漏掉补按。
+        for (down, ms) in [(true, 3500), (false, 3540)] {
+            assert!(f.event(b'K', down, ms, false, APP).0);
+            assert_eq!(
+                taps.recv_timeout(timeout).unwrap().edge.change,
+                ManualInputChange::Button {
+                    button: SwitchButton::B,
+                    pressed: down
+                }
+            );
+        }
+        let packets: Vec<_> = f.transport.writes()[start..]
+            .iter()
+            .map(|bytes| {
+                u64::from_be_bytes(bytes.as_slice().try_into().expect("手柄报告为 8 字节"))
+            })
+            .collect();
+        let idle = packets
+            .strip_prefix(&[A, A_RIGHT, RIGHT, NEUTRAL][..])
+            .and_then(|rest| rest.strip_suffix(&[B, NEUTRAL][..]))
+            .expect("按下、逐键释放及下一次新输入必须匹配原版串口报文");
+        assert!(
+            idle.iter().all(|packet| *packet == NEUTRAL),
+            "空闲期间出现旧动作：{idle:x?}"
+        );
+    }
+
+    #[test]
+    fn native_and_ring_delays_fence_gameplay_and_release_held_keys() {
+        // 系统单独积压、分发单独积压、两处各小于时限但合计达标。
+        for (os_delay, ring_delay) in [(101, 0), (0, 100), (60, 40)] {
+            let mut f = Fixture::new();
+            f.input.now_ms = || 0; // 首次进程时间读数也能区分已经过期的系统消息。
+            let first = f.transport.reports().len();
+            assert!(f.event(b'C', true, 0, false, APP).0);
+            let pressed = SwitchReport {
+                buttons: vec![SwitchButton::Home],
+                ..SwitchReport::NEUTRAL
+            };
+            f.report_ends_in(first + 1, &pressed);
+            let tick: u64 = (1 << 32) - 32;
+            let dispatch_ms = tick + os_delay + ring_delay;
+            f.queue_key(b'C', false, false, tick as u32, tick + os_delay);
+            f.queue_key(b'L', true, false, dispatch_ms as u32, dispatch_ms);
+            let epoch = f.state.gate.epoch.load(Acquire);
+            assert!(f.dispatch_at(dispatch_ms).is_none());
+            assert!(f.state.gate.epoch.load(Acquire) > epoch);
+            assert!(f.dispatch_at(dispatch_ms).is_none());
+            assert!(f.state.held.iter().all(Option::is_none));
+            assert_eq!(f.state.mode, Enabled);
+            f.report_ends_in(first + 2, &SwitchReport::NEUTRAL);
+            // 同批后续 L 已封存。新按键正常接管，用最后一帧确认中间没有重放。
+            assert!(f.event(b'C', true, 1, false, APP).0);
+            f.report_ends_in(first + 3, &pressed);
+            assert_eq!(f.transport.reports().len(), first + 3);
+        }
+    }
+
+    #[test]
+    fn queued_shortcuts_survive_gameplay_timeout_only_in_the_same_input_scope() {
+        for ctrl in [false, true] {
+            for block in [false, true] {
+                let mut f = Fixture::new();
+                f.queue_key(b'L', true, false, 100, 100);
+                f.queue_key(ESC, true, ctrl, 101, 101);
+                assert!(f.dispatch_at(300).is_none());
+                if block {
+                    f.state.set_mode(Standby, APP).unwrap();
+                    f.state.set_mode(Enabled, APP).unwrap();
+                    assert!(f.dispatch_at(300).is_none());
+                    assert_eq!(f.state.mode, Enabled);
+                } else {
+                    assert!(f.dispatch_at(300) == Some(Action::Close));
+                    assert_eq!(f.state.mode, Closed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lease_taken_during_backlog_reset_fences_queued_close() {
+        let mut f = Fixture::new();
+        f.queue_key(b'L', true, false, 100, 100);
+        f.queue_key(ESC, true, true, 101, 101);
+        let edge = f.state.gate.edges.pop().unwrap();
+        let port = f.state.port.clone().unwrap();
+        let mut lease = None;
+        // 在分发线程取完快照、即将发出归中时接管，模拟两次核对间的交接。
+        f.state.process(edge, APP, || {
+            lease = Some(port.acquire().unwrap());
+            300
+        });
+        assert_eq!(f.state.mode, Standby);
+        assert!(f.dispatch_at(300).is_none());
+        assert_eq!(f.state.mode, Standby);
+        drop(lease);
+    }
+
+    #[test]
+    fn native_hook_thread_pumps_messages_with_its_producer_until_quit() {
+        use windows::Win32::UI::WindowsAndMessaging::{WH_GETMESSAGE, WM_APP};
+
+        const PROBE: u32 = WM_APP + 11;
+        static OBSERVER: Mutex<Option<mpsc::Sender<(usize, u32, bool)>>> = Mutex::new(None);
+        unsafe extern "system" fn observe(code: i32, kind: WPARAM, detail: LPARAM) -> LRESULT {
+            if code == HC_ACTION as i32 {
+                // SAFETY: WH_GETMESSAGE 在目标线程返回当前 MSG。只辨认此测试的私有消息。
+                let msg = unsafe { &*(detail.0 as *const MSG) };
+                if msg.message == PROBE
+                    && let Some(tx) = OBSERVER.lock().unwrap().as_ref()
+                {
+                    let ready = PRODUCER.with(|slot| slot.borrow().is_some());
+                    let _ = tx.send((msg.wParam.0, unsafe { GetCurrentThreadId() }, ready));
+                }
+            }
+            unsafe { CallNextHookEx(None, code, kind, detail) }
+        }
+
+        let gate = Arc::new(HookGate::new()); // 关闭态、空映射，仅测试本线程的 USER32 队列。
+        let (ready, tid) = mpsc::sync_channel(1);
+        let worker_gate = gate.clone();
+        let worker =
+            thread::spawn(move || run_hook(worker_gate, video_hub::monotonic_ms, true, ready));
+        let deadline = Duration::from_secs(2);
+        let tid = tid.recv_timeout(deadline).unwrap().unwrap();
+        let (tx, rx) = mpsc::channel();
+        *OBSERVER.lock().unwrap() = Some(tx);
+        // SAFETY: 观察钩子只作用于此测试创建的线程，不处理任何键盘消息。
+        // 系统在线程退出时移除属于它的钩子；提前卸下观察钩子再退出生产消息泵。
+        unsafe {
+            let observer = SetWindowsHookExW(WH_GETMESSAGE, Some(observe), None, tid).unwrap();
+            for id in 1..=32 {
+                PostThreadMessageW(tid, PROBE, WPARAM(id), LPARAM(0)).unwrap();
+            }
+            let delivered: Vec<_> = (1..=32)
+                .map(|_| rx.recv_timeout(deadline))
+                .take_while(Result::is_ok)
+                .map(Result::unwrap)
+                .collect();
+            UnhookWindowsHookEx(observer).unwrap();
+            PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)).unwrap();
+            worker.join().unwrap();
+            OBSERVER.lock().unwrap().take();
+            assert_eq!(
+                delivered,
+                (1..=32).map(|id| (id, tid, true)).collect::<Vec<_>>()
+            );
+        }
+        assert!(gate.stop.load(Acquire));
+    }
+
+    #[test]
+    fn hook_probe_classifies_native_messages_and_escape_routes() {
+        const PAD: isize = 44;
+        for (foreground, window_index) in [(0, 0), (APP, 1), (PAD, 2), (APP + 1, 3)] {
+            for (vk, category) in [(b'L', 1), (b'P', 4), (ESC, 5), (0xE5, 2), (0xE7, 3)] {
+                for (blocked, standby, injected) in [
+                    (false, false, false),
+                    (true, false, false),
+                    (false, true, false),
+                    (false, false, true),
+                    (true, true, true),
+                ] {
+                    let mut f = Fixture::new();
+                    if blocked {
+                        f.state.block = InputBlock::Ui as u8;
+                    }
+                    if standby {
+                        f.state.set_mode(Standby, foreground).unwrap();
+                    }
+                    f.state.reconcile(foreground);
+                    let gate = &f.state.gate;
+                    gate.pad_hwnd.store(PAD, Relaxed);
+                    gate.probe_active.store(true, Relaxed);
+                    let data = KBDLLHOOKSTRUCT {
+                        vkCode: u32::from(vk),
+                        time: system_tick_ms() as u32,
+                        flags: if injected {
+                            LLKHF_INJECTED
+                        } else {
+                            Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let consumed = f.input.hardware(&data, true, || foreground, |_| false);
+                    let expected_consumed = !standby && matches!(vk, b'L' | ESC);
+                    assert_eq!(
+                        consumed, expected_consumed,
+                        "vk={vk} foreground={foreground}"
+                    );
+                    let blocked_input = standby
+                        && blocked
+                        && foreground == APP
+                        && !injected
+                        && matches!(vk, b'L' | ESC);
+                    let expected = (1 << category)
+                        | (u64::from(injected) << 6)
+                        | (u64::from(blocked_input) << 7)
+                        | (u64::from(standby) << 8);
+                    assert_eq!(
+                        gate.seen_probe.load(Relaxed),
+                        expected << (window_index * PROBE_NAMES.len())
+                    );
+                    if vk == ESC {
+                        let stage = if consumed {
+                            InputStage::ShortcutAccepted
+                        } else {
+                            InputStage::ShortcutPassed
+                        };
+                        assert_ne!(gate.seen_stages.load(Relaxed) & (1 << stage as u8), 0);
+                    }
+                }
+            }
+        }
+        // 即使回调没有可路由的键或尚无 Producer，入口分类也能确认 Win32 曾调用。
+        let gate = Arc::new(HookGate::new());
+        gate.probe_active.store(true, Relaxed);
+        let worker_gate = Arc::clone(&gate);
+        thread::spawn(move || {
+            PROBE_GATE.with(|slot| assert!(slot.set(worker_gate).is_ok()));
+            unsafe {
+                hook_proc(-1, WPARAM(0), LPARAM(0));
+            }
+        })
+        .join()
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let actions = KeyboardActions {
+            hook_probe: Arc::new(move |window, category| tx.send((window, category)).unwrap()),
+            ..Default::default()
+        };
+        let mut reported = 0;
+        report_probe(&gate, &actions, &mut reported);
+        report_probe(&gate, &actions, &mut reported);
+        let entries: Vec<_> = rx.try_iter().collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].1, "entry");
+    }
+
+    #[test]
+    fn native_first_down_and_repeats_follow_observed_edges_across_windows() {
+        for vk in [b'L', ESC, b'P'] {
+            for foreground in [APP + 1, APP] {
+                for async_down in [true, false] {
+                    for prior in ["fresh", "standby", "blocked", "injected", "heldAtInstall"] {
+                        let mut f = Fixture::new();
+                        let taps = f.state.port.as_ref().unwrap().subscribe_manual_tap();
+                        f.state.reconcile(foreground);
+                        let mut data = KBDLLHOOKSTRUCT {
+                            vkCode: u32::from(vk),
+                            time: system_tick_ms() as u32,
+                            ..Default::default()
+                        };
+                        let deliver = |input: &mut Producer, data: &KBDLLHOOKSTRUCT, down, fg| {
+                            input.hardware(
+                                data,
+                                down,
+                                || fg,
+                                |key| key == i32::from(vk) && async_down,
+                            )
+                        };
+                        match prior {
+                            "heldAtInstall" if vk != b'P' => {
+                                f.state.gate.sample_held(usize::from(vk), |_| true)
+                            }
+                            "standby" => f.state.set_mode(Standby, APP).unwrap(),
+                            "blocked" => {
+                                f.state.set_mode(Standby, APP).unwrap();
+                                f.state.block = InputBlock::Ui as u8;
+                                f.state.reconcile(APP);
+                            }
+                            "injected" => data.flags = LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED,
+                            _ => (),
+                        }
+                        if prior != "fresh" && prior != "heldAtInstall" {
+                            assert!(!deliver(&mut f.input, &data, true, APP));
+                            assert!(f.state.gate.edges.pop().is_none());
+                            data.flags = Default::default();
+                            f.state.block = 0;
+                            f.state.set_mode(Enabled, foreground).unwrap();
+                        }
+                        if matches!(prior, "standby" | "blocked" | "heldAtInstall") {
+                            assert!(
+                                !deliver(&mut f.input, &data, true, foreground),
+                                "转移时的连发 {prior}, vk={vk}"
+                            );
+                            assert!(!deliver(&mut f.input, &data, false, foreground));
+                            assert!(f.state.gate.edges.pop().is_none());
+                        }
+                        for _ in 0..3 {
+                            assert_eq!(
+                                deliver(&mut f.input, &data, true, foreground),
+                                vk != b'P',
+                                "vk={vk} foreground={foreground} async_down={async_down} prior={prior}"
+                            );
+                        }
+                        assert_eq!(deliver(&mut f.input, &data, false, foreground), vk == b'L');
+                        if vk != b'P' {
+                            let down = f.state.gate.edges.pop().unwrap();
+                            let up = f.state.gate.edges.pop();
+                            assert!(down.down && up.is_some() == (vk != ESC));
+                            let now = down.event_tick_ms;
+                            let action = f.state.process(down, foreground, || now);
+                            assert_eq!(action == Some(Action::Close), vk == ESC);
+                            if let Some(up) = up {
+                                assert!(!up.down);
+                                f.state.process(up, foreground, || now);
+                            }
+                            if vk == b'L' {
+                                for pressed in [true, false] {
+                                    assert_eq!(
+                                        taps.recv_timeout(Duration::from_secs(1))
+                                            .unwrap()
+                                            .edge
+                                            .change,
+                                        ManualInputChange::Button {
+                                            button: SwitchButton::A,
+                                            pressed
+                                        }
+                                    );
+                                }
+                            }
+                        }
+                        assert!(taps.try_recv().is_err());
+                        assert!(f.state.gate.edges.pop().is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn original_routing_accepts_remapped_keys_only_in_control() {
+        use windows::Win32::UI::WindowsAndMessaging::LLKHF_LOWER_IL_INJECTED;
+        for foreground in [APP, APP + 1] {
+            for vk in [b'L', ESC, b'P'] {
+                for flags in [
+                    LLKHF_INJECTED,
+                    LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED,
+                    LLKHF_LOWER_IL_INJECTED,
+                ] {
+                    for mode in [Enabled, Standby, Closed] {
+                        let mut f = Fixture::new();
+                        f.state.set_mode(mode, foreground).unwrap();
+                        let data = KBDLLHOOKSTRUCT {
+                            vkCode: u32::from(vk),
+                            flags,
+                            time: system_tick_ms() as u32,
+                            ..Default::default()
+                        };
+                        let routed = mode == Enabled && flags == LLKHF_INJECTED && vk != b'P';
+                        assert_eq!(
+                            f.input.hardware(&data, true, || foreground, |_| false),
+                            routed,
+                            "mode={mode:?}, vk={vk}, flags={flags:?}"
+                        );
+                        assert_eq!(
+                            f.input.hardware(&data, false, || foreground, |_| false),
+                            routed && vk != ESC
+                        );
+                        assert_eq!(f.state.gate.edges.pop().is_some(), routed);
+                        assert_eq!(f.state.gate.edges.pop().is_some(), routed && vk != ESC);
+                        assert!(f.state.gate.edges.pop().is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn original_routing_passes_escape_up_even_before_close_dispatch() {
+        for foreground in [APP, APP + 1] {
+            for repeats in [0, 1, 4] {
+                let mut f = Fixture::new();
+                let data = KBDLLHOOKSTRUCT {
+                    vkCode: u32::from(ESC),
+                    time: system_tick_ms() as u32,
+                    ..Default::default()
+                };
+                for _ in 0..=repeats {
+                    assert!(f.input.hardware(&data, true, || foreground, |_| false));
+                }
+                assert!(
+                    !f.input.hardware(&data, false, || foreground, |_| false),
+                    "Esc 松开属于前台程序"
+                );
+                let close = f.state.gate.edges.pop().unwrap();
+                assert!(close.down);
+                assert!(
+                    f.state.process(close, foreground, || close.event_tick_ms)
+                        == Some(Action::Close)
+                );
+                assert!(f.state.gate.edges.pop().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn native_release_before_delayed_device_press_cannot_leave_a_held_key() {
+        for vk in [b'C', b'L'] {
+            let mut f = Fixture::new();
+            let now = system_tick_ms() - 10;
+            assert!(f.input.hardware(
+                &KBDLLHOOKSTRUCT {
+                    vkCode: u32::from(vk),
+                    time: now as u32,
+                    ..Default::default()
+                },
+                false,
+                || APP + 1,
+                |_| false
+            ));
+            for delta in [0, 1, 5] {
+                let edge = Edge {
+                    epoch: f.state.gate.epoch.load(Acquire),
+                    at_ms: 0,
+                    event_tick_ms: now - delta,
+                    vk,
+                    down: true,
+                    shifted: false,
+                    ctrl: false,
+                };
+                assert!(f.state.gate.device_edges.push(edge));
+                f.input.drain_device();
+                assert!(f.state.gate.edges.pop().is_none(), "vk={vk}, delta={delta}");
+            }
+        }
+    }
+
+    #[test]
+    fn device_and_native_edges_share_each_press_and_release_across_epochs() {
+        for vk in [b'C', b'L'] {
+            for sequence in ["dU", "Du", "DdUu", "dDuU", "D d U u", "DUdu", "DUDUdudu"] {
+                let (hook, mut input) = KeyboardHook::test_fixture();
+                let port = ControllerPort::new();
+                port.connect_with("COM-test", Box::new(MockEasyConTransport::new()))
+                    .unwrap();
+                hook.attach(Some(port));
+                hook.set_mode(Enabled).unwrap();
+                let gate = &hook.gate;
+                let epoch = gate.epoch.load(Acquire);
+                let base = system_tick_ms().saturating_sub(60);
+                let mut seen = [0u64; 2];
+                for ch in sequence.chars().filter(|ch| !ch.is_whitespace()) {
+                    let native = ch.is_ascii_uppercase();
+                    let down = ch.eq_ignore_ascii_case(&'d');
+                    let source = usize::from(native);
+                    let tick = base + 10 * seen[source] + if down { 0 } else { 4 };
+                    if !down {
+                        seen[source] += 1;
+                    }
+                    if native {
+                        input.producer.hardware(
+                            &KBDLLHOOKSTRUCT {
+                                vkCode: u32::from(vk),
+                                time: tick as u32,
+                                ..Default::default()
+                            },
+                            down,
+                            || APP + 1,
+                            |_| false,
+                        );
+                    } else {
+                        hook.queue_device(Edge {
+                            epoch,
+                            at_ms: 0,
+                            event_tick_ms: tick,
+                            vk,
+                            down,
+                            shifted: false,
+                            ctrl: false,
+                        });
+                        input.producer.drain_device();
+                    }
+                }
+                let edges: Vec<_> = std::iter::from_fn(|| gate.edges.pop())
+                    .map(|edge| edge.down)
+                    .collect();
+                assert_eq!(
+                    edges,
+                    if sequence == "DUDUdudu" {
+                        vec![true, false, true, false]
+                    } else {
+                        vec![true, false]
+                    },
+                    "{vk} {sequence}"
+                );
+                hook.neutralize();
+                let new_epoch = gate.epoch.load(Acquire);
+                let stale = Edge {
+                    epoch,
+                    at_ms: 1,
+                    event_tick_ms: base + 100,
+                    vk,
+                    down: true,
+                    shifted: false,
+                    ctrl: false,
+                };
+                hook.queue_device(stale);
+                hook.queue_device(Edge {
+                    epoch: new_epoch,
+                    ..stale
+                });
+                hook.queue_device(Edge {
+                    down: false,
+                    ..stale
+                });
+                input.producer.drain_device();
+                assert_eq!(
+                    gate.edges.pop().map(|e| (e.down, e.epoch)),
+                    Some((true, new_epoch))
+                );
+                assert!(gate.edges.pop().is_none());
+                assert_eq!(input.producer.down_epoch[usize::from(vk)], new_epoch);
+            }
+        }
+    }
+
+    #[test]
+    fn device_only_keys_drive_serial_and_close_through_the_native_pump() {
+        for (vk, button) in [(b'C', SwitchButton::Home), (b'L', SwitchButton::A)] {
+            let (closed, close_rx) = mpsc::channel();
+            let actions = KeyboardActions {
+                close: Arc::new(move || {
+                    let _ = closed.send(());
+                }),
+                ..Default::default()
+            };
+            let hook = KeyboardHook::test_dispatcher(actions).unwrap();
+            let port = ControllerPort::new();
+            port.connect_with("COM-test", Box::new(MockEasyConTransport::new()))
+                .unwrap();
+            let taps = port.subscribe_manual_tap();
+            hook.attach(Some(port));
+            hook.set_mode(Enabled).unwrap();
+            for down in [true, true, false, false] {
+                hook.device_key(vk, down);
+            }
+            for pressed in [true, false] {
+                assert_eq!(
+                    taps.recv_timeout(Duration::from_secs(1))
+                        .expect("窗口设备边沿缺少串口报告")
+                        .edge
+                        .change,
+                    ManualInputChange::Button { button, pressed }
+                );
+            }
+            hook.device_key(ESC, true);
+            close_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("设备 Esc 未触发关闭");
+            assert_eq!(hook.mode(), Closed);
+        }
+    }
+
+    #[test]
+    fn enabled_epoch_changes_notify_window_consumers() {
+        for count in [1, 2, 4] {
+            let (tx, rx) = mpsc::channel();
+            let hook = KeyboardHook::test_dispatcher(KeyboardActions {
+                mode_changed: Arc::new(move |mode| {
+                    let _ = tx.send(mode);
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+            let port = ControllerPort::new();
+            port.connect_with("COM-test", Box::new(MockEasyConTransport::new()))
+                .unwrap();
+            hook.attach(Some(port));
+            hook.set_mode(Enabled).unwrap();
+            let wait_enabled = || loop {
+                if rx
+                    .recv_timeout(Duration::from_secs(1))
+                    .expect("等待同模式新代通知")
+                    == Enabled
+                {
+                    break;
+                }
+            };
+            wait_enabled();
+            for _ in 0..count {
+                hook.neutralize();
+                wait_enabled();
+            }
+        }
+    }
+
+    #[test]
+    fn original_escape_repeat_after_close_keeps_first_result_until_unhook() {
+        for foreground in [APP, APP + 1] {
+            for repeats in [1, 3] {
+                let mut f = Fixture::new();
+                let (first, action) = f.event(ESC, true, 1, false, foreground);
+                assert!(first && action == Some(Action::Close));
+                for _ in 0..repeats {
+                    let (swallowed, action) = f.event(ESC, true, 2, false, foreground);
+                    assert!(swallowed && action.is_none(), "关闭回调已发出且钩子仍安装");
+                }
+                assert!(!f.event(ESC, false, 3, false, foreground).0);
+                assert!(!f.event(ESC, true, 4, false, foreground).0);
+            }
+        }
+    }
+
+    #[test]
+    fn original_routing_mixed_sources_respect_lease_and_release_history() {
+        use windows::Win32::UI::WindowsAndMessaging::LLKHF_UP;
+        for first_software in [false, true] {
+            for stop in ["none", "standby", "lease"] {
+                let mut f = Fixture::new();
+                let source = |software, down| KBDLLHOOKSTRUCT {
+                    vkCode: u32::from(b'L'),
+                    time: system_tick_ms() as u32,
+                    flags: (if software {
+                        LLKHF_INJECTED
+                    } else {
+                        Default::default()
+                    }) | (if down { Default::default() } else { LLKHF_UP }),
+                    ..Default::default()
+                };
+                let send = |input: &mut Producer, data: &KBDLLHOOKSTRUCT, down| {
+                    input.hardware(data, down, || APP, |_| false)
+                };
+                assert!(send(&mut f.input, &source(first_software, true), true));
+                let edge = f.state.gate.edges.pop().unwrap();
+                f.state.process(edge, APP, || edge.event_tick_ms);
+                let port = f.state.port.clone().unwrap();
+                let lease = (stop == "lease").then(|| port.acquire().unwrap());
+                if stop == "standby" {
+                    f.state.set_mode(Standby, APP).unwrap();
+                }
+                f.state.reconcile(APP);
+                assert_eq!(
+                    send(&mut f.input, &source(!first_software, true), true),
+                    stop == "none"
+                );
+                let mut lower_up = source(true, false);
+                lower_up.flags |= LLKHF_LOWER_IL_INJECTED;
+                assert!(!send(&mut f.input, &lower_up, false));
+                assert_eq!(
+                    send(&mut f.input, &source(!first_software, false), false),
+                    stop == "none"
+                );
+                if stop != "none" {
+                    assert!(f.state.gate.edges.pop().is_none());
+                    assert!(!send(&mut f.input, &source(true, true), true));
+                    if let Some(lease) = lease {
+                        assert!(matches!(
+                            lease.release_with_deadline(Instant::now() + Duration::from_secs(2)),
+                            controller_port::NeutralReceipt::SerialWrite { .. }
+                        ));
+                    }
+                    f.state.set_mode(Enabled, APP).unwrap();
+                    assert!(!send(&mut f.input, &source(false, true), true));
+                    assert!(!send(&mut f.input, &source(false, false), false));
+                    assert!(send(&mut f.input, &source(true, true), true));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn release_during_keymap_snapshot_does_not_block_the_next_press() {
+        for vk in [b'L', b'K'] {
+            for was_down in [true, false] {
+                let mut f = Fixture::new();
+                let snapshot = Arc::clone(&f.state.gate);
+                let data = KBDLLHOOKSTRUCT {
+                    vkCode: u32::from(vk),
+                    time: system_tick_ms() as u32,
+                    ..Default::default()
+                };
+                snapshot.sample_held(usize::from(vk), |_| {
+                    // 自定义映射在宿主线程设置。Win32 线程可能在采样后立即收到物理松开。
+                    assert!(!f.input.hardware(&data, false, || APP, |_| false));
+                    was_down
+                });
+                assert!(f.input.hardware(&data, true, || APP, |_| false));
+                assert!(f.input.hardware(&data, false, || APP, |_| false));
+            }
+        }
+    }
+
+    #[test]
+    fn active_escape_closes_globally_and_standby_reserves_only_app_ctrl_escape() {
+        for foreground in [APP, APP + 1] {
+            for ctrl in [false, true] {
+                let mut f = Fixture::new();
+                let (consumed, action) = f.event(ESC, true, 1, ctrl, foreground);
+                assert!(consumed && action == Some(Action::Close));
+                assert_eq!(f.state.mode, Closed);
+                assert!(f.event(ESC, true, 2, ctrl, foreground).1.is_none());
+            }
+        }
+        let mut f = Fixture::new();
+        f.state.set_mode(Standby, APP).unwrap();
+        for (ctrl, foreground) in [(false, APP), (false, APP + 1), (true, APP + 1)] {
+            assert!(!f.event(ESC, true, 10, ctrl, foreground).0);
+            f.event(ESC, false, 11, ctrl, foreground);
+            assert_eq!(f.state.mode, Standby);
+        }
+        let (consumed, action) = f.event(ESC, true, 12, true, APP);
+        assert!(consumed && action == Some(Action::Close));
+        assert_eq!(f.state.mode, Closed);
+    }
+
+    #[test]
+    fn lease_allows_only_app_escape_to_request_stop() {
+        let mut f = Fixture::new();
+        let port = f.state.port.clone().unwrap();
+        let _lease = port.acquire().unwrap();
+        for vk in [b'C', ESC] {
+            assert!(!f.event(vk, true, 1, false, APP + 1).0);
+            assert!(!f.event(vk, false, 2, false, APP + 1).0);
+        }
+        let (consumed, action) = f.event(ESC, true, 3, false, APP);
+        assert!(consumed && action == Some(Action::Stop));
+        assert!(f.event(ESC, true, 4, false, APP).1.is_none());
+        assert_eq!(f.state.mode, Standby);
+    }
+
+    #[test]
+    fn global_gameplay_keeps_held_keys_across_focus() {
+        let mut f = Fixture::new();
+        let first = f.transport.reports().len();
         let pressed = SwitchReport {
-            buttons: vec![SwitchButton::Home],
+            buttons: vec![SwitchButton::A],
             ..SwitchReport::NEUTRAL
         };
-        let first = f.transport.reports().len();
-        assert!(f.event(b'C', true, 10, false, APP).0);
+        assert!(!f.event(b'U', true, 1, true, APP + 1).0);
+        assert!(!f.event(b'U', false, 2, true, APP + 1).0);
+        assert!(f.event(b'L', true, 3, true, APP + 1).0);
         f.report_ends_in(first + 1, &pressed);
-
-        f.state.block = InputBlock::Typing as u8 | InputBlock::Ime as u8 | InputBlock::Modal as u8;
-        f.state.reconcile(APP);
+        let epoch = f.state.gate.epoch.load(Acquire);
+        assert!(f.event(b'L', true, 4, false, APP + 2).0);
+        assert!(f.event(b'L', false, 5, false, APP).0);
+        assert_eq!(f.state.gate.epoch.load(Acquire), epoch);
         f.report_ends_in(first + 2, &SwitchReport::NEUTRAL);
-        assert!(!f.event(b'C', true, 11, false, APP).0);
-        assert!(!f.event(ESC, true, 12, false, APP).0);
-        f.state.block &= !(InputBlock::Typing as u8 | InputBlock::Ime as u8);
-        f.state.reconcile(APP);
-        assert!(!f.event(b'C', true, 13, false, APP).0);
-        f.state.block = 0;
-        f.state.reconcile(APP);
-        assert!(!f.event(b'C', true, 14, false, APP).0);
-        assert!(!f.event(b'C', false, 15, false, APP).0);
-        assert!(f.event(b'C', true, 16, false, APP).0);
-        f.report_ends_in(first + 3, &pressed);
+        assert_eq!(f.transport.reports().len(), first + 2);
+    }
 
-        // 前台在两次轮询之间切出并切回，外窗松键通过失效位通知，不投递按键内容。
-        assert!(!f.event(b'C', false, 17, false, APP + 1).0);
-        assert!(f.state.gate.reset_pending.swap(false, Ordering::AcqRel));
-        f.state.neutralize(APP);
-        f.report_ends_in(first + 4, &SwitchReport::NEUTRAL);
+    #[test]
+    fn bindings_distinguish_oem_and_numpad_and_read_legacy_aliases() {
+        let custom = Keymap::from_bindings(&BTreeMap::from([
+            ("1".into(), "A".into()),
+            ("numpadadd".into(), "A".into()),
+            ("numpadsubtract".into(), "B".into()),
+            ("oemplus".into(), "X".into()),
+            ("oemminus".into(), "Y".into()),
+        ]))
+        .unwrap();
+        let legacy = Keymap::from_bindings(&BTreeMap::from([
+            ("+".into(), "PLUS".into()),
+            ("-".into(), "MINUS".into()),
+        ]))
+        .unwrap();
+        for shift in [0, 1] {
+            assert_eq!(
+                custom.targets[shift][usize::from(b'1')],
+                Some(Target::Button(SwitchButton::A))
+            );
+            for (vk, button, old) in [
+                (0x6B, SwitchButton::A, SwitchButton::Plus),
+                (0x6D, SwitchButton::B, SwitchButton::Minus),
+                (0xBB, SwitchButton::X, SwitchButton::Plus),
+                (0xBD, SwitchButton::Y, SwitchButton::Minus),
+            ] {
+                assert_eq!(custom.targets[shift][vk], Some(Target::Button(button)));
+                assert_eq!(legacy.targets[shift][vk], Some(Target::Button(old)));
+            }
+        }
+    }
+
+    #[test]
+    fn enabled_pad_accepts_first_key_in_any_foreground_with_ui_signals() {
+        for flags in [InputBlock::Ui as u8, InputBlock::Modal as u8, 5, 0] {
+            for first in [APP, APP + 1] {
+                for last in [APP, APP + 1] {
+                    let mut f = Fixture::new();
+                    let taps = f.state.port.as_ref().unwrap().subscribe_manual_tap();
+                    f.state.block = flags;
+                    assert!(
+                        f.event(b'L', true, 1, false, first).0,
+                        "first={first}, last={last}, flags={flags}"
+                    );
+                    assert!(f.event(b'L', true, 2, false, last).0);
+                    assert!(!f.event(b'P', true, 3, false, last).0);
+                    assert!(f.event(b'L', false, 4, false, last).0);
+                    assert!(f.event(b'L', false, 5, false, last).0);
+                    for pressed in [true, false] {
+                        assert_eq!(
+                            taps.recv_timeout(Duration::from_secs(1))
+                                .unwrap()
+                                .edge
+                                .change,
+                            ManualInputChange::Button {
+                                button: SwitchButton::A,
+                                pressed
+                            }
+                        );
+                    }
+                    assert!(f.event(ESC, true, 6, false, last).1 == Some(Action::Close));
+                    assert!(!f.event(b'L', true, 7, false, first).0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn owned_native_dialog_inherits_only_the_modal_block() {
+        const DIALOG: isize = APP + 1;
+        const EXTERNAL: isize = APP + 2;
+        let owned = |window| window == APP || window == DIALOG;
+        for foreground in [APP, DIALOG, EXTERNAL] {
+            assert!(!input_blocked(0, APP, foreground, owned));
+            assert_eq!(
+                input_blocked(InputBlock::Ui as u8, APP, foreground, owned),
+                foreground == APP
+            );
+            assert_eq!(
+                input_blocked(InputBlock::Modal as u8, APP, foreground, owned),
+                foreground != EXTERNAL
+            );
+        }
     }
 
     #[test]
@@ -1396,29 +2853,103 @@ mod tests {
         let stale = Edge {
             epoch: f.state.gate.epoch.load(Acquire),
             at_ms: 1,
+            event_tick_ms: 1,
             vk: b'C',
             down: true,
             shifted: false,
             ctrl: false,
         };
         f.state.neutralize(APP);
-        f.state.process(stale, APP);
+        f.state.process(stale, APP, || 1);
         f.report_ends_in(first + 2, &SwitchReport::NEUTRAL);
         assert_eq!(f.transport.reports().len(), first + 2);
         assert_eq!(f.state.mode, Enabled);
     }
 
     #[test]
+    fn mapped_input_stages_are_reported_once_without_unmapped_keys_or_key_releases() {
+        // 固定反例：有效 L 已在模拟串口入队，但开启浮窗后的诊断仍然为空。
+        let injected = |input: &mut Producer, vk: u8, down| {
+            input.hardware(
+                &KBDLLHOOKSTRUCT {
+                    vkCode: u32::from(vk),
+                    flags: LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED,
+                    ..Default::default()
+                },
+                down,
+                || 0,
+                |_| false,
+            )
+        };
+        for taps in [0, 1, 2, 8] {
+            let (hook, mut input) = KeyboardHook::test_fixture();
+            let port = ControllerPort::new();
+            port.connect_with("COM-qa", Box::new(MockEasyConTransport::new()))
+                .unwrap();
+            hook.attach(Some(port));
+            hook.set_keymap(Keymap::from_bindings(&[("l".into(), "A".into())].into()).unwrap());
+            hook.set_mode(Standby).unwrap();
+            for vk in 0..=u8::MAX {
+                if vk != b'L' && vk != ESC {
+                    assert!(!injected(&mut input.producer, vk, true));
+                    assert!(!injected(&mut input.producer, vk, false));
+                    assert!(!input.edge(vk, true, 0));
+                    assert!(!input.edge(vk, false, 0));
+                }
+            }
+            assert!(!injected(&mut input.producer, b'L', false));
+            assert!(!input.edge(b'L', false, 0));
+            for _ in 0..taps {
+                assert!(!injected(&mut input.producer, b'L', true));
+                assert!(!input.edge(b'L', true, 0));
+                assert!(!input.edge(b'L', false, 0));
+            }
+            hook.set_mode(Enabled).unwrap();
+            for _ in 0..taps {
+                assert!(input.edge(b'L', true, 0));
+                assert!(input.edge(b'L', false, 0));
+            }
+            let (tx, rx) = mpsc::channel();
+            let stop = Arc::clone(&hook.gate);
+            run_dispatch(
+                Arc::clone(&hook.gate),
+                Arc::clone(&hook.dispatch),
+                KeyboardActions {
+                    mode_changed: Arc::new(move |_| stop.stop.store(true, Release)),
+                    pad_input: Arc::new(move |stage| tx.send(stage).unwrap()),
+                    ..Default::default()
+                },
+            );
+            let mut stages: Vec<_> = rx.try_iter().collect();
+            stages.sort_unstable();
+            if taps == 0 {
+                assert!(stages.is_empty(), "未绑定键和单独松键不应产生诊断");
+            } else {
+                assert_eq!(
+                    stages,
+                    [
+                        "hookAccepted",
+                        "hookInjected",
+                        "hookStandby",
+                        "submitAccepted"
+                    ],
+                    "taps={taps}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn bounded_queue_preserves_edge_order_and_fails_open_when_full() {
         let mut f = Fixture::new();
         let key = NativeKey {
+            remapped: false,
             vk: b'C',
             down: true,
             at_ms: 0,
+            event_tick_ms: 0,
             shifted: false,
             ctrl: false,
-            other_modifier: false,
-            already_down: false,
             foreground: APP,
         };
         for i in 0..CAPACITY {
@@ -1437,15 +2968,141 @@ mod tests {
             assert_eq!(edge.at_ms, i as u64);
             assert_eq!(edge.epoch, epoch);
             assert_eq!(edge.down, i % 2 == 0);
-            f.state.process(edge, APP);
+            f.state.process(edge, APP, || i as u64);
         }
         assert!(f.state.gate.edges.pop().is_none());
+        assert!(!f.input.offer(key));
+        assert!(!f.input.offer(NativeKey { down: false, ..key }));
         assert!(f.input.offer(key));
         assert!(f.state.gate.edges.pop().unwrap().epoch > epoch);
     }
 
     #[test]
-    fn pyside6_default_keymap_drives_sticks_shoulders_and_plus_minus() {
+    fn keyboard_timeout_between_dispatch_check_and_submission_discards_the_old_key() {
+        let mut f = Fixture::new();
+        let port = f.state.port.clone().unwrap();
+        let taps = port.subscribe_manual_tap();
+        f.queue_key(b'L', true, false, 1, 1);
+        let previous = f.state.gate.edges.pop().unwrap();
+        f.state.process(previous, APP, || {
+            port.manual_channel()
+                .submit_keyboard_with_age(
+                    ManualInputEdge {
+                        connection_generation: port.output().connection_generation,
+                        edge_seq: bdsp_core_gateway::next_manual_edge(),
+                        observed_at_ms: 1,
+                        change: ManualInputChange::Button {
+                            button: SwitchButton::Home,
+                            pressed: true,
+                        },
+                    },
+                    MANUAL_INPUT_MAX_AGE,
+                )
+                .unwrap();
+            assert!(
+                f.transport
+                    .wait_for_reports(1, Instant::now() + Duration::from_secs(2))
+            );
+            1
+        });
+        // 同队列的显式后续输入应是首个写出的边沿，超时前分发的 L 不得抢在它前面。
+        let next = ManualInputEdge {
+            connection_generation: port.output().connection_generation,
+            edge_seq: bdsp_core_gateway::next_manual_edge(),
+            observed_at_ms: 2,
+            change: ManualInputChange::Button {
+                button: SwitchButton::B,
+                pressed: true,
+            },
+        };
+        assert!(port.manual_channel().submit(next).unwrap());
+        assert_eq!(
+            taps.recv_timeout(Duration::from_secs(2)).unwrap().edge,
+            next
+        );
+    }
+
+    #[test]
+    fn queued_keyboard_timeout_preserves_only_the_current_background_session() {
+        const BACKGROUND: isize = APP + 3;
+        for repeats in 1..=3 {
+            for handoff in ["none", "lease", "reconnect", "previous-esc"] {
+                let mut f = Fixture::new();
+                let port = f.state.port.clone().unwrap();
+                let channel = port.manual_channel();
+                assert!(f.event(b'L', true, 1, false, BACKGROUND).0);
+                f.report_ends_in(
+                    1,
+                    &SwitchReport {
+                        buttons: vec![SwitchButton::A],
+                        ..SwitchReport::NEUTRAL
+                    },
+                );
+                if handoff == "previous-esc" {
+                    f.queue_key(ESC, true, false, 10, 10);
+                }
+                for n in 0..repeats {
+                    let edge = ManualInputEdge {
+                        connection_generation: port.output().connection_generation,
+                        edge_seq: bdsp_core_gateway::next_manual_edge(),
+                        observed_at_ms: 2,
+                        change: ManualInputChange::Button {
+                            button: SwitchButton::Home,
+                            pressed: true,
+                        },
+                    };
+                    assert!(
+                        channel
+                            .submit_keyboard_with_age(edge, MANUAL_INPUT_MAX_AGE)
+                            .unwrap()
+                    );
+                    f.report_ends_in(2 + n, &SwitchReport::NEUTRAL);
+                }
+                match handoff {
+                    "lease" => {
+                        port.acquire().unwrap().release_neutral().unwrap();
+                    }
+                    "reconnect" => {
+                        port.connect_with("COM-new", Box::new(MockEasyConTransport::new()))
+                            .unwrap();
+                    }
+                    "previous-esc" => {
+                        assert!(matches!(f.dispatch_at(20), Some(Action::Close)));
+                        continue;
+                    }
+                    _ => {}
+                }
+                let active = handoff == "none";
+                // 跨归中一直按住的旧键，松开并重新按下才可发新帧。
+                assert!(!f.event(b'L', true, 20, false, BACKGROUND).0);
+                assert!(!f.event(b'L', false, 21, false, BACKGROUND).0);
+                assert_eq!(
+                    f.event(b'L', true, 22, false, BACKGROUND).0,
+                    active,
+                    "{handoff} {repeats}"
+                );
+                if active {
+                    f.report_ends_in(
+                        2 + repeats,
+                        &SwitchReport {
+                            buttons: vec![SwitchButton::A],
+                            ..SwitchReport::NEUTRAL
+                        },
+                    );
+                }
+                assert_eq!(
+                    matches!(
+                        f.event(ESC, true, 23, false, BACKGROUND).1,
+                        Some(Action::Close)
+                    ),
+                    active
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn easycon_default_keymap_drives_sticks_shoulders_and_numpad_plus_minus() {
         let mut f = Fixture::new();
         let mut count = f.transport.reports().len();
 
@@ -1477,15 +3134,28 @@ mod tests {
                 ..SwitchReport::NEUTRAL
             },
         );
-        for (vk, at_ms) in [(b'W', 40), (b'D', 50), (b'A', 60)] {
+        for (vk, at_ms, x) in [(b'W', 40, 128), (b'D', 50, 0), (b'A', 60, 128)] {
             assert!(f.event(vk, false, at_ms, false, APP).0);
             count += 1;
+            f.report_ends_in(
+                count,
+                &SwitchReport {
+                    left_stick: StickPos { x, y: 128 },
+                    ..SwitchReport::NEUTRAL
+                },
+            );
         }
-        f.report_ends_in(count, &SwitchReport::NEUTRAL);
 
         // 右摇杆方向键（ArrowUp=0x26, ArrowLeft=0x25）。
         assert!(f.event(0x26, true, 70, false, APP).0);
         count += 1;
+        f.report_ends_in(
+            count,
+            &SwitchReport {
+                right_stick: StickPos { x: 128, y: 0 },
+                ..SwitchReport::NEUTRAL
+            },
+        );
         assert!(f.event(0x25, true, 80, false, APP).0);
         count += 1;
         f.report_ends_in(
@@ -1496,11 +3166,23 @@ mod tests {
             },
         );
         assert!(f.event(0x26, false, 90, false, APP).0);
+        count += 1;
+        f.report_ends_in(
+            count,
+            &SwitchReport {
+                right_stick: StickPos { x: 0, y: 128 },
+                ..SwitchReport::NEUTRAL
+            },
+        );
         assert!(f.event(0x25, false, 100, false, APP).0);
-        count += 2;
+        count += 1;
         f.report_ends_in(count, &SwitchReport::NEUTRAL);
 
-        // PySide6 肩键/功能键与主键盘/小键盘 +/-。
+        // EasyCon 默认功能键，+/- 只占用小键盘。
+        for vk in [0xBB, 0xBD] {
+            assert!(!f.event(vk, true, 101, false, APP).0);
+            assert!(!f.event(vk, false, 102, false, APP).0);
+        }
         for (vk, button, at_ms) in [
             (b'G', SwitchButton::L, 110),
             (b'T', SwitchButton::R, 120),
@@ -1510,9 +3192,7 @@ mod tests {
             (b'E', SwitchButton::RStick, 160),
             (b'Z', SwitchButton::Capture, 170),
             (b'C', SwitchButton::Home, 180),
-            (0xBB, SwitchButton::Plus, 190),
             (0x6B, SwitchButton::Plus, 200),
-            (0xBD, SwitchButton::Minus, 210),
             (0x6D, SwitchButton::Minus, 220),
         ] {
             assert!(f.event(vk, true, at_ms, false, APP).0);

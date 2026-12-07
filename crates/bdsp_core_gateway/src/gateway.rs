@@ -287,6 +287,8 @@ impl CoreGateway {
                 load_ocr(roots, &logs)
             }
         });
+        let controller = Arc::new(ControllerPort::new());
+        let script = ScriptState::new(controller.subscribe_manual_tap());
         let gateway = Self {
             inner: Arc::new(GatewayInner {
                 config: Arc::new(ConfigStore::new(&config_dir)),
@@ -297,7 +299,7 @@ impl CoreGateway {
                 frames,
                 video: Arc::new(Mutex::new(video)),
                 devices: DeviceState::new(synthetic),
-                controller: Arc::new(ControllerPort::new()),
+                controller,
                 clock: clock.unwrap_or_else(|| Arc::new(bdsp_automation::ports::VideoClock)),
                 ocr,
                 host,
@@ -307,7 +309,7 @@ impl CoreGateway {
                 data: DataState::default(),
                 automation: AutomationState::default(),
                 notifications: NotificationState::default(),
-                script: ScriptState::default(),
+                script,
                 labels: LabelState::default(),
                 capture: CaptureState::default(),
                 ocr_state: OcrState::default(),
@@ -636,7 +638,6 @@ impl CoreGateway {
 
     fn start_observer(&self) -> Result<(), GatewayError> {
         let weak = Arc::downgrade(&self.inner);
-        let taps = self.controller.subscribe_manual_tap();
         self.spawn("gateway-observer", move || {
             loop {
                 // 外部事件源的订阅不持有网关所有权，最后一个调用者离开后线程自行退出。
@@ -645,9 +646,7 @@ impl CoreGateway {
                 if gateway.stopping() {
                     break;
                 }
-                for tap in taps.try_iter().take(256) {
-                    gateway.on_manual_tap(tap);
-                }
+                gateway.sync_manual_taps();
                 gateway.sync_controller();
                 gateway.sync_devices();
                 gateway.sync_activity();

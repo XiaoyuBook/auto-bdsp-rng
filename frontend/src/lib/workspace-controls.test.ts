@@ -142,6 +142,40 @@ it.each(['controller.openGamepad', 'controller.setKeyboard'])('浮窗 %s 失败�
   } finally { off(); setState(() => original); }
 });
 
+it.each(['保持打开', '回执前', '回执后'])('Tauri 浮窗的最终状态遵循真实关闭事件：%s', async timing => {
+  const original = getState();
+  let push!: (event: BackendEvent) => void;
+  let opened!: () => void;
+  let reply!: () => void;
+  const visible = new Promise<void>(resolve => { opened = resolve; });
+  const response = new Promise<void>(resolve => { reply = resolve; });
+  const off = connectBackend({
+    subscribe(listener) { push = listener; return () => {}; },
+    async request(command) {
+      if (command !== 'controller.openGamepad') return undefined as never;
+      opened();
+      await response;
+      return { open: true, keyboard: { enabled: true, available: true } } as never;
+    },
+  }, { mainTauriWindow: true });
+  try {
+    setState(s => ({ connected: true, devices: { ...s.devices, easycon: { status: 'connected' } } }));
+    setUi({ pad: false });
+    const opening = openVirtualPad();
+    await visible;
+    const close = () => {
+      push({ type: 'controller.keyboard', state: { enabled: false, available: false } });
+      push({ type: 'controller.gamepadClosed' });
+    };
+    if (timing === '回执前') close();
+    reply();
+    await opening;
+    if (timing === '回执后') close();
+    expect(getState().ui.pad).toBe(timing === '保持打开');
+    expect(getState().controllerKeyboard?.enabled).toBe(timing === '保持打开');
+  } finally { reply(); off(); setState(() => original); }
+});
+
 it('Esc 切换启用与待机，按住时不重复切换，收到后台关闭事件时隐藏浮窗', async () => {
   let push: (event: BackendEvent) => void = () => {};
   const backend = new SampleBackend();

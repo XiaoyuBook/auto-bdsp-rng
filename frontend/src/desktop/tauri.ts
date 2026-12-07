@@ -122,14 +122,20 @@ export class TauriBackend implements DesktopBridge {
     let lastLogGap: string | undefined;
     const retiredEpochs = new Set<string>();
     let liveSource: string | undefined;
+    let keyboardRevision = -1;
     const emit = (event: BackendEvent) => {
       if (!active) return;
+      if (event.type === 'controller.keyboard' && event.state.revision !== undefined) {
+        if (event.state.revision <= keyboardRevision) return;
+        keyboardRevision = event.state.revision;
+      }
       const normalized = normalizeEvent(event);
       if (normalized.type === 'devices' || normalized.type === 'device.status') {
         const video = normalized.devices.video;
         liveSource = video.status === 'connected' && isTauriLiveUrl(video.previewUrl) ? video.sourceId : undefined;
       } else if (normalized.type === 'sync.reset') {
         liveSource = undefined;
+        keyboardRevision = -1;
       } else if (normalized.type === 'frame' && liveSource && normalized.frame.sourceId === liveSource) {
         // 网关通告的是可按键读取的原帧。实时画布由 /live 驱动，避免交替加载两份 JPEG。
         return;
@@ -172,12 +178,26 @@ export class TauriBackend implements DesktopBridge {
     };
 
     const sync = async (verifyBufferedEpoch = true): Promise<void> => {
-      const response = await this.runtime.invokeApi.invoke<TauriSnapshot | CoreSnapshot>('host_snapshot');
+      const readSnapshot = () => this.runtime.invokeApi.invoke<TauriSnapshot | CoreSnapshot>('host_snapshot');
+      const beforeRead = pending.length;
+      let response = await readSnapshot();
       if (!active) return;
+      // 旧宿主没有 revision。冲突时至多补读一次，读取之前的旧广播已被新快照覆盖。
+      const replay = (value: TauriSnapshot) => value.events ?? (Array.isArray(value.snapshot) ? value.snapshot : value.snapshot?.events);
+      const sampled = 'sessionEpoch' in response && replay(response)?.find(e => e.type === 'controller.keyboard')?.state;
+      if (sampled && sampled.revision === undefined) {
+        const conflict = pending.slice(beforeRead).some(wire => 'type' in wire && wire.type === 'controller.keyboard'
+          && (wire.state.enabled !== sampled.enabled || wire.state.available !== sampled.available));
+        pending = pending.filter(wire => !('type' in wire && wire.type === 'controller.keyboard'));
+        if (conflict) {
+          response = await readSnapshot();
+          if (!active) return;
+        }
+      }
       if ('sessionEpoch' in response) {
+        const events = replay(response);
         // 会话更换时，先清空未在新快照中出现的旧任务、画面和追加流。
         if (epoch !== response.sessionEpoch) {
-          const events = response.events ?? (Array.isArray(response.snapshot) ? response.snapshot : response.snapshot?.events);
           if (!events) throw new Error('宿主快照缺少事件回放。');
           if (epoch !== undefined) {
             retiredEpochs.add(epoch);
@@ -188,6 +208,9 @@ export class TauriBackend implements DesktopBridge {
           cursors = { ...response.cursors };
           lastLogGap = undefined;
           for (const event of events) emit(event);
+        } else {
+          const keyboard = events?.find(e => e.type === 'controller.keyboard');
+          if (keyboard) emit(keyboard);
         }
       } else {
         // 迁移初期的五切片只描述基础资源，没有轮次、日志或预检读模型。

@@ -52,7 +52,7 @@ cargo run --manifest-path tauri-shell/Cargo.toml -- --synthetic --data-dir '.\�
 
 ## 前端与服务接线
 
-- 前端将 `request(cmd, payload)` 映射为 `invoke('host_request', { command: cmd, payload })`，将 `openPreview()` 映射为 `preview.open`。订阅 `backend-event` 后调用 `invoke('host_snapshot')`，使用 `sessionEpoch`、`watermarks` 和 `cursors` 去重。原生 DOM 探针通过 `host_input` 上报输入框、IME 与指针取消。摇杆取消也可调用 `controller.release`。
+- 前端将 `request(cmd, payload)` 映射为 `invoke('host_request', { command: cmd, payload })`，将 `openPreview()` 映射为 `preview.open`。订阅 `backend-event` 后调用 `invoke('host_snapshot')`，使用 `sessionEpoch`、`watermarks` 和 `cursors` 去重。键盘状态另带宿主采样序号 `controller.keyboard.state.revision`，快照和广播取较新值。旧格式缺少序号时，遇到冲突最多补读一次快照。原生 DOM 探针通过 `host_input` 上报指针取消。控制态下，主窗普通页面、编辑控件、对话框、预览与外部应用遵循同一实体键映射。打字或改键前可显式切到待机，随后手动恢复控制。摇杆取消也可调用 `controller.release`。
 - 主窗、独立预览和手柄浮窗按各自的权限白名单调用宿主命令。剪贴板和打开文件分别使用 `host.writeClipboard` 与 `host.pickFile`。文件框取消返回 JSON `null`。网关保存框在打开期间阻止键盘手柄误触。
 - Windows 预览地址使用 `http://bdsp-preview.localhost/live/<generation>`、`frame/<generation>/<frameId>`、`pinned/<generation>/<frameId>` 或 `draft/<draftId>`。`live` 和 `frame` 返回 JPEG，`pinned` 和 `draft` 返回 PNG。视频帧响应包含 `X-Frame-Seq` 与 `X-Stream-Gen`。打开或重连会改变视频代数，旧代定格返回 `409 FRAME_EXPIRED`。模板草稿由核心编辑会话管理。已保存的搜图标签随 `labels.list` 或 `labels.save` 返回原尺寸 PNG data URL，不占用视频预览并发名额。`labels.*` 业务命令仅主窗可调用。
 - Tauri 的可见画布以 30 FPS 为目标。`/live/<generation>?after=<上次帧序号>` 在源帧未更新时返回 204，主窗和独立预览复用同帧的 JPEG。实时图最长边 1280 像素，`/frame`、`/pinned`、原图识别和框选坐标使用采集分辨率。收起普通页面的监看栏或最小化窗口会暂停该窗口的请求，其他可见画布可继续预览。使用开发构建启动时，逐帧处理的 `video_hub`、`image`、`zune-jpeg` 及负责眼睛模板匹配的 `vision_ops` 启用单包编译优化。
@@ -68,6 +68,18 @@ cargo run --manifest-path tauri-shell/Cargo.toml -- --synthetic --data-dir '.\�
 
 仓内 `resources/ocr-dict.txt` 为锁定识别模型的 `metadata_props.character` 原始 UTF-8 字节。Windows x64 CPU 运行时从清单锁定的 Microsoft NuGet 包提取。手动部署 DirectML 发行版时同时提供它所需的 `DirectML.dll`，并在目标机器用实际采集画面验收。
 
-键位持久化沿用 `controller-keymap.json`，默认键位对齐 PySide6 版（`A/B/X/Y`=`L/K/I/J`、`L/R/ZL/ZR`=`G/T/F/R`、左右摇杆按下=`Q/E`、`+`/`-`=`+`/`-`（同时兼容小键盘）、截图/HOME=`Z/C`、左摇杆=`W/S/A/D`、右摇杆=方向键、十字键默认未绑定）。100×100 手柄浮窗关闭阴影并调用 `DwmSetWindowAttribute` 禁用 Windows 11 边框与圆角，不再挂接全局原生菜单栏（无框透明与实机按键手感仍需交互式桌面实机确认）。主窗在正常关闭时保存位置和大小，重启会按当前显示器工作区和 DPI 进行恢复。排空首次失败保留告警和窗口，再次关闭会尝试恢复日志刷盘。设备及后台任务已释放后，可以确认退出。初次归中失败仍保留在排空结果中。
+键位持久化沿用 `controller-keymap.json`，默认键位取自原生 EasyCon 的 `KeyMappingConfig`（`A/B/X/Y`=`L/K/I/J`、`L/R/ZL/ZR`=`G/T/F/R`、左右摇杆按下=`Q/E`、`+`/`-`=小键盘加/减（已保存的旧符号键名保留原映射）、截图/HOME=`Z/C`、左摇杆=`W/S/A/D`、右摇杆=方向键、十字键默认未绑定）。100×100 逻辑像素的手柄浮窗移除 Win32 标题栏、菜单和窗口边框，关闭阴影，窗口四角可透出桌面。启用时外壳为红蓝原色，待机时外壳降饱和、变暗，两种状态均可盖住背后的窗口文字。构建前端后，运行 `node frontend/scripts/verify-pad-pixels.mjs` 可用 Edge 核对两种状态的透明轮廓和不透明外壳。跨显示器 DPI 切换、桌面合成与实机按键手感仍需交互式桌面确认。主窗在正常关闭时保存位置和大小，重启会按当前显示器工作区和 DPI 进行恢复。排空首次失败保留告警和窗口，再次关闭会尝试恢复日志刷盘。设备及后台任务已释放后，可以确认退出。初次归中失败仍保留在排空结果中。
+
+Tauri 主窗主动打开时调用 `controller.openGamepad` 并传 `{ "enableKeyboard": true }`。普通设备菜单直接发起开窗。宿主先登记窗口代数和首帧水位，再核对串口和租约并启用输入，采样开窗状态后创建和显示隐藏窗。自动显示录制浮窗传 `false`，沿用先前模式。早期手动入口的空载荷 `{}` 仍表示主动打开。`first_mapped_key_on_pad_presentation_obeys_open_intent` 在浮窗首次显示的回调内触发按键并核对首份成功写出的模拟串口报告。
+
+手柄松键回归可在仓库根目录运行 `cargo test --locked --manifest-path tauri-shell/Cargo.toml --lib legacy_pad_release_matches_wire_and_never_replays_an_old_tap`。测试用归档 PySide6（`4aeb226`）和 EasyCon 编码器的六帧报文校验组合键逐个释放，再模拟一次按下、松开积压三秒。恢复分发后，到下一次新输入为止只允许中立报文。该用例核对主机串口输出，Switch 端响应时间仍需实机测量。
+
+排查 PAD-01 时，在连接空闲的情况下打开手柄，保持本应用前台轻点 `L` 和 `Esc`。若窗口仍在，切到其他普通应用再轻点两键，回到「完整日志」核对同一 `padGeneration`。`pad.hook` 报告原生回调在主窗、浮窗、外部或空前台首次观察到的类别。`pad.dom` 仅统计验收映射键和关闭快捷键到达主窗或浮窗的次数。系统层与页面层都只记分类，无键值、扫描码、外部应用名或输入文本。
+
+PAD-01 已纳入常规 Windows 宿主测试。可在仓库根目录运行 `cargo test --locked --manifest-path tauri-shell/Cargo.toml --lib pad01_first_escape_closes_and_stale_repeats_preserve_reopened_pad` 单独复验。隐藏的本地 WebView2 发出关闭请求，第一下必须销毁窗口句柄。随后重开浮窗，再发上次的请求，新窗应继续控制。测试从应用内设备入口和外窗钩子回调分别送入 C、L、P，检查模拟串口上的 HOME、A 与归中。
+
+前端常规 `npm test`（在 `frontend` 目录运行）检验第一下 Esc 到关闭请求的窗口脚本。在可投递可信浏览器按键的桌面，可另运行 `cargo test --locked --manifest-path tauri-shell/Cargo.toml --lib hidden_webview_closes_on_first_escape_and_filters_mapped_text -- --ignored --nocapture` 验证浏览器输入至关窗全程。该用例先确认未绑定的 P 能进入测试文本框。
+
+Windows 跨进程键盘验收可用 `cargo test --manifest-path tauri-shell/Cargo.toml --test physical_keyboard -- --ignored --exact physical_keys_in_external_edit --nocapture`。切到英文输入，主动点进独立测试窗，按窗口标题提示操作。控制态下 `L` 驱动模拟串口的 A，`P` 输入到编辑框。待机时两键均可输入。测试随后恢复控制态，检查在编辑框仍有焦点时按实体 `Esc` 能触发关闭回调。关闭后两键均可输入。编辑框的累计文本依次为 `p`、`plp`、`plpp`、`plpplp`。默认测试只验证隐藏编辑框的进程归属和可读性，实际键盘验收需要操作者参与。
 
 宿主集成测试 `second_close_retries_recoverable_log_flush` 用同名文件阻止创建日志目录，在关窗前生成虚拟串口日志。移除该文件后，再次关窗应写出会话日志。

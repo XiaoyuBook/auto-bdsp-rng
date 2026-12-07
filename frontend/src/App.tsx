@@ -58,7 +58,7 @@ export function App() {
       if (!secondary) setState(() => ({ nav: { page: 'static', seq: 0 } }));
       let off: (() => void) | undefined;
       try {
-        off = connectBackend(desktopBackend);
+        off = connectBackend(desktopBackend, { mainTauriWindow: !secondary && isTauri });
       } catch (error) {
         setState(() => ({ runtimeError: error instanceof Error ? error.message : String(error) }));
       }
@@ -288,6 +288,7 @@ function PadOverlayWindow() {
     const current = drag.current;
     if (!current || event.pointerId !== current.pointerId) return;
     if (!(event.buttons & (current.button === 0 ? 1 : 2))) { cancelDrag(); return; }
+    if (isTauri && current.button !== 2) return; // 伊机控只允许右键拖动。
     const dx = event.screenX - current.x;
     const dy = event.screenY - current.y;
     if (!current.moved && Math.hypot(dx, dy) < 4) return;
@@ -301,7 +302,7 @@ function PadOverlayWindow() {
     if (!current || event.pointerId !== current.pointerId || event.button !== current.button) return;
     const dx = event.screenX - current.x;
     const dy = event.screenY - current.y;
-    if (current.moved || Math.hypot(dx, dy) >= 4) {
+    if ((!isTauri || current.button === 2) && (current.moved || Math.hypot(dx, dy) >= 4)) {
       current.moved = true;
       movement.current = { dx, dy, id: current.id };
     }
@@ -329,7 +330,9 @@ function PadOverlayWindow() {
       data-testid="pad-overlay"
       data-active={active}
       data-occupied={occupied}
-      title="左键：控制 / 待机；右键拖动，单击复位；中键或 Ctrl+Esc 关闭；Esc 切换控制 / 待机"
+      title={isTauri
+        ? `${active ? '全局键盘控制已启用' : '键盘控制待机'}。左键切换，右键拖动或单击复位，中键关闭。控制时按 Esc 关闭。`
+        : '左键：控制 / 待机；右键拖动，单击复位；中键或 Ctrl+Esc 关闭；Esc 切换控制 / 待机'}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}

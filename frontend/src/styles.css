@@ -554,6 +554,8 @@ table.tbl { border-collapse: separate; border-spacing: 0; width: 100%; font-size
 .editor .lock-band { position: absolute; left: 0; right: 0; top: 8px; background: rgba(255, 255, 255, 0.025); pointer-events: none; }
 
 /* 虚拟手柄独立透明置顶窗口与页内浮窗 */
+/* WebView2 的透明文档使用默认配色，避免 Chromium 给根画布填充主窗的深色底。 */
+html.pad-window-root { color-scheme: normal; }
 html.pad-window-root,
 html.pad-window-root body,
 html.pad-window-root #root {
@@ -574,10 +576,7 @@ html.pad-window-root #root {
   user-select: none;
   touch-action: none;
   cursor: pointer;
-  transition: opacity 140ms ease;
 }
-.pad-overlay-host.standby { opacity: 0.5; }
-.pad-overlay-host.active { opacity: 1; }
 .vpad-floating {
   position: fixed;
   z-index: 70;
@@ -586,16 +585,14 @@ html.pad-window-root #root {
   user-select: none;
   touch-action: none;
   cursor: pointer;
-  transition: opacity 140ms ease;
 }
-.vpad-floating.standby { opacity: 0.5; }
-.vpad-floating.active { opacity: 1; }
 .joycon-pad {
   width: 100%;
   height: 100%;
   display: block;
-  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.36));
 }
+/* 待机靠颜色区分。保留 SVG 自身的透明轮廓和抗锯齿，实体外壳遮住下方的窗口文字。 */
+.joycon-pad.standby { filter: saturate(0.35) brightness(0.78); }
 
 .split { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 12px; min-height: 0; }
 .list { display: flex; flex-direction: column; gap: 2px; }

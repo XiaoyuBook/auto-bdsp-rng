@@ -187,11 +187,13 @@ type Listener = () => void;
 let state: AppState = initial;
 const listeners = new Set<Listener>();
 let backend: Backend | null = null;
+let tauriPadBackend: Backend | null = null;
 let toastId = 1;
 let navSeq = 1;
 let fixSeq = 1;
 let framingSeq = 1;
 let deviceRevision = 0;
+let padClosedRevision = 0;
 let seedConfigRequest: Promise<SeedConfig[]> | null = null;
 
 export function getState() {
@@ -291,6 +293,22 @@ export function closeVirtualPad() {
 
 async function showVirtualPad(enable: boolean) {
   const source = api();
+  if (tauriPadBackend === source) {
+    // Tauri 由原生钩子接管映射键，主窗直接提交开窗意图。
+    const previous = state.controllerKeyboard;
+    const closedRevision = padClosedRevision;
+    const result = await source.request('controller.openGamepad', { enableKeyboard: enable });
+    if (!result.open) throw new Error('未能打开手柄窗口。');
+    // 用户可在浮窗刚显示时按 Esc；关闭事件优先于此前发出的开窗回执。
+    if (tauriPadBackend === source && padClosedRevision === closedRevision) {
+      setState(s => ({ ui: { ...s.ui, pad: true },
+        // 开窗期间可能收到任务接管广播，以较新的状态为准。
+        controllerKeyboard: s.controllerKeyboard === previous ? result.keyboard ?? previous : s.controllerKeyboard,
+      }));
+    }
+    return;
+  }
+  // Electron 和网页样例的开窗回执不包含接管结果，沿用它们的两步协议。
   const wasOpen = state.ui.pad;
   if (state.devices.easycon.status !== 'connected') {
     if (enable) setUi({ pad: true });
@@ -532,6 +550,7 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
   switch (e.type) {
     case 'sync.reset':
       deviceRevision++;
+      padClosedRevision++;
       return {
         ...initial, nav: s.nav, toasts: s.toasts,
         ui: { ...s.ui, pad: false }, recordsRevision: s.recordsRevision + 1,
@@ -550,6 +569,7 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
     case 'controller.keyboard':
       return { controllerKeyboard: e.state };
     case 'controller.gamepadClosed':
+      padClosedRevision++;
       return s.ui.pad ? { ui: { ...s.ui, pad: false } } : {};
     case 'controller.output':
       return { controllerOutput: { buttons: e.buttons, sticks: e.sticks } };
@@ -707,9 +727,17 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
   return {};
 }
 
-export function connectBackend(b: Backend) {
+export function connectBackend(b: Backend, { mainTauriWindow = false } = {}) {
   backend = b;
-  return b.subscribe((e) => setState((s) => reduce(s, e)));
+  tauriPadBackend = mainTauriWindow ? b : null;
+  const stopBackend = b.subscribe((e) => setState((s) => reduce(s, e)));
+  return () => {
+    stopBackend();
+    if (tauriPadBackend === b) {
+      tauriPadBackend = null;
+      padClosedRevision++;
+    }
+  };
 }
 
 // ───────────────────────── 派生 ─────────────────────────

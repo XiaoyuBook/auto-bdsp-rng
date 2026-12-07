@@ -15,12 +15,26 @@ use windows::Win32::{
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
     },
     UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetMenu, GetWindowLongPtrW, SW_SHOWNOACTIVATE, SetMenu, SetWindowLongPtrW,
-        ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        GWL_EXSTYLE, GWL_STYLE, GetMenu, GetWindowLongPtrW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetMenu, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, WINDOW_LONG_PTR_INDEX, WS_EX_CLIENTEDGE, WS_EX_NOACTIVATE,
+        WS_EX_STATICEDGE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW, WS_POPUP,
     },
 };
 
 use super::{host_commands::HostState, preferences::PreferencesStore};
+
+/// 已在窗口线程建好并设置无框样式的手柄窗。仅在输入准备完成后显示。
+pub(crate) struct PreparedPad(HWND);
+
+impl PreparedPad {
+    pub(crate) fn show(self) {
+        // SAFETY: 句柄来自本次 prepare_pad，窗口线程在同一调用中完成显示，无需取得前台焦点。
+        unsafe {
+            let _ = ShowWindow(self.0, SW_SHOWNOACTIVATE);
+        }
+    }
+}
 
 /// 主窗口标签。
 pub const MAIN: &str = "main";
@@ -147,9 +161,29 @@ pub const fn pad_window_spec() -> PadWindowSpec {
     }
 }
 
-/// 悬浮手柄窗扩展样式：不抢占前台焦点，同时按工具浮窗隐藏在 Alt+Tab 之外（对齐 PySide6 `Qt.WindowType.Tool`）。
-fn pad_ex_style(style: isize) -> isize {
-    style | WS_EX_NOACTIVATE.0 as isize | WS_EX_TOOLWINDOW.0 as isize
+/// 读取并按需修改当前窗口线程拥有的 HWND 样式。旧值为 0 也可能成功，须同时检查最后错误。
+fn update_pad_style(
+    hwnd: HWND,
+    index: WINDOW_LONG_PTR_INDEX,
+    clear: u32,
+    set: u32,
+) -> std::io::Result<()> {
+    // SAFETY: 调用方在窗口线程传入有效 HWND，index 仅取 GWL_STYLE 或 GWL_EXSTYLE。
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+        let old = GetWindowLongPtrW(hwnd, index);
+        if old == 0 && GetLastError().0 != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let new = (old & !(clear as isize)) | set as isize;
+        if new != old {
+            SetLastError(WIN32_ERROR(0));
+            if SetWindowLongPtrW(hwnd, index, new) == 0 && GetLastError().0 != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 关闭 Windows 11 DWM 非客户区渲染、圆角与窗口描边（对齐 PySide6 `controller_overlay.py`），
@@ -175,36 +209,37 @@ fn disable_pad_frame_effects(hwnd: HWND) {
     }
 }
 
-/// 对真实 Win32 悬浮手柄 `HWND` 应用原生防回归样式：
-/// 1. 剥离意外挂接的原生菜单栏（防止窄浮窗内出现白底折行菜单）；
-/// 2. 关闭 Windows 11 DWM 非客户区渲染、圆角与窗口描边；
-/// 3. 追加 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` 扩展样式。
-///
-/// 必须在拥有 `hwnd` 的窗口线程调用；读取或修改 `GWL_EXSTYLE` 失败时返回系统 IO 错误。
+/// 将手柄 HWND 的整个外框作为绘图区，隐藏菜单、标题、边框和阴影，以非激活工具浮窗显示。
+/// 必须在拥有 `hwnd` 的窗口线程调用。样式读写、菜单解除或外框刷新失败时返回系统错误。
 pub fn apply_pad_native_window_styles(hwnd: HWND) -> std::io::Result<()> {
     // SAFETY: `hwnd` 由调用方保证为当前线程拥有的有效窗口句柄；
     // 若窗口意外挂有原生 HMENU，仅解除关联（不销毁，避免误释放外部共享菜单句柄）。
     unsafe {
         if !GetMenu(hwnd).is_invalid() {
-            let _ = SetMenu(hwnd, None);
+            SetMenu(hwnd, None)?;
         }
     }
+    // Tao 的无框顶层窗口仍带 WS_CAPTION / WS_SYSMENU，并通过 WM_NCCALCSIZE 扩展客户区。
+    // 固定尺寸的透明手柄不需要这些窗口装饰；显式去掉可避免非客户区重绘出标题按钮。
+    update_pad_style(hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW.0, WS_POPUP.0)?;
+    update_pad_style(
+        hwnd,
+        GWL_EXSTYLE,
+        (WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE).0,
+        (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0,
+    )?;
     disable_pad_frame_effects(hwnd);
-    // SAFETY: `hwnd` 为有效顶层窗口句柄，调用发生在其拥有线程。0 是可用的旧样式值。
+    // SAFETY: 刷新同一 HWND 缓存的非客户区几何，保留位置、大小、层级及原前台焦点。
     unsafe {
-        SetLastError(WIN32_ERROR(0));
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        if style == 0 && GetLastError().0 != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if pad_ex_style(style) != style {
-            SetLastError(WIN32_ERROR(0));
-            if SetWindowLongPtrW(hwnd, GWL_EXSTYLE, pad_ex_style(style)) == 0
-                && GetLastError().0 != 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
     }
     Ok(())
 }
@@ -287,8 +322,8 @@ impl Windows {
         Ok(window)
     }
 
-    /// 在窗口线程显示 100×100 逻辑像素的浮窗。焦点变化由全局窗口事件统一处理。
-    pub(crate) fn show_pad(&self, app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    /// 在窗口线程准备 100×100 逻辑像素的手柄窗。新窗口保持隐藏，等待宿主完成输入交接。
+    pub(crate) fn prepare_pad(&self, app: &AppHandle) -> tauri::Result<PreparedPad> {
         let window = match app.get_webview_window(PAD) {
             Some(window) => window,
             None => {
@@ -315,11 +350,7 @@ impl Windows {
         };
         let hwnd = window.hwnd()?;
         apply_pad_native_window_styles(hwnd).map_err(tauri::Error::Io)?;
-        // SAFETY: `hwnd` 来自当前窗口线程拥有的 Tauri 窗口，按非激活方式显示浮窗。
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
-        Ok(window)
+        Ok(PreparedPad(hwnd))
     }
 
     /// 移动/缩放只缓存正常位置，正常关窗再原子刷盘，避开窗口拖动期间的磁盘写入。
@@ -571,13 +602,5 @@ mod tests {
             saved.fit(&primary, 1.25, chrome, true),
             (PhysicalPosition::new(0, 32), PhysicalSize::new(780, 560))
         );
-    }
-
-    #[test]
-    fn pad_style_sets_no_activate_and_preserves_existing_extended_styles() {
-        let other = 0x0000_0008;
-        let style = pad_ex_style(other);
-        assert_eq!(style, other | 0x0800_0000 | 0x0000_0080);
-        assert_eq!(pad_ex_style(style), style);
     }
 }
