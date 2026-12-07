@@ -1,5 +1,5 @@
-import { expect, it } from 'vitest';
-import { liveFrameIdentity } from './live-preview';
+import { expect, it, vi } from 'vitest';
+import { liveFrameIdentity, pollVisiblePreview } from './live-preview';
 import { frameIdentity } from '../lib/frames';
 
 it('预览解析独立的帧号和顺序号，OCR 请求传递完整 u64 字符串', () => {
@@ -12,4 +12,37 @@ it('预览解析独立的帧号和顺序号，OCR 请求传递完整 u64 字符�
   expect(liveFrameIdentity(headers)).toBeNull();
   headers.delete('X-Frame-Key');
   expect(liveFrameIdentity(headers)).toBeNull();
+});
+
+it('按请求开始时间限速，隐藏期间停表，可见时不重叠请求，过期后停止', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const doc = Object.assign(new EventTarget(), { hidden: false });
+  vi.stubGlobal('document', doc);
+  vi.stubGlobal('window', globalThis);
+  const read = vi.fn<(signal: AbortSignal) => Promise<'ready' | 'expired'>>()
+    .mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve('ready'), 20)))
+    .mockResolvedValueOnce('ready').mockResolvedValue('expired');
+  const stop = pollVisiblePreview(read);
+  try {
+    doc.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(25);
+    expect(read).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(read).toHaveBeenCalledTimes(2);
+    doc.hidden = true;
+    doc.dispatchEvent(new Event('visibilitychange'));
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(read).toHaveBeenCalledTimes(2);
+    doc.hidden = false;
+    doc.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(read.mock.calls[2][0].aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    stop();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
 });

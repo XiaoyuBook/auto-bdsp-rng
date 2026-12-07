@@ -3,7 +3,7 @@
 //! Windows 使用 `http://bdsp-preview.localhost`，Wry 会在进入回调前还原为
 //! `bdsp-preview://localhost`。`sourceId` 是十进制连接代数，换源或重连后不可复用。
 //! Tauri 2 的协议响应体是一次性缓冲区，`live` 每次请求返回一张 JPEG；连续刷新使用
-//! 新请求。`frame` 只返回指定帧号的 JPEG，`pinned` 和 `draft` 返回原尺寸 PNG。
+//! 新请求，`?after=<已显示帧序号>` 在同帧时返回空的 204。`frame` 只返回指定帧号的 JPEG，`pinned` 和 `draft` 返回原尺寸 PNG。
 
 use std::{
     collections::VecDeque,
@@ -12,8 +12,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use bdsp_config_store::seed_config::{SeedStore, TemplateDraft};
@@ -36,7 +35,6 @@ const MAX_DRAFTS: usize = 16;
 const MAX_IN_FLIGHT: usize = 4;
 // 首次 1080p JPEG 转码在低性能设备或调试构建中可能超过 1 秒。
 const LIVE_WAIT: Duration = Duration::from_millis(2500);
-const LIVE_POLL: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy)]
 struct FrameStamp {
@@ -89,10 +87,10 @@ impl ProtocolState {
         }
     }
 
-    /// 创建未连接的会话。定格容量 8 张，预览限速 15 FPS，JPEG 质量 80。
+    /// 创建未连接的会话。定格容量 8 张，预览限速 30 FPS，JPEG 质量 80。
     /// 无法启动预览线程时返回 `VideoError`，无读者时线程休眠。
     pub fn empty(seed_store: Arc<Mutex<SeedStore>>) -> Result<Self, VideoError> {
-        let capture = VideoCapture::new(NonZeroUsize::new(8).unwrap(), 15, DEFAULT_JPEG_QUALITY)?;
+        let capture = VideoCapture::new(NonZeroUsize::new(8).unwrap(), 30, DEFAULT_JPEG_QUALITY)?;
         Ok(Self::new(Arc::new(Mutex::new(capture)), seed_store))
     }
 
@@ -151,7 +149,7 @@ impl ProtocolState {
         Ok(())
     }
 
-    /// 在工作线程处理只读请求。`live` 最多等待约 1.1 秒取得 JPEG。
+    /// 在工作线程处理只读请求。`live` 最多等待 2.5 秒取得 JPEG；同代同帧的 `after` 请求立即返回 204。
     /// 旧代、失效定格或草稿返回 `409 FRAME_EXPIRED`，暂时无实时帧返回 `503 NO_FRAMES`。
     /// 所有响应均禁用缓存。视频帧和独立模式的草稿带十进制帧序号和连接代数，网关草稿返回 PNG。
     pub fn respond<T>(&self, request: &Request<T>) -> Response<Vec<u8>> {
@@ -164,7 +162,7 @@ impl ProtocolState {
             return Err(ProtocolError::Method);
         }
         match Route::parse(request.uri()).ok_or(ProtocolError::Route)? {
-            Route::Live(generation) => self.live(generation),
+            Route::Live(generation, after) => self.live(generation, after),
             Route::Frame(key) => {
                 self.require_current(key.video_generation)?;
                 let frame = match &self.source {
@@ -227,53 +225,52 @@ impl ProtocolState {
         }
     }
 
-    fn live(&self, generation: u64) -> Result<Response<Vec<u8>>, ProtocolError> {
-        let mut subscription = {
-            // 与启停使用同一短锁，旧代请求不能订阅或唤醒新代的 JPEG 编码器。
+    fn live(
+        &self,
+        generation: u64,
+        after: Option<u64>,
+    ) -> Result<Response<Vec<u8>>, ProtocolError> {
+        let (subscription, min_seq) = {
+            // 与启停使用同一短锁，旧代请求不能唤醒新代的编码器。
             let capture = self.capture.lock().map_err(|_| ProtocolError::Internal)?;
-            match self.hub.status(generation) {
-                Ok(CaptureStatus::Live) => capture.subscribe_preview(),
-                Ok(CaptureStatus::Failed(_)) | Err(_) => return Err(ProtocolError::Expired),
-                Ok(_) => return Err(ProtocolError::NoFrames),
+            self.require_live(generation)?;
+            let raw = self
+                .hub
+                .latest(generation)
+                .map_err(|_| ProtocolError::Expired)?;
+            if after == Some(raw.frame_seq) {
+                return Ok(Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Vec::new())
+                    .expect("固定响应头"));
             }
+            (capture.subscribe_preview(), raw.frame_seq)
         };
-        // 请求结束便释放订阅，编码器随后停止安排工作。其他窗口可持有自己的读者。
-        let started = Instant::now();
-        loop {
-            match self.hub.status(generation) {
-                Ok(CaptureStatus::Live) => {}
-                Ok(CaptureStatus::Failed(_)) | Err(_) => return Err(ProtocolError::Expired),
-                Ok(_) => return Err(ProtocolError::NoFrames),
-            }
-            if let Some(frame) = subscription
-                .try_next()
-                .map_err(|_| ProtocolError::Expired)?
-            {
-                let bytes = frame.bytes.to_vec();
-                if let PreviewSource::Gateway(gateway) = &self.source {
-                    let raw = subscription
-                        .raw_frame(&frame)
-                        .map_err(|_| ProtocolError::Expired)?;
-                    gateway
-                        .retain_live_frame(raw)
-                        .map_err(|_| ProtocolError::Expired)?;
-                }
-                self.require_current(generation)?;
-                return Ok(image_response(
-                    "image/jpeg",
-                    Some(FrameStamp {
-                        generation,
-                        id: frame.key.frame_id,
-                        seq: frame.frame_seq,
-                    }),
-                    bytes,
-                ));
-            }
-            let remaining = LIVE_WAIT.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                return Err(ProtocolError::NoFrames);
-            }
-            thread::sleep(LIVE_POLL.min(remaining));
+        // 其他窗口可能已取得同帧，也可能正在编码。请求只等待一份共享结果。
+        let ready = subscription
+            .wait_at_least(min_seq, LIVE_WAIT)
+            .map_err(|_| ProtocolError::Expired)?;
+        // 等待期间源仍可能断开或进入无帧状态，即使超时也应返回对应的故障。
+        self.require_live(generation)?;
+        let frame = ready.ok_or(ProtocolError::NoFrames)?;
+        let raw = subscription
+            .raw_frame(&frame)
+            .map_err(|_| ProtocolError::Expired)?;
+        drop(subscription);
+        if let PreviewSource::Gateway(gateway) = &self.source {
+            gateway
+                .retain_live_frame(raw.clone())
+                .map_err(|_| ProtocolError::Expired)?;
+        }
+        self.frame_response(&raw, "image/jpeg", frame.bytes.to_vec())
+    }
+
+    fn require_live(&self, generation: u64) -> Result<(), ProtocolError> {
+        match self.hub.status(generation) {
+            Ok(CaptureStatus::Live) => Ok(()),
+            Ok(CaptureStatus::Failed(_)) | Err(_) => Err(ProtocolError::Expired),
+            Ok(_) => Err(ProtocolError::NoFrames),
         }
     }
 
@@ -365,7 +362,7 @@ impl Drop for RequestSlot {
 }
 
 enum Route<'a> {
-    Live(u64),
+    Live(u64, Option<u64>),
     Frame(FrameKey),
     Pinned(FrameKey),
     Draft(u64, &'a str),
@@ -385,7 +382,23 @@ impl<'a> Route<'a> {
         };
         let name = parts.next()?;
         let parsed = match route {
-            "live" => Self::Live(decimal_id(name)?),
+            "live" => {
+                let mut after = None;
+                // 保留已有的缓存破坏参数等未知查询项。游标只接受单个十进制 u64。
+                for pair in uri.query().unwrap_or_default().split('&') {
+                    let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                    if key == "after" {
+                        if after.is_some()
+                            || value.is_empty()
+                            || !value.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            return None;
+                        }
+                        after = Some(value.parse().ok()?);
+                    }
+                }
+                Self::Live(decimal_id(name)?, after)
+            }
             "draft" => Self::Draft(decimal_id(name)?, name),
             "frame" | "pinned" => {
                 let key = FrameKey {
@@ -495,6 +508,7 @@ mod tests {
     use super::*;
     use bdsp_core_gateway::{GatewayOptions, PREVIEW_ORIGIN};
     use serde_json::json;
+    use std::time::Instant;
     use video_hub::PlaneLayout;
 
     fn publish(hub: &LatestFrameHub, frame_id: u64, frame_seq: u64) -> Arc<RawFrame> {

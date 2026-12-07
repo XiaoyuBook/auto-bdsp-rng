@@ -2390,15 +2390,18 @@ impl CoreGateway {
             })
             .unwrap_or("session");
         let name = format!("日志_{name}.txt");
+        // 保留前七列的既有位置，末列 JSON 可用于回放采齐后求解失败的眨眼数据。
+        const COLUMNS: [&str; 8] = [
+            "id", "ts", "level", "source", "runId", "round", "text", "context",
+        ];
         self.send_rows(
             &transfer,
             job,
             Some((&name, DelimitedFormat::Tsv)),
-            &["id", "ts", "level", "source", "runId", "round", "text"],
+            &COLUMNS,
             rows.iter().map(|entry| {
                 let value = log_entry_wire(entry);
-                ["id", "ts", "level", "source", "runId", "round", "text"]
-                    .map(|key| cell(&value[key]))
+                COLUMNS.map(|key| cell(&value[key]))
             }),
             || true,
         )

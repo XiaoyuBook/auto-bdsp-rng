@@ -40,3 +40,18 @@ windows = { version = "=0.62.2", features = [
 
 [dev-dependencies]
 tempfile = "3"
+
+# 从源码启动默认使用 dev。对每帧执行的像素转换和 MJPEG 解码保留优化，
+# 避免调试构建的 1080p 像素循环拖慢设备回调，其余业务代码仍可单步调试。
+[profile.dev.package.video_hub]
+opt-level = 3
+
+# 测种读取每个新原帧，眼睛模板滑窗匹配需要在下一帧到来前完成。
+[profile.dev.package.vision_ops]
+opt-level = 3
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3

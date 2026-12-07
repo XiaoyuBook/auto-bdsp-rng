@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Barrier, Mutex},
     thread,
     time::Duration,
 };
@@ -69,16 +69,31 @@ fn assert_expired(response: Response<Vec<u8>>) {
 }
 
 #[test]
-fn preview_live_is_binary_and_drops_its_encoder_reader() {
+fn live_windows_share_one_encode_and_idle_requests_skip_images() {
     let (state, _) = fixture();
     let empty = get(&state, format!("{WINDOWS}/live/1"));
     assert_eq!(empty.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(empty.body(), b"NO_FRAMES");
 
-    let frame = publish(&state, 1, 11);
+    let seq = u64::MAX - 1;
+    let frame = publish(&state, 1, seq);
     thread::sleep(Duration::from_millis(100));
     assert_eq!(state.capture().lock().unwrap().preview_encodes(), 0);
 
+    // 两个窗口同时请求首帧，只安排一次编码。最后一位读者离开后仍可复用 JPEG。
+    let barrier = Barrier::new(2);
+    thread::scope(|scope| {
+        let load = || {
+            barrier.wait();
+            get(&state, format!("{WINDOWS}/live/1"))
+        };
+        let second = scope.spawn(load);
+        let first = load();
+        let second = second.join().unwrap();
+        assert_image_headers(&first, "image/jpeg", &frame);
+        assert_image_headers(&second, "image/jpeg", &frame);
+        assert_eq!(first.body(), second.body());
+    });
     for url in [
         format!("{WINDOWS}/live/1?v=cache-bust"),
         format!("{NATIVE}/live/1"),
@@ -91,11 +106,30 @@ fn preview_live_is_binary_and_drops_its_encoder_reader() {
         assert_eq!((decoded.width(), decoded.height()), (2, 2));
     }
     let counters = || state.capture().lock().unwrap().preview_encodes();
-    let attempts = counters();
-    assert!(attempts > 0);
-    publish(&state, 2, 12);
+    assert_eq!(counters(), 1);
+    let unchanged = get(&state, format!("{WINDOWS}/live/1?v=2&after={seq}"));
+    assert_eq!(unchanged.status(), StatusCode::NO_CONTENT);
+    assert_eq!(unchanged.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(unchanged.body().is_empty());
+    let next = publish(&state, 2, u64::MAX);
     thread::sleep(Duration::from_millis(160));
-    assert_eq!(counters(), attempts);
+    assert_eq!(counters(), 1);
+    let delivered = get(&state, format!("{WINDOWS}/live/1?after={seq}"));
+    assert_image_headers(&delivered, "image/jpeg", &next);
+    assert_eq!(counters(), 2);
+
+    let hub = state.capture().lock().unwrap().hub();
+    hub.advance_generation();
+    assert_expired(get(&state, format!("{WINDOWS}/live/1?after={seq}")));
+    let waiting = get(&state, format!("{WINDOWS}/live/2"));
+    assert_eq!(waiting.body(), b"NO_FRAMES");
+    let replacement = publish(&state, 2, u64::MAX);
+    assert_image_headers(
+        &get(&state, format!("{WINDOWS}/live/2")),
+        "image/jpeg",
+        &replacement,
+    );
+    assert_eq!(counters(), 3);
 }
 
 #[test]
@@ -140,6 +174,40 @@ fn preview_frame_and_pin_are_exact_and_invalidated_by_generation() {
         "image/jpeg",
         &replacement,
     );
+}
+
+#[test]
+fn scaled_live_and_full_size_stills_refer_to_the_same_original() {
+    let (state, _) = fixture();
+    let hub = state.capture().lock().unwrap().hub();
+    let frame = Arc::new(RawFrame {
+        source_id: "wide-test".into(),
+        frame_id: 7,
+        frame_seq: 19,
+        video_generation: hub.generation(),
+        captured_at_ms: 0,
+        width: 1920,
+        height: 12,
+        pixel_format: PixelFormat::Gray8,
+        planes: vec![PlaneLayout {
+            offset: 0,
+            stride: 1920,
+        }],
+        bytes: vec![80; 1920 * 12].into(),
+    });
+    hub.publish(frame.clone()).unwrap();
+    hub.pin(frame.clone()).unwrap();
+    for (url, mime, size) in [
+        ("live/1", "image/jpeg", (1280, 8)),
+        ("frame/1/7", "image/jpeg", (1920, 12)),
+        ("pinned/1/7", "image/png", (1920, 12)),
+    ] {
+        let response = get(&state, format!("{WINDOWS}/{url}"));
+        assert_image_headers(&response, mime, &frame);
+        assert_eq!(response.headers()["x-frame-key"], "7");
+        let image = decode_image(response.body()).unwrap();
+        assert_eq!((image.width(), image.height()), size);
+    }
 }
 
 #[test]
@@ -206,6 +274,10 @@ fn preview_rejects_unknown_urls_and_limits_cors() {
         "bdsp-preview://example/live/1",
         "bdsp-preview://localhost/live/1/",
         "bdsp-preview://localhost/live/%31",
+        "bdsp-preview://localhost/live/1?after=",
+        "bdsp-preview://localhost/live/1?after=+1",
+        "bdsp-preview://localhost/live/1?after=1&after=2",
+        "bdsp-preview://localhost/live/1?after=18446744073709551616",
         "bdsp-preview://localhost/frame/1/18446744073709551616",
     ] {
         let response = get(&state, url.to_owned());

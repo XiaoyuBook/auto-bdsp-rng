@@ -13,8 +13,12 @@ use std::{
 };
 
 use arbiter::Clock;
-use bdsp_core_gateway::{CoreGateway, GatewayEventEnvelope, GatewayOptions, SYNTHETIC_VIDEO_ID};
+use bdsp_core_gateway::{
+    CoreGateway, GatewayError, GatewayEventEnvelope, GatewayHostPorts, GatewayOptions,
+    HeadlessHostPorts, SYNTHETIC_VIDEO_ID,
+};
 use controller_port::{MockEasyConTransport, SerialTransport, SwitchButton, SwitchReport};
+use notifier::{SecretCipher, TerminalEvent};
 use serde_json::{Value, json};
 use video_hub::{FrameHub, PixelFormat, PlaneLayout, RawFrame, VideoError};
 
@@ -150,6 +154,30 @@ impl Drop for Temp {
     }
 }
 
+/// 导出写入本次回放的临时目录，其余端口采用无头宿主。
+struct ReplayHost {
+    dir: PathBuf,
+    headless: HeadlessHostPorts,
+}
+
+impl GatewayHostPorts for ReplayHost {
+    fn save_path(&self, name: &str) -> Result<Option<PathBuf>, GatewayError> {
+        Ok(Some(self.dir.join(name)))
+    }
+
+    fn write_clipboard(&self, text: &str) -> Result<(), GatewayError> {
+        self.headless.write_clipboard(text)
+    }
+
+    fn secret_cipher(&self) -> Arc<dyn SecretCipher> {
+        self.headless.secret_cipher()
+    }
+
+    fn toast(&self, event: &TerminalEvent) -> Result<(), GatewayError> {
+        self.headless.toast(event)
+    }
+}
+
 struct Rig {
     core: CoreGateway,
     clock: Arc<ReplayClock>,
@@ -180,6 +208,10 @@ impl Rig {
         clock.advance(10_000);
         let mut options = GatewayOptions::new(&temp.0, temp.0.join("scripts"));
         options.clock = Some(clock.clone());
+        options.host = Arc::new(ReplayHost {
+            dir: temp.0.clone(),
+            headless: HeadlessHostPorts::default(),
+        });
         options.synthetic.enabled = true;
         options.synthetic.replay_manifest = Some(manifest);
         let core = CoreGateway::new(options).unwrap();
@@ -465,6 +497,12 @@ fn forty_blinks_template_seed_keepalive_stop_and_reconnect() {
     let state = rig.call("capture.state", json!({}));
     assert_eq!(state["attempt"]["status"], "stopped");
     assert_eq!(state["accepted"]["seed0"], first["seed0"]);
+    let logs = rig.call("logs.query", json!({"sources":["capture"],"limit":1}));
+    assert_eq!(logs[0]["context"]["status"], "stopped");
+    assert_eq!(logs[0]["context"]["stage"], "cancelled");
+    assert_eq!(logs[0]["context"]["done"], 0);
+    assert_eq!(logs[0]["context"]["test"], false);
+    assert!(logs[0]["context"].get("observation").is_none());
     assert_eq!(old_serial.reports().last(), Some(&SwitchReport::NEUTRAL));
     assert!(!controller.output().lease_active);
 
@@ -483,6 +521,8 @@ fn forty_blinks_template_seed_keepalive_stop_and_reconnect() {
         lost["message"].as_str().unwrap().contains("视频源已断开"),
         "{lost}"
     );
+    let logs = rig.call("logs.query", json!({"sources":["capture"],"limit":1}));
+    assert_eq!(logs[0]["context"]["stage"], "sourceChanged");
     let hub = rig.core.frame_hub();
     assert_eq!(hub.publish(old_frame), Err(VideoError::FrameExpired));
     assert!(rig.core.request("capture.liveStart", json!({})).is_err());
@@ -497,6 +537,88 @@ fn forty_blinks_template_seed_keepalive_stop_and_reconnect() {
     assert_eq!(old_writes.lock().unwrap().len(), old_serial_count);
     assert!(!controller.output().lease_active);
     rig.core.shutdown_drain().unwrap();
+}
+
+#[test]
+fn failed_seed_test_logs_the_observation_used_by_the_solver() {
+    let golden: Value = serde_json::from_str(GOLDEN).unwrap();
+    let rig = Rig::new();
+    rig.template(golden["threshold"].clone());
+    let events = rig.core.subscribe_events();
+    let steps = rig.clock.arm("manual-capture");
+    let start = rig.clock.time();
+    let last = millis(&golden["observation"]["offset_time"]);
+    rig.start_capture(true);
+    steps.tick(0);
+    for (at_ms, bytes) in frames(
+        &golden["frameScores"],
+        golden["threshold"].as_f64().unwrap(),
+    ) {
+        rig.step_frame(&steps, start + at_ms, bytes);
+        if at_ms == last {
+            // 第 40 次进度已入样，随后一次闭眼把最后的单眨误判成双眨。
+            wait_for(&events, |e| {
+                e["type"] == "capture.progress" && e["done"] == 40
+            });
+            let double = if bytes == CLOSED[0] {
+                CLOSED[1]
+            } else {
+                CLOSED[0]
+            };
+            rig.step_frame(&steps, start + at_ms + 320, double);
+        }
+    }
+    drop(steps);
+    let result = wait_for(&events, |e| e["type"] == "capture.result");
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(result["test"], true);
+    let logs = rig.call("logs.query", json!({"sources":["capture"]}));
+    let rows = logs.as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{logs}");
+    assert_eq!(rows[0]["context"]["status"], "running");
+    let failed = &rows[1];
+    assert_eq!(failed["level"], "error");
+    assert!(failed["text"].as_str().unwrap().contains("40/40"));
+    let ctx = &failed["context"];
+    assert_eq!(ctx["configId"], CONFIG);
+    assert_eq!(ctx["test"], true);
+    assert_eq!(ctx["mode"], "seed");
+    assert_eq!(ctx["stage"], "solve");
+    assert_eq!(ctx["status"], "failed");
+    assert_eq!(ctx["done"], 40);
+    assert_eq!(ctx["total"], 40);
+    let mut blinks = golden["observation"]["blinks"].clone();
+    assert_eq!(blinks[39], 0);
+    blinks[39] = json!(1);
+    assert_eq!(ctx["observation"]["blinks"], blinks);
+    assert_eq!(
+        ctx["observation"]["intervals"],
+        golden["observation"]["intervals"]
+    );
+    // 用户从「导出筛选结果」得到的最后一列必须保留同一份诊断 JSON。
+    let export = rig.call(
+        "logs.export",
+        json!({"sources":["capture"],"minLevel":"error"}),
+    );
+    assert_eq!(export["rows"], 1);
+    let text = fs::read_to_string(export["path"].as_str().unwrap()).unwrap();
+    let mut lines = text.lines();
+    assert_eq!(
+        lines.next(),
+        Some("id\tts\tlevel\tsource\trunId\tround\ttext\tcontext")
+    );
+    let escaped_context = format!("\"{}\"", ctx.to_string().replace('"', "\"\""));
+    assert_eq!(
+        lines.next().unwrap().split('\t').nth(7),
+        Some(escaped_context.as_str())
+    );
+    assert!(lines.next().is_none());
+    let observation = serde_json::from_value(ctx["observation"].clone()).unwrap();
+    let npc = serde_json::from_value(ctx["npc"].clone()).unwrap();
+    assert_eq!(
+        bdsp_rng::blink::recover_player_seed(&observation, npc),
+        Err(bdsp_rng::blink::BlinkError::Inconsistent)
+    );
 }
 
 fn hunt_config(start: &str, loop_kind: &str) -> Value {

@@ -15,6 +15,7 @@
 
 - `records.clear` 接收可选 `runId`。同时指定 `runId` 和 `round` 时只删除该已结束轮，事件通过 `round` 指示精确删除。按运行清理时，`throughRound` 为同一次提交删除的最大轮次。
 - 旧 Windows QSettings 的 Delay 基线在样本库首次打开时导入。测试或离线回放可以在 `GatewayOptions.legacy_delay_file` 提供旧 `delay_profiles_json` 的文件路径。导入结果按物种写入日志。
+- 手动测种、配置试测和校正把开始与结束记录写入 `capture` 日志。结束记录的 `context` 包含阶段、计数和识别参数。主角 40 眨求解失败时，`context.observation` 与 `context.npc` 可直接回放。`logs.export` 在 TSV 末列附带 JSON 格式的 `context`，自动保存沿用用户设置。
 - 编辑器和自动化脚本都通过 `log` 流发布 `PRINT` 与 `ALERT`。`entry.context` 提供 `command` 和 `location`，自动化输出还带 `runId` 及 `round`。
 - `devices.disconnectEasyCon` 或换口连接先封存旧输入并确认旧端点归中写入。归中失败时返回串口错误。手动 20、40 和 64 眨采集在手柄可用时每满 10 眨且采集未结束发一次 100 ms 的 L。
 

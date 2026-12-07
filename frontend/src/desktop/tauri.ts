@@ -1,6 +1,6 @@
 import type { BackendEvent, Commands } from '../contract/types';
 import type { CoreSnapshot, SwitchReport } from '../contract/generated/core-contract';
-import { draftUrl, normalizeFrame, normalizeVideo } from './preview';
+import { draftUrl, isTauriLiveUrl, normalizeFrame, normalizeVideo } from './preview';
 import type { DesktopBridge } from './backend';
 
 type Sequence = string | number;
@@ -121,7 +121,21 @@ export class TauriBackend implements DesktopBridge {
     let pending: WireEvent[] = [];
     let lastLogGap: string | undefined;
     const retiredEpochs = new Set<string>();
-    const emit = (event: BackendEvent) => { if (active) listener(normalizeEvent(event)); };
+    let liveSource: string | undefined;
+    const emit = (event: BackendEvent) => {
+      if (!active) return;
+      const normalized = normalizeEvent(event);
+      if (normalized.type === 'devices' || normalized.type === 'device.status') {
+        const video = normalized.devices.video;
+        liveSource = video.status === 'connected' && isTauriLiveUrl(video.previewUrl) ? video.sourceId : undefined;
+      } else if (normalized.type === 'sync.reset') {
+        liveSource = undefined;
+      } else if (normalized.type === 'frame' && liveSource && normalized.frame.sourceId === liveSource) {
+        // 网关通告的是可按键读取的原帧。实时画布由 /live 驱动，避免交替加载两份 JPEG。
+        return;
+      }
+      listener(normalized);
+    };
     const closeListener = (off: Off) => { void Promise.resolve().then(off).catch(() => {}); };
 
     const apply = (wire: WireEvent) => {

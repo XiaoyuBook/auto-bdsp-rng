@@ -185,13 +185,16 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
 
   // Paint when React commits a frame or view change. A separate window can
   // occlude this canvas and pause compositor animation callbacks in Electron.
+  // 同源的新图在 image.onload 后再绘制，避免更换 URL 时先重画上一帧。
+  const hasFrame = frame !== null;
+  const frameSource = frame?.sourceId;
   const draw = useCallback(() => {
     const c = canvas.current;
     const v = view.current;
     if (!c || !v || !size.w || !size.h) return;
     const candidate = drag.current?.pinned ?? decoded.current;
-    const shown = frame && candidate
-      && candidate.frame.sourceId === frame.sourceId
+    const shown = hasFrame && candidate
+      && candidate.frame.sourceId === frameSource
       && candidate.frame.sourceWidth === sw && candidate.frame.sourceHeight === sh ? candidate : null;
     painted.current = shown;
 
@@ -329,7 +332,7 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
         g.fillText(r.label, s.x - o + 5, ly + 12);
       }
     }
-  }, [size.w, size.h, frame, sw, sh, dim, interactive, resolvedStreamUrl, streamReady, streamFailed]);
+  }, [size.w, size.h, hasFrame, frameSource, sw, sh, dim, interactive, resolvedStreamUrl, streamReady, streamFailed]);
 
   useEffect(draw, [draw, imgReady, rects]);
 

@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefO
 import { api, cancelEyeCanvas, connectBackend, controllerOccupied, savePreferences, getState, setState, setUi, useStore, shallow, toast } from './store';
 import { SampleBackend, type SceneId } from './sample/backend';
 import { createDesktopBackend, isDesktop, isTauri, cancelTauriInput } from './desktop/backend';
-import { useTauriPreview } from './desktop/live-preview';
+import { mainPreviewSurface, useTauriPreview } from './desktop/live-preview';
 import { CommandPalette, GuideModal, KeymapModal, Monitor, Rail, ScaleModal, TopBar, UpdateModal, VirtualPad } from './ui/Shell';
 import { JoyConPad } from './ui/JoyConPad';
 import { LogModal } from './ui/FullLogModal';
@@ -53,7 +53,6 @@ export function App() {
   const preview = location.hash === '#/preview';
   const padOverlay = location.hash === '#/pad';
   const secondary = preview || padOverlay;
-  useTauriPreview(booted && !padOverlay);
   useEffect(() => {
     if (desktopBackend) {
       if (!secondary) setState(() => ({ nav: { page: 'static', seq: 0 } }));
@@ -131,9 +130,12 @@ function Shell() {
     if (page === 'script') setScriptVisited(true);
   }, [page]);
   // OCR / 搜图标签大画布占用时只保留一份同源画面：监看栏收成日志栏；眼睛框选直接在右侧监看栏视频区进行
-  const canvasBusy = page === 'ocr' || page === 'label';
+  const surface = mainPreviewSurface(page, monitorOpen);
+  const canvasBusy = surface === 'page';
   const docked = wide && monitorOpen;
   const drawer = !wide && monitorOpen && !canvasBusy;
+  // 监看栏收起时，仅有 OCR / 搜图标签页仍显示实时画布。
+  useTauriPreview(surface !== null);
 
   // 仅在偏好变化且未处于本地拖动/待保存态时同步 CSS 变量，窗口尺寸变化由 CSS 自动计算。
   useLayoutEffect(() => {
@@ -360,6 +362,7 @@ function PadOverlayWindow() {
 
 /** 独立预览窗口：只显示画面与叠加信息，可置顶 */
 function PreviewWindow() {
+  useTauriPreview(true);
   const sample = useStore((s) => s.sample);
   const frame = useStore((s) => s.frame);
   const video = useStore((s) => s.devices.video);

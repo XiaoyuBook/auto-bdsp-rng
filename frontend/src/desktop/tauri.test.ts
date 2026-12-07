@@ -89,6 +89,24 @@ describe('Tauri 宿主适配器', () => {
     expect(receive).toHaveBeenCalledTimes(4);
   });
 
+  it('快照和实时事件都不让原帧通告覆盖 /live，仍传递清屏和非实时源画面', async () => {
+    const h = host();
+    const frame = { frameId: '2', sourceId: '17', ts: 0, sourceWidth: 2, sourceHeight: 2, url: '' };
+    const notice = { type: 'frame', frame } as const;
+    h.invoke.mockResolvedValue(snapshot({ events: [{ type: 'devices', devices: synthetic }, notice] }));
+    h.registration.resolve(h.off);
+    const receive = vi.fn();
+    const off = new TauriBackend(h.runtime).subscribe(receive);
+    await vi.waitFor(() => expect(receive).toHaveBeenCalledTimes(1));
+    h.send(notice);
+    h.send({ type: 'frame.clear' });
+    expect(receive.mock.calls.map(([e]) => e.type)).toEqual(['devices', 'frame.clear']);
+    h.send({ type: 'device.status', devices: { ...synthetic, video: { ...synthetic.video, previewUrl: 'http://localhost/stream' } } });
+    h.send(notice);
+    expect(receive.mock.lastCall?.[0].frame.frameId).toBe('2');
+    off();
+  });
+
   it('按流比较日志、时间轴和录制游标，遇到 Ahead 时替换旧日志窗口', async () => {
     const h = host();
     h.invoke.mockResolvedValue(snapshot({ cursors: { log: 100, timeline: 3, recorded: 9 }, events: [hello, log(100)] }));

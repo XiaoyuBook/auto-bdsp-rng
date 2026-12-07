@@ -121,6 +121,9 @@ impl BlinkTracker {
         {
             return None;
         }
+        if self.finish_player_window(timestamp_sec) {
+            return None;
+        }
         self.last_sample_sec = timestamp_sec;
         let player = self.mode == BlinkMode::Player;
         let low = if player { 0.01 } else { 0.4 };
@@ -161,8 +164,8 @@ impl BlinkTracker {
                 }
                 _ => {}
             }
-        } else if self.done() == self.count {
-            // 归档在最后一眨的首次非眨眼分数退出，即使尚未超过冷却时长。
+        } else if !player && self.done() == self.count {
+            // 宝可梦只计间隔，主角最后一眨则可能在睁眼后再次闭眼。
             self.finished = true;
         }
         if timestamp_sec - self.previous_blink_sec > 0.7 {
@@ -170,6 +173,20 @@ impl BlinkTracker {
             self.finished = self.done() == self.count;
         }
         progress
+    }
+
+    /// 主角最后一眨开始超过 0.7 秒后封存观测；时间单位为采集单调秒。
+    /// 重复 ROI 的新帧也可用于确认窗口结束，无须重新匹配或修改末眨的起始时刻。
+    pub fn finish_player_window(&mut self, timestamp_sec: f64) -> bool {
+        if self.mode == BlinkMode::Player
+            && self.done() == self.count
+            && timestamp_sec.is_finite()
+            && timestamp_sec >= self.last_sample_sec
+            && timestamp_sec - self.previous_blink_sec > 0.7
+        {
+            self.finished = true;
+        }
+        self.finished
     }
 
     /// 返回已计入的眨眼数，可用于显示采集进度。

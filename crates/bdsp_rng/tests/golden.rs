@@ -104,6 +104,34 @@ fn golden_player_seed() {
 }
 
 #[test]
+fn player_40_double_blink_has_an_open_frame_between_closures() {
+    // 同归档 Project_Xs recov 对拍：第 390 次推进是第 40 眨，且是双眨。
+    let mut game = Xorshift128::new(SeedState32([
+        0x12345678, 0x9ABCDEF0, 0x11111111, 0x22222223,
+    ]));
+    let mut tracker = BlinkTracker::new(BlinkMode::Player, 0.9, 40, 0.0, None);
+    for advance in 1..=390 {
+        let bits = game.next_u32() & 15;
+        if bits > 1 {
+            continue;
+        }
+        let at = 2.0 + f64::from(advance) * PLAYER_PERIOD_SEC;
+        tracker.push(at, 0.7).unwrap();
+        tracker.push(at + 0.1, 0.99);
+        if bits == 1 {
+            tracker.push(at + 0.35, 0.7);
+        }
+        tracker.push(at + 0.72, 0.99);
+    }
+    let observation = tracker.player_observation().unwrap();
+    assert_eq!(observation.blinks.len(), 40);
+    assert_sec(observation.offset_time, 398.630);
+    let expected = SeedState32([0xB85F203D, 0xF2FF3FAE, 0xF397CFB4, 0xA6EC8E99]);
+    assert_eq!(recover_player_seed(&observation, 0), Ok(expected));
+    assert_eq!(observation.blinks[39], 1);
+}
+
+#[test]
 fn golden_munchlax_seed_and_clock() {
     let fixture = parse(include_str!("../../test_corpus/rng/blink_64_munchlax.json"));
     let mut tracker = BlinkTracker::new(

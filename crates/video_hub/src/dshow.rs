@@ -29,7 +29,7 @@ use windows_core::interface;
 
 use crate::{
     CaptureCancellation, CaptureDevice, CaptureSource, DeviceMode, PixelFormat, PlaneLayout,
-    VideoError, monotonic_ms,
+    VideoError, mode_rank, monotonic_ms,
     pixels::Pixels,
     worker::{Apartment, Inbox, NativeSource, Ready, TICK, backend, enumerate},
 };
@@ -67,7 +67,7 @@ pub fn enumerate_devices(timeout_ms: u64) -> Result<Vec<CaptureDevice>, VideoErr
     })
 }
 
-/// 以枚举返回的设备路径打开视频源。`mode` 为空时选设备提供的模式并优先 MJPEG。
+/// 以枚举返回的设备路径打开视频源。默认优先接近 1920×1080、30 FPS 的流畅模式，同档优先 MJPEG。
 /// 指定模式则匹配宽高并请求给定帧率。打开最多等待 `timeout_ms` 毫秒。
 pub fn open(
     device_id: String,
@@ -223,6 +223,32 @@ fn metadata(media: &AM_MEDIA_TYPE) -> Option<(Format, i64)> {
     ))
 }
 
+const TICKS_PER_SECOND: u32 = 10_000_000;
+
+// DirectShow 的帧间隔以 100 ns 为单位。调用方已校验帧率分子、分母非零。
+fn frame_period(fps_numerator: u32, fps_denominator: u32) -> i64 {
+    let numerator = i64::from(fps_numerator);
+    (i64::from(TICKS_PER_SECOND) * i64::from(fps_denominator) + numerator / 2) / numerator
+}
+
+fn candidate_periods(
+    native: i64,
+    bounds: Option<(i64, i64)>,
+    requested: Option<i64>,
+) -> [Option<i64>; 2] {
+    if let Some(period) = requested {
+        let supported =
+            native == period || bounds.is_some_and(|(min, max)| (min..=max).contains(&period));
+        return [Some(period).filter(|p| *p > 0 && supported), None];
+    }
+    // 有些驱动声明连续范围，实际只接受离散帧率。默认打开始终保留驱动原始间隔作为独立候选。
+    let adjusted = bounds
+        .filter(|(min, max)| *min > 0 && min <= max)
+        .map(|(min, max)| frame_period(mode_rank::TARGET_FPS, 1).clamp(min, max))
+        .filter(|period| *period != native);
+    [Some(native), adjusted]
+}
+
 fn set_format(config: &IAMStreamConfig, mode: Option<DeviceMode>) -> Result<GUID, VideoError> {
     unsafe {
         let mut count = 0;
@@ -233,6 +259,8 @@ fn set_format(config: &IAMStreamConfig, mode: Option<DeviceMode>) -> Result<GUID
         if !(1..=8192).contains(&cap_size) {
             return Err(backend("DirectShow 模式能力长度无效"));
         }
+        let requested = mode.map(|m| frame_period(m.fps_numerator, m.fps_denominator));
+        let mut media_types = Vec::new();
         let mut candidates = Vec::new();
         let subtypes = [
             MEDIASUBTYPE_MJPG,
@@ -244,7 +272,7 @@ fn set_format(config: &IAMStreamConfig, mode: Option<DeviceMode>) -> Result<GUID
             let mut address = ptr::null_mut();
             let mut capabilities = vec![0u8; cap_size as usize];
             let status = config.GetStreamCaps(index, &mut address, capabilities.as_mut_ptr());
-            let Some(mut native) = NonNull::new(address).map(DriverType) else {
+            let Some(native) = NonNull::new(address).map(DriverType) else {
                 continue;
             };
             if status.is_err() {
@@ -259,45 +287,45 @@ fn set_format(config: &IAMStreamConfig, mode: Option<DeviceMode>) -> Result<GUID
             else {
                 continue;
             };
-            if let Some(mode) = mode {
-                // 先匹配驱动已经声明的尺寸，再设置帧间隔（100ns），避免重建后丢弃已选压缩格式。
-                if (native_format.width, native_format.height) != (mode.width, mode.height) {
-                    continue;
-                }
-                let numerator = i64::from(mode.fps_numerator);
-                let requested =
-                    (10_000_000_i64 * i64::from(mode.fps_denominator) + numerator / 2) / numerator;
-                if requested == 0 {
-                    continue;
-                }
-                if requested != native_period {
-                    if capabilities.len() < size_of::<VIDEO_STREAM_CONFIG_CAPS>() {
-                        continue;
-                    }
-                    let caps = capabilities
-                        .as_ptr()
-                        .cast::<VIDEO_STREAM_CONFIG_CAPS>()
-                        .read_unaligned();
-                    if !(caps.MinFrameInterval..=caps.MaxFrameInterval).contains(&requested) {
-                        continue;
-                    }
-                }
-                let (_, offset) = header_offsets(native.media()).unwrap();
-                native
-                    .media()
-                    .pbFormat
-                    .add(offset)
-                    .cast::<i64>()
-                    .write_unaligned(requested);
+            let Format { width, height, .. } = native_format;
+            if mode.is_some_and(|m| (width, height) != (m.width, m.height)) {
+                continue;
             }
-            // subtype 最后应用，仅用驱动为该 subtype 声明过的格式块，不将未压缩头硬改为 MJPEG。
-            native.media_mut().subtype = subtypes[priority];
-            candidates.push((priority, native));
+            let bounds = (capabilities.len() >= size_of::<VIDEO_STREAM_CONFIG_CAPS>()).then(|| {
+                let caps = capabilities
+                    .as_ptr()
+                    .cast::<VIDEO_STREAM_CONFIG_CAPS>()
+                    .read_unaligned();
+                (caps.MinFrameInterval, caps.MaxFrameInterval)
+            });
+            let media_index = media_types.len();
+            for period in candidate_periods(native_period, bounds, requested)
+                .into_iter()
+                .flatten()
+            {
+                let rank = mode_rank::rank(
+                    width,
+                    height,
+                    TICKS_PER_SECOND,
+                    u64::try_from(period).unwrap_or(0),
+                    priority,
+                );
+                candidates.push((rank, media_index, period));
+            }
+            media_types.push(native);
         }
-        candidates.sort_by_key(|(priority, _)| *priority);
-        for (_, native) in candidates {
-            if config.SetFormat(native.media()).is_ok() {
-                return Ok(native.media().subtype);
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, media_index, period) in candidates {
+            let media = media_types[media_index].media();
+            // 只改这个原生格式块的帧间隔。尝试下一个候选时也要写回对应间隔。
+            let (_, offset) = header_offsets(media).unwrap();
+            media
+                .pbFormat
+                .add(offset)
+                .cast::<i64>()
+                .write_unaligned(period);
+            if config.SetFormat(media).is_ok() {
+                return Ok(media.subtype);
             }
         }
     }
@@ -567,6 +595,50 @@ fn unpack(format: Format, bytes: &[u8]) -> Result<Pixels, VideoError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranks_range_adjusted_period_and_retains_driver_default() {
+        let slow = frame_period(5, 1);
+        let target = frame_period(30, 1);
+        assert_eq!(
+            candidate_periods(slow, Some((target, slow)), None),
+            [Some(slow), Some(target)]
+        );
+        let ntsc = frame_period(30_000, 1001);
+        assert_eq!(
+            candidate_periods(slow, Some((ntsc, slow)), None),
+            [Some(slow), Some(ntsc)]
+        );
+        for bounds in [
+            None,
+            Some((0, slow)),
+            Some((slow, target)),
+            Some((slow, slow)),
+        ] {
+            assert_eq!(candidate_periods(slow, bounds, None), [Some(slow), None]);
+        }
+    }
+
+    #[test]
+    fn explicit_period_requires_native_match_or_advertised_range() {
+        let slow = frame_period(5, 1);
+        let target = frame_period(30, 1);
+        assert_eq!(target, 333_333);
+        assert_eq!(
+            candidate_periods(slow, None, Some(slow)),
+            [Some(slow), None]
+        );
+        assert_eq!(
+            candidate_periods(slow, Some((target, slow)), Some(target)),
+            [Some(target), None]
+        );
+        assert_eq!(candidate_periods(slow, None, Some(target)), [None, None]);
+        assert_eq!(
+            candidate_periods(slow, Some((target + 1, slow)), Some(target)),
+            [None, None]
+        );
+        assert_eq!(candidate_periods(0, None, Some(0)), [None, None]);
+    }
 
     #[test]
     fn flips_bottom_up_rgb24_with_row_padding() {

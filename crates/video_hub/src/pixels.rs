@@ -4,6 +4,9 @@ use image::{ExtendedColorType, ImageFormat, codecs::jpeg::JpegEncoder};
 
 use crate::{PixelFormat, PlaneLayout, RawFrame, VideoError, worker::backend};
 
+#[cfg(windows)]
+mod wic;
+
 #[derive(Clone)]
 pub(crate) struct Pixels {
     pub(crate) width: u32,
@@ -58,10 +61,17 @@ fn yuv(y: u8, u: u8, v: u8) -> [u8; 3] {
     [y + 409 * v, y - 100 * u - 208 * v, y + 516 * u].map(|c| ((c + 128) >> 8).clamp(0, 255) as u8)
 }
 
-pub(crate) fn rgb(frame: &RawFrame) -> Result<Vec<u8>, VideoError> {
+fn rgb_at_size(frame: &RawFrame, out_width: u32, out_height: u32) -> Result<Vec<u8>, VideoError> {
     frame.validate_layout()?;
-    let width = frame.width as usize;
-    let height = frame.height as usize;
+    let width = out_width as usize;
+    let height = out_height as usize;
+    // 预览按目标像素中心采样，尤其对 YUV 只转换会显示的像素；原尺寸时坐标恒等。
+    let sample = |i: usize, src: u32, dst: u32| {
+        ((2 * i as u64 + 1) * u64::from(src) / (2 * u64::from(dst))) as usize
+    };
+    let columns: Vec<_> = (0..width)
+        .map(|i| sample(i, frame.width, out_width))
+        .collect();
     let capacity = width
         .checked_mul(height)
         .and_then(|n| n.checked_mul(3))
@@ -69,9 +79,10 @@ pub(crate) fn rgb(frame: &RawFrame) -> Result<Vec<u8>, VideoError> {
     let mut output = Vec::new();
     output.try_reserve_exact(capacity).map_err(backend)?;
     let row = |plane: usize, y: usize| frame.planes[plane].offset + y * frame.planes[plane].stride;
-    for y in 0..height {
+    for i in 0..height {
+        let y = sample(i, frame.height, out_height);
         let first = row(0, y);
-        for x in 0..width {
+        for &x in &columns {
             let data = &frame.bytes;
             let pixel = match frame.pixel_format {
                 PixelFormat::Bgra8 => {
@@ -98,13 +109,44 @@ pub(crate) fn rgb(frame: &RawFrame) -> Result<Vec<u8>, VideoError> {
     Ok(output)
 }
 
-pub(crate) fn jpeg(frame: &RawFrame, quality: u8) -> Result<Arc<[u8]>, VideoError> {
+/// 返回实时 JPEG 的像素尺寸。原图以等比例缩至最长边 1280，小图保持源尺寸。
+pub(crate) fn preview_size(width: u32, height: u32) -> (u32, u32) {
+    const MAX: u32 = 1280;
+    let longest = width.max(height);
+    if longest <= MAX {
+        return (width, height);
+    }
+    let scale = |side| {
+        ((u64::from(side) * u64::from(MAX) + u64::from(longest / 2)) / u64::from(longest)).max(1)
+            as u32
+    };
+    (scale(width), scale(height))
+}
+
+/// 按预览尺寸编码共享帧。`quality` 为 1–100；布局错误或编码失败时丢弃本次预览。
+pub(crate) fn preview_jpeg(frame: &RawFrame, quality: u8) -> Result<Arc<[u8]>, VideoError> {
+    frame.validate_layout()?;
+    let (width, height) = preview_size(frame.width, frame.height);
+    #[cfg(windows)]
+    if let Ok(bytes) = wic::encode(frame, width, height, quality) {
+        return Ok(bytes);
+    }
+    // 未安装 Windows 编码组件的环境沿用跨平台实现，仍满足预览尺寸约定。
+    portable_jpeg(frame, width, height, quality)
+}
+
+fn portable_jpeg(
+    frame: &RawFrame,
+    width: u32,
+    height: u32,
+    quality: u8,
+) -> Result<Arc<[u8]>, VideoError> {
     let mut output = Vec::new();
     JpegEncoder::new_with_quality(&mut output, quality)
         .encode(
-            &rgb(frame)?,
-            frame.width,
-            frame.height,
+            &rgb_at_size(frame, width, height)?,
+            width,
+            height,
             ExtendedColorType::Rgb8,
         )
         .map_err(backend)?;
@@ -114,6 +156,135 @@ pub(crate) fn jpeg(frame: &RawFrame, quality: u8) -> Result<Arc<[u8]>, VideoErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 带非零偏移、行填充和缺省末行填充的测试帧；图案含渐变及清晰边界。
+    fn sample_frame(format: PixelFormat, w: usize, h: usize) -> RawFrame {
+        let channels = match format {
+            PixelFormat::Bgra8 | PixelFormat::Rgba8 => 4,
+            PixelFormat::Yuy2 => 2,
+            _ => 1,
+        };
+        let stride = w * channels + 16;
+        let mut planes = vec![PlaneLayout { offset: 4, stride }];
+        let mut bytes = vec![0; 4 + h * stride - 16];
+        for y in 0..h {
+            for x in 0..w {
+                let i = 4 + y * stride + x * channels;
+                let r = (x / 7 + y / 3) as u8;
+                let g = (x / 9 + y / 2) as u8;
+                let b = if (x / 41 + y / 19) % 2 == 0 { 219 } else { 28 };
+                match format {
+                    PixelFormat::Bgra8 => bytes[i..i + 4].copy_from_slice(&[b, g, r, 0]),
+                    PixelFormat::Rgba8 => bytes[i..i + 4].copy_from_slice(&[r, g, b, 0]),
+                    PixelFormat::Gray8 | PixelFormat::Nv12 => bytes[i] = r,
+                    PixelFormat::Yuy2 => {
+                        bytes[i] = r;
+                        bytes[i + 1] = if x % 2 == 0 { 112 } else { 160 };
+                    }
+                }
+            }
+        }
+        if format == PixelFormat::Nv12 {
+            let offset = bytes.len() + 5;
+            let stride = w + 8;
+            bytes.resize(offset + (h / 2) * stride - 8, 0);
+            for y in 0..h / 2 {
+                for x in (0..w).step_by(2) {
+                    let i = offset + y * stride + x;
+                    bytes[i..i + 2].copy_from_slice(&[112, 160]);
+                }
+            }
+            planes.push(PlaneLayout { offset, stride });
+        }
+        Pixels {
+            width: w as u32,
+            height: h as u32,
+            format,
+            planes,
+            bytes: bytes.into(),
+        }
+        .frame("bench", 1, 1, 0)
+    }
+
+    #[test]
+    fn preview_dimensions_and_colors_follow_padded_sources() {
+        assert_eq!(preview_size(1920, 1080), (1280, 720));
+        assert_eq!(preview_size(1080, 1920), (720, 1280));
+        assert_eq!(preview_size(2, 8000), (1, 1280));
+        assert_eq!(preview_size(41, 81), (41, 81));
+        for format in [
+            PixelFormat::Bgra8,
+            PixelFormat::Rgba8,
+            PixelFormat::Gray8,
+            PixelFormat::Yuy2,
+            PixelFormat::Nv12,
+        ] {
+            let frame = sample_frame(format, 1440, 90);
+            let (w, h) = preview_size(frame.width, frame.height);
+            let reference = rgb_at_size(&frame, w, h).unwrap();
+            let check = |bytes: Arc<[u8]>| {
+                let preview = image::load_from_memory(&bytes).unwrap().to_rgb8();
+                assert_eq!(preview.dimensions(), (w, h));
+                for (x, y) in [(3, 3), (27, 6), (85, 47), (780, 20)] {
+                    let i = ((y * w + x) * 3) as usize;
+                    let expected = &reference[i..i + 3];
+                    let values = preview.get_pixel(x, y).0;
+                    assert!(
+                        values
+                            .iter()
+                            .zip(expected)
+                            .all(|(a, b)| a.abs_diff(*b) < 16),
+                        "{format:?} ({x},{y}): {values:?} != {expected:?}"
+                    );
+                }
+            };
+            check(portable_jpeg(&frame, w, h, 85).unwrap());
+            #[cfg(windows)]
+            check(wic::encode(&frame, w, h, 85).unwrap());
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_plane_before_calling_native_encoder() {
+        let mut frame = sample_frame(PixelFormat::Nv12, 16, 8);
+        frame.planes[1].offset -= 16;
+        assert_eq!(preview_jpeg(&frame, 80), Err(VideoError::InvalidFrame));
+    }
+
+    #[test]
+    #[ignore = "本机 1080p JPEG 编码耗时测试，请以 --release --ignored --nocapture 运行"]
+    fn benchmark_preview_1080p() {
+        use std::time::Instant;
+        let measure = |name, encode: &dyn Fn() -> Result<Arc<[u8]>, VideoError>| {
+            let bytes = encode().unwrap().len();
+            let mut times = vec![];
+            for _ in 0..15 {
+                let begin = Instant::now();
+                std::hint::black_box(encode().unwrap());
+                times.push(begin.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{name}: median={:.2}ms max={:.2}ms bytes={bytes}",
+                times[7], times[14]
+            );
+        };
+        for format in [PixelFormat::Bgra8, PixelFormat::Nv12] {
+            let frame = sample_frame(format, 1920, 1080);
+            let (w, h) = preview_size(frame.width, frame.height);
+            println!("{format:?}, q=80, samples=15");
+            measure("image 1080p", &|| {
+                portable_jpeg(&frame, frame.width, frame.height, 80)
+            });
+            measure("image preview", &|| portable_jpeg(&frame, w, h, 80));
+            #[cfg(windows)]
+            measure("WIC preview", &|| wic::encode(&frame, w, h, 80));
+        }
+    }
+
+    fn rgb(frame: &RawFrame) -> Result<Vec<u8>, VideoError> {
+        rgb_at_size(frame, frame.width, frame.height)
+    }
 
     #[test]
     fn padded_bgra_yuy2_and_nv12() {
