@@ -567,11 +567,8 @@ html.pad-window-root #root {
   padding: 0;
 }
 .pad-overlay-host {
-  width: 100vw;
-  height: 100vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  width: 100px;
+  height: 100px;
   background: transparent;
   user-select: none;
   touch-action: none;
@@ -590,6 +587,44 @@ html.pad-window-root #root {
   width: 100%;
   height: 100%;
   display: block;
+}
+
+.keymap-diagram {
+  position: relative;
+  isolation: isolate;
+  min-width: 540px;
+  aspect-ratio: 999 / 610;
+  overflow: hidden;
+  border-radius: var(--r-2);
+  background: #f2f1ee;
+  container-type: inline-size;
+}
+.keymap-diagram img {
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: 100%;
+  height: calc(830 / 610 * 100%);
+  mix-blend-mode: multiply;
+  pointer-events: none;
+}
+.keymap-hotspot.btn {
+  position: absolute;
+  display: block;
+  height: calc(41 / 610 * 100%);
+  min-height: 0;
+  padding: 0 1px;
+  overflow: hidden;
+  border-color: #b4c1ba;
+  background: #fff;
+  color: #202a33;
+  font-size: clamp(9px, 1.45cqw, 13px);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.keymap-hotspot.btn[aria-pressed=true] {
+  border-color: #087c58;
+  background: #eaf7f1;
+  color: #087c58;
 }
 /* 待机靠颜色区分。保留 SVG 自身的透明轮廓和抗锯齿，实体外壳遮住下方的窗口文字。 */
 .joycon-pad.standby { filter: saturate(0.35) brightness(0.78); }

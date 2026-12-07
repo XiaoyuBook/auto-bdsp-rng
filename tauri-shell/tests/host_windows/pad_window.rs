@@ -4,15 +4,25 @@ use tauri_shell::host::windows::{apply_pad_native_window_styles, pad_window_spec
 use windows::{
     Win32::{
         Foundation::{HWND, RECT},
-        Graphics::Dwm::{
-            DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
-            DWMWCP_DONOTROUND, DwmGetWindowAttribute,
+        Graphics::{
+            Dwm::{
+                DWMNCRP_USEWINDOWSTYLE, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY,
+                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmGetWindowAttribute,
+            },
+            Gdi::{RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow},
         },
-        UI::WindowsAndMessaging::{
-            AppendMenuW, CreateMenu, CreateWindowExW, DestroyMenu, DestroyWindow, GWL_EXSTYLE,
-            GWL_STYLE, GetClientRect, GetMenu, GetWindowLongPtrW, GetWindowRect, HMENU, MF_STRING,
-            WS_EX_ACCEPTFILES, WS_EX_CLIENTEDGE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        UI::{
+            HiDpi::{
+                DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+                SetThreadDpiAwarenessContext,
+            },
+            WindowsAndMessaging::{
+                AppendMenuW, CreateMenu, CreateWindowExW, DestroyMenu, DestroyWindow, GWL_EXSTYLE,
+                GWL_STYLE, GetClientRect, GetMenu, GetWindowLongPtrW, GetWindowRect, HMENU,
+                MF_STRING, WINDOW_EX_STYLE, WS_CAPTION, WS_EX_ACCEPTFILES, WS_EX_CLIENTEDGE,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX,
+                WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+            },
         },
     },
     core::PCWSTR,
@@ -25,6 +35,7 @@ fn wide(text: &str) -> Vec<u16> {
 struct OwnedPadTestWindow {
     hwnd: HWND,
     menu: HMENU,
+    old_dpi_context: DPI_AWARENESS_CONTEXT,
 }
 
 impl Drop for OwnedPadTestWindow {
@@ -35,6 +46,7 @@ impl Drop for OwnedPadTestWindow {
             if !self.menu.is_invalid() {
                 let _ = DestroyMenu(self.menu);
             }
+            let _ = SetThreadDpiAwarenessContext(self.old_dpi_context);
         }
     }
 }
@@ -63,13 +75,15 @@ fn pad_window_spec_disables_frame_shadow_and_app_menu() {
 }
 
 #[test]
-fn real_win32_pad_styles_strip_menu_set_ex_style_and_disable_dwm_frame() {
+fn real_win32_pad_styles_and_dpi_size_survive_non_client_redraw() {
     let class_name = wide("STATIC");
     let title = wide("Auto BDSP RNG Pad Style Test");
     let menu_label = wide("打开手柄");
     // SAFETY: 在当前测试线程创建一个不可见的顶层 Win32 窗口并附加临时菜单，
     // 不显示窗口、不抢占焦点，并在 OwnedPadTestWindow::drop 中释放。
     let guard = unsafe {
+        let old_dpi_context =
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let menu = CreateMenu().expect("创建临时 Win32 菜单");
         AppendMenuW(menu, MF_STRING, 1, PCWSTR::from_raw(menu_label.as_ptr()))
             .expect("追加临时菜单项");
@@ -88,7 +102,11 @@ fn real_win32_pad_styles_strip_menu_set_ex_style_and_disable_dwm_frame() {
             None,
         )
         .expect("创建隐藏测试窗口");
-        OwnedPadTestWindow { hwnd, menu }
+        OwnedPadTestWindow {
+            hwnd,
+            menu,
+            old_dpi_context,
+        }
     };
 
     // 应用前确认菜单已挂接，避免测试沦为空跑。
@@ -119,13 +137,30 @@ fn real_win32_pad_styles_strip_menu_set_ex_style_and_disable_dwm_frame() {
             GetMenu(guard.hwnd).is_invalid(),
             "悬浮手柄 HWND 不得残留原生菜单栏"
         );
-        let style = GetWindowLongPtrW(guard.hwnd, GWL_STYLE) as u32;
-        assert_eq!(
-            style & WS_OVERLAPPEDWINDOW.0,
-            0,
-            "不得留下系统标题、按钮或缩放框"
+        assert!(
+            RedrawWindow(
+                Some(guard.hwnd),
+                None,
+                None,
+                RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW
+            )
+            .as_bool()
         );
-        assert_ne!(style & WS_POPUP.0, 0);
+        let style = GetWindowLongPtrW(guard.hwnd, GWL_STYLE);
+        let frame = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME;
+        assert_eq!(style & frame.0 as isize, 0);
+        assert_ne!(style & WS_POPUP.0 as isize, 0);
+        let dpi = GetDpiForWindow(guard.hwnd);
+        assert!(dpi > 0);
+        let expected = (100.0 * f64::from(dpi) / 96.0).round() as i32;
+        for bounds in [GetWindowRect, GetClientRect] {
+            let mut rect = RECT::default();
+            bounds(guard.hwnd, &mut rect).expect("读取重绘后的窗口尺寸");
+            assert_eq!(
+                (rect.right - rect.left, rect.bottom - rect.top),
+                (expected, expected)
+            );
+        }
         let ex_style = GetWindowLongPtrW(guard.hwnd, GWL_EXSTYLE);
         assert_eq!(
             ex_style & (WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE).0 as isize,
@@ -182,7 +217,7 @@ fn real_win32_pad_styles_strip_menu_set_ex_style_and_disable_dwm_frame() {
         )
         .is_ok()
         {
-            assert_eq!(ncrp, 1);
+            assert_eq!(ncrp, DWMNCRP_USEWINDOWSTYLE.0 as u32);
         }
     }
 }

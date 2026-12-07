@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type RefObject } from 'react';
-import { api, cancelEyeCanvas, connectBackend, controllerOccupied, savePreferences, getState, setState, setUi, useStore, shallow, toast } from './store';
+import { api, cancelEyeCanvas, connectBackend, controllerOccupied, savePreferences, getState, setState, setUi, syncControllerKeyboard, useStore, shallow, toast } from './store';
 import { SampleBackend, type SceneId } from './sample/backend';
 import { createDesktopBackend, isDesktop, isTauri, cancelTauriInput } from './desktop/backend';
+import { usePadGestures } from './lib/pad-gestures';
 import { mainPreviewSurface, useTauriPreview } from './desktop/live-preview';
 import { CommandPalette, GuideModal, KeymapModal, Monitor, Rail, ScaleModal, TopBar, UpdateModal, VirtualPad } from './ui/Shell';
 import { JoyConPad } from './ui/JoyConPad';
@@ -227,100 +228,30 @@ function PadOverlayWindow() {
   const keyboard = useStore((s) => s.controllerKeyboard);
   const occupied = useStore(controllerOccupied);
   const active = keyboard?.enabled === true && !occupied;
-
-  const drag = useRef<{ id: string; pointerId: number; button: number; x: number; y: number; sentX: number; sentY: number; moved: boolean } | null>(null);
-  const movement = useRef<{ dx: number; dy: number; id: string } | null>(null);
-  const raf = useRef<number | null>(null);
-  const middlePressed = useRef(false);
-
-  const flushMove = () => {
-    if (raf.current !== null) cancelAnimationFrame(raf.current);
-    raf.current = null;
-    const pending = movement.current;
-    movement.current = null;
-    const current = drag.current;
-    if (!pending || current?.id !== pending.id) return;
-    if (pending.dx === current.sentX && pending.dy === current.sentY) return;
-    current.sentX = pending.dx;
-    current.sentY = pending.dy;
-    void api().request('pad.move', { dx: pending.dx, dy: pending.dy, dragId: pending.id }).catch(() => {});
-  };
-
-  const cancelDrag = () => {
-    middlePressed.current = false;
-    drag.current = null;
-    movement.current = null;
-    if (raf.current !== null) cancelAnimationFrame(raf.current);
-    raf.current = null;
-  };
-
   useEffect(() => {
     document.documentElement.classList.add('pad-window-root');
     const prevBodyBg = document.body.style.background;
     document.body.style.background = 'transparent';
-    window.addEventListener('blur', cancelDrag);
     return () => {
       document.documentElement.classList.remove('pad-window-root');
       document.body.style.background = prevBodyBg;
-      window.removeEventListener('blur', cancelDrag);
-      cancelDrag();
     };
   }, []);
 
-  const onPointerDown = (event: React.PointerEvent<HTMLElement>) => {
-    if (event.button !== 0 && event.button !== 2) return;
-    event.preventDefault();
-    cancelDrag();
-    drag.current = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-      pointerId: event.pointerId,
-      button: event.button,
-      x: event.screenX,
-      y: event.screenY,
-      sentX: 0,
-      sentY: 0,
-      moved: false,
-    };
-    event.currentTarget.setPointerCapture(event.pointerId);
-  };
-
-  const onPointerMove = (event: React.PointerEvent<HTMLElement>) => {
-    const current = drag.current;
-    if (!current || event.pointerId !== current.pointerId) return;
-    if (!(event.buttons & (current.button === 0 ? 1 : 2))) { cancelDrag(); return; }
-    if (isTauri && current.button !== 2) return; // 伊机控只允许右键拖动。
-    const dx = event.screenX - current.x;
-    const dy = event.screenY - current.y;
-    if (!current.moved && Math.hypot(dx, dy) < 4) return;
-    current.moved = true;
-    movement.current = { dx, dy, id: current.id };
-    if (raf.current === null) raf.current = requestAnimationFrame(flushMove);
-  };
-
-  const onPointerUp = (event: React.PointerEvent<HTMLElement>) => {
-    const current = drag.current;
-    if (!current || event.pointerId !== current.pointerId || event.button !== current.button) return;
-    const dx = event.screenX - current.x;
-    const dy = event.screenY - current.y;
-    if ((!isTauri || current.button === 2) && (current.moved || Math.hypot(dx, dy) >= 4)) {
-      current.moved = true;
-      movement.current = { dx, dy, id: current.id };
-    }
-    flushMove();
-    drag.current = null;
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
-    if (!current.moved) {
-      if (current.button === 0) {
-        if (connected && !occupied && keyboard?.available) {
-          void api().request('controller.toggleKeyboard', {}).catch(() => {});
-        }
-      } else if (current.button === 2) {
-        void api().request('pad.resetPosition', {}).catch(() => {});
+  const running = useStore((s) => s.script.status === 'running' || s.task?.status === 'running');
+  const gestures = usePadGestures({
+    point: (event) => ({ x: event.screenX, y: event.screenY }),
+    move: (dx, dy, dragId) => api().request('pad.move', { dx, dy, dragId }),
+    reset: () => api().request('pad.resetPosition', {}),
+    toggle: () => {
+      const state = getState();
+      if (state.devices.easycon.status === 'connected' && state.controllerKeyboard?.available && !controllerOccupied(state)) {
+        void syncControllerKeyboard('toggle').catch(() => {});
       }
-    }
-  };
+    },
+    close: () => { void api().request('controller.closeGamepad', {}).catch(() => {}); },
+    lostCapture: cancelTauriInput,
+  });
 
   return (
     <main
@@ -333,32 +264,9 @@ function PadOverlayWindow() {
       title={isTauri
         ? `${active ? '全局键盘控制已启用' : '键盘控制待机'}。左键切换，右键拖动或单击复位，中键关闭。控制时按 Esc 关闭。`
         : '左键：控制 / 待机；右键拖动，单击复位；中键或 Ctrl+Esc 关闭；Esc 切换控制 / 待机'}
-      onPointerDown={onPointerDown}
-      onPointerMove={onPointerMove}
-      onPointerUp={onPointerUp}
-      onPointerCancel={cancelDrag}
-      onLostPointerCapture={() => {
-        // pointerup 已清空拖拽。异常丢失捕获则取消宿主里的旧拖动和手柄输入。
-        if (drag.current) cancelTauriInput();
-        cancelDrag();
-      }}
-      onMouseDown={(event) => {
-        if (event.button === 1) {
-          event.preventDefault();
-          cancelDrag();
-          middlePressed.current = true;
-        }
-      }}
-      onMouseUp={(event) => {
-        if (event.button === 1 && middlePressed.current) {
-          event.preventDefault();
-          cancelDrag();
-          void api().request('controller.closeGamepad', {}).catch(() => {});
-        }
-      }}
-      onContextMenu={(event) => event.preventDefault()}
+      {...gestures}
     >
-      <JoyConPad output={connected ? output : null} running={connected && occupied} active={active} />
+      <JoyConPad output={connected ? output : null} running={connected && running} active={active} />
     </main>
   );
 }

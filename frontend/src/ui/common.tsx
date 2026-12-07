@@ -85,7 +85,9 @@ export function Popover({ open, onClose, children, style, className, anchorRef }
 
 export function Modal({ title, onClose, children, footer, width = 560, height }: { title: ReactNode; onClose: () => void; children: ReactNode; footer?: ReactNode; width?: number | string; height?: number | string }) {
   useEffect(() => {
-    const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    const k = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.repeat && !e.isComposing && !e.defaultPrevented) onClose();
+    };
     document.addEventListener('keydown', k);
     return () => document.removeEventListener('keydown', k);
   }, [onClose]);

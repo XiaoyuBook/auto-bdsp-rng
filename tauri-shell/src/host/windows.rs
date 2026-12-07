@@ -11,14 +11,17 @@ use tauri::{
 use windows::Win32::{
     Foundation::{GetLastError, HWND, SetLastError, WIN32_ERROR},
     Graphics::Dwm::{
-        DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY,
+        DWMNCRP_USEWINDOWSTYLE, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY,
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
     },
-    UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GWL_STYLE, GetMenu, GetWindowLongPtrW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetMenu, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, WINDOW_LONG_PTR_INDEX, WS_EX_CLIENTEDGE, WS_EX_NOACTIVATE,
-        WS_EX_STATICEDGE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    UI::{
+        HiDpi::GetDpiForWindow,
+        WindowsAndMessaging::{
+            GWL_EXSTYLE, GWL_STYLE, GetMenu, GetWindowLongPtrW, SW_SHOWNOACTIVATE,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetMenu, SetWindowLongPtrW,
+            SetWindowPos, ShowWindow, WINDOW_LONG_PTR_INDEX, WS_EX_CLIENTEDGE, WS_EX_NOACTIVATE,
+            WS_EX_STATICEDGE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        },
     },
 };
 
@@ -186,25 +189,19 @@ fn update_pad_style(
     Ok(())
 }
 
-/// 关闭 Windows 11 DWM 非客户区渲染、圆角与窗口描边（对齐 PySide6 `controller_overlay.py`），
-/// 防止透明无边框 100×100 手柄浮窗周围出现系统灰框或阴影。
+/// 保留系统对窗口样式的合成处理，只禁用 DWM 圆角与描边。
 fn disable_pad_frame_effects(hwnd: HWND) {
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
     let attributes = [
-        (DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED.0 as u32),
+        // 禁用整个非客户区渲染会让重绘回退到旧版系统标题栏。
+        (DWMWA_NCRENDERING_POLICY, DWMNCRP_USEWINDOWSTYLE.0 as u32),
         (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0 as u32),
         (DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE),
     ];
     for (attribute, value) in attributes {
-        // SAFETY: `hwnd` 来自当前窗口线程拥有的 Win32 窗口，`value` 为该属性要求的 4 字节 DWORD。
-        // 旧版 Windows（如 Win10 不支持圆角/描边属性）返回错误时忽略即可。
+        // SAFETY: hwnd 由当前线程拥有，value 为该属性要求的 DWORD。旧系统不支持时允许忽略。
         unsafe {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                attribute,
-                (&raw const value).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
+            let _ = DwmSetWindowAttribute(hwnd, attribute, (&raw const value).cast(), 4);
         }
     }
 }
@@ -229,19 +226,56 @@ pub fn apply_pad_native_window_styles(hwnd: HWND) -> std::io::Result<()> {
         (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0,
     )?;
     disable_pad_frame_effects(hwnd);
-    // SAFETY: 刷新同一 HWND 缓存的非客户区几何，保留位置、大小、层级及原前台焦点。
+    // SAFETY: 按当前 DPI 刷新同一 HWND 的客户区，保留位置、层级及原前台焦点。
     unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi == 0 {
+            return Err(std::io::Error::other("无法读取悬浮手柄窗口 DPI"));
+        }
+        let size = pad_physical_size(f64::from(dpi) / 96.0);
         SetWindowPos(
             hwnd,
             None,
             0,
             0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            size.width as i32,
+            size.height as i32,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         )?;
     }
     Ok(())
+}
+
+fn pad_physical_size(scale: f64) -> PhysicalSize<u32> {
+    let spec = pad_window_spec();
+    PhysicalSize::new(
+        (spec.width * scale).round() as u32,
+        (spec.height * scale).round() as u32,
+    )
+}
+
+fn pad_position(
+    area: &tauri::PhysicalRect<i32, u32>,
+    size: PhysicalSize<u32>,
+    saved: Option<PhysicalPosition<i32>>,
+) -> PhysicalPosition<i32> {
+    let spare_x = area.size.width.saturating_sub(size.width);
+    let spare_y = area.size.height.saturating_sub(size.height);
+    let default = PhysicalPosition::new(
+        area.position.x.saturating_add_unsigned(area.size.width / 2),
+        area.position.y.saturating_add_unsigned(spare_y / 2),
+    );
+    let position = saved.unwrap_or(default);
+    PhysicalPosition::new(
+        position.x.clamp(
+            area.position.x,
+            area.position.x.saturating_add_unsigned(spare_x),
+        ),
+        position.y.clamp(
+            area.position.y,
+            area.position.y.saturating_add_unsigned(spare_y),
+        ),
+    )
 }
 
 /// 窗口偏好及当前拖动基点。窗口对象仍由 Tauri 维护。
@@ -249,6 +283,7 @@ pub fn apply_pad_native_window_styles(hwnd: HWND) -> std::io::Result<()> {
 pub struct Windows {
     preferences: Mutex<PreviewPreferences>,
     drag_origin: Mutex<Option<(String, PhysicalPosition<i32>)>>,
+    pad_geometry: Mutex<Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>>,
     normal_geometry: Mutex<Option<MainGeometry>>,
 }
 
@@ -324,8 +359,8 @@ impl Windows {
 
     /// 在窗口线程准备 100×100 逻辑像素的手柄窗。新窗口保持隐藏，等待宿主完成输入交接。
     pub(crate) fn prepare_pad(&self, app: &AppHandle) -> tauri::Result<PreparedPad> {
-        let window = match app.get_webview_window(PAD) {
-            Some(window) => window,
+        let (window, created) = match app.get_webview_window(PAD) {
+            Some(window) => (window, false),
             None => {
                 let spec = pad_window_spec();
                 let window =
@@ -344,12 +379,15 @@ impl Windows {
                         .visible(spec.visible)
                         .initialization_script(INPUT_SCRIPT)
                         .build()?;
-                self.reset_pad(&window)?;
-                window
+                (window, true)
             }
         };
         let hwnd = window.hwnd()?;
         apply_pad_native_window_styles(hwnd).map_err(tauri::Error::Io)?;
+        if created {
+            let saved = *self.pad_geometry.lock().unwrap();
+            self.place_pad(&window, saved)?;
+        }
         Ok(PreparedPad(hwnd))
     }
 
@@ -420,7 +458,8 @@ impl Windows {
                 origin.x.saturating_add((dx * scale).round() as i32),
                 origin.y.saturating_add((dy * scale).round() as i32),
             ))
-            .map_err(error)
+            .map_err(error)?;
+        self.remember_pad(&window).map_err(error)
     }
 
     /// 清除拖动基点。失焦、关闭和拖动取消都会调用。
@@ -428,19 +467,40 @@ impl Windows {
         self.drag_origin.lock().unwrap().take();
     }
 
-    /// 在窗口线程将浮窗放回所在显示器工作区右下角，边距为 16 逻辑像素。
+    /// 在窗口线程把浮窗移回主屏工作区的中部，并保存新位置。系统拒绝定位时返回错误。
     pub fn reset_pad(&self, window: &WebviewWindow) -> tauri::Result<()> {
         self.cancel_drag();
-        if let Some(monitor) = window.current_monitor()?.or(window.primary_monitor()?) {
-            let area = monitor.work_area();
-            let size = window.outer_size()?;
-            let margin = (16.0 * monitor.scale_factor()).round() as i32;
-            window.set_position(PhysicalPosition::new(
-                area.position.x + (area.size.width as i32 - size.width as i32 - margin).max(0),
-                area.position.y + (area.size.height as i32 - size.height as i32 - margin).max(0),
+        self.place_pad(window, None)
+    }
+
+    fn remember_pad(&self, window: &WebviewWindow) -> tauri::Result<()> {
+        *self.pad_geometry.lock().unwrap() = Some((window.outer_position()?, window.outer_size()?));
+        Ok(())
+    }
+
+    fn place_pad(
+        &self,
+        window: &WebviewWindow,
+        saved: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
+    ) -> tauri::Result<()> {
+        let saved_monitor = if let Some((position, size)) = saved {
+            let x = position.x.saturating_add_unsigned(size.width / 2);
+            let y = position.y.saturating_add_unsigned(size.height / 2);
+            window.monitor_from_point(f64::from(x), f64::from(y))?
+        } else {
+            None
+        };
+        let saved_position = saved_monitor
+            .as_ref()
+            .and(saved.map(|(position, _)| position));
+        if let Some(monitor) = saved_monitor.or(window.primary_monitor()?) {
+            window.set_position(pad_position(
+                monitor.work_area(),
+                pad_physical_size(monitor.scale_factor()),
+                saved_position,
             ))?;
         }
-        Ok(())
+        self.remember_pad(window)
     }
 }
 
@@ -601,6 +661,28 @@ mod tests {
         assert_eq!(
             saved.fit(&primary, 1.25, chrome, true),
             (PhysicalPosition::new(0, 32), PhysicalSize::new(780, 560))
+        );
+    }
+
+    #[test]
+    fn pad_dpi_size_and_work_area_position_follow_legacy_overlay() {
+        let size = pad_physical_size(1.25);
+        assert_eq!(size, PhysicalSize::new(125, 125));
+        let area = tauri::PhysicalRect {
+            position: PhysicalPosition::new(-800, 32),
+            size: PhysicalSize::new(800, 600),
+        };
+        assert_eq!(
+            pad_position(&area, size, None),
+            PhysicalPosition::new(-400, 269)
+        );
+        assert_eq!(
+            pad_position(&area, size, Some(PhysicalPosition::new(-230, 100))),
+            PhysicalPosition::new(-230, 100)
+        );
+        assert_eq!(
+            pad_position(&area, size, Some(PhysicalPosition::new(0, 600))),
+            PhysicalPosition::new(-125, 507)
         );
     }
 }

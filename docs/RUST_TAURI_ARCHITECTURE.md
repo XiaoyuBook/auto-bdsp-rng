@@ -30,7 +30,7 @@
 5. **统一两大顶层自动化工作流（`Hunt` 与 `Tid`），不设独立第三工作流**
    - 御三家全自动本质上属于自动定点的一种，区别仅在于测种/重开脚本与对话推进时序由软件托管固定。将其建模为 `Hunt` 工作流内的声明式配方 `HuntRecipe::Managed("bdsp-starter")`（与用户自由配脚本的 `HuntRecipe::Custom` 并列），为后续拓展阿尔宙斯、帝牙卢卡等全自动定点预留统一架构口。
 6. **原生伊机控（EasyCon）能力覆盖范围**
-   - **第一档（全量内置）**：串口枚举与握手、全 14 键 + 8 向十字键 + 360° 双摇杆、`0x91 AMIIBO` 槽位切换指令、停机强制归中、100x100 置顶状态浮窗 + 页内可点击手柄面板 + 原生全局键盘映射、全语法统一可暂停/热修改 `.ecs` 脚本引擎、手动操作实时录制。
+   - **第一档（全量内置）**：串口枚举与握手、全 14 键 + 8 向十字键 + 360° 双摇杆、`0x91 AMIIBO` 槽位切换指令、停机强制归中、100×100 逻辑像素置顶状态浮窗 + 手柄图示改键 + 原生全局键盘控制、全语法统一可暂停/热修改 `.ecs` 脚本引擎、手动操作实时录制。
    - **第二档** 提供 `.IL` 图像和文字标签的结构化读写、试算与脚本执行。旧包按 §4.5 的方法编号、返回分数和位置执行。新增算子行为由显式扩展模式启用。可视化标签制作器留待后续。
    - **第三档（明确不做）**：不做单片机 `.hex/.bin` 固件刷写与蓝牙板 Amiibo 文件烧录、不做电脑外接物理手柄（XInput）直通转发、不做像素画涂鸦打印与远程联机群控。
 
@@ -138,7 +138,7 @@ flowchart TD
 
 | 序号 | 模块 / Crate 名称 | 所属分层 | 复用属性 | 核心主权（一句话定位） |
 | :--- | :--- | :--- | :--- | :--- |
-| **01** | `frontend/` | 外层展示 | 桌面 UI | 页面路由、画布坐标换算、未保存草稿、倒计时插值、页内手柄面板 |
+| **01** | `frontend/` | 外层展示 | 桌面 UI | 页面路由、画布坐标换算、未保存草稿、倒计时插值、手柄状态浮窗和图示改键 |
 | **02** | `tauri-shell/` | 外层宿主 | 通用宿主 | 三窗口管理、`bdsp-preview://` 协议、系统文件框/剪贴板/DPAPI、进程内唯一 `WH_KEYBOARD_LL` 键盘钩子 |
 | **03** | `video_hub` | L0 硬件与采集 | **跨游戏通用** | `msmf / dshow / wgc / synthetic` 四路采集、零拷贝 `FrameHub`、带代数保护的 `PinnedFrames` |
 | **04** | `controller_port` | L0 硬件与控制 | **跨游戏通用** | EasyCon 串口握手协议、高低两级抢占租约 `ControllerLease`、有界释放与归中回执 |
@@ -164,16 +164,19 @@ flowchart TD
 
 - 基于轻量级 `useSyncExternalStore` 订阅水位线状态切片；负责页面路由、预览画布缩放/平移与源像素坐标系的双向换算、未保存表单与框选草稿、基于 `etaMs` 的本地平滑倒计时插值、“正在停止”按钮锁定过渡态；
 - 设备/脚本页内提供随时可用鼠标直接点击按键与推摇杆的面板控件；开启“键盘控制”时联动呼出 `#/pad` 置顶状态浮窗；键盘在控制态跨焦点和输入法持续接管映射键。主窗普通页面、输入框、菜单与预览和外部应用使用同一键位。需要用映射键打字、搜索或改键时，玩家先将浮窗切到待机；
+- `#/pad` 订阅设备连接、`controller.keyboard`、`controller.output` 和运行状态。React 按 100×100 坐标叠绘 EasyCon 原版底图、肩键 PNG 和 SVG 状态图层。按钮按下填绿、十字斜向点亮两个方向，双摇杆 `0..255` 轴值决定帽面坐标（`128` 为中位）。偏移露出绿色底盘，摇杆按下单独把帽面变绿。运行灯随脚本或任务状态变化。待机时外壳降低饱和度并变暗，两种状态的外壳均保持不透明。
+- 「伊机控 → 按键映射」沿用 PySide6 底图与热点坐标，支持点击位置绑定、按 `Esc` 清除所选映射。`controller.getKeymap` 和 `controller.saveKeymap` 沿用 `{ mapping: { 小写键名: 大写动作 } }`，四个十字斜向动作是 `UP_LEFT`、`UP_RIGHT`、`DOWN_LEFT`、`DOWN_RIGHT`。Tauri 默认 `L/K/I/J` 对应 `A/B/X/Y`，`WASD` 控制左摇杆，方向键控制右摇杆，`C` 对应 `HOME`，十字八向未绑定。Electron 保留旧默认（方向键为十字键、`H` 为 `HOME`）和已保存的映射，图上禁用八个摇杆方向热点。「恢复默认」使用当前宿主的默认表。
 - 宽屏右侧常驻可拖拽调宽的监看栏（普通页为 16:9 画面 + 实时日志；OCR 区域与搜图标签页因主区承载大画布，右侧合并为单顶栏实时日志 + 主画布占用提示条，保留原侧栏宽度偏好、拖拽调宽与独立预览入口，仅将主区保底宽度从 `560px` 提升至 `680px`）；
 - 共享壳层样式将 `-webkit-app-region: drag / no-drag` 限定在 Electron 专属选择器 `.desktop-shell:not(.tauri-shell)` 下；Tauri 主窗同时带有 `desktop-shell` 与 `tauri-shell`，顶栏空白处与品牌区的拖动和双击最大化统一走 `windowDragStart` -> `window.*` 宿主命令，避免 WebView2 缩放与倍率切换时重算非客户区拖动区域引入高延迟。
 
 ### 4.2 `tauri-shell/`（超薄系统宿主外壳）
 
-- **三窗口生命周期**：主工作台窗口、`#/preview` 独立可置顶预览窗、`#/pad` 100x100 透明无边框不抢焦点（`NoActivate`）置顶 Joy-Con 状态浮窗（展示实时输出灯效，左键切换键盘控制与待机，右键拖拽或单击复位，中键关闭，控制态按 `Esc` 退出）；
+- **三窗口生命周期**。主工作台、`#/preview` 可置顶预览和 `#/pad` 透明置顶手柄。浮窗在显示前将原生 HWND 设为 `WS_POPUP`，移除 `WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME`，保留 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` 并以 `SW_SHOWNOACTIVATE` 显示。`DWMWA_NCRENDERING_POLICY` 采用系统默认 `DWMNCRP_USEWINDOWSTYLE`，避免非客户区重绘退回系统标题栏，仅关闭 DWM 圆角和描边。`SWP_FRAMECHANGED` 让 Win32 与 WebView2 重算客户区，每边为 `round(100 × DPI / 96)` 物理像素（125% 对应 125×125）。
+- **浮窗鼠标手势**。左键释放只调用 `controller.toggleKeyboard`。右键从首个非零整数位移开始拖动，`pad.move {dx, dy, dragId}` 使用相对本次起点累计的屏幕逻辑像素，宿主按 DPI 换算。零位移的右键单击调用 `pad.resetPosition`。首开和复位将浮窗左缘放在主屏工作区水平中线，垂直居中并限制在工作区内。重开按会话内缓存的位置选择显示器并限制在该屏工作区内，原屏不可用时回主屏。失焦和指针取消清理待发位移，中键释放调用 `controller.closeGamepad`。
 - **外观偏好** `zoomFactor`、窗口尺寸位置、`previewAlwaysOnTop`、`monitorCollapsed`、`monitorWidth` 由 `tauri-shell/` 持久化。
 - **薄系统桥接（`ShellBridge`）与宿主窄接口注入**：原生保存路径选择框 `pickSavePath`（导出大表前先选路径）、系统剪贴板文本写入、打开外部目录/链接、自更新安装器，并向 `notifier` 注入 Windows 原生 `ToastSink` 与 DPAPI `SecretCipher` 实现；
 - **预览协议** `bdsp-preview://` 提供 `live/<generation>?after=<frameSeq>`、`frame/<generation>/<frameId>`、`pinned/<generation>/<frameId>` 和 `draft/<draftId>`。实时预览的 `after` 可选，传上次收到的序号且源帧未更新时返回 204。按键取图和定格使用原始分辨率。已保存搜图标签的 PNG 随标签响应返回，避免占用视频预览请求名额。首条真机链路验证 WebView2 能持续刷新、读者退出能停止编码、换源后旧帧失效。`Arc<RawFrame>` 的共享范围是进程内读者，WebView 展示另计编码与传输耗时。
-- 主窗在正常关闭时原子保存正常窗口位置、尺寸及 DPI。显示器变化时按当前工作区恢复。手柄映射使用兼容 Electron 的数据目录文件 `controller-keymap.json`。
+- 主窗在正常关闭时原子保存正常窗口位置、尺寸及 DPI。显示器变化时按当前工作区恢复。手柄映射沿用数据目录文件 `controller-keymap.json`。宿主校验动作和键位后原子保存，将新映射同步到已安装的钩子。
 - `live` 在交付 JPEG 时保留本代最近 12 张原帧。`X-Frame-Key` 是编辑接口使用的十进制帧号。`X-Frame-Seq` 用于显示排序。换源后，两种标识都须与新代匹配。
 - **Windows 手柄键盘输入**：
   - 宿主在 `tauri-shell` 进程内接收 `WH_KEYBOARD_LL`。本应用处于前台时，Wry 运行时还会从 Windows Raw Input 提供键盘设备事件。两条来源共享按键生命周期与手动通道。主窗、独立预览与浮窗中的 WebView 用带版本的键位快照同步拦截默认文本输入。主窗和浮窗收到活动 `Esc` 时还可请求关闭当前手柄，宿主在窗口线程核对会话、输入代数和控制状态。网页事件不产生手柄报告。以仓库内原版 EasyCon 标准版的键盘模式为基准，控制态下在普通桌面切换前台程序仍应接收按下、松开和 `Esc`。控制态按 EasyCon 的注册虚拟键码和首按结果处理后续重复消息。Windows 投递的普通软件映射按键走同一路径，带 `LLKHF_LOWER_IL_INJECTED` 的输入始终透传。活动 `Esc` 的按下请求关闭，松开交给前台。[原版消息处理](../third_party/EasyCon/src/EasyCon.WinInput/LowLevelKeyboard.cs)、[标准版 Esc 绑定](../third_party/EasyCon/src/EasyCon2/App/EasyConForm.cs)
