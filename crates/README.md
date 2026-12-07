@@ -21,7 +21,7 @@ cargo test --locked --manifest-path tauri-shell/Cargo.toml
 cargo build --locked --manifest-path tauri-shell/Cargo.toml --release
 ```
 
-也可运行 `cargo run --locked --manifest-path tauri-shell/Cargo.toml` 启动。合成设备与发布包启动方法见 [Tauri 宿主说明](../tauri-shell/README.md#启动与无外设验收)。仓库继续使用 [Electron 入口](../desktop/README.md)，待 M3 实机验收通过并经用户确认后再切换。
+也可运行 `cargo run --locked --manifest-path tauri-shell/Cargo.toml` 启动。合成设备与发布包启动方法见 [Tauri 宿主说明](../tauri-shell/README.md#启动与无外设验收)。实机验收以 PySide6 为基准，在真实设备上记录 Tauri 的结果。
 
 ## 本地和 CI 选测
 

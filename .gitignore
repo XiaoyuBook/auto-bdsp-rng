@@ -24,3 +24,10 @@ start_latest_app.cmd
 /crates/target/
 /tauri-shell/target/
 /tauri-shell/gen/schemas/
+
+# 旧检出遗留的 Electron 本机构建产物
+/desktop/node_modules/
+/desktop/runtime/
+/desktop/runtime-stage-*/
+/desktop/.runtime-build/
+/desktop/.test-output/

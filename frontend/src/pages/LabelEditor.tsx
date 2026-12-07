@@ -195,7 +195,7 @@ export function LabelPage() {
       <div className="label-workspace">
         {/* ── 画面 ── */}
         <div className="card label-stage">
-          <VideoStage ref={stage} frame={frame} streamUrl={videoConnected ? video.previewUrl : undefined} sourceWidth={video.sourceWidth} sourceHeight={video.sourceHeight}
+          <VideoStage ref={stage} frame={frame} sourceWidth={video.sourceWidth} sourceHeight={video.sourceHeight}
             rects={rects} drawable={!!edit && !busy} interactive={!!edit}
             onRectStart={(origin) => {
               const pending = api().request('devices.pinFrame', frameIdentity(origin));

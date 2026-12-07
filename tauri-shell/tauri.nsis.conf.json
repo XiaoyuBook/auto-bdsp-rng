@@ -4,6 +4,8 @@
     "active": true,
     "targets": ["nsis"],
     "resources": {
+      "../data/pokefinder/README.md": "licenses/pokefinder/README.md",
+      "../data/pokefinder/LICENSE.PokeFinder.txt": "licenses/pokefinder/LICENSE.PokeFinder.txt",
       "target/windows-package/resources/ocr/det.onnx": "ocr/det.onnx",
       "target/windows-package/resources/ocr/rec.onnx": "ocr/rec.onnx",
       "target/windows-package/resources/ocr/dict.txt": "ocr/dict.txt",

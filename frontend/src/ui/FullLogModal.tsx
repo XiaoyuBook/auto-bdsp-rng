@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Commands, Level, LogEntry, LogSettings, LogSource } from '../contract/types';
 import { api, setUi, toast, useStore } from '../store';
-import { isDesktop } from '../desktop/backend';
+import { isTauri } from '../desktop/backend';
 import { copyText, downloadText, fmtDateTime, fmtInt } from '../lib/format';
 import { errorText } from '../lib/frames';
 import { I } from './icons';
@@ -93,7 +93,7 @@ function LogView({ initialRun, initialRound, initialSource }: { initialRun?: str
   }, [safePage, rows]);
 
   useEffect(() => {
-    if (!isDesktop) return;
+    if (!isTauri) return;
     let active = true;
     api().request('logs.settings', {}).then((value) => { if (active) setSettings(value); })
       .catch((err: unknown) => { if (active) setError(errorText(err)); });
@@ -163,7 +163,7 @@ function LogView({ initialRun, initialRound, initialSource }: { initialRun?: str
     setPending(true);
     setError('');
     try {
-      if (isDesktop) {
+      if (isTauri) {
         const operationId = crypto.randomUUID();
         setExportId(operationId);
         const result = await api().request('logs.export', { ...query, operationId });
@@ -210,7 +210,7 @@ function LogView({ initialRun, initialRound, initialSource }: { initialRun?: str
       </div>
       <div className="row wrap full-log-tools">
         <label className="chk"><input type="checkbox" checked={autoFollow} onChange={(event) => setFollow(event.target.checked)} />自动跟随</label>
-        {isDesktop && <>
+        {isTauri && <>
           <label className="chk"><input type="checkbox" checked={settings?.autoSave ?? false} disabled={!settings || savingSettings}
             onChange={(event) => void saveAuto(event.target.checked)} />自动保存（7 天）</label>
           <button className="btn sm" title={settings?.logDirectory} onClick={() => {

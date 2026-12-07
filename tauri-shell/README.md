@@ -28,7 +28,7 @@ git submodule update --init third_party/Project_Xs_CHN
 
 ## 启动与无外设验收
 
-本地工作区若有 `start_latest_app.cmd`，可在资源管理器双击。脚本会重建当前源码的前端，再通过 Cargo 增量构建并启动 Tauri。无外设时可在 PowerShell 运行 `.\start_latest_app.cmd --synthetic`。前端依赖变更后可通过 `npm.cmd --prefix frontend ci` 同步锁定版本。
+先按上节构建前端，再用下面的命令从当前源码启动。前端依赖变更后可通过 `npm.cmd --prefix frontend ci` 同步锁定版本。
 
 ```powershell
 cargo run --manifest-path tauri-shell/Cargo.toml -- --synthetic --data-dir '.\本地 验收数据'
@@ -59,7 +59,7 @@ cargo run --manifest-path tauri-shell/Cargo.toml -- --synthetic --data-dir '.\�
 - 默认 Windows CI 会运行预览行为回归。本地可在仓库根目录运行 `npm.cmd --prefix frontend test` 和 `cargo test --manifest-path tauri-shell/Cargo.toml --test preview_cadence`。前端用虚拟时钟检查 30 FPS 请求节奏、收起停表与在途取消。宿主用 1080p 合成源验证无人观看时编码计数保持不变、双窗口同帧共享编码，以及恢复预览时只交付最新帧。
 - 在空闲的 Windows 主机运行 `cargo test --manifest-path tauri-shell/Cargo.toml --test preview_cadence -- --ignored --nocapture` 可执行性能验收。1080p 的 30 和 60 FPS 两种输入各自预热 5 张不同 JPEG，再测量 4 秒。每档协议交付率低于 20 张不同帧/秒时测试失败，同时输出进程 CPU 用量（单核为 100%）。真机验收可用同一运动场景观察应用与 WebView2 的 CPU 占用、显示流畅度和风扇表现。
 - 主窗关闭触发网关排空。排空失败时主窗保留并显示错误，硬件任务准入保持关闭。更新偏好保存在数据目录。当前 Tauri 构建尚未接入经签名的更新源，安装入口会返回 `UPDATE_UNAVAILABLE`，可从发行页手动获取更新。
-- 主窗配置为 `decorations: false` 和暗色背景 `#0e1218`（独立预览使用暗色主题和 `#0c0f14` 背景），以免 Windows 浅色原生标题栏或缩放期间的未合成白边露在深色界面上。顶栏空白处与左上品牌区通过 `frontend/src/desktop/window-chrome.ts` 的 `windowDragStart` 触发宿主命令 `window.*`（`host/windows.rs` 的 `apply_main_chrome`）完成拖动与双击切换最大化，右侧按钮负责最小化、最大化和关闭，WebView 不需要窗口插件权限。前端 `styles.css` 中的 `-webkit-app-region` 仅限定在 `.desktop-shell:not(.tauri-shell)` 下供 Electron 宿主使用，避免 WebView2 在拖动缩放或切换倍率时反复重算非客户区拖动区域导致高延迟。`window.*` 只有主窗可以调用，独立预览和手柄浮窗会被拒绝。主窗界面倍率通过 `prefs.save` 保存，先校验并在窗口线程即时应用变更后的倍率，再在工作线程原子写盘（写盘失败时回滚窗口倍率）。关闭按钮调用 `window.close`，与系统关闭相同，由 `CloseRequested` 拦截并进入排空。边缘缩放、`Win+方向键` 贴靠和窗口阴影由 Tauri 无边框窗口提供，但自绘的最大化按钮不会弹出 Win11 贴靠布局。真机物理鼠标拖动、跨 DPI 显示器拖动、标题栏右键系统菜单及最大化后的工作区边界仍需在交互式桌面实机确认。独立预览窗保留原生标题栏，并使用深色主题。
+- 主窗配置为 `decorations: false` 和暗色背景 `#0e1218`（独立预览使用暗色主题和 `#0c0f14` 背景），以免 Windows 浅色原生标题栏或缩放期间的未合成白边露在深色界面上。顶栏空白处与左上品牌区通过 `frontend/src/desktop/window-chrome.ts` 的 `windowDragStart` 触发宿主命令 `window.*`（`host/windows.rs` 的 `apply_main_chrome`）完成拖动与双击切换最大化，右侧按钮负责最小化、最大化和关闭，WebView 不需要窗口插件权限。`window.*` 只有主窗可以调用，独立预览和手柄浮窗会被拒绝。主窗界面倍率通过 `prefs.save` 保存，先校验并在窗口线程即时应用变更后的倍率，再在工作线程原子写盘（写盘失败时回滚窗口倍率）。关闭按钮调用 `window.close`，与系统关闭相同，由 `CloseRequested` 拦截并进入排空。边缘缩放、`Win+方向键` 贴靠和窗口阴影由 Tauri 无边框窗口提供，但自绘的最大化按钮不会弹出 Win11 贴靠布局。真机物理鼠标拖动、跨 DPI 显示器拖动、标题栏右键系统菜单及最大化后的工作区边界仍需在交互式桌面实机确认。独立预览窗保留原生标题栏，并使用深色主题。
 
 
 ### OCR 资源加载

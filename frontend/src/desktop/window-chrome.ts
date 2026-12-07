@@ -3,7 +3,7 @@
  *
  * Tauri 主窗使用无边框窗口（`decorations: false`），原生标题栏不再出现在深色界面上方。
  * 拖动、最小化、最大化和关闭都通过宿主命令 `window.*` 完成，宿主只允许主窗调用。
- * 浏览器样例和 Electron 不显示这些控件，这里的函数在非 Tauri 环境下不发请求。
+ * 浏览器样例 不显示这些控件，这里的函数在非 Tauri 环境下不发请求。
  */
 import type { MouseEvent as ReactMouseEvent } from 'react';
 import { isTauri } from './backend';

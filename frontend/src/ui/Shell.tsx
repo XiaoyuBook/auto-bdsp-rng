@@ -13,7 +13,7 @@ import controllerDiagram from '../assets/vpad/controller_bg.png';
 import { fmtClock, fmtDuration, fmtInt, tid6 } from '../lib/format';
 import { phaseLabel } from '../sample/backend';
 import { spName } from '../data/game';
-import { isDesktop, isTauri } from '../desktop/backend';
+import { isTauri } from '../desktop/backend';
 import { windowDragStart } from '../desktop/window-chrome';
 import { errorText } from '../lib/frames';
 
@@ -206,7 +206,7 @@ export function TopBar({ onPreview, monitorOpen, onToggleMonitor }: { onPreview:
       </div>
 
       <div className="top-tools">
-        {isDesktop && (
+        {isTauri && (
           <button className="btn ghost icon top-ic" title="独立预览" aria-label="独立预览" onClick={onPreview} data-testid="btn-preview">
             <I.ext s={15} />
           </button>
@@ -220,11 +220,11 @@ export function TopBar({ onPreview, monitorOpen, onToggleMonitor }: { onPreview:
         <button ref={hRef} className="btn ghost icon top-ic" title="帮助、日志与更新" aria-label="帮助、日志与更新" onClick={() => setUi({ popover: popover === 'help' ? null : 'help' })} style={{ position: 'relative' }}>
           <I.help s={15} />{unseenWarn > 0 && <span className="tag warn" style={{ position: 'absolute', top: -2, right: -6, height: 16, padding: '0 5px', fontSize: 10 }}>{unseenWarn}</span>}
         </button>
-        {isDesktop && <span className="top-sep" aria-hidden="true" />}
+        {isTauri && <span className="top-sep" aria-hidden="true" />}
         {isTauri && <WindowControls />}
         <Popover open={popover === 'notify'} onClose={close} anchorRef={nRef} className="top-pop" style={{ width: 'min(390px, calc(100vw - 24px))', maxHeight: 'calc(100vh - 56px)', overflowY: 'auto' }}>
           <DesktopNotifyPanel />
-          <QqNotifyPanel desktop={isDesktop} />
+          <QqNotifyPanel desktop={isTauri} />
         </Popover>
         <Popover open={popover === 'help'} onClose={close} anchorRef={hRef} className="top-pop" style={{ width: 260 }}>
           <HelpMenu />
@@ -330,7 +330,7 @@ function VideoPanel({ onPreview }: { onPreview: () => void }) {
   const [selected, setSelected] = useState('');
   const [apiSel, setApi] = useState<NonNullable<VideoState['api']>>(video.api ?? videoPreference?.api ?? 'auto');
   const { pending, error, act } = useDeviceAction();
-  useEffect(() => { if (isDesktop) act(() => refreshDevices(apiSel)); }, []);
+  useEffect(() => { if (isTauri) act(() => refreshDevices(apiSel)); }, []);
   const device = [selected, video.device, videoPreference?.device].find((value) => value && cameras.includes(value)) ?? cameras[0] ?? '';
   const connected = video.status === 'connected';
   const busy = pending || video.status === 'connecting';
@@ -371,7 +371,7 @@ function EasyConPanel() {
   const recording = useStore((s) => s.script.recording ?? 'off');
   const [selected, setSelected] = useState('');
   const { pending, error, act } = useDeviceAction();
-  useEffect(() => { if (isDesktop && !ports.length) act(() => refreshDevices()); }, []);
+  useEffect(() => { if (isTauri && !ports.length) act(() => refreshDevices()); }, []);
   const port = ports.includes(selected) ? selected : ports.includes(easycon.port ?? '') ? easycon.port! : ports[0] ?? '';
   const connected = easycon.status === 'connected';
   const busy = pending || easycon.status === 'connecting';
@@ -442,7 +442,7 @@ function HelpMenu() {
     <div className="menu">
       <button onClick={() => openLog()}><I.log s={15} />完整日志{unseen > 0 && <span className="tag warn" style={{ marginLeft: 'auto' }}>{unseen} 条警告</span>}</button>
       <button onClick={() => {
-        if (isDesktop) api().request('app.openLogs', {}).catch((err: unknown) => toast(errorText(err), 'error'));
+        if (isTauri) api().request('app.openLogs', {}).catch((err: unknown) => toast(errorText(err), 'error'));
         else toast('样例：将打开 logs/ 目录');
         setUi({ popover: null });
       }}><I.folder s={15} />打开日志目录</button>
@@ -451,10 +451,10 @@ function HelpMenu() {
       <button onClick={() => setUi({ modal: 'scale', popover: null })}><I.fit s={15} />界面缩放<small>Ctrl ± / 0</small></button>
       <hr />
       <button onClick={() => {
-        if (isDesktop) api().request('app.openGuide', {}).catch((err: unknown) => toast(errorText(err), 'error'));
+        if (isTauri) api().request('app.openGuide', {}).catch((err: unknown) => toast(errorText(err), 'error'));
         else window.open('https://github.com/XiaoyuBook/auto-bdsp-rng/blob/main/docs/USAGE.md', '_blank');
       }}><I.help s={15} />使用指南<I.ext s={12} style={{ marginLeft: 'auto' }} /></button>
-      {!isDesktop && <button onClick={() => setUi({ modal: 'guide', popover: null })}><I.bell s={15} />QQ 通知教程</button>}
+      {!isTauri && <button onClick={() => setUi({ modal: 'guide', popover: null })}><I.bell s={15} />QQ 通知教程</button>}
     </div>
   );
 }
@@ -530,7 +530,7 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
       </div>
       <div className="mon-video" style={{ aspectRatio: '16 / 9' }}>
         {connected ? (
-          <VideoStage frame={frame} streamUrl={devices.video.previewUrl} sourceWidth={devices.video.sourceWidth} sourceHeight={devices.video.sourceHeight} rects={rects} interactive={false}>
+          <VideoStage frame={frame} sourceWidth={devices.video.sourceWidth} sourceHeight={devices.video.sourceHeight} rects={rects} interactive={false}>
             <div className="ovl tl">
               <span className="pill"><span className="dim">Adv</span> <b className="num">{fmtInt(rng.adv)}</b></span>
               {rng.seed0 && !(task?.phase === 'capture') && (
@@ -728,13 +728,6 @@ const KEYMAP_HOTSPOTS = [
   ['X', 'X', 691, 250], ['Y', 'Y', 633, 292], ['A', 'A', 758, 292], ['B', 'B', 691, 340],
 ] as const;
 
-/** Electron 旧宿主不接受摇杆方向映射，恢复默认时使用其原生默认表。 */
-const ELECTRON_DEFAULT_KEYMAP = {
-  l: 'A', k: 'B', i: 'X', j: 'Y', q: 'L', e: 'R', '1': 'ZL', '3': 'ZR',
-  arrowup: 'UP', arrowdown: 'DOWN', arrowleft: 'LEFT', arrowright: 'RIGHT',
-  h: 'HOME', enter: 'PLUS', backspace: 'MINUS', c: 'CAPTURE',
-};
-
 // WebView 的 key 将主键盘和小键盘的加减号混为一谈，Tauri 按物理键分别保存。
 export function padBindingName(event: Pick<KeyboardEvent, 'key' | 'code'>): string {
   switch (event.code) {
@@ -769,7 +762,7 @@ export function KeymapModal() {
       <button className="btn primary" aria-label="切换到待机" onClick={() => syncControllerKeyboard(false).catch((err: unknown) => toast(errorText(err), 'error'))}>切换到待机</button>
     </Modal>;
   }
-  return isDesktop ? <DesktopKeymapModal /> : <SampleKeymapModal />;
+  return isTauri ? <DesktopKeymapModal /> : <SampleKeymapModal />;
 }
 
 function DesktopKeymapModal() {
@@ -813,7 +806,7 @@ function DesktopKeymapModal() {
       <button className="btn ghost" disabled={!mapping || saving} onClick={() => {
         setError('');
         setSelected(null);
-        setMapping({ ...(isTauri ? DEFAULT_KEYMAP : ELECTRON_DEFAULT_KEYMAP) });
+        setMapping({ ...DEFAULT_KEYMAP });
       }}>恢复默认</button>
       <button className="btn primary" disabled={!mapping || saving} onClick={save}>保存映射</button>
     </>}>
@@ -830,16 +823,15 @@ function DesktopKeymapModal() {
       if (event.repeat || event.nativeEvent.isComposing || ['Control', 'Shift', 'Alt', 'Meta', 'Tab'].includes(event.key)) return;
       event.preventDefault();
       event.stopPropagation();
-      update(selected, isTauri ? padBindingName(event) : event.key.toLowerCase());
+      update(selected, padBindingName(event));
     }}>
       <img src={controllerDiagram} alt="" draggable={false} />
       {KEYMAP_HOTSPOTS.map(([action, label, x, y, width = 62]) => {
-        const unavailable = !isTauri && (action.startsWith('LS_') || action.startsWith('RS_'));
         const assigned = Object.entries(mapping).filter(([, mapped]) => mapped === action).map(([key]) => formatKeyName(key));
-        const description = `${label}：${unavailable ? 'Electron 不支持' : assigned.join(' / ') || '未绑定'}`;
+        const description = `${label}：${assigned.join(' / ') || '未绑定'}`;
         return <button key={action} type="button" className="btn keymap-hotspot" data-action={action}
           style={{ left: `${x / 999 * 100}%`, top: `${y / 610 * 100}%`, width: `${width / 999 * 100}%` }}
-          disabled={saving || unavailable} title={description} aria-label={description} aria-pressed={selected === action}
+          disabled={saving} title={description} aria-label={description} aria-pressed={selected === action}
           onClick={(event) => { event.currentTarget.focus(); setSelected(action); }}>
           {selected === action ? '按键…' : assigned.join('/') || label}
         </button>;
@@ -896,7 +888,7 @@ export function VirtualPad() {
   const on = useStore((s) => s.ui.pad);
   const connected = useStore((s) => s.connected);
   const savedKeymap = useStore((s) => s.keymap);
-  const output = useStore((s) => isDesktop ? null : s.controllerOutput);
+  const output = useStore((s) => isTauri ? null : s.controllerOutput);
   const occupied = useStore(controllerOccupied);
   const deviceConnected = useStore((s) => s.devices.easycon.status === 'connected');
   const keyboard = useStore((s) => s.controllerKeyboard);
@@ -905,7 +897,7 @@ export function VirtualPad() {
     void syncControllerKeyboard().catch((err: unknown) => toast(errorText(err), 'error'));
   }, [connected]);
   useEffect(() => {
-    if (!isDesktop || !connected || !deviceConnected || savedKeymap) return;
+    if (!isTauri || !connected || !deviceConnected || savedKeymap) return;
     let active = true;
     api().request('controller.getKeymap', {}).then(({ mapping }) => {
       if (active) setState((s) => s.keymap ? {} : { keymap: mapping });
@@ -919,39 +911,22 @@ export function VirtualPad() {
   const [pos, setPos] = useState(() => ({ x: Math.max(12, window.innerWidth - 132), y: Math.max(12, window.innerHeight - 132) }));
   const origin = useRef({ id: '', ...pos });
   const pressed = useRef(new Map<string, string>());
-  const sendKey = (key: string, down: boolean) => {
-    if (!isDesktop) return;
-    // The main process serializes device writes. Submit each edge while handling the DOM event.
-    void api().request('controller.key', { key, pressed: down }).catch((err: unknown) => {
-      const state = getState();
-      if (state.devices.easycon.status === 'connected' && !controllerOccupied(state)) toast(errorText(err), 'error');
-    });
-  };
   const canSend = (state: AppState) => state.devices.easycon.status === 'connected' && !controllerOccupied(state);
   const press = (input: string, key: string) => {
     const state = getState();
     const keyboardInput = input.startsWith('key-');
     if (!state.ui.pad || pressed.current.has(input) || !canSend(state)
       || (keyboardInput && (!state.controllerKeyboard?.enabled || !document.hasFocus()))) return;
-    const held = [...pressed.current.values()].includes(key);
     pressed.current.set(input, key);
-    if (!isDesktop) {
-      const values = [...pressed.current.values()];
-      setDemoPressed(values.filter((v) => !v.startsWith('LS_') && !v.startsWith('RS_')));
-      setDemoSticks(resolveSampleSticks(values));
-    }
-    if (!held) sendKey(key, true);
+    const values = [...pressed.current.values()];
+    setDemoPressed(values.filter((v) => !v.startsWith('LS_') && !v.startsWith('RS_')));
+    setDemoSticks(resolveSampleSticks(values));
   };
   const lift = (input: string) => {
-    const key = pressed.current.get(input);
-    if (!key) return;
-    pressed.current.delete(input);
+    if (!pressed.current.delete(input)) return;
     const held = [...pressed.current.values()];
-    if (!isDesktop) {
-      setDemoPressed(held.filter((v) => !v.startsWith('LS_') && !v.startsWith('RS_')));
-      setDemoSticks(resolveSampleSticks(held));
-    }
-    if (!held.includes(key) && getState().ui.pad && canSend(getState())) sendKey(key, false);
+    setDemoPressed(held.filter((v) => !v.startsWith('LS_') && !v.startsWith('RS_')));
+    setDemoSticks(resolveSampleSticks(held));
   };
   const releaseInputs = (kind?: 'key-') => {
     for (const input of pressed.current.keys()) if (!kind || input.startsWith(kind)) lift(input);
@@ -979,7 +954,7 @@ export function VirtualPad() {
       const target = event.target instanceof Element ? event.target : null;
       if (target?.closest('input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable]:not([contenteditable=false])')) return;
       if (target?.closest('button, input[type=checkbox], input[type=radio]') && (event.key === ' ' || event.key === 'Enter')) return;
-      const key = isDesktop ? state.keymap?.[event.key.toLowerCase()] : PAD_KEYS[padBindingName(event)];
+      const key = PAD_KEYS[padBindingName(event)];
       if (!key) return;
       event.preventDefault();
       press(`key-${event.code}`, key);
@@ -1016,8 +991,8 @@ export function VirtualPad() {
       if (deviceConnected && !occupied) void syncControllerKeyboard('toggle').catch((err: unknown) => toast(errorText(err), 'error'));
     },
     close: closeVirtualPad,
-  }, on && !isDesktop);
-  if (!on || isDesktop) return null;
+  }, on && !isTauri);
+  if (!on || isTauri) return null;
 
   return (
     <div

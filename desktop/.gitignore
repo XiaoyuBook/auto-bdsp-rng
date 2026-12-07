@@ -1,6 +1,0 @@
-/node_modules/
-/runtime/
-/runtime-stage-*/
-/.runtime-build/
-/dist/
-/.test-output/

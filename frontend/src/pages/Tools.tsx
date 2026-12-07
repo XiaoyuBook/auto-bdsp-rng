@@ -9,7 +9,7 @@ import { scoreView } from '../ui/MatchScore';
 import { fmtInt, normSeed, rectText } from '../lib/format';
 import { listScripts } from '../ui/ScriptPicker';
 import { errorText, frameError, frameIdentity } from '../lib/frames';
-import { isDesktop } from '../desktop/backend';
+import { isTauri } from '../desktop/backend';
 
 // ════════════════ 测种与校正 ════════════════
 export function CapturePage() {
@@ -137,7 +137,7 @@ export function ScriptPage() {
   const easycon = useStore((s) => s.devices.easycon);
   const connected = useStore((s) => s.connected);
   const [files, setFiles] = useState<ScriptFile[]>([]);
-  const [path, setPath] = useState(isDesktop ? '' : '我的/按住A连点.txt');
+  const [path, setPath] = useState(isTauri ? '' : '我的/按住A连点.txt');
   const [text, setText] = useState('');
   const [saved, setSaved] = useState('');
   const [query, setQuery] = useState('');
@@ -239,7 +239,7 @@ export function ScriptPage() {
     setCreatePath(null);
   };
   const record = (action: 'start' | 'stop' | 'pause' | 'resume') => act('record', async () => {
-    if (action === 'start' && isDesktop) await showRecordingPad();
+    if (action === 'start' && isTauri) await showRecordingPad();
     await api().request('scripts.record', { action });
   });
   const canSave = loaded && dirty && !!path && !pending && !running && !stopping && recording === 'off';
@@ -275,7 +275,7 @@ export function ScriptPage() {
               <span className="tag bad"><I.rec s={9} />{recording === 'on' ? '录制中' : '录制已暂停'}</span>
               <button className="btn sm" disabled={!!pending} onClick={() => record(recording === 'on' ? 'pause' : 'resume')}>{recording === 'on' ? '暂停录制' : '继续录制'}</button>
               <button className="btn sm" disabled={!!pending} onClick={() => record('stop')}>停止录制</button>
-              {isDesktop && <button className="btn sm" onClick={openVirtualPad}>打开虚拟手柄</button>}
+              {isTauri && <button className="btn sm" onClick={openVirtualPad}>打开虚拟手柄</button>}
             </>}
             <button className="btn sm" onClick={save} disabled={!canSave}><I.save s={13} />保存</button>
             {!executing && <button className="btn sm primary" disabled={!canRun} onClick={() => act('run', () => api().request('scripts.run', { path, text }))} data-testid="script-run"><I.play s={12} />运行</button>}
@@ -423,7 +423,7 @@ export function OcrPage() {
       {error && <div className="callout warn" role="alert" style={{ marginBottom: 8 }}>{error}</div>}
       <div className="ocr-workspace">
         <div className="card" style={{ overflow: 'hidden', position: 'relative', minHeight: 220 }}>
-          <VideoStage ref={stage} frame={frame} streamUrl={videoConnected ? video.previewUrl : undefined} sourceWidth={video.sourceWidth} sourceHeight={video.sourceHeight} rects={rects} drawable
+          <VideoStage ref={stage} frame={frame} sourceWidth={video.sourceWidth} sourceHeight={video.sourceHeight} rects={rects} drawable
             onRectStart={(origin) => {
               const pending = api().request('devices.pinFrame', frameIdentity(origin));
               pin.current = pending;

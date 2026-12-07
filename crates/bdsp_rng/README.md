@@ -19,6 +19,6 @@ cargo clippy -p bdsp_rng --all-features -- -D warnings
 ## 参考与验证
 
 - [Project_Xs_CHN b6cfaaeca](https://github.com/HaKu76/Project_Xs_CHN/tree/b6cfaaeca8aa6a95e2f07ccaef606e301fa8ad7a) 提供眨眼规则和小卡比兽安全区间。Rust 的 GF(2) 消元以 `u128` 保存系数，同时验证最终秩和真实观测。许可见同目录的 `LICENSE.Project_Xs.txt`。
-- [PokéFinder 4.3.2](https://github.com/Admiral-Fish/PokeFinder/tree/2d5c6afed9240f2bdb98634b5b8b1fab352aefa5) 提供 BDSP 生成规则及 `Core/Resources/Personal/Gen8/personal_bdsp.bin`。冻结的二进制数据 SHA-256 为 `4e5cbcb1fbe7ffe559ead6555dc02878e0d9b8700ce185998b381cfbb4db7ec3`。`species_data.rs` 按原始顺序从桌面版 `desktop/static-data/pokefinder-bdsp.json` 和 `desktop/src/iv-species-bdsp.json` 提取预设、词条和物种名。PokéFinder 数据版权为 © 2017–2024 Admiral_Fish、bumba 和 EzPzStreamz，许可见同目录的 `LICENSE.PokeFinder.txt`。
+- [PokéFinder 4.3.2](https://github.com/Admiral-Fish/PokeFinder/tree/2d5c6afed9240f2bdb98634b5b8b1fab352aefa5) 提供 BDSP 生成规则及 `Core/Resources/Personal/Gen8/personal_bdsp.bin`。冻结的二进制数据 SHA-256 为 `4e5cbcb1fbe7ffe559ead6555dc02878e0d9b8700ce185998b381cfbb4db7ec3`。`species_data.rs` 按原始顺序从[共享数据目录](../../data/pokefinder/)中的 `pokefinder-bdsp.json` 和 `iv-species-bdsp.json` 提取预设、词条和物种名。PokéFinder 数据版权为 © 2017–2024 Admiral_Fish、bumba 和 EzPzStreamz，许可见同目录的 `LICENSE.PokeFinder.txt`。
 - [Rayon 1.12.0](https://docs.rs/rayon/1.12.0/) 扫描 4096 帧的连续分块。[num-rational 0.4.2](https://docs.rs/num-rational/0.4.2/) 和 [num-bigint 0.4.8](https://docs.rs/num-bigint/0.4.8/) 用于精确重现归档 Delay 的 `Fraction` 语义。
 - 集成测试加载 `crates/test_corpus/rng/` 下的四份黄金记录。`first_blink_entry_diff.json` 另测三种首眨时刻和六种玩家入口。NCC、真实视频采样延迟、脚本触发与手柄上报需要对应模块或实机继续验收。

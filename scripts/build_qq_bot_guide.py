@@ -13,7 +13,7 @@ def main():
     steps = json.loads(text.removeprefix("const QQ_STEPS = ").strip().removesuffix(";"))
     lines = [
         "# QQ 机器人注册与通知配置", "",
-        "本页对应 Electron 桌面测试版。使用 PySide6 正式版的玩家请看 [v3.4.5 通知设置指南](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/v3.4.5/docs/QQ_BOT_SETUP.md)。", "",
+        "本页对应 Tauri 桌面测试版。使用 PySide6 正式版的玩家请看 [v3.4.5 通知设置指南](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/v3.4.5/docs/QQ_BOT_SETUP.md)。", "",
         "点击主窗口右上角的铃铛，在「QQ 机器人通知」中保存凭据、绑定接收方并发送测试。已有可用凭据时，可直接跳到[验证凭据并绑定接收方](#验证凭据并绑定接收方)。", "",
         "跟随下面 12 步创建自己的 QQ 机器人，取得 AppID 和 AppSecret。截图依据 2026 年 9 月的平台界面，实际页面文案可能调整。", "",
         "开始前准备好用于登录的 QQ 账号，打开 [QQ 开放平台](https://q.qq.com/#/apps)。这是机器人管理入口；已有机器人时，可直接进入管理页并从第 9 步的「开发设置」继续；已有可用 AppSecret 时无需重置。", "",

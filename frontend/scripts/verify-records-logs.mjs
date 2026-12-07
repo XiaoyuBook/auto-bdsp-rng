@@ -7,7 +7,7 @@ const edge = process.env.EDGE ?? 'C:/Program Files (x86)/Microsoft/Edge/Applicat
 const browser = await chromium.launch({ executablePath: edge });
 
 try {
-  const page = await browser.newPage({ viewport: { width: 854, height: 480 }, permissions: ['clipboard-read', 'clipboard-write'] });
+  const page = await browser.newPage({ viewport: { width: 854, height: 480 } });
   const pageErrors = [];
   page.setDefaultTimeout(12_000);
   page.on('pageerror', (error) => {
@@ -15,6 +15,11 @@ try {
     console.error(error.message);
   });
   await page.addInitScript(() => {
+    let copiedText = '';
+    Object.defineProperty(navigator, 'clipboard', { value: {
+      async writeText(text) { copiedText = text; },
+      async readText() { return copiedText; },
+    } });
     const ts = Date.now();
     const round = (runId, round, offset) => ({ runId, round, startedAt: ts + offset, kind: 'hunt', outcome: 'shiny',
       seed0: '1234567887654321', seed1: '8765432112345678', frozen: { species: 387, delay: 74 },
@@ -45,14 +50,19 @@ try {
         for (const listener of app.listeners) listener({ type: 'log', entry });
       },
     };
-    window.desktop = {
-      async request(command, payload) {
+    window.__TAURI_INTERNALS__ = {
+      async invoke(route, args) {
+        if (route === 'host_snapshot') return { sessionEpoch: 'fixture', watermarks: {}, cursors: {},
+          events: [{ type: 'hello', sample: false, version: 'fixture' }] };
+        const { command, payload } = args;
+
         app.calls.push({ command, payload });
         switch (command) {
           case 'prefs.get': return { monitorCollapsed: true, zoomFactor: 1 };
           case 'scripts.list':
           case 'static.presets': return [];
           case 'records.rounds': return rounds;
+          case 'records.snapshots':
           case 'records.timeline': return [];
           case 'records.stopReport': return { runId: payload.runId, round: payload.round, phase: 'reverse',
             code: payload.round === 2 ? 'reverseGuard' : 'completed', title: '停止证据', detail: '测试停机证据', evidence: [],
@@ -79,17 +89,24 @@ try {
           default: return {};
         }
       },
-      subscribe(listener) {
+    };
+    window.__TAURI__ = { event: {
+      async listen(_name, handler) {
+        const listener = payload => handler({ payload });
         app.listeners.add(listener);
-        listener({ type: 'hello', sample: false, version: 'fixture' });
         return () => app.listeners.delete(listener);
       },
-    };
+    } };
   });
   const lastPayload = (command) => page.evaluate((name) => {
     const payload = window.recordsLogsFixture.calls.findLast(({ command }) => command === name)?.payload;
     return payload && Object.fromEntries(Object.entries(payload).filter(([, value]) => value !== undefined));
   }, command);
+  const transferScope = async (command) => {
+    const { operationId, ...scope } = await lastPayload(command);
+    assert.match(operationId, /^[0-9a-f-]{36}$/i);
+    return scope;
+  };
   const button = (name) => page.getByRole('button', { name, exact: true });
   const candidate = (id) => page.getByTestId('record-cands').locator(`[data-cid="${id}"]`);
 
@@ -106,11 +123,11 @@ try {
   assert.equal(await page.getByTestId('record-cands').locator('tbody tr').count(), 1);
   await candidate('1:204').getByRole('radio').check();
   await button('复制所选').click();
-  assert.deepEqual(await lastPayload('records.copy'), { runId: 'test-run', round: 1, candidateId: '1:204' });
+  assert.deepEqual(await transferScope('records.copy'), { runId: 'test-run', round: 1, candidateId: '1:204' });
   await button('导出整轮').click();
-  assert.deepEqual(await lastPayload('records.export'), { runId: 'test-run', round: 1 });
+  assert.deepEqual(await transferScope('records.export'), { runId: 'test-run', round: 1, scope: 'round' });
   await button('复制会话').click();
-  assert.deepEqual(await lastPayload('records.copy'), {});
+  assert.deepEqual(await transferScope('records.copy'), { scope: 'session' });
   await button('定位候选 1:204').click();
   await candidate('1:204').waitFor();
   await page.getByText('3 / 3', { exact: true }).waitFor();
@@ -147,7 +164,7 @@ try {
   assert.match(copied, /\[WARN\] \[hunt\] \[test-run #1\] fixture keyword 1/);
   assert.equal(copied.split(/\r?\n/).length, 2);
   await button('导出筛选结果').click();
-  assert.deepEqual(await lastPayload('logs.export'), { runId: 'test-run', round: 1, sources: ['hunt'], q: 'keyword', level: 'warn', limit: 10000 });
+  assert.deepEqual(await transferScope('logs.export'), { runId: 'test-run', round: 1, sources: ['hunt'], q: 'keyword', level: 'warn', limit: 10000 });
   await dialog.getByRole('checkbox', { name: '自动保存（7 天）' }).check();
   assert.deepEqual(await lastPayload('logs.saveSettings'), { autoSave: true });
   await button('打开日志目录').click();

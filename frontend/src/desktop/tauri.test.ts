@@ -2,7 +2,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import type { BackendEvent, Devices, SeedConfig, TidConfig } from '../contract/types';
-import { beginSeedEdit, connectBackend, getState, openEyeCanvas, setState } from '../store';
+import { beginSeedEdit, getState, openEyeCanvas, setState } from '../store';
 import { SeedConfigField } from '../ui/SeedConfigEditor';
 import { createDesktopBackend } from './backend';
 import { TauriBackend, type TauriEvent, type TauriRuntime, type TauriSnapshot } from './tauri';
@@ -45,8 +45,7 @@ describe('Tauri 宿主适配器', () => {
   it('优先选择 Tauri，映射请求、编辑态、悬浮窗与独立预览命令', async () => {
     const h = host();
     h.invoke.mockResolvedValue(null);
-    const electronRequest = vi.fn();
-    const backend = createDesktopBackend({ __TAURI_INTERNALS__: h.runtime.invokeApi, __TAURI__: { event: h.runtime.eventApi }, desktop: { request: electronRequest } } as unknown as Window)!;
+    const backend = createDesktopBackend({ __TAURI_INTERNALS__: h.runtime.invokeApi, __TAURI__: { event: h.runtime.eventApi } } as unknown as Window)!;
     await backend.request('devices.connectVideo', { device: 'synthetic:live-blink', api: 'auto' });
     await backend.request('devices.connectEasyCon', { port: 'VIRTUAL-EASYCON' });
     await backend.request('controller.setTypingInInput', { typing: true });
@@ -59,7 +58,6 @@ describe('Tauri 宿主适配器', () => {
       ['host_request', { command: 'pad.move', payload: { dx: 12, dy: -8, dragId: 'a' } }],
       ['host_request', { command: 'preview.open', payload: {} }],
     ]);
-    expect(electronRequest).not.toHaveBeenCalled();
   });
 
   it('监听注册成功后获取快照，以 BigInt 分别比较切片水位并分发原生事件', async () => {
@@ -228,7 +226,7 @@ describe('Tauri 宿主适配器', () => {
     expect((await backend.request('tid.getConfig', {})).ocrEnabled).toBe(true);
   });
 
-  it('御三家可截取模板，Electron 原有锁定仍适用', async () => {
+  it('御三家可截取模板，显式锁定的字段只读', async () => {
     const h = host();
     h.invoke.mockResolvedValueOnce([starter]).mockResolvedValueOnce([{ ...starter, hasTemplate: true, locked: ['template', ...starter.locked!] }]);
     const backend = new TauriBackend(h.runtime);
@@ -252,25 +250,7 @@ describe('Tauri 宿主适配器', () => {
     }
   });
 
-  it('复用 Electron preload 订阅、请求和预览方法，浏览器仍使用样例入口', async () => {
-    const request = vi.fn().mockResolvedValue(disconnected);
-    const openPreview = vi.fn().mockResolvedValue(undefined);
-    const unlisten = vi.fn();
-    const subscribe = vi.fn((receive: (e: BackendEvent) => void) => { receive(hello); return unlisten; });
-    const previous = getState();
-    const backend = createDesktopBackend({ desktop: { request, openPreview, subscribe } } as unknown as Window)!;
-    const stop = connectBackend(backend);
-    try {
-      expect(getState().connected).toBe(true);
-      expect(await backend.request('devices.list', {})).toBe(disconnected);
-      await backend.openPreview();
-      expect(request).toHaveBeenCalledWith('devices.list', {});
-      expect(openPreview).toHaveBeenCalledOnce();
-      expect(createDesktopBackend({ navigator: { userAgent: 'Chrome' } } as Window)).toBeNull();
-    } finally {
-      stop();
-      setState(() => previous);
-    }
-    expect(unlisten).toHaveBeenCalledOnce();
+  it('普通浏览器使用样例入口', () => {
+    expect(createDesktopBackend({} as Window)).toBeNull();
   });
 });
