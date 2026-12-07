@@ -164,8 +164,6 @@ pub struct GatewayOptions {
     /// 只读应用资源根目录，可包含 `ocr/`。
     pub resource_dir: Option<PathBuf>,
     pub legacy_root: Option<PathBuf>,
-    /// 可选旧 QSettings JSON 值的文本文件，未指定时在 Windows 读取当前用户注册表。
-    pub legacy_delay_file: Option<PathBuf>,
     pub synthetic: SyntheticOptions,
     pub clock: Option<Arc<dyn Clock>>,
     pub ocr: Option<Arc<dyn OcrEngine>>,
@@ -180,7 +178,6 @@ impl GatewayOptions {
             scripts_dir: scripts_dir.into(),
             resource_dir: None,
             legacy_root: None,
-            legacy_delay_file: None,
             synthetic: SyntheticOptions::default(),
             clock: None,
             ocr: None,
@@ -212,7 +209,6 @@ pub struct CoreGateway {
 pub struct GatewayInner {
     pub(crate) config_dir: PathBuf,
     pub(crate) scripts_dir: PathBuf,
-    pub(crate) legacy_delay_file: Option<PathBuf>,
     pub(crate) config: Arc<ConfigStore>,
     pub(crate) ledger: Arc<RunLedger>,
     pub(crate) logs: Arc<LogHub>,
@@ -261,7 +257,6 @@ impl CoreGateway {
             scripts_dir,
             resource_dir,
             legacy_root,
-            legacy_delay_file,
             synthetic,
             clock,
             ocr,
@@ -295,7 +290,6 @@ impl CoreGateway {
                 seed: SeedState::new(&config_dir, legacy_root.as_deref()),
                 config_dir,
                 scripts_dir,
-                legacy_delay_file,
                 frames,
                 video: Arc::new(Mutex::new(video)),
                 devices: DeviceState::new(synthetic),

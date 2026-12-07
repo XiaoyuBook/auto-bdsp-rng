@@ -261,7 +261,7 @@ flowchart TD
 
 - 管理 Project_Xs 兼容配置 `config_*.json` + 用户自截眼睛模板（未点保存前存于内存 `TemplateDraft` 草稿池供预览，点保存后按内容 `SHA-256` 落盘，切换丢弃草稿不脏盘）；
 - 管理 `regions-v1.json`（OCR 区域与 1080p 默认回退）、`static-presets.json`、`hunt.json`、`tid.json`、上次设备偏好及通知配置；
-- **旧版 Delay 导入** Windows 适配层只读取得 `QSettings("auto-bdsp-rng", "AutoRngPanel")` 的 `delay_profiles_json`，由 `bdsp_config_store` 解析。旧记录按物种保存，保留策略及参数、每轮候选、排除标记、观测时间、轮号与 `next_round_number`。[旧版存储入口](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/ui/auto_rng_panel.py#L3978) · [旧版序列化结构](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/automation/auto_rng/delay_profiles.py#L45)
+- **Delay 样本库兼容** Tauri 仅读写当前数据目录的 `automation/delay-samples-v1.json`，不再自动读取旧版 QSettings 注册表。库中已有的旧版基线仍按物种保留，包含策略及参数、每轮候选、排除标记、观测时间、轮号与 `next_round_number`。`bdsp_config_store` 保留旧版 `delay_profiles_json` 的离线导入接口。[旧版存储入口](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/ui/auto_rng_panel.py#L3978) · [旧版序列化结构](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/automation/auto_rng/delay_profiles.py#L45)
 - **旧样本归属** 每个物种保存一份标记为“未分模式”的旧历史，作为该物种各模式的只读起点。各模式的新观测只追加到自己的 `(species_id, mode_key)` 桶，轮号从导入的下一轮接续。用同一份旧配置验证首次 Delay 相等、再次导入或中断重试均无重复、一个物种损坏时其余物种仍可用。清空运行历史独立于校准库。
 
 ---
@@ -504,7 +504,7 @@ flowchart LR
 | **T26** Windows 宿主与 A-win · `tauri-shell/` | T09 窗口与 T06 手动输入接口就绪即测焦点和钩子 | T06、T08、T09、T20（宿主接口） | 三窗口、预览、输入法/卸钩、文件框、剪贴板、DPAPI、Toast 与更新排空接线完成。A-win 用真实焦点和相同期望报文验收。 |
 | **T27** 其余采集后端 · `video_hub` | T05 定下 `CaptureSource` 后即可开发 DShow、WGC 或其余未覆盖后端 | 离线接线依赖 T05，实设备验收复用 M1 的恢复步骤 | 覆盖 MSMF、DShow、WGC 与 synthetic。夜间验证录制缓冲与窗口生命周期，次日用真实采集卡和 OBS 投影验证换源、最小化/关闭、重新打开与中断恢复 |
 | **T28** React 页面接线 · `frontend/` | T02 有生成类型即可改适配器，T25 每交付一个真实切片即可接一页 | T25、T26 | 用真实快照验证主窗重载、定格框选、TID 选项和终态证据。`synthetic` 开发入口可运行原有场景，再清理样例后端。 |
-| **M3** Windows 分发包与旧版兼容验收 | 已有可运行切片即可准备验收步骤和分发包 | M1、M2、T26、T27、T28 | 生成包含模型、运行时和只读资源的 Tauri 候选分发包，新装和导入旧设置各走一次。复验三条真实视频路径、EasyCon、中文路径、关窗/更新、QSettings 导入及代表性的 Hunt/御三家/TID 任务，以 PySide6 实机记录为对照。 |
+| **M3** Windows 分发包与旧版兼容验收 | 已有可运行切片即可准备验收步骤和分发包 | M1、M2、T26、T27、T28 | 生成包含模型、运行时和只读资源的 Tauri 候选分发包，分别验证全新数据目录与已有 Delay 样本的数据目录。复验三条真实视频路径、EasyCon、中文路径、关窗/更新、Delay 样本及轮号续接和代表性的 Hunt/御三家/TID 任务，以 PySide6 实机记录为对照。 |
 | **T29** 切换主线入口与归档 | 已切换到 Tauri | 可从远端取回的 `archive/electron-cpp` | 主线维护 Tauri 启动与打包入口、共享脚本和游戏数据。M3 独立验证候选包在真实设备上的行为 |
 
 ### 7.5 开发可以并行，以下操作按顺序执行

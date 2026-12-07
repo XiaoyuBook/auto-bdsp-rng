@@ -214,55 +214,7 @@ impl CoreGateway {
         if let Some(store) = self.automation.delay.get() {
             return Ok(store);
         }
-        let mut store = DelayStore::open(&self.config_dir).map_err(error)?;
-        let imported = if let Some(path) = &self.legacy_delay_file {
-            std::fs::read_to_string(path)
-                .map_err(bdsp_config_store::StoreError::from)
-                .and_then(|text| store.import_qsettings_text(&text).map(Some))
-        } else {
-            #[cfg(windows)]
-            {
-                store.import_windows_qsettings()
-            }
-            #[cfg(not(windows))]
-            {
-                Ok(None)
-            }
-        };
-        let log = |level, species: Option<String>, message: String| {
-            let mut entry = LogMessage::new(wall_ms(), level, "delay", message);
-            if let Some(species) = species {
-                entry.context.insert("species".into(), json!(species));
-            }
-            self.logs.publish(entry);
-        };
-        match imported {
-            Ok(Some(report)) => {
-                for species in report.imported {
-                    log(
-                        LogLevel::Info,
-                        Some(species.to_string()),
-                        "已导入旧版 Delay 基线".into(),
-                    );
-                }
-                for species in report.already_present {
-                    log(
-                        LogLevel::Info,
-                        Some(species.to_string()),
-                        "旧版 Delay 基线已存在".into(),
-                    );
-                }
-                for diagnostic in report.diagnostics {
-                    log(
-                        LogLevel::Warn,
-                        Some(diagnostic.species_key),
-                        diagnostic.message,
-                    );
-                }
-            }
-            Ok(None) => {}
-            Err(err) => log(LogLevel::Warn, None, format!("旧版 Delay 导入失败：{err}")),
-        }
+        let store = DelayStore::open(&self.config_dir).map_err(error)?;
         Ok(self.automation.delay.get_or_init(|| Mutex::new(store)))
     }
 
@@ -1366,33 +1318,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gateway_imports_qsettings_before_estimate_and_sampling_on_every_restart() {
-        let dir =
-            std::env::temp_dir().join(format!("bdsp-delay-regression-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("legacy-delay.json");
-        let golden: Value = serde_json::from_str(include_str!(
-            "../../test_corpus/config/legacy_config_and_delay_qsettings.json"
-        ))
-        .unwrap();
-        let mut old = golden["qsettings"]["payload"].clone();
-        old["profiles"]["25"] = json!("坏值");
-        std::fs::write(&file, old.to_string()).unwrap();
-        let open = || {
-            let mut options = crate::GatewayOptions::new(&dir, &dir);
-            options.legacy_delay_file = Some(file.clone());
-            CoreGateway::new(options).unwrap()
-        };
-        let page = |core: &CoreGateway, species| {
+    fn gateway_starts_without_imports_and_reopens_saved_delay_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || CoreGateway::new(crate::GatewayOptions::new(dir.path(), dir.path())).unwrap();
+        let page = |core: &CoreGateway| {
             core.request(
                 "hunt.delaySamples",
-                json!({"species":species,"delay":{"strategy":"last","base":1,"nextEstimate":1,"window":5}}),
+                json!({"species":487,"delay":{"strategy":"last","base":1,"nextEstimate":1,"window":5}}),
             )
             .unwrap()
         };
         let core = open();
-        assert_eq!(page(&core, 487)["delay"]["nextEstimate"], 99);
-        assert_eq!(page(&core, 493)["rows"].as_array().unwrap().len(), 9);
+        let before = page(&core);
+        assert_eq!(before["total"], 0);
+        assert_eq!(before["rows"], json!([]));
+        assert_eq!(before["delay"]["nextEstimate"], 1);
+        assert!(
+            core.snapshot_bundle()
+                .events
+                .iter()
+                .all(|e| e["type"] != "log" || e["entry"]["source"] != "delay")
+        );
         assert_eq!(
             core.delay_store()
                 .unwrap()
@@ -1401,26 +1347,14 @@ mod tests {
                 .append(487, bucket(false), vec![105], None, false)
                 .unwrap()
                 .round_number,
-            4
-        );
-        let snapshot = core.snapshot_bundle();
-        let diagnostics: Vec<_> = snapshot
-            .events
-            .iter()
-            .filter(|e| e["type"] == "log" && e["entry"]["source"] == "delay")
-            .collect();
-        assert_eq!(diagnostics.len(), 3);
-        assert!(
-            diagnostics
-                .iter()
-                .any(|e| e["entry"]["context"]["species"] == "25" && e["entry"]["level"] == "warn")
+            1
         );
         core.shutdown_drain().unwrap();
         let reopened = open();
-        let after = page(&reopened, 487);
-        assert_eq!(after["total"], 2);
-        assert_eq!(after["rows"][0]["round"], 4);
-        assert_eq!(after["rows"][1]["round"], 3);
+        let after = page(&reopened);
+        assert_eq!(after["total"], 1);
+        assert_eq!(after["rows"][0]["round"], 1);
+        assert_eq!(after["rows"][0]["candidates"], json!([105]));
         assert_eq!(after["delay"]["nextEstimate"], 105);
         assert_eq!(
             reopened
@@ -1431,10 +1365,9 @@ mod tests {
                 .append(487, bucket(false), vec![106], None, false)
                 .unwrap()
                 .round_number,
-            5
+            2
         );
         reopened.shutdown_drain().unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
