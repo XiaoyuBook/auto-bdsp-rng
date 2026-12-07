@@ -8,6 +8,8 @@ import { QqNotifyPanel } from './QqNotifyPanel';
 import { VideoStage, type StageRect } from './VideoStage';
 import { FramingWorkspace } from './Framing';
 import { JoyConPad } from './JoyConPad';
+import { usePadGestures } from '../lib/pad-gestures';
+import controllerDiagram from '../assets/vpad/controller_bg.png';
 import { fmtClock, fmtDuration, fmtInt, tid6 } from '../lib/format';
 import { phaseLabel } from '../sample/backend';
 import { spName } from '../data/game';
@@ -707,16 +709,31 @@ export const DEFAULT_KEYMAP: Record<string, string> = {
   arrowup: 'RS_UP', arrowdown: 'RS_DOWN', arrowleft: 'RS_LEFT', arrowright: 'RS_RIGHT',
 };
 
-const KEYMAP_CONTROLS: ReadonlyArray<readonly [string, string]> = [
-  ['A', 'A'], ['B', 'B'], ['X', 'X'], ['Y', 'Y'],
-  ['L', 'L'], ['R', 'R'], ['ZL', 'ZL'], ['ZR', 'ZR'],
-  ['LCLICK', '左摇杆按下'], ['RCLICK', '右摇杆按下'],
-  ['PLUS', '+'], ['MINUS', '−'],
-  ['CAPTURE', '截图'], ['HOME', 'HOME'],
-  ['LS_UP', '左摇杆 ↑'], ['LS_DOWN', '左摇杆 ↓'], ['LS_LEFT', '左摇杆 ←'], ['LS_RIGHT', '左摇杆 →'],
-  ['RS_UP', '右摇杆 ↑'], ['RS_DOWN', '右摇杆 ↓'], ['RS_LEFT', '右摇杆 ←'], ['RS_RIGHT', '右摇杆 →'],
-  ['UP', '十字 ↑'], ['DOWN', '十字 ↓'], ['LEFT', '十字 ←'], ['RIGHT', '十字 →'],
-];
+// 图与热点坐标沿用 PySide6 KeyMappingDialog 的 999×610 可见区域。
+const KEYMAP_HOTSPOTS = [
+  ['ZL', 'ZL', 280, 134], ['L', 'L', 280, 185],
+  ['ZR', 'ZR', 643, 134], ['R', 'R', 643, 185],
+  ['MINUS', '−', 365, 241], ['CAPTURE', '截图', 417, 292],
+  ['HOME', 'HOME', 522, 292], ['PLUS', '+', 571, 239],
+  ['LS_UP', '左摇杆 ↑', 218, 239], ['LS_DOWN', '左摇杆 ↓', 218, 340],
+  ['LS_LEFT', '左摇杆 ←', 146, 292], ['LS_RIGHT', '左摇杆 →', 290, 292],
+  ['LCLICK', '左摇杆按下', 218, 292],
+  ['UP', '十字 ↑', 352, 358, 49], ['DOWN', '十字 ↓', 352, 439, 49],
+  ['LEFT', '十字 ←', 303, 395, 49], ['RIGHT', '十字 →', 402, 395, 49],
+  ['UP_LEFT', '十字 ↖', 303, 358, 49], ['UP_RIGHT', '十字 ↗', 402, 358, 49],
+  ['DOWN_LEFT', '十字 ↙', 303, 439, 49], ['DOWN_RIGHT', '十字 ↘', 402, 439, 49],
+  ['RS_UP', '右摇杆 ↑', 571, 357], ['RS_DOWN', '右摇杆 ↓', 571, 459],
+  ['RS_LEFT', '右摇杆 ←', 499, 409], ['RS_RIGHT', '右摇杆 →', 643, 409],
+  ['RCLICK', '右摇杆按下', 571, 409],
+  ['X', 'X', 691, 250], ['Y', 'Y', 633, 292], ['A', 'A', 758, 292], ['B', 'B', 691, 340],
+] as const;
+
+/** Electron 旧宿主不接受摇杆方向映射，恢复默认时使用其原生默认表。 */
+const ELECTRON_DEFAULT_KEYMAP = {
+  l: 'A', k: 'B', i: 'X', j: 'Y', q: 'L', e: 'R', '1': 'ZL', '3': 'ZR',
+  arrowup: 'UP', arrowdown: 'DOWN', arrowleft: 'LEFT', arrowright: 'RIGHT',
+  h: 'HOME', enter: 'PLUS', backspace: 'MINUS', c: 'CAPTURE',
+};
 
 // WebView 的 key 将主键盘和小键盘的加减号混为一谈，Tauri 按物理键分别保存。
 export function padBindingName(event: Pick<KeyboardEvent, 'key' | 'code'>): string {
@@ -779,34 +796,53 @@ function DesktopKeymapModal() {
     } catch (err) { setError(errorText(err)); }
     finally { setSaving(false); }
   };
-  const restore = () => {
+  const update = (action: string, key?: string) => {
+    setMapping((current) => {
+      if (!current) return current;
+      const next = Object.fromEntries(Object.entries(current).filter(([, mapped]) => mapped !== action));
+      if (key !== undefined) return { ...next, [key]: action };
+      return next;
+    });
     setError('');
     setSelected(null);
-    // 旧 Electron 的配置使用符号键名；Tauri 新配置按原生 EasyCon 区分小键盘。
-    const { numpadadd, numpadsubtract, ...keys } = DEFAULT_KEYMAP;
-    setMapping(isTauri ? { ...DEFAULT_KEYMAP } : { ...keys, '+': numpadadd, '-': numpadsubtract });
   };
-  return <Modal title="按键映射" onClose={() => setUi({ modal: null })} width={500}
+  return <Modal title="按键映射" onClose={() => { if (!saving) setUi({ modal: null }); }} width={865}
     footer={<>
-      <button className="btn ghost" disabled={!mapping || saving} onClick={restore}>恢复默认</button>
+      <button className="btn ghost" disabled={!selected || !mapping || saving || !Object.values(mapping).includes(selected)}
+        onClick={() => { if (selected) update(selected); }}>清除映射</button>
+      <button className="btn ghost" disabled={!mapping || saving} onClick={() => {
+        setError('');
+        setSelected(null);
+        setMapping({ ...(isTauri ? DEFAULT_KEYMAP : ELECTRON_DEFAULT_KEYMAP) });
+      }}>恢复默认</button>
       <button className="btn primary" disabled={!mapping || saving} onClick={save}>保存映射</button>
     </>}>
-    <p className="dim" style={{ marginTop: 0 }}>选择手柄按键，再按要绑定的键盘键。</p>
+    <p className="dim" style={{ marginTop: 0 }}>选择手柄位置，再按要绑定的键盘键。绑定时按 Esc 清除所选映射。</p>
     {error && <div className="callout warn" role="alert">{error}</div>}
-    {mapping && <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2,minmax(0,1fr))', gap: 6, maxHeight: '58vh', overflowY: 'auto', paddingRight: 2 }}>
-      {KEYMAP_CONTROLS.map(([button, label]) => {
-        const assigned = Object.entries(mapping).filter(([, mapped]) => mapped === button).map(([keyboard]) => formatKeyName(keyboard));
-        const remove = () => Object.fromEntries(Object.entries(mapping).filter(([, mapped]) => mapped !== button));
-        return <div className="row" key={button}>
-          <button className="btn sm grow" aria-label={`绑定 ${button}`} onClick={() => setSelected(button)} onKeyDown={(event) => {
-            if (selected !== button || event.key === 'Escape' || event.ctrlKey || event.altKey || event.metaKey || ['Control', 'Shift', 'Alt', 'Meta', 'Tab'].includes(event.key)) return;
-            event.preventDefault();
-            const key = isTauri ? padBindingName(event) : event.key.toLowerCase();
-            setMapping({ ...remove(), [key]: button });
-            setSelected(null);
-          }}>{label} · {selected === button ? '按键…' : assigned.join(' / ') || '未绑定'}</button>
-          <button className="btn ghost sm icon" aria-label={`清除 ${button}`} disabled={!assigned.length} onClick={() => setMapping(remove())}><I.x s={12} /></button>
-        </div>;
+    {mapping && <div className="keymap-diagram" role="group" aria-label="手柄按键位置" onKeyDownCapture={(event) => {
+      if (!selected || saving || event.ctrlKey || event.altKey || event.metaKey) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat && !event.nativeEvent.isComposing) update(selected);
+        return;
+      }
+      if (event.repeat || event.nativeEvent.isComposing || ['Control', 'Shift', 'Alt', 'Meta', 'Tab'].includes(event.key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      update(selected, isTauri ? padBindingName(event) : event.key.toLowerCase());
+    }}>
+      <img src={controllerDiagram} alt="" draggable={false} />
+      {KEYMAP_HOTSPOTS.map(([action, label, x, y, width = 62]) => {
+        const unavailable = !isTauri && (action.startsWith('LS_') || action.startsWith('RS_'));
+        const assigned = Object.entries(mapping).filter(([, mapped]) => mapped === action).map(([key]) => formatKeyName(key));
+        const description = `${label}：${unavailable ? 'Electron 不支持' : assigned.join(' / ') || '未绑定'}`;
+        return <button key={action} type="button" className="btn keymap-hotspot" data-action={action}
+          style={{ left: `${x / 999 * 100}%`, top: `${y / 610 * 100}%`, width: `${width / 999 * 100}%` }}
+          disabled={saving || unavailable} title={description} aria-label={description} aria-pressed={selected === action}
+          onClick={(event) => { event.currentTarget.focus(); setSelected(action); }}>
+          {selected === action ? '按键…' : assigned.join('/') || label}
+        </button>;
       })}
     </div>}
   </Modal>;
@@ -878,10 +914,10 @@ export function VirtualPad() {
   }, [connected, deviceConnected, savedKeymap]);
   const [demoPressed, setDemoPressed] = useState<string[]>([]);
   const [demoSticks, setDemoSticks] = useState<Record<'LS' | 'RS', ControllerStick>>({ LS: { x: 128, y: 128 }, RS: { x: 128, y: 128 } });
-  const active = keyboard?.enabled === true && !occupied;
+  const running = useStore((s) => s.script.status === 'running' || s.task?.status === 'running');
+  const active = deviceConnected && keyboard?.enabled === true && !occupied;
   const [pos, setPos] = useState(() => ({ x: Math.max(12, window.innerWidth - 132), y: Math.max(12, window.innerHeight - 132) }));
-  const drag = useRef<{ pointerId: number; button: number; startX: number; startY: number; originX: number; originY: number; moved: boolean } | null>(null);
-  const middleDown = useRef(false);
+  const origin = useRef({ id: '', ...pos });
   const pressed = useRef(new Map<string, string>());
   const sendKey = (key: string, down: boolean) => {
     if (!isDesktop) return;
@@ -919,14 +955,11 @@ export function VirtualPad() {
   };
   const releaseInputs = (kind?: 'key-') => {
     for (const input of pressed.current.keys()) if (!kind || input.startsWith(kind)) lift(input);
-    if (kind === 'key-') return;
-    drag.current = null;
   };
   useEffect(() => {
     if (on) return;
     // Closing the pad already neutralizes hardware input in one backend operation.
     pressed.current.clear();
-    drag.current = null;
     setDemoPressed([]);
     setDemoSticks({ LS: { x: 128, y: 128 }, RS: { x: 128, y: 128 } });
   }, [on]);
@@ -966,11 +999,26 @@ export function VirtualPad() {
       window.removeEventListener('blur', release);
     };
   }, []);
+  const gestures = usePadGestures({
+    point: (event) => ({ x: event.clientX, y: event.clientY }),
+    move: (dx, dy, id) => {
+      if (id !== origin.current.id) origin.current = { id, ...pos };
+      setPos({
+        x: Math.max(0, Math.min(window.innerWidth - 100, origin.current.x + dx)),
+        y: Math.max(0, Math.min(window.innerHeight - 100, origin.current.y + dy)),
+      });
+    },
+    reset: () => setPos({
+      x: Math.max(12, Math.round(window.innerWidth / 2 - 50)),
+      y: Math.max(12, Math.round(window.innerHeight / 2 - 50)),
+    }),
+    toggle: () => {
+      if (deviceConnected && !occupied) void syncControllerKeyboard('toggle').catch((err: unknown) => toast(errorText(err), 'error'));
+    },
+    close: closeVirtualPad,
+  }, on && !isDesktop);
   if (!on || isDesktop) return null;
-  const resetSamplePos = () => setPos({
-    x: Math.max(12, Math.round(window.innerWidth / 2 - 50)),
-    y: Math.max(12, Math.round(window.innerHeight / 2 - 50)),
-  });
+
   return (
     <div
       className={`vpad-floating ${active ? 'active' : 'standby'}`}
@@ -978,43 +1026,9 @@ export function VirtualPad() {
       role="application"
       aria-label="虚拟手柄"
       title="左键：控制 / 待机；右键拖动，单击复位；中键或 Ctrl+Esc 关闭；Esc 切换控制 / 待机"
-      onPointerDown={(event) => {
-        if (event.button !== 0 && event.button !== 2) return;
-        event.preventDefault();
-        drag.current = { pointerId: event.pointerId, button: event.button, startX: event.clientX, startY: event.clientY, originX: pos.x, originY: pos.y, moved: false };
-        event.currentTarget.setPointerCapture(event.pointerId);
-      }}
-      onPointerMove={(event) => {
-        const current = drag.current;
-        if (!current || current.pointerId !== event.pointerId) return;
-        const dx = event.clientX - current.startX;
-        const dy = event.clientY - current.startY;
-        if (!current.moved && Math.hypot(dx, dy) < 4) return;
-        current.moved = true;
-        setPos({
-          x: Math.max(0, Math.min(window.innerWidth - 100, current.originX + dx)),
-          y: Math.max(0, Math.min(window.innerHeight - 100, current.originY + dy)),
-        });
-      }}
-      onPointerUp={(event) => {
-        const current = drag.current;
-        if (!current || current.pointerId !== event.pointerId || current.button !== event.button) return;
-        drag.current = null;
-        if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
-        if (!current.moved) {
-          if (current.button === 0 && deviceConnected && !occupied) {
-            void syncControllerKeyboard('toggle').catch((err: unknown) => toast(errorText(err), 'error'));
-          } else if (current.button === 2) {
-            resetSamplePos();
-          }
-        }
-      }}
-      onPointerCancel={() => { drag.current = null; }}
-      onMouseDown={(event) => { if (event.button === 1) { event.preventDefault(); middleDown.current = true; } }}
-      onMouseUp={(event) => { if (event.button === 1 && middleDown.current) { event.preventDefault(); middleDown.current = false; closeVirtualPad(); } }}
-      onContextMenu={(event) => event.preventDefault()}
+      {...gestures}
     >
-      <JoyConPad output={output ?? { buttons: demoPressed, sticks: demoSticks }} running={deviceConnected && occupied} active={active} />
+      <JoyConPad output={output ?? { buttons: demoPressed, sticks: demoSticks }} running={deviceConnected && running} active={active} />
     </div>
   );
 }

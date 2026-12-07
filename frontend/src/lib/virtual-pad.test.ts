@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-import { Children, isValidElement, type ReactNode } from 'react';
+import { Children, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import inputProbe from '../../../tauri-shell/src/host/window_input.js?raw';
 import easyConKeymapSource from '../../../third_party/EasyCon/src/EasyCon.Core/Config/KeyMappingConfig.cs?raw';
@@ -8,6 +8,7 @@ import { connectBackend, getState, navigate, openVirtualPad, setState, setUi, sh
 import { TauriBackend, type TauriRuntime } from '../desktop/tauri';
 import type { BackendEvent, Devices } from '../contract/types';
 import { DEFAULT_KEYMAP, KeymapModal, padBindingName, Rail, resolveSampleSticks, VirtualPad } from '../ui/Shell';
+import { usePadGestures } from './pad-gestures';
 import { JoyConPad } from '../ui/JoyConPad';
 
 const hooks = vi.hoisted(() => ({
@@ -16,12 +17,23 @@ const hooks = vi.hoisted(() => ({
   effects: [] as Array<() => void | (() => void)>,
   mounting: true,
   tauri: false,
+  states: null as unknown[] | null,
+  stateIndex: 0,
 }));
 vi.mock('react', async (load) => ({
   ...await load<typeof import('react')>(),
   useRef: (current: unknown) => hooks.refs[hooks.ref++] ?? (hooks.refs[hooks.ref - 1] = { current }),
   useEffect: (effect: () => void | (() => void)) => { if (hooks.mounting) hooks.effects.push(effect); },
-  useState: (initial: unknown) => [typeof initial === 'function' ? (initial as () => unknown)() : initial, () => {}],
+  useState: (initial: unknown) => {
+    const states = hooks.states;
+    const index = hooks.stateIndex++;
+    const init = () => typeof initial === 'function' ? (initial as () => unknown)() : initial;
+    if (!states) return [init(), () => {}];
+    if (!(index in states)) states[index] = init();
+    return [states[index], (next: unknown) => {
+      states[index] = typeof next === 'function' ? next(states[index]) : next;
+    }];
+  },
   useCallback: (callback: () => unknown) => callback,
   useId: () => ':joycon:',
   useSyncExternalStore: (_subscribe: unknown, snapshot: () => unknown) => snapshot(),
@@ -35,7 +47,7 @@ function findNode(node: ReactNode, predicate: (props: Record<string, unknown>) =
     .map((child) => findNode(child, predicate)).find(Boolean);
 }
 
-afterEach(() => { hooks.tauri = false; vi.unstubAllGlobals(); });
+afterEach(() => { hooks.tauri = false; hooks.states = null; vi.unstubAllGlobals(); });
 
 async function mountPad() {
   hooks.ref = 0;
@@ -243,7 +255,7 @@ it('JoyConPad 正确同步单键、斜向十字键、摇杆偏移与待机状态
     active: false,
     running: true,
     output: {
-      buttons: ['A', 'ZL', 'UP_RIGHT'],
+      buttons: ['A', 'ZL', 'UP_RIGHT', 'RCLICK'],
       sticks: { LS: { x: 255, y: 0 }, RS: { x: 128, y: 128 } },
     },
   });
@@ -255,6 +267,119 @@ it('JoyConPad 正确同步单键、斜向十字键、摇杆偏移与待机状态
   expect(findNode(tree, (p) => p['data-control'] === 'RIGHT')?.['data-pressed']).toBe(true);
   expect(findNode(tree, (p) => p['data-stick'] === 'LS')?.['data-moved']).toBe(true);
   expect(findNode(tree, (p) => p['data-stick'] === 'RS')?.['data-moved']).toBe(false);
+  expect(tree.props.viewBox).toBe('0 0 100 100');
+  const left = findNode(tree, (p) => p['data-stick'] === 'LS');
+  const right = findNode(tree, (p) => p['data-stick'] === 'RS');
+  const layer = (stick: typeof left, name: string) => Children.toArray(stick?.children as ReactNode)
+    .map((child) => findNode(child, (p) => p['data-part'] === name)).find(Boolean);
+  expect(layer(left, 'ring')).toMatchObject({ cx: 23.5, cy: 33.5, fill: '#00ff00', fillOpacity: 200 / 255 });
+  expect(layer(left, 'knob')).toMatchObject({ cx: 28.5, cy: 28.5, fill: '#323232' });
+  expect(layer(right, 'ring')).toMatchObject({ fill: '#000' });
+  expect(layer(right, 'knob')).toMatchObject({ cx: 75.5, cy: 64.5, fill: '#00ff00' });
+});
+
+it('左键移动 5px 只切换，中键释放只关闭，右键首个 1px 即拖动且回原点不复位', async () => {
+  hooks.ref = 0;
+  hooks.refs.length = 0;
+  const frames = new Map<number, FrameRequestCallback>();
+  let sequence = 0;
+  vi.stubGlobal('requestAnimationFrame', (fn: FrameRequestCallback) => { frames.set(++sequence, fn); return sequence; });
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id));
+  const move = vi.fn<(dx: number, dy: number, dragId: string) => void | Promise<void>>();
+  const reset = vi.fn();
+  const toggle = vi.fn();
+  const close = vi.fn();
+  const gestures = usePadGestures({ point: (event) => ({ x: event.screenX, y: event.screenY }), move, reset, toggle, close });
+  const target = { setPointerCapture: vi.fn(), hasPointerCapture: () => true, releasePointerCapture: vi.fn() };
+  const event = (button: number, x: number, buttons = [1, 4, 2][button]) => ({
+    button, buttons, pointerId: 1, screenX: x, screenY: 20, preventDefault: vi.fn(), currentTarget: target,
+  }) as unknown as Parameters<typeof gestures.onPointerDown>[0];
+  const frame = () => { for (const callback of frames.values()) callback(0); };
+  const down = (button: number, x = 10) => gestures.onPointerDown(event(button, x));
+  const up = (button: number, x = 10) => gestures.onPointerUp(event(button, x, 0));
+
+  down(0);
+  gestures.onPointerMove(event(0, 15));
+  up(0, 15);
+  expect(toggle).toHaveBeenCalledTimes(1);
+  expect(move).not.toHaveBeenCalled();
+
+  let finish!: () => void;
+  move.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+  down(2);
+  gestures.onPointerMove(event(2, 11));
+  frame();
+  await Promise.resolve();
+  expect(move).toHaveBeenCalledWith(1, 0, expect.any(String));
+  up(2);
+  expect(reset).not.toHaveBeenCalled();
+  down(2);
+  up(2);
+  expect(reset).not.toHaveBeenCalled();
+  finish();
+  await vi.waitFor(() => expect(reset).toHaveBeenCalledTimes(1));
+  expect(move.mock.calls[1]).toEqual([0, 0, move.mock.calls[0][2]]);
+  expect(move.mock.invocationCallOrder[1]).toBeLessThan(reset.mock.invocationCallOrder[0]);
+
+  down(2);
+  gestures.onPointerMove(event(2, 12));
+  gestures.onPointerCancel();
+  expect(frames.size).toBe(0);
+  up(2, 12);
+  down(1);
+  up(1);
+  up(1);
+  expect(close).toHaveBeenCalledTimes(1);
+  expect(toggle).toHaveBeenCalledTimes(1);
+  expect(move).toHaveBeenCalledTimes(2);
+});
+
+it.each([true, false])('图示可保存斜向绑定与清除键位，Tauri=%s', async (tauri) => {
+  hooks.tauri = tauri;
+  hooks.states = [];
+  hooks.effects.length = 0;
+  hooks.mounting = true;
+  const before = getState();
+  const loaded = { l: 'A', k: 'B', p: 'UP_RIGHT' };
+  const request = vi.fn(async (_command: string, payload: unknown) => (payload && 'mapping' in Object(payload) ? payload : { mapping: loaded }) as never);
+  const off = connectBackend({ request, subscribe: () => () => {} });
+  try {
+    setUi({ modal: 'keymap' });
+    const DesktopKeymap = KeymapModal().type as () => ReactElement;
+    const render = () => {
+      hooks.stateIndex = 0;
+      return DesktopKeymap();
+    };
+    render();
+    const dispose = hooks.effects[0]();
+    hooks.mounting = false;
+    await Promise.resolve();
+    const hotspot = (name: string) => findNode(render(), (p) => p['data-action'] === name);
+    const click = (props: ReturnType<typeof findNode>) => (props?.onClick as Function)({ currentTarget: { focus: vi.fn() } });
+    const keyboard = (key: string) => {
+      const event = { key, code: '', nativeEvent: {}, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+      const diagram = findNode(render(), (p) => p.className === 'keymap-diagram');
+      (diagram?.onKeyDownCapture as Function)(event);
+      expect(event.preventDefault).toHaveBeenCalled();
+      expect(event.stopPropagation).toHaveBeenCalled();
+    };
+    expect(hotspot('LS_UP')?.disabled).toBe(!tauri);
+    for (const action of ['UP_LEFT', 'UP_RIGHT', 'DOWN_LEFT', 'DOWN_RIGHT']) expect(hotspot(action)?.disabled).toBe(false);
+    click(hotspot('UP_RIGHT'));
+    keyboard('Escape');
+    expect(getState().ui.modal).toBe('keymap');
+    click(hotspot('DOWN_LEFT'));
+    keyboard('M');
+    const footer = render()?.props.footer as ReactNode;
+    const save = findNode(footer, (p) => p.children === '保存映射');
+    await (save?.onClick as Function)();
+    expect(request).toHaveBeenLastCalledWith('controller.saveKeymap', { mapping: { l: 'A', k: 'B', m: 'DOWN_LEFT' } });
+    expect(getState().keymap).toEqual({ l: 'A', k: 'B', m: 'DOWN_LEFT' });
+    dispose?.();
+  } finally {
+    off();
+    setState(() => before);
+  }
 });
 
 it('前端与 Rust 默认键位均与原生 EasyCon 的虚拟键配置一致', () => {
