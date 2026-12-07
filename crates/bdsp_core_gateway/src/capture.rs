@@ -1,6 +1,7 @@
 //! 手动测种与校正。仅实际接受的结果可更新实时推进锚点。
 
 use std::{
+    collections::BTreeMap,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -8,8 +9,8 @@ use std::{
 use arbiter::{CancelToken, InteractivePermit};
 use bdsp_actions::{
     blink::{
-        BlinkCapture, BlinkCaptureConfig, BlinkEntryMode, BlinkEvent, blink_keepalive_due,
-        capture_player_blinks, capture_seed_40, capture_seed_munchlax_64,
+        BlinkActionError, BlinkCapture, BlinkCaptureConfig, BlinkEntryMode, BlinkEvent,
+        blink_keepalive_due, capture_player_blinks, capture_seed_munchlax_64, player_seed_anchor,
     },
     timing::{ActionContext, ClockFns},
 };
@@ -19,6 +20,7 @@ use bdsp_rng::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use table_and_logs::{LogLevel, LogMessage};
 
 use crate::{
     CoreGateway, GatewayError, decode,
@@ -80,7 +82,7 @@ struct CorrectRequest {
     use_draft: bool,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum NpcMode {
     Normal,
@@ -282,6 +284,47 @@ impl CoreGateway {
                 self.set_capture_overlay(generation, Some(&seed));
             }
         }
+        let entry = if test { "配置试测" } else { "手动" };
+        let action = match mode {
+            Mode::Seed => "主角测种",
+            Mode::Tid => "小卡比兽测种",
+            Mode::Correction => "校正",
+        };
+        let mut log = LogMessage::new(
+            wall_ms(),
+            LogLevel::Info,
+            "capture",
+            format!("{entry}{action}开始（0/{total} 眨）"),
+        );
+        log.context = BTreeMap::from([
+            ("mode".into(), json!(mode)),
+            ("test".into(), json!(test)),
+            ("configId".into(), json!(seed.config.id)),
+            ("threshold".into(), json!(seed.config.threshold)),
+            ("roi".into(), json!(seed.config.roi)),
+            (
+                "templateSize".into(),
+                json!({"w":seed.template_size.0,"h":seed.template_size.1}),
+            ),
+            ("videoGeneration".into(), json!(generation)),
+            ("npc".into(), json!(npc)),
+            ("total".into(), json!(total)),
+            ("done".into(), json!(0)),
+            ("status".into(), json!("running")),
+            ("stage".into(), json!("observe")),
+        ]);
+        if let Some(correction) = correction {
+            log.context
+                .insert("maxAdv".into(), json!(correction.max_adv));
+            log.context
+                .insert("npcMode".into(), json!(correction.npc_mode));
+            log.context
+                .insert("seed0".into(), json!(format!("{:016X}", correction.seed.0)));
+            log.context
+                .insert("seed1".into(), json!(format!("{:016X}", correction.seed.1)));
+        }
+        self.logs.publish(log.clone());
+        self.sync_logs();
         let controller = self.controller.output();
         let lease = if blink_keepalive_due(10, total)
             && controller.baud_rate.is_some()
@@ -322,9 +365,19 @@ impl CoreGateway {
                 }
             }
         };
+        let mut failed_observation = None;
         let result = match (mode, correction) {
-            (Mode::Seed, _) => capture_seed_40(&capture, npc, on_event)
-                .map(|result| (result.anchor.state.into(), result.anchor)),
+            (Mode::Seed, _) => {
+                capture_player_blinks(&capture, total, on_event).and_then(|observation| {
+                    let result = player_seed_anchor(&observation, npc);
+                    // 求解期间停止或视频换代时，优先收尾，不能发布求解结果或据此更新锚点。
+                    capture.ctx.check()?;
+                    if result.is_err() {
+                        failed_observation = Some(observation);
+                    }
+                    result.map(|anchor| (anchor.state.into(), anchor))
+                })
+            }
             (Mode::Tid, _) => capture_seed_munchlax_64(&capture, on_event)
                 .map(|result| (result.anchor.state.into(), result.anchor)),
             (Mode::Correction, Some(correction)) => {
@@ -364,15 +417,17 @@ impl CoreGateway {
             });
         }
         let mut state = self.capture.0.lock().unwrap();
-        let (status, message, accepted) = if token.is_cancelled() {
+        let (status, (stage, stage_label), message, accepted) = if token.is_cancelled() {
             (
                 "stopped",
+                ("cancelled", "停止"),
                 "已停止捕获，保留上次成功的 Seed。".to_owned(),
                 None,
             )
         } else if self.frames.generation() != generation {
             (
                 "failed",
+                ("sourceChanged", "视频源切换"),
                 "视频源已断开或切换，本次捕获已停止。".to_owned(),
                 None,
             )
@@ -395,9 +450,16 @@ impl CoreGateway {
                         Mode::Tid => "TID/SID 测种成功".to_owned(),
                         Mode::Correction => format!("校正成功，当前 Adv {}", anchor.advances),
                     };
-                    ("success", message, Some(accepted))
+                    ("success", ("complete", "完成"), message, Some(accepted))
                 }
-                Err(error) => ("failed", error.to_string(), None),
+                Err(error) => {
+                    let stage = match error {
+                        BlinkActionError::Solver(_) => ("solve", "求解"),
+                        BlinkActionError::ReidentifyNotFound => ("reidentify", "校正搜索"),
+                        _ => ("observe", "采集"),
+                    };
+                    ("failed", stage, error.to_string(), None)
+                }
             }
         };
         let mut event = accepted.map_or_else(
@@ -417,6 +479,23 @@ impl CoreGateway {
             event["test"] = json!(true);
             attempt["test"] = json!(true);
         }
+        log.ts = wall_ms();
+        log.level = if status == "failed" {
+            LogLevel::Error
+        } else {
+            LogLevel::Info
+        };
+        log.summary = format!("{entry}{action}（{stage_label}，{done}/{total} 眨）：{message}");
+        log.context.insert("status".into(), json!(status));
+        log.context.insert("stage".into(), json!(stage));
+        log.context.insert("done".into(), json!(done));
+        if stage == "solve"
+            && let Some(observation) = failed_observation
+        {
+            log.context.insert("observation".into(), json!(observation));
+        }
+        self.logs.publish(log);
+        self.sync_logs();
         state.capture = None;
         state.attempt = Some(attempt);
         self.emit(event);

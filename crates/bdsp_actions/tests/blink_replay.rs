@@ -282,6 +282,26 @@ fn player_40_matches_golden_stops_and_reconnects() {
 }
 
 #[test]
+fn identical_open_roi_after_final_blink_still_closes_the_window() {
+    let hub = hub();
+    let frames = [(500, true), (600, false), (1300, false)];
+    let clock = Replay::new(&hub, 0, &frames, None);
+    let eye = eye();
+    let capture = BlinkCapture {
+        ctx: ActionContext::new(&clock, &|| false),
+        hub: &hub,
+        video_generation: hub.generation(),
+        template: &eye,
+        config: config(BlinkEntryMode::ManualOrConfigTest),
+        keepalive: None,
+    };
+    let obs = capture_player_blinks(&capture, 1, |_| {}).unwrap();
+    assert_eq!(obs.blinks, [0]);
+    assert_eq!(ms(obs.offset_time), 500);
+    assert_eq!(clock.now_ms(), 1300);
+}
+
+#[test]
 fn first_blink_entry_differences_match_the_golden_boundary() {
     let fixture: Value = serde_json::from_str(include_str!(
         "../../test_corpus/actions/first_blink_entry_diff.json"

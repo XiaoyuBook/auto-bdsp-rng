@@ -193,12 +193,13 @@ impl BlinkCapture<'_> {
                 .map_err(ActionError::from)?;
             let matched = self.template.ncc.find_frame(&roi, previous_roi.as_ref())?;
             self.ctx.check()?;
+            // 先减整数毫秒，避免较大时钟读数的浮点相减损伤 1.0 秒包含边界。
+            let elapsed = (frame.captured_at_ms - start) as f64 / 1000.0;
             let FrameMatch::Matched(best) = matched else {
+                tracker.finish_player_window(elapsed);
                 continue;
             };
             previous_roi = Some(roi);
-            // 先减整数毫秒，避免较大时钟读数的浮点相减损伤 1.0 秒包含边界。
-            let elapsed = (frame.captured_at_ms - start) as f64 / 1000.0;
             if let Some(progress) = tracker.push(elapsed, best.score) {
                 last_blink_sec = frame.captured_at_ms as f64 / 1000.0;
                 on_event(BlinkEvent::Progress(BlinkProgress {
@@ -265,18 +266,25 @@ pub fn capture_seed_40(
     on_event: impl FnMut(BlinkEvent),
 ) -> Result<PlayerSeedCapture, BlinkActionError> {
     let observation = capture_player_blinks(capture, 40, on_event)?;
-    let result = recover_player_seed(&observation, npc);
+    let anchor = player_seed_anchor(&observation, npc);
     capture.ctx.check()?;
-    let state = result.map_err(BlinkActionError::Solver)?;
-    let anchor = AdvAnchor {
-        state,
+    Ok(PlayerSeedCapture {
+        observation,
+        anchor: anchor?,
+    })
+}
+
+/// 从已完成分类的主角观测求解零推进锚点。`npc` 为两次玩家调用之间的固定 NPC 推进数。
+/// 锚点采用末眨起始的单调秒；求解失败保留具体原因，调用方仍可记录原始观测。
+pub fn player_seed_anchor(
+    observation: &BlinkObservation,
+    npc: u8,
+) -> Result<AdvAnchor, BlinkActionError> {
+    Ok(AdvAnchor {
+        state: recover_player_seed(observation, npc).map_err(BlinkActionError::Solver)?,
         advances: 0,
         measured_at_sec: observation.offset_time,
         mode: AdvanceMode::Player { npc },
-    };
-    Ok(PlayerSeedCapture {
-        observation,
-        anchor,
     })
 }
 

@@ -268,7 +268,7 @@ impl CoreGateway {
             host,
         } = options;
         fs::create_dir_all(&config_dir).map_err(GatewayError::from_error)?;
-        let video = VideoCapture::new(NonZeroUsize::new(12).unwrap(), 15, 80)
+        let video = VideoCapture::new(NonZeroUsize::new(12).unwrap(), 30, 80)
             .map_err(GatewayError::from_error)?;
         let frames = video.hub();
         let logs = Arc::new(LogHub::new(10_000));

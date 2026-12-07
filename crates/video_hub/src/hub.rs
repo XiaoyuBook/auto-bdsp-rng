@@ -2,7 +2,7 @@ use std::{
     collections::VecDeque,
     num::NonZeroUsize,
     sync::{
-        Arc, Mutex, OnceLock, Weak,
+        Arc, Condvar, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -13,7 +13,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 
 use crate::{
     CaptureCancellation, CaptureSource, FrameHub, FrameKey, PinnedFrames, RawFrame, VideoError,
-    pixels::jpeg,
+    pixels::{preview_jpeg, preview_size},
     worker::{join_until, spawn},
 };
 
@@ -280,7 +280,7 @@ impl RawSubscription {
     }
 }
 
-/// 某张原始帧对应的共享 JPEG。宽高单位为像素，时间沿用原始帧时间。
+/// 某张原始帧对应的共享 JPEG。宽高是 JPEG 的像素尺寸，时间沿用原始帧时间。
 #[derive(Debug)]
 pub struct JpegFrame {
     pub key: FrameKey,
@@ -296,12 +296,12 @@ pub struct JpegFrame {
 #[derive(Default)]
 struct PreviewReaders {
     count: usize,
-    epoch: u64,
     generation: u64,
 }
 
 struct Preview {
     readers: Mutex<PreviewReaders>,
+    ready: Condvar,
     latest: ArcSwapOption<JpegFrame>,
     attempts: AtomicU64,
     closed: AtomicBool,
@@ -330,6 +330,33 @@ impl PreviewSubscription {
         Ok(frame)
     }
 
+    /// 等待本代 JPEG 的帧序号达到 `min_seq`。超时返回 `None`，换源返回 `FrameExpired`。
+    /// 已经完成的 JPEG 立即返回，其余读者在编码完成时一起唤醒。
+    pub fn wait_at_least(
+        &self,
+        min_seq: u64,
+        timeout: Duration,
+    ) -> Result<Option<Arc<JpegFrame>>, VideoError> {
+        let start = Instant::now();
+        let mut readers = self.preview.readers.lock().unwrap();
+        loop {
+            if self.hub.generation() != self.generation {
+                return Err(VideoError::FrameExpired);
+            }
+            if let Some(frame) = self.preview.latest.load_full()
+                && frame.key.video_generation == self.generation
+                && frame.frame_seq >= min_seq
+            {
+                return Ok(Some(frame));
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            (readers, _) = self.preview.ready.wait_timeout(readers, remaining).unwrap();
+        }
+    }
+
     /// 取得本订阅读取的 JPEG 所对应的原帧。旧代及其他采集会话的帧返回 `FrameExpired`。
     pub fn raw_frame(&self, frame: &JpegFrame) -> Result<Arc<RawFrame>, VideoError> {
         if frame.key.video_generation != self.generation
@@ -354,60 +381,66 @@ impl Drop for PreviewSubscription {
         if readers.generation != self.generation {
             return;
         }
+        // 保留本代最后一张 JPEG，供下个窗口或下一次单图请求复用。
         readers.count -= 1;
-        if readers.count == 0 {
-            readers.epoch = readers.epoch.wrapping_add(1);
-            self.preview.latest.store(None);
-        }
     }
 }
 
 fn encode_preview(hub: Weak<LatestFrameHub>, preview: Arc<Preview>, period: Duration, quality: u8) {
     let mut seen = None;
+    let mut next_encode = Instant::now();
     while !preview.closed.load(Ordering::Acquire) {
-        let started = Instant::now();
-        let Some(hub) = hub.upgrade() else {
-            break;
-        };
+        let Some(hub) = hub.upgrade() else { break };
         let active = {
             let readers = preview.readers.lock().unwrap();
-            (readers.count > 0).then_some((readers.generation, readers.epoch))
+            (readers.count > 0).then_some(readers.generation)
         };
-        let Some((generation, epoch)) =
-            active.filter(|(generation, _)| *generation == hub.generation())
-        else {
-            // 首位有效订阅者负责唤醒线程。没有读者时无需周期性调度编码器。
+        let Some(generation) = active.filter(|generation| *generation == hub.generation()) else {
+            // 没有订阅者时停止周期调度。下个读者负责唤醒线程。
             thread::park();
             continue;
         };
+        // 新读者会提前唤醒线程，仍须遵守各窗口共用的编码周期。
+        let remaining = next_encode.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            thread::park_timeout(remaining);
+            continue;
+        }
         if let Ok(frame) = hub.latest(generation)
-            && seen != Some((frame.key(), epoch))
+            && seen != Some(frame.key())
         {
             {
                 let readers = preview.readers.lock().unwrap();
-                if readers.count == 0 || readers.epoch != epoch || hub.generation() != generation {
+                if readers.count == 0
+                    || readers.generation != generation
+                    || hub.generation() != generation
+                {
                     continue;
                 }
                 preview.attempts.fetch_add(1, Ordering::Relaxed);
             }
-            seen = Some((frame.key(), epoch));
-            if let Ok(bytes) = jpeg(&frame, quality) {
+            seen = Some(frame.key());
+            next_encode = Instant::now() + period;
+            if let Ok(bytes) = preview_jpeg(&frame, quality) {
                 let readers = preview.readers.lock().unwrap();
-                if readers.epoch == epoch && hub.generation() == frame.video_generation {
+                if readers.generation == generation && hub.generation() == generation {
+                    let (width, height) = preview_size(frame.width, frame.height);
                     preview.latest.store(Some(Arc::new(JpegFrame {
                         key: frame.key(),
                         frame_seq: frame.frame_seq,
                         captured_at_ms: frame.captured_at_ms,
-                        width: frame.width,
-                        height: frame.height,
+                        width,
+                        height,
                         bytes,
                         raw: frame,
                         owner: Arc::downgrade(&hub),
                     })));
+                    preview.ready.notify_all();
                 }
             }
+        } else {
+            thread::park_timeout(period);
         }
-        thread::park_timeout(period.saturating_sub(started.elapsed()));
     }
 }
 
@@ -441,6 +474,7 @@ impl VideoCapture {
         let hub = Arc::new(LatestFrameHub::new(pin_capacity));
         let preview = Arc::new(Preview {
             readers: Mutex::default(),
+            ready: Condvar::new(),
             latest: ArcSwapOption::empty(),
             attempts: AtomicU64::new(0),
             closed: AtomicBool::new(false),
@@ -544,7 +578,7 @@ impl VideoCapture {
         if readers.generation != generation {
             readers.count = 0;
             readers.generation = generation;
-            readers.epoch = readers.epoch.wrapping_add(1);
+            self.preview.ready.notify_all();
         }
         if readers.count == 0 {
             self.preview_worker.thread().unpark();
@@ -574,8 +608,8 @@ impl VideoCapture {
                 let mut readers = self.preview.readers.lock().unwrap();
                 readers.count = 0;
                 readers.generation = generation;
-                readers.epoch = readers.epoch.wrapping_add(1);
                 self.preview.latest.store(None);
+                self.preview.ready.notify_all();
             }
             let _ = run.deadline.set((started, limit));
             run.cancel.cancel();

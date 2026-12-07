@@ -7,6 +7,7 @@
 - `timing::SystemActionClock` 与视频帧共享单调毫秒原点。回放可注入 `ActionClock` 或 `ClockFns`，以及 `CancelCheck`（例如 `|| token.is_cancelled()`）。同一运行的定拍时钟和帧时间须使用同一原点。`ActionContext::wait_until` 返回实际迟到毫秒数，供御三家和取名流程决定是否仍可按键。
 - `timing::FrameCursor` 绑定视频代数，等待采集时刻达标且序号递增的帧。换代后重新创建游标。`tap_report`、`tap_button` 要求调用方提供已归中的独占租约。按键保持时间从按下写入完成后起算，取消时为已写出的按下尝试松开。
 - `blink::EyeTemplate` 接受裁好的灰度模板，`BlinkCapture` 冻结 ROI、阈值、入口、截止预算和可选的保活租约。`capture_seed_40` 返回观测与推进锚，`capture_seed_munchlax_64` 还返回独立推进计数器，`reidentify_seed` 根据模式采集 7/20 眨并委托求解器做提示窗口和边界回退。`probe_template_match` 仅读本代最新原帧，报告 NCC 分数和原图命中矩形。
+- `capture_player_blinks` 在末眨起始超过 0.7 秒后交付完整观测。若调用方需要保留求解失败的输入，可把这份观测与 NPC 数传给 `player_seed_anchor`。成功时推进为零，锚点时间取末眨开始的单调秒数，失败返回求解原因。
 - 首眨落在开始后 1,000 ms 内时，手动和配置试测保留，自动路径跳过。保活在每十次有效眨眼且尚未到总数时发送 `L` 100 ms。手动捕获可省略租约，手动保活写入失败以警告事件报告。
 
 ## 画面与脚本

@@ -16,7 +16,7 @@ use windows::{
 
 use crate::{
     CaptureCancellation, CaptureDevice, CaptureSource, DeviceMode, PixelFormat, PlaneLayout,
-    VideoError, monotonic_ms,
+    VideoError, mode_rank, monotonic_ms,
     pixels::Pixels,
     worker::{Apartment, Inbox, NativeSource, Ready, TICK, backend, enumerate},
 };
@@ -105,7 +105,8 @@ pub fn enumerate_devices(timeout_ms: u64) -> Result<Vec<CaptureDevice>, VideoErr
     })
 }
 
-/// 在 `timeout_ms` 毫秒内按稳定符号链接打开设备。`mode` 为空时优先原生 NV12、YUY2、MJPEG、RGB32。
+/// 在 `timeout_ms` 毫秒内按稳定符号链接打开设备。默认优先接近 1920×1080、30 FPS 的流畅模式，
+/// 同档依次优先原生 NV12、YUY2、MJPEG、RGB32。
 /// 指定模式则精确匹配宽高与帧率。`generation` 写入帧头，管理会话可重新绑定代数。
 pub fn open(
     device_id: String,
@@ -179,22 +180,28 @@ fn select_format(reader: &IMFSourceReader, mode: Option<DeviceMode>) -> Result<F
             let Ok(spec) = format(&media) else {
                 continue;
             };
-            if let Some(mode) = mode {
-                let (n, d) = media
-                    .GetUINT64(&MF_MT_FRAME_RATE)
-                    .map(split)
-                    .unwrap_or_default();
-                if (spec.width, spec.height) != (mode.width, mode.height)
+            let (n, d) = media
+                .GetUINT64(&MF_MT_FRAME_RATE)
+                .map(split)
+                .unwrap_or_default();
+            if let Some(mode) = mode
+                && ((spec.width, spec.height) != (mode.width, mode.height)
                     || d == 0
                     || u64::from(n) * u64::from(mode.fps_denominator)
-                        != u64::from(d) * u64::from(mode.fps_numerator)
-                {
-                    continue;
-                }
+                        != u64::from(d) * u64::from(mode.fps_numerator))
+            {
+                continue;
             }
-            candidates.push((priority(spec.subtype).unwrap(), media));
+            let rank = mode_rank::rank(
+                spec.width,
+                spec.height,
+                n,
+                d.into(),
+                priority(spec.subtype).unwrap(),
+            );
+            candidates.push((rank, media));
         }
-        candidates.sort_by_key(|(priority, _)| *priority);
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
         for (_, media) in candidates {
             if reader.SetCurrentMediaType(VIDEO, None, &media).is_ok() {
                 return format(&reader.GetCurrentMediaType(VIDEO).map_err(backend)?);

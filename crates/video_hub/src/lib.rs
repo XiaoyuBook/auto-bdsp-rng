@@ -9,6 +9,8 @@ use std::{
 #[cfg(windows)]
 pub mod dshow;
 mod hub;
+#[cfg(any(windows, test))]
+mod mode_rank;
 #[cfg(windows)]
 pub mod msmf;
 mod pixels;
