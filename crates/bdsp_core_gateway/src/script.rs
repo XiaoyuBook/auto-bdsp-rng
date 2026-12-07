@@ -8,7 +8,9 @@ use std::{
 
 use arbiter::{CancelToken, InteractivePermit};
 use bdsp_actions::script_bridge::{LeaseGamepadSink, VisionLabelEvaluator};
-use controller_port::{ControllerLease, HatDir, ManualInputChange, ManualTap, SwitchButton};
+use controller_port::{
+    ControllerLease, HatDir, ManualInputChange, ManualTap, SwitchButton, SwitchReport,
+};
 use ecs_assets::{ScriptRepository, TextDocument};
 use ecs_runtime::{
     RuntimeClock, ScriptBundle, ScriptInput, ScriptProgress, ScriptRecorder, ScriptRunState,
@@ -16,19 +18,40 @@ use ecs_runtime::{
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use table_and_logs::{LogLevel, LogMessage};
 
 use crate::{CoreGateway, GatewayError, decode};
 
-#[derive(Default)]
 pub(crate) struct ScriptState(Mutex<ScriptSession>);
 
-#[derive(Default)]
+impl ScriptState {
+    pub(crate) fn new(taps: mpsc::Receiver<ManualTap>) -> Self {
+        Self(Mutex::new(ScriptSession {
+            runtime: ScriptRunState::default(),
+            active: None,
+            recording: Recording::Off,
+            pad_generation: 0,
+            pad_open: false,
+            pad_first_edge: None,
+            pad_open_reported: false,
+            pad_dom: [0; 4],
+            taps,
+        }))
+    }
+}
+
 struct ScriptSession {
     runtime: ScriptRunState,
     active: Option<ScriptWorker>,
     recording: Recording,
     pad_generation: u64,
     pad_open: bool,
+    // 尚待写入首报的窗口边沿分界。宿主和页内输入共享编号器，同毫秒重开也能隔离旧边沿。
+    pad_first_edge: Option<u64>,
+    pad_open_reported: bool,
+    // 主窗/浮窗各两类；只累计验收观察，不保存输入内容。
+    pad_dom: [u32; 4],
+    taps: mpsc::Receiver<ManualTap>,
 }
 
 struct ScriptWorker {
@@ -365,7 +388,6 @@ impl CoreGateway {
         location: &ecs_runtime::ScriptLocation,
         round: Option<&bdsp_ledger::RoundKey>,
     ) {
-        use table_and_logs::{LogLevel, LogMessage};
         let level = if alert {
             LogLevel::Warn
         } else {
@@ -394,22 +416,141 @@ impl CoreGateway {
         let _ = self.set_recording("stop");
     }
 
-    /// 登记浮窗会话。重开时同步结束旧窗口录制，随后迟到的旧关闭不再改变录制。
-    pub fn gamepad_opened(&self, generation: u64) {
+    /// 在启用原生输入前登记单调递增的窗口代数与首帧水位。重复或过时代数不改变状态。
+    pub fn gamepad_opening(&self, generation: u64) {
         let mut session = self.script.0.lock().unwrap();
         if generation <= session.pad_generation {
             return;
         }
+        self.drain_manual_taps(&mut session, usize::MAX);
         if session.pad_open {
             let _ = self.update_recording(&mut session, "stop");
         }
         session.pad_generation = generation;
         session.pad_open = true;
+        session.pad_first_edge = Some(self.host.next_manual_edge());
+        session.pad_open_reported = false;
+        session.pad_dom = [0; 4];
+    }
+
+    /// 采样启用后的手动状态。未提前登记的调用兼容原有的单步开窗接口。
+    pub fn gamepad_opened(&self, generation: u64) {
+        self.gamepad_opening(generation);
+        let mut session = self.script.0.lock().unwrap();
+        if !session.pad_open || session.pad_generation != generation || session.pad_open_reported {
+            return;
+        }
+        session.pad_open_reported = true;
+        let output = self.controller.output();
+        let mut entry = pad_log(
+            generation,
+            output.connection_generation,
+            "pad.open",
+            "虚拟手柄已打开",
+        );
+        entry.context.extend([
+            ("manualState".into(), json!(output.manual_state)),
+            ("baudRate".into(), json!(output.baud_rate)),
+            ("leaseActive".into(), json!(output.lease_active)),
+        ]);
+        self.logs.publish(entry);
+    }
+
+    /// 将分发线程汇总的映射键处理结果写入所属浮窗的日志。阶段只含处理结果，不含键值。
+    pub fn gamepad_input(&self, generation: u64, stage: &'static str) {
+        let summary = match stage {
+            "hookAccepted" => "虚拟手柄已收到映射键",
+            "hookBlockedUi" => "虚拟手柄映射键被当前菜单或对话框暂停",
+            "hookStandby" => "虚拟手柄收到映射键时键盘控制未启用",
+            "hookInjected" => "虚拟手柄已透传软件注入的映射键",
+            "hookHeld" => "虚拟手柄正在等先前按住的映射键松开",
+            "shortcutAccepted" => "虚拟手柄已接收关闭快捷键",
+            "shortcutPassed" => "虚拟手柄已透传关闭快捷键",
+            "hookQueueReset" => "虚拟手柄输入队列正在归中",
+            "dispatchStale" => "虚拟手柄映射键在分发前已超时，已请求归中",
+            "dispatchFenced" => "虚拟手柄映射键因输入状态切换而取消",
+            "submitAccepted" => "虚拟手柄映射输入已进入串口队列",
+            "submitRejected" => "虚拟手柄映射输入未获串口队列接收",
+            _ => return,
+        };
+        let session = self.script.0.lock().unwrap();
+        if session.pad_open && session.pad_generation == generation {
+            let mut entry = pad_log(
+                generation,
+                self.controller.output().connection_generation,
+                "pad.input",
+                summary,
+            );
+            entry.context.insert("stage".into(), json!(stage));
+            self.logs.publish(entry);
+        }
+    }
+
+    /// 记录原生回调首见的分类。参数只含前台类型和输入类别，没有键值。
+    pub fn gamepad_hook_probe(
+        &self,
+        generation: u64,
+        foreground: &'static str,
+        category: &'static str,
+    ) {
+        let session = self.script.0.lock().unwrap();
+        if session.pad_open && session.pad_generation == generation {
+            let mut entry = pad_log(
+                generation,
+                self.controller.output().connection_generation,
+                "pad.hook",
+                "虚拟手柄原生键盘回调观察",
+            );
+            entry.context.extend([
+                ("foreground".into(), json!(foreground)),
+                ("category".into(), json!(category)),
+            ]);
+            self.logs.publish(entry);
+        }
+    }
+
+    /// 累计前台 WebView 的两个验收按键，其中 `shortcut` 表示关闭快捷键类别。
+    pub fn gamepad_dom_probe(&self, generation: u64, overlay: bool, shortcut: bool) {
+        let mut session = self.script.0.lock().unwrap();
+        if !session.pad_open || session.pad_generation != generation {
+            return;
+        }
+        let index = usize::from(overlay) * 2 + usize::from(shortcut);
+        let count = session.pad_dom[index].saturating_add(1);
+        session.pad_dom[index] = count;
+        if count == 1 {
+            self.log_pad_dom(generation, index, count);
+        }
+    }
+
+    fn log_pad_dom(&self, generation: u64, index: usize, count: u32) {
+        let mut entry = pad_log(
+            generation,
+            self.controller.output().connection_generation,
+            "pad.dom",
+            "虚拟手柄 WebView 键盘消息计数",
+        );
+        entry.context.extend([
+            (
+                "window".into(),
+                json!(if index < 2 { "main" } else { "pad" }),
+            ),
+            ("shortcut".into(), json!(index % 2 != 0)),
+            ("count".into(), json!(count)),
+        ]);
+        self.logs.publish(entry);
     }
 
     pub(crate) fn close_recording_pad(&self, generation: u64) {
         let mut session = self.script.0.lock().unwrap();
         if session.pad_open && session.pad_generation == generation {
+            self.drain_manual_taps(&mut session, usize::MAX);
+            session.pad_first_edge = None;
+            for (index, &count) in session.pad_dom.iter().enumerate() {
+                if count > 1 {
+                    self.log_pad_dom(generation, index, count);
+                }
+            }
             session.pad_open = false;
             let _ = self.update_recording(&mut session, "stop");
         }
@@ -473,9 +614,35 @@ impl CoreGateway {
         Ok(())
     }
 
+    pub(crate) fn sync_manual_taps(&self) {
+        self.drain_manual_taps(&mut self.script.0.lock().unwrap(), 256);
+    }
+
+    fn drain_manual_taps(&self, session: &mut ScriptSession, limit: usize) {
+        // 窗口切换和观察线程共用接收者。关闭时先结算已写成功的边沿，避免 16 ms 观察周期吞掉首报。
+        for _ in 0..limit {
+            let Ok(tap) = session.taps.try_recv() else {
+                break;
+            };
+            if session
+                .pad_first_edge
+                .is_some_and(|start| tap.edge.edge_seq > start)
+                && tap.report != SwitchReport::NEUTRAL
+            {
+                session.pad_first_edge = None;
+                self.logs.publish(pad_log(
+                    session.pad_generation,
+                    tap.edge.connection_generation,
+                    "pad.firstWrite",
+                    "虚拟手柄首个非中立手动报告已写入串口",
+                ));
+            }
+            self.record_manual_tap(session, tap);
+        }
+    }
+
     /// 只消费串口已成功写出的手动边沿。过期连接或录制开始前的排队输入不属于本段。
-    pub(crate) fn on_manual_tap(&self, tap: ManualTap) {
-        let mut session = self.script.0.lock().unwrap();
+    fn record_manual_tap(&self, session: &mut ScriptSession, tap: ManualTap) {
         let Recording::On(tape) = &mut session.recording else {
             return;
         };
@@ -483,9 +650,9 @@ impl CoreGateway {
         if edge.connection_generation != tape.generation || edge.observed_at_ms < tape.started_ms {
             return;
         }
-        // 录制沿串口成功写入顺序。排队中的原生边沿可能晚于页内按键送出，
-        // 保留该边沿并将其等待时间钳到同一时刻，避免负等待或吞键。
-        tape.last_ms = tape.last_ms.max(edge.observed_at_ms);
+        // 同一键盘帧共用保留赋值的最新观察时刻，显式边沿仍用各自源时间。
+        // 两条路径交错时按写入顺序钳到上一时刻，避免产生负等待。
+        tape.last_ms = tape.last_ms.max(tap.effective_at_ms);
         let inputs = match edge.change {
             ManualInputChange::Button { button, pressed } => {
                 vec![button_input(button_key(button), pressed)]
@@ -526,6 +693,16 @@ impl CoreGateway {
             self.emit(json!({"type":"script.recorded","lines":lines}));
         }
     }
+}
+
+fn pad_log(generation: u64, connection: u64, event: &str, summary: &str) -> LogMessage {
+    let mut entry = LogMessage::new(crate::wall_ms(), LogLevel::Info, "easycon", summary);
+    entry.context.extend([
+        ("event".into(), json!(event)),
+        ("padGeneration".into(), json!(generation.to_string())),
+        ("connectionGeneration".into(), json!(connection.to_string())),
+    ]);
+    entry
 }
 
 impl ScriptSession {

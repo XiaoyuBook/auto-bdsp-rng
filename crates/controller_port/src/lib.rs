@@ -95,14 +95,20 @@ pub enum ManualInputChange {
     RightStick(StickPos),
 }
 
-/// FIFO 输入边沿。按下与松开各占一个序号，串口慢写时也不得合并。
+/// 手动输入从观察到提交串口写的最长等待时间。归中、独占脚本与在途串口 I/O 超时另行处理。
+pub const MANUAL_INPUT_MAX_AGE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// EasyCon 原生虚拟手柄的最短键盘报告间隔，从上一次键盘写完开始计时。
+pub const KEYBOARD_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(30);
+
+/// 已映射的输入边沿。按下与松开各占一个序号。显式输入逐边沿写，虚拟键盘按发送窗口合并。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ManualInputEdge {
     /// 入队时的连接代数。重连后迟到的旧边沿丢弃，不重放。
     pub connection_generation: u64,
     /// 同一连接代内严格递增。同一序号重试不可重复产生输出。
     pub edge_seq: u64,
-    /// 输入观察时刻，按共享单调时钟原点起算，单位毫秒。出队按 `edge_seq` 排序。
+    /// 输入观察时刻，按共享单调时钟原点起算，单位毫秒。
     pub observed_at_ms: u64,
     pub change: ManualInputChange,
 }

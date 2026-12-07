@@ -32,14 +32,17 @@ vision_ops = { path = "../crates/vision_ops" }
 zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
+tauri-runtime-wry = { version = "=2.13.0", default-features = false }
 windows = { version = "=0.62.2", features = [
     "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security_Cryptography",
-    "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]
 tempfile = "3"
+webview2-com = "=0.39.1"
 
 # 从源码启动默认使用 dev。对每帧执行的像素转换和 MJPEG 解码保留优化，
 # 避免调试构建的 1080p 像素循环拖慢设备回调，其余业务代码仍可单步调试。

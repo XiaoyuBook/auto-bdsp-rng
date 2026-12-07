@@ -187,7 +187,334 @@ fn amiibo_ignores_a_stale_ack_left_in_the_input_buffer() {
 }
 
 #[test]
-fn quick_home_double_tap_is_not_coalesced_during_a_slow_write() {
+fn keyboard_window_after_slow_write_merges_fields_and_records_only_wire_changes() {
+    use SwitchButton::{A, B, Home};
+    let (port, mock, generation) = connected();
+    let channel = port.manual_channel();
+    let taps = port.subscribe_manual_tap();
+    let timeout = Duration::from_secs(2);
+    channel.set_state(ManualChannelState::Enabled).unwrap();
+    let gate = mock.block_next_write_completion();
+    let submit = |edge| {
+        channel
+            .submit_keyboard_with_age(edge, Duration::ZERO)
+            .unwrap()
+    };
+    let first = button(generation, 1, Home, true);
+    assert!(submit(first));
+    assert!(gate.wait_until_entered(limit()));
+    let left = StickPos { x: 0, y: 255 };
+    let right = StickPos { x: 255, y: 0 };
+    let mut pending = [
+        button(generation, 2, Home, false),
+        button(generation, 3, A, true),
+        button(generation, 4, Home, true),
+        edge(generation, 5, ManualInputChange::LeftStick(right)),
+        button(generation, 6, Home, false),
+        button(generation, 7, B, true),
+        edge(generation, 8, ManualInputChange::Hat(HatDir::Up)),
+        edge(generation, 9, ManualInputChange::RightStick(right)),
+        edge(generation, 10, ManualInputChange::Hat(HatDir::Right)),
+        button(generation, 11, A, false),
+        edge(generation, 12, ManualInputChange::LeftStick(left)),
+    ];
+    // 来源可能异步提交，最后一个序号未必是最晚的观察时间。
+    pending[7].observed_at_ms = 140;
+    for event in pending {
+        assert!(submit(event));
+    }
+    assert!(!submit(pending[10])); // 序号重试不能再次触发发送
+    let combined = SwitchReport {
+        buttons: vec![B],
+        left_stick: left,
+        right_stick: right,
+        hat: HatDir::Right,
+    };
+    let second_gate = mock.block_next_write();
+    let released = Instant::now();
+    gate.release();
+    assert!(second_gate.wait_until_entered(limit()));
+    assert!(released.elapsed() >= Duration::from_millis(30));
+    second_gate.release();
+    let first_tap = taps.recv_timeout(timeout).unwrap();
+    assert_eq!(first_tap.edge, first);
+    assert_eq!(first_tap.effective_at_ms, first.observed_at_ms);
+    // A 在本窗口内按下又释放，线上从未出现 A。其它控件各保留最后一次赋值。
+    for index in [4, 5, 7, 8, 10] {
+        let tap = taps.recv_timeout(timeout).unwrap();
+        assert_eq!(tap.edge, pending[index]);
+        assert_eq!(tap.report, combined);
+        assert_eq!(tap.effective_at_ms, 140);
+    }
+    assert!(taps.try_recv().is_err());
+    assert_eq!(mock.reports(), [report(&[Home]), combined]);
+}
+
+#[test]
+fn first_keyboard_tap_survives_opening_neutral_and_reopen() {
+    use ManualInputChange::{Button, Hat, LeftStick, RightStick};
+    let pos = StickPos { x: 0, y: 255 };
+    let mut cases = vec![
+        (
+            Hat(HatDir::Up),
+            Hat(HatDir::Center),
+            SwitchReport {
+                hat: HatDir::Up,
+                ..SwitchReport::NEUTRAL
+            },
+        ),
+        (
+            LeftStick(pos),
+            LeftStick(StickPos::CENTER),
+            SwitchReport {
+                left_stick: pos,
+                ..SwitchReport::NEUTRAL
+            },
+        ),
+        (
+            RightStick(pos),
+            RightStick(StickPos::CENTER),
+            SwitchReport {
+                right_stick: pos,
+                ..SwitchReport::NEUTRAL
+            },
+        ),
+    ];
+    for key in [SwitchButton::A, SwitchButton::Home] {
+        cases.push((
+            Button {
+                button: key,
+                pressed: true,
+            },
+            Button {
+                button: key,
+                pressed: false,
+            },
+            report(&[key]),
+        ));
+    }
+    for (down, up, pressed) in cases {
+        let (port, mock, generation) = connected();
+        let channel = port.manual_channel();
+        let mut seq = 0;
+        let mut submit = |change| {
+            seq += 1;
+            assert!(
+                channel
+                    .submit_keyboard_with_age(edge(generation, seq, change), Duration::ZERO)
+                    .unwrap()
+            );
+        };
+        for release_immediately in [true, false, true] {
+            let start = mock.reports().len();
+            let opening = mock.block_next_write_completion();
+            channel.set_state(ManualChannelState::Standby).unwrap();
+            assert!(opening.wait_until_entered(limit()));
+            channel.set_state(ManualChannelState::Enabled).unwrap();
+            submit(down);
+            if release_immediately {
+                submit(up);
+            }
+            let first = mock.block_next_write_completion();
+            opening.release();
+            assert!(first.wait_until_entered(limit()));
+            assert_eq!(
+                &mock.reports()[start..],
+                &[SwitchReport::NEUTRAL, pressed.clone()],
+                "{down:?}, release_immediately={release_immediately}"
+            );
+            if !release_immediately {
+                submit(up);
+            }
+            let release = mock.block_next_write();
+            let before_completion = Instant::now();
+            first.release();
+            assert!(release.wait_until_entered(limit()));
+            assert!(before_completion.elapsed() >= controller_port::KEYBOARD_REPORT_INTERVAL);
+            release.release();
+            assert!(mock.wait_for_reports(start + 3, limit()));
+            assert_eq!(mock.reports()[start + 2], SwitchReport::NEUTRAL);
+        }
+    }
+}
+
+#[test]
+fn first_keyboard_tap_is_cancellable_before_serial_write() {
+    use ManualChannelState::{Closed, Enabled, Standby};
+    use SwitchButton::A;
+    for fence in ["close", "standby", "lease", "expire"] {
+        let (port, mock, generation) = connected();
+        let channel = port.manual_channel();
+        let gate = mock.block_next_write_completion();
+        channel.set_state(Standby).unwrap();
+        assert!(gate.wait_until_entered(limit()));
+        channel.set_state(Enabled).unwrap();
+        let expires = if fence == "expire" {
+            controller_port::MANUAL_INPUT_MAX_AGE
+        } else {
+            Duration::ZERO
+        };
+        channel
+            .submit_keyboard_with_age(button(generation, 1, A, true), expires)
+            .unwrap();
+        channel
+            .submit_keyboard_with_age(button(generation, 2, A, false), Duration::ZERO)
+            .unwrap();
+        match fence {
+            "lease" => thread::scope(|scope| {
+                let mut sub = port.subscribe_output();
+                let lease = scope.spawn(|| port.acquire().unwrap());
+                until_output(&mut sub, |out| out.lease_active);
+                gate.release();
+                lease.join().unwrap().release_neutral().unwrap();
+            }),
+            "expire" => gate.release(),
+            _ => {
+                channel
+                    .set_state(if fence == "close" { Closed } else { Standby })
+                    .unwrap();
+                gate.release();
+            }
+        }
+        assert!(mock.wait_for_reports(2, limit()));
+        if fence == "expire" {
+            assert_eq!(port.output().manual_state, Enabled);
+        }
+        assert!(
+            mock.reports().iter().all(|r| r == &SwitchReport::NEUTRAL),
+            "{fence}"
+        );
+    }
+}
+
+#[test]
+fn keyboard_separated_home_double_tap_writes_each_press_and_release() {
+    use SwitchButton::Home;
+    let (port, mock, generation) = connected();
+    let channel = port.manual_channel();
+    let taps = port.subscribe_manual_tap();
+    channel.set_state(ManualChannelState::Enabled).unwrap();
+    for (i, pressed) in [true, false, true, false].into_iter().enumerate() {
+        let event = button(generation, i as u64 + 1, Home, pressed);
+        assert!(
+            channel
+                .submit_keyboard_with_age(event, Duration::ZERO)
+                .unwrap()
+        );
+        assert_eq!(
+            taps.recv_timeout(Duration::from_secs(2)).unwrap().edge,
+            event
+        );
+    }
+    assert_eq!(
+        mock.reports(),
+        [
+            report(&[Home]),
+            SwitchReport::NEUTRAL,
+            report(&[Home]),
+            SwitchReport::NEUTRAL
+        ]
+    );
+}
+
+#[test]
+fn superseded_keyboard_age_cannot_poison_or_rejuvenate_another_control() {
+    use SwitchButton::{A, Home};
+    for replace_expired in [true, false] {
+        let (port, mock, generation) = connected();
+        let channel = port.manual_channel();
+        let taps = port.subscribe_manual_tap();
+        channel.set_state(ManualChannelState::Enabled).unwrap();
+        let gate = mock.block_next_write_completion();
+        let submit = |edge, age| channel.submit_keyboard_with_age(edge, age).unwrap();
+        let first = button(generation, 1, Home, true);
+        assert!(submit(first, Duration::ZERO));
+        assert!(gate.wait_until_entered(limit()));
+        let stale = button(generation, 2, A, true);
+        assert!(submit(stale, controller_port::MANUAL_INPUT_MAX_AGE));
+        if replace_expired {
+            assert!(submit(button(generation, 3, A, false), Duration::ZERO));
+        }
+        let fresh = button(generation, 4, Home, false);
+        assert!(submit(fresh, Duration::ZERO));
+        gate.release();
+        assert_eq!(
+            taps.recv_timeout(Duration::from_secs(2)).unwrap().edge,
+            first
+        );
+        if replace_expired {
+            // 同一键过期的旧按下已被新松开覆盖，只写实际发生的 HOME 释放。
+            assert_eq!(
+                taps.recv_timeout(Duration::from_secs(2)).unwrap().edge,
+                fresh
+            );
+            assert_eq!(port.output().manual_state, ManualChannelState::Enabled);
+        } else {
+            // 新 HOME 不能给另一个键的过期按下续期，必须通过归中释放此前在途的 HOME。
+            assert!(mock.wait_for_reports(2, limit()));
+            assert_eq!(port.output().manual_state, ManualChannelState::Enabled);
+        }
+        assert_eq!(mock.reports(), [report(&[Home]), SwitchReport::NEUTRAL]);
+        assert!(taps.try_recv().is_err());
+        let next = button(generation, 5, A, true);
+        assert!(submit(next, Duration::ZERO));
+        assert_eq!(
+            taps.recv_timeout(Duration::from_secs(2)).unwrap().edge,
+            next
+        );
+    }
+}
+
+#[test]
+fn keyboard_batch_respects_explicit_page_edges_and_neutral_barriers() {
+    use SwitchButton::{A, B, Home};
+    for takeover in [true, false] {
+        let (port, mock, generation) = connected();
+        let channel = port.manual_channel();
+        let taps = port.subscribe_manual_tap();
+        let submit = |seq, key, pressed| {
+            channel
+                .submit_keyboard_with_age(button(generation, seq, key, pressed), Duration::ZERO)
+                .unwrap()
+        };
+        channel.set_state(ManualChannelState::Enabled).unwrap();
+        let gate = mock.block_next_write_completion();
+        assert!(submit(1, Home, true));
+        assert!(gate.wait_until_entered(limit()));
+        assert!(submit(2, A, true));
+        assert!(channel.submit(button(generation, 3, B, true)).unwrap());
+        assert!(submit(4, A, false));
+        if takeover {
+            let previous_epoch = port.output().manual_epoch;
+            let mut sub = port.subscribe_output();
+            let lease = thread::scope(|scope| {
+                let acquiring = scope.spawn(|| port.acquire().unwrap());
+                until_output(&mut sub, |output| output.manual_epoch > previous_epoch);
+                gate.release();
+                acquiring.join().unwrap()
+            });
+            assert_eq!(mock.reports(), [report(&[Home]), SwitchReport::NEUTRAL]);
+            assert_eq!(taps.try_iter().count(), 1);
+            lease.release_neutral().unwrap();
+        } else {
+            gate.release();
+            assert!(mock.wait_for_reports(4, limit()));
+            // B 的显式逐边沿调用封住前一批，不得将其前后的 A 按下/松开跨过去抵消。
+            assert_eq!(
+                mock.reports(),
+                [
+                    report(&[Home]),
+                    report(&[A, Home]),
+                    report(&[B, A, Home]),
+                    report(&[B, Home])
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn explicit_home_double_tap_is_not_coalesced_during_a_slow_write() {
     use SwitchButton::Home;
     let (port, mock, generation) = connected();
     let manual = port.manual_channel();
@@ -220,6 +547,49 @@ fn quick_home_double_tap_is_not_coalesced_during_a_slow_write() {
         assert_eq!(&actual.report, expected);
     }
     assert_eq!(mock.reports(), expected);
+}
+
+#[test]
+fn expired_manual_backlog_neutralizes_without_replaying_or_recording_old_actions() {
+    use SwitchButton::{A, Home};
+    let (port, mock, generation) = connected();
+    let channel = port.manual_channel();
+    let taps = port.subscribe_manual_tap();
+    channel.set_state(ManualChannelState::Enabled).unwrap();
+    let gate = mock.block_next_write_completion();
+    let first = button(generation, 1, A, true);
+    assert!(channel.submit(first).unwrap());
+    assert!(gate.wait_until_entered(limit()));
+    // 模拟队首的源端延迟已经耗尽时限，无须依赖线程休眠恰好落在 100–200 ms 之间。
+    assert!(
+        channel
+            .submit_with_age(
+                button(generation, 2, A, false),
+                controller_port::MANUAL_INPUT_MAX_AGE
+            )
+            .unwrap()
+    );
+    assert!(channel.submit(button(generation, 3, Home, true)).unwrap());
+    assert!(channel.submit(button(generation, 4, Home, false)).unwrap());
+    gate.release();
+    assert!(mock.wait_for_reports(2, limit()));
+    assert_eq!(port.output().manual_state, ManualChannelState::Standby);
+    assert_eq!(
+        taps.recv_timeout(Duration::from_secs(2)).unwrap().edge,
+        first
+    );
+    assert!(!channel.submit(button(generation, 5, Home, true)).unwrap());
+    channel.set_state(ManualChannelState::Enabled).unwrap();
+    let fresh = button(generation, 6, Home, true);
+    assert!(channel.submit(fresh).unwrap());
+    assert_eq!(
+        taps.recv_timeout(Duration::from_secs(2)).unwrap().edge,
+        fresh
+    );
+    assert_eq!(
+        mock.reports(),
+        [report(&[A]), SwitchReport::NEUTRAL, report(&[Home])]
+    );
 }
 
 #[test]

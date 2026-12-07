@@ -48,9 +48,11 @@ pub fn run_with_setup(
         .invoke_handler(tauri::generate_handler![
             host_commands::host_request,
             host_commands::host_input,
+            host_commands::host_pad_capture_state,
             host_commands::host_snapshot,
         ])
         .setup(move |app| {
+            app.wry_plugin(host::device_keyboard::DeviceKeyboard::new(app.handle().clone()));
             setup(app)?;
             if let Some(coordinator) = app.try_state::<host::updater::UpdateCoordinator>() {
                 app.state::<host_commands::HostState>()
@@ -71,14 +73,7 @@ pub fn run_with_setup(
                 .apply_saved_zoom(app.handle())?;
             Ok(())
         })
-        .on_window_event(windows::handle_event)
-        .on_page_load(|webview, payload| {
-            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
-                && let Some(host) = webview.try_state::<host_commands::HostState>()
-            {
-                host.reset_editor(webview.label());
-            }
-        });
+        .on_window_event(windows::handle_event);
     let app = protocol::register_managed(builder).build(context)?;
     app.run(|app, event| match event {
         RunEvent::ExitRequested {

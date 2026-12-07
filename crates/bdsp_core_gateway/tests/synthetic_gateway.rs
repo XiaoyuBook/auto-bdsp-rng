@@ -243,6 +243,179 @@ fn synthetic_devices_template_capture_script_and_preflight() {
 }
 
 #[test]
+fn keyboard_recording_uses_one_script_time_for_changes_written_together() {
+    use controller_port::{
+        ManualChannelState, ManualInputChange, ManualInputEdge, MockEasyConTransport,
+        SwitchButton::{A, B, Home},
+    };
+    let dir = Temp::new();
+    let mut options = GatewayOptions::new(&dir.0, dir.0.join("scripts"));
+    options.clock = Some(Arc::new(VirtualClock::default()));
+    let core = CoreGateway::new(options).unwrap();
+    let events = core.subscribe_events();
+    let port = core.controller_port();
+    let mock = MockEasyConTransport::new();
+    let generation = port.connect_with("COM17", Box::new(mock.clone())).unwrap();
+    let channel = port.manual_channel();
+    channel.set_state(ManualChannelState::Enabled).unwrap();
+    core.gamepad_opened(1);
+    request(&core, "scripts.record", json!({"action":"start"}));
+    let gate = mock.block_next_write_completion();
+    let submit = |seq: u64, button, pressed| {
+        let edge = ManualInputEdge {
+            connection_generation: generation,
+            edge_seq: bdsp_core_gateway::next_manual_edge(),
+            observed_at_ms: seq * 5,
+            change: ManualInputChange::Button { button, pressed },
+        };
+        assert!(
+            channel
+                .submit_keyboard_with_age(edge, Duration::ZERO)
+                .unwrap()
+        );
+    };
+    submit(1, A, true);
+    assert!(gate.wait_until_entered(Instant::now() + Duration::from_secs(2)));
+    submit(2, Home, true);
+    submit(3, A, false);
+    submit(4, Home, false);
+    submit(5, B, true);
+    gate.release();
+    let mut lines = Vec::new();
+    while lines.last().is_none_or(|line| line != "B DOWN") {
+        let event = wait_for(&events, |e| e["type"] == "script.recorded");
+        lines.extend(
+            event["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s.as_str().unwrap().to_owned()),
+        );
+    }
+    // 两帧源观察时刻分别为 5 和 25 ms。慢写不得改变脚本 WAIT，同一帧的变化必须连续。
+    assert_eq!(lines, ["WAIT 5", "A DOWN", "WAIT 20", "A UP", "B DOWN"]);
+    assert_eq!(mock.reports().len(), 2);
+    // 使用和宿主键盘相同的进程序号；慢写期间合并的后续按键不会重复报告本窗口首报。
+    let logs = request(&core, "logs.query", json!({"sources":["easycon"]}));
+    let stages: Vec<_> = logs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["context"]["padGeneration"] == "1")
+        .map(|row| row["context"]["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(stages, ["pad.open", "pad.firstWrite"]);
+    request(&core, "scripts.record", json!({"action":"stop"}));
+    core.shutdown_drain().unwrap();
+}
+
+#[test]
+fn pad_log_records_first_written_report_once_per_window() {
+    use controller_port::{ManualChannelState, SwitchReport};
+
+    let dir = Temp::new();
+    let mut options = GatewayOptions::new(&dir.0, dir.0.join("scripts"));
+    options.synthetic.enabled = true;
+    let clock = Arc::new(VirtualClock::default());
+    options.clock = Some(clock.clone());
+    let core = CoreGateway::new(options).unwrap();
+    request(&core, "logs.saveSettings", json!({"autoSave":true}));
+    request(
+        &core,
+        "devices.connectEasyCon",
+        json!({"port":VIRTUAL_EASYCON_PORT}),
+    );
+    let port = core.controller_port();
+    let connected = port.output().connection_generation.to_string();
+    port.manual_channel()
+        .set_state(ManualChannelState::Enabled)
+        .unwrap();
+    let written = port.subscribe_manual_tap();
+    let events = core.subscribe_events();
+    let key = |name: &str, pressed: bool| {
+        request(
+            &core,
+            "controller.key",
+            json!({"key":name,"pressed":pressed}),
+        );
+        written.recv_timeout(Duration::from_secs(2)).unwrap().report
+    };
+    let mut expected = Vec::new();
+    // 枚举空窗口、单次及重复输入，覆盖首报前已发生的中立释放、旧关闭迟到和录制开关。
+    for (index, repetitions) in [1, 0, 2, 3, 1, 0].into_iter().enumerate() {
+        let generation = index as u64 + 1;
+        key("X", true); // 浮窗外的写入不得进入下一代日志。
+        core.gamepad_input(generation, "hookAccepted"); // 未开窗时迟到的提示不属于新窗口。
+        core.gamepad_opened(generation);
+        core.gamepad_opened(generation);
+        core.gamepad_closed(generation - 1);
+        core.gamepad_input(generation - 1, "dispatchStale");
+        core.gamepad_input(generation + 1, "submitRejected");
+        core.gamepad_input(generation, "not-a-stage");
+        core.gamepad_input(generation, "hookAccepted");
+        assert_eq!(key("X", false), SwitchReport::NEUTRAL);
+        clock.advance_by(Duration::from_millis(1));
+        if index % 2 == 0 {
+            request(&core, "scripts.record", json!({"action":"start"}));
+        }
+        expected.push((generation.to_string(), "pad.open"));
+        expected.push((generation.to_string(), "pad.input"));
+        for i in 0..repetitions {
+            let name = if i % 2 == 0 { "A" } else { "B" };
+            key(name, true);
+            key(name, false);
+            if index % 2 == 0 {
+                let recorded = wait_for(&events, |e| e["type"] == "script.recorded");
+                assert_eq!(recorded["lines"], json!([format!("{name} DOWN")]));
+                let released = wait_for(&events, |e| e["type"] == "script.recorded");
+                assert_eq!(released["lines"], json!([format!("{name} UP")]));
+            }
+        }
+        if repetitions != 0 {
+            expected.push((generation.to_string(), "pad.firstWrite"));
+        }
+        core.gamepad_closed(generation);
+        core.gamepad_closed(generation);
+    }
+    core.shutdown_drain().unwrap();
+    let path = fs::read_dir(dir.0.join("logs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let rows: Vec<Value> = fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| {
+            row["context"]["event"]
+                .as_str()
+                .is_some_and(|event| event.starts_with("pad."))
+        })
+        .collect();
+    let actual: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let ctx = &row["context"];
+            assert_eq!(ctx["connectionGeneration"], connected);
+            let event = ctx["event"].as_str().unwrap();
+            if event == "pad.input" {
+                assert_eq!(ctx["stage"], "hookAccepted");
+                assert_eq!(row["text"], "虚拟手柄已收到映射键");
+            }
+            if event == "pad.open" {
+                assert_eq!(ctx["manualState"], "enabled");
+                assert_eq!(ctx["baudRate"], 115_200);
+                assert_eq!(ctx["leaseActive"], false);
+            }
+            (ctx["padGeneration"].as_str().unwrap().to_owned(), event)
+        })
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn delayed_duplicate_pad_close_preserves_the_next_recording() {
     let dir = Temp::new();
     let mut options = GatewayOptions::new(&dir.0, dir.0.join("scripts"));

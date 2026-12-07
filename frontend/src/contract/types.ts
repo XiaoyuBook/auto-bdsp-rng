@@ -58,7 +58,7 @@ export interface Preferences {
 export type ControllerStick = { x: number; y: number };
 export type ControllerOutput = { buttons: string[]; sticks: Record<'LS' | 'RS', ControllerStick> };
 export type PreviewPreferences = { alwaysOnTop: boolean; showOverlay: boolean };
-export type ControllerKeyboard = { enabled: boolean; available: boolean };
+export type ControllerKeyboard = { enabled: boolean; available: boolean; revision?: number };
 export interface Devices {
   video: VideoState;
   easycon: EasyConState;
@@ -641,7 +641,8 @@ export interface Commands {
   'controller.setKeyboard': { req: { enabled: boolean }; res: ControllerKeyboard };
   'controller.toggleKeyboard': { req: {}; res: ControllerKeyboard };
   'controller.standby': { req: {}; res: void };
-  'controller.openGamepad': { req: {}; res: { open: boolean; keyboard?: ControllerKeyboard } };
+  /** Tauri 在显示浮窗前启用手动控制。false 只显示、保留原模式；主动接管遇到断线或独占租约会失败。 */
+  'controller.openGamepad': { req: { enableKeyboard?: boolean }; res: { open: boolean; keyboard?: ControllerKeyboard } };
   'controller.closeGamepad': { req: {}; res: void };
   /** 同步编辑/组合态，启用时归中原生键盘输入。失败时拒绝请求。 */
   'controller.setTypingInInput': { req: { typing: boolean }; res: void };

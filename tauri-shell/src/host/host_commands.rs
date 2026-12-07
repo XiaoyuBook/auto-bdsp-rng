@@ -68,6 +68,12 @@ impl CoreService {
         }
     }
 
+    fn gamepad_opening(&self, generation: u64) {
+        if let Self::Gateway(gateway) = self {
+            gateway.gamepad_opening(generation);
+        }
+    }
+
     fn gamepad_opened(&self, generation: u64) {
         if let Self::Gateway(gateway) = self {
             gateway.gamepad_opened(generation);
@@ -105,39 +111,12 @@ impl Drop for EventForwarder {
     }
 }
 
-#[derive(Default)]
-struct InputStates {
-    focused: Option<(String, isize)>,
-    editors: BTreeMap<String, EditorInput>,
-    react_blocks: BTreeMap<String, bool>,
-}
-
-impl InputStates {
-    fn editor_blocks(&self) -> (bool, bool) {
-        let Some((label, _)) = &self.focused else {
-            return (false, false);
-        };
-        let editor = self.editors.get(label).copied().unwrap_or_default();
-        (
-            editor.typing_in_input || self.react_blocks.get(label) == Some(&true),
-            editor.ime,
-        )
-    }
-}
-
-#[derive(Clone, Copy, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct EditorInput {
-    typing_in_input: bool,
-    ime: bool,
-}
-
 /// 三个窗口共用的宿主状态。T26 通过 `attach_core` 对接现有控制器和网关。
 #[derive(Default)]
 pub struct HostState {
     windows: Windows,
-    input: Mutex<InputStates>,
     keyboard: Mutex<Option<KeyboardHook>>,
+    keyboard_revision: AtomicU64,
     keymap: Mutex<Keymap>,
     controller: Mutex<Option<ControllerPort>>,
     core: RwLock<Option<CoreService>>,
@@ -248,7 +227,8 @@ impl HostState {
                             ) && let Some(host) = app.try_state::<HostState>()
                             {
                                 let state = host.keyboard_status();
-                                if last_keyboard.replace(state) != Some(state) {
+                                let flags = (state.enabled, state.available);
+                                if last_keyboard.replace(flags) != Some(flags) {
                                     let _ = app.emit(BACKEND_EVENT, keyboard_event(state));
                                 }
                             }
@@ -368,8 +348,7 @@ impl HostState {
         result
     }
 
-    /// 原生文件框及应用模态弹窗持有此守卫，最后一层关闭时恢复输入过滤。
-    /// 获取时立即归中。失去守卫也会解除该层抑制。
+    /// 原生文件框仅暂停待机时的本应用快捷键；显式启用的手柄继续响应映射键。
     pub fn block_modal(&self) -> ModalGuard<'_> {
         self.modal_depth.fetch_add(1, Ordering::AcqRel);
         if let Some(keyboard) = self.keyboard.lock().unwrap().as_ref() {
@@ -378,51 +357,18 @@ impl HostState {
         ModalGuard(self)
     }
 
-    pub(crate) fn focus(&self, app: &AppHandle, label: &str, focused: bool) {
-        // 在持锁前读取 HWND，避免等待可能正在处理焦点事件的窗口线程。
-        let hwnd = focused
-            .then(|| windows::native_window(app, label))
-            .flatten();
-        let mut input = self.input.lock().unwrap();
-        if let Some(hwnd) = hwnd {
-            input.focused = Some((label.to_owned(), hwnd));
-        } else if input
-            .focused
-            .as_ref()
-            .is_some_and(|(focused, _)| focused == label)
-        {
-            input.focused = None;
+    pub(crate) fn focus(&self, _app: &AppHandle, _label: &str, focused: bool) {
+        if !focused {
             self.windows.cancel_drag();
-        } else {
-            return;
-        }
-        self.refresh_input(&input);
-    }
-
-    pub(crate) fn reset_editor(&self, label: &str) {
-        let mut input = self.input.lock().unwrap();
-        input.editors.remove(label);
-        input.react_blocks.remove(label);
-        self.refresh_input(&input);
-    }
-
-    fn set_editor(&self, label: &str, editor: EditorInput) {
-        let mut input = self.input.lock().unwrap();
-        input.editors.insert(label.to_owned(), editor);
-        if input
-            .focused
-            .as_ref()
-            .is_some_and(|(focused, _)| focused == label)
-        {
-            self.refresh_input(&input);
         }
     }
 
-    /// 更新 React 界面阻塞，与 `host_input` 上报的 DOM 编辑和输入法状态独立。
+    /// 兼容旧 WebView 的 typing 通知。仍核对调用窗口与布尔载荷，游戏控制权由显式操作决定。
     pub fn request_typing_in_input(&self, label: &str, payload: Value) -> Result<(), GatewayError> {
         authorize(label, "controller.setTypingInInput")?;
-        let TypingInInput { typing_in_input } = payload_as(payload).map_err(GatewayError::new)?;
-        self.set_typing_in_input(label, typing_in_input);
+        let TypingInInput {
+            typing_in_input: _typed,
+        } = payload_as(payload).map_err(GatewayError::new)?;
         Ok(())
     }
 
@@ -458,24 +404,10 @@ impl HostState {
         apply_zoom(app, self.prefs().get().zoom_factor)
     }
 
-    fn set_typing_in_input(&self, label: &str, typing_in_input: bool) {
-        let mut input = self.input.lock().unwrap();
-        input.react_blocks.insert(label.to_owned(), typing_in_input);
-        if input
-            .focused
-            .as_ref()
-            .is_some_and(|(focused, _)| focused == label)
-        {
-            self.refresh_input(&input);
-        }
-    }
-
-    fn refresh_input(&self, input: &InputStates) {
+    fn sync_pad_ui(&self, app: &AppHandle) {
+        let main = windows::native_window(app, MAIN);
         if let Some(keyboard) = self.keyboard.lock().unwrap().as_ref() {
-            let (typing, ime) = input.editor_blocks();
-            // 先抑制尚未放开的键，再更新顶层窗口。键盘线程还会核对实际前台 HWND。
-            keyboard.set_editor_blocks(typing, ime);
-            keyboard.set_focused_window(input.focused.as_ref().map(|(_, hwnd)| *hwnd));
+            keyboard.set_main_ui(main, false);
         }
     }
 
@@ -498,6 +430,8 @@ impl HostState {
                     (output.baud_rate.is_some(), output.lease_active)
                 });
         KeyboardStatus {
+            // 与本次状态采样共用 keyboard 锁，浮窗可按采样顺序合并异步送达的快照和广播。
+            revision: self.keyboard_revision.fetch_add(1, Ordering::Relaxed) + 1,
             enabled: keyboard
                 .as_ref()
                 .is_some_and(|hook| hook.mode() == ManualChannelState::Enabled)
@@ -507,7 +441,40 @@ impl HostState {
         }
     }
 
+    fn capture_state(&self) -> PadCaptureState {
+        let keyboard = self.keyboard.lock().unwrap();
+        let (epoch, keys) = keyboard
+            .as_ref()
+            .map(KeyboardHook::window_keys)
+            .unwrap_or_default();
+        PadCaptureState {
+            revision: self.keyboard_revision.fetch_add(1, Ordering::Relaxed) + 1,
+            generation: self.pad_generation.load(Ordering::Acquire),
+            epoch,
+            keys,
+        }
+    }
+
+    fn publish_capture(&self, app: &AppHandle) {
+        // 只推送已绑定的 VK，页面可在浏览器默认打字动作发生前同步判断。
+        let state = serde_json::to_string(&self.capture_state()).expect("键位快照只含整数");
+        let script = format!("window.__bdspPadCapture?.({state})");
+        for label in [MAIN, PREVIEW, PAD] {
+            if let Some(window) = app.get_webview_window(label) {
+                let _ = window.eval(&script);
+            }
+        }
+    }
+
+    /// 接收本应用 Windows 设备事件。仅已打开手柄的宿主处理按键，不创建或启用会话。
+    pub(super) fn device_key(&self, vk: u8, down: bool) {
+        if let Some(hook) = self.keyboard.lock().unwrap().as_ref() {
+            hook.device_key(vk, down);
+        }
+    }
+
     fn emit_keyboard(&self, app: &AppHandle) {
+        self.publish_capture(app);
         let _ = app.emit(BACKEND_EVENT, keyboard_event(self.keyboard_status()));
     }
 
@@ -521,16 +488,45 @@ impl HostState {
         Ok(())
     }
 
-    pub(crate) fn open_pad(&self, app: &AppHandle) -> Result<(), String> {
+    fn open_pad(&self, app: &AppHandle, enable_keyboard: bool) -> Result<KeyboardStatus, String> {
+        self.open_pad_with(app, enable_keyboard, KeyboardHook::start)
+    }
+
+    fn open_pad_with(
+        &self,
+        app: &AppHandle,
+        enable_keyboard: bool,
+        start_hook: impl FnOnce(
+            KeyboardActions,
+        )
+            -> Result<KeyboardHook, super::keyboard_hook::KeyboardHookError>,
+    ) -> Result<KeyboardStatus, String> {
         if self.closing.load(Ordering::Acquire) {
             return Err("应用正在关闭。".into());
         }
-        if self.keyboard.lock().unwrap().is_none() {
-            let generation = self.pad_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let new_session = self.keyboard.lock().unwrap().is_none();
+        let generation = if new_session {
+            self.pad_generation.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            self.pad_generation.load(Ordering::Acquire)
+        };
+        if new_session {
+            let core = self.core();
+            let probe_core = core.clone();
             let stop_app = app.clone();
             let close_app = app.clone();
             let mode_app = app.clone();
-            let keyboard = KeyboardHook::start(KeyboardActions {
+            let keyboard = start_hook(KeyboardActions {
+                pad_input: Arc::new(move |stage| {
+                    if let Some(CoreService::Gateway(gateway)) = &core {
+                        gateway.gamepad_input(generation, stage);
+                    }
+                }),
+                hook_probe: Arc::new(move |foreground, category| {
+                    if let Some(CoreService::Gateway(gateway)) = &probe_core {
+                        gateway.gamepad_hook_probe(generation, foreground, category);
+                    }
+                }),
                 emergency_stop: Arc::new(move || {
                     if let Some(core) = stop_app
                         .try_state::<HostState>()
@@ -557,20 +553,91 @@ impl HostState {
             .map_err(error)?;
             self.install_pad_hook(keyboard)?;
         }
-        if let Err(err) = self.windows.show_pad(app) {
-            self.close_pad(app);
-            return Err(error(err));
+        self.sync_pad_ui(app);
+        let result = self.present_pad(
+            enable_keyboard,
+            || {
+                // 先通知已打开的主窗/预览，保证浮窗刚出现时的第一个按键已有处理器。
+                self.publish_capture(app);
+                self.windows.prepare_pad(app).map_err(error)
+            },
+            |pad| {
+                if let Some(hook) = self.keyboard.lock().unwrap().as_ref() {
+                    hook.set_pad_hwnd(windows::native_window(app, PAD));
+                }
+                pad.show();
+            },
+        );
+        if let Err(reason) = result {
+            // 本次新建的隐藏窗与钩子一起回收；重复开窗失败时保留先前的浮窗与录制。
+            if new_session && self.pad_generation.load(Ordering::Acquire) == generation {
+                self.close_pad(app);
+            }
+            return Err(reason);
         }
-        if let Some(core) = self.core() {
-            core.gamepad_opened(self.pad_generation.load(Ordering::Acquire));
-        }
-        self.refresh_input(&self.input.lock().unwrap());
         self.emit_keyboard(app);
+        Ok(self.keyboard_status())
+    }
+
+    /// 先接管游戏键，再创建、定位和显示 WebView2。自动显示保留当前模式。
+    fn present_pad<T>(
+        &self,
+        enable_keyboard: bool,
+        prepare: impl FnOnce() -> Result<T, String>,
+        show: impl FnOnce(T),
+    ) -> Result<(), String> {
+        self.present_pad_with(enable_keyboard, prepare, show, || {})
+    }
+
+    fn present_pad_with<T>(
+        &self,
+        enable_keyboard: bool,
+        prepare: impl FnOnce() -> Result<T, String>,
+        show: impl FnOnce(T),
+        at_activation: impl FnOnce(),
+    ) -> Result<(), String> {
+        let generation = self.pad_generation.load(Ordering::Acquire);
+        let core = self.core();
+        if let Some(core) = &core {
+            // 键盘线程可在启用后立刻写出首帧，必须先登记所属窗口。
+            core.gamepad_opening(generation);
+        }
+        let activated = {
+            let keyboard = self.keyboard.lock().unwrap();
+            let hook = keyboard.as_ref().ok_or("虚拟手柄键盘尚未准备好。")?;
+            hook.start_probe();
+            let activated = enable_keyboard && hook.mode() != ManualChannelState::Enabled;
+            if enable_keyboard {
+                hook.set_mode(ManualChannelState::Enabled).map_err(|err| {
+                    format!("无法启用虚拟手柄，请确认伊机控已连接且没有任务占用。{err}")
+                })?;
+            }
+            activated
+        };
+        at_activation();
+        if let Some(core) = core {
+            core.gamepad_opened(generation);
+        }
+        // 窗口线程可能在建窗期间派发消息，必须在锁外创建。失败时复原本次刚启用的控制态。
+        let pad = prepare().inspect_err(|_| {
+            if activated
+                && self.pad_generation.load(Ordering::Acquire) == generation
+                && let Some(hook) = self.keyboard.lock().unwrap().as_ref()
+            {
+                let _ = hook.set_mode(ManualChannelState::Standby);
+            }
+        })?;
+        if self.pad_generation.load(Ordering::Acquire) != generation
+            || self.keyboard.lock().unwrap().is_none()
+        {
+            return Err("创建期间手柄窗口已经关闭或重开。".into());
+        }
+        show(pad);
         Ok(())
     }
 
     fn install_pad_hook(&self, keyboard: KeyboardHook) -> Result<(), String> {
-        // 与 attach_core 使用同一锁次序。打开浮窗初始化为待机，显式启用由独立命令处理。
+        // 初装只附加连接和映射。present_pad 会在创建 WebView2 之前应用本次开窗意图。
         let mut stored = self.keyboard.lock().unwrap();
         keyboard.attach(self.controller.lock().unwrap().clone());
         keyboard.set_keymap(self.keymap.lock().unwrap().clone());
@@ -703,10 +770,47 @@ impl Drop for ModalGuard<'_> {
 struct KeyboardStatus {
     enabled: bool,
     available: bool,
+    revision: u64,
+}
+
+/// 窗口仅用 VK 阻止默认输入。代数确保迟到的 Esc 关闭请求不会作用到重开的手柄。
+#[derive(Serialize)]
+struct PadCaptureState {
+    revision: u64,
+    generation: u64,
+    epoch: u64,
+    keys: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EscapeClose {
+    generation: u64,
+    epoch: u64,
+}
+
+impl PadCaptureState {
+    fn accepts_escape(&self, request: &EscapeClose) -> bool {
+        self.generation == request.generation
+            && self.epoch == request.epoch
+            && self.keys.contains(&0x1b)
+    }
 }
 
 fn keyboard_event(state: KeyboardStatus) -> Value {
     json!({"type": "controller.keyboard", "state": state})
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenGamepad {
+    // 早期手动开窗入口传 {}。录制入口显式传 false。
+    #[serde(default = "default_manual_open")]
+    enable_keyboard: bool,
+}
+
+fn default_manual_open() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -873,10 +977,14 @@ pub async fn host_request(
                 .map_err(GatewayError::new);
         }
         "controller.openGamepad" => {
-            windows::on_main(app.clone(), |app| app.state::<HostState>().open_pad(app))
-                .await
-                .map_err(GatewayError::new)?;
-            return Ok(json!({"open": true, "keyboard": host.keyboard_status()}));
+            let intent: OpenGamepad = payload_as(payload).map_err(GatewayError::new)?;
+            let keyboard = windows::on_main(app.clone(), move |app| {
+                app.state::<HostState>()
+                    .open_pad(app, intent.enable_keyboard)
+            })
+            .await
+            .map_err(GatewayError::new)?;
+            return Ok(json!({"open": true, "keyboard": keyboard}));
         }
         "controller.closeGamepad" => {
             let generation = host.pad_generation.load(Ordering::Acquire);
@@ -1024,9 +1132,7 @@ pub async fn host_request(
                             .set_preview_preferences(app, preview_patch)
                             .map_err(error)?;
                     }
-                    if zoom_changed
-                        && let Err(zoom_err) = apply_zoom(app, planned.zoom_factor)
-                    {
+                    if zoom_changed && let Err(zoom_err) = apply_zoom(app, planned.zoom_factor) {
                         if preview_changed {
                             let _ = host.windows.set_preview_preferences(
                                 app,
@@ -1088,7 +1194,10 @@ pub async fn host_request(
             }
         }
         "app.getUpdateStatus" => return Ok(host.updates.status()),
-        "window.minimize" | "window.toggleMaximize" | "window.startDragging" | "window.close"
+        "window.minimize"
+        | "window.toggleMaximize"
+        | "window.startDragging"
+        | "window.close"
         | "window.state" => {
             // 自绘标题栏只作用于主窗，窗口操作必须在 UI 线程执行。
             return windows::on_main(app.clone(), move |app| {
@@ -1152,15 +1261,50 @@ fn apply_zoom(app: &AppHandle, zoom_factor: Option<f64>) -> tauri::Result<()> {
     Ok(())
 }
 
-/// 原生键盘的每窗输入过滤状态。仅接收输入框、IME 和指针取消，不接收任意键码。
+/// 初始化本地主窗、预览或浮窗时补取快照，包含已启用的 VK、会话和输入代数。
+#[tauri::command]
+pub(crate) fn host_pad_capture_state(window: WebviewWindow) -> Result<Value, String> {
+    ensure_local(&window)?;
+    Ok(json!(window.state::<HostState>().capture_state()))
+}
+
+/// 处理本地指针取消、活动手柄的 Esc 关闭请求及键盘诊断。
 #[tauri::command]
 pub fn host_input(window: WebviewWindow, command: String, payload: Value) -> Result<(), String> {
     ensure_local(&window)?;
     let app = window.app_handle();
     let host = app.state::<HostState>();
     match command.as_str() {
-        "state" => host.set_editor(window.label(), payload_as(payload)?),
+        // 保持旧 WebView 的输入法通知可调用，内容不参与键盘接管。
+        "state" => drop(payload),
         "cancel" => host.neutralize(),
+        "closePadOnEscape" => {
+            authorize(window.label(), "controller.closeGamepad").map_err(error)?;
+            let request: EscapeClose = payload_as(payload)?;
+            let handle = app.clone();
+            app.run_on_main_thread(move || {
+                let host = handle.state::<HostState>();
+                // 原生 Esc、手动关闭和重开均在窗口线程结算。仅处理仍属于当前活动会话的请求。
+                if host.capture_state().accepts_escape(&request) {
+                    host.close_pad(&handle);
+                }
+            })
+            .map_err(error)?;
+        }
+        "padKeydown" if matches!(window.label(), MAIN | PAD) => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct PadKeydown {
+                shortcut: bool,
+            }
+            let PadKeydown { shortcut } = payload_as(payload)?;
+            let generation = host.pad_generation.load(Ordering::Acquire);
+            if host.keyboard.lock().unwrap().is_some()
+                && let Some(CoreService::Gateway(gateway)) = host.core()
+            {
+                gateway.gamepad_dom_probe(generation, window.label() == PAD, shortcut);
+            }
+        }
         _ => return Err("未知宿主输入状态。".into()),
     }
     Ok(())
@@ -1183,6 +1327,40 @@ pub async fn host_snapshot(window: WebviewWindow) -> Result<Value, GatewayError>
 mod regression_tests {
     use super::*;
 
+    mod app_local_keys {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/app_local_keys.rs"
+        ));
+    }
+
+    #[test]
+    fn window_escape_only_closes_the_active_capture_generation() {
+        for active in [false, true] {
+            for generation in 0..3 {
+                for epoch in 0..3 {
+                    let snapshot = PadCaptureState {
+                        revision: 1,
+                        generation,
+                        epoch,
+                        keys: if active { vec![0x1b, b'C'] } else { Vec::new() },
+                    };
+                    for sent_generation in 0..3 {
+                        for sent_epoch in 0..3 {
+                            assert_eq!(
+                                snapshot.accepts_escape(&EscapeClose {
+                                    generation: sent_generation,
+                                    epoch: sent_epoch
+                                }),
+                                active && generation == sent_generation && epoch == sent_epoch
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn label_commands_are_main_window_only() {
         for command in ["list", "captureTemplate", "test", "save", "delete"] {
@@ -1196,36 +1374,26 @@ mod regression_tests {
     }
 
     #[test]
-    fn react_and_dom_edit_blocks_do_not_overwrite_each_other() {
-        for dom_first in [false, true] {
-            let host = HostState::default();
-            host.input.lock().unwrap().focused = Some((MAIN.into(), 42));
-            let dom_clear = || host.set_editor(MAIN, EditorInput::default());
-            let react_open = || {
-                host.request_typing_in_input(MAIN, json!({"typing": true}))
-                    .unwrap()
-            };
-            if dom_first {
-                dom_clear();
-                react_open();
-            } else {
-                react_open();
-                dom_clear();
+    fn legacy_typing_signal_accepts_only_valid_main_window_payloads() {
+        let host = HostState::default();
+        for field in ["typing", "typingInInput"] {
+            for value in [true, false] {
+                assert!(
+                    host.request_typing_in_input(MAIN, json!({(field): value}))
+                        .is_ok()
+                );
+                for label in [PREVIEW, PAD] {
+                    assert!(
+                        host.request_typing_in_input(label, json!({(field):value}))
+                            .is_err()
+                    );
+                }
             }
-            assert_eq!(host.input.lock().unwrap().editor_blocks(), (true, false));
-            host.set_editor(
-                MAIN,
-                EditorInput {
-                    typing_in_input: false,
-                    ime: true,
-                },
-            );
-            host.request_typing_in_input(MAIN, json!({"typing": false}))
-                .unwrap();
-            assert_eq!(host.input.lock().unwrap().editor_blocks(), (false, true));
-            dom_clear();
-            assert_eq!(host.input.lock().unwrap().editor_blocks(), (false, false));
         }
+        assert!(
+            host.request_typing_in_input(MAIN, json!({"typing":"yes"}))
+                .is_err()
+        );
     }
 
     #[test]
@@ -1246,9 +1414,10 @@ mod regression_tests {
         let lease = port.acquire().unwrap();
         host.install_pad_hook(KeyboardHook::start(KeyboardActions::default()).unwrap())
             .unwrap();
+        let occupied = host.keyboard_status();
         assert_eq!(
-            json!(host.keyboard_status()),
-            json!({"enabled": false, "available": false})
+            json!(occupied),
+            json!({"enabled": false, "available": false, "revision": occupied.revision})
         );
         drop(lease);
         host.teardown_keyboard();
@@ -1257,9 +1426,11 @@ mod regression_tests {
             .unwrap();
         host.install_pad_hook(KeyboardHook::start(KeyboardActions::default()).unwrap())
             .unwrap();
+        let standby = host.keyboard_status();
+        assert!(standby.revision > occupied.revision);
         assert_eq!(
-            json!(host.keyboard_status()),
-            json!({"enabled": false, "available": true})
+            json!(standby),
+            json!({"enabled": false, "available": true, "revision": standby.revision})
         );
         assert_eq!(
             host.keyboard.lock().unwrap().as_ref().unwrap().mode(),
@@ -1267,6 +1438,468 @@ mod regression_tests {
         );
         host.teardown_keyboard();
         gateway.shutdown_drain().unwrap();
+    }
+
+    #[test]
+    fn first_mapped_key_on_pad_presentation_obeys_open_intent() {
+        use controller_port::{ManualInputChange, SwitchButton};
+        // 每种开窗意图、已有模式、首键与前台窗口组合都在浮窗变为可见的那一刻驱动输入。
+        for manual in [true, false] {
+            for already_enabled in [false, true] {
+                for (vk, button) in [(b'L', SwitchButton::A), (b'K', SwitchButton::B)] {
+                    for foreground in [0, 42] {
+                        let root = tempfile::tempdir().unwrap();
+                        let mut options =
+                            bdsp_core_gateway::GatewayOptions::new(root.path(), root.path());
+                        options.synthetic.enabled = true;
+                        let gateway = Arc::new(CoreGateway::new(options).unwrap());
+                        let host = HostState::default();
+                        host.attach_gateway(gateway.clone());
+                        gateway
+                            .request(
+                                "devices.connectEasyCon",
+                                json!({"port": bdsp_core_gateway::VIRTUAL_EASYCON_PORT}),
+                            )
+                            .unwrap();
+                        let (hook, mut input) = KeyboardHook::test_fixture();
+                        host.install_pad_hook(hook).unwrap();
+                        if already_enabled {
+                            host.keyboard
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .unwrap()
+                                .set_mode(ManualChannelState::Enabled)
+                                .unwrap();
+                        }
+                        let taps = gateway.controller_port().subscribe_manual_tap();
+                        host.present_pad(manual, || Ok(()), |()| {
+                            let expect_input = manual || already_enabled;
+                            for pressed in [true, false] {
+                                assert_eq!(input.edge(vk, pressed, foreground), expect_input,
+                                    "manual={manual}, already_enabled={already_enabled}, vk={vk}, foreground={foreground}, pressed={pressed}");
+                                if expect_input {
+                                    let tap = taps.recv_timeout(Duration::from_secs(1)).unwrap();
+                                    assert_eq!(tap.edge.change, ManualInputChange::Button {button, pressed});
+                                }
+                            }
+                        }).unwrap();
+                        assert_eq!(host.keyboard_status().enabled, manual || already_enabled);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn first_key_during_pad_creation_reaches_serial_before_show() {
+        use controller_port::{ManualInputChange, MockEasyConTransport, SwitchButton};
+        // 可控的 prepare 代表 WebView2 创建和定位。在它返回前检验实体边沿的串口回执。
+        for manual in [true, false] {
+            for vk in [b'L', b'K'] {
+                for release_in_prepare in [false, true] {
+                    let host = HostState::default();
+                    let port = ControllerPort::new();
+                    port.connect_with("COM-test", Box::new(MockEasyConTransport::new()))
+                        .unwrap();
+                    *host.controller.lock().unwrap() = Some(port.clone());
+                    let (hook, mut input) = KeyboardHook::test_fixture();
+                    host.install_pad_hook(hook).unwrap();
+                    let taps = port.subscribe_manual_tap();
+                    let mut edge = |pressed| {
+                        assert_eq!(
+                            input.edge(vk, pressed, 0),
+                            manual,
+                            "manual={manual}, vk={vk}, release_in_prepare={release_in_prepare}, pressed={pressed}"
+                        );
+                    };
+                    let expect_written = |pressed| {
+                        if manual {
+                            let tap = taps.recv_timeout(Duration::from_secs(1)).unwrap();
+                            assert_eq!(
+                                tap.edge.change,
+                                ManualInputChange::Button {
+                                    button: if vk == b'L' {
+                                        SwitchButton::A
+                                    } else {
+                                        SwitchButton::B
+                                    },
+                                    pressed
+                                }
+                            );
+                        }
+                    };
+                    let mut visible = false;
+                    host.present_pad(
+                        manual,
+                        || {
+                            edge(true);
+                            if release_in_prepare {
+                                edge(false);
+                            }
+                            expect_written(true);
+                            if release_in_prepare {
+                                expect_written(false);
+                            }
+                            Ok(())
+                        },
+                        |()| visible = true,
+                    )
+                    .unwrap();
+                    assert!(visible);
+                    if !release_in_prepare {
+                        edge(false);
+                        expect_written(false);
+                    }
+                    assert!(taps.try_recv().is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opening_boundary_keeps_first_tap_and_diagnostics_in_its_generation() {
+        use controller_port::{ManualInputChange, SwitchButton, SwitchReport};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut options = bdsp_core_gateway::GatewayOptions::new(root.path(), root.path());
+        options.synthetic.enabled = true;
+        let gateway = Arc::new(CoreGateway::new(options).unwrap());
+        gateway
+            .request(
+                "devices.connectEasyCon",
+                json!({"port": bdsp_core_gateway::VIRTUAL_EASYCON_PORT}),
+            )
+            .unwrap();
+        let host = HostState::default();
+        host.attach_gateway(gateway.clone());
+        let taps = gateway.controller_port().subscribe_manual_tap();
+
+        // 首轮是原反例，随后枚举不同前台和开窗阶段。每轮先完成写入，再继续开窗流程。
+        for (index, (phase, foreground, vk, button)) in [
+            (0, 0, b'L', SwitchButton::A),
+            (0, 42, b'K', SwitchButton::B),
+            (1, 0, b'K', SwitchButton::B),
+            (2, 42, b'L', SwitchButton::A),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let generation = index as u64 + 1;
+            host.pad_generation.store(generation, Ordering::Release);
+            let (hook, input) = KeyboardHook::test_fixture();
+            host.install_pad_hook(hook).unwrap();
+            let input = std::cell::RefCell::new(input);
+            let tap_at = |stage| {
+                if phase == stage {
+                    gateway.gamepad_input(generation - 1, "hookBlockedUi");
+                    gateway.gamepad_input(generation, "hookAccepted");
+                    gateway.gamepad_input(generation + 1, "hookBlockedUi");
+                    for pressed in [true, false] {
+                        assert!(input.borrow_mut().edge(vk, pressed, foreground));
+                        let tap = taps.recv_timeout(Duration::from_secs(1)).unwrap();
+                        assert_eq!(
+                            tap.edge.change,
+                            ManualInputChange::Button { button, pressed }
+                        );
+                        assert_eq!(
+                            tap.report.buttons,
+                            if pressed { vec![button] } else { vec![] }
+                        );
+                        if !pressed {
+                            assert_eq!(tap.report, SwitchReport::NEUTRAL);
+                        }
+                    }
+                }
+            };
+            host.present_pad_with(
+                true,
+                || {
+                    tap_at(1);
+                    Ok(())
+                },
+                |()| tap_at(2),
+                || tap_at(0),
+            )
+            .unwrap();
+            host.teardown_keyboard();
+            gateway.gamepad_closed(generation);
+        }
+        let logs = gateway.request("logs.query", json!({"limit": 50})).unwrap();
+        gateway.shutdown_drain().unwrap();
+        let mut rows: Vec<_> = logs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| &row["context"])
+            .filter(|ctx| ctx["event"].as_str().is_some_and(|e| e.starts_with("pad.")))
+            .map(|ctx| {
+                if ctx["event"] == "pad.open" {
+                    assert_eq!(ctx["manualState"], "enabled");
+                } else if ctx["event"] == "pad.input" {
+                    assert_eq!(ctx["stage"], "hookAccepted");
+                }
+                (
+                    ctx["padGeneration"].as_str().unwrap().to_owned(),
+                    ctx["event"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        rows.sort();
+        let expected: Vec<_> = (1..=4)
+            .flat_map(|generation| {
+                ["pad.firstWrite", "pad.input", "pad.open"]
+                    .map(|event| (generation.to_string(), event.to_owned()))
+            })
+            .collect();
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn failed_pad_creation_rolls_back_only_its_own_activation() {
+        use controller_port::{MockEasyConTransport, SwitchReport};
+        for already_enabled in [false, true] {
+            for replaced in [false, true] {
+                let host = HostState::default();
+                let port = ControllerPort::new();
+                let wire = MockEasyConTransport::new();
+                port.connect_with("COM-test", Box::new(wire.clone()))
+                    .unwrap();
+                *host.controller.lock().unwrap() = Some(port.clone());
+                let (hook, mut input) = KeyboardHook::test_fixture();
+                host.install_pad_hook(hook).unwrap();
+                if already_enabled {
+                    host.keyboard
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .set_mode(ManualChannelState::Enabled)
+                        .unwrap();
+                }
+                let taps = port.subscribe_manual_tap();
+                let mut reports_at_press = 0;
+                assert!(
+                    host.present_pad(
+                        true,
+                        || {
+                            assert!(input.edge(b'L', true, 0));
+                            taps.recv_timeout(Duration::from_secs(1)).unwrap();
+                            reports_at_press = wire.reports().len();
+                            if replaced {
+                                host.pad_generation.fetch_add(1, Ordering::AcqRel);
+                            }
+                            Err("建窗失败".into())
+                        },
+                        |()| panic!("失败不得显示")
+                    )
+                    .is_err()
+                );
+                assert_eq!(host.keyboard_status().enabled, already_enabled || replaced);
+                if !already_enabled && !replaced {
+                    assert!(wire.wait_for_reports(
+                        reports_at_press + 1,
+                        std::time::Instant::now() + Duration::from_secs(1)
+                    ));
+                    assert_eq!(wire.reports().last(), Some(&SwitchReport::NEUTRAL));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "交互桌面上创建真实 WebView2 浮窗；显式运行，键盘边沿仅进入本测试线程"]
+    fn real_pad_dispatches_to_wire_and_closes_hwnd_twice() {
+        verify_pad_foreground(false);
+    }
+
+    #[test]
+    #[ignore = "需要 Windows 交互桌面验证系统实际前台为主窗、预览窗"]
+    fn actual_foreground_pad_dispatches_from_main_and_preview() {
+        verify_pad_foreground(true);
+    }
+
+    fn verify_pad_foreground(use_desktop: bool) {
+        use ::windows::Win32::{
+            Foundation::HWND,
+            UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow},
+        };
+        use controller_port::{MockEasyConTransport, SwitchButton, SwitchReport};
+        use std::sync::mpsc;
+
+        let mut context = tauri::generate_context!();
+        context.config_mut().identifier =
+            format!("org.xiaoyubook.pad-dispatch-test-{}", std::process::id());
+        let app = tauri::Builder::default()
+            .any_thread()
+            .manage(HostState::default())
+            .on_window_event(windows::handle_event)
+            .build(context)
+            .unwrap();
+        let wire = MockEasyConTransport::new();
+        let port = ControllerPort::new();
+        port.connect_with("COM-mock", Box::new(wire.clone()))
+            .unwrap();
+        *app.state::<HostState>().controller.lock().unwrap() = Some(port);
+        let app_handle = app.handle().clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for round in 1..=2 {
+                    let (open_tx, open_rx) = mpsc::channel();
+                    let main = app_handle.clone();
+                    app_handle
+                        .run_on_main_thread(move || {
+                            let host = main.state::<HostState>();
+                            let foreground_window = if round == 1 {
+                                Windows::create_main(&main)
+                            } else {
+                                host.windows.show_preview(&main)
+                            }
+                            .map_err(error)
+                            .and_then(|window| {
+                                if use_desktop {
+                                    window.set_focus().map_err(error)?;
+                                }
+                                window.hwnd().map(|h| h.0 as isize).map_err(error)
+                            });
+                            let result = foreground_window.and_then(|expected| {
+                                host.request_typing_in_input(MAIN, json!({"typing":true}))
+                                    .map_err(error)?;
+                                host.open_pad_with(&main, true, KeyboardHook::test_dispatcher)
+                                    .and_then(|status| {
+                                        let pad = main.get_webview_window(PAD).ok_or("缺少浮窗")?;
+                                        let hwnd = pad.hwnd().map_err(error)?.0 as isize;
+                                        let input = host
+                                            .keyboard
+                                            .lock()
+                                            .unwrap()
+                                            .as_ref()
+                                            .unwrap()
+                                            .test_input();
+                                        Ok((status.enabled, hwnd, input, expected))
+                                    })
+                            });
+                            let _ = open_tx.send(result);
+                        })
+                        .unwrap();
+                    let (enabled, hwnd, mut input, expected) = open_rx
+                        .recv_timeout(Duration::from_secs(15))
+                        .unwrap()
+                        .unwrap();
+                    let exists = || unsafe { IsWindow(Some(HWND(hwnd as *mut _))).as_bool() };
+                    assert!(enabled && exists());
+                    // 受控验收使用已构建的真实 HWND 覆盖主窗和浮窗条件，交互验收另读 USER32。
+                    let expected = if round == 2 && !use_desktop {
+                        hwnd
+                    } else {
+                        expected
+                    };
+                    let sample = || {
+                        if use_desktop {
+                            unsafe { GetForegroundWindow().0 as isize }
+                        } else {
+                            expected
+                        }
+                    };
+                    let activation_deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    while sample() != expected && std::time::Instant::now() < activation_deadline {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    assert_eq!(
+                        sample(),
+                        expected,
+                        "第 {round} 轮需要交互桌面把测试窗口设为前台"
+                    );
+                    let offset = wire.reports().len();
+                    assert!(!input.enqueue_in_foreground(b'P', true, sample));
+                    assert!(!input.enqueue_in_foreground(b'P', false, sample));
+                    assert!(input.enqueue_in_foreground(b'L', true, sample));
+                    assert!(input.enqueue_in_foreground(b'L', true, sample));
+                    assert!(input.enqueue_in_foreground(b'L', false, sample));
+                    // 原版绑定也接管重复松开，但实际仅写出一次中立。
+                    assert!(input.enqueue_in_foreground(b'L', false, sample));
+                    assert!(wire.wait_for_reports(
+                        offset + 2,
+                        std::time::Instant::now() + Duration::from_secs(2)
+                    ));
+                    assert_eq!(
+                        &wire.reports()[offset..],
+                        &[
+                            SwitchReport {
+                                buttons: vec![SwitchButton::A],
+                                ..SwitchReport::NEUTRAL
+                            },
+                            SwitchReport::NEUTRAL
+                        ]
+                    );
+                    assert_eq!(sample(), expected, "第 {round} 轮 Esc 前的真实前台");
+                    assert!(input.enqueue_in_foreground(0x1b, true, sample));
+                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    while exists() || app_handle.get_webview_window(PAD).is_some() {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "第 {round} 轮 Esc 未销毁浮窗"
+                        );
+                        thread::yield_now();
+                    }
+                    eprintln!(
+                        "round={round} desktop_sample={use_desktop} foreground={expected:#x} hwnd={hwnd:#x} simulated_wire=A,neutral destroyed=true"
+                    );
+                }
+            }));
+            app_handle.exit(0);
+            let _ = tx.send(result);
+        });
+        app.run_return(|_, event| {
+            if let tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } = event
+            {
+                api.prevent_exit();
+            }
+        });
+        worker.join().unwrap();
+        if let Err(err) = rx.recv().unwrap() {
+            std::panic::resume_unwind(err);
+        }
+    }
+
+    #[test]
+    fn unavailable_controller_never_presents_a_manual_window() {
+        let host = HostState::default();
+        let port = ControllerPort::new();
+        *host.controller.lock().unwrap() = Some(port.clone());
+        let (hook, _) = KeyboardHook::test_fixture();
+        host.install_pad_hook(hook).unwrap();
+        for leased in [false, true] {
+            let _lease = leased.then(|| {
+                let mock = controller_port::MockEasyConTransport::new();
+                port.connect_with("COM-test", Box::new(mock)).unwrap();
+                port.acquire().unwrap()
+            });
+            for payload in [
+                json!({}),
+                json!({"enableKeyboard":true}),
+                json!({"enableKeyboard":false}),
+            ] {
+                let open: OpenGamepad = payload_as(payload).unwrap();
+                let mut prepared = false;
+                let mut visible = false;
+                let result = host.present_pad(
+                    open.enable_keyboard,
+                    || {
+                        prepared = true;
+                        Ok(())
+                    },
+                    |()| visible = true,
+                );
+                assert_eq!(prepared, !open.enable_keyboard);
+                assert_eq!(result.is_err(), open.enable_keyboard);
+                assert_eq!(visible, !open.enable_keyboard);
+                assert!(!host.keyboard_status().enabled);
+            }
+        }
     }
 
     #[test]

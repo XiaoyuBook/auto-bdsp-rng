@@ -89,6 +89,67 @@ describe('Tauri 宿主适配器', () => {
     expect(receive).toHaveBeenCalledTimes(4);
   });
 
+  it.each(['快照前', '快照后', '再次读取期间'] as const)('浮窗最终呈现宿主当前键盘状态：切换发生于%s', async timing => {
+    const states = [{ enabled: true, available: true }, { enabled: false, available: true }, { enabled: false, available: false }];
+    const event = (state: typeof states[number]): BackendEvent => ({ type: 'controller.keyboard', state });
+    for (const previous of states) for (const next of states.filter(value => value !== previous)) {
+      const h = host();
+      let current = previous;
+      let reads = 0;
+      h.invoke.mockImplementation(async command => {
+        expect(command).toBe('host_snapshot');
+        reads++;
+        if (reads === 1 && timing !== '快照后') {
+          h.send(event(previous)); // 在权威快照采样前收到的旧广播。
+          current = next;
+        }
+        const captured = current;
+        if (reads === 1 && timing === '快照后') { current = next; h.send(event(next)); }
+        if (reads === 2 && timing === '再次读取期间') { current = previous; h.send(event(previous)); }
+        return snapshot({ events: [hello, event(captured)] });
+      });
+      const original = getState();
+      const off = connectBackend(new TauriBackend(h.runtime));
+      try {
+        h.registration.resolve(h.off);
+        await new Promise(resolve => setTimeout(resolve, 0)); // 同步与所有已就绪 IPC 回执处理完成。
+        expect(getState().controllerKeyboard, JSON.stringify({ previous, next, timing })).toEqual(current);
+        expect(reads).toBe(2); // 无序号旧格式发生冲突时至多补读一次。
+        h.send(event(next));
+        expect(getState().controllerKeyboard).toEqual(next);
+        h.send(event(previous));
+        expect(getState().controllerKeyboard).toEqual(previous);
+      } finally { off(); setState(() => original); }
+    }
+  });
+
+  it.each([1, 2, 16])('键盘连续切换 %i 次时首个快照即完成初始化', async changes => {
+    const h = host();
+    const unresolved = deferred<TauriSnapshot>();
+    const receive = vi.fn();
+    const event = (revision: number) => ({ type: 'controller.keyboard' as const,
+      state: { enabled: revision % 2 === 1, available: true, revision } });
+    let reads = 0;
+    h.invoke.mockImplementation(async () => {
+      if (++reads > changes) return unresolved.promise;
+      h.send(event(reads + 1)); // 每次读取快照之后、回执之前都发生新的切换。
+      return snapshot({ events: [hello, event(reads)] });
+    });
+    const off = new TauriBackend(h.runtime).subscribe(receive);
+    try {
+      h.registration.resolve(h.off);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(receive.mock.calls.flat()).toContainEqual(hello);
+      expect(reads).toBe(1);
+      expect(receive.mock.lastCall?.[0]).toEqual(event(2));
+      for (let n = 0; n < changes; n++) {
+        h.send(event(n + 3));
+        h.send(event(n + 2)); // 较晚到达的旧广播也不能倒退指示状态。
+        expect(receive.mock.lastCall?.[0]).toEqual(event(n + 3));
+      }
+    } finally { off(); unresolved.resolve(snapshot()); }
+  });
+
   it('快照和实时事件都不让原帧通告覆盖 /live，仍传递清屏和非实时源画面', async () => {
     const h = host();
     const frame = { frameId: '2', sourceId: '17', ts: 0, sourceWidth: 2, sourceHeight: 2, url: '' };

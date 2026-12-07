@@ -5442,9 +5442,11 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-notification",
  "tauri-plugin-opener",
+ "tauri-runtime-wry",
  "tempfile",
  "video_hub",
  "vision_ops",
+ "webview2-com",
  "windows",
  "zeroize",
 ]

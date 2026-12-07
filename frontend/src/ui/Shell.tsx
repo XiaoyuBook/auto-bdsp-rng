@@ -392,10 +392,11 @@ function EasyConPanel() {
             : <button className="btn primary" disabled={busy || !port} onClick={() => act(() => api().request('devices.connectEasyCon', { port }))}>{busy && <Spinner />}连接</button>}
           {(connected || easycon.port || easycon.status === 'error') && <button className="btn" disabled={busy || (!port && !easycon.port)} onClick={() => act(() => api().request('devices.reconnectEasyCon', port && changed ? { port } : {}))}>{connected && changed && port ? '切换串口' : '重连'}</button>}
         </div>
+        {isTauri && connected && <small className="dim">启用后，其他软件中的映射键也会控制手柄。左键点浮窗可暂停，按 Esc 可退出控制。</small>}
         {easycon.busyBy && <div className="callout"><I.info s={14} />正在运行{easycon.busyBy === 'editor' ? '脚本页的脚本' : easycon.busyBy === 'hunt' ? '定点任务脚本' : '任务脚本'}</div>}
       </div>
       <div className="menu" style={{ borderTop: '1px solid var(--line)' }}>
-        <button disabled={!connected} onClick={() => { toggleVirtualPad(); setUi({ popover: null }); }}><I.pad s={15} />{pad ? '关闭虚拟手柄' : '打开虚拟手柄'}<small>Esc 切换</small></button>
+        <button disabled={!connected} onClick={() => { setUi({ popover: null }); toggleVirtualPad(); }}><I.pad s={15} />{pad ? '关闭虚拟手柄' : '打开虚拟手柄'}<small>{isTauri ? '全局映射键' : 'Esc 切换'}</small></button>
         <button onClick={() => setUi({ modal: 'keymap', popover: null })}><I.sliders s={15} />按键映射</button>
         {recording !== 'off' && <button disabled={pending} onClick={() => act(() => api().request('scripts.record', { action: 'stop' }))}><I.rec s={12} className="bad-t" />停止录制</button>}
         <button onClick={() => navigate('script')}><I.code s={15} />打开脚本</button>
@@ -695,12 +696,12 @@ export function ScaleModal() {
   );
 }
 
-/** 对齐 PySide6 `DEFAULT_KEY_MAPPING` 的默认键位表。 */
+/** 与原生 EasyCon KeyMappingConfig 对齐，使用独立的小键盘加减键。 */
 export const DEFAULT_KEYMAP: Record<string, string> = {
   l: 'A', k: 'B', i: 'X', j: 'Y',
   g: 'L', t: 'R', f: 'ZL', r: 'ZR',
   q: 'LCLICK', e: 'RCLICK',
-  '+': 'PLUS', '-': 'MINUS',
+  numpadadd: 'PLUS', numpadsubtract: 'MINUS',
   z: 'CAPTURE', c: 'HOME',
   w: 'LS_UP', s: 'LS_DOWN', a: 'LS_LEFT', d: 'LS_RIGHT',
   arrowup: 'RS_UP', arrowdown: 'RS_DOWN', arrowleft: 'RS_LEFT', arrowright: 'RS_RIGHT',
@@ -717,8 +718,23 @@ const KEYMAP_CONTROLS: ReadonlyArray<readonly [string, string]> = [
   ['UP', '十字 ↑'], ['DOWN', '十字 ↓'], ['LEFT', '十字 ←'], ['RIGHT', '十字 →'],
 ];
 
+// WebView 的 key 将主键盘和小键盘的加减号混为一谈，Tauri 按物理键分别保存。
+export function padBindingName(event: Pick<KeyboardEvent, 'key' | 'code'>): string {
+  switch (event.code) {
+    case 'NumpadAdd': return 'numpadadd';
+    case 'NumpadSubtract': return 'numpadsubtract';
+    case 'Equal': return 'oemplus';
+    case 'Minus': return 'oemminus';
+    default: return event.key.toLowerCase();
+  }
+}
+
 function formatKeyName(key: string): string {
   switch (key) {
+    case 'numpadadd': return '小键盘 +';
+    case 'numpadsubtract': return '小键盘 −';
+    case 'oemplus': return '主键盘 = / +';
+    case 'oemminus': return '主键盘 −';
     case 'arrowup': return '↑';
     case 'arrowdown': return '↓';
     case 'arrowleft': return '←';
@@ -729,6 +745,13 @@ function formatKeyName(key: string): string {
 }
 
 export function KeymapModal() {
+  const active = useStore(s => s.controllerKeyboard?.enabled === true);
+  if (isTauri && active) {
+    return <Modal title="按键映射" onClose={() => setUi({ modal: null })} width={500}>
+      <p>虚拟手柄正在使用键盘。切换到待机后即可修改映射。</p>
+      <button className="btn primary" aria-label="切换到待机" onClick={() => syncControllerKeyboard(false).catch((err: unknown) => toast(errorText(err), 'error'))}>切换到待机</button>
+    </Modal>;
+  }
   return isDesktop ? <DesktopKeymapModal /> : <SampleKeymapModal />;
 }
 
@@ -756,9 +779,16 @@ function DesktopKeymapModal() {
     } catch (err) { setError(errorText(err)); }
     finally { setSaving(false); }
   };
+  const restore = () => {
+    setError('');
+    setSelected(null);
+    // 旧 Electron 的配置使用符号键名；Tauri 新配置按原生 EasyCon 区分小键盘。
+    const { numpadadd, numpadsubtract, ...keys } = DEFAULT_KEYMAP;
+    setMapping(isTauri ? { ...DEFAULT_KEYMAP } : { ...keys, '+': numpadadd, '-': numpadsubtract });
+  };
   return <Modal title="按键映射" onClose={() => setUi({ modal: null })} width={500}
     footer={<>
-      <button className="btn ghost" disabled={!mapping || saving} onClick={() => { setError(''); setSelected(null); setMapping({ ...DEFAULT_KEYMAP }); }}>恢复默认</button>
+      <button className="btn ghost" disabled={!mapping || saving} onClick={restore}>恢复默认</button>
       <button className="btn primary" disabled={!mapping || saving} onClick={save}>保存映射</button>
     </>}>
     <p className="dim" style={{ marginTop: 0 }}>选择手柄按键，再按要绑定的键盘键。</p>
@@ -771,7 +801,7 @@ function DesktopKeymapModal() {
           <button className="btn sm grow" aria-label={`绑定 ${button}`} onClick={() => setSelected(button)} onKeyDown={(event) => {
             if (selected !== button || event.key === 'Escape' || event.ctrlKey || event.altKey || event.metaKey || ['Control', 'Shift', 'Alt', 'Meta', 'Tab'].includes(event.key)) return;
             event.preventDefault();
-            const key = event.key.toLowerCase();
+            const key = isTauri ? padBindingName(event) : event.key.toLowerCase();
             setMapping({ ...remove(), [key]: button });
             setSelected(null);
           }}>{label} · {selected === button ? '按键…' : assigned.join(' / ') || '未绑定'}</button>
@@ -788,7 +818,7 @@ function SampleKeymapModal() {
     ['L', 'G'], ['R', 'T'], ['ZL', 'F'], ['ZR', 'R'],
     ['左摇杆按下', 'Q'], ['右摇杆按下', 'E'],
     ['左摇杆', 'W A S D'], ['右摇杆', '↑ ↓ ← →'],
-    ['+', '+'], ['−', '-'], ['截图', 'Z'], ['HOME', 'C'],
+    ['+', '小键盘 +'], ['−', '小键盘 −'], ['截图', 'Z'], ['HOME', 'C'],
     ['十字键', '默认未绑定'],
   ];
   return (
@@ -825,7 +855,7 @@ export function resolveSampleSticks(held: Iterable<string>): Record<'LS' | 'RS',
   };
 }
 
-/** 虚拟手柄控制桥：桌面版由独立透明置顶窗口渲染，主窗保留键盘与失焦释放逻辑；样例模式在页内渲染同款 100×100 Joy-Con。 */
+/** Tauri 的输入由全局钩子处理。Electron 主窗转发前台按键，浏览器样例在页内渲染同款手柄。 */
 export function VirtualPad() {
   const on = useStore((s) => s.ui.pad);
   const connected = useStore((s) => s.connected);
@@ -834,15 +864,6 @@ export function VirtualPad() {
   const occupied = useStore(controllerOccupied);
   const deviceConnected = useStore((s) => s.devices.easycon.status === 'connected');
   const keyboard = useStore((s) => s.controllerKeyboard);
-  const blockTyping = useStore(s => Boolean(s.ui.modal || s.ui.popover || s.framing));
-  const pendingEditorState = useRef(Promise.resolve());
-  useEffect(() => {
-    if (!isTauri || !connected) return;
-    // DOM 焦点和输入法由宿主探针独立报告。React 只上报自己的模态状态。
-    pendingEditorState.current = pendingEditorState.current
-      .then(() => api().request('controller.setTypingInInput', { typing: blockTyping }))
-      .catch(() => {});
-  }, [blockTyping, connected]);
   useEffect(() => {
     if (!connected) return;
     void syncControllerKeyboard().catch((err: unknown) => toast(errorText(err), 'error'));
@@ -914,7 +935,7 @@ export function VirtualPad() {
     if (!active) releaseInputs('key-');
   }, [active, occupied, deviceConnected]);
   useEffect(() => {
-    // Windows 钩子是 Tauri 窗口唯一的游戏键来源，也处理 Esc 和 Ctrl+Esc。
+    // Tauri 的游戏键由 Windows 宿主分发，本地窗口脚本负责拦住映射键的默认输入。
     if (isTauri) return;
     const down = (event: KeyboardEvent) => {
       const state = getState();
@@ -925,7 +946,7 @@ export function VirtualPad() {
       const target = event.target instanceof Element ? event.target : null;
       if (target?.closest('input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable]:not([contenteditable=false])')) return;
       if (target?.closest('button, input[type=checkbox], input[type=radio]') && (event.key === ' ' || event.key === 'Enter')) return;
-      const key = (isDesktop ? state.keymap : PAD_KEYS)?.[event.key.toLowerCase()];
+      const key = isDesktop ? state.keymap?.[event.key.toLowerCase()] : PAD_KEYS[padBindingName(event)];
       if (!key) return;
       event.preventDefault();
       press(`key-${event.code}`, key);

@@ -3,15 +3,16 @@
 use tauri_shell::host::windows::{apply_pad_native_window_styles, pad_window_spec};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, RECT},
         Graphics::Dwm::{
             DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
             DWMWCP_DONOTROUND, DwmGetWindowAttribute,
         },
         UI::WindowsAndMessaging::{
             AppendMenuW, CreateMenu, CreateWindowExW, DestroyMenu, DestroyWindow, GWL_EXSTYLE,
-            GetMenu, GetWindowLongPtrW, HMENU, MF_STRING, WINDOW_EX_STYLE, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_POPUP,
+            GWL_STYLE, GetClientRect, GetMenu, GetWindowLongPtrW, GetWindowRect, HMENU, MF_STRING,
+            WS_EX_ACCEPTFILES, WS_EX_CLIENTEDGE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW, WS_POPUP,
         },
     },
     core::PCWSTR,
@@ -73,10 +74,10 @@ fn real_win32_pad_styles_strip_menu_set_ex_style_and_disable_dwm_frame() {
         AppendMenuW(menu, MF_STRING, 1, PCWSTR::from_raw(menu_label.as_ptr()))
             .expect("追加临时菜单项");
         let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE | WS_EX_ACCEPTFILES,
             PCWSTR::from_raw(class_name.as_ptr()),
             PCWSTR::from_raw(title.as_ptr()),
-            WS_POPUP,
+            WS_OVERLAPPEDWINDOW,
             0,
             0,
             100,
@@ -94,7 +95,23 @@ fn real_win32_pad_styles_strip_menu_set_ex_style_and_disable_dwm_frame() {
     // SAFETY: `guard.hwnd` 为本测试线程拥有的有效窗口句柄。
     assert!(!unsafe { GetMenu(guard.hwnd) }.is_invalid());
 
-    apply_pad_native_window_styles(guard.hwnd).expect("应用悬浮手柄原生样式");
+    let bounds = |get_rect: unsafe fn(HWND, *mut RECT) -> windows::core::Result<()>| {
+        let mut rect = RECT::default();
+        // SAFETY: 测试拥有窗口，rect 在调用期间可写。
+        unsafe { get_rect(guard.hwnd, &mut rect).unwrap() };
+        (rect.right - rect.left, rect.bottom - rect.top)
+    };
+    let original_size = bounds(GetWindowRect);
+    assert_ne!(
+        original_size,
+        bounds(GetClientRect),
+        "对照窗口确实含有非客户区"
+    );
+    for _ in 0..2 {
+        apply_pad_native_window_styles(guard.hwnd).expect("首次显示与重开都使用同一组样式");
+        assert_eq!(original_size, bounds(GetWindowRect));
+        assert_eq!(original_size, bounds(GetClientRect), "外框须全部属于客户区");
+    }
 
     // SAFETY: 查询刚设置完属性的同一有效 HWND。
     unsafe {
@@ -102,7 +119,23 @@ fn real_win32_pad_styles_strip_menu_set_ex_style_and_disable_dwm_frame() {
             GetMenu(guard.hwnd).is_invalid(),
             "悬浮手柄 HWND 不得残留原生菜单栏"
         );
+        let style = GetWindowLongPtrW(guard.hwnd, GWL_STYLE) as u32;
+        assert_eq!(
+            style & WS_OVERLAPPEDWINDOW.0,
+            0,
+            "不得留下系统标题、按钮或缩放框"
+        );
+        assert_ne!(style & WS_POPUP.0, 0);
         let ex_style = GetWindowLongPtrW(guard.hwnd, GWL_EXSTYLE);
+        assert_eq!(
+            ex_style & (WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE).0 as isize,
+            0
+        );
+        assert_ne!(
+            ex_style & WS_EX_ACCEPTFILES.0 as isize,
+            0,
+            "保留无关扩展样式"
+        );
         assert_ne!(
             ex_style & WS_EX_NOACTIVATE.0 as isize,
             0,

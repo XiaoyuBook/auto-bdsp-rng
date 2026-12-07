@@ -3,5 +3,5 @@
   "identifier": "host-windows",
   "description": "本地三个窗口只订阅宿主事件。插件操作由宿主命令校验与代办。",
   "windows": ["main", "preview", "pad"],
-  "permissions": ["allow-host-request", "allow-host-input", "allow-host-snapshot", "core:event:allow-listen", "core:event:allow-unlisten"]
+  "permissions": ["allow-host-request", "allow-host-input", "allow-host-pad-capture-state", "allow-host-snapshot", "core:event:allow-listen", "core:event:allow-unlisten"]
 }

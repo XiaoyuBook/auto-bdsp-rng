@@ -4,9 +4,7 @@ use std::{
 };
 
 use controller_port::{ControllerPort, ManualChannelState, MockEasyConTransport, NeutralReceipt};
-use tauri_shell::host::keyboard_hook::{
-    InputBlock, KeyboardActions, KeyboardHook, KeyboardHookError,
-};
+use tauri_shell::host::keyboard_hook::{KeyboardActions, KeyboardHook, KeyboardHookError, Keymap};
 
 #[test]
 fn real_win32_hook_initializes_releases_and_reinstalls() {
@@ -29,13 +27,13 @@ fn real_win32_hook_initializes_releases_and_reinstalls() {
     let transport = MockEasyConTransport::new();
     port.connect_with("COM-hook-test", Box::new(transport.clone()))
         .unwrap();
+    // 真实桌面只验证待机、卸载和重装；全局映射及 Esc 由合成的原生边沿覆盖。
+    hook.set_keymap(Keymap::from_bindings(&Default::default()).unwrap());
     hook.attach(Some(port.clone()));
-    hook.set_block(InputBlock::Typing, true);
-    hook.set_block(InputBlock::Ime, true);
-    hook.set_mode(ManualChannelState::Enabled).unwrap();
+    hook.set_mode(ManualChannelState::Standby).unwrap();
     assert_eq!(
         mode_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        ManualChannelState::Enabled
+        ManualChannelState::Standby
     );
     assert_eq!(port.output().manual_state, ManualChannelState::Standby);
 
@@ -44,13 +42,7 @@ fn real_win32_hook_initializes_releases_and_reinstalls() {
         lease.release_with_deadline(Instant::now() + Duration::from_secs(2)),
         NeutralReceipt::SerialWrite { .. }
     ));
-    hook.set_block(InputBlock::Typing, false);
-    hook.set_block(InputBlock::Ime, false);
     assert_eq!(hook.mode(), ManualChannelState::Standby);
-    assert_eq!(
-        mode_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        ManualChannelState::Standby
-    );
 
     drop(hook);
     // 分发线程已退出（最后一个回调发送方也销毁），原生线程则可再次安装。

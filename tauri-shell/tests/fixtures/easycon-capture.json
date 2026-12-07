@@ -1,0 +1,37 @@
+{
+  "provenance": {
+    "repository": "third_party/EasyCon",
+    "version": "1.6.3",
+    "vendoredGitTree": "4100f76a528db4926004c11b695d4fb2333caa4b",
+    "dispatch": "src/EasyCon.WinInput/LowLevelKeyboard.cs (HookCallback, KeyEvent, RegisterKeyEvent)",
+    "binding": "src/EasyCon.WinInput/KeyBinder.cs (RegisterKey Action overload)",
+    "escape": "src/EasyCon2/App/EasyConForm.cs (active Escape down hides and consumes, up passes)",
+    "method": "C# reference output. Each row starts enabled with L and K bound. The fixture compiled the original dispatch and binding method bodies and simulated the Escape action with an in-memory state change. CallNextHookEx returned 0 in the fixture. Each row invokes the callback directly for down, repeat and up."
+  },
+  "cases": [
+    {"vk": 76, "sys": false, "flags": [0, 0, 128], "down": [true, true, false], "consumed": [true, true, true], "actions": ["down", "up"]},
+    {"vk": 76, "sys": false, "flags": [16, 16, 144], "down": [true, true, false], "consumed": [true, true, true], "actions": ["down", "up"]},
+    {"vk": 76, "sys": true, "flags": [32, 32, 160], "down": [true, true, false], "consumed": [true, true, true], "actions": ["down", "up"]},
+    {"vk": 76, "sys": true, "flags": [48, 48, 176], "down": [true, true, false], "consumed": [true, true, true], "actions": ["down", "up"]},
+    {"vk": 75, "sys": false, "flags": [0, 0, 128], "down": [true, true, false], "consumed": [true, true, true], "actions": ["down", "up"]},
+    {"vk": 75, "sys": false, "flags": [16, 16, 144], "down": [true, true, false], "consumed": [true, true, true], "actions": ["down", "up"]},
+    {"vk": 75, "sys": true, "flags": [32, 32, 160], "down": [true, true, false], "consumed": [true, true, true], "actions": ["down", "up"]},
+    {"vk": 75, "sys": true, "flags": [48, 48, 176], "down": [true, true, false], "consumed": [true, true, true], "actions": ["down", "up"]},
+    {"vk": 80, "sys": false, "flags": [0, 0, 128], "down": [true, true, false], "consumed": [false, false, false], "actions": []},
+    {"vk": 80, "sys": false, "flags": [16, 16, 144], "down": [true, true, false], "consumed": [false, false, false], "actions": []},
+    {"vk": 80, "sys": true, "flags": [32, 32, 160], "down": [true, true, false], "consumed": [false, false, false], "actions": []},
+    {"vk": 80, "sys": true, "flags": [48, 48, 176], "down": [true, true, false], "consumed": [false, false, false], "actions": []},
+    {"vk": 27, "sys": false, "flags": [0, 0, 128], "down": [true, true, false], "consumed": [true, true, false], "actions": ["close"]},
+    {"vk": 27, "sys": false, "flags": [16, 16, 144], "down": [true, true, false], "consumed": [true, true, false], "actions": ["close"]},
+    {"vk": 27, "sys": true, "flags": [32, 32, 160], "down": [true, true, false], "consumed": [true, true, false], "actions": ["close"]},
+    {"vk": 27, "sys": true, "flags": [48, 48, 176], "down": [true, true, false], "consumed": [true, true, false], "actions": ["close"]},
+    {"vk": 229, "sys": false, "flags": [0, 0, 128], "down": [true, true, false], "consumed": [false, false, false], "actions": []},
+    {"vk": 229, "sys": false, "flags": [16, 16, 144], "down": [true, true, false], "consumed": [false, false, false], "actions": []},
+    {"vk": 229, "sys": true, "flags": [32, 32, 160], "down": [true, true, false], "consumed": [false, false, false], "actions": []},
+    {"vk": 229, "sys": true, "flags": [48, 48, 176], "down": [true, true, false], "consumed": [false, false, false], "actions": []},
+    {"vk": 231, "sys": false, "flags": [0, 0, 128], "down": [true, true, false], "consumed": [false, false, false], "actions": []},
+    {"vk": 231, "sys": false, "flags": [16, 16, 144], "down": [true, true, false], "consumed": [false, false, false], "actions": []},
+    {"vk": 231, "sys": true, "flags": [32, 32, 160], "down": [true, true, false], "consumed": [false, false, false], "actions": []},
+    {"vk": 231, "sys": true, "flags": [48, 48, 176], "down": [true, true, false], "consumed": [false, false, false], "actions": []}
+  ]
+}

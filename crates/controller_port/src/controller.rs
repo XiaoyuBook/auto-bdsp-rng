@@ -2,12 +2,13 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Condvar, Mutex, MutexGuard, mpsc},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crate::{
-    ControllerError, LeaseToken, ManualChannelState, ManualInputChange, ManualInputEdge,
-    NeutralReceipt, SERIAL_TIMEOUT, SerialTransport, SwitchReport, SystemSerialTransport,
+    ControllerError, KEYBOARD_REPORT_INTERVAL, LeaseToken, MANUAL_INPUT_MAX_AGE,
+    ManualChannelState, ManualInputChange, ManualInputEdge, NeutralReceipt, SERIAL_TIMEOUT,
+    SerialTransport, SwitchReport, SystemSerialTransport,
     protocol::{ACK, AMIIBO_COMMAND, BAUD_RATES, HELLO, HELLO_REPLY, exchange, io_error},
 };
 
@@ -25,6 +26,10 @@ pub struct ControllerOutput {
     pub manual_state: ManualChannelState,
     /// 每次封存此前手动输入时递增。
     pub manual_epoch: u64,
+    /// 最近一次由关闭、租约等控制权变化引起的封存代数。只供宿主判别连续的键盘超时归中。
+    #[serde(skip)]
+    #[cfg_attr(feature = "specta", specta(skip))]
+    pub hard_fence_epoch: u64,
     /// 已保留独占控制权，包含接管归中和有界释放期间。
     pub lease_active: bool,
     /// 最新成功写入的报告。断开后为全中立。
@@ -37,7 +42,9 @@ pub struct ControllerOutput {
 pub struct ManualTap {
     /// 实际发送的输入边沿。
     pub edge: ManualInputEdge,
-    /// 该边沿生效后的完整手柄状态。
+    /// 录制时刻，沿用输入源的单调原点，单位毫秒。显式边沿用观察时刻，键盘帧共用保留赋值的最新观察时刻。
+    pub effective_at_ms: u64,
+    /// 该次写入的完整手柄状态，同一帧的各个变化共享该状态。
     pub report: SwitchReport,
 }
 
@@ -269,7 +276,7 @@ impl ControllerPort {
     }
 }
 
-/// 低优先级手动入口。宿主负责按键映射、焦点与输入框检测、透传和序号生成。
+/// 低优先级手动入口。宿主负责按键映射、显式模态抑制、透传和序号生成。
 #[derive(Clone)]
 pub struct ManualChannel {
     port: ControllerPort,
@@ -278,7 +285,7 @@ pub struct ManualChannel {
 impl ManualChannel {
     /// 设置手动状态。进入待机或关闭会清空此前排队及已按住的状态，并在串口线程请求归中。
     /// 归中接到已开始的写之后。重复相同状态没有额外报文。
-    /// 失焦、输入框或弹窗应从宿主调用此方法切待机。归中完成可通过输出订阅观察。
+    /// 宿主进入待机或显式抑制时调用；全局键盘可跨窗口持续按住。归中完成可通过输出订阅观察。
     /// 有独占租约时禁止启用。断开时禁止启用，其余状态仅更新本地状态。
     pub fn set_state(&self, target: ManualChannelState) -> Result<(), ControllerError> {
         let shared = &self.port.handle.shared;
@@ -293,6 +300,9 @@ impl ManualChannel {
             return Ok(());
         }
         state.fence_manual();
+        if target == ManualChannelState::Enabled {
+            state.first_keyboard_seq = None;
+        }
         state.output.manual_state = target;
         state.bump_revision();
         if target != ManualChannelState::Enabled
@@ -311,28 +321,101 @@ impl ManualChannel {
 
     /// 提交一个手动边沿。排队成功返回 `true`，重复序号、无变化、待机或已被租约接管时返回 `false`。
     /// 序号必须在同一连接代内严格递增，包含拦截的边沿。连接失效或边沿代数不符时返回 `ControllerLost`。
-    /// 本方法仅操作短时状态锁，不等待串口。前序慢写期间每次跃迁都有独立的不可变帧。
+    /// 本方法仅入队。短暂慢写保留每个边沿，队首手动帧等待达到 `MANUAL_INPUT_MAX_AGE` 时，
+    /// 串口线程封存本批待发手动帧并归中，通道转为待机，等待用户重新启用。
     pub fn submit(&self, edge: ManualInputEdge) -> Result<bool, ControllerError> {
+        self.submit_with_age(edge, Duration::ZERO)
+    }
+
+    /// 提交已经在输入源等待过的边沿。`age` 是从物理观察到调用时的单调时长，串口排队只使用
+    /// `MANUAL_INPUT_MAX_AGE` 的剩余预算。返回值和错误语义同 `submit`，实际写出可由 `ManualTap` 确认。
+    pub fn submit_with_age(
+        &self,
+        edge: ManualInputEdge,
+        age: Duration,
+    ) -> Result<bool, ControllerError> {
+        self.submit_edge(edge, age, false, None)
+    }
+
+    /// 提交原生虚拟键盘映射后的控件状态。`age` 为物理观察到本次调用的单调时长。
+    /// 每次启用后的首个非中立变化单独保留，下一键盘帧在前一键盘帧写完至少 30 ms 后发送。后续等待期间同一按键、
+    /// 方向帽或同侧摇杆只保留最新赋值，不同控件合入一帧。返回 `true` 表示已接收，实际变化以 `ManualTap` 为准。
+    /// 与 `submit` 共享序号和代数检查。待发的最终赋值耗尽总等待预算时封存手动通道并归中。
+    pub fn submit_keyboard_with_age(
+        &self,
+        edge: ManualInputEdge,
+        age: Duration,
+    ) -> Result<bool, ControllerError> {
+        self.submit_edge(edge, age, true, None)
+    }
+
+    /// 提交宿主按 `manual_epoch` 映射的键盘边沿。`age` 为物理观察后经过的时间。
+    /// 校验与入队共用仲裁锁，归中或交接先发生时返回 `Ok(false)`，连接失效返回错误。
+    pub fn submit_keyboard_in_epoch(
+        &self,
+        edge: ManualInputEdge,
+        age: Duration,
+        manual_epoch: u64,
+    ) -> Result<bool, ControllerError> {
+        self.submit_edge(edge, age, true, Some(manual_epoch))
+    }
+
+    fn submit_edge(
+        &self,
+        edge: ManualInputEdge,
+        age: Duration,
+        keyboard: bool,
+        manual_epoch: Option<u64>,
+    ) -> Result<bool, ControllerError> {
+        let expires = Instant::now() + MANUAL_INPUT_MAX_AGE.saturating_sub(age);
         let shared = &self.port.handle.shared;
         let mut state = shared.state.lock().unwrap();
         let generation = state.connected_generation()?;
         if edge.connection_generation != generation {
             return Err(ControllerError::ControllerLost);
         }
-        if state.last_edge_seq.is_some_and(|seq| seq >= edge.edge_seq) {
+        if manual_epoch.is_some_and(|epoch| epoch != state.output.manual_epoch)
+            || state.last_edge_seq.is_some_and(|seq| seq >= edge.edge_seq)
+        {
             return Ok(false);
         }
         state.last_edge_seq = Some(edge.edge_seq);
         if state.owner.is_some() || state.output.manual_state != ManualChannelState::Enabled {
             return Ok(false);
         }
-        if !apply_edge(&mut state.manual_report, edge.change) {
+        let changed = apply_edge(&mut state.manual_report, edge.change);
+        if !changed && !keyboard {
             return Ok(false);
         }
         let report = state.manual_report.clone();
+        let queued = QueuedEdge { edge, expires };
+        let frame = if keyboard {
+            if changed && report != SwitchReport::NEUTRAL && state.first_keyboard_seq.is_none() {
+                state.first_keyboard_seq = Some(edge.edge_seq);
+            }
+            let first = state.first_keyboard_seq;
+            // 归中慢写或线程尚未调度时，队尾仍可能是首按。让松开进入下一发送窗口。
+            if let Some(Job::Run {
+                operation: Operation::Report(pending_report, Some(ManualFrame::Keyboard(edges))),
+                ..
+            }) = state.jobs.back_mut()
+                && !edges
+                    .last()
+                    .is_some_and(|tail| Some(tail.edge.edge_seq) == first)
+            {
+                edges.retain(|old| !same_control(old.edge.change, edge.change));
+                edges.push(queued);
+                *pending_report = report;
+                shared.changed.notify_all();
+                return Ok(true);
+            }
+            ManualFrame::Keyboard(vec![queued])
+        } else {
+            ManualFrame::Explicit(queued)
+        };
         state.jobs.push_back(Job::Run {
             generation,
-            operation: Operation::Report(report, Some(edge)),
+            operation: Operation::Report(report, Some(frame)),
             done: None,
         });
         shared.changed.notify_all();
@@ -491,6 +574,15 @@ impl Drop for ControllerLease {
     }
 }
 
+fn same_control(left: ManualInputChange, right: ManualInputChange) -> bool {
+    use ManualInputChange::*;
+    match (left, right) {
+        (Button { button: a, .. }, Button { button: b, .. }) => a == b,
+        (Hat(_), Hat(_)) | (LeftStick(_), LeftStick(_)) | (RightStick(_), RightStick(_)) => true,
+        _ => false,
+    }
+}
+
 fn apply_edge(report: &mut SwitchReport, change: ManualInputChange) -> bool {
     fn replace<T: Eq>(current: &mut T, next: T) -> bool {
         if *current == next {
@@ -566,8 +658,37 @@ enum Job {
     Close,
 }
 
+struct QueuedEdge {
+    edge: ManualInputEdge,
+    // 源端和串口共享同一份等待预算，排队判断使用 Instant，录制保留源端时间戳。
+    expires: Instant,
+}
+
+enum ManualFrame {
+    Explicit(QueuedEdge),
+    // 每个控件至多一个最终赋值，按保留边沿的序号排序。
+    Keyboard(Vec<QueuedEdge>),
+}
+
+impl ManualFrame {
+    fn edges(&self) -> &[QueuedEdge] {
+        match self {
+            Self::Explicit(edge) => std::slice::from_ref(edge),
+            Self::Keyboard(edges) => edges,
+        }
+    }
+
+    fn expires(&self) -> Instant {
+        self.edges()
+            .iter()
+            .map(|edge| edge.expires)
+            .min()
+            .expect("手动帧至少有一个输入")
+    }
+}
+
 enum Operation {
-    Report(SwitchReport, Option<ManualInputEdge>),
+    Report(SwitchReport, Option<ManualFrame>),
     Amiibo(u8),
     Neutral(Option<Arc<LeaseState>>),
 }
@@ -576,6 +697,8 @@ struct State {
     output: ControllerOutput,
     revision: u64,
     manual_report: SwitchReport,
+    keyboard_ready_at: Option<Instant>,
+    first_keyboard_seq: Option<u64>,
     last_edge_seq: Option<u64>,
     next_lease_id: u64,
     owner: Option<Arc<LeaseState>>,
@@ -593,11 +716,14 @@ impl Default for State {
                 baud_rate: None,
                 manual_state: ManualChannelState::Closed,
                 manual_epoch: 0,
+                hard_fence_epoch: 0,
                 lease_active: false,
                 report: SwitchReport::NEUTRAL,
             },
             revision: 0,
             manual_report: SwitchReport::NEUTRAL,
+            keyboard_ready_at: None,
+            first_keyboard_seq: None,
             last_edge_seq: None,
             next_lease_id: 0,
             owner: None,
@@ -612,6 +738,41 @@ impl Default for State {
 impl State {
     fn bump_revision(&mut self) {
         self.revision += 1;
+    }
+
+    fn publish_manual(
+        &mut self,
+        frame: &ManualFrame,
+        mut previous: SwitchReport,
+        finished: Instant,
+    ) {
+        let effective_at_ms = match frame {
+            ManualFrame::Explicit(queued) => queued.edge.observed_at_ms,
+            ManualFrame::Keyboard(edges) => {
+                // 原版在 WriteReport 返回后启动下一窗口，慢写期间接收的最终状态仍需等待完整间隔。
+                self.keyboard_ready_at = Some(finished + KEYBOARD_REPORT_INTERVAL);
+                // 录制跟随原版 Down/Up 的观察时刻，串口等待只影响发帧，不写入脚本等待。
+                edges
+                    .iter()
+                    .map(|queued| queued.edge.observed_at_ms)
+                    .max()
+                    .expect("键盘帧至少有一个输入")
+            }
+        };
+        for queued in frame.edges() {
+            // 同一窗口可能按下又松开，线上虽有报告但该键没有变化，不能录出虚构的按键。
+            if matches!(frame, ManualFrame::Keyboard(_))
+                && !apply_edge(&mut previous, queued.edge.change)
+            {
+                continue;
+            }
+            let tap = ManualTap {
+                edge: queued.edge,
+                effective_at_ms,
+                report: self.output.report.clone(),
+            };
+            self.manual_taps.retain(|tx| tx.send(tap.clone()).is_ok());
+        }
     }
 
     fn reserve(&mut self, generation: u64) -> Result<Arc<LeaseState>, ControllerError> {
@@ -664,7 +825,53 @@ impl State {
         Ok(generation)
     }
 
+    /// 返回队首键盘帧的下一次唤醒时间。先到期就先归中，控制权切换可直接唤醒并删除待发帧。
+    fn keyboard_wakeup(&self) -> Option<Instant> {
+        let Job::Run {
+            operation: Operation::Report(_, Some(frame @ ManualFrame::Keyboard(_))),
+            ..
+        } = self.jobs.front()?
+        else {
+            return None;
+        };
+        self.keyboard_ready_at
+            .map(|ready| ready.min(frame.expires()))
+    }
+
+    fn next_job(&mut self, now: Instant) -> Option<Job> {
+        let job = self.jobs.pop_front()?;
+        if let Job::Run {
+            generation,
+            operation: Operation::Report(_, Some(frame)),
+            ..
+        } = &job
+            && now >= frame.expires()
+        {
+            // 和接管/关闭共用仲裁锁。到期的队首仍在队中才可能走到这里；此前若已交接，
+            // fence_manual 已删除该代的所有待发帧。已交给驱动的上一帧只能在此后归中。
+            if matches!(frame, ManualFrame::Keyboard(_)) {
+                self.discard_manual_queue();
+                self.first_keyboard_seq = None;
+            } else {
+                self.fence_manual();
+                self.output.manual_state = ManualChannelState::Standby;
+            }
+            self.bump_revision();
+            return Some(Job::Run {
+                generation: *generation,
+                operation: Operation::Neutral(None),
+                done: None,
+            });
+        }
+        Some(job)
+    }
+
     fn fence_manual(&mut self) {
+        self.discard_manual_queue();
+        self.output.hard_fence_epoch = self.output.manual_epoch;
+    }
+
+    fn discard_manual_queue(&mut self) {
         self.output.manual_epoch += 1;
         self.manual_report = SwitchReport::NEUTRAL;
         self.jobs.retain(|job| {
@@ -712,6 +919,7 @@ impl State {
         self.output.lease_active = false;
         self.output.report = SwitchReport::NEUTRAL;
         self.last_edge_seq = None;
+        self.keyboard_ready_at = None;
         self.fence_manual();
         self.bump_revision();
     }
@@ -796,11 +1004,19 @@ impl Shared {
         loop {
             let job = {
                 let mut state = self.state.lock().unwrap();
-                while state.jobs.is_empty() && !state.shutdown {
-                    state = self.changed.wait(state).unwrap();
-                }
-                // 出队即提交给串口线程。接管或换代能取消尚未出队的动作，无法撤回已提交到旧端点的写。
-                let next = state.jobs.pop_front();
+                let next = loop {
+                    let now = Instant::now();
+                    if let Some(wakeup) = state.keyboard_wakeup()
+                        && wakeup > now
+                    {
+                        (state, _) = self.changed.wait_timeout(state, wakeup - now).unwrap();
+                    } else if state.jobs.is_empty() && !state.shutdown {
+                        state = self.changed.wait(state).unwrap();
+                    } else {
+                        // 出队即提交给串口线程。接管或换代仍可取消在 30 ms 窗口内等待的键盘动作。
+                        break state.next_job(now);
+                    }
+                };
                 if matches!(next, Some(Job::Run { .. })) {
                     state.in_flight_ops += 1;
                 }
@@ -924,6 +1140,7 @@ impl Shared {
         } else {
             Err(ControllerError::ControllerLost)
         };
+        let finished = Instant::now();
         let mut state = self.state.lock().unwrap();
         state.in_flight_ops = state.in_flight_ops.saturating_sub(1);
         if state.output.connection_generation != generation {
@@ -938,14 +1155,10 @@ impl Shared {
         if result.is_ok()
             && let Some(report) = report
         {
-            state.output.report = report.clone();
+            let previous = std::mem::replace(&mut state.output.report, report.clone());
             state.bump_revision();
-            if let Operation::Report(_, Some(edge)) = operation {
-                let tap = ManualTap {
-                    edge,
-                    report: state.output.report.clone(),
-                };
-                state.manual_taps.retain(|tx| tx.send(tap.clone()).is_ok());
+            if let Operation::Report(_, Some(frame)) = &operation {
+                state.publish_manual(frame, previous, finished);
             }
         }
         let failed = result.is_err();
