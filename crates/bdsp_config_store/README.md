@@ -10,9 +10,9 @@
 
 宿主先按 `frameId`、`sourceId` 取得仍可使用的原始帧，再将原始帧和源像素矩形传入 `SeedStore::capture_template`。截图草稿只存在内存。取消编辑调用 `select_config(None)`，切换编辑对象传入新的配置名。保存时按草稿、显式复制源、现有模板的顺序选择模板。御三家开放模板、ROI 与阈值。`needs_template_capture` 为 `true` 时，宿主应引导玩家自截眼睛模板后再启动。托管 NPC、时序与 1 PK NPC 参数由后端提供。
 
-Windows 宿主启动时调用 `DelayStore::import_windows_qsettings`，打开当前用户旧版 `delay_profiles_json` 值。也可通过 `import_qsettings_text` 或 `import_qsettings_json` 导入脱敏数据。旧版样本保存为每个物种一份的只读 `LegacyBaseline`，所有模式都可使用该基线，`append` 只追加到指定物种与模式的桶。建议在开放新的校准采样前导入，以便从基线接续轮号。导入回执包含逐物种诊断。
+Windows 宿主不再自动读取旧版 QSettings 注册表。`import_qsettings_text` 和 `import_qsettings_json` 仍可用于离线导入脱敏数据，回执包含逐物种诊断。样本库内已有的旧版样本按物种保留为只读 `LegacyBaseline`，所有模式都可使用该基线。`append` 只追加到指定物种与模式的桶，并接续轮号。
 
-在工作区 `crates/` 中运行以下命令。黄金语料测试覆盖 Project_Xs 配置、首次 Delay、部分损坏和中断重试。Windows 旧版实机注册表值及宿主取帧接线仍需实机验证。
+在工作区 `crates/` 中运行以下命令。黄金语料测试覆盖 Project_Xs 配置、首次 Delay、部分损坏和中断重试。宿主取帧接线仍需实机验证。
 
 ```powershell
 cargo test -p bdsp_config_store --all-features

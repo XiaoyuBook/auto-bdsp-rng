@@ -591,37 +591,6 @@ impl DelayStore {
         self.document = next;
         Ok(())
     }
-
-    /// 只读导入当前 Windows 用户的旧版设置。键或值缺失返回 `Ok(None)`。
-    /// 权限、类型和读写失败返回错误。该入口不会修改旧版注册表。
-    #[cfg(windows)]
-    pub fn import_windows_qsettings(&mut self) -> Result<Option<ImportReport>, StoreError> {
-        read_windows_qsettings()?
-            .map(|text| self.import_qsettings_text(&text))
-            .transpose()
-    }
-}
-
-/// 只读获取当前 Windows 用户的原始 QSettings 值。缺失返回 `None`，权限或其他 I/O 问题返回错误。
-#[cfg(windows)]
-pub fn read_windows_qsettings() -> std::io::Result<Option<String>> {
-    use std::io::ErrorKind;
-    use winreg::{
-        RegKey,
-        enums::{HKEY_CURRENT_USER, KEY_READ},
-    };
-    let key = match RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey_with_flags(r"Software\auto-bdsp-rng\AutoRngPanel", KEY_READ)
-    {
-        Ok(key) => key,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    match key.get_value("delay_profiles_json") {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
 }
 
 fn validate_species(species: u32) -> Result<(), StoreError> {

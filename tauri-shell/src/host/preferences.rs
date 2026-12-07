@@ -19,7 +19,6 @@ use super::windows::{MainGeometry, PreviewPreferences};
 const GEOMETRY_FILE: &str = "main-window.json";
 const KEYMAP_FILE: &str = "controller-keymap.json";
 const UI_FILE: &str = "host-preferences.json";
-const LEGACY_UI_FILE: &str = "automation/desktop-preferences.json";
 const UPDATE_FILE: &str = "updates/settings.json";
 
 /// `prefs.get` 与 `prefs.save` 返回的完整界面偏好。
@@ -112,12 +111,7 @@ impl PreferencesStore {
     pub fn load(data_dir: impl AsRef<Path>) -> Result<Self, String> {
         let data_dir = data_dir.as_ref();
         let mut preferences = Preferences::default();
-        // 仅在宿主文件缺失时读取旧版 UI 字段，避免与核心的设备偏好写入竞争。
-        let saved = match read_json(&data_dir.join(UI_FILE))? {
-            Some(saved) => Some(saved),
-            None => read_json(&data_dir.join(LEGACY_UI_FILE))?,
-        };
-        if let Some(Value::Object(fields)) = saved {
+        if let Some(Value::Object(fields)) = read_json(&data_dir.join(UI_FILE))? {
             for (key, value) in &fields {
                 let _ = preferences.apply_field(key, value);
             }
@@ -148,7 +142,7 @@ impl PreferencesStore {
         self.persist(GEOMETRY_FILE, geometry)
     }
 
-    /// 读取兼容 Electron 的键位文件。未知或损坏的映射由宿主回退到默认键位。
+    /// 读取宿主的 `controller-keymap.json` 键位映射。未知或损坏的映射由宿主回退到默认键位。
     pub(crate) fn load_keymap(&self) -> Result<Option<BTreeMap<String, String>>, String> {
         let Some(data_dir) = &self.data_dir else {
             return Ok(None);
@@ -268,7 +262,7 @@ fn read_json(path: &Path) -> Result<Option<Value>, String> {
     match fs::read(path) {
         Ok(bytes) => {
             let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-            // 区分文件损坏与缺失，避免损坏时恢复旧文件中已过期的偏好。
+            // 损坏的 JSON 按空值处理，由调用方使用默认设置。
             Ok(Some(serde_json::from_slice(bytes).unwrap_or(Value::Null)))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -404,28 +398,35 @@ mod tests {
     }
 
     #[test]
-    fn reads_legacy_ui_fields_and_defaults_invalid_saved_values() {
+    fn ignores_legacy_ui_fields_and_defaults_corrupt_settings() {
         let root = tempfile::tempdir().unwrap();
-        let legacy = root.path().join(LEGACY_UI_FILE);
-        let saved = br#"{"previewAlwaysOnTop":false,"zoomFactor":4,"video":{"id":"camera"}}"#;
+        let legacy = root.path().join("automation/desktop-preferences.json");
+        let saved = br#"{"previewAlwaysOnTop":false,"zoomFactor":0.8,"video":{"id":"camera"}}"#;
         replace_file(&legacy, saved).unwrap();
-        replace_file(&root.path().join(UPDATE_FILE), b"broken json").unwrap();
         let store = PreferencesStore::load(root.path()).unwrap();
-        assert!(!store.get().preview_always_on_top);
-        assert_eq!(store.get().zoom_factor, None);
-        assert!(store.update_settings().auto_check);
-        store.save(&json!({"monitorCollapsed": true})).unwrap();
-        assert_eq!(fs::read(legacy).unwrap(), saved);
-        assert_eq!(
-            PreferencesStore::load(root.path()).unwrap().get(),
-            store.get()
-        );
+        assert_eq!(store.get(), Preferences::default());
+        assert_eq!(store.update_settings(), UpdateSettings::default());
+        assert!(!root.path().join(UI_FILE).exists());
+
+        let saved_ui = store.save(&json!({"monitorCollapsed": true})).unwrap();
+        let saved_updates = store
+            .save_update_settings(&json!({"autoCheck": false}))
+            .unwrap();
+        let reopened = PreferencesStore::load(root.path()).unwrap();
+        assert_eq!(reopened.get(), saved_ui);
+        assert_eq!(reopened.update_settings(), saved_updates);
+
+        replace_file(&root.path().join(UPDATE_FILE), b"broken json").unwrap();
+        let reopened = PreferencesStore::load(root.path()).unwrap();
+        assert_eq!(reopened.get(), saved_ui);
+        assert_eq!(reopened.update_settings(), UpdateSettings::default());
 
         replace_file(&root.path().join(UI_FILE), b"broken json").unwrap();
         assert_eq!(
             PreferencesStore::load(root.path()).unwrap().get(),
             Preferences::default()
         );
+        assert_eq!(fs::read(legacy).unwrap(), saved);
     }
 
     #[test]
