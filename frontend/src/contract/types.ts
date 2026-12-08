@@ -195,7 +195,7 @@ export interface TargetFilter {
  */
 export interface HuntTarget { species: number; groups: TargetFilter[] }
 
-export type HuntScriptSlot = 'seed' | 'advance' | 'shiny' | 'reverse' | 'escape' | 'transition' | 'record';
+export type HuntScriptSlot = 'seed' | 'advance' | 'shiny' | 'reverse' | 'escape' | 'transition' | 'sync_switch' | 'sync_shiny';
 export type HuntSyncMode = 'off' | 'noSync' | 'sync';
 export interface HuntDelay {
   strategy: DelayStrategy;
@@ -237,6 +237,8 @@ export interface HuntConfig {
   starterDelay?: HuntDelay;
   scripts: Partial<Record<HuntScriptSlot, string | null>>;
   starterAuto: boolean;
+  /** SPEC-20: 判闪成功后由后端使用内建长按录像。 */
+  autoRecordOnShiny: boolean;
   /** 普通定点判闪阈值。0 表示关闭自动 OCR 判闪。 */
   shinyThresholdSec: number;
   /** 御三家独立判闪阈值，缺省为 5 秒。 */
@@ -251,8 +253,6 @@ export interface HuntConfig {
 
 export interface TidConfig {
   targets: number[]; // Display TID 0~999999
-  /** 取名后核对屏幕 Display TID。缺省为 false，由玩家人工核对。 */
-  ocrEnabled?: boolean;
   seedConfigId: string;
   range: number;
   delay: number;
@@ -459,10 +459,8 @@ export interface RoundSummary {
 export interface NamingResult {
   runId: string;
   round: number;
-  /** 取名脚本与可选 OCR 的后端结果；done 表示需人工核对。 */
-  status: 'done' | 'verified' | 'mismatch' | 'unreadable' | 'skippedLate' | 'failed';
-  /** OCR 识别出的六位 Display TID，保留前导零。 */
-  verifiedTid?: string;
+  /** SPEC-24: 取名成功后保留现场供人工核对。 */
+  status: 'done' | 'skippedLate' | 'failed';
   targetTid: number;
   targetAdv: number;
   triggerAdv: number;
@@ -481,6 +479,7 @@ export type ActivitySnapshot = { busy: boolean; mode: 'normal' | 'installing' | 
 export type LogFilter = { runId?: string; round?: number; sources?: LogSource[]; level?: Level; minLevel?: Level; q?: string; afterId?: number };
 export type CaptureMode = 'seed' | 'tid' | 'correction';
 export interface AcceptedCapture { mode: CaptureMode; seed0: string; seed1: string; adv: number; measuredAt: number }
+export type LastSuccessfulSeed = { seed0: string; seed1: string; source: 'probe' | 'manual' | 'hunt' | 'starter' | 'tid' };
 export interface CaptureAttempt { mode: CaptureMode; status: 'running' | 'success' | 'failed' | 'stopped'; done: number; total: number; message?: string }
 export interface CaptureResult { mode?: CaptureMode; seed0?: string; seed1?: string; seeds?: string[]; adv?: number; measuredAt?: number; ok: boolean; message: string; test?: boolean }
 export interface CaptureLive extends AcceptedCapture { active: boolean }
@@ -527,6 +526,8 @@ export type BackendEvent =
   | { type: 'run.stopped'; report: StopReport }
   | { type: 'capture.progress'; runId?: string; round?: number; done: number; total: number; mode: CaptureMode; test?: boolean }
   | ({ type: 'capture.result' } & CaptureResult)
+  | { type: 'capture.lastSuccessfulSeed'; lastSuccessfulSeed: LastSuccessfulSeed }
+  | { type: 'capture.warning'; mode: CaptureMode; test: boolean; blink: number | null; message: string }
   | ({ type: 'capture.live' } & CaptureLive)
   | { type: 'script.state'; state: ScriptRunState }
   /** 录制中每产生一条命令（含前置 WAIT）推送一次，前端追加到草稿末尾 */
@@ -603,6 +604,7 @@ export interface QqSettings extends Omit<QqSettingsInput, 'secret'> {
   hasSecret: boolean;
   userBound: boolean;
   groupBound: boolean;
+  groupOpenidCount: number;
   lastError?: string;
 }
 export interface QqResult {
@@ -615,6 +617,9 @@ export interface QqBinding {
   ok: boolean;
   kind?: QqRecipient;
   status: 'idle' | 'connecting' | 'waiting' | 'bound' | 'cancelled' | 'failed';
+  /** 后端计算的验证码剩余秒数和当前验证码代次。 */
+  remainingSeconds: number;
+  generation: number;
   code?: string;
   expiresAt?: number;
   error?: string;
@@ -722,9 +727,9 @@ export interface Commands {
   /** 导出完整结果；真实后端弹出系统保存框并返回文件路径。样例实现直接下载 */
   'static.export': { req: { jobId: string; format: 'csv' | 'txt'; operationId?: string }; res: { path: string; rows: number } | { cancelled: true } };
 
-  'capture.start': { req: { configId: string; mode: 'seed' | 'tid'; useDraft?: boolean }; res: void };
-  'capture.correct': { req: { configId: string; seed0: string; seed1: string; maxAdv: number; npcMode: 'normal' | 'onePkNpc'; useDraft?: boolean }; res: void };
-  'capture.state': { req: {}; res: { accepted?: AcceptedCapture; live: boolean; attempt?: CaptureAttempt } };
+  'capture.start': { req: { configId: string; mode: 'seed' | 'tid'; test?: boolean }; res: void };
+  'capture.correct': { req: { configId: string; seed0: string; seed1: string; npcMode?: 'normal' | 'onePkNpc'; test?: boolean }; res: void };
+  'capture.state': { req: {}; res: { accepted?: AcceptedCapture; lastSuccessfulSeed?: LastSuccessfulSeed; live: boolean; attempt?: CaptureAttempt } };
   'capture.liveStart': { req: {}; res: void };
   'capture.liveStop': { req: {}; res: void };
   'capture.stop': { req: {}; res: void };
@@ -735,7 +740,7 @@ export interface Commands {
   'ocr.testAll': { req: { frameId?: number | string; sourceId?: string }; res: { results: Record<string, OcrTestResult> } };
   'ocr.resetRegion': { req: { id: string }; res: void };
   'ocr.cancel': { req: {}; res: void };
-  'ocr.calibrateShiny': { req: { frameId?: number | string; sourceId?: string; starter?: boolean; timeoutMs?: number }; res: { intervalMs: number } };
+  'ocr.calibrateShiny': { req: { frameId?: number | string; sourceId?: string; starter?: boolean; timeoutMs?: number }; res: { intervalMs: number; suggestedThresholdSec: number; mode: 'normal' | 'starter' } };
 
   /** 列出 script/ImgLabel 下全部标签，按名称排序。读取失败的文件不返回，由后端写日志。 */
   'labels.list': { req: {}; res: ImageLabel[] };
@@ -831,7 +836,7 @@ export interface LabelTestResult {
   reason?: string;
 }
 
-export interface OcrRegion { id: string; label: string; group: 'pokemon' | 'shiny' | 'tid'; rect: Rect; isDefault: boolean; lastResult?: string }
+export interface OcrRegion { id: string; label: string; group: 'pokemon' | 'shiny'; rect: Rect; isDefault: boolean; lastResult?: string }
 
 export interface Backend {
   request<K extends keyof Commands>(cmd: K, payload: Commands[K]['req']): Promise<Commands[K]['res']>;

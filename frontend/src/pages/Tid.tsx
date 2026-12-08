@@ -1,7 +1,6 @@
 import { errorText } from '../lib/frames';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { NamingResult, PreflightItem, TidConfig, TidRow } from '../contract/types';
-import { isTauri } from '../desktop/backend';
 import { TidIdTable, TidRows, type TidTableSeed } from './TidIdTable';
 import { api, clearFix, dismissTask, missingRequired, preflightItems, taskStopping, requestFix, stopTask, toast, useStore, shallow, etaNow, navigate, openLog } from '../store';
 import { I, Spinner } from '../ui/icons';
@@ -12,6 +11,7 @@ import { fmtDateTime, fmtDuration, fmtInt, tid6 } from '../lib/format';
 import { AdvAxis, ControllerNeutralInfo, Countdown, PhaseStrip, SeedLine, StopReportCard, StoppingNote, TID_PHASES, Timeline, RecentRounds } from '../ui/run';
 
 type TidView = 'run' | 'config' | 'id-table';
+// SPEC-22: Adv 范围含上限，和自动流程预检一致；六位目标号码另有自己的上限。
 const TID_MAX = 1_000_000_000;
 
 // App unmounts each page on navigation. The renderer keeps unsaved edits until it closes.
@@ -98,6 +98,7 @@ export function TidPage() {
     { v: 'id-table', l: '独立 ID 表' },
   ]} />;
 
+  // SPEC-28: 独立 ID 表从 Adv 0 生成，使用自动 TID 的目标池。
   if (view === 'id-table') return <TidIdTable tabs={tabs} targets={cfg?.targets ?? (loadError ? [] : undefined)} handoff={handoff} consumeHandoff={() => setHandoff(undefined)} />;
   if (view === 'run' && hasTidRun) return <TidRun tabs={tabs} onBack={() => { dismissTask(); setView('config'); }} />;
   if (!cfg) return <div className="page">
@@ -214,13 +215,7 @@ function TidConfigView({ cfg, setCfg, tabs, save, saving, dirty, onStarted }: {
                 <div className="field" style={{ width: 160 }}><label>搜索范围</label><NumInput value={cfg.range} min={0} max={TID_MAX} step={1000} aria-label="搜索范围" suffix="帧" onChange={(v) => set({ range: v })} /></div>
                 <div className="field" style={{ width: 140 }}><label>delay</label><NumInput value={cfg.delay} min={0} max={TID_MAX} aria-label="delay" suffix="帧" onChange={(v) => set({ delay: v })} /><span className="hint">取名脚本提前触发的帧数</span></div>
               </div>
-              {isTauri && <div className="field">
-                <label className="row">
-                  <input type="checkbox" checked={cfg.ocrEnabled ?? false} onChange={e => set({ ocrEnabled: e.target.checked })} data-testid="tid-ocr-enabled" />
-                  启用屏幕 TID OCR 核对
-                </label>
-                <span className="hint">默认关闭。关闭时请在取名后查看训练家卡片并人工核对。</span>
-              </div>}
+              <span className="hint">完成取名后，请查看游戏内的训练家卡片并人工核对 ID。</span>
               <SeedConfigField scope="tid.seed" label="TID Seed 配置（眼睛识别）" value={cfg.seedConfigId} kinds={['tid']} onChange={(id) => set({ seedConfigId: id })} testId="tid-config" />
             </div>
           </section>
@@ -272,11 +267,9 @@ function TidConfigView({ cfg, setCfg, tabs, save, saving, dirty, onStarted }: {
   );
 }
 
-const namingCopy: Record<NamingResult['status'], { title: string; detail: string; good?: boolean }> = {
+// SPEC-24: 取名成功只确认脚本已完成，实际 ID 由玩家在游戏中核对。
+const namingCopy: Partial<Record<NamingResult['status'], { title: string; detail: string; good?: boolean }>> = {
   done: { title: '取名脚本已执行完毕', detail: '请在游戏中查看训练家卡片确认 ID。', good: true },
-  verified: { title: '屏幕 TID 核对通过', detail: '屏幕上识别的 TID 已匹配。', good: true },
-  mismatch: { title: '屏幕 TID 不匹配', detail: '请查看本轮记录中的目标和识别结果。' },
-  unreadable: { title: '无法识别屏幕 TID', detail: '已保留现场，请人工核对训练家卡片。' },
   skippedLate: { title: '错过触发帧', detail: '本轮已跳过取名动作。' },
   failed: { title: '取名脚本执行失败', detail: '请查看本轮日志。' },
 };
@@ -308,7 +301,7 @@ function TidRun({ tabs, onBack }: { tabs: ReactNode; onBack: () => void }) {
             <div className="grow">
               <div className="dim" style={{ fontSize: 12 }}>已确认的执行结果 · 第 {task.naming.round} 轮</div>
               <h2>{naming.title}</h2>
-              <p>目标 <b className="mono" style={{ fontSize: 18, letterSpacing: '0.08em', color: 'var(--tx-1)' }}>{tid6(task.naming.targetTid)}</b>。{task.naming.verifiedTid && <>识别到 <b className="mono">{task.naming.verifiedTid}</b>。</>}{naming.detail}</p>
+              <p>目标 <b className="mono" style={{ fontSize: 18, letterSpacing: '0.08em', color: 'var(--tx-1)' }}>{tid6(task.naming.targetTid)}</b>。{naming.detail}</p>
             </div>
           </div>
           <dl className="evidence" style={{ margin: 0 }}>

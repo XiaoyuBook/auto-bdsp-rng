@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type RefObject } from 'react';
-import { api, cancelEyeCanvas, connectBackend, controllerOccupied, savePreferences, getState, setState, setUi, syncControllerKeyboard, useStore, shallow, toast } from './store';
+import { api, cancelEyeCanvas, connectBackend, controllerOccupied, savePreferences, getState, refreshCaptureState, setState, setUi, syncControllerKeyboard, useStore, shallow, toast } from './store';
 import { SampleBackend, type SceneId } from './sample/backend';
 import { createDesktopBackend, isTauri, cancelTauriInput } from './desktop/backend';
 import { usePadGestures } from './lib/pad-gestures';
@@ -9,6 +9,7 @@ import { JoyConPad } from './ui/JoyConPad';
 import { LogModal } from './ui/FullLogModal';
 import { scoreView } from './ui/MatchScore';
 import { I } from './ui/icons';
+import { ControllerNeutralInfo } from './ui/run';
 import { HuntPage } from './pages/Hunt';
 import { TidPage } from './pages/Tid';
 import { StaticPage } from './pages/Static';
@@ -16,7 +17,7 @@ import { RecordsPage } from './pages/Records';
 import { CapturePage, OcrPage, ScriptPage } from './pages/Tools';
 import { LabelPage } from './pages/LabelEditor';
 import { IvPage } from './pages/IvTool';
-import { useMedia } from './ui/common';
+import { Modal, useMedia } from './ui/common';
 import { VideoStage } from './ui/VideoStage';
 import type { PreviewPreferences } from './contract/types';
 import { errorText } from './lib/frames';
@@ -114,6 +115,14 @@ function RuntimeStatus() {
 
 function Shell() {
   const activity = useStore((s) => s.activity);
+  const connected = useStore((s) => s.connected);
+  const deviceFault = useStore((s) => s.deviceFault);
+  useEffect(() => {
+    if (!connected) return;
+    let active = true;
+    refreshCaptureState(() => active).catch((error: unknown) => { if (active) toast(errorText(error), 'warn'); });
+    return () => { active = false; };
+  }, [connected]);
   const { page, modal, framing, videoOpen } = useStore((s) => ({ page: s.nav.page, modal: s.ui.modal, framing: s.framing, videoOpen: s.ui.videoOpen }), shallow);
   const wide = useMedia('(min-width: 1180px)');
   const collapsed = useStore((s) => s.preferences?.monitorCollapsed ?? false);
@@ -214,6 +223,11 @@ function Shell() {
       {modal === 'scale' && <ScaleModal />}
       {modal === 'keymap' && <KeymapModal />}
       {modal === 'guide' && <GuideModal />}
+      {deviceFault && <Modal title="设备故障，自动化已停止" onClose={() => setState(() => ({ deviceFault: null }))}>
+        {/* SPEC-06: 保留网关故障及 HOME 清理原文，归中状态以回执为准。 */}
+        <p role="alert" className="bad-t" style={{ whiteSpace: 'pre-wrap' }}>{deviceFault.detail}</p>
+        <ControllerNeutralInfo receipt={deviceFault.controllerNeutral} />
+      </Modal>}
       <VirtualPad />
       <CommandPalette />
       <div className="toasts" aria-live="polite"><Toasts /></div>

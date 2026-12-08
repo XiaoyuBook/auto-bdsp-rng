@@ -157,7 +157,7 @@
 - **权威行为**：
   1. 移除界面与配置中冗余的「录像脚本」文件槽位，在自动定点与御三家托管中统一提供一个布尔开关：**「出闪自动录像」**（默认开启，可由玩家关闭）。
   2. 开关开启且命中闪光时，直接执行内建录像动作 **`Capture 5000`**（长按 Switch 截图键 5 秒保存 30 秒录像）；开关关闭时不发送录像按键。
-  3. 加载历史配置文件时，安全忽略旧版录像脚本路径字段，不得引发解析失败或报错。
+  3. 配置以 `autoRecordOnShiny` 保存开关。加载历史配置时安全忽略旧录像脚本槽 `record`。录像仅在判闪确认出闪时触发。录像失败时记录告警，仍停在出闪现场。
 - **实机原因**：彻底消除自定义与御三家托管各自维护脚本槽或“界面隐藏槽位但后台隐式读取”的割裂问题。
 
 ### `SPEC-21` 自动定点校正后相对向后搜索窗口语义
@@ -174,7 +174,7 @@
 - **审计编号**：`#2`、`STARTER-N01`
 - **权威行为**：
   1. 御三家托管在 `NPC=1` 场景下每次眨眼推进 2 帧；测种完成后交接给御三家目标搜索与时钟的起点帧必须为 **`Adv = 1`**（与原版一致），确保奇偶可达性完全对齐。
-  2. 筛选可用目标时，按原版精确时间门槛校验准备窗口：**严格留足 `19.190 s` 准备余量**，不得因整数帧取整少算 1 拍而放行必迟到的卡线目标。
+  2. 筛选可用目标时，实际触发时刻必须严格晚于当前时刻加 `19.190 s`。准备余量恰等于 `19.190 s` 时也要跳过，不得用整数帧取整放行卡线目标。
   3. 两段选球倒计时任一归零时，迟到超过 `150 ms` 即放弃本轮选球（沿用既定防误选规则）。
 - **实机原因**：起点差 1 帧会导致全部候选奇偶翻转、整批可达目标消失或错位；准备余量少算 1 拍会导致选球在关键动画处卡死线而放弃本轮。
 
@@ -197,7 +197,7 @@
 - **审计编号**：`TID-N02`
 - **权威行为**：
   1. **多目标池筛选（保留主线行为）**：配置多个目标 ID 时，先过滤掉扣减 `Delay` 后已不可达（负触发帧）的目标，再从剩余可达目标中选取最早的候选，不因更早的不可达目标放弃整轮。
-  2. **搜索范围上限对齐**：移除自动 TID 后台启动预检对搜索范围的硬编码 `999,999` 截断，使前后端与原版搜索上限保持一致，界面允许输入的值不得在启动时被误拦。
+  2. **搜索范围上限对齐**：前后端按含边界的范围校验，搜索范围最大为 `1,000,000,000`。旧后台 `999,999` 截断已移除。
 
 ### `SPEC-23` 小卡比兽 64 眨测种结束时机
 - **审计编号**：`TID-N03`
@@ -208,8 +208,8 @@
 ### `SPEC-24` 清理自动 TID 可选屏幕 OCR 核对/反查废案
 - **审计编号**：`TID-N04-WINDOW`、`TID-N04`
 - **权威行为**：
-  - 彻底移除自动 TID 中的「可选屏幕 OCR 核对 / 反查计算延迟」功能（包括前端开关与配置字段、网关与自动化中的 OCR 分支、预检与对应测试）。
-  - 自动 TID 取名脚本完成后直接结束，交由玩家人工核对训练家 ID（全程零 OCR 读帧）。旧配置中若残留该字段，反序列化时安全忽略。
+  - 移除自动 TID 的屏幕 OCR 核对、反查计算延迟、相关界面与预检。旧 `ocrEnabled` 配置与旧 `displayTid` 区域不参与读数，加载旧配置不报错。
+  - 取名脚本完成后直接结束，交由玩家在训练家卡片人工核对六位 Display TID。工作流不为核对 TID 读帧或执行 OCR。脚本自带的视觉语句及轮前缩放检查、视频故障保护仍按各自规则运行。
 
 ---
 
@@ -272,7 +272,7 @@
 - **审计编号**：`ECS-N02`、`ECS-N03`、`INPUT-N01`、`ECS-AMIIBO`
 - **权威行为**：
   1. **首尾静默 `WAIT` 裁剪（`ECS-N02`）**：仅录制首次按键操作到末次按键释放之间的真实操作区间，不把点击开始后到首次按键前的发呆时间、以及末次松键后到点击停止前的发呆时间录成首尾 `WAIT`（空录不产出 `WAIT`）。
-  2. **彻底清理 Amiibo 功能（`ECS-AMIIBO`）**：本软件不需要 Amiibo 功能，彻底移除串口协议、脚本解析/执行、网关 IPC、界面与测试中的全部 Amiibo 代码。若脚本文本中误出现 `AMIIBO` 语句，须明确报错提示不支持，禁止静默忽略。
+  2. **移除 Amiibo 功能（`ECS-AMIIBO`）**：移除串口动作、脚本执行路径、网关 IPC 和界面入口。脚本编译器保留旧 `AMIIBO` 语句及调用形式的中文不支持诊断与源码位置，并以回归测试锁定这一兼容行为。
   3. **暂不实现 / 保持现状**：
      - `ECS-N03`：暂不新增脚本顶部 `_参数` 独立编辑表单，维持当前全文编辑与保存界面，留待后续专门设计。
      - `INPUT-N01`：维持控制浮窗 + 键盘接管，不在页面内新增鼠标虚拟手柄按钮。
@@ -284,9 +284,9 @@
 ### `SPEC-16` QQ 通知私聊/群聊验证码绑定与旧版配置兼容
 - **审计编号**：`TOOL-N01`
 - **权威行为**：
-  1. 桌面端填写 QQ 机器人 AppID/Secret 并验证通过后，点击「绑定私聊」或「绑定群聊」必须真实启动验证码监听绑定流程：生成并展示 6 位验证码，收到 QQ 端回传后自动保存接收人并刷新绑定状态（不得返回固定失败提示，且不得用前端假分支掩盖真实网关失败）。
-  2. 加载本地 QQ 通知配置文件时，同时兼容旧版下划线字段（`user_openid` / `group_openid`）与新版驼峰字段，确保老玩家迁入已绑定配置可直接生效。
-  3. 行为与文案保持与 [QQ_BOT_SETUP.md](QQ_BOT_SETUP.md) 一致。
+  1. 保存并验证 QQ 机器人 AppID 与 AppSecret 后，选择私聊或群聊绑定。网关连接 QQ 官方机器人 WSS，监听就绪后展示 6 位验证码，每 60 秒换码。当前会话中与绑定类型相符的 QQ 消息携带当前完整验证码时，自动保存接收方并刷新绑定状态。取消和断线后的迟到消息不得保存接收方，真实连接错误须在界面显示。
+  2. 本地配置兼容 `user_openid` / `group_openid` 与 `userOpenid` / `groupOpenid`。重绑仅替换对应私聊或主群，保留其他渠道与附加群。
+  3. 操作步骤见 [QQ 机器人配置指南](QQ_BOT_SETUP.md)。
 
 ### `SPEC-28` 独立 ID 表查询页保持简洁布局
 - **审计编号**：`TOOL-N04`（保留主线行为）
@@ -295,52 +295,65 @@
 
 ---
 
+<a id="behavior-hardware-plan"></a>
+
 ## 8. 实机验证清单（完成代码落地后统一在真机复核）
 
-以下项目在离线回放与属性测试全绿后，须在真实 Switch + 采集卡 + 单片机上完成最终确认，并将结果追加记录至 [实机反馈与回归记录](HARDWARE_VALIDATION.md)：
+离线测试通过后，在真实 Switch、采集卡与伊机控上执行 HW-01 至 HW-10、HW-12 和 HW-13。HW-11 使用真实 QQ 官方机器人和私聊、群聊客户端。按项目记录构建号、日期与结论，操作单见[行为规格基线待实机复测清单](HARDWARE_VALIDATION.md#behavior-hardware-checklist)。
 
-1. `SPEC-02` / `SPEC-03` / `SPEC-04` / `SPEC-05`：地下高速过帧 → 进入预留过场 → 20 眨过场校正切 Timeline → 逃跑续搜重置正常模式完整真机流程。
-2. `SPEC-06`：自动定点 / 自动 TID 运行中人为拔采集卡或关闭 OBS，验证 0 游戏内按键、放大态双 `HOME` + 单 `HOME`（非放大单 `HOME`）退回 Switch 桌面与精准弹窗通知。
-3. `SPEC-08`：御三家全自动托管真机连刷，验证 `Adv=1` 奇偶与 `19.190 s` 准备余量无误判。
-4. `SPEC-14`：自动 TID 真机命中复核 `Delay` 偏置。
-5. `SPEC-16`：真实 QQ 机器人私聊/群聊 6 位验证码绑定与出闪带图推送。
-6. `SPEC-27`：真实 Switch 宝可梦能力页翻页稳定性（`1.0 s` + `RIGHT 200 ms` + `2.0 s`）、个性全图兜底与能力页三级扩框反查。
+| 编号 | 关联条款 | 实机复核重点 |
+| --- | --- | --- |
+| HW-01 | `SPEC-01` / `SPEC-13` / `SPEC-LOOP` | 已放大时直接捕获或校正，验证脚本起步与重开才检查缩放、失败按轮次策略处理 |
+| HW-02 | `SPEC-02` / `SPEC-21` | 预留为 0、剩余帧数等于及大于预留时的脚本顺序，校正后从当前帧搜索 |
+| HW-03 | `SPEC-03` / `SPEC-07` / `SPEC-18` | 首次过场 20 眨、独占手柄保活、Timeline 撞闪与迟到顺延候选 |
+| HW-04 | `SPEC-04` / `SPEC-05` / `SPEC-10` | 逃跑回起点后的状态复位、多段补过帧、超阈值及过场校正连败重开 |
+| HW-05 | `SPEC-06` / `SPEC-LOCK` | 拔采集卡或关闭 OBS，归中、按末帧放大状态退 HOME、错误提示和通知 |
+| HW-06 | `SPEC-08` | 御三家托管 `Adv=1` 奇偶、`19.190 s` 准备窗口与 `150 ms` 迟到边界 |
+| HW-07 | `SPEC-09` | 两种初始队首状态、同步双表、性格覆盖、切换脚本与同步撞闪 |
+| HW-08 | `SPEC-11` / `SPEC-12` / `SPEC-20` / `SPEC-26` | 判闪并发、两段各 30 秒、未知保护、校准阈值与实机录像开关 |
+| HW-09 | `SPEC-14` / `SPEC-22` / `SPEC-23` / `SPEC-24` | 第 64 次闭眼交接、多目标取名、实测 Delay 与人工核对 ID |
+| HW-10 | `SPEC-17` / `SPEC-19` | 同 Seed 逃跑续搜优先，本轮收尾才反查，无可达候选三轮熔断 |
+| HW-11 | `SPEC-16` | QQ 官方 WSS 私聊、群聊 6 位码绑定与真实出闪带图推送 |
+| HW-12 | `SPEC-15` / `SPEC-25` / `SPEC-27` / `SPEC-28` | Seed 回填、手动校正、ID 表交接、能力页稳定时序及三级扩框反查 |
+| HW-13 | `SPEC-29` / `SPEC-30` | 快速按键后暂停或停止录制、归中、首尾裁剪与浮窗状态 |
 
 ---
 
 ## 9. 落地追踪总表
 
-> 状态约定：`待实现` / `待清理` / `待确认文案` / `已对齐（保留主线）` / `已落地（含注释与属性测试）`。每次合入修复批次时同步更新本表并填入测试锚点。
+Rust 基线为 `d2cfe29`（Wave 1）及 `d18dc06`（Wave 2）。下表链接分别指向生产分支、Rust 测试和前端测试。属性测试包括枚举输入、边界或操作序列的回归。仅覆盖部分行为时在落实状态中注明。实机编号对应第 8 节。
 
-| 规格编号 | 优先级 | 审计编号 | 变更类型 | 核心摘要 | 当前状态 |
-| --- | --- | --- | --- | --- | --- |
-| `SPEC-01` | P0 | `#1` / `TID-已有#1` | 修复 + 锁定 | 仅脚本起步与第 2 轮起跑测种脚本前做缩放检查；直接捕获/校正禁查 | Rust 已落地 · `zoom_is_checked_only_before_starting_a_seed_script` |
-| `SPEC-02` | P0 | `HUNT-N01` | 修复 | 修正过场预留分支方向与 `reserve=0` 禁用，同步修正前端提示文案 | Rust 已落地 · `spec02_zero_reserve_does_not_require_a_transition_template`；待同步前端说明 |
-| `SPEC-03` | P0 | `HUNT-N02` + 第25项补充 | 修复 | 过场首校强制 20 眨 + Timeline 冻结透传 + `hit()` 接入 Timeline + 20 眨回退全量搜索 + 7 眨不截断 | Rust 已落地 · `transition_correction_waits_for_the_frozen_timeline`；待实机 |
-| `SPEC-04` | P0 | `HUNT-N06` | 修复 | 逃跑续搜后重置过场/过帧标志与线性时钟，切回正常配置校正 | 待实现 |
-| `SPEC-05` | P0 | `HUNT-N03` | 修复 | 移除最多过帧 1 次限制，恢复多段分段过帧、过场后 `$地下过帧=0` 与超重测阈值重开 | 待实现 |
-| `SPEC-06` | P0 | `HUNT-N04` / `TID-N06` | 修复 + 升级 | 视频硬故障立即拦截（0 游戏按键）→ 归中 → 末帧放大检测退回 Switch 桌面 → 精准报错与通知 | Rust 已落地 · `video_fault_parks_controller_and_notifies_during_preparation_and_wait`；待实机 |
-| `SPEC-07` | P0 | `HUNT-N05` | 修复 | 错过首个触发帧后留在同 Seed 顺延切下一个可达候选 | 待实现 |
-| `SPEC-08` | P0 | `#2` / `STARTER-N01` | 修复 | 御三家托管交接起点修正为 `Adv=1`，严格按 `19.190 s` 校验准备余量 | Rust 已落地 · `managed_starter_selects_at_target_minus_delay`；待实机 |
-| `SPEC-09` | P0 | `#3` | 修复 | 完整补齐同步双表、队首切换脚本、同步撞闪脚本与同步性格覆盖 | Rust 已落地 · `spec09_both_sync_start_modes_check_switch_and_hit_slots`；待前端脚本槽 |
-| `SPEC-10` | P1 | `#5` | 修复 | 过场校正连败 2 次直接进下一轮重跑测种脚本，普通校正保留原地补救重测 | 待实现 |
-| `SPEC-11` | P1 | `#7` | 修复 | 判闪监看与撞闪/选球并发启动（游走按进战信号），两阶段每段超时恢复 `30 s` | 待实现 |
-| `SPEC-12` | P1 | `#8` | 修复 | 目标为御三家时无论是否托管均用御三家判闪词，且「未知」强制停机保护 | 待实现 |
-| `SPEC-13` | P1 | `TID-已有#2` | 修复 | 自动 TID 捕获/求解失败服从轮次策略重开，移除隐藏 `captureRetries=0` 停机 | Rust 已落地 · `tid_preflight_uses_runtime_range_and_allows_capture_without_restart_script` |
-| `SPEC-14` | — | `TID-N01` | 保留主线 | 以第 64 眨测量点作 `Adv=0` 起点，补跨 Adv 求解耗时迟到回归 | 已对齐（保留主线） |
-| `SPEC-15` | P1 | `PROBE-N01` / `PROBE-N02` | 修复 + 升级 | Seed 配置必须先保存再试测；试测/手动/自动测种成功统一回填「最近成功 Seed」 | Rust 已落地 · 自动入口回放及 `probe_and_manual_seed_capture_share_recent_success_and_use_saved_parameters`；待前端回填 |
-| `SPEC-16` | P1 | `TOOL-N01` | 修复 | 桌面端补齐 QQ 私聊/群聊 6 位验证码绑定，兼容旧版下划线字段配置 | 待实现 |
-| `SPEC-17` | P2 | `#4` | 修复 | 同 Seed 连续 3 轮熔断按 `reachable == 0` 判断 | 待实现 |
-| `SPEC-18` | P2 | `#6` / `SEED-N02` | 修复 | 自动定点 20 眨校正复用独占手柄补齐第 10 眨 `L 100 ms` 保活；所有保活告警透出日志 | 待实现 |
-| `SPEC-19` | P2 | `#9` | 调整（方案 C） | 未闪且开逃跑续搜且有晚候选直接逃跑跳过反查；准备结束本轮按反查槽是否配置执行反查 | 待实现 |
-| `SPEC-20` | P2 | `#10` | 新规格重构 | 移除录像脚本槽，改为定点/御三家统一「出闪自动录像」开关 + 内建 `Capture 5000` | Rust 已落地 · `spec20_ignores_the_legacy_record_asset`；待前端开关 |
-| `SPEC-21` | P2 | `HUNT-N07` | 保留 + 文案 | 保留校正后相对向后范围 `[当前帧, 当前帧 + 搜索范围]`，明确前端标签与提示文案 | 待确认文案 |
-| `SPEC-22` | P2 | `TID-N02` | 保留 + 修复 | 保留多目标池选最早可达目标；移除后台预检 `999,999` 硬截断对齐前端与原版 | Rust 已落地 · `tid_preflight_uses_runtime_range_and_allows_capture_without_restart_script` |
-| `SPEC-23` | P2 | `TID-N03` | 修复 | 小卡比兽 64 眨无双眨眼，第 64 次闭眼立即结束采样并求解 | 待实现 |
-| `SPEC-24` | P2 | `TID-N04` | 清理废案 | 彻底移除自动 TID 可选屏幕 OCR 核对/反查延迟代码与 UI | Rust 已清理 · `tid_ignores_legacy_ocr_fields_and_other_desktop_configs_roundtrip` 与 `default_naming_keeps_the_scene_without_ocr`；待前端清理 |
-| `SPEC-25` | P2 | `SEED-N01` / `SEED-N03` | 保留 + 修复 | 保留手动 `0..1,000,000` 与 20 眨 Timeline；线性实时走表周期统一为 `1.018 s` | 待实现 |
-| `SPEC-26` | P2 | `TOOL-N02` | 修复 | 手动判闪校准补齐 `× 1.2` 建议阈值、一键写回定点设置与按物种默认模式 | 待实现 |
-| `SPEC-27` | P2 | `TOOL-N03` + 自动反查 OCR | 修复 | 个性全图兜底；能力页 `0%/+12%/+24%` 外层三级扩框重查；统一 `1.0 s` / `RIGHT 200 ms + 2.0 s`；手动支持部分框选并同源复用 | 待实现 |
-| `SPEC-28` | — | `TOOL-N04` | 保留主线 | 独立 ID 表维持简洁布局 | 已对齐（保留主线） |
-| `SPEC-29` | P2 | `ECS-N01` | 修复 | 录制暂停/停止先排空事件队列，再补写抬起并立即向 Switch 发归中松键 | Rust 已落地 · `spec29_recording`；待实机 |
-| `SPEC-30` | P3 | `ECS-N02` / `ECS-AMIIBO` | 修复 + 清理 | 录制裁剪首尾空等 `WAIT`；彻底清理 Amiibo 功能（语句显式报错）；暂不做 `_参数` 表单与页内虚拟按钮 | Rust 已落地 · `recording_preserves_native_and_page_edges_after_reopening`；待前端清理 Amiibo |
+| 规格编号 | 优先级 | 审计编号 | 变更类型 | 核心摘要 | 源码锚点 | 落实状态 | 离线验证锚点 | 实机复测 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `SPEC-01` | P0 | `#1` / `TID-已有#1` | 修复 + 锁定 | 仅脚本起步与第 2 轮起跑测种脚本前做缩放检查；直接捕获/校正禁查 | [自动定点](../crates/bdsp_automation/src/hunt.rs#L794)、[托管](../crates/bdsp_automation/src/starter.rs#L152)、[自动 TID](../crates/bdsp_automation/src/tid.rs#L189) | 已落地 | 单元 [`spec01_preserves_capture_and_correction_views_until_a_seed_script`](../crates/bdsp_automation/src/hunt.rs#L2551)<br>端到端回放 [`zoom_is_checked_only_before_starting_a_seed_script`](../crates/core_scenarios/tests/hunt.rs#L68)<br>属性 [`first_script_start_checks_zoom_before_capture`](../crates/bdsp_automation/tests/spec_tid_flow.rs#L462) | HW-01 待实机 |
+| `SPEC-02` | P0 | `HUNT-N01` | 修复 | 修正过场预留分支方向与 `reserve=0` 禁用，同步修正前端提示文案 | [过场和过帧规划](../crates/bdsp_automation/src/hunt.rs#L103) | 已落地 | 属性 [`spec02_and_05_split_at_reserve_and_keep_advancing_until_wait`](../crates/bdsp_automation/src/hunt.rs#L2590)<br>集成 [`spec02_zero_reserve_does_not_require_a_transition_template`](../crates/bdsp_automation/tests/spec_hunt_flow.rs#L57)<br>前端 [预留为 0 时只走普通过帧](../frontend/src/lib/hunt-spec.test.ts#L26)<br>前端 [先过帧逼近预留，再进过场](../frontend/src/lib/hunt-spec.test.ts#L30) | HW-02 待实机 |
+| `SPEC-03` | P0 | `HUNT-N02` + 第25项补充 | 修复 | 过场首校强制 20 眨 + Timeline 冻结透传 + `hit()` 接入 Timeline + 20 眨回退全量搜索 + 7 眨不截断 | [过场配置冻结](../crates/bdsp_core_gateway/src/automation.rs#L446)、[Timeline 触发](../crates/bdsp_automation/src/hunt.rs#L1565)、[观测求解](../crates/bdsp_actions/src/blink.rs#L370) | 已落地 | 属性 [`spec03_transition_uses_full_first_search_then_the_template_mode`](../crates/bdsp_automation/src/hunt.rs#L2629)<br>集成 [`reidentify_replays_7_20_and_inclusive_fallback`](../crates/bdsp_actions/tests/blink_replay.rs#L429)<br>端到端回放 [`transition_correction_waits_for_the_frozen_timeline`](../crates/core_scenarios/tests/hunt.rs#L546) | HW-03 待实机 |
+| `SPEC-04` | P0 | `HUNT-N06` | 修复 | 逃跑续搜后重置过场/过帧标志与线性时钟，切回正常配置校正 | [逃跑后复位](../crates/bdsp_automation/src/hunt.rs#L1038) | 已落地 | 属性 [`spec04_escape_restores_tracking_and_normal_template_before_second_transition`](../crates/bdsp_automation/src/hunt.rs#L3475) | HW-04 待实机 |
+| `SPEC-05` | P0 | `HUNT-N03` | 修复 | 移除最多过帧 1 次限制，恢复多段分段过帧、过场后 `$地下过帧=0` 与超重测阈值重开 | [多段规划](../crates/bdsp_automation/src/hunt.rs#L113)、[脚本变量](../crates/bdsp_automation/src/hunt.rs#L1476) | 已落地 | 属性 [`spec02_and_05_split_at_reserve_and_keep_advancing_until_wait`](../crates/bdsp_automation/src/hunt.rs#L2590)<br>属性 [`spec05_advance_clears_legacy_underground_variable_for_each_post_transition_segment`](../crates/bdsp_automation/src/hunt.rs#L2666) | HW-04 待实机 |
+| `SPEC-06` | P0 | `HUNT-N04` / `TID-N06` | 修复 + 升级 | 视频硬故障立即拦截（0 游戏按键）→ 归中 → 末帧放大检测退回 Switch 桌面 → 精准报错与通知 | [故障门禁](../crates/bdsp_automation/src/ports.rs#L519)、[缓存帧保护](../crates/bdsp_actions/src/zoom.rs#L152) | 已落地 | 属性 [`cached_zoom_detection_selects_home_sequence_and_timing`](../crates/bdsp_actions/tests/spec06_zoom_fault.rs#L18)<br>属性 [`hard_fault_and_cached_frame_belong_only_to_the_faulted_generation`](../crates/video_hub/tests/capture.rs#L111)<br>端到端回放 [`video_fault_parks_controller_and_notifies_during_preparation_and_wait`](../crates/core_scenarios/tests/hunt.rs#L418)<br>前端 [即使没收到启动事件，设备故障仍可见](../frontend/src/lib/capture-spec.test.ts#L80) | HW-05 待实机 |
+| `SPEC-07` | P0 | `HUNT-N05` | 修复 | 错过首个触发帧后留在同 Seed 顺延切下一个可达候选 | [同 Seed 顺延](../crates/bdsp_automation/src/hunt.rs#L1016)、[触发门禁](../crates/bdsp_automation/src/hunt.rs#L1636) | 已落地 | 属性 [`spec03_and_07_timeline_hit_waits_for_the_actual_event_and_skips_overdue_targets`](../crates/bdsp_automation/src/hunt.rs#L2785) | HW-03 待实机 |
+| `SPEC-08` | P0 | `#2` / `STARTER-N01` | 修复 | 御三家托管交接起点修正为 `Adv=1`，严格按 `19.190 s` 校验准备余量 | [托管窗口计算](../crates/bdsp_automation/src/starter.rs#L93)、[起点交接](../crates/bdsp_automation/src/hunt.rs#L1150) | 已落地 | 属性 [`reachable_requires_correct_parity_and_strict_preparation_window`](../crates/bdsp_automation/tests/spec08_starter.rs#L24)<br>端到端回放 [`managed_starter_selects_at_target_minus_delay`](../crates/core_scenarios/tests/starter.rs#L613)<br>端到端回放 [`managed_starter_skips_when_countdown_is_over_150_ms_late`](../crates/core_scenarios/tests/starter.rs#L620) | HW-06 待实机 |
+| `SPEC-09` | P0 | `#3` | 修复 | 完整补齐同步双表、队首切换脚本、同步撞闪脚本与同步性格覆盖 | [同步槽预检](../crates/bdsp_automation/src/preflight.rs#L333)、[双表筛选](../crates/bdsp_automation/src/hunt.rs#L1347)、[撞闪槽](../crates/bdsp_automation/src/hunt.rs#L1631) | 已落地 | 集成 [`spec09_both_sync_start_modes_check_switch_and_hit_slots`](../crates/bdsp_automation/tests/spec_hunt_flow.rs#L75)<br>属性 [`spec09_and_21_publish_both_tables_from_current_with_distinct_rows_and_slots`](../crates/bdsp_automation/src/hunt.rs#L2722)<br>前端 [同步模式与脚本槽](../frontend/src/lib/hunt-spec.test.ts#L38) | HW-07 待实机 |
+| `SPEC-10` | P1 | `#5` | 修复 | 过场校正连败 2 次直接进下一轮重跑测种脚本，普通校正保留原地补救重测 | [失败处置](../crates/bdsp_automation/src/hunt.rs#L974)、[原地补救](../crates/bdsp_automation/src/hunt.rs#L1292) | 已落地 | 属性 [`spec10_transition_failure_restarts_while_normal_failure_recaptures_in_place`](../crates/bdsp_automation/src/hunt.rs#L3311) | HW-04 待实机 |
+| `SPEC-11` | P1 | `#7` | 修复 | 判闪监看与撞闪/选球并发启动（游走按进战信号），两阶段每段超时恢复 `30 s` | [定点并发](../crates/bdsp_automation/src/hunt.rs#L1719)、[托管并发](../crates/bdsp_automation/src/starter.rs#L595)、[游走进战信号](../crates/bdsp_automation/src/scripts.rs#L106) | 已落地 | 属性 [`spec11_observer_reads_during_the_hit_and_is_reaped_on_error`](../crates/bdsp_automation/src/hunt.rs#L2892)<br>端到端回放 [`managed_starter_rejects_one_stopped_frame_with_delayed_ocr`](../crates/core_scenarios/tests/starter.rs#L630) | HW-08 待实机 |
+| `SPEC-12` | P1 | `#8` | 修复 | 目标为御三家时无论是否托管均用御三家判闪词，且「未知」强制停机保护 | [未知保护](../crates/bdsp_automation/src/hunt.rs#L1779)、[物种关键词](../crates/bdsp_automation/src/hunt.rs#L2181) | 已落地 | 属性 [`spec12_and_20_preserve_unknown_and_hold_capture_only_for_enabled_shiny`](../crates/bdsp_automation/src/hunt.rs#L3050) | HW-08 待实机 |
+| `SPEC-13` | P1 | `TID-已有#2` | 修复 | 自动 TID 捕获/求解失败服从轮次策略重开，移除隐藏 `captureRetries=0` 停机 | [自动 TID 重开](../crates/bdsp_automation/src/tid.rs#L153) | 已落地 | 属性 [`capture_and_solver_failures_follow_round_policy`](../crates/bdsp_automation/tests/spec_tid_flow.rs#L419)<br>集成 [`capture_timeout_with_zero_legacy_retries_restarts_counted_round`](../crates/bdsp_automation/tests/spec_tid_flow.rs#L369) | HW-01 待实机 |
+| `SPEC-14` | 基线 | `TID-N01` | 保留主线 | 以第 64 眨测量点作 `Adv=0` 起点，补跨 Adv 求解耗时迟到回归 | [测量时钟](../crates/bdsp_automation/src/tid.rs#L416)、[首键迟到检查](../crates/bdsp_automation/src/tid.rs#L570) | 保留主线，扩充边界回归 | 属性 [`measured_at_last_blink_is_shared_by_both_late_fences`](../crates/bdsp_automation/tests/spec_tid_flow.rs#L550)<br>端到端回放 [`naming_trigger_and_both_first_report_gates_reject_late_work`](../crates/core_scenarios/tests/tid.rs#L493) | HW-09 待实机 |
+| `SPEC-15` | P1 | `PROBE-N01` / `PROBE-N02` | 修复 + 升级 | Seed 配置必须先保存再试测；试测/手动/自动测种成功统一回填「最近成功 Seed」 | [试测保存检查](../crates/bdsp_core_gateway/src/capture.rs#L241)、[首轮和重开 Seed 回填](../crates/bdsp_core_gateway/src/automation.rs#L1145) | 已落地 | 集成 [`probe_rejects_missing_config_or_unsaved_changes_before_looking_for_video`](../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs#L125)<br>集成 [`probe_and_manual_seed_capture_share_recent_success_and_use_saved_parameters`](../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs#L417)<br>端到端回放 [`default_naming_keeps_the_scene_without_ocr`](../crates/core_scenarios/tests/tid.rs#L529)<br>前端 [未保存改动禁用试测](../frontend/src/lib/capture-spec.test.ts#L30)<br>前端 [共用最近成功 Seed](../frontend/src/lib/capture-spec.test.ts#L43)<br>前端 [恢复时保留更新事件](../frontend/src/lib/capture-spec.test.ts#L67) | HW-12 待实机 |
+| `SPEC-16` | P1 | `TOOL-N01` | 修复 | 桌面端补齐 QQ 私聊/群聊 6 位验证码绑定，兼容旧版下划线字段配置 | [绑定状态](../crates/notifier/src/qq_binding.rs#L129)、[网关绑定](../crates/bdsp_core_gateway/src/notifications.rs#L139)、[旧配置](../crates/notifier/src/qq_settings.rs#L6) | 已落地 | 属性 [`only_a_current_whole_code_for_the_right_target_completes_binding`](../crates/notifier/src/qq_binding.rs#L213)<br>集成 [`matched_code_auto_saves_once_and_refreshes_all_recipients`](../crates/bdsp_core_gateway/tests/spec16_qq_binding.rs#L332)<br>集成 [`cancellation_rejects_stale_bindings_on_each_transition`](../crates/bdsp_core_gateway/tests/spec16_qq_binding.rs#L430)<br>集成 [`legacy_recipient_fields_survive_loading`](../crates/bdsp_core_gateway/tests/spec16_qq_binding.rs#L285)<br>前端 [重新打开面板显示已落盘接收方](../frontend/src/lib/qq.test.ts#L22)<br>前端 [只显示网关当前有效的六位码](../frontend/src/lib/qq.test.ts#L51)<br>前端 [样例不会伪造绑定码或绑定结果](../frontend/src/lib/hunt-notify.test.ts#L112) | HW-11 待实机 |
+| `SPEC-17` | P2 | `#4` | 修复 | 同 Seed 连续 3 轮熔断按 `reachable == 0` 判断 | [可达数熔断](../crates/bdsp_automation/src/hunt.rs#L845)、[可达检查](../crates/bdsp_automation/src/hunt.rs#L1673) | 已落地 | 属性 [`spec17_three_same_seed_rounds_stop_when_filtered_rows_are_all_unreachable`](../crates/bdsp_automation/src/hunt.rs#L3417)<br>单元 [`capture_success_clears_failure_streak_and_empty_seed_guard_is_consecutive`](../crates/bdsp_automation/src/hunt.rs#L3207)<br>端到端回放 [`same_seed_zero_candidates_breaks_after_three_rounds`](../crates/core_scenarios/tests/hunt.rs#L22) | HW-10 待实机 |
+| `SPEC-18` | P2 | `#6` / `SEED-N02` | 修复 | 自动定点 20 眨校正复用独占手柄补齐第 10 眨 `L 100 ms` 保活；所有保活告警透出日志 | [保活触发与告警](../crates/bdsp_actions/src/blink.rs#L210)、[独占控制器](../crates/bdsp_automation/src/hunt.rs#L1251)、[手动与试测告警](../crates/bdsp_core_gateway/src/capture.rs#L391) | 已落地 | 属性 [`keepalive_failures_are_warnings_at_every_scheduled_blink`](../crates/bdsp_actions/tests/spec18_23_blink.rs#L150)<br>集成 [`keepalive_lease_and_write_errors_are_visible_in_manual_and_probe`](../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs#L331) | HW-03 待实机 |
+| `SPEC-19` | P2 | `#9` | 调整（方案 C） | 未闪且开逃跑续搜且有晚候选直接逃跑跳过反查；准备结束本轮按反查槽是否配置执行反查 | [逃跑优先](../crates/bdsp_automation/src/hunt.rs#L1033)、[反查槽预检](../crates/bdsp_automation/src/preflight.rs#L321) | 已落地 | 属性 [`spec19_only_runs_reverse_ocr_when_escape_is_unavailable_and_slot_exists`](../crates/bdsp_automation/src/hunt.rs#L3651)<br>端到端回放 [`normal_reverse_freezes_filter_then_shiny_reverse_stops_without_more_bytes`](../crates/core_scenarios/tests/hunt.rs#L240) | HW-10 待实机 |
+| `SPEC-20` | P2 | `#10` | 新规格重构 | 移除录像脚本槽，改为定点/御三家统一「出闪自动录像」开关 + 内建 `Capture 5000` | [录像配置](../crates/bdsp_config_store/src/configs.rs#L268)、[按键与失败处置](../crates/bdsp_automation/src/hunt.rs#L1821)、[旧槽过滤](../crates/bdsp_core_gateway/src/script.rs#L786) | 已落地 | 属性 [`spec12_and_20_preserve_unknown_and_hold_capture_only_for_enabled_shiny`](../crates/bdsp_automation/src/hunt.rs#L3050)<br>集成 [`spec20_ignores_the_legacy_record_asset`](../crates/bdsp_automation/tests/spec_hunt_flow.rs#L14)<br>前端 [忽略旧录像脚本槽](../frontend/src/lib/hunt-spec.test.ts#L55)<br>前端 [两种模式共用录像开关](../frontend/src/lib/hunt-spec.test.ts#L66) | HW-08 待实机 |
+| `SPEC-21` | P2 | `HUNT-N07` | 保留 + 文案 | 保留校正后相对向后范围 `[当前帧, 当前帧 + 搜索范围]`，明确前端标签与提示文案 | [相对搜索窗](../crates/bdsp_automation/src/hunt.rs#L1342) | 已落地 | 属性 [`spec09_and_21_publish_both_tables_from_current_with_distinct_rows_and_slots`](../crates/bdsp_automation/src/hunt.rs#L2722)<br>前端 [搜索范围是相对窗口](../frontend/src/lib/hunt-spec.test.ts#L75) | HW-02 待实机 |
+| `SPEC-22` | P2 | `TID-N02` | 保留 + 修复 | 保留多目标池选最早可达目标；移除后台预检 `999,999` 硬截断对齐前端与原版 | [TID 搜索范围与目标池](../crates/bdsp_automation/src/tid.rs#L50)、[预检上限](../crates/bdsp_automation/src/preflight.rs#L389) | 已落地 | 属性 [`range_bounds_and_large_scan_reach_final_candidate`](../crates/bdsp_automation/tests/spec_tid_flow.rs#L489)<br>集成 [`earliest_pool_match_must_have_nonnegative_trigger`](../crates/bdsp_automation/tests/spec_tid_flow.rs#L523)<br>前端 [自动 TID 保留十亿帧搜索上限](../frontend/src/pages/wave3-tools.test.ts#L160) | HW-09 待实机 |
+| `SPEC-23` | P2 | `TID-N03` | 修复 | 小卡比兽 64 眨无双眨眼，第 64 次闭眼立即结束采样并求解 | [末眨交接](../crates/bdsp_actions/src/blink.rs#L324) | 已落地 | 集成 [`munchlax_64_stops_on_the_last_closed_frame_and_hands_off_adv_zero`](../crates/bdsp_actions/tests/spec18_23_blink.rs#L166)<br>集成 [`munchlax_64_and_counter_match_golden`](../crates/bdsp_actions/tests/blink_replay.rs#L373) | HW-09 待实机 |
+| `SPEC-24` | P2 | `TID-N04` | 清理废案 | 彻底移除自动 TID 可选屏幕 OCR 核对/反查延迟代码与 UI | [取名收尾](../crates/bdsp_automation/src/tid.rs#L630)、[旧 OCR 区域](../crates/bdsp_core_gateway/src/ocr.rs#L193) | 已落地 | 集成 [`tid_ignores_legacy_ocr_fields_and_other_desktop_configs_roundtrip`](../crates/bdsp_config_store/tests/migration.rs#L499)<br>集成 [`display_tid_is_hidden_and_rejected_even_when_legacy_data_contains_it`](../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs#L88)<br>端到端回放 [`default_naming_keeps_the_scene_without_ocr`](../crates/core_scenarios/tests/tid.rs#L529)<br>前端 [自动 TID 和 OCR 页移除屏幕 TID 核对](../frontend/src/pages/wave3-tools.test.ts#L160)<br>前端 [仅完成取名时提示人工核对](../frontend/src/pages/wave3-tools.test.ts#L184) | HW-09 待实机 |
+| `SPEC-25` | P2 | `SEED-N01` / `SEED-N03` | 保留 + 修复 | 保留手动 `0..1,000,000` 与 20 眨 Timeline；线性实时走表周期统一为 `1.018 s` | [线性节拍](../crates/bdsp_actions/src/blink.rs#L286)、[手动校正](../crates/bdsp_core_gateway/src/capture.rs#L684) | 已落地 | 集成 [`twenty_blink_correction_searches_through_one_million_and_starts_timeline`](../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs#L472)<br>集成 [`probe_and_manual_seed_capture_share_recent_success_and_use_saved_parameters`](../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs#L417)<br>前端 [回填 Seed 时保留手动走表锚点](../frontend/src/lib/capture-spec.test.ts#L43) | HW-12 待实机 |
+| `SPEC-26` | P2 | `TOOL-N02` | 修复 | 手动判闪校准补齐 `× 1.2` 建议阈值、一键写回定点设置与按物种默认模式 | [判闪校准](../crates/bdsp_core_gateway/src/ocr.rs#L457) | 已落地 | 属性 [`calibration_suggests_one_point_two_times_the_measured_interval_in_either_mode`](../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs#L144)<br>前端 [按物种默认选模式且允许手动反选](../frontend/src/pages/wave3-tools.test.ts#L126)<br>前端 [应用建议阈值](../frontend/src/pages/wave3-tools.test.ts#L136) | HW-08 待实机 |
+| `SPEC-27` | P2 | `TOOL-N03` + 自动反查 OCR | 修复 | 个性全图兜底；能力页 `0%/+12%/+24%` 外层三级扩框重查；统一 `1.0 s` / `RIGHT 200 ms + 2.0 s`；手动支持部分框选并同源复用 | [OCR 反查外循环](../crates/bdsp_actions/src/ocr_panels.rs#L262)、[网关测试全部](../crates/bdsp_core_gateway/src/ocr.rs#L292) | 已落地 | 属性 [`spec27_reverse_rechecks_all_three_crops_when_valid_digits_match_nothing`](../crates/bdsp_automation/src/hunt.rs#L2937)<br>属性 [`partial_stats_test_every_subset_without_requiring_six_boxes`](../crates/bdsp_actions/tests/spec27_ocr_panels.rs#L298)<br>属性 [`standard_lease_timing_rejects_frames_taken_before_each_deadline`](../crates/bdsp_actions/tests/spec27_ocr_panels.rs#L386)<br>集成 [`test_all_with_only_hp_waits_for_the_stable_stats_and_expands_the_box`](../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs#L244)<br>集成 [`note_crop_missing_characteristic_uses_full_frame_without_overwriting_nature`](../crates/bdsp_actions/tests/spec27_ocr_panels.rs#L50)<br>前端 [仅按已保存区域决定测试与翻页](../frontend/src/pages/wave3-tools.test.ts#L103) | HW-12 待实机 |
+| `SPEC-28` | 基线 | `TOOL-N04` | 保留主线 | 独立 ID 表维持简洁布局 | [ID 表页面](../frontend/src/pages/TidIdTable.tsx)、[网关 ID 查询](../crates/bdsp_core_gateway/src/data.rs#L329) | 已落地 | 单元 [`tid_checkpoint_preserves_id_sequence_and_anchor_timing`](../crates/bdsp_core_gateway/src/data.rs#L2652)<br>前端 [独立 ID 表沿用目标池与 Adv 0 布局](../frontend/src/pages/wave3-tools.test.ts#L174) | HW-12 待实机 |
+| `SPEC-29` | P2 | `ECS-N01` | 修复 | 录制暂停/停止先排空事件队列，再补写抬起并立即向 Switch 发归中松键 | [排空与归中](../crates/bdsp_core_gateway/src/script.rs#L592) | 已落地 | 属性 [`ending_recording_preserves_written_edges_and_trims_idle_waits`](../crates/bdsp_core_gateway/tests/spec29_recording.rs#L89)<br>属性 [`recording_finish_releases_every_held_control`](../crates/ecs_runtime/tests/script.rs#L412) | HW-13 待实机 |
+| `SPEC-30` | P3 | `ECS-N02` / `ECS-AMIIBO` | 修复 + 清理 | 录制裁剪首尾空等 `WAIT`；彻底清理 Amiibo 功能（语句显式报错）；暂不做 `_参数` 表单与页内虚拟按钮 | [裁剪录制](../crates/ecs_runtime/src/recorder.rs#L64)、[旧 Amiibo 诊断](../crates/ecs_runtime/src/compile.rs#L774)、[宿主录制](../tauri-shell/src/host/keyboard_hook.rs#L1928) | 已落地 | 属性 [`recording_idle_does_not_change_exports`](../crates/ecs_runtime/tests/script.rs#L361)<br>属性 [`removed_amiibo_command_reports_unsupported_at_source`](../crates/ecs_runtime/tests/script.rs#L441)<br>单元 [`recording_preserves_native_and_page_edges_after_reopening`](../tauri-shell/src/host/keyboard_hook.rs#L1853)<br>前端 [Tauri 录制入口提交开窗意图并显示宿主回执](../frontend/src/lib/virtual-pad.test.ts#L123) | HW-13 待实机 |
+| `SPEC-LOCK` | 基线 | 独占契约 | 锁定 | 自动任务独占手柄，保活与停机保护复用同一连接 | [独占租约与故障保护](../crates/bdsp_automation/src/ports.rs#L538) | 已落地 | 集成 [`takeover_discards_queued_edges_and_manual_stays_in_standby`](../crates/controller_port/tests/easycon.rs#L564)<br>端到端回放 [`video_fault_parks_controller_and_notifies_during_preparation_and_wait`](../crates/core_scenarios/tests/hunt.rs#L418) | HW-05 待实机 |
+| `SPEC-LOOP` | 基线 | 轮次契约 | 锁定 | 总轮次受策略控制，同 Seed 续搜不算新轮 | [定点轮次](../crates/bdsp_automation/src/hunt.rs#L794)、[TID 轮次](../crates/bdsp_automation/src/tid.rs#L153) | 已落地 | 属性 [`capture_and_solver_failures_follow_round_policy`](../crates/bdsp_automation/tests/spec_tid_flow.rs#L419)<br>端到端回放 [`normal_reverse_freezes_filter_then_shiny_reverse_stops_without_more_bytes`](../crates/core_scenarios/tests/hunt.rs#L240)<br>端到端回放 [`same_seed_zero_candidates_breaks_after_three_rounds`](../crates/core_scenarios/tests/hunt.rs#L22) | HW-01、HW-10 待实机 |

@@ -304,12 +304,14 @@ function RoundDetails({ round, taskStatus, activeSummary, activeSnapshot, initia
       <div className="card-b">
         <dl className="kv records-seed">
           <dt>Seed0</dt><dd><Seed v={round.seed0} label="Seed0" /></dd>
-          <dt>本轮 delay</dt><dd className="num">{round.frozen.delay}{round.actualDelay !== undefined && <span className="dim">（反查实际 {round.actualDelay}）</span>}</dd>
+          <dt>本轮 delay</dt><dd className="num">{round.frozen.delay}{round.kind !== 'tid' && round.actualDelay !== undefined && <span className="dim">（反查实际 {round.actualDelay}）</span>}</dd>
           <dt>Seed1</dt><dd><Seed v={round.seed1} label="Seed1" /></dd>
           <dt>锁定 Adv</dt><dd className="num">{fmtInt(round.lockedAdv)}</dd>
           <dt>开始</dt><dd className="num">{fmtClock(round.startedAt)}</dd>
           <dt>候选</dt><dd className="num">{fmtInt(round.candidateCount)}</dd>
         </dl>
+        {/* SPEC-24: 轮次没有停机报告时也要提醒玩家核对训练家卡片。 */}
+        {round.kind === 'tid' && round.outcome === 'named' && !report && <div className="callout">请在游戏中核对实际 TID。</div>}
         {report && <RecordStopEvidence report={report} showCandidate={chooseEvidence} />}
         {round.warnings.length > 0 && <div className="callout warn" style={{ marginTop: 10 }}><I.warn s={14} />{round.warnings.join('；')}</div>}
       </div>

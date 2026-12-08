@@ -3,7 +3,7 @@
  * 只用于开发与验收；所有数据带「样例数据」标记，不代表真实计算结果。
  */
 import type {
-  ActivitySnapshot, AppliedStaticProfile, SearchSnapshot, AcceptedCapture, CaptureMode, HuntDelayUpdate, Backend, BackendEvent, Candidate, Commands, Devices, HuntConfig, HuntDelay, LogEntry, LogSource, Level, OcrRegion,
+  ActivitySnapshot, AppliedStaticProfile, SearchSnapshot, AcceptedCapture, LastSuccessfulSeed, CaptureMode, HuntDelayUpdate, Backend, BackendEvent, Candidate, Commands, Devices, HuntConfig, HuntDelay, LogEntry, LogSource, Level, OcrRegion,
   Phase, PreflightItem, Progress, RoundSummary, ScriptRunState, SeedConfig, StaticRow, StopReport, TidConfig,
   TidRow, TimelineItem, StartPoint, TaskKind, NamingResult, Rect, SeedPreview, TemplateDraft, ImageLabel,
 } from '../contract/types';
@@ -13,7 +13,7 @@ import { CompactResults, Xorshift128, makeRow, matchFilter, matchGroups, munchla
 import { SampleMatcher, type Template } from './match';
 import { copyText, downloadText, fmtInt, tid6 } from '../lib/format';
 import { migrateTarget, targetDetail, targetSummary } from '../lib/target';
-import { DEFAULT_STARTER_DELAY, huntDelay, huntShinyThreshold, STARTER_DELAY_LIMIT } from '../lib/hunt';
+import { DEFAULT_STARTER_DELAY, huntDelay, huntShinyThreshold, normalizeHuntConfig, STARTER_DELAY_LIMIT } from '../lib/hunt';
 import { labelProblems } from '../lib/labels';
 
 type Listener = (e: BackendEvent) => void;
@@ -103,8 +103,9 @@ export class SampleBackend implements Backend {
     start: 'script',
     loop: { kind: 'infinite' },
     delay: { strategy: 'fixed', base: 100, nextEstimate: 100, window: 5 },
-    scripts: { seed: 'BDSP测种.txt', advance: 'bdsp过帧.txt', shiny: null, reverse: '捕捉反查脚本.txt', record: '录屏.txt' },
+    scripts: { seed: 'BDSP测种.txt', advance: 'bdsp过帧.txt', shiny: null, reverse: '捕捉反查脚本.txt' },
     starterAuto: false,
+    autoRecordOnShiny: true,
     starterShinyThresholdSec: 5,
     syncMode: 'off',
     shinyThresholdSec: 4,
@@ -134,7 +135,6 @@ export class SampleBackend implements Backend {
     { id: 'spe', label: '速度', group: 'pokemon', rect: { x: 1500, y: 650, w: 180, h: 50 }, isDefault: true },
     { id: 'shinyDialog', label: '判闪对话', group: 'shiny', rect: { x: 6, y: 895, w: 1914, h: 175 }, isDefault: true },
     { id: 'starterBattle', label: '御三家战斗按钮', group: 'shiny', rect: { x: 1560, y: 700, w: 320, h: 320 }, isDefault: true },
-    { id: 'displayTid', label: 'Display TID', group: 'tid', rect: { x: 1290, y: 236, w: 300, h: 60 }, isDefault: false },
   ];
 
   private defaultOcrRegions = structuredClone(this.ocrRegions);
@@ -154,14 +154,15 @@ export class SampleBackend implements Backend {
   private lastStopReport: StopReport | null = null;
   private systemNotify = { enabled: false };
   private qqNotify: Commands['notify.getQqSettings']['res'] = {
-    appId: '', hasSecret: false, rememberSecret: false, enabled: false, userBound: false, groupBound: false,
+    appId: '', hasSecret: false, rememberSecret: false, enabled: false, userBound: false, groupBound: false, groupOpenidCount: 0,
     userEnabled: false, groupEnabled: false, onCompleted: true, onFailed: true, onStopped: false, attachImage: false,
   };
-  private qqBinding: Commands['notify.getQqBinding']['res'] = { ok: true, status: 'idle' };
+  private qqBinding: Commands['notify.getQqBinding']['res'] = { ok: true, status: 'idle', remainingSeconds: 0, generation: 0 };
   private preferences: Commands['prefs.get']['res'] = { previewAlwaysOnTop: false, previewShowRegions: true, zoomFactor: null, monitorCollapsed: false };
   private previewPreferences = samplePreviewPreferences();
   private keyboard: Commands['controller.getKeyboard']['res'] = { enabled: false, available: true };
   private accepted: AcceptedCapture | undefined;
+  private lastSuccessfulSeed: LastSuccessfulSeed | undefined;
   private manualRunning: { id: number; mode: CaptureMode; test: boolean } | null = null;
   private manualLive = false;
   private liveTicker = 0;
@@ -796,12 +797,12 @@ export class SampleBackend implements Backend {
         return r(this.staticExport(p.jobId, p.format));
 
       case 'capture.start':
-        this.manualCapture(p.mode, !!p.useDraft);
+        this.manualCapture(p.mode, !!p.test);
         return r(undefined);
       case 'capture.correct':
-        this.manualCapture('correction', !!p.useDraft, [p.seed0, p.seed1]);
+        this.manualCapture('correction', !!p.test, [p.seed0, p.seed1]);
         return r(undefined);
-      case 'capture.state': return r({ accepted: this.accepted, live: this.manualLive });
+      case 'capture.state': return r({ accepted: this.accepted, lastSuccessfulSeed: this.lastSuccessfulSeed, live: this.manualLive });
       case 'capture.liveStart': this.toggleManualLive(true); return r(undefined);
       case 'capture.liveStop': this.toggleManualLive(false); return r(undefined);
       case 'capture.stop':
@@ -836,21 +837,30 @@ export class SampleBackend implements Backend {
         const sequence = ++this.ocrSequence;
         await new Promise((resolve) => setTimeout(resolve, 700));
         if (sequence !== this.ocrSequence) throw new Error('已取消识别');
-        return r({ intervalMs: p.starter ? 5400 : 1200 });
+        // SPEC-26: 建议阈值使用秒，按实测间隔上浮 20%。
+        const intervalMs = p.starter ? 5400 : 1200;
+        return r({ intervalMs, suggestedThresholdSec: intervalMs / 1000 * 1.2, mode: p.starter ? 'starter' : 'normal' });
       }
       case 'ocr.test':
       case 'ocr.testAll': {
         this.checkFrame(p);
-        if (cmd === 'ocr.testAll' && this.devices.easycon.status !== 'connected') throw new Error('测试全部需要连接伊机控以翻页。');
+        // SPEC-27: 只读已保存的区域，能力值页需要手柄翻页。
+        const saved = this.ocrRegions.filter(({ group, isDefault, rect }) => group === 'pokemon' && !isDefault && rect.w > 0 && rect.h > 0);
+        if (cmd === 'ocr.testAll') {
+          if (!saved.length) throw new Error('请先框选并保存至少 1 个 OCR 区域。');
+          if (saved.some(({ id }) => id !== 'nature' && id !== 'characteristic') && this.devices.easycon.status !== 'connected') {
+            throw new Error('请先连接伊机控，以便翻到能力值页。');
+          }
+        }
         const sequence = ++this.ocrSequence;
         await new Promise((resolve) => setTimeout(resolve, 500));
         if (sequence !== this.ocrSequence) throw new Error('已取消识别');
         const sample: Record<string, string> = {
           nature: '固执', characteristic: '喜欢胡闹', hp: '173', atk: '161', def: '130', spa: '129', spd: '135', spe: '146',
-          shinyDialog: '野生的阿尔宙斯出现了！', starterBattle: '战斗', displayTid: '000123',
+          shinyDialog: '野生的阿尔宙斯出现了！', starterBattle: '战斗',
         };
         const result = (id: string) => ({ text: sample[id] ?? '', ok: id in sample });
-        return r(cmd === 'ocr.testAll' ? { results: Object.fromEntries(this.ocrRegions.filter((region) => region.group === 'pokemon').map((region) => [region.id, result(region.id)])) } : result(p.id));
+        return r(cmd === 'ocr.testAll' ? { results: Object.fromEntries(saved.map(({ id }) => [id, result(id)])) } : result(p.id));
       }
       case 'labels.list':
         await this.matcher.ready;
@@ -959,29 +969,16 @@ export class SampleBackend implements Backend {
           ...(!sameApp ? { userBound: false, groupBound: false, userEnabled: false, groupEnabled: false } : {}) };
         return r({ ...this.qqNotify });
       }
-      case 'notify.verifyQq': return r(this.qqNotify.appId && this.qqNotify.hasSecret
-        ? { ok: true, message: '样例验证成功' } : { ok: false, error: '机器人 AppID 或密钥未配置' });
+      case 'notify.verifyQq': return r({ ok: false, error: 'QQ 凭据验证需要桌面客户端' });
       case 'notify.startQqBinding':
-        this.qqBinding = { ok: true, kind: p.kind, status: 'waiting', code: '123456', expiresAt: Date.now() + 5000 };
+        // SPEC-16: 浏览器样例没有官方网关会话，不能签发验证码或假装绑定成功。
+        this.qqBinding = { ok: false, kind: p.kind, status: 'failed', remainingSeconds: 0, generation: 0, error: 'QQ 绑定需要桌面客户端' };
         return r({ ...this.qqBinding });
-      case 'notify.getQqBinding': {
-        if (this.qqBinding.status === 'waiting' && (this.qqBinding.expiresAt ?? 0) <= Date.now()) {
-          const kind = this.qqBinding.kind;
-          if (kind === 'user') Object.assign(this.qqNotify, { userBound: true, userEnabled: true });
-          if (kind === 'group') Object.assign(this.qqNotify, { groupBound: true, groupEnabled: true });
-          this.qqBinding = { ok: true, kind, status: 'bound' };
-        }
-        return r({ ...this.qqBinding });
-      }
+      case 'notify.getQqBinding': return r({ ...this.qqBinding });
       case 'notify.cancelQqBinding':
-        this.qqBinding = { ok: true, status: 'cancelled' };
+        this.qqBinding = { ok: true, status: 'cancelled', remainingSeconds: 0, generation: 0 };
         return r({ ...this.qqBinding });
-      case 'notify.testQq': {
-        const deliveries = [];
-        if (this.qqNotify.userEnabled && this.qqNotify.userBound) deliveries.push({ kind: 'user', ok: true });
-        if (this.qqNotify.groupEnabled && this.qqNotify.groupBound) deliveries.push({ kind: 'group', ok: true });
-        return r(deliveries.length ? { ok: true, message: '样例测试完成，未发送真实消息', deliveries } : { ok: false, error: '没有已启用且绑定的 QQ 接收方' });
-      }
+      case 'notify.testQq': return r({ ok: false, error: 'QQ 测试通知需要桌面客户端' });
       case 'notify.test':
         await new Promise((res) => setTimeout(res, 600));
         return r({ ok: true });
@@ -991,7 +988,7 @@ export class SampleBackend implements Backend {
 
   // ───────────── 启动检查 ─────────────
   private normHunt(c: HuntConfig): HuntConfig {
-    const x = structuredClone(c) as HuntConfig;
+    const x = normalizeHuntConfig(structuredClone(c));
     x.target = migrateTarget(x);
     delete (x as any).targets;
     if (x.starterDelay && isStarter(x.target.species)) {
@@ -1115,7 +1112,14 @@ export class SampleBackend implements Backend {
     const invalidDelay = starter && delay.nextEstimate >= STARTER_DELAY_LIMIT;
     items.push({ id: 'delay', group: 'target', label: 'Delay 策略', status: invalidDelay ? 'missing' : 'ok', required: true, delay,
       detail: invalidDelay ? '御三家固定 200 帧窗口要求 Delay 小于 78 帧。' : '预计 Delay ' + delay.nextEstimate });
-    if (!starter && c.syncMode && c.syncMode !== 'off' && !c.syncNature) items.push({ id: 'sync', group: 'target', label: '同步性格', status: 'missing', required: true, detail: '请选择同步精灵的性格。' });
+    // SPEC-09: 两种起始队首都使用同步双表，需要切换和同步撞闪脚本。
+    if (!starter && c.syncMode && c.syncMode !== 'off') {
+      if (!NATURES.some((nature) => nature === c.syncNature)) items.push({ id: 'sync', group: 'target', label: '同步性格', status: 'missing', required: true, detail: '请选择同步精灵的性格。' });
+      for (const [slot, label] of [['sync_switch', '切换首发脚本'], ['sync_shiny', '同步遇闪脚本']] as const) {
+        const path = c.scripts[slot];
+        items.push({ id: slot, group: 'script', label, status: path ? 'ok' : 'missing', required: true, detail: path ?? '未选择', fix: { kind: 'pickScript', slot } });
+      }
+    }
     const usesOcr = huntShinyThreshold(c, starter) > 0;
     if (!starter && c.escapeContinue && !usesOcr) items.push({ id: 'parameters', group: 'target', label: '运行参数', status: 'missing', required: true, detail: '启用逃跑续搜后必须将判闪阈值设为大于 0。' });
     if (usesOcr) items.push({ id: 'shinyDialog', group: 'ocr', label: 'OCR 判闪对话', status: 'ok', required: true, detail: starter ? '判闪对话与御三家战斗按钮' : '判闪对话', fix: { kind: 'openOcr', region: 'shinyDialog' } });
@@ -1125,7 +1129,10 @@ export class SampleBackend implements Backend {
   tidPreflight(c: TidConfig): PreflightItem[] {
     const v = this.devices.video.status === 'connected';
     const e = this.devices.easycon.status === 'connected';
+    // SPEC-22: 与自动 TID 实际搜索上限对齐，目标号码仍为六位。
+    const validRange = Number.isInteger(c.range) && c.range >= 0 && c.range <= 1_000_000_000;
     return [
+      { id: 'parameters', group: 'target', label: '搜索范围', status: validRange ? 'ok' : 'missing', required: true, detail: validRange ? `${fmtInt(c.range)} 帧` : '搜索范围必须为 0～1,000,000,000 帧' },
       { id: 'targets', group: 'target', label: '目标 Display TID', status: c.targets.length ? 'ok' : 'missing', required: true, detail: c.targets.length ? c.targets.map(tid6).join('、') : '至少加入 1 个号码', fix: { kind: 'addTarget' } },
       { id: 'video', group: 'device', label: '视频源', status: v ? 'ok' : 'missing', required: true, detail: v ? this.devices.video.device : '未连接', fix: { kind: 'connectVideo' } },
       { id: 'easycon', group: 'device', label: '伊机控', status: e ? 'ok' : 'missing', required: true, detail: e ? this.devices.easycon.port : '未连接', fix: { kind: 'connectEasyCon' } },
@@ -1262,7 +1269,7 @@ export class SampleBackend implements Backend {
       });
     }]);
     steps.push(['search', 900, () => {
-      this.lastSeed = seed;
+      this.recordRecentSeed(seed, this.hunt.starterAuto ? 'starter' : 'hunt');
       this.updateRound({ seed0: seed[0], seed1: seed[1] });
       this.tl('result', `捕获 Seed 成功`, { Seed0: seed[0], Seed1: seed[1] });
     }]);
@@ -1485,6 +1492,7 @@ export class SampleBackend implements Backend {
       });
     }]);
     steps.push(['search', 800, () => {
+      this.recordRecentSeed(this.tidSeed, 'tid');
       this.updateRound({ seed0: this.tidSeed[0], seed1: this.tidSeed[1] });
       if (this.run) this.computeTid(this.run.runId, round);
       this.tl('result', 'TID/SID Seed 捕获成功', { Seed0: this.tidSeed[0], Seed1: this.tidSeed[1] });
@@ -1555,6 +1563,7 @@ export class SampleBackend implements Backend {
       this.tl('warn', '搜索范围 30 000 内未命中目标，重新测种', {}, now - 5 * 60000);
       this.run.round = 2;
       this.beginRound(this.newRound(2, 'tid', 0, this.tid.delay, 0, now - 5 * 60000 + 1000));
+      this.recordRecentSeed(this.tidSeed, 'tid');
       this.tl('result', 'TID/SID Seed 捕获成功', { Seed0: this.tidSeed[0], Seed1: this.tidSeed[1] }, now - 3 * 60000);
       this.updateRound({ seed0: this.tidSeed[0], seed1: this.tidSeed[1] });
       this.emit({ type: 'phase', runId, round: 2, phase: 'waitTrigger', label: PHASE_LABEL.waitTrigger });
@@ -1617,7 +1626,7 @@ export class SampleBackend implements Backend {
     const st = now - 4 * 60000;
     const delay = starter ? 67 : 80;
     const seed: [string, string] = ['E4C1A9077B2D53F0', '19A0BC77D3E2F481'];
-    this.lastSeed = seed;
+    this.recordRecentSeed(seed, starter ? 'starter' : 'hunt');
     this.beginRound({ ...this.newRound(rd, kind, species, delay, starter ? 0 : 36, st), seed0: seed[0], seed1: seed[1] });
     const cands = this.genCandidates(seed, species, 27, 2000, { idx: 5 });
     this.candidates.set(`${runId}:${rd}`, cands);
@@ -1786,13 +1795,19 @@ export class SampleBackend implements Backend {
       const [seed0, seed1] = seedPair ?? ['52894F4C57C832DD', 'FB09215F46310E06'];
       const adv = mode === 'correction' ? 48213 : 0;
       const measuredAt = Date.now();
+      if (test || mode !== 'correction') this.recordRecentSeed([seed0, seed1], test ? 'probe' : 'manual');
       this.emit({ type: 'capture.result', mode, test, ok: true, seed0, seed1, adv, measuredAt, message: mode === 'correction' ? `校正成功：当前 Adv ${fmtInt(adv)}` : '捕获成功' });
       if (test) return;
       this.accepted = { mode, seed0, seed1, adv, measuredAt };
-      this.lastSeed = [seed0, seed1];
       this.toggleManualLive(true);
     }, 80);
     this.manualRunning = { id, mode, test };
+  }
+  // SPEC-15: 样例与桌面一致，手动校正锚点和最近测种成功分别保留。
+  private recordRecentSeed([seed0, seed1]: [string, string], source: LastSuccessfulSeed['source']) {
+    this.lastSuccessfulSeed = { seed0, seed1, source };
+    this.lastSeed = [seed0, seed1];
+    this.emit({ type: 'capture.lastSuccessfulSeed', lastSuccessfulSeed: this.lastSuccessfulSeed });
   }
   private toggleManualLive(active: boolean) {
     clearInterval(this.liveTicker);

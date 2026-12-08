@@ -1,0 +1,80 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it } from 'vitest';
+import type { HuntSyncMode } from '../contract/types';
+import { HuntConfigView } from '../pages/Hunt';
+import { DEFAULT_HUNT_DELAY, huntTransitionHint, normalizeHuntConfig } from './hunt';
+
+type HuntConfigInput = Parameters<typeof normalizeHuntConfig>[0];
+const base: HuntConfigInput = {
+  target: { species: 493, groups: [{ shiny: 'either' }] }, seedConfigId: 'config_bebe.json',
+  range: 100_000, maxWait: 500, start: 'capture', loop: { kind: 'once' },
+  delay: DEFAULT_HUNT_DELAY, scripts: {}, starterAuto: false, shinyThresholdSec: 4,
+  escapeContinue: false, correction: { maxAdv: 900_000, attempts: 2, onFail: 'nextRound', reseedAttempts: 1 },
+  transitionReserve: 500_000,
+};
+
+function renderConfig(patch: Partial<HuntConfigInput>) {
+  const cfg = normalizeHuntConfig({ ...base, ...patch });
+  return renderToStaticMarkup(createElement(HuntConfigView, {
+    cfg, savedConfig: cfg, setCfg: () => {}, dirty: false, saveConfig: async () => cfg,
+  }));
+}
+
+describe('定点配置行为规格', () => {
+  // SPEC-02: 零禁用，任意正数预留都在包含等号的近端进入过场。
+  it('预留为 0 时只走普通过帧', () => {
+    expect(huntTransitionHint(0)).toBe('过场预留为 0 时禁用过场，按普通过帧处理。');
+  });
+
+  it.each([1, 500, 100_000, 500_000])('预留 %i 帧时，先过帧逼近预留，再进过场', (reserve) => {
+    const hint = huntTransitionHint(reserve);
+    expect(hint).toContain('大于预留');
+    expect(hint).toContain('先过帧推进「剩余帧数 − 预留帧数」，正常校正后再比较');
+    expect(hint).toContain('小于或等于预留时运行过场脚本');
+  });
+
+  // SPEC-09: 只有普通定点启用同步双表时才显示独立的两个脚本槽。
+  it.each((['off', 'noSync', 'sync'] as const).flatMap((mode) =>
+    [false, true].map((starter): [HuntSyncMode, boolean] => [mode, starter]),
+  ))('模式 %s 且御三家托管 %s 时，同步槽随有效模式显示', (syncMode, starterAuto) => {
+    const scripts = { sync_switch: 'switch-test.ecs', sync_shiny: 'shiny-test.ecs' };
+    const html = renderConfig({ syncMode, starterAuto, target: { ...base.target, species: 393 }, scripts });
+    const visible = !starterAuto && syncMode !== 'off';
+    expect(html.includes('data-testid="pick-sync_switch"')).toBe(visible);
+    expect(html.includes('data-testid="pick-sync_shiny"')).toBe(visible);
+    expect(html.includes('id="hunt-sync-nature"')).toBe(visible);
+    expect(html.includes('重开后以此为准')).toBe(visible);
+    for (const [label, path] of [['队首切换脚本', scripts.sync_switch], ['同步撞闪脚本', scripts.sync_shiny]]) {
+      expect(html.includes(`${label}</b><span class="tag req">必需</span>`)).toBe(visible);
+      expect(html.includes(path)).toBe(visible);
+    }
+  });
+
+  // SPEC-20: 历史录像路径（含不合法值）全部忽略，其余插槽以及显式 false 不变。
+  it.each(['C:/old/record.ecs', null, 42, { invalid: true }].flatMap((record) =>
+    [undefined, true, false].map((enabled) => ({ record, enabled })),
+  ))('去掉历史录像槽，保留自动录像设置 $enabled', ({ record, enabled }) => {
+    const scripts = { seed: 'seed.ecs', sync_switch: 'switch.ecs', sync_shiny: 'shiny.ecs' };
+    const config = { ...base, autoRecordOnShiny: enabled, scripts: { ...scripts, record } };
+    const saved = normalizeHuntConfig(config);
+    expect(saved).toEqual({ ...config, autoRecordOnShiny: enabled ?? true, scripts });
+    expect(config.scripts.record).toEqual(record);
+    expect(normalizeHuntConfig(saved)).toEqual(saved);
+  });
+
+  it.each([false, true].flatMap((starter) => [false, true].map((enabled) => [starter, enabled])))('模式 %s 共用一个出闪自动录像开关，状态 %s', (starterAuto, enabled) => {
+    const html = renderConfig({ autoRecordOnShiny: enabled, starterAuto, target: { ...base.target, species: 393 } });
+    const inputs = html.match(/<input[^>]*id="hunt-auto-record-on-shiny"[^>]*>/g) ?? [];
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]?.includes('checked=""')).toBe(enabled);
+    expect(html).toContain('出闪自动录像');
+  });
+
+  // SPEC-21: 不同范围均以校正后的当前帧为起点，包含两端。
+  it.each([0, 1, 100_000, 1_000_000_000])('搜索范围 %i 帧是相对窗口', (range) => {
+    const html = renderConfig({ range });
+    expect(html).toContain('向后搜索范围（从当前帧起算）');
+    expect(html).toContain('[当前帧, 当前帧 + 搜索范围]');
+  });
+});

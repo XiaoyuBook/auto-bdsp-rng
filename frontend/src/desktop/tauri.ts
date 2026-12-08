@@ -96,10 +96,6 @@ export class TauriBackend implements DesktopBridge {
         const draft = response as Commands['config.captureTemplate']['res'];
         return { ...draft, url: draft.url || draftUrl(draft.draftId) };
       }
-      case 'tid.getConfig': {
-        const config = response as Commands['tid.getConfig']['res'];
-        return { ...config, ocrEnabled: config.ocrEnabled ?? false };
-      }
       default: return response;
     }
   }

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { QqBinding, QqRecipient, QqSettings, QqSettingsInput } from '../contract/types';
 import { errorText } from '../lib/frames';
 import { copyText } from '../lib/format';
-import { qqRecipientLabel, qqResultText } from '../lib/qq';
+import { qqBindingCode, qqRecipientLabel, qqResultText } from '../lib/qq';
 import { api, setState, setUi } from '../store';
 import { Spinner } from './icons';
 
@@ -20,8 +20,8 @@ export function QqNotifyPanel({ desktop }: { desktop: boolean }) {
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [reload, setReload] = useState(0);
-  const [now, setNow] = useState(Date.now);
   const pendingBinding = binding?.status === 'connecting' || binding?.status === 'waiting';
+  const bindingCode = qqBindingCode(binding);
   const dirty = saved !== null && draft !== null && Object.entries(draft).some(([key, value]) => key === 'secret' ? !!value : saved[key as keyof QqSettings] !== value);
 
   const load = (settings: QqSettings) => {
@@ -33,13 +33,27 @@ export function QqNotifyPanel({ desktop }: { desktop: boolean }) {
 
   useEffect(() => {
     let active = true;
-    Promise.all([api().request('notify.getQqSettings', {}), api().request('notify.getQqBinding', {})]).then(([settings, status]) => {
+    // SPEC-16: 查询状态可能完成落盘，须等它返回再读设置，避免重开面板仍显示未绑定。
+    api().request('notify.getQqBinding', {}).then(async (status) => {
+      if (!active) return;
+      const settings = await api().request('notify.getQqSettings', {});
       if (!active) return;
       load(settings);
       setBinding(status);
     }).catch((error: unknown) => { if (active) setFeedback({ ok: false, text: errorText(error) }); });
     return () => { active = false; };
   }, [reload]);
+
+  const acceptBinding = async (status: QqBinding, isActive = () => true) => {
+    // SPEC-16: QQ 回传可能抢先于取消或首次响应；只以网关已落盘的状态刷新接收方。
+    const settings = status.status === 'bound' ? await api().request('notify.getQqSettings', {}) : null;
+    if (!isActive()) return;
+    setBinding(status);
+    if (settings) {
+      load(settings);
+      setFeedback({ ok: true, text: 'QQ 接收方已绑定。' });
+    }
+  };
 
   useEffect(() => {
     if (!pendingBinding || busy) return;
@@ -49,18 +63,14 @@ export function QqNotifyPanel({ desktop }: { desktop: boolean }) {
       try {
         const status = await api().request('notify.getQqBinding', {});
         if (!active) return;
-        setNow(Date.now());
-        if (status.status === 'bound') {
-          const settings = await api().request('notify.getQqSettings', {});
-          if (!active) return;
-          load(settings);
-          setFeedback({ ok: true, text: 'QQ 接收方已绑定。' });
-        } else if (status.status === 'connecting' || status.status === 'waiting') {
+        await acceptBinding(status, () => active);
+        if (active && (status.status === 'connecting' || status.status === 'waiting')) {
           timer = window.setTimeout(poll, 1000);
         }
-        setBinding(status);
       } catch (error) {
         if (!active) return;
+        // SPEC-16: 查询失败时旧码可能已经轮换，先隐藏，再按原间隔重试。
+        setBinding((previous) => previous && { ...previous, code: undefined });
         setFeedback({ ok: false, text: errorText(error) });
         timer = window.setTimeout(poll, 2000);
       }
@@ -81,11 +91,10 @@ export function QqNotifyPanel({ desktop }: { desktop: boolean }) {
     setFeedback(null);
   };
   const startBinding = (kind: QqRecipient) => act(async () => {
-    setBinding(await api().request('notify.startQqBinding', { kind }));
-    setNow(Date.now());
+    await acceptBinding(await api().request('notify.startQqBinding', { kind }));
   });
   const cancelBinding = () => act(async () => {
-    setBinding(await api().request('notify.cancelQqBinding', {}));
+    await acceptBinding(await api().request('notify.cancelQqBinding', {}));
   });
   const runTest = (method: 'notify.testQq' | 'notify.verifyQq') => act(async () => {
     const result = await api().request(method, {});
@@ -124,20 +133,21 @@ export function QqNotifyPanel({ desktop }: { desktop: boolean }) {
           const label = qqRecipientLabel[kind];
           return <div className="row wrap" key={kind}>
             <label className="chk"><input type="checkbox" checked={draft[key]} disabled={busy || pendingBinding || !bound} onChange={(e) => set({ [key]: e.target.checked })} />接收{label}通知</label>
-            <span className="dim" style={{ fontSize: 12 }}>{bound ? '已绑定' : '未绑定'}</span>
+            <span className="dim" style={{ fontSize: 12 }}>{bound ? '已绑定' : '未绑定'}{kind === 'group' && saved.groupOpenidCount > 0 ? `（附加群 ${saved.groupOpenidCount}）` : ''}</span>
             <span className="sp" />
             <button className="btn sm" disabled={busy || pendingBinding || dirty || !saved.appId || !saved.hasSecret} onClick={() => void startBinding(kind)}>{bound ? '重新绑定' : '绑定'}{label}</button>
           </div>;
         })}
         {pendingBinding && <div className="callout col" role="status">
-          {binding.code ? <>
-            <span>{binding.kind === 'group' ? '在目标群中 @ 机器人并发送绑定码。' : '向机器人私聊发送绑定码。'}</span>
-            <div className="row wrap"><strong className="mono">{binding.code}</strong>{binding.expiresAt && <span className="dim">剩余 {Math.max(0, Math.ceil((binding.expiresAt - now) / 1000))} 秒</span>}
-              <button className="btn sm" onClick={() => void act(async () => {
-                if (!binding.code || !await copyText(binding.code)) throw new Error('无法复制绑定码，请手动选择复制。');
+          {bindingCode ? <>
+            <span>{bindingCode.kind === 'group' ? '在目标群中 @ 机器人并发送绑定码。' : '向机器人私聊发送绑定码。'}</span>
+            {bindingCode.renewed && <span className="hint">绑定码已更新，请发送当前绑定码。</span>}
+            <div className="row wrap"><strong className="mono">{bindingCode.code}</strong><span className="dim">剩余 {bindingCode.remainingSeconds} 秒</span>
+              <button className="btn sm" disabled={busy} onClick={() => void act(async () => {
+                if (!await copyText(bindingCode.code)) throw new Error('无法复制绑定码，请手动选择复制。');
                 setFeedback({ ok: true, text: '已复制绑定码。' });
               })}>复制</button></div>
-          </> : <span>正在连接 QQ 机器人…</span>}
+          </> : <span>{binding.status === 'connecting' ? '正在连接 QQ 机器人…' : '正在读取当前绑定码…'}</span>}
           <button className="btn sm" disabled={busy} onClick={() => void cancelBinding()}>取消绑定</button>
         </div>}
         <div className="row wrap">{Object.entries(eventLabels).map(([key, label]) => {

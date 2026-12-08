@@ -1,0 +1,199 @@
+import { Children, isValidElement, type ReactElement, type ReactNode } from 'react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { OcrRegion, RoundSummary, TidConfig } from '../contract/types';
+import { getState, type AppState } from '../store';
+import { RecordsPage } from './Records';
+import { TidPage } from './Tid';
+import { TidIdTable } from './TidIdTable';
+import { OcrPage } from './Tools';
+
+type Slot = { value: unknown; deps?: readonly unknown[]; cleanup?: void | (() => void) };
+const hooks = vi.hoisted(() => ({ index: 0, slots: [] as Slot[], effects: [] as Array<() => void> }));
+const wire = vi.hoisted(() => ({ request: vi.fn(), state: undefined as unknown as AppState }));
+
+// 用与虚拟手柄测试相同的轻量 Hook 替身驱动页面事件，保留真实 JSX 和请求参数。
+vi.mock('react', async (load) => ({
+  ...await load<typeof import('react')>(),
+  useState: (initial: unknown) => {
+    const slot = hooks.slots[hooks.index++] ??= { value: typeof initial === 'function' ? initial() : initial };
+    return [slot.value, (next: unknown) => { slot.value = typeof next === 'function' ? next(slot.value) : next; }];
+  },
+  useRef: (current: unknown) => (hooks.slots[hooks.index++] ??= { value: { current } }).value,
+  useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => {
+    const slot = hooks.slots[hooks.index++] ??= { value: null };
+    if (deps && slot.deps && deps.length === slot.deps.length && deps.every((dep, i) => Object.is(dep, slot.deps?.[i]))) return;
+    slot.deps = deps;
+    hooks.effects.push(() => { slot.cleanup?.(); slot.cleanup = effect(); });
+  },
+}));
+vi.mock('../store', async (load) => {
+  const actual = await load<typeof import('../store')>();
+  return {
+    ...actual,
+    getState: () => wire.state ?? actual.getState(),
+    api: () => ({ request: wire.request }),
+    useStore: (select: (state: AppState) => unknown) => select(wire.state),
+  };
+});
+vi.mock('../desktop/backend', () => ({ isTauri: true }));
+
+function mount<T>(component: () => T) {
+  const slots: Slot[] = [];
+  return (runEffects = true) => {
+    hooks.index = 0;
+    hooks.slots = slots;
+    hooks.effects = [];
+    const tree = component();
+    if (runEffects) hooks.effects.forEach((effect) => effect());
+    return tree;
+  };
+}
+
+type Element = ReactElement<Record<string, any>>;
+function nodes(node: ReactNode): Element[] {
+  if (!isValidElement<Record<string, any>>(node)) return [];
+  return [node, ...Children.toArray(node.props.children).flatMap(nodes)];
+}
+function text(node: ReactNode): string {
+  return Children.toArray(node).map((child) => isValidElement<{ children?: ReactNode }>(child) ? text(child.props.children) : String(child)).join('');
+}
+const button = (tree: ReactNode, label: string) => nodes(tree).find((node) => node.type === 'button' && text(node.props.children) === label);
+const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
+const frame = { frameId: 3, sourceId: '1', ts: 0, url: '', sourceWidth: 1920, sourceHeight: 1080 };
+const defaultState = getState();
+const tidConfig: TidConfig = { targets: [42, 123456], delay: 8, range: 1_000_000, seedConfigId: 'id.json', start: 'capture', scripts: { naming: 'name.txt' }, loop: { kind: 'once' } };
+
+beforeEach(() => {
+  wire.request.mockReset();
+  wire.state = { ...defaultState, connected: true, frame };
+});
+
+function region(id: string, isDefault = false, width = 1): OcrRegion {
+  return { id, group: 'pokemon', label: id, isDefault, rect: { x: 0, y: 0, w: width, h: 1 } };
+}
+
+async function ocrPage(regions: OcrRegion[], { species = 25, controller = false, intervalMs = 4000, startedMode = 'normal' } = {}) {
+  const initialHunt = { target: { species }, shinyThresholdSec: 4, starterShinyThresholdSec: 8, seedConfigId: 'old.json' };
+  const currentHunt = { ...initialHunt, seedConfigId: 'new.json' };
+  let hunt = initialHunt;
+  wire.state = { ...wire.state, devices: { ...wire.state.devices, easycon: { status: controller ? 'connected' : 'disconnected' } } };
+  wire.request.mockImplementation(async (command, payload) => {
+    if (command === 'ocr.regions') return regions;
+    if (command === 'hunt.getConfig') return hunt;
+    if (command === 'ocr.calibrateShiny') return { intervalMs, suggestedThresholdSec: intervalMs / 1000 * 1.2, mode: startedMode };
+    if (command === 'hunt.saveConfig') return payload.config;
+    if (command === 'ocr.testAll') return { results: { hp: { text: '36', ok: true } } };
+    throw new Error(`未预期的请求 ${command}`);
+  });
+  const render = mount(OcrPage);
+  render();
+  await flush();
+  const show = (group: 'pokemon' | 'shiny') => {
+    const tree = render();
+    nodes(tree).find((node) => node.props.options?.some((option: { v: string }) => option.v === 'pokemon'))!.props.onChange(group);
+    return render();
+  };
+  // OCR 只能读取实际显示帧的身份，模拟 VideoStage 的公开句柄。
+  const stage = nodes(render()).find((node) => node.props.ariaLabel === 'OCR 框选画面') as Element & { ref: { current: unknown } };
+  stage.ref.current = { displayedFrame: () => frame };
+  return { render, show, currentHunt, updateSavedHunt: () => { hunt = currentHunt; } };
+}
+
+describe('SPEC-27 手动测试全部', () => {
+  it.each([
+    { ids: ['nature'], controller: false, allowed: true },
+    { ids: ['characteristic'], controller: false, allowed: true },
+    { ids: ['hp'], controller: true, allowed: true },
+    { ids: ['hp'], controller: false, allowed: false },
+    { ids: ['nature', 'spe'], controller: false, allowed: false },
+    { ids: ['nature', 'spe'], controller: true, allowed: true },
+    { ids: [], controller: true, allowed: false },
+  ])('仅按已保存区域决定测试与翻页 $ids / $controller', async ({ ids, controller, allowed }) => {
+    // 默认框和空框都只是参考。即使视频已连接，也不能触发无有效区域的批量测试。
+    const { render } = await ocrPage([region('def', true), region('spd', false, 0), ...ids.map((id) => region(id))], { controller });
+    const testAll = button(render(), '测试全部');
+    expect(testAll?.props.disabled).toBe(!allowed);
+    if (allowed) {
+      await testAll!.props.onClick();
+      expect(wire.request.mock.calls.filter(([command]) => command.startsWith('ocr.test'))).toEqual([
+        ['ocr.testAll', { frameId: 3, sourceId: '1' }],
+      ]);
+    }
+  });
+});
+
+describe('SPEC-26 判闪校准', () => {
+  it.each([25, 387, 390, 393])('按物种 %i 默认选模式且允许手动反选', async (species) => {
+    const { render, show } = await ocrPage([], { species });
+    show('shiny');
+    await flush();
+    const mode = () => nodes(render()).find((node) => node.type === 'input' && node.props.type === 'checkbox')!;
+    expect(mode().props.checked).toBe(species !== 25);
+    mode().props.onChange({ target: { checked: species === 25 } });
+    expect(mode().props.checked).toBe(species === 25);
+  });
+
+  it.each([[4000, 'normal'], [1, 'normal'], [3999, 'starter'], [32_001, 'starter']] as const)(
+    '实测 %i ms / %s 仅在确认后写回该模式的原精度阈值', async (intervalMs, startedMode) => {
+      const { render, show, currentHunt, updateSavedHunt } = await ocrPage([], { intervalMs, startedMode });
+      show('shiny');
+      await flush();
+      const mode = nodes(render()).find((node) => node.type === 'input' && node.props.type === 'checkbox')!;
+      if (startedMode === 'starter') mode.props.onChange({ target: { checked: true } });
+      await button(render(), '校准闪光间隔')!.props.onClick();
+      const seconds = intervalMs / 1000 * 1.2;
+      expect(text(render())).toContain(`实测闪光间隔 ${(intervalMs / 1000).toFixed(3)} 秒`);
+      expect(text(render())).toContain(`建议判闪阈值 ${seconds.toFixed(3)} 秒`);
+      expect(wire.request).toHaveBeenCalledWith('ocr.calibrateShiny', { frameId: 3, sourceId: '1', starter: startedMode === 'starter' });
+      expect(wire.request.mock.calls.some(([command]) => command === 'hunt.saveConfig')).toBe(false);
+      updateSavedHunt();
+      await button(render(), '应用建议阈值')!.props.onClick();
+      expect(wire.request).toHaveBeenCalledWith('hunt.saveConfig', {
+        config: { ...currentHunt, [startedMode === 'starter' ? 'starterShinyThresholdSec' : 'shinyThresholdSec']: seconds },
+        delayUpdates: [],
+      });
+    },
+  );
+});
+
+describe('SPEC-22/24/28 自动 TID 与记录', () => {
+  it('保留十亿帧搜索上限并从自动 TID 配置和 OCR 页移除屏幕 TID 核对', async () => {
+    wire.request.mockResolvedValue(tidConfig);
+    const render = mount(TidPage);
+    render();
+    await flush();
+    const config = render() as Element;
+    const configTree = mount(() => (config.type as (props: Element['props']) => ReactNode)(config.props))(false);
+    expect(nodes(configTree).find((node) => node.props['aria-label'] === '搜索范围')?.props.max).toBe(1_000_000_000);
+    expect(nodes(configTree).some((node) => node.props['data-testid'] === 'tid-ocr-enabled')).toBe(false);
+    expect(text(configTree)).toContain('人工核对');
+    const { render: renderOcr } = await ocrPage([]);
+    expect(nodes(renderOcr()).flatMap((node) => node.props.options ?? []).some((option) => option.v === 'tid')).toBe(false);
+  });
+
+  it.each([0, 57, 1_000_000])('独立 ID 表沿用目标池与 Adv 0 布局（测种位置 %i）', (adv) => {
+    const render = mount(() => TidIdTable({ tabs: null, targets: tidConfig.targets, handoff: { seed0: '1', seed1: '2', adv, measuredAt: 1 }, consumeHandoff() {} }));
+    wire.request.mockResolvedValue({ tableId: 'table', total: 2, matches: [] });
+    const tree = render();
+    expect(text(tree)).toContain('搜索范围（从 Adv 0）');
+    expect(text(tree)).toContain('使用自动 TID 的 2 个目标号码');
+    expect(nodes(tree).filter((node) => node.type === 'input')).toHaveLength(2);
+    expect(wire.request).toHaveBeenCalledWith('tid.table.generate', expect.objectContaining({ adv, targets: tidConfig.targets }));
+  });
+
+  it.each(['named', 'noCandidate', 'missedTrigger'] as const)('历史轮次 %s 仅在完成取名时提示人工核对', async (outcome) => {
+    const summary: RoundSummary = {
+      runId: 'tid-run', round: 1, kind: 'tid', outcome, startedAt: 1,
+      frozen: { delay: 8, species: 0, strategy: 'fixed', scriptWaitFrames: 0 },
+      candidateCount: 0, warnings: [], researchCount: 0,
+    };
+    wire.request.mockResolvedValue([summary]);
+    const page = RecordsPage() as Element;
+    const view = mount(() => (page.type as (props: Element['props']) => ReactNode)(page.props));
+    view();
+    await flush();
+    const details = nodes(view()).find((node) => node.props.round === summary)!;
+    const tree = mount(() => (details.type as (props: Element['props']) => ReactNode)(details.props))(false);
+    expect(text(tree).includes('请在游戏中核对实际 TID')).toBe(outcome === 'named');
+  });
+});

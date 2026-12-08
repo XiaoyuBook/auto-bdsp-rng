@@ -3225,6 +3225,587 @@ mod tests {
         assert!(guard.searched(repeated, true));
     }
 
+    // 相邻两块 2×2 眼睛区域可分别模拟正常与过场模板。
+    fn eye_frame(video: &LatestFrameHub, seq: u64, at: u64, left: [u8; 4], right: [u8; 4]) {
+        use bdsp_actions::video_hub::{PixelFormat, PlaneLayout, RawFrame};
+        video
+            .publish(Arc::new(RawFrame {
+                source_id: "定点眨眼回放".into(),
+                frame_id: seq,
+                frame_seq: seq,
+                video_generation: video.generation(),
+                captured_at_ms: at,
+                width: 4,
+                height: 2,
+                pixel_format: PixelFormat::Gray8,
+                planes: vec![PlaneLayout {
+                    offset: 0,
+                    stride: 4,
+                }],
+                bytes: [
+                    left[0], left[1], right[0], right[1], left[2], left[3], right[2], right[3],
+                ]
+                .into(),
+            }))
+            .unwrap();
+    }
+
+    const OPEN_EYE: [u8; 4] = [0, 0, 255, 255];
+    const CLOSED_EYE: [u8; 4] = [0, 127, 127, 255];
+    const DOUBLE_EYE: [u8; 4] = [0, 128, 128, 255];
+    const REPLAY_SEED: SeedPair64 = SeedPair64(0xDE15C3C06E3C491D, 0x5679AE7823512BA9);
+
+    // 按虚拟时钟回放原始眨眼样本。每次进入采集阶段从头播同一颗 Seed。
+    fn with_eye_replay<T>(
+        h: &Harness,
+        replay_capture: impl Fn(u32) -> bool + Sync,
+        exercise: impl FnOnce(&AutomationContext<'_>) -> T,
+    ) -> T {
+        let corpus: Value =
+            serde_json::from_str(include_str!("../../test_corpus/rng/blink_40_seed.json")).unwrap();
+        let samples = corpus["frameScores"].as_array().unwrap();
+        let video = Arc::new(LatestFrameHub::new(NonZeroUsize::MIN));
+        let frames: Arc<dyn FrameHub> = video.clone();
+        let playback = Mutex::new((0, 0, 0, 0));
+        let sleep = |duration, _: &arbiter::CancelToken| {
+            let mut playback = playback.lock().unwrap();
+            let (round, start, next, seq) = &mut *playback;
+            let events = h.sink.0.lock().unwrap();
+            let capture = events.iter().rev().find_map(|event| match event {
+                WorkflowEvent::PhaseChanged { key, phase, .. } => Some((key.round, *phase)),
+                _ => None,
+            });
+            drop(events);
+            if let Some((this_round, Phase::Capture)) = capture.filter(|(r, _)| replay_capture(*r))
+            {
+                if *round != this_round {
+                    (*round, *start, *next) = (this_round, h.now.now_ms(), 0);
+                }
+                h.now.advance_by(duration);
+                while let Some(sample) = samples.get(*next) {
+                    let at = *start + (sample[0].as_f64().unwrap() * 1000.0).round() as u64;
+                    if at > h.now.now_ms() {
+                        break;
+                    }
+                    let pixels = if sample[1].as_f64().unwrap() >= 0.9 {
+                        OPEN_EYE
+                    } else if *next % 2 == 0 {
+                        CLOSED_EYE
+                    } else {
+                        DOUBLE_EYE
+                    };
+                    *seq += 1;
+                    eye_frame(&video, *seq, at, pixels, OPEN_EYE);
+                    *next += 1;
+                }
+            } else {
+                h.now.advance_by(duration);
+            }
+        };
+        let mut ctx = h.context(&sleep);
+        ctx.frame_hub = &frames;
+        exercise(&ctx)
+    }
+
+    #[test]
+    fn spec10_transition_failure_restarts_while_normal_failure_recaptures_in_place() {
+        // SPEC-10: 模拟首轮测种成功、连续两次校正超时，比较同轮补救与下一轮脚本。
+        for (transition, limit, seed_slot) in [
+            (true, 2, true),
+            (true, 1, true),
+            (true, 2, false),
+            (false, 2, true),
+        ] {
+            let h = Harness::new();
+            with_eye_replay(
+                &h,
+                |round| round == 1,
+                |ctx| {
+                    let mut run = fixture_run(
+                        ctx.expected_video_gen,
+                        ctx.expected_controller_gen,
+                        LoopMode::Count { count: limit },
+                    );
+                    run.config.start = StartPoint::Capture;
+                    run.config.range = 32;
+                    run.config.max_wait = 0;
+                    run.config.correction.attempts = 2;
+                    run.config.correction.reseed_attempts = 1;
+                    run.config.correction.on_fail = "reseed".into();
+                    run.prepared.first_round.delay = 8;
+                    // 撞闪另有 10 帧脚本等待。只保留第 20 帧，让第 2 帧触发必须先过帧或过场。
+                    let rows = generate_static(
+                        &StaticRequest {
+                            seed: REPLAY_SEED,
+                            range: ScanRange {
+                                initial_adv: 20,
+                                extra_adv: 0,
+                                offset: 0,
+                            },
+                            encounter: run.encounter,
+                            profile: run.prepared.profile,
+                            lead: Lead::None,
+                        },
+                        &[],
+                        None,
+                    )
+                    .unwrap();
+                    let target = &mut run.prepared.first_round.target.as_mut().unwrap().groups[0];
+                    target.iv_min = Some(rows[0].ivs);
+                    target.iv_max = target.iv_min;
+                    run.prepared.seed.capture.timeout_ms = 290_000;
+                    let slot = if transition { "transition" } else { "advance" };
+                    run.prepared.scripts.insert(
+                        slot.into(),
+                        FrozenScript::compile(&ScriptBundle::standalone("定位.ecs", "B 1"))
+                            .unwrap(),
+                    );
+                    if transition {
+                        run.config.transition_reserve = 2;
+                        let mut template = run.prepared.seed.clone();
+                        template.capture.timeout_ms = 20;
+                        run.prepared.transition = Some(template);
+                    }
+                    if seed_slot {
+                        run.prepared.scripts.insert(
+                            "seed".into(),
+                            FrozenScript::compile(&ScriptBundle::standalone("重开.ecs", "ZL 1"))
+                                .unwrap(),
+                        );
+                    } else {
+                        run.prepared.scripts.remove("seed");
+                    }
+                    let report = HuntRunner::new(run, &Provider::default()).run(ctx).unwrap();
+                    let events = h.sink.0.lock().unwrap();
+                    let phases = events
+                        .iter()
+                        .filter_map(|event| match event {
+                            WorkflowEvent::PhaseChanged { key, phase, .. } => {
+                                Some((key.round, *phase))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    assert!(
+                        phases.contains(&(1, Phase::Correction)),
+                        "{phases:?} {report:?}"
+                    );
+                    let summary = h.ledger.snapshot();
+                    let first = summary
+                        .round(&RoundKey::new(ctx.permit.run_id(), 1))
+                        .unwrap();
+                    // 普通校正的第三条警告来自补救测种，过场应恰有两次超时。
+                    assert_eq!(first.summary.warnings.len(), if transition { 2 } else { 3 });
+                    assert_eq!(phases.contains(&(1, Phase::Reseed)), !transition);
+                    let restarts = limit > 1 && seed_slot;
+                    assert_eq!(report.key.round, if restarts { 2 } else { 1 });
+                    assert_eq!(phases.contains(&(2, Phase::SeedScript)), restarts);
+                    assert_eq!(
+                        h.transport
+                            .reports()
+                            .iter()
+                            .filter(|r| r.buttons == [SwitchButton::Zl])
+                            .count(),
+                        usize::from(restarts)
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn spec17_three_same_seed_rounds_stop_when_filtered_rows_are_all_unreachable() {
+        // SPEC-17: 过滤表每轮都有候选，但 Delay 大于整个窗口，因此没有可达触发帧。
+        for range in [1, 17, 64] {
+            let h = Harness::new();
+            with_eye_replay(
+                &h,
+                |_| true,
+                |ctx| {
+                    let mut run = fixture_run(
+                        ctx.expected_video_gen,
+                        ctx.expected_controller_gen,
+                        LoopMode::Count { count: 4 },
+                    );
+                    run.config.start = StartPoint::Capture;
+                    run.config.range = range;
+                    run.prepared.seed.capture.timeout_ms = 290_000;
+                    let report = HuntRunner::new(run, &Provider::default()).run(ctx).unwrap();
+                    assert_eq!(
+                        (report.code, report.key.round),
+                        (StopCode::SameSeedNoCandidate, 3)
+                    );
+                    let events = h.sink.0.lock().unwrap();
+                    let snapshots = events
+                        .iter()
+                        .filter_map(|event| match event {
+                            WorkflowEvent::SearchSnapshotPublished { snapshot } => Some(snapshot),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(snapshots.len(), 3);
+                    for (index, snapshot) in snapshots.iter().enumerate() {
+                        assert_eq!(snapshot.round, index as u32 + 1);
+                        assert!(snapshot.raw_count > 0);
+                        assert_eq!(snapshot.reachable_count, 0);
+                        assert_eq!(
+                            (&snapshot.seed0, &snapshot.seed1),
+                            (&snapshots[0].seed0, &snapshots[0].seed1)
+                        );
+                    }
+                    assert_eq!(
+                        events
+                            .iter()
+                            .filter(|e| matches!(
+                                e,
+                                WorkflowEvent::PhaseChanged {
+                                    phase: Phase::SeedScript,
+                                    ..
+                                }
+                            ))
+                            .count(),
+                        2
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn spec04_escape_restores_tracking_and_normal_template_before_second_transition() {
+        use bdsp_rng::Xorshift128;
+
+        // SPEC-04: 过场和逃跑落点分别使用不同区域；逃跑后只给正常模板合法的 7 眨。
+        for normal_npc in [1, 2] {
+            let observations = |first, npc, count| {
+                let step = u64::from(npc) + 1;
+                let mut rng = Xorshift128::new(REPLAY_SEED).advanced(first);
+                let mut samples = vec![(0, OPEN_EYE)];
+                for (tick, kind) in (0u64..)
+                    .filter_map(|tick| {
+                        let kind = rng.next_u32() & 15;
+                        rng.advance(step - 1);
+                        (kind <= 1).then_some((tick, kind))
+                    })
+                    .take(count)
+                {
+                    let at = 1_100 + tick * 1_017;
+                    samples.push((at, CLOSED_EYE));
+                    if kind == 1 {
+                        samples.push((at + 380, DOUBLE_EYE));
+                    }
+                    samples.push((at + 750, OPEN_EYE));
+                }
+                samples
+            };
+            let batches = [
+                observations(80, 0u8, 20),
+                observations(1_500, normal_npc, 7),
+            ];
+            let h = Harness::new();
+            let video = Arc::new(LatestFrameHub::new(NonZeroUsize::MIN));
+            let frames: Arc<dyn FrameHub> = video.clone();
+            let playback = Mutex::new((0, 0, 0, 0));
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                let events = h.sink.0.lock().unwrap();
+                let corrections = events
+                    .iter()
+                    .filter(|event| {
+                        matches!(
+                            event,
+                            WorkflowEvent::PhaseChanged {
+                                phase: Phase::Correction,
+                                ..
+                            }
+                        )
+                    })
+                    .count();
+                let correction = events.iter().rev().find_map(|event| match event {
+                    WorkflowEvent::PhaseChanged { phase, .. } => Some(*phase),
+                    _ => None,
+                }) == Some(Phase::Correction);
+                drop(events);
+                let mut playback = playback.lock().unwrap();
+                let (phase, start, next, seq) = &mut *playback;
+                if *phase != corrections {
+                    (*phase, *start, *next) = (corrections, h.now.now_ms(), 0);
+                }
+                h.now.advance_by(duration);
+                if correction
+                    && let Some(samples) = corrections
+                        .checked_sub(1)
+                        .and_then(|index| batches.get(index))
+                {
+                    while let Some(&(offset, pixels)) = samples.get(*next) {
+                        if *start + offset > h.now.now_ms() {
+                            break;
+                        }
+                        let (left, right) = if corrections == 1 {
+                            (OPEN_EYE, pixels)
+                        } else {
+                            (pixels, OPEN_EYE)
+                        };
+                        *seq += 1;
+                        eye_frame(&video, *seq, *start + offset, left, right);
+                        *next += 1;
+                    }
+                }
+            };
+            let mut ctx = h.context(&sleep);
+            ctx.frame_hub = &frames;
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Once,
+            );
+            run.config.range = 8;
+            run.config.transition_reserve = 8;
+            run.config.max_wait = 8;
+            run.config.escape_continue = true;
+            run.config.correction.attempts = 1;
+            run.prepared.first_round.delay = 0;
+            // 本用例的撞闪脚本没有 `_闪帧`，同步清空启动时冻结的默认等待。
+            run.prepared.first_round.script_wait_frames = 0;
+            run.prepared.seed.npc = normal_npc;
+            run.prepared.seed.capture.timeout_ms = 300_000;
+            let mut transition = run.prepared.seed.clone();
+            transition.npc = 0;
+            transition.capture.region.x = 2;
+            transition.timeline = TimelineConfig {
+                npc: 0,
+                pokemon_npc: 0,
+                ..TimelineConfig::default()
+            };
+            run.prepared.transition = Some(transition);
+            for (slot, script) in [("shiny", "A 1"), ("transition", "B 1"), ("escape", "Y 1")] {
+                run.prepared.scripts.insert(
+                    slot.into(),
+                    FrozenScript::compile(&ScriptBundle::standalone(slot, script)).unwrap(),
+                );
+            }
+            let provider = Provider::default();
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let mut round = start_search(&runner, &ctx, &key);
+            let flow = round
+                .hunt(
+                    Position {
+                        seed: REPLAY_SEED,
+                        anchor: AdvAnchor {
+                            state: REPLAY_SEED.into(),
+                            advances: 0,
+                            measured_at_sec: 0.0,
+                            mode: AdvanceMode::Tracking { npc: normal_npc },
+                        },
+                    },
+                    &mut HuntGuard::default(),
+                )
+                .unwrap();
+            let events = h.sink.0.lock().unwrap();
+            assert!(
+                matches!(flow, RoundFlow::Next(result) if result.detail == "过场校正连续两次失败，结束本轮")
+            );
+            let resets = events
+                .iter()
+                .filter_map(|event| match event {
+                    WorkflowEvent::PhaseChanged { phase, .. }
+                        if matches!(phase, Phase::Transition | Phase::Escape) =>
+                    {
+                        Some(*phase)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                resets,
+                [Phase::Transition, Phase::Escape, Phase::Transition]
+            );
+            let completed = events
+                .iter()
+                .filter_map(|event| match event {
+                    WorkflowEvent::CaptureProgress { done, total, .. } if done == total => {
+                        Some(*total)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(completed, [20, 7]);
+            let searches = events
+                .iter()
+                .filter_map(|event| match event {
+                    WorkflowEvent::SearchSnapshotPublished { snapshot } => Some(snapshot),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(searches.len(), 3);
+            assert_eq!(searches[1].reachable_count, 9);
+            // 正常 NPC 的线性时钟每拍跳 npc+1 帧，只有该步长的触发帧可达。
+            assert_eq!(
+                searches[2].reachable_count,
+                1 + 8 / (usize::from(normal_npc) + 1)
+            );
+        }
+    }
+
+    #[test]
+    fn spec19_only_runs_reverse_ocr_when_escape_is_unavailable_and_slot_exists() {
+        use bdsp_actions::{
+            ocr_panels::NotesRegions,
+            vision_ops::ocr::{MockOcrEngine, OcrEngine},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // SPEC-19: 非闪后仍能追下一目标时保留战斗现场。仅在本轮收尾时执行已配置的反查。
+        for (enabled, escape_slot, later, reverse_slot) in [
+            (true, true, true, true),
+            (true, true, true, false),
+            (true, true, false, true),
+            (false, true, true, true),
+            (true, false, true, true),
+            (true, true, false, false),
+        ] {
+            let h = Harness::new();
+            let video = Arc::new(LatestFrameHub::new(NonZeroUsize::MIN));
+            let frames: Arc<dyn FrameHub> = video.clone();
+            let image = h.hub.latest(1).unwrap();
+            let playback = Mutex::new(0);
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                let mut seq = playback.lock().unwrap();
+                h.now.advance_by(duration);
+                *seq += 1;
+                let mut frame = (*image).clone();
+                frame.captured_at_ms = h.now.now_ms();
+                frame.frame_id = *seq;
+                frame.frame_seq = *seq;
+                video.publish(Arc::new(frame)).unwrap();
+            };
+            let dialog = Arc::new(AtomicUsize::new(0));
+            let reverse = Arc::new(AtomicUsize::new(0));
+            let dialog_reads = dialog.clone();
+            let reverse_reads = reverse.clone();
+            let engine: Arc<dyn OcrEngine> = Arc::new(MockOcrEngine::new(move |image, _| {
+                let text = match image.width() {
+                    12 => {
+                        if dialog_reads.fetch_add(1, Ordering::Relaxed) == 0 {
+                            "出现了！"
+                        } else {
+                            "去吧"
+                        }
+                    }
+                    64 => {
+                        reverse_reads.fetch_add(1, Ordering::Relaxed);
+                        "训练家笔记"
+                    }
+                    _ => {
+                        reverse_reads.fetch_add(1, Ordering::Relaxed);
+                        "999"
+                    }
+                };
+                Ok((text.into(), 0.99))
+            }));
+            let mut ctx = h.context(&sleep);
+            ctx.frame_hub = &frames;
+            ctx.ocr = Some(&engine);
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Once,
+            );
+            run.config.range = if later { 4 } else { 0 };
+            run.config.escape_continue = enabled;
+            run.config.correction.attempts = 1;
+            run.config.correction.on_fail = "restart".into();
+            run.prepared.first_round.delay = 0;
+            // 本用例的撞闪脚本从触发帧直接执行，冻结的等待也必须为零。
+            run.prepared.first_round.script_wait_frames = 0;
+            run.prepared.first_round.shiny_threshold_sec = Some(1.0);
+            run.prepared.ocr_regions.dialog = Some(RectPx {
+                x: 0,
+                y: 0,
+                w: 12,
+                h: 8,
+            });
+            run.prepared.ocr_regions.summary = Some(SummaryRegions {
+                notes: NotesRegions::default(),
+                stats: [RectPx {
+                    x: 20,
+                    y: 20,
+                    w: 20,
+                    h: 8,
+                }; 6],
+                ability: None,
+                gender: None,
+                shiny_mark: None,
+            });
+            for (slot, script) in [("shiny", "A 1"), ("escape", "B 1"), ("reverse", "X 1")] {
+                if slot == "shiny"
+                    || (slot == "escape" && escape_slot)
+                    || (slot == "reverse" && reverse_slot)
+                {
+                    run.prepared.scripts.insert(
+                        slot.into(),
+                        FrozenScript::compile(&ScriptBundle::standalone(slot, script)).unwrap(),
+                    );
+                }
+            }
+            let provider = Provider::default();
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let mut round = start_search(&runner, &ctx, &key);
+            let seed = SeedPair64(1, 2);
+            let flow = round
+                .hunt(
+                    Position {
+                        seed,
+                        anchor: AdvAnchor {
+                            state: seed.into(),
+                            advances: 0,
+                            measured_at_sec: 0.0,
+                            mode: AdvanceMode::Tracking { npc: 0 },
+                        },
+                    },
+                    &mut HuntGuard::default(),
+                )
+                .unwrap();
+            let should_escape = enabled && escape_slot && later;
+            let should_reverse = !should_escape && reverse_slot;
+            let result = match &flow {
+                RoundFlow::Next(result) | RoundFlow::Stop(result) => result,
+            };
+            assert!(
+                matches!(&flow, RoundFlow::Next(_))
+                    && result.outcome
+                        == if should_escape {
+                            RoundOutcome::Missed
+                        } else {
+                            RoundOutcome::NotShiny
+                        },
+                "{enabled}/{escape_slot}/{later}/{reverse_slot}：{:?} {}，判闪 OCR {} 次，反查 OCR {} 次",
+                result.outcome,
+                result.detail,
+                dialog.load(Ordering::Relaxed),
+                reverse.load(Ordering::Relaxed)
+            );
+            assert_eq!(dialog.load(Ordering::Relaxed), 2);
+            assert_eq!(reverse.load(Ordering::Relaxed) > 0, should_reverse);
+            let reports = h.transport.reports();
+            assert_eq!(
+                reports
+                    .iter()
+                    .filter(|r| r.buttons == [SwitchButton::B])
+                    .count(),
+                usize::from(should_escape)
+            );
+            assert_eq!(
+                reports
+                    .iter()
+                    .filter(|r| r.buttons == [SwitchButton::X])
+                    .count(),
+                usize::from(should_reverse)
+            );
+        }
+    }
+
     #[test]
     fn golden_reverse_guard_records_delay_and_retains_frame_without_input() {
         let corpus: Value = serde_json::from_str(include_str!(
