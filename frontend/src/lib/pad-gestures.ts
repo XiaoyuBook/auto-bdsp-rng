@@ -65,6 +65,13 @@ export function usePadGestures(actions: Actions, visible = true) {
     if (gesture.moved) pending.current = delta;
   };
 
+  const cancelOwnedPointer = (event: PointerEvent<HTMLElement>) => {
+    // 只取消所属指针，先清手势再通知宿主，避免随后的捕获丢失重复通知。
+    if (!current.current || current.current.pointer !== event.pointerId) return;
+    cancel();
+    actions.lostCapture?.();
+  };
+
   return {
     onPointerDown(event: PointerEvent<HTMLElement>) {
       if (current.current || event.button < 0 || event.button > 2) return;
@@ -99,15 +106,8 @@ export function usePadGestures(actions: Actions, visible = true) {
       else if (gesture.button === 1) { cancel(); actions.close(); }
       else if (!gesture.moved) enqueue(() => latest.current.reset());
     },
-    onPointerCancel(event: PointerEvent<HTMLElement>) {
-      if (current.current && current.current.pointer === event.pointerId) cancel();
-    },
-    onLostPointerCapture(event: PointerEvent<HTMLElement>) {
-      // 其他触点的捕获丢失不能取消正在进行的手势或请求宿主归中。
-      if (!current.current || current.current.pointer !== event.pointerId) return;
-      cancel();
-      actions.lostCapture?.();
-    },
+    onPointerCancel: cancelOwnedPointer,
+    onLostPointerCapture: cancelOwnedPointer,
     onContextMenu(event: MouseEvent<HTMLElement>) { event.preventDefault(); },
     onAuxClick(event: MouseEvent<HTMLElement>) { event.preventDefault(); },
   };
