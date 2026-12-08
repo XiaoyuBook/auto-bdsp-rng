@@ -1,4 +1,5 @@
 use std::{
+    io,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
@@ -27,7 +28,7 @@ use bdsp_automation::{
     tid::{TidRunFrozen, TidRunner},
 };
 use bdsp_config_store::configs::{LoopMode, StartPoint, TidConfig};
-use bdsp_ledger::{Phase, RoundKey, RunLedger, StopCode, StopReport};
+use bdsp_ledger::{Phase, RoundKey, RunLedger, StopCode, StopReport, TimelineKind};
 use bdsp_rng::{
     generator::{IdFilter, ScanRange, generate_ids},
     munchlax::MunchlaxAdvanceCounter,
@@ -38,6 +39,7 @@ use ecs_runtime::ScriptBundle;
 const SEED: SeedPair64 = SeedPair64(0x1111111122222222, 0x3333333344444444);
 const OPEN: [u8; 4] = [0, 0, 255, 255];
 const CLOSED: [u8; 4] = [0, 128, 128, 255];
+const KEEPALIVE_WRITE_ERROR: &str = "模拟保活串口写入失败";
 
 #[derive(Clone, Copy)]
 enum Capture {
@@ -130,6 +132,8 @@ struct Events<'a> {
     replay: &'a Replay,
     mock: &'a MockEasyConTransport,
     lag: &'a Lag,
+    fail_keepalive_at: Option<u32>,
+    logs: Mutex<Vec<(Phase, &'static str, Option<RoundKey>, String)>>,
     zoom: &'a AtomicUsize,
     zoom_at_capture: Mutex<Vec<usize>>,
     observed: Mutex<Vec<WorkflowEvent>>,
@@ -184,10 +188,22 @@ impl AutomationSink for Events<'_> {
             }
             _ => {}
         }
+        if let WorkflowEvent::CaptureProgress { done, .. } = &event
+            && self.fail_keepalive_at == Some(*done)
+        {
+            // SPEC-18: 动作层先发布进度，随后发送同一眨的 L 保活。
+            self.mock
+                .fail_next_write(io::Error::other(KEEPALIVE_WRITE_ERROR));
+        }
         self.observed.lock().unwrap().push(event);
     }
 
-    fn on_log(&self, _: Phase, _: &'static str, _: Option<&RoundKey>, _: String) {}
+    fn on_log(&self, phase: Phase, source: &'static str, key: Option<&RoundKey>, text: String) {
+        self.logs
+            .lock()
+            .unwrap()
+            .push((phase, source, key.cloned(), text));
+    }
 
     fn on_script_output(
         &self,
@@ -239,11 +255,13 @@ fn freeze(
 struct ResultWire {
     report: Arc<StopReport>,
     events: Vec<WorkflowEvent>,
+    logs: Vec<(Phase, &'static str, Option<RoundKey>, String)>,
     zoom_at_capture: Vec<usize>,
     seed_runs: usize,
     reads_after_search: usize,
     ocr_calls: usize,
     writes_after_search: usize,
+    keepalive_writes: usize,
     measured_at: u64,
     naming_started: bool,
 }
@@ -274,6 +292,16 @@ impl ResultWire {
 
 /// 运行真实采集、求解、冻结脚本和租约，只替换视频、串口及共享单调时钟。
 fn run(config: TidConfig, seed: bool, captures: &[Capture], lag: Lag) -> ResultWire {
+    run_with_keepalive_fault(config, seed, captures, lag, None)
+}
+
+fn run_with_keepalive_fault(
+    config: TidConfig,
+    seed: bool,
+    captures: &[Capture],
+    lag: Lag,
+    fail_keepalive_at: Option<u32>,
+) -> ResultWire {
     let timeout = if captures.iter().all(|c| matches!(c, Capture::Timeout)) {
         40
     } else {
@@ -307,6 +335,8 @@ fn run(config: TidConfig, seed: bool, captures: &[Capture], lag: Lag) -> ResultW
         replay: &replay,
         mock: &mock,
         lag: &lag,
+        fail_keepalive_at,
+        logs: Mutex::default(),
         zoom: &zoom,
         zoom_at_capture: Mutex::default(),
         observed: Mutex::default(),
@@ -351,6 +381,7 @@ fn run(config: TidConfig, seed: bool, captures: &[Capture], lag: Lag) -> ResultW
     ResultWire {
         report,
         events: sink.observed.into_inner().unwrap(),
+        logs: sink.logs.into_inner().unwrap(),
         zoom_at_capture: sink.zoom_at_capture.into_inner().unwrap(),
         seed_runs: mock
             .reports()
@@ -360,9 +391,94 @@ fn run(config: TidConfig, seed: bool, captures: &[Capture], lag: Lag) -> ResultW
         reads_after_search: replay.reads.load(Relaxed) - sink.reads_at_search.load(Relaxed),
         ocr_calls: ocr_calls.load(Relaxed),
         writes_after_search: mock.writes().len() - sink.writes_at_search.load(Relaxed),
+        keepalive_writes: mock
+            .reports()
+            .iter()
+            .filter(|report| report.buttons == [SwitchButton::L])
+            .count(),
         measured_at: sink.measured_at.load(Relaxed),
         naming_started: sink.naming_started.load(Relaxed),
     }
+}
+
+#[test]
+fn tenth_blink_write_failure_is_reported_before_device_loss() {
+    // SPEC-18: 固定反例。L 写入失败引发换代，停机说明仍是设备失联，告警须保留原始原因。
+    assert_keepalive_failure_is_reported(10);
+}
+
+#[test]
+fn every_scheduled_tid_keepalive_reports_failure_and_final_blink_sends_no_keepalive() {
+    // SPEC-18: 枚举 64 眨的所有保活点，确保每个眨次都保留写入错误。
+    for blink in (10..64).step_by(10) {
+        assert_keepalive_failure_is_reported(blink);
+    }
+    // 无故障时收满 64 眨且只有六次 L，末眨不补按。
+    let mut settings = config(ids(4, 0));
+    settings.delay = 4;
+    let result = run(settings, false, &[Capture::Good], Lag::default());
+    assert_eq!(result.report.code, StopCode::Completed);
+    assert!(
+        result
+            .events
+            .iter()
+            .any(|event| matches!(event, WorkflowEvent::CaptureProgress { done: 64, .. }))
+    );
+    assert_eq!(result.keepalive_writes, 6);
+}
+
+fn assert_keepalive_failure_is_reported(blink: u32) {
+    let result = run_with_keepalive_fault(
+        config(vec![65_781]),
+        false,
+        &[Capture::Good],
+        Lag::default(),
+        Some(blink),
+    );
+    assert_eq!(result.report.code, StopCode::DeviceLost);
+    assert_eq!(result.report.detail, "控制器已经断开或换代");
+    let prefix = format!("第 {blink} 眨保活失败");
+    let matches_warning =
+        |text: &str| text.contains(&prefix) && text.contains(KEEPALIVE_WRITE_ERROR);
+    let timeline = result
+        .events
+        .iter()
+        .take_while(|event| !matches!(event, WorkflowEvent::RunStopped { .. }))
+        .filter(|event| match event {
+            WorkflowEvent::TimelineAppended { item } => {
+                item.kind == TimelineKind::Warn
+                    && item.key == result.report.key
+                    && matches_warning(&item.text)
+            }
+            _ => false,
+        })
+        .count();
+    let log = result
+        .logs
+        .iter()
+        .filter(|(phase, source, key, text)| {
+            *phase == Phase::Capture
+                && *source == "tid"
+                && key.as_ref() == Some(&result.report.key)
+                && matches_warning(text)
+        })
+        .count();
+    assert_eq!(
+        (timeline, log),
+        (1, 1),
+        "{prefix}，停机说明：{}",
+        result.report.detail
+    );
+    let last_blink = result
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::CaptureProgress { done, .. } => Some(*done),
+            _ => None,
+        })
+        .next_back();
+    assert_eq!(last_blink, Some(blink));
+    assert_eq!(result.keepalive_writes, (blink / 10 - 1) as usize);
 }
 
 #[test]

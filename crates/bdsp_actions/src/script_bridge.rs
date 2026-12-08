@@ -319,6 +319,7 @@ fn frame_view(frame: &RawFrame) -> Result<ImageView<'_>, AdapterError> {
 fn video_error(error: VideoError) -> AdapterError {
     let code = match error {
         VideoError::NoFrames => "NO_FRAMES",
+        VideoError::NoFramesTimeout(_) => "NO_FRAMES_TIMEOUT",
         VideoError::FrameExpired => "FRAME_EXPIRED",
         VideoError::InvalidFrame => "INVALID_FRAME",
         _ => "LABEL_VIDEO_FAILED",

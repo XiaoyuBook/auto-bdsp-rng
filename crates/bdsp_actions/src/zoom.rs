@@ -32,6 +32,8 @@ pub enum ZoomError {
     Action(ActionError),
     Ocr(OcrError),
     StillZoomed,
+    /// 双 HOME 后未及时收到复核帧，无法确认已退出缩放。
+    VerificationTimedOut,
 }
 
 impl fmt::Display for ZoomError {
@@ -40,6 +42,7 @@ impl fmt::Display for ZoomError {
             Self::Action(err) => err.fmt(f),
             Self::Ocr(err) => err.fmt(f),
             Self::StillZoomed => f.write_str("双 HOME 后仍检测到缩放模式"),
+            Self::VerificationTimedOut => f.write_str("双 HOME 后未收到缩放复验帧"),
         }
     }
 }
@@ -152,10 +155,10 @@ pub fn park_to_switch_home_after_video_fault(
     // SPEC-06: 断流后先放开全部游戏按键，即使 OCR 慢也不让失去画面的游戏继续收到按住状态。
     lease.send_report(SwitchReport::NEUTRAL)?;
     ctx.check()?;
-    let detected = match (last_valid_frame, ocr) {
-        (Some(frame), Some(engine)) => detect_zoom_overlay(frame, Some(engine)),
-        // SPEC-06: 无缓存或无 OCR 时只单按 HOME，不盲猜处于缩放模式。
-        _ => Ok(false),
+    let detected = match last_valid_frame {
+        // SPEC-06: 有末帧即先尝试几何检测；未确认缩放才降级到单次 HOME。
+        Some(frame) => detect_zoom_overlay(frame, ocr),
+        None => Ok(false),
     };
     if matches!(detected, Ok(true)) {
         // SPEC-06: 双按间隔 100 ms，退出缩放后等待 500 ms 再按 HOME，防止第三键并入缩放手势。
@@ -200,8 +203,15 @@ pub fn recover_zoom_overlay(
     ctx.tap_report(lease, pressed, HOME_HOLD_MS)?;
     ctx.wait_ms(AFTER_HOME_MS)?;
 
-    let (first, first_ms) = check_frame(ctx.now_ms())?;
-    if first || check_frame(first_ms.saturating_add(ZOOM_CONFIRM_MS))?.0 {
+    // SPEC-01: 双 HOME 已改变玩家画面，必须收到复核帧才能继续运行测种脚本。
+    let mut verify_frame = |earliest_ms| {
+        check_frame(earliest_ms).map_err(|error| match error {
+            ZoomError::Action(ActionError::TimedOut) => ZoomError::VerificationTimedOut,
+            other => other,
+        })
+    };
+    let (first, first_ms) = verify_frame(ctx.now_ms())?;
+    if first || verify_frame(first_ms.saturating_add(ZOOM_CONFIRM_MS))?.0 {
         return Err(ZoomError::StillZoomed);
     }
     Ok(ZoomOutcome::Recovered)

@@ -79,7 +79,16 @@ fn no_frames_alerts_for_first_and_running_timeouts_then_tracks_disconnect() {
     let first_observed = Instant::now();
     wait_for(|| (hub.status(generation).unwrap() == CaptureStatus::NoFrames).then_some(()));
     assert!(first_observed.elapsed() >= Duration::from_millis(900));
-    assert!(hub.latest(generation).is_ok());
+    // SPEC-06: 一秒是预览告警门槛。五秒内恢复帧仍应重新进入 Live。
+    assert_eq!(hub.hard_fault(generation), None);
+    let last = hub.latest(generation).unwrap();
+    hub.publish(Arc::new(RawFrame {
+        frame_id: last.frame_id + 1,
+        frame_seq: last.frame_seq + 1,
+        ..last.as_ref().clone()
+    }))
+    .unwrap();
+    assert_eq!(hub.status(generation), Ok(CaptureStatus::Live));
     capture.stop(300).unwrap();
 
     let generation = capture.start(bars(Fault::DisconnectAfter(1)), 300).unwrap();

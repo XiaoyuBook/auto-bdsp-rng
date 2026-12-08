@@ -241,7 +241,10 @@ impl From<VideoError> for WorkflowFailure {
     fn from(error: VideoError) -> Self {
         if matches!(
             error,
-            VideoError::FrameExpired | VideoError::SourceLost | VideoError::WindowClosed
+            VideoError::FrameExpired
+                | VideoError::SourceLost
+                | VideoError::WindowClosed
+                | VideoError::NoFramesTimeout(_)
         ) {
             Self::new(StopCode::DeviceLost, error.to_string())
         } else {
@@ -368,17 +371,24 @@ impl AutomationContext<'_> {
         Ok(lease)
     }
 
-    /// 轮前检测并恢复 Switch 缩放。OCR 未配置时跳过；在当前代缺帧时由后续采集处理。
+    /// 轮前检测并恢复 Switch 缩放。无 OCR 时使用几何检测；复验失败时阻止测种脚本。
     pub fn recover_zoom(&self) -> Result<(), WorkflowFailure> {
         self.check()?;
-        let Some(ocr) = self.ocr else {
-            return Ok(());
-        };
+        let ocr = self.ocr.map(Arc::as_ref);
+        // SPEC-01: 无 OCR 仍要检查现有画面。当前代完全无帧时无法几何检测，由后续采集处理。
+        if ocr.is_none()
+            && matches!(
+                self.frame_hub.latest(self.expected_video_gen),
+                Err(VideoError::NoFrames)
+            )
+        {
+            return self.check();
+        }
         let lease = self.lease()?;
         let mut cursor = FrameCursor::new(self.frame_hub.as_ref(), self.expected_video_gen);
         let result =
             recover_zoom_overlay(self.action_context(), &mut cursor, &lease, 1_000, |frame| {
-                detect_zoom_overlay(frame, Some(ocr.as_ref()))
+                detect_zoom_overlay(frame, ocr)
             });
         let released = lease.release_neutral();
         self.check()?;
