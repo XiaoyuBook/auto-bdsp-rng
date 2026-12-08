@@ -29,7 +29,7 @@ pub struct TextRegion {
     pub ink: TextInk,
 }
 
-/// 笔记页区域。配置独立单行框时优先读该框，缺项或无法读出时可由 `panel` 补齐。
+/// 笔记页区域。配置独立单行框时优先读该框，仍缺项时依次读取正文框和全图。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct NotesRegions {
     /// 笔记正文范围，需包含性格、相遇叙述、个性、口味行，避开页签、标题和图标。
@@ -169,6 +169,22 @@ pub struct SummaryNavigationTiming {
     pub frame_timeout_ms: u64,
 }
 
+impl SummaryNavigationTiming {
+    /// SPEC-27 稳定时序。`frame_timeout_ms` 是每张帧在稳定期结束后的等待预算（毫秒）。
+    pub const fn spec27(frame_timeout_ms: u64) -> Self {
+        Self {
+            right_hold_ms: 200,
+            settle_ms: 2000,
+            frame_timeout_ms,
+        }
+    }
+
+    /// 反查脚本结束至截取训练家笔记的稳定期（毫秒）。
+    pub const NOTES_SETTLE_MS: u64 = 1000;
+    /// 能力值或反查未命中时隔多久再重拍（毫秒）。
+    pub const RETRY_INTERVAL_MS: u64 = 500;
+}
+
 /// 同步 OCR 动作。可由生产 ONNX 引擎或离线 Mock 提供识别结果。
 /// 取消检查在截图、翻页和每次 OCR 前后执行。等待新帧及控制器写入由注入的回调负责响应取消。
 pub struct PanelOcr<'a> {
@@ -202,23 +218,49 @@ impl<'a> PanelOcr<'a> {
     pub fn read_pokemon_summary(
         &self,
         regions: &SummaryRegions,
-        mut capture: impl FnMut(SummaryPage, Option<&RawFrame>) -> Result<Arc<RawFrame>, PanelOcrError>,
+        capture: impl FnMut(SummaryPage, Option<&RawFrame>) -> Result<Arc<RawFrame>, PanelOcrError>,
         turn_right: impl FnOnce() -> Result<(), PanelOcrError>,
     ) -> Result<PokemonSummary, PanelOcrError> {
+        self.read_pokemon_summary_checked(
+            regions,
+            capture,
+            turn_right,
+            |_| Ok(()),
+            |summary| Ok(Some(summary)),
+        )?
+        .ok_or(PanelOcrError::StatsUnreadable)
+    }
+
+    /// 先读已稳定的笔记，再翻页一次。翻页回调应等待能力页稳定后返回。
+    /// 每张可读能力页交给 `accept`，返回 `Some` 即成功，`None` 表示零候选、继续扩框。
+    /// 重试前调用 `wait_retry`（毫秒），随后采集序号更大的新帧。回调错误立即终止。
+    /// 全部读不清返回 `StatsUnreadable`，有可读帧但零候选返回 `Ok(None)`。
+    pub fn read_pokemon_summary_checked<T>(
+        &self,
+        regions: &SummaryRegions,
+        mut capture: impl FnMut(SummaryPage, Option<&RawFrame>) -> Result<Arc<RawFrame>, PanelOcrError>,
+        turn_right: impl FnOnce() -> Result<(), PanelOcrError>,
+        mut wait_retry: impl FnMut(u64) -> Result<(), PanelOcrError>,
+        mut accept: impl FnMut(PokemonSummary) -> Result<Option<T>, PanelOcrError>,
+    ) -> Result<Option<T>, PanelOcrError> {
         let notes_frame = self.capture(&mut capture, SummaryPage::Notes, None)?;
         let (notes_width, notes_height) = (notes_frame.width, notes_frame.height);
         // 先验证能力页配置。两页使用同一分辨率，无效校准无需移动游戏界面。
-        for region in regions.stats.into_iter().chain(
-            [regions.ability, regions.gender, regions.shiny_mark]
-                .into_iter()
-                .flatten()
-                .map(|region| region.region),
-        ) {
+        for region in regions.stats {
+            if stat_anchor(region, notes_width, notes_height).is_none() {
+                return Err(PanelOcrError::InvalidRegion(region));
+            }
+        }
+        for region in [regions.ability, regions.gender, regions.shiny_mark]
+            .into_iter()
+            .flatten()
+            .map(|region| region.region)
+        {
             if clipped(region, notes_width, notes_height).is_none() {
                 return Err(PanelOcrError::InvalidRegion(region));
             }
         }
-        let (nature, characteristic) = self.read_notes(&notes_frame, regions.notes)?;
+        let (nature, characteristic) = self.read_notes_partial(&notes_frame, regions.notes)?;
         self.check_cancel()?;
         let turned = turn_right();
         self.check_cancel()?;
@@ -226,7 +268,15 @@ impl<'a> PanelOcr<'a> {
 
         let notes_key = notes_frame.key();
         let mut last = notes_frame;
-        for level in 0..=2 {
+        let mut any_readable = false;
+        // SPEC-27: 合理读数仍可能把 6 看成 8。让反查结果决定是否重拍，笔记与翻页只做一次。
+        for level in STAT_EXPANSION_LEVELS {
+            if level > 0 {
+                self.check_cancel()?;
+                let waited = wait_retry(SummaryNavigationTiming::RETRY_INTERVAL_MS);
+                self.check_cancel()?;
+                waited?;
+            }
             let frame = self.capture(&mut capture, SummaryPage::Stats, Some(&last))?;
             if let Some(stats) = self.read_stats(&frame, regions.stats, level)? {
                 let ability = self
@@ -239,7 +289,8 @@ impl<'a> PanelOcr<'a> {
                     .read_optional(&frame, regions.shiny_mark)?
                     .and_then(|text| parse_shiny_mark(&text));
                 self.check_cancel()?;
-                return Ok(PokemonSummary {
+                any_readable = true;
+                let accepted = accept(PokemonSummary {
                     stats,
                     nature,
                     characteristic,
@@ -249,14 +300,23 @@ impl<'a> PanelOcr<'a> {
                     notes_frame: notes_key,
                     stats_frame: frame.key(),
                 });
+                // SPEC-27: 反查期间收到停止时，不发布候选，也不再等待或重拍。
+                self.check_cancel()?;
+                if let Some(value) = accepted? {
+                    return Ok(Some(value));
+                }
             }
             last = frame;
         }
-        Err(PanelOcrError::StatsUnreadable)
+        if any_readable {
+            Ok(None)
+        } else {
+            Err(PanelOcrError::StatsUnreadable)
+        }
     }
 
-    /// 从当前训练家笔记页读取并用已归中的独占租约翻页一次。
-    /// 方向帽松开并经过稳定期后才采集能力页帧。每次重拍继续等待同一代的独立帧。
+    /// 从已经稳定的训练家笔记页开始，用已归中的独占租约翻页一次。
+    /// 按键松开后等待 `timing.settle_ms` 毫秒，读不清时等 500 毫秒再重拍。
     pub fn read_pokemon_summary_with_lease(
         &self,
         regions: &SummaryRegions,
@@ -265,16 +325,58 @@ impl<'a> PanelOcr<'a> {
         lease: &ControllerLease,
         timing: SummaryNavigationTiming,
     ) -> Result<PokemonSummary, PanelOcrError> {
-        let stats_ready_ms = Cell::new(0_u64);
-        self.read_pokemon_summary(
+        self.read_summary_using_lease(regions, (ctx, cursor, lease), timing, None, |summary| {
+            Ok(Some(summary))
+        })?
+        .ok_or(PanelOcrError::StatsUnreadable)
+    }
+
+    /// 反查脚本结束后调用。等待笔记稳定、用已归中的独占租约翻页，再按档取新帧并反查。
+    /// 生产调用使用 `SummaryNavigationTiming::spec27`。返回值与 `read_pokemon_summary_checked` 相同。
+    pub fn read_pokemon_summary_checked_with_lease<T>(
+        &self,
+        regions: &SummaryRegions,
+        ctx: ActionContext<'_>,
+        cursor: &mut FrameCursor<'_>,
+        lease: &ControllerLease,
+        timing: SummaryNavigationTiming,
+        accept: impl FnMut(PokemonSummary) -> Result<Option<T>, PanelOcrError>,
+    ) -> Result<Option<T>, PanelOcrError> {
+        self.check_cancel()?;
+        // SPEC-27: 反查脚本结束后，笔记页动画须完全稳定；拒绝稳定前缓存的帧。
+        let notes_ready = ctx
+            .now_ms()
+            .saturating_add(SummaryNavigationTiming::NOTES_SETTLE_MS);
+        ctx.wait_until(notes_ready)?;
+        self.read_summary_using_lease(
             regions,
-            |page, _after| {
-                let now = ctx.now_ms();
-                let earliest = match page {
-                    SummaryPage::Notes => 0,
-                    SummaryPage::Stats => stats_ready_ms.get(),
-                };
-                Ok(cursor.next(ctx, earliest, now.saturating_add(timing.frame_timeout_ms))?)
+            (ctx, cursor, lease),
+            timing,
+            Some(notes_ready),
+            accept,
+        )
+    }
+
+    fn read_summary_using_lease<T>(
+        &self,
+        regions: &SummaryRegions,
+        (ctx, cursor, lease): (ActionContext<'_>, &mut FrameCursor<'_>, &ControllerLease),
+        timing: SummaryNavigationTiming,
+        notes_ready: Option<u64>,
+        accept: impl FnMut(PokemonSummary) -> Result<Option<T>, PanelOcrError>,
+    ) -> Result<Option<T>, PanelOcrError> {
+        let not_before = Cell::new(notes_ready.unwrap_or(0));
+        let settle = |ms| -> Result<(), PanelOcrError> {
+            let ready = ctx.now_ms().saturating_add(ms);
+            ctx.wait_until(ready)?;
+            not_before.set(ready);
+            Ok(())
+        };
+        self.read_pokemon_summary_checked(
+            regions,
+            |_, _| {
+                let deadline = ctx.now_ms().saturating_add(timing.frame_timeout_ms);
+                Ok(cursor.next(ctx, not_before.get(), deadline)?)
             },
             || {
                 let right = SwitchReport {
@@ -282,11 +384,11 @@ impl<'a> PanelOcr<'a> {
                     ..SwitchReport::NEUTRAL
                 };
                 ctx.tap_report(lease, right, timing.right_hold_ms)?;
-                let ready = ctx.now_ms().saturating_add(timing.settle_ms);
-                ctx.wait_until(ready)?;
-                stats_ready_ms.set(ready);
-                Ok(())
+                // SPEC-27: 从松键开始等能力页稳定；重拍也只收等待结束后的独立帧。
+                settle(timing.settle_ms)
             },
+            settle,
+            accept,
         )
     }
 
@@ -407,21 +509,63 @@ impl<'a> PanelOcr<'a> {
         self.recognize(&image, OcrPath::RecOnly, OcrConstraint::FreeText)
     }
 
-    fn read_notes(
+    /// 在单张笔记帧中读已配置项，框使用原始画面的像素坐标。正文框代表读取性格与个性。
+    /// 返回 `(性格下标, 个性下标)`，缺框或无法确认时返回 `None`；不执行翻页或等待。
+    pub fn read_notes_partial(
         &self,
         frame: &RawFrame,
         regions: NotesRegions,
     ) -> Result<(Option<u8>, Option<u8>), PanelOcrError> {
-        let nature = self
+        self.check_cancel()?;
+        let mut nature = self
             .read_optional(frame, regions.nature)?
             .and_then(|text| parse_nature(&text));
-        let characteristic = self
+        let mut characteristic = self
             .read_optional(frame, regions.characteristic)?
             .and_then(|text| dictionary_index(&normalize(&text), &CHARACTERISTICS));
         if let Some(panel) = regions.panel
             && (nature.is_none() || characteristic.is_none())
         {
-            return self.read_notes_panel(frame, panel, nature, characteristic);
+            (nature, characteristic) =
+                self.read_notes_panel(frame, panel, nature, characteristic)?;
+        }
+        let need_nature = nature.is_none() && (regions.nature.is_some() || regions.panel.is_some());
+        let need_characteristic = characteristic.is_none()
+            && (regions.characteristic.is_some() || regions.panel.is_some());
+        // SPEC-27: 地点换行会把个性推离校准框，红字掩码也会漏字。仅笔记页允许从全图补缺。
+        if (need_nature || need_characteristic)
+            && let Some(text) = self.recognize(
+                &crop(
+                    frame,
+                    RectPx {
+                        x: 0,
+                        y: 0,
+                        w: frame.width,
+                        h: frame.height,
+                    },
+                )?,
+                OcrPath::DetRec,
+                OcrConstraint::FreeText,
+            )?
+        {
+            let lines: Vec<_> = text.lines().map(normalize).collect();
+            if need_nature {
+                nature = unique_note_match(&NATURES, |word| {
+                    lines.iter().any(|line| {
+                        let value = line
+                            .strip_suffix("的性格")
+                            .or_else(|| line.strip_suffix("性格"))
+                            .or_else(|| line.strip_prefix("性格"))
+                            .unwrap_or(line);
+                        value == word
+                    })
+                });
+            }
+            if need_characteristic {
+                characteristic = unique_note_match(&CHARACTERISTICS, |word| {
+                    lines.iter().any(|line| line.contains(word))
+                });
+            }
         }
         Ok((nature, characteristic))
     }
@@ -437,6 +581,7 @@ impl<'a> PanelOcr<'a> {
         let panel =
             clipped(panel, frame.width, frame.height).ok_or(PanelOcrError::InvalidRegion(panel))?;
         let image = crop(frame, panel)?;
+        // SPEC-27: 第一行红字是性格，最后一行红字上方是个性，优先按页面真实位置读。
         let red = ink_mask(&image, TextInk::Red)?.expect("红字使用 HSV 掩码");
         let bands = ink_bands(&red);
         if let Some(&(top, bottom)) = bands.first() {
@@ -486,6 +631,50 @@ impl<'a> PanelOcr<'a> {
         Ok((nature, characteristic))
     }
 
+    /// 在同一能力页帧上测试已配置的能力框。顺序为 HP、攻击、防御、特攻、特防、速度。
+    /// 坐标单位为像素。依次尝试三级扩框，返回可读字段最多的一组；未配置或未读出返回 `None`。
+    /// 若六项齐全但疑似掉位，则弃用该组。无有效配置返回全 `None`，非法已配置框返回错误。
+    pub fn read_stats_partial(
+        &self,
+        frame: &RawFrame,
+        regions: [Option<RectPx>; 6],
+    ) -> Result<[Option<u16>; 6], PanelOcrError> {
+        self.check_cancel()?;
+        let requested = regions.iter().flatten().count();
+        let mut best = [None; 6];
+        let mut best_count = 0;
+        // SPEC-27: 手动测试只读已选框，也沿用能力页三级扩框与六项掉位防呆。
+        for level in STAT_EXPANSION_LEVELS {
+            let mut values = [None; 6];
+            for (index, region) in regions.into_iter().enumerate() {
+                if let Some(region) = region {
+                    values[index] = self.read_stat(frame, region, index, level)?;
+                }
+            }
+            if let [
+                Some(hp),
+                Some(atk),
+                Some(def),
+                Some(spa),
+                Some(spd),
+                Some(spe),
+            ] = values
+                && has_digit_drop([hp, atk, def, spa, spd, spe])
+            {
+                continue;
+            }
+            let count = values.iter().flatten().count();
+            if count == requested {
+                return Ok(values);
+            }
+            if count > best_count {
+                best = values;
+                best_count = count;
+            }
+        }
+        Ok(best)
+    }
+
     fn read_stats(
         &self,
         frame: &RawFrame,
@@ -494,24 +683,40 @@ impl<'a> PanelOcr<'a> {
     ) -> Result<Option<[u16; 6]>, PanelOcrError> {
         let mut values = [0; 6];
         for (index, region) in regions.into_iter().enumerate() {
-            self.check_cancel()?;
-            let anchor = clipped(region, frame.width, frame.height)
-                .ok_or(PanelOcrError::InvalidRegion(region))?;
-            let expanded = expand(anchor, frame.width, frame.height, level);
-            let image = crop(frame, expanded)?;
-            let Some(value) = self
-                .recognize(&image, OcrPath::RecOnly, OcrConstraint::FreeText)?
-                .and_then(|text| parse_stat(&text, index))
-            else {
+            let Some(value) = self.read_stat(frame, region, index, level)? else {
                 return Ok(None);
             };
             values[index] = value;
         }
-        // 低等级页面可能确实有个位数。与旧版一致，仅在整页最大值至少为 50 时判疑似掉位。
-        let digit_drop =
-            values.iter().any(|&value| value >= 50) && values.iter().any(|&value| value < 10);
-        Ok((!digit_drop).then_some(values))
+        Ok((!has_digit_drop(values)).then_some(values))
     }
+
+    fn read_stat(
+        &self,
+        frame: &RawFrame,
+        region: RectPx,
+        index: usize,
+        level: u32,
+    ) -> Result<Option<u16>, PanelOcrError> {
+        self.check_cancel()?;
+        let anchor = stat_anchor(region, frame.width, frame.height)
+            .ok_or(PanelOcrError::InvalidRegion(region))?;
+        let image = crop(frame, expand(anchor, frame.width, frame.height, level))?;
+        Ok(self
+            .recognize(&image, OcrPath::RecOnly, OcrConstraint::FreeText)?
+            .and_then(|text| parse_stat(&text, index)))
+    }
+}
+
+const STAT_EXPANSION_LEVELS: std::ops::RangeInclusive<u32> = 0..=2;
+
+fn has_digit_drop(values: [u16; 6]) -> bool {
+    // SPEC-27: 低等级页面可有个位数；仅六项中最大值至少为 50 才判疑似掉位。
+    values.iter().any(|&value| value >= 50) && values.iter().any(|&value| value < 10)
+}
+
+fn stat_anchor(region: RectPx, width: u32, height: u32) -> Option<RectPx> {
+    clipped(region, width, height).filter(|r| (r.w, r.h) != (width, height))
 }
 
 fn clipped(region: RectPx, width: u32, height: u32) -> Option<RectPx> {
@@ -521,12 +726,16 @@ fn clipped(region: RectPx, width: u32, height: u32) -> Option<RectPx> {
 }
 
 fn expand(region: RectPx, width: u32, height: u32, level: u32) -> RectPx {
+    // SPEC-27: 只做 0/12/24%（最少 0/4/8 px）扩框；全图会混入等级、经验值及 PP 数字。
     let pad =
         |size| ((u64::from(size) * u64::from(level) * 12).div_ceil(100) as u32).max(4 * level);
     let (dx, dy) = (pad(region.w), pad(region.h));
     let (x, y) = (region.x.saturating_sub(dx), region.y.saturating_sub(dy));
     let right = (region.x + region.w).saturating_add(dx).min(width);
     let bottom = (region.y + region.h).saturating_add(dy).min(height);
+    if level > 0 && (right - x, bottom - y) == (width, height) {
+        return expand(region, width, height, level - 1);
+    }
     RectPx {
         x,
         y,
@@ -623,6 +832,16 @@ fn stat_integer(text: &str) -> Option<u16> {
 fn parse_nature(text: &str) -> Option<u8> {
     let value = normalize(text).replace("的性格", "").replace("性格", "");
     dictionary_index(&value, &NATURES)
+}
+
+fn unique_note_match(dictionary: &[&str], matches: impl Fn(&str) -> bool) -> Option<u8> {
+    // SPEC-27: 全图范围大，只补入唯一标准词；相互冲突的命中不参与反查筛选。
+    let mut indices = dictionary
+        .iter()
+        .enumerate()
+        .filter(|(_, word)| matches(word));
+    let (index, _) = indices.next()?;
+    indices.next().is_none().then_some(index as u8)
 }
 
 fn dictionary_index(value: &str, dictionary: &[&str]) -> Option<u8> {

@@ -23,8 +23,6 @@ pub enum ScriptInput {
     Button { key: String, pressed: bool },
     /// 摇杆绝对坐标，`x`、`y` 均为 `0..=255`，中立为 `128`。
     Stick { side: StickSide, x: u8, y: u8 },
-    /// 设备特有槽位命令，仅在执行到对应语句时发送，不进入暂停重放状态。
-    Amiibo { slot: u8 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

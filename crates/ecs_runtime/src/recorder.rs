@@ -14,7 +14,7 @@ pub struct ScriptRecorder {
 }
 
 impl ScriptRecorder {
-    /// 以 `started_at_ms` 为起点创建录制器。第一条边沿较晚时会输出起始 `WAIT`。
+    /// 以单调毫秒 `started_at_ms` 创建中立录制器；首个有效边沿是输出脚本的起点。
     pub fn new(started_at_ms: u64) -> Self {
         Self {
             buttons: BTreeSet::new(),
@@ -58,16 +58,13 @@ impl ScriptRecorder {
                     }
                 })
             }
-            ScriptInput::Amiibo { slot } => {
-                if *slot > 9 {
-                    return Err("AMIIBO 槽位必须在 0..=9".into());
-                }
-                Some(format!("AMIIBO {slot}"))
-            }
         };
         self.last_seen = at_ms;
         if let Some(line) = line {
-            self.write_wait(at_ms - self.last_written);
+            // SPEC-30: 第一条有效操作前没有手柄动作，实时追加时也不写起首空等。
+            if !self.lines.is_empty() {
+                self.write_wait(at_ms - self.last_written);
+            }
             self.lines.push(line);
             self.last_written = at_ms;
         }
@@ -79,13 +76,17 @@ impl ScriptRecorder {
         &self.lines
     }
 
-    /// 结束录制，保留至 `ended_at_ms` 的最后一段等待，并补齐仍持有的释放动作。
-    /// 时间戳倒退时返回错误。输出正文使用 LF。
+    /// 消费并结束本段录制。调用方应先排空已写出的输入边沿，并负责在设备上归中。
+    /// `ended_at_ms` 为同一单调时钟的毫秒值，早于最后一条边沿则报错。输出正文使用 LF。
     pub fn finish(mut self, ended_at_ms: u64) -> Result<String, String> {
         if ended_at_ms < self.last_seen {
             return Err("结束时间早于最后录制时间".into());
         }
-        self.write_wait(ended_at_ms - self.last_written);
+        // SPEC-29: 暂停或停止时补写所有未松控件的释放，保留截至此刻的真实持有时长。
+        // SPEC-30: 已全部释放或从未操作时，最后一段是空闲，不向录制文本追加 WAIT。
+        if !self.buttons.is_empty() || self.sticks.iter().any(|&pos| pos != (128, 128)) {
+            self.write_wait(ended_at_ms - self.last_written);
+        }
         self.lines
             .extend(self.buttons.into_iter().map(|key| format!("{key} UP")));
         for (index, name) in ["LS", "RS"].into_iter().enumerate() {

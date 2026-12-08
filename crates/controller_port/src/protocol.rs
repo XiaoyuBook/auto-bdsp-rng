@@ -5,8 +5,6 @@ use crate::{ControllerError, HatDir, SerialTransport, StickPos, SwitchButton, Sw
 pub(crate) const BAUD_RATES: [u32; 2] = [115_200, 9_600];
 pub(crate) const HELLO: [u8; 3] = [0xA5, 0xA5, 0x81];
 pub(crate) const HELLO_REPLY: u8 = 0x80;
-pub(crate) const AMIIBO_COMMAND: u8 = 0x91;
-pub(crate) const ACK: u8 = 0xFF;
 
 const BUTTONS: [SwitchButton; 14] = {
     use SwitchButton::*;

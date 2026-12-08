@@ -7,14 +7,13 @@ use std::{
 
 use crate::{
     SerialTransport, SwitchReport,
-    protocol::{ACK, AMIIBO_COMMAND, HELLO, HELLO_REPLY},
+    protocol::{HELLO, HELLO_REPLY},
 };
 
 #[derive(Default)]
 struct MockState {
     disconnected: bool,
     hello_replies: BTreeMap<u32, Vec<u8>>,
-    amiibo_reply: Option<Vec<u8>>,
     writes: Vec<Vec<u8>>,
     reports: Vec<SwitchReport>,
     opens: Vec<(String, u32)>,
@@ -61,11 +60,6 @@ impl MockEasyConTransport {
             .unwrap()
             .hello_replies
             .insert(baud_rate, bytes.into());
-    }
-
-    /// 替换槽位命令应答。空序列会使等待到期。
-    pub fn set_amiibo_reply(&self, bytes: impl Into<Vec<u8>>) {
-        self.shared.state.lock().unwrap().amiibo_reply = Some(bytes.into());
     }
 
     /// 故障状态为真时打开与收发返回 `NotConnected`，并唤醒已挂起的 I/O。
@@ -229,10 +223,6 @@ impl SerialTransport for MockEasyConTransport {
                         .map(Vec::as_slice)
                         .unwrap_or(&[HELLO_REPLY]),
                 );
-            }
-            [0xA5, 0..=15, AMIIBO_COMMAND] => {
-                self.replies
-                    .extend(state.amiibo_reply.as_deref().unwrap_or(&[ACK]));
             }
             _ => {
                 if let Some(report) = <[u8; 8]>::try_from(bytes)

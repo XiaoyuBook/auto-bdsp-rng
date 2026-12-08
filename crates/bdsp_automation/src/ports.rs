@@ -8,20 +8,24 @@ use std::{
 
 use arbiter::{AutomationRunSlot, CancelToken, Clock, NeutralReceipt, RunPermit};
 use bdsp_actions::{
-    controller_port::{ControllerError, ControllerLease, ControllerPort},
+    controller_port::{
+        ControllerError, ControllerLease, ControllerPort, NeutralReceipt as ControllerReceipt,
+    },
     timing::{ActionClock, ActionContext, ActionError, CancelCheck, FrameCursor, frame_image},
     video_hub::{FrameHub, VideoError},
     vision_ops::{
         ocr::OcrEngine,
         pixel::{Rect, encode_png},
     },
-    zoom::{ZoomError, detect_zoom_overlay, recover_zoom_overlay},
+    zoom::{
+        ZoomError, detect_zoom_overlay, park_to_switch_home_after_video_fault, recover_zoom_overlay,
+    },
 };
 use bdsp_config_store::configs::{LoopMode, StartPoint};
 use bdsp_ledger::{
     Candidate, ControllerNeutral, FrameSnapshot, LedgerError, NeutralStatus, Phase, Progress,
     RoundFrozen, RoundKey, RoundOutcome, RoundSummary, RunLedger, StopCode, StopReport, TaskKind,
-    TimelineItem,
+    TidOutcome, TimelineItem,
 };
 
 /// 采集进度的用途。
@@ -295,19 +299,31 @@ pub struct AutomationContext<'a> {
 }
 
 impl AutomationContext<'_> {
-    /// 在设备操作和等待边界拒绝用户取消及设备换代。取消与换代并发时保留取消原因。
+    /// 在设备操作和等待边界拒绝取消、设备换代及视频硬故障。取消与设备故障并发时保留取消原因。
     pub fn check(&self) -> Result<(), WorkflowFailure> {
         if self.permit.cancel_token().is_cancelled() {
             return Err(WorkflowFailure::new(StopCode::UserStopped, "运行已取消"));
         }
+        if (self.video_generation)() != self.expected_video_gen {
+            return Err(WorkflowFailure::new(
+                StopCode::DeviceLost,
+                "视频主动断开或已切换采集源",
+            ));
+        }
+        // SPEC-06: 采集卡掉线或窗口关闭不一定推进代数。纯倒计时也须停止，不能等到下一次取帧才拦截游戏按键。
+        if let Some(error) = self.frame_hub.hard_fault(self.expected_video_gen) {
+            return Err(WorkflowFailure::new(
+                StopCode::DeviceLost,
+                video_fault_detail(&error),
+            ));
+        }
         let controller = self.controller.output();
-        if (self.video_generation)() != self.expected_video_gen
-            || controller.connection_generation != self.expected_controller_gen
+        if controller.connection_generation != self.expected_controller_gen
             || controller.baud_rate.is_none()
         {
             return Err(WorkflowFailure::new(
                 StopCode::DeviceLost,
-                "运行绑定的设备已经断开或换代",
+                "控制器已经断开或换代",
             ));
         }
         Ok(())
@@ -318,7 +334,7 @@ impl AutomationContext<'_> {
         self.clock.now_us() as f64 / 1_000_000.0
     }
 
-    /// 等待指定毫秒，期间轮询取消和设备代数。
+    /// 等待指定毫秒，期间轮询取消、设备代数和视频硬故障。
     pub fn wait_ms(&self, millis: u64) -> Result<(), WorkflowFailure> {
         self.with_action(self.action_context().wait_ms(millis))
     }
@@ -491,22 +507,135 @@ impl AutomationContext<'_> {
         Ok(())
     }
 
-    /// 一轮尚未建立时排空运行槽位，使用仲裁器原来的停止计划。
+    /// 一轮尚未建立时执行需要的断流保护，再排空运行槽位；故障及保护结果记入日志。
     pub fn abort_run(&self, code: StopCode) {
+        if let Some(error) = self.video_fault_at_stop(code) {
+            self.protect_after_video_fault(Phase::Idle, None, &error);
+        }
         self.release_run(code);
+    }
+
+    fn video_fault_at_stop(&self, code: StopCode) -> Option<VideoError> {
+        // SPEC-06: 玩家已要求停止时不再按 HOME；已排空的运行也不得再次取得租约。
+        if matches!(code, StopCode::User | StopCode::UserStopped)
+            || self.permit.cancel_token().is_cancelled()
+        {
+            return None;
+        }
+        self.frame_hub.hard_fault(self.expected_video_gen)
+    }
+
+    fn protect_after_video_fault(
+        &self,
+        phase: Phase,
+        key: Option<&RoundKey>,
+        error: &VideoError,
+    ) -> (String, ControllerNeutral) {
+        let mut detail = video_fault_detail(error);
+        self.sink.on_log(phase, "video", key, detail.clone());
+        let token = self.permit.cancel_token();
+        let operation = || -> Result<_, ControllerError> {
+            // SPEC-LOCK / SPEC-06: 保持运行槽独占，HOME 只允许发给运行绑定的控制器，禁止对重连后的控制器发键。
+            let output = self.controller.output();
+            if output.connection_generation != self.expected_controller_gen
+                || output.baud_rate.is_none()
+            {
+                return Err(ControllerError::ControllerLost);
+            }
+            let lease = match self.controller.acquire_neutral() {
+                Err(ControllerError::Busy) if !self.controller.output().lease_active => {
+                    self.controller.acquire()?
+                }
+                result => result?,
+            };
+            if lease.token().connection_generation != self.expected_controller_gen {
+                let _ = lease.release_neutral();
+                return Err(ControllerError::ControllerLost);
+            }
+            // SPEC-06: 原始视频门禁封住所有游戏动作；只有此处的 HOME 保护动作只检查取消信号。
+            let frame = self.frame_hub.last_valid_frame(self.expected_video_gen);
+            let result = park_to_switch_home_after_video_fault(
+                ActionContext::new(self, &|| token.is_cancelled()),
+                &lease,
+                frame.as_deref(),
+                self.ocr.map(Arc::as_ref),
+            );
+            // SPEC-06: 正常松键后静默释放，失败时同步尝试归中并保留真实回执。
+            let neutral = match lease.release_neutral() {
+                Ok(()) => neutral_status(NeutralStatus::Unconfirmed, None, None),
+                Err(_) => {
+                    match lease.release_with_deadline(Instant::now() + Duration::from_secs(1)) {
+                        ControllerReceipt::SerialWrite { .. } => {
+                            neutral_status(NeutralStatus::Unconfirmed, None, None)
+                        }
+                        ControllerReceipt::DeviceAck { .. } => {
+                            neutral_status(NeutralStatus::Confirmed, None, None)
+                        }
+                        ControllerReceipt::Failed { error, .. } => neutral_status(
+                            NeutralStatus::Failed,
+                            Some(error.to_string()),
+                            Some("neutral_failed".into()),
+                        ),
+                    }
+                }
+            };
+            Ok((result, neutral))
+        };
+        let (warning, neutral) = match operation() {
+            Ok((Ok(None), neutral)) => (None, neutral),
+            Ok((Ok(Some(error)), neutral)) => (
+                Some(format!("末帧缩放识别失败，已尝试单次 HOME：{error}")),
+                neutral,
+            ),
+            Ok((Err(error), neutral)) => (Some(format!("返回 Switch 桌面失败：{error}")), neutral),
+            Err(error) => {
+                let message = error.to_string();
+                (
+                    Some(format!("无法取得原控制器执行停机保护：{message}")),
+                    neutral_status(
+                        NeutralStatus::Failed,
+                        Some(message),
+                        Some("neutral_failed".into()),
+                    ),
+                )
+            }
+        };
+        if let Some(warning) = warning {
+            self.sink.on_log(phase, "video", key, warning.clone());
+            detail.push('\n');
+            detail.push_str(&warning);
+        }
+        (detail, neutral)
     }
 
     /// 排空后提交停机报告与最终轮次。宿主归中计划应只接管未释放的输入，避免保护停机后追加报文。
     pub fn finish_run(
         &self,
         key: &RoundKey,
-        outcome: RoundOutcome,
+        mut outcome: RoundOutcome,
         mut report: StopReport,
     ) -> Result<Arc<StopReport>, WorkflowFailure> {
         if report.key != *key || key.run_id != self.permit.run_id() {
             return Err(WorkflowFailure::script("停机报告不属于当前运行轮次"));
         }
-        if let Some(stopped) = self.release_run(report.code) {
+        // SPEC-06: 在释放运行槽位前完成保护，避免用户手柄输入与退回桌面的串口动作争抢。
+        if let Some(error) = self.video_fault_at_stop(report.code) {
+            let (detail, neutral) = self.protect_after_video_fault(report.phase, Some(key), &error);
+            report.title = "视频采集硬故障".into();
+            report.detail = detail;
+            report.code = StopCode::DeviceLost;
+            report.controller_neutral = Some(neutral);
+            if report.outcome.is_some() {
+                report.outcome = Some(TidOutcome::DeviceLost);
+            }
+            outcome = RoundOutcome::DeviceLost;
+            self.release_run(report.code);
+            let output = self.controller.output();
+            report.inputs_stopped = Some(
+                !output.lease_active
+                    || output.connection_generation != self.expected_controller_gen,
+            );
+        } else if let Some(stopped) = self.release_run(report.code) {
             report.inputs_stopped =
                 Some(!self.controller.output().lease_active || report.code == StopCode::DeviceLost);
             if let Some(neutral) = stopped.neutral.as_ref() {
@@ -556,6 +685,11 @@ impl AutomationContext<'_> {
         });
         ticket.wait_until(deadline)
     }
+}
+
+/// 保留视频后端的具体原因，供日志与停机报告使用。
+fn video_fault_detail(error: &VideoError) -> String {
+    format!("视频采集硬故障：{error}")
 }
 
 fn neutral_status(

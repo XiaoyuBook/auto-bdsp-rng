@@ -244,7 +244,7 @@ fn deliver(
         } else {
             format!("{title}\n{}", event.detail)
         };
-        match qq.send_automatic(&text, pending.image.as_ref()) {
+        match qq.send_notification(&text, pending.image.as_ref()) {
             Ok(targets) => {
                 for target in &targets {
                     if let DeliveryState::Failed(error) = &target.text {

@@ -67,9 +67,6 @@ impl GamepadSink for LeaseGamepadSink {
                     StickSide::Right => report.right_stick = pos,
                 }
             }
-            ScriptInput::Amiibo { slot } => {
-                return self.lease.change_amiibo(*slot).map_err(controller_error);
-            }
         }
         // 即使状态相同也发送。未确认的写入可能已到设备，终态须等待归中确认。
         self.report_confirmed = false;

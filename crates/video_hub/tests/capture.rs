@@ -90,6 +90,82 @@ fn no_frames_alerts_for_first_and_running_timeouts_then_tracks_disconnect() {
 }
 
 #[test]
+fn latest_reports_disconnect_even_with_a_cached_frame() {
+    let mut capture = capture();
+    let generation = capture.start(bars(Fault::DisconnectAfter(1)), 300).unwrap();
+    let hub = capture.hub();
+    wait_for(|| {
+        (hub.status(generation).unwrap() == CaptureStatus::Failed(VideoError::SourceLost))
+            .then_some(())
+    });
+    // SPEC-06: 失去视频后，采集游标立即见到故障，不会反复读到旧帧并误判超时。
+    assert!(matches!(
+        hub.latest(generation),
+        Err(VideoError::SourceLost)
+    ));
+    assert_eq!(hub.hard_fault(generation), Some(VideoError::SourceLost));
+    assert_eq!(hub.last_valid_frame(generation).unwrap().frame_seq, 1);
+}
+
+#[test]
+fn hard_fault_and_cached_frame_belong_only_to_the_faulted_generation() {
+    struct BrokenSource {
+        frames: Vec<Arc<RawFrame>>,
+        error: VideoError,
+    }
+    impl CaptureSource for BrokenSource {
+        fn next_frame(&mut self, _: u64) -> Result<Arc<RawFrame>, VideoError> {
+            self.frames.pop().ok_or_else(|| self.error.clone())
+        }
+        fn stop(&mut self, _: u64) -> Result<(), VideoError> {
+            Ok(())
+        }
+    }
+
+    for error in [
+        VideoError::WindowClosed,
+        VideoError::Backend("读取失败".into()),
+    ] {
+        for frame_count in [0, 1, 3] {
+            let mut source = bars(Fault::None);
+            let frames: Vec<_> = (0..frame_count)
+                .map(|_| source.next_frame(100).unwrap())
+                .collect();
+            let last = frames.last().cloned();
+            let mut capture = capture();
+            let generation = capture
+                .start(
+                    BrokenSource {
+                        frames: frames.into_iter().rev().collect(),
+                        error: error.clone(),
+                    },
+                    300,
+                )
+                .unwrap();
+            let hub = capture.hub();
+            wait_for(|| {
+                (hub.status(generation).unwrap() == CaptureStatus::Failed(error.clone()))
+                    .then_some(())
+            });
+            assert_eq!(hub.latest(generation).err(), Some(error.clone()));
+            assert_eq!(hub.hard_fault(generation), Some(error.clone()));
+            match (hub.last_valid_frame(generation), last) {
+                (None, None) => {}
+                (Some(actual), Some(expected)) => assert!(Arc::ptr_eq(&actual, &expected)),
+                _ => panic!("缓存末帧应与断流前的最后一次发布一致"),
+            }
+            // SPEC-06: 主动断开换代后，旧故障和旧画面不能泄漏给新连接。
+            capture.stop(300).unwrap();
+            assert_eq!(hub.latest(generation).err(), Some(VideoError::FrameExpired));
+            for generation_to_check in [generation, hub.generation()] {
+                assert_eq!(hub.hard_fault(generation_to_check), None);
+                assert!(hub.last_valid_frame(generation_to_check).is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn stalled_read_cancels_and_reopens_generation() {
     let mut capture = capture();
     let generation = capture.start(bars(Fault::StallAfter(1)), 300).unwrap();
