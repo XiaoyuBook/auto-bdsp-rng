@@ -134,6 +134,11 @@ pub fn detect_zoom_overlay(
         return Ok(true);
     }
     let Some(engine) = ocr else { return Ok(false) };
+    detect_zoom_ocr(frame, engine)
+}
+
+// 按整帧识别缩放关键词，未读出文字视为未确认，其他识别失败交由调用方处理。
+fn detect_zoom_ocr(frame: &RawFrame, engine: &dyn OcrEngine) -> Result<bool, ZoomError> {
     let image = frame_image(frame)?
         .crop_rgba(Rect::full(frame.width, frame.height))
         .map_err(ActionError::from)?;
@@ -145,7 +150,8 @@ pub fn detect_zoom_overlay(
 }
 
 /// 断流后在原控制器连接的独占租约内归中并返回 Switch 桌面。`ctx` 只检查停机取消，不能依赖视频在线。
-/// 保持和间隔均以毫秒计。串口或取消错误中止动作；OCR 失败时仍尝试单 HOME，成功后返回识别告警。
+/// 只有 OCR 确认 `last_valid_frame` 处于缩放时才双 HOME 退出。保持和间隔均以毫秒计。
+/// 串口或取消错误中止动作；OCR 失败时仍尝试单 HOME，成功后返回识别告警。
 pub fn park_to_switch_home_after_video_fault(
     ctx: ActionContext<'_>,
     lease: &ControllerLease,
@@ -155,10 +161,11 @@ pub fn park_to_switch_home_after_video_fault(
     // SPEC-06: 断流后先放开全部游戏按键，即使 OCR 慢也不让失去画面的游戏继续收到按住状态。
     lease.send_report(SwitchReport::NEUTRAL)?;
     ctx.check()?;
-    let detected = match last_valid_frame {
-        // SPEC-06: 有末帧即先尝试几何检测；未确认缩放才降级到单次 HOME。
-        Some(frame) => detect_zoom_overlay(frame, ocr),
-        None => Ok(false),
+    // SPEC-06: 断流只剩一张缓存帧，无法间隔 100 ms 做几何确认或退出复验，误判会盲发双 HOME。
+    // 仅末帧经 OCR 确认缩放才双按退出；无帧、无 OCR 或识别失败时只单按回桌面。
+    let detected = match (last_valid_frame, ocr) {
+        (Some(frame), Some(engine)) => detect_zoom_ocr(frame, engine),
+        _ => Ok(false),
     };
     if matches!(detected, Ok(true)) {
         // SPEC-06: 双按间隔 100 ms，退出缩放后等待 500 ms 再按 HOME，防止第三键并入缩放手势。
