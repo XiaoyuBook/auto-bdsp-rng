@@ -2,7 +2,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import type { BackendEvent, Devices, SeedConfig, TidConfig } from '../contract/types';
-import { beginSeedEdit, getState, openEyeCanvas, setState } from '../store';
+import { beginSeedEdit, connectBackend, getState, openEyeCanvas, setState } from '../store';
 import { SeedConfigField } from '../ui/SeedConfigEditor';
 import { createDesktopBackend } from './backend';
 import { TauriBackend, type TauriEvent, type TauriRuntime, type TauriSnapshot } from './tauri';

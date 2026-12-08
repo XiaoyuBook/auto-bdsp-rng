@@ -19,9 +19,9 @@ use windows::{
             WindowsAndMessaging::{
                 AppendMenuW, CreateMenu, CreateWindowExW, DestroyMenu, DestroyWindow, GWL_EXSTYLE,
                 GWL_STYLE, GetClientRect, GetMenu, GetWindowLongPtrW, GetWindowRect, HMENU,
-                MF_STRING, WINDOW_EX_STYLE, WS_CAPTION, WS_EX_ACCEPTFILES, WS_EX_CLIENTEDGE,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX,
-                WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+                MF_STRING, WS_CAPTION, WS_EX_ACCEPTFILES, WS_EX_CLIENTEDGE, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+                WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
             },
         },
     },
@@ -125,10 +125,15 @@ fn real_win32_pad_styles_and_dpi_size_survive_non_client_redraw() {
         bounds(GetClientRect),
         "对照窗口确实含有非客户区"
     );
+    // SAFETY: 本测试线程拥有 guard.hwnd。
+    let dpi = unsafe { GetDpiForWindow(guard.hwnd) };
+    assert!(dpi > 0);
+    let edge = (100.0 * f64::from(dpi) / 96.0).round() as i32;
+    let expected = (edge, edge);
     for _ in 0..2 {
         apply_pad_native_window_styles(guard.hwnd).expect("首次显示与重开都使用同一组样式");
-        assert_eq!(original_size, bounds(GetWindowRect));
-        assert_eq!(original_size, bounds(GetClientRect), "外框须全部属于客户区");
+        assert_eq!(bounds(GetWindowRect), expected);
+        assert_eq!(bounds(GetClientRect), expected, "外框须全部属于客户区");
     }
 
     // SAFETY: 查询刚设置完属性的同一有效 HWND。
@@ -150,17 +155,8 @@ fn real_win32_pad_styles_and_dpi_size_survive_non_client_redraw() {
         let frame = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME;
         assert_eq!(style & frame.0 as isize, 0);
         assert_ne!(style & WS_POPUP.0 as isize, 0);
-        let dpi = GetDpiForWindow(guard.hwnd);
-        assert!(dpi > 0);
-        let expected = (100.0 * f64::from(dpi) / 96.0).round() as i32;
-        for bounds in [GetWindowRect, GetClientRect] {
-            let mut rect = RECT::default();
-            bounds(guard.hwnd, &mut rect).expect("读取重绘后的窗口尺寸");
-            assert_eq!(
-                (rect.right - rect.left, rect.bottom - rect.top),
-                (expected, expected)
-            );
-        }
+        assert_eq!(bounds(GetWindowRect), expected, "重绘不改变窗口尺寸");
+        assert_eq!(bounds(GetClientRect), expected, "重绘不缩小客户区");
         let ex_style = GetWindowLongPtrW(guard.hwnd, GWL_EXSTYLE);
         assert_eq!(
             ex_style & (WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE).0 as isize,
