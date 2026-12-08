@@ -102,6 +102,7 @@ try {
         # 宿主会编译嵌入 React 产物，先验证前端并生成最新的 dist。
         Invoke-TestPlan 'npm.cmd' @('--prefix', 'frontend', 'test')
         Invoke-TestPlan 'npm.cmd' @('--prefix', 'frontend', 'run', 'build')
+        Invoke-TestPlan 'node' @('frontend/scripts/verify-pad-pixels.mjs')
     }
 
     if ($checkCore) {

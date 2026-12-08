@@ -252,6 +252,137 @@ it('JoyConPad 正确同步单键、斜向十字键、摇杆偏移与待机状态
   expect(layer(right, 'knob')).toMatchObject({ cx: 75.5, cy: 64.5, fill: '#00ff00' });
 });
 
+function mountPadGestures(actions: Omit<Parameters<typeof usePadGestures>[0], 'point'>) {
+  hooks.ref = 0;
+  hooks.refs.length = 0;
+  hooks.effects.length = 0;
+  hooks.mounting = true;
+  const windowTarget = new EventTarget();
+  const frames = new Map<number, FrameRequestCallback>();
+  let sequence = 0;
+  vi.stubGlobal('window', windowTarget);
+  vi.stubGlobal('requestAnimationFrame', (fn: FrameRequestCallback) => { frames.set(++sequence, fn); return sequence; });
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id));
+  const gestures = usePadGestures({ point: (event) => ({ x: event.screenX, y: event.screenY }), ...actions });
+  const cleanup = hooks.effects[0]();
+  hooks.mounting = false;
+  const target = { setPointerCapture: vi.fn(), hasPointerCapture: () => true, releasePointerCapture: vi.fn() };
+  const event = (button: number, x: number, buttons = [1, 4, 2][button], pointerId = 1) => ({
+    button, buttons, pointerId, screenX: x, screenY: 20, preventDefault: vi.fn(), currentTarget: target,
+  }) as unknown as Parameters<typeof gestures.onPointerDown>[0];
+  const frame = () => { for (const callback of frames.values()) callback(0); };
+  return { gestures, event, frame, frames, windowTarget, dispose: () => cleanup?.() };
+}
+
+it('第二个触点先松开并丢失捕获时，第一指仍切换一次且不会请求宿主取消', () => {
+  const request = vi.fn();
+  const invoke = vi.fn();
+  const { gestures, event, dispose } = mountPadGestures({
+    move() {},
+    reset() {},
+    toggle: () => request('controller.toggleKeyboard', {}),
+    close() {},
+    // 对应 App 中 cancelTauriInput 提交的宿主请求。
+    lostCapture: () => invoke('host_input', { command: 'cancel', payload: {} }),
+  });
+  try {
+    gestures.onPointerDown(event(0, 10));
+    gestures.onPointerDown(event(0, 10, 1, 2));
+    gestures.onPointerUp(event(0, 10, 0, 2));
+    gestures.onLostPointerCapture(event(0, 10, 0, 2));
+    gestures.onPointerUp(event(0, 10, 0));
+    expect({ toggle: request.mock.calls, hostCancel: invoke.mock.calls }).toEqual({
+      toggle: [['controller.toggleKeyboard', {}]], hostCancel: [],
+    });
+  } finally { dispose(); }
+});
+
+const singlePointerGestures = [
+  { name: '左键切换', button: 0, drag: false, expected: [['toggle']] },
+  { name: '右键拖动', button: 2, drag: true, expected: [['move', 1, 0], ['move', 4, 0]] },
+  { name: '右键复位', button: 2, drag: false, expected: [['reset']] },
+  { name: '中键关闭', button: 1, drag: false, expected: [['close']] },
+];
+
+function recordPadGestures() {
+  const actions: Array<[string, ...number[]]> = [];
+  const record = (name: string, ...args: number[]) => { actions.push([name, ...args]); };
+  const invoke = vi.fn();
+  const pad = mountPadGestures({
+    // 每次开始拖动会分配新的 dragId，对照只比较动作及位移。
+    move: (dx, dy) => record('move', dx, dy),
+    reset: () => record('reset'),
+    toggle: () => record('toggle'),
+    close: () => record('close'),
+    lostCapture: () => { record('lostCapture'); invoke('host_input', { command: 'cancel', payload: {} }); },
+  });
+  return { ...pad, actions, invoke };
+}
+
+it.each(singlePointerGestures)('其他指针的操作不改变$name的动作序列', async ({ button, drag, expected }) => {
+  async function run(other?: { pointerId: number; ownerFirst: boolean; end: 'up' | 'cancel' }) {
+    const { gestures, event, frame, actions, dispose } = recordPadGestures();
+    const finishOther = () => {
+      if (!other) return;
+      const end = event(button, 60, 0, other.pointerId);
+      if (other.end === 'up') gestures.onPointerUp(end);
+      else gestures.onPointerCancel(end);
+      gestures.onLostPointerCapture(end);
+    };
+    try {
+      gestures.onPointerDown(event(button, 10));
+      if (drag) gestures.onPointerMove(event(button, 11));
+      if (other) {
+        gestures.onPointerDown(event(button, 50, undefined, other.pointerId));
+        gestures.onPointerMove(event(button, 60, undefined, other.pointerId));
+      }
+      if (!other?.ownerFirst) finishOther();
+      frame();
+      const end = event(button, drag ? 14 : 10, 0);
+      gestures.onPointerUp(end);
+      gestures.onLostPointerCapture(end);
+      if (other?.ownerFirst) finishOther();
+      // 等待队列中的右键位移或复位动作提交。
+      await new Promise(resolve => setTimeout(resolve, 0));
+      return actions;
+    } finally { dispose(); }
+  }
+
+  const baseline = await run();
+  expect(baseline).toEqual(expected);
+  for (const pointerId of [2, 7]) {
+    for (const ownerFirst of [false, true]) {
+      for (const end of ['up', 'cancel'] as const) {
+        expect(await run({ pointerId, ownerFirst, end }), `pointerId=${pointerId} ownerFirst=${ownerFirst} end=${end}`).toEqual(baseline);
+      }
+    }
+  }
+});
+
+it.each(['pointercancel', 'lostpointercapture', 'blur'] as const)(
+  '%s 取消所属指针的手势和待发位移，后续松手无动作', async (reason) => {
+    for (const { name, button, drag } of singlePointerGestures) {
+      const { gestures, event, frame, frames, windowTarget, actions, invoke, dispose } = recordPadGestures();
+      try {
+        gestures.onPointerDown(event(button, 10));
+        if (drag) gestures.onPointerMove(event(button, 11));
+        expect(frames.size, name).toBe(drag ? 1 : 0);
+        const end = event(button, drag ? 11 : 10, 0);
+        if (reason === 'pointercancel') gestures.onPointerCancel(end);
+        else if (reason === 'lostpointercapture') gestures.onLostPointerCapture(end);
+        else windowTarget.dispatchEvent(new Event('blur'));
+        const lost = reason === 'lostpointercapture';
+        expect(frames.size, name).toBe(0);
+        expect(invoke.mock.calls, name).toEqual(lost ? [['host_input', { command: 'cancel', payload: {} }]] : []);
+        frame();
+        gestures.onPointerUp(end);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(actions, name).toEqual(lost ? [['lostCapture']] : []);
+      } finally { dispose(); }
+    }
+  },
+);
+
 it('左键移动 5px 只切换，中键释放只关闭，右键首个 1px 即拖动且回原点不复位', async () => {
   hooks.ref = 0;
   hooks.refs.length = 0;
@@ -297,7 +428,7 @@ it('左键移动 5px 只切换，中键释放只关闭，右键首个 1px 即拖
 
   down(2);
   gestures.onPointerMove(event(2, 12));
-  gestures.onPointerCancel();
+  gestures.onPointerCancel(event(2, 12, 0));
   expect(frames.size).toBe(0);
   up(2, 12);
   down(1);

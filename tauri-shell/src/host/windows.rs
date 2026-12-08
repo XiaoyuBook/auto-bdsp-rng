@@ -232,7 +232,7 @@ pub fn apply_pad_native_window_styles(hwnd: HWND) -> std::io::Result<()> {
         if dpi == 0 {
             return Err(std::io::Error::other("无法读取悬浮手柄窗口 DPI"));
         }
-        let size = pad_physical_size(f64::from(dpi) / 96.0);
+        let size = pad_physical_size_for_dpi(dpi);
         SetWindowPos(
             hwnd,
             None,
@@ -244,6 +244,11 @@ pub fn apply_pad_native_window_styles(hwnd: HWND) -> std::io::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// 将悬浮手柄的逻辑尺寸换算为物理像素宽高。`dpi` 的单位为每英寸点数，96 对应 100% 缩放。
+pub fn pad_physical_size_for_dpi(dpi: u32) -> PhysicalSize<u32> {
+    pad_physical_size(f64::from(dpi) / 96.0)
 }
 
 fn pad_physical_size(scale: f64) -> PhysicalSize<u32> {

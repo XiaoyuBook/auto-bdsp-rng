@@ -8,13 +8,14 @@ $coreTest = 'cargo test --manifest-path crates/Cargo.toml --locked'
 $frontendAndShell = @(
     'npm.cmd --prefix frontend test'
     'npm.cmd --prefix frontend run build'
+    'node frontend/scripts/verify-pad-pixels.mjs'
     'cargo test --offline -j 4 --manifest-path tauri-shell/Cargo.toml --locked'
 )
 
 # 比较实际执行命令及其顺序，忽略场景提示，避免依赖 Pester 或 Git 工作区状态。
 function Assert-Plan([string]$Name, [hashtable]$Options, [string[]]$Expected) {
     $actual = @(& $selector -DryRun @Options 6>&1 | ForEach-Object { $_.ToString() } |
-        Where-Object { $_ -match '^(?:npm\.cmd |cargo |\.\\scripts\\)' })
+        Where-Object { $_ -match '^(?:npm\.cmd |node |cargo |\.\\scripts\\)' })
     if (($actual -join "`n") -cne ($Expected -join "`n")) {
         throw "Unexpected test plan for ${Name}.`nExpected:`n$($Expected -join "`n")`nActual:`n$($actual -join "`n")"
     }
@@ -37,22 +38,25 @@ Assert-Plan 'RNG public API' @{ ChangedFiles = @('crates/bdsp_rng/src/lib.rs') }
 Assert-Plan 'gateway implementation' @{ ChangedFiles = @('crates/bdsp_core_gateway/src/gateway.rs') } @(
     $frontendAndShell[0]
     $frontendAndShell[1]
+    $frontendAndShell[2]
     $architecture
     "$coreTest -p bdsp_core_gateway --features specta"
-    $frontendAndShell[2]
+    $frontendAndShell[3]
 )
 Assert-Plan 'generated TypeScript contract' @{ ChangedFiles = @('frontend/src/contract/generated/core-contract.ts') } @(
     $frontendAndShell[0]
     $frontendAndShell[1]
+    $frontendAndShell[2]
     $architecture
     "$coreTest -p bdsp_core_gateway --features specta"
-    $frontendAndShell[2]
+    $frontendAndShell[3]
 )
 Assert-Plan 'full CI suite' @{ Full = $true } @(
     $frontendAndShell[0]
     $frontendAndShell[1]
+    $frontendAndShell[2]
     "$architecture -Offline"
     "$coreTest --offline --workspace --all-features"
-    $frontendAndShell[2]
+    $frontendAndShell[3]
 )
 Assert-Plan 'unrelated file' @{ ChangedFiles = @('LICENSE.txt') } @()

@@ -36,7 +36,7 @@ cargo build --locked --manifest-path tauri-shell/Cargo.toml --release
 
 - 省略 `-ChangedFiles` 时，脚本检查相对于 `HEAD` 的暂存、未暂存和未跟踪文件。`-DryRun` 只输出计划。
 - `bdsp_rng` 的实现文件仅测试该 crate。`controller_port` 的 `src/lib.rs` 加测 `bdsp_actions`、`bdsp_core_gateway` 和 A-core。Windows 键盘钩子加测 A-core 并标记 A-win 交互式验收。
-- 前端、Tauri 宿主、网关自身或共享资源改动会先执行 Vitest、构建前端，再执行宿主的离线 `cargo test`。初次执行前按上节初始化子模块和安装前端依赖，并按下方命令填充 Cargo 缓存。
+- `test-affected.ps1` 在前端、Tauri 宿主、网关自身或共享资源改动时依次执行 Vitest、前端构建、`verify-pad-pixels.mjs` 浮窗像素检查，再执行宿主离线 `cargo test`。初次执行前按上节初始化子模块和安装前端依赖，并按下方命令填充 Cargo 缓存。
 - `Cargo.toml`、`src/lib.rs` 和 `src/api`、`src/contract`、`src/types` 等契约文件默认联动测试调用方。若在实现文件改动时间单位、排队顺序、失败或重试语义，用 `-PublicContract <crate>` 显式扩测。
 - `core_scenarios` 按 `a_core`、`b_hunt`、`c_tid`、`d_script` 分为四个 Rust 集成测试目标。T02 交付各组契约冒烟，业务语料回放和 A-win 真机验收按迁移规范第 5 节接续。
 - Rust 内核改动会运行 `check-rust-architecture.ps1`。它检查 15 个成员、单向依赖、通用底座的可选特性、工作区 GUI 依赖及 8 个底座的领域词表。

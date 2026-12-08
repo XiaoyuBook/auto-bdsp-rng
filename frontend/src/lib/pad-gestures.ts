@@ -99,9 +99,12 @@ export function usePadGestures(actions: Actions, visible = true) {
       else if (gesture.button === 1) { cancel(); actions.close(); }
       else if (!gesture.moved) enqueue(() => latest.current.reset());
     },
-    onPointerCancel: cancel,
-    onLostPointerCapture() {
-      if (!current.current) return;
+    onPointerCancel(event: PointerEvent<HTMLElement>) {
+      if (current.current && current.current.pointer === event.pointerId) cancel();
+    },
+    onLostPointerCapture(event: PointerEvent<HTMLElement>) {
+      // 其他触点的捕获丢失不能取消正在进行的手势或请求宿主归中。
+      if (!current.current || current.current.pointer !== event.pointerId) return;
       cancel();
       actions.lostCapture?.();
     },

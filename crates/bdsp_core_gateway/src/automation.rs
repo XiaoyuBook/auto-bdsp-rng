@@ -1317,57 +1317,297 @@ impl AutomationSink for CoreGateway {
 mod tests {
     use super::*;
 
-    #[test]
-    fn gateway_starts_without_imports_and_reopens_saved_delay_samples() {
-        let dir = tempfile::tempdir().unwrap();
-        let open = || CoreGateway::new(crate::GatewayOptions::new(dir.path(), dir.path())).unwrap();
-        let page = |core: &CoreGateway| {
-            core.request(
-                "hunt.delaySamples",
-                json!({"species":487,"delay":{"strategy":"last","base":1,"nextEstimate":1,"window":5}}),
-            )
-            .unwrap()
+    #[cfg(windows)]
+    mod qsettings_registry {
+        use std::{
+            ffi::c_void,
+            io,
+            mem::size_of_val,
+            ptr::{null, null_mut},
+            sync::{Mutex, MutexGuard},
+            time::{SystemTime, UNIX_EPOCH},
         };
-        let core = open();
-        let before = page(&core);
-        assert_eq!(before["total"], 0);
-        assert_eq!(before["rows"], json!([]));
-        assert_eq!(before["delay"]["nextEstimate"], 1);
-        assert!(
-            core.snapshot_bundle()
-                .events
-                .iter()
-                .all(|e| e["type"] != "log" || e["entry"]["source"] != "delay")
-        );
-        assert_eq!(
+
+        type Hkey = *mut c_void;
+        const HKCU: Hkey = 0x8000_0001_u32 as i32 as isize as Hkey;
+        const KEY_READ_WRITE: u32 = 0x0002_001f;
+        const REG_CREATED_NEW_KEY: u32 = 1;
+        const REG_SZ: u32 = 1;
+        const RRF_RT_REG_SZ: u32 = 2;
+        const ERROR_FILE_NOT_FOUND: i32 = 2;
+        const PANEL: &str = r"Software\auto-bdsp-rng\AutoRngPanel";
+        const VALUE_NAME: &str = "delay_profiles_json";
+        static OVERRIDE_LOCK: Mutex<()> = Mutex::new(());
+
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn RegCreateKeyExW(
+                parent: Hkey,
+                path: *const u16,
+                reserved: u32,
+                class: *mut u16,
+                options: u32,
+                access: u32,
+                security: *const c_void,
+                key: *mut Hkey,
+                disposition: *mut u32,
+            ) -> i32;
+            fn RegSetKeyValueW(
+                key: Hkey,
+                path: *const u16,
+                name: *const u16,
+                value_type: u32,
+                data: *const c_void,
+                bytes: u32,
+            ) -> i32;
+            fn RegGetValueW(
+                key: Hkey,
+                path: *const u16,
+                name: *const u16,
+                flags: u32,
+                value_type: *mut u32,
+                data: *mut c_void,
+                bytes: *mut u32,
+            ) -> i32;
+            fn RegOverridePredefKey(key: Hkey, replacement: Hkey) -> i32;
+            fn RegCloseKey(key: Hkey) -> i32;
+            fn RegDeleteTreeW(key: Hkey, path: *const u16) -> i32;
+        }
+
+        fn wide(text: &str) -> Vec<u16> {
+            text.encode_utf16().chain([0]).collect()
+        }
+
+        fn check(status: i32, operation: &str) {
+            assert_eq!(
+                status,
+                0,
+                "{operation}: {}",
+                io::Error::from_raw_os_error(status)
+            );
+        }
+
+        pub(super) struct Sandbox {
+            path: Vec<u16>,
+            key: Hkey,
+            overridden: bool,
+            _lock: MutexGuard<'static, ()>,
+        }
+
+        impl Sandbox {
+            pub(super) fn new(payload: Option<&str>) -> Self {
+                // HKCU 重定向作用于整个进程，守卫释放前不允许下一组重定向。
+                let lock = OVERRIDE_LOCK.lock().unwrap();
+                let nonce = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let path = wide(&format!(
+                    r"Software\auto-bdsp-rng-test-delay-{}-{nonce}",
+                    std::process::id()
+                ));
+                let mut key = null_mut();
+                let mut disposition = 0;
+                check(
+                    unsafe {
+                        RegCreateKeyExW(
+                            HKCU,
+                            path.as_ptr(),
+                            0,
+                            null_mut(),
+                            0,
+                            KEY_READ_WRITE,
+                            null(),
+                            &mut key,
+                            &mut disposition,
+                        )
+                    },
+                    "RegCreateKeyExW",
+                );
+                if disposition != REG_CREATED_NEW_KEY {
+                    check(unsafe { RegCloseKey(key) }, "RegCloseKey");
+                    panic!("测试注册表子键已存在，不能接管或清理");
+                }
+                let mut sandbox = Self {
+                    path,
+                    key,
+                    overridden: false,
+                    _lock: lock,
+                };
+                let panel = wide(PANEL);
+                let name = wide(VALUE_NAME);
+                let expected = payload.map(wide);
+                // 写入时始终使用临时子键句柄，重定向失败也不会写入真实旧配置。
+                if let Some(expected) = &expected {
+                    check(
+                        unsafe {
+                            RegSetKeyValueW(
+                                key,
+                                panel.as_ptr(),
+                                name.as_ptr(),
+                                REG_SZ,
+                                expected.as_ptr().cast(),
+                                size_of_val(expected.as_slice()) as u32,
+                            )
+                        },
+                        "RegSetKeyValueW",
+                    );
+                }
+                check(
+                    unsafe { RegOverridePredefKey(HKCU, key) },
+                    "RegOverridePredefKey",
+                );
+                sandbox.overridden = true;
+                let mut actual = vec![0_u16; expected.as_ref().map_or(1, Vec::len)];
+                let mut bytes = size_of_val(actual.as_slice()) as u32;
+                let status = unsafe {
+                    RegGetValueW(
+                        HKCU,
+                        panel.as_ptr(),
+                        name.as_ptr(),
+                        RRF_RT_REG_SZ,
+                        null_mut(),
+                        actual.as_mut_ptr().cast(),
+                        &mut bytes,
+                    )
+                };
+                if let Some(expected) = expected {
+                    check(status, "RegGetValueW");
+                    assert_eq!(bytes as usize, size_of_val(expected.as_slice()));
+                    assert_eq!(actual, expected);
+                } else {
+                    assert_eq!(status, ERROR_FILE_NOT_FOUND, "隔离的旧配置应当缺失");
+                }
+                sandbox
+            }
+        }
+
+        impl Drop for Sandbox {
+            fn drop(&mut self) {
+                let restore = if self.overridden {
+                    unsafe { RegOverridePredefKey(HKCU, null_mut()) }
+                } else {
+                    0
+                };
+                let close = unsafe { RegCloseKey(self.key) };
+                // 只有恢复真实根键映射后，才用唯一的临时路径清理。
+                let delete = if restore == 0 {
+                    unsafe { RegDeleteTreeW(HKCU, self.path.as_ptr()) }
+                } else {
+                    0
+                };
+                if [restore, close, delete] != [0; 3] {
+                    let error =
+                        format!("还原或清理测试注册表子键失败 ({restore}, {close}, {delete})");
+                    if std::thread::panicking() {
+                        eprintln!("{error}");
+                    } else {
+                        panic!("{error}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn delay_sample_round_trip(dir: &std::path::Path, case: &str) -> (Value, u64, Value, u64) {
+        let open = || CoreGateway::new(crate::GatewayOptions::new(dir, dir)).unwrap();
+        let page = |core: &CoreGateway| {
+            // 中位数会同时纳入旧基线和新采样，使重启后的估计值也能区分两种行为。
+            let page = core
+                .request(
+                    "hunt.delaySamples",
+                    json!({"species":487,"delay":{"strategy":"median","base":1,"nextEstimate":1,"window":5}}),
+                )
+                .unwrap();
+            assert!(
+                core.snapshot_bundle()
+                    .events
+                    .iter()
+                    .all(|e| e["type"] != "log" || e["entry"]["source"] != "delay"),
+                "{case} 出现了 Delay 导入日志"
+            );
+            page
+        };
+        let append = |core: &CoreGateway, candidate| {
             core.delay_store()
                 .unwrap()
                 .lock()
                 .unwrap()
-                .append(487, bucket(false), vec![105], None, false)
+                .append(487, bucket(false), vec![candidate], None, false)
                 .unwrap()
-                .round_number,
-            1
-        );
+                .round_number
+        };
+        let core = open();
+        let before = page(&core);
+        let first_round = append(&core, 105);
         core.shutdown_drain().unwrap();
+        drop(core);
+
         let reopened = open();
         let after = page(&reopened);
+        let next_round = append(&reopened, 106);
+        reopened.shutdown_drain().unwrap();
+        (before, first_round, after, next_round)
+    }
+
+    #[test]
+    fn gateway_starts_without_imports_and_reopens_saved_delay_samples() {
+        let corpus: Value = serde_json::from_str(include_str!(
+            "../../test_corpus/config/legacy_config_and_delay_qsettings.json"
+        ))
+        .unwrap();
+        let valid_json = corpus["qsettings"]["payload"].to_string();
+        let run = |case: &str, payload: Option<&str>| {
+            // 三组均从空的 Tauri 目录启动，已有新采样会让旧导入跳过该物种。
+            let dir = tempfile::tempdir().unwrap();
+            #[cfg(windows)]
+            let _sandbox = qsettings_registry::Sandbox::new(payload);
+            #[cfg(not(windows))]
+            let _ = payload;
+            delay_sample_round_trip(dir.path(), case)
+        };
+        let missing = run("缺失旧配置", None);
+        for (case, payload) in [
+            ("有效旧配置", valid_json.as_str()),
+            ("损坏旧配置", "{broken-qsettings"),
+        ] {
+            assert_eq!(
+                run(case, Some(payload)),
+                missing,
+                "{case} 改变了 Delay 行为"
+            );
+        }
+        let (before, first_round, after, next_round) = missing;
+        assert_eq!(before["total"], 0);
+        assert_eq!(before["rows"], json!([]));
+        assert_eq!(before["delay"]["nextEstimate"], 1);
+        assert_eq!(first_round, 1);
         assert_eq!(after["total"], 1);
         assert_eq!(after["rows"][0]["round"], 1);
         assert_eq!(after["rows"][0]["candidates"], json!([105]));
         assert_eq!(after["delay"]["nextEstimate"], 105);
-        assert_eq!(
-            reopened
-                .delay_store()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .append(487, bucket(false), vec![106], None, false)
-                .unwrap()
-                .round_number,
-            2
-        );
-        reopened.shutdown_drain().unwrap();
+        assert_eq!(next_round, 2);
+
+        // 将同一份旧配置显式导入独立目录，验证它足以改变网关可见的行为。
+        let control_dir = tempfile::tempdir().unwrap();
+        DelayStore::open(control_dir.path())
+            .unwrap()
+            .import_qsettings_text(&valid_json)
+            .unwrap();
+        let (before, first_round, after, next_round) =
+            delay_sample_round_trip(control_dir.path(), "显式导入旧基线");
+        assert_eq!(before["total"], 1);
+        assert_eq!(before["rows"][0]["round"], 3);
+        assert_eq!(before["rows"][0]["candidates"], json!([99]));
+        assert_eq!(before["delay"]["nextEstimate"], 99);
+        assert_eq!(first_round, 4);
+        assert_eq!(after["total"], 2);
+        assert_eq!(after["rows"][0]["round"], 4);
+        assert_eq!(after["rows"][0]["candidates"], json!([105]));
+        assert_eq!(after["rows"][1]["round"], 3);
+        assert_eq!(after["rows"][1]["candidates"], json!([99]));
+        assert_eq!(after["delay"]["nextEstimate"], 102);
+        assert_eq!(next_round, 5);
     }
 
     #[test]
