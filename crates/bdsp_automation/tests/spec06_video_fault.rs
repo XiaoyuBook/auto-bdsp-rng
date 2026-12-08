@@ -16,6 +16,7 @@ use bdsp_actions::{
         CaptureSource, CaptureStatus, FrameHub, PixelFormat, PlaneLayout, RawFrame, VideoCapture,
         VideoError,
     },
+    vision_ops::ocr::{MockOcrEngine, OcrEngine},
 };
 use bdsp_automation::ports::{AutomationContext, AutomationSink, WorkflowEvent};
 use bdsp_ledger::{
@@ -45,7 +46,7 @@ impl CaptureSource for FaultSource {
     }
 }
 
-// SPEC-01 / SPEC-06: 黑边和高对比指示框组成可在无 OCR 时确认的缩放提示。
+// SPEC-01 / SPEC-06: 黑边和高对比指示框命中几何检测，只有轮前有双帧可用于几何确认。
 fn overlay_frame(at: u64, zoomed: bool) -> Arc<RawFrame> {
     let (width, height) = (64, 48);
     let mut bytes = vec![0; width * height];
@@ -96,7 +97,7 @@ impl AutomationSink for Sink {
 
 #[test]
 fn source_lost_during_wait_blocks_the_next_game_button() {
-    fault_during_wait(VideoError::SourceLost, 1, false);
+    fault_during_wait(VideoError::SourceLost, 1, false, None, 1);
 }
 
 #[test]
@@ -106,7 +107,7 @@ fn faults_at_different_wait_boundaries_preserve_the_diagnostic_and_stop_inputs()
         VideoError::Backend("采集读取失败".into()),
     ] {
         for (fault_at, write_fails) in [(1, false), (10, false), (31, true)] {
-            fault_during_wait(error.clone(), fault_at, write_fails);
+            fault_during_wait(error.clone(), fault_at, write_fails, None, 1);
         }
     }
 }
@@ -219,12 +220,29 @@ fn zoom_recovery(
     }
 }
 
+// SPEC-06: 使用同样的几何命中末帧断流，只有 OCR 确认缩放才在回桌面前双按 HOME。
 #[test]
-fn sustained_no_frames_during_wait_blocks_the_next_game_button() {
-    fault_during_wait(VideoError::NoFrames, 6_100, false);
+fn sustained_no_frames_without_ocr_sends_one_home() {
+    fault_during_wait(VideoError::NoFrames, 6_100, false, None, 1);
 }
 
-fn fault_during_wait(error: VideoError, fault_at: u64, write_fails: bool) {
+#[test]
+fn sustained_no_frames_without_ocr_confirmation_sends_one_home() {
+    fault_during_wait(VideoError::NoFrames, 6_100, false, Some("设置"), 1);
+}
+
+#[test]
+fn sustained_no_frames_with_ocr_confirmation_sends_three_homes() {
+    fault_during_wait(VideoError::NoFrames, 6_100, false, Some("縮 放"), 3);
+}
+
+fn fault_during_wait(
+    error: VideoError,
+    fault_at: u64,
+    write_fails: bool,
+    ocr_text: Option<&'static str>,
+    homes_expected: usize,
+) {
     let sustained = error == VideoError::NoFrames;
     let diagnostic = if sustained {
         "连续 5 秒无新帧".to_owned()
@@ -266,6 +284,8 @@ fn fault_during_wait(error: VideoError, fault_at: u64, write_fails: bool) {
     let runtime_clock: Arc<dyn Clock> = clock.clone();
     let frame_hub: Arc<dyn FrameHub> = hub.clone();
     let sink = Sink::default();
+    let ocr =
+        ocr_text.map(|text| -> Arc<dyn OcrEngine> { Arc::new(MockOcrEngine::fixed(text, 1.0)) });
     let triggered = AtomicBool::new(false);
     let sleeper = |duration: Duration, _: &CancelToken| {
         clock.advance_by(duration);
@@ -294,7 +314,7 @@ fn fault_during_wait(error: VideoError, fault_at: u64, write_fails: bool) {
         expected_video_gen: generation,
         controller: &controller,
         expected_controller_gen: controller.output().connection_generation,
-        ocr: None,
+        ocr: ocr.as_ref(),
         ledger: &ledger,
         sink: &sink,
         sleeper: Some(&sleeper),
@@ -331,7 +351,7 @@ fn fault_during_wait(error: VideoError, fault_at: u64, write_fails: bool) {
     }
     lease.release_neutral().unwrap();
 
-    // SPEC-06: 先归中。有缩放末帧时双 HOME 退出后再单 HOME，无末帧则只单按一次。
+    // SPEC-06: 先归中。仅 OCR 确认末帧处于缩放时双 HOME 退出，再单按 HOME 回桌面。
     let key = RoundKey::new(permit.run_id(), 1);
     let phase = Phase::WaitTrigger;
     ctx.start_round(
@@ -396,8 +416,13 @@ fn fault_during_wait(error: VideoError, fault_at: u64, write_fails: bool) {
             buttons: vec![SwitchButton::Home],
             ..SwitchReport::NEUTRAL
         };
+        assert_eq!(
+            sent[baseline..].iter().filter(|r| **r == home).count(),
+            homes_expected,
+            "OCR 模拟结果为 {ocr_text:?} 时停机发出的 HOME 次数"
+        );
         let mut expected = vec![SwitchReport::NEUTRAL];
-        for _ in 0..if sustained { 3 } else { 1 } {
+        for _ in 0..homes_expected {
             expected.extend([home.clone(), SwitchReport::NEUTRAL]);
         }
         assert_eq!(sent[baseline..], expected);
