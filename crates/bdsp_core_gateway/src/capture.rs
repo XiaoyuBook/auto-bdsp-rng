@@ -11,11 +11,13 @@ use bdsp_actions::{
     blink::{
         BlinkActionError, BlinkCapture, BlinkCaptureConfig, BlinkEntryMode, BlinkEvent,
         blink_keepalive_due, capture_player_blinks, capture_seed_munchlax_64, player_seed_anchor,
+        reidentify_seed_with_limit,
     },
     timing::{ActionContext, ClockFns},
 };
+use bdsp_config_store::seed_config::SeedKind;
 use bdsp_rng::{
-    blink::{AdvAnchor, AdvanceMode, project_adv, reidentify_noisy, reidentify_regular},
+    blink::{AdvAnchor, AdvanceMode, REGULAR_LAST_ADVANCE, ReidentifyMode, project_adv},
     prng::SeedPair64,
 };
 use serde::{Deserialize, Serialize};
@@ -24,11 +26,10 @@ use table_and_logs::{LogLevel, LogMessage};
 
 use crate::{
     CoreGateway, GatewayError, decode,
-    seed::{ResolvedSeed, vision_rect},
+    seed::{ResolvedSeed, save_before_probe_error, vision_rect},
     wall_ms,
 };
 
-const MAX_ADV: u64 = 1_000_000;
 /// 手动 40 眨测种与校正超时预算（10 分钟）。
 const CAPTURE_TIMEOUT_MS: u64 = 600_000;
 /// 手动小卡比兽 64 眨测种超时预算（20 分钟，覆盖长间隔 64 眨回放与实机采集）。
@@ -61,25 +62,55 @@ enum Mode {
     Correction,
 }
 
+/// 配置试测传 `test: true` 和已保存 `seedConfigId`；兼容手动入口的旧 `configId` 字段。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureConfigRequest {
+    #[serde(alias = "configId")]
+    seed_config_id: Option<String>,
+    #[serde(default)]
+    test: bool,
+    #[serde(default)]
+    use_draft: bool,
+    #[serde(default)]
+    unsaved_changes: bool,
+}
+
+impl CaptureConfigRequest {
+    fn config_id(&self) -> Result<&str, GatewayError> {
+        // SPEC-15: 兼容旧请求以便给出保存提示，但不允许拿任何草稿开始采集。
+        if self.use_draft || self.unsaved_changes {
+            return Err(save_before_probe_error());
+        }
+        self.seed_config_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                if self.test {
+                    save_before_probe_error()
+                } else {
+                    GatewayError::new("请选择 Seed 配置。")
+                }
+            })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StartRequest {
-    config_id: String,
+    #[serde(flatten)]
+    config: CaptureConfigRequest,
     mode: Mode,
-    #[serde(default)]
-    use_draft: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CorrectRequest {
-    config_id: String,
+    #[serde(flatten)]
+    config: CaptureConfigRequest,
     seed0: String,
     seed1: String,
-    max_adv: u64,
-    npc_mode: NpcMode,
-    #[serde(default)]
-    use_draft: bool,
+    npc_mode: Option<NpcMode>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -92,7 +123,6 @@ enum NpcMode {
 #[derive(Clone, Copy)]
 struct Correction {
     seed: SeedPair64,
-    max_adv: u64,
     npc_mode: NpcMode,
 }
 
@@ -123,10 +153,16 @@ impl CoreGateway {
                 if matches!(request.mode, Mode::Correction) {
                     return Err(GatewayError::new("捕获模式无效。"));
                 }
-                self.start_capture(request.mode, &request.config_id, request.use_draft, None)?;
+                self.start_capture(
+                    request.mode,
+                    request.config.config_id()?,
+                    request.config.test,
+                    None,
+                )?;
             }
             "capture.correct" => {
                 let request: CorrectRequest = decode(payload)?;
+                let config_id = request.config.config_id()?;
                 let seed = SeedPair64(
                     parse_seed_word(&request.seed0)?,
                     parse_seed_word(&request.seed1)?,
@@ -134,20 +170,19 @@ impl CoreGateway {
                 if seed == SeedPair64(0, 0) {
                     return Err(GatewayError::new("Seed 不能全为零。"));
                 }
-                if !(1..=MAX_ADV).contains(&request.max_adv) {
-                    return Err(GatewayError::new(
-                        "最大搜索 Adv 必须是 1–1,000,000 的整数。",
-                    ));
-                }
+                let npc_mode = if request.config.test {
+                    // 试测在读盘后按保存的 onePkNpc 决定眨眼模式。
+                    NpcMode::Normal
+                } else {
+                    request
+                        .npc_mode
+                        .ok_or_else(|| GatewayError::new("请选择校正模式。"))?
+                };
                 self.start_capture(
                     Mode::Correction,
-                    &request.config_id,
-                    request.use_draft,
-                    Some(Correction {
-                        seed,
-                        max_adv: request.max_adv,
-                        npc_mode: request.npc_mode,
-                    }),
+                    config_id,
+                    request.config.test,
+                    Some(Correction { seed, npc_mode }),
                 )?;
             }
             "capture.stop" => {
@@ -173,6 +208,9 @@ impl CoreGateway {
     pub(crate) fn capture_state_wire(&self) -> Value {
         let state = self.capture.0.lock().unwrap();
         let mut wire = json!({"live":state.live.is_some()});
+        if let Some(seed) = self.last_successful_seed() {
+            wire["lastSuccessfulSeed"] = seed;
+        }
         if let Some(accepted) = state.accepted {
             wire["accepted"] = accepted.wire(accepted.anchor.advances);
         }
@@ -198,11 +236,25 @@ impl CoreGateway {
         mode: Mode,
         config_id: &str,
         test: bool,
-        correction: Option<Correction>,
+        mut correction: Option<Correction>,
     ) -> Result<(), GatewayError> {
+        // SPEC-15: 先校验试测是否已保存，设备故障不能覆盖明确的保存提示。
+        let saved_probe = test
+            .then(|| self.resolve_seed(config_id, true))
+            .transpose()?;
         let frame = self.lookup_frame(None, None)?;
         let generation = frame.video_generation;
-        let seed = self.resolve_seed(config_id, test)?;
+        let seed = match saved_probe {
+            Some(seed) => seed,
+            None => self.resolve_seed(config_id, false)?,
+        };
+        if test && let Some(correction) = &mut correction {
+            correction.npc_mode = if seed.config.one_pk_npc {
+                NpcMode::OnePkNpc
+            } else {
+                NpcMode::Normal
+            };
+        }
         let region = seed.config.roi;
         let threshold = seed.config.threshold;
         let template_size = seed.template_size;
@@ -313,9 +365,14 @@ impl CoreGateway {
             ("status".into(), json!("running")),
             ("stage".into(), json!("observe")),
         ]);
+        if test && seed.config.kind == SeedKind::Transition {
+            // SPEC-15: 过场试测保留磁盘高级参数便于核对；手动校正从观测末眨起算，无白屏段。
+            log.context
+                .insert("advanced".into(), json!(seed.config.advanced));
+        }
         if let Some(correction) = correction {
             log.context
-                .insert("maxAdv".into(), json!(correction.max_adv));
+                .insert("maxAdv".into(), json!(REGULAR_LAST_ADVANCE));
             log.context
                 .insert("npcMode".into(), json!(correction.npc_mode));
             log.context
@@ -331,7 +388,14 @@ impl CoreGateway {
             && !token.is_cancelled()
             && self.frames.generation() == generation
         {
-            self.controller.acquire().ok()
+            // SPEC-18: 已连接手柄占锁失败仍可观测，但必须告警让玩家知道未执行保活。
+            match self.controller.acquire() {
+                Ok(lease) => Some(lease),
+                Err(error) => {
+                    self.capture_keepalive_warning(mode, test, None, &error);
+                    None
+                }
+            }
         } else {
             None
         };
@@ -357,11 +421,17 @@ impl CoreGateway {
         };
         let mut done = 0;
         let on_event = |event| {
-            if let BlinkEvent::Progress(progress) = event {
-                done = progress.done;
-                if !cancelled() {
-                    let mut state = self.capture.0.lock().unwrap();
-                    self.publish_capture_progress(&mut state, mode, done, total, test);
+            match event {
+                BlinkEvent::Progress(progress) => {
+                    done = progress.done;
+                    if !cancelled() {
+                        let mut state = self.capture.0.lock().unwrap();
+                        self.publish_capture_progress(&mut state, mode, done, total, test);
+                    }
+                }
+                // SPEC-18: 实际写入失败继续观测，将眨次和驱动错误推给日志与工具页。
+                BlinkEvent::KeepAliveFailed { blink, error } => {
+                    self.capture_keepalive_warning(mode, test, Some(blink), &error);
                 }
             }
         };
@@ -381,31 +451,30 @@ impl CoreGateway {
             (Mode::Tid, _) => capture_seed_munchlax_64(&capture, on_event)
                 .map(|result| (result.anchor.state.into(), result.anchor)),
             (Mode::Correction, Some(correction)) => {
-                capture_player_blinks(&capture, total, on_event).and_then(|observation| {
-                    // 手动校正按 UI 的绝对上限搜索，包含上限帧。自动校正的提示回退窗口独立处理。
-                    let state = correction.seed.into();
-                    let end = correction.max_adv + 1;
-                    let result = match correction.npc_mode {
-                        NpcMode::Normal => reidentify_regular(state, &observation, npc, 0..end),
-                        NpcMode::OnePkNpc => reidentify_noisy(state, &observation, 0, end),
-                    }
-                    .ok_or(bdsp_actions::blink::BlinkActionError::ReidentifyNotFound)?;
-                    let adv_mode = match correction.npc_mode {
-                        NpcMode::Normal => AdvanceMode::Player { npc },
-                        NpcMode::OnePkNpc => AdvanceMode::Timeline {
-                            npc,
-                            pokemon_npc: 1,
-                        },
-                    };
-                    Ok((
+                let reidentify_mode = match correction.npc_mode {
+                    NpcMode::Normal => ReidentifyMode::Regular { npc },
+                    NpcMode::OnePkNpc => ReidentifyMode::OnePokemonNpc,
+                };
+                // SPEC-25: 手动校正无提示，7/20 眨均覆盖 0..=1_000_000，含最后一帧。
+                reidentify_seed_with_limit(
+                    &capture,
+                    correction.seed.into(),
+                    None,
+                    reidentify_mode,
+                    0,
+                    REGULAR_LAST_ADVANCE,
+                    on_event,
+                )
+                .map(|result| {
+                    (
                         correction.seed,
                         AdvAnchor {
                             state: result.state,
                             advances: result.advances,
                             measured_at_sec: result.measured_at_sec,
-                            mode: adv_mode,
+                            mode: correction_advance_mode(correction.npc_mode, npc),
                         },
-                    ))
+                    )
                 })
             }
             _ => Err(bdsp_actions::blink::BlinkActionError::InvalidConfig),
@@ -498,6 +567,13 @@ impl CoreGateway {
         self.sync_logs();
         state.capture = None;
         state.attempt = Some(attempt);
+        if let Some(accepted) = accepted.filter(|_| test || !matches!(mode, Mode::Correction)) {
+            // SPEC-15: 试测校正写入观测末眨的真实状态；手动校正仅更新自身走表锚点。
+            self.record_last_successful_seed(
+                accepted.anchor.state.into(),
+                if test { "probe" } else { "manual" },
+            );
+        }
         self.emit(event);
         if !test && let Some(accepted) = accepted {
             state.accepted = Some(accepted);
@@ -508,6 +584,29 @@ impl CoreGateway {
         drop(state);
         self.publish_current_overlay();
         self.sync_activity();
+    }
+
+    fn capture_keepalive_warning(
+        &self,
+        mode: Mode,
+        test: bool,
+        blink: Option<usize>,
+        error: &controller_port::ControllerError,
+    ) {
+        let message = match blink {
+            Some(blink) => format!("第 {blink} 眨保活失败：{error}"),
+            None => format!("保活无法占用控制器：{error}"),
+        };
+        let mut warning = LogMessage::new(wall_ms(), LogLevel::Warn, "capture", &message);
+        warning.context = BTreeMap::from([
+            ("mode".into(), json!(mode)),
+            ("test".into(), json!(test)),
+            ("blink".into(), json!(blink)),
+            ("stage".into(), json!("keepAlive")),
+        ]);
+        self.logs.publish(warning);
+        self.sync_logs();
+        self.emit(json!({"type":"capture.warning","mode":mode,"test":test,"blink":blink,"message":message}));
     }
 
     fn publish_capture_progress(
@@ -578,6 +677,17 @@ pub(crate) fn interactive_admission_error(error: arbiter::AdmissionError) -> Gat
             GatewayError::coded("TOOL_BUSY", "已有任务正在运行，请停止后重试。")
         }
         AdmissionError::IdExhausted => GatewayError::new("任务编号已用尽，请重启应用。"),
+    }
+}
+
+fn correction_advance_mode(mode: NpcMode, npc: u8) -> AdvanceMode {
+    // SPEC-25: 7 眨沿用 1.018 s 线性走表；20 眨从末眨开始包含 1 只宝可梦的 Timeline。
+    match mode {
+        NpcMode::Normal => AdvanceMode::Player { npc },
+        NpcMode::OnePkNpc => AdvanceMode::Timeline {
+            npc,
+            pokemon_npc: 1,
+        },
     }
 }
 

@@ -26,7 +26,7 @@ use bdsp_automation::{
         TemplateReadiness, TidPreflight,
     },
     scripts::{FrozenScript, FrozenScripts},
-    tid::{TidRunFrozen, TidRunner, TidVerification},
+    tid::{TidRunFrozen, TidRunner},
 };
 use bdsp_config_store::{
     configs::{ConfigStore, HuntConfig, HuntDelay, HuntDelayUpdate, TidConfig},
@@ -34,7 +34,7 @@ use bdsp_config_store::{
     seed_config::{STARTER_ID, SeedKind},
 };
 use bdsp_ledger::{Phase, RoundKey, RoundOutcome, StopCode, StopReport, TaskKind};
-use bdsp_rng::{SeedPair64, generator::TrainerProfile};
+use bdsp_rng::{SeedPair64, blink::TimelineConfig, generator::TrainerProfile};
 use ecs_assets::ScriptBundle;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -441,6 +441,17 @@ impl CoreGateway {
             width: config.roi.w,
             height: config.roi.h,
         };
+        let npc = u8::try_from(config.npc).map_err(error)?;
+        let advanced = config.advanced;
+        // SPEC-03: 过场后按启动时保存的完整 Timeline 等待，不能重读编辑中的模板。
+        // 历史托管的 -1 哨兵只表示禁用固定 NPC 事件，托管走独立时钟。
+        let timeline = TimelineConfig {
+            npc: u8::try_from(advanced.timeline_npc.max(0)).map_err(error)?,
+            pokemon_npc: u8::try_from(advanced.pokemon_npc.max(0)).map_err(error)?,
+            white_delay_sec: advanced.time_delay,
+            advance_delay: u64::try_from(advanced.advance_delay.max(0)).map_err(error)?,
+            advance_delay_2: u64::try_from(advanced.advance_delay2.max(0)).map_err(error)?,
+        };
         Ok((
             config.kind,
             HuntSeedTemplate {
@@ -451,8 +462,9 @@ impl CoreGateway {
                     entry: BlinkEntryMode::Automated,
                     timeout_ms: automated_capture_timeout_ms(config.kind),
                 },
-                npc: u8::try_from(config.npc).map_err(error)?,
+                npc,
                 one_pk_npc: config.one_pk_npc,
+                timeline,
             },
         ))
     }
@@ -474,8 +486,9 @@ impl CoreGateway {
         } else {
             &config.seed_config_id
         };
-        // 普通配置可能预存过场模板。只有选了过场脚本才冻结和校验该模板。
+        // SPEC-02: 预留为零时走普通过帧，残留过场脚本和模板不读取也不校验。
         let transition_id = (!config.starter_auto
+            && config.transition_reserve > 0
             && config
                 .scripts
                 .get("transition")
@@ -490,11 +503,9 @@ impl CoreGateway {
         .flatten()
         .filter(|id| !id.is_empty());
         let (scripts, script_errors) = if config.starter_auto {
-            let mut record_slot = BTreeMap::new();
-            if let Some(record) = config.scripts.get("record") {
-                record_slot.insert("record".into(), record.clone());
-            }
-            let (mut scripts, mut failures) = self.freeze_scripts(&record_slot);
+            // SPEC-20: 托管和定点共用冻结配置内的录像开关，录像无需加载脚本。
+            let mut scripts = FrozenScripts::new();
+            let mut failures = BTreeMap::new();
             for (slot, script) in managed_starter_scripts() {
                 match script {
                     Ok(script) => {
@@ -507,7 +518,12 @@ impl CoreGateway {
             }
             (scripts, failures)
         } else {
-            self.freeze_scripts(&config.scripts)
+            // SPEC-09: 同步队首切换和同步撞闪使用玩家各自选中的脚本。
+            let mut paths = config.scripts.clone();
+            if config.transition_reserve == 0 {
+                paths.remove("transition");
+            }
+            self.freeze_scripts(&paths)
         };
         let assets = HuntAssets {
             scripts,
@@ -641,21 +657,13 @@ impl CoreGateway {
         let request = payload.correlation.request(devices.generation);
         let seed = self.freeze_seed(&config.seed_config_id).ok();
         let (mut scripts, failures) = self.freeze_scripts(&config.scripts);
-        let ocr = if config.ocr_enabled {
-            self.ocr_pixels(devices.video_size)?
-                .get("displayTid")
-                .copied()
-                .map(TidVerification::new)
-        } else {
-            None
-        };
+        // SPEC-24: 启动时只冻结 64 眨测种与取名资产，结果由玩家核对。
         let context = TidPreflight {
             request: &request,
             devices,
             config: &config,
             template: seed.as_ref().map(template_readiness),
             scripts: &scripts,
-            ocr_region_ready: ocr.is_some(),
         };
         let result = preflight::tid_preflight(&context);
         if !start {
@@ -694,7 +702,6 @@ impl CoreGateway {
                 seed.capture,
                 scripts.remove("seed"),
                 naming,
-                ocr,
             )
             .map_err(error)
         })();
@@ -916,8 +923,11 @@ impl CoreGateway {
                 return;
             }
         }
-        // 准备阶段尚无账本轮次时，发 UI 终态解除取消状态。
+        // SPEC-06: 准备阶段无账本终态供通知桥订阅，沿同一渠道传递精确的错误原因。
         context.abort_run(failure.code);
+        if report.code == StopCode::DeviceLost {
+            self.dispatch_preparation_device_fault(&report);
+        }
         self.on_event(WorkflowEvent::RunStopped {
             report: Arc::new(report),
         });
@@ -961,10 +971,7 @@ fn effective_hunt_config(mut config: HuntConfig) -> HuntConfig {
 fn managed_starter_scripts() -> [(&'static str, Result<FrozenScript, WorkflowFailure>); 2] {
     // 与旧版使用同一份随包脚本，托管配方不从用户覆盖目录重新读取这两个槽位。
     [
-        (
-            "seed",
-            include_str!("../../../data/bdsp-starter/seed.ecs"),
-        ),
+        ("seed", include_str!("../../../data/bdsp-starter/seed.ecs")),
         (
             "reverse",
             include_str!("../../../data/bdsp-starter/reverse.ecs"),
@@ -1091,8 +1098,8 @@ fn preflight_wire(
         let group = match id {
             "video" | "easycon" | "deviceGeneration" => "device",
             "seedConfig" | "transitionConfig" | "existingSeed" => "seed",
-            "ocr" | "displayTid" | "reverseOcr" => "ocr",
-            "seed" | "tidSeed" | "tidNaming" | "advance" | "shiny" | "reverse" | "transition" | "escape" | "record" | "starterScripts" => "script",
+            "ocr" | "reverseOcr" => "ocr",
+            "seed" | "tidSeed" | "tidNaming" | "advance" | "shiny" | "reverse" | "transition" | "escape" | "sync_switch" | "sync_shiny" | "starterScripts" => "script",
             _ => "target",
         };
         let mut row = json!({"id": id, "group": group, "label": item.label, "required": item.required, "status": item.status, "why": item.why});
@@ -1110,7 +1117,6 @@ fn preflight_wire(
             "transitionConfig" => hunt.and_then(|config| config.extra.get("transitionConfigId")).map(|id| json!({"kind":"editSeedConfig", "configId": id})),
             "existingSeed" => Some(json!({"kind":"enterSeed"})),
             "target" | "targets" => Some(json!({"kind":"addTarget"})),
-            "displayTid" => Some(json!({"kind":"openOcr", "region":"displayTid"})),
             "ocr" | "reverseOcr" => Some(json!({"kind":"openOcr"})),
             "starterScripts" => None,
             "seed" | "reverse" if hunt.is_some_and(|config| config.starter_auto) => None,
@@ -1135,6 +1141,16 @@ fn preflight_wire(
 }
 
 impl AutomationSink for CoreGateway {
+    fn on_seed_captured(&self, seed: SeedPair64, kind: TaskKind) {
+        // SPEC-15: 三个自动入口与手动测种、试测共享同一个存储和广播事件。
+        let source = match kind {
+            TaskKind::Hunt => "hunt",
+            TaskKind::Starter => "starter",
+            TaskKind::Tid => "tid",
+        };
+        self.record_last_successful_seed(seed, source);
+    }
+
     fn on_event(&self, event: WorkflowEvent) {
         let wire = match event {
             WorkflowEvent::RunPreparing {
@@ -1243,12 +1259,9 @@ impl AutomationSink for CoreGateway {
                 json!({"type":"timeline", "item":timeline_wire(&item)})
             }
             WorkflowEvent::NamingFinished { result } => {
-                let mut wire = json!({"runId":result.run_id, "round":result.round, "targetTid":result.target_tid, "targetAdv":result.target_adv,
+                let wire = json!({"runId":result.run_id, "round":result.round, "targetTid":result.target_tid, "targetAdv":result.target_adv,
                     "triggerAdv":result.trigger_adv, "actualAdv":result.actual_adv, "waitedMs":result.waited_ms,
-                    "status":match result.status { NamingStatus::Done=>"done", NamingStatus::SkippedLate=>"skippedLate", NamingStatus::Failed=>"failed", NamingStatus::Verified=>"verified", NamingStatus::Mismatch=>"mismatch", NamingStatus::Unreadable=>"unreadable" }});
-                if let Some(tid) = result.verified_tid {
-                    wire["verifiedTid"] = json!(tid);
-                }
+                    "status":match result.status { NamingStatus::Done=>"done", NamingStatus::SkippedLate=>"skippedLate", NamingStatus::Failed=>"failed" }});
                 json!({"type":"naming.result", "result":wire})
             }
             WorkflowEvent::TidRowsPublished {
@@ -1647,7 +1660,6 @@ mod tests {
             config: &config,
             template: None,
             scripts: &FrozenScripts::new(),
-            ocr_region_ready: false,
         });
         let failures = BTreeMap::from([("naming".into(), "脚本第一行无效".into())]);
         let wire = preflight_wire(&result, None, Some(&config), None, &failures);

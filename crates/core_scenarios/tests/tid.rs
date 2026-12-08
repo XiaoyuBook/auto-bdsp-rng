@@ -1,4 +1,4 @@
-//! 经 Gateway 回放 64 眨、取名时序以及核对后的停机和续轮。
+//! 经 Gateway 回放 64 眨、取名时序以及完成后停机。
 
 use std::{
     fs,
@@ -6,7 +6,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
-        mpsc::{self, Receiver, SyncSender},
+        mpsc::Receiver,
     },
     thread,
     time::{Duration, Instant},
@@ -15,9 +15,7 @@ use std::{
 use arbiter::{Clock, VirtualClock};
 use bdsp_core_gateway::{CoreGateway, GatewayEventEnvelope, GatewayOptions, VIRTUAL_EASYCON_PORT};
 use bdsp_rng::{SeedPair64, Xorshift128};
-use controller_port::{
-    ControllerPort, ManualChannelState, MockEasyConTransport, SwitchButton, SwitchReport,
-};
+use controller_port::{ControllerPort, ManualChannelState, MockEasyConTransport};
 use serde_json::{Value, json};
 use video_hub::{
     CaptureSource, FrameHub, LatestFrameHub, PixelFormat, PlaneLayout, RawFrame,
@@ -39,19 +37,6 @@ enum Scenario {
     FirstInputLate,
     SlowHandoff,
     ScriptOutput,
-    Verified,
-    MismatchThenVerified,
-    Unreadable,
-    NoFreshFrame,
-}
-
-impl Scenario {
-    fn ocr(self) -> bool {
-        matches!(
-            self,
-            Self::Verified | Self::MismatchThenVerified | Self::Unreadable | Self::NoFreshFrame
-        )
-    }
 }
 
 fn golden() -> Value {
@@ -185,7 +170,6 @@ fn blink_frames() -> Vec<(u64, bool)> {
 struct Observations {
     writes_at_search: Vec<usize>,
     writes_at_prepare: Option<usize>,
-    ocr_frames_published: usize,
 }
 
 struct Driver {
@@ -196,7 +180,6 @@ struct Driver {
     frames: Frames,
     blink_frames: Vec<(u64, bool)>,
     observations: Arc<Mutex<Observations>>,
-    history_barrier: Option<(SyncSender<()>, Receiver<()>)>,
     phase: String,
     round: u64,
     capture_start: u64,
@@ -205,7 +188,6 @@ struct Driver {
     report_count_at_capture: usize,
     eta_ms: Option<u64>,
     wait_entered: bool,
-    first_ocr_tick: bool,
 }
 
 impl Driver {
@@ -250,9 +232,6 @@ impl Driver {
                             ));
                         });
                     }
-                    if self.phase == "ocr" {
-                        self.first_ocr_tick = true;
-                    }
                 }
                 Some("capture.progress") if event["done"] == 0 => {
                     self.round = event["round"].as_u64().unwrap();
@@ -273,12 +252,6 @@ impl Driver {
                         .unwrap()
                         .writes_at_search
                         .push(self.transport.writes().len());
-                    if self.round == 2
-                        && let Some((reached, resume)) = self.history_barrier.take()
-                    {
-                        reached.send(()).unwrap();
-                        resume.recv_timeout(TIMEOUT).unwrap();
-                    }
                 }
                 Some("progress") if self.phase == "waitTrigger" => {
                     let eta = event["etaMs"]
@@ -347,15 +320,6 @@ impl Driver {
                 }
             }
             "seedScript" => assert!(clock.advance_by(Duration::from_millis(20))),
-            "ocr" => {
-                assert!(clock.advance_by(Duration::from_millis(20)));
-                if std::mem::take(&mut self.first_ocr_tick)
-                    && self.scenario != Scenario::NoFreshFrame
-                {
-                    self.frames.publish(clock.now_ms(), false);
-                    self.observations.lock().unwrap().ocr_frames_published += 1;
-                }
-            }
             _ => {}
         }
     }
@@ -371,7 +335,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(scenario: Scenario, history_barrier: Option<(SyncSender<()>, Receiver<()>)>) -> Self {
+    fn new(scenario: Scenario) -> Self {
         let directory = Directory::new();
         let scripts = directory.0.join("scripts");
         let naming = if scenario == Scenario::FirstInputLate {
@@ -401,14 +365,8 @@ A 100
                 return Ok((String::new(), 0.99));
             }
             assert_eq!(path, OcrPath::RecOnly);
-            let index = count.fetch_add(1, Ordering::Relaxed);
-            let reading = match (scenario, index) {
-                (Scenario::MismatchThenVerified, 0) => "573924",
-                (Scenario::MismatchThenVerified, _) => "065781",
-                (Scenario::Unreadable, _) => "??????",
-                _ => "573924",
-            };
-            Ok((reading.to_owned(), 0.99))
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(("573924".into(), 0.99))
         })));
         let core = CoreGateway::new(options).unwrap();
         let transport = MockEasyConTransport::new();
@@ -435,11 +393,6 @@ A 100
                 "config":{"id":config_id, "kind":"tid", "roi":roi, "threshold":0.9, "npc":0}
             }),
         );
-        request(
-            &core,
-            "ocr.setRegion",
-            json!({"id":"displayTid", "rect":roi, "frameId":snapshot["frameId"], "sourceId":snapshot["sourceId"]}),
-        );
         request(&core, "devices.releaseSnapshot", json!({}));
         let observations = Arc::new(Mutex::new(Observations::default()));
         *clock.driver.lock().unwrap() = Some(Driver {
@@ -450,7 +403,6 @@ A 100
             frames,
             blink_frames: blink_frames(),
             observations: observations.clone(),
-            history_barrier,
             phase: String::new(),
             round: 0,
             capture_start: 0,
@@ -459,7 +411,6 @@ A 100
             report_count_at_capture: 0,
             eta_ms: None,
             wait_entered: false,
-            first_ocr_tick: false,
         });
         let events = core.subscribe_events();
         Self {
@@ -475,14 +426,8 @@ A 100
     fn start(&self, scenario: Scenario) -> String {
         let mut config = json!({
             "targets":[573924], "seedConfigId":"config_m2_tid.json", "range":13, "delay":2,
-            "start":"capture", "loop":{"kind":"count", "count":2}, "scripts":{"seed":"seed.ecs", "naming":"naming.ecs"}
+            "start":"capture", "loop":{"kind":"count", "count":2}, "ocrEnabled":true, "scripts":{"seed":"seed.ecs", "naming":"naming.ecs"}
         });
-        if scenario == Scenario::MismatchThenVerified {
-            config["targets"] = json!([65781]);
-        }
-        if scenario.ocr() {
-            config["ocrEnabled"] = json!(true);
-        }
         if matches!(
             scenario,
             Scenario::WaitLate | Scenario::PrepareLate | Scenario::FirstInputLate
@@ -552,7 +497,7 @@ fn naming_trigger_and_both_first_report_gates_reject_late_work() {
         (Scenario::PrepareLate, 3),
         (Scenario::FirstInputLate, 4),
     ] {
-        let fixture = Fixture::new(scenario, None);
+        let fixture = Fixture::new(scenario);
         let run = fixture.start(scenario);
         let events = fixture.finish(&run);
         assert_capture(&events, 1, 4);
@@ -582,11 +527,24 @@ fn naming_trigger_and_both_first_report_gates_reject_late_work() {
 
 #[test]
 fn default_naming_keeps_the_scene_without_ocr() {
-    // tidTiming[0] 与 tidScreenVerification：旧配置缺省不进入校验，保留现场供人工确认。
-    let fixture = Fixture::new(Scenario::Manual, None);
+    // SPEC-24: 历史开关不能触发取名后 OCR；SPEC-15: 64 眨解出的 Seed 回填工具页。
+    let fixture = Fixture::new(Scenario::Manual);
     let run = fixture.start(Scenario::Manual);
     let events = fixture.finish(&run);
     assert_capture(&events, 1, 4);
+    let accepted = events
+        .iter()
+        .find(|e| e["type"] == "capture.lastSuccessfulSeed")
+        .unwrap();
+    let seed = &accepted["lastSuccessfulSeed"];
+    assert_eq!(seed["source"], "tid");
+    assert_eq!(
+        fixture.core.request("capture.state", json!({})).unwrap()["lastSuccessfulSeed"],
+        *seed
+    );
+    assert!(events.iter().any(|e| e["type"] == "round.updated"
+        && e["summary"]["seed0"] == seed["seed0"]
+        && e["summary"]["seed1"] == seed["seed1"]));
     let actual = naming(&events);
     assert_eq!(actual.len(), 1);
     let corpus = golden();
@@ -613,7 +571,6 @@ fn default_naming_keeps_the_scene_without_ocr() {
     );
     assert_eq!(fixture.ocr_calls.load(Ordering::Relaxed), 0);
     let observations = fixture.observations.lock().unwrap();
-    assert_eq!(observations.ocr_frames_published, 0);
     let writes = fixture.transport.writes();
     let first = writes[observations.writes_at_search[0]..]
         .iter()
@@ -628,158 +585,8 @@ fn default_naming_keeps_the_scene_without_ocr() {
 }
 
 #[test]
-fn verified_and_unreadable_stop_without_reopening() {
-    // tidScreenVerification 固定已核对、无法识别、没有新帧三个保留现场的分支。
-    for (scenario, status, count) in [
-        (Scenario::Verified, "verified", 1),
-        (Scenario::Unreadable, "unreadable", 1),
-        (Scenario::NoFreshFrame, "unreadable", 0),
-    ] {
-        let fixture = Fixture::new(scenario, None);
-        let run = fixture.start(scenario);
-        let events = fixture.finish(&run);
-        assert_capture(&events, 1, 4);
-        let actual = naming(&events);
-        assert_eq!(actual.len(), 1);
-        assert_eq!(actual[0]["status"], status);
-        assert_eq!(fixture.ocr_calls.load(Ordering::Relaxed), count);
-        assert!(
-            !fixture
-                .transport
-                .reports()
-                .iter()
-                .any(|report| report.buttons == [SwitchButton::B])
-        );
-        let report = request(
-            &fixture.core,
-            "records.stopReport",
-            json!({"runId":run, "round":1}),
-        );
-        assert_eq!(report["round"], 1, "{report}");
-        assert_eq!(report["framePreserved"], true, "{report}");
-        fixture.core.shutdown_drain().unwrap();
-    }
-}
-
-#[test]
-fn mismatch_reverses_and_reopens_then_clear_preserves_active_and_manual_rows() {
-    // Electron tidHistoryClear 固定按 runId 和 throughRound 清历史，活跃轮及手动表不被移除。
-    let (reached, wait) = mpsc::sync_channel(1);
-    let (release, resume) = mpsc::sync_channel(1);
-    let scenario = Scenario::MismatchThenVerified;
-    let fixture = Fixture::new(scenario, Some((reached, resume)));
-    let core = &fixture.core;
-    let manual = request(
-        core,
-        "tid.table.generate",
-        json!({"seed0":"1111111122222222", "seed1":"3333333344444444", "range":6}),
-    );
-    let run = fixture.start(scenario);
-    wait.recv_timeout(TIMEOUT).unwrap();
-    let row_page = |round| {
-        request(
-            core,
-            "tid.rows",
-            json!({"runId":run, "round":round, "offset":0, "limit":14}),
-        )
-    };
-    let manual_page = || {
-        request(
-            core,
-            "tid.rows",
-            json!({"tableId":manual["tableId"], "offset":0, "limit":14}),
-        )
-    };
-    assert_eq!(row_page(1)["total"], 14);
-    assert_eq!(row_page(2)["total"], 14);
-    let timeline = request(core, "records.timeline", json!({"runId":run, "round":1}));
-    assert!(timeline.to_string().contains("反查"), "{timeline}");
-    let manual_before = manual_page();
-    assert_eq!(manual_before["total"], 7);
-    assert_eq!(
-        request(core, "records.clear", json!({"runId":run, "round":1}))["cleared"],
-        1
-    );
-    assert_eq!(row_page(1)["total"], 0);
-    assert_eq!(row_page(2)["total"], 14);
-    assert_eq!(manual_page(), manual_before);
-    release.send(()).unwrap();
-    let events = fixture.finish(&run);
-    assert_capture(&events, 1, 13);
-    assert_capture(&events, 2, 13);
-    let actual = naming(&events);
-    assert_eq!(
-        actual
-            .iter()
-            .map(|result| result["status"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["mismatch", "verified"]
-    );
-    // 前端回放需先重建活跃轮，再追加同轮时间轴并应用终态。
-    let snapshot = serde_json::to_value(core.snapshot_bundle()).unwrap();
-    let replay = snapshot["events"].as_array().unwrap();
-    let round = replay
-        .iter()
-        .position(|e| e["type"] == "round.started" && e["summary"]["round"] == 2)
-        .unwrap();
-    let timeline = replay
-        .iter()
-        .position(|e| e["type"] == "timeline" && e["item"]["round"] == 2)
-        .unwrap();
-    let terminal = replay
-        .iter()
-        .position(|e| e["type"] == "run.stopped")
-        .unwrap();
-    assert!(round < timeline && timeline < terminal);
-    assert!(
-        snapshot["cursors"]["timeline"]
-            .as_str()
-            .unwrap()
-            .parse::<u64>()
-            .unwrap()
-            > 0
-    );
-    assert!(events.iter().any(|event| event["type"] == "records.cleared"
-        && event["runId"] == run
-        && event["round"] == 1
-        && event["throughRound"].is_null()));
-    assert_eq!(
-        fixture
-            .transport
-            .reports()
-            .iter()
-            .filter(|report| report.buttons == [SwitchButton::B])
-            .count(),
-        1
-    );
-    assert_eq!(
-        fixture
-            .transport
-            .reports()
-            .iter()
-            .filter(|report| report.buttons == [SwitchButton::A])
-            .count(),
-        2
-    );
-    assert_eq!(
-        fixture
-            .transport
-            .reports()
-            .iter()
-            .filter(|report| **report
-                == SwitchReport {
-                    buttons: vec![SwitchButton::L],
-                    ..SwitchReport::NEUTRAL
-                })
-            .count(),
-        12
-    );
-    fixture.core.shutdown_drain().unwrap();
-}
-
-#[test]
 fn naming_slow_handoff_crosses_frame_without_sending_any_bytes_in_window() {
-    let fixture = Fixture::new(Scenario::SlowHandoff, None);
+    let fixture = Fixture::new(Scenario::SlowHandoff);
     let run = fixture.start(Scenario::SlowHandoff);
     let events = fixture.finish(&run);
     let result = naming(&events);
@@ -809,7 +616,7 @@ fn naming_slow_handoff_crosses_frame_without_sending_any_bytes_in_window() {
 
 #[test]
 fn automation_print_and_alert_keep_script_position_and_round() {
-    let fixture = Fixture::new(Scenario::ScriptOutput, None);
+    let fixture = Fixture::new(Scenario::ScriptOutput);
     let run = fixture.start(Scenario::ScriptOutput);
     let events = fixture.finish(&run);
     for (command, text, level, line) in [

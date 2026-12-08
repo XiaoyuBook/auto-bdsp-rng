@@ -32,7 +32,7 @@ Remove-Item -LiteralPath $replay -Recurse
 | [blink_64_munchlax.json](rng/blink_64_munchlax.json) | 64 次小卡比兽分数及间隔、求解状态、到达时间、调度滞后。采集回推和运行时 Counter 各用归档自己的时间公式。 |
 | [blink_reidentify.json](rng/blink_reidentify.json) | 普通 7 眨、单宝可梦噪声 20 眨、提示窗落空后以 `1_000_001` 排他上界命中 `1_000_000`。普通和噪声的 `searchMax` 单位分别为绝对上界和窗口长度。 |
 | [first_blink_entry_diff.json](actions/first_blink_entry_diff.json) | 由 `main_window.py` 取出各玩家入口的预热规则，向归档受控采样函数输入相同的分数和帧时钟。`0.5`、`1.0`、`1.01` 秒覆盖舍弃前后和边界。 |
-| [easycon_protocol_and_keepalive.json](controller/easycon_protocol_and_keepalive.json) | `SwitchReport` 大小写无关十六进制串、波特率回退、AMIIBO 应答、双摇杆角度、全松开及保活进度。慢写双按和接管命令来自 Electron 设备适配层，实际字节由归档 EasyCon 编码。 |
+| [easycon_protocol_and_keepalive.json](controller/easycon_protocol_and_keepalive.json) | `SwitchReport` 大小写无关十六进制串、波特率回退、双摇杆角度、全松开及保活进度。慢写双按和接管命令来自 Electron 设备适配层，实际字节由归档 EasyCon 编码。 |
 | [pokefinder_vectors.json](rng/pokefinder_vectors.json) | 归档的 PokeFinder 兼容生成器、ID、Delay 算法和 Electron IV 反推、分组匹配。筛选用 RPC 行上的能力值是显式测试输入。`take` 设值时保留搜索结果前几项。 |
 | [ecs_and_il_vectors.json](scripts/ecs_and_il_vectors.json) | 仓内五个脚本用归档原生解释器执行，输出等待、执行位置及虚拟串口字节。`.IL` 使用数值像素和注入文字，方法 107 输入 `皮卡`、置信度 `0.75` 得到 `50`。D 包含原生暂停热改与不执行的视觉分支。 |
 | [legacy_config_and_delay_qsettings.json](config/legacy_config_and_delay_qsettings.json) | Project_Xs 配置往返。临时 INI 中保存脱敏的 `delay_profiles_json`，包括一项损坏回退，以 `AutoRngPanel` 键及格式为准。GB18030/CRLF 是固定 UTF-8 仓库脚本的转换件，原件和转换件都带 SHA-256。 |
@@ -57,4 +57,4 @@ Remove-Item -LiteralPath $replay -Recurse
 - 固定资产提交包含 7 个游戏内图像标签、Electron 界面截图、物种图标和洞穴示例静帧。洞穴 JPEG 实测 1280×720，前端示例后端声明的 1920×1080 用于模拟源坐标。当前 Git 树的 `image/` 无文件，未发现跟踪的 `.onnx` 或游戏视频文件。Project_Xs 子模块固定提交包含 23 个眼睛模板、`Nursery.png`、`Repel.png` 和对应配置。[图像标签](../../script/ImgLabel) · [桌面截图](../../frontend/screenshots) · [洞穴示例](../../frontend/public/sample/frame-cave.jpg)
 - PySide6 归档保留眼睛框选教程图 `docs/assets/guide-eye/screenshot.jpg`（1586×1280）、笔记页教程图 `docs/assets/guide-ocr/notes.jpg`（1280×720）、桌面界面截图和三个打包用自定义眼睛模板。
 - T03 需提供有相对时间戳的真实 1920×1080 玩家与小卡比兽视频、红字笔记页与能力页原始连续帧（含扩框和 OCR 掉位）、连续两帧 Switch 放大框及退出帧、御三家白底对话框和两次定拍录像。TID 屏幕校验还需要结束页匹配、不符、读不清的样本及真实检测/识别 ONNX 模型。
-- 用采集卡确认颜色范围、对焦和帧率变化，用 EasyCon 确认握手、AMIIBO 和掉线情形，用游戏画面校准 NCC 低纹理阈值及 OCR 行为。离线报告只覆盖 JSON 中标明的参考输入与观察值。
+- 用采集卡确认颜色范围、对焦和帧率变化，用 EasyCon 确认握手和掉线情形，用游戏画面校准 NCC 低纹理阈值及 OCR 行为。离线报告只覆盖 JSON 中标明的参考输入与观察值。

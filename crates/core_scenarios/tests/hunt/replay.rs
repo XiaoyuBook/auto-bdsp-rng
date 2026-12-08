@@ -95,7 +95,7 @@ impl PlaybackClock {
 impl Clock for PlaybackClock {
     fn now_ms(&self) -> u64 {
         let now = self.clock.now_ms();
-        if thread::current().name() == Some("automation-run") {
+        if matches!(thread::current().name(), Some("automation-run" | "定点判闪")) {
             *self.sampled.0.lock().unwrap() += 1;
             self.sampled.1.notify_all();
         }
@@ -314,6 +314,39 @@ impl Replay {
             }
         }
         panic!("黄金语料缺少末次眨眼");
+    }
+
+    pub fn confirm_zoom_and_recover(
+        &mut self,
+        from: usize,
+        reads: &std::sync::atomic::AtomicUsize,
+    ) -> usize {
+        // 先等每次 OCR 取走对应的帧，再送下一帧；用虚拟时钟跨过按键等待。
+        let observe = |wanted| {
+            let deadline = Instant::now() + WAIT;
+            while reads.load(Ordering::Relaxed) < wanted {
+                assert!(Instant::now() < deadline, "缩放探针没有读取第 {wanted} 帧");
+                thread::yield_now();
+            }
+        };
+        observe(1);
+        self.frame(self.clock.now_ms() + 100, 2);
+        observe(2);
+        self.clock.observed_reads(3);
+        self.clock.tick_to(self.clock.now_ms() + 2_000);
+        let first = self.release_after(from, |report| report.buttons == [SwitchButton::Home]);
+        self.clock.observed_reads(3);
+        self.clock.tick_to(self.clock.now_ms() + 50);
+        let second = self.release_after(first, |report| report.buttons == [SwitchButton::Home]);
+        self.clock.observed_reads(3);
+        let ready = self.clock.now_ms() + 1_000;
+        self.clock.tick_to(ready);
+        self.clock.observed_reads(3);
+        self.frame(ready + 110, 0);
+        observe(3);
+        self.frame(ready + 220, 2);
+        observe(4);
+        second
     }
 
     pub fn reports(&self) -> Vec<SwitchReport> {

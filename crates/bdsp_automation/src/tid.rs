@@ -1,4 +1,4 @@
-//! 自动 TID 的测种、取名调度与屏幕校验。
+//! 自动 TID 的测种、目标搜索与取名调度。
 
 use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
@@ -7,9 +7,7 @@ use bdsp_actions::{
         BlinkActionError, BlinkCapture, BlinkCaptureConfig, BlinkEntryMode, BlinkEvent,
         EyeTemplate, MunchlaxSeedCapture, capture_seed_munchlax_64,
     },
-    ocr_panels::{PanelOcr, TidOcrStatus},
-    timing::{ActionError, FrameCursor},
-    video_hub::RectPx,
+    timing::ActionError,
 };
 use bdsp_config_store::configs::{LoopMode, StartPoint, TidConfig};
 use bdsp_ledger::{
@@ -30,38 +28,13 @@ use crate::{
         AutomationContext, CaptureWireMode, NamingResultWire, NamingStatus, RunInfo, WorkflowEvent,
         WorkflowFailure,
     },
-    preflight::MAX_TID_RANGE,
     scripts::FrozenScript,
 };
 
 const SEARCH_CHUNK: u64 = 8192;
+const FULL_TABLE_ROW_LIMIT: u64 = 2_000_000;
 const WAIT_POLL_MS: u64 = 750;
 const DISPLAY_TID_COUNT: usize = 1_000_000;
-
-/// 可选屏幕校验的运行级参数，在 `TidRunFrozen::new` 中随脚本一同冻结。
-#[derive(Clone, Copy, Debug)]
-pub struct TidVerification {
-    /// 游戏显示六位 TID 的原图像素框。
-    pub region: RectPx,
-    /// OCR 置信度下限，范围 `0..=1`。
-    pub min_confidence: f64,
-    /// 取名脚本结束后等待新帧的预算，单位毫秒。
-    pub fresh_frame_timeout_ms: u64,
-    /// 反查使用 `trigger_adv` 左右各多少帧，范围 `0..=10000`。
-    pub reverse_window: u32,
-}
-
-impl TidVerification {
-    /// 从已校验的像素区域构造屏幕校验。默认置信度 0.6、新帧等待 1500 毫秒、反查半径 500 帧。
-    pub fn new(region: RectPx) -> Self {
-        Self {
-            region,
-            min_confidence: 0.6,
-            fresh_frame_timeout_ms: 1_500,
-            reverse_window: 500,
-        }
-    }
-}
 
 /// 在 Preparing 阶段一次冻结的 TID 配置和资源。整次运行及后续轮次共享该快照。
 #[derive(Clone)]
@@ -71,13 +44,16 @@ pub struct TidRunFrozen {
     capture: BlinkCaptureConfig,
     seed: Option<FrozenScript>,
     naming: FrozenScript,
-    verification: Option<TidVerification>,
     target_pool: Vec<bool>,
 }
 
+// SPEC-22: 启动预检和运行器共用允许的搜索长度（RNG 帧）。
+pub(crate) const TID_SEARCH_LIMIT: u32 = 1_000_000_000;
+
 impl TidRunFrozen {
     /// 接管已构建的眼睛模板、捕获参数及已编译脚本。捕获强制使用自动入口。
-    /// 循环或脚本起步需要重开脚本。OCR 启用时必须给定验证参数。
+    /// `range` 和 `delay` 的单位为 RNG 帧，捕获超时为毫秒。
+    /// 脚本起步必须有测种脚本；直接捕获缺少测种脚本时只执行首轮。
     /// 缺资源或参数越界返回 `ScriptError`，且无设备读写。
     pub fn new(
         config: TidConfig,
@@ -85,13 +61,12 @@ impl TidRunFrozen {
         mut capture: BlinkCaptureConfig,
         seed: Option<FrozenScript>,
         naming: FrozenScript,
-        ocr: Option<TidVerification>,
     ) -> Result<Self, WorkflowFailure> {
+        // SPEC-22: 搜索范围采用配置层的一十亿帧上界，与六位 Display TID 空间无关。
         if config.start == StartPoint::Correction
-            || config.range > MAX_TID_RANGE
+            || config.range > TID_SEARCH_LIMIT
             || config.delay > 1_000_000_000
             || matches!(config.loop_mode, LoopMode::Count { count } if !(1..=9_999).contains(&count))
-            || config.capture_retries > 99
             || config.targets.is_empty()
             || config.targets.len() > DISPLAY_TID_COUNT
             || config
@@ -103,24 +78,9 @@ impl TidRunFrozen {
         {
             return Err(WorkflowFailure::script("TID 启动参数无效"));
         }
-        if (config.start == StartPoint::Script || allows_next(config.loop_mode, 1))
-            && seed.is_none()
-        {
+        if config.start == StartPoint::Script && seed.is_none() {
             return Err(WorkflowFailure::script("缺少 TID 重开脚本"));
         }
-        let verification = if config.ocr_enabled {
-            Some(
-                ocr.filter(|settings| {
-                    settings.region.fits_in(u32::MAX, u32::MAX)
-                        && (0.0..=1.0).contains(&settings.min_confidence)
-                        && settings.fresh_frame_timeout_ms > 0
-                        && settings.reverse_window <= 10_000
-                })
-                .ok_or_else(|| WorkflowFailure::script("TID 屏幕校验参数无效"))?,
-            )
-        } else {
-            None
-        };
         let mut target_pool = vec![false; DISPLAY_TID_COUNT];
         for &target in &config.targets {
             target_pool[target as usize] = true;
@@ -132,7 +92,6 @@ impl TidRunFrozen {
             capture,
             seed,
             naming,
-            verification,
             target_pool,
         })
     }
@@ -155,10 +114,6 @@ impl TidRunner {
         ctx: &AutomationContext<'_>,
         frozen: &TidRunFrozen,
     ) -> Result<Arc<StopReport>, WorkflowFailure> {
-        if frozen.verification.is_some() && ctx.ocr.is_none() {
-            ctx.abort_run(StopCode::ScriptError);
-            return Err(WorkflowFailure::script("TID 屏幕校验需要可用的 OCR 引擎"));
-        }
         if let Err(error) = ctx.start_run(RunInfo {
             kind: TaskKind::Tid,
             start_point: frozen.config.start,
@@ -195,7 +150,9 @@ impl TidRunner {
             }
             let result =
                 run_round(ctx, &key, frozen, use_seed_script).unwrap_or_else(RoundEnd::failure);
+            // SPEC-13 / SPEC-LOOP: 可恢复的测种失败只在允许重跑测种脚本时计入新一轮。
             if result.can_continue
+                && frozen.seed.is_some()
                 && allows_next(frozen.config.loop_mode, round)
                 && round < u32::MAX
             {
@@ -229,6 +186,7 @@ fn run_round(
     use_seed_script: bool,
 ) -> Result<RoundEnd, WorkflowFailure> {
     ctx.check()?;
+    // SPEC-01: 仅在测种脚本前恢复缩放；首轮直接捕获要保留玩家框选的画面。
     if use_seed_script {
         ctx.phase(key, Phase::SeedScript, "运行 TID 测种脚本")?;
         ctx.recover_zoom()?;
@@ -260,6 +218,18 @@ fn run_round(
     let searched = search_rows(ctx, frozen, &captured)?;
     let total = searched.table.len();
     ctx.ledger.set_tid_rows(key, searched.table)?;
+    if (total as u64) < u64::from(frozen.config.range) + 1 {
+        note(
+            ctx,
+            key,
+            TimelineKind::Info,
+            format!(
+                "已搜索 Adv 0–{}；行表仅预览首块与锁定目标。",
+                frozen.config.range
+            ),
+            BTreeMap::new(),
+        )?;
+    }
     ctx.sink.on_event(WorkflowEvent::TidRowsPublished {
         key: key.clone(),
         total,
@@ -307,11 +277,11 @@ fn run_round(
         run_id: key.run_id.clone(),
     });
     match naming {
-        Ok(sample) => verify(ctx, key, frozen, captured.anchor, target, sample),
+        Ok(sample) => complete_naming(ctx, key, target, sample),
         Err(error) => {
             let sample = TimingSample::at(ctx, captured.anchor, &counter);
             if error.code == StopCode::MissedTrigger {
-                emit_naming(ctx, key, &target, sample, NamingStatus::SkippedLate, None);
+                emit_naming(ctx, key, &target, sample, NamingStatus::SkippedLate);
                 let data = [
                     (
                         "实际 Adv".to_owned(),
@@ -335,7 +305,7 @@ fn run_round(
                 Ok(end)
             } else {
                 if error.code == StopCode::ScriptError {
-                    emit_naming(ctx, key, &target, sample, NamingStatus::Failed, None);
+                    emit_naming(ctx, key, &target, sample, NamingStatus::Failed);
                 }
                 Err(error)
             }
@@ -349,61 +319,57 @@ fn capture(
     frozen: &TidRunFrozen,
 ) -> Result<MunchlaxSeedCapture, WorkflowFailure> {
     ctx.phase(key, Phase::Capture, "TID/SID 测种")?;
-    for attempt in 0..=frozen.config.capture_retries {
-        let lease = ctx.lease()?;
-        let action = BlinkCapture {
-            ctx: ctx.action_context(),
-            hub: ctx.frame_hub.as_ref(),
-            video_generation: ctx.expected_video_gen,
-            template: &frozen.template,
-            config: frozen.capture,
-            keepalive: Some(&lease),
-        };
-        let progress = |done| {
-            ctx.sink.on_event(WorkflowEvent::CaptureProgress {
-                key: key.clone(),
-                done,
-                total: 64,
-                mode: CaptureWireMode::Tid,
-            })
-        };
-        progress(0);
-        let result = capture_seed_munchlax_64(&action, |event| {
-            if let BlinkEvent::Progress(value) = event {
-                progress(value.done as u32);
-            }
-        });
-        // 保活完成后手柄已归中，静默交接。若保活中断，租约的 Drop 仍会安全收尾。
-        let released = lease.release_neutral();
-        ctx.check()?;
-        match result {
-            Ok(captured) => {
-                released?;
-                return Ok(captured);
-            }
-            Err(BlinkActionError::Action(ActionError::Controller(error))) => {
-                return Err(error.into());
-            }
-            Err(BlinkActionError::Action(
-                error @ (ActionError::Cancelled | ActionError::Video(_)),
-            )) => return Err(error.into()),
-            Err(error) => {
-                released?;
-                let detail = format!("TID/SID 测种第 {} 次失败：{error}", attempt + 1);
-                note(
-                    ctx,
-                    key,
-                    TimelineKind::Warn,
-                    detail.clone(),
-                    BTreeMap::new(),
-                )?;
-                if attempt == frozen.config.capture_retries {
-                    return Err(WorkflowFailure::new(StopCode::CaptureExhausted, detail));
-                }
-            }
+    // SPEC-13: 单轮只执行一次 64 眨采集并求解，旧 captureRetries 不参与轮次策略。
+    let lease = ctx.lease()?;
+    let action = BlinkCapture {
+        ctx: ctx.action_context(),
+        hub: ctx.frame_hub.as_ref(),
+        video_generation: ctx.expected_video_gen,
+        template: &frozen.template,
+        config: frozen.capture,
+        keepalive: Some(&lease),
+    };
+    let progress = |done| {
+        ctx.sink.on_event(WorkflowEvent::CaptureProgress {
+            key: key.clone(),
+            done,
+            total: 64,
+            mode: CaptureWireMode::Tid,
+        })
+    };
+    progress(0);
+    let result = capture_seed_munchlax_64(&action, |event| {
+        if let BlinkEvent::Progress(value) = event {
+            progress(value.done as u32);
+        }
+    });
+    // 保活完成后手柄已归中，静默交接。保活中断时由租约收尾确保归中。
+    let released = lease.release_neutral();
+    ctx.check()?;
+    match result {
+        Ok(captured) => {
+            released?;
+            // SPEC-15: 取名成功与否不影响已解出的 Seed，直接同步给工具页。
+            ctx.sink.on_seed_captured(SeedPair64::from(captured.anchor.state), TaskKind::Tid);
+            Ok(captured)
+        }
+        Err(BlinkActionError::Action(ActionError::Controller(error))) => Err(error.into()),
+        Err(BlinkActionError::Action(error @ (ActionError::Cancelled | ActionError::Video(_)))) => {
+            Err(error.into())
+        }
+        Err(error) => {
+            released?;
+            let detail = format!("TID/SID 测种失败：{error}");
+            note(
+                ctx,
+                key,
+                TimelineKind::Warn,
+                detail.clone(),
+                BTreeMap::new(),
+            )?;
+            Err(WorkflowFailure::new(StopCode::CaptureExhausted, detail))
         }
     }
-    unreachable!("含首轮在内，至少采集一次")
 }
 
 #[derive(Clone, Copy)]
@@ -447,8 +413,9 @@ fn search_rows(
     );
     let end = u64::from(frozen.config.range);
     let delay = u64::from(frozen.config.delay);
-    // 以测种锚点作为 RNG 起点。时刻按顺序累加，每行只计算一个新间隔。
-    // 分块检查取消与设备代数，避免极长搜索阻塞停机。
+    // SPEC-14: 第 64 眨是 Adv=0。按原锚逐拍估算时刻，搜索或求解结束时不重置时钟。
+    // SPEC-22: 全范围分块搜索并检查取消。超大范围只物化首块和锁定目标，防止行表耗尽内存。
+    let full_table = end - anchor.advances < FULL_TABLE_ROW_LIMIT;
     for from in (anchor.advances..=end).step_by(SEARCH_CHUNK as usize) {
         ctx.check()?;
         let count = (end - from + 1).min(SEARCH_CHUNK);
@@ -467,37 +434,42 @@ fn search_rows(
             let adv = row.advances + anchor.advances;
             let arrive_at = schedule.last_tick_at().unwrap_or(anchor.measured_at_sec);
             let elapsed_ms = ((arrive_at - anchor.measured_at_sec) * 1000.0).round() as i64;
-            if frozen.target_pool[row.display_tid as usize] {
-                matches.try_reserve(1).map_err(WorkflowFailure::script)?;
-                matches.push(adv);
-                if target.is_none()
-                    && let Some(trigger) = adv
-                        .checked_sub(delay)
-                        .filter(|&trigger| trigger >= anchor.advances)
-                {
-                    // 只在锁定首个候选时计算一次精准触发时间，毫秒显示值不参与门禁。
-                    let trigger_at_sec = if trigger == adv {
-                        arrive_at
-                    } else {
-                        trigger_time(captured.counter, anchor, trigger)?
-                    };
-                    target = Some(Target {
-                        display: row.display_tid,
-                        adv,
-                        trigger,
-                        trigger_at_sec,
-                    });
-                }
+            let matches_pool = frozen.target_pool[row.display_tid as usize];
+            if matches_pool
+                && target.is_none()
+                // SPEC-22: 先剔除扣减 Delay 后早于锚点的目标，再锁定 Adv 最早的目标。
+                && let Some(trigger) = adv
+                    .checked_sub(delay)
+                    .filter(|&trigger| trigger >= anchor.advances)
+            {
+                // 只在锁定首个候选时计算一次精准触发时间，毫秒显示值不参与门禁。
+                let trigger_at_sec = if trigger == adv {
+                    arrive_at
+                } else {
+                    trigger_time(captured.counter, anchor, trigger)?
+                };
+                target = Some(Target {
+                    display: row.display_tid,
+                    adv,
+                    trigger,
+                    trigger_at_sec,
+                });
             }
-            columns.push(TidRow {
-                adv,
-                tid: row.tid,
-                sid: row.sid,
-                tsv: row.tsv,
-                display: row.display_tid,
-                elapsed_ms: Some(elapsed_ms),
-                arrival_at: Some(base_wall.saturating_add(elapsed_ms as u64)),
-            });
+            if full_table || from == anchor.advances || target.is_some_and(|hit| hit.adv == adv) {
+                if matches_pool {
+                    matches.try_reserve(1).map_err(WorkflowFailure::script)?;
+                    matches.push(adv);
+                }
+                columns.push(TidRow {
+                    adv,
+                    tid: row.tid,
+                    sid: row.sid,
+                    tsv: row.tsv,
+                    display: row.display_tid,
+                    elapsed_ms: Some(elapsed_ms),
+                    arrival_at: Some(base_wall.saturating_add(elapsed_ms as u64)),
+                });
+            }
             if adv < end {
                 let next_tick = schedule.next_tick_at();
                 advance(&mut schedule, next_tick)?;
@@ -595,13 +567,12 @@ fn wait_and_name(
     naming.run_with_checks(
         ctx,
         Some(&mut || {
-            // 解释器准备完成后、申请租约前重新读单调时钟。
+            // SPEC-14: 解释器准备完成后、申请租约前，以第 64 眨为锚复核同一单调时钟。
             check_trigger(ctx, &mut counter.borrow_mut(), target.trigger)?;
             Ok(())
         }),
         Some(&mut |_| {
-            // 租约交接及首个输入的运行时准备也可能耗时。拒绝时由 LeaseGamepadSink
-            // 静默释放已归中的租约，不写首键，也不追加归中报文。
+            // SPEC-14: 租约交接及首键准备也可能跨 Adv。复核迟到时静默释放归中租约，零按键。
             let now = ctx.now_sec();
             let actual_adv = check_trigger_at(ctx, &mut counter.borrow_mut(), target.trigger, now)
                 .map_err(|error| AdapterError {
@@ -650,254 +621,31 @@ fn check_trigger_at(
     Ok(actual)
 }
 
-fn verify(
+fn complete_naming(
     ctx: &AutomationContext<'_>,
     key: &RoundKey,
-    frozen: &TidRunFrozen,
-    anchor: AdvAnchor,
     target: Target,
     sample: TimingSample,
 ) -> Result<RoundEnd, WorkflowFailure> {
-    let complete = |title, detail| {
-        RoundEnd::new(
-            StopCode::Completed,
-            RoundOutcome::Named,
-            TidOutcome::Named,
-            title,
-            detail,
-            false,
-        )
-    };
-    let Some(settings) = frozen.verification else {
-        // 默认不等待、不读取帧，也不调用 OCR，留在游戏现场供人工核对。
-        emit_naming(ctx, key, &target, sample, NamingStatus::Done, None);
-        let mut end = complete(
-            "取名脚本已执行完毕",
-            "请在游戏中核对训练家卡片上的 Display TID。".to_owned(),
-        );
-        end.evidence = target.evidence();
-        note(
-            ctx,
-            key,
-            TimelineKind::Result,
-            end.title.to_owned(),
-            BTreeMap::new(),
-        )?;
-        return Ok(end);
-    };
-
-    let after_ms = ctx.clock.now_ms().saturating_add(1);
-    ctx.phase(key, Phase::Ocr, "屏幕校验 Display TID")?;
-    let mut cursor = FrameCursor::new(ctx.frame_hub.as_ref(), ctx.expected_video_gen);
-    let read = cursor.next(
-        ctx.action_context(),
-        after_ms,
-        after_ms.saturating_add(settings.fresh_frame_timeout_ms),
+    // SPEC-24: 取名完成即停在游戏现场，零屏幕校验读帧，交由玩家核对训练家卡片。
+    emit_naming(ctx, key, &target, sample, NamingStatus::Done);
+    let mut end = RoundEnd::new(
+        StopCode::Completed,
+        RoundOutcome::Named,
+        TidOutcome::Named,
+        "取名脚本已执行完毕",
+        "请在游戏中核对训练家卡片上的 Display TID。".to_owned(),
+        false,
     );
-    ctx.check()?;
-    let mut failure = None;
-    let status = match read {
-        Ok(frame) => {
-            let cancelled = || ctx.check().is_err();
-            let engine = ctx
-                .ocr
-                .ok_or_else(|| WorkflowFailure::script("OCR 引擎已不可用"))?;
-            match PanelOcr::new(engine.as_ref(), settings.min_confidence, &cancelled)
-                .and_then(|panel| panel.read_tid(&frame, settings.region, target.display))
-            {
-                Ok(status) => status,
-                Err(error) => {
-                    failure = Some(error.to_string());
-                    TidOcrStatus::Unreadable
-                }
-            }
-        }
-        Err(error) => {
-            failure = Some(error.to_string());
-            TidOcrStatus::Unreadable
-        }
-    };
-    ctx.check()?;
-    let mut end = match status {
-        TidOcrStatus::Verified { observed } => {
-            emit_naming(
-                ctx,
-                key,
-                &target,
-                sample,
-                NamingStatus::Verified,
-                Some(observed.clone()),
-            );
-            let mut end = complete(
-                "已验证目标 Display TID",
-                format!("屏幕上的 Display TID 为 {observed}。"),
-            );
-            preserve(ctx, key, &mut end)?;
-            end.evidence.push(evidence("屏幕 Display TID", observed));
-            end
-        }
-        TidOcrStatus::Mismatch { observed }
-            if observed
-                .parse::<usize>()
-                .ok()
-                .is_some_and(|read| frozen.target_pool.get(read) == Some(&true)) =>
-        {
-            emit_naming(
-                ctx,
-                key,
-                &target,
-                sample,
-                NamingStatus::Verified,
-                Some(observed.clone()),
-            );
-            let mut end = complete(
-                "已验证目标池命中",
-                format!("屏幕上的 Display TID {observed} 在目标池内。"),
-            );
-            preserve(ctx, key, &mut end)?;
-            end.evidence.push(evidence("屏幕 Display TID", observed));
-            end
-        }
-        TidOcrStatus::Mismatch { observed } => mismatch(
-            ctx,
-            key,
-            anchor,
-            &target,
-            sample,
-            observed,
-            settings.reverse_window,
-        )?,
-        TidOcrStatus::Unreadable => {
-            emit_naming(ctx, key, &target, sample, NamingStatus::Unreadable, None);
-            let mut end = complete(
-                "无法确认屏幕 TID，已保留现场请人工核对",
-                "请查看游戏中的训练家卡片。".to_owned(),
-            );
-            end.warning = true;
-            if let Some(error) = failure {
-                end.evidence.push(evidence("校验失败原因", error));
-            }
-            preserve(ctx, key, &mut end)?;
-            end
-        }
-    };
-    end.evidence.splice(..0, target.evidence());
-    note(
-        ctx,
-        key,
-        if end.warning {
-            TimelineKind::Warn
-        } else {
-            TimelineKind::Result
-        },
-        end.detail.clone(),
-        BTreeMap::new(),
-    )?;
-    Ok(end)
-}
-
-fn mismatch(
-    ctx: &AutomationContext<'_>,
-    key: &RoundKey,
-    anchor: AdvAnchor,
-    target: &Target,
-    sample: TimingSample,
-    observed: String,
-    window: u32,
-) -> Result<RoundEnd, WorkflowFailure> {
-    ctx.phase(key, Phase::Reverse, "反查屏幕 Display TID")?;
-    let start = target
-        .trigger
-        .saturating_sub(u64::from(window))
-        .max(anchor.advances);
-    let last = target.trigger + u64::from(window);
-    let hits = generate_ids(
-        anchor.state.into(),
-        ScanRange {
-            initial_adv: start - anchor.advances,
-            extra_adv: last - start,
-            offset: 0,
-        },
-        IdFilter {
-            display_tid: observed.parse::<u32>().ok(),
-            ..IdFilter::default()
-        },
-        None,
-    )
-    .map_err(|error| WorkflowFailure::script(format!("TID 反查失败：{error:?}")))?;
-    ctx.check()?;
-    let advances = hits
-        .iter()
-        .map(|row| (row.advances + anchor.advances).to_string())
-        .collect::<Vec<_>>();
-    let hit_text = if advances.is_empty() {
-        "窗口内没有匹配帧".to_owned()
-    } else {
-        advances.join("、")
-    };
+    end.evidence = target.evidence();
     note(
         ctx,
         key,
         TimelineKind::Result,
-        format!("屏幕 TID {observed}，Adv {start}–{last} 反查：{hit_text}。"),
-        [
-            (
-                "实测 Display TID".to_owned(),
-                TimelineValue::Text(observed.clone()),
-            ),
-            ("匹配 Adv".to_owned(), TimelineValue::Text(hit_text.clone())),
-        ]
-        .into(),
+        end.title.to_owned(),
+        BTreeMap::new(),
     )?;
-    if let [hit] = hits.as_slice() {
-        ctx.ledger.observe(
-            key,
-            RoundObservation {
-                actual_delay: Some((hit.advances + anchor.advances) as i64 - target.trigger as i64),
-                ..RoundObservation::default()
-            },
-        )?;
-        ctx.round_updated(key);
-    }
-    emit_naming(
-        ctx,
-        key,
-        target,
-        sample,
-        NamingStatus::Mismatch,
-        Some(observed.clone()),
-    );
-    let mut end = RoundEnd::new(
-        StopCode::NoCandidate,
-        RoundOutcome::Missed,
-        TidOutcome::NoCandidate,
-        "取名后的 Display TID 未命中",
-        format!("期望 {:06}，实测 {observed}。", target.display),
-        true,
-    );
-    end.warning = true;
-    end.evidence.push(evidence("屏幕 Display TID", observed));
-    end.evidence.push(evidence("反查 Adv", hit_text));
     Ok(end)
-}
-
-fn preserve(
-    ctx: &AutomationContext<'_>,
-    key: &RoundKey,
-    end: &mut RoundEnd,
-) -> Result<(), WorkflowFailure> {
-    match ctx.preserve_frame(key) {
-        Ok(()) => {}
-        Err(error) => {
-            // 没有可保存的帧时仍停机。设备代数或取消变更优先由上下文判定。
-            ctx.check()?;
-            end.warning = true;
-            end.evidence.push(evidence("现场截图", error.message));
-            end.detail
-                .push_str(" 未取得可保存的画面，游戏停在当前现场。");
-        }
-    }
-    Ok(())
 }
 
 fn emit_naming(
@@ -906,7 +654,6 @@ fn emit_naming(
     target: &Target,
     sample: TimingSample,
     status: NamingStatus,
-    verified_tid: Option<String>,
 ) {
     ctx.sink.on_event(WorkflowEvent::NamingFinished {
         result: NamingResultWire {
@@ -918,7 +665,6 @@ fn emit_naming(
             trigger_adv: target.trigger as i64,
             actual_adv: sample.actual_adv,
             waited_ms: sample.waited_ms,
-            verified_tid,
         },
     });
 }
@@ -959,7 +705,6 @@ struct RoundEnd {
     title: &'static str,
     detail: String,
     can_continue: bool,
-    warning: bool,
     evidence: Vec<EvidenceItem>,
 }
 
@@ -979,7 +724,6 @@ impl RoundEnd {
             title,
             detail,
             can_continue,
-            warning: false,
             evidence: Vec::new(),
         }
     }
@@ -998,11 +742,12 @@ impl RoundEnd {
                 "设备连接已中断",
                 false,
             ),
+            // SPEC-13: 捕获超时或求解失败可交给外层判断是否按轮次重开。
             StopCode::CaptureExhausted => (
                 RoundOutcome::CaptureExhausted,
                 TidOutcome::CaptureExhausted,
-                "TID/SID 测种次数已耗尽",
-                false,
+                "TID/SID 测种失败",
+                true,
             ),
             StopCode::MissedTrigger => (
                 RoundOutcome::MissedTrigger,

@@ -149,7 +149,6 @@ def controller_vectors(gamepad):
         op('set_stick', 'LS', *_stick_xy(37))
         op('set_stick', 'RS', *_stick_xy(221))
         op('release_buttons', 'A')
-        op('change_amiibo', 7)
         op('reset')
         replies = wire.replies[:]
 

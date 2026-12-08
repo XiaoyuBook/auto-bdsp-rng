@@ -134,6 +134,18 @@ impl StarterRecipe {
         seed: StarterSeed,
         target_adv: u32,
     ) -> Result<(), WorkflowFailure> {
+        self.run_with_confirm_hook(ctx, key, seed, target_adv, &mut || {})
+    }
+
+    /// 保持现有选球时序，在最终确认阶段同步发出判闪启动信号。
+    pub(crate) fn run_with_confirm_hook(
+        &self,
+        ctx: &AutomationContext<'_>,
+        key: &RoundKey,
+        seed: StarterSeed,
+        target_adv: u32,
+        start_judgment: &mut dyn FnMut(),
+    ) -> Result<(), WorkflowFailure> {
         let flow = StarterFlow::new(*self, seed, target_adv)?;
         ctx.check()?;
         let ocr = ctx.ocr.ok_or_else(|| unknown("御三家托管流程需要 OCR"))?;
@@ -152,6 +164,7 @@ impl StarterRecipe {
             key,
             lease: &lease,
             observer,
+            start_judgment,
         };
         let result = flow.run(&mut io);
         io.observer.stop_nonblocking();
@@ -534,6 +547,7 @@ struct LiveStarterIo<'a, 'b> {
     key: &'a RoundKey,
     lease: &'a ControllerLease,
     observer: DialogObserver,
+    start_judgment: &'a mut dyn FnMut(),
 }
 
 impl StarterIo for LiveStarterIo<'_, '_> {
@@ -578,6 +592,8 @@ impl StarterIo for LiveStarterIo<'_, '_> {
     fn stage_changed(&mut self, stage: Stage) -> Result<(), WorkflowFailure> {
         if stage == Stage::Confirm {
             self.observer.stop_nonblocking();
+            // SPEC-11: 最终选球的按键尾段可能盖住首段出场，进确认阶段即并发监听。
+            (self.start_judgment)();
         }
         self.ctx
             .phase(self.key, Phase::StarterDialog, stage.label())

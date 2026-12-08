@@ -21,6 +21,14 @@
 
 - `labels.*` 通过脚本仓库编辑可见 `.IL`，用户标签覆盖随包资源。截取和测试按帧号与来源会话取原始像素，帧失效返回 `FRAME_EXPIRED`。标签草稿与 Seed 草稿独立。脚本分数转换与 `labels.test` 共用实现，脚本运行中使用已打包的标签。
 
+## 自动流程接口
+
+- 定点脚本映射支持 `sync_switch` 与 `sync_shiny`。`autoRecordOnShiny` 默认为 `true`，定点和御三家均使用内建长按 `Capture 5000`。旧 `scripts.record` 安全忽略。
+- `capture.state.lastSuccessfulSeed` 和 `capture.lastSuccessfulSeed` 事件都携带 `seed0`、`seed1`、`source`。自动入口的 `source` 为 `hunt`、`starter` 或 `tid`。同 Seed 连续测种成功也逐次广播，快照保留最近一次。
+- 自动 TID 的 `naming.result.status` 为 `done`、`skippedLate` 或 `failed`。旧 `ocrEnabled` 和 `displayTid` 区域安全忽略。取名结束后由玩家核对。
+- 采集硬故障以 `run.stopped.report.detail` 传递精确原因，配置的 Toast 与 QQ 通知复用该原因。准备阶段停止时 `report.round` 为 0。
+- `ocr.calibrateShiny` 返回 `suggestedThresholdSec`，等于实测间隔乘以 `1.2`，单位为秒。QQ 绑定状态含 `status`、`generation`、`remainingSeconds`，监听期间提供 `code`、`expiresAt`。
+
 ## 无硬件验证
 
 启用 `SyntheticOptions.enabled` 后，`devices.list` 提供 `测试彩条 · 实时眨眼模拟 (Synthetic)` 和 `VIRTUAL-EASYCON`。合成视频为 1920×1080 BGRA8。在 `(904, 488, 16, 16)` 可选取睁眼模板。用相同大小的 ROI、阈值 `0.85` 和 `npc=0` 测普通主角 Seed。`blink64` 或 `tid_punctual` 选择小卡比兽时序。虚拟串口的八字节手柄报告进入 `easycon` 调试日志。
@@ -34,6 +42,6 @@
 ```powershell
 cargo test --manifest-path crates/Cargo.toml -p bdsp_core_gateway --all-features
 cargo clippy --manifest-path crates/Cargo.toml -p bdsp_core_gateway --all-features --all-targets -- -D warnings
-cargo run --manifest-path crates/Cargo.toml -p bdsp_core_gateway --features specta --bin export-core-contract
+cargo run --locked --manifest-path crates/Cargo.toml -p bdsp_core_gateway --features specta --bin export-core-contract
 powershell -ExecutionPolicy Bypass -File scripts/check-rust-architecture.ps1
 ```

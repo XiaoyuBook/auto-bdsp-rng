@@ -243,6 +243,16 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
         self
     }
 
+    /// 覆盖指定的单 `$` 局部变量第一次赋值（保留类型检查和后续可写语义）。
+    /// 名称含 `$`，非法名称忽略；覆盖只作用于当前解释器实例。
+    pub fn with_local_initializer(mut self, name: &str, value: crate::ScriptValue) -> Self {
+        // SPEC-05: 过场后的旧版脚本仍使用普通变量声明地下过帧开关。
+        if name.starts_with('$') && !name.starts_with("$$") && expr::variable(name) {
+            self.parameter_overrides.insert(name.into(), value);
+        }
+        self
+    }
+
     /// 设置可选的日志、告警和声音接收器。未设置时依然执行表达式并忽略输出。
     pub fn with_output(mut self, output: &'a mut dyn ScriptOutput) -> Self {
         self.output = Some(output);

@@ -7,15 +7,19 @@ use std::{
 };
 
 use arbiter::CancelToken;
-use bdsp_actions::timing::{ActionContext, ClockFns, contains_dialog_keyword, frame_image};
+use bdsp_actions::{
+    ocr_panels::{NotesRegions, PanelOcr, SummaryNavigationTiming, TextInk, TextRegion},
+    timing::{ActionContext, ClockFns, contains_dialog_keyword, frame_image},
+};
 use bdsp_config_store::{
     Rect,
     configs::{ConfigStore, OcrRegion, ResolvedOcrRegion},
 };
+use bdsp_rng::species::{CHARACTERISTICS, NATURES};
 use controller_port::{HatDir, SwitchReport};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use video_hub::{FrameHub, RawFrame};
+use video_hub::{FrameHub, RawFrame, RectPx};
 use vision_ops::{
     ocr::{OcrConstraint, OcrError, OcrPath},
     pixel::{RgbaImage, rgb_to_hsv},
@@ -23,7 +27,8 @@ use vision_ops::{
 
 use crate::{CoreGateway, GatewayError, decode, seed::vision_rect};
 
-const FIELDS: [(&str, &str, &str); 11] = [
+// SPEC-24: 旧屏幕 TID 框只可能来自磁盘，网关只向玩家开放下列插槽。
+const FIELDS: [(&str, &str, &str); 10] = [
     ("nature", "性格", "pokemon"),
     ("characteristic", "个性", "pokemon"),
     ("hp", "HP", "pokemon"),
@@ -34,7 +39,6 @@ const FIELDS: [(&str, &str, &str); 11] = [
     ("spe", "速度", "pokemon"),
     ("shinyDialog", "判闪对话", "shiny"),
     ("starterBattle", "御三家战斗按钮", "shiny"),
-    ("displayTid", "Display TID", "tid"),
 ];
 
 #[derive(Default)]
@@ -80,8 +84,7 @@ struct SetRequest {
 struct CalibrationRequest {
     #[serde(flatten)]
     frame: FrameRequest,
-    #[serde(default)]
-    starter: bool,
+    starter: Option<bool>,
     timeout_ms: Option<u64>,
 }
 
@@ -145,6 +148,9 @@ impl CoreGateway {
     }
 
     fn write_region(&self, id: &str, region: Option<OcrRegion>) -> Result<(), GatewayError> {
+        if !FIELDS.iter().any(|(field, _, _)| *field == id) {
+            return Err(GatewayError::new("未知的 OCR 区域插槽。"));
+        }
         let mut state = self.ocr_state.0.lock().unwrap();
         ConfigStore::new(&self.config_dir)
             .set_ocr_region(id, region)
@@ -180,10 +186,12 @@ impl CoreGateway {
         frame: &RawFrame,
     ) -> Result<(u64, BTreeMap<String, ResolvedOcrRegion>), GatewayError> {
         let state = self.ocr_state.0.lock().unwrap();
-        let resolved = self
+        let mut resolved = self
             .config
             .ocr_regions(Some((frame.width, frame.height)))
             .map_err(GatewayError::from_error)?;
+        // SPEC-24: 兼容旧设置文件，但旧 TID 插槽不能再进入静帧测试。
+        resolved.retain(|id, _| FIELDS.iter().any(|(field, _, _)| *field == id));
         Ok((state.revision, resolved))
     }
 
@@ -239,13 +247,6 @@ impl CoreGateway {
             image = red_ink(image)?;
         }
         let (path, constraint) = match id {
-            "displayTid" => (
-                OcrPath::RecOnly,
-                OcrConstraint::DigitsOnly {
-                    min_len: 6,
-                    max_len: 6,
-                },
-            ),
             "hp" | "atk" | "def" | "spa" | "spd" | "spe" => (
                 OcrPath::RecOnly,
                 OcrConstraint::DigitsOnly {
@@ -288,22 +289,112 @@ impl CoreGateway {
         let notes = self.ocr_frame(request)?;
         let generation = notes.video_generation;
         let (revision, regions) = self.ocr_regions_at(&notes)?;
-        for (id, _, _) in &FIELDS[..8] {
-            let rect = regions.get(*id).expect("已定义的 OCR 插槽").rect;
-            if rect.w == 0 || rect.h == 0 {
-                return Err(GatewayError::new(format!(
-                    "请先框选并保存 OCR 区域（{id}）。"
-                )));
-            }
+        // SPEC-27: 默认坐标供现场框选参考。手动测试只处理用户保存且当前画面可用的框。
+        let saved_rect = |id: &str| {
+            let saved = regions.get(id)?;
+            let Rect { x, y, w, h } = saved.rect;
+            (!saved.is_default && w > 0 && h > 0).then_some(RectPx { x, y, w, h })
+        };
+        let note_region = |id| {
+            saved_rect(id).map(|region| TextRegion {
+                region,
+                ink: TextInk::Red,
+            })
+        };
+        let requested_notes = NotesRegions {
+            nature: note_region("nature"),
+            characteristic: note_region("characteristic"),
+            ..NotesRegions::default()
+        };
+        let requested_stats: [_; 6] = std::array::from_fn(|index| saved_rect(FIELDS[index + 2].0));
+        let read_stats = requested_stats.iter().any(Option::is_some);
+        if requested_notes.nature.is_none()
+            && requested_notes.characteristic.is_none()
+            && !read_stats
+        {
+            return Err(GatewayError::new("请先框选并保存至少 1 个 OCR 区域。"));
         }
-        if self.controller.output().baud_rate.is_none() {
+        if read_stats && self.controller.output().baud_rate.is_none() {
             return Err(GatewayError::new("请先连接伊机控，以便翻到能力值页。"));
         }
-        let mut output = Map::new();
-        for (id, _, _) in &FIELDS[..2] {
-            let text = self.inspect_ocr(&notes, &regions, id, Some(revision), Some(token))?;
-            output.insert((*id).to_owned(), text_result(text));
+        let engine = self
+            .ocr
+            .as_deref()
+            .ok_or_else(|| GatewayError::coded("OCR_UNAVAILABLE", "OCR 引擎未就绪。"))?;
+        let cancelled = || self.ensure_ocr_current(generation, Some(token)).is_err();
+        let panel = PanelOcr::new(engine, 0.5, &cancelled).map_err(GatewayError::from_error)?;
+        let panel_error = |error| {
+            self.ensure_ocr_current(generation, Some(token))
+                .err()
+                .unwrap_or_else(|| GatewayError::from_error(error))
+        };
+        // SPEC-27: 同自动反查复用词表、红字及全图兜底，只对已配置笔记框返回读数。
+        let (nature, characteristic) = panel
+            .read_notes_partial(&notes, requested_notes)
+            .map_err(panel_error)?;
+        let mut texts = BTreeMap::new();
+        for (id, region, reading) in [
+            (
+                "nature",
+                requested_notes.nature,
+                nature.map(|n| NATURES[usize::from(n)]),
+            ),
+            (
+                "characteristic",
+                requested_notes.characteristic,
+                characteristic.map(|n| CHARACTERISTICS[usize::from(n)]),
+            ),
+        ] {
+            if region.is_some() {
+                texts.insert(id, reading.unwrap_or_default().to_owned());
+            }
         }
+        if read_stats {
+            let stats = self.flip_to_ocr_stats(generation, token)?;
+            // 同代视频可能重报分辨率，旧笔记页的区域不能用在另一种源画面上。
+            if (stats.source_id.as_str(), stats.width, stats.height)
+                != (notes.source_id.as_str(), notes.width, notes.height)
+            {
+                return Err(GatewayError::coded("VIDEO_CHANGED", "视频源已断开或切换。"));
+            }
+            // SPEC-27: 部分能力框也须走原框、+12%、+24% 扩框与掉位防呆。
+            let values = panel
+                .read_stats_partial(&stats, requested_stats)
+                .map_err(panel_error)?;
+            for (index, (region, value)) in requested_stats.into_iter().zip(values).enumerate() {
+                if region.is_some() {
+                    texts.insert(
+                        FIELDS[index + 2].0,
+                        value.map(|n| n.to_string()).unwrap_or_default(),
+                    );
+                }
+            }
+        }
+        // 推理和翻页期间可能编辑区域或切换画面。保留结果前复查当前代与版本。
+        self.ensure_ocr_current(generation, Some(token))?;
+        let mut state = self.ocr_state.0.lock().unwrap();
+        let mut output = Map::new();
+        for (id, text) in texts {
+            if state.revision == revision {
+                state.results.insert(
+                    id.to_owned(),
+                    LastResult {
+                        generation,
+                        rect: regions[id].rect,
+                        text: text.clone(),
+                    },
+                );
+            }
+            output.insert(id.to_owned(), text_result(text));
+        }
+        Ok(json!({"results":output}))
+    }
+
+    fn flip_to_ocr_stats(
+        &self,
+        generation: u64,
+        token: &CancelToken,
+    ) -> Result<Arc<RawFrame>, GatewayError> {
         self.ensure_ocr_current(generation, Some(token))?;
         self.takeover()?;
         let lease = self
@@ -321,31 +412,29 @@ impl CoreGateway {
                     token.wait_cancelled_until(Instant::now() + duration);
                 },
             };
-            let cancelled = || token.is_cancelled() || self.frames.generation() != generation;
+            let cancelled = || self.ensure_ocr_current(generation, Some(token)).is_err();
             let ctx = ActionContext::new(&clock, &cancelled);
+            let timing = SummaryNavigationTiming::spec27(2000);
             ctx.tap_report(
                 &lease,
                 SwitchReport {
                     hat: HatDir::Right,
                     ..SwitchReport::NEUTRAL
                 },
-                100,
+                timing.right_hold_ms,
             )
             .map_err(GatewayError::from_error)?;
-            ctx.wait_ms(250).map_err(GatewayError::from_error)?;
-            let stats = self.next_ocr_frame(
+            // SPEC-27: 松开 RIGHT 后等足 2 秒，只接受动画结束后的新帧。
+            let ready = ctx.now_ms().saturating_add(timing.settle_ms);
+            ctx.wait_until(ready).map_err(GatewayError::from_error)?;
+            self.next_ocr_frame(
                 &before,
                 token,
-                Instant::now() + Duration::from_secs(2),
-                Some(ctx.now_ms()),
-            )?;
-            for (id, _, _) in &FIELDS[2..8] {
-                let text = self.inspect_ocr(&stats, &regions, id, Some(revision), Some(token))?;
-                output.insert((*id).to_owned(), text_result(text));
-            }
-            Ok(json!({"results":output}))
+                Instant::now() + Duration::from_millis(timing.frame_timeout_ms),
+                Some(ready),
+            )
         })();
-        // 无论翻页或识别失败都释放原租约。已归中时走静默释放，避免再发一帧。
+        // 翻页失败或被取消也释放原租约，已归中时不再发送一帧。
         if lease.release_neutral().is_err() {
             lease.release_with_deadline(Instant::now() + Duration::from_millis(500));
         }
@@ -365,7 +454,19 @@ impl CoreGateway {
         }
         let mut frame = self.ocr_frame(request.frame)?;
         let (_, regions) = self.ocr_regions_at(&frame)?;
-        let stages: [(&str, &[&str]); 2] = if request.starter {
+        // SPEC-26: 显式选项允许切换，否则用当前定点物种区分两种动画流程。
+        let starter = match request.starter {
+            Some(starter) => starter,
+            None => matches!(
+                self.config
+                    .hunt()
+                    .map_err(GatewayError::from_error)?
+                    .target
+                    .species,
+                387 | 390 | 393
+            ),
+        };
+        let stages: [(&str, &[&str]); 2] = if starter {
             [
                 ("shinyDialog", &["去吧", "上吧"]),
                 ("starterBattle", &["战斗", "戰鬥"]),
@@ -396,7 +497,13 @@ impl CoreGateway {
                 frame = self.next_ocr_frame(&frame, token, deadline, Some(earliest))?;
             }
         }
-        Ok(json!({"intervalMs":measured[1].saturating_sub(measured[0])}))
+        let interval_ms = measured[1].saturating_sub(measured[0]);
+        // SPEC-26: 按实测秒数乘 1.2 并保留原精度，由玩家确认后写回对应模式。
+        Ok(json!({
+            "intervalMs": interval_ms,
+            "suggestedThresholdSec": interval_ms as f64 / 1000.0 * 1.2,
+            "mode": if starter { "starter" } else { "normal" },
+        }))
     }
 
     fn ensure_ocr_current(

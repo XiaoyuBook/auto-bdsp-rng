@@ -8,7 +8,7 @@ use std::{
 
 use bdsp_actions::ocr_panels::{
     NotesRegions, PanelGender, PanelOcr, PanelOcrError, ShinyMark, SummaryPage, SummaryRegions,
-    TextInk, TextRegion, TidOcrStatus,
+    TextInk, TextRegion,
 };
 use bdsp_rng::species::{CHARACTERISTICS, NATURES};
 use video_hub::{
@@ -381,51 +381,6 @@ fn navigation_failure_keeps_original_error_and_prevents_stats_capture() {
 }
 
 #[test]
-fn six_digit_tid_preserves_leading_zero_and_distinguishes_unreadable() {
-    let mut source =
-        SyntheticSource::color_bars("训练家证回放", 7, 64, 32, 120, Fault::None).unwrap();
-    let frame = source.next_frame(100).unwrap();
-    let roi = rect(0, 0, 32, 16);
-    let engine = MockOcrEngine::new(|image, path| {
-        assert_eq!(
-            (image.width(), image.height(), path),
-            (32, 16, OcrPath::RecOnly)
-        );
-        Ok(("００９８７６".to_owned(), 0.95))
-    });
-    let ocr = PanelOcr::new(&engine, 0.8, &|| false).unwrap();
-    assert_eq!(
-        ocr.read_tid(&frame, roi, 9876).unwrap(),
-        TidOcrStatus::Verified {
-            observed: "009876".to_owned()
-        }
-    );
-    assert_eq!(
-        ocr.read_tid(&frame, roi, 19876).unwrap(),
-        TidOcrStatus::Mismatch {
-            observed: "009876".to_owned()
-        }
-    );
-    assert_eq!(
-        ocr.read_tid(&frame, roi, 1_000_000),
-        Err(PanelOcrError::InvalidTid)
-    );
-    for (text, confidence) in [
-        ("09876", 0.99),
-        ("0098761", 0.99),
-        ("ID 009876", 0.99),
-        ("009876", 0.2),
-    ] {
-        let engine = MockOcrEngine::fixed(text, confidence);
-        let ocr = PanelOcr::new(&engine, 0.8, &|| false).unwrap();
-        assert_eq!(
-            ocr.read_tid(&frame, roi, 9876).unwrap(),
-            TidOcrStatus::Unreadable
-        );
-    }
-}
-
-#[test]
 fn dialogue_uses_detection_and_preserves_model_errors() {
     let frame = frame(1, |_, _| [255; 3]);
     let roi = rect(20, 100, 140, 30);
@@ -441,7 +396,7 @@ fn dialogue_uses_detection_and_preserves_model_errors() {
     let engine = MockOcrEngine::new(|_, _| Err(OcrError::WorkerStopped));
     let ocr = PanelOcr::new(&engine, 0.8, &|| false).unwrap();
     assert_eq!(
-        ocr.read_tid(&frame, roi, 0),
+        ocr.read_dialog_text(&frame, roi),
         Err(PanelOcrError::Ocr(OcrError::WorkerStopped))
     );
 }

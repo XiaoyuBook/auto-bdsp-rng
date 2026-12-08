@@ -219,7 +219,8 @@ impl Timeline {
         let anchor_us = at_ms * 1_000 + (anchor / 2 - 1) * 1_018_000;
         let first_us = anchor_us + 11 * 1_018_000;
         let epoch = (first_us + 1_018_000) as f64 / 1_000_000.0;
-        let mut rng = Xorshift128::new(seed).advanced(anchor + 22 + 1 + 41);
+        // SPEC-08: Seed 已在 Adv=1，直到锚点只消费 anchor - 1 次 RNG。
+        let mut rng = Xorshift128::new(seed).advanced(anchor - 1 + 22 + 1 + 41);
         let mut next = [
             epoch + rng.rangefloat(3.0, 12.0) + 0.285,
             epoch + rng.rangefloat(3.0, 12.0) + 0.285,
@@ -265,6 +266,8 @@ struct Drive {
 struct ReplayClock {
     time: VirtualClock,
     case: Case,
+    preparation_elapsed_ms: u64,
+    waiting_for_result: std::sync::atomic::AtomicBool,
     drive: Mutex<Option<Drive>>,
 }
 
@@ -286,6 +289,10 @@ impl ReplayClock {
                         d.phase = e["label"].as_str().unwrap().into();
                         let timeline = d.timeline;
                         let jump = match d.phase.as_str() {
+                            // SPEC-08: 从末眨时刻算 Adv=243 的 20.360 秒起点，精确压在准备边界两侧。
+                            "搜索目标候选" if self.preparation_elapsed_ms > 0 => {
+                                Some((d.measured_ms + self.preparation_elapsed_ms) * 1_000)
+                            }
                             ANCHOR => timeline.map(|t| t.anchor_us),
                             FIRST => timeline.map(|t| {
                                 t.first_us
@@ -362,10 +369,7 @@ impl ReplayClock {
                         }
                         thread::sleep(Duration::from_millis(1));
                     }
-                    "" => {}
-                    "测量对话判闪间隔" => {
-                        self.time.advance_by(Duration::from_secs(30));
-                    }
+                    "" | SELECT => {}
                     _ => {
                         self.time.advance_by(Duration::from_millis(10));
                     }
@@ -373,6 +377,14 @@ impl ReplayClock {
             }
         }
         if millis {
+            // SPEC-11: 观察线程与选球并发。选球脚本完成后才快进无匹配对话的超时。
+            if thread::current().name() == Some("定点判闪")
+                && self
+                    .waiting_for_result
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                self.time.advance_by(Duration::from_secs(30));
+            }
             self.time.now_ms()
         } else {
             self.time.now_us()
@@ -392,12 +404,14 @@ impl Clock for ReplayClock {
     }
 }
 
-fn run(case: Case) {
+fn run(case: Case, preparation_elapsed_ms: u64) {
     let dir = FixtureDir::new(case);
     install_config(&dir.0);
     let clock = Arc::new(ReplayClock {
         time: VirtualClock::default(),
         case,
+        preparation_elapsed_ms,
+        waiting_for_result: Default::default(),
         drive: Mutex::new(None),
     });
     let mut options = GatewayOptions::new(dir.0.join("config"), dir.0.join("scripts"));
@@ -465,9 +479,34 @@ fn run(case: Case) {
         if event["type"] == "run.stopped" {
             break event;
         }
+        if event["label"] == "读取撞闪结果" {
+            clock
+                .waiting_for_result
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         seen.push(event);
     };
     core.shutdown_drain().unwrap();
+    let capture_event = seen
+        .iter()
+        .find(|e| e["type"] == "capture.lastSuccessfulSeed")
+        .unwrap();
+    assert_eq!(
+        capture_event["lastSuccessfulSeed"],
+        json!({
+            "seed0":format!("{:016X}", measured_seed.0), "seed1":format!("{:016X}", measured_seed.1), "source":"starter"
+        })
+    );
+    let search = seen
+        .iter()
+        .find(|e| e["type"] == "search.snapshot")
+        .unwrap();
+    let expected_adv = if preparation_elapsed_ms < 1_170 {
+        243
+    } else {
+        245
+    };
+    assert_eq!(search["snapshot"]["lockedAdv"], expected_adv, "{search}");
     let guard = clock.drive.lock().unwrap();
     let drive = guard.as_ref().unwrap();
     let timeline = drive
@@ -518,10 +557,7 @@ fn run(case: Case) {
             assert_eq!(stage(SELECT).1, timeline.select_us);
             assert_eq!(stage(CONFIRM).1, timeline.select_us);
             assert_eq!(pressed(stage(POSITION).2, stage(SELECT).2), [right]);
-            assert_eq!(
-                pressed(stage(CONFIRM).2, stage("测量对话判闪间隔").2),
-                [a.clone(), up, a]
-            );
+            assert_eq!(pressed(stage(CONFIRM).2, raw.len()), [a.clone(), up, a]);
         }
         Case::SingleStaleBalls => {
             assert!(
@@ -575,20 +611,22 @@ fn run(case: Case) {
 
 #[test]
 fn managed_starter_selects_at_target_minus_delay() {
-    run(Case::OnTime);
+    for elapsed_ms in [0, 1_169, 1_170, 1_171] {
+        run(Case::OnTime, elapsed_ms);
+    }
 }
 
 #[test]
 fn managed_starter_skips_when_countdown_is_over_150_ms_late() {
-    run(Case::LateFirst);
+    run(Case::LateFirst, 0);
 }
 
 #[test]
 fn managed_starter_skips_when_cursor_reaches_selection_frame() {
-    run(Case::LateCursor);
+    run(Case::LateCursor, 0);
 }
 
 #[test]
 fn managed_starter_rejects_one_stopped_frame_with_delayed_ocr() {
-    run(Case::SingleStaleBalls);
+    run(Case::SingleStaleBalls, 0);
 }

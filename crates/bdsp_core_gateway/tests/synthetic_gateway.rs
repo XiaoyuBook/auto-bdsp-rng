@@ -293,7 +293,8 @@ fn keyboard_recording_uses_one_script_time_for_changes_written_together() {
         );
     }
     // 两帧源观察时刻分别为 5 和 25 ms。慢写不得改变脚本 WAIT，同一帧的变化必须连续。
-    assert_eq!(lines, ["WAIT 5", "A DOWN", "WAIT 20", "A UP", "B DOWN"]);
+    // SPEC-30: 首次操作之前的静默裁掉，操作间隔保留。
+    assert_eq!(lines, ["A DOWN", "WAIT 20", "A UP", "B DOWN"]);
     assert_eq!(mock.reports().len(), 2);
     // 使用和宿主键盘相同的进程序号；慢写期间合并的后续按键不会重复报告本窗口首报。
     let logs = request(&core, "logs.query", json!({"sources":["easycon"]}));

@@ -121,17 +121,12 @@ pub fn replay(core: &CoreGateway, scenario: &str, request: impl Fn(&str, Value) 
                 .iter()
                 .all(|item| item["id"] != "displayTid")
         );
-        let mut enabled = payload.clone();
-        enabled["config"]["ocrEnabled"] = json!(true);
-        let with_ocr = request("tid.preflight", enabled);
-        let item = with_ocr["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|item| item["id"] == "displayTid")
-            .unwrap();
-        assert_eq!(item["required"], true);
-        assert_eq!(item["status"], "missing");
+        // SPEC-24: 历史开关的值不能改变启动门禁。
+        for legacy in [json!(true), json!(false), json!(null), json!("legacy")] {
+            let mut request_with_legacy_ocr = payload.clone();
+            request_with_legacy_ocr["config"]["ocrEnabled"] = legacy;
+            assert_eq!(request("tid.preflight", request_with_legacy_ocr), check);
+        }
     }
     let started = request(&format!("{task}.start"), payload);
     let run = started["runId"]

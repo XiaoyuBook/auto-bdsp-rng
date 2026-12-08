@@ -317,9 +317,10 @@ impl Rig {
     }
 
     fn start_capture(&self, test: bool) {
+        // SPEC-15: 配置试测必须使用刚保存的模板，就绪后以 test 区分入口。
         self.call(
             "capture.start",
-            json!({"configId":CONFIG,"mode":"seed","useDraft":test}),
+            json!({"configId":CONFIG,"mode":"seed","test":test}),
         );
     }
 }
@@ -467,10 +468,10 @@ fn forty_blinks_template_seed_keepalive_stop_and_reconnect() {
     let first = replay_40(&rig, &golden, None);
     assert_eq!(rig.core.controller_port().output().baud_rate, None);
 
-    // 使用已知最后眨眼的黄金时间对齐推进基准，并在三次 1.017 s 周期后验实时 Adv。
+    // 使用已知最后眨眼的黄金时间对齐推进基准，并在三次 1.018 s 周期后验实时 Adv（SPEC-25）。
     let events = rig.core.subscribe_events();
     let anchor_ms = 10_000 + millis(&golden["observation"]["offset_time"]);
-    rig.clock.advance(anchor_ms + 3 * 1_017);
+    rig.clock.advance(anchor_ms + 3 * 1_018 + 1);
     wait_for(&events, |e| {
         e["type"] == "capture.live" && e["active"] == true && e["adv"] == 3
     });

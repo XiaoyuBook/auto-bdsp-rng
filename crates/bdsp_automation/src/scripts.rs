@@ -5,8 +5,8 @@ use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 use bdsp_actions::script_bridge::{LeaseGamepadSink, VisionLabelEvaluator};
 use bdsp_ledger::StopCode;
 use ecs_runtime::{
-    AdapterError, GamepadSink, ImageLabel, RuntimeClock, ScriptBundle, ScriptInput, ScriptLocation,
-    ScriptProgram, ScriptProgress, ScriptRuntime, ScriptValue, compile_bundle,
+    AdapterError, GamepadSink, ImageLabel, LabelEvaluator, RuntimeClock, ScriptBundle, ScriptInput,
+    ScriptLocation, ScriptProgram, ScriptProgress, ScriptRuntime, ScriptValue, compile_bundle,
 };
 
 use crate::ports::{AutomationContext, WorkflowFailure};
@@ -14,7 +14,25 @@ use crate::ports::{AutomationContext, WorkflowFailure};
 /// 槽位名到已编译脚本的映射。缺失项由流程的预检规则决定是否阻塞。
 pub type FrozenScripts = BTreeMap<String, FrozenScript>;
 
-/// 脚本首个物理输入前的一次性门禁。返回错误时解释器通过适配器静默释放租约。
+// 图像标签返回脚本所读的原始分数。
+type LabelObserver<'a> = &'a mut dyn FnMut(&str, i32);
+
+struct ObservedLabels<'a, 'b> {
+    labels: VisionLabelEvaluator<'a>,
+    observe: Option<LabelObserver<'b>>,
+}
+
+impl LabelEvaluator for ObservedLabels<'_, '_> {
+    fn evaluate(&mut self, label: &str, location: &ScriptLocation) -> Result<i32, AdapterError> {
+        let score = self.labels.evaluate(label, location)?;
+        if let Some(observe) = &mut self.observe {
+            observe(label, score);
+        }
+        Ok(score)
+    }
+}
+
+/// 脚本首个物理输入前的一次性门禁。
 pub type FirstInputCheck<'a> = dyn FnMut(&ScriptLocation) -> Result<(), AdapterError> + 'a;
 
 /// 运行期保持不变的脚本、导入与标签。编译失败时不得进入自动流程。
@@ -65,7 +83,7 @@ impl FrozenScript {
         before_lease: Option<&mut dyn FnMut() -> Result<(), WorkflowFailure>>,
         before_first_input: Option<&mut FirstInputCheck<'_>>,
     ) -> Result<(), WorkflowFailure> {
-        self.execute(ctx, before_lease, before_first_input, [])
+        self.execute(ctx, before_lease, before_first_input, [], None, false)
     }
 
     /// 执行冻结脚本并为本轮注入只读 ECS 参数。
@@ -74,7 +92,43 @@ impl FrozenScript {
         ctx: &AutomationContext<'_>,
         parameters: [(String, ScriptValue); N],
     ) -> Result<(), WorkflowFailure> {
-        self.execute(ctx, None, None, parameters)
+        self.execute(ctx, None, None, parameters, None, false)
+    }
+
+    /// 运行撞闪脚本并转发图像标签分值，原始脚本与错误行为保持一致。
+    pub(crate) fn run_observing_labels(
+        &self,
+        ctx: &AutomationContext<'_>,
+        before_lease: Option<&mut dyn FnMut() -> Result<(), WorkflowFailure>>,
+        before_first_input: Option<&mut FirstInputCheck<'_>>,
+        observe: LabelObserver<'_>,
+    ) -> Result<(), WorkflowFailure> {
+        // SPEC-11: 游走脚本确认离开宝可表之后，才开始计算对话超时。
+        self.execute(
+            ctx,
+            before_lease,
+            before_first_input,
+            [],
+            Some(observe),
+            false,
+        )
+    }
+
+    /// 按帧注入目标推进量；过场后的补跑清零旧版地下过帧局部变量。
+    pub(crate) fn run_hunt_advance(
+        &self,
+        ctx: &AutomationContext<'_>,
+        frames: i32,
+        passed: bool,
+    ) -> Result<(), WorkflowFailure> {
+        self.execute(
+            ctx,
+            None,
+            None,
+            [("_目标帧数".into(), ScriptValue::Int(frames))],
+            None,
+            passed,
+        )
     }
 
     fn execute(
@@ -83,6 +137,8 @@ impl FrozenScript {
         before_lease: Option<&mut dyn FnMut() -> Result<(), WorkflowFailure>>,
         mut before_first_input: Option<&mut FirstInputCheck<'_>>,
         parameters: impl IntoIterator<Item = (String, ScriptValue)>,
+        observe: Option<LabelObserver<'_>>,
+        disable_underground: bool,
     ) -> Result<(), WorkflowFailure> {
         ctx.check()?;
         let program = (*self.program).clone();
@@ -91,6 +147,7 @@ impl FrozenScript {
         if let Some(ocr) = ctx.ocr {
             labels = labels.with_ocr(ocr.as_ref());
         }
+        let mut labels = ObservedLabels { labels, observe };
         if let Some(check) = before_lease {
             check()?;
         }
@@ -131,6 +188,10 @@ impl FrozenScript {
             }
             Ok(())
         });
+        if disable_underground {
+            // SPEC-05: 已出洞用地面脚本推进，初始化覆盖按原版变量名匹配。
+            runtime = runtime.with_local_initializer("$地下过帧", ScriptValue::Int(0));
+        }
         loop {
             if let Err(error) = ctx.check() {
                 let _ = runtime.stop();

@@ -12,6 +12,7 @@ use bdsp_config_store::{
     Rect,
     seed_config::{PixelFormat, SaveMode, SeedConfig, SeedStore, SourceFrame},
 };
+use bdsp_rng::SeedPair64;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use video_hub::RawFrame;
@@ -28,6 +29,7 @@ struct SeedSession {
     store: SeedStore,
     preview: Option<SeedPreview>,
     active: Option<(u64, SeedPreview)>,
+    last_successful_seed: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -36,7 +38,6 @@ struct SeedPreview {
     roi: Rect,
     threshold: f64,
     template: Result<(Arc<NccTemplate>, u32, u32), String>,
-    draft: Option<String>,
 }
 
 pub(crate) struct ResolvedSeed {
@@ -86,6 +87,7 @@ impl SeedState {
             store: SeedStore::new(config_dir, legacy_root),
             preview: None,
             active: None,
+            last_successful_seed: None,
         }))
     }
 
@@ -205,7 +207,6 @@ impl CoreGateway {
                         roi: request.roi,
                         threshold: request.threshold,
                         template,
-                        draft: request.template_draft_id,
                     });
                 }
                 drop(session);
@@ -216,27 +217,25 @@ impl CoreGateway {
         }
     }
 
-    /// 冻结本次动作的 Seed 参数与模板。试测仅可使用对应配置的编辑草稿。
-    pub(crate) fn resolve_seed(
-        &self,
-        id: &str,
-        use_draft: bool,
-    ) -> Result<ResolvedSeed, GatewayError> {
+    /// 冻结已保存的 Seed 参数和模板；试测缺少配置时返回先保存提示。
+    pub(crate) fn resolve_seed(&self, id: &str, probe: bool) -> Result<ResolvedSeed, GatewayError> {
         let session = self.seed.0.lock().unwrap();
-        let mut config = saved(&session.store, id)?;
-        let preview = use_draft
-            .then_some(session.preview.as_ref())
-            .flatten()
-            .filter(|preview| preview.id.eq_ignore_ascii_case(id));
-        if let Some(preview) = preview {
-            config.roi = preview.roi;
-            config.threshold = preview.threshold;
+        // SPEC-15: 试测和正式流程读取同一份磁盘快照；编辑器的 ROI、模板与参数草稿只用于预览。
+        let config = session
+            .store
+            .get(id)
+            .map_err(GatewayError::from_error)?
+            .ok_or_else(|| {
+                if probe {
+                    save_before_probe_error()
+                } else {
+                    GatewayError::new("找不到 Seed 配置。")
+                }
+            })?;
+        if probe && config.needs_template_capture {
+            return Err(save_before_probe_error());
         }
-        let image = seed_image(
-            &session.store,
-            id,
-            preview.and_then(|preview| preview.draft.as_deref()),
-        )?;
+        let image = saved_seed_image(&config)?;
         let template_size = (image.width(), image.height());
         let matcher = NccTemplate::new(image.clone()).map_err(GatewayError::from_error)?;
         let overlay = SeedPreview {
@@ -244,7 +243,6 @@ impl CoreGateway {
             roi: config.roi,
             threshold: config.threshold,
             template: Ok((Arc::new(matcher), template_size.0, template_size.1)),
-            draft: None,
         };
         let template = EyeTemplate::new(image).map_err(GatewayError::from_error)?;
         Ok(ResolvedSeed {
@@ -253,6 +251,19 @@ impl CoreGateway {
             template_size,
             overlay,
         })
+    }
+
+    /// 记录一次成功的测种或配置试测，并通知已打开的工具页；来源区分入口，不属于 Seed 数据。
+    pub(crate) fn record_last_successful_seed(&self, seed: SeedPair64, source: &str) {
+        // SPEC-15: 手动、试测与自动入口共享一个回填槽，失败和停止均不覆盖它。
+        let seed = json!({"seed0":format!("{:016X}", seed.0),"seed1":format!("{:016X}", seed.1),"source":source});
+        let mut session = self.seed.0.lock().unwrap();
+        session.last_successful_seed = Some(seed.clone());
+        self.emit(json!({"type":"capture.lastSuccessfulSeed","lastSuccessfulSeed":seed}));
+    }
+
+    pub(crate) fn last_successful_seed(&self) -> Option<Value> {
+        self.seed.0.lock().unwrap().last_successful_seed.clone()
     }
 
     pub(crate) fn set_capture_overlay(&self, generation: u64, seed: Option<&ResolvedSeed>) {
@@ -268,18 +279,19 @@ impl CoreGateway {
         self.emit(event);
     }
 
-    /// 为指定原始帧生成眼睛匹配事件。编辑期草稿优先，否则使用当前视频代的采集参数。
+    /// 为指定原始帧生成眼睛匹配事件。采集期间显示冻结参数，空闲时显示编辑草稿。
     pub(crate) fn frame_overlay(&self, frame: &RawFrame) -> Option<Value> {
         let (preview, editing) = {
             let session = self.seed.0.lock().unwrap();
-            if let Some(preview) = &session.preview {
-                (preview.clone(), true)
-            } else {
-                let (generation, active) = session.active.as_ref()?;
-                if *generation != frame.video_generation {
-                    return None;
-                }
+            // SPEC-15: 试测覆盖层须与实际采集一致，不能显示未保存的草稿位置或阈值。
+            if let Some((_, active)) = session
+                .active
+                .as_ref()
+                .filter(|(generation, _)| *generation == frame.video_generation)
+            {
                 (active.clone(), false)
+            } else {
+                (session.preview.as_ref()?.clone(), true)
             }
         };
         let mut overlay = json!({"matchConfigId":preview.id,"matchRoi":preview.roi,"threshold":preview.threshold,"matchPreview":editing});
@@ -313,6 +325,10 @@ impl CoreGateway {
     }
 }
 
+pub(crate) fn save_before_probe_error() -> GatewayError {
+    GatewayError::coded("SEED_CONFIG_SAVE_REQUIRED", "请先保存 Seed 配置后再试测。")
+}
+
 fn saved(store: &SeedStore, id: &str) -> Result<SeedConfig, GatewayError> {
     store
         .get(id)
@@ -329,7 +345,10 @@ fn seed_image(store: &SeedStore, id: &str, draft: Option<&str>) -> Result<GrayIm
                 .ok_or_else(|| GatewayError::new("模板草稿已失效，请重新截图。"))?,
         );
     }
-    let config = saved(store, id)?;
+    saved_seed_image(&saved(store, id)?)
+}
+
+fn saved_seed_image(config: &SeedConfig) -> Result<GrayImage, GatewayError> {
     let data = config
         .template_url
         .as_deref()
