@@ -338,9 +338,14 @@ fn capture(
         })
     };
     progress(0);
-    let result = capture_seed_munchlax_64(&action, |event| {
-        if let BlinkEvent::Progress(value) = event {
-            progress(value.done as u32);
+    let result = capture_seed_munchlax_64(&action, |event| match event {
+        BlinkEvent::Progress(value) => progress(value.done as u32),
+        BlinkEvent::KeepAliveFailed { blink, error } => {
+            // SPEC-18: 先保留失败眨次和串口原因，再由设备检查决定继续采集或停机。
+            let text = format!("第 {blink} 眨保活失败：{error}");
+            ctx.sink
+                .on_log(Phase::Capture, "tid", Some(key), text.clone());
+            let _ = note(ctx, key, TimelineKind::Warn, text, BTreeMap::new());
         }
     });
     // 保活完成后手柄已归中，静默交接。保活中断时由租约收尾确保归中。

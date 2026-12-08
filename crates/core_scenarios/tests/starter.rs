@@ -46,12 +46,18 @@ const POSITION: &str = "提前移动到目标精灵球";
 const SELECT: &str = "光标已定位，等待本轮 delay 触发";
 const CONFIRM: &str = "到达选择帧，确认目标精灵球";
 
+#[test]
+fn starter_countdown_blocks_buttons_after_sustained_video_outage() {
+    run(Case::VideoOutage, 0);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
     OnTime,
     LateFirst,
     LateCursor,
     SingleStaleBalls,
+    VideoOutage,
 }
 
 struct FixtureDir(PathBuf);
@@ -309,6 +315,15 @@ impl ReplayClock {
                             SELECT => timeline.map(|t| t.select_us),
                             _ => None,
                         };
+                        if d.phase == FIRST && self.case == Case::VideoOutage {
+                            // SPEC-06: 首段倒计时内让真实采集时钟走到断流，随后尝试推进触发时钟。
+                            let hub = &d.frames.hub;
+                            let deadline = Instant::now() + Duration::from_secs(7);
+                            while hub.hard_fault(hub.generation()).is_none() {
+                                assert!(Instant::now() < deadline, "托管倒计时未收到断流故障");
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                        }
                         if let Some(jump) = jump {
                             assert!(
                                 self.time.advance_to_us(jump),
@@ -442,6 +457,23 @@ fn run(case: Case, preparation_elapsed_ms: u64) {
     core.controller_port()
         .connect_with("COM19", Box::new(transport.clone()))
         .unwrap();
+    if case == Case::VideoOutage {
+        let generation = core.frame_hub().generation();
+        let source = SyntheticSource::color_bars(
+            "starter-outage",
+            generation,
+            W,
+            H,
+            60,
+            Fault::NoFramesAfter(0),
+        )
+        .unwrap();
+        core.video_capture()
+            .lock()
+            .unwrap()
+            .start(source, 1_000)
+            .unwrap();
+    }
     let mut frames = Frames::new(core.frame_hub());
     frames.publish(0, OPEN, None);
     let events = core.subscribe_events();
@@ -487,6 +519,38 @@ fn run(case: Case, preparation_elapsed_ms: u64) {
         seen.push(event);
     };
     core.shutdown_drain().unwrap();
+    if case == Case::VideoOutage {
+        assert_eq!(terminal["report"]["code"], "deviceLost");
+        assert!(
+            terminal["report"]["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("视频采集硬故障：连续 5 秒无新帧")
+        );
+        let guard = clock.drive.lock().unwrap();
+        let (_, _, fence) = guard
+            .as_ref()
+            .unwrap()
+            .phase_reports
+            .iter()
+            .find(|(label, _, _)| label == FIRST)
+            .unwrap();
+        let reports = transport.reports();
+        assert_eq!(reports[*fence], SwitchReport::NEUTRAL);
+        assert_eq!(
+            reports[*fence..]
+                .iter()
+                .filter(|r| r.buttons == [SwitchButton::Home])
+                .count(),
+            1
+        );
+        assert!(
+            reports[*fence..]
+                .iter()
+                .all(|r| *r == SwitchReport::NEUTRAL || r.buttons == [SwitchButton::Home])
+        );
+        return;
+    }
     let capture_event = seen
         .iter()
         .find(|e| e["type"] == "capture.lastSuccessfulSeed")
@@ -543,6 +607,7 @@ fn run(case: Case, preparation_elapsed_ms: u64) {
     assert_eq!(stage(ANCHOR).1, timeline.anchor_us);
     assert_eq!(stage(FIRST).2, stage(ANCHOR).2);
     match case {
+        Case::VideoOutage => unreachable!("断流用例已断言终态与保护动作"),
         Case::OnTime => {
             assert_eq!(stage(FIRST).1, timeline.first_us + 150_000);
             assert_eq!(stage(SECOND).1, timeline.second_us);

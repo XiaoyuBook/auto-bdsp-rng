@@ -18,10 +18,11 @@ use crate::{
 };
 
 const RUNNING_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
+const RUNNING_FRAME_FAULT: Duration = Duration::from_secs(5);
 const CAPTURE_POLL_MS: u64 = 20;
 const FALLBACK_STOP_MS: u64 = 1500;
 
-/// 发布源的实时可读状态。`NoFrames` 可在下一张有效帧抵达时自动恢复。
+/// 发布源的实时可读状态。`NoFrames` 可恢复，`Failed` 需要换代。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CaptureStatus {
     Idle,
@@ -38,6 +39,22 @@ struct Snapshot {
     current: Option<Arc<RawFrame>>,
     updated: Instant,
     phase: Phase,
+}
+
+impl Snapshot {
+    fn hard_fault_at(&self, now: Instant) -> Option<VideoError> {
+        match &self.phase {
+            Phase::Failed(error) => Some(error.clone()),
+            // SPEC-06: 首帧后的实机断流满五秒即封住本代。手动发布的回放帧没有持续采集契约。
+            Phase::Active(_)
+                if self.current.is_some()
+                    && now.saturating_duration_since(self.updated) >= RUNNING_FRAME_FAULT =>
+            {
+                Some(VideoError::NoFramesTimeout(RUNNING_FRAME_FAULT.as_secs()))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -110,8 +127,10 @@ impl LatestFrameHub {
         if state.generation != generation {
             return Err(VideoError::FrameExpired);
         }
+        if let Some(error) = state.hard_fault_at(Instant::now()) {
+            return Ok(CaptureStatus::Failed(error));
+        }
         Ok(match &state.phase {
-            Phase::Failed(error) => CaptureStatus::Failed(error.clone()),
             Phase::Idle if state.current.is_none() => CaptureStatus::Idle,
             Phase::Active(first_timeout) if state.current.is_none() => {
                 if state.updated.elapsed() >= *first_timeout {
@@ -171,8 +190,9 @@ impl FrameHub for LatestFrameHub {
         frame.validate_layout()?;
         loop {
             let current = self.snapshot.load();
+            // SPEC-06: 超时后即使后端迟到一帧也不能重开放行，缓存末帧必须留给保护动作。
             if frame.video_generation != current.generation
-                || matches!(current.phase, Phase::Failed(_))
+                || current.hard_fault_at(received).is_some()
             {
                 return Err(VideoError::FrameExpired);
             }
@@ -199,18 +219,18 @@ impl FrameHub for LatestFrameHub {
             return Err(VideoError::FrameExpired);
         }
         // SPEC-06: 采集卡掉线或窗口关闭后不能把缓存帧交给实时流程，避免误以为只是取帧超时。
-        if let Phase::Failed(error) = &state.phase {
-            return Err(error.clone());
+        if let Some(error) = state.hard_fault_at(Instant::now()) {
+            return Err(error);
         }
         state.current.clone().ok_or(VideoError::NoFrames)
     }
 
     fn hard_fault(&self, expected_gen: u64) -> Option<VideoError> {
         let state = self.snapshot.load();
-        match &state.phase {
-            Phase::Failed(error) if state.generation == expected_gen => Some(error.clone()),
-            _ => None,
+        if state.generation != expected_gen {
+            return None;
         }
+        state.hard_fault_at(Instant::now())
     }
 
     fn last_valid_frame(&self, expected_gen: u64) -> Option<Arc<RawFrame>> {
@@ -545,7 +565,8 @@ impl VideoCapture {
         let worker = spawn("video-capture", move || {
             while !run_cancel.is_cancelled() {
                 let result = source.next_frame(CAPTURE_POLL_MS);
-                if run_cancel.is_cancelled() {
+                // SPEC-06: 长时间阻塞的读取也由快照时钟封住，线程返回时不得覆盖超时原因。
+                if run_cancel.is_cancelled() || hub.hard_fault(generation).is_some() {
                     break;
                 }
                 match result {
@@ -654,5 +675,42 @@ impl Drop for VideoCapture {
         }
         self.preview.closed.store(true, Ordering::Release);
         self.preview_worker.thread().unpark();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synthetic::{Fault, SyntheticSource};
+
+    #[test]
+    fn running_frame_fault_has_an_inclusive_five_second_boundary() {
+        let mut source =
+            SyntheticSource::color_bars("断流边界", 1, 64, 24, 60, Fault::None).unwrap();
+        let now = Instant::now();
+        let mut state = Snapshot {
+            generation: 1,
+            current: Some(source.next_frame(100).unwrap()),
+            updated: now,
+            phase: Phase::Active(Duration::from_secs(1)),
+        };
+        for (age_ms, expected) in [
+            (999, None),
+            (1_000, None),
+            (4_999, None),
+            (5_000, Some(VideoError::NoFramesTimeout(5))),
+            (6_100, Some(VideoError::NoFramesTimeout(5))),
+        ] {
+            assert_eq!(
+                state.hard_fault_at(now + Duration::from_millis(age_ms)),
+                expected
+            );
+        }
+        // SPEC-06: 等待首帧和手动送帧没有「最近一张实时帧已断流」的事实。
+        state.phase = Phase::Idle;
+        assert!(state.hard_fault_at(now + Duration::from_secs(6)).is_none());
+        state.phase = Phase::Active(Duration::from_secs(1));
+        state.current = None;
+        assert!(state.hard_fault_at(now + Duration::from_secs(6)).is_none());
     }
 }

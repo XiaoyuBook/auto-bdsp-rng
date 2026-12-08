@@ -421,21 +421,32 @@ fn video_fault_parks_controller_and_notifies_during_preparation_and_wait() {
     use video_hub::{FrameHub, VideoError};
 
     // SPEC-06: 接管时和纯倒计时时都回传真实后端故障。缓存末帧有缩放提示时才双按退出。
-    for (preparing, zoomed) in [(true, true), (false, true), (false, false)] {
+    for (preparing, zoomed, no_frames) in [
+        (true, true, false),
+        (false, true, false),
+        (false, false, false),
+        (false, true, true),
+    ] {
         let (fault_tx, fault_rx) = mpsc::channel();
         let (toast_tx, toast_rx) = mpsc::channel();
-        let fault = VideoError::Backend("采集卡报告：测试 USB 端点掉线".into());
+        let fault = if no_frames {
+            "连续 5 秒无新帧".to_owned()
+        } else {
+            "采集卡报告：测试 USB 端点掉线".into()
+        };
         let inject_hub = Arc::new(std::sync::OnceLock::<Arc<video_hub::LatestFrameHub>>::new());
         let inject = {
             let hub = inject_hub.clone();
             let fault = fault.clone();
             move || {
-                fault_tx.send(fault.clone()).unwrap();
+                if !no_frames {
+                    fault_tx.send(VideoError::Backend(fault.clone())).unwrap();
+                }
                 let hub = hub.get().unwrap();
-                let deadline = Instant::now() + replay::WAIT;
+                let deadline = Instant::now() + replay::WAIT + std::time::Duration::from_secs(1);
                 while hub.hard_fault(hub.generation()).is_none() {
                     assert!(Instant::now() < deadline, "采集线程未发布故障");
-                    std::thread::yield_now();
+                    std::thread::park_timeout(std::time::Duration::from_millis(5));
                 }
             }
         };
@@ -523,13 +534,20 @@ fn video_fault_parks_controller_and_notifies_during_preparation_and_wait() {
         }
         let stop = replay.event("run.stopped", |_| true);
         let reason = stop["report"]["detail"].as_str().unwrap();
-        assert!(reason.contains(&fault.to_string()), "{stop}");
+        assert!(
+            reason.starts_with(&format!("视频采集硬故障：{fault}")),
+            "{stop}"
+        );
         assert_eq!(stop["report"]["code"], "deviceLost");
         assert_eq!(stop["report"]["runId"], run["runId"]);
         assert_eq!(stop["report"]["round"], if preparing { 0 } else { 1 });
         let toast = toast_rx.recv_timeout(replay::WAIT).unwrap();
         assert_eq!(toast.run_id, run["runId"].as_str().unwrap());
-        assert!(toast.detail.contains(&fault.to_string()));
+        assert!(
+            toast
+                .detail
+                .starts_with(&format!("视频采集硬故障：{fault}"))
+        );
         let reports = replay.reports();
         assert_eq!(reports[fence], SwitchReport::NEUTRAL);
         assert!(

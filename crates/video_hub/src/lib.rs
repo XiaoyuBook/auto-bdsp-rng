@@ -255,6 +255,8 @@ pub enum VideoError {
     StaleFrame,
     InvalidFrame,
     NoFrames,
+    /// 实时采集首帧后持续断流，记录达到的超时阈值，单位秒。
+    NoFramesTimeout(u64),
     SourceLost,
     /// 指定的窗口存在，但处于最小化状态。
     WindowMinimized,
@@ -271,6 +273,7 @@ impl fmt::Display for VideoError {
             Self::StaleFrame => f.write_str("STALE_FRAME"),
             Self::InvalidFrame => f.write_str("INVALID_FRAME"),
             Self::NoFrames => f.write_str("NO_FRAMES"),
+            Self::NoFramesTimeout(seconds) => write!(f, "连续 {seconds} 秒无新帧"),
             Self::SourceLost => f.write_str("SOURCE_LOST"),
             Self::WindowMinimized => f.write_str("VIDEO_WINDOW_MINIMIZED"),
             Self::WindowClosed => f.write_str("VIDEO_WINDOW_CLOSED"),

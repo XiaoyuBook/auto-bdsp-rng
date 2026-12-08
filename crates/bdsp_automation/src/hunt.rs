@@ -1356,135 +1356,158 @@ impl HuntRound<'_, '_, '_> {
                 leads.push(table);
             }
         }
-        let mut raw = Vec::new();
-        let mut chunk_start = start;
-        // 分块生成使停止和设备换代在大范围搜索中仍能及时生效。
-        loop {
-            self.ctx.check()?;
+        let mut next_start = Some(start);
+        let mut chunks = std::iter::from_fn(|| {
+            let chunk_start = next_start?;
             let chunk_end = end.min(chunk_start.saturating_add(SEARCH_CHUNK_FRAMES - 1));
-            let range = ScanRange {
-                initial_adv: chunk_start,
-                extra_adv: chunk_end - chunk_start,
-                offset: 0,
+            next_start = (chunk_end < end).then(|| chunk_end + 1);
+            Some((|| {
+                // SPEC-21: 每块检查取消与设备换代，大窗口搜索不阻塞停机。
+                self.ctx.check()?;
+                let range = ScanRange {
+                    initial_adv: chunk_start,
+                    extra_adv: chunk_end - chunk_start,
+                    offset: 0,
+                };
+                let mut chunk = Vec::new();
+                for (lead, filters) in &leads {
+                    let rows =
+                        generate_static(&self.request(position.seed, range, *lead), filters, None)
+                            .map_err(|error| {
+                                WorkflowFailure::script(format!("定点搜索失败：{error:?}"))
+                            })?;
+                    for mut row in rows {
+                        let mut groups = std::mem::take(&mut row.matched_groups);
+                        groups.retain(|&i| matches_extra(&target.groups[i], &row));
+                        row.matched_groups = groups;
+                        if !row.matched_groups.is_empty() {
+                            chunk.push((row, *lead));
+                        }
+                    }
+                }
+                if leads.len() > 1 {
+                    chunk.sort_by_key(|(row, _)| row.advances);
+                }
+                Ok::<_, WorkflowFailure>(chunk)
+            })())
+        });
+        // SPEC-08: 沿用常规窗口生成后的时钟基准，扩展部分与首批使用同一基准。
+        let mut initial = Vec::new();
+        while initial.len() < MAX_CANDIDATES {
+            let Some(chunk) = chunks.next().transpose()? else {
+                break;
             };
-            let mut chunk = Vec::new();
-            for (lead, filters) in &leads {
-                let rows =
-                    generate_static(&self.request(position.seed, range, *lead), filters, None)
-                        .map_err(|error| {
-                            WorkflowFailure::script(format!("定点搜索失败：{error:?}"))
-                        })?;
-                for mut row in rows {
-                    let mut groups = std::mem::take(&mut row.matched_groups);
-                    groups.retain(|&i| matches_extra(&target.groups[i], &row));
-                    row.matched_groups = groups;
-                    if !row.matched_groups.is_empty() {
-                        chunk.push((row, *lead));
+            initial.extend(chunk);
+        }
+        self.ctx.check()?;
+        let current = self.current(position)?;
+        let now_sec = self.ctx.now_sec();
+        let managed = run.config.starter_auto;
+        let keep_later = run.config.escape_continue && run.prepared.scripts.contains_key("escape");
+        let mut seen = HashSet::new();
+        let mut retained = Vec::new();
+        let mut unreachable = Vec::new();
+        let mut replaced = false;
+        let mut locked = None;
+        let mut later_triggers = Vec::new();
+        let mut raw_count = 0;
+        let mut reachable_count = 0;
+        for chunk in std::iter::once(Ok(initial)).chain(chunks) {
+            for (row, lead) in chunk? {
+                let index = raw_count;
+                raw_count += 1;
+                let synced = matches!(lead, Lead::Synchronize(_));
+                let source = if synced {
+                    SyncSource::Sync
+                } else {
+                    SyncSource::NoSync
+                };
+                let due = if managed {
+                    // SPEC-08: 19.190 秒以绝对单调时钟严格比较，整数帧门槛会少算一拍。
+                    u32::try_from(row.advances)
+                        .ok()
+                        .filter(|&adv| {
+                            starter_target_is_reachable(&position.starter_seed(), adv, now_sec)
+                        })
+                        .and_then(|adv| adv.checked_sub(TIMELINE_BUFFER))
+                        .map(u64::from)
+                } else {
+                    let wait = if synced {
+                        run.prepared.scripts["sync_shiny"].script_wait_frames
+                    } else {
+                        self.frozen.script_wait_frames
+                    };
+                    row.advances
+                        .checked_sub(self.frozen.delay as u64)
+                        .and_then(|adv| adv.checked_sub(wait))
+                        .filter(|&due| {
+                            trigger_is_reachable(
+                                &position.anchor,
+                                due,
+                                current,
+                                run.config.max_wait,
+                            )
+                        })
+                };
+                let due = due
+                    .filter(|_| after_adv.is_none_or(|adv| row.advances > adv))
+                    // SPEC-09: 每种来源先判可达再去重，较早的不可达行不遮住后续同一候选。
+                    .filter(|_| run.sync_lead.is_none() || seen.insert((synced, row.pid, row.ec)));
+                let mut picked = false;
+                if let Some(trigger) = due {
+                    reachable_count += 1;
+                    // SPEC-05: 每段推进后优先保住同一目标，即使该行在展示上限之外。
+                    if locked.is_none() || self.locked_target == Some((row.advances, source)) {
+                        locked = Some((index, row.advances));
+                        later_triggers.clear();
+                        picked = true;
+                    } else if keep_later && locked.is_some_and(|(_, adv)| row.advances > adv) {
+                        // SPEC-07 / SPEC-19: 能供同 Seed 顺延的触发帧不受展示表上限限制。
+                        later_triggers.push(trigger);
+                    }
+                }
+                // SPEC-21 / SPEC-17: 上限只约束留存行，完整窗口仍参与可达统计与选优。
+                if retained.len() < MAX_CANDIDATES {
+                    if due.is_none() {
+                        unreachable.push(retained.len());
+                    }
+                    retained.push((index, row, lead, due));
+                } else if due.is_some() {
+                    if let Some(slot) = unreachable
+                        .pop()
+                        .or_else(|| picked.then_some(MAX_CANDIDATES - 1))
+                    {
+                        retained[slot] = (index, row, lead, due);
+                        replaced = true;
                     }
                 }
             }
-            if leads.len() > 1 {
-                chunk.sort_by_key(|(row, _)| row.advances);
-            }
-            raw.extend(chunk.into_iter().take(MAX_CANDIDATES - raw.len()));
-            if raw.len() >= MAX_CANDIDATES || chunk_end == end {
-                break;
-            }
-            chunk_start = chunk_end + 1;
         }
         self.ctx.check()?;
-        self.publish_search(position, raw, after_adv, kind)
-    }
-
-    fn publish_search(
-        &mut self,
-        position: &Position,
-        raw: Vec<(StaticRow, Lead)>,
-        after_adv: Option<u64>,
-        kind: SearchSnapshotKind,
-    ) -> Result<(Option<Selection>, usize), WorkflowFailure> {
-        let current = self.current(position)?;
-        let managed = self.runner.frozen.config.starter_auto;
-        let now_sec = self.ctx.now_sec();
-        let mut seen = HashSet::new();
-        let mut evaluated = Vec::with_capacity(raw.len());
-        let mut preferred = None;
-        let mut fallback = None;
+        if replaced {
+            // SPEC-09: 恢复帧序与同帧时的队首优先顺序，留存优先级不改变展示顺序。
+            retained.sort_unstable_by_key(|(index, ..)| *index);
+        }
         self.search_count += 1;
         let snapshot_id = format!(
             "{}:{}:{}",
             self.key.run_id, self.key.round, self.search_count
         );
         let mut columns = CandidateColumns::default();
-        let mut reachable_count = 0;
-        let raw_count = raw.len();
-        for (row, lead) in &raw {
-            let synced = matches!(lead, Lead::Synchronize(_));
-            let due = if managed {
-                // SPEC-08: 19.190 秒以绝对单调时钟严格比较，整数帧门槛会少算一拍。
-                u32::try_from(row.advances)
-                    .ok()
-                    .filter(|&adv| {
-                        starter_target_is_reachable(&position.starter_seed(), adv, now_sec)
-                    })
-                    .and_then(|adv| adv.checked_sub(TIMELINE_BUFFER))
-                    .map(u64::from)
-            } else {
-                let wait = if synced {
-                    self.runner.frozen.prepared.scripts["sync_shiny"].script_wait_frames
-                } else {
-                    self.frozen.script_wait_frames
-                };
-                let due = row
-                    .advances
-                    .checked_sub(self.frozen.delay as u64)
-                    .and_then(|adv| adv.checked_sub(wait));
-                due.filter(|&due| {
-                    trigger_is_reachable(
-                        &position.anchor,
-                        due,
-                        current,
-                        self.runner.frozen.config.max_wait,
-                    )
-                })
-            };
-            let due = due
-                .filter(|_| after_adv.is_none_or(|adv| row.advances > adv))
-                // SPEC-09: 同一来源中先标记可达再去重，避免较早的不可达行掩盖同一候选。
-                .filter(|_| {
-                    self.runner.frozen.sync_lead.is_none() || seen.insert((synced, row.pid, row.ec))
-                });
-            reachable_count += usize::from(due.is_some());
+        let mut first = None;
+        for (index, row, lead, due) in retained {
+            let picked = locked.is_some_and(|(locked_index, _)| locked_index == index);
             let candidate = candidate_row(
-                row,
+                &row,
                 self.key.round,
                 &snapshot_id,
-                *lead,
+                lead,
                 CandidateSource::Normal,
                 Some(due.is_some()),
-                false,
+                picked,
             );
-            if due.is_some() {
-                fallback.get_or_insert(evaluated.len());
-                if self.locked_target == candidate.sync_source.map(|source| (candidate.adv, source))
-                {
-                    preferred = Some(evaluated.len());
-                }
-            }
-            evaluated.push((candidate, due));
-        }
-        // SPEC-05: 每段推进后优先保住同一目标，已无法触发时才选下一候选。
-        let locked = preferred.or(fallback);
-        let mut first = None;
-        let mut later_triggers = Vec::new();
-        for (index, (mut candidate, due)) in evaluated.into_iter().enumerate() {
-            if let Some(trigger) = due {
-                if Some(index) == locked {
-                    candidate.tags = Some(Box::from([CandidateTag::Locked]));
-                    first = Some((candidate.clone(), trigger));
-                } else {
-                    later_triggers.push((candidate.adv, trigger));
-                }
+            if picked {
+                first = due.map(|trigger| (candidate.clone(), trigger));
             }
             columns.push(candidate);
         }
@@ -1536,10 +1559,6 @@ impl HuntRound<'_, '_, '_> {
                 researched: self.search_count > 1,
                 snapshot_id,
             });
-            let later_triggers = later_triggers
-                .into_iter()
-                .filter_map(|(adv, trigger)| (adv > candidate.adv).then_some(trigger))
-                .collect();
             return Ok((
                 Some(Selection {
                     candidate,
@@ -2715,6 +2734,260 @@ mod tests {
             snapshot_id: None,
             sync_active: false,
             locked_target: None,
+        }
+    }
+
+    #[test]
+    fn spec21_reaches_unfiltered_candidates_at_the_end_of_a_large_window() {
+        // SPEC-21 / SPEC-17: 留存表满时，末尾可达行仍须锁定，且计入真实可达数。
+        let h = Harness::new();
+        let ctx = h.context(&|_, _| {});
+        let mut run = fixture_run(
+            ctx.expected_video_gen,
+            ctx.expected_controller_gen,
+            LoopMode::Once,
+        );
+        run.config.range = 200_002;
+        let script = FrozenScript::compile(&ScriptBundle::standalone(
+            "撞闪.ecs",
+            "_闪帧 = 200000\nA 50",
+        ))
+        .unwrap();
+        run.prepared.first_round.delay = 0;
+        run.prepared.first_round.script_wait_frames = script.script_wait_frames;
+        run.prepared.scripts.insert("shiny".into(), script);
+        let provider = Provider::default();
+        let runner = HuntRunner::new(run, &provider);
+        let key = RoundKey::new(ctx.permit.run_id(), 1);
+        let mut round = start_search(&runner, &ctx, &key);
+        let seed = SeedPair64(1, 2);
+        let position = Position {
+            seed,
+            anchor: AdvAnchor {
+                state: seed.into(),
+                advances: 0,
+                measured_at_sec: 0.0,
+                mode: AdvanceMode::Tracking { npc: 0 },
+            },
+        };
+        let (selection, reachable) = round
+            .search(&position, None, SearchSnapshotKind::Initial)
+            .unwrap();
+        assert_eq!(reachable, 3);
+        assert_eq!(selection.unwrap().candidate.adv, 200_000);
+    }
+
+    #[test]
+    fn spec21_and_17_count_the_inclusive_large_window_before_applying_the_table_limit() {
+        let mut guard = HuntGuard::default();
+        let seed = SeedPair64(1, 2);
+        // SPEC-17: 三轮窗口末尾有可达均不熔断，后续连续三轮确认无可达才熔断。
+        for (index, (range, after)) in [
+            (200_000, None),
+            (200_001, None),
+            (200_002, Some(200_001)),
+            (199_999, None),
+            (200_000, Some(200_000)),
+            (200_002, Some(200_002)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let h = Harness::new();
+            let ctx = h.context(&|_, _| {});
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Once,
+            );
+            run.config.range = range;
+            run.prepared.first_round.delay = 0;
+            run.prepared.first_round.script_wait_frames = 200_000;
+            let provider = Provider::default();
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let mut round = start_search(&runner, &ctx, &key);
+            let position = Position {
+                seed,
+                anchor: AdvAnchor {
+                    state: seed.into(),
+                    advances: 0,
+                    measured_at_sec: 0.0,
+                    mode: AdvanceMode::Tracking { npc: 0 },
+                },
+            };
+            let first = after.map_or(200_000, |adv| 200_000.max(adv + 1));
+            let (selection, reachable) = round
+                .search(&position, after, SearchSnapshotKind::Initial)
+                .unwrap();
+            assert_eq!(reachable, (first..=u64::from(range)).count());
+            assert_eq!(guard.searched(seed, reachable == 0), index == 5);
+            let ledger = h.ledger.snapshot();
+            let table = ledger.round(&key).unwrap().candidates.as_ref().unwrap();
+            assert_eq!(
+                table.table().len(),
+                (range as usize + 1).min(MAX_CANDIDATES)
+            );
+            let events = h.sink.0.lock().unwrap();
+            let snapshot = events
+                .iter()
+                .find_map(|event| match event {
+                    WorkflowEvent::SearchSnapshotPublished { snapshot } => Some(snapshot),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(snapshot.raw_count, range as usize + 1);
+            assert_eq!(snapshot.reachable_count, reachable);
+            assert_eq!(
+                snapshot.status,
+                if reachable == 0 { "empty" } else { "locked" }
+            );
+            assert_eq!(snapshot.locked_adv, (reachable > 0).then_some(first));
+            assert_eq!(
+                snapshot.locked_row_id.as_deref(),
+                selection
+                    .as_ref()
+                    .and_then(|s| s.candidate.row_id.as_deref()),
+            );
+            if let Some(id) = snapshot.locked_row_id.as_deref() {
+                let offset = table.find_row(Some(&snapshot.snapshot_id), id).unwrap();
+                let row = table.table().row(offset).unwrap();
+                assert_eq!(row.adv, first);
+                assert_eq!(row.tags.as_deref(), Some(&[CandidateTag::Locked][..]));
+                assert_eq!(
+                    table.table().rows().filter(|row| row.reachable == Some(true)).count(),
+                    reachable
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spec09_and_21_deduplicate_both_sources_and_keep_a_late_preferred_target() {
+        let h = Harness::new();
+        let ctx = h.context(&|_, _| {});
+        let mut run = fixture_run(
+            ctx.expected_video_gen,
+            ctx.expected_controller_gen,
+            LoopMode::Once,
+        );
+        run.config.range = 100_500;
+        // SPEC-09: 游走的 PID 由 EC 决定，固定 Seed 会在跨块搜索中遇到重复候选。
+        run.encounter = *encounter(488, run.prepared.profile.version).unwrap();
+        run.sync_lead = Some(Lead::Synchronize(5));
+        run.config.escape_continue = true;
+        run.prepared.first_round.delay = 0;
+        run.prepared.first_round.script_wait_frames = 0;
+        let script = FrozenScript::compile(&ScriptBundle::standalone("撞闪.ecs", "A 50")).unwrap();
+        run.prepared
+            .scripts
+            .insert("sync_shiny".into(), script.clone());
+        run.prepared.scripts.insert("escape".into(), script);
+        let provider = Provider::default();
+        let runner = HuntRunner::new(run, &provider);
+        let key = RoundKey::new(ctx.permit.run_id(), 1);
+        let mut round = start_search(&runner, &ctx, &key);
+        round.sync_active = true;
+        let seed = SeedPair64(4, 68);
+        let start = 37;
+        let position = Position {
+            seed,
+            anchor: AdvAnchor {
+                state: seed.into(),
+                advances: start,
+                measured_at_sec: 0.0,
+                mode: AdvanceMode::Tracking { npc: 0 },
+            },
+        };
+        let range = ScanRange {
+            initial_adv: start,
+            extra_adv: u64::from(runner.frozen.config.range),
+            offset: 0,
+        };
+        let rows = generate_static(&round.request(seed, range, Lead::None), &[], None).unwrap();
+        let mut seen = HashSet::new();
+        let unique = rows
+            .iter()
+            .filter(|row| seen.insert((row.pid, row.ec)))
+            .collect::<Vec<_>>();
+        assert!(unique.len() < rows.len());
+        assert!(unique.len() * 2 > MAX_CANDIDATES + 2);
+        let preferred = unique[unique.len() - 2].advances;
+        round.locked_target = Some((preferred, SyncSource::NoSync));
+        let (selection, reachable) = round
+            .search(&position, None, SearchSnapshotKind::Initial)
+            .unwrap();
+        let selection = selection.unwrap();
+        assert_eq!(reachable, unique.len() * 2);
+        assert_eq!(selection.candidate.adv, preferred);
+        assert_eq!(selection.candidate.sync_source, Some(SyncSource::NoSync));
+        let last = unique.last().unwrap().advances;
+        assert_eq!(selection.later_triggers, [last, last]);
+        let ledger = h.ledger.snapshot();
+        let table = ledger.round(&key).unwrap().candidates.as_ref().unwrap();
+        assert_eq!(table.table().len(), MAX_CANDIDATES);
+        for (offset, source) in [SyncSource::Sync, SyncSource::NoSync].into_iter().enumerate() {
+            let row = table.table().row(offset).unwrap();
+            assert_eq!((row.adv, row.sync_source), (start, Some(source)));
+        }
+        assert_eq!(table.table().row(MAX_CANDIDATES - 1).unwrap().adv, preferred);
+        assert!(table.find_id(&selection.candidate.id).is_some());
+    }
+
+    #[test]
+    fn spec21_checks_cancellation_between_large_search_chunks() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        for cancel_at in [1, 3] {
+            let h = Harness::new();
+            let armed = AtomicBool::new(false);
+            let checks = AtomicUsize::new(0);
+            let mut ctx = h.context(&|_, _| {});
+            let expected = ctx.expected_video_gen;
+            // SPEC-21: 在指定块的代数门禁取消，下一块必须停止，且不发布半份快照。
+            let generation = || {
+                if armed.load(Ordering::Relaxed)
+                    && checks.fetch_add(1, Ordering::Relaxed) + 1 == cancel_at
+                {
+                    h.permit.cancel_token().cancel();
+                }
+                expected
+            };
+            ctx.video_generation = &generation;
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Once,
+            );
+            run.config.range = 1_000_000;
+            let provider = Provider::default();
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let mut round = start_search(&runner, &ctx, &key);
+            armed.store(true, Ordering::Relaxed);
+            let seed = SeedPair64(1, 2);
+            let position = Position {
+                seed,
+                anchor: AdvAnchor {
+                    state: seed.into(),
+                    advances: 0,
+                    measured_at_sec: 0.0,
+                    mode: AdvanceMode::Tracking { npc: 0 },
+                },
+            };
+            assert!(matches!(
+                round.search(&position, None, SearchSnapshotKind::Initial),
+                Err(error) if error.code == StopCode::UserStopped
+            ));
+            assert_eq!(checks.load(Ordering::Relaxed), cancel_at);
+            assert!(
+                h.ledger
+                    .snapshot()
+                    .round(&key)
+                    .unwrap()
+                    .candidates
+                    .is_none()
+            );
         }
     }
 

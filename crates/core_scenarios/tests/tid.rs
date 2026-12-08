@@ -15,7 +15,9 @@ use std::{
 use arbiter::{Clock, VirtualClock};
 use bdsp_core_gateway::{CoreGateway, GatewayEventEnvelope, GatewayOptions, VIRTUAL_EASYCON_PORT};
 use bdsp_rng::{SeedPair64, Xorshift128};
-use controller_port::{ControllerPort, ManualChannelState, MockEasyConTransport};
+use controller_port::{
+    ControllerPort, ManualChannelState, MockEasyConTransport, SwitchButton, SwitchReport,
+};
 use serde_json::{Value, json};
 use video_hub::{
     CaptureSource, FrameHub, LatestFrameHub, PixelFormat, PlaneLayout, RawFrame,
@@ -37,6 +39,9 @@ enum Scenario {
     FirstInputLate,
     SlowHandoff,
     ScriptOutput,
+    VideoOutage,
+    NoOcr,
+    NoOcrScript,
 }
 
 fn golden() -> Value {
@@ -137,6 +142,38 @@ impl Frames {
         }
     }
 
+    fn publish_zoomed(&mut self, time: u64) {
+        const WIDTH: usize = 64;
+        const HEIGHT: usize = 48;
+        let mut bytes = vec![0; WIDTH * HEIGHT];
+        for row in bytes.chunks_exact_mut(WIDTH) {
+            row[5..WIDTH - 5].fill(120);
+        }
+        for y in 27..37 {
+            for x in 44..58 {
+                if y == 27 || y == 36 || x == 44 || x == 57 {
+                    bytes[y * WIDTH + x] = 255;
+                }
+            }
+        }
+        self.sequence += 1;
+        self.hub
+            .publish(Arc::new(RawFrame {
+                frame_id: self.sequence,
+                frame_seq: self.sequence,
+                captured_at_ms: time,
+                width: WIDTH as u32,
+                height: HEIGHT as u32,
+                planes: vec![PlaneLayout {
+                    offset: 0,
+                    stride: WIDTH,
+                }],
+                bytes: bytes.into(),
+                ..self.base.clone()
+            }))
+            .unwrap();
+    }
+
     fn publish(&mut self, time: u64, closed: bool) {
         self.sequence += 1;
         self.hub
@@ -186,6 +223,7 @@ struct Driver {
     capture_index: usize,
     keepalive_pending: Option<usize>,
     report_count_at_capture: usize,
+    seed_script_fence: usize,
     eta_ms: Option<u64>,
     wait_entered: bool,
 }
@@ -197,6 +235,9 @@ impl Driver {
             match event["type"].as_str() {
                 Some("phase") => {
                     self.phase = event["phase"].as_str().unwrap().to_owned();
+                    if self.phase == "seedScript" {
+                        self.seed_script_fence = self.transport.reports().len();
+                    }
                     if self.phase == "naming" && self.scenario == Scenario::PrepareLate {
                         self.observations.lock().unwrap().writes_at_prepare =
                             Some(self.transport.writes().len());
@@ -289,6 +330,15 @@ impl Driver {
                     return;
                 }
                 if let Some(eta) = self.eta_ms.take() {
+                    if self.scenario == Scenario::VideoOutage {
+                        // SPEC-06: 第二次读时让采集持续断流，然后推进取名时钟以检验发键门禁。
+                        let hub = &self.frames.hub;
+                        let deadline = Instant::now() + Duration::from_secs(7);
+                        while hub.hard_fault(hub.generation()).is_none() {
+                            assert!(Instant::now() < deadline, "TID 倒计时未收到断流故障");
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
                     let late = if self.scenario == Scenario::WaitLate {
                         60_000
                     } else {
@@ -319,7 +369,22 @@ impl Driver {
                     assert!(clock.advance_by(Duration::from_millis(20)));
                 }
             }
-            "seedScript" => assert!(clock.advance_by(Duration::from_millis(20))),
+            "seedScript" => {
+                assert!(clock.advance_by(Duration::from_millis(20)));
+                if self.scenario == Scenario::NoOcrScript {
+                    // SPEC-01: 起步和重开模拟独立的放大。双按 HOME 后才提供复验画面。
+                    let reports = self.transport.reports();
+                    let homes = reports[self.seed_script_fence..]
+                        .iter()
+                        .filter(|r| r.buttons == [SwitchButton::Home])
+                        .count();
+                    if homes < 2 {
+                        self.frames.publish_zoomed(clock.now_ms());
+                    } else {
+                        self.frames.publish(clock.now_ms(), false);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -360,19 +425,41 @@ A 100
         let count = ocr_calls.clone();
         let mut options = GatewayOptions::new(directory.0.join("config"), scripts);
         options.clock = Some(clock.clone());
-        options.ocr = Some(Arc::new(MockOcrEngine::new(move |_, path| {
-            if path == OcrPath::DetRec {
-                return Ok((String::new(), 0.99));
-            }
-            assert_eq!(path, OcrPath::RecOnly);
-            count.fetch_add(1, Ordering::Relaxed);
-            Ok(("573924".into(), 0.99))
-        })));
+        if !matches!(
+            scenario,
+            Scenario::NoOcr | Scenario::VideoOutage | Scenario::NoOcrScript
+        ) {
+            options.ocr = Some(Arc::new(MockOcrEngine::new(move |_, path| {
+                if path == OcrPath::DetRec {
+                    return Ok((String::new(), 0.99));
+                }
+                assert_eq!(path, OcrPath::RecOnly);
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(("573924".into(), 0.99))
+            })));
+        }
         let core = CoreGateway::new(options).unwrap();
         let transport = MockEasyConTransport::new();
         core.controller_port()
             .connect_with(VIRTUAL_EASYCON_PORT, Box::new(transport.clone()))
             .unwrap();
+        if scenario == Scenario::VideoOutage {
+            let generation = core.frame_hub().generation();
+            let source = SyntheticSource::color_bars(
+                "tid-outage",
+                generation,
+                64,
+                48,
+                60,
+                Fault::NoFramesAfter(0),
+            )
+            .unwrap();
+            core.video_capture()
+                .lock()
+                .unwrap()
+                .start(source, 1_000)
+                .unwrap();
+        }
         let mut frames = Frames::new(core.frame_hub());
         frames.publish(0, false);
         let snapshot = request(&core, "devices.captureSnapshot", json!({}));
@@ -409,6 +496,7 @@ A 100
             capture_index: 0,
             keepalive_pending: None,
             report_count_at_capture: 0,
+            seed_script_fence: 0,
             eta_ms: None,
             wait_entered: false,
         });
@@ -433,6 +521,11 @@ A 100
             Scenario::WaitLate | Scenario::PrepareLate | Scenario::FirstInputLate
         ) {
             config["loop"] = json!({"kind":"once"});
+        }
+        if scenario == Scenario::NoOcrScript {
+            config["start"] = json!("script");
+            // 黄金向量的 0–13 帧不含此目标，强制走到第二轮测种脚本。
+            config["targets"] = json!([999_999]);
         }
         request(&self.core, "tid.start", json!({"config": config}))["runId"]
             .as_str()
@@ -581,6 +674,89 @@ fn default_naming_keeps_the_scene_without_ocr() {
         .collect::<Vec<_>>()
         .join("");
     assert_eq!(first, corpus["namingFirstReport"][1].as_str().unwrap());
+    fixture.core.shutdown_drain().unwrap();
+}
+
+#[test]
+fn tid_without_ocr_can_start_and_name() {
+    let fixture = Fixture::new(Scenario::NoOcr);
+    let run = fixture.start(Scenario::NoOcr);
+    let events = fixture.finish(&run);
+    assert_capture(&events, 1, 4);
+    assert_eq!(naming(&events)[0]["status"], "done");
+    assert!(
+        fixture
+            .transport
+            .reports()
+            .iter()
+            .all(|r| r.buttons != [SwitchButton::Home])
+    );
+    fixture.core.shutdown_drain().unwrap();
+}
+
+#[test]
+fn tid_without_ocr_checks_zoom_before_both_seed_scripts() {
+    let fixture = Fixture::new(Scenario::NoOcrScript);
+    let run = fixture.start(Scenario::NoOcrScript);
+    let events = fixture.finish(&run);
+    let seed_inputs: Vec<_> = fixture
+        .transport
+        .reports()
+        .iter()
+        .filter_map(|r| match &r.buttons[..] {
+            [SwitchButton::B | SwitchButton::Home] => Some(r.buttons[0]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        seed_inputs,
+        [
+            SwitchButton::Home,
+            SwitchButton::Home,
+            SwitchButton::B,
+            SwitchButton::Home,
+            SwitchButton::Home,
+            SwitchButton::B
+        ]
+    );
+    assert_eq!(
+        events.iter().find(|e| e["type"] == "run.stopped").unwrap()["report"]["round"],
+        2
+    );
+    fixture.core.shutdown_drain().unwrap();
+}
+
+#[test]
+fn tid_countdown_blocks_naming_after_sustained_video_outage() {
+    let fixture = Fixture::new(Scenario::VideoOutage);
+    let run = fixture.start(Scenario::VideoOutage);
+    let events = fixture.finish(&run);
+    assert_capture(&events, 1, 4);
+    let stop = events.iter().find(|e| e["type"] == "run.stopped").unwrap();
+    assert_eq!(stop["report"]["code"], "deviceLost");
+    assert!(
+        stop["report"]["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("视频采集硬故障：连续 5 秒无新帧")
+    );
+    let fence = fixture.observations.lock().unwrap().writes_at_search[0];
+    let writes = fixture.transport.writes();
+    let reports = fixture.transport.reports();
+    let after = &reports[reports.len() - (writes.len() - fence)..];
+    assert_eq!(after[0], SwitchReport::NEUTRAL);
+    assert_eq!(
+        after
+            .iter()
+            .filter(|r| r.buttons == [SwitchButton::Home])
+            .count(),
+        1
+    );
+    assert!(
+        after
+            .iter()
+            .all(|r| *r == SwitchReport::NEUTRAL || r.buttons == [SwitchButton::Home])
+    );
     fixture.core.shutdown_drain().unwrap();
 }
 

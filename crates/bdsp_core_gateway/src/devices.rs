@@ -756,6 +756,7 @@ fn video_error(error: video_hub::VideoError) -> GatewayError {
     let code = match error {
         VideoError::FrameExpired => "FRAME_EXPIRED",
         VideoError::NoFrames => "NO_FRAMES",
+        VideoError::NoFramesTimeout(_) => "NO_FRAMES_TIMEOUT",
         _ => "VIDEO_ERROR",
     };
     GatewayError::coded(code, error.to_string())
