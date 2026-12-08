@@ -1,6 +1,8 @@
 //! 悬浮手柄窗的静态配置与真实 Win32 HWND 回归测试。
 
-use tauri_shell::host::windows::{apply_pad_native_window_styles, pad_window_spec};
+use tauri_shell::host::windows::{
+    apply_pad_native_window_styles, pad_physical_size_for_dpi, pad_window_spec,
+};
 use windows::{
     Win32::{
         Foundation::{HWND, RECT},
@@ -72,6 +74,18 @@ fn pad_window_spec_disables_frame_shadow_and_app_menu() {
         !lib_source.contains("set_menu("),
         "tauri-shell/src/lib.rs 不得设置应用级原生菜单栏，以免渲染到悬浮手柄窗内"
     );
+}
+
+#[test]
+fn pad_physical_size_rounds_to_nearest_pixel_for_every_tested_dpi() {
+    for dpi in 96..=288 {
+        let edge = (100 * dpi + 48) / 96;
+        let rounded = (100.0 * f64::from(dpi) / 96.0).round() as u32;
+        assert_eq!(edge, rounded, "DPI={dpi}");
+
+        let size = pad_physical_size_for_dpi(dpi);
+        assert_eq!((size.width, size.height), (edge, edge), "DPI={dpi}");
+    }
 }
 
 #[test]
