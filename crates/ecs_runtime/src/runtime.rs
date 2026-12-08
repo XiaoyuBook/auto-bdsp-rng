@@ -481,9 +481,7 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
         let mut failure = None;
         if !self.physically_neutral {
             for input in &self.held {
-                if let Some(release) = release_for(input)
-                    && let Err(err) = self.sink.apply(&release)
-                {
+                if let Err(err) = self.sink.apply(&release_for(input)) {
                     failure.get_or_insert(err);
                 }
             }
@@ -717,7 +715,7 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
                 let release = release_for(&input);
                 self.send(input, &loc)?;
                 if let Some(time) = time {
-                    self.begin_wait(pc, time, release);
+                    self.begin_wait(pc, time, Some(release));
                 }
             }
             Op::Stick { side, polar, timed } => {
@@ -743,12 +741,8 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
                 let release = release_for(&input);
                 self.send(input, &loc)?;
                 if let Some(time) = time {
-                    self.begin_wait(pc, time, release);
+                    self.begin_wait(pc, time, Some(release));
                 }
-            }
-            Op::Amiibo => {
-                let slot = self.pop().int().map_err(script)?;
-                self.amiibo(slot, &loc)?;
             }
             Op::Output { alert } => {
                 let message = self.pop().to_string();
@@ -820,13 +814,6 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
         Ok(())
     }
 
-    fn amiibo(&mut self, slot: i32, loc: &ScriptLocation) -> Result<(), ScriptError> {
-        if (0..=9).contains(&slot) {
-            self.send(ScriptInput::Amiibo { slot: slot as u8 }, loc)?;
-        }
-        Ok(())
-    }
-
     fn output(
         &mut self,
         alert: bool,
@@ -869,10 +856,6 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
             "PRINT" | "ALERT" => {
                 let message = args.first().map(ToString::to_string).unwrap_or_default();
                 self.output(name.eq_ignore_ascii_case("ALERT"), &message, loc)?;
-                Value::Void
-            }
-            "AMIIBO" => {
-                self.amiibo(args[0].int().map_err(script)?, loc)?;
                 Value::Void
             }
             "TIME" => Value::Int(self.clock.now_ms().saturating_sub(self.started_at) as i32),
@@ -987,7 +970,6 @@ fn is_held(input: &ScriptInput) -> bool {
     match input {
         ScriptInput::Button { pressed, .. } => *pressed,
         ScriptInput::Stick { x, y, .. } => (*x, *y) != (128, 128),
-        ScriptInput::Amiibo { .. } => false,
     }
 }
 
@@ -999,18 +981,18 @@ fn same_input(a: &ScriptInput, b: &ScriptInput) -> bool {
     }
 }
 
-fn release_for(input: &ScriptInput) -> Option<ScriptInput> {
+// 每种手柄操作都有对应的释放，定时动作与终态清理共用。
+fn release_for(input: &ScriptInput) -> ScriptInput {
     match input {
-        ScriptInput::Button { key, .. } => Some(ScriptInput::Button {
+        ScriptInput::Button { key, .. } => ScriptInput::Button {
             key: key.clone(),
             pressed: false,
-        }),
-        ScriptInput::Stick { side, .. } => Some(ScriptInput::Stick {
+        },
+        ScriptInput::Stick { side, .. } => ScriptInput::Stick {
             side: *side,
             x: 128,
             y: 128,
-        }),
-        ScriptInput::Amiibo { .. } => None,
+        },
     }
 }
 

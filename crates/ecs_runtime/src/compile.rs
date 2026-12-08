@@ -70,7 +70,6 @@ pub(crate) enum Op {
         polar: bool,
         timed: bool,
     },
-    Amiibo,
     Output {
         alert: bool,
     },
@@ -187,7 +186,9 @@ pub fn compile_bundle(bundle: &ScriptBundle) -> Result<ScriptProgram, ScriptErro
             let arity = match name.to_ascii_uppercase().as_str() {
                 "WAIT" | "PRINT" | "RAND" => Some((0, 1)),
                 "TIME" => Some((0, 0)),
-                "ALERT" | "AMIIBO" | "LEN" => Some((1, 1)),
+                "ALERT" | "LEN" => Some((1, 1)),
+                // SPEC-30: 旧脚本的函数调用形式也要明确报不支持，并保留原始位置。
+                "AMIIBO" => return Err(unsupported_amiibo(&ins.location)),
                 "APPEND" | "BEEP" => Some((2, 2)),
                 _ => builder
                     .program
@@ -212,6 +213,10 @@ pub fn compile_bundle(bundle: &ScriptBundle) -> Result<ScriptProgram, ScriptErro
         }
     }
     Ok(builder.program)
+}
+
+fn unsupported_amiibo(location: &ScriptLocation) -> ScriptError {
+    ScriptError::new("SCRIPT_COMPILE", "本软件不支持 Amiibo 功能", location)
 }
 
 struct Builder {
@@ -766,10 +771,8 @@ impl Unit<'_, '_> {
                     },
                 );
             }
-            "AMIIBO" => {
-                self.expression(addr, loc, rest)?;
-                self.emit(addr, loc, Op::Amiibo);
-            }
+            // SPEC-30: 旧指令已移除，直接报告不支持，避免旧脚本看似成功却丢失动作。
+            "AMIIBO" => return Err(unsupported_amiibo(loc)),
             "LS" | "RS"
                 if !rest.is_empty()
                     && !rest.eq_ignore_ascii_case("UP RELEASE")

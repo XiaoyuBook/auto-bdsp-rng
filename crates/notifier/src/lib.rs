@@ -2,6 +2,9 @@
 
 mod dispatcher;
 mod qq;
+mod qq_binding;
+mod qq_settings;
+mod qq_socket;
 mod sinks;
 
 pub use dispatcher::{
@@ -11,6 +14,8 @@ pub use qq::{
     DeliveryState, ImageFormat, MAX_IMAGE_BYTES, NotificationImage, ProtectedAppSecret, QqClient,
     QqSettings, QqTarget, QqTargetReport,
 };
+pub use qq_binding::{QqBinding, QqBindingSnapshot, QqBindingStatus};
+pub use qq_settings::QqStoredSettings;
 pub use sinks::{MemorySecretCipher, MemoryToastSink, NoopToastSink};
 
 /// 已由业务提交的运行结果。自定义状态的业务名称通过 [`TerminalEvent::code`] 传递。

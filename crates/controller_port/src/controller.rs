@@ -9,7 +9,7 @@ use crate::{
     ControllerError, KEYBOARD_REPORT_INTERVAL, LeaseToken, MANUAL_INPUT_MAX_AGE,
     ManualChannelState, ManualInputChange, ManualInputEdge, NeutralReceipt, SERIAL_TIMEOUT,
     SerialTransport, SwitchReport, SystemSerialTransport,
-    protocol::{ACK, AMIIBO_COMMAND, BAUD_RATES, HELLO, HELLO_REPLY, exchange, io_error},
+    protocol::{BAUD_RATES, HELLO, HELLO_REPLY, exchange, io_error},
 };
 
 /// 当前连接和手柄输出的快照。`report` 为最后一帧成功写入的状态，断开时重置为中立。
@@ -186,7 +186,8 @@ impl ControllerPort {
         }
     }
 
-    /// 订阅成功写出的手动边沿。流保留全部事件，录制结束时应丢弃接收端。
+    /// 订阅成功写出的手动边沿。SPEC-29 要求结束录制前排空本段已发布的事件。
+    /// 订阅保留全部已发布的事件，不再观察时应丢弃接收端。
     pub fn subscribe_manual_tap(&self) -> mpsc::Receiver<ManualTap> {
         let (tx, rx) = mpsc::channel();
         self.handle
@@ -259,7 +260,8 @@ impl ControllerPort {
     }
 
     /// 无独占租约时清空手动按住状态、封存旧手动输入，并同步等待归中回执。
-    /// 已有持有者返回 `Failed`，持有者应调用自己的 `neutral_keep_lease()`。
+    /// SPEC-29 的归中回执晚于先前已开始且成功的写所发布的手动边沿。
+    /// 掉线、写失败或已有持有者时返回 `Failed`；持有者应调用自己的 `neutral_keep_lease()`。
     pub fn send_neutral(&self) -> NeutralReceipt {
         let shared = &self.handle.shared;
         let mut state = shared.state.lock().unwrap();
@@ -442,17 +444,6 @@ impl ControllerLease {
         self.execute(Operation::Report(report, None))
     }
 
-    /// 在当前租约内切换 `0..=15` 的 Amiibo 槽位。收到本命令的 `0xFF` 后才返回成功。
-    /// 非法槽位直接报错且不发字节。应答超时废弃连接并返回 `ControllerLost`。
-    pub fn change_amiibo(&self, slot: u8) -> Result<(), ControllerError> {
-        if slot > 15 {
-            return Err(ControllerError::WriteFailed(
-                "Amiibo 槽位应在 0..=15 内".into(),
-            ));
-        }
-        self.execute(Operation::Amiibo(slot))
-    }
-
     /// 封住此前排队的自动输入并等待中立帧写入。成功后仍持有原租约，手动输入继续拦截。
     /// 恢复时调用方可沿用本租约重放其需保持的按键或摇杆状态。
     pub fn neutral_keep_lease(&self) -> NeutralReceipt {
@@ -508,7 +499,7 @@ impl ControllerLease {
                 job,
                 Job::Run {
                     generation: g,
-                    operation: Operation::Report(_, None) | Operation::Amiibo(_) | Operation::Neutral(_),
+                    operation: Operation::Report(_, None) | Operation::Neutral(_),
                     ..
                 } if *g == generation
             )
@@ -689,7 +680,6 @@ impl ManualFrame {
 
 enum Operation {
     Report(SwitchReport, Option<ManualFrame>),
-    Amiibo(u8),
     Neutral(Option<Arc<LeaseState>>),
 }
 
@@ -888,7 +878,7 @@ impl State {
     fn cancel_actions(&mut self, error: ControllerError) {
         self.jobs.retain(|job| {
             if let Job::Run {
-                operation: Operation::Report(_, None) | Operation::Amiibo(_),
+                operation: Operation::Report(_, None),
                 done,
                 ..
             } = job
@@ -1119,24 +1109,17 @@ impl Shared {
             }
             (deadline, release_deadline)
         };
+        // SPEC-30: 写入作业只发送手柄报告，归中也是完整的中立报告。
         let report = match &operation {
-            Operation::Report(report, _) => Some(report),
-            Operation::Neutral(_) => Some(&SwitchReport::NEUTRAL),
-            Operation::Amiibo(_) => None,
+            Operation::Report(report, _) => report,
+            Operation::Neutral(_) => &SwitchReport::NEUTRAL,
         };
         let mut result = if release_deadline.is_some_and(|expires| Instant::now() >= expires) {
             Err(ControllerError::TimedOut)
         } else if let Some(transport) = active.as_deref_mut() {
-            match &operation {
-                Operation::Amiibo(slot) => {
-                    exchange(transport, &[0xA5, *slot, AMIIBO_COMMAND], ACK, deadline)
-                }
-                _ => transport.write_all(
-                    &report.expect("应发送手柄报告").to_easycon_bytes(),
-                    deadline,
-                ),
-            }
-            .map_err(io_error)
+            transport
+                .write_all(&report.to_easycon_bytes(), deadline)
+                .map_err(io_error)
         } else {
             Err(ControllerError::ControllerLost)
         };
@@ -1152,9 +1135,7 @@ impl Shared {
         {
             result = Err(ControllerError::TimedOut);
         }
-        if result.is_ok()
-            && let Some(report) = report
-        {
+        if result.is_ok() {
             let previous = std::mem::replace(&mut state.output.report, report.clone());
             state.bump_revision();
             if let Operation::Report(_, Some(frame)) = &operation {

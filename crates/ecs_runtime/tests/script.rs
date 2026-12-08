@@ -341,6 +341,124 @@ fn ocr_threshold_and_short_circuit_only_read_the_entered_label() {
     );
 }
 
+// SPEC-30: 最小反例为晚一毫秒按下、松开后又等一毫秒，首尾空闲均不能进入脚本。
+#[test]
+fn recording_trims_idle_before_press_and_after_release() {
+    let mut recorder = ScriptRecorder::new(0);
+    recorder.record(1, &button("A", true)).unwrap();
+    recorder.record(2, &button("A", false)).unwrap();
+    assert_eq!(recorder.finish(3).unwrap(), "A DOWN\nWAIT 1\nA UP");
+}
+
+// SPEC-30: 最小空录制只经过一毫秒，导出也必须为空。
+#[test]
+fn empty_recording_has_no_wait() {
+    assert_eq!(ScriptRecorder::new(0).finish(1).unwrap(), "");
+}
+
+// SPEC-30: 任意首尾空闲与重复输入都不改变导出，操作间等待按原毫秒数保留。
+#[test]
+fn recording_idle_does_not_change_exports() {
+    let max_wait = i32::MAX as u64;
+    for leading in [0, 1, 73, max_wait + 2] {
+        for trailing in [0, 1, 91, max_wait + 2] {
+            let start = 11;
+            let first = start + leading;
+            for (gap, expected) in [
+                (0, "A UP".into()),
+                (7, "WAIT 7\nA UP".into()),
+                (max_wait + 2, format!("WAIT {max_wait}\nWAIT 2\nA UP")),
+            ] {
+                let mut recorder = ScriptRecorder::new(start);
+                assert!(
+                    recorder
+                        .record(first, &button("A", false))
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(
+                    recorder.record(first, &button("A", true)).unwrap(),
+                    ["A DOWN"]
+                );
+                recorder.record(first + gap, &button("A", true)).unwrap();
+                recorder.record(first + gap, &button("A", false)).unwrap();
+                recorder
+                    .record(first + gap + trailing, &button("A", false))
+                    .unwrap();
+                assert_eq!(
+                    recorder.finish(first + gap + trailing).unwrap(),
+                    format!("A DOWN\n{expected}")
+                );
+            }
+            let mut empty = ScriptRecorder::new(start);
+            empty.record(first, &button("A", false)).unwrap();
+            empty
+                .record(
+                    first + trailing,
+                    &ScriptInput::Stick {
+                        side: StickSide::Left,
+                        x: 128,
+                        y: 128,
+                    },
+                )
+                .unwrap();
+            assert_eq!(empty.finish(first + trailing).unwrap(), "");
+        }
+    }
+}
+
+// SPEC-29: 暂停/停止共用的录制结尾会释放所有且仅释放仍然按住的控件。
+#[test]
+fn recording_finish_releases_every_held_control() {
+    for key in ["A", "B", "LCLICK", "UPRIGHT"] {
+        for hold_ms in [0, 1, 63] {
+            for (side, stick) in [(StickSide::Left, "LS"), (StickSide::Right, "RS")] {
+                let mut recorder = ScriptRecorder::new(0);
+                recorder.record(0, &button("X", true)).unwrap();
+                recorder.record(0, &button("X", false)).unwrap();
+                recorder.record(0, &button(key, true)).unwrap();
+                recorder
+                    .record(0, &ScriptInput::Stick { side, x: 0, y: 255 })
+                    .unwrap();
+                let wait = if hold_ms == 0 {
+                    String::new()
+                } else {
+                    format!("WAIT {hold_ms}\n")
+                };
+                assert_eq!(
+                    recorder.finish(hold_ms).unwrap(),
+                    format!(
+                        "X DOWN\nX UP\n{key} DOWN\n{stick} (0,255)\n{wait}{key} UP\n{stick} RESET"
+                    )
+                );
+            }
+        }
+    }
+}
+
+// SPEC-30: 旧指令的大小写、参数和调用形式均须收到同一条中文编译诊断。
+#[test]
+fn removed_amiibo_command_reports_unsupported_at_source() {
+    for keyword in ["AMIIBO", "amiibo", "AmIiBo"] {
+        for statement in [
+            format!("{keyword} 0"),
+            format!("{keyword}\t15 # 旧脚本"),
+            format!("{keyword}"),
+            format!("{keyword}(0)"),
+            format!("CALL {keyword} 0"),
+            format!("_x = {keyword}(0)"),
+        ] {
+            let error = compile_text("legacy.ecs", &format!("WAIT 0\n{statement}")).unwrap_err();
+            assert_eq!(error.code, "SCRIPT_COMPILE");
+            assert_eq!(error.message, "本软件不支持 Amiibo 功能");
+            assert_eq!(error.location.file, "legacy.ecs");
+            assert_eq!(error.location.line, 2);
+        }
+    }
+    // 注释和字符串里同名的普通文本仍然可用。
+    assert!(compile_text("legacy.ecs", "# AMIIBO\nPRINT 'AMIIBO'").is_ok());
+}
+
 #[test]
 fn recording_folds_repeated_input_and_round_trips() {
     let mut recorder = ScriptRecorder::new(10);
@@ -489,7 +607,6 @@ fn reference_traces_match_archived_player_entry() {
                         "Stick {} ({x},{y})",
                         if *side == StickSide::Left { "LS" } else { "RS" }
                     ),
-                    ScriptInput::Amiibo { slot } => format!("Amiibo {slot}"),
                 };
                 Some(format!("{at}:{action}\n"))
             })

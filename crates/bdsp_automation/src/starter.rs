@@ -30,6 +30,10 @@ pub const TIMELINE_BUFFER: u32 = 200;
 pub const TRANSITION_ADVANCES: u32 = 11 * 2 + 41 + 11 + 48;
 /// 在 Timeline 起点前预留的博士对话推进时间和额外余量，单位毫秒。
 pub const STARTER_PREPARATION_MS: u64 = 19_190;
+/// SPEC-08: 御三家测得的状态原样交接，显示 Adv 从 1 开始以保留奇偶相位。
+pub const STARTER_INITIAL_ADV: u64 = 1;
+
+const STARTER_TRACKING_STRIDE: u64 = 2;
 
 const DOCTOR: &[u64] = &[3540, 1870, 900, 870, 670, 5000, 1140];
 const SECOND: &[u64] = &[3470];
@@ -68,6 +72,28 @@ pub struct StarterSeed {
     pub measured_at_sec: f64,
     /// 兼容 Project_Xs 的关菜单分支，额外消耗一次不计入 Adv 的 RNG。
     pub menu_close: bool,
+}
+
+/// 判断原始目标 `target_adv`（单位帧）能否在 `now_sec`（共享单调秒）后及时开始托管。
+/// 固定 Timeline 起点不可达、时钟无效或准备时间不足时返回 `false`。
+pub fn starter_target_is_reachable(seed: &StarterSeed, target_adv: u32, now_sec: f64) -> bool {
+    let Some(remaining) = target_adv
+        .checked_sub(TIMELINE_BUFFER)
+        .and_then(|anchor| u64::from(anchor).checked_sub(seed.base_adv))
+    else {
+        return false;
+    };
+    if remaining == 0
+        || !remaining.is_multiple_of(STARTER_TRACKING_STRIDE)
+        || !now_sec.is_finite()
+        || !seed.measured_at_sec.is_finite()
+    {
+        return false;
+    }
+    // SPEC-08: 跟踪在测量时刻立即消费首拍，必须严格留足 19.190 秒给博士对话。
+    let ticks = remaining / STARTER_TRACKING_STRIDE;
+    let anchor_at = seed.measured_at_sec + (ticks - 1) as f64 * TRACKING_PERIOD_SEC;
+    anchor_at > now_sec + STARTER_PREPARATION_MS as f64 / 1000.0
 }
 
 /// 御三家托管配方，持有本轮冻结的选球位置和延迟。
@@ -111,6 +137,8 @@ impl StarterRecipe {
         let flow = StarterFlow::new(*self, seed, target_adv)?;
         ctx.check()?;
         let ocr = ctx.ocr.ok_or_else(|| unknown("御三家托管流程需要 OCR"))?;
+        // SPEC-01 / SPEC-08: 直接捕获期间保留放大画面，交接给白底对话 OCR 前才退出放大。
+        ctx.recover_zoom()?;
         let lease = ctx.lease()?;
         let observer = DialogObserver::spawn(
             Arc::clone(ctx.clock),
@@ -417,9 +445,9 @@ impl StarterClock {
                 Some(remaining) => self.remaining_ticks = Some(remaining - 1),
                 None => {}
             }
-            // npc=1，常规跟踪每 1.018 秒推进两帧。
-            self.advances += 2;
-            self.rng.advance(2);
+            // SPEC-08: 延续 Adv=1 的奇数相位，NPC=1 时每 1.018 秒推进两帧。
+            self.advances += STARTER_TRACKING_STRIDE;
+            self.rng.advance(STARTER_TRACKING_STRIDE);
             self.next_tracking_at += TRACKING_PERIOD_SEC;
         }
         if let Some(next) = &mut self.next_pokemon_at {

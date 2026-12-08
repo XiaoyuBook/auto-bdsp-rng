@@ -15,7 +15,11 @@ use ureq::{
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
-use crate::{NotificationError, SecretCipher};
+use crate::{
+    NotificationError, QqBinding, SecretCipher,
+    qq_binding::BindingState,
+    qq_socket::{QqSocket, binding_timeout},
+};
 
 const AUTH_BASE: &str = "https://bots.qq.com";
 const API_BASE: &str = "https://api.sgroup.qq.com";
@@ -123,6 +127,8 @@ pub struct QqSettings {
     pub group_enabled: bool,
     /// 群 OpenID。
     pub group_openid: String,
+    /// 附加群 OpenID。仅在群聊启用时投递，和主要群去重后按配置顺序发送。
+    pub group_openids: Vec<String>,
     /// 自动通知是否发送调用方附带的内存帧，默认启用。手动图文测试独立于此设置。
     pub attach_image: bool,
     /// 单次 HTTP 请求（含响应读取）的总时限，默认 10 秒，必须大于零。
@@ -140,6 +146,7 @@ impl Default for QqSettings {
             user_openid: String::new(),
             group_enabled: false,
             group_openid: String::new(),
+            group_openids: Vec::new(),
             attach_image: true,
             request_timeout: Duration::from_secs(10),
         }
@@ -188,8 +195,8 @@ struct AccessToken {
     refresh_at: Instant,
 }
 
-/// 纯 HTTP 的 QQ 机器人推送客户端。可共享连接与令牌缓存。
-/// 方法会阻塞调用线程。业务终态应交给 [`crate::NotificationDispatcher`]，界面操作应在后台任务调用。
+/// QQ 官方机器人的推送和验证码绑定客户端。可共享连接与令牌缓存。
+/// HTTP 鉴权和推送会阻塞调用线程；验证码绑定使用独立监听线程。
 pub struct QqClient {
     settings: QqSettings,
     cipher: Arc<dyn SecretCipher>,
@@ -248,6 +255,128 @@ impl QqClient {
         self.access_token(true).map(|_| ())
     }
 
+    /// 启动官方 QQ 网关监听并立即返回可轮询句柄。所选目标必须发回有效验证码。
+    /// 线程启动错误立即返回，网络与验证失败通过快照报告。宿主保存成功返回的 OpenID。
+    pub fn start_binding(self: &Arc<Self>, kind: QqTarget) -> Result<QqBinding, NotificationError> {
+        let client = self.clone();
+        QqBinding::spawn(kind, move |state| client.listen_for_binding(state))
+    }
+
+    fn listen_for_binding(&self, state: &Mutex<BindingState>) -> Result<(), NotificationError> {
+        let token = self.access_token(false)?;
+        let auth = authorization(&token)?;
+        let endpoint = extend_url(&self.api_base, &["gateway"])?;
+        let response = self
+            .agent
+            .get(endpoint.as_str())
+            .header("Authorization", auth)
+            .call()
+            .map_err(transport_error)?;
+        let gateway: GatewayResponse = read_json(check_status(response)?)?;
+        let address = Url::parse(&gateway.url)
+            .ok()
+            .filter(|url| {
+                url.has_host()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.fragment().is_none()
+                    && (url.scheme() == "wss"
+                        || (url.scheme() == "ws"
+                            && is_loopback(url)
+                            && is_loopback(&self.api_base)))
+            })
+            .ok_or_else(|| error("qq_gateway_url", "QQ 接口未返回有效的 WebSocket 网关地址。"))?;
+        if !state.lock().unwrap().active() {
+            return Ok(());
+        }
+        let startup_deadline = Instant::now() + self.settings.request_timeout;
+        let mut socket = QqSocket::connect(&address, self.agent.config(), startup_deadline)?;
+        let mut heartbeat: Option<(Duration, Instant)> = None;
+        let mut awaiting_ack = false;
+        let mut ready = false;
+        let mut sequence = None;
+        loop {
+            let now = Instant::now();
+            if !state.lock().unwrap().maintain(now) {
+                socket.close();
+                return Ok(());
+            }
+            if !ready && now >= startup_deadline {
+                return Err(binding_timeout());
+            }
+            // SPEC-16: 发送带最近事件序号的心跳，失去应答时提示重绑并停止换码。
+            if let Some((interval, at)) = &mut heartbeat
+                && now >= *at
+            {
+                if awaiting_ack {
+                    return Err(error(
+                        "qq_gateway_heartbeat",
+                        "QQ 网关心跳未收到响应，请重新绑定。",
+                    ));
+                }
+                socket.send_text(
+                    &json!({"op": 1, "d": sequence}),
+                    self.settings.request_timeout,
+                )?;
+                awaiting_ack = true;
+                *at = now + *interval;
+            }
+            let mut budget = self.settings.request_timeout;
+            if !ready {
+                budget = budget.min(startup_deadline.saturating_duration_since(now));
+            }
+            if let Some((_, next_heartbeat)) = heartbeat {
+                budget = budget.min(next_heartbeat.saturating_duration_since(now));
+            }
+            let Some(message) = socket.poll(budget)? else {
+                continue;
+            };
+            let event: Value = serde_json::from_slice(&message)
+                .map_err(|_| error("qq_gateway_response", "QQ 网关返回了无效的事件。"))?;
+            if let Some(next) = event["s"].as_u64() {
+                sequence = Some(next);
+            }
+            let data = &event["d"];
+            match event["op"].as_u64() {
+                Some(10) if heartbeat.is_none() => {
+                    let now = Instant::now();
+                    let interval = data["heartbeat_interval"]
+                        .as_u64()
+                        .filter(|value| *value > 0)
+                        .map(Duration::from_millis)
+                        .and_then(|interval| now.checked_add(interval).map(|at| (interval, at)))
+                        .ok_or_else(|| error("qq_gateway_interval", "QQ 网关心跳间隔无效。"))?;
+                    heartbeat = Some(interval);
+                    let authentication = Zeroizing::new(format!("QQBot {}", token.value.as_str()));
+                    socket.send_text(&json!({"op": 2, "d": {"token": authentication.as_str(), "intents": 1u32 << 25, "shard": [0, 1]}}), self.settings.request_timeout)?;
+                }
+                Some(11) => awaiting_ack = false,
+                Some(1) if heartbeat.is_some() => {
+                    socket.send_text(
+                        &json!({"op": 1, "d": sequence}),
+                        self.settings.request_timeout,
+                    )?;
+                    awaiting_ack = true;
+                }
+                Some(7 | 9) => {
+                    return Err(error(
+                        "qq_gateway_rejected",
+                        "QQ 网关要求重新连接或鉴权失败，请重新绑定。",
+                    ));
+                }
+                Some(0) if heartbeat.is_some() => {
+                    if event["t"] == "READY" {
+                        ready = true;
+                        state.lock().unwrap().ready(Instant::now());
+                    } else if ready {
+                        accept_gateway_event(&mut state.lock().unwrap(), &event, Instant::now());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// 向各启用目标提交测试文字和调用方提供的测试图片，允许使用空文字进行单独测图。
     /// 每个目标返回独立结果。仅当所请求的内容均为 `Sent` 时，该目标的测试通过。
     /// 全部接收方未勾选时返回配置错误。图片失败仍保留已提交的文字。
@@ -259,7 +388,9 @@ impl QqClient {
         self.send(text, Some(image), true)
     }
 
-    pub(crate) fn send_automatic(
+    /// 提交一条终态通知。返回私聊在先、主群和附加群在后的逐目标结果。
+    /// 图片遵循自动附图开关；无启用目标时返回配置错误。
+    pub fn send_notification(
         &self,
         text: &str,
         image: Option<&NotificationImage>,
@@ -274,20 +405,27 @@ impl QqClient {
         attach_image: bool,
     ) -> Result<Vec<QqTargetReport>, NotificationError> {
         let mut reports = Vec::new();
-        for (enabled, target, openid) in [
-            (
-                self.settings.user_enabled,
+        // SPEC-16: 私聊、主群及附加群各自投递；失败保留在对应报告，不中断下一目标。
+        if self.settings.user_enabled {
+            reports.push(self.send_target(
                 QqTarget::User,
                 &self.settings.user_openid,
-            ),
-            (
-                self.settings.group_enabled,
-                QqTarget::Group,
-                &self.settings.group_openid,
-            ),
-        ] {
-            if enabled {
-                reports.push(self.send_target(target, openid, text, image, attach_image));
+                text,
+                image,
+                attach_image,
+            ));
+        }
+        if self.settings.group_enabled {
+            let mut seen = std::collections::HashSet::new();
+            let groups =
+                std::iter::once(&self.settings.group_openid).chain(&self.settings.group_openids);
+            for id in groups.map(|id| id.trim()).filter(|id| !id.is_empty()) {
+                if seen.insert(id) {
+                    reports.push(self.send_target(QqTarget::Group, id, text, image, attach_image));
+                }
+            }
+            if seen.is_empty() {
+                reports.push(self.send_target(QqTarget::Group, "", text, image, attach_image));
             }
         }
         if reports.is_empty() {
@@ -409,10 +547,7 @@ impl QqClient {
 
     fn post(&self, url: &Url, body: &Value) -> Result<Response<Body>, NotificationError> {
         let token = self.access_token(false)?;
-        let header = Zeroizing::new(format!("QQBot {}", token.value.as_str()));
-        let mut authorization = HeaderValue::from_str(&header)
-            .map_err(|_| error("qq_token_invalid", "鉴权未返回有效 access_token。"))?;
-        authorization.set_sensitive(true);
+        let authorization = authorization(&token)?;
         let response = self
             .agent
             .post(url.as_str())
@@ -500,6 +635,34 @@ impl QqClient {
             return Err(error("qq_file_info", "QQ 图片合并接口未返回 file_info。"));
         }
         Ok(info.file_info)
+    }
+}
+
+fn authorization(token: &AccessToken) -> Result<HeaderValue, NotificationError> {
+    let header = Zeroizing::new(format!("QQBot {}", token.value.as_str()));
+    let mut authorization = HeaderValue::from_str(&header)
+        .map_err(|_| error("qq_token_invalid", "鉴权未返回有效 access_token。"))?;
+    authorization.set_sensitive(true);
+    Ok(authorization)
+}
+
+#[derive(Deserialize)]
+struct GatewayResponse {
+    url: String,
+}
+
+fn accept_gateway_event(state: &mut BindingState, event: &Value, now: Instant) {
+    let data = &event["d"];
+    // SPEC-16: 仅对应的 QQ 消息能绑定，好友新增与入群事件不会隐式更换接收人。
+    let (kind, id) = match event["t"].as_str() {
+        Some("C2C_MESSAGE_CREATE") => (QqTarget::User, &data["author"]["user_openid"]),
+        Some("GROUP_AT_MESSAGE_CREATE" | "GROUP_MESSAGE_CREATE") => {
+            (QqTarget::Group, &data["group_openid"])
+        }
+        _ => return,
+    };
+    if let (Some(content), Some(id)) = (data["content"].as_str(), id.as_str()) {
+        state.accept(kind, content, id, now);
     }
 }
 

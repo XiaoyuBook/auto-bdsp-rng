@@ -198,7 +198,28 @@ impl FrameHub for LatestFrameHub {
         if state.generation != generation {
             return Err(VideoError::FrameExpired);
         }
+        // SPEC-06: 采集卡掉线或窗口关闭后不能把缓存帧交给实时流程，避免误以为只是取帧超时。
+        if let Phase::Failed(error) = &state.phase {
+            return Err(error.clone());
+        }
         state.current.clone().ok_or(VideoError::NoFrames)
+    }
+
+    fn hard_fault(&self, expected_gen: u64) -> Option<VideoError> {
+        let state = self.snapshot.load();
+        match &state.phase {
+            Phase::Failed(error) if state.generation == expected_gen => Some(error.clone()),
+            _ => None,
+        }
+    }
+
+    fn last_valid_frame(&self, expected_gen: u64) -> Option<Arc<RawFrame>> {
+        let state = self.snapshot.load();
+        if state.generation == expected_gen {
+            state.current.clone()
+        } else {
+            None
+        }
     }
 }
 
@@ -545,6 +566,7 @@ impl VideoCapture {
                         run_cancel.wait(Duration::from_millis(1));
                     }
                     Err(error) => {
+                        // SPEC-06: 保存本代后端错误并沿用最新帧缓存，纯倒计时也能停机，末帧仅供保护动作识别缩放。
                         hub.set_phase(generation, Phase::Failed(error), Instant::now());
                         break;
                     }

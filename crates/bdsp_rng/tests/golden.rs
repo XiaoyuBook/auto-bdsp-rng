@@ -90,17 +90,14 @@ fn golden_player_seed() {
         state,
         advances: 0,
         measured_at_sec: actual.offset_time,
-        mode: AdvanceMode::Player { npc: 2 },
+        mode: AdvanceMode::Tracking { npc: 2 },
     };
     assert_eq!(project_adv(&anchor, actual.offset_time - 1.0), Some(0));
     assert_eq!(
-        project_adv(&anchor, actual.offset_time + PLAYER_PERIOD_SEC - 0.000_001),
+        project_adv(&anchor, actual.offset_time + 1.018 - 0.000_001),
         Some(0)
     );
-    assert_eq!(
-        project_adv(&anchor, actual.offset_time + PLAYER_PERIOD_SEC),
-        Some(3)
-    );
+    assert_eq!(project_adv(&anchor, actual.offset_time + 1.018), Some(3));
 }
 
 #[test]

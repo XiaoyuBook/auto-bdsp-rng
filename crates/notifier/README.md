@@ -14,18 +14,18 @@
 ## QQ 设置面板
 
 - `test_connection` 强制刷新令牌，用于核验凭据。`send_test_message` 给每个已勾选目标发送测试内容，测试图片由宿主提供。界面的后台任务可直接调用这两个同步方法。
-- 单聊和群聊各自处理。启用的部分目标缺少 OpenID 或发送失败时，其他目标仍会尝试投递。发送文字后，PNG 或 JPEG 以原始内存字节上传，合并后按 `file_info` 发送图片消息。
+- `Arc<QqClient>::start_binding(QqTarget)` 启动 QQ 官方 `/gateway` WebSocket 监听。`QqBinding::status()` 提供可轮询快照，网关就绪后显示六位验证码和剩余秒数。验证码每 60 秒换新。`cancel()` 或丢弃句柄会停止监听，连接中的 HTTP 请求受配置时限限制。
+- 绑定成功后宿主从 `Bound` 快照取出 OpenID，调用 `QqStoredSettings::record_binding` 并保存配置。加载时旧版下划线字段和当前驼峰字段均可使用。重复绑定会更新对应接收人并启用该渠道。
+- `send_notification` 提交文字及可选内存图片。报告按私聊、主群、附加群的顺序排列。群聊去除重复 OpenID。启用的目标缺少 OpenID 或发送失败时，其他目标仍会尝试投递。发送文字后，PNG 或 JPEG 以原始内存字节上传，合并后按 `file_info` 发送图片消息。
 - 图片大小上限为 20 MiB。启用附图时，缺少帧及备用图片、格式错误、超限、上传失败或推送失败均记录图片告警。已提交的文字单独保留发送结果。图文测试只在该目标的文字和图片均接受提交时通过，单独测图时只检查图片结果。
 - 每次 HTTP 请求默认总时限 10 秒。令牌使用单调时钟提前刷新，HTTP `401` 清除对应令牌。已尝试的主动消息不会自动重放，避免因响应失败而重复提醒。
 
 ## 验证
 
-在工作区的 `crates` 目录执行以下命令。
+在工作区根目录执行以下命令。
 
 ```powershell
-cargo test -p notifier --all-features
-cargo test --workspace
-cargo clippy -p notifier --all-features -- -D warnings
+cargo test --locked --manifest-path crates/Cargo.toml -p notifier --lib --tests
 ```
 
-本地回环 HTTP 测试验证协议报文和失败隔离。真实 QQ 账号权限、OpenID 绑定、DPAPI 作用域及系统 Toast 需要桌面宿主实机验收。
+本地回环 HTTP 和 WebSocket 测试验证协议报文、绑定及失败隔离。真实 QQ 账号权限、私聊和群聊绑定、出闪带图推送、DPAPI 作用域及系统 Toast 需要桌面宿主实机验收。

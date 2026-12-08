@@ -586,3 +586,57 @@ fn missing_targets_and_cipher_scope_errors_are_reported_without_network() {
         .unwrap();
     assert_eq!(report.qq_error.unwrap().code, "qq_no_target");
 }
+
+#[test]
+fn every_enabled_recipient_is_attempted_even_if_another_target_fails() {
+    let paths = [USER, GROUP, "/api/v2/groups/second", "/api/v2/groups/third"];
+    // 枚举单个失败的位置：私聊失败和中间群失败均不影响后续目标。
+    for failing_index in 0..paths.len() {
+        let (base, worker) = server(paths.len() + 1, move |index, request, stream, _| {
+            if index == 0 {
+                request.verify_credentials();
+                respond(
+                    stream,
+                    "200 OK",
+                    json!({"access_token":"token","expires_in":600}),
+                );
+                return;
+            }
+            let target = index - 1;
+            request.authorize(&format!("{}/messages", paths[target]), "token");
+            assert_eq!(request.json(), json!({"msg_type":0,"content":"任务已停止"}));
+            let status = if target == failing_index {
+                "500 Internal Server Error"
+            } else {
+                "200 OK"
+            };
+            respond(stream, status, json!({}));
+        });
+        let cipher = Arc::new(MemorySecretCipher::default());
+        let settings = QqSettings {
+            group_openids: vec![" group-open ".into(), "second".into(), "third".into()],
+            attach_image: false,
+            ..settings(&base, cipher.as_ref())
+        };
+        let client = QqClient::new(settings, cipher).unwrap();
+        let reports = client.send_notification("任务已停止", None).unwrap();
+        assert_eq!(reports.len(), paths.len());
+        for (index, report) in reports.iter().enumerate() {
+            assert_eq!(
+                report.target,
+                if index == 0 {
+                    QqTarget::User
+                } else {
+                    QqTarget::Group
+                }
+            );
+            if index == failing_index {
+                failed(&report.text, "qq_http_status");
+            } else {
+                assert_eq!(report.text, DeliveryState::Sent);
+            }
+            assert_eq!(report.image, DeliveryState::NotAttempted);
+        }
+        worker.join().unwrap();
+    }
+}

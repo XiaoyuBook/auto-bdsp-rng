@@ -221,8 +221,18 @@ pub trait FrameHub: Send + Sync {
     /// 同一代发布时校验布局、帧号和帧序号。编号未递增返回 `StaleFrame`，旧代返回 `FrameExpired`。
     fn publish(&self, frame: Arc<RawFrame>) -> Result<(), VideoError>;
 
-    /// 非阻塞地读该代的最新帧。尚无帧返回 `NoFrames`，非当前代返回 `FrameExpired`。
+    /// 非阻塞地读该代的最新帧。尚无帧返回 `NoFrames`，非当前代返回 `FrameExpired`，硬故障返回原始错误。
     fn latest(&self, video_generation: u64) -> Result<Arc<RawFrame>, VideoError>;
+
+    /// 查询绑定代数是否已发生硬故障。不取帧或改变状态；其他代或仍在线时返回 `None`。
+    fn hard_fault(&self, _expected_gen: u64) -> Option<VideoError> {
+        None
+    }
+
+    /// 只读该代最后一张有效帧，供断流保护使用。没有缓存或代数已变更时返回 `None`。
+    fn last_valid_frame(&self, _expected_gen: u64) -> Option<Arc<RawFrame>> {
+        None
+    }
 }
 
 /// 与帧总线共享当前代数的定格帧缓存。代数切换立即使旧标识失效。

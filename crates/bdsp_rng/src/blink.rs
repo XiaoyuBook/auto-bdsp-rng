@@ -144,6 +144,10 @@ impl BlinkTracker {
                         } else {
                             self.pokemon_intervals.push(interval);
                         }
+                        // SPEC-23: 宝可梦没有双眨，末次闭眼入样即封存，停帧时也能马上求解。
+                        if !player && self.done() == self.count {
+                            self.finished = true;
+                        }
                         self.offset_time = timestamp_sec;
                         progress = Some(BlinkProgress {
                             timestamp_sec,
@@ -164,9 +168,6 @@ impl BlinkTracker {
                 }
                 _ => {}
             }
-        } else if !player && self.done() == self.count {
-            // 宝可梦只计间隔，主角最后一眨则可能在睁眼后再次闭眼。
-            self.finished = true;
         }
         if timestamp_sec - self.previous_blink_sec > 0.7 {
             self.phase = Phase::Idle;
@@ -423,11 +424,26 @@ pub fn reidentify_noisy(
     start: u64,
     window_len: u64,
 ) -> Option<ReidentifyResult> {
+    reidentify_noisy_window(seed, observation, start, window_len, None)
+}
+
+// 保留旧入口的相对窗口语义；绝对限界允许在末端使用短于最大跨度的观测。
+fn reidentify_noisy_window(
+    seed: SeedState32,
+    observation: &BlinkObservation,
+    start: u64,
+    window_len: u64,
+    min_adv: Option<u64>,
+) -> Option<ReidentifyResult> {
     let gaps = observation_gaps(observation, 20)?;
     let pattern_len = usize::try_from(gaps.iter().sum::<u64>() + 1).ok()?;
     let possible_len = pattern_len * 4 / 3;
     let window = usize::try_from(window_len).ok()?;
-    let starts = window.checked_sub(possible_len)?;
+    let starts = if min_adv.is_some() {
+        window.checked_sub(pattern_len)? + 1
+    } else {
+        window.checked_sub(possible_len)?
+    };
     let mut pattern = Vec::with_capacity(pattern_len);
     pattern.push(true);
     for &gap in gaps {
@@ -442,13 +458,15 @@ pub fn reidentify_noisy(
     for i in 0..starts {
         let mut consumed = 0;
         let mut matched = 0;
-        for &next in &stream[i..i + possible_len] {
+        for &next in &stream[i..][..possible_len.min(window - i)] {
             consumed += 1;
             if next == pattern[matched] {
                 matched += 1;
                 if matched == pattern_len {
                     let skipped = consumed - pattern_len;
-                    if best.is_none_or(|(old, _)| skipped < old) {
+                    if start.checked_add((i + consumed) as u64)? >= min_adv.unwrap_or(start)
+                        && best.is_none_or(|(old, _)| skipped < old)
+                    {
                         best = Some((skipped, i + consumed));
                     }
                     break;
@@ -466,57 +484,95 @@ pub fn reidentify_noisy(
     Some(located(seed, advances, observation))
 }
 
-/// 按玩家入口校正。普通模式先查提示前 10,000 帧到提示后 20,000 帧（排他），
-/// 落空后直接复用原观测搜索 `0..=1_000_000`。噪声模式使用提示窗口，
-/// 未提供提示时使用起点零、长度 100,000 的窗口。无匹配返回 `None`。
+/// 默认在 `0..=1_000_000` 内校正，按需先查提示窗口。未匹配返回 `None`。
 pub fn reidentify(
     seed: SeedState32,
     observation: &BlinkObservation,
     expected_advances_hint: Option<u64>,
     mode: ReidentifyMode,
 ) -> Option<ReidentifyResult> {
-    let hint = expected_advances_hint
-        .map(|hint| (hint.saturating_sub(10_000), hint.saturating_add(20_000)));
-    match mode {
-        ReidentifyMode::Regular { npc } => {
-            let full = 0..REGULAR_LAST_ADVANCE + 1;
-            if let Some((start, end)) = hint
-                && start < full.end
-            {
-                let end = end.min(full.end);
-                if let Some(hit) = reidentify_regular(seed, observation, npc, start..end) {
-                    return Some(hit);
-                }
-                if start == 0 && end == full.end {
-                    return None;
-                }
-            }
-            reidentify_regular(seed, observation, npc, full)
-        }
+    reidentify_with_limit(
+        seed,
+        observation,
+        expected_advances_hint,
+        mode,
+        0,
+        REGULAR_LAST_ADVANCE,
+    )
+}
+
+/// 在 `[min_adv, max_adv]`（含端点，单位帧）定位。同一观测先查提示窗口，再回退全域。
+/// 参数或观测无效、无匹配时返回 `None`。
+pub fn reidentify_with_limit(
+    seed: SeedState32,
+    observation: &BlinkObservation,
+    expected_advances_hint: Option<u64>,
+    mode: ReidentifyMode,
+    min_adv: u64,
+    max_adv: u64,
+) -> Option<ReidentifyResult> {
+    let full = min_adv..max_adv.checked_add(1)?;
+    if full.is_empty() {
+        return None;
+    }
+    let search = |bounds: Range<u64>| match mode {
+        ReidentifyMode::Regular { npc } => reidentify_regular(seed, observation, npc, bounds),
         ReidentifyMode::OnePokemonNpc => {
-            let (start, end) = hint.unwrap_or((0, 100_000));
-            reidentify_noisy(seed, observation, start, end - start)
+            // 噪声校正返回末眨调用后的帧，保留完整的前置观测跨度。
+            let gaps = observation_gaps(observation, 20)?;
+            let span = (gaps.iter().sum::<u64>() + 1) * 4 / 3;
+            let start = bounds.start.saturating_sub(span);
+            reidentify_noisy_window(
+                seed,
+                observation,
+                start,
+                bounds.end - 1 - start,
+                Some(bounds.start),
+            )
+        }
+    };
+    if let Some(hint) = expected_advances_hint {
+        let window =
+            hint.saturating_sub(10_000).max(full.start)..hint.saturating_add(20_000).min(full.end);
+        // SPEC-03: 过场噪声使提示窗口容易失准，落空后复用观测，且全域上限由调用方决定。
+        if !window.is_empty()
+            && window != full
+            && let Some(hit) = search(window)
+        {
+            return Some(hit);
         }
     }
+    search(full)
 }
 
 /// Adv 推算的时钟模式，时钟由调用者注入。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AdvanceMode {
-    /// 以观测量化周期 1.017 秒推算主角推进，另计 `npc` 次固定推进。
+    /// 常规线性走表，等价于 `Tracking`，保留旧调用方兼容。
     Player { npc: u8 },
     /// 以归档跟踪周期 1.018 秒推算主角推进，另计 `npc` 次固定推进。
     Tracking { npc: u8 },
-    /// 从已进入 Timeline 的时刻重放主角、固定 NPC 和独立的宝可梦 NPC。
-    /// 调用方须先计入菜单、启动延迟等 Timeline 入口转换。
-    Timeline {
-        /// 与主角同步推进的普通 NPC 数。
-        npc: u8,
-        /// 各自按 RNG 抽取间隔的宝可梦 NPC 数。
-        pokemon_npc: u8,
-    },
+    /// 噪声校正后直接续走的时间线，普通和宝可梦 NPC 数均为只数。
+    Timeline { npc: u8, pokemon_npc: u8 },
+    /// 自动过场后的时间线，含白屏等待和两次推进补偿。
+    TimelineWithDelay(TimelineConfig),
     /// 按小卡比兽时间表，每次眨眼对应一次推进。
     Munchlax,
+}
+
+/// 过场 Timeline 的冻结参数。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TimelineConfig {
+    /// 与主角同频推进的普通 NPC 数。
+    pub npc: u8,
+    /// 独立抽取随机眨眼间隔的宝可梦 NPC 数。
+    pub pokemon_npc: u8,
+    /// 从锚点到开始排程的白屏等待秒数。
+    pub white_delay_sec: f64,
+    /// 白屏结束时一次性补偿的帧数。
+    pub advance_delay: u64,
+    /// 第 11 个事件时一次性补偿的帧数（含同一时刻的不同 NPC 事件）。
+    pub advance_delay_2: u64,
 }
 
 /// 已定位状态及其实际测量时刻。手动测种将新 Seed 作为 `state` 并以 Adv 零为起点。
@@ -533,26 +589,28 @@ pub struct AdvAnchor {
 }
 
 /// 以测量时刻推算绝对 Adv。测量时刻之前返回锚点 Adv。
-/// 非有限时钟或超出整数范围时返回 `None`。不修改锚点，也不读取实际系统时钟。
+/// 非有限时钟或计算溢出返回 `None`。不修改锚点，不读取实际系统时钟。
 pub fn project_adv(anchor: &AdvAnchor, now_sec: f64) -> Option<u64> {
     if !now_sec.is_finite() || !anchor.measured_at_sec.is_finite() {
         return None;
     }
-    if now_sec <= anchor.measured_at_sec {
+    if now_sec < anchor.measured_at_sec {
         return Some(anchor.advances);
     }
-    let elapsed = now_sec - anchor.measured_at_sec;
     match anchor.mode {
-        AdvanceMode::Player { npc }
-        | AdvanceMode::Timeline {
-            npc,
-            pokemon_npc: 0,
-        } => fixed_adv(anchor.advances, elapsed, PLAYER_PERIOD_SEC, npc),
-        AdvanceMode::Tracking { npc } => {
-            fixed_adv(anchor.advances, elapsed, TRACKING_PERIOD_SEC, npc)
+        AdvanceMode::Player { npc } | AdvanceMode::Tracking { npc } => {
+            // SPEC-25: 线性走表用 1.018 秒，1.017 秒保留给观测量化与 Timeline。
+            fixed_adv(anchor.advances, now_sec - anchor.measured_at_sec, npc)
         }
-        AdvanceMode::Timeline { npc, pokemon_npc } => {
-            timeline_adv(anchor, elapsed, npc, pokemon_npc)
+        AdvanceMode::Timeline { .. } | AdvanceMode::TimelineWithDelay(_) => {
+            let mut clock = TimelineClock::new(anchor)?;
+            if now_sec + 1e-9 < clock.start_at {
+                return Some(anchor.advances);
+            }
+            while clock.next_at() <= now_sec + 1e-9 {
+                clock.step()?;
+            }
+            Some(clock.advances)
         }
         AdvanceMode::Munchlax => {
             let mut counter =
@@ -563,48 +621,143 @@ pub fn project_adv(anchor: &AdvAnchor, now_sec: f64) -> Option<u64> {
     }
 }
 
-fn fixed_adv(base: u64, elapsed: f64, period: f64, npc: u8) -> Option<u64> {
-    let ticks = ((elapsed + 1e-9) / period).floor();
+/// 首次达到或越过 `target_adv`（绝对帧）的单调秒时刻。已达到则返回测量时刻。
+/// 不修改锚点。无效时钟、整数或浮点溢出时返回 `None`。
+pub fn time_to_adv_sec(anchor: &AdvAnchor, target_adv: u64) -> Option<f64> {
+    let at = anchor.measured_at_sec;
+    if !at.is_finite() {
+        return None;
+    }
+    if target_adv <= anchor.advances {
+        return Some(at);
+    }
+    let result = match anchor.mode {
+        AdvanceMode::Player { npc } | AdvanceMode::Tracking { npc } => {
+            let ticks = (target_adv - anchor.advances).div_ceil(u64::from(npc) + 1);
+            at + ticks as f64 * TRACKING_PERIOD_SEC
+        }
+        AdvanceMode::Timeline { .. } | AdvanceMode::TimelineWithDelay(_) => {
+            // SPEC-03: 撞闪和实时走表复用同一事件序，等待包含野生宝可梦推进的实际时刻。
+            let mut clock = TimelineClock::new(anchor)?;
+            let mut reached_at = clock.start_at;
+            while clock.advances < target_adv {
+                reached_at = clock.next_at();
+                clock.step()?;
+            }
+            reached_at
+        }
+        AdvanceMode::Munchlax => {
+            return MunchlaxAdvanceCounter::new(anchor.state, anchor.advances, at)?
+                .estimate_target_at(target_adv);
+        }
+    };
+    (result.is_finite() && result >= at).then_some(result)
+}
+
+fn fixed_adv(base: u64, elapsed: f64, npc: u8) -> Option<u64> {
+    let ticks = ((elapsed + 1e-9) / TRACKING_PERIOD_SEC).floor();
     if ticks >= u64::MAX as f64 {
         return None;
     }
     base.checked_add((ticks as u64).checked_mul(u64::from(npc) + 1)?)
 }
 
-fn timeline_adv(anchor: &AdvAnchor, elapsed: f64, npc: u8, pokemon_npc: u8) -> Option<u64> {
-    if !elapsed.is_finite() {
-        return None;
-    }
-    let mut rng = Xorshift128::new(anchor.state);
-    // 预取宝可梦时间表会使用 RNG。归档只在计划眨眼实际发生时增加显示 Adv。
-    let mut pokemon_ticks: Vec<f64> = (0..pokemon_npc)
-        .map(|_| rng.rangefloat(3.0, 12.0) + 0.285)
-        .collect();
-    let mut player_tick = PLAYER_PERIOD_SEC;
-    let stride = u64::from(npc) + 1;
-    let mut advances = anchor.advances;
-    let deadline = elapsed + 1e-9;
-    loop {
-        let pokemon_tick = pokemon_ticks.iter_mut().min_by(|a, b| a.total_cmp(b))?;
-        if player_tick > deadline && *pokemon_tick > deadline {
-            return Some(advances);
+struct TimelineClock {
+    rng: Xorshift128,
+    advances: u64,
+    start_at: f64,
+    player_at: f64,
+    pokemon_ticks: Vec<(f64, u64)>,
+    sequence: u64,
+    stride: u64,
+    delay_2: u64,
+    events_left: u64,
+}
+
+impl TimelineClock {
+    fn new(anchor: &AdvAnchor) -> Option<Self> {
+        let (config, consume_entry) = match anchor.mode {
+            AdvanceMode::Timeline { npc, pokemon_npc } => (
+                TimelineConfig {
+                    npc,
+                    pokemon_npc,
+                    ..TimelineConfig::default()
+                },
+                false,
+            ),
+            AdvanceMode::TimelineWithDelay(config) => (config, true),
+            _ => return None,
+        };
+        if !config.white_delay_sec.is_finite() {
+            return None;
         }
-        // 同一计划时刻先消费主角及普通 NPC，再为宝可梦抽取下个间隔。
-        if player_tick <= *pokemon_tick {
-            rng.advance(stride);
-            advances = advances.checked_add(stride)?;
-            let next_tick = player_tick + PLAYER_PERIOD_SEC;
-            if next_tick <= player_tick {
-                return None;
-            }
-            player_tick = next_tick;
+        let start_at = anchor.measured_at_sec + config.white_delay_sec.max(0.0);
+        let mut rng = Xorshift128::new(anchor.state);
+        // SPEC-03: 过场入口的 RNG 调用不计 Adv，白屏结束后才计第一段补偿。
+        if consume_entry {
+            rng.next_u32();
+            rng = rng.advanced(config.advance_delay);
+        }
+        let pokemon_ticks = (0..config.pokemon_npc)
+            .map(|seq| (start_at + rng.rangefloat(3.0, 12.0) + 0.285, u64::from(seq)))
+            .collect();
+        Some(Self {
+            rng,
+            advances: anchor.advances.checked_add(config.advance_delay)?,
+            start_at,
+            player_at: later(start_at, start_at + PLAYER_PERIOD_SEC)?,
+            pokemon_ticks,
+            sequence: u64::from(config.pokemon_npc),
+            stride: u64::from(config.npc) + 1,
+            delay_2: config.advance_delay_2,
+            events_left: 11,
+        })
+    }
+
+    fn next_pokemon(&self) -> Option<(usize, f64)> {
+        self.pokemon_ticks
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+            .map(|(index, tick)| (index, tick.0))
+    }
+
+    fn next_at(&self) -> f64 {
+        self.next_pokemon()
+            .map_or(self.player_at, |(_, at)| self.player_at.min(at))
+    }
+
+    fn step(&mut self) -> Option<()> {
+        // SPEC-03: 同刻固定 NPC 优先于宝可梦，后者按归档入队顺序消费随机数。
+        let pokemon = self.next_pokemon().filter(|&(_, at)| at < self.player_at);
+        let count = if pokemon.is_some() { 1 } else { self.stride };
+        // 同刻的固定 NPC 没有随机时间间隔，批量推进等价于逐个出队。
+        let compensation = if self.events_left != 0 && count >= self.events_left {
+            self.delay_2
         } else {
-            advances = advances.checked_add(1)?;
-            let next_tick = *pokemon_tick + (rng.rangefloat(3.0, 12.0) + 0.285);
-            if next_tick <= *pokemon_tick {
-                return None;
-            }
-            *pokemon_tick = next_tick;
+            0
+        };
+        self.events_left = self.events_left.saturating_sub(count);
+        self.advances = self
+            .advances
+            .checked_add(count)?
+            .checked_add(compensation)?;
+        if compensation != 0 {
+            self.rng = self.rng.advanced(compensation);
         }
+        if let Some((index, at)) = pokemon {
+            let next = later(at, at + self.rng.rangefloat(3.0, 12.0) + 0.285)?;
+            self.pokemon_ticks[index] = (next, self.sequence);
+            self.sequence = self.sequence.checked_add(1)?;
+        } else {
+            self.rng.advance(self.stride);
+            self.player_at = later(self.player_at, self.player_at + PLAYER_PERIOD_SEC)?;
+        }
+        Some(())
     }
+}
+
+// 防止超出绝对时钟精度导致时间线原地循环。
+fn later(at: f64, next: f64) -> Option<f64> {
+    (next.is_finite() && next > at).then_some(next)
 }

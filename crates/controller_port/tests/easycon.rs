@@ -139,13 +139,12 @@ fn polar_coordinates_use_full_square_range() {
 }
 
 #[test]
-fn handshake_falls_back_and_amiibo_requires_its_own_ack() {
+fn handshake_falls_back_after_wrong_reply() {
     let port = ControllerPort::new();
     let mock = MockEasyConTransport::new();
     mock.set_handshake_reply(115_200, [0xFF]);
     mock.set_handshake_reply(9_600, [0x02, 0x80]);
-    let generation = port
-        .connect_with(" COM17 ", Box::new(mock.clone()))
+    port.connect_with(" COM17 ", Box::new(mock.clone()))
         .unwrap();
     assert_eq!(port.output().baud_rate, Some(9_600));
     assert_eq!(
@@ -153,37 +152,6 @@ fn handshake_falls_back_and_amiibo_requires_its_own_ack() {
         [("COM17".into(), 115_200), ("COM17".into(), 9_600)]
     );
     assert_eq!(mock.writes(), vec![vec![0xA5, 0xA5, 0x81]; 2]);
-    let lease = port.acquire().unwrap();
-    let previous = mock.writes().len();
-    assert!(lease.change_amiibo(16).is_err());
-    assert_eq!(mock.writes().len(), previous);
-    mock.set_amiibo_reply([0x80, 0xFF]);
-    lease.change_amiibo(15).unwrap();
-    assert_eq!(mock.writes().last().unwrap(), &[0xA5, 15, 0x91]);
-    assert_eq!(
-        lease.neutral_keep_lease(),
-        NeutralReceipt::SerialWrite {
-            connection_generation: generation
-        }
-    );
-    mock.set_amiibo_reply([0x80]);
-    assert_eq!(lease.change_amiibo(0), Err(ControllerError::ControllerLost));
-    assert_eq!(mock.writes().last().unwrap(), &[0xA5, 0, 0x91]);
-    assert!(port.output().connection_generation > generation);
-}
-
-#[test]
-fn amiibo_ignores_a_stale_ack_left_in_the_input_buffer() {
-    let port = ControllerPort::new();
-    let mock = MockEasyConTransport::new();
-    let mut hello = vec![0x80; 32];
-    hello.push(0xFF);
-    mock.set_handshake_reply(115_200, hello);
-    mock.set_amiibo_reply([]);
-    port.connect_with("COM17", Box::new(mock.clone())).unwrap();
-    let lease = port.acquire().unwrap();
-    assert_eq!(lease.change_amiibo(2), Err(ControllerError::ControllerLost));
-    assert_eq!(mock.writes().last().unwrap(), &[0xA5, 2, 0x91]);
 }
 
 #[test]
@@ -684,10 +652,12 @@ fn explicit_neutral_fences_manual_frames_queued_during_a_slow_write() {
     manual.set_state(ManualChannelState::Enabled).unwrap();
     let epoch = port.output().manual_epoch;
     let mut sub = port.subscribe_output();
+    let taps = port.subscribe_manual_tap();
     let gate = mock.block_next_write();
     assert!(manual.submit(button(generation, 1, A, true)).unwrap());
     assert!(gate.wait_until_entered(limit()));
     assert!(manual.submit(button(generation, 2, B, true)).unwrap());
+    assert!(taps.try_recv().is_err());
     thread::scope(|scope| {
         let neutral = scope.spawn(|| port.send_neutral());
         until_output(&mut sub, |out| out.manual_epoch > epoch);
@@ -700,6 +670,15 @@ fn explicit_neutral_fences_manual_frames_queued_during_a_slow_write() {
             }
         );
     });
+    // SPEC-29: 归中回执意味着此前已经在写的边沿可取，封存的边沿不会被录入。
+    assert_eq!(taps.try_recv().unwrap().edge.edge_seq, 1);
+    assert_eq!(
+        taps.recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .edge
+            .edge_seq,
+        3
+    );
     assert!(mock.wait_for_reports(3, limit()));
     assert_eq!(
         mock.reports(),

@@ -141,6 +141,33 @@ pub fn detect_zoom_overlay(
     }
 }
 
+/// 断流后在原控制器连接的独占租约内归中并返回 Switch 桌面。`ctx` 只检查停机取消，不能依赖视频在线。
+/// 保持和间隔均以毫秒计。串口或取消错误中止动作；OCR 失败时仍尝试单 HOME，成功后返回识别告警。
+pub fn park_to_switch_home_after_video_fault(
+    ctx: ActionContext<'_>,
+    lease: &ControllerLease,
+    last_valid_frame: Option<&RawFrame>,
+    ocr: Option<&dyn OcrEngine>,
+) -> Result<Option<ZoomError>, ActionError> {
+    // SPEC-06: 断流后先放开全部游戏按键，即使 OCR 慢也不让失去画面的游戏继续收到按住状态。
+    lease.send_report(SwitchReport::NEUTRAL)?;
+    ctx.check()?;
+    let detected = match (last_valid_frame, ocr) {
+        (Some(frame), Some(engine)) => detect_zoom_overlay(frame, Some(engine)),
+        // SPEC-06: 无缓存或无 OCR 时只单按 HOME，不盲猜处于缩放模式。
+        _ => Ok(false),
+    };
+    if matches!(detected, Ok(true)) {
+        // SPEC-06: 双按间隔 100 ms，退出缩放后等待 500 ms 再按 HOME，防止第三键并入缩放手势。
+        ctx.tap_button(lease, SwitchButton::Home, HOME_HOLD_MS)?;
+        ctx.wait_ms(100)?;
+        ctx.tap_button(lease, SwitchButton::Home, HOME_HOLD_MS)?;
+        ctx.wait_ms(500)?;
+    }
+    ctx.tap_button(lease, SwitchButton::Home, HOME_HOLD_MS)?;
+    Ok(detected.err())
+}
+
 /// 连续两张独立帧确认缩放后，以已归中的租约发送两组 HOME 按下、松开，随后再读两帧复核。
 /// `frame_timeout_ms` 为每次等待目标帧的时间预算。等待与按键前后检查停止，写入同步完成才开始计算保持时长。
 /// 接受检测回调，可传 `|frame| detect_zoom_overlay(frame, ocr)`。

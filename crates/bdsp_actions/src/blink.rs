@@ -5,8 +5,8 @@ use std::fmt;
 use bdsp_rng::{
     blink::{
         AdvAnchor, AdvanceMode, BlinkError, BlinkMode, BlinkObservation, BlinkProgress,
-        BlinkTracker, PokemonBlinkObservation, ReidentifyMode, ReidentifyResult,
-        recover_player_seed, reidentify,
+        BlinkTracker, PokemonBlinkObservation, REGULAR_LAST_ADVANCE, ReidentifyMode,
+        ReidentifyResult, recover_player_seed, reidentify_with_limit,
     },
     munchlax::{MunchlaxAdvanceCounter, recover_munchlax_seed},
     prng::SeedState32,
@@ -80,7 +80,7 @@ pub struct BlinkCapture<'a> {
     pub keepalive: Option<&'a ControllerLease>,
 }
 
-/// 进度在一次眨眼实际入样时发出。手动保活失败仅通过警告事件汇报。
+/// 进度在一次眨眼实际入样时发出。保活写入失败通过警告事件汇报，采集可以继续。
 #[derive(Debug, Clone, PartialEq)]
 pub enum BlinkEvent {
     Progress(BlinkProgress),
@@ -207,7 +207,7 @@ impl BlinkCapture<'_> {
                     ..progress
                 }));
                 self.ctx.check()?;
-                // 仅按实际计入的眨眼触发，一次运行中每个序号最多到达一次。
+                // SPEC-18: 仅按实际计入的眨眼保活，第十眨适用于 20 眨校正，末眨不按。
                 if blink_keepalive_due(progress.done, count)
                     && let Some(lease) = self.keepalive
                 {
@@ -217,14 +217,13 @@ impl BlinkCapture<'_> {
                     };
                     match self.ctx.tap_report(lease, pressed, 100) {
                         Ok(()) => {}
-                        Err(ActionError::Controller(error))
-                            if self.config.entry == BlinkEntryMode::ManualOrConfigTest =>
-                        {
-                            self.ctx.check()?;
+                        Err(ActionError::Controller(error)) => {
+                            // SPEC-18: 手动与自动都应收到写入告警；若设备换代或取消，仍按动作检查终止。
                             on_event(BlinkEvent::KeepAliveFailed {
                                 blink: progress.done,
                                 error,
                             });
+                            self.ctx.check()?;
                         }
                         Err(error) => return Err(error.into()),
                     }
@@ -284,7 +283,8 @@ pub fn player_seed_anchor(
         state: recover_player_seed(observation, npc).map_err(BlinkActionError::Solver)?,
         advances: 0,
         measured_at_sec: observation.offset_time,
-        mode: AdvanceMode::Player { npc },
+        // SPEC-25: 1.017 秒仅用于观测量化，稳定实时走表采用 1.018 秒。
+        mode: AdvanceMode::Tracking { npc },
     })
 }
 
@@ -321,6 +321,7 @@ pub fn capture_seed_munchlax_64(
         measured_at_sec,
         mode: AdvanceMode::Munchlax,
     };
+    // SPEC-23: 末眨闭眼即停止，求解耗时不计入 Adv=0 锚点；计数器首拍是下一眨。
     let counter = MunchlaxAdvanceCounter::new(state, 0, measured_at_sec)
         .ok_or(BlinkActionError::InvalidConfig)?;
     Ok(MunchlaxSeedCapture {
@@ -339,12 +340,42 @@ pub fn reidentify_seed(
     mode: ReidentifyMode,
     on_event: impl FnMut(BlinkEvent),
 ) -> Result<ReidentifyResult, BlinkActionError> {
+    reidentify_seed_with_limit(
+        capture,
+        seed,
+        expected_advances_hint,
+        mode,
+        0,
+        REGULAR_LAST_ADVANCE,
+        on_event,
+    )
+}
+
+/// 采一次校正观测并定位到 `[min_adv, max_adv]`（含端点，单位帧）。
+/// 提示窗口落空复用同一份观测重搜，无匹配返回 `ReidentifyNotFound`。
+pub fn reidentify_seed_with_limit(
+    capture: &BlinkCapture<'_>,
+    seed: SeedState32,
+    expected_advances_hint: Option<u64>,
+    mode: ReidentifyMode,
+    min_adv: u64,
+    max_adv: u64,
+    on_event: impl FnMut(BlinkEvent),
+) -> Result<ReidentifyResult, BlinkActionError> {
     let count = match mode {
         ReidentifyMode::Regular { .. } => 7,
         ReidentifyMode::OnePokemonNpc => 20,
     };
     let observation = capture_player_blinks(capture, count, on_event)?;
-    let result = reidentify(seed, &observation, expected_advances_hint, mode);
+    // SPEC-03: 首次过场选择无提示的全域搜索；后续窗口落空也不重复采集。
+    let result = reidentify_with_limit(
+        seed,
+        &observation,
+        expected_advances_hint,
+        mode,
+        min_adv,
+        max_adv,
+    );
     capture.ctx.check()?;
     result.ok_or(BlinkActionError::ReidentifyNotFound)
 }
