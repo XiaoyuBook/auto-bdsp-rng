@@ -1,7 +1,7 @@
 import { errorText } from '../lib/frames';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { HuntConfig, HuntDelayUpdate, HuntScriptSlot, HuntSyncMode, PreflightItem, StartPoint, TargetFilter } from '../contract/types';
-import { applyHuntDelayUpdates, huntDelay, huntDelayUpdates, huntShinyThreshold, MAX_HUNT_REVERSE_WINDOW, MAX_HUNT_SEARCH_RANGE, shinyThresholdText, STRATEGY } from '../lib/hunt';
+import type { HuntConfig, HuntDelayUpdate, HuntScriptSlot, HuntSyncMode, PreflightItem, ScriptFile, StartPoint, TargetFilter } from '../contract/types';
+import { applyHuntDelayUpdates, huntDelay, huntDelayUpdates, huntShinyThreshold, huntTransitionHint, MAX_HUNT_REVERSE_WINDOW, MAX_HUNT_SEARCH_RANGE, normalizeHuntConfig, shinyThresholdText, STRATEGY } from '../lib/hunt';
 import { HuntDelayModal } from './HuntDelayModal';
 import { api, beginSeedEdit, clearFix, dismissTask, missingRequired, preflightItems, taskStopping, requestFix, setState, shallow, stopTask, toast, useStore, getState } from '../store';
 import { I, Spinner } from '../ui/icons';
@@ -28,8 +28,9 @@ export function HuntPage() {
   useEffect(() => {
     if (!connected) return;
     let active = true;
-    api().request('hunt.getConfig', {}).then((config) => {
+    api().request('hunt.getConfig', {}).then((raw) => {
       if (!active) return;
+      const config = normalizeHuntConfig(raw);
       setCfg(config);
       setLoadError('');
       setSavedConfig(config);
@@ -39,7 +40,8 @@ export function HuntPage() {
   if (!cfg && loadError) return <div className="page"><div className="callout warn" role="alert">{loadError}<button className="btn sm" onClick={() => { setLoadError(''); setAttempt((value) => value + 1); }}>重试</button></div></div>;
   if (!cfg || !savedConfig) return <div className="page"><Spinner /></div>;
 
-  const applySaved = (submitted: HuntConfig, saved: HuntConfig) => {
+  const applySaved = (submitted: HuntConfig, raw: HuntConfig) => {
+    const saved = normalizeHuntConfig(raw);
     setSavedConfig(saved);
     setCfg((draft) => {
       if (!draft || draft === submitted) return saved;
@@ -48,23 +50,23 @@ export function HuntPage() {
         key !== 'starterDelaysBySpecies' && key !== 'delaysBySpecies' && value !== submitted[key as keyof HuntConfig]));
       return applyHuntDelayUpdates({ ...saved, ...changes }, huntDelayUpdates(draft, submitted));
     });
+    return saved;
   };
   const saveConfig = async (config: HuntConfig) => {
     const saved = await api().request('hunt.saveConfig', { config, delayUpdates: huntDelayUpdates(config, savedConfig) });
-    applySaved(config, saved);
-    return saved;
+    return applySaved(config, saved);
   };
   const saveDelay = async (delayUpdate: HuntDelayUpdate) => {
     const saved = await api().request('hunt.saveConfig', { delayUpdate });
-    applySaved(savedConfig, saved);
-    return saved;
+    return applySaved(savedConfig, saved);
   };
   if (showRun) return <HuntRun key={task.runId} cfg={savedConfig} saveDelay={saveDelay} />;
   return <HuntConfigView cfg={cfg} savedConfig={savedConfig} setCfg={setCfg} dirty={JSON.stringify(cfg) !== JSON.stringify(savedConfig)} saveConfig={saveConfig} />;
 }
 
 // ════════════════════════════ 配置 ════════════════════════════
-function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: { cfg: HuntConfig; savedConfig: HuntConfig; setCfg: (c: HuntConfig) => void; dirty: boolean; saveConfig: (c: HuntConfig) => Promise<HuntConfig> }) {
+/** 显示并编辑定点草稿；保存失败时保留草稿，由页面提示。 */
+export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: { cfg: HuntConfig; savedConfig: HuntConfig; setCfg: (c: HuntConfig) => void; dirty: boolean; saveConfig: (c: HuntConfig) => Promise<HuntConfig> }) {
   const [preflight, setPreflight] = useState<PreflightItem[]>([]);
   const fix = useStore((s) => s.fixRequest);
   const otherTask = useStore((s) => s.activity.mode !== 'normal' || Boolean(s.task && s.task.status !== 'stopped'));
@@ -93,6 +95,15 @@ function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: { cfg: 
   const delay = huntDelay(cfg, starter, checkedConfig === cfg ? preflight.find((item) => item.id === 'delay')?.delay : undefined);
   const threshold = huntShinyThreshold(cfg, starter);
   const syncMode = cfg.syncMode ?? 'off';
+  // SPEC-09: 两种初始队首状态都搜索两张表，命中时可能需要切队首并用专用撞闪脚本。
+  const syncEnabled = !starter && (syncMode === 'sync' || syncMode === 'noSync');
+  const scriptSlots: [HuntScriptSlot, string, ScriptFile['category']][] = [
+    ['seed', '测种脚本', 'seed'],
+    ['advance', '过帧脚本', 'advance'],
+    ['shiny', '撞闪脚本', 'shiny'],
+    ['reverse', '捕捉反查脚本', 'reverse'],
+  ];
+  if (syncEnabled) scriptSlots.push(['sync_switch', '队首切换脚本', 'advance'], ['sync_shiny', '同步撞闪脚本', 'shiny']);
 
   // 配置或设备变化 → 请求后端重算启动检查
   useEffect(() => {
@@ -160,6 +171,7 @@ function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: { cfg: 
   };
 
   const slotMissing = (id: string) => byId(id)?.required && byId(id)?.status === 'missing';
+  const scriptStep = stepState([...scriptSlots.map(([slot]) => slot), 'starterScripts', 'transition', 'escape']);
 
   return (
     <div className="page">
@@ -193,20 +205,21 @@ function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: { cfg: 
               {!starter && (
                 <div className="fields">
                   <div className="field">
-                    <label htmlFor="hunt-sync-mode">首位精灵同步策略</label>
+                    <label htmlFor="hunt-sync-mode">队首同步策略</label>
                     <select className="sel" id="hunt-sync-mode" value={syncMode} onChange={(e) => set({ syncMode: e.target.value as HuntSyncMode })}>
                       <option value="off">关闭</option>
-                      <option value="noSync">首位普通精灵</option>
-                      <option value="sync">首位同步精灵</option>
+                      <option value="noSync">首位普通精灵（双表）</option>
+                      <option value="sync">首位同步精灵（双表）</option>
                     </select>
+                    {syncEnabled && <span className="hint">选择存档中的队首状态，重开后以此为准。</span>}
                   </div>
-                  {syncMode !== 'off' && <div className="field">
+                  {syncEnabled && <div className="field">
                     <label htmlFor="hunt-sync-nature">同步性格</label>
                     <select className="sel" id="hunt-sync-nature" value={cfg.syncNature ?? ''} onChange={(e) => set({ syncNature: e.target.value })}>
                       <option value="">选择同步性格</option>
                       {natureOptions().map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                     </select>
-                    <span className="hint">队伍中同步精灵的性格，独立于目标筛选。</span>
+                    <span className="hint">同步表按队首同步精灵的性格筛选，非同步表继续使用目标筛选中的性格。</span>
                   </div>}
                 </div>
               )}
@@ -253,30 +266,27 @@ function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: { cfg: 
           </section>
 
           {/* 3 脚本 */}
-          <section className={'step ' + (stepState(['seed', 'advance', 'shiny', 'escape']) === 'miss' ? 'missing' : '')}>
+          <section className={'step ' + (scriptStep === 'miss' ? 'missing' : '')}>
             <div className="step-h">
-              <span className={'step-n ' + stepState(['seed', 'advance', 'shiny', 'starterScripts', 'escape'])}>{stepState(['seed', 'advance', 'shiny', 'starterScripts', 'escape']) === 'ok' ? <I.check s={13} /> : 3}</span>
+              <span className={'step-n ' + scriptStep}>{scriptStep === 'ok' ? <I.check s={13} /> : 3}</span>
               <h3>脚本</h3>
-              <span className="summary">{starter ? '御三家全自动已绑定内置脚本' : '标「必需」的脚本取决于起点和循环方式'}</span>
+              <span className="summary">{starter ? '御三家全自动已绑定内置脚本' : '必需脚本随任务配置变化'}</span>
             </div>
             <div className="step-b col">
               {starter ? (
                 <div className="callout"><I.lock s={15} /><span>已绑定内置御三家测种与反查脚本（与脚本库 bdsp-starter-reverse 0.0.5 一致），无需过帧或撞闪脚本。在目标前固定 200 帧启用 Timeline，在目标前 delay 帧按 A → 上 → A 选择。</span></div>
               ) : (
                 <div className="slots">
-                  {([
-                    ['seed', '测种脚本', 'seed'],
-                    ['advance', '过帧脚本', 'advance'],
-                    ['shiny', '撞闪脚本', 'shiny'],
-                    ['reverse', '捕捉反查脚本', 'reverse'],
-                  ] as Array<[HuntScriptSlot, string, any]>).map(([slot, label, cat]) => {
+                  {scriptSlots.map(([slot, label, cat]) => {
                     const it = byId(slot);
-                    const missing = !!(it && it.required && it.status === 'missing');
+                    // SPEC-09: 启用同步的两种起始状态都必需，预检返回前也标明。
+                    const required = slot === 'sync_switch' || slot === 'sync_shiny' || it?.required;
+                    const missing = required && it?.status === 'missing';
                     return (
                       <div key={slot} className={'slot ' + (missing ? 'missing ' : '') + (focusSlot?.slot === slot ? 'focus' : '')} key-seq={focusSlot?.seq} data-slot={slot}>
                         <div className="lbl">
                           <b>{label}</b>
-                          {it?.required ? <span className={'tag ' + (missing ? 'warn' : 'req')}>{missing ? '缺少 · 必需' : '必需'}</span> : <span className="tag req">可选</span>}
+                          {required ? <span className={'tag ' + (missing ? 'warn' : 'req')}>{missing ? '缺少 · 必需' : '必需'}</span> : <span className="tag req">可选</span>}
                         </div>
                         <ScriptPicker value={cfg.scripts[slot]} onChange={(v) => setScript(slot, v)} category={cat} autoOpen={focusSlot?.slot === slot ? focusSlot.seq : undefined} testId={'pick-' + slot} missing={missing} />
                         {it?.why && <span className="why">{it.why}</span>}
@@ -286,13 +296,12 @@ function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: { cfg: 
                   })}
                 </div>
               )}
-              <button className="btn ghost sm" style={{ alignSelf: 'flex-start' }} onClick={() => setAdv(!adv)}>
-                <I.chevron s={13} style={{ transform: adv ? 'rotate(90deg)' : undefined }} />过场、逃跑续搜与录像
-              </button>
+              {!starter && <button className="btn ghost sm" style={{ alignSelf: 'flex-start' }} onClick={() => setAdv(!adv)} aria-expanded={adv}>
+                <I.chevron s={13} style={{ transform: adv ? 'rotate(90deg)' : undefined }} />过场与逃跑续搜
+              </button>}
               {adv && !starter && (
                 <div className="slots">
-                  <div className="slot"><div className="lbl"><b>过场脚本</b><span className="tag req">可选</span></div><ScriptPicker value={cfg.scripts.transition} onChange={(v) => setScript('transition', v)} category="transition" /><span className="why">剩余帧数超过过场预留（{fmtInt(cfg.transitionReserve)}）时运行</span></div>
-                  <div className="slot"><div className="lbl"><b>录像脚本</b><span className="tag req">可选</span></div><ScriptPicker value={cfg.scripts.record} onChange={(v) => setScript('record', v)} category="record" /><span className="why">判定出闪后发送 Capture 录像</span></div>
+                  <div className="slot"><div className="lbl"><b>过场脚本</b><span className="tag req">可选</span></div><ScriptPicker value={cfg.scripts.transition} onChange={(v) => setScript('transition', v)} category="transition" /><span className="why">{huntTransitionHint(cfg.transitionReserve)}</span></div>
                   <div className={'slot ' + (slotMissing('escape') ? 'missing ' : '') + (focusSlot?.slot === 'escape' ? 'focus' : '')}>
                     <div className="lbl"><label className="chk"><input type="checkbox" checked={cfg.escapeContinue} onChange={(e) => set({ escapeContinue: e.target.checked })} /><b>逃跑续搜</b></label>{cfg.escapeContinue && <span className={'tag ' + (slotMissing('escape') ? 'warn' : 'req')}>必需</span>}</div>
                     {cfg.escapeContinue && <ScriptPicker value={cfg.scripts.escape} onChange={(v) => setScript('escape', v)} category="escape" autoOpen={focusSlot?.slot === 'escape' ? focusSlot.seq : undefined} missing={slotMissing('escape')} />}
@@ -323,9 +332,17 @@ function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: { cfg: 
                   <NumInput key={starter ? 'starter' : 'ordinary'} id="hunt-shiny-threshold" value={threshold} min={starter ? 0.05 : 0} max={300} step={0.05} suffix="秒" onChange={(v) => set(starter ? { starterShinyThresholdSec: v } : { shinyThresholdSec: v })} />
                   <span className="hint">{threshold === 0 ? '自动 OCR 判闪已关闭。撞闪脚本和已配置的反查仍会执行。' : starter ? '「去吧/上吧」到战斗按钮的间隔超过阈值即判为出闪。' : '「出现了！」到「去吧/上吧」的间隔超过阈值即判为出闪。设为 0 可关闭自动判闪。'}</span>
                 </div>
+                {/* SPEC-20: 普通定点和御三家共用开关，出闪时由后端长按截图键 5 秒。 */}
+                <div className="field">
+                  <label className="chk" htmlFor="hunt-auto-record-on-shiny">
+                    <input id="hunt-auto-record-on-shiny" type="checkbox" checked={cfg.autoRecordOnShiny} onChange={(e) => set({ autoRecordOnShiny: e.target.checked })} />出闪自动录像
+                  </label>
+                  <span className="hint">出闪后长按截图键 5 秒，保存过去 30 秒的录像。</span>
+                </div>
                 {!starter && (
                   <>
-                    <div className="field"><label htmlFor="hunt-search-range">搜索范围</label><NumInput id="hunt-search-range" value={cfg.range} min={0} max={MAX_HUNT_SEARCH_RANGE} step={10000} suffix="帧" onChange={(v) => set({ range: Math.trunc(v) })} /><span className="hint">在本轮 Seed 中查找目标的帧范围</span></div>
+                    {/* SPEC-21: 每次校正都使用新的起点，范围表示向后搜索的帧数。 */}
+                    <div className="field"><label htmlFor="hunt-search-range">向后搜索范围（从当前帧起算）</label><NumInput id="hunt-search-range" value={cfg.range} min={0} max={MAX_HUNT_SEARCH_RANGE} step={10000} suffix="帧" onChange={(v) => set({ range: Math.trunc(v) })} /><span className="hint">每次校正后搜索 [当前帧, 当前帧 + 搜索范围]，含两端。</span></div>
                     <div className="field"><label htmlFor="hunt-reverse-window">反查窗口</label><NumInput id="hunt-reverse-window" value={cfg.reverseWindow ?? 500} min={0} max={MAX_HUNT_REVERSE_WINDOW} suffix="帧" onChange={(v) => set({ reverseWindow: Math.trunc(v) })} /><span className="hint">已配置捕捉反查脚本时使用</span></div>
                     <div className="field"><label>最大等待</label><NumInput value={cfg.maxWait} min={0} suffix="帧" onChange={(v) => set({ maxWait: v })} /><span className="hint">距目标小于此值时不再过帧</span></div>
                     <div className="field"><label>校正与补救</label><button className="sel" style={{ textAlign: 'left' }} onClick={() => setCorrOpen(true)}>上限 {fmtInt(cfg.correction.maxAdv)} · {cfg.correction.attempts} 次</button><span className="hint">失败后{cfg.correction.onFail === 'reseed' ? `重测 Seed（${cfg.correction.reseedAttempts} 次）` : '进入下一轮'}</span></div>
@@ -628,7 +645,7 @@ function CorrectionModal({ cfg, onChange, onClose }: { cfg: HuntConfig; onChange
         <div className="field"><label>普通校正最多尝试</label><NumInput value={c.attempts} min={1} max={10} suffix="次" onChange={(v) => setC({ ...c, attempts: v })} /></div>
         <div className="field"><label>连续失败后</label><Seg value={c.onFail} onChange={(v) => setC({ ...c, onFail: v })} options={[{ v: 'reseed', l: '重测 Seed，留在本轮' }, { v: 'nextRound', l: '直接进入下一轮' }]} /></div>
         {c.onFail === 'reseed' && <div className="field"><label>重测 Seed 最多</label><NumInput value={c.reseedAttempts} min={1} max={5} suffix="次" onChange={(v) => setC({ ...c, reseedAttempts: v })} /></div>}
-        <div className="field"><label>过场预留帧数</label><NumInput value={res} min={0} step={10000} suffix="帧" onChange={setRes} /><span className="hint">过场脚本运行后固定最多 2 次过场校正</span></div>
+        <div className="field"><label>过场预留帧数</label><NumInput value={res} min={0} step={10000} suffix="帧" onChange={setRes} /><span className="hint">{huntTransitionHint(res)}</span></div>
       </div>
     </Modal>
   );

@@ -14,7 +14,7 @@ interface Backend {
 桌面入口支持离线定点查询、个体值计算、视频和伊机控、脚本、手动测种与校正、Seed 配置、OCR、自动定点、御三家、自动 TID 与轮次记录。离线数值查询无需连接设备。自动流程启动前会检查与起点和任务相关的视频、伊机控、脚本和 OCR 区域。定点按目标选择 BD/SP，沿用默认 TID/SID `12345/54321`。
 
 - 桌面将条件组应用于原生定点行，保留命中的所有组。自动搜索候选上限为 20 万条。每轮冻结 delay，唯一反查匹配为星闪或方闪时结束整个任务。反查保护保留当前游戏画面，并将该候选附在停机记录上。
-- 自动 TID 使用原生 64 次眨眼测种，按六位 Display TID 匹配最早的 Adv。取名在 `targetAdv − delay` 触发，错过后记录原因并执行所选循环策略。Tauri 的 `ocrEnabled` 缺省为 `false`，取名后结果为 `done`，玩家人工核对。启用时后端返回 `verified`、`mismatch` 或 `unreadable`，前两者携带保留前导零的 `verifiedTid`，无法读取时保留现场并提示人工核对。
+- 自动 TID 使用原生 64 次眨眼测种，按六位 Display TID 匹配最早的 Adv。取名在 `targetAdv − delay` 触发，错过后记录原因并执行所选循环策略。搜索范围最高 1,000,000,000 帧。取名后结果为 `done`，保留现场供玩家人工核对（SPEC-22、SPEC-24）。
 - 窗口重载会恢复当前任务和最近轮次。记录与日志缓存在桌面会话内，可按运行和轮次查询并导出日志。
 
 - `static.generate` 返回 `jobId`，扫描范围包含首尾，因此 `extraAdv = 0` 仍扫描一帧。Offset 只作用于 RNG 起点。公共 `filter` 使用 AND，额外 `groups` 非空时还需命中至少一组。
@@ -52,6 +52,7 @@ interface Backend {
 **停机报告 `StopReport`** 包含 `runId`、`round`、`phase`（停在哪个阶段）、`code`（原因类型）、`title`/`detail`（中文说明）、`evidence[]`、`candidateIds[]` 和 `suggestions[]`。
 
 - `evidence[].compare = { measured, threshold, unit, higherMeans }`：前端据此画出对比条，例如「判闪间隔 4.71 秒，阈值 5 秒，超过阈值判为出闪」。
+- `deviceLost` 在任意页面打开停机提示，准备阶段第 0 轮也适用。提示展示 `detail` 原文中的故障和 HOME 清理信息，以及 `controllerNeutral` 回执（SPEC-06）。
 - `candidateIds`：与停机相关的候选。以反查保护为例，这里放唯一匹配的那个星闪或方闪个体。
 - 前端用 `records.candidates { runId, round, offset, limit }` 取本轮候选快照，并按 id 定位高亮。用 `logs.query { runId, round }` 取**只属于本轮**的日志。后端需要保存每轮的候选快照，至少保留到对应记录被删除。
 - 已定义的 `code`：`user`、`completed`、`shinyFound`、`reverseGuard`、`sameSeedNoCandidate`、`starterUnknown`、`starterShiny`、`deviceLost`、`scriptError`、`missedTrigger`。
@@ -101,8 +102,12 @@ interface Backend {
 - `round.started.summary.frozen.target`（`RoundFrozen.target`）：本轮开始时冻结的目标。运行中修改条件只影响下一轮。
 - TID 目标池仍是多个 Display TID，不受影响。
 - `hunt.getConfig` 和 `hunt.saveConfig` 均返回规范化的 `HuntConfig`，包括已迁移的两个判闪阈值（普通定点允许为 `0`）。前端保存成功后用回执同步草稿。
+- `autoRecordOnShiny` 缺省开启，由后端长按 Capture 录制。旧录像脚本槽会被忽略。普通定点的 `syncMode` 可为 `off`、`sync` 或 `noSync`，后两种指定重开时的首发，启用双表，使用 `scripts.sync_switch` 与 `scripts.sync_shiny`（SPEC-09、SPEC-20）。
 - 御三家的 `starterDelaysBySpecies` 以图鉴号为键。配置页发送 `hunt.saveConfig { config, starterDelayUpdates }`，物种更新表只包含草稿中实际修改的策略。`hunt.preflight` 中的 `delay` 项返回当前物种的有效策略和预计值。
 - 运行页发送 `hunt.saveConfig { delayUpdate: { species, starter, delay } }`，只修改对应的 Delay 配置。已冻结轮次继续使用其 `RoundFrozen.delay`，下一轮读取已保存的策略。
+
+- 判闪校准 `ocr.calibrateShiny` 返回 `{ intervalMs, suggestedThresholdSec, mode }`，建议值为实测秒数 × 1.2，需确认才写回相应模式的阈值。`ocr.testAll` 仅返回保存过的区域，只有测试能力页时才需要手柄翻页（SPEC-26、SPEC-27）。
+- `notify.startQqBinding`、`notify.getQqBinding`、`notify.cancelQqBinding` 返回绑定状态及验证码代次 `generation`、剩余秒数 `remainingSeconds`。面板打开或确认绑定后读取 `notify.getQqSettings`，仅显示绑定状态和附加群数量，不显示 OpenID 或密钥（SPEC-16）。
 
 ## 5b. Seed 配置的新增、编辑和眼睛画布
 
@@ -123,7 +128,8 @@ interface Backend {
 
 - `scripts.run` 从伊机控取得脚本专用控制权。纯按键脚本可以离线运行，搜图或依赖当前画面的 OCR 脚本在执行前检查视频。暂停、继续和停止通过 `script.state` 报告。可暂停脚本在暂停点保留执行位置、调用栈、循环进度和剩余等待。编辑后无法恢复当前位置时，`scripts.resume` 返回原因并保持暂停。
 - 通过原生脚本宿主执行的搜图、OCR 和扩展语法脚本会报告 `canPause: false`。停止脚本时释放该脚本持有的按键。录制由 `scripts.record` 管理，`script.recorded` 推送实际发送的手动输入与等待。
-- `capture.start` 使用已保存的识别配置。Seed 捕获需观测 40 次，小卡比兽测种需 64 次。`capture.correct` 使用输入 Seed 校正当前 Adv，通常需观测 7 次，1 PK NPC 模式需 20 次。通过 `capture.progress` 报告进度，通过 `capture.result` 报告结果或停止原因。
+- `capture.start` 使用已保存的识别配置。Seed 捕获需观测 40 次，小卡比兽测种需 64 次。`capture.correct` 使用输入 Seed 校正当前 Adv，手动范围固定为 0～1,000,000 帧，通常需观测 7 次，1 PK NPC 模式需 20 次。通过 `capture.progress` 报告进度，通过 `capture.result` 报告结果或停止原因。
+- 配置编辑器需先保存，再发送 `test: true` 的 `capture.start` 或 `capture.correct`。`capture.state` 和 `capture.lastSuccessfulSeed` 提供 `{ seed0, seed1, source }` 供过场试测及手动校正回填。`accepted` 继续表示手动走表锚点。`capture.warning` 上报保活告警（SPEC-15、SPEC-18、SPEC-25）。
 - `ocr.regions` 返回现有区域，未设置且没有默认位置的区域以零尺寸表示。`ocr.setRegion` 与 `ocr.test` 应传入画布显示的 `frameId` 和 `sourceId`。OCR 结果来自对应的原始像素裁剪，视频源变更时要刷新区域和测试结果。
 
 ## 5d. 搜图标签（.IL）

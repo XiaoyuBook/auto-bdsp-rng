@@ -109,20 +109,20 @@ describe('定点任务配置', () => {
 });
 
 describe('通知渠道', () => {
-  it('独立保存系统和 QQ 设置，绑定后报告测试结果', async () => {
+  it.each(['user', 'group'] as const)('样例不会伪造 %s 绑定码或绑定结果', async (kind) => {
     const now = vi.spyOn(Date, 'now');
     const backend = new SampleBackend();
     await backend.request('notify.saveSettings', { enabled: true });
-    const { hasSecret: _, userBound: _user, groupBound: _group, ...settings } = await backend.request('notify.getQqSettings', {});
+    const { hasSecret: _, userBound: _user, groupBound: _group, groupOpenidCount: _count, ...settings } = await backend.request('notify.getQqSettings', {});
     const saved = await backend.request('notify.saveQqSettings', { ...settings, appId: 'example', secret: 'test-value' });
     expect(saved.hasSecret).toBe(true);
     expect(saved).not.toHaveProperty('secret');
-    expect(await backend.request('notify.testQq', {})).toMatchObject({ ok: false, error: expect.any(String) });
-    now.mockReturnValue(10_000);
-    expect(await backend.request('notify.startQqBinding', { kind: 'user' })).toMatchObject({ status: 'waiting', code: expect.any(String) });
-    now.mockReturnValue(15_000);
-    expect(await backend.request('notify.getQqBinding', {})).toMatchObject({ status: 'bound' });
-    expect(await backend.request('notify.testQq', {})).toMatchObject({ ok: true, deliveries: [{ kind: 'user', ok: true }] });
+    const binding = await backend.request('notify.startQqBinding', { kind });
+    expect(binding).toMatchObject({ ok: false, status: 'failed', remainingSeconds: 0 });
+    expect(binding.code).toBeUndefined();
+    now.mockReturnValue(Date.now() + 10_000);
+    expect((await backend.request('notify.getQqBinding', {})).status).not.toBe('bound');
+    expect(await backend.request('notify.getQqSettings', {})).toMatchObject({ userBound: false, groupBound: false, groupOpenidCount: 0 });
     expect(await backend.request('notify.getSettings', {})).toEqual({ enabled: true });
   });
 

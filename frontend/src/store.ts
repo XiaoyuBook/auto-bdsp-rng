@@ -1,7 +1,7 @@
 import { useSyncExternalStore, useRef, useCallback } from 'react';
 import { errorText } from './lib/frames';
 import type {
-  ActivitySnapshot, LogSettings, SearchSnapshot, PreflightResult, AcceptedCapture, CaptureLive, CaptureMode, CaptureResult, ControllerKeyboard, ControllerOutput, Preferences, UpdateStatus, Backend, BackendEvent, Candidate, Devices, FixAction, LogEntry, LoopMode, NamingResult, Phase, PreflightItem,
+  ActivitySnapshot, LogSettings, SearchSnapshot, PreflightResult, AcceptedCapture, LastSuccessfulSeed, CaptureLive, CaptureMode, CaptureResult, ControllerKeyboard, ControllerOutput, Preferences, UpdateStatus, Backend, BackendEvent, Candidate, Devices, FixAction, LogEntry, LoopMode, NamingResult, Phase, PreflightItem,
   PreviewFrame, Progress, Rect, RoundSummary, ScriptRunState, SeedConfig, StartPoint, VideoState, StopReport, TaskKind, TemplateDraft, TimelineItem, VideoOverlay,
 } from './contract/types';
 
@@ -113,6 +113,9 @@ export interface AppState {
   captureResult: (CaptureResult & { at: number }) | null;
   captureTestResult: (CaptureResult & { at: number }) | null;
   acceptedCapture: AcceptedCapture | null;
+  lastSuccessfulSeed: LastSuccessfulSeed | null;
+  captureWarning: Extract<BackendEvent, { type: 'capture.warning' }> | null;
+  deviceFault: StopReport | null;
   captureLive: CaptureLive | null;
   preferences: Preferences | null;
   controllerKeyboard: ControllerKeyboard | null;
@@ -163,6 +166,9 @@ const initial: AppState = {
   captureResult: null,
   captureTestResult: null,
   acceptedCapture: null,
+  lastSuccessfulSeed: null,
+  captureWarning: null,
+  deviceFault: null,
   captureLive: null,
   preferences: null,
   controllerKeyboard: null,
@@ -689,8 +695,10 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
     }
     case 'run.stopped': {
       const t = s.task;
-      if (!t || t.runId !== e.report.runId) return {};
-      return { task: { ...t, status: 'stopped', report: e.report, progress: undefined, phase: 'idle' } };
+      // SPEC-06: 准备阶段（第 0 轮）可能没有本地任务，设备故障也必须全局显示。
+      const fault = e.report.code === 'deviceLost' ? { deviceFault: e.report } : {};
+      if (!t || t.runId !== e.report.runId) return fault;
+      return { ...fault, task: { ...t, status: 'stopped', report: e.report, progress: undefined, phase: 'idle' } };
     }
     case 'capture.progress': {
       const capture = { done: e.done, total: e.total, mode: e.mode, test: e.test };
@@ -700,8 +708,14 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
         return { task: { ...t, capture } };
       }
       if (s.sample && t?.status === 'running' && t.phase === 'capture') return { task: { ...t, capture } };
-      return { capture };
+      return { capture, ...(s.capture ? {} : { captureWarning: null }) };
     }
+    case 'capture.warning':
+      // SPEC-18: 保活失败只告警，继续采样，原文也由后端写入日志。
+      return { captureWarning: e };
+    case 'capture.lastSuccessfulSeed':
+      // SPEC-15: 自动流程和试测回填共用结果，但不会改动手动走表锚点。
+      return { lastSuccessfulSeed: e.lastSuccessfulSeed };
     case 'capture.result': {
       const result = { ...e, at: Date.now() };
       if (e.test) return { captureTestResult: result, capture: null };
@@ -725,6 +739,17 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       return {};
   }
   return {};
+}
+
+/** SPEC-15: 窗口挂载时补齐已保存的 Seed 与实时锚点；快照不能盖过请求期间的新事件。 */
+export async function refreshCaptureState(active: () => boolean) {
+  const before = getState();
+  const { accepted, lastSuccessfulSeed } = await api().request('capture.state', {});
+  if (!active()) return;
+  setState((s) => ({
+    ...(accepted && s.acceptedCapture === before.acceptedCapture ? { acceptedCapture: accepted } : {}),
+    ...(lastSuccessfulSeed && s.lastSuccessfulSeed === before.lastSuccessfulSeed ? { lastSuccessfulSeed } : {}),
+  }));
 }
 
 export function connectBackend(b: Backend, { mainTauriWindow = false } = {}) {

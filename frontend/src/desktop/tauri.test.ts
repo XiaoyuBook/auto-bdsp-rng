@@ -212,18 +212,18 @@ describe('Tauri 宿主适配器', () => {
     expect(h.invoke).not.toHaveBeenCalled();
   });
 
-  it('使用按需预览协议并给旧 TID 配置补齐关闭默认值', async () => {
+  it('使用按需预览协议并保留自动 TID 配置原样', async () => {
     const h = host();
     const frame = { frameId: 40, sourceId: '17', ts: 10, sourceWidth: 1920, sourceHeight: 1080 };
     const tid: TidConfig = { targets: [], seedConfigId: 'tid.json', range: 100, delay: 0, start: 'capture', loop: { kind: 'once' }, scripts: {} };
     h.invoke.mockResolvedValueOnce(synthetic).mockResolvedValueOnce(frame).mockResolvedValueOnce({ draftId: '2' })
-      .mockResolvedValueOnce(tid).mockResolvedValueOnce({ ...tid, ocrEnabled: true });
+      .mockResolvedValueOnce(tid);
     const backend = new TauriBackend(h.runtime);
     expect((await backend.request('devices.list', {})).video.previewUrl).toBe('http://bdsp-preview.localhost/live/17');
     expect((await backend.request('devices.captureSnapshot', {})).url).toBe('http://bdsp-preview.localhost/pinned/17/40');
     expect((await backend.request('config.captureTemplate', { configId: starter.id, rect: starter.roi, frameId: 40, sourceId: '17' })).url).toBe('http://bdsp-preview.localhost/draft/2');
-    expect((await backend.request('tid.getConfig', {})).ocrEnabled).toBe(false);
-    expect((await backend.request('tid.getConfig', {})).ocrEnabled).toBe(true);
+    // SPEC-24: IPC 适配器不再为自动 TID 添加额外的屏幕核对设置。
+    expect(await backend.request('tid.getConfig', {})).toEqual(tid);
   });
 
   it('御三家可截取模板，显式锁定的字段只读', async () => {

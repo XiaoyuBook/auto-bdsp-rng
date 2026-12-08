@@ -1,4 +1,24 @@
 import type { DelayStrategy, HuntConfig, HuntDelay, HuntDelayUpdate, StarterDelaysBySpecies } from '../contract/types';
+import { fmtInt } from './format';
+
+type HuntConfigInput = Omit<HuntConfig, 'autoRecordOnShiny' | 'scripts'> & {
+  autoRecordOnShiny?: boolean;
+  scripts: HuntConfig['scripts'] & { record?: unknown };
+};
+
+/** 读取配置时整理历史字段，不修改传入的草稿。 */
+export function normalizeHuntConfig(config: HuntConfigInput): HuntConfig {
+  // SPEC-20: 内建录像不读取历史槽位，忽略任何旧路径值；未保存开关的旧配置默认开启。
+  const { record: _legacyRecord, ...scripts } = config.scripts;
+  return { ...config, autoRecordOnShiny: config.autoRecordOnShiny ?? true, scripts };
+}
+
+/** 预留量单位为 RNG 帧，返回过场边界说明。 */
+export function huntTransitionHint(reserve: number): string {
+  // SPEC-02: 高速过帧先逼近预留边界，进到边界内才切过场，避免过头。
+  if (reserve === 0) return '过场预留为 0 时禁用过场，按普通过帧处理。';
+  return `已选过场脚本且尚未过场时，剩余帧数大于预留（${fmtInt(reserve)} 帧），先过帧推进「剩余帧数 − 预留帧数」，正常校正后再比较；小于或等于预留时运行过场脚本，再做过场校正。`;
+}
 
 export const STARTER_DELAY_LIMIT = 78;
 export const MAX_HUNT_DELAY = 2_147_483_647;

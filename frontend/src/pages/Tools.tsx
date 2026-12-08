@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import type { OcrRegion, PreviewFrame, Rect, ScriptFile } from '../contract/types';
-import { api, getState, navigate, openVirtualPad, showRecordingPad, setState, setUi, takeRecordedLines, toast, useStore, shallow } from '../store';
+import type { Commands, OcrRegion, PreviewFrame, Rect, ScriptFile } from '../contract/types';
+import { isStarter } from '../data/game';
+import { api, navigate, openVirtualPad, showRecordingPad, setUi, takeRecordedLines, toast, useStore, shallow } from '../store';
 import { I, Spinner } from '../ui/icons';
 import { Modal, Seed, Seg } from '../ui/common';
 import { VideoStage, type StageHandle } from '../ui/VideoStage';
@@ -13,9 +14,9 @@ import { isTauri } from '../desktop/backend';
 
 // ════════════════ 测种与校正 ════════════════
 export function CapturePage() {
-  const { capture, result, accepted, live, devices, overlay, connected } = useStore((s) => ({
+  const { capture, result, accepted, recent, warning, live, devices, overlay } = useStore((s) => ({
     capture: s.capture, result: s.captureResult, accepted: s.acceptedCapture,
-    live: s.captureLive, devices: s.devices, overlay: s.overlay, connected: s.connected,
+    recent: s.lastSuccessfulSeed, warning: s.captureWarning, live: s.captureLive, devices: s.devices, overlay: s.overlay,
   }), shallow);
   const task = useStore((s) => s.task);
   const cfgs = useSeedConfigs();
@@ -27,24 +28,16 @@ export function CapturePage() {
     setError('');
     try { await run(); } catch (err) { setError(errorText(err)); } finally { setPending(false); }
   };
-  useEffect(() => {
-    if (!connected) return;
-    let active = true;
-    const before = getState().acceptedCapture;
-    api().request('capture.state', {}).then(({ accepted }) => {
-      if (active && accepted) setState((state) => state.acceptedCapture === before ? { acceptedCapture: accepted } : {});
-    }).catch((err: unknown) => { if (active) setError(errorText(err)); });
-    return () => { active = false; };
-  }, [connected]);
   const [seed0, setS0] = useState('');
   const [seed1, setS1] = useState('');
   const [npc, setNpc] = useState<'normal' | 'onePkNpc'>('normal');
-  useEffect(() => {
-    if (accepted) {
-      setS0(accepted.seed0);
-      setS1(accepted.seed1);
+  // SPEC-15: 共用回填值适用于手动校正；实时活帧继续使用独立测量锚点。
+  const fillRecent = () => {
+    if (recent) {
+      setS0(recent.seed0);
+      setS1(recent.seed1);
     }
-  }, [accepted]);
+  };
   const cfg = cfgs.find((c) => c.id === cfgId);
   useEffect(() => {
     if (!cfg && cfgs.length) setCfgId(cfgs.find((c) => c.kind === 'normal')?.id ?? cfgs[0].id);
@@ -63,6 +56,7 @@ export function CapturePage() {
     <div className="page">
       <div className="page-h"><h1>测种与校正</h1><span className="sub">手动捕获 Seed、TID/SID 测种和校正当前位置。捕获的 Seed 可以用于定点数据查询。</span></div>
       {error && <div className="callout warn" role="alert" style={{ marginBottom: 12 }}>{error}</div>}
+      {warning && !warning.test && <div className="callout warn" role="status" style={{ marginBottom: 12 }}>{warning.message}</div>}
       {busyTask && <div className="callout warn" style={{ marginBottom: 12 }}><I.warn s={14} />自动任务正在使用视频源与伊机控，手动测种暂不可用。</div>}
       <div className="capture-stack">
         <div className="card">
@@ -103,13 +97,23 @@ export function CapturePage() {
             <div className="field"><label>Seed0</label><input className="inp mono" value={seed0} onChange={(e) => setS0(e.target.value.toUpperCase())} placeholder="16 位十六进制" /></div>
             <div className="field"><label>Seed1</label><input className="inp mono" value={seed1} onChange={(e) => setS1(e.target.value.toUpperCase())} placeholder="16 位十六进制" /></div>
             <div className="field"><label>场景</label><Seg value={npc} onChange={setNpc} options={[{ v: 'normal', l: '普通' }, { v: 'onePkNpc', l: '1 PK NPC（noisy）' }]} /></div>
-            <button className="btn" disabled={startDisabled || !validSeeds || !!capture} onClick={() => act(() => api().request('capture.correct', { configId: cfgId, seed0: normSeed(seed0), seed1: normSeed(seed1), maxAdv: 1_000_000, npcMode: npc }))}>开始校正</button>
+            {/* SPEC-25: 无提示手动校正固定覆盖 0～1,000,000，范围由网关决定。 */}
+            <div className="row wrap">
+              <button className="btn" disabled={!recent || !!capture || pending} onClick={fillRecent}>回填最近成功 Seed</button>
+              <button className="btn" disabled={startDisabled || !validSeeds || !!capture} onClick={() => act(() => api().request('capture.correct', { configId: cfgId, seed0: normSeed(seed0), seed1: normSeed(seed1), npcMode: npc }))}>开始校正</button>
+            </div>
             {seed0 && <div className="dim" style={{ fontSize: 12 }}>当前 Seed：<Seed v={seed0} label="Seed0" /> <Seed v={seed1} label="Seed1" /></div>}
           </div>
         </div>
         <div className="capture-status-grid">
           <div className="card">
-            <div className="card-h"><h3>最近成功测种或校正</h3></div>
+            <div className="card-h"><h3>最近成功 Seed</h3></div>
+            <div className="card-b col" style={{ gap: 8 }}>
+              {recent ? <div className="row wrap"><Seed v={recent.seed0} label="Seed0" /><Seed v={recent.seed1} label="Seed1" /><span className="tag">{({ probe: '配置试测', manual: '手动测种', hunt: '自动定点', starter: '御三家托管', tid: '自动 TID' })[recent.source]}</span></div> : <span className="dim">暂无成功 Seed</span>}
+            </div>
+          </div>
+          <div className="card">
+            <div className="card-h"><h3>手动走表锚点</h3></div>
             <div className="card-b col" style={{ gap: 8 }}>
               {accepted ? <>
                 <div className="row wrap"><b>Adv {fmtInt(accepted.adv)}</b><Seed v={accepted.seed0} label="Seed0" /><Seed v={accepted.seed1} label="Seed1" /></div>
@@ -327,12 +331,12 @@ export function OcrPage() {
   const video = useStore((s) => s.devices.video);
   const videoConnected = video.status === 'connected';
   const controller = useStore((s) => s.devices.easycon.status);
-  const [starterShiny, setStarterShiny] = useState(false);
-  const [shinyInterval, setShinyInterval] = useState<number | null>(null);
+  const [starterShiny, setStarterShiny] = useState<boolean | null>(null);
+  const [calibration, setCalibration] = useState<Commands['ocr.calibrateShiny']['res'] | null>(null);
   const nav = useStore((s) => s.nav);
   const [regions, setRegions] = useState<OcrRegion[]>([]);
   const [sel, setSel] = useState('nature');
-  const [group, setGroup] = useState<OcrRegion['group']>('pokemon');
+  const [group, setGroup] = useState<'pokemon' | 'shiny'>('pokemon');
   const [draft, setDraft] = useState<{ id: string; rect: Rect } | null>(null);
   const pin = useRef<Promise<void> | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -350,11 +354,27 @@ export function OcrPage() {
   }, [connected, videoConnected, video.sourceId, video.sourceWidth, video.sourceHeight]);
   useEffect(() => {
     const region = regions.find((item) => item.id === nav.params?.region);
-    if (region) {
+    if (region?.group === 'pokemon' || region?.group === 'shiny') {
       setSel(region.id);
       setGroup(region.group);
     }
   }, [nav.seq, regions.length]);
+  useEffect(() => {
+    if (!connected || group !== 'shiny') return;
+    let active = true;
+    setStarterShiny(null);
+    setCalibration(null);
+    // SPEC-26: 打开校准时按已保存物种判断默认模式，迟到的配置不能覆盖手动选择。
+    api().request('hunt.getConfig', {}).then(({ target }) => {
+      if (active) setStarterShiny((current) => current ?? isStarter(target.species));
+    }).catch((err: unknown) => {
+      if (active) {
+        setStarterShiny((current) => current ?? false);
+        setError(errorText(err));
+      }
+    });
+    return () => { active = false; };
+  }, [connected, group]);
 
   const cur = regions.find((r) => r.id === sel);
   const list = regions.filter((r) => r.group === group);
@@ -401,10 +421,21 @@ export function OcrPage() {
   const calibrate = () => {
     const origin = stage.current?.displayedFrame();
     if (!origin) { setError('等待当前视频画面显示后再校准。'); return; }
+    if (starterShiny === null) return;
     return act('shiny-interval', '请重新校准。', async () => {
-      setShinyInterval(null);
-      const { intervalMs } = await api().request('ocr.calibrateShiny', { ...frameIdentity(origin), starter: starterShiny });
-      setShinyInterval(intervalMs);
+      setCalibration(null);
+      setCalibration(await api().request('ocr.calibrateShiny', { ...frameIdentity(origin), starter: starterShiny }));
+    });
+  };
+  const applyCalibration = () => {
+    if (!calibration) return;
+    return act('shiny-apply', '请重新应用建议阈值。', async () => {
+      // SPEC-26: 按本次实测的模式写入原精度秒数，保留确认时其他已保存的设置。
+      const config = await api().request('hunt.getConfig', {});
+      const key = calibration.mode === 'starter' ? 'starterShinyThresholdSec' : 'shinyThresholdSec';
+      await api().request('hunt.saveConfig', { config: { ...config, [key]: calibration.suggestedThresholdSec }, delayUpdates: [] });
+      setCalibration(null);
+      toast('已更新定点判闪阈值', 'good');
     });
   };
   const cancel = () => api().request('ocr.cancel', {}).catch((err: unknown) => setError(errorText(err)));
@@ -414,11 +445,17 @@ export function OcrPage() {
     label: (hasArea(r.rect) || draft?.id === r.id) ? r.label : undefined,
     editable: r.id === sel && !busy, dashed: r.id !== sel,
   }));
-  const canTestAll = controller === 'connected' && list.some((region) => hasArea(region.rect));
+  // SPEC-27: 默认框仅供参考。单独识别笔记不需要伊机控，只有已保存的能力框需要翻页。
+  const savedRegions = list.filter((region) => !region.isDefault && hasArea(region.rect));
+  const needsTurn = savedRegions.some(({ id }) => id !== 'nature' && id !== 'characteristic');
+  const canTestAll = savedRegions.length > 0 && (!needsTurn || controller === 'connected');
+  const testAllHint = !savedRegions.length ? '请先框选并保存至少 1 个区域' : needsTurn
+    ? controller === 'connected' ? '从笔记页开始，翻页后识别已保存的能力框' : '自动翻到能力页需要连接伊机控'
+    : '识别已保存的笔记框';
   return (
     <div className="page wide" style={{ height: '100%', display: 'flex', flexDirection: 'column', paddingBottom: 12 }}>
       <div className="page-h"><h1>OCR 区域</h1><span className="sub">在画面上修改识别区域，松开后自动保存。</span><span className="sp" />
-        <Seg value={group} onChange={(next) => { setGroup(next); setSel(regions.find((r) => r.group === next)?.id ?? ''); setDraft(null); }} options={[{ v: 'pokemon', l: '宝可梦信息' }, { v: 'shiny', l: '判闪计时' }, { v: 'tid', l: 'TID' }]} />
+        <Seg<'pokemon' | 'shiny'> value={group} onChange={(next) => { setGroup(next); setSel(regions.find((r) => r.group === next)?.id ?? ''); setDraft(null); }} options={[{ v: 'pokemon', l: '宝可梦信息' }, { v: 'shiny', l: '判闪计时' }]} />
       </div>
       {error && <div className="callout warn" role="alert" style={{ marginBottom: 8 }}>{error}</div>}
       <div className="ocr-workspace">
@@ -442,12 +479,15 @@ export function OcrPage() {
         </div>
         <div className="card" style={{ display: 'flex', flexDirection: 'column', minHeight: 0 }}>
           <div className="card-h row wrap"><h3>区域</h3><span className="sp" />
-            {group === 'pokemon' && <button className="btn xs" disabled={!frame || !!busy || !canTestAll} title={controller === 'connected' ? '识别第一页，按右翻页，再读取六项能力值' : '翻页需要连接伊机控'} onClick={() => test('*')}>{busy === '*' && <Spinner s={11} />}测试全部</button>}
-            {group === 'shiny' && <button className="btn xs" disabled={!frame || !!busy} onClick={calibrate}>{busy === 'shiny-interval' && <Spinner s={11} />}校准闪光间隔</button>}
-            {busy && (busy === '*' || busy === 'shiny-interval' || regions.some((region) => region.id === busy && region.group === 'tid')) && <button className="btn xs danger" onClick={cancel}>取消识别</button>}
+            {group === 'pokemon' && <button className="btn xs" disabled={!frame || !!busy || !canTestAll} title={testAllHint} onClick={() => test('*')}>{busy === '*' && <Spinner s={11} />}测试全部</button>}
+            {group === 'shiny' && <button className="btn xs" disabled={!frame || !!busy || starterShiny === null} onClick={calibrate}>{busy === 'shiny-interval' && <Spinner s={11} />}校准闪光间隔</button>}
+            {(busy === '*' || busy === 'shiny-interval') && <button className="btn xs danger" onClick={cancel}>取消识别</button>}
           </div>
-          {group === 'shiny' && <label className="chk" style={{ padding: '8px 10px' }}><input type="checkbox" checked={starterShiny} disabled={!!busy} onChange={(event) => { setStarterShiny(event.target.checked); setShinyInterval(null); }} />校准御三家闪光间隔</label>}
-          {group === 'shiny' && shinyInterval !== null && <div className="callout" role="status">实测闪光间隔 {(shinyInterval / 1000).toFixed(3)} 秒</div>}
+          {group === 'shiny' && <label className="chk" style={{ padding: '8px 10px' }}><input type="checkbox" checked={starterShiny === true} disabled={!!busy} onChange={(event) => { setStarterShiny(event.target.checked); setCalibration(null); }} />校准御三家闪光间隔</label>}
+          {group === 'shiny' && calibration && <div className="callout row wrap" role="status">
+            <span>实测闪光间隔 {(calibration.intervalMs / 1000).toFixed(3)} 秒 · 建议判闪阈值 {calibration.suggestedThresholdSec.toFixed(3)} 秒</span>
+            <button className="btn xs" disabled={!!busy} onClick={applyCalibration}>应用建议阈值</button>
+          </div>}
           <div className="list" style={{ overflow: 'auto', padding: 6 }}>
             {list.map((r) => (
               <div key={r.id} className={'list-i ' + (r.id === sel ? 'on' : '')} onClick={() => { if (!busy) setSel(r.id); }} style={{ flexDirection: 'column', alignItems: 'stretch', gap: 3 }}>
