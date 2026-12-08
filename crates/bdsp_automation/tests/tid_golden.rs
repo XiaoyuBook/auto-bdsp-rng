@@ -14,21 +14,17 @@ use bdsp_actions::{
     blink::{BlinkCaptureConfig, BlinkEntryMode, EyeTemplate},
     controller_port::{ControllerPort, MockEasyConTransport, SwitchButton},
     video_hub::{
-        CaptureSource, FrameHub, LatestFrameHub, PixelFormat, PlaneLayout, RawFrame, RectPx,
-        VideoError,
+        CaptureSource, FrameHub, LatestFrameHub, PixelFormat, PlaneLayout, RawFrame, VideoError,
         synthetic::{Fault, SyntheticSource},
     },
-    vision_ops::{
-        ocr::{MockOcrEngine, OcrEngine, OcrPath},
-        pixel::{GrayImage, Rect},
-    },
+    vision_ops::pixel::{GrayImage, Rect},
 };
 use bdsp_automation::{
     ports::{AutomationContext, AutomationSink, NamingResultWire, NamingStatus, WorkflowEvent},
     scripts::FrozenScript,
-    tid::{TidRunFrozen, TidRunner, TidVerification},
+    tid::{TidRunFrozen, TidRunner},
 };
-use bdsp_config_store::configs::{LoopMode, StartPoint, TidConfig};
+use bdsp_config_store::configs::{StartPoint, TidConfig};
 use bdsp_ledger::{Phase, RoundKey, RunLedger, StopCode, StopReport, TableSource};
 use bdsp_rng::prng::{SeedPair64, Xorshift128};
 use ecs_runtime::ScriptBundle;
@@ -68,7 +64,6 @@ struct Replay {
     capture_started_ms: std::sync::atomic::AtomicU64,
     next_seq: std::sync::atomic::AtomicU64,
     latest_calls: AtomicUsize,
-    fresh_screen: AtomicBool,
 }
 
 impl Replay {
@@ -87,12 +82,10 @@ impl Replay {
             capture_started_ms: std::sync::atomic::AtomicU64::new(0),
             next_seq: std::sync::atomic::AtomicU64::new(1),
             latest_calls: AtomicUsize::new(0),
-            fresh_screen: AtomicBool::new(false),
         }
     }
 
     fn restart_capture(&self) {
-        self.fresh_screen.store(false, Ordering::Relaxed);
         self.capture_started_ms
             .store(self.clock.now_ms(), Ordering::Relaxed);
         self.cursor.store(0, Ordering::Relaxed);
@@ -134,12 +127,6 @@ impl FrameHub for Replay {
 
     fn latest(&self, generation: u64) -> Result<Arc<RawFrame>, VideoError> {
         self.latest_calls.fetch_add(1, Ordering::Relaxed);
-        if self.fresh_screen.load(Ordering::Relaxed) {
-            return Ok(Arc::new(RawFrame {
-                captured_at_ms: self.clock.now_ms(),
-                ..self.frame.clone()
-            }));
-        }
         self.hub.latest(generation)
     }
 }
@@ -152,7 +139,6 @@ struct Events {
     prepare_lag: u64,
     sleep_lag: AtomicBool,
     waiting: AtomicBool,
-    allow_fresh_screen: bool,
     before_naming_writes: AtomicUsize,
     before_naming_reads: AtomicUsize,
 }
@@ -160,9 +146,6 @@ struct Events {
 impl AutomationSink for Events {
     fn on_event(&self, event: WorkflowEvent) {
         match &event {
-            WorkflowEvent::RoundStarted { .. } => {
-                self.replay.fresh_screen.store(false, Ordering::Relaxed);
-            }
             WorkflowEvent::CaptureProgress { done: 0, .. } => self.replay.restart_capture(),
             WorkflowEvent::TidRowsPublished { .. } => {
                 self.before_naming_writes
@@ -188,11 +171,6 @@ impl AutomationSink for Events {
                     .clock
                     .advance_by(Duration::from_millis(self.prepare_lag));
             }
-            WorkflowEvent::PhaseChanged {
-                phase: Phase::Ocr, ..
-            } if self.allow_fresh_screen => {
-                self.replay.fresh_screen.store(true, Ordering::Relaxed);
-            }
             _ => {}
         }
         self.events.lock().unwrap().push(event);
@@ -206,17 +184,10 @@ struct ReplayResult {
     naming: Vec<NamingResultWire>,
     serial_since_search: Vec<Vec<u8>>,
     reads_since_search: usize,
-    reads_ocr: usize,
-    seed_restarts: usize,
     ledger: RunLedger,
 }
 
-fn run(
-    options: &Value,
-    config: TidConfig,
-    screen: Option<&str>,
-    missing_frame: bool,
-) -> ReplayResult {
+fn run(options: &Value, config: TidConfig) -> ReplayResult {
     let clock = Arc::new(VirtualClock::default());
     let replay = Arc::new(Replay::new(Arc::clone(&clock)));
     replay.publish_due();
@@ -239,7 +210,6 @@ fn run(
         prepare_lag: lag("prepareLag"),
         sleep_lag: AtomicBool::new(lag("sleepLag") != 0),
         waiting: AtomicBool::new(false),
-        allow_fresh_screen: !missing_frame,
         before_naming_writes: AtomicUsize::new(0),
         before_naming_reads: AtomicUsize::new(0),
     };
@@ -251,15 +221,6 @@ fn run(
         }
         replay.publish_due();
     };
-    let reads_ocr = Arc::new(AtomicUsize::new(0));
-    let reads = reads_ocr.clone();
-    let text = screen.unwrap_or_default().to_owned();
-    let ocr: Arc<dyn OcrEngine> = Arc::new(MockOcrEngine::new(move |_, path| {
-        if path == OcrPath::RecOnly {
-            reads.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok((text.clone(), 0.99))
-    }));
     let hub: Arc<dyn FrameHub> = replay.clone();
     let runtime_clock: Arc<dyn Clock> = clock.clone();
     let ledger = RunLedger::new();
@@ -273,7 +234,7 @@ fn run(
         expected_video_gen: replay.hub.generation(),
         controller: &controller,
         expected_controller_gen: controller.output().connection_generation,
-        ocr: Some(&ocr),
+        ocr: None,
         ledger: &ledger,
         sink: &sink,
         sleeper: Some(&sleeper),
@@ -295,12 +256,6 @@ fn run(
         },
         Some(FrozenScript::compile(&ScriptBundle::standalone("seed.ecs", "B 100\n")).unwrap()),
         FrozenScript::compile(&ScriptBundle::standalone("name.ecs", text)).unwrap(),
-        Some(TidVerification::new(RectPx {
-            x: 0,
-            y: 0,
-            w: 2,
-            h: 2,
-        })),
     )
     .unwrap();
     let report = TidRunner.run(&context, &frozen).unwrap();
@@ -313,11 +268,6 @@ fn run(
             .count(),
         6 * report.key.round as usize
     );
-    let seed_restarts = mock
-        .reports()
-        .iter()
-        .filter(|r| r.buttons == [SwitchButton::B])
-        .count();
     let naming = sink
         .events
         .into_inner()
@@ -337,8 +287,6 @@ fn run(
         naming,
         serial_since_search,
         reads_since_search,
-        reads_ocr: reads_ocr.load(Ordering::Relaxed),
-        seed_restarts,
         ledger,
     }
 }
@@ -363,7 +311,7 @@ fn naming_replays_all_four_late_paths_and_reports_no_input_after_fence() {
     assert_eq!(fixture["namingFirstAction"], "Down A");
     for case in fixture["tidTiming"].as_array().unwrap() {
         let options = &case["options"];
-        let result = run(options, config(vec![65_781, 573_924]), None, false);
+        let result = run(options, config(vec![65_781, 573_924]));
         let [event] = result.naming.as_slice() else {
             panic!("missing naming event: {:?}", result.report);
         };
@@ -414,109 +362,4 @@ fn naming_replays_all_four_late_paths_and_reports_no_input_after_fence() {
             _ => unreachable!(),
         }
     }
-}
-
-#[test]
-fn screen_ocr_matches_golden_and_unreadable_keeps_scene() {
-    let fixture = golden();
-    let contract = &fixture["tidScreenVerification"];
-    let target = contract["targetDisplayTid"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    for case in contract["cases"].as_array().unwrap() {
-        let mut config = config(vec![target]);
-        config.ocr_enabled = case["enabled"].as_bool().unwrap();
-        if case["expected"] == "manualVerificationPreserveScene" {
-            config.loop_mode = LoopMode::Count { count: 2 };
-        }
-        let result = run(&Value::Null, config, case["read"].as_str(), false);
-        let [event] = result.naming.as_slice() else {
-            panic!("missing naming event: {:?}", result.report);
-        };
-        assert_eq!(result.reads_ocr, case["reads"].as_u64().unwrap() as usize);
-        assert_eq!(event.verified_tid.as_deref(), case["read"].as_str());
-        let row = result.ledger.snapshot();
-        let row = row.round(&result.report.key).unwrap();
-        match case["expected"].as_str().unwrap() {
-            "manualVerification" => {
-                assert_eq!(event.status, NamingStatus::Done);
-                assert_eq!(result.reads_since_search, 0);
-                assert!(row.frame.is_none());
-            }
-            "verifiedHit" => {
-                assert_eq!(event.status, NamingStatus::Verified);
-                assert!(row.frame.is_some());
-            }
-            "reverseLookupThenMissPolicy" => {
-                assert_eq!(event.status, NamingStatus::Mismatch);
-                assert_eq!(result.report.code, StopCode::NoCandidate);
-                assert!(
-                    row.timeline()
-                        .any(|item| item.phase == Phase::Reverse && item.text.contains("065782"))
-                );
-            }
-            "manualVerificationPreserveScene" => {
-                assert_eq!(event.status, NamingStatus::Unreadable);
-                assert!(row.frame.is_some());
-                assert_eq!(result.report.key.round, 1);
-                assert_eq!(result.serial_since_search.len(), 2);
-                assert_eq!(
-                    hex(result.serial_since_search.last().unwrap()),
-                    "0000010804020180"
-                );
-            }
-            _ => unreachable!(),
-        }
-    }
-}
-
-#[test]
-fn no_fresh_ocr_frame_stops_and_preserves_last_picture() {
-    let mut config = config(vec![65_781]);
-    config.ocr_enabled = true;
-    config.loop_mode = LoopMode::Infinite;
-    let result = run(&Value::Null, config, Some("065781"), true);
-    assert_eq!(result.naming[0].status, NamingStatus::Unreadable);
-    assert_eq!(result.reads_ocr, 0);
-    assert_eq!(result.report.code, StopCode::Completed);
-    assert_eq!(result.report.frame_preserved, Some(true));
-    assert_eq!(result.report.key.round, 1);
-    assert_eq!(result.serial_since_search.len(), 2);
-    assert_eq!(
-        hex(result.serial_since_search.last().unwrap()),
-        "0000010804020180"
-    );
-}
-
-#[test]
-fn known_mismatch_records_actual_advance_and_reopens_once() {
-    let mut config = config(vec![65_781]);
-    config.ocr_enabled = true;
-    config.loop_mode = LoopMode::Count { count: 2 };
-    // 语料中 573924 由 Adv 4 生成，和本轮锁定的目标 Adv 13 不同。
-    let result = run(&Value::Null, config, Some("573924"), false);
-    assert_eq!(result.report.key.round, 2);
-    assert_eq!(result.seed_restarts, 1);
-    assert_eq!(result.reads_ocr, 2);
-    assert_eq!(result.report.code, StopCode::NoCandidate);
-    assert_eq!(
-        result
-            .naming
-            .iter()
-            .map(|event| (event.round, event.status))
-            .collect::<Vec<_>>(),
-        [(1, NamingStatus::Mismatch), (2, NamingStatus::Mismatch)],
-    );
-    let snapshot = result.ledger.snapshot();
-    let first = snapshot
-        .round(&RoundKey::new(&result.report.key.run_id, 1))
-        .unwrap();
-    assert_eq!(first.summary.actual_delay, Some(4 - 11));
-    assert!(
-        first
-            .timeline()
-            .any(|item| item.phase == Phase::Reverse && item.text.ends_with("：4。"))
-    );
 }

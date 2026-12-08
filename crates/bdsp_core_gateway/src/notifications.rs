@@ -13,10 +13,11 @@ use bdsp_config_store::configs::ConfigStore;
 use bdsp_ledger::{LedgerTerminalEvent, NeutralStatus, StopCode, StopReport, TidOutcome};
 use notifier::{
     DeliveryState, DispatchOutcome, DispatchSettings, ImageFormat, NotificationDispatcher,
-    NotificationError, NotificationImage, ProtectedAppSecret, QqClient, QqSettings, QqTarget,
-    TerminalEvent, TerminalStatus, ToastSink,
+    NotificationError, NotificationImage, ProtectedAppSecret, QqBinding, QqBindingSnapshot,
+    QqBindingStatus, QqClient, QqSettings, QqStoredSettings, QqTarget, TerminalEvent,
+    TerminalStatus, ToastSink,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use table_and_logs::{LogLevel, LogMessage};
 
@@ -38,47 +39,10 @@ struct Settings {
 }
 
 struct LoadedQq {
-    persisted: PersistedQq,
+    persisted: QqStoredSettings,
     secret: Option<ProtectedAppSecret>,
     last_error: Option<String>,
     dispatcher: Option<NotificationDispatcher>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-struct PersistedQq {
-    app_id: String,
-    remember_secret: bool,
-    user_enabled: bool,
-    group_enabled: bool,
-    enabled: bool,
-    on_completed: bool,
-    on_failed: bool,
-    on_stopped: bool,
-    attach_image: bool,
-    user_openid: String,
-    group_openid: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    protected_secret: Option<String>,
-}
-
-impl Default for PersistedQq {
-    fn default() -> Self {
-        Self {
-            app_id: String::new(),
-            remember_secret: false,
-            user_enabled: true,
-            group_enabled: false,
-            enabled: false,
-            on_completed: true,
-            on_failed: true,
-            on_stopped: false,
-            attach_image: true,
-            user_openid: String::new(),
-            group_openid: String::new(),
-            protected_secret: None,
-        }
-    }
 }
 
 #[derive(Default, Deserialize)]
@@ -96,26 +60,35 @@ struct QqPatch {
     attach_image: Option<bool>,
 }
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Binding {
-    ok: bool,
-    status: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    kind: Option<QqTarget>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
+#[derive(Default)]
+enum Binding {
+    #[default]
+    Idle,
+    Listening(QqBinding),
+    Settled(QqBindingSnapshot),
 }
 
-impl Default for Binding {
-    fn default() -> Self {
-        Self {
-            ok: true,
-            status: "idle",
-            kind: None,
-            error: None,
-        }
+fn public_binding(snapshot: Option<QqBindingSnapshot>) -> Value {
+    let Some(snapshot) = snapshot else {
+        return json!({"ok":true, "status":"idle", "remainingSeconds":0, "generation":0});
+    };
+    // SPEC-16: 仅投影界面需要的状态，已匹配的 OpenID 只允许用于本地持久化。
+    let mut value = json!({
+        "ok": snapshot.status != QqBindingStatus::Failed,
+        "status": snapshot.status,
+        "kind": snapshot.kind,
+        "remainingSeconds": snapshot.remaining_seconds,
+        "generation": snapshot.generation,
+    });
+    if let Some(code) = snapshot.code {
+        value["code"] = json!(code);
+        // SPEC-16: 兼容旧界面倒计时。Unix 毫秒是估算值，验证码仍由单调时钟判定有效期。
+        value["expiresAt"] = json!(wall_ms() + snapshot.remaining_seconds * 1000);
     }
+    if let Some(error) = snapshot.error {
+        value["error"] = json!(error.message);
+    }
+    value
 }
 
 struct HostToast(Arc<dyn GatewayHostPorts>);
@@ -159,10 +132,16 @@ impl CoreGateway {
                     Ok(event) => forward(&event),
                     Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {
-                        if weak.upgrade().is_none_or(|inner| {
-                            let gateway = CoreGateway { inner };
-                            gateway.stopping() && !gateway.automation_active()
-                        }) {
+                        let Some(inner) = weak.upgrade() else { break };
+                        let gateway = CoreGateway { inner };
+                        {
+                            let mut settings = gateway.notifications.inner.lock().unwrap();
+                            // SPEC-16: 面板关闭后仍保存已回传的接收方，排空时取消仍活跃的监听。
+                            if matches!(settings.binding, Binding::Listening(_)) {
+                                gateway.binding_snapshot(&mut settings, gateway.closing());
+                            }
+                        }
+                        if gateway.stopping() && !gateway.automation_active() {
                             // 处理最后一个超时检查与停止之间已提交的终态。
                             while let Ok(event) = incoming.try_recv() {
                                 forward(&event);
@@ -213,31 +192,84 @@ impl CoreGateway {
             "notify.testQq" => self.test_qq(true),
             "notify.startQqBinding" => {
                 let kind: QqTarget = decode(payload.get("kind").cloned().unwrap_or_default())?;
-                let mut settings = self.notifications.inner.lock().unwrap();
-                // 现有 QQ 客户端只支持发送与验凭据。绑定需要接收 QQ OAuth 网关事件。
-                settings.binding = Binding {
-                    ok: false,
-                    status: "failed",
-                    kind: Some(kind),
-                    error: Some("此版本暂未接入 QQ 接收人绑定。可先点击「验证凭据」，并使用旧版客户端完成接收人绑定后打开本版本测试。".into()),
-                };
-                encode(&settings.binding)
+                Ok(self.start_qq_binding(kind))
             }
-            "notify.getQqBinding" => encode(&self.notifications.inner.lock().unwrap().binding),
-            "notify.cancelQqBinding" => {
+            "notify.getQqBinding" | "notify.cancelQqBinding" => {
                 let mut settings = self.notifications.inner.lock().unwrap();
-                if settings.binding.kind.is_some() {
-                    settings.binding = Binding {
-                        ok: true,
-                        status: "cancelled",
-                        kind: settings.binding.kind,
-                        error: None,
-                    };
-                }
-                encode(&settings.binding)
+                Ok(public_binding(self.binding_snapshot(
+                    &mut settings,
+                    command == "notify.cancelQqBinding",
+                )))
             }
             _ => Err(GatewayError::coded("UNKNOWN_COMMAND", command)),
         }
+    }
+
+    fn start_qq_binding(&self, kind: QqTarget) -> Value {
+        let mut settings = self.notifications.inner.lock().unwrap();
+        // SPEC-16: 替换前丢弃（即取消）旧监听，晚到的回传不能替换新绑定的接收方。
+        settings.binding = Binding::Idle;
+        let loaded = self.qq_settings(&mut settings);
+        let started = loaded.credentials().and_then(|()| {
+            let client =
+                Arc::new(loaded.client(self.host.secret_cipher(), self.host.qq_endpoints())?);
+            client.start_binding(kind)
+        });
+        settings.binding = match started {
+            Ok(binding) => Binding::Listening(binding),
+            Err(error) => Binding::Settled(QqBindingSnapshot {
+                status: QqBindingStatus::Failed,
+                kind,
+                code: None,
+                remaining_seconds: 0,
+                generation: 0,
+                openid: None,
+                error: Some(error),
+            }),
+        };
+        public_binding(self.binding_snapshot(&mut settings, false))
+    }
+
+    /// 读取监听状态和剩余整秒，取消仅影响尚未匹配的监听。匹配成功须先原子落盘，写失败返回失败状态。
+    fn binding_snapshot(&self, settings: &mut Settings, cancel: bool) -> Option<QqBindingSnapshot> {
+        let mut snapshot = match &settings.binding {
+            Binding::Idle => return None,
+            Binding::Settled(snapshot) => return Some(snapshot.clone()),
+            Binding::Listening(binding) if cancel => binding.cancel(),
+            Binding::Listening(binding) => binding.status(),
+        };
+        if matches!(
+            snapshot.status,
+            QqBindingStatus::Connecting | QqBindingStatus::Waiting
+        ) {
+            return Some(snapshot);
+        }
+        if snapshot.status == QqBindingStatus::Bound {
+            // SPEC-16: 配置锁串行化取消、改凭据与落盘。提交一次后缓存去标识的终态，轮询不重写文件。
+            let result = snapshot
+                .openid
+                .take()
+                .ok_or_else(|| GatewayError::new("QQ 绑定未返回接收方。"))
+                .and_then(|openid| {
+                    let loaded = self.qq_settings(settings);
+                    let mut persisted = loaded.persisted.clone();
+                    persisted.record_binding(snapshot.kind, openid);
+                    self.persist_notification(true, encode(&persisted)?)?;
+                    loaded.persisted = persisted;
+                    // 使用下一个终态按需重建派发器，不影响旧派发器已入队的通知。
+                    loaded.dispatcher = None;
+                    Ok(())
+                });
+            if result.is_err() {
+                snapshot.status = QqBindingStatus::Failed;
+                snapshot.error = Some(NotificationError::new(
+                    "qq_binding_save",
+                    "无法保存 QQ 接收方，请检查配置目录后重新绑定。",
+                ));
+            }
+        }
+        settings.binding = Binding::Settled(snapshot.clone());
+        Some(snapshot)
     }
 
     fn toast_enabled(&self) -> Result<bool, GatewayError> {
@@ -264,7 +296,7 @@ impl CoreGateway {
 
     fn load_qq(&self) -> LoadedQq {
         let mut loaded = LoadedQq {
-            persisted: PersistedQq::default(),
+            persisted: QqStoredSettings::default(),
             secret: None,
             last_error: None,
             dispatcher: None,
@@ -274,6 +306,7 @@ impl CoreGateway {
             .notifications(true)
             .map_err(GatewayError::from_error)
             .and_then(|value| {
+                // SPEC-16: 统一使用兼容旧版下划线字段的持久化结构，避免读取时静默丢失已绑定对象。
                 value
                     .map(Value::Object)
                     .map(decode)
@@ -324,20 +357,30 @@ impl CoreGateway {
                 persisted.app_id = app_id;
                 persisted.user_openid.clear();
                 persisted.group_openid.clear();
+                // SPEC-16: 主群与附加群的 OpenID 均属于旧 AppID，换机器人后必须重绑。
+                persisted.group_openids.clear();
                 secret = None;
             }
         }
         if let Some(text) = patch.secret {
-            credentials_changed = true;
             let text = checked_string(text)?;
-            secret = if text.is_empty() {
-                None
-            } else {
-                Some(
-                    ProtectedAppSecret::protect(self.host.secret_cipher().as_ref(), &text)
-                        .map_err(notification_error)?,
-                )
-            };
+            let cipher = self.host.secret_cipher();
+            let same_secret = secret.as_ref().map_or(text.is_empty(), |previous| {
+                cipher
+                    .unprotect(previous.ciphertext())
+                    .is_ok_and(|plain| plain == text.as_bytes())
+            });
+            if !same_secret {
+                credentials_changed = true;
+                secret = if text.is_empty() {
+                    None
+                } else {
+                    Some(
+                        ProtectedAppSecret::protect(cipher.as_ref(), &text)
+                            .map_err(notification_error)?,
+                    )
+                };
+            }
         }
         persisted.remember_secret = patch.remember_secret.unwrap_or(persisted.remember_secret);
         persisted.user_enabled = patch.user_enabled.unwrap_or(persisted.user_enabled);
@@ -367,7 +410,17 @@ impl CoreGateway {
         let public = next.public();
         *current = next;
         if credentials_changed {
-            settings.binding = Binding::default();
+            // SPEC-16: 设置原子保存成功后取消旧监听。即使旧消息抢先匹配，也不能写入新凭据的配置。
+            settings.binding = match &settings.binding {
+                Binding::Listening(binding) => {
+                    let mut cancelled = binding.cancel();
+                    cancelled.status = QqBindingStatus::Cancelled;
+                    cancelled.openid = None;
+                    cancelled.error = None;
+                    Binding::Settled(cancelled)
+                }
+                _ => Binding::Idle,
+            };
         }
         Ok(public)
     }
@@ -408,11 +461,21 @@ impl CoreGateway {
     }
 
     fn dispatch_terminal(&self, event: &LedgerTerminalEvent) {
+        // SPEC-06: Toast 和 QQ 使用同一个已提交终态，视频断流原因在两处都保留。
         let terminal = terminal_for(event);
         let image = event
             .frame
             .as_ref()
             .map(|snapshot| NotificationImage::new(ImageFormat::Png, snapshot.png()));
+        self.dispatch_notification(terminal, image);
+    }
+
+    /// 准备阶段尚未建轮，沿正常终态通知渠道派发设备故障；无可保留的轮次截图。
+    pub(crate) fn dispatch_preparation_device_fault(&self, report: &StopReport) {
+        self.dispatch_notification(project_terminal(report), None);
+    }
+
+    fn dispatch_notification(&self, terminal: TerminalEvent, image: Option<NotificationImage>) {
         let mut settings = self.notifications.inner.lock().unwrap();
         match self.toast_enabled() {
             Ok(true) => {
@@ -432,6 +495,9 @@ impl CoreGateway {
             }
             Ok(false) => {}
             Err(error) => self.warn_notification(&error.message),
+        }
+        if matches!(settings.binding, Binding::Listening(_)) {
+            self.binding_snapshot(&mut settings, self.closing());
         }
         let qq = self.qq_settings(&mut settings);
         if !qq.persisted.enabled {
@@ -488,7 +554,9 @@ impl LoadedQq {
             "enabled": value.enabled, "onCompleted": value.on_completed, "onFailed": value.on_failed,
             "onStopped": value.on_stopped, "attachImage": value.attach_image,
             "hasSecret": self.secret.is_some(), "userBound": !value.user_openid.is_empty(),
-            "groupBound": !value.group_openid.is_empty(),
+            "groupBound": self.group_bound(),
+            // SPEC-16: 只暴露附加群的配置数量，原始接收方和密文不进入前端响应。
+            "groupOpenidCount": value.group_openids.iter().filter(|id| !id.trim().is_empty()).count(),
         });
         if let Some(error) = &self.last_error {
             wire["lastError"] = json!(error);
@@ -506,6 +574,15 @@ impl LoadedQq {
         Ok(())
     }
 
+    fn group_bound(&self) -> bool {
+        !self.persisted.group_openid.trim().is_empty()
+            || self
+                .persisted
+                .group_openids
+                .iter()
+                .any(|id| !id.trim().is_empty())
+    }
+
     fn validate(&self) -> Result<(), NotificationError> {
         self.credentials()?;
         let settings = &self.persisted;
@@ -515,8 +592,8 @@ impl LoadedQq {
                 "请至少勾选一个 QQ 接收方。",
             ));
         }
-        if (settings.user_enabled && settings.user_openid.is_empty())
-            || (settings.group_enabled && settings.group_openid.is_empty())
+        if (settings.user_enabled && settings.user_openid.trim().is_empty())
+            || (settings.group_enabled && !self.group_bound())
         {
             return Err(NotificationError::new(
                 "qq_target",
@@ -540,6 +617,7 @@ impl LoadedQq {
             group_enabled: settings.group_enabled,
             user_openid: settings.user_openid.clone(),
             group_openid: settings.group_openid.clone(),
+            group_openids: settings.group_openids.clone(),
             ..QqSettings::default()
         };
         if let Some((auth_base_url, api_base_url)) = endpoints {
@@ -590,13 +668,15 @@ fn project_terminal(report: &StopReport) -> TerminalEvent {
         }
         StopCode::Completed => TerminalStatus::Completed,
         StopCode::User | StopCode::UserStopped => TerminalStatus::Stopped,
-        StopCode::DeviceLost
-        | StopCode::ScriptError
+        // SPEC-06: 设备故障进入两条渠道的失败通知，避免误落入默认关闭的手动停止通知。
+        StopCode::DeviceLost => TerminalStatus::Failed,
+        StopCode::ScriptError
         | StopCode::MissedTrigger
         | StopCode::CaptureExhausted
         | StopCode::SameSeedNoCandidate
         | StopCode::StarterUnknown => TerminalStatus::Failed,
     };
+    // SPEC-06: 后端故障、失去设备、无帧超时和主动断开由上游区分。归中警告只追加，不能覆盖故障原因。
     let mut detail = report.detail.clone();
     if let Some(neutral) = &report.controller_neutral {
         let warning = match neutral.status {
@@ -698,6 +778,35 @@ mod tests {
         let terminal = terminal_for(&submit(&ledger, "cancelled", StopCode::UserStopped));
         assert_eq!(terminal.status, TerminalStatus::Stopped);
         assert!(terminal.detail.contains("设备没有返回确认"));
+    }
+
+    #[test]
+    fn device_lost_preserves_precise_reason_for_both_notification_channels() {
+        let ledger = RunLedger::default();
+        let event = submit(&ledger, "device-lost", StopCode::DeviceLost);
+        let mut report = (*event.report).clone();
+        // SPEC-06: 无论具体故障类型和归中结果如何，原始原因必须位于正文开头。
+        for reason in [
+            "设备已拔出",
+            "OBS 后端错误 E_FAIL",
+            "连续 8.25 秒无新帧",
+            "采集源被主动断开",
+        ] {
+            for neutral in [
+                NeutralStatus::Confirmed,
+                NeutralStatus::Unconfirmed,
+                NeutralStatus::Failed,
+            ] {
+                report.title = "视频采集硬故障".into();
+                report.detail = reason.into();
+                report.controller_neutral.as_mut().unwrap().status = neutral;
+                let terminal = project_terminal(&report);
+                assert_eq!(terminal.title, "视频采集硬故障");
+                assert_eq!(terminal.status, TerminalStatus::Failed);
+                assert_eq!(terminal.code, "deviceLost");
+                assert_eq!(terminal.detail.lines().next(), Some(reason));
+            }
+        }
     }
 
     #[test]

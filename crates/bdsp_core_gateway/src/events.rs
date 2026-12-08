@@ -326,7 +326,9 @@ fn slice_of(kind: &str, event: &Value) -> GatewaySlice {
         "controller.output" | "controller.keyboard" | "controller.gamepadClosed" => Controller,
         "app.activity" => Activity,
         "capture.progress" if event.get("runId").is_some() => Run,
-        "capture.progress" | "capture.result" | "capture.live" => Capture,
+        "capture.progress" | "capture.result" | "capture.live" | "capture.lastSuccessfulSeed" => {
+            Capture
+        }
         "script.state" => Script,
         "phase" | "progress" | "progress.clear" | "naming.result" | "tid.rows"
         | "target.locked" | "target.cleared" | "search.snapshot" | "records.cleared" => Run,
@@ -451,7 +453,8 @@ impl State {
             "capture.progress" if event.get("runId").is_some() => "run.capture".into(),
             _ => kind.to_owned(),
         };
-        if self.current.get(&key) == Some(event) {
+        // SPEC-15: 同一个 Seed 连续两轮被实测解出仍是两次成功，每次都通知工具页。
+        if kind != "capture.lastSuccessfulSeed" && self.current.get(&key) == Some(event) {
             return false;
         }
         if kind == "static.progress"
@@ -488,6 +491,7 @@ impl State {
             "overlay",
             "script.state",
             "capture.result",
+            "capture.lastSuccessfulSeed",
             "capture.live",
             "capture.progress",
             "preflight.hunt",

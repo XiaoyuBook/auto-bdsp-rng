@@ -64,6 +64,79 @@ fn same_seed_zero_candidates_breaks_after_three_rounds() {
     replay.shutdown();
 }
 
+#[test]
+fn zoom_is_checked_only_before_starting_a_seed_script() {
+    // SPEC-01: 玩家已框眼时，首轮从原画面直接测种；脚本起步和重开均需确认并退出放大。
+    for start in ["capture", "script"] {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut replay = Replay::new(
+            {
+                let reads = reads.clone();
+                move |_, _, _| {
+                    if reads.fetch_add(1, Ordering::Relaxed) < 2 {
+                        "缩放模式".into()
+                    } else {
+                        String::new()
+                    }
+                }
+            },
+            |_| {},
+        );
+        let corpus = corpus();
+        let seed = golden_seed(&corpus);
+        let mut settings = config(vec![json!({"ivMin": [31, 31, 31, 31, 31, 31]})]);
+        settings["scripts"]["reverse"] = Value::Null;
+        settings["scripts"]["transition"] = json!("旧过场脚本不存在.txt");
+        settings["transitionConfigId"] = json!("旧过场模板不存在.json");
+        settings["transitionReserve"] = json!(0);
+        settings["start"] = json!(start);
+        settings["loop"] = json!({"kind":"count","count":2});
+        let seed_events = replay.core.subscribe_events();
+        let run = replay.request("hunt.start", json!({"config":settings}));
+        let mut fence = replay.reports().len();
+        for round in 1..=2 {
+            replay.event("round.started", |e| e["summary"]["round"] == round);
+            if start == "script" || round == 2 {
+                let expected = if (start == "script" && round == 1) || start == "capture" {
+                    replay.confirm_zoom_and_recover(fence, &reads)
+                } else {
+                    fence
+                };
+                replay.release_after(expected, |r| r.buttons == [SwitchButton::Zl]);
+            }
+            replay.capture(round, &corpus);
+            let backfill = loop {
+                let event = seed_events.recv_timeout(replay::WAIT).unwrap().event;
+                if event["type"] == "capture.lastSuccessfulSeed" {
+                    break event;
+                }
+            };
+            assert_eq!(
+                backfill["lastSuccessfulSeed"],
+                json!({
+                    "seed0":format!("{:016X}", seed.0), "seed1":format!("{:016X}", seed.1), "source":"hunt"
+                })
+            );
+            let search = replay.event("search.snapshot", |e| e["snapshot"]["round"] == round);
+            assert_eq!(search["snapshot"]["seed0"], format!("{:016x}", seed.0));
+            assert_eq!(search["snapshot"]["seed1"], format!("{:016x}", seed.1));
+            if start == "capture" && round == 1 {
+                assert_eq!(reads.load(Ordering::Relaxed), 0);
+                assert!(
+                    replay.reports()[fence..]
+                        .iter()
+                        .all(|r| r.buttons.is_empty() || r.buttons == [SwitchButton::L])
+                );
+            }
+            fence = replay.reports().len();
+        }
+        let stopped = replay.event("run.stopped", |_| true);
+        assert_eq!(stopped["report"]["runId"], run["runId"]);
+        assert_eq!(stopped["report"]["round"], 2);
+        replay.shutdown();
+    }
+}
+
 use arbiter::Clock;
 use bdsp_rng::{
     SeedPair64,
@@ -130,7 +203,7 @@ fn run_reverse(
     replay.clock.tick_to(anchor + eta.ceil() as u64);
     let after_shiny = replay.release_after(before, |r| r.buttons == [SwitchButton::A]);
     // 两条新对话相距 300 ms，低于判闪阈值。第二条必须在第一条识别后才发布。
-    replay.event("phase", |event| event["label"] == "测量对话判闪间隔");
+    replay.event("phase", |event| event["label"] == "读取撞闪结果");
     replay.clock.observed_reads(3);
     replay.frame(replay.clock.now_ms() + 20, 4);
     assert_eq!(read.recv_timeout(replay::WAIT).unwrap().0, OcrPath::DetRec);
@@ -140,6 +213,8 @@ fn run_reverse(
     let reverse = replay.pressed_index(after_shiny, |r| r.buttons == [SwitchButton::X]);
     replay.frame(replay.clock.now_ms(), 2);
     let after_reverse = replay.release_after(reverse, |r| r.buttons == [SwitchButton::X]);
+    replay.clock.observed_reads(3);
+    replay.frame(replay.clock.now_ms() + 1_010, 2);
     for width in 11..=12 {
         let (path, observed, _) = loop {
             let sample = read.recv_timeout(replay::WAIT).unwrap();
@@ -151,7 +226,7 @@ fn run_reverse(
     }
     replay.release_after(after_reverse, |r| r.hat == HatDir::Right);
     replay.clock.observed_reads(2);
-    replay.frame(replay.clock.now_ms() + 130, 3);
+    replay.frame(replay.clock.now_ms() + 2_010, 3);
     let mut bytes = 0;
     for width in 13..=18 {
         let (path, observed, fence) = read.recv_timeout(replay::WAIT).unwrap();
@@ -208,7 +283,8 @@ fn normal_reverse_freezes_filter_then_shiny_reverse_stops_without_more_bytes() {
     let run_id = &run["runId"];
     let first = replay.event("round.started", |_| true);
     assert_frozen(&first["summary"], 8, target);
-    config["target"]["groups"] = json!([exact(next_target), exact(later)]);
+    // SPEC-19: 仅保留本轮最后一个目标；更晚目标会走逃跑续搜并跳过反查。
+    config["target"]["groups"] = json!([exact(next_target)]);
     replay.request("hunt.saveConfig", json!({"config":config}));
     let anchor = replay.capture(1, &corpus);
     run_reverse(&mut replay, 1, anchor, target, 8, &ocr_rx);
@@ -287,5 +363,300 @@ fn normal_reverse_freezes_filter_then_shiny_reverse_stops_without_more_bytes() {
         fence,
         "保护边界后的串口输出必须为 0 字节"
     );
+    replay.shutdown();
+}
+
+// 经过真实采集线程将指定故障写入帧总线，保留其最后一张有效帧。
+struct ControlledCapture(mpsc::Receiver<video_hub::VideoError>);
+impl video_hub::CaptureSource for ControlledCapture {
+    fn next_frame(
+        &mut self,
+        timeout_ms: u64,
+    ) -> Result<Arc<video_hub::RawFrame>, video_hub::VideoError> {
+        Err(self
+            .0
+            .recv_timeout(std::time::Duration::from_millis(timeout_ms))
+            .unwrap_or(video_hub::VideoError::NoFrames))
+    }
+
+    fn stop(&mut self, _: u64) -> Result<(), video_hub::VideoError> {
+        Ok(())
+    }
+}
+
+struct FaultHost {
+    takeover: Box<dyn Fn() + Send + Sync>,
+    toast: mpsc::Sender<notifier::TerminalEvent>,
+}
+impl bdsp_core_gateway::GatewayHostPorts for FaultHost {
+    fn takeover(&self) -> Result<(), bdsp_core_gateway::GatewayError> {
+        (self.takeover)();
+        Ok(())
+    }
+    fn toast(
+        &self,
+        event: &notifier::TerminalEvent,
+    ) -> Result<(), bdsp_core_gateway::GatewayError> {
+        self.toast.send(event.clone()).unwrap();
+        Ok(())
+    }
+    fn write_clipboard(&self, _: &str) -> Result<(), bdsp_core_gateway::GatewayError> {
+        Ok(())
+    }
+    fn save_path(
+        &self,
+        _: &str,
+    ) -> Result<Option<std::path::PathBuf>, bdsp_core_gateway::GatewayError> {
+        Ok(None)
+    }
+    fn secret_cipher(&self) -> Arc<dyn notifier::SecretCipher> {
+        Arc::new(notifier::MemorySecretCipher::default())
+    }
+}
+
+#[test]
+fn video_fault_parks_controller_and_notifies_during_preparation_and_wait() {
+    use controller_port::SwitchReport;
+    use std::time::Instant;
+    use video_hub::{FrameHub, VideoError};
+
+    // SPEC-06: 接管时和纯倒计时时都回传真实后端故障。缓存末帧有缩放提示时才双按退出。
+    for (preparing, zoomed) in [(true, true), (false, true), (false, false)] {
+        let (fault_tx, fault_rx) = mpsc::channel();
+        let (toast_tx, toast_rx) = mpsc::channel();
+        let fault = VideoError::Backend("采集卡报告：测试 USB 端点掉线".into());
+        let inject_hub = Arc::new(std::sync::OnceLock::<Arc<video_hub::LatestFrameHub>>::new());
+        let inject = {
+            let hub = inject_hub.clone();
+            let fault = fault.clone();
+            move || {
+                fault_tx.send(fault.clone()).unwrap();
+                let hub = hub.get().unwrap();
+                let deadline = Instant::now() + replay::WAIT;
+                while hub.hard_fault(hub.generation()).is_none() {
+                    assert!(Instant::now() < deadline, "采集线程未发布故障");
+                    std::thread::yield_now();
+                }
+            }
+        };
+        let inject = Arc::new(inject);
+        let ocr_reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut replay = Replay::new(
+            {
+                let ocr_reports = ocr_reports.clone();
+                move |image, _, serial| {
+                    // 只读断流前带标记的缓存帧。OCR 回调被调用时应已写出归中。
+                    assert_eq!(
+                        image.bytes()[4 * (16 * 64 + 16)],
+                        if preparing { 86 } else { 220 }
+                    );
+                    ocr_reports
+                        .lock()
+                        .unwrap()
+                        .push(serial.reports().last().cloned());
+                    if zoomed {
+                        "缩放模式".into()
+                    } else {
+                        String::new()
+                    }
+                }
+            },
+            |options| {
+                let inject = inject.clone();
+                options.host = Arc::new(FaultHost {
+                    takeover: Box::new(move || {
+                        if preparing {
+                            inject();
+                        }
+                    }),
+                    toast: toast_tx,
+                });
+            },
+        );
+        inject_hub.set(replay.core.frame_hub()).ok().unwrap();
+        replay
+            .core
+            .video_capture()
+            .lock()
+            .unwrap()
+            .start(ControlledCapture(fault_rx), 1_000)
+            .unwrap();
+        replay.request("notify.saveSettings", json!({"enabled":true}));
+        let corpus = corpus();
+        let seed = golden_seed(&corpus);
+        let wanted = rows(seed)
+            .into_iter()
+            .find(|row| row.advances >= 60)
+            .unwrap();
+        let mut settings = config(vec![exact(&wanted)]);
+        settings["scripts"]["reverse"] = Value::Null;
+        settings["loop"] = json!({"kind":"once"});
+        let initial = replay.reports().len();
+        let run = replay.request("hunt.start", json!({"config":settings}));
+        let fence = if preparing {
+            initial
+        } else {
+            replay.event("round.started", |_| true);
+            let at = replay.capture(1, &corpus);
+            replay.event("phase", |e| e["phase"] == "waitTrigger");
+            replay.frame(at + 1, 2);
+            let fence = replay.reports().len();
+            inject();
+            fence
+        };
+        let mut next = fence;
+        for _ in 0..if zoomed { 3 } else { 1 } {
+            let pressed =
+                replay.pressed_index(next, |report| report.buttons == [SwitchButton::Home]);
+            next = replay.release_after(next, |report| report.buttons == [SwitchButton::Home]);
+            assert_eq!(next, pressed + 2);
+            if zoomed
+                && replay.reports()[fence..]
+                    .iter()
+                    .filter(|r| r.buttons == [SwitchButton::Home])
+                    .count()
+                    < 3
+            {
+                replay.clock.observed_reads(3);
+                replay.clock.tick_to(replay.clock.now_ms() + 500);
+            }
+        }
+        let stop = replay.event("run.stopped", |_| true);
+        let reason = stop["report"]["detail"].as_str().unwrap();
+        assert!(reason.contains(&fault.to_string()), "{stop}");
+        assert_eq!(stop["report"]["code"], "deviceLost");
+        assert_eq!(stop["report"]["runId"], run["runId"]);
+        assert_eq!(stop["report"]["round"], if preparing { 0 } else { 1 });
+        let toast = toast_rx.recv_timeout(replay::WAIT).unwrap();
+        assert_eq!(toast.run_id, run["runId"].as_str().unwrap());
+        assert!(toast.detail.contains(&fault.to_string()));
+        let reports = replay.reports();
+        assert_eq!(reports[fence], SwitchReport::NEUTRAL);
+        assert!(
+            reports[fence..]
+                .iter()
+                .all(|r| *r == SwitchReport::NEUTRAL || r.buttons == [SwitchButton::Home])
+        );
+        assert_eq!(*ocr_reports.lock().unwrap(), [Some(SwitchReport::NEUTRAL)]);
+        replay.shutdown();
+    }
+}
+
+#[test]
+fn transition_correction_waits_for_the_frozen_timeline() {
+    use bdsp_rng::{
+        Xorshift128,
+        blink::{AdvAnchor, AdvanceMode, TimelineConfig, time_to_adv_sec},
+    };
+
+    // SPEC-03: 从玩家捕获起点进入过场。过场模板未勾一只 NPC 时，首校仍采 20 眨。
+    let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+    replay.frame(2, 0);
+    let snapshot = replay.request("devices.captureSnapshot", json!({}));
+    let rect = json!({"x":0,"y":0,"w":16,"h":16});
+    let id = "config_transition_replay.json";
+    let draft = replay.request("config.captureTemplate", json!({"configId":id,"rect":rect,"frameId":snapshot["frameId"],"sourceId":snapshot["sourceId"]}));
+    let advanced =
+        json!({"timelineNpc":1,"pokemonNpc":2,"timeDelay":3.2,"advanceDelay":5,"advanceDelay2":3});
+    replay.request("config.saveSeed", json!({"mode":"create","templateDraftId":draft["draftId"],"config":{
+        "id":id,"kind":"transition","roi":rect,"threshold":0.9,"npc":0,"advanced":advanced,"onePkNpc":false
+    }}));
+    replay.request("devices.releaseSnapshot", json!({}));
+    replay.request(
+        "scripts.save",
+        json!({"path":"transition.txt","text":"B 100"}),
+    );
+    let corpus = corpus();
+    let seed = golden_seed(&corpus);
+    let mut rng = Xorshift128::new(seed).advanced(80);
+    let blinks = (80u64..)
+        .filter_map(|adv| {
+            let kind = rng.next_u32() & 15;
+            (kind <= 1).then_some((adv, kind))
+        })
+        .take(20)
+        .collect::<Vec<_>>();
+    let base_adv = blinks.last().unwrap().0 + 1;
+    let timeline = TimelineConfig {
+        npc: 1,
+        pokemon_npc: 2,
+        white_delay_sec: 3.2,
+        advance_delay: 5,
+        advance_delay_2: 3,
+    };
+    let mut anchor = AdvAnchor {
+        state: Xorshift128::new(seed).advanced(base_adv).state(),
+        advances: base_adv,
+        measured_at_sec: 0.0,
+        mode: AdvanceMode::TimelineWithDelay(timeline),
+    };
+    let wanted = rows(seed)
+        .into_iter()
+        .filter(|row| row.advances >= base_adv + 51)
+        .find(|row| {
+            let due = time_to_adv_sec(&anchor, row.advances).unwrap();
+            bdsp_rng::blink::project_adv(&anchor, (due * 1000.0).ceil() / 1000.0)
+                == Some(row.advances)
+        })
+        .unwrap();
+    let mut settings = config(vec![exact(&wanted)]);
+    settings["scripts"]["reverse"] = Value::Null;
+    settings["scripts"]["transition"] = json!("transition.txt");
+    settings["transitionConfigId"] = json!(id);
+    settings["transitionReserve"] = json!(wanted.advances);
+    settings["range"] = json!(wanted.advances + 10);
+    settings["delay"] = json!({"strategy":"fixed","base":0,"nextEstimate":0,"window":5});
+    settings["loop"] = json!({"kind":"once"});
+    replay.request("hunt.start", json!({"config":settings}));
+    replay.event("round.started", |_| true);
+    replay.capture(1, &corpus);
+    let reports = replay.reports().len();
+    replay.release_after(reports, |r| r.buttons == [SwitchButton::B]);
+    replay.event("phase", |e| e["phase"] == "correction");
+    replay.clock.observed_reads(3);
+    let start = replay.clock.now_ms() + 1_100;
+    let mut measured = start;
+    for (idx, &(adv, double)) in blinks.iter().enumerate() {
+        measured = start + (adv - blinks[0].0) * 1_017;
+        let reports = replay.reports().len();
+        replay.frame(measured, 1);
+        replay.event("capture.progress", |e| {
+            e["mode"] == "correction" && e["done"] == idx + 1 && e["total"] == 20
+        });
+        if idx == 9 {
+            replay.release_after(reports, |r| r.buttons == [SwitchButton::L]);
+        } else {
+            replay.clock.observed_reads(2);
+        }
+        if double == 1 {
+            replay.frame(measured + 380, 6);
+            replay.clock.observed_reads(3);
+        }
+        replay.frame(measured + 750, 0);
+        if idx < 19 {
+            replay.clock.observed_reads(3);
+        }
+    }
+    replay.event("phase", |e| e["phase"] == "waitTrigger");
+    let event = replay.event("progress", |e| {
+        e["progress"]["targetAdv"] == wanted.advances
+    });
+    let progress = &event["progress"];
+    assert_eq!(progress["baseAdv"], base_adv);
+    assert!(progress["advPerSec"].is_null());
+    anchor.measured_at_sec = measured as f64 / 1000.0;
+    let due = time_to_adv_sec(&anchor, wanted.advances).unwrap() * 1000.0;
+    let now = replay.clock.now_ms();
+    assert!(
+        (progress["etaMs"].as_f64().unwrap() - (due - now as f64)).abs() < 0.001,
+        "{progress}"
+    );
+    let reports = replay.reports().len();
+    replay.clock.tick_to(due.ceil() as u64 - 1);
+    replay.clock.observed_reads(4);
+    assert_eq!(replay.reports().len(), reports);
+    replay.clock.tick_to(due.ceil() as u64);
+    replay.release_after(reports, |r| r.buttons == [SwitchButton::A]);
+    replay.event("run.stopped", |_| true);
     replay.shutdown();
 }

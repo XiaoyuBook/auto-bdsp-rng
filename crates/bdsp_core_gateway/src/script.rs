@@ -9,7 +9,8 @@ use std::{
 use arbiter::{CancelToken, InteractivePermit};
 use bdsp_actions::script_bridge::{LeaseGamepadSink, VisionLabelEvaluator};
 use controller_port::{
-    ControllerLease, HatDir, ManualInputChange, ManualTap, SwitchButton, SwitchReport,
+    ControllerLease, HatDir, ManualInputChange, ManualTap, NeutralReceipt, SwitchButton,
+    SwitchReport,
 };
 use ecs_assets::{ScriptRepository, TextDocument};
 use ecs_runtime::{
@@ -75,9 +76,16 @@ enum Recording {
 struct Tape {
     recorder: ScriptRecorder,
     started_ms: u64,
+    started_edge: u64,
     last_ms: u64,
     hat: HatDir,
     generation: u64,
+}
+
+#[derive(Clone, Copy)]
+struct RecordingCutoff {
+    edge_seq: u64,
+    at_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -380,7 +388,6 @@ impl CoreGateway {
         self.emit(session.event());
     }
 
-    /// 外部手动通道关闭时完成录制，并为仍按住的输入补齐释放动作。
     pub(crate) fn publish_script_output(
         &self,
         alert: bool,
@@ -412,8 +419,9 @@ impl CoreGateway {
         }
     }
 
+    /// 外部手动通道关闭时完成录制。串口归中由该转换的发起方负责。
     pub(crate) fn stop_recording(&self) {
-        let _ = self.set_recording("stop");
+        let _ = self.update_recording(&mut self.script.0.lock().unwrap(), "stop", false);
     }
 
     /// 在启用原生输入前登记单调递增的窗口代数与首帧水位。重复或过时代数不改变状态。
@@ -422,9 +430,9 @@ impl CoreGateway {
         if generation <= session.pad_generation {
             return;
         }
-        self.drain_manual_taps(&mut session, usize::MAX);
+        self.drain_manual_taps(&mut session, usize::MAX, None);
         if session.pad_open {
-            let _ = self.update_recording(&mut session, "stop");
+            let _ = self.update_recording(&mut session, "stop", false);
         }
         session.pad_generation = generation;
         session.pad_open = true;
@@ -544,7 +552,7 @@ impl CoreGateway {
     pub(crate) fn close_recording_pad(&self, generation: u64) {
         let mut session = self.script.0.lock().unwrap();
         if session.pad_open && session.pad_generation == generation {
-            self.drain_manual_taps(&mut session, usize::MAX);
+            self.drain_manual_taps(&mut session, usize::MAX, None);
             session.pad_first_edge = None;
             for (index, &count) in session.pad_dom.iter().enumerate() {
                 if count > 1 {
@@ -552,20 +560,21 @@ impl CoreGateway {
                 }
             }
             session.pad_open = false;
-            let _ = self.update_recording(&mut session, "stop");
+            let _ = self.update_recording(&mut session, "stop", false);
         }
     }
 
     fn set_recording(&self, action: &str) -> Result<(), GatewayError> {
-        self.update_recording(&mut self.script.0.lock().unwrap(), action)
+        self.update_recording(&mut self.script.0.lock().unwrap(), action, true)
     }
 
     fn update_recording(
         &self,
         session: &mut ScriptSession,
         action: &str,
+        neutralize: bool,
     ) -> Result<(), GatewayError> {
-        let now = self.clock.now_ms();
+        let mut neutral = None;
         match action {
             "start" | "resume" => {
                 let required = if action == "start" {
@@ -580,9 +589,13 @@ impl CoreGateway {
                 if output.baud_rate.is_none() || session.active.is_some() || output.lease_active {
                     return Err(GatewayError::new("请连接伊机控并结束自动脚本后再录制。"));
                 }
+                // SPEC-29: 同毫秒恢复时，暂停期间产生的迟到边沿也不能进入新录制段。
+                let started_edge = self.host.next_manual_edge();
+                let now = self.clock.now_ms();
                 session.recording = Recording::On(Tape {
                     recorder: ScriptRecorder::new(now),
                     started_ms: now,
+                    started_edge,
                     last_ms: now,
                     hat: HatDir::Center,
                     generation: output.connection_generation,
@@ -599,11 +612,26 @@ impl CoreGateway {
                 } else {
                     Recording::Off
                 };
+                let end = RecordingCutoff {
+                    edge_seq: self.host.next_manual_edge(),
+                    at_ms: self.clock.now_ms(),
+                };
+                if matches!(session.recording, Recording::On(_)) {
+                    // SPEC-29: 先结算已写出的边沿，避免快速输入后立刻点击结束时丢失按键。
+                    self.drain_manual_taps(session, usize::MAX, Some(end));
+                    if neutralize {
+                        // SPEC-29: 点击结束即松键。归中回执之后再补收先前在驱动里写入的报告。
+                        // 外部断开、浮窗关闭和接管由各自路径归中，避免重复发送和阻塞关机预算。
+                        neutral = Some(self.controller.send_neutral());
+                        self.drain_manual_taps(session, usize::MAX, Some(end));
+                    }
+                }
                 if let Recording::On(tape) = std::mem::replace(&mut session.recording, next) {
+                    // SPEC-29: 物理按键可能仍按住，脚本文本也要补齐对应的抬起或摇杆复位。
                     let written = tape.recorder.lines().len();
                     let text = tape
                         .recorder
-                        .finish(now.max(tape.last_ms))
+                        .finish(end.at_ms.max(tape.last_ms))
                         .map_err(GatewayError::new)?;
                     self.emit_recorded(text.lines().skip(written).map(str::to_owned).collect());
                 }
@@ -611,14 +639,23 @@ impl CoreGateway {
             _ => return Err(GatewayError::new("未知的录制操作。")),
         }
         self.emit(session.event());
+        // SPEC-29: 即使掉线导致归中失败，仍须保留已录内容和补写的释放，并把串口错误返回页面。
+        if let Some(NeutralReceipt::Failed { error, .. }) = neutral {
+            return Err(GatewayError::from_error(error));
+        }
         Ok(())
     }
 
     pub(crate) fn sync_manual_taps(&self) {
-        self.drain_manual_taps(&mut self.script.0.lock().unwrap(), 256);
+        self.drain_manual_taps(&mut self.script.0.lock().unwrap(), 256, None);
     }
 
-    fn drain_manual_taps(&self, session: &mut ScriptSession, limit: usize) {
+    fn drain_manual_taps(
+        &self,
+        session: &mut ScriptSession,
+        limit: usize,
+        end: Option<RecordingCutoff>,
+    ) {
         // 窗口切换和观察线程共用接收者。关闭时先结算已写成功的边沿，避免 16 ms 观察周期吞掉首报。
         for _ in 0..limit {
             let Ok(tap) = session.taps.try_recv() else {
@@ -637,22 +674,35 @@ impl CoreGateway {
                     "虚拟手柄首个非中立手动报告已写入串口",
                 ));
             }
-            self.record_manual_tap(session, tap);
+            self.record_manual_tap(session, tap, end);
         }
     }
 
     /// 只消费串口已成功写出的手动边沿。过期连接或录制开始前的排队输入不属于本段。
-    fn record_manual_tap(&self, session: &mut ScriptSession, tap: ManualTap) {
+    fn record_manual_tap(
+        &self,
+        session: &mut ScriptSession,
+        tap: ManualTap,
+        end: Option<RecordingCutoff>,
+    ) {
         let Recording::On(tape) = &mut session.recording else {
             return;
         };
         let edge = tap.edge;
-        if edge.connection_generation != tape.generation || edge.observed_at_ms < tape.started_ms {
+        if edge.connection_generation != tape.generation
+            || edge.observed_at_ms < tape.started_ms
+            || edge.edge_seq <= tape.started_edge
+            || end.is_some_and(|end| edge.edge_seq >= end.edge_seq)
+        {
             return;
         }
         // 同一键盘帧共用保留赋值的最新观察时刻，显式边沿仍用各自源时间。
         // 两条路径交错时按写入顺序钳到上一时刻，避免产生负等待。
-        tape.last_ms = tape.last_ms.max(tap.effective_at_ms);
+        // SPEC-29: 共享边沿号排除点击结束后的同毫秒输入；合并帧的时刻也不能越过结束边界。
+        let at_ms = end.map_or(tap.effective_at_ms, |end| {
+            tap.effective_at_ms.min(end.at_ms)
+        });
+        tape.last_ms = tape.last_ms.max(at_ms);
         let inputs = match edge.change {
             ManualInputChange::Button { button, pressed } => {
                 vec![button_input(button_key(button), pressed)]
@@ -733,6 +783,7 @@ impl ScriptSession {
 }
 
 fn script_category(path: &str) -> &'static str {
+    // SPEC-20: 出闪录像由自动流程内建，脚本列表不再提供录像槽分类。
     for (word, category) in [
         ("测种", "seed"),
         ("过帧", "advance"),
@@ -740,7 +791,6 @@ fn script_category(path: &str) -> &'static str {
         ("取名", "naming"),
         ("反查", "reverse"),
         ("逃跑", "escape"),
-        ("录屏", "record"),
     ] {
         if path.contains(word) {
             return category;

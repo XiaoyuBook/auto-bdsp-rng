@@ -88,19 +88,10 @@ pub struct PokemonSummary {
     pub stats_frame: FrameKey,
 }
 
-/// 只有完整的六位读数才能得到吻合或明确不符。`observed` 保留前导零。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum TidOcrStatus {
-    Verified { observed: String },
-    Mismatch { observed: String },
-    Unreadable,
-}
-
 /// 动作中断原因。OCR 模型错误与读不清分别报告，避免误续跑。
 #[derive(Clone, Debug, PartialEq)]
 pub enum PanelOcrError {
     Cancelled,
-    InvalidTid,
     InvalidRegion(RectPx),
     Video(VideoError),
     Image(PixelError),
@@ -121,7 +112,6 @@ impl fmt::Display for PanelOcrError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => f.write_str("面板识别已取消"),
-            Self::InvalidTid => f.write_str("目标 Display TID 必须在 0..=999999 内"),
             Self::InvalidRegion(region) => write!(f, "识别区域无效：{region:?}"),
             Self::Video(error) => write!(f, "读取识别画面失败：{error}"),
             Self::Image(error) => write!(f, "裁剪识别画面失败：{error}"),
@@ -392,36 +382,7 @@ impl<'a> PanelOcr<'a> {
         )
     }
 
-    /// 读取已定位的单行 Display TID 框。目标为 `0..=999999` 内的整数。
-    /// 识别仅接受六位 ASCII 或全角数字。短读、空白和低置信度返回 `Unreadable`。
-    pub fn read_tid(
-        &self,
-        frame: &RawFrame,
-        region: RectPx,
-        expected: u32,
-    ) -> Result<TidOcrStatus, PanelOcrError> {
-        self.check_cancel()?;
-        if expected > 999_999 {
-            return Err(PanelOcrError::InvalidTid);
-        }
-        let image = crop(frame, region)?;
-        let text = self.recognize(
-            &image,
-            OcrPath::RecOnly,
-            OcrConstraint::DigitsOnly {
-                min_len: 6,
-                max_len: 6,
-            },
-        )?;
-        Ok(match text {
-            Some(observed) if observed == format!("{expected:06}") => {
-                TidOcrStatus::Verified { observed }
-            }
-            Some(observed) => TidOcrStatus::Mismatch { observed },
-            None => TidOcrStatus::Unreadable,
-        })
-    }
-
+    // SPEC-24: 自动 TID 取名后交由玩家核对，面板读取仅服务判闪与能力反查。
     /// 在已定位的对话框里检测并读取多行原文。无法读出时返回 `Ok(None)`。
     pub fn read_dialog_text(
         &self,

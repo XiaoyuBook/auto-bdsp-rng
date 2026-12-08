@@ -1,0 +1,599 @@
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+
+use arbiter::{
+    AutomationRunSlot, CancelToken, Clock, ReadinessChecker, RunSlotState, StopPlan, VirtualClock,
+};
+use bdsp_actions::{
+    blink::{BlinkCaptureConfig, BlinkEntryMode, EyeTemplate},
+    controller_port::{ControllerPort, MockEasyConTransport, SwitchButton},
+    video_hub::{FrameHub, PixelFormat, PlaneLayout, RawFrame, VideoError},
+    vision_ops::{
+        ocr::{MockOcrEngine, OcrEngine, OcrPath},
+        pixel::{GrayImage, Rect},
+    },
+};
+use bdsp_automation::{
+    ports::{
+        AutomationContext, AutomationSink, NamingResultWire, NamingStatus, WorkflowEvent,
+        WorkflowFailure,
+    },
+    scripts::FrozenScript,
+    tid::{TidRunFrozen, TidRunner},
+};
+use bdsp_config_store::configs::{LoopMode, StartPoint, TidConfig};
+use bdsp_ledger::{Phase, RoundKey, RunLedger, StopCode, StopReport};
+use bdsp_rng::{
+    generator::{IdFilter, ScanRange, generate_ids},
+    munchlax::MunchlaxAdvanceCounter,
+    prng::{SeedPair64, Xorshift128},
+};
+use ecs_runtime::ScriptBundle;
+
+const SEED: SeedPair64 = SeedPair64(0x1111111122222222, 0x3333333344444444);
+const OPEN: [u8; 4] = [0, 0, 255, 255];
+const CLOSED: [u8; 4] = [0, 128, 128, 255];
+
+#[derive(Clone, Copy)]
+enum Capture {
+    Timeout,
+    BadSeed,
+    Good,
+}
+
+/// 从已知末眨种子回推 63 个间隔。坏样本收齐 64 眨，但每个间隔都超出求解窗。
+fn frames(mode: Capture) -> Vec<(u64, bool)> {
+    let mut frames = vec![(0, false)];
+    if matches!(mode, Capture::Timeout) {
+        return frames;
+    }
+    frames.extend([(100, true), (850, false)]);
+    let mut rng = Xorshift128::new(SEED);
+    rng.rewind(63);
+    let mut time = 2.0_f64;
+    for index in 0..64 {
+        let at = (time * 1000.0).round() as u64;
+        frames.push((at, true));
+        if index != 63 {
+            frames.push((at + 710, false));
+        }
+        time += if matches!(mode, Capture::Good) {
+            rng.rangefloat(100.0, 370.0) / 30.0 - 0.048
+        } else {
+            13.0
+        };
+    }
+    frames
+}
+
+struct Replay {
+    clock: Arc<VirtualClock>,
+    frames: Vec<Vec<(u64, bool)>>,
+    origin: AtomicU64,
+    captures: AtomicUsize,
+    reads: AtomicUsize,
+    screen: AtomicBool,
+}
+
+impl FrameHub for Replay {
+    fn publish(&self, _: Arc<RawFrame>) -> Result<(), VideoError> {
+        unreachable!("回放帧由单调时钟生成")
+    }
+
+    fn latest(&self, generation: u64) -> Result<Arc<RawFrame>, VideoError> {
+        self.reads.fetch_add(1, Relaxed);
+        let now = self.clock.now_ms();
+        let origin = self.origin.load(Relaxed);
+        let capture = self.captures.load(Relaxed);
+        let (index, at, closed) = if self.screen.load(Relaxed) {
+            (0, now, false)
+        } else if capture == 0 {
+            (0, 0, false)
+        } else {
+            let frames = &self.frames[(capture - 1).min(self.frames.len() - 1)];
+            let index = frames.partition_point(|&(ms, _)| ms <= now - origin) - 1;
+            let (at, closed) = frames[index];
+            (index, origin + at, closed)
+        };
+        let id = at * 256 + index as u64 + 1;
+        Ok(Arc::new(RawFrame {
+            source_id: "tid-spec".into(),
+            frame_id: id,
+            frame_seq: id,
+            video_generation: generation,
+            captured_at_ms: at,
+            width: 2,
+            height: 2,
+            pixel_format: PixelFormat::Gray8,
+            planes: vec![PlaneLayout {
+                offset: 0,
+                stride: 2,
+            }],
+            bytes: if closed { CLOSED } else { OPEN }.into(),
+        }))
+    }
+}
+
+#[derive(Default)]
+struct Lag {
+    solve_ms: u64,
+    before_script_ms: u64,
+    first_input_ms: u64,
+}
+
+struct Events<'a> {
+    replay: &'a Replay,
+    mock: &'a MockEasyConTransport,
+    lag: &'a Lag,
+    zoom: &'a AtomicUsize,
+    zoom_at_capture: Mutex<Vec<usize>>,
+    observed: Mutex<Vec<WorkflowEvent>>,
+    reads_at_search: AtomicUsize,
+    writes_at_search: AtomicUsize,
+    measured_at: AtomicU64,
+    naming_started: AtomicBool,
+}
+
+impl AutomationSink for Events<'_> {
+    fn on_event(&self, event: WorkflowEvent) {
+        match &event {
+            WorkflowEvent::CaptureProgress { done: 0, .. } => {
+                self.zoom_at_capture
+                    .lock()
+                    .unwrap()
+                    .push(self.zoom.load(Relaxed));
+                self.replay
+                    .origin
+                    .store(self.replay.clock.now_ms(), Relaxed);
+                self.replay.captures.fetch_add(1, Relaxed);
+            }
+            WorkflowEvent::CaptureProgress { done: 64, .. } => {
+                let capture = self.replay.captures.load(Relaxed);
+                let frames = &self.replay.frames[(capture - 1).min(self.replay.frames.len() - 1)];
+                let measured = self.replay.origin.load(Relaxed) + frames.last().unwrap().0;
+                self.measured_at.store(measured, Relaxed);
+                // SPEC-14: 最终闭眼时间已锁定，此处模拟求解消耗的单调时间。
+                self.replay
+                    .clock
+                    .advance_by(Duration::from_millis(self.lag.solve_ms));
+            }
+            WorkflowEvent::TidRowsPublished { .. } => {
+                self.reads_at_search
+                    .store(self.replay.reads.load(Relaxed), Relaxed);
+                self.writes_at_search
+                    .store(self.mock.writes().len(), Relaxed);
+            }
+            WorkflowEvent::PhaseChanged {
+                phase: Phase::Naming,
+                ..
+            } => {
+                self.replay
+                    .clock
+                    .advance_by(Duration::from_millis(self.lag.before_script_ms));
+            }
+            WorkflowEvent::PhaseChanged {
+                phase: Phase::Ocr, ..
+            } => {
+                // 回放可读的新屏幕帧，使旧实现确实调用一次屏幕 OCR。
+                self.replay.screen.store(true, Relaxed);
+            }
+            _ => {}
+        }
+        self.observed.lock().unwrap().push(event);
+    }
+
+    fn on_log(&self, _: Phase, _: &'static str, _: Option<&RoundKey>, _: String) {}
+
+    fn on_script_output(
+        &self,
+        _: bool,
+        message: &str,
+        _: &ecs_runtime::ScriptLocation,
+        _: Option<&RoundKey>,
+    ) {
+        if message == "tid-naming-start" {
+            self.naming_started.store(true, Relaxed);
+        }
+    }
+}
+
+fn config(targets: Vec<u32>) -> TidConfig {
+    TidConfig {
+        targets,
+        start: StartPoint::Capture,
+        range: 13,
+        delay: 2,
+        ..TidConfig::default()
+    }
+}
+
+fn freeze(
+    config: TidConfig,
+    seed_script: bool,
+    timeout_ms: u64,
+    wait_ms: u64,
+) -> Result<TidRunFrozen, WorkflowFailure> {
+    let script = |name, text| FrozenScript::compile(&ScriptBundle::standalone(name, text)).unwrap();
+    TidRunFrozen::new(
+        config,
+        EyeTemplate::new(GrayImage::new(2, 2, OPEN.into()).unwrap()).unwrap(),
+        BlinkCaptureConfig {
+            region: Rect::full(2, 2),
+            threshold: 0.9,
+            entry: BlinkEntryMode::ManualOrConfigTest,
+            timeout_ms,
+        },
+        seed_script.then(|| script("seed.ecs", "B 100\n".to_owned())),
+        script(
+            "name.ecs",
+            format!("PRINT 'tid-naming-start'\nWAIT {wait_ms}\nA 100\n"),
+        ),
+    )
+}
+
+struct ResultWire {
+    report: Arc<StopReport>,
+    events: Vec<WorkflowEvent>,
+    zoom_at_capture: Vec<usize>,
+    seed_runs: usize,
+    reads_after_search: usize,
+    ocr_calls: usize,
+    writes_after_search: usize,
+    measured_at: u64,
+    naming_started: bool,
+}
+
+impl ResultWire {
+    fn naming(&self) -> &NamingResultWire {
+        self.events
+            .iter()
+            .find_map(|event| match event {
+                WorkflowEvent::NamingFinished { result } => Some(result),
+                _ => None,
+            })
+            .expect("需要取名结果")
+    }
+
+    fn entered_naming(&self) -> bool {
+        self.events.iter().any(|event| {
+            matches!(
+                event,
+                WorkflowEvent::PhaseChanged {
+                    phase: Phase::Naming,
+                    ..
+                }
+            )
+        })
+    }
+}
+
+/// 运行真实采集、求解、冻结脚本和租约，只替换视频、串口及共享单调时钟。
+fn run(config: TidConfig, seed: bool, captures: &[Capture], lag: Lag) -> ResultWire {
+    let timeout = if captures.iter().all(|c| matches!(c, Capture::Timeout)) {
+        40
+    } else {
+        900_000
+    };
+    let frozen = freeze(config, seed, timeout, lag.first_input_ms).unwrap();
+    let clock = Arc::new(VirtualClock::default());
+    // 非零原点保证 TID Anchoring 没有混用进程时间或墙钟。
+    clock.advance_by(Duration::from_secs(50));
+    let replay = Arc::new(Replay {
+        clock: clock.clone(),
+        frames: captures.iter().copied().map(frames).collect(),
+        origin: 0.into(),
+        captures: 0.into(),
+        reads: 0.into(),
+        screen: false.into(),
+    });
+    let slot = AutomationRunSlot::default();
+    let permit = ReadinessChecker::<()>::default()
+        .check_and_prepare(&(), &slot, StopPlan::default())
+        .admission
+        .unwrap();
+    let controller = ControllerPort::new();
+    let mock = MockEasyConTransport::new();
+    let controller_generation = controller
+        .connect_with("COM17", Box::new(mock.clone()))
+        .unwrap();
+    let zoom = Arc::new(AtomicUsize::new(0));
+    let ocr_calls = Arc::new(AtomicUsize::new(0));
+    let sink = Events {
+        replay: &replay,
+        mock: &mock,
+        lag: &lag,
+        zoom: &zoom,
+        zoom_at_capture: Mutex::default(),
+        observed: Mutex::default(),
+        reads_at_search: 0.into(),
+        writes_at_search: 0.into(),
+        measured_at: 0.into(),
+        naming_started: false.into(),
+    };
+    let ocr: Arc<dyn OcrEngine> = Arc::new(MockOcrEngine::new({
+        let (zoom, calls) = (zoom.clone(), ocr_calls.clone());
+        move |_, path| {
+            calls.fetch_add(1, Relaxed);
+            if path == OcrPath::DetRec {
+                zoom.fetch_add(1, Relaxed);
+            }
+            Ok(("065781".to_owned(), 0.99))
+        }
+    }));
+    let runtime_clock: Arc<dyn Clock> = clock.clone();
+    let hub: Arc<dyn FrameHub> = replay.clone();
+    let ledger = RunLedger::new();
+    let ctx = AutomationContext {
+        permit: &permit,
+        slot: &slot,
+        clock: &runtime_clock,
+        wall_now_ms: &|| 1_700_000_000_000 + clock.now_ms(),
+        frame_hub: &hub,
+        video_generation: &|| 1,
+        expected_video_gen: 1,
+        controller: &controller,
+        expected_controller_gen: controller_generation,
+        ocr: Some(&ocr),
+        ledger: &ledger,
+        sink: &sink,
+        sleeper: Some(&|duration: Duration, _: &CancelToken| {
+            clock.advance_by(duration);
+        }),
+    };
+    let report = TidRunner.run(&ctx, &frozen).unwrap();
+    assert_eq!(slot.state(), RunSlotState::Idle);
+    assert!(!controller.output().lease_active);
+    ResultWire {
+        report,
+        events: sink.observed.into_inner().unwrap(),
+        zoom_at_capture: sink.zoom_at_capture.into_inner().unwrap(),
+        seed_runs: mock
+            .reports()
+            .iter()
+            .filter(|r| r.buttons == [SwitchButton::B])
+            .count(),
+        reads_after_search: replay.reads.load(Relaxed) - sink.reads_at_search.load(Relaxed),
+        ocr_calls: ocr_calls.load(Relaxed),
+        writes_after_search: mock.writes().len() - sink.writes_at_search.load(Relaxed),
+        measured_at: sink.measured_at.load(Relaxed),
+        naming_started: sink.naming_started.load(Relaxed),
+    }
+}
+
+#[test]
+fn capture_timeout_with_zero_legacy_retries_restarts_counted_round() {
+    // SPEC-13: 固定反例，旧实现第 1 轮就以 CaptureExhausted 停机。
+    let mut config = config(vec![65_781]);
+    config.loop_mode = LoopMode::Count { count: 2 };
+    config.capture_retries = 0;
+    let result = run(config, true, &[Capture::Timeout], Lag::default());
+    assert_eq!(result.report.code, StopCode::CaptureExhausted);
+    assert_eq!(result.report.key.round, 2);
+    assert_eq!(result.seed_runs, 1);
+    assert_eq!(result.zoom_at_capture, [0, 1]);
+}
+
+#[test]
+fn range_above_old_million_cap_freezes() {
+    // SPEC-22: 固定反例，前端和存储均接受的范围必须能冻结运行。
+    let mut config = config(vec![65_781]);
+    config.range = 1_500_000;
+    assert!(freeze(config, false, 40, 0).is_ok());
+}
+
+#[test]
+fn legacy_screen_ocr_setting_does_not_read_after_naming() {
+    // SPEC-24: 固定反例，历史开关和可用 OCR 同时存在也不能接管取名后的画面。
+    for mode in [
+        LoopMode::Once,
+        LoopMode::Count { count: 2 },
+        LoopMode::Infinite,
+    ] {
+        for enabled in [false, true] {
+            let mut settings = config(vec![65_781]);
+            settings.loop_mode = mode;
+            let mut legacy = serde_json::to_value(settings).unwrap();
+            legacy["ocrEnabled"] = enabled.into();
+            let result = run(
+                serde_json::from_value(legacy).unwrap(),
+                true,
+                &[Capture::Good],
+                Lag::default(),
+            );
+            assert_eq!(result.report.code, StopCode::Completed);
+            assert_eq!(result.report.key.round, 1);
+            assert_eq!(result.naming().status, NamingStatus::Done);
+            assert_eq!(result.ocr_calls, 0);
+            assert_eq!(result.reads_after_search, 0);
+            assert_eq!(result.seed_runs, 0);
+        }
+    }
+}
+
+#[test]
+fn capture_and_solver_failures_follow_round_policy() {
+    // SPEC-13 / SPEC-LOOP: 兼容字段的值不影响尝试轮次，且没有脚本就停在本轮。
+    for (mode, has_seed, expected) in [
+        (LoopMode::Once, true, 1),
+        (LoopMode::Count { count: 1 }, true, 1),
+        (LoopMode::Count { count: 3 }, true, 3),
+        (LoopMode::Count { count: 3 }, false, 1),
+        (LoopMode::Infinite, false, 1),
+    ] {
+        for retries in [0, 1, 99] {
+            let mut settings = config(vec![65_781]);
+            settings.loop_mode = mode;
+            settings.capture_retries = retries;
+            let result = run(settings, has_seed, &[Capture::Timeout], Lag::default());
+            assert_eq!(result.report.code, StopCode::CaptureExhausted);
+            assert_eq!(result.report.key.round, expected);
+            assert_eq!(result.seed_runs, (expected - 1) as usize);
+            assert_eq!(
+                result.zoom_at_capture,
+                (0..expected as usize).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    // 64 眨齐全也可能求解失败。无限模式在重开后成功取名即停机。
+    let mut settings = config(vec![65_781]);
+    settings.loop_mode = LoopMode::Infinite;
+    let result = run(
+        settings,
+        true,
+        &[Capture::BadSeed, Capture::Good],
+        Lag::default(),
+    );
+    assert_eq!(result.report.code, StopCode::Completed);
+    assert_eq!(result.report.key.round, 2);
+    assert_eq!(result.seed_runs, 1);
+    assert_eq!(result.zoom_at_capture, [0, 1]);
+    assert!(result.events.iter().any(|event| matches!(event,
+        WorkflowEvent::TimelineAppended { item } if item.text.contains("眨眼求解失败")
+    )));
+}
+
+#[test]
+fn first_script_start_checks_zoom_before_capture() {
+    // SPEC-01: 启动测种脚本与重开一致，首轮直接捕获的行为由轮次用例锁定。
+    let mut settings = config(vec![65_781]);
+    settings.start = StartPoint::Script;
+    let result = run(settings, true, &[Capture::Timeout], Lag::default());
+    assert_eq!(result.seed_runs, 1);
+    assert_eq!(result.zoom_at_capture, [1]);
+}
+
+fn ids(from: u64, extra: u64) -> Vec<u32> {
+    generate_ids(
+        SEED,
+        ScanRange {
+            initial_adv: from,
+            extra_adv: extra,
+            offset: 0,
+        },
+        IdFilter::default(),
+        None,
+    )
+    .unwrap()
+    .into_iter()
+    .map(|row| row.display_tid)
+    .collect()
+}
+
+#[test]
+fn range_bounds_and_large_scan_reach_final_candidate() {
+    // SPEC-22: 范围与 ID 空间独立，隔离大范围表的内存占用。
+    for (range, valid) in [
+        (0, true),
+        (999_999, true),
+        (1_000_000, true),
+        (2_000_000, true),
+        (1_000_000_000, true),
+        (1_000_000_001, false),
+        (u32::MAX, false),
+    ] {
+        let mut settings = config(vec![65_781]);
+        settings.range = range;
+        assert_eq!(
+            freeze(settings, false, 40, 0).is_ok(),
+            valid,
+            "range={range}"
+        );
+    }
+    const END: u32 = 2_000_000;
+    let target = ids(u64::from(END), 0)[0];
+    let mut settings = config(vec![65_781, target]);
+    settings.range = END;
+    settings.delay = END;
+    let result = run(settings, false, &[Capture::Good], Lag::default());
+    assert_eq!(result.report.code, StopCode::Completed);
+    assert_eq!(result.naming().target_adv, u64::from(END));
+    assert_eq!(result.naming().trigger_adv, 0);
+    assert!(result.events.iter().any(|event| matches!(event,
+        WorkflowEvent::TidRowsPublished { total: 8193, matches, .. } if matches.contains(&u64::from(END))
+    )));
+}
+
+#[test]
+fn earliest_pool_match_must_have_nonnegative_trigger() {
+    // SPEC-22: 枚举 Delay 边界及池顺序。结果只按可达 Adv 排序，与输入顺序无关。
+    let rows = ids(0, 13);
+    for delay in [0, 4, 5, 13, 14] {
+        for pool in [[rows[4], rows[13]], [rows[13], rows[4]]] {
+            let mut settings = config(pool.into());
+            settings.delay = delay;
+            let result = run(settings, false, &[Capture::Good], Lag::default());
+            let expected = rows
+                .iter()
+                .enumerate()
+                .skip(delay as usize)
+                .find(|(_, tid)| pool.contains(tid));
+            if let Some((adv, tid)) = expected {
+                assert_eq!(result.report.code, StopCode::Completed);
+                assert_eq!(result.naming().target_tid, *tid);
+                assert_eq!(result.naming().target_adv, adv as u64);
+                assert_eq!(result.naming().trigger_adv, adv as i64 - i64::from(delay));
+            } else {
+                assert_eq!(result.report.code, StopCode::NoCandidate);
+                assert_eq!(result.writes_after_search, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn measured_at_last_blink_is_shared_by_both_late_fences() {
+    let target = ids(4, 0)[0];
+    // SPEC-14: 目标触发 Adv=0。分别在测种求解、脚本准备、解释器首键之前跨过下一眨。
+    for lag in [
+        Lag::default(),
+        Lag {
+            solve_ms: 13_000,
+            ..Lag::default()
+        },
+        Lag {
+            before_script_ms: 13_000,
+            ..Lag::default()
+        },
+        Lag {
+            first_input_ms: 13_000,
+            ..Lag::default()
+        },
+        Lag {
+            solve_ms: 35_000,
+            ..Lag::default()
+        },
+    ] {
+        let inserted = lag.solve_ms + lag.before_script_ms + lag.first_input_ms;
+        let entered_naming = lag.solve_ms == 0;
+        let script_started = entered_naming && lag.before_script_ms == 0;
+        let mut settings = config(vec![target]);
+        settings.delay = 4;
+        let result = run(settings, false, &[Capture::Good], lag);
+        let naming = result.naming();
+        let mut counter =
+            MunchlaxAdvanceCounter::new(SEED.into(), 0, result.measured_at as f64 / 1000.0)
+                .unwrap();
+        let now = (result.measured_at as f64 + naming.waited_ms) / 1000.0;
+        counter.advance_to(now).unwrap();
+        assert_eq!(naming.trigger_adv, 0);
+        assert_eq!(naming.actual_adv, counter.current_advances());
+        assert!((inserted as f64..=inserted as f64 + 15.0).contains(&naming.waited_ms));
+        assert_eq!(result.entered_naming(), entered_naming);
+        assert_eq!(result.naming_started, script_started);
+        if inserted == 0 {
+            assert_eq!(result.report.code, StopCode::Completed);
+            assert_eq!(naming.actual_adv, 0);
+        } else {
+            assert_eq!(result.report.code, StopCode::MissedTrigger);
+            assert_eq!(naming.status, NamingStatus::SkippedLate);
+            assert!(naming.actual_adv > 0);
+            assert_eq!(result.writes_after_search, 0);
+        }
+    }
+}

@@ -14,7 +14,8 @@ const STARTER_SPECIES: [u32; 3] = [387, 390, 393];
 const DEFAULT_SHINY_THRESHOLD: f64 = 4.0;
 const DEFAULT_STARTER_SHINY_THRESHOLD: f64 = 5.0;
 const FRAME_1080P: (u32, u32) = (1920, 1080);
-const OCR_FIELDS: [&str; 11] = [
+// SPEC-24: OCR 框仅解析仍在使用的字段，历史训练家证框随其他未知字段安全忽略。
+const OCR_FIELDS: [&str; 10] = [
     "nature",
     "characteristic",
     "hp",
@@ -25,7 +26,6 @@ const OCR_FIELDS: [&str; 11] = [
     "spe",
     "shinyDialog",
     "starterBattle",
-    "displayTid",
 ];
 
 /// OCR 区域和标定该区域所用的原始画面尺寸。单位均为像素。
@@ -52,7 +52,17 @@ pub struct ResolvedOcrRegion {
 #[derive(Serialize, Deserialize)]
 struct Regions {
     version: u32,
+    #[serde(deserialize_with = "deserialize_regions")]
     regions: BTreeMap<String, OcrRegion>,
+}
+
+// SPEC-24: 废弃的训练家证框连旧值也不校验，避免阻塞其他 OCR 框加载。
+fn deserialize_regions<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, OcrRegion>, D::Error> {
+    let mut regions = Map::<String, Value>::deserialize(deserializer)?;
+    regions.remove("displayTid");
+    serde_json::from_value(Value::Object(regions)).map_err(D::Error::custom)
 }
 
 /// 一种目标宝可梦和按 OR 匹配的筛选条件组。
@@ -251,7 +261,11 @@ pub struct HuntConfig {
     /// 反查窗口（帧）。
     pub reverse_window: u32,
     /// 插槽到脚本路径的映射。
+    #[serde(deserialize_with = "HuntConfig::deserialize_scripts")]
     pub scripts: BTreeMap<String, Option<String>>,
+    /// 命中闪光时由独占手柄长按截图键 5000 毫秒。
+    #[serde(default = "HuntConfig::default_true")]
+    pub auto_record_on_shiny: bool,
     /// 是否使用御三家托管配方。
     pub starter_auto: bool,
     /// 普通定点判闪阈值（秒），`0` 关闭自动 OCR 判闪。
@@ -288,6 +302,7 @@ impl Default for HuntConfig {
             starter_delays_by_species: BTreeMap::new(),
             reverse_window: 500,
             scripts: BTreeMap::new(),
+            auto_record_on_shiny: true,
             starter_auto: false,
             shiny_threshold_sec: DEFAULT_SHINY_THRESHOLD,
             starter_shiny_threshold_sec: DEFAULT_STARTER_SHINY_THRESHOLD,
@@ -302,6 +317,19 @@ impl Default for HuntConfig {
 }
 
 impl HuntConfig {
+    fn default_true() -> bool {
+        true
+    }
+
+    fn deserialize_scripts<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<String, Option<String>>, D::Error> {
+        let mut scripts = Map::<String, Value>::deserialize(deserializer)?;
+        // SPEC-20: 内建录像不再读取旧路径，连历史无效值也直接安全丢弃。
+        scripts.remove("record");
+        serde_json::from_value(Value::Object(scripts)).map_err(serde::de::Error::custom)
+    }
+
     /// 从旧版或当前 JSON 解析定点设置，迁移单一判闪阈值及旧 Delay 字段。
     /// 允许普通阈值为零，返回显式的两个阈值与当前普通 Delay。字段损坏时返回错误。
     pub fn normalize(mut value: Value) -> Result<Self, StoreError> {
@@ -397,7 +425,8 @@ pub struct HuntDelayUpdate {
     pub delay: HuntDelay,
 }
 
-/// TID 流程持久配置。没有 `ocrEnabled` 字段的旧文件默认禁用 OCR。
+/// TID 流程持久配置。
+// SPEC-24: 取名后由玩家人工核对，Serde 安全忽略旧文件的 OCR 开关。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TidConfig {
@@ -419,8 +448,6 @@ pub struct TidConfig {
     pub scripts: BTreeMap<String, Option<String>>,
     /// 测种失败后可重试的次数（0–99）。
     pub capture_retries: u32,
-    /// 是否启用 TID OCR。全新设置和旧配置缺省均为 `false`。
-    pub ocr_enabled: bool,
 }
 
 impl Default for TidConfig {
@@ -434,7 +461,6 @@ impl Default for TidConfig {
             loop_mode: LoopMode::Once,
             scripts: BTreeMap::from([("seed".into(), None), ("naming".into(), None)]),
             capture_retries: 0,
-            ocr_enabled: false,
         }
     }
 }
@@ -733,18 +759,11 @@ fn resolve_region(
         "spe" => Some(rect(475, 596, 85, 39)),
         _ => None,
     };
-    if let Some(custom) = custom {
-        let region = if id == "displayTid" {
-            (custom.width == width && custom.height == height).then_some(custom.rect)
-        } else {
-            custom.rect.clip(width, height)
+    if let Some(rect) = custom.and_then(|region| region.rect.clip(width, height)) {
+        return ResolvedOcrRegion {
+            rect,
+            is_default: false,
         };
-        if let Some(rect) = region {
-            return ResolvedOcrRegion {
-                rect,
-                is_default: false,
-            };
-        }
     }
     let fallback = match id {
         "shinyDialog" => {

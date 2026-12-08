@@ -314,33 +314,33 @@
 
 | 规格编号 | 优先级 | 审计编号 | 变更类型 | 核心摘要 | 当前状态 |
 | --- | --- | --- | --- | --- | --- |
-| `SPEC-01` | P0 | `#1` / `TID-已有#1` | 修复 + 锁定 | 仅脚本起步与第 2 轮起跑测种脚本前做缩放检查；直接捕获/校正禁查 | 待实现 |
-| `SPEC-02` | P0 | `HUNT-N01` | 修复 | 修正过场预留分支方向与 `reserve=0` 禁用，同步修正前端提示文案 | 待实现 |
-| `SPEC-03` | P0 | `HUNT-N02` + 第25项补充 | 修复 | 过场首校强制 20 眨 + Timeline 冻结透传 + `hit()` 接入 Timeline + 20 眨回退全量搜索 + 7 眨不截断 | 待实现 |
+| `SPEC-01` | P0 | `#1` / `TID-已有#1` | 修复 + 锁定 | 仅脚本起步与第 2 轮起跑测种脚本前做缩放检查；直接捕获/校正禁查 | Rust 已落地 · `zoom_is_checked_only_before_starting_a_seed_script` |
+| `SPEC-02` | P0 | `HUNT-N01` | 修复 | 修正过场预留分支方向与 `reserve=0` 禁用，同步修正前端提示文案 | Rust 已落地 · `spec02_zero_reserve_does_not_require_a_transition_template`；待同步前端说明 |
+| `SPEC-03` | P0 | `HUNT-N02` + 第25项补充 | 修复 | 过场首校强制 20 眨 + Timeline 冻结透传 + `hit()` 接入 Timeline + 20 眨回退全量搜索 + 7 眨不截断 | Rust 已落地 · `transition_correction_waits_for_the_frozen_timeline`；待实机 |
 | `SPEC-04` | P0 | `HUNT-N06` | 修复 | 逃跑续搜后重置过场/过帧标志与线性时钟，切回正常配置校正 | 待实现 |
 | `SPEC-05` | P0 | `HUNT-N03` | 修复 | 移除最多过帧 1 次限制，恢复多段分段过帧、过场后 `$地下过帧=0` 与超重测阈值重开 | 待实现 |
-| `SPEC-06` | P0 | `HUNT-N04` / `TID-N06` | 修复 + 升级 | 视频硬故障立即拦截（0 游戏按键）→ 归中 → 末帧放大检测退回 Switch 桌面 → 精准报错与通知 | 待实现 |
+| `SPEC-06` | P0 | `HUNT-N04` / `TID-N06` | 修复 + 升级 | 视频硬故障立即拦截（0 游戏按键）→ 归中 → 末帧放大检测退回 Switch 桌面 → 精准报错与通知 | Rust 已落地 · `video_fault_parks_controller_and_notifies_during_preparation_and_wait`；待实机 |
 | `SPEC-07` | P0 | `HUNT-N05` | 修复 | 错过首个触发帧后留在同 Seed 顺延切下一个可达候选 | 待实现 |
-| `SPEC-08` | P0 | `#2` / `STARTER-N01` | 修复 | 御三家托管交接起点修正为 `Adv=1`，严格按 `19.190 s` 校验准备余量 | 待实现 |
-| `SPEC-09` | P0 | `#3` | 修复 | 完整补齐同步双表、队首切换脚本、同步撞闪脚本与同步性格覆盖 | 待实现 |
+| `SPEC-08` | P0 | `#2` / `STARTER-N01` | 修复 | 御三家托管交接起点修正为 `Adv=1`，严格按 `19.190 s` 校验准备余量 | Rust 已落地 · `managed_starter_selects_at_target_minus_delay`；待实机 |
+| `SPEC-09` | P0 | `#3` | 修复 | 完整补齐同步双表、队首切换脚本、同步撞闪脚本与同步性格覆盖 | Rust 已落地 · `spec09_both_sync_start_modes_check_switch_and_hit_slots`；待前端脚本槽 |
 | `SPEC-10` | P1 | `#5` | 修复 | 过场校正连败 2 次直接进下一轮重跑测种脚本，普通校正保留原地补救重测 | 待实现 |
 | `SPEC-11` | P1 | `#7` | 修复 | 判闪监看与撞闪/选球并发启动（游走按进战信号），两阶段每段超时恢复 `30 s` | 待实现 |
 | `SPEC-12` | P1 | `#8` | 修复 | 目标为御三家时无论是否托管均用御三家判闪词，且「未知」强制停机保护 | 待实现 |
-| `SPEC-13` | P1 | `TID-已有#2` | 修复 | 自动 TID 捕获/求解失败服从轮次策略重开，移除隐藏 `captureRetries=0` 停机 | 待实现 |
+| `SPEC-13` | P1 | `TID-已有#2` | 修复 | 自动 TID 捕获/求解失败服从轮次策略重开，移除隐藏 `captureRetries=0` 停机 | Rust 已落地 · `tid_preflight_uses_runtime_range_and_allows_capture_without_restart_script` |
 | `SPEC-14` | — | `TID-N01` | 保留主线 | 以第 64 眨测量点作 `Adv=0` 起点，补跨 Adv 求解耗时迟到回归 | 已对齐（保留主线） |
-| `SPEC-15` | P1 | `PROBE-N01` / `PROBE-N02` | 修复 + 升级 | Seed 配置必须先保存再试测；试测/手动/自动测种成功统一回填「最近成功 Seed」 | 待实现 |
+| `SPEC-15` | P1 | `PROBE-N01` / `PROBE-N02` | 修复 + 升级 | Seed 配置必须先保存再试测；试测/手动/自动测种成功统一回填「最近成功 Seed」 | Rust 已落地 · 自动入口回放及 `probe_and_manual_seed_capture_share_recent_success_and_use_saved_parameters`；待前端回填 |
 | `SPEC-16` | P1 | `TOOL-N01` | 修复 | 桌面端补齐 QQ 私聊/群聊 6 位验证码绑定，兼容旧版下划线字段配置 | 待实现 |
 | `SPEC-17` | P2 | `#4` | 修复 | 同 Seed 连续 3 轮熔断按 `reachable == 0` 判断 | 待实现 |
 | `SPEC-18` | P2 | `#6` / `SEED-N02` | 修复 | 自动定点 20 眨校正复用独占手柄补齐第 10 眨 `L 100 ms` 保活；所有保活告警透出日志 | 待实现 |
 | `SPEC-19` | P2 | `#9` | 调整（方案 C） | 未闪且开逃跑续搜且有晚候选直接逃跑跳过反查；准备结束本轮按反查槽是否配置执行反查 | 待实现 |
-| `SPEC-20` | P2 | `#10` | 新规格重构 | 移除录像脚本槽，改为定点/御三家统一「出闪自动录像」开关 + 内建 `Capture 5000` | 待实现 |
+| `SPEC-20` | P2 | `#10` | 新规格重构 | 移除录像脚本槽，改为定点/御三家统一「出闪自动录像」开关 + 内建 `Capture 5000` | Rust 已落地 · `spec20_ignores_the_legacy_record_asset`；待前端开关 |
 | `SPEC-21` | P2 | `HUNT-N07` | 保留 + 文案 | 保留校正后相对向后范围 `[当前帧, 当前帧 + 搜索范围]`，明确前端标签与提示文案 | 待确认文案 |
-| `SPEC-22` | P2 | `TID-N02` | 保留 + 修复 | 保留多目标池选最早可达目标；移除后台预检 `999,999` 硬截断对齐前端与原版 | 待实现 |
+| `SPEC-22` | P2 | `TID-N02` | 保留 + 修复 | 保留多目标池选最早可达目标；移除后台预检 `999,999` 硬截断对齐前端与原版 | Rust 已落地 · `tid_preflight_uses_runtime_range_and_allows_capture_without_restart_script` |
 | `SPEC-23` | P2 | `TID-N03` | 修复 | 小卡比兽 64 眨无双眨眼，第 64 次闭眼立即结束采样并求解 | 待实现 |
-| `SPEC-24` | P2 | `TID-N04` | 清理废案 | 彻底移除自动 TID 可选屏幕 OCR 核对/反查延迟代码与 UI | 待清理 |
+| `SPEC-24` | P2 | `TID-N04` | 清理废案 | 彻底移除自动 TID 可选屏幕 OCR 核对/反查延迟代码与 UI | Rust 已清理 · `tid_ignores_legacy_ocr_fields_and_other_desktop_configs_roundtrip` 与 `default_naming_keeps_the_scene_without_ocr`；待前端清理 |
 | `SPEC-25` | P2 | `SEED-N01` / `SEED-N03` | 保留 + 修复 | 保留手动 `0..1,000,000` 与 20 眨 Timeline；线性实时走表周期统一为 `1.018 s` | 待实现 |
 | `SPEC-26` | P2 | `TOOL-N02` | 修复 | 手动判闪校准补齐 `× 1.2` 建议阈值、一键写回定点设置与按物种默认模式 | 待实现 |
 | `SPEC-27` | P2 | `TOOL-N03` + 自动反查 OCR | 修复 | 个性全图兜底；能力页 `0%/+12%/+24%` 外层三级扩框重查；统一 `1.0 s` / `RIGHT 200 ms + 2.0 s`；手动支持部分框选并同源复用 | 待实现 |
 | `SPEC-28` | — | `TOOL-N04` | 保留主线 | 独立 ID 表维持简洁布局 | 已对齐（保留主线） |
-| `SPEC-29` | P2 | `ECS-N01` | 修复 | 录制暂停/停止先排空事件队列，再补写抬起并立即向 Switch 发归中松键 | 待实现 |
-| `SPEC-30` | P3 | `ECS-N02` / `ECS-AMIIBO` | 修复 + 清理 | 录制裁剪首尾空等 `WAIT`；彻底清理 Amiibo 功能（语句显式报错）；暂不做 `_参数` 表单与页内虚拟按钮 | 待实现 / 待清理 |
+| `SPEC-29` | P2 | `ECS-N01` | 修复 | 录制暂停/停止先排空事件队列，再补写抬起并立即向 Switch 发归中松键 | Rust 已落地 · `spec29_recording`；待实机 |
+| `SPEC-30` | P3 | `ECS-N02` / `ECS-AMIIBO` | 修复 + 清理 | 录制裁剪首尾空等 `WAIT`；彻底清理 Amiibo 功能（语句显式报错）；暂不做 `_参数` 表单与页内虚拟按钮 | Rust 已落地 · `recording_preserves_native_and_page_edges_after_reopening`；待前端清理 Amiibo |

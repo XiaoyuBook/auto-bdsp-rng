@@ -18,9 +18,6 @@ use serde_json::Value;
 
 use crate::{ports::WorkflowFailure, scripts::FrozenScripts};
 
-/// TID 表逐行存储。限制搜索帧上界，防止请求耗尽进程内存。
-pub const MAX_TID_RANGE: u32 = 999_999;
-
 /// 请求方所观察到的设备代数。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeviceGeneration {
@@ -87,15 +84,14 @@ pub struct HuntPreflight<'a> {
     pub existing_seed: Option<(SeedPair64, u64)>,
 }
 
-/// TID 预检使用提交的配置，默认无需 OCR 引擎或识别区域。
+/// TID 预检使用提交的配置。
+// SPEC-24: 取名后交给玩家核对，设备准入不要求 OCR。
 pub struct TidPreflight<'a> {
     pub request: &'a PreflightRequest,
     pub devices: PreflightDevices,
     pub config: &'a TidConfig,
     pub template: Option<TemplateReadiness<'a>>,
     pub scripts: &'a FrozenScripts,
-    /// 调用方已将 `displayTid` 投影到当前代的有效像素区域。
-    pub ocr_region_ready: bool,
 }
 
 /// 生成定点预检结果，不竞争槽位且不发设备报文。
@@ -290,7 +286,8 @@ fn hunt_checker<'a>() -> ReadinessChecker<HuntPreflight<'a>> {
         })
     });
     checker.register(|ctx| {
-        let required = ctx.config.start == StartPoint::Script || repeats(ctx.config.loop_mode);
+        // SPEC-10: 从玩家现场起步可完成首轮，未配脚本时只禁止重开。
+        let required = ctx.config.start == StartPoint::Script;
         Some(script_item(
             ctx.scripts,
             "seed",
@@ -321,13 +318,37 @@ fn hunt_checker<'a>() -> ReadinessChecker<HuntPreflight<'a>> {
             .then(|| script_item(ctx.scripts, "transition", "transition", "过场脚本", true))
     });
     checker.register(|ctx| {
-        (!ctx.config.starter_auto && ctx.config.escape_continue)
+        // SPEC-19: 未选逃跑脚本时允许正常收尾，反查槽独立生效。
+        (!ctx.config.starter_auto && ctx.config.escape_continue && selected(ctx, "escape"))
             .then(|| script_item(ctx.scripts, "escape", "escape", "逃跑脚本", true))
     });
     checker.register(|ctx| {
-        selected(ctx, "record")
-            .then(|| script_item(ctx.scripts, "record", "record", "录像脚本", true))
+        if ctx.config.starter_auto {
+            return None;
+        }
+        let mode = ctx.config.sync_mode.as_str();
+        let valid = mode == "off"
+            || (matches!(mode, "sync" | "noSync")
+                && NATURES.contains(&ctx.config.sync_nature.trim()));
+        // SPEC-09: 不论初始队首是否同步，启用同步都需要有效的同步性格与两种动作。
+        Some(condition(
+            "syncMode",
+            "同步模式",
+            true,
+            valid,
+            "请选择有效的同步模式和性格",
+            "调整同步设置",
+        ))
     });
+    for (slot, label) in [
+        ("sync_switch", "队首切换脚本"),
+        ("sync_shiny", "同步撞闪脚本"),
+    ] {
+        checker.register(move |ctx| {
+            (!ctx.config.starter_auto && matches!(ctx.config.sync_mode.as_str(), "sync" | "noSync"))
+                .then(|| script_item(ctx.scripts, slot, slot, label, true))
+        });
+    }
     checker.register(|ctx| {
         let needs_ocr = ctx.config.starter_auto
             || ctx.config.shiny_threshold_sec > 0.0
@@ -365,10 +386,11 @@ fn tid_checker<'a>() -> ReadinessChecker<TidPreflight<'a>> {
             true,
             ctx.config.start != StartPoint::Correction
                 && ctx.config.capture_retries <= 99
-                && ctx.config.range <= MAX_TID_RANGE
+                // SPEC-22: 启动门禁和运行器接受同一上限，避免拦住大范围目标搜索。
+                && ctx.config.range <= crate::tid::TID_SEARCH_LIMIT
                 && ctx.config.delay <= 1_000_000_000
                 && !matches!(ctx.config.loop_mode, LoopMode::Count { count } if !(1..=9_999).contains(&count)),
-            "请检查起点、范围（最多 999999 帧）、循环次数或重试次数",
+            "请检查起点、范围（最多 10 亿帧）、循环次数或重试次数",
             "调整运行参数",
         ))
     });
@@ -389,7 +411,8 @@ fn tid_checker<'a>() -> ReadinessChecker<TidPreflight<'a>> {
             "seed",
             "tidSeed",
             "TID 测种脚本",
-            ctx.config.start == StartPoint::Script || repeats(ctx.config.loop_mode),
+            // SPEC-13: 直接捕获可先完成首轮；未配测种脚本时只禁止启动下一轮。
+            ctx.config.start == StartPoint::Script,
         ))
     });
     checker.register(|ctx| {
@@ -401,23 +424,7 @@ fn tid_checker<'a>() -> ReadinessChecker<TidPreflight<'a>> {
             true,
         ))
     });
-    checker.register(|ctx| {
-        ctx.config.ocr_enabled.then(|| {
-            condition(
-                "displayTid",
-                "Display TID OCR",
-                true,
-                ctx.devices.ocr_ready && ctx.ocr_region_ready,
-                "请配置 OCR 引擎和 Display TID 区域",
-                "配置 Display TID OCR",
-            )
-        })
-    });
     checker
-}
-
-fn repeats(mode: LoopMode) -> bool {
-    matches!(mode, LoopMode::Infinite | LoopMode::Count { count: 2.. })
 }
 
 fn selected(ctx: &HuntPreflight<'_>, slot: &str) -> bool {
@@ -429,7 +436,9 @@ fn selected(ctx: &HuntPreflight<'_>, slot: &str) -> bool {
 }
 
 fn transition_configured(ctx: &HuntPreflight<'_>) -> bool {
-    !ctx.config.starter_auto
+    // SPEC-02: 预留为零不进过场，残留的路径或模板不应阻塞普通过帧。
+    ctx.config.transition_reserve > 0
+        && !ctx.config.starter_auto
         && (selected(ctx, "transition") || ctx.scripts.contains_key("transition"))
 }
 

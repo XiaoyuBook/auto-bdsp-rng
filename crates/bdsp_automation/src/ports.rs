@@ -27,6 +27,7 @@ use bdsp_ledger::{
     RoundFrozen, RoundKey, RoundOutcome, RoundSummary, RunLedger, StopCode, StopReport, TaskKind,
     TidOutcome, TimelineItem,
 };
+use bdsp_rng::SeedPair64;
 
 /// 采集进度的用途。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,18 +66,15 @@ pub struct SearchSnapshotWire {
     pub locked_adv: Option<u64>,
 }
 
-/// 取名完成、双时钟门禁或可选屏幕复核的结果。
+/// 取名完成或双时钟门禁的结果。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NamingStatus {
     Done,
     SkippedLate,
     Failed,
-    Verified,
-    Mismatch,
-    Unreadable,
 }
 
-/// 取名结果。推进量单位为帧，等待时间单位为毫秒，OCR 文本保留前导零。
+/// 取名结果。推进量单位为帧，等待时间单位为毫秒。
 #[derive(Clone, Debug, PartialEq)]
 pub struct NamingResultWire {
     pub run_id: String,
@@ -87,7 +85,6 @@ pub struct NamingResultWire {
     pub trigger_adv: i64,
     pub actual_adv: u64,
     pub waited_ms: f64,
-    pub verified_tid: Option<String>,
 }
 
 /// 与账本提交顺序一致的运行增量，由网关投影到桌面契约。
@@ -177,6 +174,9 @@ pub enum WorkflowEvent {
 /// 同步、线程安全的运行事件出口。回调应快速返回。
 pub trait AutomationSink: Send + Sync {
     fn on_event(&self, event: WorkflowEvent);
+
+    /// 通知宿主自动测种成功，供工具页更新基准 Seed；校正不触发。
+    fn on_seed_captured(&self, _seed: SeedPair64, _kind: TaskKind) {}
     fn on_log(&self, phase: Phase, source: &'static str, key: Option<&RoundKey>, text: String);
     /// 转发脚本输出及原始位置。自动化调用附带对应轮次。
     fn on_script_output(
@@ -304,17 +304,17 @@ impl AutomationContext<'_> {
         if self.permit.cancel_token().is_cancelled() {
             return Err(WorkflowFailure::new(StopCode::UserStopped, "运行已取消"));
         }
-        if (self.video_generation)() != self.expected_video_gen {
-            return Err(WorkflowFailure::new(
-                StopCode::DeviceLost,
-                "视频主动断开或已切换采集源",
-            ));
-        }
-        // SPEC-06: 采集卡掉线或窗口关闭不一定推进代数。纯倒计时也须停止，不能等到下一次取帧才拦截游戏按键。
+        // SPEC-06: 后端故障原因优先于代数变化；纯等待也必须拦住后续游戏按键。
         if let Some(error) = self.frame_hub.hard_fault(self.expected_video_gen) {
             return Err(WorkflowFailure::new(
                 StopCode::DeviceLost,
                 video_fault_detail(&error),
+            ));
+        }
+        if (self.video_generation)() != self.expected_video_gen {
+            return Err(WorkflowFailure::new(
+                StopCode::DeviceLost,
+                "视频主动断开或已切换采集源",
             ));
         }
         let controller = self.controller.output();

@@ -1,14 +1,19 @@
 //! 自动定点运行器。运行参数、视觉模板与脚本在准入时冻结，筛选和 Delay 在轮次边界冻结。
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, mpsc},
+    thread,
+};
 
 use bdsp_actions::{
     blink::{
         self, BlinkActionError, BlinkCapture, BlinkCaptureConfig, BlinkEntryMode, BlinkEvent,
         EyeTemplate,
     },
-    ocr_panels::{PanelOcr, SummaryNavigationTiming, SummaryRegions},
-    timing::{self, ActionError, DialogStage, FrameCursor},
+    controller_port::SwitchButton,
+    ocr_panels::{PanelOcr, PanelOcrError, SummaryNavigationTiming, SummaryRegions},
+    timing::{self, ActionContext, ActionError, DialogStage, FrameCursor},
     video_hub::RectPx,
 };
 use bdsp_config_store::{
@@ -24,7 +29,10 @@ use bdsp_ledger::{
 };
 use bdsp_rng::{
     SeedPair64,
-    blink::{AdvAnchor, AdvanceMode, ReidentifyMode, TRACKING_PERIOD_SEC, project_adv},
+    blink::{
+        AdvAnchor, AdvanceMode, ReidentifyMode, TRACKING_PERIOD_SEC, TimelineConfig, project_adv,
+        time_to_adv_sec,
+    },
     filter::{ShinyFilter as RngShinyFilter, TargetFilter as RngFilter},
     generator::{
         Lead, ScanRange, StaticRequest, StaticRow, TrainerProfile, generate_static, reverse_lookup,
@@ -41,7 +49,8 @@ use crate::{
     preflight::decode_target,
     scripts::{FrozenScript, FrozenScripts},
     starter::{
-        STARTER_PREPARATION_MS, StarterRecipe, StarterSeed, TIMELINE_BUFFER, validate_starter_delay,
+        STARTER_INITIAL_ADV, StarterRecipe, StarterSeed, TIMELINE_BUFFER,
+        starter_target_is_reachable, validate_starter_delay,
     },
 };
 
@@ -57,12 +66,11 @@ fn advance_and_plan(
     current: u64,
     frames: u64,
     threshold: u32,
+    passed_transition: bool,
 ) -> Result<AdvanceRecovery, WorkflowFailure> {
     let parameter = i32::try_from(frames).map_err(WorkflowFailure::script)?;
-    script.run_with_parameters(
-        ctx,
-        [("_目标帧数".into(), ecs_runtime::ScriptValue::Int(parameter))],
-    )?;
+    // SPEC-05: 离开地下后仍需多段逼近，补跑必须关闭原脚本的地下过帧开关。
+    script.run_hunt_advance(ctx, parameter, passed_transition)?;
     Ok(if frames > u64::from(threshold) {
         AdvanceRecovery::Recapture
     } else {
@@ -72,11 +80,95 @@ fn advance_and_plan(
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum AdvancePlan {
+    Wait,
+    Advance(u64),
+    Transition,
+    Restart,
+}
+
+fn advance_plan(
+    remaining: u64,
+    reserve: u32,
+    max_wait: u32,
+    has_transition: bool,
+    passed: bool,
+    custom: bool,
+    threshold: u32,
+) -> AdvancePlan {
+    if !custom {
+        return AdvancePlan::Wait;
+    }
+    // SPEC-02: 地下高速过帧先逼近预留边界，进了边界才离开地下；预留零走普通路径。
+    if !passed && has_transition && reserve > 0 {
+        return match remaining.checked_sub(u64::from(reserve)) {
+            Some(frames) if frames > 0 => AdvancePlan::Advance(frames),
+            _ => AdvancePlan::Transition,
+        };
+    }
+    if remaining <= u64::from(max_wait) {
+        AdvancePlan::Wait
+    } else if passed && remaining > u64::from(threshold) {
+        // SPEC-05: 过场后已离开起点；大幅过帧不能再用原地重测兜底。
+        AdvancePlan::Restart
+    } else {
+        AdvancePlan::Advance(remaining)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CorrectionKind {
+    Normal,
+    FirstTransition,
+    AfterTransition,
+}
+
+impl CorrectionKind {
+    fn active(passed_transition: bool) -> Self {
+        if passed_transition {
+            Self::AfterTransition
+        } else {
+            Self::Normal
+        }
+    }
+
+    fn settings(
+        self,
+        template: &HuntSeedTemplate,
+        hint: u64,
+        limit: u64,
+    ) -> (ReidentifyMode, Option<u64>, u64, AdvanceMode) {
+        // SPEC-03: 首次离开地下强制 20 眨及无提示全量搜索；后续由过场模板决定模式。
+        let tracking = AdvanceMode::Tracking { npc: template.npc };
+        match self {
+            Self::FirstTransition => (
+                ReidentifyMode::OnePokemonNpc,
+                None,
+                1_000_000,
+                AdvanceMode::TimelineWithDelay(template.timeline),
+            ),
+            _ if template.one_pk_npc => (
+                ReidentifyMode::OnePokemonNpc,
+                Some(hint),
+                limit.max(1_000_000),
+                AdvanceMode::TimelineWithDelay(template.timeline),
+            ),
+            _ => (
+                ReidentifyMode::Regular { npc: template.npc },
+                Some(hint),
+                limit,
+                tracking,
+            ),
+        }
+    }
+}
+
 const MAX_CAPTURE_FAILURES: u32 = 5;
 const MAX_SAME_SEED_EMPTY: u32 = 3;
 const MAX_CANDIDATES: usize = 200_000;
 const SEARCH_CHUNK_FRAMES: u64 = 16_384;
-const DIALOG_TIMEOUT_MS: u64 = 25_000;
+const DIALOG_TIMEOUT_MS: u64 = 30_000;
 const OCR_MIN_CONFIDENCE: f64 = 0.6;
 
 /// 预检构建的眼睛模板和测种时序。区域为原图像素，采集预算为毫秒。
@@ -86,6 +178,8 @@ pub struct HuntSeedTemplate {
     pub capture: BlinkCaptureConfig,
     pub npc: u8,
     pub one_pk_npc: bool,
+    /// 过场校正后使用的冻结时间线，白屏延迟以秒计，推进补偿以帧计。
+    pub timeline: TimelineConfig,
 }
 
 /// 冻结的判闪及反查区域。所有矩形均为原图像素。
@@ -113,7 +207,7 @@ pub struct HuntPreparation {
     pub ocr_regions: HuntOcrRegions,
 }
 
-/// 定点配方。托管模式只替代撞闪步骤，测种和可选的记录脚本仍随运行冻结。
+/// 定点配方。托管模式只替代撞闪步骤，测种和反查脚本仍随运行冻结。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HuntRecipe {
     Custom,
@@ -126,7 +220,7 @@ pub struct HuntRunFrozen {
     prepared: HuntPreparation,
     encounter: bdsp_rng::species::Encounter,
     recipe: HuntRecipe,
-    lead: Lead,
+    sync_lead: Option<Lead>,
     wait_frames: u64,
 }
 
@@ -140,6 +234,10 @@ impl HuntRunFrozen {
         let encounter = *encounter(species, prepared.profile.version)
             .ok_or_else(|| WorkflowFailure::script("没有适用于当前版本的定点物种预设"))?;
         let recipe = if config.starter_auto {
+            // SPEC-08: 托管以 Adv=1 的新测种为起点，已有 Seed 校正不提供该物理锚点。
+            if config.start == StartPoint::Correction {
+                return Err(WorkflowFailure::script("御三家托管需要从新测种交接"));
+            }
             StarterRecipe::new(species, prepared.first_round.delay)?;
             HuntRecipe::ManagedStarter { species }
         } else {
@@ -148,10 +246,8 @@ impl HuntRunFrozen {
             }
             HuntRecipe::Custom
         };
-        if (config.start == StartPoint::Script || config.loop_mode != LoopMode::Once)
-            && !prepared.scripts.contains_key("seed")
-        {
-            return Err(WorkflowFailure::script("所选起点或循环方式需要测种脚本"));
+        if config.start == StartPoint::Script && !prepared.scripts.contains_key("seed") {
+            return Err(WorkflowFailure::script("脚本起点需要测种脚本"));
         }
         if config.start == StartPoint::Correction && prepared.existing_seed.is_none() {
             return Err(WorkflowFailure::script("校正入口需要已有 Seed"));
@@ -161,15 +257,29 @@ impl HuntRunFrozen {
                 "反查脚本需要训练家笔记和能力页 OCR 区域",
             ));
         }
-        if prepared.scripts.contains_key("transition") != prepared.transition.is_some() {
+        if config.transition_reserve > 0
+            && !config.starter_auto
+            && prepared.scripts.contains_key("transition") != prepared.transition.is_some()
+        {
             return Err(WorkflowFailure::script("过场脚本和过场模板需要配套设置"));
         }
-        let lead = match config.sync_mode.as_str() {
-            "sync" => Lead::Synchronize(
-                lexicon_index(&NATURES, &config.sync_nature)
-                    .ok_or_else(|| WorkflowFailure::script("请选择有效的同步性格"))?,
-            ),
-            "off" | "noSync" => Lead::None,
+        // SPEC-09: 两种首发状态都启用同步候选；仅关掉同步时生成单表。
+        let sync_lead = match config.sync_mode.as_str() {
+            "sync" | "noSync" if !config.starter_auto => {
+                if !["sync_switch", "sync_shiny"]
+                    .into_iter()
+                    .all(|slot| prepared.scripts.contains_key(slot))
+                {
+                    return Err(WorkflowFailure::script(
+                        "同步模式需要队首切换与同步撞闪脚本",
+                    ));
+                }
+                Some(Lead::Synchronize(
+                    lexicon_index(&NATURES, &config.sync_nature)
+                        .ok_or_else(|| WorkflowFailure::script("请选择有效的同步性格"))?,
+                ))
+            }
+            "off" | "noSync" | "sync" => None,
             _ => return Err(WorkflowFailure::script("同步模式无效")),
         };
         let wait_frames = if config.starter_auto {
@@ -184,7 +294,7 @@ impl HuntRunFrozen {
             prepared,
             encounter,
             recipe,
-            lead,
+            sync_lead,
             wait_frames,
         })
     }
@@ -503,9 +613,14 @@ impl<'a> HuntRunner<'a> {
                 phase,
                 search_count: 0,
                 snapshot_id: None,
+                // SPEC-09: 测种脚本重启游戏，队首回到存档中声明的初始状态。
+                sync_active: self.frozen.sync_lead.is_some() && config.sync_mode == "sync",
+                locked_target: None,
             };
             let result = latest.and_then(|_| execution.play(start, &mut guard));
-            let final_round = !allows_next(config.loop_mode, round);
+            // SPEC-10: 首轮可以从玩家当前现场起步，重开游戏必须有测种脚本。
+            let final_round =
+                !allows_next(config.loop_mode, round) || !prepared.scripts.contains_key("seed");
             let terminal = match result {
                 Ok(RoundFlow::Stop(terminal)) => terminal,
                 Ok(RoundFlow::Next(next)) if !final_round => {
@@ -537,6 +652,7 @@ fn allows_next(mode: LoopMode, round: u32) -> bool {
 struct HuntGuard {
     consecutive_capture_failures: u32,
     same_seed_empty_streak: Option<(SeedPair64, u32)>,
+    rescued_this_round: bool,
 }
 
 impl HuntGuard {
@@ -569,6 +685,8 @@ struct HuntRound<'a, 'run, 'ctx> {
     phase: Phase,
     search_count: u32,
     snapshot_id: Option<String>,
+    sync_active: bool,
+    locked_target: Option<(u64, SyncSource)>,
 }
 
 #[derive(Clone, Copy)]
@@ -577,10 +695,21 @@ struct Position {
     anchor: AdvAnchor,
 }
 
+impl Position {
+    fn starter_seed(&self) -> StarterSeed {
+        StarterSeed {
+            seed: SeedPair64::from(self.anchor.state),
+            base_adv: self.anchor.advances,
+            measured_at_sec: self.anchor.measured_at_sec,
+            menu_close: false,
+        }
+    }
+}
+
 struct Selection {
     candidate: Candidate,
     trigger: u64,
-    has_later: bool,
+    later_triggers: Vec<u64>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -658,10 +787,12 @@ impl HuntRound<'_, '_, '_> {
         guard: &mut HuntGuard,
     ) -> Result<RoundFlow, WorkflowFailure> {
         let run = &self.runner.frozen;
-        self.ctx.recover_zoom()?;
+        guard.rescued_this_round = false;
         self.ctx.check()?;
         let initial = match start {
             StartPoint::Script => {
+                // SPEC-01: 重启游戏前才自愈缩放，直接捕获或校正保留玩家框眼画面。
+                self.ctx.recover_zoom()?;
                 self.script("seed", Phase::SeedScript, "运行测种脚本")?;
                 self.capture_with_guard(guard, false)?
             }
@@ -672,11 +803,12 @@ impl HuntRound<'_, '_, '_> {
                     seed,
                     hint,
                     &run.prepared.seed,
+                    CorrectionKind::Normal,
                     run.config.correction.attempts.max(1),
                 )?
             }
         };
-        let Some(mut position) = initial else {
+        let Some(position) = initial else {
             guard.same_seed_empty_streak = None;
             if start == StartPoint::Correction {
                 return match self.reseed(guard)? {
@@ -691,10 +823,6 @@ impl HuntRound<'_, '_, '_> {
                 "本轮未恢复 Seed，请核对模板、捕获时机与眼睛区域。",
             )));
         };
-        // 保留同一 Seed 的绝对推进基准，校正只替换位置及时钟锚点。
-        position.anchor.mode = AdvanceMode::Tracking {
-            npc: run.prepared.seed.npc,
-        };
         self.hunt(position, guard)
     }
 
@@ -706,22 +834,25 @@ impl HuntRound<'_, '_, '_> {
         let run = &self.runner.frozen;
         let mut after_adv = None;
         let mut passed_transition = false;
-        let mut attempted_transition = false;
-        let mut advanced = false;
-        let mut corrected_noisy = false;
-        let mut effective_npc = run.prepared.seed.npc;
+        let mut corrected_noisy = self.phase == Phase::Correction;
+        let mut had_reachable = false;
+        let mut missed_before_hit = false;
         let mut search_kind = SearchSnapshotKind::Initial;
         loop {
-            let (selection, raw_count) = self.search(&position, after_adv, search_kind)?;
+            let (selection, reachable_count) = self.search(&position, after_adv, search_kind)?;
             search_kind = SearchSnapshotKind::Refilter;
             let Some(selection) = selection else {
-                if guard.searched(position.seed, raw_count == 0) {
+                // SPEC-17: 筛出来的候选可能全部已经错过，熔断看真正可达数，每轮至多累计一次。
+                if guard.searched(position.seed, !had_reachable && reachable_count == 0) {
                     return Ok(RoundFlow::Stop(Terminal::new(
                         StopCode::SameSeedNoCandidate,
                         RoundOutcome::NoCandidate,
                         "连续三轮同 Seed 无候选",
                         "请确认测种脚本成功重启游戏，并核对搜索与筛选设置。",
                     )));
+                }
+                if missed_before_hit {
+                    return Ok(missed("已错过锁定目标，当前 Seed 没有更晚的可达触发帧"));
                 }
                 return Ok(RoundFlow::Next(Terminal::new(
                     StopCode::NoCandidate,
@@ -730,135 +861,194 @@ impl HuntRound<'_, '_, '_> {
                     "当前 Seed 在搜索范围内没有可执行的目标。",
                 )));
             };
+            had_reachable = true;
             guard.searched(position.seed, false);
+            let selected_sync = selection.candidate.sync_source == Some(SyncSource::Sync);
+            if run.sync_lead.is_some() && selected_sync != self.sync_active {
+                // SPEC-09: 脚本完成才更新真实队首；切换耗时计入同一颗 Seed 的走表。
+                self.script("sync_switch", Phase::Advance, "切换同步队首")?;
+                self.sync_active = selected_sync;
+            }
             let current = self.current(&position)?;
-            let remaining = selection.trigger.saturating_sub(current);
-            let mut relocation = None;
-            if !attempted_transition
-                && remaining > u64::from(run.config.transition_reserve)
-                && let Some(template) = &run.prepared.transition
-            {
-                self.script("transition", Phase::Transition, "运行过场脚本")?;
-                attempted_transition = true;
-                passed_transition = true;
-                effective_npc = template.npc;
-                relocation =
-                    Some(self.relocate(position.seed, self.current(&position)?, template, 2)?);
-            } else if run.recipe == HuntRecipe::Custom && remaining > u64::from(run.config.max_wait)
-            {
-                if advanced || !run.prepared.scripts.contains_key("advance") {
-                    return Ok(missed(
-                        "剩余推进超过最大等待帧数，检查过帧脚本或增大等待范围",
-                    ));
-                }
-                self.phase(Phase::Advance, "运行过帧脚本")?;
-                let recovery = advance_and_plan(
-                    self.get_script("advance")?,
-                    self.ctx,
-                    current,
-                    remaining,
-                    run.config.correction.max_adv,
-                )?;
-                advanced = true;
-                if recovery == AdvanceRecovery::Recapture {
-                    // 跨越重定位预算时直接重测，独立于常规校正失败策略。
-                    if let Some(next) = self.recapture_seed(guard)? {
-                        position = next;
-                        search_kind = SearchSnapshotKind::Reseed;
-                        after_adv = None;
-                        passed_transition = false;
-                        effective_npc = run.prepared.seed.npc;
-                        continue;
-                    }
-                    return Ok(missed("过帧后未能重新测种"));
-                }
-                if let AdvanceRecovery::Relocate { hint } = recovery {
-                    let template = Self::active_template(&run.prepared, passed_transition);
-                    relocation = Some(self.relocate(
-                        position.seed,
-                        hint,
-                        template,
-                        run.config.correction.attempts,
-                    )?);
-                }
-            }
+            let Some(remaining) = selection.trigger.checked_sub(current) else {
+                self.mark_missed(&selection)?;
+                missed_before_hit = true;
+                after_adv = Some(selection.candidate.adv);
+                self.locked_target = None;
+                continue;
+            };
+            let plan = advance_plan(
+                remaining,
+                run.config.transition_reserve,
+                run.config.max_wait,
+                run.prepared.transition.is_some(),
+                passed_transition,
+                run.recipe == HuntRecipe::Custom,
+                run.config.correction.max_adv,
+            );
             let template = Self::active_template(&run.prepared, passed_transition);
-            if relocation.is_some() {
-                corrected_noisy = true;
-            } else if !corrected_noisy && template.one_pk_npc && run.config.correction.attempts > 0
-            {
-                // 有宝可梦 NPC 时，40 眨恢复的起点不能替代接近触发点的 20 眨重定位。
-                corrected_noisy = true;
-                relocation = Some(self.relocate(
-                    position.seed,
-                    self.current(&position)?,
-                    template,
-                    run.config.correction.attempts,
-                )?);
-            }
+            let relocation = match plan {
+                AdvancePlan::Transition => {
+                    self.script("transition", Phase::Transition, "运行过场脚本")?;
+                    passed_transition = true;
+                    let template = Self::active_template(&run.prepared, true);
+                    Some(self.relocate(
+                        position.seed,
+                        0,
+                        template,
+                        CorrectionKind::FirstTransition,
+                        2,
+                    )?)
+                }
+                AdvancePlan::Advance(frames) => {
+                    if !run.prepared.scripts.contains_key("advance") {
+                        return Ok(missed("剩余推进超过等待或过场预留，请配置过帧脚本"));
+                    }
+                    self.phase(Phase::Advance, "运行过帧脚本")?;
+                    // SPEC-05: 普通过帧仍可重测；预留前与过场后都保持原 Seed 校正。
+                    let threshold = if !passed_transition
+                        && run.config.transition_reserve > 0
+                        && run.prepared.transition.is_some()
+                    {
+                        u32::MAX
+                    } else {
+                        run.config.correction.max_adv
+                    };
+                    match advance_and_plan(
+                        self.get_script("advance")?,
+                        self.ctx,
+                        current,
+                        frames,
+                        threshold,
+                        passed_transition,
+                    )? {
+                        AdvanceRecovery::Recapture => {
+                            if let Some(next) = self.recapture_seed(guard)? {
+                                position = next;
+                                search_kind = SearchSnapshotKind::Reseed;
+                                after_adv = None;
+                                self.locked_target = None;
+                                corrected_noisy = false;
+                                continue;
+                            }
+                            return Ok(missed("过帧后未能重新测种"));
+                        }
+                        AdvanceRecovery::Relocate { hint } => Some(self.relocate(
+                            position.seed,
+                            hint,
+                            template,
+                            CorrectionKind::active(passed_transition),
+                            if passed_transition {
+                                2
+                            } else {
+                                run.config.correction.attempts
+                            },
+                        )?),
+                    }
+                }
+                AdvancePlan::Restart => {
+                    return Ok(missed("过场后需补过帧量超过重测阈值，结束本轮"));
+                }
+                AdvancePlan::Wait
+                    if run.recipe == HuntRecipe::Custom
+                        && !corrected_noisy
+                        && template.one_pk_npc
+                        && run.config.correction.attempts > 0 =>
+                {
+                    // SPEC-03: 野生宝可梦会推帧，40 眨起点不足以定位撞闪时钟。
+                    Some(self.relocate(
+                        position.seed,
+                        current,
+                        template,
+                        CorrectionKind::Normal,
+                        run.config.correction.attempts,
+                    )?)
+                }
+                AdvancePlan::Wait => None,
+            };
             if let Some(relocated) = relocation {
+                corrected_noisy = true;
                 if let Some(next) = relocated {
                     position = next;
+                } else if passed_transition {
+                    // SPEC-10: 过场画面已换模板，连败两次直接重开，不能拿起点模板原地测种。
+                    return Ok(missed("过场校正连续两次失败，结束本轮"));
                 } else if let Some(next) = self.reseed(guard)? {
                     position = next;
                     search_kind = SearchSnapshotKind::Reseed;
                     after_adv = None;
-                    passed_transition = false;
-                    effective_npc = run.prepared.seed.npc;
+                    self.locked_target = None;
                 } else {
-                    return Ok(missed("过场或过帧后未能校正推进"));
+                    return Ok(missed("过帧后未能校正推进"));
                 }
+                // SPEC-05: 同一 Seed 反复校正，直到进入等待窗口或确定目标已经错过。
                 continue;
             }
-            let landed = match run.recipe {
+            let attempt = self.with_judgment(|this, start_observing| match run.recipe {
                 HuntRecipe::ManagedStarter { species } => {
-                    self.phase(Phase::StarterDialog, "御三家对话推进")?;
-                    let recipe = StarterRecipe::new(species, self.frozen.delay)?;
+                    this.phase(Phase::StarterDialog, "御三家对话推进")?;
+                    let recipe = StarterRecipe::new(species, this.frozen.delay)?;
                     let target =
                         u32::try_from(selection.candidate.adv).map_err(WorkflowFailure::script)?;
-                    let seed = StarterSeed {
-                        seed: SeedPair64::from(position.anchor.state),
-                        base_adv: position.anchor.advances,
-                        measured_at_sec: position.anchor.measured_at_sec,
-                        menu_close: false,
-                    };
-                    match recipe.run(self.ctx, self.key, seed, target) {
-                        Err(error) if error.code == StopCode::MissedTrigger => {
-                            return Ok(RoundFlow::Next(Terminal::new(
-                                StopCode::MissedTrigger,
-                                RoundOutcome::StarterMissed,
-                                "错过御三家选择时机",
-                                error.message,
-                            )));
-                        }
-                        other => other?,
-                    }
-                    true
+                    recipe.run_with_confirm_hook(
+                        this.ctx,
+                        this.key,
+                        position.starter_seed(),
+                        target,
+                        start_observing,
+                    )?;
+                    Ok(true)
                 }
-                HuntRecipe::Custom => self.hit(&position, &selection)?,
+                HuntRecipe::Custom => this.hit(&position, &selection, start_observing),
+            });
+            let (landed, measurement) = match attempt {
+                Err(error) if error.code == StopCode::MissedTrigger && run.config.starter_auto => {
+                    return Ok(RoundFlow::Next(Terminal::new(
+                        StopCode::MissedTrigger,
+                        RoundOutcome::StarterMissed,
+                        "错过御三家选择时机",
+                        error.message,
+                    )));
+                }
+                other => other?,
             };
             if !landed {
-                return Ok(missed("时钟已越过脚本触发帧，本轮已放弃撞闪"));
-            }
-            if let Some(report) = self.judge_shiny(&selection)? {
-                return Ok(RoundFlow::Stop(report));
-            }
-            // 原地停机判定在所有逃跑或下一轮的动作之前。反查阶段自行释放翻页租约。
-            if let Some(report) = self.reverse(&position, &selection)? {
-                return Ok(RoundFlow::Stop(report));
-            }
-            if run.config.escape_continue
-                && selection.has_later
-                && run.prepared.scripts.contains_key("escape")
-            {
-                self.script("escape", Phase::Escape, "运行逃跑脚本，继续本轮搜索")?;
+                // SPEC-07: 撞闪解释器准备迟到时，标记这帧并在同一颗 Seed 搜索更晚的候选。
+                self.mark_missed(&selection)?;
+                missed_before_hit = true;
                 after_adv = Some(selection.candidate.adv);
-                let template = Self::active_template(&run.prepared, passed_transition);
-                let hint = self.current(&position)?.max(selection.candidate.adv);
+                self.locked_target = None;
+                continue;
+            }
+            if let Some(report) = self.judge_shiny(&selection, measurement)? {
+                return Ok(RoundFlow::Stop(report));
+            }
+            let now_adv = self.current(&position)?;
+            if run.config.escape_continue
+                && run.prepared.scripts.contains_key("escape")
+                && selection.later_triggers.iter().any(|&trigger| {
+                    trigger_is_reachable(&position.anchor, trigger, now_adv, run.config.max_wait)
+                })
+            {
+                // SPEC-19: 逃跑需要原战斗现场，抓捕反查只能用于最后一次未闪。
+                self.script("escape", Phase::Escape, "运行逃跑脚本，继续本轮搜索")?;
+                missed_before_hit = false;
+                after_adv = Some(selection.candidate.adv);
+                self.locked_target = None;
+                // SPEC-04: 回到测种现场后，立即丢弃过场状态和时钟，再用正常模板校正。
+                passed_transition = false;
+                position.anchor.mode = AdvanceMode::Tracking {
+                    npc: run.prepared.seed.npc,
+                };
+                let hint = self
+                    .current(&position)?
+                    .max(now_adv)
+                    .max(selection.candidate.adv);
                 if let Some(next) = self.relocate(
                     position.seed,
                     hint,
-                    template,
+                    &run.prepared.seed,
+                    CorrectionKind::Normal,
                     run.config.correction.attempts,
                 )? {
                     position = next;
@@ -866,13 +1056,15 @@ impl HuntRound<'_, '_, '_> {
                     position = next;
                     search_kind = SearchSnapshotKind::Reseed;
                     after_adv = None;
-                    passed_transition = false;
-                    effective_npc = run.prepared.seed.npc;
+                    self.locked_target = None;
                 } else {
                     return Ok(missed("逃跑后未能校正推进"));
                 }
-                position.anchor.mode = AdvanceMode::Tracking { npc: effective_npc };
+                corrected_noisy = true;
                 continue;
+            }
+            if let Some(report) = self.reverse(&position, &selection)? {
+                return Ok(RoundFlow::Stop(report));
             }
             return Ok(RoundFlow::Next(Terminal::new(
                 StopCode::Completed,
@@ -881,6 +1073,13 @@ impl HuntRound<'_, '_, '_> {
                 "本轮未判定为闪光。",
             )));
         }
+    }
+
+    fn mark_missed(&self, selection: &Selection) -> Result<(), WorkflowFailure> {
+        self.warning(format!(
+            "已错过 {} 帧撞闪目标，继续搜索同 Seed",
+            selection.candidate.adv
+        ))
     }
 
     fn active_template(prepared: &HuntPreparation, passed_transition: bool) -> &HuntSeedTemplate {
@@ -928,7 +1127,7 @@ impl HuntRound<'_, '_, '_> {
             },
         )?;
         let template = &self.runner.frozen.prepared.seed;
-        let lease = self.ctx.lease()?;
+        let lease = self.blink_lease()?;
         let capture = self.capture_inputs(template, Some(&lease));
         let result = blink::capture_seed_40(&capture, template.npc, |event| {
             self.capture_progress(event, CaptureWireMode::Seed)
@@ -939,10 +1138,28 @@ impl HuntRound<'_, '_, '_> {
         match result {
             Ok(seed) => {
                 guard.captured();
+                let seed_pair = SeedPair64::from(seed.anchor.state);
+                // SPEC-15: 普通测种、托管测种及补救重测共用同一个工具页回填槽。
+                self.ctx.sink.on_seed_captured(
+                    seed_pair,
+                    if self.runner.frozen.config.starter_auto { TaskKind::Starter } else { TaskKind::Hunt },
+                );
                 Ok(Some(Position {
-                    seed: SeedPair64::from(seed.anchor.state),
+                    seed: seed_pair,
                     anchor: AdvAnchor {
-                        mode: AdvanceMode::Tracking { npc: template.npc },
+                        // SPEC-08: 托管 NPC=1 的起点必须是 Adv=1，保持选球目标奇偶性。
+                        advances: if self.runner.frozen.config.starter_auto {
+                            STARTER_INITIAL_ADV
+                        } else {
+                            seed.anchor.advances
+                        },
+                        mode: AdvanceMode::Tracking {
+                            npc: if self.runner.frozen.config.starter_auto {
+                                1
+                            } else {
+                                template.npc
+                            },
+                        },
                         ..seed.anchor
                     },
                 }))
@@ -959,6 +1176,15 @@ impl HuntRound<'_, '_, '_> {
             }
             Err(error) => Err(self.blink_failure(error)),
         }
+    }
+
+    fn blink_lease(
+        &self,
+    ) -> Result<bdsp_actions::controller_port::ControllerLease, WorkflowFailure> {
+        // SPEC-18: 占锁与实际保活写入失败都需留下告警供玩家排障。
+        self.ctx.lease().inspect_err(|err| {
+            let _ = self.warning(format!("眨眼保活租约失败：{}", err.message));
+        })
     }
 
     fn capture_inputs<'a>(
@@ -980,13 +1206,19 @@ impl HuntRound<'_, '_, '_> {
     }
 
     fn capture_progress(&self, event: BlinkEvent, mode: CaptureWireMode) {
-        if let BlinkEvent::Progress(progress) = event {
-            self.ctx.sink.on_event(WorkflowEvent::CaptureProgress {
-                key: self.key.clone(),
-                done: progress.done as u32,
-                total: progress.total as u32,
-                mode,
-            });
+        match event {
+            BlinkEvent::Progress(progress) => {
+                self.ctx.sink.on_event(WorkflowEvent::CaptureProgress {
+                    key: self.key.clone(),
+                    done: progress.done as u32,
+                    total: progress.total as u32,
+                    mode,
+                })
+            }
+            // SPEC-18: 保活失败不会打断采集，但用户必须看到日志和账本告警。
+            BlinkEvent::KeepAliveFailed { blink, error } => {
+                let _ = self.warning(format!("第 {blink} 眨保活失败：{error}"));
+            }
         }
     }
 
@@ -1005,42 +1237,49 @@ impl HuntRound<'_, '_, '_> {
         seed: SeedPair64,
         hint: u64,
         template: &HuntSeedTemplate,
+        kind: CorrectionKind,
         attempts: u32,
     ) -> Result<Option<Position>, WorkflowFailure> {
         if attempts == 0 {
             return Ok(None);
         }
         self.phase(Phase::Correction, "重新定位 Seed 推进位置")?;
-        let mode = if template.one_pk_npc {
-            ReidentifyMode::OnePokemonNpc
-        } else {
-            ReidentifyMode::Regular { npc: template.npc }
-        };
         let limit = u64::from(self.runner.frozen.config.correction.max_adv);
+        let (mode, hint, limit, clock) = kind.settings(template, hint, limit);
         for _ in 0..attempts {
             self.ctx.check()?;
-            let capture = self.capture_inputs(template, None);
-            let result = blink::reidentify_seed(
+            // SPEC-18: 20 眨的第十眨按 L，复用当前自动流程的控制权，7 眨不发键。
+            let lease = if mode == ReidentifyMode::OnePokemonNpc {
+                Some(self.blink_lease()?)
+            } else {
+                None
+            };
+            let capture = self.capture_inputs(template, lease.as_ref());
+            // SPEC-03: 有提示的噪声校正窗口落空时由动作层复用采样回退全量；7 眨保留配置上限。
+            let result = blink::reidentify_seed_with_limit(
                 &capture,
                 seed.into(),
-                Some(hint.min(limit)),
+                hint,
                 mode,
+                0,
+                limit,
                 |event| self.capture_progress(event, CaptureWireMode::Correction),
             );
+            let released = lease.map(|lease| lease.release_neutral()).transpose();
             self.ctx.check()?;
+            released?;
             match result {
-                Ok(hit) if hit.advances <= limit => {
+                Ok(hit) => {
                     return Ok(Some(Position {
                         seed,
                         anchor: AdvAnchor {
                             state: hit.state,
                             advances: hit.advances,
                             measured_at_sec: hit.measured_at_sec,
-                            mode: AdvanceMode::Tracking { npc: template.npc },
+                            mode: clock,
                         },
                     }));
                 }
-                Ok(_) => self.warning(format!("校正命中已超过限制 {limit} 帧"))?,
                 Err(error) if recoverable_blink(&error) => self.warning(error.to_string())?,
                 Err(error) => return Err(self.blink_failure(error)),
             }
@@ -1050,9 +1289,11 @@ impl HuntRound<'_, '_, '_> {
 
     fn reseed(&mut self, guard: &mut HuntGuard) -> Result<Option<Position>, WorkflowFailure> {
         let correction: &HuntCorrection = &self.runner.frozen.config.correction;
-        if correction.on_fail != "reseed" {
+        // SPEC-10: 普通校正可原地 40 眨补救；同轮最多一次，失败累计到全局熔断。
+        if correction.on_fail != "reseed" || guard.rescued_this_round {
             return Ok(None);
         }
+        guard.rescued_this_round = true;
         self.recapture_seed(guard)
     }
 
@@ -1068,14 +1309,14 @@ impl HuntRound<'_, '_, '_> {
         Ok(None)
     }
 
-    fn request(&self, seed: SeedPair64, range: ScanRange) -> StaticRequest {
+    fn request(&self, seed: SeedPair64, range: ScanRange, lead: Lead) -> StaticRequest {
         let run = &self.runner.frozen;
         StaticRequest {
             seed,
             range,
             encounter: run.encounter,
             profile: run.prepared.profile,
-            lead: run.lead,
+            lead,
         }
     }
 
@@ -1098,8 +1339,23 @@ impl HuntRound<'_, '_, '_> {
             .iter()
             .map(rng_filter)
             .collect::<Result<Vec<_>, _>>()?;
+        // SPEC-21: 每次定位后都从当前帧向后搜，范围不是全局绝对帧上限。
         let start = self.current(position)?;
         let end = start.saturating_add(u64::from(run.config.range));
+        let mut leads = vec![(Lead::None, filters.clone())];
+        if let Some(Lead::Synchronize(nature)) = run.sync_lead {
+            // SPEC-09: 同步表按队首性格筛选，非同步表仍用玩家原有筛选。
+            let mut sync_filters = filters;
+            for filter in &mut sync_filters {
+                filter.natures = vec![nature];
+            }
+            let table = (Lead::Synchronize(nature), sync_filters);
+            if self.sync_active {
+                leads.insert(0, table);
+            } else {
+                leads.push(table);
+            }
+        }
         let mut raw = Vec::new();
         let mut chunk_start = start;
         // 分块生成使停止和设备换代在大范围搜索中仍能及时生效。
@@ -1111,19 +1367,26 @@ impl HuntRound<'_, '_, '_> {
                 extra_adv: chunk_end - chunk_start,
                 offset: 0,
             };
-            let rows = generate_static(&self.request(position.seed, range), &filters, None)
-                .map_err(|error| WorkflowFailure::script(format!("定点搜索失败：{error:?}")))?;
-            for mut row in rows {
-                let mut groups = std::mem::take(&mut row.matched_groups);
-                groups.retain(|&i| matches_extra(&target.groups[i], &row));
-                row.matched_groups = groups;
-                if !row.matched_groups.is_empty() {
-                    raw.push(row);
-                }
-                if raw.len() >= MAX_CANDIDATES {
-                    break;
+            let mut chunk = Vec::new();
+            for (lead, filters) in &leads {
+                let rows =
+                    generate_static(&self.request(position.seed, range, *lead), filters, None)
+                        .map_err(|error| {
+                            WorkflowFailure::script(format!("定点搜索失败：{error:?}"))
+                        })?;
+                for mut row in rows {
+                    let mut groups = std::mem::take(&mut row.matched_groups);
+                    groups.retain(|&i| matches_extra(&target.groups[i], &row));
+                    row.matched_groups = groups;
+                    if !row.matched_groups.is_empty() {
+                        chunk.push((row, *lead));
+                    }
                 }
             }
+            if leads.len() > 1 {
+                chunk.sort_by_key(|(row, _)| row.advances);
+            }
+            raw.extend(chunk.into_iter().take(MAX_CANDIDATES - raw.len()));
             if raw.len() >= MAX_CANDIDATES || chunk_end == end {
                 break;
             }
@@ -1136,64 +1399,98 @@ impl HuntRound<'_, '_, '_> {
     fn publish_search(
         &mut self,
         position: &Position,
-        raw: Vec<StaticRow>,
+        raw: Vec<(StaticRow, Lead)>,
         after_adv: Option<u64>,
         kind: SearchSnapshotKind,
     ) -> Result<(Option<Selection>, usize), WorkflowFailure> {
         let current = self.current(position)?;
         let managed = self.runner.frozen.config.starter_auto;
-        let npc = match position.anchor.mode {
-            AdvanceMode::Tracking { npc } => npc,
-            _ => 0,
-        };
-        let stride = u64::from(npc) + 1;
-        let minimum = if managed {
-            let preparation =
-                (STARTER_PREPARATION_MS as f64 / (TRACKING_PERIOD_SEC * 1000.0)).ceil() as u64;
-            current.saturating_add(preparation * stride)
-        } else {
-            current
-        };
+        let now_sec = self.ctx.now_sec();
+        let mut seen = HashSet::new();
+        let mut evaluated = Vec::with_capacity(raw.len());
+        let mut preferred = None;
+        let mut fallback = None;
         self.search_count += 1;
         let snapshot_id = format!(
             "{}:{}:{}",
             self.key.run_id, self.key.round, self.search_count
         );
         let mut columns = CandidateColumns::default();
-        let mut first = None;
         let mut reachable_count = 0;
         let raw_count = raw.len();
-        for row in &raw {
+        for (row, lead) in &raw {
+            let synced = matches!(lead, Lead::Synchronize(_));
             let due = if managed {
-                row.advances.checked_sub(TIMELINE_BUFFER as u64)
-            } else {
-                trigger_for(row.advances, self.frozen)
-            };
-            let due = due.filter(|due| {
-                *due >= minimum
-                    && after_adv.is_none_or(|adv| row.advances > adv)
-                    && (*due - position.anchor.advances).is_multiple_of(if managed {
-                        2
-                    } else {
-                        stride
+                // SPEC-08: 19.190 秒以绝对单调时钟严格比较，整数帧门槛会少算一拍。
+                u32::try_from(row.advances)
+                    .ok()
+                    .filter(|&adv| {
+                        starter_target_is_reachable(&position.starter_seed(), adv, now_sec)
                     })
-            });
+                    .and_then(|adv| adv.checked_sub(TIMELINE_BUFFER))
+                    .map(u64::from)
+            } else {
+                let wait = if synced {
+                    self.runner.frozen.prepared.scripts["sync_shiny"].script_wait_frames
+                } else {
+                    self.frozen.script_wait_frames
+                };
+                let due = row
+                    .advances
+                    .checked_sub(self.frozen.delay as u64)
+                    .and_then(|adv| adv.checked_sub(wait));
+                due.filter(|&due| {
+                    trigger_is_reachable(
+                        &position.anchor,
+                        due,
+                        current,
+                        self.runner.frozen.config.max_wait,
+                    )
+                })
+            };
+            let due = due
+                .filter(|_| after_adv.is_none_or(|adv| row.advances > adv))
+                // SPEC-09: 同一来源中先标记可达再去重，避免较早的不可达行掩盖同一候选。
+                .filter(|_| {
+                    self.runner.frozen.sync_lead.is_none() || seen.insert((synced, row.pid, row.ec))
+                });
             reachable_count += usize::from(due.is_some());
-            let locked = first.is_none() && due.is_some();
             let candidate = candidate_row(
                 row,
                 self.key.round,
                 &snapshot_id,
-                self.runner.frozen.lead,
+                *lead,
                 CandidateSource::Normal,
                 Some(due.is_some()),
-                locked,
+                false,
             );
-            if let Some(trigger) = due.filter(|_| locked) {
-                first = Some((candidate.clone(), trigger));
+            if due.is_some() {
+                fallback.get_or_insert(evaluated.len());
+                if self.locked_target == candidate.sync_source.map(|source| (candidate.adv, source))
+                {
+                    preferred = Some(evaluated.len());
+                }
+            }
+            evaluated.push((candidate, due));
+        }
+        // SPEC-05: 每段推进后优先保住同一目标，已无法触发时才选下一候选。
+        let locked = preferred.or(fallback);
+        let mut first = None;
+        let mut later_triggers = Vec::new();
+        for (index, (mut candidate, due)) in evaluated.into_iter().enumerate() {
+            if let Some(trigger) = due {
+                if Some(index) == locked {
+                    candidate.tags = Some(Box::from([CandidateTag::Locked]));
+                    first = Some((candidate.clone(), trigger));
+                } else {
+                    later_triggers.push((candidate.adv, trigger));
+                }
             }
             columns.push(candidate);
         }
+        self.locked_target = first
+            .as_ref()
+            .and_then(|(candidate, _)| candidate.sync_source.map(|source| (candidate.adv, source)));
         let table = CandidateTable::new(columns).map_err(WorkflowFailure::script)?;
         self.ctx
             .ledger
@@ -1239,30 +1536,41 @@ impl HuntRound<'_, '_, '_> {
                 researched: self.search_count > 1,
                 snapshot_id,
             });
+            let later_triggers = later_triggers
+                .into_iter()
+                .filter_map(|(adv, trigger)| (adv > candidate.adv).then_some(trigger))
+                .collect();
             return Ok((
                 Some(Selection {
                     candidate,
                     trigger,
-                    has_later: reachable_count > 1,
+                    later_triggers,
                 }),
-                raw_count,
+                reachable_count,
             ));
         }
         self.ctx.sink.on_event(WorkflowEvent::TargetCleared {
             key: self.key.clone(),
         });
-        Ok((None, raw_count))
+        Ok((None, reachable_count))
     }
 
-    fn hit(&mut self, position: &Position, selection: &Selection) -> Result<bool, WorkflowFailure> {
+    fn hit(
+        &mut self,
+        position: &Position,
+        selection: &Selection,
+        start_observing: &mut dyn FnMut(),
+    ) -> Result<bool, WorkflowFailure> {
         self.phase(Phase::WaitTrigger, "等待撞闪触发帧")?;
-        let npc = match position.anchor.mode {
-            AdvanceMode::Tracking { npc } => npc,
-            _ => 0,
+        // SPEC-03: 时间线的推进包含野生宝可梦随机跳帧，必须共用时间线反解而非线性估计。
+        let due_sec = time_to_adv_sec(&position.anchor, selection.trigger)
+            .ok_or_else(|| WorkflowFailure::script("无法计算撞闪时刻"))?;
+        let adv_per_sec = match position.anchor.mode {
+            AdvanceMode::Tracking { npc } | AdvanceMode::Player { npc } => {
+                Some((u64::from(npc) + 1) as f64 / TRACKING_PERIOD_SEC)
+            }
+            _ => None,
         };
-        let stride = u64::from(npc) + 1;
-        let ticks = (selection.trigger - position.anchor.advances) / stride;
-        let due_sec = position.anchor.measured_at_sec + ticks as f64 * TRACKING_PERIOD_SEC;
         let mut sample_at_sec = f64::NEG_INFINITY;
         loop {
             self.ctx.check()?;
@@ -1278,7 +1586,7 @@ impl HuntRound<'_, '_, '_> {
                     target_adv: selection.candidate.adv,
                     trigger_adv: selection.trigger as i64,
                     eta_ms,
-                    adv_per_sec: Some(stride as f64 / TRACKING_PERIOD_SEC),
+                    adv_per_sec,
                 };
                 self.ctx.ledger.set_progress(progress.clone())?;
                 self.ctx
@@ -1299,9 +1607,13 @@ impl HuntRound<'_, '_, '_> {
             self.ctx.wait_ms(eta_ms.ceil().clamp(1.0, 500.0) as u64)?;
         }
         self.phase(Phase::Shiny, "运行撞闪脚本")?;
-        // 事件回调和解释器准备均可能消耗时间，申请脚本租约前仍须复核触发帧。
-        let mut check = || {
-            if self.current(position)? > selection.trigger {
+        // SPEC-07 / SPEC-11: 解释器准备后复核触发帧；敲首键前启动普通监看，游走等进战信号。
+        let roamer = self.runner.frozen.encounter.roamer;
+        let ctx = self.ctx;
+        let check = || {
+            if project_adv(&position.anchor, ctx.now_sec())
+                .is_none_or(|adv| adv > selection.trigger)
+            {
                 return Err(WorkflowFailure::new(
                     StopCode::MissedTrigger,
                     "撞闪脚本准备期间已越过触发帧",
@@ -1309,13 +1621,63 @@ impl HuntRound<'_, '_, '_> {
             }
             Ok(())
         };
-        match self
-            .get_script("shiny")?
-            .run_with_checks(self.ctx, Some(&mut check), None)
-        {
+        let mut before_first_input = |_: &ecs_runtime::ScriptLocation| {
+            check().map_err(|error| ecs_runtime::AdapterError {
+                code: "MISSED_TRIGGER".into(),
+                message: error.message,
+            })
+        };
+        let slot = if selection.candidate.sync_source == Some(SyncSource::Sync) {
+            "sync_shiny"
+        } else {
+            "shiny"
+        };
+        let script = self.get_script(slot)?;
+        // SPEC-07: `_闪帧` 是脚本计划内的等待，不能在首键时按脚本启动帧判迟到。
+        let first_input = (script.script_wait_frames == 0)
+            .then_some(&mut before_first_input as &mut crate::scripts::FirstInputCheck<'_>);
+        let result = if roamer {
+            let mut on_battle = |label: &str, score| {
+                if label == "宝可表" && score < 95 {
+                    start_observing();
+                }
+            };
+            // 游走脚本的首键用于遇敌，首键后继续等待图像标签确认进战。
+            script.run_observing_labels(ctx, Some(&mut || check()), first_input, &mut on_battle)
+        } else {
+            script.run_with_checks(
+                ctx,
+                Some(&mut || {
+                    check()?;
+                    start_observing();
+                    Ok(())
+                }),
+                first_input,
+            )
+        };
+        match result {
             Err(error) if error.code == StopCode::MissedTrigger => Ok(false),
             result => result.map(|()| true),
         }
+    }
+}
+
+fn trigger_is_reachable(anchor: &AdvAnchor, target: u64, current: u64, wait: u32) -> bool {
+    let Some(remaining) = target.checked_sub(current) else {
+        return false;
+    };
+    match anchor.mode {
+        AdvanceMode::Tracking { npc } | AdvanceMode::Player { npc } => {
+            remaining.is_multiple_of(u64::from(npc) + 1)
+        }
+        // SPEC-03 / SPEC-17: 等待窗口内核对时间线是否真正落在目标帧，合并事件可能跳过该帧。
+        // 窗口外会先过帧并另建锚点，该次时钟无法决定过帧后的可达性。
+        AdvanceMode::Timeline { .. } | AdvanceMode::TimelineWithDelay(_)
+            if remaining > 0 && remaining <= u64::from(wait) =>
+        {
+            time_to_adv_sec(anchor, target).and_then(|at| project_adv(anchor, at)) == Some(target)
+        }
+        _ => true,
     }
 }
 
@@ -1337,40 +1699,96 @@ fn missed(message: &str) -> RoundFlow {
     ))
 }
 
+#[cfg(test)]
 fn trigger_for(adv: u64, frozen: &RoundFrozen) -> Option<u64> {
     adv.checked_sub(u64::try_from(frozen.delay).ok()?)?
         .checked_sub(frozen.script_wait_frames)
 }
 
 impl HuntRound<'_, '_, '_> {
-    fn judge_shiny(&mut self, selection: &Selection) -> Result<Option<Terminal>, WorkflowFailure> {
-        let threshold = self.frozen.shiny_threshold_sec.unwrap_or(0.0);
-        if threshold <= 0.0 {
-            return Ok(None);
+    fn with_judgment(
+        &mut self,
+        run: impl FnOnce(&mut Self, &mut dyn FnMut()) -> Result<bool, WorkflowFailure>,
+    ) -> Result<(bool, Option<Result<f64, WorkflowFailure>>), WorkflowFailure> {
+        if self.frozen.shiny_threshold_sec.unwrap_or(0.0) <= 0.0 {
+            return run(self, &mut || {}).map(|landed| (landed, None));
         }
-        self.phase(Phase::Ocr, "测量对话判闪间隔")?;
-        let starter = self.runner.frozen.config.starter_auto;
-        let measured = self.measure_shiny(starter);
+        let ctx = self.ctx;
+        let regions = self.runner.frozen.prepared.ocr_regions;
+        let starter = is_starter_species(self.frozen.species);
+        // SPEC-11: 监看与脚本并发；迟到、脚本失败、停机均取消并回收观察线程。
+        let cancel = ctx.permit.cancel_token().child_token();
+        let cancelled = || cancel.is_cancelled() || ctx.check().is_err();
+        thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let observe = &cancelled;
+            let monitor = thread::Builder::new()
+                .name("定点判闪".into())
+                .spawn_scoped(scope, move || {
+                    rx.recv()
+                        .ok()
+                        .map(|start| Self::measure_shiny(ctx, regions, starter, start, observe))
+                })
+                .map_err(WorkflowFailure::script)?;
+            let mut signal = Some(tx);
+            let landed = run(self, &mut || {
+                if let Some(tx) = signal.take() {
+                    let _ = tx.send(ctx.action_context().now_ms());
+                }
+            })
+            .and_then(|landed| {
+                if landed {
+                    self.phase(Phase::Ocr, "读取撞闪结果")?;
+                }
+                Ok(landed)
+            });
+            drop(signal);
+            if !matches!(landed, Ok(true)) {
+                cancel.cancel();
+            }
+            let measurement = monitor
+                .join()
+                .map_err(|_| WorkflowFailure::script("判闪观察线程异常结束"))?;
+            let landed = landed?;
+            Ok((
+                landed,
+                landed.then(|| {
+                    measurement.unwrap_or_else(|| {
+                        Err(WorkflowFailure::script("游走撞闪脚本结束前未确认进战"))
+                    })
+                }),
+            ))
+        })
+    }
+
+    fn judge_shiny(
+        &mut self,
+        selection: &Selection,
+        measured: Option<Result<f64, WorkflowFailure>>,
+    ) -> Result<Option<Terminal>, WorkflowFailure> {
+        let Some(measured) = measured else {
+            return Ok(None);
+        };
+        let threshold = self.frozen.shiny_threshold_sec.unwrap_or(0.0);
+        let starter = is_starter_species(self.frozen.species);
         self.ctx.check()?;
         let interval = match measured {
             Ok(value) => value,
             Err(error) => {
                 self.warning(error.message)?;
-                if starter || self.runner.frozen.encounter.roamer {
-                    let mut report = Terminal::new(
-                        if starter {
-                            StopCode::StarterUnknown
-                        } else {
-                            StopCode::Completed
-                        },
-                        RoundOutcome::Unknown,
-                        "未能完成自动判闪",
-                        "请人工核对当前游戏画面。",
-                    );
-                    self.preserve(&mut report)?;
-                    return Ok(Some(report));
-                }
-                return Ok(None);
+                // SPEC-12: 未知时保留画面供人工核对，避免自动重开漏闪。
+                let mut report = Terminal::new(
+                    if starter {
+                        StopCode::StarterUnknown
+                    } else {
+                        StopCode::Completed
+                    },
+                    RoundOutcome::Unknown,
+                    "未能完成自动判闪",
+                    "请人工核对当前游戏画面。",
+                );
+                self.preserve(&mut report)?;
+                return Ok(Some(report));
             }
         };
         if interval < threshold {
@@ -1400,31 +1818,51 @@ impl HuntRound<'_, '_, '_> {
                 higher_means: "超过阈值判为出闪".into(),
             }),
         });
-        // 抓拍失败依然原地停机，防止之后的操作改变疑似闪光现场。
-        if let Some(script) = self.runner.frozen.prepared.scripts.get("record")
-            && let Err(error) = script.run(self.ctx, None)
+        // SPEC-20: 定点和托管统一按住 Capture 5000 毫秒；失败仍停在闪光现场。
+        if self.runner.frozen.config.auto_record_on_shiny
+            && let Err(error) = self.record_shiny()
         {
-            self.warning(format!("抓拍脚本失败：{}", error.message))?;
+            self.warning(format!("自动录像失败：{}", error.message))?;
         }
         self.preserve(&mut report)?;
         Ok(Some(report))
     }
 
-    fn measure_shiny(&self, starter: bool) -> Result<f64, WorkflowFailure> {
-        let engine = self
-            .ctx
+    fn record_shiny(&self) -> Result<(), WorkflowFailure> {
+        let lease = self.ctx.lease()?;
+        self.ctx.with_action(self.ctx.action_context().tap_button(
+            &lease,
+            SwitchButton::Capture,
+            5000,
+        ))?;
+        lease.release_neutral()?;
+        Ok(())
+    }
+
+    fn measure_shiny(
+        ctx: &AutomationContext<'_>,
+        regions: HuntOcrRegions,
+        starter: bool,
+        start: u64,
+        cancelled: &(impl Fn() -> bool + Sync + Send),
+    ) -> Result<f64, WorkflowFailure> {
+        let engine = ctx
             .ocr
             .ok_or_else(|| WorkflowFailure::script("判闪需要 OCR 引擎"))?;
-        let cancelled = || self.ctx.check().is_err();
-        let panel = PanelOcr::new(engine.as_ref(), OCR_MIN_CONFIDENCE, &cancelled)
+        let panel = PanelOcr::new(engine.as_ref(), OCR_MIN_CONFIDENCE, cancelled)
             .map_err(WorkflowFailure::script)?;
-        let regions = self.runner.frozen.prepared.ocr_regions;
-        let mut cursor = FrameCursor::new(self.ctx.frame_hub.as_ref(), self.ctx.expected_video_gen);
-        timing::measure_dialog_interval::<WorkflowFailure>(
-            self.ctx.action_context(),
-            &mut cursor,
-            DIALOG_TIMEOUT_MS,
-            |stage, frame| {
+        let action = ActionContext::new(ctx, cancelled);
+        let mut cursor = FrameCursor::new(ctx.frame_hub.as_ref(), ctx.expected_video_gen);
+        let mut window_start = start;
+        let mut times = [0; 2];
+        for (i, stage) in [DialogStage::First, DialogStage::Second]
+            .into_iter()
+            .enumerate()
+        {
+            // SPEC-11: 两阶段各自完整 30 秒，第一阶段从进战/脚本启动信号起算。
+            let deadline = window_start.saturating_add(DIALOG_TIMEOUT_MS);
+            loop {
+                let frame = cursor.next(action, window_start, deadline)?;
                 let battle = starter && stage == DialogStage::Second;
                 let region = if battle {
                     regions.starter_battle
@@ -1440,8 +1878,8 @@ impl HuntRound<'_, '_, '_> {
                         h: frame.height - frame.height / 2,
                     },
                     None => {
-                        let Some(region) = timing::find_bdsp_dialog_box(frame)? else {
-                            return Ok(false);
+                        let Some(region) = timing::find_bdsp_dialog_box(&frame)? else {
+                            continue;
                         };
                         RectPx {
                             x: region.x,
@@ -1451,20 +1889,20 @@ impl HuntRound<'_, '_, '_> {
                         }
                     }
                 };
-                let keywords: &[&str] = match (starter, stage) {
-                    (true, DialogStage::Second) => &["战斗", "戰鬥"],
-                    (false, DialogStage::First) => &["出现了！"],
-                    _ => &["去吧", "上吧"],
-                };
                 let text = panel
-                    .read_dialog_text(frame, region)
+                    .read_dialog_text(&frame, region)
                     .map_err(WorkflowFailure::script)?;
-                Ok(text
-                    .as_deref()
-                    .is_some_and(|text| timing::contains_dialog_keyword(text, keywords)))
-            },
-        )
-        .map(|interval| interval.interval_ms() as f64 / 1000.0)
+                action.check()?;
+                if text.as_deref().is_some_and(|text| {
+                    timing::contains_dialog_keyword(text, shiny_keywords(starter, stage))
+                }) {
+                    times[i] = frame.captured_at_ms;
+                    window_start = frame.captured_at_ms;
+                    break;
+                }
+            }
+        }
+        Ok(times[1].saturating_sub(times[0]) as f64 / 1000.0)
     }
 
     fn reverse(
@@ -1491,24 +1929,25 @@ impl HuntRound<'_, '_, '_> {
             .map_err(WorkflowFailure::script)?;
         let mut cursor = FrameCursor::new(self.ctx.frame_hub.as_ref(), self.ctx.expected_video_gen);
         let lease = self.ctx.lease()?;
-        let result = panel.read_pokemon_summary_with_lease(
+        let encounter = self.runner.frozen.encounter;
+        let adv = selection.candidate.adv;
+        let window = u64::from(self.runner.frozen.config.reverse_window);
+        let start = adv.saturating_sub(window);
+        let range = ScanRange {
+            initial_adv: start,
+            extra_adv: adv.saturating_add(window) - start,
+            offset: 0,
+        };
+        let request = self.request(position.seed, range, self.selection_lead(selection));
+        let mut lookup_error = None;
+        // SPEC-27: 读齐能力但反查无匹配也重拍，0%/+12%/+24% 的扩框包住反查。
+        let result = panel.read_pokemon_summary_checked_with_lease(
             summary,
             self.ctx.action_context(),
             &mut cursor,
             &lease,
-            SummaryNavigationTiming {
-                right_hold_ms: 100,
-                settle_ms: 100,
-                frame_timeout_ms: 1250,
-            },
-        );
-        // 翻页已归中。静默释放后才读取反查结果，保护停机之后不会补发归中或输入。
-        let release = lease.release_neutral();
-        self.ctx.check()?;
-        match result {
-            Ok(summary) => {
-                release?;
-                let encounter = self.runner.frozen.encounter;
+            SummaryNavigationTiming::spec27(1250),
+            |summary| {
                 let observed = ObservedPanel {
                     observation: StatObservation {
                         level: encounter.level,
@@ -1517,27 +1956,39 @@ impl HuntRound<'_, '_, '_> {
                     },
                     nature: summary.nature,
                     characteristic: summary.characteristic,
-                    // 判闪 OCR 可能漏检。反查独立校验，两种闪光都应进入保护停机。
+                    // OCR 判闪可能漏检，反查独立保护两种闪光。
                     shiny: None,
                 };
-                let adv = selection.candidate.adv;
-                let window = u64::from(self.runner.frozen.config.reverse_window);
-                let start = adv.saturating_sub(window);
-                let range = ScanRange {
-                    initial_adv: start,
-                    extra_adv: adv.saturating_add(window) - start,
-                    offset: 0,
-                };
-                let hits = reverse_lookup(&self.request(position.seed, range), &observed, None)
-                    .map_err(|error| WorkflowFailure::script(format!("定点反查失败：{error:?}")))?;
-                self.ctx.check()?;
-                self.apply_reverse(selection, &hits)
-            }
+                match reverse_lookup(&request, &observed, None) {
+                    Ok(hits) => Ok((!hits.is_empty()).then_some(hits)),
+                    Err(error) => {
+                        lookup_error =
+                            Some(WorkflowFailure::script(format!("定点反查失败：{error:?}")));
+                        Err(PanelOcrError::StatsUnreadable)
+                    }
+                }
+            },
+        );
+        let release = lease.release_neutral();
+        self.ctx.check()?;
+        release?;
+        if let Some(error) = lookup_error {
+            return Err(error);
+        }
+        match result {
+            Ok(hits) => self.apply_reverse(selection, &hits.unwrap_or_default()),
             Err(error) => {
-                release?;
                 self.warning(format!("未读到可反查的双页面板：{error}"))?;
                 self.apply_reverse(selection, &[])
             }
+        }
+    }
+
+    fn selection_lead(&self, selection: &Selection) -> Lead {
+        if selection.candidate.sync_source == Some(SyncSource::Sync) {
+            self.runner.frozen.sync_lead.unwrap_or(Lead::None)
+        } else {
+            Lead::None
         }
     }
 
@@ -1571,7 +2022,7 @@ impl HuntRound<'_, '_, '_> {
                 hit,
                 self.key.round,
                 snapshot_id,
-                self.runner.frozen.lead,
+                self.selection_lead(selection),
                 CandidateSource::Reverse,
                 None,
                 false,
@@ -1610,16 +2061,10 @@ impl HuntRound<'_, '_, '_> {
             })),
         )?;
         // Delay 仅统计脚本固有等待结束之后的偏移，故基点为 trigger + `_闪帧`。
-        let expected_base = if config.starter_auto {
-            selection
-                .candidate
-                .adv
-                .saturating_sub(self.frozen.delay as u64)
-        } else {
-            selection
-                .trigger
-                .saturating_add(self.frozen.script_wait_frames)
-        };
+        let expected_base = selection
+            .candidate
+            .adv
+            .saturating_sub(self.frozen.delay as u64);
         let mut delays = hits
             .iter()
             .filter_map(|hit| measured_delay(hit.advances, expected_base))
@@ -1728,6 +2173,19 @@ fn measured_delay(hit_adv: u64, expected_base: u64) -> Option<u32> {
     u32::try_from(hit_adv.checked_sub(expected_base)?).ok()
 }
 
+fn is_starter_species(species: u16) -> bool {
+    matches!(species, 387 | 390 | 393)
+}
+
+fn shiny_keywords(starter: bool, stage: DialogStage) -> &'static [&'static str] {
+    // SPEC-12: 自定义撞闪也由目标物种选择关键词。
+    match (starter, stage) {
+        (true, DialogStage::Second) => &["战斗", "戰鬥"],
+        (false, DialogStage::First) => &["出现了！"],
+        _ => &["去吧", "上吧"],
+    }
+}
+
 fn reverse_guard(hits: &[StaticRow]) -> bool {
     matches!(hits, [hit] if matches!(hit.shiny, 1 | 2))
 }
@@ -1806,7 +2264,11 @@ fn candidate_row(
     locked: bool,
 ) -> Candidate {
     let synced = matches!(lead, Lead::Synchronize(_));
-    let id = format!("{round}:{}", row.advances);
+    let id = if synced {
+        format!("{round}:{}:sync", row.advances)
+    } else {
+        format!("{round}:{}", row.advances)
+    };
     Candidate {
         id: id.clone().into(),
         row_id: Some(id.into()),
@@ -1891,7 +2353,7 @@ mod tests {
         ] {
             let before = harness.transport.reports().len();
             assert_eq!(
-                advance_and_plan(&frozen, &ctx, 0, frames, threshold).unwrap(),
+                advance_and_plan(&frozen, &ctx, 0, frames, threshold, false).unwrap(),
                 next
             );
             assert_eq!(
@@ -2001,6 +2463,7 @@ mod tests {
                     },
                     npc: 0,
                     one_pk_npc: false,
+                    timeline: TimelineConfig::default(),
                 },
                 transition: None,
                 profile: TrainerProfile::default(),
@@ -2081,6 +2544,601 @@ mod tests {
                 sink: &self.sink,
                 sleeper: Some(sleeper),
             }
+        }
+    }
+
+    #[test]
+    fn spec01_preserves_capture_and_correction_views_until_a_seed_script() {
+        use bdsp_actions::vision_ops::ocr::{MockOcrEngine, OcrEngine};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for start in [
+            StartPoint::Capture,
+            StartPoint::Correction,
+            StartPoint::Script,
+        ] {
+            let h = Harness::new();
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                h.now.advance_by(duration);
+            };
+            let touches = Arc::new(AtomicUsize::new(0));
+            let tally = touches.clone();
+            let ocr: Arc<dyn OcrEngine> = Arc::new(MockOcrEngine::new(move |_, _| {
+                tally.fetch_add(1, Ordering::Relaxed);
+                Ok((String::new(), 0.99))
+            }));
+            let mut ctx = h.context(&sleep);
+            ctx.ocr = Some(&ocr);
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Once,
+            );
+            run.config.start = start;
+            run.prepared.existing_seed = Some((SeedPair64(1, 2), 0));
+            let report = HuntRunner::new(run, &Provider::default())
+                .run(&ctx)
+                .unwrap();
+            assert_eq!(report.key.round, 1);
+            assert_eq!(
+                touches.load(Ordering::Relaxed) > 0,
+                start == StartPoint::Script
+            );
+        }
+    }
+
+    #[test]
+    fn spec02_and_05_split_at_reserve_and_keep_advancing_until_wait() {
+        use AdvancePlan::*;
+        for reserve in [0, 1, 500, 100_000] {
+            for remaining in [0, u64::from(reserve), u64::from(reserve) + 1, 150_000] {
+                let actual = advance_plan(remaining, reserve, 300, true, false, true, 90_000);
+                let expected = if reserve == 0 {
+                    if remaining <= 300 {
+                        Wait
+                    } else {
+                        Advance(remaining)
+                    }
+                } else if remaining <= u64::from(reserve) {
+                    Transition
+                } else {
+                    Advance(remaining - u64::from(reserve))
+                };
+                assert_eq!(actual, expected);
+            }
+        }
+        for (residual, expected) in [
+            (650, Advance(650)),
+            (510, Advance(510)),
+            (301, Advance(301)),
+            (300, Wait),
+            (1001, Restart),
+        ] {
+            assert_eq!(
+                advance_plan(residual, 400, 300, true, true, true, 1000),
+                expected
+            );
+        }
+        // SPEC-04: 逃跑完成复位后重新走预留，允许同一 Seed 再次过场。
+        assert_eq!(
+            advance_plan(300, 400, 300, true, false, true, 1000),
+            Transition
+        );
+    }
+
+    #[test]
+    fn spec03_transition_uses_full_first_search_then_the_template_mode() {
+        let mut template = fixture_run(1, 1, LoopMode::Once).prepared.seed;
+        template.timeline = TimelineConfig {
+            pokemon_npc: 1,
+            white_delay_sec: 2.0,
+            advance_delay: 7,
+            ..TimelineConfig::default()
+        };
+        for noisy in [false, true] {
+            template.one_pk_npc = noisy;
+            for limit in [500_000, 1_000_001] {
+                let first = CorrectionKind::FirstTransition.settings(&template, 412_345, limit);
+                assert_eq!(
+                    first,
+                    (
+                        ReidentifyMode::OnePokemonNpc,
+                        None,
+                        1_000_000,
+                        AdvanceMode::TimelineWithDelay(template.timeline)
+                    )
+                );
+                let later = CorrectionKind::AfterTransition.settings(&template, 412_345, limit);
+                assert_eq!(later.1, Some(412_345));
+                if noisy {
+                    assert_eq!(later.0, ReidentifyMode::OnePokemonNpc);
+                    assert_eq!(later.2, limit.max(1_000_000));
+                    assert_eq!(later.3, first.3);
+                } else {
+                    assert_eq!(later.0, ReidentifyMode::Regular { npc: template.npc });
+                    assert_eq!(later.2, limit);
+                    assert_eq!(later.3, AdvanceMode::Tracking { npc: template.npc });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spec05_advance_clears_legacy_underground_variable_for_each_post_transition_segment() {
+        let h = Harness::new();
+        let sleep = |duration, _: &arbiter::CancelToken| {
+            h.now.advance_by(duration);
+        };
+        let ctx = h.context(&sleep);
+        let script = FrozenScript::compile(&ScriptBundle::standalone("advance.ecs",
+            "$地下过帧 = 1\n_目标帧数 = 0\nIF $地下过帧 == 0 AND _目标帧数 > 0\n A 1\nELSE\n B 1\nENDIF")).unwrap();
+        for (frames, after, button) in [
+            (10, false, SwitchButton::B),
+            (7, true, SwitchButton::A),
+            (3, true, SwitchButton::A),
+            (10, false, SwitchButton::B),
+        ] {
+            let fence = h.transport.reports().len();
+            assert_eq!(
+                advance_and_plan(&script, &ctx, 0, frames, 100, after).unwrap(),
+                AdvanceRecovery::Relocate { hint: frames }
+            );
+            assert!(
+                h.transport.reports()[fence..]
+                    .iter()
+                    .any(|report| report.buttons == [button])
+            );
+        }
+    }
+
+    fn start_search<'a, 'run, 'ctx>(
+        runner: &'a HuntRunner<'run>,
+        ctx: &'a AutomationContext<'ctx>,
+        key: &'a RoundKey,
+    ) -> HuntRound<'a, 'run, 'ctx> {
+        let frozen = &runner.frozen.prepared.first_round;
+        ctx.start_run(RunInfo {
+            kind: TaskKind::Hunt,
+            start_point: StartPoint::Capture,
+            loop_mode: LoopMode::Once,
+            started_at: 0,
+        })
+        .unwrap();
+        ctx.start_round(key, TaskKind::Hunt, Phase::Search, frozen.clone())
+            .unwrap();
+        HuntRound {
+            runner,
+            ctx,
+            key,
+            frozen,
+            phase: Phase::Search,
+            search_count: 0,
+            snapshot_id: None,
+            sync_active: false,
+            locked_target: None,
+        }
+    }
+
+    #[test]
+    fn spec09_and_21_publish_both_tables_from_current_with_distinct_rows_and_slots() {
+        let h = Harness::new();
+        let sleep = |duration, _: &arbiter::CancelToken| {
+            h.now.advance_by(duration);
+        };
+        let ctx = h.context(&sleep);
+        let mut run = fixture_run(
+            ctx.expected_video_gen,
+            ctx.expected_controller_gen,
+            LoopMode::Once,
+        );
+        run.config.range = 300;
+        run.sync_lead = Some(Lead::Synchronize(5));
+        run.prepared.first_round.delay = 0;
+        run.prepared.first_round.target.as_mut().unwrap().groups[0].natures =
+            vec![NATURES[0].into()];
+        run.prepared.scripts.insert(
+            "sync_shiny".into(),
+            FrozenScript::compile(&ScriptBundle::standalone("同步撞闪.ecs", "X 1")).unwrap(),
+        );
+        let provider = Provider::default();
+        let runner = HuntRunner::new(run, &provider);
+        let key = RoundKey::new(ctx.permit.run_id(), 1);
+        let mut round = start_search(&runner, &ctx, &key);
+        let seed = SeedPair64(1, 2);
+        let position = Position {
+            seed,
+            anchor: AdvAnchor {
+                state: seed.into(),
+                advances: 10_000,
+                measured_at_sec: 0.0,
+                mode: AdvanceMode::Tracking { npc: 0 },
+            },
+        };
+        round
+            .search(&position, None, SearchSnapshotKind::Initial)
+            .unwrap();
+        let snapshot = h.ledger.snapshot();
+        let table = snapshot
+            .round(&key)
+            .unwrap()
+            .candidates
+            .as_ref()
+            .unwrap()
+            .table();
+        let mut modes = HashSet::new();
+        let mut ids = HashSet::new();
+        for row in table.rows() {
+            assert!((10_000..=10_300).contains(&row.adv));
+            assert!(ids.insert(row.id));
+            let sync = row.sync_source == Some(SyncSource::Sync);
+            assert_eq!(row.nature.as_ref(), NATURES[if sync { 5 } else { 0 }]);
+            modes.insert(sync);
+        }
+        assert_eq!(modes, HashSet::from([false, true]));
+        let (selection, reachable) = round
+            .search(&position, Some(10_300), SearchSnapshotKind::Refilter)
+            .unwrap();
+        assert!(selection.is_none() && reachable == 0);
+        assert!(h.sink.0.lock().unwrap().iter().any(|event| matches!(event, WorkflowEvent::SearchSnapshotPublished { snapshot } if snapshot.raw_count > 0 && snapshot.reachable_count == 0)));
+    }
+
+    #[test]
+    fn spec03_and_07_timeline_hit_waits_for_the_actual_event_and_skips_overdue_targets() {
+        let h = Harness::new();
+        let sleep = |duration, _: &arbiter::CancelToken| {
+            h.now.advance_by(duration);
+        };
+        let ctx = h.context(&sleep);
+        let mut run = fixture_run(
+            ctx.expected_video_gen,
+            ctx.expected_controller_gen,
+            LoopMode::Once,
+        );
+        run.prepared.scripts.insert(
+            "shiny".into(),
+            FrozenScript::compile(&ScriptBundle::standalone("撞闪.ecs", "A 1")).unwrap(),
+        );
+        let provider = Provider::default();
+        let runner = HuntRunner::new(run, &provider);
+        let key = RoundKey::new(ctx.permit.run_id(), 1);
+        let mut round = start_search(&runner, &ctx, &key);
+        let seed = SeedPair64(1, 2);
+        let position = Position {
+            seed,
+            anchor: AdvAnchor {
+                state: seed.into(),
+                advances: 0,
+                measured_at_sec: 0.0,
+                mode: AdvanceMode::TimelineWithDelay(TimelineConfig {
+                    pokemon_npc: 1,
+                    white_delay_sec: 3.0,
+                    ..TimelineConfig::default()
+                }),
+            },
+        };
+        let mut next = 1;
+        let mut selected = 0;
+        for n in 1..=10 {
+            let at = time_to_adv_sec(&position.anchor, n).unwrap();
+            if project_adv(&position.anchor, at) == Some(n) && at > 0.010 {
+                selected = n;
+                next = (n + 1..=30)
+                    .find(|&adv| {
+                        project_adv(
+                            &position.anchor,
+                            time_to_adv_sec(&position.anchor, adv).unwrap(),
+                        ) == Some(adv)
+                    })
+                    .unwrap();
+                break;
+            }
+        }
+        assert!(selected > 0);
+        let candidate = {
+            let row = generate_static(
+                &round.request(
+                    seed,
+                    ScanRange {
+                        initial_adv: 0,
+                        extra_adv: 0,
+                        offset: 0,
+                    },
+                    Lead::None,
+                ),
+                &[],
+                None,
+            )
+            .unwrap()
+            .remove(0);
+            let candidate = candidate_row(
+                &row,
+                1,
+                "测试",
+                Lead::None,
+                CandidateSource::Normal,
+                Some(true),
+                true,
+            );
+            candidate
+        };
+        let mut stale = Selection {
+            candidate: candidate.clone(),
+            trigger: 0,
+            later_triggers: vec![next],
+        };
+        stale.candidate.adv = 0;
+        let late_at = time_to_adv_sec(&position.anchor, selected).unwrap();
+        h.now
+            .advance_by(std::time::Duration::from_secs_f64(late_at + 0.001));
+        let fence = h.transport.reports().len();
+        assert!(!round.hit(&position, &stale, &mut || {}).unwrap());
+        assert_eq!(h.transport.reports().len(), fence);
+        let due = time_to_adv_sec(&position.anchor, next).unwrap();
+        let mut later = Selection {
+            candidate,
+            trigger: next,
+            later_triggers: Vec::new(),
+        };
+        later.candidate.adv = next;
+        assert!(round.hit(&position, &later, &mut || {}).unwrap());
+        assert!((ctx.now_sec() - due).abs() <= 0.004);
+        assert!(
+            h.transport.reports()[fence..]
+                .iter()
+                .any(|report| report.buttons == [SwitchButton::A])
+        );
+    }
+
+    #[test]
+    fn spec11_observer_reads_during_the_hit_and_is_reaped_on_error() {
+        use bdsp_actions::vision_ops::ocr::{MockOcrEngine, OcrEngine};
+        use std::time::Duration;
+        let h = Harness::new();
+        let sleep = |duration, _: &arbiter::CancelToken| {
+            h.now.advance_by(duration);
+        };
+        let (observed, ready) = mpsc::channel();
+        let engine: Arc<dyn OcrEngine> = Arc::new(MockOcrEngine::new(move |_, _| {
+            let _ = observed.send(());
+            Ok(("出现了！".into(), 0.99))
+        }));
+        let mut ctx = h.context(&sleep);
+        ctx.ocr = Some(&engine);
+        let mut run = fixture_run(
+            ctx.expected_video_gen,
+            ctx.expected_controller_gen,
+            LoopMode::Once,
+        );
+        run.prepared.first_round.shiny_threshold_sec = Some(1.0);
+        run.prepared.ocr_regions.dialog = Some(RectPx {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 16,
+        });
+        let provider = Provider::default();
+        let runner = HuntRunner::new(run, &provider);
+        let key = RoundKey::new(ctx.permit.run_id(), 1);
+        let mut round = start_search(&runner, &ctx, &key);
+        let error = round
+            .with_judgment(|_, start| {
+                assert!(ready.try_recv().is_err());
+                start();
+                ready
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("脚本返回前已开始识别");
+                Err(WorkflowFailure::script("注入脚本失败"))
+            })
+            .unwrap_err();
+        assert_eq!(error.message, "注入脚本失败");
+        assert_eq!(DIALOG_TIMEOUT_MS, 30_000);
+    }
+
+    #[test]
+    fn spec27_reverse_rechecks_all_three_crops_when_valid_digits_match_nothing() {
+        use bdsp_actions::{
+            ocr_panels::NotesRegions,
+            vision_ops::ocr::{MockOcrEngine, OcrEngine},
+        };
+        let h = Harness::new();
+        let video = Arc::new(LatestFrameHub::new(NonZeroUsize::MIN));
+        let mut source = SyntheticSource::color_bars(
+            "reverse-replay",
+            video.generation(),
+            64,
+            40,
+            60,
+            Fault::None,
+        )
+        .unwrap();
+        let image = source.next_frame(100).unwrap();
+        let frames: Arc<dyn FrameHub> = video.clone();
+        let sleep = |duration, _: &arbiter::CancelToken| {
+            h.now.advance_by(duration);
+            let mut frame = (*image).clone();
+            frame.captured_at_ms = h.now.now_ms();
+            frame.frame_seq = frame.captured_at_ms;
+            frame.frame_id = frame.frame_seq;
+            video.publish(Arc::new(frame)).unwrap();
+        };
+        let crop_widths = Arc::new(Mutex::new(Vec::new()));
+        let observed = crop_widths.clone();
+        let engine: Arc<dyn OcrEngine> = Arc::new(MockOcrEngine::new(move |image, _| {
+            let text = if image.width() == 64 {
+                "训练家笔记"
+            } else {
+                observed.lock().unwrap().push(image.width());
+                "999"
+            };
+            Ok((text.into(), 0.99))
+        }));
+        let mut ctx = h.context(&sleep);
+        ctx.frame_hub = &frames;
+        ctx.ocr = Some(&engine);
+        let mut run = fixture_run(
+            ctx.expected_video_gen,
+            ctx.expected_controller_gen,
+            LoopMode::Once,
+        );
+        run.config.range = 2000;
+        run.prepared.scripts.insert(
+            "reverse".into(),
+            FrozenScript::compile(&ScriptBundle::standalone("反查.ecs", "WAIT 1")).unwrap(),
+        );
+        run.prepared.ocr_regions.summary = Some(SummaryRegions {
+            notes: NotesRegions::default(),
+            stats: [RectPx {
+                x: 20,
+                y: 20,
+                w: 20,
+                h: 10,
+            }; 6],
+            ability: None,
+            gender: None,
+            shiny_mark: None,
+        });
+        let provider = Provider::default();
+        let runner = HuntRunner::new(run, &provider);
+        let key = RoundKey::new(ctx.permit.run_id(), 1);
+        let mut round = start_search(&runner, &ctx, &key);
+        let seed = SeedPair64(1, 2);
+        let position = Position {
+            seed,
+            anchor: AdvAnchor {
+                state: seed.into(),
+                advances: 0,
+                measured_at_sec: 0.0,
+                mode: AdvanceMode::Tracking { npc: 0 },
+            },
+        };
+        let (selection, _) = round
+            .search(&position, None, SearchSnapshotKind::Initial)
+            .unwrap();
+        let fence = h.transport.reports().len();
+        assert!(
+            round
+                .reverse(&position, &selection.unwrap())
+                .unwrap()
+                .is_none()
+        );
+        let mut widths = crop_widths.lock().unwrap().clone();
+        widths.dedup();
+        assert_eq!(widths.len(), 3);
+        assert!(widths.windows(2).all(|pair| pair[0] < pair[1]));
+        let reports = h.transport.reports();
+        assert_eq!(
+            reports[fence..]
+                .iter()
+                .filter(|report| report.hat == bdsp_actions::controller_port::HatDir::Right)
+                .count(),
+            1
+        );
+        assert!(provider.samples.lock().unwrap().is_empty());
+        assert_eq!(
+            h.ledger
+                .snapshot()
+                .round(&key)
+                .unwrap()
+                .reverse
+                .as_ref()
+                .unwrap()
+                .match_kind,
+            ReverseMatchKind::None
+        );
+    }
+
+    #[test]
+    fn spec12_and_20_preserve_unknown_and_hold_capture_only_for_enabled_shiny() {
+        for (species, enabled, measurement) in [
+            (387, false, Some(2.0)),
+            (390, true, Some(2.0)),
+            (393, true, None),
+            (493, true, None),
+            (493, true, Some(2.0)),
+        ] {
+            let h = Harness::new();
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                h.now.advance_by(duration);
+            };
+            let ctx = h.context(&sleep);
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Once,
+            );
+            run.config.auto_record_on_shiny = enabled;
+            run.prepared.first_round.species = species;
+            run.prepared.first_round.shiny_threshold_sec = Some(1.0);
+            let provider = Provider::default();
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let mut round = start_search(&runner, &ctx, &key);
+            let row = generate_static(
+                &round.request(
+                    SeedPair64(1, 2),
+                    ScanRange {
+                        initial_adv: 0,
+                        extra_adv: 0,
+                        offset: 0,
+                    },
+                    Lead::None,
+                ),
+                &[],
+                None,
+            )
+            .unwrap()
+            .remove(0);
+            let selection = Selection {
+                candidate: candidate_row(
+                    &row,
+                    1,
+                    "测试",
+                    Lead::None,
+                    CandidateSource::Normal,
+                    Some(true),
+                    true,
+                ),
+                trigger: 0,
+                later_triggers: Vec::new(),
+            };
+            let fence = h.transport.reports().len();
+            let report = round
+                .judge_shiny(
+                    &selection,
+                    Some(measurement.ok_or_else(|| WorkflowFailure::script("对话等待超时"))),
+                )
+                .unwrap()
+                .unwrap();
+            let should_record = enabled && measurement.is_some();
+            assert_eq!(
+                report.outcome,
+                if measurement.is_some() {
+                    RoundOutcome::Shiny
+                } else {
+                    RoundOutcome::Unknown
+                }
+            );
+            assert_eq!(h.now.now_ms(), if should_record { 5000 } else { 0 });
+            let reports = h.transport.reports();
+            assert_eq!(
+                reports[fence..]
+                    .iter()
+                    .filter(|report| report.buttons == [SwitchButton::Capture])
+                    .count(),
+                usize::from(should_record)
+            );
+            assert!(
+                reports
+                    .last()
+                    .is_none_or(|report| report.buttons.is_empty())
+            );
+            assert_eq!(
+                shiny_keywords(is_starter_species(species), DialogStage::First),
+                if species == 493 {
+                    &["出现了！"][..]
+                } else {
+                    &["去吧", "上吧"][..]
+                }
+            );
         }
     }
 
@@ -2207,6 +3265,8 @@ mod tests {
                 phase: Phase::Reverse,
                 search_count: 1,
                 snapshot_id: Some("golden".into()),
+                sync_active: false,
+                locked_target: None,
             };
             let hit_adv = case["hitAdv"].as_u64().unwrap();
             let shiny = case["shiny"].as_u64().unwrap() as u8;
@@ -2218,6 +3278,7 @@ mod tests {
                         extra_adv: 0,
                         offset: 0,
                     },
+                    Lead::None,
                 ),
                 &[],
                 None,
@@ -2237,7 +3298,7 @@ mod tests {
                     true,
                 ),
                 trigger,
-                has_later: true,
+                later_triggers: vec![trigger + 1],
             };
             let fence = h.transport.reports().len();
             let report = execution.apply_reverse(&selection, &[hit]).unwrap();

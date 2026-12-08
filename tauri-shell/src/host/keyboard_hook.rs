@@ -1925,11 +1925,10 @@ mod tests {
                     }
                 }
             }
+            // SPEC-30: 首次操作前的静默不录入，原生键盘与页面按键之间的间隔照常保留。
             assert_eq!(
                 lines,
-                [
-                    "WAIT 10", "A DOWN", "WAIT 10", "B DOWN", "WAIT 10", "A UP", "WAIT 10", "B UP"
-                ]
+                ["A DOWN", "WAIT 10", "B DOWN", "WAIT 10", "A UP", "WAIT 10", "B UP"]
             );
             let reports = transport.reports();
             assert_eq!(

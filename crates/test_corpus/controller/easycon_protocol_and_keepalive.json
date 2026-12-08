@@ -84,16 +84,6 @@
       "result": null
     },
     {
-      "action": "change_amiibo",
-      "args": [
-        7
-      ],
-      "packets": [
-        "a50791"
-      ],
-      "result": true
-    },
-    {
       "action": "reset",
       "args": [],
       "packets": [
@@ -106,10 +96,6 @@
     [
       "a5a581",
       "80"
-    ],
-    [
-      "a50791",
-      "ff"
     ]
   ],
   "stickAnglesDegrees": {

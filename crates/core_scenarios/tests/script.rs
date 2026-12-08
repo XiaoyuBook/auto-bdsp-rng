@@ -550,7 +550,6 @@ fn tid_takeover_keeps_keyboard_in_standby_after_cancel() {
     config["targets"] = json!([123456]);
     config["start"] = json!("capture");
     config["loop"] = json!({"kind":"once"});
-    config["ocrEnabled"] = json!(false);
 
     replay.enable_keyboard();
     let begin = replay.writes().len();

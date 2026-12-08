@@ -410,8 +410,6 @@ fn ocr_regions_use_legacy_defaults_and_source_pixel_overrides() {
         }
     );
     assert!(defaults["nature"].is_default);
-    assert_eq!(defaults["displayTid"].rect, Rect::default());
-    assert!(!defaults["displayTid"].is_default);
     let region = OcrRegion {
         width: 1920,
         height: 1080,
@@ -422,15 +420,19 @@ fn ocr_regions_use_legacy_defaults_and_source_pixel_overrides() {
             h: 40,
         },
     };
-    store.set_ocr_region("displayTid", Some(region)).unwrap();
+    // SPEC-24: 历史 OCR 区域即使已损坏也不会阻塞其他框读取或保存。
+    for legacy in [json!(region), json!(null), json!("old-region")] {
+        write_json(
+            &dir.path().join("ocr/regions-v1.json"),
+            &json!({"version":1,"regions":{"displayTid":legacy}}),
+        );
+        assert!(!store.ocr_regions(None).unwrap().contains_key("displayTid"));
+        assert!(store.set_ocr_region("displayTid", Some(region)).is_err());
+    }
     store.set_ocr_region("nature", Some(region)).unwrap();
-    assert_eq!(
-        store.ocr_regions(None).unwrap()["displayTid"].rect,
-        region.rect
-    );
     let small = store.ocr_regions(Some((640, 480))).unwrap();
     assert_eq!(small["nature"].rect, Rect::default());
-    assert_eq!(small["displayTid"].rect, Rect::default());
+    assert!(!small.contains_key("displayTid"));
     assert_eq!(
         small["shinyDialog"].rect,
         Rect {
@@ -494,20 +496,29 @@ fn hunt_threshold_and_species_strategy_migrations_preserve_other_updates() {
 }
 
 #[test]
-fn tid_missing_ocr_opt_in_is_false_and_other_desktop_configs_roundtrip() {
+fn tid_ignores_legacy_ocr_fields_and_other_desktop_configs_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = ConfigStore::new(dir.path());
-    assert!(!store.tid().unwrap().ocr_enabled);
-    write_json(
-        &dir.path().join("automation/tid.json"),
-        &json!({"targets": ["001234", 1234, 987654]}),
-    );
-    let mut tid = store.tid().unwrap();
-    assert_eq!(tid.targets, [1234, 987654]);
-    assert!(!tid.ocr_enabled);
-    tid.ocr_enabled = true;
-    assert_eq!(store.save_tid(tid.clone()).unwrap(), tid);
-    assert!(store.tid().unwrap().ocr_enabled);
+    // SPEC-24: 不论废弃值的类型，历史配置仍加载并在保存后只保留生效字段。
+    let path = dir.path().join("automation/tid.json");
+    for legacy in [
+        json!(true),
+        json!(false),
+        json!(null),
+        json!({"bad": "type"}),
+    ] {
+        write_json(
+            &path,
+            &json!({"targets": ["001234", 1234, 987654], "ocrEnabled": legacy, "displayTid": legacy}),
+        );
+        let tid = store.tid().unwrap();
+        assert_eq!(tid.targets, [1234, 987654]);
+        assert_eq!(store.save_tid(tid.clone()).unwrap(), tid);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved.get("ocrEnabled").is_none());
+        assert!(saved.get("displayTid").is_none());
+    }
     let prefs = json!({"port": "COM3", "capture": "采集设备 A"});
     let notify = json!({"enabled": true});
     let presets = json!([{"name": "普通定点"}]);

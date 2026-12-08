@@ -65,7 +65,52 @@ fn devices() -> PreflightDevices {
 }
 
 #[test]
-fn tid_preflight_echoes_request_and_checks_stale_devices_and_opt_in_ocr() {
+fn tid_preflight_uses_runtime_range_and_allows_capture_without_restart_script() {
+    let request = PreflightRequest::default();
+    let template = template();
+    let scripts = FrozenScripts::from([("naming".into(), script("A 1"))]);
+    // SPEC-13 / SPEC-22: 直接捕获先跑首轮，启动门禁与运行器接受同一范围上限。
+    for (range, mode) in [
+        (1_000_000, bdsp_config_store::configs::LoopMode::Once),
+        (300, bdsp_config_store::configs::LoopMode::Infinite),
+        (
+            999_999,
+            bdsp_config_store::configs::LoopMode::Count { count: 2 },
+        ),
+        (
+            1_000_000_000,
+            bdsp_config_store::configs::LoopMode::Infinite,
+        ),
+        (1_000_000_001, bdsp_config_store::configs::LoopMode::Once),
+    ] {
+        let config = TidConfig {
+            start: StartPoint::Capture,
+            range,
+            loop_mode: mode,
+            targets: vec![42],
+            ..TidConfig::default()
+        };
+        let result = tid_preflight(&TidPreflight {
+            request: &request,
+            devices: devices(),
+            config: &config,
+            template: Some(TemplateReadiness {
+                kind: SeedKind::Tid,
+                template: &template,
+                capture: CAPTURE,
+            }),
+            scripts: &scripts,
+        });
+        assert_eq!(
+            result.ready(),
+            range <= 1_000_000_000,
+            "{range} {mode:?} {result:?}"
+        );
+    }
+}
+
+#[test]
+fn tid_preflight_echoes_request_and_checks_stale_devices_without_ocr() {
     let req = PreflightRequest {
         request_id: Some("seed-draft-42".into()),
         config_revision: Some(42),
@@ -88,7 +133,6 @@ fn tid_preflight_echoes_request_and_checks_stale_devices_and_opt_in_ocr() {
             capture: CAPTURE,
         }),
         scripts: &scripts,
-        ocr_region_ready: false,
     };
     let result = tid_preflight(&checks);
     assert!(result.ready());
@@ -104,18 +148,6 @@ fn tid_preflight_echoes_request_and_checks_stale_devices_and_opt_in_ocr() {
             .items
             .iter()
             .any(|item| item.id == "video" && item.status == ReadinessCheckStatus::Missing)
-    );
-    let ocr_config = TidConfig {
-        ocr_enabled: true,
-        ..config.clone()
-    };
-    checks.devices = devices();
-    checks.config = &ocr_config;
-    assert!(
-        tid_preflight(&checks)
-            .items
-            .iter()
-            .any(|item| item.id == "displayTid" && item.status == ReadinessCheckStatus::Missing)
     );
 }
 
@@ -251,7 +283,6 @@ fn first_input_guard_releases_without_extra_report_or_video_access() {
             capture: CAPTURE,
         }),
         scripts: &scripts,
-        ocr_region_ready: false,
     };
     let permit = prepare_tid(&checks, &slot, StopPlan::default())
         .admission
