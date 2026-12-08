@@ -274,6 +274,94 @@ function mountPadGestures(actions: Omit<Parameters<typeof usePadGestures>[0], 'p
   return { gestures, event, frame, frames, windowTarget, dispose: () => cleanup?.() };
 }
 
+function mountPadInput(windowTarget: EventTarget, { label, hash = '' }: { label?: string; hash?: string }, onCancel?: () => void) {
+  const invoke = vi.fn(async (name: string, args?: { command: string; payload: object }) => {
+    if (name === 'host_input' && args?.command === 'cancel') onCancel?.();
+  });
+  const documentTarget = new EventTarget();
+  Object.assign(windowTarget, { __TAURI_INTERNALS__: { invoke, metadata: { currentWindow: { label } } }, location: { hash } });
+  new Function('window', 'document', inputProbe)(windowTarget, documentTarget);
+  return {
+    invoke,
+    cancelFromDocument: (pointerId: number) => documentTarget.dispatchEvent(Object.assign(new Event('pointercancel'), { pointerId })),
+    cancelRequests: () => invoke.mock.calls.filter(([name, args]) => name === 'host_input' && args?.command === 'cancel'),
+  };
+}
+
+function mountPadDragHost(windowId: Parameters<typeof mountPadInput>[1] = { label: 'pad' }) {
+  let position = 100;
+  let dragOrigin: { id: string; x: number } | undefined;
+  const pad = mountPadGestures({
+    // 对应宿主 move_pad 在 100% 缩放下的横向累计位移。
+    move(dx, _dy, dragId) {
+      if (dragOrigin?.id !== dragId) dragOrigin = { id: dragId, x: position };
+      position = dragOrigin.x + dx;
+    },
+    reset() {},
+    toggle() {},
+    close() {},
+    lostCapture: () => { void input.invoke('host_input', { command: 'cancel', payload: {} }); },
+  });
+  const input = mountPadInput(pad.windowTarget, windowId, () => { dragOrigin = undefined; });
+  function pointerCancel(pointerId: number) {
+    input.cancelFromDocument(pointerId);
+    pad.gestures.onPointerCancel(pad.event(2, 110, 0, pointerId));
+  }
+  return { ...pad, pointerCancel, result: () => ({ hostCancels: input.cancelRequests().length, position }) };
+}
+
+it('另一指针取消时，右键拖动 100 → 110 → 120 保留宿主基点', async () => {
+  const { gestures, event, frame, pointerCancel, result, dispose } = mountPadDragHost();
+  try {
+    gestures.onPointerDown(event(2, 100));
+    gestures.onPointerMove(event(2, 110));
+    frame();
+    await Promise.resolve();
+    expect(result().position).toBe(110);
+    pointerCancel(2);
+    gestures.onPointerMove(event(2, 120));
+    gestures.onPointerUp(event(2, 120, 0));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(result()).toEqual({ hostCancels: 0, position: 120 });
+  } finally { dispose(); }
+});
+
+it.each([{ source: 'label', label: 'pad' }, { source: 'hash', hash: '#/pad' }])(
+  '其他指针在各拖动时点取消，宿主位置与单指一致（$source）', async (windowId) => {
+    const cancelTimes = ['按下后', '首次 rAF 刷新前', '首次 rAF 刷新后', '第二次 rAF 刷新前', '松手后'] as const;
+    async function run(owner: number, other?: { pointerId: number; time: typeof cancelTimes[number] }) {
+      const { gestures, event, frame, pointerCancel, result, dispose } = mountPadDragHost(windowId);
+      const steps = [
+        () => gestures.onPointerDown(event(2, 100, 2, owner)),
+        () => gestures.onPointerMove(event(2, 110, 2, owner)),
+        () => frame(),
+        () => gestures.onPointerMove(event(2, 120, 2, owner)),
+        () => gestures.onPointerUp(event(2, 120, 0, owner)),
+      ];
+      try {
+        for (const [index, step] of steps.entries()) {
+          step();
+          // 刷新后先让位移队列将首帧实际交给宿主。
+          if (cancelTimes[index] === '首次 rAF 刷新后') await Promise.resolve();
+          if (other && other.time === cancelTimes[index]) pointerCancel(other.pointerId);
+        }
+        await new Promise(resolve => setTimeout(resolve, 0));
+        return result();
+      } finally { dispose(); }
+    }
+
+    for (const owner of [1, 3]) {
+      const baseline = await run(owner);
+      expect(baseline).toEqual({ hostCancels: 0, position: 120 });
+      for (const pointerId of [2, 5, 9]) {
+        for (const time of cancelTimes) {
+          expect(await run(owner, { pointerId, time }), `owner=${owner} other=${pointerId} ${time}`).toEqual(baseline);
+        }
+      }
+    }
+  },
+);
+
 it('第二个触点先松开并丢失捕获时，第一指仍切换一次且不会请求宿主取消', () => {
   const request = vi.fn();
   const invoke = vi.fn();
@@ -307,16 +395,16 @@ const singlePointerGestures = [
 function recordPadGestures() {
   const actions: Array<[string, ...number[]]> = [];
   const record = (name: string, ...args: number[]) => { actions.push([name, ...args]); };
-  const invoke = vi.fn();
   const pad = mountPadGestures({
     // 每次开始拖动会分配新的 dragId，对照只比较动作及位移。
     move: (dx, dy) => record('move', dx, dy),
     reset: () => record('reset'),
     toggle: () => record('toggle'),
     close: () => record('close'),
-    lostCapture: () => { record('lostCapture'); invoke('host_input', { command: 'cancel', payload: {} }); },
+    lostCapture: () => { record('lostCapture'); void input.invoke('host_input', { command: 'cancel', payload: {} }); },
   });
-  return { ...pad, actions, invoke };
+  const input = mountPadInput(pad.windowTarget, { label: 'pad' });
+  return { ...pad, actions, ...input };
 }
 
 it.each(singlePointerGestures)('其他指针的操作不改变$name的动作序列', async ({ button, drag, expected }) => {
@@ -359,25 +447,31 @@ it.each(singlePointerGestures)('其他指针的操作不改变$name的动作序�
   }
 });
 
-it.each(['pointercancel', 'lostpointercapture', 'blur'] as const)(
+it.each(['pointercancel', 'pointercancel → lostpointercapture', 'lostpointercapture', 'blur'] as const)(
   '%s 取消所属指针的手势和待发位移，后续松手无动作', async (reason) => {
     for (const { name, button, drag } of singlePointerGestures) {
-      const { gestures, event, frame, frames, windowTarget, actions, invoke, dispose } = recordPadGestures();
+      const { gestures, event, frame, frames, windowTarget, actions, cancelFromDocument, cancelRequests, dispose } = recordPadGestures();
       try {
         gestures.onPointerDown(event(button, 10));
         if (drag) gestures.onPointerMove(event(button, 11));
         expect(frames.size, name).toBe(drag ? 1 : 0);
         const end = event(button, drag ? 11 : 10, 0);
-        if (reason === 'pointercancel') gestures.onPointerCancel(end);
-        else if (reason === 'lostpointercapture') gestures.onLostPointerCapture(end);
-        else windowTarget.dispatchEvent(new Event('blur'));
-        const lost = reason === 'lostpointercapture';
+        if (reason === 'blur') {
+          windowTarget.dispatchEvent(new Event('blur'));
+        } else {
+          if (reason !== 'lostpointercapture') {
+            cancelFromDocument(end.pointerId);
+            gestures.onPointerCancel(end);
+          }
+          if (reason !== 'pointercancel') gestures.onLostPointerCapture(end);
+        }
+        const hostCancel = reason !== 'blur';
         expect(frames.size, name).toBe(0);
-        expect(invoke.mock.calls, name).toEqual(lost ? [['host_input', { command: 'cancel', payload: {} }]] : []);
+        expect(cancelRequests(), name).toEqual(hostCancel ? [['host_input', { command: 'cancel', payload: {} }]] : []);
         frame();
         gestures.onPointerUp(end);
         await new Promise(resolve => setTimeout(resolve, 0));
-        expect(actions, name).toEqual(lost ? [['lostCapture']] : []);
+        expect(actions, name).toEqual(hostCancel ? [['lostCapture']] : []);
       } finally { dispose(); }
     }
   },

@@ -7,7 +7,7 @@ const capture = (revision = 1, keys = [27, 67, 76], generation = 1) => ({ revisi
 function fixture(label?: string, hash = '') {
   const listeners = new Map<string, (event: any) => void>();
   const add = (type: string, fn: (event: any) => void, useCapture?: boolean) => {
-    if (type === 'keydown' || type === 'keyup') expect(useCapture).toBe(true);
+    if (type === 'keydown' || type === 'keyup' || type === 'pointercancel') expect(useCapture).toBe(true);
     listeners.set(type, fn);
   };
   let resolve!: (value: Capture) => void;
@@ -90,6 +90,18 @@ it('预览窗口拦截映射键，Esc 关闭和诊断由原生处理', () => {
     expect(f.key(false, 27, 'Escape')).toBe(false);
     expect(f.key(true, 76, 'KeyL')).toBe(true);
     expect(f.invoke.mock.calls).toEqual([['host_pad_capture_state']]);
+  }
+});
+
+it('浮窗将 pointercancel 交给手势处理，其他窗口仍直接请求宿主取消', () => {
+  for (const [label, hash, shouldCancel] of [
+    ['main', '', true], ['preview', '', true], [undefined, '#/preview', true],
+    ['other', '', true], ['main', '#/pad', true], ['pad', '#/preview', false], [undefined, '#/pad', false],
+  ] as const) {
+    const f = fixture(label, hash);
+    f.listeners.get('pointercancel')!({ pointerId: 2 });
+    expect(f.invoke.mock.calls.slice(1), `label=${label} hash=${hash}`).toEqual(shouldCancel
+      ? [['host_input', { command: 'cancel', payload: {} }]] : []);
   }
 });
 

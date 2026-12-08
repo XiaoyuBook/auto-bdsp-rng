@@ -27,11 +27,14 @@
   }
 
   const request = (command, payload) => window.__TAURI_INTERNALS__.invoke('host_input', { command, payload });
+  function isWindow(name) {
+    const label = window.__TAURI_INTERNALS__.metadata?.currentWindow?.label;
+    return label ? label === name : window.location?.hash === `#/${name}`;
+  }
   function key(event, down) {
     if (!event.isTrusted) return;
     const vk = virtualKey(event);
-    const label = window.__TAURI_INTERNALS__.metadata?.currentWindow?.label;
-    const preview = label ? label === 'preview' : window.location?.hash === '#/preview';
+    const preview = isWindow('preview');
     if (state.keys.has(vk) && (down || vk !== 27)) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -50,6 +53,9 @@
   }
   document.addEventListener('keydown', event => key(event, true), true);
   document.addEventListener('keyup', event => key(event, false), true);
-  document.addEventListener('pointercancel', () => { void request('cancel', {}).catch(() => {}); }, true);
+  document.addEventListener('pointercancel', () => {
+    // 浮窗手势按所属 pointerId 取消，避免其他触点误清宿主拖动基点。
+    if (!isWindow('pad')) void request('cancel', {}).catch(() => {});
+  }, true);
   void window.__TAURI_INTERNALS__.invoke('host_pad_capture_state').then(window.__bdspPadCapture).catch(() => {});
 })();
