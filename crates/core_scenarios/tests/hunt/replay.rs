@@ -2,7 +2,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -68,9 +68,22 @@ impl Drop for TestDir {
 #[derive(Default)]
 pub struct PlaybackClock {
     clock: VirtualClock,
+    live_since: OnceLock<Instant>,
     sampled: (Mutex<u64>, Condvar),
 }
 impl PlaybackClock {
+    // 眨眼素材按帧送入，结束后让同一个单调原点连续走表。
+    pub fn run_live(&self) {
+        self.live_since.set(Instant::now()).unwrap();
+    }
+
+    fn elapsed_live(&self) -> Duration {
+        self.live_since
+            .get()
+            .map(Instant::elapsed)
+            .unwrap_or_default()
+    }
+
     pub fn tick_to(&self, ms: u64) {
         assert!(
             self.clock.advance_to(ms),
@@ -94,18 +107,21 @@ impl PlaybackClock {
 }
 impl Clock for PlaybackClock {
     fn now_ms(&self) -> u64 {
-        let now = self.clock.now_ms();
-        if matches!(thread::current().name(), Some("automation-run" | "定点判闪")) {
+        let now = self.now_us() / 1_000;
+        if matches!(
+            thread::current().name(),
+            Some("automation-run" | "定点判闪")
+        ) {
             *self.sampled.0.lock().unwrap() += 1;
             self.sampled.1.notify_all();
         }
         now
     }
     fn now_us(&self) -> u64 {
-        self.clock.now_us()
+        self.clock.now_us() + self.elapsed_live().as_micros() as u64
     }
     fn now_instant(&self) -> Instant {
-        self.clock.now_instant()
+        self.clock.now_instant() + self.elapsed_live()
     }
 }
 
@@ -182,6 +198,7 @@ pub struct Replay {
     pub core: CoreGateway,
     pub clock: Arc<PlaybackClock>,
     pub serial: MockEasyConTransport,
+    pub last_blink_ms: u64,
     events: mpsc::Receiver<GatewayEventEnvelope>,
     frames: Vec<Arc<RawFrame>>,
     seq: u64,
@@ -215,6 +232,7 @@ impl Replay {
             core,
             clock,
             serial,
+            last_blink_ms: 0,
             events,
             frames,
             seq: 0,
@@ -301,6 +319,7 @@ impl Replay {
             }
             if next_blink {
                 done += 1;
+                self.last_blink_ms = at;
                 self.event("capture.progress", |event| {
                     event["round"] == round && event["done"] == done && event["mode"] == "seed"
                 });

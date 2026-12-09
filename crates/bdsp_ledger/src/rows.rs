@@ -1,3 +1,5 @@
+use std::sync::{Arc, OnceLock};
+
 use serde::{Deserialize, Serialize};
 use table_and_logs::{ColumnStore, ColumnarTable, SortDirection, SortKey, TooManyRows};
 
@@ -100,7 +102,7 @@ column_rows!(
     /// 供分页、终态高亮与记录导出使用的候选。
     Candidate,
     /// 候选的同长类型化列。只在分页及导出时组装 Candidate。
-    CandidateColumns,
+    CandidateDataColumns,
     id,
     {
         /// 会话内用于高亮定位的候选标识。
@@ -157,24 +159,110 @@ column_rows!(
     }
 );
 
-/// 保留原始候选顺序，并通过共享的 `u32` 索引二分定位 `Candidate.id`。
+/// 候选的共享静态列与某次搜索快照的可达、锁定状态。
+#[derive(Debug, Default)]
+pub struct CandidateColumns {
+    data: Arc<CandidateDataColumns>,
+    search: Option<SearchRowState>,
+}
+
+#[derive(Debug)]
+struct SearchRowState {
+    reachable: Vec<bool>,
+    locked: Option<usize>,
+    replacement: Option<(usize, usize, Candidate)>,
+}
+
+impl CandidateColumns {
+    /// 按输入顺序生成静态候选列。
+    pub fn from_rows(rows: impl IntoIterator<Item = Candidate>) -> Self {
+        Self {
+            data: Arc::new(CandidateDataColumns::from_rows(rows)),
+            search: None,
+        }
+    }
+
+    /// 发布前追加候选，保留物理顺序。
+    pub fn push(&mut self, row: Candidate) {
+        Arc::get_mut(&mut self.data)
+            .expect("只能向未共享的候选列追加行")
+            .push(row);
+    }
+
+    /// SPEC-07 / SPEC-21: 顺延时只替换可达状态和锁定行，历史快照仍读取自己的状态。
+    /// 可达值按静态列行序；可选替换为（删除静态下标、插入快照下标、锁定行）。
+    pub fn search_view(
+        &self,
+        reachable: Vec<bool>,
+        locked: Option<usize>,
+        replacement: Option<(usize, usize, Candidate)>,
+    ) -> Self {
+        debug_assert_eq!(self.data.len(), reachable.len());
+        Self {
+            data: self.data.clone(),
+            search: Some(SearchRowState {
+                reachable,
+                locked,
+                replacement,
+            }),
+        }
+    }
+
+    /// 根据快照行号定位静态列，或直接取入表的溢出候选。
+    fn source(&self, index: usize) -> (usize, Option<&Candidate>) {
+        let Some((removed, inserted, row)) =
+            self.search.as_ref().and_then(|s| s.replacement.as_ref())
+        else {
+            return (index, None);
+        };
+        if index == *inserted {
+            return (index, Some(row));
+        }
+        let index = index - usize::from(index > *inserted);
+        (index + usize::from(index >= *removed), None)
+    }
+
+    fn id(&self, index: usize) -> &str {
+        let (index, replacement) = self.source(index);
+        replacement.map_or_else(|| self.data.id[index].as_ref(), |row| row.id.as_ref())
+    }
+}
+
+impl ColumnStore for CandidateColumns {
+    type Row = Candidate;
+
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    fn row(&self, index: usize) -> Candidate {
+        let (base, replacement) = self.source(index);
+        let mut row = replacement.cloned().unwrap_or_else(|| self.data.row(base));
+        if let Some(state) = &self.search {
+            row.reachable = Some(replacement.is_some() || state.reachable[base]);
+            row.tags = (state.locked == Some(index))
+                .then(|| Box::from([CandidateTag::Locked]) as Box<[_]>);
+        }
+        row
+    }
+}
+
+/// 保留原始候选顺序，首次按 ID 查找时才建立共享索引。
 /// 查询偏移与分页顺序相同。重复标识时返回最早的物理行。
 #[derive(Clone)]
 pub struct CandidateTable {
     table: ColumnarTable<CandidateColumns>,
-    by_id: ColumnarTable<CandidateColumns>,
+    by_id: Arc<OnceLock<ColumnarTable<CandidateColumns>>>,
 }
 
 impl CandidateTable {
-    /// 构建列视图和 ID 索引。超过表格行数上限时返回错误。
-    /// 应在提交到运行账本前构建，以免百万行索引排序影响进度写入。
+    /// 冻结候选列。超过表格行数上限时返回错误。
     pub fn new(columns: CandidateColumns) -> Result<Self, TooManyRows> {
         let table = ColumnarTable::new(columns)?;
-        let by_id = table.sorted(&[SortKey {
-            direction: SortDirection::Ascending,
-            compare: |cols, a, b| cols.id[a].cmp(&cols.id[b]),
-        }]);
-        Ok(Self { table, by_id })
+        Ok(Self {
+            table,
+            by_id: Arc::new(OnceLock::new()),
+        })
     }
 
     /// 获取未改变顺序的表格快照，可用标准的分页、过滤与迭代接口。
@@ -184,19 +272,33 @@ impl CandidateTable {
 
     /// 精确二分定位候选标识，找不到时返回 `None`。偏移从 0 开始。
     pub fn find_id(&self, id: &str) -> Option<usize> {
-        let sorted = self
-            .by_id
-            .find_prefix(|cols, i| cols.id[i].as_ref().cmp(id))?;
-        self.by_id.physical_index(sorted)
+        // SPEC-07: ID 索引在按 ID 查询时才排序，避免发键前排序大表。
+        let by_id = self.by_id.get_or_init(|| {
+            self.table.sorted(&[SortKey {
+                direction: SortDirection::Ascending,
+                compare: |cols, a, b| cols.id(a).cmp(cols.id(b)),
+            }])
+        });
+        let sorted = by_id.find_prefix(|cols, i| cols.id(i).cmp(id))?;
+        by_id.physical_index(sorted)
     }
 
     /// 按可选快照和行标识定位。返回原始顺序下第一个匹配偏移。
     pub fn find_row(&self, snapshot_id: Option<&str>, row_id: &str) -> Option<usize> {
         let columns = self.table.columns();
-        columns.row_id.iter().enumerate().find_map(|(i, value)| {
-            (value.as_deref() == Some(row_id)
-                && snapshot_id.is_none_or(|id| columns.snapshot_id[i].as_deref() == Some(id)))
-            .then_some(i)
+        (0..columns.len()).find(|&i| {
+            let (index, replacement) = columns.source(i);
+            let (row, snapshot) = replacement.map_or_else(
+                || {
+                    (
+                        &columns.data.row_id[index],
+                        &columns.data.snapshot_id[index],
+                    )
+                },
+                |row| (&row.row_id, &row.snapshot_id),
+            );
+            row.as_deref() == Some(row_id)
+                && snapshot_id.is_none_or(|id| snapshot.as_deref() == Some(id))
         })
     }
 }
