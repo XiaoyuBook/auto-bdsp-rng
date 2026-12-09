@@ -98,6 +98,74 @@ fn drain(
     panic!("超出测试执行预算 {:?}", runtime.state().position);
 }
 
+#[test]
+fn damaged_labels_only_block_scripts_that_reference_them() {
+    let builtin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../script");
+    let root = std::env::temp_dir().join(format!("ecs-damaged-labels-{}", std::process::id()));
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    fs::create_dir_all(root.join("ImgLabel")).unwrap();
+    fs::create_dir_all(root.join("lib")).unwrap();
+    fs::write(root.join("ImgLabel/broken_label.IL"), "{").unwrap();
+    fs::write(root.join("lib/wrapper.ecs"), "IMPORT 'inner.ecs'").unwrap();
+    fs::write(root.join("lib/inner.ecs"), "PRINT @broken_label").unwrap();
+    let repo = ecs_assets::ScriptRepository::new(&builtin, &root);
+    let reason = repo.read_label("broken_label").unwrap_err().to_string();
+
+    // 实际取名脚本、纯按键及健康标签脚本都应完整执行。
+    for (bundle, expected_label) in [
+        (repo.bundle("取名.txt"), None),
+        (
+            repo.bundle_document("test.ecs", TextDocument::new("A 20")),
+            None,
+        ),
+        (
+            repo.bundle_document("test.ecs", TextDocument::new("PRINT @宝可表\nA 20")),
+            Some("宝可表"),
+        ),
+    ] {
+        let bundle = bundle.unwrap();
+        if let Some(label) = expected_label {
+            assert!(bundle.labels.contains_key(label));
+        }
+        let program = compile_bundle(&bundle).unwrap();
+        let (events, clock, mut pad, mut labels, _) = fixtures();
+        labels.1 = Some(100);
+        let mut runtime = ScriptRuntime::new("test", program, clock.clone(), &mut pad, &mut labels);
+        drain(&mut runtime, &clock).unwrap();
+        let events = events.borrow();
+        assert!(events.iter().any(|event| matches!(event, Event::Input(..))));
+        assert_eq!(
+            events.iter().find_map(|event| match event {
+                Event::Label(name, _) => Some(name.as_str()),
+                _ => None,
+            }),
+            expected_label
+        );
+    }
+
+    // 主文件、直接库和递归导入的坏标签引用应定位到表达式所在行。
+    for (text, file, line) in [
+        ("A 20\nPRINT @broken_label", "test.ecs", 2),
+        ("IMPORT 'inner.ecs'", "lib/inner.ecs", 1),
+        ("IMPORT 'wrapper.ecs'", "lib/inner.ecs", 1),
+    ] {
+        let bundle = repo
+            .bundle_document("test.ecs", TextDocument::new(text))
+            .unwrap();
+        let error = compile_bundle(&bundle).unwrap_err();
+        assert!(error.message.contains("broken_label"), "{error}");
+        assert!(error.message.contains(&reason), "{error}");
+        assert_eq!(error.location.file, file);
+        assert_eq!(error.location.line, line);
+    }
+}
+
 // 位置标签命中，进入战斗后界面标签消失，使轮询脚本走到正常终态。
 struct EncounterLabels;
 impl LabelEvaluator for EncounterLabels {

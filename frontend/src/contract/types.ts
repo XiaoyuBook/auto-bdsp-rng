@@ -216,8 +216,12 @@ export interface DelaySample {
 }
 export type StarterDelaysBySpecies = Partial<Record<number, HuntDelay>>;
 export interface HuntDelayUpdate { species: number; starter: boolean; delay: HuntDelay }
+/** SPEC-32: 游戏版本和两个独立的 16 位训练家 ID，单位均为整数 ID。 */
+export interface TrainerProfile { version: 'BD' | 'SP' | 'BDSP'; tid: number; sid: number }
 export interface HuntConfig {
   target: HuntTarget;
+  /** 历史任务可省略，加载时使用双版本及兼容 ID。 */
+  profile?: TrainerProfile;
   seedConfigId: string;
   transitionConfigId?: string;
   range: number;

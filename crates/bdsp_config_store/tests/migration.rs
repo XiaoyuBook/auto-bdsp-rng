@@ -25,6 +25,103 @@ fn write_json(path: &Path, value: &Value) {
 }
 
 #[test]
+fn hunt_profile_defaults_round_trips_and_rejects_invalid_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("automation/hunt.json");
+    write_json(&path, &json!({"target":{"species":483,"groups":[{}]}}));
+    let mut store = ConfigStore::new(dir.path());
+    let old = serde_json::to_value(store.hunt().unwrap()).unwrap();
+    assert_eq!(
+        old["profile"],
+        json!({"version":"BDSP","tid":12345,"sid":54321})
+    );
+
+    // SPEC-32: 配置存储接受所有版本以及 TID/SID 的 16 位边界值，重载后等于保存值。
+    let mut config = old;
+    for version in ["BD", "SP", "BDSP"] {
+        for (tid, sid) in [(0, 65535), (65535, 0), (17, 519)] {
+            let profile = json!({"version":version,"tid":tid,"sid":sid});
+            config["profile"] = profile.clone();
+            store
+                .save_hunt(
+                    serde_json::from_value(config.clone()).unwrap(),
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+            let reloaded = ConfigStore::new(dir.path()).hunt().unwrap();
+            assert_eq!(serde_json::to_value(reloaded).unwrap()["profile"], profile);
+        }
+    }
+    let before = fs::read(&path).unwrap();
+    for invalid in ["", "bd", "Platinum"] {
+        config["profile"]["version"] = json!(invalid);
+        let parsed = serde_json::from_value::<HuntConfig>(config.clone()).unwrap();
+        assert!(store.save_hunt(parsed, &BTreeMap::new()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+    for field in ["tid", "sid"] {
+        for bad in [json!(-1), json!(65536), json!(0.5)] {
+            let mut invalid = config.clone();
+            invalid["profile"]["version"] = json!("BD");
+            invalid["profile"][field] = bad;
+            assert!(serde_json::from_value::<HuntConfig>(invalid).is_err());
+        }
+    }
+}
+
+#[test]
+fn seed_delay_only_saves_nonnegative_finite_seconds() {
+    for (index, kind) in [SeedKind::Normal, SeedKind::Transition]
+        .into_iter()
+        .enumerate()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SeedStore::new(dir.path(), None);
+        let mut config = store.get(STARTER_ID).unwrap().unwrap();
+        config.id = format!("config_delay_{index}.json");
+        config.kind = kind;
+        config.locked.clear();
+        config.roi = CROP;
+        config.advanced.timeline_npc = -1;
+        config.advanced.time_delay = 0.25;
+        let saved = store
+            .save_seed(&config, SaveMode::Create, None, None)
+            .unwrap();
+        assert_eq!(saved.advanced.timeline_npc, -1);
+
+        // SPEC-03: 配置里的延迟以秒为单位，兼容 -1 号 NPC 哨兵。拒绝无效延迟时保留旧值。
+        let mut previous = 0.25;
+        for delay in [
+            -1.0,
+            0.0,
+            -0.0,
+            0.25,
+            -0.001,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1.125,
+        ] {
+            config.advanced.time_delay = delay;
+            let result = store.save_seed(&config, SaveMode::Update, None, None);
+            if delay.is_finite() && delay >= 0.0 {
+                assert_eq!(result.unwrap().advanced.time_delay, delay);
+                previous = delay;
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("时间延迟必须为非负有限秒数"));
+            }
+            let loaded = SeedStore::new(dir.path(), None)
+                .get(&config.id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(loaded.advanced.time_delay, previous);
+            assert_eq!(loaded.advanced.timeline_npc, -1);
+        }
+    }
+}
+
+#[test]
 fn project_xs_golden_roundtrips_unknown_fields_and_recognition_values() {
     let fixture = &golden()["projectXs"];
     let dir = tempfile::tempdir().unwrap();

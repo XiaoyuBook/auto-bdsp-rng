@@ -20,6 +20,110 @@ fn config(groups: Vec<Value>) -> Value {
         "scripts":{"seed":"seed.txt","shiny":"shiny.txt","reverse":"reverse.txt","escape":"escape.txt"}})
 }
 
+fn builtin_scripts(options: &mut bdsp_core_gateway::GatewayOptions) {
+    options.scripts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../script");
+}
+
+#[test]
+fn invalid_selected_advance_is_rejected_before_any_button() {
+    let replay = Replay::new(|_, _, _| String::new(), builtin_scripts);
+    let mut setup = config(vec![json!({})]);
+    for (advance, reason) in [
+        ("录屏.txt", "_目标帧数"),
+        ("不存在的过帧脚本.txt", "文件不存在"),
+    ] {
+        setup["scripts"] = json!({"shiny":"红圣菇.txt", "advance":advance});
+        let before = replay.reports().len();
+        let error = replay
+            .core
+            .request("hunt.start", json!({"config":setup}))
+            .unwrap_err();
+        assert!(
+            error.message.contains("过帧脚本") && error.message.contains(reason),
+            "{error:?}"
+        );
+        assert_eq!(replay.reports().len(), before);
+    }
+    replay.shutdown();
+}
+
+#[test]
+fn spec09_both_sync_modes_use_the_bundled_six_slots() {
+    for mode in ["sync", "noSync"] {
+        let mut replay = Replay::new(|_, _, _| String::new(), builtin_scripts);
+        let mut setup = config(vec![json!({"height":[0,255]})]);
+        setup["target"]["species"] = json!(481);
+        setup["scripts"] = json!({
+            "seed":"BDSP测种.txt", "advance":"bdsp过帧.txt", "shiny":"红圣菇.txt",
+            "transition":null, "reverse":null, "escape":null,
+            "sync_switch":"旧切换.txt", "sync_shiny":"旧撞闪.txt"
+        });
+        setup["syncMode"] = json!(mode);
+        setup["syncNature"] = json!(NATURES[0]);
+        setup["loop"] = json!({"kind":"once"});
+        setup["delay"] = json!({"strategy":"fixed","base":0,"nextEstimate":0,"window":5});
+        let result = replay.request("hunt.preflight", json!({"config":setup}));
+        let items = result["items"].as_array().unwrap();
+        assert!(
+            items.iter().all(|item| item["status"] != "missing"),
+            "{result}"
+        );
+        assert!(
+            items
+                .iter()
+                .all(|item| !matches!(item["id"].as_str(), Some("sync_switch" | "sync_shiny")))
+        );
+        replay.request("hunt.start", json!({"config":setup}));
+        replay.event("round.started", |_| true);
+        replay.capture(1, &corpus());
+        let fence = replay.reports().len();
+        replay.clock.run_live();
+        replay.event("phase", |event| event["phase"] == "shiny");
+        // 红圣菇的首个物理输入是 HOME。到首键即停止回放，实机路线仍由玩家复测。
+        replay.release_after(fence, |report| report.buttons == [SwitchButton::Home]);
+        replay.core.emergency_stop();
+        replay.shutdown();
+    }
+}
+
+#[test]
+fn disabled_judgment_records_unknown_with_each_round_policy() {
+    for mode in ["once", "infinite"] {
+        let mut replay = Replay::new(
+            |image, _, _| {
+                assert_eq!(image.width(), 64, "关闭判闪只允许轮前缩放 OCR");
+                String::new()
+            },
+            |_| {},
+        );
+        let mut setup = config(vec![json!({})]);
+        setup["loop"] = json!({"kind":mode});
+        setup["scripts"] = json!({"shiny":"shiny.txt","seed":"seed.txt"});
+        setup["range"] = json!(4);
+        setup["delay"] = json!({"strategy":"fixed","base":0,"nextEstimate":0,"window":5});
+        let run = replay.request("hunt.start", json!({"config":setup}));
+        replay.event("round.started", |_| true);
+        replay.capture(1, &corpus());
+        replay.clock.run_live();
+        if mode == "once" {
+            let stop = replay.event("run.stopped", |_| true);
+            assert_eq!(stop["report"]["code"], "completed");
+        } else {
+            replay.event("round.started", |event| event["summary"]["round"] == 2);
+            replay.core.emergency_stop();
+        }
+        let rows = replay.request("records.rounds", json!({"runId":run["runId"]}));
+        let first = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["round"] == 1)
+            .unwrap();
+        assert_eq!(first["outcome"], "unknown");
+        replay.shutdown();
+    }
+}
+
 fn dense_window(range: u64) {
     use arbiter::Clock;
     use bdsp_rng::blink::{AdvAnchor, AdvanceMode, project_adv};

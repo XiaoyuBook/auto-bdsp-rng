@@ -55,6 +55,41 @@ impl EyeTemplate {
             ncc: NccTemplate::new(image)?,
         })
     }
+
+    /// 返回模板宽度，单位为源像素。
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// 返回模板高度，单位为源像素。
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// 校验识别区与画面大小（均为源像素）。区域越界或任一边容不下模板时返回尺寸错误。
+    pub fn validate_region(
+        &self,
+        region: Rect,
+        video_size: (u32, u32),
+    ) -> Result<(), BlinkActionError> {
+        // SPEC-15 / SPEC-LOCK: 捕获与预检共用像素边界，模板恰好放入时仍可匹配。
+        if !region.fits(video_size.0, video_size.1) {
+            return Err(BlinkActionError::InvalidRegion(
+                "识别区域须完整放入当前视频画面".into(),
+            ));
+        }
+        for (axis, template, region) in [
+            ("宽度", self.width(), region.width),
+            ("高度", self.height(), region.height),
+        ] {
+            if template > region {
+                return Err(BlinkActionError::InvalidRegion(format!(
+                    "眼睛模板{axis} {template} 像素大于识别区域{axis} {region} 像素"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 一次采集冻结的视觉参数及入口。
@@ -97,6 +132,7 @@ pub enum BlinkActionError {
     Template(TemplateError),
     Solver(BlinkError),
     InvalidConfig,
+    InvalidRegion(String),
     ReidentifyNotFound,
 }
 
@@ -107,6 +143,7 @@ impl fmt::Display for BlinkActionError {
             Self::Template(err) => err.fmt(f),
             Self::Solver(err) => write!(f, "眨眼求解失败：{err:?}"),
             Self::InvalidConfig => f.write_str("眨眼采集参数无效"),
+            Self::InvalidRegion(reason) => f.write_str(reason),
             Self::ReidentifyNotFound => f.write_str("未找到匹配的推进位置"),
         }
     }
@@ -143,6 +180,7 @@ pub fn probe_template_match(
     if frame.video_generation != generation {
         return Err(ActionError::Video(VideoError::FrameExpired).into());
     }
+    template.validate_region(region, (frame.width, frame.height))?;
     let roi = frame_image(&frame)?
         .crop_gray(region)
         .map_err(ActionError::from)?;
@@ -189,6 +227,8 @@ impl BlinkCapture<'_> {
         let mut last_blink_sec = 0.0;
         while !tracker.is_finished() {
             let frame = cursor.next(self.ctx, start, deadline)?;
+            self.template
+                .validate_region(self.config.region, (frame.width, frame.height))?;
             let roi = frame_image(&frame)?
                 .crop_gray(self.config.region)
                 .map_err(ActionError::from)?;

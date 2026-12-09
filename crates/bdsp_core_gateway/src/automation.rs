@@ -34,7 +34,9 @@ use bdsp_config_store::{
     seed_config::{STARTER_ID, SeedKind},
 };
 use bdsp_ledger::{Phase, RoundKey, RoundOutcome, StopCode, StopReport, TaskKind};
-use bdsp_rng::{SeedPair64, blink::TimelineConfig, generator::TrainerProfile};
+use bdsp_rng::{
+    SeedPair64, blink::TimelineConfig, generator::TrainerProfile, species::GameVersion,
+};
 use controller_port::ControllerPort;
 use ecs_assets::ScriptBundle;
 use serde::Deserialize;
@@ -419,7 +421,19 @@ impl CoreGateway {
         }) {
             match repo
                 .bundle(path)
-                .map_err(error)
+                .map_err(|err| {
+                    // SPEC-05: 跨平台统一缺失脚本提示，避免裸露各系统不同语种的 os error 文案。
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        let detail = err.to_string();
+                        if detail.contains("找不到") && !detail.contains("os error") {
+                            GatewayError::new(detail)
+                        } else {
+                            GatewayError::new(format!("脚本文件不存在：{path}"))
+                        }
+                    } else {
+                        error(err)
+                    }
+                })
                 .and_then(|bundle| FrozenScript::compile(&bundle).map_err(error))
             {
                 Ok(script) => {
@@ -431,6 +445,21 @@ impl CoreGateway {
             }
         }
         (scripts, errors)
+    }
+
+    fn freeze_hunt_scripts(
+        &self,
+        config: &HuntConfig,
+    ) -> (FrozenScripts, BTreeMap<String, String>) {
+        let mut paths = config.scripts.clone();
+        // SPEC-09: 同步复用过帧和撞闪槽。已删除的历史路径仍可随配置读取，跳过冻结。
+        // SPEC-02: 预留为零时不进过场，即使保存过过场脚本也不读取。
+        paths.retain(|slot, _| match slot.as_str() {
+            "seed" | "advance" | "shiny" | "reverse" | "escape" => true,
+            "transition" => config.transition_reserve > 0,
+            _ => false,
+        });
+        self.freeze_scripts(&paths)
     }
 
     fn freeze_seed(&self, id: &str) -> Result<(SeedKind, HuntSeedTemplate), GatewayError> {
@@ -519,12 +548,7 @@ impl CoreGateway {
             }
             (scripts, failures)
         } else {
-            // SPEC-09: 同步队首切换和同步撞闪使用玩家各自选中的脚本。
-            let mut paths = config.scripts.clone();
-            if config.transition_reserve == 0 {
-                paths.remove("transition");
-            }
-            self.freeze_scripts(&paths)
+            self.freeze_hunt_scripts(config)
         };
         let assets = HuntAssets {
             scripts,
@@ -541,7 +565,17 @@ impl CoreGateway {
             regions: self.hunt_regions(devices.video_size)?,
             existing_seed: existing_seed(config),
         };
-        let profile = TrainerProfile::default();
+        // SPEC-32: 用同一份提交档案校验独占目标并冻结本次运行，后续保存设置不改本轮候选。
+        let profile = TrainerProfile {
+            version: match config.profile.version.as_str() {
+                "BD" => GameVersion::Bd,
+                "SP" => GameVersion::Sp,
+                "BDSP" => GameVersion::Bdsp,
+                _ => return Err(GatewayError::new("玩家档案版本须为 BD、SP 或 BDSP。")),
+            },
+            tid: config.profile.tid,
+            sid: config.profile.sid,
+        };
         let context = HuntPreflight {
             request: &request,
             devices,
@@ -598,7 +632,7 @@ impl CoreGateway {
         if !start {
             return Ok(wire);
         }
-        require_ready(&result)?;
+        require_ready(&result, &assets.script_errors)?;
         self.require_idle_automation()?;
         // SPEC-LOCK: 在准入前封住手动串口入口，配置冻结等准备步骤也属于控制器独占窗口。
         let controller = self
@@ -685,7 +719,7 @@ impl CoreGateway {
                 &failures,
             ));
         }
-        require_ready(&result)?;
+        require_ready(&result, &failures)?;
         self.require_idle_automation()?;
         // SPEC-LOCK: 在准入前封住手动串口入口，配置冻结等准备步骤也属于控制器独占窗口。
         let controller = self
@@ -1095,19 +1129,39 @@ fn template_readiness((kind, template): &(SeedKind, HuntSeedTemplate)) -> Templa
     }
 }
 
-fn require_ready(result: &PreflightResult) -> Result<(), GatewayError> {
-    if result.ready() {
-        Ok(())
-    } else {
-        Err(missing_required(&result.items))
+fn script_asset_slot(id: &str) -> &str {
+    match id {
+        "tidSeed" => "seed",
+        "tidNaming" => "naming",
+        _ => id,
     }
 }
 
-fn missing_required(items: &[ReadinessCheckItem]) -> GatewayError {
+fn require_ready(
+    result: &PreflightResult,
+    failures: &BTreeMap<String, String>,
+) -> Result<(), GatewayError> {
+    if result.ready() {
+        Ok(())
+    } else {
+        Err(missing_required(&result.items, failures))
+    }
+}
+
+fn missing_required(
+    items: &[ReadinessCheckItem],
+    failures: &BTreeMap<String, String>,
+) -> GatewayError {
     let details = items
         .iter()
         .filter(|item| item.required && item.status == ReadinessCheckStatus::Missing)
-        .map(|item| format!("{}：{}", item.label, item.why))
+        .map(|item| {
+            // SPEC-24 / 实机审查 #7: 启动门禁复用脚本预检的具体资源错误，玩家可直接定位坏标签。
+            let reason = failures
+                .get(script_asset_slot(&item.id))
+                .unwrap_or(&item.why);
+            format!("{}：{reason}", item.label)
+        })
         .collect::<Vec<_>>()
         .join("；");
     GatewayError::coded("PREFLIGHT_BLOCKED", details)
@@ -1115,7 +1169,9 @@ fn missing_required(items: &[ReadinessCheckItem]) -> GatewayError {
 
 fn admission(decision: ReadinessDecision) -> Result<RunPermit, GatewayError> {
     decision.admission.map_err(|rejection| match rejection {
-        arbiter::ReadinessRejection::MissingRequired => missing_required(&decision.items),
+        arbiter::ReadinessRejection::MissingRequired => {
+            missing_required(&decision.items, &BTreeMap::new())
+        }
         arbiter::ReadinessRejection::Admission(err) => {
             GatewayError::coded("RUN_BUSY", format!("无法取得自动化槽位：{err:?}"))
         }
@@ -1135,16 +1191,11 @@ fn preflight_wire(
             "video" | "easycon" | "deviceGeneration" => "device",
             "seedConfig" | "transitionConfig" | "existingSeed" => "seed",
             "ocr" | "reverseOcr" => "ocr",
-            "seed" | "tidSeed" | "tidNaming" | "advance" | "shiny" | "reverse" | "transition" | "escape" | "sync_switch" | "sync_shiny" | "starterScripts" => "script",
+            "seed" | "tidSeed" | "tidNaming" | "advance" | "shiny" | "reverse" | "transition" | "escape" | "starterScripts" => "script",
             _ => "target",
         };
         let mut row = json!({"id": id, "group": group, "label": item.label, "required": item.required, "status": item.status, "why": item.why});
-        let asset_slot = match id {
-            "tidSeed" => "seed",
-            "tidNaming" => "naming",
-            _ => id,
-        };
-        if let Some(reason) = failures.get(asset_slot) { row["detail"] = json!(reason); }
+        if let Some(reason) = failures.get(script_asset_slot(id)) { row["detail"] = json!(reason); }
         if id == "delay" && let Some(delay) = delay { row["delay"] = json!(delay); }
         let fix = match id {
             "video" => Some(json!({"kind": "connectVideo"})),
@@ -1365,6 +1416,143 @@ impl AutomationSink for CoreGateway {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hunt_freeze_uses_six_current_slots_even_with_legacy_sync_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let scripts_dir = dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        std::fs::write(scripts_dir.join("valid.txt"), "A 20").unwrap();
+        let core = CoreGateway::new(crate::GatewayOptions::new(dir.path(), &scripts_dir)).unwrap();
+        let store = dir.path().join("automation");
+        std::fs::create_dir_all(&store).unwrap();
+        // SPEC-09: 历史路径可能仍存在、已删除或留空，六槽冻结与诊断不依赖它们。
+        for legacy in [Some("deleted.txt"), Some("valid.txt"), None] {
+            let raw = json!({"transitionReserve":1, "scripts":{
+                "seed":"valid.txt", "advance":"valid.txt", "shiny":"valid.txt",
+                "transition":"valid.txt", "reverse":"valid.txt", "escape":"missing.txt",
+                "sync_switch":legacy, "sync_shiny":legacy, "naming":"valid.txt"
+            }});
+            std::fs::write(store.join("hunt.json"), raw.to_string()).unwrap();
+            let config = core.config.hunt().unwrap();
+            assert_eq!(config.scripts["sync_switch"].as_deref(), legacy);
+            assert_eq!(config.scripts["sync_shiny"].as_deref(), legacy);
+            let (scripts, failures) = core.freeze_hunt_scripts(&config);
+            assert_eq!(
+                scripts.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["advance", "reverse", "seed", "shiny", "transition"]
+            );
+            assert_eq!(
+                failures.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["escape"]
+            );
+        }
+    }
+
+    #[test]
+    fn history_preserves_round_outcome_independently_of_the_stop_code() {
+        use bdsp_ledger::RoundFrozen;
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreGateway::new(crate::GatewayOptions::new(dir.path(), dir.path())).unwrap();
+        let events = core.subscribe_events();
+        let frozen = RoundFrozen {
+            delay: 0,
+            strategy: bdsp_ledger::DelayStrategy::Fixed,
+            species: 481,
+            target: None,
+            script_wait_frames: 0,
+            shiny_threshold_sec: None,
+        };
+        // SPEC-11 / SPEC-LOOP: 轮次判定与整次运行的停机原因是独立字段，历史按原判定归档。
+        for (run, outcome, expected) in [
+            ("unchecked", RoundOutcome::Unknown, "unknown"),
+            ("confirmed", RoundOutcome::NotShiny, "notShiny"),
+        ] {
+            let key = RoundKey::new(run, 1);
+            core.ledger
+                .start_round(key, TaskKind::Hunt, Phase::Capture, 1, frozen.clone())
+                .unwrap();
+            let report: StopReport = serde_json::from_value(json!({
+                "runId":run,"round":1,"phase":"capture","code":"completed",
+                "title":"完成","detail":"","evidence":[],"candidateIds":[],"suggestions":[]
+            }))
+            .unwrap();
+            let terminal = core.ledger.finish_run(2, outcome, report).unwrap();
+            core.on_event(WorkflowEvent::RoundUpdated {
+                summary: terminal.summary,
+            });
+            core.on_event(WorkflowEvent::RunStopped {
+                report: terminal.report,
+            });
+            let history = core
+                .request("records.rounds", json!({"runId":run}))
+                .unwrap();
+            assert_eq!(history.as_array().unwrap().len(), 1);
+            assert_eq!(history[0]["outcome"], expected);
+            let updated = events
+                .try_iter()
+                .find(|e| e.event["type"] == "round.updated")
+                .unwrap()
+                .event;
+            assert_eq!(updated["summary"]["outcome"], expected);
+            let stopped = events
+                .try_iter()
+                .find(|e| e.event["type"] == "run.stopped")
+                .unwrap()
+                .event;
+            assert_eq!(stopped["report"]["code"], "completed");
+        }
+    }
+
+    #[test]
+    fn preflight_and_start_report_only_referenced_corrupt_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let builtin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../script");
+        let core = CoreGateway::new(crate::GatewayOptions::new(dir.path(), builtin)).unwrap();
+        let repo = core.script_repository();
+        let labels = dir.path().join("script-overrides/ImgLabel");
+        std::fs::create_dir_all(&labels).unwrap();
+        std::fs::write(labels.join("broken_label.IL"), "{").unwrap();
+        let reason = repo.read_label("broken_label").unwrap_err().to_string();
+        let payload = |naming| json!({"config":{"targets":[123456],"scripts":{"naming":naming}}});
+        let check_naming = |naming| {
+            let check = core.request("tid.preflight", payload(naming)).unwrap();
+            check["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["id"] == "tidNaming")
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(check_naming("取名.txt")["status"], "ok");
+        let lib = dir.path().join("script-overrides/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("vision.ecs"), "PRINT @broken_label").unwrap();
+        for text in ["PRINT @broken_label", "IMPORT 'vision.ecs'"] {
+            core.request("scripts.save", json!({"path":"bad.txt","text":text}))
+                .unwrap();
+            let check = check_naming("bad.txt");
+            assert_eq!(check["status"], "missing");
+            let start = core.request("tid.start", payload("bad.txt")).unwrap_err();
+            let editor = core
+                .request("scripts.run", json!({"path":"bad.txt","text":text}))
+                .unwrap_err();
+            for message in [
+                check["detail"].as_str().unwrap(),
+                start.message.as_str(),
+                editor.message.as_str(),
+            ] {
+                assert!(message.contains("broken_label"), "{message}");
+                assert!(message.contains(&reason), "{message}");
+            }
+        }
+        // 同一坏标签不妨碍手动纯按键脚本通过编译并进入设备检查。
+        let pure = core
+            .request("scripts.run", json!({"path":"plain.txt","text":"A 20"}))
+            .unwrap_err();
+        assert!(pure.message.contains("请先连接伊机控"), "{pure}");
+    }
 
     #[cfg(windows)]
     mod qsettings_registry {

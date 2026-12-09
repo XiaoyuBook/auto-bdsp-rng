@@ -212,7 +212,8 @@ export const OUTCOME: Record<string, { l: string; tone: string }> = {
   deviceLost: { l: '设备断开', tone: 'bad' },
   scriptError: { l: '脚本失败', tone: 'bad' },
   missed: { l: '未命中', tone: 'warn' },
-  unknown: { l: '判定未知', tone: 'bad' },
+  // SPEC-11/12: 没有判闪证据时提醒人工核对，保留与明确未闪不同的视觉状态。
+  unknown: { l: '未判定／待人工核对', tone: 'warn' },
   stopped: { l: '已停止', tone: '' },
   reverseGuard: { l: '反查保护', tone: 'gold' },
   named: { l: '已取名', tone: 'good' },

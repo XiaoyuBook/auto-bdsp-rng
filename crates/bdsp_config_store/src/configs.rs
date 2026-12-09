@@ -232,12 +232,37 @@ impl Default for HuntCorrection {
     }
 }
 
+/// 玩家游戏版本与训练家 ID 档案。旧配置缺省时使用双版本通用和 `12345 / 54321`。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct HuntTrainerProfile {
+    /// `BD` 为晶灿钻石，`SP` 为明亮珍珠，`BDSP` 为双版本通用。
+    pub version: String,
+    /// 玩家 16 位表 ID，范围 `0..=65535`。
+    pub tid: u16,
+    /// 玩家 16 位里 ID，范围 `0..=65535`。
+    pub sid: u16,
+}
+
+impl Default for HuntTrainerProfile {
+    fn default() -> Self {
+        // SPEC-32: 缺少档案的旧配置继续使用原来的候选版本及 PID 展示规则。
+        Self {
+            version: "BDSP".into(),
+            tid: 12345,
+            sid: 54321,
+        }
+    }
+}
+
 /// 已规范化的定点流程设置。仓库管理 Delay 策略的物种归属，流程预检验证运行条件。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct HuntConfig {
     /// 目标物种与筛选组。
     pub target: HuntTarget,
+    /// 玩家版本与 ID，启动时冻结供候选搜索和反查使用。
+    pub profile: HuntTrainerProfile,
     /// Seed 配置文件名。
     pub seed_config_id: String,
     /// 搜索范围（RNG 帧）。
@@ -291,6 +316,7 @@ impl Default for HuntConfig {
     fn default() -> Self {
         Self {
             target: HuntTarget::default(),
+            profile: HuntTrainerProfile::default(),
             seed_config_id: "config_bebe.json".into(),
             range: 100_000,
             max_wait: 500,
@@ -393,6 +419,10 @@ impl HuntConfig {
 
     fn validate(&self) -> Result<(), StoreError> {
         validate_hunt_species(self.target.species, false)?;
+        // SPEC-32: 保存无效版本会误放行跨版本独占目标，拒绝后保留已保存档案。
+        if !matches!(self.profile.version.as_str(), "BD" | "SP" | "BDSP") {
+            return Err(invalid("玩家档案版本须为 BD、SP 或 BDSP。"));
+        }
         if self.target.groups.is_empty() {
             return Err(invalid("定点至少需要一组目标条件。"));
         }

@@ -979,6 +979,7 @@ impl CoreGateway {
     }
 
     fn record_rounds(&self, run_id: Option<&str>) -> Value {
+        // SPEC-11 / SPEC-LOOP: 手动核对与已确认未闪的轮次独立归档，停机报告的 code 不替换 outcome。
         json!(
             self.round_snapshots(run_id)
                 .iter()

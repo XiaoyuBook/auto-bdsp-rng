@@ -16,7 +16,21 @@ use bdsp_rng::{
 };
 use serde_json::Value;
 
-use crate::{ports::WorkflowFailure, scripts::FrozenScripts};
+use crate::{
+    ports::WorkflowFailure,
+    scripts::{ADVANCE_PARAMETER, FrozenScripts, SWITCH_LOCAL, TELEPORT_PARAMETER},
+};
+
+pub(crate) fn has_body_filters(target: &HuntTarget) -> bool {
+    target
+        .groups
+        .iter()
+        .any(|group| group.height.is_some() || group.weight.is_some())
+}
+
+pub(crate) fn uses_teleport_slot(species: u32) -> bool {
+    matches!(species, 481 | 488)
+}
 
 /// 请求方所观察到的设备代数。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -297,12 +311,57 @@ fn hunt_checker<'a>() -> ReadinessChecker<HuntPreflight<'a>> {
         ))
     });
     checker.register(|ctx| {
-        (!ctx.config.starter_auto)
-            .then(|| script_item(ctx.scripts, "shiny", "shiny", "撞闪脚本", true))
+        (!ctx.config.starter_auto).then(|| {
+            let issue = match ctx.scripts.get("shiny") {
+                None => Some("撞闪脚本未选择或编译失败".into()),
+                Some(script)
+                    if sync_enabled(ctx.config)
+                        && uses_teleport_slot(ctx.config.target.species)
+                        && !script.has_integer_teleport_parameter =>
+                {
+                    // SPEC-09: 同一撞闪脚本按实际队首选择瞬移手；只有两种游走精灵会注入槽位。
+                    Some(format!("撞闪脚本须声明固定整数参数 {TELEPORT_PARAMETER}"))
+                }
+                _ => None,
+            };
+            check_item(
+                "shiny",
+                "撞闪脚本",
+                true,
+                issue,
+                "选择可编译且参数齐全的撞闪脚本",
+            )
+        })
     });
     checker.register(|ctx| {
-        (!ctx.config.starter_auto)
-            .then(|| script_item(ctx.scripts, "advance", "advance", "过帧脚本", false))
+        (!ctx.config.starter_auto).then(|| {
+            let script = ctx.scripts.get("advance");
+            // SPEC-05: 空槽仍可原地等待；明确选择却无法注入推进量时，要在发键前拒绝。
+            let required = selected(ctx, "advance") || script.is_some();
+            let issue = match script {
+                None => Some("过帧脚本未选择、文件不存在或编译失败".into()),
+                Some(script) if !script.has_advance_parameter => {
+                    Some(format!("过帧脚本缺少必需参数 {ADVANCE_PARAMETER}"))
+                }
+                Some(script)
+                    if sync_enabled(ctx.config)
+                        && !script.has_switch_local
+                        && decode_target(&ctx.config.target)
+                            .is_ok_and(|target| has_body_filters(&target)) =>
+                {
+                    // SPEC-09: 体型筛选才可能锁定另一表；换队首需要过帧脚本声明数字开关。
+                    Some(format!("过帧脚本须声明整数开关 {SWITCH_LOCAL}"))
+                }
+                _ => None,
+            };
+            check_item(
+                "advance",
+                "过帧脚本",
+                required,
+                issue,
+                "选择可编译且参数齐全的过帧脚本",
+            )
+        })
     });
     checker.register(|ctx| {
         Some(script_item(
@@ -330,7 +389,7 @@ fn hunt_checker<'a>() -> ReadinessChecker<HuntPreflight<'a>> {
         let valid = mode == "off"
             || (matches!(mode, "sync" | "noSync")
                 && NATURES.contains(&ctx.config.sync_nature.trim()));
-        // SPEC-09: 不论初始队首是否同步，启用同步都需要有效的同步性格与两种动作。
+        // SPEC-09: 两种初始队首状态都要验证同步性格，曾保存的独立同步槽不参与准入。
         Some(condition(
             "syncMode",
             "同步模式",
@@ -340,15 +399,6 @@ fn hunt_checker<'a>() -> ReadinessChecker<HuntPreflight<'a>> {
             "调整同步设置",
         ))
     });
-    for (slot, label) in [
-        ("sync_switch", "队首切换脚本"),
-        ("sync_shiny", "同步撞闪脚本"),
-    ] {
-        checker.register(move |ctx| {
-            (!ctx.config.starter_auto && matches!(ctx.config.sync_mode.as_str(), "sync" | "noSync"))
-                .then(|| script_item(ctx.scripts, slot, slot, label, true))
-        });
-    }
     checker.register(|ctx| {
         let needs_ocr = ctx.config.starter_auto
             || ctx.config.shiny_threshold_sec > 0.0
@@ -427,6 +477,10 @@ fn tid_checker<'a>() -> ReadinessChecker<TidPreflight<'a>> {
     checker
 }
 
+fn sync_enabled(config: &HuntConfig) -> bool {
+    matches!(config.sync_mode.as_str(), "sync" | "noSync")
+}
+
 fn selected(ctx: &HuntPreflight<'_>, slot: &str) -> bool {
     ctx.config
         .scripts
@@ -477,34 +531,22 @@ fn template_item(
     devices: PreflightDevices,
     kind: SeedKind,
 ) -> ReadinessCheckItem {
-    let valid = seed.is_some_and(|seed| {
-        let cfg = seed.capture;
-        let region = cfg.region;
-        // SPEC-15: 预检与 Seed 保存同用闭区间。分数下界只适用于采集后的逐帧判定。
-        seed.kind == kind
-            && (0.0..=1.0).contains(&cfg.threshold)
-            && cfg.timeout_ms > 0
-            && region.width >= 2
-            && region.height >= 2
-            && devices.video_size.is_some_and(|(width, height)| {
-                region
-                    .x
-                    .checked_add(region.width)
-                    .is_some_and(|right| right <= width)
-                    && region
-                        .y
-                        .checked_add(region.height)
-                        .is_some_and(|bottom| bottom <= height)
-            })
-    });
-    condition(
-        id,
-        label,
-        true,
-        valid,
-        "模板、像素范围、类型或阈值无效",
-        "编辑当前用途的 Seed 配置",
-    )
+    let issue = match (seed, devices.video_size) {
+        (Some(seed), Some(size)) => {
+            let cfg = seed.capture;
+            // SPEC-15: 预检与手动采集同用闭区间及源像素边界，避免发键后才发现无法匹配。
+            if seed.kind != kind || !(0.0..=1.0).contains(&cfg.threshold) || cfg.timeout_ms == 0 {
+                Some("模板类型、阈值或采集超时无效".into())
+            } else {
+                seed.template
+                    .validate_region(cfg.region, size)
+                    .err()
+                    .map(|error| error.to_string())
+            }
+        }
+        _ => Some("模板或当前视频尺寸不可用".into()),
+    };
+    check_item(id, label, true, issue, "编辑当前用途的 Seed 配置")
 }
 
 fn script_item(

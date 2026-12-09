@@ -1,6 +1,6 @@
 # EasyCon 脚本运行时
 
-`compile_bundle(&bundle)` 编译入口及导入库，`compile_text(文件名, 正文)` 编译独立脚本。编译错误带包内文件名和物理行号。`ScriptProgram::label_references()` 提供自动任务预检所需的标签列表，手动运行由解释器执行到标签表达式后再求值。
+`compile_bundle(&bundle)` 编译入口及导入库，`compile_text(文件名, 正文)` 编译独立脚本。编译错误带包内文件名和物理行号。`ScriptProgram::label_references()` 提供入口及导入库的静态标签引用。编译时若引用了打包阶段确认损坏的标签，直接报告标签名称、读取失败原因及脚本中的引用位置。其余标签仍由手动运行的解释器执行到表达式时求值。
 
 将编译后的程序、单调时钟和当前输入租约对应的适配器传给 `ScriptRuntime::new`。宿主用 `poll(budget)` 分片驱动脚本。`Runnable` 表示应尽快再次驱动，`Waiting(ms)` 表示等待剩余毫秒。等待期间宿主可响应控制消息并定时读取 `state()`。`Paused` 等待继续或停止，`Finished` 对应已经清理过的终态。
 

@@ -140,6 +140,13 @@ fn label_filename(name: &str) -> io::Result<String> {
     validate_asset_path(&format!("{name}.IL"))
 }
 
+fn label_stem(filename: &str) -> &str {
+    Path::new(filename)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .expect("已验证 UTF-8")
+}
+
 fn labels_in(root: &Path) -> io::Result<BTreeMap<String, String>> {
     let mut labels = BTreeMap::new();
     let dir = checked(root, "ImgLabel", false)?;
@@ -182,6 +189,8 @@ pub struct ScriptBundle {
     pub main: TextDocument,
     pub libraries: Vec<(String, TextDocument)>,
     pub labels: BTreeMap<String, ImageLabel>,
+    /// 未能读取的可见标签，键为不含扩展名的标签名，值为读取或解析失败的原因。
+    pub label_errors: BTreeMap<String, String>,
 }
 
 impl ScriptBundle {
@@ -192,6 +201,7 @@ impl ScriptBundle {
             main: TextDocument::new(text),
             libraries: Vec::new(),
             labels: BTreeMap::new(),
+            label_errors: BTreeMap::new(),
         }
     }
 }
@@ -327,10 +337,7 @@ impl ScriptRepository {
     }
 
     fn read_label_at(root: &Path, filename: &str) -> io::Result<ImageLabel> {
-        let stem = Path::new(filename)
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .expect("已验证 UTF-8");
+        let stem = label_stem(filename);
         let path = checked(
             root,
             &format!("ImgLabel/{}", validate_asset_path(filename)?),
@@ -356,10 +363,7 @@ impl ScriptRepository {
             let (_, filename) = labels
                 .get(&previous.to_lowercase())
                 .ok_or_else(|| missing_label(previous))?;
-            let stem = Path::new(filename)
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .expect("已验证 UTF-8");
+            let stem = label_stem(filename);
             if label.name == stem {
                 (filename.clone(), None)
             } else {
@@ -424,15 +428,24 @@ impl ScriptRepository {
         let mut stack = BTreeSet::new();
         self.load_imports(&entry, &main, &mut stack, &mut libraries)?;
         let mut labels = BTreeMap::new();
+        let mut label_errors = BTreeMap::new();
         for (root, filename) in self.visible_labels()?.into_values() {
-            let label = Self::read_label_at(root, &filename)?;
-            labels.insert(label.name.clone(), label);
+            // SPEC-24 / 实机审查 #7: 取名等纯按键脚本不能被无关的坏标签卡住，引用检查交给编译器。
+            match Self::read_label_at(root, &filename) {
+                Ok(label) => {
+                    labels.insert(label.name.clone(), label);
+                }
+                Err(error) => {
+                    label_errors.insert(label_stem(&filename).to_owned(), error.to_string());
+                }
+            }
         }
         Ok(ScriptBundle {
             entry,
             main,
             libraries,
             labels,
+            label_errors,
         })
     }
 

@@ -1,7 +1,7 @@
 import { errorText } from '../lib/frames';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { HuntConfig, HuntDelayUpdate, HuntScriptSlot, HuntSyncMode, PreflightItem, ScriptFile, SeedConfig, StartPoint, TargetFilter } from '../contract/types';
-import { applyHuntDelayUpdates, huntDelay, huntDelayUpdates, huntShinyThreshold, huntTransitionHint, MAX_HUNT_REVERSE_WINDOW, MAX_HUNT_SEARCH_RANGE, normalizeHuntConfig, shinyThresholdText, STRATEGY } from '../lib/hunt';
+import type { HuntConfig, HuntDelayUpdate, HuntScriptSlot, HuntSyncMode, PreflightItem, ScriptFile, SeedConfig, StartPoint, TargetFilter, TrainerProfile } from '../contract/types';
+import { applyHuntDelayUpdates, DEFAULT_HUNT_PROFILE, huntDelay, huntDelayUpdates, huntShinyThreshold, huntTransitionHint, HUNT_PROFILE_ERROR, HUNT_VERSION_LABELS, MAX_HUNT_REVERSE_WINDOW, MAX_HUNT_SEARCH_RANGE, MAX_HUNT_TRAINER_ID, normalizeHuntConfig, shinyThresholdText, STRATEGY, validHuntProfile } from '../lib/hunt';
 import { HuntDelayModal } from './HuntDelayModal';
 import { api, beginSeedEdit, clearFix, dismissTask, missingRequired, preflightItems, taskStopping, requestFix, setState, shallow, stopTask, toast, useStore, getState } from '../store';
 import { I, Spinner } from '../ui/icons';
@@ -10,7 +10,7 @@ import { ScriptPicker } from '../ui/ScriptPicker';
 import { STATS, isStarter, spName, speciesById } from '../data/game';
 import { DESKTOP_CHARACTERISTICS } from '../desktop/characteristics';
 import { SearchMulti, SearchSelect, natureOptions, speciesOptions } from '../ui/SearchSelect';
-import { SeedConfigField, useSeedConfigs } from '../ui/SeedConfigEditor';
+import { SeedConfigField, SeedEditCard, useScopedSeedEditor, useSeedConfigs } from '../ui/SeedConfigEditor';
 import { ABILITY_TEXT, GENDER_TEXT, IV_RANGE, RULE_TEXT, SHINY_TEXT, SIZE_RANGE, STAT_RANGE, characteristicName, characteristicOptions, emptyGroup, filterCharacteristicIds, groupParts, isShinyFilter, targetSummary } from '../lib/target';
 import { fmtInt, normSeed } from '../lib/format';
 import {
@@ -21,16 +21,24 @@ import {
 export function TransitionConfigSlot({ id, configs, onSelect }: { id?: string; configs: SeedConfig[]; onSelect: (id: string) => void }) {
   const transitions = configs.filter((c) => c.kind === 'transition');
   const selected = transitions.find((c) => c.id === id);
+  const scope = 'hunt.transition';
+  const editingHere = useScopedSeedEditor(scope, id, onSelect);
   return (
     <div className="slot">
       <div className="lbl"><b>过场校正配置</b></div>
-      <select className="sel sm" value={id} onChange={(e) => onSelect(e.target.value)}>
-        {transitions.map((c) => <option key={c.id}>{c.id}</option>)}
+      {/* SPEC-03: 即使只有一份预设也要由玩家显式选择，显示值须与启动时冻结的 ID 一致。 */}
+      <select className="sel sm" aria-label="过场校正配置" value={id ?? ''} disabled={editingHere} onChange={(e) => onSelect(e.target.value)}>
+        <option value="">请选择过场配置</option>
+        {id && !selected && <option value={id} disabled>{id}（未找到）</option>}
+        {transitions.map((c) => <option key={c.id} value={c.id}>{c.id}</option>)}
       </select>
+      {!transitions.length && <span className="why">暂无可用的过场配置</span>}
       <span className="why">过场后最多校正 2 次，失败直接进入下一轮</span>
-      <button className="btn ghost xs" style={{ alignSelf: 'flex-start' }} onClick={() => id && beginSeedEdit('edit', id, 'hunt.seed')}>编辑此配置</button>
+      <button className="btn ghost xs" style={{ alignSelf: 'flex-start' }} disabled={!selected || editingHere}
+        onClick={() => selected && beginSeedEdit('edit', selected.id, scope)}>编辑此配置</button>
       {/* SPEC-03: 有游走推进干扰的过场适用 20 眨；玩家可按实际场景直接使用 7 眨配置。 */}
       {selected?.onePkNpc === false && <span className="why">当前配置将采集 7 眨。若过场后有宝可梦干扰，请勾选『1 PK NPC 校正』以采集 20 眨。</span>}
+      {editingHere && <SeedEditCard testId="transition-config" />}
     </div>
   );
 }
@@ -112,22 +120,26 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: 
       ? delayUpdates.find((update) => update.species === cfg.target.species && !update.starter)?.delay : undefined);
   const delay = huntDelay(cfg, starter, checkedConfig === cfg ? preflight.find((item) => item.id === 'delay')?.delay : undefined);
   const threshold = huntShinyThreshold(cfg, starter);
+  const profile = cfg.profile ?? DEFAULT_HUNT_PROFILE;
+  const profileValid = validHuntProfile(profile);
   const syncMode = cfg.syncMode ?? 'off';
-  // SPEC-09: 两种初始队首状态都搜索两张表，命中时可能需要切队首并用专用撞闪脚本。
+  // SPEC-09: 两种初始队首状态共用原版脚本槽，旧同步路径保存在配置中以兼容历史数据。
   const syncEnabled = !starter && (syncMode === 'sync' || syncMode === 'noSync');
+  const hasLegacySyncSlots = Boolean(cfg.scripts.sync_switch || cfg.scripts.sync_shiny);
   const scriptSlots: [HuntScriptSlot, string, ScriptFile['category']][] = [
     ['seed', '测种脚本', 'seed'],
     ['advance', '过帧脚本', 'advance'],
     ['shiny', '撞闪脚本', 'shiny'],
     ['reverse', '捕捉反查脚本', 'reverse'],
   ];
-  if (syncEnabled) scriptSlots.push(['sync_switch', '队首切换脚本', 'advance'], ['sync_shiny', '同步撞闪脚本', 'shiny']);
 
   // 配置或设备变化 → 请求后端重算启动检查
   useEffect(() => {
     let active = true;
     setCheckedConfig(null);
     setPreflightError('');
+    // SPEC-32: 文本输入未形成有效档案前阻止提交，避免无效 ID 进入宿主预检。
+    if (!profileValid) return;
     const configRevision = ++preflightRevision.current;
     const requestId = crypto.randomUUID();
     const id = window.setTimeout(() => {
@@ -139,7 +151,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: 
         .catch((error: unknown) => { if (active) setPreflightError(errorText(error)); });
     }, 120);
     return () => { active = false; clearTimeout(id); };
-  }, [cfg, delayUpdates, devices.video, devices.easycon, framing, seedCfgs, preflightAttempt]);
+  }, [cfg, delayUpdates, devices.video, devices.easycon, framing, seedCfgs, preflightAttempt, profileValid]);
 
   // 处理“去补齐”
   useEffect(() => {
@@ -153,11 +165,24 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: 
   }, [fix]);
 
   const set = (p: Partial<HuntConfig>) => setCfg({ ...cfg, ...p });
+  const setProfile = (patch: Partial<TrainerProfile>) => set({ profile: { ...profile, ...patch } });
   const setScript = (slot: HuntScriptSlot, v: string | null) => set({ scripts: { ...cfg.scripts, [slot]: v } });
   const miss = missingRequired(preflight);
   const byId = (id: string) => preflight.find((p) => p.id === id);
+  const fixItem = (item: PreflightItem) => {
+    // SPEC-03: 过场槽平时折叠，补齐时先展示；没有有效文件时留给玩家显式选取。
+    if (item.id === 'transitionConfig') {
+      setAdv(true);
+      if (item.fix?.kind === 'editSeedConfig') {
+        const configId = item.fix.configId;
+        if (!seedCfgs.some((config) => config.kind === 'transition' && config.id === configId)) return;
+      }
+    }
+    if (item.fix) void requestFix(item.fix, item.id);
+  };
 
   const start = async () => {
+    if (!profileValid) return;
     setStarting(true);
     try {
       const saved = await saveConfig(cfg);
@@ -170,6 +195,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: 
     }
   };
   const save = async () => {
+    if (!profileValid) return;
     setSaving(true);
     try {
       await saveConfig(cfg);
@@ -198,7 +224,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: 
         <span className="sub">选择目标，确认起点和脚本，然后启动</span>
         <span className="sp" />
         {dirty && <span className="tag link">有未保存的修改</span>}
-        <button className="btn sm" onClick={save} disabled={!dirty || saving || starting}><I.save s={13} />保存配置</button>
+        <button className="btn sm" onClick={save} disabled={!dirty || saving || starting || !profileValid}><I.save s={13} />保存配置</button>
       </div>
       <div className="task-grid">
         <div className="steps">
@@ -211,6 +237,30 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: 
             </div>
             <div className="step-b col">
               <TargetEditor cfg={cfg} set={set} />
+              {/* SPEC-32: 启动时冻结任务档案，版本用于预检，两类 ID 用于结果的展示 PID。 */}
+              <div className="field" role="group" aria-labelledby="hunt-profile-title">
+                <b id="hunt-profile-title">玩家档案</b>
+                <div className="fields">
+                  <div className="field">
+                    <label htmlFor="hunt-profile-version">游戏版本</label>
+                    <select id="hunt-profile-version" className="sel" value={profile.version}
+                      onChange={(e) => setProfile({ version: e.currentTarget.value as TrainerProfile['version'] })}>
+                      {Object.entries(HUNT_VERSION_LABELS).map(([version, label]) => <option key={version} value={version}>{label}</option>)}
+                    </select>
+                  </div>
+                  {(['tid', 'sid'] as const).map((key) => (
+                    <div className="field" key={key}>
+                      <label htmlFor={`hunt-profile-${key}`}>{key === 'tid' ? '表 ID（TID）' : '里 ID（SID）'}</label>
+                      <input id={`hunt-profile-${key}`} className="inp num" type="number" min={0} max={MAX_HUNT_TRAINER_ID} step={1}
+                        value={Number.isFinite(profile[key]) ? profile[key] : ''} aria-describedby="hunt-profile-hint"
+                        onChange={(e) => setProfile({ [key]: e.currentTarget.valueAsNumber })} />
+                    </div>
+                  ))}
+                </div>
+                <span id="hunt-profile-hint" className={profileValid ? 'hint' : 'warn-t'}>
+                  {profileValid ? '版本会拦截跨版本独占定点。TID/SID 仅影响展示 PID，不改变定点个体与闪光判定。' : HUNT_PROFILE_ERROR}
+                </span>
+              </div>
               {canStarter && (
                 <label className={'chk ' + (starter ? 'sig' : '')} style={{ padding: '8px 10px', borderRadius: 8, background: starter ? 'var(--sig-bg)' : 'var(--bg-0)', border: '1px solid ' + (starter ? 'rgba(79,216,196,0.4)' : 'var(--line)'), whiteSpace: 'normal', alignItems: 'flex-start' }} data-testid="starter-toggle">
                   <input type="checkbox" checked={cfg.starterAuto} onChange={(e) => set({ starterAuto: e.target.checked, ...(e.target.checked && cfg.start === 'correction' ? { start: 'capture' } : {}) })} style={{ marginTop: 2 }} />
@@ -297,8 +347,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: 
                 <div className="slots">
                   {scriptSlots.map(([slot, label, cat]) => {
                     const it = byId(slot);
-                    // SPEC-09: 启用同步的两种起始状态都必需，预检返回前也标明。
-                    const required = slot === 'sync_switch' || slot === 'sync_shiny' || it?.required;
+                    const required = it?.required;
                     const missing = required && it?.status === 'missing';
                     return (
                       <div key={slot} className={'slot ' + (missing ? 'missing ' : '') + (focusSlot?.slot === slot ? 'focus' : '')} key-seq={focusSlot?.seq} data-slot={slot}>
@@ -314,6 +363,9 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: 
                   })}
                 </div>
               )}
+              {/* SPEC-09: 同步切换与特殊遭遇沿用原版槽位和调用参数。 */}
+              {syncEnabled && <span className="hint">切换队首时复用过帧脚本并注入 <code>$精灵切换开关 = 1</code>。红圣菇／美梦神共用撞闪脚本，自动注入 <code>_瞬移精灵槽位</code>。</span>}
+              {!starter && hasLegacySyncSlots && <span className="hint">旧同步槽已保留在配置文件中，运行时使用过帧和撞闪槽。</span>}
               {!starter && <button className="btn ghost sm" style={{ alignSelf: 'flex-start' }} onClick={() => setAdv(!adv)} aria-expanded={adv}>
                 <I.chevron s={13} style={{ transform: adv ? 'rotate(90deg)' : undefined }} />过场与逃跑续搜
               </button>}
@@ -325,7 +377,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: 
                     {cfg.escapeContinue && <ScriptPicker value={cfg.scripts.escape} onChange={(v) => setScript('escape', v)} category="escape" autoOpen={focusSlot?.slot === 'escape' ? focusSlot.seq : undefined} missing={slotMissing('escape')} />}
                     <span className="why">{threshold === 0 ? '开启逃跑续搜需要将判闪阈值设为大于 0。' : '明确未出闪且还有后续候选时，逃跑并在本轮继续搜索'}</span>
                   </div>
-                  <TransitionConfigSlot id={cfg.transitionConfigId} configs={seedCfgs} onSelect={(id) => set({ transitionConfigId: id })} />
+                  <TransitionConfigSlot id={cfg.transitionConfigId} configs={seedCfgs} onSelect={(id) => set({ transitionConfigId: id || undefined })} />
                 </div>
               )}
             </div>
@@ -389,7 +441,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: 
                     {p.label}{!p.required && <span className="dim">（可选）</span>}
                     <small title={p.detail}>{p.detail}</small>
                   </span>
-                  {p.status !== 'ok' && p.fix && <button className={'btn xs ' + (p.required ? 'fix' : 'ghost')} onClick={() => requestFix(p.fix!)} data-fix={p.id}>{p.required ? '去补齐' : '设置'}</button>}
+                  {p.status !== 'ok' && (p.fix || p.id === 'transitionConfig') && <button className={'btn xs ' + (p.required ? 'fix' : 'ghost')} onClick={() => fixItem(p)} data-fix={p.id}>{p.required ? '去补齐' : '设置'}</button>}
                 </div>
               ))}
             </div>
@@ -397,7 +449,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: 
               <div className="blocker" data-testid="blocker">
                 <b>{miss.length === 1 ? `还差 1 项：${miss[0].label}` : `还差 ${miss.length} 项`}</b>
                 {miss.length === 1 && miss[0].why && <span className="dim" style={{ fontSize: 12 }}>{miss[0].why}</span>}
-                {miss.length === 1 && miss[0].fix && <button className="btn fix sm" onClick={() => requestFix(miss[0].fix!)} data-testid="blocker-fix">补齐 {miss[0].label}</button>}
+                {miss.length === 1 && (miss[0].fix || miss[0].id === 'transitionConfig') && <button className="btn fix sm" onClick={() => fixItem(miss[0])} data-testid="blocker-fix">补齐 {miss[0].label}</button>}
               </div>
             )}
             <div className="field">
@@ -405,7 +457,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: 
               <Seg value={cfg.loop.kind} onChange={(k) => set({ loop: k === 'count' ? { kind: 'count', count: (cfg.loop as any).count ?? 10 } : { kind: k } as any })} options={[{ v: 'once', l: '单次' }, { v: 'count', l: '指定次数' }, { v: 'infinite', l: '无限循环' }]} />
               {cfg.loop.kind === 'count' && <NumInput value={cfg.loop.count} min={1} max={9999} suffix="轮" onChange={(v) => set({ loop: { kind: 'count', count: v } })} />}
             </div>
-            <button className="btn primary lg" disabled={miss.length > 0 || starting || saving || checkedConfig !== cfg || !!preflightError || otherTask} onClick={start} data-testid="start" title={miss.length ? `还差：${miss.map((m) => m.label).join('、')}` : undefined}>
+            <button className="btn primary lg" disabled={miss.length > 0 || starting || saving || checkedConfig !== cfg || !!preflightError || otherTask || !profileValid} onClick={start} data-testid="start" title={miss.length ? `还差：${miss.map((m) => m.label).join('、')}` : undefined}>
               {starting ? <Spinner /> : <I.play s={15} />}
               开始{starter ? '御三家全自动' : ''}
             </button>

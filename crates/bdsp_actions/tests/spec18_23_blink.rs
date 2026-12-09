@@ -107,6 +107,69 @@ impl ActionClock for Replay {
     }
 }
 
+#[test]
+fn manual_capture_and_probe_share_pixel_boundaries() {
+    use bdsp_actions::blink::probe_template_match;
+
+    let replay = Replay::new([]);
+    let bytes: Vec<u8> = (0..4096).map(|index| (index * 17 % 251) as u8).collect();
+    let template =
+        EyeTemplate::new(GrayImage::new(16, 16, bytes[..256].to_vec()).unwrap()).unwrap();
+    replay
+        .hub
+        .publish(
+            RawFrame {
+                source_id: "blink-replay".into(),
+                frame_id: 1,
+                frame_seq: 1,
+                video_generation: replay.hub.generation(),
+                captured_at_ms: 0,
+                width: 64,
+                height: 64,
+                pixel_format: PixelFormat::Gray8,
+                planes: vec![PlaneLayout {
+                    offset: 0,
+                    stride: 64,
+                }],
+                bytes: bytes.into(),
+            }
+            .into(),
+        )
+        .unwrap();
+    for (x, y, width, height, reason) in [
+        (0, 0, 8, 8, "宽度"),
+        (48, 48, 16, 16, ""),
+        (48, 48, 15, 16, "宽度"),
+        (48, 48, 16, 15, "高度"),
+        (49, 48, 16, 16, "当前视频画面"),
+        (48, 49, 16, 16, "当前视频画面"),
+    ] {
+        let mut capture = replay.capture(BlinkEntryMode::ManualOrConfigTest, None, 10);
+        capture.template = &template;
+        capture.config.region = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let probe = probe_template_match(
+            &replay.hub,
+            replay.hub.generation(),
+            capture.config.region,
+            &template,
+        );
+        if reason.is_empty() {
+            // 识别区与模板同尺寸时，NCC 必须能完成匹配。
+            assert!(probe.is_ok());
+        } else {
+            let error = probe.unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+            let manual = capture_player_blinks(&capture, 7, |_| panic!("非法识别区不得采样"));
+            assert!(manual.err().unwrap().to_string().contains(reason));
+        }
+    }
+}
+
 fn automated_keepalive_case(entry: BlinkEntryMode, total: usize, fail_at: Option<usize>) {
     let frames = std::iter::once((0, false)).chain((1..=total as u64).flat_map(|i| {
         let close = 2_030 * i;
