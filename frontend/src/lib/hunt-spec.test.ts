@@ -71,10 +71,10 @@ describe('定点配置行为规格', () => {
     expect(html).toContain('出闪自动录像');
   });
 
-  // SPEC-21: 不同范围均以校正后的当前帧为起点，包含两端。
-  it.each([0, 1, 100_000, 1_000_000_000])('搜索范围 %i 帧是相对窗口', (range) => {
+  // SPEC-21: 上限值和第 0 帧都参与搜索，校正沿用原候选表。
+  it.each([0, 1, 100_000, 1_000_000_000])('搜索上限 %i 从 Seed 第 0 帧起算', (range) => {
     const html = renderConfig({ range });
-    expect(html).toContain('向后搜索范围（从当前帧起算）');
-    expect(html).toContain('[当前帧, 当前帧 + 搜索范围]');
+    expect(html).toContain('搜索上限（从 Seed 第 0 帧起算）');
+    expect(html).toContain('包含第 0 帧和上限帧。校正后继续使用这张候选表。');
   });
 });

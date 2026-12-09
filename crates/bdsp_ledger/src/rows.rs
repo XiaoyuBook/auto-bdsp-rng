@@ -171,6 +171,10 @@ struct SearchRowState {
     reachable: Vec<bool>,
     locked: Option<usize>,
     replacement: Option<(usize, usize, Candidate)>,
+    // SPEC-21: 同 Seed 的静态列可跨轮复用，页内 ID 和快照仍归属当前轮。
+    round_prefix: String,
+    origin_prefix: String,
+    snapshot_id: Box<str>,
 }
 
 impl CandidateColumns {
@@ -189,13 +193,15 @@ impl CandidateColumns {
             .push(row);
     }
 
-    /// SPEC-07 / SPEC-21: 顺延时只替换可达状态和锁定行，历史快照仍读取自己的状态。
+    /// SPEC-07 / SPEC-21: 以每轮独立的状态发布共享静态列，既避免重建大表也保留历史快照。
     /// 可达值按静态列行序；可选替换为（删除静态下标、插入快照下标、锁定行）。
+    /// `scope` 为（静态列所属轮次、当前轮次、当前快照 ID）；静态行和替换行的 ID 均以所属轮次开头。
     pub fn search_view(
         &self,
         reachable: Vec<bool>,
         locked: Option<usize>,
         replacement: Option<(usize, usize, Candidate)>,
+        scope: (u32, u32, &str),
     ) -> Self {
         debug_assert_eq!(self.data.len(), reachable.len());
         Self {
@@ -204,6 +210,9 @@ impl CandidateColumns {
                 reachable,
                 locked,
                 replacement,
+                round_prefix: format!("{}:", scope.1),
+                origin_prefix: format!("{}:", scope.0),
+                snapshot_id: scope.2.into(),
             }),
         }
     }
@@ -239,6 +248,13 @@ impl ColumnStore for CandidateColumns {
         let (base, replacement) = self.source(index);
         let mut row = replacement.cloned().unwrap_or_else(|| self.data.row(base));
         if let Some(state) = &self.search {
+            if let Some(suffix) = row.id.strip_prefix(&state.origin_prefix) {
+                if state.round_prefix != state.origin_prefix {
+                    row.id = format!("{}{suffix}", state.round_prefix).into();
+                }
+                row.row_id = Some(row.id.clone());
+                row.snapshot_id = Some(state.snapshot_id.clone());
+            }
             row.reachable = Some(replacement.is_some() || state.reachable[base]);
             row.tags = (state.locked == Some(index))
                 .then(|| Box::from([CandidateTag::Locked]) as Box<[_]>);
@@ -273,6 +289,19 @@ impl CandidateTable {
     /// 精确二分定位候选标识，找不到时返回 `None`。偏移从 0 开始。
     pub fn find_id(&self, id: &str) -> Option<usize> {
         // SPEC-07: ID 索引在按 ID 查询时才排序，避免发键前排序大表。
+        let columns = self.table.columns();
+        let stored_id;
+        let id = if let Some(state) = &columns.search {
+            let suffix = id.strip_prefix(&state.round_prefix)?;
+            if state.round_prefix == state.origin_prefix {
+                id
+            } else {
+                stored_id = format!("{}{suffix}", state.origin_prefix);
+                &stored_id
+            }
+        } else {
+            id
+        };
         let by_id = self.by_id.get_or_init(|| {
             self.table.sorted(&[SortKey {
                 direction: SortDirection::Ascending,
@@ -286,6 +315,13 @@ impl CandidateTable {
     /// 按可选快照和行标识定位。返回原始顺序下第一个匹配偏移。
     pub fn find_row(&self, snapshot_id: Option<&str>, row_id: &str) -> Option<usize> {
         let columns = self.table.columns();
+        if let Some(state) = &columns.search {
+            // SPEC-21: 行标识与当前轮候选 ID 相同，定位时核对当前快照。
+            return snapshot_id
+                .is_none_or(|id| id == state.snapshot_id.as_ref())
+                .then(|| self.find_id(row_id))
+                .flatten();
+        }
         (0..columns.len()).find(|&i| {
             let (index, replacement) = columns.source(i);
             let (row, snapshot) = replacement.map_or_else(

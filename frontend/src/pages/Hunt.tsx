@@ -341,8 +341,8 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: 
                 </div>
                 {!starter && (
                   <>
-                    {/* SPEC-21: 每次校正都使用新的起点，范围表示向后搜索的帧数。 */}
-                    <div className="field"><label htmlFor="hunt-search-range">向后搜索范围（从当前帧起算）</label><NumInput id="hunt-search-range" value={cfg.range} min={0} max={MAX_HUNT_SEARCH_RANGE} step={10000} suffix="帧" onChange={(v) => set({ range: Math.trunc(v) })} /><span className="hint">每次校正后搜索 [当前帧, 当前帧 + 搜索范围]，含两端。</span></div>
+                    {/* SPEC-21: 校正只更新当前帧，候选仍从相同 Seed 的原表选取。 */}
+                    <div className="field"><label htmlFor="hunt-search-range">搜索上限（从 Seed 第 0 帧起算）</label><NumInput id="hunt-search-range" value={cfg.range} min={0} max={MAX_HUNT_SEARCH_RANGE} step={10000} suffix="帧" onChange={(v) => set({ range: Math.trunc(v) })} /><span className="hint">包含第 0 帧和上限帧。校正后继续使用这张候选表。</span></div>
                     <div className="field"><label htmlFor="hunt-reverse-window">反查窗口</label><NumInput id="hunt-reverse-window" value={cfg.reverseWindow ?? 500} min={0} max={MAX_HUNT_REVERSE_WINDOW} suffix="帧" onChange={(v) => set({ reverseWindow: Math.trunc(v) })} /><span className="hint">已配置捕捉反查脚本时使用</span></div>
                     <div className="field"><label>最大等待</label><NumInput value={cfg.maxWait} min={0} suffix="帧" onChange={(v) => set({ maxWait: v })} /><span className="hint">距目标小于此值时不再过帧</span></div>
                     <div className="field"><label>校正与补救</label><button className="sel" style={{ textAlign: 'left' }} onClick={() => setCorrOpen(true)}>上限 {fmtInt(cfg.correction.maxAdv)} · {cfg.correction.attempts} 次</button><span className="hint">失败后{cfg.correction.onFail === 'reseed' ? `重测 Seed（${cfg.correction.reseedAttempts} 次）` : '进入下一轮'}</span></div>
