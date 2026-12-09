@@ -4,9 +4,11 @@ mod qq;
 #[path = "hunt/replay.rs"]
 mod replay;
 
+use bdsp_core_gateway::GatewayEventEnvelope;
 use controller_port::{HatDir, SwitchButton};
 use replay::{Replay, corpus, golden_seed};
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
 const SPECIES: u32 = 483;
 
@@ -16,6 +18,148 @@ fn config(groups: Vec<Value>) -> Value {
         "delay":{"strategy":"last","base":8,"nextEstimate":8,"window":5},
         "shinyThresholdSec":0,"reverseWindow":4,
         "scripts":{"seed":"seed.txt","shiny":"shiny.txt","reverse":"reverse.txt","escape":"escape.txt"}})
+}
+
+fn dense_window(range: u64) {
+    use arbiter::Clock;
+    use bdsp_rng::blink::{AdvAnchor, AdvanceMode, project_adv};
+
+    let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+    let (report_tx, report_rx) = std::sync::mpsc::channel();
+    let clock = replay.clock.clone();
+    replay.serial.observe_reports(move |report| {
+        if report.buttons == [SwitchButton::A] {
+            report_tx.send(clock.now_us()).unwrap();
+        }
+    });
+    let mut config = config(vec![json!({})]);
+    config["range"] = json!(range);
+    config["loop"] = json!({"kind":"once"});
+    config["delay"] = json!({"strategy":"fixed","base":0,"nextEstimate":0,"window":5});
+    config["scripts"] = json!({"shiny":"shiny.txt"});
+    let events = replay.core.subscribe_events();
+    replay.request("hunt.start", json!({"config":config}));
+    replay.event("round.started", |_| true);
+    let corpus = corpus();
+    replay.capture(1, &corpus);
+    let anchor = AdvAnchor {
+        state: golden_seed(&corpus).into(),
+        advances: 0,
+        measured_at_sec: replay.last_blink_ms as f64 / 1_000.0,
+        mode: AdvanceMode::Tracking { npc: 0 },
+    };
+    // SPEC-07: 走表覆盖全窗扫描、大表构造、选帧与真实模拟串口写入。
+    replay.clock.run_live();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let (scans, snapshot_count, trigger, pressed_at) =
+        observe_dense_window(&events, &report_rx, deadline);
+    replay.core.emergency_stop();
+    replay.shutdown();
+    let presses = replay
+        .reports()
+        .iter()
+        .filter(|report| report.buttons == [SwitchButton::A])
+        .count();
+    let actual = pressed_at.and_then(|us| project_adv(&anchor, us as f64 / 1_000_000.0));
+    println!("range={range} scans={scans} trigger={trigger:?} actual={actual:?} A={presses}");
+    assert_eq!(presses, 1);
+    assert_eq!((scans, snapshot_count), (1, 1));
+    assert_eq!(actual, trigger);
+    assert!(actual.is_some());
+}
+
+// SPEC-07: 回放需要将串口按下时刻与按下前的最后一个触发事件配对。
+fn observe_dense_window(
+    events: &mpsc::Receiver<GatewayEventEnvelope>,
+    report_rx: &mpsc::Receiver<u64>,
+    deadline: Instant,
+) -> (usize, usize, Option<u64>, Option<u64>) {
+    let mut scans = 0;
+    let mut snapshots = std::collections::HashSet::new();
+    let mut missed = 0;
+    let mut trigger = None;
+    let mut record = |e: Value| {
+        match e["type"].as_str() {
+            Some("phase") if e["phase"] == "search" => scans += 1,
+            Some("search.snapshot") => {
+                snapshots.insert(e["snapshot"]["snapshotId"].as_str().unwrap().to_owned());
+            }
+            Some("progress") => trigger = e["progress"]["triggerAdv"].as_u64(),
+            Some("timeline")
+                if e["item"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("继续搜索同 Seed")) =>
+            {
+                missed += 1;
+                return missed == 3;
+            }
+            Some("run.stopped") => return true,
+            _ => {}
+        }
+        false
+    };
+    let pressed_at = loop {
+        if let Ok(sample) = report_rx.try_recv() {
+            // SPEC-07: 首键可能先于测试线程读到进度，先处理已入队的锁帧和触发事件。
+            for message in events.try_iter() {
+                record(message.event);
+            }
+            break Some(sample);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break None;
+        }
+        // 两个通道独立，视频判闪等待期间也要及时收取串口报告。
+        match events.recv_timeout(remaining.min(Duration::from_millis(20))) {
+            Ok(message) => {
+                if record(message.event) {
+                    break report_rx.try_recv().ok();
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break report_rx.try_recv().ok(),
+        }
+    };
+    (scans, snapshots.len(), trigger, pressed_at)
+}
+
+#[test]
+fn dense_window_observer_drains_queued_trigger_after_press() {
+    // A 和事件队列可以同时就绪。插入任意数量的无关事件都不能遮住最终锁帧。
+    for prefix in 0..=4 {
+        let (event_tx, events) = mpsc::channel();
+        let (report_tx, reports) = mpsc::channel();
+        let send = |event: Value| {
+            event_tx
+                .send(
+                    serde_json::from_value(json!({"sessionEpoch":"replay", "event":event}))
+                        .unwrap(),
+                )
+                .unwrap();
+        };
+        for _ in 0..prefix {
+            send(json!({"type":"phase", "phase":"capture"}));
+        }
+        send(json!({"type":"phase", "phase":"search"}));
+        send(json!({"type":"search.snapshot", "snapshot":{"snapshotId":"window"}}));
+        send(json!({"type":"progress", "progress":{"triggerAdv":4}}));
+        send(json!({"type":"progress", "progress":{"triggerAdv":9}}));
+        report_tx.send(9_000).unwrap();
+        let found =
+            observe_dense_window(&events, &reports, Instant::now() + Duration::from_secs(1));
+        assert_eq!(found, (1, 1, Some(9), Some(9_000)));
+    }
+}
+
+#[test]
+fn dense_window_1500000() {
+    dense_window(1_500_000);
+}
+
+#[test]
+fn dense_window_5000000() {
+    dense_window(5_000_000);
 }
 
 #[test]

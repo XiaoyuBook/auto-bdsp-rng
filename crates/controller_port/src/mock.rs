@@ -10,12 +10,15 @@ use crate::{
     protocol::{HELLO, HELLO_REPLY},
 };
 
+type ReportObserver = Box<dyn Fn(&SwitchReport) + Send>;
+
 #[derive(Default)]
 struct MockState {
     disconnected: bool,
     hello_replies: BTreeMap<u32, Vec<u8>>,
     writes: Vec<Vec<u8>>,
     reports: Vec<SwitchReport>,
+    report_observer: Option<ReportObserver>,
     opens: Vec<(String, u32)>,
     next_error: Option<io::Error>,
     gate: Option<Arc<GateState>>,
@@ -105,6 +108,11 @@ impl MockEasyConTransport {
     /// 返回已解析的全部有效手柄报告。握手、命令及失败写入不计入报告。
     pub fn reports(&self) -> Vec<SwitchReport> {
         self.shared.state.lock().unwrap().reports.clone()
+    }
+
+    /// 注册在模拟端收到有效报告时执行的探针。探针在报告锁内执行，不能重入此模拟端。
+    pub fn observe_reports(&self, observer: impl Fn(&SwitchReport) + Send + 'static) {
+        self.shared.state.lock().unwrap().report_observer = Some(Box::new(observer));
     }
 
     /// 返回已尝试打开的端口名及波特率（位/秒），按实际尝试顺序排列。
@@ -229,6 +237,9 @@ impl SerialTransport for MockEasyConTransport {
                     .ok()
                     .and_then(SwitchReport::from_easycon_bytes)
                 {
+                    if let Some(observe) = &state.report_observer {
+                        observe(&report);
+                    }
                     state.reports.push(report);
                 }
             }
