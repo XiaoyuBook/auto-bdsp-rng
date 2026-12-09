@@ -577,7 +577,16 @@ impl CoreGateway {
         if let Some(error) = &state.port_error {
             easycon["error"] = json!(error);
         }
-        if controller.lease_active {
+        // SPEC-LOCK: 倒计时可能无动作租约，设备状态仍要显示自动任务占用。
+        if controller.automation_reserved {
+            if let Some(kind) = self.automation_kind() {
+                easycon["busyBy"] = json!(if kind == bdsp_ledger::TaskKind::Tid {
+                    "tid"
+                } else {
+                    "hunt"
+                });
+            }
+        } else if controller.lease_active {
             easycon["busyBy"] = self.activity_controller_owner();
         }
         let mut value = json!({ "video":video, "easycon":easycon, "ports":state.ports, "cameras":state.cameras.iter().map(|camera| &camera.name).collect::<Vec<_>>() });
@@ -734,7 +743,7 @@ impl CoreGateway {
     fn release_manual(&self) -> Result<(), GatewayError> {
         self.devices.state.lock().unwrap().directions.clear();
         let output = self.controller.output();
-        if output.baud_rate.is_none() || output.lease_active {
+        if output.baud_rate.is_none() || output.input_locked() {
             return Ok(());
         }
         match self.controller.send_neutral() {

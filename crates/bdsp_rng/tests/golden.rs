@@ -101,6 +101,26 @@ fn golden_player_seed() {
 }
 
 #[test]
+fn blink_eye_score_bounds_are_strict_for_both_templates() {
+    for (mode, lower) in [(BlinkMode::Player, 0.01), (BlinkMode::Pokemon, 0.40)] {
+        for threshold in [0.0, 0.01, 0.35, 0.40, 1.0] {
+            for score in [0.0, 0.01, 0.20, 0.35, 0.40, 0.41, 0.70, 1.0, threshold] {
+                // SPEC-15: 在可接收新眨眼时喂一帧。空区间与边界分数都不会增加眨眼计数。
+                let mut tracker = BlinkTracker::new(mode, threshold, 2, 0.0, None);
+                tracker.push(1.0, 1.0);
+                let expected = usize::from(lower < score && score < threshold);
+                assert_eq!(
+                    usize::from(tracker.push(2.0, score).is_some()),
+                    expected,
+                    "{mode:?}, threshold={threshold}, score={score}"
+                );
+                assert_eq!(tracker.done(), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn player_40_double_blink_has_an_open_frame_between_closures() {
     // 同归档 Project_Xs recov 对拍：第 390 次推进是第 40 眨，且是双眨。
     let mut game = Xorshift128::new(SeedState32([

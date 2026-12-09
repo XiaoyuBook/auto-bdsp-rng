@@ -2,7 +2,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { HuntSyncMode } from '../contract/types';
-import { HuntConfigView } from '../pages/Hunt';
+import { HuntConfigView, TransitionConfigSlot } from '../pages/Hunt';
 import { DEFAULT_HUNT_DELAY, huntTransitionHint, normalizeHuntConfig } from './hunt';
 
 type HuntConfigInput = Parameters<typeof normalizeHuntConfig>[0];
@@ -32,6 +32,21 @@ describe('定点配置行为规格', () => {
     expect(hint).toContain('大于预留');
     expect(hint).toContain('先过帧推进「剩余帧数 − 预留帧数」，正常校正后再比较');
     expect(hint).toContain('小于或等于预留时运行过场脚本');
+  });
+
+  // SPEC-03: 未勾选的过场配置仍可编辑和使用，只提示采样差异。
+  it.each([false, true, undefined])('只有选中未勾选的过场配置才提示 7 眨（%s）', (onePkNpc) => {
+    const config = {
+      id: 'transition.json', kind: 'transition' as const, roi: { x: 1, y: 2, w: 16, h: 16 },
+      threshold: 0.8, hasTemplate: true, onePkNpc: onePkNpc ?? false, npc: 0, usedBy: [],
+      advanced: { timeDelay: 0, advanceDelay: 0, advanceDelay2: 0, timelineNpc: 0, pokemonNpc: 0 },
+    };
+    const html = renderToStaticMarkup(createElement(TransitionConfigSlot, {
+      id: onePkNpc === undefined ? 'missing.json' : config.id, configs: [config], onSelect: () => {},
+    }));
+    expect(html.includes('当前配置将采集 7 眨。若过场后有宝可梦干扰，请勾选『1 PK NPC 校正』以采集 20 眨。')).toBe(onePkNpc === false);
+    expect(html).toMatch(/<button[^>]*>编辑此配置<\/button>/);
+    expect(html).not.toMatch(/<button[^>]*disabled/);
   });
 
   // SPEC-09: 只有普通定点启用同步双表时才显示独立的两个脚本槽。

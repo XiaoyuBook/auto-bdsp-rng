@@ -6,6 +6,7 @@ import { RecordsPage } from './Records';
 import { TidPage } from './Tid';
 import { TidIdTable } from './TidIdTable';
 import { OcrPage } from './Tools';
+import calibrationCases from '../../../crates/core_scenarios/tests/fixtures/shiny-calibration.json';
 
 type Slot = { value: unknown; deps?: readonly unknown[]; cleanup?: void | (() => void) };
 const hooks = vi.hoisted(() => ({ index: 0, slots: [] as Slot[], effects: [] as Array<() => void> }));
@@ -72,15 +73,18 @@ function region(id: string, isDefault = false, width = 1): OcrRegion {
   return { id, group: 'pokemon', label: id, isDefault, rect: { x: 0, y: 0, w: width, h: 1 } };
 }
 
-async function ocrPage(regions: OcrRegion[], { species = 25, controller = false, intervalMs = 4000, startedMode = 'normal' } = {}) {
-  const initialHunt = { target: { species }, shinyThresholdSec: 4, starterShinyThresholdSec: 8, seedConfigId: 'old.json' };
-  const currentHunt = { ...initialHunt, seedConfigId: 'new.json' };
+async function ocrPage(regions: OcrRegion[], {
+  species = 25, controller = false, intervalMs = 4000,
+  starterAuto = false, before = calibrationCases[0].before,
+} = {}) {
+  const initialHunt = { target: { species }, starterAuto: !starterAuto, ...before, seedConfigId: 'old.json' };
+  const currentHunt = { ...initialHunt, starterAuto, seedConfigId: 'new.json' };
   let hunt = initialHunt;
   wire.state = { ...wire.state, devices: { ...wire.state.devices, easycon: { status: controller ? 'connected' : 'disconnected' } } };
   wire.request.mockImplementation(async (command, payload) => {
     if (command === 'ocr.regions') return regions;
     if (command === 'hunt.getConfig') return hunt;
-    if (command === 'ocr.calibrateShiny') return { intervalMs, suggestedThresholdSec: intervalMs / 1000 * 1.2, mode: startedMode };
+    if (command === 'ocr.calibrateShiny') return { intervalMs, suggestedThresholdSec: intervalMs / 1000 * 1.2, mode: payload.starter ? 'starter' : 'normal' };
     if (command === 'hunt.saveConfig') return payload.config;
     if (command === 'ocr.testAll') return { results: { hp: { text: '36', ok: true } } };
     throw new Error(`未预期的请求 ${command}`);
@@ -133,23 +137,27 @@ describe('SPEC-26 判闪校准', () => {
     expect(mode().props.checked).toBe(species === 25);
   });
 
-  it.each([[4000, 'normal'], [1, 'normal'], [3999, 'starter'], [32_001, 'starter']] as const)(
-    '实测 %i ms / %s 仅在确认后写回该模式的原精度阈值', async (intervalMs, startedMode) => {
-      const { render, show, currentHunt, updateSavedHunt } = await ocrPage([], { intervalMs, startedMode });
+  // 与 Rust 回放共用阈值载荷，验证点击实际发送了任务启动读取的字段。
+  const cases = calibrationCases.flatMap((sample) => [false, true].map((manual) => ({ ...sample, manual })));
+  it.each(cases)(
+    '托管 $starterAuto / 手动切换 $manual 时按应用时的任务配置写回', async ({ manual, after, ...sample }) => {
+      const { intervalMs } = sample;
+      const { render, show, currentHunt, updateSavedHunt } = await ocrPage([], { ...sample, species: 387 });
       show('shiny');
       await flush();
       const mode = nodes(render()).find((node) => node.type === 'input' && node.props.type === 'checkbox')!;
-      if (startedMode === 'starter') mode.props.onChange({ target: { checked: true } });
+      expect(mode.props.checked).toBe(true);
+      if (manual) mode.props.onChange({ target: { checked: false } });
       await button(render(), '校准闪光间隔')!.props.onClick();
       const seconds = intervalMs / 1000 * 1.2;
       expect(text(render())).toContain(`实测闪光间隔 ${(intervalMs / 1000).toFixed(3)} 秒`);
       expect(text(render())).toContain(`建议判闪阈值 ${seconds.toFixed(3)} 秒`);
-      expect(wire.request).toHaveBeenCalledWith('ocr.calibrateShiny', { frameId: 3, sourceId: '1', starter: startedMode === 'starter' });
+      expect(wire.request).toHaveBeenCalledWith('ocr.calibrateShiny', { frameId: 3, sourceId: '1', starter: !manual });
       expect(wire.request.mock.calls.some(([command]) => command === 'hunt.saveConfig')).toBe(false);
       updateSavedHunt();
       await button(render(), '应用建议阈值')!.props.onClick();
       expect(wire.request).toHaveBeenCalledWith('hunt.saveConfig', {
-        config: { ...currentHunt, [startedMode === 'starter' ? 'starterShinyThresholdSec' : 'shinyThresholdSec']: seconds },
+        config: { ...currentHunt, ...after },
         delayUpdates: [],
       });
     },

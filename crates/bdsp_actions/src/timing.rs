@@ -208,9 +208,22 @@ impl<'a> FrameCursor<'a> {
         not_before_ms: u64,
         deadline_ms: u64,
     ) -> Result<Arc<RawFrame>, ActionError> {
+        self.next_with_deadline(ctx, not_before_ms, || deadline_ms)
+    }
+
+    /// 等待下一张独立帧，每轮读取最新期限。起始和截止均是含边界的绝对单调毫秒。
+    /// 成功时推进游标，断流、换代、停止或超时返回对应错误。
+    pub fn next_with_deadline(
+        &mut self,
+        ctx: ActionContext<'_>,
+        not_before_ms: u64,
+        deadline_ms: impl Fn() -> u64,
+    ) -> Result<Arc<RawFrame>, ActionError> {
         loop {
             ctx.check()?;
             let now = ctx.now_ms();
+            // SPEC-11: 撞闪脚本和取帧并发，首段等待期间脚本结束后需立即启用真实期限。
+            let deadline_ms = deadline_ms();
             if now > deadline_ms {
                 return Err(ActionError::TimedOut);
             }

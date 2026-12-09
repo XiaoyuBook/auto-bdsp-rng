@@ -480,9 +480,9 @@ fn template_item(
     let valid = seed.is_some_and(|seed| {
         let cfg = seed.capture;
         let region = cfg.region;
+        // SPEC-15: 预检与 Seed 保存同用闭区间。分数下界只适用于采集后的逐帧判定。
         seed.kind == kind
-            && cfg.threshold > 0.4
-            && cfg.threshold < 1.0
+            && (0.0..=1.0).contains(&cfg.threshold)
             && cfg.timeout_ms > 0
             && region.width >= 2
             && region.height >= 2

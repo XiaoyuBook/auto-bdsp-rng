@@ -427,7 +427,7 @@ impl HostState {
                 .as_ref()
                 .map_or((false, false), |port| {
                     let output = port.output();
-                    (output.baud_rate.is_some(), output.lease_active)
+                    (output.baud_rate.is_some(), output.input_locked())
                 });
         KeyboardStatus {
             // 与本次状态采样共用 keyboard 锁，浮窗可按采样顺序合并异步送达的快照和广播。
@@ -1489,6 +1489,61 @@ mod regression_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn automation_reservation_blocks_open_and_resume_until_explicit_takeover() {
+        use controller_port::{MockEasyConTransport, SwitchButton};
+        for already_enabled in [false, true] {
+            let host = HostState::default();
+            let port = ControllerPort::new();
+            let serial = MockEasyConTransport::new();
+            let generation = port
+                .connect_with("COM-test", Box::new(serial.clone()))
+                .unwrap();
+            *host.controller.lock().unwrap() = Some(port.clone());
+            let (hook, mut input) = KeyboardHook::test_fixture();
+            host.install_pad_hook(hook).unwrap();
+            if already_enabled {
+                host.present_pad(true, || Ok(()), |()| {}).unwrap();
+            }
+            let count_a = || {
+                serial
+                    .reports()
+                    .iter()
+                    .filter(|r| r.buttons == [SwitchButton::A])
+                    .count()
+            };
+            let reservation = port.reserve_for_automation(generation).unwrap();
+            assert!(!port.output().lease_active);
+            let status = host.keyboard_status();
+            assert!(!status.available && !status.enabled);
+            // SPEC-LOCK: 主窗开窗意图与浮窗恢复按键请求共用宿主启用检验。
+            assert!(host.present_pad(true, || Ok(()), |()| {}).is_err());
+            assert!(
+                host.keyboard
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .set_mode(ManualChannelState::Enabled)
+                    .is_err()
+            );
+            for pressed in [true, false] {
+                assert!(!input.edge(b'L', pressed, 0));
+            }
+            assert_eq!(count_a(), 0);
+            drop(reservation);
+            assert!(host.keyboard_status().available);
+            assert!(!host.keyboard_status().enabled);
+            host.present_pad(true, || Ok(()), |()| {}).unwrap();
+            let written = port.subscribe_manual_tap();
+            for pressed in [true, false] {
+                assert!(input.edge(b'L', pressed, 0));
+                written.recv_timeout(Duration::from_secs(1)).unwrap();
+            }
+            assert_eq!(count_a(), 1);
         }
     }
 

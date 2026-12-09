@@ -256,13 +256,10 @@ impl CoreGateway {
             };
         }
         let region = seed.config.roi;
-        let threshold = seed.config.threshold;
         let template_size = seed.template_size;
-        let minimum = if matches!(mode, Mode::Tid) { 0.4 } else { 0.01 };
-        if !(threshold > minimum && threshold < 1.0) {
-            return Err(GatewayError::new(
-                "匹配阈值无效。玩家需大于 0.01，小卡比兽需大于 0.4，且都需小于 1。",
-            ));
+        // SPEC-15: 两类模板都允许闭区间配置。匹配分数下界只判闭眼，空区间仍可启动采集。
+        if !(0.0..=1.0).contains(&seed.config.threshold) {
+            return Err(GatewayError::new("匹配阈值须在 0 到 1 之间（含端点）。"));
         }
         if region.w < template_size.0
             || region.h < template_size.1

@@ -988,7 +988,8 @@ impl From<ControllerOutput> for PortStamp {
             hard_fence_epoch: output.hard_fence_epoch,
             state: output.manual_state,
             connected: output.baud_rate.is_some(),
-            leased: output.lease_active,
+            // SPEC-LOCK: 准备和倒计时也要保持待机，仅保留任务停止快捷键。
+            leased: output.input_locked(),
         }
     }
 }

@@ -27,6 +27,24 @@ function editor() {
 
 // SPEC-15: 新建、改阈值或换模板时均不得用未落盘的内容试测。
 describe('Seed 编辑器', () => {
+  it.each(['normal', 'tid'] as const)('模板 %s 的滑块和数值框都接受 0 到 1', async (kind) => {
+    setState(() => ({ seedConfigs: [{ ...config, kind }], devices: { ...initial.devices, video: { ...initial.devices.video, status: 'connected' } } }));
+    await beginSeedEdit('edit', config.id, 'test');
+    for (const threshold of [0, 0.01, 0.35, 0.40, 1]) {
+      updateSeedEdit({ threshold });
+      const { html } = editor();
+      for (const label of ['匹配阈值滑块', '匹配阈值']) {
+        const input = html.match(new RegExp(`<input[^>]+aria-label="${label}"[^>]*>`))?.[0];
+        // 数值框使用文本输入，在提交时由 NumInput 限幅，HTML min/max 只属于滑块。
+        if (label === '匹配阈值滑块') {
+          expect(input).toContain('min="0"');
+          expect(input).toContain('max="1"');
+        }
+        expect(Number(input?.match(/\bvalue="([^"]+)"/)?.[1])).toBe(threshold);
+      }
+    }
+  });
+
   it.each(['threshold', 'new', 'template'] as const)('改动 %s 时提示保存并禁用试测', async (change) => {
     setState(() => ({ seedConfigs: [config], devices: { ...initial.devices, video: { ...initial.devices.video, status: 'connected' } } }));
     await beginSeedEdit(change === 'new' ? 'create' : 'edit', config.id, 'test');

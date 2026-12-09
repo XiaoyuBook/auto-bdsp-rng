@@ -705,24 +705,41 @@ fn video_fault_parks_controller_and_notifies_during_preparation_and_wait() {
 }
 
 #[test]
-fn transition_correction_waits_for_the_frozen_timeline() {
+fn transition_correction_waits_for_the_frozen_clock() {
+    replay_transition_correction(None);
+    let due = [0, 1, 2].map(|count| replay_transition_correction(Some(count)));
+    // SPEC-03: 同一颗 Seed、同一目标下，0、1 和 2 只的走表触发时间应各不相同。
+    assert!(
+        due[0] != due[1] && due[0] != due[2] && due[1] != due[2],
+        "{due:?}"
+    );
+}
+
+/// 回放未勾选的线性校正，或指定只数的 20 眨校正。返回从末眨到按键的秒数。
+fn replay_transition_correction(pokemon_npc: Option<u8>) -> f64 {
+    use arbiter::Clock;
     use bdsp_rng::{
         Xorshift128,
-        blink::{AdvAnchor, AdvanceMode, TimelineConfig, time_to_adv_sec},
+        blink::{AdvAnchor, AdvanceMode, TimelineConfig, project_adv, time_to_adv_sec},
     };
 
-    // SPEC-03: 从玩家捕获起点进入过场。过场模板未勾一只 NPC 时，首校仍采 20 眨。
+    // SPEC-03: 采样数取决于勾选状态，宝可梦只数独立控制撞闪走表。
+    let noisy = pokemon_npc.is_some();
+    let count = if noisy { 20 } else { 7 };
     let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
     replay.frame(2, 0);
     let snapshot = replay.request("devices.captureSnapshot", json!({}));
     let rect = json!({"x":0,"y":0,"w":16,"h":16});
     let id = "config_transition_replay.json";
     let draft = replay.request("config.captureTemplate", json!({"configId":id,"rect":rect,"frameId":snapshot["frameId"],"sourceId":snapshot["sourceId"]}));
-    let advanced =
-        json!({"timelineNpc":1,"pokemonNpc":2,"timeDelay":3.2,"advanceDelay":5,"advanceDelay2":3});
-    replay.request("config.saveSeed", json!({"mode":"create","templateDraftId":draft["draftId"],"config":{
-        "id":id,"kind":"transition","roi":rect,"threshold":0.9,"npc":0,"advanced":advanced,"onePkNpc":false
-    }}));
+    let mut transition = json!({
+        "id":id,"kind":"transition","roi":rect,"threshold":0.9,"npc":0,"onePkNpc":noisy,
+        "advanced":{"timelineNpc":1,"pokemonNpc":pokemon_npc.unwrap_or(2),"timeDelay":3.2,"advanceDelay":5,"advanceDelay2":3}
+    });
+    replay.request(
+        "config.saveSeed",
+        json!({"mode":"create","templateDraftId":draft["draftId"],"config":transition}),
+    );
     replay.request("devices.releaseSnapshot", json!({}));
     replay.request(
         "scripts.save",
@@ -736,12 +753,13 @@ fn transition_correction_waits_for_the_frozen_timeline() {
             let kind = rng.next_u32() & 15;
             (kind <= 1).then_some((adv, kind))
         })
-        .take(20)
+        .take(count)
         .collect::<Vec<_>>();
-    let base_adv = blinks.last().unwrap().0 + 1;
+    // 噪声求解器的锚点在末眨 RNG 调用后，普通求解器的锚点在调用前。
+    let base_adv = blinks.last().unwrap().0 + u64::from(noisy);
     let timeline = TimelineConfig {
         npc: 1,
-        pokemon_npc: 2,
+        pokemon_npc: pokemon_npc.unwrap_or_default(),
         white_delay_sec: 3.2,
         advance_delay: 5,
         advance_delay_2: 3,
@@ -750,15 +768,30 @@ fn transition_correction_waits_for_the_frozen_timeline() {
         state: Xorshift128::new(seed).advanced(base_adv).state(),
         advances: base_adv,
         measured_at_sec: 0.0,
-        mode: AdvanceMode::TimelineWithDelay(timeline),
+        mode: if noisy {
+            AdvanceMode::TimelineWithDelay(timeline)
+        } else {
+            AdvanceMode::Tracking { npc: 0 }
+        },
     };
     let wanted = rows(seed)
         .into_iter()
         .filter(|row| row.advances >= base_adv + 51)
         .find(|row| {
-            let due = time_to_adv_sec(&anchor, row.advances).unwrap();
-            bdsp_rng::blink::project_adv(&anchor, (due * 1000.0).ceil() / 1000.0)
-                == Some(row.advances)
+            // 三种只数的回放选同一个可达目标，比较其触发时刻。
+            !noisy
+                || (0..=2).all(|pokemon_npc| {
+                    let anchor = AdvAnchor {
+                        mode: AdvanceMode::TimelineWithDelay(TimelineConfig {
+                            pokemon_npc,
+                            ..timeline
+                        }),
+                        ..anchor
+                    };
+                    let due = time_to_adv_sec(&anchor, row.advances).unwrap();
+                    bdsp_rng::blink::project_adv(&anchor, (due * 1000.0).ceil() / 1000.0)
+                        == Some(row.advances)
+                })
         })
         .unwrap();
     let mut settings = config(vec![exact(&wanted)]);
@@ -771,6 +804,14 @@ fn transition_correction_waits_for_the_frozen_timeline() {
     settings["loop"] = json!({"kind":"once"});
     replay.request("hunt.start", json!({"config":settings}));
     replay.event("round.started", |_| true);
+    // SPEC-03: 启动后改存所有字段，本次仍使用原勾选、原只数及原补偿。
+    transition["onePkNpc"] = json!(!noisy);
+    transition["advanced"] =
+        json!({"timelineNpc":0,"pokemonNpc":3,"timeDelay":0.0,"advanceDelay":0,"advanceDelay2":0});
+    replay.request(
+        "config.saveSeed",
+        json!({"mode":"update","config":transition}),
+    );
     replay.capture(1, &corpus);
     let reports = replay.reports().len();
     replay.release_after(reports, |r| r.buttons == [SwitchButton::B]);
@@ -783,9 +824,9 @@ fn transition_correction_waits_for_the_frozen_timeline() {
         let reports = replay.reports().len();
         replay.frame(measured, 1);
         replay.event("capture.progress", |e| {
-            e["mode"] == "correction" && e["done"] == idx + 1 && e["total"] == 20
+            e["mode"] == "correction" && e["done"] == idx + 1 && e["total"] == count
         });
-        if idx == 9 {
+        if noisy && idx == 9 {
             replay.release_after(reports, |r| r.buttons == [SwitchButton::L]);
         } else {
             replay.clock.observed_reads(2);
@@ -795,7 +836,7 @@ fn transition_correction_waits_for_the_frozen_timeline() {
             replay.clock.observed_reads(3);
         }
         replay.frame(measured + 750, 0);
-        if idx < 19 {
+        if idx + 1 < count {
             replay.clock.observed_reads(3);
         }
     }
@@ -805,7 +846,7 @@ fn transition_correction_waits_for_the_frozen_timeline() {
     });
     let progress = &event["progress"];
     assert_eq!(progress["baseAdv"], base_adv);
-    assert!(progress["advPerSec"].is_null());
+    assert_eq!(progress["advPerSec"].is_null(), noisy);
     anchor.measured_at_sec = measured as f64 / 1000.0;
     let due = time_to_adv_sec(&anchor, wanted.advances).unwrap() * 1000.0;
     let now = replay.clock.now_ms();
@@ -814,11 +855,24 @@ fn transition_correction_waits_for_the_frozen_timeline() {
         "{progress}"
     );
     let reports = replay.reports().len();
-    replay.clock.tick_to(due.ceil() as u64 - 1);
+    let (pressed, presses) = mpsc::channel();
+    let clock = replay.clock.clone();
+    replay.serial.observe_reports(move |report| {
+        if report.buttons == [SwitchButton::A] {
+            let _ = pressed.send(clock.now_us());
+        }
+    });
+    // SPEC-03: 留出毫秒取整余量，用串口收到 A 时的虚拟时钟读数投影检查触发帧。
+    let tick = due.ceil() as u64;
+    replay.clock.tick_to(tick - 2);
     replay.clock.observed_reads(4);
     assert_eq!(replay.reports().len(), reports);
-    replay.clock.tick_to(due.ceil() as u64);
+    replay.clock.tick_to(tick + 2);
     replay.release_after(reports, |r| r.buttons == [SwitchButton::A]);
+    let pressed_at = presses.recv_timeout(Duration::from_secs(1)).unwrap() as f64 / 1_000_000.0;
+    assert_eq!(project_adv(&anchor, pressed_at), Some(wanted.advances));
+    assert!((pressed_at * 1_000.0 - due).abs() <= 3.0);
     replay.event("run.stopped", |_| true);
     replay.shutdown();
+    pressed_at - anchor.measured_at_sec
 }
