@@ -300,6 +300,11 @@ const CLOSED_EYE: [u8; 4] = [0, 128, 128, 255];
 const SEED_CONFIG_ID: &str = "config_spec.json";
 
 fn saved_seed(fixture: &Fixture, kind: &str, npc: u8, one_pk: bool) {
+    saved_seed_with_threshold(fixture, kind, npc, one_pk, 0.9);
+}
+
+// 通过实际模板保存命令传递匹配阈值，验证配置落盘与采集使用同一参数。
+fn saved_seed_with_threshold(fixture: &Fixture, kind: &str, npc: u8, one_pk: bool, threshold: f64) {
     let rect = json!({"x":0,"y":0,"w":2,"h":2});
     publish_gray(fixture, 1, 2, 2, &OPEN_EYE);
     let draft = fixture.request(
@@ -310,7 +315,7 @@ fn saved_seed(fixture: &Fixture, kind: &str, npc: u8, one_pk: bool) {
     );
     fixture.request("config.saveSeed", json!({
         "mode":"create", "templateDraftId":draft["draftId"],
-        "config":{"id":SEED_CONFIG_ID,"kind":kind,"roi":rect,"threshold":0.9,"npc":npc,
+        "config":{"id":SEED_CONFIG_ID,"kind":kind,"roi":rect,"threshold":threshold,"npc":npc,
                   "onePkNpc":one_pk,"advanced":{"timelineNpc":4,"pokemonNpc":1,"timeDelay":0.7,"advanceDelay":14,"advanceDelay2":25}}
     }));
 }
@@ -325,6 +330,80 @@ fn publish_eye(fixture: &Fixture, at: u64, closed: bool) {
     );
     // 推进一次虚拟轮询，覆盖读到上一帧与新帧发布交错的情况。
     fixture.clock.advance_to(at + 12);
+}
+
+#[test]
+fn seed_eye_threshold_accepts_the_same_range_in_every_start_path() {
+    // SPEC-15: 0.35 是固定反例。即使识别区间为空，也应能开始采集。
+    for (kind, mode, task) in [("tid", "tid", "tid"), ("normal", "seed", "hunt")] {
+        for threshold in [0.35, 0.0, 0.01, 0.40, 1.0] {
+            for test in [true, false] {
+                let fixture = Fixture::new(MockOcrEngine::fixed("", 0.99));
+                saved_seed_with_threshold(&fixture, kind, 0, false, threshold);
+                let rx = fixture.core.subscribe_events();
+                fixture.request(
+                    "capture.start",
+                    json!({"seedConfigId":SEED_CONFIG_ID,"mode":mode,"test":test}),
+                );
+                let event = wait_event(&rx, |e| e["type"] == "capture.progress");
+                assert_eq!(event["done"], 0);
+                assert_eq!(event["mode"], mode);
+                fixture.request("capture.stop", json!({}));
+                wait_event(&rx, |e| e["type"] == "capture.result");
+
+                let mut config = fixture.request(&format!("{task}.getConfig"), json!({}));
+                config["seedConfigId"] = json!(SEED_CONFIG_ID);
+                config["start"] = json!("capture");
+                config["starterAuto"] = json!(false);
+                let preflight =
+                    fixture.request(&format!("{task}.preflight"), json!({"config":config}));
+                let seed = preflight["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["id"] == "seedConfig")
+                    .unwrap();
+                assert_eq!(seed["status"], "ok", "{kind} {threshold}: {preflight}");
+            }
+        }
+    }
+}
+
+#[test]
+fn seed_eye_threshold_save_still_rejects_values_outside_the_closed_interval() {
+    let fixture = Fixture::new(MockOcrEngine::fixed("", 0.99));
+    saved_seed(&fixture, "normal", 0, false);
+    let configs = fixture.request("config.listSeed", json!({}));
+    let mut seed = configs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|config| config["id"] == SEED_CONFIG_ID)
+        .unwrap()
+        .clone();
+    // JSON 不能承载非有限数，序列化为 null 时也不能改写已保存的阈值。
+    for invalid in [
+        json!(-0.01),
+        json!(1.01),
+        json!(f64::NAN),
+        json!(f64::INFINITY),
+    ] {
+        seed["threshold"] = invalid;
+        assert!(
+            fixture
+                .core
+                .request("config.saveSeed", json!({"mode":"update","config":seed}))
+                .is_err()
+        );
+    }
+    let configs = fixture.request("config.listSeed", json!({}));
+    let seed = configs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|config| config["id"] == SEED_CONFIG_ID)
+        .unwrap();
+    assert_eq!(seed["threshold"], 0.9);
 }
 
 #[test]

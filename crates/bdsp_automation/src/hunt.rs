@@ -2,7 +2,11 @@
 
 use std::{
     collections::HashSet,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
 };
 
@@ -139,27 +143,25 @@ impl CorrectionKind {
         hint: u64,
         limit: u64,
     ) -> (ReidentifyMode, Option<u64>, u64, AdvanceMode) {
-        // SPEC-03: 首次离开地下强制 20 眨及无提示全量搜索；后续由过场模板决定模式。
-        let tracking = AdvanceMode::Tracking { npc: template.npc };
-        match self {
-            Self::FirstTransition => (
+        let first = self == Self::FirstTransition;
+        let hint = (!first).then_some(hint);
+        // SPEC-03: 过场本身消耗的帧数难以估计，首校不使用提示窗口，固定全量搜索。
+        let limit = if first { 1_000_000 } else { limit };
+        // SPEC-03: 勾选项决定采样和校正后的时钟；配置的宝可梦数量独立用于时间线走表，0 也有效。
+        if template.one_pk_npc {
+            (
                 ReidentifyMode::OnePokemonNpc,
-                None,
-                1_000_000,
-                AdvanceMode::TimelineWithDelay(template.timeline),
-            ),
-            _ if template.one_pk_npc => (
-                ReidentifyMode::OnePokemonNpc,
-                Some(hint),
+                hint,
                 limit.max(1_000_000),
                 AdvanceMode::TimelineWithDelay(template.timeline),
-            ),
-            _ => (
+            )
+        } else {
+            (
                 ReidentifyMode::Regular { npc: template.npc },
-                Some(hint),
+                hint,
                 limit,
-                tracking,
-            ),
+                AdvanceMode::Tracking { npc: template.npc },
+            )
         }
     }
 }
@@ -2092,6 +2094,10 @@ impl HuntRound<'_, '_, '_> {
         let ctx = self.ctx;
         let regions = self.runner.frozen.prepared.ocr_regions;
         let starter = is_starter_species(self.frozen.species);
+        let ordinary =
+            self.runner.frozen.recipe == HuntRecipe::Custom && !self.runner.frozen.encounter.roamer;
+        let first_deadline = AtomicU64::new(u64::MAX);
+        let script_deadline = ordinary.then_some(&first_deadline);
         // SPEC-11: 监看与脚本并发；迟到、脚本失败、停机均取消并回收观察线程。
         let cancel = ctx.permit.cancel_token().child_token();
         let cancelled = || cancel.is_cancelled() || ctx.check().is_err();
@@ -2101,9 +2107,9 @@ impl HuntRound<'_, '_, '_> {
             let monitor = thread::Builder::new()
                 .name("定点判闪".into())
                 .spawn_scoped(scope, move || {
-                    rx.recv()
-                        .ok()
-                        .map(|start| Self::measure_shiny(ctx, regions, starter, start, observe))
+                    rx.recv().ok().map(|start| {
+                        Self::measure_shiny(ctx, regions, starter, start, script_deadline, observe)
+                    })
                 })
                 .map_err(WorkflowFailure::script)?;
             let mut signal = Some(tx);
@@ -2114,6 +2120,15 @@ impl HuntRound<'_, '_, '_> {
             })
             .and_then(|landed| {
                 if landed {
+                    // SPEC-11: 脚本尾段会等动画，普通首段在脚本运行时持续监看，结束后才启用 30 秒期限。
+                    if let Some(deadline) = script_deadline {
+                        deadline.store(
+                            ctx.action_context()
+                                .now_ms()
+                                .saturating_add(DIALOG_TIMEOUT_MS),
+                            Ordering::Relaxed,
+                        );
+                    }
                     self.phase(Phase::Ocr, "读取撞闪结果")?;
                 }
                 Ok(landed)
@@ -2220,6 +2235,7 @@ impl HuntRound<'_, '_, '_> {
         regions: HuntOcrRegions,
         starter: bool,
         start: u64,
+        script_deadline: Option<&AtomicU64>,
         cancelled: &(impl Fn() -> bool + Sync + Send),
     ) -> Result<f64, WorkflowFailure> {
         let engine = ctx
@@ -2230,15 +2246,22 @@ impl HuntRound<'_, '_, '_> {
         let action = ActionContext::new(ctx, cancelled);
         let mut cursor = FrameCursor::new(ctx.frame_hub.as_ref(), ctx.expected_video_gen);
         let mut window_start = start;
+        let mut deadline = start.saturating_add(DIALOG_TIMEOUT_MS);
         let mut times = [0; 2];
         for (i, stage) in [DialogStage::First, DialogStage::Second]
             .into_iter()
             .enumerate()
         {
-            // SPEC-11: 两阶段各自完整 30 秒，第一阶段从进战/脚本启动信号起算。
-            let deadline = window_start.saturating_add(DIALOG_TIMEOUT_MS);
             loop {
-                let frame = cursor.next(action, window_start, deadline)?;
+                let frame = cursor.next_with_deadline(action, window_start, || {
+                    if stage == DialogStage::First
+                        && let Some(deadline) = script_deadline
+                    {
+                        deadline.load(Ordering::Relaxed)
+                    } else {
+                        deadline
+                    }
+                })?;
                 let battle = starter && stage == DialogStage::Second;
                 let region = if battle {
                     regions.starter_battle
@@ -2274,6 +2297,13 @@ impl HuntRound<'_, '_, '_> {
                 }) {
                     times[i] = frame.captured_at_ms;
                     window_start = frame.captured_at_ms;
+                    // SPEC-11: 尾段脚本仍可能在运行，从首段识别时起算第二段，脚本结束不重置。
+                    let seen_at = if script_deadline.is_some() {
+                        action.now_ms()
+                    } else {
+                        window_start
+                    };
+                    deadline = seen_at.saturating_add(DIALOG_TIMEOUT_MS);
                     break;
                 }
             }
@@ -3014,15 +3044,19 @@ mod tests {
             template.one_pk_npc = noisy;
             for limit in [500_000, 1_000_001] {
                 let first = CorrectionKind::FirstTransition.settings(&template, 412_345, limit);
-                assert_eq!(
-                    first,
+                // SPEC-03: 首校的全量窗口不会改变保存配置决定的采样数和时钟。
+                let (mode, clock) = if noisy {
                     (
                         ReidentifyMode::OnePokemonNpc,
-                        None,
-                        1_000_000,
-                        AdvanceMode::TimelineWithDelay(template.timeline)
+                        AdvanceMode::TimelineWithDelay(template.timeline),
                     )
-                );
+                } else {
+                    (
+                        ReidentifyMode::Regular { npc: template.npc },
+                        AdvanceMode::Tracking { npc: template.npc },
+                    )
+                };
+                assert_eq!(first, (mode, None, 1_000_000, clock));
                 let later = CorrectionKind::AfterTransition.settings(&template, 412_345, limit);
                 assert_eq!(later.1, Some(412_345));
                 if noisy {
@@ -3976,6 +4010,113 @@ mod tests {
     }
 
     #[test]
+    fn spec11_ordinary_hit_uses_two_timeout_origins() {
+        use bdsp_actions::vision_ops::ocr::{MockOcrEngine, OcrEngine};
+        use std::time::Duration;
+
+        // SPEC-11: 虚拟钟由观察线程推进；到脚本结束时刻，等主线程进入 OCR 阶段再继续。
+        struct FinishSignal(mpsc::Sender<()>);
+        impl crate::ports::AutomationSink for FinishSignal {
+            fn on_event(&self, event: WorkflowEvent) {
+                if matches!(
+                    event,
+                    WorkflowEvent::PhaseChanged {
+                        phase: Phase::Ocr,
+                        ..
+                    }
+                ) {
+                    self.0.send(()).unwrap();
+                }
+            }
+            fn on_log(&self, _: Phase, _: &'static str, _: Option<&RoundKey>, _: String) {}
+        }
+
+        for (first, second, measured, stopped_at) in [
+            (35_000, 39_000, Some(4.0), 39_000),
+            (u64::MAX, u64::MAX, None, 50_000),
+            (15_000, 44_000, Some(29.0), 44_000),
+            (15_000, 46_000, None, 45_000),
+        ] {
+            let h = Harness::new();
+            let hub = Arc::new(LatestFrameHub::new(NonZeroUsize::MIN));
+            let frames: Arc<dyn FrameHub> = hub.clone();
+            let template = h.hub.latest(1).unwrap();
+            let publish = |ms| {
+                let mut frame = (*template).clone();
+                frame.captured_at_ms = ms;
+                frame.frame_seq = ms + 1;
+                frame.frame_id = frame.frame_seq;
+                hub.publish(Arc::new(frame)).unwrap();
+            };
+            publish(0);
+            let (end, on_end) = mpsc::channel();
+            let (joined_phase, on_ocr_phase) = mpsc::channel();
+            let sink = FinishSignal(joined_phase);
+            let on_ocr_phase = Mutex::new(on_ocr_phase);
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                h.now.advance_by(duration);
+                let now = h.now.now_ms();
+                if now == 20_000 {
+                    end.send(()).unwrap();
+                    on_ocr_phase
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap();
+                }
+                publish(now);
+            };
+            let clock = h.now.clone();
+            let engine: Arc<dyn OcrEngine> = Arc::new(MockOcrEngine::new(move |_, _| {
+                let now = clock.now_ms();
+                let text = if now >= second {
+                    "去吧"
+                } else if now >= first {
+                    "出现了！"
+                } else {
+                    ""
+                };
+                Ok((text.into(), 0.99))
+            }));
+            let mut ctx = h.context(&sleep);
+            ctx.sink = &sink;
+            ctx.frame_hub = &frames;
+            ctx.ocr = Some(&engine);
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Once,
+            );
+            run.prepared.first_round.shiny_threshold_sec = Some(1.0);
+            run.prepared.ocr_regions.dialog = Some(RectPx {
+                x: 0,
+                y: 0,
+                w: 32,
+                h: 16,
+            });
+            let provider = Provider::default();
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let mut round = start_search(&runner, &ctx, &key);
+            let (_, observed) = round
+                .with_judgment(|_, start| {
+                    assert_eq!(h.now.now_ms(), 0);
+                    start();
+                    on_end.recv_timeout(Duration::from_secs(3)).unwrap();
+                    assert_eq!(h.now.now_ms(), 20_000);
+                    Ok(true)
+                })
+                .unwrap();
+            assert_eq!(
+                observed.unwrap().ok(),
+                measured,
+                "首段 {first} ms，第二段 {second} ms"
+            );
+            assert_eq!(h.now.now_ms(), stopped_at);
+        }
+    }
+
+    #[test]
     fn spec27_reverse_rechecks_all_three_crops_when_valid_digits_match_nothing() {
         use bdsp_actions::{
             ocr_panels::NotesRegions,
@@ -4731,6 +4872,8 @@ mod tests {
             let mut transition = run.prepared.seed.clone();
             transition.npc = 0;
             transition.capture.region.x = 2;
+            // SPEC-03 / SPEC-04: 显式勾选过场 20 眨，才能验证逃跑后恢复成起点的 7 眨和线性时钟。
+            transition.one_pk_npc = true;
             transition.timeline = TimelineConfig {
                 npc: 0,
                 pokemon_npc: 0,

@@ -689,11 +689,16 @@ impl AutomationContext<'_> {
             by_user,
         });
         let deadline = Instant::now() + Duration::from_secs(5);
-        let ticket = self.slot.request_stop(self.permit, deadline)?;
-        self.sink.on_event(WorkflowEvent::RunReleasing {
-            run_id: run_id.into(),
+        let outcome = self.slot.request_stop(self.permit, deadline).and_then(|ticket| {
+            self.sink.on_event(WorkflowEvent::RunReleasing {
+                run_id: run_id.into(),
+            });
+            ticket.wait_until(deadline)
         });
-        ticket.wait_until(deadline)
+        // SPEC-LOCK: 所有保护与停机排空均已结束，必须在 RunStopped 对外可见前释放任务预留；
+        // 否则玩家或前端看到 run.stopped / app.activity 空闲后立刻重新接管会偶发 CONTROLLER_BUSY。
+        self.controller.release_automation_reservation();
+        outcome
     }
 }
 

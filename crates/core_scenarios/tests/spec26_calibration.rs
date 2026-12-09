@@ -1,0 +1,168 @@
+//! SPEC-26：前端按钮测试与真实定点任务共用保存载荷，防止写回字段与启动读值再次分离。
+#[allow(dead_code)]
+#[path = "hunt/replay.rs"]
+mod replay;
+
+use arbiter::Clock;
+use bdsp_rng::{
+    generator::{Lead, ScanRange, StaticRequest, TrainerProfile, generate_static},
+    species::encounter,
+};
+use controller_port::SwitchButton;
+use replay::{Replay, corpus, golden_seed};
+use serde_json::{Value, json};
+use std::sync::mpsc;
+use vision_ops::ocr::OcrPath;
+
+#[test]
+fn managed_starter_freezes_the_applied_threshold_on_launch() {
+    let samples: Value =
+        serde_json::from_str(include_str!("fixtures/shiny-calibration.json")).unwrap();
+    let sample = &samples[1];
+    let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+    // 普通模板快照已释放，发布新帧作为托管模板的明确来源。
+    replay.frame(2, 0);
+    let snapshot = replay.request("devices.captureSnapshot", json!({}));
+    let rect = json!({"x":0,"y":0,"w":16,"h":16});
+    let draft = replay.request(
+        "config.captureTemplate",
+        json!({"configId":"config_starter.json",
+        "rect":rect,"frameId":snapshot["frameId"],"sourceId":snapshot["sourceId"]}),
+    );
+    replay.request(
+        "config.saveSeed",
+        json!({"mode":"update","templateDraftId":draft["draftId"],
+        "config":{"id":"config_starter.json","kind":"starter","roi":rect,"threshold":0.9,"npc":0}}),
+    );
+    replay.request("devices.releaseSnapshot", json!({}));
+
+    let mut config = replay.request("hunt.getConfig", json!({}));
+    config["target"]["species"] = json!(387);
+    config["starterAuto"] = sample["starterAuto"].clone();
+    config["start"] = json!("capture");
+    // 用真实保存命令先装入旧值，再应用前端测试中使用的托管建议值。
+    for version in ["before", "after"] {
+        for (field, value) in sample[version].as_object().unwrap() {
+            config[field] = value.clone();
+        }
+        replay.request(
+            "hunt.saveConfig",
+            json!({"config":config,"delayUpdates":[]}),
+        );
+    }
+    let saved = replay.request("hunt.getConfig", json!({}));
+    assert_eq!(
+        saved["shinyThresholdSec"].as_f64(),
+        sample["after"]["shinyThresholdSec"].as_f64()
+    );
+    let started = replay.request("hunt.start", json!({"config":saved}));
+    let round = replay.event("round.started", |event| {
+        event["summary"]["runId"] == started["runId"]
+    });
+    assert_eq!(
+        round["summary"]["frozen"]["shinyThresholdSec"].as_f64(),
+        sample["after"]["starterShinyThresholdSec"].as_f64()
+    );
+    replay.request("task.stop", json!({"runId":started["runId"]}));
+    replay.event("run.stopped", |event| {
+        event["report"]["runId"] == started["runId"]
+    });
+    replay.shutdown();
+}
+
+#[test]
+fn custom_starter_task_judges_using_the_applied_calibration_threshold() {
+    let samples: Value =
+        serde_json::from_str(include_str!("fixtures/shiny-calibration.json")).unwrap();
+    let sample = &samples[0];
+    let species = 387;
+    let corpus = corpus();
+    let profile = TrainerProfile::default();
+    let target = generate_static(
+        &StaticRequest {
+            seed: golden_seed(&corpus),
+            range: ScanRange {
+                initial_adv: 60,
+                extra_adv: 0,
+                offset: 0,
+            },
+            encounter: *encounter(species, profile.version).unwrap(),
+            profile,
+            lead: Lead::None,
+        },
+        &[],
+        None,
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
+
+    // 同一对话间隔用旧配置和应用后配置各跑一轮，确认改变的是实际判闪决策。
+    for (thresholds, outcome) in [("before", "shiny"), ("after", "notShiny")] {
+        let (text_read, reads) = mpsc::channel();
+        let mut replay = Replay::new(
+            move |image, path, _| {
+                let text = match (path, image.bytes()[0]) {
+                    (OcrPath::DetRec, 140) if image.width() == 10 => "去吧",
+                    (OcrPath::DetRec, 127) => "战斗",
+                    _ => "",
+                };
+                if !text.is_empty() {
+                    text_read.send(text).unwrap();
+                }
+                text.into()
+            },
+            |_| {},
+        );
+        let mut config = json!({
+            "target":{"species":species,"groups":[{"ivMin":target.ivs,"ivMax":target.ivs}]},
+            "seedConfigId":"config_hunt_replay.json","range":64,"maxWait":1000,
+            "start":"capture","loop":{"kind":"once"},"starterAuto":sample["starterAuto"],
+            "delay":{"strategy":"fixed","base":0,"nextEstimate":0,"window":5},
+            "scripts":{"shiny":"shiny.txt"},"autoRecordOnShiny":false
+        });
+        for (field, value) in sample[thresholds].as_object().unwrap() {
+            config[field] = value.clone();
+        }
+        replay.request(
+            "hunt.saveConfig",
+            json!({"config":config,"delayUpdates":[]}),
+        );
+        let saved = replay.request("hunt.getConfig", json!({}));
+        assert_eq!(
+            saved["shinyThresholdSec"].as_f64(),
+            sample[thresholds]["shinyThresholdSec"].as_f64()
+        );
+        assert_eq!(
+            saved["starterShinyThresholdSec"].as_f64(),
+            sample[thresholds]["starterShinyThresholdSec"].as_f64()
+        );
+        let started = replay.request("hunt.start", json!({"config":saved}));
+        let round = replay.event("round.started", |_| true);
+        assert_eq!(
+            round["summary"]["frozen"]["shinyThresholdSec"].as_f64(),
+            sample[thresholds]["shinyThresholdSec"].as_f64()
+        );
+        let anchor = replay.capture(1, &corpus);
+        let progress = replay.event("progress", |event| event["progress"]["etaMs"].is_number());
+        let eta = progress["progress"]["etaMs"].as_f64().unwrap();
+        let before = replay.reports().len();
+        replay.clock.tick_to(anchor + eta.ceil() as u64);
+        replay.release_after(before, |r| r.buttons == [SwitchButton::A]);
+        replay.event("phase", |event| event["label"] == "读取撞闪结果");
+        replay.clock.observed_reads(3);
+        let first = replay.clock.now_ms() + 20;
+        replay.frame(first, 4);
+        assert_eq!(reads.recv_timeout(replay::WAIT).unwrap(), "去吧");
+        replay.clock.observed_reads(3);
+        replay.frame(first + sample["measuredMs"].as_u64().unwrap(), 5);
+        assert_eq!(reads.recv_timeout(replay::WAIT).unwrap(), "战斗");
+        let stop = replay.event("run.stopped", |_| true);
+        let records = replay.request("records.rounds", json!({"runId":started["runId"]}));
+        assert_eq!(
+            records[0]["outcome"], outcome,
+            "{thresholds}: {stop}; {records}"
+        );
+        replay.shutdown();
+    }
+}

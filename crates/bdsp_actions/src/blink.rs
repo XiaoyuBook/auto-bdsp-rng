@@ -62,7 +62,7 @@ impl EyeTemplate {
 pub struct BlinkCaptureConfig {
     /// 搜索区是原始帧中的像素矩形。
     pub region: Rect,
-    /// 严格小于此 NCC 分数才可能判为闭眼，建议从 `0.9` 起调。
+    /// 无单位 NCC 阈值，配置范围为 [0, 1]。只有分数严格低于此值才可能判为闭眼。
     pub threshold: f64,
     pub entry: BlinkEntryMode,
     /// 从入口起允许采集的总毫秒数，包含等待最后一眨结束的时长。
@@ -167,7 +167,8 @@ impl BlinkCapture<'_> {
         count: usize,
         mut on_event: impl FnMut(BlinkEvent),
     ) -> Result<(BlinkTracker, f64), BlinkActionError> {
-        if !(-1.0..=1.0).contains(&self.config.threshold)
+        // SPEC-15: 动作接收含端点的已保存阈值。空识别区间仍采帧，只会一直没有新眨眼。
+        if !(0.0..=1.0).contains(&self.config.threshold)
             || self.config.timeout_ms == 0
             || count == 0
         {

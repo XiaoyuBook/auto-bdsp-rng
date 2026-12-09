@@ -1,0 +1,15 @@
+[
+  {
+    "starterAuto": false,
+    "intervalMs": 4000,
+    "measuredMs": 4500,
+    "before": { "shinyThresholdSec": 4, "starterShinyThresholdSec": 8 },
+    "after": { "shinyThresholdSec": 4.8, "starterShinyThresholdSec": 8 }
+  },
+  {
+    "starterAuto": true,
+    "intervalMs": 5001,
+    "before": { "shinyThresholdSec": 4, "starterShinyThresholdSec": 5 },
+    "after": { "shinyThresholdSec": 4, "starterShinyThresholdSec": 6.0012 }
+  }
+]

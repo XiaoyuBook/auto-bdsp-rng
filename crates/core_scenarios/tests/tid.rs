@@ -16,7 +16,8 @@ use arbiter::{Clock, VirtualClock};
 use bdsp_core_gateway::{CoreGateway, GatewayEventEnvelope, GatewayOptions, VIRTUAL_EASYCON_PORT};
 use bdsp_rng::{SeedPair64, Xorshift128};
 use controller_port::{
-    ControllerPort, ManualChannelState, MockEasyConTransport, SwitchButton, SwitchReport,
+    ControllerError, ControllerPort, ManualChannelState, MockEasyConTransport, SwitchButton,
+    SwitchReport,
 };
 use serde_json::{Value, json};
 use video_hub::{
@@ -226,6 +227,7 @@ struct Driver {
     seed_script_fence: usize,
     eta_ms: Option<u64>,
     wait_entered: bool,
+    handoff_crossed: bool,
 }
 
 impl Driver {
@@ -244,34 +246,25 @@ impl Driver {
                         assert!(clock.advance_by(Duration::from_secs(60)));
                     }
                     if self.phase == "waitTrigger" && self.scenario == Scenario::SlowHandoff {
-                        self.port
-                            .manual_channel()
-                            .set_state(ManualChannelState::Enabled)
-                            .unwrap();
-                        let gate = self.transport.block_next_write_completion();
-                        let port = self.port.clone();
-                        let pending = thread::spawn(move || port.send_neutral());
-                        let mut states = self.port.subscribe_output();
-                        assert!(gate.wait_until_entered(Instant::now() + TIMEOUT));
+                        self.handoff_crossed = false;
+                        // SPEC-LOCK: 自动 TID 倒计时无动作租约时仍持有任务预留，禁止外部启用手动或发归中。
+                        assert_eq!(
+                            self.port
+                                .manual_channel()
+                                .set_state(ManualChannelState::Enabled),
+                            Err(ControllerError::Busy)
+                        );
+                        assert!(matches!(
+                            self.port.send_neutral(),
+                            controller_port::NeutralReceipt::Failed {
+                                error: ControllerError::Busy,
+                                ..
+                            }
+                        ));
+                    }
+                    if self.phase == "naming" && self.scenario == Scenario::SlowHandoff {
                         self.observations.lock().unwrap().writes_at_prepare =
                             Some(self.transport.writes().len());
-                        let clock = Arc::clone(clock);
-                        thread::spawn(move || {
-                            let deadline = Instant::now() + TIMEOUT;
-                            loop {
-                                let state =
-                                    states.next_until(deadline).expect("取名接管未封存手动输入");
-                                if state.manual_state == ManualChannelState::Standby {
-                                    break;
-                                }
-                            }
-                            assert!(clock.advance_by(Duration::from_secs(60)));
-                            gate.release();
-                            assert!(matches!(
-                                pending.join().unwrap(),
-                                controller_port::NeutralReceipt::SerialWrite { .. }
-                            ));
-                        });
                     }
                 }
                 Some("capture.progress") if event["done"] == 0 => {
@@ -308,6 +301,16 @@ impl Driver {
             }
         }
         if precise {
+            // SPEC-14: 取名脚本在 `acquire_neutral()` 拿到租约后、发出首键前仍需复核同一时钟；
+            // 即使交接阶段跨过目标帧，也必须静默释放租约且在取名窗口内发送 0 字节。
+            if self.phase == "naming"
+                && self.scenario == Scenario::SlowHandoff
+                && self.port.output().lease_active
+                && !self.handoff_crossed
+            {
+                self.handoff_crossed = true;
+                assert!(clock.advance_by(Duration::from_secs(60)));
+            }
             return;
         }
         match self.phase.as_str() {
@@ -499,6 +502,7 @@ A 100
             seed_script_fence: 0,
             eta_ms: None,
             wait_entered: false,
+            handoff_crossed: false,
         });
         let events = core.subscribe_events();
         Self {

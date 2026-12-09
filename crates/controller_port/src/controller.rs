@@ -32,8 +32,19 @@ pub struct ControllerOutput {
     pub hard_fence_epoch: u64,
     /// 已保留独占控制权，包含接管归中和有界释放期间。
     pub lease_active: bool,
+    /// 已为自动任务预留控制器。覆盖准备、动作之间的空档和停机收尾，仅供宿主仲裁。
+    #[serde(skip)]
+    #[cfg_attr(feature = "specta", specta(skip))]
+    pub automation_reserved: bool,
     /// 最新成功写入的报告。断开后为全中立。
     pub report: SwitchReport,
+}
+
+impl ControllerOutput {
+    /// 返回手动输入是否因任务预留或动作租约而不可用。连接状态须另外检查。
+    pub fn input_locked(&self) -> bool {
+        self.automation_reserved || self.lease_active
+    }
 }
 
 /// 已写出的手动状态变化，按串口发送次序发布。`edge.observed_at_ms` 保留输入源的原始单调时间。
@@ -75,7 +86,33 @@ impl ControllerOutputSubscription {
 /// 生产手柄入口。克隆共享一条独占串口线程及其仲裁状态，使用同一连接代数。
 #[derive(Clone)]
 pub struct ControllerPort {
+    reservation: Option<Arc<AutomationReservation>>,
     handle: Arc<Handle>,
+}
+
+struct AutomationReservation {
+    handle: Arc<Handle>,
+    token: LeaseToken,
+}
+
+impl AutomationReservation {
+    fn release(&self) {
+        let shared = &self.handle.shared;
+        let mut state = shared.state.lock().unwrap();
+        if state.automation_reservation == Some(self.token) {
+            // SPEC-LOCK: 收尾后也不恢复原有按住状态，必须由玩家重新启用手动控制。
+            state.automation_reservation = None;
+            state.output.automation_reserved = false;
+            state.bump_revision();
+            shared.changed.notify_all();
+        }
+    }
+}
+
+impl Drop for AutomationReservation {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 impl Default for ControllerPort {
@@ -94,6 +131,7 @@ impl ControllerPort {
             .spawn(move || worker.run())
             .expect("无法启动伊机控串口线程");
         Self {
+            reservation: None,
             handle: Arc::new(Handle { shared }),
         }
     }
@@ -205,12 +243,63 @@ impl ControllerPort {
         ManualChannel { port: self.clone() }
     }
 
+    /// 为一次自动任务预留 `expected_generation`（连接代数），封存未发送的手动边沿并按需归中。
+    /// 返回的句柄及其克隆可在原连接上获取动作租约，最后一份释放预留但不启用手动。
+    /// 已占用返回 `Busy`，未连接或换代返回 `ControllerLost`，串口归中失败则撤销预留并返回错误。
+    pub fn reserve_for_automation(
+        &self,
+        expected_generation: u64,
+    ) -> Result<Self, ControllerError> {
+        let shared = &self.handle.shared;
+        let mut state = shared.state.lock().unwrap();
+        let generation = state.connected_generation()?;
+        if generation != expected_generation {
+            return Err(ControllerError::ControllerLost);
+        }
+        if self.reservation.is_some() || state.output.input_locked() {
+            return Err(ControllerError::Busy);
+        }
+        // SPEC-LOCK: 准备、搜索、倒计时和脚本间隔都可能无动作租约，必须在同一仲裁锁内持续封住手动串口入口。
+        state.fence_manual();
+        state.output.manual_state = ManualChannelState::Standby;
+        state.next_lease_id += 1;
+        let token = LeaseToken {
+            connection_generation: generation,
+            lease_id: state.next_lease_id,
+        };
+        state.automation_reservation = Some(token);
+        state.output.automation_reserved = true;
+        state.bump_revision();
+        shared.changed.notify_all();
+        let reservation = Arc::new(AutomationReservation {
+            handle: Arc::clone(&self.handle),
+            token,
+        });
+        if state.in_flight_ops != 0 || state.output.report != SwitchReport::NEUTRAL {
+            shared.enqueue_and_wait(state, generation, Operation::Neutral(None))?;
+        }
+        Ok(Self {
+            handle: Arc::clone(&self.handle),
+            reservation: Some(reservation),
+        })
+    }
+
+    /// 主动释放当前任务句柄持有的自动任务预留；未持有或已释放时为无操作。
+    /// 仅解除任务级锁定并递增输出修订号，不恢复手动通道，也不发送额外串口报文。
+    pub fn release_automation_reservation(&self) {
+        if let Some(reservation) = &self.reservation {
+            reservation.release();
+        }
+    }
+
     /// 请求高优先级控制权。在仲裁锁内切待机、丢弃未开始写入的手动边沿并排入归中。
-    /// 已开始的写保留原顺序。归中写成功后返回租约，无连接返回 `ControllerLost`，已有持有者返回 `Busy`。
+    /// 已开始的写保留原顺序。归中写成功后返回租约，无连接或任务句柄换代返回 `ControllerLost`。
+    /// 已有动作持有者或任务预留不属于本句柄时返回 `Busy`。
     pub fn acquire(&self) -> Result<ControllerLease, ControllerError> {
         let shared = &self.handle.shared;
         let mut state = shared.state.lock().unwrap();
         let generation = state.connected_generation()?;
+        state.check_automation_reservation(self.reservation.as_deref())?;
         let owner = state.reserve(generation)?;
         shared.enqueue_and_wait(state, generation, Operation::Neutral(None))?;
         Ok(ControllerLease {
@@ -220,7 +309,7 @@ impl ControllerPort {
     }
 
     /// 等待既有写入完成，只在同代、已中立且队列空闲时无报文接管。
-    /// 连线丢失返回 `ControllerLost`，非中立返回 `Busy`，写入超时返回 `TimedOut`。
+    /// 连线丢失返回 `ControllerLost`，非中立或其他持有者已预留时返回 `Busy`，写入超时返回 `TimedOut`。
     pub fn acquire_neutral(&self) -> Result<ControllerLease, ControllerError> {
         let shared = &self.handle.shared;
         let mut state = shared.state.lock().unwrap();
@@ -230,6 +319,7 @@ impl ControllerPort {
             if state.connected_generation()? != generation {
                 return Err(ControllerError::ControllerLost);
             }
+            state.check_automation_reservation(self.reservation.as_deref())?;
             if state.owner.is_some() {
                 return Err(ControllerError::Busy);
             }
@@ -259,14 +349,16 @@ impl ControllerPort {
         }
     }
 
-    /// 无独占租约时清空手动按住状态、封存旧手动输入，并同步等待归中回执。
+    /// 无动作租约时清空手动按住状态、封存旧手动输入，并同步等待归中回执。
     /// SPEC-29 的归中回执晚于先前已开始且成功的写所发布的手动边沿。
-    /// 掉线、写失败或已有持有者时返回 `Failed`；持有者应调用自己的 `neutral_keep_lease()`。
+    /// 掉线、写失败、已有动作持有者或任务预留不属于本句柄时返回 `Failed`；
+    /// 动作持有者应调用自己的 `neutral_keep_lease()`。
     pub fn send_neutral(&self) -> NeutralReceipt {
         let shared = &self.handle.shared;
         let mut state = shared.state.lock().unwrap();
         let generation = state.output.connection_generation;
         let result = state.connected_generation().and_then(|_| {
+            state.check_automation_reservation(self.reservation.as_deref())?;
             if state.owner.is_some() {
                 return Err(ControllerError::Busy);
             }
@@ -288,13 +380,13 @@ impl ManualChannel {
     /// 设置手动状态。进入待机或关闭会清空此前排队及已按住的状态，并在串口线程请求归中。
     /// 归中接到已开始的写之后。重复相同状态没有额外报文。
     /// 宿主进入待机或显式抑制时调用；全局键盘可跨窗口持续按住。归中完成可通过输出订阅观察。
-    /// 有独占租约时禁止启用。断开时禁止启用，其余状态仅更新本地状态。
+    /// 有任务预留或动作租约时禁止启用。断开时禁止启用，其余状态仅更新本地状态。
     pub fn set_state(&self, target: ManualChannelState) -> Result<(), ControllerError> {
         let shared = &self.port.handle.shared;
         let mut state = shared.state.lock().unwrap();
         if target == ManualChannelState::Enabled {
             state.connected_generation()?;
-            if state.owner.is_some() {
+            if state.output.input_locked() {
                 return Err(ControllerError::Busy);
             }
         }
@@ -307,8 +399,9 @@ impl ManualChannel {
         }
         state.output.manual_state = target;
         state.bump_revision();
+        // SPEC-LOCK: 任务期间关浮窗只改手动状态，不能发归中覆盖任务自己的控制器报告。
         if target != ManualChannelState::Enabled
-            && state.owner.is_none()
+            && !state.output.input_locked()
             && let Ok(generation) = state.connected_generation()
         {
             state.jobs.push_back(Job::Run {
@@ -382,7 +475,7 @@ impl ManualChannel {
             return Ok(false);
         }
         state.last_edge_seq = Some(edge.edge_seq);
-        if state.owner.is_some() || state.output.manual_state != ManualChannelState::Enabled {
+        if state.output.input_locked() || state.output.manual_state != ManualChannelState::Enabled {
             return Ok(false);
         }
         let changed = apply_edge(&mut state.manual_report, edge.change);
@@ -692,6 +785,7 @@ struct State {
     last_edge_seq: Option<u64>,
     next_lease_id: u64,
     owner: Option<Arc<LeaseState>>,
+    automation_reservation: Option<LeaseToken>,
     in_flight_ops: usize,
     jobs: VecDeque<Job>,
     manual_taps: Vec<mpsc::Sender<ManualTap>>,
@@ -708,6 +802,7 @@ impl Default for State {
                 manual_epoch: 0,
                 hard_fence_epoch: 0,
                 lease_active: false,
+                automation_reserved: false,
                 report: SwitchReport::NEUTRAL,
             },
             revision: 0,
@@ -717,6 +812,7 @@ impl Default for State {
             last_edge_seq: None,
             next_lease_id: 0,
             owner: None,
+            automation_reservation: None,
             in_flight_ops: 0,
             jobs: VecDeque::new(),
             manual_taps: Vec::new(),
@@ -783,6 +879,22 @@ impl State {
         self.output.lease_active = true;
         self.bump_revision();
         Ok(owner)
+    }
+
+    fn check_automation_reservation(
+        &self,
+        reservation: Option<&AutomationReservation>,
+    ) -> Result<(), ControllerError> {
+        if let Some(reservation) = reservation {
+            // SPEC-LOCK: 换代后的手柄仍等任务收尾，但旧任务不得向新连接发送保活或停机按键。
+            if reservation.token.connection_generation != self.output.connection_generation {
+                return Err(ControllerError::ControllerLost);
+            }
+        }
+        if reservation.map(|reservation| reservation.token) != self.automation_reservation {
+            return Err(ControllerError::Busy);
+        }
+        Ok(())
     }
 
     fn connected_generation(&self) -> Result<u64, ControllerError> {
@@ -906,6 +1018,7 @@ impl State {
         self.output.connection_generation += 1;
         self.output.baud_rate = None;
         self.output.manual_state = ManualChannelState::Closed;
+        // SPEC-LOCK: 连接换代只撤销旧动作租约，任务收尾前仍不准手动接管新连接。
         self.output.lease_active = false;
         self.output.report = SwitchReport::NEUTRAL;
         self.last_edge_seq = None;

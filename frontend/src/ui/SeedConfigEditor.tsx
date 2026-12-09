@@ -254,10 +254,11 @@ function SeedEditCard({ testId }: { testId: string }) {
           <div className="eye-row">
             <div className="eye-k">匹配阈值<small>分数不低于它才算看到眼睛</small></div>
             <div className="eye-v grow">
-              <input type="range" min={0.5} max={0.99} step={0.01} value={c.threshold} onChange={(ev) => updateSeedEdit({ threshold: +ev.target.value })} aria-label="匹配阈值滑块" style={{ flex: 1, minWidth: 80 }} />
+              {/* SPEC-15: 两种控件均允许完整配置范围，闭眼检测的下界不会限制阈值编辑。 */}
+            <input type="range" min={0} max={1} step={0.01} value={c.threshold} onChange={(ev) => updateSeedEdit({ threshold: +ev.target.value })} aria-label="匹配阈值滑块" style={{ flex: 1, minWidth: 80 }} />
               {thChanged && <span className="tag link">已改</span>}
             </div>
-            <NumInput value={c.threshold} min={0.5} max={0.99} step={0.01} onChange={(v) => updateSeedEdit({ threshold: Math.round(v * 100) / 100 })} width={84} aria-label="匹配阈值" data-testid="seed-threshold" />
+            <NumInput value={c.threshold} min={0} max={1} step={0.01} onChange={(v) => updateSeedEdit({ threshold: Math.round(v * 100) / 100 })} width={84} aria-label="匹配阈值" data-testid="seed-threshold" />
           </div>
         </div>
         {previewError && <div className="callout warn" role="alert">{previewError}</div>}

@@ -126,6 +126,7 @@ impl BlinkTracker {
         }
         self.last_sample_sec = timestamp_sec;
         let player = self.mode == BlinkMode::Player;
+        // SPEC-15: Project_Xs 对两类模板用不同的逐帧下界。分数严格落在两界之间才计眨，空区间不计眨。
         let low = if player { 0.01 } else { 0.4 };
         let mut progress = None;
         if low < match_score && match_score < self.threshold {

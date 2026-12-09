@@ -617,6 +617,73 @@ fn takeover_discards_queued_edges_and_manual_stays_in_standby() {
 }
 
 #[test]
+fn automation_reservation_spans_action_gaps_and_connection_changes() {
+    use SwitchButton::{A, Home, L};
+    for initial in [ManualChannelState::Closed, ManualChannelState::Enabled] {
+        for reconnect in [false, true] {
+            let (port, mock, mut generation) = connected();
+            let manual = port.manual_channel();
+            manual.set_state(initial).unwrap();
+            let run = port.reserve_for_automation(generation).unwrap();
+            let block_manual = |generation, seq| {
+                // SPEC-LOCK: 手动开窗和恢复都走同一启用门禁，活动控制器代数也不能绕过它。
+                assert_eq!(
+                    manual.set_state(ManualChannelState::Enabled),
+                    Err(ControllerError::Busy)
+                );
+                assert!(!manual.submit(button(generation, seq, A, true)).unwrap());
+                assert!(matches!(port.acquire_neutral(), Err(ControllerError::Busy)));
+            };
+            block_manual(generation, 1);
+            let before_actions = mock.reports().len();
+            for (index, key) in [L, Home].into_iter().enumerate() {
+                let action = run.acquire_neutral().unwrap();
+                action.send_report(report(&[key])).unwrap();
+                action.send_report(SwitchReport::NEUTRAL).unwrap();
+                action.release_neutral().unwrap();
+                assert!(!port.output().lease_active);
+                assert!(port.output().automation_reserved);
+                block_manual(generation, index as u64 + 2);
+            }
+            assert_eq!(
+                mock.reports()[before_actions..],
+                [
+                    report(&[L]),
+                    SwitchReport::NEUTRAL,
+                    report(&[Home]),
+                    SwitchReport::NEUTRAL
+                ]
+            );
+            let serial = if reconnect {
+                let replacement = MockEasyConTransport::new();
+                generation = port
+                    .connect_with("COM18", Box::new(replacement.clone()))
+                    .unwrap();
+                assert!(matches!(
+                    run.acquire(),
+                    Err(ControllerError::ControllerLost)
+                ));
+                block_manual(generation, 4);
+                replacement
+            } else {
+                mock
+            };
+            let held_through_cleanup = run.clone();
+            drop(run);
+            block_manual(generation, 5);
+            drop(held_through_cleanup);
+            assert!(!port.output().automation_reserved);
+            assert!(!manual.submit(button(generation, 6, A, true)).unwrap());
+            let before_manual = serial.reports().len();
+            manual.set_state(ManualChannelState::Enabled).unwrap();
+            assert!(manual.submit(button(generation, 7, A, true)).unwrap());
+            assert!(serial.wait_for_reports(before_manual + 1, limit()));
+            assert_eq!(serial.reports()[before_manual..], [report(&[A])]);
+        }
+    }
+}
+
+#[test]
 fn interleaved_buttons_hat_and_sticks_are_released_on_standby() {
     use SwitchButton::{A, B};
     let (port, mock, generation) = connected();

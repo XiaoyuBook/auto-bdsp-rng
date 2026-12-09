@@ -430,9 +430,9 @@ export function OcrPage() {
   const applyCalibration = () => {
     if (!calibration) return;
     return act('shiny-apply', '请重新应用建议阈值。', async () => {
-      // SPEC-26: 按本次实测的模式写入原精度秒数，保留确认时其他已保存的设置。
+      // SPEC-26: 自定义御三家脚本读取普通阈值。按应用时的托管开关保存原精度秒数，校准关键词只用于识别。
       const config = await api().request('hunt.getConfig', {});
-      const key = calibration.mode === 'starter' ? 'starterShinyThresholdSec' : 'shinyThresholdSec';
+      const key = config.starterAuto ? 'starterShinyThresholdSec' : 'shinyThresholdSec';
       await api().request('hunt.saveConfig', { config: { ...config, [key]: calibration.suggestedThresholdSec }, delayUpdates: [] });
       setCalibration(null);
       toast('已更新定点判闪阈值', 'good');

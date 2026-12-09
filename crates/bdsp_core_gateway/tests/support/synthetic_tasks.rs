@@ -7,7 +7,7 @@ use std::{
 use bdsp_core_gateway::{
     CoreGateway, GatewayEventEnvelope, GatewayOptions, SYNTHETIC_VIDEO_ID, VIRTUAL_EASYCON_PORT,
 };
-use controller_port::{SwitchButton, SwitchReport};
+use controller_port::{ControllerError, ManualChannelState, SwitchButton, SwitchReport};
 use serde_json::{Value, json};
 
 pub fn options(root: &std::path::Path, scenario: &str) -> GatewayOptions {
@@ -128,7 +128,17 @@ pub fn replay(core: &CoreGateway, scenario: &str, request: impl Fn(&str, Value) 
             assert_eq!(request("tid.preflight", request_with_legacy_ocr), check);
         }
     }
+    // SPEC-LOCK: 三类任务都要接管此前已启用的浮窗，并拒绝同一入口再次启用。
+    let port = core.controller_port();
+    let manual = port.manual_channel();
+    manual.set_state(ManualChannelState::Enabled).unwrap();
     let started = request(&format!("{task}.start"), payload);
+    assert!(port.output().automation_reserved);
+    assert_eq!(
+        manual.set_state(ManualChannelState::Enabled),
+        Err(ControllerError::Busy)
+    );
+    assert_ne!(port.output().manual_state, ManualChannelState::Enabled);
     let run = started["runId"]
         .as_str()
         .filter(|id| !id.is_empty())
@@ -189,6 +199,19 @@ pub fn replay(core: &CoreGateway, scenario: &str, request: impl Fn(&str, Value) 
         e["type"] == "run.stopped" && e["report"]["runId"] == run
     });
     assert_eq!(stopped["report"]["runId"], run);
+    // SPEC-LOCK: 终态事件可能先于工作线程退场，等预留释放后才允许玩家主动接管。
+    let mut controller = port.subscribe_output();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let output = controller
+            .next_until(deadline)
+            .expect("等待自动任务释放手柄");
+        assert_ne!(output.manual_state, ManualChannelState::Enabled);
+        if !output.automation_reserved {
+            break;
+        }
+    }
+    manual.set_state(ManualChannelState::Enabled).unwrap();
     let record = request("records.rounds", json!({"runId":run}));
     let records = record.as_array().unwrap();
     assert_eq!(records.len(), 1, "{record}");

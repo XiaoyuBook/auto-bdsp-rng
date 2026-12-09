@@ -35,6 +35,7 @@ use bdsp_config_store::{
 };
 use bdsp_ledger::{Phase, RoundKey, RoundOutcome, StopCode, StopReport, TaskKind};
 use bdsp_rng::{SeedPair64, blink::TimelineConfig, generator::TrainerProfile};
+use controller_port::ControllerPort;
 use ecs_assets::ScriptBundle;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -54,7 +55,7 @@ pub(crate) struct AutomationState {
     edit: Mutex<()>,
     delay: OnceLock<Mutex<DelayStore>>,
     delay_init: Mutex<()>,
-    active: Mutex<Option<RunPermit>>,
+    active: Mutex<Option<(RunPermit, TaskKind)>>,
     last_preparing: Mutex<Option<String>>,
     last_stopping: Mutex<Option<String>>,
 }
@@ -599,6 +600,11 @@ impl CoreGateway {
         }
         require_ready(&result)?;
         self.require_idle_automation()?;
+        // SPEC-LOCK: 在准入前封住手动串口入口，配置冻结等准备步骤也属于控制器独占窗口。
+        let controller = self
+            .controller
+            .reserve_for_automation(devices.generation.controller)
+            .map_err(error)?;
         let permit = admission(preflight::prepare_hunt(
             &context,
             &self.arbiter,
@@ -636,13 +642,17 @@ impl CoreGateway {
             HuntRunFrozen::new(&effective_hunt_config(committed), prepared).map_err(error)
         })();
         match prepared {
-            Ok(frozen) => {
-                self.launch_automation(permit, devices.generation, info, move |gateway, context| {
+            Ok(frozen) => self.launch_automation(
+                permit,
+                devices.generation,
+                controller,
+                info,
+                move |gateway, context| {
                     let store = gateway.delay_store().map_err(WorkflowFailure::script)?;
                     let provider = StoreRoundConfigProvider::new(&gateway.config, store);
                     HuntRunner::new(frozen, &provider).run(context).map(|_| ())
-                })
-            }
+                },
+            ),
             Err(err) => {
                 self.drain_automation_permit(&permit);
                 Err(err)
@@ -677,6 +687,11 @@ impl CoreGateway {
         }
         require_ready(&result)?;
         self.require_idle_automation()?;
+        // SPEC-LOCK: 在准入前封住手动串口入口，配置冻结等准备步骤也属于控制器独占窗口。
+        let controller = self
+            .controller
+            .reserve_for_automation(devices.generation.controller)
+            .map_err(error)?;
         let permit = admission(preflight::prepare_tid(
             &context,
             &self.arbiter,
@@ -706,11 +721,13 @@ impl CoreGateway {
             .map_err(error)
         })();
         match prepared {
-            Ok(frozen) => {
-                self.launch_automation(permit, devices.generation, info, move |_, context| {
-                    TidRunner.run(context, &frozen).map(|_| ())
-                })
-            }
+            Ok(frozen) => self.launch_automation(
+                permit,
+                devices.generation,
+                controller,
+                info,
+                move |_, context| TidRunner.run(context, &frozen).map(|_| ()),
+            ),
             Err(err) => {
                 self.drain_automation_permit(&permit);
                 Err(err)
@@ -792,6 +809,7 @@ impl CoreGateway {
         &self,
         permit: RunPermit,
         generation: DeviceGeneration,
+        controller: ControllerPort,
         info: RunInfo,
         run: impl FnOnce(&CoreGateway, &AutomationContext<'_>) -> Result<(), WorkflowFailure>
         + Send
@@ -804,6 +822,7 @@ impl CoreGateway {
         let id = permit.run_id().to_owned();
         let gateway = self.clone();
         let worker_permit = permit.clone();
+        let worker_controller = controller.clone();
         let (begin, starting) = std::sync::mpsc::sync_channel(1);
         if let Err(err) = self.spawn("automation-run", move || {
             // 先让前端收到 Preparing，再开始运行，确保立即停止也能关联同一次任务。
@@ -820,7 +839,7 @@ impl CoreGateway {
                 frame_hub: &frames,
                 video_generation: &generation_now,
                 expected_video_gen: generation.video,
-                controller: &gateway.controller,
+                controller: &worker_controller,
                 expected_controller_gen: generation.controller,
                 ocr: gateway.ocr.as_ref(),
                 ledger: &gateway.ledger,
@@ -834,6 +853,8 @@ impl CoreGateway {
                     .automation_failed(&context, WorkflowFailure::script("自动化工作线程异常终止")),
             }
             gateway.drain_automation_permit(&worker_permit);
+            // SPEC-LOCK: 保活、保护和停机排空均已完成，才能允许玩家重新接管。
+            drop(worker_controller);
             gateway.automation.active.lock().unwrap().take();
             gateway.sync_activity();
         }) {
@@ -843,7 +864,7 @@ impl CoreGateway {
         }
         {
             let mut active = self.automation.active.lock().unwrap();
-            *active = Some(permit);
+            *active = Some((permit, info.kind));
             self.on_event(WorkflowEvent::RunPreparing {
                 run_id: id.clone(),
                 kind: info.kind,
@@ -933,6 +954,15 @@ impl CoreGateway {
         });
     }
 
+    pub(crate) fn automation_kind(&self) -> Option<TaskKind> {
+        self.automation
+            .active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, kind)| *kind)
+    }
+
     pub(crate) fn automation_active(&self) -> bool {
         self.automation.active.lock().unwrap().is_some()
     }
@@ -942,7 +972,13 @@ impl CoreGateway {
     }
 
     fn stop_automation(&self, id: Option<&str>) {
-        let permit = self.automation.active.lock().unwrap().clone();
+        let permit = self
+            .automation
+            .active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(permit, _)| permit.clone());
         if let Some(permit) = permit.filter(|permit| id.is_none_or(|id| permit.run_id() == id)) {
             self.on_event(WorkflowEvent::RunStopping {
                 run_id: permit.run_id().to_owned(),

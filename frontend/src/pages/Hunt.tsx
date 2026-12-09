@@ -1,6 +1,6 @@
 import { errorText } from '../lib/frames';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { HuntConfig, HuntDelayUpdate, HuntScriptSlot, HuntSyncMode, PreflightItem, ScriptFile, StartPoint, TargetFilter } from '../contract/types';
+import type { HuntConfig, HuntDelayUpdate, HuntScriptSlot, HuntSyncMode, PreflightItem, ScriptFile, SeedConfig, StartPoint, TargetFilter } from '../contract/types';
 import { applyHuntDelayUpdates, huntDelay, huntDelayUpdates, huntShinyThreshold, huntTransitionHint, MAX_HUNT_REVERSE_WINDOW, MAX_HUNT_SEARCH_RANGE, normalizeHuntConfig, shinyThresholdText, STRATEGY } from '../lib/hunt';
 import { HuntDelayModal } from './HuntDelayModal';
 import { api, beginSeedEdit, clearFix, dismissTask, missingRequired, preflightItems, taskStopping, requestFix, setState, shallow, stopTask, toast, useStore, getState } from '../store';
@@ -16,6 +16,24 @@ import { fmtInt, normSeed } from '../lib/format';
 import {
   AdvAxis, CandidateCard, Countdown, FrozenCard, HUNT_PHASES, PhaseStrip, RecentRounds, STARTER_PHASES, SeedLine, StopReportCard, StoppingNote, Timeline, phaseName,
 } from '../ui/run';
+
+/** 过场校正配置槽使用已保存的配置列表，并把选择交回定点配置。 */
+export function TransitionConfigSlot({ id, configs, onSelect }: { id?: string; configs: SeedConfig[]; onSelect: (id: string) => void }) {
+  const transitions = configs.filter((c) => c.kind === 'transition');
+  const selected = transitions.find((c) => c.id === id);
+  return (
+    <div className="slot">
+      <div className="lbl"><b>过场校正配置</b></div>
+      <select className="sel sm" value={id} onChange={(e) => onSelect(e.target.value)}>
+        {transitions.map((c) => <option key={c.id}>{c.id}</option>)}
+      </select>
+      <span className="why">过场后最多校正 2 次，失败直接进入下一轮</span>
+      <button className="btn ghost xs" style={{ alignSelf: 'flex-start' }} onClick={() => id && beginSeedEdit('edit', id, 'hunt.seed')}>编辑此配置</button>
+      {/* SPEC-03: 有游走推进干扰的过场适用 20 眨；玩家可按实际场景直接使用 7 眨配置。 */}
+      {selected?.onePkNpc === false && <span className="why">当前配置将采集 7 眨。若过场后有宝可梦干扰，请勾选『1 PK NPC 校正』以采集 20 眨。</span>}
+    </div>
+  );
+}
 
 export function HuntPage() {
   const task = useStore((s) => s.task);
@@ -307,7 +325,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: 
                     {cfg.escapeContinue && <ScriptPicker value={cfg.scripts.escape} onChange={(v) => setScript('escape', v)} category="escape" autoOpen={focusSlot?.slot === 'escape' ? focusSlot.seq : undefined} missing={slotMissing('escape')} />}
                     <span className="why">{threshold === 0 ? '开启逃跑续搜需要将判闪阈值设为大于 0。' : '明确未出闪且还有后续候选时，逃跑并在本轮继续搜索'}</span>
                   </div>
-                  <div className="slot"><div className="lbl"><b>过场校正配置</b></div><select className="sel sm" value={cfg.transitionConfigId} onChange={(e) => set({ transitionConfigId: e.target.value })}>{seedCfgs.filter((c) => c.kind === 'transition').map((c) => <option key={c.id}>{c.id}</option>)}</select><span className="why">过场后最多校正 2 次，失败直接进入下一轮</span><button className="btn ghost xs" style={{ alignSelf: 'flex-start' }} onClick={() => cfg.transitionConfigId && beginSeedEdit('edit', cfg.transitionConfigId, 'hunt.seed')}>编辑此配置</button></div>
+                  <TransitionConfigSlot id={cfg.transitionConfigId} configs={seedCfgs} onSelect={(id) => set({ transitionConfigId: id })} />
                 </div>
               )}
             </div>

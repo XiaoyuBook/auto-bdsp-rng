@@ -491,7 +491,7 @@ impl CoreGateway {
         let neutral = output.baud_rate.map(|_| {
             let generation = output.connection_generation;
             NeutralOperation::new(generation, move |ctx| {
-                // 仍有交互租约时由其线程先退出。只对同代、无持有者的非中立状态补归中。
+                // SPEC-LOCK: 关窗归中需等自动任务预留与动作租约都释放，避免与停机保护争抢串口。
                 loop {
                     let state = controller.output();
                     if state.connection_generation != generation || ctx.remaining().is_zero() {
@@ -504,7 +504,7 @@ impl CoreGateway {
                             ),
                         };
                     }
-                    if !state.lease_active {
+                    if !state.input_locked() {
                         break;
                     }
                     thread::park_timeout(ctx.remaining().min(Duration::from_millis(5)));
@@ -659,7 +659,12 @@ impl CoreGateway {
     fn activity(&self) -> Value {
         let mut blockers = Vec::new();
         match self.arbiter.state() {
-            RunSlotState::Idle => {}
+            RunSlotState::Idle => {
+                // SPEC-LOCK: 紧急停止会先令槽位空闲，在收尾保护真正释放任务预留前仍应保持忙碌状态。
+                if self.controller.output().automation_reserved {
+                    blockers.push(json!({"id":"automation", "kind":"run", "label":"自动化任务", "stage":"saving", "cancellable":false}));
+                }
+            }
             RunSlotState::Preparing => blockers.push(json!({"id":"automation", "kind":"prepare", "label":"正在准备自动化", "stage":"preparing", "cancellable":true})),
             state => blockers.push(json!({"id":"automation", "kind":"run", "label":"自动化任务", "stage":if state == RunSlotState::Stopping { "saving" } else { "running" }, "cancellable":state == RunSlotState::Running})),
         }
