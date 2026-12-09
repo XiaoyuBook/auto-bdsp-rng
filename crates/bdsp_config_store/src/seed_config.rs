@@ -381,6 +381,7 @@ impl SeedStore {
         if !starter && config.kind == SeedKind::Starter {
             return Err(invalid("御三家类型仅能使用保留配置名。"));
         }
+        // SPEC-03: 普通和过场的时间延迟以非负有限秒数保存，御三家的锁定值由内置配置提供。
         if !starter
             && !(config.advanced.time_delay >= 0.0 && config.advanced.time_delay.is_finite())
         {

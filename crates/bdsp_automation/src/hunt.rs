@@ -42,6 +42,7 @@ use bdsp_rng::{
         Lead, ScanRange, StaticRequest, StaticRow, TrainerProfile, generate_static, reverse_lookup,
     },
     iv_calc::{ObservedPanel, StatObservation},
+    prng::Xorshift128,
     species::{CHARACTERISTICS, NATURES, encounter},
 };
 
@@ -50,8 +51,8 @@ use crate::{
         AutomationContext, CaptureWireMode, RunInfo, SearchSnapshotKind, SearchSnapshotWire,
         WorkflowEvent, WorkflowFailure,
     },
-    preflight::decode_target,
-    scripts::{FrozenScript, FrozenScripts},
+    preflight::{decode_target, has_body_filters, uses_teleport_slot},
+    scripts::{FrozenScript, FrozenScripts, SWITCH_LOCAL, TELEPORT_PARAMETER},
     starter::{
         STARTER_INITIAL_ADV, StarterRecipe, StarterSeed, TIMELINE_BUFFER,
         starter_target_is_reachable, validate_starter_delay,
@@ -71,10 +72,11 @@ fn advance_and_plan(
     frames: u64,
     threshold: u32,
     passed_transition: bool,
+    switch_lead: bool,
 ) -> Result<AdvanceRecovery, WorkflowFailure> {
     let parameter = i32::try_from(frames).map_err(WorkflowFailure::script)?;
     // SPEC-05: 离开地下后仍需多段逼近，补跑必须关闭原脚本的地下过帧开关。
-    script.run_hunt_advance(ctx, parameter, passed_transition)?;
+    script.run_hunt_advance(ctx, parameter, passed_transition, switch_lead)?;
     Ok(if frames > u64::from(threshold) {
         AdvanceRecovery::Recapture
     } else {
@@ -118,6 +120,26 @@ fn advance_plan(
         AdvancePlan::Restart
     } else {
         AdvancePlan::Advance(remaining)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FinalTiming {
+    Wait,
+    Calibrate,
+    Adjust(i32),
+    Missed,
+}
+
+fn final_timing(remaining: u64, declared_flash: Option<u64>) -> FinalTiming {
+    // SPEC-31 / SPEC-07: 过帧和过场判断之后复刻原版末段。显式零在校准后直接运行。
+    match declared_flash {
+        None => FinalTiming::Wait,
+        Some(_) if remaining == 0 => FinalTiming::Missed,
+        Some(fixed) if fixed == 0 || remaining == fixed => FinalTiming::Calibrate,
+        Some(fixed) if remaining > fixed => FinalTiming::Wait,
+        Some(_) if remaining >= 6 => FinalTiming::Adjust((remaining - 1) as i32),
+        Some(_) => FinalTiming::Missed,
     }
 }
 
@@ -267,16 +289,15 @@ impl HuntRunFrozen {
         {
             return Err(WorkflowFailure::script("过场脚本和过场模板需要配套设置"));
         }
-        // SPEC-09: 两种首发状态都启用同步候选；仅关掉同步时生成单表。
+        // SPEC-09: 两种初始队首共用原版撞闪和过帧脚本，历史同步槽不参与运行。
         let sync_lead = match config.sync_mode.as_str() {
             "sync" | "noSync" if !config.starter_auto => {
-                if !["sync_switch", "sync_shiny"]
-                    .into_iter()
-                    .all(|slot| prepared.scripts.contains_key(slot))
+                if uses_teleport_slot(config.target.species)
+                    && !prepared.scripts["shiny"].has_integer_teleport_parameter
                 {
-                    return Err(WorkflowFailure::script(
-                        "同步模式需要队首切换与同步撞闪脚本",
-                    ));
+                    return Err(WorkflowFailure::script(format!(
+                        "撞闪脚本须声明固定整数参数 {TELEPORT_PARAMETER}"
+                    )));
                 }
                 Some(Lead::Synchronize(
                     lexicon_index(&NATURES, &config.sync_nature)
@@ -645,13 +666,21 @@ impl<'a> HuntRunner<'a> {
     }
 }
 
-fn not_shiny() -> RoundFlow {
-    // SPEC-19: 未闪且当前场次不再续搜，按正常轮次策略收尾。
+fn completed_battle(confirmed_not_shiny: bool) -> RoundFlow {
+    // SPEC-LOOP / SPEC-19: 任务完成只说明脚本跑完；对话或反查确认后才能记为未闪。
+    let (outcome, detail) = if confirmed_not_shiny {
+        (RoundOutcome::NotShiny, "本轮已判定为未闪。")
+    } else {
+        (
+            RoundOutcome::Unknown,
+            "本轮未取得自动判闪结果，请人工核对。",
+        )
+    };
     RoundFlow::Next(Terminal::new(
         StopCode::Completed,
-        RoundOutcome::NotShiny,
+        outcome,
         "定点轮次结束",
-        "本轮未判定为闪光。",
+        detail,
     ))
 }
 
@@ -924,7 +953,7 @@ impl HuntRound<'_, '_, '_> {
                 }
                 if escaped {
                     // SPEC-19: 逃跑已经结束上一场战斗，校正后无可达候选只按轮次收尾。
-                    return Ok(not_shiny());
+                    return Ok(completed_battle(true));
                 }
                 if missed_before_hit {
                     return Ok(missed("已错过锁定目标，当前 Seed 没有更晚的可达触发帧"));
@@ -939,11 +968,7 @@ impl HuntRound<'_, '_, '_> {
             had_reachable = true;
             guard.searched(position.seed, false);
             let selected_sync = selection.candidate.sync_source == Some(SyncSource::Sync);
-            if run.sync_lead.is_some() && selected_sync != self.sync_active {
-                // SPEC-09: 脚本完成才更新真实队首；切换耗时计入同一颗 Seed 的走表。
-                self.script("sync_switch", Phase::Advance, "切换同步队首")?;
-                self.sync_active = selected_sync;
-            }
+            let switch_lead = run.sync_lead.is_some() && selected_sync != self.sync_active;
             let current = self.current(&position)?;
             let Some(remaining) = selection.trigger.checked_sub(current) else {
                 self.mark_missed(&selection)?;
@@ -960,6 +985,12 @@ impl HuntRound<'_, '_, '_> {
                 run.recipe == HuntRecipe::Custom,
                 run.config.correction.max_adv,
             );
+            // SPEC-09: 目标来自另一张表时，等待前同样要由过帧脚本执行换队首，再校正真实推进。
+            let plan = if switch_lead && plan == AdvancePlan::Wait {
+                AdvancePlan::Advance(remaining)
+            } else {
+                plan
+            };
             let template = Self::active_template(&run.prepared, passed_transition);
             let relocation = match plan {
                 AdvancePlan::Transition => {
@@ -988,13 +1019,12 @@ impl HuntRound<'_, '_, '_> {
                     } else {
                         run.config.correction.max_adv
                     };
-                    match advance_and_plan(
-                        self.get_script("advance")?,
-                        self.ctx,
+                    match self.advance(
                         current,
                         frames,
                         threshold,
                         passed_transition,
+                        switch_lead,
                     )? {
                         AdvanceRecovery::Recapture => {
                             if let Some(next) = self.recapture_seed(guard)? {
@@ -1078,7 +1108,7 @@ impl HuntRound<'_, '_, '_> {
                     )?;
                     Ok(true)
                 }
-                HuntRecipe::Custom => this.hit(&position, &selection, start_observing),
+                HuntRecipe::Custom => this.hit(&mut position, &selection, start_observing),
             });
             let (landed, measurement) = match attempt {
                 Err(error) if error.code == StopCode::MissedTrigger && run.config.starter_auto => {
@@ -1092,16 +1122,19 @@ impl HuntRound<'_, '_, '_> {
                 other => other?,
             };
             if !landed {
-                // SPEC-07: 首键迟到只更新同一搜索批次的锁定，避免全窗重扫又错过下一帧。
+                // SPEC-07 / SPEC-31: 末段余量不足时当前帧还可能被旧候选视图选中，显式顺延。
                 self.mark_missed(&selection)?;
+                after_adv = Some(selection.candidate.adv);
                 missed_before_hit = true;
                 self.locked_target = None;
                 continue;
             }
+            let confirmed_by_dialog = measurement.as_ref().is_some_and(Result::is_ok);
             if let Some(report) = self.judge_shiny(&selection, measurement)? {
                 return Ok(RoundFlow::Stop(report));
             }
-            if run.config.escape_continue
+            if confirmed_by_dialog
+                && run.config.escape_continue
                 && run.prepared.scripts.contains_key("escape")
                 && last_adv.is_some_and(|adv| adv > selection.candidate.adv)
             {
@@ -1137,11 +1170,44 @@ impl HuntRound<'_, '_, '_> {
                 corrected_noisy = true;
                 continue;
             }
-            if let Some(report) = self.reverse(&position, &selection)? {
+            let (protection, confirmed_by_reverse) = self.reverse(&position, &selection)?;
+            if let Some(report) = protection {
                 return Ok(RoundFlow::Stop(report));
             }
-            return Ok(not_shiny());
+            return Ok(completed_battle(
+                confirmed_by_dialog || confirmed_by_reverse,
+            ));
         }
+    }
+
+    fn advance(
+        &mut self,
+        current: u64,
+        frames: u64,
+        threshold: u32,
+        passed: bool,
+        switch_lead: bool,
+    ) -> Result<AdvanceRecovery, WorkflowFailure> {
+        let script = self.get_script("advance")?;
+        if switch_lead && !script.has_switch_local {
+            return Err(WorkflowFailure::script(format!(
+                "过帧脚本须声明整数开关 {SWITCH_LOCAL}"
+            )));
+        }
+        let recovery = advance_and_plan(
+            script,
+            self.ctx,
+            current,
+            frames,
+            threshold,
+            passed,
+            switch_lead,
+        )?;
+        // SPEC-09: 脚本报错或取消不能当作交换成功；后续分段复用原始开关值。
+        if switch_lead {
+            self.sync_active = !self.sync_active;
+        }
+        Ok(recovery)
     }
 
     fn mark_missed(&self, selection: &Selection) -> Result<(), WorkflowFailure> {
@@ -1388,6 +1454,7 @@ impl HuntRound<'_, '_, '_> {
             seed,
             range,
             encounter: run.encounter,
+            // SPEC-32: 普通与同步搜索及反查都读取同一份启动时冻结的玩家档案。
             profile: run.prepared.profile,
             lead,
         }
@@ -1468,20 +1535,27 @@ impl HuntRound<'_, '_, '_> {
             .collect::<Result<Vec<_>, _>>()?;
         // SPEC-21: 配置为 Seed 的绝对上限，校正推进仅影响筛选视图。
         let end = u64::from(run.config.range);
-        let mut leads = vec![(Lead::None, filters.clone())];
-        if let Some(Lead::Synchronize(nature)) = run.sync_lead {
-            // SPEC-09: 同步组仍用冻结的队首性格，同帧顺序仍优先当前队首。
-            let mut sync_filters = filters;
+        let leads = if let Some(Lead::Synchronize(nature)) = run.sync_lead {
+            // SPEC-09: 单表只使用当前队首；体型筛选才查另一表，同步表覆盖性格筛选。
+            let mut sync_filters = filters.clone();
             for filter in &mut sync_filters {
                 filter.natures = vec![nature];
             }
-            let table = (Lead::Synchronize(nature), sync_filters);
-            if self.sync_active {
-                leads.insert(0, table);
+            let normal = (Lead::None, filters);
+            let sync = (Lead::Synchronize(nature), sync_filters);
+            let (primary, secondary) = if self.sync_active {
+                (sync, normal)
             } else {
-                leads.push(table);
+                (normal, sync)
+            };
+            let mut leads = vec![primary];
+            if has_body_filters(target) {
+                leads.push(secondary);
             }
-        }
+            leads
+        } else {
+            vec![(Lead::None, filters)]
+        };
         let snapshot_id = self.snapshot_id.as_deref().expect("已准备搜索快照");
         let mut batch = SearchBatch {
             seed: position.seed,
@@ -1703,7 +1777,7 @@ impl HuntRound<'_, '_, '_> {
                         SyncSource::NoSync
                     };
                     let due = self
-                        .search_trigger(position, adv, lead, current, now_sec)
+                        .search_trigger(position, adv, current, now_sec)
                         .filter(|_| after_adv.is_none_or(|after| adv > after))
                         // SPEC-09: 先判可达再按来源去重，已过期的同 PID/EC 行不遮住可达行。
                         .filter(|_| run.sync_lead.is_none() || seen.insert((synced, pid, ec)));
@@ -1766,7 +1840,6 @@ impl HuntRound<'_, '_, '_> {
         &self,
         position: &Position,
         adv: u64,
-        lead: Lead,
         current: u64,
         now_sec: f64,
     ) -> Option<u64> {
@@ -1779,13 +1852,9 @@ impl HuntRound<'_, '_, '_> {
                 .flatten()
                 .map(u64::from);
         }
-        let wait = if matches!(lead, Lead::Synchronize(_)) {
-            run.prepared.scripts["sync_shiny"].script_wait_frames
-        } else {
-            self.frozen.script_wait_frames
-        };
+        // SPEC-09: 两表共用撞闪脚本，因此相同的固定等待适用于所有来源。
         adv.checked_sub(self.frozen.delay as u64)?
-            .checked_sub(wait)
+            .checked_sub(self.frozen.script_wait_frames)
             .filter(|&due| {
                 trigger_is_reachable(&position.anchor, due, current, run.config.max_wait)
             })
@@ -1853,8 +1922,8 @@ impl HuntRound<'_, '_, '_> {
             let latest = self.ctx.now_sec();
             let current = project_adv(&position.anchor, latest)
                 .ok_or_else(|| WorkflowFailure::script("无法计算当前 RNG 推进"))?;
-            if result.locked.is_none_or(|(_, adv, lead, due)| {
-                self.search_trigger(position, adv, lead, current, latest) == due
+            if result.locked.is_none_or(|(_, adv, _, due)| {
+                self.search_trigger(position, adv, current, latest) == due
             }) {
                 break (
                     (result.locked, result.raw_count, result.reachable_count),
@@ -1924,63 +1993,52 @@ impl HuntRound<'_, '_, '_> {
 
     fn hit(
         &mut self,
-        position: &Position,
+        position: &mut Position,
         selection: &Selection,
         start_observing: &mut dyn FnMut(),
     ) -> Result<bool, WorkflowFailure> {
-        self.phase(Phase::WaitTrigger, "等待撞闪触发帧")?;
-        // SPEC-03: 时间线的推进包含野生宝可梦随机跳帧，必须共用时间线反解而非线性估计。
-        let due_sec = time_to_adv_sec(&position.anchor, selection.trigger)
-            .ok_or_else(|| WorkflowFailure::script("无法计算撞闪时刻"))?;
-        let adv_per_sec = match position.anchor.mode {
-            AdvanceMode::Tracking { npc } | AdvanceMode::Player { npc } => {
-                Some((u64::from(npc) + 1) as f64 / TRACKING_PERIOD_SEC)
-            }
-            _ => None,
+        let script = self.get_script("shiny")?.clone();
+        let now = self.ctx.now_sec();
+        let current = project_adv(&position.anchor, now)
+            .ok_or_else(|| WorkflowFailure::script("无法计算撞闪时机"))?;
+        let Some(remaining) = selection.trigger.checked_sub(current) else {
+            return Ok(false);
         };
-        let mut sample_at_sec = f64::NEG_INFINITY;
-        loop {
-            self.ctx.check()?;
-            let now = self.ctx.now_sec();
-            let current = self.current(position)?;
-            let eta_ms = (due_sec - now) * 1000.0;
-            if now >= sample_at_sec || current >= selection.trigger {
-                let progress = Progress {
-                    key: self.key.clone(),
-                    at: (self.ctx.wall_now_ms)(),
-                    current_adv: current,
-                    base_adv: position.anchor.advances,
-                    target_adv: selection.candidate.adv,
-                    trigger_adv: selection.trigger as i64,
-                    eta_ms,
-                    adv_per_sec,
-                };
-                self.ctx.ledger.set_progress(progress.clone())?;
-                self.ctx
-                    .sink
-                    .on_event(WorkflowEvent::ProgressUpdated { progress });
-                sample_at_sec = now + 0.5;
-            }
-            if current >= selection.trigger {
-                self.ctx.sink.on_event(WorkflowEvent::ProgressCleared {
-                    run_id: self.key.run_id.clone(),
-                });
-                if current > selection.trigger {
+        let timing = final_timing(remaining, script.declared_flash_frames);
+        let mut flash_frames = None;
+        let mut latest_start = selection.trigger;
+        match timing {
+            FinalTiming::Missed => return Ok(false),
+            FinalTiming::Wait => {
+                if !self.wait_hit_trigger(position, selection)? {
                     return Ok(false);
                 }
-                break;
             }
-            // 500ms 只用于进度；最后一次 Sleep 对准单调时钟触发边界。
-            self.ctx.wait_ms(eta_ms.ceil().clamp(1.0, 500.0) as u64)?;
+            FinalTiming::Calibrate => {}
+            FinalTiming::Adjust(frames) => {
+                // SPEC-31: 原版把一帧计入内存后立即执行，脚本承担其余等待。
+                latest_start = current + 1;
+                position.anchor.state = Xorshift128::new(position.anchor.state)
+                    .advanced(latest_start - position.anchor.advances)
+                    .state();
+                position.anchor.advances = latest_start;
+                position.anchor.measured_at_sec = now;
+                flash_frames = Some(frames);
+            }
         }
         self.phase(Phase::Shiny, "运行撞闪脚本")?;
         // SPEC-07 / SPEC-11: 解释器准备后复核触发帧；敲首键前启动普通监看，游走等进战信号。
         let roamer = self.runner.frozen.encounter.roamer;
         let ctx = self.ctx;
+        let anchor = position.anchor;
         let check = || {
-            if project_adv(&position.anchor, ctx.now_sec())
-                .is_none_or(|adv| adv > selection.trigger)
-            {
+            // SPEC-31: 正固定值等帧进入原版最终校准，重读时钟后仍需保留最小准备余量。
+            if project_adv(&anchor, ctx.now_sec()).is_none_or(|adv| {
+                adv > latest_start
+                    || (timing == FinalTiming::Calibrate
+                        && script.script_wait_frames > 0
+                        && (1..5).contains(&(latest_start - adv)))
+            }) {
                 return Err(WorkflowFailure::new(
                     StopCode::MissedTrigger,
                     "撞闪脚本准备期间已越过触发帧",
@@ -1994,14 +2052,8 @@ impl HuntRound<'_, '_, '_> {
                 message: error.message,
             })
         };
-        let slot = if selection.candidate.sync_source == Some(SyncSource::Sync) {
-            "sync_shiny"
-        } else {
-            "shiny"
-        };
-        let script = self.get_script(slot)?;
         // SPEC-07: `_闪帧` 是脚本计划内的等待，不能在首键时按脚本启动帧判迟到。
-        let first_input = (script.script_wait_frames == 0)
+        let first_input = (flash_frames.is_none() && script.script_wait_frames == 0)
             .then_some(&mut before_first_input as &mut crate::scripts::FirstInputCheck<'_>);
         let result = if roamer {
             let mut on_battle = |label: &str, score| {
@@ -2010,9 +2062,20 @@ impl HuntRound<'_, '_, '_> {
                 }
             };
             // 游走脚本的首键用于遇敌，首键后继续等待图像标签确认进战。
-            script.run_observing_labels(ctx, Some(&mut || check()), first_input, &mut on_battle)
+            // SPEC-09: 481/488 用实际队首选择瞬移手，其他物种和关闭同步时保留脚本原值。
+            let teleport_slot = (self.runner.frozen.sync_lead.is_some()
+                && uses_teleport_slot(u32::from(self.frozen.species)))
+            .then_some(if self.sync_active { 1 } else { 2 });
+            script.run_hunt_hit(
+                ctx,
+                Some(&mut || check()),
+                first_input,
+                Some(&mut on_battle),
+                teleport_slot,
+                flash_frames,
+            )
         } else {
-            script.run_with_checks(
+            script.run_hunt_hit(
                 ctx,
                 Some(&mut || {
                     check()?;
@@ -2020,6 +2083,9 @@ impl HuntRound<'_, '_, '_> {
                     Ok(())
                 }),
                 first_input,
+                None,
+                None,
+                flash_frames,
             )
         };
         match result {
@@ -2084,6 +2150,60 @@ fn trigger_for(adv: u64, frozen: &RoundFrozen) -> Option<u64> {
 }
 
 impl HuntRound<'_, '_, '_> {
+    fn wait_hit_trigger(
+        &mut self,
+        position: &Position,
+        selection: &Selection,
+    ) -> Result<bool, WorkflowFailure> {
+        self.phase(Phase::WaitTrigger, "等待撞闪触发帧")?;
+        // SPEC-03: 时间线的推进包含野生宝可梦随机跳帧，必须共用时间线反解而非线性估计。
+        let due_sec = time_to_adv_sec(&position.anchor, selection.trigger)
+            .ok_or_else(|| WorkflowFailure::script("无法计算撞闪时刻"))?;
+        let adv_per_sec = match position.anchor.mode {
+            AdvanceMode::Tracking { npc } | AdvanceMode::Player { npc } => {
+                Some((u64::from(npc) + 1) as f64 / TRACKING_PERIOD_SEC)
+            }
+            _ => None,
+        };
+        let mut sample_at_sec = f64::NEG_INFINITY;
+        loop {
+            self.ctx.check()?;
+            let now = self.ctx.now_sec();
+            let current = self.current(position)?;
+            let eta_ms = (due_sec - now) * 1000.0;
+            if now >= sample_at_sec || current >= selection.trigger {
+                let progress = Progress {
+                    key: self.key.clone(),
+                    at: (self.ctx.wall_now_ms)(),
+                    current_adv: current,
+                    base_adv: position.anchor.advances,
+                    target_adv: selection.candidate.adv,
+                    trigger_adv: selection.trigger as i64,
+                    eta_ms,
+                    adv_per_sec,
+                };
+                self.ctx.ledger.set_progress(progress.clone())?;
+                self.ctx
+                    .sink
+                    .on_event(WorkflowEvent::ProgressUpdated { progress });
+                sample_at_sec = now + 0.5;
+            }
+            if current >= selection.trigger {
+                self.ctx.sink.on_event(WorkflowEvent::ProgressCleared {
+                    run_id: self.key.run_id.clone(),
+                });
+                if current > selection.trigger {
+                    return Ok(false);
+                }
+                break;
+            }
+            // 500ms 只用于进度；最后一次 Sleep 对准单调时钟触发边界（扣除 1e-6 ms 避免 IEEE-754 尾数多进位 1 ms）。
+            self.ctx
+                .wait_ms((eta_ms - 1e-6).ceil().clamp(1.0, 500.0) as u64)?;
+        }
+        Ok(true)
+    }
+
     fn with_judgment(
         &mut self,
         run: impl FnOnce(&mut Self, &mut dyn FnMut()) -> Result<bool, WorkflowFailure>,
@@ -2315,10 +2435,10 @@ impl HuntRound<'_, '_, '_> {
         &mut self,
         position: &Position,
         selection: &Selection,
-    ) -> Result<Option<Terminal>, WorkflowFailure> {
+    ) -> Result<(Option<Terminal>, bool), WorkflowFailure> {
         let prepared = &self.runner.frozen.prepared;
         if !prepared.scripts.contains_key("reverse") {
-            return Ok(None);
+            return Ok((None, false));
         }
         self.script("reverse", Phase::Reverse, "运行反查脚本")?;
         let summary = prepared
@@ -2382,10 +2502,15 @@ impl HuntRound<'_, '_, '_> {
             return Err(error);
         }
         match result {
-            Ok(hits) => self.apply_reverse(selection, &hits.unwrap_or_default()),
+            Ok(hits) => {
+                let hits = hits.unwrap_or_default();
+                // SPEC-19: 无匹配或候选混有闪光都不能作为明确未闪的反查证据。
+                let confirmed = !hits.is_empty() && hits.iter().all(|hit| hit.shiny == 0);
+                Ok((self.apply_reverse(selection, &hits)?, confirmed))
+            }
             Err(error) => {
                 self.warning(format!("未读到可反查的双页面板：{error}"))?;
-                self.apply_reverse(selection, &[])
+                Ok((self.apply_reverse(selection, &[])?, false))
             }
         }
     }
@@ -2759,7 +2884,7 @@ mod tests {
         ] {
             let before = harness.transport.reports().len();
             assert_eq!(
-                advance_and_plan(&frozen, &ctx, 0, frames, threshold, false).unwrap(),
+                advance_and_plan(&frozen, &ctx, 0, frames, threshold, false, false).unwrap(),
                 next
             );
             assert_eq!(
@@ -3089,7 +3214,7 @@ mod tests {
         ] {
             let fence = h.transport.reports().len();
             assert_eq!(
-                advance_and_plan(&script, &ctx, 0, frames, 100, after).unwrap(),
+                advance_and_plan(&script, &ctx, 0, frames, 100, after, false).unwrap(),
                 AdvanceRecovery::Relocate { hint: frames }
             );
             assert!(
@@ -3097,6 +3222,293 @@ mod tests {
                     .iter()
                     .any(|report| report.buttons == [button])
             );
+        }
+    }
+
+    #[test]
+    fn spec09_switch_commits_only_on_success_and_does_not_leak() {
+        for (initial, passed, failure) in [
+            (false, false, 0),
+            (true, true, 0),
+            (false, true, 1),
+            (true, false, 2),
+        ] {
+            let h = Harness::new();
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                h.now.advance_by(duration);
+                if failure == 2 {
+                    h.slot.request_stop(&h.permit, std::time::Instant::now());
+                }
+            };
+            let ctx = h.context(&sleep);
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Once,
+            );
+            let script = if failure == 1 { "A -1" } else { "A 1" };
+            let body = format!(
+                "_目标帧数 = 0\n$精灵切换开关 = 0\n$地下过帧 = 1\nIF $精灵切换开关 == 1 AND _目标帧数 == 17 AND $地下过帧 == {}\n{script}\nELSE\nB 1\nENDIF",
+                i32::from(!passed)
+            );
+            run.prepared.scripts.insert(
+                "advance".into(),
+                FrozenScript::compile(&ScriptBundle::standalone("切换.ecs", &body)).unwrap(),
+            );
+            let provider = Provider::default();
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let mut round = start_search(&runner, &ctx, &key);
+            round.sync_active = initial;
+            let result = round.advance(0, 17, 100, passed, true);
+            if failure == 0 {
+                assert_eq!(result.unwrap(), AdvanceRecovery::Relocate { hint: 17 });
+                assert_ne!(round.sync_active, initial);
+            } else {
+                assert!(result.is_err(), "{failure}");
+                assert_eq!(round.sync_active, initial);
+            }
+            // SPEC-09: 即使前次中途失败，新执行实例仍读取冻结的开关默认值。
+            let fresh = Harness::new();
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                fresh.now.advance_by(duration);
+            };
+            advance_and_plan(
+                round.get_script("advance").unwrap(),
+                &fresh.context(&sleep),
+                0,
+                17,
+                100,
+                passed,
+                false,
+            )
+            .unwrap();
+            assert!(
+                fresh
+                    .transport
+                    .reports()
+                    .iter()
+                    .any(|report| report.buttons == [SwitchButton::B])
+            );
+        }
+    }
+
+    #[test]
+    fn bundled_advance_uses_the_requested_frame_count() {
+        let h = Harness::new();
+        let sleep = |duration, _: &arbiter::CancelToken| {
+            h.now.advance_by(duration);
+        };
+        let ctx = h.context(&sleep);
+        let script = FrozenScript::compile(&ScriptBundle::standalone(
+            "bdsp过帧.txt",
+            include_str!("../../../script/bdsp过帧.txt"),
+        ))
+        .unwrap();
+        for (frames, expected_page_turns) in [(300, 0), (480, 1), (660, 2)] {
+            let fence = h.transport.reports().len();
+            script.run_hunt_advance(&ctx, frames, true, false).unwrap();
+            // 随包脚本扣除 300 帧预留，每再多 180 帧翻页一次；地面收尾另有一次向右。
+            let hats = h.transport.reports()[fence..]
+                .iter()
+                .filter(|report| {
+                    matches!(
+                        report.hat,
+                        bdsp_actions::controller_port::HatDir::Right
+                            | bdsp_actions::controller_port::HatDir::Left
+                    )
+                })
+                .count();
+            assert_eq!(hats, expected_page_turns + 1, "{frames}");
+        }
+    }
+
+    #[test]
+    fn spec31_original_final_adjust_and_fixed_wait_boundaries() {
+        for (remaining, declared, expected) in [
+            (0, None, FinalTiming::Wait),
+            (9, None, FinalTiming::Wait),
+            (0, Some(0), FinalTiming::Missed),
+            (9, Some(0), FinalTiming::Calibrate),
+            (0, Some(60), FinalTiming::Missed),
+            (5, Some(60), FinalTiming::Missed),
+            (6, Some(60), FinalTiming::Adjust(5)),
+            (9, Some(60), FinalTiming::Adjust(8)),
+            (59, Some(60), FinalTiming::Adjust(58)),
+            (60, Some(60), FinalTiming::Calibrate),
+            (61, Some(60), FinalTiming::Wait),
+        ] {
+            assert_eq!(final_timing(remaining, declared), expected);
+        }
+        // SPEC-31: 真实达克莱伊脚本的首个 HOME 在脚本自己的等待之后。
+        let text = include_str!("../../../script/达克莱伊.txt");
+        let script =
+            FrozenScript::compile(&ScriptBundle::standalone("达克莱伊.txt", text)).unwrap();
+        let absent =
+            FrozenScript::compile(&ScriptBundle::standalone("普通.txt", "HOME 1")).unwrap();
+        for (remaining, defined, expected_ms) in [
+            (5, true, None),
+            (6, true, Some(5000)),
+            (9, true, Some(8000)),
+            (60, true, Some(60_000)),
+            (61, true, Some(61 * 1018 + 60_000)),
+            (9, false, Some(9 * 1018)),
+        ] {
+            let h = Harness::new();
+            let sleep = |duration, _: &arbiter::CancelToken| {
+            h.now.advance_by(duration);
+        };
+            let ctx = h.context(&sleep);
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Once,
+            );
+            let script = if defined {
+                script.clone()
+            } else {
+                absent.clone()
+            };
+            let fixed = script.script_wait_frames;
+            run.prepared.scripts.insert("shiny".into(), script);
+            run.prepared.first_round.delay = 30;
+            run.prepared.first_round.script_wait_frames = fixed;
+            let provider = Provider::default();
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let mut round = start_search(&runner, &ctx, &key);
+            let seed = SeedPair64(1, 2);
+            let mut position = Position {
+                seed,
+                anchor: AdvAnchor {
+                    state: seed.into(),
+                    advances: 0,
+                    measured_at_sec: 0.0,
+                    mode: AdvanceMode::Tracking { npc: 0 },
+                },
+            };
+            let mut candidate = test_candidate(&round, seed);
+            candidate.adv = fixed + 30 + remaining;
+            let selection = Selection {
+                trigger: trigger_for(candidate.adv, round.frozen).unwrap(),
+                candidate,
+            };
+            let first_home = Arc::new(AtomicU64::new(u64::MAX));
+            let first = first_home.clone();
+            let clock = h.now.clone();
+            h.transport.observe_reports(move |report| {
+                if report.buttons == [SwitchButton::Home] {
+                    let _ = first.compare_exchange(
+                        u64::MAX,
+                        clock.now_ms(),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                }
+            });
+            assert_eq!(
+                round.hit(&mut position, &selection, &mut || {}).unwrap(),
+                expected_ms.is_some()
+            );
+            assert_eq!(
+                first_home.load(Ordering::Relaxed),
+                expected_ms.unwrap_or(u64::MAX),
+                "{remaining}"
+            );
+            assert_eq!(
+                position.anchor.advances,
+                u64::from(defined && (6..60).contains(&remaining))
+            );
+            assert_eq!(round.get_script("shiny").unwrap().script_wait_frames, fixed);
+        }
+        assert!(text.starts_with("_闪帧 = 60"));
+    }
+
+    fn test_candidate(round: &HuntRound<'_, '_, '_>, seed: SeedPair64) -> Candidate {
+        let row = generate_static(
+            &round.request(
+                seed,
+                ScanRange {
+                    initial_adv: 0,
+                    extra_adv: 0,
+                    offset: 0,
+                },
+                Lead::None,
+            ),
+            &[],
+            None,
+        )
+        .unwrap()
+        .remove(0);
+        candidate_row(
+            &row,
+            1,
+            "测试",
+            Lead::None,
+            CandidateSource::Normal,
+            Some(true),
+            true,
+        )
+    }
+
+    #[test]
+    fn spec09_only_sync_roamers_override_teleport_slot_for_each_lead() {
+        for species in [481, 488, 483] {
+            for (enabled, active) in [(true, true), (true, false), (false, false)] {
+                let h = Harness::new();
+                let sleep = |duration, _: &arbiter::CancelToken| {
+            h.now.advance_by(duration);
+        };
+                let ctx = h.context(&sleep);
+                let mut run = fixture_run(
+                    ctx.expected_video_gen,
+                    ctx.expected_controller_gen,
+                    LoopMode::Once,
+                );
+                run.encounter = *encounter(species, run.prepared.profile.version).unwrap();
+                run.prepared.first_round.species = species;
+                run.prepared.first_round.delay = 0;
+                run.prepared.first_round.script_wait_frames = 0;
+                run.sync_lead = enabled.then_some(Lead::Synchronize(3));
+                let text = "_瞬移精灵槽位 = 3\nIF _瞬移精灵槽位 == 1\nA 1\nELSE\nIF _瞬移精灵槽位 == 2\nB 1\nELSE\nX 1\nENDIF\nENDIF";
+                run.prepared.scripts.insert(
+                    "shiny".into(),
+                    FrozenScript::compile(&ScriptBundle::standalone("共用撞闪.txt", text)).unwrap(),
+                );
+                let provider = Provider::default();
+                let runner = HuntRunner::new(run, &provider);
+                let key = RoundKey::new(ctx.permit.run_id(), 1);
+                let mut round = start_search(&runner, &ctx, &key);
+                round.sync_active = active;
+                let seed = SeedPair64(1, 2);
+                let mut position = Position {
+                    seed,
+                    anchor: AdvAnchor {
+                        state: seed.into(),
+                        advances: 0,
+                        measured_at_sec: 0.0,
+                        mode: AdvanceMode::Tracking { npc: 0 },
+                    },
+                };
+                let selection = Selection {
+                    candidate: test_candidate(&round, seed),
+                    trigger: 0,
+                };
+                assert!(round.hit(&mut position, &selection, &mut || {}).unwrap());
+                let expected = match (uses_teleport_slot(u32::from(species)) && enabled, active) {
+                    (true, true) => SwitchButton::A,
+                    (true, false) => SwitchButton::B,
+                    _ => SwitchButton::X,
+                };
+                let presses = h
+                    .transport
+                    .reports()
+                    .into_iter()
+                    .filter(|report| !report.buttons.is_empty())
+                    .collect::<Vec<_>>();
+                assert_eq!(presses.len(), 1);
+                assert_eq!(presses[0].buttons, [expected]);
+            }
         }
     }
 
@@ -3622,9 +4034,7 @@ mod tests {
         run.prepared.first_round.delay = 0;
         run.prepared.first_round.script_wait_frames = 0;
         let script = FrozenScript::compile(&ScriptBundle::standalone("撞闪.ecs", "A 50")).unwrap();
-        run.prepared
-            .scripts
-            .insert("sync_shiny".into(), script.clone());
+        run.prepared.first_round.target.as_mut().unwrap().groups[0].height = Some([0, 255]);
         run.prepared.scripts.insert("escape".into(), script);
         let provider = Provider::default();
         let runner = HuntRunner::new(run, &provider);
@@ -3743,6 +4153,67 @@ mod tests {
     }
 
     #[test]
+    fn spec09_only_body_filters_search_the_other_lead() {
+        for (active, height, weight) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            let h = Harness::new();
+            let ctx = h.context(&|_, _| {});
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Once,
+            );
+            run.config.range = 24;
+            run.sync_lead = Some(Lead::Synchronize(5));
+            let group = &mut run.prepared.first_round.target.as_mut().unwrap().groups[0];
+            group.height = height.then_some([0, 255]);
+            group.weight = weight.then_some([0, 255]);
+            let provider = Provider::default();
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let mut round = start_search(&runner, &ctx, &key);
+            round.sync_active = active;
+            let seed = SeedPair64(1, 2);
+            let position = Position {
+                seed,
+                anchor: AdvAnchor {
+                    state: seed.into(),
+                    advances: 0,
+                    measured_at_sec: 0.0,
+                    mode: AdvanceMode::Tracking { npc: 0 },
+                },
+            };
+            let batch = round.prepare_search(&position, None).unwrap();
+            let first = if active {
+                Lead::Synchronize(5)
+            } else {
+                Lead::None
+            };
+            let second = if active {
+                Lead::None
+            } else {
+                Lead::Synchronize(5)
+            };
+            let actual = batch
+                .leads
+                .iter()
+                .map(|(lead, _)| *lead)
+                .collect::<Vec<_>>();
+            let expected = if height || weight {
+                vec![first, second]
+            } else {
+                vec![first]
+            };
+            assert_eq!(actual, expected, "{active}/{height}/{weight}");
+        }
+    }
+
+    #[test]
     fn spec09_same_batch_prefers_the_active_lead_at_equal_adv() {
         let h = Harness::new();
         let ctx = h.context(&|_, _| {});
@@ -3755,10 +4226,7 @@ mod tests {
         run.sync_lead = Some(Lead::Synchronize(0));
         run.prepared.first_round.delay = 0;
         run.prepared.first_round.script_wait_frames = 0;
-        run.prepared.scripts.insert(
-            "sync_shiny".into(),
-            FrozenScript::compile(&ScriptBundle::standalone("同步撞闪.ecs", "A 50")).unwrap(),
-        );
+        run.prepared.first_round.target.as_mut().unwrap().groups[0].height = Some([0, 255]);
         let provider = Provider::default();
         let runner = HuntRunner::new(run, &provider);
         let key = RoundKey::new(ctx.permit.run_id(), 1);
@@ -3813,10 +4281,7 @@ mod tests {
         run.prepared.first_round.delay = 0;
         run.prepared.first_round.target.as_mut().unwrap().groups[0].natures =
             vec![NATURES[0].into()];
-        run.prepared.scripts.insert(
-            "sync_shiny".into(),
-            FrozenScript::compile(&ScriptBundle::standalone("同步撞闪.ecs", "X 1")).unwrap(),
-        );
+        run.prepared.first_round.target.as_mut().unwrap().groups[0].height = Some([0, 255]);
         let provider = Provider::default();
         let runner = HuntRunner::new(run, &provider);
         let key = RoundKey::new(ctx.permit.run_id(), 1);
@@ -3880,7 +4345,7 @@ mod tests {
         let key = RoundKey::new(ctx.permit.run_id(), 1);
         let mut round = start_search(&runner, &ctx, &key);
         let seed = SeedPair64(1, 2);
-        let position = Position {
+        let mut position = Position {
             seed,
             anchor: AdvAnchor {
                 state: seed.into(),
@@ -3947,7 +4412,7 @@ mod tests {
         h.now
             .advance_by(std::time::Duration::from_secs_f64(late_at + 0.001));
         let fence = h.transport.reports().len();
-        assert!(!round.hit(&position, &stale, &mut || {}).unwrap());
+        assert!(!round.hit(&mut position, &stale, &mut || {}).unwrap());
         assert_eq!(h.transport.reports().len(), fence);
         let due = time_to_adv_sec(&position.anchor, next).unwrap();
         let mut later = Selection {
@@ -3955,7 +4420,7 @@ mod tests {
             trigger: next,
         };
         later.candidate.adv = next;
-        assert!(round.hit(&position, &later, &mut || {}).unwrap());
+        assert!(round.hit(&mut position, &later, &mut || {}).unwrap());
         assert!((ctx.now_sec() - due).abs() <= 0.004);
         assert!(
             h.transport.reports()[fence..]
@@ -4201,6 +4666,7 @@ mod tests {
             round
                 .reverse(&position, &selection.unwrap())
                 .unwrap()
+                .0
                 .is_none()
         );
         let mut widths = crop_widths.lock().unwrap().clone();
@@ -4774,7 +5240,9 @@ mod tests {
 
     #[test]
     fn spec04_escape_restores_tracking_and_normal_template_before_second_transition() {
+        use bdsp_actions::vision_ops::ocr::{MockOcrEngine, OcrEngine};
         use bdsp_rng::Xorshift128;
+        use std::sync::atomic::AtomicUsize;
 
         // SPEC-04: 过场和逃跑落点分别使用不同区域；逃跑后只给正常模板合法的 7 眨。
         for normal_npc in [1, 2] {
@@ -4821,15 +5289,16 @@ mod tests {
                         )
                     })
                     .count();
-                let correction = events.iter().rev().find_map(|event| match event {
+                let phase = events.iter().rev().find_map(|event| match event {
                     WorkflowEvent::PhaseChanged { phase, .. } => Some(*phase),
                     _ => None,
-                }) == Some(Phase::Correction);
+                });
+                let correction = phase == Some(Phase::Correction);
                 drop(events);
                 let mut playback = playback.lock().unwrap();
-                let (phase, start, next, seq) = &mut *playback;
-                if *phase != corrections {
-                    (*phase, *start, *next) = (corrections, h.now.now_ms(), 0);
+                let (stage, start, next, seq) = &mut *playback;
+                if *stage != corrections {
+                    (*stage, *start, *next) = (corrections, h.now.now_ms(), 0);
                 }
                 h.now.advance_by(duration);
                 if correction
@@ -4850,10 +5319,25 @@ mod tests {
                         eye_frame(&video, *seq, *start + offset, left, right);
                         *next += 1;
                     }
+                } else if phase == Some(Phase::Ocr) {
+                    *seq += 1;
+                    eye_frame(&video, *seq, h.now.now_ms(), OPEN_EYE, OPEN_EYE);
                 }
             };
+            // SPEC-19: 逃跑续搜必须在确认本场未闪后才执行，提供明确未闪对话供判闪线程读取。
+            let dialogs = Arc::new(AtomicUsize::new(0));
+            let ocr_calls = dialogs.clone();
+            let engine: Arc<dyn OcrEngine> = Arc::new(MockOcrEngine::new(move |_, _| {
+                let text = if ocr_calls.fetch_add(1, Ordering::Relaxed) % 2 == 0 {
+                    "出现了！"
+                } else {
+                    "去吧"
+                };
+                Ok((text.into(), 0.99))
+            }));
             let mut ctx = h.context(&sleep);
             ctx.frame_hub = &frames;
+            ctx.ocr = Some(&engine);
             let mut run = fixture_run(
                 ctx.expected_video_gen,
                 ctx.expected_controller_gen,
@@ -4867,6 +5351,13 @@ mod tests {
             run.prepared.first_round.delay = 0;
             // 本用例的撞闪脚本没有 `_闪帧`，同步清空启动时冻结的默认等待。
             run.prepared.first_round.script_wait_frames = 0;
+            run.prepared.first_round.shiny_threshold_sec = Some(1.0);
+            run.prepared.ocr_regions.dialog = Some(RectPx {
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 2,
+            });
             run.prepared.seed.npc = normal_npc;
             run.prepared.seed.capture.timeout_ms = 300_000;
             let mut transition = run.prepared.seed.clone();

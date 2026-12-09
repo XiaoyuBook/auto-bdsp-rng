@@ -261,20 +261,20 @@ impl CoreGateway {
         if !(0.0..=1.0).contains(&seed.config.threshold) {
             return Err(GatewayError::new("匹配阈值须在 0 到 1 之间（含端点）。"));
         }
-        if region.w < template_size.0
-            || region.h < template_size.1
-            || region
-                .x
-                .checked_add(region.w)
-                .is_none_or(|right| right > frame.width)
-            || region
-                .y
-                .checked_add(region.h)
-                .is_none_or(|bottom| bottom > frame.height)
-        {
-            return Err(GatewayError::new(
-                "眼睛模板和识别区域须完整放入当前视频画面。",
-            ));
+        // SPEC-15: 手动采集和试测检查同一份保存尺寸，识别区越界要在申请采集槽或发键前报错。
+        if !vision_rect(region).fits(frame.width, frame.height) {
+            return Err(GatewayError::new("识别区域须完整放入当前视频画面"));
+        }
+        // SPEC-15: 逐边比较模板与识别区的原始像素，同尺寸恰好可以匹配。
+        for (axis, template, search) in [
+            ("宽度", template_size.0, region.w),
+            ("高度", template_size.1, region.h),
+        ] {
+            if template > search {
+                return Err(GatewayError::new(format!(
+                    "眼睛模板{axis} {template} 像素大于识别区域{axis} {search} 像素"
+                )));
+            }
         }
         let npc = if matches!(mode, Mode::Tid) {
             0

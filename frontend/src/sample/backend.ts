@@ -13,10 +13,17 @@ import { CompactResults, Xorshift128, makeRow, matchFilter, matchGroups, munchla
 import { SampleMatcher, type Template } from './match';
 import { copyText, downloadText, fmtInt, tid6 } from '../lib/format';
 import { migrateTarget, targetDetail, targetSummary } from '../lib/target';
-import { DEFAULT_STARTER_DELAY, huntDelay, huntShinyThreshold, normalizeHuntConfig, STARTER_DELAY_LIMIT } from '../lib/hunt';
+import { DEFAULT_HUNT_PROFILE, DEFAULT_STARTER_DELAY, huntDelay, huntShinyThreshold, HUNT_PROFILE_ERROR, HUNT_VERSION_LABELS, normalizeHuntConfig, STARTER_DELAY_LIMIT, validHuntProfile } from '../lib/hunt';
 import { labelProblems } from '../lib/labels';
+import { validSeedTimeDelay } from '../lib/seedConfig';
 
 type Listener = (e: BackendEvent) => void;
+
+// SPEC-32: 对齐 bdsp_rng 的定点物种表，双版本通用仍可查两边。
+const VERSION_EXCLUSIVE_SPECIES: Partial<Record<number, 'BD' | 'SP'>> = {
+  243: 'BD', 244: 'BD', 245: 'BD', 250: 'BD', 483: 'BD',
+  144: 'SP', 145: 'SP', 146: 'SP', 249: 'SP', 484: 'SP',
+};
 export type SceneId = 'setup' | 'waiting' | 'guard' | 'starter' | 'tid' | 'tidDone' | 'fresh';
 
 const PREVIEW_PREFERENCES_KEY = 'auto-bdsp-rng.sample.preview';
@@ -494,6 +501,8 @@ export class SampleBackend implements Backend {
           // 锁定字段以文件为准，只接受 ROI 与阈值
           next = { ...prev, roi: c.roi, threshold: c.threshold };
         } else {
+          // SPEC-03/15: 预览与桌面保存共用非负有限秒数契约，避免预览接受实机无法使用的参数。
+          if (!validSeedTimeDelay(c.advanced.timeDelay)) throw new Error('时间延迟必须为非负有限秒数');
           next = { ...c, id, locked: undefined, lockedReason: undefined, usedBy: prev?.usedBy ?? [] };
           if (mode === 'create' && p.copyTemplateFrom) {
             const src = this.templates.get(p.copyTemplateFrom);
@@ -617,6 +626,8 @@ export class SampleBackend implements Backend {
             ? { ...this.hunt, starterDelaysBySpecies: { ...this.hunt.starterDelaysBySpecies, [species]: next } }
             : { ...this.hunt, delaysBySpecies: { ...this.hunt.delaysBySpecies, [species]: next }, delay: next, delaySpecies: species };
         } else {
+          // SPEC-32: 越界或非整数 ID 不得覆盖已保存的玩家档案。
+          if (!validHuntProfile(request.config.profile ?? DEFAULT_HUNT_PROFILE)) throw new Error(HUNT_PROFILE_ERROR);
           for (const { species, starter, delay } of request.delayUpdates ?? []) {
             if (starter && (!isStarter(species) || this.estimateHuntDelay(delay, species).nextEstimate >= STARTER_DELAY_LIMIT)) {
               throw new Error(`御三家实际 Delay 须小于 ${STARTER_DELAY_LIMIT} 帧。`);
@@ -635,9 +646,11 @@ export class SampleBackend implements Backend {
         return r(p.requestId ? { items, ...meta } : items);
       }
       case 'hunt.start': {
-        this.hunt = this.mergeHuntConfig(p.config);
-        const items = this.huntPreflight(this.hunt);
+        const config = this.mergeHuntConfig(p.config);
+        const items = this.huntPreflight(config);
         if (items.some((i) => i.required && i.status === 'missing')) throw new Error('启动条件未满足');
+        // SPEC-32: 预检通过后才接收任务，拒绝错误版本时保留已保存的档案。
+        this.hunt = config;
         const runId = rid();
         this.prepareRun(runId, this.hunt.starterAuto ? 'starter' : 'hunt', this.hunt, () => this.startHuntRun(runId));
         return r({ runId });
@@ -1074,9 +1087,15 @@ export class SampleBackend implements Backend {
       correction: '用已有 Seed 从校正开始',
     };
     const hasT = !!t?.species && t.groups.length > 0;
-    items.push({ id: 'target', group: 'target', label: '目标精灵', status: hasT ? 'ok' : 'missing', required: true,
-      detail: hasT ? targetSummary(t) : t?.species ? `${spName(t.species)} · 至少需要 1 组条件` : '选择 1 种宝可梦',
-      why: hasT ? `${targetDetail(t)}。同组条件全部满足，任一组满足即可` : undefined, fix: { kind: 'addTarget' } });
+    const profile = c.profile ?? DEFAULT_HUNT_PROFILE;
+    const exclusive = t && VERSION_EXCLUSIVE_SPECIES[t.species];
+    // SPEC-32: 拒绝档案选中另一个版本的独占目标，兼容档案照常通过。
+    const conflict = !!exclusive && profile.version !== 'BDSP' && profile.version !== exclusive;
+    items.push({ id: 'target', group: 'target', label: '目标精灵', status: hasT && !conflict ? 'ok' : 'missing', required: true,
+      detail: conflict ? `${spName(t.species)}属于${HUNT_VERSION_LABELS[exclusive]}独占定点。`
+        : hasT ? targetSummary(t) : t?.species ? `${spName(t.species)} · 至少需要 1 组条件` : '选择 1 种宝可梦',
+      why: hasT && !conflict ? `${targetDetail(t)}。同组条件全部满足，任一组满足即可` : undefined, fix: { kind: 'addTarget' } });
+    if (!validHuntProfile(profile)) items.push({ id: 'profile', group: 'target', label: '玩家档案', status: 'missing', required: true, detail: HUNT_PROFILE_ERROR });
     const v = this.devices.video.status === 'connected';
     items.push({ id: 'video', group: 'device', label: '视频源', status: v ? 'ok' : 'missing', required: c.start !== 'correction' || true,
       detail: v ? `${this.devices.video.device}` : '未连接', why: '捕获 Seed、校正与 OCR 判闪需要画面', fix: { kind: 'connectVideo' } });
@@ -1095,6 +1114,14 @@ export class SampleBackend implements Backend {
       items.push({ id: 'starterScripts', group: 'script', label: '御三家脚本', status: 'ok', required: true, detail: '已自动绑定内置测种与反查脚本（bdsp-starter-reverse 0.0.5）' });
     } else {
       const s = c.scripts;
+      // SPEC-02/03: 有脚本且预留为正才启用过场，启动前只检查玩家选中的过场配置。
+      if (s.transition && c.transitionReserve > 0) {
+        const transition = this.seedConfigs.find((config) => config.kind === 'transition' && config.id === c.transitionConfigId);
+        items.push({ id: 'transitionConfig', group: 'seed', label: '过场校正配置', required: true,
+          status: transition?.hasTemplate ? 'ok' : 'missing',
+          detail: transition?.id ?? (c.transitionConfigId ? `${c.transitionConfigId}（未找到）` : '请选择过场配置'),
+          fix: transition ? { kind: 'editSeedConfig', configId: transition.id } : undefined });
+      }
       const seedRequired = c.start === 'script' || looping;
       items.push({ id: 'seed', group: 'script', label: '测种脚本', status: s.seed ? 'ok' : 'missing', required: seedRequired,
         detail: s.seed ?? '未选择', why: c.start === 'script' ? '从测种脚本开始需要' : looping ? '循环的后续轮次需要重新测种' : '单次且不从测种开始时可不选', fix: { kind: 'pickScript', slot: 'seed' } });
@@ -1112,13 +1139,9 @@ export class SampleBackend implements Backend {
     const invalidDelay = starter && delay.nextEstimate >= STARTER_DELAY_LIMIT;
     items.push({ id: 'delay', group: 'target', label: 'Delay 策略', status: invalidDelay ? 'missing' : 'ok', required: true, delay,
       detail: invalidDelay ? '御三家固定 200 帧窗口要求 Delay 小于 78 帧。' : '预计 Delay ' + delay.nextEstimate });
-    // SPEC-09: 两种起始队首都使用同步双表，需要切换和同步撞闪脚本。
-    if (!starter && c.syncMode && c.syncMode !== 'off') {
-      if (!NATURES.some((nature) => nature === c.syncNature)) items.push({ id: 'sync', group: 'target', label: '同步性格', status: 'missing', required: true, detail: '请选择同步精灵的性格。' });
-      for (const [slot, label] of [['sync_switch', '切换首发脚本'], ['sync_shiny', '同步遇闪脚本']] as const) {
-        const path = c.scripts[slot];
-        items.push({ id: slot, group: 'script', label, status: path ? 'ok' : 'missing', required: true, detail: path ?? '未选择', fix: { kind: 'pickScript', slot } });
-      }
+    // SPEC-09: 两种起始队首共用过帧和撞闪脚本，预检只补齐同步性格。
+    if (!starter && c.syncMode && c.syncMode !== 'off' && !NATURES.some((nature) => nature === c.syncNature)) {
+      items.push({ id: 'sync', group: 'target', label: '同步性格', status: 'missing', required: true, detail: '请选择同步精灵的性格。' });
     }
     const usesOcr = huntShinyThreshold(c, starter) > 0;
     if (!starter && c.escapeContinue && !usesOcr) items.push({ id: 'parameters', group: 'target', label: '运行参数', status: 'missing', required: true, detail: '启用逃跑续搜后必须将判闪阈值设为大于 0。' });
@@ -1298,14 +1321,14 @@ export class SampleBackend implements Backend {
     this.setPhase('shiny');
     const starter = kind === 'starter';
     const threshold = this.run.summary.frozen.shinyThresholdSec ?? huntShinyThreshold(this.hunt, starter);
-    const next = () => {
+    const next = (outcome: 'notShiny' | 'unknown') => {
       if (!this.run) return;
       if (starter || this.hunt.scripts.reverse) {
         this.setPhase('reverse');
         this.after(2000, () => this.reverseGuardStop(round, species));
         return;
       }
-      this.updateRound({ outcome: threshold > 0 ? 'notShiny' : 'unknown', endedAt: Date.now() });
+      this.updateRound({ outcome, endedAt: Date.now() });
       const loop = this.hunt.loop;
       if (loop.kind === 'infinite' || loop.kind === 'count' && round < loop.count) {
         this.huntRound(round + 1, species, kind);
@@ -1320,16 +1343,26 @@ export class SampleBackend implements Backend {
       if (!this.run) return;
       if (threshold === 0) {
         this.tl('info', '已跳过自动 OCR 判闪');
-        next();
+        // SPEC-11: 跳过判闪时没有未闪证据，按原轮次策略继续并保留未判定结果。
+        next('unknown');
         return;
       }
       this.setPhase('ocr');
       this.after(1800, () => {
         if (!this.run) return;
+        const region = this.ocrRegions.find(({ id }) => id === 'shinyDialog');
+        // SPEC-12: 预览用不可识别的区域模拟 OCR 失败；没有间隔证据时保护现场以免漏闪。
+        if (!region || region.rect.w <= 0 || region.rect.h <= 0) {
+          this.updateRound({ outcome: 'unknown', endedAt: Date.now() });
+          this.finishRun({ runId: this.run.runId, round, phase: 'ocr', code: starter ? 'starterUnknown' : 'completed',
+            title: '未能完成自动判闪', detail: '请人工核对当前游戏画面。', framePreserved: true,
+            evidence: [], candidateIds: [], suggestions: [{ label: '检查 OCR 区域', action: { kind: 'openOcr', region: 'shinyDialog' } }] });
+          return;
+        }
         const measured = 4.71;
         const shiny = measured > threshold;
         this.tl('result', `OCR 判闪：${shiny ? '出闪' : '未出闪'}（间隔 ${measured.toFixed(2)} 秒，阈值 ${threshold.toFixed(2)} 秒）`);
-        if (!shiny) return next();
+        if (!shiny) return next('notShiny');
         this.updateRound({ outcome: 'shiny', endedAt: Date.now() });
         this.finishRun({ runId: this.run.runId, round, phase: 'ocr', code: starter ? 'starterShiny' : 'shinyFound',
           title: 'OCR 判定出闪', detail: '判闪间隔已超过阈值，请在画面上确认。',

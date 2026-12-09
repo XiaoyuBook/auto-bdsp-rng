@@ -386,12 +386,14 @@ export function openLog(ctx?: AppState['ui']['logContext']) {
   setState((s) => ({ ui: { ...s.ui, modal: 'log', logContext: ctx, popover: null }, unseenWarn: 0 }));
 }
 
-/** 统一处理“去补齐”：设备类直接打开设备面板，其余交给页面就地处理 */
-export function requestFix(action: FixAction) {
+/** 处理“去补齐”，itemId 为可选的预检项标识，决定打开哪个配置槽。 */
+export function requestFix(action: FixAction, itemId?: string) {
   if (action.kind === 'connectVideo') return setUi({ popover: 'video' });
   if (action.kind === 'connectEasyCon') return setUi({ popover: 'easycon' });
   if (action.kind === 'openOcr') return navigate('ocr', { region: action.region });
-  if (action.kind === 'editSeedConfig') return beginSeedEdit('edit', action.configId, `${state.nav.page}.seed`);
+  // SPEC-03: 过场预检项打开自己的编辑卡，避免保存回执写入普通测种槽。
+  if (action.kind === 'editSeedConfig') return beginSeedEdit('edit', action.configId,
+    itemId === 'transitionConfig' ? 'hunt.transition' : `${state.nav.page}.seed`);
   setState(() => ({ fixRequest: { action, seq: fixSeq++ } }));
 }
 export function clearFix() {

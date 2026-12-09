@@ -35,13 +35,24 @@ impl LabelEvaluator for ObservedLabels<'_, '_> {
 /// 脚本首个物理输入前的一次性门禁。
 pub type FirstInputCheck<'a> = dyn FnMut(&ScriptLocation) -> Result<(), AdapterError> + 'a;
 
+pub(crate) const HIT_PARAMETER: &str = "_闪帧";
+
+pub(crate) const ADVANCE_PARAMETER: &str = "_目标帧数";
+pub(crate) const SWITCH_LOCAL: &str = "$精灵切换开关";
+pub(crate) const TELEPORT_PARAMETER: &str = "_瞬移精灵槽位";
+
 /// 运行期保持不变的脚本、导入与标签。编译失败时不得进入自动流程。
 #[derive(Clone, Debug)]
 pub struct FrozenScript {
     program: Arc<ScriptProgram>,
     labels: Arc<BTreeMap<String, ImageLabel>>,
+    pub(crate) has_advance_parameter: bool,
+    pub(crate) has_switch_local: bool,
+    pub(crate) has_integer_teleport_parameter: bool,
     /// 脚本头的 `_闪帧`，单位为帧。缺失时为零。
     pub script_wait_frames: u64,
+    /// 显式脚本等待，单位为帧。`None` 表示没有 `_闪帧`，由流程等待。
+    pub declared_flash_frames: Option<u64>,
 }
 
 impl FrozenScript {
@@ -51,7 +62,7 @@ impl FrozenScript {
         if text.trim().is_empty() {
             return Err(WorkflowFailure::script("脚本为空"));
         }
-        let script_wait_frames = fixed_wait_frames(text)?;
+        let declared_flash_frames = fixed_wait_frames(text)?;
         let program = compile_bundle(bundle).map_err(WorkflowFailure::script)?;
         // 如有视觉标签，在启动前报告缺失资产，避免运行中才发现路径有误。
         for label in program.label_references() {
@@ -59,10 +70,21 @@ impl FrozenScript {
                 return Err(WorkflowFailure::script(format!("脚本缺少标签 {label}")));
             }
         }
+        // SPEC-05 / SPEC-09: 检查可覆盖的声明而非参数引用，避免选入无推进参数的脚本。
+        let parameters = bundle.main.parameters();
+        let has_advance_parameter = parameters.iter().any(|p| p.name == ADVANCE_PARAMETER);
+        let has_integer_teleport_parameter = parameters
+            .iter()
+            .any(|p| p.name == TELEPORT_PARAMETER && p.value.parse::<i32>().is_ok());
+        let has_switch_local = has_switch_initializer(text);
         Ok(Self {
             program: Arc::new(program),
             labels: Arc::new(bundle.labels.clone()),
-            script_wait_frames,
+            has_advance_parameter,
+            has_switch_local,
+            has_integer_teleport_parameter,
+            script_wait_frames: declared_flash_frames.unwrap_or_default(),
+            declared_flash_frames,
         })
     }
 
@@ -83,7 +105,14 @@ impl FrozenScript {
         before_lease: Option<&mut dyn FnMut() -> Result<(), WorkflowFailure>>,
         before_first_input: Option<&mut FirstInputCheck<'_>>,
     ) -> Result<(), WorkflowFailure> {
-        self.execute(ctx, before_lease, before_first_input, [], None, false)
+        self.execute(
+            ctx,
+            before_lease,
+            before_first_input,
+            [],
+            None,
+            (false, false),
+        )
     }
 
     /// 执行冻结脚本并为本轮注入只读 ECS 参数。
@@ -92,42 +121,50 @@ impl FrozenScript {
         ctx: &AutomationContext<'_>,
         parameters: [(String, ScriptValue); N],
     ) -> Result<(), WorkflowFailure> {
-        self.execute(ctx, None, None, parameters, None, false)
+        self.execute(ctx, None, None, parameters, None, (false, false))
     }
 
-    /// 运行撞闪脚本并转发图像标签分值，原始脚本与错误行为保持一致。
-    pub(crate) fn run_observing_labels(
+    /// 运行共享撞闪脚本，可注入本轮瞬移槽位，并转发游走标签分值。
+    pub(crate) fn run_hunt_hit(
         &self,
         ctx: &AutomationContext<'_>,
         before_lease: Option<&mut dyn FnMut() -> Result<(), WorkflowFailure>>,
         before_first_input: Option<&mut FirstInputCheck<'_>>,
-        observe: LabelObserver<'_>,
+        observe: Option<LabelObserver<'_>>,
+        teleport_slot: Option<i32>,
+        flash_frames: Option<i32>,
     ) -> Result<(), WorkflowFailure> {
         // SPEC-11: 游走脚本确认离开宝可表之后，才开始计算对话超时。
         self.execute(
             ctx,
             before_lease,
             before_first_input,
-            [],
-            Some(observe),
-            false,
+            [
+                (TELEPORT_PARAMETER, teleport_slot),
+                (HIT_PARAMETER, flash_frames),
+            ]
+            .into_iter()
+            .filter_map(|(name, value)| value.map(|value| (name.into(), ScriptValue::Int(value)))),
+            observe,
+            (false, false),
         )
     }
 
-    /// 按帧注入目标推进量；过场后的补跑清零旧版地下过帧局部变量。
+    /// 注入目标推进帧数和本次执行的局部开关；执行失败则返回底层错误。
     pub(crate) fn run_hunt_advance(
         &self,
         ctx: &AutomationContext<'_>,
         frames: i32,
         passed: bool,
+        switch_lead: bool,
     ) -> Result<(), WorkflowFailure> {
         self.execute(
             ctx,
             None,
             None,
-            [("_目标帧数".into(), ScriptValue::Int(frames))],
+            [(ADVANCE_PARAMETER.into(), ScriptValue::Int(frames))],
             None,
-            passed,
+            (passed, switch_lead),
         )
     }
 
@@ -138,7 +175,7 @@ impl FrozenScript {
         mut before_first_input: Option<&mut FirstInputCheck<'_>>,
         parameters: impl IntoIterator<Item = (String, ScriptValue)>,
         observe: Option<LabelObserver<'_>>,
-        disable_underground: bool,
+        (disable_underground, switch_lead): (bool, bool),
     ) -> Result<(), WorkflowFailure> {
         ctx.check()?;
         let program = (*self.program).clone();
@@ -192,6 +229,10 @@ impl FrozenScript {
             // SPEC-05: 已出洞用地面脚本推进，初始化覆盖按原版变量名匹配。
             runtime = runtime.with_local_initializer("$地下过帧", ScriptValue::Int(0));
         }
+        if switch_lead {
+            // SPEC-09: 只修改本次过帧解释器的初值，下次复用与取消都不写回磁盘或冻结脚本。
+            runtime = runtime.with_local_initializer(SWITCH_LOCAL, ScriptValue::Int(1));
+        }
         loop {
             if let Err(error) = ctx.check() {
                 let _ = runtime.stop();
@@ -225,22 +266,44 @@ impl FrozenScript {
     }
 }
 
-fn fixed_wait_frames(text: &str) -> Result<u64, WorkflowFailure> {
+fn has_switch_initializer(text: &str) -> bool {
+    let mut in_function = false;
+    for line in text.lines() {
+        let code = line.split('#').next().unwrap_or_default().trim();
+        match code.split_whitespace().next() {
+            Some(token) if token.eq_ignore_ascii_case("FUNC") => in_function = true,
+            Some(token) if token.eq_ignore_ascii_case("ENDFUNC") => in_function = false,
+            _ if !in_function => {
+                if let Some((name, value)) = code.split_once('=')
+                    && name.trim() == SWITCH_LOCAL
+                {
+                    // SPEC-09: 原版改写过帧脚本中的数字开关，不能把函数内引用当作队首动作。
+                    return value.trim().parse::<i32>().is_ok();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn fixed_wait_frames(text: &str) -> Result<Option<u64>, WorkflowFailure> {
     for line in text.lines() {
         let code = line.split('#').next().unwrap_or_default();
         let Some((key, value)) = code.split_once('=') else {
             continue;
         };
-        if key.trim() == "_闪帧" {
+        if key.trim() == HIT_PARAMETER {
             return value
                 .trim()
                 .parse::<u64>()
                 .ok()
                 .filter(|value| *value <= 1_000_000)
+                .map(Some)
                 .ok_or_else(|| WorkflowFailure::script("_闪帧 必须是 0 至 1000000 的固定整数"));
         }
     }
-    Ok(0)
+    Ok(None)
 }
 
 struct ScriptClock<'a, 'ctx>(&'a AutomationContext<'ctx>);

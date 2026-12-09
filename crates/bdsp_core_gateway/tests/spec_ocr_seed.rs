@@ -370,6 +370,167 @@ fn seed_eye_threshold_accepts_the_same_range_in_every_start_path() {
 }
 
 #[test]
+fn hunt_profile_rejects_exclusive_targets_before_any_input() {
+    let fixture = Fixture::new(MockOcrEngine::fixed("", 0.99));
+    saved_seed(&fixture, "normal", 0, false);
+    let mock = mock_controller(&fixture);
+    let reports_before = mock.reports();
+    fixture.request("scripts.save", json!({"path":"profile.txt","text":"A 20"}));
+    // SPEC-32: 枚举两种独占目标和三种版本。真正只有版本不匹配时，启动仍须在脚本首键前拒绝。
+    for (species, exclusive) in [(483, "BD"), (484, "SP")] {
+        for version in ["SP", "BD", "BDSP"] {
+            let payload = json!({"config":{
+                "seedConfigId":SEED_CONFIG_ID,"start":"script","shinyThresholdSec":0,
+                "target":{"species":species,"groups":[{}]},"scripts":{"seed":"profile.txt","shiny":"profile.txt"},
+                "profile":{"version":version,"tid":0,"sid":65535}
+            }});
+            let check = fixture.request("hunt.preflight", payload.clone());
+            let items = check["items"].as_array().unwrap();
+            let target = items.iter().find(|item| item["id"] == "target").unwrap();
+            let allowed = version == "BDSP" || version == exclusive;
+            assert_eq!(
+                target["status"],
+                if allowed { "ok" } else { "missing" },
+                "{payload}: {check}"
+            );
+            assert!(
+                items.iter().all(|item| item["id"] == "target"
+                    || item["required"] != true
+                    || item["status"] == "ok"),
+                "{check}"
+            );
+            if !allowed {
+                let error = fixture.core.request("hunt.start", payload).unwrap_err();
+                assert_eq!(error.code.as_deref(), Some("PREFLIGHT_BLOCKED"));
+                assert!(error.message.contains("版本"), "{error}");
+                assert_eq!(mock.reports(), reports_before);
+            }
+        }
+    }
+}
+
+#[test]
+fn hunt_search_uses_the_trainer_profile_frozen_at_admission() {
+    use bdsp_rng::SeedPair64;
+    let run = |tid: u16, sid: u16| {
+        let fixture = Fixture::new(MockOcrEngine::fixed("", 0.99));
+        saved_seed(&fixture, "normal", 0, false);
+        let _mock = mock_controller(&fixture);
+        let rx = fixture.core.subscribe_events();
+        fixture.request(
+            "scripts.save",
+            json!({"path":"profile.txt","text":"WAIT 60000"}),
+        );
+        let mut payload = json!({"config":{
+            "seedConfigId":SEED_CONFIG_ID,"start":"capture","shinyThresholdSec":0,"range":64,
+            "target":{"species":483,"groups":[{}]},"scripts":{"shiny":"profile.txt"},
+            "profile":{"version":"BD","tid":tid,"sid":sid}
+        }});
+        let started = fixture.request("hunt.start", payload.clone());
+        // SPEC-32: 在首轮搜索前保存不兼容的档案，运行必须继续使用准入时冻结的版本和 ID。
+        payload["config"]["profile"] = json!({"version":"SP","tid":0,"sid":0});
+        let saved = fixture.request("hunt.saveConfig", payload);
+        assert_eq!(saved["profile"]["version"], "SP");
+        drive_blinks(
+            &fixture,
+            &rx,
+            SeedPair64(0x1234_5678_9ABC_DEF0, 0x1234_FEDC_BA98_7654),
+            0,
+            40,
+        );
+        let event = wait_event(&rx, |e| e["type"] == "search.snapshot");
+        let snapshot = &event["snapshot"];
+        let page = fixture.request("records.candidates", json!({
+            "runId":started["runId"],"round":snapshot["round"],"snapshotId":snapshot["snapshotId"],
+            "offset":0,"limit":65
+        }));
+        fixture.request("task.stop", json!({"runId":started["runId"]}));
+        (snapshot["seed0"].clone(), snapshot["seed1"].clone(), page)
+    };
+    let (seed0, seed1, first) = run(12345, 54321);
+    let first = first["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["shiny"] == "none")
+        .unwrap();
+    let pid = u32::from_str_radix(first["pid"].as_str().unwrap(), 16).unwrap();
+    // 将玩家 XOR 设为这行原展示 PID 的两半异或，迫使示例有可观测的 PID 差异。
+    let (next_seed0, next_seed1, second) = run((pid >> 16) as u16, pid as u16);
+    assert_eq!((seed0, seed1), (next_seed0, next_seed1));
+    let second = second["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["adv"] == first["adv"])
+        .unwrap();
+    assert_eq!(second["pid"], format!("{:08X}", pid ^ 0x1000_0000));
+    for property in [
+        "species", "ec", "ivs", "nature", "ability", "gender", "shiny",
+    ] {
+        assert_eq!(first[property], second[property], "{property}");
+    }
+}
+
+#[test]
+fn manual_capture_and_probe_validate_both_template_edges_before_any_input() {
+    let fixture = Fixture::new(MockOcrEngine::fixed("", 0.99));
+    let mock = mock_controller(&fixture);
+    let reports_before = mock.reports();
+    let events = fixture.core.subscribe_events();
+    let input = |test| json!({"seedConfigId":SEED_CONFIG_ID,"mode":"seed","test":test});
+    let roi = |x, y, w, h| json!({"x":x,"y":y,"w":w,"h":h});
+    let pixels = std::array::from_fn::<_, { 64 * 64 }, _>(|i| ((i + i / 64) % 2 * 255) as u8);
+    publish_gray(&fixture, 1, 64, 64, &pixels);
+    let draft = fixture.request(
+        "config.captureTemplate",
+        json!({
+            "configId":SEED_CONFIG_ID,"rect":roi(0, 0, 16, 16),"frameId":1
+        }),
+    );
+    let mut config = fixture.request("config.saveSeed", json!({
+        "mode":"create","templateDraftId":draft["draftId"],
+        "config":{"id":SEED_CONFIG_ID,"kind":"normal","roi":roi(0, 0, 16, 16),"threshold":0.9,"npc":0}
+    }));
+    // SPEC-15: 两条入口读取同一份保存值，同尺寸刚好贴边可以采集，非法尺寸在任何输入前拒绝。
+    for (rect, reason) in [
+        (
+            roi(0, 0, 8, 8),
+            Some("眼睛模板宽度 16 像素大于识别区域宽度 8 像素"),
+        ),
+        (
+            roi(0, 0, 15, 16),
+            Some("眼睛模板宽度 16 像素大于识别区域宽度 15 像素"),
+        ),
+        (
+            roi(0, 0, 16, 15),
+            Some("眼睛模板高度 16 像素大于识别区域高度 15 像素"),
+        ),
+        (roi(49, 48, 16, 16), Some("识别区域须完整放入当前视频画面")),
+        (roi(48, 49, 16, 16), Some("识别区域须完整放入当前视频画面")),
+        (roi(48, 48, 16, 16), None),
+    ] {
+        config["roi"] = rect;
+        fixture.request("config.saveSeed", json!({"mode":"update","config":config}));
+        for test in [false, true] {
+            let result = fixture.core.request("capture.start", input(test));
+            if let Some(reason) = reason {
+                let error = result.unwrap_err();
+                assert!(error.message.contains(reason), "{error}");
+                assert_eq!(mock.reports(), reports_before);
+                assert!(fixture.request("capture.state", json!({}))["attempt"].is_null());
+            } else {
+                result.unwrap();
+                let started = wait_event(&events, |event| event["type"] == "capture.progress");
+                assert_eq!(started["done"], 0);
+                fixture.request("capture.stop", json!({}));
+                wait_event(&events, |event| event["type"] == "capture.result");
+            }
+        }
+    }
+}
+
+#[test]
 fn seed_eye_threshold_save_still_rejects_values_outside_the_closed_interval() {
     let fixture = Fixture::new(MockOcrEngine::fixed("", 0.99));
     saved_seed(&fixture, "normal", 0, false);
@@ -477,6 +638,12 @@ fn drive_blinks(
         publish_eye(fixture, at, true);
         done += 1;
         wait_event(rx, |e| e["type"] == "capture.progress" && e["done"] == done);
+        if done % 10 == 0 && done < count {
+            // SPEC-18: 有手柄时每第 10 眨会按住 L 100 ms 保活；在虚拟时钟下先放行该 100 ms，避免吞掉睁眼帧。
+            thread::park_timeout(Duration::from_millis(25));
+            fixture.clock.advance_to(at + 150);
+            thread::park_timeout(Duration::from_millis(25));
+        }
         if mark == 1 {
             // 双眨的第二次闭眼需要不同像素，重复采集的上一帧会被去重。
             publish_gray(fixture, at + 356, 2, 2, &[0, 129, 128, 255]);
@@ -484,6 +651,10 @@ fn drive_blinks(
             thread::park_timeout(Duration::from_millis(35));
         }
         publish_eye(fixture, at + 820, false);
+        if done % 10 == 0 && done < count {
+            thread::park_timeout(Duration::from_millis(25));
+            publish_eye(fixture, at + 950, false);
+        }
         if done == count {
             return (at, start + i + 1);
         }

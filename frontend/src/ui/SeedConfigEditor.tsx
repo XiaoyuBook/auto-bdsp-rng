@@ -8,6 +8,7 @@ import { NumInput, Seed } from './common';
 import { scoreView } from './MatchScore';
 import { rectText } from '../lib/format';
 import { errorText } from '../lib/frames';
+import { validSeedTimeDelay } from '../lib/seedConfig';
 
 const KIND_TEXT: Record<SeedConfigKind, string> = { normal: '普通', tid: 'TID', transition: '过场', starter: '御三家专用' };
 const NAME_RE = /^[\w\-.\u4e00-\u9fa5]+\.json$/;
@@ -40,17 +41,9 @@ export function SeedConfigField({
   testId?: string;
 }) {
   const list = useSeedConfigs();
-  const { edit, saved } = useStore((s) => ({ edit: s.seedEdit, saved: s.seedSaved }), shallow);
   const id = fixedId ?? value;
   const cfg = list.find((c) => c.id === id);
-  const editingHere = edit?.scope === scope;
-  const lastSaved = useRef(saved?.seq ?? 0);
-  useEffect(() => {
-    if (saved && saved.scope === scope && saved.seq !== lastSaved.current) {
-      lastSaved.current = saved.seq;
-      if (!fixedId && saved.id !== value) onChange?.(saved.id);
-    }
-  }, [saved]);
+  const editingHere = useScopedSeedEditor(scope, id, fixedId ? undefined : onChange);
   const options = list.filter((c) => !kinds || kinds.includes(c.kind));
   const lockedCfg = !!cfg?.locked?.length;
 
@@ -92,6 +85,19 @@ export function SeedConfigField({
   );
 }
 
+/** 同步当前槽位的编辑卡与保存回执，ID 变化时调用选择回调。 */
+export function useScopedSeedEditor(scope: string, id?: string, onSelect?: (id: string) => void) {
+  const { edit, saved } = useStore((s) => ({ edit: s.seedEdit, saved: s.seedSaved }), shallow);
+  const lastSaved = useRef(saved);
+  useEffect(() => {
+    // SPEC-03: 只有发起编辑的槽位可接收保存回执，过场校正与普通测种不可串位。
+    if (saved === lastSaved.current) return;
+    lastSaved.current = saved;
+    if (saved?.scope === scope && saved.id !== id) onSelect?.(saved.id);
+  }, [saved, scope, id, onSelect]);
+  return edit?.scope === scope;
+}
+
 function TplThumb({ url, size, h = 26 }: { url?: string; size?: { w: number; h: number }; h?: number }) {
   if (!url) return <span className="tpl-empty" style={{ height: h }}>无模板</span>;
   return <img className="tpl-thumb" src={url} alt="眼睛模板" style={{ height: h }} title={size ? `${size.w}×${size.h}` : undefined} />;
@@ -112,7 +118,8 @@ function SeedSummary({ c }: { c: SeedConfig }) {
   );
 }
 
-function SeedEditCard({ testId }: { testId: string }) {
+/** 在已激活的配置槽下展示草稿编辑卡，保存或取消都会关闭该槽的卡片。 */
+export function SeedEditCard({ testId }: { testId: string }) {
   const e = useStore((s) => s.seedEdit)!;
   const list = useStore((s) => s.seedConfigs);
   const overlay = useStore((s) => s.overlay);
@@ -154,8 +161,11 @@ function SeedEditCard({ testId }: { testId: string }) {
   const tplUrl = e.template?.url ?? c.templateUrl;
   const tplSize = e.template ? { w: e.template.rect.w, h: e.template.rect.h } : c.templateSize;
 
+  // SPEC-03/15: 白屏等待以秒计入校正时钟，拒绝负值和非有限值，Timeline NPC 的 -1 独立保留。
+  const timeDelayError = !lock.has('advanced') && !validSeedTimeDelay(c.advanced.timeDelay);
   const save = async () => {
     if (nameErr) return toast(nameErr, 'warn');
+    if (timeDelayError) return toast('时间延迟必须为非负有限秒数', 'warn');
     setSaving(true);
     try {
       const usedBy = base?.usedBy ?? [];
@@ -287,7 +297,16 @@ function SeedEditCard({ testId }: { testId: string }) {
           <>
             <div className="fields">
               {num('NPC 数', c.npc, (v) => updateSeedEdit({ npc: v }), 0, 99)}
-              {num('时间延迟', adv.timeDelay, (v) => setAdv('timeDelay', v), -999, 999, 'Time Delay')}
+              <div className="field">
+                <label htmlFor="seed-time-delay">时间延迟（秒）</label>
+                <input id="seed-time-delay" className="inp num" type="number" min={0} step="any"
+                  value={Number.isFinite(adv.timeDelay) ? adv.timeDelay : ''}
+                  aria-invalid={timeDelayError} aria-describedby="seed-time-delay-hint"
+                  onChange={(e) => setAdv('timeDelay', e.currentTarget.valueAsNumber)} />
+                <span id="seed-time-delay-hint" className={timeDelayError ? 'warn-t' : 'hint'}>
+                  {timeDelayError ? '时间延迟必须为非负有限秒数' : '可填 0 或小数秒，例如 0.25。'}
+                </span>
+              </div>
               {num('帧数延迟', adv.advanceDelay, (v) => setAdv('advanceDelay', v), 0, 9999, 'Advance Delay', '帧')}
               {num('帧数延迟 2', adv.advanceDelay2, (v) => setAdv('advanceDelay2', v), 0, 9999, 'Advance Delay 2', '帧')}
               {num('Timeline NPC 数', adv.timelineNpc, (v) => setAdv('timelineNpc', v), -1, 99)}
@@ -312,7 +331,7 @@ function SeedEditCard({ testId }: { testId: string }) {
           : <button className="btn" onClick={test} disabled={dirty || saving || startingTest || !videoReady || !!capture || !base?.hasTemplate || (c.kind === 'transition' && !recent)} title={dirty ? '请先保存后再试测' : '使用已保存的配置试测'} data-testid="seed-test">{startingTest ? <Spinner /> : <I.eye s={14} />}{testResult ? '再次测试' : '测试捕捉'}</button>}
         <span className="sp" />
         <button className="btn" disabled={saving || startingTest || testing} onClick={cancelSeedEdit} data-testid="seed-cancel">取消</button>
-        <button className="btn primary" disabled={saving || startingTest || testing || !dirty || !!nameErr} onClick={save} data-testid="seed-save">{saving ? <Spinner /> : <I.save s={14} />}保存配置</button>
+        <button className="btn primary" disabled={saving || startingTest || testing || !dirty || !!nameErr || timeDelayError} onClick={save} data-testid="seed-save">{saving ? <Spinner /> : <I.save s={14} />}保存配置</button>
       </div>
     </div>
   );

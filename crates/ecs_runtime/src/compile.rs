@@ -126,7 +126,7 @@ pub fn compile_text(file: &str, text: &str) -> Result<ScriptProgram, ScriptError
 }
 
 /// 编译内存包中的依赖和入口，定位信息保留包内文件名及物理行号。
-/// 可以引用尚未配置的标签。实际执行到相应表达式时才检查求值结果。
+/// 已确认损坏的标签在编译时失败。尚未配置的标签仍在执行到相应表达式时检查求值结果。
 pub fn compile_bundle(bundle: &ScriptBundle) -> Result<ScriptProgram, ScriptError> {
     let mut builder = Builder {
         program: ScriptProgram {
@@ -212,7 +212,23 @@ pub fn compile_bundle(bundle: &ScriptBundle) -> Result<ScriptProgram, ScriptErro
             }
         }
     }
-    Ok(builder.program)
+    let program = builder.program;
+    // SPEC-24 / 实机审查 #7: 只拦截入口或导入库实际引用的坏标签，在发出任何按键前定位错误。
+    for label in program.label_references() {
+        if let Some(reason) = bundle.label_errors.get(label) {
+            let reference = program
+                .code
+                .iter()
+                .find(|ins| matches!(&ins.op, Op::Read(name) if name.strip_prefix('@') == Some(label)))
+                .expect("静态标签引用来自读取指令");
+            return Err(ScriptError::new(
+                "SCRIPT_COMPILE",
+                format!("图像标签「{label}」无法加载：{reason}"),
+                &reference.location,
+            ));
+        }
+    }
+    Ok(program)
 }
 
 fn unsupported_amiibo(location: &ScriptLocation) -> ScriptError {

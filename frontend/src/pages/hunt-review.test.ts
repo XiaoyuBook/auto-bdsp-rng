@@ -1,0 +1,308 @@
+import { Children, isValidElement, type ReactElement, type ReactNode } from 'react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { HuntConfig } from '../contract/types';
+import { SampleBackend } from '../sample/backend';
+import { connectBackend, getState, missingRequired, setState } from '../store';
+import { SeedConfigField } from '../ui/SeedConfigEditor';
+import { OUTCOME } from '../ui/run';
+import { HuntConfigView, TransitionConfigSlot } from './Hunt';
+import { RecordsPage } from './Records';
+
+// 与页面现有测试一致，驱动真实 JSX 事件与预览请求，无需另加浏览器依赖。
+type Hook = { value: unknown; deps?: readonly unknown[]; cleanup?: void | (() => void) };
+const hooks = vi.hoisted(() => ({ index: 0, slots: [] as Hook[], effects: [] as Array<() => void> }));
+vi.mock('react', async (load) => ({
+  ...await load<typeof import('react')>(),
+  useState: (initial: unknown) => {
+    const slot = hooks.slots[hooks.index++] ??= { value: typeof initial === 'function' ? initial() : initial };
+    return [slot.value, (next: unknown) => { slot.value = typeof next === 'function' ? next(slot.value) : next; }];
+  },
+  useRef: (current: unknown) => (hooks.slots[hooks.index++] ??= { value: { current } }).value,
+  useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => {
+    const slot = hooks.slots[hooks.index++] ??= { value: null };
+    if (deps && deps.length === slot.deps?.length && deps.every((dep, i) => Object.is(dep, slot.deps?.[i]))) return;
+    slot.deps = deps;
+    hooks.effects.push(() => { slot.cleanup?.(); slot.cleanup = effect(); });
+  },
+  useMemo: (compute: () => unknown, deps: readonly unknown[]) => {
+    const slot = hooks.slots[hooks.index++] ??= { value: null };
+    if (!slot.deps || deps.length !== slot.deps.length || deps.some((dep, i) => !Object.is(dep, slot.deps?.[i]))) {
+      slot.value = compute();
+      slot.deps = deps;
+    }
+    return slot.value;
+  },
+}));
+vi.mock('../store', async (load) => {
+  const store = await load<typeof import('../store')>();
+  return { ...store, useStore: (select: (state: ReturnType<typeof store.getState>) => unknown) => select(store.getState()) };
+});
+
+function mount(fn: () => ReactNode) {
+  const slots: Hook[] = [];
+  return () => {
+    const parent = { ...hooks };
+    Object.assign(hooks, { index: 0, slots, effects: [] });
+    try {
+      const tree = fn();
+      hooks.effects.forEach((effect) => effect());
+      return tree;
+    } finally {
+      Object.assign(hooks, parent);
+    }
+  };
+}
+
+type Node = ReactElement<Record<string, any>>;
+function nodes(tree: ReactNode): Node[] {
+  return Children.toArray(tree).flatMap((node) => isValidElement<Record<string, any>>(node) ? [node, ...nodes(node.props.children)] : []);
+}
+const find = (tree: ReactNode, name: string) => nodes(tree).find((node) => node.props['data-testid'] === name)!;
+const text = (tree: ReactNode): string => Children.toArray(tree).map((node) => isValidElement<{ children?: ReactNode }>(node) ? text(node.props.children) : String(node)).join('');
+const button = (tree: ReactNode, name: string) => nodes(tree).find((node) => node.type === 'button' && text(node.props.children) === name)!;
+const initial = getState();
+let disconnect: (() => void) | undefined;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.stubGlobal('Image', class {});
+  vi.stubGlobal('window', { setTimeout, setInterval });
+});
+afterEach(() => {
+  disconnect?.();
+  disconnect = undefined;
+  setState(() => initial);
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+async function settle<T>(promise: Promise<T>) {
+  await vi.advanceTimersByTimeAsync(160);
+  return promise;
+}
+
+function readyHunt(backend: SampleBackend): HuntConfig {
+  return { ...backend.hunt, loop: { kind: 'once' }, scripts: { ...backend.hunt.scripts, shiny: '撞闪.txt', reverse: null } };
+}
+
+// SPEC-03: 两个配置独立选择，直接编辑和预检编辑都只回写自己的槽。
+it.each(['direct', 'preflight'] as const)('通过 %s 编辑、取消并重开普通与过场配置', async (entry) => {
+  const backend = new SampleBackend();
+  disconnect = connectBackend(backend);
+  const normalId = 'config_cave.json';
+  const transitionId = 'config_transition.json';
+  if (entry === 'preflight') backend.seedConfigs.forEach((config) => { config.hasTemplate = false; });
+  setState(() => ({ nav: { page: 'hunt', seq: 1 }, seedConfigs: structuredClone(backend.seedConfigs), connected: true, devices: backend.devices }));
+  const initialConfig = readyHunt(backend);
+  initialConfig.scripts.transition = '过场.txt';
+  initialConfig.transitionConfigId = undefined;
+  let config: HuntConfig = initialConfig;
+  const setCfg = (next: HuntConfig) => { config = next; };
+  const request = vi.spyOn(backend, 'request');
+  const view = mount(() => HuntConfigView({ cfg: config, savedConfig: initialConfig, setCfg, dirty: true, saveConfig: (cfg) => backend.request('hunt.saveConfig', { config: cfg }) }));
+  button(view(), '过场与逃跑续搜').props.onClick();
+  const renderSlot = (component: typeof SeedConfigField | typeof TransitionConfigSlot) =>
+    mount(() => component(nodes(view()).find((node) => node.type === component)!.props as never));
+  const normal = renderSlot(SeedConfigField);
+  const transition = renderSlot(TransitionConfigSlot);
+  find(normal(), 'seed-config-select').props.onChange({ target: { value: normalId } });
+  nodes(transition()).find((node) => node.type === 'select')!.props.onChange({ target: { value: transitionId } });
+  expect(nodes(transition()).find((node) => node.type === 'select')!.props.value).toBe(transitionId);
+  expect(text(transition())).toContain('当前配置将采集 7 眨');
+  view();
+  await vi.advanceTimersByTimeAsync(300);
+
+  for (const [slot, id, other, check] of [[normal, normalId, transition, 'seedConfig'], [transition, transitionId, normal, 'transitionConfig']] as const) {
+    if (entry === 'preflight' && check === 'transitionConfig') button(view(), '过场与逃跑续搜').props.onClick();
+    const open = () => entry === 'preflight'
+      ? nodes(view()).find((node) => node.props['data-fix'] === check)!.props.onClick()
+      : check === 'seedConfig' ? find(slot(), 'seed-config-edit').props.onClick() : button(slot(), '编辑此配置').props.onClick();
+    open();
+    expect(getState().seedEdit).toMatchObject({ scope: check === 'seedConfig' ? 'hunt.seed' : 'hunt.transition', baseId: id });
+    const editorNode = nodes(slot()).find((node) => typeof node.type === 'function' && node.type.name === 'SeedEditCard')!;
+    expect(editorNode).toBeDefined();
+    expect(nodes(other()).some((node) => node.type === editorNode.type)).toBe(false);
+    const editor = mount(() => (editorNode.type as (p: Node['props']) => ReactNode)(editorNode.props));
+    find(editor(), 'seed-onepk').props.onChange({ target: { checked: true } });
+    find(editor(), 'seed-cancel').props.onClick();
+    expect(getState().seedEdit).toBeNull();
+    expect(getState().seedConfigs.find((item) => item.id === id)?.onePkNpc).toBe(false);
+    open();
+    find(editor(), 'seed-onepk').props.onChange({ target: { checked: true } });
+    // 测试无浏览器画布，用一份有效模板代替人工框选并走预览保存流程。
+    backend['templates'].set(id, { rect: { x: 0, y: 0, w: 2, h: 2 }, url: '', data: new Float32Array(4), w: 2, h: 2, norm: 1 });
+    await settle(find(editor(), 'seed-save').props.onClick());
+    expect(getState().seedSaved?.scope).toBe(check === 'seedConfig' ? 'hunt.seed' : 'hunt.transition');
+    other();
+    slot();
+    expect(config).toMatchObject({ seedConfigId: normalId, transitionConfigId: transitionId });
+  }
+  expect(text(transition())).not.toContain('当前配置将采集 7 眨');
+  await settle(button(view(), '保存配置').props.onClick());
+  const reopened = await settle(backend.request('hunt.getConfig', {}));
+  expect(reopened).toMatchObject({ seedConfigId: normalId, transitionConfigId: transitionId });
+  expect(backend.seedConfigs.find((item) => item.id === transitionId)?.onePkNpc).toBe(true);
+  const items = backend.huntPreflight(reopened);
+  expect(items.filter((item) => item.id === 'seedConfig' || item.id === 'transitionConfig').map(({ id, status }) => [id, status]))
+    .toEqual([['seedConfig', 'ok'], ['transitionConfig', 'ok']]);
+  expect(missingRequired(items)).toEqual([]);
+  view();
+  await vi.advanceTimersByTimeAsync(300);
+  expect(find(view(), 'start').props.disabled).toBe(false);
+  const started = find(view(), 'start').props.onClick();
+  await vi.advanceTimersByTimeAsync(350);
+  await started;
+  for (const command of ['hunt.preflight', 'hunt.start']) {
+    expect(request).toHaveBeenCalledWith(command, expect.objectContaining({ config: expect.objectContaining({ seedConfigId: normalId, transitionConfigId: transitionId }) }));
+  }
+});
+
+// SPEC-02/03: 只有过场脚本启用且预留大于零时才要求有效的过场配置。
+it.each([undefined, 'deleted.json', 'config_cave.json', 'config_transition.json'].flatMap((id) =>
+  [false, true].flatMap((script) => [0, 1].map((reserve) => ({ id, script, reserve })))),
+)('按 $script / $reserve / $id 检查过场启用与配置', ({ id, script, reserve }) => {
+  const backend = new SampleBackend();
+  const config = readyHunt(backend);
+  const items = backend.huntPreflight({ ...config, transitionConfigId: id, transitionReserve: reserve,
+    scripts: { ...config.scripts, transition: script ? '过场.txt' : null } });
+  const item = items.find((check) => check.id === 'transitionConfig');
+  if (script && reserve) expect(item).toMatchObject({ required: true, status: id === 'config_transition.json' ? 'ok' : 'missing' });
+  else expect(item?.required ?? false).toBe(false);
+});
+
+// SPEC-09: 旧槽字段兼容往返，两种队首状态均只用六个脚本槽通过预检。
+it.each((['sync', 'noSync'] as const).flatMap((mode) => [false, true].map((legacy) => ({ mode, legacy }))))('预检与重开 $mode / 旧槽 $legacy', async ({ mode, legacy }) => {
+  const backend = new SampleBackend();
+  const config = readyHunt(backend);
+  const scripts = { ...config.scripts, reverse: '反查.txt', transition: '过场.txt', escape: '逃跑.txt',
+    ...(legacy ? { sync_switch: 'old-switch.txt', sync_shiny: 'old-shiny.txt' } : {}) };
+  await settle(backend.request('hunt.saveConfig', { config: { ...config, scripts, syncMode: mode, syncNature: '固执' } }));
+  const reopened = await settle(backend.request('hunt.getConfig', {}));
+  expect(reopened.scripts).toEqual(scripts);
+  const items = backend.huntPreflight(reopened);
+  expect(missingRequired(items)).toEqual([]);
+  expect(items.some(({ id }) => id === 'sync_switch' || id === 'sync_shiny')).toBe(false);
+});
+
+// SPEC-11/12: 历史结果依据判闪证据，未识别与关闭判闪都需要人工核对。
+it.each([
+  { threshold: 0, recognized: true, outcome: 'unknown' },
+  { threshold: 5, recognized: true, outcome: 'notShiny' },
+  { threshold: 4.71, recognized: true, outcome: 'notShiny' },
+  { threshold: 5, recognized: false, outcome: 'unknown' },
+  { threshold: 4, recognized: false, outcome: 'unknown' },
+] as const)('历史结果 $threshold 秒 / 识别成功 $recognized → $outcome', async ({ threshold, recognized, outcome }) => {
+  const backend = new SampleBackend();
+  disconnect = connectBackend(backend);
+  setState(() => ({ connected: true }));
+  if (!recognized) backend.ocrRegions = backend.ocrRegions.filter(({ id }) => id !== 'shinyDialog');
+  const config: HuntConfig = { ...readyHunt(backend), shinyThresholdSec: threshold,
+    loop: recognized ? { kind: 'once' } : { kind: 'count', count: 2 } };
+  const { runId } = await settle(backend.request('hunt.start', { config }));
+  await vi.advanceTimersByTimeAsync(300_000);
+  const rounds = await settle(backend.request('records.rounds', { runId }));
+  expect(rounds.map((round) => round.outcome)).toEqual([outcome]);
+  const label = outcome === 'unknown' ? '未判定／待人工核对' : '未出闪';
+  expect(OUTCOME[rounds[0].outcome].l).toBe(label);
+  expect(OUTCOME.unknown.tone).not.toBe(OUTCOME.notShiny.tone);
+  const page = RecordsPage() as Node;
+  const view = mount(() => (page.type as (props: Node['props']) => ReactNode)(page.props));
+  view();
+  await vi.advanceTimersByTimeAsync(160);
+  expect(text(view())).toContain(label);
+  nodes(view()).find((node) => node.props.options?.some(({ v }: { v: string }) => v === 'issue'))!.props.onChange('issue');
+  expect(text(view()).includes(label)).toBe(outcome === 'unknown');
+});
+
+// SPEC-03/15: 时间延迟只能保存非负有限秒数，Timeline NPC 的 -1 继续表示历史哨兵。
+it.each([-1, -0.01, 0, 0.25, 1000, Number.NaN, Number.POSITIVE_INFINITY])('时间延迟 %s 的输入约束与预览保存一致', async (timeDelay) => {
+  const backend = new SampleBackend();
+  disconnect = connectBackend(backend);
+  const base = backend.seedConfigs.find(({ id }) => id === 'config_transition.json')!;
+  const config = { ...base, advanced: { ...base.advanced, timeDelay, timelineNpc: -1 } };
+  setState(() => ({ seedConfigs: backend.seedConfigs, seedEdit: { mode: 'edit', baseId: base.id, cfg: structuredClone(base), page: 'hunt', scope: 'hunt.seed', template: null } }));
+  const field = mount(() => SeedConfigField({ value: base.id, scope: 'hunt.seed' }));
+  const editorNode = nodes(field()).find((node) => typeof node.type === 'function' && node.type.name === 'SeedEditCard')!;
+  const editor = mount(() => (editorNode.type as (p: Node['props']) => ReactNode)(editorNode.props));
+  const input = nodes(editor()).find((node) => node.props.id === 'seed-time-delay');
+  expect(input?.props).toMatchObject({ min: 0, step: 'any' });
+  input!.props.onChange({ currentTarget: { valueAsNumber: timeDelay } });
+  const valid = Number.isFinite(timeDelay) && timeDelay >= 0;
+  expect(find(editor(), 'seed-save').props.disabled).toBe(!valid);
+  expect(getState().seedEdit?.cfg.advanced).toMatchObject({ timeDelay, timelineNpc: base.advanced.timelineNpc });
+  const request = backend.request('config.saveSeed', { config, mode: 'update' });
+  const check = valid ? expect(request).resolves.toMatchObject({ advanced: { timeDelay, timelineNpc: -1 } })
+    : expect(request).rejects.toThrow('时间延迟必须为非负有限秒数');
+  await vi.advanceTimersByTimeAsync(160);
+  await check;
+});
+
+// SPEC-32: 历史缺省档案默认双版本，界面保存经过用户编辑的 16 位 ID。
+it.each([
+  { version: 'BD', tid: 0, sid: 65535 },
+  { version: 'SP', tid: 65535, sid: 0 },
+  { version: 'BDSP', tid: 32123, sid: 54321 },
+] as const)('加载旧档案、保存并重开 $version/$tid/$sid', async (profile) => {
+  const backend = new SampleBackend();
+  disconnect = connectBackend(backend);
+  const initialConfig = readyHunt(backend);
+  delete initialConfig.profile;
+  backend.hunt = initialConfig;
+  let config = await settle(backend.request('hunt.getConfig', {}));
+  setState(() => ({ seedConfigs: backend.seedConfigs, connected: true, devices: backend.devices }));
+  const view = mount(() => HuntConfigView({ cfg: config, savedConfig: initialConfig, setCfg: (next) => { config = next; },
+    dirty: true, saveConfig: (draft) => backend.request('hunt.saveConfig', { config: draft }) }));
+  const field = (key: string) => nodes(view()).find(({ props }) => props.id === `hunt-profile-${key}`)!;
+  expect(config.profile).toEqual({ version: 'BDSP', tid: 12345, sid: 54321 });
+  expect(field('version').props.value).toBe('BDSP');
+  expect(field('tid').props.value).toBe(12345);
+  expect(field('sid').props.value).toBe(54321);
+  field('version').props.onChange({ currentTarget: { value: profile.version } });
+  for (const key of ['tid', 'sid'] as const) {
+    expect(field(key).props).toMatchObject({ min: 0, max: 65535, step: 1 });
+    field(key).props.onChange({ currentTarget: { valueAsNumber: profile[key] } });
+  }
+  await settle(button(view(), '保存配置').props.onClick());
+  config = await settle(backend.request('hunt.getConfig', {}));
+  expect(config.profile).toEqual(profile);
+  expect(Object.fromEntries(['version', 'tid', 'sid'].map((key) => [key, field(key).props.value]))).toEqual(profile);
+});
+
+// SPEC-32: 无效 ID 不得保存、启动或覆盖已保存档案。
+it.each((['tid', 'sid'] as const).flatMap((key) => [-1, 65536, 0.5, NaN, Infinity].map((id) => ({ key, id }))))(
+  '拒绝越界或非整数 $key=$id', async ({ key, id }) => {
+    const backend = new SampleBackend();
+    disconnect = connectBackend(backend);
+    const initialConfig = readyHunt(backend);
+    let config = initialConfig;
+    setState(() => ({ seedConfigs: backend.seedConfigs, connected: true, devices: backend.devices }));
+    const view = mount(() => HuntConfigView({ cfg: config, savedConfig: initialConfig, setCfg: (next) => { config = next; },
+      dirty: true, saveConfig: (draft) => backend.request('hunt.saveConfig', { config: draft }) }));
+    nodes(view()).find(({ props }) => props.id === `hunt-profile-${key}`)?.props.onChange({ currentTarget: { valueAsNumber: id } });
+    expect(button(view(), '保存配置').props.disabled).toBe(true);
+    expect(find(view(), 'start').props.disabled).toBe(true);
+    const request = backend.request('hunt.saveConfig', { config });
+    const check = expect(request).rejects.toThrow('0–65535');
+    await vi.advanceTimersByTimeAsync(160);
+    await check;
+    expect((await settle(backend.request('hunt.getConfig', {}))).profile).toEqual({ version: 'BDSP', tid: 12345, sid: 54321 });
+  },
+);
+
+// SPEC-32: 预览与桌面遵循相同的版本独占规则，双版本和旧配置可查两边。
+it.each([
+  ...[483, 243, 244, 245, 250].map((species) => ({ species, exclusive: 'BD' })),
+  ...[484, 144, 145, 146, 249].map((species) => ({ species, exclusive: 'SP' })),
+  { species: 493, exclusive: 'BDSP' },
+].flatMap(({ species, exclusive }) => (['BD', 'SP', 'BDSP', undefined] as const).map((version) => ({ species, exclusive, version }))))(
+  '版本 $version 的定点物种 $species（$exclusive）预检', async ({ species, exclusive, version }) => {
+    const backend = new SampleBackend();
+    const draft = readyHunt(backend);
+    const config = { ...draft, target: { ...draft.target, species }, profile: version ? { version, tid: 0, sid: 65535 } : undefined };
+    const preflight = await settle(backend.request('hunt.preflight', { config }));
+    const items = Array.isArray(preflight) ? preflight : preflight.items;
+    const compatible = !version || version === 'BDSP' || exclusive === 'BDSP' || version === exclusive;
+    expect(missingRequired(items).map((item) => item.id)).toEqual(compatible ? [] : ['target']);
+  },
+);

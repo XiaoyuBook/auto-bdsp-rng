@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { HuntSyncMode } from '../contract/types';
 import { HuntConfigView, TransitionConfigSlot } from '../pages/Hunt';
-import { DEFAULT_HUNT_DELAY, huntTransitionHint, normalizeHuntConfig } from './hunt';
+import { DEFAULT_HUNT_DELAY, DEFAULT_HUNT_PROFILE, huntTransitionHint, normalizeHuntConfig } from './hunt';
 
 type HuntConfigInput = Parameters<typeof normalizeHuntConfig>[0];
 const base: HuntConfigInput = {
@@ -46,24 +46,41 @@ describe('定点配置行为规格', () => {
     }));
     expect(html.includes('当前配置将采集 7 眨。若过场后有宝可梦干扰，请勾选『1 PK NPC 校正』以采集 20 眨。')).toBe(onePkNpc === false);
     expect(html).toMatch(/<button[^>]*>编辑此配置<\/button>/);
-    expect(html).not.toMatch(/<button[^>]*disabled/);
+    expect(/<button[^>]*disabled/.test(html)).toBe(onePkNpc === undefined);
   });
 
-  // SPEC-09: 只有普通定点启用同步双表时才显示独立的两个脚本槽。
+  // SPEC-03: 配置列表的数量和顺序不能造成隐式选择，失效 ID 也不能偷偷换文件。
+  it.each([0, 1, 3].flatMap((count) => [undefined, 'deleted.json'].map((id) => ({ count, id }))))(
+    '有 $count 份过场配置且保存 ID 为 $id 时需要显式选择', ({ count, id }) => {
+      const config = {
+        id: 'config_starter_room.json', kind: 'transition' as const, roi: { x: 1, y: 2, w: 16, h: 16 },
+        threshold: 0.8, hasTemplate: true, onePkNpc: false, npc: 0, usedBy: [],
+        advanced: { timeDelay: 0, advanceDelay: 0, advanceDelay2: 0, timelineNpc: 0, pokemonNpc: 0 },
+      };
+      const configs = Array.from({ length: count }, (_, i) => i ? { ...config, id: `other-${i}.json` } : config);
+      const html = renderToStaticMarkup(createElement(TransitionConfigSlot, { id, configs, onSelect: () => {} }));
+      expect(html).toContain('请选择过场配置');
+      expect(html).toContain(id ? 'deleted.json（未找到）' : 'value="" selected=""');
+      if (id) expect(html).toMatch(/<option[^>]*value="deleted.json"[^>]*selected/);
+      expect(html).toMatch(/<button[^>]*disabled/);
+      expect(html).not.toContain('当前配置将采集 7 眨');
+    },
+  );
+
+  // SPEC-09: 两种起始队首都使用现有脚本槽，历史额外槽不显示为可编辑必需项。
   it.each((['off', 'noSync', 'sync'] as const).flatMap((mode) =>
     [false, true].map((starter): [HuntSyncMode, boolean] => [mode, starter]),
-  ))('模式 %s 且御三家托管 %s 时，同步槽随有效模式显示', (syncMode, starterAuto) => {
+  ))('模式 %s 且御三家托管 %s 时使用六槽并按有效模式显示性格', (syncMode, starterAuto) => {
     const scripts = { sync_switch: 'switch-test.ecs', sync_shiny: 'shiny-test.ecs' };
     const html = renderConfig({ syncMode, starterAuto, target: { ...base.target, species: 393 }, scripts });
     const visible = !starterAuto && syncMode !== 'off';
-    expect(html.includes('data-testid="pick-sync_switch"')).toBe(visible);
-    expect(html.includes('data-testid="pick-sync_shiny"')).toBe(visible);
+    expect(html).not.toContain('data-testid="pick-sync_switch"');
+    expect(html).not.toContain('data-testid="pick-sync_shiny"');
     expect(html.includes('id="hunt-sync-nature"')).toBe(visible);
     expect(html.includes('重开后以此为准')).toBe(visible);
-    for (const [label, path] of [['队首切换脚本', scripts.sync_switch], ['同步撞闪脚本', scripts.sync_shiny]]) {
-      expect(html.includes(`${label}</b><span class="tag req">必需</span>`)).toBe(visible);
-      expect(html.includes(path)).toBe(visible);
-    }
+    expect(html.includes('$精灵切换开关 = 1')).toBe(visible);
+    expect(html.includes('_瞬移精灵槽位')).toBe(visible);
+    expect(html.includes('旧同步槽')).toBe(!starterAuto);
   });
 
   // SPEC-20: 历史录像路径（含不合法值）全部忽略，其余插槽以及显式 false 不变。
@@ -73,7 +90,7 @@ describe('定点配置行为规格', () => {
     const scripts = { seed: 'seed.ecs', sync_switch: 'switch.ecs', sync_shiny: 'shiny.ecs' };
     const config = { ...base, autoRecordOnShiny: enabled, scripts: { ...scripts, record } };
     const saved = normalizeHuntConfig(config);
-    expect(saved).toEqual({ ...config, autoRecordOnShiny: enabled ?? true, scripts });
+    expect(saved).toEqual({ ...config, autoRecordOnShiny: enabled ?? true, scripts, profile: DEFAULT_HUNT_PROFILE });
     expect(config.scripts.record).toEqual(record);
     expect(normalizeHuntConfig(saved)).toEqual(saved);
   });

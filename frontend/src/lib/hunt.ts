@@ -1,4 +1,4 @@
-import type { DelayStrategy, HuntConfig, HuntDelay, HuntDelayUpdate, StarterDelaysBySpecies } from '../contract/types';
+import type { DelayStrategy, HuntConfig, HuntDelay, HuntDelayUpdate, StarterDelaysBySpecies, TrainerProfile } from '../contract/types';
 import { fmtInt } from './format';
 
 type HuntConfigInput = Omit<HuntConfig, 'autoRecordOnShiny' | 'scripts'> & {
@@ -6,11 +6,25 @@ type HuntConfigInput = Omit<HuntConfig, 'autoRecordOnShiny' | 'scripts'> & {
   scripts: HuntConfig['scripts'] & { record?: unknown };
 };
 
+export const DEFAULT_HUNT_PROFILE: Readonly<TrainerProfile> = { version: 'BDSP', tid: 12345, sid: 54321 };
+export const HUNT_VERSION_LABELS: Record<TrainerProfile['version'], string> = {
+  BDSP: '双版本通用（BDSP）', BD: '晶灿钻石（BD）', SP: '明亮珍珠（SP）',
+};
+export const MAX_HUNT_TRAINER_ID = 65535;
+export const HUNT_PROFILE_ERROR = '请选择有效游戏版本，表 ID 和里 ID 须为 0–65535 的整数。';
+
+/** SPEC-32: 检查档案的版本和两个 16 位 ID，超界或非整数均返回 false。 */
+export function validHuntProfile(profile: TrainerProfile): boolean {
+  return Object.hasOwn(HUNT_VERSION_LABELS, profile.version)
+    && [profile.tid, profile.sid].every((id) => Number.isInteger(id) && id >= 0 && id <= MAX_HUNT_TRAINER_ID);
+}
+
 /** 读取配置时整理历史字段，不修改传入的草稿。 */
 export function normalizeHuntConfig(config: HuntConfigInput): HuntConfig {
   // SPEC-20: 内建录像不读取历史槽位，忽略任何旧路径值；未保存开关的旧配置默认开启。
   const { record: _legacyRecord, ...scripts } = config.scripts;
-  return { ...config, autoRecordOnShiny: config.autoRecordOnShiny ?? true, scripts };
+  // SPEC-32: 旧任务维持原样搜索时用的双版本和默认训练家 ID。
+  return { ...config, autoRecordOnShiny: config.autoRecordOnShiny ?? true, scripts, profile: config.profile ?? { ...DEFAULT_HUNT_PROFILE } };
 }
 
 /** 预留量单位为 RNG 帧，返回过场边界说明。 */

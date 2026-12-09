@@ -83,6 +83,11 @@ pub fn replay(core: &CoreGateway, scenario: &str, request: impl Fn(&str, Value) 
         "scripts.save",
         json!({"path":"task-fixture.txt", "text":"A 20\nB 20\nWAIT 60000\n"}),
     );
+    // SPEC-05: 过帧槽主动选择了脚本时必须声明可注入的 `_目标帧数`。
+    request(
+        "scripts.save",
+        json!({"path":"advance-fixture.txt", "text":"_目标帧数 = 0\nA 20\nWAIT 60000\n"}),
+    );
     let (task, config, expected_buttons) = match scenario {
         "tid_punctual" => (
             "tid",
@@ -98,7 +103,7 @@ pub fn replay(core: &CoreGateway, scenario: &str, request: impl Fn(&str, Value) 
         _ => (
             "hunt",
             json!({"seedConfigId":id,"start":"script","shinyThresholdSec":0,
-            "scripts":{"seed":"task-fixture.txt","shiny":"task-fixture.txt","advance":"task-fixture.txt"}}),
+            "scripts":{"seed":"task-fixture.txt","shiny":"task-fixture.txt","advance":"advance-fixture.txt"}}),
             vec![SwitchButton::A, SwitchButton::B],
         ),
     };
