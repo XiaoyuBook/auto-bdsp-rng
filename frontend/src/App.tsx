@@ -7,7 +7,7 @@ import { mainPreviewSurface, useTauriPreview } from './desktop/live-preview';
 import { CommandPalette, GuideModal, KeymapModal, Monitor, Rail, ScaleModal, TopBar, UpdateModal, VirtualPad } from './ui/Shell';
 import { JoyConPad } from './ui/JoyConPad';
 import { LogModal } from './ui/FullLogModal';
-import { scoreView } from './ui/MatchScore';
+import { buildEyeOverlayRects, scoreView } from './ui/MatchScore';
 import { I } from './ui/icons';
 import { ControllerNeutralInfo } from './ui/run';
 import { HuntPage } from './pages/Hunt';
@@ -322,11 +322,8 @@ function PreviewWindow() {
   const showOverlay = preferences?.showOverlay ?? false;
   const matchRects = useMemo(() => {
     if (!showOverlay) return [];
-    const list = [];
-    if (o.matchRoi) list.push({ id: 'roi', rect: o.matchRoi, color: '#4fd8c4', label: '眼睛 ROI', dashed: true });
-    if (o.matchAt) list.push({ id: 'match', rect: o.matchAt, color: sv.tone === 'good' ? '#63d68e' : '#ff6b6b', thin: true });
-    return list;
-  }, [showOverlay, o.matchRoi, o.matchAt, sv.tone]);
+    return buildEyeOverlayRects(o);
+  }, [showOverlay, o.matchRoi, o.matchAt, o.matchScore, o.threshold, o.blinking]);
   return (
     <div style={{ position: 'fixed', inset: 0 }}>
       <VideoStage frame={frame} sourceWidth={video.sourceWidth} sourceHeight={video.sourceHeight} rects={matchRects} interactive={false}>

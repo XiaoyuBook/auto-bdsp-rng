@@ -267,3 +267,156 @@ fn munchlax_64_stops_on_the_last_closed_frame_and_hands_off_adv_zero() {
         }
     }
 }
+
+#[test]
+fn blink_capture_emits_live_samples_matching_project_xs_state() {
+    use bdsp_rng::blink::{BlinkMode, is_blink_score};
+
+    // 构造 16x16 画面与偏移 ROI (3, 5, 6, 4)，在绝对坐标 (5, 6) 放入 2x2 眼睛模板。
+    let roi = Rect {
+        x: 3,
+        y: 5,
+        width: 6,
+        height: 4,
+    };
+    let make_frame = |closed: bool| -> Vec<u8> {
+        let mut buf = vec![40u8; 16 * 16];
+        let patch = if closed { CLOSED } else { OPEN };
+        for dy in 0..2 {
+            for dx in 0..2 {
+                buf[(6 + dy) * 16 + (5 + dx)] = patch[dy * 2 + dx];
+            }
+        }
+        buf
+    };
+    let template = EyeTemplate::new(GrayImage::new(2, 2, OPEN.into()).unwrap()).unwrap();
+
+    // 1. 主角眨眼采集：验证每帧 Sample 的坐标映射、模板尺寸与 Project_Xs 闭眼状态不变量。
+    for threshold in [0.85, 0.9] {
+        let hub = LatestFrameHub::new(NonZeroUsize::MIN);
+        let clock = Replay::new([]);
+        let schedule: Vec<(u64, bool)> = std::iter::once((0, false))
+            .chain((1..=7u64).flat_map(|i| [(2_030 * i, true), (2_030 * i + 800, false)]))
+            .collect();
+        let queue = Mutex::new(VecDeque::from(schedule));
+        let seq = AtomicU64::new(1);
+        let publish_due = |now_ms: u64| {
+            let mut q = queue.lock().unwrap();
+            while q.front().is_some_and(|&(at, _)| at <= now_ms) {
+                let (at, closed) = q.pop_front().unwrap();
+                let id = seq.fetch_add(1, Ordering::Relaxed);
+                hub.publish(
+                    RawFrame {
+                        source_id: "sample-prop".into(),
+                        frame_id: id,
+                        frame_seq: id,
+                        video_generation: hub.generation(),
+                        captured_at_ms: at,
+                        width: 16,
+                        height: 16,
+                        pixel_format: PixelFormat::Gray8,
+                        planes: vec![PlaneLayout {
+                            offset: 0,
+                            stride: 16,
+                        }],
+                        bytes: make_frame(closed).into(),
+                    }
+                    .into(),
+                )
+                .unwrap();
+            }
+        };
+        publish_due(0);
+        let sample_clock = bdsp_actions::timing::ClockFns {
+            now_ms: || clock.now_ms(),
+            sleep: |d| {
+                clock.sleep(d);
+                publish_due(clock.now_ms());
+            },
+        };
+        let capture = BlinkCapture {
+            ctx: ActionContext::new(&sample_clock, &|| false),
+            hub: &hub,
+            video_generation: hub.generation(),
+            template: &template,
+            config: BlinkCaptureConfig {
+                region: roi,
+                threshold,
+                entry: BlinkEntryMode::ManualOrConfigTest,
+                timeout_ms: 40_000,
+            },
+            keepalive: None,
+        };
+        let mut samples = Vec::new();
+        let mut progress_count = 0usize;
+        let obs = capture_player_blinks(&capture, 7, |event| match event {
+            BlinkEvent::Sample(sample) => samples.push(sample),
+            BlinkEvent::Progress(p) => progress_count = p.done,
+            _ => {}
+        })
+        .unwrap();
+        assert_eq!(obs.blinks.len(), 7);
+        assert_eq!(progress_count, 7);
+        assert!(samples.len() >= 14, "每帧采样都应上报 Sample");
+        let mut saw_open = false;
+        let mut saw_blink = false;
+        for s in &samples {
+            assert_eq!(s.roi, roi);
+            assert_eq!((s.hit.width, s.hit.height), (2, 2));
+            assert!(s.hit.x >= roi.x && s.hit.x + s.hit.width <= roi.x + roi.width);
+            assert!(s.hit.y >= roi.y && s.hit.y + s.hit.height <= roi.y + roi.height);
+            assert!((s.threshold - threshold).abs() <= f64::EPSILON);
+            assert_eq!(
+                s.blinking,
+                is_blink_score(BlinkMode::Player, s.score, threshold)
+            );
+            if !s.blinking {
+                saw_open = true;
+                assert_eq!((s.hit.x, s.hit.y), (5, 6), "睁眼帧内框应命中真实眼睛坐标");
+                assert!(s.score >= 0.99);
+            } else {
+                saw_blink = true;
+            }
+        }
+        assert!(saw_open && saw_blink);
+    }
+
+    // 2. 小卡比兽 64 眨采集：验证 Sample 使用 Pokemon 下界 (0.40) 且每帧不变量成立。
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../test_corpus/rng/blink_64_munchlax.json")).unwrap();
+    let last_sec = fixture["progress"].as_array().unwrap().last().unwrap()[0]
+        .as_f64()
+        .unwrap();
+    let last_ms = (last_sec * 1000.0).round() as u64;
+    let frames = fixture["frameScores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|pair| {
+            let at = (pair[0].as_f64().unwrap() * 1000.0).round() as u64;
+            let closed = pair[1].as_f64().unwrap() < 0.9;
+            (at <= last_ms && (!closed || at > 1_000)).then_some((at, closed))
+        });
+    let replay = Replay::new(frames);
+    let mut munchlax_samples = Vec::new();
+    capture_seed_munchlax_64(
+        &replay.capture(BlinkEntryMode::ManualOrConfigTest, None, last_ms + 15),
+        |event| {
+            if let BlinkEvent::Sample(sample) = event {
+                munchlax_samples.push(sample);
+            }
+        },
+    )
+    .unwrap();
+    assert!(!munchlax_samples.is_empty());
+    assert!(munchlax_samples.iter().any(|s| !s.blinking));
+    assert!(munchlax_samples.iter().any(|s| s.blinking));
+    for s in munchlax_samples {
+        assert_eq!(s.roi, Rect::full(2, 2));
+        assert_eq!((s.hit.width, s.hit.height), (2, 2));
+        assert_eq!(
+            s.blinking,
+            is_blink_score(BlinkMode::Pokemon, s.score, s.threshold)
+        );
+    }
+}

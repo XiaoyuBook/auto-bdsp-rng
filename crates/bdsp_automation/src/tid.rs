@@ -25,8 +25,8 @@ use ecs_runtime::AdapterError;
 
 use crate::{
     ports::{
-        AutomationContext, CaptureWireMode, NamingResultWire, NamingStatus, RunInfo, WorkflowEvent,
-        WorkflowFailure,
+        AutomationContext, BlinkOverlayGuard, CaptureWireMode, NamingResultWire, NamingStatus,
+        RunInfo, WorkflowEvent, WorkflowFailure,
     },
     scripts::FrozenScript,
 };
@@ -338,8 +338,13 @@ fn capture(
         })
     };
     progress(0);
+    let _overlay = BlinkOverlayGuard::new(ctx.sink, ctx.expected_video_gen);
     let result = capture_seed_munchlax_64(&action, |event| match event {
         BlinkEvent::Progress(value) => progress(value.done as u32),
+        BlinkEvent::Sample(sample) => {
+            ctx.sink
+                .on_blink_sample(ctx.expected_video_gen, Some(sample));
+        }
         BlinkEvent::KeepAliveFailed { blink, error } => {
             // SPEC-18: 先保留失败眨次和串口原因，再由设备检查决定继续采集或停机。
             let text = format!("第 {blink} 眨保活失败：{error}");
@@ -348,6 +353,7 @@ fn capture(
             let _ = note(ctx, key, TimelineKind::Warn, text, BTreeMap::new());
         }
     });
+    drop(_overlay);
     // 保活完成后手柄已归中，静默交接。保活中断时由租约收尾确保归中。
     let released = lease.release_neutral();
     ctx.check()?;

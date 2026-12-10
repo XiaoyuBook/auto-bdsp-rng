@@ -52,6 +52,23 @@ export function CapturePage() {
   const startDisabled = disabled || !cfg?.hasTemplate;
   const tidConfig = cfg?.kind === 'tid' ? cfg : cfgs.find((config) => config.kind === 'tid');
   const validSeeds = [seed0, seed1].every((seed) => /^(?:0x)?[0-9a-f]{1,16}$/i.test(seed.trim()));
+  // 配置编辑器试测（test: true）在编辑器内自带进度条，不顶替页面上的手动按钮。
+  const activeCapture = capture && !capture.test ? capture : null;
+  const renderProgress = (c: NonNullable<typeof activeCapture>) => (
+    <div className="col" style={{ gap: 6 }}>
+      <div className="row"><Spinner />{c.mode === 'tid' ? 'TID/SID 测种' : c.mode === 'correction' ? '校正' : '捕获 Seed'}：眨眼 <b className="num">{c.done}/{c.total}</b><span className="sp" /><button className="btn sm danger" disabled={pending} onClick={() => act(() => api().request('capture.stop', {}))}>停止</button></div>
+      <div style={{ height: 6, borderRadius: 3, background: 'var(--bg-3)' }}><div style={{ width: `${c.total ? Math.min(100, c.done / c.total * 100) : 0}%`, height: '100%', borderRadius: 3, background: 'var(--sig)', transition: 'width .1s' }} /></div>
+    </div>
+  );
+  const renderResult = (r: NonNullable<typeof result>) => (
+    <div className={'callout ' + (r.ok ? '' : 'warn')}>
+      {r.ok ? <I.check s={14} /> : <I.warn s={14} />}
+      <div className="col" style={{ gap: 4 }}>
+        <span>{r.message}</span>
+        {r.seeds && <span className="mono" style={{ fontSize: 12 }}>Seed[0-3] {r.seeds.join(' ')}</span>}
+      </div>
+    </div>
+  );
   return (
     <div className="page">
       <div className="page-h"><h1>测种与校正</h1><span className="sub">手动捕获 Seed、TID/SID 测种和校正当前位置。捕获的 Seed 可以用于定点数据查询。</span></div>
@@ -68,27 +85,14 @@ export function CapturePage() {
               {(() => { const v = scoreView(overlay.matchScore, overlay.threshold, overlay.matchReason); return <b className={'num ' + v.cls} title={v.title} data-testid="capture-score">{v.text}</b>; })()}
               <span className="dim">阈值 {overlay.threshold !== undefined ? overlay.threshold.toFixed(2) : '—'}{overlay.matchConfigId ? ` · ${overlay.matchConfigId}` : ''}</span>
             </div>
-            {capture ? (
-              <div className="col" style={{ gap: 6 }}>
-                <div className="row"><Spinner />{capture.mode === 'tid' ? 'TID/SID 测种' : capture.mode === 'correction' ? '校正' : '捕获 Seed'}：眨眼 <b className="num">{capture.done}/{capture.total}</b><span className="sp" /><button className="btn sm danger" disabled={pending} onClick={() => act(() => api().request('capture.stop', {}))}>停止</button></div>
-                <div style={{ height: 6, borderRadius: 3, background: 'var(--bg-3)' }}><div style={{ width: `${capture.total ? Math.min(100, capture.done / capture.total * 100) : 0}%`, height: '100%', borderRadius: 3, background: 'var(--sig)', transition: 'width .1s' }} /></div>
-              </div>
-            ) : (
+            {activeCapture && activeCapture.mode !== 'correction' ? renderProgress(activeCapture) : (
               <div className="row wrap">
-                <button className="btn primary" disabled={startDisabled} onClick={() => act(() => api().request('capture.start', { configId: cfgId, mode: 'seed' }))} data-testid="capture-seed"><I.eye s={14} />捕获 Seed（40 次眨眼）</button>
-                <button className="btn" title={tidConfig?.id} disabled={disabled || !tidConfig?.hasTemplate} onClick={() => tidConfig && act(() => api().request('capture.start', { configId: tidConfig.id, mode: 'tid' }))}>TID/SID 测种（64 次）</button>
+                <button className="btn primary" disabled={startDisabled || !!capture} onClick={() => act(() => api().request('capture.start', { configId: cfgId, mode: 'seed' }))} data-testid="capture-seed"><I.eye s={14} />捕获 Seed（40 次眨眼）</button>
+                <button className="btn" title={tidConfig?.id} disabled={disabled || !tidConfig?.hasTemplate || !!capture} onClick={() => tidConfig && act(() => api().request('capture.start', { configId: tidConfig.id, mode: 'tid' }))}>TID/SID 测种（64 次）</button>
                 {noVideo && <button className="btn fix sm" onClick={() => setUi({ popover: 'video' })}>连接视频源</button>}
               </div>
             )}
-            {result && !capture && (
-              <div className={'callout ' + (result.ok ? '' : 'warn')}>
-                {result.ok ? <I.check s={14} /> : <I.warn s={14} />}
-                <div className="col" style={{ gap: 4 }}>
-                  <span>{result.message}</span>
-                  {result.seeds && <span className="mono" style={{ fontSize: 12 }}>Seed[0-3] {result.seeds.join(' ')}</span>}
-                </div>
-              </div>
-            )}
+            {result && !activeCapture && result.mode !== 'correction' && renderResult(result)}
           </div>
         </div>
         <div className="card">
@@ -98,10 +102,13 @@ export function CapturePage() {
             <div className="field"><label>Seed1</label><input className="inp mono" value={seed1} onChange={(e) => setS1(e.target.value.toUpperCase())} placeholder="16 位十六进制" /></div>
             <div className="field"><label>场景</label><Seg value={npc} onChange={setNpc} options={[{ v: 'normal', l: '普通' }, { v: 'onePkNpc', l: '1 PK NPC（noisy）' }]} /></div>
             {/* SPEC-25: 无提示手动校正固定覆盖 0～1,000,000，范围由网关决定。 */}
-            <div className="row wrap">
-              <button className="btn" disabled={!recent || !!capture || pending} onClick={fillRecent}>回填最近成功 Seed</button>
-              <button className="btn" disabled={startDisabled || !validSeeds || !!capture} onClick={() => act(() => api().request('capture.correct', { configId: cfgId, seed0: normSeed(seed0), seed1: normSeed(seed1), npcMode: npc }))}>开始校正</button>
-            </div>
+            {activeCapture?.mode === 'correction' ? renderProgress(activeCapture) : (
+              <div className="row wrap">
+                <button className="btn" disabled={!recent || !!capture || pending} onClick={fillRecent}>回填最近成功 Seed</button>
+                <button className="btn" disabled={startDisabled || !validSeeds || !!capture} onClick={() => act(() => api().request('capture.correct', { configId: cfgId, seed0: normSeed(seed0), seed1: normSeed(seed1), npcMode: npc }))}>开始校正</button>
+              </div>
+            )}
+            {result && !activeCapture && result.mode === 'correction' && renderResult(result)}
             {seed0 && <div className="dim" style={{ fontSize: 12 }}>当前 Seed：<Seed v={seed0} label="Seed0" /> <Seed v={seed1} label="Seed1" /></div>}
           </div>
         </div>

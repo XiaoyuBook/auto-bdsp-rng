@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { HuntConfig, HuntDelayUpdate, HuntScriptSlot, HuntSyncMode, PreflightItem, ScriptFile, SeedConfig, StartPoint, TargetFilter, TrainerProfile } from '../contract/types';
 import { applyHuntDelayUpdates, DEFAULT_HUNT_PROFILE, huntDelay, huntDelayUpdates, huntShinyThreshold, huntTransitionHint, HUNT_PROFILE_ERROR, HUNT_VERSION_LABELS, MAX_HUNT_REVERSE_WINDOW, MAX_HUNT_SEARCH_RANGE, MAX_HUNT_TRAINER_ID, normalizeHuntConfig, shinyThresholdText, STRATEGY, validHuntProfile } from '../lib/hunt';
 import { HuntDelayModal } from './HuntDelayModal';
-import { api, beginSeedEdit, clearFix, dismissTask, missingRequired, preflightItems, taskStopping, requestFix, setState, shallow, stopTask, toast, useStore, getState } from '../store';
+import { api, beginSeedEdit, clearFix, dismissTask, isBlinkPhase, missingRequired, preflightItems, taskStopping, requestFix, setState, shallow, stopTask, toast, useStore, getState } from '../store';
 import { I, Spinner } from '../ui/icons';
 import { Modal, NumInput, Seg, Sprite } from '../ui/common';
 import { ScriptPicker } from '../ui/ScriptPicker';
@@ -724,7 +724,7 @@ function CorrectionModal({ cfg, onChange, onClose }: { cfg: HuntConfig; onChange
 }
 
 // ════════════════════════════ 运行 ════════════════════════════
-function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (update: HuntDelayUpdate) => Promise<HuntConfig> }) {
+export function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (update: HuntDelayUpdate) => Promise<HuntConfig> }) {
   const task = useStore((s) => s.task)!;
   const est = useStore((s) => s.delayEstimate);
   const [delayOpen, setDelayOpen] = useState(false);
@@ -753,6 +753,8 @@ function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (update: Hunt
     if (taskStopping(task)) return '正在停止…';
     switch (task.phase) {
       case 'capture': return task.capture ? `正在捕获 Seed：眨眼 ${task.capture.done}/${task.capture.total}` : '正在捕获 Seed';
+      case 'correction': return task.capture ? `正在校正：眨眼 ${task.capture.done}/${task.capture.total}` : task.phaseLabel;
+      case 'reseed': return task.capture ? `正在补救重测 Seed：眨眼 ${task.capture.done}/${task.capture.total}` : task.phaseLabel;
       case 'waitTrigger': return p ? `等待 RNG 推进到触发帧 ${fmtInt(p.triggerAdv)}，届时运行撞闪脚本` : '等待触发帧';
       case 'starterDialog': return `${task.phaseLabel}${task.attempt ? `（OCR 确认点 ${task.attempt}/${task.of}）` : ''}`;
       default: return task.phaseLabel;
@@ -763,6 +765,8 @@ function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (update: Hunt
     if (taskStopping(task)) return { what: '正在停止', sub: '等待任务确认' };
     if (task.phase === 'waitTrigger' || task.phase === 'starterDialog') return { what: starter ? '等待选择时机' : '等待触发帧', sub: starter ? '到点自动按 A → 上 → A' : `到点运行 ${cfg.scripts.shiny ?? '撞闪脚本'}` };
     if (task.phase === 'capture') return { what: '捕获 Seed', sub: task.capture ? `眨眼 ${task.capture.done}/${task.capture.total}` : '' };
+    if (task.phase === 'correction') return { what: '校正推进', sub: task.capture ? `眨眼 ${task.capture.done}/${task.capture.total}` : task.phaseLabel };
+    if (task.phase === 'reseed') return { what: '补救重测 Seed', sub: task.capture ? `眨眼 ${task.capture.done}/${task.capture.total}` : '' };
     return { what: task.phaseLabel, sub: '' };
   })();
 
@@ -806,7 +810,7 @@ function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (update: Hunt
               </div>
               <div className="what" data-testid="headline">{headline.what}<small>{headline.sub}</small></div>
             </div>
-            {p ? <Countdown task={task} label={starter ? '距选择精灵 · 预计' : '距撞闪脚本启动 · 预计'} /> : task.capture && task.phase === 'capture' ? <div className="big mono"><small>眨眼</small>{task.capture.done}/{task.capture.total}</div> : null}
+            {p ? <Countdown task={task} label={starter ? '距选择精灵 · 预计' : '距撞闪脚本启动 · 预计'} /> : task.capture && isBlinkPhase(task.phase) ? <div className="big mono"><small>眨眼</small>{task.capture.done}/{task.capture.total}</div> : null}
           </div>
           <div style={{ padding: '0 18px 12px' }}>
             <PhaseStrip phases={phases} phase={task.phase} startSkip={task.startPoint === 'capture' ? 1 : task.startPoint === 'correction' ? 4 : undefined} />

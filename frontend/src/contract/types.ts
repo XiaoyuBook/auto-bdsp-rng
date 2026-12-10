@@ -87,6 +87,8 @@ export interface VideoOverlay {
   /** 当前眼睛模板在 ROI 内的匹配分数（0~1），无有效匹配时缺省 */
   matchScore?: number;
   threshold?: number;
+  /** 按 Project_Xs 规则判定本帧是否处于闭眼区间（主角 0.01 < score < 阈值，小卡比兽 0.40 < score < 阈值） */
+  blinking?: boolean;
   /** 后端认定的最佳匹配位置（源像素坐标），用于画出“实际匹配到哪里” */
   matchAt?: Rect;
   /** 本次匹配所用的配置与 ROI（编辑期为草稿值），前端据此画搜索范围 */

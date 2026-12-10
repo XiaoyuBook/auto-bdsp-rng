@@ -1,7 +1,7 @@
-import { scoreView } from './MatchScore';
+import { buildEyeOverlayRects, scoreView } from './MatchScore';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Commands, ControllerStick, LinkStatus, LogEntry, LogSource, VideoState } from '../contract/types';
-import { api, closeVirtualPad, controllerOccupied, etaNow, handleVirtualPadShortcut, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, toggleVirtualPad, useStore, getState, setState, type AppState, type Page } from '../store';
+import { api, closeVirtualPad, controllerOccupied, etaNow, handleVirtualPadShortcut, isBlinkPhase, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, toggleVirtualPad, useStore, getState, setState, type AppState, type Page } from '../store';
 import { I, Spinner } from './icons';
 import { Popover, Seed, useNow, Modal, Seg } from './common';
 import { QqNotifyPanel } from './QqNotifyPanel';
@@ -251,7 +251,7 @@ function RunBeacon() {
       {task.status === 'running' ? <span className="dot sig" style={{ animation: 'blink 1.4s infinite' }} /> : taskStopping(task) || task.status === 'preparing' ? <Spinner s={12} /> : <I.warn s={14} className="gold" />}
       <span className="ph-t">{task.kind === 'tid' ? 'TID' : task.kind === 'starter' ? '御三家' : '定点'} · {label}</span>
       {p && task.status === 'running' && <span className="cd mono">{fmtDuration(eta)}</span>}
-      {task.status === 'running' && task.capture && task.phase === 'capture' && <span className="cd mono">{task.capture.done}/{task.capture.total}</span>}
+      {task.status === 'running' && task.capture && isBlinkPhase(task.phase) && <span className="cd mono">{task.capture.done}/{task.capture.total}</span>}
       <I.chevron s={14} className="dim" />
       {p && <span className="bfill" style={{ width: `${done * 100}%` }} />}
     </button>
@@ -477,11 +477,8 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
   // 保持 rects 引用稳定，避免无关状态刷新触发 VideoStage 重复重绘整张画布。
   const rects = useMemo(() => {
     if (!showBoxes || !connected || (!overlay.matchRoi && !overlay.matchAt)) return EMPTY_STAGE_RECTS;
-    const list: StageRect[] = [];
-    if (overlay.matchRoi) list.push({ id: 'roi', rect: overlay.matchRoi, color: 'rgba(79,216,196,0.7)', dashed: true });
-    if (overlay.matchAt) list.push({ id: 'm', rect: overlay.matchAt, color: sv.tone === 'good' ? '#63d68e' : '#ff6b6b', thin: true });
-    return list;
-  }, [showBoxes, connected, overlay.matchRoi, overlay.matchAt, sv.tone]);
+    return buildEyeOverlayRects(overlay);
+  }, [showBoxes, connected, overlay.matchRoi, overlay.matchAt, overlay.matchScore, overlay.threshold, overlay.blinking]);
   if (logOnly) {
     const dotTone = connected ? 'ok' : video.status === 'connecting' ? 'busy' : video.status === 'error' ? 'bad' : '';
     const resText = connected && video.sourceWidth && video.sourceHeight ? ` · ${video.sourceWidth}×${video.sourceHeight}` : '';
@@ -538,7 +535,7 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
               )}
             </div>
             <div className="ovl tr">
-              {task?.phase === 'capture' && task.capture ? (
+              {isBlinkPhase(task?.phase) && task?.capture ? (
                 <span className="pill">眨眼 <b className="num">{task.capture.done}/{task.capture.total}</b></span>
               ) : (
                 <span className="pill" title={sv.title} data-testid="mon-score"><span className={sv.cls}>{sv.text}</span><span className="dim">/ {overlay.threshold !== undefined ? overlay.threshold.toFixed(2) : '—'}</span></span>

@@ -4,15 +4,22 @@ use std::{
     io::Cursor,
     path::Path,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use bdsp_actions::{blink::EyeTemplate, timing::frame_image};
+use bdsp_actions::{
+    blink::{BlinkSample, EyeTemplate},
+    timing::frame_image,
+};
 use bdsp_config_store::{
     Rect,
-    seed_config::{PixelFormat, SaveMode, SeedConfig, SeedStore, SourceFrame},
+    seed_config::{PixelFormat, SaveMode, SeedConfig, SeedKind, SeedStore, SourceFrame},
 };
-use bdsp_rng::SeedPair64;
+use bdsp_rng::{
+    SeedPair64,
+    blink::{BlinkMode, is_blink_score},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use video_hub::RawFrame;
@@ -23,18 +30,30 @@ use vision_ops::{
 
 use crate::{CoreGateway, GatewayError, decode, encode};
 
+/// 采集期实时识别框推送间隔（~30 fps，与前端实时预览帧率对齐）；闭眼状态切换不受此限频延迟。
+const LIVE_OVERLAY_INTERVAL: Duration = Duration::from_millis(33);
+
 pub(crate) struct SeedState(Mutex<SeedSession>);
 
 struct SeedSession {
     store: SeedStore,
     preview: Option<SeedPreview>,
     active: Option<(u64, SeedPreview)>,
+    live_sample: Option<LiveSampleOverlay>,
     last_successful_seed: Option<Value>,
+}
+
+struct LiveSampleOverlay {
+    generation: u64,
+    config_id: Option<String>,
+    sample: BlinkSample,
+    emitted_at: Instant,
 }
 
 #[derive(Clone)]
 struct SeedPreview {
     id: String,
+    kind: SeedKind,
     roi: Rect,
     threshold: f64,
     template: Result<(Arc<NccTemplate>, u32, u32), String>,
@@ -87,6 +106,7 @@ impl SeedState {
             store: SeedStore::new(config_dir, legacy_root),
             preview: None,
             active: None,
+            live_sample: None,
             last_successful_seed: None,
         }))
     }
@@ -202,8 +222,15 @@ impl CoreGateway {
                             .map_err(GatewayError::from_error)
                     })
                     .map_err(|error| error.to_string());
+                    let kind = session
+                        .store
+                        .get(&request.config_id)
+                        .ok()
+                        .flatten()
+                        .map_or(SeedKind::Normal, |cfg| cfg.kind);
                     session.preview = Some(SeedPreview {
                         id: request.config_id,
+                        kind,
                         roi: request.roi,
                         threshold: request.threshold,
                         template,
@@ -240,6 +267,7 @@ impl CoreGateway {
         let matcher = NccTemplate::new(image.clone()).map_err(GatewayError::from_error)?;
         let overlay = SeedPreview {
             id: config.id.clone(),
+            kind: config.kind,
             roi: config.roi,
             threshold: config.threshold,
             template: Ok((Arc::new(matcher), template_size.0, template_size.1)),
@@ -267,22 +295,111 @@ impl CoreGateway {
     }
 
     pub(crate) fn set_capture_overlay(&self, generation: u64, seed: Option<&ResolvedSeed>) {
-        self.seed.0.lock().unwrap().active = seed.map(|seed| (generation, seed.overlay.clone()));
+        let mut session = self.seed.0.lock().unwrap();
+        session.active = seed.map(|seed| (generation, seed.overlay.clone()));
+        if seed.is_none()
+            && session
+                .live_sample
+                .as_ref()
+                .is_some_and(|live| live.generation == generation)
+        {
+            session.live_sample = None;
+        }
+    }
+
+    /// 将采集循环产出的实时眼睛匹配直接推送到画面覆盖层（~30 fps 限频，闭眼状态切换立即发送）。
+    /// 仅当 `generation` 与当前视频代一致时生效，避免旧任务残留覆盖新视频源。
+    pub(crate) fn publish_blink_sample(
+        &self,
+        generation: u64,
+        config_id: Option<&str>,
+        sample: BlinkSample,
+    ) {
+        if self.frames.generation() != generation {
+            return;
+        }
+        let now = Instant::now();
+        let should_emit = {
+            let mut session = self.seed.0.lock().unwrap();
+            let prev = session
+                .live_sample
+                .as_ref()
+                .filter(|live| live.generation == generation);
+            // SPEC-15: 闭眼切换立即推送，常规帧限频 ~30 fps，既不漏掉短促闭眼又不淹没事件通道。
+            let emit = match prev {
+                None => true,
+                Some(live) => {
+                    live.sample.blinking != sample.blinking
+                        || live.sample.roi != sample.roi
+                        || (live.sample.threshold - sample.threshold).abs() > f64::EPSILON
+                        || now.saturating_duration_since(live.emitted_at) >= LIVE_OVERLAY_INTERVAL
+                }
+            };
+            if emit {
+                session.live_sample = Some(LiveSampleOverlay {
+                    generation,
+                    config_id: config_id.map(str::to_owned),
+                    sample,
+                    emitted_at: now,
+                });
+            } else if let Some(live) = session.live_sample.as_mut() {
+                live.sample = sample;
+            }
+            emit
+        };
+        if should_emit {
+            self.emit(blink_sample_overlay_wire(config_id, sample));
+        }
+    }
+
+    /// 清除采集期实时眼睛覆盖层并立即回退到草稿预览或空覆盖层。
+    pub(crate) fn clear_blink_sample(&self, generation: Option<u64>) {
+        let cleared = {
+            let mut session = self.seed.0.lock().unwrap();
+            match &session.live_sample {
+                Some(live) if generation.is_none_or(|g| live.generation == g) => {
+                    session.live_sample = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if cleared {
+            self.publish_current_overlay();
+        }
     }
 
     pub(crate) fn publish_current_overlay(&self) {
-        let event = self
-            .lookup_frame(None, None)
-            .ok()
-            .and_then(|frame| self.frame_overlay(&frame))
-            .unwrap_or_else(|| json!({"type":"overlay","overlay":{}}));
+        let current_gen = self.frames.generation();
+        let live_event = {
+            let session = self.seed.0.lock().unwrap();
+            session
+                .live_sample
+                .as_ref()
+                .filter(|live| live.generation == current_gen)
+                .map(|live| blink_sample_overlay_wire(live.config_id.as_deref(), live.sample))
+        };
+        let event = live_event.unwrap_or_else(|| {
+            self.lookup_frame(None, None)
+                .ok()
+                .and_then(|frame| self.frame_overlay(&frame))
+                .unwrap_or_else(|| json!({"type":"overlay","overlay":{}}))
+        });
         self.emit(event);
     }
 
-    /// 为指定原始帧生成眼睛匹配事件。采集期间显示冻结参数，空闲时显示编辑草稿。
+    /// 为指定原始帧生成眼睛匹配事件。采集期间优先由 `publish_blink_sample` 直接驱动，空闲时显示编辑草稿。
     pub(crate) fn frame_overlay(&self, frame: &RawFrame) -> Option<Value> {
         let (preview, editing) = {
             let session = self.seed.0.lock().unwrap();
+            // 采集循环已直接上报逐帧 NCC 匹配结果时跳过 8 Hz 轮询重算，避免重复计算并防止旧数据覆盖。
+            if session
+                .live_sample
+                .as_ref()
+                .is_some_and(|live| live.generation == frame.video_generation)
+            {
+                return None;
+            }
             // SPEC-15: 试测覆盖层须与实际采集一致，不能显示未保存的草稿位置或阈值。
             if let Some((_, active)) = session
                 .active
@@ -311,6 +428,8 @@ impl CoreGateway {
         match result {
             Ok((hit, w, h)) => {
                 overlay["matchScore"] = json!(hit.score.clamp(0.0, 1.0));
+                overlay["blinking"] =
+                    json!(is_blink_score(blink_mode_of(preview.kind), hit.score, preview.threshold));
                 // 预览框须展示模板范围，NCC 返回的是裁剪图中的左上角。
                 overlay["matchAt"] = json!(Rect {
                     x: preview.roi.x + hit.x,
@@ -410,4 +529,37 @@ pub(crate) fn vision_rect(rect: Rect) -> VisionRect {
         width: rect.w,
         height: rect.h,
     }
+}
+
+fn blink_mode_of(kind: SeedKind) -> BlinkMode {
+    if matches!(kind, SeedKind::Tid) {
+        BlinkMode::Pokemon
+    } else {
+        BlinkMode::Player
+    }
+}
+
+fn blink_sample_overlay_wire(config_id: Option<&str>, sample: BlinkSample) -> Value {
+    let mut overlay = json!({
+        "matchRoi": Rect {
+            x: sample.roi.x,
+            y: sample.roi.y,
+            w: sample.roi.width,
+            h: sample.roi.height,
+        },
+        "matchAt": Rect {
+            x: sample.hit.x,
+            y: sample.hit.y,
+            w: sample.hit.width,
+            h: sample.hit.height,
+        },
+        "matchScore": sample.score.clamp(0.0, 1.0),
+        "threshold": sample.threshold,
+        "blinking": sample.blinking,
+        "matchPreview": false,
+    });
+    if let Some(id) = config_id {
+        overlay["matchConfigId"] = json!(id);
+    }
+    json!({"type": "overlay", "overlay": overlay})
 }

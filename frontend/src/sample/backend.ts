@@ -359,6 +359,8 @@ export class SampleBackend implements Backend {
     const threshold = p?.threshold ?? saved.threshold;
     const tpl = p?.templateDraftId ? this.drafts.get(p.templateDraftId) : this.templates.get(saved.id);
     const m = this.matcher.match(roi, tpl);
+    const low = saved.kind === 'tid' ? 0.4 : 0.01;
+    const blinking = m.score !== undefined && m.score > low && m.score < threshold;
     this.emit({
       type: 'overlay',
       overlay: {
@@ -367,6 +369,7 @@ export class SampleBackend implements Backend {
         seed1: this.lastSeed?.[1],
         matchScore: m.score,
         threshold,
+        blinking,
         matchAt: m.at,
         matchConfigId: saved.id,
         matchRoi: roi,
@@ -1305,7 +1308,16 @@ export class SampleBackend implements Backend {
       this.tl('result', `搜索到 ${cands.length} 个符合条件的候选，锁定最早可达的 Adv ${fmtInt(locked.adv)}`, { 候选: cands.length, 'Adv': locked.adv });
       this.log('script', `运行 ${this.hunt.scripts.advance}`);
     }]);
-    steps.push(['correction', 1600, () => this.tl('info', '校正：采集 20 次玩家眨眼')]);
+    steps.push(['correction', 1600, () => {
+      this.tl('info', '校正：采集 20 次玩家眨眼');
+      let done = 0;
+      this.emit({ type: 'capture.progress', done, total: 20, mode: 'correction' });
+      const id = this.every(75, () => {
+        done = Math.min(20, done + 1);
+        this.emit({ type: 'capture.progress', done, total: 20, mode: 'correction' });
+        if (done >= 20) { clearInterval(id); this.tickers.delete(id); }
+      });
+    }]);
     steps.push(['waitTrigger', 0, () => {
       const locked = this.run!.summary.lockedAdv!;
       const cur = locked - 2600;
