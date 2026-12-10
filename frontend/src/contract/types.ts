@@ -391,9 +391,9 @@ export type PreflightResult = PreflightItem[] | (PreflightRequest & { items: Pre
 export type ControllerNeutral = { status: 'notNeeded' | 'pending' | 'confirmed' | 'unconfirmed' | 'failed'; evidence?: unknown; reason?: string; errorCode?: string; cleanupError?: string; guidance?: string };
 export type CandidateRef = { snapshotId: string; rowId: string; evidenceId?: string };
 export type SearchSnapshot = {
-  snapshotId: string; runId: string; round: number; searchId: string | number; seedEpoch: number;
+  snapshotId: string; runId: string; round: number; searchId?: string | number; seedEpoch: number;
   kind: 'initial' | 'refilter' | 'reseed' | 'legacy'; reason?: string; parentSnapshotId?: string;
-  seed: { seed0?: string; seed1?: string }; createdAt: number; status: string;
+  seed?: { seed0?: string; seed1?: string }; seed0?: string; seed1?: string; createdAt: number; status: string;
   rawCount: number; reachableCount: number; lockedRowId?: string; lockedAdv?: number;
 };
 export type ReverseEvidence = { snapshotId: string; evidenceId: string; matchKind: 'none' | 'unique' | 'multiple'; rows?: Candidate[] };

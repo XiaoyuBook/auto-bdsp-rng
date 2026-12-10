@@ -204,4 +204,46 @@ describe('SPEC-22/24/28 自动 TID 与记录', () => {
     const tree = mount(() => (details.type as (props: Element['props']) => ReactNode)(details.props))(false);
     expect(text(tree).includes('请在游戏中核对实际 TID')).toBe(outcome === 'named');
   });
+
+  // 实机反馈回归：运行中或停机后点击轮次记录时，快照缺少嵌套 seed 对象（仅含顶层 seed0/seed1 或缺省）不得抛出渲染异常导致黑屏。
+  it.each([
+    { outcome: 'running' as const, shape: 'nested' as const, seed0: '0123456789ABCDEF', seed1: 'FEDCBA9876543210' },
+    { outcome: 'running' as const, shape: 'flat' as const, seed0: '0123456789abcdef', seed1: 'fedcba9876543210' },
+    { outcome: 'userStopped' as const, shape: 'flat' as const, seed0: '0123456789abcdef', seed1: 'fedcba9876543210' },
+    { outcome: 'notShiny' as const, shape: 'empty' as const, seed0: undefined, seed1: undefined },
+  ])('轮次记录在 $outcome / 快照形态 $shape 下安全渲染不崩溃', async ({ outcome, shape, seed0, seed1 }) => {
+    const summary: RoundSummary = {
+      runId: 'hunt-run', round: 1, kind: 'hunt', outcome, startedAt: 1,
+      seed0, seed1, snapshotId: 'hunt-run:1:s1',
+      frozen: { delay: 50, species: 481, strategy: 'fixed', scriptWaitFrames: 0 },
+      candidateCount: 1, warnings: [], researchCount: 0,
+    };
+    const snapshot = shape === 'nested'
+      ? { snapshotId: 'hunt-run:1:s1', runId: 'hunt-run', round: 1, searchId: 's1', seedEpoch: 1, kind: 'initial', seed: { seed0, seed1 }, createdAt: 2, status: 'locked', rawCount: 1, reachableCount: 1 }
+      : shape === 'flat'
+        ? { snapshotId: 'hunt-run:1:s1', runId: 'hunt-run', round: 1, seedEpoch: 1, kind: 'initial', seed0, seed1, createdAt: 2, status: 'locked', rawCount: 1, reachableCount: 1 }
+        : { snapshotId: 'hunt-run:1:s1', runId: 'hunt-run', round: 1, seedEpoch: 1, kind: 'initial', createdAt: 2, status: 'empty', rawCount: 0, reachableCount: 0 };
+    wire.request.mockImplementation(async (command) => {
+      if (command === 'records.rounds') return [summary];
+      if (command === 'records.snapshots') return [snapshot];
+      if (command === 'records.reverseEvidence') return [];
+      if (command === 'records.timeline') return [];
+      if (command === 'records.stopReport') return null;
+      if (command === 'records.candidates') return { total: 0, rows: [] };
+      throw new Error(`未预期的请求 ${command}`);
+    });
+    const page = RecordsPage() as Element;
+    const view = mount(() => (page.type as (props: Element['props']) => ReactNode)(page.props));
+    view();
+    await flush();
+    const detailsEl = nodes(view()).find((node) => node.props.round === summary)!;
+    const details = mount(() => (detailsEl.type as (props: Element['props']) => ReactNode)(detailsEl.props));
+    details();
+    await flush();
+    const rendered = details(false);
+    expect(text(rendered)).toContain('候选快照');
+    const seedNodes = nodes(rendered).filter((node) => node.props.label === 'Seed0' || node.props.label === 'Seed1');
+    const snapshotSeeds = seedNodes.slice(-2).map((node) => node.props.v);
+    expect(snapshotSeeds).toEqual([seed0, seed1]);
+  });
 });

@@ -1303,7 +1303,10 @@ impl AutomationSink for CoreGateway {
                 json!({"type":"capture.progress", "runId":key.run_id, "round":key.round, "done":done, "total":total, "mode":match mode { CaptureWireMode::Seed=>"seed", CaptureWireMode::Tid=>"tid", CaptureWireMode::Correction=>"correction" }})
             }
             WorkflowEvent::SearchSnapshotPublished { snapshot } => {
-                let mut wire = json!({"runId":snapshot.run_id, "round":snapshot.round, "snapshotId":snapshot.snapshot_id, "seedEpoch":snapshot.seed_epoch,
+                // 保持与前端 SearchSnapshot 契约及 legacy 回退同构：始终携带 seed 对象与 searchId，
+                // 同时保留顶层 seed0/seed1 兼容已有消费者，避免轮次记录读取 snapshot.seed.seed0 崩溃。
+                let mut seed_obj = json!({});
+                let mut wire = json!({"runId":snapshot.run_id, "round":snapshot.round, "snapshotId":snapshot.snapshot_id, "searchId":snapshot.snapshot_id, "seedEpoch":snapshot.seed_epoch,
                     "kind":match snapshot.kind { SearchSnapshotKind::Initial=>"initial", SearchSnapshotKind::Refilter=>"refilter", SearchSnapshotKind::Reseed=>"reseed", SearchSnapshotKind::Legacy=>"legacy" },
                     "createdAt":snapshot.created_at, "status":snapshot.status, "rawCount":snapshot.raw_count, "reachableCount":snapshot.reachable_count});
                 if let Some(reason) = snapshot.reason {
@@ -1312,12 +1315,16 @@ impl AutomationSink for CoreGateway {
                 if let Some(parent) = snapshot.parent_snapshot_id {
                     wire["parentSnapshotId"] = json!(parent);
                 }
-                if let Some(seed) = snapshot.seed0 {
-                    wire["seed0"] = json!(seed);
+                for (field, input) in [("seed0", snapshot.seed0), ("seed1", snapshot.seed1)] {
+                    if let Some(raw) = input {
+                        let normalized = u64::from_str_radix(&raw, 16)
+                            .map(|value| format!("{value:016X}"))
+                            .unwrap_or(raw);
+                        wire[field] = json!(normalized);
+                        seed_obj[field] = json!(normalized);
+                    }
                 }
-                if let Some(seed) = snapshot.seed1 {
-                    wire["seed1"] = json!(seed);
-                }
+                wire["seed"] = seed_obj;
                 if let Some(id) = snapshot.locked_row_id {
                     wire["lockedRowId"] = json!(id);
                 }
@@ -1510,6 +1517,115 @@ mod tests {
                 .unwrap()
                 .event;
             assert_eq!(stopped["report"]["code"], "completed");
+        }
+    }
+
+    #[test]
+    fn search_snapshot_wire_and_records_snapshots_always_include_seed_object() {
+        use bdsp_automation::ports::SearchSnapshotWire;
+        use bdsp_ledger::{CandidateColumns, CandidateTable, RoundFrozen};
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreGateway::new(crate::GatewayOptions::new(dir.path(), dir.path())).unwrap();
+        let events = core.subscribe_events();
+        let frozen = RoundFrozen {
+            delay: 50,
+            strategy: bdsp_ledger::DelayStrategy::Fixed,
+            species: 481,
+            target: None,
+            script_wait_frames: 0,
+            shiny_threshold_sec: None,
+        };
+        // 属性：无论快照类型与 seed0/seed1 是否缺省，运行中与停机后下发及查询的搜索快照都包含 seed 对象与 searchId，
+        // 避免前端轮次记录读取 snapshot.seed.seed0 时触发未捕获异常导致黑屏。
+        let kinds = [
+            SearchSnapshotKind::Initial,
+            SearchSnapshotKind::Refilter,
+            SearchSnapshotKind::Reseed,
+            SearchSnapshotKind::Legacy,
+        ];
+        let seed_cases = [
+            (Some("0123456789abcdef"), Some("fedcba9876543210")),
+            (Some("00000000000000aa"), None),
+            (None, Some("00000000000000bb")),
+            (None, None),
+        ];
+        for (idx, (kind, (seed0, seed1))) in kinds
+            .into_iter()
+            .flat_map(|k| seed_cases.into_iter().map(move |s| (k, s)))
+            .enumerate()
+        {
+            let run_id = format!("snap-{idx}");
+            let key = RoundKey::new(&run_id, 1);
+            core.ledger
+                .start_round(key.clone(), TaskKind::Hunt, Phase::Search, 100 + idx as u64, frozen.clone())
+                .unwrap();
+            let snapshot_id = format!("{run_id}:1:s1");
+            core.ledger
+                .set_candidates(
+                    &key,
+                    Some(snapshot_id.clone()),
+                    Arc::new(CandidateTable::new(CandidateColumns::default()).unwrap()),
+                )
+                .unwrap();
+            core.on_event(WorkflowEvent::SearchSnapshotPublished {
+                snapshot: SearchSnapshotWire {
+                    run_id: run_id.clone(),
+                    round: 1,
+                    snapshot_id: snapshot_id.clone(),
+                    seed_epoch: 1,
+                    kind,
+                    reason: None,
+                    parent_snapshot_id: None,
+                    seed0: seed0.map(str::to_owned),
+                    seed1: seed1.map(str::to_owned),
+                    created_at: 200 + idx as u64,
+                    status: "locked".into(),
+                    raw_count: 1,
+                    reachable_count: 1,
+                    locked_row_id: None,
+                    locked_adv: None,
+                },
+            });
+            let expected_s0 = seed0.map(|s| s.to_ascii_uppercase());
+            let expected_s1 = seed1.map(|s| s.to_ascii_uppercase());
+            let check = |snap: &Value| {
+                assert!(snap["seed"].is_object(), "snapshot 缺少 seed 对象: {snap}");
+                assert_eq!(snap["seed"]["seed0"].as_str(), expected_s0.as_deref());
+                assert_eq!(snap["seed"]["seed1"].as_str(), expected_s1.as_deref());
+                assert_eq!(snap["searchId"].as_str(), Some(snapshot_id.as_str()));
+            };
+            let emitted = events
+                .try_iter()
+                .find(|e| {
+                    e.event["type"] == "search.snapshot"
+                        && e.event["snapshot"]["snapshotId"] == snapshot_id
+                })
+                .expect("应发出 search.snapshot 事件")
+                .event;
+            check(&emitted["snapshot"]);
+
+            // 运行中查询 records.snapshots
+            let during = core
+                .request("records.snapshots", json!({"runId": run_id, "round": 1}))
+                .unwrap();
+            let during_arr = during.as_array().unwrap();
+            assert_eq!(during_arr.len(), 1);
+            check(&during_arr[0]);
+
+            // 停机后再次查询 records.snapshots
+            let report: StopReport = serde_json::from_value(json!({
+                "runId": run_id, "round": 1, "phase": "search", "code": "user",
+                "title": "已停止", "detail": "", "evidence": [], "candidateIds": [], "suggestions": []
+            }))
+            .unwrap();
+            let _ = core.ledger.finish_run(300 + idx as u64, RoundOutcome::UserStopped, report).unwrap();
+            let after = core
+                .request("records.snapshots", json!({"runId": run_id, "round": 1}))
+                .unwrap();
+            let after_arr = after.as_array().unwrap();
+            assert_eq!(after_arr.len(), 1);
+            check(&after_arr[0]);
         }
     }
 

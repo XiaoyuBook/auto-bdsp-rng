@@ -331,7 +331,7 @@ function RoundDetails({ round, taskStatus, activeSummary, activeSnapshot, initia
             setLocate(undefined);
             setScrollTarget(undefined);
           }}>
-            {snapshots.map((item, index) => <option key={item.snapshotId} value={item.snapshotId}>{SNAPSHOT_LABELS[item.kind]} · {index + 1} · {fmtInt(item.rawCount)} 条</option>)}
+            {snapshots.map((item, index) => <option key={item.snapshotId} value={item.snapshotId}>{SNAPSHOT_LABELS[item.kind] ?? item.kind} · {index + 1} · {fmtInt(item.rawCount)} 条</option>)}
           </select>
         </label>}
         <span className="dim num" style={{ fontSize: 12 }}>{loading || locate || loadedKey !== resultKey ? '查询中…' : `${fmtInt(results.total)} 条`}</span>
@@ -347,13 +347,14 @@ function RoundDetails({ round, taskStatus, activeSummary, activeSnapshot, initia
         <TransferButtons scope={selectedScope} label="所选" disabled={busy || !selection} transfer={transfer} />
       </div>
       {snapshot && <div className="row wrap card-b">
-        <Seed label="Seed0" v={snapshot.seed.seed0} /><Seed label="Seed1" v={snapshot.seed.seed1} />
+        {/* 兼容嵌套 seed 对象与历史顶层 seed0/seed1，避免快照结构缺省时触发渲染异常导致黑屏。 */}
+        <Seed label="Seed0" v={snapshot.seed?.seed0 ?? snapshot.seed0} /><Seed label="Seed1" v={snapshot.seed?.seed1 ?? snapshot.seed1} />
         <span>候选 {fmtInt(snapshot.rawCount)} · 可触发 {fmtInt(snapshot.reachableCount)}</span>
         {snapshot.lockedRowId && <button className="btn xs" onClick={() => chooseEvidence(snapshot.lockedRowId!, snapshotId)}>定位锁定目标{snapshot.lockedAdv !== undefined ? ` · Adv ${fmtInt(snapshot.lockedAdv)}` : ''}</button>}
       </div>}
       {evidenceRows?.length ? <div className="card-b col">
         {evidenceRows.map((item) => <div className="row wrap" key={item.evidenceId}>
-          <span className="tag sig">反查 · {REVERSE_LABELS[item.matchKind]}</span>
+          <span className="tag sig">反查 · {REVERSE_LABELS[item.matchKind] ?? item.matchKind}</span>
           {item.rows?.map((row) => <button className="btn xs" key={row.id} aria-pressed={selection === row.id}
             onClick={() => setSelection(row.rowId ?? row.id)}>Adv {fmtInt(row.adv)} · PID {row.pid}</button>)}
         </div>)}

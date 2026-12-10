@@ -193,6 +193,16 @@ PAD-01 在当晚多次复现，12 月 8 日 00:07 玩家确认修复版实机通
 | HW-12 · `SPEC-15` / `SPEC-25` / `SPEC-27` / `SPEC-28` | 主角或小卡比兽眼部、训练家笔记页；准备能力页和独立 ID 表 | 修改 Seed 配置后尝试试测，再保存并按[匹配阈值用例](#seed-match-threshold)比较试测、手动和自动采集。手动测种后试走线性与 20 眨校正，用 Seed 生成 ID 表。笔记地点换行时测个性兜底；只保存 HP 框运行「测试全部」；反查时复核 6 项均读出但初次无候选的重拍。 | 未保存不可试测，各入口成功后刷新最近成功 Seed。线性节拍 1.018 s，20 眨切 Timeline。ID 表从 Adv 0 起并沿用目标池。笔记页等 1.0 s，RIGHT 200 ms 后等 2.0 s 读能力页。部分框只测已选项，查无匹配时等满 0.5 s 后取新帧，按 0%／+12%／+24% 的顺序读取。 | — / — / 待实机 |
 | HW-13 · `SPEC-29` / `SPEC-30` | Switch 在可观察按住与归中的界面，Windows 浮窗分别在控制态和待机态 | 开录后先空等，轻按马上暂停。继续后按住方向或键并直接停止，末次松键后空等再停一次。另对照空录、主动重开浮窗及活动 Esc。 | 暂停和停止先排空已写边沿，补写未松控件释放并立即向 Switch 发归中。首尾空等和空录无 WAIT，动作间等待保留。录制自动开窗保留原状态，主动重开即控制，活动 Esc 关闭。 | — / — / 待实机 |
 
+<a id="records-snapshot-black-screen"></a>
+
+## 轮次记录 · 运行中或停机后点击轮次记录黑屏（REC-01）
+
+**2026-12-10 玩家反馈。** 运行自动定点（如红圣菇艾姆利多）产生搜索快照后，无论任务仍在运行还是已停止，点击侧栏「轮次记录」整个窗口立即黑屏（仅剩深色背景，界面全部消失）。
+
+**根因与最小反例。** 网关推送与缓存 `WorkflowEvent::SearchSnapshotPublished` 时（[automation.rs](../crates/bdsp_core_gateway/src/automation.rs#L1305)）仅写入顶层 `seed0` / `seed1`，未写入 `SearchSnapshot` 契约要求的嵌套 `seed: { seed0, seed1 }` 对象；「轮次记录」页（[Records.tsx](../frontend/src/pages/Records.tsx#L350)）渲染快照时直接访问 `snapshot.seed.seed0`，抛出未捕获 `TypeError: Cannot read properties of undefined (reading 'seed0')` 导致整棵 React 树卸载。
+
+**2026-12-10 代码修复与离线回归（待实机复测）。** 网关发布并缓存搜索快照时补齐规范化大写的 `seed: { seed0, seed1 }` 与 `searchId`（同时保留顶层 `seed0`/`seed1` 兼容既有消费者），前端「轮次记录」同步兼容嵌套 `seed` 与顶层/缺省回退；修复前属性测试在后端快照断言与前端 `Records.tsx:350` 均精确复现崩溃，修复后离线回归全部通过（[网关快照属性](../crates/bdsp_core_gateway/src/automation.rs#L1522)、[前端轮次记录渲染属性](../frontend/src/pages/wave3-tools.test.ts#L208)），**待实机复测**。
+
 ## 后续反馈模板
 
 后续其他功能的实机问题也可按功能在本页追加。先填能确定的内容，修复和复测时再补齐。
