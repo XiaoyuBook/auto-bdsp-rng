@@ -4034,7 +4034,12 @@ mod tests {
         run.prepared.first_round.delay = 0;
         run.prepared.first_round.script_wait_frames = 0;
         let script = FrozenScript::compile(&ScriptBundle::standalone("撞闪.ecs", "A 50")).unwrap();
-        run.prepared.first_round.target.as_mut().unwrap().groups[0].height = Some([0, 255]);
+        // SPEC-09: 用两组真正收窄身高的条件互补覆盖全值域，确保启用双表搜索且不漏行。
+        let target = run.prepared.first_round.target.as_mut().unwrap();
+        let mut high = target.groups[0].clone();
+        target.groups[0].height = Some([0, 254]);
+        high.height = Some([255, 255]);
+        target.groups.push(high);
         run.prepared.scripts.insert("escape".into(), script);
         let provider = Provider::default();
         let runner = HuntRunner::new(run, &provider);
@@ -4171,8 +4176,8 @@ mod tests {
             run.config.range = 24;
             run.sync_lead = Some(Lead::Synchronize(5));
             let group = &mut run.prepared.first_round.target.as_mut().unwrap().groups[0];
-            group.height = height.then_some([0, 255]);
-            group.weight = weight.then_some([0, 255]);
+            group.height = height.then_some([0, 254]);
+            group.weight = weight.then_some([0, 254]);
             let provider = Provider::default();
             let runner = HuntRunner::new(run, &provider);
             let key = RoundKey::new(ctx.permit.run_id(), 1);
@@ -4214,6 +4219,125 @@ mod tests {
     }
 
     #[test]
+    fn spec09_prepare_search_searches_other_lead_iff_size_range_is_narrowed() {
+        // SPEC-09: 全范围 [0, 255] 不属于体型筛选，不得触发另一队首的额外搜索。
+        const SEED: u64 = 0x5EED_0909_0000_0002;
+        fn next_u64(state: &mut u64) -> u64 {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            *state
+        }
+        fn gen_range(state: &mut u64) -> Option<[u8; 2]> {
+            match next_u64(state) % 6 {
+                0 => None,
+                1 => Some([0, 255]),
+                2 => Some([0, 254]),
+                3 => Some([1, 255]),
+                4 => {
+                    let v = (next_u64(state) % 256) as u8;
+                    Some([v, v])
+                }
+                _ => {
+                    let a = (next_u64(state) % 256) as u8;
+                    let b = (next_u64(state) % 256) as u8;
+                    Some([a.min(b), a.max(b)])
+                }
+            }
+        }
+        let mut state = SEED;
+        let narrows = |range: Option<[u8; 2]>| range.is_some_and(|[lo, hi]| lo > 0 || hi < u8::MAX);
+
+        let mut cases: Vec<Vec<(Option<[u8; 2]>, Option<[u8; 2]>)>> = vec![
+            vec![(Some([0, 255]), None)],
+            vec![(None, Some([0, 255]))],
+            vec![(Some([0, 255]), Some([0, 255]))],
+            vec![(Some([0, 255]), None), (None, Some([0, 255]))],
+            vec![(Some([0, 254]), None)],
+            vec![(Some([1, 255]), None)],
+            vec![(None, Some([0, 254]))],
+            vec![(None, Some([1, 255]))],
+            vec![(Some([0, 0]), None)],
+            vec![(None, Some([255, 255]))],
+            vec![(Some([0, 255]), None), (Some([128, 128]), None)],
+        ];
+        for _ in 0..48 {
+            let len = 1 + (next_u64(&mut state) % 4) as usize;
+            cases.push(
+                (0..len)
+                    .map(|_| (gen_range(&mut state), gen_range(&mut state)))
+                    .collect(),
+            );
+        }
+
+        let seed = SeedPair64(1, 2);
+        let position = Position {
+            seed,
+            anchor: AdvAnchor {
+                state: seed.into(),
+                advances: 0,
+                measured_at_sec: 0.0,
+                mode: AdvanceMode::Tracking { npc: 0 },
+            },
+        };
+
+        for (case_idx, groups) in cases.iter().enumerate() {
+            let has_narrow_body = groups.iter().any(|&(h, w)| narrows(h) || narrows(w));
+            for active in [false, true] {
+                let h = Harness::new();
+                let ctx = h.context(&|_, _| {});
+                let mut run = fixture_run(
+                    ctx.expected_video_gen,
+                    ctx.expected_controller_gen,
+                    LoopMode::Once,
+                );
+                run.config.range = 24;
+                run.sync_lead = Some(Lead::Synchronize(5));
+                let base_group = run.prepared.first_round.target.as_ref().unwrap().groups[0].clone();
+                run.prepared.first_round.target.as_mut().unwrap().groups = groups
+                    .iter()
+                    .map(|&(height, weight)| {
+                        let mut g = base_group.clone();
+                        g.height = height;
+                        g.weight = weight;
+                        g
+                    })
+                    .collect();
+                let provider = Provider::default();
+                let runner = HuntRunner::new(run, &provider);
+                let key = RoundKey::new(ctx.permit.run_id(), 1);
+                let mut round = start_search(&runner, &ctx, &key);
+                round.sync_active = active;
+                let batch = round.prepare_search(&position, None).unwrap();
+                let first = if active {
+                    Lead::Synchronize(5)
+                } else {
+                    Lead::None
+                };
+                let second = if active {
+                    Lead::None
+                } else {
+                    Lead::Synchronize(5)
+                };
+                let actual = batch
+                    .leads
+                    .iter()
+                    .map(|(lead, _)| *lead)
+                    .collect::<Vec<_>>();
+                let expected = if has_narrow_body {
+                    vec![first, second]
+                } else {
+                    vec![first]
+                };
+                assert_eq!(
+                    actual, expected,
+                    "seed={SEED:#x} case={case_idx} active={active} groups={groups:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn spec09_same_batch_prefers_the_active_lead_at_equal_adv() {
         let h = Harness::new();
         let ctx = h.context(&|_, _| {});
@@ -4226,7 +4350,12 @@ mod tests {
         run.sync_lead = Some(Lead::Synchronize(0));
         run.prepared.first_round.delay = 0;
         run.prepared.first_round.script_wait_frames = 0;
-        run.prepared.first_round.target.as_mut().unwrap().groups[0].height = Some([0, 255]);
+        // SPEC-09: 用互补收窄身高启用双表搜索，保证第 0 帧双表均命中。
+        let target = run.prepared.first_round.target.as_mut().unwrap();
+        let mut high = target.groups[0].clone();
+        target.groups[0].height = Some([0, 254]);
+        high.height = Some([255, 255]);
+        target.groups.push(high);
         let provider = Provider::default();
         let runner = HuntRunner::new(run, &provider);
         let key = RoundKey::new(ctx.permit.run_id(), 1);
@@ -4279,9 +4408,12 @@ mod tests {
         run.config.range = 300;
         run.sync_lead = Some(Lead::Synchronize(5));
         run.prepared.first_round.delay = 0;
-        run.prepared.first_round.target.as_mut().unwrap().groups[0].natures =
-            vec![NATURES[0].into()];
-        run.prepared.first_round.target.as_mut().unwrap().groups[0].height = Some([0, 255]);
+        let target = run.prepared.first_round.target.as_mut().unwrap();
+        target.groups[0].natures = vec![NATURES[0].into()];
+        let mut high = target.groups[0].clone();
+        target.groups[0].height = Some([0, 254]);
+        high.height = Some([255, 255]);
+        target.groups.push(high);
         let provider = Provider::default();
         let runner = HuntRunner::new(run, &provider);
         let key = RoundKey::new(ctx.permit.run_id(), 1);

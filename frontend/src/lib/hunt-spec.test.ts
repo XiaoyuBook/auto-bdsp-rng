@@ -1,9 +1,10 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import type { HuntSyncMode } from '../contract/types';
+import type { HuntSyncMode, TargetFilter } from '../contract/types';
 import { HuntConfigView, TransitionConfigSlot } from '../pages/Hunt';
 import { DEFAULT_HUNT_DELAY, DEFAULT_HUNT_PROFILE, huntTransitionHint, normalizeHuntConfig } from './hunt';
+import { activeFields, groupParts, normalizeSizeRange, normalizeTargetFilter } from './target';
 
 type HuntConfigInput = Parameters<typeof normalizeHuntConfig>[0];
 const base: HuntConfigInput = {
@@ -108,5 +109,94 @@ describe('定点配置行为规格', () => {
     const html = renderConfig({ range });
     expect(html).toContain('搜索上限（从 Seed 第 0 帧起算）');
     expect(html).toContain('包含第 0 帧和上限帧。校正后继续使用这张候选表。');
+  });
+
+  // SPEC-09: 全范围 0–255 的身高/体重不算体型筛选，规范化后应与界面摘要和有效字段保持一致。
+  it('规范化目标条件会清除 0–255 全范围的身高/体重并保留真正收窄的区间', () => {
+    const SEED = 0x5eed0909;
+    let state = SEED;
+    const nextInt = (max: number) => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state % max;
+    };
+    const genRange = (): [number, number] | undefined => {
+      switch (nextInt(6)) {
+        case 0: return undefined;
+        case 1: return [0, 255];
+        case 2: return [0, 254];
+        case 3: return [1, 255];
+        case 4: {
+          const v = nextInt(256);
+          return [v, v];
+        }
+        default: {
+          const a = nextInt(256);
+          const b = nextInt(256);
+          return [Math.min(a, b), Math.max(a, b)];
+        }
+      }
+    };
+    const narrows = (r?: [number, number]) => r !== undefined && (r[0] > 0 || r[1] < 255);
+
+    const cases: TargetFilter[][] = [
+      // 实机复现反例：残留 [0, 255] 的身高/体重字段。
+      [{ shiny: 'either', height: [0, 255] }],
+      [{ shiny: 'either', weight: [0, 255] }],
+      [{ shiny: 'either', height: [0, 255], weight: [0, 255] }],
+      [{ shiny: 'either', height: [0, 255] }, { shiny: 'star', weight: [0, 255] }],
+      // 边界区间。
+      [{ shiny: 'either', height: [0, 254] }],
+      [{ shiny: 'either', height: [1, 255] }],
+      [{ shiny: 'either', weight: [0, 0] }],
+      [{ shiny: 'either', weight: [255, 255] }],
+      [{ shiny: 'either', height: [0, 255], weight: [0, 254] }],
+    ];
+    for (let i = 0; i < 100; i += 1) {
+      const len = 1 + nextInt(4);
+      const groups: TargetFilter[] = [];
+      for (let j = 0; j < len; j += 1) {
+        const g: TargetFilter = { shiny: 'either' };
+        const h = genRange();
+        const w = genRange();
+        if (h) g.height = h;
+        if (w) g.weight = w;
+        groups.push(g);
+      }
+      cases.push(groups);
+    }
+
+    for (const [idx, groups] of cases.entries()) {
+      const original = groups.map((g) => ({
+        ...g,
+        ...(g.height ? { height: [...g.height] as [number, number] } : {}),
+        ...(g.weight ? { weight: [...g.weight] as [number, number] } : {}),
+      }));
+      const input: HuntConfigInput = { ...base, target: { species: 481, groups } };
+      const normalized = normalizeHuntConfig(input);
+      expect(input.target.groups, `seed=${SEED} case=${idx} 不应修改原草稿`).toEqual(original);
+      expect(normalized.target.groups, `seed=${SEED} case=${idx}`).toHaveLength(groups.length);
+      normalized.target.groups.forEach((g, gi) => {
+        const src = groups[gi]!;
+        expect(g.height, `seed=${SEED} case=${idx} group=${gi} height`).toEqual(narrows(src.height) ? src.height : undefined);
+        expect(g.weight, `seed=${SEED} case=${idx} group=${gi} weight`).toEqual(narrows(src.weight) ? src.weight : undefined);
+        expect(g.height !== undefined).toBe(activeFields(g).includes('height'));
+        expect(g.weight !== undefined).toBe(activeFields(g).includes('weight'));
+        expect(g.height !== undefined).toBe(groupParts(g).some((p) => p.k === 'height'));
+        expect(g.weight !== undefined).toBe(groupParts(g).some((p) => p.k === 'weight'));
+      });
+      expect(normalizeHuntConfig(normalized), `seed=${SEED} case=${idx} 幂等`).toEqual(normalized);
+    }
+
+    // FilterModal 的 RangePair 边界：null/undefined 或回到 0–255 均应清除为 undefined，避免写回残留区间。
+    expect(normalizeSizeRange(null, null)).toBeUndefined();
+    expect(normalizeSizeRange(undefined, 255)).toBeUndefined();
+    expect(normalizeSizeRange(0, undefined)).toBeUndefined();
+    expect(normalizeSizeRange(0, 255)).toBeUndefined();
+    expect(normalizeSizeRange(0, 254)).toEqual([0, 254]);
+    expect(normalizeSizeRange(1, 255)).toEqual([1, 255]);
+    expect(normalizeSizeRange(1, null)).toEqual([1, 255]);
+    expect(normalizeSizeRange(null, 254)).toEqual([0, 254]);
+    expect(Object.hasOwn(normalizeTargetFilter({ shiny: 'either', height: [0, 255], weight: [0, 255] }), 'height')).toBe(false);
+    expect(Object.hasOwn(normalizeTargetFilter({ shiny: 'either', height: [0, 255], weight: [0, 255] }), 'weight')).toBe(false);
   });
 });

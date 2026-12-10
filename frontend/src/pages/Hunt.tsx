@@ -11,7 +11,7 @@ import { STATS, isStarter, spName, speciesById } from '../data/game';
 import { DESKTOP_CHARACTERISTICS } from '../desktop/characteristics';
 import { SearchMulti, SearchSelect, natureOptions, speciesOptions } from '../ui/SearchSelect';
 import { SeedConfigField, SeedEditCard, useScopedSeedEditor, useSeedConfigs } from '../ui/SeedConfigEditor';
-import { ABILITY_TEXT, GENDER_TEXT, IV_RANGE, RULE_TEXT, SHINY_TEXT, SIZE_RANGE, STAT_RANGE, characteristicName, characteristicOptions, emptyGroup, filterCharacteristicIds, groupParts, isShinyFilter, targetSummary } from '../lib/target';
+import { ABILITY_TEXT, GENDER_TEXT, IV_RANGE, RULE_TEXT, SHINY_TEXT, SIZE_RANGE, STAT_RANGE, characteristicName, characteristicOptions, emptyGroup, filterCharacteristicIds, groupParts, isShinyFilter, normalizeSizeRange, normalizeTargetFilter, targetSummary } from '../lib/target';
 import { fmtInt, normSeed } from '../lib/format';
 import {
   AdvAxis, CandidateCard, Countdown, FrozenCard, HUNT_PHASES, PhaseStrip, RecentRounds, STARTER_PHASES, SeedLine, StopReportCard, StoppingNote, Timeline, phaseName,
@@ -609,7 +609,8 @@ export function FilterModal({ species, index, isNew, value, onChange, onClose, c
         <>
           <span className="dim ellipsis" style={{ marginRight: 'auto', fontSize: 12, minWidth: 0 }} title={preview.map((p) => p.text).join(' · ')}>同组全部满足：{preview.map((p) => p.text).join(' · ')}</span>
           <button className="btn ghost" onClick={onClose}>取消</button>
-          <button className="btn primary" onClick={() => { onChange(f); onClose(); }} data-testid="group-ok">{isNew ? '添加' : '确定'}</button>
+          {/* SPEC-09: 确认提交时清除 0–255 全范围身高/体重，避免旧草稿残留无效体型字段。 */}
+          <button className="btn primary" onClick={() => { onChange(normalizeTargetFilter(f)); onClose(); }} data-testid="group-ok">{isNew ? '添加' : '确定'}</button>
         </>
       }
     >
@@ -671,11 +672,12 @@ export function FilterModal({ species, index, isNew, value, onChange, onClose, c
         <div className="fields">
           <div className="field">
             <label>身高 <span className="dim">{SIZE_RANGE.min}–{SIZE_RANGE.max}</span></label>
-            <RangePair label="身高" lo={height[0]} hi={height[1]} min={SIZE_RANGE.min} max={SIZE_RANGE.max} onChange={(lo, hi) => setF({ ...f, height: [lo ?? 0, hi ?? 255] })} />
+            {/* SPEC-09: 回到 0–255 全范围时移除字段，避免误触发同步体型双表筛选。 */}
+            <RangePair label="身高" lo={height[0]} hi={height[1]} min={SIZE_RANGE.min} max={SIZE_RANGE.max} onChange={(lo, hi) => setF(normalizeTargetFilter({ ...f, height: normalizeSizeRange(lo, hi) }))} />
           </div>
           <div className="field">
             <label>体重 <span className="dim">{SIZE_RANGE.min}–{SIZE_RANGE.max}</span></label>
-            <RangePair label="体重" lo={weight[0]} hi={weight[1]} min={SIZE_RANGE.min} max={SIZE_RANGE.max} onChange={(lo, hi) => setF({ ...f, weight: [lo ?? 0, hi ?? 255] })} />
+            <RangePair label="体重" lo={weight[0]} hi={weight[1]} min={SIZE_RANGE.min} max={SIZE_RANGE.max} onChange={(lo, hi) => setF(normalizeTargetFilter({ ...f, weight: normalizeSizeRange(lo, hi) }))} />
           </div>
         </div>
       </div>
