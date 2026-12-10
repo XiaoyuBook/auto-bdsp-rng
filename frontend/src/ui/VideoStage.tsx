@@ -7,10 +7,16 @@ export interface StageRect {
   rect: Rect;
   color: string;
   label?: string;
+  /** 标签底色；缺省时沿用框体颜色 color */
+  labelColor?: string;
+  /** 标签使用等宽数字字体，避免实时置信度刷新时宽度抖动 */
+  labelMono?: boolean;
   dashed?: boolean;
   fill?: string;
   editable?: boolean;
   thin?: boolean;
+  /** 非编辑框的线宽（像素）；缺省沿用 thin ? 1 : 1.5 */
+  lineWidth?: number;
 }
 
 export interface StageHandle {
@@ -230,21 +236,24 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
         }
       } else {
         g.strokeStyle = r.color;
-        g.lineWidth = r.thin ? 1 : 1.5;
+        g.lineWidth = r.lineWidth ?? (r.thin ? 1 : 1.5);
         g.setLineDash(r.dashed ? [5, 4] : []);
         const o = g.lineWidth / 2;
         g.strokeRect(s.x - o, s.y - o, s.w + o * 2, s.h + o * 2);
         g.setLineDash([]);
       }
       if (r.label) {
-        g.font = '500 11px MiSans, "Microsoft YaHei UI", sans-serif';
+        g.font = r.labelMono
+          ? '500 11px "Cascadia Mono", Consolas, MiSans, monospace'
+          : '500 11px MiSans, "Microsoft YaHei UI", sans-serif';
         const tw = g.measureText(r.label).width + 10;
-        const o = r.editable && interactive ? 1 : (r.thin ? 0.5 : 0.75);
+        const o = r.editable && interactive ? 1 : (r.lineWidth ?? (r.thin ? 1 : 1.5)) / 2;
+        const lx = Math.max(2, Math.min(size.w - tw - 2, s.x - o));
         const ly = s.y - 18 < 2 ? s.y + s.h + 2 : s.y - 18;
-        g.fillStyle = r.color;
-        g.fillRect(s.x - o, ly, tw, 16);
+        g.fillStyle = r.labelColor ?? r.color;
+        g.fillRect(lx, ly, tw, 16);
         g.fillStyle = '#05070a';
-        g.fillText(r.label, s.x - o + 5, ly + 12);
+        g.fillText(r.label, lx + 5, ly + 12);
       }
     }
   }, [size.w, size.h, hasFrame, frameSource, sw, sh, dim, interactive]);

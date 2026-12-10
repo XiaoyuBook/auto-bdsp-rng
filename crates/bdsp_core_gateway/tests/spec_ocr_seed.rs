@@ -581,7 +581,8 @@ fn keepalive_lease_and_write_errors_are_visible_in_manual_and_probe() {
         );
         if !busy {
             // 第 9 眨后设定下一次写入出错，避免把握手或占锁的初始归中当作保活失败。
-            thread::park_timeout(Duration::from_millis(80));
+            // 使用 thread::sleep 而非 park_timeout，避免与 mpsc::Receiver::recv_timeout 共享线程 park 令牌导致提前返回。
+            thread::sleep(Duration::from_millis(80));
             for done in 1..=10 {
                 let at = 2034 * done;
                 publish_eye(&fixture, at, true);
@@ -593,7 +594,7 @@ fn keepalive_lease_and_write_errors_are_visible_in_manual_and_probe() {
                 }
                 if done < 10 {
                     publish_eye(&fixture, at + 800, false);
-                    thread::park_timeout(Duration::from_millis(35));
+                    thread::sleep(Duration::from_millis(35));
                 }
             }
         }
@@ -628,7 +629,8 @@ fn drive_blinks(
     let mut done = 0;
     let origin = arbiter::Clock::now_ms(fixture.clock.as_ref());
     // 入口抓取当前时钟之后才开始投递回放；每次闭眼由网关进度确认。
-    thread::park_timeout(Duration::from_millis(70));
+    // 使用 thread::sleep 而非 park_timeout，避免 mpsc::Receiver::recv_timeout 残留的 unpark 令牌导致跳过等待。
+    thread::sleep(Duration::from_millis(70));
     for i in 0..1000 {
         let mark = due.next_u32() & 15;
         if mark > 1 {
@@ -640,25 +642,25 @@ fn drive_blinks(
         wait_event(rx, |e| e["type"] == "capture.progress" && e["done"] == done);
         if done % 10 == 0 && done < count {
             // SPEC-18: 有手柄时每第 10 眨会按住 L 100 ms 保活；在虚拟时钟下先放行该 100 ms，避免吞掉睁眼帧。
-            thread::park_timeout(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(25));
             fixture.clock.advance_to(at + 150);
-            thread::park_timeout(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(25));
         }
         if mark == 1 {
             // 双眨的第二次闭眼需要不同像素，重复采集的上一帧会被去重。
             publish_gray(fixture, at + 356, 2, 2, &[0, 129, 128, 255]);
             fixture.clock.advance_to(at + 368);
-            thread::park_timeout(Duration::from_millis(35));
+            thread::sleep(Duration::from_millis(35));
         }
         publish_eye(fixture, at + 820, false);
         if done % 10 == 0 && done < count {
-            thread::park_timeout(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(25));
             publish_eye(fixture, at + 950, false);
         }
         if done == count {
             return (at, start + i + 1);
         }
-        thread::park_timeout(Duration::from_millis(35));
+        thread::sleep(Duration::from_millis(35));
     }
     panic!("回放未达到 {count} 眨");
 }
@@ -780,4 +782,176 @@ fn transition_probe_uses_the_saved_correction_mode_and_advanced_settings() {
         context["npc"] == 3 && context["maxAdv"] == 1_000_000 && context["npcMode"] == "onePkNpc"
             && context["advanced"] == json!({"timeDelay":0.7,"timelineNpc":4,"pokemonNpc":1,"advanceDelay":14,"advanceDelay2":25})
     }), "{logs:?}");
+}
+
+#[test]
+fn manual_and_probe_capture_emit_live_eye_overlay_and_clear_on_stop() {
+    // SPEC-15: 手动测种与配置试测均须实时推送眼睛框与 Project_Xs 双态置信度，并在结束时清空。
+    for test in [false, true] {
+        let fixture = Fixture::new(MockOcrEngine::fixed("", 0.99));
+        saved_seed(&fixture, "normal", 0, false);
+        let rx = fixture.core.subscribe_events();
+        fixture.request(
+            "capture.start",
+            json!({"seedConfigId":SEED_CONFIG_ID,"mode":"seed","test":test}),
+        );
+        wait_event(&rx, |e| e["type"] == "capture.progress");
+        let open = wait_event(&rx, |e| {
+            e["type"] == "overlay" && e["overlay"]["blinking"] == false
+        });
+        assert_eq!(open["overlay"]["matchConfigId"], SEED_CONFIG_ID);
+        assert_eq!(open["overlay"]["matchRoi"], json!({"x":0,"y":0,"w":2,"h":2}));
+        assert_eq!(open["overlay"]["matchAt"], json!({"x":0,"y":0,"w":2,"h":2}));
+        assert_eq!(open["overlay"]["threshold"], 0.9);
+        assert_eq!(open["overlay"]["matchPreview"], false);
+        assert!(open["overlay"]["matchScore"].as_f64().unwrap() >= 0.99);
+
+        // 发布闭眼帧后，闭眼切换必须立即穿透 33 ms 限频推送。
+        publish_eye(&fixture, 2500, true);
+        let closed = wait_event(&rx, |e| {
+            e["type"] == "overlay" && e["overlay"]["blinking"] == true
+        });
+        assert_eq!(closed["overlay"]["matchConfigId"], SEED_CONFIG_ID);
+        let score = closed["overlay"]["matchScore"].as_f64().unwrap();
+        assert!(score > 0.01 && score < 0.9, "score={score}");
+
+        fixture.request("capture.stop", json!({}));
+        wait_event(&rx, |e| e["type"] == "capture.result");
+        let cleared = wait_event(&rx, |e| {
+            e["type"] == "overlay" && e["overlay"] == json!({})
+        });
+        assert_eq!(cleared["overlay"], json!({}));
+    }
+}
+
+#[test]
+fn automation_sink_live_blink_overlay_respects_generation_state_flip_and_cleanup() {
+    use bdsp_actions::{blink::BlinkSample, vision_ops::pixel::Rect as VisionRect};
+    use bdsp_automation::ports::AutomationSink;
+
+    let fixture = Fixture::new(MockOcrEngine::fixed("", 0.99));
+    saved_seed(&fixture, "normal", 0, false);
+    let rx = fixture.core.subscribe_events();
+    let video_gen = fixture.core.frame_hub().generation();
+    let sample = |score: f64, blinking: bool| BlinkSample {
+        roi: VisionRect {
+            x: 10,
+            y: 20,
+            width: 40,
+            height: 30,
+        },
+        hit: VisionRect {
+            x: 18,
+            y: 25,
+            width: 12,
+            height: 10,
+        },
+        score,
+        threshold: 0.85,
+        blinking,
+    };
+
+    // 1. 过期视频代的采样必须被忽略，不得发出覆盖层事件。
+    fixture
+        .core
+        .on_blink_sample(video_gen.wrapping_add(1), Some(sample(0.95, false)));
+    assert!(
+        rx.recv_timeout(Duration::from_millis(50)).is_err(),
+        "过期视频代不应推送覆盖层"
+    );
+
+    // 2. 当前视频代首帧立即发出；紧随其后的闭眼态翻转绕过 33 ms 限频立即发出。
+    fixture
+        .core
+        .on_blink_sample(video_gen, Some(sample(0.96, false)));
+    let first = wait_event(&rx, |e| e["type"] == "overlay");
+    assert_eq!(first["overlay"]["blinking"], false);
+    assert_eq!(
+        first["overlay"]["matchRoi"],
+        json!({"x":10,"y":20,"w":40,"h":30})
+    );
+    assert_eq!(
+        first["overlay"]["matchAt"],
+        json!({"x":18,"y":25,"w":12,"h":10})
+    );
+    assert_eq!(first["overlay"]["matchPreview"], false);
+
+    // 同状态高频帧在 33 ms 内被限频，但闭眼状态切换立即推送。
+    fixture
+        .core
+        .on_blink_sample(video_gen, Some(sample(0.95, false)));
+    fixture
+        .core
+        .on_blink_sample(video_gen, Some(sample(0.55, true)));
+    let flip = wait_event(&rx, |e| e["type"] == "overlay");
+    assert_eq!(flip["overlay"]["blinking"], true);
+    assert_eq!(flip["overlay"]["matchScore"], 0.55);
+
+    // 3. 清除时在无编辑预览下回退为空覆盖层 {}。
+    fixture.core.on_blink_sample(video_gen, None);
+    let cleared = wait_event(&rx, |e| e["type"] == "overlay");
+    assert_eq!(cleared["overlay"], json!({}));
+
+    // 4. 若存在编辑器草稿预览，实时采样结束后应自动恢复草稿预览（matchPreview: true）。
+    fixture.request(
+        "config.previewRoi",
+        json!({"configId":SEED_CONFIG_ID,"roi":{"x":0,"y":0,"w":2,"h":2},"threshold":0.9}),
+    );
+    let _ = wait_event(&rx, |e| {
+        e["type"] == "overlay" && e["overlay"]["matchPreview"] == true
+    });
+    fixture
+        .core
+        .on_blink_sample(video_gen, Some(sample(0.62, true)));
+    let live = wait_event(&rx, |e| {
+        e["type"] == "overlay" && e["overlay"]["matchPreview"] == false
+    });
+    assert_eq!(live["overlay"]["blinking"], true);
+    fixture.core.on_blink_sample(video_gen, None);
+    let restored = wait_event(&rx, |e| {
+        e["type"] == "overlay" && e["overlay"]["matchPreview"] == true
+    });
+    assert_eq!(restored["overlay"]["matchConfigId"], SEED_CONFIG_ID);
+    assert_eq!(restored["overlay"]["blinking"], false);
+}
+
+#[test]
+fn automated_hunt_capture_emits_live_eye_overlay_and_clears_on_stop() {
+    let fixture = Fixture::new(MockOcrEngine::fixed("", 0.99));
+    saved_seed(&fixture, "normal", 0, false);
+    let _mock = mock_controller(&fixture);
+    let rx = fixture.core.subscribe_events();
+    fixture.request(
+        "scripts.save",
+        json!({"path":"profile.txt","text":"WAIT 60000"}),
+    );
+    let started = fixture.request(
+        "hunt.start",
+        json!({"config":{
+            "seedConfigId":SEED_CONFIG_ID,"start":"capture","shinyThresholdSec":0,"range":64,
+            "target":{"species":483,"groups":[{}]},"scripts":{"shiny":"profile.txt"},
+            "profile":{"version":"BD","tid":12345,"sid":54321}
+        }}),
+    );
+    let open = wait_event(&rx, |e| {
+        e["type"] == "overlay"
+            && e["overlay"]["matchPreview"] == false
+            && e["overlay"]["blinking"] == false
+    });
+    assert_eq!(open["overlay"]["matchRoi"], json!({"x":0,"y":0,"w":2,"h":2}));
+    assert_eq!(open["overlay"]["matchAt"], json!({"x":0,"y":0,"w":2,"h":2}));
+
+    publish_eye(&fixture, 2500, true);
+    let blink = wait_event(&rx, |e| {
+        e["type"] == "overlay"
+            && e["overlay"]["matchPreview"] == false
+            && e["overlay"]["blinking"] == true
+    });
+    assert!(blink["overlay"]["matchScore"].as_f64().unwrap() < 0.9);
+
+    fixture.request("task.stop", json!({"runId":started["runId"]}));
+    let cleared = wait_event(&rx, |e| {
+        e["type"] == "overlay" && e["overlay"] == json!({})
+    });
+    assert_eq!(cleared["overlay"], json!({}));
 }

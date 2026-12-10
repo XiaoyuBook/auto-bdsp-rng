@@ -641,7 +641,8 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
     case 'phase': {
       const t = s.task;
       if (!t || t.runId !== e.runId) return {};
-      return { task: { ...t, phase: e.phase, phaseLabel: e.label, attempt: e.attempt, of: e.of, phaseSince: Date.now(), capture: e.phase === 'capture' ? t.capture : undefined } };
+      // 仅同眨眼阶段重复刷新 phase 时保留进度；跨阶段切换立即清空，防止旧眨次串位到下一阶段。
+      return { task: { ...t, phase: e.phase, phaseLabel: e.label, attempt: e.attempt, of: e.of, phaseSince: Date.now(), capture: e.phase === t.phase && isBlinkPhase(e.phase) ? t.capture : undefined } };
     }
     case 'progress': {
       const t = s.task;
@@ -709,7 +710,7 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
         if (!t || t.status !== 'running' || e.runId !== t.runId || e.round !== t.round) return {};
         return { task: { ...t, capture } };
       }
-      if (s.sample && t?.status === 'running' && t.phase === 'capture') return { task: { ...t, capture } };
+      if (s.sample && t?.status === 'running' && isBlinkPhase(t.phase)) return { task: { ...t, capture } };
       return { capture, ...(s.capture ? {} : { captureWarning: null }) };
     }
     case 'capture.warning':
@@ -772,6 +773,11 @@ export function connectBackend(b: Backend, { mainTauriWindow = false } = {}) {
 export function etaNow(p: TaskView['progress'], now = Date.now()) {
   if (!p) return NaN;
   return Math.max(0, p.etaMs - (now - p.receivedAt));
+}
+
+/** 属于眨眼观测的自动流程阶段：捕获 Seed、校正推进和补救重测均会推送 capture.progress。 */
+export function isBlinkPhase(phase?: Phase): boolean {
+  return phase === 'capture' || phase === 'correction' || phase === 'reseed';
 }
 
 export function missingRequired(items: PreflightItem[]) {

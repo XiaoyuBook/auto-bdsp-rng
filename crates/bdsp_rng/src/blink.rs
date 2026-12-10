@@ -22,6 +22,17 @@ pub enum BlinkMode {
     Pokemon,
 }
 
+/// 判断单帧匹配分数是否落入 Project_Xs 闭眼区间。
+/// `match_score` 与 `threshold` 为无单位 NCC 分数；仅当分数严格落在下界（主角 `0.01`、小卡比兽 `0.40`）与 `threshold` 之间时返回 `true`。
+pub fn is_blink_score(mode: BlinkMode, match_score: f64, threshold: f64) -> bool {
+    // SPEC-15: Project_Xs 对两类模板用不同的逐帧下界。分数严格落在两界之间才计眨，空区间不计眨。
+    let low = match mode {
+        BlinkMode::Player => 0.01,
+        BlinkMode::Pokemon => 0.4,
+    };
+    match_score.is_finite() && threshold.is_finite() && low < match_score && match_score < threshold
+}
+
 /// 主角的眨眼观测。第一项间隔没有配对的上一眨，求解时不参与匹配。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlinkObservation {
@@ -126,10 +137,8 @@ impl BlinkTracker {
         }
         self.last_sample_sec = timestamp_sec;
         let player = self.mode == BlinkMode::Player;
-        // SPEC-15: Project_Xs 对两类模板用不同的逐帧下界。分数严格落在两界之间才计眨，空区间不计眨。
-        let low = if player { 0.01 } else { 0.4 };
         let mut progress = None;
-        if low < match_score && match_score < self.threshold {
+        if is_blink_score(self.mode, match_score, self.threshold) {
             match self.phase {
                 Phase::Idle => {
                     let kept = self.done() > 0

@@ -8,6 +8,7 @@ use std::{
 
 use arbiter::{AutomationRunSlot, CancelToken, Clock, NeutralReceipt, RunPermit};
 use bdsp_actions::{
+    blink::BlinkSample,
     controller_port::{
         ControllerError, ControllerLease, ControllerPort, NeutralReceipt as ControllerReceipt,
     },
@@ -177,6 +178,8 @@ pub trait AutomationSink: Send + Sync {
 
     /// 通知宿主自动测种成功，供工具页更新基准 Seed；校正不触发。
     fn on_seed_captured(&self, _seed: SeedPair64, _kind: TaskKind) {}
+    /// 上报自动测种或校正期间的实时眼睛识别状态；传 `None` 表示当前采集阶段已结束、清除识别框。
+    fn on_blink_sample(&self, _video_gen: u64, _sample: Option<BlinkSample>) {}
     fn on_log(&self, phase: Phase, source: &'static str, key: Option<&RoundKey>, text: String);
     /// 转发脚本输出及原始位置。自动化调用附带对应轮次。
     fn on_script_output(
@@ -186,6 +189,24 @@ pub trait AutomationSink: Send + Sync {
         _location: &ecs_runtime::ScriptLocation,
         _key: Option<&RoundKey>,
     ) {
+    }
+}
+
+/// 保证任意退出路径（成功、失败、取消、提前返回）均清除测种/校正阶段的实时眼睛识别框。
+pub(crate) struct BlinkOverlayGuard<'a> {
+    sink: &'a dyn AutomationSink,
+    video_gen: u64,
+}
+
+impl<'a> BlinkOverlayGuard<'a> {
+    pub(crate) fn new(sink: &'a dyn AutomationSink, video_gen: u64) -> Self {
+        Self { sink, video_gen }
+    }
+}
+
+impl Drop for BlinkOverlayGuard<'_> {
+    fn drop(&mut self) {
+        self.sink.on_blink_sample(self.video_gen, None);
     }
 }
 

@@ -9,7 +9,7 @@ use std::{
 
 use arbiter::{ReadinessCheckItem, ReadinessCheckStatus, ReadinessDecision, RunPermit, StopPlan};
 use bdsp_actions::{
-    blink::{BlinkCaptureConfig, BlinkEntryMode},
+    blink::{BlinkCaptureConfig, BlinkEntryMode, BlinkSample},
     ocr_panels::{NotesRegions, SummaryRegions, TextInk, TextRegion},
 };
 use bdsp_automation::{
@@ -1238,6 +1238,13 @@ impl AutomationSink for CoreGateway {
         self.record_last_successful_seed(seed, source);
     }
 
+    fn on_blink_sample(&self, video_gen: u64, sample: Option<BlinkSample>) {
+        match sample {
+            Some(sample) => self.publish_blink_sample(video_gen, None, sample),
+            None => self.clear_blink_sample(Some(video_gen)),
+        }
+    }
+
     fn on_event(&self, event: WorkflowEvent) {
         let wire = match event {
             WorkflowEvent::RunPreparing {
@@ -1378,6 +1385,8 @@ impl AutomationSink for CoreGateway {
                 json!({"type":"run.releasing", "runId":run_id})
             }
             WorkflowEvent::RunStopped { report } => {
+                // 任意停机路径兜底清理自动测种/校正覆盖层，防止画面残留识别框。
+                self.clear_blink_sample(None);
                 json!({"type":"run.stopped", "report":stop_report_wire(&report)})
             }
         };

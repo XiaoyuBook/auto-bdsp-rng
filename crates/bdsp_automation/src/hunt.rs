@@ -48,8 +48,8 @@ use bdsp_rng::{
 
 use crate::{
     ports::{
-        AutomationContext, CaptureWireMode, RunInfo, SearchSnapshotKind, SearchSnapshotWire,
-        WorkflowEvent, WorkflowFailure,
+        AutomationContext, BlinkOverlayGuard, CaptureWireMode, RunInfo, SearchSnapshotKind,
+        SearchSnapshotWire, WorkflowEvent, WorkflowFailure,
     },
     preflight::{decode_target, has_body_filters, uses_teleport_slot},
     scripts::{FrozenScript, FrozenScripts, SWITCH_LOCAL, TELEPORT_PARAMETER},
@@ -1263,10 +1263,14 @@ impl HuntRound<'_, '_, '_> {
         )?;
         let template = &self.runner.frozen.prepared.seed;
         let lease = self.blink_lease()?;
+        let _overlay = BlinkOverlayGuard::new(self.ctx.sink, self.ctx.expected_video_gen);
+        // 首眨到达前先发出 0/40，确保自动测种与补救重测进入阶段后立即显示进度。
+        self.emit_capture_progress(0, 40, CaptureWireMode::Seed);
         let capture = self.capture_inputs(template, Some(&lease));
         let result = blink::capture_seed_40(&capture, template.npc, |event| {
             self.capture_progress(event, CaptureWireMode::Seed)
         });
+        drop(_overlay);
         let release = lease.release_neutral();
         self.ctx.check()?;
         release?;
@@ -1344,15 +1348,24 @@ impl HuntRound<'_, '_, '_> {
         }
     }
 
+    fn emit_capture_progress(&self, done: u32, total: u32, mode: CaptureWireMode) {
+        self.ctx.sink.on_event(WorkflowEvent::CaptureProgress {
+            key: self.key.clone(),
+            done,
+            total,
+            mode,
+        });
+    }
+
     fn capture_progress(&self, event: BlinkEvent, mode: CaptureWireMode) {
         match event {
             BlinkEvent::Progress(progress) => {
-                self.ctx.sink.on_event(WorkflowEvent::CaptureProgress {
-                    key: self.key.clone(),
-                    done: progress.done as u32,
-                    total: progress.total as u32,
-                    mode,
-                })
+                self.emit_capture_progress(progress.done as u32, progress.total as u32, mode);
+            }
+            BlinkEvent::Sample(sample) => {
+                self.ctx
+                    .sink
+                    .on_blink_sample(self.ctx.expected_video_gen, Some(sample));
             }
             // SPEC-18: 保活失败不会打断采集，但用户必须看到日志和账本告警。
             BlinkEvent::KeepAliveFailed { blink, error } => {
@@ -1385,6 +1398,10 @@ impl HuntRound<'_, '_, '_> {
         self.phase(Phase::Correction, "重新定位 Seed 推进位置")?;
         let limit = u64::from(self.runner.frozen.config.correction.max_adv);
         let (mode, hint, limit, clock) = kind.settings(template, hint, limit);
+        let total = match mode {
+            ReidentifyMode::Regular { .. } => 7,
+            ReidentifyMode::OnePokemonNpc => 20,
+        };
         for _ in 0..attempts {
             self.ctx.check()?;
             // SPEC-18: 20 眨的第十眨按 L，复用当前自动流程的控制权，7 眨不发键。
@@ -1394,6 +1411,9 @@ impl HuntRound<'_, '_, '_> {
                 None
             };
             let capture = self.capture_inputs(template, lease.as_ref());
+            let _overlay = BlinkOverlayGuard::new(self.ctx.sink, self.ctx.expected_video_gen);
+            // 每次校正尝试开始前先推 0/total，避免首眨前无进度显示及重试时沿用上次计数。
+            self.emit_capture_progress(0, total, CaptureWireMode::Correction);
             // SPEC-03: 有提示的噪声校正窗口落空时由动作层复用采样回退全量；7 眨保留配置上限。
             let result = blink::reidentify_seed_with_limit(
                 &capture,
@@ -1404,6 +1424,7 @@ impl HuntRound<'_, '_, '_> {
                 limit,
                 |event| self.capture_progress(event, CaptureWireMode::Correction),
             );
+            drop(_overlay);
             let released = lease.map(|lease| lease.release_neutral()).transpose();
             self.ctx.check()?;
             released?;
@@ -6135,6 +6156,144 @@ mod tests {
                 );
             }
             assert_eq!(h.transport.reports().len(), fence);
+        }
+    }
+
+    #[test]
+    fn capture_and_correction_attempts_emit_zero_progress_before_first_blink() {
+        // 属性：自动定点的每次测种、补救重测与校正尝试（含普通 7 眨、1 PK NPC 20 眨及多次重试）
+        // 在首眨到达前都必须先发出 done=0 的进度事件，避免界面空白或重试沿用上一轮眨次。
+        for (one_pk_npc, kind, attempts, expected_total) in [
+            (false, CorrectionKind::Normal, 1, 7),
+            (false, CorrectionKind::Normal, 2, 7),
+            (true, CorrectionKind::Normal, 1, 20),
+            (true, CorrectionKind::Normal, 3, 20),
+            (false, CorrectionKind::FirstTransition, 2, 7),
+            (true, CorrectionKind::FirstTransition, 2, 20),
+            (false, CorrectionKind::AfterTransition, 2, 7),
+            (true, CorrectionKind::AfterTransition, 2, 20),
+        ] {
+            let h = Harness::new();
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                h.now.advance_by(duration);
+            };
+            let ctx = h.context(&sleep);
+            let provider = Provider::default();
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Once,
+            );
+            run.prepared.seed.capture.timeout_ms = 20;
+            run.prepared.seed.one_pk_npc = one_pk_npc;
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let frozen = runner.frozen.prepared.first_round.clone();
+            ctx.start_run(RunInfo {
+                kind: TaskKind::Hunt,
+                start_point: StartPoint::Correction,
+                loop_mode: LoopMode::Once,
+                started_at: 0,
+            })
+            .unwrap();
+            ctx.start_round(&key, TaskKind::Hunt, Phase::Correction, frozen.clone())
+                .unwrap();
+            let mut execution = HuntRound {
+                runner: &runner,
+                ctx: &ctx,
+                key: &key,
+                frozen: &frozen,
+                phase: Phase::Correction,
+                search_count: 0,
+                snapshot_id: None,
+                parent_snapshot_id: None,
+                sync_active: false,
+                locked_target: None,
+            };
+            let template = runner.frozen.prepared.seed.clone();
+            let result = execution
+                .relocate(REPLAY_SEED, 1_000, &template, kind, attempts)
+                .unwrap();
+            assert!(result.is_none());
+            let emitted: Vec<_> = h
+                .sink
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    WorkflowEvent::CaptureProgress {
+                        done, total, mode, ..
+                    } => Some((*done, *total, *mode)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                emitted,
+                vec![(0, expected_total, CaptureWireMode::Correction); attempts as usize],
+                "one_pk_npc={one_pk_npc} attempts={attempts}"
+            );
+        }
+
+        // 测种（Capture）与补救重测（Reseed）同样应在首眨前发出 0/40。
+        for reseed in [false, true] {
+            let h = Harness::new();
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                h.now.advance_by(duration);
+            };
+            let ctx = h.context(&sleep);
+            let provider = Provider::default();
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Once,
+            );
+            run.prepared.seed.capture.timeout_ms = 20;
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let frozen = runner.frozen.prepared.first_round.clone();
+            ctx.start_run(RunInfo {
+                kind: TaskKind::Hunt,
+                start_point: StartPoint::Capture,
+                loop_mode: LoopMode::Once,
+                started_at: 0,
+            })
+            .unwrap();
+            ctx.start_round(&key, TaskKind::Hunt, Phase::Capture, frozen.clone())
+                .unwrap();
+            let mut execution = HuntRound {
+                runner: &runner,
+                ctx: &ctx,
+                key: &key,
+                frozen: &frozen,
+                phase: Phase::Capture,
+                search_count: 0,
+                snapshot_id: None,
+                parent_snapshot_id: None,
+                sync_active: false,
+                locked_target: None,
+            };
+            let mut guard = HuntGuard::default();
+            let result = execution.capture_with_guard(&mut guard, reseed).unwrap();
+            assert!(result.is_none());
+            let emitted: Vec<_> = h
+                .sink
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    WorkflowEvent::CaptureProgress {
+                        done, total, mode, ..
+                    } => Some((*done, *total, *mode)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                emitted,
+                vec![(0, 40, CaptureWireMode::Seed)],
+                "reseed={reseed}"
+            );
         }
     }
 }

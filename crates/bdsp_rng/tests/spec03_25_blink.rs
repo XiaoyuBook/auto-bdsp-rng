@@ -147,3 +147,72 @@ fn timeline_agrees_with_archived_counter_at_compensation_and_wild_blinks() {
         }
     }
 }
+
+#[test]
+fn is_blink_score_matches_project_xs_bounds_and_tracker() {
+    use bdsp_rng::blink::{BlinkMode, BlinkTracker, is_blink_score};
+
+    // SPEC-15: Project_Xs 闭眼判定为严格开区间 (low, threshold)，主角下界 0.01，小卡比兽下界 0.40；
+    // 边界值、空区间与非有限输入均不得误判，并与 BlinkTracker 状态转换完全一致。
+    let thresholds = [
+        -0.5,
+        0.0,
+        0.01,
+        0.2,
+        0.35,
+        0.4,
+        0.75,
+        0.85,
+        0.9,
+        1.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for (mode, low) in [(BlinkMode::Player, 0.01), (BlinkMode::Pokemon, 0.4)] {
+        for &threshold in &thresholds {
+            let mut scores = vec![
+                -1.0,
+                0.0,
+                0.005,
+                0.01,
+                0.01 + 1e-6,
+                0.2,
+                0.399_999,
+                0.4,
+                0.4 + 1e-6,
+                0.75,
+                0.9,
+                1.0,
+                1.2,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ];
+            if threshold.is_finite() {
+                scores.extend([threshold - 1e-6, threshold, threshold + 1e-6]);
+            }
+            for score in scores {
+                let expected = score.is_finite()
+                    && threshold.is_finite()
+                    && score > low
+                    && score < threshold;
+                assert_eq!(
+                    is_blink_score(mode, score, threshold),
+                    expected,
+                    "mode={mode:?}, score={score}, threshold={threshold}"
+                );
+                if threshold.is_finite() {
+                    let mut tracker = BlinkTracker::new(mode, threshold, 1, 0.0, None);
+                    // 首帧保持睁眼状态（1.0），次帧输入待测分数，验证仅在闭眼区间触发计数。
+                    assert!(tracker.push(0.0, 1.0).is_none());
+                    assert_eq!(
+                        tracker.push(2.0, score).is_some(),
+                        expected,
+                        "tracker mismatch: mode={mode:?}, score={score}, threshold={threshold}"
+                    );
+                }
+            }
+        }
+    }
+}

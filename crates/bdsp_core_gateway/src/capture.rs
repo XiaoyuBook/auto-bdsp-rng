@@ -426,6 +426,11 @@ impl CoreGateway {
                         self.publish_capture_progress(&mut state, mode, done, total, test);
                     }
                 }
+                BlinkEvent::Sample(sample) => {
+                    if !cancelled() {
+                        self.publish_blink_sample(generation, Some(&seed.config.id), sample);
+                    }
+                }
                 // SPEC-18: 实际写入失败继续观测，将眨次和驱动错误推给日志与工具页。
                 BlinkEvent::KeepAliveFailed { blink, error } => {
                     self.capture_keepalive_warning(mode, test, Some(blink), &error);

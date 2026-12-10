@@ -6,7 +6,7 @@ use bdsp_rng::{
     blink::{
         AdvAnchor, AdvanceMode, BlinkError, BlinkMode, BlinkObservation, BlinkProgress,
         BlinkTracker, PokemonBlinkObservation, REGULAR_LAST_ADVANCE, ReidentifyMode,
-        ReidentifyResult, recover_player_seed, reidentify_with_limit,
+        ReidentifyResult, is_blink_score, recover_player_seed, reidentify_with_limit,
     },
     munchlax::{MunchlaxAdvanceCounter, recover_munchlax_seed},
     prng::SeedState32,
@@ -115,10 +115,26 @@ pub struct BlinkCapture<'a> {
     pub keepalive: Option<&'a ControllerLease>,
 }
 
-/// 进度在一次眨眼实际入样时发出。保活写入失败通过警告事件汇报，采集可以继续。
+/// 采集循环逐帧产出的眼睛匹配快照，直接复用当次 NCC 计算结果供画面叠加，不做重复匹配。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlinkSample {
+    /// 原始帧中的搜索区（源像素）。
+    pub roi: Rect,
+    /// 眼睛模板最佳命中位置（源像素）。
+    pub hit: Rect,
+    /// 无单位 NCC 分数，与当次眨眼判定使用同一数值。
+    pub score: f64,
+    /// 本次采集冻结的闭眼阈值。
+    pub threshold: f64,
+    /// 按 Project_Xs 规则判定本帧是否处于闭眼区间（主角 `0.01 < score < threshold`，小卡比兽 `0.40 < score < threshold`）。
+    pub blinking: bool,
+}
+
+/// 进度在一次眨眼实际入样时发出；每帧匹配结果通过 `Sample` 实时透出；保活写入失败通过警告事件汇报，采集可以继续。
 #[derive(Debug, Clone, PartialEq)]
 pub enum BlinkEvent {
     Progress(BlinkProgress),
+    Sample(BlinkSample),
     KeepAliveFailed {
         blink: usize,
         error: ControllerError,
@@ -241,6 +257,19 @@ impl BlinkCapture<'_> {
                 continue;
             };
             previous_roi = Some(roi);
+            // SPEC-15: 直接复用当次 NCC 匹配与 Project_Xs 闭眼二态规则，保证画面识别框与真实计眨 100% 同源。
+            on_event(BlinkEvent::Sample(BlinkSample {
+                roi: self.config.region,
+                hit: Rect {
+                    x: self.config.region.x + best.x,
+                    y: self.config.region.y + best.y,
+                    width: self.template.width,
+                    height: self.template.height,
+                },
+                score: best.score,
+                threshold: self.config.threshold,
+                blinking: is_blink_score(mode, best.score, self.config.threshold),
+            }));
             if let Some(progress) = tracker.push(elapsed, best.score) {
                 last_blink_sec = frame.captured_at_ms as f64 / 1000.0;
                 on_event(BlinkEvent::Progress(BlinkProgress {
