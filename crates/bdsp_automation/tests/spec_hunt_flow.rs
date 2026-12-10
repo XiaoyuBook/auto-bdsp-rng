@@ -117,12 +117,13 @@ fn compile(name: &str, text: &str) -> FrozenScript {
 fn spec09_preflight_checks_only_the_parameters_each_sync_mode_uses() {
     for (mode, enabled) in [("off", false), ("sync", true), ("noSync", true)] {
         for species in [481, 488, 483] {
-            for body in [
-                json!({}),
-                json!({"height": [0, 255]}),
-                json!({"weight": [0, 255]}),
+            for (body, size_filter) in [
+                (json!({}), false),
+                (json!({"height": [0, 255]}), false),
+                (json!({"weight": [0, 255]}), false),
+                (json!({"height": [0, 254]}), true),
+                (json!({"weight": [1, 255]}), true),
             ] {
-                let size_filter = body != json!({});
                 let config = HuntConfig::normalize(json!({
                     "target":{"species":species,"groups":[body]},
                     "syncMode":mode,"syncNature":NATURES[0]
@@ -150,6 +151,107 @@ fn spec09_preflight_checks_only_the_parameters_each_sync_mode_uses() {
                         "{mode} {species} {size_filter} {slot}"
                     );
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn spec09_full_size_range_never_enables_body_filter_or_lead_switch() {
+    // SPEC-09: 预检仅在至少一组条件真正收窄身高或体重（非 0..=255 全范围）时才要求 `$精灵切换开关`。
+    const SEED: u64 = 0x5EED_0909_2026_1210;
+    fn next_u64(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+    fn gen_range(state: &mut u64) -> Option<[u8; 2]> {
+        match next_u64(state) % 6 {
+            0 => None,
+            1 => Some([0, 255]),
+            2 => Some([0, 254]),
+            3 => Some([1, 255]),
+            4 => {
+                let v = (next_u64(state) % 256) as u8;
+                Some([v, v])
+            }
+            _ => {
+                let a = (next_u64(state) % 256) as u8;
+                let b = (next_u64(state) % 256) as u8;
+                Some([a.min(b), a.max(b)])
+            }
+        }
+    }
+    let mut state = SEED;
+    let group_json = |height: Option<[u8; 2]>, weight: Option<[u8; 2]>| {
+        let mut obj = serde_json::Map::from_iter([("shiny".into(), json!("either"))]);
+        if let Some([lo, hi]) = height {
+            obj.insert("height".into(), json!([lo, hi]));
+        }
+        if let Some([lo, hi]) = weight {
+            obj.insert("weight".into(), json!([lo, hi]));
+        }
+        serde_json::Value::Object(obj)
+    };
+    let narrows = |range: Option<[u8; 2]>| range.is_some_and(|[lo, hi]| lo > 0 || hi < u8::MAX);
+
+    let mut cases: Vec<Vec<(Option<[u8; 2]>, Option<[u8; 2]>)>> = vec![
+        // 实机复现反例：配置中残留全范围 [0, 255] 的身高/体重字段。
+        vec![(Some([0, 255]), None)],
+        vec![(None, Some([0, 255]))],
+        vec![(Some([0, 255]), Some([0, 255]))],
+        vec![(Some([0, 255]), None), (None, Some([0, 255]))],
+        // 边界样本：恰好收窄 1 格或单点区间必须启用体型筛选。
+        vec![(Some([0, 254]), None)],
+        vec![(Some([1, 255]), None)],
+        vec![(None, Some([0, 254]))],
+        vec![(None, Some([1, 255]))],
+        vec![(Some([0, 0]), None)],
+        vec![(None, Some([255, 255]))],
+        vec![(Some([0, 255]), None), (None, Some([0, 254]))],
+    ];
+    for _ in 0..80 {
+        let len = 1 + (next_u64(&mut state) % 4) as usize;
+        cases.push(
+            (0..len)
+                .map(|_| (gen_range(&mut state), gen_range(&mut state)))
+                .collect(),
+        );
+    }
+
+    let scripts = FrozenScripts::from([
+        (
+            "advance".into(),
+            compile("过帧.ecs", "_目标帧数 = 0\nWAIT 1"),
+        ),
+        ("shiny".into(), compile("撞闪.ecs", "_瞬移精灵槽位 = 1\nWAIT 1")),
+    ]);
+
+    for (case_idx, groups) in cases.iter().enumerate() {
+        let has_narrow_body = groups.iter().any(|&(h, w)| narrows(h) || narrows(w));
+        let group_values = groups
+            .iter()
+            .map(|&(h, w)| group_json(h, w))
+            .collect::<Vec<_>>();
+        for (mode, sync_enabled) in [("off", false), ("sync", true), ("noSync", true)] {
+            for species in [481, 488, 483] {
+                let config = HuntConfig::normalize(json!({
+                    "target": { "species": species, "groups": group_values },
+                    "syncMode": mode,
+                    "syncNature": NATURES[0]
+                }))
+                .unwrap();
+                let expected = if sync_enabled && has_narrow_body {
+                    ReadinessCheckStatus::Missing
+                } else {
+                    ReadinessCheckStatus::Ok
+                };
+                assert_eq!(
+                    check(&config, &scripts, "advance"),
+                    Some(expected),
+                    "seed={SEED:#x} case={case_idx} mode={mode} species={species} groups={groups:?}"
+                );
             }
         }
     }

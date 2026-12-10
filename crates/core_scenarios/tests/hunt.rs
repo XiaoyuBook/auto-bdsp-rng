@@ -51,7 +51,8 @@ fn invalid_selected_advance_is_rejected_before_any_button() {
 fn spec09_both_sync_modes_use_the_bundled_six_slots() {
     for mode in ["sync", "noSync"] {
         let mut replay = Replay::new(|_, _, _| String::new(), builtin_scripts);
-        let mut setup = config(vec![json!({"height":[0,255]})]);
+        // SPEC-09: 用互补收窄身高真正启用体型筛选，验证随包六槽下双表预检与撞闪启动。
+        let mut setup = config(vec![json!({"height":[0,254]}), json!({"height":[255,255]})]);
         setup["target"]["species"] = json!(481);
         setup["scripts"] = json!({
             "seed":"BDSP测种.txt", "advance":"bdsp过帧.txt", "shiny":"红圣菇.txt",

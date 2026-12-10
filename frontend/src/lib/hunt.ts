@@ -1,5 +1,6 @@
 import type { DelayStrategy, HuntConfig, HuntDelay, HuntDelayUpdate, StarterDelaysBySpecies, TrainerProfile } from '../contract/types';
 import { fmtInt } from './format';
+import { normalizeTargetFilter } from './target';
 
 type HuntConfigInput = Omit<HuntConfig, 'autoRecordOnShiny' | 'scripts'> & {
   autoRecordOnShiny?: boolean;
@@ -23,8 +24,10 @@ export function validHuntProfile(profile: TrainerProfile): boolean {
 export function normalizeHuntConfig(config: HuntConfigInput): HuntConfig {
   // SPEC-20: 内建录像不读取历史槽位，忽略任何旧路径值；未保存开关的旧配置默认开启。
   const { record: _legacyRecord, ...scripts } = config.scripts;
+  // SPEC-09: 清除覆盖 0–255 全范围的残留身高/体重字段，与原版及后端体型筛选判定保持一致。
+  const target = { ...config.target, groups: config.target.groups.map(normalizeTargetFilter) };
   // SPEC-32: 旧任务维持原样搜索时用的双版本和默认训练家 ID。
-  return { ...config, autoRecordOnShiny: config.autoRecordOnShiny ?? true, scripts, profile: config.profile ?? { ...DEFAULT_HUNT_PROFILE } };
+  return { ...config, target, autoRecordOnShiny: config.autoRecordOnShiny ?? true, scripts, profile: config.profile ?? { ...DEFAULT_HUNT_PROFILE } };
 }
 
 /** 预留量单位为 RNG 帧，返回过场边界说明。 */

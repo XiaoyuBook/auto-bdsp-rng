@@ -54,6 +54,25 @@ export function emptyGroup(): TargetFilter {
   return { shiny: 'either' };
 }
 
+/** SPEC-09: 身高/体重覆盖 0–255 全范围时视为不限，返回 undefined，避免与后端体型双表筛选口径不一致。 */
+export function normalizeSizeRange(lo: number | null | undefined, hi: number | null | undefined): [number, number] | undefined {
+  const a = lo ?? SIZE_RANGE.min;
+  const b = hi ?? SIZE_RANGE.max;
+  return a <= SIZE_RANGE.min && b >= SIZE_RANGE.max ? undefined : [a, b];
+}
+
+/** SPEC-09: 规范化目标条件组，清除覆盖 0–255 全范围的身高/体重字段，不修改传入对象。 */
+export function normalizeTargetFilter(filter: TargetFilter): TargetFilter {
+  const next: TargetFilter = { ...filter };
+  const height = filter.height ? normalizeSizeRange(filter.height[0], filter.height[1]) : undefined;
+  if (height) next.height = height;
+  else delete next.height;
+  const weight = filter.weight ? normalizeSizeRange(filter.weight[0], filter.weight[1]) : undefined;
+  if (weight) next.weight = weight;
+  else delete next.weight;
+  return next;
+}
+
 /** 统计组内实际生效的条件数（异色不限、全范围等视为未填写） */
 export function activeFields(f: TargetFilter) {
   const n: string[] = [];
