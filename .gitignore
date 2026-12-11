@@ -17,6 +17,8 @@ progress.md
 docs/superpowers/
 .claude/
 AGENT_PROJECT_CONTEXT.md
+# 本机环境说明（每台机器各自维护，见 AGENTS.md）
+CLAUDE.local.md
 start_latest_app.cmd
 
 # Rust / Tauri 编译产物
