@@ -1001,12 +1001,8 @@ export class SampleBackend implements Backend {
     const x = normalizeHuntConfig(structuredClone(c));
     x.target = migrateTarget(x);
     delete (x as any).targets;
-    if (x.starterDelay && isStarter(x.target.species)) {
-      x.starterDelaysBySpecies = { [x.target.species]: x.starterDelay, ...x.starterDelaysBySpecies };
-    }
-    delete x.starterDelay;
     x.starterShinyThresholdSec = huntShinyThreshold(x, true);
-    x.shinyThresholdSec = huntShinyThreshold(c, false);
+    x.shinyThresholdSec = huntShinyThreshold(x, false);
     return x;
   }
   private mergeHuntConfig(input: HuntConfig, updates?: HuntConfig['starterDelaysBySpecies'], delayUpdates?: HuntDelayUpdate[]): HuntConfig {

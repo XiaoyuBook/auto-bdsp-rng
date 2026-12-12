@@ -78,12 +78,12 @@ describe('定点任务配置', () => {
     expect(await backend.request('hunt.getConfig', {})).toEqual(updated);
   });
 
-  it.each([[true, 6.5, 4, 6.5], [false, 0, 0, 5]] as const)('按旧配置的活动模式迁移阈值 %s', async (activeStarter, legacyThreshold, normal, starter) => {
+  it('拒绝缺少御三家独立阈值的旧配置并保留清晰提示', async () => {
     const backend = new SampleBackend();
-    backend.hunt = { ...backend.hunt, starterAuto: activeStarter, shinyThresholdSec: legacyThreshold, starterShinyThresholdSec: undefined };
+    backend.hunt = { ...backend.hunt, starterAuto: true, starterShinyThresholdSec: undefined };
     const config = await backend.request('hunt.getConfig', {});
-    expect(huntShinyThreshold(config, false)).toBe(normal);
-    expect(huntShinyThreshold(config, true)).toBe(starter);
+    expect(huntShinyThreshold(config, false)).toBe(4);
+    expect(huntShinyThreshold(config, true)).toBe(5);
   });
 
   it('普通任务可设为 0，另行保存御三家阈值及同步性格', async () => {

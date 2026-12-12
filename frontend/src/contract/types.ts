@@ -239,8 +239,6 @@ export interface HuntConfig {
   starterDelaysBySpecies?: StarterDelaysBySpecies;
   delaysBySpecies?: Partial<Record<number, HuntDelay>>;
   reverseWindow?: number;
-  /** 旧配置字段，仅在后端迁移时读取。 */
-  starterDelay?: HuntDelay;
   scripts: Partial<Record<HuntScriptSlot, string | null>>;
   starterAuto: boolean;
   /** SPEC-20: 判闪成功后由后端使用内建长按录像。 */

@@ -1,11 +1,9 @@
-﻿//! Project_Xs、旧 QSettings 和桌面设置文件的迁移回归测试。
+﻿//! Project_Xs、当前配置格式和桌面设置文件的回归测试。
 
 use bdsp_config_store::{
     Rect, StoreError,
-    configs::{ConfigStore, HuntConfig, HuntDelay, HuntDelayUpdate, OcrRegion},
-    delay_store::{
-        DelayStore, DelayStrategy,
-    },
+    configs::{ConfigStore, HuntConfig, OcrRegion},
+    delay_store::DelayStore,
     seed_config::{PixelFormat, STARTER_ID, SaveMode, SeedKind, SeedLock, SeedStore, SourceFrame},
 };
 use serde_json::{Value, json};
@@ -343,67 +341,11 @@ fn template_copy_beats_previous_and_cancel_preserves_disk() {
 }
 
 #[test]
-fn golden_delay_values_and_metadata_survive_import_for_every_mode() {
-    let fixture = &golden()["qsettings"];
-    let dir = tempfile::tempdir().unwrap();
-    let mut store = DelayStore::open(dir.path()).unwrap();
-    let payload = &fixture["payload"];
-    let report = store.import_qsettings_text(&payload.to_string()).unwrap();
-    assert_eq!(json!(report.imported), fixture["validSpecies"]);
-    assert!(report.diagnostics.is_empty());
-    for id in report.imported {
-        let raw = &payload["profiles"][id.to_string()];
-        let baseline = store.legacy_baseline(id).unwrap();
-        assert_eq!(serde_json::to_value(baseline).unwrap(), *raw);
-        assert_eq!(baseline.samples.len(), raw["samples"].as_array().unwrap().len());
-        for mode in ["hunt", "bdsp-starter", "custom"] {
-            assert!(store.mode_samples(id, mode).is_empty());
-        }
-    }
-    let retry = store.import_qsettings_json(payload).unwrap();
-    assert!(retry.imported.is_empty());
-    assert_eq!(json!(retry.already_present), fixture["validSpecies"]);
-    assert!(retry.diagnostics.is_empty());
-}
-
-#[test]
-fn import_handles_corrupt_species_and_retry_after_a_failed_atomic_commit() {
-    let fixture = &golden()["qsettings"];
-    let dir = tempfile::tempdir().unwrap();
-    let automation = dir.path().join("automation");
-    let file = automation.join("delay-samples-v1.json");
-    let mut store = DelayStore::open(dir.path()).unwrap();
-    fs::create_dir_all(&file).unwrap();
-    assert!(store.import_qsettings_json(&fixture["payload"]).is_err());
-    assert!(store.legacy_baseline(487).is_none());
-    assert_eq!(fs::read_dir(&automation).unwrap().count(), 1);
-    fs::remove_dir(&file).unwrap();
-    let partial = store
-        .import_qsettings_json(&fixture["corruptPayload"])
-        .unwrap();
-    assert_eq!(
-        json!(partial.imported),
-        fixture["validSpeciesAfterCorruption"]
-    );
-    assert_eq!(partial.diagnostics.len(), 1);
-    assert_eq!(partial.diagnostics[0].species_key, "493");
-    assert!(!partial.diagnostics[0].message.is_empty());
-    assert_eq!(store.legacy_baseline(487).unwrap().config.baseline_delay, 150);
-    assert!(store.legacy_baseline(493).is_none());
-    let mut reopened = DelayStore::open(dir.path()).unwrap();
-    let retry = reopened.import_qsettings_json(&fixture["payload"]).unwrap();
-    assert_eq!(retry.imported, [493]);
-    assert_eq!(retry.already_present, [487]);
-    assert_eq!(reopened.legacy_baseline(487).unwrap().samples.len(), 1);
-    assert_eq!(reopened.legacy_baseline(493).unwrap().samples.len(), 9);
-}
-
-#[test]
 fn mode_buckets_append_independently_and_ignore_runtime_history_lifecycle() {
     let fixture = &golden()["qsettings"];
     let dir = tempfile::tempdir().unwrap();
+    write_json(&dir.path().join("automation/delay-samples-v1.json"), &json!({"version":1,"legacy_baselines":{"487": fixture["payload"]["profiles"]["487"],"493": fixture["payload"]["profiles"]["493"]},"modes":{}}));
     let mut store = DelayStore::open(dir.path()).unwrap();
-    store.import_qsettings_json(&fixture["payload"]).unwrap();
     let new = store
         .append(
             487,
@@ -509,49 +451,15 @@ fn ocr_regions_use_legacy_defaults_and_source_pixel_overrides() {
 }
 
 #[test]
-fn hunt_threshold_and_species_strategy_migrations_preserve_other_updates() {
+fn retired_hunt_fields_are_rejected_without_overwriting_original() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = ConfigStore::new(dir.path());
-    let old = json!({"starterAuto": true, "shinyThresholdSec": 3.5, "starterDelay": {"strategy": "rolling", "base": 66, "nextEstimate": 66, "window": 5}});
-    write_json(&dir.path().join("automation/hunt.json"), &old);
-    let stale = store.hunt().unwrap();
-    assert_eq!(stale.shiny_threshold_sec, 4.0);
-    assert_eq!(stale.starter_shiny_threshold_sec, 3.5);
-    assert_eq!(
-        stale.starter_delays_by_species[&387].strategy,
-        DelayStrategy::Mean
-    );
-    assert!(!stale.extra.contains_key("starterDelay"));
-    let changed = HuntDelay {
-        base: 70,
-        ..HuntDelay::default()
-    };
-    store
-        .update_hunt_delay(HuntDelayUpdate {
-            species: 387,
-            starter: true,
-            delay: changed.clone(),
-        })
-        .unwrap();
-    let new_species = HuntDelay {
-        base: 61,
-        ..HuntDelay::default()
-    };
-    let saved = store
-        .save_hunt(
-            HuntConfig {
-                shiny_threshold_sec: 0.0,
-                ..stale
-            },
-            &BTreeMap::from([(390, new_species.clone())]),
-        )
-        .unwrap();
-    assert_eq!(saved.shiny_threshold_sec, 0.0);
-    assert_eq!(
-        saved.starter_delays_by_species,
-        BTreeMap::from([(387, changed), (390, new_species)])
-    );
-    assert_eq!(store.hunt().unwrap(), saved);
+    let path = dir.path().join("automation/hunt.json");
+    let old = json!({"starterAuto": true, "shinyThresholdSec": 3.5, "starterShinyThresholdSec": 5.0, "starterDelay": {"strategy": "rolling", "base": 66, "nextEstimate": 66, "window": 5}});
+    write_json(&path, &old);
+    let store = ConfigStore::new(dir.path());
+    let error = store.hunt().unwrap_err().to_string();
+    assert!(error.contains("starterDelay"));
+    assert_eq!(fs::read(&path).unwrap(), serde_json::to_vec(&old).unwrap());
 }
 
 #[test]

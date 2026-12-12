@@ -356,50 +356,29 @@ impl HuntConfig {
         serde_json::from_value(Value::Object(scripts)).map_err(serde::de::Error::custom)
     }
 
-    /// 从旧版或当前 JSON 解析定点设置，迁移单一判闪阈值及旧 Delay 字段。
-    /// 允许普通阈值为零，返回显式的两个阈值与当前普通 Delay。字段损坏时返回错误。
+    /// 解析当前定点配置。字段损坏或已退役的本项目旧字段返回错误，保留原文件供玩家备份后重新配置。
     pub fn normalize(mut value: Value) -> Result<Self, StoreError> {
         let object = value
             .as_object_mut()
             .ok_or_else(|| invalid("定点配置必须为对象。"))?;
-        let legacy_starter = object.get("starterAuto").and_then(Value::as_bool) == Some(true)
+        // SPEC-9C: 单阈值配置无法表达御三家独立判闪阈值，退役后拒绝并提示备份重配。
+        if object.get("starterAuto").and_then(Value::as_bool) == Some(true)
             && object
                 .get("starterShinyThresholdSec")
-                .is_none_or(Value::is_null);
-        let legacy_delay = object
-            .remove("starterDelay")
-            .filter(|value| !value.is_null());
-        let shiny = object
-            .remove("shinyThresholdSec")
-            .filter(|value| !value.is_null());
-        if legacy_starter {
-            object.remove("starterShinyThresholdSec");
-            if let Some(shiny) = shiny {
-                object.insert("starterShinyThresholdSec".into(), shiny);
-            }
-        } else {
-            if object
-                .get("starterShinyThresholdSec")
-                .is_some_and(Value::is_null)
-            {
-                object.remove("starterShinyThresholdSec");
-            }
-            if let Some(shiny) = shiny {
-                object.insert("shinyThresholdSec".into(), shiny);
-            }
+                .is_none_or(Value::is_null)
+        {
+            return Err(invalid(
+                "定点配置缺少现行御三家判闪阈值，请先备份文件后重新配置。",
+            ));
+        }
+        // SPEC-9C: 单独 starterDelay 曾会把普通策略静默复制到御三家，退役后拒绝该文件，避免覆盖玩家原配置。
+        if object.contains_key("starterDelay") {
+            return Err(invalid("定点配置包含已退役字段 starterDelay，请先备份文件后重新配置。"));
         }
         let mut config: Self = serde_json::from_value(value)?;
         config
             .starter_delays_by_species
             .retain(|id, _| STARTER_SPECIES.contains(id));
-        if STARTER_SPECIES.contains(&config.target.species)
-            && let Some(legacy_delay) = legacy_delay
-            && let std::collections::btree_map::Entry::Vacant(entry) = config
-                .starter_delays_by_species
-                .entry(config.target.species)
-        {
-            entry.insert(serde_json::from_value(legacy_delay)?);
-        }
         if config.delay_species.is_some() || !config.delay.is_default() {
             config
                 .delays_by_species
@@ -631,10 +610,17 @@ impl ConfigStore {
         atomic::write_json(&self.regions_path(), &document, false)
     }
 
-    /// 读取并迁移 `hunt.json`。文件缺失返回默认设置，解析失败返回错误。
+    /// 读取当前 `hunt.json`。文件缺失返回默认设置，损坏文件提示备份和重新配置。
     pub fn hunt(&self) -> Result<HuntConfig, StoreError> {
-        atomic::read_json(&self.automation_path("hunt.json"))?
-            .map_or_else(|| Ok(HuntConfig::default()), HuntConfig::normalize)
+        let value = match atomic::read_json::<Value>(&self.automation_path("hunt.json")) {
+            Ok(value) => value,
+            // SPEC-9C: 损坏文件不得静默回退默认值，保留原件供玩家备份。
+            Err(StoreError::Json(error)) => {
+                return Err(invalid(format!("定点配置损坏，请先备份文件后重新配置：{error}")))
+            }
+            Err(error) => return Err(error),
+        };
+        value.map_or_else(|| Ok(HuntConfig::default()), HuntConfig::normalize)
     }
 
     /// 保存定点页面配置并返回规范化结果。新提交的御三家修改按图鉴号合并。

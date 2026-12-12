@@ -55,7 +55,7 @@ export function huntDelay(config: HuntConfig, starter: boolean, effective?: Hunt
     ? initialProfile : undefined;
   const ordinary = config.delaysBySpecies?.[species] ?? legacy;
   if (!starter) return ordinary ?? DEFAULT_HUNT_DELAY;
-  return config.starterDelaysBySpecies?.[species] ?? (config.target.species === species ? config.starterDelay : undefined) ?? ordinary ?? DEFAULT_STARTER_DELAY;
+  return config.starterDelaysBySpecies?.[species] ?? ordinary ?? DEFAULT_STARTER_DELAY;
 }
 
 function profileChanges(draft: StarterDelaysBySpecies = {}, saved: StarterDelaysBySpecies = {}): StarterDelaysBySpecies {
@@ -88,9 +88,8 @@ export function applyHuntDelayUpdates(config: HuntConfig, updates: HuntDelayUpda
 }
 
 export function huntShinyThreshold(config: HuntConfig, starter: boolean): number {
-  const legacyStarter = config.starterAuto && config.starterShinyThresholdSec == null;
-  if (starter) return config.starterShinyThresholdSec ?? (legacyStarter ? config.shinyThresholdSec : undefined) ?? 5;
-  return legacyStarter ? 4 : config.shinyThresholdSec ?? 4;
+  if (starter) return config.starterShinyThresholdSec ?? 5;
+  return config.shinyThresholdSec ?? 4;
 }
 
 export function shinyThresholdText(seconds: number): string {

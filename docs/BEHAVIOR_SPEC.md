@@ -191,6 +191,13 @@
   3. 任务启动时冻结 `profile`，本轮普通搜索、同步搜索、展示与捕捉反查均使用该冻结档案计算目标与 PID；运行期间在界面修改档案不影响当前运行。
 - **实机原因**：确保版本独占物种在开跑前被准确拦截，且候选表与反查结果的 PID／闪光判定与玩家真实存档完全一致。
 
+### `SPEC-9C` 本项目旧配置格式退役与当前文件保护
+- **审计编号**：重构计划 9C
+- **权威行为**：
+  1. 当前版本不再自动迁移本项目旧版 `shinyThresholdSec`、`starterShinyThresholdSec` 单阈值语义、单独 `starterDelay` 或 Windows QSettings Delay 导入。现行配置必须提供独立御三家判闪阈值和 `starterDelaysBySpecies`。
+  2. 读取包含已退役字段、损坏 JSON 或不支持版本的文件时，返回清晰的备份与重新配置提示。禁止静默用默认值覆盖原文件。当前格式保存、关闭后重开、Delay 样本排除标记和存量 `legacy_baselines` 轮号继续保持。
+  3. Project_Xs、EasyCon、PokeFinder 外部兼容格式及 QQ 当前持久化与协议字段继续按各自条款工作。已取消功能的中文定位诊断继续保留。
+
 ---
 
 ## 2. 御三家全自动托管（Managed Starter）

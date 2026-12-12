@@ -1,12 +1,11 @@
-﻿use crate::{StoreError, atomic, invalid};
+use crate::{StoreError, atomic, invalid};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
-/// 旧版及新校准共用的 Delay 估算策略。
+/// 当前 Delay 校准共用的估算策略。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DelayStrategy {
@@ -142,26 +141,6 @@ pub struct LegacyBaseline {
 
 const fn first_round() -> u64 {
     1
-}
-
-/// 导入时单个物种的诊断，不影响其他物种提交。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct ImportDiagnostic {
-    /// 旧 JSON 中的原始物种键，包含无法解析的值。
-    pub species_key: String,
-    /// 跳过原因，适合写入迁移日志。
-    pub message: String,
-}
-
-/// 旧版导入回执。`imported` 与 `already_present` 保存升序的图鉴号。
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
-pub struct ImportReport {
-    /// 本次成功写入基线的图鉴号。
-    pub imported: Vec<u32>,
-    /// 已导入、原基线保持不变的图鉴号。
-    pub already_present: Vec<u32>,
-    /// 损坏或无法安全接续的物种诊断。
-    pub diagnostics: Vec<ImportDiagnostic>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -341,59 +320,6 @@ impl DelayStore {
         Ok(removed)
     }
 
-    /// 导入 Windows QSettings `delay_profiles_json` 的文本值，可用于无注册表环境。
-    /// 顶层 JSON 损坏时返回错误。每个物种独立校验，通过一次原子提交写入可用基线。
-    pub fn import_qsettings_text(&mut self, text: &str) -> Result<ImportReport, StoreError> {
-        self.import_qsettings_json(&serde_json::from_str(text.trim_start_matches('\u{feff}'))?)
-    }
-
-    /// 导入预解析的版本 1 QSettings JSON。已存在基线不覆盖，坏物种记录诊断。
-    /// 若某物种已开始新采样且尚无旧基线，跳过并报告，避免重新编号已发布的轮次。
-    /// 没有新基线时不写盘。任意提交失败可安全重试相同输入。
-    pub fn import_qsettings_json(&mut self, document: &Value) -> Result<ImportReport, StoreError> {
-        if document.get("schema_version").and_then(Value::as_u64) != Some(1) {
-            return Err(invalid("不支持此旧版 Delay 配置版本。"));
-        }
-        let profiles = document
-            .get("profiles")
-            .and_then(Value::as_object)
-            .ok_or_else(|| invalid("旧版 Delay 缺少物种配置对象。"))?;
-        let mut report = ImportReport::default();
-        let mut next = self.document.clone();
-        for (key, profile) in profiles {
-            let result = decode_species(key).and_then(|species| {
-                let baseline = decode_baseline(profile)?;
-                match next.legacy_baselines.entry(species) {
-                    std::collections::btree_map::Entry::Occupied(_) => {
-                        report.already_present.push(species)
-                    }
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        if next.modes.get(&species).is_some_and(|buckets| {
-                            buckets.values().any(|samples| !samples.is_empty())
-                        }) {
-                            return Err(invalid("物种已开始新采样，无法安全接续旧版轮号。"));
-                        }
-                        entry.insert(baseline);
-                        report.imported.push(species);
-                    }
-                }
-                Ok(())
-            });
-            if let Err(error) = result {
-                report.diagnostics.push(ImportDiagnostic {
-                    species_key: key.clone(),
-                    message: error.to_string(),
-                });
-            }
-        }
-        if !report.imported.is_empty() {
-            self.commit(next)?;
-        }
-        report.imported.sort_unstable();
-        report.already_present.sort_unstable();
-        Ok(report)
-    }
-
     fn commit(&mut self, next: Document) -> Result<(), StoreError> {
         atomic::write_json(&self.path, &next, false)?;
         self.document = next;
@@ -419,75 +345,6 @@ fn validate_mode(mode: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn decode_species(key: &str) -> Result<u32, StoreError> {
-    let value = key
-        .parse::<u32>()
-        .map_err(|_| invalid("物种键不是有效图鉴号。"))?;
-    validate_species(value)?;
-    if key != value.to_string() {
-        return Err(invalid("物种键必须为规范十进制图鉴号。"));
-    }
-    Ok(value)
-}
-
-fn decode_baseline(value: &Value) -> Result<LegacyBaseline, StoreError> {
-    let mut value = value.clone();
-    if let Some(config) = value.get_mut("config").and_then(Value::as_object_mut) {
-        for name in ["strategy", "multi_candidate_policy"] {
-            if let Some(field) = config.get_mut(name)
-                && let Some(text) = field.as_str()
-            {
-                *field = Value::String(text.trim().to_ascii_lowercase());
-            }
-        }
-        for name in ["baseline_delay", "window_size", "dense_interval_width"] {
-            if let Some(field) = config.get_mut(name)
-                && let Some(number) = legacy_u64(field)
-            {
-                *field = number.into();
-            }
-        }
-        if let Some(field) = config.get_mut("ewma_alpha")
-            && let Some(number) = field.as_str().and_then(|s| s.trim().parse::<f64>().ok())
-        {
-            *field = Value::from(number);
-        }
-    }
-    if let Some(field) = value.get_mut("next_round_number")
-        && let Some(number) = legacy_u64(field)
-    {
-        *field = number.into();
-    }
-    if let Some(samples) = value.get_mut("samples").and_then(Value::as_array_mut) {
-        for sample in samples {
-            if let Some(candidates) = sample.get_mut("candidates").and_then(Value::as_array_mut) {
-                // 旧版会清洗候选，但样本的轮号和排除标记依然严格校验。
-                *candidates = candidates
-                    .iter()
-                    .filter_map(legacy_u64)
-                    .filter_map(|n| u32::try_from(n).ok())
-                    .map(Value::from)
-                    .collect();
-            }
-        }
-    }
-    let mut baseline = serde_json::from_value(value)?;
-    normalize_baseline(&mut baseline)?;
-    Ok(baseline)
-}
-
-fn legacy_u64(value: &Value) -> Option<u64> {
-    value
-        .as_u64()
-        .or_else(|| value.as_str()?.trim().parse().ok())
-        .or_else(|| {
-            let number = value.as_f64()?.trunc();
-            (0.0..(u64::MAX as f64))
-                .contains(&number)
-                .then_some(number as u64)
-        })
-}
-
 fn normalize_baseline(baseline: &mut LegacyBaseline) -> Result<(), StoreError> {
     baseline.config.validate()?;
     if baseline.next_round_number == 0 {
@@ -496,7 +353,7 @@ fn normalize_baseline(baseline: &mut LegacyBaseline) -> Result<(), StoreError> {
     let mut previous = 0;
     for sample in &mut baseline.samples {
         if sample.round_number <= previous {
-            return Err(invalid("旧版 Delay 样本轮号必须为正整数且严格递增。"));
+            return Err(invalid("存量 Delay 样本轮号必须为正整数且严格递增。"));
         }
         sample.normalize()?;
         previous = sample.round_number;
@@ -504,52 +361,45 @@ fn normalize_baseline(baseline: &mut LegacyBaseline) -> Result<(), StoreError> {
     baseline.next_round_number = baseline.next_round_number.max(
         previous
             .checked_add(1)
-            .ok_or_else(|| invalid("旧版 Delay 轮号已超出可表示范围。"))?,
+            .ok_or_else(|| invalid("存量 Delay 轮号已超出可表示范围。"))?,
     );
     Ok(())
 }
+
 
 #[cfg(test)]
 mod mutation_tests {
     use super::*;
 
     #[test]
-    fn exclude_and_clear_mode_samples_preserve_atomic_store_and_legacy_baseline() {
-        let dir = std::env::temp_dir().join(format!(
-            "bdsp_delay_mut_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let mut store = DelayStore::open(&dir).unwrap();
-        let legacy = serde_json::json!({
-            "schema_version": 1,
-            "profiles": {
-                "487": {
-                    "config": { "strategy": "median", "baseline_delay": 100, "window_size": 5 },
-                    "samples": [{ "round_number": 1, "candidates": [99], "excluded": false }],
-                    "next_round_number": 2
-                }
-            }
-        });
-        store.import_qsettings_json(&legacy).unwrap();
-        let s2 = store.append(487, "hunt", vec![104], None, false).unwrap();
-        let s3 = store.append(487, "hunt", vec![106], None, false).unwrap();
-        assert_eq!(s2.round_number, 2);
-        assert_eq!(s3.round_number, 3);
+    fn current_format_round_trip_preserves_samples_and_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = DelayStore::open(dir.path()).unwrap();
+        let first = store.append(487, "hunt", vec![104, 104], None, false).unwrap();
+        let second = store.append(487, "hunt", vec![106], None, true).unwrap();
+        assert_eq!((first.round_number, second.round_number), (1, 2));
+        assert!(store.set_sample_excluded(487, "hunt", 1, true).unwrap());
+        drop(store);
+        let reopened = DelayStore::open(dir.path()).unwrap();
+        let samples = reopened.mode_samples(487, "hunt");
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].candidates, [104]);
+        assert!(samples.iter().all(|sample| sample.excluded));
+    }
 
-        assert!(store.set_sample_excluded(487, "hunt", 3, true).unwrap());
-        assert!(!store.set_sample_excluded(487, "hunt", 1, true).unwrap());
-        let reopened = DelayStore::open(&dir).unwrap();
-        assert!(reopened.mode_samples(487, "hunt")[1].excluded);
-        assert!(!reopened.legacy_baseline(487).unwrap().samples[0].excluded);
-
-        assert_eq!(store.clear_mode_samples(487, "hunt").unwrap(), 2);
-        let reopened = DelayStore::open(&dir).unwrap();
-        assert!(reopened.mode_samples(487, "hunt").is_empty());
-        assert_eq!(reopened.legacy_baseline(487).unwrap().samples.len(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn append_round_trip_property_for_small_candidate_sequences() {
+        let dir = tempfile::tempdir().unwrap();
+        for length in 0..=4 {
+            let mut store = DelayStore::open(dir.path()).unwrap();
+            let candidates = (0..length).map(|value| value * 7).collect();
+            let sample = store.append(487, "property", candidates, None, false).unwrap();
+            assert_eq!(sample.round_number, 1);
+            drop(store);
+            let reopened = DelayStore::open(dir.path()).unwrap();
+            assert_eq!(reopened.mode_samples(487, "property")[0], sample);
+            std::fs::remove_file(dir.path().join("automation/delay-samples-v1.json")).unwrap();
+        }
     }
 }
 
