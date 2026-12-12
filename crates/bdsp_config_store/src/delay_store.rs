@@ -1,6 +1,4 @@
-use crate::{StoreError, atomic, invalid};
-use num_rational::BigRational as Rational;
-use num_traits::{One, ToPrimitive, Zero};
+﻿use crate::{StoreError, atomic, invalid};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -83,173 +81,6 @@ impl DelayStrategyConfig {
             return Err(invalid("Delay 窗口至少为 1 轮，EMA 系数须在 (0, 1] 内。"));
         }
         Ok(())
-    }
-
-    /// 根据按时间升序提供的样本计算 Delay 帧数。半帧向上取整，空样本回退到基准值。
-    /// `reference_delay` 可覆盖众数和密集区间的平权参考（帧）。参数无效时返回错误。
-    pub fn estimate<'a>(
-        &self,
-        samples: impl IntoIterator<Item = &'a DelaySample>,
-        reference_delay: Option<u32>,
-    ) -> Result<u32, StoreError> {
-        self.validate()?;
-        if self.strategy == DelayStrategy::Fixed {
-            return Ok(self.baseline_delay);
-        }
-        let allow_multiple = self.strategy != DelayStrategy::Last
-            && self.multi_candidate_policy == MultiCandidatePolicy::Weighted;
-        let eligible: Vec<_> = samples
-            .into_iter()
-            .filter(|sample| {
-                !sample.excluded
-                    && !sample.candidates.is_empty()
-                    && (allow_multiple || sample.candidates.len() == 1)
-            })
-            .collect();
-        let Some(last) = eligible.last() else {
-            return Ok(self.baseline_delay);
-        };
-        if self.strategy == DelayStrategy::Last {
-            return Ok(last.candidates[0]);
-        }
-        let rounds = &eligible[eligible.len().saturating_sub(self.window_size)..];
-        let reference = reference_delay.unwrap_or(self.baseline_delay);
-        let mut points = BTreeMap::<u32, Rational>::new();
-        for sample in rounds {
-            let weight = Rational::new(1.into(), sample.candidates.len().into());
-            for &candidate in &sample.candidates {
-                *points.entry(candidate).or_default() += &weight;
-            }
-        }
-        let mut points: Vec<_> = points.into_iter().collect();
-        let estimate = match self.strategy {
-            DelayStrategy::Fixed | DelayStrategy::Last => unreachable!(),
-            DelayStrategy::Mode => rational(
-                points
-                    .iter()
-                    .min_by(|(a, wa), (b, wb)| {
-                        wb.cmp(wa).then_with(|| {
-                            (a.abs_diff(reference), a).cmp(&(b.abs_diff(reference), b))
-                        })
-                    })
-                    .unwrap()
-                    .0,
-            ),
-            DelayStrategy::Median => median(&points),
-            DelayStrategy::Mean => mean(&points),
-            DelayStrategy::Ema => {
-                let alpha = rational_alpha(self.ewma_alpha);
-                let keep = Rational::one() - &alpha;
-                rounds
-                    .iter()
-                    .fold(rational(self.baseline_delay), |value, sample| {
-                        let round = sample
-                            .candidates
-                            .iter()
-                            .map(|&value| rational(value))
-                            .sum::<Rational>()
-                            / Rational::from_integer(sample.candidates.len().into());
-                        &keep * value + &alpha * round
-                    })
-            }
-            DelayStrategy::TrimmedMean => {
-                if rounds.len() >= 5 {
-                    trim(points.iter_mut());
-                    trim(points.iter_mut().rev());
-                }
-                mean(&points)
-            }
-            DelayStrategy::DenseInterval => {
-                let mut best = None;
-                let mut right = 0;
-                let mut weight = Rational::zero();
-                for (left, (start, start_weight)) in points.iter().enumerate() {
-                    while right < points.len()
-                        && points[right].0 - start <= self.dense_interval_width
-                    {
-                        weight += &points[right].1;
-                        right += 1;
-                    }
-                    let center2 = u64::from(*start) + u64::from(points[right - 1].0);
-                    let key = (
-                        -&weight,
-                        center2.abs_diff(u64::from(reference) * 2),
-                        center2,
-                        left,
-                        right,
-                    );
-                    if best.as_ref().is_none_or(|best| key < *best) {
-                        best = Some(key);
-                    }
-                    weight -= start_weight;
-                }
-                let (_, _, _, left, right) = best.unwrap();
-                median(&points[left..right])
-            }
-        };
-        // 旧 Python 用 Fraction 做比较和半帧取整，避免浮点误差改变平权或边界结果。
-        (estimate + Rational::new(1.into(), 2.into()))
-            .to_integer()
-            .to_u32()
-            .ok_or_else(|| invalid("估算的 Delay 超出可表示范围。"))
-    }
-}
-
-fn rational(value: u32) -> Rational {
-    Rational::from_integer(value.into())
-}
-
-fn rational_alpha(alpha: f64) -> Rational {
-    // Python 的 Fraction(str(alpha)) 取浮点数的最短十进制表示。
-    let text = alpha.to_string();
-    let (digits, exponent) = text
-        .split_once('e')
-        .map_or((text.as_str(), 0), |(digits, exponent)| {
-            (digits, exponent.parse::<i32>().expect("有限浮点指数"))
-        });
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-    let integer = Rational::from_integer(
-        format!("{whole}{fraction}")
-            .parse()
-            .expect("有限正数的小数位"),
-    );
-    integer * rational(10).pow(exponent - fraction.len() as i32)
-}
-
-fn mean(points: &[(u32, Rational)]) -> Rational {
-    let weight = points.iter().map(|(_, weight)| weight).sum::<Rational>();
-    points
-        .iter()
-        .map(|(value, weight)| rational(*value) * weight)
-        .sum::<Rational>()
-        / weight
-}
-
-fn median(points: &[(u32, Rational)]) -> Rational {
-    let total = points.iter().map(|(_, weight)| weight).sum::<Rational>();
-    let mut doubled = Rational::zero();
-    for (index, (value, weight)) in points.iter().enumerate() {
-        doubled += weight + weight;
-        match doubled.cmp(&total) {
-            std::cmp::Ordering::Greater => return rational(*value),
-            std::cmp::Ordering::Equal => {
-                return (rational(*value) + rational(points[index + 1].0)) / rational(2);
-            }
-            std::cmp::Ordering::Less => {}
-        }
-    }
-    unreachable!("中位数至少有一个正权重点")
-}
-
-fn trim<'a>(points: impl IntoIterator<Item = &'a mut (u32, Rational)>) {
-    let mut rest = Rational::one();
-    for (_, weight) in points {
-        let amount = weight.clone().min(rest.clone());
-        *weight -= &amount;
-        rest -= amount;
-        if rest.is_zero() {
-            break;
-        }
     }
 }
 
@@ -399,29 +230,6 @@ impl DelayStore {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// 以旧基线加上当前模式样本计算 Delay（帧）。`config` 缺省时使用该物种旧设置或固定 100 帧默认值。
-    /// 正图鉴号或模式键无效、策略参数无效时返回错误。
-    pub fn estimate(
-        &self,
-        species: u32,
-        mode: &str,
-        config: Option<&DelayStrategyConfig>,
-    ) -> Result<u32, StoreError> {
-        validate_species(species)?;
-        validate_mode(mode)?;
-        let baseline = self.legacy_baseline(species);
-        let fallback = DelayStrategyConfig::default();
-        let config = config
-            .or_else(|| baseline.map(|entry| &entry.config))
-            .unwrap_or(&fallback);
-        config.estimate(
-            baseline
-                .into_iter()
-                .flat_map(|entry| &entry.samples)
-                .chain(self.mode_samples(species, mode)),
-            None,
-        )
-    }
 
     /// 追加一轮校准观测。`candidates` 的单位是帧，`observed_at` 使用 ISO 8601（可空）。
     /// 返回已保存样本和轮号。校验、溢出或写入失败时内存库及先前快照保持原状。
@@ -744,3 +552,5 @@ mod mutation_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+

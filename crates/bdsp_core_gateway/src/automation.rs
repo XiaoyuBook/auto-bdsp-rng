@@ -13,7 +13,7 @@ use bdsp_actions::{
     ocr_panels::{NotesRegions, SummaryRegions, TextInk, TextRegion},
 };
 use bdsp_automation::{
-    hunt::{
+    hunt::{delay_bucket, delay_policy, estimate_delay,
         HuntOcrRegions, HuntPreparation, HuntRunFrozen, HuntRunner, HuntSeedTemplate,
         StoreRoundConfigProvider,
     },
@@ -272,18 +272,8 @@ impl CoreGateway {
         mut delay: HuntDelay,
     ) -> Result<HuntDelay, GatewayError> {
         let store = self.delay_store()?.lock().unwrap();
-        delay.next_estimate = delay
-            .strategy_config()
-            .map_err(error)?
-            .estimate(
-                store
-                    .legacy_baseline(species)
-                    .into_iter()
-                    .flat_map(|baseline| &baseline.samples)
-                    .chain(store.mode_samples(species, bucket(starter))),
-                delay.recommended_base,
-            )
-            .map_err(error)?;
+        delay.next_estimate = estimate_delay(&store, &delay, species, starter)
+            .map_err(|failure| GatewayError::new(failure.to_string()))?;
         Ok(delay)
     }
 
@@ -1054,31 +1044,11 @@ fn managed_starter_scripts() -> [(&'static str, Result<FrozenScript, WorkflowFai
 }
 
 fn bucket(starter: bool) -> &'static str {
-    if starter { "starter" } else { "normal" }
+    delay_bucket(starter)
 }
 
 fn pick_delay(config: &HuntConfig, species: u32, starter: bool) -> HuntDelay {
-    let ordinary = config.delays_by_species.get(&species).or_else(|| {
-        (config.delay_species == Some(species)
-            || (config.target.species == species
-                && config.delay_species.is_none()
-                && config.delay != HuntDelay::default()))
-        .then_some(&config.delay)
-    });
-    if starter {
-        config
-            .starter_delays_by_species
-            .get(&species)
-            .or(ordinary)
-            .cloned()
-            .unwrap_or_else(|| HuntDelay {
-                base: 66,
-                next_estimate: 66,
-                ..HuntDelay::default()
-            })
-    } else {
-        ordinary.cloned().unwrap_or_default()
-    }
+    delay_policy(config, species, starter)
 }
 
 fn merge_delay_draft(saved: &HuntConfig, request: &mut HuntRequest) {

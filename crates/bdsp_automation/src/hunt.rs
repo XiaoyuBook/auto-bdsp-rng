@@ -1,4 +1,4 @@
-//! 自动定点运行器。运行参数、视觉模板与脚本在准入时冻结，筛选和 Delay 在轮次边界冻结。
+﻿//! 自动定点运行器。运行参数、视觉模板与脚本在准入时冻结，筛选和 Delay 在轮次边界冻结。
 
 use std::{
     collections::HashSet,
@@ -22,7 +22,7 @@ use bdsp_actions::{
 };
 use bdsp_config_store::{
     configs::{ConfigStore, HuntConfig, HuntCorrection, HuntDelay, LoopMode, StartPoint},
-    delay_store::{DelayStore, DelayStrategy as StoreStrategy},
+    delay_store::{DelayStore, DelayStrategy as StoreStrategy, MultiCandidatePolicy as StoreMultiCandidatePolicy},
 };
 use bdsp_ledger::{
     AbilityFilter, Candidate, CandidateColumns, CandidateRef, CandidateSource, CandidateTable,
@@ -32,6 +32,7 @@ use bdsp_ledger::{
     SyncSource, TargetFilter, TaskKind, TimelineKind,
 };
 use bdsp_rng::{
+    delay::{estimate_delay as estimate_rng_delay, DelaySampleRound, DelayStrategyConfig as RngDelayConfig, MultiCandidatePolicy as RngMultiCandidatePolicy, DelayStrategy as RngDelayStrategy},
     SeedPair64,
     blink::{
         AdvAnchor, AdvanceMode, ReidentifyMode, TRACKING_PERIOD_SEC, TimelineConfig, project_adv,
@@ -375,11 +376,11 @@ impl<'a> StoreRoundConfigProvider<'a> {
         species: u16,
         starter_auto: bool,
     ) -> Result<RoundFrozen, WorkflowFailure> {
-        let policy = delay_policy(config, species, starter_auto);
+        let policy = delay_policy(config, u32::from(species), starter_auto);
         let delay = estimate_delay(
             &*self.delay.lock().map_err(WorkflowFailure::script)?,
             &policy,
-            species,
+            u32::from(species),
             starter_auto,
         )?;
         let target = decode_target(&config.target)?;
@@ -407,10 +408,10 @@ impl RoundConfigProvider for StoreRoundConfigProvider<'_> {
         let config = self.config.hunt().map_err(WorkflowFailure::script)?;
         // UI 可以切换至另一物种。只有同物种的筛选属于当前运行，Delay 仍单独按物种分桶。
         if config.target.species != u32::from(species) {
-            let policy = delay_policy(&config, species, starter_auto);
+            let policy = delay_policy(&config, u32::from(species), starter_auto);
             let store = self.delay.lock().map_err(WorkflowFailure::script)?;
             return Ok(RoundFrozen {
-                delay: i64::from(estimate_delay(&store, &policy, species, starter_auto)?),
+                delay: i64::from(estimate_delay(&store, &policy, u32::from(species), starter_auto)?),
                 strategy: ledger_strategy(policy.strategy),
                 species,
                 target: None,
@@ -444,19 +445,20 @@ impl RoundConfigProvider for StoreRoundConfigProvider<'_> {
         let config = self.config.hunt().map_err(WorkflowFailure::script)?;
         estimate_delay(
             &store,
-            &delay_policy(&config, species, starter_auto),
-            species,
+            &delay_policy(&config, u32::from(species), starter_auto),
+            u32::from(species),
             starter_auto,
         )
     }
 }
 
-fn delay_bucket(starter_auto: bool) -> &'static str {
+/// 返回独立持久化桶，确保 normal/starter 的样本不会互相污染。
+pub fn delay_bucket(starter_auto: bool) -> &'static str {
     if starter_auto { "starter" } else { "normal" }
 }
 
-fn delay_policy(config: &HuntConfig, species: u16, starter_auto: bool) -> HuntDelay {
-    let species = u32::from(species);
+/// 选择物种与运行模式对应的 Delay 配方。御三家托管模式缺省回退 66 帧。
+pub fn delay_policy(config: &HuntConfig, species: u32, starter_auto: bool) -> HuntDelay {
     // 旧版首次启用托管配方时沿用同物种显式保存的普通设置；两种模式仍各自写样本。
     let ordinary = config.delays_by_species.get(&species).or_else(|| {
         (config.delay_species == Some(species)
@@ -481,24 +483,50 @@ fn delay_policy(config: &HuntConfig, species: u16, starter_auto: bool) -> HuntDe
     }
 }
 
-fn estimate_delay(
+/// 统一通过 bdsp_rng 执行 Delay 数学估算，配置仓库只负责持久化样本。
+pub fn estimate_delay(
     store: &DelayStore,
     policy: &HuntDelay,
-    species: u16,
+    species: u32,
     starter_auto: bool,
 ) -> Result<u32, WorkflowFailure> {
-    let strategy = policy.strategy_config().map_err(WorkflowFailure::script)?;
-    let species = u32::from(species);
+    let strategy = match policy.strategy {
+        StoreStrategy::Fixed => RngDelayStrategy::Fixed,
+        StoreStrategy::Last => RngDelayStrategy::Last,
+        StoreStrategy::Mode => RngDelayStrategy::Mode,
+        StoreStrategy::Median => RngDelayStrategy::Median,
+        StoreStrategy::Mean => RngDelayStrategy::Rolling,
+        StoreStrategy::Ema => RngDelayStrategy::Ema,
+        StoreStrategy::TrimmedMean => RngDelayStrategy::Trimmed,
+        StoreStrategy::DenseInterval => RngDelayStrategy::Dense,
+    };
+    let config = RngDelayConfig {
+        strategy,
+        baseline_delay: u64::from(policy.base),
+        multi_candidate_policy: match policy.multi_candidate_policy.unwrap_or_default() {
+            StoreMultiCandidatePolicy::Ignore => RngMultiCandidatePolicy::Ignore,
+            StoreMultiCandidatePolicy::Weighted => RngMultiCandidatePolicy::Weighted,
+        },
+        window_size: policy.window,
+        ewma_alpha: policy.ewma_alpha.unwrap_or(0.5),
+        dense_interval_width: u64::from(policy.dense_interval_width.unwrap_or(2)),
+    };
     let baseline = store
         .legacy_baseline(species)
         .into_iter()
-        .flat_map(|entry| &entry.samples);
-    strategy
-        .estimate(
-            baseline.chain(store.mode_samples(species, delay_bucket(starter_auto))),
-            policy.recommended_base,
-        )
-        .map_err(WorkflowFailure::script)
+        .flat_map(|entry| &entry.samples)
+        .chain(store.mode_samples(species, delay_bucket(starter_auto)))
+        .map(|sample| DelaySampleRound {
+            candidates: sample.candidates.iter().map(|&value| u64::from(value)).collect(),
+            round_number: sample.round_number,
+            observed_at: sample.observed_at.clone(),
+            excluded: sample.excluded,
+        })
+        .collect::<Vec<_>>();
+    let reference = policy.recommended_base.map(u64::from);
+    estimate_rng_delay(&config, &baseline, reference)
+        .and_then(|result| u32::try_from(result.value).ok())
+        .ok_or_else(|| WorkflowFailure::script("Delay 估算失败"))
 }
 
 fn ledger_strategy(strategy: StoreStrategy) -> DelayStrategy {
@@ -6297,3 +6325,13 @@ mod tests {
         }
     }
 }
+
+
+
+
+
+
+
+
+
+

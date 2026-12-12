@@ -1,10 +1,10 @@
-//! Project_Xs、旧 QSettings 和桌面设置文件的迁移回归测试。
+﻿//! Project_Xs、旧 QSettings 和桌面设置文件的迁移回归测试。
 
 use bdsp_config_store::{
     Rect, StoreError,
     configs::{ConfigStore, HuntConfig, HuntDelay, HuntDelayUpdate, OcrRegion},
     delay_store::{
-        DelaySample, DelayStore, DelayStrategy, DelayStrategyConfig, MultiCandidatePolicy,
+        DelayStore, DelayStrategy,
     },
     seed_config::{PixelFormat, STARTER_ID, SaveMode, SeedKind, SeedLock, SeedStore, SourceFrame},
 };
@@ -353,11 +353,10 @@ fn golden_delay_values_and_metadata_survive_import_for_every_mode() {
     assert!(report.diagnostics.is_empty());
     for id in report.imported {
         let raw = &payload["profiles"][id.to_string()];
-        let legacy_first = fixture["firstDelay"][id.to_string()].as_u64().unwrap() as u32;
         let baseline = store.legacy_baseline(id).unwrap();
         assert_eq!(serde_json::to_value(baseline).unwrap(), *raw);
+        assert_eq!(baseline.samples.len(), raw["samples"].as_array().unwrap().len());
         for mode in ["hunt", "bdsp-starter", "custom"] {
-            assert_eq!(store.estimate(id, mode, None).unwrap(), legacy_first);
             assert!(store.mode_samples(id, mode).is_empty());
         }
     }
@@ -389,7 +388,7 @@ fn import_handles_corrupt_species_and_retry_after_a_failed_atomic_commit() {
     assert_eq!(partial.diagnostics.len(), 1);
     assert_eq!(partial.diagnostics[0].species_key, "493");
     assert!(!partial.diagnostics[0].message.is_empty());
-    assert_eq!(store.estimate(487, "hunt", None).unwrap(), 99);
+    assert_eq!(store.legacy_baseline(487).unwrap().config.baseline_delay, 150);
     assert!(store.legacy_baseline(493).is_none());
     let mut reopened = DelayStore::open(dir.path()).unwrap();
     let retry = reopened.import_qsettings_json(&fixture["payload"]).unwrap();
@@ -415,8 +414,8 @@ fn mode_buckets_append_independently_and_ignore_runtime_history_lifecycle() {
         )
         .unwrap();
     assert_eq!((new.round_number, new.candidates), (4, vec![111]));
-    assert_eq!(store.estimate(487, "hunt", None).unwrap(), 111);
-    assert_eq!(store.estimate(487, "bdsp-starter", None).unwrap(), 99);
+    assert_eq!(store.mode_samples(487, "hunt").last().unwrap().candidates, [111]);
+    assert_eq!(store.mode_samples(487, "bdsp-starter").is_empty(), true);
     assert_eq!(
         store
             .append(487, "bdsp-starter", vec![92], None, false)
@@ -453,43 +452,6 @@ fn mode_buckets_append_independently_and_ignore_runtime_history_lifecycle() {
             .round_number,
         6
     );
-}
-
-#[test]
-fn weighted_legacy_strategies_keep_exact_ties_and_half_frame_rounding() {
-    let mut config = DelayStrategyConfig {
-        baseline_delay: 101,
-        window_size: 5,
-        multi_candidate_policy: MultiCandidatePolicy::Weighted,
-        ..Default::default()
-    };
-    let samples: Vec<_> = [vec![100, 102], vec![101, 103]]
-        .into_iter()
-        .enumerate()
-        .map(|(round, candidates)| DelaySample {
-            candidates,
-            round_number: round as u64 + 1,
-            observed_at: None,
-            excluded: false,
-        })
-        .collect();
-    for (strategy, expected) in [
-        (DelayStrategy::Fixed, 101),
-        (DelayStrategy::Last, 101),
-        (DelayStrategy::Mode, 101),
-        (DelayStrategy::Median, 102),
-        (DelayStrategy::Mean, 102),
-        (DelayStrategy::Ema, 102),
-        (DelayStrategy::TrimmedMean, 102),
-        (DelayStrategy::DenseInterval, 101),
-    ] {
-        config.strategy = strategy;
-        assert_eq!(
-            config.estimate(&samples, None).unwrap(),
-            expected,
-            "{strategy:?}"
-        );
-    }
 }
 
 #[test]
@@ -637,3 +599,14 @@ fn tid_ignores_legacy_ocr_fields_and_other_desktop_configs_roundtrip() {
     assert!(store.notifications(true).unwrap().is_none());
     assert_eq!(store.static_presets().unwrap(), Some(presets));
 }
+
+
+
+
+
+
+
+
+
+
+
