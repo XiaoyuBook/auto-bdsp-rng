@@ -102,6 +102,19 @@ pub trait OcrEngine: Send + Sync {
         constraint: OcrConstraint<'_>,
         min_confidence: f64,
     ) -> Result<OcrReading, OcrError>;
+
+    /// 同步读取并转移一张 RGBA 图的所有权。
+    /// 默认实现借用后处理，生产引擎可覆盖此方法以避免跨线程请求队列中的整图复制。
+    /// 输入单位为像素，失败结果与 [`Self::recognize`] 相同。
+    fn recognize_owned(
+        &self,
+        image: RgbaImage,
+        path: OcrPath,
+        constraint: OcrConstraint<'_>,
+        min_confidence: f64,
+    ) -> Result<OcrReading, OcrError> {
+        self.recognize(&image, path, constraint, min_confidence)
+    }
 }
 
 fn validate_options(constraint: OcrConstraint<'_>, min_confidence: f64) -> Result<(), OcrError> {
@@ -356,11 +369,22 @@ impl OcrEngine for OrtPaddleOcrEngine {
         constraint: OcrConstraint<'_>,
         min_confidence: f64,
     ) -> Result<OcrReading, OcrError> {
+        self.recognize_owned(image.clone(), path, constraint, min_confidence)
+    }
+
+    fn recognize_owned(
+        &self,
+        image: RgbaImage,
+        path: OcrPath,
+        constraint: OcrConstraint<'_>,
+        min_confidence: f64,
+    ) -> Result<OcrReading, OcrError> {
         validate_options(constraint, min_confidence)?;
         let (reply, result) = mpsc::channel();
+        // SPEC-27：ROI 已由调用方裁剪且只交给一个串行工作线程，直接转移所有权避免整图 clone。
         self.sender
             .try_send(Request {
-                image: image.clone(),
+                image,
                 path,
                 queued_at: Instant::now(),
                 reply,

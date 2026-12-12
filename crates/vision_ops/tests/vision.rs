@@ -439,6 +439,67 @@ fn ocr_constraints_and_text_label_107() {
 }
 
 #[test]
+fn owned_ocr_submission_preserves_reading_and_measures_copy_savings() {
+    use std::{hint::black_box, time::Instant};
+
+    // 属性：所有权转移路径与借用路径必须得到完全相同的约束后读数。
+    let image = rgba(8, 8, &[17; 64]);
+    let constraint = OcrConstraint::FreeText;
+    let mock = MockOcrEngine::fixed("稳定读数", 0.99);
+    let borrowed = mock
+        .recognize(&image, OcrPath::RecOnly, constraint, 0.8)
+        .unwrap();
+    let owned = mock
+        .recognize_owned(image.clone(), OcrPath::RecOnly, constraint, 0.8)
+        .unwrap();
+    assert_eq!(owned, borrowed);
+
+    // 同条件测量图像准备。baseline 模拟旧请求的 RGBA clone 后再做 RGB 转换，
+    // optimized 只保留模型仍需的 RGB 转换，避免把 Mock OCR 当成推理性能证据。
+    let width = 1920;
+    let height = 1080;
+    let source = rgba(width, height, &vec![31; (width * height) as usize]);
+    let rounds = 4;
+    let started = Instant::now();
+    let mut baseline_bytes = 0usize;
+    for _ in 0..rounds {
+        let cloned = black_box(source.clone());
+        let rgb = image::RgbImage::from_raw(
+            width,
+            height,
+            cloned
+                .bytes()
+                .chunks_exact(4)
+                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+                .collect(),
+        )
+        .unwrap();
+        baseline_bytes = baseline_bytes.wrapping_add(black_box(rgb).as_raw().len());
+    }
+    let baseline = started.elapsed();
+    let started = Instant::now();
+    let mut optimized_bytes = 0usize;
+    for _ in 0..rounds {
+        let rgb = image::RgbImage::from_raw(
+            width,
+            height,
+            source
+                .bytes()
+                .chunks_exact(4)
+                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+                .collect(),
+        )
+        .unwrap();
+        optimized_bytes = optimized_bytes.wrapping_add(black_box(rgb).as_raw().len());
+    }
+    let optimized = started.elapsed();
+    assert_eq!(baseline_bytes, optimized_bytes);
+    eprintln!(
+        "OCR 图像预处理实测 {}x{}，{} 次：旧 clone+RGBA→RGB {:?}，转移所有权后 RGBA→RGB {:?}",
+        width, height, rounds, baseline, optimized
+    );
+}
+#[test]
 fn missing_models_report_path_before_loading_runtime() {
     let unique = std::env::temp_dir().join(format!("不存在的 OCR 模型 {}", std::process::id()));
     assert!(
@@ -446,6 +507,7 @@ fn missing_models_report_path_before_loading_runtime() {
         Err(OcrError::ModelNotFound { path }) if path == unique.join("det.onnx"))
     );
 }
+
 
 #[test]
 #[ignore = "需要真实 PP-OCR 模型、运行时和 ROI 图像"]

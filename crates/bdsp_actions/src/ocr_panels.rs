@@ -390,8 +390,8 @@ impl<'a> PanelOcr<'a> {
         region: RectPx,
     ) -> Result<Option<String>, PanelOcrError> {
         self.check_cancel()?;
-        self.recognize(
-            &crop(frame, region)?,
+        self.recognize_owned(
+            crop(frame, region)?,
             OcrPath::DetRec,
             OcrConstraint::FreeText,
         )
@@ -430,17 +430,17 @@ impl<'a> PanelOcr<'a> {
         Ok(frame)
     }
 
-    fn recognize(
+    fn recognize_owned(
         &self,
-        image: &RgbaImage,
+        image: RgbaImage,
         path: OcrPath,
         constraint: OcrConstraint<'_>,
     ) -> Result<Option<String>, PanelOcrError> {
         self.check_cancel()?;
         let reading = self
             .engine
-            .recognize(image, path, constraint, self.min_confidence);
-        // 推理是同步操作。期间收到的停止优先于成功读数或模型故障。
+            .recognize_owned(image, path, constraint, self.min_confidence);
+        // SPEC-06：同步推理返回后再次检查取消，停止优先级高于成功读数或模型故障。
         self.check_cancel()?;
         match reading {
             Ok(reading) => Ok(Some(reading.text)),
@@ -467,7 +467,7 @@ impl<'a> PanelOcr<'a> {
         } else {
             image
         };
-        self.recognize(&image, OcrPath::RecOnly, OcrConstraint::FreeText)
+        self.recognize_owned(image, OcrPath::RecOnly, OcrConstraint::FreeText)
     }
 
     /// 在单张笔记帧中读已配置项，框使用原始画面的像素坐标。正文框代表读取性格与个性。
@@ -495,8 +495,8 @@ impl<'a> PanelOcr<'a> {
             && (regions.characteristic.is_some() || regions.panel.is_some());
         // SPEC-27: 地点换行会把个性推离校准框，红字掩码也会漏字。仅笔记页允许从全图补缺。
         if (need_nature || need_characteristic)
-            && let Some(text) = self.recognize(
-                &crop(
+            && let Some(text) = self.recognize_owned(
+                crop(
                     frame,
                     RectPx {
                         x: 0,
@@ -553,7 +553,7 @@ impl<'a> PanelOcr<'a> {
                     bottom.saturating_add(2).min(panel.h),
                 )?;
                 nature = self
-                    .recognize(&nature_image, OcrPath::RecOnly, OcrConstraint::FreeText)?
+                    .recognize_owned(nature_image, OcrPath::RecOnly, OcrConstraint::FreeText)?
                     .and_then(|text| parse_nature(&text));
             }
             if let [_, .., (last_top, _)] = bands.as_slice()
@@ -568,7 +568,7 @@ impl<'a> PanelOcr<'a> {
                     },
                 )?;
                 characteristic = self
-                    .recognize(&above, OcrPath::DetRec, OcrConstraint::FreeText)?
+                    .recognize_owned(above, OcrPath::DetRec, OcrConstraint::FreeText)?
                     .and_then(|text| {
                         text.lines()
                             .rfind(|line| !line.trim().is_empty())
@@ -576,7 +576,7 @@ impl<'a> PanelOcr<'a> {
                     });
             }
         } else if let Some(text) =
-            self.recognize(&image, OcrPath::DetRec, OcrConstraint::FreeText)?
+            self.recognize_owned(image, OcrPath::DetRec, OcrConstraint::FreeText)?
         {
             let lines: Vec<_> = text
                 .lines()
@@ -664,7 +664,7 @@ impl<'a> PanelOcr<'a> {
             .ok_or(PanelOcrError::InvalidRegion(region))?;
         let image = crop(frame, expand(anchor, frame.width, frame.height, level))?;
         Ok(self
-            .recognize(&image, OcrPath::RecOnly, OcrConstraint::FreeText)?
+            .recognize_owned(image, OcrPath::RecOnly, OcrConstraint::FreeText)?
             .and_then(|text| parse_stat(&text, index)))
     }
 }
