@@ -973,6 +973,9 @@ fn replay_transition_correction(pokemon_npc: Option<u8>) -> f64 {
     replay.clock.observed_reads(4);
     assert_eq!(replay.reports().len(), reports);
     replay.clock.tick_to(tick + 2);
+    // SPEC-03：冻结时钟跨过触发边界后，先确认自动线程重新读取了推进后的时刻，
+    // 再等待串口边沿，避免测试线程与 10ms 可中断轮询在边界处竞态。
+    replay.clock.observed_reads(1);
     replay.release_after(reports, |r| r.buttons == [SwitchButton::A]);
     let pressed_at = presses.recv_timeout(Duration::from_secs(1)).unwrap() as f64 / 1_000_000.0;
     assert_eq!(project_adv(&anchor, pressed_at), Some(wanted.advances));
