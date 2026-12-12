@@ -182,13 +182,23 @@ fn integer(value: u64) -> Rational {
 }
 
 fn decimal(value: f64) -> Option<Rational> {
-    let s = value.to_string();
-    if let Some((whole, fraction)) = s.split_once('.') {
-        let numer = format!("{whole}{fraction}").parse::<BigInt>().ok()?;
-        let denominator = BigInt::from(10).pow(fraction.len() as u32);
-        Some(Rational::new(numer, denominator))
+    // SPEC-09：采用 Rust 最短十进制表示解析 EMA 系数，兼容 `1e-7` 等极小系数，
+    // 避免浮点近似让半帧取整或边界权重发生变化。
+    let text = value.to_string();
+    let (digits, exponent) = if let Some((digits, exponent)) =
+        text.split_once('e').or_else(|| text.split_once('E'))
+    {
+        (digits, exponent.parse::<i32>().ok()?)
     } else {
-        Some(Rational::from_integer(s.parse().ok()?))
+        (text.as_str(), 0)
+    };
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let numer = format!("{whole}{fraction}").parse::<BigInt>().ok()?;
+    let scale = exponent - fraction.len() as i32;
+    if scale >= 0 {
+        Some(Rational::from_integer(numer * BigInt::from(10).pow(scale as u32)))
+    } else {
+        Some(Rational::new(numer, BigInt::from(10).pow((-scale) as u32)))
     }
 }
 
@@ -265,7 +275,7 @@ fn dense(points: Vec<(u64, Rational)>, width: u64, reference: u64) -> Rational {
         let twice_center = u128::from(*start) + u128::from(points[right - 1].0);
         let key = (
             -weight.clone(),
-            twice_center.abs_diff(2 * u128::from(reference)),
+            twice_center.abs_diff(u128::from(reference).saturating_mul(2)),
             twice_center,
             *start,
         );
@@ -302,12 +312,50 @@ pub fn estimate_delay(
     if strategy == Fixed {
         return Some(result);
     }
-    let (used, _) = evaluate(config, rounds);
+    // SPEC-09：Last 只需逆序查找一条唯一候选，避免复制和排序整段历史样本。
+    if strategy == Last {
+        for round in rounds.iter().rev() {
+            if round.excluded || round.candidates.is_empty() {
+                continue;
+            }
+            let mut values = round.candidates.clone();
+            values.sort_unstable();
+            values.dedup();
+            if values.len() == 1 {
+                result.valid_round_count = 1;
+                result.candidate_count = 1;
+                result.value = values[0];
+                return Some(result);
+            }
+        }
+        result.effective_strategy = Fixed;
+        result.used_fallback = true;
+        return Some(result);
+    }
+    // SPEC-09：只收集窗口尾部的有效轮次，避免无意义地遍历并分配早于窗口的样本。
+    let allow_multi = config.multi_candidate_policy == MultiCandidatePolicy::Weighted;
+    let mut used = Vec::with_capacity(config.window_size.min(rounds.len()));
+    for round in rounds.iter().rev() {
+        if round.excluded || round.candidates.is_empty() {
+            continue;
+        }
+        let mut values = round.candidates.clone();
+        values.sort_unstable();
+        values.dedup();
+        if values.len() > 1 && !allow_multi {
+            continue;
+        }
+        used.push(values);
+        if used.len() == config.window_size {
+            break;
+        }
+    }
     if used.is_empty() {
         result.effective_strategy = Fixed;
         result.used_fallback = true;
         return Some(result);
     }
+    used.reverse();
     result.valid_round_count = used.len();
     result.candidate_count = used.iter().map(Vec::len).sum();
     let points = weighted_points(&used);
