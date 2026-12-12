@@ -22,7 +22,65 @@ use bdsp_rng::{
     prng::{SeedPair64, Xorshift128},
 };
 
+use bdsp_config_store::configs::HuntConfig;
+
 use crate::ports::{AutomationContext, WorkflowFailure};
+
+/// 托管配方的行为标识。运行器只依赖这些能力，不再按具体物种散落判断。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManagedRecipe {
+    /// SPEC-08：御三家从 Adv=1 的新测种交接进入两段定拍。
+    Starter { species: u16 },
+}
+
+/// 已解析的托管配方规格。规格集中维护入口、资源和时序约束，公共运行器只消费能力。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ManagedRecipeSpec {
+    pub recipe: ManagedRecipe,
+}
+
+impl ManagedRecipe {
+    /// 从提交配置解析托管模式。未来新增配方只需在此处注册物种入口。
+    pub fn from_config(config: &HuntConfig) -> Option<Self> {
+        config.starter_auto.then(|| Self::from_species(config.target.species)).flatten()
+    }
+
+    /// 返回物种对应的托管配方。
+    pub fn from_species(species: u32) -> Option<Self> {
+        matches!(species, 387 | 390 | 393).then_some(Self::Starter { species: species as u16 })
+    }
+
+    pub fn spec(self) -> ManagedRecipeSpec {
+        ManagedRecipeSpec { recipe: self }
+    }
+
+    pub fn species(self) -> u16 {
+        match self { Self::Starter { species } => species }
+    }
+
+    pub fn requires_new_seed(self) -> bool {
+        match self { Self::Starter { .. } => true }
+    }
+
+    pub fn uses_builtin_scripts(self) -> bool {
+        match self { Self::Starter { .. } => true }
+    }
+
+    pub fn delay_bucket(self) -> &'static str {
+        match self { Self::Starter { .. } => "starter" }
+    }
+}
+
+impl ManagedRecipeSpec {
+    pub fn species(self) -> u16 { self.recipe.species() }
+
+    /// SPEC-08：托管模式固定 19.190 秒严格准备余量。
+    pub fn preparation_ms(self) -> u64 {
+        match self.recipe { ManagedRecipe::Starter { .. } => STARTER_PREPARATION_MS }
+    }
+
+    pub fn supports_species(self, species: u16) -> bool { self.species() == species }
+}
 
 /// 从原始目标 Adv 向前预留的 Timeline 窗口，单位帧。
 pub const TIMELINE_BUFFER: u32 = 200;
@@ -858,6 +916,20 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    #[test]
+    fn managed_recipe_registry_covers_supported_species_only() {
+        for species in 387..=393 {
+            let expected = matches!(species, 387 | 390 | 393);
+            assert_eq!(ManagedRecipe::from_species(species).is_some(), expected);
+        }
+        assert_eq!(ManagedRecipe::from_species(386), None);
+        assert_eq!(ManagedRecipe::from_species(394), None);
+        let recipe = ManagedRecipe::Starter { species: 387 };
+        assert_eq!(recipe.spec().preparation_ms(), 19_190);
+        assert_eq!(recipe.delay_bucket(), "starter");
+        assert!(recipe.requires_new_seed());
+    }
 
     const SEED: StarterSeed = StarterSeed {
         seed: SeedPair64(0x12345678_9abcdef0, 0x11111111_22222222),

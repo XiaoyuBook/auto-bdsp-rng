@@ -58,7 +58,7 @@ use crate::{
     preflight::{decode_target, has_body_filters, uses_teleport_slot},
     scripts::{FrozenScript, FrozenScripts, SWITCH_LOCAL, TELEPORT_PARAMETER},
     starter::{
-        STARTER_INITIAL_ADV, StarterRecipe, StarterSeed, TIMELINE_BUFFER,
+        ManagedRecipe, STARTER_INITIAL_ADV, StarterRecipe, StarterSeed, TIMELINE_BUFFER,
         starter_target_is_reachable, validate_starter_delay,
     },
 };
@@ -237,14 +237,6 @@ pub struct HuntPreparation {
     pub ocr_regions: HuntOcrRegions,
 }
 
-/// 定点配方。托管模式只替代撞闪步骤，测种和反查脚本仍随运行冻结。
-/// 托管配方的具体类型。配方只承载撞闪动作差异，轮次控制与停机保护仍由主流程统一处理。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ManagedRecipe {
-    /// SPEC-08：御三家从 Adv=1 的新测种交接进入两段定拍。
-    Starter { species: u16 },
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HuntRecipe {
     Custom,
@@ -270,13 +262,16 @@ impl HuntRunFrozen {
         let species = u16::try_from(config.target.species).map_err(WorkflowFailure::script)?;
         let encounter = *encounter(species, prepared.profile.version)
             .ok_or_else(|| WorkflowFailure::script("没有适用于当前版本的定点物种预设"))?;
-        let recipe = if config.starter_auto {
+        let recipe = if let Some(managed) = ManagedRecipe::from_config(config) {
             // SPEC-08: 托管以 Adv=1 的新测种为起点，已有 Seed 校正不提供该物理锚点。
             if config.start == StartPoint::Correction {
                 return Err(WorkflowFailure::script("御三家托管需要从新测种交接"));
             }
+            if managed.species() != species {
+                return Err(WorkflowFailure::script("托管配方与目标物种不一致"));
+            }
             StarterRecipe::new(species, prepared.first_round.delay)?;
-            HuntRecipe::Managed(ManagedRecipe::Starter { species })
+            HuntRecipe::Managed(managed)
         } else {
             if !prepared.scripts.contains_key("shiny") {
                 return Err(WorkflowFailure::script("没有配置撞闪脚本"));
@@ -295,14 +290,14 @@ impl HuntRunFrozen {
             ));
         }
         if config.transition_reserve > 0
-            && !config.starter_auto
+            && !matches!(recipe, HuntRecipe::Managed(_))
             && prepared.scripts.contains_key("transition") != prepared.transition.is_some()
         {
             return Err(WorkflowFailure::script("过场脚本和过场模板需要配套设置"));
         }
         // SPEC-09: 两种初始队首共用原版撞闪和过帧脚本，历史同步槽不参与运行。
         let sync_lead = match config.sync_mode.as_str() {
-            "sync" | "noSync" if !config.starter_auto => {
+            "sync" | "noSync" if !matches!(recipe, HuntRecipe::Managed(_)) => {
                 if uses_teleport_slot(config.target.species)
                     && !prepared.scripts["shiny"].has_integer_teleport_parameter
                 {
@@ -318,13 +313,13 @@ impl HuntRunFrozen {
             "off" | "noSync" | "sync" => None,
             _ => return Err(WorkflowFailure::script("同步模式无效")),
         };
-        let wait_frames = if config.starter_auto {
+        let wait_frames = if matches!(recipe, HuntRecipe::Managed(_)) {
             0
         } else {
             prepared.scripts["shiny"].script_wait_frames
         };
         prepared.first_round.script_wait_frames = wait_frames;
-        validate_round(&prepared.first_round, species, config.starter_auto)?;
+        validate_round(&prepared.first_round, species, matches!(recipe, HuntRecipe::Managed(_)))?;
         Ok(Self {
             config: config.clone(),
             prepared,
