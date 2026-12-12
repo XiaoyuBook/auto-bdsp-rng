@@ -10,21 +10,23 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 # 每个模块的契约消费者和无头场景。内部位置改变行为时用 -PublicContract 显式扩测。
+# 场景名称必须与 crates/core_scenarios/tests/*.rs 的 Cargo target 同名。
+# 这些映射覆盖公共模块入口触及的场景，避免只跑旧的分组别名。
 $contracts = [ordered]@{
-    video_hub = @{ Consumers = @('vision_ops', 'bdsp_actions', 'bdsp_core_gateway'); Scenarios = @('b_hunt', 'c_tid', 'd_script') }
-    controller_port = @{ Consumers = @('bdsp_actions', 'bdsp_core_gateway'); Scenarios = @('a_core') }
-    vision_ops = @{ Consumers = @('bdsp_actions', 'bdsp_core_gateway'); Scenarios = @('b_hunt', 'c_tid', 'd_script') }
-    ecs_assets = @{ Consumers = @('ecs_runtime', 'bdsp_core_gateway'); Scenarios = @('d_script') }
-    table_and_logs = @{ Consumers = @('bdsp_ledger', 'bdsp_core_gateway'); Scenarios = @('b_hunt', 'c_tid') }
-    arbiter = @{ Consumers = @('bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('b_hunt', 'c_tid') }
-    ecs_runtime = @{ Consumers = @('bdsp_actions', 'bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('b_hunt', 'c_tid', 'd_script') }
-    notifier = @{ Consumers = @('bdsp_core_gateway'); Scenarios = @('b_hunt') }
-    bdsp_rng = @{ Consumers = @('bdsp_actions', 'bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('b_hunt', 'c_tid') }
-    bdsp_config_store = @{ Consumers = @('bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('b_hunt', 'c_tid') }
-    bdsp_actions = @{ Consumers = @('bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('a_core', 'b_hunt', 'c_tid') }
-    bdsp_automation = @{ Consumers = @('bdsp_core_gateway'); Scenarios = @('b_hunt', 'c_tid') }
-    bdsp_ledger = @{ Consumers = @('bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('b_hunt', 'c_tid') }
-    bdsp_core_gateway = @{ Consumers = @(); Scenarios = @('b_hunt', 'c_tid', 'd_script') }
+    video_hub = @{ Consumers = @('vision_ops', 'bdsp_actions', 'bdsp_core_gateway'); Scenarios = @('a_core', 'blink', 'hunt', 'script', 'spec_lock', 'starter', 'tid') }
+    controller_port = @{ Consumers = @('bdsp_actions', 'bdsp_core_gateway'); Scenarios = @('a_core', 'blink', 'hunt', 'script', 'spec26_calibration', 'spec_lock', 'starter', 'tid') }
+    vision_ops = @{ Consumers = @('bdsp_actions', 'bdsp_core_gateway'); Scenarios = @('hunt', 'script', 'spec26_calibration', 'starter', 'tid') }
+    ecs_assets = @{ Consumers = @('ecs_runtime', 'bdsp_core_gateway'); Scenarios = @('script') }
+    table_and_logs = @{ Consumers = @('bdsp_ledger', 'bdsp_core_gateway'); Scenarios = @('hunt', 'tid') }
+    arbiter = @{ Consumers = @('bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('a_core', 'blink', 'hunt', 'script', 'spec26_calibration', 'spec_lock', 'starter', 'tid') }
+    ecs_runtime = @{ Consumers = @('bdsp_actions', 'bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('script') }
+    notifier = @{ Consumers = @('bdsp_core_gateway'); Scenarios = @('blink', 'script') }
+    bdsp_rng = @{ Consumers = @('bdsp_actions', 'bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('hunt', 'spec26_calibration', 'spec_lock', 'starter', 'tid') }
+    bdsp_config_store = @{ Consumers = @('bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('starter') }
+    bdsp_actions = @{ Consumers = @('bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('script') }
+    bdsp_automation = @{ Consumers = @('bdsp_core_gateway'); Scenarios = @('hunt', 'tid') }
+    bdsp_ledger = @{ Consumers = @('bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('hunt', 'tid') }
+    bdsp_core_gateway = @{ Consumers = @(); Scenarios = @('a_core', 'blink', 'hunt', 'script', 'spec_lock', 'starter', 'tid') }
     core_scenarios = @{ Consumers = @(); Scenarios = @() }
 }
 $packages = [System.Collections.Generic.HashSet[string]]::new()
@@ -78,7 +80,7 @@ try {
             $relative = $Matches[2]
             # 网关直接接入宿主 IPC，所以网关自身的变更也测试宿主。
             if ($crate -eq 'bdsp_core_gateway') { $checkShell = $true }
-            if ($crate -eq 'core_scenarios' -and $relative -match '^tests/(a_core|b_hunt|c_tid|d_script)\.rs$') {
+            if ($crate -eq 'core_scenarios' -and $relative -match '^tests/(a_core|blink|hunt|script|spec26_calibration|spec_lock|starter|tid)\.rs$') {
                 [void]$scenarios.Add($Matches[1])
             } elseif ($relative -match '^(Cargo\.toml$|src/(?:lib\.rs$|(?:public|api|contracts?|types|protocol)(?:/|\.rs$)))') {
                 Add-ContractTests $crate
@@ -125,7 +127,17 @@ try {
             Invoke-TestPlan 'cargo' $arguments
         }
         if (-not $packages.Contains('core_scenarios')) {
-            $names = [ordered]@{ a_core = 'A-core'; b_hunt = 'B'; c_tid = 'C'; d_script = 'D' }
+            # Cargo 的集成测试目标名直接来自 tests/*.rs 文件名，不能使用旧分组别名。
+            $names = [ordered]@{
+                a_core = 'A-core'
+                blink = 'Blink'
+                hunt = 'Hunt'
+                script = 'Script'
+                spec26_calibration = 'Spec26 calibration'
+                spec_lock = 'Spec lock'
+                starter = 'Starter'
+                tid = 'TID'
+            }
             foreach ($group in $names.Keys) {
                 if ($scenarios.Contains($group)) {
                     Write-Host ('Scenario ' + $names[$group])

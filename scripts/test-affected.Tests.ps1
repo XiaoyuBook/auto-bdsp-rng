@@ -12,6 +12,47 @@ $frontendAndShell = @(
     'cargo test --offline -j 4 --manifest-path tauri-shell/Cargo.toml --locked'
 )
 
+# 从 Cargo metadata 读取真实集成测试目标，防止脚本输出不存在的 --test 名称。
+function Get-CargoCommand {
+    $cargo = Get-Command cargo -ErrorAction SilentlyContinue
+    if ($cargo) { return $cargo.Source }
+    $fallback = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
+    if (Test-Path -LiteralPath $fallback) { return $fallback }
+    throw 'cargo.exe is required for scenario target property tests.'
+}
+
+$cargoCommand = Get-CargoCommand
+$metadata = & $cargoCommand metadata --locked --no-deps --format-version 1 --manifest-path (Join-Path $PSScriptRoot '..\crates\Cargo.toml') | ConvertFrom-Json
+$coreScenarioTargets = @($metadata.packages | Where-Object name -eq 'core_scenarios' | Select-Object -ExpandProperty targets | Where-Object { $_.kind -contains 'test' } | Select-Object -ExpandProperty name)
+if ($coreScenarioTargets.Count -eq 0) { throw 'Cargo metadata returned no core_scenarios test targets.' }
+
+# 主要公共入口的场景组合属性。每个被选出的目标必须存在，且模块变更不能漏掉其覆盖场景。
+$scenarioCases = [ordered]@{
+    'crates/bdsp_core_gateway/src/lib.rs' = @('a_core', 'blink', 'hunt', 'script', 'spec_lock', 'starter', 'tid')
+    'crates/bdsp_rng/src/lib.rs' = @('hunt', 'spec26_calibration', 'spec_lock', 'starter', 'tid')
+    'crates/bdsp_config_store/src/lib.rs' = @('starter')
+    'crates/vision_ops/src/lib.rs' = @('hunt', 'script', 'spec26_calibration', 'starter', 'tid')
+    'crates/ecs_assets/src/lib.rs' = @('script')
+    'crates/bdsp_actions/src/lib.rs' = @('script')
+}
+foreach ($case in $scenarioCases.GetEnumerator()) {
+    $lines = @(& $selector -DryRun -ChangedFiles $case.Key 6>&1 | ForEach-Object { $_.ToString() })
+    $selected = @($lines | ForEach-Object {
+        if ($_ -match '--test\s+([^\s]+)') { $Matches[1] }
+    })
+    foreach ($target in $selected) {
+        if ($coreScenarioTargets -notcontains $target) {
+            throw "Selected core_scenarios target '$target' does not exist in Cargo metadata."
+        }
+    }
+    foreach ($required in $case.Value) {
+        if ($selected -notcontains $required) {
+            throw "Scenario '$required' was omitted for $($case.Key)."
+        }
+    }
+}
+Write-Host "PASS core_scenarios target existence and coverage property ($($coreScenarioTargets -join ', '))"
+
 # 比较实际执行命令及其顺序，忽略场景提示，避免依赖 Pester 或 Git 工作区状态。
 function Assert-Plan([string]$Name, [hashtable]$Options, [string[]]$Expected) {
     $actual = @(& $selector -DryRun @Options 6>&1 | ForEach-Object { $_.ToString() } |
@@ -32,8 +73,11 @@ Assert-Plan 'RNG public API' @{ ChangedFiles = @('crates/bdsp_rng/src/lib.rs') }
     "$coreTest -p bdsp_actions"
     "$coreTest -p bdsp_automation"
     "$coreTest -p bdsp_core_gateway --features specta"
-    "$coreTest -p core_scenarios --test b_hunt"
-    "$coreTest -p core_scenarios --test c_tid"
+    "$coreTest -p core_scenarios --test hunt"
+    "$coreTest -p core_scenarios --test spec26_calibration"
+    "$coreTest -p core_scenarios --test spec_lock"
+    "$coreTest -p core_scenarios --test starter"
+    "$coreTest -p core_scenarios --test tid"
 )
 Assert-Plan 'gateway implementation' @{ ChangedFiles = @('crates/bdsp_core_gateway/src/gateway.rs') } @(
     $frontendAndShell[0]
