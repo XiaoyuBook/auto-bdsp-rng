@@ -1039,6 +1039,11 @@ impl Dispatch {
 
     fn fence_gameplay(&mut self, interim_mode: u8) {
         self.gate.fence(interim_mode);
+        self.clear_held();
+    }
+
+    fn clear_held(&mut self) {
+        // SPEC-29/30：代数封存必须同步清掉物理键持有，录制排空或失焦归中不能重放旧动作。
         self.held.fill(None);
     }
 
@@ -1168,10 +1173,21 @@ impl Dispatch {
         Ok(())
     }
 
-    fn neutralize(&mut self, foreground: isize) {
+    fn release_output(&mut self, foreground: isize) {
+        // SPEC-LOCK：所有主动归中先封存输入代数，再降为待机并核对租约，避免释放边沿跨代写出。
         self.sync_port();
         self.fence();
         self.reset_output(foreground);
+    }
+
+    fn reconcile_output(&mut self, foreground: isize) {
+        // 映射切换已经完成一次 fence，这里只核对连接并归中，避免重复推进输入代数。
+        self.sync_port();
+        self.reset_output(foreground);
+    }
+
+    fn neutralize(&mut self, foreground: isize) {
+        self.release_output(foreground);
     }
 
     fn reset_output(&mut self, foreground: isize) {
@@ -1618,7 +1634,8 @@ impl KeyboardHook {
             }
             state.gate.publish_mapping(&map);
             state.map = map;
-            state.neutralize(fg);
+            // SPEC-LOCK：set_keymap 已在映射前封存旧代，归中阶段不能再次 fence。
+            state.reconcile_output(fg);
         });
     }
 }
@@ -1847,6 +1864,36 @@ mod tests {
                     .wait_for_reports(count, Instant::now() + Duration::from_secs(2))
             );
             assert_eq!(self.transport.reports().last(), Some(report));
+        }
+    }
+
+    #[test]
+    fn property_fence_clears_held_keys_for_all_small_input_sequences() {
+        // 属性：任意有限输入序列只要触发封存，旧按键都不能跨代残留；枚举 4^6 个边沿/封存序列覆盖最小反例。
+        // SPEC-29/30：录制排空、失焦和任务抢占都依赖同一条释放不变量。
+        for mut code in 0usize..4usize.pow(6) {
+            let gate = Arc::new(HookGate::new());
+            let mut state = Dispatch::new(Arc::clone(&gate));
+            let mut fences = 0;
+            for index in 0..6 {
+                let action = code % 4;
+                code /= 4;
+                match action {
+                    0 => state.held[index] = Some(Target::Button(SwitchButton::A)),
+                    1 => state.held[index] = Some(Target::Direction(1, 0)),
+                    2 => state.held[index] = Some(Target::LeftStick(-1, 0)),
+                    _ => {
+                        let before = gate.epoch.load(Acquire);
+                        state.fence();
+                        assert!(state.held.iter().all(Option::is_none));
+                        assert!(gate.epoch.load(Acquire) > before);
+                        fences += 1;
+                    }
+                }
+            }
+            state.fence();
+            assert!(state.held.iter().all(Option::is_none));
+            assert!(gate.epoch.load(Acquire) > fences);
         }
     }
 
