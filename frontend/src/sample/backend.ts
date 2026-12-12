@@ -7,9 +7,9 @@ import type {
   Phase, PreflightItem, Progress, RoundSummary, ScriptRunState, SeedConfig, StaticRow, StopReport, TidConfig,
   TidRow, TimelineItem, StartPoint, TaskKind, NamingResult, Rect, SeedPreview, TemplateDraft, ImageLabel,
 } from '../contract/types';
-import { BASE_STATS, NATURES, natureMods, isStarter, spName, calcStats, speciesById } from '../data/game';
+import { BASE_STATS, NATURES, natureMods, isStarter, spName, speciesById } from '../data/game';
 import { SCRIPT_FILES, scriptText } from './scripts';
-import { CompactResults, Xorshift128, makeRow, matchFilter, matchGroups, munchlaxIntervalMs, tidRowFrom } from './rng';
+
 import { SampleMatcher, type Template } from './match';
 import { copyText, downloadText, fmtInt, tid6 } from '../lib/format';
 import { migrateTarget, targetDetail, targetSummary } from '../lib/target';
@@ -54,8 +54,6 @@ export class SampleBackend implements Backend {
   private rounds: RoundSummary[] = [];
   private candidates = new Map<string, Candidate[]>(); // key `${runId}:${round}`
   private timers = new Set<number>();
-  private tickers = new Set<number>();
-  speed = 1;
 
   devices: Devices = {
     video: { status: 'connected', sourceId: 'sample-0', device: 'USB3.0 HD Video Capture', api: 'mf', sourceWidth: 1920, sourceHeight: 1080, fps: 30 },
@@ -141,7 +139,6 @@ export class SampleBackend implements Backend {
   private defaultOcrRegions = structuredClone(this.ocrRegions);
   private matcher = new SampleMatcher(SAMPLE_FRAME.url, SAMPLE_FRAME.sourceWidth, SAMPLE_FRAME.sourceHeight);
   private preview: { configId: string; roi: Rect; threshold: number; templateDraftId?: string } | null = null;
-  private advTicker = 0;
   private liveAdv = 0;
   private preparing?: string;
   private run: null | {
@@ -166,7 +163,6 @@ export class SampleBackend implements Backend {
   private lastSuccessfulSeed: LastSuccessfulSeed | undefined;
   private manualRunning: { id: number; mode: CaptureMode; test: boolean } | null = null;
   private manualLive = false;
-  private liveTicker = 0;
   private logSettings = { autoSave: true, logDirectory: '样例日志目录' };
   private updateSettings = { autoCheck: true };
   private updateStatus: Commands['app.getUpdateStatus']['res'] = { phase: 'idle' };
@@ -189,7 +185,7 @@ export class SampleBackend implements Backend {
     return { name: name as string, method: 1, range: rect(range), target: rect(target), matchDegree: 101, usedBy: usedBy as string[] };
   });
   private labelTemplates = new Map<string, Template>();
-  private staticJobs = new Map<string, { res: CompactResults; ctx: Parameters<typeof makeRow>[2]; appliedProfile: AppliedStaticProfile; sortKey?: string; sortIdx?: Uint32Array; done: boolean; cancelled?: boolean }>();
+  private staticJobs = new Map<string, { rows: StaticRow[]; appliedProfile: AppliedStaticProfile; done: boolean; cancelled?: boolean }>();
 
   constructor() {
     this.matcher.ready.then(() => {
@@ -275,23 +271,16 @@ export class SampleBackend implements Backend {
       status: 'completed', rawCount: rows.length, reachableCount: rows.length, lockedRowId }];
   }
   private after(ms: number, fn: () => void) {
-    const id = window.setTimeout(() => {
+    const id = globalThis.setTimeout(() => {
       this.timers.delete(id);
       fn();
-    }, ms / this.speed);
+    }, ms);
     this.timers.add(id);
     return id;
   }
-  private every(ms: number, fn: () => void) {
-    const id = window.setInterval(fn, ms);
-    this.tickers.add(id);
-    return id;
-  }
   private clearRunTimers() {
-    for (const t of this.timers) clearTimeout(t);
+    for (const timer of this.timers) globalThis.clearTimeout(timer);
     this.timers.clear();
-    for (const t of this.tickers) clearInterval(t);
-    this.tickers.clear();
   }
   log(source: LogSource, text: string, level: Level = 'info', ts = Date.now()) {
     const entry: LogEntry = { id: this.logId++, ts, level, source, text };
@@ -324,21 +313,11 @@ export class SampleBackend implements Backend {
     this.log('app', '样例后端已启动：所有数据均为本地样例', 'info', t0);
     this.log('easycon', '已连接 COM3（115200）', 'info', t0 + 2000);
     this.log('capture', '视频源已连接：USB3.0 HD Video Capture · Media Foundation · 1920×1080', 'info', t0 + 3000);
-    this.startAdvTicker();
     this.applyScene(scene);
   }
 
   private emitFrame() {
     this.emit({ type: 'frame', frame: { frameId: 1, sourceId: this.devices.video.sourceId, ts: Date.now(), ...SAMPLE_FRAME } });
-  }
-
-  private startAdvTicker() {
-    clearInterval(this.advTicker);
-    this.advTicker = window.setInterval(() => {
-      if (this.devices.video.status !== 'connected') return;
-      this.liveAdv += 1 + Math.round(Math.random() * 2);
-      this.pushOverlay();
-    }, 1000);
   }
 
   private pushOverlay() {
@@ -381,7 +360,6 @@ export class SampleBackend implements Backend {
 
   // ───────────── 请求 ─────────────
   async request<K extends keyof Commands>(cmd: K, payload: Commands[K]['req']): Promise<Commands[K]['res']> {
-    await new Promise((r) => setTimeout(r, 60 + Math.random() * 90));
     const p = payload as never as Record<string, any>;
     const r = (v: unknown) => v as Commands[K]['res'];
     switch (cmd) {
@@ -785,14 +763,9 @@ export class SampleBackend implements Backend {
       case 'static.copy': {
         const job = this.staticJobs.get(p.jobId);
         if (!job) throw new Error('找不到查询结果');
-        const lines: string[] = [];
-        for (let i = 0; i < job.res.n; i++) {
-          if (p.adv !== undefined && p.adv !== job.res.adv[i]) continue;
-          const row = this.rowAt(job, i);
-          lines.push([row.adv, row.shiny, row.nature, ...row.ivs, ...(row.stats ?? [])].join('\t'));
-        }
-        await copyText(lines.join('\n'));
-        return r({ rows: lines.length });
+        const rows = job.rows.filter((row) => p.adv === undefined || p.adv === row.adv);
+        await copyText(rows.map((row) => [row.adv, row.shiny, row.nature, ...row.ivs, ...(row.stats ?? [])].join('\t')).join('\n'));
+        return r({ rows: rows.length });
       }
       case 'static.generate':
         return r({ jobId: this.staticGenerate(p.query) });
@@ -1162,25 +1135,23 @@ export class SampleBackend implements Backend {
     this.emit({ type: 'preflight', task: 'tid', items: this.tidPreflight(this.tid) });
   }
 
-  // ───────────── 运行模拟 ─────────────
+  // ───────────── 静态场景回放 ─────────────
   private setPhase(phase: Phase, attempt?: number, of?: number, label?: string) {
     if (!this.run) return;
     this.run.phase = phase;
     this.emit({ type: 'phase', runId: this.run.runId, round: this.run.round, phase, label: label ?? PHASE_LABEL[phase], attempt, of });
   }
   private newRound(round: number, kind: TaskKind, species: number, delay: number, waitFrames: number, startedAt = Date.now()): RoundSummary {
-    return {
-      runId: this.run!.runId, round, startedAt, kind, outcome: 'running',
-      frozen: { delay, strategy: huntDelay(this.hunt, kind === 'starter', undefined, species).strategy, species, scriptWaitFrames: waitFrames,
+    return { runId: this.run!.runId, round, startedAt, kind, outcome: 'running',
+      frozen: { delay, strategy: 'fixed', species, scriptWaitFrames: waitFrames,
         ...(kind === 'tid' ? {} : { target: structuredClone(this.hunt.target), shinyThresholdSec: huntShinyThreshold(this.hunt, kind === 'starter') }) },
-      candidateCount: 0, warnings: [], researchCount: 0,
-    };
+      candidateCount: 0, warnings: [], researchCount: 0 };
   }
   private updateRound(patch: Partial<RoundSummary>) {
     if (!this.run) return;
     Object.assign(this.run.summary, patch);
-    const i = this.rounds.findIndex((x) => x.runId === this.run!.runId && x.round === this.run!.round);
-    if (i >= 0) this.rounds[i] = { ...this.run.summary };
+    const index = this.rounds.findIndex((item) => item.runId === this.run!.runId && item.round === this.run!.round);
+    if (index >= 0) this.rounds[index] = { ...this.run.summary };
     this.emit({ type: 'round.updated', summary: { ...this.run.summary } });
   }
   private beginRound(summary: RoundSummary) {
@@ -1188,225 +1159,51 @@ export class SampleBackend implements Backend {
     this.rounds.push({ ...summary });
     this.emit({ type: 'round.started', summary: { ...summary } });
   }
-
-  /** 样例候选：每个候选按条件组轮流构造成满足其中一组，并如实计算满足了哪些组 */
-  private genCandidates(seed: [string, string], species: number, n: number, base: number, mark?: { idx: number }) {
-    const rng = new Xorshift128(seed[0], seed[1]);
-    const groups = this.hunt.target.groups;
-    const out: Candidate[] = [];
-    let adv = base;
-    for (let i = 0; i < n; i++) {
-      adv += 40 + (rng.next() % 9000);
-      const row = makeRow(rng.next(), adv, { species, lead: 'none' });
-      const g = groups[i % Math.max(1, groups.length)];
-      if (g) {
-        if (g.shiny === 'star' || g.shiny === 'either') row.shiny = g.shiny === 'either' && i % 3 === 1 ? 'square' : 'star';
-        if (g.shiny === 'square') row.shiny = 'square';
-        if (g.natures?.length) row.nature = g.natures[i % g.natures.length];
-        if (g.characteristics?.length) row.characteristic = g.characteristics[0];
-        if (g.ivMin) row.ivs = row.ivs.map((v, k) => Math.max(v, g.ivMin![k]));
-        if (g.ivMax) row.ivs = row.ivs.map((v, k) => Math.min(v, g.ivMax![k]));
-        if (g.height) row.height = Math.min(g.height[1], Math.max(g.height[0], row.height));
-        if (g.weight) row.weight = Math.min(g.weight[1], Math.max(g.weight[0], row.weight));
-      }
-      out.push({ ...row, id: `${this.run?.round ?? 0}:${adv}`, matchedGroups: matchGroups(row, groups) });
-    }
-    if (mark) out[mark.idx] = { ...out[mark.idx], tags: ['locked'] };
-    return out;
+  /** 固定候选只用于浏览器场景回放，真实候选计算由 Rust 后端负责。 */
+  private fixtureCandidates(species: number, count: number, base: number): Candidate[] {
+    const natures = ['胆小', '内敛', '固执'];
+    return Array.from({ length: count }, (_, index) => ({
+      id: `fixture-${species}-${index + 1}`, adv: base + index * 97, species,
+      shiny: index === 5 ? 'star' : 'none', nature: natures[index % natures.length], characteristic: '喜欢胡闹',
+      ivs: [31, 30, 29, 28, 27, 26], ability: 0, gender: 'genderless',
+      ec: `EC${String(index + 1).padStart(8, '0')}`, pid: `PID${String(index + 1).padStart(8, '0')}`,
+      height: 128, weight: 256, matchedGroups: [index % Math.max(1, this.hunt.target.groups.length)],
+    }));
   }
-
-  private startProgress(base: number, current: number, target: number, delay: number, waitFrames: number, rate: number, onArrive: () => void) {
-    if (!this.run) return;
-    const trigger = target - delay - waitFrames;
-    let cur = current;
-    const push = () => {
-      if (!this.run) return;
-      const remain = Math.max(0, trigger - cur);
-      const p: Progress = {
-        runId: this.run.runId, round: this.run.round, at: Date.now(), currentAdv: cur, baseAdv: base,
-        targetAdv: target, triggerAdv: trigger, etaMs: (remain / rate) * 1000, advPerSec: rate,
-      };
-      this.run.progress = p;
-      this.emit({ type: 'progress', progress: p });
-      this.pushOverlay();
-    };
-    push();
-    const id = this.every(1000, () => {
-      cur += Math.round(rate * this.speed * (0.92 + Math.random() * 0.16));
-      if (cur >= trigger) {
-        cur = trigger;
-        push();
-        clearInterval(id);
-        this.tickers.delete(id);
-        onArrive();
-        return;
-      }
-      push();
-    });
-  }
-
   private startHuntRun(runId: string) {
-    const c = this.hunt;
-    const starter = c.starterAuto && isStarter(c.target.species);
+    const starter = this.hunt.starterAuto && isStarter(this.hunt.target.species);
     const kind: TaskKind = starter ? 'starter' : 'hunt';
-    const species = c.target.species;
-    this.run = { runId, kind, round: 1, phase: 'idle', startPoint: c.start, summary: null as never };
-    this.emit({ type: 'run.started', runId, kind, startPoint: c.start, loop: c.loop, startedAt: Date.now() });
-    this.log('hunt', `任务开始：${targetSummary(c.target)}（${targetDetail(c.target)}）· 起点「${c.start === 'script' ? '测种脚本' : c.start === 'capture' ? '捕获 Seed' : '校正'}」`);
-    this.huntRound(1, species, kind);
+    const species = this.hunt.target.species;
+    this.run = { runId, kind, round: 1, phase: 'idle', startPoint: this.hunt.start, summary: null as never };
+    this.emit({ type: 'run.started', runId, kind, startPoint: this.hunt.start, loop: this.hunt.loop, startedAt: Date.now() });
+    this.beginStaticHuntRound(1, species, kind);
   }
-
-  private huntRound(round: number, species: number, kind: TaskKind) {
+  private beginStaticHuntRound(round: number, species: number, kind: TaskKind) {
     if (!this.run) return;
     this.run.round = round;
-    const profile = this.estimateHuntDelay(huntDelay(this.hunt, kind === 'starter', undefined, species), species);
-    const delay = profile.nextEstimate;
-    const waitFrames = Number(SCRIPT_FILES.find((s) => s.path === this.hunt.scripts.shiny)?.params._闪帧 ?? 0);
-    this.beginRound(this.newRound(round, kind, species, delay, waitFrames));
-    this.tl('phase', `第 ${round} 轮开始，冻结 delay ${delay}（${profile.strategy === 'fixed' ? '固定' : '中位数'}）`, { delay });
-    this.log('hunt', `第 ${round} 轮开始：本轮 delay 冻结为 ${delay}`);
-    const steps: Array<[Phase, number, () => void]> = [];
-    const go = (i: number) => {
-      if (!this.run || this.run.stopping) return;
-      if (i >= steps.length) return;
-      const [ph, ms, fn] = steps[i];
-      this.setPhase(ph);
-      fn();
-      this.after(ms, () => go(i + 1));
-    };
-    const seed: [string, string] = ['3A1F' + (round * 7919).toString(16).toUpperCase().padStart(12, '0'), 'C0DE' + (round * 104729).toString(16).toUpperCase().padStart(12, '0')];
-    if (this.run.startPoint === 'script' || round > 1) steps.push(['seedScript', 1800, () => this.log('script', `运行 ${this.hunt.scripts.seed}`)]);
-    steps.push(['capture', 3600, () => {
-      let done = 0;
-      const id = this.every(90, () => {
-        done = Math.min(40, done + 1);
-        this.emit({ type: 'capture.progress', done, total: 40, mode: 'seed' });
-        if (done >= 40) { clearInterval(id); this.tickers.delete(id); }
-      });
-    }]);
-    steps.push(['search', 900, () => {
-      this.recordRecentSeed(seed, this.hunt.starterAuto ? 'starter' : 'hunt');
-      this.updateRound({ seed0: seed[0], seed1: seed[1] });
-      this.tl('result', `捕获 Seed 成功`, { Seed0: seed[0], Seed1: seed[1] });
-    }]);
-    steps.push(['advance', 2200, () => {
-      const cands = this.genCandidates(seed, species, 24, 1000, { idx: 6 });
-      this.candidates.set(`${this.run!.runId}:${round}`, cands);
-      const locked = cands[6];
-      this.updateRound({ candidateCount: cands.length, lockedAdv: locked.adv });
-      this.emit({ type: 'target.locked', runId: this.run!.runId, round, candidate: locked, researched: false });
-      this.tl('result', `搜索到 ${cands.length} 个符合条件的候选，锁定最早可达的 Adv ${fmtInt(locked.adv)}`, { 候选: cands.length, 'Adv': locked.adv });
-      this.log('script', `运行 ${this.hunt.scripts.advance}`);
-    }]);
-    steps.push(['correction', 1600, () => {
-      this.tl('info', '校正：采集 20 次玩家眨眼');
-      let done = 0;
-      this.emit({ type: 'capture.progress', done, total: 20, mode: 'correction' });
-      const id = this.every(75, () => {
-        done = Math.min(20, done + 1);
-        this.emit({ type: 'capture.progress', done, total: 20, mode: 'correction' });
-        if (done >= 20) { clearInterval(id); this.tickers.delete(id); }
-      });
-    }]);
-    steps.push(['waitTrigger', 0, () => {
-      const locked = this.run!.summary.lockedAdv!;
-      const cur = locked - 2600;
-      this.tl('result', `校正成功：当前 Adv ${fmtInt(cur)}`, { Adv: cur });
-      this.startProgress(0, cur, locked, delay, waitFrames, 14, () => this.huntAfterTrigger(round, species, kind));
-    }]);
-    go(0);
-  }
-
-  private huntAfterTrigger(round: number, species: number, kind: TaskKind) {
-    if (!this.run) return;
-    this.emit({ type: 'progress.clear', runId: this.run.runId });
-    this.setPhase('shiny');
-    const starter = kind === 'starter';
-    const threshold = this.run.summary.frozen.shinyThresholdSec ?? huntShinyThreshold(this.hunt, starter);
-    const next = (outcome: 'notShiny' | 'unknown') => {
-      if (!this.run) return;
-      if (starter || this.hunt.scripts.reverse) {
-        this.setPhase('reverse');
-        this.after(2000, () => this.reverseGuardStop(round, species));
-        return;
-      }
-      this.updateRound({ outcome, endedAt: Date.now() });
-      const loop = this.hunt.loop;
-      if (loop.kind === 'infinite' || loop.kind === 'count' && round < loop.count) {
-        this.huntRound(round + 1, species, kind);
-        return;
-      }
-      this.finishRun({ runId: this.run.runId, round, phase: this.run.phase, code: 'completed', title: '任务已完成',
-        detail: threshold === 0 ? '撞闪脚本已执行完毕。自动 OCR 判闪已关闭。' : '撞闪脚本已执行完毕。',
-        evidence: [], candidateIds: [], suggestions: [] });
-    };
-    this.log('script', starter ? '到达触发帧，选择御三家' : `到达触发帧，运行 ${this.hunt.scripts.shiny}`);
-    this.after(2500, () => {
-      if (!this.run) return;
-      if (threshold === 0) {
-        this.tl('info', '已跳过自动 OCR 判闪');
-        // SPEC-11: 跳过判闪时没有未闪证据，按原轮次策略继续并保留未判定结果。
-        next('unknown');
-        return;
-      }
-      this.setPhase('ocr');
-      this.after(1800, () => {
-        if (!this.run) return;
-        const region = this.ocrRegions.find(({ id }) => id === 'shinyDialog');
-        // SPEC-12: 预览用不可识别的区域模拟 OCR 失败；没有间隔证据时保护现场以免漏闪。
-        if (!region || region.rect.w <= 0 || region.rect.h <= 0) {
-          this.updateRound({ outcome: 'unknown', endedAt: Date.now() });
-          this.finishRun({ runId: this.run.runId, round, phase: 'ocr', code: starter ? 'starterUnknown' : 'completed',
-            title: '未能完成自动判闪', detail: '请人工核对当前游戏画面。', framePreserved: true,
-            evidence: [], candidateIds: [], suggestions: [{ label: '检查 OCR 区域', action: { kind: 'openOcr', region: 'shinyDialog' } }] });
-          return;
-        }
-        const measured = 4.71;
-        const shiny = measured > threshold;
-        this.tl('result', `OCR 判闪：${shiny ? '出闪' : '未出闪'}（间隔 ${measured.toFixed(2)} 秒，阈值 ${threshold.toFixed(2)} 秒）`);
-        if (!shiny) return next('notShiny');
-        this.updateRound({ outcome: 'shiny', endedAt: Date.now() });
-        this.finishRun({ runId: this.run.runId, round, phase: 'ocr', code: starter ? 'starterShiny' : 'shinyFound',
-          title: 'OCR 判定出闪', detail: '判闪间隔已超过阈值，请在画面上确认。',
-          evidence: [{ label: 'OCR 判闪间隔', value: `${measured.toFixed(2)} 秒`, compare: { measured, threshold, unit: '秒', higherMeans: '超过阈值判为出闪' } }],
-          candidateIds: [], suggestions: [], inputsStopped: true, framePreserved: false });
-      });
+    const delay = kind === 'starter' ? 67 : 80;
+    const seed0 = kind === 'starter' ? 'A1B2C3D4E5F60718' : 'E4C1A9077B2D53F0';
+    const seed1 = kind === 'starter' ? '1029384756ABCDEF' : '19A0BC77D3E2F481';
+    this.beginRound({ ...this.newRound(round, kind, species, delay, kind === 'starter' ? 0 : 36), seed0, seed1 });
+    this.setPhase('search');
+    const candidates = this.fixtureCandidates(species, 12, 2000);
+    this.candidates.set(`${this.run.runId}:${round}`, candidates);
+    const locked = candidates[5];
+    this.updateRound({ candidateCount: candidates.length, lockedAdv: locked.adv });
+    this.emit({ type: 'target.locked', runId: this.run.runId, round, candidate: locked, researched: kind !== 'starter' });
+    this.setPhase('waitTrigger');
+    this.tl('result', `静态场景锁定 Adv ${fmtInt(locked.adv)}`, { Adv: locked.adv });
+    // SPEC-11/12: 浏览器样例只回放结果，不在前端推演 RNG 或 OCR。
+    this.after(1000, () => {
+      if (!this.run || this.run.round !== round) return;
+      const region = this.ocrRegions.find(({ id }) => id === 'shinyDialog');
+      const threshold = this.run.summary.frozen.shinyThresholdSec ?? 0;
+      const outcome: RoundSummary['outcome'] = !region || region.rect.w <= 0 || threshold === 0 ? 'unknown' : 'notShiny';
+      this.updateRound({ outcome, endedAt: Date.now(), actualDelay: outcome === 'notShiny' ? delay + 1 : undefined });
+      this.finishRun({ runId: this.run.runId, round, phase: 'ocr', code: outcome === 'notShiny' ? 'completed' : 'starterUnknown',
+        title: outcome === 'notShiny' ? '静态样例已完成' : '判定未知：请人工核对', detail: '浏览器样例展示固定回放结果。', evidence: [], candidateIds: [], suggestions: [] });
     });
   }
-
-  private reverseGuardStop(round: number, species: number) {
-    if (!this.run) return;
-    const key = `${this.run.runId}:${round}`;
-    const cands = this.candidates.get(key) ?? [];
-    const idx = Math.min(9, cands.length - 1);
-    const hit: Candidate = { ...cands[idx], shiny: 'star', nature: '固执', characteristic: '喜欢胡闹', tags: ['matched', 'unique'] };
-    cands[idx] = hit;
-    this.tl('warn', `自动反查只匹配到 1 个个体：Adv ${fmtInt(hit.adv)} ★ 星闪`, { Adv: hit.adv, 匹配: 1 });
-    const threshold = this.run.summary.frozen.shinyThresholdSec ?? huntShinyThreshold(this.hunt, this.run.kind === 'starter');
-    const cause = threshold > 0 ? 'OCR 初判未出闪' : '本轮关闭了自动 OCR 判闪';
-    this.log('hunt', `反查保护：${cause}，唯一匹配个体 Adv ${hit.adv} 为星闪，停机`, 'warn');
-    this.updateRound({ outcome: 'reverseGuard', endedAt: Date.now(), actualDelay: 81 });
-    const report: StopReport = {
-      runId: this.run.runId, round, phase: 'reverse', code: 'reverseGuard',
-      title: '反查保护停机：唯一匹配个体是星闪',
-      detail: `${cause}，自动反查只匹配到 1 个星闪个体。程序已停机，并保留当前画面供你确认。`,
-      evidence: [
-        ...(threshold > 0 ? [{ label: 'OCR 判闪间隔', value: '4.71 秒', compare: { measured: 4.71, threshold, unit: '秒', higherMeans: '超过阈值判为出闪' }, tone: 'warn' as const }] : []),
-        { label: '反查输入', value: '性格 固执 · 个性 喜欢胡闹 · 能力值 173/161/130/129/135/146' },
-        { label: '匹配个体数', value: '1 个', tone: 'danger' },
-        { label: '实际 delay', value: `81（本轮冻结 ${this.run.summary.frozen.delay}）` },
-      ],
-      candidateIds: [hit.id],
-      suggestions: [
-        { label: '在画面上人工确认', action: { kind: 'connectVideo' } },
-        { label: '调整判闪阈值', action: { kind: 'openThreshold' } },
-        { label: '打开轮次记录', action: { kind: 'openRecord' } },
-      ],
-      inputsStopped: true, framePreserved: false,
-    };
-    this.finishRun(report);
-  }
-
   private finishRun(report: StopReport) {
     if (!this.run) return;
     this.clearRunTimers();
@@ -1417,77 +1214,44 @@ export class SampleBackend implements Backend {
     this.announceActivity();
     this.pushOverlay();
   }
-
   private stopRun(by: 'user' | 'system') {
     if (!this.run || this.run.stopping) return;
     this.run.stopping = true;
     const run = this.run;
     this.emit({ type: 'run.stopping', runId: run.runId, by });
     this.emit({ type: 'run.releasing', runId: run.runId });
-    this.log(run.kind === 'tid' ? 'tid' : 'hunt', '收到停止请求：正在结束当前脚本…');
-    // 停止确认需要等待脚本释放按键，样例中延迟 1.4 秒
-    for (const t of this.timers) clearTimeout(t);
-    this.timers.clear();
-    for (const t of this.tickers) clearInterval(t);
-    this.tickers.clear();
-    window.setTimeout(() => {
+    this.clearRunTimers();
+    this.after(100, () => {
       if (this.run !== run) return;
-      this.tl('info', `用户在「${PHASE_LABEL[run.phase]}」阶段停止`);
       this.updateRound({ outcome: 'stopped', endedAt: Date.now() });
-      this.log(run.kind === 'tid' ? 'tid' : 'hunt', '任务已停止，已释放按键');
-      this.finishRun({
-        runId: run.runId, round: run.round, phase: run.phase, code: 'user', title: '已停止',
-        detail: `你在「${PHASE_LABEL[run.phase]}」阶段停止了任务。脚本已结束并释放按键，不会触发后续重试或测种脚本。`,
-        evidence: [
-          { label: '停止阶段', value: PHASE_LABEL[run.phase] },
-          ...(run.progress ? [{ label: '停止时 Adv', value: fmtInt(run.progress.currentAdv) }] : []),
-        ],
-        candidateIds: [], suggestions: [],
-      });
-    }, 1400);
+      this.finishRun({ runId: run.runId, round: run.round, phase: run.phase, code: 'user', title: '已停止', detail: '静态样例任务已停止。', evidence: [], candidateIds: [], suggestions: [] });
+    });
   }
 
-  // ───────────── TID ─────────────
+  // ───────────── TID 静态表 ─────────────
   private tidSeed: [string, string] = ['7D3A19C24E81F05B', '0A55E6D1983BC247'];
   private tidTables = new Map<string, { runId: string; round: number; rows: TidRow[]; targets: Set<number>; matches: number[] }>();
+  private fixedTidRows(range: number, targets: Set<number>, measuredAt?: number, startAdv = 0) {
+    const count = Math.min(Math.max(0, range), 250_000) + 1;
+    const rows = Array.from({ length: count }, (_, offset) => {
+      const adv = startAdv + offset;
+      const display = offset === Math.min(18342, count - 1) ? [...targets][0] ?? 123456 : (123000 + offset) % 1_000_000;
+      const row: TidRow = { adv, tid: display & 0xffff, sid: (display * 17) & 0xffff, tsv: (display ^ (display * 17)) & 0xfff, display, elapsedMs: offset * 16 };
+      if (measuredAt !== undefined) row.arrivalAt = measuredAt + offset * 16;
+      return row;
+    });
+    return { rows, targets, matches: rows.filter((row) => targets.has(row.display)).map((row) => row.adv) };
+  }
   private computeTid(runId: string, round: number) {
-    const rng = new Xorshift128(this.tidSeed[0], this.tidSeed[1]);
-    const rows: TidRow[] = [];
-    let t = 0;
-    const targets = new Set(this.tid.targets);
-    const matches: number[] = [];
-    for (let a = 0; a < this.tid.range; a++) {
-      const v = rng.next();
-      let row = tidRowFrom(v, a, t);
-      // 样例：保证目标池中第一项在搜索范围内命中，方便演示
-      if (a === 18342) row = { ...row, display: this.tid.targets[0] ?? row.display };
-      if (targets.has(row.display)) matches.push(a);
-      rows.push(row);
-      t += munchlaxIntervalMs(a) / 16;
-    }
-    this.tidTables.set(`${runId}:${round}`, { runId, round, rows, targets, matches });
+    const table = this.fixedTidRows(this.tid.range, new Set(this.tid.targets));
+    this.tidTables.set(`${runId}:${round}`, { runId, round, ...table });
   }
   private generateTidTable(query: Commands['tid.table.generate']['req']) {
-    if (query.range > 250_000) throw new Error('样例 ID 表最多生成 250,000 帧。');
-    const rng = new Xorshift128(query.seed0, query.seed1);
-    const rows: TidRow[] = [];
-    const targets = new Set(query.targets ?? []);
-    const matches: number[] = [];
-    let elapsed = 0;
-    for (let adv = 0; adv <= query.range; adv++) {
-      const row = tidRowFrom(rng.next(), adv, elapsed);
-      if (adv < (query.adv ?? 0)) row.elapsedMs = null;
-      else {
-        if (query.measuredAt !== undefined) row.arrivalAt = query.measuredAt + elapsed;
-        elapsed += munchlaxIntervalMs(adv) / 16;
-      }
-      if (targets.has(row.display)) matches.push(adv);
-      rows.push(row);
-    }
     const tableId = 'T' + rid();
+    const table = this.fixedTidRows(query.range, new Set(query.targets ?? []), query.measuredAt, query.adv ?? 0);
     this.independentTables.clear();
-    this.independentTables.set(tableId, { rows, targets });
-    return { tableId, total: rows.length, matches, matchCount: matches.length, targetAdv: matches[0] };
+    this.independentTables.set(tableId, table);
+    return { tableId, total: table.rows.length, matches: table.matches, matchCount: table.matches.length, targetAdv: table.matches[0] };
   }
   private pageTidTable(query: Commands['tid.rows']['req']) {
     const saved = query.tableId ? this.independentTables.get(query.tableId) : this.tidTables.get(`${query.runId}:${query.round}`);
@@ -1509,71 +1273,16 @@ export class SampleBackend implements Backend {
   private startTidRun(runId: string) {
     this.run = { runId, kind: 'tid', round: 1, phase: 'idle', startPoint: this.tid.start, summary: null as never };
     this.emit({ type: 'run.started', runId, kind: 'tid', startPoint: this.tid.start, loop: this.tid.loop, startedAt: Date.now() });
-    this.tidRound(1, true);
-  }
-  private tidRound(round: number, fresh: boolean) {
-    if (!this.run) return;
-    this.run.round = round;
-    this.beginRound(this.newRound(round, 'tid', 0, this.tid.delay, 0));
-    this.log('tid', `第 ${round} 轮开始：delay ${this.tid.delay}`);
-    const steps: Array<[Phase, number, () => void]> = [];
-    if (fresh) steps.push(['seedScript', 1500, () => this.log('script', `运行 ${this.tid.scripts.seed}`)]);
-    steps.push(['capture', 3000, () => {
-      let done = 0;
-      const id = this.every(45, () => {
-        done = Math.min(64, done + 1);
-        this.emit({ type: 'capture.progress', done, total: 64, mode: 'tid' });
-        if (done >= 64) { clearInterval(id); this.tickers.delete(id); }
-      });
-    }]);
-    steps.push(['search', 800, () => {
-      this.recordRecentSeed(this.tidSeed, 'tid');
-      this.updateRound({ seed0: this.tidSeed[0], seed1: this.tidSeed[1] });
-      if (this.run) this.computeTid(this.run.runId, round);
-      this.tl('result', 'TID/SID Seed 捕获成功', { Seed0: this.tidSeed[0], Seed1: this.tidSeed[1] });
-    }]);
-    steps.push(['waitTrigger', 0, () => this.tidWait(round)]);
-    const go = (i: number) => {
-      if (!this.run || this.run.stopping || i >= steps.length) return;
-      const [ph, ms, fn] = steps[i];
-      this.setPhase(ph);
-      fn();
-      this.after(ms, () => go(i + 1));
-    };
-    go(0);
-  }
-  private tidWait(round: number) {
-    if (!this.run) return;
-    const table = this.tidTables.get(`${this.run.runId}:${round}`);
-    if (!table) return;
-    const target = table.matches[0] ?? Math.min(18342, table.rows.length - 1);
-    const row = table.rows[target];
-    this.emit({ type: 'tid.rows', runId: this.run.runId, round, total: table.rows.length, matches: table.matches });
-    this.updateRound({ lockedAdv: target, candidateCount: table.matches.length });
-    this.tl('result', `命中 ${table.matches.length} 个目标，选择最早的 ${tid6(row.display)}（Adv ${fmtInt(target)}）`, { 'Display TID': tid6(row.display), Adv: target });
-    const cur = target - this.tid.delay - 1460;
-    this.startProgress(0, cur, target, this.tid.delay, 0, 8.4, () => {
-      if (!this.run) return;
-      this.emit({ type: 'progress.clear', runId: this.run.runId });
-      this.setPhase('naming');
-      this.log('script', `到达触发帧 ${fmtInt(target - this.tid.delay)}，运行 ${this.tid.scripts.naming}`);
-      this.after(3200, () => {
-        if (!this.run) return;
-        const result: NamingResult = { runId: this.run.runId, round, status: 'done', targetTid: row.display, targetAdv: target, triggerAdv: target - this.tid.delay, actualAdv: target - this.tid.delay + 1, waitedMs: 174000 };
-        this.emit({ type: 'naming.result', result });
-        this.updateRound({ outcome: 'named', endedAt: Date.now() });
-        this.tl('result', `取名脚本执行完毕：在 Adv ${fmtInt(result.actualAdv)} 触发（计划 ${fmtInt(result.triggerAdv)}）`);
-        this.finishRun({
-          runId: this.run.runId, round, phase: 'naming', code: 'completed', outcome: 'named', title: '取名脚本已执行完毕',
-          detail: `目标 ${tid6(row.display)} 的取名脚本已按计划触发，请在游戏中确认训练家卡片上的 ID。`,
-          evidence: [{ label: '触发帧', value: `${fmtInt(result.triggerAdv)}（实际 ${fmtInt(result.actualAdv)}）`, tone: 'good' }],
-          candidateIds: [], suggestions: [],
-        });
-      });
-    });
+    this.run.round = 1;
+    this.beginRound({ ...this.newRound(1, 'tid', 0, this.tid.delay, 0), seed0: this.tidSeed[0], seed1: this.tidSeed[1] });
+    this.setPhase('waitTrigger');
+    this.computeTid(runId, 1);
+    const table = this.tidTables.get(`${runId}:1`)!;
+    this.updateRound({ candidateCount: table.matches.length, lockedAdv: table.matches[0] ?? 0 });
+    this.emit({ type: 'tid.rows', runId, round: 1, total: table.rows.length, matches: table.matches });
   }
 
-  // ───────────── 场景 ─────────────
+  // ───────────── 场景回放 ─────────────
   applyScene(scene: SceneId) {
     this.clearRunTimers();
     this.run = null;
@@ -1584,235 +1293,102 @@ export class SampleBackend implements Backend {
     this.emit({ type: 'progress.clear', runId: '*' });
     const now = Date.now();
     if (scene === 'setup' || scene === 'fresh') {
+      if (scene === 'fresh') {
+        this.devices.video = { status: 'disconnected' };
+        this.devices.easycon = { status: 'disconnected' };
+        this.emit({ type: 'devices', devices: this.devices });
+      }
       this.refreshPreflight();
       return;
     }
     if (scene === 'tid' || scene === 'tidDone') {
       const runId = 'R7T2Q';
-      this.computeTid(runId, 2);
       this.run = { runId, kind: 'tid', round: 2, phase: 'waitTrigger', startPoint: 'script', summary: null as never };
-      this.emit({ type: 'run.started', runId, kind: 'tid', startPoint: 'script', loop: this.tid.loop, startedAt: now - 9 * 60000 });
+      this.emit({ type: 'run.started', runId, kind: 'tid', startPoint: 'script', loop: this.tid.loop, startedAt: now - 9 * 60_000 });
       this.run.round = 1;
-      const r1 = this.newRound(1, 'tid', 0, this.tid.delay, 0, now - 9 * 60000);
-      this.beginRound({ ...r1, outcome: 'missed', endedAt: now - 5 * 60000, seed0: '1B0F3C9A7E2D4410', seed1: '9C3E02B7A1D5F688', warnings: ['搜索范围内未命中目标'] });
-      this.tl('warn', '搜索范围 30 000 内未命中目标，重新测种', {}, now - 5 * 60000);
+      this.beginRound({ ...this.newRound(1, 'tid', 0, this.tid.delay, 0, now - 9 * 60_000), outcome: 'missed', endedAt: now - 5 * 60_000, seed0: '1B0F3C9A7E2D4410', seed1: '9C3E02B7A1D5F688', warnings: ['搜索范围内未命中目标'] });
       this.run.round = 2;
-      this.beginRound(this.newRound(2, 'tid', 0, this.tid.delay, 0, now - 5 * 60000 + 1000));
-      this.recordRecentSeed(this.tidSeed, 'tid');
-      this.tl('result', 'TID/SID Seed 捕获成功', { Seed0: this.tidSeed[0], Seed1: this.tidSeed[1] }, now - 3 * 60000);
-      this.updateRound({ seed0: this.tidSeed[0], seed1: this.tidSeed[1] });
+      this.computeTid(runId, 2);
+      this.beginRound({ ...this.newRound(2, 'tid', 0, this.tid.delay, 0, now - 5 * 60_000), seed0: this.tidSeed[0], seed1: this.tidSeed[1] });
       this.emit({ type: 'phase', runId, round: 2, phase: 'waitTrigger', label: PHASE_LABEL.waitTrigger });
-      if (scene === 'tid') this.tidWait(2);
-      else {
-        this.tidWait(2);
-        this.clearRunTimers();
-        const { rows, matches } = this.tidTables.get(`${runId}:2`)!;
-        const target = matches[0] ?? Math.min(18342, rows.length - 1);
-        const row = rows[target];
-        this.emit({ type: 'progress.clear', runId });
+      const table = this.tidTables.get(`${runId}:2`)!;
+      const target = table.matches[0] ?? 0;
+      this.updateRound({ lockedAdv: target, candidateCount: table.matches.length });
+      this.emit({ type: 'tid.rows', runId, round: 2, total: table.rows.length, matches: table.matches });
+      if (scene === 'tidDone') {
+        const row = table.rows[target];
         const result: NamingResult = { runId, round: 2, status: 'done', targetTid: row.display, targetAdv: target, triggerAdv: target - this.tid.delay, actualAdv: target - this.tid.delay + 1, waitedMs: 174300 };
         this.emit({ type: 'naming.result', result });
         this.updateRound({ outcome: 'named', endedAt: now });
-        this.tl('result', `取名脚本执行完毕：在 Adv ${fmtInt(result.actualAdv)} 触发（计划 ${fmtInt(result.triggerAdv)}）`);
-        this.finishRun({
-          runId, round: 2, phase: 'naming', code: 'completed', outcome: 'named', title: '取名脚本已执行完毕',
-          detail: `目标 ${tid6(row.display)} 的取名脚本已按计划触发，请在游戏中确认训练家卡片上的 ID。`,
-          evidence: [{ label: '触发帧', value: `${fmtInt(result.triggerAdv)}（实际 ${fmtInt(result.actualAdv)}）`, tone: 'good' }],
-          candidateIds: [], suggestions: [],
-        });
+        this.finishRun({ runId, round: 2, phase: 'naming', code: 'completed', outcome: 'named', title: '取名脚本已执行完毕', detail: '静态样例已完成取名回放。', evidence: [], candidateIds: [], suggestions: [] });
       }
       return;
     }
-    // 定点 / 御三家
     const starter = scene === 'starter';
-    if (starter) {
-      this.hunt = { ...this.hunt, target: { species: 387, groups: [{ shiny: 'either' }] }, starterAuto: true, starterDelaysBySpecies: { 387: { strategy: 'median', base: 66, nextEstimate: 67, window: 10 } } };
-    } else {
-      this.hunt = { ...this.hunt, target: { species: 493, groups: [{ shiny: 'star', natures: ['胆小'] }, { shiny: 'square', natures: ['内敛'] }] }, starterAuto: false, shinyThresholdSec: 5, delay: { strategy: 'median', base: 78, nextEstimate: 80, window: 10 }, scripts: { ...this.hunt.scripts, shiny: '阿尔宙斯.txt' } };
-    }
+    this.hunt = starter
+      ? { ...this.hunt, target: { species: 387, groups: [{ shiny: 'either' }] }, starterAuto: true }
+      : { ...this.hunt, target: { species: 493, groups: [{ shiny: 'star', natures: ['胆小'] }, { shiny: 'square', natures: ['内敛'] }] }, starterAuto: false, shinyThresholdSec: 5, scripts: { ...this.hunt.scripts, shiny: '阿尔宙斯.txt' } };
     const species = this.hunt.target.species;
     const kind: TaskKind = starter ? 'starter' : 'hunt';
     const runId = starter ? 'R5S8K' : 'R3M9A';
-    const t0 = now - 31 * 60000;
-    this.run = { runId, kind, round: 1, phase: 'idle', startPoint: 'script', summary: null as never };
+    const t0 = now - 31 * 60_000;
+    this.run = { runId, kind, round: 4, phase: 'idle', startPoint: 'script', summary: null as never };
     this.emit({ type: 'run.started', runId, kind, startPoint: 'script', loop: this.hunt.loop, startedAt: t0 });
-    const histOutcomes: RoundSummary['outcome'][] = starter ? ['starterMissed', 'notShiny', 'notShiny'] : ['notShiny', 'noCandidate', 'notShiny'];
-    const delays = starter ? [66, 66, 67] : [78, 79, 80];
-    for (let i = 0; i < 3; i++) {
-      const rd = i + 1;
-      this.run.round = rd;
-      const st = t0 + i * 9 * 60000;
-      const seed: [string, string] = [`${(0x5a17c3 + rd * 977).toString(16).toUpperCase()}0C9B3D2E1`.slice(0, 16).padEnd(16, '7'), `${(0x8e21d4 + rd * 131).toString(16).toUpperCase()}4F6A7B8C9`.slice(0, 16).padEnd(16, '3')];
-      this.beginRound({ ...this.newRound(rd, kind, species, delays[i], starter ? 0 : 36, st), seed0: seed[0], seed1: seed[1] });
-      this.run.phase = 'search';
-      const outcome = histOutcomes[i];
-      const cands = outcome === 'noCandidate' ? [] : this.genCandidates(seed, species, 18 + i * 3, 1200, { idx: 3 });
-      this.candidates.set(`${runId}:${rd}`, cands);
-      this.tl('phase', `第 ${rd} 轮开始，冻结 delay ${delays[i]}`, { delay: delays[i] }, st);
-      if (outcome === 'starterMissed') this.tl('warn', '错过选择时机：到达「要选哪一只？」时已超过目标帧，不选择精灵，重新测种', {}, st + 6 * 60000);
-      else if (outcome === 'noCandidate') this.tl('warn', '搜索范围内没有符合条件的候选', {}, st + 60000);
-      else this.tl('result', 'OCR 判闪：未出闪；反查得到实际 delay ' + (delays[i] + 1), { 实际delay: delays[i] + 1 }, st + 8 * 60000);
-      this.updateRound({ outcome, endedAt: st + 8.5 * 60000, candidateCount: cands.length, lockedAdv: cands[3]?.adv, actualDelay: outcome === 'notShiny' ? delays[i] + 1 : undefined, warnings: outcome === 'starterMissed' ? ['错过选择时机'] : [] });
-      this.log('hunt', `第 ${rd} 轮结束：${outcome === 'notShiny' ? '未出闪' : outcome === 'noCandidate' ? '无候选' : '错过选择时机'}`, outcome === 'notShiny' ? 'info' : 'warn', st + 8.5 * 60000);
+    for (let round = 1; round <= 3; round++) {
+      this.run.round = round;
+      const outcome: RoundSummary['outcome'] = round === 2 && !starter ? 'noCandidate' : round === 1 && starter ? 'starterMissed' : 'notShiny';
+      const summary = { ...this.newRound(round, kind, species, starter ? 66 : 78 + round - 1, starter ? 0 : 36, t0 + round * 9 * 60_000), outcome, endedAt: t0 + round * 9 * 60_000 + 8 * 60_000, warnings: outcome === 'starterMissed' ? ['错过选择时机'] : [] };
+      this.beginRound(summary);
+      const rows = outcome === 'noCandidate' ? [] : this.fixtureCandidates(species, 12 + round, 1200);
+      this.candidates.set(`${runId}:${round}`, rows);
+      this.updateRound({ candidateCount: rows.length, lockedAdv: rows[3]?.adv, actualDelay: outcome === 'notShiny' ? summary.frozen.delay + 1 : undefined });
     }
-    // 当前第 4 轮
-    const rd = 4;
-    this.run.round = rd;
-    const st = now - 4 * 60000;
-    const delay = starter ? 67 : 80;
-    const seed: [string, string] = ['E4C1A9077B2D53F0', '19A0BC77D3E2F481'];
-    this.recordRecentSeed(seed, starter ? 'starter' : 'hunt');
-    this.beginRound({ ...this.newRound(rd, kind, species, delay, starter ? 0 : 36, st), seed0: seed[0], seed1: seed[1] });
-    const cands = this.genCandidates(seed, species, 27, 2000, { idx: 5 });
-    this.candidates.set(`${runId}:${rd}`, cands);
-    const locked = cands[5];
-    this.updateRound({ candidateCount: cands.length, lockedAdv: locked.adv, researchCount: starter ? 0 : 1 });
-    this.tl('phase', `第 ${rd} 轮开始，冻结 delay ${delay}（中位数，样本 9 轮）`, { delay }, st);
-    this.tl('result', '捕获 Seed 成功', { Seed0: seed[0], Seed1: seed[1] }, st + 50000);
-    if (!starter) {
-      this.tl('warn', `校正后目标 Adv ${fmtInt(cands[2].adv)} 已不可达，同轮重新搜索`, {}, st + 110000);
-      this.tl('result', `重新搜索：锁定 Adv ${fmtInt(locked.adv)}`, { Adv: locked.adv }, st + 112000);
-    } else {
-      this.tl('result', `锁定 Adv ${fmtInt(locked.adv)}；已预留退出放大模式、OCR 确认与对话时间`, { Adv: locked.adv }, st + 60000);
-    }
-    this.emit({ type: 'target.locked', runId, round: rd, candidate: locked, researched: !starter });
-    this.emit({ type: 'delay.estimate', species, nextEstimate: delay + 1, reason: '第 3 轮反查新增样本' });
-    if (scene === 'waiting') {
-      this.setPhase('waitTrigger');
-      this.tl('result', `校正成功：当前 Adv ${fmtInt(locked.adv - 3100)}`, {}, st + 150000);
-      this.startProgress(0, locked.adv - 3100 + 410, locked.adv, delay, 36, 14, () => this.huntAfterTrigger(rd, species, kind));
+    this.run.round = 4;
+    const rows = this.fixtureCandidates(species, 12, 2000);
+    this.beginRound({ ...this.newRound(4, kind, species, starter ? 67 : 80, starter ? 0 : 36, now - 4 * 60_000), seed0: 'E4C1A9077B2D53F0', seed1: '19A0BC77D3E2F481' });
+    this.candidates.set(`${runId}:4`, rows);
+    this.updateRound({ candidateCount: rows.length, lockedAdv: rows[5].adv, researchCount: starter ? 0 : 1 });
+    this.emit({ type: 'target.locked', runId, round: 4, candidate: rows[5], researched: !starter });
+    if (scene === 'waiting') this.setPhase('waitTrigger');
+    else if (scene === 'guard') {
+      this.setPhase('reverse');
+      this.updateRound({ outcome: 'reverseGuard', endedAt: now });
+      this.finishRun({ runId, round: 4, phase: 'reverse', code: 'reverseGuard', title: '反查保护停机：唯一匹配个体是星闪', detail: '静态样例展示反查保护停机。', evidence: [], candidateIds: [rows[5].id], suggestions: [] });
     } else if (scene === 'starter') {
-      this.setPhase('starterDialog', 2, 4, '御三家对话推进 · 「博士……」');
-      this.startProgress(0, locked.adv - 900, locked.adv, delay, 0, 9, () => {
-        this.setPhase('ocr');
-        this.after(2400, () => {
-          this.updateRound({ outcome: 'unknown', endedAt: Date.now() });
-          this.finishRun({
-            runId, round: rd, phase: 'ocr', code: 'starterUnknown', title: '判定未知：未识别到战斗按钮',
-            detail: '「去吧/上吧」之后 8 秒内没有识别到战斗按钮，无法计算判闪间隔，程序已停机。', evidence: [{ label: '御三家战斗区域', value: '未识别' }],
-            candidateIds: [], suggestions: [{ label: '检查 OCR 区域', action: { kind: 'openOcr', region: 'starterBattle' } }],
-          });
-        });
-      });
-    } else if (scene === 'guard') {
-      this.run.phase = 'reverse';
-      this.tl('result', `校正成功：当前 Adv ${fmtInt(locked.adv - 3100)}`, {}, st + 150000);
-      this.tl('phase', `到达触发帧 ${fmtInt(locked.adv - delay - 36)}，运行 阿尔宙斯.txt`, {}, st + 200000);
-      this.tl('result', 'OCR 判闪：未出闪（间隔 4.71 秒 < 阈值 5.00 秒）', { 间隔: '4.71s', 阈值: '5.00s' }, st + 215000);
-      this.log('script', '运行 捕捉反查脚本.txt', 'info', st + 216000);
-      this.log('ocr', '性格=固执 个性=喜欢胡闹 能力值=173/161/130/129/135/146', 'info', st + 228000);
-      this.reverseGuardStop(rd, species);
+      this.setPhase('starterDialog', 2, 4, '御三家对话推进');
+      this.updateRound({ outcome: 'unknown', endedAt: now });
+      this.finishRun({ runId, round: 4, phase: 'starterDialog', code: 'starterUnknown', title: '判定未知：未识别到战斗按钮', detail: '静态样例展示御三家异常停机。', evidence: [], candidateIds: [], suggestions: [] });
     }
   }
 
   // ───────────── 定点数据（离线） ─────────────
   private staticGenerate(q: Commands['static.generate']['req']['query']) {
-    const jobId = 'J' + Math.random().toString(36).slice(2, 7);
-    const res = new CompactResults();
-    const ctx = { species: q.species, lead: q.lead, syncNature: q.syncNature };
-    const appliedProfile: AppliedStaticProfile = { version: q.profile?.version ?? 'BD', tid: q.profile?.tid ?? 12345,
-      sid: q.profile?.sid ?? 54321, pid: q.pid?.toUpperCase() };
-    this.staticJobs.set(jobId, { res, ctx, appliedProfile, done: false });
-    const rng = new Xorshift128(q.seed0, q.seed1);
-    rng.advance(q.initialAdv + q.offset);
-    const total = q.extraAdv + 1;
-    let i = 0;
-    const chunk = () => {
-      const job = this.staticJobs.get(jobId)!;
-      if (job.cancelled) {
-        job.done = true;
-        this.emit({ type: 'static.progress', jobId, scanned: i, range: total, matched: res.n, done: true, cancelled: true });
-        return;
-      }
-      const end = Math.min(total, i + 40000);
-      for (; i < end; i++) {
-        const sub = (rng.s[0] ^ rng.s[3]) >>> 0;
-        const row = makeRow(sub, q.initialAdv + i, ctx);
-        if ((!appliedProfile.pid || row.pid === appliedProfile.pid) && matchFilter(row, q.filter)) {
-          if (res.n >= 5_000_000) {
-            job.done = true;
-            const guidance = '请缩小帧范围或收紧筛选。';
-            this.emit({ type: 'static.progress', jobId, scanned: i + 1, range: total, matched: res.n, done: true,
-              error: '匹配结果超出上限', errorDetails: { code: 'STATIC_RESULT_CAP_EXCEEDED', limit: 5_000_000, guidance } });
-            return;
-          }
-          res.push(q.initialAdv + i, sub);
-        }
-        rng.next();
-      }
-      const done = i >= total;
-      job.done = done;
-      this.emit({ type: 'static.progress', jobId, scanned: i, range: total, matched: res.n, done, ...(done && { appliedProfile }) });
-      if (!done) setTimeout(chunk, 16);
-    };
-    setTimeout(chunk, 0);
+    const jobId = 'J' + rid();
+    const profile: AppliedStaticProfile = { version: q.profile?.version ?? 'BD', tid: q.profile?.tid ?? 12345, sid: q.profile?.sid ?? 54321, pid: q.pid?.toUpperCase() };
+    const rows = this.fixtureCandidates(q.species, Math.min(64, q.extraAdv + 1), q.initialAdv + q.offset).map(({ id: _id, tags: _tags, ...row }) => row as StaticRow);
+    this.staticJobs.set(jobId, { rows, appliedProfile: profile, done: true });
+    this.emit({ type: 'static.progress', jobId, scanned: rows.length, range: q.extraAdv + 1, matched: rows.length, done: true, appliedProfile: profile });
     return jobId;
-  }
-  private rowAt(job: { res: CompactResults; ctx: any }, i: number): StaticRow {
-    const row = makeRow(job.res.sub[i], job.res.adv[i], job.ctx);
-    return { ...row, stats: calcStats(row.species, speciesById.get(row.species)?.level ?? 50, row.ivs, row.nature) ?? undefined };
   }
   private staticPage(jobId: string, offset: number, limit: number, sort?: { key: string; dir: 1 | -1 }, findPrefix?: string) {
     const job = this.staticJobs.get(jobId);
     if (!job) return { jobId, total: 0, scanned: 0, rows: [], offset };
-    const n = job.res.n;
-    let order: Uint32Array | null = null;
-    if (sort && sort.key !== 'adv') {
-      const k = `${sort.key}:${sort.dir}:${n}`;
-      if (job.sortKey !== k) {
-        const keys = new Float64Array(n);
-        const strs: string[] = [];
-        for (let i = 0; i < n; i++) {
-          const r = this.rowAt(job, i) as any;
-          const v = sort.key === 'ivsum' ? r.ivs.reduce((a: number, b: number) => a + b, 0) : sort.key.startsWith('iv') ? r.ivs[+sort.key.slice(2)] : sort.key === 'shiny' ? { none: 0, star: 1, square: 2 }[r.shiny as string] : r[sort.key];
-          if (typeof v === 'number') keys[i] = v;
-          else strs[i] = String(v);
-        }
-        const idx = new Uint32Array(n).map((_, i) => i);
-        const arr = Array.from(idx);
-        arr.sort((a, b) => (strs.length ? (strs[a] ?? '').localeCompare(strs[b] ?? '', 'zh') : keys[a] - keys[b]) * sort.dir || job.res.adv[a] - job.res.adv[b]);
-        job.sortIdx = Uint32Array.from(arr);
-        job.sortKey = k;
-      }
-      order = job.sortIdx!;
-    } else if (sort?.dir === -1) {
-      order = new Uint32Array(n).map((_, i) => n - 1 - i);
+    let rows = [...job.rows];
+    if (sort) {
+      const value = (row: StaticRow) => sort.key === 'ivsum' ? row.ivs.reduce((a, b) => a + b, 0) : sort.key.startsWith('iv') ? row.ivs[+sort.key.slice(2)] : (row as any)[sort.key];
+      rows.sort((a, b) => (value(a) > value(b) ? 1 : value(a) < value(b) ? -1 : a.adv - b.adv) * sort.dir);
     }
-    const at = (i: number) => (order ? order[i] : i);
-    let foundIndex: number | undefined;
-    if (findPrefix) {
-      for (let i = 0; i < n; i++) {
-        const r = this.rowAt(job, at(i));
-        if (String(r.adv).startsWith(findPrefix) || r.pid.startsWith(findPrefix.toUpperCase()) || r.ec.startsWith(findPrefix.toUpperCase())) {
-          foundIndex = i;
-          break;
-        }
-      }
-    }
-    const rows: StaticRow[] = [];
-    for (let i = offset; i < Math.min(n, offset + limit); i++) rows.push(this.rowAt(job, at(i)));
-    return { jobId, total: n, scanned: n, rows, offset, foundIndex, appliedProfile: job.appliedProfile };
+    const foundIndex = findPrefix ? rows.findIndex((row) => String(row.adv).startsWith(findPrefix) || row.pid.startsWith(findPrefix.toUpperCase())) : undefined;
+    return { jobId, total: rows.length, scanned: rows.length, rows: rows.slice(offset, offset + limit), offset, foundIndex, appliedProfile: job.appliedProfile };
   }
   private staticExport(jobId: string, format: 'csv' | 'txt') {
-    const job = this.staticJobs.get(jobId)!;
+    const job = this.staticJobs.get(jobId);
+    if (!job) return { path: '', rows: 0 };
     const sep = format === 'csv' ? ',' : '\t';
-    const head = ['Adv', '异色', '性格', '个性', 'HP', '攻击', '防御', '特攻', '特防', '速度', '特性', '性别', 'EC', 'PID', '身高', '体重'];
-    const lines = [head.join(sep)];
-    for (let i = 0; i < job.res.n; i++) {
-      const r = this.rowAt(job, i);
-      lines.push([r.adv, r.shiny === 'none' ? '' : r.shiny === 'star' ? '星闪' : '方闪', r.nature, r.characteristic, ...r.ivs, r.ability, r.gender === 'male' ? '♂' : r.gender === 'female' ? '♀' : '-', r.ec, r.pid, r.height, r.weight].join(sep));
-    }
-    const text = lines.join('\r\n');
-    const name = `定点候选_${spName(job.ctx.species)}_${job.res.n}条.${format}`;
-    // 样例实现：浏览器下载；真实后端弹系统保存框
-    const blob = new Blob(['\ufeff' + text], { type: 'text/plain;charset=utf-8' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = name;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-    (window as any).__lastExport = { name, rows: job.res.n, bytes: text.length, head: lines.slice(0, 3) };
-    return { path: name, rows: job.res.n };
+    const lines = [['Adv', '异色', '性格', '个性', 'HP', '攻击', '防御', '特攻', '特防', '速度', '特性', '性别', 'EC', 'PID', '身高', '体重'].join(sep), ...job.rows.map((row) => [row.adv, row.shiny, row.nature, row.characteristic, ...row.ivs, row.ability, row.gender, row.ec, row.pid, row.height, row.weight].join(sep))];
+    const path = `定点候选_${spName(job.rows[0]?.species ?? 0)}_${job.rows.length}条.${format}`;
+    downloadText(path, lines.join('\r\n'));
+    return { path, rows: job.rows.length };
   }
 
   // ───────────── 手动测种 ─────────────
@@ -1820,46 +1396,29 @@ export class SampleBackend implements Backend {
     if (this.manualRunning) throw new Error('测种已在进行中');
     if (!test) this.toggleManualLive(false);
     const total = mode === 'tid' ? 64 : mode === 'correction' ? 20 : 40;
-    let done = 0;
-    this.emit({ type: 'capture.progress', done, total, mode, test });
-    const id = window.setInterval(() => {
-      this.emit({ type: 'capture.progress', done: ++done, total, mode, test });
-      if (done < total) return;
-      clearInterval(id);
+    this.emit({ type: 'capture.progress', done: 0, total, mode, test });
+    const id = this.after(120, () => {
       this.manualRunning = null;
       const [seed0, seed1] = seedPair ?? ['52894F4C57C832DD', 'FB09215F46310E06'];
       const adv = mode === 'correction' ? 48213 : 0;
       const measuredAt = Date.now();
-      if (test || mode !== 'correction') this.recordRecentSeed([seed0, seed1], test ? 'probe' : 'manual');
+      this.recordRecentSeed([seed0, seed1], test ? 'probe' : 'manual');
+      this.emit({ type: 'capture.progress', done: total, total, mode, test });
       this.emit({ type: 'capture.result', mode, test, ok: true, seed0, seed1, adv, measuredAt, message: mode === 'correction' ? `校正成功：当前 Adv ${fmtInt(adv)}` : '捕获成功' });
-      if (test) return;
-      this.accepted = { mode, seed0, seed1, adv, measuredAt };
-      this.toggleManualLive(true);
-    }, 80);
+      if (!test) { this.accepted = { mode, seed0, seed1, adv, measuredAt }; this.toggleManualLive(true); }
+    });
     this.manualRunning = { id, mode, test };
   }
-  // SPEC-15: 样例与桌面一致，手动校正锚点和最近测种成功分别保留。
   private recordRecentSeed([seed0, seed1]: [string, string], source: LastSuccessfulSeed['source']) {
     this.lastSuccessfulSeed = { seed0, seed1, source };
     this.lastSeed = [seed0, seed1];
     this.emit({ type: 'capture.lastSuccessfulSeed', lastSuccessfulSeed: this.lastSuccessfulSeed });
   }
   private toggleManualLive(active: boolean) {
-    clearInterval(this.liveTicker);
-    this.manualLive = active;
-    if (!this.accepted) { this.manualLive = false; return; }
-    const started = this.accepted;
-    const update = () => {
-      const adv = started.adv + Math.floor((Date.now() - started.measuredAt) * 0.012);
-      const rng = new Xorshift128(started.seed0, started.seed1);
-      for (let i = 0; i < adv; i++) rng.next();
-      const hex = (value: number) => value.toString(16).padStart(8, '0').toUpperCase();
-      const [a, b, c, d] = Array.from(rng.s, hex);
-      this.emit({ type: 'capture.live', ...started, adv, seed0: a + b, seed1: c + d, active });
-    };
-    update();
-    if (active) this.liveTicker = window.setInterval(update, 200);
+    this.manualLive = active && !!this.accepted;
+    if (this.accepted) this.emit({ type: 'capture.live', ...this.accepted, active: this.manualLive });
   }
+
   private changeUpdate(status: Commands['app.getUpdateStatus']['res']) {
     this.updateStatus = status;
     this.emit({ type: 'app.updateStatus', status });
@@ -1871,50 +1430,13 @@ export class SampleBackend implements Backend {
     this.emit({ type: 'script.state', state: { ...this.script } });
   }
   private runScript(path: string, text: string) {
+    // 中文注释：脚本由桌面后端执行，浏览器样例只展示固定状态，不解释指令。
     this.scriptLines = text.split('\n');
     this.setKeyboard(false);
     this.devices.easycon.busyBy = 'editor';
     this.emit({ type: 'devices', devices: { ...this.devices } });
     this.log('script', `开始运行 ${path}`);
-    let line = 0;
-    let waitLeft = 0;
-    let loopI = 1;
-    this.setScript({ status: 'running', canPause: true, file: path, source: path, line: 1, action: undefined, waitLeftMs: undefined, loop: undefined, error: undefined });
-    const id = window.setInterval(() => {
-      if (this.script.status === 'paused' || this.script.status === 'pausing') return;
-      if (this.script.status !== 'running') {
-        clearInterval(id);
-        return;
-      }
-      if (waitLeft > 0) {
-        waitLeft = Math.max(0, waitLeft - 100);
-        this.setScript({ waitLeftMs: waitLeft });
-        return;
-      }
-      const lines = this.scriptLines;
-      while (line < lines.length && (!lines[line].trim() || lines[line].trim().startsWith('#'))) line++;
-      if (line >= lines.length) {
-        clearInterval(id);
-        this.setScript({ status: 'idle', action: '完成', waitLeftMs: undefined });
-        this.devices.easycon.busyBy = null;
-        this.emit({ type: 'devices', devices: { ...this.devices } });
-        this.log('script', `${path} 运行完成`);
-        return;
-      }
-      const src = lines[line].trim();
-      const m = src.match(/^WAIT\s+(\d+)/i);
-      if (m) waitLeft = +m[1];
-      if (/^NEXT/i.test(src) && loopI < 3) {
-        loopI++;
-        const back = lines.slice(0, line).map((l) => l.trim().toUpperCase()).lastIndexOf(lines.slice(0, line).map((l) => l.trim().toUpperCase()).reverse().find((l) => l.startsWith('FOR')) ?? '');
-        this.setScript({ line: line + 1, action: src, loop: { i: loopI, n: 3 } });
-        line = back + 1;
-        return;
-      }
-      if (/^PRINT/i.test(src)) this.log('script', src.replace(/^PRINT\s*/i, '').replace('{_次数}', '30'));
-      this.setScript({ line: line + 1, action: src, waitLeftMs: waitLeft || undefined });
-      line++;
-    }, 100);
+    this.setScript({ status: 'running', canPause: true, file: path, source: path, line: 1, action: '静态回放', waitLeftMs: undefined, loop: undefined, error: undefined });
   }
   private recordTimer = 0;
   private record(action: 'start' | 'pause' | 'resume' | 'stop') {

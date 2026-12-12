@@ -227,33 +227,32 @@ it('任务接管广播优先于迟到的启用响应，任务结束与重连不�
   }
 });
 
-it('脚本接管停用键盘，暂停等待冻结，无效草稿可修正后继续', async () => {
+it('脚本样例只回放状态，暂停和停止会保持租约一致', async () => {
   const backend = new SampleBackend();
   const events: BackendEvent[] = [];
   backend.subscribe((event) => events.push(event));
   const script = () => events.filter((event) => event.type === 'script.state').at(-1)?.state;
   const path = '我的/高级.txt';
-  const prefix = '$items = [1, 2]\nPRINT "native"\nA DOWN\nWAIT 20000\n';
+  const source = 'PRINT "native"\nA DOWN\nWAIT 20000\n';
+
   await request(backend, 'controller.setKeyboard', { enabled: true });
-  await request(backend, 'scripts.run', { path, text: prefix + 'PRINT "old"' });
-  expect(events).toContainEqual({ type: 'controller.keyboard', state: { enabled: false, available: true } });
-  await vi.advanceTimersByTimeAsync(500);
+  await request(backend, 'scripts.run', { path, text: source });
+  expect(script()).toMatchObject({ status: 'running', canPause: true, line: 1, source: path });
+  expect(events).toContainEqual(expect.objectContaining({ type: 'controller.keyboard', state: { enabled: false, available: true } }));
+  expect(backend.devices.easycon.busyBy).toBe('editor');
+
   await request(backend, 'scripts.pause', {});
   await vi.advanceTimersByTimeAsync(400);
-  expect(script()).toMatchObject({ status: 'paused', canPause: true, line: 4, source: path });
-  const remaining = script()?.waitLeftMs;
-  expect(remaining).toBeGreaterThan(0);
-  await vi.advanceTimersByTimeAsync(500);
-  expect(script()?.waitLeftMs).toBe(remaining);
-  await expect(request(backend, 'scripts.resume', { text: prefix + 'PRINT "new' })).resolves.toMatchObject({ ok: false, reason: expect.stringContaining('第 5 行') });
-  expect(script()).toMatchObject({ status: 'paused', waitLeftMs: remaining });
-  await expect(request(backend, 'scripts.resume', { text: prefix + 'PRINT "new"' })).resolves.toEqual({ ok: true });
-  await vi.advanceTimersByTimeAsync(21_000);
-  const output = events.flatMap((event) => event.type === 'log' && event.entry.source === 'script' ? [event.entry.text] : []);
-  expect(output.filter((text) => text === '"native"')).toHaveLength(1);
-  expect(output.filter((text) => text === '"new"')).toHaveLength(1);
-  expect(output).not.toContain('"old"');
-  await expect(request(backend, 'controller.getKeyboard', {})).resolves.toMatchObject({ enabled: false });
+  expect(script()).toMatchObject({ status: 'paused', canPause: true, line: 1, source: path });
+  await expect(request(backend, 'scripts.resume', { text: 'PRINT "invalid' })).resolves.toMatchObject({ ok: false });
+  expect(script()?.status).toBe('paused');
+  await expect(request(backend, 'scripts.resume', { text: source })).resolves.toEqual({ ok: true });
+  expect(script()?.status).toBe('running');
+
+  await request(backend, 'scripts.stop', {});
+  await vi.advanceTimersByTimeAsync(400);
+  expect(script()?.status).toBe('idle');
+  expect(backend.devices.easycon.busyBy).toBeNull();
 });
 
 it.each(['hunt', 'tid'] as const)('%s 接管和结束不会自动恢复键盘，Esc 可主动重新启用', async (kind) => {
@@ -371,4 +370,16 @@ it('清空轮次与候选分页后，可以读取下一次运行的新候选', a
   const { runId, round } = current[0];
   const page = await request(backend, 'records.candidates', { runId, round, offset: 0, limit: 5 });
   expect(page.rows).toHaveLength(5);
+});
+
+
+// 属性回归：任一浏览器场景都只回放固定事件，不能启动前端计时器或 RNG 推进。
+it.each(['setup', 'fresh', 'waiting', 'guard', 'starter', 'tid', 'tidDone'] as const)('场景回放保持无计时器不变量 %s', (scene) => {
+  const backend = new SampleBackend();
+  const events: BackendEvent[] = [];
+  backend.subscribe((event) => events.push(event));
+  backend.applyScene(scene);
+  expect(events.map((event) => event.type)).toContain('progress.clear');
+  expect(events.map((event) => event.type)).not.toContain('progress');
+  expect(backend['timers'].size).toBe(0);
 });

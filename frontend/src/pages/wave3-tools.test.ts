@@ -137,8 +137,14 @@ describe('SPEC-26 判闪校准', () => {
     expect(mode().props.checked).toBe(species === 25);
   });
 
-  it('SPEC-26 4 秒校准建议为 4.8 秒', () => {
-    expect(4000 / 1000 * 1.2).toBe(4.8);
+  it('SPEC-26 4 秒校准由真实页面响应展示 4.8 秒建议', async () => {
+    const { render, show } = await ocrPage([], { intervalMs: 4000 });
+    show('shiny');
+    await flush();
+    await button(render(), '校准闪光间隔')!.props.onClick();
+    expect(wire.request).toHaveBeenCalledWith('ocr.calibrateShiny', { frameId: 3, sourceId: '1', starter: false });
+    expect(text(render())).toContain('实测闪光间隔 4.000 秒');
+    expect(text(render())).toContain('建议判闪阈值 4.800 秒');
   });
 
   const cases = calibrationCases.flatMap((sample) => [false, true].map((manual) => ({ ...sample, manual })));
