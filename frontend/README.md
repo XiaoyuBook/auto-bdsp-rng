@@ -18,6 +18,8 @@ npm.cmd run dev      # http://127.0.0.1:5173/
 | `npm run shots` | 验收走查：用本机 Edge 无头浏览器走通关键情形，断言并截图到 `screenshots/`（需先 `npm run dev`；可用 `EDGE=` 指定浏览器路径） |
 | `npm run verify:r2` | 第二轮整改验收：条件组、Seed 配置新增/编辑与眼睛画布、搜索选择器、表单对齐、监看栏，截图到 `screenshots/r2/` |
 
+走查截图仅保留在本地或 CI 产物中，不纳入主线版本控制。历史完整快照可从 `archive/easycon` 分支恢复。
+
 ## 构建 Windows Tauri 桌面应用
 
 `tauri-shell` 的默认入口加载 `frontend/dist` 中内置的 React 页面，并连接 Rust 核心网关。干净检出后，在仓库根目录执行以下 PowerShell 命令。需要 MSVC 构建工具、Node.js/npm 和 WebView2 Runtime。
