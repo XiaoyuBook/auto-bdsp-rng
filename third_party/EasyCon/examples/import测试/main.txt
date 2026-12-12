@@ -1,3 +1,0 @@
-IMPORT "MATH.ecs"
-
-add 1,2
