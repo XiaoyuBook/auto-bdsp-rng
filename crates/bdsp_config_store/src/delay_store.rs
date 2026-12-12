@@ -165,10 +165,17 @@ impl DelayStore {
             .as_ref()
             .join("automation")
             .join("delay-samples-v1.json");
-        let mut document = atomic::read_json::<Document>(&path)?.unwrap_or_else(|| Document {
-            version: 1,
-            ..Document::default()
-        });
+        let mut document = atomic::read_json::<Document>(&path)
+            .map_err(|error| match error {
+                StoreError::Json(cause) => invalid(format!(
+                    "Delay 校准库损坏，请先备份原文件后重新配置：{cause}"
+                )),
+                other => other,
+            })?
+            .unwrap_or_else(|| Document {
+                version: 1,
+                ..Document::default()
+            });
         if document.version != 1 {
             return Err(invalid("不支持此 Delay 校准库版本。"));
         }

@@ -375,7 +375,10 @@ impl HuntConfig {
         if object.contains_key("starterDelay") {
             return Err(invalid("定点配置包含已退役字段 starterDelay，请先备份文件后重新配置。"));
         }
-        let mut config: Self = serde_json::from_value(value)?;
+        let mut config: Self = serde_json::from_value(value).map_err(|error| {
+            // SPEC-9C: 磁盘配置字段类型错误时必须保留原文件，并要求玩家备份后重新配置。
+            invalid(format!("定点配置字段类型或格式无效，请先备份原文件后重新配置：{error}"))
+        })?;
         config
             .starter_delays_by_species
             .retain(|id, _| STARTER_SPECIES.contains(id));
@@ -519,6 +522,46 @@ fn tid_targets<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<
         .collect()
 }
 
+// SPEC-9C: 磁盘持久化格式必须显式保存独立御三家阈值与物种 Delay 表。
+// IPC 请求和前端草稿仍通过 HuntConfig::normalize 使用合法默认值，只有已有文件走此预检。
+fn validate_persisted_hunt_format(value: &Value) -> Result<(), StoreError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid("定点配置必须是对象，请先备份原文件后重新配置。"))?;
+    if object.contains_key("starterDelay") {
+        return Err(invalid("定点配置包含已退役字段 starterDelay，请先备份原文件后重新配置。"));
+    }
+    if let Some(value) = object.get("starterAuto")
+        && !value.is_boolean()
+    {
+        return Err(invalid("定点配置字段 starterAuto 类型无效，请先备份原文件后重新配置。"));
+    }
+    for field in ["shinyThresholdSec", "starterShinyThresholdSec"] {
+        if let Some(value) = object.get(field)
+            && value.as_f64().is_none_or(|number| !number.is_finite())
+        {
+            return Err(invalid(format!(
+                "定点配置字段 {field} 类型无效，请先备份原文件后重新配置。"
+            )));
+        }
+    }
+    if let Some(value) = object.get("starterDelaysBySpecies")
+        && !value.is_object()
+    {
+        return Err(invalid(
+            "定点配置字段 starterDelaysBySpecies 类型无效，请先备份原文件后重新配置。",
+        ));
+    }
+    for field in ["starterShinyThresholdSec", "starterDelaysBySpecies"] {
+        if !object.contains_key(field) {
+            return Err(invalid(format!(
+                "定点配置缺少现行字段 {field}，请先备份原文件后重新配置。"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_hunt_species(species: u32, starter: bool) -> Result<(), StoreError> {
     if !(1..=493).contains(&species) || (starter && !STARTER_SPECIES.contains(&species)) {
         return Err(invalid("Delay 配置的物种图鉴号无效。"));
@@ -616,11 +659,15 @@ impl ConfigStore {
             Ok(value) => value,
             // SPEC-9C: 损坏文件不得静默回退默认值，保留原件供玩家备份。
             Err(StoreError::Json(error)) => {
-                return Err(invalid(format!("定点配置损坏，请先备份文件后重新配置：{error}")))
+                return Err(invalid(format!("定点配置损坏，请先备份原文件后重新配置：{error}")))
             }
             Err(error) => return Err(error),
         };
-        value.map_or_else(|| Ok(HuntConfig::default()), HuntConfig::normalize)
+        let Some(value) = value else {
+            return Ok(HuntConfig::default());
+        };
+        validate_persisted_hunt_format(&value)?;
+        HuntConfig::normalize(value)
     }
 
     /// 保存定点页面配置并返回规范化结果。新提交的御三家修改按图鉴号合并。

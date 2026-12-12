@@ -166,16 +166,17 @@ impl CoreGateway {
         payload: Value,
     ) -> Result<Value, GatewayError> {
         match command {
-            "hunt.getConfig" => encode(self.hunt_config_wire(self.config.hunt().map_err(error)?)?),
+            // SPEC-9C: 配置文件拒绝时透出备份与重配提示，前端不得看到裸 Serde 错误。
+            "hunt.getConfig" => encode(self.hunt_config_wire(self.config.hunt().map_err(config_error)?)?),
             "hunt.saveConfig" => {
                 let _edit = self.automation.edit.lock().unwrap();
                 let mut store = ConfigStore::new(&self.config_dir);
                 let saved = if let Some(update) = payload.get("delayUpdate") {
                     store
                         .update_hunt_delay(decode(update.clone())?)
-                        .map_err(error)?
+                        .map_err(config_error)?
                 } else {
-                    self.save_hunt_request(&mut store, decode(payload)?)?
+                    self.save_hunt_request(&mut store, decode(payload).map_err(config_payload_error)?)?
                 };
                 let saved = self.hunt_config_wire(saved)?;
                 self.emit_current_delay(saved.target.species, saved.starter_auto, "strategy")?;
@@ -1018,6 +1019,31 @@ impl CoreGateway {
 
 fn error(cause: impl std::fmt::Display) -> GatewayError {
     GatewayError::from_error(cause)
+}
+
+fn config_error(cause: impl std::fmt::Display) -> GatewayError {
+    let message = cause.to_string();
+    GatewayError {
+        message: if message.contains("备份") && message.contains("重新配置") {
+            message
+        } else {
+            format!("定点配置读取失败，请先备份原文件后重新配置：{message}")
+        },
+        code: Some("CONFIG_INVALID".into()),
+        limit: None,
+        view_total: None,
+        guidance: Some("请备份原配置文件后重新配置，再重试。".into()),
+    }
+}
+
+fn config_payload_error(cause: GatewayError) -> GatewayError {
+    GatewayError {
+        message: format!("定点配置提交失败，请先备份原文件后重新配置：{}", cause.message),
+        code: Some("CONFIG_INVALID".into()),
+        limit: cause.limit,
+        view_total: cause.view_total,
+        guidance: Some("请备份原配置文件后重新配置，再重试。".into()),
+    }
 }
 
 fn effective_hunt_config(mut config: HuntConfig) -> HuntConfig {

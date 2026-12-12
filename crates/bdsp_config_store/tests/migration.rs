@@ -23,10 +23,52 @@ fn write_json(path: &Path, value: &Value) {
 }
 
 #[test]
+fn spec_9c_retired_and_partial_hunt_files_are_rejected_without_rewrite() {
+    let cases = [
+        json!({"starterAuto": false, "shinyThresholdSec": 3.5}),
+        json!({"starterAuto": true, "shinyThresholdSec": 4.0, "starterShinyThresholdSec": 5.0}),
+        json!({}),
+    ];
+    for original in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("automation/hunt.json");
+        write_json(&path, &original);
+        let before = fs::read(&path).unwrap();
+        let error = ConfigStore::new(dir.path()).hunt().unwrap_err().to_string();
+        assert!(error.contains("备份") && error.contains("重新配置"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
+fn spec_9c_rejects_json_field_type_variants_and_preserves_bytes() {
+    let fields = ["starterAuto", "shinyThresholdSec", "starterShinyThresholdSec", "starterDelaysBySpecies"];
+    let bad_values = [json!("bad"), json!([]), json!(null)];
+    for field in fields {
+        for bad in &bad_values {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("automation/hunt.json");
+            let mut original = json!({
+                "starterAuto": false,
+                "shinyThresholdSec": 4.0,
+                "starterShinyThresholdSec": 5.0,
+                "starterDelaysBySpecies": {}
+            });
+            original[field] = bad.clone();
+            write_json(&path, &original);
+            let before = fs::read(&path).unwrap();
+            let error = ConfigStore::new(dir.path()).hunt().unwrap_err().to_string();
+            assert!(error.contains("备份") && error.contains("重新配置"), "{field}={bad}: {error}");
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+}
+
+#[test]
 fn hunt_profile_defaults_round_trips_and_rejects_invalid_records() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("automation/hunt.json");
-    write_json(&path, &json!({"target":{"species":483,"groups":[{}]}}));
+    write_json(&path, &json!({"target":{"species":483,"groups":[{}]}, "starterShinyThresholdSec": 5.0, "starterDelaysBySpecies": {}}));
     let mut store = ConfigStore::new(dir.path());
     let old = serde_json::to_value(store.hunt().unwrap()).unwrap();
     assert_eq!(

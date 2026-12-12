@@ -60,7 +60,15 @@ export function HuntPage() {
       setCfg(config);
       setLoadError('');
       setSavedConfig(config);
-    }).catch((error: unknown) => { if (active) setLoadError(errorText(error)); });
+    }).catch((error: unknown) => {
+      if (active) {
+        const message = errorText(error);
+        // SPEC-9C: 配置文件无法安全读取时，提醒备份原文件并重新配置，避免玩家误以为已自动修复。
+        setLoadError(message.includes('备份') && message.includes('重新配置')
+          ? message
+          : `定点配置读取失败，请先备份原配置文件后重新配置：${message}`);
+      }
+    });
     return () => { active = false; };
   }, [connected, attempt]);
   if (!cfg && loadError) return <div className="page"><div className="callout warn" role="alert">{loadError}<button className="btn sm" onClick={() => { setLoadError(''); setAttempt((value) => value + 1); }}>重试</button></div></div>;
