@@ -24,6 +24,7 @@ use bdsp_rng::{
 use ecs_runtime::AdapterError;
 
 use crate::{
+    loop_policy::allows_next,
     ports::{
         AutomationContext, BlinkOverlayGuard, CaptureWireMode, NamingResultWire, NamingStatus,
         RunInfo, WorkflowEvent, WorkflowFailure,
@@ -168,14 +169,6 @@ impl TidRunner {
                 return finish(ctx, &key, result);
             }
         }
-    }
-}
-
-fn allows_next(mode: LoopMode, round: u32) -> bool {
-    match mode {
-        LoopMode::Once => false,
-        LoopMode::Count { count } => round < count,
-        LoopMode::Infinite => true,
     }
 }
 

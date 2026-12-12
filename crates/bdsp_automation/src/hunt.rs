@@ -21,9 +21,11 @@ use bdsp_actions::{
     video_hub::RectPx,
 };
 use bdsp_config_store::{
-    configs::{ConfigStore, HuntConfig, HuntCorrection, HuntDelay, LoopMode, StartPoint},
+    configs::{ConfigStore, HuntConfig, HuntCorrection, HuntDelay, StartPoint},
     delay_store::{DelayStore, DelayStrategy as StoreStrategy, MultiCandidatePolicy as StoreMultiCandidatePolicy},
 };
+#[cfg(test)]
+use bdsp_config_store::configs::LoopMode;
 use bdsp_ledger::{
     AbilityFilter, Candidate, CandidateColumns, CandidateRef, CandidateSource, CandidateTable,
     CandidateTag, DelayStrategy, EvidenceCompare, EvidenceItem, EvidenceTone, Gender, GenderFilter,
@@ -48,6 +50,7 @@ use bdsp_rng::{
 };
 
 use crate::{
+    loop_policy::allows_next,
     ports::{
         AutomationContext, BlinkOverlayGuard, CaptureWireMode, RunInfo, SearchSnapshotKind,
         SearchSnapshotWire, WorkflowEvent, WorkflowFailure,
@@ -235,10 +238,17 @@ pub struct HuntPreparation {
 }
 
 /// 定点配方。托管模式只替代撞闪步骤，测种和反查脚本仍随运行冻结。
+/// 托管配方的具体类型。配方只承载撞闪动作差异，轮次控制与停机保护仍由主流程统一处理。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManagedRecipe {
+    /// SPEC-08：御三家从 Adv=1 的新测种交接进入两段定拍。
+    Starter { species: u16 },
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HuntRecipe {
     Custom,
-    ManagedStarter { species: u16 },
+    Managed(ManagedRecipe),
 }
 
 /// 已冻结的运行配置。`new` 校验物种、起点、首轮 Delay 及配方必需的脚本。
@@ -266,7 +276,7 @@ impl HuntRunFrozen {
                 return Err(WorkflowFailure::script("御三家托管需要从新测种交接"));
             }
             StarterRecipe::new(species, prepared.first_round.delay)?;
-            HuntRecipe::ManagedStarter { species }
+            HuntRecipe::Managed(ManagedRecipe::Starter { species })
         } else {
             if !prepared.scripts.contains_key("shiny") {
                 return Err(WorkflowFailure::script("没有配置撞闪脚本"));
@@ -712,14 +722,6 @@ fn completed_battle(confirmed_not_shiny: bool) -> RoundFlow {
     ))
 }
 
-fn allows_next(mode: LoopMode, round: u32) -> bool {
-    match mode {
-        LoopMode::Once => false,
-        LoopMode::Count { count } => round < count,
-        LoopMode::Infinite => round < u32::MAX,
-    }
-}
-
 #[derive(Default)]
 struct HuntGuard {
     consecutive_capture_failures: u32,
@@ -1122,7 +1124,7 @@ impl HuntRound<'_, '_, '_> {
                 continue;
             }
             let attempt = self.with_judgment(|this, start_observing| match run.recipe {
-                HuntRecipe::ManagedStarter { species } => {
+                HuntRecipe::Managed(ManagedRecipe::Starter { species }) => {
                     this.phase(Phase::StarterDialog, "御三家对话推进")?;
                     let recipe = StarterRecipe::new(species, this.frozen.delay)?;
                     let target =

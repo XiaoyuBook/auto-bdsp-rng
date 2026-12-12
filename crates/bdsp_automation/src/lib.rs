@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod hunt;
+pub mod loop_policy;
 pub mod ports;
 pub mod preflight;
 pub mod scripts;

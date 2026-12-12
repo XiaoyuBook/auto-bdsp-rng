@@ -258,9 +258,10 @@ impl CoreGateway {
     fn hunt_config_wire(&self, mut config: HuntConfig) -> Result<HuntConfig, GatewayError> {
         let species = config.target.species;
         config.delay = self.estimate(species, false, pick_delay(&config, species, false))?;
+        // SPEC-9C: 已退役顶层 starterDelay，统一通过 starterDelaysBySpecies 返回当前物种御三家估算。
         if config.starter_auto {
             let delay = self.estimate(species, true, pick_delay(&config, species, true))?;
-            config.extra.insert("starterDelay".into(), encode(delay)?);
+            config.starter_delays_by_species.insert(species, delay);
         }
         Ok(config)
     }

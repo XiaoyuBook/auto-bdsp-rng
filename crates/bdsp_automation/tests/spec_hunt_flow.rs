@@ -327,7 +327,7 @@ fn template_must_fit_in_the_search_region_and_video() {
             },
         };
         for (kind, starter) in [(SeedKind::Normal, false), (SeedKind::Starter, true)] {
-            let config = HuntConfig::normalize(json!({"starterAuto":starter,"transitionReserve":1,"scripts":{"transition":"过场.txt"}})).unwrap();
+            let config = HuntConfig::normalize(json!({"starterAuto":starter,"starterShinyThresholdSec":5.5,"transitionReserve":1,"scripts":{"transition":"过场.txt"}})).unwrap();
             let result = hunt_preflight(&HuntPreflight {
                 request: &PreflightRequest::default(),
                 devices,

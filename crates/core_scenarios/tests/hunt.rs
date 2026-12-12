@@ -367,8 +367,8 @@ fn zoom_is_checked_only_before_starting_a_seed_script() {
                 })
             );
             let search = replay.event("search.snapshot", |e| e["snapshot"]["round"] == round);
-            assert_eq!(search["snapshot"]["seed0"], format!("{:016x}", seed.0));
-            assert_eq!(search["snapshot"]["seed1"], format!("{:016x}", seed.1));
+            assert_eq!(search["snapshot"]["seed0"], format!("{:016X}", seed.0));
+            assert_eq!(search["snapshot"]["seed1"], format!("{:016X}", seed.1));
             if start == "capture" && round == 1 {
                 assert_eq!(reads.load(Ordering::Relaxed), 0);
                 assert!(
