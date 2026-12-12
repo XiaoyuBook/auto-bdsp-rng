@@ -252,6 +252,99 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "本机 1080p 合成预览 30/60 FPS 五轮测试，请以 --release --ignored --nocapture 运行"]
+    fn benchmark_preview_1080p_30_60_fps_five_rounds() {
+        use std::time::{Duration, Instant};
+
+        #[cfg(windows)]
+        fn process_metrics() -> (u64, usize) {
+            use windows::Win32::System::{
+                ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+                Threading::{GetCurrentProcess, GetProcessTimes},
+            };
+            let process = unsafe { GetCurrentProcess() };
+            let mut creation = windows::Win32::Foundation::FILETIME::default();
+            let mut exit = windows::Win32::Foundation::FILETIME::default();
+            let mut kernel = windows::Win32::Foundation::FILETIME::default();
+            let mut user = windows::Win32::Foundation::FILETIME::default();
+            let cpu_100ns = unsafe {
+                GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user)
+                    .ok()
+                    .map(|_| {
+                        (u64::from(user.dwHighDateTime) << 32 | u64::from(user.dwLowDateTime))
+                            + (u64::from(kernel.dwHighDateTime) << 32
+                                | u64::from(kernel.dwLowDateTime))
+                    })
+                    .unwrap_or_default()
+            };
+            let mut counters = PROCESS_MEMORY_COUNTERS {
+                cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                ..Default::default()
+            };
+            let working_set = unsafe {
+                GetProcessMemoryInfo(
+                    process,
+                    &mut counters,
+                    std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                )
+                .ok()
+                .map(|_| counters.PeakWorkingSetSize)
+                .unwrap_or_default()
+            };
+            (cpu_100ns, working_set)
+        }
+
+        #[cfg(not(windows))]
+        fn process_metrics() -> (u64, usize) {
+            (0, 0)
+        }
+
+        let frame = sample_frame(PixelFormat::Bgra8, 1920, 1080);
+        for fps in [30_u32, 60] {
+            let mut deliveries = Vec::new();
+            let mut cpu_ms = Vec::new();
+            let mut peak_mb = Vec::new();
+            for round in 0..5 {
+                let (cpu_before, _) = process_metrics();
+                let started = Instant::now();
+                let duration = Duration::from_secs(2);
+                let period = Duration::from_secs_f64(1.0 / f64::from(fps));
+                let mut count = 0_u64;
+                let mut next = started;
+                while started.elapsed() < duration {
+                    if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                        std::thread::sleep(wait);
+                        continue;
+                    }
+                    let _ = std::hint::black_box(preview_jpeg(&frame, 80).unwrap());
+                    count += 1;
+                    next += period;
+                }
+                let elapsed = started.elapsed().as_secs_f64();
+                let (cpu_after, peak) = process_metrics();
+                deliveries.push(count as f64 / elapsed);
+                cpu_ms.push((cpu_after.saturating_sub(cpu_before)) as f64 / 10_000.0);
+                peak_mb.push(peak as f64 / (1024.0 * 1024.0));
+                println!(
+                    "preview fps={fps} round={} delivered_fps={:.2} cpu_ms={:.1} peak_working_set_mb={:.1}",
+                    round + 1,
+                    deliveries[round],
+                    cpu_ms[round],
+                    peak_mb[round]
+                );
+            }
+            let mut sorted = deliveries.clone();
+            sorted.sort_by(f64::total_cmp);
+            let median = sorted[2];
+            let min = sorted[0];
+            let max = sorted[4];
+            println!("preview fps={fps} delivered median={median:.2} range={min:.2}-{max:.2}");
+            println!("preview fps={fps} cpu_ms rounds={cpu_ms:?}");
+            println!("preview fps={fps} peak_mb rounds={peak_mb:?}");
+        }
+    }
+
+    #[test]
     #[ignore = "本机 1080p JPEG 编码耗时测试，请以 --release --ignored --nocapture 运行"]
     fn benchmark_preview_1080p() {
         use std::time::Instant;

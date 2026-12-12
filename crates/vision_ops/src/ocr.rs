@@ -401,6 +401,18 @@ impl OcrEngine for OrtPaddleOcrEngine {
     }
 }
 
+/// 将生产 OCR 输入从 RGBA 紧密转换为模型要求的 RGB，逐像素保留前三个通道。
+/// 输入已由裁剪路径校验尺寸，尺寸异常时返回推理错误而不静默截断。
+fn rgba_to_rgb(image: &RgbaImage) -> Result<image::RgbImage, OcrError> {
+    let rgb_bytes = image
+        .bytes()
+        .chunks_exact(4)
+        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+        .collect();
+    image::RgbImage::from_raw(image.width(), image.height(), rgb_bytes)
+        .ok_or_else(|| OcrError::Inference("输入图像尺寸无效".into()))
+}
+
 struct Sessions {
     backend: OcrBackend,
     rec: TextRecognitionPredictor,
@@ -440,16 +452,7 @@ impl Sessions {
         path: OcrPath,
         image: &RgbaImage,
     ) -> Result<(String, f64), OcrError> {
-        let rgb = image::RgbImage::from_raw(
-            image.width(),
-            image.height(),
-            image
-                .bytes()
-                .chunks_exact(4)
-                .flat_map(|p| [p[0], p[1], p[2]])
-                .collect(),
-        )
-        .ok_or_else(|| OcrError::Inference("输入图像尺寸无效".into()))?;
+        let rgb = rgba_to_rgb(image)?;
         match path {
             OcrPath::RecOnly => {
                 let result = self
@@ -500,6 +503,72 @@ impl Sessions {
                     return Err(OcrError::Unreadable);
                 }
                 Ok((text, weighted / len as f64))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pixel::{ImageView, PixelFormat, Plane, Rect};
+
+    /// 用确定性生成器覆盖尺寸、颜色、行填充和裁剪区域，验证生产 RGBA→RGB 路径逐字节等价。
+    #[test]
+    fn rgba_to_rgb_preserves_every_cropped_pixel() {
+        let mut state = 0x9e37_79b9_u32;
+        for width in 1..=9_u32 {
+            for height in 1..=7_u32 {
+                let stride = width as usize * 4 + 5;
+                let offset = 3;
+                let mut bytes = vec![0xA5; offset + stride * height as usize];
+                for y in 0..height {
+                    for x in 0..width {
+                        for channel in 0..4 {
+                            state = state
+                                .wrapping_mul(1_664_525)
+                                .wrapping_add(1_013_904_223);
+                            bytes[offset + y as usize * stride + x as usize * 4 + channel] =
+                                (state >> 24) as u8;
+                        }
+                    }
+                }
+                let view = ImageView::new(
+                    &bytes,
+                    width,
+                    height,
+                    PixelFormat::Rgba8,
+                    Plane { offset, stride },
+                    None,
+                )
+                .unwrap();
+                for y in 0..height {
+                    for x in 0..width {
+                        for crop_width in 1..=width - x {
+                            for crop_height in 1..=height - y {
+                                let cropped = view
+                                    .crop_rgba(Rect {
+                                        x,
+                                        y,
+                                        width: crop_width,
+                                        height: crop_height,
+                                    })
+                                    .unwrap();
+                                let rgb = rgba_to_rgb(&cropped).unwrap();
+                                let mut expected = Vec::new();
+                                for row in y..y + crop_height {
+                                    let row_start = offset + row as usize * stride + x as usize * 4;
+                                    for pixel in bytes[row_start..row_start + crop_width as usize * 4]
+                                        .chunks_exact(4)
+                                    {
+                                        expected.extend_from_slice(&pixel[..3]);
+                                    }
+                                }
+                                assert_eq!(rgb.as_raw(), &expected);
+                            }
+                        }
+                    }
+                }
             }
         }
     }

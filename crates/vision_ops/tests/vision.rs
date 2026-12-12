@@ -459,44 +459,70 @@ fn owned_ocr_submission_preserves_reading_and_measures_copy_savings() {
     let width = 1920;
     let height = 1080;
     let source = rgba(width, height, &vec![31; (width * height) as usize]);
-    let rounds = 4;
-    let started = Instant::now();
-    let mut baseline_bytes = 0usize;
-    for _ in 0..rounds {
-        let cloned = black_box(source.clone());
-        let rgb = image::RgbImage::from_raw(
+    let rounds = 5;
+    let mut baseline_samples = Vec::new();
+    let mut optimized_samples = Vec::new();
+    for round in 0..rounds {
+        let started = Instant::now();
+        let mut baseline_bytes = 0usize;
+        for _ in 0..8 {
+            let cloned = black_box(source.clone());
+            let rgb = image::RgbImage::from_raw(
+                width,
+                height,
+                cloned
+                    .bytes()
+                    .chunks_exact(4)
+                    .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+                    .collect(),
+            )
+            .unwrap();
+            baseline_bytes = baseline_bytes.wrapping_add(black_box(rgb).as_raw().len());
+        }
+        let baseline = started.elapsed();
+        baseline_samples.push(baseline.as_secs_f64() * 1000.0);
+
+        let started = Instant::now();
+        let mut optimized_bytes = 0usize;
+        for _ in 0..8 {
+            let rgb = image::RgbImage::from_raw(
+                width,
+                height,
+                source
+                    .bytes()
+                    .chunks_exact(4)
+                    .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+                    .collect(),
+            )
+            .unwrap();
+            optimized_bytes = optimized_bytes.wrapping_add(black_box(rgb).as_raw().len());
+        }
+        let optimized = started.elapsed();
+        optimized_samples.push(optimized.as_secs_f64() * 1000.0);
+        assert_eq!(baseline_bytes, optimized_bytes);
+        eprintln!(
+            "OCR 图像预处理 round={} {}x{}，旧 clone+RGBA→RGB {:.3}ms，owned RGBA→RGB {:.3}ms",
+            round + 1,
             width,
             height,
-            cloned
-                .bytes()
-                .chunks_exact(4)
-                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
-                .collect(),
-        )
-        .unwrap();
-        baseline_bytes = baseline_bytes.wrapping_add(black_box(rgb).as_raw().len());
+            baseline_samples[round],
+            optimized_samples[round]
+        );
     }
-    let baseline = started.elapsed();
-    let started = Instant::now();
-    let mut optimized_bytes = 0usize;
-    for _ in 0..rounds {
-        let rgb = image::RgbImage::from_raw(
-            width,
-            height,
-            source
-                .bytes()
-                .chunks_exact(4)
-                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
-                .collect(),
-        )
-        .unwrap();
-        optimized_bytes = optimized_bytes.wrapping_add(black_box(rgb).as_raw().len());
-    }
-    let optimized = started.elapsed();
-    assert_eq!(baseline_bytes, optimized_bytes);
+    let median = |samples: &mut Vec<f64>| {
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    };
+    let baseline_median = median(&mut baseline_samples);
+    let optimized_median = median(&mut optimized_samples);
     eprintln!(
-        "OCR 图像预处理实测 {}x{}，{} 次：旧 clone+RGBA→RGB {:?}，转移所有权后 RGBA→RGB {:?}",
-        width, height, rounds, baseline, optimized
+        "OCR 图像预处理中位数/范围：旧 {:.3}ms ({:.3}–{:.3})，owned {:.3}ms ({:.3}–{:.3})",
+        baseline_median,
+        baseline_samples[0],
+        baseline_samples[rounds - 1],
+        optimized_median,
+        optimized_samples[0],
+        optimized_samples[rounds - 1]
     );
 }
 #[test]
