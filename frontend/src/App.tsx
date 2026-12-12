@@ -27,7 +27,8 @@ import { clampMonitorWidth, createZoomCoalescer, monitorWidthBounds, type ZoomSh
 const desktopBackend = createDesktopBackend();
 // 开发浏览器才加载样例后端，生产入口保持桌面 IPC，避免样例代码进入发布依赖图。
 let sampleBackend: SampleBackend | null = null;
-if (typeof window !== 'undefined') {
+// 开发专用状态入口只在 Vite 开发模式暴露，正式构建不能把内部 store 挂到 window。
+if (import.meta.env.DEV && typeof window !== 'undefined') {
   (window as any).__store = { getState, setState };
 }
 
@@ -60,14 +61,14 @@ export function App() {
     let active = true;
     if (desktopBackend) {
       if (!secondary) setState(() => ({ nav: { page: 'static', seq: 0 } }));
-      let off: (() => void) | undefined;
+      let unsubscribe: (() => void) | undefined;
       try {
-        off = connectBackend(desktopBackend, { mainTauriWindow: !secondary && isTauri });
+        unsubscribe = connectBackend(desktopBackend, { mainTauriWindow: !secondary && isTauri });
       } catch (error) {
         setState(() => ({ runtimeError: error instanceof Error ? error.message : String(error) }));
       }
       setBooted(true);
-      return () => { active = false; off?.(); };
+      return () => { active = false; unsubscribe?.(); };
     }
     if (!import.meta.env.DEV) {
       // 生产浏览器没有桌面 IPC 时只显示入口空壳，不初始化开发样例后端。
@@ -79,7 +80,7 @@ export function App() {
       sampleBackend = new SampleBackend();
       (window as any).__backend = sampleBackend;
       (window as any).__store = { getState, setState };
-      const off = connectBackend(sampleBackend);
+      const unsubscribe = connectBackend(sampleBackend);
       const params = new URLSearchParams(location.search);
       const scene = secondary ? 'setup' : (params.get('scene') as SceneId) || 'setup';
       sampleBackend.boot(scene);
@@ -89,14 +90,14 @@ export function App() {
         else if (scene === 'tid' || scene === 'tidDone') setState(() => ({ nav: { page: 'tid', seq: 99 } }));
       }
       setBooted(true);
-      return off;
+      return unsubscribe;
     }).catch((error: unknown) => {
       if (active) {
         setState(() => ({ runtimeError: error instanceof Error ? error.message : String(error) }));
         setBooted(true);
       }
     });
-    return () => { active = false; };
+    return () => { active = false; sampleBackend = null; };
   }, [secondary]);
   useEffect(() => {
     if (!booted || secondary) return;

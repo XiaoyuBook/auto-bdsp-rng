@@ -1,6 +1,6 @@
 // 校验前端运行所需的静态资源。字体、图标与宝可梦图标与仓库 docs/assets 相同，不重复入库：
 // 缺失时从 docs/assets 补齐；若前端被单独拷出，则仅给出提示，界面回退到系统字体/占位图标，不阻断启动。
-import { existsSync, mkdirSync, copyFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, copyFileSync, readdirSync, rmSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -39,14 +39,18 @@ if (!existsSync(spr) || readdirSync(spr).length === 0) {
   }
 }
 const devSample = process.argv.includes('--dev');
+const samplePublic = resolve(pub, 'sample');
 if (devSample) {
   const sample = resolve(root, 'sample-assets');
-  const samplePublic = resolve(pub, 'sample');
   if (existsSync(sample)) {
     mkdirSync(samplePublic, { recursive: true });
     for (const file of readdirSync(sample)) copyFileSync(resolve(sample, file), resolve(samplePublic, file));
     console.log('[assets] 已补齐开发样例资源');
   }
+} else if (existsSync(samplePublic)) {
+  // 正式构建前清理开发样例，避免 dev -> build 顺序把样例带入 dist。
+  rmSync(samplePublic, { recursive: true, force: true });
+  console.log('[assets] 已清理开发样例资源');
 }
 
 if (!missing) console.log('[assets] 静态资源就绪');
