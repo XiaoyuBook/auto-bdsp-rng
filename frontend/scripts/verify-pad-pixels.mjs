@@ -17,12 +17,41 @@ try {
     if (file !== 'index.html' && !assets.some(name => file === `assets/${name}`)) return route.abort();
     return route.fulfill({ path: fileURLToPath(new URL(file, dist)) });
   });
+  // 生产构建不暴露内部 store。测试通过最小 Tauri 事件桥驱动真实宿主连接路径，覆盖启用和待机两种状态。
+  await context.addInitScript(() => {
+    let receive;
+    const snapshot = {
+      sessionEpoch: 'pixel-check',
+      watermarks: {},
+      cursors: {},
+      snapshot: [
+        { type: 'hello', sample: false, version: 'pixel-check' },
+        { type: 'devices', devices: { video: { status: 'disconnected' }, easycon: { status: 'connected', port: 'pixel-check' }, cameras: [], ports: ['pixel-check'] } },
+        { type: 'controller.keyboard', state: { available: true, enabled: false } },
+      ],
+    };
+    window.__TAURI_INTERNALS__ = {
+      invoke(command) {
+        if (command === 'host_snapshot') return Promise.resolve(snapshot);
+        return Promise.resolve(null);
+      },
+    };
+    window.__TAURI__ = {
+      event: {
+        listen(_name, handler) {
+          receive = handler;
+          return Promise.resolve(() => { receive = undefined; });
+        },
+      },
+    };
+    window.__padSetKeyboard = (enabled) => receive?.({ payload: { type: 'controller.keyboard', state: { available: true, enabled } } });
+  });
   const page = await context.newPage();
   await page.goto('https://pad.test/#/pad');
   await page.getByTestId('pad-overlay').waitFor();
   const colors = [];
   for (const enabled of [true, false]) {
-    await page.evaluate(enabled => window.__store.setState(() => ({ controllerKeyboard: { available: true, enabled } })), enabled);
+    await page.evaluate(enabled => window.__padSetKeyboard(enabled), enabled);
     await page.locator(`[data-testid="pad-overlay"][data-active="${enabled}"]`).waitFor();
     const png = await page.screenshot({ omitBackground: true });
     const pixels = await page.evaluate(async data => {

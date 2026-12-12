@@ -1441,7 +1441,7 @@ mod tests {
         std::fs::create_dir_all(&store).unwrap();
         // SPEC-09: 历史路径可能仍存在、已删除或留空，六槽冻结与诊断不依赖它们。
         for legacy in [Some("deleted.txt"), Some("valid.txt"), None] {
-            let raw = json!({"transitionReserve":1, "scripts":{
+            let raw = json!({"starterShinyThresholdSec":5.0, "starterDelaysBySpecies":{}, "transitionReserve":1, "scripts":{
                 "seed":"valid.txt", "advance":"valid.txt", "shiny":"valid.txt",
                 "transition":"valid.txt", "reverse":"valid.txt", "escape":"missing.txt",
                 "sync_switch":legacy, "sync_shiny":legacy, "naming":"valid.txt"
