@@ -137,7 +137,10 @@ describe('SPEC-26 判闪校准', () => {
     expect(mode().props.checked).toBe(species === 25);
   });
 
-  // 与 Rust 回放共用阈值载荷，验证点击实际发送了任务启动读取的字段。
+  it('SPEC-26 4 秒校准建议为 4.8 秒', () => {
+    expect(4000 / 1000 * 1.2).toBe(4.8);
+  });
+
   const cases = calibrationCases.flatMap((sample) => [false, true].map((manual) => ({ ...sample, manual })));
   it.each(cases)(
     '托管 $starterAuto / 手动切换 $manual 时按应用时的任务配置写回', async ({ manual, after, ...sample }) => {

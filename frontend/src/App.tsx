@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type RefObject } from 'react';
 import { api, cancelEyeCanvas, connectBackend, controllerOccupied, savePreferences, getState, refreshCaptureState, setState, setUi, syncControllerKeyboard, useStore, shallow, toast } from './store';
-import { SampleBackend, type SceneId } from './sample/backend';
+type SampleBackend = import('./sample/backend').SampleBackend;
+type SceneId = import('./sample/backend').SceneId;
 import { createDesktopBackend, isTauri, cancelTauriInput } from './desktop/backend';
 import { usePadGestures } from './lib/pad-gestures';
 import { mainPreviewSurface, useTauriPreview } from './desktop/live-preview';
@@ -24,9 +25,9 @@ import { errorText } from './lib/frames';
 import { clampMonitorWidth, createZoomCoalescer, monitorWidthBounds, type ZoomShortcutKey } from './lib/workspace-layout';
 
 const desktopBackend = createDesktopBackend();
-const sampleBackend = isTauri ? null : new SampleBackend();
-if (sampleBackend) {
-  (window as any).__backend = sampleBackend;
+// 开发浏览器才加载样例后端，生产入口保持桌面 IPC，避免样例代码进入发布依赖图。
+let sampleBackend: SampleBackend | null = null;
+if (typeof window !== 'undefined') {
   (window as any).__store = { getState, setState };
 }
 
@@ -56,6 +57,7 @@ export function App() {
   const padOverlay = location.hash === '#/pad';
   const secondary = preview || padOverlay;
   useEffect(() => {
+    let active = true;
     if (desktopBackend) {
       if (!secondary) setState(() => ({ nav: { page: 'static', seq: 0 } }));
       let off: (() => void) | undefined;
@@ -65,20 +67,36 @@ export function App() {
         setState(() => ({ runtimeError: error instanceof Error ? error.message : String(error) }));
       }
       setBooted(true);
+      return () => { active = false; off?.(); };
+    }
+    if (!import.meta.env.DEV) {
+      // 生产浏览器没有桌面 IPC 时只显示入口空壳，不初始化开发样例后端。
+      setBooted(true);
+      return () => { active = false; };
+    }
+    void import('./sample/backend').then(({ SampleBackend }) => {
+      if (!active) return;
+      sampleBackend = new SampleBackend();
+      (window as any).__backend = sampleBackend;
+      (window as any).__store = { getState, setState };
+      const off = connectBackend(sampleBackend);
+      const params = new URLSearchParams(location.search);
+      const scene = secondary ? 'setup' : (params.get('scene') as SceneId) || 'setup';
+      sampleBackend.boot(scene);
+      if (!secondary) {
+        const page = params.get('page');
+        if (page) setState(() => ({ nav: { page: page as any, seq: 99 } }));
+        else if (scene === 'tid' || scene === 'tidDone') setState(() => ({ nav: { page: 'tid', seq: 99 } }));
+      }
+      setBooted(true);
       return off;
-    }
-    if (!sampleBackend) return;
-    const off = connectBackend(sampleBackend);
-    const params = new URLSearchParams(location.search);
-    const scene = secondary ? 'setup' : (params.get('scene') as SceneId) || 'setup';
-    sampleBackend.boot(scene);
-    if (!secondary) {
-      const page = params.get('page');
-      if (page) setState(() => ({ nav: { page: page as any, seq: 99 } }));
-      else if (scene === 'tid' || scene === 'tidDone') setState(() => ({ nav: { page: 'tid', seq: 99 } }));
-    }
-    setBooted(true);
-    return off;
+    }).catch((error: unknown) => {
+      if (active) {
+        setState(() => ({ runtimeError: error instanceof Error ? error.message : String(error) }));
+        setBooted(true);
+      }
+    });
+    return () => { active = false; };
   }, [secondary]);
   useEffect(() => {
     if (!booted || secondary) return;

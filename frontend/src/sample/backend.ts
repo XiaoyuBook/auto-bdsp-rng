@@ -41,13 +41,7 @@ export const SAMPLE_FRAME = { url: './sample/frame-cave.jpg', sourceWidth: 1920,
 /** 样例帧中眼睛模板所在位置（源像素） */
 const EYE_TEMPLATE: Rect = { x: 884, y: 426, w: 156, h: 63 };
 
-const PHASE_LABEL: Record<Phase, string> = {
-  idle: '空闲', seedScript: '运行测种脚本', capture: '捕获 Seed', search: '搜索目标', advance: '过帧',
-  transition: '过场', correction: '校正', reseed: '补救重测', waitTrigger: '等待触发帧', shiny: '撞闪',
-  ocr: 'OCR 判闪', reverse: '自动反查', escape: '逃跑续搜', starterDialog: '御三家对话推进', naming: '取名',
-  stopping: '正在停止',
-};
-export const phaseLabel = (p: Phase) => PHASE_LABEL[p];
+import { PHASE_LABEL } from '../lib/phase';
 
 const rid = () => 'R' + Date.now().toString(36).slice(-5).toUpperCase();
 

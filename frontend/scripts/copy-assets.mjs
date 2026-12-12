@@ -38,9 +38,15 @@ if (!existsSync(spr) || readdirSync(spr).length === 0) {
     console.log('[assets] 已补齐宝可梦图标');
   }
 }
-const ivCatalog = resolve(root, '..', 'data', 'pokefinder', 'iv-species-bdsp.json');
-if (existsSync(ivCatalog)) {
-  mkdirSync(resolve(pub, 'sample'), { recursive: true });
-  copyFileSync(ivCatalog, resolve(pub, 'sample', 'iv-species-bdsp.json'));
+const devSample = process.argv.includes('--dev');
+if (devSample) {
+  const sample = resolve(root, 'sample-assets');
+  const samplePublic = resolve(pub, 'sample');
+  if (existsSync(sample)) {
+    mkdirSync(samplePublic, { recursive: true });
+    for (const file of readdirSync(sample)) copyFileSync(resolve(sample, file), resolve(samplePublic, file));
+    console.log('[assets] 已补齐开发样例资源');
+  }
 }
+
 if (!missing) console.log('[assets] 静态资源就绪');

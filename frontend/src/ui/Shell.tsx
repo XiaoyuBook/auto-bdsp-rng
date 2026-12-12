@@ -11,7 +11,6 @@ import { JoyConPad } from './JoyConPad';
 import { usePadGestures } from '../lib/pad-gestures';
 import controllerDiagram from '../assets/vpad/controller_bg.png';
 import { fmtClock, fmtDuration, fmtInt, tid6 } from '../lib/format';
-import { phaseLabel } from '../sample/backend';
 import { spName } from '../data/game';
 import { isTauri } from '../desktop/backend';
 import { windowDragStart } from '../desktop/window-chrome';
@@ -1056,4 +1055,4 @@ export function CommandPalette() {
   );
 }
 
-export { SRC_LABEL, phaseLabel, spName, tid6 };
+export { SRC_LABEL, spName, tid6 };

@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "assets": "node scripts/copy-assets.mjs",
-    "dev": "node scripts/copy-assets.mjs && vite --host 127.0.0.1 --port 5173",
+    "dev": "node scripts/copy-assets.mjs --dev && vite --host 127.0.0.1 --port 5173",
     "build": "node scripts/copy-assets.mjs && tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
     "test": "vitest run",

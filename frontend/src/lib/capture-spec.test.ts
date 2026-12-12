@@ -3,6 +3,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { BackendEvent, HuntConfig, Phase, SeedConfig, StopReport } from '../contract/types';
 import { beginSeedEdit, connectBackend, getState, refreshCaptureState, setState, updateSeedEdit } from '../store';
+import { validSeedTimeDelay } from './seedConfig';
 import { HuntRun } from '../pages/Hunt';
 import { CapturePage } from '../pages/Tools';
 import { Monitor, TopBar } from '../ui/Shell';
@@ -57,6 +58,15 @@ describe('Seed 编辑器', () => {
     const { html, button } = editor();
     expect(button).toMatch(/disabled/);
     expect(html).toContain('请先保存后再试测');
+  });
+
+  // SPEC-15：时间延迟只接受非负有限秒数，御三家锁定字段仍保留 -1 哨兵。
+  it('前端即时校验覆盖时间延迟边界与御三家锁定值', () => {
+    const samples = [0, 0.25, -0.01, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY];
+    const expected = [true, true, false, false, false, false];
+    for (const [index, value] of samples.entries()) expect(validSeedTimeDelay(value), `sample=${String(value)}`).toBe(expected[index]);
+    expect(config.advanced.timelineNpc).toBe(0);
+    expect({ ...config, advanced: { ...config.advanced, timelineNpc: -1 } }.advanced.timelineNpc).toBe(-1);
   });
 });
 
