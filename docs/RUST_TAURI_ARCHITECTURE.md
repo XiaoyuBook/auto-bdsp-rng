@@ -1,7 +1,7 @@
 # Auto BDSP RNG 纯 Rust 内核 + Tauri 桌面架构与迁移设计规范
 
-- **修订日期** 2026-12-08
-- **目标架构** Windows 桌面版采用无头 Rust 工作区 `crates/`、Tauri 宿主 `tauri-shell/` 与现有 React 界面 `frontend/`。本次迁移保留已完成的界面与玩家入口，存档信息接入留待后续。
+- **修订日期** 2026-12-12
+- **目标架构** Windows 桌面版采用无头 Rust 工作区 `crates/`、Tauri 宿主 `tauri-shell/` 与现有 React 界面 `frontend/`。配置存储、玩家档案和托管配方已经接入现行 Rust/Tauri 入口。
 - **兼容目标** 玩家操作、按键时序、数值结果和停机条件以长期实机使用的 PySide6 版为基准；逐项确认后的玩家可见行为契约与变更定案统一以[行为规格基线](BEHAVIOR_SPEC.md)为准。通用的设备、视觉和脚本能力可供后续游戏复用。
 - 各项交付物、可并行工作和联调前置见[迁移开工与任务依赖表](#parallel-tasks)。
 
@@ -28,7 +28,7 @@
 4. **不内置任何眼睛模板 PNG**
    - 自定义流程和托管配方都由玩家在实时或定格画面中框选模板。首次进入御三家配置、或导入仅含 ROI 和阈值的旧配置时，引导完成截图后再启动。回放测试从记录的原始画面和框选坐标生成模板。
 5. **统一两大顶层自动化工作流（`Hunt` 与 `Tid`），不设独立第三工作流**
-   - 御三家全自动本质上属于自动定点的一种，区别仅在于测种/重开脚本与对话推进时序由软件托管固定。将其建模为 `Hunt` 工作流内的声明式配方 `HuntRecipe::Managed("bdsp-starter")`（与用户自由配脚本的 `HuntRecipe::Custom` 并列），为后续拓展阿尔宙斯、帝牙卢卡等全自动定点预留统一架构口。
+   - 御三家全自动本质上属于自动定点的一种，区别仅在于测种/重开脚本与对话推进时序由软件托管固定。`HuntRecipe::Managed(ManagedRecipe::Starter { species })` 与 `HuntRecipe::Custom` 并列，物种注册及托管能力集中在 `bdsp_automation::starter::ManagedRecipe`，公共运行器不再按物种散落分支。
 6. **原生伊机控（EasyCon）能力覆盖范围**
    - **第一档（全量内置）**：串口枚举与握手、全 14 键 + 8 向十字键 + 360° 双摇杆、停机强制归中、100×100 逻辑像素置顶状态浮窗 + 手柄图示改键 + 原生全局键盘控制、全语法统一可暂停/热修改 `.ecs` 脚本引擎、手动操作实时录制。
    - **第二档** 提供 `.IL` 图像和文字标签的结构化读写、试算与脚本执行。旧包按 §4.5 的方法编号、返回分数和位置执行。新增算子行为由显式扩展模式启用。可视化标签制作器留待后续。
@@ -261,8 +261,8 @@ flowchart TD
 
 - 管理 Project_Xs 兼容配置 `config_*.json` + 用户自截眼睛模板（未点保存前存于内存 `TemplateDraft` 草稿池供预览，点保存后按内容 `SHA-256` 落盘，切换丢弃草稿不脏盘）；
 - 管理 `regions-v1.json`（OCR 区域与 1080p 默认回退）、`static-presets.json`、`hunt.json`、`tid.json`、上次设备偏好及通知配置；
-- **Delay 样本库兼容** Tauri 仅读写当前数据目录的 `automation/delay-samples-v1.json`，不再自动读取旧版 QSettings 注册表。库中已有的旧版基线仍按物种保留，包含策略及参数、每轮候选、排除标记、观测时间、轮号与 `next_round_number`。`bdsp_config_store` 保留旧版 `delay_profiles_json` 的离线导入接口。[旧版存储入口](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/ui/auto_rng_panel.py#L3978) · [旧版序列化结构](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/automation/auto_rng/delay_profiles.py#L45)
-- **旧样本归属** 每个物种保存一份标记为“未分模式”的旧历史，作为该物种各模式的只读起点。各模式的新观测只追加到自己的 `(species_id, mode_key)` 桶，轮号从导入的下一轮接续。用同一份旧配置验证首次 Delay 相等、再次导入或中断重试均无重复、一个物种损坏时其余物种仍可用。清空运行历史独立于校准库。
+- **Delay 样本库兼容** Tauri 仅读写当前数据目录的 `automation/delay-samples-v1.json`，不再自动读取旧版 QSettings 注册表，也不再提供 `delay_profiles_json` 离线导入接口。当前文件中的 `legacy_baselines` 仍按物种保留，包含策略及参数、每轮候选、排除标记、观测时间、轮号与 `next_round_number`。不符合当前持久化格式的已有文件按 `SPEC-9C` 拒绝读取并保留原件，提示玩家备份后重新配置。[旧版存储入口（仅作归档对照）](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/ui/auto_rng_panel.py#L3978) · [旧版序列化结构（仅作归档对照）](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/automation/auto_rng/delay_profiles.py#L45)
+- **旧样本归属** 当前文件中每个物种的 `legacy_baselines` 标记为“未分模式”的旧历史，作为该物种各模式的只读起点。各模式的新观测只追加到自己的 `(species_id, mode_key)` 桶，轮号从文件记录的 `next_round_number` 接续。重新打开或重试不会重复写入，单个物种损坏时仍按文件校验规则拒绝并保留原件。清空运行历史独立于校准库。
 
 ---
 
@@ -314,7 +314,7 @@ flowchart TD
 
 1. **声明式配方驱动（`HuntRecipe`）**：
    - `HuntRecipe::Custom`：编排用户配置的测种、过帧、过场重测、撞闪、逃跑/重开 `.ecs` 脚本；
-   - `HuntRecipe::Managed("bdsp-starter")`：完整移植 `pyside6` `starter_flow.py` 实战逻辑——内置固定测种/重开脚本，采用**独立 `DialogObserver` 观察协程（HSV 白底对话框提取 + 简繁锚点词 `怎么回事 / 想还+博士 / 搞什么 / 要选哪`）与主协程 Project_Xs 时钟严格解耦**的设计，确保 OCR 推理耗时绝不阻塞两次关键时钟定拍按 `A`；启动前校验固定 `200` 帧窗口下的 `delay` 合法上界，按 `387 / 390 / 393` 自动生成选球确认动作。
+   - `HuntRecipe::Managed(ManagedRecipe::Starter { species })`：完整移植 `pyside6` `starter_flow.py` 实战逻辑。`ManagedRecipe` 在 `starter.rs` 集中注册 `387 / 390 / 393` 入口、固定测种/重开脚本、OCR 区域、起始帧、Delay 桶、准备时间和选球动作，采用**独立 `DialogObserver` 观察协程（HSV 白底对话框提取 + 简繁锚点词 `怎么回事 / 想还+博士 / 搞什么 / 要选哪`）与主协程 Project_Xs 时钟严格解耦**的设计，确保 OCR 推理耗时绝不阻塞两次关键时钟定拍按 `A`；启动前校验固定 `200` 帧窗口下的 `delay` 合法上界。
    - 两段倒计时任一归零时，已迟到超过 `150 ms` 就放弃本轮选球。回放同时覆盖准点按键和超时跳过。[御三家两段定拍的归档实现](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/automation/auto_rng/starter_flow.py#L277)
    - NPC=1 时从 `Adv=1` 交接，每眨推进 2 帧。在实际触发时间上检验 `19.190 s` 准备余量（`SPEC-08`）。
 2. **双层参数冻结契约（Two-Level Immutability）**：
@@ -387,7 +387,7 @@ npm.cmd --prefix frontend run build
    - 以玩家入口为单位保存可重跑的提取器和语言无关的回放数据。每例记录来源版本、入口与初始状态、配置、按顺序发生的输入、相对单调时间与单位、帧/设备应答、预期事件、按序副作用和终态。分别注明 PySide6 实机记录、归档代码输出和产品约定的来源。用同一输入回放 Rust，记录与预期的差异。
    - `bdsp_rng` 覆盖静态、御三家、漫游、ID、IV、八种 Delay 和 40/64/7/20 眨眼。普通校正加入提示窗落空后全范围找回、恰好命中第 1,000,000 帧的用例。
    - `ecs_runtime` 通过归档入口运行 `script/` 中的阿尔宙斯、冥王龙、御三家和取名脚本，对拍实际按键报文、等待时长与最终分支。
-   - `ecs_assets` 和 `bdsp_config_store` 使用 GB18030 脚本、原始 `.IL`、Project_Xs 配置及脱敏的 `QSettings` 数据。使用旧配置从玩家入口算出首次 Delay，供迁移后复算。
+   - `ecs_assets` 和 `bdsp_config_store` 使用 GB18030 脚本、原始 `.IL`、Project_Xs 配置及脱敏的历史 JSON 语料。QSettings 与旧版单阈值配置仅保留在 `crates/test_corpus/` 作为拒绝读取的回放反例，不再作为运行时导入来源。
 2. **使用真实数据验证边界**
    - 对 BGRA 使用带行尾填充的原始帧，对 YUY2 和 NV12 使用真实打包或分平面字节，验证行对齐、裁剪位置及 RGB/BGR 色彩顺序。
    - 图像匹配用录制帧独立对拍。涉及 OCR 的验收加载真实 ONNX 模型与游戏截图，覆盖红字笔记页、`66 -> 6` 掉位、Switch 缩放提示和御三家白底对话框。
@@ -409,7 +409,7 @@ B 组大窗口回放从 `hunt.start` 进入定点，覆盖 150 万与 500 万帧
 | :--- | :--- | :--- |
 | **A-core · 无头手柄** | 挂起串口写入，分别提交显式页内双按 `HOME`、同一键盘发送周期内的极短点击和跨周期点击，再在写入期间触发任务接管 | 页内调用保留每个边沿；虚拟键盘每个发送间隔采用各控件最后状态。接管后归中，旧队列不再发键。任务结束后显式启用才恢复 |
 | **A-win · Windows 宿主** | 打开手柄后切到外部编辑器，测试映射键、未映射键、跨窗口释放、待机和关闭 | 默认控制态 `L` 发 A，`P` 进入编辑器；待机与关闭后两者均可打字。活动态 `Esc` 关闭。输入积压后归中，不补发旧按键 |
-| **B. 自动定点（`Hunt`）** | 1. 满足归档判闪条件时停机并触发通知，单测覆盖两阶段各自的 OCR 超时<br>2. 未闪 -> 笔记页红字 OCR + 按 `RIGHT` 翻能力页六维 OCR -> 反查实际帧 -> 写入 `DelaySample` 与中途修改筛选条件均在下一轮生效 -> 重开循环<br>3. **`reverseGuard` 反查唯一闪保护**（计时漏判但面板反查唯一命中闪光 -> 原地紧急停机锁帧保留现场，绝不发重启键）<br>4. 普通校正失败切 `recapture_seed` 补救与连续 5 次失败熔断<br>5. 轮次间双帧确认检出 Switch 放大框 -> 双 `HOME` 自愈续跑<br>6. **御三家托管配方 `Managed("bdsp-starter")`** 双线程时钟定拍多轮闭环 | 串口发出的脚本按键时序、`RunLedger` 轮次账本、`RoundFrozen` 跨轮生效值、`StopReport` 结构化对比证据/锁帧快照与 `ControllerNeutral` 回执完全一致 |
+| **B. 自动定点（`Hunt`）** | 1. 满足归档判闪条件时停机并触发通知，单测覆盖两阶段各自的 OCR 超时<br>2. 未闪 -> 笔记页红字 OCR + 按 `RIGHT` 翻能力页六维 OCR -> 反查实际帧 -> 写入 `DelaySample` 与中途修改筛选条件均在下一轮生效 -> 重开循环<br>3. **`reverseGuard` 反查唯一闪保护**（计时漏判但面板反查唯一命中闪光 -> 原地紧急停机锁帧保留现场，绝不发重启键）<br>4. 普通校正失败切 `recapture_seed` 补救与连续 5 次失败熔断<br>5. 轮次间双帧确认检出 Switch 放大框 -> 双 `HOME` 自愈续跑<br>6. **御三家托管配方 `ManagedRecipe::Starter { species }`** 双线程时钟定拍多轮闭环 | 串口发出的脚本按键时序、`RunLedger` 轮次账本、`RoundFrozen` 跨轮生效值、`StopReport` 结构化对比证据/锁帧快照与 `ControllerNeutral` 回执完全一致 |
 | **C · 自动 TID** | 64 次眨眼按 §4.12 保活。用可控时钟分别让搜索、定时器、脚本准备或首次输入准备跨过触发 Adv。另测准点取名、主动停止与人工核对 | 准点启动一次，随包脚本首条 `A DOWN` 出现一次。各类迟到的取名报文均为 0。完成后交给玩家人工核对 |
 | **D · 独立 `.ecs` 脚本** | GB18030 脚本、`IMPORT`、`.IL` 和 `WAIT` 暂停热改。未执行部分加入视觉语句，分别跳过分支、有帧执行、缺帧执行 | 暂停期间输出中立、租约仍在、剩余毫秒冻结。恢复时续按并只执行新后缀。跳过分支时视频请求为 0，执行缺帧分支时在对应行报错并释放。文字标签样例得 `50`，核对阈值两侧的按键 |
 
@@ -429,7 +429,7 @@ B 组大窗口回放从 `hunt.start` 进入定点，覆盖 150 万与 500 万帧
 
 ### Phase 2 · 扩展可独立交付的模块
 
-按接口分别交付剩余 RNG、配置与 Delay 导入、脚本和资产、OCR 与 `.IL`、大表和日志、运行账本及通知。各自消费归档语料。采集卡兼容后端和 OBS 捕获可同时用录制缓冲开发，在 M1 通过后复用同一套设备验收办法。
+按接口分别交付剩余 RNG、配置与 Delay 样本持久化、脚本和资产、OCR 与 `.IL`、大表和日志、运行账本及通知。各自消费归档语料。采集卡兼容后端和 OBS 捕获可同时用录制缓冲开发，在 M1 通过后复用同一套设备验收办法。
 
 ### Phase 3 · 业务组装与无头回放
 
@@ -443,8 +443,7 @@ B 组大窗口回放从 `hunt.start` 进入定点，覆盖 150 万与 500 万帧
 
 Windows x64 候选包由 `scripts/package-tauri-windows.ps1` 生成，交付便携 ZIP 和 NSIS 安装包。两种包使用同一份资源映射，随包部署锁定的 PP-OCRv6 small 模型、字典、CPU 版 ONNX Runtime 和 Windows 加载依赖。[构建与资源说明](../tauri-shell/README.md#windows-x64-发布打包)
 
-迁移直接在 `main` 开发。夜间从干净检出构建 Windows x64 候选包，用回放源和虚拟串口启动包内应用，验证实际玩家入口。将已验提交普通推送到 `origin/main`，交付该提交号、PowerShell 构建及启动命令、模型与资源获取方式、回放入口和包位置。跨机实机操作单给出设备条件、步骤、预期现象和日志位置。用户次日用同一提交做 M3，补验 MSMF、DirectShow、WGC、实体 EasyCon 和真实任务。包内离线验收覆盖的中文及空格路径、旧配置导入、关窗和更新结果随提交保留。
-
+迁移直接在 `main` 开发。夜间从干净检出构建 Windows x64 候选包，用回放源和虚拟串口启动包内应用，验证实际玩家入口。交付候选提交号、PowerShell 构建及启动命令、模型与资源获取方式、回放入口和包位置。跨机实机操作单给出设备条件、步骤、预期现象和日志位置。用户次日用同一提交做 M3，补验 MSMF、DirectShow、WGC、实体 EasyCon 和真实任务。包内离线验收覆盖的中文及空格路径、当前配置格式拒绝旧文件、关窗和更新结果随提交保留。
 **验收口径。** 只有 PySide6 版经过实机验证，归档在 `archive/pyside6`。在同一组设备和配置上，用 PySide6 的画面、Seed、Adv、按键顺序与停机结果对照 Tauri。Tauri 新增的行为按各自的预期结果验收。每条实机记录附 Tauri 提交、设备型号、输入与实际结果。合成设备和归档用例记录为离线回放。
 
 **旧版取回。** 主线只构建 Tauri。Electron 与专用 C++ 构建链完整保存在 `archive/electron-cpp`（`35b8388`）。查阅旧版可在另一个目录运行 `git clone -b archive/electron-cpp https://github.com/XiaoyuBook/auto-bdsp-rng.git auto-bdsp-rng-electron`，按该分支的 `desktop/README.md` 构建。玩家使用已验证的版本见[正式版与指南](../README.md)。M3 的结论随实机记录提供，正式发布单独安排。
@@ -498,7 +497,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | **T11** 生成、IV 与 Delay 数学 · `bdsp_rng` | T01 有对应向量即可分项实现 | T01、T04（Seed 与步进接口） | 静态、御三家、漫游、ID、筛选组、IV 反推、八种 Delay 对拍。并行分块仍返回相同顺序的候选。可先交付 Delay 计算给 T13。 |
 | **T12** 进阶眨眼与计数 · `bdsp_rng` | T01 有小卡比兽和校正样本时 | T01、T04（Seed 与步进接口） | 64 次小卡比兽、7/20 次校正、ETA 与迟到判定对拍。普通校正复用同一观测回退并包含第 1,000,000 帧，噪声校正按原窗口规则。 |
-| **T13** 旧配置、模板与 Delay 导入 · `bdsp_config_store` | T01 的 QSettings 样例可读时先做解码 | T02、T11（Delay）、T14（原子写入） | 接入只读旧设置，导入前后首次 Delay 一致。重复导入、中断重试、单物种损坏分别验收。新观测按模式写入，御三家缺模板时引导自截。 |
+| **T13** 当前配置、模板与 Delay 持久化 · `bdsp_config_store` | T01 的历史样例可用于拒绝读取回放 | T02、T11（Delay）、T14（原子写入） | 当前格式关闭后重开、`legacy_baselines` 与轮号续接、排除标记和单物种数据完整保留。旧单阈值、缺字段、空对象、类型错误和 QSettings 语料均拒绝读取，原文件逐字节不变并提示备份重配。御三家缺模板时引导自截。 |
 | **T14** 脚本与标签资产 · `ecs_assets` | T01 的真实脚本和 `.IL` 样例可读时 | T01、T02 | 先交付可共享的原子写入函数。验证旧编码和换行无损往返，检查 `IMPORT`、覆盖层、`.IL` 及只读中文路径下的 `ScriptBundle`。 |
 | **T15** OCR 模型与推理 · `vision_ops` | T01 有游戏截图时即可准备模型和裁剪样本 | T01、T07（像素输入） | 单行识别和检测加识别在真实截图上对拍。各自记录 CPU、DirectML 的准确读数、置信度和耗时，向调用方返回读不清的结果。 |
 | **T16** `.IL` 评分与扩展算子 · `vision_ops` | T01 的图像标签和文字分支样例可独立开工 | T07、T14（标签读写）、T15（文字与置信度） | 按方法编号检查分数和坐标，验证旧方法的零分行为及 107 的置信度乘积。与 T17 在 D 剧本合验真实脚本按键。 |

@@ -1,3 +1,9 @@
+> **历史归档提示词（2026-12-12）**
+>
+> 本文件记录 Tauri 迁移早期的夜间开发指令，仅用于追溯当时的分工与验收背景。主线已完成配置存储保护、托管配方集中化和 Rust/Tauri 入口接线。当前改动应以 [行为规格基线](BEHAVIOR_SPEC.md)、[架构文档](RUST_TAURI_ARCHITECTURE.md) 及仓库根目录 `AGENTS.md` 为准。文中要求直接推送 `origin/main`、恢复旧配置导入或把存档接入留待后续均已退役，不能作为现行操作指令。
+>
+> 归档源码和截图链接若指向历史提交，仅用于对拍。提交在仓库对象中仍可重放时保留，不应据此恢复已退役接口。
+
 请在 D:\project\auto-bdsp-rng 担任今晚的迁移开发负责人。现有 React 界面已经完成。这次要把它接到 Tauri 宿主和可独立测试的 Rust 内核，使同样的玩家操作得到约定的 Seed、推进量、按键顺序和停机结果。请读 AGENTS.md、rust-toolchain.toml 和 docs/RUST_TAURI_ARCHITECTURE.md，直接实施并交付我能在另一台 Windows x64 电脑拉取、构建和验证的候选版本。存档信息接入留到后续。
 
 ## 在 main 上开发并保存旧版
