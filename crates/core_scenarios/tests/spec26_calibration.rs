@@ -72,10 +72,25 @@ fn managed_starter_freezes_the_applied_threshold_on_launch() {
 
 #[test]
 fn custom_starter_task_judges_using_the_applied_calibration_threshold() {
+    // SPEC-12 / SPEC-26: 自定义脚本仍按物种识别两阶段对话，判闪阈值取普通模式。
+    for (species, first, second, use_region) in [
+        (387, "去吧", "战斗", false),
+        (390, "上吧", "戰鬥", true),
+        (393, "去吧", "战斗", true),
+    ] {
+        check_starter_dialog(species, first, second, use_region);
+    }
+}
+
+fn check_starter_dialog(
+    species: u16,
+    opening: &'static str,
+    battle: &'static str,
+    use_region: bool,
+) {
     let samples: Value =
         serde_json::from_str(include_str!("fixtures/shiny-calibration.json")).unwrap();
     let sample = &samples[0];
-    let species = 387;
     let corpus = corpus();
     let profile = TrainerProfile::default();
     let target = generate_static(
@@ -98,22 +113,38 @@ fn custom_starter_task_judges_using_the_applied_calibration_threshold() {
     .unwrap();
 
     // 同一对话间隔用旧配置和应用后配置各跑一轮，确认改变的是实际判闪决策。
-    for (thresholds, outcome) in [("before", "shiny"), ("after", "notShiny")] {
+    for (thresholds, outcome) in [
+        ("before", "shiny"),
+        ("after", "notShiny"),
+        ("after", "unknown"),
+    ] {
         let (text_read, reads) = mpsc::channel();
         let mut replay = Replay::new(
             move |image, path, _| {
                 let text = match (path, image.bytes()[0]) {
-                    (OcrPath::DetRec, 140) if image.width() == 10 => "去吧",
-                    (OcrPath::DetRec, 127) => "战斗",
+                    (OcrPath::DetRec, 140) if image.width() == 10 => opening,
+                    (OcrPath::DetRec, 127) => battle,
                     _ => "",
                 };
                 if !text.is_empty() {
-                    text_read.send(text).unwrap();
+                    text_read
+                        .send((text, image.width(), image.height()))
+                        .unwrap();
                 }
                 text.into()
             },
             |_| {},
         );
+        let battle_size = if use_region {
+            replay.frame(2, 0);
+            let snapshot = replay.request("devices.captureSnapshot", json!({}));
+            replay.request("ocr.setRegion", json!({"id":"starterBattle", "rect":{"x":36,"y":40,"w":23,"h":11}, "frameId":snapshot["frameId"],"sourceId":snapshot["sourceId"]}));
+            replay.request("devices.releaseSnapshot", json!({}));
+            (23, 11)
+        } else {
+            // SPEC-12: 默认战斗区在 1920×1080 为 (1540,620)..(1710,715)，64×64 回放边界为 (51,37)..(57,42)。
+            (6, 5)
+        };
         let mut config = json!({
             "target":{"species":species,"groups":[{"ivMin":target.ivs,"ivMax":target.ivs}]},
             "seedConfigId":"config_hunt_replay.json","range":64,"maxWait":1000,
@@ -150,14 +181,32 @@ fn custom_starter_task_judges_using_the_applied_calibration_threshold() {
         replay.clock.tick_to(anchor + eta.ceil() as u64);
         replay.release_after(before, |r| r.buttons == [SwitchButton::A]);
         replay.event("phase", |event| event["label"] == "读取撞闪结果");
-        replay.clock.observed_reads(3);
         let first = replay.clock.now_ms() + 20;
-        replay.frame(first, 4);
-        assert_eq!(reads.recv_timeout(replay::WAIT).unwrap(), "去吧");
-        replay.clock.observed_reads(3);
-        replay.frame(first + sample["measuredMs"].as_u64().unwrap(), 5);
-        assert_eq!(reads.recv_timeout(replay::WAIT).unwrap(), "战斗");
+        replay.next_frame(first, 4, "定点判闪");
+        assert_eq!(reads.recv_timeout(replay::WAIT).unwrap(), (opening, 10, 4));
+        if outcome == "unknown" {
+            // SPEC-11 / SPEC-12: 跨过第二段的 30 秒期限，迟到的战斗文字不能被计作闪光。
+            replay.next_frame(first + 30_001, 5, "定点判闪");
+        } else {
+            replay.next_frame(
+                first + sample["measuredMs"].as_u64().unwrap(),
+                5,
+                "定点判闪",
+            );
+            // SPEC-12: 自定义脚本刷御三家，第二段仍需读取战斗按钮区域。
+            assert_eq!(
+                reads.recv_timeout(replay::WAIT).unwrap(),
+                (battle, battle_size.0, battle_size.1)
+            );
+        }
         let stop = replay.event("run.stopped", |_| true);
+        if outcome == "shiny" {
+            assert_eq!(stop["report"]["code"], "starterShiny");
+        } else if outcome == "unknown" {
+            assert_eq!(stop["report"]["code"], "starterUnknown");
+            assert_eq!(stop["report"]["framePreserved"], true);
+            assert!(reads.try_recv().is_err());
+        }
         let records = replay.request("records.rounds", json!({"runId":started["runId"]}));
         assert_eq!(
             records[0]["outcome"], outcome,

@@ -77,7 +77,7 @@ fn spec09_both_sync_modes_use_the_bundled_six_slots() {
         replay.request("hunt.start", json!({"config":setup}));
         replay.event("round.started", |_| true);
         replay.capture(1, &corpus());
-        let fence = replay.reports().len();
+        let fence = replay.capture_fence;
         replay.clock.run_live();
         replay.event("phase", |event| event["phase"] == "shiny");
         // 红圣菇的首个物理输入是 HOME。到首键即停止回放，实机路线仍由玩家复测。
@@ -290,7 +290,7 @@ fn same_seed_zero_candidates_breaks_after_three_rounds() {
             replay.release_after(fence, |r| r.buttons == [SwitchButton::Zl]);
         }
         replay.capture(round, &corpus);
-        fence = replay.reports().len();
+        fence = replay.capture_fence;
     }
     let stop = replay.event("run.stopped", |_| true);
     assert_eq!(stop["report"]["code"], "sameSeedNoCandidate", "{stop}");
@@ -315,13 +315,27 @@ fn same_seed_zero_candidates_breaks_after_three_rounds() {
 
 #[test]
 fn zoom_is_checked_only_before_starting_a_seed_script() {
+    use std::sync::{Mutex, OnceLock};
+
     // SPEC-01: 玩家已框眼时，首轮从原画面直接测种；脚本起步和重开均需确认并退出放大。
     for start in ["capture", "script"] {
-        let reads = Arc::new(AtomicUsize::new(0));
+        // 缩放 OCR 执行时单独读取生产事件，给每次观察标注实际任务、轮次和当时的串口边界。
+        let journal = Arc::new(OnceLock::<Mutex<mpsc::Receiver<GatewayEventEnvelope>>>::new());
+        let (probe, probes) = mpsc::channel();
         let mut replay = Replay::new(
             {
-                let reads = reads.clone();
-                move |_, _, _| {
+                let journal = journal.clone();
+                let key = Mutex::new((Value::Null, Value::Null));
+                let reads = AtomicUsize::new(0);
+                move |_, _, serial| {
+                    let mut key = key.lock().unwrap();
+                    for event in journal.get().unwrap().lock().unwrap().try_iter() {
+                        if event.event["type"] == "round.started" {
+                            let summary = &event.event["summary"];
+                            *key = (summary["runId"].clone(), summary["round"].clone());
+                        }
+                    }
+                    probe.send((key.clone(), serial.reports().len())).unwrap();
                     if reads.fetch_add(1, Ordering::Relaxed) < 2 {
                         "缩放模式".into()
                     } else {
@@ -341,24 +355,46 @@ fn zoom_is_checked_only_before_starting_a_seed_script() {
         settings["start"] = json!(start);
         settings["loop"] = json!({"kind":"count","count":2});
         let seed_events = replay.core.subscribe_events();
-        let run = replay.request("hunt.start", json!({"config":settings}));
+        journal
+            .set(Mutex::new(replay.core.subscribe_events()))
+            .unwrap();
         let mut fence = replay.reports().len();
+        let run = replay.request("hunt.start", json!({"config":settings}));
+        let observe = |round| {
+            let ((id, observed), boundary) = probes.recv_timeout(replay::WAIT).unwrap();
+            assert_eq!(id, run["runId"]);
+            assert_eq!(observed, round);
+            boundary
+        };
         for round in 1..=2 {
             replay.event("round.started", |e| e["summary"]["round"] == round);
-            if start == "capture" && round == 1 {
-                // SPEC-01：首轮直接捕获沿用玩家当前画面，进入测种前不得启动缩放 OCR。
-                // 此边界位于首轮捕获生产前，不会把第二轮异步观察误算到首轮断言。
-                assert_eq!(reads.load(Ordering::Relaxed), 0);
-            }
             if start == "script" || round == 2 {
+                if round == 1 {
+                    observe(round);
+                }
                 let expected = if (start == "script" && round == 1) || start == "capture" {
-                    replay.confirm_zoom_and_recover(fence, &reads)
+                    replay.confirm_zoom_and_recover(fence, || {
+                        observe(round);
+                    })
                 } else {
                     fence
                 };
                 replay.release_after(expected, |r| r.buttons == [SwitchButton::Zl]);
             }
             replay.capture(round, &corpus);
+            if round == 1 {
+                // SPEC-01: 故意把首轮快照留在队列里，直到第二轮首次缩放 OCR 已执行。
+                // 直接起步时若首轮曾经探测，第一条记录就会错误地归属第 1 轮。
+                let next_probe = observe(2);
+                if start == "capture" {
+                    assert!(
+                        replay.reports()[fence..next_probe]
+                            .iter()
+                            .all(|r| { r.buttons.is_empty() || r.buttons == [SwitchButton::L] })
+                    );
+                }
+                fence = next_probe;
+            }
             let backfill = loop {
                 let event = seed_events.recv_timeout(replay::WAIT).unwrap().event;
                 if event["type"] == "capture.lastSuccessfulSeed" {
@@ -374,9 +410,9 @@ fn zoom_is_checked_only_before_starting_a_seed_script() {
             let search = replay.event("search.snapshot", |e| e["snapshot"]["round"] == round);
             assert_eq!(search["snapshot"]["seed0"], format!("{:016X}", seed.0));
             assert_eq!(search["snapshot"]["seed1"], format!("{:016X}", seed.1));
-            fence = replay.reports().len();
         }
         let stopped = replay.event("run.stopped", |_| true);
+        assert!(probes.try_recv().is_err(), "存在未归属预定轮次的额外 OCR");
         assert_eq!(stopped["report"]["runId"], run["runId"]);
         assert_eq!(stopped["report"]["round"], 2);
         replay.shutdown();
@@ -450,17 +486,14 @@ fn run_reverse(
     let after_shiny = replay.release_after(before, |r| r.buttons == [SwitchButton::A]);
     // 两条新对话相距 300 ms，低于判闪阈值。第二条必须在第一条识别后才发布。
     replay.event("phase", |event| event["label"] == "读取撞闪结果");
-    replay.clock.observed_reads(3);
-    replay.frame(replay.clock.now_ms() + 20, 4);
+    replay.next_frame(replay.clock.now_ms() + 20, 4, "定点判闪");
     assert_eq!(read.recv_timeout(replay::WAIT).unwrap().0, OcrPath::DetRec);
-    replay.clock.observed_reads(3);
-    replay.frame(replay.clock.now_ms() + 300, 5);
+    replay.next_frame(replay.clock.now_ms() + 300, 5, "定点判闪");
     assert_eq!(read.recv_timeout(replay::WAIT).unwrap().0, OcrPath::DetRec);
     let reverse = replay.pressed_index(after_shiny, |r| r.buttons == [SwitchButton::X]);
     replay.frame(replay.clock.now_ms(), 2);
     let after_reverse = replay.release_after(reverse, |r| r.buttons == [SwitchButton::X]);
-    replay.clock.observed_reads(3);
-    replay.frame(replay.clock.now_ms() + 1_010, 2);
+    replay.next_frame(replay.clock.now_ms() + 1_010, 2, "automation-run");
     for width in 11..=12 {
         let (path, observed, _) = loop {
             let sample = read.recv_timeout(replay::WAIT).unwrap();
@@ -471,8 +504,7 @@ fn run_reverse(
         assert_eq!((path, observed), (OcrPath::RecOnly, width));
     }
     replay.release_after(after_reverse, |r| r.hat == HatDir::Right);
-    replay.clock.observed_reads(2);
-    replay.frame(replay.clock.now_ms() + 2_010, 3);
+    replay.next_frame(replay.clock.now_ms() + 2_010, 3, "automation-run");
     let mut bytes = 0;
     for width in 13..=18 {
         let (path, observed, fence) = read.recv_timeout(replay::WAIT).unwrap();
@@ -762,20 +794,15 @@ fn video_fault_parks_controller_and_notifies_during_preparation_and_wait() {
             fence
         };
         let mut next = fence;
-        for _ in 0..if zoomed { 3 } else { 1 } {
+        for index in 0..if zoomed { 3 } else { 1 } {
             let pressed =
                 replay.pressed_index(next, |report| report.buttons == [SwitchButton::Home]);
             next = replay.release_after(next, |report| report.buttons == [SwitchButton::Home]);
             assert_eq!(next, pressed + 2);
-            if zoomed
-                && replay.reports()[fence..]
-                    .iter()
-                    .filter(|r| r.buttons == [SwitchButton::Home])
-                    .count()
-                    < 3
-            {
-                replay.clock.observed_reads(3);
-                replay.clock.tick_to(replay.clock.now_ms() + 500);
+            if zoomed && index < 2 {
+                // SPEC-06: 双 HOME 间隔 100ms，退出缩放后等 500ms 才能单按回桌面。
+                let gap = if index == 0 { 100 } else { 500 };
+                replay.clock.tick_to(replay.clock.now_ms() + gap);
             }
         }
         let stop = replay.event("run.stopped", |_| true);
@@ -915,47 +942,31 @@ fn replay_transition_correction(pokemon_npc: Option<u8>) -> f64 {
         json!({"mode":"update","config":transition}),
     );
     replay.capture(1, &corpus);
-    let reports = replay.reports().len();
-    replay.release_after(reports, |r| r.buttons == [SwitchButton::B]);
+    replay.release_after(replay.capture_fence, |r| r.buttons == [SwitchButton::B]);
     replay.event("phase", |e| e["phase"] == "correction");
-    replay.clock.observed_reads(3);
+    replay.event("capture.progress", |e| {
+        e["mode"] == "correction" && e["done"] == 0 && e["total"] == count
+    });
     let start = replay.clock.now_ms() + 1_100;
     let mut measured = start;
     for (idx, &(adv, double)) in blinks.iter().enumerate() {
         measured = start + (adv - blinks[0].0) * 1_017;
         let reports = replay.reports().len();
-        replay.frame(measured, 1);
+        replay.next_frame(measured, 1, "automation-run");
         replay.event("capture.progress", |e| {
             e["mode"] == "correction" && e["done"] == idx + 1 && e["total"] == count
         });
         if noisy && idx == 9 {
             replay.release_after(reports, |r| r.buttons == [SwitchButton::L]);
-        } else {
-            replay.clock.observed_reads(2);
         }
         if double == 1 {
-            replay.frame(measured + 380, 6);
-            replay.clock.observed_reads(3);
+            replay.next_frame(measured + 380, 6, "automation-run");
         }
-        replay.frame(measured + 750, 0);
-        if idx + 1 < count {
-            replay.clock.observed_reads(3);
-        }
+        replay.next_frame(measured + 750, 0, "automation-run");
     }
-    replay.event("phase", |e| e["phase"] == "waitTrigger");
-    let event = replay.event("progress", |e| {
-        e["progress"]["targetAdv"] == wanted.advances
-    });
-    let progress = &event["progress"];
-    assert_eq!(progress["baseAdv"], base_adv);
-    assert_eq!(progress["advPerSec"].is_null(), noisy);
     anchor.measured_at_sec = measured as f64 / 1000.0;
     let due = time_to_adv_sec(&anchor, wanted.advances).unwrap() * 1000.0;
     let now = replay.clock.now_ms();
-    assert!(
-        (progress["etaMs"].as_f64().unwrap() - (due - now as f64)).abs() < 0.001,
-        "{progress}"
-    );
     let reports = replay.reports().len();
     let (pressed, presses) = mpsc::channel();
     let clock = replay.clock.clone();
@@ -964,15 +975,29 @@ fn replay_transition_correction(pokemon_npc: Option<u8>) -> f64 {
             let _ = pressed.send(clock.now_us());
         }
     });
-    // SPEC-03: 留出毫秒取整余量，用串口收到 A 时的虚拟时钟读数投影检查触发帧。
+    // SPEC-03: 末帧交付后立即请求推进，故意迟读首个进度。它必须以末帧的时刻建立等待，
+    // 否则会错误地在触发前 2ms 处又等 500ms。用真实串口收到 A 的时刻投影检查触发帧。
     let tick = due.ceil() as u64;
     replay.clock.tick_to(tick - 2);
-    replay.clock.observed_reads(4);
+    replay.event("phase", |e| e["phase"] == "waitTrigger");
+    let event = replay.event("progress", |e| {
+        e["progress"]["targetAdv"] == wanted.advances
+    });
+    let progress = &event["progress"];
+    assert_eq!(progress["baseAdv"], base_adv);
+    assert_eq!(progress["advPerSec"].is_null(), noisy);
+    assert!(
+        (progress["etaMs"].as_f64().unwrap() - (due - now as f64)).abs() < 0.001,
+        "{progress}"
+    );
+    // SPEC-03: 主流程在截止前必须确实计算过同一目标的剩余时间；判闪线程或上次的时钟访问不能充当确认。
+    let edge = replay.event("progress", |e| {
+        e["progress"]["targetAdv"] == wanted.advances && e["progress"]["round"] == 1
+    });
+    let remaining = edge["progress"]["etaMs"].as_f64().unwrap();
+    assert!((remaining - (due - (tick - 2) as f64)).abs() < 0.001);
     assert_eq!(replay.reports().len(), reports);
     replay.clock.tick_to(tick + 2);
-    // SPEC-03：冻结时钟跨过触发边界后，先确认自动线程重新读取了推进后的时刻，
-    // 再等待串口边沿，避免测试线程与 10ms 可中断轮询在边界处竞态。
-    replay.clock.observed_reads(1);
     replay.release_after(reports, |r| r.buttons == [SwitchButton::A]);
     let pressed_at = presses.recv_timeout(Duration::from_secs(1)).unwrap() as f64 / 1_000_000.0;
     assert_eq!(project_adv(&anchor, pressed_at), Some(wanted.advances));

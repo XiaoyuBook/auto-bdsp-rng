@@ -10,13 +10,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arbiter::{Clock, VirtualClock};
+use arbiter::{CancelToken, Clock, VirtualClock};
 use bdsp_core_gateway::{CoreGateway, GatewayEventEnvelope, GatewayOptions};
 use bdsp_rng::SeedPair64;
-use controller_port::{MockEasyConTransport, SwitchButton, SwitchReport};
+use controller_port::{HatDir, MockEasyConTransport, SwitchButton, SwitchReport};
 use serde_json::{Value, json};
 use video_hub::{
-    CaptureSource, FrameHub, PixelFormat, PlaneLayout, RawFrame,
+    CaptureSource, FrameHub, LatestFrameHub, PixelFormat, PlaneLayout, RawFrame,
     synthetic::{Encoding, Fault, Recording, SyntheticSource},
 };
 use vision_ops::{
@@ -64,12 +64,19 @@ impl Drop for TestDir {
     }
 }
 
-// 观察工作线程的时钟读取，确保它经过帧游标轮询后再替换 latest，避免固定的墙钟睡眠。
+// SPEC-03 / SPEC-11: 仅指定线程已建立等待期限时才推进一拍；判闪取帧不能代替主流程确认。
+struct Step {
+    worker: &'static str,
+    at_ms: u64,
+    frame: Option<(Arc<LatestFrameHub>, Arc<RawFrame>)>,
+}
+
 #[derive(Default)]
 pub struct PlaybackClock {
     clock: VirtualClock,
     live_since: OnceLock<Instant>,
-    sampled: (Mutex<u64>, Condvar),
+    pending: Mutex<Option<Step>>,
+    changed: Condvar,
 }
 impl PlaybackClock {
     // 眨眼素材按帧送入，结束后让同一个单调原点连续走表。
@@ -84,38 +91,62 @@ impl PlaybackClock {
             .unwrap_or_default()
     }
 
-    pub fn tick_to(&self, ms: u64) {
+    // SPEC-03: 进度已发出时，业务线程仍可能没有读到等待起点。由它在进入可取消等待时接收推进请求。
+    fn sleep(&self, duration: Duration, cancel: &CancelToken) {
+        if self.live_since.get().is_some() {
+            cancel.wait_cancelled_until(Instant::now() + duration);
+            return;
+        }
+        let worker = thread::current();
+        let matches = |step: &Step| worker.name() == Some(step.worker);
+        let (mut pending, _) = self
+            .changed
+            .wait_timeout_while(self.pending.lock().unwrap(), duration, |next| {
+                !cancel.is_cancelled() && !next.as_ref().is_some_and(matches)
+            })
+            .unwrap();
+        if pending.as_ref().is_some_and(matches) {
+            let next = pending.take().unwrap();
+            assert!(self.clock.advance_to(next.at_ms));
+            if let Some((hub, frame)) = next.frame {
+                hub.publish(frame).unwrap();
+            }
+            self.changed.notify_all();
+        }
+    }
+
+    #[track_caller]
+    fn step(&self, next: Step) {
+        let mut pending = self.pending.lock().unwrap();
+        assert!(pending.is_none() && self.live_since.get().is_none());
+        let Step { worker, at_ms, .. } = next;
+        assert!(at_ms >= self.now_ms(), "虚拟时钟回拨到 {at_ms}ms");
+        *pending = Some(next);
+        self.changed.notify_all();
+        let (mut pending, _) = self
+            .changed
+            .wait_timeout_while(pending, WAIT, |p| p.is_some())
+            .unwrap();
+        let missed = pending.take().is_some();
+        drop(pending);
         assert!(
-            self.clock.advance_to(ms),
-            "虚拟时钟回拨 {ms} < {}",
-            self.now_ms()
+            !missed,
+            "{worker} 未进入下一次动作等待，无法推进到 {at_ms}ms"
         );
     }
-    pub fn observed_reads(&self, count: u64) {
-        let (lock, ready) = &self.sampled;
-        let start = lock.lock().unwrap();
-        let until = *start + count;
-        let (guard, _) = ready
-            .wait_timeout_while(start, WAIT, |read| *read < until)
-            .unwrap();
-        assert!(
-            *guard >= until,
-            "工作线程未越过时钟轮询，虚拟时刻 {}ms",
-            self.clock.now_ms()
-        );
+
+    #[track_caller]
+    pub fn tick_to(&self, at_ms: u64) {
+        self.step(Step {
+            worker: "automation-run",
+            at_ms,
+            frame: None,
+        });
     }
 }
 impl Clock for PlaybackClock {
     fn now_ms(&self) -> u64 {
-        let now = self.now_us() / 1_000;
-        if matches!(
-            thread::current().name(),
-            Some("automation-run" | "定点判闪")
-        ) {
-            *self.sampled.0.lock().unwrap() += 1;
-            self.sampled.1.notify_all();
-        }
-        now
+        self.now_us() / 1_000
     }
     fn now_us(&self) -> u64 {
         self.clock.now_us() + self.elapsed_live().as_micros() as u64
@@ -199,6 +230,8 @@ pub struct Replay {
     pub clock: Arc<PlaybackClock>,
     pub serial: MockEasyConTransport,
     pub last_blink_ms: u64,
+    // SPEC-01: 末帧放行前截取本轮串口边界，即便下一段脚本已抢先按键也不能漏计。
+    pub capture_fence: usize,
     events: mpsc::Receiver<GatewayEventEnvelope>,
     frames: Vec<Arc<RawFrame>>,
     seq: u64,
@@ -219,6 +252,10 @@ impl Replay {
         let ocr_serial = serial.clone();
         let mut options = GatewayOptions::new(&dir.0, dir.0.join("scripts"));
         options.clock = Some(clock.clone());
+        let driver = clock.clone();
+        options.automation_sleeper = Some(Arc::new(move |duration, cancel| {
+            driver.sleep(duration, cancel)
+        }));
         options.ocr = Some(Arc::new(MockOcrEngine::new(move |image, path| {
             Ok((ocr(image, path, &ocr_serial), 0.99))
         })));
@@ -233,6 +270,7 @@ impl Replay {
             clock,
             serial,
             last_blink_ms: 0,
+            capture_fence: 0,
             events,
             frames,
             seq: 0,
@@ -277,7 +315,7 @@ impl Replay {
         }
     }
 
-    pub fn frame(&mut self, ms: u64, kind: usize) {
+    fn make_frame(&mut self, ms: u64, kind: usize) -> (Arc<LatestFrameHub>, Arc<RawFrame>) {
         let hub = self.core.frame_hub();
         self.seq += 1;
         let mut frame = self.frames[kind].as_ref().clone();
@@ -285,12 +323,31 @@ impl Replay {
         frame.frame_seq = self.seq;
         frame.captured_at_ms = ms;
         frame.video_generation = hub.generation();
-        hub.publish(Arc::new(frame)).unwrap();
-        self.clock.tick_to(ms);
+        (hub, Arc::new(frame))
+    }
+
+    // 初始化或注入故障现场，无须等待任何取帧线程。
+    pub fn frame(&mut self, ms: u64, kind: usize) {
+        let (hub, frame) = self.make_frame(ms, kind);
+        assert!(self.clock.clock.advance_to(ms));
+        hub.publish(frame).unwrap();
+    }
+
+    // SPEC-11: 每次仅在指定消费者已处理完上一帧后替换 latest，保留素材中的原始帧间隔。
+    #[track_caller]
+    pub fn next_frame(&mut self, at_ms: u64, kind: usize, worker: &'static str) {
+        let frame = Some(self.make_frame(at_ms, kind));
+        self.clock.step(Step {
+            worker,
+            at_ms,
+            frame,
+        });
     }
 
     pub fn capture(&mut self, round: u32, corpus: &Value) -> u64 {
-        self.clock.observed_reads(3);
+        self.event("capture.progress", |e| {
+            e["round"] == round && e["mode"] == "seed" && e["done"] == 0 && e["total"] == 40
+        });
         let start = self.clock.now_ms() + 20;
         let progress = corpus["progress"].as_array().unwrap();
         let as_ms = |seconds: &Value| (seconds.as_f64().unwrap() * 1000.0).round() as u64;
@@ -304,7 +361,7 @@ impl Replay {
             let before = self.reports().len();
             let closed = sample[1].as_f64().unwrap() < 0.9;
             // 第二段闭眼保持相同匹配分数，亮度偏移使 ROI 去重不吞双眨。
-            self.frame(
+            self.next_frame(
                 at,
                 if !closed {
                     0
@@ -313,8 +370,10 @@ impl Replay {
                 } else {
                     6
                 },
+                "automation-run",
             );
             if done == 40 && !closed {
+                self.capture_fence = before;
                 return at;
             }
             if next_blink {
@@ -325,46 +384,26 @@ impl Replay {
                 });
                 if done < 40 && done % 10 == 0 {
                     self.release_after(before, |r| r.buttons == [SwitchButton::L]);
-                } else {
-                    self.clock.observed_reads(2);
                 }
-            } else {
-                self.clock.observed_reads(3);
             }
         }
         panic!("黄金语料缺少末次眨眼");
     }
 
-    pub fn confirm_zoom_and_recover(
-        &mut self,
-        from: usize,
-        reads: &std::sync::atomic::AtomicUsize,
-    ) -> usize {
+    pub fn confirm_zoom_and_recover(&mut self, from: usize, observe: impl Fn()) -> usize {
         // 先等每次 OCR 取走对应的帧，再送下一帧；用虚拟时钟跨过按键等待。
-        let observe = |wanted| {
-            let deadline = Instant::now() + WAIT;
-            while reads.load(Ordering::Relaxed) < wanted {
-                assert!(Instant::now() < deadline, "缩放探针没有读取第 {wanted} 帧");
-                thread::yield_now();
-            }
-        };
-        observe(1);
-        self.frame(self.clock.now_ms() + 100, 2);
-        observe(2);
-        self.clock.observed_reads(3);
+        self.next_frame(self.clock.now_ms() + 100, 2, "automation-run");
+        observe();
         self.clock.tick_to(self.clock.now_ms() + 2_000);
         let first = self.release_after(from, |report| report.buttons == [SwitchButton::Home]);
-        self.clock.observed_reads(3);
         self.clock.tick_to(self.clock.now_ms() + 50);
         let second = self.release_after(first, |report| report.buttons == [SwitchButton::Home]);
-        self.clock.observed_reads(3);
         let ready = self.clock.now_ms() + 1_000;
         self.clock.tick_to(ready);
-        self.clock.observed_reads(3);
-        self.frame(ready + 110, 0);
-        observe(3);
-        self.frame(ready + 220, 2);
-        observe(4);
+        self.next_frame(ready + 110, 0, "automation-run");
+        observe();
+        self.next_frame(ready + 220, 2, "automation-run");
+        observe();
         second
     }
 
@@ -405,20 +444,21 @@ impl Replay {
         is_expected: impl Fn(&SwitchReport) -> bool,
     ) -> usize {
         let pressed = self.pressed_index(before, is_expected);
-        // 按下成功后，等待脚本建立租期，再推进虚拟时钟直至松开。
-        for _ in 0..3 {
-            if self.reports().len() > pressed + 1 {
-                break;
-            }
-            self.clock.observed_reads(3);
-            self.clock.tick_to(self.clock.now_ms() + 110);
-            if self
-                .serial
-                .wait_for_reports(pressed + 2, Instant::now() + Duration::from_millis(30))
-            {
-                break;
-            }
+        let deadline = Instant::now() + WAIT;
+        // SPEC-27: 翻页按右 200ms，其余夹具脚本、HOME 与保活按键保持 100ms。只推进一次，检查真实松键回执。
+        if self.clock.live_since.get().is_none() {
+            let hold = if self.reports()[pressed].hat == HatDir::Right {
+                200
+            } else {
+                100
+            };
+            self.clock.tick_to(self.clock.now_ms() + hold);
         }
+        assert!(
+            self.serial.wait_for_reports(pressed + 2, deadline),
+            "按下后没有松开：{:?}",
+            self.reports()
+        );
         assert_eq!(self.reports()[pressed + 1], SwitchReport::NEUTRAL);
         pressed + 2
     }
