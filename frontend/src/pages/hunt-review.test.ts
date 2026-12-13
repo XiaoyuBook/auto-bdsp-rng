@@ -89,6 +89,36 @@ function readyHunt(backend: SampleBackend): HuntConfig {
   return { ...backend.hunt, loop: { kind: 'once' }, scripts: { ...backend.hunt.scripts, shiny: '撞闪.txt', reverse: null } };
 }
 
+// SPEC-09：托管沿用普通策略时两桶估值仍不同。跨窗口的固定值更新也要优先于挂载时读到的策略。
+it.each([387, 390, 393].flatMap((species) => (['fixed', 'last'] as const).map((strategy) => ({ species, strategy }))))(
+  '下轮预计从冻结值起步并跟随本桶的更新 $species / $strategy', async ({ species, strategy }) => {
+    let emit!: (event: BackendEvent) => void;
+    disconnect = connectBackend({ request: async () => undefined as never, subscribe(fn) { emit = fn; return () => {}; } });
+    const cfg = readyHunt(new SampleBackend());
+    const delay = strategy === 'last' ? 71 : 72;
+    cfg.target = { ...cfg.target, species };
+    cfg.delaysBySpecies = { [species]: { strategy, base: 72, nextEstimate: strategy === 'last' ? 75 : 72, window: 5 } };
+    cfg.starterDelaysBySpecies = {};
+    const runId = `frozen-${species}-${strategy}`;
+    emit({ type: 'run.started', runId, kind: 'starter', startPoint: 'script', loop: cfg.loop, startedAt: 1 });
+    emit({ type: 'round.started', summary: { runId, kind: 'starter', round: 1, startedAt: 1, outcome: 'running', candidateCount: 0, warnings: [], researchCount: 0,
+      frozen: { species, strategy, delay, scriptWaitFrames: 0, target: cfg.target } } });
+    const saved = { ...cfg, starterDelaysBySpecies: { [species]: { strategy: 'fixed' as const, base: 73, nextEstimate: 73, window: 5 } } };
+    const view = mount(() => HuntRun({ cfg, saveDelay: async () => saved }));
+    const card = () => nodes(view()).find((node) => typeof node.type === 'function' && node.type.name === 'FrozenCard')!.props;
+    expect(card().nextEstimate).toBe(delay);
+    emit({ type: 'delay.estimate', species, starter: true, nextEstimate: 74, reason: 'strategy' });
+    expect(card().nextEstimate).toBe(74);
+    card().onOpenDelay();
+    const modal = nodes(view()).find((node) => node.type === HuntDelayModal)!;
+    await modal.props.onChange(saved.starterDelaysBySpecies[species]);
+    expect(card().nextEstimate).toBe(73);
+    emit({ type: 'delay.estimate', species, starter: true, nextEstimate: 76, reason: 'strategy' });
+    expect(card().nextEstimate).toBe(76);
+    expect(getState().task?.summary?.frozen.delay).toBe(delay);
+  },
+);
+
 // SPEC-08/09: 同物种普通和托管共用策略时，陈旧窗口发来的另一桶估算也不能覆盖运行页。
 it.each([387, 390, 393].flatMap((species) => [true, false].map((starter) => ({ species, starter }))))(
   '下轮估算只接收当前物种和模式 $species / $starter', ({ species, starter }) => {

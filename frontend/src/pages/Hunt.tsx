@@ -746,14 +746,12 @@ export function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (updat
   // SPEC-08/09: 首轮冻结前可能已收到其他窗口的事件，只观察当前物种与任务模式，避免覆盖样本编辑结果。
   const est = useStore(({ delayEstimate: estimate }) => estimate?.species === species && estimate.starter === starter ? estimate : null);
   const profile = huntDelay(cfg, starter, undefined, species);
-  const [estimateBeforeSave, setEstimateBeforeSave] = useState<typeof est>(null);
-  const [sampleEstimate, setSampleEstimate] = useState<{ observed: typeof est; value: number }>();
-  const liveEstimate = est !== estimateBeforeSave ? est : null;
-  const nextEstimate = profile.strategy === 'fixed' ? profile.base :
-    (sampleEstimate && sampleEstimate.observed === est ? sampleEstimate.value : liveEstimate?.nextEstimate ?? profile.nextEstimate);
-  const nextReason = profile.strategy === 'fixed' ? '固定 delay，下轮生效'
-    : sampleEstimate && sampleEstimate.observed === est ? '按更新后的样本估算，下轮生效'
-    : liveEstimate ? `${liveEstimate.reason}，下轮生效` : undefined;
+  // SPEC-09：普通和托管可共用策略，但未必共用估算。首轮采用实际冻结的样本桶读数，
+  // 保存回执只覆盖请求之前的旧事件，新事件（包括另一窗口改固定值）一到就取代回执。
+  const [receipt, setReceipt] = useState<{ observed: typeof est; round: number; value: number; reason: string }>();
+  const current = receipt?.round === task.round && receipt.observed === est ? receipt : undefined;
+  const nextEstimate = current?.value ?? est?.nextEstimate ?? s?.frozen.delay ?? profile.nextEstimate;
+  const nextReason = current?.reason ?? (est ? '已按最新设置和样本估算，下轮生效' : undefined);
   const delay = { ...profile, nextEstimate };
   const p = task.progress;
   const loopText = task.loop.kind === 'infinite' ? '无限循环' : task.loop.kind === 'count' ? `共 ${task.loop.count} 轮` : '单次';
@@ -870,12 +868,12 @@ export function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (updat
       {delayOpen && <HuntDelayModal delay={delay} species={species} starter={starter} frozenDelay={s?.frozen.delay}
         sampleRevision={s?.endedAt ?? task.round} saveImmediately onClose={() => setDelayOpen(false)}
         onSamplesChanged={(next) => {
-          if (next) setSampleEstimate({ observed: est, value: next.nextEstimate });
+          if (next) setReceipt({ observed: est, round: task.round, value: next.nextEstimate, reason: '按更新后的样本估算，下轮生效' });
         }}
         onChange={async (next) => {
-          await saveDelay({ species, starter, delay: next });
-          setEstimateBeforeSave(est);
-          setSampleEstimate(undefined);
+          const saved = await saveDelay({ species, starter, delay: next });
+          const confirmed = huntDelay(saved, starter, undefined, species);
+          setReceipt({ observed: est, round: task.round, value: confirmed.nextEstimate, reason: '已保存策略，下轮生效' });
           toast('已保存 delay 设置', 'good');
         }} />}
     </div>

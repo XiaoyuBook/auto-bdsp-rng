@@ -361,6 +361,9 @@ impl State {
             "run.preparing" => {
                 self.rounds.clear();
                 self.timeline.clear();
+                // SPEC-09：新启动可能同时改写策略，旧运行的估算不能在重连后覆盖本次冻结值。
+                self.current
+                    .retain(|key, _| !key.starts_with("delay.estimate."));
                 for key in ROUND_EVENTS.iter().copied().chain([
                     "run.started",
                     "run.stopping",
@@ -556,6 +559,34 @@ impl State {
 mod tests {
     use super::*;
     use table_and_logs::{LogLevel, LogMessage};
+
+    #[test]
+    fn reconnect_only_replays_estimates_from_this_run_after_the_frozen_round() {
+        // SPEC-09：启动可一次性提交新策略，重连不能再用旧任务的 71 覆盖首轮冻结的 73。
+        let hub = EventHub::new().unwrap();
+        let logs = LogHub::new(2);
+        for species in [387, 390, 393] {
+            for starter in [true, false] {
+                let event = |n| json!({"type":"delay.estimate","species":species,"starter":starter,"nextEstimate":n});
+                hub.emit(event(71), 0);
+                hub.emit(
+                    json!({"type":"run.preparing","runId":format!("{species}-{starter}")}),
+                    0,
+                );
+                hub.emit(json!({"type":"round.started","summary":{"round":1,"frozen":{"species":species,"delay":73}}}), 0);
+                assert!(
+                    !hub.snapshot(&logs)
+                        .events
+                        .iter()
+                        .any(|e| e["type"] == "delay.estimate")
+                );
+                hub.emit(event(74), 0);
+                let events = hub.snapshot(&logs).events;
+                assert_eq!(events.last(), Some(&event(74)));
+                assert_eq!(events[events.len() - 2]["type"], "round.started");
+            }
+        }
+    }
 
     #[test]
     fn watermark_linearizes_snapshot_and_subscription() {
