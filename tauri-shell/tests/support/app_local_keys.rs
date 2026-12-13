@@ -322,6 +322,24 @@ fn exercise(ipc_only: bool) {
                 }
                 return;
             }
+            eprintln!(
+                "首帧前绘制记录：{}",
+                eval(
+                    &main,
+                    "JSON.stringify(performance.getEntriesByType('paint').map(e=>e.name))+' @'+Math.round(performance.now())"
+                )
+            );
+            // Chromium 在页面首帧呈现前丢弃输入，CDP 对未入队的按键同样返回成功。刚加载的隐藏控件
+            // 脚本已就绪但可能尚未绘制，等浏览器上报 first-paint 后再投递首个可信按键。
+            until(
+                || {
+                    eval(
+                        &main,
+                        "performance.getEntriesByType('paint').some(e=>e.name==='first-paint')",
+                    ) == json!(true)
+                },
+                "测试控件完成首帧绘制",
+            );
             cdp(
                 &main,
                 "Page.setWebLifecycleState",
