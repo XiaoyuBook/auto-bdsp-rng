@@ -30,7 +30,10 @@ use bdsp_automation::{
     tid::{TidRunFrozen, TidRunner},
 };
 use bdsp_config_store::{
-    configs::{ConfigStore, HuntConfig, HuntDelay, HuntDelayUpdate, PendingHunt, TidConfig},
+    configs::{
+        ConfigStore, HuntConfig, HuntDelay, HuntDelayUpdate, PendingHunt, TidConfig,
+        validate_hunt_species,
+    },
     delay_store::DelayStore,
     seed_config::SeedKind,
 };
@@ -99,7 +102,7 @@ impl Correlation {
 struct HuntRequest {
     config: HuntConfig,
     #[serde(default)]
-    starter_delay_updates: BTreeMap<u32, HuntDelay>,
+    starter_delay_updates: Option<BTreeMap<u32, HuntDelay>>,
     #[serde(default)]
     delay_updates: Option<Vec<HuntDelayUpdate>>,
     #[serde(flatten)]
@@ -170,13 +173,17 @@ impl CoreGateway {
             // SPEC-9C: 配置文件拒绝时透出备份与重配提示，前端不得看到裸 Serde 错误。
             "hunt.getConfig" => {
                 let _edit = self.automation.edit.lock().unwrap();
-                let config = self.config.hunt().map_err(config_error)?;
+                let mut pending = self
+                    .config
+                    .prepare_hunt(None, [], false)
+                    .map_err(config_error)?;
                 let store = self.delay_store()?.lock().unwrap();
-                Self::hunt_response(&store, &config).map(|(response, _)| response)
+                Self::resolve_estimates(&mut pending, &store)?;
+                encode(pending.config())
             }
             "hunt.saveConfig" => {
                 let _edit = self.automation.edit.lock().unwrap();
-                let pending = if let Some(single) = payload.get("delayUpdate") {
+                let mut pending = if let Some(single) = payload.get("delayUpdate") {
                     if ["config", "delayUpdates", "starterDelayUpdates"]
                         .iter()
                         .any(|k| payload.get(k).is_some())
@@ -193,11 +200,14 @@ impl CoreGateway {
                 };
                 let store = self.delay_store()?.lock().unwrap();
                 // SPEC-9C：在同一个校准快照内完成所有可能拒绝保存的操作，再做唯一一次原子替换。
-                Self::validate_updates(&pending, &store)?;
-                let (response, event) = Self::hunt_response(&store, pending.config())?;
+                Self::resolve_estimates(&mut pending, &store)?;
+                let response = encode(pending.config())?;
+                let events = Self::strategy_events(&pending, &store)?;
                 pending.commit().map_err(error)?;
                 drop(store);
-                self.emit(event);
+                for event in events {
+                    self.emit(event);
+                }
                 Ok(response)
             }
             "hunt.delaySamples" => self.delay_samples(decode(payload)?),
@@ -243,11 +253,13 @@ impl CoreGateway {
     }
 
     fn hunt_draft(&self, request: HuntRequest) -> Result<PendingHunt, GatewayError> {
-        let inline = request.delay_updates.is_none() && request.starter_delay_updates.is_empty();
+        // SPEC-9C：旧调用显式提交空表也表示未编辑策略，不把回显的回退值当成新槽。
+        let inline = request.delay_updates.is_none() && request.starter_delay_updates.is_none();
         let updates = request.delay_updates.into_iter().flatten().chain(
             request
                 .starter_delay_updates
                 .into_iter()
+                .flatten()
                 .map(|(species, delay)| HuntDelayUpdate {
                     species,
                     delay,
@@ -259,12 +271,21 @@ impl CoreGateway {
             .map_err(config_error)
     }
 
-    fn validate_updates(pending: &PendingHunt, store: &DelayStore) -> Result<(), GatewayError> {
+    fn resolve_estimates(
+        pending: &mut PendingHunt,
+        store: &DelayStore,
+    ) -> Result<(), GatewayError> {
+        HuntRecipe::resolve(pending.config()).map_err(error)?;
+        pending.refresh_estimates(|species, starter, policy| {
+            estimate_delay(store, policy, species, starter).map_err(error)
+        })?;
         // SPEC-08：只有玩家主动修改的托管槽要求当下可用，历史值或普通回退只在启动时拦截。
         // 客户端回显可能已过期，动态策略必须按该物种的真实托管样本核对 200 帧窗口。
-        for &species in &pending.updated_starters {
-            let policy = &pending.config().starter_delays_by_species[&species];
-            let actual = estimate_delay(store, policy, species, true).map_err(error)?;
+        for &(species, starter) in &pending.updated {
+            if !starter {
+                continue;
+            }
+            let actual = pending.config().starter_delays_by_species[&species].next_estimate;
             ManagedRecipe::from_species(species)
                 .ok_or_else(|| GatewayError::new("当前物种没有可用的托管配方"))?
                 .validate_delay(i64::from(actual))
@@ -273,29 +294,35 @@ impl CoreGateway {
         Ok(())
     }
 
-    fn hunt_response(
+    fn strategy_events(
+        pending: &PendingHunt,
         store: &DelayStore,
-        config: &HuntConfig,
-    ) -> Result<(Value, Value), GatewayError> {
-        let species = config.target.species;
-        let recipe = HuntRecipe::resolve(config).map_err(error)?;
-        // SPEC-9C：两张表仅表达显式策略，普通默认 100 不补表，托管回退只送预检和通知。
-        let mut response = config.clone();
-        response.delay.next_estimate =
-            estimate_delay(store, &response.delay, species, false).map_err(error)?;
-        let next = if recipe.is_managed() {
-            estimate_delay(store, &delay_policy(config, species, true), species, true)
-                .map_err(error)?
-        } else {
-            response.delay.next_estimate
-        };
-        Ok((
-            encode(response)?,
-            json!({"type":"delay.estimate","species":species,"nextEstimate":next,"reason":"strategy"}),
-        ))
+    ) -> Result<Vec<Value>, GatewayError> {
+        let config = pending.config();
+        let mut events = Vec::new();
+        // SPEC-09：运行物种可能不同于编辑窗口。普通策略还影响没有专属槽的同物种托管任务，
+        // 但估算只能读托管桶，不能复制普通样本的结果或把回退写回配置。
+        for &(species, starter) in &pending.updated {
+            let table = if starter {
+                &config.starter_delays_by_species
+            } else {
+                &config.delays_by_species
+            };
+            let policy = &table[&species];
+            events.push(json!({"type":"delay.estimate","species":species,"starter":starter,"nextEstimate":policy.next_estimate,"reason":"strategy"}));
+            if !starter
+                && ManagedRecipe::from_species(species).is_some()
+                && !config.starter_delays_by_species.contains_key(&species)
+            {
+                let estimate = estimate_delay(store, policy, species, true).map_err(error)?;
+                events.push(json!({"type":"delay.estimate","species":species,"starter":true,"nextEstimate":estimate,"reason":"strategy"}));
+            }
+        }
+        Ok(events)
     }
 
     fn delay_samples(&self, request: DelayPageRequest) -> Result<Value, GatewayError> {
+        validate_hunt_species(request.species, request.starter).map_err(error)?;
         let config = self.config.hunt().map_err(config_error)?;
         let mut delay = request
             .delay
@@ -315,7 +342,7 @@ impl CoreGateway {
         let _edit = self.automation.edit.lock().unwrap();
         let config = self.config.hunt().map_err(config_error)?;
         let active_mode = config.target.species == request.species && config.starter_auto;
-        {
+        let starter = {
             let mut store = self.delay_store()?.lock().unwrap();
             // 早期前端只有物种和轮号。两桶都有该轮时使用已保存的配方，
             // 若仅一桶存在该轮则使用该桶。新调用方可明确指定模式。
@@ -349,8 +376,9 @@ impl CoreGateway {
                     "该轮样本已清除或属于只读旧版基线",
                 ));
             }
-        }
-        self.emit_current_delay(&config, request.species, active_mode, "excluded");
+            starter
+        };
+        self.emit_current_delay(&config, request.species, starter, "excluded");
         Ok(json!({"ok": true}))
     }
 
@@ -362,8 +390,11 @@ impl CoreGateway {
             .unwrap()
             .clear_species_samples(request.species)
             .map_err(error)?;
-        let active_mode = config.target.species == request.species && config.starter_auto;
-        self.emit_current_delay(&config, request.species, active_mode, "cleared");
+        // SPEC-09：按物种清空会同时影响普通和托管两个桶。
+        self.emit_current_delay(&config, request.species, false, "cleared");
+        if ManagedRecipe::from_species(request.species).is_some() {
+            self.emit_current_delay(&config, request.species, true, "cleared");
+        }
         Ok(json!({"ok": true}))
     }
 
@@ -379,7 +410,7 @@ impl CoreGateway {
             .map_err(error)
         });
         match result {
-            Ok(next)=>self.emit(json!({"type":"delay.estimate","species":species,"nextEstimate":next,"reason":reason})),
+            Ok(next)=>self.emit(json!({"type":"delay.estimate","species":species,"starter":starter,"nextEstimate":next,"reason":reason})),
             Err(e)=>{self.logs.publish(LogMessage::new(wall_ms(),LogLevel::Warn,"app",format!("样本已保存，刷新 Delay 估算失败：{e}")));}
         }
     }
@@ -503,7 +534,7 @@ impl CoreGateway {
         let _edit = self.automation.edit.lock().unwrap();
         let devices = self.automation_devices();
         let request = payload.correlation.request(devices.generation);
-        let pending = self.hunt_draft(payload)?;
+        let mut pending = self.hunt_draft(payload)?;
         // SPEC-08：预检、资产冻结与实际运行使用一致的配方，不能静默降级。
         let recipe = HuntRecipe::resolve(pending.config()).map_err(error)?;
         let mut effective = pending.config().clone();
@@ -552,7 +583,7 @@ impl CoreGateway {
         let delay = {
             let store = self.delay_store()?.lock().unwrap();
             if start {
-                Self::validate_updates(&pending, &store)?;
+                Self::resolve_estimates(&mut pending, &store)?;
             }
             let mut delay = delay_policy(config, config.target.species, managed);
             delay.next_estimate =
@@ -620,8 +651,7 @@ impl CoreGateway {
         require_ready(&result, &assets.script_errors)?;
         self.require_idle_automation()?;
         // SPEC-9C：点击启动只提交一次。回执与保存复用同一候选配置，前端无需先写盘再发起准入。
-        let response =
-            Self::hunt_response(&self.delay_store()?.lock().unwrap(), pending.config())?.0;
+        let response = encode(pending.config())?;
         // SPEC-LOCK: 在准入前封住手动串口入口，配置冻结等准备步骤也属于控制器独占窗口。
         let controller = self
             .controller
@@ -1027,6 +1057,9 @@ fn decode_hunt(payload: Value) -> Result<HuntRequest, GatewayError> {
     // SPEC-9C：显式空数组表示没有编辑，null 和混用的单项载荷均不能当成缺省兼容请求。
     if payload.get("delayUpdate").is_some()
         || payload.get("delayUpdates").is_some_and(|u| !u.is_array())
+        || payload
+            .get("starterDelayUpdates")
+            .is_some_and(|u| !u.is_object())
     {
         return Err(GatewayError::new("定点 Delay 更新格式无效"));
     }
@@ -1353,10 +1386,11 @@ impl AutomationSink for CoreGateway {
             }
             WorkflowEvent::DelayEstimateChanged {
                 species,
+                starter,
                 next_estimate,
                 reason,
             } => {
-                json!({"type":"delay.estimate", "species":species, "nextEstimate":next_estimate, "reason":reason})
+                json!({"type":"delay.estimate", "species":species, "starter":starter, "nextEstimate":next_estimate, "reason":reason})
             }
             WorkflowEvent::RunStopping { run_id, by_user } => {
                 let mut last = self.automation.last_stopping.lock().unwrap();

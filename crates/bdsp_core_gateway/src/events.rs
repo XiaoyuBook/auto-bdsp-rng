@@ -448,7 +448,8 @@ impl State {
         let key = match kind {
             "preflight" if event["task"] == "tid" => "preflight.tid".into(),
             "preflight" => "preflight.hunt".into(),
-            "delay.estimate" => format!("delay.estimate.{}", event["species"]),
+            // SPEC-09：同物种的普通和托管估算分别保存，重连时不能只回放最后编辑的模式。
+            "delay.estimate" => format!("delay.estimate.{}.{}", event["species"], event["starter"]),
             "static.progress" => format!("static.progress.{}", event["jobId"]),
             "capture.progress" if event.get("runId").is_some() => "run.capture".into(),
             _ => kind.to_owned(),
@@ -520,13 +521,18 @@ impl State {
         events.extend(
             self.current
                 .iter()
-                .filter(|(key, _)| {
-                    key.starts_with("static.progress.") || key.starts_with("delay.estimate.")
-                })
+                .filter(|(key, _)| key.starts_with("static.progress."))
                 .map(|(_, value)| value.clone()),
         );
         extend(events, &["run.preparing", "run.started"]);
         events.extend(self.rounds.values().cloned());
+        // 前端要先看到运行物种、模式和冻结值，才可接收对应的下轮估算。
+        events.extend(
+            self.current
+                .iter()
+                .filter(|(key, _)| key.starts_with("delay.estimate."))
+                .map(|(_, value)| value.clone()),
+        );
         extend(events, RUN);
         events.extend(self.timeline.iter().cloned());
         extend(

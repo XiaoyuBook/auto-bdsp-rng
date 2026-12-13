@@ -71,7 +71,7 @@ interface Backend {
 
 前端在两次采样之间只按 `etaMs − (now − at)` 插值倒计时，**不推算 Adv**。
 
-**delay 冻结：** `round.started.summary.frozen` 给出本轮冻结的 `delay`、策略和 `_闪帧`，本轮内不应变化。新样本、改策略或划除样本后，用 `delay.estimate { species, nextEstimate, reason }` 更新「下轮预计」。
+**Delay 冻结**　`round.started.summary.frozen` 给出本轮冻结的 `delay`、策略和 `_闪帧`。新样本、改策略、划除或清空样本后，`delay.estimate { species, starter, nextEstimate, reason }` 只更新同物种、同任务模式的「下轮预计」。旧事件缺省 `starter` 时沿用运行模式。重连按物种和模式分别回放，普通策略变更也会通知尚未设置专属策略的托管桶。
 
 ## 4. 视频和坐标（框选精度依赖此约定）
 
@@ -122,7 +122,7 @@ interface Backend {
 | `config.previewRoi` | `{ configId, roi, threshold, templateDraftId? }`：编辑期临时套用草稿（不落盘），之后 overlay 按草稿出分；`{ clear: true }`：结束编辑或取消，恢复当前生效配置 |
 | overlay | `matchScore`（**没有有效分数时省略**，不要发 0。前端会显示「待匹配」）、`threshold`（实际使用的阈值）、`matchAt`、`matchRoi`、`matchConfigId`、`matchPreview`（是否来自草稿）、`matchReason`（没有分数的原因，例如「ROI 比模板小」）。分数确实为 0 时照常发送 0 |
 
-御三家专用配置建议设置 `locked: ['template','npc','advanced','onePkNpc']`，只开放 ROI 和阈值。固定时序参数在采集时临时套用，不写回文件。
+御三家专用配置返回 `locked: ['npc','advanced','onePkNpc']`，可标定眼睛模板、ROI 和匹配阈值。固定时序参数在采集时临时套用，不写回文件。
 
 监看栏的宽度、收起状态保存在浏览器 localStorage，不依赖后端。
 

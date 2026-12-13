@@ -59,6 +59,9 @@ pub struct DelayStrategyConfig {
     pub ewma_alpha: f64,
     /// 密集闭区间允许的最大端点差（帧）。
     pub dense_interval_width: u32,
+    /// SPEC-9C：只读旧基线可带有当前估算器不使用的扩展参数。
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for DelayStrategyConfig {
@@ -70,6 +73,7 @@ impl Default for DelayStrategyConfig {
             window_size: 5,
             ewma_alpha: 0.5,
             dense_interval_width: 2,
+            extra: Default::default(),
         }
     }
 }
@@ -94,6 +98,9 @@ pub struct DelaySample {
     pub observed_at: Option<String>,
     /// 是否从 Delay 估算排除该轮。
     pub excluded: bool,
+    /// SPEC-9C：划除其他轮次时原样保留样本附加信息。
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl DelaySample {
@@ -137,6 +144,9 @@ pub struct LegacyBaseline {
     /// 旧版计划分配的下一轮号（也可包含清理历史后留下的跨度）。
     #[serde(default = "first_round")]
     pub next_round_number: u64,
+    /// SPEC-9C：清空新样本时不能裁剪旧基线的扩展字段。
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 const fn first_round() -> u64 {
@@ -153,12 +163,49 @@ struct Document {
     modes: BTreeMap<u32, BTreeMap<String, Vec<DelaySample>>>,
 }
 
+// SPEC-9C：备份工具可恢复 LastWriteTime，长度和写入时间相同也不能复用已替换的校准库。
+// 查询文件系统变更时间，避免每次估算都读取完整历史。
+#[derive(Clone, Copy, PartialEq)]
+struct FileStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+    change: (i64, i64),
+}
+
+#[cfg(windows)]
+fn change_time(file: &std::fs::File) -> std::io::Result<(i64, i64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY：借用的文件句柄在同步调用内有效，缓冲区类型及长度与 FileBasicInfo 一致。
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((info.CreationTime, info.ChangeTime))
+}
+
+#[cfg(unix)]
+fn change_time(file: &std::fs::File) -> std::io::Result<(i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok((meta.ctime(), meta.ctime_nsec()))
+}
+
 /// 持久化 Delay 样本仓库。宿主应在单一实例上串行提交，避免同目录多写入者覆盖快照。
-/// 建议启动时先做只读迁移，再开始采样。仓库的生命周期与运行历史独立。
 pub struct DelayStore {
     path: PathBuf,
     document: Document,
-    stamp: Option<(std::time::SystemTime, u64)>,
+    stamp: Option<FileStamp>,
 }
 
 impl DelayStore {
@@ -172,9 +219,16 @@ impl DelayStore {
         Self::load(path)
     }
 
-    fn stamp(path: &Path) -> Result<Option<(std::time::SystemTime, u64)>, StoreError> {
-        match std::fs::metadata(path) {
-            Ok(m) => Ok(Some((m.modified()?, m.len()))),
+    fn stamp(path: &Path) -> Result<Option<FileStamp>, StoreError> {
+        match std::fs::File::open(path) {
+            Ok(file) => {
+                let m = file.metadata()?;
+                Ok(Some(FileStamp {
+                    modified: m.modified()?,
+                    len: m.len(),
+                    change: change_time(&file)?,
+                }))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -182,7 +236,7 @@ impl DelayStore {
 
     /// SPEC-9C：长驻网关只在文件发生变化时重读。新文件校验失败保留旧快照并拒绝本次操作。
     pub fn refresh(&mut self) -> Result<(), StoreError> {
-        if Self::stamp(&self.path)? != self.stamp {
+        if self.stamp.is_none() || Self::stamp(&self.path)? != self.stamp {
             *self = Self::load(self.path.clone())?;
         }
         Ok(())
@@ -289,6 +343,7 @@ impl DelayStore {
             observed_at,
             excluded,
             round_number,
+            extra: Default::default(),
         };
         sample.normalize()?;
         let mut next = self.document.clone();

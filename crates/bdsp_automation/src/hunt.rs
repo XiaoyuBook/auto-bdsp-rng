@@ -2630,6 +2630,7 @@ impl HuntRound<'_, '_, '_> {
                 .map(|next_estimate| {
                     self.ctx.sink.on_event(WorkflowEvent::DelayEstimateChanged {
                         species: self.frozen.species,
+                        starter: self.runner.frozen.recipe.is_managed(),
                         next_estimate,
                         reason: "reverse".into(),
                     });

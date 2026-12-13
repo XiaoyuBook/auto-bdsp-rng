@@ -138,6 +138,9 @@ pub struct HuntDelay {
     /// 校准建议基准值（帧），仅用于显示。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recommended_base: Option<u32>,
+    /// SPEC-9C：跨版本编辑其他物种、模式和阈值时保留未知策略参数。
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 mod frontend_strategy {
@@ -179,6 +182,7 @@ impl Default for HuntDelay {
             ewma_alpha: None,
             dense_interval_width: None,
             recommended_base: None,
+            extra: Map::new(),
         }
     }
 }
@@ -193,6 +197,7 @@ impl HuntDelay {
             window_size: self.window,
             ewma_alpha: self.ewma_alpha.unwrap_or(0.5),
             dense_interval_width: self.dense_interval_width.unwrap_or(2),
+            extra: Map::new(),
         };
         config.validate()?;
         Ok(config)
@@ -591,7 +596,8 @@ fn validate_persisted_hunt_format(value: &Value) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn validate_hunt_species(species: u32, starter: bool) -> Result<(), StoreError> {
+/// SPEC-08：校验图鉴号及模式，不支持的组合在策略提交与样本查询时均返回错误。
+pub fn validate_hunt_species(species: u32, starter: bool) -> Result<(), StoreError> {
     if !(1..=493).contains(&species) || (starter && !STARTER_SPECIES.contains(&species)) {
         return Err(invalid("Delay 配置的物种图鉴号无效。"));
     }
@@ -611,14 +617,31 @@ fn validate_loop(mode: LoopMode, max: u32) -> Result<(), StoreError> {
 pub struct PendingHunt {
     path: PathBuf,
     config: HuntConfig,
-    /// 本次主动提交的专属策略，含兼容调用首次初始化的槽位。
-    pub updated_starters: BTreeSet<u32>,
+    /// 本次主动提交的（图鉴号，托管模式），含兼容调用首次初始化的槽位。
+    pub updated: BTreeSet<(u32, bool)>,
 }
 
 impl PendingHunt {
     /// 返回同一次合并的候选快照，预检或估算失败时直接丢弃事务即可。
     pub fn config(&self) -> &HuntConfig {
         &self.config
+    }
+
+    /// SPEC-09：只刷新已有策略的预计帧数，不为回退新建槽。估算失败时丢弃候选，磁盘不变。
+    pub fn refresh_estimates<E>(
+        &mut self,
+        estimate: impl Fn(u32, bool, &HuntDelay) -> Result<u32, E>,
+    ) -> Result<(), E> {
+        for (starter, table) in [
+            (false, &mut self.config.delays_by_species),
+            (true, &mut self.config.starter_delays_by_species),
+        ] {
+            for (&id, policy) in table {
+                policy.next_estimate = estimate(id, starter, policy)?;
+            }
+        }
+        self.config.attach_delay();
+        Ok(())
     }
 
     /// SPEC-9C：用一次原子替换提交全部变更，失败时原文件保持不变。
@@ -774,15 +797,18 @@ impl ConfigStore {
         inline: bool,
     ) -> Result<PendingHunt, StoreError> {
         let saved = self.hunt()?;
-        let mut updated_starters = BTreeSet::new();
+        let mut updated = BTreeSet::new();
         let mut next = if let Some(mut next) = draft {
             next.validate()?;
             next.import_current_delay();
             let species = next.target.species;
             let mut ordinary = saved.delays_by_species;
             let mut starters = saved.starter_delays_by_species;
-            if let Some(delay) = next.delays_by_species.remove(&species) {
-                ordinary.entry(species).or_insert(delay);
+            if let Some(delay) = next.delays_by_species.remove(&species)
+                && let std::collections::btree_map::Entry::Vacant(slot) = ordinary.entry(species)
+            {
+                slot.insert(delay);
+                updated.insert((species, false));
             }
             if inline
                 && next.starter_auto
@@ -790,7 +816,7 @@ impl ConfigStore {
                 && let std::collections::btree_map::Entry::Vacant(slot) = starters.entry(species)
             {
                 slot.insert(delay);
-                updated_starters.insert(species);
+                updated.insert((species, true));
             }
             next.delays_by_species = ordinary;
             next.starter_delays_by_species = starters;
@@ -799,25 +825,31 @@ impl ConfigStore {
             saved
         };
         let mut seen = BTreeSet::new();
-        for update in updates {
+        for mut update in updates {
             validate_hunt_species(update.species, update.starter)?;
             update.delay.strategy_config()?;
             if !seen.insert((update.species, update.starter)) {
                 return Err(invalid("同一物种与模式不能重复提交 Delay 策略。"));
             }
-            if update.starter {
-                updated_starters.insert(update.species);
-                next.starter_delays_by_species
-                    .insert(update.species, update.delay);
+            updated.insert((update.species, update.starter));
+            let table = if update.starter {
+                &mut next.starter_delays_by_species
             } else {
-                next.delays_by_species.insert(update.species, update.delay);
+                &mut next.delays_by_species
+            };
+            // SPEC-9C：客户端只认识自身版本的策略参数，不能清掉其他版本附带的字段。
+            if let Some(previous) = table.remove(&update.species) {
+                for (key, value) in previous.extra {
+                    update.delay.extra.entry(key).or_insert(value);
+                }
             }
+            table.insert(update.species, update.delay);
         }
         next.attach_delay();
         Ok(PendingHunt {
             path: self.automation_path("hunt.json"),
             config: next,
-            updated_starters,
+            updated,
         })
     }
 
