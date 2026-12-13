@@ -179,10 +179,10 @@ flowchart TD
 - 主窗在正常关闭时原子保存正常窗口位置、尺寸及 DPI。显示器变化时按当前工作区恢复。手柄映射沿用数据目录文件 `controller-keymap.json`。宿主校验动作和键位后原子保存，将新映射同步到已安装的钩子。
 - `live` 在交付 JPEG 时保留本代最近 12 张原帧。`X-Frame-Key` 是编辑接口使用的十进制帧号。`X-Frame-Seq` 用于显示排序。换源后，两种标识都须与新代匹配。
 - **Windows 手柄键盘输入**：
-  - 宿主在 `tauri-shell` 进程内接收 `WH_KEYBOARD_LL`。本应用处于前台时，Wry 运行时还会从 Windows Raw Input 提供键盘设备事件。两条来源共享按键生命周期与手动通道。主窗、独立预览与浮窗中的 WebView 用带版本的键位快照同步拦截默认文本输入。主窗和浮窗收到活动 `Esc` 时还可请求关闭当前手柄，宿主在窗口线程核对会话、输入代数和控制状态。网页事件不产生手柄报告。以仓库内原版 EasyCon 标准版的键盘模式为基准，控制态下在普通桌面切换前台程序仍应接收按下、松开和 `Esc`。控制态按 EasyCon 的注册虚拟键码和首按结果处理后续重复消息。Windows 投递的普通软件映射按键走同一路径，带 `LLKHF_LOWER_IL_INJECTED` 的输入始终透传。活动 `Esc` 的按下请求关闭，松开交给前台。[原版消息处理](../third_party/EasyCon/src/EasyCon.WinInput/LowLevelKeyboard.cs)、[标准版 Esc 绑定](../third_party/EasyCon/src/EasyCon2/App/EasyConForm.cs)
-  1. **控制、待机、关闭**。玩家从菜单、命令面板或工具页主动打开手柄时，主窗直接发送主动开窗命令。宿主启用已连接且空闲的控制器，然后创建并显示浮窗，启用失败向用户返回原因。控制态在当前 Windows 桌面对映射键全局接管，未映射键交给前台程序。切换主窗、预览或第三方应用继续控制。浮窗左键切换待机与启用，活动态按 `Esc` 关闭，待机时普通 `Esc` 放行。菜单、中键和 `Ctrl+Esc` 共用关闭路径，释放输入、停录一次并卸钩。录制自动显示浮窗只影响可见性。[原生键盘绑定](../third_party/EasyCon/src/EasyCon.WinInput/KeyBinder.cs)
+  - 宿主在 `tauri-shell` 进程内接收 `WH_KEYBOARD_LL`。本应用处于前台时，Wry 运行时还会从 Windows Raw Input 提供键盘设备事件。两条来源共享按键生命周期与手动通道。主窗、独立预览与浮窗中的 WebView 用带版本的键位快照同步拦截默认文本输入。主窗和浮窗收到活动 `Esc` 时还可请求关闭当前手柄，宿主在窗口线程核对会话、输入代数和控制状态。网页事件不产生手柄报告。以 `3ef82ce` 归档中的 EasyCon 标准版的键盘模式为基准，控制态下在普通桌面切换前台程序仍应接收按下、松开和 `Esc`。控制态按 EasyCon 的注册虚拟键码和首按结果处理后续重复消息。Windows 投递的普通软件映射按键走同一路径，带 `LLKHF_LOWER_IL_INJECTED` 的输入始终透传。活动 `Esc` 的按下请求关闭，松开交给前台。[原版消息处理](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/3ef82ce63d2ad33ab1339d25311cb8d73ed88252/third_party/EasyCon/src/EasyCon.WinInput/LowLevelKeyboard.cs)、[标准版 Esc 绑定](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/3ef82ce63d2ad33ab1339d25311cb8d73ed88252/third_party/EasyCon/src/EasyCon2/App/EasyConForm.cs)
+  1. **控制、待机、关闭**。玩家从菜单、命令面板或工具页主动打开手柄时，主窗直接发送主动开窗命令。宿主启用已连接且空闲的控制器，然后创建并显示浮窗，启用失败向用户返回原因。控制态在当前 Windows 桌面对映射键全局接管，未映射键交给前台程序。切换主窗、预览或第三方应用继续控制。浮窗左键切换待机与启用，活动态按 `Esc` 关闭，待机时普通 `Esc` 放行。菜单、中键和 `Ctrl+Esc` 共用关闭路径，释放输入、停录一次并卸钩。录制自动显示浮窗只影响可见性。[原生键盘绑定](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/3ef82ce63d2ad33ab1339d25311cb8d73ed88252/third_party/EasyCon/src/EasyCon.WinInput/KeyBinder.cs)
   2. **双线程微秒级零阻塞隔离**：独立 Win32 消息泵线程回调内严禁执行 IPC、锁等待或串口 I/O，仅做 `VK_CODE` 边沿去重与无锁入队并立即返回（控制态吞键 `return 1` 防止空格等按键误触后台 OBS/播放器，放行态调 `CallNextHookEx`），由独立分发线程驱动 `controller_port`，降低回调超过 Windows `LowLevelHooksTimeout` 的风险。
-  3. **松键与交接**。控制态按住方向切到另一个窗口，松键仍到达同一通道。进入待机、关闭或设备断连时清理已按住的键，任务接管优先，结束后由玩家显式重新启用。宿主先登记窗口代数与首帧水位，再启用输入，使开窗边界的短按及分发阶段能归入同一窗口。启用后的首个非中立键盘报告独立排队，首按的快速松开另发一帧。后续键盘报告沿用 EasyCon 的 30 ms 最小间隔，各控件每个周期取最后一次变化。[原生发送循环](../third_party/EasyCon/src/EasyCon.Device/NintendoSwitchPriv.cs)
+  3. **松键与交接**。控制态按住方向切到另一个窗口，松键仍到达同一通道。进入待机、关闭或设备断连时清理已按住的键，任务接管优先，结束后由玩家显式重新启用。宿主先登记窗口代数与首帧水位，再启用输入，使开窗边界的短按及分发阶段能归入同一窗口。启用后的首个非中立键盘报告独立排队，首按的快速松开另发一帧。后续键盘报告沿用 EasyCon 的 30 ms 最小间隔，各控件每个周期取最后一次变化。[原生发送循环](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/3ef82ce63d2ad33ab1339d25311cb8d73ed88252/third_party/EasyCon/src/EasyCon.Device/NintendoSwitchPriv.cs)
 
 ---
 
@@ -322,7 +322,7 @@ flowchart TD
    - `ConfigStore::prepare_hunt` 校验当前文件和原始草稿，按物种与模式合并显式更新。保存完成估算与回执构造后才 `PendingHunt::commit`。启动还要通过准入、首轮冻结、接管和工作线程创建，提交失败时关闭工作线程闸门并释放许可。反查在 `DelayStore::append_checked` 的候选快照上构造回执，校验失败不推进样本轮号。
 2. **双层参数冻结契约（Two-Level Immutability）**：
    - **任务级冻结（`RunFrozen`）**：物种、玩家存档档案（`BD`/`SP`/`BDSP` 与 16 位 `TID`/`SID`，旧配置默认 `BDSP / 12345 / 54321`，见 `SPEC-32`）、配方/脚本、测种与过场配置、启动入口（`从测种脚本开始 / 从捕获 Seed 开始 / 从校正开始`）在启动瞬间拍快照锁定，运行期间修改界面草稿绝不干扰当前运行；
-   - **轮次级冻结（`RoundFrozen`）**：每轮开局读取最新 **`TargetFilter[]`（多组目标筛选条件）** 与 **`DelayStrategy`（延迟策略）**，锁定本轮目标搜索条件与整数 `Delay`；运行中用户在界面微调筛选条件或 Delay 策略，本轮保持稳定不跳变，安全地从**下一轮**生效。
+   - **轮次级冻结（`RoundFrozen`）** 每轮开局读取最新的多组目标筛选条件、Delay 策略和对应模式的判闪阈值。首轮采用启动时冻结的配置，后续改动从下一轮生效。每轮复核托管和逃跑续搜所需的阈值，检查失败即停机，避免带着无效阈值开始下一轮操作。
 3. **过帧、校正与容错闭环**：
    - 预留为正且剩余帧数大于预留时，先过帧到预留边界，再校正。剩余帧数等于或小于预留时运行过场脚本，从首次校正起按冻结的过场配置选择 7 眨线性时钟或 20 眨 Timeline（[已修复，待实机复测](HARDWARE_VALIDATION.md#hunt-n02-config)）。定点候选表按 Seed 的 `[0, 搜索上限]` 生成。校正只更新推进与时钟，按实际触发帧从原表保留或顺延锁定，临近目标且 `6 <= remaining < _闪帧` 时按原版动态缩短副本 `_闪帧` 并立即撞闪（`SPEC-31`），展示行数上限为 20 万（`SPEC-02`、`SPEC-03`、`SPEC-21`、`SPEC-31`）。
    - 普通校正失败可原地补救测种，过场校正连败两次直接按轮次策略重开。后续按当前状态继续多段过帧，已选过帧脚本须通过存在性、编译及 `_目标帧数` 预检。过场后补过帧令 `$地下过帧=0`（`SPEC-05`、`SPEC-10`）。
