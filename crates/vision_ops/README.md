@@ -35,3 +35,5 @@ cargo test -p vision_ops --all-features --test vision real_onnx_inference -- --i
 设置 `VISION_TEST_DIRECTML=1` 可请求 DirectML。用 `VISION_TEST_EXPECT_BACKEND=directml` 检查设备是否实际选用了该 provider，或者用 `cpu` 验证 CPU 降级。
 
 Windows x64 调试构建已用 ONNX Runtime 1.30.0 和 PP-OCRv6 small 对含中文及空格的模型路径运行真实推理。单行 280×72 样本热运行约 74–84 ms，两行 280×144 样本约 250–253 ms，字面输出均一致。样本为渲染的数字图，实机采集帧的读数、阈值和 DirectML GPU 性能需单独验收。
+
+`real_onnx_inference` 对每张 ROI 连续做三对借用与所有权转移请求，逐一核对期望文本、原文和实际后端。`queue` 仅计入队到工作线程接收，`inference` 包含输入转换、预处理和模型调用。首个 `DetRec` 会初始化管线。用 `cargo test --release -p vision_ops owned_ocr_submission_preserves_reading_and_measures_copy_savings -- --nocapture` 单独比较每轮八张 1080p 图像的复制及 RGB 转换。两项均不测 WebView 绘制或 Switch 时序。

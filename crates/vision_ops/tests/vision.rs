@@ -534,7 +534,6 @@ fn missing_models_report_path_before_loading_runtime() {
     );
 }
 
-
 #[test]
 #[ignore = "需要真实 PP-OCR 模型、运行时和 ROI 图像"]
 fn real_onnx_inference() {
@@ -563,6 +562,16 @@ fn real_onnx_inference() {
                 .unwrap();
             println!("{mode:?} ({run}) => {result:?}");
             assert_eq!(result.text, expected, "{mode:?}");
+            // SPEC-27：同一像素经两条提交路径必须得到同样的原文、约束读数和实际后端。
+            // 复制测试夹具仅用于交付所有权，队列和推理时长读取引擎计时，不包含夹具复制。
+            let owned = engine
+                .recognize_owned(image.clone(), mode, OcrConstraint::FreeText, 0.5)
+                .unwrap();
+            println!("{mode:?} owned ({run}) => {owned:?}");
+            assert_eq!(owned.text, expected);
+            assert_eq!(owned.raw_text, result.raw_text);
+            assert_eq!(owned.backend, result.backend);
+            assert!(owned.timing.is_some() && result.timing.is_some());
             if let Ok(backend) = std::env::var("VISION_TEST_EXPECT_BACKEND") {
                 let expected_backend = match backend.as_str() {
                     "cpu" => OcrBackend::Cpu,
