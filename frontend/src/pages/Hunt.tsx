@@ -379,9 +379,10 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
                 <div className="slots">
                   <div className="slot"><div className="lbl"><b>过场脚本</b><span className="tag req">可选</span></div><ScriptPicker value={cfg.scripts.transition} onChange={(v) => setScript('transition', v)} category="transition" /><span className="why">{huntTransitionHint(cfg.transitionReserve)}</span></div>
                   <div className={'slot ' + (slotMissing('escape') ? 'missing ' : '') + (focusSlot?.slot === 'escape' ? 'focus' : '')}>
-                    <div className="lbl"><label className="chk"><input type="checkbox" checked={cfg.escapeContinue} onChange={(e) => set({ escapeContinue: e.target.checked })} /><b>逃跑续搜</b></label>{cfg.escapeContinue && <span className={'tag ' + (slotMissing('escape') ? 'warn' : 'req')}>必需</span>}</div>
+                    {/* SPEC-19: 未选脚本不触发逃跑，选中后才由正式预检校验脚本。 */}
+                    <div className="lbl"><label className="chk"><input type="checkbox" checked={cfg.escapeContinue} onChange={(e) => set({ escapeContinue: e.target.checked })} /><b>逃跑续搜</b></label>{cfg.escapeContinue && <span className={'tag ' + (slotMissing('escape') ? 'warn' : 'req')}>{byId('escape')?.required ? '必需' : '可选'}</span>}</div>
                     {cfg.escapeContinue && <ScriptPicker value={cfg.scripts.escape} onChange={(v) => setScript('escape', v)} category="escape" autoOpen={focusSlot?.slot === 'escape' ? focusSlot.seq : undefined} missing={slotMissing('escape')} />}
-                    <span className="why">{threshold === 0 ? '开启逃跑续搜需要将判闪阈值设为大于 0。' : '明确未出闪且还有后续候选时，逃跑并在本轮继续搜索'}</span>
+                    <span className="why">{threshold === 0 ? '开启逃跑续搜需要将判闪阈值设为大于 0。' : cfg.escapeContinue && !cfg.scripts.escape ? '未选择逃跑脚本时按反查配置收尾。' : '明确未出闪且还有后续候选时，逃跑并在本轮继续搜索'}</span>
                   </div>
                   <TransitionConfigSlot id={cfg.transitionConfigId} configs={seedCfgs} onSelect={(id) => set({ transitionConfigId: id || undefined })} />
                 </div>

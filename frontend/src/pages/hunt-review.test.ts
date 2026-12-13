@@ -1,6 +1,6 @@
 import { Children, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { BackendEvent, HuntConfig, RoundSummary } from '../contract/types';
+import type { BackendEvent, HuntConfig, LoopMode, RoundSummary } from '../contract/types';
 import { SampleBackend } from '../sample/backend';
 import { connectBackend, getState, missingRequired, setState } from '../store';
 import { SeedConfigField } from '../ui/SeedConfigEditor';
@@ -194,6 +194,46 @@ it.each(['direct', 'preflight'] as const)('通过 %s 编辑、取消并重开普
   for (const command of ['hunt.preflight', 'hunt.start']) {
     expect(request).toHaveBeenCalledWith(command, expect.objectContaining({ config: expect.objectContaining({ seedConfigId: normalId, transitionConfigId: transitionId }) }));
   }
+});
+
+// SPEC-05/10/13/19: 样例依照正式预检显示首轮的必需槽，重开和未闪后的可选动作不能拦截首轮。
+const loopModes: LoopMode[] = [{ kind: 'once' }, { kind: 'count', count: 2 }, { kind: 'infinite' }];
+it.each(loopModes.flatMap((loop) => (['script', 'capture', 'correction'] as const).flatMap((start) =>
+  ['seed', 'advance', 'escape'].map((slot) => ({ loop, start, slot })))),
+)('样例定点首轮 $loop.kind / $start 缺 $slot', ({ loop, start, slot }) => {
+  const backend = new SampleBackend();
+  const config = readyHunt(backend);
+  config.loop = loop;
+  config.start = start;
+  config.existingSeed = { seed0: '0000000000000001', seed1: '0000000000000002', adv: 3 };
+  config.escapeContinue = true;
+  config.scripts = { ...config.scripts, escape: '逃跑.txt', [slot]: null };
+  const checks = backend.huntPreflight(config);
+  const required = slot === 'seed' && start === 'script';
+  expect(missingRequired(checks).map(({ id }) => id)).toEqual(required ? ['seed'] : []);
+  expect(checks.find(({ id }) => id === slot)).toMatchObject({ required, status: required ? 'missing' : 'warn' });
+  // 即使未选逃跑脚本，打开续搜开关时也必须保留正阈值保护。
+  expect(missingRequired(backend.huntPreflight({ ...config, shinyThresholdSec: 0 })).map(({ id }) => id)).toContain('parameters');
+});
+
+it.each(loopModes.flatMap((loop) => (['script', 'capture'] as const).map((start) => ({ loop, start }))))(
+  '样例自动 TID 首轮 $loop.kind / $start 缺测种脚本', ({ loop, start }) => {
+    const backend = new SampleBackend();
+    const checks = backend.tidPreflight({ ...backend.tid, loop, start, scripts: { naming: '取名.txt' } });
+    expect(missingRequired(checks).map(({ id }) => id)).toEqual(start === 'script' ? ['tidSeed'] : []);
+    expect(checks.find(({ id }) => id === 'tidSeed')?.status).toBe(start === 'script' ? 'missing' : 'warn');
+  },
+);
+
+// SPEC-19: 正式网关没有为未选逃跑脚本返回必需项，表单也应提示按反查配置收尾。
+it.each([false, true])('空逃跑槽不标为必需，反查脚本已选 %s', (reverse) => {
+  const cfg = readyHunt(new SampleBackend());
+  cfg.escapeContinue = true;
+  cfg.scripts.reverse = reverse ? '反查.txt' : null;
+  const view = mount(() => HuntConfigView({ cfg, savedConfig: cfg, setCfg: vi.fn(), dirty: false, applySaved: vi.fn() }));
+  button(view(), '过场与逃跑续搜').props.onClick();
+  expect(text(view())).toContain('逃跑续搜可选');
+  expect(text(view())).toContain('未选择逃跑脚本时按反查配置收尾');
 });
 
 // SPEC-02/03: 只有过场脚本启用且预留大于零时才要求有效的过场配置。

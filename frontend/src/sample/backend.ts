@@ -20,6 +20,15 @@ import { validSeedTimeDelay } from '../lib/seedConfig';
 // SPEC-08: 固定策略直接回显输入，动态策略只显示夹具或已有响应，不在浏览器估算。
 const displayDelay = (delay: HuntDelay): HuntDelay => ({ ...delay, nextEstimate: delay.strategy === 'fixed' ? delay.base : delay.nextEstimate });
 
+// SPEC-10/13: 现场捕获或校正可以完成首轮，空测种槽只影响后续重开。样例只展示提示。
+function seedScriptCheck(config: HuntConfig | TidConfig, id: 'seed' | 'tidSeed'): PreflightItem {
+  const required = config.start === 'script';
+  const path = config.scripts.seed;
+  return { id, group: 'script', label: id === 'seed' ? '测种脚本' : 'id 测种脚本', required,
+    status: path ? 'ok' : required ? 'missing' : 'warn', detail: path ?? '未选择',
+    why: required ? '从测种脚本开始需要' : '首轮可不选，未选择时无法重开下一轮', fix: { kind: 'pickScript', slot: id } };
+}
+
 type Listener = (e: BackendEvent) => void;
 
 // SPEC-32: 对齐 bdsp_rng 的定点物种表，双版本通用仍可查两边。
@@ -1020,7 +1029,6 @@ export class SampleBackend implements Backend {
     const items: PreflightItem[] = [];
     const t = c.target;
     const starter = c.starterAuto && !!t && isStarter(t.species);
-    const looping = c.loop.kind !== 'once';
     const startWhy: Record<StartPoint, string> = {
       script: '从测种脚本开始',
       capture: '直接捕获 Seed',
@@ -1062,18 +1070,18 @@ export class SampleBackend implements Backend {
           detail: transition?.id ?? (c.transitionConfigId ? `${c.transitionConfigId}（未找到）` : '请选择过场配置'),
           fix: transition ? { kind: 'editSeedConfig', configId: transition.id } : undefined });
       }
-      const seedRequired = c.start === 'script' || looping;
-      items.push({ id: 'seed', group: 'script', label: '测种脚本', status: s.seed ? 'ok' : 'missing', required: seedRequired,
-        detail: s.seed ?? '未选择', why: c.start === 'script' ? '从测种脚本开始需要' : looping ? '循环的后续轮次需要重新测种' : '单次且不从测种开始时可不选', fix: { kind: 'pickScript', slot: 'seed' } });
-      items.push({ id: 'advance', group: 'script', label: '过帧脚本', status: s.advance ? 'ok' : 'missing', required: true,
-        detail: s.advance ?? '未选择', why: '把 RNG 推进到目标附近', fix: { kind: 'pickScript', slot: 'advance' } });
+      items.push(seedScriptCheck(c, 'seed'));
+      // SPEC-05: 空槽原地等待，选中后的编译和参数校验由正式网关完成。
+      items.push({ id: 'advance', group: 'script', label: '过帧脚本', status: s.advance ? 'ok' : 'warn', required: !!s.advance,
+        detail: s.advance ?? '未选择', why: s.advance ? '把 RNG 推进到目标附近' : '未选择时原地等待', fix: { kind: 'pickScript', slot: 'advance' } });
       items.push({ id: 'shiny', group: 'script', label: '撞闪脚本', status: s.shiny ? 'ok' : 'missing', required: true,
         detail: s.shiny ?? '未选择', why: '在触发帧与目标遭遇', fix: { kind: 'pickScript', slot: 'shiny' } });
       items.push({ id: 'reverse', group: 'script', label: '捕捉反查脚本', status: s.reverse ? 'ok' : 'warn', required: false,
         detail: s.reverse ?? '未选择：不出闪时不会反查，也不会产生 delay 样本', fix: { kind: 'pickScript', slot: 'reverse' } });
+      // SPEC-19: 只有选择了逃跑脚本才会执行续搜，缺少脚本不妨碍反查。
       if (c.escapeContinue)
-        items.push({ id: 'escape', group: 'script', label: '逃跑脚本', status: s.escape ? 'ok' : 'missing', required: true,
-          detail: s.escape ?? '未选择', why: '已开启逃跑续搜', fix: { kind: 'pickScript', slot: 'escape' } });
+        items.push({ id: 'escape', group: 'script', label: '逃跑脚本', status: s.escape ? 'ok' : 'warn', required: !!s.escape,
+          detail: s.escape ?? '未选择，不执行逃跑续搜', fix: { kind: 'pickScript', slot: 'escape' } });
     }
     const delay = displayDelay(huntDelay(c, starter));
     const invalidDelay = starter && delay.nextEstimate >= STARTER_DELAY_LIMIT;
@@ -1101,7 +1109,7 @@ export class SampleBackend implements Backend {
       { id: 'video', group: 'device', label: '视频源', status: v ? 'ok' : 'missing', required: true, detail: v ? this.devices.video.device : '未连接', fix: { kind: 'connectVideo' } },
       { id: 'easycon', group: 'device', label: '伊机控', status: e ? 'ok' : 'missing', required: true, detail: e ? this.devices.easycon.port : '未连接', fix: { kind: 'connectEasyCon' } },
       { id: 'seedConfig', group: 'seed', label: 'TID Seed 配置', status: 'ok', required: true, detail: c.seedConfigId, fix: { kind: 'editSeedConfig', configId: c.seedConfigId } },
-      { id: 'tidSeed', group: 'script', label: 'id 测种脚本', status: c.scripts.seed ? 'ok' : 'missing', required: c.start === 'script' || c.loop.kind !== 'once', detail: c.scripts.seed ?? '未选择', why: c.start === 'script' ? '从测种脚本开始需要' : '循环的后续轮次需要', fix: { kind: 'pickScript', slot: 'tidSeed' } },
+      seedScriptCheck(c, 'tidSeed'),
       { id: 'tidNaming', group: 'script', label: '取名脚本', status: c.scripts.naming ? 'ok' : 'missing', required: true, detail: c.scripts.naming ?? '未选择', why: '在触发帧运行', fix: { kind: 'pickScript', slot: 'tidNaming' } },
     ];
   }
