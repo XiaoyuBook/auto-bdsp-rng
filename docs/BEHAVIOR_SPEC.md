@@ -200,7 +200,7 @@
 
 **第三轮追踪**　[真实 Gateway 事务回归](../crates/bdsp_core_gateway/tests/hunt_transactions.rs)记录 483 专属槽、坏版本、Windows 拒绝替换、72 → 校准阈值 → 74、显式 100 和托管 77/78 分界。[启动与判闪回放](../crates/core_scenarios/tests/spec26_calibration.rs)覆盖模板和脚本来源、拒绝校正起步、首轮冻结及自定义御三家识别框。[轮次测试](../crates/bdsp_automation/src/hunt.rs)覆盖托管和逃跑续搜在下一轮冻结时复核判闪阈值。`SPEC-01/03` 的[过场与缩放回放](../crates/core_scenarios/tests/hunt.rs)按轮次与真实等待边界驱动。详见[离线验收记录](ROUND3_VALIDATION.md)和[设备复测安排](HARDWARE_VALIDATION.md)。
 
-**第四轮追踪**　IPC 全量草稿在补默认值之前核对原始结构。已有配置时，空对象、`null`、错误类型及缺少必填字段的请求在保存、预检和启动三个入口一律拒绝，`hunt.json` 与样本库逐字节不变；首次创建仍按默认值建档，旧客户端缺省档案等后续字段时沿用已保存值，见 [`empty_or_truncated_full_requests_cannot_reset_saved_player_settings`](../crates/bdsp_core_gateway/tests/hunt_transactions.rs)。提交 `delayUpdates`（含空列表）的现代请求不再用草稿中的陈旧普通策略填入空槽：三只御三家空槽加陈旧普通 100 只改阈值后，重启仍回退 66；显式普通 100 仍使托管拒绝启动，未传列表的旧调用保留首次填写，见 [`explicit_update_lists_never_turn_stale_draft_delays_into_slots`](../crates/bdsp_core_gateway/tests/hunt_transactions.rs)。
+**第四轮追踪**　IPC 全量草稿在补默认值之前核对原始结构。已有配置时，空对象、`null`、错误类型及缺少必填字段的请求在保存、预检和启动三个入口一律拒绝，`hunt.json` 与样本库逐字节不变；首次创建仍按默认值建档，旧客户端缺省档案等后续字段时沿用已保存值，见 [`empty_or_truncated_full_requests_cannot_reset_saved_player_settings`](../crates/bdsp_core_gateway/tests/hunt_transactions.rs)。提交 `delayUpdates`（含空列表）的现代请求不再用草稿中的陈旧普通策略填入空槽：三只御三家空槽加陈旧普通 100 只改阈值后，重启仍回退 66；显式普通 100 仍使托管拒绝启动，未传列表的旧调用保留首次填写，见 [`explicit_update_lists_never_turn_stale_draft_delays_into_slots`](../crates/bdsp_core_gateway/tests/hunt_transactions.rs)。预检、保存与启动共用同一显式托管更新校验，当前目标合法而另一只御三家的 fixed 78 时，预检 Delay 项也会缺失并定位图鉴号，见 [`preflight_save_and_start_reject_the_same_explicit_delay_updates`](../crates/bdsp_core_gateway/tests/hunt_transactions.rs)。
 
 ---
 

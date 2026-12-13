@@ -283,19 +283,36 @@ impl CoreGateway {
         pending.refresh_estimates(|species, starter, policy| {
             estimate_delay(store, policy, species, starter).map_err(error)
         })?;
-        // SPEC-08：只有玩家主动修改的托管槽要求当下可用，历史值或普通回退只在启动时拦截。
-        // 客户端回显可能已过期，动态策略必须按该物种的真实托管样本核对 200 帧窗口。
+        // 刷新后的 nextEstimate 已是各物种托管桶的真实估算，与预检单独估算的结果一致。
+        match Self::starter_update_issue(pending, |_, policy| Ok(policy.next_estimate))? {
+            Some(issue) => Err(GatewayError::new(issue)),
+            None => Ok(()),
+        }
+    }
+
+    /// SPEC-08：预检、保存与启动共用的显式托管 Delay 校验，返回首个问题的中文说明。
+    /// 只核对玩家本次主动提交的托管槽，按该物种托管桶的真实估算判断 200 帧窗口，
+    /// 不信任客户端回显的 nextEstimate。普通策略（包括显式 100）照常保存，
+    /// 当前托管目标能否启动由预检的 Delay 检查项另行判断。历史值或普通回退只在启动时拦截。
+    fn starter_update_issue(
+        pending: &PendingHunt,
+        estimate: impl Fn(u32, &HuntDelay) -> Result<u32, GatewayError>,
+    ) -> Result<Option<String>, GatewayError> {
         for &(species, starter) in &pending.updated {
             if !starter {
                 continue;
             }
-            let actual = pending.config().starter_delays_by_species[&species].next_estimate;
-            ManagedRecipe::from_species(species)
-                .ok_or_else(|| GatewayError::new("当前物种没有可用的托管配方"))?
-                .validate_delay(i64::from(actual))
-                .map_err(error)?;
+            let policy = &pending.config().starter_delays_by_species[&species];
+            let recipe = ManagedRecipe::from_species(species)
+                .ok_or_else(|| GatewayError::new("当前物种没有可用的托管配方"))?;
+            if let Err(failure) = recipe.validate_delay(i64::from(estimate(species, policy)?)) {
+                return Ok(Some(format!(
+                    "图鉴 {species} 的御三家托管 Delay 更新无效：{}",
+                    failure.message
+                )));
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn strategy_events(
@@ -584,15 +601,22 @@ impl CoreGateway {
         } else {
             self.freeze_hunt_scripts(config)
         };
-        let delay = {
+        let (delay, delay_update_issue) = {
             let store = self.delay_store()?.lock().unwrap();
-            if start {
+            // SPEC-08：启动与保存同样拒绝非法显式更新；预检只估算本次提交的托管槽，
+            // 用同一判断标记 Delay 检查项，不刷新无关物种，也不产生任何写入。
+            let issue = if start {
                 Self::resolve_estimates(&mut pending, &store)?;
-            }
+                None
+            } else {
+                Self::starter_update_issue(&pending, |species, policy| {
+                    estimate_delay(&store, policy, species, true).map_err(error)
+                })?
+            };
             let mut delay = delay_policy(config, config.target.species, managed);
             delay.next_estimate =
                 estimate_delay(&store, &delay, config.target.species, managed).map_err(error)?;
-            delay
+            (delay, issue)
         };
         let assets = HuntAssets {
             scripts,
@@ -626,6 +650,7 @@ impl CoreGateway {
                 .delay
                 .as_ref()
                 .map(|delay| i64::from(delay.next_estimate)),
+            delay_update_issue,
             existing_seed: assets.existing_seed,
         };
         let mut result = preflight::hunt_preflight(&context);

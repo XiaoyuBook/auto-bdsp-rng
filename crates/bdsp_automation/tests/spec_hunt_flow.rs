@@ -45,6 +45,7 @@ fn check(config: &HuntConfig, scripts: &FrozenScripts, id: &str) -> Option<Readi
         transition_template: None,
         scripts,
         estimated_delay: Some(1),
+        delay_update_issue: None,
         existing_seed: None,
     })
     .items
@@ -337,6 +338,7 @@ fn template_must_fit_in_the_search_region_and_video() {
                 transition_template: Some(seed(SeedKind::Transition)),
                 scripts: &FrozenScripts::new(),
                 estimated_delay: Some(1),
+                delay_update_issue: None,
                 existing_seed: None,
             });
             assert_eq!(

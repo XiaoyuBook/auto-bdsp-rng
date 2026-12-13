@@ -904,3 +904,78 @@ fn explicit_update_lists_never_turn_stale_draft_delays_into_slots() {
         assert_eq!(saved["delaysBySpecies"]["387"]["base"], 72, "{legacy}");
     }
 }
+
+#[test]
+fn preflight_save_and_start_reject_the_same_explicit_delay_updates() {
+    // SPEC-08：已确认反例为当前托管 387，同时提交 390 的托管 fixed 78：
+    // 预检显示 Delay 正常，保存和启动却拒绝。三者必须共用同一判断。
+    for strategy in [
+        "fixed", "last", "mode", "median", "rolling", "ema", "trimmed", "dense",
+    ] {
+        for n in [0, 1, 66, 77, 78, u32::MAX] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            DelayStore::open(root)
+                .unwrap()
+                .append(390, "starter", vec![n], None, false)
+                .unwrap();
+            let g = gateway(root);
+            let mut c = read(&g);
+            c["starterAuto"] = json!(true);
+            let c = save(&g, &c);
+            let file = root.join("automation/hunt.json");
+            let db = root.join("automation/delay-samples-v1.json");
+            let before = (fs::read(&file).unwrap(), fs::read(&db).unwrap());
+            let valid = n < 78;
+            // 基准与样本同为 n，使八种策略的真实估算都是 n（EMA 等会混合基准值）。
+            let mut u = update(390, true, n);
+            u["delay"]["strategy"] = json!(strategy);
+            // 伪造的回显不能影响判断，动态策略按 390 托管桶的真实样本估算。
+            u["delay"]["nextEstimate"] = json!(if valid { 999 } else { 1 });
+            for updates in [
+                json!([u]),
+                json!([update(393, false, 100), u, update(387, false, 72)]),
+            ] {
+                let payload = json!({"config":c,"delayUpdates":updates});
+                let label = format!("{strategy} {n} {updates}");
+                let item = preview_with(&g, &payload);
+                assert_eq!(
+                    (fs::read(&file).unwrap(), fs::read(&db).unwrap()),
+                    before,
+                    "{label}"
+                );
+                assert_eq!(item["status"] == "ok", valid, "{label} {item}");
+                let saved = g.request("hunt.saveConfig", payload.clone());
+                assert_eq!(saved.is_ok(), valid, "{label} {saved:?}");
+                if valid {
+                    fs::write(&file, &before.0).unwrap();
+                    continue;
+                }
+                let message = saved.unwrap_err().message;
+                assert!(
+                    message.contains("390") && message.contains("托管"),
+                    "{message}"
+                );
+                assert_eq!(item["why"], message, "{label}");
+                let started = g.request("hunt.start", payload).unwrap_err();
+                assert_eq!(started.message, message, "{label}");
+                assert_eq!(
+                    (fs::read(&file).unwrap(), fs::read(&db).unwrap()),
+                    before,
+                    "{label}"
+                );
+            }
+        }
+    }
+}
+
+fn preview_with(g: &CoreGateway, payload: &Value) -> Value {
+    let p = g.request("hunt.preflight", payload.clone()).unwrap();
+    p["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "delay")
+        .unwrap()
+        .clone()
+}

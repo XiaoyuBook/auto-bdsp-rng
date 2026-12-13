@@ -100,6 +100,9 @@ pub struct HuntPreflight<'a> {
     pub scripts: &'a FrozenScripts,
     /// 由该物种和配方对应的样本估算，单位为帧。
     pub estimated_delay: Option<i64>,
+    /// SPEC-08：本次显式提交的 Delay 更新中首个非法项的说明（可能属于其他物种），
+    /// 由网关按保存与启动相同的校验求得。存在时 Delay 检查项判为缺失。
+    pub delay_update_issue: Option<String>,
     /// `Correction` 起点要求非全零 Seed，推进量单位为帧。
     pub existing_seed: Option<(SeedPair64, u64)>,
 }
@@ -258,12 +261,15 @@ fn hunt_checker<'a>(config: &HuntConfig) -> ReadinessChecker<HuntPreflight<'a>> 
         ))
     });
     checker.register(move |ctx| {
-        let issue = match ctx.estimated_delay {
-            Some(delay) if delay >= 0 => managed
-                .and_then(|r| r.validate_delay(delay).err())
-                .map(|e| e.message),
-            _ => Some("Delay 估算不可用".to_owned()),
-        };
+        let issue = ctx
+            .delay_update_issue
+            .clone()
+            .or_else(|| match ctx.estimated_delay {
+                Some(delay) if delay >= 0 => managed
+                    .and_then(|r| r.validate_delay(delay).err())
+                    .map(|e| e.message),
+                _ => Some("Delay 估算不可用".to_owned()),
+            });
         Some(check_item(
             "delay",
             "Delay 策略",
