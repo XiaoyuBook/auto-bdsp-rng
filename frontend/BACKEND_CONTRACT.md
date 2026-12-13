@@ -102,6 +102,7 @@ interface Backend {
 - `round.started.summary.frozen.target`（`RoundFrozen.target`）：本轮开始时冻结的目标。运行中修改条件只影响下一轮。
 - TID 目标池仍是多个 Display TID，不受影响。
 - `hunt.getConfig` 和 `hunt.saveConfig` 返回规范化的 `HuntConfig`。普通 `shinyThresholdSec` 允许为 `0`，托管读 `starterShinyThresholdSec`。已有文件缺少现行托管字段或含退役 `starterDelay` 时拒绝读写，提示备份后重配（SPEC-9C）。
+- `hunt.saveConfig`、`hunt.preflight`、`hunt.start` 的 `config` 必须是对象。已有 `hunt.json` 时还必须带齐 `HuntConfig` 的必填字段（`target`、`seedConfigId`、`range`、`maxWait`、`start`、`loop`、`delay`、`scripts`、`starterAuto`、`shinyThresholdSec`、`escapeContinue`、`correction`、`transitionReserve`）。空对象、`null`、错误类型或缺字段的草稿返回 `CONFIG_INVALID`，消息含「已拒绝本次提交，原配置未修改」，两个文件和内存均不变。旧客户端可省略 `profile`、`autoRecordOnShiny`、`starterShinyThresholdSec`、`reverseWindow`、`syncMode`、`syncNature`，此时沿用已保存值。首次创建时缺省字段取默认值（SPEC-32、SPEC-9C）。
 - `autoRecordOnShiny` 缺省开启，后端长按 Capture 5000 ms。现行脚本为 `seed`、`advance`、`transition`、`shiny`、`escape`、`reverse`。`sync` / `noSync` 选择初始队首，只有体型条件实际收窄时才搜另一表。换队首与瞬移选槽复用 `advance`、`shiny`，历史同步槽及录像路径不执行（SPEC-09、SPEC-20）。
 - 配置页向 `hunt.preflight`、`hunt.saveConfig` 传 `{ config, delayUpdates }`。每条更新为 `{ species, starter, delay }`，同一物种和模式只能出现一次。判闪校准传 `delayUpdates: []`。兼容 `starterDelayUpdates` 物种表，未传列表时允许当前物种首次填入专属槽。运行页单项 `hunt.saveConfig { delayUpdate }` 不得混用全量载荷。
 - `delaysBySpecies` 和 `starterDelaysBySpecies` 只存显式策略。普通缺省 100 帧，托管依次使用专属、同物种普通、66 帧。显式普通 100 也会参与回退，此时托管无法启动。`delay` 回显普通值，界面从预检 `items` 中 `id=delay` 的 `delay.nextEstimate` 读取实际估算。提交专属策略按托管样本重算，必须在 0–77 帧内。只在下一轮刷新冻结值。

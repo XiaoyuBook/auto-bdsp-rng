@@ -625,3 +625,190 @@ fn corrupt_config_during_reverse_does_not_append_a_failed_round() {
         }
     }
 }
+
+/// 固定种子的线性同余生成器。失败信息带种子和序号，可直接重放同一组输入。
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0 >> 33
+    }
+}
+
+/// `frontend/src/contract/types.ts` 中 `HuntConfig` 的必填字段（`autoRecordOnShiny` 由前端兼容补齐，除外）。
+const REQUIRED: [&str; 13] = [
+    "target",
+    "seedConfigId",
+    "range",
+    "maxWait",
+    "start",
+    "loop",
+    "delay",
+    "scripts",
+    "starterAuto",
+    "shinyThresholdSec",
+    "escapeContinue",
+    "correction",
+    "transitionReserve",
+];
+/// 后续版本新增、旧客户端可能缺省的字段。已有配置时沿用磁盘值，不能被默认值替换。
+const INHERITED: [&str; 6] = [
+    "profile",
+    "autoRecordOnShiny",
+    "starterShinyThresholdSec",
+    "reverseWindow",
+    "syncMode",
+    "syncNature",
+];
+
+fn without(config: &Value, fields: &[&str]) -> Value {
+    let mut config = config.clone();
+    for field in fields {
+        config.as_object_mut().unwrap().remove(*field);
+    }
+    config
+}
+
+#[test]
+fn empty_or_truncated_full_requests_cannot_reset_saved_player_settings() {
+    // SPEC-32/9C：已确认反例 `{"config":{},"delayUpdates":[]}` 曾把 493/SP/444/555/7.5/p.ecs
+    // 重置为 387/BDSP/12345/54321/4.0/空。三个提交入口都必须拒绝，两个文件逐字节不变。
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    DelayStore::open(root)
+        .unwrap()
+        .append(493, "normal", vec![72], None, false)
+        .unwrap();
+    let g = gateway(root);
+    let mut c = read(&g);
+    c["target"]["species"] = json!(493);
+    c["profile"] = json!({"version":"SP","tid":444,"sid":555});
+    c["shinyThresholdSec"] = json!(7.5);
+    c["scripts"]["reverse"] = json!("p.ecs");
+    c["extraKey"] = json!({"keep":[1,2]});
+    let saved = g
+        .request(
+            "hunt.saveConfig",
+            json!({"config":c,"delayUpdates":[update(493,false,72),update(387,true,70)]}),
+        )
+        .unwrap();
+    assert_eq!(
+        saved["profile"],
+        json!({"version":"SP","tid":444,"sid":555})
+    );
+    let file = root.join("automation/hunt.json");
+    let db = root.join("automation/delay-samples-v1.json");
+    let before = (fs::read(&file).unwrap(), fs::read(&db).unwrap());
+    let mut bad = vec![
+        (
+            "原始反例".to_owned(),
+            json!({"config":{},"delayUpdates":[]}),
+        ),
+        ("空对象".into(), json!({"config":{}})),
+        ("缺少 config".into(), json!({"delayUpdates":[]})),
+        ("null".into(), json!({"config":null,"delayUpdates":[]})),
+        ("数组".into(), json!({"config":[]})),
+        ("字符串".into(), json!({"config":"493"})),
+        ("数字".into(), json!({"config":0})),
+        ("布尔".into(), json!({"config":true})),
+        (
+            "只有目标".into(),
+            json!({"config":{"target":saved["target"]},"delayUpdates":[]}),
+        ),
+    ];
+    for field in REQUIRED {
+        let partial = without(&saved, &[field]);
+        bad.push((
+            format!("缺 {field}"),
+            json!({"config":partial,"delayUpdates":[]}),
+        ));
+        bad.push((format!("旧调用缺 {field}"), json!({"config":partial})));
+        for wrong in [Value::Null, json!([[]])] {
+            let mut typed = saved.clone();
+            typed[field] = wrong.clone();
+            bad.push((
+                format!("{field}={wrong}"),
+                json!({"config":typed,"delayUpdates":[]}),
+            ));
+        }
+    }
+    let seed = 0x5EED_0401;
+    let mut rng = Lcg(seed);
+    for case in 0..48 {
+        let mask = (rng.next() as u32 & 0x1FFF) | 1 << (rng.next() % 13);
+        let removed: Vec<_> = REQUIRED
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask >> i & 1 == 1)
+            .map(|(_, f)| *f)
+            .collect();
+        bad.push((
+            format!("seed={seed:#x} case={case} 缺 {removed:?}"),
+            json!({"config":without(&saved, &removed),"delayUpdates":[]}),
+        ));
+    }
+    for (label, payload) in &bad {
+        for command in ["hunt.saveConfig", "hunt.preflight", "hunt.start"] {
+            let error = g.request(command, payload.clone()).unwrap_err();
+            assert!(
+                error.message.contains("原配置未修改"),
+                "{label} {command}: {error:?}"
+            );
+            assert_eq!(
+                (fs::read(&file).unwrap(), fs::read(&db).unwrap()),
+                before,
+                "{label} {command}"
+            );
+        }
+    }
+    assert_eq!(read(&g), saved);
+    assert_eq!(read(&gateway(root)), saved);
+    // SPEC-32：旧客户端不认识的后续字段缺省时沿用已保存档案，不回退成默认值。
+    for field in INHERITED {
+        for payload in [
+            json!({"config":without(&saved, &[field]),"delayUpdates":[]}),
+            json!({"config":without(&saved, &[field])}),
+        ] {
+            assert_eq!(
+                g.request("hunt.saveConfig", payload).unwrap(),
+                saved,
+                "{field}"
+            );
+        }
+    }
+    assert_eq!(
+        g.request(
+            "hunt.saveConfig",
+            json!({"config":without(&saved, &INHERITED)})
+        )
+        .unwrap(),
+        saved
+    );
+    assert_eq!(read(&gateway(root)), saved);
+    // 合法全量请求与单项 Delay 修改仍然生效。
+    let mut edited = saved.clone();
+    edited["shinyThresholdSec"] = json!(6.0);
+    assert_eq!(save(&g, &edited)["shinyThresholdSec"], 6.0);
+    assert_eq!(
+        set(&g, 493, false, 74)["delaysBySpecies"]["493"]["base"],
+        74
+    );
+    let restarted = read(&gateway(root));
+    assert_eq!(restarted["profile"], saved["profile"]);
+    assert_eq!(restarted["scripts"]["reverse"], "p.ecs");
+    assert_eq!(restarted["extraKey"], json!({"keep":[1,2]}));
+    assert_eq!(restarted["starterDelaysBySpecies"]["387"]["base"], 70);
+    // 首次创建时没有可被覆盖的设置，旧调用的残缺草稿仍按默认值初始化（SPEC-32 默认档案）。
+    let fresh = tempfile::tempdir().unwrap();
+    let created = gateway(fresh.path())
+        .request("hunt.saveConfig", json!({"config":{}}))
+        .unwrap();
+    assert_eq!(
+        created["profile"],
+        json!({"version":"BDSP","tid":12345,"sid":54321})
+    );
+    assert_eq!(read(&gateway(fresh.path())), created);
+}

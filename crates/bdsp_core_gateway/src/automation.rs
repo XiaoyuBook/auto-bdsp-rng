@@ -31,8 +31,8 @@ use bdsp_automation::{
 };
 use bdsp_config_store::{
     configs::{
-        ConfigStore, HuntConfig, HuntDelay, HuntDelayUpdate, PendingHunt, TidConfig,
-        validate_hunt_species,
+        ConfigStore, HUNT_REQUEST_REJECTED, HuntConfig, HuntDelay, HuntDelayUpdate, PendingHunt,
+        TidConfig, validate_hunt_species,
     },
     delay_store::DelayStore,
     seed_config::SeedKind,
@@ -100,7 +100,9 @@ impl Correlation {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HuntRequest {
-    config: HuntConfig,
+    /// SPEC-32/9C：保留原始 JSON，由配置仓库在补默认值之前核对必填结构。缺省视为 `null` 并拒绝。
+    #[serde(default)]
+    config: Value,
     #[serde(default)]
     starter_delay_updates: Option<BTreeMap<u32, HuntDelay>>,
     #[serde(default)]
@@ -1072,6 +1074,16 @@ fn error(cause: impl std::fmt::Display) -> GatewayError {
 
 fn config_error(cause: impl std::fmt::Display) -> GatewayError {
     let message = cause.to_string();
+    // SPEC-9C：残缺或类型错误的请求草稿与磁盘文件无关，不能提示玩家备份并重建原配置。
+    if message.contains(HUNT_REQUEST_REJECTED) {
+        return GatewayError {
+            message,
+            code: Some("CONFIG_INVALID".into()),
+            limit: None,
+            view_total: None,
+            guidance: Some("请重新打开定点页面读取当前配置后再提交。".into()),
+        };
+    }
     GatewayError {
         message: if message.contains("备份") && message.contains("重新配置") {
             message
@@ -1563,10 +1575,10 @@ mod tests {
         )
         .unwrap();
         let core = CoreGateway::new(crate::GatewayOptions::new(dir.path(), &scripts_dir)).unwrap();
-        let result = core.request(
-            "hunt.saveConfig",
-            json!({"config": {"target": {"species": 387, "groups": [{"shiny": "either"}]}, "starterAuto": false, "shinyThresholdSec": 7.5, "starterShinyThresholdSec": 5.0, "starterDelaysBySpecies": {}}}),
-        );
+        // 已有文件时全量草稿须含契约必填字段（SPEC-32/9C），这里只让校准库版本成为唯一问题。
+        let mut config = serde_json::to_value(HuntConfig::default()).unwrap();
+        config["shinyThresholdSec"] = json!(7.5);
+        let result = core.request("hunt.saveConfig", json!({ "config": config }));
         let error = result.unwrap_err();
         assert!(
             error.message.contains("Delay 校准库版本"),

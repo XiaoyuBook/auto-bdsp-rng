@@ -9,7 +9,7 @@ use bdsp_rng::{
     species::encounter,
 };
 use controller_port::SwitchButton;
-use replay::{Replay, corpus, golden_seed};
+use replay::{Replay, corpus, full_hunt_config, golden_seed};
 use serde_json::{Value, json};
 use std::sync::mpsc;
 use vision_ops::ocr::OcrPath;
@@ -203,13 +203,13 @@ fn check_starter_dialog(
             // SPEC-12: 默认战斗区在 1920×1080 为 (1540,620)..(1710,715)，64×64 回放边界为 (51,37)..(57,42)。
             (6, 5)
         };
-        let mut config = json!({
+        let mut config = full_hunt_config(json!({
             "target":{"species":species,"groups":[{"ivMin":target.ivs,"ivMax":target.ivs}]},
             "seedConfigId":"config_hunt_replay.json","range":64,"maxWait":1000,
             "start":"capture","loop":{"kind":"once"},"starterAuto":sample["starterAuto"],
             "delay":{"strategy":"fixed","base":0,"nextEstimate":0,"window":5},
             "scripts":{"shiny":"shiny.txt"},"autoRecordOnShiny":false
-        });
+        }));
         for (field, value) in sample[thresholds].as_object().unwrap() {
             config[field] = value.clone();
         }

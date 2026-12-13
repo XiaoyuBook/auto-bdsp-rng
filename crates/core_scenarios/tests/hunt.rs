@@ -6,18 +6,20 @@ mod replay;
 
 use bdsp_core_gateway::GatewayEventEnvelope;
 use controller_port::{HatDir, SwitchButton};
-use replay::{Replay, corpus, golden_seed};
+use replay::{Replay, corpus, full_hunt_config, golden_seed};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 const SPECIES: u32 = 483;
 
 fn config(groups: Vec<Value>) -> Value {
-    json!({"target":{"species":SPECIES,"groups":groups},"seedConfigId":"config_hunt_replay.json",
+    full_hunt_config(
+        json!({"target":{"species":SPECIES,"groups":groups},"seedConfigId":"config_hunt_replay.json",
         "range":64,"maxWait":100000,"start":"capture","loop":{"kind":"infinite"},
         "delay":{"strategy":"last","base":8,"nextEstimate":8,"window":5},
         "shinyThresholdSec":0,"reverseWindow":4,
-        "scripts":{"seed":"seed.txt","shiny":"shiny.txt","reverse":"reverse.txt","escape":"escape.txt"}})
+        "scripts":{"seed":"seed.txt","shiny":"shiny.txt","reverse":"reverse.txt","escape":"escape.txt"}}),
+    )
 }
 
 fn builtin_scripts(options: &mut bdsp_core_gateway::GatewayOptions) {

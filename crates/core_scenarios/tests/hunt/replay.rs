@@ -156,6 +156,17 @@ impl Clock for PlaybackClock {
     }
 }
 
+/// SPEC-32/9C：已有 `hunt.json` 时网关只接受契约完整的全量草稿。夹具只写关心的字段，
+/// 其余字段取 `HuntConfig::default()`，与网关首次建档时补齐的默认值一致。
+pub fn full_hunt_config(fields: Value) -> Value {
+    let mut config =
+        serde_json::to_value(bdsp_config_store::configs::HuntConfig::default()).unwrap();
+    for (key, value) in fields.as_object().unwrap() {
+        config[key] = value.clone();
+    }
+    config
+}
+
 pub fn corpus() -> Value {
     serde_json::from_str(include_str!("../../../test_corpus/rng/blink_40_seed.json")).unwrap()
 }

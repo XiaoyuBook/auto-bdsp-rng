@@ -9,7 +9,7 @@ use std::{
 use arbiter::{Clock, VirtualClock};
 use bdsp_config_store::{
     Rect,
-    configs::{ConfigStore, OcrRegion},
+    configs::{ConfigStore, HuntConfig, OcrRegion},
 };
 use bdsp_core_gateway::{CoreGateway, GatewayOptions};
 use controller_port::{MockEasyConTransport, SwitchButton, SwitchReport};
@@ -456,11 +456,19 @@ fn hunt_search_uses_the_trainer_profile_frozen_at_admission() {
             "scripts.save",
             json!({"path":"profile.txt","text":"WAIT 60000"}),
         );
-        let mut payload = json!({"config":{
+        // SPEC-32/9C：启动会落盘，之后的全量保存须契约完整，未关心的字段取默认值。
+        let mut config = serde_json::to_value(HuntConfig::default()).unwrap();
+        for (key, value) in json!({
             "seedConfigId":SEED_CONFIG_ID,"start":"capture","shinyThresholdSec":0,"range":64,
             "target":{"species":483,"groups":[{}]},"scripts":{"shiny":"profile.txt"},
             "profile":{"version":"BD","tid":tid,"sid":sid}
-        }});
+        })
+        .as_object()
+        .unwrap()
+        {
+            config[key] = value.clone();
+        }
+        let mut payload = json!({ "config": config });
         let started = fixture.request("hunt.start", payload.clone());
         // SPEC-32: 在首轮搜索前保存不兼容的档案，运行必须继续使用准入时冻结的版本和 ID。
         payload["config"]["profile"] = json!({"version":"SP","tid":0,"sid":0});

@@ -15,6 +15,37 @@ pub const STARTER_SPECIES: [u32; 3] = [387, 390, 393];
 const DEFAULT_SHINY_THRESHOLD: f64 = 4.0;
 const DEFAULT_STARTER_SHINY_THRESHOLD: f64 = 5.0;
 const FRAME_1080P: (u32, u32) = (1920, 1080);
+/// SPEC-9C：IPC 全量草稿被拒绝时的固定说明，网关据此区分请求错误与磁盘文件损坏。
+pub const HUNT_REQUEST_REJECTED: &str = "已拒绝本次提交，原配置未修改";
+/// SPEC-32/9C：`frontend/src/contract/types.ts` 中 `HuntConfig` 的必填字段。
+/// 已有 `hunt.json` 时全量草稿必须逐项提供，缺失说明草稿残缺（空对象、截断或错误调用），
+/// 若交给 Serde 补默认值会把玩家的目标、档案、阈值与脚本整体重置。
+/// `autoRecordOnShiny` 由前端兼容补齐（SPEC-20），归入可沿用字段。
+const HUNT_REQUIRED_FIELDS: [&str; 13] = [
+    "target",
+    "seedConfigId",
+    "range",
+    "maxWait",
+    "start",
+    "loop",
+    "delay",
+    "scripts",
+    "starterAuto",
+    "shinyThresholdSec",
+    "escapeContinue",
+    "correction",
+    "transitionReserve",
+];
+/// SPEC-32/20/26：后续版本新增、旧客户端可能不认识的可选字段。
+/// 已有配置时缺省沿用磁盘值，避免旧调用丢失玩家档案等设置；首次创建时使用默认值。
+const HUNT_INHERITED_FIELDS: [&str; 6] = [
+    "profile",
+    "autoRecordOnShiny",
+    "starterShinyThresholdSec",
+    "reverseWindow",
+    "syncMode",
+    "syncNature",
+];
 // SPEC-24: OCR 框仅解析仍在使用的字段，历史训练家证框随其他未知字段安全忽略。
 const OCR_FIELDS: [&str; 10] = [
     "nature",
@@ -402,6 +433,38 @@ impl HuntConfig {
         Ok(config)
     }
 
+    /// SPEC-32/9C：解析 IPC 全量草稿。必须在 Serde 补齐默认值之前核对原始结构：
+    /// 非对象一律拒绝；`saved` 为已有磁盘配置时缺少任一必填字段即拒绝，
+    /// 可选的后续字段缺省时沿用 `saved`。`saved` 为空（首次创建）时没有可覆盖的设置，
+    /// 残缺草稿按默认值初始化，保留旧调用的建档能力。拒绝时不读写任何文件。
+    fn from_request(raw: Value, saved: Option<&Self>) -> Result<Self, StoreError> {
+        let Value::Object(mut object) = raw else {
+            return Err(request_error("定点配置必须是对象"));
+        };
+        if let Some(saved) = saved {
+            let missing: Vec<_> = HUNT_REQUIRED_FIELDS
+                .into_iter()
+                .filter(|field| !object.contains_key(*field))
+                .collect();
+            if !missing.is_empty() {
+                return Err(request_error(format!(
+                    "定点配置不完整，缺少 {}",
+                    missing.join("、")
+                )));
+            }
+            let saved = serde_json::to_value(saved).map_err(StoreError::Json)?;
+            for field in HUNT_INHERITED_FIELDS {
+                if !object.contains_key(field)
+                    && let Some(value) = saved.get(field)
+                {
+                    object.insert(field.into(), value.clone());
+                }
+            }
+        }
+        serde_json::from_value(Value::Object(object))
+            .map_err(|error| request_error(format!("定点配置字段类型或格式无效：{error}")))
+    }
+
     fn import_current_delay(&mut self) {
         // SPEC-9C：未分表的当前普通策略只初始化空槽，回显的默认 100 不是用户选择。
         if self.delay_species.is_some() || !self.delay.is_default() {
@@ -553,7 +616,7 @@ fn tid_targets<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<
 }
 
 // SPEC-9C: 磁盘持久化格式必须显式保存独立御三家阈值与物种 Delay 表。
-// IPC 请求和前端草稿仍通过 HuntConfig::normalize 使用合法默认值，只有已有文件走此预检。
+// IPC 草稿由 HuntConfig::from_request 在补默认值前核对必填字段，只有已有文件走此预检。
 fn validate_persisted_hunt_format(value: &Value) -> Result<(), StoreError> {
     let object = value
         .as_object()
@@ -594,6 +657,14 @@ fn validate_persisted_hunt_format(value: &Value) -> Result<(), StoreError> {
         }
     }
     Ok(())
+}
+
+fn request_error(detail: impl std::fmt::Display) -> StoreError {
+    let detail = detail.to_string();
+    invalid(format!(
+        "{}，{HUNT_REQUEST_REJECTED}。请重新打开定点页面读取当前配置后再提交。",
+        detail.trim_end_matches('。')
+    ))
 }
 
 /// SPEC-08：校验图鉴号及模式，不支持的组合在策略提交与样本查询时均返回错误。
@@ -728,6 +799,11 @@ impl ConfigStore {
 
     /// 读取当前 `hunt.json`。文件缺失返回默认设置，损坏文件提示备份和重新配置。
     pub fn hunt(&self) -> Result<HuntConfig, StoreError> {
+        Ok(self.saved_hunt()?.unwrap_or_default())
+    }
+
+    /// 读取已有 `hunt.json`，文件缺失返回 `None`，用于区分首次创建与覆盖已有配置。
+    fn saved_hunt(&self) -> Result<Option<HuntConfig>, StoreError> {
         let value = match atomic::read_json::<Value>(&self.automation_path("hunt.json")) {
             Ok(value) => value,
             // SPEC-9C: 损坏文件不得静默回退默认值，保留原件供玩家备份。
@@ -739,10 +815,10 @@ impl ConfigStore {
             Err(error) => return Err(error),
         };
         let Some(value) = value else {
-            return Ok(HuntConfig::default());
+            return Ok(None);
         };
         validate_persisted_hunt_format(&value)?;
-        HuntConfig::normalize(value)
+        HuntConfig::normalize(value).map(Some)
     }
 
     /// 保存定点页面配置并返回规范化结果。新提交的御三家修改按图鉴号合并。
@@ -779,7 +855,8 @@ impl ConfigStore {
                 delay: delay.clone(),
             })
         });
-        self.prepare_hunt(Some(config), updates, true)?.commit()
+        let draft = serde_json::to_value(config).map_err(StoreError::Json)?;
+        self.prepare_hunt(Some(draft), updates, true)?.commit()
     }
 
     /// 只更新指定物种与模式的 Delay 策略，当前运行轮次维持原快照。失败不写盘。
@@ -787,23 +864,28 @@ impl ConfigStore {
         self.prepare_hunt(None, [update], false)?.commit()
     }
 
-    /// SPEC-9C：读取最新设置，校验原草稿后合并显式更新。`draft` 缺省表示只修改策略。
+    /// SPEC-9C：读取最新设置，校验原草稿后合并显式更新。`draft` 为 IPC 原始草稿，缺省表示只修改策略。
+    /// 原始草稿先按 [`HuntConfig::from_request`] 核对结构，残缺时拒绝且不读写文件。
     /// `inline` 仅兼容未传更新列表的调用方首次填写当前物种专属表；现代草稿不得固化回退值。
     /// 同一物种及模式重复提交、策略损坏或文件异常均返回错误，不写盘。
     pub fn prepare_hunt(
         &self,
-        draft: Option<HuntConfig>,
+        draft: Option<Value>,
         updates: impl IntoIterator<Item = HuntDelayUpdate>,
         inline: bool,
     ) -> Result<PendingHunt, StoreError> {
-        let saved = self.hunt()?;
+        let saved = self.saved_hunt()?;
         let mut updated = BTreeSet::new();
-        let mut next = if let Some(mut next) = draft {
-            next.validate()?;
-            next.import_current_delay();
+        let mut next = if let Some(raw) = draft {
+            let mut next = HuntConfig::from_request(raw, saved.as_ref())?;
+            // 草稿本身的非法值属于请求错误，与磁盘文件无关，不提示备份重建。
+            next.validate()
+                .map_err(|error| request_error(format!("定点配置无效：{error}")))?;
+            let saved = saved.unwrap_or_default();
             let species = next.target.species;
             let mut ordinary = saved.delays_by_species;
             let mut starters = saved.starter_delays_by_species;
+            next.import_current_delay();
             if let Some(delay) = next.delays_by_species.remove(&species)
                 && let std::collections::btree_map::Entry::Vacant(slot) = ordinary.entry(species)
             {
@@ -822,7 +904,7 @@ impl ConfigStore {
             next.starter_delays_by_species = starters;
             next
         } else {
-            saved
+            saved.unwrap_or_default()
         };
         let mut seen = BTreeSet::new();
         for mut update in updates {

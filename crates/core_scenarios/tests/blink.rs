@@ -622,10 +622,20 @@ fn failed_seed_test_logs_the_observation_used_by_the_solver() {
     );
 }
 
+/// SPEC-32/9C：已有 `hunt.json` 时网关只接受契约完整的全量草稿。这里只写关心的字段，
+/// 其余字段取 `HuntConfig::default()`，与网关首次建档时补齐的默认值一致。
 fn hunt_config(start: &str, loop_kind: &str) -> Value {
-    json!({"seedConfigId":CONFIG, "start":start, "loop":{"kind":loop_kind},
+    let mut config =
+        serde_json::to_value(bdsp_config_store::configs::HuntConfig::default()).unwrap();
+    for (key, value) in json!({"seedConfigId":CONFIG, "start":start, "loop":{"kind":loop_kind},
         "shinyThresholdSec":0, "scripts":{"seed":"重开.txt","shiny":"撞帧.txt"}
     })
+    .as_object()
+    .unwrap()
+    {
+        config[key] = value.clone();
+    }
+    config
 }
 
 fn start_hunt(rig: &Rig, config: Value) -> Value {
