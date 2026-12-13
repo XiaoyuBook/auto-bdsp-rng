@@ -99,6 +99,7 @@ Assert-Plan 'full CI suite' @{ Full = $true } @(
     $frontendAndShell[0]
     $frontendAndShell[1]
     $frontendAndShell[2]
+    'npm.cmd --prefix frontend run verify:build-order'
     "$architecture -Offline"
     "$coreTest --offline --workspace --all-features"
     $frontendAndShell[3]

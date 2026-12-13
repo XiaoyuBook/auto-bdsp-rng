@@ -15,8 +15,11 @@ npm.cmd run dev      # http://127.0.0.1:5173/
 | `npm run dev` | 开发服务器（含样例后端） |
 | `npm run build` | 类型检查 + 生产构建到 `dist/` |
 | `npm test` | 单元测试（宿主适配器、任务状态、框选几何等） |
+| `npm run verify:build-order` | 在临时目录检查干净构建、开发后构建、构建后开发再构建及重复构建的所有产物路径和 SHA-256 |
 | `npm run shots` | 验收走查：用本机 Edge 无头浏览器走通关键情形，断言并截图到 `screenshots/`（需先 `npm run dev`；可用 `EDGE=` 指定浏览器路径） |
 | `npm run verify:r2` | 第二轮整改验收：条件组、Seed 配置新增/编辑与眼睛画布、搜索选择器、表单对齐、监看栏，截图到 `screenshots/r2/` |
+
+开发资源由 `node scripts/copy-assets.mjs --dev` 准备，遇到 `public/sample` 中内容不同的同名文件时提示备份。正式构建只打包白名单资源，不清理开发目录。`npm test` 包含用户文件保护及多分块污染反例，仓库根目录的 `.\scripts\test-affected.ps1 -Full` 还会执行四次隔离构建。
 
 走查截图仅保留在本地或 CI 产物中，不纳入主线版本控制。历史完整快照可从 `archive/easycon` 分支恢复。
 

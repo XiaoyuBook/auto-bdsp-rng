@@ -105,6 +105,8 @@ try {
         Invoke-TestPlan 'npm.cmd' @('--prefix', 'frontend', 'test')
         Invoke-TestPlan 'npm.cmd' @('--prefix', 'frontend', 'run', 'build')
         Invoke-TestPlan 'node' @('frontend/scripts/verify-pad-pixels.mjs')
+        # 四次隔离构建放在全量验收，快速资源保护检查随 frontend test 执行。
+        if ($Full) { Invoke-TestPlan 'npm.cmd' @('--prefix', 'frontend', 'run', 'verify:build-order') }
     }
 
     if ($checkCore) {

@@ -9,6 +9,7 @@ public/icon.png
 public/sprites/
 
 public/sample/iv-species-bdsp.json
+public/sample/frame-cave.jpg
 
 # 走查截图仅作本地或 CI 产物，历史快照从 archive/easycon 分支恢复
 screenshots/

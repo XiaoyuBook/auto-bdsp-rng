@@ -34,8 +34,11 @@ export function FramingWorkspace({ onCollapse }: { onCollapse?: () => void }) {
   const snapOp = useRef(0);
   useEffect(() => () => { operation.current++; snapOp.current++; }, []);
   useEffect(() => {
+    // 像素走查只在开发服务器暴露，关闭画布时不保留旧视图。
+    if (!import.meta.env.DEV) return;
     (window as any).__framingStage = stage;
-  });
+    return () => { if ((window as any).__framingStage === stage) delete (window as any).__framingStage; };
+  }, []);
 
   const videoConnected = video.status === 'connected';
   const takeSnapshot = async (autoFocus?: { mode: 'roi' | 'template'; roi: Rect }) => {

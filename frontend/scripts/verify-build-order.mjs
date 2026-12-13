@@ -1,79 +1,72 @@
-// 验证开发资源写入 public 后，四种命令顺序得到完全一致的正式 dist 资源。
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+// 每个顺序从无 public/dist 的独立目录开始，仅共享已安装依赖，不触碰现有开发资源和截图。
+import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { resolve } from 'node:path';
+import { checkRelease, releaseFiles } from './assets.mjs';
 
-const root = resolve(import.meta.dirname, '..');
-const publicSample = resolve(root, 'public', 'sample');
+const project = resolve(import.meta.dirname, '..');
+const sandbox = mkdtempSync(resolve(tmpdir(), 'bdsp-order-'));
+const root = resolve(sandbox, 'frontend');
 const dist = resolve(root, 'dist');
-const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+const sample = resolve(root, 'public/sample');
+const probe = resolve(sample, 'order-probe.txt');
+const expected = new Map();
 
-function run(args) {
-  const [command, ...rest] = args;
-  execFileSync(npm, ['run', command, ...rest], { cwd: root, stdio: 'inherit', shell: process.platform === 'win32' });
-}
-function runNode(script, ...args) {
-  execFileSync(process.execPath, [script, ...args], { cwd: root, stdio: 'inherit' });
-}
-function manifest(dir) {
-  const result = [];
-  function walk(current, prefix = '') {
-    for (const name of readdirSync(current).sort()) {
-      const path = resolve(current, name);
-      const relative = prefix ? `${prefix}/${name}` : name;
-      if (statSync(path).isDirectory()) walk(path, relative);
-      else result.push([relative, statSync(path).size, createHash('sha256').update(requireFile(path)).digest('hex')]);
-    }
-  }
-  walk(dir);
-  return result;
-}
-function requireFile(path) {
-  // 动态导入会使脚本在 Node ESM 下失去同步读接口，这里使用原生同步读取。
-  return readFileSync(path);
-}
 function prepareDev() {
-  mkdirSync(publicSample, { recursive: true });
-  writeFileSync(resolve(publicSample, 'order-probe.txt'), 'development-only\n');
-  runNode(resolve(root, 'scripts', 'copy-assets.mjs'), '--dev');
-  for (const name of ['frame-cave.jpg', 'iv-species-bdsp.json', 'order-probe.txt']) {
-    if (!existsSync(resolve(publicSample, name))) throw new Error(`开发样例资源缺失：public/sample/${name}`);
-  }
-}
-function build() {
-  run(['build']);
-  return manifest(dist);
-}
-function assertProduction(manifestEntries) {
-  const jsFiles = manifestEntries
-    .map(([name]) => name)
-    .filter((name) => name.endsWith('.js'));
-  const forbidden = ['SampleBackend', 'estimateHuntDelay', 'window.__store', 'frame-cave.jpg', 'iv-species-bdsp.json'];
-  for (const name of jsFiles) {
-    const text = readFileSync(resolve(dist, name), 'utf8');
-    for (const token of forbidden) {
-      if (text.includes(token)) throw new Error(`正式 JS ${name} 包含开发专用内容：${token}`);
-    }
-  }
-  if (manifestEntries.some(([name]) => name === 'sample' || name.startsWith('sample/'))) {
-    throw new Error('正式 dist 携带开发样例资源');
+  mkdirSync(sample, { recursive: true });
+  writeFileSync(probe, '保留用户内容');
+  execFileSync(process.execPath, ['scripts/copy-assets.mjs', '--dev'], { cwd: root, stdio: 'inherit' });
+  // 独立列出两项，避免生成器与验证器同时漏掉同一资源。
+  for (const name of ['frame-cave.jpg', 'iv-species-bdsp.json']) {
+    const file = resolve(sample, name);
+    assert.ok(existsSync(file), `缺少开发样例 ${name}`);
+    assert.ok(readFileSync(file).equals(readFileSync(resolve(project, 'sample-assets', name))), `开发资源不符 ${name}`);
   }
 }
 
-const results = [];
-// 由正式 assets 脚本按文件白名单清理，避免删掉用户放入的未知样例资源。
-runNode(resolve(root, 'scripts', 'copy-assets.mjs'));
-results.push(['clean-checkout-build', build()]);
-prepareDev();
-results.push(['dev-build', build()]);
-prepareDev();
-results.push(['build-dev-build', build()]);
-results.push(['repeat-build', build()]);
-const expected = JSON.stringify(results[0][1]);
-for (const [name, value] of results) {
-  if (JSON.stringify(value) !== expected) throw new Error(`${name} 的 dist 清单或体积与首次构建不同`);
+function build(order, dev = false) {
+  execFileSync(process.execPath, [process.env.npm_execpath, 'run', 'build'], { cwd: root, stdio: 'inherit' });
+  if (dev) assert.equal(readFileSync(probe, 'utf8'), '保留用户内容');
+  const paths = readdirSync(dist, { recursive: true, withFileTypes: true })
+    .filter((item) => item.isFile()).map((item) => resolve(item.parentPath, item.name).slice(dist.length + 1).replaceAll('\\', '/')).sort();
+  checkRelease(dist, paths);
+  assert.ok(paths.includes('index.html') && paths.some((name) => name.endsWith('.js')) && paths.some((name) => name.endsWith('.css')));
+  const assets = releaseFiles(project);
+  assert.ok(assets.some(([name]) => name.startsWith('sprites/')), '缺少正式宝可梦图标清单');
+  assert.deepEqual(paths.filter((name) => name !== 'index.html' && !name.startsWith('assets/')), assets.map(([name]) => name).sort());
+  for (const [name, source] of assets) assert.ok(readFileSync(resolve(dist, name)).equals(readFileSync(source)), `正式资源不符 ${name}`);
+  // 文件内容和相对路径逐项比对，不能用尺寸近似代替 SHA-256。
+  const manifest = new Map(paths.map((name) => [name, createHash('sha256').update(readFileSync(resolve(dist, name))).digest('hex')]));
+  if (!expected.size) for (const [name, hash] of manifest) expected.set(name, hash);
+  else assert.deepEqual(manifest, expected, `${order} 的文件或 SHA-256 发生变化`);
+  console.log(`PASS ${order}，${paths.length} 个文件，${assets.length} 项正式资源`);
 }
-if (results.some(([, value]) => value.some(([name]) => name === 'sample' || name.startsWith('sample/')))) throw new Error('正式 dist 携带开发样例资源');
-for (const [, value] of results) assertProduction(value);
-console.log(`构建顺序回归通过：${results.map(([name]) => name).join('、')}`);
+
+try {
+  mkdirSync(root);
+  for (const path of ['src', 'package.json', 'tsconfig.json', 'index.html', 'vite.config.ts', 'scripts', 'sample-assets']) {
+    cpSync(resolve(project, path), resolve(root, path), { recursive: true });
+  }
+  for (const path of ['fonts', 'pokemon', 'app-icon.png']) {
+    cpSync(resolve(project, '../docs/assets', path), resolve(sandbox, 'docs/assets', path), { recursive: true });
+  }
+  // tsc 同时检查前端测试，校准样本与 Rust 场景共用。
+  const calibration = 'crates/core_scenarios/tests/fixtures/shiny-calibration.json';
+  cpSync(resolve(project, '..', calibration), resolve(sandbox, calibration));
+  symlinkSync(resolve(project, 'node_modules'), resolve(root, 'node_modules'), 'junction');
+  build('clean → build');
+  // 第二组从无构建产物、无开发资源的状态开始。
+  rmSync(dist, { recursive: true });
+  rmSync(resolve(root, 'public'), { recursive: true });
+  prepareDev();
+  build('dev → build', true);
+  prepareDev();
+  build('build → dev → build', true);
+  build('repeated build', true);
+} finally {
+  // 只移除本次 mkdtemp 生成的目录，junction 本身随之解除，保留依赖源目录。
+  rmSync(sandbox, { recursive: true });
+}

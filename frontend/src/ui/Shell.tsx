@@ -76,7 +76,7 @@ export function Rail({ onScene, onPreview }: { onScene?: (id: string) => void; o
         <img src="./icon.png" alt="" />
         <span className="t">珍钻复刻自动乱数</span>
       </div>
-      {sample && onScene && (
+      {import.meta.env.DEV && sample && onScene && (
         <div className="rail-sample">
           <button ref={sRef} className="sample-badge" onClick={() => setUi({ popover: popover === 'sample' ? null : 'sample' })} title="当前为开发预览：所有数据来自本地样例与事件回放" data-testid="sample-badge">
             样例数据
