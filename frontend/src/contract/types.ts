@@ -537,8 +537,8 @@ export type BackendEvent =
   /** 录制中每产生一条命令（含前置 WAIT）推送一次，前端追加到草稿末尾 */
   | { type: 'script.recorded'; lines: string[] }
   | { type: 'static.progress'; jobId: string; scanned: number; range: number; matched: number; done: boolean; cancelled?: boolean; error?: string; errorDetails?: { code: string; limit: number; guidance: string }; appliedProfile?: AppliedStaticProfile }
-  /** 下轮 delay 预计值变化（新样本、改策略、划除样本） */
-  | { type: 'delay.estimate'; species: number; nextEstimate: number; reason: string }
+  /** SPEC-08/09: 下轮预计值（帧）按物种和样本模式隔离。旧事件缺少 starter 时沿用当前任务模式。 */
+  | { type: 'delay.estimate'; species: number; starter?: boolean; nextEstimate: number; reason: string }
   | { type: 'notice'; tone: 'info' | 'warn' | 'error' | 'good'; text: string };
 
 export interface ScriptRunState {

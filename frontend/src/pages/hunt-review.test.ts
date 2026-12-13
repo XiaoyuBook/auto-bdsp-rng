@@ -1,11 +1,11 @@
 import { Children, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { HuntConfig, RoundSummary } from '../contract/types';
+import type { BackendEvent, HuntConfig, RoundSummary } from '../contract/types';
 import { SampleBackend } from '../sample/backend';
 import { connectBackend, getState, missingRequired, setState } from '../store';
 import { SeedConfigField } from '../ui/SeedConfigEditor';
 import { OUTCOME } from '../ui/run';
-import { HuntConfigView, HuntPage, TransitionConfigSlot } from './Hunt';
+import { HuntConfigView, HuntPage, HuntRun, TransitionConfigSlot } from './Hunt';
 import { applyHuntDelayUpdates, huntDelayUpdates } from '../lib/hunt';
 import { HuntDelayModal } from './HuntDelayModal';
 import { RecordsPage } from './Records';
@@ -15,6 +15,7 @@ type Hook = { value: unknown; deps?: readonly unknown[]; cleanup?: void | (() =>
 const hooks = vi.hoisted(() => ({ index: 0, slots: [] as Hook[], effects: [] as Array<() => void> }));
 vi.mock('react', async (load) => ({
   ...await load<typeof import('react')>(),
+  useCallback: (fn: unknown) => fn,
   useState: (initial: unknown) => {
     const slot = hooks.slots[hooks.index++] ??= { value: typeof initial === 'function' ? initial() : initial };
     return [slot.value, (next: unknown) => { slot.value = typeof next === 'function' ? next(slot.value) : next; }];
@@ -87,6 +88,41 @@ async function settle<T>(promise: Promise<T>) {
 function readyHunt(backend: SampleBackend): HuntConfig {
   return { ...backend.hunt, loop: { kind: 'once' }, scripts: { ...backend.hunt.scripts, shiny: '撞闪.txt', reverse: null } };
 }
+
+// SPEC-08/09: 同物种普通和托管共用策略时，陈旧窗口发来的另一桶估算也不能覆盖运行页。
+it.each([387, 390, 393].flatMap((species) => [true, false].map((starter) => ({ species, starter }))))(
+  '下轮估算只接收当前物种和模式 $species / $starter', ({ species, starter }) => {
+    let emit!: (event: BackendEvent) => void;
+    disconnect = connectBackend({ request: async () => undefined as never, subscribe(fn) { emit = fn; return () => {}; } });
+    const cfg = readyHunt(new SampleBackend());
+    cfg.target = { ...cfg.target, species };
+    cfg.starterAuto = !starter; // 模拟另一窗口已切换配置，运行上下文仍以本轮冻结为准。
+    cfg.delaysBySpecies = { [species]: { strategy: 'last', base: 66, nextEstimate: 66, window: 5 } };
+    cfg.starterDelaysBySpecies = {};
+    const start = (kind: 'hunt' | 'starter') => {
+      const runId = `estimate-${kind}`;
+      emit({ type: 'run.started', runId, kind, startPoint: 'script', loop: cfg.loop, startedAt: 1 });
+      emit({ type: 'round.started', summary: { runId, kind, round: 1, startedAt: 1, outcome: 'running', candidateCount: 0, warnings: [], researchCount: 0,
+        frozen: { species, strategy: 'last', delay: 66, scriptWaitFrames: 0, target: cfg.target } } });
+      const view = mount(() => HuntRun({ cfg, saveDelay: vi.fn() }));
+      return () => nodes(view()).find((node) => typeof node.type === 'function' && node.type.name === 'FrozenCard')!.props.nextEstimate;
+    };
+    const next = start(starter ? 'starter' : 'hunt');
+    expect(next()).toBe(66);
+    emit({ type: 'delay.estimate', species, starter: !starter, nextEstimate: 100, reason: 'strategy' });
+    expect(next()).toBe(66);
+    emit({ type: 'delay.estimate', species, starter, nextEstimate: 72, reason: 'sample' });
+    expect(next()).toBe(72);
+    emit({ type: 'delay.estimate', species: 483, starter, nextEstimate: 90, reason: 'strategy' });
+    emit({ type: 'delay.estimate', species, starter: !starter, nextEstimate: 100, reason: 'sample' });
+    expect(next()).toBe(72);
+    // 旧版事件没有模式字段，沿用本次运行模式，下一任务不得继承旧事件。
+    emit({ type: 'delay.estimate', species, nextEstimate: 74, reason: 'sample' });
+    expect(next()).toBe(74);
+    expect(getState().task?.summary?.frozen.delay).toBe(66);
+    expect(start(starter ? 'hunt' : 'starter')()).toBe(66);
+  },
+);
 
 // SPEC-03: 两个配置独立选择，直接编辑和预检编辑都只回写自己的槽。
 it.each(['direct', 'preflight'] as const)('通过 %s 编辑、取消并重开普通与过场配置', async (entry) => {

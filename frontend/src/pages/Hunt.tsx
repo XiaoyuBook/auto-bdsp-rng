@@ -732,7 +732,6 @@ function CorrectionModal({ cfg, onChange, onClose }: { cfg: HuntConfig; onChange
 // ════════════════════════════ 运行 ════════════════════════════
 export function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (update: HuntDelayUpdate) => Promise<HuntConfig> }) {
   const task = useStore((s) => s.task)!;
-  const est = useStore((s) => s.delayEstimate);
   const [delayOpen, setDelayOpen] = useState(false);
   const starter = task.kind === 'starter';
   const s = task.summary;
@@ -740,10 +739,12 @@ export function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (updat
   const phases = starter ? STARTER_PHASES : threshold > 0 ? HUNT_PHASES : HUNT_PHASES.filter((item) => !item.k.includes('ocr'));
   const target = s?.frozen.target ?? cfg.target;
   const species = s?.frozen.species ?? target.species;
+  // SPEC-08/09: 首轮冻结前可能已收到其他窗口的事件，只观察当前物种与任务模式，避免覆盖样本编辑结果。
+  const est = useStore(({ delayEstimate: estimate }) => estimate?.species === species && estimate.starter === starter ? estimate : null);
   const profile = huntDelay(cfg, starter, undefined, species);
   const [estimateBeforeSave, setEstimateBeforeSave] = useState<typeof est>(null);
   const [sampleEstimate, setSampleEstimate] = useState<{ observed: typeof est; value: number }>();
-  const liveEstimate = est?.species === species && est !== estimateBeforeSave ? est : null;
+  const liveEstimate = est !== estimateBeforeSave ? est : null;
   const nextEstimate = profile.strategy === 'fixed' ? profile.base :
     (sampleEstimate && sampleEstimate.observed === est ? sampleEstimate.value : liveEstimate?.nextEstimate ?? profile.nextEstimate);
   const nextReason = profile.strategy === 'fixed' ? '固定 delay，下轮生效'

@@ -641,6 +641,10 @@ export class SampleBackend implements Backend {
           }
           this.hunt = this.mergeHuntConfig(request.config, request.starterDelayUpdates, request.delayUpdates);
         }
+        // SPEC-08/09: 样例只回显当前模式的夹具值，动态估算由真实后端负责。
+        const { target: { species }, starterAuto: starter } = this.hunt;
+        const { nextEstimate } = displayDelay(huntDelay(this.hunt, starter));
+        this.emit({ type: 'delay.estimate', species, starter, nextEstimate, reason: 'strategy' });
         this.log('hunt', '已保存定点任务配置');
         this.pushOverlay();
         return r(structuredClone(this.hunt));

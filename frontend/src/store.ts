@@ -105,7 +105,7 @@ export interface AppState {
   preflight: { hunt: PreflightItem[]; tid: PreflightItem[] };
   task: TaskView | null;
   recordsRevision: number;
-  delayEstimate: { species: number; nextEstimate: number; reason: string } | null;
+  delayEstimate: { species: number; starter: boolean; nextEstimate: number; reason: string } | null;
   script: ScriptRunState;
   recordedSeq: number;
   recorded: string[];
@@ -605,6 +605,8 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
     case 'run.started':
       if (s.task?.runId === e.runId && (taskStopping(s.task) || s.task.status === 'stopped')) return {};
       return {
+        // SPEC-09: 新任务按本次配置起步，不能带入上一次运行的旧估算。
+        delayEstimate: s.task?.runId === e.runId ? s.delayEstimate : null,
         task: {
           runId: e.runId, kind: e.kind, startPoint: e.startPoint, loop: e.loop, startedAt: e.startedAt, status: e.type === 'run.preparing' ? 'preparing' : 'running',
           round: e.type === 'run.preparing' ? 0 : 1, phase: 'idle', phaseLabel: '准备中', phaseSince: Date.now(), timeline: [], history: [],
@@ -735,8 +737,15 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       return { recorded: [...s.recorded, ...e.lines], recordedSeq: s.recordedSeq + 1 };
     case 'static.progress':
       return { staticProgress: { ...s.staticProgress, [e.jobId]: e } };
-    case 'delay.estimate':
-      return { delayEstimate: { species: e.species, nextEstimate: e.nextEstimate, reason: e.reason } };
+    case 'delay.estimate': {
+      // SPEC-08/09: 另一窗口更新不同样本桶时，保留当前轮已经收到的下轮估算。旧事件沿用任务模式。
+      const task = s.task;
+      if (!task || task.kind === 'tid') return {};
+      const starter = task.kind === 'starter';
+      const species = task.summary?.frozen.species;
+      if ((e.starter ?? starter) !== starter || (species != null && e.species !== species)) return {};
+      return { delayEstimate: { species: e.species, starter, nextEstimate: e.nextEstimate, reason: e.reason } };
+    }
     case 'notice':
       setTimeout(() => toast(e.text, e.tone));
       return {};
