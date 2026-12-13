@@ -245,10 +245,14 @@ export class SampleBackend implements Backend {
 
   // ───────────── 基础设施 ─────────────
   subscribe(l: Listener) {
+    // 中文注释：已卸载的样例实例禁止重新接收订阅，避免 StrictMode 旧实例被异步回调重新激活。
+    if (this.disposed) return () => {};
     this.listeners.add(l);
     return () => this.listeners.delete(l);
   }
   private emit(e: BackendEvent) {
+    // 卸载后的异步样例请求不得再向旧窗口发布事件，避免 StrictMode 重挂载串入旧实例。
+    if (this.disposed) return;
     if (e.type === 'run.stopped') this.lastStopReport = e.report;
     for (const l of this.listeners) l(e);
   }
@@ -401,13 +405,13 @@ export class SampleBackend implements Backend {
         const api = p.api ?? this.devices.video.api ?? 'auto';
         this.devices.video = { status: 'connecting', device, api };
         this.emit({ type: 'devices', devices: this.devices });
-        setTimeout(() => {
+        this.after(900, () => {
           this.devices.video = { status: 'connected', device, api, sourceId: `sample-${++this.sourceSequence}`, sourceWidth: 1920, sourceHeight: 1080, fps: 30 };
           this.emit({ type: 'devices', devices: { ...this.devices } });
           this.emitFrame();
           this.pushOverlay();
           this.log('capture', `视频源已连接：${device} · 1920×1080`);
-        }, 900);
+        });
         return r(undefined);
       }
       case 'devices.disconnectVideo':
@@ -421,12 +425,12 @@ export class SampleBackend implements Backend {
         const port = p.port ?? this.devices.easycon.port ?? this.devices.ports[0];
         this.devices.easycon = { status: 'connecting', port };
         this.emit({ type: 'devices', devices: { ...this.devices } });
-        setTimeout(() => {
+        this.after(700, () => {
           this.devices.easycon = { status: 'connected', port, busyBy: null };
           this.emit({ type: 'devices', devices: { ...this.devices } });
           this.log('easycon', `已连接 ${port}（115200）`);
           this.refreshPreflight();
-        }, 700);
+        });
         return r(undefined);
       }
       case 'devices.disconnectEasyCon':
@@ -555,9 +559,9 @@ export class SampleBackend implements Backend {
       case 'scripts.pause':
         if (this.script.status !== 'running') throw new Error('脚本未在运行。');
         this.setScript({ status: 'pausing' });
-        setTimeout(() => {
+        this.after(300, () => {
           if (this.script.status === 'pausing') this.setScript({ status: 'paused' });
-        }, 300);
+        });
         return r(undefined);
       case 'scripts.resume': {
         if (this.script.status !== 'paused') return r({ ok: false, reason: '脚本尚未暂停。' });
@@ -580,12 +584,12 @@ export class SampleBackend implements Backend {
       }
       case 'scripts.stop':
         this.setScript({ status: 'stopping' });
-        setTimeout(() => {
+        this.after(400, () => {
           this.setScript({ status: 'idle', action: undefined, waitLeftMs: undefined });
           this.devices.easycon.busyBy = null;
           this.emit({ type: 'devices', devices: { ...this.devices } });
           this.log('script', '脚本已停止，已释放按键');
-        }, 400);
+        });
         return r(undefined);
       case 'scripts.record':
         this.record(p.action);
