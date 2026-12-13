@@ -4,6 +4,7 @@ import { chromium } from 'playwright-core';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { roiFocused, stableMatch } from './framing-check.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = process.env.SCREENSHOT_DIR ?? resolve(root, 'screenshots');
@@ -202,7 +203,7 @@ async function noHScroll(p, label) {
   // 框选画布要等对应静帧真正交付后才可操作，按可观察的画布尺寸同步，不用固定等待猜时序。
   await p.waitForFunction(() => (document.querySelector('[data-testid=framing] canvas')?.getBoundingClientRect().height ?? 0) > 100, undefined, { timeout: 30000 });
   await p.waitForFunction(() => Boolean(window.__framingStage?.current?.view?.()), undefined, { timeout: 30000 });
-  await p.waitForFunction(() => (window.__framingStage.current?.view()?.scale ?? 0) > 0.1, undefined, { timeout: 5000 });
+  await p.waitForFunction(roiFocused, undefined, { timeout: 5000 });
   const screenOf = (x, y) => p.evaluate(([x, y]) => window.__framingStage.current.screenOf({ x, y }), [x, y]);
   const roi = () => p.evaluate(() => window.__store.getState().framing.roi);
   const drag = async (a, b) => {
@@ -222,7 +223,8 @@ async function noHScroll(p, label) {
   await p.waitForTimeout(500);
   const score = await text(p, '[data-testid=score]');
   const verdict = await text(p, '[data-testid=verdict]');
-  check('框选后立即给出匹配分数与结论', /[01]\.\d{3}/.test(score) && /0\.80/.test(score + verdict + (await text(p, '.mon-framing-assist'))), `${score} · ${verdict}`);
+  const threshold = await text(p, '[data-testid=score] + span');
+  check('框选后立即给出匹配分数与结论', stableMatch(score, threshold, verdict), `${score} ${threshold} · ${verdict}`);
   await shot(p, '05a-framing-1150');
   // 缩小 ROI 到不包含眼睛 → 应给出明确反馈
   await drag([600.5, 600.5], [760.5, 700.5]);

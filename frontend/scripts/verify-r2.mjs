@@ -1,6 +1,7 @@
 // 第二轮整改验收：在 1920×1080、1150×900、854×480 下实际操作并截图
 import { chromium } from 'playwright-core';
 import { mkdirSync } from 'node:fs';
+import { roiFocused } from './framing-check.mjs';
 const EDGE = process.env.EDGE ?? 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const BASE = process.argv[2] ?? process.env.BASE ?? 'http://127.0.0.1:5173/';
 const OUT = `${process.env.SCREENSHOT_DIR ?? 'screenshots'}/r2`;
@@ -173,7 +174,7 @@ const state = (p, f) => p.evaluate(f);
   await p.locator('[data-testid=open-roi]').click();
   await p.waitForFunction(() => (document.querySelector('[data-testid=framing] canvas')?.getBoundingClientRect().height ?? 0) > 100, undefined, { timeout: 5000 });
   await p.waitForFunction(() => Boolean(window.__framingStage?.current?.view?.()), undefined, { timeout: 30000 });
-  await p.waitForFunction(() => (window.__framingStage.current?.view()?.scale ?? 0) > 0.1, undefined, { timeout: 5000 });
+  await p.waitForFunction(roiFocused, undefined, { timeout: 5000 });
   const title = await p.locator('[data-testid=framing-title]').innerText();
   check('画布标题显示动作与配置名', title.includes('框选眼睛范围') && title.includes('config_lake.json'), title);
   check('打开画布时监看栏切换为画布', (await p.locator('[data-testid=framing]').count()) === 1 && (await p.locator('[data-testid=monitor]').count()) === 0);
@@ -223,30 +224,29 @@ const state = (p, f) => p.evaluate(f);
   const ls = await p.locator('[data-testid=seed-score]').innerText();
   check('配置内按草稿实时出分', /^\d\.\d{3}$/.test(ls), ls);
   // 试测接口要求先保存配置，走查按正式入口提交后再调用。
+  const seedEditor = p.getByTestId('seed-config-editor');
   await p.locator('[data-testid=seed-save]').click();
-  await p.waitForTimeout(600);
   // 保存会结束草稿编辑，重新打开已保存配置后再调用试测入口。
+  await seedEditor.waitFor({ state: 'detached' });
   await p.locator('[data-testid=seed-config-edit]').click();
   await p.waitForFunction(() => { const e = document.querySelector('[data-testid=seed-test]'); return e instanceof HTMLButtonElement && !e.disabled; }, undefined, { timeout: 10000 });
   await p.locator('[data-testid=seed-test]').click();
   await p.locator('[data-testid=seed-test-result]').waitFor();
   check('测试捕捉完成', (await p.locator('[data-testid=seed-test-result]').count()) === 1);
   await shot(p, '13-config-draft-tested');
-  // 保存
+  // 试测不会修改草稿，保存或取消都要等编辑器关闭后再核对选择器。
   if (await p.locator('[data-testid=seed-save]').isEnabled()) {
     await p.locator('[data-testid=seed-save]').click();
-    await p.waitForTimeout(600);
-  } else if (await p.locator('[data-testid=seed-cancel]').count()) {
+  } else {
     await p.locator('[data-testid=seed-cancel]').click();
-    await p.waitForTimeout(300);
   }
+  await seedEditor.waitFor({ state: 'detached' });
   const sel = await p.locator('[data-testid=seed-config-select]').inputValue();
   check('保存后自动选中新配置', sel === 'config_lake.json', sel);
   const saved = await state(p, () => window.__store.getState().seedConfigs.find((c) => c.id === 'config_lake.json'));
   check('新配置持久化 ROI、阈值、模板', saved && saved.roi.w === roi.w && saved.threshold === 0.82 && saved.templateSize?.w === fr.w, JSON.stringify({ roi: saved?.roi, th: saved?.threshold, t: saved?.templateSize }));
   const after = await state(p, () => window.__store.getState().seedConfigs.find((c) => c.id === 'config_cave.json'));
   check('起点配置 config_cave.json 未被修改', JSON.stringify(before) === JSON.stringify(after));
-  if (await p.locator('[data-testid=seed-cancel]').count()) await p.locator('[data-testid=seed-cancel]').click();
   // 切走再选回
   await p.locator('[data-testid=seed-config-select]').selectOption('config_cave.json');
   await p.waitForTimeout(200);
