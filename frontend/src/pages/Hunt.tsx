@@ -86,21 +86,17 @@ export function HuntPage() {
     });
     return saved;
   };
-  const saveConfig = async (config: HuntConfig) => {
-    const saved = await api().request('hunt.saveConfig', { config, delayUpdates: huntDelayUpdates(config, savedConfig) });
-    return applySaved(config, saved);
-  };
   const saveDelay = async (delayUpdate: HuntDelayUpdate) => {
     const saved = await api().request('hunt.saveConfig', { delayUpdate });
     return applySaved(savedConfig, saved);
   };
   if (showRun) return <HuntRun key={task.runId} cfg={savedConfig} saveDelay={saveDelay} />;
-  return <HuntConfigView cfg={cfg} savedConfig={savedConfig} setCfg={setCfg} dirty={JSON.stringify(cfg) !== JSON.stringify(savedConfig)} saveConfig={saveConfig} />;
+  return <HuntConfigView cfg={cfg} savedConfig={savedConfig} setCfg={setCfg} dirty={JSON.stringify(cfg) !== JSON.stringify(savedConfig)} applySaved={applySaved} />;
 }
 
 // ════════════════════════════ 配置 ════════════════════════════
-/** 显示并编辑定点草稿；保存失败时保留草稿，由页面提示。 */
-export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: { cfg: HuntConfig; savedConfig: HuntConfig; setCfg: (c: HuntConfig) => void; dirty: boolean; saveConfig: (c: HuntConfig) => Promise<HuntConfig> }) {
+/** 编辑定点草稿。保存或启动成功后将提交版本与网关确认的配置交给 applySaved，失败保留草稿。 */
+export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: { cfg: HuntConfig; savedConfig: HuntConfig; setCfg: (c: HuntConfig) => void; dirty: boolean; applySaved: (submitted: HuntConfig, saved: HuntConfig) => void }) {
   const [preflight, setPreflight] = useState<PreflightItem[]>([]);
   const fix = useStore((s) => s.fixRequest);
   const otherTask = useStore((s) => s.activity.mode !== 'normal' || Boolean(s.task && s.task.status !== 'stopped'));
@@ -193,8 +189,9 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: 
     if (!profileValid) return;
     setStarting(true);
     try {
-      const saved = await saveConfig(cfg);
-      await api().request('hunt.start', { config: saved });
+      // SPEC-9C: 设备或脚本可能在预检后失效。只让启动事务提交配置，拒绝时草稿与磁盘均保持原状。
+      const started = await api().request('hunt.start', { config: cfg, delayUpdates });
+      applySaved(cfg, started.config);
     } catch (error) {
       toast(errorText(error), 'error');
       setPreflightAttempt((value) => value + 1);
@@ -206,7 +203,8 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: 
     if (!profileValid) return;
     setSaving(true);
     try {
-      await saveConfig(cfg);
+      const saved = await api().request('hunt.saveConfig', { config: cfg, delayUpdates });
+      applySaved(cfg, saved);
       toast('已保存任务配置', 'good');
     } catch (error) {
       toast(errorText(error), 'error');
@@ -469,7 +467,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, saveConfig }: 
               {starting ? <Spinner /> : <I.play s={15} />}
               开始{starter ? '御三家全自动' : ''}
             </button>
-            <span className="dim" style={{ fontSize: 11.5, textAlign: 'center' }}>开始时会自动保存当前配置</span>
+            <span className="dim" style={{ fontSize: 11.5, textAlign: 'center' }}>启动成功后自动保存当前配置</span>
           </div>
         </aside>
       </div>

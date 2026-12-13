@@ -652,14 +652,14 @@ export class SampleBackend implements Backend {
         return r(p.requestId ? { items, ...meta } : items);
       }
       case 'hunt.start': {
-        const config = this.mergeHuntConfig(p.config);
+        const config = this.mergeHuntConfig(p.config, undefined, p.delayUpdates);
         const items = this.huntPreflight(config);
         if (items.some((i) => i.required && i.status === 'missing')) throw new Error('启动条件未满足');
-        // SPEC-32: 预检通过后才接收任务，拒绝错误版本时保留已保存的档案。
-        this.hunt = config;
+        // SPEC-9C/32: 仅在启动被接收后回显已保存配置，拒绝重复启动时保留原档案。
         const runId = rid();
-        this.prepareRun(runId, this.hunt.starterAuto ? 'starter' : 'hunt', this.hunt, () => this.startHuntRun(runId));
-        return r({ runId });
+        this.prepareRun(runId, config.starterAuto ? 'starter' : 'hunt', config, () => this.startHuntRun(runId));
+        this.hunt = config;
+        return r({ runId, config: structuredClone(config) });
       }
       case 'tid.getConfig':
         return r(structuredClone(this.tid));

@@ -18,7 +18,7 @@ const base: HuntConfigInput = {
 function renderConfig(patch: Partial<HuntConfigInput>) {
   const cfg = normalizeHuntConfig({ ...base, ...patch });
   return renderToStaticMarkup(createElement(HuntConfigView, {
-    cfg, savedConfig: cfg, setCfg: () => {}, dirty: false, saveConfig: async () => cfg,
+    cfg, savedConfig: cfg, setCfg: () => {}, dirty: false, applySaved: () => {},
   }));
 }
 

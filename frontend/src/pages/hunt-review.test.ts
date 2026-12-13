@@ -5,8 +5,8 @@ import { SampleBackend } from '../sample/backend';
 import { connectBackend, getState, missingRequired, setState } from '../store';
 import { SeedConfigField } from '../ui/SeedConfigEditor';
 import { OUTCOME } from '../ui/run';
-import { HuntConfigView, TransitionConfigSlot } from './Hunt';
-import { huntDelayUpdates } from '../lib/hunt';
+import { HuntConfigView, HuntPage, TransitionConfigSlot } from './Hunt';
+import { applyHuntDelayUpdates, huntDelayUpdates } from '../lib/hunt';
 import { HuntDelayModal } from './HuntDelayModal';
 import { RecordsPage } from './Records';
 
@@ -102,7 +102,7 @@ it.each(['direct', 'preflight'] as const)('通过 %s 编辑、取消并重开普
   let config: HuntConfig = initialConfig;
   const setCfg = (next: HuntConfig) => { config = next; };
   const request = vi.spyOn(backend, 'request');
-  const view = mount(() => HuntConfigView({ cfg: config, savedConfig: initialConfig, setCfg, dirty: true, saveConfig: (cfg) => backend.request('hunt.saveConfig', { config: cfg }) }));
+  const view = mount(() => HuntConfigView({ cfg: config, savedConfig: initialConfig, setCfg, dirty: true, applySaved: vi.fn() }));
   button(view(), '过场与逃跑续搜').props.onClick();
   const renderSlot = (component: typeof SeedConfigField | typeof TransitionConfigSlot) =>
     mount(() => component(nodes(view()).find((node) => node.type === component)!.props as never));
@@ -253,7 +253,7 @@ it.each([
   let config = await settle(backend.request('hunt.getConfig', {}));
   setState(() => ({ seedConfigs: backend.seedConfigs, connected: true, devices: backend.devices }));
   const view = mount(() => HuntConfigView({ cfg: config, savedConfig: initialConfig, setCfg: (next) => { config = next; },
-    dirty: true, saveConfig: (draft) => backend.request('hunt.saveConfig', { config: draft }) }));
+    dirty: true, applySaved: vi.fn() }));
   const field = (key: string) => nodes(view()).find(({ props }) => props.id === `hunt-profile-${key}`)!;
   expect(config.profile).toEqual({ version: 'BDSP', tid: 12345, sid: 54321 });
   expect(field('version').props.value).toBe('BDSP');
@@ -279,7 +279,7 @@ it.each((['tid', 'sid'] as const).flatMap((key) => [-1, 65536, 0.5, NaN, Infinit
     let config = initialConfig;
     setState(() => ({ seedConfigs: backend.seedConfigs, connected: true, devices: backend.devices }));
     const view = mount(() => HuntConfigView({ cfg: config, savedConfig: initialConfig, setCfg: (next) => { config = next; },
-      dirty: true, saveConfig: (draft) => backend.request('hunt.saveConfig', { config: draft }) }));
+      dirty: true, applySaved: vi.fn() }));
     nodes(view()).find(({ props }) => props.id === `hunt-profile-${key}`)?.props.onChange({ currentTarget: { valueAsNumber: id } });
     expect(button(view(), '保存配置').props.disabled).toBe(true);
     expect(find(view(), 'start').props.disabled).toBe(true);
@@ -341,8 +341,8 @@ it.each([[387, 390, 393, 493, 387], [393, 493, 390, 387, 393]].map((sequence) =>
       item.id === 'delay' ? { ...item, delay: { ...saved.delay, strategy: 'last', nextEstimate: display[config.target.species] } } : item));
     disconnect = connectBackend(backend);
     setState(() => ({ seedConfigs: backend.seedConfigs, connected: true, devices: backend.devices }));
-    const saveConfig = vi.fn(async (draft: HuntConfig) => draft);
-    const view = mount(() => HuntConfigView({ cfg, savedConfig: saved, setCfg: (next) => { cfg = next; }, dirty: true, saveConfig }));
+    const applySaved = vi.fn((draft: HuntConfig, _saved: HuntConfig) => draft);
+    const view = mount(() => HuntConfigView({ cfg, savedConfig: saved, setCfg: (next) => { cfg = next; }, dirty: true, applySaved }));
     const editor = mount(() => {
       const node = nodes(view()).find(({ type }) => typeof type === 'function' && type.name === 'TargetEditor')!;
       return (node.type as (props: Node['props']) => ReactNode)(node.props);
@@ -358,11 +358,61 @@ it.each([[387, 390, 393, 493, 387], [393, 493, 390, 387, 393]].map((sequence) =>
       await vi.advanceTimersByTimeAsync(160);
       expect(text(find(view(), 'delay-btn'))).toContain(String(display[species]));
       await button(view(), '保存配置').props.onClick();
-      const submitted = saveConfig.mock.calls.at(-1)![0];
+      const submitted = applySaved.mock.calls.at(-1)![0];
       expect(submitted.target.species).toBe(species);
       expect(submitted.starterAuto).toBe(species !== 493);
       expect(huntDelayUpdates(submitted, saved)).toEqual([]);
       expect(submitted.delay).toEqual(saved.delay);
+    }
+  },
+);
+
+// SPEC-9C: 点击启动与单独保存是两条不同事务，启动失败不能先写盘或把编辑中草稿标记为已保存。
+it.each([387, 390, 393, 493].flatMap((species) => [false, true].flatMap((accept) => [false, true].map((editDelay) => ({ species, accept, editDelay })))))(
+  '启动仅一次提交 $species，接受=$accept，修改策略=$editDelay', async ({ species, accept, editDelay }) => {
+    const initial = readyHunt(new SampleBackend());
+    const starter = species !== 493;
+    const baseline = { ...initial, starterAuto: starter, target: { ...initial.target, species }, shinyThresholdSec: 4 };
+    let persisted = structuredClone(baseline);
+    const updates = editDelay ? [{ species, starter, delay: { ...initial.delay, base: 72, nextEstimate: 72 } }] : [];
+    // 让回执含服务端新值，区分提交的草稿与真正落盘的配置。
+    const accepted = applyHuntDelayUpdates({ ...baseline, shinyThresholdSec: 7.5, range: 12345 }, updates);
+    const request = vi.fn(async (command: string, payload: Record<string, any>) => {
+      if (command === 'hunt.getConfig') return structuredClone(persisted);
+      if (command === 'hunt.preflight') return { items: [], configRevision: payload.configRevision, requestId: payload.requestId };
+      if (command === 'hunt.saveConfig') { persisted = structuredClone(payload.config); return persisted; }
+      if (command === 'hunt.start') {
+        if (!accept) throw new Error('启动时设备被占用');
+        persisted = structuredClone(accepted);
+        return { runId: 'accepted', config: persisted };
+      }
+      return [];
+    });
+    disconnect = connectBackend({ request: request as never, subscribe: () => () => {} });
+    setState(() => ({ connected: true, seedConfigs: new SampleBackend().seedConfigs }));
+    const page = mount(() => HuntPage());
+    page();
+    await vi.advanceTimersByTimeAsync(160);
+    const draft = applyHuntDelayUpdates({ ...(page() as Node).props.cfg, shinyThresholdSec: 7.5 }, updates);
+    (page() as Node).props.setCfg(draft);
+    const view = mount(() => HuntConfigView((page() as Node).props as Parameters<typeof HuntConfigView>[0]));
+    view();
+    await vi.advanceTimersByTimeAsync(160);
+    const start = find(view(), 'start');
+    expect(start.props.disabled).toBe(false);
+    request.mockClear();
+    await start.props.onClick();
+    expect(persisted).toEqual(accept ? accepted : baseline);
+    expect(request.mock.calls).toEqual([['hunt.start', { config: draft, delayUpdates: updates }]]);
+    const state = (page() as Node).props;
+    expect(state.savedConfig).toMatchObject(accept ? accepted : baseline);
+    expect(state.cfg).toMatchObject(accept ? accepted : draft);
+    expect(state.dirty).toBe(!accept);
+    if (!accept) {
+      request.mockClear();
+      await button(view(), '保存配置').props.onClick();
+      expect(request.mock.calls).toEqual([['hunt.saveConfig', { config: draft, delayUpdates: updates }]]);
+      expect((page() as Node).props.dirty).toBe(false);
     }
   },
 );

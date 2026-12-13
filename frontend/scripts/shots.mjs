@@ -99,12 +99,26 @@ async function noHScroll(p, label) {
   const picked = await text(p, '[data-testid=pick-shiny]');
   check('就地补齐：脚本已选中并显示 _闪帧', picked.includes('阿尔宙斯') && picked.includes('_闪帧 36'), picked.replace(/\n/g, ' '));
   check('补齐后开始按钮可用', await p.locator('[data-testid=start]').isEnabled());
+  // SPEC-9C: 启动请求必须携带草稿，拒绝时不能提前执行一次独立保存。
+  await p.evaluate(() => {
+    const backend = window.__backend;
+    const request = backend.request.bind(backend);
+    window.commits = [];
+    backend.request = (command, payload) => {
+      if (command === 'hunt.start' || command === 'hunt.saveConfig') window.commits.push([command, payload]);
+      return request(command, payload);
+    };
+  });
   await p.click('[data-testid=start]');
   await p.waitForSelector('[data-testid=hunt-run]', { timeout: 5000 });
   // 样例回放在准备完成后立即进入运行视图，等真实运行节点而不是用固定等待猜测时序。
   await p.waitForSelector('[data-testid=headline]', { timeout: 5000 });
   await p.waitForFunction(() => window.__store.getState().task?.status === 'running', undefined, { timeout: 5000 });
-  check('启动后进入运行视图', true, await text(p, '[data-testid=headline]'));
+  check('启动后进入运行视图', (await text(p, '[data-testid=headline]')).includes('捕获 Seed'), await text(p, '[data-testid=headline]'));
+  check('启动一次提交当前脚本，无提前保存或隐式 Delay 更新', await p.evaluate(() => {
+    const [[command, payload]] = window.commits;
+    return window.commits.length === 1 && command === 'hunt.start' && payload.config.scripts.shiny === '阿尔宙斯.txt' && payload.delayUpdates.length === 0;
+  }));
   await shot(p, '02c-started-capture');
 
   // 停止：先显示正在停止，收到确认后才显示已停止

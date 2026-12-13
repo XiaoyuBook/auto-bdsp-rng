@@ -691,7 +691,8 @@ export interface Commands {
   'hunt.saveConfig': { req: { config: HuntConfig; starterDelayUpdates?: StarterDelaysBySpecies; delayUpdates?: HuntDelayUpdate[] } | { delayUpdate: HuntDelayUpdate }; res: HuntConfig };
   /** 重算本次配置的检查项，启动按钮使用此请求的返回值。 */
   'hunt.preflight': { req: { config: HuntConfig; delayUpdates?: HuntDelayUpdate[] } & PreflightRequest; res: PreflightResult };
-  'hunt.start': { req: { config: HuntConfig }; res: { runId: string } };
+  /** SPEC-9C: 启动与显式 Delay 更新一并提交，成功返回已确认的配置，失败保留原配置与编辑草稿。 */
+  'hunt.start': { req: { config: HuntConfig; delayUpdates?: HuntDelayUpdate[] }; res: { runId: string; config: HuntConfig } };
   'tid.getConfig': { req: {}; res: TidConfig };
   'tid.saveConfig': { req: { config: TidConfig }; res: void };
   'tid.preflight': { req: { config: TidConfig } & PreflightRequest; res: PreflightResult };
