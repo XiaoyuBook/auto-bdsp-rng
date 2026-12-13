@@ -64,7 +64,7 @@ cargo run --manifest-path tauri-shell/Cargo.toml -- --synthetic --data-dir '.\�
 
 ### OCR 资源加载
 
-`ocr/` 文件夹的查找顺序为应用可写数据目录、Tauri 只读资源目录、可执行文件同级目录。每个位置需提供同一套 `det.onnx`、`rec.onnx`、`dict.txt` 和 `onnxruntime.dll`。默认发布包完成部署，开发者可在应用数据目录提供兼容的模型和运行库。缺失或初始化失败可在「日志」查看。TID 可在任务配置中独立开启识别校验。
+`ocr/` 文件夹的查找顺序为应用可写数据目录、Tauri 只读资源目录、可执行文件同级目录。每个位置需提供同一套 `det.onnx`、`rec.onnx`、`dict.txt` 和 `onnxruntime.dll`。默认发布包完成部署，开发者可在应用数据目录提供兼容的模型和运行库。缺失或初始化失败可在「日志」查看。自动 TID 取名完成后由玩家人工核对，旧的屏幕 OCR 校验配置不会启用识别流程。
 
 仓内 `resources/ocr-dict.txt` 为锁定识别模型的 `metadata_props.character` 原始 UTF-8 字节。Windows x64 CPU 运行时从清单锁定的 Microsoft NuGet 包提取。手动部署 DirectML 发行版时同时提供它所需的 `DirectML.dll`，并在目标机器用实际采集画面验收。
 

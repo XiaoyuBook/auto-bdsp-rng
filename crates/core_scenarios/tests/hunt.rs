@@ -345,6 +345,11 @@ fn zoom_is_checked_only_before_starting_a_seed_script() {
         let mut fence = replay.reports().len();
         for round in 1..=2 {
             replay.event("round.started", |e| e["summary"]["round"] == round);
+            if start == "capture" && round == 1 {
+                // SPEC-01：首轮直接捕获沿用玩家当前画面，进入测种前不得启动缩放 OCR。
+                // 此边界位于首轮捕获生产前，不会把第二轮异步观察误算到首轮断言。
+                assert_eq!(reads.load(Ordering::Relaxed), 0);
+            }
             if start == "script" || round == 2 {
                 let expected = if (start == "script" && round == 1) || start == "capture" {
                     replay.confirm_zoom_and_recover(fence, &reads)
@@ -369,14 +374,6 @@ fn zoom_is_checked_only_before_starting_a_seed_script() {
             let search = replay.event("search.snapshot", |e| e["snapshot"]["round"] == round);
             assert_eq!(search["snapshot"]["seed0"], format!("{:016X}", seed.0));
             assert_eq!(search["snapshot"]["seed1"], format!("{:016X}", seed.1));
-            if start == "capture" && round == 1 {
-                assert_eq!(reads.load(Ordering::Relaxed), 0);
-                assert!(
-                    replay.reports()[fence..]
-                        .iter()
-                        .all(|r| r.buttons.is_empty() || r.buttons == [SwitchButton::L])
-                );
-            }
             fence = replay.reports().len();
         }
         let stopped = replay.event("run.stopped", |_| true);

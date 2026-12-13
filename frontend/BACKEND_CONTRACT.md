@@ -103,7 +103,7 @@ interface Backend {
 - TID 目标池仍是多个 Display TID，不受影响。
 - `hunt.getConfig` 和 `hunt.saveConfig` 均返回规范化的 `HuntConfig`，包括已迁移的两个判闪阈值（普通定点允许为 `0`）。前端保存成功后用回执同步草稿。
 - `autoRecordOnShiny` 缺省开启，由后端长按 Capture 录制。旧录像脚本槽会被忽略。普通定点的 `syncMode` 可为 `off`、`sync` 或 `noSync`，后两种指定重开时的首发，启用双表，使用 `scripts.sync_switch` 与 `scripts.sync_shiny`（SPEC-09、SPEC-20）。
-- 御三家的 `starterDelaysBySpecies` 以图鉴号为键。配置页发送 `hunt.saveConfig { config, starterDelayUpdates }`，物种更新表只包含草稿中实际修改的策略。`hunt.preflight` 中的 `delay` 项返回当前物种的有效策略和预计值。
+- 御三家的 `starterDelaysBySpecies` 以图鉴号为键。配置页发送 `hunt.saveConfig { config, delayUpdates }`，兼容读取旧的 `starterDelayUpdates` 字段；物种更新表只包含草稿中实际修改的策略。运行页也可发送单项 `delayUpdate`。`hunt.preflight` 中的 `delay` 项返回当前物种的有效策略和预计值。
 - 运行页发送 `hunt.saveConfig { delayUpdate: { species, starter, delay } }`，只修改对应的 Delay 配置。已冻结轮次继续使用其 `RoundFrozen.delay`，下一轮读取已保存的策略。
 
 - 判闪校准 `ocr.calibrateShiny` 返回 `{ intervalMs, suggestedThresholdSec, mode }`，建议值为实测秒数 × 1.2，需确认才写回相应模式的阈值。`ocr.testAll` 仅返回保存过的区域，只有测试能力页时才需要手柄翻页（SPEC-26、SPEC-27）。

@@ -19,13 +19,15 @@ use serde_json::Value;
 use crate::{
     ports::WorkflowFailure,
     scripts::{ADVANCE_PARAMETER, FrozenScripts, SWITCH_LOCAL, TELEPORT_PARAMETER},
+    starter::ManagedRecipe,
 };
 
 /// SPEC-09: 与原版 `auto_rng_panel.py` 及前端摘要口径一致，仅当至少一组条件
 /// 真正收窄了身高或体重（非全范围 `[0, 255]`）时才视为启用体型筛选；
 /// 避免配置中残留 `[0, 255]` 时误触发双表搜索和 `$精灵切换开关` 预检。
 pub(crate) fn has_body_filters(target: &HuntTarget) -> bool {
-    let narrows_size = |range: Option<[u8; 2]>| range.is_some_and(|[lo, hi]| lo > 0 || hi < u8::MAX);
+    let narrows_size =
+        |range: Option<[u8; 2]>| range.is_some_and(|[lo, hi]| lo > 0 || hi < u8::MAX);
     target
         .groups
         .iter()
@@ -209,8 +211,8 @@ fn hunt_checker<'a>() -> ReadinessChecker<HuntPreflight<'a>> {
     checker.register(|ctx| {
         let target = decode_target(&ctx.config.target).and_then(|target| {
             let found = encounter(target.species, ctx.version).is_some();
-            let starter_allowed =
-                !ctx.config.starter_auto || matches!(target.species, 387 | 390 | 393);
+            let starter_allowed = !ctx.config.starter_auto
+                || ManagedRecipe::from_species(u32::from(target.species)).is_some();
             if found && starter_allowed {
                 Ok(())
             } else {

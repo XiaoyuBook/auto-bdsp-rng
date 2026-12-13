@@ -1,4 +1,4 @@
-﻿//! 自动定点运行器。运行参数、视觉模板与脚本在准入时冻结，筛选和 Delay 在轮次边界冻结。
+//! 自动定点运行器。运行参数、视觉模板与脚本在准入时冻结，筛选和 Delay 在轮次边界冻结。
 
 use std::{
     collections::HashSet,
@@ -20,12 +20,15 @@ use bdsp_actions::{
     timing::{self, ActionContext, ActionError, DialogStage, FrameCursor},
     video_hub::RectPx,
 };
-use bdsp_config_store::{
-    configs::{ConfigStore, HuntConfig, HuntCorrection, HuntDelay, StartPoint},
-    delay_store::{DelayStore, DelayStrategy as StoreStrategy, MultiCandidatePolicy as StoreMultiCandidatePolicy},
-};
 #[cfg(test)]
 use bdsp_config_store::configs::LoopMode;
+use bdsp_config_store::{
+    configs::{ConfigStore, HuntConfig, HuntCorrection, HuntDelay, StartPoint},
+    delay_store::{
+        DelayStore, DelayStrategy as StoreStrategy,
+        MultiCandidatePolicy as StoreMultiCandidatePolicy,
+    },
+};
 use bdsp_ledger::{
     AbilityFilter, Candidate, CandidateColumns, CandidateRef, CandidateSource, CandidateTable,
     CandidateTag, DelayStrategy, EvidenceCompare, EvidenceItem, EvidenceTone, Gender, GenderFilter,
@@ -34,11 +37,14 @@ use bdsp_ledger::{
     SyncSource, TargetFilter, TaskKind, TimelineKind,
 };
 use bdsp_rng::{
-    delay::{estimate_delay as estimate_rng_delay, DelaySampleRound, DelayStrategyConfig as RngDelayConfig, MultiCandidatePolicy as RngMultiCandidatePolicy, DelayStrategy as RngDelayStrategy},
     SeedPair64,
     blink::{
         AdvAnchor, AdvanceMode, ReidentifyMode, TRACKING_PERIOD_SEC, TimelineConfig, project_adv,
         time_to_adv_sec,
+    },
+    delay::{
+        DelaySampleRound, DelayStrategy as RngDelayStrategy, DelayStrategyConfig as RngDelayConfig,
+        MultiCandidatePolicy as RngMultiCandidatePolicy, estimate_delay as estimate_rng_delay,
     },
     filter::{ShinyFilter as RngShinyFilter, TargetFilter as RngFilter},
     generator::{
@@ -58,8 +64,8 @@ use crate::{
     preflight::{decode_target, has_body_filters, uses_teleport_slot},
     scripts::{FrozenScript, FrozenScripts, SWITCH_LOCAL, TELEPORT_PARAMETER},
     starter::{
-        ManagedRecipe, STARTER_INITIAL_ADV, StarterRecipe, StarterSeed, TIMELINE_BUFFER,
-        starter_target_is_reachable, validate_starter_delay,
+        ManagedRecipe, ManagedRecipeSpec, StarterRecipe, StarterSeed, TIMELINE_BUFFER,
+        validate_starter_delay,
     },
 };
 
@@ -243,6 +249,38 @@ pub enum HuntRecipe {
     Managed(ManagedRecipe),
 }
 
+impl HuntRecipe {
+    /// 统一暴露托管配方能力，运行器只按能力分派，避免具体物种判断散落在公共流程。
+    pub fn managed_spec(self) -> Option<ManagedRecipeSpec> {
+        match self {
+            Self::Managed(recipe) => Some(recipe.spec()),
+            Self::Custom => None,
+        }
+    }
+
+    /// 判断本轮是否解析出托管配方，供公共运行器统一分派。
+    pub fn is_managed(self) -> bool {
+        self.managed_spec().is_some()
+    }
+
+    /// 返回配方声明的起点要求，避免按物种散落入口判断。
+    pub fn requires_new_seed(self) -> bool {
+        self.managed_spec()
+            .is_some_and(ManagedRecipeSpec::requires_new_seed)
+    }
+
+    /// 返回配方是否由随包脚本驱动。
+    pub fn uses_builtin_scripts(self) -> bool {
+        self.managed_spec()
+            .is_some_and(ManagedRecipeSpec::uses_builtin_scripts)
+    }
+
+    /// 返回配方声明的初始 Adv 锚点。
+    pub fn initial_adv(self) -> Option<u64> {
+        self.managed_spec().map(ManagedRecipeSpec::initial_adv)
+    }
+}
+
 /// 已冻结的运行配置。`new` 校验物种、起点、首轮 Delay 及配方必需的脚本。
 pub struct HuntRunFrozen {
     config: HuntConfig,
@@ -262,12 +300,18 @@ impl HuntRunFrozen {
         let species = u16::try_from(config.target.species).map_err(WorkflowFailure::script)?;
         let encounter = *encounter(species, prepared.profile.version)
             .ok_or_else(|| WorkflowFailure::script("没有适用于当前版本的定点物种预设"))?;
-        let recipe = if let Some(managed) = ManagedRecipe::from_config(config) {
+        let recipe = if config.starter_auto {
+            // SPEC-08 / SPEC-32：托管开关打开但注册表没有该物种时必须拒绝，
+            // 不能静默退回自定义流程，避免绕过托管起点、脚本和 200 帧保护。
+            let managed = ManagedRecipe::from_config(config)
+                .ok_or_else(|| WorkflowFailure::script("当前物种没有可用的托管配方"))?;
             // SPEC-08: 托管以 Adv=1 的新测种为起点，已有 Seed 校正不提供该物理锚点。
-            if config.start == StartPoint::Correction {
+            if HuntRecipe::Managed(managed).requires_new_seed()
+                && config.start == StartPoint::Correction
+            {
                 return Err(WorkflowFailure::script("御三家托管需要从新测种交接"));
             }
-            if managed.species() != species {
+            if !managed.spec().supports_species(species) {
                 return Err(WorkflowFailure::script("托管配方与目标物种不一致"));
             }
             StarterRecipe::new(species, prepared.first_round.delay)?;
@@ -319,7 +363,11 @@ impl HuntRunFrozen {
             prepared.scripts["shiny"].script_wait_frames
         };
         prepared.first_round.script_wait_frames = wait_frames;
-        validate_round(&prepared.first_round, species, matches!(recipe, HuntRecipe::Managed(_)))?;
+        validate_round(
+            &prepared.first_round,
+            species,
+            matches!(recipe, HuntRecipe::Managed(_)),
+        )?;
         Ok(Self {
             config: config.clone(),
             prepared,
@@ -416,7 +464,12 @@ impl RoundConfigProvider for StoreRoundConfigProvider<'_> {
             let policy = delay_policy(&config, u32::from(species), starter_auto);
             let store = self.delay.lock().map_err(WorkflowFailure::script)?;
             return Ok(RoundFrozen {
-                delay: i64::from(estimate_delay(&store, &policy, u32::from(species), starter_auto)?),
+                delay: i64::from(estimate_delay(
+                    &store,
+                    &policy,
+                    u32::from(species),
+                    starter_auto,
+                )?),
                 strategy: ledger_strategy(policy.strategy),
                 species,
                 target: None,
@@ -441,7 +494,7 @@ impl RoundConfigProvider for StoreRoundConfigProvider<'_> {
         store
             .append(
                 u32::from(species),
-                delay_bucket(starter_auto),
+                delay_bucket_for_species(u32::from(species), starter_auto),
                 candidates,
                 None,
                 false,
@@ -460,6 +513,17 @@ impl RoundConfigProvider for StoreRoundConfigProvider<'_> {
 /// 返回独立持久化桶，确保 normal/starter 的样本不会互相污染。
 pub fn delay_bucket(starter_auto: bool) -> &'static str {
     if starter_auto { "starter" } else { "normal" }
+}
+
+/// 按已注册托管配方选择样本桶。未来配方可在注册表中提供不同桶名，公共运行器无需物种分支。
+pub fn delay_bucket_for_species(species: u32, starter_auto: bool) -> &'static str {
+    if starter_auto {
+        ManagedRecipe::from_species(species)
+            .map(|recipe| recipe.spec().delay_bucket())
+            .unwrap_or_else(|| delay_bucket(true))
+    } else {
+        delay_bucket(false)
+    }
 }
 
 /// 选择物种与运行模式对应的 Delay 配方。御三家托管模式缺省回退 66 帧。
@@ -520,9 +584,13 @@ pub fn estimate_delay(
         .legacy_baseline(species)
         .into_iter()
         .flat_map(|entry| &entry.samples)
-        .chain(store.mode_samples(species, delay_bucket(starter_auto)))
+        .chain(store.mode_samples(species, delay_bucket_for_species(species, starter_auto)))
         .map(|sample| DelaySampleRound {
-            candidates: sample.candidates.iter().map(|&value| u64::from(value)).collect(),
+            candidates: sample
+                .candidates
+                .iter()
+                .map(|&value| u64::from(value))
+                .collect(),
             round_number: sample.round_number,
             observed_at: sample.observed_at.clone(),
             excluded: sample.excluded,
@@ -1119,16 +1187,16 @@ impl HuntRound<'_, '_, '_> {
                 continue;
             }
             let attempt = self.with_judgment(|this, start_observing| match run.recipe {
-                HuntRecipe::Managed(ManagedRecipe::Starter { species }) => {
+                HuntRecipe::Managed(recipe) => {
                     this.phase(Phase::StarterDialog, "御三家对话推进")?;
-                    let recipe = StarterRecipe::new(species, this.frozen.delay)?;
                     let target =
                         u32::try_from(selection.candidate.adv).map_err(WorkflowFailure::script)?;
-                    recipe.run_with_confirm_hook(
+                    recipe.spec().run(
                         this.ctx,
                         this.key,
                         position.starter_seed(),
                         target,
+                        this.frozen.delay,
                         start_observing,
                     )?;
                     Ok(true)
@@ -1136,7 +1204,7 @@ impl HuntRound<'_, '_, '_> {
                 HuntRecipe::Custom => this.hit(&mut position, &selection, start_observing),
             });
             let (landed, measurement) = match attempt {
-                Err(error) if error.code == StopCode::MissedTrigger && run.config.starter_auto => {
+                Err(error) if error.code == StopCode::MissedTrigger && run.recipe.is_managed() => {
                     return Ok(RoundFlow::Next(Terminal::new(
                         StopCode::MissedTrigger,
                         RoundOutcome::StarterMissed,
@@ -1306,7 +1374,7 @@ impl HuntRound<'_, '_, '_> {
                 // SPEC-15: 普通测种、托管测种及补救重测共用同一个工具页回填槽。
                 self.ctx.sink.on_seed_captured(
                     seed_pair,
-                    if self.runner.frozen.config.starter_auto {
+                    if self.runner.frozen.recipe.is_managed() {
                         TaskKind::Starter
                     } else {
                         TaskKind::Hunt
@@ -1316,13 +1384,15 @@ impl HuntRound<'_, '_, '_> {
                     seed: seed_pair,
                     anchor: AdvAnchor {
                         // SPEC-08: 托管 NPC=1 的起点必须是 Adv=1，保持选球目标奇偶性。
-                        advances: if self.runner.frozen.config.starter_auto {
-                            STARTER_INITIAL_ADV
-                        } else {
-                            seed.anchor.advances
-                        },
+                        // SPEC-08：托管配方声明 Adv=1 起点，普通流程沿用测种锚点。
+                        advances: self
+                            .runner
+                            .frozen
+                            .recipe
+                            .initial_adv()
+                            .unwrap_or(seed.anchor.advances),
                         mode: AdvanceMode::Tracking {
-                            npc: if self.runner.frozen.config.starter_auto {
+                            npc: if self.runner.frozen.recipe.is_managed() {
                                 1
                             } else {
                                 template.npc
@@ -1616,7 +1686,7 @@ impl HuntRound<'_, '_, '_> {
             display: Vec::new(),
         };
         // SPEC-21: 预记正常及过场线性步长，校正切时钟后仍可用原尾块摘要。
-        let steps = if run.config.starter_auto || run.sync_lead.is_some() {
+        let steps = if run.recipe.is_managed() || run.sync_lead.is_some() {
             [None, None]
         } else {
             [
@@ -1890,10 +1960,15 @@ impl HuntRound<'_, '_, '_> {
         now_sec: f64,
     ) -> Option<u64> {
         let run = &self.runner.frozen;
-        if run.config.starter_auto {
+        if run.recipe.is_managed() {
             // SPEC-08: 托管准备余量用绝对单调秒，不能用整数推进取整。
             let adv = u32::try_from(adv).ok()?;
-            return starter_target_is_reachable(&position.starter_seed(), adv, now_sec)
+            return run
+                .recipe
+                .managed_spec()
+                .is_some_and(|spec| {
+                    spec.target_is_reachable(&position.starter_seed(), adv, now_sec)
+                })
                 .then(|| adv.checked_sub(TIMELINE_BUFFER))
                 .flatten()
                 .map(u64::from);
@@ -2143,7 +2218,7 @@ impl HuntRound<'_, '_, '_> {
 
 // SPEC-21: 单表线性走表的触发步长固定，溢出块可通过余数计数直接复核。
 fn tracking_search_step(position: &Position, run: &HuntRunFrozen) -> Option<usize> {
-    if run.config.starter_auto || run.sync_lead.is_some() {
+    if run.recipe.is_managed() || run.sync_lead.is_some() {
         return None;
     }
     match position.anchor.mode {
@@ -2259,7 +2334,9 @@ impl HuntRound<'_, '_, '_> {
         }
         let ctx = self.ctx;
         let regions = self.runner.frozen.prepared.ocr_regions;
-        let starter = is_starter_species(self.frozen.species);
+        let species = self.frozen.species;
+        // SPEC-12：托管配方决定战斗区域与内置动作，自定义脚本仍按目标物种读取对应对话关键词。
+        let managed_recipe = self.runner.frozen.recipe.managed_spec();
         let ordinary =
             self.runner.frozen.recipe == HuntRecipe::Custom && !self.runner.frozen.encounter.roamer;
         let first_deadline = AtomicU64::new(u64::MAX);
@@ -2274,7 +2351,15 @@ impl HuntRound<'_, '_, '_> {
                 .name("定点判闪".into())
                 .spawn_scoped(scope, move || {
                     rx.recv().ok().map(|start| {
-                        Self::measure_shiny(ctx, regions, starter, start, script_deadline, observe)
+                        Self::measure_shiny(
+                            ctx,
+                            regions,
+                            managed_recipe,
+                            species,
+                            start,
+                            script_deadline,
+                            observe,
+                        )
                     })
                 })
                 .map_err(WorkflowFailure::script)?;
@@ -2327,7 +2412,7 @@ impl HuntRound<'_, '_, '_> {
             return Ok(None);
         };
         let threshold = self.frozen.shiny_threshold_sec.unwrap_or(0.0);
-        let starter = is_starter_species(self.frozen.species);
+        let starter = self.runner.frozen.recipe.is_managed();
         self.ctx.check()?;
         let interval = match measured {
             Ok(value) => value,
@@ -2399,7 +2484,8 @@ impl HuntRound<'_, '_, '_> {
     fn measure_shiny(
         ctx: &AutomationContext<'_>,
         regions: HuntOcrRegions,
-        starter: bool,
+        managed_recipe: Option<ManagedRecipeSpec>,
+        species: u16,
         start: u64,
         script_deadline: Option<&AtomicU64>,
         cancelled: &(impl Fn() -> bool + Sync + Send),
@@ -2428,7 +2514,7 @@ impl HuntRound<'_, '_, '_> {
                         deadline
                     }
                 })?;
-                let battle = starter && stage == DialogStage::Second;
+                let battle = managed_recipe.is_some() && stage == DialogStage::Second;
                 let region = if battle {
                     regions.starter_battle
                 } else {
@@ -2459,7 +2545,10 @@ impl HuntRound<'_, '_, '_> {
                     .map_err(WorkflowFailure::script)?;
                 action.check()?;
                 if text.as_deref().is_some_and(|text| {
-                    timing::contains_dialog_keyword(text, shiny_keywords(starter, stage))
+                    let keywords = managed_recipe
+                        .map(|recipe| recipe.shiny_keywords(stage))
+                        .unwrap_or_else(|| ManagedRecipe::keywords_for_species(species, stage));
+                    timing::contains_dialog_keyword(text, keywords)
                 }) {
                     times[i] = frame.captured_at_ms;
                     window_start = frame.captured_at_ms;
@@ -2748,19 +2837,6 @@ impl HuntRound<'_, '_, '_> {
 
 fn measured_delay(hit_adv: u64, expected_base: u64) -> Option<u32> {
     u32::try_from(hit_adv.checked_sub(expected_base)?).ok()
-}
-
-fn is_starter_species(species: u16) -> bool {
-    matches!(species, 387 | 390 | 393)
-}
-
-fn shiny_keywords(starter: bool, stage: DialogStage) -> &'static [&'static str] {
-    // SPEC-12: 自定义撞闪也由目标物种选择关键词。
-    match (starter, stage) {
-        (true, DialogStage::Second) => &["战斗", "戰鬥"],
-        (false, DialogStage::First) => &["出现了！"],
-        _ => &["去吧", "上吧"],
-    }
 }
 
 fn reverse_guard(hits: &[StaticRow]) -> bool {
@@ -3402,8 +3478,8 @@ mod tests {
         ] {
             let h = Harness::new();
             let sleep = |duration, _: &arbiter::CancelToken| {
-            h.now.advance_by(duration);
-        };
+                h.now.advance_by(duration);
+            };
             let ctx = h.context(&sleep);
             let mut run = fixture_run(
                 ctx.expected_video_gen,
@@ -3503,8 +3579,8 @@ mod tests {
             for (enabled, active) in [(true, true), (true, false), (false, false)] {
                 let h = Harness::new();
                 let sleep = |duration, _: &arbiter::CancelToken| {
-            h.now.advance_by(duration);
-        };
+                    h.now.advance_by(duration);
+                };
                 let ctx = h.context(&sleep);
                 let mut run = fixture_run(
                     ctx.expected_video_gen,
@@ -4339,7 +4415,8 @@ mod tests {
                 );
                 run.config.range = 24;
                 run.sync_lead = Some(Lead::Synchronize(5));
-                let base_group = run.prepared.first_round.target.as_ref().unwrap().groups[0].clone();
+                let base_group =
+                    run.prepared.first_round.target.as_ref().unwrap().groups[0].clone();
                 run.prepared.first_round.target.as_mut().unwrap().groups = groups
                     .iter()
                     .map(|&(height, weight)| {
@@ -4958,7 +5035,7 @@ mod tests {
                     .is_none_or(|report| report.buttons.is_empty())
             );
             assert_eq!(
-                shiny_keywords(is_starter_species(species), DialogStage::First),
+                ManagedRecipe::keywords_for_species(species, DialogStage::First),
                 if species == 493 {
                     &["出现了！"][..]
                 } else {
@@ -6322,13 +6399,3 @@ mod tests {
         }
     }
 }
-
-
-
-
-
-
-
-
-
-

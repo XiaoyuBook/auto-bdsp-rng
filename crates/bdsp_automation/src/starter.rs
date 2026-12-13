@@ -9,7 +9,7 @@ use std::{
 use arbiter::{CancelToken, Clock};
 use bdsp_actions::{
     controller_port::{ControllerLease, HatDir, SwitchButton, SwitchReport},
-    timing::frame_image,
+    timing::{DialogStage, frame_image},
     video_hub::{FrameHub, RawFrame, VideoError},
     vision_ops::{
         ocr::{OcrConstraint, OcrEngine, OcrError, OcrPath},
@@ -42,12 +42,17 @@ pub struct ManagedRecipeSpec {
 impl ManagedRecipe {
     /// 从提交配置解析托管模式。未来新增配方只需在此处注册物种入口。
     pub fn from_config(config: &HuntConfig) -> Option<Self> {
-        config.starter_auto.then(|| Self::from_species(config.target.species)).flatten()
+        config
+            .starter_auto
+            .then(|| Self::from_species(config.target.species))
+            .flatten()
     }
 
     /// 返回物种对应的托管配方。
     pub fn from_species(species: u32) -> Option<Self> {
-        matches!(species, 387 | 390 | 393).then_some(Self::Starter { species: species as u16 })
+        matches!(species, 387 | 390 | 393).then_some(Self::Starter {
+            species: species as u16,
+        })
     }
 
     pub fn spec(self) -> ManagedRecipeSpec {
@@ -55,31 +60,118 @@ impl ManagedRecipe {
     }
 
     pub fn species(self) -> u16 {
-        match self { Self::Starter { species } => species }
+        match self {
+            Self::Starter { species } => species,
+        }
     }
 
     pub fn requires_new_seed(self) -> bool {
-        match self { Self::Starter { .. } => true }
+        match self {
+            Self::Starter { .. } => true,
+        }
     }
 
     pub fn uses_builtin_scripts(self) -> bool {
-        match self { Self::Starter { .. } => true }
+        match self {
+            Self::Starter { .. } => true,
+        }
     }
 
     pub fn delay_bucket(self) -> &'static str {
-        match self { Self::Starter { .. } => "starter" }
+        match self {
+            Self::Starter { .. } => "starter",
+        }
+    }
+
+    /// 托管流程的初始推进锚点。公共运行器通过配方读取，避免把御三家常量散落在流程分支。
+    /// SPEC-08：御三家从 Adv=1 的新测种交接开始，保留物理测种的首拍相位。
+    pub fn initial_adv(self) -> u64 {
+        match self {
+            Self::Starter { .. } => STARTER_INITIAL_ADV,
+        }
+    }
+
+    /// 物种特有的对话判定关键词由配方提供，确保自定义脚本模式仍使用普通关键词。
+    /// SPEC-12：不同托管物种可以独立注册判定文本，不改公共判闪流程。
+    pub fn shiny_keywords(self, stage: DialogStage) -> &'static [&'static str] {
+        match (self, stage) {
+            (Self::Starter { .. }, DialogStage::Second) => &["战斗", "戰鬥"],
+            (Self::Starter { .. }, DialogStage::First) => &["去吧", "上吧"],
+        }
+    }
+
+    /// 按物种注册表提供判闪关键词。自定义脚本刷御三家时仍沿用物种对话文本，
+    /// 但不会因此启用托管的战斗区域和内置动作。
+    pub fn keywords_for_species(species: u16, stage: DialogStage) -> &'static [&'static str] {
+        Self::from_species(u32::from(species))
+            .map(|recipe| recipe.shiny_keywords(stage))
+            .unwrap_or_else(|| match stage {
+                DialogStage::First => &["出现了！"],
+                DialogStage::Second => &["去吧", "上吧"],
+            })
     }
 }
 
 impl ManagedRecipeSpec {
-    pub fn species(self) -> u16 { self.recipe.species() }
+    pub fn species(self) -> u16 {
+        self.recipe.species()
+    }
 
     /// SPEC-08：托管模式固定 19.190 秒严格准备余量。
     pub fn preparation_ms(self) -> u64 {
-        match self.recipe { ManagedRecipe::Starter { .. } => STARTER_PREPARATION_MS }
+        match self.recipe {
+            ManagedRecipe::Starter { .. } => STARTER_PREPARATION_MS,
+        }
     }
 
-    pub fn supports_species(self, species: u16) -> bool { self.species() == species }
+    pub fn supports_species(self, species: u16) -> bool {
+        self.species() == species
+    }
+
+    /// 配方声明的初始推进锚点，供 HuntRunner 的真实运行路径消费。
+    pub fn initial_adv(self) -> u64 {
+        self.recipe.initial_adv()
+    }
+
+    /// 配方声明的样本桶，供运行时和预检统一选择 normal/starter。
+    pub fn delay_bucket(self) -> &'static str {
+        self.recipe.delay_bucket()
+    }
+
+    /// 配方是否要求新测种入口。
+    pub fn requires_new_seed(self) -> bool {
+        self.recipe.requires_new_seed()
+    }
+
+    /// 配方是否使用内置脚本资源。
+    pub fn uses_builtin_scripts(self) -> bool {
+        self.recipe.uses_builtin_scripts()
+    }
+
+    /// 配方提供物种特有的判闪关键词。
+    pub fn shiny_keywords(self, stage: DialogStage) -> &'static [&'static str] {
+        self.recipe.shiny_keywords(stage)
+    }
+
+    /// 按配方声明的准备余量判断目标是否仍可达，生产运行器不直接依赖御三家常量。
+    pub fn target_is_reachable(self, seed: &StarterSeed, target_adv: u32, now_sec: f64) -> bool {
+        target_is_reachable_with_preparation(seed, target_adv, now_sec, self.preparation_ms())
+    }
+
+    /// 托管动作由配方自行创建，公共 HuntRunner 只负责传入冻结的时钟与目标。
+    /// SPEC-08：物种选球位置、两段定拍和 OCR 观察保持在配方实现内。
+    pub(crate) fn run(
+        self,
+        ctx: &AutomationContext<'_>,
+        key: &RoundKey,
+        seed: StarterSeed,
+        target_adv: u32,
+        delay: i64,
+        start_judgment: &mut dyn FnMut(),
+    ) -> Result<(), WorkflowFailure> {
+        let recipe = StarterRecipe::new(self.species(), delay)?;
+        recipe.run_with_confirm_hook(ctx, key, seed, target_adv, start_judgment)
+    }
 }
 
 /// 从原始目标 Adv 向前预留的 Timeline 窗口，单位帧。
@@ -135,6 +227,15 @@ pub struct StarterSeed {
 /// 判断原始目标 `target_adv`（单位帧）能否在 `now_sec`（共享单调秒）后及时开始托管。
 /// 固定 Timeline 起点不可达、时钟无效或准备时间不足时返回 `false`。
 pub fn starter_target_is_reachable(seed: &StarterSeed, target_adv: u32, now_sec: f64) -> bool {
+    target_is_reachable_with_preparation(seed, target_adv, now_sec, STARTER_PREPARATION_MS)
+}
+
+fn target_is_reachable_with_preparation(
+    seed: &StarterSeed,
+    target_adv: u32,
+    now_sec: f64,
+    preparation_ms: u64,
+) -> bool {
     let Some(remaining) = target_adv
         .checked_sub(TIMELINE_BUFFER)
         .and_then(|anchor| u64::from(anchor).checked_sub(seed.base_adv))
@@ -151,7 +252,7 @@ pub fn starter_target_is_reachable(seed: &StarterSeed, target_adv: u32, now_sec:
     // SPEC-08: 跟踪在测量时刻立即消费首拍，必须严格留足 19.190 秒给博士对话。
     let ticks = remaining / STARTER_TRACKING_STRIDE;
     let anchor_at = seed.measured_at_sec + (ticks - 1) as f64 * TRACKING_PERIOD_SEC;
-    anchor_at > now_sec + STARTER_PREPARATION_MS as f64 / 1000.0
+    anchor_at > now_sec + preparation_ms as f64 / 1000.0
 }
 
 /// 御三家托管配方，持有本轮冻结的选球位置和延迟。

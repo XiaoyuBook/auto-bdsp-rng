@@ -13,9 +13,9 @@ use bdsp_actions::{
     ocr_panels::{NotesRegions, SummaryRegions, TextInk, TextRegion},
 };
 use bdsp_automation::{
-    hunt::{delay_bucket, delay_policy, estimate_delay,
+    hunt::{
         HuntOcrRegions, HuntPreparation, HuntRunFrozen, HuntRunner, HuntSeedTemplate,
-        StoreRoundConfigProvider,
+        StoreRoundConfigProvider, delay_bucket, delay_policy, estimate_delay,
     },
     ports::{
         AutomationContext, AutomationSink, CaptureWireMode, NamingStatus, RunInfo,
@@ -26,6 +26,8 @@ use bdsp_automation::{
         TemplateReadiness, TidPreflight,
     },
     scripts::{FrozenScript, FrozenScripts},
+    starter::ManagedRecipe,
+    starter::validate_starter_delay,
     tid::{TidRunFrozen, TidRunner},
 };
 use bdsp_config_store::{
@@ -167,7 +169,9 @@ impl CoreGateway {
     ) -> Result<Value, GatewayError> {
         match command {
             // SPEC-9C: 配置文件拒绝时透出备份与重配提示，前端不得看到裸 Serde 错误。
-            "hunt.getConfig" => encode(self.hunt_config_wire(self.config.hunt().map_err(config_error)?)?),
+            "hunt.getConfig" => {
+                encode(self.hunt_config_wire(self.config.hunt().map_err(config_error)?)?)
+            }
             "hunt.saveConfig" => {
                 let _edit = self.automation.edit.lock().unwrap();
                 // SPEC-9C: Delay 库版本、样本格式和估算输入必须在配置文件提交前完成读取校验。
@@ -175,11 +179,26 @@ impl CoreGateway {
                 self.delay_store()?;
                 let mut store = ConfigStore::new(&self.config_dir);
                 let saved = if let Some(update) = payload.get("delayUpdate") {
-                    store
-                        .update_hunt_delay(decode(update.clone())?)
-                        .map_err(config_error)?
+                    let update: HuntDelayUpdate = decode(update.clone())?;
+                    if update.starter {
+                        validate_starter_policy(&update.delay)?;
+                    }
+                    let mut candidate = self.config.hunt().map_err(config_error)?;
+                    let table = if update.starter {
+                        &mut candidate.starter_delays_by_species
+                    } else {
+                        &mut candidate.delays_by_species
+                    };
+                    table.insert(update.species, update.delay.clone());
+                    self.validate_hunt_estimates(&candidate)?;
+                    store.update_hunt_delay(update).map_err(config_error)?
                 } else {
-                    self.save_hunt_request(&mut store, decode(payload).map_err(config_payload_error)?)?
+                    let mut request: HuntRequest = decode(payload).map_err(config_payload_error)?;
+                    let saved_config = self.config.hunt().map_err(config_error)?;
+                    merge_delay_draft(&saved_config, &mut request);
+                    let candidate = effective_hunt_config(request.config.clone());
+                    self.validate_hunt_estimates(&candidate)?;
+                    self.save_hunt_request(&mut store, request)?
                 };
                 let saved = self.hunt_config_wire(saved)?;
                 self.emit_current_delay(saved.target.species, saved.starter_auto, "strategy")?;
@@ -232,6 +251,17 @@ impl CoreGateway {
     ) -> Result<HuntConfig, GatewayError> {
         let mut config = request.config;
         let mut starters = request.starter_delay_updates;
+        if config.starter_auto && ManagedRecipe::from_config(&config).is_none() {
+            return Err(GatewayError::new("当前物种没有可用的托管配方"));
+        }
+        // SPEC-08 / SPEC-32：托管 Delay 的 200 帧窗口在玩家主动提交时就校验，
+        // 不能等到预检才拒绝，更不能先覆盖磁盘上的合法策略。
+        for delay in config.starter_delays_by_species.values() {
+            validate_starter_policy(delay)?;
+        }
+        for delay in starters.values() {
+            validate_starter_policy(delay)?;
+        }
         // 先校验全部策略，避免坏草稿导致此前的策略已写盘。
         for update in &request.delay_updates {
             if !(1..=493).contains(&update.species)
@@ -241,6 +271,7 @@ impl CoreGateway {
             }
             update.delay.strategy_config().map_err(error)?;
             if update.starter {
+                validate_starter_policy(&update.delay)?;
                 starters.insert(update.species, update.delay.clone());
             } else {
                 config
@@ -283,6 +314,24 @@ impl CoreGateway {
         delay.next_estimate = estimate_delay(&store, &delay, species, starter)
             .map_err(|failure| GatewayError::new(failure.to_string()))?;
         Ok(delay)
+    }
+
+    /// 在配置事务提交前构造所有可能返回给前端的 Delay 估算，避免提交成功后才发现数学输入无效。
+    /// SPEC-9C：保存失败时内存和磁盘都不得留下本次请求的部分修改。
+    fn validate_hunt_estimates(&self, config: &HuntConfig) -> Result<(), GatewayError> {
+        self.estimate(
+            config.target.species,
+            false,
+            pick_delay(config, config.target.species, false),
+        )?;
+        if config.starter_auto {
+            self.estimate(
+                config.target.species,
+                true,
+                pick_delay(config, config.target.species, true),
+            )?;
+        }
+        Ok(())
     }
 
     fn delay_samples(&self, request: DelayPageRequest) -> Result<Value, GatewayError> {
@@ -509,13 +558,24 @@ impl CoreGateway {
         let config = &effective;
         let devices = self.automation_devices();
         let request = payload.correlation.request(devices.generation);
-        let seed_id = if config.starter_auto {
+        // SPEC-08 / SPEC-32：托管开关和物种注册必须成对解析，未知物种直接拒绝，
+        // 不能先按自定义流程准备素材后再由预检间接拦截。
+        let managed_recipe = if config.starter_auto {
+            Some(
+                ManagedRecipe::from_config(config)
+                    .ok_or_else(|| GatewayError::new("当前物种没有可用的托管配方"))?,
+            )
+        } else {
+            None
+        };
+        let managed = managed_recipe.is_some();
+        let seed_id = if managed {
             STARTER_ID
         } else {
             &config.seed_config_id
         };
         // SPEC-02: 预留为零时走普通过帧，残留过场脚本和模板不读取也不校验。
-        let transition_id = (!config.starter_auto
+        let transition_id = (!managed
             && config.transition_reserve > 0
             && config
                 .scripts
@@ -530,7 +590,9 @@ impl CoreGateway {
         })
         .flatten()
         .filter(|id| !id.is_empty());
-        let (scripts, script_errors) = if config.starter_auto {
+        let uses_builtin_scripts =
+            managed_recipe.is_some_and(|recipe| recipe.spec().uses_builtin_scripts());
+        let (scripts, script_errors) = if uses_builtin_scripts {
             // SPEC-20: 托管和定点共用冻结配置内的录像开关，录像无需加载脚本。
             let mut scripts = FrozenScripts::new();
             let mut failures = BTreeMap::new();
@@ -556,7 +618,7 @@ impl CoreGateway {
             delay: self
                 .estimate(
                     config.target.species,
-                    config.starter_auto,
+                    managed,
                     pick_delay(config, config.target.species, config.starter_auto),
                 )
                 .ok(),
@@ -589,7 +651,7 @@ impl CoreGateway {
             existing_seed: assets.existing_seed,
         };
         let mut result = preflight::hunt_preflight(&context);
-        if config.starter_auto {
+        if managed {
             let ready =
                 assets.scripts.contains_key("seed") && assets.scripts.contains_key("reverse");
             result.items.push(ReadinessCheckItem {
@@ -643,7 +705,7 @@ impl CoreGateway {
             StopPlan::default(),
         ))?;
         let info = RunInfo {
-            kind: if config.starter_auto {
+            kind: if managed {
                 TaskKind::Starter
             } else {
                 TaskKind::Hunt
@@ -1023,6 +1085,13 @@ impl CoreGateway {
     }
 }
 
+fn validate_starter_policy(delay: &HuntDelay) -> Result<(), GatewayError> {
+    validate_starter_delay(i64::from(delay.base))
+        .map_err(|failure| GatewayError::new(failure.message.clone()))?;
+    validate_starter_delay(i64::from(delay.next_estimate))
+        .map_err(|failure| GatewayError::new(failure.message))
+}
+
 fn error(cause: impl std::fmt::Display) -> GatewayError {
     GatewayError::from_error(cause)
 }
@@ -1044,7 +1113,10 @@ fn config_error(cause: impl std::fmt::Display) -> GatewayError {
 
 fn config_payload_error(cause: GatewayError) -> GatewayError {
     GatewayError {
-        message: format!("定点配置提交失败，请先备份原文件后重新配置：{}", cause.message),
+        message: format!(
+            "定点配置提交失败，请先备份原文件后重新配置：{}",
+            cause.message
+        ),
         code: Some("CONFIG_INVALID".into()),
         limit: cause.limit,
         view_total: cause.view_total,
@@ -1474,12 +1546,14 @@ mod tests {
         let scripts_dir = dir.path().join("scripts");
         std::fs::create_dir_all(&scripts_dir).unwrap();
         let core = CoreGateway::new(crate::GatewayOptions::new(dir.path(), &scripts_dir)).unwrap();
-        let fixed = |base| json!({
-            "strategy": "fixed",
-            "base": base,
-            "nextEstimate": base,
-            "window": 5
-        });
+        let fixed = |base| {
+            json!({
+                "strategy": "fixed",
+                "base": base,
+                "nextEstimate": base,
+                "window": 5
+            })
+        };
         let mut config = core.request("hunt.getConfig", json!({})).unwrap();
         config["delay"] = fixed(72);
         config["delaysBySpecies"] = json!({"387": fixed(72)});
@@ -1557,8 +1631,90 @@ mod tests {
             json!({"config": {"target": {"species": 387, "groups": [{"shiny": "either"}]}, "starterAuto": false, "shinyThresholdSec": 7.5, "starterShinyThresholdSec": 5.0, "starterDelaysBySpecies": {}}}),
         );
         let error = result.unwrap_err();
-        assert!(error.message.contains("Delay 校准库版本"), "{}", error.message);
+        assert!(
+            error.message.contains("Delay 校准库版本"),
+            "{}",
+            error.message
+        );
         assert_eq!(std::fs::read(&hunt_path).unwrap(), before);
+    }
+
+    #[test]
+    fn save_config_rejects_invalid_starter_delay_before_overwriting_valid_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let scripts_dir = dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        let core = CoreGateway::new(crate::GatewayOptions::new(dir.path(), &scripts_dir)).unwrap();
+        let fixed = |base| {
+            json!({
+                "strategy": "fixed",
+                "base": base,
+                "nextEstimate": base,
+                "window": 5
+            })
+        };
+        let mut config = core.request("hunt.getConfig", json!({})).unwrap();
+        config["starterAuto"] = json!(true);
+        config["starterDelaysBySpecies"] = json!({"387": fixed(77)});
+        core.request("hunt.saveConfig", json!({"config": config}))
+            .unwrap();
+        let path = dir.path().join("automation/hunt.json");
+        let before = std::fs::read(&path).unwrap();
+
+        // SPEC-08 / SPEC-32：固定 78 超出 200 帧保护窗口，必须在写盘前拒绝。
+        config = core.request("hunt.getConfig", json!({})).unwrap();
+        config["starterAuto"] = json!(true);
+        let error = core
+            .request(
+                "hunt.saveConfig",
+                json!({"config": config, "starterDelayUpdates": {"387": fixed(78)}}),
+            )
+            .unwrap_err();
+        assert!(error.message.contains("200 帧窗口"), "{}", error.message);
+        assert_eq!(std::fs::read(path).unwrap(), before);
+
+        // 合法边界 0、1、66、77 仍可提交，普通模式的显式 100 不受影响。
+        for value in [0, 1, 66, 77] {
+            config = core.request("hunt.getConfig", json!({})).unwrap();
+            config["starterAuto"] = json!(true);
+            core.request(
+                "hunt.saveConfig",
+                json!({"config": config, "starterDelayUpdates": {"387": fixed(value)}}),
+            )
+            .unwrap();
+        }
+        config = core.request("hunt.getConfig", json!({})).unwrap();
+        config["starterAuto"] = json!(false);
+        config["delay"] = fixed(100);
+        config["delaysBySpecies"] = json!({"387": fixed(100)});
+        core.request(
+            "hunt.saveConfig",
+            json!({"config": config, "delayUpdates": [{"species": 387, "starter": false, "delay": fixed(100)}]}),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn save_config_rejects_managed_species_without_registered_recipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let scripts_dir = dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        let core = CoreGateway::new(crate::GatewayOptions::new(dir.path(), &scripts_dir)).unwrap();
+        let mut config = core.request("hunt.getConfig", json!({})).unwrap();
+        config["starterAuto"] = json!(true);
+        config["target"]["species"] = json!(493);
+        let error = core
+            .request("hunt.saveConfig", json!({"config": config}))
+            .unwrap_err();
+
+        // SPEC-08 / SPEC-32：托管物种未注册时必须明确拒绝，不能降级写成自定义流程。
+        assert!(
+            error.message.contains("没有可用的托管配方"),
+            "{}",
+            error.message
+        );
+        let saved = core.request("hunt.getConfig", json!({})).unwrap();
+        assert_eq!(saved["starterAuto"], json!(false));
     }
 
     #[test]
@@ -1654,7 +1810,13 @@ mod tests {
             let run_id = format!("snap-{idx}");
             let key = RoundKey::new(&run_id, 1);
             core.ledger
-                .start_round(key.clone(), TaskKind::Hunt, Phase::Search, 100 + idx as u64, frozen.clone())
+                .start_round(
+                    key.clone(),
+                    TaskKind::Hunt,
+                    Phase::Search,
+                    100 + idx as u64,
+                    frozen.clone(),
+                )
                 .unwrap();
             let snapshot_id = format!("{run_id}:1:s1");
             core.ledger
@@ -1715,7 +1877,10 @@ mod tests {
                 "title": "已停止", "detail": "", "evidence": [], "candidateIds": [], "suggestions": []
             }))
             .unwrap();
-            let _ = core.ledger.finish_run(300 + idx as u64, RoundOutcome::UserStopped, report).unwrap();
+            let _ = core
+                .ledger
+                .finish_run(300 + idx as u64, RoundOutcome::UserStopped, report)
+                .unwrap();
             let after = core
                 .request("records.snapshots", json!({"runId": run_id, "round": 1}))
                 .unwrap();

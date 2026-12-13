@@ -314,7 +314,7 @@ flowchart TD
 
 1. **声明式配方驱动（`HuntRecipe`）**：
    - `HuntRecipe::Custom`：编排用户配置的测种、过帧、过场重测、撞闪、逃跑/重开 `.ecs` 脚本；
-   - `HuntRecipe::Managed(ManagedRecipe::Starter { species })`：完整移植 `pyside6` `starter_flow.py` 实战逻辑。`ManagedRecipe` 在 `starter.rs` 集中注册 `387 / 390 / 393` 入口、固定测种/重开脚本、OCR 区域、起始帧、Delay 桶、准备时间和选球动作，采用**独立 `DialogObserver` 观察协程（HSV 白底对话框提取 + 简繁锚点词 `怎么回事 / 想还+博士 / 搞什么 / 要选哪`）与主协程 Project_Xs 时钟严格解耦**的设计，确保 OCR 推理耗时绝不阻塞两次关键时钟定拍按 `A`；启动前校验固定 `200` 帧窗口下的 `delay` 合法上界。
+   - `HuntRecipe::Managed(ManagedRecipe::Starter { species })`：当前生产入口已由 `ManagedRecipeSpec` 解析并驱动御三家专属的固定测种/重开脚本、OCR 区域、起始帧、Delay 桶、准备时间和选球动作。`ManagedRecipe` 在 `starter.rs` 集中注册 `387 / 390 / 393` 入口，公共 `HuntRunner` 只消费配方能力并将托管动作委托给配方。采用**独立 `DialogObserver` 观察协程（HSV 白底对话框提取 + 简繁锚点词 `怎么回事 / 想还+博士 / 搞什么 / 要选哪`）与主协程 Project_Xs 时钟严格解耦**的设计，确保 OCR 推理耗时绝不阻塞两次关键时钟定拍按 `A`；启动前校验固定 `200` 帧窗口下的 `delay` 合法上界。后续新增托管物种时，在 `starter.rs` 注册配方并提供其资源、动作和判定能力，再在 Gateway 的配方资源目录接入素材，公共运行器无需增加物种分支。
    - 两段倒计时任一归零时，已迟到超过 `150 ms` 就放弃本轮选球。回放同时覆盖准点按键和超时跳过。[御三家两段定拍的归档实现](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/automation/auto_rng/starter_flow.py#L277)
    - NPC=1 时从 `Adv=1` 交接，每眨推进 2 帧。在实际触发时间上检验 `19.190 s` 准备余量（`SPEC-08`）。
 2. **双层参数冻结契约（Two-Level Immutability）**：
