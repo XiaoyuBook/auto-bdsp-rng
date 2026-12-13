@@ -19,7 +19,7 @@ npm.cmd run dev      # http://127.0.0.1:5173/
 | `npm run shots` | 验收走查：用本机 Edge 无头浏览器走通关键情形，断言并截图到 `screenshots/`（需先 `npm run dev`；可用 `EDGE=` 指定浏览器路径） |
 | `npm run verify:r2` | 第二轮整改验收：条件组、Seed 配置新增/编辑与眼睛画布、搜索选择器、表单对齐、监看栏，截图到 `screenshots/r2/` |
 
-开发资源由 `node scripts/copy-assets.mjs --dev` 准备，遇到 `public/sample` 中内容不同的同名文件时提示备份。正式构建只打包白名单资源，不清理开发目录。`npm test` 包含用户文件保护及多分块污染反例，仓库根目录的 `.\scripts\test-affected.ps1 -Full` 还会执行四次隔离构建。
+开发资源由 `node scripts/copy-assets.mjs --dev` 准备，遇到 `public/sample` 中内容不同的同名文件时提示备份。正式构建按清单直接读取 `docs/assets` 中的字体和图标，保留 `public` 中的用户文件。`npm test` 包含用户文件保护及多分块污染反例，仓库根目录的 `.\scripts\test-affected.ps1 -Full` 还会执行四次隔离构建，并检查替换开发图标后发布包内容仍然一致。
 
 两套走查默认连接 `http://127.0.0.1:5173/`，可以通过 `BASE` 指定独立开发服务器，用 `SCREENSHOT_DIR` 将输出放入新目录，保留以往截图。第二套脚本写入其下的 `r2/`。在 `frontend` 下打开两个 PowerShell 终端，分别执行下列命令。
 

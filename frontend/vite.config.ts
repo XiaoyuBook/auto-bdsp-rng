@@ -1,7 +1,6 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { releaseFiles } from './scripts/assets.mjs';
 
 export default defineConfig({
@@ -15,8 +14,9 @@ export default defineConfig({
           this.error(`正式分块 ${item.fileName} 引用了开发样例`);
         }
       }
-      for (const [fileName] of releaseFiles(__dirname)) {
-        this.emitFile({ type: 'asset', fileName, source: readFileSync(resolve(__dirname, 'public', fileName)) });
+      // public 可能保留用户自定义图标和旧版字体，正式包直接读取清单的仓库源文件。
+      for (const [fileName, source] of releaseFiles(__dirname)) {
+        this.emitFile({ type: 'asset', fileName, source: readFileSync(source) });
       }
     },
   }],

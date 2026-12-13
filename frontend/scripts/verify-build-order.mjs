@@ -13,12 +13,16 @@ const root = resolve(sandbox, 'frontend');
 const dist = resolve(root, 'dist');
 const sample = resolve(root, 'public/sample');
 const probe = resolve(sample, 'order-probe.txt');
+const icon = resolve(root, 'public/icon.png');
 const expected = new Map();
 
-function prepareDev() {
+function prepareDev(iconContents) {
   mkdirSync(sample, { recursive: true });
   writeFileSync(probe, '保留用户内容');
+  // 本地替换图标或留下旧缓存时，正式包必须仍从 docs/assets 取源，开发原件也须保留。
+  writeFileSync(icon, iconContents);
   execFileSync(process.execPath, ['scripts/copy-assets.mjs', '--dev'], { cwd: root, stdio: 'inherit' });
+  assert.equal(readFileSync(icon, 'utf8'), iconContents);
   // 独立列出两项，避免生成器与验证器同时漏掉同一资源。
   for (const name of ['frame-cave.jpg', 'iv-species-bdsp.json']) {
     const file = resolve(sample, name);
@@ -27,9 +31,13 @@ function prepareDev() {
   }
 }
 
-function build(order, dev = false) {
+function build(order, iconContents) {
   execFileSync(process.execPath, [process.env.npm_execpath, 'run', 'build'], { cwd: root, stdio: 'inherit' });
-  if (dev) assert.equal(readFileSync(probe, 'utf8'), '保留用户内容');
+  if (iconContents !== undefined) {
+    assert.equal(readFileSync(probe, 'utf8'), '保留用户内容');
+    assert.equal(readFileSync(icon, 'utf8'), iconContents);
+  }
+  assert.ok(readFileSync(resolve(dist, 'icon.png')).equals(readFileSync(resolve(project, '../docs/assets/app-icon.png'))), '正式图标必须来自 docs/assets/app-icon.png');
   const paths = readdirSync(dist, { recursive: true, withFileTypes: true })
     .filter((item) => item.isFile()).map((item) => resolve(item.parentPath, item.name).slice(dist.length + 1).replaceAll('\\', '/')).sort();
   checkRelease(dist, paths);
@@ -61,11 +69,11 @@ try {
   // 第二组从无构建产物、无开发资源的状态开始。
   rmSync(dist, { recursive: true });
   rmSync(resolve(root, 'public'), { recursive: true });
-  prepareDev();
-  build('dev → build', true);
-  prepareDev();
-  build('build → dev → build', true);
-  build('repeated build', true);
+  prepareDev('用户自定义图标');
+  build('dev → build', '用户自定义图标');
+  prepareDev('旧版图标缓存');
+  build('build → dev → build', '旧版图标缓存');
+  build('repeated build', '旧版图标缓存');
 } finally {
   // 只移除本次 mkdtemp 生成的目录，junction 本身随之解除，保留依赖源目录。
   rmSync(sandbox, { recursive: true });
