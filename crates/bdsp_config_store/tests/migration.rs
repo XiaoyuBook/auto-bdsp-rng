@@ -1,4 +1,4 @@
-﻿//! Project_Xs、当前配置格式和桌面设置文件的回归测试。
+//! Project_Xs、当前配置格式和桌面设置文件的回归测试。
 
 use bdsp_config_store::{
     Rect, StoreError,
@@ -35,14 +35,22 @@ fn spec_9c_retired_and_partial_hunt_files_are_rejected_without_rewrite() {
         write_json(&path, &original);
         let before = fs::read(&path).unwrap();
         let error = ConfigStore::new(dir.path()).hunt().unwrap_err().to_string();
-        assert!(error.contains("备份") && error.contains("重新配置"), "{error}");
+        assert!(
+            error.contains("备份") && error.contains("重新配置"),
+            "{error}"
+        );
         assert_eq!(fs::read(&path).unwrap(), before);
     }
 }
 
 #[test]
 fn spec_9c_rejects_json_field_type_variants_and_preserves_bytes() {
-    let fields = ["starterAuto", "shinyThresholdSec", "starterShinyThresholdSec", "starterDelaysBySpecies"];
+    let fields = [
+        "starterAuto",
+        "shinyThresholdSec",
+        "starterShinyThresholdSec",
+        "starterDelaysBySpecies",
+    ];
     let bad_values = [json!("bad"), json!([]), json!(null)];
     for field in fields {
         for bad in &bad_values {
@@ -58,7 +66,10 @@ fn spec_9c_rejects_json_field_type_variants_and_preserves_bytes() {
             write_json(&path, &original);
             let before = fs::read(&path).unwrap();
             let error = ConfigStore::new(dir.path()).hunt().unwrap_err().to_string();
-            assert!(error.contains("备份") && error.contains("重新配置"), "{field}={bad}: {error}");
+            assert!(
+                error.contains("备份") && error.contains("重新配置"),
+                "{field}={bad}: {error}"
+            );
             assert_eq!(fs::read(&path).unwrap(), before);
         }
     }
@@ -68,7 +79,7 @@ fn spec_9c_rejects_json_field_type_variants_and_preserves_bytes() {
 fn spec_9c_rejects_unsupported_starter_species_without_filtering_or_rewrite() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("automation/hunt.json");
-    let original = json!({
+    let mut original = json!({
         "target": {"species": 387, "groups": [{"shiny": "either"}]},
         "starterAuto": true,
         "shinyThresholdSec": 4.0,
@@ -77,20 +88,35 @@ fn spec_9c_rejects_unsupported_starter_species_without_filtering_or_rewrite() {
             "483": {"strategy": "fixed", "base": 72, "nextEstimate": 72, "window": 5}
         }
     });
-    write_json(&path, &original);
-    let before = fs::read(&path).unwrap();
-    let error = ConfigStore::new(dir.path()).hunt().unwrap_err().to_string();
-    assert!(error.contains("备份") && error.contains("重新配置"), "{error}");
-    assert!(error.contains("物种"), "{error}");
-    // SPEC-9C: 非法文件只读失败，不能因读取而重写或删除原始字节。
-    assert_eq!(fs::read(&path).unwrap(), before);
+    // SPEC-9C：先复现 483，再枚举全图鉴和边界。只有三种托管槽可用，读取不能改写原件。
+    let delay = original["starterDelaysBySpecies"]["483"].clone();
+    for species in [483, u32::MAX].into_iter().chain(0..=494) {
+        original["starterDelaysBySpecies"] = json!({(species.to_string()): delay});
+        write_json(&path, &original);
+        let before = fs::read(&path).unwrap();
+        let result = ConfigStore::new(dir.path()).hunt();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        if matches!(species, 387 | 390 | 393) {
+            assert_eq!(result.unwrap().starter_delays_by_species[&species].base, 72);
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("备份") && error.contains("重新配置"),
+                "{error}"
+            );
+            assert!(error.contains("物种"), "{error}");
+        }
+    }
 }
 
 #[test]
 fn hunt_profile_defaults_round_trips_and_rejects_invalid_records() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("automation/hunt.json");
-    write_json(&path, &json!({"target":{"species":483,"groups":[{}]}, "starterShinyThresholdSec": 5.0, "starterDelaysBySpecies": {}}));
+    write_json(
+        &path,
+        &json!({"target":{"species":483,"groups":[{}]}, "starterShinyThresholdSec": 5.0, "starterDelaysBySpecies": {}}),
+    );
     let mut store = ConfigStore::new(dir.path());
     let old = serde_json::to_value(store.hunt().unwrap()).unwrap();
     assert_eq!(
@@ -408,7 +434,10 @@ fn template_copy_beats_previous_and_cancel_preserves_disk() {
 fn mode_buckets_append_independently_and_ignore_runtime_history_lifecycle() {
     let fixture = &golden()["qsettings"];
     let dir = tempfile::tempdir().unwrap();
-    write_json(&dir.path().join("automation/delay-samples-v1.json"), &json!({"version":1,"legacy_baselines":{"487": fixture["payload"]["profiles"]["487"],"493": fixture["payload"]["profiles"]["493"]},"modes":{}}));
+    write_json(
+        &dir.path().join("automation/delay-samples-v1.json"),
+        &json!({"version":1,"legacy_baselines":{"487": fixture["payload"]["profiles"]["487"],"493": fixture["payload"]["profiles"]["493"]},"modes":{}}),
+    );
     let mut store = DelayStore::open(dir.path()).unwrap();
     let new = store
         .append(
@@ -420,7 +449,10 @@ fn mode_buckets_append_independently_and_ignore_runtime_history_lifecycle() {
         )
         .unwrap();
     assert_eq!((new.round_number, new.candidates), (4, vec![111]));
-    assert_eq!(store.mode_samples(487, "hunt").last().unwrap().candidates, [111]);
+    assert_eq!(
+        store.mode_samples(487, "hunt").last().unwrap().candidates,
+        [111]
+    );
     assert_eq!(store.mode_samples(487, "bdsp-starter").is_empty(), true);
     assert_eq!(
         store
@@ -571,14 +603,3 @@ fn tid_ignores_legacy_ocr_fields_and_other_desktop_configs_roundtrip() {
     assert!(store.notifications(true).unwrap().is_none());
     assert_eq!(store.static_presets().unwrap(), Some(presets));
 }
-
-
-
-
-
-
-
-
-
-
-

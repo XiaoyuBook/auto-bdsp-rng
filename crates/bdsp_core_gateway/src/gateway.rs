@@ -769,10 +769,7 @@ fn discover_ocr<'a, T>(
                         wall_ms(),
                         LogLevel::Warn,
                         "ocr",
-                        format!(
-                            "OCR 已从 {display_dir} 加载；跳过 {}",
-                            failures.join("；")
-                        ),
+                        format!("OCR 已从 {display_dir} 加载；跳过 {}", failures.join("；")),
                     ));
                 }
                 return Some(engine);
@@ -930,14 +927,18 @@ mod ocr_discovery_tests {
     #[cfg(windows)]
     #[test]
     fn windows_verbatim_and_plain_ocr_roots_deduplicate_in_diagnostics() {
-        let path = std::env::temp_dir().join(format!(
-            "bdsp-ocr-verbatim-dedup-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("bdsp-ocr-verbatim-dedup-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         let plain = path.join("TargetDir");
         let verbatim = PathBuf::from(format!(r"\\?\{}", plain.display()));
-        let lower_slash = PathBuf::from(plain.display().to_string().replace('\\', "/").to_lowercase());
+        let lower_slash = PathBuf::from(
+            plain
+                .display()
+                .to_string()
+                .replace('\\', "/")
+                .to_lowercase(),
+        );
         let roots = [&verbatim, &plain, &lower_slash].map(PathBuf::as_path);
         let logs = LogHub::new(10);
         assert!(
