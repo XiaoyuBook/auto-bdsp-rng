@@ -618,7 +618,11 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       const previous = t.summary;
       const archivePrevious = previous && previous.round !== e.summary.round && previous.round > (t.historyClearedThrough ?? 0);
       const history = archivePrevious ? [...t.history.filter((h) => h.round !== previous.round), previous] : t.history;
+      // SPEC-09：新一轮已按当时的策略和样本冻结，此前收到的下轮估算全部失效，运行页回到本轮冻结值；
+      // 同一轮的重复快照（重连回放或补发）不能清掉本轮已收到的有效估算。
+      const newRound = previous?.round !== e.summary.round;
       return {
+        ...(newRound && { delayEstimate: null }),
         task: { ...t, round: e.summary.round, summary: e.summary, timeline: [], locked: undefined, searchSnapshot: undefined, researched: false, progress: undefined, capture: undefined, naming: undefined, tidMatches: undefined, history },
       };
     }

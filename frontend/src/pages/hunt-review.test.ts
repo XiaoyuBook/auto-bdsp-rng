@@ -119,6 +119,66 @@ it.each([387, 390, 393].flatMap((species) => (['fixed', 'last'] as const).map((s
   },
 );
 
+// SPEC-09：已确认反例为首轮冻结 73、收到同桶预计 76 后进入第二轮，第二轮实际冻结仍为 73，
+// 运行页却继续显示 76。上一轮的估算到新一轮开始即失效，新一轮的事件与回执照常生效。
+it.each([387, 390, 393, 483].flatMap((species) => (['fixed', 'last'] as const).map((strategy) => ({ species, strategy }))))(
+  '新一轮按实际冻结值重置下轮预计 $species / $strategy', async ({ species, strategy }) => {
+    let emit!: (event: BackendEvent) => void;
+    disconnect = connectBackend({ request: async () => undefined as never, subscribe(fn) { emit = fn; return () => {}; } });
+    const kind = species === 483 ? 'hunt' as const : 'starter' as const;
+    const starter = kind === 'starter';
+    const cfg = readyHunt(new SampleBackend());
+    cfg.target = { ...cfg.target, species };
+    cfg.starterAuto = starter;
+    cfg.delaysBySpecies = { [species]: { strategy, base: 73, nextEstimate: 73, window: 5 } };
+    cfg.starterDelaysBySpecies = {};
+    const round = (runId: string, n: number, delay: number) => emit({ type: 'round.started', summary: { runId, kind, round: n, startedAt: n, outcome: 'running',
+      candidateCount: 0, warnings: [], researchCount: 0, frozen: { species, strategy, delay, scriptWaitFrames: 0, target: cfg.target } } });
+    const estimate = (nextEstimate: number, other: Partial<{ species: number; starter: boolean }> = {}) =>
+      emit({ type: 'delay.estimate', species, starter, nextEstimate, reason: 'sample', ...other });
+    const saved = { ...cfg, delaysBySpecies: { [species]: { strategy, base: 75, nextEstimate: 75, window: 5 } } };
+    const view = mount(() => HuntRun({ cfg, saveDelay: async () => saved }));
+    const next = () => nodes(view()).find((node) => typeof node.type === 'function' && node.type.name === 'FrozenCard')!.props.nextEstimate;
+    const runId = `rounds-${species}-${strategy}`;
+    emit({ type: 'run.started', runId, kind, startPoint: 'script', loop: { kind: 'infinite' }, startedAt: 1 });
+    estimate(70); // 首轮冻结前收到的事件已被冻结值吸收。
+    round(runId, 1, 73);
+    expect(next()).toBe(73);
+    estimate(76);
+    expect(next()).toBe(76);
+    round(runId, 2, 73);
+    expect(next()).toBe(73);
+    expect(getState().task?.summary?.frozen.delay).toBe(73);
+    // 新一轮的有效事件照常生效，同一轮的重复快照不会清掉它；其他物种和模式的事件不影响本页。
+    estimate(77);
+    round(runId, 2, 73);
+    estimate(90, { species: species === 387 ? 390 : 387 });
+    estimate(91, { starter: !starter });
+    expect(next()).toBe(77);
+    // 回执只属于保存时的轮次：先到的回执被同轮新事件取代，跨轮后回到冻结值。
+    const card = () => nodes(view()).find((node) => typeof node.type === 'function' && node.type.name === 'FrozenCard')!.props;
+    card().onOpenDelay();
+    const modal = nodes(view()).find((node) => node.type === HuntDelayModal)!;
+    await modal.props.onChange(saved.delaysBySpecies[species]);
+    expect(next()).toBe(75);
+    estimate(74);
+    expect(next()).toBe(74);
+    round(runId, 3, 74);
+    expect(next()).toBe(74);
+    estimate(78);
+    // 重连回放：网关只重放当前轮开始后的估算，按轮次顺序回放后与断线前一致。
+    emit({ type: 'run.started', runId, kind, startPoint: 'script', loop: { kind: 'infinite' }, startedAt: 1 });
+    round(runId, 2, 73);
+    round(runId, 3, 74);
+    estimate(78);
+    expect(next()).toBe(78);
+    // 上一任务结束后立即启动新任务，不继承旧任务的估算。
+    emit({ type: 'run.started', runId: `${runId}-next`, kind, startPoint: 'script', loop: { kind: 'infinite' }, startedAt: 2 });
+    round(`${runId}-next`, 1, 72);
+    expect(next()).toBe(72);
+  },
+);
+
 // SPEC-08/09: 同物种普通和托管共用策略时，陈旧窗口发来的另一桶估算也不能覆盖运行页。
 it.each([387, 390, 393].flatMap((species) => [true, false].map((starter) => ({ species, starter }))))(
   '下轮估算只接收当前物种和模式 $species / $starter', ({ species, starter }) => {

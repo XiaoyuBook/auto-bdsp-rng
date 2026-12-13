@@ -71,7 +71,7 @@ interface Backend {
 
 前端在两次采样之间只按 `etaMs − (now − at)` 插值倒计时，**不推算 Adv**。
 
-**Delay 冻结**　`round.started.summary.frozen` 给出本轮冻结的 `delay`、策略和 `_闪帧`。新任务清除旧估算，「下轮预计」从本轮实际冻结值起步。新样本、改策略、划除或清空样本后，`delay.estimate { species, starter, nextEstimate, reason }` 只更新同物种、同任务模式的「下轮预计」。旧事件缺省 `starter` 时沿用运行模式。重连先回放冻结值，再按物种和模式分别回放本次运行的估算。普通策略变更也会通知尚未设置专属策略的托管桶。
+**Delay 冻结**　`round.started.summary.frozen` 给出本轮冻结的 `delay`、策略和 `_闪帧`。新任务和新一轮（`summary.round` 变化）都清除旧估算，「下轮预计」从本轮实际冻结值起步；同一轮的重复快照不清除本轮已收到的估算。新样本、改策略、划除或清空样本后，`delay.estimate { species, starter, nextEstimate, reason }` 只更新同物种、同任务模式的「下轮预计」。旧事件缺省 `starter` 时沿用运行模式。重连先回放冻结值，再按物种和模式分别回放当前轮开始后收到的估算。普通策略变更也会通知尚未设置专属策略的托管桶。
 
 ## 4. 视频和坐标（框选精度依赖此约定）
 

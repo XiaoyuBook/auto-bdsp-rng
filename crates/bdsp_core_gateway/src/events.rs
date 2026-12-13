@@ -384,6 +384,12 @@ impl State {
                         for key in ROUND_EVENTS {
                             self.current.remove(*key);
                         }
+                        // SPEC-09：新一轮已按当时的策略和样本冻结，此前的下轮估算全部失效，
+                        // 重连不能在本轮摘要之后回放旧值。同一轮的重复快照保留本轮已收到的估算。
+                        if self.rounds.last_key_value().map(|(last, _)| *last) != Some(round) {
+                            self.current
+                                .retain(|key, _| !key.starts_with("delay.estimate."));
+                        }
                     }
                     self.rounds.insert(
                         round,
@@ -585,6 +591,61 @@ mod tests {
                 assert_eq!(events.last(), Some(&event(74)));
                 assert_eq!(events[events.len() - 2]["type"], "round.started");
             }
+        }
+    }
+
+    #[test]
+    fn reconnect_drops_estimates_superseded_by_a_new_round() {
+        // SPEC-09：已确认反例为首轮冻结 73、收到预计 76 后进入第二轮（冻结仍为 73），
+        // 重连快照却在第二轮摘要之后回放 76。新一轮开始即作废旧估算，同一轮重复快照不作废。
+        let hub = EventHub::new().unwrap();
+        let logs = LogHub::new(2);
+        let estimates = |hub: &EventHub| {
+            hub.snapshot(&logs)
+                .events
+                .into_iter()
+                .filter(|e| e["type"] == "delay.estimate")
+                .map(|e| e["nextEstimate"].clone())
+                .collect::<Vec<_>>()
+        };
+        for (species, starter) in [
+            (387, true),
+            (390, true),
+            (393, true),
+            (483, false),
+            (387, false),
+        ] {
+            let event = |n| json!({"type":"delay.estimate","species":species,"starter":starter,"nextEstimate":n});
+            let round = |n| json!({"type":"round.started","summary":{"round":n,"frozen":{"species":species,"delay":73}}});
+            hub.emit(
+                json!({"type":"run.preparing","runId":format!("{species}-{starter}")}),
+                0,
+            );
+            hub.emit(round(1), 0);
+            hub.emit(event(76), 0);
+            assert_eq!(estimates(&hub), [json!(76)]);
+            hub.emit(round(2), 0);
+            assert!(estimates(&hub).is_empty(), "{species} {starter}");
+            hub.emit(event(77), 0);
+            // 同一轮的重复快照与更新不能清掉本轮收到的有效估算。
+            hub.emit(round(2), 0);
+            hub.emit(json!({"type":"round.updated","summary":{"round":2,"frozen":{"species":species,"delay":73},"candidateCount":1}}), 0);
+            let events = hub.snapshot(&logs).events;
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e["type"] == "delay.estimate")
+                    .count(),
+                1
+            );
+            let at = events.iter().position(|e| e == &event(77)).unwrap();
+            assert!(
+                events[..at]
+                    .iter()
+                    .any(|e| e["type"] == "round.started" && e["summary"]["round"] == 2)
+            );
+            hub.emit(round(3), 0);
+            assert!(estimates(&hub).is_empty());
         }
     }
 
