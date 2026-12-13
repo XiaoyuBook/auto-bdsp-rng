@@ -319,7 +319,7 @@ flowchart TD
    - 增加另一种托管定点时，在 `bdsp_automation` 增加真实动作模块、物种注册及资源声明，提供对应的起点、时钟、可达性、动作、判定及恢复规则。按需要补充 Seed 种类、模板与 OCR 区域、`data/` 脚本和打包映射。当前 `starterAuto`、`starterDelaysBySpecies`、`starter` 桶和 `TaskKind::Starter` 专指御三家，新模式若需要独立存储或展示，需同步扩展 `bdsp_config_store`、账本、Gateway/React 契约和选择入口。增加真实预检、按键和失败回放，沿用公共 `HuntRunner` 和独立 `TidRunner`。当前只注册 387、390、393。
    - 两段倒计时任一归零时，已迟到超过 `150 ms` 就放弃本轮选球。回放同时覆盖准点按键和超时跳过。[御三家两段定拍的归档实现](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/automation/auto_rng/starter_flow.py#L277)
    - NPC=1 时从 `Adv=1` 交接，每眨推进 2 帧。实际可用时间必须严格大于 `19.190 s`（`SPEC-08`）。
-   - `ConfigStore::prepare_hunt` 校验当前文件和原始草稿，按物种与模式合并显式更新。保存完成估算与回执构造后才 `PendingHunt::commit`。启动还要通过准入、首轮冻结、接管和工作线程创建，提交失败时关闭工作线程闸门并释放许可。反查在 `DelayStore::append_checked` 的候选快照上构造回执，校验失败不推进样本轮号。
+   - `ConfigStore::prepare_hunt` 校验当前文件和原始草稿，按物种与模式合并显式更新。原始草稿先由 `HuntConfig::from_request` 在补默认值之前核对结构：已有文件时缺少契约必填字段即拒绝，后续新增的可选字段沿用已保存值。`DraftDelays` 区分带 `delayUpdates` 的现行调用（草稿 Delay 表只是回显）和两种旧调用的首次填写。网关的 `starter_update_issue` 供预检、保存和启动共用，预检经 `HuntPreflight::delay_update_issue` 标记 Delay 检查项。保存完成估算与回执构造后才 `PendingHunt::commit`。启动还要通过准入、首轮冻结、接管和工作线程创建，提交失败时关闭工作线程闸门并释放许可。反查在 `DelayStore::append_checked` 的候选快照上构造回执，校验失败不推进样本轮号。
 2. **双层参数冻结契约（Two-Level Immutability）**：
    - **任务级冻结（`RunFrozen`）**：物种、玩家存档档案（`BD`/`SP`/`BDSP` 与 16 位 `TID`/`SID`，旧配置默认 `BDSP / 12345 / 54321`，见 `SPEC-32`）、配方/脚本、测种与过场配置、启动入口（`从测种脚本开始 / 从捕获 Seed 开始 / 从校正开始`）在启动瞬间拍快照锁定，运行期间修改界面草稿绝不干扰当前运行；
    - **轮次级冻结（`RoundFrozen`）** 每轮开局读取最新的多组目标筛选条件、Delay 策略和对应模式的判闪阈值。首轮采用启动时冻结的配置，后续改动从下一轮生效。每轮复核托管和逃跑续搜所需的阈值，检查失败即停机，避免带着无效阈值开始下一轮操作。
