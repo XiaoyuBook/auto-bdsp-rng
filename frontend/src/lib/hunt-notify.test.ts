@@ -33,13 +33,14 @@ describe('定点任务配置', () => {
     expect(await checkDelay()).toMatchObject({ status: 'ok', delay: { base: 100 } });
   });
 
-  it('只提交草稿实际改过的策略，普通模式保存保留后端初始化值', async () => {
+  it('只提交草稿实际改过的策略，未保存的托管回退值不进入专属表', async () => {
     const backend = new SampleBackend();
     const old = await backend.request('hunt.getConfig', {});
     const target = { ...old.target, species: 387 };
     const initialized = await backend.request('hunt.saveConfig', { config: { ...old, target, starterAuto: true }, starterDelayUpdates: {} });
     const turtle = initialized.starterDelaysBySpecies?.[387];
-    expect(turtle?.base).toBe(66);
+    expect(turtle).toBeUndefined();
+    expect(huntDelay(initialized, true).base).toBe(66);
     const stale = { ...old, target, starterDelaysBySpecies: { 387: { ...old.delay, base: 74 } } };
     const saved = await backend.request('hunt.saveConfig', { config: stale, starterDelayUpdates: {} });
     expect(saved.starterDelaysBySpecies?.[387]).toEqual(turtle);
@@ -62,8 +63,26 @@ describe('定点任务配置', () => {
     }
     const saved = await backend.request('hunt.saveConfig', { config: { ...config, target, starterAuto: true }, delayUpdates: [] });
     const checks = items(await backend.request('hunt.preflight', { config: saved }));
-    expect(saved.starterDelaysBySpecies?.[393]?.base).toBe(100);
+    expect(saved.starterDelaysBySpecies?.[393]).toBeUndefined();
+    expect(huntDelay(saved, true).base).toBe(100);
     expect(checks.find((item) => item.id === 'delay')).toMatchObject({ required: true, status: 'missing', delay: { base: 100, nextEstimate: 100 } });
+  });
+
+  // SPEC-08: 复现表单单独提交判闪阈值后，把 72 帧回退误当作专属草稿。
+  it.each([387, 390, 393])('物种 %i 的阈值表单提交不固化 Delay 回退', async (species) => {
+    const backend = new SampleBackend();
+    const old = await backend.request('hunt.getConfig', {});
+    const setNormal = (base: number) => backend.request('hunt.saveConfig', {
+      delayUpdate: { species, starter: false, delay: { ...old.delay, base } },
+    });
+    const normal = await setNormal(72);
+    const draft = { ...normal, target: { ...normal.target, species }, starterAuto: true, starterShinyThresholdSec: 6.25 };
+    expect(huntDelay(draft, true).base).toBe(72);
+    expect(huntDelayUpdates(draft, normal)).toEqual([]);
+    const saved = await backend.request('hunt.saveConfig', { config: draft, delayUpdates: [] });
+    expect(saved.starterDelaysBySpecies?.[species]).toBeUndefined();
+    const reopened = await setNormal(74);
+    expect(huntDelay(reopened, true)).toMatchObject({ base: 74, nextEstimate: 74 });
   });
 
   it('运行页局部保存只修改运行物种的 Delay，并返回更新后的配置', async () => {
@@ -78,7 +97,7 @@ describe('定点任务配置', () => {
     expect(await backend.request('hunt.getConfig', {})).toEqual(updated);
   });
 
-  it('拒绝缺少御三家独立阈值的旧配置并保留清晰提示', async () => {
+  it('显示配置未提供阈值时，表单保留普通与托管独立默认值', async () => {
     const backend = new SampleBackend();
     backend.hunt = { ...backend.hunt, starterAuto: true, starterShinyThresholdSec: undefined };
     const config = await backend.request('hunt.getConfig', {});

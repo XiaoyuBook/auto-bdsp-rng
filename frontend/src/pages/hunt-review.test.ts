@@ -1,11 +1,12 @@
 import { Children, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { HuntConfig } from '../contract/types';
+import type { HuntConfig, RoundSummary } from '../contract/types';
 import { SampleBackend } from '../sample/backend';
 import { connectBackend, getState, missingRequired, setState } from '../store';
 import { SeedConfigField } from '../ui/SeedConfigEditor';
 import { OUTCOME } from '../ui/run';
 import { HuntConfigView, TransitionConfigSlot } from './Hunt';
+import { huntDelayUpdates } from '../lib/hunt';
 import { HuntDelayModal } from './HuntDelayModal';
 import { RecordsPage } from './Records';
 
@@ -194,23 +195,22 @@ it.each([
   { threshold: 5, recognized: false, outcome: 'unknown' },
   { threshold: 4, recognized: false, outcome: 'unknown' },
 ] as const)('历史结果 $threshold 秒 / 识别成功 $recognized → $outcome', async ({ threshold, recognized, outcome }) => {
-  const backend = new SampleBackend();
-  disconnect = connectBackend(backend);
+  // 使用固定历史回执核对展示与筛选；判闪阈值和识别状态的判定由 Rust 场景测试覆盖。
+  const runId = 'history';
+  const record: RoundSummary = { runId, round: 1, kind: 'hunt', startedAt: 1, endedAt: 2, outcome,
+    frozen: { species: 493, strategy: 'fixed', delay: 80, scriptWaitFrames: 36, shinyThresholdSec: threshold },
+    candidateCount: 0, warnings: recognized ? [] : ['未识别到判闪对话'], researchCount: 0 };
+  const request = vi.fn(async (command: string) => command === 'records.rounds' ? [record] : []);
+  disconnect = connectBackend({ request: request as never, subscribe: () => () => {} });
   setState(() => ({ connected: true }));
-  if (!recognized) backend.ocrRegions = backend.ocrRegions.filter(({ id }) => id !== 'shinyDialog');
-  const config: HuntConfig = { ...readyHunt(backend), shinyThresholdSec: threshold,
-    loop: recognized ? { kind: 'once' } : { kind: 'count', count: 2 } };
-  const { runId } = await settle(backend.request('hunt.start', { config }));
-  await vi.advanceTimersByTimeAsync(300_000);
-  const rounds = await settle(backend.request('records.rounds', { runId }));
-  expect(rounds.map((round) => round.outcome)).toEqual([outcome]);
   const label = outcome === 'unknown' ? '未判定／待人工核对' : '未出闪';
-  expect(OUTCOME[rounds[0].outcome].l).toBe(label);
+  expect(OUTCOME[outcome].l).toBe(label);
   expect(OUTCOME.unknown.tone).not.toBe(OUTCOME.notShiny.tone);
   const page = RecordsPage() as Node;
   const view = mount(() => (page.type as (props: Node['props']) => ReactNode)(page.props));
   view();
   await vi.advanceTimersByTimeAsync(160);
+  expect(request).toHaveBeenCalledWith('records.rounds', expect.any(Object));
   expect(text(view())).toContain(label);
   nodes(view()).find((node) => node.props.options?.some(({ v }: { v: string }) => v === 'issue'))!.props.onChange('issue');
   expect(text(view()).includes(label)).toBe(outcome === 'unknown');
@@ -324,5 +324,45 @@ it.each([387, 390, 393].flatMap((species) => [true, false].map((starter) => ({ s
     await vi.advanceTimersByTimeAsync(160);
     expect(request).toHaveBeenCalledWith('hunt.setDelaySampleExcluded', { species, starter, round: 1, excluded: true });
     expect(onChange).not.toHaveBeenCalled();
+  },
+);
+
+// SPEC-08: 预检的有效估算只影响显示。反复选择物种、切换托管和保存阈值不会创建 Delay 草稿。
+it.each([[387, 390, 393, 493, 387], [393, 493, 390, 387, 393]].map((sequence) => ({ sequence })))(
+  '界面在 $sequence 间交替显示预检估算，保存不提交策略', async ({ sequence }) => {
+    const backend = new SampleBackend();
+    const saved = readyHunt(backend);
+    let cfg = saved;
+    backend.hunt = saved;
+    const display: Record<number, number> = { 387: 71, 390: 73, 393: 77, 493: 101 };
+    // 夹具刻意让有效估算与配置默认值不同，检查表单实际消费预检响应。
+    const original = backend.huntPreflight.bind(backend);
+    vi.spyOn(backend, 'huntPreflight').mockImplementation((config) => original(config).map((item) =>
+      item.id === 'delay' ? { ...item, delay: { ...saved.delay, strategy: 'last', nextEstimate: display[config.target.species] } } : item));
+    disconnect = connectBackend(backend);
+    setState(() => ({ seedConfigs: backend.seedConfigs, connected: true, devices: backend.devices }));
+    const saveConfig = vi.fn(async (draft: HuntConfig) => draft);
+    const view = mount(() => HuntConfigView({ cfg, savedConfig: saved, setCfg: (next) => { cfg = next; }, dirty: true, saveConfig }));
+    const editor = mount(() => {
+      const node = nodes(view()).find(({ type }) => typeof type === 'function' && type.name === 'TargetEditor')!;
+      return (node.type as (props: Node['props']) => ReactNode)(node.props);
+    });
+    for (const species of sequence) {
+      find(editor(), 'change-species').props.onClick();
+      const picker = nodes(editor()).find(({ props }) => props.testId === 'species-search')!;
+      picker.props.onChange(species);
+      picker.props.onClose();
+      if (species !== 493) nodes(find(view(), 'starter-toggle')).find((node) => node.type === 'input')!.props.onChange({ target: { checked: true } });
+      nodes(view()).find(({ props }) => props.id === 'hunt-shiny-threshold')!.props.onChange(6.25);
+      view();
+      await vi.advanceTimersByTimeAsync(160);
+      expect(text(find(view(), 'delay-btn'))).toContain(String(display[species]));
+      await button(view(), '保存配置').props.onClick();
+      const submitted = saveConfig.mock.calls.at(-1)![0];
+      expect(submitted.target.species).toBe(species);
+      expect(submitted.starterAuto).toBe(species !== 493);
+      expect(huntDelayUpdates(submitted, saved)).toEqual([]);
+      expect(submitted.delay).toEqual(saved.delay);
+    }
   },
 );

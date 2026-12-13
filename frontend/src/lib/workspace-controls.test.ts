@@ -374,12 +374,51 @@ it('清空轮次与候选分页后，可以读取下一次运行的新候选', a
 
 
 // 属性回归：任一浏览器场景都只回放固定事件，不能启动前端计时器或 RNG 推进。
-it.each(['setup', 'fresh', 'waiting', 'guard', 'starter', 'tid', 'tidDone'] as const)('场景回放保持无计时器不变量 %s', (scene) => {
+it.each([
+  ['setup', null], ['fresh', null], ['capture', 'capture'], ['waiting', 'waitTrigger'], ['ocr', 'ocr'],
+  ['guard', 'reverseGuard'], ['starter', 'starterDialog'], ['starterUnknown', 'starterUnknown'],
+  ['tid', 'waitTrigger'], ['tidDone', 'completed'],
+] as const)('场景 %s 只发固定快照，经过时间不产生新进度', async (scene, expected) => {
   const backend = new SampleBackend();
   const events: BackendEvent[] = [];
   backend.subscribe((event) => events.push(event));
   backend.applyScene(scene);
   expect(events.map((event) => event.type)).toContain('progress.clear');
-  expect(events.map((event) => event.type)).not.toContain('progress');
+  const stop = events.filter((event) => event.type === 'run.stopped').at(-1);
+  const phase = events.filter((event) => event.type === 'phase').at(-1);
+  expect(stop?.report.code ?? phase?.phase ?? null).toBe(expected);
+  const snapshots = events.filter((event) => event.type === 'progress');
+  expect(snapshots).toHaveLength(expected === 'waitTrigger' || expected === 'starterDialog' ? 1 : 0);
+  if (snapshots.length) {
+    const round = events.filter((event) => event.type === 'round.updated').at(-1)!.summary;
+    const { progress } = snapshots[0];
+    expect(progress).toMatchObject({ runId: round.runId, round: round.round, targetAdv: round.lockedAdv,
+      triggerAdv: round.lockedAdv! - round.frozen.delay - round.frozen.scriptWaitFrames });
+    expect(progress.currentAdv).toBeLessThan(progress.triggerAdv);
+  }
   expect(backend['timers'].size).toBe(0);
+  const first = structuredClone(events);
+  await vi.advanceTimersByTimeAsync(300_000);
+  expect(events).toEqual(first);
+});
+
+// SPEC-09: 固定视图必须自洽，锁定个体与徽标标明的命中组不能相互矛盾。
+it.each(['waiting', 'ocr', 'guard'] as const)('%s 的候选与闪光、性格条件组一致', (scene) => {
+  const backend = new SampleBackend();
+  const events: BackendEvent[] = [];
+  backend.subscribe((event) => events.push(event));
+  backend.applyScene(scene);
+  const candidate = events.find((event) => event.type === 'target.locked')!.candidate;
+  const group = backend.hunt.target.groups[candidate.matchedGroups![0]];
+  expect(candidate.shiny).toBe(group.shiny);
+  expect(group.natures).toContain(candidate.nature);
+});
+
+// SPEC-15: 托管只固定时序，样例应支持与桌面相同的截取模板入口。
+it('样例御三家可截模板并保留锁定的 NPC 与时序字段', async () => {
+  const backend = new SampleBackend();
+  const seed = backend.seedConfigs.find((entry) => entry.kind === 'starter')!;
+  expect(seed.locked).toEqual(['npc', 'advanced', 'onePkNpc']);
+  const saved = await request(backend, 'config.saveSeed', { mode: 'update', config: { ...seed, threshold: 0.84, npc: 12 } });
+  expect(saved).toMatchObject({ npc: seed.npc, advanced: seed.advanced, threshold: 0.84 });
 });

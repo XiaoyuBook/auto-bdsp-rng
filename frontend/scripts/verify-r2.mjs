@@ -1,9 +1,9 @@
 // 第二轮整改验收：在 1920×1080、1150×900、854×480 下实际操作并截图
 import { chromium } from 'playwright-core';
 import { mkdirSync } from 'node:fs';
-const EDGE = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
-const BASE = process.argv[2] ?? 'http://127.0.0.1:5173/';
-const OUT = 'screenshots/r2';
+const EDGE = process.env.EDGE ?? 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+const BASE = process.argv[2] ?? process.env.BASE ?? 'http://127.0.0.1:5173/';
+const OUT = `${process.env.SCREENSHOT_DIR ?? 'screenshots'}/r2`;
 mkdirSync(OUT, { recursive: true });
 const b = await chromium.launch({ executablePath: EDGE });
 const results = [];
@@ -179,7 +179,13 @@ const state = (p, f) => p.evaluate(f);
   check('打开画布时监看栏切换为画布', (await p.locator('[data-testid=framing]').count()) === 1 && (await p.locator('[data-testid=monitor]').count()) === 0);
   check('画布显示有效源像素区域', await p.evaluate(() => { const v = window.__framingStage.current.view(); const c = document.querySelector('[data-testid=framing] canvas').getBoundingClientRect(); return v.scale > 0 && c.width > 100 && c.height > 100; }));
   // 拖出新的 ROI
-  await p.evaluate(() => window.__framingStage.current.fit());
+  await p.locator('[data-testid=framing] button[title^=完整画面]').click();
+  const fitted = await p.evaluate(() => {
+    const view = window.__framingStage.current.view();
+    const rect = document.querySelector('[data-testid=framing] canvas').getBoundingClientRect();
+    return Math.abs(view.scale * 1920 - rect.width) < 4 || Math.abs(view.scale * 1080 - rect.height) < 4;
+  });
+  check('点击全图后 1920×1080 原画等比适配画布', fitted);
   const s = await p.evaluate(() => { const st = window.__framingStage.current; return [st.screenOf({ x: 800, y: 370 }), st.screenOf({ x: 1110, y: 540 })]; });
   if (!s[0] || !s[1]) throw new Error('画布尚未建立源像素坐标映射');
   await p.mouse.move(s[0].x, s[0].y);
@@ -223,7 +229,7 @@ const state = (p, f) => p.evaluate(f);
   await p.locator('[data-testid=seed-config-edit]').click();
   await p.waitForFunction(() => { const e = document.querySelector('[data-testid=seed-test]'); return e instanceof HTMLButtonElement && !e.disabled; }, undefined, { timeout: 10000 });
   await p.locator('[data-testid=seed-test]').click();
-  await p.waitForTimeout(4200);
+  await p.locator('[data-testid=seed-test-result]').waitFor();
   check('测试捕捉完成', (await p.locator('[data-testid=seed-test-result]').count()) === 1);
   await shot(p, '13-config-draft-tested');
   // 保存
@@ -263,11 +269,11 @@ const state = (p, f) => p.evaluate(f);
   await p.mouse.down();
   await p.mouse.move(rz.x - 150, rz.y + 200, { steps: 8 });
   await p.mouse.up();
-  await p.waitForFunction(() => (window.__store.getState().preferences?.monitorWidth ?? 0) > 600, undefined, { timeout: 5000 });
+  await p.waitForFunction(() => (window.__store?.getState().preferences?.monitorWidth ?? 0) > 600, undefined, { timeout: 5000 });
   const w1 = await p.locator('.mon-wrap').evaluate((el) => el.getBoundingClientRect().width);
   check('拖动分隔线加宽监看栏', w1 > monW0 + 100, `${Math.round(monW0)} → ${Math.round(w1)}`);
   await p.reload();
-  await p.waitForFunction((width) => Math.abs((window.__store.getState().preferences?.monitorWidth ?? 0) - width) <= 1, w1, { timeout: 10000 });
+  await p.waitForFunction((width) => Math.abs((window.__store?.getState().preferences?.monitorWidth ?? 0) - width) <= 1, w1, { timeout: 10000 });
   const w2 = await p.locator('.mon-wrap').evaluate((el) => el.getBoundingClientRect().width);
   check('刷新后记住宽度', Math.abs(w2 - w1) <= 1, `${Math.round(w2)}px`);
   // 拖宽后打开画布，框选映射仍准确
@@ -324,15 +330,21 @@ const state = (p, f) => p.evaluate(f);
   const draft0 = await state(p, () => JSON.stringify({ c: window.__store.getState().seedEdit.cfg, t: window.__store.getState().seedEdit.template }));
   await p.locator('[data-testid=open-template]').click();
   await p.waitForFunction(() => (document.querySelector('[data-testid=framing] canvas')?.getBoundingClientRect().height ?? 0) > 100, undefined, { timeout: 5000 });
-  // 画布内：截取新模板 + 改 ROI + 改阈值
+  // 模板和 ROI 在画布内调整，阈值保留进入画布前的 0.77 草稿。
   await p.locator('[data-testid=mode-template]').click();
   await p.waitForFunction(() => (window.__framingStage.current?.view()?.scale ?? 0) > 0.1, undefined, { timeout: 5000 });
+  const templateWidth = p.locator('[data-testid=framing] .rect-inputs input').nth(2);
+  const oldWidth = await templateWidth.inputValue();
+  await templateWidth.fill('95');
+  await templateWidth.press('Enter');
+  await p.waitForFunction(() => window.__store.getState().framing?.tplRect?.w === 95);
+  check('取消前确实修改了模板选区', oldWidth !== '95');
   await p.locator('[data-testid=mode-roi]').click();
   await p.locator('[data-testid=framing] .rect-inputs input').nth(2).fill('120');
   await p.locator('[data-testid=framing] .rect-inputs input').nth(2).press('Enter');
-  await p.waitForTimeout(300);
+  await p.waitForFunction(() => window.__store.getState().framing?.roi.w === 120);
   await p.keyboard.press('Escape');
-  await p.waitForTimeout(300);
+  await p.locator('[data-testid=framing]').waitFor({ state: 'detached' });
   const draft1 = await state(p, () => JSON.stringify({ c: window.__store.getState().seedEdit.cfg, t: window.__store.getState().seedEdit.template }));
   check('Esc 取消后草稿恢复为进入画布前', draft0 === draft1);
   check('取消后回到发起页面的配置编辑', (await p.locator('[data-testid=capture-config-editor]').count()) === 1);
@@ -382,13 +394,29 @@ const state = (p, f) => p.evaluate(f);
   await p.waitForTimeout(300);
   const lv = await p.locator('[data-testid=seed-locked-values]').innerText();
   check('御三家锁定项显示实际数值', lv.includes('41') && lv.includes('48') && lv.includes('-1'), lv.replace(/\n/g, ' '));
-  check('御三家不提供截取模板入口', (await p.locator('[data-testid=open-template]').count()) === 0 && (await p.locator('[data-testid=seed-locked-note]').count()) === 1);
+  check('御三家时序固定，模板允许自行截取', (await p.locator('[data-testid=open-template]').count()) === 1 && (await p.locator('[data-testid=seed-locked-note]').count()) === 1);
   check('御三家「新增配置」不可用', await p.locator('[data-testid=seed-config-new]').isDisabled());
   await p.locator('[data-testid=seed-config-editor]').scrollIntoViewIfNeeded();
   await shot(p, '21-starter-locked');
+  await p.locator('[data-testid=open-template]').click();
+  await p.locator('[data-testid=tpl-new]').waitFor();
+  check('御三家画布中可编辑模板', await p.locator('[data-testid=mode-template]').isEnabled());
+  await p.locator('[data-testid=framing-apply]').click();
+  await p.locator('[data-testid=tpl-draft]').waitFor();
+  await p.locator('[data-testid=seed-save]').click();
+  await p.locator('[data-testid=seed-config-editor]').waitFor({ state: 'detached' });
+  check('保存御三家模板保留时序', await p.evaluate(() => {
+    const cfg = window.__backend.seedConfigs.find((c) => c.kind === 'starter');
+    return cfg.hasTemplate && cfg.advanced.advanceDelay === 41 && cfg.advanced.advanceDelay2 === 48 && cfg.advanced.timelineNpc === -1;
+  }));
+  // 兼容明确锁定模板的 IPC 回执，保留原有只读入口及画布两处断言。
+  await p.evaluate(() => window.__store.setState((s) => ({ seedConfigs: s.seedConfigs.map((c) =>
+    c.kind === 'starter' ? { ...c, locked: ['template', ...c.locked] } : c) })));
+  await p.locator('[data-testid=seed-config-edit]').click();
+  await p.locator('[data-testid=seed-locked-note]').waitFor();
+  check('显式锁定模板时不提供截取入口', (await p.locator('[data-testid=open-template]').count()) === 0);
   await p.locator('[data-testid=open-roi]').click();
-  await p.waitForTimeout(300);
-  check('御三家画布中模板模式锁定', await p.locator('[data-testid=mode-template]').isDisabled());
+  check('显式锁定模板时禁用画布模板模式', await p.locator('[data-testid=mode-template]').isDisabled());
   await p.keyboard.press('Escape');
   await ctx.close();
 }

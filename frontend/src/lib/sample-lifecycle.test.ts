@@ -42,3 +42,13 @@ it('释放后再连接监听器也不会重新激活旧样例实例', async () =
 
   expect(events).toEqual([]);
 });
+
+// 旧实例卸载后，已排队请求和随后到达的操作都不能再创建定时器。
+it.each([true, false])('释放样例能撤销连接和录制，提前卸载 %s', async (early) => {
+  const backend = new SampleBackend();
+  if (early) backend.dispose();
+  await backend.request('devices.connectVideo', { device: '测试采集卡', api: 'mf' });
+  await backend.request('scripts.record', { action: 'start' });
+  if (!early) backend.dispose();
+  expect(vi.getTimerCount()).toBe(0);
+});

@@ -6,7 +6,7 @@ import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const OUT = resolve(root, 'screenshots');
+const OUT = process.env.SCREENSHOT_DIR ?? resolve(root, 'screenshots');
 mkdirSync(OUT, { recursive: true });
 const BASE = process.env.BASE ?? 'http://127.0.0.1:5173/';
 const EDGE = process.env.EDGE ?? 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
@@ -26,7 +26,7 @@ async function open(scene, size = [1150, 900], page = null) {
   p.on('console', (m) => m.type() === 'error' && errors.push(`[${scene}] ${m.text()}`));
   await p.goto(`${BASE}?scene=${scene}${page ? '&page=' + page : ''}`);
   await p.waitForSelector('.shell');
-  await p.waitForTimeout(700);
+  await p.evaluate(() => document.fonts.ready);
   return p;
 }
 const shot = (p, name) => p.screenshot({ path: resolve(OUT, name + '.png') });
@@ -56,8 +56,24 @@ async function noHScroll(p, label) {
   const count = num(await text(p, '[data-testid=result-count]'));
   check('离线生成：得到候选并自动收起条件', count > 200, `共 ${count} 条（跨 ${Math.ceil(count / 200)} 页）`);
   await p.locator('th', { hasText: '总和' }).click();
-  await p.waitForTimeout(300);
+  const table = p.locator('[data-testid=static-table] tbody');
+  await p.waitForFunction(() => document.querySelectorAll('[data-testid=static-table] tbody tr').length === 200);
+  const sums = await table.locator('tr').evaluateAll((rows) => rows.map((row) => Number(row.cells[10].innerText)));
+  check('点击总和后按整列排序', new Set(sums).size > 1 && [1, -1].some((dir) => sums.every((n, i) => !i || (n - sums[i - 1]) * dir >= 0)));
   await shot(p, '01c-static-results');
+  await p.getByRole('button', { name: '末页' }).click();
+  const lastRow = table.locator(`tr[data-i="${count - 1}"]`);
+  await lastRow.click();
+  const ec = await lastRow.locator('td').nth(14).innerText();
+  check('末页可选中最后一个候选', await lastRow.getAttribute('aria-selected') === 'true' && (await table.locator('tr').count()) === count % 200);
+  await p.getByRole('button', { name: '首页' }).click();
+  await table.locator('tr[data-i="0"]').waitFor();
+  const find = p.getByPlaceholder('Adv / PID / EC 前缀');
+  await find.fill(ec);
+  await find.press('Enter');
+  await lastRow.waitFor();
+  check('从首页按 EC 前缀跨页定位同一候选', await lastRow.getAttribute('aria-selected') === 'true' && (await lastRow.innerText()).includes(ec));
+  await shot(p, '01d-static-selected');
   const [dl] = await Promise.all([p.waitForEvent('download'), p.click('[data-testid=export-csv]')]);
   const file = resolve(OUT, 'export-sample.csv');
   await dl.saveAs(file);
@@ -92,12 +108,17 @@ async function noHScroll(p, label) {
   await shot(p, '02c-started-capture');
 
   // 停止：先显示正在停止，收到确认后才显示已停止
+  // 暂停浏览器计时器，明确检查停止回执到达前和到达后两种视图。
+  await p.clock.install();
+  await p.clock.pauseAt(new Date(Date.now() + 1000));
   await p.click('[data-testid=stop]');
   await p.waitForFunction(() => ['cancelling', 'releasing'].includes(window.__store.getState().task?.status), undefined, { timeout: 1000 });
   const stopping = await p.locator('[data-testid=stopping]').isVisible();
   const prematureStopped = await p.locator('[data-testid=stop-report]').count();
   check('点击停止：先显示“正在停止”，不提前显示已停止', stopping && prematureStopped === 0);
   await shot(p, '02d-stopping');
+  await p.clock.runFor(100);
+  await p.clock.resume();
   await p.waitForSelector('[data-testid=stop-report]', { timeout: 6000 });
   const rep = await text(p, '[data-testid=stop-report] h2');
   check('收到停止确认后显示“已停止”', rep.includes('已停止'), rep);
@@ -112,19 +133,20 @@ async function noHScroll(p, label) {
   const cd0 = await text(p, '[data-testid=countdown]');
   await shot(p, '03a-waiting-trigger');
   await p.click('[data-nav=static]');
-  await p.waitForTimeout(4200);
+  // 真实时钟推进由 Rust 场景测试验证，浏览器在离开任务页后接收第二份固定事件。
+  await p.evaluate(() => window.__backend.replayWaitingProgress());
   const beacon = await text(p, '[data-testid=beacon]');
   check('离开任务页：顶部信标持续显示阶段与倒计时', /等待触发帧/.test(beacon) && /\d\d:\d\d\.\d/.test(beacon), beacon.replace(/\n/g, ' '));
   await shot(p, '03b-away-beacon');
   await p.click('[data-nav=records]');
-  await p.waitForTimeout(1200);
+  await p.locator('[data-nav=records]').waitFor();
   await shot(p, '03c-away-records');
   await p.click('[data-testid=beacon]');
   await p.waitForSelector('[data-testid=adv-axis]');
   const adv1 = num(await p.locator('.metric', { hasText: '当前 Adv' }).locator('dd').innerText());
   const cd1 = await text(p, '[data-testid=countdown]');
   const tl = await text(p, '[data-testid=timeline]');
-  check('返回任务页：本轮状态与倒计时仍可见', adv1 >= adv0 && /\d\d:\d\d\.\d/.test(cd1), `Adv ${adv0} → ${adv1}；倒计时 ${cd0.split('\n').pop()} → ${cd1.split('\n').pop()}`);
+  check('返回任务页：当前 Adv 已推进、倒计时已减少', adv0 === 2180 && adv1 === 2260 && adv1 > adv0 && /\d\d:\d\d\.\d/.test(cd1) && cd1.slice(-7) < cd0.slice(-7), `Adv ${adv0} → ${adv1}；倒计时 ${cd0.split('\n').pop()} → ${cd1.split('\n').pop()}`);
   check('返回任务页：本轮经过完整保留（含同轮重搜）', tl.includes('同轮重新搜索') && tl.includes('现在'));
   await shot(p, '03d-back-latest');
   await p.context().close();
@@ -276,9 +298,18 @@ for (const [w, h] of [
 
   p = await open('starter');
   await p.waitForSelector('[data-testid=hunt-run]');
-  await p.waitForTimeout(800);
+  await p.locator('[data-testid=adv-axis]').waitFor();
+  check('御三家正在运行并显示选择倒计时', (await text(p, '[data-testid=headline]')).includes('等待选择时机') && await p.locator('[data-testid=countdown]').isVisible());
   await shot(p, '07-starter-running');
   await p.context().close();
+
+  for (const [scene, selector, expected] of [['capture', 'headline', '眨眼 17/40'], ['ocr', 'headline', 'OCR 判闪'], ['starterUnknown', 'stop-report', '未识别到战斗按钮']]) {
+    p = await open(scene);
+    const value = await text(p, `[data-testid=${selector}]`);
+    check(`场景 ${scene} 显示${expected}`, value.includes(expected));
+    await shot(p, `07-${scene}-scene`);
+    await p.context().close();
+  }
 
   p = await open('setup', [1150, 900], 'tid');
   await shot(p, '07-tid-config');
@@ -311,6 +342,64 @@ for (const [w, h] of [
   await p.waitForTimeout(800);
   await shot(p, '08-wide-docked-monitor');
   await p.context().close();
+}
+
+// 连续切换终态、同编号的运行态与设备断开，旧订阅和录制定时器均应立即释放。
+{
+  const p = await open('setup');
+  for (const [scene, status] of [['guard', 'stopped'], ['waiting', 'running'], ['fresh', null], ['setup', null]]) {
+    await p.evaluate(async () => {
+      window.previousBackend = window.__backend;
+      await window.previousBackend.request('scripts.record', { action: 'start' });
+    });
+    await p.locator('[data-testid=sample-badge]').click();
+    await p.locator(`[data-scene="${scene}"]`).click();
+    await p.waitForFunction(() => window.__backend && window.__backend !== window.previousBackend);
+    const result = await p.evaluate(() => {
+      const old = window.previousBackend;
+      const state = window.__store.getState();
+      return { released: !old.listeners.size && !old.timers.size && old.recordTimer === 0, onlyOne: window.__backend.listeners.size === 1,
+        status: state.task?.status ?? null, connected: state.devices.video.status === 'connected' };
+    });
+    check(`切换 ${scene} 重置任务、设备与订阅`, result.released && result.onlyOne && result.status === status && result.connected === (scene !== 'fresh'));
+  }
+  await p.context().close();
+}
+
+// 真实 React 挂载与异步导入之间的人为交错，避免只测试手动调用 dispose。
+{
+  const ctx = await browser.newContext();
+  const p = await ctx.newPage();
+  p.on('pageerror', (e) => errors.push(`[StrictMode] ${e.message}`));
+  p.on('console', (m) => m.type() === 'error' && errors.push(`[StrictMode] ${m.text()}`));
+  await p.route('**/src/main.tsx*', (route) => route.fulfill({ contentType: 'application/javascript', body: `import '/scripts/strict-mode.jsx';` }));
+  let release;
+  const gate = new Promise((done) => { release = done; });
+  await p.route('**/src/sample/backend.ts*', async (route) => { await gate; await route.continue(); });
+  await p.goto(BASE);
+  await p.waitForFunction(() => typeof window.mount === 'function');
+  const pending = p.waitForRequest('**/src/sample/backend.ts*');
+  await p.evaluate(() => window.mount());
+  const url = (await pending).url();
+  await p.evaluate(() => window.unmount());
+  release();
+  check('异步加载完成前卸载不会再建立样例连接', await p.evaluate(async (url) => {
+    await import(url);
+    return !window.__backend && !window.__store;
+  }, url));
+  for (let cycle = 1; cycle <= 2; cycle++) {
+    await p.evaluate(() => window.mount());
+    await p.locator('[data-testid=sample-badge]').waitFor();
+    const healthy = await p.evaluate(async () => {
+      const sample = window.__backend;
+      await sample.request('scripts.record', { action: 'start' });
+      const active = sample.listeners.size === 1 && sample.recordTimer !== 0;
+      window.unmount();
+      return active && !window.__backend && !window.__store && !sample.listeners.size && !sample.timers.size && sample.recordTimer === 0;
+    });
+    check(`StrictMode 第 ${cycle} 次挂载仅有一个订阅，卸载释放订阅与录制定时器`, healthy);
+  }
+  await ctx.close();
 }
 
 check('全程无页面脚本错误', errors.length === 0, errors.slice(0, 5).join(' | '));

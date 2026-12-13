@@ -1,6 +1,6 @@
 # 珍钻复刻自动乱数 · 新版前端
 
-中文前端使用 React 18、TypeScript 和 Vite。Tauri v2 加载构建后的页面。单独在浏览器打开时，左上角显示「样例数据」，使用 `src/sample/` 的本地数据和事件回放。
+中文前端使用 React 18、TypeScript 和 Vite。Tauri v2 加载构建后的页面。通过 Vite 开发服务器在浏览器打开时，左上角显示「样例数据」，使用 `src/sample/` 的本地数据和事件回放。正式构建需要 Tauri 连接。
 
 ## 启动
 
@@ -21,6 +21,23 @@ npm.cmd run dev      # http://127.0.0.1:5173/
 
 开发资源由 `node scripts/copy-assets.mjs --dev` 准备，遇到 `public/sample` 中内容不同的同名文件时提示备份。正式构建只打包白名单资源，不清理开发目录。`npm test` 包含用户文件保护及多分块污染反例，仓库根目录的 `.\scripts\test-affected.ps1 -Full` 还会执行四次隔离构建。
 
+两套走查默认连接 `http://127.0.0.1:5173/`，可以通过 `BASE` 指定独立开发服务器，用 `SCREENSHOT_DIR` 将输出放入新目录，保留以往截图。第二套脚本写入其下的 `r2/`。在 `frontend` 下打开两个 PowerShell 终端，分别执行下列命令。
+
+```powershell
+# 终端一
+npm.cmd run dev -- --port 15173
+```
+
+```powershell
+# 终端二
+$env:BASE = 'http://127.0.0.1:15173/'
+$env:SCREENSHOT_DIR = Join-Path $env:TEMP ("bdsp-shots-" + [guid]::NewGuid())
+npm.cmd run shots
+if ($LASTEXITCODE) { throw '浏览器场景走查失败' }
+npm.cmd run verify:r2
+if ($LASTEXITCODE) { throw '配置和画布走查失败' }
+```
+
 走查截图仅保留在本地或 CI 产物中，不纳入主线版本控制。历史完整快照可从 `archive/easycon` 分支恢复。
 
 ## 构建 Windows Tauri 桌面应用
@@ -40,14 +57,19 @@ T26 接入后，在合成设备模式连接 `synthetic:live-blink` 与 `VIRTUAL-
 
 ## 样例场景
 
-点左上角「样例数据」徽章可随时切换场景，也可以直接用 URL：
+点击左上角「样例数据」可切换场景，切换时释放前一实例的订阅和定时器，重新加载一份快照。也可以通过下表中的 URL 直接打开。
+
+启动按钮演示准备、捕获和手动停止。等待场景只在收到进度事件时更新 Adv，倒计时沿用界面插值。`shots` 会在切页期间手动回放第二条进度，检查信标和返回后的显示。候选表和 TID 表最多提供 512 行固定数据，支持分页、定位和导出。眼睛框选和模板匹配使用本地样例帧。动态 Delay 仅回显当前估算，个体值和 OCR 使用固定回执。实际测种、计时、判闪、搜索、Delay 估算、脚本运行及串口交互请在 Rust 回放、桌面合成设备或实机中验证。
 
 | URL | 场景 |
 | --- | --- |
 | `?scene=setup` | 定点配置，只缺一个必需的撞闪脚本 |
+| `?scene=capture` | 定点测种，眨眼进度 17/40 |
 | `?scene=waiting` | 定点第 4 轮，等待触发帧（含同轮重新搜索） |
+| `?scene=ocr` | 定点 OCR 判闪 |
 | `?scene=guard` | OCR 未出闪但反查唯一匹配星闪 → 反查保护停机 |
-| `?scene=starter` | 御三家全自动运行中 |
+| `?scene=starter` | 御三家全自动运行中，等待选择时机 |
+| `?scene=starterUnknown` | 御三家未识别到战斗按钮，停机等待人工核对 |
 | `?scene=tid` | TID 乱数，等待取名触发帧 |
 | `?scene=tidDone` | 取名脚本已执行，显示确认结果 |
 | `?scene=fresh` | 首次使用，设备未连接 |
@@ -65,7 +87,7 @@ src/
   lib/                坐标换算 geometry.ts、格式化 format.ts
   ui/                 外壳、视频舞台（Canvas 框选）、眼睛框选工作区、运行组件
   pages/              定点乱数、TID、定点数据、轮次记录、工具页
-  sample/             样例后端：场景回放、浏览器内模板匹配、离线候选生成
+  sample/             样例后端：固定场景、浏览器内模板匹配、候选分页与导出
 scripts/shots.mjs     验收走查脚本
 scripts/verify-r2.mjs 第二轮整改验收脚本
 screenshots/          最近一次走查的实际渲染截图与 results.json

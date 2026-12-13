@@ -86,9 +86,12 @@ export function Rail({ onScene, onPreview }: { onScene?: (id: string) => void; o
             <div className="menu">
               {[
                 ['setup', '配置任务：缺一个撞闪脚本'],
+                ['capture', '定点：捕获 Seed'],
                 ['waiting', '定点：等待触发帧（第 4 轮）'],
+                ['ocr', '定点：OCR 判闪'],
                 ['guard', '定点：反查保护停机'],
                 ['starter', '御三家全自动：对话推进中'],
+                ['starterUnknown', '御三家：判定未知停机'],
                 ['tid', 'TID：等待取名触发帧'],
                 ['tidDone', 'TID：取名脚本已执行'],
                 ['fresh', '首次使用：设备未连接'],

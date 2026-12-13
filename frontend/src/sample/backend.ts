@@ -7,15 +7,18 @@ import type {
   Phase, PreflightItem, Progress, RoundSummary, ScriptRunState, SeedConfig, StaticRow, StopReport, TidConfig,
   TidRow, TimelineItem, StartPoint, TaskKind, NamingResult, Rect, SeedPreview, TemplateDraft, ImageLabel,
 } from '../contract/types';
-import { BASE_STATS, NATURES, natureMods, isStarter, spName, speciesById } from '../data/game';
+import { NATURES, isStarter, spName, speciesById } from '../data/game';
 import { SCRIPT_FILES, scriptText } from './scripts';
 
 import { SampleMatcher, type Template } from './match';
 import { copyText, downloadText, fmtInt, tid6 } from '../lib/format';
 import { migrateTarget, targetDetail, targetSummary } from '../lib/target';
-import { DEFAULT_HUNT_PROFILE, DEFAULT_STARTER_DELAY, huntDelay, huntShinyThreshold, HUNT_PROFILE_ERROR, HUNT_VERSION_LABELS, normalizeHuntConfig, STARTER_DELAY_LIMIT, validHuntProfile } from '../lib/hunt';
+import { applyHuntDelayUpdates, DEFAULT_HUNT_PROFILE, huntDelay, huntShinyThreshold, HUNT_PROFILE_ERROR, HUNT_VERSION_LABELS, normalizeHuntConfig, STARTER_DELAY_LIMIT, validHuntProfile } from '../lib/hunt';
 import { labelProblems } from '../lib/labels';
 import { validSeedTimeDelay } from '../lib/seedConfig';
+
+// SPEC-08: 固定策略直接回显输入，动态策略只显示夹具或已有响应，不在浏览器估算。
+const displayDelay = (delay: HuntDelay): HuntDelay => ({ ...delay, nextEstimate: delay.strategy === 'fixed' ? delay.base : delay.nextEstimate });
 
 type Listener = (e: BackendEvent) => void;
 
@@ -24,7 +27,7 @@ const VERSION_EXCLUSIVE_SPECIES: Partial<Record<number, 'BD' | 'SP'>> = {
   243: 'BD', 244: 'BD', 245: 'BD', 250: 'BD', 483: 'BD',
   144: 'SP', 145: 'SP', 146: 'SP', 249: 'SP', 484: 'SP',
 };
-export type SceneId = 'setup' | 'waiting' | 'guard' | 'starter' | 'tid' | 'tidDone' | 'fresh';
+export type SceneId = 'setup' | 'capture' | 'waiting' | 'ocr' | 'guard' | 'starter' | 'starterUnknown' | 'tid' | 'tidDone' | 'fresh';
 
 const PREVIEW_PREFERENCES_KEY = 'auto-bdsp-rng.sample.preview';
 const SAMPLE_WORKSPACE_PREFERENCES_KEY = 'auto-bdsp-rng.sample.workspace';
@@ -94,8 +97,8 @@ export class SampleBackend implements Backend {
     {
       id: 'config_starter.json', kind: 'starter', roi: { x: 846, y: 398, w: 236, h: 118 }, threshold: 0.78, hasTemplate: true,
       npc: 1, advanced: { timeDelay: 0, advanceDelay: 41, advanceDelay2: 48, timelineNpc: -1, pokemonNpc: 2 }, onePkNpc: false,
-      locked: ['template', 'npc', 'advanced', 'onePkNpc'],
-      lockedReason: '御三家全自动按录像验证的固定对话时序推进，眼睛模板随软件内置，时序参数在采集时临时应用、不写回文件。',
+      locked: ['npc', 'advanced', 'onePkNpc'],
+      lockedReason: '御三家使用固定 NPC 与流程时序。',
       usedBy: ['御三家全自动'],
     },
   ];
@@ -181,7 +184,6 @@ export class SampleBackend implements Backend {
   private independentTables = new Map<string, { rows: TidRow[]; targets: Set<number> }>();
   private excludedSamples = new Map<number, Set<number>>();
   private clearedSamples = new Map<number, Set<number>>();
-  private ocrSequence = 0;
   /** 样例搜图标签：名称与坐标取自仓库 script/ImgLabel，模板从样例帧同位置裁出 */
   private labels: ImageLabel[] = [
     ['上吧嘴', [149, 893, 372, 78], [163, 901, 58, 61], ['红圣菇.txt', '美梦神.txt']],
@@ -297,6 +299,8 @@ export class SampleBackend implements Backend {
       status: 'completed', rawCount: rows.length, reachableCount: rows.length, lockedRowId }];
   }
   private after(ms: number, fn: () => void) {
+    // StrictMode 卸载后仍可能收到已排队的设备请求，旧实例不能重新启动计时。
+    if (this.disposed) return 0;
     const id = globalThis.setTimeout(() => {
       this.timers.delete(id);
       fn();
@@ -328,6 +332,8 @@ export class SampleBackend implements Backend {
 
   /** 首次连接：推送当前全部状态 */
   boot(scene: SceneId) {
+    // 场景与旧实例的任务、设备及预检完全独立，复用桌面重连的重置约定。
+    this.emit({ type: 'sync.reset' });
     this.emit({ type: 'hello', sample: true, version: '4.0.0-ui-preview' });
     if (scene === 'fresh') {
       this.devices.video = { status: 'disconnected' };
@@ -337,8 +343,10 @@ export class SampleBackend implements Backend {
     if (this.devices.video.status === 'connected') this.emitFrame();
     const t0 = Date.now() - 1000 * 60 * 42;
     this.log('app', '样例后端已启动：所有数据均为本地样例', 'info', t0);
-    this.log('easycon', '已连接 COM3（115200）', 'info', t0 + 2000);
-    this.log('capture', '视频源已连接：USB3.0 HD Video Capture · Media Foundation · 1920×1080', 'info', t0 + 3000);
+    if (scene !== 'fresh') {
+      this.log('easycon', '已连接 COM3（115200）', 'info', t0 + 2000);
+      this.log('capture', '视频源已连接：USB3.0 HD Video Capture · Media Foundation · 1920×1080', 'info', t0 + 3000);
+    }
     this.applyScene(scene);
   }
 
@@ -500,7 +508,7 @@ export class SampleBackend implements Backend {
         const prev = this.seedConfigs[i];
         let next: SeedConfig;
         if (prev?.locked?.length) {
-          // 锁定字段以文件为准，只接受 ROI 与阈值
+          // SPEC-15: 御三家 NPC 与流程时序由文件锁定，模板、ROI 和阈值按编辑结果更新。
           next = { ...prev, roi: c.roi, threshold: c.threshold };
         } else {
           // SPEC-03/15: 预览与桌面保存共用非负有限秒数契约，避免预览接受实机无法使用的参数。
@@ -510,6 +518,8 @@ export class SampleBackend implements Backend {
             const src = this.templates.get(p.copyTemplateFrom);
             if (src) this.templates.set(id, src);
           }
+        }
+        if (!prev?.locked?.includes('template')) {
           const d = p.templateDraftId ? this.drafts.get(p.templateDraftId) : undefined;
           if (d) {
             this.templates.set(id, d);
@@ -517,7 +527,7 @@ export class SampleBackend implements Backend {
           }
           const t = this.templates.get(id);
           if (t) this.attachTemplate(next, t);
-          else Object.assign(next, { hasTemplate: false, templateUrl: undefined, templateSize: undefined });
+          else if (!prev?.locked?.length) Object.assign(next, { hasTemplate: false, templateUrl: undefined, templateSize: undefined });
         }
         if (i >= 0) this.seedConfigs[i] = next;
         else this.seedConfigs.push(next);
@@ -571,13 +581,7 @@ export class SampleBackend implements Backend {
           if ((lines[i] ?? '') !== (this.scriptLines[i] ?? ''))
             return r({ ok: false, reason: `第 ${i + 1} 行已执行或正在等待，不能修改。请从第 ${upto + 1} 行开始编辑。` });
         }
-        // The demo only validates the basic instructions it simulates. The desktop uses the EasyCon compiler.
-        const invalid = lines.findIndex((line) => {
-          const source = line.trim();
-          return (/^WAIT\b/i.test(source) && !/^WAIT\s+\d+$/i.test(source))
-            || (/^PRINT\s+"/.test(source.toUpperCase()) && !/^PRINT\s+"(?:[^"\\]|\\.)*"$/i.test(source));
-        });
-        if (invalid !== -1) return r({ ok: false, reason: `第 ${invalid + 1} 行：指令格式无效。` });
+        // SPEC-LOCK: 暂停后仅展示已执行行不可修改的反馈，语法及执行由 Rust 负责。
         this.scriptLines = lines;
         this.setScript({ status: 'running' });
         return r({ ok: true });
@@ -597,11 +601,11 @@ export class SampleBackend implements Backend {
 
       case 'hunt.delaySamples': {
         const cfg = { ...this.hunt, target: { ...this.hunt.target, species: p.species } };
-        const delay = this.estimateHuntDelay(p.delay ?? huntDelay(cfg, p.starter, undefined, p.species), p.species);
-        const rows = this.sampleRounds(p.species).map((round, index) => {
+        const delay = displayDelay(p.delay ?? huntDelay(cfg, p.starter, undefined, p.species));
+        const rows = this.sampleRounds(p.species).filter((round) => (round.kind === 'starter') === !!p.starter).map((round) => {
           const excluded = this.excludedSamples.get(p.species)?.has(round.startedAt) ?? false;
           return { round: round.startedAt, observedAt: new Date(round.startedAt).toISOString(), candidates: [round.actualDelay!], excluded,
-            status: excluded ? 'excluded' : delay.strategy === 'fixed' ? 'fixed_strategy' : index < delay.window ? 'used' : 'outside_window' };
+            status: excluded ? 'excluded' : delay.strategy === 'fixed' ? 'fixed_strategy' : 'used' };
         });
         return r({ rows: rows.slice(p.offset, p.offset + p.limit), total: rows.length, delay });
       }
@@ -620,7 +624,7 @@ export class SampleBackend implements Backend {
         const request = payload as Commands['hunt.saveConfig']['req'];
         if ('delayUpdate' in request) {
           const { delay, species, starter } = request.delayUpdate;
-          const next = this.estimateHuntDelay(delay, species);
+          const next = displayDelay(delay);
           if (starter && (!isStarter(species) || next.nextEstimate >= STARTER_DELAY_LIMIT)) {
             throw new Error(`御三家实际 Delay 须小于 ${STARTER_DELAY_LIMIT} 帧。`);
           }
@@ -631,7 +635,7 @@ export class SampleBackend implements Backend {
           // SPEC-32: 越界或非整数 ID 不得覆盖已保存的玩家档案。
           if (!validHuntProfile(request.config.profile ?? DEFAULT_HUNT_PROFILE)) throw new Error(HUNT_PROFILE_ERROR);
           for (const { species, starter, delay } of request.delayUpdates ?? []) {
-            if (starter && (!isStarter(species) || this.estimateHuntDelay(delay, species).nextEstimate >= STARTER_DELAY_LIMIT)) {
+            if (starter && (!isStarter(species) || displayDelay(delay).nextEstimate >= STARTER_DELAY_LIMIT)) {
               throw new Error(`御三家实际 Delay 须小于 ${STARTER_DELAY_LIMIT} 帧。`);
             }
           }
@@ -841,15 +845,12 @@ export class SampleBackend implements Backend {
         if (original) this.ocrRegions = this.ocrRegions.map((region) => region.id === p.id ? structuredClone(original) : region);
         return r(undefined);
       }
-      case 'ocr.cancel': this.ocrSequence++; return r(undefined);
+      case 'ocr.cancel': return r(undefined);
       case 'ocr.calibrateShiny': {
         this.checkFrame(p);
-        const sequence = ++this.ocrSequence;
-        await new Promise((resolve) => setTimeout(resolve, 700));
-        if (sequence !== this.ocrSequence) throw new Error('已取消识别');
-        // SPEC-26: 建议阈值使用秒，按实测间隔上浮 20%。
-        const intervalMs = p.starter ? 5400 : 1200;
-        return r({ intervalMs, suggestedThresholdSec: intervalMs / 1000 * 1.2, mode: p.starter ? 'starter' : 'normal' });
+        // SPEC-26: 两份固定回执只用于确认弹窗的秒和毫秒显示，校准计算归 Rust。
+        return r(p.starter ? { intervalMs: 5400, suggestedThresholdSec: 6.48, mode: 'starter' }
+          : { intervalMs: 1200, suggestedThresholdSec: 1.44, mode: 'normal' });
       }
       case 'ocr.test':
       case 'ocr.testAll': {
@@ -862,9 +863,6 @@ export class SampleBackend implements Backend {
             throw new Error('请先连接伊机控，以便翻到能力值页。');
           }
         }
-        const sequence = ++this.ocrSequence;
-        await new Promise((resolve) => setTimeout(resolve, 500));
-        if (sequence !== this.ocrSequence) throw new Error('已取消识别');
         const sample: Record<string, string> = {
           nature: '固执', characteristic: '喜欢胡闹', hp: '173', atk: '161', def: '130', spa: '129', spd: '135', spe: '146',
           shinyDialog: '野生的阿尔宙斯出现了！', starterBattle: '战斗',
@@ -935,7 +933,10 @@ export class SampleBackend implements Backend {
       }
 
       case 'iv.species': return r(await this.sampleIvSpecies());
-      case 'iv.calc': return r(await this.ivCalc(p as Commands['iv.calc']['req']));
+      case 'iv.calc':
+        // 个体值范围、下一观察等级由桌面端计算，样例只覆盖不同宽度的表格单元格。
+        return r([{ nature: p.nature ?? '固执', ranges: [[30, 31], [31, 31], [28, 29], [0, 1], [25, 27], [31, 31]],
+          nextLevels: [51, null, 53, 54, 55, null] }] satisfies Commands['iv.calc']['res']);
       case 'app.activity': {
         const id = this.preparing ?? this.run?.runId;
         return r({ busy: Boolean(id), mode: 'normal', blockers: id ? [{ id, label: this.preparing ? '正在准备任务' : '正在运行任务',
@@ -952,19 +953,16 @@ export class SampleBackend implements Backend {
         const mode = p.mode === 'full' ? 'full' : 'incremental';
         for (const phase of ['downloading', 'verifying', 'staged'] as const) {
           this.changeUpdate({ phase, mode, latest: '4.0.1', progress: phase === 'downloading' ? 0.45 : undefined });
-          if (phase !== 'staged') await new Promise((resolve) => setTimeout(resolve, 500));
         }
         return r({ mode, latest: '4.0.1' });
       }
       case 'app.installUpdate':
         if (!window.confirm('确认模拟重启安装？')) return r({ ok: false, cancelled: true });
         this.changeUpdate({ ...this.updateStatus, phase: 'installing' });
-        await new Promise((resolve) => setTimeout(resolve, 400));
         this.changeUpdate({ ...this.updateStatus, phase: 'updated', message: '开发样例已完成。' });
         return r({ ok: true });
       case 'app.openRelease': return r({ ok: true });
       case 'app.checkUpdate':
-        await new Promise((res) => setTimeout(res, 350));
         return r({ latest: '4.0.1', current: '4.0.0-ui-preview', hasUpdate: true, canInstall: true, notes: '· 修复 TID 等待阶段倒计时偶发跳变\n· 轮次记录支持按停机原因筛选' });
       case 'notify.getSettings': return r({ ...this.systemNotify });
       case 'notify.saveSettings':
@@ -990,7 +988,6 @@ export class SampleBackend implements Backend {
         return r({ ...this.qqBinding });
       case 'notify.testQq': return r({ ok: false, error: 'QQ 测试通知需要桌面客户端' });
       case 'notify.test':
-        await new Promise((res) => setTimeout(res, 600));
         return r({ ok: true });
     }
     throw new Error('样例后端未实现：' + String(cmd));
@@ -1007,67 +1004,13 @@ export class SampleBackend implements Backend {
   }
   private mergeHuntConfig(input: HuntConfig, updates?: HuntConfig['starterDelaysBySpecies'], delayUpdates?: HuntDelayUpdate[]): HuntConfig {
     const config = this.normHunt(input);
-    const species = config.target.species;
-    const starter = config.starterAuto && isStarter(species);
-    const starterDelaysBySpecies = { ...this.normHunt(this.hunt).starterDelaysBySpecies, ...updates };
-    const delaysBySpecies = { ...this.hunt.delaysBySpecies };
-    for (const update of delayUpdates ?? []) {
-      const profiles = update.starter ? starterDelaysBySpecies : delaysBySpecies;
-      profiles[update.species] = this.estimateHuntDelay(update.delay, update.species);
-    }
-    const normalDelay = delaysBySpecies[species] ?? config.delay;
-    const hasNormalOverride = normalDelay.strategy !== 'fixed' || normalDelay.base !== 100 || normalDelay.window !== 5;
-    if (starter) {
-      const incoming = updates === undefined ? config.starterDelaysBySpecies?.[species] : undefined;
-      if (incoming) starterDelaysBySpecies[species] = incoming;
-      if (!starterDelaysBySpecies[species]) {
-        if (delaysBySpecies[species] || (config.delaySpecies === species && hasNormalOverride)) starterDelaysBySpecies[species] = normalDelay;
-        else if (!this.delaySamples(species).length) starterDelaysBySpecies[species] = { ...DEFAULT_STARTER_DELAY };
-      }
-    }
-    return { ...config, delay: normalDelay, delaysBySpecies, starterDelaysBySpecies };
+    // SPEC-08: 仅合并明确提交的草稿。显示时由 huntDelay 查找回退，不能在保存阈值时固化。
+    return applyHuntDelayUpdates({ ...config, delay: this.hunt.delay, delaySpecies: this.hunt.delaySpecies,
+      delaysBySpecies: this.hunt.delaysBySpecies, starterDelaysBySpecies: { ...this.hunt.starterDelaysBySpecies, ...updates },
+    }, (delayUpdates ?? []).map((update) => ({ ...update, delay: displayDelay(update.delay) })));
   }
   private sampleRounds(species: number) {
     return this.rounds.filter((round) => round.frozen.species === species && round.actualDelay !== undefined && !this.clearedSamples.get(species)?.has(round.startedAt)).sort((a, b) => b.startedAt - a.startedAt);
-  }
-  private delaySamples(species: number) {
-    return this.sampleRounds(species).filter((round) => !this.excludedSamples.get(species)?.has(round.startedAt)).map((round) => round.actualDelay!);
-  }
-  private estimateHuntDelay(delay: HuntDelay, species: number): HuntDelay {
-    const samples = this.delaySamples(species).slice(0, delay.window);
-    if (!samples.length || delay.strategy === 'fixed') return { ...delay, nextEstimate: delay.base };
-    const sorted = [...samples].sort((a, b) => a - b);
-    const mean = (values: number[]) => values.reduce((sum, value) => sum + value, 0) / values.length;
-    let next = samples[0];
-    switch (delay.strategy) {
-      case 'median': next = mean(sorted.slice(Math.floor((sorted.length - 1) / 2), Math.ceil((sorted.length + 1) / 2))); break;
-      case 'rolling': next = mean(samples); break;
-      case 'trimmed': {
-        const trim = Math.floor(sorted.length * 0.1);
-        next = mean(sorted.slice(trim, sorted.length - trim));
-        break;
-      }
-      case 'ema': {
-        const alpha = delay.ewmaAlpha ?? 0.5;
-        next = samples.reduceRight((estimate, value) => alpha * value + (1 - alpha) * estimate);
-        break;
-      }
-      case 'mode':
-      case 'dense': {
-        const width = delay.strategy === 'mode' ? 0 : delay.denseIntervalWidth ?? 2;
-        let lo = 0;
-        let count = 0;
-        for (let hi = 0; hi < sorted.length; hi++) {
-          while (sorted[hi] - sorted[lo] > width) lo++;
-          if (hi - lo + 1 > count) {
-            count = hi - lo + 1;
-            next = mean(sorted.slice(lo, hi + 1));
-          }
-        }
-        break;
-      }
-    }
-    return { ...delay, nextEstimate: Math.round(next) };
   }
   huntPreflight(c: HuntConfig): PreflightItem[] {
     const items: PreflightItem[] = [];
@@ -1128,7 +1071,7 @@ export class SampleBackend implements Backend {
         items.push({ id: 'escape', group: 'script', label: '逃跑脚本', status: s.escape ? 'ok' : 'missing', required: true,
           detail: s.escape ?? '未选择', why: '已开启逃跑续搜', fix: { kind: 'pickScript', slot: 'escape' } });
     }
-    const delay = this.estimateHuntDelay(huntDelay(c, starter), c.target.species);
+    const delay = displayDelay(huntDelay(c, starter));
     const invalidDelay = starter && delay.nextEstimate >= STARTER_DELAY_LIMIT;
     items.push({ id: 'delay', group: 'target', label: 'Delay 策略', status: invalidDelay ? 'missing' : 'ok', required: true, delay,
       detail: invalidDelay ? '御三家固定 200 帧窗口要求 Delay 小于 78 帧。' : '预计 Delay ' + delay.nextEstimate });
@@ -1188,12 +1131,12 @@ export class SampleBackend implements Backend {
   }
   /** 固定候选只用于浏览器场景回放，真实候选计算由 Rust 后端负责。 */
   private fixtureCandidates(species: number, count: number, base: number): Candidate[] {
-    const natures = ['胆小', '内敛', '固执'];
+    const natures = ['胆小', '内敛'];
     return Array.from({ length: count }, (_, index) => ({
       id: `fixture-${species}-${index + 1}`, adv: base + index * 97, species,
-      shiny: index === 5 ? 'star' : 'none', nature: natures[index % natures.length], characteristic: '喜欢胡闹',
-      ivs: [31, 30, 29, 28, 27, 26], ability: 0, gender: 'genderless',
-      ec: `EC${String(index + 1).padStart(8, '0')}`, pid: `PID${String(index + 1).padStart(8, '0')}`,
+      shiny: index % 2 ? 'square' : 'star', nature: natures[index % natures.length], characteristic: '喜欢胡闹',
+      ivs: [31, 30, 29, 28, 27, 26 - index % 5], ability: 0, gender: 'genderless',
+      ec: `EC${String(index + 1).padStart(6, '0')}`, pid: `AD${String(index + 1).padStart(6, '0')}`,
       height: 128, weight: 256, matchedGroups: [index % Math.max(1, this.hunt.target.groups.length)],
     }));
   }
@@ -1203,33 +1146,24 @@ export class SampleBackend implements Backend {
     const species = this.hunt.target.species;
     this.run = { runId, kind, round: 1, phase: 'idle', startPoint: this.hunt.start, summary: null as never };
     this.emit({ type: 'run.started', runId, kind, startPoint: this.hunt.start, loop: this.hunt.loop, startedAt: Date.now() });
-    this.beginStaticHuntRound(1, species, kind);
+    // 手动启动只进入捕获画面，保持到用户停止；不根据表单推演判闪、历史或后续轮次。
+    this.beginRound(this.newRound(1, kind, species, huntDelay(this.hunt, starter).nextEstimate, starter ? 0 : 36));
+    this.showCapture();
   }
-  private beginStaticHuntRound(round: number, species: number, kind: TaskKind) {
+  private showCapture() {
+    this.setPhase('capture');
+    this.emit({ type: 'capture.progress', runId: this.run!.runId, round: this.run!.round, mode: 'seed', done: 17, total: 40 });
+  }
+  private showProgress(values: Omit<Progress, 'at' | 'runId' | 'round'>) {
     if (!this.run) return;
-    this.run.round = round;
-    const delay = kind === 'starter' ? 67 : 80;
-    const seed0 = kind === 'starter' ? 'A1B2C3D4E5F60718' : 'E4C1A9077B2D53F0';
-    const seed1 = kind === 'starter' ? '1029384756ABCDEF' : '19A0BC77D3E2F481';
-    this.beginRound({ ...this.newRound(round, kind, species, delay, kind === 'starter' ? 0 : 36), seed0, seed1 });
-    this.setPhase('search');
-    const candidates = this.fixtureCandidates(species, 12, 2000);
-    this.candidates.set(`${this.run.runId}:${round}`, candidates);
-    const locked = candidates[5];
-    this.updateRound({ candidateCount: candidates.length, lockedAdv: locked.adv });
-    this.emit({ type: 'target.locked', runId: this.run.runId, round, candidate: locked, researched: kind !== 'starter' });
-    this.setPhase('waitTrigger');
-    this.tl('result', `静态场景锁定 Adv ${fmtInt(locked.adv)}`, { Adv: locked.adv });
-    // SPEC-11/12: 浏览器样例只回放结果，不在前端推演 RNG 或 OCR。
-    this.after(1000, () => {
-      if (!this.run || this.run.round !== round) return;
-      const region = this.ocrRegions.find(({ id }) => id === 'shinyDialog');
-      const threshold = this.run.summary.frozen.shinyThresholdSec ?? 0;
-      const outcome: RoundSummary['outcome'] = !region || region.rect.w <= 0 || threshold === 0 ? 'unknown' : 'notShiny';
-      this.updateRound({ outcome, endedAt: Date.now(), actualDelay: outcome === 'notShiny' ? delay + 1 : undefined });
-      this.finishRun({ runId: this.run.runId, round, phase: 'ocr', code: outcome === 'notShiny' ? 'completed' : 'starterUnknown',
-        title: outcome === 'notShiny' ? '静态样例已完成' : '判定未知：请人工核对', detail: '浏览器样例展示固定回放结果。', evidence: [], candidateIds: [], suggestions: [] });
-    });
+    this.run.progress = { ...values, at: Date.now(), runId: this.run.runId, round: this.run.round };
+    this.emit({ type: 'progress', progress: this.run.progress });
+  }
+  /** SPEC-02: 仅在定点等待场景手动回放下一条固定进度，Adv 单位为帧，剩余时间以毫秒计。 */
+  replayWaitingProgress() {
+    if (this.run?.kind === 'hunt' && this.run.phase === 'waitTrigger') {
+      this.showProgress({ currentAdv: 2260, baseAdv: 0, targetAdv: 2485, triggerAdv: 2369, etaMs: 54000 });
+    }
   }
   private finishRun(report: StopReport) {
     if (!this.run) return;
@@ -1259,18 +1193,25 @@ export class SampleBackend implements Backend {
   private tidSeed: [string, string] = ['7D3A19C24E81F05B', '0A55E6D1983BC247'];
   private tidTables = new Map<string, { runId: string; round: number; rows: TidRow[]; targets: Set<number>; matches: number[] }>();
   private fixedTidRows(range: number, targets: Set<number>, measuredAt?: number, startAdv = 0) {
-    const count = Math.min(Math.max(0, range), 250_000) + 1;
-    const rows = Array.from({ length: count }, (_, offset) => {
-      const adv = startAdv + offset;
-      const display = offset === Math.min(18342, count - 1) ? [...targets][0] ?? 123456 : (123000 + offset) % 1_000_000;
-      const row: TidRow = { adv, tid: display & 0xffff, sid: (display * 17) & 0xffff, tsv: (display ^ (display * 17)) & 0xfff, display, elapsedMs: offset * 16 };
-      if (measuredAt !== undefined) row.arrivalAt = measuredAt + offset * 16;
-      return row;
+    // 五种固定展示数据，保留手动表的起点和目标标记，不生成虚构的整段 RNG 结果。
+    const fixture = [
+      { adv: 0, tid: 1897, sid: 2501, tsv: 202, display: 458121, elapsedMs: 0 },
+      { adv: 1, tid: 2302, sid: 1155, tsv: 425, display: 991005, elapsedMs: 16 },
+      { adv: 2, tid: 1435, sid: 5122, tsv: 153, display: 686042, elapsedMs: 32 },
+      { adv: 3, tid: 3917, sid: 4025, tsv: 305, display: 110693, elapsedMs: 48 },
+      { adv: 4, tid: 1208, sid: 3245, tsv: 571, display: 123, elapsedMs: 64 },
+    ];
+    // 自动表按 Adv 作偏移查询，保留连续下标，展示上限覆盖三页。
+    const count = Math.min(range + 1, 512);
+    const rows: TidRow[] = Array.from({ length: count }, (_, index) => {
+      const row = fixture[index === count - 1 ? 4 : index % 4];
+      return { ...row, adv: index + startAdv, elapsedMs: index * 16,
+        arrivalAt: measuredAt === undefined ? undefined : measuredAt + index * 16 };
     });
     return { rows, targets, matches: rows.filter((row) => targets.has(row.display)).map((row) => row.adv) };
   }
   private computeTid(runId: string, round: number) {
-    const table = this.fixedTidRows(this.tid.range, new Set(this.tid.targets));
+    const table = this.fixedTidRows(511, new Set([123]));
     this.tidTables.set(`${runId}:${round}`, { runId, round, ...table });
   }
   private generateTidTable(query: Commands['tid.table.generate']['req']) {
@@ -1312,6 +1253,7 @@ export class SampleBackend implements Backend {
   // ───────────── 场景回放 ─────────────
   applyScene(scene: SceneId) {
     this.clearRunTimers();
+    this.preparing = undefined;
     this.run = null;
     this.timeline = [];
     this.rounds = [];
@@ -1342,16 +1284,17 @@ export class SampleBackend implements Backend {
       const target = table.matches[0] ?? 0;
       this.updateRound({ lockedAdv: target, candidateCount: table.matches.length });
       this.emit({ type: 'tid.rows', runId, round: 2, total: table.rows.length, matches: table.matches });
+      if (scene === 'tid') this.showProgress({ baseAdv: 0, currentAdv: 115, targetAdv: 511, triggerAdv: 393, etaMs: 4633 });
       if (scene === 'tidDone') {
-        const row = table.rows[target];
-        const result: NamingResult = { runId, round: 2, status: 'done', targetTid: row.display, targetAdv: target, triggerAdv: target - this.tid.delay, actualAdv: target - this.tid.delay + 1, waitedMs: 174300 };
+        const row = table.rows.find((entry) => entry.adv === target)!;
+        const result: NamingResult = { runId, round: 2, status: 'done', targetTid: row.display, targetAdv: target, triggerAdv: target - this.tid.delay, actualAdv: target - this.tid.delay + 1, waitedMs: 6288 };
         this.emit({ type: 'naming.result', result });
         this.updateRound({ outcome: 'named', endedAt: now });
         this.finishRun({ runId, round: 2, phase: 'naming', code: 'completed', outcome: 'named', title: '取名脚本已执行完毕', detail: '静态样例已完成取名回放。', evidence: [], candidateIds: [], suggestions: [] });
       }
       return;
     }
-    const starter = scene === 'starter';
+    const starter = scene === 'starter' || scene === 'starterUnknown';
     this.hunt = starter
       ? { ...this.hunt, target: { species: 387, groups: [{ shiny: 'either' }] }, starterAuto: true }
       : { ...this.hunt, target: { species: 493, groups: [{ shiny: 'star', natures: ['胆小'] }, { shiny: 'square', natures: ['内敛'] }] }, starterAuto: false, shinyThresholdSec: 5, scripts: { ...this.hunt.scripts, shiny: '阿尔宙斯.txt' } };
@@ -1371,26 +1314,36 @@ export class SampleBackend implements Backend {
       this.updateRound({ candidateCount: rows.length, lockedAdv: rows[3]?.adv, actualDelay: outcome === 'notShiny' ? summary.frozen.delay + 1 : undefined });
     }
     this.run.round = 4;
+    if (scene === 'capture') {
+      this.beginRound(this.newRound(4, kind, species, 80, 36));
+      this.showCapture();
+      return;
+    }
     const rows = this.fixtureCandidates(species, 12, 2000);
     this.beginRound({ ...this.newRound(4, kind, species, starter ? 67 : 80, starter ? 0 : 36, now - 4 * 60_000), seed0: 'E4C1A9077B2D53F0', seed1: '19A0BC77D3E2F481' });
     this.candidates.set(`${runId}:4`, rows);
     this.updateRound({ candidateCount: rows.length, lockedAdv: rows[5].adv, researchCount: starter ? 0 : 1 });
     if (scene === 'guard') {
-      rows[5] = { ...rows[5], source: 'reverse', tags: ['matched', 'unique'] };
+      // SPEC-12: 反查命中第 1 组的星闪和胆小，不能保留等待场景第 2 组的方闪徽标。
+      rows[5] = { ...rows[5], shiny: 'star', nature: '胆小', matchedGroups: [0], source: 'reverse', tags: ['matched', 'unique'] };
       this.candidates.set(`${runId}:4`, rows);
     }
     this.emit({ type: 'target.locked', runId, round: 4, candidate: rows[5], researched: !starter });
     if (scene === 'waiting') {
       this.setPhase('waitTrigger');
+      this.showProgress({ currentAdv: 2180, baseAdv: 0, targetAdv: 2485, triggerAdv: 2369, etaMs: 94000 });
       this.tl('info', '同轮重新搜索完成', { reason: '静态样例回放' });
-    }
-    else if (scene === 'guard') {
+    } else if (scene === 'ocr') {
+      this.setPhase('ocr');
+    } else if (scene === 'guard') {
       this.setPhase('reverse');
       this.updateRound({ outcome: 'reverseGuard', endedAt: now });
       this.log('hunt', '反查保护：唯一匹配个体为星闪', 'warn');
       this.finishRun({ runId, round: 4, phase: 'reverse', code: 'reverseGuard', title: '反查保护停机：唯一匹配个体是星闪', detail: '静态样例展示反查保护停机。', evidence: [], candidateIds: [rows[5].id], suggestions: [] });
     } else if (scene === 'starter') {
       this.setPhase('starterDialog', 2, 4, '御三家对话推进');
+      this.showProgress({ currentAdv: 2230, baseAdv: 1, targetAdv: 2485, triggerAdv: 2418, etaMs: 35400 });
+    } else if (scene === 'starterUnknown') {
       this.updateRound({ outcome: 'unknown', endedAt: now });
       this.finishRun({ runId, round: 4, phase: 'starterDialog', code: 'starterUnknown', title: '判定未知：未识别到战斗按钮', detail: '静态样例展示御三家异常停机。', evidence: [], candidateIds: [], suggestions: [] });
     }
@@ -1401,7 +1354,10 @@ export class SampleBackend implements Backend {
     const jobId = 'J' + rid();
     const profile: AppliedStaticProfile = { version: q.profile?.version ?? 'BD', tid: q.profile?.tid ?? 12345, sid: q.profile?.sid ?? 54321, pid: q.pid?.toUpperCase() };
     // 浏览器样例只提供固定候选夹具，数量覆盖分页走查；实际百万帧计算由 Rust 入口负责。
-    const rows = this.fixtureCandidates(q.species, Math.min(512, q.extraAdv + 1), q.initialAdv + q.offset).map(({ id: _id, tags: _tags, ...row }) => row as StaticRow);
+    const rows = this.fixtureCandidates(q.species, Math.min(512, q.extraAdv + 1), q.initialAdv + q.offset)
+      .map(({ id: _id, tags: _tags, matchedGroups: _groups, ...row }): StaticRow => ({ ...row,
+        shiny: !q.filter.shiny || q.filter.shiny === 'either' || q.filter.shiny === 'any' ? row.shiny : q.filter.shiny,
+      }));
     this.staticJobs.set(jobId, { rows, appliedProfile: profile, done: true });
     this.emit({ type: 'static.progress', jobId, scanned: rows.length, range: q.extraAdv + 1, matched: rows.length, done: true, appliedProfile: profile });
     return jobId;
@@ -1414,7 +1370,7 @@ export class SampleBackend implements Backend {
       const value = (row: StaticRow) => sort.key === 'ivsum' ? row.ivs.reduce((a, b) => a + b, 0) : sort.key.startsWith('iv') ? row.ivs[+sort.key.slice(2)] : (row as any)[sort.key];
       rows.sort((a, b) => (value(a) > value(b) ? 1 : value(a) < value(b) ? -1 : a.adv - b.adv) * sort.dir);
     }
-    const foundIndex = findPrefix ? rows.findIndex((row) => String(row.adv).startsWith(findPrefix) || row.pid.startsWith(findPrefix.toUpperCase())) : undefined;
+    const foundIndex = findPrefix ? rows.findIndex((row) => String(row.adv).startsWith(findPrefix) || row.pid.startsWith(findPrefix.toUpperCase()) || row.ec.startsWith(findPrefix.toUpperCase())) : undefined;
     return { jobId, total: rows.length, scanned: rows.length, rows: rows.slice(offset, offset + limit), offset, foundIndex, appliedProfile: job.appliedProfile };
   }
   private staticExport(jobId: string, format: 'csv' | 'txt') {
@@ -1476,13 +1432,14 @@ export class SampleBackend implements Backend {
   }
   private recordTimer = 0;
   private record(action: 'start' | 'pause' | 'resume' | 'stop') {
+    if (this.disposed) return;
     clearInterval(this.recordTimer);
     if (action === 'start' || action === 'resume') {
       this.setScript({ recording: 'on' });
       const keys = ['A', 'B', 'LS UP,200', 'X', 'A', 'DOWN', 'A'];
       let i = 0;
       this.recordTimer = window.setInterval(() => {
-        this.emit({ type: 'script.recorded', lines: [`WAIT ${300 + Math.round(Math.random() * 700)}`, keys[i++ % keys.length]] });
+        this.emit({ type: 'script.recorded', lines: ['WAIT 500', keys[i++ % keys.length]] });
       }, 1600);
     } else if (action === 'pause') this.setScript({ recording: 'paused' });
     else this.setScript({ recording: 'off' });
@@ -1500,30 +1457,5 @@ export class SampleBackend implements Backend {
   private async sampleIvSpecies() {
     const catalog = await this.sampleIvCatalog();
     return catalog.length ? catalog.map(([name], index) => ({ id: index + 1, name })) : [...speciesById].map(([id]) => ({ id, name: spName(id) }));
-  }
-  private async ivCalc(p: Commands['iv.calc']['req']): Promise<Commands['iv.calc']['res']> {
-    const catalog = await this.sampleIvCatalog();
-    const base = catalog[p.species - 1]?.slice(1) as number[] | undefined ?? BASE_STATS[p.species];
-    if (!base) return [];
-    const observations = p.observations?.length ? p.observations : [{ level: p.level ?? 50, stats: p.stats ?? [], evs: p.evs }];
-    const natures = p.nature ? [p.nature] : NATURES;
-    return natures.flatMap((nature) => {
-      const mods = natureMods(nature);
-      const stat = (index: number, iv: number, level: number, ev: number) => {
-        const core = Math.floor(((2 * base[index] + iv + Math.floor(ev / 4)) * level) / 100);
-        if (index === 0) return p.species === 292 ? 1 : core + level + 10;
-        return Math.floor((core + 5) * mods[index]);
-      };
-      const values = base.map((_, index) => Array.from({ length: 32 }, (_, iv) => iv).filter((iv) => observations.every((o) => !o.stats[index] || stat(index, iv, o.level, o.evs?.[index] ?? 0) === o.stats[index])));
-      if (values.some((candidates) => !candidates.length)) return [];
-      const ranges = values.map((candidates): [number, number] => [candidates[0], candidates.at(-1)!]);
-      const latest = observations.reduce((a, b) => a.level > b.level ? a : b);
-      const nextLevels = ranges.map(([lo, hi], index) => {
-        if (lo === hi) return null;
-        for (let level = latest.level + 1; level <= 100; level++) if (stat(index, lo, level, latest.evs?.[index] ?? 0) !== stat(index, hi, level, latest.evs?.[index] ?? 0)) return level;
-        return null;
-      });
-      return [{ nature, ranges, values, nextLevels }];
-    });
   }
 }

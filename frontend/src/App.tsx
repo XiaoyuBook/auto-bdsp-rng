@@ -25,13 +25,6 @@ import { errorText } from './lib/frames';
 import { clampMonitorWidth, createZoomCoalescer, monitorWidthBounds, type ZoomShortcutKey } from './lib/workspace-layout';
 
 const desktopBackend = createDesktopBackend();
-// 开发浏览器才加载样例后端，生产入口保持桌面 IPC，避免样例代码进入发布依赖图。
-let sampleBackend: SampleBackend | null = null;
-// 开发专用状态入口只在 Vite 开发模式暴露，正式构建不能把内部 store 挂到 window。
-if (import.meta.env.DEV && typeof window !== 'undefined') {
-  (window as any).__store = { getState, setState };
-}
-
 function openPreview() {
   if (desktopBackend) {
     desktopBackend.openPreview().catch((error: unknown) =>
@@ -42,15 +35,10 @@ function openPreview() {
   }
 }
 
-function applyScene(id: string) {
-  if (!sampleBackend) return;
-  sampleBackend.applyScene(id as SceneId);
-  if (id === 'fresh') sampleBackend.boot('fresh');
-  setState(() => ({ nav: { page: id.startsWith('tid') ? 'tid' : 'hunt', seq: Date.now() }, framing: null }));
-}
-
 export function App() {
   const [booted, setBooted] = useState(false);
+  // 场景切换先卸载旧页面和后端，新页面从独立快照启动，不继承上一任务的终态。
+  const [selected, setSelected] = useState<{ id: SceneId }>();
   const [preferencesLoaded, setPreferencesLoaded] = useState(false);
   const snapshotVersion = useStore((s) => s.connected && !s.sample ? s.version : '');
   const readinessSent = useRef(false);
@@ -80,15 +68,15 @@ export function App() {
     void import('./sample/backend').then(({ SampleBackend }) => {
       if (!active) return;
       sample = new SampleBackend();
-      sampleBackend = sample;
       (window as any).__backend = sample;
       (window as any).__store = { getState, setState };
       unsubscribe = connectBackend(sample);
       const params = new URLSearchParams(location.search);
-      const scene = secondary ? 'setup' : (params.get('scene') as SceneId) || 'setup';
+      const scene = secondary ? 'setup' : selected?.id ?? ((params.get('scene') as SceneId) || 'setup');
+      setState(() => ({ nav: { page: 'hunt', seq: 0 } }));
       sample.boot(scene);
       if (!secondary) {
-        const page = params.get('page');
+        const page = selected ? null : params.get('page');
         if (page) setState(() => ({ nav: { page: page as any, seq: 99 } }));
         else if (scene === 'tid' || scene === 'tidDone') setState(() => ({ nav: { page: 'tid', seq: 99 } }));
       }
@@ -104,10 +92,13 @@ export function App() {
       unsubscribe?.();
       unsubscribe = undefined;
       sample?.dispose();
-      if (sampleBackend === sample) sampleBackend = null;
-      if (typeof window !== 'undefined' && (window as any).__backend === sample) delete (window as any).__backend;
+      // StrictMode 的旧清理只释放归自己所有的调试入口，保留后来挂载的新实例。
+      if (sample && (window as any).__backend === sample) {
+        delete (window as any).__backend;
+        delete (window as any).__store;
+      }
     };
-  }, [secondary]);
+  }, [secondary, selected]);
   useEffect(() => {
     if (!booted || secondary) return;
     let active = true;
@@ -127,7 +118,10 @@ export function App() {
   }, [booted, secondary, preferencesLoaded, snapshotVersion]);
   if (!booted) return null;
   if (padOverlay) return <PadOverlayWindow />;
-  return preview ? <PreviewWindow /> : <Shell />;
+  return preview ? <PreviewWindow /> : <Shell onScene={import.meta.env.DEV && !desktopBackend ? (id) => {
+    setBooted(false);
+    setSelected({ id: id as SceneId });
+  } : undefined} />;
 }
 
 function RuntimeStatus() {
@@ -141,7 +135,7 @@ function RuntimeStatus() {
   );
 }
 
-function Shell() {
+function Shell({ onScene }: { onScene?: (id: string) => void }) {
   const activity = useStore((s) => s.activity);
   const connected = useStore((s) => s.connected);
   const deviceFault = useStore((s) => s.deviceFault);
@@ -203,7 +197,7 @@ function Shell() {
 
   return (
     <div className={'shell' + (isTauri ? ' tauri-shell' : '')}>
-      <Rail onScene={sampleBackend ? applyScene : undefined} onPreview={openPreview} />
+      <Rail onScene={onScene} onPreview={openPreview} />
       <TopBar onPreview={openPreview} monitorOpen={monitorOpen} onToggleMonitor={() => toggleMonitor(!monitorOpen)} />
       <div ref={bodyRef} className={'body' + (docked ? ' with-mon' : '') + (docked && canvasBusy ? ' canvas-busy' : '')}>
         <div className="main-wrap">
