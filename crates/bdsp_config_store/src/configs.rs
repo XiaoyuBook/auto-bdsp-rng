@@ -667,6 +667,18 @@ fn request_error(detail: impl std::fmt::Display) -> StoreError {
     ))
 }
 
+/// 全量草稿中 Delay 表的语义，由 IPC 请求是否携带更新列表决定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftDelays {
+    /// 现行调用提交了 `delayUpdates`（含空列表）：玩家修改全部列在更新里。
+    /// 草稿中的两张 Delay 表、顶层 `delay` 与 `delaySpecies` 只是回显，不初始化任何槽（SPEC-09）。
+    Explicit,
+    /// 旧调用只提交 `starterDelayUpdates`：仍可用草稿首次填入当前物种的普通空槽。
+    LegacyOrdinary,
+    /// 旧调用未提交任何更新表：另可在托管模式下首次填入当前物种的专属空槽。
+    Legacy,
+}
+
 /// SPEC-08：校验图鉴号及模式，不支持的组合在策略提交与样本查询时均返回错误。
 pub fn validate_hunt_species(species: u32, starter: bool) -> Result<(), StoreError> {
     if !(1..=493).contains(&species) || (starter && !STARTER_SPECIES.contains(&species)) {
@@ -856,27 +868,27 @@ impl ConfigStore {
             })
         });
         let draft = serde_json::to_value(config).map_err(StoreError::Json)?;
-        self.prepare_hunt(Some(draft), updates, true)?.commit()
+        self.prepare_hunt(Some((draft, DraftDelays::Legacy)), updates)?
+            .commit()
     }
 
     /// 只更新指定物种与模式的 Delay 策略，当前运行轮次维持原快照。失败不写盘。
     pub fn update_hunt_delay(&mut self, update: HuntDelayUpdate) -> Result<HuntConfig, StoreError> {
-        self.prepare_hunt(None, [update], false)?.commit()
+        self.prepare_hunt(None, [update])?.commit()
     }
 
-    /// SPEC-9C：读取最新设置，校验原草稿后合并显式更新。`draft` 为 IPC 原始草稿，缺省表示只修改策略。
-    /// 原始草稿先按 [`HuntConfig::from_request`] 核对结构，残缺时拒绝且不读写文件。
-    /// `inline` 仅兼容未传更新列表的调用方首次填写当前物种专属表；现代草稿不得固化回退值。
-    /// 同一物种及模式重复提交、策略损坏或文件异常均返回错误，不写盘。
+    /// SPEC-9C：读取最新设置，校验原草稿后合并显式更新。`draft` 为 IPC 原始草稿及其
+    /// Delay 表语义，缺省表示只修改策略。原始草稿先按 [`HuntConfig::from_request`] 核对结构，
+    /// 再按 [`DraftDelays`] 决定能否首次填入空槽；现代草稿不得固化回显值或回退值。
+    /// 草稿残缺、同一物种及模式重复提交、策略损坏或文件异常均返回错误，不写盘。
     pub fn prepare_hunt(
         &self,
-        draft: Option<Value>,
+        draft: Option<(Value, DraftDelays)>,
         updates: impl IntoIterator<Item = HuntDelayUpdate>,
-        inline: bool,
     ) -> Result<PendingHunt, StoreError> {
         let saved = self.saved_hunt()?;
         let mut updated = BTreeSet::new();
-        let mut next = if let Some(raw) = draft {
+        let mut next = if let Some((raw, delays)) = draft {
             let mut next = HuntConfig::from_request(raw, saved.as_ref())?;
             // 草稿本身的非法值属于请求错误，与磁盘文件无关，不提示备份重建。
             next.validate()
@@ -885,14 +897,19 @@ impl ConfigStore {
             let species = next.target.species;
             let mut ordinary = saved.delays_by_species;
             let mut starters = saved.starter_delays_by_species;
-            next.import_current_delay();
-            if let Some(delay) = next.delays_by_species.remove(&species)
-                && let std::collections::btree_map::Entry::Vacant(slot) = ordinary.entry(species)
-            {
-                slot.insert(delay);
-                updated.insert((species, false));
+            // SPEC-09：只有旧调用的草稿能首次填入当前物种空槽。现代调用即使提交空列表，
+            // 草稿里的普通 100 也可能来自陈旧窗口，写入后会把托管回退 66 永久改成显式 100。
+            if delays != DraftDelays::Explicit {
+                next.import_current_delay();
+                if let Some(delay) = next.delays_by_species.remove(&species)
+                    && let std::collections::btree_map::Entry::Vacant(slot) =
+                        ordinary.entry(species)
+                {
+                    slot.insert(delay);
+                    updated.insert((species, false));
+                }
             }
-            if inline
+            if delays == DraftDelays::Legacy
                 && next.starter_auto
                 && let Some(delay) = next.starter_delays_by_species.remove(&species)
                 && let std::collections::btree_map::Entry::Vacant(slot) = starters.entry(species)

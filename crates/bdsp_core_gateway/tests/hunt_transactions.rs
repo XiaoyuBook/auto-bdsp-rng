@@ -812,3 +812,95 @@ fn empty_or_truncated_full_requests_cannot_reset_saved_player_settings() {
     );
     assert_eq!(read(&gateway(fresh.path())), created);
 }
+
+#[test]
+fn explicit_update_lists_never_turn_stale_draft_delays_into_slots() {
+    // SPEC-09/9C：已确认反例为空槽、托管回退 66，陈旧窗口带普通 100 只改阈值并提交
+    // `delayUpdates: []` 后，普通 100 被写成显式槽，重启后托管读到 100 而无法启动。
+    const SPECIES: [u32; 5] = [387, 390, 393, 483, 493];
+    for s in SPECIES {
+        let managed = s != 483 && s != 493;
+        for stale in ["table", "top", "starter", "all"] {
+            if stale == "starter" && !managed {
+                continue; // 普通物种不能出现在托管表，草稿校验会直接拒绝。
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut g = gateway(root);
+            let mut c = read(&g);
+            c["target"]["species"] = json!(s);
+            c["starterAuto"] = json!(managed);
+            let fallback = if managed { 66 } else { 100 };
+            assert_eq!(preview(&g, &c)["delay"]["nextEstimate"], fallback);
+            match stale {
+                "table" => c["delaysBySpecies"][s.to_string()] = policy(100),
+                "top" => {
+                    c["delay"] = policy(100);
+                    c["delaySpecies"] = json!(s);
+                }
+                "starter" => c["starterDelaysBySpecies"][s.to_string()] = policy(100),
+                _ => {
+                    for other in SPECIES {
+                        c["delaysBySpecies"][other.to_string()] = policy(100);
+                    }
+                    c["delay"] = policy(100);
+                    c["delaySpecies"] = json!(s);
+                }
+            }
+            let key = if managed {
+                "starterShinyThresholdSec"
+            } else {
+                "shinyThresholdSec"
+            };
+            c[key] = json!(6.5);
+            let saved = save(&g, &c);
+            assert_eq!(saved["delaysBySpecies"], json!({}), "{s} {stale}");
+            assert_eq!(saved["starterDelaysBySpecies"], json!({}), "{s} {stale}");
+            drop(g);
+            g = gateway(root);
+            let mut c = read(&g);
+            assert_eq!(c[key], 6.5);
+            assert_eq!(c["delaysBySpecies"], json!({}), "{s} {stale}");
+            c["starterAuto"] = json!(managed);
+            let item = preview(&g, &c);
+            assert_eq!(item["delay"]["nextEstimate"], fallback, "{s} {stale}");
+            assert_eq!(item["status"], "ok", "{s} {stale}");
+        }
+        // 显式普通 100 保留真实语义：托管不回退 66，而是拒绝启动；专属策略优先于普通策略。
+        let dir = tempfile::tempdir().unwrap();
+        let g = gateway(dir.path());
+        let mut c = set(&g, s, false, 100);
+        c["target"]["species"] = json!(s);
+        c["starterAuto"] = json!(managed);
+        let item = preview(&g, &c);
+        assert_eq!(item["delay"]["nextEstimate"], 100);
+        assert_eq!(item["status"], if managed { "missing" } else { "ok" });
+        if managed {
+            let mut c = set(&g, s, true, 70);
+            c["target"]["species"] = json!(s);
+            c["starterAuto"] = json!(true);
+            assert_eq!(preview(&g, &c)["delay"]["nextEstimate"], 70);
+            // 其他物种互不影响：同批另一只御三家仍按自身空槽回退 66。
+            let other = if s == 387 { 390 } else { 387 };
+            c["target"]["species"] = json!(other);
+            assert_eq!(preview(&g, &c)["delay"]["nextEstimate"], 66);
+        }
+        let restarted = read(&gateway(dir.path()));
+        assert_eq!(restarted["delaysBySpecies"][s.to_string()]["base"], 100);
+    }
+    // 兼容：未提交更新列表的旧调用仍可首次填入当前物种空槽，已有槽不被草稿改写。
+    for legacy in [json!({}), json!({"starterDelayUpdates":{}})] {
+        let dir = tempfile::tempdir().unwrap();
+        let g = gateway(dir.path());
+        let mut c = read(&g);
+        c["delaysBySpecies"]["387"] = policy(72);
+        let mut payload = legacy.clone();
+        payload["config"] = c.clone();
+        let saved = g.request("hunt.saveConfig", payload.clone()).unwrap();
+        assert_eq!(saved["delaysBySpecies"]["387"]["base"], 72, "{legacy}");
+        c["delaysBySpecies"]["387"] = policy(100);
+        payload["config"] = c;
+        let saved = g.request("hunt.saveConfig", payload).unwrap();
+        assert_eq!(saved["delaysBySpecies"]["387"]["base"], 72, "{legacy}");
+    }
+}

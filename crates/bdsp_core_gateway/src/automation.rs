@@ -31,8 +31,8 @@ use bdsp_automation::{
 };
 use bdsp_config_store::{
     configs::{
-        ConfigStore, HUNT_REQUEST_REJECTED, HuntConfig, HuntDelay, HuntDelayUpdate, PendingHunt,
-        TidConfig, validate_hunt_species,
+        ConfigStore, DraftDelays, HUNT_REQUEST_REJECTED, HuntConfig, HuntDelay, HuntDelayUpdate,
+        PendingHunt, TidConfig, validate_hunt_species,
     },
     delay_store::DelayStore,
     seed_config::SeedKind,
@@ -175,10 +175,7 @@ impl CoreGateway {
             // SPEC-9C: 配置文件拒绝时透出备份与重配提示，前端不得看到裸 Serde 错误。
             "hunt.getConfig" => {
                 let _edit = self.automation.edit.lock().unwrap();
-                let mut pending = self
-                    .config
-                    .prepare_hunt(None, [], false)
-                    .map_err(config_error)?;
+                let mut pending = self.config.prepare_hunt(None, []).map_err(config_error)?;
                 let store = self.delay_store()?.lock().unwrap();
                 Self::resolve_estimates(&mut pending, &store)?;
                 encode(pending.config())
@@ -195,7 +192,7 @@ impl CoreGateway {
                     let update: HuntDelayUpdate =
                         decode(single.clone()).map_err(config_payload_error)?;
                     self.config
-                        .prepare_hunt(None, [update], false)
+                        .prepare_hunt(None, [update])
                         .map_err(config_error)?
                 } else {
                     self.hunt_draft(decode_hunt(payload)?)?
@@ -255,8 +252,13 @@ impl CoreGateway {
     }
 
     fn hunt_draft(&self, request: HuntRequest) -> Result<PendingHunt, GatewayError> {
-        // SPEC-9C：旧调用显式提交空表也表示未编辑策略，不把回显的回退值当成新槽。
-        let inline = request.delay_updates.is_none() && request.starter_delay_updates.is_none();
+        // SPEC-09/9C：提交 delayUpdates（含空列表）的现代调用只认显式更新；旧调用的
+        // starterDelayUpdates 空表同样表示未编辑托管策略，仅保留普通空槽的首次填写。
+        let delays = match (&request.delay_updates, &request.starter_delay_updates) {
+            (Some(_), _) => DraftDelays::Explicit,
+            (None, Some(_)) => DraftDelays::LegacyOrdinary,
+            (None, None) => DraftDelays::Legacy,
+        };
         let updates = request.delay_updates.into_iter().flatten().chain(
             request
                 .starter_delay_updates
@@ -269,7 +271,7 @@ impl CoreGateway {
                 }),
         );
         self.config
-            .prepare_hunt(Some(request.config), updates, inline)
+            .prepare_hunt(Some((request.config, delays)), updates)
             .map_err(config_error)
     }
 

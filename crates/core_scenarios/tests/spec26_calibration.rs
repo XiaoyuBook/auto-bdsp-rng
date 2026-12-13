@@ -213,9 +213,12 @@ fn check_starter_dialog(
         for (field, value) in sample[thresholds].as_object().unwrap() {
             config[field] = value.clone();
         }
+        // SPEC-09：现行调用的 Delay 只能经显式更新写入，草稿顶层 delay 只是回显。
+        let delay =
+            json!({"species":species,"starter":sample["starterAuto"],"delay":config["delay"]});
         replay.request(
             "hunt.saveConfig",
-            json!({"config":config,"delayUpdates":[]}),
+            json!({"config":config,"delayUpdates":[delay]}),
         );
         let saved = replay.request("hunt.getConfig", json!({}));
         assert_eq!(
