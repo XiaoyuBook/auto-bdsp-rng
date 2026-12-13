@@ -146,6 +146,9 @@ const fn first_round() -> u64 {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Document {
     version: u8,
+    // SPEC-9C：排除与清空只更新历史，不丢弃现行库的扩展字段。
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
     legacy_baselines: BTreeMap<u32, LegacyBaseline>,
     modes: BTreeMap<u32, BTreeMap<String, Vec<DelaySample>>>,
 }
@@ -155,6 +158,7 @@ struct Document {
 pub struct DelayStore {
     path: PathBuf,
     document: Document,
+    stamp: Option<(std::time::SystemTime, u64)>,
 }
 
 impl DelayStore {
@@ -165,17 +169,41 @@ impl DelayStore {
             .as_ref()
             .join("automation")
             .join("delay-samples-v1.json");
-        let mut document = atomic::read_json::<Document>(&path)
-            .map_err(|error| match error {
-                StoreError::Json(cause) => invalid(format!(
-                    "Delay 校准库损坏，请先备份原文件后重新配置：{cause}"
-                )),
-                other => other,
-            })?
-            .unwrap_or_else(|| Document {
-                version: 1,
-                ..Document::default()
-            });
+        Self::load(path)
+    }
+
+    fn stamp(path: &Path) -> Result<Option<(std::time::SystemTime, u64)>, StoreError> {
+        match std::fs::metadata(path) {
+            Ok(m) => Ok(Some((m.modified()?, m.len()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// SPEC-9C：长驻网关只在文件发生变化时重读。新文件校验失败保留旧快照并拒绝本次操作。
+    pub fn refresh(&mut self) -> Result<(), StoreError> {
+        if Self::stamp(&self.path)? != self.stamp {
+            *self = Self::load(self.path.clone())?;
+        }
+        Ok(())
+    }
+
+    fn load(path: PathBuf) -> Result<Self, StoreError> {
+        let stamp = Self::stamp(&path)?;
+        let document = Self::read_document(&path)
+            .map_err(|e| invalid(format!("Delay 校准库无效，请先备份原文件后重新配置：{e}")))?;
+        Ok(Self {
+            path,
+            document,
+            stamp,
+        })
+    }
+
+    fn read_document(path: &Path) -> Result<Document, StoreError> {
+        let mut document = atomic::read_json::<Document>(path)?.unwrap_or_else(|| Document {
+            version: 1,
+            ..Document::default()
+        });
         if document.version != 1 {
             return Err(invalid("不支持此 Delay 校准库版本。"));
         }
@@ -190,7 +218,7 @@ impl DelayStore {
                 .get(&species)
                 .map_or(1, |baseline| baseline.next_round_number);
             for (key, samples) in buckets {
-                validate_mode(key)?;
+                validate_mode(species, key)?;
                 for (index, sample) in samples.iter_mut().enumerate() {
                     if first.checked_add(index as u64) != Some(sample.round_number) {
                         return Err(invalid("模式历史轮号未合法接续。"));
@@ -199,7 +227,7 @@ impl DelayStore {
                 }
             }
         }
-        Ok(Self { path, document })
+        Ok(document)
     }
 
     /// 取得图鉴号对应的只读基线。物种在旧版不存在或被跳过时返回 `None`。
@@ -216,7 +244,6 @@ impl DelayStore {
             .map_or(&[], Vec::as_slice)
     }
 
-
     /// 追加一轮校准观测。`candidates` 的单位是帧，`observed_at` 使用 ISO 8601（可空）。
     /// 返回已保存样本和轮号。校验、溢出或写入失败时内存库及先前快照保持原状。
     pub fn append(
@@ -228,7 +255,8 @@ impl DelayStore {
         excluded: bool,
     ) -> Result<DelaySample, StoreError> {
         validate_species(species)?;
-        validate_mode(mode)?;
+        validate_mode(species, mode)?;
+        self.refresh()?;
         let first = self
             .legacy_baseline(species)
             .map_or(1, |baseline| baseline.next_round_number);
@@ -263,7 +291,8 @@ impl DelayStore {
         excluded: bool,
     ) -> Result<bool, StoreError> {
         validate_species(species)?;
-        validate_mode(mode)?;
+        validate_mode(species, mode)?;
+        self.refresh()?;
         let Some(existing) = self
             .document
             .modes
@@ -293,7 +322,8 @@ impl DelayStore {
     /// 返回清除的样本条数；原本为空时不写盘并返回 `Ok(0)`。
     pub fn clear_mode_samples(&mut self, species: u32, mode: &str) -> Result<usize, StoreError> {
         validate_species(species)?;
-        validate_mode(mode)?;
+        validate_mode(species, mode)?;
+        self.refresh()?;
         let removed = self.mode_samples(species, mode).len();
         if removed == 0 {
             return Ok(0);
@@ -313,6 +343,7 @@ impl DelayStore {
     /// 返回清除的样本总条数；原本为空时不写盘并返回 `Ok(0)`。
     pub fn clear_species_samples(&mut self, species: u32) -> Result<usize, StoreError> {
         validate_species(species)?;
+        self.refresh()?;
         let removed: usize = self
             .document
             .modes
@@ -329,19 +360,25 @@ impl DelayStore {
 
     fn commit(&mut self, next: Document) -> Result<(), StoreError> {
         atomic::write_json(&self.path, &next, false)?;
+        // 替换已经完成，无法获取元数据时只标记下次重读，不把成功报告成失败。
+        self.stamp = Self::stamp(&self.path).ok().flatten();
         self.document = next;
         Ok(())
     }
 }
 
 fn validate_species(species: u32) -> Result<(), StoreError> {
-    if species == 0 {
-        return Err(invalid("图鉴号必须是正整数。"));
+    if !(1..=493).contains(&species) {
+        return Err(invalid("图鉴号须在 1–493 内。"));
     }
     Ok(())
 }
 
-fn validate_mode(mode: &str) -> Result<(), StoreError> {
+fn validate_mode(species: u32, mode: &str) -> Result<(), StoreError> {
+    // SPEC-08：仅限制已定义的御三家桶，其余合法模式名称仍兼容。
+    if mode == "starter" && !crate::configs::STARTER_SPECIES.contains(&species) {
+        return Err(invalid("御三家校准桶的物种无效。"));
+    }
     if mode.is_empty()
         || mode.len() > 120
         || mode.trim() != mode
@@ -373,7 +410,6 @@ fn normalize_baseline(baseline: &mut LegacyBaseline) -> Result<(), StoreError> {
     Ok(())
 }
 
-
 #[cfg(test)]
 mod mutation_tests {
     use super::*;
@@ -382,7 +418,9 @@ mod mutation_tests {
     fn current_format_round_trip_preserves_samples_and_exclusions() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = DelayStore::open(dir.path()).unwrap();
-        let first = store.append(487, "hunt", vec![104, 104], None, false).unwrap();
+        let first = store
+            .append(487, "hunt", vec![104, 104], None, false)
+            .unwrap();
         let second = store.append(487, "hunt", vec![106], None, true).unwrap();
         assert_eq!((first.round_number, second.round_number), (1, 2));
         assert!(store.set_sample_excluded(487, "hunt", 1, true).unwrap());
@@ -400,7 +438,9 @@ mod mutation_tests {
         for length in 0..=4 {
             let mut store = DelayStore::open(dir.path()).unwrap();
             let candidates = (0..length).map(|value| value * 7).collect();
-            let sample = store.append(487, "property", candidates, None, false).unwrap();
+            let sample = store
+                .append(487, "property", candidates, None, false)
+                .unwrap();
             assert_eq!(sample.round_number, 1);
             drop(store);
             let reopened = DelayStore::open(dir.path()).unwrap();
@@ -409,5 +449,3 @@ mod mutation_tests {
         }
     }
 }
-
-

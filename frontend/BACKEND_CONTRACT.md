@@ -11,7 +11,7 @@ interface Backend {
 
 [`src/App.tsx`](./src/App.tsx) 在 Tauri v2 中通过 `window.__TAURI_INTERNALS__` 发送命令，并通过 Tauri 事件接口订阅更新。在普通浏览器中使用样例后端。`hello { sample: false }` 隐藏样例徽章和场景菜单，`hello.runtimeError` 可报告运行时启动失败。验收脚本的 `window.__backend` 和 `window.__store` 只在浏览器样例中提供。构建与验收命令见 [前端说明](./README.md#启动)。
 
-桌面入口支持离线定点查询、个体值计算、视频和伊机控、脚本、手动测种与校正、Seed 配置、OCR、自动定点、御三家、自动 TID 与轮次记录。离线数值查询无需连接设备。自动流程启动前会检查与起点和任务相关的视频、伊机控、脚本和 OCR 区域。定点按目标选择 BD/SP，沿用默认 TID/SID `12345/54321`。
+桌面入口支持离线定点查询、个体值计算、视频和伊机控、脚本、手动测种与校正、Seed 配置、OCR、自动定点、御三家、自动 TID 与轮次记录。离线数值查询无需连接设备。自动流程启动前会检查与起点和任务相关的视频、伊机控、脚本和 OCR 区域。定点使用玩家档案中的版本与 16 位 TID/SID，缺档案时取 `BDSP / 12345 / 54321`。自动 TID 在取名后由玩家核对结果。
 
 - 桌面将条件组应用于原生定点行，保留命中的所有组。自动搜索候选上限为 20 万条。每轮冻结 delay，唯一反查匹配为星闪或方闪时结束整个任务。反查保护保留当前游戏画面，并将该候选附在停机记录上。
 - 自动 TID 使用原生 64 次眨眼测种，按六位 Display TID 匹配最早的 Adv。取名在 `targetAdv − delay` 触发，错过后记录原因并执行所选循环策略。搜索范围最高 1,000,000,000 帧。取名后结果为 `done`，保留现场供玩家人工核对（SPEC-22、SPEC-24）。
@@ -83,7 +83,7 @@ interface Backend {
 
 ## 5. 启动前检查 preflight
 
-`hunt.preflight` / `tid.preflight` 返回 `PreflightItem[]`；配置变化后也可以主动推送 `preflight` 事件。每一项需要说明：
+`hunt.preflight` / `tid.preflight` 返回带 `items: PreflightItem[]` 的对象，并回显请求编号、配置修订及设备代次。每一项需要说明：
 
 - `required`：**按当前起点和循环方式**是否必需。例如从测种脚本开始需要测种脚本，从校正开始需要已有 Seed。
 - `status`：`ok`、`missing` 或 `warn`。`why` 写给玩家看，说明为什么需要这一项。
@@ -101,11 +101,12 @@ interface Backend {
 - `Candidate.matchedGroups`：候选命中的组序号（从 0 开始）。运行页和记录页据此标出「命中第 n 组」。
 - `round.started.summary.frozen.target`（`RoundFrozen.target`）：本轮开始时冻结的目标。运行中修改条件只影响下一轮。
 - TID 目标池仍是多个 Display TID，不受影响。
-- `hunt.getConfig` 和 `hunt.saveConfig` 均返回规范化的 `HuntConfig`，包括已迁移的两个判闪阈值（普通定点允许为 `0`）。前端保存成功后用回执同步草稿。
-- `autoRecordOnShiny` 缺省开启，由后端长按 Capture 录制。旧录像脚本槽会被忽略。普通定点的 `syncMode` 可为 `off`、`sync` 或 `noSync`，后两种指定重开时的首发，启用双表，使用 `scripts.sync_switch` 与 `scripts.sync_shiny`（SPEC-09、SPEC-20）。
-- 御三家的 `starterDelaysBySpecies` 以图鉴号为键。配置页发送 `hunt.saveConfig { config, delayUpdates }`，兼容读取旧的 `starterDelayUpdates` 字段；物种更新表只包含草稿中实际修改的策略。运行页也可发送单项 `delayUpdate`。`hunt.preflight` 中的 `delay` 项返回当前物种的有效策略和预计值。
-- 运行页发送 `hunt.saveConfig { delayUpdate: { species, starter, delay } }`，只修改对应的 Delay 配置。已冻结轮次继续使用其 `RoundFrozen.delay`，下一轮读取已保存的策略。
-
+- `hunt.getConfig` 和 `hunt.saveConfig` 返回规范化的 `HuntConfig`。普通 `shinyThresholdSec` 允许为 `0`，托管读 `starterShinyThresholdSec`。已有文件缺少现行托管字段或含退役 `starterDelay` 时拒绝读写，提示备份后重配（SPEC-9C）。
+- `autoRecordOnShiny` 缺省开启，后端长按 Capture 5000 ms。现行脚本为 `seed`、`advance`、`transition`、`shiny`、`escape`、`reverse`。`sync` / `noSync` 选择初始队首，只有体型条件实际收窄时才搜另一表。换队首与瞬移选槽复用 `advance`、`shiny`，历史同步槽及录像路径不执行（SPEC-09、SPEC-20）。
+- 配置页向 `hunt.preflight`、`hunt.saveConfig` 传 `{ config, delayUpdates }`。每条更新为 `{ species, starter, delay }`，同一物种和模式只能出现一次。判闪校准传 `delayUpdates: []`。兼容 `starterDelayUpdates` 物种表，未传列表时允许当前物种首次填入专属槽。运行页单项 `hunt.saveConfig { delayUpdate }` 不得混用全量载荷。
+- `delaysBySpecies` 和 `starterDelaysBySpecies` 只存显式策略。普通缺省 100 帧，托管依次使用专属、同物种普通、66 帧。显式普通 100 也会参与回退，此时托管无法启动。`delay` 回显普通值，界面从预检 `items` 中 `id=delay` 的 `delay.nextEstimate` 读取实际估算。提交专属策略按托管样本重算，必须在 0–77 帧内。只在下一轮刷新冻结值。
+- `hunt.delaySamples { species, starter, offset, limit, delay? }` 按最新轮优先分页，`delay` 可传弹窗草稿。`hunt.setDelaySampleExcluded { species, starter, round, excluded }` 仅编辑当前桶，旧调用省略 `starter` 时按唯一匹配桶或已保存模式选择。`hunt.clearDelaySamples { species }` 清除该物种所有模式的新历史，保留只读 `legacy_baselines`。
+- 保存先验证原文件、合并草稿、计算估算与回执，最后一次原子替换。启动在完成预检、冻结和控制器接管后提交，提交失败不会放行工作线程。已写盘的样本不会因刷新事件失败而返回保存失败。
 - 判闪校准 `ocr.calibrateShiny` 返回 `{ intervalMs, suggestedThresholdSec, mode }`，建议值为实测秒数 × 1.2，需确认才写回相应模式的阈值。`ocr.testAll` 仅返回保存过的区域，只有测试能力页时才需要手柄翻页（SPEC-26、SPEC-27）。
 - `notify.startQqBinding`、`notify.getQqBinding`、`notify.cancelQqBinding` 返回绑定状态及验证码代次 `generation`、剩余秒数 `remainingSeconds`。面板打开或确认绑定后读取 `notify.getQqSettings`，仅显示绑定状态和附加群数量，不显示 OpenID 或密钥（SPEC-16）。
 

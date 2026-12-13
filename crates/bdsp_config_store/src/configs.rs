@@ -10,7 +10,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const STARTER_SPECIES: [u32; 3] = [387, 390, 393];
+/// SPEC-08：现行御三家策略表和样本桶允许的全国图鉴号。
+pub const STARTER_SPECIES: [u32; 3] = [387, 390, 393];
 const DEFAULT_SHINY_THRESHOLD: f64 = 4.0;
 const DEFAULT_STARTER_SHINY_THRESHOLD: f64 = 5.0;
 const FRAME_1080P: (u32, u32) = (1920, 1080);
@@ -197,7 +198,8 @@ impl HuntDelay {
         Ok(config)
     }
 
-    fn is_default(&self) -> bool {
+    /// 仅按影响估算的参数识别缺省策略，回显的估算值不代表主动编辑。
+    pub fn is_default(&self) -> bool {
         self.strategy == DelayStrategy::Fixed
             && self.base == 100
             && self.window == 5
@@ -373,27 +375,35 @@ impl HuntConfig {
         }
         // SPEC-9C: 单独 starterDelay 曾会把普通策略静默复制到御三家，退役后拒绝该文件，避免覆盖玩家原配置。
         if object.contains_key("starterDelay") {
-            return Err(invalid("定点配置包含已退役字段 starterDelay，请先备份文件后重新配置。"));
+            return Err(invalid(
+                "定点配置包含已退役字段 starterDelay，请先备份文件后重新配置。",
+            ));
         }
         let mut config: Self = serde_json::from_value(value).map_err(|error| {
             // SPEC-9C: 磁盘配置字段类型错误时必须保留原文件，并要求玩家备份后重新配置。
-            invalid(format!("定点配置字段类型或格式无效，请先备份原文件后重新配置：{error}"))
+            invalid(format!(
+                "定点配置字段类型或格式无效，请先备份原文件后重新配置：{error}"
+            ))
         })?;
         // SPEC-9C: 先完整解析并校验每个物种，禁止用 retain 静默丢弃不支持的配置。
         // 玩家文件中的非法键必须触发备份与重新配置提示，原文件保持不变。
-        if config.delay_species.is_some() || !config.delay.is_default() {
-            config
-                .delays_by_species
-                .entry(config.delay_species.unwrap_or(config.target.species))
-                .or_insert_with(|| config.delay.clone());
-        }
-        config.attach_delay();
         config.validate().map_err(|error| {
             // SPEC-9C: 磁盘中的非法物种、策略或样本结构必须明确要求备份重配，
             // 不能把校验错误当成可过滤的扩展字段。
             invalid(format!("定点配置无效，请先备份原文件后重新配置：{error}"))
         })?;
+        config.import_current_delay();
+        config.attach_delay();
         Ok(config)
+    }
+
+    fn import_current_delay(&mut self) {
+        // SPEC-9C：未分表的当前普通策略只初始化空槽，回显的默认 100 不是用户选择。
+        if self.delay_species.is_some() || !self.delay.is_default() {
+            self.delays_by_species
+                .entry(self.delay_species.unwrap_or(self.target.species))
+                .or_insert_with(|| self.delay.clone());
+        }
     }
 
     fn attach_delay(&mut self) {
@@ -404,6 +414,14 @@ impl HuntConfig {
 
     fn validate(&self) -> Result<(), StoreError> {
         validate_hunt_species(self.target.species, false)?;
+        // SPEC-9C：顶层普通设置和两张物种表分别验证，不能让合法表项遮住损坏的草稿。
+        if self.extra.contains_key("starterDelay") {
+            return Err(invalid("已退役的 starterDelay 不能与现行配置混用。"));
+        }
+        if let Some(id) = self.delay_species {
+            validate_hunt_species(id, false)?;
+        }
+        self.delay.strategy_config()?;
         // SPEC-32: 保存无效版本会误放行跨版本独占目标，拒绝后保留已保存档案。
         if !matches!(self.profile.version.as_str(), "BD" | "SP" | "BDSP") {
             return Err(invalid("玩家档案版本须为 BD、SP 或 BDSP。"));
@@ -532,12 +550,16 @@ fn validate_persisted_hunt_format(value: &Value) -> Result<(), StoreError> {
         .as_object()
         .ok_or_else(|| invalid("定点配置必须是对象，请先备份原文件后重新配置。"))?;
     if object.contains_key("starterDelay") {
-        return Err(invalid("定点配置包含已退役字段 starterDelay，请先备份原文件后重新配置。"));
+        return Err(invalid(
+            "定点配置包含已退役字段 starterDelay，请先备份原文件后重新配置。",
+        ));
     }
     if let Some(value) = object.get("starterAuto")
         && !value.is_boolean()
     {
-        return Err(invalid("定点配置字段 starterAuto 类型无效，请先备份原文件后重新配置。"));
+        return Err(invalid(
+            "定点配置字段 starterAuto 类型无效，请先备份原文件后重新配置。",
+        ));
     }
     for field in ["shinyThresholdSec", "starterShinyThresholdSec"] {
         if let Some(value) = object.get(field)
@@ -579,6 +601,27 @@ fn validate_loop(mode: LoopMode, max: u32) -> Result<(), StoreError> {
         return Err(invalid("流程循环次数无效。"));
     }
     Ok(())
+}
+
+/// 已合并、尚未写盘的定点设置。调用方在同一编辑锁内完成估算、预检和响应构造。
+pub struct PendingHunt {
+    path: PathBuf,
+    config: HuntConfig,
+    /// 本次主动提交的专属策略，含兼容调用首次初始化的槽位。
+    pub updated_starters: BTreeSet<u32>,
+}
+
+impl PendingHunt {
+    /// 返回同一次合并的候选快照，预检或估算失败时直接丢弃事务即可。
+    pub fn config(&self) -> &HuntConfig {
+        &self.config
+    }
+
+    /// SPEC-9C：用一次原子替换提交全部变更，失败时原文件保持不变。
+    pub fn commit(self) -> Result<HuntConfig, StoreError> {
+        atomic::write_json(&self.path, &self.config, false)?;
+        Ok(self.config)
+    }
 }
 
 /// 桌面业务设置仓库，沿用 Electron 用户数据子目录。宿主应通过一个实例串行写入同一目录。
@@ -662,7 +705,9 @@ impl ConfigStore {
             Ok(value) => value,
             // SPEC-9C: 损坏文件不得静默回退默认值，保留原件供玩家备份。
             Err(StoreError::Json(error)) => {
-                return Err(invalid(format!("定点配置损坏，请先备份原文件后重新配置：{error}")))
+                return Err(invalid(format!(
+                    "定点配置损坏，请先备份原文件后重新配置：{error}"
+                )));
             }
             Err(error) => return Err(error),
         };
@@ -695,63 +740,81 @@ impl ConfigStore {
         starter_delay_updates: &BTreeMap<u32, HuntDelay>,
         ordinary_delay_updates: &BTreeMap<u32, HuntDelay>,
     ) -> Result<HuntConfig, StoreError> {
-        config.validate()?;
-        for (&species, delay) in ordinary_delay_updates {
-            validate_hunt_species(species, false)?;
-            delay.strategy_config()?;
-        }
-        for (&species, delay) in starter_delay_updates {
-            validate_hunt_species(species, true)?;
-            delay.strategy_config()?;
-        }
-        let saved = self.hunt()?;
-        let mut next = HuntConfig::normalize(serde_json::to_value(config)?)?;
-        let species = next.target.species;
-        let mut ordinary = saved.delays_by_species;
-        let mut starters = saved.starter_delays_by_species;
-        if let Some(delay) = next.delays_by_species.remove(&species) {
-            ordinary.entry(species).or_insert(delay);
-        }
-        if next.starter_auto
-            && let Some(delay) = next.starter_delays_by_species.remove(&species)
-        {
-            starters.entry(species).or_insert(delay);
-        }
-        starters.extend(
-            starter_delay_updates
-                .iter()
-                .map(|(&id, delay)| (id, delay.clone())),
-        );
-        // 显式普通更新优先于陈旧窗口中的全量 Delay 表，仍与全量配置共用同一提交。
-        ordinary.extend(
-            ordinary_delay_updates
-                .iter()
-                .map(|(&id, delay)| (id, delay.clone())),
-        );
-        next.delays_by_species = ordinary;
-        next.starter_delays_by_species = starters;
-        self.commit_hunt(next)
+        let updates = [
+            (false, ordinary_delay_updates),
+            (true, starter_delay_updates),
+        ]
+        .into_iter()
+        .flat_map(|(starter, table)| {
+            table.iter().map(move |(&species, delay)| HuntDelayUpdate {
+                species,
+                starter,
+                delay: delay.clone(),
+            })
+        });
+        self.prepare_hunt(Some(config), updates, true)?.commit()
     }
 
-    /// 只更新指定物种与模式的 Delay 策略，返回规范化全量设置。当前运行轮次由宿主维持原快照。
-    /// 物种、参数或写盘失败时保留旧设置。
+    /// 只更新指定物种与模式的 Delay 策略，当前运行轮次维持原快照。失败不写盘。
     pub fn update_hunt_delay(&mut self, update: HuntDelayUpdate) -> Result<HuntConfig, StoreError> {
-        validate_hunt_species(update.species, update.starter)?;
-        let mut next = self.hunt()?;
-        let profiles = if update.starter {
-            &mut next.starter_delays_by_species
-        } else {
-            &mut next.delays_by_species
-        };
-        profiles.insert(update.species, update.delay);
-        self.commit_hunt(next)
+        self.prepare_hunt(None, [update], false)?.commit()
     }
 
-    fn commit_hunt(&mut self, mut next: HuntConfig) -> Result<HuntConfig, StoreError> {
+    /// SPEC-9C：读取最新设置，校验原草稿后合并显式更新。`draft` 缺省表示只修改策略。
+    /// `inline` 仅兼容未传更新列表的调用方首次填写当前物种专属表；现代草稿不得固化回退值。
+    /// 同一物种及模式重复提交、策略损坏或文件异常均返回错误，不写盘。
+    pub fn prepare_hunt(
+        &self,
+        draft: Option<HuntConfig>,
+        updates: impl IntoIterator<Item = HuntDelayUpdate>,
+        inline: bool,
+    ) -> Result<PendingHunt, StoreError> {
+        let saved = self.hunt()?;
+        let mut updated_starters = BTreeSet::new();
+        let mut next = if let Some(mut next) = draft {
+            next.validate()?;
+            next.import_current_delay();
+            let species = next.target.species;
+            let mut ordinary = saved.delays_by_species;
+            let mut starters = saved.starter_delays_by_species;
+            if let Some(delay) = next.delays_by_species.remove(&species) {
+                ordinary.entry(species).or_insert(delay);
+            }
+            if inline
+                && next.starter_auto
+                && let Some(delay) = next.starter_delays_by_species.remove(&species)
+                && let std::collections::btree_map::Entry::Vacant(slot) = starters.entry(species)
+            {
+                slot.insert(delay);
+                updated_starters.insert(species);
+            }
+            next.delays_by_species = ordinary;
+            next.starter_delays_by_species = starters;
+            next
+        } else {
+            saved
+        };
+        let mut seen = BTreeSet::new();
+        for update in updates {
+            validate_hunt_species(update.species, update.starter)?;
+            update.delay.strategy_config()?;
+            if !seen.insert((update.species, update.starter)) {
+                return Err(invalid("同一物种与模式不能重复提交 Delay 策略。"));
+            }
+            if update.starter {
+                updated_starters.insert(update.species);
+                next.starter_delays_by_species
+                    .insert(update.species, update.delay);
+            } else {
+                next.delays_by_species.insert(update.species, update.delay);
+            }
+        }
         next.attach_delay();
-        next.validate()?;
-        atomic::write_json(&self.automation_path("hunt.json"), &next, false)?;
-        Ok(next)
+        Ok(PendingHunt {
+            path: self.automation_path("hunt.json"),
+            config: next,
+            updated_starters,
+        })
     }
 
     /// 读取 `tid.json`，应用默认值和目标去重。文件缺失返回默认设置，坏文件返回错误。

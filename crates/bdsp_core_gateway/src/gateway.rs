@@ -13,6 +13,7 @@ use std::{
 };
 
 use arbiter::{AutomationRunSlot, Clock, DrainFailure, FlushHook, NeutralOperation, RunSlotState};
+use bdsp_automation::ports::AutomationSleeper;
 use bdsp_config_store::configs::ConfigStore;
 use bdsp_ledger::RunLedger;
 use controller_port::{ControllerPort, NeutralReceipt};
@@ -166,6 +167,8 @@ pub struct GatewayOptions {
     pub legacy_root: Option<PathBuf>,
     pub synthetic: SyntheticOptions,
     pub clock: Option<Arc<dyn Clock>>,
+    /// 与回放时钟配套，在等待期限已确定后接收本次等待时长和取消信号。缺省沿用可取消的真实等待。
+    pub automation_sleeper: Option<Arc<AutomationSleeper<'static>>>,
     pub ocr: Option<Arc<dyn OcrEngine>>,
     pub host: Arc<dyn GatewayHostPorts>,
 }
@@ -180,6 +183,7 @@ impl GatewayOptions {
             legacy_root: None,
             synthetic: SyntheticOptions::default(),
             clock: None,
+            automation_sleeper: None,
             ocr: None,
             host: Arc::new(HeadlessHostPorts::default()),
         }
@@ -218,6 +222,7 @@ pub struct GatewayInner {
     pub(crate) devices: DeviceState,
     pub(crate) controller: Arc<ControllerPort>,
     pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) automation_sleeper: Option<Arc<AutomationSleeper<'static>>>,
     pub(crate) ocr: Option<Arc<dyn OcrEngine>>,
     pub(crate) host: Arc<dyn GatewayHostPorts>,
     pub(crate) data: DataState,
@@ -259,6 +264,7 @@ impl CoreGateway {
             legacy_root,
             synthetic,
             clock,
+            automation_sleeper,
             ocr,
             host,
         } = options;
@@ -295,6 +301,7 @@ impl CoreGateway {
                 devices: DeviceState::new(synthetic),
                 controller,
                 clock: clock.unwrap_or_else(|| Arc::new(bdsp_automation::ports::VideoClock)),
+                automation_sleeper,
                 ocr,
                 host,
                 logs,

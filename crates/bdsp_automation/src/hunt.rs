@@ -526,7 +526,7 @@ pub fn delay_policy(config: &HuntConfig, species: u32, starter_auto: bool) -> Hu
         (config.delay_species == Some(species)
             || (config.target.species == species
                 && config.delay_species.is_none()
-                && config.delay != HuntDelay::default()))
+                && !config.delay.is_default()))
         .then_some(&config.delay)
     });
     if starter_auto {
@@ -2358,7 +2358,8 @@ impl HuntRound<'_, '_, '_> {
             return Ok(None);
         };
         let threshold = self.frozen.shiny_threshold_sec.unwrap_or(0.0);
-        let starter = self.runner.frozen.recipe.is_managed();
+        // SPEC-12：自定义脚本也按目标物种识别战斗按钮和呈现专用停机码。
+        let starter = ManagedRecipe::from_species(u32::from(self.frozen.species)).is_some();
         self.ctx.check()?;
         let interval = match measured {
             Ok(value) => value,
@@ -2460,7 +2461,8 @@ impl HuntRound<'_, '_, '_> {
                         deadline
                     }
                 })?;
-                let battle = managed_recipe.is_some() && stage == DialogStage::Second;
+                let battle = ManagedRecipe::from_species(u32::from(species)).is_some()
+                    && stage == DialogStage::Second;
                 let region = if battle {
                     regions.starter_battle
                 } else {

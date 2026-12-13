@@ -31,8 +31,8 @@ use bdsp_automation::{
     tid::{TidRunFrozen, TidRunner},
 };
 use bdsp_config_store::{
-    configs::{ConfigStore, HuntConfig, HuntDelay, HuntDelayUpdate, TidConfig},
-    delay_store::{DelayStore, DelayStrategy, MultiCandidatePolicy},
+    configs::{ConfigStore, HuntConfig, HuntDelay, HuntDelayUpdate, PendingHunt, TidConfig},
+    delay_store::DelayStore,
     seed_config::{STARTER_ID, SeedKind},
 };
 use bdsp_ledger::{Phase, RoundKey, RoundOutcome, StopCode, StopReport, TaskKind};
@@ -102,7 +102,7 @@ struct HuntRequest {
     #[serde(default)]
     starter_delay_updates: BTreeMap<u32, HuntDelay>,
     #[serde(default)]
-    delay_updates: Vec<HuntDelayUpdate>,
+    delay_updates: Option<Vec<HuntDelayUpdate>>,
     #[serde(flatten)]
     correlation: Correlation,
 }
@@ -170,45 +170,42 @@ impl CoreGateway {
         match command {
             // SPEC-9C: 配置文件拒绝时透出备份与重配提示，前端不得看到裸 Serde 错误。
             "hunt.getConfig" => {
-                encode(self.hunt_config_wire(self.config.hunt().map_err(config_error)?)?)
+                let _edit = self.automation.edit.lock().unwrap();
+                let config = self.config.hunt().map_err(config_error)?;
+                let store = self.delay_store()?.lock().unwrap();
+                Self::hunt_response(&store, &config).map(|(response, _)| response)
             }
             "hunt.saveConfig" => {
                 let _edit = self.automation.edit.lock().unwrap();
-                // SPEC-9C: Delay 库版本、样本格式和估算输入必须在配置文件提交前完成读取校验。
-                // 否则保存成功后响应构造才发现不支持版本，会留下本次请求的半提交配置。
-                self.delay_store()?;
-                let mut store = ConfigStore::new(&self.config_dir);
-                let saved = if let Some(update) = payload.get("delayUpdate") {
-                    let update: HuntDelayUpdate = decode(update.clone())?;
-                    if update.starter {
-                        validate_starter_policy(&update.delay)?;
+                let pending = if let Some(single) = payload.get("delayUpdate") {
+                    if ["config", "delayUpdates", "starterDelayUpdates"]
+                        .iter()
+                        .any(|k| payload.get(k).is_some())
+                    {
+                        return Err(GatewayError::new("单项 Delay 更新不能混用全量或批量请求"));
                     }
-                    let mut candidate = self.config.hunt().map_err(config_error)?;
-                    let table = if update.starter {
-                        &mut candidate.starter_delays_by_species
-                    } else {
-                        &mut candidate.delays_by_species
-                    };
-                    table.insert(update.species, update.delay.clone());
-                    self.validate_hunt_estimates(&candidate)?;
-                    store.update_hunt_delay(update).map_err(config_error)?
+                    let update: HuntDelayUpdate =
+                        decode(single.clone()).map_err(config_payload_error)?;
+                    self.config
+                        .prepare_hunt(None, [update], false)
+                        .map_err(config_error)?
                 } else {
-                    let mut request: HuntRequest = decode(payload).map_err(config_payload_error)?;
-                    let saved_config = self.config.hunt().map_err(config_error)?;
-                    merge_delay_draft(&saved_config, &mut request);
-                    let candidate = effective_hunt_config(request.config.clone());
-                    self.validate_hunt_estimates(&candidate)?;
-                    self.save_hunt_request(&mut store, request)?
+                    self.hunt_draft(decode_hunt(payload)?)?
                 };
-                let saved = self.hunt_config_wire(saved)?;
-                self.emit_current_delay(saved.target.species, saved.starter_auto, "strategy")?;
-                encode(saved)
+                let store = self.delay_store()?.lock().unwrap();
+                // SPEC-9C：在同一个校准快照内完成所有可能拒绝保存的操作，再做唯一一次原子替换。
+                Self::validate_updates(&pending, &store)?;
+                let (response, event) = Self::hunt_response(&store, pending.config())?;
+                pending.commit().map_err(error)?;
+                drop(store);
+                self.emit(event);
+                Ok(response)
             }
             "hunt.delaySamples" => self.delay_samples(decode(payload)?),
             "hunt.setDelaySampleExcluded" => self.set_delay_excluded(decode(payload)?),
             "hunt.clearDelaySamples" => self.clear_delay_samples(decode(payload)?),
-            "hunt.preflight" => self.hunt_preflight_route(decode(payload)?, false),
-            "hunt.start" => self.hunt_preflight_route(decode(payload)?, true),
+            "hunt.preflight" => self.hunt_preflight_route(decode_hunt(payload)?, false),
+            "hunt.start" => self.hunt_preflight_route(decode_hunt(payload)?, true),
             "tid.getConfig" => encode(self.config.tid().map_err(error)?),
             "tid.saveConfig" => {
                 let _edit = self.automation.edit.lock().unwrap();
@@ -234,146 +231,89 @@ impl CoreGateway {
 
     fn delay_store(&self) -> Result<&Mutex<DelayStore>, GatewayError> {
         if let Some(store) = self.automation.delay.get() {
+            store.lock().unwrap().refresh().map_err(config_error)?;
             return Ok(store);
         }
         let _init = self.automation.delay_init.lock().unwrap();
         if let Some(store) = self.automation.delay.get() {
+            store.lock().unwrap().refresh().map_err(config_error)?;
             return Ok(store);
         }
-        let store = DelayStore::open(&self.config_dir).map_err(error)?;
+        let store = DelayStore::open(&self.config_dir).map_err(config_error)?;
         Ok(self.automation.delay.get_or_init(|| Mutex::new(store)))
     }
 
-    fn save_hunt_request(
-        &self,
-        store: &mut ConfigStore,
-        request: HuntRequest,
-    ) -> Result<HuntConfig, GatewayError> {
-        let mut config = request.config;
-        let mut starters = request.starter_delay_updates;
-        if config.starter_auto && ManagedRecipe::from_config(&config).is_none() {
-            return Err(GatewayError::new("当前物种没有可用的托管配方"));
-        }
-        // SPEC-08 / SPEC-32：托管 Delay 的 200 帧窗口在玩家主动提交时就校验，
-        // 不能等到预检才拒绝，更不能先覆盖磁盘上的合法策略。
-        for delay in config.starter_delays_by_species.values() {
-            validate_starter_policy(delay)?;
-        }
-        for delay in starters.values() {
-            validate_starter_policy(delay)?;
-        }
-        // 先校验全部策略，避免坏草稿导致此前的策略已写盘。
-        for update in &request.delay_updates {
-            if !(1..=493).contains(&update.species)
-                || (update.starter && ![387, 390, 393].contains(&update.species))
-            {
-                return Err(GatewayError::new("Delay 配置的物种无效"));
-            }
-            update.delay.strategy_config().map_err(error)?;
-            if update.starter {
-                validate_starter_policy(&update.delay)?;
-                starters.insert(update.species, update.delay.clone());
-            } else {
-                config
-                    .delays_by_species
-                    .insert(update.species, update.delay.clone());
-            }
-        }
-        let ordinary = request
-            .delay_updates
-            .iter()
-            .filter(|update| !update.starter)
-            .map(|update| (update.species, update.delay.clone()))
-            .collect::<BTreeMap<_, _>>();
-        // SPEC-9C: 全量配置与普通/托管 Delay 更新一次性提交，避免前者已写盘后
-        // 后者失败留下部分成功。方法内部在写盘前完成全部策略校验。
-        store
-            .save_hunt_with_delay_updates(config, &starters, &ordinary)
-            .map_err(error)
+    fn hunt_draft(&self, request: HuntRequest) -> Result<PendingHunt, GatewayError> {
+        let inline = request.delay_updates.is_none() && request.starter_delay_updates.is_empty();
+        let updates = request.delay_updates.into_iter().flatten().chain(
+            request
+                .starter_delay_updates
+                .into_iter()
+                .map(|(species, delay)| HuntDelayUpdate {
+                    species,
+                    delay,
+                    starter: true,
+                }),
+        );
+        self.config
+            .prepare_hunt(Some(request.config), updates, inline)
+            .map_err(config_error)
     }
 
-    fn hunt_config_wire(&self, mut config: HuntConfig) -> Result<HuntConfig, GatewayError> {
-        let species = config.target.species;
-        config.delay = self.estimate(species, false, pick_delay(&config, species, false))?;
-        // SPEC-9C / SPEC-32: 计算出的托管回退策略只用于当前响应与预检，不能写入
-        // starterDelaysBySpecies。该表只表示玩家明确保存的专属策略，否则普通策略
-        // 后续变化将无法影响托管回退结果（72 → 阈值校准 → 74 反例）。
-        if config.starter_auto {
-            let _ = self.estimate(species, true, pick_delay(&config, species, true))?;
-        }
-        Ok(config)
-    }
-
-    fn estimate(
-        &self,
-        species: u32,
-        starter: bool,
-        mut delay: HuntDelay,
-    ) -> Result<HuntDelay, GatewayError> {
-        let store = self.delay_store()?.lock().unwrap();
-        delay.next_estimate = estimate_delay(&store, &delay, species, starter)
-            .map_err(|failure| GatewayError::new(failure.to_string()))?;
-        Ok(delay)
-    }
-
-    /// 在配置事务提交前构造所有可能返回给前端的 Delay 估算，避免提交成功后才发现数学输入无效。
-    /// SPEC-9C：保存失败时内存和磁盘都不得留下本次请求的部分修改。
-    fn validate_hunt_estimates(&self, config: &HuntConfig) -> Result<(), GatewayError> {
-        self.estimate(
-            config.target.species,
-            false,
-            pick_delay(config, config.target.species, false),
-        )?;
-        if config.starter_auto {
-            self.estimate(
-                config.target.species,
-                true,
-                pick_delay(config, config.target.species, true),
-            )?;
+    fn validate_updates(pending: &PendingHunt, store: &DelayStore) -> Result<(), GatewayError> {
+        // SPEC-08：只有玩家主动修改的托管槽要求当下可用，历史值或普通回退只在启动时拦截。
+        // 客户端回显可能已过期，动态策略必须按该物种的真实托管样本核对 200 帧窗口。
+        for &species in &pending.updated_starters {
+            let policy = &pending.config().starter_delays_by_species[&species];
+            let actual = estimate_delay(store, policy, species, true).map_err(error)?;
+            validate_starter_delay(i64::from(actual)).map_err(error)?;
         }
         Ok(())
     }
 
+    fn hunt_response(
+        store: &DelayStore,
+        config: &HuntConfig,
+    ) -> Result<(Value, Value), GatewayError> {
+        let species = config.target.species;
+        if config.starter_auto && ManagedRecipe::from_config(config).is_none() {
+            return Err(GatewayError::new("当前物种没有可用的托管配方"));
+        }
+        // SPEC-9C：两张表仅表达显式策略，普通默认 100 不补表，托管回退只送预检和通知。
+        let mut response = config.clone();
+        response.delay.next_estimate =
+            estimate_delay(store, &response.delay, species, false).map_err(error)?;
+        let next = if config.starter_auto {
+            estimate_delay(store, &delay_policy(config, species, true), species, true)
+                .map_err(error)?
+        } else {
+            response.delay.next_estimate
+        };
+        Ok((
+            encode(response)?,
+            json!({"type":"delay.estimate","species":species,"nextEstimate":next,"reason":"strategy"}),
+        ))
+    }
+
     fn delay_samples(&self, request: DelayPageRequest) -> Result<Value, GatewayError> {
-        let config = self.config.hunt().map_err(error)?;
-        let delay = self.estimate(
-            request.species,
-            request.starter,
-            request
-                .delay
-                .unwrap_or_else(|| pick_delay(&config, request.species, request.starter)),
-        )?;
+        let config = self.config.hunt().map_err(config_error)?;
+        let mut delay = request
+            .delay
+            .unwrap_or_else(|| pick_delay(&config, request.species, request.starter));
         let store = self.delay_store()?.lock().unwrap();
-        let samples: Vec<_> = store
-            .mode_samples(request.species, bucket(request.starter))
-            .iter()
-            .rev()
-            .chain(
-                store
-                    .legacy_baseline(request.species)
-                    .into_iter()
-                    .flat_map(|baseline| baseline.samples.iter().rev()),
-            )
-            .collect();
-        let mut effective = 0usize;
-        let rows: Vec<_> = samples.iter().enumerate().take(request.offset.saturating_add(request.limit.unwrap_or(100).clamp(1, 500)))
-            .filter_map(|(index, sample)| {
-                let status = if sample.excluded { "excluded" }
-                else if sample.candidates.is_empty() { "empty" }
-                else if delay.strategy == DelayStrategy::Fixed { "fixed_strategy" }
-                else if sample.candidates.len() > 1 && (delay.strategy == DelayStrategy::Last || delay.multi_candidate_policy.unwrap_or_default() == MultiCandidatePolicy::Ignore) { "ambiguous" }
-                else {
-                    effective += 1;
-                    let window = if delay.strategy == DelayStrategy::Last { 1 } else { delay.window };
-                    if effective > window { "outside_window" } else { "used" }
-                };
-                (index >= request.offset).then(|| json!({"round": sample.round_number, "observedAt": sample.observed_at.as_deref().unwrap_or_default(), "candidates": sample.candidates, "excluded": sample.excluded, "status": status}))
-            }).collect();
-        Ok(json!({"rows": rows, "total": samples.len(), "delay": delay}))
+        // SPEC-09：估算和分页观察同一快照。跨页也必须扣除前页用过的有效轮次。
+        delay.next_estimate =
+            estimate_delay(&store, &delay, request.species, request.starter).map_err(error)?;
+        let (total, samples) =
+            bdsp_automation::delay::delay_samples(&store, &delay, request.species, request.starter);
+        let rows: Vec<_> = samples.skip(request.offset).take(request.limit.unwrap_or(100).clamp(1, 500))
+            .map(|(sample,status)| json!({"round":sample.round_number,"observedAt":sample.observed_at.as_deref().unwrap_or_default(),"candidates":sample.candidates,"excluded":sample.excluded,"status":status})).collect();
+        Ok(json!({"rows":rows,"total":total,"delay":delay}))
     }
 
     fn set_delay_excluded(&self, request: DelayExclusionRequest) -> Result<Value, GatewayError> {
-        let config = self.config.hunt().map_err(error)?;
+        let _edit = self.automation.edit.lock().unwrap();
+        let config = self.config.hunt().map_err(config_error)?;
         let active_mode = config.target.species == request.species && config.starter_auto;
         {
             let mut store = self.delay_store()?.lock().unwrap();
@@ -407,32 +347,38 @@ impl CoreGateway {
                 ));
             }
         }
-        self.emit_current_delay(request.species, active_mode, "excluded")?;
+        self.emit_current_delay(&config, request.species, active_mode, "excluded");
         Ok(json!({"ok": true}))
     }
 
     fn clear_delay_samples(&self, request: DelayClearRequest) -> Result<Value, GatewayError> {
-        let config = self.config.hunt().map_err(error)?;
+        let _edit = self.automation.edit.lock().unwrap();
+        let config = self.config.hunt().map_err(config_error)?;
         self.delay_store()?
             .lock()
             .unwrap()
             .clear_species_samples(request.species)
             .map_err(error)?;
         let active_mode = config.target.species == request.species && config.starter_auto;
-        self.emit_current_delay(request.species, active_mode, "cleared")?;
+        self.emit_current_delay(&config, request.species, active_mode, "cleared");
         Ok(json!({"ok": true}))
     }
 
-    fn emit_current_delay(
-        &self,
-        species: u32,
-        starter: bool,
-        reason: &str,
-    ) -> Result<(), GatewayError> {
-        let config = self.config.hunt().map_err(error)?;
-        let delay = self.estimate(species, starter, pick_delay(&config, species, starter))?;
-        self.emit(json!({"type": "delay.estimate", "species": species, "nextEstimate": delay.next_estimate, "reason": reason}));
-        Ok(())
+    fn emit_current_delay(&self, config: &HuntConfig, species: u32, starter: bool, reason: &str) {
+        // SPEC-9C：排除或清空已原子提交，旁路通知失败只能记日志，不能诱导玩家重复提交。
+        let result = self.delay_store().and_then(|store| {
+            estimate_delay(
+                &store.lock().unwrap(),
+                &delay_policy(config, species, starter),
+                species,
+                starter,
+            )
+            .map_err(error)
+        });
+        match result {
+            Ok(next)=>self.emit(json!({"type":"delay.estimate","species":species,"nextEstimate":next,"reason":reason})),
+            Err(e)=>{self.logs.publish(LogMessage::new(wall_ms(),LogLevel::Warn,"app",format!("样本已保存，刷新 Delay 估算失败：{e}")));}
+        }
     }
 
     fn automation_devices(&self) -> PreflightDevices {
@@ -548,16 +494,15 @@ impl CoreGateway {
 
     fn hunt_preflight_route(
         &self,
-        mut payload: HuntRequest,
+        payload: HuntRequest,
         start: bool,
     ) -> Result<Value, GatewayError> {
         let _edit = self.automation.edit.lock().unwrap();
-        let saved = self.config.hunt().map_err(error)?;
-        merge_delay_draft(&saved, &mut payload);
-        let effective = effective_hunt_config(payload.config.clone());
-        let config = &effective;
         let devices = self.automation_devices();
         let request = payload.correlation.request(devices.generation);
+        let pending = self.hunt_draft(payload)?;
+        let effective = effective_hunt_config(pending.config().clone());
+        let config = &effective;
         // SPEC-08 / SPEC-32：托管开关和物种注册必须成对解析，未知物种直接拒绝，
         // 不能先按自定义流程准备素材后再由预检间接拦截。
         let managed_recipe = if config.starter_auto {
@@ -610,18 +555,22 @@ impl CoreGateway {
         } else {
             self.freeze_hunt_scripts(config)
         };
+        let delay = {
+            let store = self.delay_store()?.lock().unwrap();
+            if start {
+                Self::validate_updates(&pending, &store)?;
+            }
+            let mut delay = delay_policy(config, config.target.species, managed);
+            delay.next_estimate =
+                estimate_delay(&store, &delay, config.target.species, managed).map_err(error)?;
+            delay
+        };
         let assets = HuntAssets {
             scripts,
             script_errors,
             seed: self.freeze_seed(seed_id).ok(),
             transition: transition_id.and_then(|id| self.freeze_seed(id).ok()),
-            delay: self
-                .estimate(
-                    config.target.species,
-                    managed,
-                    pick_delay(config, config.target.species, config.starter_auto),
-                )
-                .ok(),
+            delay: Some(delay),
             regions: self.hunt_regions(devices.video_size)?,
             existing_seed: existing_seed(config),
         };
@@ -715,10 +664,8 @@ impl CoreGateway {
             started_at: wall_ms(),
         };
         let prepared = (|| {
-            let committed =
-                self.save_hunt_request(&mut ConfigStore::new(&self.config_dir), payload)?;
             let rounds = StoreRoundConfigProvider::new(&self.config, self.delay_store()?);
-            let first_round = rounds.freeze_first_round(&committed).map_err(error)?;
+            let first_round = rounds.freeze_first_round(config).map_err(error)?;
             let prepared = HuntPreparation {
                 scripts: assets.scripts,
                 seed: assets
@@ -733,7 +680,7 @@ impl CoreGateway {
                 controller_generation: devices.generation.controller,
                 ocr_regions: assets.regions,
             };
-            HuntRunFrozen::new(&effective_hunt_config(committed), prepared).map_err(error)
+            HuntRunFrozen::new(config, prepared).map_err(error)
         })();
         match prepared {
             Ok(frozen) => self.launch_automation(
@@ -741,6 +688,7 @@ impl CoreGateway {
                 devices.generation,
                 controller,
                 info,
+                Some(pending),
                 move |gateway, context| {
                     let store = gateway.delay_store().map_err(WorkflowFailure::script)?;
                     let provider = StoreRoundConfigProvider::new(&gateway.config, store);
@@ -820,6 +768,7 @@ impl CoreGateway {
                 devices.generation,
                 controller,
                 info,
+                None,
                 move |_, context| TidRunner.run(context, &frozen).map(|_| ()),
             ),
             Err(err) => {
@@ -905,6 +854,7 @@ impl CoreGateway {
         generation: DeviceGeneration,
         controller: ControllerPort,
         info: RunInfo,
+        pending: Option<PendingHunt>,
         run: impl FnOnce(&CoreGateway, &AutomationContext<'_>) -> Result<(), WorkflowFailure>
         + Send
         + 'static,
@@ -938,7 +888,8 @@ impl CoreGateway {
                 ocr: gateway.ocr.as_ref(),
                 ledger: &gateway.ledger,
                 sink: &gateway,
-                sleeper: None,
+                // SPEC-03: 回放需在业务建立等待期限后推进虚拟时钟。正式宿主保留原可取消等待。
+                sleeper: gateway.automation_sleeper.as_deref(),
             };
             match catch_unwind(AssertUnwindSafe(|| run(&gateway, &context))) {
                 Ok(Ok(())) => {}
@@ -955,6 +906,16 @@ impl CoreGateway {
             self.drain_automation_permit(&permit);
             self.sync_activity();
             return Err(err);
+        }
+        // SPEC-LOCK / SPEC-9C：租约、首轮冻结与工作线程均成功后才落盘；提交失败关闭闸门，
+        // 工作线程不发按键、不发布 Preparing，准入许可在返回前排空。
+        if let Some(pending) = pending
+            && let Err(err) = pending.commit()
+        {
+            drop(begin);
+            self.drain_automation_permit(&permit);
+            self.sync_activity();
+            return Err(error(err));
         }
         {
             let mut active = self.automation.active.lock().unwrap();
@@ -1085,11 +1046,14 @@ impl CoreGateway {
     }
 }
 
-fn validate_starter_policy(delay: &HuntDelay) -> Result<(), GatewayError> {
-    validate_starter_delay(i64::from(delay.base))
-        .map_err(|failure| GatewayError::new(failure.message.clone()))?;
-    validate_starter_delay(i64::from(delay.next_estimate))
-        .map_err(|failure| GatewayError::new(failure.message))
+fn decode_hunt(payload: Value) -> Result<HuntRequest, GatewayError> {
+    // SPEC-9C：显式空数组表示没有编辑，null 和混用的单项载荷均不能当成缺省兼容请求。
+    if payload.get("delayUpdate").is_some()
+        || payload.get("delayUpdates").is_some_and(|u| !u.is_array())
+    {
+        return Err(GatewayError::new("定点 Delay 更新格式无效"));
+    }
+    decode(payload).map_err(config_payload_error)
 }
 
 fn error(cause: impl std::fmt::Display) -> GatewayError {
@@ -1154,30 +1118,6 @@ fn bucket(starter: bool) -> &'static str {
 
 fn pick_delay(config: &HuntConfig, species: u32, starter: bool) -> HuntDelay {
     delay_policy(config, species, starter)
-}
-
-fn merge_delay_draft(saved: &HuntConfig, request: &mut HuntRequest) {
-    // 已保存的策略优先于页面里的旧副本，只有显式草稿更新可以覆盖。
-    request
-        .config
-        .delays_by_species
-        .extend(saved.delays_by_species.clone());
-    request
-        .config
-        .starter_delays_by_species
-        .extend(saved.starter_delays_by_species.clone());
-    request
-        .config
-        .starter_delays_by_species
-        .extend(request.starter_delay_updates.clone());
-    for update in &request.delay_updates {
-        let table = if update.starter {
-            &mut request.config.starter_delays_by_species
-        } else {
-            &mut request.config.delays_by_species
-        };
-        table.insert(update.species, update.delay.clone());
-    }
 }
 
 fn existing_seed(config: &HuntConfig) -> Option<(SeedPair64, u64)> {
