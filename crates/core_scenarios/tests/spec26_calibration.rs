@@ -19,7 +19,11 @@ fn managed_starter_freezes_the_applied_threshold_on_launch() {
     let samples: Value =
         serde_json::from_str(include_str!("fixtures/shiny-calibration.json")).unwrap();
     let sample = &samples[1];
-    let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+    let mut file = std::path::PathBuf::new();
+    let mut replay = Replay::new(
+        |_, _, _| String::new(),
+        |options| file = options.config_dir.join("automation/hunt.json"),
+    );
     // 普通模板快照已释放，发布新帧作为托管模板的明确来源。
     replay.frame(2, 0);
     let snapshot = replay.request("devices.captureSnapshot", json!({}));
@@ -55,13 +59,67 @@ fn managed_starter_freezes_the_applied_threshold_on_launch() {
         saved["shinyThresholdSec"].as_f64(),
         sample["after"]["shinyThresholdSec"].as_f64()
     );
+    // SPEC-08 / SPEC-LOCK：错误的模板和脚本路径不应替代托管配方随包资源。
+    let mut draft = saved.clone();
+    draft["seedConfigId"] = json!("missing.json");
+    draft["scripts"] =
+        json!({"seed":"missing.ecs","reverse":"missing.ecs","transition":"missing.ecs"});
+    let before = std::fs::read(&file).unwrap();
+    for species in [387, 390, 393] {
+        draft["target"]["species"] = json!(species);
+        for (start, permitted) in [("capture", true), ("script", true), ("correction", false)] {
+            draft["start"] = json!(start);
+            let response = replay.request("hunt.preflight", json!({"config":draft}));
+            let items = response["items"].as_array().unwrap();
+            for id in ["target", "starterScripts", "seedConfig", "reverse", "delay"] {
+                let row = items.iter().find(|i| i["id"] == id).unwrap();
+                assert_eq!(row["status"], "ok", "{species} {start} {row}");
+            }
+            let params = items.iter().find(|i| i["id"] == "parameters").unwrap();
+            assert_eq!(params["status"] == "ok", permitted);
+            if !permitted {
+                assert!(
+                    replay
+                        .core
+                        .request("hunt.start", json!({"config":draft}))
+                        .is_err()
+                );
+            }
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+        }
+    }
+    // SPEC-9C：模拟启动最后一步 Windows 不允许替换已有文件。失败必须释放准入，随后能正常启动。
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked = std::fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&file)
+            .unwrap();
+        draft["start"] = json!("capture");
+        let err = replay
+            .core
+            .request("hunt.start", json!({"config":draft}))
+            .unwrap_err();
+        assert_ne!(err.code.as_deref(), Some("PREFLIGHT_BLOCKED"), "{err}");
+        drop(locked);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert_eq!(replay.request("hunt.getConfig", json!({})), saved);
+    }
     let started = replay.request("hunt.start", json!({"config":saved}));
+    assert_eq!(started["config"], saved);
     let round = replay.event("round.started", |event| {
         event["summary"]["runId"] == started["runId"]
     });
     assert_eq!(
         round["summary"]["frozen"]["shinyThresholdSec"].as_f64(),
         sample["after"]["starterShinyThresholdSec"].as_f64()
+    );
+    assert_eq!(round["summary"]["frozen"]["delay"], 66);
+    assert_eq!(
+        replay.request("hunt.getConfig", json!({}))["starterDelaysBySpecies"],
+        json!({})
     );
     replay.request("task.stop", json!({"runId":started["runId"]}));
     replay.event("run.stopped", |event| {

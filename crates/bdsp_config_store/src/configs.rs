@@ -414,6 +414,10 @@ impl HuntConfig {
 
     fn validate(&self) -> Result<(), StoreError> {
         validate_hunt_species(self.target.species, false)?;
+        // SPEC-08 / SPEC-9C：连目标本身也必须符合当前托管格式，不能用下一次正常保存掩盖旧文件中的非法目标。
+        if self.starter_auto && !STARTER_SPECIES.contains(&self.target.species) {
+            return Err(invalid("当前物种没有可用的托管配方"));
+        }
         // SPEC-9C：顶层普通设置和两张物种表分别验证，不能让合法表项遮住损坏的草稿。
         if self.extra.contains_key("starterDelay") {
             return Err(invalid("已退役的 starterDelay 不能与现行配置混用。"));

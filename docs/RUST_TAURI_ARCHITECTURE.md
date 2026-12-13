@@ -314,9 +314,12 @@ flowchart TD
 
 1. **声明式配方驱动（`HuntRecipe`）**：
    - `HuntRecipe::Custom`：编排用户配置的测种、过帧、过场重测、撞闪、逃跑/重开 `.ecs` 脚本；
-   - `HuntRecipe::Managed(ManagedRecipe::Starter { species })`：当前生产入口已由 `ManagedRecipeSpec` 解析并驱动御三家专属的固定测种/重开脚本、OCR 区域、起始帧、Delay 桶、准备时间和选球动作。`ManagedRecipe` 在 `starter.rs` 集中注册 `387 / 390 / 393` 入口，公共 `HuntRunner` 只消费配方能力并将托管动作委托给配方。采用**独立 `DialogObserver` 观察协程（HSV 白底对话框提取 + 简繁锚点词 `怎么回事 / 想还+博士 / 搞什么 / 要选哪`）与主协程 Project_Xs 时钟严格解耦**的设计，确保 OCR 推理耗时绝不阻塞两次关键时钟定拍按 `A`；启动前校验固定 `200` 帧窗口下的 `delay` 合法上界。后续新增托管物种时，在 `starter.rs` 注册配方并提供其资源、动作和判定能力，再在 Gateway 的配方资源目录接入素材，公共运行器无需增加物种分支。
+   - `HuntRecipe::resolve` 从当前开关与图鉴号解析 `Custom` 或 `Managed(ManagedRecipe::Starter { species })`。未注册物种不能开启托管。`ManagedRecipe::spec` 绑定 Seed 文件及种类、内置脚本槽与源码、OCR 需求、任务类型、样本桶、准备时间、动作阶段和测种交接参数。Gateway 的 `hunt_preflight_route` 只改运行副本中的同步与逃跑选项，按声明冻结资源。`hunt_checker` 和 `HuntRunFrozen::new` 分别校验入口、模板、脚本与 Delay。直接捕获允许当前画面起步，后续重开仍需要测种脚本（`SPEC-10`）。
+   - `StoreRoundConfigProvider` 选择显式策略并按模式借用样本。`HuntRunner` 共用测种、候选、校正、租约和轮次循环。`ManagedRecipe::anchor` 接管交接相位，`trigger` 核算可达性，`run` 通过 `StarterRecipe` 驱动选球与两拍，`recovery` 区分错过时机与未知停机。`Judgment::for_species` 同时服务托管和自定义脚本，选取简繁关键词、第二段战斗按钮框与停机码。独立 `DialogObserver` 在动作线程外做 HSV 和 OCR 观察，两个归零点不等待慢识别。
+   - 增加另一种托管定点时，在 `bdsp_automation` 增加真实动作模块、物种注册及资源声明，提供对应的起点、时钟、可达性、动作、判定及恢复规则。按需要补充 Seed 种类、模板与 OCR 区域、`data/` 脚本和打包映射。当前 `starterAuto`、`starterDelaysBySpecies`、`starter` 桶和 `TaskKind::Starter` 专指御三家，新模式若需要独立存储或展示，需同步扩展 `bdsp_config_store`、账本、Gateway/React 契约和选择入口。增加真实预检、按键和失败回放，沿用公共 `HuntRunner` 和独立 `TidRunner`。当前只注册 387、390、393。
    - 两段倒计时任一归零时，已迟到超过 `150 ms` 就放弃本轮选球。回放同时覆盖准点按键和超时跳过。[御三家两段定拍的归档实现](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/automation/auto_rng/starter_flow.py#L277)
-   - NPC=1 时从 `Adv=1` 交接，每眨推进 2 帧。在实际触发时间上检验 `19.190 s` 准备余量（`SPEC-08`）。
+   - NPC=1 时从 `Adv=1` 交接，每眨推进 2 帧。实际可用时间必须严格大于 `19.190 s`（`SPEC-08`）。
+   - `ConfigStore::prepare_hunt` 校验当前文件和原始草稿，按物种与模式合并显式更新。保存完成估算与回执构造后才 `PendingHunt::commit`。启动还要通过准入、首轮冻结、接管和工作线程创建，提交失败时关闭工作线程闸门并释放许可。反查在 `DelayStore::append_checked` 的候选快照上构造回执，校验失败不推进样本轮号。
 2. **双层参数冻结契约（Two-Level Immutability）**：
    - **任务级冻结（`RunFrozen`）**：物种、玩家存档档案（`BD`/`SP`/`BDSP` 与 16 位 `TID`/`SID`，旧配置默认 `BDSP / 12345 / 54321`，见 `SPEC-32`）、配方/脚本、测种与过场配置、启动入口（`从测种脚本开始 / 从捕获 Seed 开始 / 从校正开始`）在启动瞬间拍快照锁定，运行期间修改界面草稿绝不干扰当前运行；
    - **轮次级冻结（`RoundFrozen`）**：每轮开局读取最新 **`TargetFilter[]`（多组目标筛选条件）** 与 **`DelayStrategy`（延迟策略）**，锁定本轮目标搜索条件与整数 `Delay`；运行中用户在界面微调筛选条件或 Delay 策略，本轮保持稳定不跳变，安全地从**下一轮**生效。

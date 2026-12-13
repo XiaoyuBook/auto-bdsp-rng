@@ -254,6 +254,27 @@ impl DelayStore {
         observed_at: Option<String>,
         excluded: bool,
     ) -> Result<DelaySample, StoreError> {
+        self.append_checked(
+            species,
+            mode,
+            candidates,
+            observed_at,
+            excluded,
+            |_, sample| Ok(sample.clone()),
+        )
+    }
+
+    /// SPEC-9C：用归一化后的候选帧和轮号预计算本轮回执。校验器只读候选库，
+    /// 回执或原子替换失败均不发布新历史。普通追加和反查估算共用同一提交点。
+    pub fn append_checked<T>(
+        &mut self,
+        species: u32,
+        mode: &str,
+        candidates: Vec<u32>,
+        observed_at: Option<String>,
+        excluded: bool,
+        check: impl FnOnce(&Self, &DelaySample) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         validate_species(species)?;
         validate_mode(species, mode)?;
         self.refresh()?;
@@ -277,8 +298,14 @@ impl DelayStore {
             .entry(mode.to_owned())
             .or_default()
             .push(sample.clone());
-        self.commit(next)?;
-        Ok(sample)
+        let pending = Self {
+            path: self.path.clone(),
+            stamp: self.stamp,
+            document: next,
+        };
+        let result = check(&pending, &sample)?;
+        self.commit(pending.document)?;
+        Ok(result)
     }
 
     /// 更新指定物种与模式桶内某轮新样本的排除标记并原子落盘。

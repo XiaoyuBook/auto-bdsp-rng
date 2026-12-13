@@ -101,6 +101,10 @@ fn invalid_documents_cannot_be_hidden_or_replaced_by_any_entry() {
         "483",
         "ordinary",
         "shadow",
+        "managed_target",
+        "invalid_strategy",
+        "legacy_strategy",
+        "legacy_round",
         "retired",
         "hunt_json",
         "version",
@@ -123,6 +127,20 @@ fn invalid_documents_cannot_be_hidden_or_replaced_by_any_entry() {
         match case {
             "483" => stored["starterDelaysBySpecies"]["483"] = policy(72),
             "ordinary" => stored["delaysBySpecies"]["494"] = policy(77),
+            "managed_target" => {
+                stored["target"]["species"] = json!(483);
+                stored["starterAuto"] = json!(true);
+            }
+            "invalid_strategy" => {
+                stored["delaysBySpecies"]["387"] = policy(77);
+                stored["delaysBySpecies"]["387"]["strategy"] = json!("damaged");
+            }
+            "legacy_strategy" => {
+                doc["legacy_baselines"]["387"] = json!({"config":{"window_size":0},"samples":[]})
+            }
+            "legacy_round" => {
+                doc["legacy_baselines"]["387"] = json!({"config":{},"samples":[{"candidates":[71],"round_number":0,"excluded":false}]})
+            }
             "shadow" => {
                 stored["delaysBySpecies"]["387"] = policy(72);
                 stored["delay"]["window"] = json!(0);
@@ -373,5 +391,31 @@ fn denied_atomic_replace_preserves_cached_and_persisted_values() {
                 .unwrap()["rows"][0]["excluded"],
             false
         );
+    }
+}
+
+#[test]
+fn corrupt_config_during_reverse_does_not_append_a_failed_round() {
+    // SPEC-9C：反查保存前配置损坏时，不能一边向玩家报告失败，一边推进校准库轮号。
+    for starter in [false, true] {
+        for broken in ["{", r#"{"starterDelay":{}}"#] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut samples = DelayStore::open(root).unwrap();
+            let mode = if starter { "starter" } else { "normal" };
+            samples.append(387, mode, vec![72], None, false).unwrap();
+            let file = root.join("automation/delay-samples-v1.json");
+            let before = fs::read(&file).unwrap();
+            fs::write(root.join("automation/hunt.json"), broken).unwrap();
+            let cfg = ConfigStore::new(root);
+            let store = Mutex::new(samples);
+            assert!(
+                StoreRoundConfigProvider::new(&cfg, &store)
+                    .record_delay_sample(387, starter, vec![74])
+                    .is_err()
+            );
+            assert_eq!(store.lock().unwrap().mode_samples(387, mode).len(), 1);
+            assert_eq!(fs::read(&file).unwrap(), before);
+        }
     }
 }

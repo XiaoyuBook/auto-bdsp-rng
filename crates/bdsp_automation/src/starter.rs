@@ -16,13 +16,16 @@ use bdsp_actions::{
         pixel::{Connectivity, HsvRange, Rect, RgbaImage, connected_components},
     },
 };
-use bdsp_ledger::{Phase, RoundKey, StopCode};
+use bdsp_ledger::{Phase, RoundKey, RoundOutcome, StopCode, TaskKind};
 use bdsp_rng::{
-    blink::TRACKING_PERIOD_SEC,
+    blink::{AdvAnchor, AdvanceMode, TRACKING_PERIOD_SEC},
     prng::{SeedPair64, Xorshift128},
 };
 
-use bdsp_config_store::configs::HuntConfig;
+use bdsp_config_store::{
+    configs::{HuntConfig, HuntDelay, STARTER_SPECIES, StartPoint},
+    seed_config::{STARTER_ID, SeedKind},
+};
 
 use crate::ports::{AutomationContext, WorkflowFailure};
 
@@ -33,144 +36,229 @@ pub enum ManagedRecipe {
     Starter { species: u16 },
 }
 
-/// 已解析的托管配方规格。规格集中维护入口、资源和时序约束，公共运行器只消费能力。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// 托管入口的只读资源与时序。预检、冻结和执行都使用同一份声明。
 pub struct ManagedRecipeSpec {
-    pub recipe: ManagedRecipe,
+    /// 账本及测种广播的任务类型。
+    pub kind: TaskKind,
+    /// 内置模板的文件名和预期类型；仍允许玩家标定对应模板。
+    pub seed: (&'static str, SeedKind),
+    /// 随包脚本所在的只读资源目录。
+    pub resource_dir: &'static str,
+    /// 必需的脚本槽与随包源码，绝不由用户同名脚本覆盖。
+    pub scripts: &'static [(&'static str, &'static str)],
+    /// 入口是否需要对话 OCR 和反查双页区域。
+    pub requires_ocr: bool,
+    pub requires_summary: bool,
+    /// 预检中展示的内置资源检查项和名称。
+    pub script_check: (&'static str, &'static str),
+    /// 新样本的模式桶，旧基线仍按物种共享。
+    pub delay_bucket: &'static str,
+    /// 无任何显式策略时的基准帧数。
+    pub default_delay: u32,
+    /// 测种交接的初始推进与跟踪 NPC 数量。
+    pub initial_adv: u64,
+    pub tracking_npc: u8,
+    /// 目标必须严格留出的对话准备时间，单位毫秒。
+    pub preparation_ms: u64,
+    /// 撞闪动作的起始阶段与用户可见标题。
+    pub action: (Phase, &'static str),
+}
+
+impl ManagedRecipeSpec {
+    /// SPEC-10：捕获入口可在没有重开脚本的情况下完成首轮，无脚本时公共循环禁止重开。
+    pub(crate) fn requires_slot(&self, slot: &str, start: StartPoint) -> bool {
+        slot != "seed" || start == StartPoint::Script
+    }
+}
+
+static STARTER_SPEC: ManagedRecipeSpec = ManagedRecipeSpec {
+    kind: TaskKind::Starter,
+    seed: (STARTER_ID, SeedKind::Starter),
+    resource_dir: "bdsp-starter",
+    scripts: &[
+        ("seed", include_str!("../../../data/bdsp-starter/seed.ecs")),
+        (
+            "reverse",
+            include_str!("../../../data/bdsp-starter/reverse.ecs"),
+        ),
+    ],
+    requires_ocr: true,
+    requires_summary: true,
+    script_check: ("starterScripts", "御三家脚本"),
+    delay_bucket: "starter",
+    default_delay: 66,
+    initial_adv: STARTER_INITIAL_ADV,
+    tracking_npc: 1,
+    preparation_ms: STARTER_PREPARATION_MS,
+    action: (Phase::StarterDialog, "御三家对话推进"),
+};
+
+/// SPEC-12：对话由目标物种决定，自定义脚本也必须沿用同一关键词、战斗框和停机码。
+#[derive(Clone, Copy)]
+pub(crate) struct Judgment {
+    pub first: &'static [&'static str],
+    pub second: &'static [&'static str],
+    pub battle: bool,
+    pub shiny: StopCode,
+    pub unknown: StopCode,
+}
+
+impl Judgment {
+    pub(crate) fn for_species(species: u16) -> Self {
+        match ManagedRecipe::from_species(u32::from(species)) {
+            Some(ManagedRecipe::Starter { .. }) => Self {
+                first: &["去吧", "上吧"],
+                second: &["战斗", "戰鬥"],
+                battle: true,
+                shiny: StopCode::StarterShiny,
+                unknown: StopCode::StarterUnknown,
+            },
+            None => Self {
+                first: &["出现了！"],
+                second: &["去吧", "上吧"],
+                battle: false,
+                shiny: StopCode::ShinyFound,
+                unknown: StopCode::Completed,
+            },
+        }
+    }
+    pub(crate) fn keywords(self, stage: DialogStage) -> &'static [&'static str] {
+        match stage {
+            DialogStage::First => self.first,
+            DialogStage::Second => self.second,
+        }
+    }
 }
 
 impl ManagedRecipe {
-    /// 从提交配置解析托管模式。未来新增配方只需在此处注册物种入口。
-    pub fn from_config(config: &HuntConfig) -> Option<Self> {
-        config
-            .starter_auto
-            .then(|| Self::from_species(config.target.species))
-            .flatten()
-    }
-
-    /// 返回物种对应的托管配方。
+    /// 按全国图鉴号解析，未注册物种没有托管入口。
     pub fn from_species(species: u32) -> Option<Self> {
-        matches!(species, 387 | 390 | 393).then_some(Self::Starter {
+        STARTER_SPECIES.contains(&species).then_some(Self::Starter {
             species: species as u16,
         })
     }
 
-    pub fn spec(self) -> ManagedRecipeSpec {
-        ManagedRecipeSpec { recipe: self }
-    }
-
-    pub fn species(self) -> u16 {
+    /// 返回当前配方的固定资源与交接时序，运行期间不重新读取配置。
+    pub fn spec(self) -> &'static ManagedRecipeSpec {
         match self {
-            Self::Starter { species } => species,
+            Self::Starter { .. } => &STARTER_SPEC,
         }
     }
 
-    pub fn requires_new_seed(self) -> bool {
+    /// SPEC-08：旧 Seed 校正没有博士对话的物理起点，只能从测种脚本或现场捕获进入。
+    pub fn allows_start(self, start: StartPoint) -> bool {
         match self {
-            Self::Starter { .. } => true,
+            Self::Starter { .. } => matches!(start, StartPoint::Capture | StartPoint::Script),
         }
     }
 
-    pub fn uses_builtin_scripts(self) -> bool {
+    /// SPEC-08：按本轮实测估值（帧）校验可用窗口，失败禁止启动或发键。
+    pub fn validate_delay(self, delay: i64) -> Result<(), WorkflowFailure> {
         match self {
-            Self::Starter { .. } => true,
+            Self::Starter { .. } => validate_starter_delay(delay),
         }
     }
 
-    pub fn delay_bucket(self) -> &'static str {
+    /// 普通页面的同步、逃跑偏好只在运行快照中停用，不能回写覆盖玩家选择。
+    pub fn configure(self, config: &mut HuntConfig) {
         match self {
-            Self::Starter { .. } => "starter",
+            Self::Starter { .. } => {
+                config.sync_mode = "off".into();
+                config.escape_continue = false;
+            }
         }
     }
 
-    /// 托管流程的初始推进锚点。公共运行器通过配方读取，避免把御三家常量散落在流程分支。
-    /// SPEC-08：御三家从 Adv=1 的新测种交接开始，保留物理测种的首拍相位。
-    pub fn initial_adv(self) -> u64 {
+    pub(crate) fn policy(self, config: &HuntConfig, ordinary: Option<&HuntDelay>) -> HuntDelay {
+        // SPEC-9C：托管回退每轮重算；显式普通 100 也不能改成 66。
         match self {
-            Self::Starter { .. } => STARTER_INITIAL_ADV,
+            Self::Starter { species } => config
+                .starter_delays_by_species
+                .get(&u32::from(species))
+                .or(ordinary)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let base = self.spec().default_delay;
+                    HuntDelay {
+                        base,
+                        next_estimate: base,
+                        ..HuntDelay::default()
+                    }
+                }),
         }
     }
 
-    /// 物种特有的对话判定关键词由配方提供，确保自定义脚本模式仍使用普通关键词。
-    /// SPEC-12：不同托管物种可以独立注册判定文本，不改公共判闪流程。
-    pub fn shiny_keywords(self, stage: DialogStage) -> &'static [&'static str] {
-        match (self, stage) {
-            (Self::Starter { .. }, DialogStage::Second) => &["战斗", "戰鬥"],
-            (Self::Starter { .. }, DialogStage::First) => &["去吧", "上吧"],
+    pub(crate) fn anchor(self, measured: AdvAnchor) -> AdvAnchor {
+        // SPEC-08：保留交接状态和单调时刻，按第一拍相位设置推进与 NPC 模型。
+        let spec = self.spec();
+        AdvAnchor {
+            advances: spec.initial_adv,
+            mode: AdvanceMode::Tracking {
+                npc: spec.tracking_npc,
+            },
+            ..measured
         }
     }
 
-    /// 按物种注册表提供判闪关键词。自定义脚本刷御三家时仍沿用物种对话文本，
-    /// 但不会因此启用托管的战斗区域和内置动作。
-    pub fn keywords_for_species(species: u16, stage: DialogStage) -> &'static [&'static str] {
-        Self::from_species(u32::from(species))
-            .map(|recipe| recipe.shiny_keywords(stage))
-            .unwrap_or_else(|| match stage {
-                DialogStage::First => &["出现了！"],
-                DialogStage::Second => &["去吧", "上吧"],
-            })
-    }
-}
-
-impl ManagedRecipeSpec {
-    pub fn species(self) -> u16 {
-        self.recipe.species()
-    }
-
-    /// SPEC-08：托管模式固定 19.190 秒严格准备余量。
-    pub fn preparation_ms(self) -> u64 {
-        match self.recipe {
-            ManagedRecipe::Starter { .. } => STARTER_PREPARATION_MS,
+    pub(crate) fn trigger(self, anchor: &AdvAnchor, adv: u64, now_sec: f64) -> Option<u64> {
+        // SPEC-08：先按单调秒核对严格准备余量，不把时间取整为帧。
+        match self {
+            Self::Starter { .. } => {
+                let adv = u32::try_from(adv).ok()?;
+                target_is_reachable_with_preparation(
+                    &StarterSeed::from(anchor),
+                    adv,
+                    now_sec,
+                    self.spec().preparation_ms,
+                )
+                .then(|| u64::from(adv - TIMELINE_BUFFER))
+            }
         }
     }
 
-    pub fn supports_species(self, species: u16) -> bool {
-        self.species() == species
+    /// SPEC-08：迟到可按循环规则重开，对话未知必须保留现场。其余故障交公共保护。
+    pub(crate) fn recovery(self, code: StopCode) -> Option<(RoundOutcome, &'static str, bool)> {
+        match (self, code) {
+            (Self::Starter { .. }, StopCode::MissedTrigger) => {
+                Some((RoundOutcome::StarterMissed, "错过御三家选择时机", true))
+            }
+            (Self::Starter { .. }, StopCode::StarterUnknown) => {
+                Some((RoundOutcome::Unknown, "御三家流程需要人工确认", false))
+            }
+            _ => None,
+        }
     }
 
-    /// 配方声明的初始推进锚点，供 HuntRunner 的真实运行路径消费。
-    pub fn initial_adv(self) -> u64 {
-        self.recipe.initial_adv()
-    }
-
-    /// 配方声明的样本桶，供运行时和预检统一选择 normal/starter。
-    pub fn delay_bucket(self) -> &'static str {
-        self.recipe.delay_bucket()
-    }
-
-    /// 配方是否要求新测种入口。
-    pub fn requires_new_seed(self) -> bool {
-        self.recipe.requires_new_seed()
-    }
-
-    /// 配方是否使用内置脚本资源。
-    pub fn uses_builtin_scripts(self) -> bool {
-        self.recipe.uses_builtin_scripts()
-    }
-
-    /// 配方提供物种特有的判闪关键词。
-    pub fn shiny_keywords(self, stage: DialogStage) -> &'static [&'static str] {
-        self.recipe.shiny_keywords(stage)
-    }
-
-    /// 按配方声明的准备余量判断目标是否仍可达，生产运行器不直接依赖御三家常量。
-    pub fn target_is_reachable(self, seed: &StarterSeed, target_adv: u32, now_sec: f64) -> bool {
-        target_is_reachable_with_preparation(seed, target_adv, now_sec, self.preparation_ms())
-    }
-
-    /// 托管动作由配方自行创建，公共 HuntRunner 只负责传入冻结的时钟与目标。
-    /// SPEC-08：物种选球位置、两段定拍和 OCR 观察保持在配方实现内。
     pub(crate) fn run(
         self,
         ctx: &AutomationContext<'_>,
         key: &RoundKey,
-        seed: StarterSeed,
-        target_adv: u32,
+        anchor: &AdvAnchor,
+        target_adv: u64,
         delay: i64,
         start_judgment: &mut dyn FnMut(),
     ) -> Result<(), WorkflowFailure> {
-        let recipe = StarterRecipe::new(self.species(), delay)?;
-        recipe.run_with_confirm_hook(ctx, key, seed, target_adv, start_judgment)
+        // SPEC-08：动作实现独占选球位置、两段精准定拍和独立 OCR 观察线程。
+        match self {
+            Self::Starter { species } => StarterRecipe::new(species, delay)?.run_with_confirm_hook(
+                ctx,
+                key,
+                StarterSeed::from(anchor),
+                u32::try_from(target_adv).map_err(WorkflowFailure::script)?,
+                start_judgment,
+            ),
+        }
+    }
+}
+
+impl From<&AdvAnchor> for StarterSeed {
+    fn from(anchor: &AdvAnchor) -> Self {
+        Self {
+            seed: SeedPair64::from(anchor.state),
+            base_adv: anchor.advances,
+            measured_at_sec: anchor.measured_at_sec,
+            menu_close: false,
+        }
     }
 }
 
@@ -1027,9 +1115,12 @@ mod tests {
         assert_eq!(ManagedRecipe::from_species(386), None);
         assert_eq!(ManagedRecipe::from_species(394), None);
         let recipe = ManagedRecipe::Starter { species: 387 };
-        assert_eq!(recipe.spec().preparation_ms(), 19_190);
-        assert_eq!(recipe.delay_bucket(), "starter");
-        assert!(recipe.requires_new_seed());
+        assert_eq!(recipe.spec().preparation_ms, 19_190);
+        assert_eq!(recipe.spec().delay_bucket, "starter");
+        assert!(!recipe.allows_start(StartPoint::Correction));
+        assert!(
+            recipe.allows_start(StartPoint::Script) && recipe.allows_start(StartPoint::Capture)
+        );
     }
 
     const SEED: StarterSeed = StarterSeed {

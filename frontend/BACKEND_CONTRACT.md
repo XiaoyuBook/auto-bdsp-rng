@@ -106,6 +106,7 @@ interface Backend {
 - 配置页向 `hunt.preflight`、`hunt.saveConfig` 传 `{ config, delayUpdates }`。每条更新为 `{ species, starter, delay }`，同一物种和模式只能出现一次。判闪校准传 `delayUpdates: []`。兼容 `starterDelayUpdates` 物种表，未传列表时允许当前物种首次填入专属槽。运行页单项 `hunt.saveConfig { delayUpdate }` 不得混用全量载荷。
 - `delaysBySpecies` 和 `starterDelaysBySpecies` 只存显式策略。普通缺省 100 帧，托管依次使用专属、同物种普通、66 帧。显式普通 100 也会参与回退，此时托管无法启动。`delay` 回显普通值，界面从预检 `items` 中 `id=delay` 的 `delay.nextEstimate` 读取实际估算。提交专属策略按托管样本重算，必须在 0–77 帧内。只在下一轮刷新冻结值。
 - `hunt.delaySamples { species, starter, offset, limit, delay? }` 按最新轮优先分页，`delay` 可传弹窗草稿。`hunt.setDelaySampleExcluded { species, starter, round, excluded }` 仅编辑当前桶，旧调用省略 `starter` 时按唯一匹配桶或已保存模式选择。`hunt.clearDelaySamples { species }` 清除该物种所有模式的新历史，保留只读 `legacy_baselines`。
+- 启动按钮只发 `hunt.start { config, delayUpdates? }`，成功返回 `{ runId, config }`，页面用确认的配置刷新草稿。失败保留草稿，不预先调用 `hunt.saveConfig`。
 - 保存先验证原文件、合并草稿、计算估算与回执，最后一次原子替换。启动在完成预检、冻结和控制器接管后提交，提交失败不会放行工作线程。已写盘的样本不会因刷新事件失败而返回保存失败。
 - 判闪校准 `ocr.calibrateShiny` 返回 `{ intervalMs, suggestedThresholdSec, mode }`，建议值为实测秒数 × 1.2，需确认才写回相应模式的阈值。`ocr.testAll` 仅返回保存过的区域，只有测试能力页时才需要手柄翻页（SPEC-26、SPEC-27）。
 - `notify.startQqBinding`、`notify.getQqBinding`、`notify.cancelQqBinding` 返回绑定状态及验证码代次 `generation`、剩余秒数 `remainingSeconds`。面板打开或确认绑定后读取 `notify.getQqSettings`，仅显示绑定状态和附加群数量，不显示 OpenID 或密钥（SPEC-16）。

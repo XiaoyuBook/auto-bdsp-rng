@@ -198,6 +198,8 @@
   2. 读取包含已退役字段、损坏 JSON 或不支持版本的文件时，返回清晰的备份与重新配置提示。禁止静默用默认值覆盖原文件。当前格式保存、关闭后重开、Delay 样本排除标记和存量 `legacy_baselines` 轮号继续保持。
   3. Project_Xs、EasyCon、PokeFinder 外部兼容格式及 QQ 当前持久化与协议字段继续按各自条款工作。已取消功能的中文定位诊断继续保留。
 
+**第三轮追踪**　[真实 Gateway 事务回归](../crates/bdsp_core_gateway/tests/hunt_transactions.rs)记录 483 专属槽、坏版本、Windows 拒绝替换、72 → 校准阈值 → 74、显式 100 和托管 77/78 分界。[启动与判闪回放](../crates/core_scenarios/tests/spec26_calibration.rs)覆盖模板和脚本来源、拒绝校正起步、首轮冻结及自定义御三家识别框。`SPEC-01/03` 的[过场与缩放回放](../crates/core_scenarios/tests/hunt.rs)按轮次与真实等待边界驱动。离线结果与设备复测分开记录。
+
 ---
 
 ## 2. 御三家全自动托管（Managed Starter）

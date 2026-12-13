@@ -17,9 +17,9 @@ use bdsp_rng::{
 use serde_json::Value;
 
 use crate::{
+    hunt::HuntRecipe,
     ports::WorkflowFailure,
     scripts::{ADVANCE_PARAMETER, FrozenScripts, SWITCH_LOCAL, TELEPORT_PARAMETER},
-    starter::ManagedRecipe,
 };
 
 /// SPEC-09: 与原版 `auto_rng_panel.py` 及前端摘要口径一致，仅当至少一组条件
@@ -116,7 +116,7 @@ pub struct TidPreflight<'a> {
 
 /// 生成定点预检结果，不竞争槽位且不发设备报文。
 pub fn hunt_preflight(ctx: &HuntPreflight<'_>) -> PreflightResult {
-    response(ctx.request, hunt_checker().check(ctx))
+    response(ctx.request, hunt_checker(ctx.config).check(ctx))
 }
 
 /// 生成 TID 预检结果，不竞争槽位且不发设备报文。
@@ -130,7 +130,7 @@ pub fn prepare_hunt(
     slot: &AutomationRunSlot,
     plan: StopPlan,
 ) -> ReadinessDecision {
-    hunt_checker().check_and_prepare(ctx, slot, plan)
+    hunt_checker(ctx.config).check_and_prepare(ctx, slot, plan)
 }
 
 /// 对即将进入 `Preparing` 的 TID 配置再次执行预检，并原子竞争运行槽位。
@@ -206,14 +206,18 @@ pub fn decode_target(
     Ok(HuntTarget { species, groups })
 }
 
-fn hunt_checker<'a>() -> ReadinessChecker<HuntPreflight<'a>> {
+fn hunt_checker<'a>(config: &HuntConfig) -> ReadinessChecker<HuntPreflight<'a>> {
+    // SPEC-08：一次解析绑定所有检查。未注册物种由目标项明确拒绝，不能按普通脚本放行。
+    let resolved = HuntRecipe::resolve(config);
+    let custom = matches!(resolved, Ok(HuntRecipe::Custom));
+    let valid_recipe = resolved.is_ok();
+    let managed = resolved.ok().and_then(HuntRecipe::managed);
+    let spec = managed.map(|r| r.spec());
     let mut checker = ReadinessChecker::<HuntPreflight<'a>>::default();
-    checker.register(|ctx| {
+    checker.register(move |ctx| {
         let target = decode_target(&ctx.config.target).and_then(|target| {
             let found = encounter(target.species, ctx.version).is_some();
-            let starter_allowed = !ctx.config.starter_auto
-                || ManagedRecipe::from_species(u32::from(target.species)).is_some();
-            if found && starter_allowed {
+            if found && valid_recipe {
                 Ok(())
             } else {
                 Err(WorkflowFailure::script("所选版本或配方不支持该物种"))
@@ -228,16 +232,17 @@ fn hunt_checker<'a>() -> ReadinessChecker<HuntPreflight<'a>> {
             "添加目标条件",
         ))
     });
-    checker.register(|ctx| {
+    checker.register(move |ctx| {
         let config = ctx.config;
-        let threshold = if config.starter_auto {
+        let threshold = if managed.is_some() {
             config.starter_shiny_threshold_sec
         } else {
             config.shiny_threshold_sec
         };
         let valid = (0.0..=300.0).contains(&threshold)
-            && (!(config.escape_continue || config.starter_auto) || threshold > 0.0)
-            && !(config.starter_auto && config.start == StartPoint::Correction)
+            && (!(config.escape_continue || spec.is_some_and(|r| r.requires_ocr))
+                || threshold > 0.0)
+            && managed.is_none_or(|r| r.allows_start(config.start))
             && config.range <= 1_000_000_000
             && config.max_wait <= 1_000_000_000
             && config.reverse_window <= 10_000
@@ -251,24 +256,24 @@ fn hunt_checker<'a>() -> ReadinessChecker<HuntPreflight<'a>> {
             "调整运行参数",
         ))
     });
-    checker.register(|ctx| {
-        let valid = ctx.estimated_delay.is_some_and(|delay| {
-            delay >= 0
-                && (!ctx.config.starter_auto
-                    || crate::starter::validate_starter_delay(delay).is_ok())
-        });
-        Some(condition(
+    checker.register(move |ctx| {
+        let issue = match ctx.estimated_delay {
+            Some(delay) if delay >= 0 => managed
+                .and_then(|r| r.validate_delay(delay).err())
+                .map(|e| e.message),
+            _ => Some("Delay 估算不可用".to_owned()),
+        };
+        Some(check_item(
             "delay",
             "Delay 策略",
             true,
-            valid,
-            "Delay 估算不可用，御三家要求 0 至 77 帧",
+            issue,
             "调整 Delay 策略",
         ))
     });
-    checker.register(|ctx| Some(video_item(ctx.request, ctx.devices)));
-    checker.register(|ctx| Some(controller_item(ctx.request, ctx.devices)));
-    checker.register(|ctx| {
+    checker.register(move |ctx| Some(video_item(ctx.request, ctx.devices)));
+    checker.register(move |ctx| Some(controller_item(ctx.request, ctx.devices)));
+    checker.register(move |ctx| {
         (ctx.config.start == StartPoint::Correction).then(|| {
             condition(
                 "existingSeed",
@@ -281,21 +286,17 @@ fn hunt_checker<'a>() -> ReadinessChecker<HuntPreflight<'a>> {
             )
         })
     });
-    checker.register(|ctx| {
+    checker.register(move |ctx| {
         Some(template_item(
             "seedConfig",
             "Seed 配置",
             ctx.template,
             ctx.devices,
-            if ctx.config.starter_auto {
-                SeedKind::Starter
-            } else {
-                SeedKind::Normal
-            },
+            spec.map_or(SeedKind::Normal, |spec| spec.seed.1),
         ))
     });
-    checker.register(|ctx| {
-        transition_configured(ctx).then(|| {
+    checker.register(move |ctx| {
+        transition_configured(ctx, custom).then(|| {
             template_item(
                 "transitionConfig",
                 "过场 Seed 配置",
@@ -305,7 +306,7 @@ fn hunt_checker<'a>() -> ReadinessChecker<HuntPreflight<'a>> {
             )
         })
     });
-    checker.register(|ctx| {
+    checker.register(move |ctx| {
         // SPEC-10: 从玩家现场起步可完成首轮，未配脚本时只禁止重开。
         let required = ctx.config.start == StartPoint::Script;
         Some(script_item(
@@ -316,8 +317,8 @@ fn hunt_checker<'a>() -> ReadinessChecker<HuntPreflight<'a>> {
             required,
         ))
     });
-    checker.register(|ctx| {
-        (!ctx.config.starter_auto).then(|| {
+    checker.register(move |ctx| {
+        custom.then(|| {
             let issue = match ctx.scripts.get("shiny") {
                 None => Some("撞闪脚本未选择或编译失败".into()),
                 Some(script)
@@ -339,8 +340,8 @@ fn hunt_checker<'a>() -> ReadinessChecker<HuntPreflight<'a>> {
             )
         })
     });
-    checker.register(|ctx| {
-        (!ctx.config.starter_auto).then(|| {
+    checker.register(move |ctx| {
+        custom.then(|| {
             let script = ctx.scripts.get("advance");
             // SPEC-05: 空槽仍可原地等待；明确选择却无法注入推进量时，要在发键前拒绝。
             let required = selected(ctx, "advance") || script.is_some();
@@ -369,26 +370,26 @@ fn hunt_checker<'a>() -> ReadinessChecker<HuntPreflight<'a>> {
             )
         })
     });
-    checker.register(|ctx| {
+    checker.register(move |ctx| {
         Some(script_item(
             ctx.scripts,
             "reverse",
             "reverse",
             "捕捉反查脚本",
-            ctx.config.starter_auto || selected(ctx, "reverse"),
+            spec.map_or_else(|| selected(ctx, "reverse"), |spec| spec.requires_summary),
         ))
     });
-    checker.register(|ctx| {
-        transition_configured(ctx)
+    checker.register(move |ctx| {
+        transition_configured(ctx, custom)
             .then(|| script_item(ctx.scripts, "transition", "transition", "过场脚本", true))
     });
-    checker.register(|ctx| {
+    checker.register(move |ctx| {
         // SPEC-19: 未选逃跑脚本时允许正常收尾，反查槽独立生效。
-        (!ctx.config.starter_auto && ctx.config.escape_continue && selected(ctx, "escape"))
+        (custom && ctx.config.escape_continue && selected(ctx, "escape"))
             .then(|| script_item(ctx.scripts, "escape", "escape", "逃跑脚本", true))
     });
-    checker.register(|ctx| {
-        if ctx.config.starter_auto {
+    checker.register(move |ctx| {
+        if !custom {
             return None;
         }
         let mode = ctx.config.sync_mode.as_str();
@@ -405,9 +406,8 @@ fn hunt_checker<'a>() -> ReadinessChecker<HuntPreflight<'a>> {
             "调整同步设置",
         ))
     });
-    checker.register(|ctx| {
-        let needs_ocr = ctx.config.starter_auto
-            || ctx.config.shiny_threshold_sec > 0.0
+    checker.register(move |ctx| {
+        let needs_ocr = spec.map_or(ctx.config.shiny_threshold_sec > 0.0, |s| s.requires_ocr)
             || ctx.scripts.contains_key("reverse");
         needs_ocr.then(|| {
             condition(
@@ -419,6 +419,25 @@ fn hunt_checker<'a>() -> ReadinessChecker<HuntPreflight<'a>> {
                 "配置 OCR 引擎",
             )
         })
+    });
+    checker.register(move |ctx| {
+        let spec = spec?;
+        let (id, label) = spec.script_check;
+        let ready = spec
+            .scripts
+            .iter()
+            // SPEC-10：直接从当前画面捕获时，测种脚本只在重开才需要。
+            .all(|(slot, _)| {
+                !spec.requires_slot(slot, ctx.config.start) || ctx.scripts.contains_key(*slot)
+            });
+        Some(condition(
+            id,
+            label,
+            true,
+            ready,
+            "内置测种或反查脚本编译失败",
+            "检查内置脚本资源",
+        ))
     });
     checker
 }
@@ -495,10 +514,10 @@ fn selected(ctx: &HuntPreflight<'_>, slot: &str) -> bool {
         .is_some_and(|path| !path.trim().is_empty())
 }
 
-fn transition_configured(ctx: &HuntPreflight<'_>) -> bool {
+fn transition_configured(ctx: &HuntPreflight<'_>, custom: bool) -> bool {
     // SPEC-02: 预留为零不进过场，残留的路径或模板不应阻塞普通过帧。
     ctx.config.transition_reserve > 0
-        && !ctx.config.starter_auto
+        && custom
         && (selected(ctx, "transition") || ctx.scripts.contains_key("transition"))
 }
 

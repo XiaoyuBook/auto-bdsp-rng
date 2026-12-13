@@ -14,8 +14,8 @@ use bdsp_actions::{
 };
 use bdsp_automation::{
     hunt::{
-        HuntOcrRegions, HuntPreparation, HuntRunFrozen, HuntRunner, HuntSeedTemplate,
-        StoreRoundConfigProvider, delay_bucket, delay_policy, estimate_delay,
+        HuntOcrRegions, HuntPreparation, HuntRecipe, HuntRunFrozen, HuntRunner, HuntSeedTemplate,
+        StoreRoundConfigProvider, delay_bucket_for_species, delay_policy, estimate_delay,
     },
     ports::{
         AutomationContext, AutomationSink, CaptureWireMode, NamingStatus, RunInfo,
@@ -27,13 +27,12 @@ use bdsp_automation::{
     },
     scripts::{FrozenScript, FrozenScripts},
     starter::ManagedRecipe,
-    starter::validate_starter_delay,
     tid::{TidRunFrozen, TidRunner},
 };
 use bdsp_config_store::{
     configs::{ConfigStore, HuntConfig, HuntDelay, HuntDelayUpdate, PendingHunt, TidConfig},
     delay_store::DelayStore,
-    seed_config::{STARTER_ID, SeedKind},
+    seed_config::SeedKind,
 };
 use bdsp_ledger::{Phase, RoundKey, RoundOutcome, StopCode, StopReport, TaskKind};
 use bdsp_rng::{
@@ -266,7 +265,10 @@ impl CoreGateway {
         for &species in &pending.updated_starters {
             let policy = &pending.config().starter_delays_by_species[&species];
             let actual = estimate_delay(store, policy, species, true).map_err(error)?;
-            validate_starter_delay(i64::from(actual)).map_err(error)?;
+            ManagedRecipe::from_species(species)
+                .ok_or_else(|| GatewayError::new("当前物种没有可用的托管配方"))?
+                .validate_delay(i64::from(actual))
+                .map_err(error)?;
         }
         Ok(())
     }
@@ -276,14 +278,12 @@ impl CoreGateway {
         config: &HuntConfig,
     ) -> Result<(Value, Value), GatewayError> {
         let species = config.target.species;
-        if config.starter_auto && ManagedRecipe::from_config(config).is_none() {
-            return Err(GatewayError::new("当前物种没有可用的托管配方"));
-        }
+        let recipe = HuntRecipe::resolve(config).map_err(error)?;
         // SPEC-9C：两张表仅表达显式策略，普通默认 100 不补表，托管回退只送预检和通知。
         let mut response = config.clone();
         response.delay.next_estimate =
             estimate_delay(store, &response.delay, species, false).map_err(error)?;
-        let next = if config.starter_auto {
+        let next = if recipe.is_managed() {
             estimate_delay(store, &delay_policy(config, species, true), species, true)
                 .map_err(error)?
         } else {
@@ -299,7 +299,7 @@ impl CoreGateway {
         let config = self.config.hunt().map_err(config_error)?;
         let mut delay = request
             .delay
-            .unwrap_or_else(|| pick_delay(&config, request.species, request.starter));
+            .unwrap_or_else(|| delay_policy(&config, request.species, request.starter));
         let store = self.delay_store()?.lock().unwrap();
         // SPEC-09：估算和分页观察同一快照。跨页也必须扣除前页用过的有效轮次。
         delay.next_estimate =
@@ -322,7 +322,10 @@ impl CoreGateway {
             let starter = request.starter.unwrap_or_else(|| {
                 let contains = |starter| {
                     store
-                        .mode_samples(request.species, bucket(starter))
+                        .mode_samples(
+                            request.species,
+                            delay_bucket_for_species(request.species, starter),
+                        )
                         .iter()
                         .any(|sample| sample.round_number == request.round)
                 };
@@ -335,7 +338,7 @@ impl CoreGateway {
             if !store
                 .set_sample_excluded(
                     request.species,
-                    bucket(starter),
+                    delay_bucket_for_species(request.species, starter),
                     request.round,
                     request.excluded,
                 )
@@ -501,24 +504,17 @@ impl CoreGateway {
         let devices = self.automation_devices();
         let request = payload.correlation.request(devices.generation);
         let pending = self.hunt_draft(payload)?;
-        let effective = effective_hunt_config(pending.config().clone());
+        // SPEC-08：预检、资产冻结与实际运行使用一致的配方，不能静默降级。
+        let recipe = HuntRecipe::resolve(pending.config()).map_err(error)?;
+        let mut effective = pending.config().clone();
+        if let Some(managed) = recipe.managed() {
+            managed.configure(&mut effective);
+        }
         let config = &effective;
-        // SPEC-08 / SPEC-32：托管开关和物种注册必须成对解析，未知物种直接拒绝，
-        // 不能先按自定义流程准备素材后再由预检间接拦截。
-        let managed_recipe = if config.starter_auto {
-            Some(
-                ManagedRecipe::from_config(config)
-                    .ok_or_else(|| GatewayError::new("当前物种没有可用的托管配方"))?,
-            )
-        } else {
-            None
-        };
-        let managed = managed_recipe.is_some();
-        let seed_id = if managed {
-            STARTER_ID
-        } else {
-            &config.seed_config_id
-        };
+        let managed = recipe.is_managed();
+        let seed_id = recipe
+            .managed()
+            .map_or(config.seed_config_id.as_str(), |r| r.spec().seed.0);
         // SPEC-02: 预留为零时走普通过帧，残留过场脚本和模板不读取也不校验。
         let transition_id = (!managed
             && config.transition_reserve > 0
@@ -535,13 +531,11 @@ impl CoreGateway {
         })
         .flatten()
         .filter(|id| !id.is_empty());
-        let uses_builtin_scripts =
-            managed_recipe.is_some_and(|recipe| recipe.spec().uses_builtin_scripts());
-        let (scripts, script_errors) = if uses_builtin_scripts {
+        let (scripts, script_errors) = if let Some(managed) = recipe.managed() {
             // SPEC-20: 托管和定点共用冻结配置内的录像开关，录像无需加载脚本。
             let mut scripts = FrozenScripts::new();
             let mut failures = BTreeMap::new();
-            for (slot, script) in managed_starter_scripts() {
+            for (slot, script) in managed_scripts(managed) {
                 match script {
                     Ok(script) => {
                         scripts.insert(slot.into(), script);
@@ -600,28 +594,10 @@ impl CoreGateway {
             existing_seed: assets.existing_seed,
         };
         let mut result = preflight::hunt_preflight(&context);
-        if managed {
-            let ready =
-                assets.scripts.contains_key("seed") && assets.scripts.contains_key("reverse");
-            result.items.push(ReadinessCheckItem {
-                id: "starterScripts".into(),
-                label: "御三家脚本".into(),
-                required: true,
-                status: if ready {
-                    ReadinessCheckStatus::Ok
-                } else {
-                    ReadinessCheckStatus::Missing
-                },
-                why: if ready {
-                    "已绑定内置测种和反查脚本"
-                } else {
-                    "内置测种或反查脚本编译失败"
-                }
-                .into(),
-                fix: None,
-            });
-        }
-        if assets.scripts.contains_key("reverse") && assets.regions.summary.is_none() {
+        if (assets.scripts.contains_key("reverse")
+            || recipe.managed().is_some_and(|r| r.spec().requires_summary))
+            && assets.regions.summary.is_none()
+        {
             result.items.push(ReadinessCheckItem {
                 id: "reverseOcr".into(),
                 label: "反查 OCR".into(),
@@ -643,6 +619,9 @@ impl CoreGateway {
         }
         require_ready(&result, &assets.script_errors)?;
         self.require_idle_automation()?;
+        // SPEC-9C：点击启动只提交一次。回执与保存复用同一候选配置，前端无需先写盘再发起准入。
+        let response =
+            Self::hunt_response(&self.delay_store()?.lock().unwrap(), pending.config())?.0;
         // SPEC-LOCK: 在准入前封住手动串口入口，配置冻结等准备步骤也属于控制器独占窗口。
         let controller = self
             .controller
@@ -654,11 +633,7 @@ impl CoreGateway {
             StopPlan::default(),
         ))?;
         let info = RunInfo {
-            kind: if managed {
-                TaskKind::Starter
-            } else {
-                TaskKind::Hunt
-            },
+            kind: recipe.kind(),
             start_point: config.start,
             loop_mode: config.loop_mode,
             started_at: wall_ms(),
@@ -688,7 +663,7 @@ impl CoreGateway {
                 devices.generation,
                 controller,
                 info,
-                Some(pending),
+                Some((pending, response)),
                 move |gateway, context| {
                     let store = gateway.delay_store().map_err(WorkflowFailure::script)?;
                     let provider = StoreRoundConfigProvider::new(&gateway.config, store);
@@ -854,7 +829,7 @@ impl CoreGateway {
         generation: DeviceGeneration,
         controller: ControllerPort,
         info: RunInfo,
-        pending: Option<PendingHunt>,
+        pending: Option<(PendingHunt, Value)>,
         run: impl FnOnce(&CoreGateway, &AutomationContext<'_>) -> Result<(), WorkflowFailure>
         + Send
         + 'static,
@@ -909,13 +884,15 @@ impl CoreGateway {
         }
         // SPEC-LOCK / SPEC-9C：租约、首轮冻结与工作线程均成功后才落盘；提交失败关闭闸门，
         // 工作线程不发按键、不发布 Preparing，准入许可在返回前排空。
-        if let Some(pending) = pending
-            && let Err(err) = pending.commit()
-        {
-            drop(begin);
-            self.drain_automation_permit(&permit);
-            self.sync_activity();
-            return Err(error(err));
+        let mut receipt = json!({"runId":id});
+        if let Some((pending, config)) = pending {
+            receipt["config"] = config;
+            if let Err(err) = pending.commit() {
+                drop(begin);
+                self.drain_automation_permit(&permit);
+                self.sync_activity();
+                return Err(error(err));
+            }
         }
         {
             let mut active = self.automation.active.lock().unwrap();
@@ -931,7 +908,7 @@ impl CoreGateway {
             });
         }
         let _ = begin.send(());
-        Ok(json!({"runId": id}))
+        Ok(receipt)
     }
 
     fn drain_automation_permit(&self, permit: &RunPermit) {
@@ -1088,36 +1065,17 @@ fn config_payload_error(cause: GatewayError) -> GatewayError {
     }
 }
 
-fn effective_hunt_config(mut config: HuntConfig) -> HuntConfig {
-    // 页面会保留普通定点的同步与逃跑设置，托管配方固定使用无同步且不执行逃跑脚本。
-    if config.starter_auto {
-        config.sync_mode = "off".into();
-        config.escape_continue = false;
-    }
-    config
-}
-
-fn managed_starter_scripts() -> [(&'static str, Result<FrozenScript, WorkflowFailure>); 2] {
-    // 与旧版使用同一份随包脚本，托管配方不从用户覆盖目录重新读取这两个槽位。
-    [
-        ("seed", include_str!("../../../data/bdsp-starter/seed.ecs")),
-        (
-            "reverse",
-            include_str!("../../../data/bdsp-starter/reverse.ecs"),
-        ),
-    ]
-    .map(|(slot, text)| {
-        let bundle = ScriptBundle::standalone(format!("__builtin__/bdsp-starter/{slot}.ecs"), text);
+fn managed_scripts(
+    recipe: ManagedRecipe,
+) -> impl Iterator<Item = (&'static str, Result<FrozenScript, WorkflowFailure>)> {
+    // SPEC-08：冻结随包资源，用户脚本目录里的同名文件不能覆盖内置动作。
+    recipe.spec().scripts.iter().map(move |&(slot, text)| {
+        let bundle = ScriptBundle::standalone(
+            format!("__builtin__/{}/{slot}.ecs", recipe.spec().resource_dir),
+            text,
+        );
         (slot, FrozenScript::compile(&bundle))
     })
-}
-
-fn bucket(starter: bool) -> &'static str {
-    delay_bucket(starter)
-}
-
-fn pick_delay(config: &HuntConfig, species: u32, starter: bool) -> HuntDelay {
-    delay_policy(config, species, starter)
 }
 
 fn existing_seed(config: &HuntConfig) -> Option<(SeedPair64, u64)> {
@@ -1200,13 +1158,18 @@ fn preflight_wire(
     delay: Option<&HuntDelay>,
     failures: &BTreeMap<String, String>,
 ) -> Value {
+    let spec = hunt
+        .and_then(|config| HuntRecipe::resolve(config).ok())
+        .and_then(HuntRecipe::managed)
+        .map(|r| r.spec());
     let items: Vec<_> = result.items.iter().map(|item| {
         let id = item.id.as_str();
         let group = match id {
             "video" | "easycon" | "deviceGeneration" => "device",
             "seedConfig" | "transitionConfig" | "existingSeed" => "seed",
             "ocr" | "reverseOcr" => "ocr",
-            "seed" | "tidSeed" | "tidNaming" | "advance" | "shiny" | "reverse" | "transition" | "escape" | "starterScripts" => "script",
+            "seed" | "tidSeed" | "tidNaming" | "advance" | "shiny" | "reverse" | "transition" | "escape" => "script",
+            id if spec.is_some_and(|r|r.script_check.0==id)=>"script",
             _ => "target",
         };
         let mut row = json!({"id": id, "group": group, "label": item.label, "required": item.required, "status": item.status, "why": item.why});
@@ -1215,13 +1178,13 @@ fn preflight_wire(
         let fix = match id {
             "video" => Some(json!({"kind": "connectVideo"})),
             "easycon" => Some(json!({"kind": "connectEasyCon"})),
-            "seedConfig" => hunt.map(|config| if config.starter_auto { STARTER_ID } else { config.seed_config_id.as_str() }).or_else(|| tid.map(|config| config.seed_config_id.as_str())).map(|id| json!({"kind":"editSeedConfig", "configId": id})),
+            "seedConfig" => hunt.map(|config| spec.map_or(config.seed_config_id.as_str(),|spec|spec.seed.0)).or_else(|| tid.map(|config| config.seed_config_id.as_str())).map(|id| json!({"kind":"editSeedConfig", "configId": id})),
             "transitionConfig" => hunt.and_then(|config| config.extra.get("transitionConfigId")).map(|id| json!({"kind":"editSeedConfig", "configId": id})),
             "existingSeed" => Some(json!({"kind":"enterSeed"})),
             "target" | "targets" => Some(json!({"kind":"addTarget"})),
             "ocr" | "reverseOcr" => Some(json!({"kind":"openOcr"})),
-            "starterScripts" => None,
-            "seed" | "reverse" if hunt.is_some_and(|config| config.starter_auto) => None,
+            id if spec.is_some_and(|r|r.script_check.0==id)=>None,
+            slot if spec.is_some_and(|spec|spec.scripts.iter().any(|(key,_)|*key==slot))=>None,
             slot if group == "script" => Some(json!({"kind":"pickScript", "slot":slot})),
             _ => None,
         };
@@ -1882,7 +1845,7 @@ mod tests {
 
     #[test]
     fn bundled_starter_scripts_compile() {
-        for (slot, compiled) in managed_starter_scripts() {
+        for (slot, compiled) in managed_scripts(ManagedRecipe::from_species(387).unwrap()) {
             assert!(
                 compiled.is_ok(),
                 "御三家 {slot} 脚本编译失败：{:?}",
