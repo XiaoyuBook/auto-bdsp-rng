@@ -1,174 +1,60 @@
 use bdsp_rng::delay::*;
 use num_bigint::BigInt;
-use num_rational::BigRational;
-use std::collections::BTreeMap;
-use std::time::Instant;
+use num_rational::BigRational as R;
+use std::{hint::black_box, time::Instant};
 
-type R = BigRational;
+#[path = "fixtures/legacy_delay.rs"]
+mod original;
 
-// 3ef82ce 的独立数学对照，仅保留估算核心，避免生产代码维护第二套实现。
-/// 从 `3ef82ce` 提取的独立估算算法。
-///
-/// 这段代码只存在于差分测试中，故意保留旧实现的控制流和数值宽度。
-/// 生产实现发生变化时，测试仍能指出真实差异，不能复用生产函数或其内部辅助函数。
+const STRATEGIES: [DelayStrategy; 8] = [
+    DelayStrategy::Fixed,
+    DelayStrategy::Last,
+    DelayStrategy::Mode,
+    DelayStrategy::Median,
+    DelayStrategy::Rolling,
+    DelayStrategy::Ema,
+    DelayStrategy::Trimmed,
+    DelayStrategy::Dense,
+];
+
+// SPEC-09：除整数帧外，样本页显示的分类必须和本次真正参与估算的轮次、候选数一致。
+fn compare(config: &DelayStrategyConfig, samples: &[DelaySampleRound], reference: Option<u64>) {
+    let observed = estimate_delay(config, samples, reference);
+    let statuses = evaluate_delay_samples(config, samples);
+    assert_eq!(
+        observed,
+        original::estimate_delay(config, samples, reference),
+        "估算 {config:?}, {samples:?}, {reference:?}"
+    );
+    assert_eq!(
+        statuses,
+        original::evaluate_delay_samples(config, samples),
+        "样本页 {config:?}, {samples:?}"
+    );
+    if let Some(result) = observed {
+        let used: Vec<_> = samples
+            .iter()
+            .zip(statuses.unwrap())
+            .filter(|(_, status)| *status == DelaySampleStatus::Used)
+            .map(|(sample, _)| {
+                sample
+                    .candidates
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+            })
+            .collect();
+        assert_eq!(result.valid_round_count, used.len());
+        assert_eq!(result.candidate_count, used.iter().sum::<usize>());
+    }
+}
+
 fn legacy_estimate(
     config: &DelayStrategyConfig,
     input: &[DelaySampleRound],
     reference: Option<u64>,
 ) -> Option<u64> {
-    if config.window_size == 0 || !(config.ewma_alpha > 0.0 && config.ewma_alpha <= 1.0) {
-        return None;
-    }
-    if config.strategy == DelayStrategy::Fixed {
-        return Some(config.baseline_delay);
-    }
-    let allow_multi = config.strategy != DelayStrategy::Last
-        && config.multi_candidate_policy == MultiCandidatePolicy::Weighted;
-    let eligible: Vec<Vec<u64>> = input
-        .iter()
-        .filter_map(|round| {
-            if round.excluded || round.candidates.is_empty() {
-                return None;
-            }
-            let mut c = round.candidates.clone();
-            c.sort_unstable();
-            c.dedup();
-            (allow_multi || c.len() == 1).then_some(c)
-        })
-        .collect();
-    // 3ef82ce 在估算入口先处理空样本回退，再读取最近一轮。
-    // 这里不能用 `eligible.last()?`，否则会把合法的基准回退错误地变成 None。
-    if eligible.is_empty() {
-        return Some(config.baseline_delay);
-    }
-    let last = eligible.last().expect("已确认存在有效轮次");
-    if config.strategy == DelayStrategy::Last {
-        return Some(last[0]);
-    }
-    let rounds = &eligible[eligible.len().saturating_sub(config.window_size)..];
-    let mut points = BTreeMap::<u64, R>::new();
-    for round in rounds {
-        let weight = R::new(1.into(), round.len().into());
-        for &value in round {
-            *points.entry(value).or_default() += &weight;
-        }
-    }
-    let mut points: Vec<_> = points.into_iter().collect();
-    let reference = reference.unwrap_or(config.baseline_delay);
-    let raw = match config.strategy {
-        DelayStrategy::Fixed | DelayStrategy::Last => unreachable!(),
-        DelayStrategy::Mode => R::from_integer(
-            points
-                .iter()
-                .min_by(|(a, aw), (b, bw)| {
-                    bw.cmp(aw)
-                        .then_with(|| (a.abs_diff(reference), a).cmp(&(b.abs_diff(reference), b)))
-                })?
-                .0
-                .into(),
-        ),
-        DelayStrategy::Median => legacy_median(&points),
-        DelayStrategy::Rolling => legacy_mean(&points),
-        DelayStrategy::Ema => {
-            let alpha = legacy_decimal(config.ewma_alpha)?;
-            let keep = R::from_integer(1.into()) - &alpha;
-            rounds.iter().fold(
-                R::from_integer(config.baseline_delay.into()),
-                |value, round| {
-                    let average = round
-                        .iter()
-                        .map(|v| R::from_integer((*v).into()))
-                        .sum::<R>()
-                        / BigInt::from(round.len());
-                    &keep * value + &alpha * average
-                },
-            )
-        }
-        DelayStrategy::Trimmed => {
-            if rounds.len() >= 5 {
-                legacy_trim(points.iter_mut());
-                legacy_trim(points.iter_mut().rev());
-            }
-            legacy_mean(&points)
-        }
-        DelayStrategy::Dense => {
-            let mut best = None;
-            let mut right = 0;
-            let mut weight = R::from_integer(0.into());
-            for (left, (start, start_weight)) in points.iter().enumerate() {
-                while right < points.len() && points[right].0 - start <= config.dense_interval_width
-                {
-                    weight += &points[right].1;
-                    right += 1;
-                }
-                // 3ef82ce 以 u128 计算区间中心和参考值的两倍，u64 极值不能窄化或饱和。
-                let center = u128::from(*start) + u128::from(points[right - 1].0);
-                let key = (
-                    -weight.clone(),
-                    center.abs_diff(2 * u128::from(reference)),
-                    center,
-                    left,
-                    right,
-                );
-                if best.as_ref().is_none_or(|old| key < *old) {
-                    best = Some(key);
-                }
-                weight -= start_weight;
-            }
-            let (_, _, _, left, right) = best?;
-            legacy_median(&points[left..right])
-        }
-    };
-    (raw + R::new(1.into(), 2.into()))
-        .to_integer()
-        .try_into()
-        .ok()
-}
-
-fn legacy_decimal(value: f64) -> Option<R> {
-    // 3ef82ce 的旧算法只接受普通十进制文本。极小系数在旧版会返回 None，
-    // 这是历史行为，单独的回归用例验证当前实现对科学计数法的扩展。
-    let text = value.to_string();
-    if let Some((whole, fraction)) = text.split_once('.') {
-        let numer = format!("{whole}{fraction}").parse::<BigInt>().ok()?;
-        Some(R::new(numer, BigInt::from(10).pow(fraction.len() as u32)))
-    } else {
-        Some(R::from_integer(text.parse().ok()?))
-    }
-}
-fn legacy_mean(points: &[(u64, R)]) -> R {
-    let total: R = points.iter().map(|(_, w)| w).sum();
-    points
-        .iter()
-        .map(|(v, w)| R::from_integer((*v).into()) * w)
-        .sum::<R>()
-        / total
-}
-fn legacy_median(points: &[(u64, R)]) -> R {
-    let half: R = points.iter().map(|(_, w)| w).sum::<R>() / BigInt::from(2);
-    let mut used = R::from_integer(0.into());
-    for (i, (value, weight)) in points.iter().enumerate() {
-        used += weight;
-        if used > half {
-            return R::from_integer((*value).into());
-        }
-        if used == half {
-            return (R::from_integer((*value).into()) + R::from_integer(points[i + 1].0.into()))
-                / BigInt::from(2);
-        }
-    }
-    unreachable!()
-}
-fn legacy_trim<'a>(points: impl IntoIterator<Item = &'a mut (u64, R)>) {
-    let mut rest = R::from_integer(1.into());
-    for (_, weight) in points {
-        let amount = weight.clone().min(rest.clone());
-        *weight -= &amount;
-        rest -= amount;
-        if rest == R::from_integer(0.into()) {
-            break;
-        }
-    }
+    original::estimate_delay(config, input, reference).map(|result| result.value)
 }
 
 fn rounds() -> Vec<DelaySampleRound> {
@@ -214,16 +100,7 @@ fn rounds() -> Vec<DelaySampleRound> {
 
 #[test]
 fn all_eight_strategies_match_legacy_on_edge_cases() {
-    for strategy in [
-        DelayStrategy::Fixed,
-        DelayStrategy::Last,
-        DelayStrategy::Mode,
-        DelayStrategy::Median,
-        DelayStrategy::Rolling,
-        DelayStrategy::Ema,
-        DelayStrategy::Trimmed,
-        DelayStrategy::Dense,
-    ] {
+    for strategy in STRATEGIES {
         for policy in [MultiCandidatePolicy::Ignore, MultiCandidatePolicy::Weighted] {
             for window in 1..=7 {
                 let config = DelayStrategyConfig {
@@ -234,9 +111,7 @@ fn all_eight_strategies_match_legacy_on_edge_cases() {
                     ewma_alpha: 0.5,
                     dense_interval_width: 2,
                 };
-                let expected = legacy_estimate(&config, &rounds(), Some(100));
-                let actual = estimate_delay(&config, &rounds(), Some(100)).map(|x| x.value);
-                assert_eq!(actual, expected, "{strategy:?} {policy:?} window={window}");
+                compare(&config, &rounds(), Some(100));
             }
         }
     }
@@ -265,16 +140,7 @@ fn delay_estimate_property_holds_for_generated_round_sequences() {
                 ..Default::default()
             });
         }
-        for strategy in [
-            DelayStrategy::Fixed,
-            DelayStrategy::Last,
-            DelayStrategy::Mode,
-            DelayStrategy::Median,
-            DelayStrategy::Rolling,
-            DelayStrategy::Ema,
-            DelayStrategy::Trimmed,
-            DelayStrategy::Dense,
-        ] {
+        for strategy in STRATEGIES {
             let config = DelayStrategyConfig {
                 strategy,
                 baseline_delay: 100,
@@ -283,12 +149,113 @@ fn delay_estimate_property_holds_for_generated_round_sequences() {
                 ewma_alpha: if seed % 2 == 0 { 0.5 } else { 1e-7 },
                 dense_interval_width: (seed % 4) + 1,
             };
-            assert_eq!(
-                estimate_delay(&config, &samples, Some(seed)).map(|x| x.value),
-                legacy_estimate(&config, &samples, Some(seed)),
-                "seed={seed} {strategy:?}"
-            );
+            compare(&config, &samples, Some(seed));
         }
+    }
+}
+
+fn sequence(values: &[&[u64]]) -> Vec<DelaySampleRound> {
+    values
+        .iter()
+        .enumerate()
+        .map(|(index, candidates)| DelaySampleRound {
+            candidates: candidates.to_vec(),
+            round_number: index as u64 + 1,
+            ..Default::default()
+        })
+        .collect()
+}
+
+#[test]
+fn boundary_matrix_matches_3ef82ce_for_estimate_and_all_sample_statuses() {
+    // 8 种策略 × 2 种多候选规则 × 4 个窗口 × 3 个参考值 × 12 种历史 = 2,304 组。
+    let max32 = u64::from(u32::MAX);
+    let max = u64::MAX;
+    let mut excluded = rounds();
+    for sample in &mut excluded {
+        sample.excluded = true;
+    }
+    let histories = [
+        vec![],
+        excluded,
+        sequence(&[&[], &[]]),
+        sequence(&[&[70, 70], &[75, 75]]),
+        sequence(&[&[80, 90], &[90, 100, 110, 90]]),
+        sequence(&[&[100], &[101]]),
+        sequence(&[&[0], &[4], &[6], &[100]]),
+        sequence(&[&[0], &[4], &[6], &[8], &[100]]),
+        sequence(&[&[max32 - 1], &[max32], &[max32 + 1]]),
+        sequence(&[&[max - 2], &[max]]),
+        sequence(&[&[0, max], &[max - 1, max], &[0]]),
+        rounds(),
+    ];
+    let mut cases = 0;
+    for strategy in STRATEGIES {
+        for multi_candidate_policy in [MultiCandidatePolicy::Ignore, MultiCandidatePolicy::Weighted]
+        {
+            for window_size in [1, 4, 5, usize::MAX] {
+                for reference in [None, Some(0), Some(max)] {
+                    let config = DelayStrategyConfig {
+                        strategy,
+                        multi_candidate_policy,
+                        window_size,
+                        ewma_alpha: if window_size == 4 { 0.125 } else { 0.5 },
+                        dense_interval_width: if window_size == 5 { u64::MAX } else { 0 },
+                        ..Default::default()
+                    };
+                    for input in &histories {
+                        compare(&config, input, reference);
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 2304);
+}
+
+#[test]
+fn half_frame_rounding_trimmed_and_decimal_ema_have_fixed_answers() {
+    // 固定答案独立于历史实现，用于检查参考和被测代码都做了正确的边界处理。
+    let input = sequence(&[&[0], &[4], &[6], &[8], &[100]]);
+    for (window_size, effective, value, fallback) in [
+        (4, DelayStrategy::Rolling, 30, true), // (4+6+8+100)/4 = 29.5
+        (5, DelayStrategy::Trimmed, 6, false),
+    ] {
+        let config = DelayStrategyConfig {
+            strategy: DelayStrategy::Trimmed,
+            window_size,
+            ..Default::default()
+        };
+        compare(&config, &input, None);
+        let result = estimate_delay(&config, &input, None).unwrap();
+        assert_eq!(
+            (
+                result.effective_strategy,
+                result.value,
+                result.used_fallback
+            ),
+            (effective, value, fallback)
+        );
+    }
+    for (ewma_alpha, value, expected) in [
+        (0.125, 4, 1),
+        (1e-7, 5_000_000, 1),
+        (f64::MIN_POSITIVE, u64::MAX, 0),
+        (f64::from_bits(1), u64::MAX, 0),
+    ] {
+        let config = DelayStrategyConfig {
+            strategy: DelayStrategy::Ema,
+            baseline_delay: 0,
+            ewma_alpha,
+            ..Default::default()
+        };
+        let input = sequence(&[&[value]]);
+        compare(&config, &input, None);
+        assert_eq!(
+            estimate_delay(&config, &input, None).unwrap().value,
+            expected
+        );
     }
 }
 
@@ -305,6 +272,14 @@ fn invalid_parameters_are_rejected_and_fixed_does_not_scan_samples() {
             ..Default::default()
         },
         DelayStrategyConfig {
+            ewma_alpha: -1.0,
+            ..Default::default()
+        },
+        DelayStrategyConfig {
+            ewma_alpha: 1.0 + f64::EPSILON,
+            ..Default::default()
+        },
+        DelayStrategyConfig {
             ewma_alpha: f64::NAN,
             ..Default::default()
         },
@@ -313,7 +288,12 @@ fn invalid_parameters_are_rejected_and_fixed_does_not_scan_samples() {
             ..Default::default()
         },
     ] {
-        assert!(estimate_delay(&config, &samples, None).is_none());
+        for strategy in STRATEGIES {
+            let config = DelayStrategyConfig { strategy, ..config };
+            assert!(estimate_delay(&config, &samples, None).is_none());
+            assert!(evaluate_delay_samples(&config, &samples).is_none());
+            compare(&config, &samples, None);
+        }
     }
     let config = DelayStrategyConfig {
         strategy: DelayStrategy::Fixed,
@@ -330,6 +310,44 @@ fn invalid_parameters_are_rejected_and_fixed_does_not_scan_samples() {
     )
     .unwrap();
     assert_eq!(result.value, 123);
+}
+
+#[test]
+fn borrowed_history_reads_only_until_window_is_full() {
+    // SPEC-09：Fixed 无样本依赖，Last 跳过排除、空轮和多候选，窗口只扣有效轮次。
+    let input = [
+        (false, &[1u32][..]),
+        (false, &[68][..]),
+        (false, &[70, 70][..]),
+        (false, &[71, 72][..]),
+        (false, &[][..]),
+        (true, &[99][..]),
+    ];
+    for (strategy, weighted, expected_reads, expected_value) in [
+        (DelayStrategy::Fixed, false, 0, 100),
+        (DelayStrategy::Last, true, 4, 70),
+        (DelayStrategy::Rolling, false, 5, 69),
+        (DelayStrategy::Rolling, true, 4, 71),
+    ] {
+        let config = DelayStrategyConfig {
+            strategy,
+            window_size: 2,
+            multi_candidate_policy: if weighted {
+                MultiCandidatePolicy::Weighted
+            } else {
+                MultiCandidatePolicy::Ignore
+            },
+            ..Default::default()
+        };
+        let mut reads = 0;
+        let result =
+            estimate_borrowed(&config, input.into_iter().inspect(|_| reads += 1), None).unwrap();
+        assert_eq!(
+            (reads, result.value),
+            (expected_reads, expected_value),
+            "{config:?}"
+        );
+    }
 }
 
 #[test]
@@ -429,7 +447,7 @@ fn scientific_ema_coefficients_are_exact_and_do_not_copy_observation_text() {
     assert!(!result.used_fallback);
 
     assert_eq!(
-        legacy_decimal(1e-7),
+        original::decimal(1e-7),
         Some(R::new(BigInt::from(1), BigInt::from(10).pow(7)))
     );
 }
@@ -511,18 +529,68 @@ fn release_benchmark_legacy_vs_windowed_estimator() {
             .collect();
         let repetitions = if length == 100_000 { 3 } else { 30 };
         let legacy_start = Instant::now();
-        let legacy_value = (0..repetitions)
-            .map(|_| legacy_estimate(&config, &samples, Some(100)))
-            .last();
+        let mut legacy_value = None;
+        for _ in 0..repetitions {
+            legacy_value = black_box(legacy_estimate(&config, black_box(&samples), Some(100)));
+        }
         let legacy_elapsed = legacy_start.elapsed();
         let current_start = Instant::now();
-        let current_value = (0..repetitions)
-            .map(|_| estimate_delay(&config, &samples, Some(100)).map(|estimate| estimate.value))
-            .last();
+        let mut current_value = None;
+        for _ in 0..repetitions {
+            current_value = black_box(
+                estimate_delay(&config, black_box(&samples), Some(100))
+                    .map(|estimate| estimate.value),
+            );
+        }
         let current_elapsed = current_start.elapsed();
         assert_eq!(current_value, legacy_value, "length={length}");
         eprintln!(
             "delay benchmark length={length} repetitions={repetitions} legacy={legacy_elapsed:?} current={current_elapsed:?}"
         );
     }
+}
+
+// 直接给出边界期望值，防止差分参照自身出错时产生虚假通过。
+#[test]
+fn oracle_last_empty() {
+    let config = DelayStrategyConfig {
+        strategy: DelayStrategy::Last,
+        ..Default::default()
+    };
+    assert_eq!(legacy_estimate(&config, &[], None), Some(100));
+    compare(&config, &[], None);
+}
+
+#[test]
+fn oracle_rolling_excluded() {
+    let config = DelayStrategyConfig {
+        strategy: DelayStrategy::Rolling,
+        ..Default::default()
+    };
+    let sample = DelaySampleRound {
+        candidates: vec![72],
+        excluded: true,
+        ..Default::default()
+    };
+    compare(&config, std::slice::from_ref(&sample), None);
+    assert_eq!(legacy_estimate(&config, &[sample], None), Some(100));
+}
+
+#[test]
+fn oracle_dense_tie() {
+    // 两个点的双倍中心都超过 u64，饱和计算会抹掉距参考帧的区别，错误地选择小值。
+    let config = DelayStrategyConfig {
+        strategy: DelayStrategy::Dense,
+        dense_interval_width: 0,
+        ..Default::default()
+    };
+    let input = [u64::MAX - 2, u64::MAX].map(|v| DelaySampleRound {
+        candidates: vec![v],
+        ..Default::default()
+    });
+    assert_eq!(
+        legacy_estimate(&config, &input, Some(u64::MAX)),
+        Some(u64::MAX)
+    );
+    compare(&config, &input, Some(u64::MAX));
 }

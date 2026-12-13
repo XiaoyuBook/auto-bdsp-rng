@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod delay;
 pub mod hunt;
 pub mod loop_policy;
 pub mod ports;

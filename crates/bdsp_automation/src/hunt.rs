@@ -24,10 +24,7 @@ use bdsp_actions::{
 use bdsp_config_store::configs::LoopMode;
 use bdsp_config_store::{
     configs::{ConfigStore, HuntConfig, HuntCorrection, HuntDelay, StartPoint},
-    delay_store::{
-        DelayStore, DelayStrategy as StoreStrategy,
-        MultiCandidatePolicy as StoreMultiCandidatePolicy,
-    },
+    delay_store::{DelayStore, DelayStrategy as StoreStrategy},
 };
 use bdsp_ledger::{
     AbilityFilter, Candidate, CandidateColumns, CandidateRef, CandidateSource, CandidateTable,
@@ -41,10 +38,6 @@ use bdsp_rng::{
     blink::{
         AdvAnchor, AdvanceMode, ReidentifyMode, TRACKING_PERIOD_SEC, TimelineConfig, project_adv,
         time_to_adv_sec,
-    },
-    delay::{
-        DelaySampleRound, DelayStrategy as RngDelayStrategy, DelayStrategyConfig as RngDelayConfig,
-        MultiCandidatePolicy as RngMultiCandidatePolicy, estimate_delay as estimate_rng_delay,
     },
     filter::{ShinyFilter as RngShinyFilter, TargetFilter as RngFilter},
     generator::{
@@ -552,55 +545,8 @@ pub fn delay_policy(config: &HuntConfig, species: u32, starter_auto: bool) -> Hu
     }
 }
 
-/// 统一通过 bdsp_rng 执行 Delay 数学估算，配置仓库只负责持久化样本。
-pub fn estimate_delay(
-    store: &DelayStore,
-    policy: &HuntDelay,
-    species: u32,
-    starter_auto: bool,
-) -> Result<u32, WorkflowFailure> {
-    let strategy = match policy.strategy {
-        StoreStrategy::Fixed => RngDelayStrategy::Fixed,
-        StoreStrategy::Last => RngDelayStrategy::Last,
-        StoreStrategy::Mode => RngDelayStrategy::Mode,
-        StoreStrategy::Median => RngDelayStrategy::Median,
-        StoreStrategy::Mean => RngDelayStrategy::Rolling,
-        StoreStrategy::Ema => RngDelayStrategy::Ema,
-        StoreStrategy::TrimmedMean => RngDelayStrategy::Trimmed,
-        StoreStrategy::DenseInterval => RngDelayStrategy::Dense,
-    };
-    let config = RngDelayConfig {
-        strategy,
-        baseline_delay: u64::from(policy.base),
-        multi_candidate_policy: match policy.multi_candidate_policy.unwrap_or_default() {
-            StoreMultiCandidatePolicy::Ignore => RngMultiCandidatePolicy::Ignore,
-            StoreMultiCandidatePolicy::Weighted => RngMultiCandidatePolicy::Weighted,
-        },
-        window_size: policy.window,
-        ewma_alpha: policy.ewma_alpha.unwrap_or(0.5),
-        dense_interval_width: u64::from(policy.dense_interval_width.unwrap_or(2)),
-    };
-    let baseline = store
-        .legacy_baseline(species)
-        .into_iter()
-        .flat_map(|entry| &entry.samples)
-        .chain(store.mode_samples(species, delay_bucket_for_species(species, starter_auto)))
-        .map(|sample| DelaySampleRound {
-            candidates: sample
-                .candidates
-                .iter()
-                .map(|&value| u64::from(value))
-                .collect(),
-            round_number: sample.round_number,
-            observed_at: sample.observed_at.clone(),
-            excluded: sample.excluded,
-        })
-        .collect::<Vec<_>>();
-    let reference = policy.recommended_base.map(u64::from);
-    estimate_rng_delay(&config, &baseline, reference)
-        .and_then(|result| u32::try_from(result.value).ok())
-        .ok_or_else(|| WorkflowFailure::script("Delay 估算失败"))
-}
+// SPEC-09：保留运行器的估算入口，样本状态与估算共用借用历史的适配层。
+pub use crate::delay::estimate_delay;
 
 fn ledger_strategy(strategy: StoreStrategy) -> DelayStrategy {
     match strategy {

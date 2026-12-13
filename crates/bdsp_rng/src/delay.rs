@@ -122,43 +122,47 @@ pub struct DelayEstimate {
     pub used_fallback: bool,
 }
 
-fn evaluate(
-    config: &DelayStrategyConfig,
-    rounds: &[DelaySampleRound],
-) -> (Vec<Vec<u64>>, Vec<DelaySampleStatus>) {
-    use DelaySampleStatus::{Ambiguous, Empty, Excluded, FixedStrategy, OutsideWindow, Used};
-    let mut effective = Vec::new();
-    let allow_multi = config.strategy != DelayStrategy::Last
-        && config.multi_candidate_policy == MultiCandidatePolicy::Weighted;
-    let window = if config.strategy == DelayStrategy::Last {
-        1
-    } else {
-        config.window_size
-    };
-    let mut statuses = Vec::with_capacity(rounds.len());
-    for round in rounds.iter().rev() {
-        let mut values = round.candidates.clone();
-        values.sort_unstable();
-        values.dedup();
-        let status = if round.excluded {
+/// 从最新轮向前的有效窗口。样本页和估算入口共用此规则，分页偏移也要消耗有效轮。
+pub struct DelayWindow {
+    strategy: DelayStrategy,
+    allow_multi: bool,
+    remaining: usize,
+}
+
+impl DelayWindow {
+    /// 以已校验的策略初始化，Last 始终只使用最近的唯一候选轮。
+    pub fn new(config: &DelayStrategyConfig) -> Self {
+        Self {
+            strategy: config.strategy,
+            allow_multi: config.strategy != DelayStrategy::Last
+                && config.multi_candidate_policy == MultiCandidatePolicy::Weighted,
+            remaining: if config.strategy == DelayStrategy::Last {
+                1
+            } else {
+                config.window_size
+            },
+        }
+    }
+
+    /// 按新到旧顺序传入一轮的排除标记与帧值。仅 Used 消耗一个窗口名额。
+    pub fn classify<T: Eq>(&mut self, excluded: bool, candidates: &[T]) -> DelaySampleStatus {
+        use DelaySampleStatus::{Ambiguous, Empty, Excluded, FixedStrategy, OutsideWindow, Used};
+        if excluded {
             Excluded
-        } else if values.is_empty() {
+        } else if candidates.is_empty() {
             Empty
-        } else if config.strategy == DelayStrategy::Fixed {
+        } else if self.strategy == DelayStrategy::Fixed {
             FixedStrategy
-        } else if values.len() > 1 && !allow_multi {
+        } else if !self.allow_multi && candidates[1..].iter().any(|v| *v != candidates[0]) {
+            // SPEC-9C：原始观测允许重复值，完全相同的多个候选去重后仍为唯一帧。
             Ambiguous
-        } else if effective.len() == window {
+        } else if self.remaining == 0 {
             OutsideWindow
         } else {
-            effective.push(values);
+            self.remaining -= 1;
             Used
-        };
-        statuses.push(status);
+        }
     }
-    statuses.reverse();
-    effective.reverse();
-    (effective, statuses)
 }
 
 /// 返回每轮样本状态。输入应按观测时间升序排列，窗口从最后一轮向前计算。
@@ -167,7 +171,16 @@ pub fn evaluate_delay_samples(
     config: &DelayStrategyConfig,
     rounds: &[DelaySampleRound],
 ) -> Option<Vec<DelaySampleStatus>> {
-    valid(config).then(|| evaluate(config, rounds).1)
+    valid(config).then(|| {
+        let mut window = DelayWindow::new(config);
+        let mut statuses: Vec<_> = rounds
+            .iter()
+            .rev()
+            .map(|round| window.classify(round.excluded, &round.candidates))
+            .collect();
+        statuses.reverse();
+        statuses
+    })
 }
 
 fn valid(config: &DelayStrategyConfig) -> bool {
@@ -181,17 +194,8 @@ fn integer(value: u64) -> Rational {
     Rational::from_integer(value.into())
 }
 
-/// 返回一轮去重后的唯一候选。
-///
-/// `Last` 只需要知道该轮是否所有候选都相同，不需要为排序和去重复制整轮
-/// 历史数据。SPEC-09 要求最近有效唯一候选，重复上报同一帧仍属于唯一候选。
-fn unique_candidate(candidates: &[u64]) -> Option<u64> {
-    let (&first, rest) = candidates.split_first()?;
-    rest.iter().all(|&value| value == first).then_some(first)
-}
-
 fn decimal(value: f64) -> Option<Rational> {
-    // SPEC-09：采用 Rust 最短十进制表示解析 EMA 系数，兼容 `1e-7` 等极小系数，
+    // 采用 Rust 最短十进制表示解析 EMA 系数，兼容 `1e-7` 等极小系数，
     // 避免浮点近似让半帧取整或边界权重发生变化。
     let text = value.to_string();
     let (digits, exponent) =
@@ -285,7 +289,7 @@ fn dense(points: Vec<(u64, Rational)>, width: u64, reference: u64) -> Rational {
         let twice_center = u128::from(*start) + u128::from(points[right - 1].0);
         let key = (
             -weight.clone(),
-            twice_center.abs_diff(u128::from(reference).saturating_mul(2)),
+            twice_center.abs_diff(2 * u128::from(reference)),
             twice_center,
             *start,
         );
@@ -306,6 +310,22 @@ pub fn estimate_delay(
     rounds: &[DelaySampleRound],
     reference_delay: Option<u64>,
 ) -> Option<DelayEstimate> {
+    estimate_borrowed(
+        config,
+        rounds
+            .iter()
+            .map(|round| (round.excluded, round.candidates.as_slice())),
+        reference_delay,
+    )
+}
+
+/// 直接借用从旧到新的 `(排除标记, 候选帧切片)`。参考值和结果均为帧，非法参数返回 None。
+/// 仅向后端请求实际需要的样本，配置库可直接提供 u32，数学调用者可保留 u64 全宽。
+pub fn estimate_borrowed<'a, T: 'a + Copy + Eq + Into<u64>>(
+    config: &DelayStrategyConfig,
+    rounds: impl DoubleEndedIterator<Item = (bool, &'a [T])>,
+    reference_delay: Option<u64>,
+) -> Option<DelayEstimate> {
     use DelayStrategy::{Dense, Ema, Fixed, Last, Median, Mode, Rolling, Trimmed};
     if !valid(config) {
         return None;
@@ -322,38 +342,24 @@ pub fn estimate_delay(
     if strategy == Fixed {
         return Some(result);
     }
-    // SPEC-09：Last 只需逆序查找一条唯一候选，避免复制和排序整段历史样本。
-    if strategy == Last {
-        for round in rounds.iter().rev() {
-            if round.excluded || round.candidates.is_empty() {
-                continue;
-            }
-            if let Some(value) = unique_candidate(&round.candidates) {
-                result.valid_round_count = 1;
-                result.candidate_count = 1;
-                result.value = value;
-                return Some(result);
-            }
-        }
-        result.effective_strategy = Fixed;
-        result.used_fallback = true;
-        return Some(result);
-    }
-    // SPEC-09：只收集窗口尾部的有效轮次，避免无意义地遍历并分配早于窗口的样本。
-    let allow_multi = config.multi_candidate_policy == MultiCandidatePolicy::Weighted;
-    let mut used = Vec::with_capacity(config.window_size.min(rounds.len()));
-    for round in rounds.iter().rev() {
-        if round.excluded || round.candidates.is_empty() {
+    // SPEC-9C：只借用本轮所需的尾部样本，排除与多候选规则同样作用于只读基线。
+    let mut window = DelayWindow::new(config);
+    let mut used = Vec::new();
+    for (excluded, candidates) in rounds.rev() {
+        if window.classify(excluded, candidates) != DelaySampleStatus::Used {
             continue;
         }
-        let mut values = round.candidates.clone();
+        if strategy == Last {
+            result.valid_round_count = 1;
+            result.candidate_count = 1;
+            result.value = candidates[0].into();
+            return Some(result);
+        }
+        let mut values: Vec<u64> = candidates.iter().copied().map(Into::into).collect();
         values.sort_unstable();
         values.dedup();
-        if values.len() > 1 && !allow_multi {
-            continue;
-        }
         used.push(values);
-        if used.len() == config.window_size {
+        if window.remaining == 0 {
             break;
         }
     }
@@ -365,20 +371,19 @@ pub fn estimate_delay(
     used.reverse();
     result.valid_round_count = used.len();
     result.candidate_count = used.iter().map(Vec::len).sum();
-    let points = weighted_points(&used);
     let reference = reference_delay.unwrap_or(config.baseline_delay);
     let raw = match strategy {
-        Fixed => unreachable!(),
-        Last => integer(used[0][0]),
+        Fixed | Last => unreachable!(),
         Mode => {
+            let points = weighted_points(&used);
             let (&value, _) = points.iter().min_by(|(a, aw), (b, bw)| {
                 bw.cmp(aw)
                     .then_with(|| (a.abs_diff(reference), a).cmp(&(b.abs_diff(reference), b)))
             })?;
             integer(value)
         }
-        Median => median(&points.into_iter().collect::<Vec<_>>()),
-        Rolling => mean(&points),
+        Median => median(&weighted_points(&used).into_iter().collect::<Vec<_>>()),
+        Rolling => mean(&weighted_points(&used)),
         Ema => {
             let alpha = decimal(config.ewma_alpha)?;
             let remain = integer(1) - &alpha;
@@ -392,11 +397,11 @@ pub fn estimate_delay(
         Trimmed if used.len() < 5 => {
             result.effective_strategy = Rolling;
             result.used_fallback = true;
-            mean(&points)
+            mean(&weighted_points(&used))
         }
-        Trimmed => trimmed(points),
+        Trimmed => trimmed(weighted_points(&used)),
         Dense => dense(
-            points.into_iter().collect(),
+            weighted_points(&used).into_iter().collect(),
             config.dense_interval_width,
             reference,
         ),

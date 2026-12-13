@@ -15,6 +15,7 @@ cargo clippy -p bdsp_rng --all-features -- -D warnings
 - `ScanRange.extra_adv` 的首尾都纳入生成。归档 ID 示例的 `max_advances` 为排他帧数，换算为本接口时减一。`offset` 仅影响 RNG。筛选与取消在生成期间执行，候选按 Adv 排序。`reverse_lookup` 使用指定的等级、努力值和面板，并按版本展开玫瑰公园同组。
 - 性格与个性使用从零开始的索引。面板、种族值和 IV 数组均按 HP / 攻击 / 防御 / 特攻 / 特防 / 速度。个性词条按游戏的 HP / 攻击 / 防御 / 速度 / 特攻 / 特防 扫描顺序编号。
 - Delay 的候选为非负整数帧，同轮重复候选先去重。加权模式把每轮权重均分给候选，使用有理数保留同权判断和半帧舍入。
+- `estimate_borrowed` 接受从旧到新的排除标记和 `u32` 或 `u64` 候选切片。Fixed 不读样本，Last 从末尾找唯一候选，其余策略只收集有效窗口。`bdsp_automation::delay` 将同物种 `legacy_baselines` 接在当前模式样本之前。分页从最新轮开始使用 `DelayWindow` 分类，跳过前页时仍扣除其中有效的轮次。
 
 ## 参考与验证
 
@@ -22,3 +23,5 @@ cargo clippy -p bdsp_rng --all-features -- -D warnings
 - [PokéFinder 4.3.2](https://github.com/Admiral-Fish/PokeFinder/tree/2d5c6afed9240f2bdb98634b5b8b1fab352aefa5) 提供 BDSP 生成规则及 `Core/Resources/Personal/Gen8/personal_bdsp.bin`。冻结的二进制数据 SHA-256 为 `4e5cbcb1fbe7ffe559ead6555dc02878e0d9b8700ce185998b381cfbb4db7ec3`。`species_data.rs` 按原始顺序从[共享数据目录](../../data/pokefinder/)中的 `pokefinder-bdsp.json` 和 `iv-species-bdsp.json` 提取预设、词条和物种名。PokéFinder 数据版权为 © 2017–2024 Admiral_Fish、bumba 和 EzPzStreamz，许可见同目录的 `LICENSE.PokeFinder.txt`。
 - [Rayon 1.12.0](https://docs.rs/rayon/1.12.0/) 扫描 4096 帧的连续分块。[num-rational 0.4.2](https://docs.rs/num-rational/0.4.2/) 和 [num-bigint 0.4.8](https://docs.rs/num-bigint/0.4.8/) 用于精确重现归档 Delay 的 `Fraction` 语义。
 - 集成测试加载 `crates/test_corpus/rng/` 下的四份黄金记录。`first_blink_entry_diff.json` 另测三种首眨时刻和六种玩家入口。NCC、真实视频采样延迟、脚本触发与手柄上报需要对应模块或实机继续验收。
+- `tests/delay_differential.rs` 使用 `3ef82ce` 冻结的测试专用算法，逐轮对照分类、估值、实际策略、回退及参与计数。另有手写答案覆盖空库、多候选、半帧及极值。
+- 在 `crates/` 下运行 `cargo test -p bdsp_automation --release --test delay_allocations -- --nocapture` 可测真实首轮冻结入口。历史对照可将同一测试复制到旧版独立目录。使用带 ISO 时间、候选为 72 的 10、1,000、100,000 轮内存快照，均值取最近 5 轮。计时为预热后 5 批的单次调用中位数（纳秒），字节数为该线程调用中申请的总容量，含重新分配的新容量和目标解析，不含读盘与建库。
