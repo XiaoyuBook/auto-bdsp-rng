@@ -239,9 +239,10 @@ fn hunt_checker<'a>(config: &HuntConfig) -> ReadinessChecker<HuntPreflight<'a>> 
         } else {
             config.shiny_threshold_sec
         };
-        let valid = (0.0..=300.0).contains(&threshold)
-            && (!(config.escape_continue || spec.is_some_and(|r| r.requires_ocr))
-                || threshold > 0.0)
+        // SPEC-12/19：启动检查与后续轮次冻结使用同一判闪边界。
+        let valid = managed
+            .map_or(HuntRecipe::Custom, HuntRecipe::Managed)
+            .valid_threshold(threshold, config.escape_continue)
             && managed.is_none_or(|r| r.allows_start(config.start))
             && config.range <= 1_000_000_000
             && config.max_wait <= 1_000_000_000

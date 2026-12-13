@@ -263,6 +263,12 @@ impl HuntRecipe {
         self.managed().is_some()
     }
 
+    // SPEC-12/19：主动关闭判闪只适用于不续搜的普通定点。后续轮次也必须守住准入条件。
+    pub(crate) fn valid_threshold(self, seconds: f64, escape: bool) -> bool {
+        (0.0..=300.0).contains(&seconds)
+            && (seconds > 0.0 || !(escape || self.managed().is_some_and(|r| r.spec().requires_ocr)))
+    }
+
     /// 准入、账本、测种广播使用相同的任务类型。
     pub fn kind(self) -> TaskKind {
         self.managed()
@@ -349,7 +355,12 @@ impl HuntRunFrozen {
             prepared.scripts["shiny"].script_wait_frames
         };
         prepared.first_round.script_wait_frames = wait_frames;
-        validate_round(&prepared.first_round, species, recipe)?;
+        validate_round(
+            &prepared.first_round,
+            species,
+            recipe,
+            config.escape_continue,
+        )?;
         Ok(Self {
             config: config.clone(),
             prepared,
@@ -549,6 +560,7 @@ fn validate_round(
     round: &RoundFrozen,
     species: u16,
     recipe: HuntRecipe,
+    escape: bool,
 ) -> Result<(), WorkflowFailure> {
     if round.species != species
         || !round
@@ -558,10 +570,7 @@ fn validate_round(
     {
         return Err(WorkflowFailure::script("本轮缺少与运行物种一致的目标条件"));
     }
-    if round
-        .shiny_threshold_sec
-        .is_some_and(|seconds| !seconds.is_finite() || seconds < 0.0)
-        || round.delay < 0
+    if !recipe.valid_threshold(round.shiny_threshold_sec.unwrap_or(0.0), escape) || round.delay < 0
     {
         return Err(WorkflowFailure::script("Delay 或判闪阈值无效"));
     }
@@ -648,7 +657,7 @@ impl<'a> HuntRunner<'a> {
             let latest = latest.and_then(|mut frozen| {
                 frozen.script_wait_frames = self.frozen.wait_frames;
                 frozen.target = frozen.target.or_else(|| previous_target.clone());
-                validate_round(&frozen, species, self.frozen.recipe)?;
+                validate_round(&frozen, species, self.frozen.recipe, config.escape_continue)?;
                 Ok(frozen)
             });
             let frozen = latest
@@ -2331,7 +2340,8 @@ impl HuntRound<'_, '_, '_> {
                 measured: interval,
                 threshold,
                 unit: "秒".into(),
-                higher_means: "超过阈值判为出闪".into(),
+                // SPEC-12：等于阈值也停机，仍须由玩家核对。
+                higher_means: "达到阈值提示疑似闪光".into(),
             }),
         });
         // SPEC-20: 定点和托管统一按住 Capture 5000 毫秒；失败仍停在闪光现场。
@@ -4926,6 +4936,53 @@ mod tests {
                     &["出现了！"][..]
                 } else {
                     &["去吧", "上吧"][..]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn next_round_cannot_disable_judgment_required_at_launch() {
+        // SPEC-12/19：另一窗口在首轮保存 0，托管和逃跑续搜均不得带着关闭的判闪进入下一轮。
+        for species in [387, 390, 393] {
+            let recipe = HuntRecipe::Managed(ManagedRecipe::from_species(species).unwrap());
+            let mut round = frozen_round(66);
+            round.species = species as u16;
+            round.target.as_mut().unwrap().species = round.species;
+            for seconds in [Some(5.0), Some(0.0), None, Some(0.001)] {
+                round.shiny_threshold_sec = seconds;
+                assert_eq!(
+                    validate_round(&round, round.species, recipe, false).is_ok(),
+                    seconds.is_some_and(|s| s > 0.0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn escape_stops_before_restarting_with_zero_threshold() {
+        // 首轮的有效阈值已冻结，第二轮 Provider 返回 0。只有普通无逃跑模式可以继续。
+        for escape in [true, false] {
+            let h = Harness::new();
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                h.now.advance_by(duration);
+            };
+            let ctx = h.context(&sleep);
+            let provider = Provider::default();
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Infinite,
+            );
+            run.config.escape_continue = escape;
+            run.prepared.first_round.shiny_threshold_sec = Some(5.0);
+            let report = HuntRunner::new(run, &provider).run(&ctx).unwrap();
+            assert_eq!(
+                (report.code, report.key.round),
+                if escape {
+                    (StopCode::ScriptError, 2)
+                } else {
+                    (StopCode::CaptureExhausted, 5)
                 }
             );
         }
