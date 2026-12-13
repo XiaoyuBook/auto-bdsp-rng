@@ -6,12 +6,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arbiter::VirtualClock;
+use arbiter::{Clock, VirtualClock};
 use bdsp_config_store::{
     Rect,
     configs::{ConfigStore, OcrRegion},
 };
 use bdsp_core_gateway::{CoreGateway, GatewayOptions};
+use controller_port::{MockEasyConTransport, SwitchButton, SwitchReport};
 use serde_json::{Value, json};
 use video_hub::FrameHub;
 use vision_ops::ocr::MockOcrEngine;
@@ -24,6 +25,11 @@ struct Fixture {
 
 impl Fixture {
     fn new(ocr: MockOcrEngine) -> Self {
+        Self::with_keepalive(ocr, None)
+    }
+
+    // SPEC-18: 自动测种的保活由手柄写入完成后建立的业务等待驱动。空闲等帧时不推进计时。
+    fn with_keepalive(ocr: MockOcrEngine, controller: Option<&MockEasyConTransport>) -> Self {
         let mut bytes = [0; 8];
         getrandom::fill(&mut bytes).unwrap();
         let dir = std::env::temp_dir().join(format!(
@@ -35,7 +41,26 @@ impl Fixture {
         let mut options = GatewayOptions::new(&dir, dir.join("scripts"));
         options.clock = Some(clock.clone());
         options.ocr = Some(Arc::new(ocr));
+        if let Some(pad) = controller.cloned() {
+            let clock = clock.clone();
+            options.automation_sleeper = Some(Arc::new(move |duration, cancel| {
+                if pad
+                    .reports()
+                    .last()
+                    .is_some_and(|r| r.buttons == [SwitchButton::L])
+                {
+                    assert!(clock.advance_by(duration));
+                } else {
+                    cancel.wait_cancelled_until(Instant::now() + duration);
+                }
+            }));
+        }
         let core = CoreGateway::new(options).unwrap();
+        if let Some(pad) = controller {
+            core.controller_port()
+                .connect_with("COM20", Box::new(pad.clone()))
+                .unwrap();
+        }
         Self { core, clock, dir }
     }
 
@@ -332,6 +357,16 @@ fn publish_eye(fixture: &Fixture, at: u64, closed: bool) {
     fixture.clock.advance_to(at + 12);
 }
 
+// SPEC-15: 闭眼状态切换必定穿透覆盖层限频。等真实匹配结果再覆盖 latest，避免用墙钟猜测采集进度。
+#[track_caller]
+fn wait_eye(rx: &std::sync::mpsc::Receiver<bdsp_core_gateway::GatewayEventEnvelope>, closed: bool) {
+    wait_event(rx, |e| {
+        e["type"] == "overlay"
+            && e["overlay"]["matchPreview"] == false
+            && e["overlay"]["blinking"] == closed
+    });
+}
+
 #[test]
 fn seed_eye_threshold_accepts_the_same_range_in_every_start_path() {
     // SPEC-15: 0.35 是固定反例。即使识别区间为空，也应能开始采集。
@@ -413,9 +448,9 @@ fn hunt_profile_rejects_exclusive_targets_before_any_input() {
 fn hunt_search_uses_the_trainer_profile_frozen_at_admission() {
     use bdsp_rng::SeedPair64;
     let run = |tid: u16, sid: u16| {
-        let fixture = Fixture::new(MockOcrEngine::fixed("", 0.99));
+        let mock = MockEasyConTransport::new();
+        let fixture = Fixture::with_keepalive(MockOcrEngine::fixed("", 0.99), Some(&mock));
         saved_seed(&fixture, "normal", 0, false);
-        let _mock = mock_controller(&fixture);
         let rx = fixture.core.subscribe_events();
         fixture.request(
             "scripts.save",
@@ -437,8 +472,13 @@ fn hunt_search_uses_the_trainer_profile_frozen_at_admission() {
             SeedPair64(0x1234_5678_9ABC_DEF0, 0x1234_FEDC_BA98_7654),
             0,
             40,
+            Some(&mock),
         );
-        let event = wait_event(&rx, |e| e["type"] == "search.snapshot");
+        let event = wait_event(&rx, |e| {
+            e["type"] == "search.snapshot"
+                && e["snapshot"]["runId"] == started["runId"]
+                && e["snapshot"]["round"] == 1
+        });
         let snapshot = &event["snapshot"];
         let page = fixture.request("records.candidates", json!({
             "runId":started["runId"],"round":snapshot["round"],"snapshotId":snapshot["snapshotId"],
@@ -581,8 +621,7 @@ fn keepalive_lease_and_write_errors_are_visible_in_manual_and_probe() {
         );
         if !busy {
             // 第 9 眨后设定下一次写入出错，避免把握手或占锁的初始归中当作保活失败。
-            // 使用 thread::sleep 而非 park_timeout，避免与 mpsc::Receiver::recv_timeout 共享线程 park 令牌导致提前返回。
-            thread::sleep(Duration::from_millis(80));
+            wait_eye(&rx, false);
             for done in 1..=10 {
                 let at = 2034 * done;
                 publish_eye(&fixture, at, true);
@@ -594,7 +633,7 @@ fn keepalive_lease_and_write_errors_are_visible_in_manual_and_probe() {
                 }
                 if done < 10 {
                     publish_eye(&fixture, at + 800, false);
-                    thread::sleep(Duration::from_millis(35));
+                    wait_eye(&rx, false);
                 }
             }
         }
@@ -623,44 +662,53 @@ fn drive_blinks(
     seed: bdsp_rng::SeedPair64,
     start: u64,
     count: u64,
+    controller: Option<&MockEasyConTransport>,
 ) -> (u64, u64) {
     use bdsp_rng::Xorshift128;
     let mut due = Xorshift128::new(seed).advanced(start);
     let mut done = 0;
-    let origin = arbiter::Clock::now_ms(fixture.clock.as_ref());
-    // 入口抓取当前时钟之后才开始投递回放；每次闭眼由网关进度确认。
-    // 使用 thread::sleep 而非 park_timeout，避免 mpsc::Receiver::recv_timeout 残留的 unpark 令牌导致跳过等待。
-    thread::sleep(Duration::from_millis(70));
+    let origin = fixture.clock.now_ms();
+    // SPEC-15: 当前画面已实际参与 NCC 匹配，首眨才不会落进启动暖机窗口。
+    wait_event(rx, |e| {
+        e["type"] == "capture.progress" && e["done"] == 0 && e["total"] == count
+    });
+    wait_eye(rx, false);
     for i in 0..1000 {
         let mark = due.next_u32() & 15;
         if mark > 1 {
             continue;
         }
         let at = origin + 2507 + i * 1017;
-        publish_eye(fixture, at, true);
         done += 1;
+        // SPEC-18: 在第 10、20、30 眨故意挂住串口写回执，模拟计眨进度先于保活动作完成。
+        let hold = controller
+            .filter(|_| done % 10 == 0 && done < count)
+            .map(|pad| (pad, pad.reports().len(), pad.block_next_write_completion()));
+        publish_eye(fixture, at, true);
         wait_event(rx, |e| e["type"] == "capture.progress" && e["done"] == done);
-        if done % 10 == 0 && done < count {
-            // SPEC-18: 有手柄时每第 10 眨会按住 L 100 ms 保活；在虚拟时钟下先放行该 100 ms，避免吞掉睁眼帧。
-            thread::sleep(Duration::from_millis(25));
-            fixture.clock.advance_to(at + 150);
-            thread::sleep(Duration::from_millis(25));
+        if let Some((pad, before, gate)) = hold {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            assert!(gate.wait_until_entered(deadline));
+            assert_eq!(pad.reports()[before].buttons, [SwitchButton::L]);
+            let pressed = fixture.clock.now_ms();
+            gate.release();
+            assert!(pad.wait_for_reports(before + 2, deadline));
+            assert_eq!(pad.reports()[before + 1], SwitchReport::NEUTRAL);
+            assert_eq!(fixture.clock.now_ms() - pressed, 100);
         }
         if mark == 1 {
-            // 双眨的第二次闭眼需要不同像素，重复采集的上一帧会被去重。
+            // SPEC-15: 双眨中间的短暂睁眼不结束 700ms 观察窗，状态翻转让第二次闭眼也有确定回执。
+            publish_eye(fixture, at + 200, false);
+            wait_eye(rx, false);
             publish_gray(fixture, at + 356, 2, 2, &[0, 129, 128, 255]);
             fixture.clock.advance_to(at + 368);
-            thread::sleep(Duration::from_millis(35));
+            wait_eye(rx, true);
         }
         publish_eye(fixture, at + 820, false);
-        if done % 10 == 0 && done < count {
-            thread::sleep(Duration::from_millis(25));
-            publish_eye(fixture, at + 950, false);
-        }
+        wait_eye(rx, false);
         if done == count {
             return (at, start + i + 1);
         }
-        thread::sleep(Duration::from_millis(35));
     }
     panic!("回放未达到 {count} 眨");
 }
@@ -687,8 +735,10 @@ fn probe_and_manual_seed_capture_share_recent_success_and_use_saved_parameters()
             SeedPair64(0x5184_5678_9ABC_DEF0, 0x9234_FEDC_BA98_7654),
         ),
     ] {
+        // 上次播放的轮询时钟已越过末帧时间。每次启动前提供一张符合新起点的独立帧。
+        publish_gray(&fixture, fixture.clock.now_ms() + 1, 2, 2, &OPEN_EYE);
         fixture.request("capture.start", json!({"seedConfigId":SEED_CONFIG_ID,"mode":"seed","test":test,"npc":61,"threshold":1.0}));
-        let (at, _) = drive_blinks(&fixture, &rx, pair, 0, 40);
+        let (at, _) = drive_blinks(&fixture, &rx, pair, 0, 40, None);
         let recent = wait_event(&rx, |e| e["type"] == "capture.lastSuccessfulSeed");
         let result = wait_event(&rx, |e| e["type"] == "capture.result");
         assert_eq!(result["ok"], true, "{result}");
@@ -731,7 +781,7 @@ fn twenty_blink_correction_searches_through_one_million_and_starts_timeline() {
     let rx = fixture.core.subscribe_events();
     let seed = SeedPair64(0x1234_5678_9ABC_DEF0, 0x1234_FEDC_BA98_7654);
     fixture.request("capture.correct", json!({"configId":SEED_CONFIG_ID,"seed0":format!("{:016X}",seed.0),"seed1":format!("{:016X}",seed.1),"npcMode":"onePkNpc","maxAdv":1}));
-    let (at, located) = drive_blinks(&fixture, &rx, seed, 999_450, 20);
+    let (at, located) = drive_blinks(&fixture, &rx, seed, 999_450, 20, None);
     let result = wait_event(&rx, |e| e["type"] == "capture.result");
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(result["adv"], located);
@@ -800,7 +850,10 @@ fn manual_and_probe_capture_emit_live_eye_overlay_and_clear_on_stop() {
             e["type"] == "overlay" && e["overlay"]["blinking"] == false
         });
         assert_eq!(open["overlay"]["matchConfigId"], SEED_CONFIG_ID);
-        assert_eq!(open["overlay"]["matchRoi"], json!({"x":0,"y":0,"w":2,"h":2}));
+        assert_eq!(
+            open["overlay"]["matchRoi"],
+            json!({"x":0,"y":0,"w":2,"h":2})
+        );
         assert_eq!(open["overlay"]["matchAt"], json!({"x":0,"y":0,"w":2,"h":2}));
         assert_eq!(open["overlay"]["threshold"], 0.9);
         assert_eq!(open["overlay"]["matchPreview"], false);
@@ -817,9 +870,7 @@ fn manual_and_probe_capture_emit_live_eye_overlay_and_clear_on_stop() {
 
         fixture.request("capture.stop", json!({}));
         wait_event(&rx, |e| e["type"] == "capture.result");
-        let cleared = wait_event(&rx, |e| {
-            e["type"] == "overlay" && e["overlay"] == json!({})
-        });
+        let cleared = wait_event(&rx, |e| e["type"] == "overlay" && e["overlay"] == json!({}));
         assert_eq!(cleared["overlay"], json!({}));
     }
 }
@@ -938,7 +989,10 @@ fn automated_hunt_capture_emits_live_eye_overlay_and_clears_on_stop() {
             && e["overlay"]["matchPreview"] == false
             && e["overlay"]["blinking"] == false
     });
-    assert_eq!(open["overlay"]["matchRoi"], json!({"x":0,"y":0,"w":2,"h":2}));
+    assert_eq!(
+        open["overlay"]["matchRoi"],
+        json!({"x":0,"y":0,"w":2,"h":2})
+    );
     assert_eq!(open["overlay"]["matchAt"], json!({"x":0,"y":0,"w":2,"h":2}));
 
     publish_eye(&fixture, 2500, true);
@@ -950,8 +1004,6 @@ fn automated_hunt_capture_emits_live_eye_overlay_and_clears_on_stop() {
     assert!(blink["overlay"]["matchScore"].as_f64().unwrap() < 0.9);
 
     fixture.request("task.stop", json!({"runId":started["runId"]}));
-    let cleared = wait_event(&rx, |e| {
-        e["type"] == "overlay" && e["overlay"] == json!({})
-    });
+    let cleared = wait_event(&rx, |e| e["type"] == "overlay" && e["overlay"] == json!({}));
     assert_eq!(cleared["overlay"], json!({}));
 }
