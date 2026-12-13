@@ -170,6 +170,9 @@ impl CoreGateway {
             "hunt.getConfig" => encode(self.hunt_config_wire(self.config.hunt().map_err(config_error)?)?),
             "hunt.saveConfig" => {
                 let _edit = self.automation.edit.lock().unwrap();
+                // SPEC-9C: Delay 库版本、样本格式和估算输入必须在配置文件提交前完成读取校验。
+                // 否则保存成功后响应构造才发现不支持版本，会留下本次请求的半提交配置。
+                self.delay_store()?;
                 let mut store = ConfigStore::new(&self.config_dir);
                 let saved = if let Some(update) = payload.get("delayUpdate") {
                     store
@@ -245,24 +248,27 @@ impl CoreGateway {
                     .insert(update.species, update.delay.clone());
             }
         }
-        let mut saved = store.save_hunt(config, &starters).map_err(error)?;
-        for update in request
+        let ordinary = request
             .delay_updates
-            .into_iter()
+            .iter()
             .filter(|update| !update.starter)
-        {
-            saved = store.update_hunt_delay(update).map_err(error)?;
-        }
-        Ok(saved)
+            .map(|update| (update.species, update.delay.clone()))
+            .collect::<BTreeMap<_, _>>();
+        // SPEC-9C: 全量配置与普通/托管 Delay 更新一次性提交，避免前者已写盘后
+        // 后者失败留下部分成功。方法内部在写盘前完成全部策略校验。
+        store
+            .save_hunt_with_delay_updates(config, &starters, &ordinary)
+            .map_err(error)
     }
 
     fn hunt_config_wire(&self, mut config: HuntConfig) -> Result<HuntConfig, GatewayError> {
         let species = config.target.species;
         config.delay = self.estimate(species, false, pick_delay(&config, species, false))?;
-        // SPEC-9C: 已退役顶层 starterDelay，统一通过 starterDelaysBySpecies 返回当前物种御三家估算。
+        // SPEC-9C / SPEC-32: 计算出的托管回退策略只用于当前响应与预检，不能写入
+        // starterDelaysBySpecies。该表只表示玩家明确保存的专属策略，否则普通策略
+        // 后续变化将无法影响托管回退结果（72 → 阈值校准 → 74 反例）。
         if config.starter_auto {
-            let delay = self.estimate(species, true, pick_delay(&config, species, true))?;
-            config.starter_delays_by_species.insert(species, delay);
+            let _ = self.estimate(species, true, pick_delay(&config, species, true))?;
         }
         Ok(config)
     }
@@ -1460,6 +1466,99 @@ mod tests {
                 ["escape"]
             );
         }
+    }
+
+    #[test]
+    fn gateway_starter_fallback_tracks_normal_delay_without_persisting_estimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let scripts_dir = dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        let core = CoreGateway::new(crate::GatewayOptions::new(dir.path(), &scripts_dir)).unwrap();
+        let fixed = |base| json!({
+            "strategy": "fixed",
+            "base": base,
+            "nextEstimate": base,
+            "window": 5
+        });
+        let mut config = core.request("hunt.getConfig", json!({})).unwrap();
+        config["delay"] = fixed(72);
+        config["delaysBySpecies"] = json!({"387": fixed(72)});
+        core.request(
+            "hunt.saveConfig",
+            json!({
+                "config": config,
+                "delayUpdates": [{"species": 387, "starter": false, "delay": fixed(72)}]
+            }),
+        )
+        .unwrap();
+
+        // 首次开启托管时没有专属策略，返回值不得把 72 固化到 starterDelaysBySpecies。
+        config = core.request("hunt.getConfig", json!({})).unwrap();
+        config["starterAuto"] = json!(true);
+        let starter = core
+            .request("hunt.saveConfig", json!({"config": config}))
+            .unwrap();
+        assert!(starter["starterDelaysBySpecies"].get("387").is_none());
+
+        // 切回普通模式显式保存 74，再次开启托管应动态回退到 74。
+        config = core.request("hunt.getConfig", json!({})).unwrap();
+        config["starterAuto"] = json!(false);
+        config["delay"] = fixed(74);
+        config["delaysBySpecies"]["387"] = fixed(74);
+        core.request(
+            "hunt.saveConfig",
+            json!({
+                "config": config,
+                "delayUpdates": [{"species": 387, "starter": false, "delay": fixed(74)}]
+            }),
+        )
+        .unwrap();
+        config = core.request("hunt.getConfig", json!({})).unwrap();
+        config["starterAuto"] = json!(true);
+        let starter = core
+            .request("hunt.saveConfig", json!({"config": config}))
+            .unwrap();
+        assert_eq!(starter["delay"]["base"], 74);
+        assert!(starter["starterDelaysBySpecies"].get("387").is_none());
+
+        let persisted: Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("automation/hunt.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(persisted["starterDelaysBySpecies"].get("387").is_none());
+    }
+
+    #[test]
+    fn save_config_rejects_bad_delay_store_before_writing_hunt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let scripts_dir = dir.path().join("scripts");
+        std::fs::create_dir_all(scripts_dir.clone()).unwrap();
+        let automation = dir.path().join("automation");
+        std::fs::create_dir_all(&automation).unwrap();
+        let original = json!({
+            "target": {"species": 387, "groups": [{"shiny": "either"}]},
+            "starterAuto": false,
+            "shinyThresholdSec": 4.0,
+            "starterShinyThresholdSec": 5.0,
+            "starterDelaysBySpecies": {}
+        });
+        let hunt_path = automation.join("hunt.json");
+        std::fs::write(&hunt_path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let before = std::fs::read(&hunt_path).unwrap();
+        // SPEC-9C: 不支持的校准库版本应在配置提交前失败，不能先改判闪阈值。
+        std::fs::write(
+            automation.join("delay-samples-v1.json"),
+            br#"{"version":2,"legacy_baselines":{},"modes":{}}"#,
+        )
+        .unwrap();
+        let core = CoreGateway::new(crate::GatewayOptions::new(dir.path(), &scripts_dir)).unwrap();
+        let result = core.request(
+            "hunt.saveConfig",
+            json!({"config": {"target": {"species": 387, "groups": [{"shiny": "either"}]}, "starterAuto": false, "shinyThresholdSec": 7.5, "starterShinyThresholdSec": 5.0, "starterDelaysBySpecies": {}}}),
+        );
+        let error = result.unwrap_err();
+        assert!(error.message.contains("Delay 校准库版本"), "{}", error.message);
+        assert_eq!(std::fs::read(&hunt_path).unwrap(), before);
     }
 
     #[test]

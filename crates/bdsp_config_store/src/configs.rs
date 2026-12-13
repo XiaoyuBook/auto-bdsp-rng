@@ -379,9 +379,8 @@ impl HuntConfig {
             // SPEC-9C: 磁盘配置字段类型错误时必须保留原文件，并要求玩家备份后重新配置。
             invalid(format!("定点配置字段类型或格式无效，请先备份原文件后重新配置：{error}"))
         })?;
-        config
-            .starter_delays_by_species
-            .retain(|id, _| STARTER_SPECIES.contains(id));
+        // SPEC-9C: 先完整解析并校验每个物种，禁止用 retain 静默丢弃不支持的配置。
+        // 玩家文件中的非法键必须触发备份与重新配置提示，原文件保持不变。
         if config.delay_species.is_some() || !config.delay.is_default() {
             config
                 .delays_by_species
@@ -389,7 +388,11 @@ impl HuntConfig {
                 .or_insert_with(|| config.delay.clone());
         }
         config.attach_delay();
-        config.validate()?;
+        config.validate().map_err(|error| {
+            // SPEC-9C: 磁盘中的非法物种、策略或样本结构必须明确要求备份重配，
+            // 不能把校验错误当成可过滤的扩展字段。
+            invalid(format!("定点配置无效，请先备份原文件后重新配置：{error}"))
+        })?;
         Ok(config)
     }
 
@@ -678,7 +681,29 @@ impl ConfigStore {
         config: HuntConfig,
         starter_delay_updates: &BTreeMap<u32, HuntDelay>,
     ) -> Result<HuntConfig, StoreError> {
+        self.save_hunt_with_delay_updates(config, starter_delay_updates, &BTreeMap::new())
+    }
+
+    /// 保存定点配置以及普通/御三家 Delay 显式更新的一次性事务。
+    ///
+    /// SPEC-9C: 所有校验在唯一一次写盘前完成，避免全量配置已提交后某个
+    /// Delay 更新失败造成半成功。`ordinary_delay_updates` 和
+    /// `starter_delay_updates` 只代表玩家本次明确修改的策略。
+    pub fn save_hunt_with_delay_updates(
+        &mut self,
+        config: HuntConfig,
+        starter_delay_updates: &BTreeMap<u32, HuntDelay>,
+        ordinary_delay_updates: &BTreeMap<u32, HuntDelay>,
+    ) -> Result<HuntConfig, StoreError> {
         config.validate()?;
+        for (&species, delay) in ordinary_delay_updates {
+            validate_hunt_species(species, false)?;
+            delay.strategy_config()?;
+        }
+        for (&species, delay) in starter_delay_updates {
+            validate_hunt_species(species, true)?;
+            delay.strategy_config()?;
+        }
         let saved = self.hunt()?;
         let mut next = HuntConfig::normalize(serde_json::to_value(config)?)?;
         let species = next.target.species;
@@ -694,6 +719,12 @@ impl ConfigStore {
         }
         starters.extend(
             starter_delay_updates
+                .iter()
+                .map(|(&id, delay)| (id, delay.clone())),
+        );
+        // 显式普通更新优先于陈旧窗口中的全量 Delay 表，仍与全量配置共用同一提交。
+        ordinary.extend(
+            ordinary_delay_updates
                 .iter()
                 .map(|(&id, delay)| (id, delay.clone())),
         );
