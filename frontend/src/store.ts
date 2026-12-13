@@ -761,6 +761,8 @@ export function connectBackend(b: Backend, { mainTauriWindow = false } = {}) {
   const stopBackend = b.subscribe((e) => setState((s) => reduce(s, e)));
   return () => {
     stopBackend();
+    // 断开后清除全局后端引用，避免异步页面回调继续写入已卸载窗口。
+    if (backend === b) backend = null;
     if (tauriPadBackend === b) {
       tauriPadBackend = null;
       padClosedRevision++;

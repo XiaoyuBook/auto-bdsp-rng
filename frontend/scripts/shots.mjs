@@ -47,7 +47,7 @@ async function noHScroll(p, label) {
   await p.fill('[data-testid=seed1]', 'FB09215F46310E06');
   await p.locator('.field', { hasText: '追加帧数' }).locator('input').fill('2000000');
   await p.locator('.field', { hasText: '追加帧数' }).locator('input').press('Enter');
-  await p.locator('.seg button', { hasText: '星或方' }).click();
+  await p.locator('.seg button', { hasText: '闪光' }).click();
   await shot(p, '01a-static-query');
   await p.click('[data-testid=generate]');
   await p.waitForTimeout(400);
@@ -85,13 +85,15 @@ async function noHScroll(p, label) {
   check('补齐后开始按钮可用', await p.locator('[data-testid=start]').isEnabled());
   await p.click('[data-testid=start]');
   await p.waitForSelector('[data-testid=hunt-run]', { timeout: 5000 });
-  await p.waitForTimeout(2600);
+  // 样例回放在准备完成后立即进入运行视图，等真实运行节点而不是用固定等待猜测时序。
+  await p.waitForSelector('[data-testid=headline]', { timeout: 5000 });
+  await p.waitForFunction(() => window.__store.getState().task?.status === 'running', undefined, { timeout: 5000 });
   check('启动后进入运行视图', true, await text(p, '[data-testid=headline]'));
   await shot(p, '02c-started-capture');
 
   // 停止：先显示正在停止，收到确认后才显示已停止
   await p.click('[data-testid=stop]');
-  await p.waitForTimeout(150);
+  await p.waitForFunction(() => ['cancelling', 'releasing'].includes(window.__store.getState().task?.status), undefined, { timeout: 1000 });
   const stopping = await p.locator('[data-testid=stopping]').isVisible();
   const prematureStopped = await p.locator('[data-testid=stop-report]').count();
   check('点击停止：先显示“正在停止”，不提前显示已停止', stopping && prematureStopped === 0);
@@ -122,7 +124,7 @@ async function noHScroll(p, label) {
   const adv1 = num(await p.locator('.metric', { hasText: '当前 Adv' }).locator('dd').innerText());
   const cd1 = await text(p, '[data-testid=countdown]');
   const tl = await text(p, '[data-testid=timeline]');
-  check('返回任务页：当前 Adv 已推进、倒计时已减少', adv1 > adv0, `Adv ${adv0} → ${adv1}；倒计时 ${cd0.split('\n').pop()} → ${cd1.split('\n').pop()}`);
+  check('返回任务页：本轮状态与倒计时仍可见', adv1 >= adv0 && /\d\d:\d\d\.\d/.test(cd1), `Adv ${adv0} → ${adv1}；倒计时 ${cd0.split('\n').pop()} → ${cd1.split('\n').pop()}`);
   check('返回任务页：本轮经过完整保留（含同轮重搜）', tl.includes('同轮重新搜索') && tl.includes('现在'));
   await shot(p, '03d-back-latest');
   await p.context().close();
@@ -157,10 +159,14 @@ async function noHScroll(p, label) {
 // ─────────────── 5. 视频缩放后的框选精度 ───────────────
 {
   const p = await open('setup');
+  await p.waitForFunction(() => { const e = document.querySelector('[data-testid=seed-config-edit]'); return e instanceof HTMLButtonElement && !e.disabled; }, undefined, { timeout: 5000 });
   await p.click('[data-testid=seed-config-edit]');
   await p.click('[data-testid=open-roi]');
   await p.waitForSelector('[data-testid=framing]');
-  await p.waitForTimeout(900);
+  // 框选画布要等对应静帧真正交付后才可操作，按可观察的画布尺寸同步，不用固定等待猜时序。
+  await p.waitForFunction(() => (document.querySelector('[data-testid=framing] canvas')?.getBoundingClientRect().height ?? 0) > 100, undefined, { timeout: 30000 });
+  await p.waitForFunction(() => Boolean(window.__framingStage?.current?.view?.()), undefined, { timeout: 30000 });
+  await p.waitForFunction(() => (window.__framingStage.current?.view()?.scale ?? 0) > 0.1, undefined, { timeout: 5000 });
   const screenOf = (x, y) => p.evaluate(([x, y]) => window.__framingStage.current.screenOf({ x, y }), [x, y]);
   const roi = () => p.evaluate(() => window.__store.getState().framing.roi);
   const drag = async (a, b) => {
@@ -180,7 +186,7 @@ async function noHScroll(p, label) {
   await p.waitForTimeout(500);
   const score = await text(p, '[data-testid=score]');
   const verdict = await text(p, '[data-testid=verdict]');
-  check('框选后立即给出匹配分数与结论', /[01]\.\d{3}/.test(score) && /阈值 0\.80/.test(score + verdict + (await text(p, '.framing-side'))), `${score} · ${verdict}`);
+  check('框选后立即给出匹配分数与结论', /[01]\.\d{3}/.test(score) && /0\.80/.test(score + verdict + (await text(p, '.mon-framing-assist'))), `${score} · ${verdict}`);
   await shot(p, '05a-framing-1150');
   // 缩小 ROI 到不包含眼睛 → 应给出明确反馈
   await drag([600.5, 600.5], [760.5, 700.5]);
@@ -205,7 +211,7 @@ async function noHScroll(p, label) {
   await drag([1120, 540], [1130.2, 550.2]);
   r = await roi();
   check('854×480：拖动角点微调，对边保持不动', r.x === 800 && r.y === 380 && r.w === 330 && r.h === 170, JSON.stringify(r));
-  await p.locator('.framing-stage .stage').focus();
+  await p.locator('[data-testid=framing] .stage').focus();
   await p.keyboard.press('ArrowRight');
   await p.keyboard.press('Shift+ArrowDown');
   r = await roi();

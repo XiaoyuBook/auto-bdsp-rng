@@ -59,9 +59,9 @@ export function App() {
   const secondary = preview || padOverlay;
   useEffect(() => {
     let active = true;
+    let unsubscribe: (() => void) | undefined;
     if (desktopBackend) {
       if (!secondary) setState(() => ({ nav: { page: 'static', seq: 0 } }));
-      let unsubscribe: (() => void) | undefined;
       try {
         unsubscribe = connectBackend(desktopBackend, { mainTauriWindow: !secondary && isTauri });
       } catch (error) {
@@ -75,29 +75,38 @@ export function App() {
       setBooted(true);
       return () => { active = false; };
     }
+    let sample: SampleBackend | undefined;
+    // 异步加载完成后才会建立样例订阅，清理函数必须覆盖这段竞态。
     void import('./sample/backend').then(({ SampleBackend }) => {
       if (!active) return;
-      sampleBackend = new SampleBackend();
-      (window as any).__backend = sampleBackend;
+      sample = new SampleBackend();
+      sampleBackend = sample;
+      (window as any).__backend = sample;
       (window as any).__store = { getState, setState };
-      const unsubscribe = connectBackend(sampleBackend);
+      unsubscribe = connectBackend(sample);
       const params = new URLSearchParams(location.search);
       const scene = secondary ? 'setup' : (params.get('scene') as SceneId) || 'setup';
-      sampleBackend.boot(scene);
+      sample.boot(scene);
       if (!secondary) {
         const page = params.get('page');
         if (page) setState(() => ({ nav: { page: page as any, seq: 99 } }));
         else if (scene === 'tid' || scene === 'tidDone') setState(() => ({ nav: { page: 'tid', seq: 99 } }));
       }
       setBooted(true);
-      return unsubscribe;
     }).catch((error: unknown) => {
       if (active) {
         setState(() => ({ runtimeError: error instanceof Error ? error.message : String(error) }));
         setBooted(true);
       }
     });
-    return () => { active = false; sampleBackend = null; };
+    return () => {
+      active = false;
+      unsubscribe?.();
+      unsubscribe = undefined;
+      sample?.dispose();
+      if (sampleBackend === sample) sampleBackend = null;
+      if (typeof window !== 'undefined' && (window as any).__backend === sample) delete (window as any).__backend;
+    };
   }, [secondary]);
   useEffect(() => {
     if (!booted || secondary) return;

@@ -27,6 +27,16 @@ const VERSION_EXCLUSIVE_SPECIES: Partial<Record<number, 'BD' | 'SP'>> = {
 export type SceneId = 'setup' | 'waiting' | 'guard' | 'starter' | 'tid' | 'tidDone' | 'fresh';
 
 const PREVIEW_PREFERENCES_KEY = 'auto-bdsp-rng.sample.preview';
+const SAMPLE_WORKSPACE_PREFERENCES_KEY = 'auto-bdsp-rng.sample.workspace';
+
+function sampleWorkspacePreferences(): Commands['prefs.get']['res'] {
+  try {
+    const saved = JSON.parse(globalThis.localStorage?.getItem(SAMPLE_WORKSPACE_PREFERENCES_KEY) ?? '{}');
+    return { previewAlwaysOnTop: false, previewShowRegions: true, zoomFactor: null, monitorCollapsed: false, monitorWidth: typeof saved?.monitorWidth === 'number' ? saved.monitorWidth : null };
+  } catch {
+    return { previewAlwaysOnTop: false, previewShowRegions: true, zoomFactor: null, monitorCollapsed: false, monitorWidth: null };
+  }
+}
 
 function samplePreviewPreferences(): Commands['preview.prefs.get']['res'] {
   try {
@@ -46,6 +56,7 @@ import { PHASE_LABEL } from '../lib/phase';
 const rid = () => 'R' + Date.now().toString(36).slice(-5).toUpperCase();
 
 export class SampleBackend implements Backend {
+  private disposed = false;
   private listeners = new Set<Listener>();
   private logId = 1;
   private tlId = 1;
@@ -156,7 +167,7 @@ export class SampleBackend implements Backend {
     userEnabled: false, groupEnabled: false, onCompleted: true, onFailed: true, onStopped: false, attachImage: false,
   };
   private qqBinding: Commands['notify.getQqBinding']['res'] = { ok: true, status: 'idle', remainingSeconds: 0, generation: 0 };
-  private preferences: Commands['prefs.get']['res'] = { previewAlwaysOnTop: false, previewShowRegions: true, zoomFactor: null, monitorCollapsed: false };
+  private preferences: Commands['prefs.get']['res'] = sampleWorkspacePreferences();
   private previewPreferences = samplePreviewPreferences();
   private keyboard: Commands['controller.getKeyboard']['res'] = { enabled: false, available: true };
   private accepted: AcceptedCapture | undefined;
@@ -189,6 +200,7 @@ export class SampleBackend implements Backend {
 
   constructor() {
     this.matcher.ready.then(() => {
+      if (this.disposed) return;
       // 样例：内置配置的模板都取自样例帧中的同一只眼睛（御三家略有不同）
       for (const c of this.seedConfigs) {
         if (!c.hasTemplate) continue;
@@ -202,6 +214,16 @@ export class SampleBackend implements Backend {
       }
       this.pushOverlay();
     });
+  }
+  /** 中文注释：窗口卸载时释放样例订阅、运行定时器和录制定时器，避免 StrictMode 重挂载串入旧场景。 */
+  dispose() {
+    this.disposed = true;
+    this.clearRunTimers();
+    clearInterval(this.recordTimer);
+    this.recordTimer = 0;
+    this.listeners.clear();
+    this.preparing = undefined;
+    this.run = null;
   }
   private attachLabelTemplate(label: ImageLabel, t: Template) {
     this.labelTemplates.set(label.name, t);
@@ -419,6 +441,7 @@ export class SampleBackend implements Backend {
       case 'prefs.get': return r({ ...this.preferences });
       case 'prefs.save':
         this.preferences = { ...this.preferences, ...p };
+        globalThis.localStorage?.setItem(SAMPLE_WORKSPACE_PREFERENCES_KEY, JSON.stringify({ monitorWidth: this.preferences.monitorWidth }));
         this.emit({ type: 'prefs.changed', preferences: { ...this.preferences } });
         return r({ ...this.preferences });
       case 'preview.prefs.get': return r({ ...this.previewPreferences });
@@ -1348,11 +1371,19 @@ export class SampleBackend implements Backend {
     this.beginRound({ ...this.newRound(4, kind, species, starter ? 67 : 80, starter ? 0 : 36, now - 4 * 60_000), seed0: 'E4C1A9077B2D53F0', seed1: '19A0BC77D3E2F481' });
     this.candidates.set(`${runId}:4`, rows);
     this.updateRound({ candidateCount: rows.length, lockedAdv: rows[5].adv, researchCount: starter ? 0 : 1 });
+    if (scene === 'guard') {
+      rows[5] = { ...rows[5], source: 'reverse', tags: ['matched', 'unique'] };
+      this.candidates.set(`${runId}:4`, rows);
+    }
     this.emit({ type: 'target.locked', runId, round: 4, candidate: rows[5], researched: !starter });
-    if (scene === 'waiting') this.setPhase('waitTrigger');
+    if (scene === 'waiting') {
+      this.setPhase('waitTrigger');
+      this.tl('info', '同轮重新搜索完成', { reason: '静态样例回放' });
+    }
     else if (scene === 'guard') {
       this.setPhase('reverse');
       this.updateRound({ outcome: 'reverseGuard', endedAt: now });
+      this.log('hunt', '反查保护：唯一匹配个体为星闪', 'warn');
       this.finishRun({ runId, round: 4, phase: 'reverse', code: 'reverseGuard', title: '反查保护停机：唯一匹配个体是星闪', detail: '静态样例展示反查保护停机。', evidence: [], candidateIds: [rows[5].id], suggestions: [] });
     } else if (scene === 'starter') {
       this.setPhase('starterDialog', 2, 4, '御三家对话推进');
@@ -1365,7 +1396,8 @@ export class SampleBackend implements Backend {
   private staticGenerate(q: Commands['static.generate']['req']['query']) {
     const jobId = 'J' + rid();
     const profile: AppliedStaticProfile = { version: q.profile?.version ?? 'BD', tid: q.profile?.tid ?? 12345, sid: q.profile?.sid ?? 54321, pid: q.pid?.toUpperCase() };
-    const rows = this.fixtureCandidates(q.species, Math.min(64, q.extraAdv + 1), q.initialAdv + q.offset).map(({ id: _id, tags: _tags, ...row }) => row as StaticRow);
+    // 浏览器样例只提供固定候选夹具，数量覆盖分页走查；实际百万帧计算由 Rust 入口负责。
+    const rows = this.fixtureCandidates(q.species, Math.min(512, q.extraAdv + 1), q.initialAdv + q.offset).map(({ id: _id, tags: _tags, ...row }) => row as StaticRow);
     this.staticJobs.set(jobId, { rows, appliedProfile: profile, done: true });
     this.emit({ type: 'static.progress', jobId, scanned: rows.length, range: q.extraAdv + 1, matched: rows.length, done: true, appliedProfile: profile });
     return jobId;

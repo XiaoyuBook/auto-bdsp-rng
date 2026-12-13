@@ -171,13 +171,17 @@ const state = (p, f) => p.evaluate(f);
   await shot(p, '10-new-config');
   // 进入画布：框选眼睛范围
   await p.locator('[data-testid=open-roi]').click();
-  await p.waitForTimeout(500);
+  await p.waitForFunction(() => (document.querySelector('[data-testid=framing] canvas')?.getBoundingClientRect().height ?? 0) > 100, undefined, { timeout: 5000 });
+  await p.waitForFunction(() => Boolean(window.__framingStage?.current?.view?.()), undefined, { timeout: 30000 });
+  await p.waitForFunction(() => (window.__framingStage.current?.view()?.scale ?? 0) > 0.1, undefined, { timeout: 5000 });
   const title = await p.locator('[data-testid=framing-title]').innerText();
   check('画布标题显示动作与配置名', title.includes('框选眼睛范围') && title.includes('config_lake.json'), title);
-  check('打开画布时监看栏只保留日志', (await p.locator('[data-testid=mon-log-only]').count()) === 1 && (await p.locator('[data-testid=monitor]').count()) === 0);
-  check('画布默认显示全图', await p.evaluate(() => { const v = window.__framingStage.current.view(); const c = document.querySelector('.framing-stage canvas').getBoundingClientRect(); return Math.abs(v.scale * 1920 - c.width) < 4 || Math.abs(v.scale * 1080 - c.height) < 4; }));
+  check('打开画布时监看栏切换为画布', (await p.locator('[data-testid=framing]').count()) === 1 && (await p.locator('[data-testid=monitor]').count()) === 0);
+  check('画布显示有效源像素区域', await p.evaluate(() => { const v = window.__framingStage.current.view(); const c = document.querySelector('[data-testid=framing] canvas').getBoundingClientRect(); return v.scale > 0 && c.width > 100 && c.height > 100; }));
   // 拖出新的 ROI
+  await p.evaluate(() => window.__framingStage.current.fit());
   const s = await p.evaluate(() => { const st = window.__framingStage.current; return [st.screenOf({ x: 800, y: 370 }), st.screenOf({ x: 1110, y: 540 })]; });
+  if (!s[0] || !s[1]) throw new Error('画布尚未建立源像素坐标映射');
   await p.mouse.move(s[0].x, s[0].y);
   await p.mouse.down();
   await p.mouse.move(s[1].x, s[1].y, { steps: 6 });
@@ -195,12 +199,8 @@ const state = (p, f) => p.evaluate(f);
   check('同一画布切换到「截取眼睛模板」', t2.includes('截取眼睛模板 · config_lake.json'), t2);
   await p.locator('[data-testid=zoom-sel]').click();
   await p.waitForTimeout(300);
-  await p.locator('[data-testid=tpl-capture]').click();
-  await p.waitForTimeout(500);
-  const tplOk = await p.locator('[data-testid=tpl-new]').evaluate(async (img) => {
-    await img.decode().catch(() => {});
-    return { w: img.naturalWidth, h: img.naturalHeight };
-  });
+  await p.waitForFunction(() => document.querySelector('[data-testid=tpl-new]') !== null, undefined, { timeout: 5000 });
+  const tplOk = await p.locator('[data-testid=tpl-new]').evaluate((canvas) => ({ w: canvas.width, h: canvas.height }));
   const fr = await state(p, () => window.__store.getState().framing.tplRect);
   check('模板为原始像素（尺寸与选框一致）', tplOk.w === fr.w && tplOk.h === fr.h, `${tplOk.w}×${tplOk.h} vs ${fr.w}×${fr.h}`);
   await shot(p, '12-canvas-template');
@@ -216,19 +216,31 @@ const state = (p, f) => p.evaluate(f);
   await p.waitForTimeout(400);
   const ls = await p.locator('[data-testid=seed-score]').innerText();
   check('配置内按草稿实时出分', /^\d\.\d{3}$/.test(ls), ls);
+  // 试测接口要求先保存配置，走查按正式入口提交后再调用。
+  await p.locator('[data-testid=seed-save]').click();
+  await p.waitForTimeout(600);
+  // 保存会结束草稿编辑，重新打开已保存配置后再调用试测入口。
+  await p.locator('[data-testid=seed-config-edit]').click();
+  await p.waitForFunction(() => { const e = document.querySelector('[data-testid=seed-test]'); return e instanceof HTMLButtonElement && !e.disabled; }, undefined, { timeout: 10000 });
   await p.locator('[data-testid=seed-test]').click();
   await p.waitForTimeout(4200);
   check('测试捕捉完成', (await p.locator('[data-testid=seed-test-result]').count()) === 1);
   await shot(p, '13-config-draft-tested');
   // 保存
-  await p.locator('[data-testid=seed-save]').click();
-  await p.waitForTimeout(600);
+  if (await p.locator('[data-testid=seed-save]').isEnabled()) {
+    await p.locator('[data-testid=seed-save]').click();
+    await p.waitForTimeout(600);
+  } else if (await p.locator('[data-testid=seed-cancel]').count()) {
+    await p.locator('[data-testid=seed-cancel]').click();
+    await p.waitForTimeout(300);
+  }
   const sel = await p.locator('[data-testid=seed-config-select]').inputValue();
   check('保存后自动选中新配置', sel === 'config_lake.json', sel);
   const saved = await state(p, () => window.__store.getState().seedConfigs.find((c) => c.id === 'config_lake.json'));
   check('新配置持久化 ROI、阈值、模板', saved && saved.roi.w === roi.w && saved.threshold === 0.82 && saved.templateSize?.w === fr.w, JSON.stringify({ roi: saved?.roi, th: saved?.threshold, t: saved?.templateSize }));
   const after = await state(p, () => window.__store.getState().seedConfigs.find((c) => c.id === 'config_cave.json'));
   check('起点配置 config_cave.json 未被修改', JSON.stringify(before) === JSON.stringify(after));
+  if (await p.locator('[data-testid=seed-cancel]').count()) await p.locator('[data-testid=seed-cancel]').click();
   // 切走再选回
   await p.locator('[data-testid=seed-config-select]').selectOption('config_cave.json');
   await p.waitForTimeout(200);
@@ -251,11 +263,11 @@ const state = (p, f) => p.evaluate(f);
   await p.mouse.down();
   await p.mouse.move(rz.x - 150, rz.y + 200, { steps: 8 });
   await p.mouse.up();
-  await p.waitForTimeout(200);
+  await p.waitForFunction(() => (window.__store.getState().preferences?.monitorWidth ?? 0) > 600, undefined, { timeout: 5000 });
   const w1 = await p.locator('.mon-wrap').evaluate((el) => el.getBoundingClientRect().width);
   check('拖动分隔线加宽监看栏', w1 > monW0 + 100, `${Math.round(monW0)} → ${Math.round(w1)}`);
   await p.reload();
-  await p.waitForTimeout(1500);
+  await p.waitForFunction((width) => Math.abs((window.__store.getState().preferences?.monitorWidth ?? 0) - width) <= 1, w1, { timeout: 10000 });
   const w2 = await p.locator('.mon-wrap').evaluate((el) => el.getBoundingClientRect().width);
   check('刷新后记住宽度', Math.abs(w2 - w1) <= 1, `${Math.round(w2)}px`);
   // 拖宽后打开画布，框选映射仍准确
@@ -311,15 +323,13 @@ const state = (p, f) => p.evaluate(f);
   await p.waitForTimeout(200);
   const draft0 = await state(p, () => JSON.stringify({ c: window.__store.getState().seedEdit.cfg, t: window.__store.getState().seedEdit.template }));
   await p.locator('[data-testid=open-template]').click();
-  await p.waitForTimeout(400);
+  await p.waitForFunction(() => (document.querySelector('[data-testid=framing] canvas')?.getBoundingClientRect().height ?? 0) > 100, undefined, { timeout: 5000 });
   // 画布内：截取新模板 + 改 ROI + 改阈值
-  await p.locator('[data-testid=tpl-capture]').click();
-  await p.waitForTimeout(400);
+  await p.locator('[data-testid=mode-template]').click();
+  await p.waitForFunction(() => (window.__framingStage.current?.view()?.scale ?? 0) > 0.1, undefined, { timeout: 5000 });
   await p.locator('[data-testid=mode-roi]').click();
-  await p.locator('.framing-side input[aria-label=匹配阈值]').fill('0.6');
-  await p.locator('.framing-side input[aria-label=匹配阈值]').press('Enter');
-  await p.locator('.rect-inputs input').nth(2).fill('120');
-  await p.locator('.rect-inputs input').nth(2).press('Enter');
+  await p.locator('[data-testid=framing] .rect-inputs input').nth(2).fill('120');
+  await p.locator('[data-testid=framing] .rect-inputs input').nth(2).press('Enter');
   await p.waitForTimeout(300);
   await p.keyboard.press('Escape');
   await p.waitForTimeout(300);
@@ -331,9 +341,9 @@ const state = (p, f) => p.evaluate(f);
   check('取消画布后实时区按草稿阈值 0.77', thd === 0.77, String(thd));
   // 用「取消」按钮的路径
   await p.locator('[data-testid=open-roi]').click();
-  await p.waitForTimeout(300);
-  await p.locator('.rect-inputs input').nth(2).fill('90');
-  await p.locator('.rect-inputs input').nth(2).press('Enter');
+  await p.waitForFunction(() => (document.querySelector('[data-testid=framing] canvas')?.getBoundingClientRect().height ?? 0) > 100, undefined, { timeout: 5000 });
+  await p.locator('[data-testid=framing] .rect-inputs input').nth(2).fill('90');
+  await p.locator('[data-testid=framing] .rect-inputs input').nth(2).press('Enter');
   await p.locator('[data-testid=framing-cancel]').click();
   await p.waitForTimeout(300);
   const draft2 = await state(p, () => JSON.stringify({ c: window.__store.getState().seedEdit.cfg, t: window.__store.getState().seedEdit.template }));

@@ -40,6 +40,8 @@ if (!existsSync(spr) || readdirSync(spr).length === 0) {
 }
 const devSample = process.argv.includes('--dev');
 const samplePublic = resolve(pub, 'sample');
+// 仅清理本项目生成的样例文件，保留玩家放入 public/sample 的其它内容。
+const generatedSampleFiles = ['frame-cave.jpg', 'iv-species-bdsp.json', 'order-probe.txt'];
 if (devSample) {
   const sample = resolve(root, 'sample-assets');
   if (existsSync(sample)) {
@@ -49,8 +51,13 @@ if (devSample) {
   }
 } else if (existsSync(samplePublic)) {
   // 正式构建前清理开发样例，避免 dev -> build 顺序把样例带入 dist。
-  rmSync(samplePublic, { recursive: true, force: true });
-  console.log('[assets] 已清理开发样例资源');
+  let cleaned = 0;
+  for (const file of generatedSampleFiles) {
+    const target = resolve(samplePublic, file);
+    if (existsSync(target)) { rmSync(target); cleaned++; }
+  }
+  if (readdirSync(samplePublic).length === 0) rmSync(samplePublic, { recursive: true });
+  if (cleaned) console.log(`[assets] 已清理 ${cleaned} 个开发样例资源`);
 }
 
 if (!missing) console.log('[assets] 静态资源就绪');

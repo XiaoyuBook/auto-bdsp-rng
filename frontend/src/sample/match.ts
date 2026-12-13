@@ -45,6 +45,9 @@ export class SampleMatcher {
         this.img = img;
         resolve();
       };
+      // 中文注释：开发样例资源缺失时也要结束初始化，配置列表等非画面功能不能永久等待。
+      img.onerror = () => resolve();
+      img.onabort = () => resolve();
       img.src = url;
     });
   }

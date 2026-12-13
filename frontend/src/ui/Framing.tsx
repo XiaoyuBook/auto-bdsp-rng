@@ -217,6 +217,7 @@ export function FramingWorkspace({ onCollapse }: { onCollapse?: () => void }) {
   return (
     <aside className={'mon mon-framing ' + (mode === 'template' ? 'tpl-mode' : 'roi-mode')} aria-label={TITLE[mode]} data-testid="framing" data-mode={mode}>
       <div className="mon-h mon-framing-h">
+        <b data-testid="framing-title">{TITLE[mode]} · {f.configId}</b>
         <div className="seg" role="tablist" aria-label="选取内容">
           <button role="tab" aria-selected={mode === 'roi'} className={mode === 'roi' ? 'on' : ''} onClick={() => setMode('roi')} data-testid="mode-roi">眼睛范围</button>
           <button
