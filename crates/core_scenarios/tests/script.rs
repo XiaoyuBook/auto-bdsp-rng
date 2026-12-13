@@ -175,7 +175,7 @@ impl Drop for Replay {
 
 fn wait_event(
     rx: &mpsc::Receiver<GatewayEventEnvelope>,
-    matches: impl Fn(&Value) -> bool,
+    mut matches: impl FnMut(&Value) -> bool,
 ) -> Value {
     let end = deadline();
     loop {
@@ -521,6 +521,13 @@ fn skipped_ocr_branch_makes_zero_label_requests_and_zero_frame_reads() {
 
 #[test]
 fn tid_takeover_keeps_keyboard_in_standby_after_cancel() {
+    // SPEC-LOCK: 接管准备阶段已置 busy，但此时还没有轮次账本。分别在入账、进入测种、取得租约后取消。
+    for boundary in ["round.started", "phase", "capture.progress"] {
+        cancel_tid_during_capture(boundary);
+    }
+}
+
+fn cancel_tid_during_capture(boundary: &str) {
     use video_hub::{
         CaptureSource,
         synthetic::{Fault, SyntheticSource},
@@ -563,8 +570,22 @@ fn tid_takeover_keeps_keyboard_in_standby_after_cancel() {
     });
     assert!(replay.serial.wait_for_reports(begin + 2, deadline()));
     replay.assert_standby();
+    wait_event(&rx, |event| {
+        let key = if boundary == "round.started" {
+            &event["summary"]
+        } else {
+            event
+        };
+        event["type"] == boundary && key["runId"] == run_id && key["round"] == 1
+    });
     replay.request("task.stop", json!({"runId":run_id}));
-    idle(&rx);
+    // SPEC-LOCK: 设备观察器可在释放运行槽后先发空闲，必须等同一任务的终态和空闲都到达。
+    let (mut stopped, mut idle) = (false, false);
+    wait_event(&rx, |event| {
+        stopped |= event["type"] == "run.stopped" && event["report"]["runId"] == run_id;
+        idle |= event["type"] == "app.activity" && event["activity"]["busy"] == false;
+        stopped && idle
+    });
     let state = replay.core.core_snapshot();
     assert_eq!(state.run.data, arbiter::RunSlotState::Idle);
     let terminal = state.terminal.data.expect("取消应生成终态");
