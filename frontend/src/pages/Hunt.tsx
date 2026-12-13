@@ -406,7 +406,10 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
                 <div className="field">
                   <label htmlFor="hunt-shiny-threshold">{starter ? '御三家判闪阈值' : '普通定点判闪阈值'}</label>
                   <NumInput key={starter ? 'starter' : 'ordinary'} id="hunt-shiny-threshold" value={threshold} min={starter ? 0.05 : 0} max={300} step={0.05} suffix="秒" onChange={(v) => set(starter ? { starterShinyThresholdSec: v } : { shinyThresholdSec: v })} />
-                  <span className="hint">{threshold === 0 ? '自动 OCR 判闪已关闭。撞闪脚本和已配置的反查仍会执行。' : starter ? '「去吧/上吧」到战斗按钮的间隔超过阈值即判为出闪。' : '「出现了！」到「去吧/上吧」的间隔超过阈值即判为出闪。设为 0 可关闭自动判闪。'}</span>
+                  {/* SPEC-12: 关键词取决于目标物种，阈值来源及能否关闭取决于托管模式。 */}
+                  <span className="hint">{threshold === 0 ? '自动 OCR 判闪已关闭。撞闪脚本和已配置的反查仍会执行。' : <>
+                    {canStarter ? '「去吧/上吧」到战斗按钮' : '「出现了！」到「去吧/上吧」'}的间隔达到阈值时提示疑似闪光。{!starter && '设为 0 可关闭自动判闪。'}
+                  </>}</span>
                 </div>
                 {/* SPEC-20: 普通定点和御三家共用开关，出闪时由后端长按截图键 5 秒。 */}
                 <div className="field">

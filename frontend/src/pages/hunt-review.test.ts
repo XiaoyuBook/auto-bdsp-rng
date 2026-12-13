@@ -223,6 +223,38 @@ it.each((['sync', 'noSync'] as const).flatMap((mode) => [false, true].map((legac
   expect(items.some(({ id }) => id === 'sync_switch' || id === 'sync_shiny')).toBe(false);
 });
 
+// SPEC-12: 自定义脚本刷御三家仍看战斗按钮，但阈值取普通模式并允许关闭。
+it.each([
+  ...[387, 390, 393].flatMap((species) => [false, true].map((managed) => ({ species, managed, battle: true }))),
+  ...[483, 493].map((species) => ({ species, managed: false, battle: false })),
+])('判闪提示按物种、阈值按模式 $species / $managed', ({ species, managed, battle }) => {
+  const backend = new SampleBackend();
+  const cfg = readyHunt(backend);
+  cfg.target = { ...cfg.target, species };
+  cfg.starterAuto = managed;
+  cfg.shinyThresholdSec = 4.5;
+  cfg.starterShinyThresholdSec = 5.5;
+  const setCfg = vi.fn();
+  const view = mount(() => HuntConfigView({ cfg, savedConfig: cfg, setCfg, dirty: false, applySaved: vi.fn() }));
+  const tree = view();
+  const input = nodes(tree).find((node) => node.props.id === 'hunt-shiny-threshold')!;
+  expect(input.props.value).toBe(managed ? 5.5 : 4.5);
+  expect(input.props.min).toBe(managed ? 0.05 : 0);
+  input.props.onChange(6.5);
+  expect(setCfg).toHaveBeenCalledWith(expect.objectContaining({
+    shinyThresholdSec: managed ? 4.5 : 6.5, starterShinyThresholdSec: managed ? 6.5 : 5.5,
+  }));
+  expect(text(tree)).toContain(battle ? '「去吧/上吧」到战斗按钮' : '「出现了！」到「去吧/上吧」');
+  expect(backend.huntPreflight(cfg).find((item) => item.id === 'shinyDialog')?.detail)
+    .toBe(battle ? '判闪对话与御三家战斗按钮' : '判闪对话');
+  expect(text(tree)).toContain('间隔达到阈值');
+  if (!managed) {
+    expect(text(tree)).toContain('设为 0 可关闭自动判闪');
+    cfg.shinyThresholdSec = 0;
+    expect(text(view())).toContain('自动 OCR 判闪已关闭');
+  }
+});
+
 // SPEC-11/12: 历史结果依据判闪证据，未识别与关闭判闪都需要人工核对。
 it.each([
   { threshold: 0, recognized: true, outcome: 'unknown' },
