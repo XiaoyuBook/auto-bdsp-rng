@@ -684,7 +684,8 @@ export interface Commands {
   'scripts.record': { req: { action: 'start' | 'pause' | 'resume' | 'stop' }; res: void };
 
   'hunt.delaySamples': { req: { species: number; offset: number; limit: number; starter?: boolean; delay?: HuntDelay }; res: { rows: DelaySample[]; total: number; delay: HuntDelay } };
-  'hunt.setDelaySampleExcluded': { req: { species: number; round: number; excluded: boolean }; res: { ok: true } };
+  /** SPEC-08: 新调用方传当前弹窗的模式，兼容旧调用时允许省略。 */
+  'hunt.setDelaySampleExcluded': { req: { species: number; starter?: boolean; round: number; excluded: boolean }; res: { ok: true } };
   'hunt.clearDelaySamples': { req: { species: number }; res: { ok: true } };
   'hunt.getConfig': { req: {}; res: HuntConfig };
   'hunt.saveConfig': { req: { config: HuntConfig; starterDelayUpdates?: StarterDelaysBySpecies; delayUpdates?: HuntDelayUpdate[] } | { delayUpdate: HuntDelayUpdate }; res: HuntConfig };

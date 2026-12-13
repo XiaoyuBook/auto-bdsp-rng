@@ -98,7 +98,8 @@ export function HuntDelayModal({ delay, species, starter, frozenDelay, sampleRev
         await api().request('hunt.clearDelaySamples', { species });
         setOffset(0);
       } else {
-        await api().request('hunt.setDelaySampleExcluded', { species, round: change.round, excluded: !change.excluded });
+        // SPEC-08: 两个模式可能都有同一轮号，草稿物种和模式可能尚未保存，不能靠磁盘配置猜测。
+        await api().request('hunt.setDelaySampleExcluded', { species, starter, round: change.round, excluded: !change.excluded });
       }
       setConfirmClear(false);
       setResult(undefined);

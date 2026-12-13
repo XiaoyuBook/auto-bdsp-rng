@@ -6,6 +6,7 @@ import { connectBackend, getState, missingRequired, setState } from '../store';
 import { SeedConfigField } from '../ui/SeedConfigEditor';
 import { OUTCOME } from '../ui/run';
 import { HuntConfigView, TransitionConfigSlot } from './Hunt';
+import { HuntDelayModal } from './HuntDelayModal';
 import { RecordsPage } from './Records';
 
 // 与页面现有测试一致，驱动真实 JSX 事件与预览请求，无需另加浏览器依赖。
@@ -304,5 +305,24 @@ it.each([
     const items = Array.isArray(preflight) ? preflight : preflight.items;
     const compatible = !version || version === 'BDSP' || exclusive === 'BDSP' || version === exclusive;
     expect(missingRequired(items).map((item) => item.id)).toEqual(compatible ? [] : ['target']);
+  },
+);
+
+// SPEC-08: 同物种两个桶可有相同轮号，未保存的物种/模式草稿必须随操作明确传输。
+it.each([387, 390, 393].flatMap((species) => [true, false].map((starter) => ({ species, starter }))))(
+  '划除第 1 轮明确指向物种 $species 的 starter=$starter 桶', async ({ species, starter }) => {
+    const delay = { strategy: 'fixed', base: 72, window: 5, nextEstimate: 72 } as const;
+    const request = vi.fn(async (command: string) => command === 'hunt.delaySamples'
+      ? { delay, total: 1, rows: [{ round: 1, observedAt: '', candidates: [72], excluded: false, status: 'fixed_strategy' }] }
+      : { ok: true });
+    disconnect = connectBackend({ request: request as never, subscribe: () => () => {} });
+    const onChange = vi.fn();
+    const view = mount(() => HuntDelayModal({ delay, species, starter, onClose: vi.fn(), onSamplesChanged: vi.fn(), onChange }));
+    view();
+    await vi.advanceTimersByTimeAsync(160);
+    button(view(), '划除').props.onClick();
+    await vi.advanceTimersByTimeAsync(160);
+    expect(request).toHaveBeenCalledWith('hunt.setDelaySampleExcluded', { species, starter, round: 1, excluded: true });
+    expect(onChange).not.toHaveBeenCalled();
   },
 );
