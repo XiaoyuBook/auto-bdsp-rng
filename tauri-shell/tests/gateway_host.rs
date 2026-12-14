@@ -73,9 +73,19 @@ fn synthetic_gateway_through_host() {
             .unwrap_err();
         assert_eq!(error.code.as_deref(), Some("WINDOW_FORBIDDEN"));
         // 自绘标题栏命令只属于无边框主窗，预览和浮窗不能借此移动或关闭主窗。
-        for command in ["window.minimize", "window.toggleMaximize", "window.startDragging", "window.close", "window.state"] {
+        for command in [
+            "window.minimize",
+            "window.toggleMaximize",
+            "window.startDragging",
+            "window.close",
+            "window.state",
+        ] {
             let error = host.request_core(label, command, json!({})).unwrap_err();
-            assert_eq!(error.code.as_deref(), Some("WINDOW_FORBIDDEN"), "{label} {command}");
+            assert_eq!(
+                error.code.as_deref(),
+                Some("WINDOW_FORBIDDEN"),
+                "{label} {command}"
+            );
         }
     }
     assert!(
@@ -197,6 +207,18 @@ fn confirmed_close_after_neutral_failure_keeps_hardware_admission_closed() {
         failure.message.contains("fixture neutral failure"),
         "{failure:?}"
     );
+    // SPEC-LOCK：主窗排空失败后，其他窗口仍无权代替玩家确认关窗，设备也不能重新连接。
+    for label in ["preview", "pad", "external"] {
+        let err = host
+            .request_core(label, "window.close", json!({}))
+            .unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("WINDOW_FORBIDDEN"));
+    }
+    let activity = host
+        .request_core("main", "app.activity", json!({}))
+        .unwrap();
+    assert_eq!(activity["mode"], "shuttingDown");
+    assert_eq!(activity["busy"], true);
     assert!(gateway.controller_port().output().baud_rate.is_none());
     assert_eq!(
         host.request_core("main", "devices.connectEasyCon", json!({}))
@@ -207,6 +229,11 @@ fn confirmed_close_after_neutral_failure_keeps_hardware_admission_closed() {
     );
     host.shutdown_drain().unwrap();
     assert_eq!(gateway.shutdown_drain().unwrap_err(), failure);
+    // SPEC-LOCK：确认离开只影响退出决定，保留原始归中失败并持续拒绝硬件命令。
+    let err = host
+        .request_core("main", "devices.connectEasyCon", json!({}))
+        .unwrap_err();
+    assert_eq!(err.code.as_deref(), Some("SHUTTING_DOWN"));
 }
 
 #[test]

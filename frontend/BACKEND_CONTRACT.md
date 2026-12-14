@@ -30,7 +30,7 @@ interface Backend {
 - Tauri 主窗页面、控件焦点和弹窗都沿用玩家选定的键盘模式。旧主窗命令 `controller.setTypingInInput` 兼容原载荷，不切换模式。`host_input { command: 'cancel', payload: {} }` 用于指针取消和异常丢失指针捕获。`host_input { command: 'padKeydown', payload: { shortcut } }` 仅供主窗和浮窗报告两种验收按键的到达，宿主在手柄会话中累计计数。Tauri 游戏键由原生钩子发送。
 - 视频路径为 `http://bdsp-preview.localhost/live/<generation>`、`frame/<generation>/<frameId>`、`pinned/<generation>/<frameId>` 和 `draft/<draftId>`。`live` 每次返回一张 JPEG。`X-Frame-Key` 是编辑请求中的原始帧号，`X-Frame-Seq` 是用于比较显示顺序的序号，二者独立并以无符号十进制字符串传输。旧 Electron 安全整数帧号仍兼容。切换视频代数时取消旧请求。模板和画面继续可使用宿主显式给出的地址。
 - Seed 配置只锁定 `locked` 列出的字段。Tauri 御三家允许玩家截取模板。`needsTemplateCapture` 表示尚缺模板，UI 提示截取睁眼画面并保存。
-- 主窗为无边框窗口，顶栏自绘最小化、最大化和关闭。`window.minimize`、`window.toggleMaximize`、`window.startDragging`、`window.close`、`window.state` 均为 `{}` → `{ maximized }`，只允许主窗调用，独立预览和手柄浮窗返回 `WINDOW_FORBIDDEN`。`window.close` 与系统关闭按钮一致，仍走排空退出。浏览器样例不显示这些按钮，也不发送这些请求。
+- 主窗为无边框窗口，顶栏自绘最小化、最大化和关闭。`window.minimize`、`window.toggleMaximize`、`window.startDragging`、`window.close`、`window.state` 均为 `{}` → `{ maximized }`，只允许主窗调用，独立预览和手柄浮窗返回 `WINDOW_FORBIDDEN`。`window.close` 与系统关闭按钮一致，仍走排空退出。排空失败后，主窗再次请求关闭可确认归中失败或重试刷盘，硬件请求继续关闭。排空或安装正在进行时仍拒绝重入。浏览器样例不显示这些按钮，也不发送这些请求。
 
 
 ## 1. 基本原则

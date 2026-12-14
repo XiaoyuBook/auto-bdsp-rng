@@ -328,9 +328,11 @@ impl HostState {
     }
 
     fn check_admission(&self, command: &str) -> Result<(), GatewayError> {
+        // SPEC-LOCK：排空失败后硬件入口仍须封闭。主窗自绘关闭要和系统关闭一样，
+        // 允许玩家再次请求退出并确认失败或重试刷盘，正在关闭或安装时仍禁止重入。
         if command != "app.activity"
             && (self.closing.load(Ordering::Acquire)
-                || self.drain_failed.load(Ordering::Acquire)
+                || (command != "window.close" && self.drain_failed.load(Ordering::Acquire))
                 || self.updates.is_installing())
         {
             return Err(GatewayError::coded("SHUTTING_DOWN", "宿主正在排空。"));
@@ -1326,6 +1328,61 @@ pub async fn host_snapshot(window: WebviewWindow) -> Result<Value, GatewayError>
 #[cfg(test)]
 mod regression_tests {
     use super::*;
+
+    #[test]
+    fn main_close_can_retry_failed_drain_only_outside_close_and_install() {
+        // SPEC-LOCK：自绘关闭先经过 host_request 的准入检查，再发系统关窗请求。
+        // 首次排空失败后仅主窗能再次关闭，设备和其他操作仍封闭，排空或安装中不得重入。
+        let host = HostState::default();
+        let verify = |installing: bool| {
+            for failed in [false, true] {
+                host.drain_failed.store(failed, Ordering::Release);
+                for closing in [false, true] {
+                    host.closing.store(closing, Ordering::Release);
+                    for command in [
+                        "window.close",
+                        "window.minimize",
+                        "devices.connectEasyCon",
+                        "app.activity",
+                    ] {
+                        let allowed = match command {
+                            "app.activity" => true,
+                            _ if installing || closing => false,
+                            "window.close" => true,
+                            _ => !failed,
+                        };
+                        let actual =
+                            authorize(MAIN, command).and_then(|()| host.check_admission(command));
+                        assert_eq!(
+                            actual.is_ok(),
+                            allowed,
+                            "{command} failed={failed} closing={closing} installing={installing}: {actual:?}"
+                        );
+                        if let Err(error) = actual {
+                            assert_eq!(error.code.as_deref(), Some("SHUTTING_DOWN"));
+                        }
+                    }
+                }
+            }
+        };
+        verify(false);
+        // 仅用空任务槽和本地断言回调观察安装期间的门禁，不下载、安装或重启程序。
+        let updater =
+            updater::UpdateCoordinator::new(arbiter::AutomationRunSlot::default().drain_gate());
+        host.attach_updater(updater.clone());
+        updater
+            .install_and_restart(
+                std::time::Instant::now() + Duration::from_secs(5),
+                None,
+                vec![],
+                || {
+                    verify(true);
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .unwrap();
+    }
 
     mod app_local_keys {
         include!(concat!(
