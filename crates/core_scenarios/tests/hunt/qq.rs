@@ -50,6 +50,8 @@ pub struct LocalQq {
 }
 
 pub struct Request {
+    method: String,
+    authorized: bool,
     pub path: String,
     pub body: Vec<u8>,
 }
@@ -77,18 +79,32 @@ impl LocalQq {
                         stream.set_read_timeout(Some(WAIT)).unwrap();
                         stream.set_write_timeout(Some(WAIT)).unwrap();
                         let request = read_request(&mut stream);
-                        let answer = match request.path.as_str() {
-                            "/auth/app/getAppAccessToken" => {
+                        // SPEC-16/19：回环端口的无凭据空 GET/HEAD 探测不属于通知协议。明确回 404，
+                        // 不占用投递队列。所有业务请求仍严格核对方法、路径、顺序、正文与重复次数。
+                        let answer = match (request.method.as_str(), request.path.as_str()) {
+                            ("GET" | "HEAD", "/")
+                                if !request.authorized && request.body.is_empty() =>
+                            {
+                                // 探测端可能在取状态前主动断开，不能连带关闭后面的通知连接。
+                                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                continue;
+                            }
+                            ("POST", "/auth/app/getAppAccessToken") => {
                                 json!({"access_token":"test-token","expires_in":"7200"})
                             }
-                            "/api/v2/users/player/upload_prepare" => {
+                            ("POST", "/api/v2/users/player/upload_prepare") => {
                                 json!({"upload_id":"scene","block_size":65536,"parts":[{"index":1,"presigned_url":format!("{server_base}/png") }]})
                             }
-                            "/api/v2/users/player/files" => json!({"file_info":"scene-png"}),
-                            "/png"
-                            | "/api/v2/users/player/messages"
-                            | "/api/v2/users/player/upload_part_finish" => json!({}),
-                            other => panic!("收到意外端点 {other}"),
+                            ("POST", "/api/v2/users/player/files") => {
+                                json!({"file_info":"scene-png"})
+                            }
+                            ("PUT", "/png")
+                            | (
+                                "POST",
+                                "/api/v2/users/player/messages"
+                                | "/api/v2/users/player/upload_part_finish",
+                            ) => json!({}),
+                            (method, path) => panic!("收到意外端点 {method} {path}"),
                         };
                         let body = answer.to_string();
                         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -161,7 +177,10 @@ fn read_request(stream: &mut TcpStream) -> Request {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    let path = line.split_ascii_whitespace().nth(1).unwrap().to_owned();
+    let mut first = line.split_ascii_whitespace();
+    let method = first.next().unwrap().to_owned();
+    let path = first.next().unwrap().to_owned();
+    let mut authorized = false;
     let mut len = 0;
     loop {
         line.clear();
@@ -170,13 +189,53 @@ fn read_request(stream: &mut TcpStream) -> Request {
         if line == "\r\n" {
             break;
         }
-        if let Some((name, value)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            len = value.trim().parse().unwrap();
+        if let Some((name, value)) = line.split_once(':') {
+            authorized |= name.eq_ignore_ascii_case("authorization");
+            if name.eq_ignore_ascii_case("content-length") {
+                len = value.trim().parse().unwrap();
+            }
         }
     }
     let mut body = vec![0; len];
     reader.read_exact(&mut body).unwrap();
-    Request { path, body }
+    Request {
+        method,
+        path,
+        body,
+        authorized,
+    }
+}
+
+#[test]
+fn local_qq_rejects_root_probes_without_consuming_a_delivery() {
+    // SPEC-16/19：本地测试端口还可能收到根路径探测。探测须得到 404，不能使回环服务退出、
+    // 占用通知序号，也不能掩盖随后多发的消息或把错误的鉴权路径当成成功。
+    let local = LocalQq::new();
+    let send = |method: &str, path: &str| {
+        let address = local.base.strip_prefix("http://").unwrap();
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        ).unwrap();
+        // Windows 上读到状态行就断开会中止服务端仍在写入的响应，须按 Connection: close 读完。
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    };
+    for method in ["GET", "HEAD"] {
+        let response = send(method, "/");
+        assert!(response.starts_with("HTTP/1.1 404 "));
+        assert!(response.ends_with("\r\n\r\n"));
+        let path = "/auth/app/getAppAccessToken";
+        let response = send("POST", path);
+        assert!(response.starts_with("HTTP/1.1 200 "));
+        assert_eq!(
+            serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()["access_token"],
+            "test-token"
+        );
+        local.receive(path);
+    }
+    local.assert_no_repeat();
 }

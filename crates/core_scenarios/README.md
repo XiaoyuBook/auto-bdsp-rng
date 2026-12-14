@@ -16,6 +16,8 @@ powershell -ExecutionPolicy Bypass -File scripts/check-rust-architecture.ps1 -Of
 | C · TID | `tid` | `test_corpus/rng/blink_64_munchlax.json` 和 `test_corpus/scenarios/tid_and_hunt_golden.json` |
 | D · 脚本 | `script` | `test_corpus/scripts/ecs_and_il_vectors.json` |
 
+反查保护回放的通知只发往本机临时回环端口。无鉴权头、无正文的根路径 GET 和 HEAD 返回 404，不进入通知队列。测试仍核对鉴权、消息和上传的请求方法、路径、顺序、内容和重复投递。
+
 ## 导出真实宿主快照
 
 [tauri_snapshot.json](tests/fixtures/tauri_snapshot.json) 来自真实 `CoreGateway::snapshot_bundle()`，设备清单保留合成相机和虚拟串口。可用完整对象作为前端 `TauriBackend` 测试的 `host_snapshot` 返回值。新会话的 `sessionEpoch` 及日历时间每次生成，测试对比七个切片的十进制字符串水位、三个追加流的十进制字符串游标，以及事件依赖与游标前后关系。A-core 收到 `run.stopped` 后查询 `app.activity` 核实空闲，空闲广播可先于终态。以下命令可重新导出 UTF-8 JSON。
