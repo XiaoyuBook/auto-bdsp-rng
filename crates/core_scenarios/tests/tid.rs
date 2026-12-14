@@ -610,6 +610,7 @@ fn tid_start_commits_only_after_takeover_and_worker_admission() {
         "video",
         "controller",
         "shutdown",
+        "corrupt",
         #[cfg(windows)]
         "write",
         "accepted",
@@ -670,6 +671,8 @@ fn tid_start_commits_only_after_takeover_and_worker_admission() {
             });
             match case {
                 "cancel" => core.emergency_stop(),
+                // SPEC-22/9C：接管可阻塞。预检之后才损坏的原件也不能被准备好的草稿覆盖。
+                "corrupt" => fs::write(&file, "[[654321]]").unwrap(),
                 "video" => {
                     core.frame_hub().advance_generation();
                 }
@@ -728,10 +731,16 @@ fn tid_start_commits_only_after_takeover_and_worker_admission() {
                     assert_eq!(err.code.as_deref(), Some("PREFLIGHT_BLOCKED"))
                 }
                 "shutdown" => assert_eq!(err.code.as_deref(), Some("SHUTTING_DOWN")),
+                "corrupt" => assert!(err.message.contains("备份"), "{err:?}"),
                 "write" => assert!(err.message.contains("os error"), "{err:?}"),
                 _ => unreachable!(),
             }
-            assert_eq!(fs::read(&file).unwrap(), before, "{case}");
+            let original: &[u8] = if case == "corrupt" {
+                b"[[654321]]"
+            } else {
+                &before
+            };
+            assert_eq!(fs::read(&file).unwrap(), original, "{case}");
             // SPEC-LOCK：失败后最后一次活动广播也要反映已释放的预留，不能靠再次查询解锁界面。
             let events: Vec<_> = fixture.events.try_iter().map(|e| e.event).collect();
             assert!(!events.iter().any(|e| e["type"] == "run.preparing"));

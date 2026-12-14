@@ -710,8 +710,10 @@ impl PendingTid {
         &self.config
     }
 
-    /// 接管及工作线程准备成功后原子写入一次，失败时保留原文件。
+    /// 接管及工作线程准备成功后复核原件并原子写入一次，失败时保留原文件。
     pub fn commit(self) -> Result<TidConfig, StoreError> {
+        // SPEC-22/9C：接管可能阻塞，不能用接管前的检查放行后来损坏的文件或直接保存的旧草稿。
+        ConfigStore::saved_tid(&self.path)?;
         atomic::write_json(&self.path, &self.config, false)?;
         Ok(self.config)
     }
@@ -892,8 +894,10 @@ impl PendingHunt {
         Ok(())
     }
 
-    /// SPEC-9C：用一次原子替换提交全部变更，失败时原文件保持不变。
+    /// SPEC-9C：复核原件后用一次原子替换提交全部变更，失败时原文件保持不变。
     pub fn commit(self) -> Result<HuntConfig, StoreError> {
+        // SPEC-08/9C：普通定点和托管共用一个文件，接管期间损坏也要保留现场供玩家备份。
+        ConfigStore::saved_hunt(&self.path)?;
         atomic::write_json(&self.path, &self.config, false)?;
         Ok(self.config)
     }
@@ -976,12 +980,12 @@ impl ConfigStore {
 
     /// 读取当前 `hunt.json`。文件缺失返回默认设置，损坏文件提示备份和重新配置。
     pub fn hunt(&self) -> Result<HuntConfig, StoreError> {
-        Ok(self.saved_hunt()?.unwrap_or_default())
+        Ok(Self::saved_hunt(&self.automation_path("hunt.json"))?.unwrap_or_default())
     }
 
     /// 读取已有 `hunt.json`，文件缺失返回 `None`，用于区分首次创建与覆盖已有配置。
-    fn saved_hunt(&self) -> Result<Option<HuntConfig>, StoreError> {
-        let value = match atomic::read_json::<Value>(&self.automation_path("hunt.json")) {
+    fn saved_hunt(path: &Path) -> Result<Option<HuntConfig>, StoreError> {
+        let value = match atomic::read_json::<Value>(path) {
             Ok(value) => value,
             // SPEC-9C: 损坏文件不得静默回退默认值，保留原件供玩家备份。
             Err(StoreError::Json(error)) => {
@@ -1051,7 +1055,8 @@ impl ConfigStore {
         draft: Option<(Value, DraftDelays)>,
         updates: impl IntoIterator<Item = HuntDelayUpdate>,
     ) -> Result<PendingHunt, StoreError> {
-        let saved = self.saved_hunt()?;
+        let path = self.automation_path("hunt.json");
+        let saved = Self::saved_hunt(&path)?;
         let mut updated = BTreeSet::new();
         let mut next = if let Some((raw, delays)) = draft {
             let mut next = HuntConfig::from_request(raw, saved.as_ref())?;
@@ -1111,7 +1116,7 @@ impl ConfigStore {
         }
         next.attach_delay();
         Ok(PendingHunt {
-            path: self.automation_path("hunt.json"),
+            path,
             config: next,
             updated,
         })
@@ -1119,14 +1124,21 @@ impl ConfigStore {
 
     /// 读取 `tid.json`，应用默认值和目标去重。文件缺失返回默认设置，坏文件返回错误。
     pub fn tid(&self) -> Result<TidConfig, StoreError> {
-        Ok(self.saved_tid()?.unwrap_or_default())
+        Ok(Self::saved_tid(&self.automation_path("tid.json"))?.unwrap_or_default())
     }
 
     // SPEC-22/9C：页面可跨页缓存草稿。提交前按读取时的同一规则检查现有文件，避免
     // 完整草稿覆盖后来损坏的原件。旧版缺省字段仍可读取，只有文件不存在才按首次建档处理。
-    fn saved_tid(&self) -> Result<Option<TidConfig>, StoreError> {
-        atomic::read_json::<TidConfig>(&self.automation_path("tid.json"))
-            .and_then(|saved| saved.map(TidConfig::normalize).transpose())
+    fn saved_tid(path: &Path) -> Result<Option<TidConfig>, StoreError> {
+        // SPEC-22/9C：flatten 要求顶层为对象。直接解结构体会接受位置数组，先转 Value 又会
+        // 合并重复的 targets 键。旧对象仍按原字段补默认值并忽略已退役的 OCR 开关。
+        #[derive(Deserialize)]
+        struct TidFile {
+            #[serde(flatten)]
+            config: TidConfig,
+        }
+        atomic::read_json::<TidFile>(path)
+            .and_then(|saved| saved.map(|file| file.config.normalize()).transpose())
             .map_err(|error| match error {
                 StoreError::Io(_) => error,
                 _ => invalid(format!("TID 配置损坏，请先备份原文件后重新配置：{error}")),
@@ -1139,7 +1151,7 @@ impl ConfigStore {
         let object = raw
             .as_object()
             .ok_or_else(|| invalid("TID 配置必须是对象"))?;
-        if self.saved_tid()?.is_some() {
+        if Self::saved_tid(&self.automation_path("tid.json"))?.is_some() {
             // 显式空目标池和空脚本槽是合法编辑，缺少整个字段才是残缺提交。
             for field in [
                 "targets",

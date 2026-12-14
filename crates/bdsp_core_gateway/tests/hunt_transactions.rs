@@ -169,8 +169,16 @@ fn corrupt_tid_file_blocks_cached_drafts_but_readable_legacy_files_still_work() 
     let cached = g.request("tid.getConfig", json!({})).unwrap();
     let payload = json!({"config":cached});
     for damaged in [
+        // SPEC-22/9C：位置数组会被结构体按字段顺序补默认值。即便能解出合法目标，也不能覆盖原件。
+        "[]",
+        "[[654321]]",
+        r#"[[654321],"custom.json",100]"#,
+        r#"{"targets":[654321],"targets":[]}"#,
         r#"{"targets":[12"#,
         "null",
+        "false",
+        "42",
+        r#""text""#,
         r#"{"targets":null}"#,
         r#"{"targets":[1000000]}"#,
     ] {
@@ -190,13 +198,50 @@ fn corrupt_tid_file_blocks_cached_drafts_but_readable_legacy_files_still_work() 
         assert_eq!(fs::read_to_string(&file).unwrap(), damaged);
     }
     // SPEC-24：能按旧规则读取的稀疏配置仍可编辑，不强制旧文件补齐当前 IPC 必填字段。
-    fs::write(&file, r#"{"targets":["001234"],"ocrEnabled":null}"#).unwrap();
-    assert_eq!(
-        g.request("tid.getConfig", json!({})).unwrap()["targets"],
-        json!([1234])
-    );
+    for prefix in ["", "\u{feff} \r\n "] {
+        let legacy = r#"{"targets":["001234"],"ocrEnabled":null}"#;
+        fs::write(&file, format!("{prefix}{legacy}")).unwrap();
+        assert_eq!(
+            g.request("tid.getConfig", json!({})).unwrap()["targets"],
+            json!([1234])
+        );
+    }
     g.request("tid.saveConfig", payload).unwrap();
     assert_eq!(g.request("tid.getConfig", json!({})).unwrap(), cached);
+}
+
+#[test]
+fn prepared_tid_preserves_damage_during_takeover() {
+    // SPEC-22/9C：准备与提交之间还要接管设备。模拟在这段时间内原件被另一个程序写坏。
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = ConfigStore::new(dir.path());
+    let tid = store.save_tid(Default::default()).unwrap();
+    let pending = store.prepare_tid(tid).unwrap();
+    let file = dir.path().join("automation/tid.json");
+    fs::write(&file, "{").unwrap();
+    assert!(pending.commit().unwrap_err().to_string().contains("备份"));
+    assert_eq!(fs::read(&file).unwrap(), b"{");
+}
+
+#[test]
+fn prepared_hunt_and_starter_configs_preserve_damage_during_takeover() {
+    use bdsp_config_store::configs::DraftDelays;
+    // SPEC-08/9C：两种模式共用同一文件。切换到另一模式也要先保护原件。
+    for starter in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ConfigStore::new(dir.path());
+        let mut draft = store
+            .save_hunt(Default::default(), &Default::default())
+            .unwrap();
+        draft.starter_auto = starter;
+        let pending = store
+            .prepare_hunt(Some((json!(draft), DraftDelays::Explicit)), [])
+            .unwrap();
+        let file = dir.path().join("automation/hunt.json");
+        fs::write(&file, "{").unwrap();
+        assert!(pending.commit().unwrap_err().to_string().contains("备份"));
+        assert_eq!(fs::read(&file).unwrap(), b"{");
+    }
 }
 
 #[test]
