@@ -177,6 +177,25 @@ fn spec09_empty_slot_preserves_the_executable_candidate_in_the_current_table() {
     }
 }
 
+// SPEC-03/SPEC-10：普通校正与原地补救都使用测种模板，无需过场脚本或过场配置。
+fn enable_noisy_correction(replay: &Replay, setup: &Value) {
+    let list = replay.request("config.listSeed", json!({}));
+    let mut template = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == setup["seedConfigId"])
+        .unwrap()
+        .clone();
+    template["onePkNpc"] = json!(true);
+    template["advanced"] =
+        json!({"timelineNpc":0,"pokemonNpc":1,"timeDelay":3.2,"advanceDelay":5,"advanceDelay2":3});
+    replay.request(
+        "config.saveSeed",
+        json!({"mode":"update","config":template}),
+    );
+}
+
 #[test]
 fn noisy_correction_is_required_again_after_successful_rescue() {
     // SPEC-03/10：普通模板开启 1 PK NPC，模拟校正超时、原地补救又测得同一 Seed。
@@ -189,20 +208,7 @@ fn noisy_correction_is_required_again_after_successful_rescue() {
         setup["scripts"] = json!({"shiny":"shiny.txt"});
         setup["correction"]["attempts"] = json!(attempts);
         setup["correction"]["onFail"] = json!("reseed");
-        let list = replay.request("config.listSeed", json!({}));
-        let mut template = list
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["id"] == setup["seedConfigId"])
-            .unwrap()
-            .clone();
-        template["onePkNpc"] = json!(true);
-        template["advanced"]["pokemonNpc"] = json!(1);
-        replay.request(
-            "config.saveSeed",
-            json!({"mode":"update","config":template}),
-        );
+        enable_noisy_correction(&replay, &setup);
         replay.request("hunt.start", json!({"config":setup}));
         for _ in 0..2 {
             replay.capture(1, &samples);
@@ -231,6 +237,141 @@ fn noisy_correction_is_required_again_after_successful_rescue() {
                 .any(|r| r.buttons == [SwitchButton::A])
         );
         replay.shutdown();
+    }
+}
+
+// SPEC-03/SPEC-10：普通校正首次超时，原地补救测回同一颗 Seed，第二次校正必须建立新的 Timeline。
+// 返回本次运行编号和从末眨计算的单调触发毫秒，停在首键前 1 ms，便于逐项核对停止边界。
+fn rescue_until_trigger(replay: &mut Replay) -> (Value, u64) {
+    let samples = corpus();
+    let ivs = [31, 22, 31, 25, 27, 31];
+    let mut setup = full_hunt_config(json!({
+        "target":{"species":491,"groups":[{"ivMin":ivs,"ivMax":ivs}]},
+        "seedConfigId":"config_hunt_replay.json","start":"capture","range":295,"maxWait":295,
+        "transitionReserve":0,"shinyThresholdSec":0,"scripts":{"shiny":"shiny.txt"},
+        "delay":{"strategy":"fixed","base":15,"nextEstimate":15,"window":5}
+    }));
+    setup["correction"]["attempts"] = json!(1);
+    setup["correction"]["onFail"] = json!("reseed");
+    setup["correction"]["reseedAttempts"] = json!(1);
+    enable_noisy_correction(replay, &setup);
+    let run = replay.request("hunt.start", json!({"config":setup}));
+    replay.capture(1, &samples);
+    let first = replay.event("search.snapshot", |_| true);
+    let SeedPair64(seed0, seed1) = golden_seed(&samples);
+    assert_eq!(
+        first["snapshot"]["seed"],
+        json!({"seed0":format!("{seed0:016X}"),"seed1":format!("{seed1:016X}")})
+    );
+    assert_eq!(first["snapshot"]["lockedAdv"], 295);
+    replay.event("capture.progress", |e| {
+        e["mode"] == "correction" && e["total"] == 20 && e["done"] == 0
+    });
+    replay.clock.tick_to(replay.clock.now_ms() + 600_001);
+    replay.event("phase", |e| e["phase"] == "reseed" && e["round"] == 1);
+    replay.capture(1, &samples);
+    let rescued = replay.event("search.snapshot", |_| true);
+    assert_eq!(rescued["snapshot"]["seed"], first["snapshot"]["seed"]);
+    assert_eq!(rescued["snapshot"]["lockedAdv"], 295);
+    let measured = feed_correction(replay, 20);
+    replay.event("phase", |e| e["phase"] == "waitTrigger");
+    let progress = replay.event("progress", |_| true);
+    let p = &progress["progress"];
+    assert_eq!(p["baseAdv"], 217);
+    assert_eq!(p["targetAdv"], 295);
+    assert_eq!(p["triggerAdv"], 280);
+    assert!(p["advPerSec"].is_null());
+    // SPEC-03：archive/pyside6@5d926c9 的 ProjectXsTimelineAdvanceCounter 从 Adv 217 走到 280
+    // 用时 53.033 s，含白屏 3.2 s、1 只宝可梦、补偿 5 和 3 帧。期望值独立于生产时钟。
+    let due = measured + 53_033;
+    assert!(
+        (p["etaMs"].as_f64().unwrap() - (due - replay.clock.now_ms()) as f64).abs() < 0.001,
+        "{p}"
+    );
+    replay.clock.tick_to(due - 1);
+    let edge = replay.event("progress", |_| true);
+    assert_eq!(edge["progress"]["currentAdv"], 279);
+    assert!(
+        (edge["progress"]["etaMs"].as_f64().unwrap() - 1.0).abs() < 0.001,
+        "{edge}"
+    );
+    (run["runId"].clone(), due)
+}
+
+#[test]
+fn spec10_rescued_timeline_obeys_stop_and_controller_generation() {
+    use controller_port::{
+        ControllerError, ManualChannelState, MockEasyConTransport, SwitchReport,
+    };
+    for code in ["completed", "userStopped", "deviceLost"] {
+        let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+        // SPEC-03：记录模拟串口实际收到按键的时刻，避免把进度事件当成撞闪首键。
+        let (write, received) = mpsc::channel();
+        let clock = replay.clock.clone();
+        replay.serial.observe_reports(move |report| {
+            if *report != SwitchReport::NEUTRAL {
+                let _ = write.send((clock.now_ms(), report.buttons.clone()));
+            }
+        });
+        let (run_id, due) = rescue_until_trigger(&mut replay);
+        let port = replay.core.controller_port();
+        // SPEC-LOCK/SPEC-18：两次 40 眨共六次保活，第二次 20 眨再按一次。倒计时释放动作租约，仍拒绝手动接管。
+        let before = replay.reports();
+        assert_eq!(
+            received
+                .try_iter()
+                .map(|(_, buttons)| buttons)
+                .collect::<Vec<_>>(),
+            vec![vec![SwitchButton::L]; 7]
+        );
+        assert_eq!(before.last(), Some(&SwitchReport::NEUTRAL));
+        assert!(!port.output().lease_active);
+        assert_eq!(
+            port.manual_channel().set_state(ManualChannelState::Enabled),
+            Err(ControllerError::Busy)
+        );
+        let replacement = MockEasyConTransport::new();
+        match code {
+            "completed" => {
+                replay.clock.tick_to(due);
+                replay.release_after(before.len(), |r| r.buttons == [SwitchButton::A]);
+                assert_eq!(received.try_recv(), Ok((due, vec![SwitchButton::A])));
+            }
+            "userStopped" => {
+                replay.request("task.stop", json!({"runId":run_id}));
+            }
+            _ => {
+                // SPEC-LOCK：直接更换模拟端点，避免主动断开命令同时请求用户停止，遮蔽真实的换代原因。
+                let old = port.output().connection_generation;
+                let new = port
+                    .connect_with("VIRTUAL-NEXT", Box::new(replacement.clone()))
+                    .unwrap();
+                assert_ne!(new, old);
+            }
+        }
+        let stopped = replay.event("run.stopped", |_| true);
+        let report = &stopped["report"];
+        assert_eq!(report["runId"], run_id);
+        assert_eq!(report["round"], 1);
+        assert_eq!(report["code"], code, "{report}");
+        assert_eq!(report["inputsStopped"], true);
+        let history = replay.request("records.rounds", json!({"runId":run_id}));
+        assert_eq!(history.as_array().unwrap().len(), 1);
+        assert_eq!(
+            history[0]["outcome"],
+            if code == "completed" { "unknown" } else { code }
+        );
+        assert!(!port.output().input_locked());
+        assert_eq!(port.output().report, SwitchReport::NEUTRAL);
+        replay.shutdown();
+        // SPEC-LOCK：正常只允许撞闪的一个 A，取消或换代后旧、新串口都不能再按键。
+        assert!(received.try_recv().is_err(), "{code} 后不应出现额外输入");
+        assert!(
+            replacement
+                .reports()
+                .iter()
+                .all(|r| *r == SwitchReport::NEUTRAL)
+        );
     }
 }
 
@@ -1094,6 +1235,11 @@ const CORRECTION_BLINKS: [(u64, u8); 20] = [
 /// SPEC-03/18：交付 7 或 20 眨，返回末次闭眼的单调毫秒。保活必须先松键才能交付下一张画面。
 fn feed_transition(replay: &mut Replay, count: usize) -> u64 {
     replay.release_after(replay.capture_fence, |r| r.buttons == [SwitchButton::B]);
+    feed_correction(replay, count)
+}
+
+// SPEC-03/SPEC-18：普通和过场校正共用观测样本，返回末眨的单调毫秒。
+fn feed_correction(replay: &mut Replay, count: usize) -> u64 {
     replay.event("phase", |e| e["phase"] == "correction");
     replay.event("capture.progress", |e| {
         e["mode"] == "correction" && e["done"] == 0 && e["total"] == count
