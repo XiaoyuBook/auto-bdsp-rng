@@ -338,7 +338,7 @@ impl CoreGateway {
             "records.snapshots" => Ok(self.record_snapshots(decode(payload)?)),
             "records.reverseEvidence" => Ok(self.reverse_evidence(decode(payload)?)),
             "records.candidates" => self.page_candidates(decode(payload)?),
-            "records.clear" => self.clear_records(decode(payload)?),
+            "records.clear" => self.clear_records(payload),
             "records.stopReport" | "records.timeline" => {
                 let scope: Scope = decode(payload)?;
                 let snapshot = self.ledger.snapshot();
@@ -1119,7 +1119,20 @@ impl CoreGateway {
         Ok(json!({"total": total, "rows": rows.iter().map(candidate_wire).collect::<Vec<_>>()}))
     }
 
-    fn clear_records(&self, scope: Scope) -> Result<Value, GatewayError> {
+    fn clear_records(&self, payload: Value) -> Result<Value, GatewayError> {
+        // SPEC-LOOP/24：只有空对象表示清空会话。不能让未知范围键或显式 null 在
+        // 反序列化时变成缺省值，进而把一次局部清理扩大到整个运行或会话。
+        if !payload.as_object().is_some_and(|fields| {
+            fields
+                .iter()
+                .all(|(name, value)| matches!(name.as_str(), "runId" | "round") && !value.is_null())
+        }) {
+            return Err(GatewayError::coded(
+                "INVALID_PAYLOAD",
+                "轮次记录清理范围无效",
+            ));
+        }
+        let scope: Scope = decode(payload)?;
         let run_id = scope.run_id.as_deref();
         let exact = scope.key();
         if scope.round.is_some() && exact.is_none() {
@@ -2563,6 +2576,53 @@ mod tests {
         core.emit(json!({"type":"timeline","item":{"runId":run,"round":round}}));
         core.emit(json!({"type":"tid.rows","runId":run,"round":round,"matches":[round]}));
         key
+    }
+
+    #[test]
+    fn malformed_clear_scope_never_expands_to_a_whole_session_or_run() {
+        // SPEC-LOOP/24：缺运行编号的单轮请求、参数拼错或显式 null 都不能当成清空会话。
+        // 逐次重建独立的已结束轮，同时检查真实行表、清理事件和正常清理对照。
+        let mut failures = vec![];
+        for invalid in [
+            json!(vec![Value::Null; 11]),
+            json!({"runId":null}),
+            json!({"runID":"other"}),
+            json!({"round":1}),
+            json!({"runId":"target","round":null}),
+            json!({"runId":"target","rounds":2}),
+            json!({"snapshotId":"other"}),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let core =
+                CoreGateway::new(crate::GatewayOptions::new(dir.path(), dir.path())).unwrap();
+            let key = start_tid_round(&core, "target", 1);
+            core.ledger
+                .finish_round(&key, 2, RoundOutcome::NoCandidate)
+                .unwrap();
+            let events = core.subscribe_events();
+            let result = core.request("records.clear", invalid.clone());
+            let page = core
+                .request(
+                    "tid.rows",
+                    json!({"runId":"target","round":1,"offset":0,"limit":1}),
+                )
+                .unwrap();
+            if !result.is_err_and(|e| e.code.as_deref() == Some("INVALID_PAYLOAD"))
+                || page["total"] != 1
+                || events
+                    .try_iter()
+                    .any(|e| e.event["type"] == "records.cleared")
+            {
+                failures.push(invalid);
+                continue;
+            }
+            assert_eq!(
+                core.request("records.clear", json!({"runId":"target","round":1}))
+                    .unwrap()["cleared"],
+                1
+            );
+        }
+        assert!(failures.is_empty(), "范围校验未生效：{failures:?}");
     }
 
     #[test]

@@ -338,10 +338,17 @@ impl CoreGateway {
         if self.closing.load(Ordering::Acquire) && command != "app.activity" {
             return Err(GatewayError::coded("SHUTTING_DOWN", "业务入口正在排空"));
         }
-        let payload = if payload.is_null() {
-            json!({})
-        } else {
-            payload
+        // SPEC-9C/LOOP：直连网关也应遵守宿主的对象契约。保留旧调用空值代表无参数，
+        // 避免 Serde 将位置数组解析为清空样本、删除预设或写入设置的操作。
+        let payload = match payload {
+            Value::Null => json!({}),
+            Value::Object(_) => payload,
+            _ => {
+                return Err(GatewayError::coded(
+                    "INVALID_PAYLOAD",
+                    "请求参数必须是对象。",
+                ));
+            }
         };
         let group = command.split('.').next().unwrap_or_default();
         let result = match group {

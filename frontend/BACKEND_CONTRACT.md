@@ -108,7 +108,7 @@ interface Backend {
 - `round.started.summary.frozen.target`（`RoundFrozen.target`）：本轮开始时冻结的目标。运行中修改条件只影响下一轮。
 - TID 目标池仍是多个 Display TID，不受影响。
 - `hunt.preflight` 与 `tid.preflight` 各项在 `status: "missing"` 时直接显示 `detail`，没有详情时显示 `why`，例如眼睛模板与识别区两边的像素数。`ok` 项不显示备用的失败原因。
-- 轮次记录页使用 `records.clear {}` 清理会话内所有已结束的轮次。`records.cleared` 以 `runId` 和 `throughRound` 标明当前运行已删除到哪一轮，精确清理事件只携带 `runId` 和 `round`。收到事件时按删除范围裁剪历史、时间轴和自动 TID 行表，停机前后都保留取名结果和报告。
+- 请求顶层为对象。`records.clear` 只接受 `{}`、`{ runId }`、`{ runId, round }`。未知键、显式 `null` 字段、缺运行编号的单轮请求均拒绝，不产生清理事件。轮次记录页使用 `records.clear {}` 清理会话内所有已结束的轮次。`records.cleared` 以 `runId` 和 `throughRound` 标明当前运行已删除到哪一轮，精确清理事件只携带 `runId` 和 `round`。收到事件时按删除范围裁剪历史、时间轴和自动 TID 行表，停机前后都保留取名结果和报告。
 - `tid.table.generate` 省略 `measuredAt` 时仅返回锚点起的相对 `elapsedMs`。只有提供实测时间（毫秒）才填 `arrivalAt`，显式 0 有效。CSV 与筛选分页遵循相同规则。
 - `tid.rows` 的 `offset` 是表内行偏移。含第 0 帧不超过 200 万行时保留全表。超过时只保留首块 8192 行和块外锁定行，`matches` 只列出表内命中，未锁定前仍按升序查到含末帧的上限。读取运行目标时按 `runId`、`round` 和 `lockedAdv` 核对行，偏移不等于 Adv 时用 `targetAdv` 查 `foundIndex` 再补读。缺行时隐藏号码。
 - 自动定点、托管和 TID 的 `start` 必须是字符串，`loop` 必须是含 `kind` 的对象。位置数组无效。定点 `target` 为对象，`syncMode` 为 `off`、`sync` 或 `noSync`，`correction.onFail` 为 `nextRound` 或 `reseed`。Delay 策略与多候选策略以字符串表示，旧策略别名仍可读取。

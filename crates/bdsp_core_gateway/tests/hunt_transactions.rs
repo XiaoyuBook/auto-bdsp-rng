@@ -1483,3 +1483,46 @@ fn static_stat_bounds_reject_out_of_range_in_common_and_additional_filters() {
         }
     }
 }
+
+#[test]
+fn positional_command_payloads_cannot_change_samples_or_other_files() {
+    // SPEC-09/9C：宿主已要求对象。无界面网关的同名命令也不能从位置数组推断要清空的物种。
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = DelayStore::open(dir.path()).unwrap();
+    for mode in ["normal", "starter"] {
+        store.append(387, mode, vec![72], None, false).unwrap();
+    }
+    let g = gateway(dir.path());
+    let db = dir.path().join("automation/delay-samples-v1.json");
+    let before = fs::read(&db).unwrap();
+    let presets = g
+        .request("static.savePreset", json!({"name":"边界","filter":{}}))
+        .unwrap();
+    let events = g.subscribe_events();
+    let mut accepted = vec![];
+    for (cmd, payload) in [
+        ("hunt.setDelaySampleExcluded", json!([387, 1, true, false])),
+        ("hunt.clearDelaySamples", json!([387])),
+        ("static.deletePreset", json!(["边界"])),
+        ("scripts.save", json!(["x.txt", ""])),
+        ("labels.delete", json!(["对白"])),
+        ("logs.saveSettings", json!([false])),
+        ("app.activity", json!(true)),
+        ("app.activity", json!("")),
+    ] {
+        if !g
+            .request(cmd, payload)
+            .is_err_and(|e| e.code.as_deref() == Some("INVALID_PAYLOAD"))
+        {
+            accepted.push(cmd);
+        }
+    }
+    assert!(accepted.is_empty(), "未拦截：{accepted:?}");
+    assert_eq!(fs::read(db).unwrap(), before);
+    assert_eq!(g.request("static.presets", Value::Null).unwrap(), presets);
+    assert!(
+        !events
+            .try_iter()
+            .any(|e| e.event["type"] == "delay.estimate")
+    );
+}

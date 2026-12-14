@@ -454,6 +454,8 @@ export class SampleBackend implements Backend {
 
   // ───────────── 请求 ─────────────
   async request<K extends keyof Commands>(cmd: K, payload: Commands[K]['req']): Promise<Commands[K]['res']> {
+    // SPEC-9C：与宿主一样在请求分发前拒绝位置数组，避免误写样例配置或删除历史。
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('请求参数必须是对象。');
     const p = payload as never as Record<string, any>;
     const r = (v: unknown) => v as Commands[K]['res'];
     // SPEC-22：样例已有预置配置，和正式网关一样在保存、预检、启动前拒绝缺字段的草稿。
@@ -815,12 +817,19 @@ export class SampleBackend implements Backend {
         return r({ total: rows.length, rows: rows.slice(p.offset, p.offset + p.limit) });
       }
       case 'records.clear': {
+        // SPEC-LOOP/24：错误范围不能扩大成整次运行或整会话清理。仅精确命中时广播单轮事件。
+        if (Object.keys(p).some((key) => key !== 'runId' && key !== 'round')
+          || ('runId' in p && typeof p.runId !== 'string')
+          || ('round' in p && (typeof p.runId !== 'string' || !Number.isInteger(p.round) || p.round < 0 || p.round > 0xffffffff))) {
+          throw new Error('轮次记录清理范围无效');
+        }
         const before = this.rounds.length;
         const active = this.run;
         // SPEC-LOOP：按真实账本的删除范围同步摘要、时间轴、候选和行表。活跃轮仍要用于反查与停机保护。
         const runId = p.runId ?? active?.runId ?? this.lastStopReport?.runId;
         const keep = (item: Pick<RoundSummary, 'runId' | 'round'>) =>
-          (p.runId !== undefined && p.runId !== item.runId) || (active?.runId === item.runId && active.round === item.round);
+          (p.runId !== undefined && p.runId !== item.runId) || (p.round !== undefined && p.round !== item.round)
+          || (active?.runId === item.runId && active.round === item.round);
         let throughRound: number | undefined;
         for (const summary of this.rounds) {
           if (keep(summary)) continue;
@@ -832,7 +841,9 @@ export class SampleBackend implements Backend {
         this.rounds = this.rounds.filter(keep);
         this.timeline = this.timeline.filter(keep);
         const cleared = before - this.rounds.length;
-        if (cleared) this.emit({ type: 'records.cleared', runId, throughRound });
+        if (cleared) this.emit(p.round === undefined
+          ? { type: 'records.cleared', runId, throughRound }
+          : { type: 'records.cleared', runId: p.runId, round: p.round });
         return r({ cleared });
       }
       case 'records.copy':

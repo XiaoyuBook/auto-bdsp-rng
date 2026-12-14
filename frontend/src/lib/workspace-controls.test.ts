@@ -561,3 +561,23 @@ it('样例御三家可截模板并保留锁定的 NPC 与时序字段', async ()
   const saved = await request(backend, 'config.saveSeed', { mode: 'update', config: { ...seed, threshold: 0.84, npc: 12 } });
   expect(saved).toMatchObject({ npc: seed.npc, advanced: seed.advanced, threshold: 0.84 });
 });
+
+// SPEC-LOOP/24：拼错范围或显式空值不能清空会话。单轮清理只广播该轮，保留其它轮的号码。
+it('样例清理拒绝不完整范围且精确到单轮', async () => {
+  const backend = new SampleBackend();
+  backend.applyScene('tidDone');
+  const before = await request(backend, 'records.rounds', {});
+  expect(before).toHaveLength(2);
+  const { runId } = before[0];
+  const events: BackendEvent[] = [];
+  backend.subscribe((event) => { if (event.type === 'records.cleared') events.push(event); });
+  for (const scope of [[], { runID: 'other' }, { runId: null }, { round: 1 }, { runId, round: null }, { runId, rounds: 2 }, { snapshotId: 'other' }]) {
+    await expect(request(backend, 'records.clear', scope as never)).rejects.toThrow();
+    expect(await request(backend, 'records.rounds', {})).toEqual(before);
+  }
+  expect(events).toEqual([]);
+  await expect(request(backend, 'records.clear', { runId, round: 1 })).resolves.toEqual({ cleared: 1 });
+  expect(events).toEqual([{ type: 'records.cleared', runId, round: 1 }]);
+  await expect(request(backend, 'records.rounds', {})).resolves.toMatchObject([{ runId, round: 2 }]);
+  expect((await request(backend, 'tid.rows', { runId, round: 2, offset: 0, limit: 1 })).rows).toHaveLength(1);
+});

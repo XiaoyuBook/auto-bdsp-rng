@@ -714,7 +714,8 @@ export interface Commands {
   'records.snapshots': { req: { runId: string; round: number }; res: SearchSnapshot[] };
   'records.reverseEvidence': { req: { snapshotId: string; evidenceId?: string }; res: ReverseEvidence[] };
   'records.candidates': { req: { runId: string; round: number; offset: number; limit: number; candidateId?: string; snapshotId?: string; rowId?: string; q?: string }; res: { total: number; rows: Candidate[]; foundIndex?: number } };
-  'records.clear': { req: { runId?: string }; res: { cleared: number } };
+  // SPEC-LOOP：空对象清空会话，按轮清理必须带所属运行编号。
+  'records.clear': { req: { runId?: string; round?: never } | { runId: string; round: number }; res: { cleared: number } };
   'records.stopReport': { req: { runId: string; round: number }; res: StopReport | null };
   'records.timeline': { req: { runId: string; round: number }; res: TimelineItem[] };
   'records.copy': { req: RecordScope; res: TransferResult };
