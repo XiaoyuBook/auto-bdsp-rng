@@ -100,6 +100,47 @@ fn tid_drafts_cannot_reset_saved_targets_or_scripts() {
 }
 
 #[test]
+fn corrupt_tid_file_blocks_cached_drafts_but_readable_legacy_files_still_work() {
+    // SPEC-22/9C：页面已缓存完整草稿后，原文件才损坏。三个入口都要保留原件供备份。
+    let dir = tempfile::tempdir().unwrap();
+    let g = gateway(dir.path());
+    let file = dir.path().join("automation/tid.json");
+    g.request("tid.saveConfig", json!({"config":{"targets":[123456]}}))
+        .unwrap();
+    let cached = g.request("tid.getConfig", json!({})).unwrap();
+    let payload = json!({"config":cached});
+    for damaged in [
+        r#"{"targets":[12"#,
+        "null",
+        r#"{"targets":null}"#,
+        r#"{"targets":[1000000]}"#,
+    ] {
+        fs::write(&file, damaged).unwrap();
+        for command in ["tid.saveConfig", "tid.preflight", "tid.start"] {
+            let result = g.request(command, payload.clone());
+            assert_eq!(fs::read_to_string(&file).unwrap(), damaged, "{command}");
+            let err = result.unwrap_err();
+            assert_eq!(err.code.as_deref(), Some("CONFIG_INVALID"), "{command}");
+            assert!(
+                err.message.contains("备份") && err.message.contains("重新配置"),
+                "{command} {err:?}"
+            );
+        }
+        let err = g.request("tid.getConfig", json!({})).unwrap_err();
+        assert!(err.message.contains("备份") && err.message.contains("重新配置"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), damaged);
+    }
+    // SPEC-24：能按旧规则读取的稀疏配置仍可编辑，不强制旧文件补齐当前 IPC 必填字段。
+    fs::write(&file, r#"{"targets":["001234"],"ocrEnabled":null}"#).unwrap();
+    assert_eq!(
+        g.request("tid.getConfig", json!({})).unwrap()["targets"],
+        json!([1234])
+    );
+    g.request("tid.saveConfig", payload).unwrap();
+    assert_eq!(g.request("tid.getConfig", json!({})).unwrap(), cached);
+}
+
+#[test]
 fn partial_disk_correction_blocks_even_an_unrelated_delay_edit() {
     // SPEC-9C：只写其他物种的 Delay 也会序列化整份配置，先拒绝内层字段缺失的校正对象。
     let dir = tempfile::tempdir().unwrap();

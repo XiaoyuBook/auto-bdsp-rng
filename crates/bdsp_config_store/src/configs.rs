@@ -1012,9 +1012,18 @@ impl ConfigStore {
 
     /// 读取 `tid.json`，应用默认值和目标去重。文件缺失返回默认设置，坏文件返回错误。
     pub fn tid(&self) -> Result<TidConfig, StoreError> {
-        atomic::read_json::<TidConfig>(&self.automation_path("tid.json"))?
-            .unwrap_or_default()
-            .normalize()
+        Ok(self.saved_tid()?.unwrap_or_default())
+    }
+
+    // SPEC-22/9C：页面可跨页缓存草稿。提交前按读取时的同一规则检查现有文件，避免
+    // 完整草稿覆盖后来损坏的原件。旧版缺省字段仍可读取，只有文件不存在才按首次建档处理。
+    fn saved_tid(&self) -> Result<Option<TidConfig>, StoreError> {
+        atomic::read_json::<TidConfig>(&self.automation_path("tid.json"))
+            .and_then(|saved| saved.map(TidConfig::normalize).transpose())
+            .map_err(|error| match error {
+                StoreError::Io(_) => error,
+                _ => invalid(format!("TID 配置损坏，请先备份原文件后重新配置：{error}")),
+            })
     }
 
     /// SPEC-22/24：解析 IPC 的 TID 全量草稿，范围与 Delay 单位为帧。首次建档沿用缺省值，
@@ -1023,7 +1032,7 @@ impl ConfigStore {
         let object = raw
             .as_object()
             .ok_or_else(|| invalid("TID 配置必须是对象"))?;
-        if self.automation_path("tid.json").try_exists()? {
+        if self.saved_tid()?.is_some() {
             // 显式空目标池和空脚本槽是合法编辑，缺少整个字段才是残缺提交。
             for field in [
                 "targets",
