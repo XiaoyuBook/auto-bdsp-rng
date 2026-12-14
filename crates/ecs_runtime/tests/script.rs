@@ -2125,3 +2125,65 @@ fn spec05_short_loops_keep_the_only_write_in_place() {
         check_guarded_injection(&text, 0);
     }
 }
+
+#[test]
+fn spec05_immutable_loop_thresholds_match_literal_bounds_and_real_inputs() {
+    // SPEC-05：长循环用计数器或等差变量对比不变整数时，改用变量名不能丢掉唯一一轮的按键。
+    // 独立枚举命中次数，并让解释器核对恰好一次 A 37 毫秒、零次无按键、重复时执行失败。
+    for n in [3, 4, 5, 11] {
+        for fixed in ["_指定轮", "$指定轮", "$$指定轮"] {
+            for limit in [0, 1, 2, n - 1, n, n + 1] {
+                for (body, values) in [
+                    (format!("FOR $i=1 TO {n}"), (1..=n).collect::<Vec<_>>()),
+                    (format!("FOR $i={n} TO 1 STEP -1"), (1..=n).rev().collect()),
+                    (format!("$i=0\nFOR {n}\n$i+=1"), (1..=n).collect()),
+                    (
+                        format!("$i={n}+2\nFOR {n}\n$i-=2"),
+                        (0..n).map(|a| n - 2 * a).collect(),
+                    ),
+                ] {
+                    for (guard, count) in [
+                        (
+                            format!("$i=={fixed}"),
+                            values.iter().filter(|&&i| i == limit).count(),
+                        ),
+                        (
+                            format!("{fixed}==$i"),
+                            values.iter().filter(|&&i| i == limit).count(),
+                        ),
+                        (
+                            format!("$i<={fixed}"),
+                            values.iter().filter(|&&i| i <= limit).count(),
+                        ),
+                        (
+                            format!("{fixed}<$i"),
+                            values.iter().filter(|&&i| i > limit).count(),
+                        ),
+                    ] {
+                        check_guarded_injection(
+                            &format!(
+                                "{fixed}={limit}\n{body}\nIF {guard}\n_目标帧数=100\nA _目标帧数\nENDIF\nNEXT"
+                            ),
+                            count,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // SPEC-05/09：同名计数器会遮蔽外值。循环内改写、函数副作用或本轮注入都不能视为固定阈值。
+    for text in [
+        "$i=1\nFOR $i=1 TO 7\nIF $i==$i\n_目标帧数=10\nA _目标帧数\nENDIF\nNEXT",
+        "$限=1\nFOR $i=1 TO 7\nIF $i==$限\n_目标帧数=10\nA _目标帧数\nENDIF\n$限=7\nNEXT",
+        "$$限=1\nFUNC 改\n$$限=7\nENDFUNC\nFOR $i=1 TO 7\nIF $$限==$i\n_目标帧数=10\nA _目标帧数\nENDIF\nCALL 改\nNEXT",
+    ] {
+        check_guarded_injection(text, 2);
+    }
+    let text = "$精灵切换开关=1\nFOR $i=1 TO 7\nIF $i==$精灵切换开关\n_目标帧数=10\nA _目标帧数\nENDIF\nNEXT";
+    check_guarded_injection(text, 1);
+    let program = compile_text("切换.ecs", text).unwrap();
+    assert_eq!(
+        program.integer_initializer_with_inputs("_目标帧数", &["$精灵切换开关"]),
+        None
+    );
+}

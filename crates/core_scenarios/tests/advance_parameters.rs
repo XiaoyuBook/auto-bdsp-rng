@@ -65,6 +65,8 @@ fn rejects_invalid_advance_before_any_controller_input() {
         // SPEC-05：第一轮末尾改写第二轮才读的右值。要在测种前同时拦截缺失与重复的声明。
         "$g=1\nFOR $i=1 TO 2\nIF $i==2\n$h=$g\nENDIF\n$g=0\nNEXT\nIF $h\n_目标帧数=10\nA _目标帧数\nENDIF\nB 100",
         "$g=0\n$h=0\nFOR $i=1 TO 2\nIF $i==2\n$h=$g\nENDIF\n$g=1\nNEXT\n_目标帧数=10\nA _目标帧数\nIF $h\n_目标帧数=10\nENDIF",
+        // SPEC-05：首轮写入后在循环中改写比较值，末轮会再次写入。不得先发测种按键。
+        "$限=1\nFOR $i=1 TO 7\nIF $i==$限\n_目标帧数=10\nA _目标帧数\nENDIF\n$限=7\nNEXT",
         // SPEC-05：调用修改根变量后，不能再按原值判定唯一声明会执行。
         "$$门=1\nFUNC 准备\n$$门=0\nENDFUNC\nCALL 准备\nIF $$门\n_目标帧数=1\nENDIF\nB 1",
         "$门=1\nFUNC 准备\n$门-=1\nENDFUNC\nCALL 准备\nIF $门\n_目标帧数=1\nENDIF\nB 1",
@@ -104,6 +106,9 @@ fn spec05_loop_advance_reaches_the_wire_after_gateway_admission() {
     // SPEC-05：达克莱伊黄金行 295，Delay 258，无闪帧。测种后应过 37 帧，验证不会按默认 10 松开。
     for text in [
         "FOR 2\n_目标帧数=10\nA _目标帧数\nBREAK\nNEXT",
+        // SPEC-05：条件只在第一轮为真。改用不变的阈值名称后仍须注入 37，不能误拒四轮及以上。
+        "_首轮=1\n$n=0\nFOR 4\n$n+=1\nIF $n == _首轮\n_目标帧数=100\nA _目标帧数\nENDIF\nNEXT",
+        "$末轮=7\nFOR $i=1 TO 7\nIF $末轮 == $i\n_目标帧数=100\nA _目标帧数\nENDIF\nNEXT",
         // SPEC-05：轮末开关只在下一轮生效，最后一轮的写入也可能决定循环外的声明。
         "$门=0\nFOR $i=1 TO 2\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF\n$门=1\nNEXT",
         "$门=0\nFOR $i=1 TO 2\nIF $i==0\nBREAK\nENDIF\n$门=1\nNEXT\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF",

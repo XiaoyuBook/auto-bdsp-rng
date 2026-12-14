@@ -953,12 +953,32 @@ impl ScriptProgram {
                         Expr::Binary(op, a, b)
                             if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") =>
                         {
-                            let (key, other) = match (*a, *b) {
-                                (Expr::Read(key), other) | (other, Expr::Read(key)) => (key, other),
+                            match (*a, *b) {
+                                // SPEC-05/09：只有计数器或等差开关在变，另一侧须是已知且全程不变的整数。
+                                // 不用空环境求值。计数器遮蔽、调用、跳转或注入值都不能拿旧值推算分界。
+                                (Expr::Read(a), Expr::Read(b)) if fixed => {
+                                    let advances = |k: &str| {
+                                        counter == Some(k) || gate.is_some_and(|g| g.0 == k)
+                                    };
+                                    let (key, bound) = if advances(&a) { (a, b) } else { (b, a) };
+                                    let invariant = actions.iter().all(
+                                        |action| matches!(&action.op, Op::Set(k) if k != &bound),
+                                    );
+                                    if !advances(&key) || advances(&bound) || !invariant {
+                                        return None;
+                                    }
+                                    let Initial::Known(Value::Int(value)) =
+                                        vars.get(&self.variable_key(owner, bound.as_str()))?
+                                    else {
+                                        return None;
+                                    };
+                                    (key, i64::from(*value))
+                                }
+                                (Expr::Read(key), other) | (other, Expr::Read(key)) => {
+                                    (key, integer_literal(other)?)
+                                }
                                 _ => return None,
-                            };
-                            // SPEC-05：不能在空环境把外部变量算成 0，否则可能误放重复写入。
-                            (key, integer_literal(other)?)
+                            }
                         }
                         _ => return None,
                     };
