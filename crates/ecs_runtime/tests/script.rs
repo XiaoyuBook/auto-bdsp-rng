@@ -1850,7 +1850,9 @@ fn spec05_short_circuit_writes_cannot_prove_a_skipped_branch() {
         for site in [
             format!("$y={guard} OR 改()"),
             format!("$y=({guard} OR 改()) OR 0"),
+            format!("$y=NOT ({guard} OR 改())"),
             format!("IF {guard} OR 改()\n$y=1\nENDIF"),
+            format!("IF NOT ({guard} OR 改())\n$y=1\nENDIF"),
         ] {
             let text = format!(
                 "_目标帧数=100\n$$门=1\nFUNC 改(): INT\n$$门=0\nRETURN 1\nENDFUNC\n{site}\nIF $$门\n$精灵切换开关=0\nENDIF"
@@ -1862,5 +1864,180 @@ fn spec05_short_circuit_writes_cannot_prove_a_skipped_branch() {
                 "{text}"
             );
         }
+    }
+}
+
+#[test]
+fn spec05_counted_gate_updates_follow_the_real_pass() {
+    // SPEC-05：每轮增减的开关可能只在首轮、末轮或中间一轮满足条件。更新放在判断前后各验一次。
+    check_guarded_injection(
+        "$门=0\nFOR 2\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF\n$门+=1\nNEXT",
+        1,
+    );
+    for (update, delta) in [
+        ("$门+=1", 1),
+        ("$门-=2", -2),
+        ("$门=$门+2", 2),
+        ("$门=1+$门", 1),
+        ("$门=$门-1", -1),
+    ] {
+        for start in [-2, 0, 3] {
+            for n in [0, 1, 2, 3, 7, 13] {
+                for before in [false, true] {
+                    let values = (0..n).map(|i| start + delta * (i + i32::from(before)));
+                    for (test, count) in [
+                        ("$门", values.clone().filter(|v| *v != 0).count()),
+                        ("$门==1", values.clone().filter(|v| *v == 1).count()),
+                        ("-1>=$门", values.clone().filter(|v| *v <= -1).count()),
+                        ("$门>5", values.clone().filter(|v| *v > 5).count()),
+                    ] {
+                        let hit = format!("IF {test}\n_目标帧数=10\nA _目标帧数\nENDIF");
+                        let body = if before {
+                            format!("{update}\n{hit}")
+                        } else {
+                            format!("{hit}\n{update}")
+                        };
+                        check_guarded_injection(
+                            &format!("$门={start}\nFOR {n}\n{body}\nNEXT"),
+                            count,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn spec05_counted_gate_keeps_the_last_value_and_counter_scope() {
+    // SPEC-05/09：换队首时初值会变，不能拿默认的 0 推导只会在第二轮声明。
+    let text = "$精灵切换开关=0\nFOR 2\nIF $精灵切换开关\n_目标帧数=10\nA _目标帧数\nENDIF\n$精灵切换开关+=1\nNEXT";
+    check_guarded_injection(text, 1);
+    let program = compile_text("切换.ecs", text).unwrap();
+    assert_eq!(
+        program.integer_initializer_with_inputs("_目标帧数", &["$精灵切换开关"]),
+        None
+    );
+    // SPEC-05/30：末轮的更新不能丢失。计数器还原外层同名变量，跳转不能凭空制造更新。
+    for (body, writes) in [
+        ("FOR 17\n$门+=1\nNEXT\nIF $门==17", 1),
+        ("FOR 17\n$门+=1\nNEXT\nIF $门==3", 0),
+        ("$i=10\nFOR $i=9 TO 1 STEP -2\n$门+=2\nNEXT\nIF $门==$i", 1),
+        ("FOR $门=1 TO 2\n$无关=1\nNEXT\nIF $门", 0),
+        ("FOR 7\n$门+=1\nIF $门==2\nBREAK\nENDIF\nNEXT\nIF $门==2", 1),
+        ("FOR 7\nCONTINUE\n$门+=1\nNEXT\nIF $门", 0),
+    ] {
+        check_guarded_injection(
+            &format!("$门=0\n{body}\n_目标帧数=10\nA _目标帧数\nENDIF"),
+            writes,
+        );
+    }
+    // SPEC-05：超大跨度只看条件分界。重复命中、根本没命中、可能跳过更新或溢出回绕不能放行。
+    for (test, admitted) in [
+        ("$门==2147483646", true),
+        ("$门>=2147483645", false),
+        ("$门==2147483647", false),
+    ] {
+        let text = format!("$门=0\nFOR 2147483647\nIF {test}\n_目标帧数=10\nENDIF\n$门+=1\nNEXT");
+        assert_eq!(
+            compile_text("边界.ecs", &text)
+                .unwrap()
+                .integer_initializer("_目标帧数")
+                .is_some(),
+            admitted,
+            "{text}"
+        );
+    }
+    for body in [
+        "FOR $门=0 TO 1\nIF $门\n_目标帧数=10\nENDIF\n$门+=1\nNEXT",
+        "FOR 7\nIF $门==3\n_目标帧数=10\nENDIF\n$门+=1\n$门=0\nNEXT",
+        "FOR 7\nIF $门==3\n_目标帧数=10\nENDIF\nIF $门==2\nCONTINUE\nENDIF\n$门+=1\nNEXT",
+        "FOR 9\nIF $门==0\n_目标帧数=10\nENDIF\n$门+=1073741824\nNEXT",
+    ] {
+        let text = format!("$门=0\n{body}");
+        assert_eq!(
+            compile_text("跳过.ecs", &text)
+                .unwrap()
+                .integer_initializer("_目标帧数"),
+            None,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn spec05_wrapped_short_circuit_calls_still_follow_evaluation_order() {
+    // SPEC-05/09：NOT、比较和下标等外层表达式只改变结果。是否调用仍由通向调用的 AND、OR 决定。
+    check_guarded_injection(
+        "$$门=0\nFUNC 改(): INT\n$$门=1\nRETURN 1\nENDFUNC\n$x=NOT (0 OR 改())\nIF $$门\n_目标帧数=10\nA _目标帧数\nENDIF",
+        1,
+    );
+    for a in [0, 1] {
+        for old in [0, 1] {
+            for (test, called) in [
+                ("NOT ($a OR 改())", a == 0),
+                ("NOT (NOT ($a AND 改()))", a == 1),
+                ("($a AND 改()) == true", a == 1),
+                ("false != ($a OR 改())", a == 0),
+                ("[NOT ($a OR 改())][0]", a == 0),
+                ("$a OR NOT (0 OR 改())", a == 0),
+            ] {
+                for site in [format!("$x={test}"), format!("IF {test}\n$x=0\nENDIF")] {
+                    let text = format!(
+                        "$$门={old}\n$a={a}\nFUNC 改(): INT\n$$门={}\nRETURN 1\nENDFUNC\n{site}\nIF $$门\n_目标帧数=10\nA _目标帧数\nENDIF",
+                        1 - old
+                    );
+                    check_guarded_injection(&text, if called { 1 - old } else { old });
+                }
+            }
+        }
+    }
+    // SPEC-05：调用前的左值不能按调用后的新门值重算，否则会误放实际跳过的声明。
+    check_guarded_injection(
+        "$$门=0\nFUNC 改(): INT\n$$门=1\nRETURN 0\nENDFUNC\n$x=NOT ($$门 OR 改())\nIF $$门 AND NOT $x\n_目标帧数=10\nA _目标帧数\nENDIF",
+        0,
+    );
+}
+
+#[test]
+fn spec05_last_conditional_assignment_drives_the_gate_after_the_loop() {
+    // SPEC-05：声明在循环外时，也要先追溯分支条件的轮末赋值。只有上一轮的开关控制本轮选择。
+    for initial in [0, 1] {
+        for tail in [1, 0] {
+            for n in [2, 0, 1, 3, 17] {
+                for old in [0, 1] {
+                    let text = format!(
+                        "$门={initial}\n$开={old}\nFOR {n}\nIF $门\n$开=1\nELSE\n$开=0\nENDIF\n$门={tail}\nNEXT\nIF $开\n_目标帧数=10\nA _目标帧数\nENDIF"
+                    );
+                    check_guarded_injection(
+                        &text,
+                        match n {
+                            0 => old,
+                            1 => initial,
+                            _ => tail,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    // SPEC-05：开关互相改写时不存在稳定的轮末常量，不得把第三轮当作第四轮。
+    check_guarded_injection(
+        "$门=0\nFOR 4\nIF $门\n$门=0\nELSE\n$门=1\nENDIF\nNEXT\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF",
+        0,
+    );
+}
+
+#[test]
+fn spec05_leading_constant_keeps_the_action_inside_the_guard() {
+    // SPEC-05：复杂条件不一定能证明声明必达。只把常量声明前移，原分支仍决定是否发键。
+    // 这几组与归档解释器对照过，原执行副本与前移版都只应按一次 A 37 毫秒。
+    for condition in [
+        "$门=-3\n$开=0\nFOR $i=1 TO 2\nIF $i==3\nCONTINUE\nENDIF\nIF $门\n$开=1\nELSE\n$开=0\nENDIF\n$门+=1\nNEXT\nIF $开",
+        "$门=-3\n$开=0\nFOR $i=1 TO 2\nIF $开\nBREAK\nENDIF\nIF $门\n$开=1\nELSE\n$开=0\nENDIF\n$门+=1\nNEXT\nIF $开",
+        "$门=-3\n$开=0\nFOR $i=1 TO 3\nIF $开!=1\n$开=1\nELSE\n$开=0\nENDIF\n$门+=1\nNEXT\nIF $开",
+        "$$门=0\nFUNC 改(): INT\n$$门=0\nRETURN 0\nENDFUNC\n$x=NOT ($$门 OR 改())\nIF $x",
+    ] {
+        check_guarded_injection(&format!("_目标帧数=10\n{condition}\nA _目标帧数\nENDIF"), 1);
     }
 }

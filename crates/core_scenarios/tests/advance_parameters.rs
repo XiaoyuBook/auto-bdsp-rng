@@ -57,6 +57,11 @@ fn rejects_invalid_advance_before_any_controller_input() {
         // SPEC-05：比较命中两次，以及左子树已经短路的 IF，均不允许先发测种按键。
         "$门=0\nFOR 3\nIF $门==1\n_目标帧数=10\nA _目标帧数\nENDIF\n$门=1\nNEXT",
         "$$门=0\nFUNC 改(): INT\n$$门=1\nRETURN 1\nENDFUNC\nIF (1 OR 改()) OR 0\n$y=1\nENDIF\nIF $$门\n_目标帧数=10\nA _目标帧数\nENDIF",
+        // SPEC-05：等差更新后重复写、末轮清零和短路跳过均不能启动。NOT 不得重读调用前的左值。
+        "$门=0\nFOR 3\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF\n$门+=1\nNEXT",
+        "$门=0\n$开=0\nFOR 2\nIF $门\n$开=0\nELSE\n$开=1\nENDIF\n$门=1\nNEXT\nIF $开\n_目标帧数=10\nA _目标帧数\nENDIF",
+        "$$门=0\nFUNC 改(): INT\n$$门=1\nRETURN 1\nENDFUNC\n$x=NOT (1 OR 改())\nIF $$门\n_目标帧数=10\nA _目标帧数\nENDIF",
+        "$$门=0\nFUNC 改(): INT\n$$门=1\nRETURN 0\nENDFUNC\n$x=NOT ($$门 OR 改())\nIF $$门 AND NOT $x\n_目标帧数=10\nA _目标帧数\nENDIF",
         // SPEC-05：调用修改根变量后，不能再按原值判定唯一声明会执行。
         "$$门=1\nFUNC 准备\n$$门=0\nENDFUNC\nCALL 准备\nIF $$门\n_目标帧数=1\nENDIF\nB 1",
         "$门=1\nFUNC 准备\n$门-=1\nENDFUNC\nCALL 准备\nIF $门\n_目标帧数=1\nENDIF\nB 1",
@@ -105,6 +110,10 @@ fn spec05_loop_advance_reaches_the_wire_after_gateway_admission() {
         "$门=0\nFOR 2\nIF $门==1\n_目标帧数=10\nA _目标帧数\nENDIF\n$门=1\nNEXT",
         "$$门=0\nFUNC 改(): INT\n$$门=1\nRETURN 1\nENDFUNC\n$y=(0 OR 改()) OR 0\nIF $$门\n_目标帧数=10\nA _目标帧数\nENDIF",
         "$$门=0\nFUNC 改(): INT\n$$门=1\nRETURN 1\nENDFUNC\nIF 0 OR 改()\n$y=1\nENDIF\nIF $$门\n_目标帧数=10\nA _目标帧数\nENDIF",
+        // SPEC-05：原版注入后这三条路径都只写一次。检查实际 37 毫秒按键，不能只查编译成功。
+        "$门=0\nFOR 2\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF\n$门+=1\nNEXT",
+        "$门=0\n$开=0\nFOR 2\nIF $门\n$开=1\nELSE\n$开=0\nENDIF\n$门=1\nNEXT\nIF $开\n_目标帧数=10\nA _目标帧数\nENDIF",
+        "$$门=0\nFUNC 改(): INT\n$$门=1\nRETURN 1\nENDFUNC\n$x=NOT (0 OR 改())\nIF $$门\n_目标帧数=10\nA _目标帧数\nENDIF",
     ] {
         let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
         replay.request("scripts.save", json!({"path":"advance.txt","text":text}));
