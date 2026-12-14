@@ -2307,7 +2307,18 @@ impl CoreGateway {
                                 || item.meta["snapshotId"].as_str()
                                     == round.summary.snapshot_id.as_deref())
                     })
-                    .map(|item| (Some(item.meta.clone()), Some(item.table.clone())))
+                    .map(|item| {
+                        // SPEC-19：反查发生在锁帧归档之后。当前快照须与分页共用账本中
+                        // 已追加证据的表，重搜前的历史快照仍取各自的冻结表。
+                        let table = if item.meta["snapshotId"].as_str()
+                            == round.summary.snapshot_id.as_deref()
+                        {
+                            round.candidates.clone()
+                        } else {
+                            Some(item.table.clone())
+                        };
+                        (Some(item.meta.clone()), table)
+                    })
                     .collect()
             };
             views

@@ -1075,6 +1075,142 @@ fn run_reverse(
 }
 
 #[test]
+fn spec19_reverse_evidence_keeps_its_row_in_selection_copy_and_export() {
+    use bdsp_core_gateway::{GatewayError, GatewayHostPorts, HeadlessHostPorts};
+    use std::path::PathBuf;
+
+    // SPEC-19：只写回放临时目录和内存剪贴板，核对真正交给玩家的 CSV 与 TSV 字段。
+    struct ExportHost(Arc<HeadlessHostPorts>, PathBuf);
+    impl GatewayHostPorts for ExportHost {
+        fn write_clipboard(&self, text: &str) -> Result<(), GatewayError> {
+            self.0.write_clipboard(text)
+        }
+        fn save_path(&self, _: &str) -> Result<Option<PathBuf>, GatewayError> {
+            Ok(Some(self.1.clone()))
+        }
+        fn toast(&self, event: &notifier::TerminalEvent) -> Result<(), GatewayError> {
+            self.0.toast(event)
+        }
+        fn secret_cipher(&self) -> Arc<dyn notifier::SecretCipher> {
+            self.0.secret_cipher()
+        }
+    }
+
+    let corpus = corpus();
+    let rows = rows(golden_seed(&corpus));
+    // SPEC-19：既要保留同 Adv 的锁定行，也要能定位只在反查中出现的偏移行。
+    for actual in [20, 22] {
+        let read = rows[actual].clone();
+        let host = Arc::new(HeadlessHostPorts::default());
+        let mut replay = Replay::new(
+            move |image, path, _| match (path, image.width()) {
+                (OcrPath::RecOnly, 11) => NATURES[read.nature as usize].into(),
+                (OcrPath::RecOnly, 12) => CHARACTERISTICS[read.characteristic as usize].into(),
+                (OcrPath::RecOnly, 13) => format!("HP 1/{}", read.stats[0]),
+                (OcrPath::RecOnly, n @ 14..=18) => read.stats[(n - 13) as usize].to_string(),
+                _ => String::new(),
+            },
+            |options| {
+                options.host = Arc::new(ExportHost(
+                    host.clone(),
+                    options.config_dir.join("记录.csv"),
+                ));
+            },
+        );
+        let mut setup = config(vec![exact(&rows[20])]);
+        setup["loop"] = json!({"kind":"once"});
+        let run = replay.request("hunt.start", json!({"config":setup}));
+        let id = &run["runId"];
+        let anchor = replay.capture(1, &corpus);
+        let progress = replay.event("progress", |_| true);
+        assert_eq!(progress["progress"]["targetAdv"], 20);
+        let fence = replay.reports().len();
+        replay
+            .clock
+            .tick_to(anchor + progress["progress"]["etaMs"].as_f64().unwrap().ceil() as u64);
+        let after = replay.release_after(fence, |r| r.buttons == [SwitchButton::A]);
+        let reverse = replay.pressed_index(after, |r| r.buttons == [SwitchButton::X]);
+        replay.frame(replay.clock.now_ms(), 2);
+        let after = replay.release_after(reverse, |r| r.buttons == [SwitchButton::X]);
+        replay.next_frame(replay.clock.now_ms() + 1_010, 2, "automation-run");
+        replay.release_after(after, |r| r.hat == HatDir::Right);
+        replay.next_frame(replay.clock.now_ms() + 2_010, 3, "automation-run");
+        let stop = replay.event("run.stopped", |_| true);
+        assert_eq!(stop["report"]["code"], "completed");
+        let all = replay.request(
+            "records.candidates",
+            json!({"runId":id,"round":1,"offset":0,"limit":10}),
+        );
+        assert_eq!(all["total"], 2);
+        let normal = &all["rows"][0];
+        let hit = &all["rows"][1];
+        assert_eq!(normal["source"], "normal");
+        assert_eq!(normal["id"], "1:20");
+        assert_eq!(hit["source"], "reverse");
+        assert_eq!(hit["adv"], actual);
+        assert_ne!(normal["id"], hit["id"]);
+        let snapshot = &hit["snapshotId"];
+        let evidence = replay.request("records.reverseEvidence", json!({"snapshotId":snapshot}));
+        assert_eq!(evidence[0]["rows"], json!([hit]));
+        let row_id = format!("reverse:0:{actual}");
+        assert_eq!(hit["rowId"], row_id);
+        let trace = format!(
+            "{row_id},reverse,,{}:reverse,unique",
+            snapshot.as_str().unwrap()
+        );
+        for key in [
+            json!({"candidateId":hit["id"]}),
+            json!({"snapshotId":snapshot,"rowId":row_id}),
+        ] {
+            let mut query = key;
+            query["runId"] = id.clone();
+            query["round"] = json!(1);
+            query["offset"] = json!(0);
+            query["limit"] = json!(1);
+            let page = replay.request("records.candidates", query.clone());
+            assert_eq!(page["foundIndex"], 1);
+            assert_eq!(page["rows"], json!([hit]));
+            assert_eq!(replay.request("records.copy", query)["rows"], 1);
+            assert!(host.clipboard().contains(&trace.replace(',', "\t")));
+        }
+        for (scope, expected) in [
+            (
+                json!({"scope":"snapshot","snapshotId":snapshot,"rowId":row_id}),
+                1,
+            ),
+            (json!({"scope":"snapshot","snapshotId":snapshot}), 2),
+            (json!({"scope":"round","runId":id,"round":1}), 2),
+            (json!({"scope":"session"}), 2),
+        ] {
+            let saved = replay.request("records.export", scope);
+            assert_eq!(saved["rows"], expected, "{saved}");
+            let csv = std::fs::read_to_string(saved["path"].as_str().unwrap()).unwrap();
+            assert_eq!(csv.matches(&trace).count(), 1, "{csv}");
+            assert_eq!(csv.contains(",1:20,normal,"), expected == 2);
+        }
+        // SPEC-19 / SPEC-LOOP：删掉这一轮后，旧引用不能再取出归档行或覆盖剪贴板。
+        let text = host.clipboard();
+        assert_eq!(
+            replay.request("records.clear", json!({"runId":id}))["cleared"],
+            1
+        );
+        assert_eq!(
+            replay.request("records.reverseEvidence", json!({"snapshotId":snapshot})),
+            json!([])
+        );
+        assert_eq!(
+            replay.request(
+                "records.copy",
+                json!({"snapshotId":snapshot,"rowId":row_id})
+            )["rows"],
+            0
+        );
+        assert_eq!(host.clipboard(), text);
+        replay.shutdown();
+    }
+}
+
+#[test]
 fn normal_reverse_freezes_filter_then_shiny_reverse_stops_without_more_bytes() {
     let corpus = corpus();
     let rows = rows(golden_seed(&corpus));
@@ -1167,6 +1303,16 @@ fn normal_reverse_freezes_filter_then_shiny_reverse_stops_without_more_bytes() {
     assert_eq!(report["round"], 2);
     assert_eq!(report["framePreserved"], true);
     assert_eq!(report["inputsStopped"], true);
+    // SPEC-19：保护停机同时提供兼容 ID 和快照引用，两个入口必须指向同一条实测证据。
+    let reference = &report["candidateRefs"][0];
+    let evidence = replay.request(
+        "records.reverseEvidence",
+        json!({"snapshotId":reference["snapshotId"],"evidenceId":reference["evidenceId"]}),
+    );
+    let hit = &evidence[0]["rows"][0];
+    assert_eq!(hit["adv"], shiny.advances);
+    assert_eq!(hit["rowId"], reference["rowId"]);
+    assert_eq!(report["candidateIds"], json!([hit["id"]]));
     let samples = replay.request("hunt.delaySamples", json!({"species":SPECIES}));
     assert_eq!(samples["rows"][0]["candidates"], json!([12]), "{samples}");
     assert_eq!(samples["rows"][1]["candidates"], json!([10]), "{samples}");

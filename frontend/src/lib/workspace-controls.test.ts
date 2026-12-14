@@ -451,6 +451,42 @@ it('清空轮次不清除样例反查样本，划除结果保留到按物种清�
   expect((await page()).total).toBe(0);
 });
 
+// SPEC-19：样例也要在同一轮保留原候选与追加的反查行，定位失败不得复制空摘要覆盖剪贴板。
+it('反查证据按快照行号定位，锁定帧同号仍有独立候选 ID', async () => {
+  const backend = new SampleBackend();
+  const writeText = vi.fn();
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  backend.applyScene('guard');
+  const rounds = await request(backend, 'records.rounds', {});
+  const seen = new Set<string>();
+  for (const { runId, round } of rounds) {
+    const key = { runId, round };
+    const [snapshot] = await request(backend, 'records.snapshots', key);
+    const page = await request(backend, 'records.candidates', { ...key, offset: 0, limit: 100 });
+    for (const row of page.rows) {
+      expect(seen.has(row.id)).toBe(false);
+      seen.add(row.id);
+    }
+    const report = await request(backend, 'records.stopReport', key);
+    if (report?.code !== 'reverseGuard') continue;
+    const { snapshotId } = snapshot;
+    const [proof] = await request(backend, 'records.reverseEvidence', { snapshotId });
+    expect(proof?.matchKind).toBe('unique');
+    const hit = proof.rows![0];
+    expect(report.candidateIds).toEqual([hit.id]);
+    expect(page.rows.filter((row) => row.adv === hit.adv).map((row) => row.source)).toEqual(['normal', 'reverse']);
+    expect(hit.rowId).not.toBe(hit.id);
+    const selected = { ...key, snapshotId, rowId: hit.rowId! };
+    const located = await request(backend, 'records.candidates', { ...selected, offset: 0, limit: 1 });
+    expect(located.rows).toEqual([hit]);
+    expect(page.rows[located.foundIndex!]).toEqual(hit);
+    await expect(request(backend, 'records.copy', selected)).resolves.toEqual({ rows: 1 });
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining('unique'));
+    await expect(request(backend, 'records.copy', { ...selected, rowId: 'absent' })).resolves.toEqual({ rows: 0 });
+  }
+  expect(writeText).toHaveBeenCalledTimes(1);
+});
+
 it('清空轮次与候选分页后，可以读取下一次运行的新候选', async () => {
   const backend = new SampleBackend();
   backend.applyScene('guard');

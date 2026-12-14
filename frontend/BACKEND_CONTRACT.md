@@ -45,7 +45,8 @@ interface Backend {
 | --- | --- |
 | `runId` | 一次「开始」到停止为一个运行，由后端生成，例如 `R3M9A` |
 | `round` | 运行内的轮次，从 1 开始 |
-| `Candidate.id` | 在运行内唯一，建议使用 `${round}:${adv}` |
+| `Candidate.id` | 在运行内唯一。普通候选为 `${round}:${adv}`，同步表加 `:sync`，反查证据为 `${round}:reverse:${index}:${adv}`，`index` 从 0 起 |
+| `Candidate.rowId` | 快照内行号，与 `snapshotId` 一起使用。普通和同步行沿用候选 ID，反查行为 `reverse:${index}:${adv}`。旧数据未提供行号时使用候选 ID |
 
 所有运行事件（`phase`、`progress`、`timeline`、`target.locked`、`naming.result`、`run.stopped`）以及**属于运行的日志条目**都要带 `runId` 和 `round`。
 
@@ -55,6 +56,7 @@ interface Backend {
 - `deviceLost` 在任意页面打开停机提示，准备阶段第 0 轮也适用。提示展示 `detail` 原文中的故障和 HOME 清理信息，以及 `controllerNeutral` 回执（SPEC-06）。第 0 轮的同代视频硬故障同样提供 `inputsStopped` 和保护回执。仅写出串口时为 `unconfirmed`，保护归中失败时为 `failed`，重连及通知保留同一停机原因。
 - `candidateIds`：与停机相关的候选。以反查保护为例，这里放唯一匹配的那个星闪或方闪个体。
 - 前端用 `records.candidates { runId, round, offset, limit }` 取本轮候选快照，并按 id 定位高亮。用 `logs.query { runId, round }` 取**只属于本轮**的日志。后端需要保存每轮的候选快照，至少保留到对应记录被删除。
+- `records.reverseEvidence` 和停机报告的 `candidateRefs` 指向同一快照中的反查行。`records.candidates`、`records.copy` 和 `records.export` 按 `snapshotId` 与 `rowId` 定位，无快照的旧调用仍可用 `candidateId`。后两者的整份快照、轮次和会话范围均包含反查行。`rawCount` 仍记录搜索结果数量，分页 `total` 含后续追加的证据。反查标签 `unique` 单独表示唯一匹配，`matched` 表示多重匹配，兼容两者并存。
 - 已定义的 `code`：`user`、`completed`、`shinyFound`、`reverseGuard`、`sameSeedNoCandidate`、`starterUnknown`、`starterShiny`、`deviceLost`、`scriptError`、`missedTrigger`。
 
 ## 3. 进度和时间

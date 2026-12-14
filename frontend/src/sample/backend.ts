@@ -352,9 +352,11 @@ export class SampleBackend implements Backend {
     const rows = this.candidates.get(`${runId}:${round}`);
     if (!summary || !rows) return [];
     const lockedRowId = rows.find((row) => row.tags?.includes('locked'))?.id;
+    // SPEC-19：锁帧时的统计不含随后追加的反查证据，分页则保留两种来源。
+    const rawCount = rows.filter((row) => row.source !== 'reverse').length;
     return [{ snapshotId: `${runId}:${round}:sample`, runId, round, searchId: 'sample', seedEpoch: 1,
       kind: 'initial', seed: { seed0: summary.seed0, seed1: summary.seed1 }, createdAt: summary.startedAt,
-      status: 'completed', rawCount: rows.length, reachableCount: rows.length, lockedRowId }];
+      status: 'completed', rawCount, reachableCount: rawCount, lockedRowId }];
   }
   private after(ms: number, fn: () => void) {
     // StrictMode 卸载后仍可能收到已排队的设备请求，旧实例不能重新启动计时。
@@ -789,16 +791,23 @@ export class SampleBackend implements Backend {
       case 'records.rounds':
         return r(structuredClone(this.rounds.filter((x) => !p.runId || x.runId === p.runId)));
       case 'records.snapshots': return r(this.recordSnapshots(p.runId, p.round));
-      case 'records.reverseEvidence': return r([]);
+      case 'records.reverseEvidence': {
+        // SPEC-19：样例只有保护停机现场包含一次唯一反查，按完整快照号定位，清空后不可重现旧行。
+        const evidenceId = `${p.snapshotId}:reverse`;
+        const key = this.rounds.find((item) => `${item.runId}:${item.round}:sample` === p.snapshotId);
+        if (!key || (p.evidenceId && p.evidenceId !== evidenceId)) return r([]);
+        const rows = this.candidates.get(`${key.runId}:${key.round}`)?.filter((row) => row.source === 'reverse');
+        return r(rows?.length ? [{ snapshotId: p.snapshotId, evidenceId, matchKind: 'unique', rows }] : []);
+      }
       case 'records.candidates': {
         if (!this.rounds.some((round) => round.runId === p.runId && round.round === p.round)) return r({ total: 0, rows: [] });
         const snapshot = this.recordSnapshots(p.runId, p.round)[0];
         if (p.snapshotId && snapshot?.snapshotId !== p.snapshotId) return r({ total: 0, rows: [] });
         const all = (this.candidates.get(`${p.runId}:${p.round}`) ?? []).map((row) => ({ ...row,
-          snapshotId: snapshot?.snapshotId, rowId: row.id }));
+          snapshotId: snapshot?.snapshotId, rowId: row.rowId ?? row.id }));
         const rowId = p.rowId ?? p.candidateId;
         if (rowId) {
-          const foundIndex = all.findIndex((candidate) => candidate.id === rowId);
+          const foundIndex = all.findIndex((candidate) => candidate.rowId === rowId || candidate.id === rowId);
           return r(foundIndex < 0 ? { total: all.length, rows: [] } : { total: all.length, rows: [all[foundIndex]], foundIndex });
         }
         const query = String(p.q ?? '').trim().toLowerCase();
@@ -833,10 +842,12 @@ export class SampleBackend implements Backend {
           if ((p.runId && round.runId !== p.runId) || (p.round !== undefined && p.round !== round.round)) continue;
           if (p.snapshotId && p.snapshotId !== this.recordSnapshots(round.runId, round.round)[0]?.snapshotId) continue;
           const rowId = p.rowId ?? p.candidateId;
-          const candidates = (this.candidates.get(`${round.runId}:${round.round}`) ?? []).filter((row) => !rowId || row.id === rowId);
+          const candidates = (this.candidates.get(`${round.runId}:${round.round}`) ?? []).filter((row) => !rowId || row.rowId === rowId || row.id === rowId);
           for (const row of candidates) lines.push([round.runId, round.round, row.adv, row.nature, row.pid, row.tags?.join(' ')].join(','));
-          if (!candidates.length && !p.candidateId) lines.push(`${round.runId},${round.round},,,,`);
+          if (!candidates.length && !rowId) lines.push(`${round.runId},${round.round},,,,`);
         }
+        // SPEC-19：已过期的所选行不能用空摘要覆盖剪贴板或触发下载。
+        if (!lines.length) return r({ rows: 0 });
         const text = ['会话,轮次,Adv,性格,PID,标记', ...lines].join('\n');
         if (cmd === 'records.copy') await copyText(text); else downloadText('候选记录.csv', text);
         return r({ rows: lines.length });
@@ -1276,10 +1287,11 @@ export class SampleBackend implements Backend {
     this.emit({ type: 'round.started', summary: { ...summary } });
   }
   /** 固定候选只用于浏览器场景回放，真实候选计算由 Rust 后端负责。 */
-  private fixtureCandidates(species: number, count: number, base: number): Candidate[] {
+  private fixtureCandidates(species: number, count: number, base: number, round?: number): Candidate[] {
     const natures = ['胆小', '内敛'];
     return Array.from({ length: count }, (_, index) => ({
-      id: `fixture-${species}-${index + 1}`, adv: base + index * 97, species,
+      // SPEC-LOOP：记录内的 ID 按轮次唯一，独立表继续使用原固定样例。
+      id: round ? `${round}:${base + index * 97}` : `fixture-${species}-${index + 1}`, adv: base + index * 97, species,
       shiny: index % 2 ? 'square' : 'star', nature: natures[index % natures.length], characteristic: '喜欢胡闹',
       ivs: [31, 30, 29, 28, 27, 26 - index % 5], ability: 0, gender: 'genderless',
       ec: `EC${String(index + 1).padStart(6, '0')}`, pid: `AD${String(index + 1).padStart(6, '0')}`,
@@ -1457,7 +1469,7 @@ export class SampleBackend implements Backend {
       const outcome: RoundSummary['outcome'] = round === 2 && !starter ? 'noCandidate' : round === 1 && starter ? 'starterMissed' : 'notShiny';
       const summary = { ...this.newRound(round, kind, species, starter ? 66 : 78 + round - 1, starter ? 0 : 36, t0 + round * 9 * 60_000), outcome, endedAt: t0 + round * 9 * 60_000 + 8 * 60_000, warnings: outcome === 'starterMissed' ? ['错过选择时机'] : [] };
       this.beginRound(summary);
-      const rows = outcome === 'noCandidate' ? [] : this.fixtureCandidates(species, 12 + round, 1200);
+      const rows = outcome === 'noCandidate' ? [] : this.fixtureCandidates(species, 12 + round, 1200, round);
       this.candidates.set(`${runId}:${round}`, rows);
       this.updateRound({ candidateCount: rows.length, lockedAdv: rows[3]?.adv, actualDelay: outcome === 'notShiny' ? summary.frozen.delay + 1 : undefined });
     }
@@ -1467,14 +1479,13 @@ export class SampleBackend implements Backend {
       this.showCapture();
       return;
     }
-    const rows = this.fixtureCandidates(species, 12, 2000);
+    const rows = this.fixtureCandidates(species, 12, 2000, 4);
     this.beginRound({ ...this.newRound(4, kind, species, starter ? 67 : 80, starter ? 0 : 36, now - 4 * 60_000), seed0: 'E4C1A9077B2D53F0', seed1: '19A0BC77D3E2F481' });
     this.candidates.set(`${runId}:4`, rows);
     this.updateRound({ candidateCount: rows.length, lockedAdv: rows[5].adv, researchCount: starter ? 0 : 1 });
     if (scene === 'guard') {
       // SPEC-12: 反查命中第 1 组的星闪和胆小，不能保留等待场景第 2 组的方闪徽标。
-      rows[5] = { ...rows[5], shiny: 'star', nature: '胆小', matchedGroups: [0], source: 'reverse', tags: ['matched', 'unique'] };
-      this.candidates.set(`${runId}:4`, rows);
+      rows[5] = { ...rows[5], shiny: 'star', nature: '胆小', matchedGroups: [0], source: 'normal', tags: ['locked'] };
     }
     this.emit({ type: 'target.locked', runId, round: 4, candidate: rows[5], researched: !starter });
     if (scene === 'waiting') {
@@ -1485,9 +1496,14 @@ export class SampleBackend implements Backend {
       this.setPhase('ocr');
     } else if (scene === 'guard') {
       this.setPhase('reverse');
-      this.updateRound({ outcome: 'reverseGuard', endedAt: now });
+      // SPEC-19：反查追加到本轮快照，不能改写同 Adv 的锁定行。生产唯一证据只标 unique。
+      const rowId = `reverse:0:${rows[5].adv}`;
+      const ref = { snapshotId: `${runId}:4:sample`, rowId };
+      const id = `4:${rowId}`;
+      rows.push({ ...rows[5], ...ref, id, source: 'reverse', tags: ['unique'] });
+      this.updateRound({ outcome: 'reverseGuard', endedAt: now, candidateCount: rows.length });
       this.log('hunt', '反查保护：唯一匹配个体为星闪', 'warn');
-      this.finishRun({ runId, round: 4, phase: 'reverse', code: 'reverseGuard', title: '反查保护停机：唯一匹配个体是星闪', detail: '静态样例展示反查保护停机。', evidence: [], candidateIds: [rows[5].id], suggestions: [] });
+      this.finishRun({ runId, round: 4, phase: 'reverse', code: 'reverseGuard', title: '反查保护停机：唯一匹配个体是星闪', detail: '静态样例展示反查保护停机。', evidence: [], candidateIds: [id], candidateRefs: [ref], suggestions: [] });
     } else if (scene === 'starter') {
       this.setPhase('starterDialog', 2, 4, '御三家对话推进');
       this.showProgress({ currentAdv: 2230, baseAdv: 1, targetAdv: 2485, triggerAdv: 2418, etaMs: 35400 });

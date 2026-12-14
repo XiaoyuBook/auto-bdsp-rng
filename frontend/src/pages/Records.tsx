@@ -15,6 +15,11 @@ type RoundKey = Pick<RoundSummary, 'runId' | 'round'>;
 const SNAPSHOT_LABELS = { initial: '首次搜索', refilter: '重新筛选', reseed: '换 Seed', legacy: '本轮候选' };
 const REVERSE_LABELS = { none: '无匹配', unique: '唯一匹配', multiple: '多重匹配' };
 
+// SPEC-19：反查和锁定行可能同 Adv。有快照时用行号，旧轮次和缺省行号兼容候选 ID。
+function recordRowKey(row: Candidate, snapshotId?: string) {
+  return snapshotId ? row.rowId ?? row.id : row.id;
+}
+
 export function RecordsPage() {
   const nav = useStore((s) => s.nav);
   const { runId, round, candidate, snapshotId } = nav.params ?? {};
@@ -247,7 +252,10 @@ function RoundDetails({ round, taskStatus, activeSummary, activeSnapshot, initia
       if (!current) return;
       if (foundIndex !== undefined) {
         setPage(Math.floor(foundIndex / PER_PAGE));
-        setScrollTarget(locate);
+        // SPEC-19：旧停机报告传候选 ID，按网关返回的快照行号统一高亮、滚动和导出。
+        const selected = rows[0] ? recordRowKey(rows[0], snapshotId) : locate;
+        setSelection(selected);
+        setScrollTarget(selected);
       } else if (!rows.length) {
         setSelection(undefined);
         setError('该候选已不在本轮记录中。');
@@ -356,8 +364,11 @@ function RoundDetails({ round, taskStatus, activeSummary, activeSnapshot, initia
       {evidenceRows?.length ? <div className="card-b col">
         {evidenceRows.map((item) => <div className="row wrap" key={item.evidenceId}>
           <span className="tag sig">反查 · {REVERSE_LABELS[item.matchKind] ?? item.matchKind}</span>
-          {item.rows?.map((row) => <button className="btn xs" key={row.id} aria-pressed={selection === row.id}
-            onClick={() => setSelection(row.rowId ?? row.id)}>Adv {fmtInt(row.adv)} · PID {row.pid}</button>)}
+          {item.rows?.map((row) => {
+            const id = recordRowKey(row, snapshotId);
+            return <button className="btn xs" key={id} aria-pressed={selection === id}
+              onClick={() => chooseEvidence(id, item.snapshotId)}>Adv {fmtInt(row.adv)} · PID {row.pid}</button>;
+          })}
         </div>)}
       </div> : null}
       <div className="tbl-wrap records-table">
@@ -367,15 +378,17 @@ function RoundDetails({ round, taskStatus, activeSummary, activeSnapshot, initia
             <th scope="col" className="c">特性</th><th scope="col">PID</th><th scope="col">EC</th><th scope="col">命中条件组</th><th scope="col">同步来源</th>
           </tr></thead>
           <tbody>{visibleRows.map((candidate) => {
-            const matched = candidate.tags?.includes('matched');
+            // SPEC-19：桌面端唯一命中只带 unique，多重命中才带 matched。
             const unique = candidate.tags?.includes('unique');
+            const matched = unique || candidate.tags?.includes('matched');
             const locked = candidate.tags?.includes('locked');
             const syncLabel = candidate.syncSource === 'sync' || candidate.tags?.includes('synced') ? '同步' : candidate.source === 'reverse' ? '反查' : candidate.syncSource === 'no_sync' || candidate.source === 'normal' ? '未同步' : '—';
-            const selected = selection === candidate.id;
-            return <tr key={candidate.id} data-cid={candidate.id}
+            const id = recordRowKey(candidate, snapshotId);
+            const selected = selection === id;
+            return <tr key={id} data-cid={id}
               className={`${selected ? 'sel ' : ''}${candidate.shiny !== 'none' ? 'hl-gold' : locked ? 'hl' : ''}`}
-              onClick={() => setSelection(candidate.id)}>
-              <td><input type="radio" name="record-selection" aria-label={`选择 Adv ${candidate.adv}`} checked={selected} onChange={() => setSelection(candidate.id)} /></td>
+              onClick={() => setSelection(id)}>
+              <td><input type="radio" name="record-selection" aria-label={`选择 Adv ${candidate.adv}`} checked={selected} onChange={() => setSelection(id)} /></td>
               <td>
                 {matched && <span className={'tag ' + (unique ? 'gold' : 'sig')}>{unique ? '反查唯一匹配' : '反查匹配'}</span>}
                 {locked && <span className="tag sig">锁定目标</span>}

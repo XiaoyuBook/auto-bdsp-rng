@@ -24,13 +24,19 @@ try {
     const round = (runId, round, offset) => ({ runId, round, startedAt: ts + offset, kind: 'hunt', outcome: 'shiny',
       seed0: '1234567887654321', seed1: '8765432112345678', frozen: { species: 387, delay: 74 },
       candidateCount: round === 1 ? 205 : 1, researchCount: 0, warnings: [] });
-    const rounds = [round('test-run', 1, 2), round('test-run', 2, 1)];
+    const snapshotId = 'test-run:3:1';
+    const rounds = [round('test-run', 1, 2), round('test-run', 2, 1),
+      { ...round('test-run', 3, 0), snapshotId, candidateCount: 101 }];
     const row = (adv, extra = {}) => ({ id: `1:${adv}`, adv, pid: (adv + 0x10000).toString(16).padStart(8, '0').toUpperCase(), ec: '683312A1',
       shiny: 'none', species: 387, nature: '固执', characteristic: '有一点点爱慕虚荣', ivs: [31, 10, 31, 14, 30, 20], ability: 0,
       gender: 'female', height: 64, weight: 64, matchedGroups: [0, 2], ...extra });
     const candidates = Array.from({ length: 205 }, (_, index) => index === 4 || index === 204
       ? row(index, { tags: ['matched'], syncSource: index === 204 ? 'sync' : 'no_sync' }) : row(index));
     const only = [row(18, { id: '2:18', tags: ['matched', 'unique'], shiny: 'star' })];
+    // SPEC-19：前 100 行里有同 Adv 的锁定行。生产反查独占一行且只有 unique 标签。
+    const hit = row(20, { id: '3:reverse:0:20', rowId: 'reverse:0:20', snapshotId, source: 'reverse', tags: ['unique'] });
+    const observed = Array.from({ length: 100 }, (_, i) => row(i, { id: `3:${i}`, rowId: `3:${i}`, snapshotId,
+      source: 'normal', tags: i === 20 ? ['locked'] : [] })).concat(hit);
     const logs = Array.from({ length: 10_000 }, (_, index) => ({ id: index + 1, ts: ts + index,
       source: index % 2 === 0 ? 'hunt' : 'ocr', level: index % 3 === 0 ? 'warn' : 'info',
       runId: 'test-run', round: index % 5 === 0 ? 1 : 2,
@@ -62,16 +68,20 @@ try {
           case 'scripts.list':
           case 'static.presets': return [];
           case 'records.rounds': return rounds;
-          case 'records.snapshots':
+          case 'records.snapshots': return payload.round === 3
+            ? [{ snapshotId, rawCount: 100, reachableCount: 100, kind: 'initial', lockedRowId: '3:20', lockedAdv: 20 }] : [];
+          case 'records.reverseEvidence': return payload.snapshotId === snapshotId
+            ? [{ snapshotId, evidenceId: `${snapshotId}:reverse`, matchKind: 'unique', rows: [hit] }] : [];
           case 'records.timeline': return [];
           case 'records.stopReport': return { runId: payload.runId, round: payload.round, phase: 'reverse',
             code: payload.round === 2 ? 'reverseGuard' : 'completed', title: '停止证据', detail: '测试停机证据', evidence: [],
             framePath: payload.round === 2 ? 'D:\\test\\evidence.png' : undefined, inputsStopped: true,
-            candidateIds: payload.round === 2 ? ['2:18'] : ['1:4', '1:204'], suggestions: [] };
+            candidateRefs: payload.round === 3 ? [{ snapshotId, rowId: hit.rowId }] : undefined,
+            candidateIds: payload.round === 3 ? [hit.id] : payload.round === 2 ? ['2:18'] : ['1:4', '1:204'], suggestions: [] };
           case 'records.candidates': {
-            const rows = payload.round === 1 ? candidates : only;
-            if (payload.candidateId) {
-              const foundIndex = rows.findIndex(({ id }) => id === payload.candidateId);
+            const rows = payload.round === 3 ? observed : payload.round === 1 ? candidates : only;
+            if (payload.candidateId || payload.rowId) {
+              const foundIndex = rows.findIndex((item) => payload.rowId ? item.rowId === payload.rowId : item.id === payload.candidateId);
               return { foundIndex: foundIndex === -1 ? undefined : foundIndex, total: rows.length, rows: foundIndex === -1 ? [] : [rows[foundIndex]] };
             }
             const q = (payload.q ?? '').toUpperCase();
@@ -79,7 +89,7 @@ try {
             return { rows: found.slice(payload.offset, payload.offset + payload.limit), total: found.length };
           }
           case 'records.copy':
-          case 'records.export': return { rows: payload.candidateId ? 1 : payload.round ? 205 : 206 };
+          case 'records.export': return { rows: payload.candidateId || payload.rowId ? 1 : payload.round ? 205 : 307 };
           case 'records.clear': return { cleared: 0 };
           case 'logs.query': return filterLogs(payload);
           case 'logs.export': return { path: 'D:\\test\\export.log', rows: filterLogs(payload).length };
@@ -133,6 +143,28 @@ try {
   await page.getByText('3 / 3', { exact: true }).waitFor();
   assert.equal(await candidate('1:204').getByRole('radio').isChecked(), true);
 
+  // SPEC-19：证据按钮与停机报告先定位反查页，不能把所选操作交给同 Adv 的普通候选。
+  await page.getByTestId('round-list').getByRole('button', { name: /#3/ }).click();
+  const evidence = button('Adv 20 · PID 00010014');
+  const hit = candidate('reverse:0:20');
+  const scope = { runId: 'test-run', round: 3, snapshotId: 'test-run:3:1', scope: 'snapshot' };
+  for (const entry of [evidence, button('定位反查候选 1')]) {
+    await candidate('3:20').getByRole('radio').check();
+    await button('复制所选').click();
+    assert.deepEqual(await transferScope('records.copy'), { ...scope, rowId: '3:20' });
+    await entry.click();
+    await page.getByText('2 / 2', { exact: true }).waitFor();
+    assert.match(await hit.innerText(), /反查唯一匹配/);
+    assert.equal(await hit.getByRole('radio').isChecked(), true);
+    assert.equal(await evidence.getAttribute('aria-pressed'), 'true');
+    await hit.click();
+    await button('导出所选').click();
+    assert.deepEqual(await transferScope('records.export'), { ...scope, rowId: 'reverse:0:20' });
+    await button('定位锁定目标 · Adv 20').click();
+    await candidate('3:20').waitFor();
+    assert.equal(await candidate('3:20').getByRole('radio').isChecked(), true);
+    assert.equal(await evidence.getAttribute('aria-pressed'), 'false');
+  }
   await page.getByTestId('round-list').getByRole('button', { name: /#2/ }).click();
   await candidate('2:18').waitFor();
   assert.match(await candidate('2:18').innerText(), /反查唯一匹配/);

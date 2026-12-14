@@ -2687,6 +2687,9 @@ impl HuntRound<'_, '_, '_> {
                 false,
             );
             let row_id = format!("reverse:{index}:{}", row.adv);
+            // SPEC-19：实测可能恰好等于锁定帧。保留快照内的反查行号，运行内的候选 ID
+            // 还要区分轮次和来源，避免停机报告按旧接口定位时选中普通候选。
+            row.id = format!("{}:{row_id}", self.key.round).into();
             row.row_id = Some(row_id.clone().into());
             row.tags = Some(
                 vec![if match_kind == ReverseMatchKind::Unique {
