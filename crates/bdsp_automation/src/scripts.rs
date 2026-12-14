@@ -111,14 +111,7 @@ impl FrozenScript {
         before_lease: Option<&mut dyn FnMut() -> Result<(), WorkflowFailure>>,
         before_first_input: Option<&mut FirstInputCheck<'_>>,
     ) -> Result<(), WorkflowFailure> {
-        self.execute(
-            ctx,
-            before_lease,
-            before_first_input,
-            [],
-            None,
-            (false, false),
-        )
+        self.execute(ctx, before_lease, before_first_input, [], None, None)
     }
 
     /// 执行冻结脚本并为本轮注入只读 ECS 参数。
@@ -127,7 +120,7 @@ impl FrozenScript {
         ctx: &AutomationContext<'_>,
         parameters: [(String, ScriptValue); N],
     ) -> Result<(), WorkflowFailure> {
-        self.execute(ctx, None, None, parameters, None, (false, false))
+        self.execute(ctx, None, None, parameters, None, None)
     }
 
     /// 运行撞闪副本，按本轮槽位和等待帧数注入参数，转发游走标签分值。
@@ -148,7 +141,7 @@ impl FrozenScript {
             before_first_input,
             teleport_slot.map(|slot| (TELEPORT_PARAMETER.into(), ScriptValue::Int(slot))),
             Some((stop_hit, observe, flash_frames)),
-            (false, false),
+            None,
         )
     }
 
@@ -164,9 +157,9 @@ impl FrozenScript {
             ctx,
             None,
             None,
-            [(ADVANCE_PARAMETER.into(), ScriptValue::Int(frames))],
+            [],
             None,
-            (passed, switch_lead),
+            Some((frames, passed, switch_lead)),
         )
     }
 
@@ -177,17 +170,22 @@ impl FrozenScript {
         mut before_first_input: Option<&mut FirstInputCheck<'_>>,
         parameters: impl IntoIterator<Item = (String, ScriptValue)>,
         judgment: Option<(&CancelToken, Option<LabelObserver<'_>>, Option<i32>)>,
-        (disable_underground, switch_lead): (bool, bool),
+        advance: Option<(i32, bool, bool)>,
     ) -> Result<(), WorkflowFailure> {
         ctx.check()?;
         let mut program = (*self.program).clone();
-        // SPEC-05/09：原版在入口全文替换数字赋值。只覆盖主调用帧首个初值会被后续分支或函数
-        // 写回，脚本没有实际换队首，流程却已翻转内部状态。导入库和下一次执行仍用冻结原值。
-        if disable_underground {
-            program.replace_entry_local_digits("$地下过帧", 0, true);
-        }
-        if switch_lead {
-            program.replace_entry_local_digits(SWITCH_LOCAL, 1, false);
+        if let Some((frames, passed, switch_lead)) = advance {
+            // SPEC-05：预检校验原声明，原版运行时先替换右值再执行。旧表达式中的函数可能按键，
+            // 换队首后的下标也可能越界，不能等它求值完才覆盖。编辑器的普通覆盖语义保持不变。
+            program.replace_entry_integer(ADVANCE_PARAMETER, frames);
+            // SPEC-05/09：原版在入口全文替换数字赋值。只覆盖主调用帧首个初值会被后续分支或函数
+            // 写回，脚本没有实际换队首，流程却已翻转内部状态。导入库和下一次执行仍用冻结原值。
+            if passed {
+                program.replace_entry_local_digits("$地下过帧", 0, true);
+            }
+            if switch_lead {
+                program.replace_entry_local_digits(SWITCH_LOCAL, 1, false);
+            }
         }
         let mut labels =
             VisionLabelEvaluator::new(ctx.frame_hub.as_ref(), ctx.expected_video_gen, &self.labels);
@@ -253,7 +251,7 @@ impl FrozenScript {
             }
             Ok(())
         });
-        if switch_lead {
+        if let Some((_, _, true)) = advance {
             // SPEC-09：保留主线已接受的显式有符号开关初值。后续写入只按原版匹配无符号数字。
             runtime = runtime.with_local_initializer(SWITCH_LOCAL, ScriptValue::Int(1));
         }

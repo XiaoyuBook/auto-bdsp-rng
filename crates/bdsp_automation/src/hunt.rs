@@ -3313,6 +3313,39 @@ mod tests {
     }
 
     #[test]
+    fn spec05_advance_replaces_the_default_expression_before_it_can_send_input() {
+        // SPEC-05/09：原版先替换 _目标帧数 再执行。旧右值不能多按 B，也不能因切换开关
+        // 由 0 变 1 才越界。两种情况下真正的推进副本都只能按 A，按住时长等于注入值。
+        for initial in [
+            "FUNC 初始帧: INT\nB 1\nRETURN 10\nENDFUNC\n_目标帧数 = 初始帧()",
+            "_目标帧数 = [5][$精灵切换开关]",
+        ] {
+            let h = Harness::new();
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                h.now.advance_by(duration);
+            };
+            let ctx = h.context(&sleep);
+            let text = format!("$精灵切换开关 = 0\n{initial}\nA _目标帧数");
+            let script =
+                FrozenScript::compile(&ScriptBundle::standalone("副本.ecs", &text)).unwrap();
+            assert!(script.has_advance_parameter && script.has_switch_local);
+            for (frames, switch) in [(17, true), (37, false)] {
+                let fence = h.transport.reports().len();
+                let start = h.now.now_ms();
+                script
+                    .run_hunt_advance(&ctx, frames, false, switch)
+                    .unwrap();
+                let presses: Vec<_> = h.transport.reports()[fence..]
+                    .iter()
+                    .flat_map(|report| report.buttons.iter().copied())
+                    .collect();
+                assert_eq!(presses, [SwitchButton::A], "{initial}");
+                assert_eq!(h.now.now_ms() - start, frames as u64);
+            }
+        }
+    }
+
+    #[test]
     fn spec05_advance_clears_legacy_underground_variable_for_each_post_transition_segment() {
         let h = Harness::new();
         let sleep = |duration, _: &arbiter::CancelToken| {
