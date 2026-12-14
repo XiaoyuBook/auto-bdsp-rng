@@ -596,11 +596,11 @@ struct VirtualTid {
     matches: usize,
     targets: HashSet<u32>,
     anchor_adv: u64,
-    measured_at: f64,
+    measured_at: Option<f64>,
 }
 
 impl TidCheckpoint {
-    fn next(&mut self, adv: u64, anchor_adv: u64, measured_at: f64) -> TidRow {
+    fn next(&mut self, adv: u64, anchor_adv: u64, measured_at: Option<f64>) -> TidRow {
         fn draw(rng: &mut bdsp_rng::prng::Xorshift128) -> u32 {
             (rng.next_u32() % u32::MAX).wrapping_add(0x8000_0000)
         }
@@ -613,7 +613,10 @@ impl TidCheckpoint {
             }
         }
         let elapsed_ms = (adv >= anchor_adv).then(|| self.elapsed_ms.round() as i64);
-        let arrival_at = elapsed_ms.map(|_| (measured_at + self.elapsed_ms).round() as u64);
+        // SPEC-14/SPEC-28：手填 Seed 只能推算相对用时。实测交接时从锚点 Adv 起才有绝对到达时间。
+        let arrival_at = elapsed_ms
+            .and(measured_at)
+            .map(|at| (at + self.elapsed_ms).round() as u64);
         if elapsed_ms.is_some() {
             let fraction = f64::from(self.timing.next_u32() & 0x7f_ffff) / 8_388_607.0;
             self.elapsed_ms += (fraction * 3.0 + (1.0 - fraction) * 12.0 + 0.285) * 1_000.0;
@@ -692,13 +695,14 @@ impl CoreGateway {
             .insert(key.clone(), Arc::new(matches.iter().copied().collect()));
     }
 
-    fn generate_tid(&self, query: TidQuery) -> Result<Value, GatewayError> {
+    fn generate_tid(&self, mut query: TidQuery) -> Result<Value, GatewayError> {
         let seed = seed_pair(&query.seed0, &query.seed1)?;
         let now = wall_ms() as f64;
-        let measured_at = query.measured_at.unwrap_or(now);
         if query.range > 1_000_000_000
             || query.adv > 1_000_000_000
-            || !(0.0..=now + 2.0).contains(&measured_at)
+            || query
+                .measured_at
+                .is_some_and(|at| !(0.0..=now + 2.0).contains(&at))
             || query.targets.iter().any(|id| *id >= 1_000_000)
         {
             return Err(GatewayError::new("TID 范围、目标或计时起点无效"));
@@ -714,7 +718,9 @@ impl CoreGateway {
         };
         self.sync_activity();
         let id = permit.job_id();
-        let result = self.build_tid(query, seed, measured_at.min(now), &permit);
+        // SPEC-28：保留实测时间的 2 ms 误差容限，不把生成表格的时间当成手填 Seed 的测量点。
+        query.measured_at = query.measured_at.map(|at| at.min(now));
+        let result = self.build_tid(query, seed, &permit);
         {
             let mut state = self.data.tid.lock().unwrap();
             if state.generating == Some(id) {
@@ -730,7 +736,6 @@ impl CoreGateway {
         &self,
         query: TidQuery,
         seed: SeedPair64,
-        measured_at: f64,
         permit: &JobPermit,
     ) -> Result<Value, GatewayError> {
         let id = permit.job_id();
@@ -760,7 +765,7 @@ impl CoreGateway {
             if columns.is_none() && adv % span == 0 {
                 checkpoints.push(cursor);
             }
-            let row = cursor.next(adv as u64, query.adv, measured_at);
+            let row = cursor.next(adv as u64, query.adv, query.measured_at);
             if query.targets.contains(&row.display) {
                 if matches.len() < TID_MATCH_LIMIT {
                     matches.push(adv);
@@ -788,7 +793,7 @@ impl CoreGateway {
                 matches: cursor.matches,
                 targets: query.targets,
                 anchor_adv: query.adv,
-                measured_at,
+                measured_at: query.measured_at,
             }))
         };
         if let Some((old, ManualRows::Ledger(_))) =
@@ -2678,7 +2683,7 @@ mod tests {
             if index == 4 {
                 check.push(cursor);
             }
-            let row = cursor.next(index as u64, 2, 1_000.0);
+            let row = cursor.next(index as u64, 2, Some(1_000.0));
             assert_eq!(
                 (row.tid, row.sid, row.tsv, row.display),
                 (
@@ -2705,7 +2710,7 @@ mod tests {
             matches: 1,
             targets,
             anchor_adv: 2,
-            measured_at: 1_000.0,
+            measured_at: Some(1_000.0),
         };
         assert_eq!(
             table.rows_from(5, false).next().unwrap().display,
@@ -2760,6 +2765,74 @@ mod tests {
             log_entry_wire(&page.entries[0]),
             json!({"id":3,"ts":100,"source":"tid","level":"info","text":"命中一行","runId":"run","round":3})
         );
+    }
+
+    #[test]
+    fn manual_tid_only_reports_arrival_with_a_measurement() {
+        // SPEC-28：无头宿主只向测试目录导出，核对小表账本和大表检查点的两条实际 CSV 路径。
+        struct CsvHost(std::path::PathBuf);
+        impl crate::GatewayHostPorts for CsvHost {
+            fn save_path(&self, _: &str) -> Result<Option<std::path::PathBuf>, GatewayError> {
+                Ok(Some(self.0.clone()))
+            }
+            fn write_clipboard(&self, _: &str) -> Result<(), GatewayError> {
+                unreachable!()
+            }
+            fn toast(&self, _: &notifier::TerminalEvent) -> Result<(), GatewayError> {
+                unreachable!()
+            }
+            fn secret_cipher(&self) -> Arc<dyn notifier::SecretCipher> {
+                Arc::new(notifier::MemorySecretCipher::default())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("id.csv");
+        let mut options = crate::GatewayOptions::new(dir.path(), dir.path());
+        options.host = Arc::new(CsvHost(path.clone()));
+        let core = CoreGateway::new(options).unwrap();
+        let rpc = |cmd, args| core.request(cmd, args).unwrap();
+        for range in [4, TID_SORT_LIMIT] {
+            for measured in [None, Some(0), Some(1_000)] {
+                let mut query = json!({"seed0":"1","seed1":"2","range":range,"targets":[485707]});
+                if let Some(at) = measured {
+                    query["measuredAt"] = json!(at);
+                }
+                let table = rpc("tid.table.generate", query);
+                let id = &table["tableId"];
+                let full = rpc("tid.rows", json!({"tableId":id,"offset":0,"limit":2}));
+                assert_eq!(full["total"], range + 1);
+                assert_eq!(full["rows"][0]["elapsedMs"], 0);
+                assert_eq!(
+                    full["rows"][0].get("arrivalAt").cloned(),
+                    measured.map(Value::from)
+                );
+                let filtered = rpc(
+                    "tid.rows",
+                    json!({"tableId":id,"offset":0,"limit":1,
+                    "onlyTargets":true,"sort":{"key":"arrivalAt","dir":1}}),
+                );
+                assert_eq!(filtered["rows"][0], full["rows"][1]);
+                let row = &filtered["rows"][0];
+                assert_eq!(row["adv"], 1);
+                assert_eq!(row["elapsedMs"], 12_285);
+                let expected = measured.map(|at| at + 12_285);
+                assert_eq!(row.get("arrivalAt").cloned(), expected.map(Value::from));
+                assert_eq!(
+                    rpc("tid.table.export", json!({"tableId":id,"adv":1}))["rows"],
+                    1
+                );
+                let csv = fs::read_to_string(&path).unwrap();
+                let arrival = expected.map_or_else(String::new, |time| time.to_string());
+                assert!(
+                    csv.lines()
+                        .nth(1)
+                        .unwrap()
+                        .ends_with(&format!(",12285,{arrival}")),
+                    "{csv}"
+                );
+            }
+        }
+        core.shutdown_drain().unwrap();
     }
 
     #[test]
