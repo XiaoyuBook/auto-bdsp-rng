@@ -225,7 +225,7 @@ fn run_round(
             key,
             TimelineKind::Info,
             format!(
-                "已搜索 Adv 0–{}；行表仅预览首块与锁定目标。",
+                "搜索范围 Adv 0–{}；行表仅预览首块与锁定目标。",
                 frozen.config.range
             ),
             BTreeMap::new(),
@@ -432,7 +432,7 @@ fn search_rows(
     let end = u64::from(frozen.config.range);
     let delay = u64::from(frozen.config.delay);
     // SPEC-14: 第 64 眨是 Adv=0。按原锚逐拍估算时刻，搜索或求解结束时不重置时钟。
-    // SPEC-22: 全范围分块搜索并检查取消。超大范围只物化首块和锁定目标，防止行表耗尽内存。
+    // SPEC-22: 按 Adv 升序分块搜索并检查取消。超大范围只物化首块和锁定目标，防止行表耗尽内存。
     let full_table = end - anchor.advances < FULL_TABLE_ROW_LIMIT;
     for from in (anchor.advances..=end).step_by(SEARCH_CHUNK as usize) {
         ctx.check()?;
@@ -464,7 +464,7 @@ fn search_rows(
                 let trigger_at_sec = if trigger == adv {
                     arrive_at
                 } else {
-                    trigger_time(captured.counter, anchor, trigger)?
+                    trigger_time(ctx, captured.counter, anchor, trigger)?
                 };
                 target = Some(Target {
                     display: row.display_tid,
@@ -493,6 +493,11 @@ fn search_rows(
                 advance(&mut schedule, next_tick)?;
             }
         }
+        // SPEC-14/22：稀疏表仅发布首块和最早可达行。填完首块后，更晚的行不会改变
+        // 这两项结果，继续扫描可能错过第 64 眨后的触发窗口。全表或尚未命中仍扫至上限。
+        if !full_table && target.is_some() {
+            break;
+        }
     }
     ctx.check()?;
     Ok(SearchResult {
@@ -503,6 +508,7 @@ fn search_rows(
 }
 
 fn trigger_time(
+    ctx: &AutomationContext<'_>,
     mut counter: MunchlaxAdvanceCounter,
     anchor: AdvAnchor,
     trigger: u64,
@@ -510,8 +516,9 @@ fn trigger_time(
     if trigger == anchor.advances {
         return Ok(anchor.measured_at_sec);
     }
-    // 底层单次 ETA 限制 100,000 帧，远目标分段估算，保留原运行计数器。
+    // SPEC-06/14：底层单次 ETA 限制 100,000 帧，远目标分段估算时也要响应取消与设备断开。
     while trigger - counter.current_advances() > 100_000 {
+        ctx.check()?;
         let at = counter
             .estimate_target_at(counter.current_advances() + 100_000)
             .ok_or_else(|| WorkflowFailure::script("无法估算小卡比兽触发时刻"))?;

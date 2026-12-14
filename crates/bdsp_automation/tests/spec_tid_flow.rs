@@ -133,6 +133,9 @@ impl FrameHub for Replay {
 
 #[derive(Default)]
 struct Lag {
+    // SPEC-14/22：只在搜索分块检查时推进虚拟毫秒，避免用机器负载判定是否扫描了无用尾段。
+    search_poll_ms: u64,
+    search_fault: Option<StopCode>,
     solve_ms: u64,
     before_script_ms: u64,
     first_input_ms: u64,
@@ -152,6 +155,7 @@ struct Events<'a> {
     zoom: &'a AtomicUsize,
     zoom_at_capture: Mutex<Vec<usize>>,
     observed: Mutex<Vec<WorkflowEvent>>,
+    searching: AtomicBool,
     reads_at_search: AtomicUsize,
     writes_at_search: AtomicUsize,
     measured_at: AtomicU64,
@@ -181,7 +185,12 @@ impl AutomationSink for Events<'_> {
                     .clock
                     .advance_by(Duration::from_millis(self.lag.solve_ms));
             }
+            WorkflowEvent::PhaseChanged {
+                phase: Phase::Search,
+                ..
+            } => self.searching.store(true, Relaxed),
             WorkflowEvent::TidRowsPublished { .. } => {
+                self.searching.store(false, Relaxed);
                 self.reads_at_search
                     .store(self.replay.reads.load(Relaxed), Relaxed);
                 self.writes_at_search
@@ -390,6 +399,7 @@ fn run_with_keepalive_fault(
         zoom: &zoom,
         zoom_at_capture: Mutex::default(),
         observed: Mutex::default(),
+        searching: false.into(),
         reads_at_search: 0.into(),
         writes_at_search: 0.into(),
         measured_at: 0.into(),
@@ -408,13 +418,29 @@ fn run_with_keepalive_fault(
     let runtime_clock: Arc<dyn Clock> = clock.clone();
     let hub: Arc<dyn FrameHub> = replay.clone();
     let ledger = RunLedger::new();
+    let search_polls = AtomicUsize::new(0);
     let ctx = AutomationContext {
         permit: &permit,
         slot: &slot,
         clock: &runtime_clock,
         wall_now_ms: &|| 1_700_000_000_000 + clock.now_ms(),
         frame_hub: &hub,
-        video_generation: &|| video_generation.load(Relaxed),
+        video_generation: &|| {
+            // SPEC-14：在生产任务检查设备的分块边界注入计算耗时，求解和取名仍走各自的原时钟。
+            if sink.searching.load(Relaxed) {
+                clock.advance_by(Duration::from_millis(lag.search_poll_ms));
+                if search_polls.fetch_add(1, Relaxed) == 0 {
+                    match lag.search_fault {
+                        Some(StopCode::UserStopped) => {
+                            permit.cancel_token().cancel();
+                        }
+                        Some(StopCode::DeviceLost) => video_generation.store(2, Relaxed),
+                        _ => {}
+                    }
+                }
+            }
+            video_generation.load(Relaxed)
+        },
         expected_video_gen: 1,
         controller: &controller,
         expected_controller_gen: controller_generation,
@@ -873,5 +899,91 @@ fn measured_at_last_blink_is_shared_by_both_late_fences() {
             assert!(naming.actual_adv > 0);
             assert_eq!(result.writes_after_search, 0);
         }
+    }
+}
+
+#[test]
+fn sparse_search_ends_after_the_preview_and_earliest_reachable_target() {
+    // SPEC-14/22：首眨在 7482.802 ms。每个搜索检查点模拟 40 ms，扫完 245 块必然错过触发 0。
+    // 首块里其它命中仍要展示。目标在第二块时只追加锁定行，不能被首块内的负触发帧抢占。
+    let reference = ids(0, 8194);
+    assert_eq!(reference[2], 809900);
+    for (end, lock, expected_rows) in [
+        (2_000_000, 2, 8192),
+        (2_000_000, 8193, 8193),
+        (8194, 2, 8195),
+    ] {
+        let pool = vec![
+            reference[8194],
+            reference[8193],
+            reference[8191],
+            reference[2],
+            reference[0],
+        ];
+        let mut cfg = config(pool.clone());
+        cfg.range = end;
+        cfg.delay = lock;
+        let result = run(
+            cfg,
+            false,
+            &[Capture::Good],
+            Lag {
+                search_poll_ms: 40,
+                ..Lag::default()
+            },
+        );
+        let naming = result.naming();
+        assert_eq!(
+            result.report.code,
+            StopCode::Completed,
+            "范围 {end}，锁定 {lock}，实际 {}",
+            naming.actual_adv
+        );
+        assert_eq!(
+            (naming.target_adv, naming.trigger_adv, naming.actual_adv),
+            (u64::from(lock), 0, 0)
+        );
+        assert_eq!(naming.target_tid, reference[lock as usize]);
+        assert!(result.naming_started && naming.waited_ms > 0.0);
+        assert_eq!(result.writes_after_search, 2);
+        let expected: Vec<_> = reference
+            .iter()
+            .enumerate()
+            .filter(|(i, id)| {
+                (*i < 8192 || *i == lock as usize || end == 8194) && pool.contains(id)
+            })
+            .map(|(i, _)| i as u64)
+            .collect();
+        assert!(result.events.iter().any(|event| matches!(event,
+            WorkflowEvent::TidRowsPublished { total, matches, .. }
+                if *total == expected_rows && matches == &expected
+        )));
+    }
+}
+
+#[test]
+fn sparse_search_checks_stop_and_video_before_publishing_a_hit() {
+    // SPEC-06/14：进入首块后用户取消或视频换代，不能发布目标、取名或留下控制器租约。
+    for code in [StopCode::UserStopped, StopCode::DeviceLost] {
+        let mut cfg = config(vec![809900]);
+        cfg.range = 2_000_000;
+        let result = run(
+            cfg,
+            false,
+            &[Capture::Good],
+            Lag {
+                search_fault: Some(code),
+                ..Lag::default()
+            },
+        );
+        assert_eq!(result.report.code, code);
+        assert!(
+            !result
+                .events
+                .iter()
+                .any(|event| matches!(event, WorkflowEvent::TidRowsPublished { .. }))
+        );
+        assert!(!result.entered_naming() && !result.naming_started);
+        assert_eq!(result.keepalive_writes, 6);
     }
 }

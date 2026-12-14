@@ -109,7 +109,7 @@ interface Backend {
 - `hunt.preflight` 与 `tid.preflight` 各项在 `status: "missing"` 时直接显示 `detail`，没有详情时显示 `why`，例如眼睛模板与识别区两边的像素数。`ok` 项不显示备用的失败原因。
 - 轮次记录页使用 `records.clear {}` 清理会话内所有已结束的轮次。`records.cleared` 以 `runId` 和 `throughRound` 标明当前运行已删除到哪一轮，精确清理事件只携带 `runId` 和 `round`。收到事件时按删除范围裁剪历史、时间轴和自动 TID 行表，停机前后都保留取名结果和报告。
 - `tid.table.generate` 省略 `measuredAt` 时仅返回锚点起的相对 `elapsedMs`。只有提供实测时间（毫秒）才填 `arrivalAt`，显式 0 有效。CSV 与筛选分页遵循相同规则。
-- `tid.rows` 的 `offset` 是表内行偏移。超大范围可能只保留首块与锁定行。读取运行目标时按 `runId`、`round` 和 `lockedAdv` 核对行，偏移不等于 Adv 时用 `targetAdv` 查 `foundIndex` 再补读。缺行时隐藏号码。
+- `tid.rows` 的 `offset` 是表内行偏移。含第 0 帧不超过 200 万行时保留全表。超过时只保留首块 8192 行和块外锁定行，`matches` 只列出表内命中，未锁定前仍按升序查到含末帧的上限。读取运行目标时按 `runId`、`round` 和 `lockedAdv` 核对行，偏移不等于 Adv 时用 `targetAdv` 查 `foundIndex` 再补读。缺行时隐藏号码。
 - 自动定点、托管和 TID 的 `start` 必须是字符串，`loop` 必须是含 `kind` 的对象。位置数组无效。定点 `target` 为对象，`syncMode` 为 `off`、`sync` 或 `noSync`，`correction.onFail` 为 `nextRound` 或 `reseed`。Delay 策略与多候选策略以字符串表示，旧策略别名仍可读取。
 - `tid.saveConfig`、`tid.preflight`、`tid.start` 接受对象 `config`。已有 `tid.json` 时先按读取规则校验原件，顶层必须是对象，位置数组和重复的目标字段都无效。损坏时拒绝缓存草稿并提示备份后重配。可读的旧版文件仍兼容。已有文件时提交必须带齐 `targets`、`seedConfigId`、`range`、`delay`、`start`、`loop`、`scripts`。缺字段或类型错误返回 `CONFIG_INVALID`，原文件不变。首次建档沿用缺省值。显式传 `targets: []` 或 `scripts: {}` 可以保存，启动仍需通过业务预检（SPEC-22、SPEC-24）。页面启动只发 `tid.start`。接管、创建工作线程、核对取消及设备代数后才原子保存规范化草稿，返回 `{ runId }`。受理前失败保留原文件，受理后停止任务不回滚已保存的配置。自动定点、托管和 TID 均在实际提交前再次确认磁盘配置可读，接管时文件损坏则不发布准备事件。
 - `hunt.getConfig` 和 `hunt.saveConfig` 返回规范化的 `HuntConfig`。磁盘中的 `correction` 允许整体缺省，存在时必须带齐 `maxAdv`、`attempts`、`onFail`、`reseedAttempts`，否则拒绝读写，含单项 Delay 提交。普通 `shinyThresholdSec` 允许为 `0`，托管读 `starterShinyThresholdSec`。已有文件缺少现行托管字段或含退役 `starterDelay` 时拒绝读写，提示备份后重配（SPEC-9C）。
