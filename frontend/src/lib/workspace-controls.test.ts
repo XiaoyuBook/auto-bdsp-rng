@@ -403,6 +403,54 @@ it('清空只卸载已停止且轮次匹配的自动 TID 行表，保留活跃�
   }
 });
 
+// SPEC-09：预览的样本号取自毫秒时间。两个模式的相同轮号不能共享划除标记，旧调用优先唯一匹配。
+it.each([false, true])('样例划除只影响指定的模式，重号时旧调用使用已保存模式 %s', async (saved) => {
+  const backend = new SampleBackend();
+  backend.applyScene('starterUnknown');
+  const species = 387;
+  const samples = async (starter: boolean) => (await request(backend, 'hunt.delaySamples', { species, starter, offset: 0, limit: 10 })).rows;
+  const [latest, earlier] = await samples(true);
+  // 同一时间再回放普通反查。只有已知读数来自夹具，读写全部走实际命令。
+  vi.setSystemTime(latest.round);
+  backend.hunt.starterAuto = false;
+  backend['startHuntRun']('ordinary');
+  backend['updateRound']({ actualDelay: 68 });
+  backend.hunt.starterAuto = saved;
+  const change = { species, round: latest.round, excluded: true };
+  for (const starter of [false, true]) {
+    await request(backend, 'hunt.setDelaySampleExcluded', { ...change, starter });
+    expect((await samples(starter))[0].excluded).toBe(true);
+    expect((await samples(!starter))[0].excluded).toBe(false);
+    await request(backend, 'hunt.setDelaySampleExcluded', { ...change, starter, excluded: false });
+  }
+  await request(backend, 'hunt.setDelaySampleExcluded', change);
+  await request(backend, 'hunt.setDelaySampleExcluded', { ...change, round: earlier.round });
+  expect((await samples(true)).map((row) => row.excluded)).toEqual([saved, true]);
+  expect((await samples(false)).map((row) => row.excluded)).toEqual([!saved]);
+  await request(backend, 'hunt.clearDelaySamples', { species });
+  expect(await samples(false)).toEqual([]);
+  expect(await samples(true)).toEqual([]);
+  await expect(request(backend, 'hunt.setDelaySampleExcluded', change)).rejects.toThrow('已清除');
+});
+
+// SPEC-09/LOOP：会话历史与 Delay 样本清理是两个独立操作，按各自入口清理。
+it('清空轮次不清除样例反查样本，划除结果保留到按物种清空', async () => {
+  const backend = new SampleBackend();
+  backend.applyScene('guard');
+  const query = { species: 493, starter: false, offset: 0, limit: 10 };
+  const page = () => request(backend, 'hunt.delaySamples', query);
+  const { rows } = await page();
+  expect(rows.map((row) => row.candidates)).toEqual([[81], [79]]);
+  await request(backend, 'hunt.setDelaySampleExcluded', { species: 493, starter: false, round: rows[0].round, excluded: true });
+  await request(backend, 'records.clear', {});
+  expect(await request(backend, 'records.rounds', {})).toEqual([]);
+  expect((await page()).rows.map((row) => row.excluded)).toEqual([true, false]);
+  await request(backend, 'hunt.clearDelaySamples', { species: 387 });
+  expect((await page()).total).toBe(2);
+  await request(backend, 'hunt.clearDelaySamples', { species: 493 });
+  expect((await page()).total).toBe(0);
+});
+
 it('清空轮次与候选分页后，可以读取下一次运行的新候选', async () => {
   const backend = new SampleBackend();
   backend.applyScene('guard');

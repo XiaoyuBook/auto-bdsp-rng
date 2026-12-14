@@ -63,8 +63,7 @@ try {
   await toggle(initialized).check();
   await save(initialized);
   await initialized.evaluate(() => {
-    window.__backend.rounds.push({ runId: 'sample-65', round: 1, kind: 'starter', startedAt: Date.now(),
-      frozen: { species: 387, delay: 66, strategy: 'fixed', scriptWaitFrames: 0 }, actualDelay: 65 });
+    window.__backend.delaySamples.push({ species: 387, starter: true, round: Date.now(), value: 65 });
   });
   await toggle(initialized).uncheck();
   await save(initialized);
@@ -76,8 +75,9 @@ try {
   const run = await open();
   await run.evaluate(() => {
     const backend = window.__backend;
+    // SPEC-9C：当前配置分别保存普通和托管阈值，不能指望退役的单阈值迁移替测试补字段。
     backend.hunt = { ...backend.hunt, target: { ...backend.hunt.target, species: 387 }, starterAuto: true,
-      start: 'capture', loop: { kind: 'count', count: 2 }, shinyThresholdSec: 6.5, starterShinyThresholdSec: undefined };
+      start: 'capture', loop: { kind: 'count', count: 2 }, shinyThresholdSec: 4, starterShinyThresholdSec: 6.5 };
   });
   await resetPage(run);
   assert.equal(await value(run, '#hunt-shiny-threshold'), '6.5');
@@ -88,6 +88,8 @@ try {
   await toggle(run).check();
   await save(run);
   assert.equal(await value(run, '#hunt-shiny-threshold'), '6.5');
+  const saved = await run.evaluate(() => window.__backend.request('hunt.getConfig', {}));
+  assert.deepEqual([saved.target.species, saved.starterAuto, saved.shinyThresholdSec, saved.starterShinyThresholdSec], [387, true, 0, 6.5]);
   await run.getByTestId('start').click();
   const frozen = run.getByTestId('frozen').locator('dd');
   await frozen.nth(0).getByText('66', { exact: false }).waitFor();

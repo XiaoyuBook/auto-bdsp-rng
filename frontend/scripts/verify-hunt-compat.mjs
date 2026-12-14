@@ -72,15 +72,27 @@ try {
   assert.equal(await page.locator('#hunt-search-range').inputValue(), '1000000000');
   assert.equal(await page.locator('#hunt-reverse-window').inputValue(), '10000');
 
-  await page.evaluate(() => {
+  const first = await page.evaluate(() => {
     const time = Date.now() - 1000;
     for (let round = 1; round <= 201; round++) {
-      window.__backend.rounds.push({
-        runId: 'compat-samples', round, kind: 'hunt', startedAt: time + round,
-        frozen: { species: 393, delay: 100, strategy: 'fixed', scriptWaitFrames: 0 },
-        actualDelay: round === 1 ? 41 : (round === 201 ? 66 : 67),
-      });
+      window.__backend.delaySamples.push({ species: 393, starter: false, round: time + round,
+        value: round === 1 ? 41 : (round === 201 ? 66 : 67) });
     }
+    // SPEC-08：样例后端只回显估算。保留真实分页及划除操作，只回放这两次固定的 Rust「上次实际」回执。
+    const backend = window.__backend;
+    const request = backend.request.bind(backend);
+    window.delayActions = [];
+    backend.request = async (cmd, payload) => {
+      const response = await request(cmd, payload);
+      if (cmd === 'hunt.setDelaySampleExcluded' || cmd === 'hunt.clearDelaySamples') window.delayActions.push([cmd, payload]);
+      if (cmd === 'hunt.delaySamples' && payload.delay?.strategy === 'last') {
+        const row = response.rows.find((sample) => !sample.excluded);
+        window.delayActions.push([cmd, payload.species, payload.starter, payload.offset, response.total, row?.round, row?.candidates]);
+        response.delay.nextEstimate = row?.candidates[0];
+      }
+      return response;
+    };
+    return time + 1;
   });
   await summary.click();
   await dialog.getByText('共 201 轮', { exact: true }).waitFor();
@@ -97,6 +109,13 @@ try {
   const latest = dialog.getByRole('row').filter({ has: page.getByRole('cell', { name: '66', exact: true }) });
   await latest.getByRole('button', { name: /^划除第/ }).click();
   await preview.filter({ hasText: /^67$/ }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.delayActions), [
+    ['hunt.setDelaySampleExcluded', { species: 393, starter: false, round: first, excluded: true }],
+    ['hunt.setDelaySampleExcluded', { species: 393, starter: false, round: first, excluded: false }],
+    ['hunt.delaySamples', 393, false, 0, 201, first + 200, [66]],
+    ['hunt.setDelaySampleExcluded', { species: 393, starter: false, round: first + 200, excluded: true }],
+    ['hunt.delaySamples', 393, false, 0, 201, first + 199, [67]],
+  ]);
   await button('指数平滑').click();
   await page.locator('#hunt-delay-alpha').fill('63');
   await page.locator('#hunt-delay-alpha').press('Tab');
@@ -110,9 +129,12 @@ try {
   await button('清空样本').click();
   await button('确认清空').click();
   await dialog.getByText('当前物种暂无反查样本。', { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.delayActions.filter(([cmd]) => cmd === 'hunt.clearDelaySamples')),
+    [['hunt.clearDelaySamples', { species: 393 }]]);
   await button('确定').click();
   await save();
   const savedProfile = await page.evaluate(async () => (await window.__backend.request('hunt.getConfig', {})).delaysBySpecies[393]);
+  assert.equal(savedProfile.strategy, 'dense');
   assert.equal(savedProfile.ewmaAlpha, 0.63);
   assert.equal(savedProfile.denseIntervalWidth, 8);
   assert.equal(savedProfile.multiCandidatePolicy, 'weighted');

@@ -191,8 +191,8 @@ export class SampleBackend implements Backend {
   private updateStatus: Commands['app.getUpdateStatus']['res'] = { phase: 'idle' };
   private presets: Commands['static.presets']['res'] = [];
   private independentTables = new Map<string, { rows: TidRow[]; targets: Set<number> }>();
-  private excludedSamples = new Map<number, Set<number>>();
-  private clearedSamples = new Map<number, Set<number>>();
+  // SPEC-09/LOOP：样例也要区分轮次记录与反查样本的生命周期，不能按时间戳跨模式划除。
+  private delaySamples: { species: number; starter: boolean; round: number; value: number; excluded?: boolean }[] = [];
   /** 样例搜图标签：名称与坐标取自仓库 script/ImgLabel，模板从样例帧同位置裁出 */
   private labels: ImageLabel[] = [
     ['上吧嘴', [149, 893, 372, 78], [163, 901, 58, 61], ['红圣菇.txt', '美梦神.txt']],
@@ -618,21 +618,25 @@ export class SampleBackend implements Backend {
       case 'hunt.delaySamples': {
         const cfg = { ...this.hunt, target: { ...this.hunt.target, species: p.species } };
         const delay = displayDelay(p.delay ?? huntDelay(cfg, p.starter, undefined, p.species));
-        const rows = this.sampleRounds(p.species).filter((round) => (round.kind === 'starter') === !!p.starter).map((round) => {
-          const excluded = this.excludedSamples.get(p.species)?.has(round.startedAt) ?? false;
-          return { round: round.startedAt, observedAt: new Date(round.startedAt).toISOString(), candidates: [round.actualDelay!], excluded,
-            status: excluded ? 'excluded' : delay.strategy === 'fixed' ? 'fixed_strategy' : 'used' };
-        });
-        return r({ rows: rows.slice(p.offset, p.offset + p.limit), total: rows.length, delay });
+        const samples = this.delaySamples.filter((row) => row.species === p.species && row.starter === !!p.starter)
+          .sort((a, b) => b.round - a.round);
+        const rows = samples.slice(p.offset, p.offset + p.limit).map(({ round, value, excluded = false }) => ({
+          round, observedAt: new Date(round).toISOString(), candidates: [value], excluded,
+          status: excluded ? 'excluded' : delay.strategy === 'fixed' ? 'fixed_strategy' : 'used',
+        }));
+        return r({ rows, total: samples.length, delay });
       }
       case 'hunt.setDelaySampleExcluded': {
-        const excluded = this.excludedSamples.get(p.species) ?? new Set<number>();
-        if (p.excluded) excluded.add(p.round); else excluded.delete(p.round);
-        this.excludedSamples.set(p.species, excluded);
+        // SPEC-09：旧调用没有模式，只有一条时直接选中。重号时才按已保存的物种与模式判断。
+        const matches = this.delaySamples.filter((row) => row.species === p.species && row.round === p.round);
+        const starter = p.starter ?? (matches.length === 1 ? matches[0].starter : this.hunt.target.species === p.species && this.hunt.starterAuto);
+        const sample = matches.find((row) => row.starter === starter);
+        if (!sample) throw new Error('该轮样本已清除或属于只读旧版基线');
+        sample.excluded = p.excluded;
         return r({ ok: true });
       }
       case 'hunt.clearDelaySamples':
-        this.clearedSamples.set(p.species, new Set([...(this.clearedSamples.get(p.species) ?? []), ...this.sampleRounds(p.species).map((round) => round.startedAt)]));
+        this.delaySamples = this.delaySamples.filter((row) => row.species !== p.species);
         return r({ ok: true });
       case 'hunt.getConfig':
         return r(this.normHunt(this.hunt));
@@ -1042,9 +1046,6 @@ export class SampleBackend implements Backend {
       starterDelaysBySpecies: { ...this.hunt.starterDelaysBySpecies, ...(delayUpdates === undefined ? updates : {}) },
     }, (delayUpdates ?? []).map((update) => ({ ...update, delay: displayDelay(update.delay) })));
   }
-  private sampleRounds(species: number) {
-    return this.rounds.filter((round) => round.frozen.species === species && round.actualDelay !== undefined && !this.clearedSamples.get(species)?.has(round.startedAt)).sort((a, b) => b.startedAt - a.startedAt);
-  }
 
   // SPEC-05：读取预览中真正存在的文件。编辑器的通用演示文本不能让已移走的文件通过预检。
   private scriptSource(path?: string | null) {
@@ -1195,6 +1196,11 @@ export class SampleBackend implements Backend {
   }
   private updateRound(patch: Partial<RoundSummary>) {
     if (!this.run) return;
+    // SPEC-09：只在本轮首次收到实际 Delay 时留存读数，不因后续进度或清除历史重新生成。
+    if (patch.actualDelay !== undefined && this.run.summary.actualDelay === undefined) {
+      const { frozen, kind, startedAt } = this.run.summary;
+      this.delaySamples.push({ species: frozen.species, starter: kind === 'starter', round: startedAt, value: patch.actualDelay });
+    }
     Object.assign(this.run.summary, patch);
     const index = this.rounds.findIndex((item) => item.runId === this.run!.runId && item.round === this.run!.round);
     if (index >= 0) this.rounds[index] = { ...this.run.summary };
@@ -1334,6 +1340,7 @@ export class SampleBackend implements Backend {
     this.run = null;
     this.timeline = [];
     this.rounds = [];
+    this.delaySamples = [];
     this.candidates.clear();
     this.tidTables.clear();
     this.emit({ type: 'progress.clear', runId: '*' });

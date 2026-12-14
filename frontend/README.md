@@ -36,7 +36,13 @@ npm.cmd run shots
 if ($LASTEXITCODE) { throw '浏览器场景走查失败' }
 npm.cmd run verify:r2
 if ($LASTEXITCODE) { throw '配置和画布走查失败' }
+foreach ($check in 'hunt-config','hunt-compat','hunt-draft','hunt-script-fixes','records-logs','device-tools') {
+  node "scripts/verify-$check.mjs" $env:BASE
+  if ($LASTEXITCODE) { throw "$check 走查失败" }
+}
 ```
+
+专项走查使用当前双阈值配置。样例按物种和模式保存反查样本，清理轮次不会清除样本。`hunt-compat` 使用 201 条样本实际翻页、划除和恢复，只为「上次实际」回放两次估算响应，算法由 Rust 差分验收。`device-tools` 手动回放活帧事件和校准取消回执，验证 64 眨测种锚点、已保存 OCR 框与重试。更新页面只演示样例状态。
 
 走查截图仅保留在本地或 CI 产物中，不纳入主线版本控制。历史完整快照可从 `archive/easycon` 分支恢复。
 
