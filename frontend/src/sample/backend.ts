@@ -287,6 +287,8 @@ export class SampleBackend implements Backend {
   private prepareRun(runId: string, kind: TaskKind, config: Pick<HuntConfig | TidConfig, 'start' | 'loop'>, run: () => void) {
     if (this.preparing || this.run) throw new Error('已有任务正在运行。');
     this.preparing = runId;
+    // SPEC-LOCK/29：任务接管时结束手动录制，不把自动脚本或静态回放的按键写入玩家脚本。
+    if (this.script.recording !== 'off') this.record('stop');
     this.setKeyboard(false);
     this.announceActivity(runId, true);
     this.emit({ type: 'run.preparing', runId, kind, startPoint: config.start, loop: config.loop, startedAt: Date.now() });
@@ -1459,6 +1461,13 @@ export class SampleBackend implements Backend {
   private recordTimer = 0;
   private record(action: 'start' | 'pause' | 'resume' | 'stop') {
     if (this.disposed) return;
+    // SPEC-LOCK/29：无效转换保持原样，自动任务准备、倒计时和收尾期间不得重新接管控制器。
+    if (action === 'start' || action === 'resume') {
+      if (this.script.recording !== (action === 'start' ? 'off' : 'paused')) return;
+      if (this.preparing || this.run || this.devices.easycon.busyBy || this.devices.easycon.status !== 'connected') {
+        throw new Error('请连接伊机控并结束自动脚本后再录制。');
+      }
+    } else if (this.script.recording === 'off') return;
     clearInterval(this.recordTimer);
     if (action === 'start' || action === 'resume') {
       this.setScript({ recording: 'on' });

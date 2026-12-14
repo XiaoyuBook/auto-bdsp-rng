@@ -137,8 +137,19 @@ pub fn replay(core: &CoreGateway, scenario: &str, request: impl Fn(&str, Value) 
     let port = core.controller_port();
     let manual = port.manual_channel();
     manual.set_state(ManualChannelState::Enabled).unwrap();
+    // SPEC-LOCK/29：接管前已开始的录制必须结算，运行中不能通过脚本页重新开始录制。
+    request("scripts.record", json!({"action":"start"}));
     let started = request(&format!("{task}.start"), payload);
     assert!(port.output().automation_reserved);
+    assert!(
+        core.snapshot_bundle().events.iter().any(|event| {
+            event["type"] == "script.state" && event["state"]["recording"] == "off"
+        })
+    );
+    assert!(
+        core.request("scripts.record", json!({"action":"start"}))
+            .is_err()
+    );
     assert_eq!(
         manual.set_state(ManualChannelState::Enabled),
         Err(ControllerError::Busy)
@@ -217,6 +228,9 @@ pub fn replay(core: &CoreGateway, scenario: &str, request: impl Fn(&str, Value) 
         }
     }
     manual.set_state(ManualChannelState::Enabled).unwrap();
+    // SPEC-LOCK：预留释放后，玩家可主动重新录制。
+    request("scripts.record", json!({"action":"start"}));
+    request("scripts.record", json!({"action":"stop"}));
     let record = request("records.rounds", json!({"runId":run}));
     let records = record.as_array().unwrap();
     assert_eq!(records.len(), 1, "{record}");

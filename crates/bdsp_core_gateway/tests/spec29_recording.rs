@@ -24,6 +24,95 @@ fn record(core: &CoreGateway, action: &str) {
 }
 
 #[test]
+fn automation_reservation_blocks_recording_even_in_action_gaps() {
+    // SPEC-LOCK/29：倒计时等阶段没有动作租约，预留仍覆盖开始和继续录制。
+    for action in ["start", "resume"] {
+        let dir = tempfile::tempdir().unwrap();
+        let core = gateway(&dir, &Arc::new(VirtualClock::default()));
+        let port = core.controller_port();
+        let mock = MockEasyConTransport::new();
+        let generation = port.connect_with("COM17", Box::new(mock.clone())).unwrap();
+        if action == "resume" {
+            record(&core, "start");
+            record(&core, "pause");
+        }
+        let reserved = port.reserve_for_automation(generation).unwrap();
+        let events = core.subscribe_events();
+        for lease in [false, true, false] {
+            let owner = lease.then(|| reserved.acquire().unwrap());
+            assert!(port.output().automation_reserved);
+            assert_eq!(port.output().lease_active, lease);
+            let before = mock.reports();
+            let result = core.request("scripts.record", json!({"action":action}));
+            assert!(result.is_err(), "{action} 在 lease={lease} 时误放行");
+            assert_eq!(mock.reports(), before);
+            assert!(!events.try_iter().any(|item| matches!(
+                item.event["type"].as_str(),
+                Some("script.recorded" | "script.state")
+            )));
+            if let Some(owner) = owner {
+                // 测试只借用租约，不发键。同步归还后才能准确观察下一次动作间隙。
+                owner.release_neutral().unwrap();
+            }
+        }
+        // 失败不得改变原状态，释放预留后相同动作应立即可用。
+        drop(reserved);
+        record(&core, action);
+        assert!(
+            events
+                .try_iter()
+                .any(|e| e.event["state"]["recording"] == "on")
+        );
+        record(&core, "stop");
+        core.shutdown_drain().unwrap();
+    }
+}
+
+#[test]
+fn ending_recording_during_automation_handoff_keeps_edges_without_second_neutral() {
+    // SPEC-LOCK/29：预留已经归中，键盘接管回调结束前收到的暂停/停止只结算录制文本。
+    for action in ["pause", "stop"] {
+        let dir = tempfile::tempdir().unwrap();
+        let core = gateway(&dir, &Arc::new(VirtualClock::default()));
+        let port = core.controller_port();
+        let mock = MockEasyConTransport::new();
+        let generation = port.connect_with("COM17", Box::new(mock.clone())).unwrap();
+        let channel = port.manual_channel();
+        channel.set_state(ManualChannelState::Enabled).unwrap();
+        let events = core.subscribe_events();
+        let taps = port.subscribe_manual_tap();
+        record(&core, "start");
+        assert!(
+            channel
+                .submit(ManualInputEdge {
+                    connection_generation: generation,
+                    edge_seq: next_manual_edge(),
+                    observed_at_ms: 0,
+                    change: ManualInputChange::Button {
+                        button: SwitchButton::A,
+                        pressed: true
+                    },
+                })
+                .unwrap()
+        );
+        taps.recv_timeout(Duration::from_secs(2)).unwrap();
+        let reserved = port.reserve_for_automation(generation).unwrap();
+        let before = mock.reports();
+        assert_eq!(before.last(), Some(&SwitchReport::NEUTRAL));
+        record(&core, action);
+        assert_eq!(mock.reports(), before);
+        let lines: Vec<_> = events
+            .try_iter()
+            .filter(|e| e.event["type"] == "script.recorded")
+            .flat_map(|e| e.event["lines"].as_array().unwrap().clone())
+            .collect();
+        assert_eq!(lines, [json!("A DOWN"), json!("A UP")]);
+        drop(reserved);
+        core.shutdown_drain().unwrap();
+    }
+}
+
+#[test]
 fn pause_or_stop_keeps_the_press_already_in_the_serial_driver() {
     for action in ["pause", "stop"] {
         let dir = tempfile::tempdir().unwrap();

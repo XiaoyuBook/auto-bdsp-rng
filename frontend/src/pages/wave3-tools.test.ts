@@ -5,7 +5,7 @@ import { getState, type AppState } from '../store';
 import { RecordsPage } from './Records';
 import { TidPage } from './Tid';
 import { TidIdTable } from './TidIdTable';
-import { OcrPage } from './Tools';
+import { OcrPage, ScriptPage } from './Tools';
 import calibrationCases from '../../../crates/core_scenarios/tests/fixtures/shiny-calibration.json';
 
 type Slot = { value: unknown; deps?: readonly unknown[]; cleanup?: void | (() => void) };
@@ -72,6 +72,43 @@ beforeEach(() => {
 function region(id: string, isDefault = false, width = 1): OcrRegion {
   return { id, group: 'pokemon', label: id, isDefault, rect: { x: 0, y: 0, w: width, h: 1 } };
 }
+
+it.each(['off', 'paused'] as const)('SPEC-LOCK/29 自动任务预留期间不允许从 %s 开始或继续录制', async (recording) => {
+  // 活动、任务和设备状态可能分批抵达。各自已知占用时都应禁用录制，静态查询仍可并行。
+  wire.request.mockImplementation(async (command) => command === 'scripts.list' ? [{ path: 'test.ecs' }] : { text: 'A 100' });
+  const base: AppState = { ...wire.state, script: { ...wire.state.script, recording },
+    devices: { ...wire.state.devices, easycon: { status: 'connected', port: 'VIRTUAL-EASYCON' } } };
+  wire.state = base;
+  const render = mount(ScriptPage);
+  render();
+  await flush();
+  render();
+  await flush();
+  const check = (blocked: boolean) => {
+    const tree = render();
+    expect(button(tree, recording === 'off' ? '开始录制' : '继续录制')?.props.disabled).toBe(blocked);
+    if (recording === 'paused') expect(button(tree, '停止录制')?.props.disabled).toBe(false);
+  };
+  check(false);
+  for (const kind of ['hunt', 'starter', 'tid'] as const) {
+    for (const status of ['preparing', 'running', 'cancelling', 'releasing', 'stopped'] as const) {
+      wire.state = { ...base, task: { kind, status } as AppState['task'] };
+      check(status !== 'stopped');
+    }
+  }
+  for (const busyBy of ['hunt', 'tid', 'editor', 'ocr'] as const) {
+    wire.state = { ...base, devices: { ...base.devices, easycon: { ...base.devices.easycon, busyBy } } };
+    check(true);
+  }
+  for (const kind of ['prepare', 'run', 'staticQuery'] as const) {
+    wire.state = { ...base, activity: { busy: true, mode: 'normal', blockers: [
+      { id: kind, label: kind, kind, stage: 'saving', cancellable: false },
+    ] } };
+    check(kind !== 'staticQuery');
+  }
+  wire.state = base;
+  check(false);
+});
 
 async function ocrPage(regions: OcrRegion[], {
   species = 25, controller = false, intervalMs = 4000,

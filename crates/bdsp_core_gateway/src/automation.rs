@@ -705,10 +705,7 @@ impl CoreGateway {
         // SPEC-9C：点击启动只提交一次。回执与保存复用同一候选配置，前端无需先写盘再发起准入。
         let response = encode(pending.config())?;
         // SPEC-LOCK: 在准入前封住手动串口入口，配置冻结等准备步骤也属于控制器独占窗口。
-        let controller = self
-            .controller
-            .reserve_for_automation(devices.generation.controller)
-            .map_err(error)?;
+        let controller = self.reserve_automation_controller(devices.generation.controller)?;
         let permit = admission(preflight::prepare_hunt(
             &context,
             &self.arbiter,
@@ -791,10 +788,7 @@ impl CoreGateway {
         require_ready(&result, &failures)?;
         self.require_idle_automation()?;
         // SPEC-LOCK: 在准入前封住手动串口入口，配置冻结等准备步骤也属于控制器独占窗口。
-        let controller = self
-            .controller
-            .reserve_for_automation(devices.generation.controller)
-            .map_err(error)?;
+        let controller = self.reserve_automation_controller(devices.generation.controller)?;
         let permit = admission(preflight::prepare_tid(
             &context,
             &self.arbiter,

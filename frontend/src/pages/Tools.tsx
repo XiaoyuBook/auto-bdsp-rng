@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Commands, OcrRegion, PreviewFrame, Rect, ScriptFile } from '../contract/types';
 import { isStarter } from '../data/game';
-import { api, getState, navigate, openVirtualPad, setState, showRecordingPad, setUi, takeRecordedLines, toast, useStore, shallow } from '../store';
+import { api, controllerOccupied, getState, navigate, openVirtualPad, setState, showRecordingPad, setUi, takeRecordedLines, toast, useStore, shallow } from '../store';
 import { I, Spinner } from '../ui/icons';
 import { Modal, Seed, Seg } from '../ui/common';
 import { VideoStage, type StageHandle } from '../ui/VideoStage';
@@ -146,6 +146,10 @@ export function ScriptPage() {
   const st = useStore((s) => s.script);
   const recSeq = useStore((s) => s.recordedSeq);
   const easycon = useStore((s) => s.devices.easycon);
+  // SPEC-LOCK/29：准备和收尾可能只有活动广播，倒计时也可能没有动作租约。
+  // 占用期间禁用开始和继续录制，保留暂停、停止入口以结算已有按键。
+  const recordBlocked = useStore((s) => controllerOccupied(s) || s.devices.easycon.status !== 'connected'
+    || s.activity.blockers.some((b) => b.kind === 'prepare' || b.kind === 'run'));
   const connected = useStore((s) => s.connected);
   const [files, setFiles] = useState<ScriptFile[]>([]);
   const [path, setPath] = useState(isTauri ? '' : '我的/按住A连点.txt');
@@ -282,9 +286,9 @@ export function ScriptPage() {
           <div className="row wrap">
             <b className="mono">{path || '选择脚本'}</b>{dirty && <span className="tag link">未保存</span>}
             <span className="sp" />
-            {recording === 'off' ? <button className="btn sm" disabled={busy || !loaded || easycon.status !== 'connected'} onClick={() => record('start')}><I.rec s={11} className="bad-t" />开始录制</button> : <>
+            {recording === 'off' ? <button className="btn sm" disabled={busy || !loaded || recordBlocked} onClick={() => record('start')}><I.rec s={11} className="bad-t" />开始录制</button> : <>
               <span className="tag bad"><I.rec s={9} />{recording === 'on' ? '录制中' : '录制已暂停'}</span>
-              <button className="btn sm" disabled={!!pending} onClick={() => record(recording === 'on' ? 'pause' : 'resume')}>{recording === 'on' ? '暂停录制' : '继续录制'}</button>
+              <button className="btn sm" disabled={!!pending || (recording === 'paused' && recordBlocked)} onClick={() => record(recording === 'on' ? 'pause' : 'resume')}>{recording === 'on' ? '暂停录制' : '继续录制'}</button>
               <button className="btn sm" disabled={!!pending} onClick={() => record('stop')}>停止录制</button>
               {isTauri && <button className="btn sm" onClick={openVirtualPad}>打开虚拟手柄</button>}
             </>}

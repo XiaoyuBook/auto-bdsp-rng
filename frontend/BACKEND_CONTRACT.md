@@ -131,7 +131,7 @@ interface Backend {
 ## 5c. 脚本、手动捕获与 OCR
 
 - `scripts.run` 从伊机控取得脚本专用控制权。纯按键脚本可以离线运行，搜图或依赖当前画面的 OCR 脚本在执行前检查视频。暂停、继续和停止通过 `script.state` 报告。可暂停脚本在暂停点保留执行位置、调用栈、循环进度和剩余等待。编辑后无法恢复当前位置时，`scripts.resume` 返回原因并保持暂停。
-- 通过原生脚本宿主执行的搜图、OCR 和扩展语法脚本会报告 `canPause: false`。停止脚本时释放该脚本持有的按键。录制由 `scripts.record` 管理，`script.recorded` 推送实际发送的手动输入与等待。
+- 通过原生脚本宿主执行的搜图、OCR 和扩展语法脚本会报告 `canPause: false`。停止脚本时释放该脚本持有的按键。录制由 `scripts.record` 管理。`inputLocked` 包括自动任务预留期间没有动作租约的间隙，禁止开始或恢复录制，既有录制仍可暂停或结束。`script.recorded` 推送实际发送的手动输入与等待。
 - `capture.start` 使用已保存的识别配置。Seed 捕获需观测 40 次，小卡比兽测种需 64 次。`capture.correct` 使用输入 Seed 校正当前 Adv，手动范围固定为 0～1,000,000 帧，通常需观测 7 次，1 PK NPC 模式需 20 次。通过 `capture.progress` 报告进度，通过 `capture.result` 报告结果或停止原因。
 - 配置编辑器需先保存，再发送 `test: true` 的 `capture.start` 或 `capture.correct`。`capture.state` 和 `capture.lastSuccessfulSeed` 提供 `{ seed0, seed1, source }` 供过场试测及手动校正回填。`accepted` 继续表示手动走表锚点。`capture.warning` 上报保活告警（SPEC-15、SPEC-18、SPEC-25）。
 - `ocr.regions` 返回现有区域，未设置且没有默认位置的区域以零尺寸表示。`ocr.setRegion` 与 `ocr.test` 应传入画布显示的 `frameId` 和 `sourceId`。OCR 结果来自对应的原始像素裁剪，视频源变更时要刷新区域和测试结果。

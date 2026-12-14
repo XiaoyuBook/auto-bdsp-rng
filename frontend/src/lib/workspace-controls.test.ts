@@ -262,15 +262,23 @@ it.each(['hunt', 'tid'] as const)('%s 接管和结束不会自动恢复键盘，
     setState(() => ({ devices: backend.devices, task: null }));
     setUi({ pad: true, popover: null, modal: null });
     await request(backend, 'controller.setKeyboard', { enabled: true });
+    // SPEC-LOCK/29：接管应结束当前录制，整个准备和运行阶段不能经另一条命令恢复录制。
+    await request(backend, 'scripts.record', { action: 'start' });
     const { runId } = kind === 'hunt'
       ? await request(backend, 'hunt.start', { config: { ...backend.hunt, scripts: { ...backend.hunt.scripts, shiny: '触发.txt' } } })
       : await request(backend, 'tid.start', { config: backend.tid });
     expect(getState().task?.status).toBe('preparing');
     expect(getState().controllerKeyboard?.enabled).toBe(false);
+    expect(getState().script.recording).toBe('off');
+    await expect(backend.request('scripts.record', { action: 'start' })).rejects.toThrow('录制');
     handleVirtualPadShortcut(escapeKey());
     await vi.advanceTimersByTimeAsync(500);
     expect(getState().task?.status).toBe('running');
     expect(getState().controllerKeyboard?.enabled).toBe(false);
+    // 录制已经由接管结束，迟到的 resume 在 off 状态无效。
+    await backend.request('scripts.record', { action: 'resume' });
+    await expect(backend.request('scripts.record', { action: 'start' })).rejects.toThrow('录制');
+    expect(getState().script.recording).toBe('off');
     await request(backend, 'task.stop', { runId });
     await vi.advanceTimersByTimeAsync(1500);
     expect(getState().task?.status).toBe('stopped');
@@ -278,6 +286,9 @@ it.each(['hunt', 'tid'] as const)('%s 接管和结束不会自动恢复键盘，
     handleVirtualPadShortcut(escapeKey());
     await vi.advanceTimersByTimeAsync(150);
     expect(getState().controllerKeyboard?.enabled).toBe(true);
+    await request(backend, 'scripts.record', { action: 'start' });
+    expect(getState().script.recording).toBe('on');
+    await request(backend, 'scripts.record', { action: 'stop' });
   } finally {
     off();
     setState((s) => ({ ui: { ...s.ui, pad: false }, task: null }));

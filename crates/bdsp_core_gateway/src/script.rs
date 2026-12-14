@@ -9,8 +9,8 @@ use std::{
 use arbiter::{CancelToken, InteractivePermit};
 use bdsp_actions::script_bridge::{LeaseGamepadSink, VisionLabelEvaluator};
 use controller_port::{
-    ControllerLease, HatDir, ManualInputChange, ManualTap, NeutralReceipt, SwitchButton,
-    SwitchReport,
+    ControllerLease, ControllerPort, HatDir, ManualInputChange, ManualTap, NeutralReceipt,
+    SwitchButton, SwitchReport,
 };
 use ecs_assets::{ScriptRepository, TextDocument};
 use ecs_runtime::{
@@ -424,6 +424,19 @@ impl CoreGateway {
         let _ = self.update_recording(&mut self.script.0.lock().unwrap(), "stop", false);
     }
 
+    /// SPEC-LOCK/29：按录制会话、控制器的顺序预留当前连接代数，失败返回串口错误。
+    /// 预留会等在途按键写完再归中。此时若允许暂停或停止先结算，最后一笔按键会丢失。
+    /// 只在交接期间持有会话锁，后续运行槽准入、宿主回调和工作线程均不带锁。
+    pub(crate) fn reserve_automation_controller(
+        &self,
+        generation: u64,
+    ) -> Result<ControllerPort, GatewayError> {
+        let _session = self.script.0.lock().unwrap();
+        self.controller
+            .reserve_for_automation(generation)
+            .map_err(GatewayError::from_error)
+    }
+
     /// 在启用原生输入前登记单调递增的窗口代数与首帧水位。重复或过时代数不改变状态。
     pub fn gamepad_opening(&self, generation: u64) {
         let mut session = self.script.0.lock().unwrap();
@@ -586,7 +599,8 @@ impl CoreGateway {
                     return Ok(());
                 }
                 let output = self.controller.output();
-                if output.baud_rate.is_none() || session.active.is_some() || output.lease_active {
+                // SPEC-LOCK/29：自动流程在倒计时和两段脚本之间没有动作租约，任务预留仍然生效。
+                if output.baud_rate.is_none() || session.active.is_some() || output.input_locked() {
                     return Err(GatewayError::new("请连接伊机控并结束自动脚本后再录制。"));
                 }
                 // SPEC-29: 同毫秒恢复时，暂停期间产生的迟到边沿也不能进入新录制段。
@@ -619,7 +633,9 @@ impl CoreGateway {
                 if matches!(session.recording, Recording::On(_)) {
                     // SPEC-29: 先结算已写出的边沿，避免快速输入后立刻点击结束时丢失按键。
                     self.drain_manual_taps(session, usize::MAX, Some(end));
-                    if neutralize {
+                    // SPEC-LOCK/29：自动任务预留已等待在途按键、完成归中。若玩家在宿主
+                    // 接管结束前点暂停或停止，只结算文本，不再用手动通道抢发第二次归中。
+                    if neutralize && !self.controller.output().automation_reserved {
                         // SPEC-29: 点击结束即松键。归中回执之后再补收先前在驱动里写入的报告。
                         // 外部断开、浮窗关闭和接管由各自路径归中，避免重复发送和阻塞关机预算。
                         neutral = Some(self.controller.send_neutral());
