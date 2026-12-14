@@ -36,6 +36,9 @@ const HUNT_REQUIRED_FIELDS: [&str; 13] = [
     "correction",
     "transitionReserve",
 ];
+// SPEC-32/9C：显式嵌套对象必须包含的字段，不改变持久化默认值。
+const HUNT_PROFILE_FIELDS: &[&str] = &["version", "tid", "sid"];
+const HUNT_CORRECTION_FIELDS: &[&str] = &["maxAdv", "attempts", "onFail", "reseedAttempts"];
 /// SPEC-32/20/26：后续版本新增、旧客户端可能不认识的可选字段。
 /// 已有配置时缺省沿用磁盘值，避免旧调用丢失玩家档案等设置；首次创建时使用默认值。
 const HUNT_INHERITED_FIELDS: [&str; 6] = [
@@ -452,6 +455,11 @@ impl HuntConfig {
                     missing.join("、")
                 )));
             }
+            // SPEC-32/9C：Serde 也会补齐这两个对象内部的字段。整个旧版 profile 可缺省，
+            // 但已提交的档案或校正对象不能用空值/半截对象把玩家的设置重置为默认值。
+            validate_hunt_members(&object, "profile", HUNT_PROFILE_FIELDS)
+                .and_then(|()| validate_hunt_members(&object, "correction", HUNT_CORRECTION_FIELDS))
+                .map_err(request_error)?;
             let saved = serde_json::to_value(saved).map_err(StoreError::Json)?;
             for field in HUNT_INHERITED_FIELDS {
                 if !object.contains_key(field)
@@ -621,6 +629,10 @@ fn validate_persisted_hunt_format(value: &Value) -> Result<(), StoreError> {
     let object = value
         .as_object()
         .ok_or_else(|| invalid("定点配置必须是对象，请先备份原文件后重新配置。"))?;
+    // SPEC-32：缺省整个档案的旧文件仍可打开；有档案但内容缺损不是合法旧格式。
+    // 此处不能交给 Serde 补默认值，否则残缺存档 ID 会进入候选及下一次落盘。
+    validate_hunt_members(object, "profile", HUNT_PROFILE_FIELDS)
+        .map_err(|detail| invalid(format!("{detail}，请先备份原文件后重新配置。")))?;
     if object.contains_key("starterDelay") {
         return Err(invalid(
             "定点配置包含已退役字段 starterDelay，请先备份原文件后重新配置。",
@@ -655,6 +667,32 @@ fn validate_persisted_hunt_format(value: &Value) -> Result<(), StoreError> {
                 "定点配置缺少现行字段 {field}，请先备份原文件后重新配置。"
             )));
         }
+    }
+    Ok(())
+}
+
+/// SPEC-32/9C：保留整个对象缺省的兼容语义，拒绝部分对象及不合法的 JSON 形态。
+fn validate_hunt_members(
+    object: &Map<String, Value>,
+    name: &str,
+    fields: &[&str],
+) -> Result<(), String> {
+    let Some(value) = object.get(name) else {
+        return Ok(());
+    };
+    let nested = value
+        .as_object()
+        .ok_or_else(|| format!("定点配置 {name} 必须是对象"))?;
+    let missing: Vec<_> = fields
+        .iter()
+        .copied()
+        .filter(|field| !nested.contains_key(*field))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "定点配置 {name} 不完整，缺少 {}",
+            missing.join("、")
+        ));
     }
     Ok(())
 }

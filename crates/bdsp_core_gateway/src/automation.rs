@@ -197,14 +197,21 @@ impl CoreGateway {
                 } else {
                     self.hunt_draft(decode_hunt(payload)?)?
                 };
-                let store = self.delay_store()?.lock().unwrap();
-                // SPEC-9C：在同一个校准快照内完成所有可能拒绝保存的操作，再做唯一一次原子替换。
+                let mut store = self.delay_store()?.lock().unwrap();
+                // SPEC-9C/09：先完成所有可能失败的操作，再原子保存。保存与分配估算修订号
+                // 不可越过冻结的仓库锁边界；广播本身可在锁外，接收端按修订号识别迟到事件。
                 Self::resolve_estimates(&mut pending, &store)?;
                 let response = encode(pending.config())?;
                 let events = Self::strategy_events(&pending, &store)?;
                 pending.commit().map_err(error)?;
+                let revision = if events.is_empty() {
+                    store.revision()
+                } else {
+                    store.note_strategy_commit()
+                };
                 drop(store);
-                for event in events {
+                for mut event in events {
+                    event["delayRevision"] = json!(revision);
                     self.emit(event);
                 }
                 Ok(response)
@@ -422,16 +429,18 @@ impl CoreGateway {
     fn emit_current_delay(&self, config: &HuntConfig, species: u32, starter: bool, reason: &str) {
         // SPEC-9C：排除或清空已原子提交，旁路通知失败只能记日志，不能诱导玩家重复提交。
         let result = self.delay_store().and_then(|store| {
-            estimate_delay(
-                &store.lock().unwrap(),
+            let store = store.lock().unwrap();
+            let next = estimate_delay(
+                &store,
                 &delay_policy(config, species, starter),
                 species,
                 starter,
             )
-            .map_err(error)
+            .map_err(error)?;
+            Ok((next, store.revision()))
         });
         match result {
-            Ok(next)=>self.emit(json!({"type":"delay.estimate","species":species,"starter":starter,"nextEstimate":next,"reason":reason})),
+            Ok((next, revision))=>self.emit(json!({"type":"delay.estimate","species":species,"starter":starter,"nextEstimate":next,"reason":reason,"delayRevision":revision})),
             Err(e)=>{self.logs.publish(LogMessage::new(wall_ms(),LogLevel::Warn,"app",format!("样本已保存，刷新 Delay 估算失败：{e}")));}
         }
     }
@@ -1427,9 +1436,10 @@ impl AutomationSink for CoreGateway {
                 species,
                 starter,
                 next_estimate,
+                delay_revision,
                 reason,
             } => {
-                json!({"type":"delay.estimate", "species":species, "starter":starter, "nextEstimate":next_estimate, "reason":reason})
+                json!({"type":"delay.estimate", "species":species, "starter":starter, "nextEstimate":next_estimate, "reason":reason, "delayRevision":delay_revision})
             }
             WorkflowEvent::RunStopping { run_id, by_user } => {
                 let mut last = self.automation.last_stopping.lock().unwrap();
@@ -1701,6 +1711,7 @@ mod tests {
         let events = core.subscribe_events();
         let frozen = RoundFrozen {
             delay: 0,
+            delay_revision: None,
             strategy: bdsp_ledger::DelayStrategy::Fixed,
             species: 481,
             target: None,
@@ -1758,6 +1769,7 @@ mod tests {
         let events = core.subscribe_events();
         let frozen = RoundFrozen {
             delay: 50,
+            delay_revision: None,
             strategy: bdsp_ledger::DelayStrategy::Fixed,
             species: 481,
             target: None,

@@ -360,6 +360,7 @@ fn fault_during_wait(
         phase,
         RoundFrozen {
             delay: 0,
+            delay_revision: None,
             strategy: DelayStrategy::Fixed,
             species: 0,
             target: None,

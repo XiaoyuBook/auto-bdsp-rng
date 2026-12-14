@@ -158,6 +158,43 @@ fn hunt_profile_defaults_round_trips_and_rejects_invalid_records() {
 }
 
 #[test]
+fn spec32_persisted_partial_profiles_never_use_default_ids() {
+    // SPEC-32/9C：整个历史档案字段缺省允许，但现行磁盘文件里的残缺对象不能用默认 TID/SID 覆盖。
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("automation/hunt.json");
+    let store = ConfigStore::new(dir.path());
+    let fields = [
+        ("version", json!("SP")),
+        ("tid", json!(444)),
+        ("sid", json!(555)),
+    ];
+    let mut original = json!({"starterShinyThresholdSec":5.0,"starterDelaysBySpecies":{}});
+    write_json(&path, &original);
+    assert_eq!(store.hunt().unwrap().profile.tid, 12345);
+    for mask in 0..(1 << fields.len()) {
+        let profile = fields
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << *i) != 0)
+            .map(|(_, (key, value))| ((*key).to_owned(), value.clone()))
+            .collect();
+        original["profile"] = Value::Object(profile);
+        write_json(&path, &original);
+        let before = fs::read(&path).unwrap();
+        if mask == (1 << fields.len()) - 1 {
+            assert_eq!(store.hunt().unwrap().profile.tid, 444);
+        } else {
+            let error = store.hunt().unwrap_err().to_string();
+            assert!(
+                error.contains("profile") && error.contains("备份"),
+                "{error}"
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
 fn seed_delay_only_saves_nonnegative_finite_seconds() {
     for (index, kind) in [SeedKind::Normal, SeedKind::Transition]
         .into_iter()

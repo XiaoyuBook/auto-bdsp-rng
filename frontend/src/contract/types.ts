@@ -337,6 +337,8 @@ export interface Candidate {
 
 export interface RoundFrozen {
   delay: number;
+  /** SPEC-09：同一会话冻结时纳入的 Delay 修订号；旧事件可缺省。 */
+  delayRevision?: number;
   strategy: DelayStrategy;
   species: number;
   /** 本轮开始时冻结的目标与条件组（定点 / 御三家） */
@@ -538,7 +540,7 @@ export type BackendEvent =
   | { type: 'script.recorded'; lines: string[] }
   | { type: 'static.progress'; jobId: string; scanned: number; range: number; matched: number; done: boolean; cancelled?: boolean; error?: string; errorDetails?: { code: string; limit: number; guidance: string }; appliedProfile?: AppliedStaticProfile }
   /** SPEC-08/09: 下轮预计值（帧）按物种和样本模式隔离。旧事件缺少 starter 时沿用当前任务模式。 */
-  | { type: 'delay.estimate'; species: number; starter?: boolean; nextEstimate: number; reason: string }
+  | { type: 'delay.estimate'; species: number; starter?: boolean; nextEstimate: number; reason: string; delayRevision?: number }
   | { type: 'notice'; tone: 'info' | 'warn' | 'error' | 'good'; text: string };
 
 export interface ScriptRunState {

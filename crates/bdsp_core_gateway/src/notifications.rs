@@ -728,6 +728,7 @@ mod tests {
                 10,
                 RoundFrozen {
                     delay: 100,
+                    delay_revision: None,
                     strategy: DelayStrategy::Fixed,
                     species: 491,
                     target: None,

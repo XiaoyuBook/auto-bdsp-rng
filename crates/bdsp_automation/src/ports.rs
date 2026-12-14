@@ -160,6 +160,8 @@ pub enum WorkflowEvent {
         /// SPEC-09：产生估算的样本桶，不能由接收窗口当前的页面推断。
         starter: bool,
         next_estimate: u32,
+        /// SPEC-09：产生该估算的提交序号。冻结前已纳入的修订不会覆盖新轮。
+        delay_revision: u64,
         reason: String,
     },
     RunStopping {

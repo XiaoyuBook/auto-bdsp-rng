@@ -387,13 +387,13 @@ pub trait RoundConfigProvider: Send + Sync {
         starter_auto: bool,
     ) -> Result<RoundFrozen, WorkflowFailure>;
 
-    /// 记录一轮非负的候选 Delay，单位为帧。返回该物种和模式的下一次估算。
+    /// SPEC-09：记录一轮非负的候选 Delay（帧），返回下一次估算（帧）及同一提交的会话修订号。
     fn record_delay_sample(
         &self,
         species: u16,
         starter_auto: bool,
         candidates: Vec<u32>,
-    ) -> Result<u32, WorkflowFailure>;
+    ) -> Result<(u32, u64), WorkflowFailure>;
 }
 
 /// 使用 ConfigStore 的已保存配置和同会话共享的 DelayStore 实现轮次参数端口。
@@ -413,8 +413,10 @@ impl<'a> StoreRoundConfigProvider<'a> {
         committed: &HuntConfig,
     ) -> Result<RoundFrozen, WorkflowFailure> {
         let species = u16::try_from(committed.target.species).map_err(WorkflowFailure::script)?;
+        let store = self.delay.lock().map_err(WorkflowFailure::script)?;
         self.freeze(
             committed,
+            &store,
             species,
             HuntRecipe::resolve(committed)?.is_managed(),
         )
@@ -423,19 +425,16 @@ impl<'a> StoreRoundConfigProvider<'a> {
     fn freeze(
         &self,
         config: &HuntConfig,
+        store: &DelayStore,
         species: u16,
         starter_auto: bool,
     ) -> Result<RoundFrozen, WorkflowFailure> {
         let policy = delay_policy(config, u32::from(species), starter_auto);
-        let delay = estimate_delay(
-            &*self.delay.lock().map_err(WorkflowFailure::script)?,
-            &policy,
-            u32::from(species),
-            starter_auto,
-        )?;
+        let delay = estimate_delay(store, &policy, u32::from(species), starter_auto)?;
         let target = decode_target(&config.target)?;
         Ok(RoundFrozen {
             delay: i64::from(delay),
+            delay_revision: Some(store.revision()),
             strategy: ledger_strategy(policy.strategy),
             species,
             target: Some(target),
@@ -455,11 +454,13 @@ impl RoundConfigProvider for StoreRoundConfigProvider<'_> {
         species: u16,
         starter_auto: bool,
     ) -> Result<RoundFrozen, WorkflowFailure> {
+        // SPEC-09：读配置、估算和读取修订号放在同一仓库锁内，不能把先读的旧策略
+        // 标为后提交的修订号。策略落盘及样本提交也使用这把锁。
+        let store = self.delay.lock().map_err(WorkflowFailure::script)?;
         let config = self.config.hunt().map_err(WorkflowFailure::script)?;
         // UI 可以切换至另一物种。只有同物种的筛选属于当前运行，Delay 仍单独按物种分桶。
         if config.target.species != u32::from(species) {
             let policy = delay_policy(&config, u32::from(species), starter_auto);
-            let store = self.delay.lock().map_err(WorkflowFailure::script)?;
             return Ok(RoundFrozen {
                 delay: i64::from(estimate_delay(
                     &store,
@@ -467,6 +468,7 @@ impl RoundConfigProvider for StoreRoundConfigProvider<'_> {
                     u32::from(species),
                     starter_auto,
                 )?),
+                delay_revision: Some(store.revision()),
                 strategy: ledger_strategy(policy.strategy),
                 species,
                 target: None,
@@ -478,7 +480,7 @@ impl RoundConfigProvider for StoreRoundConfigProvider<'_> {
                 }),
             });
         }
-        self.freeze(&config, species, starter_auto)
+        self.freeze(&config, &store, species, starter_auto)
     }
 
     fn record_delay_sample(
@@ -486,13 +488,13 @@ impl RoundConfigProvider for StoreRoundConfigProvider<'_> {
         species: u16,
         starter_auto: bool,
         candidates: Vec<u32>,
-    ) -> Result<u32, WorkflowFailure> {
+    ) -> Result<(u32, u64), WorkflowFailure> {
         let mut store = self.delay.lock().map_err(WorkflowFailure::script)?;
         // SPEC-9C：反查完成时玩家可能已替换配置文件。先校验最新设置，再用未提交的样本估算。
         let config = self.config.hunt().map_err(WorkflowFailure::script)?;
         let species = u32::from(species);
         let policy = delay_policy(&config, species, starter_auto);
-        store
+        let estimate = store
             .append_checked(
                 species,
                 delay_bucket_for_species(species, starter_auto),
@@ -504,7 +506,8 @@ impl RoundConfigProvider for StoreRoundConfigProvider<'_> {
                         .map_err(|e| bdsp_config_store::StoreError::Invalid(e.message))
                 },
             )
-            .map_err(WorkflowFailure::script)
+            .map_err(WorkflowFailure::script)?;
+        Ok((estimate, store.revision()))
     }
 }
 
@@ -2627,11 +2630,12 @@ impl HuntRound<'_, '_, '_> {
                     self.runner.frozen.recipe.is_managed(),
                     delays.clone(),
                 )
-                .map(|next_estimate| {
+                .map(|(next_estimate, delay_revision)| {
                     self.ctx.sink.on_event(WorkflowEvent::DelayEstimateChanged {
                         species: self.frozen.species,
                         starter: self.runner.frozen.recipe.is_managed(),
                         next_estimate,
+                        delay_revision,
                         reason: "reverse".into(),
                     });
                 })
@@ -2934,12 +2938,13 @@ mod tests {
             species: u16,
             starter: bool,
             candidates: Vec<u32>,
-        ) -> Result<u32, WorkflowFailure> {
+        ) -> Result<(u32, u64), WorkflowFailure> {
             assert_eq!(species, 493);
             assert!(!starter);
             let estimate = candidates[0];
-            self.samples.lock().unwrap().push(candidates);
-            Ok(estimate)
+            let mut samples = self.samples.lock().unwrap();
+            samples.push(candidates);
+            Ok((estimate, samples.len() as u64))
         }
     }
 
@@ -2956,6 +2961,7 @@ mod tests {
     fn frozen_round(delay: i64) -> RoundFrozen {
         RoundFrozen {
             delay,
+            delay_revision: None,
             strategy: DelayStrategy::Last,
             species: 493,
             target: Some(HuntTarget {

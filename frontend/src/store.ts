@@ -105,7 +105,7 @@ export interface AppState {
   preflight: { hunt: PreflightItem[]; tid: PreflightItem[] };
   task: TaskView | null;
   recordsRevision: number;
-  delayEstimate: { species: number; starter: boolean; nextEstimate: number; reason: string } | null;
+  delayEstimate: { species: number; starter: boolean; nextEstimate: number; reason: string; delayRevision?: number } | null;
   script: ScriptRunState;
   recordedSeq: number;
   recorded: string[];
@@ -618,11 +618,14 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       const previous = t.summary;
       const archivePrevious = previous && previous.round !== e.summary.round && previous.round > (t.historyClearedThrough ?? 0);
       const history = archivePrevious ? [...t.history.filter((h) => h.round !== previous.round), previous] : t.history;
-      // SPEC-09：新一轮已按当时的策略和样本冻结，此前收到的下轮估算全部失效，运行页回到本轮冻结值；
-      // 同一轮的重复快照（重连回放或补发）不能清掉本轮已收到的有效估算。
+      // SPEC-09：新一轮只切掉冻结时已纳入的旧估算，保留冻结之后、摘要之前
+      // 已送达的新值。同轮重复摘要不清除；旧版无修订号时维持原行为。
       const newRound = previous?.round !== e.summary.round;
+      const frozen = e.summary.frozen.delayRevision;
+      const estimate = s.delayEstimate?.delayRevision;
+      const newer = frozen !== undefined && estimate !== undefined && estimate > frozen;
       return {
-        ...(newRound && { delayEstimate: null }),
+        ...(newRound && !newer && { delayEstimate: null }),
         task: { ...t, round: e.summary.round, summary: e.summary, timeline: [], locked: undefined, searchSnapshot: undefined, researched: false, progress: undefined, capture: undefined, naming: undefined, tidMatches: undefined, history },
       };
     }
@@ -748,7 +751,13 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       const starter = task.kind === 'starter';
       const species = task.summary?.frozen.species;
       if ((e.starter ?? starter) !== starter || (species != null && e.species !== species)) return {};
-      return { delayEstimate: { species: e.species, starter, nextEstimate: e.nextEstimate, reason: e.reason } };
+      // SPEC-09：同一提交修订内仍允许接收新的描述，旧修订不能在冻结或新估算后倒灌。
+      const frozen = task.summary?.frozen.delayRevision;
+      const previous = s.delayEstimate;
+      const seen = previous?.species === e.species && previous.starter === starter ? previous.delayRevision : undefined;
+      if (e.delayRevision !== undefined &&
+          ((frozen !== undefined && e.delayRevision <= frozen) || (seen !== undefined && e.delayRevision < seen))) return {};
+      return { delayEstimate: { species: e.species, starter, nextEstimate: e.nextEstimate, reason: e.reason, delayRevision: e.delayRevision } };
     }
     case 'notice':
       setTimeout(() => toast(e.text, e.tone));

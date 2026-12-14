@@ -2544,6 +2544,7 @@ mod tests {
         let rpc = |command, payload| core.request(command, payload).unwrap();
         let frozen = RoundFrozen {
             delay: 0,
+            delay_revision: None,
             strategy: DelayStrategy::Fixed,
             species: 0,
             target: None,

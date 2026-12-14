@@ -384,11 +384,16 @@ impl State {
                         for key in ROUND_EVENTS {
                             self.current.remove(*key);
                         }
-                        // SPEC-09：新一轮已按当时的策略和样本冻结，此前的下轮估算全部失效，
-                        // 重连不能在本轮摘要之后回放旧值。同一轮的重复快照保留本轮已收到的估算。
+                        // SPEC-09：只作废冻结时已纳入的估算。冻结后、发布前提交的
+                        // 新估算必须留下，并在重连时回放。无修订号的旧事件维持原语义。
                         if self.rounds.last_key_value().map(|(last, _)| *last) != Some(round) {
-                            self.current
-                                .retain(|key, _| !key.starts_with("delay.estimate."));
+                            let frozen = event["summary"]["frozen"]["delayRevision"].as_u64();
+                            self.current.retain(|key, estimate| {
+                                !key.starts_with("delay.estimate.")
+                                    || frozen
+                                        .zip(estimate["delayRevision"].as_u64())
+                                        .is_some_and(|(frozen, estimate)| estimate > frozen)
+                            });
                         }
                     }
                     self.rounds.insert(
@@ -463,6 +468,25 @@ impl State {
             "capture.progress" if event.get("runId").is_some() => "run.capture".into(),
             _ => kind.to_owned(),
         };
+        // SPEC-09：闸住冻结前已纳入、或被同桶更高修订覆盖的迟到广播。接收顺序
+        // 不等于提交顺序（反查样本与策略保存分别发布），不能让旧值重新进入重连缓存。
+        if kind == "delay.estimate"
+            && let Some(revision) = event["delayRevision"].as_u64()
+        {
+            let frozen = self
+                .rounds
+                .last_key_value()
+                .and_then(|(_, round)| round["summary"]["frozen"]["delayRevision"].as_u64());
+            let previous = self
+                .current
+                .get(&key)
+                .and_then(|estimate| estimate["delayRevision"].as_u64());
+            if frozen.is_some_and(|frozen| revision <= frozen)
+                || previous.is_some_and(|previous| revision < previous)
+            {
+                return false;
+            }
+        }
         // SPEC-15: 同一个 Seed 连续两轮被实测解出仍是两次成功，每次都通知工具页。
         if kind != "capture.lastSuccessfulSeed" && self.current.get(&key) == Some(event) {
             return false;
@@ -646,6 +670,45 @@ mod tests {
             );
             hub.emit(round(3), 0);
             assert!(estimates(&hub).is_empty());
+        }
+    }
+
+    #[test]
+    fn reconnect_keeps_newer_delay_revision_across_round_publication() {
+        // SPEC-09：穷举广播顺序。同轮冻结修订 10 后提交 11；11 到得再早也要保留，
+        // 10 到得再晚也不能覆盖。下一轮真正冻结 11 后，重连应回到冻结值。
+        let old = json!({"type":"delay.estimate","species":387,"starter":true,"nextEstimate":73,"delayRevision":10});
+        let new = json!({"type":"delay.estimate","species":387,"starter":true,"nextEstimate":76,"delayRevision":11});
+        let round = |n, rev| json!({"type":"round.started","summary":{"round":n,"frozen":{"species":387,"delayRevision":rev}}});
+        let starts = round(2, 10);
+        let cases = [
+            [&old, &new, &starts],
+            [&old, &starts, &new],
+            [&new, &old, &starts],
+            [&new, &starts, &old],
+            [&starts, &old, &new],
+            [&starts, &new, &old],
+        ];
+        for sequence in cases {
+            let hub = EventHub::new().unwrap();
+            let logs = LogHub::new(2);
+            let estimates = || {
+                hub.snapshot(&logs)
+                    .events
+                    .into_iter()
+                    .filter(|e| e["type"] == "delay.estimate")
+                    .collect::<Vec<_>>()
+            };
+            hub.emit(round(1, 9), 0);
+            for event in sequence {
+                hub.emit(event.clone(), 0);
+            }
+            assert_eq!(estimates().as_slice(), std::slice::from_ref(&new));
+            hub.emit(round(2, 10), 0);
+            assert_eq!(estimates().as_slice(), std::slice::from_ref(&new));
+            hub.emit(round(3, 11), 0);
+            hub.emit(new.clone(), 0);
+            assert!(estimates().is_empty());
         }
     }
 

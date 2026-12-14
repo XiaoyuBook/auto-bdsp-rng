@@ -11,6 +11,7 @@ use table_and_logs::{DelimitedFormat, ExportJob, ExportStage};
 fn frozen() -> RoundFrozen {
     RoundFrozen {
         delay: 128,
+        delay_revision: None,
         strategy: DelayStrategy::Median,
         species: 393,
         target: Some(HuntTarget {

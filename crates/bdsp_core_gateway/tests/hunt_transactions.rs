@@ -687,6 +687,7 @@ fn empty_or_truncated_full_requests_cannot_reset_saved_player_settings() {
     c["target"]["species"] = json!(493);
     c["profile"] = json!({"version":"SP","tid":444,"sid":555});
     c["shinyThresholdSec"] = json!(7.5);
+    c["correction"] = json!({"maxAdv":120_000,"attempts":3,"onFail":"reseed","reseedAttempts":2});
     c["scripts"]["reverse"] = json!("p.ecs");
     c["extraKey"] = json!({"keep":[1,2]});
     let saved = g
@@ -732,6 +733,37 @@ fn empty_or_truncated_full_requests_cannot_reset_saved_player_settings() {
             bad.push((
                 format!("{field}={wrong}"),
                 json!({"config":typed,"delayUpdates":[]}),
+            ));
+        }
+    }
+    // SPEC-32/9C：穷举两种嵌套对象的非完整子集，不允许任一缺字段的草稿重置玩家值。
+    for (name, fields) in [
+        ("profile", &["version", "tid", "sid"][..]),
+        (
+            "correction",
+            &["maxAdv", "attempts", "onFail", "reseedAttempts"][..],
+        ),
+    ] {
+        for mask in 1..(1 << fields.len()) {
+            let removed: Vec<_> = fields
+                .iter()
+                .copied()
+                .enumerate()
+                .filter_map(|(i, f)| (mask & (1 << i) != 0).then_some(f))
+                .collect();
+            let mut partial = saved.clone();
+            partial[name] = without(&saved[name], &removed);
+            bad.push((
+                format!("{name} 缺 {removed:?}"),
+                json!({"config":partial,"delayUpdates":[]}),
+            ));
+        }
+        for wrong in [Value::Null, json!(["SP", 444, 555])] {
+            let mut partial = saved.clone();
+            partial[name] = wrong;
+            bad.push((
+                format!("{name} 类型不合法"),
+                json!({"config":partial,"delayUpdates":[]}),
             ));
         }
     }
@@ -853,6 +885,21 @@ fn explicit_update_lists_never_turn_stale_draft_delays_into_slots() {
                 "shinyThresholdSec"
             };
             c[key] = json!(6.5);
+            // SPEC-09/9C：显式 null 在三个入口均已被 decode_hunt 拒绝，锁住此原始入口，
+            // 防止后续重构只按 Option 反序列化而把 null 误当成旧客户端未传更新表。
+            for field in ["delayUpdates", "starterDelayUpdates"] {
+                let mut invalid = json!({"config":c});
+                invalid[field] = Value::Null;
+                for command in ["hunt.saveConfig", "hunt.preflight", "hunt.start"] {
+                    let error = g.request(command, invalid.clone()).unwrap_err();
+                    assert!(
+                        error.message.contains("Delay 更新格式无效"),
+                        "{command} {field}"
+                    );
+                    assert!(!root.join("automation/hunt.json").exists());
+                    assert!(!root.join("automation/delay-samples-v1.json").exists());
+                }
+            }
             let saved = save(&g, &c);
             assert_eq!(saved["delaysBySpecies"], json!({}), "{s} {stale}");
             assert_eq!(saved["starterDelaysBySpecies"], json!({}), "{s} {stale}");

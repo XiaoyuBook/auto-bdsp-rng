@@ -126,6 +126,9 @@ pub struct HuntTarget {
 pub struct RoundFrozen {
     /// 实际应用的 Delay，单位为帧。
     pub delay: i64,
+    /// SPEC-09：冻结的会话内 Delay 修订号。旧记录及非定点流程可缺省。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay_revision: Option<u64>,
     /// 本轮使用的估算策略。
     pub strategy: DelayStrategy,
     /// 全国图鉴编号，TID 可使用 0。

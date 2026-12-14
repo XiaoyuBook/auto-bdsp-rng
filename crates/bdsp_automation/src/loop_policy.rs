@@ -30,7 +30,7 @@ mod tests {
             assert!(!allows_next(LoopMode::Once, round));
             assert_eq!(
                 allows_next(LoopMode::Count { count: 3 }, round),
-                round < 3 && round < u32::MAX,
+                round < 3,
                 "count(3) 在轮号 {round} 的边界行为不一致"
             );
             assert_eq!(

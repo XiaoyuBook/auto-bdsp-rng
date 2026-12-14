@@ -179,6 +179,35 @@ it.each([387, 390, 393, 483].flatMap((species) => (['fixed', 'last'] as const).m
   },
 );
 
+// SPEC-09：冻结后、摘要前收到的新估算不消失；被冻住的版本迟到也不覆盖它。
+it.each([
+  ['old', 'new', 'round'], ['old', 'round', 'new'], ['new', 'old', 'round'],
+  ['new', 'round', 'old'], ['round', 'old', 'new'], ['round', 'new', 'old'],
+])('换轮广播顺序 %s %s %s 不会丢失新版估算', (...order) => {
+  let emit!: (event: BackendEvent) => void;
+  disconnect = connectBackend({ request: async () => undefined as never, subscribe(fn) { emit = fn; return () => {}; } });
+  const runId = 'revision-run';
+  const round = (n: number, delayRevision: number) => emit({ type: 'round.started', summary: {
+    runId, kind: 'starter', round: n, startedAt: n, outcome: 'running', candidateCount: 0, warnings: [], researchCount: 0,
+    frozen: { species: 387, strategy: 'fixed', delay: 73, scriptWaitFrames: 0, delayRevision },
+  } });
+  const estimate = (nextEstimate: number, delayRevision: number) =>
+    emit({ type: 'delay.estimate', species: 387, starter: true, nextEstimate, reason: 'strategy', delayRevision });
+  emit({ type: 'run.started', runId, kind: 'starter', startPoint: 'script', loop: { kind: 'infinite' }, startedAt: 1 });
+  round(1, 9);
+  for (const step of order) {
+    if (step === 'round') round(2, 10);
+    if (step === 'old') estimate(73, 10);
+    if (step === 'new') estimate(76, 11);
+  }
+  expect(getState().delayEstimate?.nextEstimate).toBe(76);
+  round(2, 10);
+  expect(getState().delayEstimate?.nextEstimate).toBe(76);
+  round(3, 11);
+  estimate(76, 11);
+  expect(getState().delayEstimate).toBeNull();
+});
+
 // SPEC-08/09: 同物种普通和托管共用策略时，陈旧窗口发来的另一桶估算也不能覆盖运行页。
 it.each([387, 390, 393].flatMap((species) => [true, false].map((starter) => ({ species, starter }))))(
   '下轮估算只接收当前物种和模式 $species / $starter', ({ species, starter }) => {

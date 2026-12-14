@@ -570,8 +570,18 @@ fn normal_reverse_freezes_filter_then_shiny_reverse_stops_without_more_bytes() {
     run_reverse(&mut replay, 1, anchor, target, 8, &ocr_rx);
     let estimate = replay.event("delay.estimate", |e| e["reason"] == "reverse");
     assert_eq!(estimate["nextEstimate"], 10);
+    // SPEC-09：真实反查发布的修订必须晚于首轮冻结；第二轮吸收同一提交。
+    let first_revision = first["summary"]["frozen"]["delayRevision"]
+        .as_u64()
+        .unwrap();
+    let sample_revision = estimate["delayRevision"].as_u64().unwrap();
+    assert!(sample_revision > first_revision);
     let second = replay.event("round.started", |e| e["summary"]["round"] == 2);
     assert_frozen(&second["summary"], 10, next_target);
+    assert_eq!(
+        second["summary"]["frozen"]["delayRevision"],
+        sample_revision
+    );
     let records = replay.request("records.rounds", json!({"runId":run_id}));
     let old = records
         .as_array()

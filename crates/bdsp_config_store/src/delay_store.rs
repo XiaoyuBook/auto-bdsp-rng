@@ -206,6 +206,8 @@ pub struct DelayStore {
     path: PathBuf,
     document: Document,
     stamp: Option<FileStamp>,
+    // SPEC-09：仅当前网关进程内使用，防止把冻结后才提交的 Delay 估算当成旧值。
+    revision: u64,
 }
 
 impl DelayStore {
@@ -237,7 +239,9 @@ impl DelayStore {
     /// SPEC-9C：长驻网关只在文件发生变化时重读。新文件校验失败保留旧快照并拒绝本次操作。
     pub fn refresh(&mut self) -> Result<(), StoreError> {
         if self.stamp.is_none() || Self::stamp(&self.path)? != self.stamp {
-            *self = Self::load(self.path.clone())?;
+            let mut loaded = Self::load(self.path.clone())?;
+            loaded.revision = self.revision;
+            *self = loaded;
         }
         Ok(())
     }
@@ -250,6 +254,7 @@ impl DelayStore {
             path,
             document,
             stamp,
+            revision: 0,
         })
     }
 
@@ -357,6 +362,7 @@ impl DelayStore {
             path: self.path.clone(),
             stamp: self.stamp,
             document: next,
+            revision: self.revision,
         };
         let result = check(&pending, &sample)?;
         self.commit(pending.document)?;
@@ -440,11 +446,27 @@ impl DelayStore {
         Ok(removed)
     }
 
+    /// SPEC-09：同一会话下最新提交序号。持有仓库锁时与样本/配置估算一起读取。
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// SPEC-09：调用方在相同仓库锁内成功保存 Delay 策略后推进序号，不写入样本文件。
+    pub fn note_strategy_commit(&mut self) -> u64 {
+        self.advance_revision()
+    }
+
+    fn advance_revision(&mut self) -> u64 {
+        self.revision = self.revision.saturating_add(1);
+        self.revision
+    }
+
     fn commit(&mut self, next: Document) -> Result<(), StoreError> {
         atomic::write_json(&self.path, &next, false)?;
         // 替换已经完成，无法获取元数据时只标记下次重读，不把成功报告成失败。
         self.stamp = Self::stamp(&self.path).ok().flatten();
         self.document = next;
+        self.advance_revision();
         Ok(())
     }
 }

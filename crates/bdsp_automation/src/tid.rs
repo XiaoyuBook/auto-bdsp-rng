@@ -139,6 +139,7 @@ impl TidRunner {
                 initial_phase,
                 RoundFrozen {
                     delay: i64::from(frozen.config.delay),
+                    delay_revision: None,
                     strategy: DelayStrategy::Fixed,
                     species: 0,
                     target: None,

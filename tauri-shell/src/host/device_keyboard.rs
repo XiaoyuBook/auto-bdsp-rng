@@ -1,6 +1,9 @@
 //! 观察 Tao 为前台宿主接收的 Windows Raw Input，沿用手柄会话的映射和仲裁。
 
 use super::host_commands::HostState;
+
+mod physical_keys;
+use physical_keys::PhysicalKeys;
 use std::collections::HashMap;
 use tauri::{AppHandle, EventLoopMessage, Manager};
 use tauri_runtime_wry::{
@@ -18,6 +21,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 pub(crate) struct DeviceKeyboard {
     app: AppHandle,
     identified: HashMap<DeviceId, bool>,
+    keys: PhysicalKeys<DeviceId>,
 }
 
 impl DeviceKeyboard {
@@ -25,6 +29,7 @@ impl DeviceKeyboard {
         Self {
             app,
             identified: HashMap::new(),
+            keys: PhysicalKeys::default(),
         }
     }
 }
@@ -54,6 +59,10 @@ impl Plugin<EventLoopMessage> for DeviceKeyboard {
             match event {
                 DeviceEvent::Added | DeviceEvent::Removed => {
                     self.identified.remove(device_id);
+                    // PAD-01/SPEC-LOCK：设备移除不保证逐键送松开。替该设备释放它最后持有的键。
+                    for vk in self.keys.forget(*device_id) {
+                        self.app.state::<HostState>().device_key(vk, false);
+                    }
                 }
                 DeviceEvent::Key(key) => {
                     // Tao 对无句柄的输入返回 None。仅缓存查询结果，设备更换后重新判断。
@@ -61,14 +70,18 @@ impl Plugin<EventLoopMessage> for DeviceKeyboard {
                         .identified
                         .entry(*device_id)
                         .or_insert_with(|| device_id.persistent_identifier().is_some());
-                    if *identified
-                        && let Some((vk, down)) =
+                    if *identified && let Some(scan) = key.physical_key.to_scancode() {
+                        let down = key.state == ElementState::Pressed;
+                        let edge = self.keys.edge(*device_id, scan, down, || {
                             device_edge(key, unsafe { GetKeyboardLayout(0) }, || unsafe {
                                 GetKeyState(VK_NUMLOCK.0.into()) & 1 != 0
                                     && GetKeyState(VK_SHIFT.0.into()) >= 0
                             })
-                    {
-                        self.app.state::<HostState>().device_key(vk, down);
+                            .map(|(vk, _)| vk)
+                        });
+                        if let Some(vk) = edge {
+                            self.app.state::<HostState>().device_key(vk, down);
+                        }
                     }
                 }
                 _ => {}
