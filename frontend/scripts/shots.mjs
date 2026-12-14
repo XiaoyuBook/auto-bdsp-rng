@@ -365,11 +365,23 @@ for (const [w, h] of [
 // 连续切换终态、同编号的运行态与设备断开，旧订阅和录制定时器均应立即释放。
 {
   const p = await open('setup');
+  let from = 'setup';
   for (const [scene, status] of [['guard', 'stopped'], ['waiting', 'running'], ['fresh', null], ['setup', null]]) {
-    await p.evaluate(async () => {
+    // SPEC-LOCK/29：已连接的空闲场景要先录到计时器，任务预留和设备断开时则须拒绝录制。
+    const recording = await p.evaluate(async () => {
       window.previousBackend = window.__backend;
-      await window.previousBackend.request('scripts.record', { action: 'start' });
+      let error = '';
+      try {
+        await window.previousBackend.request('scripts.record', { action: 'start' });
+      } catch (err) {
+        error = err.message;
+      }
+      return { error, active: window.previousBackend.recordTimer !== 0, status: window.previousBackend.script.recording };
     });
+    const blocked = from === 'waiting' || from === 'fresh';
+    check(`切换前 ${from} 录制${blocked ? '被拒且无计时器' : '已启动并计时'}`, blocked
+      ? recording.error === '请连接伊机控并结束自动脚本后再录制。' && !recording.active && recording.status === 'off'
+      : !recording.error && recording.active && recording.status === 'on', JSON.stringify(recording));
     await p.locator('[data-testid=sample-badge]').click();
     await p.locator(`[data-scene="${scene}"]`).click();
     await p.waitForFunction(() => window.__backend && window.__backend !== window.previousBackend);
@@ -380,6 +392,7 @@ for (const [w, h] of [
         status: state.task?.status ?? null, connected: state.devices.video.status === 'connected' };
     });
     check(`切换 ${scene} 重置任务、设备与订阅`, result.released && result.onlyOne && result.status === status && result.connected === (scene !== 'fresh'));
+    from = scene;
   }
   await p.context().close();
 }
