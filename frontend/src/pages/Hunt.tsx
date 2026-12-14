@@ -63,6 +63,14 @@ function restoreDraft(base: HuntConfig, draft: HuntConfig, saved: HuntConfig) {
   };
   // 每个脚本槽、档案 ID 和校正项可以独立修改。目标物种与筛选组、两段 Seed 等必须整体保持一致。
   const next = merge(base, draft, saved, ['scripts', 'profile', 'correction', 'delay', 'delaySpecies', 'delaysBySpecies', 'starterDelaysBySpecies']);
+  // SPEC-08/9C：物种决定托管脚本，不能把旧草稿的开关套到另一物种，也不能从校正进入博士对话。
+  // 组合冲突时采用最新保存的配方，保留同物种的筛选编辑和仍可用的脚本或测种起点。
+  const usesRecipe = (source: HuntConfig) => next.target.species === source.target.species && next.starterAuto === source.starterAuto;
+  if ((!usesRecipe(draft) && !usesRecipe(saved)) || (next.starterAuto && next.start === 'correction')) {
+    if (next.target.species !== saved.target.species) next.target = saved.target;
+    next.starterAuto = saved.starterAuto;
+    if (next.starterAuto && next.start === 'correction') next.start = saved.start;
+  }
   next.scripts = merge(base.scripts, draft.scripts, saved.scripts);
   next.profile = merge(base.profile ?? DEFAULT_HUNT_PROFILE, draft.profile ?? DEFAULT_HUNT_PROFILE, saved.profile ?? DEFAULT_HUNT_PROFILE);
   next.correction = merge(base.correction, draft.correction, saved.correction);

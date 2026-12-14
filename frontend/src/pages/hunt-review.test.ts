@@ -697,7 +697,48 @@ it.each([[387, 390, 393, 493, 387], [393, 493, 390, 387, 393]].map((sequence) =>
   },
 );
 
-// SPEC-26/27/9C：用全新的 Hook 实例模拟切页，未保存的阈值、脚本、档案与显式策略须重新预检。
+// SPEC-26/27/9C：每次用全新的 Hook 实例模拟返回定点页，保留真实的跨页草稿。
+async function reopenHunt() {
+  const page = mount(() => HuntPage());
+  page();
+  await vi.advanceTimersByTimeAsync(160);
+  return () => (page() as Node).props as Parameters<typeof HuntConfigView>[0];
+}
+
+// SPEC-08/9C：物种和托管开关决定实际执行的配方。切页后两处各改其中一项，不能拼出
+// 493 托管、从校正开始托管，或把 387 的托管开关套到另一只御三家上。
+it.each(([493, 390, 'correction'] as const).flatMap((change) => [false, true].map((savedMode) => ({ change, savedMode }))))(
+  '切页时另一处保存托管=$savedMode，冲突项 $change 随最新配置，独立编辑保留', async ({ change, savedMode }) => {
+    const backend = new SampleBackend();
+    backend.hunt = { ...readyHunt(backend), target: { ...backend.hunt.target, species: 387 }, starterAuto: false, start: 'capture' };
+    disconnect = connectBackend(backend);
+    setState(() => ({ connected: true, seedConfigs: backend.seedConfigs }));
+    const request = vi.spyOn(backend, 'request');
+    const { cfg, setCfg } = (await reopenHunt())();
+    const managed = { ...cfg, starterAuto: true };
+    const other: HuntConfig = change === 'correction' ? { ...cfg, start: 'correction' }
+      : { ...cfg, target: { ...cfg.target, species: change }, start: 'script' };
+    const [edited, saved] = savedMode ? [other, managed] : [managed, other];
+    const target = { ...edited.target, groups: [...edited.target.groups, ...edited.target.groups] };
+    setCfg({ ...edited, target, shinyThresholdSec: 7.5 });
+    backend.hunt = { ...saved, range: 54321 };
+    const current = await reopenHunt();
+    expect(current().cfg).toMatchObject({
+      target: change === 'correction' ? target : saved.target,
+      starterAuto: saved.starterAuto, start: change === 'correction' ? saved.start : 'script',
+      shinyThresholdSec: 7.5, range: 54321,
+    });
+    const view = mount(() => HuntConfigView(current()));
+    view();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(request).toHaveBeenCalledWith('hunt.preflight', expect.objectContaining({ config: current().cfg }));
+    expect(request.mock.calls.some(([cmd]) => cmd === 'hunt.saveConfig')).toBe(false);
+    button(view(), '放弃修改').props.onClick();
+    expect(current().cfg).toEqual(current().savedConfig);
+  },
+);
+
+// SPEC-26/27/9C：未保存的阈值、脚本、档案与显式策略须重新预检。
 it.each([false, true].flatMap((starter) => [false, true].map((conflict) => ({ starter, conflict }))))(
   '定点草稿在切页后保留未冲突的编辑并按桶合并策略 托管=$starter 冲突=$conflict', async ({ starter, conflict }) => {
     const backend = new SampleBackend();
@@ -707,13 +748,7 @@ it.each([false, true].flatMap((starter) => [false, true].map((conflict) => ({ st
     disconnect = connectBackend(backend);
     setState(() => ({ connected: true, seedConfigs: backend.seedConfigs }));
     const request = vi.spyOn(backend, 'request');
-    const reopen = async () => {
-      const page = mount(() => HuntPage());
-      page();
-      await vi.advanceTimersByTimeAsync(160);
-      return () => (page() as Node).props as Parameters<typeof HuntConfigView>[0];
-    };
-    const page = await reopen();
+    const page = await reopenHunt();
     const { cfg, setCfg } = page();
     const update = (id: number, base: number) => ({ species: id, starter, delay: { ...cfg.delay, base, nextEstimate: base } });
     const updates = [update(species, 71), update(390, 70)];
@@ -724,7 +759,7 @@ it.each([false, true].flatMap((starter) => [false, true].map((conflict) => ({ st
     backend.hunt = applyHuntDelayUpdates({ ...cfg, [threshold]: conflict ? 4.8 : cfg[threshold], range: 54321,
       scripts: { ...cfg.scripts, shiny: '达克莱伊.txt' }, profile: { ...cfg.profile!, sid: 111 } },
     [{ ...update(387, 73), starter: !starter }, ...(conflict ? [update(species, 74)] : [])]);
-    const restored = await reopen();
+    const restored = await reopenHunt();
     const view = mount(() => HuntConfigView(restored()));
     expect(restored().dirty).toBe(true);
     expect(restored().cfg).toMatchObject({ [threshold]: conflict ? 4.8 : 7.5, range: 54321, profile: { tid: 789, sid: 111 },
@@ -739,7 +774,7 @@ it.each([false, true].flatMap((starter) => [false, true].map((conflict) => ({ st
     if (conflict) button(view(), '放弃修改').props.onClick();
     else await settle(button(view(), '保存配置').props.onClick());
     expect(restored().dirty).toBe(false);
-    const final = await reopen();
+    const final = await reopenHunt();
     expect(final().dirty).toBe(false);
     expect(final().cfg.scripts.reverse).toBe(conflict ? null : 'reverse.txt');
     expect(final().cfg[threshold]).toBe(conflict ? 4.8 : 7.5);
