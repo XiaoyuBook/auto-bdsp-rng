@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Commands, OcrRegion, PreviewFrame, Rect, ScriptFile } from '../contract/types';
 import { isStarter } from '../data/game';
-import { api, navigate, openVirtualPad, showRecordingPad, setUi, takeRecordedLines, toast, useStore, shallow } from '../store';
+import { api, getState, navigate, openVirtualPad, setState, showRecordingPad, setUi, takeRecordedLines, toast, useStore, shallow } from '../store';
 import { I, Spinner } from '../ui/icons';
 import { Modal, Seed, Seg } from '../ui/common';
 import { VideoStage, type StageHandle } from '../ui/VideoStage';
@@ -438,9 +438,14 @@ export function OcrPage() {
     if (!calibration) return;
     return act('shiny-apply', '请重新应用建议阈值。', async () => {
       // SPEC-26: 自定义御三家脚本读取普通阈值。按应用时的托管开关保存原精度秒数，校准关键词只用于识别。
+      const draft = getState().huntDraft;
       const config = await api().request('hunt.getConfig', {});
       const key = config.starterAuto ? 'starterShinyThresholdSec' : 'shinyThresholdSec';
-      await api().request('hunt.saveConfig', { config: { ...config, [key]: calibration.suggestedThresholdSec }, delayUpdates: [] });
+      const saved = await api().request('hunt.saveConfig', { config: { ...config, [key]: calibration.suggestedThresholdSec }, delayUpdates: [] });
+      // SPEC-26/9C：再次应用同一数值也明确取代较早的阈值草稿。只更新应用时那份草稿，失败或迟到不能覆盖后续编辑。
+      if (draft && getState().huntDraft === draft) {
+        setState(() => ({ huntDraft: { ...draft, cfg: { ...draft.cfg, [key]: saved[key] } } }));
+      }
       setCalibration(null);
       toast('已更新定点判闪阈值', 'good');
     });

@@ -50,21 +50,46 @@ export function TransitionConfigSlot({ id, configs, onSelect, focusSeq }: { id?:
   );
 }
 
+/** SPEC-26/27/9C：用最近保存的配置承接未提交的编辑。相同字段已被校准或另行保存时采用新值。 */
+function restoreDraft(base: HuntConfig, draft: HuntConfig, saved: HuntConfig) {
+  if (draft === base) return null;
+  const merge = <T extends object,>(before: T, edited: T, latest: T, skip: (keyof T)[] = []) => {
+    const next = { ...latest };
+    for (const key of Object.keys(edited) as (keyof T)[]) {
+      if (skip.includes(key) || Object.is(edited[key], before[key])) continue;
+      if (JSON.stringify(latest[key]) === JSON.stringify(before[key])) next[key] = edited[key];
+    }
+    return next;
+  };
+  // 每个脚本槽、档案 ID 和校正项可以独立修改。目标物种与筛选组、两段 Seed 等必须整体保持一致。
+  const next = merge(base, draft, saved, ['scripts', 'profile', 'correction', 'delay', 'delaySpecies', 'delaysBySpecies', 'starterDelaysBySpecies']);
+  next.scripts = merge(base.scripts, draft.scripts, saved.scripts);
+  next.profile = merge(base.profile ?? DEFAULT_HUNT_PROFILE, draft.profile ?? DEFAULT_HUNT_PROFILE, saved.profile ?? DEFAULT_HUNT_PROFILE);
+  next.correction = merge(base.correction, draft.correction, saved.correction);
+  // SPEC-08/09：只恢复玩家显式改过且没有被新保存替换或清除的策略。估算变化不属于策略修改。
+  const changed = [...huntDelayUpdates(saved, base), ...huntDelayUpdates(base, saved)];
+  const updates = huntDelayUpdates(draft, base).filter(({ species, starter }) =>
+    !changed.some((item) => item.species === species && item.starter === starter));
+  const cfg = applyHuntDelayUpdates(next, updates);
+  return JSON.stringify(cfg) === JSON.stringify(saved) ? null : { saved, cfg };
+}
+
 export function HuntPage() {
   const task = useStore((s) => s.task);
   const showRun = task && task.kind !== 'tid';
-  const [cfg, setCfg] = useState<HuntConfig | null>(null);
+  const draft = useStore((s) => s.huntDraft);
   const [savedConfig, setSavedConfig] = useState<HuntConfig | null>(null);
   const connected = useStore((s) => s.connected);
   const [loadError, setLoadError] = useState('');
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    if (!connected) return;
+    if (!connected) { setSavedConfig(null); return; }
     let active = true;
     api().request('hunt.getConfig', {}).then((raw) => {
       if (!active) return;
       const config = normalizeHuntConfig(raw);
-      setCfg(config);
+      // SPEC-26/27：只保存 OCR 区域不会更改任务配置。返回时仍须重读校准结果并按合并后的完整草稿重做预检。
+      setState(({ huntDraft }) => ({ huntDraft: huntDraft && restoreDraft(huntDraft.saved, huntDraft.cfg, config) }));
       setLoadError('');
       setSavedConfig(config);
     }).catch((error: unknown) => {
@@ -78,19 +103,17 @@ export function HuntPage() {
     });
     return () => { active = false; };
   }, [connected, attempt]);
-  if (!cfg && loadError) return <div className="page"><div className="callout warn" role="alert">{loadError}<button className="btn sm" onClick={() => { setLoadError(''); setAttempt((value) => value + 1); }}>重试</button></div></div>;
-  if (!cfg || !savedConfig) return <div className="page"><Spinner /></div>;
+  if (loadError) return <div className="page"><div className="callout warn" role="alert">{loadError}<button className="btn sm" onClick={() => { setLoadError(''); setAttempt((value) => value + 1); }}>重试</button></div></div>;
+  if (!savedConfig) return <div className="page"><Spinner /></div>;
 
+  // SPEC-9C：只有显式放弃时交回当前保存对象。保存回执到达前手动改回旧值仍是一次新编辑。
+  const setCfg = (cfg: HuntConfig) => setState(() => ({ huntDraft: cfg === savedConfig ? null : { saved: savedConfig, cfg } }));
   const applySaved = (submitted: HuntConfig, raw: HuntConfig) => {
     const saved = normalizeHuntConfig(raw);
     setSavedConfig(saved);
-    setCfg((draft) => {
-      if (!draft || draft === submitted) return saved;
-      // 保存期间继续编辑的字段仍是草稿。其余字段采用后端校准后的值。
-      const changes = Object.fromEntries(Object.entries(draft).filter(([key, value]) =>
-        key !== 'starterDelaysBySpecies' && key !== 'delaysBySpecies' && value !== submitted[key as keyof HuntConfig]));
-      return applyHuntDelayUpdates({ ...saved, ...changes }, huntDelayUpdates(draft, submitted));
-    });
+    // SPEC-9C：保存期间继续编辑的字段仍是草稿。若已经切页并载入新配置，旧页面的迟到回执不再接管草稿。
+    setState(({ huntDraft }) => huntDraft?.saved === savedConfig
+      ? { huntDraft: restoreDraft(submitted, huntDraft.cfg, saved) } : {});
     return saved;
   };
   const saveDelay = async (delayUpdate: HuntDelayUpdate) => {
@@ -98,6 +121,7 @@ export function HuntPage() {
     return applySaved(savedConfig, saved);
   };
   if (showRun) return <HuntRun key={task.runId} cfg={savedConfig} saveDelay={saveDelay} />;
+  const cfg = draft?.cfg ?? savedConfig;
   return <HuntConfigView cfg={cfg} savedConfig={savedConfig} setCfg={setCfg} dirty={JSON.stringify(cfg) !== JSON.stringify(savedConfig)} applySaved={applySaved} />;
 }
 
@@ -246,6 +270,8 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
         <span className="sub">选择目标，确认起点和脚本，然后启动</span>
         <span className="sp" />
         {dirty && <span className="tag link">有未保存的修改</span>}
+        {/* SPEC-9C：放弃只还原最新已保存的任务配置，独立保存的 OCR 区域和样本不受影响。 */}
+        {dirty && <button className="btn ghost sm" onClick={() => setCfg(savedConfig)} disabled={saving || starting}>放弃修改</button>}
         <button className="btn sm" onClick={save} disabled={!dirty || saving || starting || !profileValid}><I.save s={13} />保存配置</button>
       </div>
       <div className="task-grid">

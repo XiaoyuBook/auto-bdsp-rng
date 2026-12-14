@@ -2,7 +2,7 @@ import { useSyncExternalStore, useRef, useCallback } from 'react';
 import { errorText } from './lib/frames';
 import type {
   ActivitySnapshot, LogSettings, SearchSnapshot, PreflightResult, AcceptedCapture, LastSuccessfulSeed, CaptureLive, CaptureMode, CaptureResult, ControllerKeyboard, ControllerOutput, Preferences, UpdateStatus, Backend, BackendEvent, Candidate, Devices, FixAction, LogEntry, LoopMode, NamingResult, Phase, PreflightItem,
-  PreviewFrame, Progress, Rect, RoundSummary, ScriptRunState, SeedConfig, StartPoint, VideoState, StopReport, TaskKind, TemplateDraft, TimelineItem, VideoOverlay,
+  HuntConfig, PreviewFrame, Progress, Rect, RoundSummary, ScriptRunState, SeedConfig, StartPoint, VideoState, StopReport, TaskKind, TemplateDraft, TimelineItem, VideoOverlay,
 } from './contract/types';
 
 // ───────────────────────── 状态形状 ─────────────────────────
@@ -130,6 +130,8 @@ export interface AppState {
   staticProgress: Record<string, Extract<BackendEvent, { type: 'static.progress' }>>;
   nav: Nav;
   framing: Framing | null;
+  /** SPEC-26/27/9C：切页时只在本窗口保留未保存的定点编辑与原始配置，返回后按最新配置复核。 */
+  huntDraft: { saved: HuntConfig; cfg: HuntConfig } | null;
   /** 已保存的 Seed 配置（所有选择器共用同一份） */
   seedConfigs: SeedConfig[];
   seedEdit: SeedEdit | null;
@@ -182,6 +184,7 @@ const initial: AppState = {
   staticProgress: {},
   nav: { page: 'hunt', seq: 0 },
   framing: null,
+  huntDraft: null,
   seedConfigs: [],
   seedEdit: null,
   seedSaved: null,
@@ -564,7 +567,7 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       deviceRevision++;
       padClosedRevision++;
       return {
-        ...initial, nav: s.nav, toasts: s.toasts,
+        ...initial, nav: s.nav, toasts: s.toasts, huntDraft: s.huntDraft,
         ui: { ...s.ui, pad: false }, recordsRevision: s.recordsRevision + 1,
         recordedSeq: s.recordedSeq + 1, logSettings: undefined,
       };
@@ -787,6 +790,8 @@ export async function refreshCaptureState(active: () => boolean) {
 }
 
 export function connectBackend(b: Backend, { mainTauriWindow = false } = {}) {
+  // SPEC-9C：同一宿主重连可以重新核对草稿；切换样例或换宿主不能把旧窗口的编辑带入另一份配置。
+  if (backend !== b && state.huntDraft) setState(() => ({ huntDraft: null }));
   backend = b;
   tauriPadBackend = mainTauriWindow ? b : null;
   const stopBackend = b.subscribe((e) => setState((s) => reduce(s, e)));

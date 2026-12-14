@@ -685,6 +685,83 @@ it.each([[387, 390, 393, 493, 387], [393, 493, 390, 387, 393]].map((sequence) =>
   },
 );
 
+// SPEC-26/27/9C：用全新的 Hook 实例模拟切页，未保存的阈值、脚本、档案与显式策略须重新预检。
+it.each([false, true].flatMap((starter) => [false, true].map((conflict) => ({ starter, conflict }))))(
+  '定点草稿在切页后保留未冲突的编辑并按桶合并策略 托管=$starter 冲突=$conflict', async ({ starter, conflict }) => {
+    const backend = new SampleBackend();
+    const species = starter ? 387 : 493;
+    const threshold = starter ? 'starterShinyThresholdSec' : 'shinyThresholdSec';
+    backend.hunt = { ...readyHunt(backend), starterAuto: starter, target: { ...backend.hunt.target, species } };
+    disconnect = connectBackend(backend);
+    setState(() => ({ connected: true, seedConfigs: backend.seedConfigs }));
+    const request = vi.spyOn(backend, 'request');
+    const reopen = async () => {
+      const page = mount(() => HuntPage());
+      page();
+      await vi.advanceTimersByTimeAsync(160);
+      return () => (page() as Node).props as Parameters<typeof HuntConfigView>[0];
+    };
+    const page = await reopen();
+    const { cfg, setCfg } = page();
+    const update = (id: number, base: number) => ({ species: id, starter, delay: { ...cfg.delay, base, nextEstimate: base } });
+    const updates = [update(species, 71), update(390, 70)];
+    setCfg(applyHuntDelayUpdates({ ...cfg, [threshold]: 7.5, profile: { ...cfg.profile!, tid: 789 },
+      scripts: { ...cfg.scripts, reverse: 'reverse.txt' } }, updates));
+    expect(request.mock.calls.some(([cmd]) => cmd === 'hunt.saveConfig')).toBe(false);
+    // 另一处改了不同脚本和档案字段。只有同一字段及同一物种/模式的策略发生冲突时，以最新保存为准。
+    backend.hunt = applyHuntDelayUpdates({ ...cfg, [threshold]: conflict ? 4.8 : cfg[threshold], range: 54321,
+      scripts: { ...cfg.scripts, shiny: '达克莱伊.txt' }, profile: { ...cfg.profile!, sid: 111 } },
+    [{ ...update(387, 73), starter: !starter }, ...(conflict ? [update(species, 74)] : [])]);
+    const restored = await reopen();
+    const view = mount(() => HuntConfigView(restored()));
+    expect(restored().dirty).toBe(true);
+    expect(restored().cfg).toMatchObject({ [threshold]: conflict ? 4.8 : 7.5, range: 54321, profile: { tid: 789, sid: 111 },
+      scripts: { shiny: '达克莱伊.txt', reverse: 'reverse.txt' } });
+    const expected = applyHuntDelayUpdates(restored().savedConfig, conflict ? updates.slice(1) : updates);
+    expect(restored().cfg.delaysBySpecies).toEqual(expected.delaysBySpecies);
+    expect(restored().cfg.starterDelaysBySpecies).toEqual(expected.starterDelaysBySpecies);
+    view();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(request).toHaveBeenCalledWith('hunt.preflight', expect.objectContaining({ config: restored().cfg,
+      delayUpdates: huntDelayUpdates(expected, restored().savedConfig) }));
+    if (conflict) button(view(), '放弃修改').props.onClick();
+    else await settle(button(view(), '保存配置').props.onClick());
+    expect(restored().dirty).toBe(false);
+    const final = await reopen();
+    expect(final().dirty).toBe(false);
+    expect(final().cfg.scripts.reverse).toBe(conflict ? null : 'reverse.txt');
+    expect(final().cfg[threshold]).toBe(conflict ? 4.8 : 7.5);
+  },
+);
+
+// SPEC-9C：保存期间继续编辑，包括手动改回原值。切页重读到更新的保存后，旧页回执也不得接管新草稿。
+it.each([4, 8])('保存 7.5 秒期间改成 %i 秒，回执到达后保留该编辑', async (later) => {
+  const backend = new SampleBackend();
+  disconnect = connectBackend(backend);
+  setState(() => ({ connected: true, seedConfigs: backend.seedConfigs }));
+  const page = mount(() => HuntPage());
+  page();
+  await vi.advanceTimersByTimeAsync(160);
+  const form = () => (page() as Node).props as Parameters<typeof HuntConfigView>[0];
+  const submitted = { ...form().cfg, shinyThresholdSec: 7.5 };
+  form().setCfg(submitted);
+  const receipt = form().applySaved;
+  form().setCfg({ ...submitted, shinyThresholdSec: later });
+  receipt(submitted, submitted);
+  expect(form().savedConfig.shinyThresholdSec).toBe(7.5);
+  expect(form().cfg.shinyThresholdSec).toBe(later);
+  expect(form().dirty).toBe(true);
+  backend.hunt = { ...submitted, shinyThresholdSec: 4.8 };
+  const reopened = mount(() => HuntPage());
+  reopened();
+  await vi.advanceTimersByTimeAsync(160);
+  const current = () => (reopened() as Node).props as Parameters<typeof HuntConfigView>[0];
+  current().setCfg({ ...current().cfg, range: 3333 });
+  receipt(submitted, submitted);
+  expect(current().cfg).toMatchObject({ range: 3333, shinyThresholdSec: 4.8 });
+  expect(current().savedConfig.shinyThresholdSec).toBe(4.8);
+});
+
 // SPEC-9C: 点击启动与单独保存是两条不同事务，启动失败不能先写盘或把编辑中草稿标记为已保存。
 it.each([387, 390, 393, 493].flatMap((species) => [false, true].flatMap((accept) => [false, true].map((editDelay) => ({ species, accept, editDelay })))))(
   '启动仅一次提交 $species，接受=$accept，修改策略=$editDelay', async ({ species, accept, editDelay }) => {
