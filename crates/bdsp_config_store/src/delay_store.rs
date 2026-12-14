@@ -259,10 +259,11 @@ impl DelayStore {
     }
 
     fn read_document(path: &Path) -> Result<Document, StoreError> {
-        let mut document = atomic::read_json::<Document>(path)?.unwrap_or_else(|| Document {
-            version: 1,
-            ..Document::default()
-        });
+        let mut document = atomic::read_with_keys::<Document>(path, Some(atomic::Keys::All))?
+            .unwrap_or_else(|| Document {
+                version: 1,
+                ..Document::default()
+            });
         if document.version != 1 {
             return Err(invalid("不支持此 Delay 校准库版本。"));
         }

@@ -1,6 +1,10 @@
 use crate::StoreError;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{
+    Serialize,
+    de::{DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
+};
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self, Write},
     path::Path,
@@ -37,11 +41,101 @@ pub(crate) fn write_json<T: Serialize>(
     Ok(write(path, &bytes, create)?)
 }
 
+// SPEC-9C：Value 和映射会只保留同名字段的最后一个值。读项目文件时先按原始字节
+// 核对每层对象的字段名，防止改一项设置就丢掉另一份档案或整桶校准样本。
+// 只保留正在解析的各层对象的键，不另建一份大型样本树。Project_Xs 等外部格式仍走 read_json。
+#[derive(Clone, Copy)]
+pub(crate) enum Keys {
+    Hunt,
+    Scripts,
+    Tid,
+    Ocr,
+    Regions,
+    All,
+}
+
+impl<'de> DeserializeSeed<'de> for Keys {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Keys {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("字段名唯一的 JSON 配置")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seen = BTreeSet::new();
+        // SPEC-20/24：旧录像槽与训练家证识别字段已退役。仅在所属位置跳过，
+        // 同名扩展字段或仍在使用的脚本和坐标不能借此绕过检查。
+        while let Some(key) = map.next_key::<String>()? {
+            let nested = match (self, key.as_str()) {
+                (Self::Hunt, "scripts") => Self::Scripts,
+                (Self::Ocr, "regions") => Self::Regions,
+                (Self::Scripts, "record")
+                | (Self::Regions, "displayTid")
+                | (Self::Tid, "ocrEnabled" | "displayTid") => {
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
+                }
+                _ => Self::All,
+            };
+            if !seen.insert(key) {
+                return Err(serde::de::Error::custom("配置对象含重复字段"));
+            }
+            map.next_value_seed(nested)?;
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(Self::All)?.is_some() {}
+        Ok(())
+    }
+
+    // SPEC-9C：此处只判断重名，各字段的类型、范围与旧版别名仍由原解码器校验。
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+}
+
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, StoreError> {
+    read_with_keys(path, None)
+}
+
+/// SPEC-9C：对同一次读取的字节检查重复字段再解码。文件不存在返回 None，坏文件返回错误且不写盘。
+pub(crate) fn read_with_keys<T: DeserializeOwned>(
+    path: &Path,
+    keys: Option<Keys>,
+) -> Result<Option<T>, StoreError> {
     match fs::read(path) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(
-            bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes),
-        )?)),
+        Ok(bytes) => {
+            let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+            if let Some(keys) = keys {
+                keys.deserialize(&mut serde_json::Deserializer::from_slice(bytes))?;
+            }
+            Ok(Some(serde_json::from_slice(bytes)?))
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }

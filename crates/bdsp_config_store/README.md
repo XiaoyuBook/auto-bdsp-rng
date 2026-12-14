@@ -12,6 +12,8 @@
 
 `HuntConfig` 在原件读取和草稿提交时逐组核对目标数组、编号与选项，保留未知扩展字段。`validate_stat_bounds` 检查六项能力值的上下限，范围 1–999，单项留空表示不限。损坏的目标条件不会进入编辑器或在单独修改 Delay 时被写回。
 
+`ConfigStore` 与 `DelayStore` 解码文件前按层检查对象中重复的字段名，包含转义后重名的键。当前文件损坏时，完整保存和单项修改都保留原件。`scripts.record`、`regions.displayTid` 和自动 TID 退役识别字段继续忽略，Project_Xs 外部文件由 `SeedStore` 按原格式读取。
+
 Windows 宿主不再读取或导入本项目旧版 QSettings 数据。旧版配置无法自动迁移时会提示备份并重新配置，原文件保持不变。样本库内已有的旧版样本按物种保留为只读 `LegacyBaseline`，所有模式都可使用该基线。`append` 只追加到指定物种与模式的桶，并接续轮号。
 
 在工作区 `crates/` 中运行以下命令。黄金语料测试覆盖 Project_Xs 配置、当前 Delay 往返、部分损坏和中断重试。宿主取帧接线仍需实机验证。

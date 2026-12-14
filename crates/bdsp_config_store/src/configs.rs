@@ -64,7 +64,7 @@ const OCR_FIELDS: [&str; 10] = [
 ];
 
 // SPEC-9C/22：Serde 的结构体可按字段顺序接收数组，包括 ["infinite"]。配置契约按名称
-// 读写，flatten 只允许对象并保留对重复字段的检查。先转 Value 会合并重复的 targets 键。
+// 读写，flatten 只允许对象。磁盘文件在解码前检查各层重名，避免先转 Value 合并字段。
 #[derive(Deserialize)]
 struct JsonObject<T> {
     #[serde(flatten)]
@@ -986,13 +986,16 @@ impl ConfigStore {
                 "OCR 区域配置无效，请先备份原文件后重新配置：{error}"
             )),
         };
-        let document = atomic::read_json::<JsonObject<Regions>>(&self.regions_path())
-            .map_err(damaged)?
-            .map(|file| file.value)
-            .unwrap_or(Regions {
-                version: 1,
-                regions: BTreeMap::new(),
-            });
+        let document = atomic::read_with_keys::<JsonObject<Regions>>(
+            &self.regions_path(),
+            Some(atomic::Keys::Ocr),
+        )
+        .map_err(damaged)?
+        .map(|file| file.value)
+        .unwrap_or(Regions {
+            version: 1,
+            regions: BTreeMap::new(),
+        });
         if document.version != 1 {
             return Err(damaged(invalid("不支持此 OCR 区域配置版本。")));
         }
@@ -1049,7 +1052,7 @@ impl ConfigStore {
 
     /// 读取已有 `hunt.json`，文件缺失返回 `None`，用于区分首次创建与覆盖已有配置。
     fn saved_hunt(path: &Path) -> Result<Option<HuntConfig>, StoreError> {
-        let value = match atomic::read_json::<Value>(path) {
+        let value = match atomic::read_with_keys::<Value>(path, Some(atomic::Keys::Hunt)) {
             Ok(value) => value,
             // SPEC-9C: 损坏文件不得静默回退默认值，保留原件供玩家备份。
             Err(StoreError::Json(error)) => {
@@ -1195,7 +1198,7 @@ impl ConfigStore {
     // 完整草稿覆盖后来损坏的原件。旧版缺省字段仍可读取，只有文件不存在才按首次建档处理。
     fn saved_tid(path: &Path) -> Result<Option<TidConfig>, StoreError> {
         // SPEC-22/24：旧对象仍按原字段补默认值并忽略已退役的 OCR 开关。
-        atomic::read_json::<JsonObject<TidConfig>>(path)
+        atomic::read_with_keys::<JsonObject<TidConfig>>(path, Some(atomic::Keys::Tid))
             .and_then(|saved| saved.map(|file| file.value.normalize()).transpose())
             .map_err(|error| match error {
                 StoreError::Io(_) => error,
@@ -1241,19 +1244,30 @@ impl ConfigStore {
         self.prepare_tid(config)?.commit()
     }
 
+    // SPEC-9C/16：预设、设备偏好和通知也可能整份覆盖。读取时不把文件内容回显到错误或日志。
+    fn read_settings<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, StoreError> {
+        atomic::read_with_keys(path, Some(atomic::Keys::All)).map_err(|error| match error {
+            StoreError::Json(_) => {
+                invalid("配置文件格式无效或含重复字段，请先备份原文件后重新配置。")
+            }
+            other => other,
+        })
+    }
+
     /// 读取 `static-presets.json` 中的定点预设，缺失返回 `None`。JSON 内容由上层解释。
     pub fn static_presets(&self) -> Result<Option<Value>, StoreError> {
-        atomic::read_json(&self.automation_path("static-presets.json"))
+        Self::read_settings(&self.automation_path("static-presets.json"))
     }
 
     /// 原子保存定点预设。接收前端配置的完整 JSON，写入失败时保留旧设置。
     pub fn save_static_presets(&mut self, value: &Value) -> Result<(), StoreError> {
+        self.static_presets()?;
         atomic::write_json(&self.automation_path("static-presets.json"), value, false)
     }
 
     /// 读取 `desktop-preferences.json` 中的上次设备选择及其他偏好。缺失返回 `None`。
     pub fn device_preferences(&self) -> Result<Option<Map<String, Value>>, StoreError> {
-        atomic::read_json(&self.automation_path("desktop-preferences.json"))
+        Self::read_settings(&self.automation_path("desktop-preferences.json"))
     }
 
     /// 原子保存上次设备偏好。接受完整配置对象，写入失败时保留旧设置。
@@ -1261,6 +1275,7 @@ impl ConfigStore {
         &mut self,
         value: &Map<String, Value>,
     ) -> Result<(), StoreError> {
+        self.device_preferences()?;
         atomic::write_json(
             &self.automation_path("desktop-preferences.json"),
             value,
@@ -1270,7 +1285,7 @@ impl ConfigStore {
 
     /// 读取桌面通知设置。`qq` 为 `true` 时读取 QQ 专用设置。缺失返回 `None`。
     pub fn notifications(&self, qq: bool) -> Result<Option<Map<String, Value>>, StoreError> {
-        atomic::read_json(&self.notification_path(qq))
+        Self::read_settings(&self.notification_path(qq))
     }
 
     /// 原子保存通知设置对象。`qq` 为 `true` 时写入 QQ 专用设置。失败时保留旧设置。
@@ -1279,6 +1294,7 @@ impl ConfigStore {
         qq: bool,
         value: &Map<String, Value>,
     ) -> Result<(), StoreError> {
+        self.notifications(qq)?;
         atomic::write_json(&self.notification_path(qq), value, false)
     }
 

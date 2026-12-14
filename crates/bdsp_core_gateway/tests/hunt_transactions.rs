@@ -185,6 +185,8 @@ fn corrupt_tid_file_blocks_cached_drafts_but_readable_legacy_files_still_work() 
         "[[654321]]",
         r#"[[654321],"custom.json",100]"#,
         r#"{"targets":[654321],"targets":[]}"#,
+        // SPEC-22/9C：旧版可省略整个脚本表，同一槽位不能被后一个空值静默抹掉。
+        r#"{"targets":[654321],"scripts":{"naming":"take.txt","naming":null}}"#,
         r#"{"targets":[654321],"loop":["infinite"]}"#,
         r#"{"start":{"script":null}}"#,
         r#"{"targets":[12"#,
@@ -369,6 +371,12 @@ fn threshold_edit_must_follow_72_then_74_across_restarts_and_stale_windows() {
 #[test]
 fn invalid_documents_cannot_be_hidden_or_replaced_by_any_entry() {
     for case in [
+        "duplicate_hunt",
+        "duplicate_profile",
+        "duplicate_filter",
+        "duplicate_strategy",
+        "duplicate_species",
+        "duplicate_mode",
         "target_array",
         "loop_array",
         "start_object",
@@ -443,25 +451,32 @@ fn invalid_documents_cannot_be_hidden_or_replaced_by_any_entry() {
         }
         fs::write(
             &file,
-            if case == "hunt_json" {
-                "{".into()
-            } else {
-                stored.to_string()
+            // SPEC-9C/32：必须手写重复键。先转为 Value 会把前一个档案、条件或策略折叠掉。
+            match case {
+                "hunt_json" => "{".into(),
+                "duplicate_hunt" => format!(r#"{{"profile":{{"version":"SP"}},{}"#, &stored.to_string()[1..]),
+                "duplicate_profile" => stored.to_string().replacen(r#""profile":{"#, r#""profile":{"t\u0069d":42,"#, 1),
+                "duplicate_filter" => stored.to_string().replacen(r#""groups":[{"#, r#""groups":[{"shiny":"star","#, 1),
+                "duplicate_strategy" => stored.to_string().replacen(r#""starterDelaysBySpecies":{}"#, r#""starterDelaysBySpecies":{"387":{},"387":{"strategy":"fixed","base":74,"nextEstimate":74,"window":5}}"#, 1),
+                _ => stored.to_string(),
             },
         )
         .unwrap();
         fs::write(
             &db,
-            if case == "sample_json" {
-                "[".into()
-            } else {
-                doc.to_string()
+            // SPEC-09/9C：同一物种或模式重名时，后一个空桶不能吞掉前面的真实样本。
+            match case {
+                "sample_json" => "[".into(),
+                "duplicate_species" => r#"{"version":1,"legacy_baselines":{},"modes":{"387":{"normal":[{"round_number":1,"candidates":[71],"excluded":false}]},"387":{}}}"#.into(),
+                "duplicate_mode" => r#"{"version":1,"legacy_baselines":{},"modes":{"387":{"normal":[{"round_number":1,"candidates":[71],"excluded":false}],"normal":[]}}}"#.into(),
+                _ => doc.to_string(),
             },
         )
         .unwrap();
         let before = (fs::read(&file).unwrap(), fs::read(&db).unwrap());
         c["shinyThresholdSec"] = json!(7.5);
         for (command, payload) in [
+            ("hunt.saveConfig", json!({"calibrationThresholdSec":6.25})),
             ("hunt.saveConfig", json!({"config":c})),
             ("hunt.getConfig", json!({})),
             (

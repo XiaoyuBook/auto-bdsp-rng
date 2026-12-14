@@ -742,3 +742,107 @@ fn spec9c_malformed_target_arrays_never_reach_the_editor_or_replace_settings() {
         *group.as_object().unwrap()
     );
 }
+
+#[test]
+fn duplicate_active_fields_abort_writes_but_retired_fields_stay_ignored() {
+    // SPEC-9C/24：区域表、单框和坐标都可能重名。去改另一个框也不应吞掉原来的值。
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = ConfigStore::new(dir.path());
+    let file = dir.path().join("ocr/regions-v1.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let hp = r#"{"width":1920,"height":1080,"rect":{"x":1,"y":3,"w":4,"h":5}}"#;
+    for body in [
+        format!(r#""hp":null,"hp":{hp}"#),
+        format!(
+            r#""hp":{}"#,
+            hp.replace(r#""width":1920"#, r#""width":1280,"width":1920"#)
+        ),
+        format!(r#""hp":{}"#, hp.replace(r#""x":1"#, r#""x":7,"\u0078":1"#)),
+    ] {
+        let damaged = format!("\u{feff}{{\"version\":1,\"regions\":{{{body}}}}}");
+        fs::write(&file, &damaged).unwrap();
+        assert!(
+            store
+                .ocr_regions(None)
+                .unwrap_err()
+                .to_string()
+                .contains("备份")
+        );
+        assert!(store.set_ocr_region("atk", None).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), damaged);
+    }
+    // SPEC-20/24：退役入口的内容已不解析，旧文件里的损坏值不得连累仍在使用的配置。
+    fs::write(
+        &file,
+        format!(r#"{{"version":1,"regions":{{"displayTid":{{"x":1,"x":2}},"hp":{hp}}}}}"#),
+    )
+    .unwrap();
+    assert_eq!(store.ocr_regions(None).unwrap()["hp"].rect.x, 1);
+    let automation = dir.path().join("automation");
+    fs::create_dir_all(&automation).unwrap();
+    fs::write(
+        automation.join("tid.json"),
+        r#"{"targets":[123456],"ocrEnabled":{"old":1,"old":2}}"#,
+    )
+    .unwrap();
+    assert_eq!(store.tid().unwrap().targets, [123456]);
+    fs::write(
+        automation.join("hunt.json"),
+        r#"{"starterShinyThresholdSec":5,"starterDelaysBySpecies":{},
+            "scripts":{"record":{"old":1,"old":2},"shiny":"go.txt"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        store.hunt().unwrap().scripts["shiny"].as_deref(),
+        Some("go.txt")
+    );
+}
+
+#[test]
+fn duplicate_fields_in_presets_preferences_and_switches_keep_the_original() {
+    // SPEC-9C/16：只读写测试目录的合成设置，既不连设备也不启动任何通知通道。
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = ConfigStore::new(dir.path());
+    fs::create_dir_all(dir.path().join("automation")).unwrap();
+    let settings = json!({"enabled":true});
+    let settings = settings.as_object().unwrap();
+    for name in [
+        "automation/static-presets.json",
+        "automation/desktop-preferences.json",
+        "notifications.json",
+        "qq-notifications.json",
+    ] {
+        let path = dir.path().join(name);
+        let raw = if name.contains("presets") {
+            r#"[{"name":"边界","filter":{"shiny":"star","shiny":"none"}}]"#
+        } else {
+            r#"{"enabled":false,"enabled":true}"#
+        };
+        fs::write(&path, raw).unwrap();
+        let (read, save) = match name {
+            "automation/static-presets.json" => (
+                store.static_presets().map(|_| ()),
+                store.save_static_presets(&json!([])),
+            ),
+            "automation/desktop-preferences.json" => (
+                store.device_preferences().map(|_| ()),
+                store.save_device_preferences(settings),
+            ),
+            _ => {
+                let qq = name.starts_with("qq-");
+                (
+                    store.notifications(qq).map(|_| ()),
+                    store.save_notifications(qq, settings),
+                )
+            }
+        };
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw, "{name}");
+        for result in [read, save] {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("备份") && error.contains("重新配置"),
+                "{name} {error}"
+            );
+        }
+    }
+}
