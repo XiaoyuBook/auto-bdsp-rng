@@ -17,17 +17,24 @@ import {
   AdvAxis, CandidateCard, Countdown, FrozenCard, HUNT_PHASES, PhaseStrip, RecentRounds, STARTER_PHASES, SeedLine, StopReportCard, StoppingNote, Timeline, phaseName,
 } from '../ui/run';
 
-/** 过场校正配置槽使用已保存的配置列表，并把选择交回定点配置。 */
-export function TransitionConfigSlot({ id, configs, onSelect }: { id?: string; configs: SeedConfig[]; onSelect: (id: string) => void }) {
+/** 过场校正配置槽按已保存的 ID 选择。每次补齐序号变化时定位到该槽，缺失的 ID 留给玩家选择。 */
+export function TransitionConfigSlot({ id, configs, onSelect, focusSeq }: { id?: string; configs: SeedConfig[]; onSelect: (id: string) => void; focusSeq?: number }) {
   const transitions = configs.filter((c) => c.kind === 'transition');
   const selected = transitions.find((c) => c.id === id);
   const scope = 'hunt.transition';
   const editingHere = useScopedSeedEditor(scope, id, onSelect);
+  const select = useRef<HTMLSelectElement>(null);
+  useEffect(() => {
+    // SPEC-03：配置与脚本的补齐入口相邻。模板存在时定位到编辑处，配置缺失时让玩家直接选择。
+    if (!focusSeq) return;
+    select.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    select.current?.focus({ preventScroll: true });
+  }, [focusSeq]);
   return (
     <div className="slot">
       <div className="lbl"><b>过场校正配置</b></div>
       {/* SPEC-03: 即使只有一份预设也要由玩家显式选择，显示值须与启动时冻结的 ID 一致。 */}
-      <select className="sel sm" aria-label="过场校正配置" value={id ?? ''} disabled={editingHere} onChange={(e) => onSelect(e.target.value)}>
+      <select ref={select} className="sel sm" aria-label="过场校正配置" value={id ?? ''} disabled={editingHere} onChange={(e) => onSelect(e.target.value)}>
         <option value="">请选择过场配置</option>
         {id && !selected && <option value={id} disabled>{id}（未找到）</option>}
         {transitions.map((c) => <option key={c.id} value={c.id}>{c.id}</option>)}
@@ -161,14 +168,22 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
   useEffect(() => {
     if (!fix) return;
     const a = fix.action;
-    if (a.kind === 'pickScript') setFocusSlot({ slot: a.slot, seq: fix.seq });
+    if (a.kind === 'pickScript') {
+      // SPEC-03/19：预检行、唯一阻塞项和停机建议共用这条路径。折叠时选择器尚未挂载，须一起展开并传递本次序号。
+      if (a.slot === 'transition' || a.slot === 'escape') setAdv(true);
+      setFocusSlot({ slot: a.slot, seq: fix.seq });
+    }
     if (a.kind === 'addTarget') targetsRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
     if (a.kind === 'enterSeed') seedRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
     if (a.kind === 'addTarget') setTimeout(() => document.querySelector<HTMLButtonElement>('[data-testid=add-group]')?.focus(), 300);
     clearFix();
   }, [fix]);
 
-  const set = (p: Partial<HuntConfig>) => setCfg({ ...cfg, ...p });
+  const set = (p: Partial<HuntConfig>) => {
+    // SPEC-03/19：选择后或切换到托管模式后，重新挂载槽位不能重放上一次补齐。
+    setFocusSlot(null);
+    setCfg({ ...cfg, ...p });
+  };
   const setProfile = (patch: Partial<TrainerProfile>) => set({ profile: { ...profile, ...patch } });
   const setScript = (slot: HuntScriptSlot, v: string | null) => set({ scripts: { ...cfg.scripts, [slot]: v } });
   const miss = missingRequired(preflight);
@@ -177,6 +192,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
     // SPEC-03: 过场槽平时折叠，补齐时先展示；没有有效文件时留给玩家显式选取。
     if (item.id === 'transitionConfig') {
       setAdv(true);
+      setFocusSlot((previous) => ({ slot: item.id, seq: (previous?.seq ?? 0) + 1 }));
       if (item.fix?.kind === 'editSeedConfig') {
         const configId = item.fix.configId;
         if (!seedCfgs.some((config) => config.kind === 'transition' && config.id === configId)) return;
@@ -372,19 +388,23 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
               {/* SPEC-09: 同步切换与特殊遭遇沿用原版槽位和调用参数。 */}
               {syncEnabled && <span className="hint">切换队首时复用过帧脚本并注入 <code>$精灵切换开关 = 1</code>。红圣菇／美梦神共用撞闪脚本，自动注入 <code>_瞬移精灵槽位</code>。</span>}
               {!starter && hasLegacySyncSlots && <span className="hint">旧同步槽已保留在配置文件中，运行时使用过帧和撞闪槽。</span>}
-              {!starter && <button className="btn ghost sm" style={{ alignSelf: 'flex-start' }} onClick={() => setAdv(!adv)} aria-expanded={adv}>
+              {!starter && <button className="btn ghost sm" style={{ alignSelf: 'flex-start' }} onClick={() => { setFocusSlot(null); setAdv(!adv); }} aria-expanded={adv}>
                 <I.chevron s={13} style={{ transform: adv ? 'rotate(90deg)' : undefined }} />过场与逃跑续搜
               </button>}
               {adv && !starter && (
                 <div className="slots">
-                  <div className="slot"><div className="lbl"><b>过场脚本</b><span className="tag req">可选</span></div><ScriptPicker value={cfg.scripts.transition} onChange={(v) => setScript('transition', v)} category="transition" /><span className="why">{huntTransitionHint(cfg.transitionReserve)}</span></div>
-                  <div className={'slot ' + (slotMissing('escape') ? 'missing ' : '') + (focusSlot?.slot === 'escape' ? 'focus' : '')}>
+                  <div data-slot="transition" className={'slot ' + (slotMissing('transition') ? 'missing ' : '') + (focusSlot?.slot === 'transition' ? 'focus' : '')}>
+                    <div className="lbl"><b>过场脚本</b><span className={'tag ' + (slotMissing('transition') ? 'warn' : 'req')}>{byId('transition')?.required ? '必需' : '可选'}</span></div>
+                    <ScriptPicker value={cfg.scripts.transition} onChange={(v) => setScript('transition', v)} category="transition" autoOpen={focusSlot?.slot === 'transition' ? focusSlot.seq : undefined} missing={slotMissing('transition')} />
+                    <span className="why">{huntTransitionHint(cfg.transitionReserve)}</span>
+                  </div>
+                  <div data-slot="escape" className={'slot ' + (slotMissing('escape') ? 'missing ' : '') + (focusSlot?.slot === 'escape' ? 'focus' : '')}>
                     {/* SPEC-19: 未选脚本不触发逃跑，选中后才由正式预检校验脚本。 */}
                     <div className="lbl"><label className="chk"><input type="checkbox" checked={cfg.escapeContinue} onChange={(e) => set({ escapeContinue: e.target.checked })} /><b>逃跑续搜</b></label>{cfg.escapeContinue && <span className={'tag ' + (slotMissing('escape') ? 'warn' : 'req')}>{byId('escape')?.required ? '必需' : '可选'}</span>}</div>
                     {cfg.escapeContinue && <ScriptPicker value={cfg.scripts.escape} onChange={(v) => setScript('escape', v)} category="escape" autoOpen={focusSlot?.slot === 'escape' ? focusSlot.seq : undefined} missing={slotMissing('escape')} />}
                     <span className="why">{threshold === 0 ? '开启逃跑续搜需要将判闪阈值设为大于 0。' : cfg.escapeContinue && !cfg.scripts.escape ? '未选择逃跑脚本时按反查配置收尾。' : '明确未出闪且还有后续候选时，逃跑并在本轮继续搜索'}</span>
                   </div>
-                  <TransitionConfigSlot id={cfg.transitionConfigId} configs={seedCfgs} onSelect={(id) => set({ transitionConfigId: id || undefined })} />
+                  <TransitionConfigSlot id={cfg.transitionConfigId} configs={seedCfgs} focusSeq={focusSlot?.slot === 'transitionConfig' ? focusSlot.seq : undefined} onSelect={(id) => set({ transitionConfigId: id || undefined })} />
                 </div>
               )}
             </div>

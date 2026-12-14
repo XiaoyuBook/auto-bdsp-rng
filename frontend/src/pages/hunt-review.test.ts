@@ -89,6 +89,37 @@ function readyHunt(backend: SampleBackend): HuntConfig {
   return { ...backend.hunt, loop: { kind: 'once' }, scripts: { ...backend.hunt.scripts, shiny: '撞闪.txt', reverse: null } };
 }
 
+// SPEC-03/19：回放网关报脚本失效时的补齐动作。预检行与唯一阻塞项均须定位到折叠区内的同一个槽。
+it.each(['transition', 'escape'] as const)('从两个入口重复补齐折叠的 %s 脚本', async (slot) => {
+  const backend = new SampleBackend();
+  disconnect = connectBackend(backend);
+  setState(() => ({ connected: true, seedConfigs: backend.seedConfigs }));
+  const cfg = readyHunt(backend);
+  cfg.escapeContinue = true;
+  cfg.scripts[slot] = '已移走.txt';
+  vi.spyOn(backend, 'huntPreflight').mockReturnValue([{ id: slot, group: 'script', label: slot, required: true,
+    status: 'missing', detail: '脚本文件不存在', fix: { kind: 'pickScript', slot } }]);
+  const setCfg = vi.fn();
+  const view = mount(() => HuntConfigView({ cfg, savedConfig: cfg, dirty: false, setCfg, applySaved: vi.fn() }));
+  view();
+  await vi.advanceTimersByTimeAsync(300);
+  let seq = 0;
+  for (const entry of ['row', 'blocker']) {
+    expect(button(view(), '过场与逃跑续搜').props['aria-expanded']).toBe(false);
+    const fix = entry === 'row' ? nodes(view()).find((node) => node.props['data-fix'] === slot)! : find(view(), 'blocker-fix');
+    fix.props.onClick();
+    view();
+    expect(button(view(), '过场与逃跑续搜').props['aria-expanded']).toBe(true);
+    const pickers = nodes(view()).filter(({ props }) => props.autoOpen);
+    expect(pickers.map(({ props }) => props.category)).toEqual([slot]);
+    expect(pickers[0].props.autoOpen).toBeGreaterThan(seq);
+    seq = pickers[0].props.autoOpen;
+    expect(getState().fixRequest).toBeNull();
+    button(view(), '过场与逃跑续搜').props.onClick();
+  }
+  expect(setCfg).not.toHaveBeenCalled();
+});
+
 // SPEC-09：托管沿用普通策略时两桶估值仍不同。跨窗口的固定值更新也要优先于挂载时读到的策略。
 it.each([387, 390, 393].flatMap((species) => (['fixed', 'last'] as const).map((strategy) => ({ species, strategy }))))(
   '下轮预计从冻结值起步并跟随本桶的更新 $species / $strategy', async ({ species, strategy }) => {

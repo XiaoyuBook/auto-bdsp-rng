@@ -28,6 +28,9 @@ export function ScriptPicker({ value, onChange, category, placeholder = '选择�
   useEffect(() => {
     if (autoOpen) {
       listScripts(true).then(setList);
+      // SPEC-03/19：取消后重新补齐时从完整文件列表开始，旧搜索和键盘选中行都不能带入。
+      setQ('');
+      setAct(0);
       setOpen(true);
       btn.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
     }

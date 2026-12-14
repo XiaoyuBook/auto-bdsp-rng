@@ -1,0 +1,88 @@
+// 启动开发预览后运行 node frontend/scripts/verify-hunt-script-fixes.mjs [预览地址]。
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright-core';
+
+const base = process.argv[2] ?? 'http://127.0.0.1:5173/';
+const browser = await chromium.launch({ channel: 'msedge' });
+try {
+  for (const [slot, path] of [['transition', '达克莱伊过场.txt'], ['escape', '我的/逃跑.txt']]) {
+    const page = await browser.newPage({ viewport: { width: 1150, height: 900 } });
+    page.setDefaultTimeout(10000);
+    await page.goto(`${base}?scene=setup&page=static`);
+    await page.waitForFunction(() => window.__store?.getState().connected);
+    // SPEC-03/19：只注入失效路径及生产网关的补齐回执，实际选择、预检与保存都经过 React 和样例请求。
+    await page.evaluate((slot) => {
+      const backend = window.__backend;
+      backend.hunt.escapeContinue = slot === 'escape';
+      backend.hunt.scripts.shiny = '达克莱伊.txt';
+      backend.hunt.scripts[slot] = '已移走.txt';
+      const preflight = backend.huntPreflight.bind(backend);
+      backend.huntPreflight = (cfg) => {
+        const items = preflight(cfg);
+        if (cfg.scripts[slot] !== '已移走.txt') return items;
+        return [...items.filter((item) => item.id !== slot), { id: slot, group: 'script', label: slot,
+          status: 'missing', required: true, detail: '脚本文件不存在', fix: { kind: 'pickScript', slot } }];
+      };
+    }, slot);
+    await page.locator('[data-nav=hunt]').click();
+    const advanced = page.getByRole('button', { name: '过场与逃跑续搜' });
+    const target = page.locator(`[data-slot=${slot}]`);
+    const search = target.getByPlaceholder('输入脚本名称关键词');
+    const row = page.locator(`[data-fix=${slot}]`);
+    // 停机建议也会在配置页挂载前发起补齐，须等到正确的槽挂载后再消费。
+    await row.waitFor();
+    await page.evaluate((slot) => {
+      const report = { runId: 'repair', round: 1, phase: 'idle', code: 'scriptError', title: '脚本失效', detail: '脚本文件不存在',
+        evidence: [], candidateIds: [], suggestions: [{ label: '重选脚本', action: { kind: 'pickScript', slot } }] };
+      window.__store.setState(() => ({ task: { runId: report.runId, kind: 'hunt', round: 1, status: 'stopped', phase: 'idle',
+        loop: { kind: 'once' }, timeline: [], history: [], report } }));
+    }, slot);
+    await page.getByRole('button', { name: '重选脚本' }).click();
+    await search.press('Escape');
+    await advanced.click();
+    for (const entry of [row, page.getByTestId('blocker-fix')]) {
+      assert.equal(await advanced.getAttribute('aria-expanded'), 'false');
+      await entry.click();
+      await search.waitFor();
+      assert.equal(await search.evaluate((input) => input === document.activeElement), true);
+      await search.fill('上次取消的搜索');
+      await search.press('Escape');
+      await search.waitFor({ state: 'hidden' });
+      assert.equal(await target.getByText('已移走.txt').isVisible(), true);
+      await advanced.click();
+      await advanced.click();
+      assert.equal(await search.count(), 0, '手动展开不能重放已取消的补齐');
+      await advanced.click();
+    }
+    await row.click();
+    await search.fill('上次取消的搜索');
+    await search.press('Escape');
+    await row.click();
+    assert.equal(await search.inputValue(), '');
+    await target.getByRole('option').filter({ hasText: path }).click();
+    await row.waitFor({ state: 'hidden' });
+    assert.equal(await search.count(), 0);
+    assert.equal(await page.getByTestId('start').isEnabled(), true);
+    assert.equal(await page.evaluate((slot) => window.__backend.hunt.scripts[slot], slot), '已移走.txt');
+    await page.getByRole('button', { name: '保存配置', exact: true }).click();
+    await page.waitForFunction(([slot, path]) => window.__backend.hunt.scripts[slot] === path, [slot, path]);
+    if (slot === 'transition') {
+      // SPEC-03：配置 ID 失效时也要定位到选择框，不得误开脚本列表或自动选择唯一的配置。
+      await page.locator('[data-nav=static]').click();
+      await page.evaluate(() => { window.__backend.hunt.transitionConfigId = undefined; });
+      await page.locator('[data-nav=hunt]').click();
+      const select = page.getByRole('combobox', { name: '过场校正配置' });
+      for (const entry of [page.locator('[data-fix=transitionConfig]'), page.getByTestId('blocker-fix')]) {
+        await entry.click();
+        assert.equal(await select.inputValue(), '');
+        assert.equal(await select.evaluate((node) => node === document.activeElement), true);
+        assert.equal(await search.count(), 0);
+        await advanced.click();
+      }
+    }
+    await page.close();
+    console.log(`PASS ${slot} 从折叠区重新补齐、取消及选择`);
+  }
+} finally {
+  await browser.close();
+}
