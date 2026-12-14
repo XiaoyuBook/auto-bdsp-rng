@@ -212,7 +212,15 @@ impl CoreGateway {
                         .iter()
                         .any(|k| payload.get(k).is_some())
                     {
-                        return Err(GatewayError::new("单项 Delay 更新不能混用全量或批量请求"));
+                        return Err(config_payload_error(GatewayError::new(
+                            "单项 Delay 更新不能混用全量或批量请求",
+                        )));
+                    }
+                    // SPEC-09/9C：物种、模式与策略须按名称提交，不能按数组下标推断要修改的桶。
+                    if !single.is_object() {
+                        return Err(config_payload_error(GatewayError::new(
+                            "定点 Delay 更新格式无效",
+                        )));
                     }
                     let update: HuntDelayUpdate =
                         decode(single.clone()).map_err(config_payload_error)?;
@@ -1153,12 +1161,17 @@ impl CoreGateway {
 fn decode_hunt(payload: Value) -> Result<HuntRequest, GatewayError> {
     // SPEC-9C：显式空数组表示没有编辑，null 和混用的单项载荷均不能当成缺省兼容请求。
     if payload.get("delayUpdate").is_some()
-        || payload.get("delayUpdates").is_some_and(|u| !u.is_array())
+        // SPEC-09：批量列表中任一更新形状错误，整次请求都在冻结和修订号分配之前拒绝。
+        || payload.get("delayUpdates").is_some_and(|u| {
+            !u.as_array().is_some_and(|items| items.iter().all(Value::is_object))
+        })
         || payload
             .get("starterDelayUpdates")
             .is_some_and(|u| !u.is_object())
     {
-        return Err(GatewayError::new("定点 Delay 更新格式无效"));
+        return Err(config_payload_error(GatewayError::new(
+            "定点 Delay 更新格式无效",
+        )));
     }
     decode(payload).map_err(config_payload_error)
 }
@@ -1193,16 +1206,8 @@ fn config_error(cause: impl std::fmt::Display) -> GatewayError {
 }
 
 fn config_payload_error(cause: GatewayError) -> GatewayError {
-    GatewayError {
-        message: format!(
-            "定点配置提交失败，请先备份原文件后重新配置：{}",
-            cause.message
-        ),
-        code: Some("CONFIG_INVALID".into()),
-        limit: cause.limit,
-        view_total: cause.view_total,
-        guidance: Some("请备份原配置文件后重新配置，再重试。".into()),
-    }
+    // SPEC-9C：请求在读取原件前已被拒绝。不能误报文件损坏，诱导玩家重建可用配置。
+    config_error(format!("{}，{HUNT_REQUEST_REJECTED}。", cause.message))
 }
 
 fn managed_scripts(

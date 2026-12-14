@@ -1526,3 +1526,149 @@ fn positional_command_payloads_cannot_change_samples_or_other_files() {
             .any(|e| e.event["type"] == "delay.estimate")
     );
 }
+
+#[test]
+fn named_delay_updates_reject_tuples_before_any_commit_or_broadcast() {
+    // SPEC-09/9C：未损坏的原件不应收到备份提示。批量中合法的第一项也不能提前改动另一个桶。
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = DelayStore::open(dir.path()).unwrap();
+    store.append(387, "starter", vec![72], None, false).unwrap();
+    let g = gateway(dir.path());
+    let cfg = set(&g, 387, true, 72);
+    let bytes = || {
+        (
+            fs::read(dir.path().join("automation/hunt.json")).unwrap(),
+            fs::read(dir.path().join("automation/delay-samples-v1.json")).unwrap(),
+        )
+    };
+    let before = bytes();
+    let events = g.subscribe_events();
+    let mut failures = vec![];
+    for (label, payload) in [
+        ("单项", json!({"delayUpdate":[387,true,policy(74)]})),
+        (
+            "批量",
+            json!({"config":cfg,"delayUpdates":[update(387,false,75),[390,true,policy(74)]]}),
+        ),
+        (
+            "位置策略",
+            json!({"config":cfg,"delayUpdates":[{"species":390,"starter":true,"delay":["fixed",74,74,5]}]}),
+        ),
+        (
+            "旧表",
+            json!({"config":cfg,"starterDelayUpdates":{"390":["fixed",74,74,5]}}),
+        ),
+        (
+            "混用",
+            json!({"config":cfg,"delayUpdate":update(390,true,74)}),
+        ),
+    ] {
+        for command in ["hunt.preflight", "hunt.start", "hunt.saveConfig"] {
+            let result = g.request(command, payload.clone());
+            let unchanged = bytes() == before;
+            if !unchanged
+                || !matches!(&result, Err(e) if e.code.as_deref()==Some("CONFIG_INVALID") && !e.message.contains("备份") && e.message.contains("原配置未修改"))
+            {
+                failures.push((label, command, result.is_ok(), unchanged));
+                // SPEC-9C：每个反例从同样的合成原件开始，避免旧实现的第一次写入污染后续证据。
+                if !unchanged {
+                    fs::write(dir.path().join("automation/hunt.json"), &before.0).unwrap();
+                    fs::write(
+                        dir.path().join("automation/delay-samples-v1.json"),
+                        &before.1,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "请求、入口、是否成功、原件是否保留：{failures:?}"
+    );
+    assert!(
+        !events
+            .try_iter()
+            .any(|e| e.event["type"] == "delay.estimate")
+    );
+    assert_eq!(read(&gateway(dir.path())), cfg);
+}
+
+#[test]
+fn named_static_filters_reject_tuples_in_queries_and_persisted_presets() {
+    // SPEC-21/9C：合法的能力值数组嵌在条件对象里，不能把整个条件、档案或预设当作有序元组。
+    let dir = tempfile::tempdir().unwrap();
+    let g = gateway(dir.path());
+    let valid = json!({"name":"边界","filter":{"height":[1,2]},"groups":[{}]});
+    let presets = g.request("static.savePreset", valid.clone()).unwrap();
+    let path = dir.path().join("automation/static-presets.json");
+    let before = fs::read(&path).unwrap();
+    let tuple = json!([
+        "star",
+        [],
+        [],
+        [],
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+    ]);
+    let mut invalid = Vec::new();
+    for (key, value) in [
+        ("filter", tuple.clone()),
+        ("filter", json!({"shiny":{"star":null}})),
+        ("groups", json!([{}, {"gender":{"male":null}}])),
+        ("profile", json!({"version":{"BD":null}})),
+        ("groups", json!([{}, tuple])),
+        ("profile", json!(["BD", 1, 2])),
+    ] {
+        let mut query = json!({"seed0":"1","seed1":"2","initialAdv":0,"extraAdv":0,"offset":0,"species":387,"lead":"none"});
+        query[key] = value.clone();
+        if g.request("static.generate", json!({"query":query})).is_ok() {
+            invalid.push(format!("生成 {key}={value}"));
+        }
+        if key != "profile" {
+            let mut draft = valid.clone();
+            draft[key] = value;
+            if g.request("static.savePreset", draft.clone()).is_ok() {
+                invalid.push(format!("保存 {key}={draft}"));
+            }
+        }
+    }
+    let query = json!(["1", "2", 0, 0, 0, 387, {}, null, "none", null, null, {}, []]);
+    if g.request("static.generate", json!({"query":query})).is_ok() {
+        invalid.push("查询对象".to_string());
+    }
+    if fs::read(&path).unwrap() != before
+        || g.request("static.presets", json!({})).unwrap() != presets
+    {
+        invalid.push("原件被改写".to_string());
+    }
+    for bad in [
+        json!(["旧预设", {}, []]),
+        json!({"name":"旧预设","filter":tuple}),
+        json!({"name":"旧预设","filter":{},"groups":[tuple]}),
+    ] {
+        // SPEC-9C：删除或覆盖另一项不能顺带重写磁盘中形状错误的旧预设。
+        let damaged = serde_json::to_vec(&json!([valid, bad])).unwrap();
+        for (cmd, payload) in [
+            ("static.presets", json!({})),
+            ("static.savePreset", valid.clone()),
+            ("static.deletePreset", json!({"name":"边界"})),
+        ] {
+            fs::write(&path, &damaged).unwrap();
+            if !g
+                .request(cmd, payload)
+                .is_err_and(|e| e.message.contains("备份"))
+                || fs::read(&path).unwrap() != damaged
+            {
+                invalid.push(format!("原件 {cmd}"));
+            }
+        }
+    }
+    assert!(invalid.is_empty(), "误收位置数组：{invalid:?}");
+}

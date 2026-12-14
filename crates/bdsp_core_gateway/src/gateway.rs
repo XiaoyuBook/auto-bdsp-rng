@@ -81,6 +81,29 @@ impl fmt::Display for GatewayError {
 
 impl std::error::Error for GatewayError {}
 
+/// SPEC-9C：按名称接收的对象不能用位置数组替代，枚举选项也不能以外部标签对象激活。
+/// 只检查指定字段的形状。缺省、数值、旧别名及允许为空的字段仍交给原解码器判断。
+pub(crate) fn check_object(
+    value: &Value,
+    objects: &[&str],
+    options: &[&str],
+) -> Result<(), GatewayError> {
+    if !value.is_object()
+        || objects
+            .iter()
+            .any(|key| value.get(key).is_some_and(|field| !field.is_object()))
+        || options
+            .iter()
+            .any(|key| value.get(key).is_some_and(Value::is_object))
+    {
+        return Err(GatewayError::coded(
+            "INVALID_PAYLOAD",
+            "配置对象或选项格式无效，原配置未修改。",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn decode<T: DeserializeOwned>(payload: Value) -> Result<T, GatewayError> {
     serde_json::from_value(payload)
         .map_err(|error| GatewayError::coded("INVALID_PAYLOAD", error.to_string()))

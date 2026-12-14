@@ -136,6 +136,10 @@ impl CoreGateway {
                 encode(configs)
             }
             "config.saveSeed" => {
+                // SPEC-03/15/9C：界面的具名 ROI 和补偿参数不能按位置补零。磁盘中的
+                // Project_Xs view、crop 四元数组仍由 SeedStore 按原格式处理。
+                crate::gateway::check_object(&payload, &[], &["mode"])?;
+                crate::gateway::check_object(&payload["config"], &["roi", "advanced"], &["kind"])?;
                 let request: SaveRequest = decode(payload)?;
                 let mut session = self.seed.0.lock().unwrap();
                 let saved = session
@@ -156,6 +160,8 @@ impl CoreGateway {
                 encode(saved)
             }
             "config.captureTemplate" => {
+                // SPEC-15：创建草稿前与保存时使用相同的源像素对象契约。
+                crate::gateway::check_object(&payload, &["rect"], &[])?;
                 let request: TemplateRequest = decode(payload)?;
                 let frame =
                     self.lookup_frame(Some(request.frame_id.0), request.source_id.as_deref())?;
@@ -206,6 +212,7 @@ impl CoreGateway {
                     }
                     session.preview = None;
                 } else {
+                    crate::gateway::check_object(&payload, &["roi"], &[])?;
                     let request: PreviewRequest = decode(payload)?;
                     if !(0.0..=1.0).contains(&request.threshold) {
                         return Err(GatewayError::new("匹配阈值必须在 0–1 之间。"));

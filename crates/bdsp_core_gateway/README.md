@@ -6,6 +6,7 @@
 
 - 使用 `GatewayOptions::new(config_dir, scripts_dir)` 指定目录，可提供 `legacy_root`、`host`、`clock` 和 `ocr`。无头端口提供内存剪贴板、内存加密及保存对话框取消语义。
 - 宿主校验窗口权限后从工作线程调用 `request(command, payload)`，并透传 `GatewayError`。`app.activity` 返回核心阻塞项，宿主合并关窗与更新状态。
+- 请求顶层为对象，直连旧调用可用 `null` 表示无参数。`records.clear` 仅支持空对象、指定运行或指定运行中的一轮。Delay 更新、坐标、标签和定点条件按字段名解码，位置数组无效。错误草稿与损坏的磁盘原件分别提示。
 - 先调用 `subscribe_events()`，再读取 `snapshot_bundle()`。按顺序回放 `events`，再用 `sessionEpoch`、`sliceSeq` 或 `cursor` 去重。收到 `gap: true` 的 `log.reset` 时替换日志窗口和游标。`core_snapshot()` 保留既有 Specta 契约。
 - `frame_hub()`、`pinned_frames()` 和 `video_capture()` 共享视频连接代数。`preview_frame(key)` 返回近期原始帧，`template_drafts().png(id)` 返回草稿 PNG。已保存的 Seed 与搜图标签模板通过业务响应返回的原尺寸 PNG data URL 读取。
 - `controller_port()` 提供共享手柄。宿主和页面使用 `next_manual_edge()` 分配同一手动输入序号。`GatewayHostPorts::takeover()` 将宿主键盘切至待机，网关结束录制。

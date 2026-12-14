@@ -369,7 +369,10 @@ impl CoreGateway {
             "logs.settings" => Ok(self.log_settings_wire()),
             "logs.saveSettings" => self.save_log_settings(decode(payload)?),
             "static.presets" => encode(self.presets()?),
-            "static.savePreset" => self.update_preset(Some(decode(payload)?), None),
+            "static.savePreset" => {
+                check_static_filters(&payload)?;
+                self.update_preset(Some(decode(payload)?), None)
+            }
             "static.deletePreset" => {
                 #[derive(Deserialize)]
                 struct Name {
@@ -381,6 +384,11 @@ impl CoreGateway {
                 #[derive(Deserialize)]
                 struct Request {
                     query: StaticQuery,
+                }
+                let query = &payload["query"];
+                check_static_filters(query)?;
+                if let Some(profile) = query.get("profile") {
+                    crate::gateway::check_object(profile, &[], &["version"])?;
                 }
                 self.generate_static(decode::<Request>(payload)?.query)
             }
@@ -1236,6 +1244,21 @@ struct StaticPreset {
     groups: Vec<bdsp_ledger::TargetFilter>,
 }
 
+// SPEC-21/9C：生成、预设提交和磁盘回读必须逐组验证同一种结构。允许 IV、能力值和体型数组，
+// 不允许将数组本身当作筛选条件，或将嵌套对象当作异色、性别、特性选项。
+fn check_static_filters(value: &Value) -> Result<(), GatewayError> {
+    crate::gateway::check_object(value, &[], &[])?;
+    let groups = value.get("groups").and_then(Value::as_array);
+    for filter in value
+        .get("filter")
+        .into_iter()
+        .chain(groups.into_iter().flatten())
+    {
+        crate::gateway::check_object(filter, &[], &["shiny", "gender", "ability"])?;
+    }
+    Ok(())
+}
+
 struct StaticFilter(TargetFilter, Option<u8>, Option<u8>);
 
 fn label_index(text: &str, labels: &[&str]) -> Result<u8, GatewayError> {
@@ -1545,7 +1568,23 @@ impl CoreGateway {
             .config
             .static_presets()
             .map_err(GatewayError::from_error)?;
-        value.map(decode).transpose().map(Option::unwrap_or_default)
+        let Some(value) = value else {
+            return Ok(Vec::new());
+        };
+        // SPEC-9C：预设文件顶层仍是列表。删除另一项时也不能把损坏的条目归一化写回。
+        let damaged = |_| {
+            GatewayError::coded(
+                "CONFIG_INVALID",
+                "定点预设格式无效，请先备份原文件后重新配置。",
+            )
+        };
+        if let Some(items) = value.as_array() {
+            items
+                .iter()
+                .try_for_each(check_static_filters)
+                .map_err(damaged)?;
+        }
+        decode(value).map_err(damaged)
     }
 
     fn update_preset(

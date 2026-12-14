@@ -1168,3 +1168,86 @@ fn automated_hunt_capture_emits_live_eye_overlay_and_clears_on_stop() {
     let cleared = wait_event(&rx, |e| e["type"] == "overlay" && e["overlay"] == json!({}));
     assert_eq!(cleared["overlay"], json!({}));
 }
+
+#[test]
+fn named_seed_settings_and_ocr_boxes_reject_positional_payloads() {
+    // SPEC-03/15/27/9C：测种保存、模板和定位框均用源像素对象。Project_Xs 文件内仍用 view 四元数组。
+    let fixture = Fixture::new(MockOcrEngine::fixed("", 0.99));
+    saved_seed(&fixture, "normal", 2, false);
+    let seed_path = fixture.dir.join("seed-config/configs").join(SEED_CONFIG_ID);
+    let before = fs::read(&seed_path).unwrap();
+    let raw: Value = serde_json::from_slice(&before).unwrap();
+    assert_eq!(raw["view"], json!([0, 0, 2, 2]));
+    let roi = json!({"x":0,"y":0,"w":2,"h":2});
+    let tuple = json!([0, 0, 2, 2]);
+    let mut invalid = vec![];
+    for (name, cfg) in [
+        ("config", json!([SEED_CONFIG_ID, "normal", roi, 0.8])),
+        (
+            "kind",
+            json!({"id":SEED_CONFIG_ID,"kind":{"normal":null},"roi":roi,"threshold":0.8}),
+        ),
+        (
+            "mode",
+            json!({"id":SEED_CONFIG_ID,"kind":"normal","roi":roi,"threshold":0.8}),
+        ),
+        (
+            "roi",
+            json!({"id":SEED_CONFIG_ID,"roi":tuple,"threshold":0.8}),
+        ),
+        (
+            "advanced",
+            json!({"id":SEED_CONFIG_ID,"roi":roi,"threshold":0.8,"advanced":[]}),
+        ),
+    ] {
+        // SPEC-9C：保存模式和配置用途都是字符串，不能用外部标签对象触发更新。
+        let mode = if name == "mode" {
+            json!({"update":null})
+        } else {
+            json!("update")
+        };
+        let result = fixture
+            .core
+            .request("config.saveSeed", json!({"mode":mode,"config":cfg}));
+        if !result.is_err_and(|e| e.code.as_deref() == Some("INVALID_PAYLOAD"))
+            || fs::read(&seed_path).unwrap() != before
+        {
+            invalid.push(name);
+            fs::write(&seed_path, &before).unwrap();
+        }
+    }
+    for (command, payload) in [
+        (
+            "config.captureTemplate",
+            json!({"configId":SEED_CONFIG_ID,"frameId":1,"rect":tuple}),
+        ),
+        (
+            "config.previewRoi",
+            json!({"configId":SEED_CONFIG_ID,"roi":tuple,"threshold":0.8}),
+        ),
+    ] {
+        if !fixture
+            .core
+            .request(command, payload)
+            .is_err_and(|e| e.code.as_deref() == Some("INVALID_PAYLOAD"))
+        {
+            invalid.push(command);
+        }
+    }
+    publish_gray(&fixture, 2, 900, 700, &vec![0; 900 * 700]);
+    fixture.request(
+        "ocr.setRegion",
+        json!({"id":"hp","rect":{"x":20,"y":10,"w":120,"h":35}}),
+    );
+    let file = fixture.dir.join("ocr/regions-v1.json");
+    let bytes = fs::read(&file).unwrap();
+    let result = fixture
+        .core
+        .request("ocr.setRegion", json!({"id":"hp","rect":[100,100,120,35]}));
+    if !result.is_err_and(|e| e.code.as_deref() == Some("INVALID_PAYLOAD"))
+        || fs::read(&file).unwrap() != bytes
+    {
+        invalid.push("ocr.setRegion");
+    }
+    assert!(invalid.is_empty(), "误收位置数组：{invalid:?}");
+}

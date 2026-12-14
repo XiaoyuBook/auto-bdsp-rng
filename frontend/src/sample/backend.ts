@@ -20,6 +20,23 @@ import { validSeedTimeDelay } from '../lib/seedConfig';
 // SPEC-08: 固定策略直接回显输入，动态策略只显示夹具或已有响应，不在浏览器估算。
 const displayDelay = (delay: HuntDelay): HuntDelay => ({ ...delay, nextEstimate: delay.strategy === 'fixed' ? delay.base : delay.nextEstimate });
 
+// SPEC-09/9C：先检查整批对象，再改动样例配置和推送估算。未提供列表与显式空列表仍按原语义区分。
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function checkDelayUpdates(p: Record<string, unknown>, saving: boolean) {
+  const policy = (value: unknown) => isObject(value) && typeof value.strategy === 'string'
+    && [value.base, value.nextEstimate, value.window].every(Number.isInteger);
+  const update = (value: unknown) => isObject(value) && Number.isInteger(value.species)
+    && typeof value.starter === 'boolean' && policy(value.delay);
+  if (('delayUpdate' in p && (!saving || 'config' in p || 'delayUpdates' in p || 'starterDelayUpdates' in p || !update(p.delayUpdate)))
+    || ('delayUpdates' in p && (!Array.isArray(p.delayUpdates) || !p.delayUpdates.every(update)))
+    || ('starterDelayUpdates' in p && (!isObject(p.starterDelayUpdates) || !Object.values(p.starterDelayUpdates).every(policy)))) {
+    throw new Error('定点 Delay 更新格式无效，原配置未修改。');
+  }
+}
+
 // SPEC-22/9C：起点是字符串，轮次是带 kind 的对象。不能把位置数组或对象形式的起点交给回放。
 function checkRunOptions(config: HuntConfig | TidConfig, allowCorrection: boolean) {
   const start = config.start;
@@ -455,9 +472,21 @@ export class SampleBackend implements Backend {
   // ───────────── 请求 ─────────────
   async request<K extends keyof Commands>(cmd: K, payload: Commands[K]['req']): Promise<Commands[K]['res']> {
     // SPEC-9C：与宿主一样在请求分发前拒绝位置数组，避免误写样例配置或删除历史。
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('请求参数必须是对象。');
+    if (!isObject(payload)) throw new Error('请求参数必须是对象。');
     const p = payload as never as Record<string, any>;
     const r = (v: unknown) => v as Commands[K]['res'];
+    if (cmd === 'hunt.saveConfig' || cmd === 'hunt.preflight' || cmd === 'hunt.start') {
+      checkDelayUpdates(p, cmd === 'hunt.saveConfig');
+    }
+    // SPEC-03/15/27/30：样例也要在创建草稿、试匹配及写入前拦截数组，避免先改变页面再抛错。
+    if (((cmd === 'config.captureTemplate' || cmd === 'labels.captureTemplate' || cmd === 'ocr.setRegion') && !isObject(p.rect))
+      || (cmd === 'config.previewRoi' && !p.clear && !isObject(p.roi))
+      || ((cmd === 'config.saveSeed' || cmd === 'labels.save') && p.mode !== 'create' && p.mode !== 'update')
+      || (cmd === 'config.saveSeed' && (!isObject(p.config) || !isObject(p.config.roi)
+        || (p.config.advanced !== undefined && !isObject(p.config.advanced)) || isObject(p.config.kind)))
+      || ((cmd === 'labels.test' || cmd === 'labels.save') && (!isObject(p.label) || !isObject(p.label.range) || !isObject(p.label.target)))) {
+      throw new Error('配置对象或选项格式无效，原配置未修改。');
+    }
     // SPEC-22：样例已有预置配置，和正式网关一样在保存、预检、启动前拒绝缺字段的草稿。
     if (cmd === 'tid.saveConfig' || cmd === 'tid.preflight' || cmd === 'tid.start') {
       const fields = ['targets', 'seedConfigId', 'range', 'delay', 'start', 'loop', 'scripts'] as const;
@@ -1526,6 +1555,10 @@ export class SampleBackend implements Backend {
 
   // ───────────── 定点数据（离线） ─────────────
   private staticGenerate(q: Commands['static.generate']['req']['query']) {
+    // SPEC-21：独立表查询与档案是具名对象，档案版本不能从嵌套对象推断。
+    if (!isObject(q) || (q.profile !== undefined && (!isObject(q.profile) || isObject(q.profile.version)))) {
+      throw new Error('定点查询或档案格式无效。');
+    }
     const issue = filterIssue([q.filter, ...(q.groups ?? [])]);
     if (issue) throw new Error(issue);
     const jobId = 'J' + rid();

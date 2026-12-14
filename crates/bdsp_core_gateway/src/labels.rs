@@ -122,6 +122,10 @@ impl CoreGateway {
         command: &str,
         payload: Value,
     ) -> Result<Value, GatewayError> {
+        // SPEC-30/9C：试匹配和保存要解释同一个具名标签。错误几何参数不能占用草稿或触发改名。
+        if matches!(command, "labels.test" | "labels.save") {
+            crate::gateway::check_object(&payload["label"], &["range", "target"], &[])?;
+        }
         match command {
             "labels.list" => {
                 let _files = self.labels.lock_files();
@@ -146,6 +150,7 @@ impl CoreGateway {
                 encode(labels)
             }
             "labels.captureTemplate" => {
+                crate::gateway::check_object(&payload, &["rect"], &[])?;
                 let request: CaptureRequest = decode(payload)?;
                 let frame = self.label_frame(request.frame)?;
                 let image = crop_template_pixels(&frame, request.rect)?;
@@ -172,7 +177,10 @@ impl CoreGateway {
                 result.elapsed_ms = started.elapsed().as_millis() as u64;
                 encode(result)
             }
-            "labels.save" => self.save_label(decode(payload)?),
+            "labels.save" => {
+                crate::gateway::check_object(&payload, &[], &["mode"])?;
+                self.save_label(decode(payload)?)
+            }
             "labels.delete" => {
                 let request: NameRequest = decode(payload)?;
                 validate_name(&request.name)?;

@@ -129,3 +129,53 @@ it('预检、保存、启动和独立定点在读取坏条件前给出原因', a
     expect(backend.hunt).toEqual(saved);
   }
 });
+
+// SPEC-09/9C：数组里的首项可能合法，后项损坏也必须整批拒绝，不能发出估算事件。
+it('预览在保存、预检和启动前检查具名 Delay 更新及单项混用', async () => {
+  const backend = new SampleBackend();
+  const config = structuredClone(backend.hunt);
+  const delay = { ...config.delay, strategy: 'fixed' as const, base: 74, nextEstimate: 74 };
+  const update = { species: 387, starter: true, delay };
+  const events: string[] = [];
+  backend.subscribe((event) => events.push(event.type));
+  for (const bad of [
+    { delayUpdate: [387, true, delay] }, { delayUpdate: update, config }, { config, delayUpdates: null },
+    { config, delayUpdates: [update, [390, true, delay]] }, { config, delayUpdates: [{ ...update, delay: [] }] },
+    { config, starterDelayUpdates: { 390: ['fixed', 74, 74, 5] } },
+  ]) {
+    for (const cmd of ['hunt.saveConfig', 'hunt.preflight', 'hunt.start'] as const) {
+      await expect(backend.request(cmd, bad as never)).rejects.toThrow('原配置未修改');
+      expect(backend.hunt).toEqual(config);
+    }
+  }
+  expect(events).not.toContain('delay.estimate');
+  expect(events).not.toContain('run.preparing');
+  await backend.request('hunt.saveConfig', { delayUpdate: update });
+  expect(backend.hunt.starterDelaysBySpecies?.[387]?.base).toBe(74);
+});
+
+// SPEC-03/15/21/27/30：结构不合法时不能先写样例对象、记录草稿或进入图像匹配。
+it('预览拒绝数组代替源像素框、标签、Seed 设置与静态档案', async () => {
+  const backend = new SampleBackend();
+  const seeds = structuredClone(backend.seedConfigs);
+  const regions = structuredClone(backend.ocrRegions);
+  const tuple = [0, 0, 2, 2];
+  const seed = seeds[0];
+  const frame = { frameId: 1, configId: seed.id };
+  const label = { name: '位置数组', method: 107, range: tuple, target: seed.roi, text: '宝可梦' };
+  for (const [cmd, bad] of [
+    ['ocr.setRegion', { id: 'hp', rect: tuple }], ['config.captureTemplate', { ...frame, rect: tuple }],
+    ['config.previewRoi', { ...frame, roi: tuple, threshold: 0.8 }],
+    ['config.saveSeed', { mode: 'update', config: { ...seed, roi: tuple } }],
+    ['config.saveSeed', { mode: { update: null }, config: seed }],
+    ['config.saveSeed', { mode: 'update', config: { ...seed, advanced: [] } }],
+    ['labels.captureTemplate', { ...frame, rect: tuple }], ['labels.save', { mode: 'create', label }],
+    ['labels.test', { ...frame, label }], ['static.generate', { query: { filter: {}, profile: ['BD', 1, 2] } }],
+    ['static.savePreset', { name: '位置数组', filter: {}, groups: [tuple] }],
+  ] as const) {
+    await expect(backend.request(cmd, bad as never)).rejects.toThrow();
+    expect(backend.ocrRegions).toEqual(regions);
+    expect(backend.seedConfigs).toEqual(seeds);
+  }
+  expect(await backend.request('static.presets', {})).toEqual([]);
+});

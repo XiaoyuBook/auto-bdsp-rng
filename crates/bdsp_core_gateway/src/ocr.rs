@@ -93,6 +93,8 @@ impl CoreGateway {
         match command {
             "ocr.regions" => self.ocr_region_list(),
             "ocr.setRegion" => {
+                // SPEC-27/9C：先确认是具名源像素矩形，错误请求不能改写其它已经校准的框。
+                crate::gateway::check_object(&payload, &["rect"], &[])?;
                 let request: SetRequest = decode(payload)?;
                 let frame = self.ocr_frame(request.frame)?;
                 self.write_region(

@@ -242,3 +242,64 @@ fn text_label_returns_raw_ocr_and_script_score() {
     assert!(reading.get("at").is_none());
     core.shutdown_drain().unwrap();
 }
+
+#[test]
+fn named_label_geometry_preserves_the_saved_object_on_bad_input() {
+    // SPEC-30/9C：107 文字标签无需图片。错误的标签、搜索范围或目标框不能借改名覆盖原标签。
+    let dir = tempfile::tempdir().unwrap();
+    let core =
+        CoreGateway::new(GatewayOptions::new(dir.path(), dir.path().join("script"))).unwrap();
+    let source = publish(&core, 7, vec![50; 60]);
+    let rect = json!({"x":1,"y":1,"w":2,"h":2});
+    let tuple = json!([1, 1, 2, 2]);
+    let label = json!({"name":"对白","method":107,"text":"宝可梦","range":rect,"target":rect});
+    request(&core, "labels.save", json!({"label":label,"mode":"create"}));
+    let file = dir.path().join("script-overrides/ImgLabel/对白.IL");
+    let bytes = fs::read(&file).unwrap();
+    let mut invalid = vec![];
+    for (key, bad) in [
+        ("label", json!(["对白", 107, rect, rect, "错误", null])),
+        (
+            "range",
+            json!({"name":"对白","method":107,"text":"错误","range":tuple,"target":rect}),
+        ),
+        (
+            "target",
+            json!({"name":"对白","method":107,"text":"错误","range":rect,"target":tuple}),
+        ),
+    ] {
+        for (command, payload) in [
+            (
+                "labels.test",
+                json!({"label":bad,"frameId":7,"sourceId":source}),
+            ),
+            ("labels.save", json!({"label":bad,"mode":"update"})),
+        ] {
+            if !core
+                .request(command, payload)
+                .is_err_and(|e| e.code.as_deref() == Some("INVALID_PAYLOAD"))
+            {
+                invalid.push((key, command));
+            }
+        }
+    }
+    if !core
+        .request(
+            "labels.captureTemplate",
+            json!({"frameId":7,"sourceId":source,"rect":tuple}),
+        )
+        .is_err_and(|e| e.code.as_deref() == Some("INVALID_PAYLOAD"))
+    {
+        invalid.push(("rect", "labels.captureTemplate"));
+    }
+    // SPEC-30/9C：不能把带 update 键的任意对象当成明确的覆盖方式。
+    if !core
+        .request("labels.save", json!({"label":label,"mode":{"update":null}}))
+        .is_err_and(|e| e.code.as_deref() == Some("INVALID_PAYLOAD"))
+    {
+        invalid.push(("mode", "labels.save"));
+    }
+    assert!(invalid.is_empty(), "误收位置数组或枚举对象：{invalid:?}");
+    assert_eq!(fs::read(file).unwrap(), bytes);
+    assert_eq!(request(&core, "labels.list", json!({})), json!([label]));
+}
