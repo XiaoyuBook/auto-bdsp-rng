@@ -176,6 +176,7 @@ flowchart TD
 - **外观偏好** `zoomFactor`、窗口尺寸位置、`previewAlwaysOnTop`、`monitorCollapsed`、`monitorWidth` 由 `tauri-shell/` 持久化。
 - **薄系统桥接（`ShellBridge`）与宿主窄接口注入**：原生保存路径选择框 `pickSavePath`（导出大表前先选路径）、系统剪贴板文本写入、打开外部目录/链接、自更新安装器，并向 `notifier` 注入 Windows 原生 `ToastSink` 与 DPAPI `SecretCipher` 实现；
 - **预览协议** `bdsp-preview://` 提供 `live/<generation>?after=<frameSeq>`、`frame/<generation>/<frameId>`、`pinned/<generation>/<frameId>` 和 `draft/<draftId>`。实时预览的 `after` 可选，传上次收到的序号且源帧未更新时返回 204。按键取图和定格使用原始分辨率。已保存搜图标签的 PNG 随标签响应返回，避免占用视频预览请求名额。首条真机链路验证 WebView2 能持续刷新、读者退出能停止编码、换源后旧帧失效。`Arc<RawFrame>` 的共享范围是进程内读者，WebView 展示另计编码与传输耗时。
+- 正式宿主在构建网关前独占数据目录内的 `.bdsp-host.lock`，直到进程退出。这样同一个目录只有一套配置和样本仓库，两个进程不能用旧快照覆盖对方的事务。排空失败保留句柄，进程异常退出由系统释放。
 - 主窗在正常关闭时原子保存正常窗口位置、尺寸及 DPI。显示器变化时按当前工作区恢复。手柄映射沿用数据目录文件 `controller-keymap.json`。宿主校验动作和键位后原子保存，将新映射同步到已安装的钩子。
 - `live` 在交付 JPEG 时保留本代最近 12 张原帧。`X-Frame-Key` 是编辑接口使用的十进制帧号。`X-Frame-Seq` 用于显示排序。换源后，两种标识都须与新代匹配。
 - **Windows 手柄键盘输入**：

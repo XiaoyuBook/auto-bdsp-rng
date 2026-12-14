@@ -19,7 +19,9 @@ pub fn run(context: tauri::Context<Wry>) -> tauri::Result<()> {
         let startup = StartupOptions::from_process()?;
         let data_root = startup.data_root(&app.path().app_data_dir()?);
         let resources = app.path().resource_dir().ok();
-        let mut options = startup.gateway_options(data_root.clone(), resources.as_deref())?;
+        // SPEC-09/9C：网关读取首份配置前取得目录独占权，关窗排空失败时也必须继续持有。
+        let (mut options, data_lock) =
+            startup.gateway_options(data_root.clone(), resources.as_deref())?;
         options.host = Arc::new(WindowsGatewayPorts::new(app.handle().clone()));
         let gateway = Arc::new(bdsp_core_gateway::CoreGateway::new(options)?);
         let host = app.state::<HostState>();
@@ -27,6 +29,7 @@ pub fn run(context: tauri::Context<Wry>) -> tauri::Result<()> {
         host.attach_gateway(gateway.clone());
         host.forward_events(app.handle().clone(), &gateway)?;
         app.manage(ProtocolState::from_gateway(gateway));
+        app.manage(data_lock);
         Ok(())
     })
 }
@@ -38,7 +41,8 @@ pub fn run_with_setup(
     context: tauri::Context<Wry>,
     setup: impl FnOnce(&mut tauri::App<Wry>) -> Result<(), Box<dyn std::error::Error>> + Send + 'static,
 ) -> tauri::Result<()> {
-    use host::{host_commands, protocol, windows};
+    use host::{host_commands, protocol, startup::DataRootError, windows};
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -52,8 +56,25 @@ pub fn run_with_setup(
             host_commands::host_snapshot,
         ])
         .setup(move |app| {
-            app.wry_plugin(host::device_keyboard::DeviceKeyboard::new(app.handle().clone()));
-            setup(app)?;
+            app.wry_plugin(host::device_keyboard::DeviceKeyboard::new(
+                app.handle().clone(),
+            ));
+            if let Err(error) = setup(app) {
+                // SPEC-9C：只拦截数据目录错误，不进入演示分支，也不在事件循环线程阻塞等待提示框。
+                let error = error.downcast::<DataRootError>()?;
+                let handle = app.handle().clone();
+                error.show(
+                    |text, closed| {
+                        app.dialog()
+                            .message(text)
+                            .title("Auto BDSP RNG 无法启动")
+                            .kind(MessageDialogKind::Error)
+                            .show(closed);
+                    },
+                    move |code| handle.exit(code),
+                );
+                return Ok(());
+            }
             if let Some(coordinator) = app.try_state::<host::updater::UpdateCoordinator>() {
                 app.state::<host_commands::HostState>()
                     .attach_updater(coordinator.inner().clone());

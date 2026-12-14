@@ -3,11 +3,15 @@
 use std::{
     env,
     ffi::{OsStr, OsString},
+    fmt,
+    fs::{self, File},
     io,
+    os::windows::fs::OpenOptionsExt,
     path::{self, Path, PathBuf},
 };
 
 use bdsp_core_gateway::{GatewayOptions, SyntheticOptions};
+use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
 
 const SYNTHETIC_ENV: &str = "AUTO_BDSP_SYNTHETIC";
 const SCENARIO_ENV: &str = "AUTO_BDSP_SYNTHETIC_SCENARIO";
@@ -15,6 +19,45 @@ const REPLAY_ENV: &str = "AUTO_BDSP_REPLAY_MANIFEST";
 const DATA_ENV: &str = "AUTO_BDSP_DATA_DIR";
 
 pub type StartupError = io::Error;
+
+/// SPEC-09/9C：同一数据目录只能有一组写入者。宿主保留句柄，正常关闭或异常退出均由系统释放。
+pub(crate) struct DataRootLock {
+    _file: File,
+}
+
+#[derive(Debug)]
+pub(crate) struct DataRootError {
+    path: PathBuf,
+    cause: io::Error,
+}
+
+impl fmt::Display for DataRootError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.cause.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) {
+            writeln!(f, "数据目录已被占用，请先关闭使用此目录的程序。")?;
+        } else {
+            writeln!(f, "无法使用数据目录，请检查路径与写入权限。{}", self.cause)?;
+        }
+        write!(
+            f,
+            "{}\n\n也可以用 --data-dir 指定另一个数据目录。",
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for DataRootError {}
+
+impl DataRootError {
+    /// SPEC-9C：主窗尚未创建，改用原生对话框。只有玩家关闭提示后才让本次启动以非零状态退出。
+    pub(crate) fn show(
+        &self,
+        dialog: impl FnOnce(String, Box<dyn FnOnce(bool) + Send>),
+        exit: impl FnOnce(i32) + Send + 'static,
+    ) {
+        dialog(self.to_string(), Box::new(move |_| exit(1)));
+    }
+}
 
 pub struct StartupOptions {
     synthetic: SyntheticOptions,
@@ -80,13 +123,13 @@ impl StartupOptions {
             .unwrap_or_else(|| default_app_data_dir.to_path_buf())
     }
 
-    /// 使用已解析的可写数据目录组装网关参数。资源目录中的脚本和旧配置只读。
-    /// 按资源目录、EXE 旁、源码根目录的顺序分别查找两类资源。脚本缺失时返回错误。
+    /// 按资源目录、EXE 旁、源码根目录的顺序查找只读资源，再独占实际的可写数据目录。
+    /// 脚本缺失或无法独占时立即报错。调用方须将返回的句柄保留到正式宿主退出。
     pub fn gateway_options(
         &self,
         data_root: PathBuf,
         resource_dir: Option<&Path>,
-    ) -> Result<GatewayOptions, StartupError> {
+    ) -> Result<(GatewayOptions, DataRootLock), Box<dyn std::error::Error>> {
         let exe = env::current_exe()?;
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent();
         let mut options = self.gateway_options_from_roots(
@@ -97,7 +140,23 @@ impl StartupOptions {
                 .chain(workspace),
         )?;
         options.resource_dir = resource_dir.map(Path::to_path_buf);
-        Ok(options)
+        // SPEC-09/9C：原子替换只能发布完整文件，两个进程仍会用旧快照覆盖另一方的策略或样本。
+        // share_mode(0) 让 Windows 按文件身份拒绝第二个句柄及改名替换。只认占用状态，不删旧锁文件。
+        let root = &options.config_dir;
+        let file = fs::create_dir_all(root)
+            .and_then(|()| {
+                File::options()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .share_mode(0)
+                    .open(root.join(".bdsp-host.lock"))
+            })
+            .map_err(|cause| DataRootError {
+                path: root.clone(),
+                cause,
+            })?;
+        Ok((options, DataRootLock { _file: file }))
     }
 
     fn gateway_options_from_roots<'a>(
@@ -148,7 +207,6 @@ fn invalid_input(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     #[test]
     fn cli_overrides_environment_per_option() -> io::Result<()> {
@@ -203,6 +261,111 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn same_data_root_rejects_competing_writers_until_the_host_closes() {
+        // SPEC-09/9C：两个网关都读到普通 68、托管 69 后，后提交的普通 70 会把已提交的托管 71 回滚。
+        // 共用目录的正式启动必须先拿到写入权。环境变量与命令行指向同一目录时也不能绕过。
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("玩家 数据");
+        fs::create_dir(temp.path().join("script")).unwrap();
+        let defaults = StartupOptions::parse([], |_| None).unwrap();
+        let via_env =
+            StartupOptions::parse([], |key| (key == DATA_ENV).then(|| data.clone().into()))
+                .unwrap();
+        let via_cli = StartupOptions::parse(
+            [OsString::from("--data-dir"), data.join(".").into()],
+            |_| None,
+        )
+        .unwrap();
+        let open = |startup: &StartupOptions, fallback: &Path| {
+            startup.gateway_options(startup.data_root(fallback), Some(temp.path()))
+        };
+        let first = open(&defaults, &data).unwrap();
+        for (other, confirm) in [(&via_env, true), (&via_cli, false)] {
+            let err = open(other, temp.path())
+                .err()
+                .expect("第二个写入者仍可覆盖旧快照")
+                .downcast::<DataRootError>()
+                .unwrap();
+            // 只注入提示框关闭回调，不启动主窗、真实设备或通知。确定和关窗均不能提前退出。
+            let (send, exit) = std::sync::mpsc::channel();
+            err.show(
+                |text, closed| {
+                    assert!(text.contains("已被占用"));
+                    assert!(text.contains("--data-dir"));
+                    assert!(text.contains("玩家 数据"));
+                    assert!(exit.try_recv().is_err());
+                    closed(confirm);
+                },
+                move |code| send.send(code).unwrap(),
+            );
+            assert_eq!(exit.try_recv(), Ok(1));
+        }
+        let _other_data = open(&defaults, &temp.path().join("独立数据")).unwrap();
+        drop(first);
+        let _reopened = open(&via_env, temp.path()).unwrap();
+    }
+
+    #[test]
+    fn data_root_lock_is_cross_process_and_released_without_running_destructors() {
+        // SPEC-9C：子进程只准备网关参数，不连接设备。直接退出跳过 Rust 析构，模拟异常终止。
+        const CHILD: &str = "BDSP_TEST_DATA_ROOT_CHILD";
+        let options = StartupOptions::parse([], |_| None).unwrap();
+        if let Some(root) = env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let result = options.gateway_options(root.join("data"), Some(&root));
+            match result {
+                Ok(_owner) => std::process::exit(23),
+                Err(err) if err.is::<DataRootError>() && err.to_string().contains("已被占用") =>
+                {
+                    std::process::exit(24);
+                }
+                Err(err) => panic!("未预期的启动失败：{err}"),
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("script")).unwrap();
+        let data = temp.path().join("data");
+        let child = || {
+            std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        "host::startup::tests::",
+                        "data_root_lock_is_cross_process_and_released_without_running_destructors"
+                    ),
+                ])
+                .env(CHILD, temp.path())
+                .status()
+                .unwrap()
+                .code()
+        };
+        let owner = options
+            .gateway_options(data.clone(), Some(temp.path()))
+            .unwrap();
+        assert_eq!(child(), Some(24));
+        drop(owner);
+        assert_eq!(child(), Some(23));
+        let _recovered = options.gateway_options(data, Some(temp.path())).unwrap();
+    }
+
+    #[test]
+    fn invalid_data_root_is_not_reported_as_another_writer() {
+        // SPEC-9C：路径错误同样无法安全读写，但不能误导玩家去关闭另一个程序或覆盖原文件。
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("script")).unwrap();
+        let file = temp.path().join("existing");
+        fs::write(&file, b"keep").unwrap();
+        let err = StartupOptions::parse([], |_| None)
+            .unwrap()
+            .gateway_options(file.clone(), Some(temp.path()))
+            .err()
+            .unwrap();
+        assert!(err.is::<DataRootError>());
+        assert!(!err.to_string().contains("已被占用"));
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
     }
 
     #[test]
