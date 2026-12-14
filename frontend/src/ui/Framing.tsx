@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PreviewFrame, Rect } from '../contract/types';
 import { api, applyEyeCanvas, cancelEyeCanvas, getState, patchFraming, setUi, useStore } from '../store';
-import { VideoStage, type StageHandle } from './VideoStage';
+import { VideoStage, type StageFocus, type StageHandle } from './VideoStage';
 import { I, Spinner } from './icons';
 import { NumInput } from './common';
 import { coverage } from '../lib/geometry';
@@ -26,6 +26,7 @@ export function FramingWorkspace({ onCollapse }: { onCollapse?: () => void }) {
   const [capturingStill, setCapturingStill] = useState(false);
   const [cursor, setCursor] = useState<Pt | null>(null);
   const [zoom, setZoom] = useState(1);
+  const [focus, setFocus] = useState<StageFocus>();
   const [busy, setBusy] = useState(false);
   const [tplPending, setTplPending] = useState(false);
   const [captureError, setCaptureError] = useState('');
@@ -66,15 +67,8 @@ export function FramingWorkspace({ onCollapse }: { onCollapse?: () => void }) {
     } finally {
       if (op === snapOp.current) {
         setCapturingStill(false);
-        if (autoFocus) {
-          window.setTimeout(() => {
-            if (autoFocus.roi.w > 0 && autoFocus.roi.h > 0) {
-              stage.current?.zoomTo(autoFocus.roi, autoFocus.mode === 'template' ? 0.6 : 0.9);
-            } else {
-              stage.current?.fit();
-            }
-          }, 40);
-        }
+        // SPEC-15：只有当前抓拍可以请求聚焦。正常重拍保留玩家视角，首帧尺寸由画布自己等待。
+        if (autoFocus) setFocus({ rect: autoFocus.roi, pad: autoFocus.mode === 'template' ? 0.6 : 0.9 });
       }
     }
   };
@@ -255,6 +249,7 @@ export function FramingWorkspace({ onCollapse }: { onCollapse?: () => void }) {
           <VideoStage
             ref={stage}
             frame={still}
+            focus={focus}
             sourceWidth={sw}
             sourceHeight={sh}
             interactive={!busy && !sourceLost}

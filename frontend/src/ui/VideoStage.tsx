@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import type { PreviewFrame, Rect } from '../contract/types';
 import { clampPan, fitContain, hitHandle, moveRect, rectFromPoints, rectToScreen, resizeRect, toSource, zoomAt, type Handle, type Pt, type View } from '../lib/geometry';
 
@@ -29,7 +29,12 @@ export interface StageHandle {
   screenOf(p: Pt): Pt | null;
 }
 
+/** 一次聚焦请求。rect 用源像素，pad 是每侧留白相对该边的比例。空矩形适配全图。 */
+export interface StageFocus { rect: Rect; pad: number }
+
 interface Props {
+  /** 新对象触发一次聚焦。画布尚无尺寸时只保留最新请求，编辑和手动缩放期间保持引用不变。 */
+  focus?: StageFocus;
   frame: PreviewFrame | null;
   /** 源画面分辨率（首帧 PNG 到达前也可用于适配与流定位） */
   sourceWidth?: number;
@@ -55,7 +60,7 @@ type DecodedFrame = { frame: PreviewFrame; image: HTMLImageElement };
 const CURSORS: Record<string, string> = { n: 'ns-resize', s: 'ns-resize', e: 'ew-resize', w: 'ew-resize', ne: 'nesw-resize', sw: 'nesw-resize', nw: 'nwse-resize', se: 'nwse-resize', move: 'move' };
 
 export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
-  { frame, sourceWidth, sourceHeight, rects, drawable, onRectChange, onRectStart, onRectCancel, onCursor, onViewChange, interactive = true, dim, children, className, ariaLabel },
+  { frame, focus, sourceWidth, sourceHeight, rects, drawable, onRectChange, onRectStart, onRectCancel, onCursor, onViewChange, interactive = true, dim, children, className, ariaLabel },
   ref,
 ) {
   const wrap = useRef<HTMLDivElement>(null);
@@ -107,11 +112,25 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     return () => ro.disconnect();
   }, []);
 
-  // 窗口尺寸变化：适配模式下重新适配；放大模式下保持视口中心对应的源像素不变
-  useEffect(() => {
+  // 自动聚焦与手动「选框」共用源像素换算，靠边时限制平移，避免露出画面外的空白。
+  function focusedView(r: Rect, pad: number): View {
+    const scale = Math.min(size.w / (r.w * (1 + pad * 2)), size.h / (r.h * (1 + pad * 2)), 24);
+    const s = Math.max(fitContain(sw, sh, size.w, size.h).scale, scale);
+    return { scale: s, ox: size.w / 2 - (r.x + r.w / 2) * s, oy: size.h / 2 - (r.y + r.h / 2) * s };
+  }
+
+  const prevSize = useRef(size);
+  const appliedFocus = useRef<StageFocus>();
+  // SPEC-15/27：先提交视图和对应尺寸，再开放指针与缩放操作。否则首帧聚焦后还会按旧的
+  // 零尺寸平移半幅。后续调整窗口只保持当前中心的源像素，不重复执行已消费的聚焦请求。
+  useLayoutEffect(() => {
     if (!size.w || !size.h) return;
     const v = view.current;
-    if (!v || isFit.current) {
+    const requested = focus && focus !== appliedFocus.current;
+    if (requested && focus.rect.w > 0 && focus.rect.h > 0) {
+      view.current = clampPan(focusedView(focus.rect, focus.pad), sw, sh, size.w, size.h);
+      isFit.current = false;
+    } else if (!v || isFit.current || requested) {
       view.current = fitContain(sw, sh, size.w, size.h);
       isFit.current = true;
     } else {
@@ -120,12 +139,12 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
       const scale = Math.max(minScale, v.scale);
       view.current = clampPan({ scale, ox: size.w / 2 - c.x * scale, oy: size.h / 2 - c.y * scale }, sw, sh, size.w, size.h);
     }
+    appliedFocus.current = focus;
     prevSize.current = size;
     onViewChange?.(view.current, isFit.current);
     // 由下方绘制 effect 使用更新后的视图，避免同一尺寸提交重复绘制。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [size.w, size.h, sw, sh]);
-  const prevSize = useRef(size);
+  }, [size.w, size.h, sw, sh, focus]);
 
   // 同源的新图在 image.onload 后再绘制，避免更换 URL 时先重画上一帧。
   const hasFrame = frame !== null;
@@ -258,7 +277,7 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     }
   }, [size.w, size.h, hasFrame, frameSource, sw, sh, dim, interactive]);
 
-  useEffect(draw, [draw, imgReady, rects]);
+  useEffect(draw, [draw, imgReady, rects, focus]);
 
   const local = (e: { clientX: number; clientY: number }): Pt => {
     const b = wrap.current!.getBoundingClientRect();
@@ -279,10 +298,7 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     },
     zoomTo(r: Rect, pad = 0.6) {
       if (!size.w) return;
-      const scale = Math.min(size.w / (r.w * (1 + pad * 2)), size.h / (r.h * (1 + pad * 2)), 24);
-      const minScale = fitContain(sw, sh, size.w, size.h).scale;
-      const s = Math.max(minScale, scale);
-      setView({ scale: s, ox: size.w / 2 - (r.x + r.w / 2) * s, oy: size.h / 2 - (r.y + r.h / 2) * s });
+      setView(focusedView(r, pad));
     },
     zoomBy(f: number) {
       const v = view.current;

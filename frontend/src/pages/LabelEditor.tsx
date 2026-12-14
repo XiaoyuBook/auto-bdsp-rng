@@ -7,7 +7,7 @@ import type { ImageLabel, LabelTestResult, PreviewFrame, Rect, TemplateDraft } f
 import { api, navigate, setUi, toast, useStore } from '../store';
 import { I, Spinner } from '../ui/icons';
 import { Modal, NumInput, Seg } from '../ui/common';
-import { VideoStage, type StageHandle, type StageRect } from '../ui/VideoStage';
+import { VideoStage, type StageFocus, type StageHandle, type StageRect } from '../ui/VideoStage';
 import { copyText, rectText } from '../lib/format';
 import { errorText, frameError, frameIdentity } from '../lib/frames';
 import { LABEL_METHODS, OCR_METHOD, contains, emptyLabel, labelDirty, labelProblems, methodInfo, nameProblem, padRange } from '../lib/labels';
@@ -43,6 +43,7 @@ export function LabelPage() {
   const [pendingSelect, setPendingSelect] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const stage = useRef<StageHandle>(null);
+  const [focus, setFocus] = useState<StageFocus>();
   const pin = useRef<Promise<void> | null>(null);
   const operation = useRef(false);
 
@@ -85,7 +86,8 @@ export function LabelPage() {
     setLive(null);
     setError('');
     setMode('target');
-    if (label && hasArea(label.range)) requestAnimationFrame(() => stage.current?.zoomTo(label.range, 0.8));
+    // 选择可能早于首个非零画布尺寸。只保留最后一次选择，新建空标签取消待聚焦的旧范围。
+    setFocus(label && hasArea(label.range) ? { rect: label.range, pad: 0.8 } : undefined);
   };
   const select = (name: string) => {
     if (busy || name === sel) return;
@@ -195,7 +197,7 @@ export function LabelPage() {
       <div className="label-workspace">
         {/* ── 画面 ── */}
         <div className="card label-stage">
-          <VideoStage ref={stage} frame={frame} sourceWidth={video.sourceWidth} sourceHeight={video.sourceHeight}
+          <VideoStage ref={stage} focus={focus} frame={frame} sourceWidth={video.sourceWidth} sourceHeight={video.sourceHeight}
             rects={rects} drawable={!!edit && !busy} interactive={!!edit}
             onRectStart={(origin) => {
               const pending = api().request('devices.pinFrame', frameIdentity(origin));

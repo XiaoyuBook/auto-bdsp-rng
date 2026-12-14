@@ -235,6 +235,50 @@ for (const [scene, label] of [['waiting', '启动撞闪脚本'], ['tid', '运行
 }
 
 // ─────────────── 5. 视频缩放后的框选精度 ───────────────
+// SPEC-15：首帧到达时监看栏可能仍无可用尺寸。让浏览器先在隐藏画布上完成抓拍，
+// 再恢复布局，核对实际绘图和中心。旧版用固定延时聚焦，偶尔会丢掉请求或偏移半幅。
+{
+  const p = await open('setup');
+  const hidden = await p.addStyleTag({ content: '[data-testid=framing] .stage { display: none !important }' });
+  await p.click('[data-testid=seed-config-edit]');
+  await p.click('[data-testid=open-roi]');
+  await p.getByTestId('framing-retake').waitFor();
+  await p.waitForFunction(() => !document.querySelector('[data-testid=framing-retake]').disabled && !!window.__framingStage?.current);
+  // 让旧的 40ms 聚焦回调有机会在尺寸为零时执行。恢复布局后只按实际渲染结果同步。
+  await p.waitForTimeout(100);
+  await hidden.evaluate((e) => e.remove());
+  await p.waitForFunction(() => !!window.__framingStage?.current?.displayedFrame());
+  check('延后显示的眼睛画布按原始 ROI 放大并居中', await p.evaluate(roiFocused), JSON.stringify(await p.evaluate(() => window.__framingStage.current.view())));
+  await p.getByTestId('framing-cancel').click();
+  await p.getByTestId('seed-cancel').click();
+  // 搜图同用源像素画布。在隐藏时连选两个标签，显示后只应对最后一次选择聚焦。
+  const hideLabel = await p.addStyleTag({ content: '.label-stage .stage { display: none !important }' });
+  await p.evaluate(() => {
+    const draw = CanvasRenderingContext2D.prototype.drawImage;
+    CanvasRenderingContext2D.prototype.drawImage = function (img, ...args) {
+      if (this.canvas.closest('.label-stage') && args.length === 4) window.labelImage = args;
+      return draw.call(this, img, ...args);
+    };
+  });
+  await p.click('[data-nav=label]');
+  await p.getByRole('option', { name: /上吧嘴/ }).click();
+  await p.getByRole('option', { name: /站在艾姆利多面前/ }).click();
+  await p.waitForFunction(() => document.querySelector('#label-name')?.value === '站在艾姆利多面前');
+  await p.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await hideLabel.evaluate((e) => e.remove());
+  await p.waitForFunction(() => !!window.labelImage);
+  const label = await p.evaluate(() => {
+    const [x, y, width] = window.labelImage;
+    const c = document.querySelector('.label-stage canvas');
+    // 样例搜索范围 (872,305,177,105)，每侧留 80%，该范围未触及图像边界。
+    const scale = width / 1920;
+    return [Math.min(c.width - 177 * 2.6 * scale, c.height - 105 * 2.6 * scale),
+      x + 960.5 * scale - c.width / 2, y + 357.5 * scale - c.height / 2];
+  });
+  check('隐藏时换搜图标签，显示后按最后一次选择聚焦', label.every((v) => Math.abs(v) <= 1), JSON.stringify(label));
+  await p.context().close();
+}
+
 {
   const p = await open('setup');
   await p.waitForFunction(() => { const e = document.querySelector('[data-testid=seed-config-edit]'); return e instanceof HTMLButtonElement && !e.disabled; }, undefined, { timeout: 5000 });
@@ -245,6 +289,7 @@ for (const [scene, label] of [['waiting', '启动撞闪脚本'], ['tid', '运行
   await p.waitForFunction(() => (document.querySelector('[data-testid=framing] canvas')?.getBoundingClientRect().height ?? 0) > 100, undefined, { timeout: 30000 });
   await p.waitForFunction(() => Boolean(window.__framingStage?.current?.view?.()), undefined, { timeout: 30000 });
   await p.waitForFunction(roiFocused, undefined, { timeout: 5000 });
+  const initialView = await p.evaluate(() => window.__framingStage.current.view());
   const screenOf = (x, y) => p.evaluate(([x, y]) => window.__framingStage.current.screenOf({ x, y }), [x, y]);
   const roi = () => p.evaluate(() => window.__store.getState().framing.roi);
   const drag = async (a, b) => {
@@ -282,7 +327,12 @@ for (const [scene, label] of [['waiting', '启动撞闪脚本'], ['tid', '运行
   // 画面上的框仍压在同一批源像素上
   const tl = await screenOf(800, 380);
   const view = await p.evaluate(() => window.__framingStage.current.view());
-  check('854×480：选区框随画面缩放（屏幕位置按新比例换算）', tl && view.scale > 0, `scale=${view.scale.toFixed(3)}，ROI 左上角屏幕位置 (${tl.x.toFixed(1)}, ${tl.y.toFixed(1)})`);
+  // SPEC-15：放大模式缩窗保持源中心 (965,456)。新选区不会悄悄接管旧视角。
+  const bounds = await p.locator('[data-testid=framing] canvas').boundingBox();
+  check('854×480：缩窗保留中心源像素和缩放比例', tl && view.scale > 0 && view.scale === initialView.scale
+    && Math.abs(tl.x - (bounds.x + bounds.width / 2 + (800 - 965) * view.scale)) <= 1
+    && Math.abs(tl.y - (bounds.y + bounds.height / 2 + (380 - 456) * view.scale)) <= 1,
+    `scale=${view.scale.toFixed(3)}，ROI 左上角屏幕位置 (${tl.x.toFixed(1)}, ${tl.y.toFixed(1)})`);
   await shot(p, '05c-framing-854-fit');
   // 小窗下先放大到选区，再拖右下角微调，并用方向键移动 1px
   await p.click('[data-testid=zoom-sel]');
