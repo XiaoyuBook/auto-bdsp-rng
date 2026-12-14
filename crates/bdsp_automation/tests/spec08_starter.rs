@@ -21,6 +21,36 @@ fn nineteenth_tick_is_late_from_starter_adv_one() {
 }
 
 #[test]
+fn spec08_preparation_boundary_holds_for_each_monotonic_origin() {
+    // SPEC-08：测种 200 秒、目标 243、当前 201.170 秒时余量恰为 19.190 秒，必须跳过。
+    // 用整数微秒生成三个相邻时刻，避免参考值与被测逻辑复用浮点加法的舍入误差。
+    for origin_us in [
+        200_000_000_u64,
+        0,
+        123_456,
+        12_345_678,
+        65_536_000_000,
+        1_000_000_000_000,
+        10_000_000_000_000,
+    ] {
+        let measured = seed(STARTER_INITIAL_ADV, origin_us as f64 / 1_000_000.0);
+        for ticks in [21_u64, 20, 80, 1_000, 499_999_899] {
+            let target = (201 + 2 * ticks) as u32;
+            let boundary = origin_us + (ticks - 1) * 1_018_000 - 19_190_000;
+            for now_us in [boundary - 1, boundary, boundary + 1] {
+                let now = now_us as f64 / 1_000_000.0;
+                assert_eq!(
+                    starter_target_is_reachable(&measured, target, now),
+                    now_us < boundary,
+                    "测种 {origin_us}μs，目标 {target}，当前 {now_us}μs"
+                );
+                assert!(!starter_target_is_reachable(&measured, target + 1, now));
+            }
+        }
+    }
+}
+
+#[test]
 fn reachable_requires_correct_parity_and_strict_preparation_window() {
     for base in [1, 3, 13, 214] {
         for ticks in [20, 21, 80, 1_000] {

@@ -48,14 +48,16 @@ const CONFIRM: &str = "到达选择帧，确认目标精灵球";
 
 #[test]
 fn starter_countdown_blocks_buttons_after_sustained_video_outage() {
-    run(Case::VideoOutage, 0);
+    run(Case::VideoOutage, 0, 390);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
     OnTime,
     LateFirst,
+    LateSecond,
     LateCursor,
+    CancelSelection,
     SingleStaleBalls,
     VideoOutage,
 }
@@ -225,8 +227,12 @@ impl Timeline {
         let anchor_us = at_ms * 1_000 + (anchor / 2 - 1) * 1_018_000;
         let first_us = anchor_us + 11 * 1_018_000;
         let epoch = (first_us + 1_018_000) as f64 / 1_000_000.0;
-        // SPEC-08: Seed 已在 Adv=1，直到锚点只消费 anchor - 1 次 RNG。
-        let mut rng = Xorshift128::new(seed).advanced(anchor - 1 + 22 + 1 + 41);
+        // SPEC-08：Adv=1 只标记相位。归档 TimelineClock 在 11 拍之后分别调用启动与关菜单的 next，
+        // 两次都不显示为 Adv；再推进 41 帧、为两只宝可梦抽取初始入队时刻。
+        let mut rng = Xorshift128::new(seed).advanced(anchor - 1 + 22);
+        rng.next_u32();
+        rng.next_u32();
+        rng.advance(41);
         let mut next = [
             epoch + rng.rangefloat(3.0, 12.0) + 0.285,
             epoch + rng.rangefloat(3.0, 12.0) + 0.285,
@@ -272,7 +278,7 @@ struct Drive {
 struct ReplayClock {
     time: VirtualClock,
     case: Case,
-    preparation_elapsed_ms: u64,
+    preparation_elapsed_us: u64,
     waiting_for_result: std::sync::atomic::AtomicBool,
     drive: Mutex<Option<Drive>>,
 }
@@ -296,23 +302,31 @@ impl ReplayClock {
                         let timeline = d.timeline;
                         let jump = match d.phase.as_str() {
                             // SPEC-08: 从末眨时刻算 Adv=243 的 20.360 秒起点，精确压在准备边界两侧。
-                            "搜索目标候选" if self.preparation_elapsed_ms > 0 => {
-                                Some((d.measured_ms + self.preparation_elapsed_ms) * 1_000)
+                            "搜索目标候选" if self.preparation_elapsed_us > 0 => {
+                                Some(d.measured_ms * 1_000 + self.preparation_elapsed_us)
                             }
                             ANCHOR => timeline.map(|t| t.anchor_us),
                             FIRST => timeline.map(|t| {
                                 t.first_us
                                     + if self.case == Case::LateFirst {
-                                        151_000
+                                        150_001
                                     } else {
                                         150_000
                                     }
                             }),
+                            // SPEC-08：第二段真实归零含不足 1 微秒的尾数。向上取整后再等 150 ms，
+                            // 恰是第一个已超时的微秒，不得发出该次 A。
+                            SECOND if self.case == Case::LateSecond => {
+                                timeline.map(|t| t.second_us + 150_000)
+                            }
                             SECOND => timeline.map(|t| t.second_us),
                             POSITION if self.case == Case::LateCursor => {
                                 timeline.map(|t| t.select_us)
                             }
-                            SELECT => timeline.map(|t| t.select_us),
+                            // SPEC-08：取消用例将时钟停在定位后，等待真实 task.stop 收回输入权。
+                            SELECT if self.case != Case::CancelSelection => {
+                                timeline.map(|t| t.select_us)
+                            }
                             _ => None,
                         };
                         if d.phase == FIRST && self.case == Case::VideoOutage {
@@ -419,13 +433,13 @@ impl Clock for ReplayClock {
     }
 }
 
-fn run(case: Case, preparation_elapsed_ms: u64) {
+fn run(case: Case, preparation_elapsed_us: u64, species: u16) {
     let dir = FixtureDir::new(case);
     install_config(&dir.0);
     let clock = Arc::new(ReplayClock {
         time: VirtualClock::default(),
         case,
-        preparation_elapsed_ms,
+        preparation_elapsed_us,
         waiting_for_result: Default::default(),
         drive: Mutex::new(None),
     });
@@ -492,8 +506,8 @@ fn run(case: Case, preparation_elapsed_ms: u64) {
     let request = json!({
         "config": {
             "starterAuto": true, "start": "capture", "loop": {"kind": "once"},
-            "target": {"species": 390, "groups": [{"shiny": "any"}]}, "range": 400, "maxWait": 400,
-            "starterDelaysBySpecies": {"390": {"strategy": "fixed", "base": DELAY, "nextEstimate": DELAY, "window": 5}},
+            "target": {"species": species, "groups": [{"shiny": "any"}]}, "range": 400, "maxWait": 400,
+            "starterDelaysBySpecies": {(species.to_string()): {"strategy": "fixed", "base": DELAY, "nextEstimate": DELAY, "window": 5}},
 
         }
     });
@@ -510,6 +524,10 @@ fn run(case: Case, preparation_elapsed_ms: u64) {
             .event;
         if event["type"] == "run.stopped" {
             break event;
+        }
+        if case == Case::CancelSelection && event["label"] == SELECT {
+            core.request("task.stop", json!({"runId":start["runId"]}))
+                .unwrap();
         }
         if event["label"] == "读取撞闪结果" {
             clock
@@ -565,7 +583,7 @@ fn run(case: Case, preparation_elapsed_ms: u64) {
         .iter()
         .find(|e| e["type"] == "search.snapshot")
         .unwrap();
-    let expected_adv = if preparation_elapsed_ms < 1_170 {
+    let expected_adv = if preparation_elapsed_us < 1_170_000 {
         243
     } else {
         245
@@ -609,6 +627,14 @@ fn run(case: Case, preparation_elapsed_ms: u64) {
     match case {
         Case::VideoOutage => unreachable!("断流用例已断言终态与保护动作"),
         Case::OnTime => {
+            // SPEC-08：此组 40 眨在 108.268 秒交接。用归档脚本直接回放得到的微秒上取整值
+            // 校验驱动器本身，避免场景时钟与被测代码同时漏掉相同的 RNG 调用。
+            let archived = if expected_adv == 243 {
+                (182_448_488, 330_432_628)
+            } else {
+                (179_288_887, 333_692_388)
+            };
+            assert_eq!((timeline.second_us, timeline.select_us), archived);
             assert_eq!(stage(FIRST).1, timeline.first_us + 150_000);
             assert_eq!(stage(SECOND).1, timeline.second_us);
             assert_eq!(
@@ -621,8 +647,24 @@ fn run(case: Case, preparation_elapsed_ms: u64) {
             );
             assert_eq!(stage(SELECT).1, timeline.select_us);
             assert_eq!(stage(CONFIRM).1, timeline.select_us);
-            assert_eq!(pressed(stage(POSITION).2, stage(SELECT).2), [right]);
+            assert_eq!(
+                pressed(stage(POSITION).2, stage(SELECT).2),
+                vec![right; usize::from((species - 387) / 3)]
+            );
             assert_eq!(pressed(stage(CONFIRM).2, raw.len()), [a.clone(), up, a]);
+            // SPEC-11/12：选球时并发监听，回放未提供判闪文本，必须按未知停机。
+            assert_eq!(terminal["report"]["code"], "starterUnknown", "{terminal}");
+        }
+        Case::CancelSelection => {
+            // SPEC-08/LOCK：光标已定位，取消后不得再发第一个确认 A 或进入判闪。
+            assert_eq!(terminal["report"]["code"], "userStopped", "{terminal}");
+            assert_eq!(pressed(stage(POSITION).2, raw.len()), [right]);
+            assert!(
+                drive
+                    .phase_reports
+                    .iter()
+                    .all(|(label, _, _)| label != CONFIRM)
+            );
         }
         Case::SingleStaleBalls => {
             assert!(
@@ -643,7 +685,7 @@ fn run(case: Case, preparation_elapsed_ms: u64) {
             // 允许进入精灵球界面的尾部固定 A，选择序列还需要定位和确认。
             assert!(after_balls.len() <= 1, "{after_balls:?}");
         }
-        Case::LateFirst | Case::LateCursor => {
+        Case::LateFirst | Case::LateSecond | Case::LateCursor => {
             assert_eq!(terminal["report"]["code"], "missedTrigger", "{terminal}");
             assert!(
                 seen.iter().any(|e| e["type"] == "round.updated"
@@ -659,6 +701,7 @@ fn run(case: Case, preparation_elapsed_ms: u64) {
             );
             let (boundary, detail) = match case {
                 Case::LateFirst => (FIRST, "第一段倒计时按键超时"),
+                Case::LateSecond => (SECOND, "第二段倒计时按键超时"),
                 Case::LateCursor => (POSITION, "尚未开始光标定位"),
                 _ => unreachable!(),
             };
@@ -676,22 +719,34 @@ fn run(case: Case, preparation_elapsed_ms: u64) {
 
 #[test]
 fn managed_starter_selects_at_target_minus_delay() {
-    for elapsed_ms in [0, 1_169, 1_170, 1_171] {
-        run(Case::OnTime, elapsed_ms);
+    // SPEC-08：余量比 19.190 秒多 1 微秒时锁定 243，等号及少 1 微秒都顺延至 245。
+    for (elapsed_us, species) in [
+        (0, 390),
+        (1_169_999, 387),
+        (1_170_000, 393),
+        (1_170_001, 390),
+    ] {
+        run(Case::OnTime, elapsed_us, species);
     }
 }
 
 #[test]
+fn managed_starter_cancel_after_position_suppresses_confirmation() {
+    run(Case::CancelSelection, 0, 390);
+}
+
+#[test]
 fn managed_starter_skips_when_countdown_is_over_150_ms_late() {
-    run(Case::LateFirst, 0);
+    run(Case::LateFirst, 0, 390);
+    run(Case::LateSecond, 0, 390);
 }
 
 #[test]
 fn managed_starter_skips_when_cursor_reaches_selection_frame() {
-    run(Case::LateCursor, 0);
+    run(Case::LateCursor, 0, 390);
 }
 
 #[test]
 fn managed_starter_rejects_one_stopped_frame_with_delayed_ocr() {
-    run(Case::SingleStaleBalls, 0);
+    run(Case::SingleStaleBalls, 0, 390);
 }

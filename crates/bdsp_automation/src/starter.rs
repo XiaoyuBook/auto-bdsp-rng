@@ -257,7 +257,9 @@ impl From<&AdvAnchor> for StarterSeed {
             seed: SeedPair64::from(anchor.state),
             base_adv: anchor.advances,
             measured_at_sec: anchor.measured_at_sec,
-            menu_close: false,
+            // SPEC-08：测种交接的 Adv=1 只标记奇偶相位，未预扣关菜单的 RNG。
+            // 原版托管沿用 menuClose=true，在切入 Timeline 时再消耗，避免错排第二段归零和选球。
+            menu_close: true,
         }
     }
 }
@@ -272,6 +274,8 @@ pub const STARTER_PREPARATION_MS: u64 = 19_190;
 pub const STARTER_INITIAL_ADV: u64 = 1;
 
 const STARTER_TRACKING_STRIDE: u64 = 2;
+// SPEC-08：测种与搜索共用微秒时钟，固定 1.018 秒的步长用整数表示，随机 Timeline 仍保留原始浮点间隔。
+const TRACKING_PERIOD_US: u64 = (TRACKING_PERIOD_SEC * 1_000_000.0).round() as u64;
 
 const DOCTOR: &[u64] = &[3540, 1870, 900, 870, 670, 5000, 1140];
 const SECOND: &[u64] = &[3470];
@@ -337,10 +341,12 @@ fn target_is_reachable_with_preparation(
     {
         return false;
     }
-    // SPEC-08: 跟踪在测量时刻立即消费首拍，必须严格留足 19.190 秒给博士对话。
+    // SPEC-08：测量时刻立即消费首拍。按宿主的微秒精度比较，避免 220.360 与 201.170 + 19.190
+    // 的浮点差异误放行卡线目标。准备时间恰好 19.190 秒也要跳过，早 1 微秒仍可用。
     let ticks = remaining / STARTER_TRACKING_STRIDE;
-    let anchor_at = seed.measured_at_sec + (ticks - 1) as f64 * TRACKING_PERIOD_SEC;
-    anchor_at > now_sec + preparation_ms as f64 / 1000.0
+    let anchor_us = (ticks - 1) * TRACKING_PERIOD_US;
+    let elapsed_us = ((now_sec - seed.measured_at_sec) * 1_000_000.0).round() as i64;
+    elapsed_us < anchor_us as i64 - (preparation_ms * 1_000) as i64
 }
 
 /// 御三家托管配方，持有本轮冻结的选球位置和延迟。
@@ -658,7 +664,7 @@ fn missed(message: impl Into<String>) -> WorkflowFailure {
 struct StarterClock {
     rng: Xorshift128,
     advances: u64,
-    next_tracking_at: f64,
+    next_tracking_us: u64,
     menu_close: bool,
     remaining_ticks: Option<u8>,
     first_zero_at: Option<f64>,
@@ -672,7 +678,7 @@ impl StarterClock {
         Self {
             rng: Xorshift128::new(seed.seed),
             advances: seed.base_adv,
-            next_tracking_at: seed.measured_at_sec,
+            next_tracking_us: (seed.measured_at_sec * 1_000_000.0).round() as u64,
             menu_close: seed.menu_close,
             remaining_ticks: None,
             first_zero_at: None,
@@ -684,14 +690,14 @@ impl StarterClock {
 
     fn update(&mut self, now: f64) -> u64 {
         let now = now + CLOCK_EPSILON_SEC;
-        while self.next_pokemon_at.is_none() && self.next_tracking_at <= now {
+        while self.next_pokemon_at.is_none() && self.next_at() <= now {
             match self.remaining_ticks {
                 Some(0) => {
-                    // 启动 Timeline 消耗额外 RNG，Adv 只计正式过场的 41 帧。
+                    // SPEC-08：启动 Timeline 与关菜单各消费一次 RNG；两次都不计入 Adv，只显示过场的 41 帧。
                     self.rng.advance(1 + u64::from(self.menu_close));
                     self.rng.advance(41);
                     self.advances += 41;
-                    let at = self.next_tracking_at;
+                    let at = self.next_at();
                     self.next_pokemon_at = Some([
                         at + self.rng.rangefloat(3.0, 12.0) + 0.285,
                         at + self.rng.rangefloat(3.0, 12.0) + 0.285,
@@ -699,7 +705,7 @@ impl StarterClock {
                     break;
                 }
                 Some(1) => {
-                    self.first_zero_at = Some(self.next_tracking_at);
+                    self.first_zero_at = Some(self.next_at());
                     self.remaining_ticks = Some(0);
                 }
                 Some(remaining) => self.remaining_ticks = Some(remaining - 1),
@@ -708,7 +714,8 @@ impl StarterClock {
             // SPEC-08: 延续 Adv=1 的奇数相位，NPC=1 时每 1.018 秒推进两帧。
             self.advances += STARTER_TRACKING_STRIDE;
             self.rng.advance(STARTER_TRACKING_STRIDE);
-            self.next_tracking_at += TRACKING_PERIOD_SEC;
+            // SPEC-08：长时间逐拍累加浮点秒会让归零时刻提前，导致恰好迟到 150 ms 也被误拒。
+            self.next_tracking_us += TRACKING_PERIOD_US;
         }
         if let Some(next) = &mut self.next_pokemon_at {
             loop {
@@ -737,7 +744,9 @@ impl StarterClock {
 
     fn next_at(&self) -> f64 {
         self.next_pokemon_at
-            .map_or(self.next_tracking_at, |times| times[0].min(times[1]))
+            .map_or(self.next_tracking_us as f64 / 1_000_000.0, |times| {
+                times[0].min(times[1])
+            })
     }
 }
 
@@ -1005,7 +1014,10 @@ impl StarterFlow {
             let next_at = self.fixed.as_ref().map_or(self.clock.next_at(), |fixed| {
                 self.clock.next_at().min(fixed.due_at)
             });
-            let wait_ms = ((next_at - io.now_sec()) * 1000.0).ceil().clamp(1.0, 20.0) as u64;
+            // SPEC-08：等待与上面的到点判断沿用同一容差，避免整毫秒的对话间隔因浮点尾差多等一毫秒。
+            let wait_ms = ((next_at - io.now_sec() - CLOCK_EPSILON_SEC) * 1000.0)
+                .ceil()
+                .clamp(1.0, 20.0) as u64;
             io.wait_ms(wait_ms)?;
         }
     }
@@ -1123,13 +1135,45 @@ mod tests {
         );
     }
 
-    const SEED: StarterSeed = StarterSeed {
-        seed: SeedPair64(0x12345678_9abcdef0, 0x11111111_22222222),
-        base_adv: 1,
-        measured_at_sec: 0.0,
-        menu_close: true,
-    };
+    const SEED: SeedPair64 = SeedPair64(0x12345678_9abcdef0, 0x11111111_22222222);
     const TARGET: u32 = 401;
+
+    fn captured_seed(species: u16) -> StarterSeed {
+        // SPEC-08：黄金回放走实际测种后两次交接，不能在夹具里预先填好 Adv 或关菜单开关。
+        let measured = AdvAnchor {
+            state: SEED.into(),
+            advances: 0,
+            measured_at_sec: 0.0,
+            mode: AdvanceMode::Tracking { npc: 1 },
+        };
+        let recipe = ManagedRecipe::from_species(species.into()).unwrap();
+        StarterSeed::from(&recipe.anchor(measured))
+    }
+
+    #[test]
+    fn spec08_managed_timeline_matches_archive_rng_and_both_countdowns() {
+        // SPEC-08：独立运行归档 starter_clock.py 和 Project_Xs Xorshift，目标 401、Delay 40。
+        // 比对入队后状态可区分在测种交接处多消耗一次和在 Timeline 处漏消耗一次的相抵错误。
+        for species in [387, 390, 393] {
+            let mut clock = StarterClock::new(captured_seed(species));
+            assert_eq!(
+                (clock.advances, SeedPair64::from(clock.rng.state())),
+                (1, SEED)
+            );
+            assert_eq!(clock.update(100.782), 201);
+            clock.remaining_ticks = Some(11);
+            assert_eq!(clock.update(111.980), 223);
+            assert_eq!(clock.update(112.998), 264);
+            assert_eq!(
+                SeedPair64::from(clock.rng.state()),
+                SeedPair64(0x376b2609_814b4077, 0xd136b9f8_c8bf3839)
+            );
+            assert_eq!(clock.update(158.524_122), 273);
+            assert_eq!(clock.update(158.524_123), 274);
+            assert_eq!(clock.update(301.933_198), 360);
+            assert_eq!(clock.update(301.933_199), 361);
+        }
+    }
 
     struct Replay<'a> {
         clock: VirtualClock,
@@ -1249,7 +1293,12 @@ mod tests {
         species: u16,
         delay: i64,
     ) -> Result<(), WorkflowFailure> {
-        StarterFlow::new(StarterRecipe::new(species, delay)?, SEED, TARGET)?.run(replay)
+        StarterFlow::new(
+            StarterRecipe::new(species, delay)?,
+            captured_seed(species),
+            TARGET,
+        )?
+        .run(replay)
     }
 
     #[test]
@@ -1341,6 +1390,59 @@ mod tests {
                     assert_eq!(replay.commands.len(), 8);
                 }
             });
+        }
+    }
+
+    #[test]
+    fn spec08_countdown_lateness_is_inclusive_to_the_microsecond() {
+        // SPEC-08：长时间跟踪不能让第一段归零漂移。第二段使用归档随机事件时刻，
+        // 158.524122629776 秒的 150 ms 上限落在相邻两个整数微秒之间。
+        for origin_us in [0_u64, 200_000_000, 65_536_000_000, 10_000_000_000_000] {
+            for (ticks, second) in [(1_000_u64, false), (100, true)] {
+                let mut seed = captured_seed(390);
+                seed.measured_at_sec = origin_us as f64 / 1_000_000.0;
+                let target = (201 + 2 * ticks) as u32;
+                let mut flow =
+                    StarterFlow::new(StarterRecipe::new(390, 40).unwrap(), seed, target).unwrap();
+                let anchor_us = origin_us + (ticks - 1) * 1_018_000;
+                assert_eq!(
+                    flow.clock.update((anchor_us + 1_000) as f64 / 1_000_000.0),
+                    1 + 2 * ticks
+                );
+                flow.clock.remaining_ticks = Some(11);
+                let (last_us, section, intervals) = if second {
+                    (origin_us + 158_524_122 + 150_000, "第二段", BALL)
+                } else {
+                    (anchor_us + 11 * 1_018_000 + 150_000, "第一段", SECOND)
+                };
+                flow.clock.update(last_us as f64 / 1_000_000.0);
+                let zero = if second {
+                    flow.clock.second_zero_at
+                } else {
+                    flow.clock.first_zero_at
+                }
+                .unwrap();
+                for now_us in [last_us - 1, last_us, last_us + 1] {
+                    with_replay(|io| {
+                        assert!(io.clock.advance_to_us(now_us));
+                        let result = flow.press_and_queue(
+                            io,
+                            intervals,
+                            ZERO_PRESS_MS,
+                            Some((zero, section)),
+                        );
+                        if now_us <= last_us {
+                            result.unwrap_or_else(|err| {
+                                panic!("{section} {origin_us}μs，当前 {now_us}μs：{err:?}")
+                            });
+                            assert_eq!(io.commands.len(), 1);
+                        } else {
+                            assert_eq!(result.unwrap_err().code, StopCode::MissedTrigger);
+                            assert!(io.commands.is_empty());
+                        }
+                    });
+                }
+            }
         }
     }
 
