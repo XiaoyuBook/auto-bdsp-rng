@@ -55,7 +55,8 @@ export function PhaseStrip({ phases, phase, stopped, startSkip }: { phases: Arra
 
 // ───────── Adv 轴 ─────────
 // SPEC-03/07/14：进度轴只显示后台上报的帧数。放大短区间只影响绘图，不改倒计时和触发帧。
-export function AdvAxis({ p, delay, waitFrames, triggerLabel = '触发帧', targetLabel = '目标 Adv' }: { p: NonNullable<TaskView['progress']>; delay: number; waitFrames: number; triggerLabel?: string; targetLabel?: string }) {
+// SPEC-14：取名按目标 Adv 提前启动，不涉及宝可梦遭遇。图例和配置页使用相同含义。
+export function AdvAxis({ p, delay, waitFrames, delayLabel = '按键到遭遇的延迟', triggerLabel = '触发帧', targetLabel = '目标 Adv' }: { p: NonNullable<TaskView['progress']>; delay: number; waitFrames: number; delayLabel?: string; triggerLabel?: string; targetLabel?: string }) {
   const start = p.waitStartAdv;
   // SPEC-07/14：顺延后可能只等一帧。两个非空区间各留至少 18% 放标签，
   // 同帧的触发点与端点合并，不能为了显示宽度画出不存在的 delay。
@@ -84,7 +85,7 @@ export function AdvAxis({ p, delay, waitFrames, triggerLabel = '触发帧', targ
       <div className="axis-legend">
         <span><i style={{ background: 'var(--sig)' }} />已推进</span>
         {waitFrames > 0 && <span><i style={{ background: 'rgba(244,196,82,0.6)' }} />_闪帧 {waitFrames}（脚本内部等待）</span>}
-        <span><i style={{ background: 'rgba(132,189,255,0.6)' }} />delay {delay}（按键到遭遇的延迟）</span>
+        <span><i style={{ background: 'rgba(132,189,255,0.6)' }} />delay {delay}（{delayLabel}）</span>
         {lead > 0 && tail > 0 && trigger !== share && <span className="dim">· {trigger > share ? '等待段' : '末段'}已放大显示</span>}
       </div>
     </div>

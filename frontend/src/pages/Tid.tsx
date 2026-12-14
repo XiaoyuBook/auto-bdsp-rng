@@ -341,7 +341,7 @@ function TidRun({ tabs, onBack }: { tabs: ReactNode; onBack: () => void }) {
             {p ? <Countdown task={task} label="距取名启动 · 预计" /> : task.capture ? <div className="big mono"><small>眨眼</small>{task.capture.done}/{task.capture.total}</div> : null}
           </div>
           <div style={{ padding: '0 18px 12px' }}><PhaseStrip phases={TID_PHASES} phase={task.phase} /></div>
-          {p && <div style={{ padding: '0 18px 10px' }}><AdvAxis p={p} delay={task.summary?.frozen.delay ?? 0} waitFrames={0} triggerLabel="运行取名脚本" /></div>}
+          {p && <div style={{ padding: '0 18px 10px' }}><AdvAxis p={p} delay={task.summary?.frozen.delay ?? 0} waitFrames={0} triggerLabel="运行取名脚本" delayLabel="取名脚本提前触发的帧数" /></div>}
           <dl className="metrics" style={{ margin: 0 }}>
             <div className="metric"><dt>当前 Adv <span className="dim" title="RNG 推进数">· 实时</span></dt><dd className="num sig">{fmtInt(p?.currentAdv)}</dd></div>
             <div className="metric"><dt>目标 Adv <span className="dim">· 号码所在帧</span></dt><dd className="num gold">{fmtInt(p?.targetAdv)}</dd></div>

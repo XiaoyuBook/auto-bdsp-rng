@@ -198,13 +198,15 @@ for (const [scene, label] of [['waiting', '启动撞闪脚本'], ['tid', '运行
         below: labels.every((e) => e.querySelector('span:last-child').getBoundingClientRect().top >= bottom + 3),
         delayWidth: el.querySelector('.axis-seg.delay')?.getBoundingClientRect().width ?? 0,
         text: el.innerText,
+        legend: el.parentElement.querySelector('.axis-legend').innerText,
       };
     });
     const expected = gap && delay ? [start, trigger, target] : [start, target];
     if (!marks.separated || !marks.below || (marks.delayWidth > 0) !== (delay > 0)
-      || marks.adv.join() !== expected.join() || !marks.text.includes(label)) failures.push({ start, trigger, target, marks });
+      || marks.adv.join() !== expected.join() || !marks.text.includes(label)
+      || !marks.legend.includes(`delay ${delay}（${scene === 'tid' ? '取名脚本提前触发的帧数' : '按键到遭遇的延迟'}）`)) failures.push({ start, trigger, target, marks });
   }
-  check(`${scene} 短等待与同帧标记无重叠，零延迟不画条带`, !failures.length, JSON.stringify(failures));
+  check(`${scene} 短等待与同帧标记无重叠，延迟图例匹配任务且零值不画条带`, !failures.length, JSON.stringify(failures));
   await p.context().close();
 }
 
