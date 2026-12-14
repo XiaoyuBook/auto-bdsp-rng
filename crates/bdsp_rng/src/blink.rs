@@ -613,14 +613,7 @@ pub fn project_adv(anchor: &AdvAnchor, now_sec: f64) -> Option<u64> {
             fixed_adv(anchor.advances, now_sec - anchor.measured_at_sec, npc)
         }
         AdvanceMode::Timeline { .. } | AdvanceMode::TimelineWithDelay(_) => {
-            let mut clock = TimelineClock::new(anchor)?;
-            if now_sec + 1e-9 < clock.start_at {
-                return Some(anchor.advances);
-            }
-            while clock.next_at() <= now_sec + 1e-9 {
-                clock.step()?;
-            }
-            Some(clock.advances)
+            TimelineClock::new(anchor)?.project(now_sec)
         }
         AdvanceMode::Munchlax => {
             let mut counter =
@@ -648,13 +641,10 @@ pub fn time_to_adv_sec(anchor: &AdvAnchor, target_adv: u64) -> Option<f64> {
         }
         AdvanceMode::Timeline { .. } | AdvanceMode::TimelineWithDelay(_) => {
             // SPEC-03: 撞闪和实时走表复用同一事件序，等待包含野生宝可梦推进的实际时刻。
-            let mut clock = TimelineClock::new(anchor)?;
-            let mut reached_at = clock.start_at;
-            while clock.advances < target_adv {
-                reached_at = clock.next_at();
-                clock.step()?;
-            }
-            reached_at
+            TimelineClock::new(anchor)?
+                .seek(target_adv, || Ok::<_, ()>(()))
+                .ok()??
+                .0
         }
         AdvanceMode::Munchlax => {
             return MunchlaxAdvanceCounter::new(anchor.state, anchor.advances, at)?
@@ -672,10 +662,13 @@ fn fixed_adv(base: u64, elapsed: f64, npc: u8) -> Option<u64> {
     base.checked_add((ticks as u64).checked_mul(u64::from(npc) + 1)?)
 }
 
-struct TimelineClock {
+/// 从一次测量开始按事件顺序推进的时钟。每次重新校正或从头复筛必须新建，不跨轮次复用。
+pub struct TimelineClock {
     rng: Xorshift128,
+    base: u64,
     advances: u64,
     start_at: f64,
+    reached_at: f64,
     player_at: f64,
     pokemon_ticks: Vec<(f64, u64)>,
     sequence: u64,
@@ -685,7 +678,8 @@ struct TimelineClock {
 }
 
 impl TimelineClock {
-    fn new(anchor: &AdvAnchor) -> Option<Self> {
+    /// 从校正锚点建立时钟。非时间线模式、无效秒数或补偿溢出返回 `None`。
+    pub fn new(anchor: &AdvAnchor) -> Option<Self> {
         let (config, consume_entry) = match anchor.mode {
             AdvanceMode::Timeline { npc, pokemon_npc } => (
                 TimelineConfig {
@@ -713,8 +707,10 @@ impl TimelineClock {
             .collect();
         Some(Self {
             rng,
+            base: anchor.advances,
             advances: anchor.advances.checked_add(config.advance_delay)?,
             start_at,
+            reached_at: start_at,
             player_at: later(start_at, start_at + PLAYER_PERIOD_SEC)?,
             pokemon_ticks,
             sequence: u64::from(config.pokemon_npc),
@@ -722,6 +718,47 @@ impl TimelineClock {
             delay_2: config.advance_delay_2,
             events_left: 11,
         })
+    }
+
+    /// 按不递减的单调秒推进至当前时刻，返回绝对 Adv。不能回拨到已消费事件之前，溢出返回 `None`。
+    pub fn project(&mut self, now_sec: f64) -> Option<u64> {
+        if !now_sec.is_finite() {
+            return None;
+        }
+        if now_sec + 1e-9 < self.start_at && self.reached_at == self.start_at {
+            return Some(self.base);
+        }
+        if now_sec + 1e-9 < self.reached_at {
+            return None;
+        }
+        while self.next_at() <= now_sec + 1e-9 {
+            self.step()?;
+        }
+        Some(self.advances)
+    }
+
+    /// 在递增或重复的未来绝对 Adv 中，返回首次达到或越过目标的单调秒及能否准确落帧。
+    /// SPEC-06/21：长距离模拟分段调用设备与取消门禁，失败原样上交。计算溢出返回 `Ok(None)`。
+    pub fn seek<E>(
+        &mut self,
+        target: u64,
+        mut check: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<(f64, bool)>, E> {
+        let mut steps = 0;
+        while self.advances < target {
+            if self.step().is_none() {
+                return Ok(None);
+            }
+            steps += 1;
+            if steps == 4096 {
+                check()?;
+                steps = 0;
+            }
+        }
+        // SPEC-03/17：正推在 1 ns 容差内消费同刻的所有事件。仅查看下一拍，不提前消费，
+        // 这样双表的同帧候选、被补偿跨过的目标和下一拍仍各自按原始事件时刻核对。
+        let exact = self.advances == target && self.next_at() > self.reached_at + 1e-9;
+        Ok(Some((self.reached_at, exact)))
     }
 
     fn next_pokemon(&self) -> Option<(usize, f64)> {
@@ -740,6 +777,7 @@ impl TimelineClock {
     fn step(&mut self) -> Option<()> {
         // SPEC-03: 同刻固定 NPC 优先于宝可梦，后者按归档入队顺序消费随机数。
         let pokemon = self.next_pokemon().filter(|&(_, at)| at < self.player_at);
+        self.reached_at = pokemon.map_or(self.player_at, |(_, at)| at);
         let count = if pokemon.is_some() { 1 } else { self.stride };
         // 同刻的固定 NPC 没有随机时间间隔，批量推进等价于逐个出队。
         let compensation = if self.events_left != 0 && count >= self.events_left {

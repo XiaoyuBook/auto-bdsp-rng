@@ -149,6 +149,48 @@ fn timeline_agrees_with_archived_counter_at_compensation_and_wild_blinks() {
 }
 
 #[test]
+fn timeline_cursor_matches_individual_due_times_and_repeated_queries() {
+    use bdsp_rng::blink::{TimelineClock, TimelineConfig, time_to_adv_sec};
+
+    // SPEC-03/07：与单独从锚点求时并正推的旧判据逐帧对照，同 Adv 可同时来自两个队首。
+    for npc in [0, 1, 2, 10] {
+        for pokemon_npc in 0..=2 {
+            for (white_delay_sec, advance_delay, advance_delay_2) in
+                [(0.0, 0, 0), (0.375, 4, 9), (3.2, 0, 7)]
+            {
+                let anchor = AdvAnchor {
+                    state: SEED,
+                    advances: 12,
+                    measured_at_sec: 100.0,
+                    mode: AdvanceMode::TimelineWithDelay(TimelineConfig {
+                        npc,
+                        pokemon_npc,
+                        white_delay_sec,
+                        advance_delay,
+                        advance_delay_2,
+                    }),
+                };
+                let mut queries = TimelineClock::new(&anchor).unwrap();
+                let mut clock = TimelineClock::new(&anchor).unwrap();
+                for target in 13..=256 {
+                    let at = time_to_adv_sec(&anchor, target).unwrap();
+                    let projected = project_adv(&anchor, at);
+                    for _ in 0..2 {
+                        let result = queries.seek(target, || Ok::<_, ()>(())).unwrap().unwrap();
+                        assert_eq!(
+                            result,
+                            (at, projected == Some(target)),
+                            "{anchor:?} {target}"
+                        );
+                    }
+                    assert_eq!(clock.project(at), projected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn is_blink_score_matches_project_xs_bounds_and_tracker() {
     use bdsp_rng::blink::{BlinkMode, BlinkTracker, is_blink_score};
 
@@ -193,10 +235,8 @@ fn is_blink_score_matches_project_xs_bounds_and_tracker() {
                 scores.extend([threshold - 1e-6, threshold, threshold + 1e-6]);
             }
             for score in scores {
-                let expected = score.is_finite()
-                    && threshold.is_finite()
-                    && score > low
-                    && score < threshold;
+                let expected =
+                    score.is_finite() && threshold.is_finite() && score > low && score < threshold;
                 assert_eq!(
                     is_blink_score(mode, score, threshold),
                     expected,

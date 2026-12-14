@@ -36,8 +36,8 @@ use bdsp_ledger::{
 use bdsp_rng::{
     SeedPair64,
     blink::{
-        AdvAnchor, AdvanceMode, ReidentifyMode, TRACKING_PERIOD_SEC, TimelineConfig, project_adv,
-        time_to_adv_sec,
+        AdvAnchor, AdvanceMode, ReidentifyMode, TRACKING_PERIOD_SEC, TimelineClock, TimelineConfig,
+        project_adv, time_to_adv_sec,
     },
     filter::{ShinyFilter as RngShinyFilter, TargetFilter as RngFilter},
     generator::{
@@ -1704,6 +1704,8 @@ impl HuntRound<'_, '_, '_> {
         let current = project_adv(&position.anchor, now_sec)
             .ok_or_else(|| WorkflowFailure::script("无法计算当前 RNG 推进"))?;
         let step = tracking_search_step(position, run);
+        // SPEC-03/21：批内按 Adv 排序，两表共用固定偏移。逐候选沿同一事件序向前，不从末眨重算。
+        let mut timeline = TimelineClock::new(&position.anchor);
         // SPEC-09：体型可能在下轮变更。只按实际冻结的过帧副本判断能否切换，不改原始双表与晚候选统计。
         let can_switch = run
             .prepared
@@ -1817,7 +1819,7 @@ impl HuntRound<'_, '_, '_> {
                         SyncSource::NoSync
                     };
                     let due = self
-                        .search_trigger(position, adv, current, now_sec)
+                        .search_trigger(position, adv, current, now_sec, &mut timeline)?
                         .filter(|_| after_adv.is_none_or(|after| adv > after))
                         // SPEC-09/17：另一张表中无法切换的候选不能抢锁或抬高可达数，当前队首仍可原地等待。
                         .filter(|_| {
@@ -1886,17 +1888,40 @@ impl HuntRound<'_, '_, '_> {
         adv: u64,
         current: u64,
         now_sec: f64,
-    ) -> Option<u64> {
+        timeline: &mut Option<TimelineClock>,
+    ) -> Result<Option<u64>, WorkflowFailure> {
         let run = &self.runner.frozen;
         if let Some(recipe) = run.recipe.managed() {
-            return recipe.trigger(&position.anchor, adv, now_sec);
+            return Ok(recipe.trigger(&position.anchor, adv, now_sec));
         }
         // SPEC-09: 两表共用撞闪脚本，因此相同的固定等待适用于所有来源。
-        adv.checked_sub(self.frozen.delay as u64)?
-            .checked_sub(self.frozen.script_wait_frames)
-            .filter(|&due| {
-                trigger_is_reachable(&position.anchor, due, current, run.config.max_wait)
-            })
+        let Some(due) = adv
+            .checked_sub(self.frozen.delay as u64)
+            .and_then(|adv| adv.checked_sub(self.frozen.script_wait_frames))
+        else {
+            return Ok(None);
+        };
+        let Some(remaining) = due.checked_sub(current) else {
+            return Ok(None);
+        };
+        let reachable = match position.anchor.mode {
+            AdvanceMode::Tracking { npc } | AdvanceMode::Player { npc } => {
+                remaining.is_multiple_of(u64::from(npc) + 1)
+            }
+            // SPEC-03/17：仅等待窗口内用本次时钟判定跳帧。窗口外先过帧再校正，不能用当前时钟预判。
+            AdvanceMode::Timeline { .. } | AdvanceMode::TimelineWithDelay(_)
+                if remaining > 0 && remaining <= u64::from(run.config.max_wait) =>
+            {
+                let clock = timeline
+                    .as_mut()
+                    .ok_or_else(|| WorkflowFailure::script("无法建立校正时间线"))?;
+                clock
+                    .seek(due, || self.ctx.check())?
+                    .is_some_and(|(_, exact)| exact)
+            }
+            _ => true,
+        };
+        Ok(reachable.then_some(due))
     }
 
     fn lock_search(
@@ -1961,15 +1986,23 @@ impl HuntRound<'_, '_, '_> {
             let latest = self.ctx.now_sec();
             let current = project_adv(&position.anchor, latest)
                 .ok_or_else(|| WorkflowFailure::script("无法计算当前 RNG 推进"))?;
-            if result.locked.is_none_or(|(_, adv, _, due)| {
-                self.search_trigger(position, adv, current, latest) == due
-            }) {
-                break (
-                    (result.locked, result.raw_count, result.reachable_count),
-                    locked,
-                    table,
-                );
+            // SPEC-07：批量筛选已走到表尾。复核最早目标须从原始时钟重算，并处理刚进入等待窗口的跳帧。
+            if let Some((_, adv, _, due)) = result.locked
+                && self.search_trigger(
+                    position,
+                    adv,
+                    current,
+                    latest,
+                    &mut TimelineClock::new(&position.anchor),
+                )? != due
+            {
+                continue;
             }
+            break (
+                (result.locked, result.raw_count, result.reachable_count),
+                locked,
+                table,
+            );
         };
         let (selected, raw_count, reachable_count) = result;
         let first = locked
@@ -2153,25 +2186,6 @@ fn tracking_search_step(position: &Position, run: &HuntRunFrozen) -> Option<usiz
     }
 }
 
-fn trigger_is_reachable(anchor: &AdvAnchor, target: u64, current: u64, wait: u32) -> bool {
-    let Some(remaining) = target.checked_sub(current) else {
-        return false;
-    };
-    match anchor.mode {
-        AdvanceMode::Tracking { npc } | AdvanceMode::Player { npc } => {
-            remaining.is_multiple_of(u64::from(npc) + 1)
-        }
-        // SPEC-03 / SPEC-17: 等待窗口内核对时间线是否真正落在目标帧，合并事件可能跳过该帧。
-        // 窗口外会先过帧并另建锚点，该次时钟无法决定过帧后的可达性。
-        AdvanceMode::Timeline { .. } | AdvanceMode::TimelineWithDelay(_)
-            if remaining > 0 && remaining <= u64::from(wait) =>
-        {
-            time_to_adv_sec(anchor, target).and_then(|at| project_adv(anchor, at)) == Some(target)
-        }
-        _ => true,
-    }
-}
-
 fn recoverable_blink(error: &BlinkActionError) -> bool {
     matches!(
         error,
@@ -2204,8 +2218,15 @@ impl HuntRound<'_, '_, '_> {
     ) -> Result<bool, WorkflowFailure> {
         self.phase(Phase::WaitTrigger, "等待撞闪触发帧")?;
         // SPEC-03: 时间线的推进包含野生宝可梦随机跳帧，必须共用时间线反解而非线性估计。
-        let due_sec = time_to_adv_sec(&position.anchor, selection.trigger)
-            .ok_or_else(|| WorkflowFailure::script("无法计算撞闪时刻"))?;
+        let due_sec = match TimelineClock::new(&position.anchor) {
+            Some(mut clock) if selection.trigger > position.anchor.advances => clock
+                .seek(selection.trigger, || self.ctx.check())?
+                .map(|(at, _)| at),
+            _ => time_to_adv_sec(&position.anchor, selection.trigger),
+        }
+        .ok_or_else(|| WorkflowFailure::script("无法计算撞闪时刻"))?;
+        // SPEC-03：进度采样按单调秒向前，不能每半秒重新排一次全部历史事件。
+        let mut timeline = TimelineClock::new(&position.anchor);
         let adv_per_sec = match position.anchor.mode {
             AdvanceMode::Tracking { npc } | AdvanceMode::Player { npc } => {
                 Some((u64::from(npc) + 1) as f64 / TRACKING_PERIOD_SEC)
@@ -2216,7 +2237,12 @@ impl HuntRound<'_, '_, '_> {
         loop {
             self.ctx.check()?;
             let now = self.ctx.now_sec();
-            let current = self.current(position)?;
+            let current = match &mut timeline {
+                Some(clock) => clock
+                    .project(now)
+                    .ok_or_else(|| WorkflowFailure::script("无法计算撞闪时机"))?,
+                None => self.current(position)?,
+            };
             let eta_ms = (due_sec - now) * 1000.0;
             if now >= sample_at_sec || current >= selection.trigger {
                 let progress = Progress {
@@ -4623,6 +4649,252 @@ mod tests {
             .unwrap();
         assert!(selection.is_none() && reachable == 0);
         assert!(h.sink.0.lock().unwrap().iter().any(|event| matches!(event, WorkflowEvent::SearchSnapshotPublished { snapshot } if snapshot.raw_count > 0 && snapshot.reachable_count == 0)));
+    }
+
+    #[test]
+    fn spec07_timeline_rechecks_the_first_row_after_building_the_display() {
+        use std::sync::atomic::AtomicUsize;
+
+        // SPEC-03/07：白屏后首补到 4，主角与一个 NPC 同拍到 6。展示完成恰在新拍时不能锁到 4 或 5。
+        for (now, expected_adv) in [(1391, 4), (1392, 6)] {
+            let h = Harness::new();
+            let ctx = h.context(&|_, _| {});
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Once,
+            );
+            run.config.range = 100;
+            run.config.max_wait = 100;
+            run.prepared.first_round.delay = 0;
+            run.prepared.first_round.script_wait_frames = 0;
+            let provider = Provider::default();
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let seed = SeedPair64(1, 2);
+            let position = Position {
+                seed,
+                anchor: AdvAnchor {
+                    state: seed.into(),
+                    advances: 0,
+                    measured_at_sec: 0.0,
+                    mode: AdvanceMode::TimelineWithDelay(TimelineConfig {
+                        npc: 1,
+                        white_delay_sec: 0.375,
+                        advance_delay: 4,
+                        ..TimelineConfig::default()
+                    }),
+                },
+            };
+            let mut round = start_search(&runner, &ctx, &key);
+            let batch = round.prepare_search(&position, Some(0)).unwrap();
+            let checks = AtomicUsize::new(0);
+            let mut injected = h.context(&|_, _| {});
+            let generation = || {
+                if checks.fetch_add(1, Ordering::Relaxed) == 2 {
+                    assert!(h.now.advance_to(now));
+                }
+                ctx.expected_video_gen
+            };
+            injected.video_generation = &generation;
+            round.ctx = &injected;
+            let (selected, _) = round
+                .lock_search(&position, &batch, Some(0), SearchSnapshotKind::Initial)
+                .unwrap();
+            assert_eq!(h.now.now_ms(), now);
+            assert_eq!(selected.unwrap().candidate.adv, expected_adv);
+        }
+    }
+
+    #[test]
+    fn spec06_sparse_timeline_checks_cancel_and_device_inside_one_candidate_gap() {
+        use std::sync::atomic::AtomicUsize;
+
+        // SPEC-06/21：候选键只有一个，不能等到整个空隙的事件都模拟完才检查取消或视频换代。
+        for cancel in [true, false] {
+            let h = Harness::new();
+            let checks = AtomicUsize::new(0);
+            let ctx = h.context(&|_, _| {});
+            let expected = ctx.expected_video_gen;
+            let generation = || {
+                if checks.fetch_add(1, Ordering::Relaxed) == 1 {
+                    if cancel {
+                        h.permit.cancel_token().cancel();
+                    } else {
+                        return expected + 1;
+                    }
+                }
+                expected
+            };
+            let mut run = fixture_run(expected, ctx.expected_controller_gen, LoopMode::Once);
+            run.config.range = 0;
+            run.config.max_wait = 100_000;
+            run.prepared.first_round.delay = 0;
+            run.prepared.first_round.script_wait_frames = 0;
+            let provider = Provider::default();
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let seed = SeedPair64(1, 2);
+            let position = Position {
+                seed,
+                anchor: AdvAnchor {
+                    state: seed.into(),
+                    advances: 0,
+                    measured_at_sec: 0.0,
+                    mode: AdvanceMode::Timeline {
+                        npc: 0,
+                        pokemon_npc: 1,
+                    },
+                },
+            };
+            let mut round = start_search(&runner, &ctx, &key);
+            let mut batch = round.prepare_search(&position, None).unwrap();
+            batch.keys[0].0 = 90_000;
+            let mut injected = h.context(&|_, _| {});
+            injected.video_generation = &generation;
+            round.ctx = &injected;
+            let failure = round
+                .search_result(&position, &batch, None, 0.0, false)
+                .err()
+                .expect("一次远距模拟也要检查停机");
+            assert_eq!(
+                failure.code,
+                if cancel {
+                    StopCode::UserStopped
+                } else {
+                    StopCode::DeviceLost
+                }
+            );
+            assert!(h.transport.reports().iter().all(|r| r.buttons.is_empty()));
+        }
+    }
+
+    #[test]
+    fn spec03_dense_timeline_preserves_every_reachable_row_and_the_earliest_lock() {
+        use std::time::Instant;
+
+        // SPEC-03：独立逐事件模拟归档 runner.py 的小根堆。固定 NPC 分别排队，
+        // 第 11 个事件前补偿。不能用生产的正推、反解或 RNG 产生期望。
+        fn reference(mut state: [u32; 4], cfg: TimelineConfig, count: usize) -> Vec<bool> {
+            let mut next = || {
+                let t = state[0] ^ (state[0] << 11);
+                let w = state[3];
+                state.rotate_left(1);
+                state[3] = (w ^ (w >> 19)) ^ (t ^ (t >> 8));
+                state[3]
+            };
+            let interval = |word: u32| {
+                let f = f64::from(word & 0x7fffff) / 8388607.0;
+                3.0 * f + 12.0 * (1.0 - f)
+            };
+            let mut live = vec![false; count];
+            let mut adv = cfg.advance_delay as usize;
+            live[adv] = true;
+            for _ in 0..=adv {
+                next();
+            }
+            let mut events = vec![(cfg.white_delay_sec + 1.017, false); usize::from(cfg.npc) + 1];
+            for _ in 0..cfg.pokemon_npc {
+                events.push((cfg.white_delay_sec + interval(next()) + 0.285, true));
+            }
+            let mut n = 0;
+            while adv < count - 1 {
+                // 相同时间、相同类型按入队顺序。整拍处理完才可以锁定这一帧。
+                let index = events
+                    .iter()
+                    .enumerate()
+                    .min_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                    .unwrap()
+                    .0;
+                let (at, wild) = events.remove(index);
+                n += 1;
+                if n == 11 {
+                    for _ in 0..cfg.advance_delay_2 {
+                        next();
+                        adv += 1;
+                    }
+                }
+                let word = next();
+                adv += 1;
+                events.push((
+                    if wild {
+                        at + interval(word) + 0.285
+                    } else {
+                        at + 1.017
+                    },
+                    wild,
+                ));
+                if adv < count && events.iter().all(|(due, _)| *due > at + 1e-9) {
+                    live[adv] = true;
+                }
+            }
+            live
+        }
+
+        // SPEC-07/21：Release 用实际建表、列物化与再锁定计时；普通回归保留相同三组时钟的短窗口。
+        let sizes: &[usize] = if cfg!(debug_assertions) {
+            &[256]
+        } else {
+            &[4096, 8192, 16384]
+        };
+        for (npc, pokemon_npc) in [(0, 0), (1, 1), (2, 2)] {
+            for &count in sizes {
+                let h = Harness::new();
+                let ctx = h.context(&|_, _| {});
+                let mut run = fixture_run(
+                    ctx.expected_video_gen,
+                    ctx.expected_controller_gen,
+                    LoopMode::Once,
+                );
+                run.config.range = count as u32 - 1;
+                run.config.max_wait = count as u32;
+                run.prepared.first_round.delay = 0;
+                run.prepared.first_round.script_wait_frames = 0;
+                let provider = Provider::default();
+                let runner = HuntRunner::new(run, &provider);
+                let key = RoundKey::new(ctx.permit.run_id(), 1);
+                let mut round = start_search(&runner, &ctx, &key);
+                let seed = SeedPair64(0x123456789abcdef0, 0x1111111122222223);
+                let config = TimelineConfig {
+                    npc,
+                    pokemon_npc,
+                    white_delay_sec: 0.375,
+                    advance_delay: 4,
+                    advance_delay_2: 9,
+                };
+                let position = Position {
+                    seed,
+                    anchor: AdvAnchor {
+                        state: seed.into(),
+                        advances: 0,
+                        measured_at_sec: 0.0,
+                        mode: AdvanceMode::TimelineWithDelay(config),
+                    },
+                };
+                let live = reference(position.anchor.state.0, config, count);
+                let start = Instant::now();
+                let batch = round.prepare_search(&position, Some(0)).unwrap();
+                let built = start.elapsed();
+                let (locked, reachable) = round
+                    .lock_search(&position, &batch, Some(0), SearchSnapshotKind::Initial)
+                    .unwrap();
+                let total = start.elapsed();
+                eprintln!(
+                    "timeline fixed={npc} wild={pokemon_npc} count={count} build_us={} total_us={} reachable={reachable}",
+                    built.as_micros(),
+                    total.as_micros()
+                );
+                assert_eq!(locked.unwrap().candidate.adv, 4);
+                assert_eq!(batch.display.len(), count);
+                assert_eq!(reachable, live.iter().filter(|&&v| v).count());
+                for (i, &(index, adv, _, due)) in batch.display.iter().enumerate() {
+                    assert_eq!(
+                        (index, adv, due),
+                        (i, i as u64, live[i].then_some(i as u64))
+                    );
+                }
+            }
+        }
     }
 
     #[test]
