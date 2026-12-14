@@ -143,15 +143,17 @@ X 的首次复核日期为 12-14，跨日复核另注。无另注时基于 `8290
 |X55b|X 12-15 独立预审 `1007dc8` / 05 / P2|门、开均初始 0，循环两轮按门给开赋 1 或 0，轮末门置 1。循环外按开声明并按 A。反向扫描错过轮末更新|回 9222669 覆盖不足|离线关闭 a81545e，`spec05_last_conditional_assignment_drives_the_gate_after_the_loop`、`spec05_loop_advance_reaches_the_wire_after_gateway_admission` 验 0、1 和多轮与注入 37 ms|04|
 |X55c|X 12-15 独立预审 `1007dc8` / 05、09 / P2|`$x=NOT (0 OR 改())`，函数置门为 1 并返回 1，按门声明。未穿过外层 NOT 追踪实际调用|回 f57080d，8dac607 未覆盖|离线关闭 a81545e，`spec05_wrapped_short_circuit_calls_still_follow_evaluation_order`、`spec05_loop_advance_reaches_the_wire_after_gateway_admission` 验实际短路与按键|04|
 |X55d|X 12-15 `1007dc8` 后隔离草稿 / 05、09 / P1|门初始 0，改写 1 返回 0。`$x=NOT ($$门 OR 改())` 后按 `$$门 AND NOT $x` 声明。以新门值重算先前入栈的左值会误放，实际未声明|回 本次未提交草稿|离线关闭 a81545e，`spec05_wrapped_short_circuit_calls_still_follow_evaluation_order` 和 `rejects_invalid_advance_before_any_controller_input` 验实际跳过及首键前拦截|04|
-|X56a|X 12-15 `1007dc8` → `a81545e` / 05 / P2|门初始 0，两轮开头门等于 2 则 CONTINUE，门为真时声明并按 A，轮末置 1。含跳转的路径仍可能误拒|回 5ea1c8d，9222669 未覆盖|暂缓 未修复，a81545e 的 `spec05_leading_constant_keeps_the_action_inside_the_guard` 验 BREAK、CONTINUE 替代写法，原因见下|04|
-|X56b|X 12-15 `1007dc8` → `a81545e` / 05 / P2|门初始 0，两轮只在门非零时声明并按 A，轮末加 1073741824。可能有 32 位回绕，等差计算拒绝证明唯一命中|回 5ea1c8d，a81545e 未覆盖|暂缓 未修复，3b8ce87 的 `spec05_leading_constant_keeps_the_action_inside_the_guard` 验前移后第二轮按键，原因见下|04|
-|X56c|X 12-15 `1007dc8` → `a81545e` / 05 / P2|开初始 0，三轮按开是否不等于 1 写入 1 或 0，循环后按开声明并按 A。分支反过来改变下一轮条件，无稳定常量|回 5ea1c8d，9222669 未覆盖|暂缓 未修复，a81545e 的 `spec05_leading_constant_keeps_the_action_inside_the_guard` 验三轮反馈替代写法，原因见下|04|
+|X56a|X 12-15 `1007dc8` → `a81545e` / 05 / P2|门初始 0，两轮开头门等于 2 则 CONTINUE，门为真时声明并按 A，轮末置 1。含跳转的路径仍可能误拒|回 5ea1c8d，9222669 未覆盖|离线关闭 9d8bf8f，`spec05_short_loops_keep_the_only_write_in_place` 验原声明位置和 A 按住 37 ms。长循环及提前退出见 X56j/k|04|
+|X56b|X 12-15 `1007dc8` → `a81545e` / 05 / P2|门初始 0，两轮只在门非零时声明并按 A，轮末加 1073741824。可能有 32 位回绕，等差计算拒绝证明唯一命中|回 5ea1c8d，a81545e 未覆盖|离线关闭 9d8bf8f，`spec05_short_loops_keep_the_only_write_in_place` 验原声明位置和 A 按住 37 ms。长循环及提前退出见 X56j/k|04|
+|X56c|X 12-15 `1007dc8` → `a81545e` / 05 / P2|开初始 0，三轮按开是否不等于 1 写入 1 或 0，循环后按开声明并按 A。分支反过来改变下一轮条件，无稳定常量|回 5ea1c8d，9222669 未覆盖|离线关闭 9d8bf8f，`spec05_short_loops_keep_the_only_write_in_place` 验原声明位置和 A 按住 37 ms。长循环及提前退出见 X56j/k|04|
 |X56d|X 12-15 `1007dc8` → `a81545e` / 05 / P2|门初始 0，改写 0 返回 0。`$x=NOT ($$门 OR 改())` 后按 x 声明并按 A。预检只推断返回类型，不能证明返回值|回 5ea1c8d，f57080d 未覆盖|暂缓 未修复，a81545e 的 `spec05_leading_constant_keeps_the_action_inside_the_guard` 验返回值替代写法，原因见下|04|
-|X56e|X 12-15 `beecd48` 追加差分 / 05 / P2|`$a=0`、`$b=1`，两轮按 a 声明并按 A，轮末 `$a=$b`。变量互赋未按稳定常量传播，第二轮的唯一声明被拒|回 5ea1c8d，9222669 未覆盖|暂缓 未修复，beecd48 隔离对照与 `spec05_leading_constant_keeps_the_action_inside_the_guard` 的前移方法见下|04|
-|X56f|X 12-15 `beecd48` 追加差分 / 05 / P2|`$a=0`、`$b=1`，两轮按 `$a OR $b` 声明并按 A，轮末 b 清零。分段不跟踪复合条件两侧的跨轮变化|回 5ea1c8d，9222669 未覆盖|暂缓 未修复，beecd48 隔离对照与 `spec05_leading_constant_keeps_the_action_inside_the_guard` 的前移方法见下|04|
-|X56g|X 12-15 `beecd48` 追加差分 / 05 / P2|`$a=1`，计数器 i 从 1 到 2，只在 `$i==$a` 时声明并按 A。阈值只认整数常量，不能假定外部值在循环内不变|回 5ea1c8d，406d75a 未覆盖|暂缓 未修复，beecd48 隔离对照与 `spec05_leading_constant_keeps_the_action_inside_the_guard` 的前移方法见下|04|
-|X56h|X 12-15 `beecd48` 追加差分 / 05 / P2|a 初值 0，三轮中第 2 轮先清零，按 a 声明并按 A，轮末 a 加 1。条件复位打断等差更新，误拒第三轮的唯一声明|回 5ea1c8d，a81545e 未覆盖|暂缓 未修复，beecd48 隔离对照与 `spec05_leading_constant_keeps_the_action_inside_the_guard` 的前移方法见下|04|
+|X56e|X 12-15 `beecd48` 追加差分 / 05 / P2|`$a=0`、`$b=1`，两轮按 a 声明并按 A，轮末 `$a=$b`。变量互赋未按稳定常量传播，第二轮的唯一声明被拒|回 5ea1c8d，9222669 未覆盖|离线关闭 9d8bf8f，`spec05_short_loops_keep_the_only_write_in_place` 验原声明位置和 A 按住 37 ms。长循环及提前退出见 X56j/k|04|
+|X56f|X 12-15 `beecd48` 追加差分 / 05 / P2|`$a=0`、`$b=1`，两轮按 `$a OR $b` 声明并按 A，轮末 b 清零。分段不跟踪复合条件两侧的跨轮变化|回 5ea1c8d，9222669 未覆盖|离线关闭 9d8bf8f，`spec05_short_loops_keep_the_only_write_in_place` 验原声明位置和 A 按住 37 ms。长循环及提前退出见 X56j/k|04|
+|X56g|X 12-15 `beecd48` 追加差分 / 05 / P2|`$a=1`，计数器 i 从 1 到 2，只在 `$i==$a` 时声明并按 A。阈值只认整数常量，不能假定外部值在循环内不变|回 5ea1c8d，406d75a 未覆盖|离线关闭 9d8bf8f，`spec05_short_loops_keep_the_only_write_in_place` 验原声明位置和 A 按住 37 ms。长循环及提前退出见 X56j/k|04|
+|X56h|X 12-15 `beecd48` 追加差分 / 05 / P2|a 初值 0，三轮中第 2 轮先清零，按 a 声明并按 A，轮末 a 加 1。条件复位打断等差更新，误拒第三轮的唯一声明|回 5ea1c8d，a81545e 未覆盖|离线关闭 9d8bf8f，`spec05_short_loops_keep_the_only_write_in_place` 验原声明位置和 A 按住 37 ms。长循环及提前退出见 X56j/k|04|
 |X56i|X 12-15 `beecd48` 追加差分 / 05 / P2|门和 y 初值 0，`IF $y` 后 `ELIF 改()` 写门 1、返回 1，条件链外按门声明并按 A。未跟踪前序分支是否会跳过该调用|回 5ea1c8d，f57080d 未覆盖|暂缓 未修复，beecd48 隔离对照与 `spec05_leading_constant_keeps_the_action_inside_the_guard` 的前移方法见下|04|
+|X56j|X 12-15 `8a040e7` → `9d8bf8f` / 05 / P2|a=0、b=1，两轮开头 a=b，按 a 声明并按 A，随后 BREAK。跳转与复制共存时无法从计数器独立推断退出点|回 5ea1c8d，9d8bf8f 未覆盖|暂缓 未修复，9d8bf8f 隔离对照及 `spec05_leading_constant_keeps_the_action_inside_the_guard` 的替代写法见下|04|
+|X56k|X 12-15 `8a040e7` → `9d8bf8f` / 05 / P2|a=0、b=1，四轮中先 a=b，按 a 置门为 1 或 0，再 b=a，循环外按门声明并按 A。长区间内的反馈、复合条件和多次改写未证明稳定|回 5ea1c8d，9d8bf8f 未覆盖|暂缓 未修复，9d8bf8f 隔离对照及 `spec05_leading_constant_keeps_the_action_inside_the_guard` 的替代写法见下|04|
 |X57a|X 12-15 独立预审 `beecd48` / 9C、32 / P1|`hunt.json` 先写残缺档案再写完整同名档案，改一次校准阈值就覆盖原件。转 JSON 值时合并了重复名称，条件、轮次和策略表也受影响|旧 4128979，46c3965 未覆盖|离线关闭 9ca2339，`invalid_documents_cannot_be_hidden_or_replaced_by_any_entry` 验根对象、转义后同名、条件数组与策略，以及校准、启动和样本操作逐字节拒写|12|
 |X57b|X 12-15 `beecd48` / 22、9C / P1|`tid.json` 取名槽先写文件名再写同名空值。顶层原件检查挡不住脚本字典合并|旧 4128979，5afe9db 未覆盖|离线关闭 9ca2339，`corrupt_tid_file_blocks_cached_drafts_but_readable_legacy_files_still_work` 验缓存草稿不能覆盖原件，旧版仍可读|09|
 |X57c|X 12-15 `beecd48` / 24、27、9C / P1|`hp` 区域或其坐标重名，保存另一框后丢失原值。忽略废弃框时先合并了有效框|旧 4128979，dd91719 也先转值|离线关闭 9ca2339，`duplicate_active_fields_abort_writes_but_retired_fields_stay_ignored` 验 BOM、区域、尺寸、坐标、退役字段与文件字节|12|
@@ -171,12 +173,29 @@ X 的首次复核日期为 12-14，跨日复核另注。无另注时基于 `8290
 |X61e|X 12-15 `beecd48` / 30、9C / P1|107 文字标签、范围和目标用位置数组或 `mode` 用对象仍可覆盖「对白」。试匹配和截图也接受错误形状|旧 6106d42|离线关闭 90a09a1，`named_label_geometry_preserves_the_saved_object_on_bad_input` 验原标签名、文本、文件及截图入口|12|
 |X61f|X 12-15 `beecd48` / 21、9C / P1|独立定点查询、档案、公共条件、附加组及预设项接收位置数组，或将对象解成性别、异色等选项。删除其它预设可连带改写损坏条目|旧 939fed5|离线关闭 90a09a1，`named_static_filters_reject_tuples_in_queries_and_persisted_presets` 验生成、保存、删除与原件|—|
 |X61g|X 12-15 `beecd48` / 03、09、15、21、27、30 / P2|预览选框传位置数组可更新 OCR 样例，Delay 错误项报未定义属性，未统一核对对象形状|旧 ≤82905a3，入口分批接入|离线关闭 90a09a1，`preflight.test.ts` 验样例更新、模板、档案、框、标签与合法单项对照|—|
+|X62a|X 12-15 独立复审 `8a040e7` / 05、09 / P1|g=1，第二轮才 h=g，每轮末尾 g=0。循环外按 h 声明，右侧读取没参与反查，40 眨锁 295 后发 L 三次及 B 才报错。换队首及瞬移同因|回 76a165d，a81545e 只追条件|离线关闭 9d8bf8f，`rejects_invalid_advance_before_any_controller_input`、`spec09_called_input_guards_are_rejected_before_the_seed_script` 验三种注入在首键前阻断，81,312 组误放 28 → 0|04|
+|X62b|X 12-15 独立复审 `8a040e7` / 05 / P1|g=0，第二轮 h=g，末写 g=1。在循环外先声明再按 h 声明。漏读上轮末值，实际第二次写只读参数才失败|回 76a165d|离线关闭 9d8bf8f，`spec05_cross_pass_reads_use_the_previous_tail_for_each_write` 枚举正负步长、首末轮、前置声明及复制链，32 项独立对照从 12 项分歧到 0|04|
+|X62c|X 12-15 独立复审 `8a040e7` / 05、09 / P2|与 X62b 同样的开关但无前置声明。只有一次合法赋值，原先被按 g 的初值误拒|回 5ea1c8d，76a165d 未覆盖|离线关闭 9d8bf8f，`spec05_loop_advance_reaches_the_wire_after_gateway_admission` 实发 A 37 ms，`sync_injection_requires_real_main_script_initializers` 验两个复用槽和关闭同步|04|
+|X62d|X 12-15 `8a040e7` 后隔离草稿 / 05 / P1|g、h 均 0，四轮先按 h 声明，再 h=g、g=1。第三轮才读到 1，三轮抽样漏了第四轮重复写入|回 本次未提交草稿|离线关闭 9d8bf8f，`spec05_copied_flag_may_only_reach_the_declaration_on_the_third_pass` 验两种极性及长区间，46,080 组误放 39 → 0|04|
+|X63a|X 12-15 独立复审 `8a040e7` / 03、14 / P2|采样时余 900 ms，晚到 400 ms 后重连仍显示 900。快照、增量和信标从收件重新倒数|旧 d68240a|离线关闭 ef31117，`tauri.test.ts` 验两类任务、重复进度、增量、乱序、调时、清除和 Adv 不变|03、09|
+|X63b|X 12-15 `8a040e7` 界面追查 / 14 / P2|挂载一分钟后才收到取名进度。上次刷新时间混用新时钟，首次显示多一分钟，归零后预计到达还会顺延|旧 d68240a|离线关闭 ef31117，`tid-start.test.ts` 验迟激活、归零和跨日固定到达时刻。后端发键时间未改|09|
+|X64a|X 12-15 独立复审 `8a040e7` / 08、21、9C / P2|第二组性格或生效的个性含未知名称，预检无法启动但可以覆盖正常配置，磁盘坏档还可单改 Delay。只校验字符串类型|旧 4128979，062953a 未覆盖|离线关闭 2828432，`spec9c_filter_names_protect_saved_hunt_and_starter_targets`、`spec9c_filter_names_are_checked_again_after_takeover`、`spec21_stat_bounds_block_before_seed_and_do_not_drop_other_groups` 验三入口、原件、零广播和零按键|12|
+|X64b|X 12-15 `8a040e7` 网关追查 / 21、9C / P2|独立表保存时不收未知名称，但已存坏方案只检查对象形状，删除另一项会连带改写原件|旧 939fed5，90a09a1 未覆盖|离线关闭 2828432，`spec9c_filter_names_protect_static_queries_and_stored_presets` 验公共及附加条件，`spec9c_filter_names_preserve_legacy_labels_and_prefer_nonempty_ids` 验旧文字兼容|—|
+|X64c|X 12-15 `8a040e7` 样例追查 / 21、9C / P2|无效名称在预览显示就绪，普通、托管及独立查询和预设都只验文字类型|旧 0ccb337、4634ebb|离线关闭 2828432，`preflight.test.ts` 验坏名称、编号优先、独立表性格精确匹配和原配置|—|
+|X64d|X 12-15 `8a040e7` 编辑器追查 / 21 / P2|旧档「 胆小 」「 喜欢跑步 」两端含空格，自动搜索识别而编辑器没勾选对应选项。名称匹配未去除空白|旧 0ccb337、4634ebb|离线关闭 2828432，`hunt-review.test.ts` 验勾选和未编辑时原文回传|—|
+|X65a|X 12-15 `2828432` 网关追查 / 21、9C / P1|磁盘两个不同方案恰好同名，按名称删除会一次删掉二者。名称是唯一键，读取时未检查冲突|旧 939fed5|离线关闭 f4eb0ac，`spec9c_preset_updates_require_an_unambiguous_valid_list` 验列举、保存、删除均拦截且保留原字节|—|
+|X65b|X 12-15 `2828432` 网关追查 / 21、9C / P2|磁盘预设空名、81 字或 33 个附加组仍允许被其它修改带回。只有新提交才检查名称和组数|旧 939fed5|离线关闭 f4eb0ac，`spec9c_preset_updates_require_an_unambiguous_valid_list` 验 80/81、32/33 和三条读取路径|—|
+|X65c|X 12-15 `2828432` 网关追查 / 21、9C / P1|存有额外字段的旧预设，保存另一项时公共、附加组和外层对象中的扩展均丢失。将接口投影当作磁盘原文写回|旧 939fed5|离线关闭 f4eb0ac，`spec9c_editing_one_preset_preserves_other_raw_filters` 验覆盖、新增、删除其它方案，接口维持原格式|—|
+|X65d|X 12-15 `2828432` 样例追查 / 21 / P2|样例独立表 33 个附加组可生成或保存，空名和超长名称可写，首尾空格使覆盖变为追加|旧 4634ebb|离线关闭 f4eb0ac，`preflight.test.ts` 验 32/33、80/81、空名和同名原位覆盖|—|
+|X66|X 12-15 独立复审 `8a040e7` / LOCK、接口 5c / P3|引用 OCR 的编辑器脚本在 WAIT 能暂停，且跳过分支时不读帧。契约仍描述原生脚本无法暂停、执行前检测视频|迁 ≤3a51ca7|离线关闭 c6ac9ff，`skipped_ocr_branch_makes_zero_label_requests_and_zero_frame_reads` 校验运行回执、重连快照和分支报错，`wait_hot_edit_freezes_exact_remainder_and_restores_held_input` 验暂停及归中|13|
 
 ### X56 自定义过帧脚本的兼容边界
 
-旧版只认头部声明，这些脚本在专项起点已被拒绝。放宽后仍有一部分能实际注入一次的自定义脚本在游戏输入前被拦截。36,800 份不同脚本中，两端运行器均只按一次 A 而预检拒绝的有 4,770 份。按文本先归入含跳转的 4,279 份（BREAK 2,943、CONTINUE 1,336，可能同时含大整数），其余为大整数 129、跨轮反馈 48、依赖函数结果 314。这是构造样本的分组，不能推算玩家遇到的概率。
+旧版只认头部声明，这些脚本在专项起点已被拒绝。以下三批数字记录 `9d8bf8f` 之前的历史结果。放宽后仍有一部分能实际注入一次的自定义脚本在游戏输入前被拦截。36,800 份不同脚本中，两端运行器均只按一次 A 而预检拒绝的有 4,770 份。按文本先归入含跳转的 4,279 份（BREAK 2,943、CONTINUE 1,336，可能同时含大整数），其余为大整数 129、跨轮反馈 48、依赖函数结果 314。这是构造样本的分组，不能推算玩家遇到的概率。
 
-另一批 17,280 份两端均能编译的脚本中有 1,249 份误拒，依次归入跳转 580、ELIF 调用 56、变量互赋 399、复合条件 128、变量阈值 63、多次更新 23。独立复核另按跳转和函数组合构造 15,360 份，复现 2,090 份误拒。各批输入可能重叠。三批均未观察到将未赋值或多次赋值的情形错误放行。X56e～i 用隔离对照验证，常驻回归只覆盖有代表性的前移写法。
+另一批 17,280 份两端均能编译的脚本中有 1,249 份误拒，依次归入跳转 580、ELIF 调用 56、变量互赋 399、复合条件 128、变量阈值 63、多次更新 23。独立复核另按跳转和函数组合构造 15,360 份，复现 2,090 份误拒。各批输入可能重叠。三批均未观察到将未赋值或多次赋值的情形错误放行。这三个样本集未覆盖 X62 的跨轮复制后再声明。
+
+`9d8bf8f` 使 X56a～c、e～h 的七个原写法通过。17,280 组重跑仍有 654 份误拒，按跳转 452、复合条件 70、ELIF 调用 56、变量比较 45、互赋 24、多次改写 7 分类。654 份在原版和 Rust 都能按一次 A、持续 37 ms。15,360 组重跑仍误拒 1,454 份，其中函数 480、循环 974。两个样本集均无误放。未重算第一批 36,800 份的剩余数量。
 
 跳转可能绕过更新或提前退出，回绕会破坏单调性，反馈和函数结果可能依赖前序状态。直接放行会把未赋值或重复赋值的脚本带入自动流程。在没有安全证明前，暂缓扩大识别范围，也不在预检执行任意用户循环和函数。对上述误拒脚本只把 `_目标帧数=10` 这样的数字常量声明移至主流程入口，保留原条件与按键位置，原版和 Rust 注入 37 后全部只按一次 A、持续 37 ms。替代写法不等于原脚本已修复。后续按原写法可注入、相邻跳过或重复声明仍拦截验收。
 
