@@ -952,26 +952,16 @@ fn transition_correction_waits_for_the_frozen_clock() {
     );
 }
 
-/// 回放未勾选的线性校正，或指定只数的 20 眨校正。返回从末眨到按键的秒数。
-fn replay_transition_correction(pokemon_npc: Option<u8>) -> f64 {
-    use arbiter::Clock;
-    use bdsp_rng::{
-        Xorshift128,
-        blink::{AdvAnchor, AdvanceMode, TimelineConfig, project_adv, time_to_adv_sec},
-    };
-
-    // SPEC-03: 采样数取决于勾选状态，宝可梦只数独立控制撞闪走表。
-    let noisy = pokemon_npc.is_some();
-    let count = if noisy { 20 } else { 7 };
-    let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+// SPEC-03：两种撞闪脚本共用同一条截取模板、保存配置、过场和送帧路径。
+fn save_transition(replay: &mut Replay, noisy: bool, advanced: Value) -> Value {
     replay.frame(2, 0);
     let snapshot = replay.request("devices.captureSnapshot", json!({}));
     let rect = json!({"x":0,"y":0,"w":16,"h":16});
     let id = "config_transition_replay.json";
     let draft = replay.request("config.captureTemplate", json!({"configId":id,"rect":rect,"frameId":snapshot["frameId"],"sourceId":snapshot["sourceId"]}));
-    let mut transition = json!({
+    let transition = json!({
         "id":id,"kind":"transition","roi":rect,"threshold":0.9,"npc":0,"onePkNpc":noisy,
-        "advanced":{"timelineNpc":1,"pokemonNpc":pokemon_npc.unwrap_or(2),"timeDelay":3.2,"advanceDelay":5,"advanceDelay2":3}
+        "advanced":advanced
     });
     replay.request(
         "config.saveSeed",
@@ -982,16 +972,167 @@ fn replay_transition_correction(pokemon_npc: Option<u8>) -> f64 {
         "scripts.save",
         json!({"path":"transition.txt","text":"B 100"}),
     );
+    transition
+}
+
+// archive/pyside6 BDSPXorshift.next 从黄金 Seed 第 80 次调用开始，低四位为 0/1 的位置。
+// 固定观测输入，避免用待测发生器同时构造输入和校正期望。末次调用前 216，调用后 217。
+const CORRECTION_BLINKS: [(u64, u8); 20] = [
+    (80, 1),
+    (92, 1),
+    (102, 0),
+    (124, 0),
+    (128, 1),
+    (132, 0),
+    (151, 0),
+    (152, 0),
+    (156, 1),
+    (159, 1),
+    (170, 1),
+    (173, 1),
+    (174, 0),
+    (176, 1),
+    (177, 1),
+    (186, 1),
+    (194, 0),
+    (206, 1),
+    (208, 1),
+    (216, 1),
+];
+
+/// SPEC-03/18：交付 7 或 20 眨，返回末次闭眼的单调毫秒。保活必须先松键才能交付下一张画面。
+fn feed_transition(replay: &mut Replay, count: usize) -> u64 {
+    replay.release_after(replay.capture_fence, |r| r.buttons == [SwitchButton::B]);
+    replay.event("phase", |e| e["phase"] == "correction");
+    replay.event("capture.progress", |e| {
+        e["mode"] == "correction" && e["done"] == 0 && e["total"] == count
+    });
+    let blinks = &CORRECTION_BLINKS[..count];
+    let start = replay.clock.now_ms() + 1_100;
+    let mut measured = start;
+    for (idx, &(adv, double)) in blinks.iter().enumerate() {
+        measured = start + (adv - blinks[0].0) * 1_017;
+        let reports = replay.reports().len();
+        replay.next_frame(measured, 1, "automation-run");
+        replay.event("capture.progress", |e| {
+            e["mode"] == "correction" && e["done"] == idx + 1 && e["total"] == count
+        });
+        if idx == 9 {
+            replay.release_after(reports, |r| r.buttons == [SwitchButton::L]);
+        }
+        if double == 1 {
+            replay.next_frame(measured + 380, 6, "automation-run");
+        }
+        replay.next_frame(measured + 750, 0, "automation-run");
+    }
+    measured
+}
+
+#[test]
+fn spec31_darkrai_adjusts_once_on_the_measured_timeline() {
+    use controller_port::SwitchReport;
+    // SPEC-03/31：B2.1 的固定目标 295，触发 235。与空补偿对照，禁止用生产时钟求期望。
+    let text = include_str!("../../../script/达克莱伊.txt");
+    assert_eq!(
+        text.lines().take(4).collect::<Vec<_>>(),
+        ["_闪帧 = 60", "FOR _闪帧", "WAIT 1000", "NEXT"]
+    );
+    for (delay, waits) in [(0, 17u64), (5, 12)] {
+        let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+        let transition = save_transition(
+            &mut replay,
+            true,
+            json!({"timelineNpc":0,"pokemonNpc":0,"timeDelay":0.0,"advanceDelay":delay,"advanceDelay2":0}),
+        );
+        replay.request("scripts.save", json!({"path":"达克莱伊.txt","text":text}));
+        let ivs = [31, 22, 31, 25, 27, 31];
+        let setup = full_hunt_config(json!({
+            "target":{"species":491,"groups":[{"ivMin":ivs,"ivMax":ivs,"height":[143,143],"weight":[70,70]}]},
+            "seedConfigId":"config_hunt_replay.json","transitionConfigId":transition["id"],
+            "start":"capture","range":295,"maxWait":295,"transitionReserve":295,
+            "delay":{"strategy":"fixed","base":0,"nextEstimate":0,"window":5},"shinyThresholdSec":0,
+            "scripts":{"transition":"transition.txt","shiny":"达克莱伊.txt"}
+        }));
+        let clock = replay.clock.clone();
+        let (tx, rx) = mpsc::channel();
+        replay.serial.observe_reports(move |report| {
+            let _ = tx.send((clock.now_ms(), report.clone()));
+        });
+        replay.request("hunt.start", json!({"config":setup}));
+        replay.capture(1, &corpus());
+        assert_eq!(
+            replay.event("target.locked", |_| true)["candidate"]["adv"],
+            295
+        );
+        let measured = feed_transition(&mut replay, 20);
+        let snapshot = replay.event("search.snapshot", |e| e["snapshot"]["kind"] == "refilter");
+        assert_eq!(snapshot["snapshot"]["lockedAdv"], 295);
+        replay.event("phase", |e| e["phase"] == "shiny");
+        let start = measured + 750;
+        assert_eq!(replay.clock.now_ms(), start);
+        // 每次 WAIT 单独驱动，最后一毫秒之前不得按 HOME。多等一次也无法通过首键检查。
+        for n in 1..waits {
+            replay.clock.tick_to(start + n * 1000);
+        }
+        let home = start + waits * 1000;
+        replay.clock.tick_to(home - 1);
+        assert!(
+            !replay
+                .reports()
+                .iter()
+                .any(|r| r.buttons.contains(&SwitchButton::Home))
+        );
+        let fence = replay.reports().len();
+        replay.clock.tick_to(home);
+        replay.pressed_index(fence, |r| r.buttons == [SwitchButton::Home]);
+        // 随包脚本后缀只有固定的 WAIT 和按键，逐个推进等待，再独立检查实际串口轨迹。
+        let mut at = home;
+        for line in text.lines().skip(4) {
+            if let Some(ms) = line.strip_prefix("WAIT ") {
+                at += ms.parse::<u64>().unwrap();
+                replay.clock.tick_to(at);
+            }
+        }
+        let stop = replay.event("run.stopped", |_| true);
+        assert_eq!(stop["report"]["code"], "completed", "{stop}");
+        let mut changes = rx.try_iter().collect::<Vec<_>>();
+        changes.dedup_by(|a, b| a.1 == b.1);
+        let pressed = changes
+            .iter()
+            .filter_map(|(at, r)| r.buttons.first().map(|b| (*at, *b)))
+            .collect::<Vec<_>>();
+        use SwitchButton::{A, B, Home, L};
+        assert_eq!(
+            pressed.iter().take(7).map(|p| p.1).collect::<Vec<_>>(),
+            [L, L, L, B, L, Home, Home]
+        );
+        assert_eq!(&pressed[5..7], &[(home, Home), (home + 140, Home)]);
+        assert_eq!(
+            pressed[7..].iter().map(|p| p.1).collect::<Vec<_>>(),
+            vec![A; 36]
+        );
+        assert_eq!(changes.last(), Some(&(at, SwitchReport::NEUTRAL)));
+        replay.shutdown();
+    }
+}
+
+/// 回放未勾选的线性校正，或指定只数的 20 眨校正。返回从末眨到按键的秒数。
+fn replay_transition_correction(pokemon_npc: Option<u8>) -> f64 {
+    use bdsp_rng::{
+        Xorshift128,
+        blink::{AdvAnchor, AdvanceMode, TimelineConfig, project_adv, time_to_adv_sec},
+    };
+    let noisy = pokemon_npc.is_some();
+    let count = if noisy { 20 } else { 7 };
+    let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+    let mut transition = save_transition(
+        &mut replay,
+        noisy,
+        json!({"timelineNpc":1,"pokemonNpc":pokemon_npc.unwrap_or(2),"timeDelay":3.2,"advanceDelay":5,"advanceDelay2":3}),
+    );
     let corpus = corpus();
     let seed = golden_seed(&corpus);
-    let mut rng = Xorshift128::new(seed).advanced(80);
-    let blinks = (80u64..)
-        .filter_map(|adv| {
-            let kind = rng.next_u32() & 15;
-            (kind <= 1).then_some((adv, kind))
-        })
-        .take(count)
-        .collect::<Vec<_>>();
+    let blinks = &CORRECTION_BLINKS[..count];
     // 噪声求解器的锚点在末眨 RNG 调用后，普通求解器的锚点在调用前。
     let base_adv = blinks.last().unwrap().0 + u64::from(noisy);
     let timeline = TimelineConfig {
@@ -1034,7 +1175,7 @@ fn replay_transition_correction(pokemon_npc: Option<u8>) -> f64 {
     let mut settings = config(vec![exact(&wanted)]);
     settings["scripts"]["reverse"] = Value::Null;
     settings["scripts"]["transition"] = json!("transition.txt");
-    settings["transitionConfigId"] = json!(id);
+    settings["transitionConfigId"] = transition["id"].clone();
     settings["transitionReserve"] = json!(wanted.advances);
     settings["range"] = json!(wanted.advances + 10);
     settings["delay"] = json!({"strategy":"fixed","base":0,"nextEstimate":0,"window":5});
@@ -1050,28 +1191,7 @@ fn replay_transition_correction(pokemon_npc: Option<u8>) -> f64 {
         json!({"mode":"update","config":transition}),
     );
     replay.capture(1, &corpus);
-    replay.release_after(replay.capture_fence, |r| r.buttons == [SwitchButton::B]);
-    replay.event("phase", |e| e["phase"] == "correction");
-    replay.event("capture.progress", |e| {
-        e["mode"] == "correction" && e["done"] == 0 && e["total"] == count
-    });
-    let start = replay.clock.now_ms() + 1_100;
-    let mut measured = start;
-    for (idx, &(adv, double)) in blinks.iter().enumerate() {
-        measured = start + (adv - blinks[0].0) * 1_017;
-        let reports = replay.reports().len();
-        replay.next_frame(measured, 1, "automation-run");
-        replay.event("capture.progress", |e| {
-            e["mode"] == "correction" && e["done"] == idx + 1 && e["total"] == count
-        });
-        if noisy && idx == 9 {
-            replay.release_after(reports, |r| r.buttons == [SwitchButton::L]);
-        }
-        if double == 1 {
-            replay.next_frame(measured + 380, 6, "automation-run");
-        }
-        replay.next_frame(measured + 750, 0, "automation-run");
-    }
+    let measured = feed_transition(&mut replay, count);
     anchor.measured_at_sec = measured as f64 / 1000.0;
     let due = time_to_adv_sec(&anchor, wanted.advances).unwrap() * 1000.0;
     let now = replay.clock.now_ms();

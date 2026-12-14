@@ -2036,13 +2036,9 @@ impl HuntRound<'_, '_, '_> {
             }
             FinalTiming::Calibrate => {}
             FinalTiming::Adjust(frames) => {
-                // SPEC-31: 原版把一帧计入内存后立即执行，脚本承担其余等待。
-                latest_start = current + 1;
-                position.anchor.state = Xorshift128::new(position.anchor.state)
-                    .advanced(latest_start - position.anchor.advances)
-                    .state();
-                position.anchor.advances = latest_start;
-                position.anchor.measured_at_sec = now;
+                // SPEC-03/31：缩短量已含虚拟一帧。复核真实时钟时两边都不计这帧，
+                // 沿用测量锚点，避免重放白屏补偿或把下一次真实推进推迟一拍。
+                latest_start = current;
                 flash_frames = Some(frames);
             }
         }
@@ -2110,7 +2106,19 @@ impl HuntRound<'_, '_, '_> {
         };
         match result {
             Err(error) if error.code == StopCode::MissedTrigger => Ok(false),
-            result => result.map(|()| true),
+            result => {
+                result?;
+                if flash_frames.is_some() {
+                    // SPEC-04/07/31：成功才交接内存 Adv + 1，供战后逃跑切回线性时钟估计校正位置。
+                    // 准备迟到仍按原校正锚点顺延；能缩短意味着距触发帧至少 6 帧，加一安全。
+                    position.anchor.state = Xorshift128::new(anchor.state)
+                        .advanced(current + 1 - anchor.advances)
+                        .state();
+                    position.anchor.advances = current + 1;
+                    position.anchor.measured_at_sec = now;
+                }
+                Ok(true)
+            }
         }
     }
 }
@@ -3437,6 +3445,103 @@ mod tests {
             assert_eq!(round.get_script("shiny").unwrap().script_wait_frames, fixed);
         }
         assert!(text.starts_with("_闪帧 = 60"));
+    }
+
+    #[test]
+    fn spec31_prepare_keeps_the_original_event_phase_and_one_compensation() {
+        use std::time::Duration;
+
+        // SPEC-07：在确定缩短量与解释器启动之间跨越一次真实推进，必须保留原锚点供顺延。
+        struct Prepare<'a>(&'a VirtualClock, u64);
+        impl crate::ports::AutomationSink for Prepare<'_> {
+            fn on_event(&self, event: WorkflowEvent) {
+                if matches!(
+                    event,
+                    WorkflowEvent::PhaseChanged {
+                        phase: Phase::Shiny,
+                        ..
+                    }
+                ) {
+                    self.0.advance_by(Duration::from_millis(self.1));
+                }
+            }
+            fn on_log(&self, _: Phase, _: &'static str, _: Option<&RoundKey>, _: String) {}
+        }
+
+        // SPEC-03：每拍主角和 3 个固定 NPC，第三拍越过第 11 事件，早于任意宝可梦的首次眨眼。
+        for pokemon_npc in 0..=2 {
+            for (first, second) in [(0, 0), (5, 0), (0, 3), (5, 3)] {
+                for (elapsed, prep, real, landed) in [
+                    (750, 0, first, true),
+                    (1016, 1, first, false),
+                    (3050, 1, first + 8, false),
+                    (3051, 0, first + 12 + second, true),
+                ] {
+                    let h = Harness::new();
+                    let sleep = |d, _: &arbiter::CancelToken| {
+                        h.now.advance_by(d);
+                    };
+                    let sink = Prepare(&h.now, prep);
+                    let mut ctx = h.context(&sleep);
+                    ctx.sink = &sink;
+                    let mut run = fixture_run(
+                        ctx.expected_video_gen,
+                        ctx.expected_controller_gen,
+                        LoopMode::Once,
+                    );
+                    run.prepared.scripts.insert(
+                        "shiny".into(),
+                        FrozenScript::compile(&ScriptBundle::standalone(
+                            "缩短.txt",
+                            "_闪帧 = 60\nWAIT _闪帧\nHOME 1",
+                        ))
+                        .unwrap(),
+                    );
+                    let provider = Provider::default();
+                    let runner = HuntRunner::new(run, &provider);
+                    let key = RoundKey::new(ctx.permit.run_id(), 1);
+                    let mut round = start_search(&runner, &ctx, &key);
+                    let seed = SeedPair64(1, 2);
+                    let anchor = AdvAnchor {
+                        advances: 0,
+                        state: seed.into(),
+                        measured_at_sec: 0.0,
+                        mode: AdvanceMode::TimelineWithDelay(TimelineConfig {
+                            npc: 3,
+                            pokemon_npc,
+                            advance_delay: first,
+                            advance_delay_2: second,
+                            white_delay_sec: 0.0,
+                        }),
+                    };
+                    let mut position = Position { seed, anchor };
+                    let selection = Selection {
+                        trigger: 30,
+                        candidate: test_candidate(&round, seed),
+                    };
+                    h.now.advance_by(Duration::from_millis(elapsed));
+                    let at = Arc::new(AtomicU64::new(u64::MAX));
+                    let (clock, home) = (h.now.clone(), at.clone());
+                    h.transport.observe_reports(move |report| {
+                        if report.buttons == [SwitchButton::Home] {
+                            home.store(clock.now_ms(), Ordering::Relaxed);
+                        }
+                    });
+                    assert_eq!(
+                        round.hit(&mut position, &selection, &mut || {}).unwrap(),
+                        landed,
+                        "{pokemon_npc} 只，补偿 {first}/{second}，{elapsed} + {prep} ms"
+                    );
+                    if landed {
+                        assert_eq!(at.load(Ordering::Relaxed), elapsed + 30 - real - 1);
+                        assert_eq!(position.anchor.advances, real + 1);
+                    } else {
+                        assert_eq!(at.load(Ordering::Relaxed), u64::MAX);
+                        assert_eq!(position.anchor, anchor);
+                    }
+                }
+            }
+        }
     }
 
     fn test_candidate(round: &HuntRound<'_, '_, '_>, seed: SeedPair64) -> Candidate {
