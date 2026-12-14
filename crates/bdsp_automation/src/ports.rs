@@ -658,6 +658,37 @@ impl AutomationContext<'_> {
         (detail, neutral)
     }
 
+    /// SPEC-06/LOCK：宿主在首轮建立前失败时调用。排空任务并将本次保护结果写回原报告，
+    /// 不创建虚假的轮次。用户取消时只释放预留，不追加 HOME。
+    pub fn abort_with_report(&self, report: &mut StopReport) {
+        if !self.stop_for_video_fault(None, report) {
+            self.release_run(report.code);
+        }
+    }
+
+    // SPEC-06：第 0 轮和运行中的故障必须使用同一套保护与回执。只有实际接管停机才返回 true。
+    fn stop_for_video_fault(&self, key: Option<&RoundKey>, report: &mut StopReport) -> bool {
+        // SPEC-06: 在释放运行槽位前完成保护，避免用户手柄输入与退回桌面的串口动作争抢。
+        if let Some(error) = self.video_fault_at_stop(report.code) {
+            let (detail, neutral) = self.protect_after_video_fault(report.phase, key, &error);
+            report.title = "视频采集硬故障".into();
+            report.detail = detail;
+            report.code = StopCode::DeviceLost;
+            report.controller_neutral = Some(neutral);
+            if report.outcome.is_some() {
+                report.outcome = Some(TidOutcome::DeviceLost);
+            }
+            self.release_run(report.code);
+            let output = self.controller.output();
+            report.inputs_stopped = Some(
+                !output.lease_active
+                    || output.connection_generation != self.expected_controller_gen,
+            );
+            return true;
+        }
+        false
+    }
+
     /// 排空后提交停机报告与最终轮次。宿主归中计划应只接管未释放的输入，避免保护停机后追加报文。
     pub fn finish_run(
         &self,
@@ -668,23 +699,8 @@ impl AutomationContext<'_> {
         if report.key != *key || key.run_id != self.permit.run_id() {
             return Err(WorkflowFailure::script("停机报告不属于当前运行轮次"));
         }
-        // SPEC-06: 在释放运行槽位前完成保护，避免用户手柄输入与退回桌面的串口动作争抢。
-        if let Some(error) = self.video_fault_at_stop(report.code) {
-            let (detail, neutral) = self.protect_after_video_fault(report.phase, Some(key), &error);
-            report.title = "视频采集硬故障".into();
-            report.detail = detail;
-            report.code = StopCode::DeviceLost;
-            report.controller_neutral = Some(neutral);
-            if report.outcome.is_some() {
-                report.outcome = Some(TidOutcome::DeviceLost);
-            }
+        if self.stop_for_video_fault(Some(key), &mut report) {
             outcome = RoundOutcome::DeviceLost;
-            self.release_run(report.code);
-            let output = self.controller.output();
-            report.inputs_stopped = Some(
-                !output.lease_active
-                    || output.connection_generation != self.expected_controller_gen,
-            );
         } else if let Some(stopped) = self.release_run(report.code) {
             report.inputs_stopped =
                 Some(!self.controller.output().lease_active || report.code == StopCode::DeviceLost);

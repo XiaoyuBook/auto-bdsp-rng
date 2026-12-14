@@ -612,7 +612,10 @@ impl<'a> HuntRunner<'a> {
         result
     }
 
-    fn run_admitted(
+    /// SPEC-06/LOCK：由宿主统一处理尚未入账的失败，避免先排空而丢失保护回执。
+    /// 使用已准入的定点或托管上下文。返回 `Err` 时宿主须按是否已建轮调用
+    /// [`AutomationContext::abort_with_report`] 或 [`AutomationContext::finish_run`]。
+    pub fn run_admitted(
         &self,
         ctx: &AutomationContext<'_>,
     ) -> Result<Arc<StopReport>, WorkflowFailure> {

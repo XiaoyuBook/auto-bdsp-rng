@@ -347,7 +347,7 @@ flowchart TD
 3. `TidRunner` 按 `triggerAdv = targetAdv − delay` 调度取名。在启动脚本前以及首条手柄输入完成准备、即将写出时，按同一单调时钟复核实际 Adv。搜索、定时器、脚本准备或首个输入准备结束时已过帧，均记 `missedTrigger`，取名报文为 0，再按轮次策略处理。准点时脚本只启动一次，确认键由脚本发出，随包 `取名.txt` 以 `A DOWN` 起步。默认脚本结束后停机，请玩家核对游戏内 TID。[归档取名入口](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/automation/auto_tid_rng.py#L1087) · [四种迟到回归](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/c2f8a8faed46a3b3faf2b60ba91b19dbf9f46d2e/desktop/tests/tid-service.test.cjs#L185)
 4. **人工核对（`SPEC-24`）**：取名脚本完成后直接结束，由玩家查看训练家卡片。自动 TID 工作流不为取名结果读帧或运行 OCR，旧 `ocrEnabled` 配置和旧 `displayTid` 区域均忽略。
 
-**两条工作流的断流保护（`SPEC-06`、`SPEC-LOCK`）**。视频后端硬故障在纯倒计时中也会阻断游戏按键。仅对当前运行绑定且仍在线的控制器执行归中。随后检查本代末张有效缓存帧，确认放大时双 HOME 退出缩放，再单 HOME 返回桌面。非放大或无法确认时单 HOME。保留真实终止原因并交给通知旁路。
+**两条工作流的断流保护（`SPEC-06`、`SPEC-LOCK`）**。视频后端硬故障在纯倒计时中也会阻断游戏按键。仅对当前运行绑定且仍在线的控制器执行归中。随后检查本代末张有效缓存帧，确认放大时双 HOME 退出缩放，再单 HOME 返回桌面。非放大或无法确认时单 HOME。宿主通过 `run_admitted` 执行，网关处理返回的 `Err`。未建轮时用 `abort_with_report`，已建轮时用 `finish_run`，共用一次断流保护。第 0 轮没有轮次账本，直接把包含 HOME 警告、归中回执和断流原因的报告投递给通知与事件桥。独立调用 `run` 仍由运行器自行排空。
 
 ---
 

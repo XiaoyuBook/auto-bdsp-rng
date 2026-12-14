@@ -115,15 +115,28 @@ impl TidRunner {
         ctx: &AutomationContext<'_>,
         frozen: &TidRunFrozen,
     ) -> Result<Arc<StopReport>, WorkflowFailure> {
-        if let Err(error) = ctx.start_run(RunInfo {
+        // SPEC-LOCK：独立调用者仍由运行器排空失败的槽位。
+        let result = self.run_admitted(ctx, frozen);
+        if let Err(error) = &result {
+            ctx.abort_run(error.code);
+        }
+        result
+    }
+
+    /// SPEC-06/LOCK：按已准入的上下文和冻结配置执行。宿主收到 `Err` 后须按是否已建轮
+    /// 调用 [`AutomationContext::abort_with_report`] 或 [`AutomationContext::finish_run`]，
+    /// 由同一次停机提供归中回执和保护警告。
+    pub fn run_admitted(
+        &self,
+        ctx: &AutomationContext<'_>,
+        frozen: &TidRunFrozen,
+    ) -> Result<Arc<StopReport>, WorkflowFailure> {
+        ctx.start_run(RunInfo {
             kind: TaskKind::Tid,
             start_point: frozen.config.start,
             loop_mode: frozen.config.loop_mode,
             started_at: (ctx.wall_now_ms)(),
-        }) {
-            ctx.abort_run(error.code);
-            return Err(error);
-        }
+        })?;
         let mut round = 1;
         loop {
             let key = RoundKey::new(ctx.permit.run_id(), round);
@@ -133,7 +146,7 @@ impl TidRunner {
             } else {
                 Phase::Capture
             };
-            if let Err(error) = ctx.start_round(
+            ctx.start_round(
                 &key,
                 TaskKind::Tid,
                 initial_phase,
@@ -146,10 +159,7 @@ impl TidRunner {
                     script_wait_frames: 0,
                     shiny_threshold_sec: None,
                 },
-            ) {
-                ctx.abort_run(error.code);
-                return Err(error);
-            }
+            )?;
             let result =
                 run_round(ctx, &key, frozen, use_seed_script).unwrap_or_else(RoundEnd::failure);
             // SPEC-13 / SPEC-LOOP: 可恢复的测种失败只在允许重跑测种脚本时计入新一轮。
@@ -161,10 +171,7 @@ impl TidRunner {
                 if let Err(error) = ctx.check() {
                     return finish(ctx, &key, RoundEnd::failure(error));
                 }
-                if let Err(error) = ctx.finish_round(&key, result.round_outcome) {
-                    ctx.abort_run(error.code);
-                    return Err(error);
-                }
+                ctx.finish_round(&key, result.round_outcome)?;
                 round += 1;
             } else {
                 return finish(ctx, &key, result);

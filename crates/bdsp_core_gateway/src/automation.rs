@@ -769,7 +769,10 @@ impl CoreGateway {
                 move |gateway, context| {
                     let store = gateway.delay_store().map_err(WorkflowFailure::script)?;
                     let provider = StoreRoundConfigProvider::new(&gateway.config, store);
-                    HuntRunner::new(frozen, &provider).run(context).map(|_| ())
+                    // SPEC-06：准备阶段失败也交给 automation_failed，保护和报告只结算一次。
+                    HuntRunner::new(frozen, &provider)
+                        .run_admitted(context)
+                        .map(|_| ())
                 },
             ),
             Err(err) => {
@@ -848,7 +851,7 @@ impl CoreGateway {
                 info,
                 // SPEC-22/9C：与主动保存共用规范化和原子替换，TID 启动回执仍只含 runId。
                 move || pending.commit().map(|_| None).map_err(error),
-                move |_, context| TidRunner.run(context, &frozen).map(|_| ()),
+                move |_, context| TidRunner.run_admitted(context, &frozen).map(|_| ()),
             ),
             Err(err) => {
                 self.drain_automation_permit(&permit);
@@ -1066,7 +1069,7 @@ impl CoreGateway {
             || RoundKey::new(run_id, 0),
             |round| round.summary.key.clone(),
         );
-        let report = StopReport {
+        let mut report = StopReport {
             key: key.clone(),
             phase: active.map_or(Phase::Idle, |round| round.phase),
             code: failure.code,
@@ -1097,8 +1100,8 @@ impl CoreGateway {
                 return;
             }
         }
-        // SPEC-06: 准备阶段无账本终态供通知桥订阅，沿同一渠道传递精确的错误原因。
-        context.abort_run(failure.code);
+        // SPEC-06：第 0 轮没有账本终态。先完成一次保护，再由同一份报告生成通知和弹窗。
+        context.abort_with_report(&mut report);
         if report.code == StopCode::DeviceLost {
             self.dispatch_preparation_device_fault(&report);
         }

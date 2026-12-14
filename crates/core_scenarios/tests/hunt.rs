@@ -1269,11 +1269,12 @@ fn video_fault_parks_controller_and_notifies_during_preparation_and_wait() {
     use video_hub::{FrameHub, VideoError};
 
     // SPEC-06: 接管时和纯倒计时时都回传真实后端故障。缓存末帧有缩放提示时才双按退出。
-    for (preparing, zoomed, no_frames) in [
-        (true, true, false),
-        (false, true, false),
-        (false, false, false),
-        (false, true, true),
+    for (preparing, zoomed, no_frames, home_fails) in [
+        (true, false, false, true),
+        (true, true, false, false),
+        (false, true, false, false),
+        (false, false, false, false),
+        (false, true, true, false),
     ] {
         let (fault_tx, fault_rx) = mpsc::channel();
         let (toast_tx, toast_rx) = mpsc::channel();
@@ -1313,6 +1314,10 @@ fn video_fault_parks_controller_and_notifies_during_preparation_and_wait() {
                         .lock()
                         .unwrap()
                         .push(serial.reports().last().cloned());
+                    // SPEC-06：已收到首个归中报文，退 HOME 前串口才掉线。保护失败不能只写日志。
+                    if home_fails {
+                        serial.set_disconnected(true);
+                    }
                     if zoomed {
                         "缩放模式".into()
                     } else {
@@ -1364,7 +1369,14 @@ fn video_fault_parks_controller_and_notifies_during_preparation_and_wait() {
             fence
         };
         let mut next = fence;
-        for index in 0..if zoomed { 3 } else { 1 } {
+        let homes = if home_fails {
+            0
+        } else if zoomed {
+            3
+        } else {
+            1
+        };
+        for index in 0..homes {
             let pressed =
                 replay.pressed_index(next, |report| report.buttons == [SwitchButton::Home]);
             next = replay.release_after(next, |report| report.buttons == [SwitchButton::Home]);
@@ -1386,12 +1398,43 @@ fn video_fault_parks_controller_and_notifies_during_preparation_and_wait() {
         assert_eq!(stop["report"]["round"], if preparing { 0 } else { 1 });
         let toast = toast_rx.recv_timeout(replay::WAIT).unwrap();
         assert_eq!(toast.run_id, run["runId"].as_str().unwrap());
+        // SPEC-06：第 0 轮和已入账轮次的弹窗、通知与重连快照都保留停机结果。串口写出并非设备确认。
+        let receipt = &stop["report"]["controllerNeutral"];
+        assert_eq!(
+            reason.contains("返回 Switch 桌面失败"),
+            home_fails,
+            "{stop}"
+        );
+        assert_eq!(stop["report"]["inputsStopped"], true);
+        assert_eq!(
+            receipt["status"],
+            if home_fails { "failed" } else { "unconfirmed" }
+        );
+        assert!(toast.detail.starts_with(reason), "{toast:?}");
+        assert!(toast.detail.contains(if home_fails {
+            "归中失败"
+        } else {
+            "归中尚未确认"
+        }));
+        let restored = replay.core.snapshot_bundle().events;
+        let stops: Vec<_> = restored
+            .iter()
+            .filter(|e| e["type"] == "run.stopped")
+            .collect();
+        assert_eq!(stops, [&stop]);
         assert!(
             toast
                 .detail
                 .starts_with(&format!("视频采集硬故障：{fault}"))
         );
         let reports = replay.reports();
+        assert_eq!(
+            reports[fence..]
+                .iter()
+                .filter(|r| r.buttons == [SwitchButton::Home])
+                .count(),
+            homes
+        );
         assert_eq!(reports[fence], SwitchReport::NEUTRAL);
         assert!(
             reports[fence..]
@@ -1399,6 +1442,7 @@ fn video_fault_parks_controller_and_notifies_during_preparation_and_wait() {
                 .all(|r| *r == SwitchReport::NEUTRAL || r.buttons == [SwitchButton::Home])
         );
         assert_eq!(*ocr_reports.lock().unwrap(), [Some(SwitchReport::NEUTRAL)]);
+        replay.serial.set_disconnected(false);
         replay.shutdown();
     }
 }

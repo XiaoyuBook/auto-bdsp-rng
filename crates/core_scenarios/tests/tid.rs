@@ -933,6 +933,56 @@ fn tid_without_ocr_checks_zoom_before_both_seed_scripts() {
 }
 
 #[test]
+fn tid_preparation_keeps_video_and_neutral_failures_in_the_round_zero_report() {
+    // SPEC-06/22：接管时同一代视频断流，轮前保护的首个归中也失败。不能继续测种或漏掉清理结果。
+    let (entered, at_takeover) = mpsc::channel();
+    let (resume, decision) = mpsc::channel();
+    let fixture = Fixture::with_host(
+        Scenario::VideoOutage,
+        Arc::new(StartupHost {
+            entered,
+            resume: Mutex::new(decision),
+        }),
+    );
+    let hub = fixture.core.frame_hub();
+    let transport = fixture.transport.clone();
+    let before = transport.reports();
+    let run = thread::scope(|scope| {
+        scope.spawn(move || {
+            at_takeover.recv_timeout(TIMEOUT).unwrap();
+            let deadline = Instant::now() + TIMEOUT;
+            while hub.hard_fault(hub.generation()).is_none() {
+                assert!(Instant::now() < deadline, "准备阶段未收到断流故障");
+                thread::sleep(Duration::from_millis(10));
+            }
+            transport.set_disconnected(true);
+            resume.send(Ok(())).unwrap();
+        });
+        fixture.start(Scenario::VideoOutage)
+    });
+    let events = fixture.finish(&run);
+    assert!(!events.iter().any(|e| e["type"] == "round.started"));
+    let stops: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "run.stopped")
+        .collect();
+    assert_eq!(stops.len(), 1);
+    let report = &stops[0]["report"];
+    let detail = report["detail"].as_str().unwrap();
+    assert_eq!(report["round"], 0);
+    assert_eq!(report["code"], "deviceLost");
+    assert!(detail.starts_with("视频采集硬故障：连续 5 秒无新帧"));
+    assert!(detail.contains("返回 Switch 桌面失败"), "{report}");
+    assert_eq!(report["controllerNeutral"]["status"], "failed");
+    assert_eq!(report["controllerNeutral"]["errorCode"], "neutral_failed");
+    assert_eq!(report["inputsStopped"], true);
+    assert_eq!(fixture.transport.reports(), before);
+    assert!(!fixture.core.controller_port().output().input_locked());
+    fixture.transport.set_disconnected(false);
+    fixture.core.shutdown_drain().unwrap();
+}
+
+#[test]
 fn tid_countdown_blocks_naming_after_sustained_video_outage() {
     let fixture = Fixture::new(Scenario::VideoOutage);
     let run = fixture.start(Scenario::VideoOutage);
