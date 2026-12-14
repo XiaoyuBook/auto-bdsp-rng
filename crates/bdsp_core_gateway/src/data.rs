@@ -2903,6 +2903,13 @@ mod tests {
             .unwrap()
             .remove(0);
         assert_eq!(scan.group_mask(&row), Some(3));
+        // SPEC-21：独立定点表使用 u32 位掩码，与自动定点的命中序号列表分别检查。
+        let mut boundary = query.clone();
+        boundary["groups"] = json!(vec![json!({}); 32]);
+        let full = StaticScan::new(decode(boundary.clone()).unwrap()).unwrap();
+        assert_eq!(full.group_mask(&row), Some(u32::MAX));
+        boundary["groups"].as_array_mut().unwrap().push(json!({}));
+        assert!(StaticScan::new(decode(boundary).unwrap()).is_err());
         let mut reject = query;
         reject["filter"]["ability"] = json!((row.ability + 1) % 3);
         assert_eq!(

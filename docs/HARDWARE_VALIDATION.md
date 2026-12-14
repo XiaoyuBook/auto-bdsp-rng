@@ -148,11 +148,11 @@ PAD-01 在当晚多次复现，12 月 8 日 00:07 玩家确认修复版实机通
 
 ## 眨眼采集 · 各入口对匹配阈值的限制不同（SPEC-15）
 
-**2026-12-09 审查定案，待修复及实机复测。** 在版本 `4d5b3e8` 加载一份阈值为 `0.35` 的主角眼睛配置。保存后可以开始试测，自动定点预检却要求阈值大于 `0.40`。编辑器可调范围为 `0.50～0.99`，同样的低阈值在小卡比兽试测入口也会被拒绝。[配置存储](../crates/bdsp_config_store/src/seed_config.rs#L625)、[编辑控件](../frontend/src/ui/SeedConfigEditor.tsx#L267)、[试测及手动采集](../crates/bdsp_core_gateway/src/capture.rs#L267)、[自动预检](../crates/bdsp_automation/src/preflight.rs#L591)
+**2026-12-09 审查定案，待修复及实机复测。** 在版本 `4d5b3e8` 加载一份阈值为 `0.35` 的主角眼睛配置。保存后可以开始试测，自动定点预检却要求阈值大于 `0.40`。编辑器可调范围为 `0.50～0.99`，同样的低阈值在小卡比兽试测入口也会被拒绝。[配置存储](../crates/bdsp_config_store/src/seed_config.rs#L625)、[编辑控件](../frontend/src/ui/SeedConfigEditor.tsx#L267)、[试测及手动采集](../crates/bdsp_core_gateway/src/capture.rs#L267)、[自动预检](../crates/bdsp_automation/src/preflight.rs#L593)
 
 **验收按 Project_Xs 的输入范围和识别条件分别核对。** 枚举阈值 `0`、`0.01`、`0.35`、`0.40`、`1`。在其他启动条件满足时，两种模板均可编辑、保存、试测并启动采集，自动预检接受相同的值。固定反例用阈值 `0.35`，在可接收新眨眼时给入匹配分数 `0.20` 的一帧，主角应进入闭眼判定。小卡比兽在该阈值下也能启动，但任何匹配分数都不会计为眨眼。另以分数恰好等于检测下界或等于阈值的帧核对严格比较。[Project_Xs 阈值控件](../third_party/Project_Xs_CHN/src/player_blink_gui.py#L225)、[主角检测](../third_party/Project_Xs_CHN/src/rngtool.py#L87)、[小卡比兽检测](../third_party/Project_Xs_CHN/src/rngtool.py#L251)
 
-**2026-12-09 代码修复与离线回归（待实机复测）。** 统一[Seed 配置编辑器](../frontend/src/ui/SeedConfigEditor.tsx#L267)、[试测与手动采集](../crates/bdsp_core_gateway/src/capture.rs#L267)、[自动预检](../crates/bdsp_automation/src/preflight.rs#L591)及[眨眼采集动作](../crates/bdsp_actions/src/blink.rs#L225)对眼睛匹配阈值的合法区间为闭区间 `[0, 1]`，并将检测下界仅保留在[逐帧闭眼判定](../crates/bdsp_rng/src/blink.rs#L27)的严格比较（主角 `0.01 < score < threshold`，小卡比兽 `0.40 < score < threshold`）。修复前编辑器限制 `0.50～0.99` 且小卡比兽 `0.35` 被 `capture.start` 与预检拒绝；修复后离线回归覆盖 `[0, 0.01, 0.35, 0.40, 1]`、越界与非有限值以及所有严格比较边界（[前端滑块与数值框](../frontend/src/lib/capture-spec.test.ts#L34)、[多入口阈值与越界拒绝](../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs#L417)、[逐帧严格边界枚举](../crates/bdsp_rng/tests/golden.rs#L104)），**待实机复测（HW-12）**。
+**2026-12-09 代码修复与离线回归（待实机复测）。** 统一[Seed 配置编辑器](../frontend/src/ui/SeedConfigEditor.tsx#L267)、[试测与手动采集](../crates/bdsp_core_gateway/src/capture.rs#L267)、[自动预检](../crates/bdsp_automation/src/preflight.rs#L593)及[眨眼采集动作](../crates/bdsp_actions/src/blink.rs#L225)对眼睛匹配阈值的合法区间为闭区间 `[0, 1]`，并将检测下界仅保留在[逐帧闭眼判定](../crates/bdsp_rng/src/blink.rs#L27)的严格比较（主角 `0.01 < score < threshold`，小卡比兽 `0.40 < score < threshold`）。修复前编辑器限制 `0.50～0.99` 且小卡比兽 `0.35` 被 `capture.start` 与预检拒绝；修复后离线回归覆盖 `[0, 0.01, 0.35, 0.40, 1]`、越界与非有限值以及所有严格比较边界（[前端滑块与数值框](../frontend/src/lib/capture-spec.test.ts#L34)、[多入口阈值与越界拒绝](../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs#L417)、[逐帧严格边界枚举](../crates/bdsp_rng/tests/golden.rs#L104)），**待实机复测（HW-12）**。
 
 <a id="pre-hardware-review-2026-12-09"></a>
 

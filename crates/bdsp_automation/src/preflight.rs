@@ -164,7 +164,7 @@ fn response(request: &PreflightRequest, items: Vec<ReadinessCheckItem>) -> Prefl
     }
 }
 
-/// 将 DTO 筛选转换为可冻结的账本目标，拒绝无效物种、条件数、越界值和倒置区间。
+/// 将 DTO 筛选转换为可冻结的账本目标，拒绝无效物种、空条件列表、越界值和倒置区间。
 pub fn decode_target(
     config: &bdsp_config_store::configs::HuntTarget,
 ) -> Result<HuntTarget, WorkflowFailure> {
@@ -172,8 +172,10 @@ pub fn decode_target(
         .ok()
         .filter(|species| *species != 0)
         .ok_or_else(|| WorkflowFailure::script("请选择有效的定点物种"))?;
-    if !(1..=20).contains(&config.groups.len()) {
-        return Err(WorkflowFailure::script("请设置 1 至 20 组目标条件"));
+    // SPEC-08/21：普通定点与托管按列表冻结并记录所有命中组。原版的展示行数和
+    // 独立定点表的 32 位掩码均不限制自动任务，非空时须逐组校验至最后一组。
+    if config.groups.is_empty() {
+        return Err(WorkflowFailure::script("请至少设置一组目标条件"));
     }
     let groups = config
         .groups

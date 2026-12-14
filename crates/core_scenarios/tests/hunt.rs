@@ -2001,3 +2001,60 @@ fn spec21_stat_bounds_block_before_seed_and_do_not_drop_other_groups() {
     }
     replay.shutdown();
 }
+
+#[test]
+fn spec21_hunt_keeps_late_and_overlapping_indices_beyond_the_twentieth_group() {
+    // SPEC-21：固定语料的 493 在 Adv 100 只有个性 26。校验实际锁定、存档回读和手柄按键。
+    for (n, all) in [(21, false), (33, false), (33, true)] {
+        let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+        let mut groups = vec![json!({"characteristicIds":[if all {26} else {0}]}); n];
+        groups[n - 1] = json!({"characteristicIds":[26]});
+        let setup = full_hunt_config(json!({
+            "target":{"species":493,"groups":groups},"seedConfigId":"config_hunt_replay.json",
+            "start":"capture","range":100,"maxWait":100,"loop":{"kind":"once"},"shinyThresholdSec":0,
+            "delay":{"strategy":"fixed","base":100,"nextEstimate":100,"window":5},"scripts":{"shiny":"shiny.txt"}
+        }));
+        replay.request("hunt.saveConfig", json!({"config":setup}));
+        let saved = replay.request("hunt.getConfig", json!({}));
+        assert_eq!(saved["target"]["groups"], json!(groups));
+        let events = replay.core.subscribe_events();
+        let run = replay.request("hunt.start", json!({"config":saved}));
+        replay.capture(1, &corpus());
+        replay.clock.run_live();
+        let stop = replay.event("run.stopped", |_| true);
+        assert_eq!(stop["report"]["code"], "completed");
+        let locked: Vec<_> = events
+            .try_iter()
+            .filter(|e| e.event["type"] == "target.locked")
+            .map(|e| e.event["candidate"].clone())
+            .collect();
+        assert_eq!(locked.len(), 1);
+        let expected = if all {
+            (0..n).collect::<Vec<_>>()
+        } else {
+            vec![n - 1]
+        };
+        assert_eq!(locked[0]["adv"], 100);
+        assert_eq!(locked[0]["matchedGroups"], json!(expected));
+        let page = replay.request(
+            "records.candidates",
+            json!({"runId":run["runId"],"round":1,"offset":0,"limit":1}),
+        );
+        assert_eq!(page["rows"][0]["matchedGroups"], json!(expected), "{page}");
+        let keys: Vec<_> = replay
+            .reports()
+            .into_iter()
+            .flat_map(|r| r.buttons)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                SwitchButton::L,
+                SwitchButton::L,
+                SwitchButton::L,
+                SwitchButton::A
+            ]
+        );
+        replay.shutdown();
+    }
+}

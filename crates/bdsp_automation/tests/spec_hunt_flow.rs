@@ -975,3 +975,44 @@ fn spec21_stat_bounds_are_checked_per_field_and_per_group() {
         }
     }
 }
+
+#[test]
+fn spec21_automatic_targets_validate_every_group_without_a_display_limit() {
+    use bdsp_automation::preflight::decode_target;
+    // SPEC-08/21：自动流程保存全部命中序号，不能把界面行数或独立定点表的位宽当作条件数上限。
+    for (species, managed) in [
+        (493, false),
+        (387, false),
+        (387, true),
+        (390, true),
+        (393, true),
+    ] {
+        for n in [0, 1, 20, 21, 32, 33] {
+            let mut cfg = HuntConfig::default();
+            cfg.target.species = species;
+            cfg.starter_auto = managed;
+            cfg.target.groups = (0..n)
+                .map(|i| json!({"height":[i,i]}).as_object().unwrap().clone())
+                .collect();
+            let status = check(&cfg, &FrozenScripts::new(), "target");
+            let missing = Some(ReadinessCheckStatus::Missing);
+            if n == 0 {
+                assert_eq!(status, missing);
+                assert!(decode_target(&cfg.target).is_err());
+                continue;
+            }
+            assert_eq!(
+                status,
+                Some(ReadinessCheckStatus::Ok),
+                "{species} {managed} {n}"
+            );
+            let target = decode_target(&cfg.target).unwrap();
+            assert_eq!(target.groups.len(), n);
+            assert_eq!(target.groups[n - 1].height, Some([(n - 1) as u8; 2]));
+            // SPEC-21：早先有效的条件不能掩盖最后一组的倒置区间。
+            cfg.target.groups[n - 1].insert("height".into(), json!([42, 41]));
+            assert_eq!(check(&cfg, &FrozenScripts::new(), "target"), missing);
+            assert!(decode_target(&cfg.target).is_err());
+        }
+    }
+}
