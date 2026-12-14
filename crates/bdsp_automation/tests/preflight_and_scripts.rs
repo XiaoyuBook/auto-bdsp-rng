@@ -279,6 +279,12 @@ fn advance_integer_declarations_match_the_executed_controller_inputs() {
             100,
             0,
         ),
+        // SPEC-05：取拼接后第二个整数，与首元素的字符串类型无关。分别检查注入后的 A 持续时间。
+        (
+            "$前 = ['错']\n$后 = [7]\n$表 = $前 + $后\n_目标帧数 = $表[1]\nA _目标帧数",
+            100,
+            0,
+        ),
     ] {
         let advance = script(text);
         let scripts = FrozenScripts::from([

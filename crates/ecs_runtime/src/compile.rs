@@ -192,8 +192,7 @@ impl ScriptProgram {
             let (key, op, rhs) = assignment(self.signatures.get(&ins.address)?)?;
             // SPEC-05/09：入口只覆盖自身开关，库内单 $ 仍可独立参与共享参数的初值计算。
             let binding = self.variable_key(&ins.address, key);
-            // SPEC-05：整数下标和分母必须按实际值检查。最终初值只留整数，中间赋值若重复引入
-            // 既有集合，则仅传播拼接后的类型，避免 $页 = $页 + $页 逐行翻倍占用内存。
+            // SPEC-05：直接常量仍复用真实运算，反复组合既有集合时保留下标与长度而不展开。
             let materialize = binding == (false, name)
                 || reads
                     .filter(|read| {
@@ -247,7 +246,6 @@ impl ScriptProgram {
     ) -> Option<Initial> {
         use Initial::{Array, DynamicInt, Known, Text};
         let evaluate = |e| self.initial_value(e, vars, materialize, address);
-        let array = |v: Initial| if materialize { v } else { v.shape() };
         Some(match expr {
             Expr::Value(v) => Known(v),
             Expr::Read(key) if key.starts_with('@') || key.eq_ignore_ascii_case("$$TIME") => {
@@ -263,52 +261,39 @@ impl ScriptProgram {
                 _ => return None,
             },
             Expr::Binary(op, a, b) => evaluate(*a)?.binary(&op, evaluate(*b)?, materialize)?,
+            // SPEC-05：元素可以是设备读数，字面数组的长度仍然固定。直接声明的元素须同型。
             Expr::Array(items) => items
                 .into_iter()
-                .try_fold(array(Known(Value::Array(Vec::new()))), |a, e| {
-                    a.append(evaluate(e)?)
+                .try_fold(Known(Value::Array(Vec::new())), |a, e| {
+                    a.append(evaluate(e)?, materialize)
                 })?,
             Expr::Index(v, index) => {
-                let index = evaluate(*index)?;
-                if !index.integer() {
-                    return None;
-                }
-                match (evaluate(*v)?, index) {
-                    (Known(v), Known(i)) => Known(index_value(v, i.int().ok()?).ok()?),
-                    (v, _) => match v.shape() {
-                        Array(Some(element)) => (*element).clone(),
-                        Text => Text,
-                        _ => return None,
-                    },
+                let value = evaluate(*v)?;
+                match evaluate(*index)? {
+                    Known(Value::Int(i)) => value.element(usize::try_from(i).ok()?)?,
+                    DynamicInt => value.element(0)?.shape(),
+                    _ => return None,
                 }
             }
             Expr::Slice(v, start, end) => {
                 let bound =
                     |b: Option<Box<Expr>>| b.map_or(Some(Known(Value::Void)), |e| evaluate(*e));
                 let (v, a, b) = (evaluate(*v)?, bound(start)?, bound(end)?);
-                if ![&a, &b]
-                    .into_iter()
-                    .all(|i| i.integer() || matches!(i, Known(Value::Void)))
-                {
-                    return None;
-                }
-                match (v, a, b) {
-                    (Known(v), Known(a), Known(b)) => Known(slice_value(v, a, b).ok()?),
-                    (v, _, _) => match v.shape() {
-                        collection @ (Text | Array(_)) => collection,
-                        _ => return None,
-                    },
-                }
+                v.slice(a, b)?
             }
             Expr::Call(name, args) => {
                 let mut args = args.into_iter();
                 match name.to_ascii_uppercase().as_str() {
                     "LEN" => match evaluate(args.next()?)? {
                         Known(v) => Known(length_value(&v).ok()?),
-                        Text | Array(_) => DynamicInt,
+                        Text(n) | Array(n, _) => {
+                            n.map_or(DynamicInt, |n| Known(Value::Int(n as i32)))
+                        }
                         _ => return None,
                     },
-                    "APPEND" => array(evaluate(args.next()?)?).append(evaluate(args.next()?)?)?,
+                    "APPEND" => {
+                        evaluate(args.next()?)?.append(evaluate(args.next()?)?, materialize)?
+                    }
                     "RAND" => {
                         if let Some(arg) = args.next()
                             && !evaluate(arg)?.integer()
@@ -336,57 +321,150 @@ impl ScriptProgram {
 enum Initial {
     Known(Value),
     DynamicInt,
-    Text,
-    Array(Option<Rc<Initial>>),
+    Text(Option<usize>),
+    Array(Option<usize>, Rc<Elements>),
+}
+
+// SPEC-05/09：预检不能展开 $a = $a + $a，也不能把后半段误当作首元素。
+// 拼接与切片只共享原数组，沿确定下标查找时每层只走一侧。动态切片沿用元素类型。
+enum Elements {
+    Items(Vec<Initial>),
+    Join(usize, Initial, Initial),
+    Slice(Initial, usize),
+    Dynamic(Option<Initial>),
 }
 
 impl Initial {
-    // SPEC-05：重复组合既有集合时只传类型，不展开复制内容。其余可确定的表达式按真实值取下标。
+    fn share_array(self) -> Self {
+        match self {
+            Self::Known(Value::Array(items)) => Self::Array(
+                Some(items.len()),
+                Rc::new(Elements::Items(
+                    items.into_iter().map(Self::Known).collect(),
+                )),
+            ),
+            other => other,
+        }
+    }
+
+    // SPEC-05：动态下标不能把首元素的数值当作实际读数，尤其不能据此判定分母为零。
     fn shape(self) -> Self {
         match self {
-            Self::Known(Value::Text(_)) => Self::Text,
-            Self::Known(Value::Array(items)) => Self::Array(
-                items
-                    .into_iter()
-                    .next()
-                    .map(|v| Rc::new(Self::Known(v).shape())),
+            Self::Known(Value::Text(_)) | Self::Text(_) => Self::Text(None),
+            Self::Known(Value::Array(_)) | Self::Array(_, _) => Self::Array(
+                None,
+                Rc::new(Elements::Dynamic(self.element(0).map(Self::shape))),
             ),
             Self::Known(Value::Int(_)) => Self::DynamicInt,
             other => other,
         }
     }
 
+    fn element(&self, mut index: usize) -> Option<Self> {
+        let mut source = self;
+        loop {
+            match source {
+                Self::Known(value) => {
+                    return Some(Self::Known(
+                        index_value(value.clone(), index.try_into().ok()?).ok()?,
+                    ));
+                }
+                Self::Text(len) => {
+                    return len.is_none_or(|n| index < n).then_some(Self::Text(Some(1)));
+                }
+                Self::Array(len, data) if len.is_none_or(|n| index < n) => match data.as_ref() {
+                    Elements::Items(items) => return items.get(index).cloned(),
+                    Elements::Dynamic(element) => return element.clone(),
+                    Elements::Join(split, left, right) => {
+                        if index < *split {
+                            source = left;
+                        } else {
+                            index -= split;
+                            source = right;
+                        }
+                    }
+                    Elements::Slice(array, start) => {
+                        index += start;
+                        source = array;
+                    }
+                },
+                _ => return None,
+            }
+        }
+    }
+
+    fn slice(self, start: Self, end: Self) -> Option<Self> {
+        // SPEC-05：与运行时一样按字符或元素计数，左闭右开。仅未知的边界留到执行时判断。
+        let len = match &self {
+            Self::Known(Value::Text(s)) => Some(s.chars().count()),
+            Self::Known(Value::Array(items)) => Some(items.len()),
+            Self::Array(len, _) | Self::Text(len) => *len,
+            _ => return None,
+        };
+        let bound = |v, default| match v {
+            Self::Known(Value::Void) => Some(default),
+            Self::DynamicInt => Some(None),
+            Self::Known(Value::Int(n)) => {
+                let n = usize::try_from(n).ok()?;
+                len.is_none_or(|length| n <= length).then_some(Some(n))
+            }
+            _ => None,
+        };
+        if let (Self::Known(value), Self::Known(a), Self::Known(b)) = (&self, &start, &end) {
+            return Some(Self::Known(
+                slice_value(value.clone(), a.clone(), b.clone()).ok()?,
+            ));
+        }
+        let (Some(a), Some(b)) = (bound(start, Some(0))?, bound(end, len)?) else {
+            return Some(self.shape());
+        };
+        let n = b.checked_sub(a)?;
+        Some(match self {
+            Self::Array(_, _) => Self::Array(Some(n), Rc::new(Elements::Slice(self, a))),
+            _ => Self::Text(Some(n)),
+        })
+    }
+
     fn integer(&self) -> bool {
         matches!(self, Self::Known(Value::Int(_)) | Self::DynamicInt)
+    }
+
+    fn text(&self) -> bool {
+        matches!(self, Self::Text(_) | Self::Known(Value::Text(_)))
     }
 
     fn same_type(&self, other: &Self) -> bool {
         match (self, other) {
             (
-                Self::Text | Self::Known(Value::Text(_)),
-                Self::Text | Self::Known(Value::Text(_)),
-            )
-            | (
-                Self::Array(_) | Self::Known(Value::Array(_)),
-                Self::Array(_) | Self::Known(Value::Array(_)),
+                Self::Array(_, _) | Self::Known(Value::Array(_)),
+                Self::Array(_, _) | Self::Known(Value::Array(_)),
             ) => true,
             (Self::Known(a), Self::Known(b)) => {
                 std::mem::discriminant(a) == std::mem::discriminant(b)
             }
-            _ => self.integer() && other.integer(),
+            _ => self.integer() && other.integer() || self.text() && other.text(),
         }
     }
 
-    fn append(self, item: Self) -> Option<Self> {
+    fn append(self, item: Self, materialize: bool) -> Option<Self> {
         let (array, item) = match (self, item) {
-            (Self::Known(a), Self::Known(v)) => return Some(Self::Known(append_value(a, v).ok()?)),
+            (Self::Known(a), Self::Known(v)) if materialize => {
+                return Some(Self::Known(append_value(a, v).ok()?));
+            }
             pair => pair,
         };
-        match array.shape() {
-            Self::Array(None) => Some(Self::Array(Some(Rc::new(item.shape())))),
-            Self::Array(Some(first)) if first.same_type(&item) => Some(Self::Array(Some(first))),
-            _ => None,
+        // SPEC-05：APPEND 与运行时一样按首元素检查类型，普通加号拼接允许两端类型不同。
+        if array
+            .element(0)
+            .is_some_and(|first| !first.same_type(&item))
+        {
+            return None;
         }
+        array.binary(
+            "+",
+            Self::Array(Some(1), Rc::new(Elements::Items(vec![item]))),
+            false,
+        )
     }
 
     fn binary(self, op: &str, right: Self, materialize: bool) -> Option<Self> {
@@ -394,20 +472,51 @@ impl Initial {
         if matches!(op, "and" | "or") {
             return None;
         }
-        let operand = |v: Self| match v {
-            Self::Known(Value::Array(_) | Value::Text(_))
-                if !materialize && matches!(op, "+" | "&") =>
-            {
-                v.shape()
+        let (left, right) = match (self, right) {
+            (Self::Known(a), Self::Known(b)) if materialize => {
+                return Some(Self::Known(expr::binary(op, a, b).ok()?));
             }
-            _ => v,
+            (a, b) if op == "+" => (a.share_array(), b.share_array()),
+            pair => pair,
         };
-        match (operand(self), operand(right)) {
+        // SPEC-05：长度按 Unicode 字符数相加，既可校验 LEN 分母，也不复制自拼接后的文本。
+        if op == "+" && left.text() && right.text() || op == "&" && (left.text() || right.text()) {
+            let width = |v: &Self| match v {
+                Self::Known(v) => Some(v.to_string().chars().count()),
+                Self::Text(n) => *n,
+                _ => None,
+            };
+            let len = width(&left)
+                .zip(width(&right))
+                .and_then(|(a, b)| a.checked_add(b));
+            return Some(Self::Text(len));
+        }
+        if op == "+"
+            && let (Self::Array(a, _), Self::Array(b, _)) = (&left, &right)
+        {
+            if *a == Some(0) {
+                return Some(right);
+            }
+            if *b == Some(0) {
+                return Some(left);
+            }
+            if let (Some(split), Some(n)) = (*a, *b)
+                && let Some(len) = split.checked_add(n)
+            {
+                return Some(Self::Array(
+                    Some(len),
+                    Rc::new(Elements::Join(split, left, right)),
+                ));
+            }
+            // SPEC-05：动态切片或长度超出本机可表示范围时只沿用元素类型，不猜测索引或报越界。
+            return Some(if left.element(0).is_some() {
+                left.shape()
+            } else {
+                right.shape()
+            });
+        }
+        match (left, right) {
             (Self::Known(a), Self::Known(b)) => Some(Self::Known(expr::binary(op, a, b).ok()?)),
-            // SPEC-05：预检只需知道 LEN 可产生整数，反复自拼接不能按 2 的幂次分配内存。
-            (Self::Text, Self::Text) if op == "+" => Some(Self::Text),
-            (Self::Text, _) | (_, Self::Text) if op == "&" => Some(Self::Text),
-            (Self::Array(a), Self::Array(b)) if op == "+" => Some(Self::Array(a.or(b))),
             (_, Self::Known(Value::Int(0))) if matches!(op, "/" | "\\" | "%") => None,
             (a, b)
                 if a.integer()
@@ -1370,6 +1479,69 @@ fn valid_type(name: &str, allow_void: bool) -> bool {
 }
 
 #[test]
+fn integer_preflight_checks_known_indices_after_concatenation() {
+    // SPEC-05/09：最小反例是 $a=[1]、$b=$a+$a、_目标帧数=$b[2]。缓存中间结果不能改变边界。
+    for n in 1..=3 {
+        let values = vec!["1"; n].join(",");
+        for (setup, array) in [
+            ("$b=$a+$a", "$b"),
+            ("$c=$a\n$b=$a+$c", "$b"),
+            ("$a+=$a", "$a"),
+            ("", "($a+$a)"),
+        ] {
+            let len = 2 * n as i32;
+            for i in -1..=len + 1 {
+                let text = format!("$a=[{values}]\n{setup}\n_目标帧数={array}[{i}]");
+                let program = compile_text("入口.ecs", &text).unwrap();
+                assert_eq!(
+                    program.integer_initializer("_目标帧数").is_some(),
+                    (0..len).contains(&i),
+                    "{text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_preflight_keeps_lengths_and_selected_values_without_guessing_dynamic_data() {
+    // SPEC-05：数组拼接允许两侧类型不同。只校验选中位置，切片和 LEN 使用真实长度，未知量不当零。
+    for (body, valid) in [
+        ("$a=[1]\n$b=['错']\n$c=$a+$b\n_目标帧数=$c[1]", false),
+        ("$a=['错']\n$b=[1]\n$c=$a+$b\n_目标帧数=$c[1]", true),
+        ("$a=[0]\n$b=$a+$a\n_目标帧数=1/$b[1]", false),
+        ("$a=[1]\n$b=$a+$a\n_目标帧数=1/(LEN($b)-2)", false),
+        ("$a=[1]\n$b=$a+$a\n_目标帧数=$b[LEN($b)-1]", true),
+        ("$a=[1]\n$b=$a+$a\n_目标帧数=LEN($b[0:3])", false),
+        ("$a=[1]\n$b=$a+$a\n_目标帧数=LEN($b[2:1])", false),
+        ("$a=[1,0]\n$b=$a+$a\n_目标帧数=1/$b[1:3][0]", false),
+        ("$a=[1,0]\n$b=$a+$a\n_目标帧数=1/$b[1:3][1]", true),
+        ("$a=[1]\n$b=[2]\n$c=[$a,$b]\n_目标帧数=$c[2][0]", false),
+        ("$a=[1]\n$b=$a+$a\n_目标帧数=APPEND($b,0)[3]", false),
+        ("$a='甲'\n$b=$a+$a\n_目标帧数=1/(LEN($b)-2)", false),
+        ("$a='甲'\n$b=$a+$a\n_目标帧数=LEN($b[1:2])", true),
+        ("$a='甲'\n$b=$a+$a\n_目标帧数=LEN($b[2])", false),
+        ("_目标帧数=[RAND(10)][1]", false),
+        ("_目标帧数=[RAND(10)][0]", true),
+        ("_目标帧数=1/[0,1][RAND(2)]", true),
+        ("_目标帧数=1/[0,@画面][1]", true),
+        ("_目标帧数=LEN([1,2][RAND(2):])", true),
+        ("_目标帧数=APPEND([][:RAND(1)],3)[0]", true),
+        // 直接使用的已知常量沿用运行时比较与文本格式，不能因拼接的内存保护丢掉值。
+        ("_目标帧数=1/(LEN('' & [1])-3)", false),
+        ("_目标帧数=LEN('' & ([1]==[1]))", true),
+        ("_目标帧数=LEN('' & ('a'+'b'=='ab'))", true),
+    ] {
+        let program = compile_text("入口.ecs", body).unwrap();
+        assert_eq!(
+            program.integer_initializer("_目标帧数").is_some(),
+            valid,
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn integer_preflight_does_not_materialize_concatenations() {
     // SPEC-05：仅用八次自拼接，验证预检不会真的展开集合作为初值。没有任何设备或大内存请求。
     for literal in ["'a'", "[1]"] {
@@ -1388,8 +1560,20 @@ fn integer_preflight_does_not_materialize_concatenations() {
             vars.insert(key, value);
         }
         assert!(
-            !matches!(vars[&key], Initial::Known(Value::Text(_) | Value::Array(_))),
+            matches!(
+                vars[&key],
+                Initial::Text(Some(256)) | Initial::Array(Some(256), _)
+            ),
             "{literal}"
         );
+        // 每次拼接只增加一个节点，不能把前一层内容复制两次。
+        if let Initial::Array(_, data) = &vars[&key] {
+            let Elements::Join(128, Initial::Array(_, left), Initial::Array(_, right)) =
+                data.as_ref()
+            else {
+                panic!("应保留数组拼接关系")
+            };
+            assert!(Rc::ptr_eq(left, right));
+        }
     }
 }
