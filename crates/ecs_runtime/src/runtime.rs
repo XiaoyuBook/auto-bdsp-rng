@@ -1053,7 +1053,8 @@ fn angle(degree: f64) -> (u8, u8) {
     (quantize(cos), quantize(-sin))
 }
 
-fn declared(value: Value, kind: &str) -> Result<Value, String> {
+// SPEC-05：预检只用这段纯类型转换验证已知实参，不调用自定义函数或设备。
+pub(crate) fn declared(value: Value, kind: &str) -> Result<Value, String> {
     if kind == "STRING" {
         return Ok(Value::Text(value.to_string()));
     }

@@ -41,6 +41,7 @@ pub(crate) const HIT_PARAMETER: &str = "_闪帧";
 
 pub(crate) const ADVANCE_PARAMETER: &str = "_目标帧数";
 pub(crate) const SWITCH_LOCAL: &str = "$精灵切换开关";
+const UNDERGROUND_LOCAL: &str = "$地下过帧";
 pub(crate) const TELEPORT_PARAMETER: &str = "_瞬移精灵槽位";
 
 /// 运行期保持不变的脚本、导入与标签。编译失败时不得进入自动流程。
@@ -48,8 +49,8 @@ pub(crate) const TELEPORT_PARAMETER: &str = "_瞬移精灵槽位";
 pub struct FrozenScript {
     program: Arc<ScriptProgram>,
     labels: Arc<BTreeMap<String, ImageLabel>>,
-    pub(crate) has_advance_parameter: bool,
-    pub(crate) has_switch_local: bool,
+    // SPEC-05/09：按 [过场][换队首] 冻结四种组合缺少的声明，供预检、换轮重筛和执行共用。
+    advance_issues: [[Option<&'static str>; 2]; 2],
     pub(crate) has_integer_teleport_parameter: bool,
     /// 脚本头的 `_闪帧`，单位为帧。缺失时为零。
     pub script_wait_frames: u64,
@@ -75,23 +76,60 @@ impl FrozenScript {
         // SPEC-05：神奥图鉴先声明局部变量。自动任务按编译后的主流程检查可注入整数，
         // 编辑器仍只展示文件顶部可编辑的参数，不能据此判断执行副本能否接受推进量。
         let has_advance_parameter = program.integer_initializer(ADVANCE_PARAMETER).is_some();
-        // SPEC-09：原版切换开关和游走瞬移槽要求固定数字，不能把引用或函数内赋值当作开关。
-        let fixed_integer = |name| {
+        // SPEC-09/31：原版开关和瞬移槽要求固定数字。推进量与闪帧会在该次执行前改写，不能拿
+        // 默认 1000 或 60 证明依赖它的唯一声明必然执行，否则脚本可正常退出却没有实际换队首。
+        let fixed_integer = |name, inputs: &[&str]| {
             program
-                .integer_initializer(name)
+                .integer_initializer_with_inputs(name, inputs)
                 .is_some_and(|rhs| rhs.parse::<i32>().is_ok())
         };
-        let has_integer_teleport_parameter = fixed_integer(TELEPORT_PARAMETER);
-        let has_switch_local = fixed_integer(SWITCH_LOCAL);
+        let has_integer_teleport_parameter = fixed_integer(TELEPORT_PARAMETER, &[HIT_PARAMETER]);
+        // SPEC-09：之后轮次可以修改体型筛选。预检未启用双表也要记住脚本能否真的切换，
+        // 不能等到搜索锁定再重新编译，也不能让某个无效模式阻止其它模式单独启动。
+        let check = |transition, switch| {
+            let other: &[&str] = match (transition, switch) {
+                (false, false) => &[],
+                (true, false) => &[UNDERGROUND_LOCAL],
+                (false, true) => &[SWITCH_LOCAL],
+                (true, true) => &[UNDERGROUND_LOCAL, SWITCH_LOCAL],
+            };
+            if !has_advance_parameter
+                || (!other.is_empty()
+                    && program
+                        .integer_initializer_with_inputs(ADVANCE_PARAMETER, other)
+                        .is_none())
+            {
+                return Some(ADVANCE_PARAMETER);
+            }
+            let inputs: &[&str] = if transition {
+                &[ADVANCE_PARAMETER, UNDERGROUND_LOCAL]
+            } else {
+                &[ADVANCE_PARAMETER]
+            };
+            (switch && !fixed_integer(SWITCH_LOCAL, inputs)).then_some(SWITCH_LOCAL)
+        };
+        let advance_issues = [
+            [check(false, false), check(false, true)],
+            [check(true, false), check(true, true)],
+        ];
         Ok(Self {
             program: Arc::new(program),
             labels: Arc::new(bundle.labels.clone()),
-            has_advance_parameter,
-            has_switch_local,
+            advance_issues,
             has_integer_teleport_parameter,
             script_wait_frames: declared_flash_frames.unwrap_or_default(),
             declared_flash_frames,
         })
+    }
+
+    /// SPEC-05/09：仅按本次启用的过场、换队首路径复核入口开关相互依赖。返回首个无法
+    /// 保证写入的变量名，正常时返回 `None`。不执行动作，也不影响未开启这些模式的脚本。
+    pub(crate) fn missing_advance_input(
+        &self,
+        transition: bool,
+        switch: bool,
+    ) -> Option<&'static str> {
+        self.advance_issues[usize::from(transition)][usize::from(switch)]
     }
 
     /// 执行冻结脚本。首键门禁在解释器将输入交给手柄前复核，`MISSED_TRIGGER` 映射为迟到。
@@ -181,7 +219,7 @@ impl FrozenScript {
             // SPEC-05/09：原版在入口全文替换数字赋值。只覆盖主调用帧首个初值会被后续分支或函数
             // 写回，脚本没有实际换队首，流程却已翻转内部状态。导入库和下一次执行仍用冻结原值。
             if passed {
-                program.replace_entry_local_digits("$地下过帧", 0, true);
+                program.replace_entry_local_digits(UNDERGROUND_LOCAL, 0, true);
             }
             if switch_lead {
                 program.replace_entry_local_digits(SWITCH_LOCAL, 1, false);

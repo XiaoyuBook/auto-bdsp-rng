@@ -7,7 +7,7 @@ use ecs_assets::{ScriptBundle, ScriptLocation, import_path, strip_comment};
 use crate::{
     StickSide,
     expr::{self, Expr, Value},
-    runtime::{append_value, index_value, length_value, slice_value},
+    runtime::{append_value, declared, index_value, length_value, slice_value},
 };
 
 /// 编译、运行、适配器或热改错误。`location` 的行号从 1 起算，`code` 可用于分类。
@@ -196,19 +196,46 @@ impl ScriptProgram {
     /// 查询入口主流程中能接收整数覆盖的 `_` 参数或单 `$` 局部初值，返回去注释后的原始表达式。
     /// 不执行脚本或读设备。缺声明、只读参数重复写入或初值类型不符均返回 `None`。
     pub fn integer_initializer(&self, name: &str) -> Option<&str> {
+        self.integer_initializer_with_inputs(name, &[])
+    }
+
+    /// 按任务实际可能改写的其他入口整数名 `inputs` 复核声明。返回原始右值，不修改程序。
+    /// 若只有某个默认值才能到达该声明，运行副本不能保证注入，返回 `None`。
+    pub fn integer_initializer_with_inputs(&self, name: &str, inputs: &[&str]) -> Option<&str> {
         if !name.starts_with(['_', '$']) || name.starts_with("$$") {
             return None;
         }
         // SPEC-05/09：从编译后的赋值反查初值依赖，只检查相关声明，不探跑按键、循环或函数体。
         let mut needed = BTreeSet::from([(false, name)]);
+        let mut guards = BTreeSet::new();
         let mut assignments = Vec::new();
         for (pc, ins) in self.code.iter().enumerate().rev() {
-            let Op::Set(key) = &ins.op else { continue };
-            if !needed.contains(&self.variable_key(&ins.address, key.as_str())) {
-                continue;
+            // SPEC-05：影响初值的条件也可能读取前面的变量。IF 的条件比语句地址多一级，
+            // WHILE / FOR 直接使用语句地址。只追踪包围相关赋值的条件，忽略后续无关动作。
+            if let Op::Read(key) = &ins.op {
+                let owner = &ins.address[..ins.address.len() / 2 * 2];
+                if guards.contains(owner) {
+                    needed.insert(self.variable_key(&ins.address, key.as_str()));
+                }
+            }
+            match &ins.op {
+                Op::Set(key) if needed.contains(&self.variable_key(&ins.address, key.as_str())) => {
+                }
+                // SPEC-05：只追踪能跳过相关赋值的 BREAK / CONTINUE。跳转目的地沿用编译器的
+                // 多层循环地址，不把表达式短路或 IF 自己的跳转当作提前结束。
+                Op::Jump(to)
+                    if *to > pc
+                        && assignments.last().is_some_and(|(next, _, _)| next < to)
+                        && self.signatures.get(&ins.address).is_some_and(|s| {
+                            matches!(head(s).0.as_str(), "BREAK" | "CONTINUE")
+                        }) => {}
+                _ => continue,
             }
             if ins.address.len() > 2 && head(self.signatures.get(&ins.address[..2])?).0 == "FUNC" {
                 continue;
+            }
+            for depth in (2..ins.address.len()).step_by(2) {
+                guards.insert(&ins.address[..depth]);
             }
             let reads = self
                 .code
@@ -219,14 +246,103 @@ impl ScriptProgram {
                     _ => None,
                 });
             needed.extend(reads.clone());
-            assignments.push((ins, reads));
+            assignments.push((pc, ins, reads));
         }
-        let mut vars = BTreeMap::new();
+        let mut vars: BTreeMap<_, Initial> = BTreeMap::new();
+        let mut choices = BTreeMap::new();
+        let mut loop_writes = BTreeMap::new();
+        let mut counters: Vec<(&[usize], _, _)> = Vec::new();
         let mut initializer = None;
-        for (ins, reads) in assignments.into_iter().rev() {
+        let (mut skip_until, mut uncertain_until) = (0, 0);
+        'assignment: for (pc, ins, reads) in assignments.into_iter().rev() {
+            if pc < skip_until {
+                continue;
+            }
+            // SPEC-05/30：沿语句地址进出 FOR 作用域。NEXT、BREAK（含多层）后都恢复同侧外层变量，
+            // 不把循环里的计数值带到下一条声明，也不拿外层旧值当循环中的下标或分母。
+            while let Some(&(owner, _, _)) = counters.last() {
+                if ins.address.starts_with(owner) {
+                    break;
+                }
+                let (_, binding, previous) = counters.pop()?;
+                if let Some(old) = previous {
+                    vars.insert(binding, old);
+                } else {
+                    vars.remove(&binding);
+                }
+            }
+            let mut certain = pc >= uncertain_until;
+            let mut repeated: Option<&[usize]> = None;
+            for depth in (2..ins.address.len()).step_by(2) {
+                let owner = &ins.address[..depth];
+                // SPEC-05：分支一旦选定，内部即使改写了条件变量也不能再进入同层 ELSE。
+                let choice = *choices.entry(owner).or_insert_with(|| {
+                    let choice = self.initial_branch(
+                        owner,
+                        &vars,
+                        repeated.and_then(|outer| loop_writes.get(outer)),
+                    )?;
+                    // SPEC-05：多轮条件可能读到上一轮末尾的赋值。只在条件读到这些变量时丢弃
+                    // 常量推断，不改外部实际值，避免 CONTINUE 跳过的赋值仍能改变循环后的分母。
+                    if matches!(choice, InitialBranch::Repeated) && repeated.is_none() {
+                        let writes = self.code[pc..]
+                            .iter()
+                            .take_while(|item| item.address.starts_with(owner))
+                            .filter_map(|item| match &item.op {
+                                Op::Set(key) => {
+                                    Some(self.variable_key(&item.address, key.as_str()))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        loop_writes.insert(owner, writes);
+                    }
+                    let (kind, test) = head(&self.signatures[owner]);
+                    if kind == "FOR"
+                        && let Some((key, _)) = loop_counter(test)
+                    {
+                        let binding = self.variable_key(owner, key);
+                        let value = match choice {
+                            InitialBranch::Single(first) => Initial::Known(Value::Int(first)),
+                            _ => Initial::DynamicInt,
+                        };
+                        counters.push((owner, binding, vars.insert(binding, value)));
+                    }
+                    Some(choice)
+                });
+                match choice? {
+                    InitialBranch::Selected(arm) if arm == ins.address[depth] => {}
+                    InitialBranch::Single(_) => {}
+                    InitialBranch::Repeated => {
+                        repeated.get_or_insert(owner);
+                    }
+                    InitialBranch::Dynamic => certain = false,
+                    _ => continue 'assignment,
+                }
+            }
+            if let Op::Jump(to) = ins.op {
+                if certain {
+                    skip_until = to;
+                } else {
+                    uncertain_until = uncertain_until.max(to);
+                }
+                continue;
+            }
             let (key, op, rhs) = assignment(self.signatures.get(&ins.address)?)?;
             // SPEC-05/09：入口只覆盖自身开关，库内单 $ 仍可独立参与共享参数的初值计算。
             let binding = self.variable_key(&ins.address, key);
+            if counters.iter().any(|(_, counter, _)| *counter == binding) {
+                // SPEC-30：运行时的循环计数变量只读，不能用来接收自动化参数。
+                return None;
+            }
+            // SPEC-05：多次循环中每轮都写的同一常量仍是确定值。循环携带的变量不能用第一轮
+            // 代替末轮，且反复执行的只读赋值本身就会失败。
+            if repeated.is_some() {
+                if key.starts_with('_') {
+                    return None;
+                }
+                certain &= op == "=" && reads.clone().next().is_none();
+            }
             // SPEC-05：直接常量仍复用真实运算，反复组合既有集合时保留下标与长度而不展开。
             let materialize = binding == (false, name)
                 || reads
@@ -238,8 +354,13 @@ impl ScriptProgram {
                     })
                     .nth(1)
                     .is_none();
-            let mut value =
-                self.initial_value(expr::parse(rhs).ok()?, &vars, materialize, &ins.address)?;
+            let mut value = self.initial_value(
+                expr::parse(rhs).ok()?,
+                &vars,
+                materialize,
+                &ins.address,
+                None,
+            )?;
             if op != "=" {
                 let previous = vars
                     .get(&binding)
@@ -258,17 +379,79 @@ impl ScriptProgram {
                     return None;
                 }
                 if initializer.is_none() {
-                    // SPEC-05/09：函数和分支可能不执行，导入库则会先消耗初值，必须由入口主流程声明。
-                    if ins.address.len() != 2 || ins.address[0] + 1 != self.units.len() || op != "="
-                    {
+                    // SPEC-05/09：未确定会执行的分支不能作为唯一声明，导入库也不能先消耗初值。
+                    if !certain || ins.address[0] + 1 != self.units.len() || op != "=" {
                         return None;
                     }
                     initializer = Some(rhs);
                 }
             }
+            // SPEC-05：动态条件中的写入不一定发生，注入值也未在启动时确定。不能拿某条路径的
+            // 常量或未覆盖的原值替代真实运行值，尤其不能据此拒绝合法的除数或数组下标。
+            if !certain || binding == (false, name) || (!binding.0 && inputs.contains(&key)) {
+                value = value.shape();
+            }
             vars.insert(binding, value);
         }
         initializer
+    }
+
+    // SPEC-05：按编译器的分支地址选择真正会运行的赋值。只解释纯条件，不执行脚本来试探设备，
+    // 也不逐次展开可能无限次的循环。已知空循环不产生写入，多次循环的最终值留给执行器。
+    fn initial_branch(
+        &self,
+        owner: &[usize],
+        vars: &BTreeMap<(bool, &str), Initial>,
+        changing: Option<&BTreeSet<(bool, &str)>>,
+    ) -> Option<InitialBranch> {
+        use InitialBranch::{Dynamic, Repeated, Selected, Skipped};
+        let evaluate =
+            |text: &str| self.initial_value(expr::parse(text).ok()?, vars, true, owner, changing);
+        let (kind, test) = head(&self.signatures[owner]);
+        Some(match kind.as_str() {
+            "IF" => {
+                // 与 conditional 的布局相同，偶数是条件，紧跟的奇数是该段正文。
+                let mut gate = 0;
+                while let Some(text) = self.signatures.get(&child(owner, gate)) {
+                    if text == "ELSE" {
+                        return Some(Selected(gate + 1));
+                    }
+                    match evaluate(text)?.truth() {
+                        Some(true) => return Some(Selected(gate + 1)),
+                        Some(false) => gate += 2,
+                        None => return Some(Dynamic),
+                    }
+                }
+                Skipped
+            }
+            "WHILE" if evaluate(test)?.truth() == Some(false) => Skipped,
+            "FOR" if !test.is_empty() => {
+                // SPEC-05：与 LoopTest 一样包含终点，支持负步长。用前两拍判断次数，绝不逐次展开。
+                let (first, last, step) =
+                    loop_range(test).map_or(("1", test, "1"), |(_, values)| values);
+                let mut bounds = [0_i64; 3];
+                for (slot, value) in bounds.iter_mut().zip([first, last, step]) {
+                    *slot = match evaluate(value)? {
+                        Initial::Known(Value::Int(n)) => i64::from(n),
+                        Initial::DynamicInt => return Some(Dynamic),
+                        _ => return None,
+                    };
+                }
+                let [first, last, step] = bounds;
+                if step == 0 {
+                    return None;
+                }
+                let within = |v| if step > 0 { v <= last } else { v >= last };
+                if !within(first) {
+                    Skipped
+                } else if within(first + step) {
+                    Repeated
+                } else {
+                    InitialBranch::Single(first as i32)
+                }
+            }
+            _ => Dynamic,
+        })
     }
 
     // SPEC-05：沿用 ECS 表达式树和运行时的纯运算。动态整数只检查类型，不伪造时间或标签分值。
@@ -278,22 +461,38 @@ impl ScriptProgram {
         vars: &BTreeMap<(bool, &str), Initial>,
         materialize: bool,
         address: &[usize],
+        changing: Option<&BTreeSet<(bool, &str)>>,
     ) -> Option<Initial> {
-        use Initial::{Array, DynamicInt, Known, Text};
-        let evaluate = |e| self.initial_value(e, vars, materialize, address);
+        use Initial::{Array, DynamicBool, DynamicDouble, DynamicInt, Known, Text};
+        let evaluate = |e| self.initial_value(e, vars, materialize, address, changing);
         Some(match expr {
             Expr::Value(v) => Known(v),
             Expr::Read(key) if key.starts_with('@') || key.eq_ignore_ascii_case("$$TIME") => {
                 DynamicInt
             }
-            Expr::Read(key) => vars
-                .get(&self.variable_key(address, key.as_str()))
-                .cloned()
-                .unwrap_or(Known(Value::Int(0))),
+            Expr::Read(key) => {
+                let binding = self.variable_key(address, key.as_str());
+                let value = vars.get(&binding).cloned().unwrap_or(Known(Value::Int(0)));
+                if changing.is_some_and(|set| set.contains(&binding)) {
+                    value.shape()
+                } else {
+                    value
+                }
+            }
             Expr::Unary(op, value) => match evaluate(*value)? {
                 Known(v) => Known(expr::unary(&op, v).ok()?),
-                DynamicInt if op != "not" => DynamicInt,
+                _ if op == "not" => DynamicBool,
+                DynamicInt => DynamicInt,
+                DynamicDouble if op == "-" || op == "+" => DynamicDouble,
                 _ => return None,
+            },
+            // SPEC-05：条件的短路与解释器 Op::Branch 一致，已跳过的右侧不得导致误拒。
+            Expr::Binary(op, a, b) if op == "and" || op == "or" => match evaluate(*a)?.truth() {
+                Some(left) if left == (op == "or") => Known(Value::Bool(left)),
+                Some(_) => evaluate(*b)?
+                    .truth()
+                    .map_or(DynamicBool, |v| Known(Value::Bool(v))),
+                None => DynamicBool,
             },
             Expr::Binary(op, a, b) => evaluate(*a)?.binary(&op, evaluate(*b)?, materialize)?,
             // SPEC-05：元素可以是设备读数，字面数组的长度仍然固定。直接声明的元素须同型。
@@ -338,24 +537,52 @@ impl ScriptProgram {
                         DynamicInt
                     }
                     "TIME" => DynamicInt,
-                    _ if self
-                        .functions
-                        .get(&name)
-                        .is_some_and(|f| f.returns == "INT") =>
-                    {
-                        DynamicInt
+                    _ => {
+                        // SPEC-05：编译器已核对参数个数。与真实调用共用形参类型转换，不能因返回
+                        // INT 就跳过必然失败的实参，也不能为预检执行带按键的函数体。
+                        let function = self.functions.get(&name)?;
+                        for (arg, (_, kind)) in args.zip(&function.parameters) {
+                            match evaluate(arg)? {
+                                Known(value) => {
+                                    declared(value, kind).ok()?;
+                                }
+                                _ if kind == "STRING" => {}
+                                DynamicInt if kind == "INT" || kind == "PTR" => {}
+                                DynamicBool if kind == "BOOL" => {}
+                                DynamicDouble if kind == "DOUBLE" => {}
+                                Array(..) if kind.ends_with("[]") => {}
+                                _ => return None,
+                            }
+                        }
+                        match function.returns.as_str() {
+                            "INT" => DynamicInt,
+                            "BOOL" => DynamicBool,
+                            "DOUBLE" => DynamicDouble,
+                            "STRING" => Text(None),
+                            _ => return None,
+                        }
                     }
-                    _ => return None,
                 }
             }
         })
     }
 }
 
+#[derive(Clone, Copy)]
+enum InitialBranch {
+    Selected(usize),
+    Single(i32),
+    Repeated,
+    Skipped,
+    Dynamic,
+}
+
 #[derive(Clone)]
 enum Initial {
     Known(Value),
     DynamicInt,
+    DynamicBool,
+    DynamicDouble,
     Text(Option<usize>),
     Array(Option<usize>, Rc<Elements>),
 }
@@ -370,6 +597,15 @@ enum Elements {
 }
 
 impl Initial {
+    // SPEC-05：压缩保存的文本和集合仍能按实际长度判断真假，未知长度不等于空。
+    fn truth(&self) -> Option<bool> {
+        match self {
+            Self::Known(v) => Some(v.truth()),
+            Self::Array(len, _) | Self::Text(len) => len.map(|n| n != 0),
+            Self::DynamicInt | Self::DynamicBool | Self::DynamicDouble => None,
+        }
+    }
+
     fn share_array(self) -> Self {
         match self {
             Self::Known(Value::Array(items)) => Self::Array(
@@ -391,6 +627,8 @@ impl Initial {
                 Rc::new(Elements::Dynamic(self.element(0).map(Self::shape))),
             ),
             Self::Known(Value::Int(_)) => Self::DynamicInt,
+            Self::Known(Value::Bool(_)) => Self::DynamicBool,
+            Self::Known(Value::Double(_)) => Self::DynamicDouble,
             other => other,
         }
     }
@@ -477,6 +715,10 @@ impl Initial {
             (Self::Known(a), Self::Known(b)) => {
                 std::mem::discriminant(a) == std::mem::discriminant(b)
             }
+            (Self::DynamicBool, Self::DynamicBool | Self::Known(Value::Bool(_)))
+            | (Self::Known(Value::Bool(_)), Self::DynamicBool)
+            | (Self::DynamicDouble, Self::DynamicDouble | Self::Known(Value::Double(_)))
+            | (Self::Known(Value::Double(_)), Self::DynamicDouble) => true,
             _ => self.integer() && other.integer() || self.text() && other.text(),
         }
     }
@@ -552,6 +794,7 @@ impl Initial {
         }
         match (left, right) {
             (Self::Known(a), Self::Known(b)) => Some(Self::Known(expr::binary(op, a, b).ok()?)),
+            _ if matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=") => Some(Self::DynamicBool),
             (_, Self::Known(Value::Int(0))) if matches!(op, "/" | "\\" | "%") => None,
             (a, b)
                 if a.integer()
@@ -1042,18 +1285,14 @@ impl Unit<'_, '_> {
         let counted = is_for && !condition.is_empty();
         let mut counters = BTreeSet::new();
         if counted {
-            let variable = if let Some((var, range)) = condition.split_once('=')
-                && var.trim().starts_with('$')
-                && expr::variable(var.trim())
-            {
-                let (lower, upper) =
-                    split_keyword(range, "TO").ok_or_else(|| self.err(loc, "FOR 范围缺少 TO"))?;
-                let (upper, step) = split_keyword(upper, "STEP").unwrap_or((upper, "1"));
+            let variable = if let Some((var, (lower, upper, step))) = loop_range(condition) {
                 for value in [lower, upper, step] {
                     self.expression(addr, loc, value)?;
                 }
-                counters.insert(var.trim().to_owned());
-                Some(var.trim().to_owned())
+                counters.insert(var.to_owned());
+                Some(var.to_owned())
+            } else if loop_counter(condition).is_some() {
+                return Err(self.err(loc, "FOR 范围缺少 TO"));
             } else {
                 self.expression(addr, loc, condition)?;
                 None
@@ -1491,6 +1730,20 @@ fn assignment(text: &str) -> Option<(&str, &str, &str)> {
     Some((name, op, rest[op.len()..].trim()))
 }
 
+// SPEC-05：预检与编译共用范围语法，保留缺 TO 时的原行错误。
+fn loop_counter(condition: &str) -> Option<(&str, &str)> {
+    let (var, range) = condition.split_once('=')?;
+    let var = var.trim();
+    (var.starts_with('$') && expr::variable(var)).then_some((var, range))
+}
+
+fn loop_range(condition: &str) -> Option<(&str, (&str, &str, &str))> {
+    let (var, range) = loop_counter(condition)?;
+    let (lower, upper) = split_keyword(range, "TO")?;
+    let (upper, step) = split_keyword(upper, "STEP").unwrap_or((upper, "1"));
+    Some((var, (lower, upper, step)))
+}
+
 fn split_keyword<'a>(text: &'a str, keyword: &str) -> Option<(&'a str, &'a str)> {
     let mut offset = 0;
     for part in text.split_inclusive(char::is_whitespace) {
@@ -1590,7 +1843,13 @@ fn integer_preflight_does_not_materialize_concatenations() {
         let key = program.variable_key(&[0], "$值");
         for source in std::iter::once(literal).chain(std::iter::repeat_n("$值 + $值", 8)) {
             let value = program
-                .initial_value(expr::parse(source).unwrap(), &vars, source == literal, &[0])
+                .initial_value(
+                    expr::parse(source).unwrap(),
+                    &vars,
+                    source == literal,
+                    &[0],
+                    None,
+                )
                 .unwrap();
             vars.insert(key, value);
         }

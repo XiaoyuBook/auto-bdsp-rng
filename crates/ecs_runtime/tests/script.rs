@@ -117,6 +117,23 @@ fn integer_initializers_agree_with_execution_without_changing_editor_parameters(
         ("_目标帧数 = RAND('100')", false),
         ("_目标帧数 = RAND(1.5)", false),
         ("_目标帧数 = RAND(1) / 0", false),
+        // SPEC-05：函数体留给运行时，实参的类型和能确定的运算错误在进入函数前就能判断。
+        (
+            "FUNC 算($数: INT): INT\nRETURN $数\nENDFUNC\n_目标帧数 = 算('1')",
+            false,
+        ),
+        (
+            "FUNC 算($数: INT): INT\nRETURN $数\nENDFUNC\n_目标帧数 = 算(1 / 0)",
+            false,
+        ),
+        (
+            "FUNC 算($数: INT): INT\nRETURN $数\nENDFUNC\n_目标帧数 = 算(TIME())",
+            true,
+        ),
+        (
+            "FUNC 小数: DOUBLE\nRETURN 1.5\nENDFUNC\nFUNC 算($数: DOUBLE): INT\nRETURN 2\nENDFUNC\n_目标帧数 = 算(小数())",
+            true,
+        ),
         ("_目标帧数 = [@图标, 1][0]", true),
         ("_目标帧数 = [1, '字符串'][0]", false),
         ("_目标帧数 = [1][2]", false),
@@ -158,6 +175,194 @@ fn integer_initializers_agree_with_execution_without_changing_editor_parameters(
             "{body}"
         );
         assert_eq!(accepted, valid, "{body}");
+    }
+}
+
+#[test]
+fn integer_initializers_follow_the_selected_branch_before_injection() {
+    // SPEC-05：每对只交换有效和无效赋值。既要阻止除零与越界，也不能因死分支拒绝可执行脚本。
+    // 使用真实解释器和 37 ms 的 A 实发时刻验证，独立期望由选中的分支与常量决定。
+    for first in [0, 1] {
+        let other = 1 - first;
+        for (guard, selected) in [
+            (
+                format!("$参数 = {first}\nIF 0\n$参数 = {other}\nENDIF"),
+                first,
+            ),
+            (
+                format!("IF 1\n$参数 = {first}\nELSE\n$参数 = {other}\nENDIF"),
+                first,
+            ),
+            (
+                format!(
+                    "$条件 = 2\nIF $条件 == 1\n$参数 = {other}\nELIF $条件 == 2\n$条件 = 0\n$参数 = {first}\nELSE\n$参数 = {other}\nENDIF"
+                ),
+                first,
+            ),
+            (
+                format!(
+                    "$条件 = [0,1]\nIF $条件[1] AND 1\nIF 0 OR 0\n$参数 = {other}\nELSE\n$参数 = {first}\nENDIF\nELSE\n$参数 = {other}\nENDIF"
+                ),
+                first,
+            ),
+            (
+                format!(
+                    "$参数 = {first}\nIF 1 OR 1 / 0\n$参数 = {other}\nELSE\n$参数 = {first}\nENDIF"
+                ),
+                other,
+            ),
+            (
+                format!("$参数 = {first}\nWHILE 0\n$参数 = {other}\nENDWHILE"),
+                first,
+            ),
+            (
+                format!("$参数 = {first}\nFOR 0\n$参数 = {other}\nNEXT"),
+                first,
+            ),
+            (
+                format!("$参数 = {other}\nFOR 2\n$参数 = {first}\nNEXT"),
+                first,
+            ),
+            (
+                format!("$参数 = {other}\nFOR $序 = 2 TO 1 STEP -1\n$参数 = {first}\nNEXT"),
+                first,
+            ),
+            // SPEC-05/30：计数器在循环内遮蔽外部同名变量，循环结束后必须还原。
+            (
+                format!("$序 = {other}\nFOR $序 = {first} TO {first}\n$参数 = $序\nNEXT"),
+                first,
+            ),
+            (
+                format!(
+                    "$序 = {first}\nFOR $序 = {other} TO {other}\n$参数 = $序\nNEXT\n$参数 = $序"
+                ),
+                first,
+            ),
+            (
+                format!("$参数 = {first}\nFOR 1\nBREAK\n$参数 = {other}\nNEXT"),
+                first,
+            ),
+            (
+                format!("$参数 = {first}\nFOR 2\nIF 1\nCONTINUE\nENDIF\n$参数 = {other}\nNEXT"),
+                first,
+            ),
+            (
+                format!("$参数 = {other}\nFOR 1\nIF 0\nBREAK\nENDIF\n$参数 = {first}\nNEXT"),
+                first,
+            ),
+            (
+                format!("$参数 = {other}\nIF 'a' + 'b' == 'ab'\n$参数 = {first}\nENDIF"),
+                first,
+            ),
+            (
+                format!("$参数 = {other}\nIF [1] == [1]\n$参数 = {first}\nENDIF"),
+                first,
+            ),
+            (
+                format!("$条件 = TIME() > 0\nIF 1 OR $条件\n$参数 = {first}\nENDIF"),
+                first,
+            ),
+            (
+                format!(
+                    "$条件 = TIME() > 0\nIF 1\n$参数 = {first}\nELIF $条件\n$参数 = {other}\nENDIF"
+                ),
+                first,
+            ),
+        ] {
+            for (rhs, valid) in [
+                ("10 / $参数", selected == 1),
+                ("[8][$参数]", selected == 0),
+                ("([1]+['错'])[$参数]", selected == 0),
+            ] {
+                let text = format!("{guard}\n_目标帧数 = {rhs}\nA _目标帧数");
+                let program = compile_bundle(&ScriptBundle::standalone("分支.ecs", &text)).unwrap();
+                let accepted = program.integer_initializer("_目标帧数").is_some();
+                let (events, clock, mut pad, mut labels, _) = fixtures();
+                let mut runtime =
+                    ScriptRuntime::new("分支", program, clock.clone(), &mut pad, &mut labels)
+                        .with_parameter_overrides([("_目标帧数".into(), ScriptValue::Int(37))]);
+                assert_eq!(drain(&mut runtime, &clock).is_ok(), valid, "{text}");
+                assert_eq!(
+                    events
+                        .borrow()
+                        .contains(&Event::Input(37, button("A", false))),
+                    valid,
+                    "{text}"
+                );
+                assert_eq!(accepted, valid, "{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_declarations_must_run_once_on_the_selected_path() {
+    // SPEC-05：声明必须真正执行。跳过声明时解释器仍可能按默认零执行，不能把正常退出当成注入成功。
+    for (before, after, valid) in [
+        ("FOR 1\nBREAK", "NEXT", false),
+        ("FOR 1\nCONTINUE", "NEXT", false),
+        ("FOR 1\nFOR 2\nBREAK 2\nNEXT", "NEXT", false),
+        ("FOR 1", "NEXT", true),
+        ("FOR 2", "NEXT", false),
+        ("IF 1", "ENDIF", true),
+        ("IF 1 / 0", "ENDIF", false),
+        ("IF 1 OR 1 / 0", "ENDIF", true),
+        // SPEC-05：第二轮条件读到新值，不能拿首轮选中的分支证明循环后的声明必达。
+        (
+            "$i=1\nFOR 2\nIF $i\n$参数=1\nELSE\n$参数=0\nENDIF\n$i=0\nNEXT\nIF $参数",
+            "ENDIF",
+            false,
+        ),
+        (
+            "FOR $i=1 TO 2\nIF $i==2",
+            "ENDIF\nNEXT\n_目标帧数=100",
+            false,
+        ),
+    ] {
+        let text = format!("{before}\n_目标帧数=100\n{after}\nA (_目标帧数+1)");
+        let mut program = compile_text("跳转.ecs", &text).unwrap();
+        let accepted = program.integer_initializer("_目标帧数").is_some();
+        program.replace_entry_integer("_目标帧数", 37);
+        let (events, clock, mut pad, mut labels, _) = fixtures();
+        let mut runtime = ScriptRuntime::new("跳转", program, clock.clone(), &mut pad, &mut labels);
+        let applied = drain(&mut runtime, &clock).is_ok()
+            && events
+                .borrow()
+                .contains(&Event::Input(38, button("A", false)));
+        assert_eq!(applied, valid, "{text}");
+        assert_eq!(accepted, valid, "{text}");
+    }
+}
+
+#[test]
+fn a_counted_guard_sees_the_iteration_variable_and_not_the_outer_value() {
+    // SPEC-05/30：独立枚举 64 组，既查漏放也查误拒。自动副本成功退出仍须核实 A 的实际时长。
+    for outer in -1..=2 {
+        for counter in -1..=2 {
+            for guard in -1..=2 {
+                let text = format!(
+                    "$i={outer}\nFOR $i={counter} TO {counter}\nIF $i=={guard}\n_目标帧数=10\nENDIF\nNEXT\nA (_目标帧数+1)"
+                );
+                let mut program = compile_text("条件.ecs", &text).unwrap();
+                assert_eq!(
+                    program.integer_initializer("_目标帧数").is_some(),
+                    counter == guard,
+                    "{text}"
+                );
+                program.replace_entry_integer("_目标帧数", 37);
+                let (events, clock, mut pad, mut labels, _) = fixtures();
+                let mut runtime =
+                    ScriptRuntime::new("计数器", program, clock.clone(), &mut pad, &mut labels);
+                drain(&mut runtime, &clock).unwrap();
+                let held = if counter == guard { 38 } else { 1 };
+                assert!(
+                    events
+                        .borrow()
+                        .contains(&Event::Input(held, button("A", false))),
+                    "{text}"
+                );
+            }
+        }
     }
 }
 

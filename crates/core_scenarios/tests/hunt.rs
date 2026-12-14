@@ -148,6 +148,71 @@ fn spec02_empty_slot_covers_wait_and_the_transition_boundary_before_any_input() 
 }
 
 #[test]
+fn spec05_only_active_overrides_can_bypass_an_advance_declaration() {
+    // SPEC-05/09：四个开关组合分别核验声明是否必达。启用后若注入会绕过声明，测种前拒绝。
+    let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+    let transition = save_transition(&mut replay, false, json!({}));
+    let mut setup = config(vec![json!({"height":[0,254]})]);
+    setup["transitionConfigId"] = transition["id"].clone();
+    setup["syncNature"] = json!("固执");
+    setup["start"] = json!("script");
+    setup["scripts"] = json!({"seed":"seed.txt", "advance":"advance.txt", "shiny":"shiny.txt", "transition":"transition.txt"});
+    for reserve in [0, 10] {
+        for mode in ["off", "sync", "noSync"] {
+            let passed = reserve > 0;
+            let switch = mode != "off";
+            setup["transitionReserve"] = json!(reserve);
+            setup["syncMode"] = json!(mode);
+            for (text, blocked) in [
+                (
+                    "$地下过帧=1\n$精灵切换开关=0\nIF $地下过帧\n_目标帧数=100\nENDIF",
+                    passed,
+                ),
+                (
+                    "$精灵切换开关=0\nIF $精灵切换开关==0\n_目标帧数=100\nENDIF",
+                    switch,
+                ),
+                (
+                    "_目标帧数=100\n$地下过帧=1\nIF $地下过帧\n$精灵切换开关=0\nENDIF",
+                    passed && switch,
+                ),
+                (
+                    "_目标帧数=1000\nIF _目标帧数>300\n$精灵切换开关=0\nENDIF",
+                    switch,
+                ),
+                ("$精灵切换开关=0\n_目标帧数=[5][$精灵切换开关]", false),
+            ] {
+                replay.request(
+                    "scripts.save",
+                    json!({"path":"advance.txt","text":format!("{text}\nA 1")}),
+                );
+                let before = replay.reports();
+                let payload = json!({"config":setup});
+                let check = replay.request("hunt.preflight", payload.clone());
+                let item = check["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|i| i["id"] == "advance")
+                    .unwrap();
+                assert_eq!(
+                    item["status"],
+                    if blocked { "missing" } else { "ok" },
+                    "{text} {mode} {reserve}: {item}"
+                );
+                if blocked {
+                    let error = replay.core.request("hunt.start", payload).unwrap_err();
+                    assert_eq!(error.code.as_deref(), Some("PREFLIGHT_BLOCKED"));
+                    assert!(error.message.contains("过帧脚本"), "{error:?}");
+                }
+                assert_eq!(replay.reports(), before);
+            }
+        }
+    }
+    replay.shutdown();
+}
+
+#[test]
 fn spec09_only_an_otherwise_reachable_lead_switch_explains_the_empty_search() {
     // SPEC-09/17：B2.3 收窄到 0..=1，当前表的 2 不在窗口。只有另一表的 0 仍可达时
     // 才提示需要换队首，关闭同步或 Delay 已将其推成负帧时不能误导玩家补脚本。
@@ -177,6 +242,57 @@ fn spec09_only_an_otherwise_reachable_lead_switch_explains_the_empty_search() {
         );
         replay.shutdown();
     }
+}
+
+#[test]
+fn spec09_new_body_filter_reuses_only_the_frozen_scripts_executable_paths() {
+    // SPEC-05/09/21：首轮单表允许开关为零时才声明推进量。保存筛选后第二轮增加同步表，
+    // 换队首会跳过该声明，不能让另一表的 0 抢占可直接执行的 2。
+    let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+    let text = "$精灵切换开关=0\nIF $精灵切换开关==0\n_目标帧数=100\nENDIF\nB (_目标帧数+1)";
+    replay.request("scripts.save", json!({"path":"advance.txt","text":text}));
+    let mut setup = full_hunt_config(json!({
+        "target":{"species":491,"groups":[{"natures":["冷静"]}]},
+        "seedConfigId":"config_hunt_replay.json","start":"capture","range":250,"maxWait":500,
+        "syncMode":"noSync","syncNature":"固执","loop":{"kind":"count","count":2},
+        "delay":{"strategy":"fixed","base":0,"nextEstimate":0,"window":5},"shinyThresholdSec":0,
+        "scripts":{"advance":"advance.txt","seed":"seed.txt","shiny":"shiny.txt"}
+    }));
+    replay.request("hunt.start", json!({"config":setup}));
+    let mut fence = replay.reports().len();
+    for round in 1..=2 {
+        let start = replay.event("round.started", |e| e["summary"]["round"] == round);
+        let height = &start["summary"]["frozen"]["target"]["groups"][0]["height"];
+        if round == 1 {
+            assert!(height.is_null(), "{start}");
+            setup["target"]["groups"][0]["height"] = json!([0, 254]);
+            replay.request("hunt.saveConfig", json!({"config":setup}));
+        } else {
+            assert_eq!(height, &json!([0, 254]), "{start}");
+            replay.release_after(fence, |r| r.buttons == [SwitchButton::Zl]);
+        }
+        replay.capture(round, &corpus());
+        let lock = replay.event("target.locked", |_| true);
+        assert_eq!(lock["candidate"]["adv"], 2, "{lock}");
+        assert_eq!(lock["candidate"]["syncSource"], "no_sync");
+        replay.event("progress", |_| true);
+        replay.clock.tick_to(replay.last_blink_ms + 2036);
+        fence = replay.release_after(replay.capture_fence, |r| r.buttons == [SwitchButton::A]);
+    }
+    assert_eq!(
+        replay.event("run.stopped", |_| true)["report"]["code"],
+        "completed"
+    );
+    let reports = replay.reports();
+    assert!(!reports.iter().any(|r| r.buttons.contains(&SwitchButton::B)));
+    assert_eq!(
+        reports
+            .iter()
+            .filter(|r| r.buttons == [SwitchButton::A])
+            .count(),
+        2
+    );
+    replay.shutdown();
 }
 
 #[test]

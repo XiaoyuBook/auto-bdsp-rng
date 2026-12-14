@@ -55,7 +55,7 @@ use crate::{
         SearchSnapshotWire, WorkflowEvent, WorkflowFailure,
     },
     preflight::{decode_target, has_body_filters, needs_transition_advance, uses_teleport_slot},
-    scripts::{FrozenScript, FrozenScripts, SWITCH_LOCAL, TELEPORT_PARAMETER},
+    scripts::{FrozenScript, FrozenScripts, TELEPORT_PARAMETER},
     starter::{Judgment, ManagedRecipe},
 };
 
@@ -1228,10 +1228,10 @@ impl HuntRound<'_, '_, '_> {
         switch_lead: bool,
     ) -> Result<AdvanceRecovery, WorkflowFailure> {
         let script = self.get_script("advance")?;
-        if switch_lead && !script.has_switch_local {
-            return Err(WorkflowFailure::script(format!(
-                "过帧脚本须声明整数开关 {SWITCH_LOCAL}"
-            )));
+        // SPEC-05/09：同一份冻结脚本可跨轮复用。切换会跳过唯一声明时必须在控制器接管前拒绝，
+        // 保留实际队首，不能把解释器正常退出误当成切换成功。
+        if let Some(name) = script.missing_advance_input(passed, switch_lead) {
+            return Err(WorkflowFailure::script(format!("过帧脚本无法注入 {name}")));
         }
         let recovery = advance_and_plan(
             script,
@@ -1720,11 +1720,11 @@ impl HuntRound<'_, '_, '_> {
         // SPEC-03/21：批内按 Adv 排序，两表共用固定偏移。逐候选沿同一事件序向前，不从末眨重算。
         let mut timeline = TimelineClock::new(&position.anchor);
         // SPEC-09：体型可能在下轮变更。只按实际冻结的过帧副本判断能否切换，不改原始双表与晚候选统计。
-        let can_switch = run
-            .prepared
-            .scripts
-            .get("advance")
-            .is_some_and(|script| script.has_advance_parameter && script.has_switch_local);
+        let can_switch = run.prepared.scripts.get("advance").is_some_and(|script| {
+            script
+                .missing_advance_input(run.prepared.transition.is_some(), true)
+                .is_none()
+        });
         let mut result = SearchResult {
             retained: Vec::new(),
             reachable: vec![false; batch.display.len()],
@@ -3353,7 +3353,7 @@ mod tests {
             let text = format!("$精灵切换开关 = 0\n{initial}\nA _目标帧数");
             let script =
                 FrozenScript::compile(&ScriptBundle::standalone("副本.ecs", &text)).unwrap();
-            assert!(script.has_advance_parameter && script.has_switch_local);
+            assert_eq!(script.missing_advance_input(false, true), None);
             for (frames, switch) in [(17, true), (37, false)] {
                 let fence = h.transport.reports().len();
                 let start = h.now.now_ms();
@@ -3424,7 +3424,7 @@ mod tests {
             );
             let script =
                 FrozenScript::compile(&ScriptBundle::standalone("切换.ecs", &text)).unwrap();
-            assert!(script.has_switch_local && script.has_advance_parameter);
+            assert_eq!(script.missing_advance_input(true, true), None);
             run.prepared.scripts.insert("advance".into(), script);
             let provider = Provider::default();
             let runner = HuntRunner::new(run, &provider);
@@ -6127,11 +6127,16 @@ mod tests {
                     target.iv_min = Some(rows[0].ivs);
                     target.iv_max = target.iv_min;
                     run.prepared.seed.capture.timeout_ms = 290_000;
-                    let slot = if transition { "transition" } else { "advance" };
+                    // SPEC-05/10：直接构造的普通副本也要能接收目标帧数。只有真正注入余量 2 才按 B，
+                    // 保留与过场相同的实发动作，再比较后续两条校正失败路径。
+                    let (slot, body) = if transition {
+                        ("transition", "B 1")
+                    } else {
+                        ("advance", "_目标帧数=100\nIF _目标帧数==2\nB 1\nENDIF")
+                    };
                     run.prepared.scripts.insert(
                         slot.into(),
-                        FrozenScript::compile(&ScriptBundle::standalone("定位.ecs", "B 1"))
-                            .unwrap(),
+                        FrozenScript::compile(&ScriptBundle::standalone("定位.ecs", body)).unwrap(),
                     );
                     if transition {
                         run.config.transition_reserve = 2;
@@ -6169,6 +6174,14 @@ mod tests {
                         .unwrap();
                     // 普通校正的第三条警告来自补救测种，过场应恰有两次超时。
                     assert_eq!(first.summary.warnings.len(), if transition { 2 } else { 3 });
+                    assert_eq!(
+                        h.transport
+                            .reports()
+                            .iter()
+                            .filter(|r| r.buttons == [SwitchButton::B])
+                            .count(),
+                        1
+                    );
                     assert_eq!(phases.contains(&(1, Phase::Reseed)), !transition);
                     let restarts = limit > 1 && seed_slot;
                     assert_eq!(report.key.round, if restarts { 2 } else { 1 });

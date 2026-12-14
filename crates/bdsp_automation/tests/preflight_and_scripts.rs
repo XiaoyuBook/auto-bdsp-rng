@@ -285,6 +285,22 @@ fn advance_integer_declarations_match_the_executed_controller_inputs() {
             100,
             0,
         ),
+        // SPEC-05：合法分母与下标不能被死分支改坏。用接管后的实际按住时长确认覆盖成功。
+        (
+            "$参数 = 1\nIF 0\n$参数 = 0\nENDIF\n_目标帧数 = 10 / $参数\nA _目标帧数",
+            100,
+            0,
+        ),
+        (
+            "$参数 = 0\nIF 0\n$参数 = 1\nENDIF\n_目标帧数 = [8][$参数]\nA _目标帧数",
+            100,
+            0,
+        ),
+        (
+            "IF 1\n$参数 = 1\nELSE\n$参数 = 0\nENDIF\n_目标帧数 = 10 / $参数\nA _目标帧数",
+            100,
+            0,
+        ),
     ] {
         let advance = script(text);
         let scripts = FrozenScripts::from([

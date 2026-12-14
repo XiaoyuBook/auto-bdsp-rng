@@ -363,7 +363,8 @@ fn hunt_checker<'a>(config: &HuntConfig) -> ReadinessChecker<HuntPreflight<'a>> 
             // SPEC-05/21：首轮测种前还不知道目标，最大等待须覆盖从 0 到搜索上限的整个区间
             // 才允许原地等待。等于上限足够，已选的脚本仍须验证可编译且能注入推进量。
             let chosen = selected(ctx, "advance") || script.is_some();
-            let transition_advance = transition_configured(ctx, custom)
+            let transition = transition_configured(ctx, custom);
+            let transition_advance = transition
                 && needs_transition_advance(
                     ctx.config,
                     ctx.estimated_delay.unwrap_or_default(),
@@ -378,22 +379,20 @@ fn hunt_checker<'a>(config: &HuntConfig) -> ReadinessChecker<HuntPreflight<'a>> 
                     ctx.config.range
                 )),
                 None => Some("最大等待已覆盖搜索上限，可原地等待".into()),
-                Some(script) if !script.has_advance_parameter => {
-                    // SPEC-05：字符串和重复赋值同样无法接收整数覆盖，不能提示玩家只补一个同名参数。
-                    Some(format!(
-                        "过帧脚本须在主流程中声明一次可注入的整数参数 {ADVANCE_PARAMETER}"
-                    ))
-                }
-                Some(script)
-                    if sync_enabled(ctx.config)
-                        && !script.has_switch_local
+                Some(script) => {
+                    // SPEC-05/09：体型筛选才可能锁定另一表。只有实际会被改写的开关参与准入，
+                    // 预留为零时不能因残留过场路径误拒普通脚本。
+                    let switch = sync_enabled(ctx.config)
                         && decode_target(&ctx.config.target)
-                            .is_ok_and(|target| has_body_filters(&target)) =>
-                {
-                    // SPEC-09: 体型筛选才可能锁定另一表；换队首需要过帧脚本声明数字开关。
-                    Some(format!("过帧脚本须声明整数开关 {SWITCH_LOCAL}"))
+                            .is_ok_and(|target| has_body_filters(&target));
+                    script.missing_advance_input(transition, switch).map(|name| {
+                        if name == SWITCH_LOCAL {
+                            format!("过帧脚本须声明整数开关 {SWITCH_LOCAL}")
+                        } else {
+                            format!("过帧脚本须在主流程中声明一次可注入的整数参数 {ADVANCE_PARAMETER}")
+                        }
+                    })
                 }
-                _ => None,
             };
             check_item(
                 "advance",
