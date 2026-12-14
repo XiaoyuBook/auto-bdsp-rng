@@ -38,7 +38,7 @@
 
 ### 本次专项新增
 
-X 的首次复核日期均为 12-14。无另注时基于 `82905a3`，本次改动引入的反例标出首次失败版本。字母子项有独立触发条件。模拟串口、归档对照和虚拟时钟只计离线证据。
+X 的首次复核日期为 12-14，跨日复核另注。无另注时基于 `82905a3`，本次改动引入的反例标出首次失败版本。字母子项有独立触发条件。模拟串口、归档对照和虚拟时钟只计离线证据。
 
 |编号|来源 / SPEC / 级别|最小输入及根因|引入|状态、修复和回归|HW|
 |---|---|---|---|---|---|
@@ -106,6 +106,19 @@ X 的首次复核日期均为 12-14。无另注时基于 `82905a3`，本次改�
 |X44d|X `4db5db1` 扩展 / 05、09 / P1|两轮各先读 `$$门` 再调用函数清零，循环后按最后读数声明。旧判定漏算上轮末尾的调用，沿用第一轮真值|回 9222669|离线关闭 f57080d，`call_effects_follow_replacements_short_circuits_and_loop_boundaries` 验 2/17 轮、提前退出与跨度 2147483647，未知递归不据此放行|04、07|
 |X44e|X `76a165d` 后调用追踪草稿 / 05、09 / P1|`_目标帧数=改()` 中的函数把门从 0 改成 1。自动副本替换右值后并不调用，初稿仍按已调用放行换队首|回 本次未提交草稿|离线关闭 f57080d，`call_effects_follow_replacements_short_circuits_and_loop_boundaries` 对比实际覆盖前后、入口赋值和 A 37 ms，X37 原用例保留|04、07|
 |X44f|X `76a165d` 后调用追踪草稿 / 05 / P2|`IF 1 OR 改()`、函数内 `IF 0` 的写入被当成可能改变条件，误拒合法脚本。直接包装一层调用也会丢失常量|回 本次未提交草稿|离线关闭 f57080d，`call_effects_follow_replacements_short_circuits_and_loop_boundaries` 验字面短路、死分支、嵌套与相反初值|04|
+|X45|X 独立预审 `b39e19c` / 21、32 / P1|493、黄金 Seed、范围和等待 102、Delay 100。编号 0 加旧文字「有一点点爱慕虚荣」。页面和独立表只认 0，自动取并集，误锁个性 26 的 Adv 100 并按 A|旧 ac2f576，独立表 939fed5|离线关闭 0247c73，`spec21_characteristic_ids_take_priority_over_legacy_labels` 验 30×30 和旧译名，`spec21_characteristic_ids_win_in_both_searches_and_on_the_wire` 验 6 组保存、双入口和按键，`hunt-compat.test.ts` 验页面|07|
+|X46a|X 独立预审 `b39e19c` / 15、18 / P2|主角在 2000 ms 闭眼，2100、2710 的睁眼像素相同，4000 再闭眼。去重后未结束冷却，第二眨丢失。原版也可复现|旧 归档 5d926c9，Rust 1eb5eee|离线关闭 a33fb08，`spec15_repeated_open_frames_preserve_each_player_blink` 验单双眨和三个睁眼时间，`spec15_repeated_closed_frames_do_not_invent_a_double_or_another_blink` 验重复闭眼。实际画面频率未知|12|
+|X46b|X 独立预审 `b39e19c` / 14、23 / P2|小卡比兽 64 眨黄金语料仅加一张相同睁眼帧时漏掉 12794 ms，逐眨加则仅 32/64。与 X46a 共因，末眨规则独立|旧 归档 5d926c9，Rust 1eb5eee|离线关闭 a33fb08，`spec23_repeated_open_frames_keep_all_64_closures_and_the_seed` 验逐眨时间、Seed 及末眨闭眼 Adv 0。另测 30/60 FPS 稳定与单像素变化均 64/64|09|
+|X47a|X 独立预审 `b39e19c` / 14、24、31 / P2|取名用 `_闪帧=1+1` 后按 A，原版可执行，网关却套用定点固定等待限制，预检和启动均误拒|迁 0843ab7，接线 e9cba5a|离线关闭 f34a443，`spec14_naming_may_use_a_normal_expression_named_flash` 验五种参数、Adv 2 的 A 和归中|09|
+|X47b|X `b39e19c` 扩展 / 05、31 / P2|同名表达式放测种、过帧、过场、反查、逃跑及撞闪槽。以前六槽都拒绝，浏览器预览又将撞闪错误当作 0|迁 0843ab7，预览 ≤3a02d60|离线关闭 f34a443，`spec31_only_the_hit_slot_interprets_the_flash_header` 验只有撞闪拒绝、启动零报文，`spec31_flash_header_is_only_a_deadline_in_the_shiny_slot` 验固定数边界，`preflight.test.ts` 验样例|04|
+|X48a|X 独立预审 `b39e19c` / 21、9C / P2|能力值上限 0 或下限 1000 只检查区间顺序，覆盖旧档，测完 40 眨发 L 三次后无候选。下限 0 或上限 1000 还能命中并按 A|旧 4128979、b2945e8|离线关闭 062953a，`spec21_stat_bounds_are_checked_per_field_and_per_group` 枚举 294 组，`spec21_stat_bounds_block_before_seed_and_do_not_drop_other_groups` 验多组和零报文，`preflight.test.ts` 验样例|07|
+|X48b|X `b39e19c` 扩展 / 21、9C / P2|独立表及预设把空能力值边界代为 0、9999。公共或第二组条件中的 0、1000 可发布查询、替换有效预设|旧 939fed5|离线关闭 062953a，`static_stat_bounds_reject_out_of_range_in_common_and_additional_filters` 验四种越界，`spec9c_stat_bounds_cannot_replace_a_saved_target_or_a_static_preset` 验预设、原件及单项更新|07|
+|X48c|X 独立预审 `b39e19c` / 9C、21 / P2|旧档 `statMin:0` 在条件卡片触发数组方法异常。未校验原始组字段，错误长度、标量和非法元素可落盘。存在旧档或绕过正常编辑器时触发|旧 4128979，页面 0ccb337|离线关闭 062953a，`spec9c_malformed_target_arrays_never_reach_the_editor_or_replace_settings` 验九类字段、原字节、合法空值和扩展，`preflight.test.ts` 验样例|—|
+|X48d|X `f34a443` 扩展 / 9C、21 / P2|个体值 32、体型倒置或特性 3 可覆盖旧配置，预览还会先把越界体型视作不限。保存时没有检查条件值|旧 4128979|离线关闭 062953a，`spec9c_malformed_target_arrays_never_reach_the_editor_or_replace_settings` 另验 IV、体型、编号、枚举与 100 种合法组合，`preflight.test.ts` 验三入口|—|
+|X49a|X 独立预审 `b39e19c`，复核 `062953a` / 05 / P2|初始 `$门=0`，计数 1～2，仅 0 时 BREAK，轮末写 1。循环外按开关声明一次。分段检查只保留唯一写入轮，丢失稳定的轮末值|回 9222669，406d75a 未覆盖|离线关闭 0025d30，`constant_flag_loops_match_the_actual_injection_and_input` 对照轮末值，`spec05_loop_advance_reaches_the_wire_after_gateway_admission` 验 295 帧目标与 A 37 ms|04|
+|X49b|X 独立预审 `b39e19c`，复核 `062953a` / 05 / P2|循环两轮，仅第一轮置 1，按开关声明后轮末清零。只按计数器判次数，误拒跨轮条件决定的唯一写入|回 9222669，406d75a 未覆盖|离线关闭 0025d30，`constant_flag_loops_match_the_actual_injection_and_input` 验正负步长、跳转、内外两种声明共 2560 组与超大边界，`spec05_loop_advance_reaches_the_wire_after_gateway_admission` 验第二轮声明|04|
+|X49c|X 独立预审 `b39e19c`，扩展 12-15 `062953a` / 05、09 / P2|`$y=0 OR 改()`，函数写 1 后条件才满足。只要调用前有短路指令，就把确定的条件当成未知。嵌套时还要按优先级逐层判定|回 f57080d 的调用追踪仍误拒，旧预检 5ea1c8d 只看头部|离线关闭 0025d30，`short_circuit_calls_only_change_the_gate_if_evaluated`、`nested_short_circuit_calls_use_each_left_operand` 验 64＋32 组和三类未知，`spec05_loop_advance_reaches_the_wire_after_gateway_admission` 验右侧调用|04|
+|X49d|X 12-15 `062953a` 后隔离草稿 / 05 / P1|初值 0，三轮中第三轮先写 1，开关为真时声明，轮末写 1。反向检查漏掉第二轮已声明，误放重复写入。只在隔离试验中出现|回 本次未提交草稿|离线关闭 0025d30，`constant_flag_loops_match_the_actual_injection_and_input` 验重复写入，`rejects_invalid_advance_before_any_controller_input` 验预检、启动和零报文|04|
 
 ## 上轮六项和撤回决定
 
