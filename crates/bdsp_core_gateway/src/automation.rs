@@ -184,7 +184,30 @@ impl CoreGateway {
             }
             "hunt.saveConfig" => {
                 let _edit = self.automation.edit.lock().unwrap();
-                let mut pending = if let Some(single) = payload.get("delayUpdate") {
+                let mut pending = if let Some(seconds) = payload.get("calibrationThresholdSec") {
+                    // SPEC-26/9C：读取模式与应用阈值共用编辑锁。跨页校准只提交秒数，不能重放旧脚本或旧物种。
+                    if [
+                        "config",
+                        "delayUpdate",
+                        "delayUpdates",
+                        "starterDelayUpdates",
+                    ]
+                    .iter()
+                    .any(|key| payload.get(key).is_some())
+                    {
+                        return Err(GatewayError::coded(
+                            "CONFIG_INVALID",
+                            "校准阈值不能与其他配置更新混用",
+                        ));
+                    }
+                    let seconds = seconds
+                        .as_f64()
+                        .ok_or_else(|| GatewayError::coded("CONFIG_INVALID", "校准阈值须为秒数"))?;
+                    self.config
+                        .prepare_hunt(None, [])
+                        .and_then(|pending| pending.apply_calibration(seconds))
+                        .map_err(config_error)?
+                } else if let Some(single) = payload.get("delayUpdate") {
                     if ["config", "delayUpdates", "starterDelayUpdates"]
                         .iter()
                         .any(|k| payload.get(k).is_some())

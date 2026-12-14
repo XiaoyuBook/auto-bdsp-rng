@@ -768,6 +768,18 @@ impl PendingHunt {
         &self.config
     }
 
+    /// SPEC-26/9C：按本次事务读取的托管开关应用建议阈值（秒），不改变其他字段或 Delay 槽。
+    /// 复用完整配置的阈值范围。校验失败时丢弃事务，不提交原文件。
+    pub fn apply_calibration(mut self, seconds: f64) -> Result<Self, StoreError> {
+        if self.config.starter_auto {
+            self.config.starter_shiny_threshold_sec = seconds;
+        } else {
+            self.config.shiny_threshold_sec = seconds;
+        }
+        self.config.validate().map_err(request_error)?;
+        Ok(self)
+    }
+
     /// SPEC-09：只刷新已有策略的预计帧数，不为回退新建槽。估算失败时丢弃候选，磁盘不变。
     pub fn refresh_estimates<E>(
         &mut self,

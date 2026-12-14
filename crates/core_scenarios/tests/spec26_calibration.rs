@@ -44,16 +44,18 @@ fn managed_starter_freezes_the_applied_threshold_on_launch() {
     config["target"]["species"] = json!(387);
     config["starterAuto"] = sample["starterAuto"].clone();
     config["start"] = json!("capture");
-    // 用真实保存命令先装入旧值，再应用前端测试中使用的托管建议值。
-    for version in ["before", "after"] {
-        for (field, value) in sample[version].as_object().unwrap() {
-            config[field] = value.clone();
-        }
-        replay.request(
-            "hunt.saveConfig",
-            json!({"config":config,"delayUpdates":[]}),
-        );
+    // SPEC-26：先存旧值，再走页面实际使用的单字段事务，不能提前把预期结果填入整份配置。
+    for (field, value) in sample["before"].as_object().unwrap() {
+        config[field] = value.clone();
     }
+    replay.request(
+        "hunt.saveConfig",
+        json!({"config":config,"delayUpdates":[]}),
+    );
+    replay.request(
+        "hunt.saveConfig",
+        json!({"calibrationThresholdSec":sample["intervalMs"].as_f64().unwrap() / 1000.0 * 1.2}),
+    );
     let saved = replay.request("hunt.getConfig", json!({}));
     assert_eq!(
         saved["shinyThresholdSec"].as_f64(),
@@ -210,7 +212,7 @@ fn check_starter_dialog(
             "delay":{"strategy":"fixed","base":0,"nextEstimate":0,"window":5},
             "scripts":{"shiny":"shiny.txt"},"autoRecordOnShiny":false
         }));
-        for (field, value) in sample[thresholds].as_object().unwrap() {
+        for (field, value) in sample["before"].as_object().unwrap() {
             config[field] = value.clone();
         }
         // SPEC-09：现行调用的 Delay 只能经显式更新写入，草稿顶层 delay 只是回显。
@@ -220,6 +222,10 @@ fn check_starter_dialog(
             "hunt.saveConfig",
             json!({"config":config,"delayUpdates":[delay]}),
         );
+        // SPEC-26：自定义御三家仍写普通阈值，冻结与实测结论都应来自修改后的磁盘配置。
+        if thresholds == "after" {
+            replay.request("hunt.saveConfig", json!({"calibrationThresholdSec":sample["intervalMs"].as_f64().unwrap() / 1000.0 * 1.2}));
+        }
         let saved = replay.request("hunt.getConfig", json!({}));
         assert_eq!(
             saved["shinyThresholdSec"].as_f64(),

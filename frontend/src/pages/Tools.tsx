@@ -444,15 +444,15 @@ export function OcrPage() {
     return act('shiny-apply', '请重新应用建议阈值。', async () => {
       // SPEC-26: 自定义御三家脚本读取普通阈值。按应用时的托管开关保存原精度秒数，校准关键词只用于识别。
       const draft = getState().huntDraft;
-      const config = await api().request('hunt.getConfig', {});
-      const key = config.starterAuto ? 'starterShinyThresholdSec' : 'shinyThresholdSec';
-      const saved = await api().request('hunt.saveConfig', { config: { ...config, [key]: calibration.suggestedThresholdSec }, delayUpdates: [] });
+      // SPEC-26/9C：应用时只发送建议秒数，由网关在写入锁内选择字段，不能覆盖同时保存的配置。
+      const saved = await api().request('hunt.saveConfig', { calibrationThresholdSec: calibration.suggestedThresholdSec });
+      const key = saved.starterAuto ? 'starterShinyThresholdSec' : 'shinyThresholdSec';
       // SPEC-26/9C：再次应用同一数值也明确取代较早的阈值草稿。只更新应用时那份草稿，失败或迟到不能覆盖后续编辑。
       if (draft && getState().huntDraft === draft) {
         setState(() => ({ huntDraft: { ...draft, cfg: { ...draft.cfg, [key]: saved[key] } } }));
       }
       setCalibration(null);
-      toast('已更新定点判闪阈值', 'good');
+      toast(saved.starterAuto ? '已更新御三家托管判闪阈值' : '已更新普通定点判闪阈值', 'good');
     });
   };
   const cancel = () => api().request('ocr.cancel', {}).catch((err: unknown) => setError(errorText(err)));
@@ -503,6 +503,7 @@ export function OcrPage() {
           {group === 'shiny' && <label className="chk" style={{ padding: '8px 10px' }}><input type="checkbox" checked={starterShiny === true} disabled={!!busy} onChange={(event) => { setStarterShiny(event.target.checked); setCalibration(null); }} />校准御三家闪光间隔</label>}
           {group === 'shiny' && calibration && <div className="callout row wrap" role="status">
             <span>实测闪光间隔 {(calibration.intervalMs / 1000).toFixed(3)} 秒 · 建议判闪阈值 {calibration.suggestedThresholdSec.toFixed(3)} 秒</span>
+            <span>应用时按定点页已保存的托管开关写入。上方勾选只改变识别关键词。</span>
             <button className="btn xs" disabled={!!busy} onClick={applyCalibration}>应用建议阈值</button>
           </div>}
           <div className="list" style={{ overflow: 'auto', padding: 6 }}>

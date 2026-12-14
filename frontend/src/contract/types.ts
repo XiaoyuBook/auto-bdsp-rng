@@ -692,7 +692,8 @@ export interface Commands {
   'hunt.setDelaySampleExcluded': { req: { species: number; starter?: boolean; round: number; excluded: boolean }; res: { ok: true } };
   'hunt.clearDelaySamples': { req: { species: number }; res: { ok: true } };
   'hunt.getConfig': { req: {}; res: HuntConfig };
-  'hunt.saveConfig': { req: { config: HuntConfig; starterDelayUpdates?: StarterDelaysBySpecies; delayUpdates?: HuntDelayUpdate[] } | { delayUpdate: HuntDelayUpdate }; res: HuntConfig };
+  /** SPEC-26：校准只传秒数，网关按最新已保存模式更新对应阈值并返回完整配置，失败保留原件。 */
+  'hunt.saveConfig': { req: { config: HuntConfig; starterDelayUpdates?: StarterDelaysBySpecies; delayUpdates?: HuntDelayUpdate[] } | { delayUpdate: HuntDelayUpdate } | { calibrationThresholdSec: number }; res: HuntConfig };
   /** 重算本次配置的检查项，启动按钮使用此请求的返回值。 */
   'hunt.preflight': { req: { config: HuntConfig; delayUpdates?: HuntDelayUpdate[] } & PreflightRequest; res: PreflightResult };
   /** SPEC-9C: 启动与显式 Delay 更新一并提交，成功返回已确认的配置，失败保留原配置与编辑草稿。 */

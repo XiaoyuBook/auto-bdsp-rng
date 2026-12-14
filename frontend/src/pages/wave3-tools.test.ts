@@ -1,7 +1,8 @@
 import { Children, isValidElement, type ReactElement, type ReactNode } from 'react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { OcrRegion, RoundSummary, TidConfig } from '../contract/types';
 import { getState, type AppState } from '../store';
+import { SampleBackend } from '../sample/backend';
 import { RecordsPage } from './Records';
 import { TidPage } from './Tid';
 import { TidIdTable, TidRows } from './TidIdTable';
@@ -70,6 +71,7 @@ beforeEach(() => {
   wire.request.mockReset();
   wire.state = { ...defaultState, connected: true, frame };
 });
+afterEach(() => vi.unstubAllGlobals());
 
 function region(id: string, isDefault = false, width = 1): OcrRegion {
   return { id, group: 'pokemon', label: id, isDefault, rect: { x: 0, y: 0, w: width, h: 1 } };
@@ -124,7 +126,13 @@ async function ocrPage(regions: OcrRegion[], {
     if (command === 'ocr.regions') return regions;
     if (command === 'hunt.getConfig') return hunt;
     if (command === 'ocr.calibrateShiny') return { intervalMs, suggestedThresholdSec: intervalMs / 1000 * 1.2, mode: payload.starter ? 'starter' : 'normal' };
-    if (command === 'hunt.saveConfig') return payload.config;
+    if (command === 'hunt.saveConfig') {
+      // SPEC-26：让实际预览后端按写入时模式合并，再同时核对发出的命令和返回的整份配置。
+      vi.stubGlobal('Image', class {});
+      const backend = new SampleBackend();
+      backend.hunt = { ...backend.hunt, ...hunt, target: { ...backend.hunt.target, ...hunt.target } };
+      return backend.request('hunt.saveConfig', payload);
+    }
     if (command === 'ocr.testAll') return { results: { hp: { text: '36', ok: true } } };
     throw new Error(`未预期的请求 ${command}`);
   });
@@ -166,6 +174,26 @@ describe('SPEC-27 手动测试全部', () => {
 });
 
 describe('SPEC-26 判闪校准', () => {
+  it.each([true, false])('校准写入前另一窗口改为托管 %s 并保存新脚本，不能回写旧配置', async (starterAuto) => {
+    // SPEC-26/9C：让另一个保存恰好发生在请求入队之后、执行之前，仍须基于最新模式只改一个字段。
+    vi.stubGlobal('Image', class {});
+    const { render, show } = await ocrPage([], { species: 387, intervalMs: 4000 });
+    show('shiny');
+    await flush();
+    await button(render(), '校准闪光间隔')!.props.onClick();
+    const backend = new SampleBackend();
+    const base = { ...backend.hunt, target: { ...backend.hunt.target, species: 387 }, starterAuto: !starterAuto,
+      shinyThresholdSec: 7.5, starterShinyThresholdSec: 6, seedConfigId: 'old.json' };
+    const latest = { ...base, starterAuto, seedConfigId: 'new.json', scripts: { ...base.scripts, reverse: 'reverse.txt' } };
+    backend.hunt = structuredClone(base);
+    wire.request.mockImplementation(async (command, payload) => {
+      if (command === 'hunt.saveConfig') backend.hunt = structuredClone(latest);
+      return backend.request(command, payload);
+    });
+    await button(render(), '应用建议阈值')!.props.onClick();
+    expect(backend.hunt).toEqual({ ...latest, [starterAuto ? 'starterShinyThresholdSec' : 'shinyThresholdSec']: 4.8 });
+  });
+
   it.each([25, 387, 390, 393])('按物种 %i 默认选模式且允许手动反选', async (species) => {
     const { render, show } = await ocrPage([], { species });
     show('shiny');
@@ -202,12 +230,12 @@ describe('SPEC-26 判闪校准', () => {
       expect(text(render())).toContain(`建议判闪阈值 ${seconds.toFixed(3)} 秒`);
       expect(wire.request).toHaveBeenCalledWith('ocr.calibrateShiny', { frameId: 3, sourceId: '1', starter: !manual });
       expect(wire.request.mock.calls.some(([command]) => command === 'hunt.saveConfig')).toBe(false);
+      expect(text(render())).toContain('已保存的托管开关');
       updateSavedHunt();
       await button(render(), '应用建议阈值')!.props.onClick();
-      expect(wire.request).toHaveBeenCalledWith('hunt.saveConfig', {
-        config: { ...currentHunt, ...after },
-        delayUpdates: [],
-      });
+      expect(wire.request).toHaveBeenLastCalledWith('hunt.saveConfig', { calibrationThresholdSec: seconds });
+      expect(wire.request.mock.calls.filter(([cmd]) => cmd === 'hunt.getConfig')).toHaveLength(1);
+      await expect(wire.request.mock.results.at(-1)?.value).resolves.toMatchObject({ ...currentHunt, ...after });
     },
   );
 });

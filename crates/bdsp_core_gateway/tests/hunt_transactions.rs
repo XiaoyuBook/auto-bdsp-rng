@@ -39,6 +39,65 @@ fn set(g: &CoreGateway, s: u32, m: bool, n: u32) -> Value {
 }
 
 #[test]
+fn calibration_commits_only_the_threshold_for_the_latest_saved_mode() {
+    // SPEC-26/9C：应用建议不提交旧表单。入口按锁内最新模式写入，保留其它字段、普通和托管策略。
+    let dir = tempfile::tempdir().unwrap();
+    let g = gateway(dir.path());
+    let file = dir.path().join("automation/hunt.json");
+    set(&g, 387, false, 72);
+    set(&g, 387, true, 71);
+    for starter in [false, true] {
+        let mut cfg = read(&g);
+        cfg["target"]["species"] = json!(387);
+        cfg["starterAuto"] = json!(starter);
+        cfg["scripts"]["reverse"] = json!("reverse.txt");
+        cfg["seedConfigId"] = json!("new.json");
+        let mut latest = save(&g, &cfg);
+        for seconds in [6.0012, 0.0, 300.0] {
+            let saved = g
+                .request(
+                    "hunt.saveConfig",
+                    json!({"calibrationThresholdSec":seconds}),
+                )
+                .unwrap();
+            latest[if starter {
+                "starterShinyThresholdSec"
+            } else {
+                "shinyThresholdSec"
+            }] = json!(seconds);
+            assert_eq!(saved, latest);
+            assert_eq!(read(&gateway(dir.path())), latest);
+        }
+        let original = fs::read(&file).unwrap();
+        for invalid in [json!(null), json!("4.8"), json!(-0.1), json!(300.001)] {
+            assert!(
+                g.request(
+                    "hunt.saveConfig",
+                    json!({"calibrationThresholdSec":invalid})
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read(&file).unwrap(), original);
+        }
+        for (field, value) in [
+            ("config", cfg),
+            ("delayUpdate", update(387, true, 70)),
+            ("delayUpdates", json!([])),
+            ("starterDelayUpdates", json!({})),
+        ] {
+            assert!(
+                g.request(
+                    "hunt.saveConfig",
+                    json!({"calibrationThresholdSec":4.8, (field):value})
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read(&file).unwrap(), original);
+        }
+    }
+}
+
+#[test]
 fn tid_drafts_cannot_reset_saved_targets_or_scripts() {
     // SPEC-22/24：首次建档允许旧调用缺省字段。已有配置后，空对象和残缺请求不能覆盖目标池与脚本。
     let dir = tempfile::tempdir().unwrap();

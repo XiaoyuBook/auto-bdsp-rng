@@ -638,6 +638,15 @@ export class SampleBackend implements Backend {
         return r(this.normHunt(this.hunt));
       case 'hunt.saveConfig': {
         const request = payload as Commands['hunt.saveConfig']['req'];
+        if ('calibrationThresholdSec' in request) {
+          // SPEC-26/9C：与桌面事务一致，在写入时选择模式，不广播无关的 Delay 更新。
+          if (['config', 'delayUpdate', 'delayUpdates', 'starterDelayUpdates'].some((key) => key in request)) throw new Error('校准阈值不能与其他配置更新混用');
+          const seconds = request.calibrationThresholdSec;
+          if (!Number.isFinite(seconds) || seconds < 0 || seconds > 300) throw new Error('判闪阈值必须为 0–300 秒。');
+          const key = this.hunt.starterAuto ? 'starterShinyThresholdSec' : 'shinyThresholdSec';
+          this.hunt = { ...this.hunt, [key]: seconds };
+          return r(structuredClone(this.hunt));
+        }
         if ('delayUpdate' in request) {
           const { delay, species, starter } = request.delayUpdate;
           const next = displayDelay(delay);
