@@ -126,6 +126,17 @@ fn tid_drafts_cannot_reset_saved_targets_or_scripts() {
         partial[field] = Value::Null;
         cases.push(json!({"config":partial}));
     }
+    // SPEC-22/9C：与真实字段同名或同序的 JSON 也可能是错误类型，不能让它悄悄改成无限循环。
+    for (field, wrong) in [
+        ("loop", json!(["once"])),
+        ("loop", json!(["count", 2])),
+        ("loop", json!(["infinite"])),
+        ("start", json!({"capture":null})),
+    ] {
+        let mut invalid = draft.clone();
+        invalid[field] = wrong;
+        cases.push(json!({"config":invalid}));
+    }
     for payload in cases {
         for command in ["tid.saveConfig", "tid.preflight", "tid.start"] {
             let result = g.request(command, payload.clone());
@@ -174,6 +185,8 @@ fn corrupt_tid_file_blocks_cached_drafts_but_readable_legacy_files_still_work() 
         "[[654321]]",
         r#"[[654321],"custom.json",100]"#,
         r#"{"targets":[654321],"targets":[]}"#,
+        r#"{"targets":[654321],"loop":["infinite"]}"#,
+        r#"{"start":{"script":null}}"#,
         r#"{"targets":[12"#,
         "null",
         "false",
@@ -356,6 +369,13 @@ fn threshold_edit_must_follow_72_then_74_across_restarts_and_stale_windows() {
 #[test]
 fn invalid_documents_cannot_be_hidden_or_replaced_by_any_entry() {
     for case in [
+        "target_array",
+        "loop_array",
+        "start_object",
+        "on_fail",
+        "sync_mode",
+        "strategy_object",
+        "policy_object",
         "483",
         "ordinary",
         "shadow",
@@ -383,6 +403,14 @@ fn invalid_documents_cannot_be_hidden_or_replaced_by_any_entry() {
         let mut stored = c.clone();
         let mut doc = json!({"version":1,"legacy_baselines":{},"modes":{}});
         match case {
+            // SPEC-09/10/9C：位置数组、对象形式的字符串枚举、未知策略均不得借单项写回改成另一种设置。
+            "target_array" => stored["target"] = json!([387, [{}]]),
+            "loop_array" => stored["loop"] = json!(["count", 123]),
+            "start_object" => stored["start"] = json!({"capture":null}),
+            "on_fail" => stored["correction"]["onFail"] = json!("oops"),
+            "sync_mode" => stored["syncMode"] = json!("oops"),
+            "strategy_object" => stored["delay"]["strategy"] = json!({"fixed":null}),
+            "policy_object" => stored["delay"]["multiCandidatePolicy"] = json!({"ignore":null}),
             "483" => stored["starterDelaysBySpecies"]["483"] = policy(72),
             "ordinary" => stored["delaysBySpecies"]["494"] = policy(77),
             "managed_target" => {
@@ -1024,6 +1052,22 @@ fn empty_or_truncated_full_requests_cannot_reset_saved_player_settings() {
             json!({"config":{"target":saved["target"]},"delayUpdates":[]}),
         ),
     ];
+    // SPEC-09/10/9C：畸形的有效枚举、位置参数和未知处理策略也要在提交前拒绝。
+    for (field, wrong) in [
+        ("/target", json!([387, [{}]])),
+        ("/loop", json!(["infinite"])),
+        ("/start", json!({"script":null})),
+        ("/correction/onFail", json!("oops")),
+        ("/syncMode", json!("oops")),
+        ("/delay/strategy", json!({"fixed":null})),
+    ] {
+        let mut typed = saved.clone();
+        *typed.pointer_mut(field).unwrap() = wrong.clone();
+        bad.push((
+            format!("{field}={wrong}"),
+            json!({"config":typed,"delayUpdates":[]}),
+        ));
+    }
     for field in REQUIRED {
         let partial = without(&saved, &[field]);
         bad.push((

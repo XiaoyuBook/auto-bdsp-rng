@@ -20,6 +20,17 @@ import { validSeedTimeDelay } from '../lib/seedConfig';
 // SPEC-08: 固定策略直接回显输入，动态策略只显示夹具或已有响应，不在浏览器估算。
 const displayDelay = (delay: HuntDelay): HuntDelay => ({ ...delay, nextEstimate: delay.strategy === 'fixed' ? delay.base : delay.nextEstimate });
 
+// SPEC-22/9C：起点是字符串，轮次是带 kind 的对象。不能把位置数组或对象形式的起点交给回放。
+function checkRunOptions(config: HuntConfig | TidConfig, allowCorrection: boolean) {
+  const start = config.start;
+  const loop = config.loop;
+  if (!(start === 'script' || start === 'capture' || (allowCorrection && start === 'correction'))
+    || !['once', 'count', 'infinite'].includes(loop?.kind)
+    || (loop.kind === 'count' && !Number.isInteger(loop.count))) {
+    throw new Error('起点或轮次格式无效，原配置未修改。');
+  }
+}
+
 // SPEC-21/9C、接口 5a：在规范化体型和生成卡片前检查已知选项，拒绝整个损坏条件组。
 function filterIssue(groups: TargetFilter[]): string | undefined {
   const integer = (n: number, min: number, max: number) => Number.isInteger(n) && min <= n && n <= max;
@@ -447,6 +458,7 @@ export class SampleBackend implements Backend {
     if (cmd === 'tid.saveConfig' || cmd === 'tid.preflight' || cmd === 'tid.start') {
       const fields = ['targets', 'seedConfigId', 'range', 'delay', 'start', 'loop', 'scripts'] as const;
       if (fields.some((key) => p.config?.[key] == null)) throw new Error('TID 配置不完整，原配置未修改。');
+      checkRunOptions(p.config, false);
     }
     switch (cmd) {
       case 'devices.list':
@@ -1078,6 +1090,14 @@ export class SampleBackend implements Backend {
     return x;
   }
   private mergeHuntConfig(input: HuntConfig, updates?: HuntConfig['starterDelaysBySpecies'], delayUpdates?: HuntDelayUpdate[]): HuntConfig {
+    // SPEC-09/10/9C：先按接口核对选项。旧版可省略同步模式，未知的失败策略不能被回退为重开。
+    checkRunOptions(input, true);
+    if ((input.syncMode !== undefined && !['off', 'sync', 'noSync'].includes(input.syncMode))
+      || !['nextRound', 'reseed'].includes(input.correction?.onFail)
+      || typeof input.delay?.strategy !== 'string'
+      || (input.delay.multiCandidatePolicy != null && typeof input.delay.multiCandidatePolicy !== 'string')) {
+      throw new Error('同步模式、校正或 Delay 策略无效，原配置未修改。');
+    }
     // SPEC-9C：保存、预检和启动在移除全范围体型之前核对原始输入，避免越界或空组被改成不限。
     const issue = Array.isArray(input.target?.groups) && input.target.groups.length ? filterIssue(input.target.groups) : '定点至少需要一组目标条件';
     if (issue) throw new Error(`${issue}，原配置未修改。`);

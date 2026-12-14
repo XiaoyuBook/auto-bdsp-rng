@@ -531,6 +531,35 @@ fn mode_buckets_append_independently_and_ignore_runtime_history_lifecycle() {
 }
 
 #[test]
+fn positional_ocr_data_cannot_be_rewritten_as_named_regions() {
+    // SPEC-9C/24：区域文档、单个区域和矩形都按名字标定。错误的坐标结构必须原样保留，
+    // 不能因刚好可以按字段顺序解码而在删除另一个框时重写整份文件。
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ocr/regions-v1.json");
+    let mut store = ConfigStore::new(dir.path());
+    for raw in [
+        json!([1, {}]),
+        // SPEC-9C：不支持的版本或真实画面容不下的矩形也应说明如何保护原件。
+        json!({"version":2,"regions":{}}),
+        json!({"version":1,"regions":{"nature":{"width":2,"height":2,"rect":{"x":1,"y":1,"w":2,"h":2}}}}),
+        json!({"version":1,"regions":{"nature":[1920,1080,{"x":1,"y":2,"w":3,"h":4}]}}),
+        json!({"version":1,"regions":{"nature":{"width":1920,"height":1080,"rect":[1,2,3,4]}}}),
+    ] {
+        write_json(&file, &raw);
+        let before = fs::read(&file).unwrap();
+        assert!(
+            store
+                .ocr_regions(None)
+                .unwrap_err()
+                .to_string()
+                .contains("备份")
+        );
+        assert!(store.set_ocr_region("shinyDialog", None).is_err());
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+}
+
+#[test]
 fn ocr_regions_use_legacy_defaults_and_source_pixel_overrides() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = ConfigStore::new(dir.path());

@@ -4,6 +4,30 @@ import { SampleBackend } from './backend';
 beforeEach(() => vi.stubGlobal('Image', class {}));
 afterEach(() => vi.unstubAllGlobals());
 
+// SPEC-09/10/22/9C：位置数组和对象形式的枚举不能被当成有效起点、轮次或失败处理策略。
+it('预览保留原配置，拒绝误解为有效选项的错误结构', async () => {
+  const backend = new SampleBackend();
+  const hunt = structuredClone(backend.hunt);
+  const tid = structuredClone(backend.tid);
+  const shared = [{ loop: ['count', 2] }, { loop: ['infinite'] }, { start: { capture: null } }];
+  for (const wrong of shared) {
+    const config = { ...tid, ...wrong } as unknown as typeof tid;
+    for (const cmd of ['tid.saveConfig', 'tid.preflight', 'tid.start'] as const) {
+      await expect(backend.request(cmd, { config })).rejects.toThrow('原配置未修改');
+      expect(backend.tid).toEqual(tid);
+    }
+  }
+  for (const wrong of [...shared, { target: [387, [{}]] }, { syncMode: 'oops' },
+    { correction: { ...hunt.correction, onFail: 'oops' } }, { delay: { ...hunt.delay, strategy: { fixed: null } } },
+    { delay: { ...hunt.delay, multiCandidatePolicy: { ignore: null } } }]) {
+    const config = { ...hunt, ...wrong } as unknown as typeof hunt;
+    for (const cmd of ['hunt.saveConfig', 'hunt.preflight', 'hunt.start'] as const) {
+      await expect(backend.request(cmd, { config, delayUpdates: [] })).rejects.toThrow('原配置未修改');
+      expect(backend.hunt).toEqual(hunt);
+    }
+  }
+});
+
 // SPEC-02/05/19：使用与生产网关相同的文件名和边界。预检与模拟启动都不能放过失效路径。
 it.each([
   ['advance', '录屏.txt'], ['advance', '已移走.txt'], ['shiny', '已移走.txt'],

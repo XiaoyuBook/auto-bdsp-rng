@@ -107,6 +107,7 @@ interface Backend {
 - 轮次记录页使用 `records.clear {}` 清理会话内所有已结束的轮次。`records.cleared` 以 `runId` 和 `throughRound` 标明当前运行已删除到哪一轮，精确清理事件只携带 `runId` 和 `round`。收到事件时按删除范围裁剪历史、时间轴和自动 TID 行表，停机前后都保留取名结果和报告。
 - `tid.table.generate` 省略 `measuredAt` 时仅返回锚点起的相对 `elapsedMs`。只有提供实测时间（毫秒）才填 `arrivalAt`，显式 0 有效。CSV 与筛选分页遵循相同规则。
 - `tid.rows` 的 `offset` 是表内行偏移。超大范围可能只保留首块与锁定行。读取运行目标时按 `runId`、`round` 和 `lockedAdv` 核对行，偏移不等于 Adv 时用 `targetAdv` 查 `foundIndex` 再补读。缺行时隐藏号码。
+- 自动定点、托管和 TID 的 `start` 必须是字符串，`loop` 必须是含 `kind` 的对象。位置数组无效。定点 `target` 为对象，`syncMode` 为 `off`、`sync` 或 `noSync`，`correction.onFail` 为 `nextRound` 或 `reseed`。Delay 策略与多候选策略以字符串表示，旧策略别名仍可读取。
 - `tid.saveConfig`、`tid.preflight`、`tid.start` 接受对象 `config`。已有 `tid.json` 时先按读取规则校验原件，顶层必须是对象，位置数组和重复的目标字段都无效。损坏时拒绝缓存草稿并提示备份后重配。可读的旧版文件仍兼容。已有文件时提交必须带齐 `targets`、`seedConfigId`、`range`、`delay`、`start`、`loop`、`scripts`。缺字段或类型错误返回 `CONFIG_INVALID`，原文件不变。首次建档沿用缺省值。显式传 `targets: []` 或 `scripts: {}` 可以保存，启动仍需通过业务预检（SPEC-22、SPEC-24）。页面启动只发 `tid.start`。接管、创建工作线程、核对取消及设备代数后才原子保存规范化草稿，返回 `{ runId }`。受理前失败保留原文件，受理后停止任务不回滚已保存的配置。自动定点、托管和 TID 均在实际提交前再次确认磁盘配置可读，接管时文件损坏则不发布准备事件。
 - `hunt.getConfig` 和 `hunt.saveConfig` 返回规范化的 `HuntConfig`。磁盘中的 `correction` 允许整体缺省，存在时必须带齐 `maxAdv`、`attempts`、`onFail`、`reseedAttempts`，否则拒绝读写，含单项 Delay 提交。普通 `shinyThresholdSec` 允许为 `0`，托管读 `starterShinyThresholdSec`。已有文件缺少现行托管字段或含退役 `starterDelay` 时拒绝读写，提示备份后重配（SPEC-9C）。
 - `hunt.saveConfig`、`hunt.preflight`、`hunt.start` 的 `config` 必须是对象。已有 `hunt.json` 时还必须带齐 `HuntConfig` 的必填字段（`target`、`seedConfigId`、`range`、`maxWait`、`start`、`loop`、`delay`、`scripts`、`starterAuto`、`shinyThresholdSec`、`escapeContinue`、`correction`、`transitionReserve`）。空对象、`null`、错误类型或缺字段的草稿返回 `CONFIG_INVALID`，消息含「已拒绝本次提交，原配置未修改」，两个文件和内存均不变。已有配置时，已提供的 profile 和 correction 必须带齐其内部字段；旧客户端可省略 `profile`、`autoRecordOnShiny`、`starterShinyThresholdSec`、`reverseWindow`、`syncMode`、`syncNature`，此时沿用已保存值。首次创建时缺省字段取默认值（SPEC-32、SPEC-9C）。
@@ -144,7 +145,7 @@ interface Backend {
 - 通过原生脚本宿主执行的搜图、OCR 和扩展语法脚本会报告 `canPause: false`。停止脚本时释放该脚本持有的按键。录制由 `scripts.record` 管理。后端独占检查 `input_locked()` 覆盖自动任务预留期间没有动作租约的间隙，禁止开始或恢复录制，既有录制仍可暂停或结束。`script.recorded` 推送实际发送的手动输入与等待。
 - `capture.start` 使用已保存的识别配置。Seed 捕获需观测 40 次，小卡比兽测种需 64 次。`capture.correct` 使用输入 Seed 校正当前 Adv，手动范围固定为 0～1,000,000 帧，通常需观测 7 次，1 PK NPC 模式需 20 次。通过 `capture.progress` 报告进度，通过 `capture.result` 报告结果或停止原因。每次手动采集或试测都独立推送零进度和终态，保活失败逐次告警。重连时只恢复当前进度或最后一次终态，最近成功 Seed 和手动走表锚点独立保留。
 - `capture.stop { test }` 只停止同类采集，`true` 为试测，`false` 为手动，旧调用 `{}` 停止当前采集。配置编辑器需先保存，再发送 `test: true` 的 `capture.start` 或 `capture.correct`。`capture.state` 和 `capture.lastSuccessfulSeed` 提供 `{ seed0, seed1, source }` 供过场试测及手动校正回填。`accepted` 继续表示手动走表锚点。`capture.warning` 上报保活告警（SPEC-15、SPEC-18、SPEC-25）。
-- `ocr.regions` 返回现有区域，未设置且没有默认位置的区域以零尺寸表示。`ocr.setRegion` 与 `ocr.test` 应传入画布显示的 `frameId` 和 `sourceId`。OCR 结果来自对应的原始像素裁剪，视频源变更时要刷新区域和测试结果。
+- `ocr.regions` 返回现有区域，未设置且没有默认位置的区域以零尺寸表示。`ocr.setRegion` 与 `ocr.test` 应传入画布显示的 `frameId` 和 `sourceId`。OCR 结果来自对应的原始像素裁剪，视频源变更时要刷新区域和测试结果。`regions-v1.json`、区域及矩形都要求命名字段。除退役的 `displayTid` 外，版本、结构或坐标错误会阻止覆盖原件。
 
 ## 5d. 搜图标签（.IL）
 

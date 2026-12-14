@@ -63,6 +63,28 @@ const OCR_FIELDS: [&str; 10] = [
     "starterBattle",
 ];
 
+// SPEC-9C/22：Serde 的结构体可按字段顺序接收数组，包括 ["infinite"]。配置契约按名称
+// 读写，flatten 只允许对象并保留对重复字段的检查。先转 Value 会合并重复的 targets 键。
+#[derive(Deserialize)]
+struct JsonObject<T> {
+    #[serde(flatten)]
+    value: T,
+}
+
+fn named_object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    JsonObject::deserialize(deserializer).map(|object| object.value)
+}
+
+// SPEC-9C：选项只读字符串，避免把 {"script":null} 当作从脚本开始。仍由原枚举解析旧别名。
+fn enum_name<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    T::deserialize(serde::de::IntoDeserializer::into_deserializer(name))
+}
+
 /// OCR 区域和标定该区域所用的原始画面尺寸。单位均为像素。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OcrRegion {
@@ -71,6 +93,7 @@ pub struct OcrRegion {
     /// 标定帧高度。
     pub height: u32,
     /// 原始帧裁剪范围，保存时必须在标定画面内。
+    #[serde(deserialize_with = "named_object")]
     pub rect: Rect,
 }
 
@@ -97,6 +120,10 @@ fn deserialize_regions<'de, D: serde::Deserializer<'de>>(
 ) -> Result<BTreeMap<String, OcrRegion>, D::Error> {
     let mut regions = Map::<String, Value>::deserialize(deserializer)?;
     regions.remove("displayTid");
+    // SPEC-24/9C：先移除已退役的字段，再校验其余框，避免错误的坐标数组在下一次编辑时被写回。
+    if regions.values().any(|region| !region.is_object()) {
+        return Err(D::Error::custom("OCR 区域必须为对象"));
+    }
     serde_json::from_value(Value::Object(regions)).map_err(D::Error::custom)
 }
 
@@ -251,7 +278,11 @@ pub struct HuntDelay {
     /// 最近有效的观测轮数。
     pub window: usize,
     /// 多候选轮的计算方式，默认为忽略。
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_policy",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub multi_candidate_policy: Option<MultiCandidatePolicy>,
     /// EMA 的最新一轮权重，默认 `0.5`。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -265,6 +296,17 @@ pub struct HuntDelay {
     /// SPEC-9C：跨版本编辑其他物种、模式和阈值时保留未知策略参数。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+// SPEC-9C：省略或 null 保留缺省多候选策略，显式选择按字符串枚举读取。
+fn optional_policy<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<MultiCandidatePolicy>, D::Error> {
+    Option::<String>::deserialize(deserializer)?
+        .map(|name| {
+            MultiCandidatePolicy::deserialize(serde::de::IntoDeserializer::into_deserializer(name))
+        })
+        .transpose()
 }
 
 mod frontend_strategy {
@@ -291,7 +333,7 @@ mod frontend_strategy {
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<DelayStrategy, D::Error> {
-        DelayStrategy::deserialize(deserializer)
+        enum_name(deserializer)
     }
 }
 
@@ -391,8 +433,10 @@ impl Default for HuntTrainerProfile {
 #[serde(default, rename_all = "camelCase")]
 pub struct HuntConfig {
     /// 目标物种与筛选组。
+    #[serde(deserialize_with = "named_object")]
     pub target: HuntTarget,
     /// 玩家版本与 ID，启动时冻结供候选搜索和反查使用。
+    #[serde(deserialize_with = "named_object")]
     pub profile: HuntTrainerProfile,
     /// Seed 配置文件名。
     pub seed_config_id: String,
@@ -401,9 +445,10 @@ pub struct HuntConfig {
     /// 最大等待帧数。
     pub max_wait: u32,
     /// 起点。
+    #[serde(deserialize_with = "enum_name")]
     pub start: StartPoint,
     /// 循环方式。
-    #[serde(rename = "loop")]
+    #[serde(rename = "loop", deserialize_with = "named_object")]
     pub loop_mode: LoopMode,
     /// 当前物种的普通 Delay 策略，随目标切换更新。
     pub delay: HuntDelay,
@@ -435,6 +480,7 @@ pub struct HuntConfig {
     /// 是否开启逃跑续搜。
     pub escape_continue: bool,
     /// 反查校正参数。
+    #[serde(deserialize_with = "named_object")]
     pub correction: HuntCorrection,
     /// 过场预留 RNG 帧数。
     pub transition_reserve: u32,
@@ -596,6 +642,13 @@ impl HuntConfig {
         if !matches!(self.profile.version.as_str(), "BD" | "SP" | "BDSP") {
             return Err(invalid("玩家档案版本须为 BD、SP 或 BDSP。"));
         }
+        // SPEC-09/10/9C：错误选项不能被存成有效配置，尤其不能把未知的补救策略静默当作重开。
+        if !matches!(self.sync_mode.as_str(), "off" | "sync" | "noSync") {
+            return Err(invalid("同步模式无效。"));
+        }
+        if !matches!(self.correction.on_fail.as_str(), "nextRound" | "reseed") {
+            return Err(invalid("校正失败策略须为进入下一轮或重测 Seed。"));
+        }
         if self.target.groups.is_empty() {
             return Err(invalid("定点至少需要一组目标条件。"));
         }
@@ -648,9 +701,10 @@ pub struct TidConfig {
     /// 触发 Delay（帧）。
     pub delay: u32,
     /// 起点，仅接受脚本或测种。
+    #[serde(deserialize_with = "enum_name")]
     pub start: StartPoint,
     /// 循环方式。
-    #[serde(rename = "loop")]
+    #[serde(rename = "loop", deserialize_with = "named_object")]
     pub loop_mode: LoopMode,
     /// TID 脚本路径映射，常用 `seed`/`naming`。
     pub scripts: BTreeMap<String, Option<String>>,
@@ -925,15 +979,25 @@ impl ConfigStore {
     }
 
     fn read_regions(&self) -> Result<Regions, StoreError> {
-        let document = atomic::read_json::<Regions>(&self.regions_path())?.unwrap_or(Regions {
-            version: 1,
-            regions: BTreeMap::new(),
-        });
+        // SPEC-9C：即便只删除另一个框也会写整份文件，先检查所有保留区域的原始结构。
+        let damaged = |error: StoreError| match error {
+            StoreError::Io(_) => error,
+            _ => invalid(format!(
+                "OCR 区域配置无效，请先备份原文件后重新配置：{error}"
+            )),
+        };
+        let document = atomic::read_json::<JsonObject<Regions>>(&self.regions_path())
+            .map_err(damaged)?
+            .map(|file| file.value)
+            .unwrap_or(Regions {
+                version: 1,
+                regions: BTreeMap::new(),
+            });
         if document.version != 1 {
-            return Err(invalid("不支持此 OCR 区域配置版本。"));
+            return Err(damaged(invalid("不支持此 OCR 区域配置版本。")));
         }
         for region in document.regions.values() {
-            validate_region(*region)?;
+            validate_region(*region).map_err(damaged)?;
         }
         Ok(document)
     }
@@ -1130,15 +1194,9 @@ impl ConfigStore {
     // SPEC-22/9C：页面可跨页缓存草稿。提交前按读取时的同一规则检查现有文件，避免
     // 完整草稿覆盖后来损坏的原件。旧版缺省字段仍可读取，只有文件不存在才按首次建档处理。
     fn saved_tid(path: &Path) -> Result<Option<TidConfig>, StoreError> {
-        // SPEC-22/9C：flatten 要求顶层为对象。直接解结构体会接受位置数组，先转 Value 又会
-        // 合并重复的 targets 键。旧对象仍按原字段补默认值并忽略已退役的 OCR 开关。
-        #[derive(Deserialize)]
-        struct TidFile {
-            #[serde(flatten)]
-            config: TidConfig,
-        }
-        atomic::read_json::<TidFile>(path)
-            .and_then(|saved| saved.map(|file| file.config.normalize()).transpose())
+        // SPEC-22/24：旧对象仍按原字段补默认值并忽略已退役的 OCR 开关。
+        atomic::read_json::<JsonObject<TidConfig>>(path)
+            .and_then(|saved| saved.map(|file| file.value.normalize()).transpose())
             .map_err(|error| match error {
                 StoreError::Io(_) => error,
                 _ => invalid(format!("TID 配置损坏，请先备份原文件后重新配置：{error}")),
