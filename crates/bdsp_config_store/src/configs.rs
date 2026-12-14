@@ -603,6 +603,25 @@ impl TidConfig {
     }
 }
 
+/// SPEC-22/9C：校验后的 TID 启动候选。目标去重且空白脚本槽已清空，丢弃候选不改变磁盘。
+pub struct PendingTid {
+    path: PathBuf,
+    config: TidConfig,
+}
+
+impl PendingTid {
+    /// 冻结运行参数时读取即将提交的同一份配置，范围与 Delay 的单位为 RNG 帧。
+    pub fn config(&self) -> &TidConfig {
+        &self.config
+    }
+
+    /// 接管及工作线程准备成功后原子写入一次，失败时保留原文件。
+    pub fn commit(self) -> Result<TidConfig, StoreError> {
+        atomic::write_json(&self.path, &self.config, false)?;
+        Ok(self.config)
+    }
+}
+
 fn tid_targets<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<u32>, D::Error> {
     Vec::<Value>::deserialize(deserializer)?
         .into_iter()
@@ -1023,11 +1042,17 @@ impl ConfigStore {
         Ok(serde_json::from_value(raw)?)
     }
 
+    /// SPEC-22：校验并规范化 TID 草稿，成功或失败均不写盘。显式清空目标池或脚本仍可保存。
+    pub fn prepare_tid(&self, config: TidConfig) -> Result<PendingTid, StoreError> {
+        Ok(PendingTid {
+            path: self.automation_path("tid.json"),
+            config: config.normalize()?,
+        })
+    }
+
     /// 按 TID 契约校验并原子保存设置，返回已规范化的目标池与其他字段。失败时保留旧设置。
     pub fn save_tid(&mut self, config: TidConfig) -> Result<TidConfig, StoreError> {
-        let config = config.normalize()?;
-        atomic::write_json(&self.automation_path("tid.json"), &config, false)?;
-        Ok(config)
+        self.prepare_tid(config)?.commit()
     }
 
     /// 读取 `static-presets.json` 中的定点预设，缺失返回 `None`。JSON 内容由上层解释。

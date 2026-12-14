@@ -691,9 +691,12 @@ export class SampleBackend implements Backend {
         return r(p.requestId ? { items, ...meta } : items);
       }
       case 'tid.start': {
-        this.tid = structuredClone(p.config);
+        // SPEC-22/LOCK：显式保存允许空池，启动须先通过预检和独占准入。拒绝的草稿不参与后续回放。
+        const config = structuredClone(p.config);
+        if (this.tidPreflight(config).some((i) => i.required && i.status === 'missing')) throw new Error('启动条件未满足');
         const runId = rid();
-        this.prepareRun(runId, 'tid', this.tid, () => this.startTidRun(runId));
+        this.prepareRun(runId, 'tid', config, () => this.startTidRun(runId, config));
+        this.tid = config;
         return r({ runId });
       }
       case 'tid.table.generate': return r(this.generateTidTable(p as Commands['tid.table.generate']['req']));
@@ -1260,11 +1263,12 @@ export class SampleBackend implements Backend {
       : q ? rows.findIndex((row) => [row.adv, row.tid, row.sid, row.tsv, tid6(row.display)].some((value) => String(value).startsWith(q))) : -1;
     return { total: rows.length, rows: rows.slice(query.offset, query.offset + query.limit), foundIndex: index < 0 ? undefined : index };
   }
-  private startTidRun(runId: string) {
-    this.run = { runId, kind: 'tid', round: 1, phase: 'idle', startPoint: this.tid.start, summary: null as never };
-    this.emit({ type: 'run.started', runId, kind: 'tid', startPoint: this.tid.start, loop: this.tid.loop, startedAt: Date.now() });
+  private startTidRun(runId: string, config: TidConfig) {
+    // SPEC-22：准备期间另外保存参数不改变已受理任务的起点、轮次和 Delay。
+    this.run = { runId, kind: 'tid', round: 1, phase: 'idle', startPoint: config.start, summary: null as never };
+    this.emit({ type: 'run.started', runId, kind: 'tid', startPoint: config.start, loop: config.loop, startedAt: Date.now() });
     this.run.round = 1;
-    this.beginRound({ ...this.newRound(1, 'tid', 0, this.tid.delay, 0), seed0: this.tidSeed[0], seed1: this.tidSeed[1] });
+    this.beginRound({ ...this.newRound(1, 'tid', 0, config.delay, 0), seed0: this.tidSeed[0], seed1: this.tidSeed[1] });
     this.setPhase('waitTrigger');
     this.computeTid(runId, 1);
     const table = this.tidTables.get(`${runId}:1`)!;

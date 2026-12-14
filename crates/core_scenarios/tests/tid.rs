@@ -6,19 +6,23 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
-        mpsc::Receiver,
+        mpsc::{self, Receiver},
     },
     thread,
     time::{Duration, Instant},
 };
 
 use arbiter::{Clock, VirtualClock};
-use bdsp_core_gateway::{CoreGateway, GatewayEventEnvelope, GatewayOptions, VIRTUAL_EASYCON_PORT};
+use bdsp_core_gateway::{
+    CoreGateway, GatewayError, GatewayEventEnvelope, GatewayHostPorts, GatewayOptions,
+    HeadlessHostPorts, VIRTUAL_EASYCON_PORT,
+};
 use bdsp_rng::{SeedPair64, Xorshift128};
 use controller_port::{
     ControllerError, ControllerPort, ManualChannelState, MockEasyConTransport, SwitchButton,
     SwitchReport,
 };
+use notifier::{SecretCipher, TerminalEvent};
 use serde_json::{Value, json};
 use video_hub::{
     CaptureSource, FrameHub, LatestFrameHub, PixelFormat, PlaneLayout, RawFrame,
@@ -404,6 +408,11 @@ struct Fixture {
 
 impl Fixture {
     fn new(scenario: Scenario) -> Self {
+        Self::with_host(scenario, Arc::new(HeadlessHostPorts::default()))
+    }
+
+    // SPEC-LOCK：接管回调只由本用例的无头宿主驱动，不依赖实体键盘和串口。
+    fn with_host(scenario: Scenario, host: Arc<dyn GatewayHostPorts>) -> Self {
         let directory = Directory::new();
         let scripts = directory.0.join("scripts");
         let naming = if scenario == Scenario::FirstInputLate {
@@ -427,6 +436,7 @@ A 100
         let ocr_calls = Arc::new(AtomicUsize::new(0));
         let count = ocr_calls.clone();
         let mut options = GatewayOptions::new(directory.0.join("config"), scripts);
+        options.host = host;
         options.clock = Some(clock.clone());
         if !matches!(
             scenario,
@@ -563,6 +573,189 @@ A 100
         }
         assert!(!self.core.controller_port().output().lease_active);
         events
+    }
+}
+
+// SPEC-22/LOCK：在预检成功、工作线程创建前固定暂停，精确区分接管前写盘和准入后提交。
+struct StartupHost {
+    entered: mpsc::Sender<()>,
+    resume: Mutex<Receiver<Result<(), GatewayError>>>,
+}
+
+impl GatewayHostPorts for StartupHost {
+    fn takeover(&self) -> Result<(), GatewayError> {
+        self.entered.send(()).unwrap();
+        self.resume.lock().unwrap().recv_timeout(TIMEOUT).unwrap()
+    }
+    fn write_clipboard(&self, _: &str) -> Result<(), GatewayError> {
+        unreachable!()
+    }
+    fn save_path(&self, _: &str) -> Result<Option<PathBuf>, GatewayError> {
+        unreachable!()
+    }
+    fn toast(&self, _: &TerminalEvent) -> Result<(), GatewayError> {
+        Ok(())
+    }
+    fn secret_cipher(&self) -> Arc<dyn SecretCipher> {
+        HeadlessHostPorts::default().secret_cipher()
+    }
+}
+
+#[test]
+fn tid_start_commits_only_after_takeover_and_worker_admission() {
+    // SPEC-22/9C：完整的新目标池也不能因失败启动而覆盖玩家之前主动保存的配置。
+    for case in [
+        "takeover",
+        "cancel",
+        "video",
+        "controller",
+        "shutdown",
+        #[cfg(windows)]
+        "write",
+        "accepted",
+    ] {
+        let (entered, at_takeover) = mpsc::channel();
+        let (resume, decision) = mpsc::channel();
+        let fixture = Fixture::with_host(
+            Scenario::Manual,
+            Arc::new(StartupHost {
+                entered,
+                resume: Mutex::new(decision),
+            }),
+        );
+        let core = &fixture.core;
+        let mut draft = json!({"targets":[123456], "seedConfigId":"config_m2_tid.json", "range":13,
+            "delay":2, "start":"capture", "loop":{"kind":"once"},
+            "scripts":{"seed":"seed.ecs", "naming":"naming.ecs"}});
+        request(core, "tid.saveConfig", json!({"config":draft}));
+        let file = fixture._directory.0.join("config/automation/tid.json");
+        let before = fs::read(&file).unwrap();
+        draft["targets"] = json!([456789]);
+        if case == "accepted" {
+            // SPEC-22：成功启动仍沿用显式保存的目标去重、顺序和空白可选脚本清理。
+            draft["targets"] = json!([456789, "001234", 456789, 1234]);
+            draft["scripts"]["seed"] = json!("   ");
+        }
+        let payload = json!({"config":draft});
+        if case == "takeover" {
+            // 预检和失效的设备代数均不能触发接管或写盘。
+            request(core, "tid.preflight", payload.clone());
+            for field in ["targets", "deviceGeneration"] {
+                let mut bad = payload.clone();
+                if field == "targets" {
+                    bad["config"][field] = json!([]);
+                } else {
+                    bad[field] = json!({"video":0,"controller":0});
+                }
+                let err = core.request("tid.start", bad).unwrap_err();
+                assert_eq!(err.code.as_deref(), Some("PREFLIGHT_BLOCKED"));
+                assert_eq!(fs::read(&file).unwrap(), before);
+            }
+        }
+        let (during, result) = thread::scope(|scope| {
+            let start = scope.spawn(|| core.request("tid.start", payload));
+            at_takeover.recv_timeout(TIMEOUT).unwrap();
+            let during = fs::read(&file).unwrap();
+            // 接管期间明确读一次忙碌，防止活动总线把启动前后相同的空闲状态去重。
+            assert_eq!(request(core, "app.activity", json!({}))["busy"], true);
+            // SPEC-LOCK：关窗时由生产 spawn 拒绝新工作线程，失败前不得发布准备事件。
+            #[cfg(windows)]
+            let _deny_replace = (case == "write").then(|| {
+                use std::os::windows::fs::OpenOptionsExt;
+                fs::File::options()
+                    .read(true)
+                    .share_mode(1)
+                    .open(&file)
+                    .unwrap()
+            });
+            match case {
+                "cancel" => core.emergency_stop(),
+                "video" => {
+                    core.frame_hub().advance_generation();
+                }
+                "controller" => core.controller_port().disconnect_neutral().unwrap(),
+                "accepted" => {
+                    // SPEC-LOCK：上一任务迟到的停止请求不影响本次尚未发布的任务。
+                    request(core, "task.stop", json!({"runId":"old"}));
+                }
+                "shutdown" => {
+                    scope.spawn(|| core.shutdown_drain().unwrap());
+                    let deadline = Instant::now() + TIMEOUT;
+                    while request(core, "app.activity", json!({}))["mode"] != "shuttingDown" {
+                        assert!(Instant::now() < deadline);
+                        thread::yield_now();
+                    }
+                }
+                _ => {}
+            }
+            resume
+                .send(if case == "takeover" {
+                    Err(GatewayError::new("模拟键盘接管失败"))
+                } else {
+                    Ok(())
+                })
+                .unwrap();
+            (during, start.join().unwrap())
+        });
+        if case == "accepted" {
+            // 只有成功启动才持久化；玩家随后立即取消不能回滚已接收的目标池。
+            let receipt = result.unwrap();
+            let run = receipt["runId"].as_str().unwrap();
+            assert_eq!(receipt, json!({"runId":run}));
+            // 直接检查文件，避免 getConfig 读取时的规范化掩盖持久化错误。
+            let committed: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert_eq!(committed["targets"], json!([456789, 1234]));
+            assert_eq!(
+                committed["scripts"],
+                json!({"seed":null,"naming":"naming.ecs"})
+            );
+            request(core, "task.stop", json!({"runId":run}));
+            let events = fixture.finish(run);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e["type"] == "run.preparing")
+                    .count(),
+                1
+            );
+            assert_eq!(request(core, "tid.getConfig", json!({})), committed);
+        } else {
+            let err = result.unwrap_err();
+            match case {
+                "takeover" => assert_eq!(err.message, "模拟键盘接管失败"),
+                "cancel" => assert!(err.message.contains("取消")),
+                "video" | "controller" => {
+                    assert_eq!(err.code.as_deref(), Some("PREFLIGHT_BLOCKED"))
+                }
+                "shutdown" => assert_eq!(err.code.as_deref(), Some("SHUTTING_DOWN")),
+                "write" => assert!(err.message.contains("os error"), "{err:?}"),
+                _ => unreachable!(),
+            }
+            assert_eq!(fs::read(&file).unwrap(), before, "{case}");
+            // SPEC-LOCK：失败后最后一次活动广播也要反映已释放的预留，不能靠再次查询解锁界面。
+            let events: Vec<_> = fixture.events.try_iter().map(|e| e.event).collect();
+            assert!(!events.iter().any(|e| e["type"] == "run.preparing"));
+            let last = events
+                .iter()
+                .rev()
+                .find(|e| e["type"] == "app.activity")
+                .unwrap();
+            assert_eq!(last["activity"]["busy"], false, "{case}");
+            assert!(
+                fixture
+                    .transport
+                    .reports()
+                    .iter()
+                    .all(|r| *r == SwitchReport::NEUTRAL)
+            );
+        }
+        assert_eq!(during, before, "接管时不能提前写盘：{case}");
+        assert!(!core.controller_port().output().input_locked(), "{case}");
+        assert_eq!(
+            request(core, "app.activity", json!({}))["busy"],
+            false,
+            "{case}"
+        );
     }
 }
 

@@ -745,7 +745,7 @@ impl CoreGateway {
                 devices.generation,
                 controller,
                 info,
-                Some((pending, response)),
+                move || pending.commit().map(|_| Some(response)).map_err(error),
                 move |gateway, context| {
                     let store = gateway.delay_store().map_err(WorkflowFailure::script)?;
                     let provider = StoreRoundConfigProvider::new(&gateway.config, store);
@@ -807,29 +807,30 @@ impl CoreGateway {
             started_at: wall_ms(),
         };
         let prepared = (|| {
-            let config = ConfigStore::new(&self.config_dir)
-                .save_tid(config)
-                .map_err(error)?;
+            // SPEC-22：冻结和写盘共用去重后的目标池与规范化脚本槽，接管失败时丢弃候选。
+            let pending = self.config.prepare_tid(config).map_err(error)?;
             let (_, seed) = seed.ok_or_else(|| GatewayError::new("缺少 TID 测种模板"))?;
             let naming = scripts
                 .remove("naming")
                 .ok_or_else(|| GatewayError::new("缺少取名脚本"))?;
-            TidRunFrozen::new(
-                config,
+            let frozen = TidRunFrozen::new(
+                pending.config().clone(),
                 seed.template,
                 seed.capture,
                 scripts.remove("seed"),
                 naming,
             )
-            .map_err(error)
+            .map_err(error)?;
+            Ok((pending, frozen))
         })();
         match prepared {
-            Ok(frozen) => self.launch_automation(
+            Ok((pending, frozen)) => self.launch_automation(
                 permit,
                 devices.generation,
                 controller,
                 info,
-                None,
+                // SPEC-22/9C：与主动保存共用规范化和原子替换，TID 启动回执仍只含 runId。
+                move || pending.commit().map(|_| None).map_err(error),
                 move |_, context| TidRunner.run(context, &frozen).map(|_| ()),
             ),
             Err(err) => {
@@ -915,7 +916,7 @@ impl CoreGateway {
         generation: DeviceGeneration,
         controller: ControllerPort,
         info: RunInfo,
-        pending: Option<(PendingHunt, Value)>,
+        commit: impl FnOnce() -> Result<Option<Value>, GatewayError>,
         run: impl FnOnce(&CoreGateway, &AutomationContext<'_>) -> Result<(), WorkflowFailure>
         + Send
         + 'static,
@@ -927,13 +928,12 @@ impl CoreGateway {
         let id = permit.run_id().to_owned();
         let gateway = self.clone();
         let worker_permit = permit.clone();
-        let worker_controller = controller.clone();
         let (begin, starting) = std::sync::mpsc::sync_channel(1);
         if let Err(err) = self.spawn("automation-run", move || {
-            // 先让前端收到 Preparing，再开始运行，确保立即停止也能关联同一次任务。
-            if starting.recv().is_err() {
+            // SPEC-LOCK：提交后才移交控制器，写盘失败时线程不持有预留，也不能发键。
+            let Ok(worker_controller) = starting.recv() else {
                 return;
-            }
+            };
             let generation_now = || gateway.frames.generation();
             let frames: Arc<dyn FrameHub> = gateway.frames.clone();
             let context = AutomationContext {
@@ -965,35 +965,53 @@ impl CoreGateway {
             gateway.sync_activity();
         }) {
             self.drain_automation_permit(&permit);
-            self.sync_activity();
+            // SPEC-LOCK：由 request 在本函数返回、局部控制器预留释放后统一广播空闲状态。
             return Err(err);
         }
-        // SPEC-LOCK / SPEC-9C：租约、首轮冻结与工作线程均成功后才落盘；提交失败关闭闸门，
-        // 工作线程不发按键、不发布 Preparing，准入许可在返回前排空。
+        // SPEC-LOCK/22/9C：接管期间可能紧停、关窗或更换设备。与紧停共用提交边界，
+        // 在此之前取消则保留原件，此后紧停按已获准的任务处理，不能撤回已保存的设置。
+        let mut active = self.automation.active.lock().unwrap();
+        // SPEC-06：这里只拦截设备换代和控制器断线。同代采集卡硬故障必须由运行器
+        // 在准备阶段执行归中、退 HOME 和通知，不能把取不到新帧当成普通预检失败。
+        let output = controller.output();
+        let result = if self.closing() {
+            Err(GatewayError::coded("SHUTTING_DOWN", "业务入口正在排空"))
+        } else if permit.cancel_token().is_cancelled() {
+            Err(GatewayError::new("已取消自动任务启动，原配置未修改"))
+        } else if self.frames.generation() != generation.video
+            || output.connection_generation != generation.controller
+            || output.baud_rate.is_none()
+        {
+            Err(GatewayError::coded(
+                "PREFLIGHT_BLOCKED",
+                "启动时设备已断开或切换，原配置未修改",
+            ))
+        } else {
+            commit()
+        };
         let mut receipt = json!({"runId":id});
-        if let Some((pending, config)) = pending {
-            receipt["config"] = config;
-            if let Err(err) = pending.commit() {
+        match result {
+            Ok(Some(config)) => receipt["config"] = config,
+            Ok(None) => {}
+            Err(err) => {
+                drop(active);
                 drop(begin);
                 self.drain_automation_permit(&permit);
-                self.sync_activity();
-                return Err(error(err));
+                return Err(err);
             }
         }
-        {
-            let mut active = self.automation.active.lock().unwrap();
-            *active = Some((permit, info.kind));
-            self.on_event(WorkflowEvent::RunPreparing {
-                run_id: id.clone(),
-                kind: info.kind,
-                start_point: info.start_point,
-                loop_mode: info.loop_mode,
-                started_at: info.started_at,
-                video_gen: generation.video,
-                controller_gen: generation.controller,
-            });
-        }
-        let _ = begin.send(());
+        *active = Some((permit, info.kind));
+        self.on_event(WorkflowEvent::RunPreparing {
+            run_id: id,
+            kind: info.kind,
+            start_point: info.start_point,
+            loop_mode: info.loop_mode,
+            started_at: info.started_at,
+            video_gen: generation.video,
+            controller_gen: generation.controller,
+        });
+        drop(active);
+        let _ = begin.send(controller);
         Ok(receipt)
     }
 
@@ -1090,13 +1108,16 @@ impl CoreGateway {
     }
 
     fn stop_automation(&self, id: Option<&str>) {
-        let permit = self
-            .automation
-            .active
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|(permit, _)| permit.clone());
+        let active = self.automation.active.lock().unwrap();
+        // SPEC-LOCK：接管期间运行槽已经进入 Preparing，前端还没有 runId。仅无编号的
+        // 紧停或设备断开可取消该槽，迟到的某次 task.stop 不得取消下一次启动。
+        if active.is_none() && id.is_none() {
+            self.arbiter
+                .request_stop_current(Instant::now() + STOP_TIMEOUT);
+            return;
+        }
+        let permit = active.as_ref().map(|(permit, _)| permit.clone());
+        drop(active);
         if let Some(permit) = permit.filter(|permit| id.is_none_or(|id| permit.run_id() == id)) {
             self.on_event(WorkflowEvent::RunStopping {
                 run_id: permit.run_id().to_owned(),

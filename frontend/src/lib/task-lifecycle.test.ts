@@ -60,6 +60,25 @@ describe('任务受理与取消', () => {
     expect(events).toContainEqual(expect.objectContaining({ type: 'run.stopped', report: expect.objectContaining({ runId, round: 0 }) }));
     off();
   });
+
+  // SPEC-22/LOCK：成功受理是保存边界，预检失败和随后被拒绝的第二份草稿都不得写入。
+  it.each(['preflight', 'busy'])('样例 TID 启动拒绝时保留上一次有效目标池 %s', async (stage) => {
+    vi.useFakeTimers();
+    vi.stubGlobal('Image', class {});
+    vi.stubGlobal('window', { setTimeout, setInterval });
+    const backend = new SampleBackend();
+    const original = { ...backend.tid, targets: [123456] };
+    const first = backend.request(stage === 'busy' ? 'tid.start' : 'tid.saveConfig', { config: original });
+    await vi.advanceTimersByTimeAsync(150);
+    await first;
+    const draft = { ...original, targets: stage === 'busy' ? [456789] : [] };
+    const failed = expect(backend.request('tid.start', { config: draft })).rejects.toThrow(
+      stage === 'busy' ? '已有任务正在运行' : '启动条件未满足',
+    );
+    await Promise.all([failed, vi.advanceTimersByTimeAsync(150)]);
+    expect(backend.tid).toEqual(original);
+    backend.dispose();
+  });
 });
 
 

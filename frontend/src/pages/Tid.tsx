@@ -79,10 +79,12 @@ export function TidPage() {
     draft = config;
     setCfg(config);
   };
-  const save = async (config: TidConfig) => {
+  // SPEC-22/9C：主动保存与启动各提交一次，只有网关确认后才更新已保存快照。
+  // 切页再回来仍可等待同一次提交，期间新编辑的草稿继续保留未保存标记。
+  const submit = async (command: 'tid.saveConfig' | 'tid.start', config: TidConfig) => {
     if (savePending) return savePending;
     setSaving(true);
-    const pending = api().request('tid.saveConfig', { config }).then(() => {
+    const pending = api().request(command, { config }).then(() => {
       saved = config;
       setPersisted(config);
     }).finally(() => {
@@ -105,15 +107,15 @@ export function TidPage() {
     <div className="page-h"><h1>TID 乱数</h1>{tabs}</div>
     {loadError ? <div className="callout warn" role="alert">{loadError}<button className="btn sm" onClick={() => { setLoadError(''); setAttempt((value) => value + 1); }}>重试</button></div> : <Spinner />}
   </div>;
-  return <TidConfigView cfg={cfg} setCfg={updateDraft} tabs={tabs} save={save} saving={saving}
+  return <TidConfigView cfg={cfg} setCfg={updateDraft} tabs={tabs} submit={submit} saving={saving}
     dirty={cfg !== persisted} onStarted={() => setView('run')} />;
 }
 
-function TidConfigView({ cfg, setCfg, tabs, save, saving, dirty, onStarted }: {
+function TidConfigView({ cfg, setCfg, tabs, submit, saving, dirty, onStarted }: {
   cfg: TidConfig;
   setCfg: (config: TidConfig) => void;
   tabs: ReactNode;
-  save: (config: TidConfig) => Promise<void>;
+  submit: (command: 'tid.saveConfig' | 'tid.start', config: TidConfig) => Promise<void>;
   saving: boolean;
   dirty: boolean;
   onStarted: () => void;
@@ -166,11 +168,11 @@ function TidConfigView({ cfg, setCfg, tabs, save, saving, dirty, onStarted }: {
   const miss = missingRequired(preflight);
   const byId = (id: string) => preflight.find((p) => p.id === id);
   const start = async () => {
-    if (saving || starting) return;
+    if (savePending || saving || starting) return;
     setStarting(true);
     try {
-      await save(cfg);
-      await api().request('tid.start', { config: cfg });
+      // SPEC-LOCK/22：预检通过后键盘接管仍可能失败，不能提前覆盖玩家的目标池和脚本。
+      await submit('tid.start', cfg);
       onStarted();
     } catch (error) {
       toast(errorText(error), 'error');
@@ -255,8 +257,8 @@ function TidConfigView({ cfg, setCfg, tabs, save, saving, dirty, onStarted }: {
             {cfg.loop.kind === 'count' && <NumInput value={cfg.loop.count} min={1} max={9999} suffix="轮" onChange={(count) => set({ loop: { kind: 'count', count } })} />}
             <div className="row wrap">
               <button className="btn" data-testid="tid-save" disabled={saving || starting} onClick={() => {
-                void save(cfg).then(() => toast('已保存 TID 配置', 'good')).catch((error: unknown) => toast(errorText(error), 'error'));
-              }}>{saving ? <Spinner /> : <I.save s={14} />}保存配置</button>
+                void submit('tid.saveConfig', cfg).then(() => toast('已保存 TID 配置', 'good')).catch((error: unknown) => toast(errorText(error), 'error'));
+              }}>{saving && !starting ? <Spinner /> : <I.save s={14} />}保存配置</button>
               {dirty && <span className="tag">未保存</span>}
             </div>
             <button data-testid="tid-start" className="btn primary lg" disabled={miss.length > 0 || starting || saving || checkedConfig !== cfg || !!preflightError || otherTask} onClick={start}>{starting ? <Spinner /> : <I.play s={15} />}开始</button>
