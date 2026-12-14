@@ -201,7 +201,7 @@ fn blink_frames() -> Vec<(u64, bool)> {
     let mut frames = vec![(0, false), (100, true), (850, false)];
     for _ in 0..64 {
         let at = (time * 1000.0_f64).round() as u64;
-        // 末眨计数后仍需睁眼帧完成分类。
+        // SPEC-23：眨眼间的睁眼帧用于结束冷却，最后一次闭眼立即交接，不应消费末次睁眼。
         frames.extend([(at, true), (at + 710, false)]);
         time += rng.rangefloat(100.0, 370.0) / 30.0 - 0.048;
     }

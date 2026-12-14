@@ -240,6 +240,7 @@ impl BlinkCapture<'_> {
             self.config.entry.discard_within_sec(),
         );
         let mut previous_roi = None;
+        let mut open_score = None;
         let mut last_blink_sec = 0.0;
         while !tracker.is_finished() {
             let frame = cursor.next(self.ctx, start, deadline)?;
@@ -253,10 +254,18 @@ impl BlinkCapture<'_> {
             // 先减整数毫秒，避免较大时钟读数的浮点相减损伤 1.0 秒包含边界。
             let elapsed = (frame.captured_at_ms - start) as f64 / 1000.0;
             let FrameMatch::Matched(best) = matched else {
-                tracker.finish_player_window(elapsed);
+                // SPEC-15/23：新帧与上次睁眼的像素完全一致时，只省去 NCC 和叠加事件，
+                // 仍要让睁眼分数结束 0.7 秒窗口，否则下一眨会被吞掉。重复闭眼不能变成双眨。
+                if let Some(score) = open_score {
+                    tracker.push(elapsed, score);
+                } else {
+                    tracker.finish_player_window(elapsed);
+                }
                 continue;
             };
             previous_roi = Some(roi);
+            let blinking = is_blink_score(mode, best.score, self.config.threshold);
+            open_score = (!blinking).then_some(best.score);
             // SPEC-15: 直接复用当次 NCC 匹配与 Project_Xs 闭眼二态规则，保证画面识别框与真实计眨 100% 同源。
             on_event(BlinkEvent::Sample(BlinkSample {
                 roi: self.config.region,
@@ -268,7 +277,7 @@ impl BlinkCapture<'_> {
                 },
                 score: best.score,
                 threshold: self.config.threshold,
-                blinking: is_blink_score(mode, best.score, self.config.threshold),
+                blinking,
             }));
             if let Some(progress) = tracker.push(elapsed, best.score) {
                 last_blink_sec = frame.captured_at_ms as f64 / 1000.0;

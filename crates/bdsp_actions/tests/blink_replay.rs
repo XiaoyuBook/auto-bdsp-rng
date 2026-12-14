@@ -472,3 +472,141 @@ fn reidentify_replays_7_20_and_inclusive_fallback() {
         assert_eq!(ms(found.measured_at_sec), ms(when));
     }
 }
+
+#[test]
+fn spec15_repeated_open_frames_preserve_each_player_blink() {
+    // SPEC-15/18：第一眨后很快睁眼，0.7 秒窗口结束时画面仍相同。去重只能省掉匹配，
+    // 不能把几秒后的独立闭眼并成上一眨。窗口内第二次闭眼仍只升级为双眨。
+    for double in [false, true] {
+        for opened in [50, 100, 250] {
+            let mut frames = vec![(2000, true), (2000 + opened, false)];
+            if double {
+                frames.extend([(2350, true), (2500, false)]);
+            }
+            frames.extend([
+                (2710, false),
+                (3000, false),
+                (4000, true),
+                (4100, false),
+                (4710, false),
+            ]);
+            let hub = hub();
+            let clock = Replay::new(&hub, 0, &frames, None);
+            let eye = eye();
+            let capture = BlinkCapture {
+                ctx: ActionContext::new(&clock, &|| false),
+                hub: &hub,
+                video_generation: hub.generation(),
+                template: &eye,
+                config: BlinkCaptureConfig {
+                    timeout_ms: 5000,
+                    ..config(BlinkEntryMode::ManualOrConfigTest)
+                },
+                keepalive: None,
+            };
+            let mut progress = Vec::new();
+            let mut samples = 0;
+            let obs = capture_player_blinks(&capture, 2, |event| match event {
+                BlinkEvent::Progress(p) => progress.push(ms(p.timestamp_sec)),
+                BlinkEvent::Sample(_) => samples += 1,
+                _ => {}
+            });
+            assert_eq!(
+                progress,
+                [2000, 4000],
+                "double={double} opened={opened} {obs:?}"
+            );
+            let obs = obs.unwrap();
+            assert_eq!(obs.blinks, [u8::from(double), 0]);
+            assert_eq!(obs.intervals, [2, 2]);
+            assert_eq!(ms(obs.offset_time), 4000);
+            assert_eq!(samples, if double { 6 } else { 4 });
+            assert_eq!(clock.now_ms(), 4710);
+        }
+    }
+}
+
+#[test]
+fn spec23_repeated_open_frames_keep_all_64_closures_and_the_seed() {
+    // SPEC-14/23：沿用已知 64 眨闭眼时刻，在第一次或每次闭眼后提前出现一帧相同睁眼图。
+    // 计数、间隔、Seed 与 Adv 0 不得移动，末次无需等下一帧。
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../test_corpus/rng/blink_64_munchlax.json")).unwrap();
+    let raw = samples(&fixture);
+    let closures: Vec<_> = raw
+        .iter()
+        .filter_map(|&(at, closed)| closed.then_some(at))
+        .collect();
+    assert_eq!(closures.len(), 64);
+    for repeat in [1, 64] {
+        let mut frames = raw.clone();
+        frames.extend(closures.iter().take(repeat).map(|at| (at + 100, false)));
+        frames.sort();
+        let hub = hub();
+        let eye = eye();
+        let clock = Replay::new(&hub, 0, &frames, None);
+        let capture = BlinkCapture {
+            ctx: ActionContext::new(&clock, &|| false),
+            hub: &hub,
+            video_generation: hub.generation(),
+            template: &eye,
+            config: config(BlinkEntryMode::Automated),
+            keepalive: None,
+        };
+        let mut progress = Vec::new();
+        let result = capture_seed_munchlax_64(&capture, |event| {
+            if let BlinkEvent::Progress(p) = event {
+                progress.push(ms(p.timestamp_sec))
+            }
+        });
+        assert_eq!(progress, closures, "repeat={repeat}");
+        let found = result.unwrap();
+        assert_eq!(found.anchor.state, seed(&fixture["recoveredState"]));
+        assert_eq!(found.anchor.advances, 0);
+        assert_eq!(ms(found.anchor.measured_at_sec), closures[63]);
+        assert_eq!(ms(found.observation.offset_time), closures[63]);
+    }
+}
+
+#[test]
+fn spec15_repeated_closed_frames_do_not_invent_a_double_or_another_blink() {
+    // SPEC-15/23：闭眼画面被重复采到 0.3 秒和 0.7 秒之后，不能重放同一闭眼分数。
+    let hub = hub();
+    let clock = Replay::new(
+        &hub,
+        0,
+        &[
+            (2000, true),
+            (2350, true),
+            (2810, true),
+            (2900, false),
+            (4000, true),
+            (4710, false),
+        ],
+        None,
+    );
+    {
+        let mut frames = clock.frames.lock().unwrap();
+        for i in [1, 2] {
+            frames[i].bytes = frames[0].bytes.clone();
+        }
+    }
+    let eye = eye();
+    let capture = BlinkCapture {
+        ctx: ActionContext::new(&clock, &|| false),
+        hub: &hub,
+        video_generation: hub.generation(),
+        template: &eye,
+        config: config(BlinkEntryMode::ManualOrConfigTest),
+        keepalive: None,
+    };
+    let mut times = Vec::new();
+    let obs = capture_player_blinks(&capture, 2, |event| {
+        if let BlinkEvent::Progress(p) = event {
+            times.push(ms(p.timestamp_sec))
+        }
+    })
+    .unwrap();
+    assert_eq!(times, [2000, 4000]);
+    assert_eq!(obs.blinks, [0, 0]);
+}
