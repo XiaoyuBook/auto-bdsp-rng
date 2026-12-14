@@ -38,7 +38,7 @@
 
 ### 本次专项新增
 
-X 的首次复核日期均为 12-14。无另注时基于 `82905a3`，本次改动引入的反例标出首次失败版本。X03、X09 和 X23 的子项有独立触发条件。模拟串口、归档对照和虚拟时钟只计离线证据。
+X 的首次复核日期均为 12-14。无另注时基于 `82905a3`，本次改动引入的反例标出首次失败版本。X03、X09、X21 和 X23 的子项有独立触发条件。模拟串口、归档对照和虚拟时钟只计离线证据。
 
 |编号|来源 / SPEC / 级别|最小输入及根因|引入|状态、修复和回归|HW|
 |---|---|---|---|---|---|
@@ -71,6 +71,12 @@ X 的首次复核日期均为 12-14。无另注时基于 `82905a3`，本次改�
 |X23b|X 清记录 / LOOP、24 / P2|清理发生在归档和停机广播之间，页面只在 stopped 清行表且漏单轮。样例还删活跃轮|旧 09dd20e，单轮 2d26725|离线关闭 4131877，`workspace-controls.test.ts` 验停机前后、精确轮、批量、迟到及活跃轮和手动表保留|09|
 |X24|X 配置 / 09、9C / P1|同目录两个进程读 68/69，各自保存普通 70、托管 71，后写覆盖前写。样本清空也可被旧快照还原|迁 3705b07|离线关闭 9d9c257，`same_data_root_rejects_competing_writers_until_the_host_closes` 与 `data_root_lock_is_cross_process_and_released_without_running_destructors` 验同目录互斥和异常退出恢复。原生提示待桌面复核|12|
 |X25|X `3a02d60` / 05、LOCK / P3|键盘待机样例测试引用不存在的触发脚本，文件预检加强后到不了接管分支|测 3a02d60|离线关闭 1382b34，`workspace-controls.test.ts` 用随包阿尔宙斯重验真实接管，不放宽准入|—|
+|X26|X 脚本原版对照 / 05、30 / P2|库和主文件的 `$时长` 各为 100 和 5000，调用库函数错误按 A 5000 ms。解释器未区分定义方|迁 fba0a2e|离线关闭 187a777，`imported_durations_keep_their_own_values_across_calls_pause_and_restart` 验 A 101、B 5000、A 102，暂停热改与重入|13|
+|X27|X 校准 / 26、9C / P1|读取后另存 new.json、reverse.txt 并换托管，应用建议时旧整份配置盖回 old.json 且写错模式|旧 ≤e54af4c|离线关闭 418ec28，`calibration_commits_only_the_threshold_for_the_latest_saved_mode`、`spec26_calibration.rs`、`wave3-tools.test.ts` 验同锁单项、失败原件及回读|08|
+|X28|X 校正弹窗 / 03、05、10 / P2|上限 0、校正 11、重测 6，失焦保存变为 1、10、5，旧档 1001000 也降为 1000000。输入框范围偏离原版|迁 d68240a|离线关闭 a364749，`hunt-review.test.ts` 四组失焦反例和 `verify-hunt-draft.mjs` 的取消、确认、保存、重开。五次测种失败仍停机|04|
+|X29|X `418ec28` / 05、09 / P1|`$页=[1]`、`$表=$页+$页`、`_目标帧数=$表[2]` 仍显示就绪。中间集合只留首元素类型，既漏越界又误拒第二个整数|回 e00ab63，7612956 仅补直接下标|离线关闭 4a4d366，`integer_preflight_checks_known_indices_after_concatenation` 枚举 84 组。`rejects_invalid_advance_before_any_controller_input`、`advance_integer_declarations_match_the_executed_controller_inputs` 验网关零报文及实际注入时长。动态读数仍须执行时确认|04|
+|X30|X `e00ab63` / 05、09、31 / P2|改网关、脚本或自动化公开契约，选测漏掉新增的 `advance_parameters`。原检查只验证已列出的目标|测 e00ab63|离线关闭 78db7e1，`test-affected.Tests.ps1` 反向枚举 Cargo 全部九个场景及三入口选测|—|
+|X31|X `b1a8aac` / LOCK、29 / P3|Edge 切换样例时强求倒计时或未连接也开录，收到正确拒绝而中断走查|测 b1a8aac|离线关闭 22def31，`shots.mjs` 先断言空闲开录、忙或断开拒绝，再查切页和 StrictMode 后零泄漏，60/60|—|
 
 ## 上轮六项和撤回决定
 
