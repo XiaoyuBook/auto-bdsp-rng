@@ -407,6 +407,8 @@ npm.cmd --prefix frontend run build
 
 ### 5.2 回归剧本与执行环境
 
+[定点组合回放](../crates/bdsp_automation/tests/spec_hunt_flow.rs)从预检、轮次冻结到 `HuntRunner` 和模拟串口，覆盖起点、过场、过帧、7/20 眨、宝可梦 NPC、两段补偿、闪帧、同步及轮次共十维。48 个合法流程逐一检查按键、撞闪时刻、归中和终态，并核对 258 对取值。20 眨等待用归档 Python 计时器的 12 组固定时刻。生产网关的磁盘读写、跨表换队首、动态缩短、补救和故障另由 `core_scenarios` 验证。可执行 `cargo test --manifest-path crates/Cargo.toml --locked --offline -p bdsp_automation -p bdsp_rng --test spec_hunt_flow --test spec03_25_blink`。
+
 B 组大窗口回放从 `hunt.start` 进入定点，覆盖 150 万与 500 万帧。候选列在最终锁定前准备好，同一定位只完整扫描一次，首键迟到时复用同批候选。回放在模拟串口收到 A 按下报告时采样单调钟，断言实际推进等于脚本触发推进。可从仓库根目录执行 `cargo test --manifest-path crates/Cargo.toml --locked -p core_scenarios --test hunt dense_window -- --nocapture --test-threads=1`。实体 EasyCon 时序仍按 HW-03 验收。
 
 重构前核对[实机反馈与回归记录](HARDWARE_VALIDATION.md)中对应功能的玩家操作和通过条件。修复后在原条目补上自动回归依据，收到玩家实测结果后追加复测结论。

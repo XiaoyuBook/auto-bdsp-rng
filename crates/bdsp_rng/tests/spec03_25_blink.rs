@@ -29,6 +29,29 @@ fn observation_at(start: u64, count: usize) -> (BlinkObservation, u64) {
 }
 
 #[test]
+fn regular_seven_blinks_with_one_fixed_npc_match_the_archived_state() {
+    // SPEC-03/25：原版固定 NPC=1 时，低四位为 0 或 1 的主角调用位置为 10、18、26、30、36、44、52。
+    // 观测间隔按两次调用一拍计，末眨取调用前状态。固定输入和期望均独立于生产 Xorshift 与投影函数。
+    let seed = SeedState32([0xe7f46499, 0x9a68b157, 0x862f9759, 0xb46507fe]);
+    let observation = BlinkObservation {
+        blinks: vec![1, 1, 0, 1, 1, 1, 0],
+        intervals: vec![0, 4, 4, 2, 3, 4, 4],
+        offset_time: 123.75,
+    };
+    let detect = |bounds| bdsp_rng::blink::reidentify_regular(seed, &observation, 1, bounds);
+    for bounds in [0..100, 52..53] {
+        let hit = detect(bounds).unwrap();
+        assert_eq!(hit.advances, 52);
+        assert_eq!(
+            hit.state,
+            SeedState32([0x64c1042a, 0x9b4cdb20, 0xbdf999b7, 0xb0a162da])
+        );
+        assert_eq!(hit.measured_at_sec, 123.75);
+    }
+    assert!(detect(0..52).is_none());
+}
+
+#[test]
 fn noisy_hint_miss_reuses_observation_in_full_search() {
     // SPEC-03: 过场消耗不在提示窗口时，同一份记录必须能在全域内定位。
     for start in [130_000, 151_000, 230_000, 283_101] {

@@ -197,7 +197,9 @@ fn spec09_full_size_range_never_enables_body_filter_or_lead_switch() {
     };
     let narrows = |range: Option<[u8; 2]>| range.is_some_and(|[lo, hi]| lo > 0 || hi < u8::MAX);
 
-    let mut cases: Vec<Vec<(Option<[u8; 2]>, Option<[u8; 2]>)>> = vec![
+    // SPEC-09：每组分别给出身高、体重的可选闭区间。
+    type SizePair = (Option<[u8; 2]>, Option<[u8; 2]>);
+    let mut cases: Vec<Vec<SizePair>> = vec![
         // 实机复现反例：配置中残留全范围 [0, 255] 的身高/体重字段。
         vec![(Some([0, 255]), None)],
         vec![(None, Some([0, 255]))],
@@ -226,7 +228,10 @@ fn spec09_full_size_range_never_enables_body_filter_or_lead_switch() {
             "advance".into(),
             compile("过帧.ecs", "_目标帧数 = 0\nWAIT 1"),
         ),
-        ("shiny".into(), compile("撞闪.ecs", "_瞬移精灵槽位 = 1\nWAIT 1")),
+        (
+            "shiny".into(),
+            compile("撞闪.ecs", "_瞬移精灵槽位 = 1\nWAIT 1"),
+        ),
     ]);
 
     for (case_idx, groups) in cases.iter().enumerate() {
@@ -398,5 +403,516 @@ fn template_must_fit_in_the_search_region_and_video() {
                 .status,
             expected
         );
+    }
+}
+
+// SPEC-01/SPEC-LOOP：按实际执行的脚本、校正次数和首键时刻核对组合。
+mod hunt_combinations {
+    use super::*;
+    use arbiter::{AutomationRunSlot, Clock, RunPermit, StopPlan, VirtualClock};
+    use bdsp_actions::{
+        blink::{BlinkCaptureConfig, BlinkEntryMode, EyeTemplate},
+        controller_port::{ControllerPort, MockEasyConTransport, SwitchButton, SwitchReport},
+        video_hub::{FrameHub, PixelFormat, PlaneLayout, RawFrame, VideoError},
+        vision_ops::pixel::{GrayImage, Rect},
+    };
+    use bdsp_automation::{
+        hunt::{
+            HuntOcrRegions, HuntPreparation, HuntRunFrozen, HuntRunner, HuntSeedTemplate,
+            RoundConfigProvider, StoreRoundConfigProvider,
+        },
+        ports::{
+            AutomationContext, AutomationSink, CaptureWireMode, WorkflowEvent, WorkflowFailure,
+        },
+        preflight::{TemplateReadiness, prepare_hunt},
+    };
+    use bdsp_config_store::{
+        configs::{ConfigStore, LoopMode, StartPoint},
+        delay_store::DelayStore,
+        seed_config::SeedKind,
+    };
+    use bdsp_ledger::{Phase, RoundFrozen, RoundKey, RunLedger, StopCode, StopReport, SyncSource};
+    use bdsp_rng::{blink::TimelineConfig, generator::TrainerProfile};
+    use std::{
+        collections::{HashSet, VecDeque},
+        sync::{Arc, Mutex},
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    struct Case {
+        start: StartPoint,
+        transition: bool,
+        advance: bool,
+        noisy: bool,
+        timeline: TimelineConfig,
+        flash: Option<u64>,
+        sync: &'static str,
+        rounds: LoopMode,
+    }
+
+    const OPEN: [u8; 4] = [0, 0, 255, 255];
+    const CLOSED: [u8; 4] = [0, 127, 127, 255];
+    const DOUBLE: [u8; 4] = [0, 128, 128, 255];
+
+    // SPEC-03：与归档版 BDSPXorshift 独立生成的黄金输入一致。首列为调用位置，第二列为双眨标记。
+    const BLINKS: [(u64, u8); 20] = [
+        (80, 1),
+        (92, 1),
+        (102, 0),
+        (124, 0),
+        (128, 1),
+        (132, 0),
+        (151, 0),
+        (152, 0),
+        (156, 1),
+        (159, 1),
+        (170, 1),
+        (173, 1),
+        (174, 0),
+        (176, 1),
+        (177, 1),
+        (186, 1),
+        (194, 0),
+        (206, 1),
+        (208, 1),
+        (216, 1),
+    ];
+
+    struct Replay {
+        clock: Arc<VirtualClock>,
+        frames: Mutex<VecDeque<(u64, [u8; 4])>>,
+        measured: Mutex<Vec<(u32, u64)>>,
+        next_round: RoundFrozen,
+        case: Case,
+    }
+
+    impl Replay {
+        // SPEC-03/SPEC-18：先校验运行器选择的校正模式，再交付录制帧。重复闭眼略改灰度，保留双眨。
+        fn load_frames(&self, mode: CaptureWireMode, total: u32, now: u64) {
+            let mut frames = self.frames.lock().unwrap();
+            assert!(frames.is_empty());
+            if mode == CaptureWireMode::Seed {
+                assert_eq!(total, 40);
+                let golden: serde_json::Value =
+                    serde_json::from_str(include_str!("../../test_corpus/rng/blink_40_seed.json"))
+                        .unwrap();
+                for (i, pair) in golden["frameScores"].as_array().unwrap().iter().enumerate() {
+                    let offset = (pair[0].as_f64().unwrap() * 1000.0).round() as u64;
+                    let eye = if pair[1].as_f64().unwrap() > 0.9 {
+                        OPEN
+                    } else {
+                        [CLOSED, DOUBLE][i % 2]
+                    };
+                    frames.push_back((now + 1 + offset, eye));
+                }
+            } else {
+                assert_eq!(mode, CaptureWireMode::Correction);
+                assert_eq!(
+                    total,
+                    if self.case.noisy { 20 } else { 7 },
+                    "{:?}",
+                    self.case
+                );
+                for &(adv, double) in &BLINKS[..total as usize] {
+                    let at = now + 1_100 + (adv - 80) * 1_017;
+                    frames.push_back((at, CLOSED));
+                    if double == 1 {
+                        frames.push_back((at + 380, DOUBLE));
+                    }
+                    frames.push_back((at + 750, OPEN));
+                }
+            }
+        }
+    }
+
+    impl FrameHub for Replay {
+        fn publish(&self, _: Arc<RawFrame>) -> Result<(), VideoError> {
+            unreachable!("仅按黄金观测回放")
+        }
+
+        fn latest(&self, generation: u64) -> Result<Arc<RawFrame>, VideoError> {
+            let Some((at, pixels)) = self.frames.lock().unwrap().pop_front() else {
+                return Err(VideoError::NoFrames);
+            };
+            // 取帧时推进到录制时间，保活、脚本和等待都共用这一个单调时钟。
+            assert!(self.clock.advance_to(at));
+            Ok(Arc::new(RawFrame {
+                source_id: "定点组合".into(),
+                video_generation: generation,
+                frame_id: at,
+                frame_seq: at,
+                captured_at_ms: at,
+                width: 2,
+                height: 2,
+                pixel_format: PixelFormat::Gray8,
+                planes: vec![PlaneLayout {
+                    offset: 0,
+                    stride: 2,
+                }],
+                bytes: pixels.into(),
+            }))
+        }
+    }
+
+    impl AutomationSink for Replay {
+        fn on_event(&self, event: WorkflowEvent) {
+            let now = self.clock.now_ms();
+            match event {
+                WorkflowEvent::RoundStarted { summary } => {
+                    // SPEC-17：无限模式在首轮之后改为无可达目标，连续三轮同 Seed 应熔断。
+                    assert!(summary.key.round <= 4, "{:?}", self.case);
+                    assert_eq!(
+                        summary.frozen.script_wait_frames,
+                        self.case.flash.unwrap_or(0)
+                    );
+                }
+                WorkflowEvent::CaptureProgress {
+                    done: 0,
+                    total,
+                    mode,
+                    ..
+                } => self.load_frames(mode, total, now),
+                WorkflowEvent::CaptureProgress { done, total, .. } if done == total => {
+                    self.measured.lock().unwrap().push((total, now));
+                }
+                WorkflowEvent::TargetLocked { candidate, .. } => {
+                    // SPEC-09：同一 IV 条件不限制体型，不得切换队首或误用另一张表。
+                    assert_eq!(candidate.adv, 295, "{:?}", self.case);
+                    let source = if self.case.sync == "sync" {
+                        SyncSource::Sync
+                    } else {
+                        SyncSource::NoSync
+                    };
+                    assert_eq!(candidate.sync_source, Some(source), "{:?}", self.case);
+                }
+                WorkflowEvent::ProgressUpdated { progress } => {
+                    assert_eq!(progress.base_adv, if self.case.noisy { 217 } else { 151 });
+                    assert_eq!(progress.trigger_adv, 280);
+                    assert_eq!(progress.adv_per_sec.is_none(), self.case.noisy);
+                }
+                _ => {}
+            }
+        }
+        fn on_log(&self, _: Phase, _: &'static str, _: Option<&RoundKey>, _: String) {}
+    }
+
+    impl RoundConfigProvider for Replay {
+        fn latest_round_params(&self, _: u16, _: bool) -> Result<RoundFrozen, WorkflowFailure> {
+            Ok(self.next_round.clone())
+        }
+        fn record_delay_sample(
+            &self,
+            _: u16,
+            _: bool,
+            _: Vec<u32>,
+        ) -> Result<(u32, u64), WorkflowFailure> {
+            unreachable!("本组关闭反查，不能产生校准样本")
+        }
+    }
+
+    fn prepare(
+        case: Case,
+        slot: &AutomationRunSlot,
+        controller_gen: u64,
+    ) -> (HuntRunFrozen, RunPermit, RoundFrozen) {
+        // SPEC-02/SPEC-31：B2.1 记录的达克莱伊目标在 295。固定触发点 280，过场恰好压在预留边界。
+        let ivs = [31, 22, 31, 25, 27, 31];
+        let delay = 15 - case.flash.unwrap_or(0);
+        let config = HuntConfig::normalize(json!({
+            "target":{"species":491,"groups":[{"ivMin":ivs,"ivMax":ivs}]},
+            "start":case.start,"loop":case.rounds,"range":295,"maxWait":if case.advance {140} else {295},
+            "transitionReserve":if case.transition {280} else {0},"shinyThresholdSec":0,
+            "transitionConfigId":case.transition.then_some("config_transition_replay.json"),
+            "delay":{"strategy":"fixed","base":delay,"nextEstimate":delay,"window":5},
+            "syncMode":case.sync,"syncNature":NATURES[0],
+            "scripts":{"seed":"seed.txt","shiny":"shiny.txt","advance":case.advance.then_some("advance.txt"),
+                "transition":case.transition.then_some("transition.txt")}
+        })).unwrap();
+        let hit = case
+            .flash
+            .map_or_else(|| "A 1".to_owned(), |n| format!("_闪帧 = {n}\nA 1"));
+        let mut scripts = FrozenScripts::from([
+            ("seed".into(), compile("seed.txt", "Y 1")),
+            ("shiny".into(), compile("shiny.txt", &hit)),
+        ]);
+        if case.advance {
+            scripts.insert(
+                "advance".into(),
+                compile(
+                    "advance.txt",
+                    "_目标帧数 = 0\nIF _目标帧数 == 280\n X 1\nENDIF",
+                ),
+            );
+        }
+        if case.transition {
+            scripts.insert("transition".into(), compile("transition.txt", "B 1"));
+        }
+        let seed = HuntSeedTemplate {
+            template: EyeTemplate::new(GrayImage::new(2, 2, OPEN.into()).unwrap()).unwrap(),
+            capture: BlinkCaptureConfig {
+                region: Rect::full(2, 2),
+                threshold: 0.9,
+                entry: BlinkEntryMode::Automated,
+                timeout_ms: 300_000,
+            },
+            npc: 0,
+            one_pk_npc: case.noisy,
+            timeline: case.timeline,
+        };
+        // SPEC-03：两个模板的采样模式相反，串槽会在首次校正时暴露。
+        let transition = case.transition.then(|| seed.clone());
+        let seed = if case.transition {
+            HuntSeedTemplate {
+                one_pk_npc: !case.noisy,
+                timeline: TimelineConfig::default(),
+                ..seed
+            }
+        } else {
+            seed
+        };
+        let template = TemplateReadiness {
+            kind: SeedKind::Normal,
+            template: &seed.template,
+            capture: seed.capture,
+        };
+        // SPEC-09：仅从语料目录读取样本，用真实首轮冻结入口核对 Delay 的物种归属，整个回放不落盘。
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../test_corpus");
+        let first_round = StoreRoundConfigProvider::new(
+            &ConfigStore::new(&corpus),
+            &Mutex::new(DelayStore::open(&corpus).unwrap()),
+        )
+        .freeze_first_round(&config)
+        .unwrap();
+        assert_eq!(first_round.delay, delay as i64, "{case:?}");
+        let check = HuntPreflight {
+            request: &PreflightRequest::default(),
+            devices: PreflightDevices {
+                generation: DeviceGeneration {
+                    video: 1,
+                    controller: controller_gen,
+                },
+                video_size: Some((2, 2)),
+                controller_ready: true,
+                ocr_ready: false,
+            },
+            config: &config,
+            version: GameVersion::Bdsp,
+            template: Some(template),
+            transition_template: transition.as_ref().map(|t| TemplateReadiness {
+                kind: SeedKind::Transition,
+                template: &t.template,
+                capture: t.capture,
+            }),
+            scripts: &scripts,
+            estimated_delay: Some(first_round.delay),
+            delay_update_issue: None,
+            existing_seed: None,
+        };
+        let preflight = hunt_preflight(&check);
+        assert!(preflight.ready(), "{case:?} {preflight:?}");
+        let permit = prepare_hunt(&check, slot, StopPlan::default())
+            .admission
+            .unwrap();
+        let run = HuntRunFrozen::new(
+            &config,
+            HuntPreparation {
+                scripts,
+                seed,
+                transition,
+                profile: TrainerProfile::default(),
+                first_round: first_round.clone(),
+                existing_seed: None,
+                video_generation: 1,
+                controller_generation: controller_gen,
+                ocr_regions: HuntOcrRegions::default(),
+            },
+        )
+        .unwrap();
+        (run, permit, first_round)
+    }
+
+    fn run_case(case: Case, timeline_ms: u64) {
+        let mock = MockEasyConTransport::new();
+        let controller = ControllerPort::new();
+        let controller_gen = controller
+            .connect_with("COM17", Box::new(mock.clone()))
+            .unwrap();
+        let slot = AutomationRunSlot::default();
+        let (run, permit, mut next_round) = prepare(case, &slot, controller_gen);
+        // SPEC-17：首轮照常命中，后续将 Delay 增至超过上限，给无限模式一个确定的正常停机条件。
+        if case.rounds == LoopMode::Infinite {
+            next_round.delay = 296;
+        }
+        let now = Arc::new(VirtualClock::default());
+        let replay = Arc::new(Replay {
+            clock: now.clone(),
+            frames: Mutex::default(),
+            measured: Mutex::default(),
+            next_round,
+            case,
+        });
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let output = sent.clone();
+        let clock = now.clone();
+        mock.observe_reports(move |report| {
+            if let Some(&button) = report.buttons.first() {
+                output.lock().unwrap().push((button, clock.now_ms()));
+            }
+        });
+        let ctx = AutomationContext {
+            permit: &permit,
+            slot: &slot,
+            clock: &(now.clone() as Arc<dyn Clock>),
+            wall_now_ms: &|| now.now_ms(),
+            frame_hub: &(replay.clone() as Arc<dyn FrameHub>),
+            video_generation: &|| 1,
+            expected_video_gen: 1,
+            controller: &controller,
+            expected_controller_gen: controller_gen,
+            ocr: None,
+            ledger: &RunLedger::new(),
+            sink: replay.as_ref(),
+            sleeper: Some(&|duration, _| {
+                assert!(now.advance_by(duration));
+            }),
+        };
+        let stop = HuntRunner::new(run, replay.as_ref()).run(&ctx).unwrap();
+        // SPEC-LOCK：成功和熔断都应在最后一次输入后归中并释放租约。
+        assert_eq!(
+            mock.reports().last(),
+            Some(&SwitchReport::NEUTRAL),
+            "{case:?}"
+        );
+        assert!(!controller.output().input_locked(), "{case:?}");
+        check_output(
+            case,
+            timeline_ms,
+            &stop,
+            &sent.lock().unwrap(),
+            &replay.measured.lock().unwrap(),
+        );
+    }
+
+    fn check_output(
+        case: Case,
+        timeline_ms: u64,
+        stop: &StopReport,
+        sent: &[(SwitchButton, u64)],
+        measured: &[(u32, u64)],
+    ) {
+        use SwitchButton::{A, B, L, X, Y};
+        let (rounds, hits, code) = match case.rounds {
+            LoopMode::Once => (1, 1, StopCode::Completed),
+            LoopMode::Count { count } => (count, count, StopCode::Completed),
+            LoopMode::Infinite => (4, 1, StopCode::SameSeedNoCandidate),
+        };
+        assert_eq!(
+            (stop.key.round, stop.code),
+            (rounds, code),
+            "{case:?} {stop:?}"
+        );
+        let mut samples = measured.iter().copied();
+        let mut expected = Vec::new();
+        // SPEC-01/SPEC-05/SPEC-18：Y 测种，X 正确注入 280 帧，B 过场，L 保活，A 为撞闪首键。
+        for round in 1..=rounds {
+            if case.start == StartPoint::Script || round > 1 {
+                expected.push(Y);
+            }
+            expected.extend([L; 3]);
+            assert_eq!(samples.next().unwrap().0, 40);
+            if round > hits {
+                continue;
+            }
+            if case.transition {
+                expected.push(B);
+            } else if case.advance {
+                expected.push(X);
+            }
+            if case.noisy {
+                expected.push(L);
+            }
+            let (count, at) = samples.next().unwrap();
+            assert_eq!(count, if case.noisy { 20 } else { 7 });
+            // SPEC-31：显式零在 750 ms 末眨观察结束时立即撞闪，另外两种都要等到触发帧。
+            let elapsed = if case.flash == Some(0) {
+                750
+            } else if case.noisy {
+                timeline_ms
+            } else {
+                (280 - 151) * 1_018
+            };
+            assert_eq!(
+                sent.get(expected.len()),
+                Some(&(A, at + elapsed)),
+                "{case:?} {sent:?}"
+            );
+            expected.push(A);
+        }
+        assert_eq!(samples.next(), None);
+        assert_eq!(
+            sent.iter().map(|p| p.0).collect::<Vec<_>>(),
+            expected,
+            "{case:?}"
+        );
+    }
+
+    #[test]
+    fn legal_hunt_pairs_reach_the_expected_slot_and_trigger() {
+        // SPEC-03：固定参考值来自 archive/pyside6@5d926c9 的 ProjectXsTimelineAdvanceCounter，
+        // 黄金 Seed 前进 217 次，白屏 3.2 秒，从末眨到 280 帧向上取整毫秒。行是宝可梦数量，列是两段补偿。
+        let due = [
+            [67_271, 64_220, 62_186, 59_135],
+            [59_135, 57_101, 57_101, 53_033],
+            [55_067, 53_033, 49_840, 46_931],
+        ];
+        let mut cases = Vec::new();
+        for (npc, times) in due.into_iter().enumerate() {
+            for (column, elapsed) in times.into_iter().enumerate() {
+                let (early, late) = (column / 2, column % 2);
+                let mut timed = false;
+                for (transition, noisy) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                    // SPEC-05：交叉分配其余选项。无过场且用普通校正时，必须实际执行过帧才会进入 7 眨。
+                    let start = transition ^ early ^ noisy;
+                    let advance = usize::from((transition == 0 && noisy == 0) || early != late);
+                    let flash = (npc + transition + early + late) % 3;
+                    let sync = (npc + early + noisy) % 3;
+                    let rounds = (npc + late + transition + noisy) % 3;
+                    let case = Case {
+                        start: [StartPoint::Capture, StartPoint::Script][start],
+                        transition: transition != 0,
+                        advance: advance != 0,
+                        noisy: noisy != 0,
+                        timeline: TimelineConfig {
+                            npc: 0,
+                            pokemon_npc: npc as u8,
+                            white_delay_sec: 3.2,
+                            advance_delay: [0, 5][early],
+                            advance_delay_2: [0, 3][late],
+                        },
+                        flash: [None, Some(0), Some(6)][flash],
+                        sync: ["off", "sync", "noSync"][sync],
+                        rounds: [
+                            LoopMode::Once,
+                            LoopMode::Count { count: 2 },
+                            LoopMode::Infinite,
+                        ][rounds],
+                    };
+                    run_case(case, elapsed);
+                    timed |= case.noisy && case.flash != Some(0);
+                    cases.push([
+                        npc, early, late, transition, noisy, start, advance, flash, sync, rounds,
+                    ]);
+                }
+                assert!(timed, "每组补偿与 NPC 数都必须实际等待到 Timeline 触发点");
+            }
+        }
+        // 检查确实走完的 48 个样本覆盖全部 258 个两两组合，防止修改分配后悄悄丢失覆盖。
+        let levels = [3, 2, 2, 2, 2, 2, 2, 3, 3, 3];
+        for i in 0..levels.len() {
+            for j in 0..i {
+                let pairs: HashSet<_> = cases.iter().map(|v| (v[i], v[j])).collect();
+                assert_eq!(pairs.len(), levels[i] * levels[j], "第 {i} 与 {j} 列");
+            }
+        }
     }
 }
