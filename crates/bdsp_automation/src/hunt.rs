@@ -54,7 +54,7 @@ use crate::{
         AutomationContext, BlinkOverlayGuard, CaptureWireMode, RunInfo, SearchSnapshotKind,
         SearchSnapshotWire, WorkflowEvent, WorkflowFailure,
     },
-    preflight::{decode_target, has_body_filters, uses_teleport_slot},
+    preflight::{decode_target, has_body_filters, needs_transition_advance, uses_teleport_slot},
     scripts::{FrozenScript, FrozenScripts, SWITCH_LOCAL, TELEPORT_PARAMETER},
     starter::{Judgment, ManagedRecipe},
 };
@@ -98,7 +98,7 @@ fn advance_plan(
     remaining: u64,
     reserve: u32,
     max_wait: u32,
-    has_transition: bool,
+    switch_lead: bool,
     passed: bool,
     custom: bool,
     threshold: u32,
@@ -107,13 +107,14 @@ fn advance_plan(
         return AdvancePlan::Wait;
     }
     // SPEC-02: 地下高速过帧先逼近预留边界，进了边界才离开地下；预留零走普通路径。
-    if !passed && has_transition && reserve > 0 {
+    if !passed && reserve > 0 {
         return match remaining.checked_sub(u64::from(reserve)) {
             Some(frames) if frames > 0 => AdvancePlan::Advance(frames),
             _ => AdvancePlan::Transition,
         };
     }
-    if remaining <= u64::from(max_wait) {
+    // SPEC-05/09：等待窗口内换队首也要运行过帧脚本。统一检查重测阈值，防止出洞后拿起点模板重测。
+    if remaining <= u64::from(max_wait) && !switch_lead {
         AdvancePlan::Wait
     } else if passed && remaining > u64::from(threshold) {
         // SPEC-05: 过场后已离开起点；大幅过帧不能再用原地重测兜底。
@@ -661,6 +662,16 @@ impl<'a> HuntRunner<'a> {
                 frozen.script_wait_frames = self.frozen.wait_frames;
                 frozen.target = frozen.target.or_else(|| previous_target.clone());
                 validate_round(&frozen, species, self.frozen.recipe, config.escape_continue)?;
+                // SPEC-02/05：下轮生效的 Delay 可能变小，已冻结的空槽不能在重启游戏后才发现无法逼近预留。
+                if !first
+                    && prepared.transition.is_some()
+                    && !prepared.scripts.contains_key("advance")
+                    && needs_transition_advance(config, frozen.delay, frozen.script_wait_frames)
+                {
+                    return Err(WorkflowFailure::script(
+                        "最晚触发帧超过过场预留，请选择过帧脚本",
+                    ));
+                }
                 Ok(frozen)
             });
             let frozen = latest
@@ -996,19 +1007,17 @@ impl HuntRound<'_, '_, '_> {
             };
             let plan = advance_plan(
                 remaining,
-                run.config.transition_reserve,
+                if run.prepared.transition.is_some() {
+                    run.config.transition_reserve
+                } else {
+                    0
+                },
                 run.config.max_wait,
-                run.prepared.transition.is_some(),
+                switch_lead,
                 passed_transition,
                 run.recipe == HuntRecipe::Custom,
                 run.config.correction.max_adv,
             );
-            // SPEC-09: 目标来自另一张表时，等待前同样要由过帧脚本执行换队首，再校正真实推进。
-            let plan = if switch_lead && plan == AdvancePlan::Wait {
-                AdvancePlan::Advance(remaining)
-            } else {
-                plan
-            };
             let template = Self::active_template(&run.prepared, passed_transition);
             let relocation = match plan {
                 AdvancePlan::Transition => {
@@ -1695,6 +1704,12 @@ impl HuntRound<'_, '_, '_> {
         let current = project_adv(&position.anchor, now_sec)
             .ok_or_else(|| WorkflowFailure::script("无法计算当前 RNG 推进"))?;
         let step = tracking_search_step(position, run);
+        // SPEC-09：体型可能在下轮变更。只按实际冻结的过帧副本判断能否切换，不改原始双表与晚候选统计。
+        let can_switch = run
+            .prepared
+            .scripts
+            .get("advance")
+            .is_some_and(|script| script.has_advance_parameter && script.has_switch_local);
         let mut result = SearchResult {
             retained: Vec::new(),
             reachable: vec![false; batch.display.len()],
@@ -1804,6 +1819,10 @@ impl HuntRound<'_, '_, '_> {
                     let due = self
                         .search_trigger(position, adv, current, now_sec)
                         .filter(|_| after_adv.is_none_or(|after| adv > after))
+                        // SPEC-09/17：另一张表中无法切换的候选不能抢锁或抬高可达数，当前队首仍可原地等待。
+                        .filter(|_| {
+                            run.sync_lead.is_none() || synced == self.sync_active || can_switch
+                        })
                         // SPEC-09: 先判可达再按来源去重，已过期的同 PID/EC 行不遮住可达行。
                         .filter(|_| run.sync_lead.is_none() || seen.insert((synced, pid, ec)));
                     let row = (index, adv, lead, due);
@@ -3140,7 +3159,7 @@ mod tests {
         use AdvancePlan::*;
         for reserve in [0, 1, 500, 100_000] {
             for remaining in [0, u64::from(reserve), u64::from(reserve) + 1, 150_000] {
-                let actual = advance_plan(remaining, reserve, 300, true, false, true, 90_000);
+                let actual = advance_plan(remaining, reserve, 300, false, false, true, 90_000);
                 let expected = if reserve == 0 {
                     if remaining <= 300 {
                         Wait
@@ -3163,15 +3182,35 @@ mod tests {
             (1001, Restart),
         ] {
             assert_eq!(
-                advance_plan(residual, 400, 300, true, true, true, 1000),
+                advance_plan(residual, 400, 300, false, true, true, 1000),
                 expected
             );
         }
         // SPEC-04: 逃跑完成复位后重新走预留，允许同一 Seed 再次过场。
         assert_eq!(
-            advance_plan(300, 400, 300, true, false, true, 1000),
+            advance_plan(300, 400, 300, false, false, true, 1000),
             Transition
         );
+    }
+
+    #[test]
+    fn spec05_post_transition_switch_never_recaptures_with_the_original_template() {
+        // SPEC-03/05/09：等得起但必须换队首时仍要过帧，已出洞就不能超过重测阈值再拿起点模板测种。
+        for remaining in [299, 300, 301, 499, 500, 501] {
+            for switch in [false, true] {
+                let expected = if !switch && remaining <= 500 {
+                    AdvancePlan::Wait
+                } else if remaining <= 300 {
+                    AdvancePlan::Advance(remaining)
+                } else {
+                    AdvancePlan::Restart
+                };
+                assert_eq!(
+                    advance_plan(remaining, 800, 500, switch, true, true, 300),
+                    expected
+                );
+            }
+        }
     }
 
     #[test]
@@ -4150,6 +4189,15 @@ mod tests {
         // SPEC-09: 游走的 PID 由 EC 决定，固定 Seed 会在跨块搜索中遇到重复候选。
         run.encounter = *encounter(488, run.prepared.profile.version).unwrap();
         run.sync_lead = Some(Lead::Synchronize(5));
+        // SPEC-09：本例要求两表都可执行，须为原本的远端优先锁定提供真正的换队首能力。
+        run.prepared.scripts.insert(
+            "advance".into(),
+            FrozenScript::compile(&ScriptBundle::standalone(
+                "换队首.txt",
+                "_目标帧数 = 0\n$精灵切换开关 = 0\nWAIT 1",
+            ))
+            .unwrap(),
+        );
         run.config.escape_continue = true;
         run.prepared.first_round.delay = 0;
         run.prepared.first_round.script_wait_frames = 0;
@@ -5098,6 +5146,47 @@ mod tests {
                 } else {
                     (StopCode::CaptureExhausted, 5)
                 }
+            );
+        }
+    }
+
+    #[test]
+    fn spec02_next_delay_is_checked_before_restarting_with_an_empty_slot() {
+        // SPEC-02/05：首轮 1474−1454−10 = 10 恰在预留内，下轮 Delay 降到 1453，需补过 1 帧。
+        for reserve in [10, 11] {
+            let h = Harness::new();
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                h.now.advance_by(duration);
+            };
+            let ctx = h.context(&sleep);
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Count { count: 2 },
+            );
+            run.config.start = StartPoint::Capture;
+            run.config.range = 1474;
+            run.config.max_wait = 1474;
+            run.config.transition_reserve = reserve;
+            run.prepared.transition = Some(run.prepared.seed.clone());
+            run.prepared.first_round.delay = 1454;
+            for (slot, key) in [("seed", "ZL 1"), ("transition", "B 1")] {
+                run.prepared.scripts.insert(
+                    slot.into(),
+                    FrozenScript::compile(&ScriptBundle::standalone(slot, key)).unwrap(),
+                );
+            }
+            let result = HuntRunner::new(run, &Provider::default())
+                .run(&ctx)
+                .unwrap();
+            assert_eq!(result.key.round, 2);
+            assert_eq!(result.code == StopCode::ScriptError, reserve == 10);
+            assert_eq!(
+                h.transport
+                    .reports()
+                    .iter()
+                    .any(|r| r.buttons == [SwitchButton::Zl]),
+                reserve == 11
             );
         }
     }

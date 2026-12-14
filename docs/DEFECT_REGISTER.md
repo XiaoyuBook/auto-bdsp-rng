@@ -23,9 +23,9 @@
 |编号|来源 / SPEC / 级别|最小输入及根因|引入|状态、修复和回归|HW|
 |---|---|---|---|---|---|
 |S01|B2.1 = S.1 / 03、31 / P1|达克莱伊 295−0−60，20 眨到 217，首补 5。把 222+1 换成带补偿的新锚点，复核成 228，漏发 HOME|回 5ea1c8d|离线关闭 2b5fdbf，`spec31_darkrai_adjusts_once_on_the_measured_timeline` 实际首 HOME 在 12/17 秒，随后 +140 ms HOME、36 次 A、归中|03|
-|S02|S.2 / 22、LOCK / P1|TID `[123456]` 改 `[456789]`，接管失败。页面先保存，网关又在准备前写盘|旧 4634ebb、e9cba5a|离线关闭，`tid_start_commits_only_after_takeover_and_worker_admission` 逐字节验接管、取消、换代、拒建线程、拒写及成功，`tid-start.test.ts` 检查单次提交|09|
-|S03a|S.3 / 02、05 / P1|上限及最大等待 60，过场预留 10，空槽，锁 59 后才发现需要过帧。普通等待修复漏过场|旧 ≤5ea1c8d|开放，须在首键前阻止|02、04|
-|S03b|B2.3 = S.3 / 09、17、21 / P1|491、noSync、固执、冷静、身高 0–254、250/500，空槽。不可换队首的同步 0 抢占当前表 2|回 5ea1c8d|开放，应锁 2 并按 A|07|
+|S02|S.2 / 22、LOCK / P1|TID `[123456]` 改 `[456789]`，接管失败。页面先保存，网关又在准备前写盘|旧 4634ebb、e9cba5a|离线关闭 2821d53，`tid_start_commits_only_after_takeover_and_worker_admission` 逐字节验接管、取消、换代、拒建线程、拒写及成功，`tid-start.test.ts` 检查单次提交|09|
+|S03a|S.3 / 02、05 / P1|上限及最大等待 60，过场预留 10，空槽，锁 59 后才发现需要过帧。普通等待修复漏过场|旧 ≤5ea1c8d|离线关闭，`spec02_empty_slot_covers_wait_and_the_transition_boundary_before_any_input`、`spec02_next_delay_is_checked_before_restarting_with_an_empty_slot`|02、04|
+|S03b|B2.3 = S.3 / 09、17、21 / P1|491、noSync、固执、冷静、身高 0–254、250/500，空槽。不可换队首的同步 0 抢占当前表 2|回 5ea1c8d|离线关闭，`spec09_empty_slot_preserves_the_executable_candidate_in_the_current_table` 锁 2、按 A、完成|07|
 |S04a|B2.2 = S.4 / 05 / P1|神奥图鉴首行局部变量令编辑器参数扫描提前结束，误拒第二行整数声明|回 5ea1c8d|开放，三份随包脚本都要验证实际执行|04|
 |S04b|B2.5 = S.4 / 05 / P1|`_目标帧数 = "100"` 仅校验名称，40 眨后才报类型不符|旧 ≤5ea1c8d|开放，非法声明须零输入|04|
 |S05|S.5 / 03、06、07、21 / P2|等待窗口内密集可达性逐行从同一锚点正反模拟，停止及锁定滞后|旧 dd91719，全表 b6d7d3e|开放，Release 比较 4096/8192/16384|03、05|
@@ -36,6 +36,7 @@
 |B2-07|B2.7 / 05、19 / P2|预览与生产对过帧空槽、录像、缺文件或逃跑空槽给出不同准入|旧 ≤5ea1c8d|部分 52688f6、82905a3，复核四组|—|
 |B2-08|B2.8 / 12、26 / P2|草苗龟自定义显示普通判词，界面误按托管开关选词|旧 ≤5ea1c8d|待验 62d3d17 `hunt-review.test.ts` 物种提示|08|
 |X01|X / 08 / 待核|御三家托管生产入口与归档、黄金时钟的关菜单 RNG 消耗疑似不同|待查|待复现，核对 401/40 及实际选球报文|06|
+|X05|X / 03、05、09 / P1|过场后需换队首，剩 301、最大等待 500、重测阈值 300。等待决定被改为过帧，绕过重开，错用起点模板|回 ≤5ea1c8d|离线关闭，`spec05_post_transition_switch_never_recaptures_with_the_original_template` 比较 299–301、499–501 和普通等待|04、07|
 |X04|X / 03、07、31 / P1|无补偿，准备跨越 1016→1017 ms，重建锚点丢失相位，迟到仍按 HOME|回 5ea1c8d|离线关闭，2b5fdbf 与 S01 同修，`spec31_prepare_keeps_the_original_event_phase_and_one_compensation` 覆盖 48 种时钟组合与顺延锚点|03|
 
 ## 上轮六项和撤回决定

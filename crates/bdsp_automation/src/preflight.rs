@@ -38,6 +38,16 @@ pub(crate) fn uses_teleport_slot(species: u32) -> bool {
     matches!(species, 481 | 488)
 }
 
+/// SPEC-02/05：已启用过场时，按本轮冻结的 Delay 和脚本内等待（均为帧）检查最晚触发点。
+/// 触发点恰好在预留边界时会直接过场。无有效触发点时无需额外过帧。
+pub(crate) fn needs_transition_advance(config: &HuntConfig, delay: i64, flash: u64) -> bool {
+    config.transition_reserve > 0
+        && u64::from(config.range)
+            .saturating_sub(delay.max(0) as u64)
+            .saturating_sub(flash)
+            > u64::from(config.transition_reserve)
+}
+
 /// 请求方所观察到的设备代数。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeviceGeneration {
@@ -353,9 +363,16 @@ fn hunt_checker<'a>(config: &HuntConfig) -> ReadinessChecker<HuntPreflight<'a>> 
             // SPEC-05/21：首轮测种前还不知道目标，最大等待须覆盖从 0 到搜索上限的整个区间
             // 才允许原地等待。等于上限足够，已选的脚本仍须验证可编译且能注入推进量。
             let chosen = selected(ctx, "advance") || script.is_some();
-            let required = chosen || ctx.config.max_wait < ctx.config.range;
+            let transition_advance = transition_configured(ctx, custom)
+                && needs_transition_advance(
+                    ctx.config,
+                    ctx.estimated_delay.unwrap_or_default(),
+                    ctx.scripts.get("shiny").map_or(0, |s| s.script_wait_frames),
+                );
+            let required = chosen || ctx.config.max_wait < ctx.config.range || transition_advance;
             let issue = match script {
                 None if chosen => Some("过帧脚本文件不存在或编译失败".into()),
+                None if transition_advance => Some("最晚触发帧超过过场预留，请选择过帧脚本".into()),
                 None if required => Some(format!(
                     "请选择过帧脚本，或将最大等待调至不低于搜索上限（{} 帧）",
                     ctx.config.range

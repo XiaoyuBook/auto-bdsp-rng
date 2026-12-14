@@ -471,7 +471,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
                     <div className="field"><label htmlFor="hunt-search-range">搜索上限（从 Seed 第 0 帧起算）</label><NumInput id="hunt-search-range" value={cfg.range} min={0} max={MAX_HUNT_SEARCH_RANGE} step={10000} suffix="帧" onChange={(v) => set({ range: Math.trunc(v) })} /><span className="hint">包含第 0 帧和上限帧。校正后继续使用这张候选表。</span></div>
                     <div className="field"><label htmlFor="hunt-reverse-window">反查窗口</label><NumInput id="hunt-reverse-window" value={cfg.reverseWindow ?? 500} min={0} max={MAX_HUNT_REVERSE_WINDOW} suffix="帧" onChange={(v) => set({ reverseWindow: Math.trunc(v) })} /><span className="hint">已配置捕捉反查脚本时使用</span></div>
                     {/* SPEC-05：触发帧落在等待上限时就能等待，覆盖整个搜索区间才可留空。 */}
-                    <div className="field"><label>最大等待</label><NumInput value={cfg.maxWait} min={0} suffix="帧" onChange={(v) => set({ maxWait: v })} /><span className="hint">不选过帧脚本时，最大等待须大于或等于搜索上限</span></div>
+                    <div className="field"><label>最大等待</label><NumInput value={cfg.maxWait} min={0} suffix="帧" onChange={(v) => set({ maxWait: v })} /><span className="hint">不选过帧脚本时，最大等待须大于或等于搜索上限。过场前需过帧或换队首时请选脚本</span></div>
                     <div className="field"><label>校正与补救</label><button className="sel" style={{ textAlign: 'left' }} onClick={() => setCorrOpen(true)}>上限 {fmtInt(cfg.correction.maxAdv)} · {cfg.correction.attempts} 次</button><span className="hint">失败后{cfg.correction.onFail === 'reseed' ? `重测 Seed（${cfg.correction.reseedAttempts} 次）` : '进入下一轮'}</span></div>
                   </>
                 )}

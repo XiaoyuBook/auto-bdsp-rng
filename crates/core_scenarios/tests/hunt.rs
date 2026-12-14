@@ -87,6 +87,97 @@ fn missing_advance_requires_wait_covering_the_whole_search() {
 }
 
 #[test]
+fn spec02_empty_slot_covers_wait_and_the_transition_boundary_before_any_input() {
+    // SPEC-02/05：即使最大等待覆盖整张表，过场前仍需能把剩余推进压到预留以内。
+    for (reserve, delay, flash, blocked) in [
+        (10, 0, 0, true),
+        (59, 0, 0, true),
+        (60, 0, 0, false),
+        (0, 0, 0, false),
+        (10, 30, 19, true),
+        (10, 30, 20, false),
+        (10, 50, 0, false),
+        (10, 0, 60, false),
+    ] {
+        let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+        let transition = save_transition(&mut replay, false, json!({}));
+        let mut setup = config(vec![exact(&rows(golden_seed(&corpus()))[59])]);
+        setup["range"] = json!(60);
+        setup["maxWait"] = json!(60);
+        setup["loop"] = json!({"kind":"once"});
+        setup["transitionConfigId"] = transition["id"].clone();
+        setup["transitionReserve"] = json!(reserve);
+        setup["delay"] = json!({"strategy":"fixed","base":delay,"nextEstimate":delay,"window":5});
+        setup["scripts"] = json!({"shiny":"shiny.txt","transition":"transition.txt"});
+        if flash > 0 {
+            replay.request(
+                "scripts.save",
+                json!({"path":"shiny.txt","text":format!("_闪帧 = {flash}\nA 100")}),
+            );
+        }
+        let before = replay.reports();
+        let payload = json!({"config":setup});
+        let check = replay.request("hunt.preflight", payload.clone());
+        let item = check["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == "advance")
+            .unwrap();
+        assert_eq!(
+            item["required"], blocked,
+            "{reserve}/{delay}/{flash} {item}"
+        );
+        if blocked {
+            let error = replay.core.request("hunt.start", payload).unwrap_err();
+            assert_eq!(error.code.as_deref(), Some("PREFLIGHT_BLOCKED"));
+            assert!(error.message.contains("过场预留") && error.message.contains("过帧脚本"));
+            assert_eq!(replay.reports(), before);
+        } else {
+            assert!(
+                check["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|item| item["status"] != "missing"),
+                "{check}"
+            );
+        }
+        replay.shutdown();
+    }
+}
+
+#[test]
+fn spec09_empty_slot_preserves_the_executable_candidate_in_the_current_table() {
+    // SPEC-09/17/21：B2.3 的同步表 0 需换队首，非同步表 2 可直接撞闪。停用同步的同一 Seed 作对照。
+    for mode in ["noSync", "off"] {
+        let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+        let setup = full_hunt_config(json!({
+            "target":{"species":491,"groups":[{"natures":["冷静"],"height":[0,254]}]},
+            "seedConfigId":"config_hunt_replay.json","start":"capture","range":250,"maxWait":500,
+            "syncMode":mode,"syncNature":"固执","loop":{"kind":"once"},
+            "delay":{"strategy":"fixed","base":0,"nextEstimate":0,"window":5},"shinyThresholdSec":0,
+            "scripts":{"shiny":"shiny.txt"}
+        }));
+        replay.request("hunt.start", json!({"config":setup}));
+        replay.capture(1, &corpus());
+        let locked = replay.event("target.locked", |_| true);
+        assert_eq!(locked["candidate"]["adv"], 2, "{locked}");
+        if mode == "noSync" {
+            assert_eq!(locked["candidate"]["syncSource"], "no_sync");
+        }
+        replay.event("progress", |_| true);
+        replay.clock.tick_to(replay.last_blink_ms + 2036);
+        replay.release_after(replay.capture_fence, |r| r.buttons == [SwitchButton::A]);
+        assert_eq!(
+            replay.event("run.stopped", |_| true)["report"]["code"],
+            "completed"
+        );
+        replay.shutdown();
+    }
+}
+
+#[test]
 fn noisy_correction_is_required_again_after_successful_rescue() {
     // SPEC-03/10：普通模板开启 1 PK NPC，模拟校正超时、原地补救又测得同一 Seed。
     // 40 眨只提供线性起点，不能继承先前的校正状态或直接按线性时钟撞闪。
@@ -1174,6 +1265,12 @@ fn replay_transition_correction(pokemon_npc: Option<u8>) -> f64 {
         .unwrap();
     let mut settings = config(vec![exact(&wanted)]);
     settings["scripts"]["reverse"] = Value::Null;
+    // SPEC-02：范围比预留多 10 帧，启动前须具备逼近能力。已知目标恰在预留边界，不能实际运行此脚本。
+    replay.request(
+        "scripts.save",
+        json!({"path":"advance.txt","text":"_目标帧数 = 0\nX 100"}),
+    );
+    settings["scripts"]["advance"] = json!("advance.txt");
     settings["scripts"]["transition"] = json!("transition.txt");
     settings["transitionConfigId"] = transition["id"].clone();
     settings["transitionReserve"] = json!(wanted.advances);
