@@ -5,20 +5,49 @@
 import type {
   ActivitySnapshot, AppliedStaticProfile, SearchSnapshot, AcceptedCapture, LastSuccessfulSeed, CaptureMode, HuntDelayUpdate, Backend, BackendEvent, Candidate, Commands, Devices, HuntConfig, HuntDelay, LogEntry, LogSource, Level, OcrRegion,
   Phase, PreflightItem, Progress, RoundSummary, ScriptRunState, SeedConfig, StaticRow, StopReport, TidConfig,
-  TidRow, TimelineItem, StartPoint, TaskKind, NamingResult, Rect, SeedPreview, TemplateDraft, ImageLabel,
+  TidRow, TimelineItem, StartPoint, TaskKind, NamingResult, Rect, SeedPreview, TemplateDraft, ImageLabel, TargetFilter,
 } from '../contract/types';
 import { NATURES, isStarter, spName, speciesById } from '../data/game';
 import { SCRIPT_FILES, scriptText } from './scripts';
 
 import { SampleMatcher, type Template } from './match';
 import { copyText, downloadText, fmtInt, tid6 } from '../lib/format';
-import { activeFields, migrateTarget, targetDetail, targetSummary } from '../lib/target';
+import { activeFields, IV_RANGE, migrateTarget, SIZE_RANGE, STAT_RANGE, targetDetail, targetSummary } from '../lib/target';
 import { applyHuntDelayUpdates, DEFAULT_HUNT_PROFILE, huntDelay, huntShinyThreshold, HUNT_PROFILE_ERROR, HUNT_VERSION_LABELS, normalizeHuntConfig, STARTER_DELAY_LIMIT, validHuntProfile } from '../lib/hunt';
 import { labelProblems } from '../lib/labels';
 import { validSeedTimeDelay } from '../lib/seedConfig';
 
 // SPEC-08: 固定策略直接回显输入，动态策略只显示夹具或已有响应，不在浏览器估算。
 const displayDelay = (delay: HuntDelay): HuntDelay => ({ ...delay, nextEstimate: delay.strategy === 'fixed' ? delay.base : delay.nextEstimate });
+
+// SPEC-21/9C、接口 5a：在规范化体型和生成卡片前检查已知选项，拒绝整个损坏条件组。
+function filterIssue(groups: TargetFilter[]): string | undefined {
+  const integer = (n: number, min: number, max: number) => Number.isInteger(n) && min <= n && n <= max;
+  for (const group of groups) {
+    if (!group || typeof group !== 'object' || Array.isArray(group)) return '目标条件须为对象';
+    const { statMin, statMax, ivMin, ivMax } = group;
+    if ([statMin, statMax].some((row) => row != null && (!Array.isArray(row) || row.length !== 6
+      || row.some((n) => n != null && !integer(n, STAT_RANGE.min, STAT_RANGE.max))))
+      || statMin?.some((n, i) => n != null && n > (statMax?.[i] ?? STAT_RANGE.max))) {
+      return '目标条件的六项能力值须为 1–999 的整数或留空，且下限不能大于上限';
+    }
+    if ([ivMin, ivMax].some((row) => row != null && (!Array.isArray(row) || row.length !== 6
+      || row.some((n) => !integer(n, IV_RANGE.min, IV_RANGE.max))))
+      || ivMin?.some((n, i) => n > (ivMax?.[i] ?? IV_RANGE.max))) return '目标条件的六项个体值或上下限无效';
+    for (const size of [group.height, group.weight]) {
+      if (size != null && (!Array.isArray(size) || size.length !== 2 || size[0] > size[1]
+        || size.some((n) => !integer(n, SIZE_RANGE.min, SIZE_RANGE.max)))) return '目标条件的体型区间无效';
+    }
+    for (const names of [group.natures, group.characteristics]) {
+      if (names !== undefined && (!Array.isArray(names) || names.some((name) => typeof name !== 'string'))) return '目标条件的性格或个性名称无效';
+    }
+    const ids = group.characteristicIds;
+    if (ids !== undefined && (!Array.isArray(ids) || ids.some((id) => !integer(id, 0, 29)))) return '目标条件的个性编号无效';
+    if (group.ability != null && group.ability !== 'any' && !integer(group.ability, 0, 2)) return '目标条件的特性无效';
+    if (group.gender != null && !['any', 'male', 'female', 'genderless'].includes(group.gender)) return '目标条件的性别无效';
+    if (group.shiny != null && !['any', 'none', 'star', 'square', 'either'].includes(group.shiny)) return '目标条件的异色选项无效';
+  }
+}
 
 // SPEC-31：仅撞闪槽需要固定闪帧。未声明时由软件等待，非法声明不能静默视为零。
 function fixedFlashFrames(text?: string) {
@@ -827,9 +856,12 @@ export class SampleBackend implements Backend {
         return r({ path, rows: rows.length });
       }
       case 'static.presets': return r(structuredClone(this.presets));
-      case 'static.savePreset':
+      case 'static.savePreset': {
+        const issue = filterIssue([p.filter, ...(p.groups ?? [])]);
+        if (issue) throw new Error(issue);
         this.presets = [...this.presets.filter((preset) => preset.name !== p.name), structuredClone(p as Commands['static.savePreset']['req'])];
         return r(structuredClone(this.presets));
+      }
       case 'static.deletePreset':
         this.presets = this.presets.filter((preset) => preset.name !== p.name);
         return r(structuredClone(this.presets));
@@ -1046,6 +1078,9 @@ export class SampleBackend implements Backend {
     return x;
   }
   private mergeHuntConfig(input: HuntConfig, updates?: HuntConfig['starterDelaysBySpecies'], delayUpdates?: HuntDelayUpdate[]): HuntConfig {
+    // SPEC-9C：保存、预检和启动在移除全范围体型之前核对原始输入，避免越界或空组被改成不限。
+    const issue = Array.isArray(input.target?.groups) && input.target.groups.length ? filterIssue(input.target.groups) : '定点至少需要一组目标条件';
+    if (issue) throw new Error(`${issue}，原配置未修改。`);
     const config = this.normHunt(input);
     // SPEC-08/09：校准会传空更新列表。只要提供现代列表，同传的旧托管表不能覆盖已保存策略。
     return applyHuntDelayUpdates({ ...config, delay: this.hunt.delay, delaySpecies: this.hunt.delaySpecies,
@@ -1102,10 +1137,12 @@ export class SampleBackend implements Backend {
     const exclusive = t && VERSION_EXCLUSIVE_SPECIES[t.species];
     // SPEC-32: 拒绝档案选中另一个版本的独占目标，兼容档案照常通过。
     const conflict = !!exclusive && profile.version !== 'BDSP' && profile.version !== exclusive;
-    items.push({ id: 'target', group: 'target', label: '目标精灵', status: hasT && !conflict ? 'ok' : 'missing', required: true,
-      detail: conflict ? `${spName(t.species)}属于${HUNT_VERSION_LABELS[exclusive]}独占定点。`
-        : hasT ? targetSummary(t) : t?.species ? `${spName(t.species)} · 至少需要 1 组条件` : '选择 1 种宝可梦',
-      why: hasT && !conflict ? `${targetDetail(t)}。同组条件全部满足，任一组满足即可` : undefined, fix: { kind: 'addTarget' } });
+    const issue = hasT ? filterIssue(t.groups) : undefined;
+    const targetReady = hasT && !conflict && !issue;
+    items.push({ id: 'target', group: 'target', label: '目标精灵', status: targetReady ? 'ok' : 'missing', required: true,
+      detail: issue ?? (conflict ? `${spName(t.species)}属于${HUNT_VERSION_LABELS[exclusive]}独占定点。`
+        : hasT ? targetSummary(t) : t?.species ? `${spName(t.species)} · 至少需要 1 组条件` : '选择 1 种宝可梦'),
+      why: targetReady ? `${targetDetail(t)}。同组条件全部满足，任一组满足即可` : undefined, fix: { kind: 'addTarget' } });
     if (!validHuntProfile(profile)) items.push({ id: 'profile', group: 'target', label: '玩家档案', status: 'missing', required: true, detail: HUNT_PROFILE_ERROR });
     const v = this.devices.video.status === 'connected';
     items.push({ id: 'video', group: 'device', label: '视频源', status: v ? 'ok' : 'missing', required: c.start !== 'correction' || true,
@@ -1167,7 +1204,7 @@ export class SampleBackend implements Backend {
     if (usesOcr) items.push({ id: 'shinyDialog', group: 'ocr', label: 'OCR 判闪对话', status: 'ok', required: true, detail: isStarter(c.target.species) ? '判闪对话与御三家战斗按钮' : '判闪对话', fix: { kind: 'openOcr', region: 'shinyDialog' } });
     if (starter || c.scripts.reverse) items.push({ id: 'reverseOcr', group: 'ocr', label: '反查 OCR 区域', status: 'ok', required: true, detail: '性格、个性、六项能力值', fix: { kind: 'openOcr' } });
     return items.map((item) => item.fix?.kind === 'pickScript' && item.fix.slot in c.scripts
-      ? this.checkScript(item, c.scripts[item.fix.slot as keyof HuntConfig['scripts']], c) : item);
+      ? this.checkScript(item, c.scripts[item.fix.slot as keyof HuntConfig['scripts']], issue ? undefined : c) : item);
   }
   tidPreflight(c: TidConfig): PreflightItem[] {
     const v = this.devices.video.status === 'connected';
@@ -1442,6 +1479,8 @@ export class SampleBackend implements Backend {
 
   // ───────────── 定点数据（离线） ─────────────
   private staticGenerate(q: Commands['static.generate']['req']['query']) {
+    const issue = filterIssue([q.filter, ...(q.groups ?? [])]);
+    if (issue) throw new Error(issue);
     const jobId = 'J' + rid();
     const profile: AppliedStaticProfile = { version: q.profile?.version ?? 'BD', tid: q.profile?.tid ?? 12345, sid: q.profile?.sid ?? 54321, pid: q.pid?.toUpperCase() };
     // 浏览器样例只提供固定候选夹具，数量覆盖分页走查；实际百万帧计算由 Rust 入口负责。

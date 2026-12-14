@@ -1774,3 +1774,40 @@ fn spec21_characteristic_ids_win_in_both_searches_and_on_the_wire() {
         replay.shutdown();
     }
 }
+
+#[test]
+fn spec21_stat_bounds_block_before_seed_and_do_not_drop_other_groups() {
+    // SPEC-21/9C：合法组和脚本均已就绪，第二组的非法能力值必须在发测种键、写盘之前拦截。
+    let replay = Replay::new(|_, _, _| String::new(), |_| {});
+    let mut cfg = full_hunt_config(json!({
+        "target":{"species":493,"groups":[{}, {"statMin":[1,null,null,null,null,null],"statMax":[999,null,null,null,null,null]}]},
+        "seedConfigId":"config_hunt_replay.json","range":102,"maxWait":102,"start":"script","shinyThresholdSec":0,
+        "scripts":{"seed":"seed.txt","shiny":"shiny.txt"}
+    }));
+    let checks = replay.request("hunt.preflight", json!({"config":cfg}));
+    assert!(
+        checks["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["required"] != true || i["status"] != "missing"),
+        "{checks}"
+    );
+    let saved = replay.request("hunt.saveConfig", json!({"config":cfg}));
+    for (field, value) in [("statMax", 0), ("statMin", 1000)] {
+        cfg["target"]["groups"][1] = json!({(field):[value,null,null,null,null,null]});
+        let before = replay.reports();
+        let err = replay
+            .core
+            .request("hunt.start", json!({"config":cfg}))
+            .unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("CONFIG_INVALID"));
+        assert!(err.message.contains("能力值"));
+        assert_eq!(
+            replay.request("hunt.getConfig", json!({}))["target"],
+            saved["target"]
+        );
+        assert_eq!(replay.reports(), before);
+    }
+    replay.shutdown();
+}

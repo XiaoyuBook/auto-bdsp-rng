@@ -6,7 +6,7 @@ use arbiter::{
 };
 use bdsp_actions::blink::{BlinkCaptureConfig, EyeTemplate};
 use bdsp_config_store::{
-    configs::{HuntConfig, LoopMode, StartPoint, TidConfig},
+    configs::{HuntConfig, LoopMode, StartPoint, TidConfig, validate_stat_bounds},
     seed_config::SeedKind,
 };
 use bdsp_ledger::{AbilityFilter, HuntTarget, TargetFilter};
@@ -164,7 +164,7 @@ fn response(request: &PreflightRequest, items: Vec<ReadinessCheckItem>) -> Prefl
     }
 }
 
-/// 将 DTO 筛选转换为可冻结的账本目标，拒绝无效物种、条件数和倒置区间。
+/// 将 DTO 筛选转换为可冻结的账本目标，拒绝无效物种、条件数、越界值和倒置区间。
 pub fn decode_target(
     config: &bdsp_config_store::configs::HuntTarget,
 ) -> Result<HuntTarget, WorkflowFailure> {
@@ -186,16 +186,16 @@ pub fn decode_target(
                 .map_err(WorkflowFailure::script)?;
             let min = filter.iv_min.unwrap_or([0; 6]);
             let max = filter.iv_max.unwrap_or([31; 6]);
-            let stat_min = filter.stat_min.unwrap_or([None; 6]);
-            let stat_max = filter.stat_max.unwrap_or([None; 6]);
+            // SPEC-21：直接构造或下一轮冻结的目标也要遵守保存时的能力值范围。
+            validate_stat_bounds(
+                filter.stat_min.unwrap_or_default(),
+                filter.stat_max.unwrap_or_default(),
+            )
+            .map_err(WorkflowFailure::script)?;
             if min
                 .into_iter()
                 .zip(max)
                 .any(|(low, high)| low > high || high > 31)
-                || stat_min
-                    .into_iter()
-                    .zip(stat_max)
-                    .any(|(low, high)| low.zip(high).is_some_and(|(low, high)| low > high))
                 || [filter.height, filter.weight]
                     .into_iter()
                     .flatten()

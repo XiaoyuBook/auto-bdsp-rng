@@ -118,6 +118,96 @@ impl Default for HuntTarget {
     }
 }
 
+/// 校验 HP、攻击、防御、特攻、特防、速度六项实际能力值的闭区间，空端点不限。
+/// SPEC-21/9C：保存、自动定点和独立表使用相同的 1–999 范围。越界或倒置返回错误，不改写条件。
+pub fn validate_stat_bounds(
+    min: [Option<u16>; 6],
+    max: [Option<u16>; 6],
+) -> Result<(), StoreError> {
+    if min.into_iter().zip(max).any(|(low, high)| {
+        let (low, high) = (low.unwrap_or(1), high.unwrap_or(999));
+        low < 1 || high > 999 || low > high
+    }) {
+        return Err(invalid(
+            "六项能力值须为 1–999 的整数或留空，且下限不能大于上限。",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_hunt_group(group: &Map<String, Value>) -> Result<(), StoreError> {
+    // SPEC-9C/21：条件组以原始对象保存以兼容扩展字段。只检查已知选项，不重建对象，
+    // 否则坏档中的标量会到达编辑器，或在下次单独修改 Delay 时被原样写回。
+    let stats = |key: &str| {
+        Option::<[Option<u16>; 6]>::deserialize(group.get(key).unwrap_or(&Value::Null))
+            .map(Option::unwrap_or_default)
+            .map_err(|_| invalid(format!("能力值 {key} 须为六项整数或空值。")))
+    };
+    validate_stat_bounds(stats("statMin")?, stats("statMax")?)?;
+    let ivs = |key: &str| {
+        Option::<[u8; 6]>::deserialize(group.get(key).unwrap_or(&Value::Null))
+            .map_err(|_| invalid(format!("个体值 {key} 须为六项整数。")))
+    };
+    let min = ivs("ivMin")?.unwrap_or([0; 6]);
+    let max = ivs("ivMax")?.unwrap_or([31; 6]);
+    if min
+        .into_iter()
+        .zip(max)
+        .any(|(low, high)| low > high || high > 31)
+    {
+        return Err(invalid("个体值须为 0–31 的整数，且下限不能大于上限。"));
+    }
+    for key in ["height", "weight"] {
+        if let Some(value) = group.get(key).filter(|value| !value.is_null()) {
+            let [low, high] = <[u8; 2]>::deserialize(value)
+                .map_err(|_| invalid("体型须为 0–255 的两个整数。"))?;
+            if low > high {
+                return Err(invalid("体型下限不能大于上限。"));
+            }
+        }
+    }
+    for key in ["natures", "characteristics"] {
+        if let Some(value) = group.get(key)
+            && !value
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string))
+        {
+            return Err(invalid("性格和个性名称须为文字数组。"));
+        }
+    }
+    if let Some(value) = group.get("characteristicIds")
+        && !value
+            .as_array()
+            .is_some_and(|ids| ids.iter().all(|id| matches!(id.as_u64(), Some(0..=29))))
+    {
+        return Err(invalid("个性编号须为 0–29 的整数数组。"));
+    }
+    // SPEC-9C：与账本的可选枚举一致，缺省或 null 仍为不限。特性数字不能作为字符串提交。
+    if let Some(value) = group.get("ability").filter(|v| !v.is_null())
+        && value != "any"
+        && !matches!(value.as_u64(), Some(0..=2))
+    {
+        return Err(invalid("特性须为 any 或整数 0、1、2。"));
+    }
+    if let Some(value) = group.get("gender").filter(|v| !v.is_null())
+        && !matches!(
+            value.as_str(),
+            Some("any" | "male" | "female" | "genderless")
+        )
+    {
+        return Err(invalid("性别选项无效。"));
+    }
+    if let Some(value) = group.get("shiny").filter(|v| !v.is_null())
+        && !matches!(
+            value.as_str(),
+            Some("any" | "none" | "star" | "square" | "either")
+        )
+    {
+        return Err(invalid("异色选项无效。"));
+    }
+    Ok(())
+}
+
 /// 工作流启动方式。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -508,6 +598,11 @@ impl HuntConfig {
         }
         if self.target.groups.is_empty() {
             return Err(invalid("定点至少需要一组目标条件。"));
+        }
+        // SPEC-9C：逐组校验，不能用另一组的有效匹配掩盖损坏条件。
+        for (index, group) in self.target.groups.iter().enumerate() {
+            validate_hunt_group(group)
+                .map_err(|error| invalid(format!("第 {} 组目标条件无效，{error}", index + 1)))?;
         }
         if !(0.0..=300.0).contains(&self.shiny_threshold_sec)
             || !(0.0..=300.0).contains(&self.starter_shiny_threshold_sec)

@@ -2,7 +2,7 @@
 
 use crate::{CoreGateway, GatewayError, decode, encode, wall_ms};
 use arbiter::{JobPermit, JobProgress};
-use bdsp_config_store::configs::ConfigStore;
+use bdsp_config_store::configs::{ConfigStore, validate_stat_bounds};
 use bdsp_ledger::{
     Candidate, CandidateTable, RoundKey, RoundSummary, StopReport, TableSource, TidColumns, TidRow,
     TidSortKey, TidTable,
@@ -1267,14 +1267,13 @@ impl StaticFilter {
         let iv_max = filter.iv_max.unwrap_or([31; 6]);
         let stat_min = filter.stat_min.unwrap_or_default();
         let stat_max = filter.stat_max.unwrap_or_default();
-        if (0..6).any(|i| {
-            iv_min[i] > iv_max[i]
-                || iv_max[i] > 31
-                || stat_min[i].unwrap_or(0) > stat_max[i].unwrap_or(9999)
-        }) || [filter.height, filter.weight]
-            .into_iter()
-            .flatten()
-            .any(|[min, max]| min > max)
+        // SPEC-21/9C：独立表和预设也要拒绝越界条件，不能将其视作不限或无命中。
+        validate_stat_bounds(stat_min, stat_max).map_err(GatewayError::from_error)?;
+        if (0..6).any(|i| iv_min[i] > iv_max[i] || iv_max[i] > 31)
+            || [filter.height, filter.weight]
+                .into_iter()
+                .flatten()
+                .any(|[min, max]| min > max)
         {
             return Err(GatewayError::new("筛选上下限无效"));
         }

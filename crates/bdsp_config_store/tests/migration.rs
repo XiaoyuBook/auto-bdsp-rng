@@ -641,3 +641,75 @@ fn tid_ignores_legacy_ocr_fields_and_other_desktop_configs_roundtrip() {
     assert!(store.notifications(true).unwrap().is_none());
     assert_eq!(store.static_presets().unwrap(), Some(presets));
 }
+
+#[test]
+fn spec9c_malformed_target_arrays_never_reach_the_editor_or_replace_settings() {
+    // SPEC-9C/21：目标编辑器会调用数组的 some、join 和 map。标量或错误元素不能先落盘、
+    // 到启动预检才报错，也不能被当作缺字段重置为默认值。
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = ConfigStore::new(dir.path());
+    let saved = store
+        .save_hunt(HuntConfig::default(), &BTreeMap::new())
+        .unwrap();
+    let file = dir.path().join("automation/hunt.json");
+    let before = fs::read(&file).unwrap();
+    for key in [
+        "statMin",
+        "statMax",
+        "ivMin",
+        "ivMax",
+        "natures",
+        "characteristics",
+        "characteristicIds",
+        "height",
+        "weight",
+    ] {
+        for value in [json!(0), json!("错"), json!({}), json!([{}])] {
+            let mut draft = saved.clone();
+            draft.target.groups[0].insert(key.to_owned(), value.clone());
+            assert!(
+                store.save_hunt(draft, &BTreeMap::new()).is_err(),
+                "{key} {value}"
+            );
+            assert_eq!(fs::read(&file).unwrap(), before);
+        }
+    }
+    // SPEC-21：六项 IV 与体型也不能用倒置、越界值覆盖已有目标。未知扩展及可选空值保持原样。
+    for bad in [
+        json!({"ivMin":[32,0,0,0,0,0]}),
+        json!({"ivMax":[31,31,31,31,31,32]}),
+        json!({"ivMin":[0,0,0,0,1,0],"ivMax":[31,31,31,31,0,31]}),
+        json!({"height":[20,19]}),
+        json!({"weight":[0,256]}),
+        json!({"characteristicIds":[30]}),
+        json!({"ability":3}),
+        json!({"ability":"1"}),
+        json!({"gender":[]}),
+        json!({"shiny":"unknown"}),
+    ] {
+        let mut draft = saved.clone();
+        draft.target.groups[0] = bad.as_object().unwrap().clone();
+        assert!(store.save_hunt(draft, &BTreeMap::new()).is_err(), "{bad}");
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+    for ability in [json!(0), json!(1), json!(2), json!("any"), json!(null)] {
+        for shiny in ["any", "none", "either", "star", "square"] {
+            for gender in ["any", "male", "female", "genderless"] {
+                let mut config = saved.clone();
+                config.target.groups[0] = json!({"ability":ability,"shiny":shiny,"gender":gender})
+                    .as_object()
+                    .unwrap()
+                    .clone();
+                assert!(HuntConfig::normalize(serde_json::to_value(config).unwrap()).is_ok());
+            }
+        }
+    }
+    let mut valid = saved;
+    let group = json!({"ivMin":null,"ivMax":[0,31,0,31,0,31],"statMin":null,"statMax":[null,1,999,null,null,null],"height":null,"weight":[0,255],"characteristicIds":[0,29],"characteristics":["旧版名称"],"扩展":{"原样":true}});
+    valid.target.groups[0] = group.as_object().unwrap().clone();
+    store.save_hunt(valid, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        store.hunt().unwrap().target.groups[0],
+        *group.as_object().unwrap()
+    );
+}

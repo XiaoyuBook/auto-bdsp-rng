@@ -916,3 +916,62 @@ mod hunt_combinations {
         }
     }
 }
+
+#[test]
+fn spec21_stat_bounds_are_checked_per_field_and_per_group() {
+    // SPEC-21/9C、接口 5a：实际能力值六项独立，空值不限。有效第一组不能掩盖损坏的另一组。
+    // 直接构造内部对象绕过磁盘校验，保证预检与跨轮冻结也拒绝越界。
+    for i in 0..6 {
+        for low in [
+            None,
+            Some(0),
+            Some(1),
+            Some(500),
+            Some(999),
+            Some(1000),
+            Some(65535),
+        ] {
+            for high in [
+                None,
+                Some(0),
+                Some(1),
+                Some(500),
+                Some(999),
+                Some(1000),
+                Some(65535),
+            ] {
+                let mut min = [None; 6];
+                min[i] = low;
+                let mut max = [None; 6];
+                max[i] = high;
+                let valid = [low, high]
+                    .into_iter()
+                    .flatten()
+                    .all(|n| (1..=999).contains(&n))
+                    && !matches!((low,high),(Some(l),Some(h)) if l>h);
+                let mut config = HuntConfig::default();
+                config.target.groups.push(
+                    json!({"statMin":min,"statMax":max})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                );
+                let status = check(&config, &FrozenScripts::new(), "target");
+                assert_eq!(
+                    status,
+                    Some(if valid {
+                        ReadinessCheckStatus::Ok
+                    } else {
+                        ReadinessCheckStatus::Missing
+                    }),
+                    "{i} {low:?} {high:?}"
+                );
+                assert_eq!(
+                    HuntConfig::normalize(serde_json::to_value(config).unwrap()).is_ok(),
+                    valid,
+                    "{i} {low:?} {high:?}"
+                );
+            }
+        }
+    }
+}

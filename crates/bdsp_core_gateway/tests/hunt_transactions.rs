@@ -1285,3 +1285,97 @@ fn preview_with(g: &CoreGateway, payload: &Value) -> Value {
         .unwrap()
         .clone()
 }
+
+#[test]
+fn spec9c_stat_bounds_cannot_replace_a_saved_target_or_a_static_preset() {
+    // SPEC-9C/21：坏条件既不能覆盖合法配置，也不能通过单项更新把损坏文件悄悄写回。
+    let dir = tempfile::tempdir().unwrap();
+    let g = gateway(dir.path());
+    let mut cfg = read(&g);
+    let valid =
+        json!({"statMin":[1,null,null,null,null,999],"statMax":[999,null,null,null,null,null]});
+    cfg["target"]["groups"] = json!([{}, valid]);
+    let saved = save(&g, &cfg);
+    let file = dir.path().join("automation/hunt.json");
+    let before = fs::read(&file).unwrap();
+    let presets = g
+        .request("static.savePreset", json!({"name":"边界","filter":valid}))
+        .unwrap();
+    for bad in [
+        json!([0, null, null, null, null, null]),
+        json!([null, null, null, null, null, 1000]),
+        json!([-1, null, null, null, null, null]),
+        json!([12.5, null, null, null, null, null]),
+        json!([1]),
+        json!([null, null, null, null, null, null, null]),
+        json!({}),
+    ] {
+        for key in ["statMin", "statMax"] {
+            let mut draft = saved.clone();
+            let group = json!({(key):bad});
+            draft["target"]["groups"][1] = group.clone();
+            for command in ["hunt.saveConfig", "hunt.preflight", "hunt.start"] {
+                let err = g
+                    .request(command, json!({"config":draft,"delayUpdates":[]}))
+                    .unwrap_err();
+                assert_eq!(
+                    err.code.as_deref(),
+                    Some("CONFIG_INVALID"),
+                    "{command} {group}"
+                );
+                assert!(
+                    err.message.contains("能力值") && err.message.contains("原配置未修改"),
+                    "{err:?}"
+                );
+                assert_eq!(fs::read(&file).unwrap(), before);
+            }
+            for preset in [
+                json!({"name":"边界","filter":group}),
+                json!({"name":"边界","filter":{},"groups":[{},group]}),
+            ] {
+                assert!(g.request("static.savePreset", preset).is_err());
+                assert_eq!(g.request("static.presets", json!({})).unwrap(), presets);
+            }
+        }
+    }
+    let mut damaged = saved;
+    damaged["target"]["groups"][1]["statMin"][0] = json!(1000);
+    let bytes = serde_json::to_vec(&damaged).unwrap();
+    fs::write(&file, &bytes).unwrap();
+    for (command, payload) in [
+        ("hunt.getConfig", json!({})),
+        (
+            "hunt.saveConfig",
+            json!({"delayUpdate":update(483,false,70)}),
+        ),
+    ] {
+        let err = g.request(command, payload).unwrap_err();
+        assert!(
+            err.message.contains("备份") && err.message.contains("能力值"),
+            "{err:?}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn static_stat_bounds_reject_out_of_range_in_common_and_additional_filters() {
+    // SPEC-21、接口 5a：静态查询与自动定点共用实际能力值，不能在独立表中将越界当成空结果。
+    let dir = tempfile::tempdir().unwrap();
+    let g = gateway(dir.path());
+    for (field, value) in [
+        ("statMax", 0),
+        ("statMin", 1000),
+        ("statMin", 0),
+        ("statMax", 1000),
+    ] {
+        let bad = json!({(field):[null,null,null,null,null,value]});
+        for (common, group) in [(bad.clone(), json!({})), (json!({}), bad)] {
+            let query = json!({"seed0":"1","seed1":"2","initialAdv":0,"extraAdv":0,"offset":0,"species":387,"lead":"none","filter":common,"groups":[{},group]});
+            let err = g
+                .request("static.generate", json!({"query":query}))
+                .unwrap_err();
+            assert!(err.message.contains("能力值"), "{err:?}");
+        }
+    }
+}

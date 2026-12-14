@@ -67,3 +67,41 @@ it('按槽位区分 _闪帧 的用途', async () => {
     expect(hunt.find((item) => item.id === 'shiny')?.status, rhs).toBe(['10', '+10'].includes(rhs) ? 'ok' : 'missing');
   }
 });
+
+// SPEC-21/9C、接口 5a：任一组的能力值非法都必须阻止保存和执行，不能用另一组掩盖。
+it('能力值六项的范围与空值在自动和独立定点一致', async () => {
+  const backend = new SampleBackend();
+  const saved = structuredClone(backend.hunt);
+  for (const key of ['statMin', 'statMax']) {
+    for (const value of [null, 0, 1, 999, 1000, -1, 1.5]) {
+      const filter = { [key]: [null, null, null, null, null, value] };
+      const config = { ...saved, target: { ...saved.target, groups: [{}, filter] } };
+      const ok = value === null || value === 1 || value === 999;
+      expect(backend.huntPreflight(config).find((item) => item.id === 'target')?.status).toBe(ok ? 'ok' : 'missing');
+      if (ok) continue;
+      await expect(backend.request('hunt.saveConfig', { config, delayUpdates: [] })).rejects.toThrow('能力值');
+      await expect(backend.request('hunt.start', { config })).rejects.toThrow();
+      expect(backend.hunt).toEqual(saved);
+      await expect(backend.request('static.savePreset', { name: '越界', filter: {}, groups: [filter] })).rejects.toThrow('能力值');
+      await expect(backend.request('static.generate', { query: { species: 493, seed0: '1', seed1: '2', initialAdv: 0, extraAdv: 0, offset: 0, lead: 'none', filter } })).rejects.toThrow('能力值');
+    }
+  }
+});
+
+// SPEC-9C/21：旧档中的标量会让条件卡片调用不存在的数组方法，体型越界也不能先被规范化成不限。
+it('预检、保存、启动和独立定点在读取坏条件前给出原因', async () => {
+  const backend = new SampleBackend();
+  const saved = structuredClone(backend.hunt);
+  for (const bad of [{ statMin: 0 }, { ivMax: '坏数据' }, { height: [0, 256] }, { weight: [2, 1] },
+    { ivMin: [32, 0, 0, 0, 0, 0] }, { natures: [1] }, { characteristics: '错' }, { characteristicIds: [30] },
+    { ability: 3 }, { ability: '1' }, { gender: [] }, { shiny: 'unknown' }]) {
+    const filter = bad as unknown as import('../contract/types').TargetFilter;
+    const config = { ...saved, target: { ...saved.target, groups: [filter] } };
+    expect(backend.huntPreflight(config).find((item) => item.id === 'target')?.status).toBe('missing');
+    await expect(backend.request('hunt.saveConfig', { config, delayUpdates: [] })).rejects.toThrow('原配置未修改');
+    await expect(backend.request('hunt.preflight', { config })).rejects.toThrow('原配置未修改');
+    await expect(backend.request('hunt.start', { config })).rejects.toThrow('原配置未修改');
+    await expect(backend.request('static.savePreset', { name: '损坏', filter })).rejects.toThrow('条件');
+    expect(backend.hunt).toEqual(saved);
+  }
+});
