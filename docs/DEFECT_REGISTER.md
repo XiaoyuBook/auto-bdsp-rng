@@ -73,7 +73,7 @@ X 的首次复核日期均为 12-14。无另注时基于 `82905a3`，本次改�
 |X25|X `3a02d60` / 05、LOCK / P3|键盘待机样例测试引用不存在的触发脚本，文件预检加强后到不了接管分支|测 3a02d60|离线关闭 1382b34，`workspace-controls.test.ts` 用随包阿尔宙斯重验真实接管，不放宽准入|—|
 |X26|X 脚本原版对照 / 05、30 / P2|库和主文件的 `$时长` 各为 100 和 5000，调用库函数错误按 A 5000 ms。解释器未区分定义方|迁 fba0a2e|离线关闭 187a777，`imported_durations_keep_their_own_values_across_calls_pause_and_restart` 验 A 101、B 5000、A 102，暂停热改与重入|13|
 |X27|X 校准 / 26、9C / P1|读取后另存 new.json、reverse.txt 并换托管，应用建议时旧整份配置盖回 old.json 且写错模式|旧 ≤e54af4c|离线关闭 418ec28，`calibration_commits_only_the_threshold_for_the_latest_saved_mode`、`spec26_calibration.rs`、`wave3-tools.test.ts` 验同锁单项、失败原件及回读|08|
-|X28|X 校正弹窗 / 03、05、10 / P2|上限 0、校正 11、重测 6，失焦保存变为 1、10、5，旧档 1001000 也降为 1000000。输入框范围偏离原版|迁 d68240a|离线关闭 a364749，`hunt-review.test.ts` 四组失焦反例和 `verify-hunt-draft.mjs` 的取消、确认、保存、重开。五次测种失败仍停机|04|
+|X28|X 校正弹窗 / 03、05、10 / P2|上限 0、校正 11、重测 6，失焦保存变为 1、10、5，旧档 1001000 也降为 1000000。输入框范围偏离原版|旧 d68240a|离线关闭 a364749，`hunt-review.test.ts` 四组失焦反例和 `verify-hunt-draft.mjs` 的取消、确认、保存、重开。五次测种失败仍停机|04|
 |X29|X `418ec28` / 05、09 / P1|`$页=[1]`、`$表=$页+$页`、`_目标帧数=$表[2]` 仍显示就绪。中间集合只留首元素类型，既漏越界又误拒第二个整数|回 e00ab63，7612956 仅补直接下标|离线关闭 4a4d366，`integer_preflight_checks_known_indices_after_concatenation` 枚举 84 组。`rejects_invalid_advance_before_any_controller_input`、`advance_integer_declarations_match_the_executed_controller_inputs` 验网关零报文及实际注入时长。动态读数仍须执行时确认|04|
 |X30|X `e00ab63` / 05、09、31 / P2|改网关、脚本或自动化公开契约，选测漏掉新增的 `advance_parameters`。原检查只验证已列出的目标|测 e00ab63|离线关闭 78db7e1，`test-affected.Tests.ps1` 反向枚举 Cargo 全部九个场景及三入口选测|—|
 |X31|X `b1a8aac` / LOCK、29 / P3|Edge 切换样例时强求倒计时或未连接也开录，收到正确拒绝而中断走查|测 b1a8aac|离线关闭 22def31，`shots.mjs` 先断言空闲开录、忙或断开拒绝，再查切页和 StrictMode 后零泄漏，60/60|—|
@@ -94,10 +94,18 @@ X 的首次复核日期均为 12-14。无另注时基于 `82905a3`，本次改�
 |X37|X `f521302` / 05 / P1|`_目标帧数=初始帧()` 的函数会按 B，或切换后下标越界。运行时在右值产生副作用后才覆盖参数|迁 dd91719|离线关闭 f8c4901，`spec05_advance_replaces_the_default_expression_before_it_can_send_input` 验 B、A 变为仅 A，17/37 ms，冻结副本复用|04|
 |X38|X 预审 `64456d6`、B2.3 的提示 / 09、17 / P3|S03b 范围缩至 1，仅同步表 0 仍可达，过滤后只提示没有候选，丢失换队首原因|回 bfc9165 只修抢锁|离线关闭 090e821，`spec09_only_an_otherwise_reachable_lead_switch_explains_the_empty_search` 验停机详情、Delay 2 和 off 反向对照、零游戏键|07|
 |X39|X `090e821` 上的执行前检查 / 05、10 / P3|校正失败夹具跳过预检并将只有 `B 1` 的脚本塞入过帧槽，执行前复核后暴露无法注入|测 ffb229e|离线关闭 9222669，`spec10_transition_failure_restarts_while_normal_failure_recaptures_in_place` 验实际注入 2 后按一次 B，原校正超时、重开、补救断言均保留|—|
-|X40|X 独立预审 `d43476f` / 21、32 / P2|飘飘球及 7 种化石目标卡片显示无保底 V。原版和 Rust 均为 3V，仅前端预设抄成 0|迁 d68240a|离线关闭 510bbd4，`hunt-spec.test.ts` 渲染 47 种目标。Edge 两种尺寸共 94 次选择，16 处错误归零，生成算法不变|—|
+|X40|X 独立预审 `d43476f` / 21、32 / P2|飘飘球及 7 种化石目标卡片显示无保底 V。原版和 Rust 均为 3V，仅前端预设抄成 0|旧 d68240a|离线关闭 510bbd4，`hunt-spec.test.ts` 渲染 47 种目标。Edge 两种尺寸共 94 次选择，16 处错误归零，生成算法不变|—|
 |X41a|X 独立预审 `d43476f` / 05 / P2|`FOR 2` 先声明、按 A 再 `BREAK`，或常真 `WHILE` 声明后直接跳出。按循环上限误推重复写，漏掉计数器只选一轮的分支|回 9222669|离线关闭 406d75a，`counted_guards_admit_exactly_one_real_parameter_write` 验 720 组和大跨度，`spec05_loop_advance_reaches_the_wire_after_gateway_admission` 以达克莱伊 295、Delay 258 验网关发 A 37 ms 后归中|04|
 |X41b|X 独立预审 `d43476f` / 05 / P2|`$x=0`、`$y=1`、`FOR 2` 内 `$x=$y`，之后 `IF $x` 声明。未区分循环外不变的读数与被改写的变量，误拒合法副本|回 9222669|离线关闭 406d75a，`spec05_loop_declaration_drives_one_real_advance_press` 验复制、跳过首轮、次轮退出和单轮声明等六个副本均实发一次 A 37 ms|04|
 |X41c|X `510bbd4` 后隔离草稿 / 05 / P1|`$x=2`，`$i=0 TO 1` 中条件 `$i!=$x`，用空环境将外部变量当成 0，可能准入重复写入|回 本次未提交草稿|离线关闭 406d75a，`rejects_invalid_advance_before_any_controller_input` 验未经证明的比较不能当作常量边界，启动前零报文|04|
+|X42|X 验收 `d43476f`、`4db5db1` / 工具 / P2|显式限制 `CARGO_BUILD_JOBS=1` 后选测仍发 `-j 4`。两次全量在不同宿主目标报缺少 rlib，无法用环境变量降低并发。未证实操作系统层原因|测 397eaca|离线关闭 43baf54，`test-affected.Tests.ps1` 验默认 2 及指定 1/2/4，选测 22 项。原库重链和全空缓存两路构建各通过 93 项|—|
+|X43|X 独立预审 `4db5db1` / 05 / P2|`FOR $i=1 TO 2` 第二轮写入推进量，第一轮 `ELSE` 只写 `$计数=0`。X41a 把无关统计当成参数写入|回 9222669，406d75a 仅部分覆盖|离线关闭 76a165d，`unrelated_loop_writes_do_not_count_as_parameter_writes` 验 128 组，`spec05_loop_declaration_drives_one_real_advance_press` 增验仅按一次 A 37 ms 和归中|04|
+|X44a|X 独立预审 `4db5db1` / 05、09 / P1|493、Seed 两半 1/2、noSync、勤奋、体型 119/68、Delay 0、上限 100。锁同步 37，函数在小于 50 时将 `$$允许` 清零，跳过唯一开关，只发 B 却提交换队首。X35d 漏掉调用|回 5ea1c8d，e00ab63 暂拒分支，9222669 重现|离线关闭 f57080d，`spec09_called_input_guards_are_rejected_before_the_seed_script` 验同步、关闭及游走槽，`spec09_called_guard_cannot_commit_a_skipped_lead_switch` 验 37/100、两队首、直驱副本和预检拦截，`spec05_and_09_skipped_task_inputs_cannot_finish_as_success` 验三类遗漏|04、07|
+|X44b|X 独立预审 `4db5db1` / 05、30 / P2|`$允许=0`，调用写 1 后仅在允许时声明推进量。沿用调用前的值，误拒实际会执行的声明。反向则会误放|回 9222669 的条件追踪漏调用|离线关闭 f57080d，`called_writes_determine_whether_the_only_initializer_runs` 验 64 组，`function_effects_respect_scope_and_the_actual_call_site` 验形参、导入库、间接调用与后续覆盖|04|
+|X44c|X `4db5db1` 扩展 / 09、30 / P1|入口整数开关已声明，调用把它重写成字符串或布尔。只检入口同名赋值，执行器才报类型错误|回 5ea1c8d，e00ab63 漏函数内重写|离线关闭 f57080d，`called_switch_write_keeps_the_entry_type` 对比真实执行和 A，`sync_injection_requires_real_main_script_initializers` 验开启与关闭同步|07|
+|X44d|X `4db5db1` 扩展 / 05、09 / P1|两轮各先读 `$$门` 再调用函数清零，循环后按最后读数声明。旧判定漏算上轮末尾的调用，沿用第一轮真值|回 9222669|离线关闭 f57080d，`call_effects_follow_replacements_short_circuits_and_loop_boundaries` 验 2/17 轮、提前退出与跨度 2147483647，未知递归不据此放行|04、07|
+|X44e|X `76a165d` 后调用追踪草稿 / 05、09 / P1|`_目标帧数=改()` 中的函数把门从 0 改成 1。自动副本替换右值后并不调用，初稿仍按已调用放行换队首|回 本次未提交草稿|离线关闭 f57080d，`call_effects_follow_replacements_short_circuits_and_loop_boundaries` 对比实际覆盖前后、入口赋值和 A 37 ms，X37 原用例保留|04、07|
+|X44f|X `76a165d` 后调用追踪草稿 / 05 / P2|`IF 1 OR 改()`、函数内 `IF 0` 的写入被当成可能改变条件，误拒合法脚本。直接包装一层调用也会丢失常量|回 本次未提交草稿|离线关闭 f57080d，`call_effects_follow_replacements_short_circuits_and_loop_boundaries` 验字面短路、死分支、嵌套与相反初值|04|
 
 ## 上轮六项和撤回决定
 
