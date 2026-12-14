@@ -585,7 +585,16 @@ fn skipped_ocr_branch_makes_zero_label_requests_and_zero_frame_reads() {
     let begin = replay.writes().len();
     replay.start_script(source);
     let wait_ms = skipped["elapsedMs"].as_u64().unwrap();
-    script_state(&rx, |state| state["waitLeftMs"] == wait_ms);
+    // SPEC-LOCK、接口 §5c：编辑器按同一运行时回执启用暂停，引用文字标签不应禁用按钮。
+    let running = script_state(&rx, |state| state["waitLeftMs"] == wait_ms);
+    assert_eq!(running["canPause"], true);
+    let snapshot = replay.core.snapshot_bundle();
+    let state = snapshot
+        .events
+        .iter()
+        .find(|event| event["type"] == "script.state")
+        .unwrap();
+    assert_eq!(state["state"], running);
     assert!(replay.clock.advance_to(wait_ms));
     script_state(&rx, |state| state["status"] == "idle");
     idle(&rx);

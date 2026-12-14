@@ -146,8 +146,9 @@ interface Backend {
 
 ## 5c. 脚本、手动捕获与 OCR
 
-- `scripts.run` 从伊机控取得脚本专用控制权。纯按键脚本可以离线运行，搜图或依赖当前画面的 OCR 脚本在执行前检查视频。暂停、继续和停止通过 `script.state` 报告。可暂停脚本在暂停点保留执行位置、调用栈、循环进度和剩余等待。停止时已交给串口的写入会先结算，再按实际状态归中。恢复过程中收到停止时，`scripts.resume` 返回 `ok: false`，不再发下一键。编辑后无法恢复当前位置时，`scripts.resume` 返回原因并保持暂停。
-- 通过原生脚本宿主执行的搜图、OCR 和扩展语法脚本会报告 `canPause: false`。停止脚本时释放该脚本持有的按键。录制由 `scripts.record` 管理。后端独占检查 `input_locked()` 覆盖自动任务预留期间没有动作租约的间隙，禁止开始或恢复录制，既有录制仍可暂停或结束。`script.recorded` 推送实际发送的手动输入与等待。
+- `scripts.run` 需要连接伊机控并取得脚本专用控制权。编辑器启动时编译脚本及引用的资源，实际执行到搜图或 OCR 表达式时才读取画面。跳过该分支不会读帧。执行时缺帧会在对应行报错并释放控制权。自动任务另按启动预检检查所需资源。
+- 桌面编辑器使用同一套 Rust 解释器。含搜图、OCR 或扩展语法的脚本也通过 `script.state` 报告 `canPause: true`。前端按回执显示暂停入口。暂停后手柄归中，脚本保留租约、执行位置、调用栈、循环进度和剩余等待。停止时先结算已交给串口的写入，再按实际状态归中。恢复过程中收到停止时，`scripts.resume` 返回 `ok: false`，不再发下一键。编辑后无法恢复当前位置时，`scripts.resume` 返回原因并保持暂停。
+- 录制由 `scripts.record` 管理。后端独占检查 `input_locked()` 覆盖自动任务预留期间没有动作租约的间隙，禁止开始或恢复录制，既有录制仍可暂停或结束。`script.recorded` 推送实际发送的手动输入与等待。
 - `capture.start` 使用已保存的识别配置。Seed 捕获需观测 40 次，小卡比兽测种需 64 次。`capture.correct` 使用输入 Seed 校正当前 Adv，手动范围固定为 0～1,000,000 帧，通常需观测 7 次，1 PK NPC 模式需 20 次。通过 `capture.progress` 报告进度，通过 `capture.result` 报告结果或停止原因。每次手动采集或试测都独立推送零进度和终态，保活失败逐次告警。重连时只恢复当前进度或最后一次终态，最近成功 Seed 和手动走表锚点独立保留。
 - `capture.stop { test }` 只停止同类采集，`true` 为试测，`false` 为手动，旧调用 `{}` 停止当前采集。配置编辑器需先保存，再发送 `test: true` 的 `capture.start` 或 `capture.correct`。`capture.state` 和 `capture.lastSuccessfulSeed` 提供 `{ seed0, seed1, source }` 供过场试测及手动校正回填。`accepted` 继续表示手动走表锚点。`capture.warning` 上报保活告警（SPEC-15、SPEC-18、SPEC-25）。
 - `ocr.regions` 返回现有区域，未设置且没有默认位置的区域以零尺寸表示。`ocr.setRegion` 与 `ocr.test` 应传入画布显示的 `frameId` 和 `sourceId`。OCR 结果来自对应的原始像素裁剪，视频源变更时要刷新区域和测试结果。`regions-v1.json`、区域及矩形都要求命名字段。除退役的 `displayTid` 外，版本、结构或坐标错误会阻止覆盖原件。
