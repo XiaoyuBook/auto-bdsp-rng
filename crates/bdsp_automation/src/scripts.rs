@@ -2,7 +2,9 @@
 
 use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
+use arbiter::CancelToken;
 use bdsp_actions::script_bridge::{LeaseGamepadSink, VisionLabelEvaluator};
+use bdsp_actions::timing::ActionContext;
 use bdsp_ledger::StopCode;
 use ecs_runtime::{
     AdapterError, GamepadSink, ImageLabel, LabelEvaluator, RuntimeClock, ScriptBundle, ScriptInput,
@@ -128,15 +130,16 @@ impl FrozenScript {
         self.execute(ctx, None, None, parameters, None, (false, false))
     }
 
-    /// 运行共享撞闪脚本，可注入本轮瞬移槽位，并转发游走标签分值。
+    /// 运行撞闪副本，按本轮槽位和等待帧数注入参数，转发游走标签分值。
+    /// 判闪单独叫停副本时仍须归中，失败与整轮取消均按原错误返回。
     pub(crate) fn run_hunt_hit(
         &self,
         ctx: &AutomationContext<'_>,
         before_lease: Option<&mut dyn FnMut() -> Result<(), WorkflowFailure>>,
         before_first_input: Option<&mut FirstInputCheck<'_>>,
         observe: Option<LabelObserver<'_>>,
-        teleport_slot: Option<i32>,
-        flash_frames: Option<i32>,
+        (teleport_slot, flash_frames): (Option<i32>, Option<i32>),
+        stop_hit: &CancelToken,
     ) -> Result<(), WorkflowFailure> {
         // SPEC-11: 游走脚本确认离开宝可表之后，才开始计算对话超时。
         self.execute(
@@ -149,7 +152,7 @@ impl FrozenScript {
             ]
             .into_iter()
             .filter_map(|(name, value)| value.map(|value| (name.into(), ScriptValue::Int(value)))),
-            observe,
+            Some((stop_hit, observe)),
             (false, false),
         )
     }
@@ -178,7 +181,7 @@ impl FrozenScript {
         before_lease: Option<&mut dyn FnMut() -> Result<(), WorkflowFailure>>,
         mut before_first_input: Option<&mut FirstInputCheck<'_>>,
         parameters: impl IntoIterator<Item = (String, ScriptValue)>,
-        observe: Option<LabelObserver<'_>>,
+        judgment: Option<(&CancelToken, Option<LabelObserver<'_>>)>,
         (disable_underground, switch_lead): (bool, bool),
     ) -> Result<(), WorkflowFailure> {
         ctx.check()?;
@@ -188,7 +191,12 @@ impl FrozenScript {
         if let Some(ocr) = ctx.ocr {
             labels = labels.with_ocr(ocr.as_ref());
         }
-        let mut labels = ObservedLabels { labels, observe };
+        let (stop_hit, observe) = judgment.unzip();
+        let stopped = || stop_hit.is_some_and(CancelToken::is_cancelled);
+        let mut labels = ObservedLabels {
+            labels,
+            observe: observe.flatten(),
+        };
         if let Some(check) = before_lease {
             check()?;
         }
@@ -197,7 +205,11 @@ impl FrozenScript {
         } else {
             Some(LeaseGamepadSink::new(ctx.lease()?))
         });
-        let mut gamepad = GuardedGamepad { ctx, inner: &lease };
+        let mut gamepad = GuardedGamepad {
+            ctx,
+            inner: &lease,
+            stop_hit,
+        };
         let snapshot = ctx.ledger.snapshot();
         let key = snapshot
             .active()
@@ -225,7 +237,10 @@ impl FrozenScript {
                     .acquire_neutral()
                     .map_err(|error| adapter_failure(error.into()))?;
                 *lease.borrow_mut() = Some(LeaseGamepadSink::new(acquired));
-                check(location)?;
+                // SPEC-12：接管等待中判闪已失败时只释放，不把未知保护误报为迟到顺延。
+                if !stopped() {
+                    check(location)?;
+                }
             }
             Ok(())
         });
@@ -237,17 +252,27 @@ impl FrozenScript {
             // SPEC-09: 只修改本次过帧解释器的初值，下次复用与取消都不写回磁盘或冻结脚本。
             runtime = runtime.with_local_initializer(SWITCH_LOCAL, ScriptValue::Int(1));
         }
+        // SPEC-11/12：长 WAIT、持续按键及无等待的循环都要能响应本次判闪；整轮取消或换代优先。
+        let interrupted = || stopped() || ctx.check().is_err();
+        let action = ActionContext::new(ctx, &interrupted);
         loop {
             if let Err(error) = ctx.check() {
                 let _ = runtime.stop();
                 return Err(error);
             }
+            if stopped() {
+                let released = runtime.stop();
+                ctx.check()?;
+                return released.map_err(WorkflowFailure::script);
+            }
             match runtime.poll(64) {
                 Ok(ScriptProgress::Finished) => return ctx.check(),
                 Ok(ScriptProgress::Waiting(millis)) => {
-                    if let Err(error) = ctx.wait_ms(u64::from(millis)) {
+                    if let Err(error) = action.wait_ms(u64::from(millis))
+                        && !stopped()
+                    {
                         let _ = runtime.stop();
-                        return Err(error);
+                        return ctx.with_action(Err(error));
                     }
                 }
                 Ok(ScriptProgress::Runnable) => {}
@@ -299,6 +324,7 @@ impl RuntimeClock for ScriptClock<'_, '_> {
 struct GuardedGamepad<'a, 'ctx> {
     ctx: &'a AutomationContext<'ctx>,
     inner: &'a RefCell<Option<LeaseGamepadSink>>,
+    stop_hit: Option<&'a CancelToken>,
 }
 
 fn adapter_failure(error: WorkflowFailure) -> AdapterError {
@@ -317,6 +343,11 @@ impl GamepadSink for GuardedGamepad<'_, '_> {
     fn apply(&mut self, input: &ScriptInput) -> Result<(), AdapterError> {
         // OCR 或单个脚本轮询可能阻塞，实际输入还需复查设备代数。
         self.ctx.check().map_err(adapter_failure)?;
+        // SPEC-12：同次轮询内也可能刚收到结论。丢弃尚未写出的动作（含解释器的抬键），
+        // release_after_run 依据适配器的实际已发状态完成物理归中并报告失败。
+        if self.stop_hit.is_some_and(CancelToken::is_cancelled) {
+            return Ok(());
+        }
         self.inner
             .borrow_mut()
             .as_mut()

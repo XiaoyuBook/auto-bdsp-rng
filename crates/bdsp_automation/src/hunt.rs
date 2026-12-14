@@ -1119,7 +1119,7 @@ impl HuntRound<'_, '_, '_> {
                 // SPEC-05: 同一 Seed 反复校正，直到进入等待窗口或确定目标已经错过。
                 continue;
             }
-            let attempt = self.with_judgment(|this, start_observing| match run.recipe {
+            let attempt = self.with_judgment(|this, start_observing, stop_hit| match run.recipe {
                 HuntRecipe::Managed(recipe) => {
                     let (phase, title) = recipe.spec().action;
                     this.phase(phase, title)?;
@@ -1133,7 +1133,9 @@ impl HuntRound<'_, '_, '_> {
                     )?;
                     Ok(true)
                 }
-                HuntRecipe::Custom => this.hit(&mut position, &selection, start_observing),
+                HuntRecipe::Custom => {
+                    this.hit(&mut position, &selection, start_observing, stop_hit)
+                }
             });
             let (landed, measurement) = match attempt {
                 Err(error)
@@ -2068,6 +2070,7 @@ impl HuntRound<'_, '_, '_> {
         position: &mut Position,
         selection: &Selection,
         start_observing: &mut dyn FnMut(),
+        stop_hit: &arbiter::CancelToken,
     ) -> Result<bool, WorkflowFailure> {
         let script = self.get_script("shiny")?.clone();
         let now = self.ctx.now_sec();
@@ -2139,8 +2142,8 @@ impl HuntRound<'_, '_, '_> {
                 Some(&mut || check()),
                 first_input,
                 Some(&mut on_battle),
-                teleport_slot,
-                flash_frames,
+                (teleport_slot, flash_frames),
+                stop_hit,
             )
         } else {
             script.run_hunt_hit(
@@ -2152,8 +2155,8 @@ impl HuntRound<'_, '_, '_> {
                 }),
                 first_input,
                 None,
-                None,
-                flash_frames,
+                (None, flash_frames),
+                stop_hit,
             )
         };
         match result {
@@ -2279,10 +2282,16 @@ impl HuntRound<'_, '_, '_> {
 
     fn with_judgment(
         &mut self,
-        run: impl FnOnce(&mut Self, &mut dyn FnMut()) -> Result<bool, WorkflowFailure>,
+        run: impl FnOnce(
+            &mut Self,
+            &mut dyn FnMut(),
+            &arbiter::CancelToken,
+        ) -> Result<bool, WorkflowFailure>,
     ) -> Result<(bool, Option<Result<f64, WorkflowFailure>>), WorkflowFailure> {
-        if self.frozen.shiny_threshold_sec.unwrap_or(0.0) <= 0.0 {
-            return run(self, &mut || {}).map(|landed| (landed, None));
+        let threshold = self.frozen.shiny_threshold_sec.unwrap_or(0.0);
+        if threshold <= 0.0 {
+            return run(self, &mut || {}, &self.ctx.permit.cancel_token())
+                .map(|landed| (landed, None));
         }
         let ctx = self.ctx;
         let regions = self.runner.frozen.prepared.ocr_regions;
@@ -2298,20 +2307,38 @@ impl HuntRound<'_, '_, '_> {
         thread::scope(|scope| {
             let (tx, rx) = mpsc::channel();
             let observe = &cancelled;
+            let stop_hit = &cancel;
             let monitor = thread::Builder::new()
                 .name("定点判闪".into())
                 .spawn_scoped(scope, move || {
                     rx.recv().ok().map(|start| {
-                        Self::measure_shiny(ctx, regions, judgment, start, script_deadline, observe)
+                        let result = Self::measure_shiny(
+                            ctx,
+                            regions,
+                            judgment,
+                            start,
+                            script_deadline,
+                            observe,
+                        );
+                        // SPEC-11/12：明确未闪按原版结束撞闪副本；未知保护现场，不能等后续按键。
+                        // 达到阈值时保留正常尾段及后续录像。局部停止不取消整轮或下一次撞闪。
+                        if !matches!(result, Ok(interval) if interval >= threshold) {
+                            stop_hit.cancel();
+                        }
+                        result
                     })
                 })
                 .map_err(WorkflowFailure::script)?;
             let mut signal = Some(tx);
-            let landed = run(self, &mut || {
-                if let Some(tx) = signal.take() {
-                    let _ = tx.send(ctx.action_context().now_ms());
-                }
-            })
+            let landed = run(
+                self,
+                &mut || {
+                    if let Some(tx) = signal.take() {
+                        let _ = tx.send(ctx.action_context().now_ms());
+                    }
+                },
+                stop_hit,
+            )
             .and_then(|landed| {
                 if landed {
                     // SPEC-11: 脚本尾段会等动画，普通首段在脚本运行时持续监看，结束后才启用 30 秒期限。
@@ -2441,7 +2468,7 @@ impl HuntRound<'_, '_, '_> {
             .enumerate()
         {
             loop {
-                let frame = cursor.next_with_deadline(action, window_start, || {
+                let cutoff = || {
                     if stage == DialogStage::First
                         && let Some(deadline) = script_deadline
                     {
@@ -2449,7 +2476,13 @@ impl HuntRound<'_, '_, '_> {
                     } else {
                         deadline
                     }
-                })?;
+                };
+                // SPEC-11：共享帧游标允许截止毫秒，判闪要求在满 30 秒前完成识别。
+                // 脚本可能在 OCR 中途结束，两处都要读取最新期限，不能只比较采集时间。
+                let frame = cursor.next_with_deadline(action, window_start, cutoff)?;
+                if action.now_ms() >= cutoff() {
+                    return Err(ActionError::TimedOut.into());
+                }
                 let battle = judgment.battle && stage == DialogStage::Second;
                 let region = if battle {
                     regions.starter_battle
@@ -2480,18 +2513,17 @@ impl HuntRound<'_, '_, '_> {
                     .read_dialog_text(&frame, region)
                     .map_err(WorkflowFailure::script)?;
                 action.check()?;
+                let seen_at = action.now_ms();
+                if seen_at >= cutoff() {
+                    return Err(ActionError::TimedOut.into());
+                }
                 if text.as_deref().is_some_and(|text| {
                     let keywords = judgment.keywords(stage);
                     timing::contains_dialog_keyword(text, keywords)
                 }) {
                     times[i] = frame.captured_at_ms;
                     window_start = frame.captured_at_ms;
-                    // SPEC-11: 尾段脚本仍可能在运行，从首段识别时起算第二段，脚本结束不重置。
-                    let seen_at = if script_deadline.is_some() {
-                        action.now_ms()
-                    } else {
-                        window_start
-                    };
+                    // SPEC-11/26：等待从识别完成起算，间隔仍和手动校准一样按两帧采集时间量测。
                     deadline = seen_at.saturating_add(DIALOG_TIMEOUT_MS);
                     break;
                 }
@@ -3495,7 +3527,14 @@ mod tests {
                 }
             });
             assert_eq!(
-                round.hit(&mut position, &selection, &mut || {}).unwrap(),
+                round
+                    .hit(
+                        &mut position,
+                        &selection,
+                        &mut || {},
+                        &ctx.permit.cancel_token()
+                    )
+                    .unwrap(),
                 expected_ms.is_some()
             );
             assert_eq!(
@@ -3593,7 +3632,14 @@ mod tests {
                         }
                     });
                     assert_eq!(
-                        round.hit(&mut position, &selection, &mut || {}).unwrap(),
+                        round
+                            .hit(
+                                &mut position,
+                                &selection,
+                                &mut || {},
+                                &ctx.permit.cancel_token()
+                            )
+                            .unwrap(),
                         landed,
                         "{pokemon_npc} 只，补偿 {first}/{second}，{elapsed} + {prep} ms"
                     );
@@ -3679,7 +3725,16 @@ mod tests {
                     candidate: test_candidate(&round, seed),
                     trigger: 0,
                 };
-                assert!(round.hit(&mut position, &selection, &mut || {}).unwrap());
+                assert!(
+                    round
+                        .hit(
+                            &mut position,
+                            &selection,
+                            &mut || {},
+                            &ctx.permit.cancel_token()
+                        )
+                        .unwrap()
+                );
                 let expected = match (uses_teleport_slot(u32::from(species)) && enabled, active) {
                     (true, true) => SwitchButton::A,
                     (true, false) => SwitchButton::B,
@@ -4985,7 +5040,16 @@ mod tests {
         h.now
             .advance_by(std::time::Duration::from_secs_f64(late_at + 0.001));
         let fence = h.transport.reports().len();
-        assert!(!round.hit(&mut position, &stale, &mut || {}).unwrap());
+        assert!(
+            !round
+                .hit(
+                    &mut position,
+                    &stale,
+                    &mut || {},
+                    &ctx.permit.cancel_token()
+                )
+                .unwrap()
+        );
         assert_eq!(h.transport.reports().len(), fence);
         let due = time_to_adv_sec(&position.anchor, next).unwrap();
         let mut later = Selection {
@@ -4993,7 +5057,16 @@ mod tests {
             trigger: next,
         };
         later.candidate.adv = next;
-        assert!(round.hit(&mut position, &later, &mut || {}).unwrap());
+        assert!(
+            round
+                .hit(
+                    &mut position,
+                    &later,
+                    &mut || {},
+                    &ctx.permit.cancel_token()
+                )
+                .unwrap()
+        );
         assert!((ctx.now_sec() - due).abs() <= 0.004);
         assert!(
             h.transport.reports()[fence..]
@@ -5034,7 +5107,7 @@ mod tests {
         let key = RoundKey::new(ctx.permit.run_id(), 1);
         let mut round = start_search(&runner, &ctx, &key);
         let error = round
-            .with_judgment(|_, start| {
+            .with_judgment(|_, start, _| {
                 assert!(ready.try_recv().is_err());
                 start();
                 ready
@@ -5069,11 +5142,20 @@ mod tests {
             fn on_log(&self, _: Phase, _: &'static str, _: Option<&RoundKey>, _: String) {}
         }
 
-        for (first, second, measured, stopped_at) in [
-            (35_000, 39_000, Some(4.0), 39_000),
-            (u64::MAX, u64::MAX, None, 50_000),
-            (15_000, 44_000, Some(29.0), 44_000),
-            (15_000, 46_000, None, 45_000),
+        // SPEC-11：画面在期限内到达但推理耗时跨界，不能据此判未闪并离开现场。
+        for (first, second, first_cost, second_cost, measured, stopped_at) in [
+            (35_000, 39_000, 0, 0, Some(4.0), 39_000),
+            (u64::MAX, u64::MAX, 0, 0, None, 50_000),
+            (15_000, 44_000, 0, 0, Some(29.0), 44_000),
+            (15_000, 46_000, 0, 0, None, 45_000),
+            (15_000, 44_990, 0, 9, Some(29.99), 44_999),
+            (15_000, 44_990, 0, 10, None, 45_000),
+            (15_000, 44_990, 0, 20, None, 45_010),
+            (15_000, 45_010, 20, 0, Some(30.01), 45_010),
+            (49_990, 50_009, 9, 0, Some(0.019), 50_009),
+            (49_990, 50_010, 10, 0, None, 50_000),
+            (49_990, 50_020, 20, 0, None, 50_010),
+            (50_000, 50_010, 0, 0, None, 50_000),
         ] {
             let h = Harness::new();
             let hub = Arc::new(LatestFrameHub::new(NonZeroUsize::MIN));
@@ -5108,8 +5190,12 @@ mod tests {
             let engine: Arc<dyn OcrEngine> = Arc::new(MockOcrEngine::new(move |_, _| {
                 let now = clock.now_ms();
                 let text = if now >= second {
+                    clock.advance_by(Duration::from_millis(second_cost));
                     "去吧"
                 } else if now >= first {
+                    if now == first {
+                        clock.advance_by(Duration::from_millis(first_cost));
+                    }
                     "出现了！"
                 } else {
                     ""
@@ -5137,7 +5223,7 @@ mod tests {
             let key = RoundKey::new(ctx.permit.run_id(), 1);
             let mut round = start_search(&runner, &ctx, &key);
             let (_, observed) = round
-                .with_judgment(|_, start| {
+                .with_judgment(|_, start, _| {
                     assert_eq!(h.now.now_ms(), 0);
                     start();
                     on_end.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -5151,6 +5237,142 @@ mod tests {
                 "首段 {first} ms，第二段 {second} ms"
             );
             assert_eq!(h.now.now_ms(), stopped_at);
+        }
+    }
+
+    #[test]
+    fn spec11_only_a_shiny_result_permits_the_rest_of_the_hit_script() {
+        use bdsp_actions::vision_ops::ocr::{MockOcrEngine, OcrEngine, OcrError};
+        use std::{cell::Cell, time::Duration};
+
+        // SPEC-11/12：先等真实 A 按下，再让判闪线程跑完。线程退出时释放唯一发送端，
+        // 因此不靠调度延时猜测第二次写入是否晚于判闪结论。
+        thread_local! {
+            static OBSERVER: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+        }
+        for (result, threshold, keep_tail) in [
+            ("去吧", 1.1, false),
+            ("", 1.1, false),
+            ("故障", 1.1, false),
+            ("去吧", 1.0, true),
+        ] {
+            let h = Harness::new();
+            let hub = Arc::new(LatestFrameHub::new(NonZeroUsize::MIN));
+            let frames: Arc<dyn FrameHub> = hub.clone();
+            let template = h.hub.latest(1).unwrap();
+            let publish = |ms| {
+                let mut frame = (*template).clone();
+                frame.captured_at_ms = ms;
+                frame.frame_seq = ms + 1;
+                frame.frame_id = frame.frame_seq;
+                hub.publish(Arc::new(frame)).unwrap();
+            };
+            publish(0);
+            let (pressed, started) = mpsc::channel();
+            h.transport.observe_reports(move |report| {
+                if report.buttons == [SwitchButton::A] {
+                    pressed.send(()).unwrap();
+                }
+            });
+            let started = Mutex::new(started);
+            let (alive, exited) = mpsc::channel();
+            let alive = Mutex::new(Some(alive));
+            let exited = Mutex::new(Some(exited));
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                if thread::current().name() == Some("定点判闪") {
+                    h.now.advance_by(duration);
+                    if h.now.now_ms() == 1_000 {
+                        publish(1_000);
+                    }
+                } else {
+                    if let Some(exit) = exited.lock().unwrap().take() {
+                        assert_eq!(
+                            exit.recv_timeout(Duration::from_secs(3)),
+                            Err(mpsc::RecvTimeoutError::Disconnected)
+                        );
+                    }
+                    h.now.advance_by(duration);
+                }
+            };
+            let engine: Arc<dyn OcrEngine> = Arc::new(MockOcrEngine::new(move |_, _| {
+                if let Some(alive) = alive.lock().unwrap().take() {
+                    OBSERVER.set(Some(alive));
+                    started
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap();
+                    return Ok(("出现了！".into(), 0.99));
+                }
+                if result == "故障" {
+                    return Err(OcrError::WorkerStopped);
+                }
+                Ok((result.into(), 0.99))
+            }));
+            let mut ctx = h.context(&sleep);
+            ctx.frame_hub = &frames;
+            ctx.ocr = Some(&engine);
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Once,
+            );
+            run.prepared.first_round.shiny_threshold_sec = Some(threshold);
+            run.prepared.ocr_regions.dialog = Some(RectPx {
+                x: 0,
+                y: 0,
+                w: 32,
+                h: 16,
+            });
+            run.prepared.scripts.insert(
+                "shiny".into(),
+                FrozenScript::compile(&ScriptBundle::standalone("hit.txt", "A 32000\nB 1"))
+                    .unwrap(),
+            );
+            let provider = Provider::default();
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let mut round = start_search(&runner, &ctx, &key);
+            let seed = SeedPair64(1, 2);
+            let mut position = Position {
+                seed,
+                anchor: AdvAnchor {
+                    state: seed.into(),
+                    advances: 0,
+                    measured_at_sec: 0.0,
+                    mode: AdvanceMode::Tracking { npc: 0 },
+                },
+            };
+            let selection = Selection {
+                candidate: test_candidate(&round, seed),
+                trigger: 0,
+            };
+            let (landed, observed) = round
+                .with_judgment(|this, start, stop| this.hit(&mut position, &selection, start, stop))
+                .unwrap();
+            assert!(landed);
+            assert_eq!(observed.unwrap().ok(), (result == "去吧").then_some(1.0));
+            let reports = h.transport.reports();
+            let buttons: Vec<_> = reports
+                .iter()
+                .flat_map(|report| report.buttons.iter().copied())
+                .collect();
+            assert_eq!(
+                buttons,
+                if keep_tail {
+                    vec![SwitchButton::A, SwitchButton::B]
+                } else {
+                    vec![SwitchButton::A]
+                },
+                "{result}, {threshold}"
+            );
+            assert_eq!(
+                reports.last().unwrap(),
+                &bdsp_actions::controller_port::SwitchReport::NEUTRAL
+            );
+            assert_eq!(h.now.now_ms() >= 32_000, keep_tail);
+            assert!(!h.controller.output().lease_active);
+            ctx.check().unwrap();
         }
     }
 
@@ -6146,11 +6368,15 @@ mod tests {
         }
 
         // SPEC-19 / SPEC-21: 固定范围、越过触发帧、恰好触发帧及旧战斗时钟均通过真实回放验证。
-        for (limit, first, second, outside, battle_late) in [
-            (1_000_000, 100_000, 900_000, Some(1_050_000), false),
-            (110_000, 109_979, 109_999, None, false),
-            (110_000, 109_979, 109_999, None, true),
-            (110_000, 109_980, 110_000, None, true),
+        // SPEC-11/19：29 秒已跨过相隔 20 帧的旧目标，仍在第二段期限内。
+        // 原夹具的 30 秒正好触发超时，保留它单独检查现场保护与零逃跑输入。
+        for (limit, first, second, outside, inference_sec) in [
+            (1_000_000, 100_000, 900_000, Some(1_050_000), 0),
+            (110_000, 109_979, 109_999, None, 0),
+            (110_000, 109_979, 109_999, None, 29),
+            (110_000, 109_980, 110_000, None, 29),
+            (110_000, 109_979, 109_999, None, 30),
+            (110_000, 109_980, 110_000, None, 30),
         ] {
             let h = Harness::new();
             let video = Arc::new(LatestFrameHub::new(NonZeroUsize::MIN));
@@ -6205,8 +6431,8 @@ mod tests {
                     12 => match dialogs.fetch_add(1, Ordering::Relaxed) {
                         0 | 2 => "出现了！",
                         index => {
-                            if battle_late && index == 1 {
-                                clock.advance_by(Duration::from_secs(30));
+                            if index == 1 {
+                                clock.advance_by(Duration::from_secs(inference_sec));
                             }
                             "去吧"
                         }
@@ -6323,9 +6549,13 @@ mod tests {
                     .collect::<Vec<_>>(),
                 [first, second]
             );
+            let timeout = inference_sec == 30;
             assert!(
-                matches!(&flow, RoundFlow::Next(result) if result.outcome == RoundOutcome::NotShiny),
-                "limit={limit} first={first} second={second} late={battle_late}: {:?}",
+                match &flow {
+                    RoundFlow::Stop(result) => timeout && result.outcome == RoundOutcome::Unknown,
+                    RoundFlow::Next(result) => !timeout && result.outcome == RoundOutcome::NotShiny,
+                },
+                "limit={limit} first={first} second={second} inference={inference_sec}: {:?}",
                 h.sink
                     .0
                     .lock()
@@ -6357,14 +6587,11 @@ mod tests {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            let mut expected = vec![
-                Phase::Search,
-                Phase::Shiny,
-                Phase::Ocr,
-                Phase::Escape,
-                Phase::Correction,
-            ];
-            let second_hit = second >= corrected;
+            let mut expected = vec![Phase::Search, Phase::Shiny, Phase::Ocr];
+            if !timeout {
+                expected.extend([Phase::Escape, Phase::Correction]);
+            }
+            let second_hit = !timeout && second >= corrected;
             if second_hit {
                 expected.extend([Phase::Shiny, Phase::Ocr, Phase::Reverse]);
                 assert!(events.iter().any(|event| matches!(event,
@@ -6382,7 +6609,9 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(
                 fired,
-                if second_hit {
+                if timeout {
+                    vec![SwitchButton::A]
+                } else if second_hit {
                     vec![
                         SwitchButton::A,
                         SwitchButton::B,
@@ -6399,7 +6628,7 @@ mod tests {
             );
             assert_eq!(batch.last_adv, Some(second));
             println!(
-                "上限 {limit}，首帧 {first}，校正 {corrected}，第二候选 {second}，旧时钟迟到 {battle_late} {steps:?} {fired:?}"
+                "上限 {limit}，首帧 {first}，校正 {corrected}，第二候选 {second}，推理 {inference_sec}s {steps:?} {fired:?}"
             );
         }
     }
