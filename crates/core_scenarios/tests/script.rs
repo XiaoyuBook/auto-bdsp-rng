@@ -20,8 +20,8 @@ use bdsp_core_gateway::{
 };
 
 use controller_port::{
-    ControllerError, ManualChannelState, ManualInputChange, ManualInputEdge, MockEasyConTransport,
-    SwitchButton, SwitchReport,
+    ControllerError, HatDir, ManualChannelState, ManualInputChange, ManualInputEdge,
+    MockEasyConTransport, SwitchButton, SwitchReport,
 };
 use ecs_assets::{ImageLabel, ScriptLocation, ScriptRepository};
 use ecs_runtime::{
@@ -278,6 +278,76 @@ fn stopping_during_release_or_resume_prevents_the_next_physical_edge() {
             }
             assert!(!replay.core.controller_port().output().lease_active);
         });
+    }
+}
+
+#[test]
+fn keyboard_hat_recordings_round_trip_through_editor_and_serial() {
+    // SPEC-29/30：从生产手动输入通道录制八方向，回放应按住 100 ms，抬起后 A 不能带方向。
+    for direction in [
+        HatDir::Down,
+        HatDir::Up,
+        HatDir::Left,
+        HatDir::Right,
+        HatDir::DownLeft,
+        HatDir::DownRight,
+        HatDir::UpLeft,
+        HatDir::UpRight,
+    ] {
+        let replay = Replay::new(None);
+        replay.enable_keyboard();
+        let port = replay.core.controller_port();
+        let taps = port.subscribe_manual_tap();
+        let rx = replay.core.subscribe_events();
+        replay.request("scripts.record", json!({"action":"start"}));
+        for (at, hat) in [(0, direction), (100, HatDir::Center)] {
+            replay.clock.advance_to(at);
+            assert!(
+                port.manual_channel()
+                    .submit(ManualInputEdge {
+                        connection_generation: port.output().connection_generation,
+                        edge_seq: next_manual_edge(),
+                        observed_at_ms: at,
+                        change: ManualInputChange::Hat(hat),
+                    })
+                    .unwrap()
+            );
+            taps.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        replay.request("scripts.record", json!({"action":"stop"}));
+        let mut lines: Vec<_> = rx
+            .try_iter()
+            .filter(|e| e.event["type"] == "script.recorded")
+            .flat_map(|e| e.event["lines"].as_array().unwrap().clone())
+            .map(|line| line.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        lines.extend(["WAIT 50".to_owned(), "A DOWN".to_owned(), "A UP".to_owned()]);
+        let fence = replay.serial.reports().len();
+        replay.start_script(&lines.join("\n"));
+        script_state(&rx, |state| state["waitLeftMs"] == 100);
+        replay.clock.advance_to(200);
+        script_state(&rx, |state| state["waitLeftMs"] == 50);
+        replay.clock.advance_to(250);
+        script_state(&rx, |state| state["status"] == "idle");
+        let neutral = SwitchReport::NEUTRAL;
+        assert_eq!(
+            &replay.serial.reports()[fence..],
+            &[
+                neutral.clone(),
+                SwitchReport {
+                    hat: direction,
+                    ..neutral.clone()
+                },
+                neutral.clone(),
+                SwitchReport {
+                    buttons: vec![SwitchButton::A],
+                    ..neutral.clone()
+                },
+                neutral,
+            ],
+            "{direction:?} {lines:?}"
+        );
     }
 }
 

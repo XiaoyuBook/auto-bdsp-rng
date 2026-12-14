@@ -24,6 +24,7 @@ use crate::timing::frame_image;
 pub struct LeaseGamepadSink {
     lease: Arc<ControllerLease>,
     report: SwitchReport,
+    directions: u8,
     report_confirmed: bool,
 }
 
@@ -34,6 +35,7 @@ impl LeaseGamepadSink {
         Self {
             lease: lease.into(),
             report: SwitchReport::NEUTRAL,
+            directions: 0,
             report_confirmed: true,
         }
     }
@@ -44,9 +46,15 @@ impl GamepadSink for LeaseGamepadSink {
         let mut report = self.report.clone();
         match input {
             ScriptInput::Button { key, pressed } => {
-                if let Some(direction) = direction(key) {
-                    // EasyCon 方向帽是单一字段，方向键的 UP 操作总是归中。
-                    report.hat = if *pressed { direction } else { HatDir::Center };
+                if let Some(bits) = ecs_runtime::direction_bits(key) {
+                    // SPEC-29/30：归档 EasyCon 保存四个开关，反向同时按住只在输出时抵消。
+                    // 松开其中一个后另一个仍有效，不能由报文里的中立方向反推按住状态。
+                    if *pressed {
+                        self.directions |= bits;
+                    } else {
+                        self.directions &= !bits;
+                    }
+                    report.hat = direction(self.directions);
                 } else {
                     let button = button(key).ok_or_else(|| {
                         adapter_error("SCRIPT_INPUT", format!("未知手柄按键 {key}"))
@@ -83,6 +91,7 @@ impl GamepadSink for LeaseGamepadSink {
         neutral_result(self.lease.neutral_keep_lease())?;
         // 运行时持有持续输入快照。清除物理状态，恢复才会依次发出原按下边沿。
         self.report = SwitchReport::NEUTRAL;
+        self.directions = 0;
         self.report_confirmed = true;
         Ok(())
     }
@@ -110,18 +119,18 @@ impl GamepadSink for LeaseGamepadSink {
     }
 }
 
-fn direction(key: &str) -> Option<HatDir> {
-    Some(match key {
-        "UP" => HatDir::Up,
-        "UPRIGHT" => HatDir::UpRight,
-        "RIGHT" => HatDir::Right,
-        "DOWNRIGHT" => HatDir::DownRight,
-        "DOWN" => HatDir::Down,
-        "DOWNLEFT" => HatDir::DownLeft,
-        "LEFT" => HatDir::Left,
-        "UPLEFT" => HatDir::UpLeft,
-        _ => return None,
-    })
+fn direction(bits: u8) -> HatDir {
+    match (bits & 3, bits & 12) {
+        (1, 4) => HatDir::UpLeft,
+        (1, 8) => HatDir::UpRight,
+        (2, 4) => HatDir::DownLeft,
+        (2, 8) => HatDir::DownRight,
+        (1, _) => HatDir::Up,
+        (2, _) => HatDir::Down,
+        (_, 4) => HatDir::Left,
+        (_, 8) => HatDir::Right,
+        _ => HatDir::Center,
+    }
 }
 
 fn button(key: &str) -> Option<SwitchButton> {

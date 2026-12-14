@@ -98,6 +98,80 @@ fn label(name: &str, method: i32, content: String) -> ImageLabel {
 }
 
 #[test]
+fn hat_chords_and_partial_releases_survive_pause_without_reviving_a_direction() {
+    // SPEC-29/30：按归档 EasyCon 的四个独立开关求方向。反向互抵，释放斜向清掉两轴，
+    // 即使某一轴之前单独按下也不再保留。等待时暂停、恢复不得复活已松开的方向。
+    use HatDir::*;
+    let keys = [
+        "UP",
+        "UPRIGHT",
+        "RIGHT",
+        "DOWNRIGHT",
+        "DOWN",
+        "DOWNLEFT",
+        "LEFT",
+        "UPLEFT",
+    ];
+    let expected = |a: &str, b: &str, release: &str| {
+        let on = |part: &str| {
+            i32::from((a.contains(part) || b.contains(part)) && !release.contains(part))
+        };
+        let x = on("RIGHT") - on("LEFT");
+        let y = on("DOWN") - on("UP");
+        [
+            [UpLeft, Up, UpRight],
+            [Left, Center, Right],
+            [DownLeft, Down, DownRight],
+        ][(y + 1) as usize][(x + 1) as usize]
+    };
+    let (port, mock) = connected();
+    let hub = CountingHub::empty();
+    let assets = BTreeMap::new();
+    let mut labels = VisionLabelEvaluator::new(&hub, hub.inner.generation(), &assets);
+    for a in keys {
+        for b in keys {
+            let text = format!("{a} DOWN\n{b} 100\nWAIT 1000\nA 1");
+            let program = compile_text("方向.ecs", &text).unwrap();
+            let clock = VirtualClock::default();
+            let mut pad = LeaseGamepadSink::new(port.acquire().unwrap());
+            let mut runtime =
+                ScriptRuntime::new("方向", program, clock.clone(), &mut pad, &mut labels);
+            assert_eq!(runtime.poll(32).unwrap(), ScriptProgress::Waiting(100));
+            assert_eq!(
+                mock.reports().last().unwrap().hat,
+                expected(a, b, ""),
+                "按下 {a}/{b}"
+            );
+            clock.advance(100);
+            assert_eq!(runtime.poll(32).unwrap(), ScriptProgress::Waiting(1000));
+            let remaining = expected(a, b, b);
+            assert_eq!(
+                mock.reports().last().unwrap().hat,
+                remaining,
+                "松开 {a}/{b}"
+            );
+            runtime.pause().unwrap();
+            assert_eq!(mock.reports().last(), Some(&SwitchReport::NEUTRAL));
+            runtime.resume().unwrap();
+            assert_eq!(
+                mock.reports().last().unwrap().hat,
+                remaining,
+                "恢复 {a}/{b}"
+            );
+            clock.advance(1000);
+            assert_eq!(runtime.poll(32).unwrap(), ScriptProgress::Waiting(1));
+            let report = mock.reports().last().unwrap().clone();
+            assert_eq!(report.buttons, [SwitchButton::A]);
+            assert_eq!(report.hat, remaining);
+            clock.advance(1);
+            assert_eq!(runtime.poll(32).unwrap(), ScriptProgress::Finished);
+            assert_eq!(mock.reports().last(), Some(&SwitchReport::NEUTRAL));
+            assert!(!port.output().lease_active);
+        }
+    }
+}
+
+#[test]
 fn pause_during_wait_keeps_lease_and_resume_resends_held_input_in_order() {
     let (port, mock) = connected();
     let mut pad = LeaseGamepadSink::new(port.acquire().unwrap());

@@ -644,6 +644,69 @@ fn removed_amiibo_command_reports_unsupported_at_source() {
 }
 
 #[test]
+fn recorded_hat_edges_replay_in_all_eight_directions() {
+    // SPEC-29/30：录制器输出键名在前，UP/DOWN 同时是方向名和动作，松开后不能误按相反方向。
+    for key in [
+        "UP",
+        "DOWN",
+        "LEFT",
+        "RIGHT",
+        "UPLEFT",
+        "UPRIGHT",
+        "DOWNLEFT",
+        "DOWNRIGHT",
+    ] {
+        for release in [false, true] {
+            let mut recorder = ScriptRecorder::new(0);
+            recorder.record(10, &button(key, true)).unwrap();
+            if release {
+                recorder.record(110, &button(key, false)).unwrap();
+            }
+            let text = recorder.finish(110).unwrap();
+            let program = compile_text("录制.ecs", &text).unwrap();
+            let (events, clock, mut pad, mut labels, _) = fixtures();
+            let mut runtime =
+                ScriptRuntime::new("回放", program, clock.clone(), &mut pad, &mut labels);
+            drain(&mut runtime, &clock).unwrap();
+            assert_eq!(
+                *events.borrow(),
+                [
+                    Event::Input(0, button(key, true)),
+                    Event::Input(100, button(key, false)),
+                    Event::Settled(true, true),
+                ],
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unambiguous_button_prefix_and_suffix_syntax_still_agree() {
+    // SPEC-29：无歧义的前缀兼容写法和录制器后缀均按原键位执行，大小写不影响动作。
+    let (events, clock, mut pad, mut labels, _) = fixtures();
+    let program = compile_text(
+        "方向.ecs",
+        "dOwN Left\nup left\nLeft down\nLEFT up\nDOWN A\nA UP",
+    )
+    .unwrap();
+    let mut runtime = ScriptRuntime::new("兼容", program, clock.clone(), &mut pad, &mut labels);
+    drain(&mut runtime, &clock).unwrap();
+    assert_eq!(
+        *events.borrow(),
+        [
+            Event::Input(0, button("LEFT", true)),
+            Event::Input(0, button("LEFT", false)),
+            Event::Input(0, button("LEFT", true)),
+            Event::Input(0, button("LEFT", false)),
+            Event::Input(0, button("A", true)),
+            Event::Input(0, button("A", false)),
+            Event::Settled(true, true),
+        ]
+    );
+}
+
+#[test]
 fn recording_folds_repeated_input_and_round_trips() {
     let mut recorder = ScriptRecorder::new(10);
     assert_eq!(recorder.record(10, &button("A", true)).unwrap(), ["A DOWN"]);

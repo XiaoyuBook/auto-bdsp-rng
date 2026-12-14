@@ -544,7 +544,32 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
         self.sink
             .apply(&input)
             .map_err(|err| adapter(err, location))?;
-        if let Some(existing) = self.held.iter().position(|old| same_input(old, &input)) {
+        if let ScriptInput::Button { key, pressed } = &input
+            && let Some(bits) = crate::direction_bits(key)
+        {
+            // SPEC-29/30：方向按位生效。新按下的键接管重叠位，松开只留下未涉及的轴。
+            // 例如先按住上，再点右上，抬起右上后不能在继续脚本时重新按上。
+            self.held.retain_mut(|old| {
+                let ScriptInput::Button { key: previous, .. } = old else {
+                    return true;
+                };
+                let Some(held) = crate::direction_bits(previous) else {
+                    return true;
+                };
+                if held & bits == 0 || (*pressed && previous == key) {
+                    return true;
+                }
+                *previous = match held & !bits {
+                    1 => "UP",
+                    2 => "DOWN",
+                    4 => "LEFT",
+                    8 => "RIGHT",
+                    _ => return false,
+                }
+                .into();
+                true
+            });
+        } else if let Some(existing) = self.held.iter().position(|old| same_input(old, &input)) {
             if tracked {
                 self.held[existing] = input;
             } else {

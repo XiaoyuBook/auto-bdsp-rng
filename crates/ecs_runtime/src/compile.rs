@@ -1088,8 +1088,13 @@ impl Unit<'_, '_> {
                     self.stick(addr, loc, key, rest)?;
                 }
             }
-            "DOWN" | "UP" if button_key(&rest.to_ascii_uppercase()).is_some() => {
-                self.button(addr, loc, &rest.to_ascii_uppercase(), key)?
+            // SPEC-29/30：录制和原版均把 UP DOWN 读作按下向上、DOWN UP 读作松开向下。
+            // 只有第二个词不可能是动作时，才兼容 DOWN A、UP LEFT 等前缀写法。
+            "DOWN" | "UP"
+                if let Some(button) = button_key(&rest.to_ascii_uppercase())
+                    && !matches!(button, "DOWN" | "UP") =>
+            {
+                self.button(addr, loc, button, key)?
             }
             key if button_key(key).is_some() => self.button(addr, loc, key, rest)?,
             _ => {

@@ -25,6 +25,22 @@ pub enum ScriptInput {
     Stick { side: StickSide, x: u8, y: u8 },
 }
 
+/// 读出 EasyCon 方向按键的位集（上、下、左、右分别占 1、2、4、8）。其他按键返回 `None`。
+/// SPEC-29/30：串口报文和暂停快照必须用相同的方向位，斜向一次改变两个开关。
+pub fn direction_bits(key: &str) -> Option<u8> {
+    Some(match key {
+        "UP" => 1,
+        "DOWN" => 2,
+        "LEFT" => 4,
+        "RIGHT" => 8,
+        "UPLEFT" => 1 | 4,
+        "UPRIGHT" => 1 | 8,
+        "DOWNLEFT" => 2 | 4,
+        "DOWNRIGHT" => 2 | 8,
+        _ => return None,
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StickSide {
     Left,
