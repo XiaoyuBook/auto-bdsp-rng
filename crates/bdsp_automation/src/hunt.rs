@@ -3719,6 +3719,10 @@ mod tests {
             "IF 0\nB 1\nELSE\n$精灵切换开关 = 0 # 再赋值\n$地下过帧 = 1\nENDIF",
             "FOR 2\n$精灵切换开关 = 0\n$地下过帧 = 1\nNEXT",
             "FUNC 补帧\n$精灵切换开关 = 0\n$地下过帧 = 1\nENDFUNC\nCALL 补帧",
+            // SPEC-05/09：显式正号是 Rust 已接受的十进制写法，函数和循环不能绕过开关覆盖。
+            "$精灵切换开关 = +0\n$地下过帧 = +1",
+            "FOR 2\n$精灵切换开关 = +00\n$地下过帧 = +01\nNEXT",
+            "FUNC 补帧\n$精灵切换开关 = + 0\n$地下过帧 = + 1\nENDFUNC\nCALL 补帧",
         ] {
             let h = Harness::new();
             let sleep = |duration, _: &arbiter::CancelToken| {
@@ -3809,7 +3813,10 @@ mod tests {
         let ctx = h.context(&sleep);
         let text = "IMPORT '库.ecs'\n_目标帧数 = 1\n$精灵切换开关 = 0\n$地下过帧 = 1\n\
             $注释 = '$精灵切换开关 = 0'\n$精灵切换开关 = 0 + 2\n$地下过帧 = -1 + 5\n$地下过帧 += 1\n\
-            IF $精灵切换开关 == 3 AND $地下过帧 == 6 AND $注释 == '$精灵切换开关 = 0'\nA 1\nENDIF\nCALL 库内";
+            IF $精灵切换开关 == 3 AND $地下过帧 == 6 AND $注释 == '$精灵切换开关 = 0'\nA 1\nENDIF\nCALL 库内\n\
+            $精灵切换开关 = +0 + 2\n$地下过帧 = +1 + 5\n\
+            IF $精灵切换开关 == 3 AND $地下过帧 == 5\nX 1\nENDIF\n\
+            $地下过帧 = +0x1\nIF $地下过帧 == 1\nY 1\nENDIF";
         let library = "FUNC 库内\n$精灵切换开关 = 0\n$地下过帧 = 1\nIF $精灵切换开关 == 0 AND $地下过帧 == 1\nB 1\nENDIF\nENDFUNC";
         let mut bundle = ScriptBundle::standalone("入口.ecs", text);
         bundle.libraries.push((
@@ -3824,7 +3831,15 @@ mod tests {
             .iter()
             .flat_map(|report| report.buttons.iter().copied())
             .collect();
-        assert_eq!(presses, [SwitchButton::A, SwitchButton::B]);
+        assert_eq!(
+            presses,
+            [
+                SwitchButton::A,
+                SwitchButton::B,
+                SwitchButton::X,
+                SwitchButton::Y
+            ]
+        );
         assert_eq!(bundle.main.text(), text);
         assert_eq!(bundle.libraries[0].1.text(), library);
     }

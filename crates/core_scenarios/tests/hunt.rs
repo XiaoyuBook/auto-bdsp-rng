@@ -2079,3 +2079,52 @@ fn spec21_hunt_keeps_late_and_overlapping_indices_beyond_the_twentieth_group() {
         replay.shutdown();
     }
 }
+
+#[test]
+fn spec05_post_transition_resets_signed_underground_before_the_first_advance_press() {
+    // SPEC-05：Rust 允许一元正号。出洞后同一个开关不能因为写成 +1 就误走地下脚本。
+    // 实跑 40 眨、过场和 7 眨，确认过场 B 之后只有地面 X，松键归中后再回到校正。
+    for initial in ["+1", "1", "-1", "+ 001"] {
+        let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+        let transition = save_transition(&mut replay, false, json!({}));
+        let text = format!(
+            "_目标帧数=100\n$地下过帧={initial}\nIF $地下过帧 == 0\n X 100\nELSE\n Y 100\nENDIF"
+        );
+        replay.request("scripts.save", json!({"path":"advance.txt","text":text}));
+        let ivs = [31, 22, 31, 25, 27, 31];
+        let setup = full_hunt_config(json!({
+            "target":{"species":491,"groups":[{"ivMin":ivs,"ivMax":ivs,"height":[143,143],"weight":[70,70]}]},
+            "seedConfigId":"config_hunt_replay.json","start":"capture","range":295,"maxWait":1,
+            "transitionConfigId":transition["id"],"transitionReserve":295,
+            "delay":{"strategy":"fixed","base":0,"nextEstimate":0,"window":5},"shinyThresholdSec":0,
+            "scripts":{"transition":"transition.txt","advance":"advance.txt","shiny":"shiny.txt"}
+        }));
+        let payload = json!({"config":setup});
+        let checks = replay.request("hunt.preflight", payload.clone());
+        assert!(
+            checks["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["id"] == "advance" && i["status"] == "ok"),
+            "{initial} {checks}"
+        );
+        replay.request("hunt.start", payload);
+        replay.capture(1, &corpus());
+        assert_eq!(
+            replay.event("target.locked", |_| true)["candidate"]["adv"],
+            295
+        );
+        let end = replay.release_after(replay.capture_fence, |r| r.buttons == [SwitchButton::B]);
+        feed_correction(&mut replay, 7);
+        replay.release_after(end, |r| r.buttons == [SwitchButton::X]);
+        replay.event("phase", |e| e["phase"] == "correction");
+        let buttons: Vec<_> = replay.reports()[replay.capture_fence..]
+            .iter()
+            .flat_map(|r| r.buttons.iter().copied())
+            .collect();
+        assert_eq!(buttons, [SwitchButton::B, SwitchButton::X], "{initial}");
+        replay.core.emergency_stop();
+        replay.shutdown();
+    }
+}

@@ -159,7 +159,7 @@ impl ScriptProgram {
     }
 
     /// 将入口文件中单 `$` 开关各次直接赋值开头的十进制整数换为 `value`。
-    /// `signed` 指原脚本是否匹配负号。名称无效、引用、复合赋值与导入库保持原样。
+    /// 支持 Rust 的显式正号，`signed` 指原脚本是否匹配负号。名称无效、引用、复合赋值与导入库保持原样。
     pub fn replace_entry_local_digits(&mut self, name: &str, value: i32, signed: bool) {
         if !single_dollar(name) {
             return;
@@ -176,6 +176,9 @@ impl ScriptProgram {
             };
             // SPEC-05/09：原版只替换赋值开头的数字。保留右侧其它计算、非数字赋值及调用帧作用域，
             // 直接改副本中的常量，避免替换到注释、字符串或同名的导入库变量。
+            // SPEC-05/09：Rust 接受 +1、+ 01 等十进制初值，出洞或切队首后也要改写。
+            // 一元正号不改变数值，仍只替换第一个数字，保留其余运算和原版负号规则。
+            let rhs = rhs.strip_prefix('+').map_or(rhs, str::trim_start);
             let negative = signed && rhs.starts_with('-');
             let digits = if negative { &rhs[1..] } else { rhs };
             let start = pc - ins.phase;
