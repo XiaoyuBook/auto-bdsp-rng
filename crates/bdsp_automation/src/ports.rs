@@ -296,13 +296,18 @@ impl From<LedgerError> for WorkflowFailure {
 /// 回放可推进单调时钟并发布到期帧。允许提前醒来，并应响应取消。
 pub type AutomationSleeper<'a> = dyn Fn(Duration, &CancelToken) + Send + Sync + 'a;
 
-/// 桌面流程使用的视频采集单调时钟。当前视频端口提供毫秒精度。
+/// 桌面流程使用的视频采集单调时钟。帧时间戳用毫秒，动作边界用同一原点的微秒。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VideoClock;
 
 impl Clock for VideoClock {
     fn now_ms(&self) -> u64 {
         bdsp_actions::video_hub::monotonic_ms()
+    }
+
+    fn now_us(&self) -> u64 {
+        // SPEC-08/14：解释器交接与首键检查使用实际单调读数，避免毫秒取整放行迟到输入。
+        bdsp_actions::video_hub::monotonic_us()
     }
 }
 

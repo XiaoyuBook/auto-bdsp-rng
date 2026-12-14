@@ -21,8 +21,8 @@ use bdsp_actions::{
 };
 use bdsp_automation::{
     ports::{
-        AutomationContext, AutomationSink, NamingResultWire, NamingStatus, WorkflowEvent,
-        WorkflowFailure,
+        AutomationContext, AutomationSink, NamingResultWire, NamingStatus, VideoClock,
+        WorkflowEvent, WorkflowFailure,
     },
     scripts::FrozenScript,
     tid::{TidRunFrozen, TidRunner},
@@ -126,6 +126,8 @@ struct Lag {
     solve_ms: u64,
     before_script_ms: u64,
     first_input_ms: u64,
+    // SPEC-14：指定取名解释器完成准备时距第 64 眨的微秒数，消除采样轮询误差。
+    ready_us: Option<u64>,
 }
 
 struct Events<'a> {
@@ -214,6 +216,13 @@ impl AutomationSink for Events<'_> {
     ) {
         if message == "tid-naming-start" {
             self.naming_started.store(true, Relaxed);
+            if let Some(offset) = self.lag.ready_us {
+                assert!(
+                    self.replay
+                        .clock
+                        .advance_to_us(self.measured_at.load(Relaxed) * 1000 + offset)
+                );
+            }
         }
     }
 }
@@ -659,6 +668,49 @@ fn earliest_pool_match_must_have_nonnegative_trigger() {
                 assert_eq!(result.writes_after_search, 0);
             }
         }
+    }
+}
+
+#[test]
+fn desktop_clock_keeps_submillisecond_time_on_the_video_origin() {
+    // SPEC-08/14：手柄将写入时要复核微秒，不能退回 Clock 缺省的整毫秒乘 1000。
+    // 用两次视频读数夹住同一桌面时钟，不假设宿主调度必须在特定时长内完成。
+    let mut fine = false;
+    for _ in 0..4096 {
+        let before = bdsp_actions::video_hub::monotonic_ms();
+        let us = VideoClock.now_us();
+        let after = bdsp_actions::video_hub::monotonic_ms();
+        assert!((before..=after).contains(&(us / 1000)));
+        fine |= us % 1000 != 0;
+    }
+    assert!(fine, "生产时钟丢失了所有毫秒以下读数");
+}
+
+#[test]
+fn tid_first_input_rejects_the_first_microsecond_after_the_next_blink() {
+    // SPEC-14：归档 Xorshift 的首字 0xdd444c44，低 23 位插值得下一眨 7482802.44801074 μs。
+    // 在同一毫秒内跨过边界，实际串口从一次 A 按下和松开变为零输入。
+    for (us, expected, writes) in [
+        (7_482_802, StopCode::Completed, 2),
+        (7_482_803, StopCode::MissedTrigger, 0),
+        (7_482_900, StopCode::MissedTrigger, 0),
+    ] {
+        let mut settings = config(vec![757060]);
+        settings.range = 0;
+        settings.delay = 0;
+        let result = run(
+            settings,
+            false,
+            &[Capture::Good],
+            Lag {
+                ready_us: Some(us),
+                ..Lag::default()
+            },
+        );
+        assert_eq!(result.report.code, expected, "{us} μs");
+        assert_eq!(result.writes_after_search, writes);
+        assert_eq!(result.naming().actual_adv, u64::from(writes == 0));
+        assert!((result.naming().waited_ms * 1000.0 - us as f64).abs() < 0.001);
     }
 }
 

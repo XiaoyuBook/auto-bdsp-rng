@@ -338,7 +338,7 @@ flowchart TD
 #### B. `TidRunner`（自动刷训练家 ID 工作流）
 
 1. 支持从开局重开测种脚本起步，或直接从捕获 64 次小卡比兽眨眼起步；
-2. 第 64 次闭眼完成测种，以其测量时刻为 `Adv=0` 驱动 `MunchlaxAdvanceCounter`，向界面广播预计命中剩余毫秒 `etaMs` 与滞后诊断指标（`SPEC-14`、`SPEC-23`）。
+2. 第 64 次闭眼完成测种，以其测量时刻为 `Adv=0`。桌面 `VideoClock` 和视频时间戳共用进程单调时钟原点，采集帧保留毫秒时间戳，取名首键、定点及托管复核读取实际微秒。用末眨时刻驱动 `MunchlaxAdvanceCounter`，向界面广播预计命中剩余毫秒 `etaMs` 与滞后诊断指标（`SPEC-14`、`SPEC-23`）。
 3. `TidRunner` 按 `triggerAdv = targetAdv − delay` 调度取名。在启动脚本前以及首条手柄输入完成准备、即将写出时，按同一单调时钟复核实际 Adv。搜索、定时器、脚本准备或首个输入准备结束时已过帧，均记 `missedTrigger`，取名报文为 0，再按轮次策略处理。准点时脚本只启动一次，确认键由脚本发出，随包 `取名.txt` 以 `A DOWN` 起步。默认脚本结束后停机，请玩家核对游戏内 TID。[归档取名入口](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/automation/auto_tid_rng.py#L1087) · [四种迟到回归](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/c2f8a8faed46a3b3faf2b60ba91b19dbf9f46d2e/desktop/tests/tid-service.test.cjs#L185)
 4. **人工核对（`SPEC-24`）**：取名脚本完成后直接结束，由玩家查看训练家卡片。自动 TID 工作流不为取名结果读帧或运行 OCR，旧 `ocrEnabled` 配置和旧 `displayTid` 区域均忽略。
 

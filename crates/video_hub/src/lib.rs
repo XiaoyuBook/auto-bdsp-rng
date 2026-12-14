@@ -60,8 +60,19 @@ impl DeviceMode {
 
 /// 取进程单调时钟读数，单位毫秒。可与 `RawFrame::captured_at_ms` 直接比较。
 pub fn monotonic_ms() -> u64 {
+    monotonic_us() / 1_000
+}
+
+/// 与视频采集同一原点的单调微秒数，超过 `u64` 时饱和。不会改变已采集帧的毫秒时间戳。
+pub fn monotonic_us() -> u64 {
+    // SPEC-08/14：同一毫秒内可能已过选球或取名时机，不能从截断后的采集毫秒反推微秒。
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
-    ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
+    ORIGIN
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_micros()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 
 /// 解码后的内存像素格式。MJPEG 等压缩数据由采集端先解码。
