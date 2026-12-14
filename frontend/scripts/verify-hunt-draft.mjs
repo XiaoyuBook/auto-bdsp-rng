@@ -104,7 +104,25 @@ try {
   await calibrate();
   assert.equal((await back()).config.shinyThresholdSec, 1.44);
   assert.equal(await dirty.count(), 0);
-  console.log('PASS 定点草稿切页、OCR 框选与校准、保存、放弃、Delay 冲突及重预检');
+  // SPEC-03/05/10：按实际焦点顺序修改原版允许的 0、11、6，取消不动草稿，确认后保存并重开。
+  const openCorrection = () => page.getByRole('button', { name: /^上限 / }).click();
+  const dialog = page.getByRole('dialog');
+  const fields = dialog.locator('input');
+  for (const action of ['取消', '确定']) {
+    await openCorrection();
+    await dialog.getByRole('tab', { name: '重测 Seed，留在本轮' }).click();
+    for (const [i, value] of ['0', '11', '6'].entries()) await fields.nth(i).fill(value);
+    await dialog.getByRole('button', { name: action, exact: true }).click();
+    assert.equal(await dirty.count(), action === '取消' ? 0 : 1);
+  }
+  await button('保存配置').click();
+  await dirty.waitFor({ state: 'hidden' });
+  await nav('static');
+  assert.deepEqual((await back()).config.correction, { maxAdv: 0, attempts: 11, onFail: 'reseed', reseedAttempts: 6 });
+  await openCorrection();
+  for (const [i, value] of ['0', '11', '6'].entries()) assert.equal(await fields.nth(i).inputValue(), value);
+  await dialog.getByRole('button', { name: '取消', exact: true }).click();
+  console.log('PASS 定点草稿切页、OCR 框选与校准、保存、放弃、Delay 冲突、校正与补救及重预检');
 } finally {
   await browser.close();
 }

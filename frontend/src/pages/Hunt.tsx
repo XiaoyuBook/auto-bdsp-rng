@@ -776,13 +776,15 @@ function TargetRunCard({ target, matched }: { target: HuntConfig['target']; matc
 function CorrectionModal({ cfg, onChange, onClose }: { cfg: HuntConfig; onChange: (c: Pick<HuntConfig, 'correction' | 'transitionReserve'>) => void; onClose: () => void }) {
   const [c, setC] = useState(cfg.correction);
   const [res, setRes] = useState(cfg.transitionReserve);
+  // SPEC-03/10：沿用原版整数输入范围。旧档可能保留更大的校正上限或 0 次，失焦不能改写这些值。
+  const attemptsRange = (saved: number) => ({ min: Math.min(1, saved), max: Math.max(2_147_483_647, saved) });
   return (
     <Modal title="校正与补救" onClose={onClose} width={480} footer={<><button className="btn ghost" onClick={onClose}>取消</button><button className="btn primary" onClick={() => { onChange({ correction: c, transitionReserve: res }); onClose(); }}>确定</button></>}>
       <div className="col" style={{ gap: 12 }}>
-        <div className="field"><label>校正帧数上限</label><NumInput value={c.maxAdv} min={1} max={1_000_000} step={10000} suffix="帧" onChange={(v) => setC({ ...c, maxAdv: v })} /><span className="hint">本次过帧量不超过此值时校正，超过则完整重测 Seed</span></div>
-        <div className="field"><label>普通校正最多尝试</label><NumInput value={c.attempts} min={1} max={10} suffix="次" onChange={(v) => setC({ ...c, attempts: v })} /></div>
+        <div className="field"><label htmlFor="hunt-correction-limit">校正帧数上限</label><NumInput id="hunt-correction-limit" value={c.maxAdv} min={0} max={Math.max(1_000_000, cfg.correction.maxAdv)} step={10000} suffix="帧" onChange={(v) => setC({ ...c, maxAdv: Math.trunc(v) })} /><span className="hint">普通过帧量超过上限时重测 Seed。过场后需补过帧且超限时直接进入下一轮。</span></div>
+        <div className="field"><label htmlFor="hunt-correction-attempts">普通校正最多尝试</label><NumInput id="hunt-correction-attempts" value={c.attempts} {...attemptsRange(cfg.correction.attempts)} suffix="次" onChange={(v) => setC({ ...c, attempts: Math.trunc(v) })} /></div>
         <div className="field"><label>连续失败后</label><Seg value={c.onFail} onChange={(v) => setC({ ...c, onFail: v })} options={[{ v: 'reseed', l: '重测 Seed，留在本轮' }, { v: 'nextRound', l: '直接进入下一轮' }]} /></div>
-        {c.onFail === 'reseed' && <div className="field"><label>重测 Seed 最多</label><NumInput value={c.reseedAttempts} min={1} max={5} suffix="次" onChange={(v) => setC({ ...c, reseedAttempts: v })} /></div>}
+        {c.onFail === 'reseed' && <div className="field"><label htmlFor="hunt-reseed-attempts">重测 Seed 最多</label><NumInput id="hunt-reseed-attempts" value={c.reseedAttempts} {...attemptsRange(cfg.correction.reseedAttempts)} suffix="次" onChange={(v) => setC({ ...c, reseedAttempts: Math.trunc(v) })} /><span className="hint">本轮只补救一次。连续 5 次测种失败仍会停机。</span></div>}
         <div className="field"><label>过场预留帧数</label><NumInput value={res} min={0} step={10000} suffix="帧" onChange={setRes} /><span className="hint">{huntTransitionHint(res)}</span></div>
       </div>
     </Modal>

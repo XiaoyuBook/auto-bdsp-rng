@@ -4,6 +4,7 @@ import type { BackendEvent, HuntConfig, LoopMode, RoundSummary } from '../contra
 import { SampleBackend } from '../sample/backend';
 import { beginSeedEdit, cancelSeedEdit, connectBackend, getState, missingRequired, navigate, saveSeedEdit, setState, updateSeedEdit } from '../store';
 import { SeedConfigField, SeedEditCard } from '../ui/SeedConfigEditor';
+import { NumInput } from '../ui/common';
 import { OUTCOME } from '../ui/run';
 import { HuntConfigView, HuntPage, HuntRun, TransitionConfigSlot } from './Hunt';
 import { applyHuntDelayUpdates, huntDelayUpdates } from '../lib/hunt';
@@ -90,6 +91,32 @@ async function settle<T>(promise: Promise<T>) {
 function readyHunt(backend: SampleBackend): HuntConfig {
   return { ...backend.hunt, loop: { kind: 'once' }, scripts: { ...backend.hunt.scripts, shiny: '阿尔宙斯.txt', reverse: null } };
 }
+
+// SPEC-03/05/10：实际执行输入控件的失焦提交。既要能输入原版允许的值，也不能只点一下就改写旧档。
+it.each([
+  { original: [900000, 2, 1], edited: [0, 11, 6] },
+  { original: [900000, 2, 1], edited: [1000000, 2147483647, 2147483647] },
+  { original: [1001000, 11, 6], edited: [1001000, 11, 6] },
+  { original: [0, 0, 0], edited: [0, 0, 0] },
+])('校正与补救按原版范围编辑和保留已有值 $edited', ({ original, edited }) => {
+  const cfg = readyHunt(new SampleBackend());
+  cfg.correction = { maxAdv: original[0], attempts: original[1], onFail: 'reseed', reseedAttempts: original[2] };
+  const setCfg = vi.fn();
+  const view = mount(() => HuntConfigView({ cfg, savedConfig: cfg, setCfg, dirty: false, applySaved: vi.fn() }));
+  nodes(view()).find((node) => node.type === 'button' && text(node).startsWith('上限 '))!.props.onClick();
+  const dialog = nodes(view()).find(({ props }) => props.cfg === cfg && props.onClose && props.onChange)!;
+  const render = mount(() => (dialog.type as (props: Node['props']) => ReactNode)(dialog.props));
+  for (const [index, value] of edited.entries()) {
+    const field = nodes(render()).filter(({ type }) => type === NumInput)[index];
+    const control = mount(() => NumInput(field.props as Parameters<typeof NumInput>[0]));
+    const input = () => nodes(control()).find(({ type }) => type === 'input')!.props;
+    if (value !== original[index]) input().onChange({ target: { value: String(value) } });
+    input().onBlur({});
+  }
+  expect(setCfg).not.toHaveBeenCalled();
+  button((render() as Node).props.footer, '确定').props.onClick();
+  expect(setCfg.mock.calls[0][0].correction).toEqual({ maxAdv: edited[0], attempts: edited[1], onFail: 'reseed', reseedAttempts: edited[2] });
+});
 
 // SPEC-15：正式网关只在 why 中返回尺寸差。一个或多个缺项时，具体原因都要出现在对应行。
 it.each(['宽度', '高度'].flatMap((axis) => [true, false].map((more) => ({ axis, more }))))(
