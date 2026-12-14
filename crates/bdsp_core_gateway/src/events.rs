@@ -456,7 +456,8 @@ impl State {
             {
                 self.recorded.clear()
             }
-            "controller.gamepadClosed" => return true,
+            // SPEC-18：每次保活失败都要独立告警，连续两次占锁失败也不能按相同文案去重。
+            "capture.warning" | "controller.gamepadClosed" => return true,
             _ => {}
         }
         let key = match kind {
@@ -466,6 +467,9 @@ impl State {
             "delay.estimate" => format!("delay.estimate.{}.{}", event["species"], event["starter"]),
             "static.progress" => format!("static.progress.{}", event["jobId"]),
             "capture.progress" if event.get("runId").is_some() => "run.capture".into(),
+            // SPEC-15/25：手动采集、校正和试测共用一个交互槽。进度和结果轮替覆盖，
+            // 否则连续在 0 眨停止会吞掉下一次开始和停止，重连也会把旧进度恢复成忙碌。
+            "capture.progress" | "capture.result" => "capture.attempt".into(),
             _ => kind.to_owned(),
         };
         // SPEC-09：闸住冻结前已纳入、或被同桶更高修订覆盖的迟到广播。接收顺序
@@ -524,10 +528,9 @@ impl State {
             "frame",
             "overlay",
             "script.state",
-            "capture.result",
+            "capture.attempt",
             "capture.lastSuccessfulSeed",
             "capture.live",
-            "capture.progress",
             "preflight.hunt",
             "preflight.tid",
             "app.updateStatus",
@@ -589,6 +592,86 @@ impl State {
 mod tests {
     use super::*;
     use table_and_logs::{LogLevel, LogMessage};
+
+    #[test]
+    fn repeated_capture_starts_and_stops_each_advance_the_watermark() {
+        // SPEC-15：首次停在 1/40 时下次停止会与上次同文，停在 0/40 时连下次开始也同文。
+        // 连续三次均应发出开始与停止，同次重复进度仍可合并。
+        let hub = EventHub::new().unwrap();
+        let rx = hub.subscribe();
+        let start = json!({"type":"capture.progress","mode":"seed","done":0,"total":40});
+        let one = json!({"type":"capture.progress","mode":"seed","done":1,"total":40});
+        let stop = json!({"type":"capture.result","mode":"seed","ok":false,"message":"已停止捕获，保留上次成功的 Seed。"});
+        let expected = [&start, &one, &stop, &start, &stop, &start, &stop];
+        for event in expected {
+            hub.emit(event.clone(), 0);
+            hub.emit(event.clone(), 0);
+        }
+        let received: Vec<_> = rx.try_iter().collect();
+        assert_eq!(received.len(), expected.len(), "{received:?}");
+        for (index, (actual, expected)) in received.iter().zip(expected).enumerate() {
+            assert_eq!(&actual.event, expected);
+            assert_eq!(actual.slice_seq, Some(index as u64 + 1));
+        }
+        assert_eq!(hub.watermarks().capture, expected.len() as u64);
+    }
+
+    #[test]
+    fn each_capture_reports_the_same_keepalive_failure() {
+        // SPEC-18：两次测种都拿不到手柄时，每次都要显示保活告警，即使原因和眨次完全相同。
+        let hub = EventHub::new().unwrap();
+        let rx = hub.subscribe();
+        let warning = json!({"type":"capture.warning","mode":"seed","test":false,"blink":null,"message":"保活无法占用控制器"});
+        for _ in 0..2 {
+            hub.emit(
+                json!({"type":"capture.progress","mode":"seed","done":0,"total":40}),
+                0,
+            );
+            hub.emit(warning.clone(), 0);
+            hub.emit(json!({"type":"capture.result","mode":"seed","ok":false}), 0);
+        }
+        assert_eq!(rx.try_iter().filter(|e| e.event == warning).count(), 2);
+    }
+
+    #[test]
+    fn reconnect_replays_only_the_latest_manual_capture_state() {
+        // SPEC-15/25：手动采集和试测共用交互槽。重连只恢复当前进度或终态，
+        // 不能把已完成的任务重放为采集中，也不能清除独立的自动任务、最近成功值和实时走表。
+        let logs = LogHub::new(2);
+        for (mode, total) in [
+            ("seed", 40),
+            ("tid", 64),
+            ("correction", 7),
+            ("correction", 20),
+        ] {
+            for test in [false, true] {
+                let hub = EventHub::new().unwrap();
+                let auto = json!({"type":"capture.progress","runId":"a","round":1,"done":2,"total":40,"mode":"seed"});
+                let recent = json!({"type":"capture.lastSuccessfulSeed","lastSuccessfulSeed":{"seed0":"1","seed1":"2","source":"manual"}});
+                let live = json!({"type":"capture.live","active":false,"adv":17});
+                for independent in [&auto, &recent, &live] {
+                    hub.emit(independent.clone(), 0);
+                }
+                for ok in [true, false] {
+                    for mut event in [
+                        json!({"type":"capture.progress","mode":mode,"done":0,"total":total}),
+                        json!({"type":"capture.progress","mode":mode,"done":total,"total":total}),
+                        json!({"type":"capture.result","mode":mode,"ok":ok}),
+                    ] {
+                        if test {
+                            event["test"] = json!(true);
+                        }
+                        hub.emit(event.clone(), 0);
+                        let snapshot = hub.snapshot(&logs);
+                        assert_eq!(snapshot.events.len(), 4, "{:?}", snapshot.events);
+                        for expected in [&event, &recent, &live, &auto] {
+                            assert!(snapshot.events.contains(expected), "缺少 {expected}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn reconnect_only_replays_estimates_from_this_run_after_the_frozen_round() {

@@ -844,6 +844,56 @@ fn transition_probe_uses_the_saved_correction_mode_and_advanced_settings() {
 }
 
 #[test]
+fn consecutive_manual_capture_stops_match_live_events_and_reconnect() {
+    // SPEC-15：在同一网关先停于 1/40，再连续两次停于 0/40。每次都应收到零进度和停止，
+    // 重连状态须与 capture.state 相同。用清空识别框确认已收尾，避免拿待验结果自身作同步点。
+    let fixture = Fixture::new(MockOcrEngine::fixed("", 0.99));
+    saved_seed(&fixture, "normal", 0, false);
+    let rx = fixture.core.subscribe_events();
+    let overlays = fixture.core.subscribe_events();
+    for done in [1, 0, 0] {
+        let at = fixture.clock.now_ms() + 1;
+        publish_gray(&fixture, at, 2, 2, &OPEN_EYE);
+        fixture.request(
+            "capture.start",
+            json!({"seedConfigId":SEED_CONFIG_ID,"mode":"seed"}),
+        );
+        wait_eye(&overlays, false);
+        if done == 1 {
+            publish_eye(&fixture, at + 2507, true);
+            wait_event(&overlays, |e| {
+                e["type"] == "capture.progress" && e["done"] == 1
+            });
+        }
+        fixture.request("capture.stop", json!({}));
+        wait_event(&overlays, |e| {
+            e["type"] == "overlay" && e["overlay"] == json!({})
+        });
+        let state = fixture.request("capture.state", json!({}));
+        assert_eq!(state["attempt"]["status"], "stopped");
+        assert_eq!(state["attempt"]["done"], done);
+        let events: Vec<_> = rx
+            .try_iter()
+            .filter(|e| e.slice == Some(bdsp_core_gateway::GatewaySlice::Capture))
+            .collect();
+        assert_eq!(events.len(), done + 2, "{events:?}");
+        assert_eq!(events[0].event["done"], 0);
+        let stopped = events.last().unwrap();
+        assert_eq!(stopped.event["type"], "capture.result");
+        assert_eq!(stopped.event["message"], state["attempt"]["message"]);
+        let snapshot = fixture.core.snapshot_bundle();
+        assert_eq!(Some(snapshot.watermarks.capture), stopped.slice_seq);
+        assert!(snapshot.events.contains(&stopped.event));
+        assert!(
+            !snapshot
+                .events
+                .iter()
+                .any(|e| e["type"] == "capture.progress")
+        );
+    }
+}
+
+#[test]
 fn manual_and_probe_capture_emit_live_eye_overlay_and_clear_on_stop() {
     // SPEC-15: 手动测种与配置试测均须实时推送眼睛框与 Project_Xs 双态置信度，并在结束时清空。
     for test in [false, true] {
