@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::rc::Rc;
 
 use ecs_assets::{ScriptBundle, ScriptLocation, import_path, strip_comment};
 
 use crate::{
     StickSide,
     expr::{self, Expr, Value},
+    runtime::{append_value, index_value, length_value, slice_value},
 };
 
 /// 编译、运行、适配器或热改错误。`location` 的行号从 1 起算，`code` 可用于分类。
@@ -116,6 +118,250 @@ impl ScriptProgram {
     /// 静态出现过的标签名，供自动任务预检使用。手动运行可能不会执行到这些标签。
     pub fn label_references(&self) -> &BTreeSet<String> {
         &self.labels
+    }
+
+    /// 查询入口主流程中能接收整数覆盖的 `_` 参数或单 `$` 局部初值，返回去注释后的原始表达式。
+    /// 不执行脚本或读设备。缺声明、只读参数重复写入或初值类型不符均返回 `None`。
+    pub fn integer_initializer(&self, name: &str) -> Option<&str> {
+        if !name.starts_with(['_', '$']) || name.starts_with("$$") {
+            return None;
+        }
+        // SPEC-05/09：从编译后的赋值反查初值依赖，只检查相关声明，不探跑按键、循环或函数体。
+        let mut needed = BTreeSet::from([name]);
+        let mut assignments = Vec::new();
+        for (pc, ins) in self.code.iter().enumerate().rev() {
+            let Op::Set(key) = &ins.op else { continue };
+            if !needed.contains(key.as_str()) {
+                continue;
+            }
+            if ins.address.len() > 2 && head(self.signatures.get(&ins.address[..2])?).0 == "FUNC" {
+                continue;
+            }
+            let mut literal = true;
+            for input in self.code.get(pc.checked_sub(ins.phase)?..pc)? {
+                if let Op::Read(key) = &input.op {
+                    literal = false;
+                    needed.insert(key.as_str());
+                }
+            }
+            assignments.push((ins, literal));
+        }
+        let mut vars = BTreeMap::new();
+        let mut initializer = None;
+        for (ins, literal) in assignments.into_iter().rev() {
+            let (key, op, rhs) = assignment(self.signatures.get(&ins.address)?)?;
+            let mut value = self.initial_value(expr::parse(rhs).ok()?, &vars, literal)?;
+            if op != "=" {
+                let previous = vars
+                    .get(key)
+                    .cloned()
+                    .unwrap_or(Initial::Known(Value::Int(0)));
+                value = previous.binary(op.trim_end_matches('='), value, false)?;
+            }
+            if let Some(old) = vars.get(key)
+                && (key.starts_with('_') || !value.same_type(old))
+            {
+                // SPEC-05/09：只读参数在分支中再次赋值也可能终止任务。单 `$` 开关允许后续同型写入。
+                return None;
+            }
+            if key == name {
+                if !value.integer() {
+                    return None;
+                }
+                if initializer.is_none() {
+                    // SPEC-05/09：函数和分支可能不执行，导入库则会先消耗初值，必须由入口主流程声明。
+                    if ins.address.len() != 2 || ins.address[0] + 1 != self.units.len() || op != "="
+                    {
+                        return None;
+                    }
+                    initializer = Some(rhs);
+                }
+            }
+            vars.insert(key, value);
+        }
+        initializer
+    }
+
+    // SPEC-05：沿用 ECS 表达式树和运行时的纯运算。动态整数只检查类型，不伪造时间或标签分值。
+    fn initial_value(
+        &self,
+        expr: Expr,
+        vars: &BTreeMap<&str, Initial>,
+        literal: bool,
+    ) -> Option<Initial> {
+        use Initial::{Array, DynamicInt, Known, Text};
+        let evaluate = |e| self.initial_value(e, vars, literal);
+        let array = |v: Initial| if literal { v } else { v.shape() };
+        Some(match expr {
+            Expr::Value(v) => Known(v),
+            Expr::Read(key) if key.starts_with('@') || key.eq_ignore_ascii_case("$$TIME") => {
+                DynamicInt
+            }
+            Expr::Read(key) => vars
+                .get(key.as_str())
+                .cloned()
+                .unwrap_or(Known(Value::Int(0))),
+            Expr::Unary(op, value) => match evaluate(*value)? {
+                Known(v) => Known(expr::unary(&op, v).ok()?),
+                DynamicInt if op != "not" => DynamicInt,
+                _ => return None,
+            },
+            Expr::Binary(op, a, b) => evaluate(*a)?.binary(&op, evaluate(*b)?, literal)?,
+            Expr::Array(items) => items
+                .into_iter()
+                .try_fold(array(Known(Value::Array(Vec::new()))), |a, e| {
+                    a.append(evaluate(e)?)
+                })?,
+            Expr::Index(v, index) => {
+                let index = evaluate(*index)?;
+                if !index.integer() {
+                    return None;
+                }
+                match (evaluate(*v)?, index) {
+                    (Known(v), Known(i)) => Known(index_value(v, i.int().ok()?).ok()?),
+                    (v, _) => match v.shape() {
+                        Array(Some(element)) => (*element).clone(),
+                        Text => Text,
+                        _ => return None,
+                    },
+                }
+            }
+            Expr::Slice(v, start, end) => {
+                let bound =
+                    |b: Option<Box<Expr>>| b.map_or(Some(Known(Value::Void)), |e| evaluate(*e));
+                let (v, a, b) = (evaluate(*v)?, bound(start)?, bound(end)?);
+                if ![&a, &b]
+                    .into_iter()
+                    .all(|i| i.integer() || matches!(i, Known(Value::Void)))
+                {
+                    return None;
+                }
+                match (v, a, b) {
+                    (Known(v), Known(a), Known(b)) => Known(slice_value(v, a, b).ok()?),
+                    (v, _, _) => match v.shape() {
+                        collection @ (Text | Array(_)) => collection,
+                        _ => return None,
+                    },
+                }
+            }
+            Expr::Call(name, args) => {
+                let mut args = args.into_iter();
+                match name.to_ascii_uppercase().as_str() {
+                    "LEN" => match evaluate(args.next()?)? {
+                        Known(v) => Known(length_value(&v).ok()?),
+                        Text | Array(_) => DynamicInt,
+                        _ => return None,
+                    },
+                    "APPEND" => array(evaluate(args.next()?)?).append(evaluate(args.next()?)?)?,
+                    "RAND" => {
+                        if let Some(arg) = args.next()
+                            && !evaluate(arg)?.integer()
+                        {
+                            return None;
+                        }
+                        DynamicInt
+                    }
+                    "TIME" => DynamicInt,
+                    _ if self
+                        .functions
+                        .get(&name)
+                        .is_some_and(|f| f.returns == "INT") =>
+                    {
+                        DynamicInt
+                    }
+                    _ => return None,
+                }
+            }
+        })
+    }
+}
+
+#[derive(Clone)]
+enum Initial {
+    Known(Value),
+    DynamicInt,
+    Text,
+    Array(Option<Rc<Initial>>),
+}
+
+impl Initial {
+    // SPEC-05：集合跨变量拼接时只传类型，不展开复制内容。单条常量表达式仍由解释器按真实值取下标。
+    fn shape(self) -> Self {
+        match self {
+            Self::Known(Value::Text(_)) => Self::Text,
+            Self::Known(Value::Array(items)) => Self::Array(
+                items
+                    .into_iter()
+                    .next()
+                    .map(|v| Rc::new(Self::Known(v).shape())),
+            ),
+            Self::Known(Value::Int(_)) => Self::DynamicInt,
+            other => other,
+        }
+    }
+
+    fn integer(&self) -> bool {
+        matches!(self, Self::Known(Value::Int(_)) | Self::DynamicInt)
+    }
+
+    fn same_type(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Text | Self::Known(Value::Text(_)),
+                Self::Text | Self::Known(Value::Text(_)),
+            )
+            | (
+                Self::Array(_) | Self::Known(Value::Array(_)),
+                Self::Array(_) | Self::Known(Value::Array(_)),
+            ) => true,
+            (Self::Known(a), Self::Known(b)) => {
+                std::mem::discriminant(a) == std::mem::discriminant(b)
+            }
+            _ => self.integer() && other.integer(),
+        }
+    }
+
+    fn append(self, item: Self) -> Option<Self> {
+        let (array, item) = match (self, item) {
+            (Self::Known(a), Self::Known(v)) => return Some(Self::Known(append_value(a, v).ok()?)),
+            pair => pair,
+        };
+        match array.shape() {
+            Self::Array(None) => Some(Self::Array(Some(Rc::new(item.shape())))),
+            Self::Array(Some(first)) if first.same_type(&item) => Some(Self::Array(Some(first))),
+            _ => None,
+        }
+    }
+
+    fn binary(self, op: &str, right: Self, literal: bool) -> Option<Self> {
+        // SPEC-05：短路和比较结果为布尔值，动态除数不能当成常量零拒绝，但常量除零必然失败。
+        if matches!(op, "and" | "or") {
+            return None;
+        }
+        let operand = |v: Self| match v {
+            Self::Known(Value::Array(_) | Value::Text(_))
+                if !literal && matches!(op, "+" | "&") =>
+            {
+                v.shape()
+            }
+            _ => v,
+        };
+        match (operand(self), operand(right)) {
+            (Self::Known(a), Self::Known(b)) => Some(Self::Known(expr::binary(op, a, b).ok()?)),
+            // SPEC-05：预检只需知道 LEN 可产生整数，反复自拼接不能按 2 的幂次分配内存。
+            (Self::Text, Self::Text) if op == "+" => Some(Self::Text),
+            (Self::Text, _) | (_, Self::Text) if op == "&" => Some(Self::Text),
+            (Self::Array(a), Self::Array(b)) if op == "+" => Some(Self::Array(a.or(b))),
+            (_, Self::Known(Value::Int(0))) if matches!(op, "/" | "\\" | "%") => None,
+            (a, b)
+                if a.integer()
+                    && b.integer()
+                    && !matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=") =>
+            {
+                Some(Self::DynamicInt)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -982,4 +1228,31 @@ fn valid_type(name: &str, allow_void: bool) -> bool {
         name.strip_suffix("[]").unwrap_or(name),
         "INT" | "DOUBLE" | "BOOL" | "STRING" | "PTR"
     ) || (allow_void && name == "VOID")
+}
+
+#[test]
+fn integer_preflight_does_not_materialize_concatenations() {
+    // SPEC-05：仅用八次自拼接，验证预检不会真的展开集合作为初值。没有任何设备或大内存请求。
+    for literal in ["'a'", "[1]"] {
+        let script = format!(
+            "$值 = {literal}\n{}_目标帧数 = LEN($值)",
+            "$值 = $值 + $值\n".repeat(8)
+        );
+        let program = compile_text("入口.ecs", &script).unwrap();
+        assert_eq!(program.integer_initializer("_目标帧数"), Some("LEN($值)"));
+        let mut vars = BTreeMap::new();
+        for source in std::iter::once(literal).chain(std::iter::repeat_n("$值 + $值", 8)) {
+            let value = program
+                .initial_value(expr::parse(source).unwrap(), &vars, source == literal)
+                .unwrap();
+            vars.insert("$值", value);
+        }
+        assert!(
+            !matches!(
+                vars["$值"],
+                Initial::Known(Value::Text(_) | Value::Array(_))
+            ),
+            "{literal}"
+        );
+    }
 }

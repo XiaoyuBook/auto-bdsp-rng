@@ -887,23 +887,10 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
                     (x % (bound as u64)) as i32
                 })
             }
-            "LEN" => Value::Int(match &args[0] {
-                Value::Text(v) => v.chars().count(),
-                Value::Array(v) => v.len(),
-                _ => return Err(script("LEN 需要字符串或数组".into())),
-            } as i32),
+            "LEN" => length_value(&args[0]).map_err(script)?,
             "APPEND" => {
                 let value = args.pop().expect("已验证参数数量");
-                let Value::Array(mut values) = args.pop().expect("已验证参数数量") else {
-                    return Err(script("APPEND 需要数组".into()));
-                };
-                if values.first().is_some_and(|first| {
-                    std::mem::discriminant(first) != std::mem::discriminant(&value)
-                }) {
-                    return Err(script("APPEND 元素类型与数组不符".into()));
-                }
-                values.push(value);
-                Value::Array(values)
+                append_value(args.pop().expect("已验证参数数量"), value).map_err(script)?
             }
             "BEEP" => {
                 let freq = args[0].int().map_err(script)?;
@@ -1037,7 +1024,30 @@ fn declared(value: Value, kind: &str) -> Result<Value, String> {
     }
 }
 
-fn index_value(value: Value, index: i32) -> Result<Value, String> {
+// SPEC-05：预检和运行共用无副作用的数组、索引及长度运算，越界或类型错误必须一致。
+pub(crate) fn length_value(value: &Value) -> Result<Value, String> {
+    Ok(Value::Int(match value {
+        Value::Text(v) => v.chars().count(),
+        Value::Array(v) => v.len(),
+        _ => return Err("LEN 需要字符串或数组".into()),
+    } as i32))
+}
+
+pub(crate) fn append_value(array: Value, value: Value) -> Result<Value, String> {
+    let Value::Array(mut values) = array else {
+        return Err("APPEND 需要数组".into());
+    };
+    if values
+        .first()
+        .is_some_and(|first| std::mem::discriminant(first) != std::mem::discriminant(&value))
+    {
+        return Err("APPEND 元素类型与数组不符".into());
+    }
+    values.push(value);
+    Ok(Value::Array(values))
+}
+
+pub(crate) fn index_value(value: Value, index: i32) -> Result<Value, String> {
     let index = usize::try_from(index).map_err(|_| "索引超出范围")?;
     match value {
         Value::Array(mut v) if index < v.len() => Ok(v.remove(index)),
@@ -1050,7 +1060,7 @@ fn index_value(value: Value, index: i32) -> Result<Value, String> {
     }
 }
 
-fn slice_value(value: Value, start: Value, end: Value) -> Result<Value, String> {
+pub(crate) fn slice_value(value: Value, start: Value, end: Value) -> Result<Value, String> {
     let offset = |v: Value, default: usize| match v {
         Value::Void => Ok(default),
         v => v

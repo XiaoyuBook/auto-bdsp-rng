@@ -12,7 +12,7 @@ use arbiter::{
 };
 use bdsp_actions::{
     blink::{BlinkCaptureConfig, BlinkEntryMode, EyeTemplate},
-    controller_port::{ControllerPort, MockEasyConTransport},
+    controller_port::{ControllerPort, HatDir, MockEasyConTransport, SwitchButton},
     video_hub::{
         CaptureSource, FrameHub, LatestFrameHub, RawFrame, VideoError,
         synthetic::{Fault, SyntheticSource},
@@ -23,7 +23,7 @@ use bdsp_automation::{
     ports::{AutomationContext, AutomationSink, WorkflowEvent},
     preflight::{
         DeviceGeneration, HuntPreflight, PreflightDevices, PreflightRequest, TemplateReadiness,
-        TidPreflight, hunt_preflight, prepare_tid, tid_preflight,
+        TidPreflight, hunt_preflight, prepare_hunt, prepare_tid, tid_preflight,
     },
     scripts::{FrozenScript, FrozenScripts},
 };
@@ -33,7 +33,7 @@ use bdsp_config_store::{
 };
 use bdsp_ledger::{Phase, RoundKey, RunLedger, StopCode};
 use bdsp_rng::species::GameVersion;
-use ecs_runtime::{AdapterError, ScriptBundle};
+use ecs_runtime::{AdapterError, ScriptBundle, ScriptValue};
 use serde_json::json;
 
 const GEN: DeviceGeneration = DeviceGeneration {
@@ -247,6 +247,105 @@ impl FrameHub for CountingHub {
     fn latest(&self, generation: u64) -> Result<Arc<RawFrame>, VideoError> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.inner.latest(generation)
+    }
+}
+
+#[test]
+fn advance_integer_declarations_match_the_executed_controller_inputs() {
+    let controller = ControllerPort::new();
+    let transport = MockEasyConTransport::new();
+    let controller_gen = controller
+        .connect_with("COM17", Box::new(transport.clone()))
+        .unwrap();
+    let hub: Arc<dyn FrameHub> = Arc::new(LatestFrameHub::new(NonZeroUsize::MIN));
+    let now = Arc::new(VirtualClock::default());
+    let clock: Arc<dyn Clock> = now.clone();
+    let sleeper = |duration: Duration, _: &CancelToken| {
+        now.advance_by(duration);
+    };
+    let config = HuntConfig::normalize(json!({
+        "start":"capture", "target":{"species":483,"groups":[{}]}, "shinyThresholdSec":0,
+        "scripts":{"advance":"advance.txt","shiny":"shiny.txt"}
+    }))
+    .unwrap();
+    let template = template();
+    // SPEC-05：每个脚本独立冻结，分别用预留量、预留量加一页及两页验证真正发出的方向键。
+    for (text, reserve, extra_hats) in [
+        (include_str!("../../../script/神奥图鉴过帧.txt"), 400, 0),
+        (include_str!("../../../script/bdsp过帧.txt"), 300, 1),
+        (include_str!("../../../script/bdsp过帧(优化）.txt"), 300, 2),
+        (
+            "$基准 = 0x10\n_目标帧数 = ($基准 + 1) * 2 # 初始值\nA _目标帧数",
+            100,
+            0,
+        ),
+    ] {
+        let advance = script(text);
+        let scripts = FrozenScripts::from([
+            ("advance".into(), advance.clone()),
+            ("shiny".into(), script("A 1")),
+        ]);
+        let checks = HuntPreflight {
+            request: &PreflightRequest::default(),
+            devices: devices(),
+            config: &config,
+            version: GameVersion::Bd,
+            template: Some(TemplateReadiness {
+                kind: SeedKind::Normal,
+                template: &template,
+                capture: CAPTURE,
+            }),
+            transition_template: None,
+            scripts: &scripts,
+            estimated_delay: Some(0),
+            delay_update_issue: None,
+            existing_seed: None,
+        };
+        let slot = AutomationRunSlot::default();
+        let admission = prepare_hunt(&checks, &slot, StopPlan::default());
+        let permit = admission
+            .admission
+            .unwrap_or_else(|_| panic!("{:?}", admission.items));
+        let ctx = AutomationContext {
+            permit: &permit,
+            slot: &slot,
+            clock: &clock,
+            wall_now_ms: &|| 1_000,
+            frame_hub: &hub,
+            video_generation: &|| GEN.video,
+            expected_video_gen: GEN.video,
+            controller: &controller,
+            expected_controller_gen: controller_gen,
+            ocr: None,
+            ledger: &RunLedger::new(),
+            sink: &Sink::default(),
+            sleeper: Some(&sleeper),
+        };
+        for pages in [0, 1, 2] {
+            let frames = reserve + pages * 180;
+            let before = transport.reports().len();
+            let start = now.now_ms();
+            advance
+                .run_with_parameters(&ctx, [("_目标帧数".into(), ScriptValue::Int(frames))])
+                .unwrap();
+            let reports = transport.reports();
+            let sent = &reports[before..];
+            if reserve == 100 {
+                assert_eq!(now.now_ms() - start, frames as u64);
+                assert!(sent.iter().any(|r| r.buttons == [SwitchButton::A]));
+            } else {
+                let hats = sent
+                    .iter()
+                    .filter(|r| matches!(r.hat, HatDir::Right | HatDir::Left))
+                    .count();
+                assert_eq!(
+                    hats,
+                    pages as usize + extra_hats,
+                    "预留 {reserve}，注入 {frames}"
+                );
+            }
+        }
+        ctx.abort_run(StopCode::UserStopped);
     }
 }
 

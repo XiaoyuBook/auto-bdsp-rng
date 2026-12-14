@@ -379,7 +379,10 @@ fn hunt_checker<'a>(config: &HuntConfig) -> ReadinessChecker<HuntPreflight<'a>> 
                 )),
                 None => Some("最大等待已覆盖搜索上限，可原地等待".into()),
                 Some(script) if !script.has_advance_parameter => {
-                    Some(format!("过帧脚本缺少必需参数 {ADVANCE_PARAMETER}"))
+                    // SPEC-05：字符串和重复赋值同样无法接收整数覆盖，不能提示玩家只补一个同名参数。
+                    Some(format!(
+                        "过帧脚本须在主流程中声明一次可注入的整数参数 {ADVANCE_PARAMETER}"
+                    ))
                 }
                 Some(script)
                     if sync_enabled(ctx.config)

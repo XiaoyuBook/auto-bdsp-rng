@@ -70,13 +70,17 @@ impl FrozenScript {
                 return Err(WorkflowFailure::script(format!("脚本缺少标签 {label}")));
             }
         }
-        // SPEC-05 / SPEC-09: 检查可覆盖的声明而非参数引用，避免选入无推进参数的脚本。
-        let parameters = bundle.main.parameters();
-        let has_advance_parameter = parameters.iter().any(|p| p.name == ADVANCE_PARAMETER);
-        let has_integer_teleport_parameter = parameters
-            .iter()
-            .any(|p| p.name == TELEPORT_PARAMETER && p.value.parse::<i32>().is_ok());
-        let has_switch_local = has_switch_initializer(text);
+        // SPEC-05：神奥图鉴先声明局部变量。自动任务按编译后的主流程检查可注入整数，
+        // 编辑器仍只展示文件顶部可编辑的参数，不能据此判断执行副本能否接受推进量。
+        let has_advance_parameter = program.integer_initializer(ADVANCE_PARAMETER).is_some();
+        // SPEC-09：原版切换开关和游走瞬移槽要求固定数字，不能把引用或函数内赋值当作开关。
+        let fixed_integer = |name| {
+            program
+                .integer_initializer(name)
+                .is_some_and(|rhs| rhs.parse::<i32>().is_ok())
+        };
+        let has_integer_teleport_parameter = fixed_integer(TELEPORT_PARAMETER);
+        let has_switch_local = fixed_integer(SWITCH_LOCAL);
         Ok(Self {
             program: Arc::new(program),
             labels: Arc::new(bundle.labels.clone()),
@@ -264,27 +268,6 @@ impl FrozenScript {
             }
         }
     }
-}
-
-fn has_switch_initializer(text: &str) -> bool {
-    let mut in_function = false;
-    for line in text.lines() {
-        let code = line.split('#').next().unwrap_or_default().trim();
-        match code.split_whitespace().next() {
-            Some(token) if token.eq_ignore_ascii_case("FUNC") => in_function = true,
-            Some(token) if token.eq_ignore_ascii_case("ENDFUNC") => in_function = false,
-            _ if !in_function => {
-                if let Some((name, value)) = code.split_once('=')
-                    && name.trim() == SWITCH_LOCAL
-                {
-                    // SPEC-09: 原版改写过帧脚本中的数字开关，不能把函数内引用当作队首动作。
-                    return value.trim().parse::<i32>().is_ok();
-                }
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 fn fixed_wait_frames(text: &str) -> Result<Option<u64>, WorkflowFailure> {

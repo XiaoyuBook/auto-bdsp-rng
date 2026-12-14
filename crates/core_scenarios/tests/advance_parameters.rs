@@ -1,0 +1,113 @@
+//! SPEC-05/09：通过实际脚本仓库、预检和启动入口核对本轮可注入的整数声明。
+
+#[allow(dead_code)]
+#[path = "hunt/replay.rs"]
+mod replay;
+
+use replay::{Replay, full_hunt_config};
+use serde_json::json;
+
+#[test]
+fn rejects_invalid_advance_before_any_controller_input() {
+    let replay = Replay::new(|_, _, _| String::new(), |_| {});
+    let config = full_hunt_config(json!({
+        "target":{"species":483,"groups":[{}]}, "seedConfigId":"config_hunt_replay.json",
+        "start":"script", "range":60, "maxWait":60, "shinyThresholdSec":0,
+        "scripts":{"seed":"seed.txt", "advance":"advance.txt", "shiny":"shiny.txt"}
+    }));
+    // SPEC-05：即使无需过帧，已选脚本也必须在测种脚本首键之前通过声明和类型检查。
+    for text in [
+        "_目标帧数 = \"100\"",
+        "_目标帧数 = 100.0",
+        "_目标帧数 = true",
+        "_目标帧数 = [100]",
+        "_目标帧数 = 1 / 0",
+        "_目标帧数 = 1\n_目标帧数 = 2",
+        "_目标帧数 = 1\n_目标帧数 += 1",
+        "_目标帧数 = 1\n_目标帧数 = \"2\"",
+        "$初值 = \"100\"\n_目标帧数 = $初值",
+        "FUNC 未调用\n_目标帧数 = 100\nENDFUNC",
+        "IF 0\n_目标帧数 = 100\nENDIF",
+        "# _目标帧数 = 100",
+        "# _目标帧数 = 100\nA 1",
+        "WAIT _目标帧数",
+        "A 1",
+    ] {
+        replay.request("scripts.save", json!({"path":"advance.txt","text":text}));
+        let before = replay.reports().len();
+        let payload = json!({"config":config});
+        let checks = replay.request("hunt.preflight", payload.clone());
+        let item = checks["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "advance")
+            .unwrap();
+        assert_eq!(item["status"], "missing", "{text}: {item}");
+        let error = replay.core.request("hunt.start", payload).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("PREFLIGHT_BLOCKED"), "{text}");
+        assert!(
+            error.message.contains("过帧脚本") && error.message.contains("_目标帧数"),
+            "{text}: {error:?}"
+        );
+        assert_eq!(replay.reports().len(), before, "{text}");
+    }
+    replay.shutdown();
+}
+
+#[test]
+fn sync_injection_requires_real_main_script_initializers() {
+    let replay = Replay::new(|_, _, _| String::new(), |_| {});
+    let mut config = full_hunt_config(json!({
+        "target":{"species":481,"groups":[{"height":[1,255]}]}, "seedConfigId":"config_hunt_replay.json",
+        "start":"capture", "syncMode":"noSync", "syncNature":"固执", "shinyThresholdSec":0,
+        "scripts":{"advance":"advance.txt", "shiny":"shiny.txt"}
+    }));
+    // SPEC-09：局部变量可以排在参数前。仅位于未调用函数或未进入分支中的赋值不能触发切表。
+    for (switch, teleport, expected) in [
+        (
+            "$精灵切换开关 = 0",
+            "$标记 = 1\n_瞬移精灵槽位 = 1",
+            ["ok", "ok"],
+        ),
+        (
+            "IF 0\n$精灵切换开关 = 0\nENDIF",
+            "_瞬移精灵槽位 = 1",
+            ["missing", "ok"],
+        ),
+        (
+            "$精灵切换开关 = 0\n$精灵切换开关 = false",
+            "_瞬移精灵槽位 = 1\n_瞬移精灵槽位 = 2",
+            ["missing", "missing"],
+        ),
+        (
+            "FUNC 未调用\n$精灵切换开关 = 0\nENDFUNC",
+            "_瞬移精灵槽位 = \"2\"",
+            ["missing", "missing"],
+        ),
+    ] {
+        replay.request(
+            "scripts.save",
+            json!({"path":"advance.txt","text":format!("_目标帧数 = 1\n{switch}")}),
+        );
+        replay.request("scripts.save", json!({"path":"shiny.txt","text":teleport}));
+        for mode in ["sync", "noSync", "off"] {
+            config["syncMode"] = json!(mode);
+            let checks = replay.request("hunt.preflight", json!({"config":config}));
+            for (id, status) in ["advance", "shiny"].into_iter().zip(expected) {
+                let item = checks["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["id"] == id)
+                    .unwrap();
+                assert_eq!(
+                    item["status"],
+                    if mode == "off" { "ok" } else { status },
+                    "{mode} {switch} {teleport}: {item}"
+                );
+            }
+        }
+    }
+    replay.shutdown();
+}

@@ -3,8 +3,8 @@ use std::{cell::RefCell, fs, path::Path, rc::Rc};
 use ecs_assets::{ScriptBundle, ScriptLocation, TextDocument};
 use ecs_runtime::{
     AdapterError, GamepadSink, LabelEvaluator, RuntimeClock, ScriptInput, ScriptOutput,
-    ScriptProgress, ScriptRecorder, ScriptRuntime, ScriptStatus, StickSide, VirtualClock,
-    compile_bundle, compile_text,
+    ScriptProgress, ScriptRecorder, ScriptRuntime, ScriptStatus, ScriptValue, StickSide,
+    VirtualClock, compile_bundle, compile_text,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -96,6 +96,87 @@ fn drain(
         }
     }
     panic!("超出测试执行预算 {:?}", runtime.state().position);
+}
+
+#[test]
+fn integer_initializers_agree_with_execution_without_changing_editor_parameters() {
+    // SPEC-05：合法表达式使用与运行时相同的类型和算术规则。编辑器依旧只看到文件顶部的参数。
+    for (body, valid) in [
+        ("_目标帧数 = -0x10", true),
+        ("_目标帧数 = (+1 + 2) / 3", true),
+        ("$页 = [1, 2]\n_目标帧数 = $页[1]", true),
+        ("$页 = APPEND([1], RAND(10))\n_目标帧数 = $页[0:2][1]", true),
+        ("$字 = 'a#b'\n_目标帧数 = LEN($字)", true),
+        ("_目标帧数 = @图标 + $$TIME", true),
+        ("_目标帧数 = raNd() + RAND(-1)", true),
+        ("_目标帧数 = RAND(100) + TIME()", true),
+        (
+            "FUNC 分母: INT\nRETURN 2\nENDFUNC\n_目标帧数 = 4 / 分母()",
+            true,
+        ),
+        ("_目标帧数 = RAND('100')", false),
+        ("_目标帧数 = RAND(1.5)", false),
+        ("_目标帧数 = RAND(1) / 0", false),
+        ("_目标帧数 = [@图标, 1][0]", true),
+        ("_目标帧数 = [1, '字符串'][0]", false),
+        ("_目标帧数 = [1][2]", false),
+        ("_目标帧数 = ([1] + ['错'])[1]", false),
+        ("_目标帧数 = ([1] + ['错'])[0]", true),
+        ("_目标帧数 = 1 / LEN('')", false),
+        ("_目标帧数 = 1 / LEN([])", false),
+        ("$空 = ''\n_目标帧数 = 1 / LEN($空)", false),
+        ("fUnC 本地\n_目标帧数 = 'x'\neNdfuNc\n_目标帧数 = 2", true),
+        ("_目标帧数 = 1 + 2.0", false),
+        ("$值 = 'x'\n$值 = 1\n_目标帧数 = $值", false),
+        ("_目标帧数 = 1\n_目标帧数 += 1", false),
+        ("_目标帧数 = 1\nIF 1\n_目标帧数 = 2\nENDIF", false),
+    ] {
+        let text = format!("$标记 = 0\n{body}\nA _目标帧数");
+        let bundle = ScriptBundle::standalone("入口.ecs", &text);
+        assert!(bundle.main.parameters().is_empty());
+        let program = compile_bundle(&bundle).unwrap();
+        let accepted = program.integer_initializer("_目标帧数").is_some();
+        let (events, clock, mut pad, mut labels, _) = fixtures();
+        labels.1 = Some(95);
+        let mut runtime = ScriptRuntime::new("预检", program, clock.clone(), &mut pad, &mut labels)
+            .with_parameter_overrides([("_目标帧数".into(), ScriptValue::Int(37))]);
+        assert_eq!(drain(&mut runtime, &clock).is_ok(), valid, "{body}");
+        assert_eq!(
+            events
+                .borrow()
+                .contains(&Event::Input(37, button("A", false))),
+            valid,
+            "{body}"
+        );
+        assert_eq!(accepted, valid, "{body}");
+    }
+}
+
+#[test]
+fn only_main_initializers_can_receive_task_overrides() {
+    // SPEC-05/09：导入库和入口共用主帧，库内同名赋值会抢占初值。局部开关允许后续整数改写。
+    for (library, accepted) in [("$标记 = 0", true), ("_目标帧数 = 1", false)] {
+        let mut bundle = ScriptBundle::standalone(
+            "入口.ecs",
+            "IMPORT '库.ecs'\n_目标帧数 = 0\n$精灵切换开关 = 0\n$精灵切换开关 += 1\nA $精灵切换开关",
+        );
+        bundle
+            .libraries
+            .push(("lib/库.ecs".into(), TextDocument::new(library)));
+        let program = compile_bundle(&bundle).unwrap();
+        assert_eq!(program.integer_initializer("_目标帧数").is_some(), accepted);
+        assert_eq!(program.integer_initializer("$精灵切换开关"), Some("0"));
+        let (events, clock, mut pad, mut labels, _) = fixtures();
+        let mut runtime = ScriptRuntime::new("预检", program, clock.clone(), &mut pad, &mut labels)
+            .with_local_initializer("$精灵切换开关", ScriptValue::Int(1));
+        assert_eq!(drain(&mut runtime, &clock).is_ok(), accepted);
+        assert_eq!(
+            events
+                .borrow()
+                .contains(&Event::Input(2, button("A", false))),
+            accepted
+        );
+    }
 }
 
 #[test]
