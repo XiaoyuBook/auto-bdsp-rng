@@ -91,6 +91,34 @@ function readyHunt(backend: SampleBackend): HuntConfig {
   return { ...backend.hunt, loop: { kind: 'once' }, scripts: { ...backend.hunt.scripts, shiny: '阿尔宙斯.txt', reverse: null } };
 }
 
+// SPEC-15：正式网关只在 why 中返回尺寸差。一个或多个缺项时，具体原因都要出现在对应行。
+it.each(['宽度', '高度'].flatMap((axis) => [true, false].map((more) => ({ axis, more }))))(
+  '启动检查显示模板$axis超出 1 像素，同时缺少脚本 $more', async ({ axis, more }) => {
+    const backend = new SampleBackend();
+    disconnect = connectBackend(backend);
+    setState(() => ({ connected: true, seedConfigs: backend.seedConfigs }));
+    const cfg = readyHunt(backend);
+    const why = `眼睛模板${axis} 16 像素大于识别区域${axis} 15 像素`;
+    const checks: ReturnType<SampleBackend['huntPreflight']> = [
+      { id: 'seedConfig', label: 'Seed 配置', group: 'seed', required: true, status: 'missing', why,
+        fix: { kind: 'editSeedConfig', configId: cfg.seedConfigId } },
+      { id: 'video', label: '画面', group: 'device', required: true, status: 'ok', why: '视频未就绪或已经换代' },
+    ];
+    if (more) checks.push({ id: 'shiny', label: '撞闪脚本', group: 'script', required: true, status: 'missing', why: '需要脚本', detail: '脚本第一行无效' });
+    vi.spyOn(backend, 'huntPreflight').mockReturnValue(checks);
+    const view = mount(() => HuntConfigView({ cfg, savedConfig: cfg, dirty: false, setCfg: vi.fn(), applySaved: vi.fn() }));
+    view();
+    await vi.advanceTimersByTimeAsync(300);
+    const tree = view();
+    const panel = find(tree, 'preflight');
+    expect(text(panel)).toContain(why);
+    expect(text(panel)).not.toContain('视频未就绪');
+    if (more) expect(text(panel)).toContain('脚本第一行无效');
+    expect(text(find(tree, 'blocker'))).not.toContain(why);
+    expect(nodes(panel).find((node) => node.props['data-fix'] === 'seedConfig')?.props.children).toBe('去补齐');
+    expect(find(tree, 'start').props.disabled).toBe(true);
+  });
+
 // SPEC-03/19：回放网关报脚本失效时的补齐动作。预检行与唯一阻塞项均须定位到折叠区内的同一个槽。
 it.each(['transition', 'escape'] as const)('从两个入口重复补齐折叠的 %s 脚本', async (slot) => {
   const backend = new SampleBackend();

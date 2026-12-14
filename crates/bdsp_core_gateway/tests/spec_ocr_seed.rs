@@ -568,6 +568,57 @@ fn hunt_search_uses_the_trainer_profile_frozen_at_admission() {
 }
 
 #[test]
+fn automatic_preflight_reports_both_template_edges_in_the_missing_item() {
+    // SPEC-15：与两个启动页共用 16 对 15 的反例，缺少其它脚本时也要保留准确的像素差和编辑入口。
+    for (task, kind) in [("hunt", "normal"), ("tid", "tid")] {
+        let fixture = Fixture::new(MockOcrEngine::fixed("", 0.99));
+        let mock = mock_controller(&fixture);
+        let before = mock.reports();
+        let rect = json!({"x":0,"y":0,"w":16,"h":16});
+        let pixels = std::array::from_fn::<_, 256, _>(|i| ((i + i / 16) % 2 * 255) as u8);
+        publish_gray(&fixture, 1, 16, 16, &pixels);
+        let draft = fixture.request(
+            "config.captureTemplate",
+            json!({
+                "configId":SEED_CONFIG_ID,"rect":rect,"frameId":1
+            }),
+        );
+        let mut seed = fixture.request(
+            "config.saveSeed",
+            json!({
+                "mode":"create","templateDraftId":draft["draftId"],
+                "config":{"id":SEED_CONFIG_ID,"kind":kind,"roi":rect,"threshold":0.9,"npc":0}
+            }),
+        );
+        let mut cfg = fixture.request(&format!("{task}.getConfig"), json!({}));
+        cfg["seedConfigId"] = json!(SEED_CONFIG_ID);
+        cfg["start"] = json!("capture");
+        for (dimension, axis) in [("w", "宽度"), ("h", "高度")] {
+            seed["roi"] = rect.clone();
+            seed["roi"][dimension] = json!(15);
+            fixture.request("config.saveSeed", json!({"mode":"update","config":seed}));
+            let reply = fixture.request(&format!("{task}.preflight"), json!({"config":cfg}));
+            let item = reply["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["id"] == "seedConfig")
+                .unwrap();
+            assert_eq!(item["status"], "missing", "{reply}");
+            assert!(
+                item["why"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("眼睛模板{axis} 16 像素大于识别区域{axis} 15 像素")),
+                "{item}"
+            );
+            assert_eq!(item["fix"]["kind"], "editSeedConfig");
+            assert_eq!(mock.reports(), before);
+        }
+    }
+}
+
+#[test]
 fn manual_capture_and_probe_validate_both_template_edges_before_any_input() {
     let fixture = Fixture::new(MockOcrEngine::fixed("", 0.99));
     let mock = mock_controller(&fixture);

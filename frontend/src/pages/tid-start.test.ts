@@ -1,6 +1,6 @@
 import { Children, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { Commands, TidConfig } from '../contract/types';
+import type { Commands, PreflightItem, TidConfig } from '../contract/types';
 import type { AppState, TaskView } from '../store';
 import { TidPage } from './Tid';
 
@@ -164,3 +164,36 @@ it.each(['任务', '轮次', '锁定帧'])('SPEC-22 切换%s首帧隐藏旧号�
   expect(request).toHaveBeenCalledTimes(before);
   expect(target()).toBe('000123');
 });
+
+it.each(['宽度', '高度'].flatMap((axis) => [true, false].map((scriptMissing) => ({ axis, scriptMissing }))))(
+  'SPEC-15 启动条件直接显示模板$axis超出 1 像素的原因，脚本同时缺失 $scriptMissing', async ({ axis, scriptMissing }) => {
+    vi.useFakeTimers();
+    vi.stubGlobal('window', { setTimeout });
+    const why = `眼睛模板${axis} 16 像素大于识别区域${axis} 15 像素`;
+    const items: PreflightItem[] = [
+      { id: 'seedConfig', label: 'TID Seed 配置', group: 'seed', required: true, status: 'missing', why },
+      { id: 'video', label: '视频源', group: 'device', required: true, status: 'ok', why: '视频未就绪或已经换代' },
+    ];
+    if (scriptMissing) items.push({ id: 'tidNaming', label: '取名脚本', group: 'script', required: true, status: 'missing',
+      why: '必须选择取名脚本', detail: '脚本第一行无效' });
+    const config: TidConfig = { targets: [1], seedConfigId: 'id.json', range: 0, delay: 0,
+      start: 'capture', loop: { kind: 'once' }, scripts: { naming: 'naming.ecs' } };
+    request.mockImplementation(async (command, payload) => command === 'tid.getConfig' ? config
+      : { requestId: payload.requestId, configRevision: payload.configRevision, items });
+    const pageSlots: Slot[] = [], viewSlots: Slot[] = [];
+    const page = () => render(pageSlots, TidPage);
+    page();
+    await vi.advanceTimersByTimeAsync(0);
+    const { type, props } = page();
+    const view = () => render(viewSlots, () => (type as (p: Element['props']) => ReactNode)(props));
+    view();
+    await vi.advanceTimersByTimeAsync(150);
+    const tree = nodes(view());
+    const details = tree.filter((node) => node.props.className === 'check')
+      .map((row) => nodes(row).find((node) => node.type === 'small')!.props);
+    expect(details[0]).toMatchObject({ children: why, title: why, className: 'issue' });
+    expect(details[1].children).toBeUndefined();
+    if (scriptMissing) expect(details[2]).toMatchObject({ children: '脚本第一行无效', title: '脚本第一行无效', className: 'issue' });
+    expect(tree.find((node) => node.props['data-testid'] === 'tid-start')?.props.disabled).toBe(true);
+  },
+);

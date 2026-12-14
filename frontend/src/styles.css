@@ -355,6 +355,8 @@ table.tbl { border-collapse: separate; border-spacing: 0; width: 100%; font-size
 .check .ic { flex: none; margin-top: 2px; }
 .check .t { flex: 1; min-width: 0; }
 .check .t small { display: block; color: var(--tx-3); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* SPEC-15：窄侧栏也要读到比较双方的像素数和脚本失败位置。 */
+.check .t small.issue { white-space: normal; overflow-wrap: anywhere; }
 .blocker { border-radius: var(--r-2); background: var(--warn-bg); border: 1px solid rgba(242, 163, 58, 0.4); padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
 .blocker b { color: #ffc678; font-weight: 500; }
 

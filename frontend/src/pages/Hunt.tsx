@@ -504,7 +504,8 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
                   <span className="ic">{p.status === 'ok' ? <I.check s={14} className="good-t" /> : p.status === 'warn' || !p.required ? <I.info s={14} className="dim" /> : <I.warn s={14} className="warn-t" />}</span>
                   <span className="t">
                     {p.label}{!p.required && <span className="dim">（可选）</span>}
-                    <small title={p.detail}>{p.detail}</small>
+                    {/* SPEC-15：网关把模板与识别框的像素差写在 why，多项缺失也要逐行给出原因。 */}
+                    <small className={p.status === 'missing' ? 'issue' : undefined} title={p.detail ?? (p.status === 'missing' ? p.why : undefined)}>{p.detail ?? (p.status === 'missing' ? p.why : undefined)}</small>
                   </span>
                   {p.status !== 'ok' && (p.fix || p.id === 'transitionConfig') && <button className={'btn xs ' + (p.required ? 'fix' : 'ghost')} onClick={() => fixItem(p)} data-fix={p.id}>{p.required ? '去补齐' : '设置'}</button>}
                 </div>
@@ -513,7 +514,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
             {miss.length > 0 && (
               <div className="blocker" data-testid="blocker">
                 <b>{miss.length === 1 ? `还差 1 项：${miss[0].label}` : `还差 ${miss.length} 项`}</b>
-                {miss.length === 1 && miss[0].why && <span className="dim" style={{ fontSize: 12 }}>{miss[0].why}</span>}
+                {miss.length === 1 && miss[0].detail && miss[0].why && miss[0].why !== miss[0].detail && <span className="dim" style={{ fontSize: 12 }}>{miss[0].why}</span>}
                 {miss.length === 1 && (miss[0].fix || miss[0].id === 'transitionConfig') && <button className="btn fix sm" onClick={() => fixItem(miss[0])} data-testid="blocker-fix">补齐 {miss[0].label}</button>}
               </div>
             )}

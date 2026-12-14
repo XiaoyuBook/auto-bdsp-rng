@@ -247,7 +247,8 @@ function TidConfigView({ cfg, setCfg, tabs, submit, saving, dirty, onStarted }: 
               {preflight.map((p) => (
                 <div className="check" key={p.id}>
                   <span className="ic">{p.status === 'ok' ? <I.check s={14} className="good-t" /> : <I.warn s={14} className="warn-t" />}</span>
-                  <span className="t">{p.label}<small>{p.detail}</small></span>
+                  {/* SPEC-15：模板与识别框的具体像素差只在 why 中，缺项须直接展示，同时保留脚本解析详情。 */}
+                  <span className="t">{p.label}<small className={p.status === 'missing' ? 'issue' : undefined} title={p.detail ?? (p.status === 'missing' ? p.why : undefined)}>{p.detail ?? (p.status === 'missing' ? p.why : undefined)}</small></span>
                   {p.status !== 'ok' && p.fix && <button className="btn xs fix" onClick={() => requestFix(p.fix!)}>去补齐</button>}
                 </div>
               ))}
