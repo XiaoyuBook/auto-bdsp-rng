@@ -941,7 +941,6 @@ impl HuntRound<'_, '_, '_> {
         let mut after_adv = None;
         let mut escaped = false;
         let mut passed_transition = false;
-        let mut corrected_noisy = self.phase == Phase::Correction;
         let mut had_reachable = false;
         let mut missed_before_hit = false;
         let mut search_kind = SearchSnapshotKind::Initial;
@@ -1053,7 +1052,6 @@ impl HuntRound<'_, '_, '_> {
                                     search_kind = SearchSnapshotKind::Reseed;
                                 }
                                 position = next;
-                                corrected_noisy = false;
                                 continue;
                             }
                             return Ok(missed("过帧后未能重新测种"));
@@ -1074,13 +1072,14 @@ impl HuntRound<'_, '_, '_> {
                 AdvancePlan::Restart => {
                     return Ok(missed("过场后需补过帧量超过重测阈值，结束本轮"));
                 }
+                // SPEC-03/10：原地补救和逃跑后重测即使得到同一 Seed，40 眨也只会给出线性起点。
+                // 以当前锚点为准，只有成功的噪声校正才能提供撞闪所需的 Timeline。
                 AdvancePlan::Wait
                     if run.recipe == HuntRecipe::Custom
-                        && !corrected_noisy
                         && template.one_pk_npc
+                        && matches!(position.anchor.mode, AdvanceMode::Tracking { .. })
                         && run.config.correction.attempts > 0 =>
                 {
-                    // SPEC-03: 野生宝可梦会推帧，40 眨起点不足以定位撞闪时钟。
                     Some(self.relocate(
                         position.seed,
                         current,
@@ -1092,7 +1091,6 @@ impl HuntRound<'_, '_, '_> {
                 AdvancePlan::Wait => None,
             };
             if let Some(relocated) = relocation {
-                corrected_noisy = true;
                 if let Some(next) = relocated {
                     // SPEC-21: 校正只重置当前推进锚点，同一颗 Seed 继续使用原表。
                     position = next;
@@ -1188,7 +1186,6 @@ impl HuntRound<'_, '_, '_> {
                 } else {
                     return Ok(missed("逃跑后未能校正推进"));
                 }
-                corrected_noisy = true;
                 continue;
             }
             let (protection, confirmed_by_reverse) = self.reverse(&position, &selection)?;
@@ -3338,12 +3335,17 @@ mod tests {
 
     #[test]
     fn spec31_original_final_adjust_and_fixed_wait_boundaries() {
+        // SPEC-07/31：只剩 2、3 帧仍可正常等待，6 帧下限仅用于缩短已声明的正闪帧。
         for (remaining, declared, expected) in [
             (0, None, FinalTiming::Wait),
+            (2, None, FinalTiming::Wait),
+            (3, None, FinalTiming::Wait),
             (9, None, FinalTiming::Wait),
             (0, Some(0), FinalTiming::Missed),
             (9, Some(0), FinalTiming::Calibrate),
             (0, Some(60), FinalTiming::Missed),
+            (2, Some(60), FinalTiming::Missed),
+            (3, Some(60), FinalTiming::Missed),
             (5, Some(60), FinalTiming::Missed),
             (6, Some(60), FinalTiming::Adjust(5)),
             (9, Some(60), FinalTiming::Adjust(8)),

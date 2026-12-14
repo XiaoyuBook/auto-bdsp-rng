@@ -113,7 +113,9 @@ struct HuntRequest {
 
 #[derive(Deserialize)]
 struct TidRequest {
-    config: TidConfig,
+    // SPEC-22/24：保留原始字段，防止空配置先被 Serde 补成默认目标池和脚本。
+    #[serde(default)]
+    config: Value,
     #[serde(flatten)]
     correlation: Correlation,
 }
@@ -222,16 +224,28 @@ impl CoreGateway {
             "hunt.preflight" => self.hunt_preflight_route(decode_hunt(payload)?, false),
             "hunt.start" => self.hunt_preflight_route(decode_hunt(payload)?, true),
             "tid.getConfig" => encode(self.config.tid().map_err(error)?),
-            "tid.saveConfig" => {
+            "tid.saveConfig" | "tid.preflight" | "tid.start" => {
+                // SPEC-22/24：在同一编辑锁内判断是否首次建档，三个入口共用全量草稿检查。
                 let _edit = self.automation.edit.lock().unwrap();
                 let request: TidRequest = decode(payload)?;
-                ConfigStore::new(&self.config_dir)
-                    .save_tid(request.config)
-                    .map_err(error)?;
-                Ok(Value::Null)
+                let config = self
+                    .config
+                    .tid_from_request(request.config)
+                    .map_err(|err| {
+                        GatewayError::coded(
+                            "CONFIG_INVALID",
+                            format!("TID 配置提交失败，原配置未修改。{err}"),
+                        )
+                    })?;
+                if command == "tid.saveConfig" {
+                    ConfigStore::new(&self.config_dir)
+                        .save_tid(config)
+                        .map_err(error)?;
+                    Ok(Value::Null)
+                } else {
+                    self.tid_preflight_route(config, request.correlation, command == "tid.start")
+                }
             }
-            "tid.preflight" => self.tid_preflight_route(decode(payload)?, false),
-            "tid.start" => self.tid_preflight_route(decode(payload)?, true),
             "task.stop" => {
                 let id = payload
                     .get("runId")
@@ -745,11 +759,15 @@ impl CoreGateway {
         }
     }
 
-    fn tid_preflight_route(&self, payload: TidRequest, start: bool) -> Result<Value, GatewayError> {
-        let _edit = self.automation.edit.lock().unwrap();
-        let config = payload.config;
+    // SPEC-22：调用方在预检和启动落盘期间持有编辑锁，配置已经完成结构校验。
+    fn tid_preflight_route(
+        &self,
+        config: TidConfig,
+        correlation: Correlation,
+        start: bool,
+    ) -> Result<Value, GatewayError> {
         let devices = self.automation_devices();
-        let request = payload.correlation.request(devices.generation);
+        let request = correlation.request(devices.generation);
         let seed = self.freeze_seed(&config.seed_config_id).ok();
         let (mut scripts, failures) = self.freeze_scripts(&config.scripts);
         // SPEC-24: 启动时只冻结 64 眨测种与取名资产，结果由玩家核对。

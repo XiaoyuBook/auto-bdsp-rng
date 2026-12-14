@@ -627,6 +627,8 @@ fn failed_seed_test_logs_the_observation_used_by_the_solver() {
 fn hunt_config(start: &str, loop_kind: &str) -> Value {
     let mut config =
         serde_json::to_value(bdsp_config_store::configs::HuntConfig::default()).unwrap();
+    // SPEC-05：首眨和连续采集失败回放不跑过帧脚本，直接等待整个搜索区间。
+    config["maxWait"] = config["range"].clone();
     for (key, value) in json!({"seedConfigId":CONFIG, "start":start, "loop":{"kind":loop_kind},
         "shinyThresholdSec":0, "scripts":{"seed":"重开.txt","shiny":"撞帧.txt"}
     })

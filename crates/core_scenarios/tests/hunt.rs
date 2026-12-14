@@ -50,6 +50,100 @@ fn invalid_selected_advance_is_rejected_before_any_button() {
 }
 
 #[test]
+fn missing_advance_requires_wait_covering_the_whole_search() {
+    // SPEC-05：原反例为上限 60、最大等待 50，锁定 59 后才发现没有过帧脚本。
+    // 预检与启动必须在采集和保活之前拒绝，等于搜索上限就能原地等到目标。
+    for wait in [50, 59, 60, 61] {
+        let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+        let samples = corpus();
+        let mut setup = config(vec![exact(&rows(golden_seed(&samples))[60])]);
+        setup["range"] = json!(60);
+        setup["maxWait"] = json!(wait);
+        setup["scripts"] = json!({"shiny":"shiny.txt"});
+        let payload = json!({"config":setup});
+        let before = replay.reports().len();
+        let check = replay.request("hunt.preflight", payload.clone());
+        let item = check["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == "advance")
+            .unwrap();
+        assert_eq!(item["required"], wait < 60, "{item}");
+        if wait < 60 {
+            assert_eq!(item["status"], "missing");
+            let error = replay.core.request("hunt.start", payload).unwrap_err();
+            assert_eq!(error.code.as_deref(), Some("PREFLIGHT_BLOCKED"));
+            assert!(error.message.contains("最大等待") && error.message.contains("搜索上限"));
+            assert_eq!(replay.reports().len(), before);
+        } else {
+            replay.request("hunt.start", payload);
+            replay.capture(1, &samples);
+            replay.event("phase", |e| e["phase"] == "waitTrigger");
+            replay.core.emergency_stop();
+        }
+        replay.shutdown();
+    }
+}
+
+#[test]
+fn noisy_correction_is_required_again_after_successful_rescue() {
+    // SPEC-03/10：普通模板开启 1 PK NPC，模拟校正超时、原地补救又测得同一 Seed。
+    // 40 眨只提供线性起点，不能继承先前的校正状态或直接按线性时钟撞闪。
+    for attempts in [1, 2] {
+        let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+        let samples = corpus();
+        let mut setup = config(vec![exact(&rows(golden_seed(&samples))[60])]);
+        setup["loop"] = json!({"kind":"once"});
+        setup["scripts"] = json!({"shiny":"shiny.txt"});
+        setup["correction"]["attempts"] = json!(attempts);
+        setup["correction"]["onFail"] = json!("reseed");
+        let list = replay.request("config.listSeed", json!({}));
+        let mut template = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == setup["seedConfigId"])
+            .unwrap()
+            .clone();
+        template["onePkNpc"] = json!(true);
+        template["advanced"]["pokemonNpc"] = json!(1);
+        replay.request(
+            "config.saveSeed",
+            json!({"mode":"update","config":template}),
+        );
+        replay.request("hunt.start", json!({"config":setup}));
+        for _ in 0..2 {
+            replay.capture(1, &samples);
+            let phase = replay.event("phase", |e| {
+                matches!(
+                    e["phase"].as_str(),
+                    Some("correction" | "waitTrigger" | "shiny")
+                )
+            });
+            assert_eq!(phase["phase"], "correction");
+            // SPEC-10：同一阶段连续超时时网关会合并相同的 0/20，按每次实际进入等待推进时钟。
+            replay.event("capture.progress", |e| e["total"] == 20 && e["done"] == 0);
+            for _ in 0..attempts {
+                replay.clock.tick_to(replay.clock.now_ms() + 600_001);
+            }
+        }
+        // SPEC-10：补救只给一次，第二次耗尽不得再开启第三次 40 眨。
+        assert_eq!(
+            replay.event("run.stopped", |_| true)["report"]["code"],
+            "missedTrigger"
+        );
+        assert!(
+            !replay
+                .reports()
+                .iter()
+                .any(|r| r.buttons == [SwitchButton::A])
+        );
+        replay.shutdown();
+    }
+}
+
+#[test]
 fn spec09_both_sync_modes_use_the_bundled_six_slots() {
     for mode in ["sync", "noSync"] {
         let mut replay = Replay::new(|_, _, _| String::new(), builtin_scripts);
@@ -141,6 +235,8 @@ fn dense_window(range: u64) {
     });
     let mut config = config(vec![json!({})]);
     config["range"] = json!(range);
+    // SPEC-05/07：稠密表只验证按实时时钟锁定和准点触发，不运行过帧脚本。
+    config["maxWait"] = json!(range);
     config["loop"] = json!({"kind":"once"});
     config["delay"] = json!({"strategy":"fixed","base":0,"nextEstimate":0,"window":5});
     config["scripts"] = json!({"shiny":"shiny.txt"});

@@ -39,6 +39,119 @@ fn set(g: &CoreGateway, s: u32, m: bool, n: u32) -> Value {
 }
 
 #[test]
+fn tid_drafts_cannot_reset_saved_targets_or_scripts() {
+    // SPEC-22/24：首次建档允许旧调用缺省字段。已有配置后，空对象和残缺请求不能覆盖目标池与脚本。
+    let dir = tempfile::tempdir().unwrap();
+    let g = gateway(dir.path());
+    let file = dir.path().join("automation/tid.json");
+    g.request("tid.saveConfig", json!({"config":{}})).unwrap();
+    let draft = json!({"targets":[123456,456789],"seedConfigId":"custom.json","range":90000,
+        "delay":123,"start":"capture","loop":{"kind":"count","count":12},
+        "scripts":{"seed":"s.txt","naming":"n.txt"}});
+    g.request("tid.saveConfig", json!({"config":draft}))
+        .unwrap();
+    let before = fs::read(&file).unwrap();
+    let saved = g.request("tid.getConfig", json!({})).unwrap();
+    let mut cases = vec![
+        json!({"config":{}}),
+        json!({"config":{"delay":80}}),
+        json!({}),
+    ];
+    for bad in [json!(null), json!([]), json!(42), json!(true), json!("bad")] {
+        cases.push(json!({"config":bad}));
+    }
+    for field in draft.as_object().unwrap().keys() {
+        let mut partial = draft.clone();
+        partial.as_object_mut().unwrap().remove(field);
+        cases.push(json!({"config":partial}));
+        partial[field] = Value::Null;
+        cases.push(json!({"config":partial}));
+    }
+    for payload in cases {
+        for command in ["tid.saveConfig", "tid.preflight", "tid.start"] {
+            let result = g.request(command, payload.clone());
+            assert_eq!(fs::read(&file).unwrap(), before, "{command} {payload}");
+            let err = result.unwrap_err();
+            assert_eq!(err.code.as_deref(), Some("CONFIG_INVALID"), "{err:?}");
+            assert!(err.message.contains("原配置未修改"), "{err:?}");
+        }
+    }
+    assert_eq!(
+        gateway(dir.path())
+            .request("tid.getConfig", json!({}))
+            .unwrap(),
+        saved
+    );
+    // SPEC-24：允许明确清空目标、脚本，保留六位字符串归一化、去重和历史 OCR 字段兼容。
+    for (targets, expected) in [
+        (json!([]), json!([])),
+        (json!(["001234", 1234]), json!([1234])),
+    ] {
+        let mut valid = draft.clone();
+        valid["targets"] = targets;
+        valid["scripts"] = json!({});
+        valid["ocrEnabled"] = json!("legacy");
+        g.request("tid.saveConfig", json!({"config":valid}))
+            .unwrap();
+        let next = g.request("tid.getConfig", json!({})).unwrap();
+        assert_eq!(next["targets"], expected);
+        assert_eq!(next["scripts"], json!({"seed":null,"naming":null}));
+    }
+}
+
+#[test]
+fn partial_disk_correction_blocks_even_an_unrelated_delay_edit() {
+    // SPEC-9C：只写其他物种的 Delay 也会序列化整份配置，先拒绝内层字段缺失的校正对象。
+    let dir = tempfile::tempdir().unwrap();
+    let g = gateway(dir.path());
+    let complete = save(&g, &read(&g));
+    let file = dir.path().join("automation/hunt.json");
+    let fields = ["maxAdv", "attempts", "onFail", "reseedAttempts"];
+    for mask in 0..15 {
+        let mut partial = complete.clone();
+        let mut correction = json!({});
+        for (i, field) in fields.iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                correction[*field] = complete["correction"][*field].clone();
+            }
+        }
+        if mask == 1 {
+            correction["maxAdv"] = json!(50);
+        }
+        partial["correction"] = correction;
+        let before = serde_json::to_vec(&partial).unwrap();
+        fs::write(&file, &before).unwrap();
+        for (command, payload) in [
+            (
+                "hunt.saveConfig",
+                json!({"delayUpdate":update(483,false,75)}),
+            ),
+            ("hunt.getConfig", json!({})),
+            ("hunt.saveConfig", json!({"config":complete})),
+            ("hunt.preflight", json!({"config":complete})),
+            ("hunt.start", json!({"config":complete})),
+        ] {
+            let result = g.request(command, payload);
+            assert_eq!(fs::read(&file).unwrap(), before, "{mask} {command}");
+            let err = result.unwrap_err();
+            assert!(
+                err.message.contains("correction") && err.message.contains("备份"),
+                "{err:?}"
+            );
+        }
+    }
+    // 旧文件整项缺省仍可读，完整配置保存后再次打开保持原参数。
+    let mut legacy = complete.clone();
+    legacy.as_object_mut().unwrap().remove("correction");
+    fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(read(&g)["correction"], complete["correction"]);
+    let mut custom = complete;
+    custom["correction"] = json!({"maxAdv":50,"attempts":3,"onFail":"reseed","reseedAttempts":2});
+    save(&g, &custom);
+    assert_eq!(set(&g, 483, false, 75)["correction"], custom["correction"]);
+}
+
+#[test]
 fn threshold_edit_must_follow_72_then_74_across_restarts_and_stale_windows() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

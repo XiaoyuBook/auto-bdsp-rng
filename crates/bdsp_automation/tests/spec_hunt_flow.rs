@@ -279,11 +279,30 @@ fn selected_advance_requires_a_compiled_target_parameter() {
             Some(ReadinessCheckStatus::Missing)
         );
     }
-    let config = HuntConfig::normalize(json!({"scripts":{"advance":""}})).unwrap();
-    assert_ne!(
-        check(&config, &FrozenScripts::new(), "advance"),
-        Some(ReadinessCheckStatus::Missing)
-    );
+    // SPEC-05/21：空白、空值和未选路径使用同一等待边界；已选坏脚本不能靠调大等待绕过预检。
+    for range in [0u32, 1, 60, 100_000, 1_000_000_000] {
+        for wait in [
+            range.saturating_sub(1),
+            range,
+            (range + 1).min(1_000_000_000),
+        ] {
+            for path in [None, Some(""), Some("  "), Some("missing.ecs")] {
+                let config = HuntConfig::normalize(json!({
+                    "range":range, "maxWait":wait, "scripts":{"advance":path}
+                }))
+                .unwrap();
+                let expected = if wait < range || path == Some("missing.ecs") {
+                    ReadinessCheckStatus::Missing
+                } else {
+                    ReadinessCheckStatus::Warn
+                };
+                assert_eq!(
+                    check(&config, &FrozenScripts::new(), "advance"),
+                    Some(expected)
+                );
+            }
+        }
+    }
 }
 
 #[test]

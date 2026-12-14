@@ -350,10 +350,17 @@ fn hunt_checker<'a>(config: &HuntConfig) -> ReadinessChecker<HuntPreflight<'a>> 
     checker.register(move |ctx| {
         custom.then(|| {
             let script = ctx.scripts.get("advance");
-            // SPEC-05: 空槽仍可原地等待；明确选择却无法注入推进量时，要在发键前拒绝。
-            let required = selected(ctx, "advance") || script.is_some();
+            // SPEC-05/21：首轮测种前还不知道目标，最大等待须覆盖从 0 到搜索上限的整个区间
+            // 才允许原地等待。等于上限足够，已选的脚本仍须验证可编译且能注入推进量。
+            let chosen = selected(ctx, "advance") || script.is_some();
+            let required = chosen || ctx.config.max_wait < ctx.config.range;
             let issue = match script {
-                None => Some("过帧脚本未选择、文件不存在或编译失败".into()),
+                None if chosen => Some("过帧脚本文件不存在或编译失败".into()),
+                None if required => Some(format!(
+                    "请选择过帧脚本，或将最大等待调至不低于搜索上限（{} 帧）",
+                    ctx.config.range
+                )),
+                None => Some("最大等待已覆盖搜索上限，可原地等待".into()),
                 Some(script) if !script.has_advance_parameter => {
                     Some(format!("过帧脚本缺少必需参数 {ADVANCE_PARAMETER}"))
                 }

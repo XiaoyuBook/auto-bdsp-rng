@@ -405,6 +405,11 @@ export class SampleBackend implements Backend {
   async request<K extends keyof Commands>(cmd: K, payload: Commands[K]['req']): Promise<Commands[K]['res']> {
     const p = payload as never as Record<string, any>;
     const r = (v: unknown) => v as Commands[K]['res'];
+    // SPEC-22：样例已有预置配置，和正式网关一样在保存、预检、启动前拒绝缺字段的草稿。
+    if (cmd === 'tid.saveConfig' || cmd === 'tid.preflight' || cmd === 'tid.start') {
+      const fields = ['targets', 'seedConfigId', 'range', 'delay', 'start', 'loop', 'scripts'] as const;
+      if (fields.some((key) => p.config?.[key] == null)) throw new Error('TID 配置不完整，原配置未修改。');
+    }
     switch (cmd) {
       case 'devices.list':
         return r(structuredClone(this.devices));
@@ -1071,9 +1076,13 @@ export class SampleBackend implements Backend {
           fix: transition ? { kind: 'editSeedConfig', configId: transition.id } : undefined });
       }
       items.push(seedScriptCheck(c, 'seed'));
-      // SPEC-05: 空槽原地等待，选中后的编译和参数校验由正式网关完成。
-      items.push({ id: 'advance', group: 'script', label: '过帧脚本', status: s.advance ? 'ok' : 'warn', required: !!s.advance,
-        detail: s.advance ?? '未选择', why: s.advance ? '把 RNG 推进到目标附近' : '未选择时原地等待', fix: { kind: 'pickScript', slot: 'advance' } });
+      // SPEC-05：等待覆盖搜索上限才允许空槽，已选脚本的编译和参数校验由正式网关完成。
+      const advance = s.advance?.trim();
+      const required = !!advance || c.maxWait < c.range;
+      items.push({ id: 'advance', group: 'script', label: '过帧脚本', status: advance ? 'ok' : required ? 'missing' : 'warn', required,
+        detail: advance || '未选择', why: advance ? '把 RNG 推进到目标附近' : required
+          ? `请选择过帧脚本，或将最大等待调至不低于搜索上限（${fmtInt(c.range)} 帧）` : '最大等待已覆盖搜索上限，可原地等待',
+        fix: { kind: 'pickScript', slot: 'advance' } });
       items.push({ id: 'shiny', group: 'script', label: '撞闪脚本', status: s.shiny ? 'ok' : 'missing', required: true,
         detail: s.shiny ?? '未选择', why: '在触发帧与目标遭遇', fix: { kind: 'pickScript', slot: 'shiny' } });
       items.push({ id: 'reverse', group: 'script', label: '捕捉反查脚本', status: s.reverse ? 'ok' : 'warn', required: false,

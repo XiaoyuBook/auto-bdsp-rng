@@ -260,7 +260,7 @@ flowchart TD
 ### 4.8 `bdsp_config_store`（BDSP 业务配置与校准样本库 — BDSP 专属）
 
 - 管理 Project_Xs 兼容配置 `config_*.json` + 用户自截眼睛模板（未点保存前存于内存 `TemplateDraft` 草稿池供预览，点保存后按内容 `SHA-256` 落盘，切换丢弃草稿不脏盘）；
-- 管理 `regions-v1.json`（OCR 区域与 1080p 默认回退）、`static-presets.json`、`hunt.json`、`tid.json`、上次设备偏好及通知配置；
+- 管理 `regions-v1.json`（OCR 区域与 1080p 默认回退）、`static-presets.json`、`hunt.json`、`tid.json`、上次设备偏好及通知配置。读 `hunt.json` 时在补默认值前校验已有 `profile` 与 `correction` 的完整性，单项 Delay 编辑也经过此入口。自动 TID 的保存、预检和启动在同一编辑锁内调用 `ConfigStore::tid_from_request`，已有文件时先校验全量字段再反序列化，保留首次建档和旧文件读取兼容性。
 - **Delay 样本库兼容** Tauri 仅读写当前数据目录的 `automation/delay-samples-v1.json`，不再自动读取旧版 QSettings 注册表，也不再提供 `delay_profiles_json` 离线导入接口。当前文件中的 `legacy_baselines` 仍按物种保留，包含策略及参数、每轮候选、排除标记、观测时间、轮号与 `next_round_number`。不符合当前持久化格式的已有文件按 `SPEC-9C` 拒绝读取并保留原件，提示玩家备份后重新配置。[旧版存储入口（仅作归档对照）](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/ui/auto_rng_panel.py#L3978) · [旧版序列化结构（仅作归档对照）](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/automation/auto_rng/delay_profiles.py#L45)
 - **旧样本归属** 当前文件中每个物种的 `legacy_baselines` 标记为“未分模式”的旧历史，作为该物种各模式的只读起点。各模式的新观测只追加到自己的 `(species_id, mode_key)` 桶，轮号从文件记录的 `next_round_number` 接续。重新打开或重试不会重复写入，单个物种损坏时仍按文件校验规则拒绝并保留原件。清空运行历史独立于校准库。
 
@@ -322,10 +322,10 @@ flowchart TD
    - `ConfigStore::prepare_hunt` 校验当前文件和原始草稿，按物种与模式合并显式更新。原始草稿先由 `HuntConfig::from_request` 在补默认值之前核对结构：已有文件时缺少契约必填字段即拒绝，后续新增的可选字段沿用已保存值。`DraftDelays` 区分带 `delayUpdates` 的现行调用（草稿 Delay 表只是回显）和两种旧调用的首次填写。网关的 `starter_update_issue` 供预检、保存和启动共用，预检经 `HuntPreflight::delay_update_issue` 标记 Delay 检查项。保存完成估算与回执构造后才 `PendingHunt::commit`。启动还要通过准入、首轮冻结、接管和工作线程创建，提交失败时关闭工作线程闸门并释放许可。反查在 `DelayStore::append_checked` 的候选快照上构造回执，校验失败不推进样本轮号。
 2. **双层参数冻结契约（Two-Level Immutability）**：
    - **任务级冻结（`RunFrozen`）**：物种、玩家存档档案（`BD`/`SP`/`BDSP` 与 16 位 `TID`/`SID`，旧配置默认 `BDSP / 12345 / 54321`，见 `SPEC-32`）、配方/脚本、测种与过场配置、启动入口（`从测种脚本开始 / 从捕获 Seed 开始 / 从校正开始`）在启动瞬间拍快照锁定，运行期间修改界面草稿绝不干扰当前运行；
-   - **轮次级冻结（`RoundFrozen`）** 每轮开局读取最新的多组目标筛选条件、Delay 策略和对应模式的判闪阈值。首轮采用启动时冻结的配置，后续改动从下一轮生效。每轮复核托管和逃跑续搜所需的阈值，检查失败即停机，避免带着无效阈值开始下一轮操作。
+   - **轮次级冻结（`RoundFrozen`）** 每轮开局读取最新的多组目标筛选条件、Delay 策略和对应模式的判闪阈值。首轮采用启动时冻结的配置，后续改动从下一轮生效。前端在首轮摘要前按当前任务模式和物种暂存最新 Delay 估算，收到摘要后只保留目标物种中修订号高于本轮冻结值的估算。每轮复核托管和逃跑续搜所需的阈值，检查失败即停机，避免带着无效阈值开始下一轮操作。
 3. **过帧、校正与容错闭环**：
    - 预留为正且剩余帧数大于预留时，先过帧到预留边界，再校正。剩余帧数等于或小于预留时运行过场脚本，从首次校正起按冻结的过场配置选择 7 眨线性时钟或 20 眨 Timeline（[已修复，待实机复测](HARDWARE_VALIDATION.md#hunt-n02-config)）。定点候选表按 Seed 的 `[0, 搜索上限]` 生成。校正只更新推进与时钟，按实际触发帧从原表保留或顺延锁定，临近目标且 `6 <= remaining < _闪帧` 时按原版动态缩短副本 `_闪帧` 并立即撞闪（`SPEC-31`），展示行数上限为 20 万（`SPEC-02`、`SPEC-03`、`SPEC-21`、`SPEC-31`）。
-   - 普通校正失败可原地补救测种，过场校正连败两次直接按轮次策略重开。后续按当前状态继续多段过帧，已选过帧脚本须通过存在性、编译及 `_目标帧数` 预检。过场后补过帧令 `$地下过帧=0`（`SPEC-05`、`SPEC-10`）。
+   - 普通校正失败可原地补救测种。40 眨重建线性时钟后，开启 1 PK NPC 且校正次数大于 0 时，等待前须再经 20 眨校正进入 Timeline。过场校正连败两次直接按轮次策略重开。普通定点仅当 `maxWait >= range` 时允许不选过帧脚本，已选脚本须通过存在性、编译及 `_目标帧数` 预检。过场后补过帧令 `$地下过帧=0`（`SPEC-05`、`SPEC-10`）。
    - 仅首次脚本起步和每次重跑测种脚本前调用 `recover_zoom_overlay`。直接捕获或校正保留玩家画面（`SPEC-01`）。
    - 开启同步后继续沿用原版六个标准脚本槽：无体型筛选时仅查当前队首表，配置身高或体重筛选时查另一张表并仅对同步表应用同步性格覆盖；需要换队首时复用 `advance` 副本注入 `$精灵切换开关=1`（成功后才翻转队首），仅对 `481`/`488` 按实际队首注入 `shiny` 副本的 `_瞬移精灵槽位`（`1`/`2`）；历史 `sync_switch`/`sync_shiny` 字段仅安全加载忽略（`SPEC-09`）。
 4. **反查唯一闪保护铁律（`reverseGuard`）与逃跑优先顺序（见 `SPEC-19`、`SPEC-20`）**：

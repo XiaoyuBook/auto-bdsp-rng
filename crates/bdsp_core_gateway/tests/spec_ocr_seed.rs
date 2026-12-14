@@ -411,11 +411,12 @@ fn hunt_profile_rejects_exclusive_targets_before_any_input() {
     let mock = mock_controller(&fixture);
     let reports_before = mock.reports();
     fixture.request("scripts.save", json!({"path":"profile.txt","text":"A 20"}));
-    // SPEC-32: 枚举两种独占目标和三种版本。真正只有版本不匹配时，启动仍须在脚本首键前拒绝。
+    // SPEC-05/32：等待覆盖搜索上限，隔离版本限制。仅版本不匹配时也须在脚本首键前拒绝。
     for (species, exclusive) in [(483, "BD"), (484, "SP")] {
         for version in ["SP", "BD", "BDSP"] {
             let payload = json!({"config":{
                 "seedConfigId":SEED_CONFIG_ID,"start":"script","shinyThresholdSec":0,
+                "range":100000,"maxWait":100000,
                 "target":{"species":species,"groups":[{}]},"scripts":{"seed":"profile.txt","shiny":"profile.txt"},
                 "profile":{"version":version,"tid":0,"sid":65535}
             }});

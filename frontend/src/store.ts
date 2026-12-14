@@ -15,6 +15,8 @@ export interface Nav {
   seq: number;
 }
 
+type DelayEstimate = { species: number; starter: boolean; nextEstimate: number; reason: string; delayRevision?: number };
+
 export interface TaskView {
   runId: string;
   kind: TaskKind;
@@ -37,6 +39,8 @@ export interface TaskView {
   searchSnapshot?: SearchSnapshot;
   researched?: boolean;
   summary?: RoundSummary;
+  /** SPEC-09：任务模式已知、首轮物种尚未知时，按物种暂存本模式的最新广播。 */
+  pendingDelayEstimates?: Record<number, DelayEstimate>;
   timeline: TimelineItem[];
   capture?: { done: number; total: number; mode: string };
   naming?: NamingResult;
@@ -105,7 +109,7 @@ export interface AppState {
   preflight: { hunt: PreflightItem[]; tid: PreflightItem[] };
   task: TaskView | null;
   recordsRevision: number;
-  delayEstimate: { species: number; starter: boolean; nextEstimate: number; reason: string; delayRevision?: number } | null;
+  delayEstimate: DelayEstimate | null;
   script: ScriptRunState;
   recordedSeq: number;
   recorded: string[];
@@ -608,6 +612,8 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
         // SPEC-09: 新任务按本次配置起步，不能带入上一次运行的旧估算。
         delayEstimate: s.task?.runId === e.runId ? s.delayEstimate : null,
         task: {
+          // SPEC-09：同一次准备转为运行时保留早到的批量更新，新任务从空缓存开始。
+          pendingDelayEstimates: s.task?.runId === e.runId ? s.task.pendingDelayEstimates : undefined,
           runId: e.runId, kind: e.kind, startPoint: e.startPoint, loop: e.loop, startedAt: e.startedAt, status: e.type === 'run.preparing' ? 'preparing' : 'running',
           round: e.type === 'run.preparing' ? 0 : 1, phase: 'idle', phaseLabel: '准备中', phaseSince: Date.now(), timeline: [], history: [],
         },
@@ -621,12 +627,12 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       // SPEC-09：新一轮只切掉冻结时已纳入的旧估算，保留冻结之后、摘要之前
       // 已送达的新值。同轮重复摘要不清除；旧版无修订号时维持原行为。
       const newRound = previous?.round !== e.summary.round;
-      const frozen = e.summary.frozen.delayRevision;
-      const estimate = s.delayEstimate?.delayRevision;
-      const newer = frozen !== undefined && estimate !== undefined && estimate > frozen;
+      const { species, delayRevision } = e.summary.frozen;
+      const estimate = t.pendingDelayEstimates?.[species] ?? s.delayEstimate;
+      const newer = delayRevision !== undefined && estimate?.delayRevision !== undefined && estimate.delayRevision > delayRevision;
       return {
-        ...(newRound && !newer && { delayEstimate: null }),
-        task: { ...t, round: e.summary.round, summary: e.summary, timeline: [], locked: undefined, searchSnapshot: undefined, researched: false, progress: undefined, capture: undefined, naming: undefined, tidMatches: undefined, history },
+        ...(newRound && { delayEstimate: newer ? estimate : null }),
+        task: { ...t, pendingDelayEstimates: undefined, round: e.summary.round, summary: e.summary, timeline: [], locked: undefined, searchSnapshot: undefined, researched: false, progress: undefined, capture: undefined, naming: undefined, tidMatches: undefined, history },
       };
     }
     case 'round.updated': {
@@ -753,11 +759,14 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       if ((e.starter ?? starter) !== starter || (species != null && e.species !== species)) return {};
       // SPEC-09：同一提交修订内仍允许接收新的描述，旧修订不能在冻结或新估算后倒灌。
       const frozen = task.summary?.frozen.delayRevision;
-      const previous = s.delayEstimate;
+      const previous = task.pendingDelayEstimates?.[e.species] ?? s.delayEstimate;
       const seen = previous?.species === e.species && previous.starter === starter ? previous.delayRevision : undefined;
       if (e.delayRevision !== undefined &&
           ((frozen !== undefined && e.delayRevision <= frozen) || (seen !== undefined && e.delayRevision < seen))) return {};
-      return { delayEstimate: { species: e.species, starter, nextEstimate: e.nextEstimate, reason: e.reason, delayRevision: e.delayRevision } };
+      const estimate = { species: e.species, starter, nextEstimate: e.nextEstimate, reason: e.reason, delayRevision: e.delayRevision };
+      // SPEC-09：首轮摘要前无法判断当前物种，另一物种的广播不能挤掉它的更新。
+      if (!task.summary) return { task: { ...task, pendingDelayEstimates: { ...task.pendingDelayEstimates, [e.species]: estimate } } };
+      return { delayEstimate: estimate };
     }
     case 'notice':
       setTimeout(() => toast(e.text, e.tone));

@@ -208,6 +208,42 @@ it.each([
   expect(getState().delayEstimate).toBeNull();
 });
 
+// SPEC-09：首轮摘要前同一修订可广播多个物种。枚举顺序及同桶迟到值，首轮必须选回自己的最新估算。
+it.each([387, 390, 393, 483])('首轮摘要前按物种保留 Delay 估算 %i', (species) => {
+  let emit!: (event: BackendEvent) => void;
+  disconnect = connectBackend({ request: async () => undefined as never, subscribe(fn) { emit = fn; return () => {}; } });
+  const starter = species !== 483;
+  const kind = starter ? 'starter' as const : 'hunt' as const;
+  const other = species === 390 ? 393 : 390;
+  const cfg = readyHunt(new SampleBackend());
+  cfg.target = { ...cfg.target, species };
+  cfg.starterAuto = starter;
+  const view = mount(() => HuntRun({ cfg, saveDelay: vi.fn() }));
+  const next = () => nodes(view()).find((node) => typeof node.type === 'function' && node.type.name === 'FrozenCard')!.props.nextEstimate;
+  for (const order of [[species, other], [other, species], [species, other, species]]) {
+    const runId = order.join('-');
+    const run = { runId, kind, startPoint: 'capture' as const, loop: { kind: 'infinite' as const }, startedAt: 1 };
+    // 准备阶段取消后换一个任务，即便旧任务收到过更高的修订号也不能串到本次。
+    emit({ type: 'run.preparing', ...run, runId: `${runId}-old` });
+    emit({ type: 'delay.estimate', species, starter, nextEstimate: 70, reason: 'strategy', delayRevision: 15 });
+    emit({ type: 'run.preparing', ...run });
+    order.forEach((id, i) => emit({ type: 'delay.estimate', species: id, starter,
+      nextEstimate: i === 2 ? 74 : id === species ? 76 : 71, reason: 'strategy', delayRevision: i === 2 ? 10 : 11 }));
+    emit({ type: 'delay.estimate', species, starter: !starter, nextEstimate: 72, reason: 'strategy', delayRevision: 12 });
+    emit({ type: 'run.started', ...run });
+    const round = (n: number, delayRevision: number) => emit({ type: 'round.started', summary: {
+      runId, kind, round: n, startedAt: n, outcome: 'running', candidateCount: 0, warnings: [], researchCount: 0,
+      frozen: { species, strategy: 'fixed', delay: 73, scriptWaitFrames: 0, delayRevision },
+    } });
+    round(1, 10);
+    expect(getState().delayEstimate).toMatchObject({ species, starter, nextEstimate: 76, delayRevision: 11 });
+    expect(next()).toBe(76);
+    round(2, 11);
+    expect(getState().delayEstimate).toBeNull();
+    expect(next()).toBe(73);
+  }
+});
+
 // SPEC-08/09: 同物种普通和托管共用策略时，陈旧窗口发来的另一桶估算也不能覆盖运行页。
 it.each([387, 390, 393].flatMap((species) => [true, false].map((starter) => ({ species, starter }))))(
   '下轮估算只接收当前物种和模式 $species / $starter', ({ species, starter }) => {
@@ -328,11 +364,35 @@ it.each(loopModes.flatMap((loop) => (['script', 'capture', 'correction'] as cons
   config.escapeContinue = true;
   config.scripts = { ...config.scripts, escape: '逃跑.txt', [slot]: null };
   const checks = backend.huntPreflight(config);
-  const required = slot === 'seed' && start === 'script';
-  expect(missingRequired(checks).map(({ id }) => id)).toEqual(required ? ['seed'] : []);
+  const required = (slot === 'seed' && start === 'script') || (slot === 'advance' && config.maxWait < config.range);
+  expect(missingRequired(checks).map(({ id }) => id)).toEqual(required ? [slot] : []);
   expect(checks.find(({ id }) => id === slot)).toMatchObject({ required, status: required ? 'missing' : 'warn' });
   // 即使未选逃跑脚本，打开续搜开关时也必须保留正阈值保护。
   expect(missingRequired(backend.huntPreflight({ ...config, shinyThresholdSec: 0 })).map(({ id }) => id)).toContain('parameters');
+});
+
+// SPEC-05：最大等待覆盖整个搜索区间才可留空，御三家托管始终走内置流程。
+it.each([0, 1, 60, 1_000_000_000])('过帧槽预检按搜索上限 %i 的含等边界放行', (range) => {
+  const backend = new SampleBackend();
+  const cfg = readyHunt(backend);
+  cfg.scripts.advance = null;
+  for (const maxWait of [Math.max(0, range - 1), range, Math.min(range + 1, 1_000_000_000)]) {
+    const config = { ...cfg, range, maxWait };
+    const item = backend.huntPreflight(config).find((i) => i.id === 'advance');
+    expect(item).toMatchObject({ required: maxWait < range, status: maxWait < range ? 'missing' : 'warn' });
+    expect(backend.huntPreflight({ ...config, starterAuto: true, target: { ...cfg.target, species: 387 } })
+      .some((i) => i.id === 'advance')).toBe(false);
+  }
+});
+
+// SPEC-22：样例有预置目标与脚本，三个入口都不能让残缺草稿把它们清空。
+it.each(['tid.saveConfig', 'tid.preflight', 'tid.start'] as const)('%s 拒绝空对象和残缺的 TID 配置', async (cmd) => {
+  const backend = new SampleBackend();
+  const saved = structuredClone(backend.tid);
+  for (const config of [{}, ...Object.keys(saved).map((key) => ({ ...saved, [key]: undefined }))]) {
+    await expect(backend.request(cmd, { config: config as typeof saved })).rejects.toThrow('原配置未修改');
+    expect(backend.tid).toEqual(saved);
+  }
 });
 
 it.each(loopModes.flatMap((loop) => (['script', 'capture'] as const).map((start) => ({ loop, start }))))(

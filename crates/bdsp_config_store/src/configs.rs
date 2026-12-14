@@ -629,9 +629,10 @@ fn validate_persisted_hunt_format(value: &Value) -> Result<(), StoreError> {
     let object = value
         .as_object()
         .ok_or_else(|| invalid("定点配置必须是对象，请先备份原文件后重新配置。"))?;
-    // SPEC-32：缺省整个档案的旧文件仍可打开；有档案但内容缺损不是合法旧格式。
-    // 此处不能交给 Serde 补默认值，否则残缺存档 ID 会进入候选及下一次落盘。
+    // SPEC-32/9C：旧文件可整项缺省。残缺对象不能由 Serde 补齐，否则只改 Delay
+    // 也会把默认档案或校正失败策略永久写回原文件。
     validate_hunt_members(object, "profile", HUNT_PROFILE_FIELDS)
+        .and_then(|()| validate_hunt_members(object, "correction", HUNT_CORRECTION_FIELDS))
         .map_err(|detail| invalid(format!("{detail}，请先备份原文件后重新配置。")))?;
     if object.contains_key("starterDelay") {
         return Err(invalid(
@@ -995,6 +996,31 @@ impl ConfigStore {
         atomic::read_json::<TidConfig>(&self.automation_path("tid.json"))?
             .unwrap_or_default()
             .normalize()
+    }
+
+    /// SPEC-22/24：解析 IPC 的 TID 全量草稿，范围与 Delay 单位为帧。首次建档沿用缺省值，
+    /// 已有文件时在补默认值前核对前端必填字段。错误不写盘，也不改变旧文件读取规则。
+    pub fn tid_from_request(&self, raw: Value) -> Result<TidConfig, StoreError> {
+        let object = raw
+            .as_object()
+            .ok_or_else(|| invalid("TID 配置必须是对象"))?;
+        if self.automation_path("tid.json").try_exists()? {
+            // 显式空目标池和空脚本槽是合法编辑，缺少整个字段才是残缺提交。
+            for field in [
+                "targets",
+                "seedConfigId",
+                "range",
+                "delay",
+                "start",
+                "loop",
+                "scripts",
+            ] {
+                if !object.contains_key(field) {
+                    return Err(invalid(format!("TID 配置不完整，缺少 {field}")));
+                }
+            }
+        }
+        Ok(serde_json::from_value(raw)?)
     }
 
     /// 按 TID 契约校验并原子保存设置，返回已规范化的目标池与其他字段。失败时保留旧设置。
