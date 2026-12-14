@@ -148,6 +148,38 @@ fn spec02_empty_slot_covers_wait_and_the_transition_boundary_before_any_input() 
 }
 
 #[test]
+fn spec09_only_an_otherwise_reachable_lead_switch_explains_the_empty_search() {
+    // SPEC-09/17：B2.3 收窄到 0..=1，当前表的 2 不在窗口。只有另一表的 0 仍可达时
+    // 才提示需要换队首，关闭同步或 Delay 已将其推成负帧时不能误导玩家补脚本。
+    for (mode, delay, blocked) in [("noSync", 0, true), ("noSync", 2, false), ("off", 0, false)] {
+        let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+        let setup = full_hunt_config(json!({
+            "target":{"species":491,"groups":[{"natures":["冷静"],"height":[0,254]}]},
+            "seedConfigId":"config_hunt_replay.json","start":"capture","range":1,"maxWait":500,
+            "syncMode":mode,"syncNature":"固执","loop":{"kind":"once"},
+            "delay":{"strategy":"fixed","base":delay,"nextEstimate":delay,"window":5},"shinyThresholdSec":0,
+            "scripts":{"shiny":"shiny.txt"}
+        }));
+        replay.request("hunt.start", json!({"config":setup}));
+        replay.capture(1, &corpus());
+        let stop = replay.event("run.stopped", |_| true);
+        assert_eq!(stop["report"]["code"], "noCandidate", "{stop}");
+        let detail = stop["report"]["detail"].as_str().unwrap();
+        assert_eq!(
+            detail.contains("换队首") && detail.contains("过帧脚本"),
+            blocked,
+            "{mode} {delay} {detail}"
+        );
+        assert!(
+            replay.reports()[replay.capture_fence..]
+                .iter()
+                .all(|r| r.buttons.is_empty())
+        );
+        replay.shutdown();
+    }
+}
+
+#[test]
 fn spec09_empty_slot_preserves_the_executable_candidate_in_the_current_table() {
     // SPEC-09/17/21：B2.3 的同步表 0 需换队首，非同步表 2 可直接撞闪。停用同步的同一 Seed 作对照。
     for mode in ["noSync", "off"] {
@@ -595,6 +627,88 @@ fn dense_window_1500000() {
 #[test]
 fn dense_window_5000000() {
     dense_window(5_000_000);
+}
+
+#[test]
+fn spec17_four_late_locks_on_one_seed_never_count_as_empty_searches() {
+    // SPEC-17/31：R02 已撤回。搜索已锁定，余 2、3 帧才发现正闪帧不能缩短，连错四轮仍应按
+    // 指定次数结束。未声明闪帧时，同一批目标、同一触发帧可正常等待并实际按 A。
+    let samples = corpus();
+    let seed = golden_seed(&samples);
+    // SPEC-21：相邻两行可能共享 IV。沿用原版另算的达克莱伊 295，体型和 IV 同时筛选。
+    let ivs = [31, 22, 31, 25, 27, 31];
+    for remaining in [2, 3] {
+        let adv = 295;
+        for declared in [true, false] {
+            let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+            let mut setup = config(vec![
+                json!({"ivMin":ivs,"ivMax":ivs,"height":[143,143],"weight":[70,70]}),
+            ]);
+            setup["target"]["species"] = json!(491);
+            setup["range"] = json!(adv);
+            let count = if declared { 4 } else { 1 };
+            let delay = adv - remaining - if declared { 60 } else { 0 };
+            setup["delay"] =
+                json!({"strategy":"fixed","base":delay,"nextEstimate":delay,"window":5});
+            setup["loop"] = json!({"kind":"count","count":count});
+            setup["scripts"] = json!({"seed":"seed.txt","shiny":"shiny.txt"});
+            if declared {
+                replay.request(
+                    "scripts.save",
+                    json!({"path":"shiny.txt","text":"_闪帧 = 60\nA 100"}),
+                );
+            }
+            let run = replay.request("hunt.start", json!({"config":setup}));
+            let mut fence = replay.reports().len();
+            for round in 1..=count {
+                replay.event("round.started", |e| e["summary"]["round"] == round);
+                if round > 1 {
+                    replay.release_after(fence, |r| r.buttons == [SwitchButton::Zl]);
+                }
+                replay.capture(round, &samples);
+                fence = replay.capture_fence;
+                let lock = replay.event("target.locked", |_| true);
+                assert_eq!(lock["candidate"]["adv"], adv);
+                if !declared {
+                    replay.event("progress", |_| true);
+                    let due = replay.last_blink_ms + remaining as u64 * 1_018;
+                    replay.clock.tick_to(due - 1);
+                    assert!(
+                        replay.reports()[fence..]
+                            .iter()
+                            .all(|r| r.buttons.is_empty())
+                    );
+                    replay.clock.tick_to(due);
+                    replay.release_after(fence, |r| r.buttons == [SwitchButton::A]);
+                }
+            }
+            let stop = replay.event("run.stopped", |_| true);
+            assert_eq!(stop["report"]["round"], count);
+            assert_eq!(
+                stop["report"]["code"],
+                if declared {
+                    "missedTrigger"
+                } else {
+                    "completed"
+                }
+            );
+            let history = replay.request("records.rounds", json!({"runId":run["runId"]}));
+            assert_eq!(history.as_array().unwrap().len(), count as usize);
+            for summary in history.as_array().unwrap() {
+                assert_eq!(summary["seed0"], format!("{:016X}", seed.0));
+                assert_eq!(summary["seed1"], format!("{:016X}", seed.1));
+                assert_eq!(
+                    summary["outcome"],
+                    if declared { "missed" } else { "unknown" }
+                );
+            }
+            let reports = replay.reports();
+            let presses = |button| reports.iter().filter(|r| r.buttons == [button]).count();
+            assert_eq!(presses(SwitchButton::A), usize::from(!declared));
+            assert_eq!(presses(SwitchButton::Zl), count as usize - 1);
+            replay.shutdown();
+        }
+    }
 }
 
 #[test]

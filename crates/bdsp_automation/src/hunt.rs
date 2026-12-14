@@ -823,6 +823,7 @@ struct SearchResult {
     locked: Option<SearchRow>,
     raw_count: usize,
     reachable_count: usize,
+    blocked_switch: bool,
 }
 
 struct Selection {
@@ -967,7 +968,7 @@ impl HuntRound<'_, '_, '_> {
             }
             let batch = guard.batch.as_ref().expect("已准备搜索批次");
             let last_adv = batch.last_adv;
-            let (selection, reachable_count) =
+            let (selection, reachable_count, blocked_switch) =
                 self.lock_search(&position, batch, after_adv, search_kind)?;
             search_kind = SearchSnapshotKind::Refilter;
             let Some(selection) = selection else {
@@ -977,7 +978,11 @@ impl HuntRound<'_, '_, '_> {
                         StopCode::SameSeedNoCandidate,
                         RoundOutcome::NoCandidate,
                         "连续三轮同 Seed 无候选",
-                        "请确认测种脚本成功重启游戏，并核对搜索与筛选设置。",
+                        if blocked_switch {
+                            "请确认测种脚本已重启游戏。当前可达目标均需换队首，请选择支持换队首的过帧脚本。"
+                        } else {
+                            "请确认测种脚本成功重启游戏，并核对搜索与筛选设置。"
+                        },
                     )));
                 }
                 if escaped {
@@ -991,7 +996,12 @@ impl HuntRound<'_, '_, '_> {
                     StopCode::NoCandidate,
                     RoundOutcome::NoCandidate,
                     "本轮没有可达目标",
-                    "当前 Seed 在搜索范围内没有可执行的目标。",
+                    // SPEC-09/17：仅当另一队首本可执行时提示补脚本。迟到、逃跑耗尽仍沿用各自的结论。
+                    if blocked_switch {
+                        "当前可达目标均需换队首，请选择支持换队首的过帧脚本。"
+                    } else {
+                        "当前 Seed 在搜索范围内没有可执行的目标。"
+                    },
                 )));
             };
             had_reachable = true;
@@ -1510,6 +1520,7 @@ impl HuntRound<'_, '_, '_> {
     ) -> Result<(Option<Selection>, usize), WorkflowFailure> {
         let batch = self.prepare_search(position, after_adv)?;
         self.lock_search(position, &batch, after_adv, kind)
+            .map(|(selection, count, _)| (selection, count))
     }
 
     fn scan_search_chunk(
@@ -1720,6 +1731,7 @@ impl HuntRound<'_, '_, '_> {
             locked: None,
             raw_count: 0,
             reachable_count: 0,
+            blocked_switch: false,
         };
         let mut unreachable = Vec::new();
         let mut seen = HashSet::new();
@@ -1825,7 +1837,11 @@ impl HuntRound<'_, '_, '_> {
                         .filter(|_| after_adv.is_none_or(|after| adv > after))
                         // SPEC-09/17：另一张表中无法切换的候选不能抢锁或抬高可达数，当前队首仍可原地等待。
                         .filter(|_| {
-                            run.sync_lead.is_none() || synced == self.sync_active || can_switch
+                            let blocked = run.sync_lead.is_some()
+                                && synced != self.sync_active
+                                && !can_switch;
+                            result.blocked_switch |= blocked;
+                            !blocked
                         })
                         // SPEC-09: 先判可达再按来源去重，已过期的同 PID/EC 行不遮住可达行。
                         .filter(|_| run.sync_lead.is_none() || seen.insert((synced, pid, ec)));
@@ -1932,7 +1948,7 @@ impl HuntRound<'_, '_, '_> {
         batch: &SearchBatch,
         after_adv: Option<u64>,
         kind: SearchSnapshotKind,
-    ) -> Result<(Option<Selection>, usize), WorkflowFailure> {
+    ) -> Result<(Option<Selection>, usize, bool), WorkflowFailure> {
         let snapshot_id = self.snapshot_id.as_ref().expect("已准备搜索快照");
         let (result, locked, table) = loop {
             self.ctx.check()?;
@@ -2001,12 +2017,17 @@ impl HuntRound<'_, '_, '_> {
                 continue;
             }
             break (
-                (result.locked, result.raw_count, result.reachable_count),
+                (
+                    result.locked,
+                    result.raw_count,
+                    result.reachable_count,
+                    result.blocked_switch,
+                ),
                 locked,
                 table,
             );
         };
-        let (selected, raw_count, reachable_count) = result;
+        let (selected, raw_count, reachable_count, blocked_switch) = result;
         let first = locked
             .and_then(|index| table.table().row(index))
             .zip(selected.and_then(|(_, _, _, due)| due));
@@ -2057,12 +2078,16 @@ impl HuntRound<'_, '_, '_> {
                 researched: self.search_count > 1,
                 snapshot_id: snapshot_id.clone(),
             });
-            return Ok((Some(Selection { candidate, trigger }), reachable_count));
+            return Ok((
+                Some(Selection { candidate, trigger }),
+                reachable_count,
+                false,
+            ));
         }
         self.ctx.sink.on_event(WorkflowEvent::TargetCleared {
             key: self.key.clone(),
         });
-        Ok((None, reachable_count))
+        Ok((None, reachable_count, blocked_switch))
     }
 
     fn hit(
@@ -4220,7 +4245,7 @@ mod tests {
             },
         };
         let batch = round.prepare_search(&position, None).unwrap();
-        let (selection, reachable) = round
+        let (selection, reachable, _) = round
             .lock_search(&position, &batch, None, SearchSnapshotKind::Initial)
             .unwrap();
         assert_eq!(reachable, 200_003);
@@ -4236,7 +4261,7 @@ mod tests {
             },
             ..position
         };
-        let (selection, reachable) = round
+        let (selection, reachable, _) = round
             .lock_search(
                 &corrected,
                 &batch,
@@ -4831,7 +4856,7 @@ mod tests {
         for source in [SyncSource::NoSync, SyncSource::Sync, SyncSource::NoSync] {
             round.sync_active = source == SyncSource::Sync;
             round.locked_target = None;
-            let (selection, _) = round
+            let (selection, _, _) = round
                 .lock_search(&position, &batch, None, SearchSnapshotKind::Refilter)
                 .unwrap();
             let candidate = selection.unwrap().candidate;
@@ -4959,7 +4984,7 @@ mod tests {
             };
             injected.video_generation = &generation;
             round.ctx = &injected;
-            let (selected, _) = round
+            let (selected, _, _) = round
                 .lock_search(&position, &batch, Some(0), SearchSnapshotKind::Initial)
                 .unwrap();
             assert_eq!(h.now.now_ms(), now);
@@ -5136,7 +5161,7 @@ mod tests {
                 let start = Instant::now();
                 let batch = round.prepare_search(&position, Some(0)).unwrap();
                 let built = start.elapsed();
-                let (locked, reachable) = round
+                let (locked, reachable, _) = round
                     .lock_search(&position, &batch, Some(0), SearchSnapshotKind::Initial)
                     .unwrap();
                 let total = start.elapsed();
