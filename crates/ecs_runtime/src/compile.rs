@@ -137,26 +137,40 @@ impl ScriptProgram {
             if ins.address.len() > 2 && head(self.signatures.get(&ins.address[..2])?).0 == "FUNC" {
                 continue;
             }
-            let mut literal = true;
-            for input in self.code.get(pc.checked_sub(ins.phase)?..pc)? {
-                if let Op::Read(key) = &input.op {
-                    literal = false;
-                    needed.insert(key.as_str());
-                }
-            }
-            assignments.push((ins, literal));
+            let reads = self
+                .code
+                .get(pc.checked_sub(ins.phase)?..pc)?
+                .iter()
+                .filter_map(|input| match &input.op {
+                    Op::Read(key) => Some(key.as_str()),
+                    _ => None,
+                });
+            needed.extend(reads.clone());
+            assignments.push((ins, reads));
         }
         let mut vars = BTreeMap::new();
         let mut initializer = None;
-        for (ins, literal) in assignments.into_iter().rev() {
+        for (ins, reads) in assignments.into_iter().rev() {
             let (key, op, rhs) = assignment(self.signatures.get(&ins.address)?)?;
-            let mut value = self.initial_value(expr::parse(rhs).ok()?, &vars, literal)?;
+            // SPEC-05：整数下标和分母必须按实际值检查。最终初值只留整数，中间赋值若重复引入
+            // 既有集合，则仅传播拼接后的类型，避免 $页 = $页 + $页 逐行翻倍占用内存。
+            let materialize = key == name
+                || reads
+                    .filter(|read| {
+                        matches!(
+                            vars.get(*read),
+                            Some(Initial::Known(Value::Array(_) | Value::Text(_)))
+                        )
+                    })
+                    .nth(1)
+                    .is_none();
+            let mut value = self.initial_value(expr::parse(rhs).ok()?, &vars, materialize)?;
             if op != "=" {
                 let previous = vars
                     .get(key)
                     .cloned()
                     .unwrap_or(Initial::Known(Value::Int(0)));
-                value = previous.binary(op.trim_end_matches('='), value, false)?;
+                value = previous.binary(op.trim_end_matches('='), value, materialize)?;
             }
             if let Some(old) = vars.get(key)
                 && (key.starts_with('_') || !value.same_type(old))
@@ -187,11 +201,11 @@ impl ScriptProgram {
         &self,
         expr: Expr,
         vars: &BTreeMap<&str, Initial>,
-        literal: bool,
+        materialize: bool,
     ) -> Option<Initial> {
         use Initial::{Array, DynamicInt, Known, Text};
-        let evaluate = |e| self.initial_value(e, vars, literal);
-        let array = |v: Initial| if literal { v } else { v.shape() };
+        let evaluate = |e| self.initial_value(e, vars, materialize);
+        let array = |v: Initial| if materialize { v } else { v.shape() };
         Some(match expr {
             Expr::Value(v) => Known(v),
             Expr::Read(key) if key.starts_with('@') || key.eq_ignore_ascii_case("$$TIME") => {
@@ -206,7 +220,7 @@ impl ScriptProgram {
                 DynamicInt if op != "not" => DynamicInt,
                 _ => return None,
             },
-            Expr::Binary(op, a, b) => evaluate(*a)?.binary(&op, evaluate(*b)?, literal)?,
+            Expr::Binary(op, a, b) => evaluate(*a)?.binary(&op, evaluate(*b)?, materialize)?,
             Expr::Array(items) => items
                 .into_iter()
                 .try_fold(array(Known(Value::Array(Vec::new()))), |a, e| {
@@ -285,7 +299,7 @@ enum Initial {
 }
 
 impl Initial {
-    // SPEC-05：集合跨变量拼接时只传类型，不展开复制内容。单条常量表达式仍由解释器按真实值取下标。
+    // SPEC-05：重复组合既有集合时只传类型，不展开复制内容。其余可确定的表达式按真实值取下标。
     fn shape(self) -> Self {
         match self {
             Self::Known(Value::Text(_)) => Self::Text,
@@ -333,14 +347,14 @@ impl Initial {
         }
     }
 
-    fn binary(self, op: &str, right: Self, literal: bool) -> Option<Self> {
+    fn binary(self, op: &str, right: Self, materialize: bool) -> Option<Self> {
         // SPEC-05：短路和比较结果为布尔值，动态除数不能当成常量零拒绝，但常量除零必然失败。
         if matches!(op, "and" | "or") {
             return None;
         }
         let operand = |v: Self| match v {
             Self::Known(Value::Array(_) | Value::Text(_))
-                if !literal && matches!(op, "+" | "&") =>
+                if !materialize && matches!(op, "+" | "&") =>
             {
                 v.shape()
             }
