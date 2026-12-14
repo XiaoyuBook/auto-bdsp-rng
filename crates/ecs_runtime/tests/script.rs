@@ -2040,4 +2040,9 @@ fn spec05_leading_constant_keeps_the_action_inside_the_guard() {
     ] {
         check_guarded_injection(&format!("_目标帧数=10\n{condition}\nA _目标帧数\nENDIF"), 1);
     }
+    // SPEC-05：第二轮末尾可能回绕，前移声明时仍只在第二轮按键，不能把动作提到循环之前。
+    check_guarded_injection(
+        "_目标帧数=10\n$门=0\n$开=0\nFOR $i=1 TO 2\nIF $门\nA _目标帧数\nENDIF\n$门+=1073741824\nNEXT",
+        1,
+    );
 }
