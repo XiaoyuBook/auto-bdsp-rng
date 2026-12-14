@@ -133,6 +133,26 @@ X 的首次复核日期为 12-14，跨日复核另注。无另注时基于 `8290
 |X52h|X 12-15 `b3042b2` / 09、10、22、9C / P2|样例把位置轮次、对象起点或未知选项保存为回放设置。按钮入口只查缺字段，未核对已填写的类型|旧 ≤82905a3|离线关闭 05414de，`preflight.test.ts` 逐个核对两个任务的保存、预检、启动及原配置|—|
 |X53a|X 12-15 独立预审 `673fb21` / 05 / P2|两轮、初值 0、轮末置 1，按 `$门==1` 或 `$门!=0` 声明一次。比较式强制要求一边是只读计数器，X49b 只接受裸开关|回 9222669，0025d30 覆盖不足|离线关闭 8dac607，`spec05_loop_flag_comparisons_follow_the_previous_pass` 及 `spec05_loop_advance_reaches_the_wire_after_gateway_admission` 验 37 ms 实发|04|
 |X53b|X 12-15 独立预审 `673fb21` / 05、09 / P2|函数在 `(0 OR 改()) OR 0` 或首个 IF 条件写入开关，声明一次却拒绝。X49c 只沿赋值的右子树找调用|回 f57080d，0025d30 覆盖不足|离线关闭 8dac607，`spec05_short_circuit_calls_follow_both_subtrees_and_if_conditions`、`spec05_short_circuit_writes_cannot_prove_a_skipped_branch`、`spec05_loop_advance_reaches_the_wire_after_gateway_admission`|04|
+|X54a|X 12-15 独立预审 `1007dc8` / 19 / P2|锁定和反查都是 Adv 20，候选编号同为 `1:20`，停机证据按编号找到普通行。反查沿用搜索行的命名|迁 ac2f576|离线关闭 e8874d4，`spec19_reverse_evidence_keeps_its_row_in_selection_copy_and_export` 和 `normal_reverse_freezes_filter_then_shiny_reverse_stops_without_more_bytes` 验同帧、错帧和保护停机|10|
+|X54b|X 12-15 独立预审 `1007dc8` / 19 / P2|锁 20 实测 20 或 22，分页按行号能查到，复制返回 0，快照、轮次和会话导出都漏实测。导出仍读追加反查前的表|迁 939fed5|离线关闭 e8874d4，`spec19_reverse_evidence_keeps_its_row_in_selection_copy_and_export` 核对 TSV 和四种范围的真实 CSV|10|
+|X54c|X 12-15 `1007dc8` / 19 / P2|第 101 行为反查，第一页有同 Adv 行。证据按钮未翻页，候选编号和快照行号混用|旧 e55a184|离线关闭 e8874d4，`verify-records-logs.mjs` 验证据与停机按钮跨页定位、切回锁定行及复制目标|10|
+|X54d|X 12-15 `1007dc8` / 19 / P3|真实唯一命中只有 `unique`，页面要求同时有 `matched`，不显示唯一徽标|迁 ac2f576 与 4634ebb 组合|离线关闭 e8874d4，`verify-records-logs.mjs` 只给唯一标签，检查实测行文案|10|
+|X54e|X 12-15 `1007dc8` / 19、LOOP / P3|样例连续同物种两轮沿用同一组候选编号，反查保护又直接替换锁定行。无法复现桌面双行选择|测 e3f9716|离线关闭 e8874d4，`workspace-controls.test.ts` 检查跨轮唯一、同帧分行与停机证据|—|
+|X54f|X 12-15 `1007dc8` / 19 / P3|样例用不存在的快照行号复制，仍写空摘要覆盖剪贴板。空结果判断只看候选编号|测 e55a184、4634ebb|离线关闭 e8874d4，`workspace-controls.test.ts` 先命中再落空，只写一次|—|
+|X55a|X 12-15 独立预审 `1007dc8` / 05、09 / P2|初值 0，循环两轮，开关为真时声明并按 A，轮末加 1。跨轮只识别常量写入，漏掉第二轮唯一声明|回 9222669 覆盖不足|离线关闭 a81545e，`spec05_counted_gate_updates_follow_the_real_pass`、`spec05_counted_gate_keeps_the_last_value_and_counter_scope` 与 `spec05_loop_advance_reaches_the_wire_after_gateway_admission` 验更新顺序、计数器与实发|04|
+|X55b|X 12-15 独立预审 `1007dc8` / 05 / P2|门、开均初始 0，循环两轮按门给开赋 1 或 0，轮末门置 1。循环外按开声明并按 A。反向扫描错过轮末更新|回 9222669 覆盖不足|离线关闭 a81545e，`spec05_last_conditional_assignment_drives_the_gate_after_the_loop`、`spec05_loop_advance_reaches_the_wire_after_gateway_admission` 验 0、1 和多轮与注入 37 ms|04|
+|X55c|X 12-15 独立预审 `1007dc8` / 05、09 / P2|`$x=NOT (0 OR 改())`，函数置门为 1 并返回 1，按门声明。未穿过外层 NOT 追踪实际调用|回 f57080d，8dac607 未覆盖|离线关闭 a81545e，`spec05_wrapped_short_circuit_calls_still_follow_evaluation_order`、`spec05_loop_advance_reaches_the_wire_after_gateway_admission` 验实际短路与按键|04|
+|X55d|X 12-15 `1007dc8` 后隔离草稿 / 05、09 / P1|门初始 0，改写 1 返回 0。`$x=NOT ($$门 OR 改())` 后按 `$$门 AND NOT $x` 声明。以新门值重算先前入栈的左值会误放，实际未声明|回 本次未提交草稿|离线关闭 a81545e，`spec05_wrapped_short_circuit_calls_still_follow_evaluation_order` 和 `rejects_invalid_advance_before_any_controller_input` 验实际跳过及首键前拦截|04|
+|X56a|X 12-15 `1007dc8` → `a81545e` / 05 / P2|门初始 0，两轮开头门等于 2 则 CONTINUE，门为真时声明并按 A，轮末置 1。含跳转的路径仍可能误拒|回 5ea1c8d，9222669 未覆盖|暂缓 未修复，a81545e 的 `spec05_leading_constant_keeps_the_action_inside_the_guard` 验 BREAK、CONTINUE 替代写法，原因见下|04|
+|X56b|X 12-15 `1007dc8` → `a81545e` / 05 / P2|门初始 0，两轮只在门非零时声明并按 A，轮末加 1073741824。可能有 32 位回绕，等差计算拒绝证明唯一命中|回 5ea1c8d，a81545e 未覆盖|暂缓 未修复，3b8ce87 的 `spec05_leading_constant_keeps_the_action_inside_the_guard` 验前移后第二轮按键，原因见下|04|
+|X56c|X 12-15 `1007dc8` → `a81545e` / 05 / P2|开初始 0，三轮按开是否不等于 1 写入 1 或 0，循环后按开声明并按 A。分支反过来改变下一轮条件，无稳定常量|回 5ea1c8d，9222669 未覆盖|暂缓 未修复，a81545e 的 `spec05_leading_constant_keeps_the_action_inside_the_guard` 验三轮反馈替代写法，原因见下|04|
+|X56d|X 12-15 `1007dc8` → `a81545e` / 05 / P2|门初始 0，改写 0 返回 0。`$x=NOT ($$门 OR 改())` 后按 x 声明并按 A。预检只推断返回类型，不能证明返回值|回 5ea1c8d，f57080d 未覆盖|暂缓 未修复，a81545e 的 `spec05_leading_constant_keeps_the_action_inside_the_guard` 验返回值替代写法，原因见下|04|
+
+### X56 自定义过帧脚本的兼容边界
+
+旧版只认头部声明，这些脚本在专项起点已被拒绝。放宽后仍有一部分能实际注入一次的自定义脚本在游戏输入前被拦截。36,800 份不同脚本中，两端运行器均只按一次 A 而预检拒绝的有 4,770 份。按文本先归入含跳转的 4,279 份（BREAK 2,943、CONTINUE 1,336，可能同时含大整数），其余为大整数 129、跨轮反馈 48、依赖函数结果 314。这是构造样本的分组，不能推算玩家遇到的概率。
+
+跳转可能绕过更新或提前退出，回绕会破坏单调性，反馈和函数结果可能依赖前序状态。直接放行会把未赋值或重复赋值的脚本带入自动流程。在没有安全证明前，暂缓扩大识别范围，也不在预检执行任意用户循环和函数。对这批脚本只把 `_目标帧数=10` 这样的数字常量声明移至主流程入口，保留原条件与按键位置，原版和 Rust 注入 37 后全部只按一次 A、持续 37 ms。替代写法不等于原脚本已修复。后续按原写法可注入、相邻跳过或重复声明仍拦截验收。
 
 ## 上轮六项和撤回决定
 
