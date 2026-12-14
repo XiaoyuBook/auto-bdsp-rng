@@ -264,8 +264,9 @@ it.each(['hunt', 'tid'] as const)('%s 接管和结束不会自动恢复键盘，
     await request(backend, 'controller.setKeyboard', { enabled: true });
     // SPEC-LOCK/29：接管应结束当前录制，整个准备和运行阶段不能经另一条命令恢复录制。
     await request(backend, 'scripts.record', { action: 'start' });
+    // SPEC-05：样例预检会验证脚本文件，接管用例应选用内置撞闪脚本。
     const { runId } = kind === 'hunt'
-      ? await request(backend, 'hunt.start', { config: { ...backend.hunt, scripts: { ...backend.hunt.scripts, shiny: '触发.txt' } } })
+      ? await request(backend, 'hunt.start', { config: { ...backend.hunt, scripts: { ...backend.hunt.scripts, shiny: '阿尔宙斯.txt' } } })
       : await request(backend, 'tid.start', { config: backend.tid });
     expect(getState().task?.status).toBe('preparing');
     expect(getState().controllerKeyboard?.enabled).toBe(false);
