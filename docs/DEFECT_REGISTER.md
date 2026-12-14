@@ -94,6 +94,10 @@ X 的首次复核日期均为 12-14。无另注时基于 `82905a3`，本次改�
 |X37|X `f521302` / 05 / P1|`_目标帧数=初始帧()` 的函数会按 B，或切换后下标越界。运行时在右值产生副作用后才覆盖参数|迁 dd91719|离线关闭 f8c4901，`spec05_advance_replaces_the_default_expression_before_it_can_send_input` 验 B、A 变为仅 A，17/37 ms，冻结副本复用|04|
 |X38|X 预审 `64456d6`、B2.3 的提示 / 09、17 / P3|S03b 范围缩至 1，仅同步表 0 仍可达，过滤后只提示没有候选，丢失换队首原因|回 bfc9165 只修抢锁|离线关闭 090e821，`spec09_only_an_otherwise_reachable_lead_switch_explains_the_empty_search` 验停机详情、Delay 2 和 off 反向对照、零游戏键|07|
 |X39|X `090e821` 上的执行前检查 / 05、10 / P3|校正失败夹具跳过预检并将只有 `B 1` 的脚本塞入过帧槽，执行前复核后暴露无法注入|测 ffb229e|离线关闭 9222669，`spec10_transition_failure_restarts_while_normal_failure_recaptures_in_place` 验实际注入 2 后按一次 B，原校正超时、重开、补救断言均保留|—|
+|X40|X 独立预审 `d43476f` / 21、32 / P2|飘飘球及 7 种化石目标卡片显示无保底 V。原版和 Rust 均为 3V，仅前端预设抄成 0|迁 d68240a|离线关闭 510bbd4，`hunt-spec.test.ts` 渲染 47 种目标。Edge 两种尺寸共 94 次选择，16 处错误归零，生成算法不变|—|
+|X41a|X 独立预审 `d43476f` / 05 / P2|`FOR 2` 先声明、按 A 再 `BREAK`，或常真 `WHILE` 声明后直接跳出。按循环上限误推重复写，漏掉计数器只选一轮的分支|回 9222669|离线关闭 406d75a，`counted_guards_admit_exactly_one_real_parameter_write` 验 720 组和大跨度，`spec05_loop_advance_reaches_the_wire_after_gateway_admission` 以达克莱伊 295、Delay 258 验网关发 A 37 ms 后归中|04|
+|X41b|X 独立预审 `d43476f` / 05 / P2|`$x=0`、`$y=1`、`FOR 2` 内 `$x=$y`，之后 `IF $x` 声明。未区分循环外不变的读数与被改写的变量，误拒合法副本|回 9222669|离线关闭 406d75a，`spec05_loop_declaration_drives_one_real_advance_press` 验复制、跳过首轮、次轮退出和单轮声明等六个副本均实发一次 A 37 ms|04|
+|X41c|X `510bbd4` 后隔离草稿 / 05 / P1|`$x=2`，`$i=0 TO 1` 中条件 `$i!=$x`，用空环境将外部变量当成 0，可能准入重复写入|回 本次未提交草稿|离线关闭 406d75a，`rejects_invalid_advance_before_any_controller_input` 验未经证明的比较不能当作常量边界，启动前零报文|04|
 
 ## 上轮六项和撤回决定
 
