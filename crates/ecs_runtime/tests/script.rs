@@ -1623,3 +1623,155 @@ fn called_switch_write_keeps_the_entry_type() {
         assert_eq!(admitted, valid, "{text}");
     }
 }
+
+// SPEC-05/09：按原版把 37 注入分支内的声明，既看写入也看 A 的实际按下、松开与终态。
+// 若没有写入，或原版在循环内写多次，不能把一次成功的按键当作准入依据。
+fn check_guarded_injection(text: &str, writes: usize) {
+    let mut program = compile_text("开关.ecs", text).unwrap();
+    let admitted = program.integer_initializer("_目标帧数").is_some();
+    program.replace_entry_integer("_目标帧数", 37);
+    let (events, clock, mut pad, mut labels, _) = fixtures();
+    let mut run = ScriptRuntime::new("开关", program, clock.clone(), &mut pad, &mut labels);
+    let completed = drain(&mut run, &clock).is_ok();
+    assert_eq!(completed, writes <= 1, "{text}");
+    if writes == 1 {
+        assert!(run.assigned_in_entry("_目标帧数"));
+        assert_eq!(
+            &*events.borrow(),
+            &[
+                Event::Input(0, button("A", true)),
+                Event::Input(37, button("A", false)),
+                Event::Settled(true, true)
+            ],
+            "{text}"
+        );
+    } else if writes == 0 {
+        assert!(!run.assigned_in_entry("_目标帧数"));
+        assert_eq!(&*events.borrow(), &[Event::Settled(false, true)], "{text}");
+    }
+    assert_eq!(admitted, writes == 1, "{text}");
+}
+
+#[test]
+fn constant_flag_loops_match_the_actual_injection_and_input() {
+    // SPEC-05：独立按每轮选择计算写入次数。门值可在声明前、轮末或跳转前被覆盖。
+    let hit = "IF $门\n_目标帧数=100\nA _目标帧数\nENDIF";
+    for (first, last, step) in [(1, 1, 1), (1, 2, 1), (1, 3, 1), (3, 1, -1), (-1, 4, 2)] {
+        for initial in [0, 1] {
+            for tail in [0, 1] {
+                for op in ["==", "!=", "<", ">"] {
+                    for threshold in 0..=3 {
+                        for branch in ["BREAK", "CONTINUE", "$门=0", "$门=1"] {
+                            let mut flag = initial;
+                            let mut count = 0;
+                            let mut i = first;
+                            while if step > 0 { i <= last } else { i >= last } {
+                                let selected = match op {
+                                    "==" => i == threshold,
+                                    "!=" => i != threshold,
+                                    "<" => i < threshold,
+                                    _ => i > threshold,
+                                };
+                                i += step;
+                                if selected {
+                                    match branch {
+                                        "BREAK" => break,
+                                        "CONTINUE" => continue,
+                                        "$门=0" => flag = 0,
+                                        _ => flag = 1,
+                                    }
+                                }
+                                count += flag;
+                                flag = tail;
+                            }
+                            let start = format!(
+                                "$门={initial}\nFOR $i={first} TO {last} STEP {step}\nIF $i{op}{threshold}\n{branch}\nENDIF"
+                            );
+                            check_guarded_injection(
+                                &format!("{start}\n$门={tail}\nNEXT\n{hit}"),
+                                flag,
+                            );
+                            check_guarded_injection(
+                                &format!("{start}\n{hit}\n$门={tail}\nNEXT"),
+                                count,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 超大循环只分析比较分界。第一轮进入、后续进入、跨段再写三种情况不能混用。
+    for (initial, tail, once) in [(1, 0, true), (0, 1, false), (1, 1, false), (0, 0, false)] {
+        let body =
+            format!("$门={initial}\nFOR $i=-2147483647 TO 2147483647\n{hit}\n$门={tail}\nNEXT");
+        assert_eq!(
+            compile_text("边界.ecs", &body)
+                .unwrap()
+                .integer_initializer("_目标帧数")
+                .is_some(),
+            once,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn short_circuit_calls_only_change_the_gate_if_evaluated() {
+    // SPEC-05：右侧调用受短路影响。用左值和运算符独立求期望，不把未求值的赋值算成已执行。
+    for old in [0, 1] {
+        for new in [0, 1] {
+            for (lhs, truth) in [
+                ("0", false),
+                ("1", true),
+                ("$x", old == 1),
+                ("1-$x", old == 0),
+            ] {
+                for op in ["AND", "OR"] {
+                    let expected = if truth == (op == "AND") { new } else { old };
+                    for (guard, writes) in [("$$门", expected), ("1-$$门", 1 - expected)] {
+                        let text = format!(
+                            "$$门={old}\n$x={old}\nFUNC 改(): INT\n$$门={new}\nRETURN 1\nENDFUNC\n$y={lhs} {op} 改()\nIF {guard}\n_目标帧数=100\nA _目标帧数\nENDIF"
+                        );
+                        check_guarded_injection(&text, writes);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_short_circuit_calls_use_each_left_operand() {
+    // SPEC-05/09：AND 优先于 OR。对照显式括号，右侧会将判断条件翻转。
+    for a in [0, 1] {
+        for b in [0, 1] {
+            for (test, called) in [
+                ("$a OR $b AND 改()", a == 0 && b == 1),
+                ("($a OR $b) AND 改()", a == 1 || b == 1),
+                ("$a AND $b OR 改()", a == 0 || b == 0),
+                ("($a AND $b) OR 改()", a == 0 || b == 0),
+            ] {
+                for old in [0, 1] {
+                    let text = format!(
+                        "$$门={old}\n$a={a}\n$b={b}\nFUNC 改(): INT\n$$门={}\nRETURN 1\nENDFUNC\n$y={test}\nIF $$门\n_目标帧数=100\nA _目标帧数\nENDIF",
+                        1 - old
+                    );
+                    check_guarded_injection(&text, if called { 1 - old } else { old });
+                }
+            }
+        }
+    }
+    // 注入前默认值不能用来证明另一项声明必到，未知设备读数也不能代替实际求值。
+    for guard in ["_目标帧数", "RAND(2)", "$$TIME"] {
+        let text = format!(
+            "_目标帧数=100\n$$门=1\nFUNC 改(): INT\n$$门=0\nRETURN 1\nENDFUNC\n$y={guard} OR 改()\nIF $$门\n$精灵切换开关=0\nENDIF"
+        );
+        let p = compile_text("待注入.ecs", &text).unwrap();
+        assert_eq!(
+            p.integer_initializer_with_inputs("$精灵切换开关", &["_目标帧数"]),
+            None,
+            "{text}"
+        );
+    }
+}

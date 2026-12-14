@@ -51,6 +51,9 @@ fn rejects_invalid_advance_before_any_controller_input() {
         "_目标帧数 = 1\n_目标帧数 = \"2\"",
         "$初值 = \"100\"\n_目标帧数 = $初值",
         "FUNC 未调用\n_目标帧数 = 100\nENDFUNC",
+        // SPEC-05/09：轮末写 1 后，第二和第三轮都会写只读参数。右侧调用实际清零时则一次也不写。
+        "$门=0\nFOR $i=1 TO 3\nIF $i==3\n$门=1\nENDIF\nIF $门\n_目标帧数=100\nA _目标帧数\nENDIF\n$门=1\nNEXT",
+        "$$门=1\n$x=0\nFUNC 改(): INT\n$$门=0\nRETURN 1\nENDFUNC\n$y=$x OR 改()\nIF $$门\n_目标帧数=100\nA _目标帧数\nENDIF",
         // SPEC-05：调用修改根变量后，不能再按原值判定唯一声明会执行。
         "$$门=1\nFUNC 准备\n$$门=0\nENDFUNC\nCALL 准备\nIF $$门\n_目标帧数=1\nENDIF\nB 1",
         "$门=1\nFUNC 准备\n$门-=1\nENDFUNC\nCALL 准备\nIF $门\n_目标帧数=1\nENDIF\nB 1",
@@ -88,46 +91,55 @@ fn spec05_loop_advance_reaches_the_wire_after_gateway_admission() {
     use controller_port::{SwitchButton, SwitchReport};
 
     // SPEC-05：达克莱伊黄金行 295，Delay 258，无闪帧。测种后应过 37 帧，验证不会按默认 10 松开。
-    let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
-    let text = "FOR 2\n_目标帧数=10\nA _目标帧数\nBREAK\nNEXT";
-    replay.request("scripts.save", json!({"path":"advance.txt","text":text}));
-    let ivs = [31, 22, 31, 25, 27, 31];
-    let config = full_hunt_config(json!({
-        "target":{"species":491,"groups":[{"ivMin":ivs,"ivMax":ivs,"height":[143,143],"weight":[70,70]}]},
-        "seedConfigId":"config_hunt_replay.json", "start":"capture", "range":295, "maxWait":1,
-        "delay":{"strategy":"fixed","base":258,"nextEstimate":258,"window":5}, "shinyThresholdSec":0,
-        "scripts":{"advance":"advance.txt","shiny":"shiny.txt"}
-    }));
-    let checks = replay.request("hunt.preflight", json!({"config":config}));
-    assert!(
-        checks["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|i| i["id"] == "advance" && i["status"] == "ok"),
-        "{checks}"
-    );
-    replay.request("hunt.start", json!({"config":config}));
-    replay.capture(1, &replay::corpus());
-    assert_eq!(
-        replay.event("target.locked", |_| true)["candidate"]["adv"],
-        295
-    );
-    let pressed = replay.pressed_index(replay.capture_fence, |r| r.buttons == [SwitchButton::A]);
-    let start = replay.clock.now_ms();
-    // 在模拟串口回调处取松键时刻。即使后续的校正也能消费时钟推进，提前松开仍会留下证据。
-    let clock = replay.clock.clone();
-    let (times, received) = std::sync::mpsc::channel();
-    replay.serial.observe_reports(move |_| {
-        let _ = times.send(clock.now_ms());
-    });
-    replay.clock.tick_to(start + 36);
-    replay.clock.tick_to(start + 37);
-    replay.event("phase", |e| e["phase"] == "correction");
-    assert_eq!(replay.reports()[pressed + 1], SwitchReport::NEUTRAL);
-    assert_eq!(received.try_recv().unwrap(), start + 37);
-    replay.core.emergency_stop();
-    replay.shutdown();
+    for text in [
+        "FOR 2\n_目标帧数=10\nA _目标帧数\nBREAK\nNEXT",
+        // SPEC-05：轮末开关只在下一轮生效，最后一轮的写入也可能决定循环外的声明。
+        "$门=0\nFOR $i=1 TO 2\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF\n$门=1\nNEXT",
+        "$门=0\nFOR $i=1 TO 2\nIF $i==0\nBREAK\nENDIF\n$门=1\nNEXT\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF",
+        // SPEC-05/09：右侧调用未被短路时，要按实际写入的条件变量决定能否注入。
+        "$$门=0\n$x=0\nFUNC 改(): INT\n$$门=1\nRETURN 1\nENDFUNC\n$y=$x OR 改()\nIF $$门\n_目标帧数=10\nA _目标帧数\nENDIF",
+    ] {
+        let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+        replay.request("scripts.save", json!({"path":"advance.txt","text":text}));
+        let ivs = [31, 22, 31, 25, 27, 31];
+        let config = full_hunt_config(json!({
+            "target":{"species":491,"groups":[{"ivMin":ivs,"ivMax":ivs,"height":[143,143],"weight":[70,70]}]},
+            "seedConfigId":"config_hunt_replay.json", "start":"capture", "range":295, "maxWait":1,
+            "delay":{"strategy":"fixed","base":258,"nextEstimate":258,"window":5}, "shinyThresholdSec":0,
+            "scripts":{"advance":"advance.txt","shiny":"shiny.txt"}
+        }));
+        let checks = replay.request("hunt.preflight", json!({"config":config}));
+        assert!(
+            checks["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["id"] == "advance" && i["status"] == "ok"),
+            "{checks}"
+        );
+        replay.request("hunt.start", json!({"config":config}));
+        replay.capture(1, &replay::corpus());
+        assert_eq!(
+            replay.event("target.locked", |_| true)["candidate"]["adv"],
+            295
+        );
+        let pressed =
+            replay.pressed_index(replay.capture_fence, |r| r.buttons == [SwitchButton::A]);
+        let start = replay.clock.now_ms();
+        // 在模拟串口回调处取松键时刻。即使后续的校正也能消费时钟推进，提前松开仍会留下证据。
+        let clock = replay.clock.clone();
+        let (times, received) = std::sync::mpsc::channel();
+        replay.serial.observe_reports(move |_| {
+            let _ = times.send(clock.now_ms());
+        });
+        replay.clock.tick_to(start + 36);
+        replay.clock.tick_to(start + 37);
+        replay.event("phase", |e| e["phase"] == "correction");
+        assert_eq!(replay.reports()[pressed + 1], SwitchReport::NEUTRAL);
+        assert_eq!(received.try_recv().unwrap(), start + 37);
+        replay.core.emergency_stop();
+        replay.shutdown();
+    }
 }
 
 #[test]
