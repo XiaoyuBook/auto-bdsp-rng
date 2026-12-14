@@ -119,6 +119,20 @@ X 的首次复核日期为 12-14，跨日复核另注。无另注时基于 `8290
 |X49b|X 独立预审 `b39e19c`，复核 `062953a` / 05 / P2|循环两轮，仅第一轮置 1，按开关声明后轮末清零。只按计数器判次数，误拒跨轮条件决定的唯一写入|回 9222669，406d75a 未覆盖|离线关闭 0025d30，`constant_flag_loops_match_the_actual_injection_and_input` 验正负步长、跳转、内外两种声明共 2560 组与超大边界，`spec05_loop_advance_reaches_the_wire_after_gateway_admission` 验第二轮声明|04|
 |X49c|X 独立预审 `b39e19c`，扩展 12-15 `062953a` / 05、09 / P2|`$y=0 OR 改()`，函数写 1 后条件才满足。只要调用前有短路指令，就把确定的条件当成未知。嵌套时还要按优先级逐层判定|回 f57080d 的调用追踪仍误拒，旧预检 5ea1c8d 只看头部|离线关闭 0025d30，`short_circuit_calls_only_change_the_gate_if_evaluated`、`nested_short_circuit_calls_use_each_left_operand` 验 64＋32 组和三类未知，`spec05_loop_advance_reaches_the_wire_after_gateway_admission` 验右侧调用|04|
 |X49d|X 12-15 `062953a` 后隔离草稿 / 05 / P1|初值 0，三轮中第三轮先写 1，开关为真时声明，轮末写 1。反向检查漏掉第二轮已声明，误放重复写入。只在隔离试验中出现|回 本次未提交草稿|离线关闭 0025d30，`constant_flag_loops_match_the_actual_injection_and_input` 验重复写入，`rejects_invalid_advance_before_any_controller_input` 验预检、启动和零报文|04|
+|X50a|X 12-15 独立预审 `673fb21` / 22、9C / P1|磁盘 `[]` 或 `[[654321],"custom.json",100]` 按序补成 TID 配置，缓存草稿 123456 覆盖原件。X07 对语法损坏的防护漏掉位置数组|旧 4128979，295bdcc 未覆盖|离线关闭 5afe9db，`corrupt_tid_file_blocks_cached_drafts_but_readable_legacy_files_still_work` 核对四入口、重复键、BOM 及旧对象|09|
+|X50b|X 12-15 `673fb21` / 22、LOCK、9C / P1|预检通过后接管中途原件被写坏，TID 仍提交并返回运行号。待提交对象未复查原件|回 2821d53|离线关闭 5afe9db，`prepared_tid_preserves_damage_during_takeover` 与 `tid_start_commits_only_after_takeover_and_worker_admission` 验旧文件、无准备事件、零游戏键与释放|09|
+|X50c|X 12-15 `673fb21` / 08、9C / P1|定点或托管已完成合并，提交前文件只剩左花括号，旧事务仍成功写回。两个入口共用未复查的待提交设置|回 556d07a|离线关闭 5afe9db，`prepared_hunt_and_starter_configs_preserve_damage_during_takeover` 验两模式均保留原始字节|—|
+|X51|X 12-15 独立预审 `673fb21` / 06、LOCK / P2|第 0 轮断流，串口首报或 HOME 失败。运行器先排空并丢掉清理结果，网关只向弹窗和通知发视频错误|旧 01dd053|离线关闭 b3042b2，`video_fault_parks_controller_and_notifies_during_preparation_and_wait`、`tid_preparation_keeps_video_and_neutral_failures_in_the_round_zero_report` 验 HOME 时序、失败与未确认、重连及通知|05|
+|X52a|X 12-15 `b3042b2` / LOOP、22、9C / P1|定点与 TID 轮次填 `["infinite"]` 或 `["count",2]` 被当成有名称的轮次对象。磁盘与提交均接受|旧 4128979|离线关闭 05414de，`tid_drafts_cannot_reset_saved_targets_or_scripts`、`invalid_documents_cannot_be_hidden_or_replaced_by_any_entry` 验三种轮次与文件保护|—|
+|X52b|X 12-15 `b3042b2` / 01、09、22、9C / P1|起点写成 `{"script":null}`，或 Delay 策略写成 `{"fixed":null}`，枚举按对象解码，启动和保存都误认成有效选择|旧 4128979|离线关闭 05414de，`corrupt_tid_file_blocks_cached_drafts_but_readable_legacy_files_still_work`、`invalid_documents_cannot_be_hidden_or_replaced_by_any_entry` 验起点、策略和多候选选项|—|
+|X52c|X 12-15 `b3042b2` / 21、9C / P1|`target:[387,[{}]]` 位置数组能通过保存并在下一次编辑时改写原件。没有要求目标对象按名读取|旧 4128979|离线关闭 05414de，`empty_or_truncated_full_requests_cannot_reset_saved_player_settings`、`invalid_documents_cannot_be_hidden_or_replaced_by_any_entry` 验草稿与已有文件|—|
+|X52d|X 12-15 独立预审 `673fb21`，复核 `b3042b2` / 10、9C / P1|四个字段齐全但 `onFail:"oops"`。存储只检查字符串类型，运行器把未知值当进入下一轮，可能丢掉本轮补救机会|旧 4128979|离线关闭 05414de，`empty_or_truncated_full_requests_cannot_reset_saved_player_settings` 与 `invalid_documents_cannot_be_hidden_or_replaced_by_any_entry`。自 d68240a 起类型契约仅 nextRound 和 reseed|04|
+|X52e|X 12-15 `b3042b2` / 09、9C / P2|`syncMode:"oops"` 能覆盖原配置。有效选项只在普通运行预检中检查|旧 4128979|离线关闭 05414de，`invalid_documents_cannot_be_hidden_or_replaced_by_any_entry` 核对单项和整档读写，三种合法状态由 `legal_hunt_pairs_reach_the_expected_slot_and_trigger` 覆盖|—|
+|X52f|X 12-15 `b3042b2` / 9C、24 / P1|OCR 文件 `[1,{}]`、框或矩形为位置数组，编辑另一个框后整份文件被改写。读取按顺序匹配字段|旧 4128979|离线关闭 05414de，`positional_ocr_data_cannot_be_rewritten_as_named_regions`，另验 `ocr_regions_use_legacy_defaults_and_source_pixel_overrides` 中退役区域被忽略|12|
+|X52g|X 12-15 `b3042b2` 同轮工作稿 / 9C / P3|OCR 版本 2 或矩形越界时拒绝读写，但只报原因，漏掉备份和重配提示|旧 4128979|离线关闭 05414de，`positional_ocr_data_cannot_be_rewritten_as_named_regions` 验版本、坐标和保护提示|—|
+|X52h|X 12-15 `b3042b2` / 09、10、22、9C / P2|样例把位置轮次、对象起点或未知选项保存为回放设置。按钮入口只查缺字段，未核对已填写的类型|旧 ≤82905a3|离线关闭 05414de，`preflight.test.ts` 逐个核对两个任务的保存、预检、启动及原配置|—|
+|X53a|X 12-15 独立预审 `673fb21` / 05 / P2|两轮、初值 0、轮末置 1，按 `$门==1` 或 `$门!=0` 声明一次。比较式强制要求一边是只读计数器，X49b 只接受裸开关|回 9222669，0025d30 覆盖不足|离线关闭 8dac607，`spec05_loop_flag_comparisons_follow_the_previous_pass` 及 `spec05_loop_advance_reaches_the_wire_after_gateway_admission` 验 37 ms 实发|04|
+|X53b|X 12-15 独立预审 `673fb21` / 05、09 / P2|函数在 `(0 OR 改()) OR 0` 或首个 IF 条件写入开关，声明一次却拒绝。X49c 只沿赋值的右子树找调用|回 f57080d，0025d30 覆盖不足|离线关闭 8dac607，`spec05_short_circuit_calls_follow_both_subtrees_and_if_conditions`、`spec05_short_circuit_writes_cannot_prove_a_skipped_branch`、`spec05_loop_advance_reaches_the_wire_after_gateway_admission`|04|
 
 ## 上轮六项和撤回决定
 
@@ -134,6 +148,7 @@ X 的首次复核日期为 12-14，跨日复核另注。无另注时基于 `8290
 
 - **R02**（R.2，原报 P1）已撤回。已有可达候选后末段只剩 2、3 帧，未声明 `_闪帧` 可等待，声明 60 则顺延。SPEC-17 只统计搜索阶段无可达候选，见 `82905a3` 的 `spec31_original_final_adjust_and_fixed_wait_boundaries` 和 `090e821` 的 `spec17_four_late_locks_on_one_seed_never_count_as_empty_searches`，两种余量均验证同 Seed 四次锁定后错过、三次重开、未声明对照实发 A。
 - **B-LOCK**（12-09 `e641a7b`，原报 P2）已撤回。预检后收回手柄，即使 `RUN_BUSY` 也保持待机，按玩家决定 `3efef73` 和 SPEC-LOCK 验收。
+- **X-SCOPE**（12-15 `673fb21`，X53 的对照组）原版拒绝在 `IF` 外读取分支内首次声明的 `_目标帧数`。无 `IMPORT` 的 Rust 脚本已有较宽的跨块读取规则，见 `187a777` 的兼容分支。没有把三份原版编译失败的脚本当作合法性依据，也不额外禁止现有 Rust 脚本。与原版共用时请在同一分支声明和使用。
 - **B-NPC** 首校强制至少一只的建议未采用。用户要求提示后始终用实际配置，填 0 就用 0。眼睛阈值按 Project_Xs 接受闭区间，逐帧比较仍为开区间。TID 首轮脚本前检查缩放、64 眨测量点起算、手动校正默认范围、独立 ID 表简洁布局均按已确认主线行为保留。
 
 ## 第三轮配置、Delay 与启动
