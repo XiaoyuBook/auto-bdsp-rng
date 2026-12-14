@@ -51,6 +51,9 @@ fn rejects_invalid_advance_before_any_controller_input() {
         "_目标帧数 = 1\n_目标帧数 = \"2\"",
         "$初值 = \"100\"\n_目标帧数 = $初值",
         "FUNC 未调用\n_目标帧数 = 100\nENDFUNC",
+        // SPEC-05：调用修改根变量后，不能再按原值判定唯一声明会执行。
+        "$$门=1\nFUNC 准备\n$$门=0\nENDFUNC\nCALL 准备\nIF $$门\n_目标帧数=1\nENDIF\nB 1",
+        "$门=1\nFUNC 准备\n$门-=1\nENDFUNC\nCALL 准备\nIF $门\n_目标帧数=1\nENDIF\nB 1",
         "IF 0\n_目标帧数 = 100\nENDIF",
         "# _目标帧数 = 100",
         "# _目标帧数 = 100\nA 1",
@@ -158,6 +161,12 @@ fn sync_injection_requires_real_main_script_initializers() {
             "_瞬移精灵槽位 = 1\n_瞬移精灵槽位 = 2",
             ["missing", "missing"],
         ),
+        // SPEC-09：主流程已经声明过整数时，被调用函数也不能把开关改成字符串。
+        (
+            "$精灵切换开关=0\nFUNC 准备\n$精灵切换开关='0'\nENDFUNC\nCALL 准备",
+            "_瞬移精灵槽位=1",
+            ["missing", "ok"],
+        ),
         (
             "FUNC 未调用\n$精灵切换开关 = 0\nENDFUNC",
             "_瞬移精灵槽位 = \"2\"",
@@ -234,5 +243,58 @@ fn spec31_adjusts_flash_in_the_entry_function_before_home() {
         replay.request("scripts.read", json!({"path":"shiny.txt"}))["text"],
         text
     );
+    replay.shutdown();
+}
+
+#[test]
+fn spec09_called_input_guards_are_rejected_before_the_seed_script() {
+    // SPEC-05/09：37 帧跳过开关、100 帧写入开关。尚未测种时不能只按默认 100 放行。
+    // 关闭同步无需切换，仍可使用相同脚本。游走槽位与闪帧的依赖走相同检查。
+    let replay = Replay::new(|_, _, _| String::new(), |_| {});
+    let mut setup = full_hunt_config(json!({
+        "target":{"species":481,"groups":[{"height":[1,255]}]},"seedConfigId":"config_hunt_replay.json",
+        "start":"script","syncNature":"固执","shinyThresholdSec":0,
+        "scripts":{"seed":"seed.txt","advance":"advance.txt","shiny":"shiny.txt"}
+    }));
+    for (advance, shiny, slot, missing) in [
+        (
+            "_目标帧数=100\n$$允许=1\nFUNC 准备\nIF _目标帧数 < 50\n$$允许=0\nENDIF\nENDFUNC\nCALL 准备\nIF $$允许\n$精灵切换开关=0\nENDIF\nIF $精灵切换开关\nA _目标帧数\nENDIF\nB 1",
+            "_瞬移精灵槽位=1\nX 1",
+            "advance",
+            "$精灵切换开关",
+        ),
+        (
+            "_目标帧数=1\n$精灵切换开关=0",
+            "_闪帧=60\n$$允许=1\nFUNC 准备\nIF _闪帧 < 50\n$$允许=0\nENDIF\nENDFUNC\nCALL 准备\nIF $$允许\n_瞬移精灵槽位=1\nENDIF\nX 1",
+            "shiny",
+            "_瞬移精灵槽位",
+        ),
+    ] {
+        replay.request("scripts.save", json!({"path":"advance.txt","text":advance}));
+        replay.request("scripts.save", json!({"path":"shiny.txt","text":shiny}));
+        for mode in ["off", "sync", "noSync"] {
+            setup["syncMode"] = json!(mode);
+            let before = replay.reports();
+            let payload = json!({"config":setup});
+            let checks = replay.request("hunt.preflight", payload.clone());
+            let item = checks["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == slot)
+                .unwrap();
+            assert_eq!(
+                item["status"],
+                if mode == "off" { "ok" } else { "missing" },
+                "{mode} {item}"
+            );
+            if mode != "off" {
+                let error = replay.core.request("hunt.start", payload).unwrap_err();
+                assert_eq!(error.code.as_deref(), Some("PREFLIGHT_BLOCKED"));
+                assert!(error.message.contains(missing), "{error:?}");
+            }
+            assert_eq!(before, replay.reports());
+        }
+    }
     replay.shutdown();
 }

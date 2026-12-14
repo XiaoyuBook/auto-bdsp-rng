@@ -193,6 +193,154 @@ impl ScriptProgram {
         }
     }
 
+    // SPEC-05/30：入口和库的函数体都有自己的调用栈，不是主流程声明。
+    pub(crate) fn in_function(&self, address: &[usize]) -> bool {
+        address.len() > 2
+            && self.signatures[&address[..2]]
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("FUNC"))
+    }
+
+    // SPEC-05/09：只沿编译器已经确定的短路跳转跳过调用。没有字面值就不能假定调用发生。
+    fn literal_branch(&self, pc: usize) -> Option<bool> {
+        let Op::Branch { truth, .. } = self.code[pc].op else {
+            return None;
+        };
+        match &self.code[pc.checked_sub(1)?].op {
+            Op::Push(v) => Some(v.truth() == truth),
+            _ => None,
+        }
+    }
+
+    // SPEC-05/09/30：函数可改写 $$ 和定义方已有的根变量。只从调用点追踪相关写入，
+    // 不执行函数、不读设备。沿用真实跳转目的地，只保留必经的常量，递归或条件写入视作未知。
+    fn called_writes<'a>(
+        &'a self,
+        name: &'a str,
+        needed: &BTreeSet<(bool, &str)>,
+    ) -> Vec<(&'a Instruction, bool)> {
+        let mut result = Vec::new();
+        let mut pending = vec![(name, true)];
+        let mut seen = BTreeSet::new();
+        let mut repeated = false;
+        while let Some((callee, mut direct)) = pending.pop() {
+            let Some(function) = self.functions.get(callee) else {
+                continue;
+            };
+            if !seen.insert(callee) {
+                repeated = true;
+                continue;
+            }
+            let owner = &self.code[function.entry].address;
+            let mut skip = 0;
+            for (pc, ins) in self
+                .code
+                .iter()
+                .enumerate()
+                .skip(function.entry)
+                .take_while(|(_, i)| i.address.starts_with(owner))
+            {
+                if pc < skip {
+                    continue;
+                }
+                match &ins.op {
+                    Op::Branch { target, .. } if direct => match self.literal_branch(pc) {
+                        Some(true) => skip = *target,
+                        Some(false) => {}
+                        None => direct = false,
+                    },
+                    Op::Jump(to) if direct && *to > pc => skip = *to,
+                    Op::LoopTest { .. } | Op::Jump(_) => direct = false,
+                    Op::Return if direct => break,
+                    Op::Call(other, _) if self.functions.contains_key(other) => {
+                        pending.push((other.as_str(), direct))
+                    }
+                    Op::Set(key)
+                        if needed.contains(&self.variable_key(&ins.address, key.as_str())) =>
+                    {
+                        if single_dollar(key) && function.parameters.iter().any(|(p, _)| p == key) {
+                            continue;
+                        }
+                        let constant = direct
+                            && !self.code[pc - ins.phase..pc].iter().any(|i| {
+                                matches!(&i.op, Op::Read(k) if k != key)
+                                    || matches!(i.op, Op::Call(..))
+                            });
+                        result.push((ins, constant));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // 间接调用被去重后不能推断跨函数的写入次序，更不能将递归看成只执行一次。
+        if repeated || (seen.len() > 1 && result.len() > 1) {
+            for (_, constant) in &mut result {
+                *constant = false;
+            }
+        }
+        result
+    }
+
+    // SPEC-05：找出循环内会变的变量。只有必经的常量调用独占所有跨轮依赖，且没有计数器、
+    // 提前跳转或只读写入，才能用第二轮代表余下各轮。其它情况沿用未知值，不能将首轮当作末轮。
+    fn loop_dependencies<'a>(
+        &'a self,
+        owner: &[usize],
+        name: &str,
+        needed: &BTreeSet<(bool, &str)>,
+        relevant: &BTreeSet<usize>,
+    ) -> Option<(BTreeSet<(bool, &'a str)>, bool)> {
+        let mut writes = BTreeSet::new();
+        let mut reset = BTreeSet::new();
+        let mut reads = BTreeSet::new();
+        let mut stable =
+            owner.len() == 2 && loop_counter(head(&self.signatures[owner]).1).is_none();
+        let start = self.positions[&(owner.to_vec(), 0)];
+        for (site, item) in self
+            .code
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take_while(|(_, i)| i.address.starts_with(owner))
+        {
+            if item.address.len() <= owner.len() {
+                continue;
+            }
+            match &item.op {
+                Op::Read(key) => {
+                    reads.insert(self.variable_key(&item.address, key.as_str()));
+                }
+                Op::Set(key) => {
+                    let binding = self.variable_key(&item.address, key.as_str());
+                    stable &= !key.starts_with('_') && key != name && !reset.contains(&binding);
+                    writes.insert(binding);
+                }
+                // SPEC-05：只把必经的独立常量写入视作稳定；条件调用、复合赋值和提前跳转须保留未知值。
+                Op::Call(f, _) => {
+                    for (write, constant) in self.called_writes(f, needed) {
+                        let (key, op, rhs) = assignment(&self.signatures[&write.address])?;
+                        let binding = self.variable_key(&write.address, key);
+                        stable &= relevant.contains(&site)
+                            && constant
+                            && item.address.len() == owner.len() + 2
+                            && item.phase == 0
+                            && op == "="
+                            && rhs.parse::<i32>().is_ok()
+                            && key.starts_with("$$")
+                            && !writes.contains(&binding);
+                        reset.insert(binding);
+                        writes.insert(binding);
+                    }
+                }
+                Op::LoopInit(_) | Op::Jump(_) if item.address.len() % 2 == 0 => stable = false,
+                _ => {}
+            }
+        }
+        stable &= !reset.is_empty() && reads.intersection(&writes).all(|key| reset.contains(key));
+        Some((writes, stable))
+    }
+
     /// 查询入口主流程中能接收整数覆盖的 `_` 参数或单 `$` 局部初值，返回去注释后的原始表达式。
     /// 不执行脚本或读设备。缺声明、只读参数重复写入或初值类型不符均返回 `None`。
     pub fn integer_initializer(&self, name: &str) -> Option<&str> {
@@ -209,6 +357,7 @@ impl ScriptProgram {
         let mut needed = BTreeSet::from([(false, name)]);
         let mut guards = BTreeSet::new();
         let mut assignments = Vec::new();
+        let mut calls = BTreeMap::new();
         for (pc, ins) in self.code.iter().enumerate().rev() {
             // SPEC-05：影响初值的条件也可能读取前面的变量。IF 的条件比语句地址多一级，
             // WHILE / FOR 直接使用语句地址。只追踪包围相关赋值的条件，忽略后续无关动作。
@@ -218,8 +367,33 @@ impl ScriptProgram {
                     needed.insert(self.variable_key(&ins.address, key.as_str()));
                 }
             }
+            if !matches!(ins.op, Op::Set(_) | Op::Call(..) | Op::Jump(_))
+                || self.in_function(&ins.address)
+            {
+                continue;
+            }
             match &ins.op {
                 Op::Set(key) if needed.contains(&self.variable_key(&ins.address, key.as_str())) => {
+                }
+                Op::Call(callee, _) if self.functions.contains_key(callee) => {
+                    // SPEC-05/09/31：运行前已替换的右值、被短路的调用不会改变声明条件。
+                    if (ins.address.len() % 2 == 0
+                        && ins.address[0] + 1 == self.units.len()
+                        && assignment(&self.signatures[&ins.address]).is_some_and(|(k, op, _)| {
+                            op == "=" && k.starts_with('_') && (k == name || inputs.contains(&k))
+                        }))
+                        || (pc - ins.phase..pc).any(|i| {
+                            matches!(self.code[i].op, Op::Branch { target, .. } if target > pc)
+                                && self.literal_branch(i) == Some(true)
+                        })
+                    {
+                        continue;
+                    }
+                    let writes = self.called_writes(callee, &needed);
+                    if writes.is_empty() {
+                        continue;
+                    }
+                    calls.insert(pc, writes);
                 }
                 // SPEC-05：只追踪能跳过相关赋值的 BREAK / CONTINUE。跳转目的地沿用编译器的
                 // 多层循环地址，不把表达式短路或 IF 自己的跳转当作提前结束。
@@ -231,10 +405,7 @@ impl ScriptProgram {
                         }) => {}
                 _ => continue,
             }
-            if ins.address.len() > 2 && head(self.signatures.get(&ins.address[..2])?).0 == "FUNC" {
-                continue;
-            }
-            for depth in (2..ins.address.len()).step_by(2) {
+            for depth in (2..ins.address.len() / 2 * 2).step_by(2) {
                 guards.insert(&ins.address[..depth]);
             }
             let reads = self
@@ -257,7 +428,20 @@ impl ScriptProgram {
         let mut counters: Vec<(&[usize], _, _)> = Vec::new();
         let mut initializer = None;
         let (mut skip_until, mut uncertain_until) = (0, 0);
-        'assignment: for (pc, ins, reads) in assignments.into_iter().rev() {
+        let mut left = assignments.len();
+        let mut repeat: Option<(&[usize], usize)> = None;
+        'assignment: while left > 0 || repeat.is_some() {
+            // SPEC-05：条件只依赖轮末必写的常量时，第二轮和以后各轮等价。复用同一段声明，
+            // 重选内部 IF，不执行动作，也不随玩家的循环次数增加工作量。
+            if let Some((owner, first)) = repeat
+                && (left == 0 || !assignments[left - 1].1.address.starts_with(owner))
+            {
+                choices.retain(|scope: &&[usize], _| *scope == owner || !scope.starts_with(owner));
+                left = first;
+                repeat = None;
+            }
+            left -= 1;
+            let (pc, ins, reads) = assignments[left].clone();
             if pc < skip_until {
                 continue;
             }
@@ -276,7 +460,7 @@ impl ScriptProgram {
             }
             let mut certain = pc >= uncertain_until;
             let mut repeated: Option<&[usize]> = None;
-            for depth in (2..ins.address.len()).step_by(2) {
+            for depth in (2..ins.address.len() / 2 * 2).step_by(2) {
                 let owner = &ins.address[..depth];
                 // SPEC-05：分支一旦选定，内部即使改写了条件变量也不能再进入同层 ELSE。
                 let choice = *choices.entry(owner).or_insert_with(|| {
@@ -289,16 +473,12 @@ impl ScriptProgram {
                     // SPEC-05：多轮条件可能读到上一轮末尾的赋值。只在条件读到这些变量时丢弃
                     // 常量推断，不改外部实际值，避免 CONTINUE 跳过的赋值仍能改变循环后的分母。
                     if matches!(choice, InitialBranch::Repeated) && repeated.is_none() {
-                        let writes = self.code[pc..]
-                            .iter()
-                            .take_while(|item| item.address.starts_with(owner))
-                            .filter_map(|item| match &item.op {
-                                Op::Set(key) => {
-                                    Some(self.variable_key(&item.address, key.as_str()))
-                                }
-                                _ => None,
-                            })
-                            .collect();
+                        let (writes, stable) =
+                            self.loop_dependencies(owner, name, &needed, &relevant)?;
+                        if stable {
+                            repeat = Some((owner, left + 1));
+                            return Some(InitialBranch::Single(0));
+                        }
                         loop_writes.insert(owner, writes);
                     }
                     let (kind, test) = head(&self.signatures[owner]);
@@ -329,6 +509,59 @@ impl ScriptProgram {
                     skip_until = to;
                 } else {
                     uncertain_until = uncertain_until.max(to);
+                }
+                continue;
+            }
+            if let Some(writes) = calls.get(&pc) {
+                // SPEC-05/09：调用正常返回也可能使唯一声明被跳过。只在无条件调用时传播确定值，
+                // 短路、跳转或动态实参不能沿用调用前的真值。单 $ 的局部写入不能新建入口变量。
+                let direct = certain
+                    && repeated.is_none()
+                    && ins.address.len() % 2 == 0
+                    && !self.code[pc - ins.phase..pc]
+                        .iter()
+                        .any(|i| matches!(i.op, Op::Branch { .. }));
+                for (write, constant) in writes {
+                    let (key, op, rhs) = assignment(&self.signatures[&write.address])?;
+                    let binding = self.variable_key(&write.address, key);
+                    let old = vars.get(&binding).cloned();
+                    if !key.starts_with("$$")
+                        && old.is_none()
+                        && !self.import_globals.contains(&(binding.0, key.to_owned()))
+                    {
+                        continue;
+                    }
+                    if key.starts_with('_') {
+                        return None;
+                    }
+                    // SPEC-09/30：即使值会在换队首时改写，根变量的类型仍不能由函数改变。
+                    // 动态路径只保留已知类型，不能让默认的开关数值决定另一项声明是否可达。
+                    let overridden = !binding.0 && (key == name || inputs.contains(&key));
+                    let mut value = if direct && *constant {
+                        let value = self.initial_value(
+                            expr::parse(rhs).ok()?,
+                            &vars,
+                            false,
+                            &write.address,
+                            None,
+                        )?;
+                        if op != "=" {
+                            old.clone()
+                                .unwrap_or(Initial::Known(Value::Int(0)))
+                                .binary(op.trim_end_matches('='), value, false)?
+                        } else {
+                            value
+                        }
+                    } else {
+                        old.clone().map_or(Initial::DynamicInt, Initial::shape)
+                    };
+                    if old.is_some_and(|prior| !prior.same_type(&value)) {
+                        return None;
+                    }
+                    if overridden {
+                        value = value.shape();
+                    }
+                    vars.insert(binding, value);
                 }
                 continue;
             }

@@ -7326,4 +7326,99 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn spec09_called_guard_cannot_commit_a_skipped_lead_switch() {
+        // SPEC-05/09：原反例注入 37 时只按 B，注入 100 时才按 A、B。预检时还不知道目标，
+        // 必须阻止这种副本用于换队首。无论旧队首是哪一方，拒绝后保持原状且串口零输入。
+        for active in [false, true] {
+            for frames in [37, 100] {
+                let h = Harness::new();
+                let sleep = |duration, _: &arbiter::CancelToken| {
+                    h.now.advance_by(duration);
+                };
+                let ctx = h.context(&sleep);
+                let mut run = fixture_run(
+                    ctx.expected_video_gen,
+                    ctx.expected_controller_gen,
+                    LoopMode::Once,
+                );
+                let body = "_目标帧数=100\n$$允许=1\nFUNC 准备\nIF _目标帧数 < 50\n$$允许=0\nENDIF\nENDFUNC\nCALL 准备\nIF $$允许\n$精灵切换开关=0\nENDIF\nIF $精灵切换开关\nA _目标帧数\nENDIF\nB 1";
+                let script =
+                    FrozenScript::compile(&ScriptBundle::standalone("切换.ecs", body)).unwrap();
+                assert_eq!(script.missing_advance_input(false, false), None);
+                run.prepared
+                    .scripts
+                    .insert("advance".into(), script.clone());
+                let provider = Provider::default();
+                let runner = HuntRunner::new(run, &provider);
+                let key = RoundKey::new(ctx.permit.run_id(), 1);
+                let mut round = start_search(&runner, &ctx, &key);
+                round.sync_active = active;
+                let result = round.advance(0, frames, 100, false, true);
+                assert_eq!(
+                    round.sync_active,
+                    active,
+                    "{frames}: {result:?}, {:?}",
+                    h.transport.reports()
+                );
+                assert!(result.unwrap_err().message.contains("$精灵切换开关"));
+                assert!(h.transport.reports().is_empty());
+                // SPEC-09：直接驱动实际副本，绕开预检模拟漏判。解释器正常结束时仍须核实切换声明。
+                let result = script.run_hunt_advance(&ctx, frames as i32, false, true);
+                let keys: Vec<_> = h
+                    .transport
+                    .reports()
+                    .into_iter()
+                    .flat_map(|r| r.buttons)
+                    .collect();
+                if frames == 37 {
+                    assert!(result.unwrap_err().message.contains("$精灵切换开关"));
+                    assert_eq!(keys, [SwitchButton::B]);
+                } else {
+                    result.unwrap();
+                    assert_eq!(keys, [SwitchButton::A, SwitchButton::B]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spec05_and_09_skipped_task_inputs_cannot_finish_as_success() {
+        // SPEC-05/09：直接用冻结副本检验运行时保护，避免预检本身把测试短路。
+        // 未命中推进量、队首或游走槽位声明时，解释器正常退出也不能算自动任务成功。
+        for (text, name) in [
+            ("IF 0\n_目标帧数=1\nENDIF", "_目标帧数"),
+            ("_目标帧数=1\nIF 0\n$精灵切换开关=0\nENDIF", "$精灵切换开关"),
+            ("IF 0\n_瞬移精灵槽位=1\nENDIF", "_瞬移精灵槽位"),
+        ] {
+            let h = Harness::new();
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                h.now.advance_by(duration);
+            };
+            let ctx = h.context(&sleep);
+            let script =
+                FrozenScript::compile(&ScriptBundle::standalone("遗漏.ecs", text)).unwrap();
+            let result = if name == "_瞬移精灵槽位" {
+                script.run_hunt_hit(
+                    &ctx,
+                    None,
+                    None,
+                    None,
+                    (Some(2), None),
+                    &ctx.permit.cancel_token(),
+                )
+            } else {
+                script.run_hunt_advance(&ctx, 37, false, name == "$精灵切换开关")
+            };
+            let err = result.unwrap_err();
+            assert_eq!(err.code, StopCode::ScriptError);
+            assert!(err.message.contains(name), "{err:?}");
+            // 直接调用已绕过启动预检，普通接管的唯一报文必须是归中，不能再发按键或二次归中。
+            assert_eq!(
+                h.transport.reports(),
+                [bdsp_actions::controller_port::SwitchReport::NEUTRAL]
+            );
+        }
+    }
 }

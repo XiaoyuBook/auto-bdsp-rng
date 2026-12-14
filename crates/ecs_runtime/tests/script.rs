@@ -1418,3 +1418,208 @@ fn external_calls_use_host_binding_and_work_inside_a_while_expression() {
     }
     assert_eq!(bindings.0, [0, 1, 2]);
 }
+
+#[test]
+fn called_writes_determine_whether_the_only_initializer_runs() {
+    // SPEC-05/09/30：同一函数是否调用、修改根变量还是形参都会改变声明可达性。
+    // 不能沿用调用前的旧值，也不能把未进入的函数体算成有效赋值。
+    for key in ["$$允许", "$允许"] {
+        for old in [0, 1] {
+            for new in [0, 1] {
+                for change in [format!("{key}={new}"), format!("{key}+={}", new - old)] {
+                    for (call, taken) in [
+                        ("", false),
+                        ("CALL 更新", true),
+                        ("IF 0\nCALL 更新\nENDIF", false),
+                        ("IF 1\nCALL 更新\nENDIF", true),
+                    ] {
+                        let expected = if taken { new } else { old } == 1;
+                        let text = format!(
+                            "{key}={old}\nFUNC 更新\n{change}\nENDFUNC\n{call}\nIF {key}\n_目标帧数=10\nA _目标帧数\nENDIF\nB 1"
+                        );
+                        let mut program = compile_text("调用.ecs", &text).unwrap();
+                        let admitted = program.integer_initializer("_目标帧数").is_some();
+                        program.replace_entry_integer("_目标帧数", 37);
+                        let (events, clock, mut pad, mut labels, _) = fixtures();
+                        let mut runtime = ScriptRuntime::new(
+                            "调用",
+                            program,
+                            clock.clone(),
+                            &mut pad,
+                            &mut labels,
+                        );
+                        drain(&mut runtime, &clock).unwrap();
+                        let actions = events.borrow();
+                        assert_eq!(
+                            actions.contains(&Event::Input(37, button("A", false))),
+                            expected,
+                            "{text}"
+                        );
+                        assert!(
+                            actions.contains(&Event::Input(
+                                if expected { 37 } else { 0 },
+                                button("B", true)
+                            )),
+                            "{text}"
+                        );
+                        assert_eq!(admitted, expected, "{text}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn function_effects_respect_scope_and_the_actual_call_site() {
+    // SPEC-05/09/30：形参及库内的单 $ 不能污染入口。表达式、间接调用与共享库的 $$ 都会改变根变量。
+    for (main, lib, expected) in [
+        (
+            "$门=1\nFUNC 改($门)\n$门=0\nENDFUNC\nCALL 改 1\nIF $门",
+            "",
+            true,
+        ),
+        (
+            "$门=1\nCALL 改\nIF $门",
+            "$门=1\nFUNC 改\n$门=0\nENDFUNC",
+            true,
+        ),
+        (
+            "$$门=1\nCALL 改\nIF $$门",
+            "FUNC 改\n$$门=0\nENDFUNC",
+            false,
+        ),
+        (
+            "$$门=1\nFUNC 调用\nCALL 改\nENDFUNC\nCALL 调用\nIF $$门",
+            "FUNC 改\n$$门=0\nENDFUNC",
+            false,
+        ),
+        (
+            "$$门=1\nFUNC 改: INT\n$$门=0\nRETURN 1\nENDFUNC\n$值=改()\nIF $$门",
+            "",
+            false,
+        ),
+        (
+            "$$门=1\nFUNC 改\n$$门=0\nENDFUNC\nCALL 改\n$$门=1\nIF $$门",
+            "",
+            true,
+        ),
+        ("$$门=1\nFUNC 改\n$$门=0\nENDFUNC\nIF $$门", "", true),
+    ] {
+        let text = format!("{main}\n_目标帧数=10\nA _目标帧数\nENDIF");
+        let mut program = compile_bundle(&import_bundle(&text, lib)).unwrap();
+        let admitted = program.integer_initializer("_目标帧数").is_some();
+        program.replace_entry_integer("_目标帧数", 37);
+        let (events, clock, mut pad, mut labels, _) = fixtures();
+        let mut runtime =
+            ScriptRuntime::new("作用域", program, clock.clone(), &mut pad, &mut labels);
+        drain(&mut runtime, &clock).unwrap();
+        assert_eq!(
+            events
+                .borrow()
+                .contains(&Event::Input(37, button("A", false))),
+            expected,
+            "{text}"
+        );
+        assert_eq!(admitted, expected, "{text}");
+    }
+}
+
+#[test]
+fn call_effects_follow_replacements_short_circuits_and_loop_boundaries() {
+    // SPEC-05/09：用真实执行结果和独立的条件值交叉核对。循环在第一轮读取旧值，
+    // 后续轮次只能读到轮末调用写入的新值。已被替换、被短路的函数都不产生写入。
+    for old in [0, 1] {
+        for new in [0, 1] {
+            let write = format!("$$门={new}");
+            for (body, site, expected) in [
+                (format!("IF 1\n{write}\nENDIF"), "CALL 改", new),
+                (format!("IF 0\n{write}\nENDIF"), "CALL 改", old),
+                (write.clone(), "CALL 包装", new),
+                (write.clone(), "IF 1 OR 改()\nWAIT 0\nENDIF", old),
+                (write.clone(), "_目标帧数=改()", old),
+                (
+                    write.clone(),
+                    "FOR 2\nIF $$门\n$有效=1\nELSE\n$有效=0\nENDIF\nCALL 改\nNEXT\n$$门=$有效",
+                    new,
+                ),
+                (
+                    write.clone(),
+                    "FOR 17\nIF $$门\n$有效=1\nELSE\n$有效=0\nENDIF\nCALL 改\nNEXT\n$$门=$有效",
+                    new,
+                ),
+                (write.clone(), "FOR 2\nBREAK\nCALL 改\nNEXT", old),
+            ] {
+                let text = format!(
+                    "$$门={old}\nFUNC 包装\nCALL 改\nENDFUNC\nFUNC 改: INT\n{body}\nRETURN 1\nENDFUNC\n{site}\nIF $$门\n$精灵切换开关=0\nIF $精灵切换开关\nA 37\nENDIF\nENDIF"
+                );
+                let mut program = compile_text("调用分支.ecs", &text).unwrap();
+                let admitted = program
+                    .integer_initializer_with_inputs("$精灵切换开关", &["_目标帧数"])
+                    .is_some();
+                program.replace_entry_integer("_目标帧数", 37);
+                program.replace_entry_local_digits("$精灵切换开关", 1, false);
+                let (events, clock, mut pad, mut labels, _) = fixtures();
+                let mut run =
+                    ScriptRuntime::new("调用", program, clock.clone(), &mut pad, &mut labels);
+                drain(&mut run, &clock).unwrap();
+                assert_eq!(
+                    events
+                        .borrow()
+                        .contains(&Event::Input(37, button("A", false))),
+                    expected == 1,
+                    "{text}"
+                );
+                assert_eq!(
+                    run.assigned_in_entry("$精灵切换开关"),
+                    expected == 1,
+                    "{text}"
+                );
+                assert_eq!(admitted, expected == 1, "{text}");
+            }
+        }
+    }
+    // 不能在预检递归展开用户调用或按循环次数模拟。递归可能改门值，不据此放行。
+    for (site, expected) in [
+        ("CALL 递归", false),
+        (
+            "FOR 2147483647\nIF $$门\n$有效=1\nELSE\n$有效=0\nENDIF\nCALL 改\nNEXT\n$$门=$有效",
+            true,
+        ),
+    ] {
+        let text = format!(
+            "$$门=1\nFUNC 递归\nCALL 递归\n$$门=0\nENDFUNC\nFUNC 改\n$$门=1\nENDFUNC\n{site}\nIF $$门\n_目标帧数=10\nENDIF"
+        );
+        assert_eq!(
+            compile_text("大范围.ecs", &text)
+                .unwrap()
+                .integer_initializer("_目标帧数")
+                .is_some(),
+            expected,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn called_switch_write_keeps_the_entry_type() {
+    // SPEC-09：换队首开关已是入口整数。函数内重新赋字符串会在实际按键前出错，不能准入。
+    for (value, valid) in [("0", true), ("'0'", false), ("false", false)] {
+        let text =
+            format!("$精灵切换开关=0\nFUNC 准备\n$精灵切换开关={value}\nENDFUNC\nCALL 准备\nA 1");
+        let mut program = compile_text("开关.ecs", &text).unwrap();
+        let admitted = program.integer_initializer("$精灵切换开关").is_some();
+        program.replace_entry_local_digits("$精灵切换开关", 1, false);
+        let (events, clock, mut pad, mut labels, _) = fixtures();
+        let mut run = ScriptRuntime::new("切换", program, clock.clone(), &mut pad, &mut labels);
+        assert_eq!(drain(&mut run, &clock).is_ok(), valid, "{text}");
+        assert_eq!(
+            events
+                .borrow()
+                .contains(&Event::Input(1, button("A", false))),
+            valid,
+            "{text}"
+        );
+        assert_eq!(admitted, valid, "{text}");
+    }
+}

@@ -191,6 +191,18 @@ pub struct ScriptRuntime<'a, C: RuntimeClock> {
 }
 
 impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
+    /// 在正常完成后核对本次入口主流程是否执行了指定变量的赋值。只读，不启动或恢复脚本。
+    /// 名称含前缀，未执行、仅在导入库或函数内执行均返回 `false`。失败或取消仍以执行结果为准。
+    pub fn assigned_in_entry(&self, name: &str) -> bool {
+        // SPEC-05/09：变量缺失时读取会得到零，不能据此认定已注入。复用热改保存的实际执行地址。
+        self.program.code.iter().any(|ins| {
+            matches!(&ins.op, Op::Set(key) if key == name)
+                && ins.address[0] + 1 == self.program.units.len()
+                && !self.program.in_function(&ins.address)
+                && self.visited.contains(&ins.address)
+        })
+    }
+
     /// 创建运行状态。位置在第一条语句之前，此时未发送输入或调用视觉适配器。
     /// `run_id` 由宿主提供，用于对应暂停快照和租约。
     pub fn new(

@@ -264,6 +264,19 @@ impl FrozenScript {
             ctx.sink.on_script_output(alert, message, location, key);
             Ok(())
         };
+        // SPEC-05/09：只核对这次自动副本必须注入的声明。普通运行、编辑器和未启用的开关保持原样。
+        let mut parameters = parameters.into_iter().peekable();
+        let required = match advance {
+            Some((_, _, switch)) => [Some(ADVANCE_PARAMETER), switch.then_some(SWITCH_LOCAL)],
+            None if stop_hit.is_some()
+                && parameters
+                    .peek()
+                    .is_some_and(|(name, _)| name == TELEPORT_PARAMETER) =>
+            {
+                [Some(TELEPORT_PARAMETER), None]
+            }
+            None => [None; 2],
+        };
         let mut runtime = ScriptRuntime::new(
             ctx.permit.run_id(),
             program,
@@ -307,7 +320,22 @@ impl FrozenScript {
                 return released.map_err(WorkflowFailure::script);
             }
             match runtime.poll(64) {
-                Ok(ScriptProgress::Finished) => return ctx.check(),
+                Ok(ScriptProgress::Finished) => {
+                    ctx.check()?;
+                    // SPEC-05/09：动态分支跳过声明时解释器也可能正常退出。必须在提交队首前复核，
+                    // 保留设备故障、取消及判闪叫停的优先级，不能把未执行的切换当成成功。
+                    if !stopped()
+                        && let Some(name) = required
+                            .into_iter()
+                            .flatten()
+                            .find(|name| !runtime.assigned_in_entry(name))
+                    {
+                        return Err(WorkflowFailure::script(format!(
+                            "脚本未执行 {name} 的入口赋值"
+                        )));
+                    }
+                    return Ok(());
+                }
                 Ok(ScriptProgress::Waiting(millis)) => {
                     if let Err(error) = action.wait_ms(u64::from(millis))
                         && !stopped()
