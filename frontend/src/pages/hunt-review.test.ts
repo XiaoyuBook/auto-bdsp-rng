@@ -88,7 +88,7 @@ async function settle<T>(promise: Promise<T>) {
 }
 
 function readyHunt(backend: SampleBackend): HuntConfig {
-  return { ...backend.hunt, loop: { kind: 'once' }, scripts: { ...backend.hunt.scripts, shiny: '撞闪.txt', reverse: null } };
+  return { ...backend.hunt, loop: { kind: 'once' }, scripts: { ...backend.hunt.scripts, shiny: '阿尔宙斯.txt', reverse: null } };
 }
 
 // SPEC-03/19：回放网关报脚本失效时的补齐动作。预检行与唯一阻塞项均须定位到折叠区内的同一个槽。
@@ -99,8 +99,6 @@ it.each(['transition', 'escape'] as const)('从两个入口重复补齐折叠的
   const cfg = readyHunt(backend);
   cfg.escapeContinue = true;
   cfg.scripts[slot] = '已移走.txt';
-  vi.spyOn(backend, 'huntPreflight').mockReturnValue([{ id: slot, group: 'script', label: slot, required: true,
-    status: 'missing', detail: '脚本文件不存在', fix: { kind: 'pickScript', slot } }]);
   const setCfg = vi.fn();
   const view = mount(() => HuntConfigView({ cfg, savedConfig: cfg, dirty: false, setCfg, applySaved: vi.fn() }));
   view();
@@ -500,7 +498,7 @@ it.each(['direct', 'preflight'] as const)('通过 %s 编辑、取消并重开普
   if (entry === 'preflight') backend.seedConfigs.forEach((config) => { config.hasTemplate = false; });
   setState(() => ({ nav: { page: 'hunt', seq: 1 }, seedConfigs: structuredClone(backend.seedConfigs), connected: true, devices: backend.devices }));
   const initialConfig = readyHunt(backend);
-  initialConfig.scripts.transition = '过场.txt';
+  initialConfig.scripts.transition = '达克莱伊过场.txt';
   initialConfig.transitionConfigId = undefined;
   let config: HuntConfig = initialConfig;
   const setCfg = (next: HuntConfig) => { config = next; };
@@ -574,7 +572,7 @@ it.each(loopModes.flatMap((loop) => (['script', 'capture', 'correction'] as cons
   config.start = start;
   config.existingSeed = { seed0: '0000000000000001', seed1: '0000000000000002', adv: 3 };
   config.escapeContinue = true;
-  config.scripts = { ...config.scripts, escape: '逃跑.txt', [slot]: null };
+  config.scripts = { ...config.scripts, escape: '我的/逃跑.txt', [slot]: null };
   const checks = backend.huntPreflight(config);
   const required = (slot === 'seed' && start === 'script') || (slot === 'advance' && config.maxWait < config.range);
   expect(missingRequired(checks).map(({ id }) => id)).toEqual(required ? [slot] : []);
@@ -632,7 +630,7 @@ it.each(loopModes.flatMap((loop) => (['script', 'capture'] as const).map((start)
 it.each([false, true])('空逃跑槽不标为必需，反查脚本已选 %s', (reverse) => {
   const cfg = readyHunt(new SampleBackend());
   cfg.escapeContinue = true;
-  cfg.scripts.reverse = reverse ? '反查.txt' : null;
+  cfg.scripts.reverse = reverse ? '捕捉反查脚本.txt' : null;
   const view = mount(() => HuntConfigView({ cfg, savedConfig: cfg, setCfg: vi.fn(), dirty: false, applySaved: vi.fn() }));
   button(view(), '过场与逃跑续搜').props.onClick();
   expect(text(view())).toContain('逃跑续搜可选');
@@ -646,7 +644,7 @@ it.each([undefined, 'deleted.json', 'config_cave.json', 'config_transition.json'
   const backend = new SampleBackend();
   const config = readyHunt(backend);
   const items = backend.huntPreflight({ ...config, transitionConfigId: id, transitionReserve: reserve,
-    scripts: { ...config.scripts, transition: script ? '过场.txt' : null } });
+    scripts: { ...config.scripts, transition: script ? '达克莱伊过场.txt' : null } });
   const item = items.find((check) => check.id === 'transitionConfig');
   if (script && reserve) expect(item).toMatchObject({ required: true, status: id === 'config_transition.json' ? 'ok' : 'missing' });
   else expect(item?.required ?? false).toBe(false);
@@ -656,7 +654,7 @@ it.each([undefined, 'deleted.json', 'config_cave.json', 'config_transition.json'
 it.each((['sync', 'noSync'] as const).flatMap((mode) => [false, true].map((legacy) => ({ mode, legacy }))))('预检与重开 $mode / 旧槽 $legacy', async ({ mode, legacy }) => {
   const backend = new SampleBackend();
   const config = readyHunt(backend);
-  const scripts = { ...config.scripts, reverse: '反查.txt', transition: '过场.txt', escape: '逃跑.txt',
+  const scripts = { ...config.scripts, reverse: '捕捉反查脚本.txt', transition: '达克莱伊过场.txt', escape: '我的/逃跑.txt',
     ...(legacy ? { sync_switch: 'old-switch.txt', sync_shiny: 'old-shiny.txt' } : {}) };
   await settle(backend.request('hunt.saveConfig', { config: { ...config, scripts, syncMode: mode, syncNature: '固执' } }));
   const reopened = await settle(backend.request('hunt.getConfig', {}));
@@ -933,6 +931,7 @@ it.each([false, true].flatMap((starter) => [false, true].map((conflict) => ({ st
     const { cfg, setCfg } = page();
     const update = (id: number, base: number) => ({ species: id, starter, delay: { ...cfg.delay, base, nextEstimate: base } });
     const updates = [update(species, 71), update(390, 70)];
+    await backend.request('scripts.save', { path: 'reverse.txt', text: 'A 1' });
     setCfg(applyHuntDelayUpdates({ ...cfg, [threshold]: 7.5, profile: { ...cfg.profile!, tid: 789 },
       scripts: { ...cfg.scripts, reverse: 'reverse.txt' } }, updates));
     expect(request.mock.calls.some(([cmd]) => cmd === 'hunt.saveConfig')).toBe(false);

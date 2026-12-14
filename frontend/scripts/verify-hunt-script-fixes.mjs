@@ -10,19 +10,12 @@ try {
     page.setDefaultTimeout(10000);
     await page.goto(`${base}?scene=setup&page=static`);
     await page.waitForFunction(() => window.__store?.getState().connected);
-    // SPEC-03/19：只注入失效路径及生产网关的补齐回执，实际选择、预检与保存都经过 React 和样例请求。
+    // SPEC-03/19：只注入失效路径，让样例实际检查文件，选择、预检与保存都经过 React。
     await page.evaluate((slot) => {
       const backend = window.__backend;
       backend.hunt.escapeContinue = slot === 'escape';
       backend.hunt.scripts.shiny = '达克莱伊.txt';
       backend.hunt.scripts[slot] = '已移走.txt';
-      const preflight = backend.huntPreflight.bind(backend);
-      backend.huntPreflight = (cfg) => {
-        const items = preflight(cfg);
-        if (cfg.scripts[slot] !== '已移走.txt') return items;
-        return [...items.filter((item) => item.id !== slot), { id: slot, group: 'script', label: slot,
-          status: 'missing', required: true, detail: '脚本文件不存在', fix: { kind: 'pickScript', slot } }];
-      };
     }, slot);
     await page.locator('[data-nav=hunt]').click();
     const advanced = page.getByRole('button', { name: '过场与逃跑续搜' });

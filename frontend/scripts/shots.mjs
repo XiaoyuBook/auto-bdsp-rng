@@ -98,7 +98,9 @@ async function noHScroll(p, label) {
   await p.keyboard.press('Enter');
   await p.waitForTimeout(500);
   const picked = await text(p, '[data-testid=pick-shiny]');
-  check('就地补齐：脚本已选中并显示 _闪帧', picked.includes('阿尔宙斯') && picked.includes('_闪帧 36'), picked.replace(/\n/g, ' '));
+  // SPEC-31：直接核对随包脚本，防止样例与截图断言共同沿用错误等待帧数。
+  const flash = readFileSync(resolve(root, '../script/阿尔宙斯.txt'), 'utf8').match(/^\s*_闪帧\s*=\s*(\d+)/m)?.[1];
+  check('就地补齐：脚本已选中并显示 _闪帧', flash && picked.includes('阿尔宙斯') && picked.match(/_闪帧\s+(\d+)/)?.[1] === flash, picked.replace(/\n/g, ' '));
   check('补齐后开始按钮可用', await p.locator('[data-testid=start]').isEnabled());
   // SPEC-9C: 启动请求必须携带草稿，拒绝时不能提前执行一次独立保存。
   await p.evaluate(() => {
