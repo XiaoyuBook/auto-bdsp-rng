@@ -1340,8 +1340,8 @@ impl HuntRound<'_, '_, '_> {
         &self,
     ) -> Result<bdsp_actions::controller_port::ControllerLease, WorkflowFailure> {
         // SPEC-18: 占锁与实际保活写入失败都需留下告警供玩家排障。
-        self.ctx.lease().inspect_err(|err| {
-            let _ = self.warning(format!("眨眼保活租约失败：{}", err.message));
+        self.ctx.lease_with_warning(|err| {
+            let _ = self.warning(format!("眨眼保活租约失败：{err}"));
         })
     }
 
@@ -3898,6 +3898,57 @@ mod tests {
             parent_snapshot_id: None,
             sync_active: false,
             locked_target: None,
+        }
+    }
+
+    #[test]
+    fn spec18_only_failed_controller_takeover_warns_about_the_blink_lease() {
+        // SPEC-18/LOCK：占锁失败要保留底层原因。归中成功时玩家取消不能在时间线误报为手柄故障。
+        for cancel in [false, true] {
+            let h = Harness::new();
+            let ctx = h.context(&|_, _| {});
+            let provider = Provider::default();
+            let run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Once,
+            );
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let round = start_search(&runner, &ctx, &key);
+            let _held = if cancel {
+                let token = h.permit.cancel_token();
+                h.transport.observe_reports(move |_| {
+                    token.cancel();
+                });
+                None
+            } else {
+                Some(h.controller.acquire().unwrap())
+            };
+            let error = round.blink_lease().err().expect("接管应失败");
+            assert_eq!(
+                error.code,
+                if cancel {
+                    StopCode::UserStopped
+                } else {
+                    StopCode::ScriptError
+                }
+            );
+            let events = h.sink.0.lock().unwrap();
+            let warnings = events
+                .iter()
+                .filter_map(|event| match event {
+                    WorkflowEvent::TimelineAppended { item } if item.kind == TimelineKind::Warn => {
+                        Some(&item.text)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(warnings.len(), usize::from(!cancel), "{warnings:?}");
+            if !cancel {
+                assert!(warnings[0].contains("CONTROLLER_BUSY"));
+            }
+            assert!(h.transport.reports().iter().all(|r| r.buttons.is_empty()));
         }
     }
 

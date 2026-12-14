@@ -313,8 +313,16 @@ fn capture(
     frozen: &TidRunFrozen,
 ) -> Result<MunchlaxSeedCapture, WorkflowFailure> {
     ctx.phase(key, Phase::Capture, "TID/SID 测种")?;
+    let warn_keepalive = |text: String| {
+        ctx.sink
+            .on_log(Phase::Capture, "tid", Some(key), text.clone());
+        let _ = note(ctx, key, TimelineKind::Warn, text, BTreeMap::new());
+    };
     // SPEC-13: 单轮只执行一次 64 眨采集并求解，旧 captureRetries 不参与轮次策略。
-    let lease = ctx.lease()?;
+    // SPEC-18：占锁或接管归中失败时尚未开始测种，没有眨次可报。保留原停机原因并单独告警。
+    let lease = ctx.lease_with_warning(|error| {
+        warn_keepalive(format!("眨眼保活租约失败：{error}"));
+    })?;
     let action = BlinkCapture {
         ctx: ctx.action_context(),
         hub: ctx.frame_hub.as_ref(),
@@ -341,10 +349,7 @@ fn capture(
         }
         BlinkEvent::KeepAliveFailed { blink, error } => {
             // SPEC-18: 先保留失败眨次和串口原因，再由设备检查决定继续采集或停机。
-            let text = format!("第 {blink} 眨保活失败：{error}");
-            ctx.sink
-                .on_log(Phase::Capture, "tid", Some(key), text.clone());
-            let _ = note(ctx, key, TimelineKind::Warn, text, BTreeMap::new());
+            warn_keepalive(format!("第 {blink} 眨保活失败：{error}"));
         }
     });
     drop(_overlay);
@@ -355,7 +360,8 @@ fn capture(
         Ok(captured) => {
             released?;
             // SPEC-15: 取名成功与否不影响已解出的 Seed，直接同步给工具页。
-            ctx.sink.on_seed_captured(SeedPair64::from(captured.anchor.state), TaskKind::Tid);
+            ctx.sink
+                .on_seed_captured(SeedPair64::from(captured.anchor.state), TaskKind::Tid);
             Ok(captured)
         }
         Err(BlinkActionError::Action(ActionError::Controller(error))) => Err(error.into()),

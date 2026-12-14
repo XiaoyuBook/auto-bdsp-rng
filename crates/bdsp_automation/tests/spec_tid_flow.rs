@@ -12,7 +12,7 @@ use arbiter::{
 };
 use bdsp_actions::{
     blink::{BlinkCaptureConfig, BlinkEntryMode, EyeTemplate},
-    controller_port::{ControllerPort, MockEasyConTransport, SwitchButton},
+    controller_port::{ControllerPort, MockEasyConTransport, SwitchButton, SwitchReport},
     video_hub::{FrameHub, PixelFormat, PlaneLayout, RawFrame, VideoError},
     vision_ops::{
         ocr::{MockOcrEngine, OcrEngine, OcrPath},
@@ -46,6 +46,16 @@ enum Capture {
     Timeout,
     BadSeed,
     Good,
+}
+
+// SPEC-18: 接管归中在首个进度事件之前，和按眨次触发的 L 写入分开注入。
+enum KeepaliveFault {
+    None,
+    LeaseTimeout,
+    LeaseBusy,
+    CancelOnNeutral,
+    VideoChangedOnNeutral,
+    Blink(u32),
 }
 
 /// 从已知末眨种子回推 63 个间隔。坏样本收齐 64 眨，但每个间隔都超出求解窗。
@@ -274,6 +284,7 @@ struct ResultWire {
     ocr_calls: usize,
     writes_after_search: usize,
     keepalive_writes: usize,
+    sent_game_input: bool,
     measured_at: u64,
     naming_started: bool,
 }
@@ -304,7 +315,7 @@ impl ResultWire {
 
 /// 运行真实采集、求解、冻结脚本和租约，只替换视频、串口及共享单调时钟。
 fn run(config: TidConfig, seed: bool, captures: &[Capture], lag: Lag) -> ResultWire {
-    run_with_keepalive_fault(config, seed, captures, lag, None)
+    run_with_keepalive_fault(config, seed, captures, lag, KeepaliveFault::None)
 }
 
 fn run_with_keepalive_fault(
@@ -312,7 +323,7 @@ fn run_with_keepalive_fault(
     seed: bool,
     captures: &[Capture],
     lag: Lag,
-    fail_keepalive_at: Option<u32>,
+    fault: KeepaliveFault,
 ) -> ResultWire {
     let timeout = if captures.iter().all(|c| matches!(c, Capture::Timeout)) {
         40
@@ -341,6 +352,33 @@ fn run_with_keepalive_fault(
     let controller_generation = controller
         .connect_with("COM17", Box::new(mock.clone()))
         .unwrap();
+    let _reservation = matches!(fault, KeepaliveFault::LeaseBusy).then(|| {
+        controller
+            .reserve_for_automation(controller_generation)
+            .unwrap()
+    });
+    let video_generation = Arc::new(AtomicU64::new(1));
+    let fail_keepalive_at = match fault {
+        KeepaliveFault::None | KeepaliveFault::LeaseBusy => None,
+        KeepaliveFault::LeaseTimeout => {
+            mock.fail_next_write(io::ErrorKind::TimedOut.into());
+            None
+        }
+        // SPEC-18: 在归中已写出、租约复查前确定性地触发取消或换代。
+        KeepaliveFault::CancelOnNeutral => {
+            let token = permit.cancel_token();
+            mock.observe_reports(move |_| {
+                token.cancel();
+            });
+            None
+        }
+        KeepaliveFault::VideoChangedOnNeutral => {
+            let generation = video_generation.clone();
+            mock.observe_reports(move |_| generation.store(2, Relaxed));
+            None
+        }
+        KeepaliveFault::Blink(blink) => Some(blink),
+    };
     let zoom = Arc::new(AtomicUsize::new(0));
     let ocr_calls = Arc::new(AtomicUsize::new(0));
     let sink = Events {
@@ -376,7 +414,7 @@ fn run_with_keepalive_fault(
         clock: &runtime_clock,
         wall_now_ms: &|| 1_700_000_000_000 + clock.now_ms(),
         frame_hub: &hub,
-        video_generation: &|| 1,
+        video_generation: &|| video_generation.load(Relaxed),
         expected_video_gen: 1,
         controller: &controller,
         expected_controller_gen: controller_generation,
@@ -390,26 +428,88 @@ fn run_with_keepalive_fault(
     let report = TidRunner.run(&ctx, &frozen).unwrap();
     assert_eq!(slot.state(), RunSlotState::Idle);
     assert!(!controller.output().lease_active);
+    let reports = mock.reports();
     ResultWire {
         report,
         events: sink.observed.into_inner().unwrap(),
         logs: sink.logs.into_inner().unwrap(),
         zoom_at_capture: sink.zoom_at_capture.into_inner().unwrap(),
-        seed_runs: mock
-            .reports()
+        seed_runs: reports
             .iter()
             .filter(|r| r.buttons == [SwitchButton::B])
             .count(),
         reads_after_search: replay.reads.load(Relaxed) - sink.reads_at_search.load(Relaxed),
         ocr_calls: ocr_calls.load(Relaxed),
         writes_after_search: mock.writes().len() - sink.writes_at_search.load(Relaxed),
-        keepalive_writes: mock
-            .reports()
+        keepalive_writes: reports
             .iter()
             .filter(|report| report.buttons == [SwitchButton::L])
             .count(),
+        sent_game_input: reports.iter().any(|r| *r != SwitchReport::NEUTRAL),
         measured_at: sink.measured_at.load(Relaxed),
         naming_started: sink.naming_started.load(Relaxed),
+    }
+}
+
+fn run_lease_fault(fault: KeepaliveFault) -> ResultWire {
+    let result = run_with_keepalive_fault(
+        config(vec![65_781]),
+        false,
+        &[Capture::Good],
+        Lag::default(),
+        fault,
+    );
+    assert!(!result.sent_game_input);
+    assert!(
+        !result
+            .events
+            .iter()
+            .any(|event| matches!(event, WorkflowEvent::CaptureProgress { .. }))
+    );
+    result
+}
+
+#[test]
+fn keepalive_lease_failures_are_reported_before_capture() {
+    // SPEC-18: 接管归中超时和占锁失败时尚无眨次，保留底层原因与原停机码。
+    for (fault, code, reason) in [
+        (
+            KeepaliveFault::LeaseTimeout,
+            StopCode::DeviceLost,
+            "CONTROLLER_LOST",
+        ),
+        (
+            KeepaliveFault::LeaseBusy,
+            StopCode::ScriptError,
+            "CONTROLLER_BUSY",
+        ),
+    ] {
+        let result = run_lease_fault(fault);
+        assert_eq!(result.report.code, code);
+        assert_eq!(result.report.detail, reason);
+        assert_keepalive_warning(&result, "保活租约失败", reason);
+    }
+}
+
+#[test]
+fn cancellation_or_video_change_during_takeover_has_no_keepalive_warning() {
+    // SPEC-18: 归中成功后运行才失效，要沿用停止原因，不能给玩家报串口故障。
+    for (fault, code) in [
+        (KeepaliveFault::CancelOnNeutral, StopCode::UserStopped),
+        (KeepaliveFault::VideoChangedOnNeutral, StopCode::DeviceLost),
+    ] {
+        let result = run_lease_fault(fault);
+        assert_eq!(result.report.code, code);
+        assert!(
+            !result
+                .logs
+                .iter()
+                .any(|(_, _, _, text)| text.contains("保活"))
+        );
+        assert!(!result.events.iter().any(|event| {
+            matches!(event, WorkflowEvent::TimelineAppended { item }
+                if item.kind == TimelineKind::Warn && item.text.contains("保活"))
+        }));
     }
 }
 
@@ -445,13 +545,30 @@ fn assert_keepalive_failure_is_reported(blink: u32) {
         false,
         &[Capture::Good],
         Lag::default(),
-        Some(blink),
+        KeepaliveFault::Blink(blink),
     );
     assert_eq!(result.report.code, StopCode::DeviceLost);
     assert_eq!(result.report.detail, "控制器已经断开或换代");
-    let prefix = format!("第 {blink} 眨保活失败");
-    let matches_warning =
-        |text: &str| text.contains(&prefix) && text.contains(KEEPALIVE_WRITE_ERROR);
+    assert_keepalive_warning(
+        &result,
+        &format!("第 {blink} 眨保活失败"),
+        KEEPALIVE_WRITE_ERROR,
+    );
+    let last_blink = result
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::CaptureProgress { done, .. } => Some(*done),
+            _ => None,
+        })
+        .next_back();
+    assert_eq!(last_blink, Some(blink));
+    assert_eq!(result.keepalive_writes, (blink / 10 - 1) as usize);
+}
+
+// SPEC-18: 日志与停机前的警告时间线都应携带当前轮次及底层失败原因，且各出现一次。
+fn assert_keepalive_warning(result: &ResultWire, prefix: &str, reason: &str) {
+    let matches_warning = |text: &str| text.contains(prefix) && text.contains(reason);
     let timeline = result
         .events
         .iter()
@@ -481,16 +598,6 @@ fn assert_keepalive_failure_is_reported(blink: u32) {
         "{prefix}，停机说明：{}",
         result.report.detail
     );
-    let last_blink = result
-        .events
-        .iter()
-        .filter_map(|event| match event {
-            WorkflowEvent::CaptureProgress { done, .. } => Some(*done),
-            _ => None,
-        })
-        .next_back();
-    assert_eq!(last_blink, Some(blink));
-    assert_eq!(result.keepalive_writes, (blink / 10 - 1) as usize);
 }
 
 #[test]

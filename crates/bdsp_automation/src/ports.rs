@@ -385,8 +385,18 @@ impl AutomationContext<'_> {
 
     /// 获取动作租约并完成接管归中。等待握手后重新核验代数和取消。
     pub fn lease(&self) -> Result<ControllerLease, WorkflowFailure> {
+        self.lease_with_warning(|_| {})
+    }
+
+    /// 与普通租约沿用同一接管门禁。只有占锁或归中写入失败才回调一次，返回原有错误。
+    pub(crate) fn lease_with_warning(
+        &self,
+        warn: impl FnOnce(&ControllerError),
+    ) -> Result<ControllerLease, WorkflowFailure> {
         self.check()?;
-        let lease = self.controller.acquire()?;
+        // SPEC-18/LOCK：先在控制器错误仍有类型时记录失败。归中后取消、视频故障或换代
+        // 由后面的门禁报告，不能把这些独立的停机原因误写成保活失败。
+        let lease = self.controller.acquire().inspect_err(warn)?;
         if lease.token().connection_generation != self.expected_controller_gen {
             let _ = lease.release_neutral();
             return Err(WorkflowFailure::new(
