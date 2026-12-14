@@ -6,7 +6,7 @@
 git submodule update --init third_party/Project_Xs_CHN
 npm.cmd --prefix frontend ci
 npm.cmd --prefix frontend run build
-cargo test --manifest-path tauri-shell/Cargo.toml
+cargo test --locked -j 2 --manifest-path tauri-shell/Cargo.toml
 cargo clippy --manifest-path tauri-shell/Cargo.toml --all-targets -- -D warnings
 cargo build --manifest-path tauri-shell/Cargo.toml --release
 ```

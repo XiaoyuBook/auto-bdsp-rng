@@ -17,7 +17,7 @@ cargo test --locked --manifest-path crates/Cargo.toml -p ecs_runtime --features 
 git submodule update --init --recursive third_party/Project_Xs_CHN
 npm.cmd --prefix frontend ci
 npm.cmd --prefix frontend run build
-cargo test --locked --manifest-path tauri-shell/Cargo.toml
+cargo test --locked -j 2 --manifest-path tauri-shell/Cargo.toml
 cargo build --locked --manifest-path tauri-shell/Cargo.toml --release
 ```
 
@@ -36,7 +36,7 @@ cargo build --locked --manifest-path tauri-shell/Cargo.toml --release
 
 - 省略 `-ChangedFiles` 时，脚本检查相对于 `HEAD` 的暂存、未暂存和未跟踪文件。`-DryRun` 只输出计划。
 - `bdsp_rng` 的实现文件仅测试该 crate。`controller_port` 的 `src/lib.rs` 加测 `bdsp_actions`、`bdsp_core_gateway` 和 A-core。Windows 键盘钩子加测 A-core 并标记 A-win 交互式验收。
-- `test-affected.ps1` 在前端、Tauri 宿主、网关自身或共享资源改动时依次执行 Vitest、前端构建、`verify-pad-pixels.mjs` 浮窗像素检查，再执行宿主离线 `cargo test`。初次执行前按上节初始化子模块和安装前端依赖，并按下方命令填充 Cargo 缓存。
+- `test-affected.ps1` 在前端、Tauri 宿主、网关自身或共享资源改动时依次执行 Vitest、前端构建、`verify-pad-pixels.mjs` 浮窗像素检查，再执行宿主离线 `cargo test`。宿主同时编译的任务数默认设为 2，避免多个大型测试同时链接时占满内存。可在本次 PowerShell 会话运行 `$env:CARGO_BUILD_JOBS = '1'` 调整，选测和 `-Full` 都让 Cargo 读取该值，测试范围和用例并发不变。初次执行前按上节初始化子模块和安装前端依赖，并按下方命令填充 Cargo 缓存。
 - `Cargo.toml`、`src/lib.rs` 和 `src/api`、`src/contract`、`src/types` 等契约文件默认联动测试调用方。若在实现文件改动时间单位、排队顺序、失败或重试语义，用 `-PublicContract <crate>` 显式扩测。
 - `core_scenarios` 的测试目标与 [tests](core_scenarios/tests/) 下的 Rust 文件同名。定点过帧、补救校正和 TID 回放可运行 `cargo test --locked --manifest-path crates/Cargo.toml -p core_scenarios --test advance_parameters --test hunt --test blink --test tid`。`ecs_runtime`、`bdsp_automation` 和 `bdsp_core_gateway` 公开契约的选测都包含 `advance_parameters`。配置文件保护由 `bdsp_core_gateway` 的 `hunt_transactions` 覆盖。实机验收见[设备复测安排](../docs/HARDWARE_VALIDATION.md)。
 - Rust 内核改动会运行 `check-rust-architecture.ps1`。它检查 15 个成员、单向依赖、通用底座的可选特性、工作区 GUI 依赖及 8 个底座的领域词表。

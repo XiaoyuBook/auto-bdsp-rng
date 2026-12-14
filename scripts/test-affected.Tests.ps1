@@ -9,7 +9,7 @@ $frontendAndShell = @(
     'npm.cmd --prefix frontend test'
     'npm.cmd --prefix frontend run build'
     'node frontend/scripts/verify-pad-pixels.mjs'
-    'cargo test --offline -j 4 --manifest-path tauri-shell/Cargo.toml --locked'
+    'cargo test --offline -j 2 --manifest-path tauri-shell/Cargo.toml --locked'
 )
 
 # 从 Cargo metadata 读取真实集成测试目标，防止脚本输出不存在的 --test 名称。
@@ -57,15 +57,27 @@ foreach ($case in $scenarioCases.GetEnumerator()) {
 Write-Host "PASS core_scenarios target existence and coverage property ($($coreScenarioTargets -join ', '))"
 
 # 比较实际执行命令及其顺序，忽略场景提示，避免依赖 Pester 或 Git 工作区状态。
-function Assert-Plan([string]$Name, [hashtable]$Options, [string[]]$Expected) {
-    $actual = @(& $selector -DryRun @Options 6>&1 | ForEach-Object { $_.ToString() } |
-        Where-Object { $_ -match '^(?:npm\.cmd |node |cargo |\.\\scripts\\)' })
+function Assert-Plan([string]$Name, [hashtable]$Options, [string[]]$Expected, [string]$Jobs = '') {
+    # 宿主默认限制并行链接。显式指定 Cargo 并发时不得覆盖，验证后恢复调用方环境。
+    $previous = $env:CARGO_BUILD_JOBS
+    try {
+        $env:CARGO_BUILD_JOBS = $Jobs
+        $actual = @(& $selector -DryRun @Options 6>&1 | ForEach-Object { $_.ToString() } |
+            Where-Object { $_ -match '^(?:npm\.cmd |node |cargo |\.\\scripts\\)' })
+    } finally {
+        $env:CARGO_BUILD_JOBS = $previous
+    }
     if (($actual -join "`n") -cne ($Expected -join "`n")) {
         throw "Unexpected test plan for ${Name}.`nExpected:`n$($Expected -join "`n")`nActual:`n$($actual -join "`n")"
     }
     Write-Host "PASS $Name"
 }
 
+foreach ($jobs in '1', '2', '4') {
+    Assert-Plan "host respects CARGO_BUILD_JOBS=$jobs" @{ ChangedFiles = @('tauri-shell/tests/gateway_host.rs') } (
+        $frontendAndShell[0..2] + 'cargo test --offline --manifest-path tauri-shell/Cargo.toml --locked'
+    ) $jobs
+}
 Assert-Plan 'frontend bridge' @{ ChangedFiles = @('frontend/src/desktop/tauri.ts') } $frontendAndShell
 # 检查反方向的遗漏。新增真实测试文件应能直接选中，不能只靠工作区全量偶然执行。
 foreach ($target in $coreScenarioTargets) {

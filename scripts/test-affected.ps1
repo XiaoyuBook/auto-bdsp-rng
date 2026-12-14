@@ -150,7 +150,11 @@ try {
         }
     }
     if ($checkShell) {
-        Invoke-TestPlan 'cargo' @('test', '--offline', '-j', '4', '--manifest-path', 'tauri-shell/Cargo.toml', '--locked')
+        # 宿主多个测试同时链接 OCR 和 WebView2 时可能耗尽可提交内存。默认同时编译两项，
+        # 已指定 CARGO_BUILD_JOBS 时由 Cargo 读取，不能用命令行强行覆盖。测试选择和执行不变。
+        $hostArgs = @('test', '--offline')
+        if (-not $env:CARGO_BUILD_JOBS) { $hostArgs += @('-j', '2') }
+        Invoke-TestPlan 'cargo' ($hostArgs + @('--manifest-path', 'tauri-shell/Cargo.toml', '--locked'))
     }
     if ($checkWindows) { Write-Host 'Scenario A-win requires interactive Windows acceptance.' }
     if (-not ($checkCore -or $checkShell)) { Write-Host 'No Rust/Tauri tests selected.' }

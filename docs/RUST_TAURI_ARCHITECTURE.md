@@ -56,7 +56,7 @@
 
 - 每个 Crate 通过数据类型或窄接口协作。内部实现变更默认在 `crates/` 下运行 `cargo test -p <crate>`。公开契约包含输入输出、时间单位、报文顺序、失败、副作用和重试结果，即使类型签名相同，改动这些行为也要验证对应调用方。
 - `core_scenarios` 在生产模块之间回放手柄输入、自动定点、TID 与脚本暂停热改。Windows 宿主单独验收真实浮窗、输入法、焦点和键盘钩子，两层复用同一组期望报文。
-- 本地使用 [`test-affected.ps1`](../scripts/test-affected.ps1)，按公开契约关联到消费模块和 §5.2 的具体场景。例如改手柄排队顺序，加跑 A-core 的慢写双按 `HOME` 与接管用例。改 Windows 钩子，再加 A-win。脚本运行时、自动化和网关的公共契约变更加跑 `advance_parameters`。选测自检按 Cargo 元数据逐个检查场景文件和命令。改取名首次发键时机，加跑 C 的准点与迟到用例。前端、宿主、网关或共享资源改动加测 Vitest 和宿主集成。生成宿主编译需要的 React `dist` 后，执行浮窗像素检查 `verify-pad-pixels.mjs`。Windows CI 与发布候选运行同一脚本的 `-Full`，涵盖架构检查、完整 Rust 工作区和 Tauri 宿主离线测试。[开发与选测命令](../crates/README.md)
+- 本地使用 [`test-affected.ps1`](../scripts/test-affected.ps1)，按公开契约关联到消费模块和 §5.2 的具体场景。例如改手柄排队顺序，加跑 A-core 的慢写双按 `HOME` 与接管用例。改 Windows 钩子，再加 A-win。脚本运行时、自动化和网关的公共契约变更加跑 `advance_parameters`。选测自检按 Cargo 元数据逐个检查场景文件和命令。改取名首次发键时机，加跑 C 的准点与迟到用例。前端、宿主、网关或共享资源改动加测 Vitest 和宿主集成。生成宿主编译需要的 React `dist` 后，执行浮窗像素检查 `verify-pad-pixels.mjs`。Windows CI 与发布候选运行同一脚本的 `-Full`，涵盖架构检查、完整 Rust 工作区和 Tauri 宿主离线测试。为降低 Windows 并行链接时的内存峰值，选测和全量的宿主编译默认用 `-j 2`。显式设置 `CARGO_BUILD_JOBS` 时直接交给 Cargo 读取。[开发与选测命令](../crates/README.md)
 
 ---
 
@@ -382,7 +382,7 @@ flowchart TD
 
 ```powershell
 cargo test --locked --manifest-path crates/Cargo.toml --workspace
-cargo test --locked --manifest-path tauri-shell/Cargo.toml
+cargo test --locked -j 2 --manifest-path tauri-shell/Cargo.toml
 npm.cmd --prefix frontend test
 npm.cmd --prefix frontend run build
 ```
