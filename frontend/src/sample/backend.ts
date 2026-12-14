@@ -1027,9 +1027,10 @@ export class SampleBackend implements Backend {
   }
   private mergeHuntConfig(input: HuntConfig, updates?: HuntConfig['starterDelaysBySpecies'], delayUpdates?: HuntDelayUpdate[]): HuntConfig {
     const config = this.normHunt(input);
-    // SPEC-08: 仅合并明确提交的草稿。显示时由 huntDelay 查找回退，不能在保存阈值时固化。
+    // SPEC-08/09：校准会传空更新列表。只要提供现代列表，同传的旧托管表不能覆盖已保存策略。
     return applyHuntDelayUpdates({ ...config, delay: this.hunt.delay, delaySpecies: this.hunt.delaySpecies,
-      delaysBySpecies: this.hunt.delaysBySpecies, starterDelaysBySpecies: { ...this.hunt.starterDelaysBySpecies, ...updates },
+      delaysBySpecies: this.hunt.delaysBySpecies,
+      starterDelaysBySpecies: { ...this.hunt.starterDelaysBySpecies, ...(delayUpdates === undefined ? updates : {}) },
     }, (delayUpdates ?? []).map((update) => ({ ...update, delay: displayDelay(update.delay) })));
   }
   private sampleRounds(species: number) {

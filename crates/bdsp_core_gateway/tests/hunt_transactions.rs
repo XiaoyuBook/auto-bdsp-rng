@@ -481,6 +481,52 @@ fn empty_update_lists_never_import_stale_starter_readback() {
 }
 
 #[test]
+fn modern_delay_lists_supersede_legacy_starter_updates_in_all_requests() {
+    // SPEC-09/9C：判闪校准只改阈值；同传的旧表不能覆盖已存策略、与显式更新冲突或拦截启动。
+    for (updates, legacy, estimate) in [
+        (json!([]), json!({"387":policy(70)}), 72),
+        (
+            json!([update(387, true, 74)]),
+            json!({"387":policy(70)}),
+            74,
+        ),
+        (json!([]), json!({"390":policy(78)}), 72),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let g = gateway(dir.path());
+        let mut c = set(&g, 387, true, 72);
+        c["starterAuto"] = json!(true);
+        c["starterShinyThresholdSec"] = json!(6.5);
+        let payload = json!({"config":c,"delayUpdates":updates,"starterDelayUpdates":legacy});
+        let rx = g.subscribe_events();
+        let file = dir.path().join("automation/hunt.json");
+        let before = fs::read(&file).unwrap();
+        let item = preview_with(&g, &payload);
+        assert_eq!(item["status"], "ok", "{item}");
+        assert_eq!(item["delay"]["nextEstimate"], estimate);
+        // 缺设备的合成环境仍由业务预检拦截，预检和未受理的启动不写盘。
+        let error = g.request("hunt.start", payload.clone()).unwrap_err();
+        assert_eq!(
+            error.code.as_deref(),
+            Some("PREFLIGHT_BLOCKED"),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), before);
+        let saved = g.request("hunt.saveConfig", payload).unwrap();
+        assert_eq!(saved["starterShinyThresholdSec"], 6.5);
+        assert_eq!(
+            saved["starterDelaysBySpecies"],
+            json!({"387":policy(estimate)})
+        );
+        assert_eq!(read(&gateway(dir.path())), saved);
+        let events = rx
+            .try_iter()
+            .filter(|e| e.event["type"] == "delay.estimate");
+        assert_eq!(events.count(), updates.as_array().unwrap().len());
+    }
+}
+
+#[test]
 fn delay_events_follow_the_edited_species_and_bucket() {
     // SPEC-09：另一窗口停留在普通 100 时，划除托管 72 后应通知该桶的 66。
     for s in [387, 390, 393] {

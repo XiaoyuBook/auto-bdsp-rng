@@ -273,24 +273,23 @@ impl CoreGateway {
     }
 
     fn hunt_draft(&self, request: HuntRequest) -> Result<PendingHunt, GatewayError> {
-        // SPEC-09/9C：提交 delayUpdates（含空列表）的现代调用只认显式更新；旧调用的
-        // starterDelayUpdates 空表同样表示未编辑托管策略，仅保留普通空槽的首次填写。
-        let delays = match (&request.delay_updates, &request.starter_delay_updates) {
-            (Some(_), _) => DraftDelays::Explicit,
-            (None, Some(_)) => DraftDelays::LegacyOrdinary,
-            (None, None) => DraftDelays::Legacy,
+        // SPEC-09/9C：只要带 delayUpdates（含校准阈值时的空列表）就仅使用该列表，
+        // 避免同传的旧表覆盖玩家已保存的策略。仅有旧表时仍可首次填入普通空槽。
+        let (delays, updates) = match (request.delay_updates, request.starter_delay_updates) {
+            (Some(updates), _) => (DraftDelays::Explicit, updates),
+            (None, Some(table)) => (
+                DraftDelays::LegacyOrdinary,
+                table
+                    .into_iter()
+                    .map(|(species, delay)| HuntDelayUpdate {
+                        species,
+                        delay,
+                        starter: true,
+                    })
+                    .collect(),
+            ),
+            (None, None) => (DraftDelays::Legacy, Vec::new()),
         };
-        let updates = request.delay_updates.into_iter().flatten().chain(
-            request
-                .starter_delay_updates
-                .into_iter()
-                .flatten()
-                .map(|(species, delay)| HuntDelayUpdate {
-                    species,
-                    delay,
-                    starter: true,
-                }),
-        );
         self.config
             .prepare_hunt(Some((request.config, delays)), updates)
             .map_err(config_error)

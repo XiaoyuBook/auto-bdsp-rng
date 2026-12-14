@@ -416,6 +416,18 @@ it.each([0, 1, 60, 1_000_000_000])('过帧槽预检按搜索上限 %i 的含等�
   }
 });
 
+// SPEC-09/9C：历史表只供未提交显式更新列表的旧客户端使用，校准提交空列表不得带回旧值。
+it.each(['empty', 'explicit', 'legacy'] as const)('同传旧托管表时按显式 Delay 更新保存 %s', async (mode) => {
+  const backend = new SampleBackend();
+  const fixed = (base: number) => ({ ...backend.hunt.delay, base, nextEstimate: base });
+  backend.hunt.starterDelaysBySpecies = { 387: fixed(72) };
+  const config = await settle(backend.request('hunt.saveConfig', {
+    config: backend.hunt, starterDelayUpdates: { 387: fixed(70) },
+    ...(mode === 'legacy' ? {} : { delayUpdates: mode === 'empty' ? [] : [{ species: 387, starter: true, delay: fixed(74) }] }),
+  }));
+  expect(config.starterDelaysBySpecies?.[387]?.base).toBe(mode === 'legacy' ? 70 : mode === 'empty' ? 72 : 74);
+});
+
 // SPEC-22：样例有预置目标与脚本，三个入口都不能让残缺草稿把它们清空。
 it.each(['tid.saveConfig', 'tid.preflight', 'tid.start'] as const)('%s 拒绝空对象和残缺的 TID 配置', async (cmd) => {
   const backend = new SampleBackend();
