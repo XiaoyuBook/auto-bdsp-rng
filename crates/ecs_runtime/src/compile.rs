@@ -112,9 +112,20 @@ pub struct ScriptProgram {
     pub(crate) functions: BTreeMap<String, Function>,
     pub(crate) units: Vec<String>,
     pub(crate) labels: BTreeSet<String>,
+    // SPEC-30：有 IMPORT 时才记录两边各自声明的单 $ 根变量，函数可在其声明前定义。
+    pub(crate) import_globals: BTreeSet<(bool, String)>,
 }
 
 impl ScriptProgram {
+    // SPEC-30：所有导入库共用一个单 $ 作用域，入口是最后一个单元。_ 和 $$ 沿用共享规则。
+    // 用定义处的地址区分，调用、续跑或热改后也不能按调用方所在文件选取变量。
+    pub(crate) fn variable_key<S: AsRef<str>>(&self, address: &[usize], name: S) -> (bool, S) {
+        (
+            address[0] + 1 != self.units.len() && single_dollar(name.as_ref()),
+            name,
+        )
+    }
+
     /// 静态出现过的标签名，供自动任务预检使用。手动运行可能不会执行到这些标签。
     pub fn label_references(&self) -> &BTreeSet<String> {
         &self.labels
@@ -154,11 +165,11 @@ impl ScriptProgram {
             return None;
         }
         // SPEC-05/09：从编译后的赋值反查初值依赖，只检查相关声明，不探跑按键、循环或函数体。
-        let mut needed = BTreeSet::from([name]);
+        let mut needed = BTreeSet::from([(false, name)]);
         let mut assignments = Vec::new();
         for (pc, ins) in self.code.iter().enumerate().rev() {
             let Op::Set(key) = &ins.op else { continue };
-            if !needed.contains(key.as_str()) {
+            if !needed.contains(&self.variable_key(&ins.address, key.as_str())) {
                 continue;
             }
             if ins.address.len() > 2 && head(self.signatures.get(&ins.address[..2])?).0 == "FUNC" {
@@ -169,7 +180,7 @@ impl ScriptProgram {
                 .get(pc.checked_sub(ins.phase)?..pc)?
                 .iter()
                 .filter_map(|input| match &input.op {
-                    Op::Read(key) => Some(key.as_str()),
+                    Op::Read(key) => Some(self.variable_key(&input.address, key.as_str())),
                     _ => None,
                 });
             needed.extend(reads.clone());
@@ -179,33 +190,36 @@ impl ScriptProgram {
         let mut initializer = None;
         for (ins, reads) in assignments.into_iter().rev() {
             let (key, op, rhs) = assignment(self.signatures.get(&ins.address)?)?;
+            // SPEC-05/09：入口只覆盖自身开关，库内单 $ 仍可独立参与共享参数的初值计算。
+            let binding = self.variable_key(&ins.address, key);
             // SPEC-05：整数下标和分母必须按实际值检查。最终初值只留整数，中间赋值若重复引入
             // 既有集合，则仅传播拼接后的类型，避免 $页 = $页 + $页 逐行翻倍占用内存。
-            let materialize = key == name
+            let materialize = binding == (false, name)
                 || reads
                     .filter(|read| {
                         matches!(
-                            vars.get(*read),
+                            vars.get(read),
                             Some(Initial::Known(Value::Array(_) | Value::Text(_)))
                         )
                     })
                     .nth(1)
                     .is_none();
-            let mut value = self.initial_value(expr::parse(rhs).ok()?, &vars, materialize)?;
+            let mut value =
+                self.initial_value(expr::parse(rhs).ok()?, &vars, materialize, &ins.address)?;
             if op != "=" {
                 let previous = vars
-                    .get(key)
+                    .get(&binding)
                     .cloned()
                     .unwrap_or(Initial::Known(Value::Int(0)));
                 value = previous.binary(op.trim_end_matches('='), value, materialize)?;
             }
-            if let Some(old) = vars.get(key)
+            if let Some(old) = vars.get(&binding)
                 && (key.starts_with('_') || !value.same_type(old))
             {
                 // SPEC-05/09：只读参数在分支中再次赋值也可能终止任务。单 `$` 开关允许后续同型写入。
                 return None;
             }
-            if key == name {
+            if binding == (false, name) {
                 if !value.integer() {
                     return None;
                 }
@@ -218,7 +232,7 @@ impl ScriptProgram {
                     initializer = Some(rhs);
                 }
             }
-            vars.insert(key, value);
+            vars.insert(binding, value);
         }
         initializer
     }
@@ -227,11 +241,12 @@ impl ScriptProgram {
     fn initial_value(
         &self,
         expr: Expr,
-        vars: &BTreeMap<&str, Initial>,
+        vars: &BTreeMap<(bool, &str), Initial>,
         materialize: bool,
+        address: &[usize],
     ) -> Option<Initial> {
         use Initial::{Array, DynamicInt, Known, Text};
-        let evaluate = |e| self.initial_value(e, vars, materialize);
+        let evaluate = |e| self.initial_value(e, vars, materialize, address);
         let array = |v: Initial| if materialize { v } else { v.shape() };
         Some(match expr {
             Expr::Value(v) => Known(v),
@@ -239,7 +254,7 @@ impl ScriptProgram {
                 DynamicInt
             }
             Expr::Read(key) => vars
-                .get(key.as_str())
+                .get(&self.variable_key(address, key.as_str()))
                 .cloned()
                 .unwrap_or(Known(Value::Int(0))),
             Expr::Unary(op, value) => match evaluate(*value)? {
@@ -412,6 +427,10 @@ pub fn compile_text(file: &str, text: &str) -> Result<ScriptProgram, ScriptError
     compile_bundle(&ScriptBundle::standalone(file, text))
 }
 
+fn single_dollar(name: &str) -> bool {
+    name.starts_with('$') && !name.starts_with("$$")
+}
+
 /// 编译内存包中的依赖和入口，定位信息保留包内文件名及物理行号。
 /// 已确认损坏的标签在编译时失败。尚未配置的标签仍在执行到相应表达式时检查求值结果。
 pub fn compile_bundle(bundle: &ScriptBundle) -> Result<ScriptProgram, ScriptError> {
@@ -421,10 +440,17 @@ pub fn compile_bundle(bundle: &ScriptBundle) -> Result<ScriptProgram, ScriptErro
             signatures: BTreeMap::new(),
             positions: BTreeMap::new(),
             functions: BTreeMap::new(),
-            units: Vec::new(),
+            units: bundle
+                .libraries
+                .iter()
+                .map(|(name, _)| name.clone())
+                .chain(std::iter::once(bundle.entry.clone()))
+                .collect(),
             labels: BTreeSet::new(),
+            import_globals: BTreeSet::new(),
         },
         phases: BTreeMap::new(),
+        unresolved: Vec::new(),
     };
     let available: BTreeSet<_> = bundle
         .libraries
@@ -438,7 +464,6 @@ pub fn compile_bundle(bundle: &ScriptBundle) -> Result<ScriptProgram, ScriptErro
         .chain(std::iter::once((&bundle.entry, &bundle.main)))
         .enumerate()
     {
-        builder.program.units.push(name.clone());
         let lines = doc
             .text()
             .trim_start_matches('\u{feff}')
@@ -458,6 +483,7 @@ pub fn compile_bundle(bundle: &ScriptBundle) -> Result<ScriptProgram, ScriptErro
             cursor: 0,
             builder: &mut builder,
             loops: Vec::new(),
+            locals: Vec::new(),
             in_function: false,
             available: &available,
             depth: 0,
@@ -466,6 +492,26 @@ pub fn compile_bundle(bundle: &ScriptBundle) -> Result<ScriptProgram, ScriptErro
         unit.block(&[i], &[])?;
         if i == bundle.libraries.len() {
             unit.emit(&vec![i], &unit.loc(1), Op::Halt);
+        }
+    }
+    // SPEC-30：原版在顶层声明处理完后才校验函数体。只拒绝误读另一侧单 $ 的脚本，
+    // 不改变无 IMPORT 或两边都未声明时的兼容行为，也不把复合赋值当成首次声明。
+    for (pc, in_function) in builder.unresolved {
+        let ins = &builder.program.code[pc];
+        let Op::Read(name) = &ins.op else {
+            unreachable!()
+        };
+        let mut key = builder.program.variable_key(&ins.address, name.clone());
+        if in_function && builder.program.import_globals.contains(&key) {
+            continue;
+        }
+        key.0 = !key.0;
+        if builder.program.import_globals.contains(&key) {
+            return Err(ScriptError::new(
+                "SCRIPT_COMPILE",
+                format!("找不到变量 {name}"),
+                &ins.location,
+            ));
         }
     }
     for ins in &builder.program.code {
@@ -525,6 +571,7 @@ fn unsupported_amiibo(location: &ScriptLocation) -> ScriptError {
 struct Builder {
     program: ScriptProgram,
     phases: BTreeMap<Address, usize>,
+    unresolved: Vec<(usize, bool)>,
 }
 
 #[derive(Clone, Copy)]
@@ -545,6 +592,7 @@ struct Unit<'a, 'b> {
     cursor: usize,
     builder: &'b mut Builder,
     loops: Vec<LoopScope>,
+    locals: Vec<BTreeSet<String>>,
     in_function: bool,
     available: &'b BTreeSet<String>,
     depth: usize,
@@ -586,6 +634,31 @@ impl Unit<'_, '_> {
     }
     fn emit(&mut self, addr: &Address, loc: &ScriptLocation, op: Op) -> usize {
         let pc = self.builder.program.code.len();
+        // SPEC-30：形参、分支和 FOR 声明仅在本块内有效。WHILE 里的赋值沿用外层作用域。
+        if !self.available.is_empty() {
+            match &op {
+                Op::Set(name) if single_dollar(name) => {
+                    if let Some(scope) = self.locals.last_mut() {
+                        scope.insert(name.clone());
+                    } else {
+                        let key = self.builder.program.variable_key(addr, name.clone());
+                        self.builder.program.import_globals.insert(key);
+                    }
+                }
+                Op::Read(name)
+                    if single_dollar(name)
+                        && !self.locals.iter().any(|scope| scope.contains(name))
+                        && !self
+                            .builder
+                            .program
+                            .import_globals
+                            .contains(&self.builder.program.variable_key(addr, name.clone())) =>
+                {
+                    self.builder.unresolved.push((pc, self.in_function));
+                }
+                _ => {}
+            }
+        }
         let phase = self.builder.phases.entry(addr.clone()).or_default();
         self.builder.program.code.push(Instruction {
             op,
@@ -775,7 +848,9 @@ impl Unit<'_, '_> {
                     target: 0,
                 },
             );
+            self.locals.push(BTreeSet::new());
             self.block(&child(addr, branch * 2 + 1), &["ELIF", "ELSE", "ENDIF"])?;
+            self.locals.pop();
             jumps.push(self.emit(&gate, &marker, Op::Jump(0)));
             let remain = self.emit(&gate, &marker, Op::Mark);
             self.patch(missed, remain);
@@ -797,7 +872,9 @@ impl Unit<'_, '_> {
                     // 暂停在 ELSE 中时，不能把已选择的分支替换成同位置的 ELIF。
                     self.signature(&gate, "ELSE");
                     self.emit(&gate, &marker, Op::Mark);
+                    self.locals.push(BTreeSet::new());
                     self.block(&child(addr, branch * 2 + 3), &["ENDIF"])?;
+                    self.locals.pop();
                     break;
                 }
                 _ => break,
@@ -819,6 +896,7 @@ impl Unit<'_, '_> {
     ) -> Result<(), ScriptError> {
         let is_for = key == "FOR";
         let counted = is_for && !condition.is_empty();
+        let mut counters = BTreeSet::new();
         if counted {
             let variable = if let Some((var, range)) = condition.split_once('=')
                 && var.trim().starts_with('$')
@@ -830,6 +908,7 @@ impl Unit<'_, '_> {
                 for value in [lower, upper, step] {
                     self.expression(addr, loc, value)?;
                 }
+                counters.insert(var.trim().to_owned());
                 Some(var.trim().to_owned())
             } else {
                 self.expression(addr, loc, condition)?;
@@ -870,7 +949,13 @@ impl Unit<'_, '_> {
         } else {
             &["END", "ENDWHILE"]
         };
+        if is_for {
+            self.locals.push(counters);
+        }
         self.block(&child(addr, 0), closers)?;
+        if is_for {
+            self.locals.pop();
+        }
         self.consume(closers, loc)?;
         let scope = self.loops.pop().expect("有循环作用域");
         let next = self.emit(addr, loc, Op::Mark);
@@ -982,7 +1067,15 @@ impl Unit<'_, '_> {
             return Ok(());
         };
         self.in_function = true;
+        self.locals.push(
+            self.builder.program.functions[name]
+                .parameters
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect(),
+        );
         self.block(&child(addr, 0), &["ENDFUNC"])?;
+        self.locals.pop();
         self.in_function = false;
         self.consume(&["ENDFUNC"], loc)?;
         self.emit(addr, loc, Op::Push(Value::Void));
@@ -1287,17 +1380,15 @@ fn integer_preflight_does_not_materialize_concatenations() {
         let program = compile_text("入口.ecs", &script).unwrap();
         assert_eq!(program.integer_initializer("_目标帧数"), Some("LEN($值)"));
         let mut vars = BTreeMap::new();
+        let key = program.variable_key(&[0], "$值");
         for source in std::iter::once(literal).chain(std::iter::repeat_n("$值 + $值", 8)) {
             let value = program
-                .initial_value(expr::parse(source).unwrap(), &vars, source == literal)
+                .initial_value(expr::parse(source).unwrap(), &vars, source == literal, &[0])
                 .unwrap();
-            vars.insert("$值", value);
+            vars.insert(key, value);
         }
         assert!(
-            !matches!(
-                vars["$值"],
-                Initial::Known(Value::Text(_) | Value::Array(_))
-            ),
+            !matches!(vars[&key], Initial::Known(Value::Text(_) | Value::Array(_))),
             "{literal}"
         );
     }

@@ -189,15 +189,16 @@ fn adjusted_flash_replaces_entry_assignments_and_keeps_imports_and_next_runs() {
 
 #[test]
 fn only_main_initializers_can_receive_task_overrides() {
-    // SPEC-05/09：导入库和入口共用主帧，库内同名赋值会抢占初值。局部开关允许后续整数改写。
-    for (library, accepted) in [("$标记 = 0", true), ("_目标帧数 = 1", false)] {
-        let mut bundle = ScriptBundle::standalone(
-            "入口.ecs",
-            "IMPORT '库.ecs'\n_目标帧数 = 0\n$精灵切换开关 = 0\n$精灵切换开关 += 1\nA $精灵切换开关",
+    // SPEC-05/09：库内同名只读参数仍会抢占初值，单 $ 开关则只覆盖入口，后续仍允许改写。
+    for (library, accepted) in [
+        ("$标记 = 0", true),
+        ("$精灵切换开关 = '库值'", true),
+        ("_目标帧数 = 1", false),
+    ] {
+        let bundle = import_bundle(
+            "_目标帧数 = 0\n$精灵切换开关 = 0\n$精灵切换开关 += 1\nA $精灵切换开关",
+            library,
         );
-        bundle
-            .libraries
-            .push(("lib/库.ecs".into(), TextDocument::new(library)));
         let program = compile_bundle(&bundle).unwrap();
         assert_eq!(program.integer_initializer("_目标帧数").is_some(), accepted);
         assert_eq!(program.integer_initializer("$精灵切换开关"), Some("0"));
@@ -212,6 +213,199 @@ fn only_main_initializers_can_receive_task_overrides() {
             accepted
         );
     }
+}
+
+fn import_bundle(main: &str, library: &str) -> ScriptBundle {
+    let mut bundle = ScriptBundle::standalone("入口.ecs", format!("IMPORT '库.ecs'\n{main}"));
+    bundle
+        .libraries
+        .push(("lib/库.ecs".into(), TextDocument::new(library)));
+    bundle
+}
+
+#[test]
+fn imported_initializer_dependencies_use_the_defining_file() {
+    // SPEC-05/09：两边的共享变量按各自所在文件求值，库内同名下标不能使入口误判为越界或有效。
+    for (library_index, main_index, valid) in [(0, 0, true), (1, 0, false), (0, 1, false)] {
+        let bundle = import_bundle(
+            &format!("$序号 = {main_index}\n_目标帧数 = $$基数 + [2][$序号]\nA _目标帧数"),
+            &format!("$序号 = {library_index}\n$$基数 = [3][$序号]"),
+        );
+        let program = compile_bundle(&bundle).unwrap();
+        assert_eq!(program.integer_initializer("_目标帧数").is_some(), valid);
+        let (events, clock, mut pad, mut labels, _) = fixtures();
+        let mut runtime = ScriptRuntime::new("预检", program, clock.clone(), &mut pad, &mut labels);
+        assert_eq!(drain(&mut runtime, &clock).is_ok(), valid);
+        assert_eq!(
+            events
+                .borrow()
+                .contains(&Event::Input(5, button("A", false))),
+            valid
+        );
+    }
+}
+
+#[test]
+fn imported_durations_keep_their_own_values_across_calls_pause_and_restart() {
+    // SPEC-30：最小反例为库和入口均定义 $时长。跨库复用计数，入口热改与下一轮不能串值。
+    let compile = |key| {
+        let mut bundle = import_bundle(
+            &format!("$时长 = 5000\nCALL 动作\n{key} $时长\nCALL 动作"),
+            "IMPORT '计时.ecs'\nFUNC 动作\n$时长 += 1\nWAIT 10\nA $时长\nENDFUNC",
+        );
+        bundle
+            .libraries
+            .insert(0, ("lib/计时.ecs".into(), TextDocument::new("$时长 = 100")));
+        compile_bundle(&bundle).unwrap()
+    };
+    let program = compile("B");
+    for key in ["B", "X", "B"] {
+        let (events, clock, mut pad, mut labels, _) = fixtures();
+        let mut runtime = ScriptRuntime::new(
+            "重入",
+            program.clone(),
+            clock.clone(),
+            &mut pad,
+            &mut labels,
+        );
+        assert_eq!(runtime.poll(128).unwrap(), ScriptProgress::Waiting(10));
+        assert_eq!(runtime.pause().unwrap().position.file, "lib/库.ecs");
+        runtime.live_edit(compile(key)).unwrap();
+        runtime.resume().unwrap();
+        drain(&mut runtime, &clock).unwrap();
+        assert_eq!(
+            *events.borrow(),
+            [
+                Event::Input(10, button("A", true)),
+                Event::Input(111, button("A", false)),
+                Event::Input(111, button(key, true)),
+                Event::Input(5111, button(key, false)),
+                Event::Input(5121, button("A", true)),
+                Event::Input(5223, button("A", false)),
+                Event::Settled(true, true),
+            ]
+        );
+    }
+}
+
+#[test]
+fn imported_locals_parameters_and_loop_counters_shadow_only_their_own_scope() {
+    // SPEC-30：库内声明独立于入口，函数的形参、计数器优先于库变量，$$ 仍由全局共享。
+    for (body, expected) in [
+        ("FUNC 动作\n$时长 = 7\nPRINT $时长\nENDFUNC\n", vec!["7"]),
+        (
+            "$时长 = '库'\nFUNC 动作\nPRINT $时长\nENDFUNC\n",
+            vec!["库"],
+        ),
+        (
+            "$时长 = 100\nFUNC 动作\nFOR $时长 = 1 TO 2\nPRINT $时长\nNEXT\nPRINT $时长\nENDFUNC\n",
+            vec!["1", "2", "100"],
+        ),
+        (
+            "FUNC 带参($时长)\nPRINT $时长\nENDFUNC\nFUNC 动作\nCALL 带参(3)\nENDFUNC\n",
+            vec!["3"],
+        ),
+        (
+            "$时长 = 9\nFOR $时长 = 1 TO 2\nPRINT $时长\nNEXT\nFUNC 动作\nPRINT $时长\nENDFUNC\n",
+            vec!["1", "2", "9"],
+        ),
+        // 函数可以先定义后初始化。反向调用入口函数时，仍按入口自身的声明读取。
+        (
+            "FUNC 动作\nCALL 回调\nPRINT $时长\nENDFUNC\n$时长 = 9\n",
+            vec!["5000", "9"],
+        ),
+    ] {
+        let bundle = import_bundle(
+            "FUNC 回调\nPRINT $时长\nENDFUNC\n$时长 = 5000\nCALL 动作\nPRINT $时长\nPRINT $$共享",
+            &format!("{body}$$共享 = 8"),
+        );
+        let (events, clock, mut pad, mut labels, mut output) = fixtures();
+        let mut runtime = ScriptRuntime::new(
+            "作用域",
+            compile_bundle(&bundle).unwrap(),
+            clock.clone(),
+            &mut pad,
+            &mut labels,
+        )
+        .with_output(&mut output);
+        drain(&mut runtime, &clock).unwrap();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .chain(["5000", "8"])
+            .map(|text| Event::Print(text.into()))
+            .chain([Event::Settled(false, true)])
+            .collect();
+        assert_eq!(*events.borrow(), expected, "{body}");
+    }
+}
+
+#[test]
+fn imported_names_cannot_substitute_for_missing_declarations_or_values() {
+    // SPEC-30：跨文件读取和复合赋值都须在发键前定位。形参、分支和循环内的声明不得泄漏。
+    for (main, library, file, line) in [
+        ("A 1\nB $时长", "$时长 = 100", "入口.ecs", 3),
+        (
+            "$时长 = 5000\nCALL 动作",
+            "FUNC 动作\nA $时长\nENDFUNC",
+            "lib/库.ecs",
+            2,
+        ),
+        (
+            "$时长 = 5000\nCALL 动作",
+            "FUNC 动作\n$时长 += 1\nENDFUNC",
+            "lib/库.ecs",
+            2,
+        ),
+        (
+            "$时长 = 5000",
+            "FUNC 甲($时长)\nENDFUNC\nFUNC 乙\nA $时长\nENDFUNC",
+            "lib/库.ecs",
+            4,
+        ),
+        (
+            "$时长 = 5000",
+            "IF TRUE\n$时长 = 1\nENDIF\nA $时长",
+            "lib/库.ecs",
+            4,
+        ),
+        (
+            "FOR $时长 = 1 TO 2\nNEXT\nA $时长",
+            "$时长 = 100",
+            "入口.ecs",
+            4,
+        ),
+    ] {
+        let err = compile_bundle(&import_bundle(main, library)).unwrap_err();
+        assert_eq!(
+            (
+                err.code.as_str(),
+                err.location.file.as_str(),
+                err.location.line
+            ),
+            ("SCRIPT_COMPILE", file, line)
+        );
+        assert!(err.message.contains("$时长"));
+    }
+    // 原版 WHILE 声明在函数内可见，但循环没进入时仍是未赋值，不能拿入口的 5000 继续发键。
+    let bundle = import_bundle(
+        "$时长 = 5000\nCALL 动作",
+        "FUNC 动作\nWHILE FALSE\n$时长 = 1\nEND\nA $时长\nENDFUNC",
+    );
+    let (events, clock, mut pad, mut labels, _) = fixtures();
+    let mut runtime = ScriptRuntime::new(
+        "未赋值",
+        compile_bundle(&bundle).unwrap(),
+        clock.clone(),
+        &mut pad,
+        &mut labels,
+    );
+    let err = drain(&mut runtime, &clock).unwrap_err();
+    assert_eq!(
+        (err.code.as_str(), err.location.line),
+        ("SCRIPT_RUNTIME", 5)
+    );
+    assert!(err.message.contains("$时长"));
+    assert_eq!(*events.borrow(), [Event::Settled(false, true)]);
 }
 
 #[test]

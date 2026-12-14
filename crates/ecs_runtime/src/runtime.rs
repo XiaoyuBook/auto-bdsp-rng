@@ -145,7 +145,7 @@ struct Waiting {
 }
 
 struct CountedLoop {
-    variable: Option<String>,
+    variable: Option<(bool, String)>,
     current: i64,
     bound: i64,
     step: i64,
@@ -154,7 +154,8 @@ struct CountedLoop {
 
 #[derive(Default)]
 struct Frame {
-    vars: BTreeMap<String, Value>,
+    // SPEC-30：键首位区分导入库单 $ 和入口变量。每次运行独立保存，暂停热改保留原键。
+    vars: BTreeMap<(bool, String), Value>,
     loops: BTreeMap<Address, CountedLoop>,
     caller: Option<usize>,
     returns: String,
@@ -243,7 +244,7 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
         self
     }
 
-    /// 覆盖指定的单 `$` 局部变量第一次赋值（保留类型检查和后续可写语义）。
+    /// 覆盖入口指定的单 `$` 局部变量第一次赋值（保留类型检查和后续可写语义）。
     /// 名称含 `$`，非法名称忽略；覆盖只作用于当前解释器实例。
     pub fn with_local_initializer(mut self, name: &str, value: crate::ScriptValue) -> Self {
         // SPEC-05: 过场后的旧版脚本仍使用普通变量声明地下过帧开关。
@@ -630,22 +631,39 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
                 } else if name.eq_ignore_ascii_case("$$TIME") {
                     Value::Int(self.clock.now_ms().saturating_sub(self.started_at) as i32)
                 } else {
-                    self.frames
+                    // SPEC-30：库函数只查当前调用帧和库内声明的变量，不能取到入口的同名时长。
+                    let key = self.program.variable_key(&address, name);
+                    let value = self
+                        .frames
                         .last()
                         .expect("有主帧")
                         .vars
-                        .get(&name)
-                        .or_else(|| self.frames[0].vars.get(&name))
-                        .cloned()
-                        .unwrap_or(Value::Int(0))
+                        .get(&key)
+                        .or_else(|| self.frames[0].vars.get(&key));
+                    if value.is_none()
+                        && self.frames.len() > 1
+                        && !self.program.import_globals.contains(&key)
+                        && self
+                            .program
+                            .import_globals
+                            .contains(&(!key.0, key.1.clone()))
+                    {
+                        // 原版在未进入 WHILE 时，函数内局部变量未赋值，不能串用对方的值或按 0 发键。
+                        return Err(script(format!("变量 {} 尚未赋值", key.1)));
+                    }
+                    value.cloned().unwrap_or(Value::Int(0))
                 };
                 self.values.push(value);
             }
             Op::Set(name) => {
                 let mut value = self.pop();
-                if self.frames.len() == 1
-                    && !self.frames[0].vars.contains_key(&name)
-                    && let Some(overridden) = self.parameter_overrides.get(&name)
+                let key = self.program.variable_key(&address, name);
+                let name = &key.1;
+                // SPEC-05/09：任务只覆盖入口的单 $ 初值，导入库先运行也不能消费该覆盖。
+                if !key.0
+                    && self.frames.len() == 1
+                    && !self.frames[0].vars.contains_key(&key)
+                    && let Some(overridden) = self.parameter_overrides.get(name)
                 {
                     if std::mem::discriminant(overridden) != std::mem::discriminant(&value) {
                         return Err(script(format!("参数 {name} 的覆盖类型不匹配")));
@@ -656,19 +674,20 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
                     .frame()
                     .loops
                     .values()
-                    .any(|state| state.variable.as_ref() == Some(&name))
+                    .any(|state| state.variable.as_ref() == Some(&key))
                 {
                     return Err(script(format!("循环计数变量 {name} 是只读的")));
                 }
                 let global = name.starts_with("$$")
-                    || (!self.frame().vars.contains_key(&name)
-                        && self.frames[0].vars.contains_key(&name));
+                    || (!self.frame().vars.contains_key(&key)
+                        && (self.frames[0].vars.contains_key(&key)
+                            || self.program.import_globals.contains(&key)));
                 let scope = if global {
                     &mut self.frames[0]
                 } else {
                     self.frame()
                 };
-                if let Some(old) = scope.vars.get(&name) {
+                if let Some(old) = scope.vars.get(&key) {
                     if name.starts_with('_') {
                         return Err(script(format!("参数 {name} 是只读的")));
                     }
@@ -676,7 +695,7 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
                         return Err(script(format!("不能修改变量 {name} 的类型")));
                     }
                 }
-                scope.vars.insert(name, value);
+                scope.vars.insert(key, value);
             }
             Op::Unary(op) => {
                 let value = self.pop();
@@ -784,6 +803,8 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
                 self.output(alert, &message, &loc)?;
             }
             Op::LoopInit(variable) => {
+                // SPEC-30：计数器只遮蔽本侧变量，NEXT 和多层 BREAK 按原键还原。
+                let variable = variable.map(|name| self.program.variable_key(&address, name));
                 let (current, bound, step) = if variable.is_some() {
                     let step = self.pop().int().map_err(script)?;
                     let bound = self.pop().int().map_err(script)?;
@@ -961,9 +982,11 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
                     ..Default::default()
                 };
                 for ((param, kind), arg) in function.parameters.iter().zip(args) {
-                    frame
-                        .vars
-                        .insert(param.clone(), declared(arg, kind).map_err(script)?);
+                    // SPEC-30：形参按函数定义处绑定，即使从另一侧调用也优先于本侧根变量。
+                    let key = self
+                        .program
+                        .variable_key(&self.program.code[function.entry].address, param.clone());
+                    frame.vars.insert(key, declared(arg, kind).map_err(script)?);
                 }
                 self.frames.push(frame);
                 // 调度可暂停在调用与函数首指令之间，此时形参已绑定，函数头也须锁定。
