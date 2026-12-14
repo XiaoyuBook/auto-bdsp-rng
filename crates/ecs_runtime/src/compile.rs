@@ -213,10 +213,14 @@ impl ScriptProgram {
         }
     }
 
-    // SPEC-05/09：唯一调用在 AND / OR 最右侧时，逐层核对左侧是否已经决定结果。
-    // 只看同一条赋值，多个调用、动态条件或被覆盖的值不能据此推断函数一定执行。
-    fn assignment_calls(&self, pc: usize, vars: &BTreeMap<(bool, &str), Initial>) -> Option<bool> {
+    // SPEC-05/09：只核对通向本次调用的短路条件。左子树会先求值，外层右值不能撤回写入。
+    // IF 的首个条件必经，ELIF 可能已被前面的分支跳过，不能假定其中的调用会执行。
+    fn expression_calls(&self, pc: usize, vars: &BTreeMap<(bool, &str), Initial>) -> Option<bool> {
         let ins = &self.code[pc];
+        let condition = ins.address.len() % 2 == 1;
+        if condition && ins.address.last() != Some(&0) {
+            return None;
+        }
         let prefix = &self.code[pc - ins.phase..pc];
         if !prefix.iter().any(|i| matches!(i.op, Op::Branch { .. })) {
             return Some(true);
@@ -232,23 +236,45 @@ impl ScriptProgram {
         {
             return None;
         }
-        let (_, "=", rhs) = assignment(self.signatures.get(&ins.address)?)? else {
-            return None;
-        };
-        let mut node = expr::parse(rhs).ok()?;
-        let mut reached = true;
-        while let Expr::Binary(op, left, right) = node {
-            if !matches!(op.as_str(), "and" | "or") {
-                return None;
+        // SPEC-05：同一表达式只有一次调用。沿原有语法树回溯，只在调用位于右侧时
+        // 记录左值应有的真假，再从外向内检查；已短路的内层不读取设备或变量。
+        fn call_guards(node: Expr, guards: &mut Vec<(Expr, bool)>) -> bool {
+            match node {
+                Expr::Call(..) => true,
+                Expr::Binary(op, left, right) if matches!(op.as_str(), "and" | "or") => {
+                    if call_guards(*right, guards) {
+                        guards.push((*left, op == "and"));
+                        true
+                    } else {
+                        call_guards(*left, guards)
+                    }
+                }
+                _ => false,
             }
-            reached = reached
-                && self
-                    .initial_value(*left, vars, false, &ins.address, None)?
-                    .truth()?
-                    == (op == "and");
-            node = *right;
         }
-        matches!(node, Expr::Call(..)).then_some(reached)
+        let text = self.signatures.get(&ins.address)?;
+        let rhs = if condition {
+            text.as_str()
+        } else {
+            let (_, "=", rhs) = assignment(text)? else {
+                return None;
+            };
+            rhs
+        };
+        let mut guards = Vec::new();
+        if !call_guards(expr::parse(rhs).ok()?, &mut guards) {
+            return None;
+        }
+        for (left, required) in guards.into_iter().rev() {
+            if self
+                .initial_value(left, vars, false, &ins.address, None)?
+                .truth()?
+                != required
+            {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     // SPEC-05/09/30：函数可改写 $$ 和定义方已有的根变量。只从调用点追踪相关写入，
@@ -597,8 +623,8 @@ impl ScriptProgram {
             if let Some(writes) = calls.get(&pc) {
                 // SPEC-05/09：调用正常返回也可能使唯一声明被跳过。只在无条件调用时传播确定值，
                 // 短路、跳转或动态实参不能沿用调用前的真值。单 $ 的局部写入不能新建入口变量。
-                let direct = if certain && repeated.is_none() && ins.address.len() % 2 == 0 {
-                    match self.assignment_calls(pc, &vars) {
+                let direct = if certain && repeated.is_none() {
+                    match self.expression_calls(pc, &vars) {
                         Some(false) => continue,
                         Some(true) => true,
                         None => false,
@@ -606,6 +632,14 @@ impl ScriptProgram {
                 } else {
                     false
                 };
+                // SPEC-05/09：IF 先读取左值再调用。函数可改变后续条件，却不能用新值
+                // 重选当前分支，尤其不能将返回值未知的调用当成必然进入声明的依据。
+                if direct && ins.address.len() % 2 == 1 {
+                    let owner = &ins.address[..ins.address.len() - 1];
+                    choices
+                        .entry(owner)
+                        .or_insert_with(|| self.initial_branch(owner, &vars, None, &relevant));
+                }
                 for (write, constant) in writes {
                     let (key, op, rhs) = assignment(&self.signatures[&write.address])?;
                     let binding = self.variable_key(&write.address, key);
@@ -772,42 +806,44 @@ impl ScriptProgram {
                     if ins.address.len() % 2 == 1
                         && guards.contains(&ins.address[..ins.address.len() - 1]) =>
                 {
-                    let index = |e: &Expr| matches!(e, Expr::Read(k) if Some(k.as_str())==counter);
-                    let value = match expr::parse(self.signatures.get(&ins.address)?).ok()? {
+                    let (key, value) = match expr::parse(self.signatures.get(&ins.address)?).ok()? {
                         Expr::Value(_) => continue,
-                        e if index(&e) => 0,
-                        Expr::Read(_)
-                            if fixed && actions.iter().all(|action| {
-                                !action
-                                    .address
-                                    .starts_with(&ins.address[..ins.address.len() - 1])
-                                    || matches!(&action.op, Op::Set(key) if key.starts_with('_'))
-                            }) =>
-                        {
-                            continue;
-                        }
+                        Expr::Read(key) => (key, 0),
                         Expr::Binary(op, a, b)
                             if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") =>
                         {
-                            let other = if index(&a) {
-                                *b
-                            } else if index(&b) {
-                                *a
-                            } else {
-                                return None;
+                            let (key, other) = match (*a, *b) {
+                                (Expr::Read(key), other) | (other, Expr::Read(key)) => (key, other),
+                                _ => return None,
                             };
-                            // 不能用空环境把外部变量算成 0，否则可能误放重复写入的只读参数。
-                            match other {
+                            // SPEC-05：不能在空环境把外部变量算成 0，否则可能误放重复写入。
+                            let boundary = match other {
                                 Expr::Value(Value::Int(n)) => i64::from(n),
                                 Expr::Unary(sign, v) if matches!(sign.as_str(), "-" | "+") => {
                                     let Expr::Value(n) = *v else { return None };
                                     i64::from(expr::unary(&sign, n).ok()?.int().ok()?)
                                 }
                                 _ => return None,
-                            }
+                            };
+                            (key, boundary)
                         }
                         _ => return None,
                     };
+                    // SPEC-05：只有计数器需要分段。直接判断开关或与整数比较都要逐轮读取
+                    // 上次写入的值，此时开关只能控制只读声明，不能改变跳转或轮末写入。
+                    if Some(key.as_str()) != counter {
+                        if fixed
+                            && actions.iter().all(|action| {
+                                !action
+                                    .address
+                                    .starts_with(&ins.address[..ins.address.len() - 1])
+                                    || matches!(&action.op, Op::Set(key) if key.starts_with('_'))
+                            })
+                        {
+                            continue;
+                        }
+                        return None;
+                    }
                     // 与终点一样先在 i64 中算轮次。分界值不一定命中，前后两侧也要分别检查。
                     let at = (value - first) / step;
                     cuts.extend([at, at + 1].into_iter().filter(|k| (0..count).contains(k)));

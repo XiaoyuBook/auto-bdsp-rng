@@ -1717,6 +1717,48 @@ fn constant_flag_loops_match_the_actual_injection_and_input() {
 }
 
 #[test]
+fn spec05_loop_flag_comparisons_follow_the_previous_pass() {
+    // SPEC-05：原版允许同一分支声明后立即按键。第一轮读初值，余下各轮读轮末常量。
+    // 正反比较都要区分零次、仅一次和重复声明，不能把比较本身当作读开关的真值。
+    for n in 1..=3 {
+        for initial in [0, 1] {
+            for tail in [0, 1] {
+                let ones = initial + (n - 1) * tail;
+                for (test, writes) in [
+                    ("$门==1", ones),
+                    ("$门!=0", ones),
+                    ("0<$门", ones),
+                    ("1<=$门", ones),
+                    ("$门>0", ones),
+                    ("$门>=1", ones),
+                    ("0==$门", n - ones),
+                    ("1!=$门", n - ones),
+                ] {
+                    let text = format!(
+                        "$门={initial}\nFOR {n}\nIF {test}\n_目标帧数=100\nA _目标帧数\nENDIF\n$门={tail}\nNEXT"
+                    );
+                    check_guarded_injection(&text, writes);
+                }
+            }
+        }
+    }
+    // SPEC-05：超大跨度也只检查分界附近的轮次，第二轮才首次命中时必须检查第三轮。
+    for (initial, tail, once) in [(1, 0, true), (0, 1, false)] {
+        let text = format!(
+            "$门={initial}\nFOR 2147483647\nIF $门==1\n_目标帧数=100\nA _目标帧数\nENDIF\n$门={tail}\nNEXT"
+        );
+        assert_eq!(
+            compile_text("大范围.ecs", &text)
+                .unwrap()
+                .integer_initializer("_目标帧数")
+                .is_some(),
+            once,
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn short_circuit_calls_only_change_the_gate_if_evaluated() {
     // SPEC-05：右侧调用受短路影响。用左值和运算符独立求期望，不把未求值的赋值算成已执行。
     for old in [0, 1] {
@@ -1762,16 +1804,63 @@ fn nested_short_circuit_calls_use_each_left_operand() {
             }
         }
     }
-    // 注入前默认值不能用来证明另一项声明必到，未知设备读数也不能代替实际求值。
+}
+
+#[test]
+fn spec05_short_circuit_calls_follow_both_subtrees_and_if_conditions() {
+    // SPEC-05/09：先求左侧，再按 AND / OR 决定是否进入右侧。调用藏在左子树时，
+    // 外层右值不能撤回已经发生的写入。相同表达式放在赋值和 IF 条件中应一致。
+    for a in [0, 1] {
+        for b in [0, 1] {
+            for (test, called) in [
+                (format!("{a} OR 改()"), a == 0),
+                (format!("({a} OR 改()) OR {b}"), a == 0),
+                (format!("{a} OR ({b} OR 改())"), a == 0 && b == 0),
+                ("($a AND 改()) OR $b".into(), a == 1),
+                ("($a OR 改()) AND $b".into(), a == 0),
+                ("$a AND (改() OR $b)".into(), a == 1),
+                ("$a OR ($b AND 改())".into(), a == 0 && b == 1),
+            ] {
+                for old in [0, 1] {
+                    for site in [format!("$y={test}"), format!("IF {test}\n$y=1\nENDIF")] {
+                        let text = format!(
+                            "$$门={old}\n$a={a}\n$b={b}\nFUNC 改(): INT\n$$门={}\nRETURN 1\nENDFUNC\n{site}\nIF $$门\n_目标帧数=100\nA _目标帧数\nENDIF",
+                            1 - old
+                        );
+                        check_guarded_injection(&text, if called { 1 - old } else { old });
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn spec05_short_circuit_writes_cannot_prove_a_skipped_branch() {
+    // SPEC-05：改写开关不等于本次 IF 成立。不能回头用新值重选分支，已跳过的 ELIF 也不调用。
+    for body in [
+        "IF $$门 OR 改()\n_目标帧数=100\nA _目标帧数\nENDIF",
+        "IF 1\n$y=0\nELIF 0 OR 改()\n$y=1\nENDIF\nIF $$门\n_目标帧数=100\nA _目标帧数\nENDIF",
+    ] {
+        let text = format!("$$门=0\nFUNC 改(): INT\n$$门=1\nRETURN 0\nENDFUNC\n{body}");
+        check_guarded_injection(&text, 0);
+    }
+    // SPEC-09：注入前默认值不能证明另一项声明必到，未知设备读数也不能代替实际求值。
     for guard in ["_目标帧数", "RAND(2)", "$$TIME"] {
-        let text = format!(
-            "_目标帧数=100\n$$门=1\nFUNC 改(): INT\n$$门=0\nRETURN 1\nENDFUNC\n$y={guard} OR 改()\nIF $$门\n$精灵切换开关=0\nENDIF"
-        );
-        let p = compile_text("待注入.ecs", &text).unwrap();
-        assert_eq!(
-            p.integer_initializer_with_inputs("$精灵切换开关", &["_目标帧数"]),
-            None,
-            "{text}"
-        );
+        for site in [
+            format!("$y={guard} OR 改()"),
+            format!("$y=({guard} OR 改()) OR 0"),
+            format!("IF {guard} OR 改()\n$y=1\nENDIF"),
+        ] {
+            let text = format!(
+                "_目标帧数=100\n$$门=1\nFUNC 改(): INT\n$$门=0\nRETURN 1\nENDFUNC\n{site}\nIF $$门\n$精灵切换开关=0\nENDIF"
+            );
+            let p = compile_text("待注入.ecs", &text).unwrap();
+            assert_eq!(
+                p.integer_initializer_with_inputs("$精灵切换开关", &["_目标帧数"]),
+                None,
+                "{text}"
+            );
+        }
     }
 }
