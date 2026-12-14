@@ -247,6 +247,7 @@ flowchart TD
    - 内置 `MunchlaxAdvanceCounter`（每次眨眼间隔 `rangefloat(3.0, 12.0) + 0.285` 秒），支持克隆状态的非破坏性目标到达时刻预估 `estimate_target_at`（上限 `100,000` 帧防卡死）以及调度滞后诊断（`last_tick_lag / max_tick_lag`）。
 3. **实时 Adv 推算**。`project_adv(anchor, now)` 以已定位的 RNG 状态、Adv 和测量时刻为起点，按当前模式推算 `now` 的推进次数。视频帧号只定位原图。手动测种成功以新 Seed、`Adv = 0` 为基准，手动校正保留传入的 Seed 并返回匹配 Adv。实时展示读取跟踪结果，求解完成的时间不能替代测量时刻。[手动校正回归](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/c2f8a8faed46a3b3faf2b60ba91b19dbf9f46d2e/desktop/tests/capture-service.test.cjs#L185)
 4. **生成器、筛选与反推**：PokeFinder BDSP 静态/御三家/漫游/ID 生成器（`rayon` 并行分块并支持原子取消令牌）、493 物种种族值/性别比/特性表、多条件组 `TargetFilter[]`（组间 `OR`、组内 `AND`，完整保留六维能力值区间 `statMin/statMax` 与 `matchedGroups` 命中组标签，自动预检、搜索和独立表共用 `species::filter_characteristic_ids`，非空编号优先于旧名称）、六维能力+性格+个性反推个体值（IV Calculator），以及玫瑰公园同组传说宝可梦（三圣鸟/三圣兽/三神柱/拉帝兄妹）共享预设反查兜底。
+   - 非游走定点在保底个体值位置重复时继续消耗本行的 Xorshift，下一行仍从下一 Adv 独立开始。归档 `RNGList` 对一行只缓存 32 个值，读完后会重读旧值。上游 `RNGList.hpp` 用断言检测容量不足。极端情况下整圈只有两个不同位置，重读无法生成 3V。保留连续取数，用[网关回归](../crates/core_scenarios/tests/hunt.rs)记录跨越该边界的结果与筛选差异，实机数值待确认。
 5. **Delay 统计算法库**：完整实现 `fixed / last / mode / median / rolling / ema / trimmed / dense` 全部 8 种整数帧延迟策略与多候选处理策略。
 
 ---

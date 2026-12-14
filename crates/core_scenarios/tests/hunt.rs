@@ -2128,3 +2128,53 @@ fn spec05_post_transition_resets_signed_underground_before_the_first_advance_pre
         replay.shutdown();
     }
 }
+
+#[test]
+fn spec09_static_size_uses_fresh_draws_after_duplicate_guaranteed_ivs() {
+    // SPEC-09/21：飘飘球 3V 抽到重复位置要继续取数。不能把归档缓存的 32 槽当作随机数周期。
+    // 第一组四行分别消费 34、33、32、31 个数。按 Xorshift 原始字独立复算，体重均为
+    // 0x1e87a82e % 129 + 0x9f6d8eaf % 128 = 57。归档前两行回读旧字得到 116、112。
+    // 第二组前 32 个数模 6 只有 0 和 4，第 33 个才有 3，回绕会永远选不出第三个槽。
+    let replay = Replay::new(|_, _, _| String::new(), |_| {});
+    for (seed0, seed1, ivs, height, weight) in [
+        (
+            "8111CB9EFB320434",
+            "2CC998FEDA5FE13B",
+            [31, 31, 24, 9, 26, 31],
+            62,
+            57,
+        ),
+        (
+            "5AA85C8274B42E64",
+            "BE219F91F977A990",
+            [31, 29, 8, 31, 31, 16],
+            180,
+            86,
+        ),
+    ] {
+        for (wanted, count) in [(weight, 4), (116, 0)] {
+            let job = replay.request("static.generate",json!({"query":{
+                "seed0":seed0,"seed1":seed1,"species":425,"initialAdv":0,"extraAdv":3,"offset":0,
+                "profile":{"version":"BD","tid":496,"sid":71},"lead":"none","filter":{"weight":[wanted,wanted]}
+            }}));
+            let done = replay.event("static.progress", |e| {
+                e["done"] == true && e["jobId"] == job["jobId"]
+            });
+            assert!(done["error"].is_null(), "{done}");
+            assert_eq!(done["matched"], count, "{seed0} weight={wanted}");
+            let page = replay.request(
+                "static.page",
+                json!({"jobId":job["jobId"],"offset":0,"limit":4}),
+            );
+            let rows = page["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), count);
+            for (adv, row) in rows.iter().enumerate() {
+                assert_eq!(row["adv"], adv);
+                assert_eq!(row["ivs"], json!(ivs));
+                assert_eq!(row["height"], height);
+                assert_eq!(row["weight"], weight);
+            }
+        }
+    }
+    replay.shutdown();
+}
