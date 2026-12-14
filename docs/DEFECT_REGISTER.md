@@ -38,7 +38,7 @@
 
 ### 本次专项新增
 
-X 的首次复核日期均为 12-14。无另注时基于 `82905a3`，本次改动引入的反例标出首次失败版本。X03、X09、X21 和 X23 的子项有独立触发条件。模拟串口、归档对照和虚拟时钟只计离线证据。
+X 的首次复核日期均为 12-14。无另注时基于 `82905a3`，本次改动引入的反例标出首次失败版本。字母子项有独立触发条件。模拟串口、归档对照和虚拟时钟只计离线证据。
 
 |编号|来源 / SPEC / 级别|最小输入及根因|引入|状态、修复和回归|HW|
 |---|---|---|---|---|---|
@@ -77,6 +77,23 @@ X 的首次复核日期均为 12-14。无另注时基于 `82905a3`，本次改�
 |X29|X `418ec28` / 05、09 / P1|`$页=[1]`、`$表=$页+$页`、`_目标帧数=$表[2]` 仍显示就绪。中间集合只留首元素类型，既漏越界又误拒第二个整数|回 e00ab63，7612956 仅补直接下标|离线关闭 4a4d366，`integer_preflight_checks_known_indices_after_concatenation` 枚举 84 组。`rejects_invalid_advance_before_any_controller_input`、`advance_integer_declarations_match_the_executed_controller_inputs` 验网关零报文及实际注入时长。动态读数仍须执行时确认|04|
 |X30|X `e00ab63` / 05、09、31 / P2|改网关、脚本或自动化公开契约，选测漏掉新增的 `advance_parameters`。原检查只验证已列出的目标|测 e00ab63|离线关闭 78db7e1，`test-affected.Tests.ps1` 反向枚举 Cargo 全部九个场景及三入口选测|—|
 |X31|X `b1a8aac` / LOCK、29 / P3|Edge 切换样例时强求倒计时或未连接也开录，收到正确拒绝而中断走查|测 b1a8aac|离线关闭 22def31，`shots.mjs` 先断言空闲开录、忙或断开拒绝，再查切页和 StrictMode 后零泄漏，60/60|—|
+|X32a|X `64456d6` / 9C / P3|Edge 旧夹具省略托管阈值，期待把普通 6.5 自动搬入托管，实际读到默认 5|测 46c3965 后过期|离线关闭 8698135，`verify-hunt-config.mjs` 验现行 4 和 6.5 两阈值、保存普通 0 后回读、托管跨物种及本轮冻结|—|
+|X32b|X `64456d6` / 09 / P3|201 轮预览夹具仍等待浏览器自行计算 Last，卡在预期 66|测 6e5e484 后过期|离线关闭 8698135，`verify-hunt-compat.mjs` 对真实分页、划除命令与两次固定响应分别验 66、67。算法独立对照见验收报告|—|
+|X32c|X `64456d6` / 14、24、26、27 / P3|旧版走查等待静态活帧自行推进，后续还选默认框、已退役的 TID 识别页|测 e3f9716 后过期|离线关闭 8698135，`verify-device-tools.mjs` 两种尺寸验事件推进、停止重开、只读性格与速度、校准取消和再试|—|
+|X33a|X `64456d6` / 09 / P2|浏览器样例 387 两种模式同毫秒，划除普通读数后托管也被划除。旧键只含物种和时间|旧 4634ebb，6e5e484 分模式读取仍共用标记|离线关闭 8698135，`workspace-controls.test.ts` 的两种已保存模式、旧调用、恢复及清空后拒改|—|
+|X33b|X `64456d6` / 09、LOOP / P2|浏览器清轮次后 493 两个样本一起消失。样本页直接查询会话摘要|旧 4634ebb|离线关闭 8698135，`workspace-controls.test.ts` 验清历史仍保留 81、79 及划除标记，仅清对应物种样本才消失|—|
+|X34a|X 预审 `64456d6` / 05 / P1|过场后补帧，函数内或再次赋值 `$地下过帧 = 1`。仅主调用帧第一次赋值覆盖，实发 B 应为 A|迁 dd91719|离线关闭 a4a6b1a，`spec05_underground_local_in_an_entry_function_only_affects_that_run` 验四次复用，`spec09_numeric_switches_preserve_imports_and_following_expressions` 验导入、数字前缀和后续计算|04|
+|X34b|X 预审 `64456d6` / 09 / P1|切换开关初值 0，注入 17 后分支再写 0，实发 B 但内部已翻转队首|回 5ea1c8d|离线关闭 a4a6b1a，`spec05_and_09_every_entry_switch_write_matches_the_actual_lead` 验 5 种写入位置与 4 段操作，实际报文 B、Y 改为 A、X|07|
+|X35a|X 预审 `64456d6` / 05 / P1|`$参数=0` 后 `IF 0` 内写 1，再声明 `10/$参数`。预检顺序扫描所有赋值，能放行除零或反向拒绝合法脚本|回 e00ab63|离线关闭 9222669，`integer_initializers_follow_the_selected_branch_before_injection` 对比分母、下标和类型，`rejects_invalid_advance_before_any_controller_input` 验启动拒绝，`advance_integer_declarations_match_the_executed_controller_inputs` 验实发时长|04|
+|X35b|X 预审 `64456d6` / 05 / P2|返回 INT 的函数接收字符串或 `1/0`，预检只看返回类型。初改又误拒嵌套的合法 DOUBLE 实参|回 e00ab63|离线关闭 9222669，`integer_initializers_agree_with_execution_without_changing_editor_parameters` 对比普通参数覆盖、实参和返回类型。自动副本不执行默认表达式，见 X37|04|
+|X35c|X `090e821` 上的分支修复草稿 / 05、30 / P1|`FOR 1` 先 BREAK 后声明，或计数器 `$i=1 TO 1`、仅 `$i==0` 声明，脚本成功结束却只按 A 1 ms。遗漏跳转、计数器遮蔽与跨轮读值|回 本次未提交草稿|离线关闭 9222669，`a_counted_guard_sees_the_iteration_variable_and_not_the_outer_value` 枚举 64 组实发 38/1 ms，`integer_declarations_must_run_once_on_the_selected_path` 验多层跳转、空路径及重复只读|04|
+|X35d|X `090e821` 上的分支修复草稿 / 05、09、31 / P1|默认 1000 时进入 `IF _目标帧数>300` 写切换开关，注入 37 后漏写，内部仍翻转。过场和瞬移槽同类|回 本次未提交草稿|离线关闭 9222669，`spec05_only_active_overrides_can_bypass_an_advance_declaration` 的 30 种过场及同步组合，`sync_injection_requires_real_main_script_initializers` 的瞬移槽与两种队首|04、07|
+|X35e|X `090e821` 上的分支修复草稿 / 09、21 / P1|首轮无体型，切换开关为 0 才声明推进量。另存身高 0–254 后次轮仍用独立布尔值，错误锁另一表 0|回 本次未提交草稿|离线关闭 9222669，`spec09_new_body_filter_reuses_only_the_frozen_scripts_executable_paths` 用真实保存和第二轮锁定验当前表 2、两次 A、无 B|07|
+|X36a|X 预审 `64456d6` / 18 / P2|TID 自动捕获首次归中超时，尚未进入第 10 眨回调即返回，日志与警告均 0 条|迁 7bfcac6|离线关闭 f521302，`keepalive_lease_failures_are_reported_before_capture` 验超时与占锁两类停机、各一日志一警告及零游戏键，`cancellation_or_video_change_during_takeover_has_no_keepalive_warning` 验取消与换代|09|
+|X36b|X `a4a6b1a` / 18、LOCK / P2|自动定点在接管归中写出时取消，外层拦截所有错误，额外记录「眨眼保活租约失败：运行已取消」|旧 dd91719|离线关闭 f521302，`spec18_only_failed_controller_takeover_warns_about_the_blink_lease` 验只有实际占锁失败才产生警告|05|
+|X37|X `f521302` / 05 / P1|`_目标帧数=初始帧()` 的函数会按 B，或切换后下标越界。运行时在右值产生副作用后才覆盖参数|迁 dd91719|离线关闭 f8c4901，`spec05_advance_replaces_the_default_expression_before_it_can_send_input` 验 B、A 变为仅 A，17/37 ms，冻结副本复用|04|
+|X38|X 预审 `64456d6`、B2.3 的提示 / 09、17 / P3|S03b 范围缩至 1，仅同步表 0 仍可达，过滤后只提示没有候选，丢失换队首原因|回 bfc9165 只修抢锁|离线关闭 090e821，`spec09_only_an_otherwise_reachable_lead_switch_explains_the_empty_search` 验停机详情、Delay 2 和 off 反向对照、零游戏键|07|
+|X39|X `090e821` 上的执行前检查 / 05、10 / P3|校正失败夹具跳过预检并将只有 `B 1` 的脚本塞入过帧槽，执行前复核后暴露无法注入|测 ffb229e|离线关闭 9222669，`spec10_transition_failure_restarts_while_normal_failure_recaptures_in_place` 验实际注入 2 后按一次 B，原校正超时、重开、补救断言均保留|—|
 
 ## 上轮六项和撤回决定
 
@@ -90,7 +107,7 @@ X 的首次复核日期均为 12-14。无另注时基于 `82905a3`，本次改�
 
 以下决定不计入缺陷总数。
 
-- **R02**（R.2，原报 P1）已撤回。已有可达候选后末段只剩 2、3 帧，未声明 `_闪帧` 可等待，声明 60 则顺延。SPEC-17 只统计搜索阶段无可达候选，见 `82905a3` 的 `spec31_original_final_adjust_and_fixed_wait_boundaries`。
+- **R02**（R.2，原报 P1）已撤回。已有可达候选后末段只剩 2、3 帧，未声明 `_闪帧` 可等待，声明 60 则顺延。SPEC-17 只统计搜索阶段无可达候选，见 `82905a3` 的 `spec31_original_final_adjust_and_fixed_wait_boundaries` 和 `090e821` 的 `spec17_four_late_locks_on_one_seed_never_count_as_empty_searches`，两种余量均验证同 Seed 四次锁定后错过、三次重开、未声明对照实发 A。
 - **B-LOCK**（12-09 `e641a7b`，原报 P2）已撤回。预检后收回手柄，即使 `RUN_BUSY` 也保持待机，按玩家决定 `3efef73` 和 SPEC-LOCK 验收。
 - **B-NPC** 首校强制至少一只的建议未采用。用户要求提示后始终用实际配置，填 0 就用 0。眼睛阈值按 Project_Xs 接受闭区间，逐帧比较仍为开区间。TID 首轮脚本前检查缩放、64 眨测量点起算、手动校正默认范围、独立 ID 表简洁布局均按已确认主线行为保留。
 
