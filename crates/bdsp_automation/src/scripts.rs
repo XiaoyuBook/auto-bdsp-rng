@@ -181,6 +181,14 @@ impl FrozenScript {
     ) -> Result<(), WorkflowFailure> {
         ctx.check()?;
         let mut program = (*self.program).clone();
+        // SPEC-05/09：原版在入口全文替换数字赋值。只覆盖主调用帧首个初值会被后续分支或函数
+        // 写回，脚本没有实际换队首，流程却已翻转内部状态。导入库和下一次执行仍用冻结原值。
+        if disable_underground {
+            program.replace_entry_local_digits("$地下过帧", 0, true);
+        }
+        if switch_lead {
+            program.replace_entry_local_digits(SWITCH_LOCAL, 1, false);
+        }
         let mut labels =
             VisionLabelEvaluator::new(ctx.frame_hub.as_ref(), ctx.expected_video_gen, &self.labels);
         if let Some(ocr) = ctx.ocr {
@@ -245,12 +253,8 @@ impl FrozenScript {
             }
             Ok(())
         });
-        if disable_underground {
-            // SPEC-05: 已出洞用地面脚本推进，初始化覆盖按原版变量名匹配。
-            runtime = runtime.with_local_initializer("$地下过帧", ScriptValue::Int(0));
-        }
         if switch_lead {
-            // SPEC-09: 只修改本次过帧解释器的初值，下次复用与取消都不写回磁盘或冻结脚本。
+            // SPEC-09：保留主线已接受的显式有符号开关初值。后续写入只按原版匹配无符号数字。
             runtime = runtime.with_local_initializer(SWITCH_LOCAL, ScriptValue::Int(1));
         }
         // SPEC-11/12：长 WAIT、持续按键及无等待的循环都要能响应本次判闪；整轮取消或换代优先。

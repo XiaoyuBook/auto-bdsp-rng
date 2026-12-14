@@ -158,6 +158,41 @@ impl ScriptProgram {
         }
     }
 
+    /// 将入口文件中单 `$` 开关各次直接赋值开头的十进制整数换为 `value`。
+    /// `signed` 指原脚本是否匹配负号。名称无效、引用、复合赋值与导入库保持原样。
+    pub fn replace_entry_local_digits(&mut self, name: &str, value: i32, signed: bool) {
+        if !single_dollar(name) {
+            return;
+        }
+        for pc in 0..self.code.len() {
+            let ins = &self.code[pc];
+            if ins.address[0] + 1 != self.units.len()
+                || !matches!(&ins.op, Op::Set(key) if key == name)
+            {
+                continue;
+            }
+            let Some((_, "=", rhs)) = assignment(&self.signatures[&ins.address]) else {
+                continue;
+            };
+            // SPEC-05/09：原版只替换赋值开头的数字。保留右侧其它计算、非数字赋值及调用帧作用域，
+            // 直接改副本中的常量，避免替换到注释、字符串或同名的导入库变量。
+            let negative = signed && rhs.starts_with('-');
+            let digits = if negative { &rhs[1..] } else { rhs };
+            let start = pc - ins.phase;
+            if digits.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && !digits.starts_with("0x")
+                && !digits.starts_with("0X")
+                && let Op::Push(Value::Int(number)) = &mut self.code[start].op
+            {
+                *number = if negative {
+                    value.wrapping_neg()
+                } else {
+                    value
+                };
+            }
+        }
+    }
+
     /// 查询入口主流程中能接收整数覆盖的 `_` 参数或单 `$` 局部初值，返回去注释后的原始表达式。
     /// 不执行脚本或读设备。缺声明、只读参数重复写入或初值类型不符均返回 `None`。
     pub fn integer_initializer(&self, name: &str) -> Option<&str> {

@@ -3341,6 +3341,126 @@ mod tests {
     }
 
     #[test]
+    fn spec05_and_09_every_entry_switch_write_matches_the_actual_lead() {
+        // SPEC-05/09：旧版在执行前改入口全文。局部开关可在分支、函数内重新赋值，
+        // 不能只翻转运行器里的队首，实际按键却仍走洞内或不换队首的分支。
+        for setup in [
+            "$精灵切换开关 = 0\n$地下过帧 = 1",
+            "IF _目标帧数 > 0\n$精灵切换开关 = 0\n$地下过帧 = -1\nENDIF",
+            "IF 0\nB 1\nELSE\n$精灵切换开关 = 0 # 再赋值\n$地下过帧 = 1\nENDIF",
+            "FOR 2\n$精灵切换开关 = 0\n$地下过帧 = 1\nNEXT",
+            "FUNC 补帧\n$精灵切换开关 = 0\n$地下过帧 = 1\nENDFUNC\nCALL 补帧",
+        ] {
+            let h = Harness::new();
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                h.now.advance_by(duration);
+            };
+            let ctx = h.context(&sleep);
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Once,
+            );
+            let text = format!(
+                "_目标帧数 = 1\n$精灵切换开关 = 0\n$地下过帧 = 1\n{setup}\nIF $精灵切换开关 == 1\nA 1\nELSE\nB 1\nENDIF\nIF $地下过帧 == 0\nX 1\nELSE\nY 1\nENDIF"
+            );
+            let script =
+                FrozenScript::compile(&ScriptBundle::standalone("切换.ecs", &text)).unwrap();
+            assert!(script.has_switch_local && script.has_advance_parameter);
+            run.prepared.scripts.insert("advance".into(), script);
+            let provider = Provider::default();
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let mut round = start_search(&runner, &ctx, &key);
+            let mut lead = round.sync_active;
+            for (passed, switch) in [(true, true), (false, false), (true, false), (false, true)] {
+                let fence = h.transport.reports().len();
+                round.advance(0, 17, 100, passed, switch).unwrap();
+                lead ^= switch;
+                let presses: Vec<_> = h.transport.reports()[fence..]
+                    .iter()
+                    .flat_map(|report| report.buttons.iter().copied())
+                    .collect();
+                assert_eq!(
+                    presses,
+                    [
+                        if switch {
+                            SwitchButton::A
+                        } else {
+                            SwitchButton::B
+                        },
+                        if passed {
+                            SwitchButton::X
+                        } else {
+                            SwitchButton::Y
+                        }
+                    ],
+                    "{setup}, 过场={passed} 切换={switch}"
+                );
+                assert_eq!(round.sync_active, lead);
+            }
+        }
+    }
+
+    #[test]
+    fn spec05_underground_local_in_an_entry_function_only_affects_that_run() {
+        // SPEC-05：函数的局部初值在主调用帧中不存在。任务交接后不能沿用上次的过场覆盖。
+        let h = Harness::new();
+        let sleep = |duration, _: &arbiter::CancelToken| {
+            h.now.advance_by(duration);
+        };
+        let ctx = h.context(&sleep);
+        let script = FrozenScript::compile(&ScriptBundle::standalone("补帧.ecs",
+            "FUNC 补帧\n$地下过帧 = 1\nIF $地下过帧 == 0\nA 1\nELSE\nB 1\nENDIF\nENDFUNC\n_目标帧数 = 1\nCALL 补帧")).unwrap();
+        for passed in [false, true, true, false] {
+            let fence = h.transport.reports().len();
+            script.run_hunt_advance(&ctx, 17, passed, false).unwrap();
+            let presses: Vec<_> = h.transport.reports()[fence..]
+                .iter()
+                .flat_map(|report| report.buttons.iter().copied())
+                .collect();
+            assert_eq!(
+                presses,
+                [if passed {
+                    SwitchButton::A
+                } else {
+                    SwitchButton::B
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn spec09_numeric_switches_preserve_imports_and_following_expressions() {
+        // SPEC-05/09/30：库内开关、字符串、右侧表达式和复合赋值不在原版数字替换范围内。
+        let h = Harness::new();
+        let sleep = |duration, _: &arbiter::CancelToken| {
+            h.now.advance_by(duration);
+        };
+        let ctx = h.context(&sleep);
+        let text = "IMPORT '库.ecs'\n_目标帧数 = 1\n$精灵切换开关 = 0\n$地下过帧 = 1\n\
+            $注释 = '$精灵切换开关 = 0'\n$精灵切换开关 = 0 + 2\n$地下过帧 = -1 + 5\n$地下过帧 += 1\n\
+            IF $精灵切换开关 == 3 AND $地下过帧 == 6 AND $注释 == '$精灵切换开关 = 0'\nA 1\nENDIF\nCALL 库内";
+        let library = "FUNC 库内\n$精灵切换开关 = 0\n$地下过帧 = 1\nIF $精灵切换开关 == 0 AND $地下过帧 == 1\nB 1\nENDIF\nENDFUNC";
+        let mut bundle = ScriptBundle::standalone("入口.ecs", text);
+        bundle.libraries.push((
+            "lib/库.ecs".into(),
+            ScriptBundle::standalone("库.ecs", library).main,
+        ));
+        let script = FrozenScript::compile(&bundle).unwrap();
+        script.run_hunt_advance(&ctx, 17, true, true).unwrap();
+        let presses: Vec<_> = h
+            .transport
+            .reports()
+            .iter()
+            .flat_map(|report| report.buttons.iter().copied())
+            .collect();
+        assert_eq!(presses, [SwitchButton::A, SwitchButton::B]);
+        assert_eq!(bundle.main.text(), text);
+        assert_eq!(bundle.libraries[0].1.text(), library);
+    }
+
+    #[test]
     fn spec09_switch_commits_only_on_success_and_does_not_leak() {
         for (initial, passed, failure) in [
             (false, false, 0),
