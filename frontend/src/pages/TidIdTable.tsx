@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { TidRow } from '../contract/types';
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import type { Commands, TidRow, TidTableQuery } from '../contract/types';
 import { api, toast, useStore } from '../store';
 import { errorText } from '../lib/frames';
 import { fmtDateTime, fmtDuration, fmtInt, normSeed, tid6 } from '../lib/format';
@@ -14,7 +14,6 @@ export interface TidTableSeed {
 }
 
 type TableSource = { tableId: string } | { runId: string; round: number };
-type Generated = { tableId: string; total: number; matches: number[]; targetAdv?: number; matchCount?: number };
 const PAGE_SIZE = 200;
 const MAX_RANGE = 1_000_000_000;
 const MAX_SORT_ROWS = 2_000_000;
@@ -27,7 +26,33 @@ type Sort = { key: (typeof COLUMNS)[number][0]; dir: 1 | -1 };
 const DEFAULT_SORT: Sort = { key: 'adv', dir: 1 };
 let seedDraft: TidTableSeed = { seed0: '', seed1: '' };
 let rangeDraft = 204;
-let lastGenerated: Generated | null = null;
+
+// SPEC-28：切回自动 TID 会卸载本页，网关却只保留最近一次成功发布的手动表。
+// 让重新进入的页面也能接到回执，用提交对象区分同一输入的连续两次请求。
+type TableState = {
+  completed?: { query: TidTableQuery; result: Commands['tid.table.generate']['res'] };
+  pending?: TidTableQuery;
+  cancelling?: boolean;
+  error?: { query: TidTableQuery; message: string };
+};
+let tableState: TableState = {};
+const listeners = new Set<() => void>();
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+function updateTable(change: Partial<TableState>) {
+  tableState = { ...tableState, ...change };
+  for (const listener of listeners) listener();
+}
+
+// SPEC-28：匹配和「仅目标」均按提交时的号码集合计算，顺序无关。测种位置和时间还会改变到达时间列。
+function sameQuery(a: TidTableQuery, b: TidTableQuery) {
+  if (a.seed0 !== b.seed0 || a.seed1 !== b.seed1 || a.range !== b.range || a.adv !== b.adv || a.measuredAt !== b.measuredAt) return false;
+  if (a.targets === b.targets) return true;
+  const left = new Set(a.targets), right = new Set(b.targets);
+  return left.size === right.size && [...left].every((id) => right.has(id));
+}
 
 const validSeed = (value: TidTableSeed) => [value.seed0, value.seed1].every((word) => SEED.test(word))
   && [value.seed0, value.seed1].some((word) => !/^0+$/.test(normSeed(word)));
@@ -40,43 +65,58 @@ export function TidIdTable({ tabs, targets, handoff, consumeHandoff }: {
 }) {
   const [seed, setSeed] = useState(seedDraft);
   const [range, setRange] = useState(rangeDraft);
-  const [generated, setGenerated] = useState(lastGenerated);
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState('');
+  const { completed, pending, cancelling = false, error } = useSyncExternalStore(subscribe, () => tableState);
   const handledHandoff = useRef<TidTableSeed>();
-  const generation = useRef(0);
   const valid = validSeed(seed) && Number.isInteger(range) && range >= 0 && range <= MAX_RANGE;
+  const queryFor = (value: TidTableSeed): TidTableQuery => ({
+    ...value, seed0: normSeed(value.seed0), seed1: normSeed(value.seed1), range, targets,
+  });
+  const query = valid && targets !== undefined ? queryFor(seed) : undefined;
+  const generated = query && completed && sameQuery(query, completed.query) ? completed.result : undefined;
+  const generating = !!(query && pending && sameQuery(query, pending));
 
   const editSeed = (value: TidTableSeed) => {
     seedDraft = value;
     setSeed(value);
   };
-  const generate = async (value: TidTableSeed) => {
-    const current = ++generation.current;
-    setPending(true);
-    setError('');
+  const generate = async (request: TidTableQuery) => {
+    if (tableState.cancelling) return;
+    const previous = tableState.completed;
+    updateTable({ pending: request, error: undefined });
     try {
-      const result = await api().request('tid.table.generate', {
-        ...value, seed0: normSeed(value.seed0), seed1: normSeed(value.seed1), range, targets,
-      });
-      if (current !== generation.current) return;
-      lastGenerated = result;
-      setGenerated(result);
+      const result = await api().request('tid.table.generate', request);
+      // SPEC-28：成功发布已替换旧表，即使回执晚于取消确认也不能沿用旧 ID。后续请求已发布的表不受影响。
+      if (tableState.pending !== request) {
+        if (previous && tableState.completed === previous) updateTable({ completed: undefined });
+        return;
+      }
+      updateTable({ completed: tableState.cancelling ? undefined : { query: request, result }, pending: undefined, error: undefined });
     } catch (err) {
-      if (current === generation.current) setError(errorText(err));
-    } finally {
-      if (current === generation.current) setPending(false);
+      if (tableState.pending !== request) return;
+      updateTable({ pending: undefined, error: tableState.cancelling ? undefined : { query: request, message: errorText(err) } });
+    }
+  };
+  const cancel = async (request: TidTableQuery) => {
+    // SPEC-28：取消命令没有表 ID，等网关确认再允许下一次生成，防止切页后误取消新作业。
+    if (tableState.pending !== request || tableState.cancelling) return;
+    updateTable({ cancelling: true, error: undefined });
+    try {
+      await api().request('tid.table.cancelGeneration', {});
+      updateTable({ pending: undefined, cancelling: false });
+    } catch (err) {
+      // 取消发送失败时原作业仍可能在跑，保留等待和再次取消的入口。
+      updateTable({ cancelling: false, error: { query: request, message: errorText(err) } });
     }
   };
 
   useEffect(() => {
-    // Wait until the configuration loads so the capture uses the current target pool.
-    if (!handoff || targets === undefined || handledHandoff.current === handoff) return;
+    // SPEC-28：配置加载中不等同于空池，测种交接须等实际号码就绪再消费。
+    if (!handoff || targets === undefined || cancelling || handledHandoff.current === handoff) return;
     handledHandoff.current = handoff;
     editSeed(handoff);
     consumeHandoff?.();
-    if (validSeed(handoff)) void generate(handoff);
-  }, [handoff, targets]);
+    if (validSeed(handoff)) void generate(queryFor(handoff));
+  }, [handoff, targets, cancelling]);
 
   return (
     <div className="page wide" data-testid="tid-id-table">
@@ -94,22 +134,17 @@ export function TidIdTable({ tabs, targets, handoff, consumeHandoff }: {
             <label className="field" style={{ width: 145 }}><span>搜索范围（从 Adv 0）</span>
               <NumInput aria-label="ID 表搜索范围" value={range} min={0} max={MAX_RANGE} onChange={(value) => { rangeDraft = value; setRange(value); }} />
             </label>
-            <button className="btn primary field-btn" data-testid="tid-table-generate" disabled={!valid || pending} onClick={() => void generate(seed)}>
-              {pending ? <Spinner /> : <I.play s={14} />}生成 ID 表
+            <button className="btn primary field-btn" data-testid="tid-table-generate" disabled={!query || generating || cancelling} onClick={() => query && void generate(query)}>
+              {generating ? <Spinner /> : <I.play s={14} />}生成 ID 表
             </button>
-            {pending && <button className="btn field-btn" onClick={() => {
-              void api().request('tid.table.cancelGeneration', {}).then(() => {
-                generation.current += 1;
-                setError('');
-                setPending(false);
-              }).catch((err: unknown) => setError(errorText(err)));
-            }}>取消生成</button>}
+            {pending && <button className="btn field-btn" disabled={cancelling} onClick={() => void cancel(pending)}>取消生成</button>}
           </div>
           <div className="dim">
             {seed.measuredAt !== undefined ? `测种时间 ${fmtDateTime(seed.measuredAt)} · Adv ${fmtInt(seed.adv ?? 0)}` : '手填 Seed 仅计算相对用时。'}
             {!!targets?.length && ` · 使用自动 TID 的 ${fmtInt(targets.length)} 个目标号码`}
+            {query && completed && !generated && !generating && ' · 输入或目标号码已变更，请重新生成 ID 表。'}
           </div>
-          {error && <div className="callout warn" role="alert">{error}</div>}
+          {query && error && sameQuery(query, error.query) && <div className="callout warn" role="alert">{error.message}</div>}
         </div>
       </section>
       {generated && <TidRows key={generated.tableId} source={{ tableId: generated.tableId }} matches={generated.matches}

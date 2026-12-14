@@ -4,7 +4,7 @@ import type { OcrRegion, RoundSummary, TidConfig } from '../contract/types';
 import { getState, type AppState } from '../store';
 import { RecordsPage } from './Records';
 import { TidPage } from './Tid';
-import { TidIdTable } from './TidIdTable';
+import { TidIdTable, TidRows } from './TidIdTable';
 import { OcrPage, ScriptPage } from './Tools';
 import calibrationCases from '../../../crates/core_scenarios/tests/fixtures/shiny-calibration.json';
 
@@ -20,6 +20,8 @@ vi.mock('react', async (load) => ({
     return [slot.value, (next: unknown) => { slot.value = typeof next === 'function' ? next(slot.value) : next; }];
   },
   useRef: (current: unknown) => (hooks.slots[hooks.index++] ??= { value: { current } }).value,
+  // 页面在每一步操作后显式重绘，重挂载也读取同一份网关作业快照。
+  useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
   useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => {
     const slot = hooks.slots[hooks.index++] ??= { value: null };
     if (deps && slot.deps && deps.length === slot.deps.length && deps.every((dep, i) => Object.is(dep, slot.deps?.[i]))) return;
@@ -233,6 +235,174 @@ describe('SPEC-22/24/28 自动 TID 与记录', () => {
     expect(text(tree)).toContain('使用自动 TID 的 2 个目标号码');
     expect(nodes(tree).filter((node) => node.type === 'input')).toHaveLength(2);
     expect(wire.request).toHaveBeenCalledWith('tid.table.generate', expect.objectContaining({ adv, targets: tidConfig.targets }));
+  });
+
+  const openTable = (targets?: number[]) => mount(() => TidIdTable({ tabs: null, targets, consumeHandoff() {} }));
+  const table = (tree: ReactNode) => nodes(tree).find((node) => node.type === TidRows);
+  const edit = (tree: ReactNode, key: 'seed0' | 'seed1', value: string) =>
+    nodes(tree).find((node) => node.props['data-testid'] === `tid-table-${key}`)!.props.onChange({ target: { value } });
+  const editRange = (tree: ReactNode, value: number) =>
+    nodes(tree).find((node) => node.props['aria-label'] === 'ID 表搜索范围')!.props.onChange(value);
+  const manual = (targets: number[]) => {
+    const render = openTable(targets);
+    edit(render(), 'seed0', '1');
+    edit(render(), 'seed1', '2');
+    editRange(render(), 0);
+    button(render(), '生成 ID 表')!.props.onClick();
+    return render;
+  };
+
+  it('SPEC-28 切回自动 TID 将目标池 A 换成等长的 B 后，范围 0 的匹配数和仅目标只取新表', async () => {
+    // 范围 0 只有 Adv 0 一行。表 A 命中，表 B 不命中，网关按生成时的目标池筛选。
+    wire.request.mockImplementation(async (command, query) => {
+      if (command === 'tid.rows') return { total: query.onlyTargets && query.tableId === 'B' ? 0 : 1, rows: [] };
+      const matches = query.targets.includes(42) ? [0] : [];
+      return { tableId: matches.length ? 'A' : 'B', total: 1, matches, matchCount: matches.length };
+    });
+    const first = manual([42]);
+    await flush();
+    expect(table(first())?.props).toMatchObject({ source: { tableId: 'A' }, matchCount: 1, target: 0 });
+    const second = openTable([77]);
+    expect(text(second())).toContain('使用自动 TID 的 1 个目标号码');
+    expect(table(second())).toBeUndefined();
+    button(second(), '生成 ID 表')!.props.onClick();
+    await flush();
+    expect(wire.request).toHaveBeenCalledWith('tid.table.generate', expect.objectContaining({ range: 0, targets: [77] }));
+    const result = table(second())!;
+    expect(result.props).toMatchObject({ source: { tableId: 'B' }, matchCount: 0, target: undefined });
+    const rows = mount(() => TidRows(result.props as Parameters<typeof TidRows>[0]));
+    const filter = nodes(rows()).find((node) => node.props.options)!;
+    expect(filter.props.options[1].l).toBe('仅目标 0');
+    filter.props.onChange('targets');
+    rows();
+    expect(wire.request).toHaveBeenLastCalledWith('tid.rows', expect.objectContaining({ tableId: 'B', onlyTargets: true }));
+  });
+
+  it('SPEC-28 改动任一 Seed、范围或池内容立即隐藏表，恢复等价输入时复用有效结果', async () => {
+    wire.request.mockResolvedValue({ tableId: 'saved', total: 1, matches: [] });
+    const render = manual([3, 4]);
+    await flush();
+    for (const key of ['seed0', 'seed1'] as const) {
+      for (const value of ['3', '', `Z${key === 'seed0' ? '1' : '2'}`]) {
+        edit(render(), key, value);
+        expect(table(render())).toBeUndefined();
+      }
+      edit(render(), key, key === 'seed0' ? '0x01' : '002');
+      expect(table(render())?.props.source.tableId).toBe('saved');
+    }
+    for (const range of [1, 1_000_000_000]) {
+      editRange(render(), range);
+      expect(table(render())).toBeUndefined();
+    }
+    editRange(render(), 0);
+    for (const pool of [[], [3], [3, 5], [3, 4, 5]]) expect(table(openTable(pool)())).toBeUndefined();
+    expect(table(openTable([4, 3])())?.props.source.tableId).toBe('saved');
+    expect(button(openTable([])(), '生成 ID 表')?.props.disabled).toBe(false);
+    expect(button(openTable()(), '生成 ID 表')?.props.disabled).toBe(true);
+    expect(wire.request).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([{ adv: 0, measuredAt: 2 }, { adv: 1, measuredAt: 1 }])('SPEC-28 交接锚点变化 $adv / $measuredAt 不复用旧到达时间', async (anchor) => {
+    const seed = { seed0: 'A', seed1: 'B' };
+    let targets: number[] | undefined;
+    let handoff = { ...seed, adv: 0, measuredAt: 1 };
+    const render = mount(() => TidIdTable({ tabs: null, targets, handoff, consumeHandoff() {} }));
+    wire.request.mockResolvedValue({ tableId: 'anchor', total: 1, matches: [] });
+    render();
+    expect(wire.request).not.toHaveBeenCalled();
+    targets = [];
+    render();
+    await flush();
+    expect(table(render())?.props.source.tableId).toBe('anchor');
+    handoff = { ...seed, ...anchor };
+    render();
+    expect(table(render())).toBeUndefined();
+    await flush();
+    expect(table(render())?.props.source.tableId).toBe('anchor');
+    // 手填相同数值也会解除测种锚点，不能再显示实时时间列。
+    edit(render(), 'seed0', '0xA');
+    expect(table(render())).toBeUndefined();
+    expect(wire.request).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['成功', '失败'] as const)('SPEC-28 切页后旧表迟到的%s回执不能覆盖新池结果', async (outcome) => {
+    let finish!: () => void;
+    wire.request.mockReturnValueOnce(new Promise((resolve, reject) => {
+      finish = () => outcome === '成功' ? resolve({ tableId: 'late', total: 1, matches: [0] }) : reject(new Error('旧生成失败'));
+    })).mockResolvedValueOnce({ tableId: 'new', total: 1, matches: [] });
+    manual([10]);
+    const next = openTable([11]);
+    expect(button(next(), '生成 ID 表')?.props.disabled).toBe(false);
+    button(next(), '生成 ID 表')!.props.onClick();
+    await flush();
+    finish();
+    await flush();
+    expect(text(next())).not.toContain('旧生成失败');
+    expect(table(openTable([11])())?.props.source.tableId).toBe('new');
+    expect(table(openTable([10])())).toBeUndefined();
+  });
+
+  it('SPEC-28 切页继续观察同一生成，取消或失败不丢已发布表，迟到回执不覆盖下一次生成', async () => {
+    let finish!: (value: unknown) => void;
+    wire.request.mockResolvedValueOnce({ tableId: 'previous', total: 1, matches: [] })
+      .mockRejectedValueOnce(new Error('生成失败'))
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ tableId: 'current', total: 1, matches: [] });
+    const first = manual([20]);
+    await flush();
+    button(first(), '生成 ID 表')!.props.onClick();
+    await flush();
+    expect(text(first())).toContain('生成失败');
+    expect(table(first())?.props.source.tableId).toBe('previous');
+    button(first(), '生成 ID 表')!.props.onClick();
+    const next = openTable([20]);
+    const cancel = button(next(), '取消生成')!;
+    cancel.props.onClick();
+    await flush();
+    expect(table(next())?.props.source.tableId).toBe('previous');
+    button(next(), '生成 ID 表')!.props.onClick();
+    cancel.props.onClick();
+    finish({ tableId: 'cancelled', total: 1, matches: [0] });
+    await flush();
+    expect(table(openTable([20])())?.props.source.tableId).toBe('current');
+    expect(wire.request.mock.calls.filter(([command]) => command === 'tid.table.cancelGeneration')).toHaveLength(1);
+  });
+
+  it('SPEC-28 全局取消未确认时不重复发送，取消失败后仍可等待原生成', async () => {
+    let finish!: (value: unknown) => void;
+    wire.request.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+      .mockRejectedValueOnce(new Error('取消请求失败'));
+    const first = manual([30]);
+    button(first(), '取消生成')!.props.onClick();
+    expect(button(first(), '取消生成')?.props.disabled).toBe(true);
+    expect(button(openTable([31])(), '生成 ID 表')?.props.disabled).toBe(true);
+    await flush();
+    const next = openTable([30]);
+    expect(text(next())).toContain('取消请求失败');
+    expect(button(next(), '取消生成')?.props.disabled).toBe(false);
+    finish({ tableId: 'continued', total: 1, matches: [] });
+    await flush();
+    expect(table(next())?.props.source.tableId).toBe('continued');
+    expect(text(next())).not.toContain('取消请求失败');
+  });
+
+  it.each([true, false])('SPEC-28 成功发布和取消确认交错时不再使用已被替换的旧表（先收到取消 %s）', async (cancelFirst) => {
+    // 网关已成功发布时，随后发出的取消可能空操作。两条 IPC 回执的抵达顺序不能决定旧表是否有效。
+    let publish!: (value: unknown) => void, confirm!: (value?: unknown) => void;
+    wire.request.mockResolvedValueOnce({ tableId: 'obsolete', total: 1, matches: [] })
+      .mockReturnValueOnce(new Promise((resolve) => { publish = resolve; }))
+      .mockReturnValueOnce(new Promise((resolve) => { confirm = resolve; }));
+    const render = manual([40]);
+    await flush();
+    button(render(), '生成 ID 表')!.props.onClick();
+    button(render(), '取消生成')!.props.onClick();
+    if (cancelFirst) { confirm(); await flush(); }
+    publish({ tableId: 'cancelled', total: 1, matches: [] });
+    await flush();
+    if (!cancelFirst) { confirm(); await flush(); }
+    expect(table(render())).toBeUndefined();
+    expect(button(render(), '生成 ID 表')?.props.disabled).toBe(false);
   });
 
   it.each(['named', 'noCandidate', 'missedTrigger'] as const)('历史轮次 %s 仅在完成取名时提示人工核对', async (outcome) => {
