@@ -1,13 +1,14 @@
 import { Children, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { TidConfig } from '../contract/types';
-import type { AppState } from '../store';
+import type { Commands, TidConfig } from '../contract/types';
+import type { AppState, TaskView } from '../store';
 import { TidPage } from './Tid';
 
 // SPEC-22：沿用页面回归的轻量 Hook 替身，点击真实按钮并核对 IPC 次序和草稿状态。
 type Slot = { value: unknown; deps?: readonly unknown[]; cleanup?: void | (() => void) };
 const hooks = vi.hoisted(() => ({ index: 0, slots: [] as Slot[], effects: [] as Array<() => void> }));
 const request = vi.hoisted(() => vi.fn());
+const running = vi.hoisted(() => ({ task: null as AppState['task'] }));
 vi.mock('react', async (load) => ({
   ...await load<typeof import('react')>(),
   useState: (initial: unknown) => {
@@ -25,7 +26,7 @@ vi.mock('react', async (load) => ({
 vi.mock('../store', async (load) => {
   const store = await load<typeof import('../store')>();
   const state = { ...store.getState(), connected: true };
-  return { ...store, useStore: (select: (s: AppState) => unknown) => select(state), api: () => ({ request }), toast: vi.fn() };
+  return { ...store, useStore: (select: (s: AppState) => unknown) => select({ ...state, task: running.task }), api: () => ({ request }), toast: vi.fn() };
 });
 
 type Element = ReactElement<Record<string, any>>;
@@ -39,7 +40,7 @@ function nodes(tree: ReactNode): Element[] {
   return Children.toArray(tree).flatMap((n) => isValidElement<Record<string, any>>(n) ? [n, ...nodes(n.props.children)] : []);
 }
 
-afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+afterEach(() => { running.task = null; request.mockReset(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 it('SPEC-22 启动只提交一次，拒绝时保留未保存草稿，主动保存和成功启动各自确认', async () => {
   vi.useFakeTimers();
@@ -86,4 +87,80 @@ it('SPEC-22 启动只提交一次，拒绝时保留未保存草稿，主动保�
       accept = true;
     }
   }
+});
+
+// SPEC-22：Seed 1111111122222222 / 3333333344444444，目标池 [905180]、Delay 8190。
+// 搜索到 2,000,000 时首次命中 Adv 8193，行表只保留 Adv 0–8191 和锁定行，锁定行偏移为 8192。
+const hit = { adv: 8193, display: 905180, tid: 64988, sid: 3797, tsv: 3888, elapsedMs: null };
+function tidTask(runId: string, round: number, lockedAdv = hit.adv): TaskView {
+  return { runId, round, kind: 'tid', status: 'running', phase: 'waitTrigger', phaseLabel: '等待取名帧',
+    startPoint: 'capture', loop: { kind: 'once' }, startedAt: 1, phaseSince: 1, timeline: [], history: [], tidMatches: [lockedAdv],
+    summary: { runId, round, kind: 'tid', startedAt: 1, outcome: 'running', lockedAdv, seed0: '1111111122222222', seed1: '3333333344444444',
+      frozen: { delay: Math.min(8190, lockedAdv), species: 0, strategy: 'fixed', scriptWaitFrames: 0 }, candidateCount: 1, warnings: [], researchCount: 0 } };
+}
+function targetCard(rows: (query: Commands['tid.rows']['req']) => Promise<Commands['tid.rows']['res']>) {
+  request.mockImplementation(async (command, payload) => command === 'tid.rows' ? rows(payload) : undefined);
+  const { type, props } = render([], TidPage);
+  const slots: Slot[] = [];
+  return () => nodes(render(slots, () => (type as (p: Element['props']) => ReactNode)(props)))
+    .find((node) => node.props['data-testid'] === 'tid-target')?.props.children;
+}
+
+it('SPEC-22 范围 200 万的稀疏运行表按锁定 Adv 找实际偏移，运行卡显示该号码', async () => {
+  running.task = tidTask('sparse', 1);
+  const target = targetCard(async ({ targetAdv, offset, limit }) => ({ total: 8193,
+    rows: offset === 8192 && limit ? [hit] : [], foundIndex: targetAdv === 8193 ? 8192 : undefined }));
+  target();
+  await vi.waitFor(() => expect(target()).toBe('905180'));
+  expect(request).toHaveBeenCalledWith('tid.rows', expect.objectContaining({ runId: 'sparse', round: 1, targetAdv: 8193, onlyTargets: false }));
+  expect(request).toHaveBeenCalledWith('tid.rows', expect.objectContaining({ runId: 'sparse', round: 1, offset: 8192, limit: 1, onlyTargets: false }));
+});
+
+it.each([0, 8191, 8192, 1_999_999])('SPEC-22 密集表 Adv %i 直接读取并核对目标，无须全表定位', async (adv) => {
+  running.task = tidTask('dense', 1, adv);
+  const target = targetCard(async ({ offset }) => ({ total: adv + 1, rows: [{ ...hit, adv: offset, display: 7 }] }));
+  target();
+  await vi.waitFor(() => expect(target()).toBe('000007'));
+  expect(request.mock.calls.filter(([command]) => command === 'tid.rows')).toEqual([
+    ['tid.rows', { runId: 'dense', round: 1, offset: adv, limit: 1, onlyTargets: false }],
+  ]);
+});
+
+it.each(['零偏移', '缺失', '错行', '失败'])('SPEC-22 目标定位返回%s时只接受锁定 Adv 对应的行', async (result) => {
+  running.task = tidTask('fallback', 1);
+  const target = targetCard(async ({ targetAdv, offset }) => {
+    if (targetAdv !== undefined) {
+      if (result === '失败') throw new Error('定位失败');
+      return { total: 1, rows: [], foundIndex: result === '缺失' ? undefined : 0 };
+    }
+    return { total: 1, rows: offset === 0 ? [{ ...hit, adv: result === '错行' ? hit.adv - 1 : hit.adv }] : [] };
+  });
+  target();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(target()).toBe(result === '零偏移' ? '905180' : undefined);
+});
+
+it.each(['任务', '轮次', '锁定帧'])('SPEC-22 切换%s首帧隐藏旧号码，忽略上一次定位的迟到回执', async (change) => {
+  let finish!: (result: Commands['tid.rows']['res']) => void;
+  running.task = tidTask('old', 1);
+  const target = targetCard(async ({ runId, round, targetAdv, offset }) => {
+    if (targetAdv !== undefined) return new Promise((resolve) => { finish = resolve; });
+    if (runId === 'old' && round === 1) return { total: 8194, rows: [hit] };
+    // 第二个任务的直读偏移上恰好有别的行。只接受 Adv 一致的行，定位回执不能跨轮触发补读。
+    if (runId !== 'last') return { total: 8194, rows: [{ ...hit, adv: offset + 1 }] };
+    return { total: 8194, rows: [{ ...hit, display: 123 }] };
+  });
+  target();
+  await vi.waitFor(() => expect(target()).toBe('905180'));
+  running.task = change === '任务' ? tidTask('new', 1) : change === '轮次' ? tidTask('old', 2) : tidTask('old', 1, 8194);
+  expect(target()).toBeUndefined();
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+  running.task = tidTask('last', 1);
+  target();
+  await vi.waitFor(() => expect(target()).toBe('000123'));
+  const before = request.mock.calls.length;
+  finish({ total: 8194, rows: [], foundIndex: 8192 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(request).toHaveBeenCalledTimes(before);
+  expect(target()).toBe('000123');
 });

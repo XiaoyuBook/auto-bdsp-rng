@@ -359,7 +359,8 @@ function TidRun({ tabs, onBack }: { tabs: ReactNode; onBack: () => void }) {
         <div className="col" style={{ gap: 12 }}>
           <div className="card"><div className="card-h"><h3>本轮 Seed</h3></div><div className="card-b"><dl className="kv" style={{ margin: 0 }}>
             <dt>TID/SID Seed</dt><dd><SeedLine s0={task.summary?.seed0} s1={task.summary?.seed1} /></dd>
-            <dt>命中目标</dt><dd>{task.tidMatches ? `${task.tidMatches.length} 处，选最早的一处` : '—'}</dd>
+            {/* SPEC-22：大范围行表只保留首块和锁定行，命中还可能早于 Delay，不能把预览数当成全量可达数。 */}
+            <dt>命中目标</dt><dd>{task.tidMatches ? `表内 ${fmtInt(task.tidMatches.length)} 处${task.summary?.lockedAdv === undefined ? '' : '，已选最早可达的一处'}` : '—'}</dd>
           </dl></div></div>
           {task.tidMatches && <TidRows key={`${task.runId}:${task.round}`} source={{ runId: task.runId, round: task.round }} matches={task.tidMatches} currentAdv={p?.currentAdv} target={task.summary?.lockedAdv} defaultOnly />}
         </div>
@@ -368,16 +369,28 @@ function TidRun({ tabs, onBack }: { tabs: ReactNode; onBack: () => void }) {
   );
 }
 
+// SPEC-22：按任务、轮次和锁定 Adv（帧）读取目标。尚未锁定、行表缺失或查询失败时只显示当前阶段。
 function useTargetRow(runId: string, round: number, adv?: number) {
-  const [row, setRow] = useState<TidRow | null>(null);
+  const [hit, setHit] = useState<{ runId: string; round: number; row: TidRow }>();
   useEffect(() => {
-    if (adv === undefined) return setRow(null);
+    setHit(undefined);
+    if (adv === undefined) return;
     let current = true;
-    setRow(null);
-    void api().request('tid.rows', { runId, round, offset: adv, limit: 1, onlyTargets: false })
-      .then((response) => { if (current) setRow(response.rows[0] ?? null); })
-      .catch(() => { if (current) setRow(null); });
+    const source = { runId, round, onlyTargets: false };
+    const read = async (offset: number) => (await api().request('tid.rows', { ...source, offset, limit: 1 })).rows[0];
+    const locate = async () => {
+      // SPEC-22：密集表可直接读一行。超大范围只物化首块和锁定行，Adv 与偏移不符时按 Adv 定位。
+      let row = await read(adv);
+      if (current && row?.adv !== adv) {
+        const { foundIndex } = await api().request('tid.rows', { ...source, targetAdv: adv, offset: 0, limit: 0 });
+        if (!current || foundIndex === undefined) return;
+        row = await read(foundIndex);
+      }
+      if (current && row?.adv === adv) setHit({ runId, round, row });
+    };
+    void locate().catch(() => { if (current) setHit(undefined); });
     return () => { current = false; };
   }, [runId, round, adv]);
-  return row;
+  // SPEC-22：换轮或重开后的首帧早于旧 effect 清理，不能闪现上一轮相同 Adv 的号码。
+  return hit && hit.runId === runId && hit.round === round && hit.row.adv === adv ? hit.row : undefined;
 }
