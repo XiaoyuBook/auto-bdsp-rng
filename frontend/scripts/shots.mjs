@@ -169,6 +169,45 @@ async function noHScroll(p, label) {
   await p.context().close();
 }
 
+// SPEC-03/07/14：触发点可能紧邻起点，也可能与起点或目标重合。直接核对两端和触发
+// 数字、标签的实际位置及条带宽度。能看到进度轴并不代表它显示了正确的等待区间。
+for (const [scene, label] of [['waiting', '启动撞闪脚本'], ['tid', '运行取名脚本']]) {
+  const p = await open(scene, [854, 480]);
+  const axis = p.getByTestId('adv-axis');
+  await axis.waitFor();
+  const failures = [];
+  for (const [start, gap, delay] of [[199881, 4, 116], [80, 1, 100], [81, 0, 100], [0, 20, 0], [3, 0, 0], [999999997, 1, 2]]) {
+    const trigger = start + gap;
+    const target = trigger + delay;
+    await p.evaluate(({ start, trigger, target, delay }) => {
+      const b = window.__backend;
+      const { runId, summary, progress } = b.run;
+      b.emit({ type: 'progress.clear', runId });
+      b.emit({ type: 'round.updated', summary: { ...summary, frozen: { ...summary.frozen, delay, scriptWaitFrames: 0 } } });
+      b.emit({ type: 'progress', progress: { ...progress, targetAdv: target, triggerAdv: trigger, currentAdv: start, at: Date.now() } });
+    }, { start, trigger, target, delay });
+    await p.waitForFunction((adv) => Number(document.querySelector('.axis-mark.tgt .num')?.textContent.replace(/\D/g, '')) === adv, target);
+    const marks = await axis.evaluate((el) => {
+      const labels = [...el.querySelectorAll('.axis-mark.bottom')];
+      const boxes = labels.map((e) => e.getBoundingClientRect());
+      const bottom = el.querySelector('.axis-track').getBoundingClientRect().bottom;
+      return {
+        adv: labels.map((e) => Number(e.querySelector('.num').textContent.replace(/\D/g, ''))),
+        separated: boxes.every((box, i) => i === 0 || boxes[i - 1].right <= box.left),
+        // 条带超出轨道下沿 3px，标签也应与放大的条带分开。
+        below: labels.every((e) => e.querySelector('span:last-child').getBoundingClientRect().top >= bottom + 3),
+        delayWidth: el.querySelector('.axis-seg.delay')?.getBoundingClientRect().width ?? 0,
+        text: el.innerText,
+      };
+    });
+    const expected = gap && delay ? [start, trigger, target] : [start, target];
+    if (!marks.separated || !marks.below || (marks.delayWidth > 0) !== (delay > 0)
+      || marks.adv.join() !== expected.join() || !marks.text.includes(label)) failures.push({ start, trigger, target, marks });
+  }
+  check(`${scene} 短等待与同帧标记无重叠，零延迟不画条带`, !failures.length, JSON.stringify(failures));
+  await p.context().close();
+}
+
 // ─────────────── 4. 从停机找到原因、候选与本轮日志 ───────────────
 {
   const p = await open('guard');

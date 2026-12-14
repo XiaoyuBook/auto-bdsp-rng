@@ -54,40 +54,38 @@ export function PhaseStrip({ phases, phase, stopped, startSkip }: { phases: Arra
 }
 
 // ───────── Adv 轴 ─────────
-/**
- * 等待区间：起点 → 触发帧 →（_闪帧）→（delay）→ 目标 Adv。
- * 末段（脚本等待 + delay）通常只有几十帧，按真实比例会看不见；这里给末段至少 18% 的宽度并注明“末段放大”。
- */
+// SPEC-03/07/14：进度轴只显示后台上报的帧数。放大短区间只影响绘图，不改倒计时和触发帧。
 export function AdvAxis({ p, delay, waitFrames, triggerLabel = '触发帧', targetLabel = '目标 Adv' }: { p: NonNullable<TaskView['progress']>; delay: number; waitFrames: number; triggerLabel?: string; targetLabel?: string }) {
   const start = p.waitStartAdv;
+  // SPEC-07/14：顺延后可能只等一帧。两个非空区间各留至少 18% 放标签，
+  // 同帧的触发点与端点合并，不能为了显示宽度画出不存在的 delay。
+  const lead = Math.max(0, p.triggerAdv - start);
   const tail = p.targetAdv - p.triggerAdv;
-  const span = Math.max(1, p.targetAdv - start);
-  const z = Math.max(0.18, tail / span);
-  const pos = (a: number) => {
-    if (a <= p.triggerAdv) return ((a - start) / Math.max(1, p.triggerAdv - start)) * (1 - z);
-    return 1 - z + ((a - p.triggerAdv) / Math.max(1, tail)) * z;
-  };
+  const share = lead / Math.max(1, lead + tail);
+  const trigger = !tail ? 1 : !lead ? 0 : Math.max(0.18, Math.min(0.82, share));
+  const pos = (a: number) => a < p.triggerAdv
+    ? (a - start) / Math.max(1, lead) * trigger
+    : trigger + (a - p.triggerAdv) / Math.max(1, tail) * (1 - trigger);
   const cur = Math.min(1, Math.max(0, pos(p.currentAdv)));
   const pct = (x: number) => `${(x * 100).toFixed(3)}%`;
-  const amplified = z > tail / span + 0.01;
   return (
     <div>
       <div className="axis" data-testid="adv-axis">
         <div className="axis-track">
           <div className="axis-fill" style={{ width: pct(cur) }} />
-          {waitFrames > 0 && <div className="axis-seg wait" style={{ left: pct(pos(p.triggerAdv)), width: pct(pos(p.triggerAdv + waitFrames) - pos(p.triggerAdv)) }} title={`撞闪脚本内部等待 _闪帧 ${waitFrames}`} />}
-          <div className="axis-seg delay" style={{ left: pct(pos(p.triggerAdv + waitFrames)), width: pct(1 - pos(p.triggerAdv + waitFrames)) }} title={`本轮 delay ${delay}`} />
-          <div className="axis-mark bottom" style={{ left: 0, transform: 'none', alignItems: 'flex-start' }}><span className="num">{fmtInt(start)}</span><span className="dim">开始等待</span></div>
+          {waitFrames > 0 && <div className="axis-seg wait" style={{ left: pct(trigger), width: pct(pos(p.triggerAdv + waitFrames) - trigger) }} title={`撞闪脚本内部等待 _闪帧 ${waitFrames}`} />}
+          {delay > 0 && <div className="axis-seg delay" style={{ left: pct(pos(p.triggerAdv + waitFrames)), width: pct(1 - pos(p.triggerAdv + waitFrames)) }} title={`本轮 delay ${delay}`} />}
+          <div className="axis-mark bottom" style={{ left: 0, transform: 'none', alignItems: 'flex-start' }}><span className="num">{fmtInt(start)}</span><span className="dim">{trigger === 0 ? `开始等待 · ${triggerLabel}` : '开始等待'}</span></div>
           <div className="axis-mark cur" style={{ left: pct(cur), top: -26, ...(cur < 0.1 ? { transform: 'none', alignItems: 'flex-start' } : cur > 0.9 ? { transform: 'translateX(-100%)', alignItems: 'flex-end' } : {}) }}><span className="num">当前 {fmtInt(p.currentAdv)}</span></div>
-          <div className="axis-mark trig bottom" style={{ left: pct(pos(p.triggerAdv)) }}><span className="num">{fmtInt(p.triggerAdv)}</span><span>{triggerLabel}</span></div>
-          <div className="axis-mark tgt bottom" style={{ left: '100%', transform: 'translateX(-100%)', alignItems: 'flex-end' }}><span className="num">{fmtInt(p.targetAdv)}</span><span>{targetLabel}</span></div>
+          {lead > 0 && tail > 0 && <div className="axis-mark trig bottom" style={{ left: pct(trigger) }}><span className="num">{fmtInt(p.triggerAdv)}</span><span>{triggerLabel}</span></div>}
+          <div className="axis-mark tgt bottom" style={{ left: '100%', transform: 'translateX(-100%)', alignItems: 'flex-end' }}><span className="num">{fmtInt(p.targetAdv)}</span><span>{tail === 0 ? `${triggerLabel} · ${targetLabel}` : targetLabel}</span></div>
         </div>
       </div>
       <div className="axis-legend">
         <span><i style={{ background: 'var(--sig)' }} />已推进</span>
         {waitFrames > 0 && <span><i style={{ background: 'rgba(244,196,82,0.6)' }} />_闪帧 {waitFrames}（脚本内部等待）</span>}
         <span><i style={{ background: 'rgba(132,189,255,0.6)' }} />delay {delay}（按键到遭遇的延迟）</span>
-        {amplified && <span className="dim">· 末段已放大显示</span>}
+        {lead > 0 && tail > 0 && trigger !== share && <span className="dim">· {trigger > share ? '等待段' : '末段'}已放大显示</span>}
       </div>
     </div>
   );
