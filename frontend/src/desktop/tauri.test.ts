@@ -2,7 +2,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import type { BackendEvent, Devices, SeedConfig, TidConfig } from '../contract/types';
-import { beginSeedEdit, connectBackend, getState, openEyeCanvas, setState } from '../store';
+import { beginSeedEdit, connectBackend, etaNow, getState, openEyeCanvas, setState } from '../store';
 import { SeedConfigField } from '../ui/SeedConfigEditor';
 import { createDesktopBackend } from './backend';
 import { TauriBackend, type TauriEvent, type TauriRuntime, type TauriSnapshot } from './tauri';
@@ -85,6 +85,61 @@ describe('Tauri 宿主适配器', () => {
     h.send(keyboard);
     await vi.waitFor(() => expect(h.off).toHaveBeenCalledOnce());
     expect(receive).toHaveBeenCalledTimes(4);
+  });
+
+  // SPEC-03/14、对接契约 §3：快照和增量均从采样时刻倒数，收到重复事件也不能重开等待。
+  it.each(['hunt', 'tid'] as const)('%s 重连和增量扣除传输耗时，时钟调整与乱序不改变已采样的 Adv', async kind => {
+    const at = 1_700_000_000_000;
+    vi.useFakeTimers({ now: at + 400, toFake: ['Date', 'performance'] });
+    const previous = getState();
+    const h = host();
+    const progress = (sample: number, etaMs: number): BackendEvent => ({ type: 'progress', progress: {
+      runId: 'eta', round: 1, at: sample, etaMs, baseAdv: 1, currentAdv: 10, triggerAdv: 11, targetAdv: 111,
+    } });
+    h.invoke.mockResolvedValue(snapshot({ watermarks: { run: 10 }, events: [hello,
+      { type: 'run.started', runId: 'eta', kind, loop: { kind: 'once' }, startedAt: at - 100, startPoint: 'capture' },
+      progress(at, 900),
+    ] }));
+    h.registration.resolve(h.off);
+    const off = connectBackend(new TauriBackend(h.runtime));
+    const send = (seq: number, event: BackendEvent) => h.send({ sessionEpoch: 'a', slice: 'run', sliceSeq: seq, event });
+    const current = () => getState().task?.progress;
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect.soft(etaNow(current(), Date.now())).toBe(500);
+      expect.soft(etaNow(current())).toBe(500);
+      vi.advanceTimersByTime(100);
+      send(11, progress(at, 900));
+      expect.soft(etaNow(current())).toBe(400);
+      vi.advanceTimersByTime(300);
+      send(13, progress(at + 500, 400));
+      send(12, progress(at + 600, 555));
+      expect(current()).toMatchObject({ at: at + 500, etaMs: 400 });
+      expect.soft(etaNow(current())).toBe(100);
+      // 收件后手动调钟不能改变这一拍的余量。接收下一拍时可重新对齐系统时间。
+      vi.setSystemTime(at - 60_000);
+      vi.advanceTimersByTime(50);
+      expect.soft(etaNow(current())).toBe(50);
+      vi.setSystemTime(at + 60_000);
+      expect.soft(etaNow(current())).toBe(50);
+      vi.advanceTimersByTime(50);
+      expect(etaNow(current())).toBe(0);
+      expect(current()?.currentAdv).toBe(10);
+      vi.setSystemTime(at + 400);
+      send(14, progress(at, 300));
+      expect.soft(etaNow(current(), Date.now())).toBe(0);
+      send(15, progress(at + 500, 300));
+      expect(etaNow(current())).toBe(300);
+      vi.advanceTimersByTime(100);
+      expect(etaNow(current())).toBe(200);
+      send(16, { type: 'progress.clear', runId: 'eta' });
+      send(15, progress(at, 900));
+      expect(current()).toBeUndefined();
+    } finally {
+      off();
+      setState(() => previous);
+      vi.useRealTimers();
+    }
   });
 
   it.each(['快照前', '快照后', '再次读取期间'] as const)('浮窗最终呈现宿主当前键盘状态：切换发生于%s', async timing => {

@@ -95,8 +95,9 @@ export function AdvAxis({ p, delay, waitFrames, triggerLabel = '触发帧', targ
 
 // ───────── 倒计时 ─────────
 export function Countdown({ task, label }: { task: TaskView; label: string }) {
-  const now = useNow(100, !!task.progress && task.status === 'running');
-  const eta = etaNow(task.progress, now);
+  // SPEC-03/14：定时器只触发重绘，首份进度和后续采样都要在渲染时读钟。
+  useNow(100, !!task.progress && task.status === 'running');
+  const eta = etaNow(task.progress);
   return (
     <div className="big mono" data-testid="countdown">
       <small>{label}</small>

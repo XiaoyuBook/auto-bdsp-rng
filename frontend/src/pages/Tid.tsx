@@ -2,9 +2,9 @@ import { errorText } from '../lib/frames';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { NamingResult, PreflightItem, TidConfig, TidRow } from '../contract/types';
 import { TidIdTable, TidRows, type TidTableSeed } from './TidIdTable';
-import { api, clearFix, dismissTask, missingRequired, preflightItems, taskStopping, requestFix, stopTask, toast, useStore, shallow, etaNow, navigate, openLog } from '../store';
+import { api, clearFix, dismissTask, missingRequired, preflightItems, taskStopping, requestFix, stopTask, toast, useStore, shallow, navigate, openLog } from '../store';
 import { I, Spinner } from '../ui/icons';
-import { NumInput, Seg, useNow } from '../ui/common';
+import { NumInput, Seg } from '../ui/common';
 import { ScriptPicker } from '../ui/ScriptPicker';
 import { SeedConfigField } from '../ui/SeedConfigEditor';
 import { fmtDateTime, fmtDuration, fmtInt, tid6 } from '../lib/format';
@@ -280,12 +280,11 @@ const namingCopy: Partial<Record<NamingResult['status'], { title: string; detail
 function TidRun({ tabs, onBack }: { tabs: ReactNode; onBack: () => void }) {
   const task = useStore((s) => s.task)!;
   const p = task.progress;
-  const now = useNow(1000, !!p);
   const stopped = task.status === 'stopped';
   const naming = task.naming && namingCopy[task.naming.status];
   const targetRow = useTargetRow(task.runId, task.round, stopped ? undefined : task.summary?.lockedAdv);
-  const eta = etaNow(p, now);
-  const arrive = p ? Date.now() + eta : undefined;
+  // SPEC-14：预计到达由取名进度的采样时刻和剩余毫秒确定，归零后等待脚本完成时也不后移。
+  const arrive = p ? fmtDateTime(p.at + p.etaMs) : undefined;
   return (
     <div className="page run" data-testid="tid-run">
       <div className="page-h" style={{ marginBottom: 0 }}>
@@ -347,7 +346,7 @@ function TidRun({ tabs, onBack }: { tabs: ReactNode; onBack: () => void }) {
             <div className="metric"><dt>当前 Adv <span className="dim" title="RNG 推进数">· 实时</span></dt><dd className="num sig">{fmtInt(p?.currentAdv)}</dd></div>
             <div className="metric"><dt>目标 Adv <span className="dim">· 号码所在帧</span></dt><dd className="num gold">{fmtInt(p?.targetAdv)}</dd></div>
             <div className="metric"><dt>触发帧 <span className="dim">· 目标 − delay {task.summary?.frozen.delay}</span></dt><dd className="num" style={{ color: 'var(--link)' }}>{fmtInt(p?.triggerAdv)}</dd></div>
-            <div className="metric"><dt>预计到达</dt><dd className="num" style={{ fontSize: 15 }}>{arrive ? fmtDateTime(arrive).slice(11) : '—'}<small>{arrive ? fmtDateTime(arrive).slice(0, 10) : ''}</small></dd></div>
+            <div className="metric"><dt>预计到达</dt><dd className="num" style={{ fontSize: 15 }}>{arrive?.slice(11) ?? '—'}<small>{arrive?.slice(0, 10)}</small></dd></div>
           </dl>
         </section>
       )}

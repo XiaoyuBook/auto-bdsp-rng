@@ -2,6 +2,7 @@ import { Children, isValidElement, type ReactElement, type ReactNode } from 'rea
 import { afterEach, expect, it, vi } from 'vitest';
 import type { Commands, PreflightItem, TidConfig } from '../contract/types';
 import type { AppState, TaskView } from '../store';
+import { Countdown } from '../ui/run';
 import { TidPage } from './Tid';
 
 // SPEC-22：沿用页面回归的轻量 Hook 替身，点击真实按钮并核对 IPC 次序和草稿状态。
@@ -105,6 +106,33 @@ function targetCard(rows: (query: Commands['tid.rows']['req']) => Promise<Comman
   return () => nodes(render(slots, () => (type as (p: Element['props']) => ReactNode)(props)))
     .find((node) => node.props['data-testid'] === 'tid-target')?.props.children;
 }
+
+// SPEC-14：运行页可能已等了整段捕获时间。首份进度立即按采样时刻展示，归零后不能改写原预计到达时间。
+it('等待页迟激活时立即显示剩余时间，跨日仍保留取名预计到达时刻', () => {
+  const at = new Date(2026, 0, 1, 23, 59, 58, 800).getTime();
+  vi.useFakeTimers({ now: at - 60_000 });
+  request.mockResolvedValue({ total: 0, rows: [] });
+  const task = running.task = tidTask('eta', 1);
+  const { type, props } = render([], TidPage);
+  const slots: Slot[] = [], clock: Slot[] = [];
+  const card = () => nodes(render(slots, () => (type as (p: Element['props']) => ReactNode)(props)));
+  const countdown = () => render(clock, () => Countdown({ task, label: '取名' })).props.children[1];
+  const arrival = () => {
+    const metric = card().find(n => n.type === 'div' && n.props.children?.[0]?.props?.children === '预计到达')!;
+    const [time, date] = metric.props.children[1].props.children;
+    return `${date.props.children} ${time}`;
+  };
+  card();
+  countdown();
+  vi.advanceTimersByTime(60_400);
+  task.progress = { runId: 'eta', round: 1, at, receivedAt: Date.now(), waitStartAdv: 2, baseAdv: 0, currentAdv: 2,
+    triggerAdv: 3, targetAdv: hit.adv, etaMs: 900 };
+  expect.soft(countdown()).toBe('00:00.5');
+  expect.soft(arrival()).toBe('2026.01.01 23:59:59');
+  vi.advanceTimersByTime(2_000);
+  expect(countdown()).toBe('00:00.0');
+  expect(arrival()).toBe('2026.01.01 23:59:59');
+});
 
 it('SPEC-22 范围 200 万的稀疏运行表按锁定 Adv 找实际偏移，运行卡显示该号码', async () => {
   running.task = tidTask('sparse', 1);

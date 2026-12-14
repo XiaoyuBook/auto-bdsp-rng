@@ -239,10 +239,11 @@ export function TopBar({ onPreview, monitorOpen, onToggleMonitor }: { onPreview:
 /** 顶部运行信标：任意页面都能看到本轮在等什么、还剩多久 */
 function RunBeacon() {
   const task = useStore((s) => s.task);
-  const now = useNow(200, !!task?.progress);
+  // SPEC-03/14：信标在捕获阶段就已挂载，不能用上次定时刷新时刻计算新进度。
+  useNow(200, !!task?.progress);
   if (!task) return null;
   const p = task.progress;
-  const eta = etaNow(p, now);
+  const eta = etaNow(p);
   const pageOfTask = task.kind === 'tid' ? 'tid' : 'hunt';
   const total = p ? Math.max(1, p.triggerAdv - p.waitStartAdv) : 1;
   const done = p ? Math.min(1, Math.max(0, (p.currentAdv - p.waitStartAdv) / total)) : 0;

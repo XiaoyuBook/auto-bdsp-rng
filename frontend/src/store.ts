@@ -34,7 +34,8 @@ export interface TaskView {
   attempt?: number;
   of?: number;
   phaseSince: number;
-  progress?: Progress & { receivedAt: number; waitStartAdv: number };
+  /** 收件时的系统时间和页面单调时间，单位均为毫秒。两个时钟的原点不同。 */
+  progress?: Progress & { receivedAt: number; receivedMonoMs?: number; waitStartAdv: number };
   locked?: Candidate;
   searchSnapshot?: SearchSnapshot;
   researched?: boolean;
@@ -727,7 +728,8 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       if (!t || t.runId !== e.progress.runId || t.round !== e.progress.round || t.status !== 'running') return {};
       const prev = t.progress;
       const waitStartAdv = prev && prev.round === e.progress.round && prev.targetAdv === e.progress.targetAdv ? prev.waitStartAdv : e.progress.currentAdv;
-      return { task: { ...t, progress: { ...e.progress, receivedAt: Date.now(), waitStartAdv } } };
+      // SPEC-03/14：保留快照和增量的原始采样时刻与 Adv，收件后用本页单调时间插值。
+      return { task: { ...t, progress: { ...e.progress, receivedAt: Date.now(), receivedMonoMs: performance.now(), waitStartAdv } } };
     }
     case 'progress.clear': {
       const t = s.task;
@@ -872,10 +874,15 @@ export function connectBackend(b: Backend, { mainTauriWindow = false } = {}) {
 }
 
 // ───────────────────────── 派生 ─────────────────────────
-/** 本地插值的剩余时间（ms）。只插值时间，不推算 Adv。 */
-export function etaNow(p: TaskView['progress'], now = Date.now()) {
+/** 只插值剩余毫秒，不推算 Adv。可显式传入当前 epoch 毫秒；无进度时返回 NaN。 */
+export function etaNow(p: TaskView['progress'], now?: number) {
   if (!p) return NaN;
-  return Math.max(0, p.etaMs - (now - p.receivedAt));
+  // SPEC-03/14、对接契约 §3：先扣除采样到收件的耗时。调钟导致采样在未来时不能加长等待。
+  const age = Math.max(0, p.receivedAt - p.at);
+  // 收件后调系统时间不影响本次倒数。显式时间和旧视图沿用 epoch 毫秒。
+  const elapsed = now === undefined && p.receivedMonoMs !== undefined
+    ? performance.now() - p.receivedMonoMs : (now ?? Date.now()) - p.receivedAt;
+  return Math.max(0, p.etaMs - age - Math.max(0, elapsed));
 }
 
 /** 属于眨眼观测的自动流程阶段：捕获 Seed、校正推进和补救重测均会推送 capture.progress。 */
