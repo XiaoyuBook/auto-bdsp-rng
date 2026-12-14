@@ -162,6 +162,32 @@ fn integer_initializers_agree_with_execution_without_changing_editor_parameters(
 }
 
 #[test]
+fn adjusted_flash_replaces_entry_assignments_and_keeps_imports_and_next_runs() {
+    // SPEC-31：入口里两个函数的同名初值都要替换，包括分支内声明；导入库仍按原值等待。
+    let mut bundle = ScriptBundle::standalone(
+        "入口.ecs",
+        "IMPORT '帮手.ecs'\nFUNC 起步\n_闪帧 = 60\nWAIT _闪帧\nENDFUNC\n\
+         FUNC 接力\nIF 1\n_闪帧 = 30 + 2\nWAIT _闪帧\nENDIF\nENDFUNC\n\
+         CALL 起步\nCALL 接力\nCALL 库动作\nA 1",
+    );
+    bundle.libraries.push((
+        "lib/帮手.ecs".into(),
+        TextDocument::new("FUNC 库动作\n_闪帧 = 17\nWAIT _闪帧\nENDFUNC"),
+    ));
+    let frozen = compile_bundle(&bundle).unwrap();
+    for (adjust, at) in [(None, 109), (Some(8), 33), (Some(5), 27), (None, 109)] {
+        let mut program = frozen.clone();
+        if let Some(frames) = adjust {
+            program.replace_entry_integer("_闪帧", frames);
+        }
+        let (events, clock, mut pad, mut labels, _) = fixtures();
+        let mut runtime = ScriptRuntime::new("撞闪", program, clock.clone(), &mut pad, &mut labels);
+        drain(&mut runtime, &clock).unwrap();
+        assert_eq!(events.borrow()[0], Event::Input(at, button("A", true)));
+    }
+}
+
+#[test]
 fn only_main_initializers_can_receive_task_overrides() {
     // SPEC-05/09：导入库和入口共用主帧，库内同名赋值会抢占初值。局部开关允许后续整数改写。
     for (library, accepted) in [("$标记 = 0", true), ("_目标帧数 = 1", false)] {

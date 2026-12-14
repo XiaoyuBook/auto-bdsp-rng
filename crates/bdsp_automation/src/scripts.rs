@@ -146,13 +146,8 @@ impl FrozenScript {
             ctx,
             before_lease,
             before_first_input,
-            [
-                (TELEPORT_PARAMETER, teleport_slot),
-                (HIT_PARAMETER, flash_frames),
-            ]
-            .into_iter()
-            .filter_map(|(name, value)| value.map(|value| (name.into(), ScriptValue::Int(value)))),
-            Some((stop_hit, observe)),
+            teleport_slot.map(|slot| (TELEPORT_PARAMETER.into(), ScriptValue::Int(slot))),
+            Some((stop_hit, observe, flash_frames)),
             (false, false),
         )
     }
@@ -181,22 +176,28 @@ impl FrozenScript {
         before_lease: Option<&mut dyn FnMut() -> Result<(), WorkflowFailure>>,
         mut before_first_input: Option<&mut FirstInputCheck<'_>>,
         parameters: impl IntoIterator<Item = (String, ScriptValue)>,
-        judgment: Option<(&CancelToken, Option<LabelObserver<'_>>)>,
+        judgment: Option<(&CancelToken, Option<LabelObserver<'_>>, Option<i32>)>,
         (disable_underground, switch_lead): (bool, bool),
     ) -> Result<(), WorkflowFailure> {
         ctx.check()?;
-        let program = (*self.program).clone();
+        let mut program = (*self.program).clone();
         let mut labels =
             VisionLabelEvaluator::new(ctx.frame_hub.as_ref(), ctx.expected_video_gen, &self.labels);
         if let Some(ocr) = ctx.ocr {
             labels = labels.with_ocr(ocr.as_ref());
         }
-        let (stop_hit, observe) = judgment.unzip();
-        let stopped = || stop_hit.is_some_and(CancelToken::is_cancelled);
-        let mut labels = ObservedLabels {
-            labels,
-            observe: observe.flatten(),
+        let (stop_hit, observe) = if let Some((stop, observe, flash_frames)) = judgment {
+            // SPEC-31：原版撞闪按入口全文替换，函数内的等待也要缩短。只改本次副本，
+            // 并在首键准备复核前完成，不能占用下一次候选的时钟或改动原脚本。
+            if let Some(frames) = flash_frames {
+                program.replace_entry_integer(HIT_PARAMETER, frames);
+            }
+            (Some(stop), observe)
+        } else {
+            (None, None)
         };
+        let stopped = || stop_hit.is_some_and(CancelToken::is_cancelled);
+        let mut labels = ObservedLabels { labels, observe };
         if let Some(check) = before_lease {
             check()?;
         }

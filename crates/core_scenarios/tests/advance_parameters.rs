@@ -115,3 +115,50 @@ fn sync_injection_requires_real_main_script_initializers() {
     }
     replay.shutdown();
 }
+
+#[test]
+fn spec31_adjusts_flash_in_the_entry_function_before_home() {
+    use arbiter::Clock;
+    use controller_port::SwitchButton;
+
+    // SPEC-31：原版按入口全文改写本轮副本。目标 295 扣 Delay 226 和首个声明 60 余 9 帧，
+    // 应改成 8 帧。若只在主调用帧覆盖，进入函数后仍会等 60 秒，错过 HOME 时机。
+    let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+    let text = "FUNC 撞帧\n  _闪帧 = 60 # 固定帧\n  WAIT _闪帧 * 1000\n  HOME\nENDFUNC\nCALL 撞帧";
+    replay.request("scripts.save", json!({"path":"shiny.txt","text":text}));
+    let ivs = [31, 22, 31, 25, 27, 31];
+    let setup = full_hunt_config(json!({
+        "target":{"species":491,"groups":[{"ivMin":ivs,"ivMax":ivs,"height":[143,143],"weight":[70,70]}]},
+        "seedConfigId":"config_hunt_replay.json", "start":"capture", "range":295, "maxWait":295,
+        "delay":{"strategy":"fixed","base":226,"nextEstimate":226,"window":5}, "shinyThresholdSec":0,
+        "scripts":{"shiny":"shiny.txt"}
+    }));
+    replay.request("hunt.start", json!({"config":setup}));
+    replay.capture(1, &replay::corpus());
+    assert_eq!(
+        replay.event("target.locked", |_| true)["candidate"]["adv"],
+        295
+    );
+    replay.event("phase", |e| e["phase"] == "shiny");
+    let home = replay.clock.now_ms() + 8_000;
+    replay.clock.tick_to(home - 1);
+    assert!(
+        !replay
+            .reports()
+            .iter()
+            .any(|r| r.buttons == [SwitchButton::Home])
+    );
+    let fence = replay.reports().len();
+    replay.clock.tick_to(home);
+    replay.pressed_index(fence, |r| r.buttons == [SwitchButton::Home]);
+    replay.clock.tick_to(home + 50);
+    assert_eq!(
+        replay.event("run.stopped", |_| true)["report"]["code"],
+        "completed"
+    );
+    assert_eq!(
+        replay.request("scripts.read", json!({"path":"shiny.txt"}))["text"],
+        text
+    );
+    replay.shutdown();
+}

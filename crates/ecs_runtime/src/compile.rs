@@ -120,6 +120,33 @@ impl ScriptProgram {
         &self.labels
     }
 
+    /// 将本次执行副本入口文件中的全部同名 `_参数 = 表达式` 换成整数，单位沿用脚本参数。
+    /// 保留原位置和导入库，不改其它赋值。名称不符或入口没有该声明时不修改程序。
+    pub fn replace_entry_integer(&mut self, name: &str, value: i32) {
+        if !name.starts_with('_') {
+            return;
+        }
+        for pc in 0..self.code.len() {
+            let ins = &self.code[pc];
+            if ins.address[0] + 1 != self.units.len()
+                || !matches!(&ins.op, Op::Set(key) if key == name)
+                || !matches!(
+                    assignment(&self.signatures[&ins.address]),
+                    Some((_, "=", _))
+                )
+            {
+                continue;
+            }
+            // SPEC-31：原版先替换入口全文再运行，函数和分支也须命中，且不能先执行旧右值。
+            // 赋值的前序指令只计算右值；保留指令数，避免移动跳转、调用和报错位置。
+            let start = pc - ins.phase;
+            self.code[start].op = Op::Push(Value::Int(value));
+            for old in &mut self.code[start + 1..pc] {
+                old.op = Op::Mark;
+            }
+        }
+    }
+
     /// 查询入口主流程中能接收整数覆盖的 `_` 参数或单 `$` 局部初值，返回去注释后的原始表达式。
     /// 不执行脚本或读设备。缺声明、只读参数重复写入或初值类型不符均返回 `None`。
     pub fn integer_initializer(&self, name: &str) -> Option<&str> {
