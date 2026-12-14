@@ -338,6 +338,14 @@ fn slice_of(kind: &str, event: &Value) -> GatewaySlice {
 }
 
 impl State {
+    // SPEC-LOOP：单轮清理只删指定轮，批量清理才按已提交的最大轮号裁剪。
+    fn deleted_round(clear: &Value, round: u64) -> bool {
+        clear["round"].as_u64() == Some(round)
+            || clear["throughRound"]
+                .as_u64()
+                .is_some_and(|end| round <= end)
+    }
+
     fn remember(&mut self, kind: &str, event: &Value) -> bool {
         const ROUND_EVENTS: &[&str] = &[
             "phase",
@@ -379,6 +387,14 @@ impl State {
             }
             "round.started" | "round.updated" => {
                 if let Some(round) = event["summary"]["round"].as_u64() {
+                    // SPEC-LOOP：归档先写账本再广播，期间可能先后清理多轮。新轮必须由 started 建立，
+                    // 清理后的 updated 只更新仍在快照中的轮次，不能凭最近一次删除范围复活之前删掉的轮。
+                    if kind == "round.updated"
+                        && !self.rounds.contains_key(&round)
+                        && self.current.contains_key("records.cleared")
+                    {
+                        return false;
+                    }
                     if kind == "round.started" {
                         self.timeline.clear();
                         for key in ROUND_EVENTS {
@@ -416,13 +432,16 @@ impl State {
                     .as_str()
                     .is_none_or(|id| Some(id) == current_id)
                 {
-                    let exact = event["round"].as_u64();
-                    let through = event["throughRound"].as_u64();
-                    let deleted = |round| {
-                        exact == Some(round) || through.is_some_and(|through| round <= through)
-                    };
-                    // 保留当前摘要供停机报告关联。历史列表及时间轴只裁掉实际删除范围。
-                    let last = self.rounds.last_key_value().map(|(round, _)| *round);
+                    let deleted = |round| Self::deleted_round(event, round);
+                    // SPEC-24/SPEC-LOOP：停机前后保留最后一轮摘要供报告关联。轮间已归档的末轮仍属历史。
+                    let stopping = ["run.stopping", "run.releasing", "run.stopped"]
+                        .iter()
+                        .any(|key| self.current.contains_key(*key));
+                    let last = self
+                        .rounds
+                        .last_key_value()
+                        .filter(|_| stopping)
+                        .map(|(round, _)| *round);
                     self.rounds
                         .retain(|round, _| !deleted(*round) || last == Some(*round));
                     self.timeline.retain(|item| {
@@ -430,6 +449,17 @@ impl State {
                             .as_u64()
                             .is_none_or(|round| !deleted(round))
                     });
+                    // SPEC-24：运行页的目标命中来自 tid.rows。只有对应轮被删时才移除，保留取名结果供人工核对。
+                    if self
+                        .current
+                        .get("tid.rows")
+                        .is_some_and(|rows| rows["round"].as_u64().is_some_and(deleted))
+                    {
+                        self.current.remove("tid.rows");
+                    }
+                } else {
+                    // SPEC-LOOP：其他运行的清理只通知历史页刷新，不能覆盖本次运行的清理水位。
+                    return true;
                 }
             }
             "target.locked" => {

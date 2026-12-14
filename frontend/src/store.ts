@@ -49,6 +49,8 @@ export interface TaskView {
   /** 已完成轮次的简要结果，用于显示最近几轮 */
   history: RoundSummary[];
   historyClearedThrough?: number;
+  /** SPEC-LOOP：已归档但还显示在当前页的单轮可能被精确删除，不能把它之前的轮次也算作已删。 */
+  historyClearedRound?: number;
 }
 
 /**
@@ -612,6 +614,11 @@ function updateDevices(s: AppState, devices: Devices): Partial<AppState> {
   };
 }
 
+// SPEC-LOOP：归档和广播分两步完成，迟到的时间轴、行表和换轮事件不能把已清理的记录带回来。
+function roundCleared(task: TaskView, round: number) {
+  return round === task.historyClearedRound || (task.historyClearedThrough !== undefined && round <= task.historyClearedThrough);
+}
+
 function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
   switch (e.type) {
     case 'sync.reset':
@@ -676,7 +683,7 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       const t = s.task;
       if (!t || t.runId !== e.summary.runId) return {};
       const previous = t.summary;
-      const archivePrevious = previous && previous.round !== e.summary.round && previous.round > (t.historyClearedThrough ?? 0);
+      const archivePrevious = previous && previous.round !== e.summary.round && !roundCleared(t, previous.round);
       const history = archivePrevious ? [...t.history.filter((h) => h.round !== previous.round), previous] : t.history;
       // SPEC-09：新一轮只切掉冻结时已纳入的旧估算，保留冻结之后、摘要之前
       // 已送达的新值。同轮重复摘要不清除；旧版无修订号时维持原行为。
@@ -698,13 +705,15 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
     case 'records.cleared': {
       const recordsRevision = s.recordsRevision + 1;
       const task = s.task;
-      if (!task || (e.runId && e.runId !== task.runId) || e.throughRound === undefined) return { recordsRevision };
-      const through = Math.max(e.throughRound, task.historyClearedThrough ?? 0);
-      const clearTidMatches = task.kind === 'tid' && task.status === 'stopped' && task.round <= e.throughRound;
-      return { recordsRevision, task: { ...task, historyClearedThrough: through,
-        ...(clearTidMatches && { tidMatches: undefined }),
-        history: task.history.filter((summary) => summary.round > through),
-        timeline: task.timeline.filter((entry) => entry.round > through),
+      if (!task || (e.runId && e.runId !== task.runId) || (e.throughRound === undefined && e.round === undefined)) return { recordsRevision };
+      // SPEC-24/SPEC-LOOP：账本只会删除已结束的轮次。清理可能先于停机回执，按实际删除范围卸载行表，保留取名结果和报告。
+      const deleted = (round: number) => round === e.round || (e.throughRound !== undefined && round <= e.throughRound);
+      return { recordsRevision, task: { ...task,
+        ...(e.throughRound !== undefined && { historyClearedThrough: Math.max(e.throughRound, task.historyClearedThrough ?? 0) }),
+        ...(e.round === task.round && { historyClearedRound: task.round }),
+        ...(task.kind === 'tid' && deleted(task.round) && { tidMatches: undefined }),
+        history: task.history.filter((summary) => !deleted(summary.round)),
+        timeline: task.timeline.filter((entry) => !deleted(entry.round)),
       } };
     }
     case 'phase': {
@@ -727,7 +736,7 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
     }
     case 'timeline': {
       const t = s.task;
-      if (!t || t.runId !== e.item.runId || t.round !== e.item.round) return {};
+      if (!t || t.runId !== e.item.runId || t.round !== e.item.round || roundCleared(t, e.item.round)) return {};
       return { task: { ...t, timeline: [...t.timeline, e.item] } };
     }
     case 'search.snapshot': {
@@ -756,7 +765,7 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
     }
     case 'tid.rows': {
       const t = s.task;
-      if (!t || t.runId !== e.runId || t.round !== e.round || t.status === 'stopped') return {};
+      if (!t || t.runId !== e.runId || t.round !== e.round || t.status === 'stopped' || roundCleared(t, e.round)) return {};
       return { task: { ...t, tidMatches: e.matches } };
     }
     case 'run.releasing':

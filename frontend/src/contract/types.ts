@@ -518,7 +518,9 @@ export type BackendEvent =
   | { type: 'run.started'; runId: string; kind: TaskKind; startPoint: StartPoint; loop: LoopMode; startedAt: number }
   | { type: 'round.started'; summary: RoundSummary }
   | { type: 'round.updated'; summary: RoundSummary }
-  | { type: 'records.cleared'; runId?: string; throughRound?: number }
+  /** SPEC-LOOP：批量删除用 throughRound 表示已删除的最大轮号，精确删除只影响 runId 对应的单轮。 */
+  | { type: 'records.cleared'; runId?: string; throughRound?: number; round?: never }
+  | { type: 'records.cleared'; runId: string; round: number; throughRound?: never }
   | { type: 'phase'; runId: string; round: number; phase: Phase; label: string; attempt?: number; of?: number }
   | { type: 'progress'; progress: Progress }
   | { type: 'progress.clear'; runId: string }

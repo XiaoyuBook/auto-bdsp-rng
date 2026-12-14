@@ -85,7 +85,8 @@ function RecordsView({ initialRun, initialRound, initialCandidate, initialSnapsh
   };
 
   const clearRecords = async () => {
-    if (busy || !confirm('将清空当前已展示的历史轮次与候选记录（包括正在执行轮次已产生的记录）。不影响正在运行任务的反查与停机保护，也不影响已进入保存阶段的导出。')) return;
+    // SPEC-LOOP：清理范围是整个会话的已结束轮次，筛选条件不缩小范围，运行中的一轮仍需反查和停机保护。
+    if (busy || !confirm('将清空本次会话中所有已结束轮次的历史记录、候选和自动 TID 行表。正在执行的轮次、独立 ID 表和已进入保存阶段的导出会保留。')) return;
     setBusy(true);
     setClearing(true);
     setError('');

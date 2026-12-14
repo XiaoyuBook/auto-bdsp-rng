@@ -296,10 +296,10 @@ it.each(['hunt', 'tid'] as const)('%s 接管和结束不会自动恢复键盘，
   }
 });
 
-it('清空后活跃轮次继续接收更新，但此后不会进入已展示历史', () => {
-  const push = (event: BackendEvent) => emit(event);
-  let emit: (event: BackendEvent) => void = () => {};
-  const off = connectBackend({ request: async () => undefined as never, subscribe(listener) { emit = listener; return () => {}; } });
+it.each([{ throughRound: 2 }, { runId: 'run', round: 2 }])('清理 %o 后继续接收摘要更新，下一轮不会恢复已删除历史', (scope) => {
+  // SPEC-LOOP：轮间清理只能影响已归档的指定轮次，末轮摘要仍允许接收判定结果。
+  let push!: (event: BackendEvent) => void;
+  const off = connectBackend({ request: async () => undefined as never, subscribe(listener) { push = listener; return () => {}; } });
   const round = (round: number): RoundSummary => ({ runId: 'run', round, kind: 'hunt', startedAt: round, outcome: 'running',
     frozen: { species: 387, delay: 74, strategy: 'fixed', scriptWaitFrames: 0 }, candidateCount: 0, warnings: [], researchCount: 0 });
   try {
@@ -308,15 +308,56 @@ it('清空后活跃轮次继续接收更新，但此后不会进入已展示历�
     push({ type: 'round.started', summary: round(2) });
     expect(getState().task?.history.map((item) => item.round)).toEqual([1]);
     const revision = getState().recordsRevision;
-    push({ type: 'records.cleared', throughRound: 2 });
+    push({ type: 'records.cleared', ...scope });
     expect(getState().recordsRevision).toBe(revision + 1);
-    expect(getState().task).toMatchObject({ summary: { round: 2 }, history: [] });
+    const retained = scope.round === 2 ? [1] : [];
+    expect(getState().task?.summary?.round).toBe(2);
+    expect(getState().task?.history.map((item) => item.round)).toEqual(retained);
     push({ type: 'round.updated', summary: { ...round(2), outcome: 'reverseGuard' } });
     expect(getState().task?.summary?.outcome).toBe('reverseGuard');
     push({ type: 'round.started', summary: round(3) });
-    expect(getState().task?.history).toEqual([]);
+    expect(getState().task?.history.map((item) => item.round)).toEqual(retained);
     push({ type: 'round.started', summary: round(4) });
-    expect(getState().task?.history.map((item) => item.round)).toEqual([3]);
+    expect(getState().task?.history.map((item) => item.round)).toEqual([...retained, 3]);
+  } finally {
+    off();
+    setState(() => ({ task: null }));
+  }
+});
+
+it.each([
+  ['停止前', { throughRound: 3 }], ['停止后', { throughRound: 3 }],
+  ['停止前', { round: 3 }], ['停止后', { round: 3 }],
+] as const)('在%s收到删除回执 %o 时，只清理命中的 TID 轮次并保留停机凭据', (order, scope) => {
+  // SPEC-24/SPEC-LOOP：账本归档与停机广播之间可能收到单轮或批量清理，随后不应再显示被删行表。
+  let push!: (event: BackendEvent) => void;
+  const off = connectBackend({ request: async () => undefined as never, subscribe(listener) { push = listener; return () => {}; } });
+  const runId = 'tid-run';
+  const summary = (round: number): RoundSummary => ({ runId, round, kind: 'tid', startedAt: round, outcome: 'running',
+    frozen: { species: 0, delay: 74, strategy: 'fixed', scriptWaitFrames: 0 }, candidateCount: 1, warnings: [], researchCount: 0 });
+  const stop = () => push({ type: 'run.stopped', report: { runId, round: 3, phase: 'naming', code: 'completed',
+    title: '已取名', detail: '', evidence: [], candidateIds: [], suggestions: [] } });
+  try {
+    push({ type: 'run.started', runId, kind: 'tid', startPoint: 'script', loop: { kind: 'infinite' }, startedAt: 0 });
+    for (const round of [1, 2, 3]) push({ type: 'round.started', summary: summary(round) });
+    const rows: BackendEvent = { type: 'tid.rows', runId, round: 3, total: 12, matches: [11] };
+    const item = { runId, round: 3, id: 1, ts: 1, phase: 'naming', kind: 'info', text: '取名' } as const;
+    push(rows);
+    push({ type: 'timeline', item });
+    push({ type: 'naming.result', result: { runId, round: 3, status: 'done', targetTid: 1, targetAdv: 11, triggerAdv: 10, actualAdv: 10, waitedMs: 1 } });
+    push({ type: 'records.cleared', runId: 'other', round: 3 });
+    const exact = 'round' in scope;
+    push({ type: 'records.cleared', runId, ...(exact ? { round: 2 } : { throughRound: 1 }) });
+    expect(getState().task).toMatchObject({ tidMatches: [11], history: [{ round: exact ? 1 : 2 }], timeline: [item] });
+    push({ type: 'run.releasing', runId });
+    if (order === '停止后') stop();
+    push({ type: 'records.cleared', runId, ...scope });
+    push(rows);
+    push({ type: 'timeline', item });
+    if (order === '停止前') stop();
+    expect(getState().task?.tidMatches).toBeUndefined();
+    expect(getState().task).toMatchObject({ status: 'stopped', report: { title: '已取名' }, naming: { status: 'done' },
+      summary: { round: 3 }, history: exact ? [{ round: 1 }] : [], timeline: [] });
   } finally {
     off();
     setState(() => ({ task: null }));
@@ -337,7 +378,9 @@ it('清空只卸载已停止且轮次匹配的自动 TID 行表，保留活跃�
     expect(rows.rows).toHaveLength(1);
     expect(matches?.length).toBeGreaterThan(0);
     const revision = getState().recordsRevision;
-    await request(backend, 'records.clear', { runId });
+    // SPEC-LOOP：真实账本只清除第一轮，活跃轮摘要和表保留到下一次清理。
+    await expect(request(backend, 'records.clear', { runId })).resolves.toEqual({ cleared: 1 });
+    await expect(request(backend, 'records.rounds', { runId })).resolves.toMatchObject([{ runId, round }]);
     expect(getState().recordsRevision).toBe(revision + 1);
     expect(getState().task?.tidMatches).toBe(matches);
     await expect(request(backend, 'tid.rows', active)).resolves.toEqual(rows);
@@ -347,7 +390,7 @@ it('清空只卸载已停止且轮次匹配的自动 TID 行表，保留活跃�
     expect(getState().task?.status).toBe('stopped');
     await request(backend, 'records.clear', { runId: 'another-run' });
     expect(getState().task?.tidMatches).toBe(matches);
-    await expect(request(backend, 'records.clear', { runId })).resolves.toEqual({ cleared: 0 });
+    await expect(request(backend, 'records.clear', {})).resolves.toEqual({ cleared: 1 });
     expect(getState().task?.tidMatches).toBeUndefined();
     await expect(request(backend, 'tid.rows', active)).resolves.toEqual({ total: 0, rows: [] });
     for (const name of ['tid.table.copy', 'tid.table.export'] as const) {

@@ -71,6 +71,8 @@ type History = OrdMap<RoundKey, Arc<RoundSnapshot>>;
 struct Version {
     epoch: u64,
     active: Option<Arc<RoundSnapshot>>,
+    // SPEC-LOOP：轮间没有活跃轮，清历史还会释放终态。只保留最近启动的运行编号用于界面清理。
+    latest_run_id: Option<Arc<str>>,
     history: Arc<History>,
     marks: OrdMap<String, RunMark>,
     timeline_id: u64,
@@ -228,6 +230,7 @@ impl RunLedger {
             {
                 return Err(LedgerError::InvalidRoundSequence);
             }
+            next.latest_run_id = Some(Arc::from(key.run_id.as_str()));
             next.marks.insert(
                 key.run_id.clone(),
                 RunMark {
@@ -449,6 +452,15 @@ impl RunLedger {
     /// 清理指定运行的历史，或在缺省时清理整个会话历史，返回实际删除键。
     /// 返回键和删除是同次提交，包含提交前归档且匹配的轮；活跃轮和手动表保持可用。
     pub fn clear_history_keys(&self, run_id: Option<&str>) -> Vec<RoundKey> {
+        self.clear_history_with_run(run_id).0
+    }
+
+    /// 清理指定运行的已结束轮次，缺省时清理全会话。返回实际删除的轮键和提交时最近启动的运行编号。
+    /// 无匹配时不更新水位。并发开轮或归档时，删除范围和编号仍来自同一次写锁内的版本。
+    pub fn clear_history_with_run(
+        &self,
+        run_id: Option<&str>,
+    ) -> (Vec<RoundKey>, Option<Arc<str>>) {
         loop {
             let snapshot = self.version.load_full();
             let before = &snapshot.history;
@@ -475,9 +487,10 @@ impl RunLedger {
                 next.history = Arc::new(retained);
                 self.publish_clear(next);
             }
+            let latest_run_id = current.latest_run_id.clone();
             drop(writer);
             drop(current);
-            return removed;
+            return (removed, latest_run_id);
         }
     }
 

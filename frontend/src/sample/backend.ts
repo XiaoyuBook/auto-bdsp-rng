@@ -747,24 +747,23 @@ export class SampleBackend implements Backend {
       case 'records.clear': {
         const before = this.rounds.length;
         const active = this.run;
-        const latestRun = active?.runId ?? this.lastStopReport?.runId;
-        let throughRound = this.rounds.filter((round) => round.runId === latestRun && (!p.runId || p.runId === latestRun)).at(-1)?.round;
-        for (const [key, table] of this.tidTables) {
-          if (p.runId && p.runId !== table.runId) continue;
-          if (active?.runId === table.runId && active.round === table.round) continue;
-          this.tidTables.delete(key);
-          if (!latestRun || latestRun === table.runId) throughRound = Math.max(throughRound ?? 0, table.round);
-        }
+        // SPEC-LOOP：按真实账本的删除范围同步摘要、时间轴、候选和行表。活跃轮仍要用于反查与停机保护。
+        const runId = p.runId ?? active?.runId ?? this.lastStopReport?.runId;
+        const keep = (item: Pick<RoundSummary, 'runId' | 'round'>) =>
+          (p.runId !== undefined && p.runId !== item.runId) || (active?.runId === item.runId && active.round === item.round);
+        let throughRound: number | undefined;
         for (const summary of this.rounds) {
-          if (p.runId && p.runId !== summary.runId) continue;
-          // The active sample round still needs its candidates for the reverse guard.
-          if (summary.runId === this.run?.runId && summary.round === this.run.round) continue;
-          this.candidates.delete(`${summary.runId}:${summary.round}`);
+          if (keep(summary)) continue;
+          const key = `${summary.runId}:${summary.round}`;
+          this.candidates.delete(key);
+          this.tidTables.delete(key);
+          if (summary.runId === runId) throughRound = Math.max(throughRound ?? 0, summary.round);
         }
-        this.rounds = this.rounds.filter((summary) => p.runId && p.runId !== summary.runId);
-        this.timeline = this.timeline.filter((item) => p.runId && p.runId !== item.runId);
-        this.emit({ type: 'records.cleared', ...(p.runId ? { runId: p.runId } : {}), ...(throughRound !== undefined ? { throughRound } : {}) });
-        return r({ cleared: before - this.rounds.length });
+        this.rounds = this.rounds.filter(keep);
+        this.timeline = this.timeline.filter(keep);
+        const cleared = before - this.rounds.length;
+        if (cleared) this.emit({ type: 'records.cleared', runId, throughRound });
+        return r({ cleared });
       }
       case 'records.copy':
       case 'records.export': {
