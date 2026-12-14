@@ -14,8 +14,8 @@ use controller_port::{
 };
 use ecs_assets::{ScriptRepository, TextDocument};
 use ecs_runtime::{
-    RuntimeClock, ScriptBundle, ScriptInput, ScriptProgress, ScriptRecorder, ScriptRunState,
-    ScriptRuntime, ScriptStatus, StickSide, compile_bundle,
+    AdapterError, GamepadSink, RuntimeClock, ScriptBundle, ScriptInput, ScriptProgress,
+    ScriptRecorder, ScriptRunState, ScriptRuntime, ScriptStatus, StickSide, compile_bundle,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -58,6 +58,30 @@ struct ScriptSession {
 struct ScriptWorker {
     cancel: CancelToken,
     commands: mpsc::Sender<Control>,
+}
+
+// SPEC-LOCK：一次 poll 可先松开到期按键再执行下一条，恢复时也会连续重发按键。
+// 每次实际输出前检查本次运行的停止信号。被抑制的抬键由真实租约在释放时统一归中。
+struct EditorGamepad<'a> {
+    cancel: &'a CancelToken,
+    pad: LeaseGamepadSink,
+}
+
+impl GamepadSink for EditorGamepad<'_> {
+    fn apply(&mut self, input: &ScriptInput) -> Result<(), AdapterError> {
+        if self.cancel.is_cancelled() {
+            return Ok(());
+        }
+        self.pad.apply(input)
+    }
+
+    fn neutral_for_pause(&mut self) -> Result<(), AdapterError> {
+        self.pad.neutral_for_pause()
+    }
+
+    fn release_after_run(&mut self, attempted: bool, neutral: bool) -> Result<(), AdapterError> {
+        self.pad.release_after_run(attempted, neutral)
+    }
 }
 
 enum Control {
@@ -302,7 +326,10 @@ impl CoreGateway {
         if let Some(ocr) = &self.ocr {
             evaluator = evaluator.with_ocr(ocr.as_ref());
         }
-        let mut sink = LeaseGamepadSink::new(lease);
+        let mut sink = EditorGamepad {
+            cancel: &cancel,
+            pad: LeaseGamepadSink::new(lease),
+        };
         let mut output = |alert, message: &str, location: &ecs_runtime::ScriptLocation| {
             self.publish_script_output(alert, message, location, None);
             Ok(())
@@ -345,6 +372,11 @@ impl CoreGateway {
                                 Err(error)
                             }
                         };
+                        // SPEC-LOCK：恢复首个按键在串口中等待时也可能停止，不能回复已恢复或继续解释。
+                        if cancel.is_cancelled() {
+                            let _ = reply.send(resume_failure("脚本已停止。"));
+                            continue;
+                        }
                         self.publish_script_state(runtime.state());
                         let wire = result.map_or_else(
                             |error| resume_failure(error.to_string()),

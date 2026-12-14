@@ -227,6 +227,61 @@ fn first_editor_key_sees_the_published_running_state() {
 }
 
 #[test]
+fn stopping_during_release_or_resume_prevents_the_next_physical_edge() {
+    // SPEC-LOCK：卡住已交给串口的 A 松开或恢复帧。停止返回后才放开写入，
+    // 同次解释器轮询中的 B 和后续恢复的按键都不能穿透，原租约仍须归中。
+    for resume in [false, true] {
+        let replay = Replay::new(None);
+        let rx = replay.core.subscribe_events();
+        let text = if resume {
+            "A DOWN\nB DOWN\nWAIT 5000"
+        } else {
+            "A 10\nB DOWN\nWAIT 5000"
+        };
+        replay.start_script(text);
+        script_state(&rx, |state| {
+            state["waitLeftMs"] == if resume { 5000 } else { 10 }
+        });
+        if resume {
+            replay.request("scripts.pause", json!({}));
+            script_state(&rx, |state| state["status"] == "paused");
+        }
+        let fence = replay.serial.reports().len();
+        let gate = replay.serial.block_next_write_completion();
+        thread::scope(|scope| {
+            let reply = resume
+                .then(|| scope.spawn(|| replay.request("scripts.resume", json!({"text":text}))));
+            if !resume {
+                replay.clock.advance_to(10);
+            }
+            assert!(gate.wait_until_entered(deadline()));
+            replay.request("scripts.stop", json!({}));
+            gate.release();
+            let receipt = reply.map(|worker| worker.join().unwrap());
+            script_state(&rx, |state| state["status"] == "idle");
+            idle(&rx);
+            let reports = replay.serial.reports();
+            let sent = &reports[fence..];
+            assert_eq!(sent.last(), Some(&SwitchReport::NEUTRAL));
+            assert_eq!(
+                sent.iter()
+                    .filter(|r| r.buttons == [SwitchButton::A])
+                    .count(),
+                usize::from(resume)
+            );
+            assert!(
+                sent.iter().all(|r| !r.buttons.contains(&SwitchButton::B)),
+                "恢复={resume}，{sent:?}"
+            );
+            if let Some(receipt) = receipt {
+                assert_eq!(receipt["ok"], false);
+            }
+            assert!(!replay.core.controller_port().output().lease_active);
+        });
+    }
+}
+
+#[test]
 fn wait_hot_edit_freezes_exact_remainder_and_restores_held_input() {
     // PySide6 tests/automation/test_easycon_pause.py → scenarioD.waitHotEdit。
     let corpus: Value = serde_json::from_str(SCRIPT_GOLDEN).unwrap();
