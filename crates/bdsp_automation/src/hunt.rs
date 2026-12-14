@@ -2862,20 +2862,12 @@ fn rng_filter(filter: &TargetFilter) -> Result<RngFilter, WorkflowFailure> {
                 .ok_or_else(|| WorkflowFailure::script(format!("未知性格：{nature}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mut characteristics = filter
-        .characteristics
-        .iter()
-        .map(|value| {
-            lexicon_index(&CHARACTERISTICS, value)
-                .ok_or_else(|| WorkflowFailure::script(format!("未知个性：{value}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    for &id in &filter.characteristic_ids {
-        if usize::from(id) >= CHARACTERISTICS.len() {
-            return Err(WorkflowFailure::script("个性索引超出范围"));
-        }
-        characteristics.push(id as u8);
-    }
+    // SPEC-21：与预检和独立表共用编号优先规则，旧名称不能扩展已选集合。
+    let characteristics = bdsp_rng::species::filter_characteristic_ids(
+        &filter.characteristic_ids,
+        &filter.characteristics,
+    )
+    .map_err(WorkflowFailure::script)?;
     Ok(RngFilter {
         shiny,
         natures,
@@ -7419,6 +7411,53 @@ mod tests {
                 h.transport.reports(),
                 [bdsp_actions::controller_port::SwitchReport::NEUTRAL]
             );
+        }
+    }
+
+    #[test]
+    fn spec21_characteristic_ids_take_priority_over_legacy_labels() {
+        // SPEC-21/32：编号为 PokeFinder 顺序，不能用页面表格的速度、特攻、特防顺序重排。
+        for id in 0..30_u16 {
+            for name in CHARACTERISTICS {
+                let filter = TargetFilter {
+                    characteristic_ids: vec![id],
+                    characteristics: vec![name.into()],
+                    ..Default::default()
+                };
+                assert_eq!(
+                    rng_filter(&filter).unwrap().characteristics,
+                    [id as u8],
+                    "{name}"
+                );
+            }
+        }
+        for (label, id) in [
+            ("喜欢跑步", 15),
+            ("冒失", 17),
+            ("有点轻浮", 18),
+            ("非常讲究", 24),
+            ("意志坚强", 25),
+            ("讨厌输", 27),
+            ("有一点点爱逞强", 28),
+            ("很爱面子", 29),
+        ] {
+            let filter = TargetFilter {
+                characteristics: vec![label.into()],
+                ..Default::default()
+            };
+            assert_eq!(rng_filter(&filter).unwrap().characteristics, [id]);
+        }
+        for (ids, label) in [
+            (vec![30], "喜欢跑步"),
+            (vec![65535], "常常打瞌睡"),
+            (vec![], "未知个性"),
+        ] {
+            let filter = TargetFilter {
+                characteristic_ids: ids,
+                characteristics: vec![label.into()],
+                ..Default::default()
+            };
+            assert!(rng_filter(&filter).is_err());
         }
     }
 }

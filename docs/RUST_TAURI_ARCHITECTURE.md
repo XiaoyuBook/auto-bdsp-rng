@@ -244,7 +244,7 @@ flowchart TD
    - 支持 40/64 次眨眼初始 Seed 求解与 7/20 次 `reidentify`。自动定点普通校正先查 `expected_advances_hint` 附近，落空时用同一批观测回退到 `0..=1_000_000`，传给排他上界接口的值为 `1_000_001`。带一只宝可梦噪声的校正沿用归档版按窗口长度搜索的规则。[普通校正入口及两种窗口](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/ui/main_window.py#L9482)
    - 内置 `MunchlaxAdvanceCounter`（每次眨眼间隔 `rangefloat(3.0, 12.0) + 0.285` 秒），支持克隆状态的非破坏性目标到达时刻预估 `estimate_target_at`（上限 `100,000` 帧防卡死）以及调度滞后诊断（`last_tick_lag / max_tick_lag`）。
 3. **实时 Adv 推算**。`project_adv(anchor, now)` 以已定位的 RNG 状态、Adv 和测量时刻为起点，按当前模式推算 `now` 的推进次数。视频帧号只定位原图。手动测种成功以新 Seed、`Adv = 0` 为基准，手动校正保留传入的 Seed 并返回匹配 Adv。实时展示读取跟踪结果，求解完成的时间不能替代测量时刻。[手动校正回归](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/c2f8a8faed46a3b3faf2b60ba91b19dbf9f46d2e/desktop/tests/capture-service.test.cjs#L185)
-4. **生成器、筛选与反推**：PokeFinder BDSP 静态/御三家/漫游/ID 生成器（`rayon` 并行分块并支持原子取消令牌）、493 物种种族值/性别比/特性表、多条件组 `TargetFilter[]`（组间 `OR`、组内 `AND`，完整保留六维能力值区间 `statMin/statMax` 与 `matchedGroups` 命中组标签）、六维能力+性格+个性反推个体值（IV Calculator），以及玫瑰公园同组传说宝可梦（三圣鸟/三圣兽/三神柱/拉帝兄妹）共享预设反查兜底。
+4. **生成器、筛选与反推**：PokeFinder BDSP 静态/御三家/漫游/ID 生成器（`rayon` 并行分块并支持原子取消令牌）、493 物种种族值/性别比/特性表、多条件组 `TargetFilter[]`（组间 `OR`、组内 `AND`，完整保留六维能力值区间 `statMin/statMax` 与 `matchedGroups` 命中组标签，自动预检、搜索和独立表共用 `species::filter_characteristic_ids`，非空编号优先于旧名称）、六维能力+性格+个性反推个体值（IV Calculator），以及玫瑰公园同组传说宝可梦（三圣鸟/三圣兽/三神柱/拉帝兄妹）共享预设反查兜底。
 5. **Delay 统计算法库**：完整实现 `fixed / last / mode / median / rolling / ema / trimmed / dense` 全部 8 种整数帧延迟策略与多候选处理策略。
 
 ---

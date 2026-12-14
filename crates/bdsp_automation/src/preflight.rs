@@ -12,7 +12,7 @@ use bdsp_config_store::{
 use bdsp_ledger::{AbilityFilter, HuntTarget, TargetFilter};
 use bdsp_rng::{
     SeedPair64,
-    species::{CHARACTERISTICS, GameVersion, NATURES, encounter},
+    species::{GameVersion, NATURES, encounter, filter_characteristic_ids},
 };
 use serde_json::Value;
 
@@ -181,6 +181,9 @@ pub fn decode_target(
         .map(|group| {
             let filter: TargetFilter = serde_json::from_value(Value::Object(group.clone()))
                 .map_err(WorkflowFailure::script)?;
+            // SPEC-21：只核对本轮真正生效的编号或名称，不能用失效的旧译名阻止有效编号。
+            filter_characteristic_ids(&filter.characteristic_ids, &filter.characteristics)
+                .map_err(WorkflowFailure::script)?;
             let min = filter.iv_min.unwrap_or([0; 6]);
             let max = filter.iv_max.unwrap_or([31; 6]);
             let stat_min = filter.stat_min.unwrap_or([None; 6]);
@@ -198,17 +201,9 @@ pub fn decode_target(
                     .flatten()
                     .any(|[low, high]| low > high)
                 || filter
-                    .characteristic_ids
-                    .iter()
-                    .any(|id| usize::from(*id) >= CHARACTERISTICS.len())
-                || filter
                     .natures
                     .iter()
                     .any(|name| !NATURES.contains(&name.trim()))
-                || filter
-                    .characteristics
-                    .iter()
-                    .any(|name| !CHARACTERISTICS.contains(&name.trim()))
                 || matches!(filter.ability, Some(AbilityFilter::Index(3..)))
             {
                 return Err(WorkflowFailure::script("目标条件包含无效索引或区间"));

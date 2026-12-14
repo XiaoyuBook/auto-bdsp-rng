@@ -97,6 +97,7 @@ interface Backend {
 
 - **组内 AND，组间 OR**：组内所有已填写的字段必须同时满足，未填写的字段表示不限；候选只要满足任意一组就算命中。
 - 字段：`shiny`（`any/star/square/either`）、`natures[]`、`characteristics[]`（个性）、`ivMin/ivMax`（个体值 IV，0–31）、`statMin/statMax`（实际能力值，1–999，`null` 表示该项不限）、`height`/`weight`（0–255，闭区间）。六项数组的顺序固定为 HP / 攻击 / 防御 / 特攻 / 特防 / 速度。
+- `characteristicIds` 非空时只按 PokeFinder 原始编号 0–29 筛选，`characteristics` 是兼容文字，不能扩大命中集合。编号为空或未提供时，按名称匹配，兼容前端既有八个旧译名。用于匹配的编号或名称无效时，自动任务在测种前拒绝，独立表在生成前拒绝。
 - 实际能力值按目标等级、努力值 0 和性格修正计算（与「个体值计算」一致）。前端用同一公式显示提示，但**是否命中以后端判断为准**。
 - `Candidate.matchedGroups`：候选命中的组序号（从 0 开始）。运行页和记录页据此标出「命中第 n 组」。
 - `round.started.summary.frozen.target`（`RoundFrozen.target`）：本轮开始时冻结的目标。运行中修改条件只影响下一轮。

@@ -1248,24 +1248,10 @@ impl StaticFilter {
             .iter()
             .map(|name| label_index(name, &NATURES))
             .collect::<Result<_, _>>()?;
-        let characteristics = if filter.characteristic_ids.is_empty() {
-            filter
-                .characteristics
-                .iter()
-                .map(|name| label_index(name, &CHARACTERISTICS))
-                .collect::<Result<_, _>>()?
-        } else {
-            filter
-                .characteristic_ids
-                .iter()
-                .map(|id| {
-                    u8::try_from(*id)
-                        .ok()
-                        .filter(|id| *id < 30)
-                        .ok_or_else(|| GatewayError::new("个性索引超出范围"))
-                })
-                .collect::<Result<_, _>>()?
-        };
+        // SPEC-21：独立表、预设和自动定点使用同一套个性编号及旧名称。
+        let characteristics =
+            species::filter_characteristic_ids(&filter.characteristic_ids, &filter.characteristics)
+                .map_err(GatewayError::new)?;
         let ability = match filter.ability {
             Some(AbilityFilter::Index(index @ 0..=2)) => Some(index),
             Some(AbilityFilter::Index(_)) => return Err(GatewayError::new("特性槽超出范围")),

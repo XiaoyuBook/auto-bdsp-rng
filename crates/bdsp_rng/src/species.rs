@@ -137,3 +137,39 @@ pub fn species_name(species: u16) -> Option<&'static str> {
         .get(usize::from(species.checked_sub(1)?))
         .copied()
 }
+
+/// 按 PokeFinder 原始编号解析个性筛选。`ids` 非空时只用编号，否则解析 `names` 中的新旧名称。
+/// 空列表表示不限。任一生效编号或名称未知时返回错误，不能退化为不限。
+pub fn filter_characteristic_ids(ids: &[u16], names: &[String]) -> Result<Vec<u8>, String> {
+    // SPEC-21/32：旧档可能残留与界面所选编号不一致的文字。静态表和自动搜索都以编号为准，
+    // 取并集会在玩家并未选择的帧撞闪。非法编号也不能回退到旧文字。
+    if !ids.is_empty() {
+        if ids
+            .iter()
+            .any(|&id| usize::from(id) >= CHARACTERISTICS.len())
+        {
+            return Err("个性索引超出范围".into());
+        }
+        return Ok(ids.iter().map(|&id| id as u8).collect());
+    }
+    names
+        .iter()
+        .map(|name| {
+            // SPEC-21：仅有名称时沿用旧客户端的八个别名。速度编号 15–19，不能按页面展示顺序编号。
+            Ok(match name.trim() {
+                "喜欢跑步" => 15,
+                "冒失" => 17,
+                "有点轻浮" => 18,
+                "非常讲究" => 24,
+                "意志坚强" => 25,
+                "讨厌输" => 27,
+                "有一点点爱逞强" => 28,
+                "很爱面子" => 29,
+                text => CHARACTERISTICS
+                    .iter()
+                    .position(|&known| known == text)
+                    .ok_or_else(|| format!("未知个性：{name}"))? as u8,
+            })
+        })
+        .collect()
+}

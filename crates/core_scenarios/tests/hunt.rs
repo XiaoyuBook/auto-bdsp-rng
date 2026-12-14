@@ -1707,3 +1707,70 @@ fn replay_transition_correction(pokemon_npc: Option<u8>) -> f64 {
     replay.shutdown();
     pressed_at - anchor.measured_at_sec
 }
+
+#[test]
+fn spec21_characteristic_ids_win_in_both_searches_and_on_the_wire() {
+    // SPEC-21/32：黄金 Seed 的 493 在 Adv 100..=102 依次为个性 26、6、26。
+    // 旧文字与界面显示的编号冲突时不能取并集，否则玩家选 0 也会在 100 帧误按 A。
+    for (group, matched) in [
+        (
+            json!({"characteristicIds":[0],"characteristics":["有一点点爱慕虚荣"]}),
+            0,
+        ),
+        (json!({"characteristicIds":[0]}), 0),
+        (
+            json!({"characteristicIds":[26],"characteristics":["非常喜欢吃东西"]}),
+            2,
+        ),
+        (json!({"characteristics":["有一点点爱慕虚荣"]}), 2),
+        (json!({"characteristics":["喜欢跑步"]}), 0),
+        (
+            json!({"characteristicIds":[26],"characteristics":["不再使用的译名"]}),
+            2,
+        ),
+    ] {
+        let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+        let setup = full_hunt_config(json!({
+            "target":{"species":493,"groups":[group]},"seedConfigId":"config_hunt_replay.json",
+            "start":"capture","range":102,"maxWait":102,"loop":{"kind":"once"},"shinyThresholdSec":0,
+            "delay":{"strategy":"fixed","base":100,"nextEstimate":100,"window":5},"scripts":{"shiny":"shiny.txt"}
+        }));
+        replay.request("hunt.saveConfig", json!({"config":setup}));
+        let saved = replay.request("hunt.getConfig", json!({}));
+        assert_eq!(saved["target"]["groups"][0], group);
+        replay.request("static.generate",json!({"query":{"seed0":"DE15C3C06E3C491D","seed1":"5679AE7823512BA9","initialAdv":100,"extraAdv":2,"offset":0,"species":493,"lead":"none","filter":group}}));
+        let table = replay.event("static.progress", |e| e["done"] == true);
+        assert_eq!(table["matched"], matched, "{group}");
+        let events = replay.core.subscribe_events();
+        replay.request("hunt.start", json!({"config":saved}));
+        replay.capture(1, &corpus());
+        replay.clock.run_live();
+        let stop = replay.event("run.stopped", |_| true);
+        let keys: Vec<_> = replay
+            .reports()
+            .into_iter()
+            .flat_map(|r| r.buttons)
+            .collect();
+        let locks: Vec<_> = events
+            .try_iter()
+            .filter(|e| e.event["type"] == "target.locked")
+            .map(|e| e.event["candidate"].clone())
+            .collect();
+        let mut expected = vec![SwitchButton::L; 3];
+        if matched != 0 {
+            expected.push(SwitchButton::A);
+        }
+        assert_eq!(keys, expected, "{group} {locks:?}");
+        if matched == 0 {
+            assert!(locks.is_empty());
+            assert_eq!(stop["report"]["code"], "noCandidate");
+        } else {
+            assert_eq!(locks.len(), 1);
+            assert_eq!(locks[0]["adv"], 100);
+            assert_eq!(locks[0]["characteristic"], "有一点点爱慕虚荣");
+            assert_eq!(locks[0]["matchedGroups"], json!([0]));
+            assert_eq!(stop["report"]["code"], "completed");
+        }
+        replay.shutdown();
+    }
+}
