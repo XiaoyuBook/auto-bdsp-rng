@@ -2046,3 +2046,82 @@ fn spec05_leading_constant_keeps_the_action_inside_the_guard() {
         1,
     );
 }
+
+#[test]
+fn spec05_cross_pass_reads_use_the_previous_tail_for_each_write() {
+    // SPEC-05/09：本轮复制的是上轮末值。独立推算写入次数，前置声明把漏声明的反例反转成重复写入。
+    let write = "_目标帧数=10\nA _目标帧数\n";
+    for count in [1, 2, 3, 4, 7] {
+        for (first, last, step) in [(1, count, 1), (count, 1, -1)] {
+            for (initial, tail) in [(1, 0), (0, 1), (0, 0), (1, 1)] {
+                for which in [first, last] {
+                    for prior in [0, 1] {
+                        let expected = prior + if which == first { initial } else { tail };
+                        let text = format!(
+                            "$g={initial}\n$h=0\nFOR $i={first} TO {last} STEP {step}\nIF $i=={which}\n$h=$g\nENDIF\n$g={tail}\nNEXT\n{}IF $h\n{write}ENDIF",
+                            write.repeat(prior)
+                        );
+                        check_guarded_injection(&text, expected);
+                    }
+                }
+            }
+        }
+    }
+    // SPEC-05：依赖可能经多条赋值传递，尾部也可能是反馈或复合写，不能沿用入口旧值。
+    for tail in ["$g=0", "$g-=1", "$g=1-$g", "$g=$h"] {
+        let text = format!(
+            "$g=1\n$h=0\nFOR $i=1 TO 2\nIF $i==2\n$h=$g\nENDIF\n{tail}\nNEXT\nIF $h\n{write}ENDIF"
+        );
+        check_guarded_injection(&text, 0);
+    }
+    for tail in [0, 1] {
+        let text = format!(
+            "$g={}\n$m=0\n$h=0\nFOR $i=1 TO 3\nIF $i==3\n$h=$m\nENDIF\n$m=$g\n$g={tail}\nNEXT\nIF $h\n{write}ENDIF",
+            1 - tail
+        );
+        check_guarded_injection(&text, tail);
+    }
+}
+
+#[test]
+fn spec05_copied_flag_may_only_reach_the_declaration_on_the_third_pass() {
+    // SPEC-05：第 1 轮写入 g，第 2 轮复制给 h，第 3 轮才首次读到。若还有第 4 轮则是重复声明。
+    for n in [2, 3, 4, 5, 9] {
+        for (initial, tail, test) in [(0, 1, "$h"), (1, 0, "$h==0")] {
+            let text = format!(
+                "$g={initial}\n$h={initial}\nFOR {n}\nIF {test}\n_目标帧数=10\nA _目标帧数\nENDIF\n$h=$g\n$g={tail}\nNEXT"
+            );
+            check_guarded_injection(&text, n - 2);
+        }
+    }
+    let text = "$g=0\n$h=0\nFOR 2147483647\nIF $h\n_目标帧数=10\nENDIF\n$h=$g\n$g=1\nNEXT";
+    assert_eq!(
+        compile_text("长区间.ecs", text)
+            .unwrap()
+            .integer_initializer("_目标帧数"),
+        None
+    );
+}
+
+#[test]
+fn spec05_short_loops_keep_the_only_write_in_place() {
+    // SPEC-05：原版这些循环均只按一次 A。保留原声明位置，验跳过、回绕、互赋、复合条件和计数器。
+    for text in [
+        "$门=0\nFOR 2\nIF $门==2\nCONTINUE\nENDIF\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF\n$门=1\nNEXT",
+        "$门=0\nFOR 2\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF\n$门+=1073741824\nNEXT",
+        "$开=0\nFOR 3\nIF $开!=1\n$开=1\nELSE\n$开=0\nENDIF\nNEXT\nIF $开\n_目标帧数=10\nA _目标帧数\nENDIF",
+        "$a=0\n$b=1\nFOR 2\nIF $a\n_目标帧数=10\nA _目标帧数\nENDIF\n$a=$b\nNEXT",
+        "$a=0\n$b=1\nFOR 2\nIF $a OR $b\n_目标帧数=10\nA _目标帧数\nENDIF\n$b=0\nNEXT",
+        "$a=1\nFOR $i=1 TO 2\nIF $i==$a\n_目标帧数=10\nA _目标帧数\nENDIF\nNEXT",
+        "$a=0\nFOR $i=1 TO 3\nIF $i==2\n$a=0\nENDIF\nIF $a\n_目标帧数=10\nA _目标帧数\nENDIF\n$a+=1\nNEXT",
+    ] {
+        check_guarded_injection(text, 1);
+    }
+    // SPEC-05：CONTINUE 的条件同样读取上轮末值，不能因此多算一次声明或把缺失当成必达。
+    for initial in [0, 1] {
+        let text = format!(
+            "$g={initial}\nFOR $i=1 TO 2\nIF $g\nCONTINUE\nENDIF\nIF $i==2\n_目标帧数=10\nA _目标帧数\nENDIF\n$g=1\nNEXT"
+        );
+        check_guarded_injection(&text, 0);
+    }
+}

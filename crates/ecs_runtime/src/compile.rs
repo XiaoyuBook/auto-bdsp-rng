@@ -434,29 +434,38 @@ impl ScriptProgram {
         let mut assignments = Vec::new();
         let mut calls = BTreeMap::new();
         for (pc, ins) in self.code.iter().enumerate().rev() {
-            // SPEC-05：反查到 FOR 末尾才知道循环后的声明依赖哪些变量。先补齐控制这些
-            // 写入的条件，否则轮末赋值会在发现下一轮还要读它之前被丢弃。
+            // SPEC-05/09：沿循环回边补齐条件和赋值右侧的传递依赖。比如第二轮才执行 h=g，
+            // 必须先知道首轮末尾改写的 g 也有关，不能用循环前的值误放缺失或重复的声明。
             if let Op::Jump(start) = ins.op
                 && start < pc
-                && ins.address.len() == 2
-                && head(&self.signatures[&ins.address]).0 == "FOR"
+                && !self.in_function(&ins.address)
             {
                 let body = &self.code[start..pc];
                 loop {
                     let before = needed.len();
-                    for item in body {
-                        if let Op::Set(key) = &item.op
-                            && needed.contains(&self.variable_key(&item.address, key.as_str()))
-                        {
-                            for depth in (4..item.address.len()).step_by(2) {
+                    // SPEC-05：CONTINUE 也可能受上轮末值控制。只追踪能跳过相关写入的跳转。
+                    let mut next_write = pc;
+                    for (offset, item) in body.iter().enumerate().rev() {
+                        let related = match &item.op {
+                            Op::Set(key)
+                                if needed
+                                    .contains(&self.variable_key(&item.address, key.as_str())) =>
+                            {
+                                next_write = start + offset;
+                                true
+                            }
+                            Op::Jump(to) => next_write < *to && next_write < pc,
+                            _ => false,
+                        };
+                        if related {
+                            for depth in (ins.address.len() + 2..=item.address.len()).step_by(2) {
                                 guards.insert(&item.address[..depth]);
                             }
                         }
                     }
                     for item in body {
                         if let Op::Read(key) = &item.op
-                            && item.address.len() % 2 == 1
-                            && guards.contains(&item.address[..item.address.len() - 1])
+                            && guards.contains(&item.address[..item.address.len() / 2 * 2])
                         {
                             needed.insert(self.variable_key(&item.address, key.as_str()));
                         }
@@ -828,6 +837,30 @@ impl ScriptProgram {
                 }
             }
         }
+        let simple = owner.len() == 2
+            && bounds.is_some()
+            && guards
+                .iter()
+                .all(|guard| head(&self.signatures[*guard]).0 == "IF");
+        // SPEC-05/09：若现有分段检查的三轮（首次、跨轮、重复写）已覆盖全程，就按每轮
+        // 实际值选择分支，不要求反馈变量单调。提前退出仍须按跳转目的地单独判定。
+        if simple
+            && count <= 3
+            && actions.iter().all(|ins| {
+                matches!(ins.op, Op::Set(_))
+                    || (matches!(ins.op, Op::Jump(_))
+                        && head(&self.signatures[&ins.address]).0 == "CONTINUE")
+            })
+        {
+            return Some(InitialBranch::Passes(
+                (0..count)
+                    .map(|at| LoopPass {
+                        index: (first + step * at) as i32,
+                        gate: None,
+                    })
+                    .collect(),
+            ));
+        }
         // SPEC-05：除常量赋值外，只推导一个每轮必经、且没有其它写入的等差变量。
         // 同名计数器只读。跳过更新或发生整数回绕后，比较边界不再能按等差数列计算。
         let mut updates = actions.iter().copied().filter(|ins| match ins.op {
@@ -862,12 +895,32 @@ impl ScriptProgram {
             i32::try_from(initial.checked_add(delta.checked_mul(count)?)?).ok()?;
             Some((key.as_str(), initial, delta, &ins.address))
         });
-        let fixed = owner.len() == 2
-            && bounds.is_some()
-            && (update.is_none() || gate.is_some())
-            && guards
+        // SPEC-05：长区间内，若右值只读取不变的入口值或无条件覆盖的常量，第二轮起复制值
+        // 就已稳定。计数器、反馈链和可被跳过的覆盖不具备此性质，不能按前三轮外推。
+        let stable_copies = || {
+            let mut sources = BTreeSet::new();
+            let mut changing = BTreeSet::new();
+            for ins in &actions {
+                let Op::Set(key) = &ins.op else { return false };
+                let Some((_, "=", rhs)) = assignment(&self.signatures[&ins.address]) else {
+                    return false;
+                };
+                if rhs.parse::<i32>().is_err() {
+                    let Ok(Expr::Read(source)) = expr::parse(rhs) else {
+                        return false;
+                    };
+                    sources.insert(source);
+                } else if ins.address.len() == owner.len() + 2 {
+                    continue;
+                }
+                changing.insert(key.as_str());
+            }
+            sources
                 .iter()
-                .all(|guard| head(&self.signatures[*guard]).0 == "IF");
+                .all(|s| Some(s.as_str()) != counter && !changing.contains(s.as_str()))
+        };
+        let copied = simple && update.is_some() && gate.is_none() && stable_copies();
+        let fixed = simple && (update.is_none() || gate.is_some() || copied);
         let gate = gate.filter(|_| fixed);
         if gate.is_some() {
             cuts.insert(count - 1);
@@ -931,8 +984,8 @@ impl ScriptProgram {
                 _ => {}
             }
         }
-        // SPEC-05：分段内计数器和等差开关的比较结果不变，第二轮起其余条件也稳定。
-        // 第三轮排除第二轮才开始的重复声明，末轮单独保留等差开关的最终值。
+        // SPEC-05：分段内计数器和等差开关的比较结果不变。常量在下一轮可见，再经一次
+        // 复制则可能到第三轮才读到，必须再检查一轮以排除重复声明。等差开关另保留末轮。
         let pass = |at| LoopPass {
             index: (first + step * at) as i32,
             gate: gate.map(|(key, initial, delta, _)| (key, (initial + delta * at) as i32)),
@@ -996,7 +1049,7 @@ impl ScriptProgram {
                 }
             }
             if fixed {
-                passes.extend((at + 1..end).take(2).map(pass));
+                passes.extend((at + 1..end).take(2 + usize::from(copied)).map(pass));
             }
             if writes && (bounds.is_none() || end - at > 1) {
                 return None;

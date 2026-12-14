@@ -62,6 +62,9 @@ fn rejects_invalid_advance_before_any_controller_input() {
         "$门=0\n$开=0\nFOR 2\nIF $门\n$开=0\nELSE\n$开=1\nENDIF\n$门=1\nNEXT\nIF $开\n_目标帧数=10\nA _目标帧数\nENDIF",
         "$$门=0\nFUNC 改(): INT\n$$门=1\nRETURN 1\nENDFUNC\n$x=NOT (1 OR 改())\nIF $$门\n_目标帧数=10\nA _目标帧数\nENDIF",
         "$$门=0\nFUNC 改(): INT\n$$门=1\nRETURN 0\nENDFUNC\n$x=NOT ($$门 OR 改())\nIF $$门 AND NOT $x\n_目标帧数=10\nA _目标帧数\nENDIF",
+        // SPEC-05：第一轮末尾改写第二轮才读的右值。要在测种前同时拦截缺失与重复的声明。
+        "$g=1\nFOR $i=1 TO 2\nIF $i==2\n$h=$g\nENDIF\n$g=0\nNEXT\nIF $h\n_目标帧数=10\nA _目标帧数\nENDIF\nB 100",
+        "$g=0\n$h=0\nFOR $i=1 TO 2\nIF $i==2\n$h=$g\nENDIF\n$g=1\nNEXT\n_目标帧数=10\nA _目标帧数\nIF $h\n_目标帧数=10\nENDIF",
         // SPEC-05：调用修改根变量后，不能再按原值判定唯一声明会执行。
         "$$门=1\nFUNC 准备\n$$门=0\nENDFUNC\nCALL 准备\nIF $$门\n_目标帧数=1\nENDIF\nB 1",
         "$门=1\nFUNC 准备\n$门-=1\nENDFUNC\nCALL 准备\nIF $门\n_目标帧数=1\nENDIF\nB 1",
@@ -104,6 +107,8 @@ fn spec05_loop_advance_reaches_the_wire_after_gateway_admission() {
         // SPEC-05：轮末开关只在下一轮生效，最后一轮的写入也可能决定循环外的声明。
         "$门=0\nFOR $i=1 TO 2\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF\n$门=1\nNEXT",
         "$门=0\nFOR $i=1 TO 2\nIF $i==0\nBREAK\nENDIF\n$门=1\nNEXT\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF",
+        // SPEC-05：第一轮把 g 写成 1，第二轮才复制给 h，实际按键不能被误拒。
+        "$g=0\n$h=0\nFOR $i=1 TO 2\nIF $i==2\n$h=$g\nENDIF\n$g=1\nNEXT\nIF $h\n_目标帧数=10\nA _目标帧数\nENDIF",
         // SPEC-05/09：右侧调用未被短路时，要按实际写入的条件变量决定能否注入。
         "$$门=0\n$x=0\nFUNC 改(): INT\n$$门=1\nRETURN 1\nENDFUNC\n$y=$x OR 改()\nIF $$门\n_目标帧数=10\nA _目标帧数\nENDIF",
         // SPEC-05：比较上一轮保留的值、赋值左子树和 IF 条件内的调用都可使第二个判断成立。
@@ -177,6 +182,12 @@ fn sync_injection_requires_real_main_script_initializers() {
             "IF 0\n$精灵切换开关 = 0\nENDIF",
             "_瞬移精灵槽位 = 1",
             ["missing", "ok"],
+        ),
+        // SPEC-09：同样的跨轮依赖也决定换队首与瞬移槽是否会接到注入值。
+        (
+            "$g=0\n$h=0\nFOR $i=1 TO 2\nIF $i==2\n$h=$g\nENDIF\n$g=1\nNEXT\nIF $h\n$精灵切换开关=0\nENDIF",
+            "$g=0\n$h=0\nFOR $i=1 TO 2\nIF $i==2\n$h=$g\nENDIF\n$g=1\nNEXT\nIF $h\n_瞬移精灵槽位=1\nENDIF",
+            ["ok", "ok"],
         ),
         // SPEC-09：推进副本会改写默认 1，撞闪副本也可能缩短 60。不能用旧值证明开关一定会执行。
         (
@@ -285,6 +296,19 @@ fn spec09_called_input_guards_are_rejected_before_the_seed_script() {
         "scripts":{"seed":"seed.txt","advance":"advance.txt","shiny":"shiny.txt"}
     }));
     for (advance, shiny, slot, missing) in [
+        // SPEC-09：两种复用槽均须在首键前拒绝上一轮末尾清零、实际跳过声明的脚本。
+        (
+            "_目标帧数=10\n$g=1\n$h=0\nFOR $i=1 TO 2\nIF $i==2\n$h=$g\nENDIF\n$g=0\nNEXT\nIF $h\n$精灵切换开关=0\nENDIF\nB 100",
+            "_瞬移精灵槽位=1\nX 1",
+            "advance",
+            "$精灵切换开关",
+        ),
+        (
+            "_目标帧数=1\n$精灵切换开关=0",
+            "$g=1\n$h=0\nFOR $i=1 TO 2\nIF $i==2\n$h=$g\nENDIF\n$g=0\nNEXT\nIF $h\n_瞬移精灵槽位=1\nENDIF\nX 1",
+            "shiny",
+            "_瞬移精灵槽位",
+        ),
         (
             "_目标帧数=100\n$$允许=1\nFUNC 准备\nIF _目标帧数 < 50\n$$允许=0\nENDIF\nENDFUNC\nCALL 准备\nIF $$允许\n$精灵切换开关=0\nENDIF\nIF $精灵切换开关\nA _目标帧数\nENDIF\nB 1",
             "_瞬移精灵槽位=1\nX 1",
