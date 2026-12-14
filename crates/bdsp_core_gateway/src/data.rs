@@ -368,17 +368,17 @@ impl CoreGateway {
             }
             "logs.settings" => Ok(self.log_settings_wire()),
             "logs.saveSettings" => self.save_log_settings(decode(payload)?),
-            "static.presets" => encode(self.presets()?),
+            "static.presets" => self.presets(None, None),
             "static.savePreset" => {
                 check_static_filters(&payload)?;
-                self.update_preset(Some(decode(payload)?), None)
+                self.presets(Some(decode(payload)?), None)
             }
             "static.deletePreset" => {
                 #[derive(Deserialize)]
                 struct Name {
                     name: String,
                 }
-                self.update_preset(None, Some(decode::<Name>(payload)?.name))
+                self.presets(None, Some(decode::<Name>(payload)?.name))
             }
             "static.generate" => {
                 #[derive(Deserialize)]
@@ -1247,7 +1247,10 @@ struct StaticPreset {
 impl StaticPreset {
     // SPEC-21/9C：读写预设都按独立表的生成规则检查公共条件和全部附加组。
     // 只验证，不用解析后的编号替换旧译名，避免保存另一项时改变原筛选。
-    fn validate_filters(&self) -> Result<(), GatewayError> {
+    fn validate(&self) -> Result<(), GatewayError> {
+        if self.name.trim().is_empty() || self.name.chars().count() > 80 || self.groups.len() > 32 {
+            return Err(GatewayError::new("预设名称或筛选组无效"));
+        }
         StaticFilter::new(&self.filter)?;
         for group in &self.groups {
             StaticFilter::new(group)?;
@@ -1575,65 +1578,71 @@ impl StaticSort {
 }
 
 impl CoreGateway {
-    fn presets(&self) -> Result<Vec<StaticPreset>, GatewayError> {
-        let value = self
+    // SPEC-21/9C：名称是覆盖和删除的唯一依据。重名时无法知道玩家选了哪项，必须保留整份原件。
+    // 已验证的条目同时保留原始对象，供写回未操作的方案。对外仍只返回现行接口字段。
+    fn read_presets(&self) -> Result<Vec<(StaticPreset, Value)>, GatewayError> {
+        let Some(value) = self
             .config
             .static_presets()
-            .map_err(GatewayError::from_error)?;
-        let Some(value) = value else {
+            .map_err(GatewayError::from_error)?
+        else {
             return Ok(Vec::new());
         };
-        // SPEC-9C：预设文件顶层仍是列表。删除另一项时也不能把损坏的条目归一化写回。
-        let damaged = |_| {
+        let damaged = || {
             GatewayError::coded(
                 "CONFIG_INVALID",
-                "定点预设格式无效，请先备份原文件后重新配置。",
+                "定点预设格式无效或名称重复，请先备份原文件后重新配置。",
             )
         };
-        if let Some(items) = value.as_array() {
-            items
-                .iter()
-                .try_for_each(check_static_filters)
-                .map_err(damaged)?;
-        }
-        // SPEC-9C：未知的生效名称仍能解码为字符串。整表写回前先拦截，保留损坏原件供备份。
-        let presets: Vec<StaticPreset> = decode(value).map_err(damaged)?;
-        for preset in &presets {
-            preset.validate_filters().map_err(damaged)?;
+        let Value::Array(items) = value else {
+            return Err(damaged());
+        };
+        let mut names = HashSet::new();
+        let mut presets = Vec::with_capacity(items.len());
+        for item in items {
+            check_static_filters(&item).map_err(|_| damaged())?;
+            let preset = StaticPreset::deserialize(&item).map_err(|_| damaged())?;
+            preset.validate().map_err(|_| damaged())?;
+            if !names.insert(preset.name.clone()) {
+                return Err(damaged());
+            }
+            presets.push((preset, item));
         }
         Ok(presets)
     }
 
-    fn update_preset(
+    fn presets(
         &self,
-        mut upsert: Option<StaticPreset>,
+        upsert: Option<StaticPreset>,
         delete: Option<String>,
     ) -> Result<Value, GatewayError> {
         let _serial = self.data.presets.lock().unwrap();
-        let mut presets = self.presets()?;
-        if let Some(preset) = upsert.as_mut() {
+        let mut entries = self.read_presets()?;
+        let writing = upsert.is_some() || delete.is_some();
+        if let Some(mut preset) = upsert {
             preset.name = preset.name.trim().to_owned();
-            if preset.name.is_empty()
-                || preset.name.chars().count() > 80
-                || preset.groups.len() > 32
+            preset.validate()?;
+            let raw = encode(&preset)?;
+            if let Some(entry) = entries
+                .iter_mut()
+                .find(|(item, _)| item.name == preset.name)
             {
-                return Err(GatewayError::new("预设名称或筛选组无效"));
-            }
-            preset.validate_filters()?;
-            if let Some(index) = presets.iter().position(|item| item.name == preset.name) {
-                presets[index] = preset.clone();
+                *entry = (preset, raw);
             } else {
-                presets.push(preset.clone());
+                entries.push((preset, raw));
             }
         }
         if let Some(name) = delete {
-            presets.retain(|item| item.name != name);
+            entries.retain(|(item, _)| item.name != name);
         }
-        let value = encode(presets)?;
-        ConfigStore::new(&self.config_dir)
-            .save_static_presets(&value)
-            .map_err(GatewayError::from_error)?;
-        Ok(value)
+        let (presets, originals): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+        let view = encode(presets)?;
+        if writing {
+            ConfigStore::new(&self.config_dir)
+                .save_static_presets(&Value::Array(originals))
+                .map_err(GatewayError::from_error)?;
+        }
+        Ok(view)
     }
 
     fn generate_static(&self, query: StaticQuery) -> Result<Value, GatewayError> {

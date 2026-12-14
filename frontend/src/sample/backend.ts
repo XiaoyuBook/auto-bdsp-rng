@@ -82,6 +82,12 @@ function filterIssue(groups: TargetFilter[], source: 'hunt' | 'static'): string 
   }
 }
 
+// SPEC-21：独立表的 32 位掩码只统计附加组，公共条件单独检查。自动定点不受此限制。
+function staticFilterIssue(filter: TargetFilter, groups: TargetFilter[] = []) {
+  if (!Array.isArray(groups) || groups.length > 32) return '独立定点表最多支持 32 组附加条件';
+  return filterIssue([filter, ...groups], 'static');
+}
+
 // SPEC-31：仅撞闪槽需要固定闪帧。未声明时由软件等待，非法声明不能静默视为零。
 function fixedFlashFrames(text?: string) {
   const rhs = text?.match(/^[ \t]*_闪帧[ \t]*=([^#\r\n]*)/m)?.[1].trim();
@@ -925,9 +931,15 @@ export class SampleBackend implements Backend {
       }
       case 'static.presets': return r(structuredClone(this.presets));
       case 'static.savePreset': {
-        const issue = filterIssue([p.filter, ...(p.groups ?? [])], 'static');
+        // SPEC-21/9C：桌面按去除首尾空白的名称原位替换，不得在样例中追加同名方案。
+        const name = typeof p.name === 'string' ? p.name.trim() : '';
+        if (!name || [...name].length > 80) throw new Error('预设名称无效');
+        const issue = staticFilterIssue(p.filter, p.groups);
         if (issue) throw new Error(issue);
-        this.presets = [...this.presets.filter((preset) => preset.name !== p.name), structuredClone(p as Commands['static.savePreset']['req'])];
+        const entry = structuredClone({ ...p, name } as Commands['static.savePreset']['req']);
+        const index = this.presets.findIndex((preset) => preset.name === name);
+        if (index < 0) this.presets.push(entry);
+        else this.presets[index] = entry;
         return r(structuredClone(this.presets));
       }
       case 'static.deletePreset':
@@ -1564,7 +1576,7 @@ export class SampleBackend implements Backend {
     if (!isObject(q) || (q.profile !== undefined && (!isObject(q.profile) || isObject(q.profile.version)))) {
       throw new Error('定点查询或档案格式无效。');
     }
-    const issue = filterIssue([q.filter, ...(q.groups ?? [])], 'static');
+    const issue = staticFilterIssue(q.filter, q.groups);
     if (issue) throw new Error(issue);
     const jobId = 'J' + rid();
     const profile: AppliedStaticProfile = { version: q.profile?.version ?? 'BD', tid: q.profile?.tid ?? 12345, sid: q.profile?.sid ?? 54321, pid: q.pid?.toUpperCase() };

@@ -217,3 +217,23 @@ it('样例保留旧个性原文，显式编号优先且不改变独立表性格�
   const preset = { name: '合法', filter: { characteristics: filter.characteristics }, groups: [byId] };
   expect(await backend.request('static.savePreset', preset)).toEqual([preset]);
 });
+
+// SPEC-21：独立表附加组用 32 位匹配掩码。保留原顺序替换同名项，不改变普通与托管的组数规则。
+it('独立表方案名称和附加组遵循网关的保存与生成边界', async () => {
+  const backend = new SampleBackend();
+  const groups = Array.from({ length: 32 }, () => ({}));
+  const first = { name: '名'.repeat(80), filter: {}, groups };
+  const second = { name: '第二项', filter: { natures: ['胆小'] } };
+  const query = { species: 493, seed0: '1', seed1: '2', initialAdv: 0, extraAdv: 0, offset: 0, lead: 'none' as const, filter: {} };
+  expect(await backend.request('static.generate', { query: { ...query, groups } })).toBeTruthy();
+  await backend.request('static.savePreset', first);
+  await backend.request('static.savePreset', second);
+  const edited = { ...first, filter: { natures: ['固执'] } };
+  expect.soft(await backend.request('static.savePreset', { ...edited, name: ` ${first.name} ` })).toEqual([edited, second]);
+  const tooMany = [...groups, {}];
+  await expect.soft(backend.request('static.generate', { query: { ...query, groups: tooMany } })).rejects.toThrow('组');
+  for (const invalid of [{ ...first, groups: tooMany }, { ...first, name: ' ' }, { ...first, name: '名'.repeat(81) }]) {
+    await expect.soft(backend.request('static.savePreset', invalid)).rejects.toThrow();
+  }
+  expect(await backend.request('static.presets', {})).toEqual([edited, second]);
+});

@@ -1817,3 +1817,75 @@ fn named_static_filters_reject_tuples_in_queries_and_persisted_presets() {
     }
     assert!(invalid.is_empty(), "误收位置数组：{invalid:?}");
 }
+
+#[test]
+fn spec9c_preset_updates_require_an_unambiguous_valid_list() {
+    // SPEC-21/9C：按名称只操作一个方案。重名会一次删除两项，旧档也必须满足原有的名称和组数条件。
+    let dir = tempfile::tempdir().unwrap();
+    let g = gateway(dir.path());
+    let file = dir.path().join("automation/static-presets.json");
+    let valid = json!({"name":"可用","filter":{}});
+    let limit = json!({"name":"名".repeat(80),"filter":{},"groups":vec![json!({});32]});
+    g.request("static.savePreset", valid.clone()).unwrap();
+    g.request("static.savePreset", limit.clone()).unwrap();
+    assert_eq!(
+        g.request("static.presets", json!({})).unwrap(),
+        json!([valid, limit])
+    );
+    let mut missed = Vec::new();
+    for (case, bad) in [
+        ("重名", json!({"name":"可用","filter":{"shiny":"star"}})),
+        ("空名", json!({"name":"  ","filter":{}})),
+        ("长名", json!({"name":"名".repeat(81),"filter":{}})),
+        (
+            "组数",
+            json!({"name":"另一项","filter":{},"groups":vec![json!({});33]}),
+        ),
+    ] {
+        let data = serde_json::to_vec(&json!([valid, bad])).unwrap();
+        for (cmd, payload) in [
+            ("static.presets", json!({})),
+            ("static.savePreset", limit.clone()),
+            ("static.deletePreset", json!({"name":"可用"})),
+        ] {
+            fs::write(&file, &data).unwrap();
+            let result = g.request(cmd, payload);
+            let after = fs::read(&file).unwrap();
+            if !result.is_err_and(|e| {
+                e.code.as_deref() == Some("CONFIG_INVALID") && e.message.contains("备份")
+            }) || after != data
+            {
+                let rows: Value = serde_json::from_slice(&after).unwrap();
+                missed.push((case, cmd, rows.as_array().unwrap().len()));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "漏拦或改写后的方案数 {missed:?}");
+}
+
+#[test]
+fn spec9c_editing_one_preset_preserves_other_raw_filters() {
+    // SPEC-9C：旧客户端只能解析自己认识的字段，增删其它方案时不能丢弃未操作条目的扩展。
+    let dir = tempfile::tempdir().unwrap();
+    let g = gateway(dir.path());
+    let file = dir.path().join("automation/static-presets.json");
+    let saved = json!({"name":"保留","filter":{"ability":1,"扩展":1},"groups":[{"体型标记":"旧"}],"备注":"旧"});
+    let view = json!({"name":"保留","filter":{"ability":1},"groups":[{}]});
+    let other = json!({"name":"可改","filter":{}});
+    g.request("static.savePreset", other.clone()).unwrap();
+    fs::write(&file, serde_json::to_vec(&json!([saved, other])).unwrap()).unwrap();
+    for (cmd, payload) in [
+        (
+            "static.savePreset",
+            json!({"name":"可改","filter":{"ability":0}}),
+        ),
+        ("static.savePreset", json!({"name":"新增","filter":{}})),
+        ("static.deletePreset", json!({"name":"可改"})),
+    ] {
+        let wire = g.request(cmd, payload).unwrap();
+        let disk: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(wire[0], view);
+        assert_eq!(disk[0], saved, "{cmd}");
+        assert_eq!(g.request("static.presets", json!({})).unwrap(), wire);
+    }
+}
