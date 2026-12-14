@@ -142,7 +142,7 @@ PAD-01 在当晚多次复现，12 月 8 日 00:07 玩家确认修复版实机通
 
 **修复验收。** 上述回放应读到两段文字并返回 4.000 秒。首段始终缺失时，脚本结束后满 30 秒才超时，在此例中为第 50 秒。另测首段在脚本运行中出现的情况，第二段的 30 秒从首次识别首段时起算，跨过脚本结束时刻也继续沿用这个起点。
 
-**2026-12-09 代码修复与离线回归（待实机复测）。** 在[普通定点并发监看](../crates/bdsp_automation/src/hunt.rs#L2328)与[脚本结束通知](../crates/bdsp_automation/src/hunt.rs#L2370)中接入显式截止时间[计时器接口](../crates/bdsp_actions/src/timing.rs#L216)：撞闪脚本启动即并发识别画面；首段在脚本结束前未出现时，待脚本结束时刻起再给 30 秒；一旦识别到首段，立即以首段识别时刻起给第二段 30 秒，跨过脚本结束时刻不重置。修复前 0–20 s 脚本 + 35/39 s 对话反例在第 30 秒超时返回 `None`；修复后可控时钟回放（[双起点超时回归](../crates/bdsp_automation/src/hunt.rs#L5390)）完整覆盖 35/39 s 测得 `4.000 s`、首段缺失 50 s 超时，以及 15 s 出现首段后 44 s 成功与 46 s 在 45 s 超时，**待实机复测（HW-08）**。
+**2026-12-09 代码修复与离线回归（待实机复测）。** 在[普通定点并发监看](../crates/bdsp_automation/src/hunt.rs#L2328)与[脚本结束通知](../crates/bdsp_automation/src/hunt.rs#L2370)中接入显式截止时间[计时器接口](../crates/bdsp_actions/src/timing.rs#L216)：撞闪脚本启动即并发识别画面；首段在脚本结束前未出现时，待脚本结束时刻起再给 30 秒；一旦识别到首段，立即以首段识别时刻起给第二段 30 秒，跨过脚本结束时刻不重置。修复前 0–20 s 脚本 + 35/39 s 对话反例在第 30 秒超时返回 `None`；修复后可控时钟回放（[双起点超时回归](../crates/bdsp_automation/src/hunt.rs#L5392)）完整覆盖 35/39 s 测得 `4.000 s`、首段缺失 50 s 超时，以及 15 s 出现首段后 44 s 成功与 46 s 在 45 s 超时，**待实机复测（HW-08）**。
 
 <a id="seed-match-threshold"></a>
 
@@ -162,13 +162,13 @@ PAD-01 在当晚多次复现，12 月 8 日 00:07 玩家确认修复版实机通
 
 1. **普通与过场 Seed 配置编辑隔离（SPEC-03）**：分离 `hunt.seed` 与 `hunt.transition` 编辑与保存回写域，直接编辑与预检「去补齐」均只回写对应字段；离线回归见[编辑隔离与重开](../frontend/src/pages/hunt-review.test.ts#L548)。
 2. **过场配置显式选择（SPEC-03）**：未选时显示「请选择过场配置」，仅在过场脚本与正预留同时启用时要求有效配置，覆盖 0/1/多份与失效配置；离线回归见[过场启用与配置显式选择](../frontend/src/pages/hunt-review.test.ts#L698)。
-3. **恢复原版六槽同步机制（SPEC-09）**：普通定点复用六槽，换队首向 `advance` 副本注入 `$精灵切换开关=1`（成功后翻转）、`481`/`488` 开启同步时向 `shiny` 副本注入 `_瞬移精灵槽位`（`1`/`2`）、仅体型筛选时查另一张表，历史 `sync_switch`/`sync_shiny` 安全忽略；离线回归见[六槽同步端到端回放](../crates/core_scenarios/tests/hunt.rs#L527)、[队首切换提交](../crates/bdsp_automation/src/hunt.rs#L3558)、[瞬移槽注入](../crates/bdsp_automation/src/hunt.rs#L3900)、[体型双表](../crates/bdsp_automation/src/hunt.rs#L4675)、[前端六槽预检](../frontend/src/pages/hunt-review.test.ts#L709)，**待实机复测（HW-07）**。
+3. **恢复原版六槽同步机制（SPEC-09）**：普通定点复用六槽，换队首向 `advance` 副本注入 `$精灵切换开关=1`（成功后翻转）、`481`/`488` 开启同步时向 `shiny` 副本注入 `_瞬移精灵槽位`（`1`/`2`）、仅体型筛选时查另一张表，历史 `sync_switch`/`sync_shiny` 安全忽略；离线回归见[六槽同步端到端回放](../crates/core_scenarios/tests/hunt.rs#L527)、[队首切换提交](../crates/bdsp_automation/src/hunt.rs#L3560)、[瞬移槽注入](../crates/bdsp_automation/src/hunt.rs#L3902)、[体型双表](../crates/bdsp_automation/src/hunt.rs#L4677)、[前端六槽预检](../frontend/src/pages/hunt-review.test.ts#L709)，**待实机复测（HW-07）**。
 4. **过帧槽 `_目标帧数` 预检拦截（SPEC-05）**：当时允许留空，2026-12-14 起按 HW-04 的最大等待边界验收。选定文件后发键前校验存在、可编译及 `_目标帧数` 声明；离线回归见[过帧槽预检](../crates/bdsp_automation/tests/spec_hunt_flow.rs#L267)、[零输入拦截回放](../crates/core_scenarios/tests/hunt.rs#L30)和[等待边界回放](../crates/core_scenarios/tests/hunt.rs#L53)，**待实机复测（HW-04）**。
 5. **全入口眼睛模板与识别框尺寸校验（SPEC-15）**：手动采集、试测与自动预检（含启用过场模板）发键前统一校验模板宽高不超过识别框且识别框在画面内；离线回归见[手动与试测尺寸边界](../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs#L622)、[自动预检尺寸边界](../crates/bdsp_automation/tests/spec_hunt_flow.rs#L314)，**待实机复测（HW-12）**。
 6. **关闭判闪与未识别记为「未判定／待人工核对」（SPEC-12）**：仅明确未闪才记 `notShiny`，关闭判闪（阈值 0 且无反查）或识别失败均记 `unknown`；离线回归见[各轮次策略未判定回放](../crates/core_scenarios/tests/hunt.rs#L567)、[前端历史展示](../frontend/src/pages/hunt-review.test.ts#L761)，**待实机复测（HW-08）**。
-7. **无关损坏 `.IL` 标签隔离（SPEC-30）**：损坏 `.IL` 在打包时记入 `label_errors`，仅在主脚本或其 `IMPORT` 实际引用时编译报错，不阻断 `取名.txt` 等纯按键脚本；离线回归见[无关与引用损坏标签](../crates/ecs_runtime/tests/script.rs#L692)。
+7. **无关损坏 `.IL` 标签隔离（SPEC-30）**：损坏 `.IL` 在打包时记入 `label_errors`，仅在主脚本或其 `IMPORT` 实际引用时编译报错，不阻断 `取名.txt` 等纯按键脚本；离线回归见[无关与引用损坏标签](../crates/ecs_runtime/tests/script.rs#L726)。
 8. **时间延迟（Time Delay）非负有限约束统一（SPEC-15）**：编辑器输入与后端保存均限制为非负有限秒数（保留小数精度，保留 `timelineNpc = -1` 历史哨兵）；离线回归见[配置存储非负延迟](../crates/bdsp_config_store/tests/migration.rs#L198)、[编辑器非负约束](../frontend/src/pages/hunt-review.test.ts#L784)。
-9. **临近目标动态缩短 `_闪帧`（SPEC-31，定案对齐原版）**：当撞闪脚本声明正 `_闪帧` 且 `6 <= remaining < _闪帧` 时，按原版 `FINAL_ADJUST` 将执行副本 `_闪帧` 设为 `remaining - 1`、内存 `Adv + 1` 并立即运行；`< 6` 判错过交由 `SPEC-07` 顺延；离线回归见[`spec31_original_final_adjust_and_fixed_wait_boundaries`](../crates/bdsp_automation/src/hunt.rs#L3656)，**待实机复测（HW-03）**。
+9. **临近目标动态缩短 `_闪帧`（SPEC-31，定案对齐原版）**：当撞闪脚本声明正 `_闪帧` 且 `6 <= remaining < _闪帧` 时，按原版 `FINAL_ADJUST` 将执行副本 `_闪帧` 设为 `remaining - 1`、内存 `Adv + 1` 并立即运行；`< 6` 判错过交由 `SPEC-07` 顺延；离线回归见[`spec31_original_final_adjust_and_fixed_wait_boundaries`](../crates/bdsp_automation/src/hunt.rs#L3658)，**待实机复测（HW-03）**。
 10. **自动定点玩家版本与 TID／SID 档案（SPEC-32，定案对齐原版）**：新增 `profile`（`BD`/`SP`/`BDSP` 与 16 位 `TID`/`SID`，历史缺省默认 `BDSP / 12345 / 54321`），启动冻结、预检拦截版本独占冲突、搜索与反查共用；离线回归见[档案迁移与越界校验](../crates/bdsp_config_store/tests/migration.rs#L113)、[版本独占拦截与冻结搜索](../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs#L454)、[前端档案编辑与版本预检](../frontend/src/pages/hunt-review.test.ts#L811)，**待实机复测（HW-07）**。
 
 <a id="behavior-hardware-checklist"></a>

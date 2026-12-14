@@ -248,6 +248,9 @@ impl ScriptProgram {
             needed.extend(reads.clone());
             assignments.push((pc, ins, reads));
         }
+        // SPEC-05：循环计数和日志变量不消耗参数写入次数。只保留反查到的声明及其依赖，
+        // 跳转仍按实际顺序单独处理，声明后的 BREAK 也能阻止下一轮再次写入。
+        let relevant = assignments.iter().map(|(pc, _, _)| *pc).collect();
         let mut vars: BTreeMap<_, Initial> = BTreeMap::new();
         let mut choices = BTreeMap::new();
         let mut loop_writes = BTreeMap::new();
@@ -281,6 +284,7 @@ impl ScriptProgram {
                         owner,
                         &vars,
                         repeated.and_then(|outer| loop_writes.get(outer)),
+                        &relevant,
                     )?;
                     // SPEC-05：多轮条件可能读到上一轮末尾的赋值。只在条件读到这些变量时丢弃
                     // 常量推断，不改外部实际值，避免 CONTINUE 跳过的赋值仍能改变循环后的分母。
@@ -399,27 +403,45 @@ impl ScriptProgram {
     // SPEC-05：循环可能运行多轮，却只有一轮真正写入参数。只跟踪赋值和本层跳转，
     // 按只读计数器与常量的比较边界分段。同一段控制流相同，不按玩家的循环次数展开。
     // 可变条件或多轮都写时退回原有的循环依赖检查，不能拿第一次写入证明整段可执行。
-    fn single_write_pass(&self, owner: &[usize], bounds: Option<[i64; 3]>) -> Option<i32> {
+    fn single_write_pass(
+        &self,
+        owner: &[usize],
+        bounds: Option<[i64; 3]>,
+        relevant: &BTreeSet<usize>,
+    ) -> Option<i32> {
         let counter = bounds
             .and_then(|_| loop_counter(head(&self.signatures[owner]).1))
             .map(|(key, _)| key);
         let [first, last, step] = bounds.unwrap_or([0, 0, 1]);
         let count = (last - first) / step + 1;
         let mut cuts = BTreeSet::from([0, count]);
-        let mut actions = Vec::new();
         let start = self.positions[&(owner.to_vec(), 0)];
-        for ins in self.code[start..]
+        let body = self
+            .code
             .iter()
-            .take_while(|i| i.address.starts_with(owner))
-        {
-            if ins.address.len() <= owner.len() {
-                continue;
+            .enumerate()
+            .skip(start)
+            .take_while(|(_, ins)| ins.address.starts_with(owner));
+        let mut actions = Vec::new();
+        let mut guards = BTreeSet::new();
+        for (pc, ins) in body.clone() {
+            if ins.address.len() > owner.len()
+                && (relevant.contains(&pc)
+                    || matches!(ins.op, Op::Jump(to) if self.code[to].address == owner))
+            {
+                actions.push(ins);
+                for depth in (owner.len() + 2..ins.address.len()).step_by(2) {
+                    guards.insert(&ins.address[..depth]);
+                }
             }
+        }
+        for (_, ins) in body {
             match &ins.op {
-                Op::Set(_) => actions.push(ins),
-                Op::Jump(to) if self.code[*to].address == owner => actions.push(ins),
-                // IF、ELIF 的条件地址比语句多一级。只接受字面条件和计数器的直接比较。
-                Op::Branch { .. } if ins.address.len() % 2 == 1 => {
+                // SPEC-05：只为控制相关写入或跳转的 IF、ELIF 分段，忽略单独更新统计的分支。
+                Op::Branch { .. }
+                    if ins.address.len() % 2 == 1
+                        && guards.contains(&ins.address[..ins.address.len() - 1]) =>
+                {
                     let index = |e: &Expr| matches!(e, Expr::Read(k) if Some(k.as_str())==counter);
                     let value = match expr::parse(self.signatures.get(&ins.address)?).ok()? {
                         Expr::Value(_) => continue,
@@ -474,7 +496,7 @@ impl ScriptProgram {
                     if head(&self.signatures[guard]).0 != "IF" {
                         return None;
                     }
-                    match self.initial_branch(guard, &inputs, None)? {
+                    match self.initial_branch(guard, &inputs, None, relevant)? {
                         InitialBranch::Selected(arm) if arm == ins.address[depth] => {}
                         InitialBranch::Selected(_) | InitialBranch::Skipped => continue 'action,
                         _ => return None,
@@ -509,6 +531,7 @@ impl ScriptProgram {
         owner: &[usize],
         vars: &BTreeMap<(bool, &str), Initial>,
         changing: Option<&BTreeSet<(bool, &str)>>,
+        relevant: &BTreeSet<usize>,
     ) -> Option<InitialBranch> {
         use InitialBranch::{Dynamic, Repeated, Selected, Single, Skipped};
         let evaluate =
@@ -533,10 +556,14 @@ impl ScriptProgram {
             // SPEC-05：先确认实际进入循环。空范围、未知条件即使有 BREAK 也不能证明声明执行过。
             "WHILE" => match evaluate(test)?.truth() {
                 Some(false) => Skipped,
-                Some(true) => self.single_write_pass(owner, None).map_or(Dynamic, Single),
+                Some(true) => self
+                    .single_write_pass(owner, None, relevant)
+                    .map_or(Dynamic, Single),
                 _ => Dynamic,
             },
-            "FOR" if test.is_empty() => self.single_write_pass(owner, None).map_or(Dynamic, Single),
+            "FOR" if test.is_empty() => self
+                .single_write_pass(owner, None, relevant)
+                .map_or(Dynamic, Single),
             "FOR" => {
                 // SPEC-05：与 LoopTest 一样包含终点，支持负步长。多次循环只检查条件分界。
                 let (first, last, step) =
@@ -557,7 +584,7 @@ impl ScriptProgram {
                 if !within(first) {
                     Skipped
                 } else if within(first + step) {
-                    self.single_write_pass(owner, Some(bounds))
+                    self.single_write_pass(owner, Some(bounds), relevant)
                         .map_or(Repeated, Single)
                 } else {
                     Single(first as i32)

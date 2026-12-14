@@ -3378,6 +3378,8 @@ mod tests {
             "FOR 2\n_目标帧数=10\nA _目标帧数\nBREAK\nNEXT",
             "WHILE 1\n_目标帧数=10\nBREAK\nEND\nA _目标帧数",
             "FOR $i=1 TO 2\nIF $i==2\n_目标帧数=10\nA _目标帧数\nENDIF\nNEXT",
+            // SPEC-05：另一轮只写统计变量，不能消耗执行副本中的唯一推进量声明。
+            "FOR $i=1 TO 2\nIF $i==2\n_目标帧数=10\nA _目标帧数\nELSE\n$计数=0\nENDIF\nNEXT",
             "$x=0\n$y=1\nFOR 2\n$x=$y\nNEXT\nIF $x\n_目标帧数=10\nA _目标帧数\nENDIF",
             "$x=0\nFOR $i=1 TO 2\nIF $i==1\nCONTINUE\nENDIF\n$x=1\nNEXT\nIF $x\n_目标帧数=10\nA _目标帧数\nENDIF",
             "$x=0\nFOR $i=1 TO 2\nIF $i==2\nBREAK\nENDIF\n$x=1\nNEXT\nIF $x\n_目标帧数=10\nA _目标帧数\nENDIF",

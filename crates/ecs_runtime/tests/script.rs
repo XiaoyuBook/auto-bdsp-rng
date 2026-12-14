@@ -410,6 +410,40 @@ fn counted_guards_admit_exactly_one_real_parameter_write() {
 }
 
 #[test]
+fn unrelated_loop_writes_do_not_count_as_parameter_writes() {
+    // SPEC-05：原版在实际命中的那轮替换推进量。记录次数、另一分支的赋值与无关条件都不消耗声明。
+    // 独立枚举实际轮次，既核对零次与多次的拒绝，也核对执行副本按 A 的真实时长。
+    for (first, last, step) in [(1, 3, 1), (3, 1, -1), (-1, 1, 1), (0, 4, 2)] {
+        for index in [first, first + step, last, last + step] {
+            for (before, other, after) in [
+                ("$计数+=1", "", ""),
+                ("", "ELSE\n$计数=0", ""),
+                ("", "", "$计数+=1"),
+                ("$计数=$i", "", "IF $计数\n$记录+=1\nENDIF"),
+            ] {
+                for (op, once) in [("==", index != last + step), ("!=", false)] {
+                    let text = format!(
+                        "$计数=0\n$记录=0\nFOR $i={first} TO {last} STEP {step}\n{before}\nIF $i {op} {index}\n_目标帧数=10\nA _目标帧数\n{other}\nENDIF\n{after}\nNEXT"
+                    );
+                    let mut program = compile_text("计数.ecs", &text).unwrap();
+                    let admitted = program.integer_initializer("_目标帧数").is_some();
+                    program.replace_entry_integer("_目标帧数", 37);
+                    let (events, clock, mut pad, mut labels, _) = fixtures();
+                    let mut runtime =
+                        ScriptRuntime::new("计数", program, clock.clone(), &mut pad, &mut labels);
+                    let applied = drain(&mut runtime, &clock).is_ok()
+                        && events
+                            .borrow()
+                            .contains(&Event::Input(37, button("A", false)));
+                    assert_eq!(applied, once, "{text}");
+                    assert_eq!(admitted, once, "{text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_counted_guard_sees_the_iteration_variable_and_not_the_outer_value() {
     // SPEC-05/30：独立枚举 64 组，既查漏放也查误拒。自动副本成功退出仍须核实 A 的实际时长。
     for outer in -1..=2 {
