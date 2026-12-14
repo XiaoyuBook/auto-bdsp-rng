@@ -2040,6 +2040,17 @@ fn spec05_leading_constant_keeps_the_action_inside_the_guard() {
     ] {
         check_guarded_injection(&format!("_目标帧数=10\n{condition}\nA _目标帧数\nENDIF"), 1);
     }
+    // SPEC-05：复杂跳转、长循环复制和函数副作用可能让预检无法证明声明只执行一次。
+    // 只前移常量声明，保留条件、变量改写与按键的次序，直接核对注入后的完整输入。
+    for body in [
+        "$$门=0\n$y=0\nFUNC 改(): INT\n$$门=1\nRETURN 1\nENDFUNC\nIF $y\n$x=1\nELIF 改()\n$x=2\nENDIF\nIF $$门\nA _目标帧数\nENDIF",
+        "$a=0\n$b=1\nFOR $i=1 TO 2\n$a=$b\nIF $a\nA _目标帧数\nENDIF\nBREAK\nNEXT",
+        "$a=0\n$b=1\n$门=0\nFOR $i=1 TO 4\n$a=$b\nIF $a\n$门=1\nELSE\n$门=0\nENDIF\n$b=$a\nNEXT\nIF $门\nA _目标帧数\nENDIF",
+        "$g=0\nFOR $i=1 TO 4\n$g=$i\nIF $g==1\nA _目标帧数\nENDIF\nNEXT",
+        "FUNC f(): INT\nRETURN 0\nENDFUNC\n$v=(1 AND f()) OR 1\nIF $v\nA _目标帧数\nENDIF",
+    ] {
+        check_guarded_injection(&format!("_目标帧数=10\n{body}"), 1);
+    }
     // SPEC-05：第二轮末尾可能回绕，前移声明时仍只在第二轮按键，不能把动作提到循环之前。
     check_guarded_injection(
         "_目标帧数=10\n$门=0\n$开=0\nFOR $i=1 TO 2\nIF $门\nA _目标帧数\nENDIF\n$门+=1073741824\nNEXT",
