@@ -588,7 +588,8 @@ impl CoreGateway {
                 "window".into(),
                 json!(if index < 2 { "main" } else { "pad" }),
             ),
-            ("shortcut".into(), json!(index % 2 != 0)),
+            // 每个窗口占两个计数槽，奇数槽记录关闭快捷键。
+            ("shortcut".into(), json!(!index.is_multiple_of(2))),
             ("count".into(), json!(count)),
         ]);
         self.logs.publish(entry);

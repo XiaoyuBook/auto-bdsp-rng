@@ -821,7 +821,7 @@ fn removed_amiibo_command_reports_unsupported_at_source() {
         for statement in [
             format!("{keyword} 0"),
             format!("{keyword}\t15 # 旧脚本"),
-            format!("{keyword}"),
+            keyword.to_owned(),
             format!("{keyword}(0)"),
             format!("CALL {keyword} 0"),
             format!("_x = {keyword}(0)"),

@@ -130,12 +130,15 @@ struct Lag {
     ready_us: Option<u64>,
 }
 
+// 记录阶段、事件码、轮次和玩家可见说明，供回放比较失败顺序。
+type ReplayLog = (Phase, &'static str, Option<RoundKey>, String);
+
 struct Events<'a> {
     replay: &'a Replay,
     mock: &'a MockEasyConTransport,
     lag: &'a Lag,
     fail_keepalive_at: Option<u32>,
-    logs: Mutex<Vec<(Phase, &'static str, Option<RoundKey>, String)>>,
+    logs: Mutex<Vec<ReplayLog>>,
     zoom: &'a AtomicUsize,
     zoom_at_capture: Mutex<Vec<usize>>,
     observed: Mutex<Vec<WorkflowEvent>>,
@@ -681,7 +684,7 @@ fn desktop_clock_keeps_submillisecond_time_on_the_video_origin() {
         let us = VideoClock.now_us();
         let after = bdsp_actions::video_hub::monotonic_ms();
         assert!((before..=after).contains(&(us / 1000)));
-        fine |= us % 1000 != 0;
+        fine |= !us.is_multiple_of(1000);
     }
     assert!(fine, "生产时钟丢失了所有毫秒以下读数");
 }

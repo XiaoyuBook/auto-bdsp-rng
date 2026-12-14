@@ -490,7 +490,8 @@ fn mode_buckets_append_independently_and_ignore_runtime_history_lifecycle() {
         store.mode_samples(487, "hunt").last().unwrap().candidates,
         [111]
     );
-    assert_eq!(store.mode_samples(487, "bdsp-starter").is_empty(), true);
+    // SPEC-09：普通定点样本不能出现在同一物种的托管样本里。
+    assert!(store.mode_samples(487, "bdsp-starter").is_empty());
     assert_eq!(
         store
             .append(487, "bdsp-starter", vec![92], None, false)

@@ -1868,13 +1868,13 @@ impl HuntRound<'_, '_, '_> {
                                 unreachable.push(result.retained.len());
                             }
                             result.retained.push(row);
-                        } else if due.is_some() {
-                            if let Some(slot) = unreachable
+                        } else if due.is_some()
+                            // SPEC-21：只有可达行才能占用展示名额，保留原锁定行优先于最后一行。
+                            && let Some(slot) = unreachable
                                 .pop()
                                 .or_else(|| picked.then_some(MAX_CANDIDATES - 1))
-                            {
-                                result.retained[slot] = row;
-                            }
+                        {
+                            result.retained[slot] = row;
                         }
                     }
                 }
@@ -4497,7 +4497,9 @@ mod tests {
         let mut state = SEED;
         let narrows = |range: Option<[u8; 2]>| range.is_some_and(|[lo, hi]| lo > 0 || hi < u8::MAX);
 
-        let mut cases: Vec<Vec<(Option<[u8; 2]>, Option<[u8; 2]>)>> = vec![
+        // SPEC-09：每个筛选组包含可选的身高、体重闭区间。
+        type SizePair = (Option<[u8; 2]>, Option<[u8; 2]>);
+        let mut cases: Vec<Vec<SizePair>> = vec![
             vec![(Some([0, 255]), None)],
             vec![(None, Some([0, 255]))],
             vec![(Some([0, 255]), Some([0, 255]))],
@@ -5020,7 +5022,7 @@ mod tests {
             )
             .unwrap()
             .remove(0);
-            let candidate = candidate_row(
+            candidate_row(
                 &row,
                 1,
                 "测试",
@@ -5028,8 +5030,7 @@ mod tests {
                 CandidateSource::Normal,
                 Some(true),
                 true,
-            );
-            candidate
+            )
         };
         let mut stale = Selection {
             candidate: candidate.clone(),
@@ -6223,7 +6224,7 @@ mod tests {
             let dialogs = Arc::new(AtomicUsize::new(0));
             let ocr_calls = dialogs.clone();
             let engine: Arc<dyn OcrEngine> = Arc::new(MockOcrEngine::new(move |_, _| {
-                let text = if ocr_calls.fetch_add(1, Ordering::Relaxed) % 2 == 0 {
+                let text = if ocr_calls.fetch_add(1, Ordering::Relaxed).is_multiple_of(2) {
                     "出现了！"
                 } else {
                     "去吧"

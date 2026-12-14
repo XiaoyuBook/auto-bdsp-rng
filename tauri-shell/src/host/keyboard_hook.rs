@@ -1976,7 +1976,9 @@ mod tests {
             // SPEC-30: 首次操作前的静默不录入，原生键盘与页面按键之间的间隔照常保留。
             assert_eq!(
                 lines,
-                ["A DOWN", "WAIT 10", "B DOWN", "WAIT 10", "A UP", "WAIT 10", "B UP"]
+                [
+                    "A DOWN", "WAIT 10", "B DOWN", "WAIT 10", "A UP", "WAIT 10", "B UP"
+                ]
             );
             let reports = transport.reports();
             assert_eq!(
@@ -2448,7 +2450,8 @@ mod tests {
 
     #[test]
     fn native_release_before_delayed_device_press_cannot_leave_a_held_key() {
-        for vk in [b'C', b'L'] {
+        // SPEC-LOCK：逐键检查原生松开先于设备按下到达的情况。
+        for vk in *b"CL" {
             let mut f = Fixture::new();
             let now = system_tick_ms() - 10;
             assert!(f.input.hardware(
@@ -2480,7 +2483,7 @@ mod tests {
 
     #[test]
     fn device_and_native_edges_share_each_press_and_release_across_epochs() {
-        for vk in [b'C', b'L'] {
+        for vk in *b"CL" {
             for sequence in ["dU", "Du", "DdUu", "dDuU", "D d U u", "DUdu", "DUDUdudu"] {
                 let (hook, mut input) = KeyboardHook::test_fixture();
                 let port = ControllerPort::new();
@@ -2713,7 +2716,7 @@ mod tests {
 
     #[test]
     fn release_during_keymap_snapshot_does_not_block_the_next_press() {
-        for vk in [b'L', b'K'] {
+        for vk in *b"LK" {
             for was_down in [true, false] {
                 let mut f = Fixture::new();
                 let snapshot = Arc::clone(&f.state.gate);

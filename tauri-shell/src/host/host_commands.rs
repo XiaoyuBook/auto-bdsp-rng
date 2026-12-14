@@ -1609,7 +1609,7 @@ mod regression_tests {
         use controller_port::{ManualInputChange, MockEasyConTransport, SwitchButton};
         // 可控的 prepare 代表 WebView2 创建和定位。在它返回前检验实体边沿的串口回执。
         for manual in [true, false] {
-            for vk in [b'L', b'K'] {
+            for vk in *b"LK" {
                 for release_in_prepare in [false, true] {
                     let host = HostState::default();
                     let port = ControllerPort::new();

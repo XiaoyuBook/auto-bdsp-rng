@@ -432,8 +432,11 @@ impl CoreGateway {
         match result {
             Ok((hit, w, h)) => {
                 overlay["matchScore"] = json!(hit.score.clamp(0.0, 1.0));
-                overlay["blinking"] =
-                    json!(is_blink_score(blink_mode_of(preview.kind), hit.score, preview.threshold));
+                overlay["blinking"] = json!(is_blink_score(
+                    blink_mode_of(preview.kind),
+                    hit.score,
+                    preview.threshold
+                ));
                 // 预览框须展示模板范围，NCC 返回的是裁剪图中的左上角。
                 overlay["matchAt"] = json!(Rect {
                     x: preview.roi.x + hit.x,
