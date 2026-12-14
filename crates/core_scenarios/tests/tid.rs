@@ -1015,3 +1015,41 @@ fn automation_print_and_alert_keep_script_position_and_round() {
     }
     fixture.core.shutdown_drain().unwrap();
 }
+
+#[test]
+fn spec14_naming_may_use_a_normal_expression_named_flash() {
+    // SPEC-14/24/31：取名脚本只按第 64 眨与 Delay 定时。名称恰好叫 _闪帧 的变量按 ECS 求值，
+    // 不得被当作定点撞闪的固定等待。用表达式的实际结果选择按键，防止只删掉整行。
+    for text in [
+        "_闪帧 = 10\nA 1",
+        "_闪帧 = \"普通文字\"\nA 1",
+        "_闪帧 = 1000001\nA 1",
+        "_闪帧 = 1 + 1\nA 1",
+        "_闪帧 = 1 + 1\nIF _闪帧 == 2\nA 1\nELSE\nB 1\nENDIF",
+    ] {
+        let fixture = Fixture::new(Scenario::NoOcr);
+        request(
+            &fixture.core,
+            "scripts.save",
+            json!({"path":"naming.ecs","text":text}),
+        );
+        let run = fixture.start(Scenario::NoOcr);
+        let events = fixture.finish(&run);
+        assert_capture(&events, 1, 4);
+        let result = naming(&events);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0]["status"], "done");
+        assert_eq!(result[0]["triggerAdv"], 2);
+        assert_eq!(result[0]["actualAdv"], 2);
+        let reports = fixture.transport.reports();
+        let keys: Vec<_> = reports
+            .iter()
+            .flat_map(|r| r.buttons.iter().copied())
+            .filter(|key| *key != SwitchButton::L)
+            .collect();
+        assert_eq!(keys, [SwitchButton::A]);
+        assert_eq!(reports.last(), Some(&SwitchReport::NEUTRAL));
+        assert_eq!(fixture.ocr_calls.load(Ordering::Relaxed), 0);
+        fixture.core.shutdown_drain().unwrap();
+    }
+}

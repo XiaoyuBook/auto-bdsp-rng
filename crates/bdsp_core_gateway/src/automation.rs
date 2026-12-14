@@ -512,6 +512,7 @@ impl CoreGateway {
                 .filter(|path| !path.is_empty())
                 .map(|path| (slot, path))
         }) {
+            // SPEC-14/31：按实际用途校验，同一文件也可由测种、取名和撞闪分别引用。
             match repo
                 .bundle(path)
                 .map_err(|err| {
@@ -527,7 +528,7 @@ impl CoreGateway {
                         error(err)
                     }
                 })
-                .and_then(|bundle| FrozenScript::compile(&bundle).map_err(error))
+                .and_then(|bundle| FrozenScript::compile_for_slot(&bundle, slot).map_err(error))
             {
                 Ok(script) => {
                     scripts.insert(slot.clone(), script);
@@ -1204,13 +1205,13 @@ fn config_payload_error(cause: GatewayError) -> GatewayError {
 fn managed_scripts(
     recipe: ManagedRecipe,
 ) -> impl Iterator<Item = (&'static str, Result<FrozenScript, WorkflowFailure>)> {
-    // SPEC-08：冻结随包资源，用户脚本目录里的同名文件不能覆盖内置动作。
+    // SPEC-08/31：按配方的实际槽位冻结随包资源，用户脚本目录里的同名文件不能覆盖内置动作。
     recipe.spec().scripts.iter().map(move |&(slot, text)| {
         let bundle = ScriptBundle::standalone(
             format!("__builtin__/{}/{slot}.ecs", recipe.spec().resource_dir),
             text,
         );
-        (slot, FrozenScript::compile(&bundle))
+        (slot, FrozenScript::compile_for_slot(&bundle, slot))
     })
 }
 

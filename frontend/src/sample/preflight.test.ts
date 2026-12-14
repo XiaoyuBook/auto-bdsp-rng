@@ -53,3 +53,17 @@ it('三份过帧脚本、简单自定义声明及全范围体型', async () => {
   expect(status(path, 255)).toBe('ok');
   expect(status(path)).toBe('missing');
 });
+
+// SPEC-14/31：只有普通定点的撞闪槽要求固定闪帧。取名和测种允许同名普通表达式。
+it('按槽位区分 _闪帧 的用途', async () => {
+  const backend = new SampleBackend();
+  const path = '两用.txt';
+  for (const rhs of ['10', '+10', '1 + 1', '"普通文字"', '1000001']) {
+    await backend.request('scripts.save', { path, text: `_闪帧 = ${rhs} # 普通参数\nA 1` });
+    const tid = backend.tidPreflight({ ...backend.tid, scripts: { seed: path, naming: path } });
+    expect(tid.find((item) => item.id === 'tidNaming')?.status).toBe('ok');
+    const hunt = backend.huntPreflight({ ...backend.hunt, start: 'script', scripts: { ...backend.hunt.scripts, seed: path, shiny: path } });
+    expect(hunt.find((item) => item.id === 'seed')?.status).toBe('ok');
+    expect(hunt.find((item) => item.id === 'shiny')?.status, rhs).toBe(['10', '+10'].includes(rhs) ? 'ok' : 'missing');
+  }
+});

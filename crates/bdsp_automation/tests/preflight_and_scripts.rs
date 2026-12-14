@@ -469,3 +469,22 @@ fn first_input_guard_releases_without_extra_report_or_video_access() {
     ctx.abort_run(StopCode::MissedTrigger);
     assert_eq!(transport.reports().len(), last_reports);
 }
+
+#[test]
+fn spec31_flash_header_is_only_a_deadline_in_the_shiny_slot() {
+    // SPEC-14/31：同一份脚本在取名等槽没有固定等待。保留撞闪首个固定整数、未声明和显式零的差异。
+    for (body, expected) in [
+        ("# _闪帧 = 10\nA 1", None),
+        ("_闪帧 = 0\nA 1", Some(0)),
+        ("_闪帧 = +10 # 帧\nIF _闪帧 == 10\nA 1\nENDIF", Some(10)),
+        ("_闪帧 = 1000000\nA 1", Some(1_000_000)),
+    ] {
+        let bundle = ScriptBundle::standalone("两用.ecs", body);
+        for slot in ["shiny", "naming", "advance"] {
+            let frozen = FrozenScript::compile_for_slot(&bundle, slot).unwrap();
+            let frames = if slot == "shiny" { expected } else { None };
+            assert_eq!(frozen.declared_flash_frames, frames);
+            assert_eq!(frozen.script_wait_frames, frames.unwrap_or_default());
+        }
+    }
+}

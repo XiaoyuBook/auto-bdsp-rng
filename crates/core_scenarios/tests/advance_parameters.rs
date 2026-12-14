@@ -298,3 +298,62 @@ fn spec09_called_input_guards_are_rejected_before_the_seed_script() {
     }
     replay.shutdown();
 }
+
+#[test]
+fn spec31_only_the_hit_slot_interprets_the_flash_header() {
+    // SPEC-05/09/31：同一脚本文本可放入不同槽位。只有撞闪槽用固定闪帧推算起点，
+    // 过帧仍须校验目标帧数，其他槽按普通脚本编译。撞闪拒绝时不得发出测种按键。
+    let replay = Replay::new(|_, _, _| String::new(), |_| {});
+    let mut config = full_hunt_config(json!({
+        "target":{"species":483,"groups":[{}]}, "seedConfigId":"config_hunt_replay.json",
+        "start":"script", "range":60, "maxWait":60, "shinyThresholdSec":0,
+        "scripts":{"seed":"seed.txt","advance":"advance.txt","shiny":"shiny.txt","reverse":"reverse.txt"}
+    }));
+    let text = "_闪帧 = 1 + 1\n_目标帧数 = 99\nA _闪帧";
+    for slot in [
+        "seed",
+        "advance",
+        "reverse",
+        "escape",
+        "transition",
+        "shiny",
+    ] {
+        replay.request(
+            "scripts.save",
+            json!({"path":format!("{slot}.txt"),"text":text}),
+        );
+    }
+    config["scripts"]["escape"] = json!("escape.txt");
+    config["scripts"]["transition"] = json!("transition.txt");
+    config["transitionReserve"] = json!(10);
+    config["escapeContinue"] = json!(true);
+    config["shinyThresholdSec"] = json!(4);
+    let before = replay.reports();
+    let payload = json!({"config":config});
+    let checks = replay.request("hunt.preflight", payload.clone());
+    for slot in [
+        "seed",
+        "advance",
+        "reverse",
+        "escape",
+        "transition",
+        "shiny",
+    ] {
+        let item = checks["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == slot)
+            .unwrap_or_else(|| panic!("{slot} {checks}"));
+        assert_eq!(
+            item["status"],
+            if slot == "shiny" { "missing" } else { "ok" },
+            "{slot} {item}"
+        );
+    }
+    let err = replay.core.request("hunt.start", payload).unwrap_err();
+    assert_eq!(err.code.as_deref(), Some("PREFLIGHT_BLOCKED"));
+    assert!(err.message.contains("_闪帧"), "{err:?}");
+    assert_eq!(replay.reports(), before);
+    replay.shutdown();
+}

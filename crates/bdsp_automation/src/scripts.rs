@@ -59,13 +59,25 @@ pub struct FrozenScript {
 }
 
 impl FrozenScript {
-    /// 编译已经从资产仓库读取的脚本包。冻结后修改磁盘文件对本次运行无效。
+    /// 按原接口编译脚本包并读取撞闪等待帧数。编译或固定帧数校验失败时返回脚本错误。
     pub fn compile(bundle: &ScriptBundle) -> Result<Self, WorkflowFailure> {
+        Self::compile_for_slot(bundle, "shiny")
+    }
+
+    /// 在 `slot` 指定的自动任务槽内冻结脚本与标签。失败返回脚本错误，后续磁盘编辑不影响副本。
+    /// 仅 `shiny` 读取固定等待帧数，其他槽的同名变量由解释器正常求值。
+    pub fn compile_for_slot(bundle: &ScriptBundle, slot: &str) -> Result<Self, WorkflowFailure> {
         let text = bundle.main.text();
         if text.trim().is_empty() {
             return Err(WorkflowFailure::script("脚本为空"));
         }
-        let declared_flash_frames = fixed_wait_frames(text)?;
+        // SPEC-14/31：取名依据第 64 眨定时，测种等槽也不扣撞闪等待。共用脚本中的
+        // _闪帧 表达式是普通 ECS 参数，不能令这些槽误报固定帧数错误。
+        let declared_flash_frames = if slot == "shiny" {
+            fixed_wait_frames(text)?
+        } else {
+            None
+        };
         let program = compile_bundle(bundle).map_err(WorkflowFailure::script)?;
         // 如有视觉标签，在启动前报告缺失资产，避免运行中才发现路径有误。
         for label in program.label_references() {

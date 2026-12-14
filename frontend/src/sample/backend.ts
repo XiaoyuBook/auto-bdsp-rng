@@ -20,6 +20,13 @@ import { validSeedTimeDelay } from '../lib/seedConfig';
 // SPEC-08: 固定策略直接回显输入，动态策略只显示夹具或已有响应，不在浏览器估算。
 const displayDelay = (delay: HuntDelay): HuntDelay => ({ ...delay, nextEstimate: delay.strategy === 'fixed' ? delay.base : delay.nextEstimate });
 
+// SPEC-31：仅撞闪槽需要固定闪帧。未声明时由软件等待，非法声明不能静默视为零。
+function fixedFlashFrames(text?: string) {
+  const rhs = text?.match(/^[ \t]*_闪帧[ \t]*=([^#\r\n]*)/m)?.[1].trim();
+  if (rhs === undefined) return 0;
+  return /^\+?\d+$/.test(rhs) && Number(rhs) <= 1_000_000 ? Number(rhs) : null;
+}
+
 // SPEC-10/13: 现场捕获或校正可以完成首轮，空测种槽只影响后续重开。样例只展示提示。
 function seedScriptCheck(config: HuntConfig | TidConfig, id: 'seed' | 'tidSeed'): PreflightItem {
   const required = config.start === 'script';
@@ -1055,8 +1062,7 @@ export class SampleBackend implements Backend {
 
   // SPEC-02/31：脚本内等待单位为帧。样例仅复现固定值和槽位条件，不在浏览器编译 ECS。
   private flashFrames(config: HuntConfig) {
-    const text = this.scriptSource(config.scripts.shiny);
-    return Number(text?.match(/^\s*_闪帧\s*=\s*(\d+)\s*(?:#.*)?$/m)?.[1] ?? 0);
+    return fixedFlashFrames(this.scriptSource(config.scripts.shiny)) ?? 0;
   }
 
   private checkScript(item: PreflightItem, path?: string | null, config?: HuntConfig): PreflightItem {
@@ -1065,6 +1071,7 @@ export class SampleBackend implements Backend {
     const fail = (detail: string): PreflightItem => ({ ...item, status: item.required ? 'missing' : 'warn', detail, why: detail });
     if (text === undefined) return fail(`脚本文件不存在：${path}`);
     if (!text.trim()) return fail('脚本为空');
+    if (item.id === 'shiny' && fixedFlashFrames(text) === null) return fail('_闪帧 必须是 0 至 1000000 的固定整数');
     const sync = config?.syncMode === 'sync' || config?.syncMode === 'noSync';
     if (item.id === 'advance') {
       // SPEC-05/09：简单整数声明可以在局部变量之后。复杂表达式交给正式网关判断，避免误报已验证。
