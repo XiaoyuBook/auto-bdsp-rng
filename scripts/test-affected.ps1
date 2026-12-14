@@ -19,15 +19,27 @@ $contracts = [ordered]@{
     ecs_assets = @{ Consumers = @('ecs_runtime', 'bdsp_core_gateway'); Scenarios = @('script') }
     table_and_logs = @{ Consumers = @('bdsp_ledger', 'bdsp_core_gateway'); Scenarios = @('hunt', 'tid') }
     arbiter = @{ Consumers = @('bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('a_core', 'blink', 'hunt', 'script', 'spec26_calibration', 'spec_lock', 'starter', 'tid') }
-    ecs_runtime = @{ Consumers = @('bdsp_actions', 'bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('script') }
+    ecs_runtime = @{ Consumers = @('bdsp_actions', 'bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('advance_parameters', 'script') }
     notifier = @{ Consumers = @('bdsp_core_gateway'); Scenarios = @('blink', 'script') }
     bdsp_rng = @{ Consumers = @('bdsp_actions', 'bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('hunt', 'spec26_calibration', 'spec_lock', 'starter', 'tid') }
     bdsp_config_store = @{ Consumers = @('bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('starter') }
     bdsp_actions = @{ Consumers = @('bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('script') }
-    bdsp_automation = @{ Consumers = @('bdsp_core_gateway'); Scenarios = @('hunt', 'tid') }
+    bdsp_automation = @{ Consumers = @('bdsp_core_gateway'); Scenarios = @('advance_parameters', 'hunt', 'tid') }
     bdsp_ledger = @{ Consumers = @('bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('hunt', 'tid') }
-    bdsp_core_gateway = @{ Consumers = @(); Scenarios = @('a_core', 'blink', 'hunt', 'script', 'spec_lock', 'starter', 'tid') }
+    bdsp_core_gateway = @{ Consumers = @(); Scenarios = @('a_core', 'advance_parameters', 'blink', 'hunt', 'script', 'spec_lock', 'starter', 'tid') }
     core_scenarios = @{ Consumers = @(); Scenarios = @() }
+}
+# SPEC-05/09/31：过帧参数与撞闪副本通过生产网关验证。文件匹配和生成命令共用同一张 Cargo 目标表。
+$names = [ordered]@{
+    a_core = 'A-core'
+    advance_parameters = 'Advance parameters'
+    blink = 'Blink'
+    hunt = 'Hunt'
+    script = 'Script'
+    spec26_calibration = 'Spec26 calibration'
+    spec_lock = 'Spec lock'
+    starter = 'Starter'
+    tid = 'TID'
 }
 $packages = [System.Collections.Generic.HashSet[string]]::new()
 $scenarios = [System.Collections.Generic.HashSet[string]]::new()
@@ -80,7 +92,7 @@ try {
             $relative = $Matches[2]
             # 网关直接接入宿主 IPC，所以网关自身的变更也测试宿主。
             if ($crate -eq 'bdsp_core_gateway') { $checkShell = $true }
-            if ($crate -eq 'core_scenarios' -and $relative -match '^tests/(a_core|blink|hunt|script|spec26_calibration|spec_lock|starter|tid)\.rs$') {
+            if ($crate -eq 'core_scenarios' -and $relative -match '^tests/([^/]+)\.rs$' -and $names.Contains($Matches[1])) {
                 [void]$scenarios.Add($Matches[1])
             } elseif ($relative -match '^(Cargo\.toml$|src/(?:lib\.rs$|(?:public|api|contracts?|types|protocol)(?:/|\.rs$)))') {
                 Add-ContractTests $crate
@@ -129,17 +141,6 @@ try {
             Invoke-TestPlan 'cargo' $arguments
         }
         if (-not $packages.Contains('core_scenarios')) {
-            # Cargo 的集成测试目标名直接来自 tests/*.rs 文件名，不能使用旧分组别名。
-            $names = [ordered]@{
-                a_core = 'A-core'
-                blink = 'Blink'
-                hunt = 'Hunt'
-                script = 'Script'
-                spec26_calibration = 'Spec26 calibration'
-                spec_lock = 'Spec lock'
-                starter = 'Starter'
-                tid = 'TID'
-            }
             foreach ($group in $names.Keys) {
                 if ($scenarios.Contains($group)) {
                     Write-Host ('Scenario ' + $names[$group])

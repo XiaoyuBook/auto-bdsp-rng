@@ -28,7 +28,10 @@ if ($coreScenarioTargets.Count -eq 0) { throw 'Cargo metadata returned no core_s
 
 # 主要公共入口的场景组合属性。每个被选出的目标必须存在，且模块变更不能漏掉其覆盖场景。
 $scenarioCases = [ordered]@{
-    'crates/bdsp_core_gateway/src/lib.rs' = @('a_core', 'blink', 'hunt', 'script', 'spec_lock', 'starter', 'tid')
+    'crates/bdsp_core_gateway/src/lib.rs' = @('a_core', 'advance_parameters', 'blink', 'hunt', 'script', 'spec_lock', 'starter', 'tid')
+    # SPEC-05/09/31：可注入性和真实首键跨越脚本编译、运行器与网关，任一公开契约改变均需复验。
+    'crates/ecs_runtime/src/lib.rs' = @('advance_parameters', 'script')
+    'crates/bdsp_automation/src/lib.rs' = @('advance_parameters', 'hunt', 'tid')
     'crates/bdsp_rng/src/lib.rs' = @('hunt', 'spec26_calibration', 'spec_lock', 'starter', 'tid')
     'crates/bdsp_config_store/src/lib.rs' = @('starter')
     'crates/vision_ops/src/lib.rs' = @('hunt', 'script', 'spec26_calibration', 'starter', 'tid')
@@ -64,6 +67,13 @@ function Assert-Plan([string]$Name, [hashtable]$Options, [string[]]$Expected) {
 }
 
 Assert-Plan 'frontend bridge' @{ ChangedFiles = @('frontend/src/desktop/tauri.ts') } $frontendAndShell
+# 检查反方向的遗漏。新增真实测试文件应能直接选中，不能只靠工作区全量偶然执行。
+foreach ($target in $coreScenarioTargets) {
+    Assert-Plan "scenario $target" @{ ChangedFiles = @("crates/core_scenarios/tests/$target.rs") } @(
+        $architecture
+        "$coreTest -p core_scenarios --test $target"
+    )
+}
 Assert-Plan 'Tauri integration test' @{ ChangedFiles = @('tauri-shell/tests/gateway_host.rs') } $frontendAndShell
 Assert-Plan 'Project_Xs gitlink' @{ ChangedFiles = @('third_party/Project_Xs_CHN') } $frontendAndShell
 Assert-Plan 'other shared assets' @{ ChangedFiles = @('script/a.ecs', 'data/bdsp-starter/seed.ecs') } $frontendAndShell
