@@ -196,10 +196,14 @@ impl CoreGateway {
             "config.previewRoi" => {
                 let mut session = self.seed.0.lock().unwrap();
                 if payload.get("clear").and_then(Value::as_bool) == Some(true) {
-                    session
-                        .store
-                        .select_config(None)
-                        .map_err(GatewayError::from_error)?;
+                    // SPEC-03/15：收起编辑卡时主窗和独立监看都要撤下旧框，但切回原槽仍需保存已截模板。
+                    // 显式取消与旧版 clear 请求沿用原行为，释放本次编辑的全部模板草稿。
+                    if payload.get("keepDrafts").and_then(Value::as_bool) != Some(true) {
+                        session
+                            .store
+                            .select_config(None)
+                            .map_err(GatewayError::from_error)?;
+                    }
                     session.preview = None;
                 } else {
                     let request: PreviewRequest = decode(payload)?;

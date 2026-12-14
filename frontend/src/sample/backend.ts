@@ -843,7 +843,8 @@ export class SampleBackend implements Backend {
       case 'capture.liveStart': this.toggleManualLive(true); return r(undefined);
       case 'capture.liveStop': this.toggleManualLive(false); return r(undefined);
       case 'capture.stop':
-        if (this.manualRunning) {
+        // SPEC-15/18：只停止发起页面所属的捕获。兼容旧调用不传来源。
+        if (this.manualRunning && (p.test === undefined || p.test === this.manualRunning.test)) {
           const { id, mode, test } = this.manualRunning;
           clearInterval(id);
           this.manualRunning = null;

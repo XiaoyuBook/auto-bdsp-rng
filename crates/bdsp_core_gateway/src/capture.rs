@@ -186,7 +186,13 @@ impl CoreGateway {
                 )?;
             }
             "capture.stop" => {
-                if let Some(cancel) = &self.capture.0.lock().unwrap().capture {
+                let state = self.capture.0.lock().unwrap();
+                // SPEC-15/18：编辑卡卸载时发出的停止可能晚于下一次手动捕获，持同一把锁核对来源。
+                // 手动采集的进度省略 test。旧窗口的空参数仍停止当前采集。
+                let testing = state.attempt.as_ref().is_some_and(|a| a["test"] == true);
+                if let Some(cancel) = &state.capture
+                    && payload.get("test").is_none_or(|test| test == testing)
+                {
                     cancel.cancel();
                 }
             }

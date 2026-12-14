@@ -56,7 +56,8 @@ export function CapturePage() {
   const activeCapture = capture && !capture.test ? capture : null;
   const renderProgress = (c: NonNullable<typeof activeCapture>) => (
     <div className="col" style={{ gap: 6 }}>
-      <div className="row"><Spinner />{c.mode === 'tid' ? 'TID/SID 测种' : c.mode === 'correction' ? '校正' : '捕获 Seed'}：眨眼 <b className="num">{c.done}/{c.total}</b><span className="sp" /><button className="btn sm danger" disabled={pending} onClick={() => act(() => api().request('capture.stop', {}))}>停止</button></div>
+      {/* SPEC-15：手动停止在 IPC 排队期间即使切到配置试测，也只允许停止手动捕获。 */}
+      <div className="row"><Spinner />{c.mode === 'tid' ? 'TID/SID 测种' : c.mode === 'correction' ? '校正' : '捕获 Seed'}：眨眼 <b className="num">{c.done}/{c.total}</b><span className="sp" /><button className="btn sm danger" disabled={pending} onClick={() => act(() => api().request('capture.stop', { test: false }))}>停止</button></div>
       <div style={{ height: 6, borderRadius: 3, background: 'var(--bg-3)' }}><div style={{ width: `${c.total ? Math.min(100, c.done / c.total * 100) : 0}%`, height: '100%', borderRadius: 3, background: 'var(--sig)', transition: 'width .1s' }} /></div>
     </div>
   );

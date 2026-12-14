@@ -121,7 +121,7 @@ interface Backend {
 | `SeedConfig` 新字段 | `onePkNpc`（1 PK NPC 校正）、`templateUrl`（已保存模板的原始像素缩略图）、`templateSize`、`locked[]`（不可编辑的字段：`template`/`npc`/`advanced`/`onePkNpc`）、`lockedReason`（显示给玩家的锁定原因）。锁定字段**也要返回实际值**，前端以只读方式展示 |
 | `config.saveSeed { config, mode, templateDraftId?, copyTemplateFrom? }` | `create`：`config.id` 是新文件名，已存在时报错，前端会提示玩家改名；`update`：覆盖同名文件。后端忽略 `locked` 中的字段。模板优先级：`templateDraftId` ＞ `copyTemplateFrom`（新建时复制起点配置的模板）＞ 原有模板。返回保存后的配置，前端会自动选中它 |
 | `config.captureTemplate { configId, rect, frameId, sourceId }` | 从对应来源的原始帧截取 `rect`（源像素），返回 `TemplateDraft { draftId, frameId, sourceId, rect, url }`。提交 `config.saveSeed` 后才更新保存的配置。帧已过期时，提示「换最新帧」 |
-| `config.previewRoi` | `{ configId, roi, threshold, templateDraftId? }`：编辑期临时套用草稿（不落盘），之后 overlay 按草稿出分；`{ clear: true }`：结束编辑或取消，恢复当前生效配置 |
+| `config.previewRoi` | `{ configId, roi, threshold, templateDraftId? }`：编辑期临时套用草稿（不落盘），之后 overlay 按草稿出分；`{ clear: true }`：结束编辑或取消，恢复当前生效配置。暂时收起编辑卡用 `{ clear: true, keepDrafts: true }`，仅撤下预览，保留待保存的模板 |
 | overlay | `matchScore`（**没有有效分数时省略**，不要发 0。前端会显示「待匹配」）、`threshold`（实际使用的阈值）、`matchAt`、`matchRoi`、`matchConfigId`、`matchPreview`（是否来自草稿）、`matchReason`（没有分数的原因，例如「ROI 比模板小」）。分数确实为 0 时照常发送 0 |
 
 御三家专用配置返回 `locked: ['npc','advanced','onePkNpc']`，可标定眼睛模板、ROI 和匹配阈值。固定时序参数在采集时临时套用，不写回文件。
@@ -133,7 +133,7 @@ interface Backend {
 - `scripts.run` 从伊机控取得脚本专用控制权。纯按键脚本可以离线运行，搜图或依赖当前画面的 OCR 脚本在执行前检查视频。暂停、继续和停止通过 `script.state` 报告。可暂停脚本在暂停点保留执行位置、调用栈、循环进度和剩余等待。编辑后无法恢复当前位置时，`scripts.resume` 返回原因并保持暂停。
 - 通过原生脚本宿主执行的搜图、OCR 和扩展语法脚本会报告 `canPause: false`。停止脚本时释放该脚本持有的按键。录制由 `scripts.record` 管理。后端独占检查 `input_locked()` 覆盖自动任务预留期间没有动作租约的间隙，禁止开始或恢复录制，既有录制仍可暂停或结束。`script.recorded` 推送实际发送的手动输入与等待。
 - `capture.start` 使用已保存的识别配置。Seed 捕获需观测 40 次，小卡比兽测种需 64 次。`capture.correct` 使用输入 Seed 校正当前 Adv，手动范围固定为 0～1,000,000 帧，通常需观测 7 次，1 PK NPC 模式需 20 次。通过 `capture.progress` 报告进度，通过 `capture.result` 报告结果或停止原因。每次手动采集或试测都独立推送零进度和终态，保活失败逐次告警。重连时只恢复当前进度或最后一次终态，最近成功 Seed 和手动走表锚点独立保留。
-- 配置编辑器需先保存，再发送 `test: true` 的 `capture.start` 或 `capture.correct`。`capture.state` 和 `capture.lastSuccessfulSeed` 提供 `{ seed0, seed1, source }` 供过场试测及手动校正回填。`accepted` 继续表示手动走表锚点。`capture.warning` 上报保活告警（SPEC-15、SPEC-18、SPEC-25）。
+- `capture.stop { test }` 只停止同类采集，`true` 为试测，`false` 为手动，旧调用 `{}` 停止当前采集。配置编辑器需先保存，再发送 `test: true` 的 `capture.start` 或 `capture.correct`。`capture.state` 和 `capture.lastSuccessfulSeed` 提供 `{ seed0, seed1, source }` 供过场试测及手动校正回填。`accepted` 继续表示手动走表锚点。`capture.warning` 上报保活告警（SPEC-15、SPEC-18、SPEC-25）。
 - `ocr.regions` 返回现有区域，未设置且没有默认位置的区域以零尺寸表示。`ocr.setRegion` 与 `ocr.test` 应传入画布显示的 `frameId` 和 `sourceId`。OCR 结果来自对应的原始像素裁剪，视频源变更时要刷新区域和测试结果。
 
 ## 5d. 搜图标签（.IL）

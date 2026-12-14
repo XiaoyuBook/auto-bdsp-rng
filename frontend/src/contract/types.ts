@@ -152,8 +152,8 @@ export interface TemplateDraft {
 /** 编辑期的临时匹配参数：不落盘，只影响 overlay 中的匹配反馈 */
 export type SeedPreview =
   | { configId: string; roi: Rect; threshold: number; /** 使用草稿模板；缺省使用该配置已保存的模板 */ templateDraftId?: string }
-  /** 结束编辑：恢复为当前生效配置的匹配反馈 */
-  | { clear: true };
+  /** SPEC-03/15：撤下草稿预览。仅临时隐藏编辑卡时保留截取的模板，缺省按结束编辑清空。 */
+  | { clear: true; keepDrafts?: boolean };
 
 export interface ScriptFile {
   path: string; // 相对 script 目录
@@ -740,7 +740,8 @@ export interface Commands {
   'capture.state': { req: {}; res: { accepted?: AcceptedCapture; lastSuccessfulSeed?: LastSuccessfulSeed; live: boolean; attempt?: CaptureAttempt } };
   'capture.liveStart': { req: {}; res: void };
   'capture.liveStop': { req: {}; res: void };
-  'capture.stop': { req: {}; res: void };
+  /** SPEC-15/18：指定来源时，迟到的试测停止不影响手动捕获，反之亦然。旧调用可省略。 */
+  'capture.stop': { req: { test?: boolean }; res: void };
 
   'ocr.regions': { req: {}; res: OcrRegion[] };
   'ocr.setRegion': { req: { id: string; rect: Rect; frameId?: number | string; sourceId?: string }; res: void };

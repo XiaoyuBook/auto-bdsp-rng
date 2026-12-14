@@ -136,7 +136,7 @@ export interface AppState {
   seedConfigs: SeedConfig[];
   seedEdit: SeedEdit | null;
   /** 最近一次保存的配置，发起编辑的选择器据此选中新项 */
-  seedSaved: { scope: string; id: string; seq: number } | null;
+  seedSaved: { scope: string; baseId: string; id: string; seq: number } | null;
   /** 需要“就地补齐”的配置项，页面据此打开对应控件并高亮 */
   fixRequest: { action: FixAction; seq: number } | null;
   ui: {
@@ -208,6 +208,8 @@ let framingSeq = 1;
 let deviceRevision = 0;
 let padClosedRevision = 0;
 let seedConfigRequest: Promise<SeedConfig[]> | null = null;
+// SPEC-15/18：试测由整个窗口共享，编辑卡可能在启动 IPC 返回前卸载。用对象身份区分连续两次试测。
+let seedTest: { accepted: boolean; cancelled: boolean; stopping: boolean } | null = null;
 
 export function getState() {
   return state;
@@ -282,7 +284,7 @@ export function navigate(page: Page, params?: Record<string, any>) {
     void api().request('devices.releaseSnapshot', {}).catch(() => {});
   }
   if (leaving && state.seedEdit) {
-    if (state.capture?.test) void api().request('capture.stop', {}).catch(() => {});
+    stopSeedTest();
     void api().request('config.previewRoi', { clear: true }).catch(() => {});
   }
   setState((s) => ({ nav: { page, params, seq: navSeq++ }, ui: { ...s.ui, popover: null }, framing: leaving ? null : s.framing, seedEdit: leaving ? null : s.seedEdit }));
@@ -440,7 +442,55 @@ export async function beginSeedEdit(mode: 'create' | 'edit', baseId: string, sco
 export function updateSeedEdit(patch: Partial<SeedConfig>) {
   setState((s) => ({ seedEdit: s.seedEdit && { ...s.seedEdit, cfg: { ...s.seedEdit.cfg, ...patch } } }));
 }
+
+/** 用已保存的配置开始试测。过场校正使用最近成功的 Seed，启动失败释放本次标记并向编辑器抛出原因。 */
+export async function startSeedTest(config: SeedConfig) {
+  const recent = state.lastSuccessfulSeed;
+  if (seedTest || state.capture || (config.kind === 'transition' && !recent)) return;
+  const test = { accepted: false, cancelled: false, stopping: false };
+  seedTest = test;
+  try {
+    if (config.kind === 'transition' && recent) {
+      await api().request('capture.correct', { configId: config.id, seed0: recent.seed0, seed1: recent.seed1, test: true });
+    } else {
+      await api().request('capture.start', { configId: config.id, mode: config.kind === 'tid' ? 'tid' : 'seed', test: true });
+    }
+  } catch (error) {
+    if (seedTest === test) seedTest = null;
+    throw error;
+  }
+  // SPEC-18：进度与终态可能早于启动回执。已结束的试测不能补发停止，避免误停刚开始的手动测种。
+  if (seedTest !== test) return;
+  test.accepted = true;
+  if (test.cancelled) stopSeedTest();
+}
+
+/** 取消准备中或正在采样的配置试测。停止失败显示宿主错误，保留再次停止入口。 */
+export function stopSeedTest() {
+  if (!backend || (state.capture && !state.capture.test) || (!seedTest && !state.capture?.test)) return;
+  // SPEC-15/18：切子页、取消草稿和卸载可能连续触发。等首个试测进度或受理回执再停，避免向空槽发送停止。
+  const test = seedTest ??= { accepted: true, cancelled: false, stopping: false };
+  test.cancelled = true;
+  if (test.stopping || (!test.accepted && !state.capture?.test)) return;
+  test.stopping = true;
+  void backend.request('capture.stop', { test: true }).catch((error: unknown) => {
+    if (seedTest !== test) return;
+    test.stopping = false;
+    test.cancelled = false;
+    toast(errorText(error), 'error');
+  });
+}
+
+/** 仅隐藏原槽的编辑卡。停止其试测并撤下草稿预览，保留未保存的模板和参数，失败时提示宿主原因。 */
+export function hideSeedEditor({ scope, baseId }: SeedEdit) {
+  stopSeedTest();
+  // SPEC-03/15：画布或另一张编辑卡正在预览时不覆盖它。放弃、跨页与保存各自负责清空草稿。
+  if (state.framing || state.seedEdit?.scope !== scope || state.seedEdit.baseId !== baseId) return;
+  void backend?.request('config.previewRoi', { clear: true, keepDrafts: true }).catch((error: unknown) => toast(errorText(error), 'error'));
+}
+
 export function cancelSeedEdit() {
+  stopSeedTest();
   if (state.framing) void api().request('devices.releaseSnapshot', {}).catch(() => {});
   setState(() => ({ seedEdit: null, framing: null }));
   api().request('config.previewRoi', { clear: true }).catch(() => {});
@@ -460,7 +510,8 @@ export async function saveSeedEdit(): Promise<string | null> {
       ? s.seedConfigs.map((config) => config.id === saved.id ? saved : config)
       : [...s.seedConfigs, saved],
     seedEdit: s.seedEdit === e ? null : s.seedEdit,
-    seedSaved: { scope: e.scope, id: saved.id, seq: Date.now() },
+    // SPEC-03/15：旧草稿的保存仍更新共享列表。再次打开相同选择器后不能替新草稿选中旧文件。
+    seedSaved: s.seedEdit === e ? { scope: e.scope, baseId: e.baseId, id: saved.id, seq: Date.now() } : s.seedSaved,
   }));
   if (!state.seedEdit) api().request('config.previewRoi', { clear: true }).catch(() => {});
   return saved.id;
@@ -794,11 +845,16 @@ export function connectBackend(b: Backend, { mainTauriWindow = false } = {}) {
   if (backend !== b && state.huntDraft) setState(() => ({ huntDraft: null }));
   backend = b;
   tauriPadBackend = mainTauriWindow ? b : null;
-  const stopBackend = b.subscribe((e) => setState((s) => reduce(s, e)));
+  const stopBackend = b.subscribe((e) => {
+    // SPEC-15/18：终态或会话重建让旧启动回执失效。若进度先抵达，立即兑现编辑器卸载时的取消请求。
+    if (e.type === 'sync.reset' || (e.type === 'capture.result' && e.test)) seedTest = null;
+    setState((s) => reduce(s, e));
+    if (e.type === 'capture.progress' && e.test && seedTest?.cancelled) stopSeedTest();
+  });
   return () => {
     stopBackend();
     // 断开后清除全局后端引用，避免异步页面回调继续写入已卸载窗口。
-    if (backend === b) backend = null;
+    if (backend === b) { backend = null; seedTest = null; }
     if (tauriPadBackend === b) {
       tauriPadBackend = null;
       padClosedRevision++;

@@ -2,8 +2,8 @@ import { Children, isValidElement, type ReactElement, type ReactNode } from 'rea
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { BackendEvent, HuntConfig, LoopMode, RoundSummary } from '../contract/types';
 import { SampleBackend } from '../sample/backend';
-import { connectBackend, getState, missingRequired, setState } from '../store';
-import { SeedConfigField } from '../ui/SeedConfigEditor';
+import { beginSeedEdit, cancelSeedEdit, connectBackend, getState, missingRequired, navigate, saveSeedEdit, setState, updateSeedEdit } from '../store';
+import { SeedConfigField, SeedEditCard } from '../ui/SeedConfigEditor';
 import { OUTCOME } from '../ui/run';
 import { HuntConfigView, HuntPage, HuntRun, TransitionConfigSlot } from './Hunt';
 import { applyHuntDelayUpdates, huntDelayUpdates } from '../lib/hunt';
@@ -43,7 +43,7 @@ vi.mock('../store', async (load) => {
 
 function mount(fn: () => ReactNode) {
   const slots: Hook[] = [];
-  return () => {
+  const render = () => {
     const parent = { ...hooks };
     Object.assign(hooks, { index: 0, slots, effects: [] });
     try {
@@ -54,6 +54,8 @@ function mount(fn: () => ReactNode) {
       Object.assign(hooks, parent);
     }
   };
+  // 切换 TID 子页、折叠过场槽时 React 会卸载整张编辑卡，再次展示时重新创建 Hook。
+  return Object.assign(render, { unmount: () => slots.splice(0).forEach((slot) => slot.cleanup?.()) });
 }
 
 type Node = ReactElement<Record<string, any>>;
@@ -309,6 +311,185 @@ it.each([387, 390, 393].flatMap((species) => [true, false].map((starter) => ({ s
     expect(start(starter ? 'hunt' : 'starter')()).toBe(66);
   },
 );
+
+// SPEC-15/18：试测可能继续占用控制器并发保活键。覆盖切子页、取消编辑和跨页时启动回执与进度的不同次序。
+it.each((['tid', 'transition'] as const).flatMap((kind) =>
+  ['切子页', '取消', '迟到开始', '迟到进度', '先到进度', '已结束'].map((step) => ({ kind, step }))))(
+  '$kind 编辑器只停止本次试测，迟到回执不影响手动采集 $step', async ({ kind, step }) => {
+    const source = new SampleBackend();
+    const cfg = source.seedConfigs.find((item) => item.kind === kind)!;
+    const mode = kind === 'tid' ? 'tid' : 'correction';
+    const scope = kind === 'tid' ? 'tid.seed' : 'hunt.transition';
+    let push!: (event: BackendEvent) => void;
+    let accept!: () => void;
+    const request = vi.fn(async (command: string) => {
+      if (command === 'capture.start' || command === 'capture.correct') await new Promise<void>((resolve) => { accept = resolve; });
+      return undefined as never;
+    });
+    disconnect = connectBackend({ request, subscribe(listener) { push = listener; return () => {}; } });
+    const progress = { type: 'capture.progress', mode, done: 0, total: kind === 'tid' ? 64 : 7, test: true } as const;
+    const terminal = { type: 'capture.result', mode, ok: false, message: '已停止', test: true } as const;
+    const stops = () => request.mock.calls.filter(([command]) => command === 'capture.stop').length;
+    setState(() => ({ nav: { page: kind === 'tid' ? 'tid' : 'hunt', seq: 1 }, seedConfigs: [cfg],
+      devices: { ...source.devices, video: { ...source.devices.video, status: 'connected' } }, lastSuccessfulSeed: { source: 'manual', seed0: 'A', seed1: 'B' } }));
+    await beginSeedEdit('edit', cfg.id, scope);
+    const editor = mount(() => SeedEditCard({ testId: 'test' }));
+    const start = find(editor(), 'seed-test');
+    expect(start.props.disabled).toBe(false);
+    const pending = start.props.onClick();
+    expect(request).toHaveBeenCalledWith(kind === 'tid' ? 'capture.start' : 'capture.correct',
+      { configId: cfg.id, test: true, ...(kind === 'tid' ? { mode } : { seed0: 'A', seed1: 'B' }) });
+    if (step === '切子页' || step === '取消' || step === '已结束') {
+      push(progress);
+      expect(button(editor(), '停止测试')).toBeDefined();
+    }
+    const late = step === '迟到开始' || step === '先到进度' || step === '已结束';
+    if (!late) { accept(); await pending; }
+    if (step === '已结束') {
+      push(terminal);
+      push({ type: 'capture.progress', mode: 'seed', done: 0, total: 40 });
+    }
+    if (step === '取消') cancelSeedEdit();
+    if (step === '迟到开始' || step === '已结束') navigate('capture');
+    editor.unmount();
+    if (step === '先到进度') {
+      expect(stops()).toBe(0);
+      push(progress);
+      expect(stops()).toBe(1);
+    }
+    if (late) { accept(); await pending; }
+    if (step === '迟到开始' || step === '迟到进度') push(progress);
+    expect(stops(), step).toBe(step === '已结束' ? 0 : 1);
+    if (stops()) expect(request).toHaveBeenCalledWith('capture.stop', { test: true });
+    if (step === '切子页') {
+      // 未收到终态前再切回来仍能停止，且不会把旧试测当作可取消的普通草稿。
+      expect(button(editor(), '停止测试')).toBeDefined();
+      expect(find(editor(), 'seed-cancel').props.disabled).toBe(true);
+    }
+    push(step === '已结束' ? { type: 'capture.result', mode: 'seed', ok: false, message: '已停止' } : terminal);
+    if (step === '切子页') {
+      find(editor(), 'seed-cancel').props.onClick();
+      editor.unmount();
+      expect(stops()).toBe(1);
+    }
+    expect(getState().capture).toBeNull();
+  },
+);
+
+// SPEC-15/18：停止命令到达宿主时可能已经是另一种捕获。保留旧调用，但新页面要带上来源。
+it.each([false, true])('手动与试测不接受另一入口迟到的停止 test=$0', async (test) => {
+  const source = new SampleBackend();
+  disconnect = connectBackend(source);
+  await source.request('capture.start', { configId: 'config_cave.json', mode: 'seed', test });
+  await source.request('capture.stop', { test: !test });
+  expect(getState().capture).toMatchObject({ done: 0, test });
+  await source.request('capture.stop', { test });
+  expect(getState().capture).toBeNull();
+});
+
+// SPEC-15/18：启动被拒绝后可以重试，停止被拒绝后返回同一试测仍能再次停止。
+it('试测请求失败可恢复且不会静默吞掉失败原因', async () => {
+  const source = new SampleBackend();
+  const cfg = source.seedConfigs[0];
+  let push!: (event: BackendEvent) => void;
+  const request = vi.fn(async (command: string) => undefined as never);
+  disconnect = connectBackend({ request, subscribe(listener) { push = listener; return () => {}; } });
+  setState(() => ({ seedConfigs: [cfg], devices: { ...source.devices, video: { ...source.devices.video, status: 'connected' } } }));
+  await beginSeedEdit('edit', cfg.id);
+  const editor = mount(() => SeedEditCard({ testId: 'test' }));
+  request.mockRejectedValueOnce(new Error('模拟启动失败'));
+  await find(editor(), 'seed-test').props.onClick();
+  expect(getState().toasts.at(-1)?.text).toContain('模拟启动失败');
+  await find(editor(), 'seed-test').props.onClick();
+  expect(request.mock.calls.filter(([command]) => command === 'capture.start')).toHaveLength(2);
+  push({ type: 'capture.progress', test: true, mode: 'seed', done: 0, total: 40 });
+  request.mockRejectedValueOnce(new Error('模拟停止失败'));
+  button(editor(), '停止测试').props.onClick();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(getState().toasts.at(-1)?.text).toContain('模拟停止失败');
+  button(editor(), '停止测试').props.onClick();
+  expect(request.mock.calls.filter(([command]) => command === 'capture.stop')).toHaveLength(2);
+});
+
+// SPEC-03/15：临时隐藏只收起当前卡的匹配框。切回时保留 ROI、阈值和未保存模板，切走后取消才丢弃。
+it.each(['暂时隐藏', '另一个槽已打开'] as const)('Seed 编辑器预览交接 %s', async (step) => {
+  const source = new SampleBackend();
+  const cfg = source.seedConfigs.find((item) => item.kind === 'starter')!;
+  const request = vi.fn(async (command: string, payload: unknown) => undefined as never);
+  disconnect = connectBackend({ request, subscribe: () => () => {} });
+  setState(() => ({ seedConfigs: source.seedConfigs }));
+  let fixedId: string | undefined = cfg.id;
+  const field = mount(() => SeedConfigField({ scope: 'hunt.seed', value: 'config_bebe.json', kinds: ['normal'], fixedId }));
+  await find(field(), 'seed-config-edit').props.onClick();
+  const roi = { ...cfg.roi, x: cfg.roi.x + 3 };
+  updateSeedEdit({ threshold: 0.62, roi });
+  setState(({ seedEdit }) => ({ seedEdit: { ...seedEdit!, template: { draftId: 'eye', rect: roi, frameId: 1, url: 'draft/eye' } } }));
+  const draft = getState().seedEdit;
+  const editor = mount(() => SeedEditCard({ testId: 'test' }));
+  const preview = { configId: cfg.id, threshold: 0.62, roi, templateDraftId: 'eye' };
+  editor();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(request).toHaveBeenLastCalledWith('config.previewRoi', preview);
+  fixedId = undefined;
+  expect(nodes(field()).some((node) => node.type === SeedEditCard)).toBe(false);
+  if (step === '另一个槽已打开') await beginSeedEdit('edit', 'config_transition.json', 'hunt.transition');
+  editor.unmount();
+  if (step === '另一个槽已打开') {
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(getState().seedEdit?.scope).toBe('hunt.transition');
+    return;
+  }
+  expect(request).toHaveBeenLastCalledWith('config.previewRoi', { clear: true, keepDrafts: true });
+  expect(getState().seedEdit).toBe(draft);
+  fixedId = cfg.id;
+  expect(nodes(field()).some((node) => node.type === SeedEditCard)).toBe(true);
+  editor();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(request).toHaveBeenLastCalledWith('config.previewRoi', preview);
+  find(editor(), 'seed-cancel').props.onClick();
+  editor.unmount();
+  expect(request).toHaveBeenLastCalledWith('config.previewRoi', { clear: true });
+  expect(getState().seedEdit).toBeNull();
+});
+
+// SPEC-03/15：托管固定配置与普通槽共用选择器，切换方式或更换配置都不能接收先前编辑的回执。
+it.each(['切换后编辑', '托管回执迟到', '普通回执迟到', '普通新增', '重开同槽'] as const)('Seed 绑定隔离 %s', async (step) => {
+  const source = new SampleBackend();
+  const fixed = 'config_starter.json';
+  const normal = 'config_bebe.json';
+  let starter = step === '切换后编辑' || step === '托管回执迟到';
+  let selected = normal;
+  let accept!: () => void;
+  disconnect = connectBackend({ subscribe: () => () => {}, async request(command, payload) {
+    if (command !== 'config.saveSeed') return undefined as never;
+    await new Promise<void>((resolve) => { accept = resolve; });
+    return (payload as { config: unknown }).config as never;
+  } });
+  setState(() => ({ seedConfigs: source.seedConfigs }));
+  const field = mount(() => SeedConfigField({ scope: 'hunt.seed', value: selected, kinds: ['normal'],
+    fixedId: starter ? fixed : undefined, onChange: (id) => { selected = id; } }));
+  await find(field(), starter ? 'seed-config-edit' : 'seed-config-new').props.onClick();
+  updateSeedEdit({ threshold: 0.62 });
+  const draft = getState().seedEdit!.cfg;
+  expect(nodes(field()).some((node) => node.type === SeedEditCard)).toBe(true);
+  if (step === '切换后编辑') {
+    starter = false;
+    expect(nodes(field()).some((node) => node.type === SeedEditCard)).toBe(false);
+    expect(find(field(), 'seed-config-select').props.disabled).toBe(false);
+    return;
+  }
+  const saved = saveSeedEdit();
+  if (step === '托管回执迟到') starter = false;
+  if (step === '普通回执迟到') selected = 'config_cave.json';
+  if (step === '重开同槽') await beginSeedEdit('edit', normal, 'hunt.seed');
+  field();
+  accept();
+  await saved;
+  field();
+  expect(getState().seedConfigs.find((item) => item.id === draft.id)?.threshold).toBe(0.62);
+  expect(selected).toBe(step === '普通新增' ? draft.id : step === '普通回执迟到' ? 'config_cave.json' : normal);
+  if (step === '重开同槽') expect(getState().seedEdit?.baseId).toBe(normal);
+});
 
 // SPEC-03: 两个配置独立选择，直接编辑和预检编辑都只回写自己的槽。
 it.each(['direct', 'preflight'] as const)('通过 %s 编辑、取消并重开普通与过场配置', async (entry) => {

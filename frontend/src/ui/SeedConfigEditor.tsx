@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { SeedConfig, SeedConfigKind } from '../contract/types';
 import {
-  api, beginSeedEdit, cancelSeedEdit, openEyeCanvas, refreshSeedConfigs, saveSeedEdit, shallow, toast, updateSeedEdit, useStore,
+  api, beginSeedEdit, cancelSeedEdit, hideSeedEditor, openEyeCanvas, refreshSeedConfigs, saveSeedEdit, shallow, startSeedTest, stopSeedTest, toast, updateSeedEdit, useStore,
 } from '../store';
 import { I, Spinner } from './icons';
 import { NumInput, Seed } from './common';
@@ -90,12 +90,12 @@ export function useScopedSeedEditor(scope: string, id?: string, onSelect?: (id: 
   const { edit, saved } = useStore((s) => ({ edit: s.seedEdit, saved: s.seedSaved }), shallow);
   const lastSaved = useRef(saved);
   useEffect(() => {
-    // SPEC-03: 只有发起编辑的槽位可接收保存回执，过场校正与普通测种不可串位。
+    // SPEC-03/15：普通和托管模式复用选择器。草稿及保存回执必须同时匹配发起编辑的槽位与原配置。
     if (saved === lastSaved.current) return;
     lastSaved.current = saved;
-    if (saved?.scope === scope && saved.id !== id) onSelect?.(saved.id);
+    if (saved?.scope === scope && saved.baseId === id && saved.id !== id) onSelect?.(saved.id);
   }, [saved, scope, id, onSelect]);
-  return edit?.scope === scope;
+  return edit?.scope === scope && edit.baseId === id;
 }
 
 function TplThumb({ url, size, h = 26 }: { url?: string; size?: { w: number; h: number }; h?: number }) {
@@ -139,7 +139,9 @@ export function SeedEditCard({ testId }: { testId: string }) {
 
   useEffect(() => {
     ref.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-  }, []);
+    // SPEC-15/18：TID 子页切换、过场折叠及托管切换均会卸载编辑器，不能留下仍可发送保活键的试测。
+    return () => hideSeedEditor(e);
+  }, [e.scope, e.baseId]);
   // 按草稿计算匹配反馈（画布打开时由画布接管）
   useEffect(() => {
     if (framing) return;
@@ -183,18 +185,15 @@ export function SeedEditCard({ testId }: { testId: string }) {
     setTestAt(Date.now());
     setStartingTest(true);
     try {
-      if (c.kind === 'transition' && recent) {
-        await api().request('capture.correct', { configId: c.id, seed0: recent.seed0, seed1: recent.seed1, test: true });
-      } else {
-        await api().request('capture.start', { configId: c.id, mode: c.kind === 'tid' ? 'tid' : 'seed', test: true });
-      }
+      await startSeedTest(base);
     } catch (err) {
       toast(errorText(err), 'error');
     } finally {
       setStartingTest(false);
     }
   };
-  const testing = testAt !== null && capture?.test === true;
+  // SPEC-18：重开编辑器时仍可能在等停止终态，不能因本地时间戳丢失而隐藏停止按钮和告警。
+  const testing = capture?.test === true;
   const testResult = testAt !== null && !capture && result && result.at >= testAt ? result : null;
 
   const adv = c.advanced;
@@ -323,11 +322,11 @@ export function SeedEditCard({ testId }: { testId: string }) {
       <div className="seed-edit-f">
         {dirty && <span className="hint">请先保存后再试测</span>}
         {c.kind === 'transition' && <span className="row wrap hint">最近成功 Seed：{recent ? <><Seed v={recent.seed0} label="Seed0" /><Seed v={recent.seed1} label="Seed1" /></> : '暂无，请先测种'}</span>}
-        {testAt !== null && warning?.test && <span className="warn-t" role="status">{warning.message}</span>}
+        {(testing || testAt !== null) && warning?.test && <span className="warn-t" role="status">{warning.message}</span>}
         {testing && <span className="row" style={{ gap: 6 }}><Spinner />测试捕捉：眨眼 {capture!.done}/{capture!.total}</span>}
         {testResult && <span className={'row ' + (testResult.ok ? 'good-t' : 'warn-t')} style={{ gap: 6, fontSize: 12 }} data-testid="seed-test-result">{testResult.ok ? <I.check s={13} /> : <I.warn s={13} />}{testResult.message}</span>}
         {testing
-          ? <button className="btn danger" onClick={() => api().request('capture.stop', {}).catch((error: unknown) => toast(errorText(error), 'error'))}>停止测试</button>
+          ? <button className="btn danger" onClick={stopSeedTest}>停止测试</button>
           : <button className="btn" onClick={test} disabled={dirty || saving || startingTest || !videoReady || !!capture || !base?.hasTemplate || (c.kind === 'transition' && !recent)} title={dirty ? '请先保存后再试测' : '使用已保存的配置试测'} data-testid="seed-test">{startingTest ? <Spinner /> : <I.eye s={14} />}{testResult ? '再次测试' : '测试捕捉'}</button>}
         <span className="sp" />
         <button className="btn" disabled={saving || startingTest || testing} onClick={cancelSeedEdit} data-testid="seed-cancel">取消</button>

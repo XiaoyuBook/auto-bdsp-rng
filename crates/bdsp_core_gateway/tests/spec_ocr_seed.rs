@@ -345,6 +345,52 @@ fn saved_seed_with_threshold(fixture: &Fixture, kind: &str, npc: u8, one_pk: boo
     }));
 }
 
+// SPEC-03/15：收起编辑卡后不再显示旧识别框。切回原模式仍能预览并保存先前截取的模板，显式取消才作废。
+#[test]
+fn hiding_seed_preview_keeps_the_template_until_save_or_explicit_cancel() {
+    for finish in ["save", "cancel", "legacyCancel"] {
+        let fixture = Fixture::new(MockOcrEngine::fixed("", 0.99));
+        saved_seed(&fixture, "normal", 0, false);
+        let rx = fixture.core.subscribe_events();
+        let rect = json!({"x":0,"y":0,"w":2,"h":2});
+        let draft = fixture.request(
+            "config.captureTemplate",
+            json!({"configId":SEED_CONFIG_ID,"rect":rect,"frameId":1}),
+        );
+        let id = draft["draftId"].as_str().unwrap();
+        let preview =
+            json!({"configId":SEED_CONFIG_ID,"roi":rect,"threshold":0.56,"templateDraftId":id});
+        let show = || {
+            fixture.request("config.previewRoi", preview.clone());
+            let event = wait_event(&rx, |e| {
+                e["type"] == "overlay" && e["overlay"]["matchPreview"] == true
+            });
+            assert_eq!(event["overlay"]["threshold"], 0.56);
+            assert!(event["overlay"]["matchScore"].is_number());
+        };
+        show();
+        fixture.request("config.previewRoi", json!({"clear":true,"keepDrafts":true}));
+        let hidden = wait_event(&rx, |e| e["type"] == "overlay");
+        assert_eq!(hidden["overlay"], json!({}));
+        assert!(fixture.core.template_drafts().png(id).is_some());
+        show();
+        if finish == "save" {
+            let saved = fixture.request("config.saveSeed", json!({
+                "mode":"update", "templateDraftId":id,
+                "config":{"id":SEED_CONFIG_ID,"kind":"normal","roi":rect,"threshold":0.56,"npc":0}
+            }));
+            assert_eq!(saved["threshold"], 0.56);
+        } else {
+            let mut clear = json!({"clear":true});
+            if finish == "cancel" {
+                clear["keepDrafts"] = json!(false);
+            }
+            fixture.request("config.previewRoi", clear);
+        }
+        assert!(fixture.core.template_drafts().png(id).is_none());
+    }
+}
+
 fn publish_eye(fixture: &Fixture, at: u64, closed: bool) {
     publish_gray(
         fixture,
@@ -918,16 +964,21 @@ fn manual_and_probe_capture_emit_live_eye_overlay_and_clear_on_stop() {
         assert_eq!(open["overlay"]["matchPreview"], false);
         assert!(open["overlay"]["matchScore"].as_f64().unwrap() >= 0.99);
 
+        // SPEC-15/18：上一张编辑卡的停止 IPC 可能晚于手动采集的启动，反向亦然。
+        // 旧入口的停止不能阻挡这次闭眼，只有本次入口的停止能结束采集。
+        fixture.request("capture.stop", json!({"test": !test}));
         // 发布闭眼帧后，闭眼切换必须立即穿透 33 ms 限频推送。
         publish_eye(&fixture, 2500, true);
         let closed = wait_event(&rx, |e| {
-            e["type"] == "overlay" && e["overlay"]["blinking"] == true
+            e["type"] == "capture.result"
+                || (e["type"] == "overlay" && e["overlay"]["blinking"] == true)
         });
+        assert_eq!(closed["type"], "overlay", "{closed}");
         assert_eq!(closed["overlay"]["matchConfigId"], SEED_CONFIG_ID);
         let score = closed["overlay"]["matchScore"].as_f64().unwrap();
         assert!(score > 0.01 && score < 0.9, "score={score}");
 
-        fixture.request("capture.stop", json!({}));
+        fixture.request("capture.stop", json!({"test":test}));
         wait_event(&rx, |e| e["type"] == "capture.result");
         let cleared = wait_event(&rx, |e| e["type"] == "overlay" && e["overlay"] == json!({}));
         assert_eq!(cleared["overlay"], json!({}));
