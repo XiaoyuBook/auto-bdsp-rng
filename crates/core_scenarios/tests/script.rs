@@ -205,6 +205,28 @@ fn idle(rx: &mpsc::Receiver<GatewayEventEnvelope>) {
 }
 
 #[test]
+fn first_editor_key_sees_the_published_running_state() {
+    // SPEC-LOCK：脚本首行就按键时，停止入口必须已收到运行态。只在串口实际写出 A 的
+    // 回调内读取已经发布的事件，避免事后等待运行态掩盖首键抢跑。忽略接管产生的归中。
+    let replay = Replay::new(None);
+    let events = replay.core.subscribe_events();
+    let (sent, observed) = mpsc::channel();
+    replay.serial.observe_reports(move |report| {
+        if report.buttons == [SwitchButton::A] {
+            let running = events.try_iter().any(|e| {
+                e.event["type"] == "script.state" && e.event["state"]["status"] == "running"
+            });
+            let _ = sent.send(running);
+        }
+    });
+    let done = replay.core.subscribe_events();
+    replay.start_script("A DOWN\nA UP\n");
+    assert!(observed.recv_timeout(Duration::from_secs(4)).unwrap());
+    script_state(&done, |state| state["status"] == "idle");
+    assert_eq!(replay.serial.reports().last(), Some(&SwitchReport::NEUTRAL));
+}
+
+#[test]
 fn wait_hot_edit_freezes_exact_remainder_and_restores_held_input() {
     // PySide6 tests/automation/test_easycon_pause.py → scenarioD.waitHotEdit。
     let corpus: Value = serde_json::from_str(SCRIPT_GOLDEN).unwrap();

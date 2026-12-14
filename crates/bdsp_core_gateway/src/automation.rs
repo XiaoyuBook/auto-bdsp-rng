@@ -1527,6 +1527,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preparation_failure_and_cancel_publish_round_zero_before_reconnect() {
+        // SPEC-LOCK/LOOP：准备事件已发、尚无轮次时，玩家取消和工作线程失败都要结束页面忙碌态。
+        // 直接在网关放行的工作线程内触发，避免在启动回执后抢时间而误测到第一轮。
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let core =
+                CoreGateway::new(crate::GatewayOptions::new(dir.path(), dir.path())).unwrap();
+            let serial = controller_port::MockEasyConTransport::new();
+            core.controller_port()
+                .connect_with("COM17", Box::new(serial.clone()))
+                .unwrap();
+            let rx = core.subscribe_events();
+            let generation = core.automation_devices().generation;
+            let controller = core
+                .reserve_automation_controller(generation.controller)
+                .unwrap();
+            let permit = arbiter::ReadinessChecker::default()
+                .check_and_prepare(&(), &core.arbiter, StopPlan::default())
+                .admission
+                .unwrap();
+            let config = TidConfig::default();
+            let receipt = core
+                .launch_automation(
+                    permit,
+                    generation,
+                    controller,
+                    RunInfo {
+                        kind: TaskKind::Tid,
+                        start_point: config.start,
+                        loop_mode: config.loop_mode,
+                        started_at: wall_ms(),
+                    },
+                    || Ok(None),
+                    move |gateway, context| {
+                        if cancel {
+                            gateway
+                                .request("task.stop", json!({"runId":context.permit.run_id()}))
+                                .unwrap();
+                            context.check()
+                        } else {
+                            Err(WorkflowFailure::script("首轮前准备失败"))
+                        }
+                    },
+                )
+                .unwrap();
+            let deadline = Instant::now() + STOP_TIMEOUT;
+            while core.automation_active() {
+                assert!(Instant::now() < deadline, "首轮前未完成收尾");
+                std::thread::yield_now();
+            }
+            let live: Vec<_> = rx.try_iter().map(|e| e.event).collect();
+            for events in [live, core.snapshot_bundle().events] {
+                // SPEC-LOCK：重连仍须先知道是哪次准备，再收到唯一的第 0 轮报告，不能伪造第 1 轮。
+                let transitions: Vec<_> = events
+                    .iter()
+                    .filter(|e| {
+                        matches!(
+                            e["type"].as_str(),
+                            Some("run.preparing" | "run.started" | "round.started" | "run.stopped")
+                        )
+                    })
+                    .collect();
+                assert_eq!(transitions.len(), 2, "{transitions:?}");
+                assert_eq!(transitions[0]["type"], "run.preparing");
+                assert_eq!(transitions[0]["runId"], receipt["runId"]);
+                assert_eq!(transitions[1]["type"], "run.stopped");
+                let report = &transitions[1]["report"];
+                assert_eq!(report["runId"], receipt["runId"]);
+                assert_eq!(report["round"], 0);
+                assert_eq!(
+                    report["code"],
+                    if cancel { "userStopped" } else { "scriptError" }
+                );
+            }
+            assert!(!core.controller_port().output().input_locked());
+            assert!(
+                serial
+                    .reports()
+                    .iter()
+                    .all(|r| *r == controller_port::SwitchReport::NEUTRAL)
+            );
+            core.shutdown_drain().unwrap();
+        }
+    }
+
+    #[test]
     fn hunt_freeze_uses_six_current_slots_even_with_legacy_sync_paths() {
         let dir = tempfile::tempdir().unwrap();
         let scripts_dir = dir.path().join("scripts");
