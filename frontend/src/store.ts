@@ -26,8 +26,8 @@ export interface TaskView {
   status: 'preparing' | 'running' | 'cancelling' | 'releasing' | 'stopped';
   /** 用户点击停止后、后端回执前的本地标记 */
   stopRequestedAt?: number;
-  stopConfirmed?: boolean;
-  stopOrigin?: 'preparing' | 'running';
+  /** SPEC-LOCK：仅在本地等待停机确认时存在。请求身份不依赖可能复用的运行编号或点击毫秒。 */
+  pendingStop?: { request: symbol; resume: 'preparing' | 'running' };
   round: number;
   phase: Phase;
   phaseLabel: string;
@@ -583,17 +583,26 @@ export function taskStopping(task: TaskView) {
   return task.status === 'cancelling' || task.status === 'releasing';
 }
 
+// SPEC-LOCK：点击停止只锁住按钮。后端尚未确认时，仍须接收正在执行的那一轮的进度。
+function acceptsRunProgress(t: TaskView) {
+  return t.status === 'running' || t.pendingStop?.resume === 'running';
+}
+
+/** 请求停止当前任务并记录点击时刻（毫秒）。发送失败时按最新后端事件恢复，已确认停机或换代则忽略。 */
 export async function stopTask() {
   const t = state.task;
   if (!t || (t.status !== 'running' && t.status !== 'preparing')) return;
-  setState(() => ({ task: { ...t, status: 'cancelling', stopOrigin: t.status === 'preparing' ? 'preparing' : 'running', stopRequestedAt: Date.now() } }));
+  const pendingStop = { request: Symbol(), resume: t.status };
+  setState(() => ({ task: { ...t, status: 'cancelling', pendingStop, stopRequestedAt: Date.now() } }));
   try {
     await api().request('task.stop', { runId: t.runId });
   } catch (e) {
-    if (state.task?.runId === t.runId && state.task.status === 'cancelling' && !state.task.stopConfirmed) {
-      setState((s) => ({ task: { ...s.task!, status: t.status, stopRequestedAt: undefined, stopOrigin: undefined } }));
-      toast('停止请求失败：' + String(e), 'error');
-    }
+    // SPEC-LOCK：新会话可能复用 runId，旧请求失败不能撤销新任务的停止或覆盖停机报告。
+    const current = state.task;
+    if (current?.pendingStop?.request !== pendingStop.request) return;
+    const status = current.pendingStop.resume;
+    setState(() => ({ task: { ...current, status, stopRequestedAt: undefined, pendingStop: undefined } }));
+    toast('停止请求失败：' + errorText(e), 'error');
   }
 }
 
@@ -669,7 +678,12 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
       return { preflight: { ...s.preflight, [e.task === 'starter' ? 'hunt' : e.task]: e.items } };
     case 'run.preparing':
     case 'run.started':
-      if (s.task?.runId === e.runId && (taskStopping(s.task) || s.task.status === 'stopped')) return {};
+      if (s.task?.runId === e.runId && (taskStopping(s.task) || s.task.status === 'stopped')) {
+        // SPEC-LOCK、SPEC-LOOP：取消准备与真实开跑可能交错。只更新失败后应恢复的状态，保持停止中，保留已到的轮次和进度。
+        const t = s.task;
+        if (e.type !== 'run.started' || t.pendingStop?.resume !== 'preparing') return {};
+        return { task: { ...t, pendingStop: { ...t.pendingStop, resume: 'running' }, startedAt: e.startedAt, round: Math.max(1, t.round) } };
+      }
       return {
         // SPEC-09: 新任务按本次配置起步，不能带入上一次运行的旧估算。
         delayEstimate: s.task?.runId === e.runId ? s.delayEstimate : null,
@@ -725,7 +739,7 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
     }
     case 'progress': {
       const t = s.task;
-      if (!t || t.runId !== e.progress.runId || t.round !== e.progress.round || t.status !== 'running') return {};
+      if (!t || t.runId !== e.progress.runId || t.round !== e.progress.round || !acceptsRunProgress(t)) return {};
       const prev = t.progress;
       const waitStartAdv = prev && prev.round === e.progress.round && prev.targetAdv === e.progress.targetAdv ? prev.waitStartAdv : e.progress.currentAdv;
       // SPEC-03/14：保留快照和增量的原始采样时刻与 Adv，收件后用本页单调时间插值。
@@ -774,23 +788,25 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
     case 'run.stopping': {
       const t = s.task;
       if (!t || t.runId !== e.runId || t.status === 'stopped') return {};
-      return { task: { ...t, status: e.type === 'run.releasing' || t.status === 'running' || t.status === 'releasing' || t.stopOrigin === 'running' ? 'releasing' : 'cancelling', stopConfirmed: true, stopRequestedAt: t.stopRequestedAt ?? Date.now() } };
+      // SPEC-LOCK：任一停机回执都会使本地请求失效，此后不再接收倒计时和眨眼进度。
+      const releasing = e.type === 'run.releasing' || t.status === 'releasing' || acceptsRunProgress(t);
+      return { task: { ...t, status: releasing ? 'releasing' : 'cancelling', pendingStop: undefined, stopRequestedAt: t.stopRequestedAt ?? Date.now() } };
     }
     case 'run.stopped': {
       const t = s.task;
       // SPEC-06: 准备阶段（第 0 轮）可能没有本地任务，设备故障也必须全局显示。
       const fault = e.report.code === 'deviceLost' ? { deviceFault: e.report } : {};
       if (!t || t.runId !== e.report.runId) return fault;
-      return { ...fault, task: { ...t, status: 'stopped', report: e.report, progress: undefined, phase: 'idle' } };
+      return { ...fault, task: { ...t, status: 'stopped', pendingStop: undefined, report: e.report, progress: undefined, phase: 'idle' } };
     }
     case 'capture.progress': {
       const capture = { done: e.done, total: e.total, mode: e.mode, test: e.test };
       const t = s.task;
       if (e.runId !== undefined) {
-        if (!t || t.status !== 'running' || e.runId !== t.runId || e.round !== t.round) return {};
+        if (!t || !acceptsRunProgress(t) || e.runId !== t.runId || e.round !== t.round) return {};
         return { task: { ...t, capture } };
       }
-      if (s.sample && t?.status === 'running' && isBlinkPhase(t.phase)) return { task: { ...t, capture } };
+      if (s.sample && t && acceptsRunProgress(t) && isBlinkPhase(t.phase)) return { task: { ...t, capture } };
       return { capture, ...(s.capture ? {} : { captureWarning: null }) };
     }
     case 'capture.warning':

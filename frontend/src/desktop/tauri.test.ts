@@ -2,15 +2,16 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import type { BackendEvent, Devices, SeedConfig, TidConfig } from '../contract/types';
-import { beginSeedEdit, connectBackend, etaNow, getState, openEyeCanvas, setState } from '../store';
+import { beginSeedEdit, connectBackend, controllerOccupied, etaNow, getState, openEyeCanvas, setState, stopTask } from '../store';
 import { SeedConfigField } from '../ui/SeedConfigEditor';
 import { createDesktopBackend } from './backend';
 import { TauriBackend, type TauriEvent, type TauriRuntime, type TauriSnapshot } from './tauri';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>(r => { resolve = r; });
-  return { promise, resolve };
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 function host() {
@@ -85,6 +86,109 @@ describe('Tauri 宿主适配器', () => {
     h.send(keyboard);
     await vi.waitFor(() => expect(h.off).toHaveBeenCalledOnce());
     expect(receive).toHaveBeenCalledTimes(4);
+  });
+
+  // SPEC-LOCK、SPEC-LOOP：停止 IPC 和运行事件走不同通道。准备中与运行中各按一次停止，核验期间唯一的进度和重试。
+  it.each(['hunt', 'starter', 'tid'] as const)('%s 停止请求失败恢复本轮最新进度，停机确认优先于迟到的错误', async kind => {
+    const previous = getState();
+    vi.useFakeTimers();
+    const h = host();
+    const run = { runId: 'stop', kind, startPoint: 'script', loop: { kind: 'infinite' }, startedAt: 1 } as const;
+    h.invoke.mockResolvedValueOnce(snapshot({ events: [hello, { ...run, type: 'run.preparing' }] }));
+    h.registration.resolve(h.off);
+    const off = connectBackend(new TauriBackend(h.runtime));
+    let seq = 0;
+    const send = (event: BackendEvent) => h.send({ sessionEpoch: 'a', slice: 'run', sliceSeq: ++seq, event });
+    const { runId } = run;
+    const species = kind === 'starter' ? 387 : kind === 'tid' ? 0 : 483;
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      for (const round of [1, 2]) {
+        const pending = deferred<void>();
+        h.invoke.mockReturnValueOnce(pending.promise);
+        const stop = stopTask();
+        await stopTask();
+        expect(h.invoke).toHaveBeenCalledTimes(1 + round);
+        expect(h.invoke).toHaveBeenLastCalledWith('host_request', { command: 'task.stop', payload: { runId } });
+        if (round === 1) send({ ...run, type: 'run.started', startedAt: 2 });
+        send({ type: 'round.started', summary: { runId, round, kind, startedAt: 2, outcome: 'running', candidateCount: 0,
+          frozen: { delay: 8, strategy: 'fixed', species, scriptWaitFrames: 0 }, warnings: [], researchCount: 0 } });
+        send({ type: 'phase', runId, round, phase: 'capture', label: '测种' });
+        const blink = { type: 'capture.progress', runId, round, done: 7, total: kind === 'tid' ? 64 : 40, mode: kind === 'tid' ? 'tid' : 'seed' } as const;
+        send(blink);
+        send({ ...blink, round: round - 1, done: 26 });
+        expect(getState().task?.status).toBe('cancelling');
+        expect(controllerOccupied(getState())).toBe(true);
+        const progress = { runId, round, at: Date.now(), baseAdv: 1, currentAdv: 42, targetAdv: 73, triggerAdv: 65, etaMs: 23000 };
+        const wait = () => {
+          send({ type: 'phase', runId, round, phase: 'waitTrigger', label: '等待触发' });
+          send({ type: 'progress', progress });
+          send({ type: 'progress', progress: { ...progress, runId: 'old', currentAdv: 99 } });
+        };
+        if (round === 2) wait();
+        pending.reject({ message: '未送达' });
+        await stop;
+        expect.soft(getState().task).toMatchObject({ status: 'running', startedAt: 2, round, summary: { round } });
+        expect.soft(getState().toasts.at(-1)?.text).toBe('停止请求失败：未送达');
+        if (round === 1) {
+          expect.soft(getState().task?.capture?.done).toBe(7);
+          wait();
+        }
+        expect.soft(getState().task?.progress).toMatchObject(progress);
+      }
+      const last = deferred<void>();
+      h.invoke.mockReturnValueOnce(last.promise);
+      const stopped = stopTask();
+      // 任何一个停机事件都可能先于 IPC 错误到达，包括设备掉线直接送达的报告。
+      if (kind === 'hunt') send({ type: 'run.stopping', runId, by: 'user' });
+      if (kind === 'starter') send({ type: 'run.releasing', runId });
+      if (kind === 'tid') send({ type: 'run.stopped', report: { runId, round: 2, phase: 'waitTrigger', code: 'deviceLost',
+        title: '设备断开', detail: '', evidence: [], candidateIds: [], suggestions: [] } });
+      send({ type: 'capture.progress', runId, round: 2, done: 32, total: 40, mode: 'seed' });
+      last.reject(new Error('迟到的错误'));
+      await stopped;
+      expect(getState().task?.status).toBe(kind === 'tid' ? 'stopped' : 'releasing');
+      if (kind === 'tid') expect(getState().deviceFault?.title).toBe('设备断开');
+      expect(getState().task?.capture).toBeUndefined();
+      expect(getState().toasts.at(-1)?.text).not.toContain('迟到的错误');
+    } finally {
+      off();
+      setState(() => previous);
+      vi.useRealTimers();
+    }
+  });
+
+  // SPEC-LOCK：换代后运行编号、点击毫秒都能相同，旧错误不能解锁新请求或提示玩家重试。
+  it('重连复用运行编号时仅本次停止失败能恢复按钮', async () => {
+    const previous = getState();
+    vi.useFakeTimers();
+    const h = host();
+    const run = { type: 'run.preparing', runId: 'same', kind: 'tid', startPoint: 'script', loop: { kind: 'once' }, startedAt: 1 } as const;
+    const old = deferred<void>(), current = deferred<void>();
+    h.invoke.mockResolvedValueOnce(snapshot({ events: [hello, run] })).mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce(snapshot({ sessionEpoch: 'b', events: [hello, run] })).mockReturnValueOnce(current.promise);
+    h.registration.resolve(h.off);
+    const off = connectBackend(new TauriBackend(h.runtime));
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const first = stopTask();
+      h.send({ sessionEpoch: 'b', slice: 'activity', sliceSeq: 1, event: hello });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getState().task?.status).toBe('preparing');
+      const second = stopTask();
+      old.reject(new Error('旧会话'));
+      await first;
+      expect.soft(getState().task?.status).toBe('cancelling');
+      expect.soft(getState().toasts).toEqual(previous.toasts);
+      current.reject(new Error('新会话'));
+      await second;
+      expect(getState().task).toMatchObject({ status: 'preparing', round: 0 });
+      expect(getState().toasts.at(-1)?.text).toContain('新会话');
+    } finally {
+      off();
+      setState(() => previous);
+      vi.useRealTimers();
+    }
   });
 
   // SPEC-03/14、对接契约 §3：快照和增量均从采样时刻倒数，收到重复事件也不能重开等待。
