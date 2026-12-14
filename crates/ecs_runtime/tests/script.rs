@@ -304,6 +304,22 @@ fn integer_declarations_must_run_once_on_the_selected_path() {
         ("FOR 1\nFOR 2\nBREAK 2\nNEXT", "NEXT", false),
         ("FOR 1", "NEXT", true),
         ("FOR 2", "NEXT", false),
+        // SPEC-05：先赋值再无条件跳出只会写一次。跳过 BREAK 的 CONTINUE 仍会重复写。
+        ("WHILE 1", "BREAK\nEND", true),
+        ("FOR 2", "BREAK\nNEXT", true),
+        ("FOR", "BREAK\nNEXT", true),
+        (
+            "FOR $i=3 TO 1 STEP -1\nIF $i==3",
+            "ENDIF\nBREAK\nNEXT",
+            true,
+        ),
+        ("FOR 2", "IF 1\nCONTINUE\nENDIF\nBREAK\nNEXT", false),
+        ("FOR 2", "IF 0\nBREAK\nENDIF\nNEXT", false),
+        ("WHILE 0", "BREAK\nEND", false),
+        ("FOR 0", "BREAK\nNEXT", false),
+        ("FOR 2\nFOR 2", "BREAK\nNEXT\nNEXT", false),
+        ("FOR 2", "FOR 2\nCONTINUE\nNEXT\nBREAK\nNEXT", true),
+        ("FOR 2\nBREAK", "NEXT", false),
         ("IF 1", "ENDIF", true),
         ("IF 1 / 0", "ENDIF", false),
         ("IF 1 OR 1 / 0", "ENDIF", true),
@@ -332,6 +348,65 @@ fn integer_declarations_must_run_once_on_the_selected_path() {
         assert_eq!(applied, valid, "{text}");
         assert_eq!(accepted, valid, "{text}");
     }
+}
+
+#[test]
+fn counted_guards_admit_exactly_one_real_parameter_write() {
+    // SPEC-05：按计数器实际取值独立统计写入次数。先 CONTINUE 会跳过这次写入，声明后 BREAK
+    // 则保留本次。验证负步长、端点、越过分界值及跨零，执行副本必须真正按 A 37 毫秒。
+    for (first, last, step) in [(-3, 4, 2), (4, -3, -2), (1, 3, 1), (-1, 1, 1)] {
+        let values: Vec<_> = std::iter::successors(Some(first), |i| Some(i + step))
+            .take_while(|&i| if step > 0 { i <= last } else { i >= last })
+            .collect();
+        for threshold in -4..=5 {
+            for op in ["==", "!=", "<", "<=", ">", ">="] {
+                let selected = |&i: &i32| match op {
+                    "==" => i == threshold,
+                    "!=" => i != threshold,
+                    "<" => i < threshold,
+                    "<=" => i <= threshold,
+                    ">" => i > threshold,
+                    _ => i >= threshold,
+                };
+                let count = values.iter().copied().filter(selected).count();
+                let condition = format!("IF $i {op} {threshold}");
+                let write = "_目标帧数=10\nA _目标帧数";
+                for (body, once) in [
+                    (format!("{condition}\n{write}\nENDIF"), count == 1),
+                    (
+                        format!("{condition}\nCONTINUE\nENDIF\n{write}"),
+                        values.len() - count == 1,
+                    ),
+                    (
+                        format!("{write}\n{condition}\nBREAK\nENDIF"),
+                        selected(&first),
+                    ),
+                ] {
+                    let text = format!("FOR $i={first} TO {last} STEP {step}\n{body}\nNEXT");
+                    let mut program = compile_text("循环.ecs", &text).unwrap();
+                    let admitted = program.integer_initializer("_目标帧数").is_some();
+                    program.replace_entry_integer("_目标帧数", 37);
+                    let (events, clock, mut pad, mut labels, _) = fixtures();
+                    let mut runtime =
+                        ScriptRuntime::new("循环", program, clock.clone(), &mut pad, &mut labels);
+                    let applied = drain(&mut runtime, &clock).is_ok()
+                        && events
+                            .borrow()
+                            .contains(&Event::Input(37, button("A", false)));
+                    assert_eq!(applied, once, "{text}");
+                    assert_eq!(admitted, once, "{text}");
+                }
+            }
+        }
+    }
+    // 两端跨度超过 i32::MAX，预检仍只需分析比较边界，不运行玩家循环。
+    let text = "FOR $i=-2147483647 TO 2147483647\nIF $i==2147483647\n_目标帧数=10\nA _目标帧数\nENDIF\nNEXT";
+    assert_eq!(
+        compile_text("大范围.ecs", text)
+            .unwrap()
+            .integer_initializer("_目标帧数"),
+        Some("10")
+    );
 }
 
 #[test]

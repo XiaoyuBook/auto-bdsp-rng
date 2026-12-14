@@ -28,6 +28,11 @@ fn rejects_invalid_advance_before_any_controller_input() {
         "IF 1\n$参数 = 0\nELSE\n$参数 = 1\nENDIF\n_目标帧数 = 10 / $参数\nA 1",
         "IF 1 / 0\n$参数 = 1\nENDIF\n_目标帧数 = $参数",
         "FOR 1\nBREAK\n_目标帧数 = 1\nNEXT\nA 1",
+        // SPEC-05：即使出现 BREAK，也不能把跳过、反复执行或依赖旧变量的赋值算作一次。
+        "FOR 2\n_目标帧数=1\nCONTINUE\nBREAK\nNEXT",
+        "FOR $i=1 TO 3\nIF $i>=2\n_目标帧数=1\nENDIF\nNEXT",
+        "$x=2\nFOR $i=0 TO 1\nIF $i!=$x\n_目标帧数=1\nENDIF\nNEXT",
+        "WHILE 0\n_目标帧数=1\nBREAK\nEND",
         "FOR 2\n$参数 = 0\nNEXT\n_目标帧数 = 10 / $参数",
         "FUNC 计算($值: INT): INT\nRETURN $值\nENDFUNC\n_目标帧数 = 计算('1')",
         // SPEC-05：预检验证原声明，执行副本再替换右值。确定的越界和字符串必须在测种首键前拦下。
@@ -71,6 +76,54 @@ fn rejects_invalid_advance_before_any_controller_input() {
         );
         assert_eq!(replay.reports().len(), before, "{text}");
     }
+    replay.shutdown();
+}
+
+#[test]
+fn spec05_loop_advance_reaches_the_wire_after_gateway_admission() {
+    use arbiter::Clock;
+    use controller_port::{SwitchButton, SwitchReport};
+
+    // SPEC-05：达克莱伊黄金行 295，Delay 258，无闪帧。测种后应过 37 帧，验证不会按默认 10 松开。
+    let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+    let text = "FOR 2\n_目标帧数=10\nA _目标帧数\nBREAK\nNEXT";
+    replay.request("scripts.save", json!({"path":"advance.txt","text":text}));
+    let ivs = [31, 22, 31, 25, 27, 31];
+    let config = full_hunt_config(json!({
+        "target":{"species":491,"groups":[{"ivMin":ivs,"ivMax":ivs,"height":[143,143],"weight":[70,70]}]},
+        "seedConfigId":"config_hunt_replay.json", "start":"capture", "range":295, "maxWait":1,
+        "delay":{"strategy":"fixed","base":258,"nextEstimate":258,"window":5}, "shinyThresholdSec":0,
+        "scripts":{"advance":"advance.txt","shiny":"shiny.txt"}
+    }));
+    let checks = replay.request("hunt.preflight", json!({"config":config}));
+    assert!(
+        checks["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == "advance" && i["status"] == "ok"),
+        "{checks}"
+    );
+    replay.request("hunt.start", json!({"config":config}));
+    replay.capture(1, &replay::corpus());
+    assert_eq!(
+        replay.event("target.locked", |_| true)["candidate"]["adv"],
+        295
+    );
+    let pressed = replay.pressed_index(replay.capture_fence, |r| r.buttons == [SwitchButton::A]);
+    let start = replay.clock.now_ms();
+    // 在模拟串口回调处取松键时刻。即使后续的校正也能消费时钟推进，提前松开仍会留下证据。
+    let clock = replay.clock.clone();
+    let (times, received) = std::sync::mpsc::channel();
+    replay.serial.observe_reports(move |_| {
+        let _ = times.send(clock.now_ms());
+    });
+    replay.clock.tick_to(start + 36);
+    replay.clock.tick_to(start + 37);
+    replay.event("phase", |e| e["phase"] == "correction");
+    assert_eq!(replay.reports()[pressed + 1], SwitchReport::NEUTRAL);
+    assert_eq!(received.try_recv().unwrap(), start + 37);
+    replay.core.emergency_stop();
     replay.shutdown();
 }
 

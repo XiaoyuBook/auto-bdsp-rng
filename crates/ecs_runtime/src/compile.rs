@@ -335,13 +335,13 @@ impl ScriptProgram {
                 // SPEC-30：运行时的循环计数变量只读，不能用来接收自动化参数。
                 return None;
             }
-            // SPEC-05：多次循环中每轮都写的同一常量仍是确定值。循环携带的变量不能用第一轮
-            // 代替末轮，且反复执行的只读赋值本身就会失败。
-            if repeated.is_some() {
+            // SPEC-05：反复赋同一个常量或复制外部不变的值，循环后仍确定。循环内改写过的变量
+            // 不能用第一轮代替末轮，且反复执行的只读赋值本身就会失败。
+            if let Some(owner) = repeated {
                 if key.starts_with('_') {
                     return None;
                 }
-                certain &= op == "=" && reads.clone().next().is_none();
+                certain &= op == "=" && reads.clone().all(|key| !loop_writes[owner].contains(&key));
             }
             // SPEC-05：直接常量仍复用真实运算，反复组合既有集合时保留下标与长度而不展开。
             let materialize = binding == (false, name)
@@ -396,6 +396,112 @@ impl ScriptProgram {
         initializer
     }
 
+    // SPEC-05：循环可能运行多轮，却只有一轮真正写入参数。只跟踪赋值和本层跳转，
+    // 按只读计数器与常量的比较边界分段。同一段控制流相同，不按玩家的循环次数展开。
+    // 可变条件或多轮都写时退回原有的循环依赖检查，不能拿第一次写入证明整段可执行。
+    fn single_write_pass(&self, owner: &[usize], bounds: Option<[i64; 3]>) -> Option<i32> {
+        let counter = bounds
+            .and_then(|_| loop_counter(head(&self.signatures[owner]).1))
+            .map(|(key, _)| key);
+        let [first, last, step] = bounds.unwrap_or([0, 0, 1]);
+        let count = (last - first) / step + 1;
+        let mut cuts = BTreeSet::from([0, count]);
+        let mut actions = Vec::new();
+        let start = self.positions[&(owner.to_vec(), 0)];
+        for ins in self.code[start..]
+            .iter()
+            .take_while(|i| i.address.starts_with(owner))
+        {
+            if ins.address.len() <= owner.len() {
+                continue;
+            }
+            match &ins.op {
+                Op::Set(_) => actions.push(ins),
+                Op::Jump(to) if self.code[*to].address == owner => actions.push(ins),
+                // IF、ELIF 的条件地址比语句多一级。只接受字面条件和计数器的直接比较。
+                Op::Branch { .. } if ins.address.len() % 2 == 1 => {
+                    let index = |e: &Expr| matches!(e, Expr::Read(k) if Some(k.as_str())==counter);
+                    let value = match expr::parse(self.signatures.get(&ins.address)?).ok()? {
+                        Expr::Value(_) => continue,
+                        e if index(&e) => 0,
+                        Expr::Binary(op, a, b)
+                            if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") =>
+                        {
+                            let other = if index(&a) {
+                                *b
+                            } else if index(&b) {
+                                *a
+                            } else {
+                                return None;
+                            };
+                            // 不能用空环境把外部变量算成 0，否则可能误放重复写入的只读参数。
+                            match other {
+                                Expr::Value(Value::Int(n)) => i64::from(n),
+                                Expr::Unary(sign, v) if matches!(sign.as_str(), "-" | "+") => {
+                                    let Expr::Value(n) = *v else { return None };
+                                    i64::from(expr::unary(&sign, n).ok()?.int().ok()?)
+                                }
+                                _ => return None,
+                            }
+                        }
+                        _ => return None,
+                    };
+                    // 与终点一样先在 i64 中算轮次。分界值不一定命中，前后两侧也要分别检查。
+                    let at = (value - first) / step;
+                    cuts.extend([at, at + 1].into_iter().filter(|k| (0..count).contains(k)));
+                }
+                _ => {}
+            }
+        }
+        // 按实际顺序先处理 BREAK / CONTINUE。只要走完同段两轮仍写入，就不能认作单轮。
+        let mut only = None;
+        let mut cuts = cuts.into_iter().peekable();
+        while let Some(at) = cuts.next()
+            && let Some(&end) = cuts.peek()
+        {
+            let current = (first + step * at) as i32;
+            let mut inputs = BTreeMap::new();
+            if let Some(key) = counter {
+                inputs.insert(
+                    self.variable_key(owner, key),
+                    Initial::Known(Value::Int(current)),
+                );
+            }
+            let mut writes = false;
+            'action: for ins in &actions {
+                for depth in (owner.len() + 2..ins.address.len()).step_by(2) {
+                    let guard = &ins.address[..depth];
+                    if head(&self.signatures[guard]).0 != "IF" {
+                        return None;
+                    }
+                    match self.initial_branch(guard, &inputs, None)? {
+                        InitialBranch::Selected(arm) if arm == ins.address[depth] => {}
+                        InitialBranch::Selected(_) | InitialBranch::Skipped => continue 'action,
+                        _ => return None,
+                    }
+                }
+                if matches!(ins.op, Op::Jump(_)) {
+                    match head(&self.signatures[&ins.address]).0.as_str() {
+                        "BREAK" => return only,
+                        "CONTINUE" => break,
+                        _ => return None,
+                    }
+                }
+                if !writes {
+                    if only.is_some() {
+                        return None;
+                    }
+                    only = Some(current);
+                    writes = true;
+                }
+            }
+            if writes && (bounds.is_none() || end - at > 1) {
+                return None;
+            }
+        }
+        only
+    }
+
     // SPEC-05：按编译器的分支地址选择真正会运行的赋值。只解释纯条件，不执行脚本来试探设备，
     // 也不逐次展开可能无限次的循环。已知空循环不产生写入，多次循环的最终值留给执行器。
     fn initial_branch(
@@ -404,7 +510,7 @@ impl ScriptProgram {
         vars: &BTreeMap<(bool, &str), Initial>,
         changing: Option<&BTreeSet<(bool, &str)>>,
     ) -> Option<InitialBranch> {
-        use InitialBranch::{Dynamic, Repeated, Selected, Skipped};
+        use InitialBranch::{Dynamic, Repeated, Selected, Single, Skipped};
         let evaluate =
             |text: &str| self.initial_value(expr::parse(text).ok()?, vars, true, owner, changing);
         let (kind, test) = head(&self.signatures[owner]);
@@ -424,9 +530,15 @@ impl ScriptProgram {
                 }
                 Skipped
             }
-            "WHILE" if evaluate(test)?.truth() == Some(false) => Skipped,
-            "FOR" if !test.is_empty() => {
-                // SPEC-05：与 LoopTest 一样包含终点，支持负步长。用前两拍判断次数，绝不逐次展开。
+            // SPEC-05：先确认实际进入循环。空范围、未知条件即使有 BREAK 也不能证明声明执行过。
+            "WHILE" => match evaluate(test)?.truth() {
+                Some(false) => Skipped,
+                Some(true) => self.single_write_pass(owner, None).map_or(Dynamic, Single),
+                _ => Dynamic,
+            },
+            "FOR" if test.is_empty() => self.single_write_pass(owner, None).map_or(Dynamic, Single),
+            "FOR" => {
+                // SPEC-05：与 LoopTest 一样包含终点，支持负步长。多次循环只检查条件分界。
                 let (first, last, step) =
                     loop_range(test).map_or(("1", test, "1"), |(_, values)| values);
                 let mut bounds = [0_i64; 3];
@@ -445,9 +557,10 @@ impl ScriptProgram {
                 if !within(first) {
                     Skipped
                 } else if within(first + step) {
-                    Repeated
+                    self.single_write_pass(owner, Some(bounds))
+                        .map_or(Repeated, Single)
                 } else {
-                    InitialBranch::Single(first as i32)
+                    Single(first as i32)
                 }
             }
             _ => Dynamic,

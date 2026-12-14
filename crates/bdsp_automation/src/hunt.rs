@@ -3371,6 +3371,42 @@ mod tests {
     }
 
     #[test]
+    fn spec05_loop_declaration_drives_one_real_advance_press() {
+        // SPEC-05：原版对这些入口注入 37 时均只按 A 37 ms。必须用自动副本和模拟报文验证，
+        // 不能只看编辑器的形参或预检返回成功。条件内的参数在同一分支中读取。
+        for text in [
+            "FOR 2\n_目标帧数=10\nA _目标帧数\nBREAK\nNEXT",
+            "WHILE 1\n_目标帧数=10\nBREAK\nEND\nA _目标帧数",
+            "FOR $i=1 TO 2\nIF $i==2\n_目标帧数=10\nA _目标帧数\nENDIF\nNEXT",
+            "$x=0\n$y=1\nFOR 2\n$x=$y\nNEXT\nIF $x\n_目标帧数=10\nA _目标帧数\nENDIF",
+            "$x=0\nFOR $i=1 TO 2\nIF $i==1\nCONTINUE\nENDIF\n$x=1\nNEXT\nIF $x\n_目标帧数=10\nA _目标帧数\nENDIF",
+            "$x=0\nFOR $i=1 TO 2\nIF $i==2\nBREAK\nENDIF\n$x=1\nNEXT\nIF $x\n_目标帧数=10\nA _目标帧数\nENDIF",
+        ] {
+            let h = Harness::new();
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                h.now.advance_by(duration);
+            };
+            let ctx = h.context(&sleep);
+            let script =
+                FrozenScript::compile(&ScriptBundle::standalone("循环.ecs", text)).unwrap();
+            assert_eq!(script.missing_advance_input(false, false), None, "{text}");
+            let start = h.now.now_ms();
+            script.run_hunt_advance(&ctx, 37, false, false).unwrap();
+            let reports = h.transport.reports();
+            let keys: Vec<_> = reports
+                .iter()
+                .flat_map(|r| r.buttons.iter().copied())
+                .collect();
+            assert_eq!(keys, [SwitchButton::A], "{text}");
+            assert_eq!(h.now.now_ms() - start, 37, "{text}");
+            assert_eq!(
+                reports.last(),
+                Some(&bdsp_actions::controller_port::SwitchReport::NEUTRAL)
+            );
+        }
+    }
+
+    #[test]
     fn spec05_advance_clears_legacy_underground_variable_for_each_post_transition_segment() {
         let h = Harness::new();
         let sleep = |duration, _: &arbiter::CancelToken| {
