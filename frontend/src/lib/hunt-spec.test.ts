@@ -200,3 +200,14 @@ describe('定点配置行为规格', () => {
     expect(Object.hasOwn(normalizeTargetFilter({ shiny: 'either', height: [0, 255], weight: [0, 255] }), 'weight')).toBe(false);
   });
 });
+
+// SPEC-21/32：原版 5d926c9 的 _STATIC_TEMPLATE_ROWS 独立列出保底数。目标提示必须与生成预设一致。
+it('原版全部定点预设在目标卡片显示正确的保底 V 数', () => {
+  const none = [133, 387, 390, 393, 440, 442, 447, 479];
+  const three = [138, 140, 142, 144, 145, 146, 150, 151, 243, 244, 245, 249, 250, 345, 347, 377, 378, 379, 380, 381,
+    382, 383, 384, 385, 408, 410, 425, 480, 481, 482, 483, 484, 485, 486, 487, 488, 491, 492, 493];
+  for (const species of [...none, ...three]) {
+    const html = renderConfig({ target: { species, groups: [{}] } });
+    expect(html, `#${species}`).toContain(none.includes(species) ? '无保底 V' : '保底 3V');
+  }
+});

@@ -9,6 +9,7 @@ export interface Species {
   group: string;
 }
 
+// SPEC-21/32：目标卡片按定点模板显示保底个体值。飘飘球和七种化石也保底 3V，不按分组推断。
 export const SPECIES: Species[] = [
   { id: 387, name: '草苗龟', level: 5, flawless: 0, genderRatio: 31, kind: 'starter', group: '御三家' },
   { id: 390, name: '小火焰猴', level: 5, flawless: 0, genderRatio: 31, kind: 'starter', group: '御三家' },
@@ -46,17 +47,17 @@ export const SPECIES: Species[] = [
   { id: 385, name: '基拉祈', level: 5, flawless: 3, genderRatio: 255, kind: 'gift', group: '特典' },
   { id: 479, name: '洛托姆', level: 15, flawless: 0, genderRatio: 255, kind: 'static', group: '定点' },
   { id: 442, name: '花岩怪', level: 25, flawless: 0, genderRatio: 127, kind: 'static', group: '定点' },
-  { id: 425, name: '飘飘球', level: 22, flawless: 0, genderRatio: 127, kind: 'static', group: '定点' },
+  { id: 425, name: '飘飘球', level: 22, flawless: 3, genderRatio: 127, kind: 'static', group: '定点' },
   { id: 133, name: '伊布', level: 5, flawless: 0, genderRatio: 31, kind: 'gift', group: '赠送' },
   { id: 440, name: '小福蛋', level: 1, flawless: 0, genderRatio: 254, kind: 'gift', group: '赠送' },
   { id: 447, name: '利欧路', level: 1, flawless: 0, genderRatio: 31, kind: 'gift', group: '赠送' },
-  { id: 138, name: '菊石兽', level: 1, flawless: 0, genderRatio: 31, kind: 'fossil', group: '化石' },
-  { id: 140, name: '化石盔', level: 1, flawless: 0, genderRatio: 31, kind: 'fossil', group: '化石' },
-  { id: 142, name: '化石翼龙', level: 1, flawless: 0, genderRatio: 31, kind: 'fossil', group: '化石' },
-  { id: 345, name: '触手百合', level: 1, flawless: 0, genderRatio: 31, kind: 'fossil', group: '化石' },
-  { id: 347, name: '太古羽虫', level: 1, flawless: 0, genderRatio: 31, kind: 'fossil', group: '化石' },
-  { id: 408, name: '头盖龙', level: 1, flawless: 0, genderRatio: 31, kind: 'fossil', group: '化石' },
-  { id: 410, name: '盾甲龙', level: 1, flawless: 0, genderRatio: 31, kind: 'fossil', group: '化石' },
+  { id: 138, name: '菊石兽', level: 1, flawless: 3, genderRatio: 31, kind: 'fossil', group: '化石' },
+  { id: 140, name: '化石盔', level: 1, flawless: 3, genderRatio: 31, kind: 'fossil', group: '化石' },
+  { id: 142, name: '化石翼龙', level: 1, flawless: 3, genderRatio: 31, kind: 'fossil', group: '化石' },
+  { id: 345, name: '触手百合', level: 1, flawless: 3, genderRatio: 31, kind: 'fossil', group: '化石' },
+  { id: 347, name: '太古羽虫', level: 1, flawless: 3, genderRatio: 31, kind: 'fossil', group: '化石' },
+  { id: 408, name: '头盖龙', level: 1, flawless: 3, genderRatio: 31, kind: 'fossil', group: '化石' },
+  { id: 410, name: '盾甲龙', level: 1, flawless: 3, genderRatio: 31, kind: 'fossil', group: '化石' },
 ];
 
 export const speciesById = new Map(SPECIES.map((s) => [s.id, s]));
