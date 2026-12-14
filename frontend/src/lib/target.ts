@@ -43,7 +43,9 @@ export function characteristicName(id: number) {
 export function filterCharacteristicIds(filter: TargetFilter) {
   if (filter.characteristicIds?.length) return filter.characteristicIds;
   return (filter.characteristics ?? []).flatMap((name) => {
-    const id = idsByName.get(name) ?? characteristicAliases.get(name);
+    // SPEC-21：旧译名与标准名称都按去除首尾空白的文本匹配，保留草稿原文。
+    const text = name.trim();
+    const id = idsByName.get(text) ?? characteristicAliases.get(text);
     return id === undefined ? [] : [id];
   });
 }

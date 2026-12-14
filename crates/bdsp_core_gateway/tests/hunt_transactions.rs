@@ -378,6 +378,8 @@ fn invalid_documents_cannot_be_hidden_or_replaced_by_any_entry() {
         "duplicate_species",
         "duplicate_mode",
         "target_array",
+        "unknown_nature",
+        "unknown_characteristic",
         "loop_array",
         "start_object",
         "on_fail",
@@ -413,6 +415,13 @@ fn invalid_documents_cannot_be_hidden_or_replaced_by_any_entry() {
         match case {
             // SPEC-09/10/9C：位置数组、对象形式的字符串枚举、未知策略均不得借单项写回改成另一种设置。
             "target_array" => stored["target"] = json!([387, [{}]]),
+            // SPEC-21/9C：原件上的生效名称失效时，单项 Delay、校准和缓存整档也不能改写它。
+            "unknown_nature" => {
+                stored["target"]["groups"] = json!([{}, {"natures":["不存在的性格"]}])
+            }
+            "unknown_characteristic" => {
+                stored["target"]["groups"] = json!([{}, {"characteristics":["不存在的个性"]}])
+            }
             "loop_array" => stored["loop"] = json!(["count", 123]),
             "start_object" => stored["start"] = json!({"capture":null}),
             "on_fail" => stored["correction"]["onFail"] = json!("oops"),
@@ -1388,6 +1397,142 @@ fn preview_with(g: &CoreGateway, payload: &Value) -> Value {
         .find(|i| i["id"] == "delay")
         .unwrap()
         .clone()
+}
+
+#[test]
+fn spec9c_filter_names_protect_saved_hunt_and_starter_targets() {
+    // SPEC-08/21/9C：可以先保存没有脚本的草稿，不能把第二组的错误选项存到下一轮。
+    let dir = tempfile::tempdir().unwrap();
+    let g = gateway(dir.path());
+    let file = dir.path().join("automation/hunt.json");
+    for starter in [false, true] {
+        let mut config = read(&g);
+        config["starterAuto"] = json!(starter);
+        config["target"]["groups"] =
+            json!([{}, {"natures":[" 胆小 "],"characteristics":[" 喜欢跑步 "],"扩展":23}]);
+        let saved = save(&g, &config);
+        assert_eq!(read(&g)["target"], config["target"]);
+        let before = fs::read(&file).unwrap();
+        let events = g.subscribe_events();
+        for (field, group) in [
+            ("性格", json!({"natures":["不存在的性格"]})),
+            ("个性", json!({"characteristics":["不存在的个性"]})),
+            (
+                "性格",
+                json!({"natures":["胆小", " "], "characteristicIds":[15]}),
+            ),
+            (
+                "个性",
+                json!({"characteristicIds":[], "characteristics":["喜欢跑步", "未知"]}),
+            ),
+            (
+                "个性",
+                json!({"characteristicIds":[30], "characteristics":["喜欢跑步"]}),
+            ),
+            // SPEC-9C：有效编号仅允许忽略不再使用的译名，不能掩盖数组类型损坏。
+            (
+                "个性",
+                json!({"characteristicIds":[15], "characteristics":[1]}),
+            ),
+        ] {
+            let mut draft = saved.clone();
+            draft["target"]["groups"][1] = group.clone();
+            for updates in [json!([]), json!([update(387, starter, 72)])] {
+                for command in ["hunt.saveConfig", "hunt.preflight", "hunt.start"] {
+                    let result = g.request(command, json!({"config":draft,"delayUpdates":updates}));
+                    assert!(
+                        fs::read(&file).unwrap() == before,
+                        "{command} 改写原件 {group}"
+                    );
+                    let err = result.unwrap_err();
+                    assert_eq!(err.code.as_deref(), Some("CONFIG_INVALID"));
+                    assert!(
+                        err.message.contains("第 2 组")
+                            && err.message.contains(field)
+                            && err.message.contains("原配置未修改")
+                            && !err.message.contains("备份"),
+                        "{err:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(read(&g), saved);
+        assert!(
+            !events
+                .try_iter()
+                .any(|e| e.event["type"] == "delay.estimate")
+        );
+    }
+}
+
+#[test]
+fn spec9c_filter_names_preserve_legacy_labels_and_prefer_nonempty_ids() {
+    // SPEC-21：全部标准名称和旧译名都可用。非空编号使残留文字失效，往返时仍保留原文。
+    let dir = tempfile::tempdir().unwrap();
+    let g = gateway(dir.path());
+    let names = json!({"natures": bdsp_rng::species::NATURES, "characteristics": bdsp_rng::species::CHARACTERISTICS});
+    let aliases = json!({"characteristics":[" 喜欢跑步 ","冒失","有点轻浮","非常讲究","意志坚强","讨厌输","有一点点爱逞强","很爱面子"]});
+    let ids = json!({"characteristicIds":[0,15,29],"characteristics":["不再使用的译名"]});
+    let mut config = read(&g);
+    config["target"]["groups"] =
+        json!([names, aliases, ids, {"natures":[],"characteristics":[],"characteristicIds":[]}]);
+    save(&g, &config);
+    assert_eq!(read(&g)["target"], config["target"]);
+    let preset = json!({"name":"兼容","filter":ids,"groups":[names, aliases]});
+    g.request("static.savePreset", preset.clone()).unwrap();
+    assert_eq!(
+        g.request("static.presets", json!({})).unwrap(),
+        json!([preset])
+    );
+}
+
+#[test]
+fn spec9c_filter_names_protect_static_queries_and_stored_presets() {
+    // SPEC-21/9C：同一条件在生成、保存及重读预设时都要验证，删除另一项也不能重写坏档。
+    let dir = tempfile::tempdir().unwrap();
+    let g = gateway(dir.path());
+    let file = dir.path().join("automation/static-presets.json");
+    let valid = json!({"name":"有效","filter":{"natures":["胆小"]}});
+    g.request("static.savePreset", valid.clone()).unwrap();
+    let before = fs::read(&file).unwrap();
+    for bad in [
+        json!({"natures":["不存在的性格"]}),
+        // SPEC-21：独立表性格沿用精确匹配，不能因自动目标去除空白而放宽预设的校验。
+        json!({"natures":[" 胆小 "]}),
+        json!({"characteristics":["不存在的个性"]}),
+        json!({"characteristicIds":[30],"characteristics":["喜欢跑步"]}),
+        json!({"statMax":[0,null,null,null,null,null]}),
+    ] {
+        for (filter, groups) in [(bad.clone(), json!([])), (json!({}), json!([{}, bad]))] {
+            let query = json!({"seed0":"1","seed1":"2","initialAdv":0,"extraAdv":0,"offset":0,"species":387,"lead":"none","filter":filter,"groups":groups});
+            assert!(
+                g.request("static.generate", json!({"query":query}))
+                    .is_err()
+            );
+            let draft = json!({"name":"有效","filter":filter,"groups":groups});
+            assert!(g.request("static.savePreset", draft).is_err());
+            assert_eq!(fs::read(&file).unwrap(), before);
+            let damaged =
+                serde_json::to_vec(&json!([valid,{"name":"损坏","filter":filter,"groups":groups}]))
+                    .unwrap();
+            fs::write(&file, &damaged).unwrap();
+            for (command, payload) in [
+                ("static.deletePreset", json!({"name":"有效"})),
+                ("static.presets", json!({})),
+                ("static.savePreset", json!({"name":"另一项","filter":{}})),
+            ] {
+                let result = g.request(command, payload);
+                assert!(
+                    fs::read(&file).unwrap() == damaged,
+                    "{command} 改写原件 {bad}"
+                );
+                let err = result.unwrap_err();
+                assert_eq!(err.code.as_deref(), Some("CONFIG_INVALID"));
+                assert!(err.message.contains("备份"));
+            }
+            fs::write(&file, &before).unwrap();
+        }
+    }
 }
 
 #[test]

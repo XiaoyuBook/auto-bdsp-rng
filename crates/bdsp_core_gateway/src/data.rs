@@ -1244,6 +1244,18 @@ struct StaticPreset {
     groups: Vec<bdsp_ledger::TargetFilter>,
 }
 
+impl StaticPreset {
+    // SPEC-21/9C：读写预设都按独立表的生成规则检查公共条件和全部附加组。
+    // 只验证，不用解析后的编号替换旧译名，避免保存另一项时改变原筛选。
+    fn validate_filters(&self) -> Result<(), GatewayError> {
+        StaticFilter::new(&self.filter)?;
+        for group in &self.groups {
+            StaticFilter::new(group)?;
+        }
+        Ok(())
+    }
+}
+
 // SPEC-21/9C：生成、预设提交和磁盘回读必须逐组验证同一种结构。允许 IV、能力值和体型数组，
 // 不允许将数组本身当作筛选条件，或将嵌套对象当作异色、性别、特性选项。
 fn check_static_filters(value: &Value) -> Result<(), GatewayError> {
@@ -1270,7 +1282,7 @@ fn label_index(text: &str, labels: &[&str]) -> Result<u8, GatewayError> {
 }
 
 impl StaticFilter {
-    fn new(filter: bdsp_ledger::TargetFilter) -> Result<Self, GatewayError> {
+    fn new(filter: &bdsp_ledger::TargetFilter) -> Result<Self, GatewayError> {
         use bdsp_ledger::{AbilityFilter, GenderFilter, ShinyFilter};
         let shiny = match filter.shiny.unwrap_or(ShinyFilter::Any) {
             ShinyFilter::Any => filter::ShinyFilter::Any,
@@ -1394,10 +1406,10 @@ impl StaticScan {
             },
             _ => return Err(GatewayError::new("定点领队选项无效")),
         };
-        let common = StaticFilter::new(query.filter)?;
+        let common = StaticFilter::new(&query.filter)?;
         let groups = query
             .groups
-            .into_iter()
+            .iter()
             .map(StaticFilter::new)
             .collect::<Result<_, _>>()?;
         Ok(Self {
@@ -1584,7 +1596,12 @@ impl CoreGateway {
                 .try_for_each(check_static_filters)
                 .map_err(damaged)?;
         }
-        decode(value).map_err(damaged)
+        // SPEC-9C：未知的生效名称仍能解码为字符串。整表写回前先拦截，保留损坏原件供备份。
+        let presets: Vec<StaticPreset> = decode(value).map_err(damaged)?;
+        for preset in &presets {
+            preset.validate_filters().map_err(damaged)?;
+        }
+        Ok(presets)
     }
 
     fn update_preset(
@@ -1602,10 +1619,7 @@ impl CoreGateway {
             {
                 return Err(GatewayError::new("预设名称或筛选组无效"));
             }
-            StaticFilter::new(preset.filter.clone())?;
-            for filter in &preset.groups {
-                StaticFilter::new(filter.clone())?;
-            }
+            preset.validate_filters()?;
             if let Some(index) = presets.iter().position(|item| item.name == preset.name) {
                 presets[index] = preset.clone();
             } else {

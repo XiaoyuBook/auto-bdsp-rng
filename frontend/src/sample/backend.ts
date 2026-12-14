@@ -12,7 +12,7 @@ import { SCRIPT_FILES, scriptText } from './scripts';
 
 import { SampleMatcher, type Template } from './match';
 import { copyText, downloadText, fmtInt, tid6 } from '../lib/format';
-import { activeFields, IV_RANGE, migrateTarget, SIZE_RANGE, STAT_RANGE, targetDetail, targetSummary } from '../lib/target';
+import { activeFields, filterCharacteristicIds, IV_RANGE, migrateTarget, SIZE_RANGE, STAT_RANGE, targetDetail, targetSummary } from '../lib/target';
 import { applyHuntDelayUpdates, DEFAULT_HUNT_PROFILE, huntDelay, huntShinyThreshold, HUNT_PROFILE_ERROR, HUNT_VERSION_LABELS, normalizeHuntConfig, STARTER_DELAY_LIMIT, validHuntProfile } from '../lib/hunt';
 import { labelProblems } from '../lib/labels';
 import { validSeedTimeDelay } from '../lib/seedConfig';
@@ -49,7 +49,7 @@ function checkRunOptions(config: HuntConfig | TidConfig, allowCorrection: boolea
 }
 
 // SPEC-21/9C、接口 5a：在规范化体型和生成卡片前检查已知选项，拒绝整个损坏条件组。
-function filterIssue(groups: TargetFilter[]): string | undefined {
+function filterIssue(groups: TargetFilter[], source: 'hunt' | 'static'): string | undefined {
   const integer = (n: number, min: number, max: number) => Number.isInteger(n) && min <= n && n <= max;
   for (const group of groups) {
     if (!group || typeof group !== 'object' || Array.isArray(group)) return '目标条件须为对象';
@@ -71,6 +71,11 @@ function filterIssue(groups: TargetFilter[]): string | undefined {
     }
     const ids = group.characteristicIds;
     if (ids !== undefined && (!Array.isArray(ids) || ids.some((id) => !integer(id, 0, 29)))) return '目标条件的个性编号无效';
+    // SPEC-21/9C：静态表精确比对性格，自动流程忽略首尾空白。非空个性编号优先于残留文字。
+    if (group.natures?.some((name) => !NATURES.includes(source === 'hunt' ? name.trim() : name))) return '目标条件中有未知性格';
+    if (!ids?.length && group.characteristics?.length && filterCharacteristicIds(group).length !== group.characteristics.length) {
+      return '目标条件中有未知个性';
+    }
     if (group.ability != null && group.ability !== 'any' && !integer(group.ability, 0, 2)) return '目标条件的特性无效';
     if (group.gender != null && !['any', 'male', 'female', 'genderless'].includes(group.gender)) return '目标条件的性别无效';
     if (group.shiny != null && !['any', 'none', 'star', 'square', 'either'].includes(group.shiny)) return '目标条件的异色选项无效';
@@ -920,7 +925,7 @@ export class SampleBackend implements Backend {
       }
       case 'static.presets': return r(structuredClone(this.presets));
       case 'static.savePreset': {
-        const issue = filterIssue([p.filter, ...(p.groups ?? [])]);
+        const issue = filterIssue([p.filter, ...(p.groups ?? [])], 'static');
         if (issue) throw new Error(issue);
         this.presets = [...this.presets.filter((preset) => preset.name !== p.name), structuredClone(p as Commands['static.savePreset']['req'])];
         return r(structuredClone(this.presets));
@@ -1150,7 +1155,7 @@ export class SampleBackend implements Backend {
       throw new Error('同步模式、校正或 Delay 策略无效，原配置未修改。');
     }
     // SPEC-9C：保存、预检和启动在移除全范围体型之前核对原始输入，避免越界或空组被改成不限。
-    const issue = Array.isArray(input.target?.groups) && input.target.groups.length ? filterIssue(input.target.groups) : '定点至少需要一组目标条件';
+    const issue = Array.isArray(input.target?.groups) && input.target.groups.length ? filterIssue(input.target.groups, 'hunt') : '定点至少需要一组目标条件';
     if (issue) throw new Error(`${issue}，原配置未修改。`);
     const config = this.normHunt(input);
     // SPEC-08/09：校准会传空更新列表。只要提供现代列表，同传的旧托管表不能覆盖已保存策略。
@@ -1208,7 +1213,7 @@ export class SampleBackend implements Backend {
     const exclusive = t && VERSION_EXCLUSIVE_SPECIES[t.species];
     // SPEC-32: 拒绝档案选中另一个版本的独占目标，兼容档案照常通过。
     const conflict = !!exclusive && profile.version !== 'BDSP' && profile.version !== exclusive;
-    const issue = hasT ? filterIssue(t.groups) : undefined;
+    const issue = hasT ? filterIssue(t.groups, 'hunt') : undefined;
     const targetReady = hasT && !conflict && !issue;
     items.push({ id: 'target', group: 'target', label: '目标精灵', status: targetReady ? 'ok' : 'missing', required: true,
       detail: issue ?? (conflict ? `${spName(t.species)}属于${HUNT_VERSION_LABELS[exclusive]}独占定点。`
@@ -1559,7 +1564,7 @@ export class SampleBackend implements Backend {
     if (!isObject(q) || (q.profile !== undefined && (!isObject(q.profile) || isObject(q.profile.version)))) {
       throw new Error('定点查询或档案格式无效。');
     }
-    const issue = filterIssue([q.filter, ...(q.groups ?? [])]);
+    const issue = filterIssue([q.filter, ...(q.groups ?? [])], 'static');
     if (issue) throw new Error(issue);
     const jobId = 'J' + rid();
     const profile: AppliedStaticProfile = { version: q.profile?.version ?? 'BD', tid: q.profile?.tid ?? 12345, sid: q.profile?.sid ?? 54321, pid: q.pid?.toUpperCase() };

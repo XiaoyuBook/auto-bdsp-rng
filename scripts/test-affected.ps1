@@ -86,6 +86,11 @@ try {
             $checkCore = $allCore = $checkShell = $true
         } elseif ($file -match '^crates/(Cargo\.(?:toml|lock)$|test_corpus/)') {
             $checkCore = $allCore = $true
+        } elseif ($file -eq 'crates/filter_names.rs') {
+            # SPEC-21/9C：自动配置与定点搜索从同一份词表编译，两个入口及对应场景都要检查。
+            $checkCore = $true
+            Add-ContractTests 'bdsp_rng'
+            Add-ContractTests 'bdsp_config_store'
         } elseif ($file -match '^crates/([^/]+)/(.+)$' -and $contracts.Contains($Matches[1])) {
             $checkCore = $true
             $crate = $Matches[1]

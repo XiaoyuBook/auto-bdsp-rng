@@ -704,7 +704,8 @@ export function FilterModal({ species, index, isNew, value, onChange, onClose, c
         </div>
         <div className="field">
           <label>性格 <span className="dim">选中任一即可；不选表示不限</span></label>
-          <SearchMulti value={f.natures ?? []} options={natOpts} onChange={(v) => setF({ ...f, natures: v })} placeholder="输入性格片段，例如「胆」" testId="nature-multi" />
+          {/* SPEC-21：与自动搜索按相同的性格名勾选，未改动该项时保留旧档原文。 */}
+          <SearchMulti value={f.natures?.map((name) => name.trim()) ?? []} options={natOpts} onChange={(v) => setF({ ...f, natures: v })} placeholder="输入性格片段，例如「胆」" testId="nature-multi" />
         </div>
         <div className="field">
           <label>个性 <span className="dim">由最高个体值决定；选中任一即可</span></label>

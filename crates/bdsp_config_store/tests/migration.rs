@@ -710,6 +710,8 @@ fn spec9c_malformed_target_arrays_never_reach_the_editor_or_replace_settings() {
         json!({"ivMin":[0,0,0,0,1,0],"ivMax":[31,31,31,31,0,31]}),
         json!({"height":[20,19]}),
         json!({"weight":[0,256]}),
+        json!({"natures":["不存在的性格"]}),
+        json!({"characteristics":["不存在的个性"]}),
         json!({"characteristicIds":[30]}),
         json!({"ability":3}),
         json!({"ability":"1"}),
@@ -741,6 +743,32 @@ fn spec9c_malformed_target_arrays_never_reach_the_editor_or_replace_settings() {
         store.hunt().unwrap().target.groups[0],
         *group.as_object().unwrap()
     );
+}
+
+#[test]
+fn spec9c_filter_names_are_checked_again_after_takeover() {
+    // SPEC-08/21/9C：接管期间原件即使仍是合法 JSON，也不能用已准备好的配置盖掉损坏的筛选项。
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigStore::new(dir.path());
+    let file = dir.path().join("automation/hunt.json");
+    for starter in [false, true] {
+        let mut config = serde_json::to_value(HuntConfig::default()).unwrap();
+        config["starterAuto"] = json!(starter);
+        for group in [
+            json!({"natures":["胆小", " "]}),
+            json!({"characteristicIds":[],"characteristics":["喜欢跑步","未知"]}),
+        ] {
+            write_json(&file, &config);
+            let pending = store.prepare_hunt(None, []).unwrap();
+            let mut broken = config.clone();
+            broken["target"]["groups"] = json!([{}, group]);
+            write_json(&file, &broken);
+            let before = fs::read(&file).unwrap();
+            let result = pending.commit();
+            assert_eq!(fs::read(&file).unwrap(), before, "{group}");
+            assert!(result.unwrap_err().to_string().contains("备份"));
+        }
+    }
 }
 
 #[test]

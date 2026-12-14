@@ -179,3 +179,41 @@ it('预览拒绝数组代替源像素框、标签、Seed 设置与静态档案',
   }
   expect(await backend.request('static.presets', {})).toEqual([]);
 });
+
+// SPEC-21/9C：第二组坏名称也必须整体拦截，普通和托管不可先替换已保存的目标。
+it('样例按生效名称校验自动目标与独立表的公共和附加条件', async () => {
+  const backend = new SampleBackend();
+  const saved = structuredClone(backend.hunt);
+  const query = { species: 493, seed0: '1', seed1: '2', initialAdv: 0, extraAdv: 0, offset: 0, lead: 'none' as const };
+  for (const bad of [
+    { natures: ['固执', '未知'] }, { characteristics: ['喜欢跑步', '未知'], characteristicIds: [] },
+    { characteristics: [' '] }, { characteristicIds: [15], natures: ['未知'] },
+  ]) {
+    for (const starterAuto of [false, true]) {
+      const config = { ...saved, starterAuto, target: { species: starterAuto ? 387 : 493, groups: [{}, bad] } };
+      expect(backend.huntPreflight(config).find(i => i.id === 'target')?.status).toBe('missing');
+      for (const cmd of ['hunt.preflight', 'hunt.saveConfig', 'hunt.start'] as const) {
+        await expect(backend.request(cmd, { config })).rejects.toThrow('原配置未修改');
+      }
+      expect(backend.hunt).toEqual(saved);
+    }
+    for (const entry of [{ filter: bad }, { filter: {}, groups: [bad] }]) {
+      await expect(backend.request('static.savePreset', { name: '损坏', ...entry })).rejects.toThrow('条件');
+      await expect(backend.request('static.generate', { query: { ...query, ...entry } })).rejects.toThrow('条件');
+    }
+    expect(await backend.request('static.presets', {})).toEqual([]);
+  }
+});
+
+// SPEC-21：旧版译名与编号按原优先级读取。独立表的性格按原文精确匹配，自动定点会忽略首尾空白。
+it('样例保留旧个性原文，显式编号优先且不改变独立表性格匹配', async () => {
+  const backend = new SampleBackend();
+  const filter = { natures: [' 胆小 '], characteristics: [' 喜欢跑步 '] };
+  const byId = { characteristicIds: [15], characteristics: ['旧客户端残留'] };
+  const config = { ...backend.hunt, target: { species: 493, groups: [filter, byId] } };
+  await backend.request('hunt.saveConfig', { config });
+  expect(backend.hunt.target).toEqual(config.target);
+  await expect(backend.request('static.savePreset', { name: '空白', filter })).rejects.toThrow('性格');
+  const preset = { name: '合法', filter: { characteristics: filter.characteristics }, groups: [byId] };
+  expect(await backend.request('static.savePreset', preset)).toEqual([preset]);
+});

@@ -10,6 +10,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// SPEC-21/9C：只共享定点词表和解析规则，读取配置不需要加载搜索引擎。
+#[path = "../../filter_names.rs"]
+mod filter_names;
+
 /// SPEC-08：现行御三家策略表和样本桶允许的全国图鉴号。
 pub const STARTER_SPECIES: [u32; 3] = [387, 390, 393];
 const DEFAULT_SHINY_THRESHOLD: f64 = 4.0;
@@ -193,22 +197,27 @@ fn validate_hunt_group(group: &Map<String, Value>) -> Result<(), StoreError> {
             }
         }
     }
-    for key in ["natures", "characteristics"] {
-        if let Some(value) = group.get(key)
-            && !value
-                .as_array()
-                .is_some_and(|items| items.iter().all(Value::is_string))
-        {
-            return Err(invalid("性格和个性名称须为文字数组。"));
+    // SPEC-21/9C：未知的生效名称会让后续轮次无法冻结目标。读档及保存都要拦截，
+    // 不能等到预检才发现旧目标已被覆盖。去除首尾空白仅用于匹配，不改写原字段。
+    let names = |key: &str| match group.get(key) {
+        None => Ok(Vec::new()),
+        Some(value) => {
+            Vec::<String>::deserialize(value).map_err(|_| invalid("性格和个性名称须为文字数组。"))
+        }
+    };
+    for name in names("natures")? {
+        if !filter_names::NATURES.contains(&name.trim()) {
+            return Err(invalid(format!("未知性格：{name}")));
         }
     }
-    if let Some(value) = group.get("characteristicIds")
-        && !value
-            .as_array()
-            .is_some_and(|ids| ids.iter().all(|id| matches!(id.as_u64(), Some(0..=29))))
-    {
-        return Err(invalid("个性编号须为 0–29 的整数数组。"));
-    }
+    // SPEC-21：有编号时旧译名只需是文字，编号为空才逐项解析名称。损坏的编号不能回退到名称。
+    let ids = group
+        .get("characteristicIds")
+        .map(Vec::<u16>::deserialize)
+        .transpose()
+        .map_err(|_| invalid("个性编号须为 0–29 的整数数组。"))?
+        .unwrap_or_default();
+    filter_names::filter_characteristic_ids(&ids, &names("characteristics")?).map_err(invalid)?;
     // SPEC-9C：与账本的可选枚举一致，缺省或 null 仍为不限。特性数字不能作为字符串提交。
     if let Some(value) = group.get("ability").filter(|v| !v.is_null())
         && value != "any"

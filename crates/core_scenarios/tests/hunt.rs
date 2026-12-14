@@ -1984,15 +1984,21 @@ fn spec21_stat_bounds_block_before_seed_and_do_not_drop_other_groups() {
         "{checks}"
     );
     let saved = replay.request("hunt.saveConfig", json!({"config":cfg}));
-    for (field, value) in [("statMax", 0), ("statMin", 1000)] {
-        cfg["target"]["groups"][1] = json!({(field):[value,null,null,null,null,null]});
+    // SPEC-21/9C：与越界能力值一样，未知的生效名称必须在测种脚本前拒绝，且不能只忽略第二组。
+    for (field, group) in [
+        ("能力值", json!({"statMax":[0,null,null,null,null,null]})),
+        ("能力值", json!({"statMin":[1000,null,null,null,null,null]})),
+        ("性格", json!({"natures":["不存在的性格"]})),
+        ("个性", json!({"characteristics":["不存在的个性"]})),
+    ] {
+        cfg["target"]["groups"][1] = group;
         let before = replay.reports();
         let err = replay
             .core
             .request("hunt.start", json!({"config":cfg}))
             .unwrap_err();
         assert_eq!(err.code.as_deref(), Some("CONFIG_INVALID"));
-        assert!(err.message.contains("能力值"));
+        assert!(err.message.contains(field));
         assert_eq!(
             replay.request("hunt.getConfig", json!({}))["target"],
             saved["target"]

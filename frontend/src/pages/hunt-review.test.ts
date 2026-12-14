@@ -6,7 +6,7 @@ import { beginSeedEdit, cancelSeedEdit, connectBackend, getState, missingRequire
 import { SeedConfigField, SeedEditCard } from '../ui/SeedConfigEditor';
 import { NumInput } from '../ui/common';
 import { OUTCOME } from '../ui/run';
-import { HuntConfigView, HuntPage, HuntRun, TransitionConfigSlot } from './Hunt';
+import { FilterModal, HuntConfigView, HuntPage, HuntRun, TransitionConfigSlot } from './Hunt';
 import { applyHuntDelayUpdates, huntDelayUpdates } from '../lib/hunt';
 import { HuntDelayModal } from './HuntDelayModal';
 import { RecordsPage } from './Records';
@@ -1093,3 +1093,17 @@ it.each([387, 390, 393, 493].flatMap((species) => [false, true].flatMap((accept)
     }
   },
 );
+
+// SPEC-21/9C：旧档含空白的有效名称仍应选中，打开确认不能把旧译名或编号改写成不限。
+it('定点条件编辑显示实际生效的旧名称，未编辑时保留原值', () => {
+  for (const byId of [false, true]) {
+    const value = { natures: [' 胆小 '], ...(byId ? { characteristicIds: [15], characteristics: ['无效旧名称'] } : { characteristics: [' 喜欢跑步 '] }) };
+    const onChange = vi.fn();
+    const tree = mount(() => FilterModal({ species: 491, index: 0, isNew: false, value, onChange, onClose: vi.fn() }))();
+    const selected = (id: string) => nodes(tree).find((node) => node.props.testId === id)!.props.value;
+    expect.soft(selected('nature-multi')).toEqual(['胆小']);
+    expect.soft(selected('char-multi')).toEqual(['15']);
+    find((tree as Node).props.footer, 'group-ok').props.onClick();
+    expect(onChange).toHaveBeenCalledWith(value);
+  }
+});

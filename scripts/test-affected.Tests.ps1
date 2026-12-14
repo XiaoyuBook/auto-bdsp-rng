@@ -101,6 +101,20 @@ Assert-Plan 'RNG public API' @{ ChangedFiles = @('crates/bdsp_rng/src/lib.rs') }
     "$coreTest -p core_scenarios --test starter"
     "$coreTest -p core_scenarios --test tid"
 )
+# SPEC-21/9C：共享词条单独变化时，两个使用方和下游的自动流程都要复验。
+Assert-Plan 'shared filter names' @{ ChangedFiles = @('crates/filter_names.rs') } @(
+    $architecture
+    "$coreTest -p bdsp_rng"
+    "$coreTest -p bdsp_config_store"
+    "$coreTest -p bdsp_actions"
+    "$coreTest -p bdsp_automation"
+    "$coreTest -p bdsp_core_gateway --features specta"
+    "$coreTest -p core_scenarios --test hunt"
+    "$coreTest -p core_scenarios --test spec26_calibration"
+    "$coreTest -p core_scenarios --test spec_lock"
+    "$coreTest -p core_scenarios --test starter"
+    "$coreTest -p core_scenarios --test tid"
+)
 Assert-Plan 'gateway implementation' @{ ChangedFiles = @('crates/bdsp_core_gateway/src/gateway.rs') } @(
     $frontendAndShell[0]
     $frontendAndShell[1]
