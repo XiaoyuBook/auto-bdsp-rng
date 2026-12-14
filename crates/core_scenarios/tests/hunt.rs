@@ -601,7 +601,7 @@ fn disabled_judgment_records_unknown_with_each_round_policy() {
     }
 }
 
-fn dense_window(range: u64) {
+fn dense_window(range: u64, mode: &str, both: bool) {
     use arbiter::Clock;
     use bdsp_rng::blink::{AdvAnchor, AdvanceMode, project_adv};
 
@@ -620,6 +620,15 @@ fn dense_window(range: u64) {
     config["loop"] = json!({"kind":"once"});
     config["delay"] = json!({"strategy":"fixed","base":0,"nextEstimate":0,"window":5});
     config["scripts"] = json!({"shiny":"shiny.txt"});
+    // SPEC-07/09：单表与双表在同一批首键前跨拍。两组互补的身高范围让每帧都有两条来源，
+    // 过帧留空，只有当前队首可以执行。测试仍核对真实模拟串口时间，而非只等锁定事件。
+    config["syncMode"] = json!(mode);
+    if mode != "off" {
+        config["syncNature"] = json!("固执");
+    }
+    if both {
+        config["target"]["groups"] = json!([{"height":[0,254]},{"height":[255,255]}]);
+    }
     let events = replay.core.subscribe_events();
     replay.request("hunt.start", json!({"config":config}));
     replay.event("round.started", |_| true);
@@ -737,12 +746,18 @@ fn dense_window_observer_drains_queued_trigger_after_press() {
 
 #[test]
 fn dense_window_1500000() {
-    dense_window(1_500_000);
+    dense_window(1_500_000, "off", false);
 }
 
 #[test]
 fn dense_window_5000000() {
-    dense_window(5_000_000);
+    dense_window(5_000_000, "off", false);
+}
+
+#[test]
+fn dense_window_sync_single_and_both_leads() {
+    dense_window(1_500_000, "noSync", false);
+    dense_window(750_000, "sync", true);
 }
 
 #[test]
