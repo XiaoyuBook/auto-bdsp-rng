@@ -98,6 +98,14 @@ impl SessionLog {
         result
     }
 
+    fn flush_session(&mut self) -> io::Result<()> {
+        if let Some(file) = self.file.as_mut() {
+            file.flush()?;
+            file.get_ref().sync_all()?;
+        }
+        Ok(())
+    }
+
     fn open(&mut self, config_dir: &std::path::Path) -> io::Result<()> {
         let folder = config_dir.join("logs");
         fs::create_dir_all(&folder)?;
@@ -137,17 +145,18 @@ impl CoreGateway {
         let result = {
             let mut guard = self.data.log.lock().unwrap();
             let log = guard.get_or_insert_with(|| SessionLog::load(&self.config_dir));
+            // CFG.2：关闭前先刷完旧会话，刷新或设置发布失败时保留句柄和游标供重试。
+            let closing = log.preference.auto_save && !preference.auto_save;
+            if closing {
+                log.flush_session().map_err(GatewayError::from_error)?;
+            }
             ConfigStore::new(&self.config_dir)
                 .save_log_auto_save(preference.auto_save)
                 .map_err(GatewayError::from_error)?;
             if preference.auto_save != log.preference.auto_save {
                 log.last = self.logs.query(LogQuery::default()).latest_seq;
-                if !preference.auto_save
-                    && let Some(mut file) = log.file.take()
-                {
-                    file.flush()
-                        .and_then(|()| file.get_ref().sync_all())
-                        .map_err(GatewayError::from_error)?;
+                if closing {
+                    log.file = None;
                 }
                 log.write_error = None;
             }
@@ -216,11 +225,7 @@ impl CoreGateway {
             if let Some(err) = &log.write_error {
                 return Err(GatewayError::new(err));
             }
-            if let Some(file) = log.file.as_mut() {
-                file.flush()
-                    .and_then(|()| file.get_ref().sync_all())
-                    .map_err(GatewayError::from_error)?;
-            }
+            log.flush_session().map_err(GatewayError::from_error)?;
         }
         Ok(())
     }
@@ -271,6 +276,77 @@ mod tests {
             drop(core);
             core = open();
             assert_eq!(core.request("logs.settings", json!({})).unwrap(), saved);
+        }
+    }
+
+    #[test]
+    fn log_settings_commit_only_after_session_flush() {
+        for initial in [Some(true), Some(false), None] {
+            for target in [false, true] {
+                for fail_flush in [true, false] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("logs.json");
+                    if let Some(enabled) = initial {
+                        fs::write(&path, json!({"autoSave": enabled}).to_string()).unwrap();
+                    }
+                    let options = crate::GatewayOptions::new(dir.path(), dir.path());
+                    let core = CoreGateway::new(options).unwrap();
+                    let before = core.log_settings_wire();
+                    let events = core.subscribe_events();
+                    if initial == Some(true) {
+                        // 缓冲区先接收一行，底层只读句柄在关闭时的 flush 确定失败。
+                        let session = dir.path().join("session.jsonl");
+                        let file = File::create(&session).unwrap();
+                        let mut writer = BufWriter::new(if fail_flush {
+                            File::open(session).unwrap()
+                        } else {
+                            file
+                        });
+                        writer.write_all(b"{}\n").unwrap();
+                        // 标记启动日志已处理，避免后台追加先触发只读句柄错误。
+                        let mut guard = core.data.log.lock().unwrap();
+                        let log = guard.as_mut().unwrap();
+                        log.last = core.logs.query(LogQuery::default()).latest_seq;
+                        log.file = Some(writer);
+                    }
+                    let result = core.request("logs.saveSettings", json!({"autoSave": target}));
+                    let settings: Vec<_> = events
+                        .try_iter()
+                        .filter(|item| item.event["type"] == "logs.settings")
+                        .map(|item| item.event["settings"].clone())
+                        .collect();
+                    let snapshot = core.snapshot_bundle();
+                    let current = snapshot
+                        .events
+                        .iter()
+                        .find(|event| event["type"] == "logs.settings")
+                        .unwrap();
+                    assert_eq!(current["settings"], core.log_settings_wire());
+                    // 原始反例：开启转关闭，旧会话刷新失败，开关和句柄都要保留。
+                    if initial == Some(true) && !target && fail_flush {
+                        result.unwrap_err();
+                        assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"autoSave":true}"#);
+                        assert_eq!(core.log_settings_wire(), before);
+                        assert!(settings.is_empty());
+                        let guard = core.data.log.lock().unwrap();
+                        assert!(guard.as_ref().unwrap().file.is_some());
+                    } else {
+                        let saved = result.unwrap();
+                        assert_eq!(saved["autoSave"], target);
+                        assert_eq!(core.log_settings_wire(), saved);
+                        // 事件中心对相同设置去重，只有实际切换才产生一条增量。
+                        if saved == before {
+                            assert!(settings.is_empty());
+                        } else {
+                            assert_eq!(settings, [saved]);
+                        }
+                        assert_eq!(
+                            fs::read(&path).unwrap(),
+                            json!({"autoSave": target}).to_string().as_bytes()
+                        );
+                    }
+                }
+            }
         }
     }
 

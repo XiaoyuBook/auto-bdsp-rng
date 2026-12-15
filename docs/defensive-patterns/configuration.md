@@ -22,7 +22,7 @@
 ## CFG.2：所有可失败步骤成功之后才写盘，且只写一次
 
 **适用**：保存、启动、校准、反查等会落盘的流程；改前端按钮的请求顺序；在流程中加入新的可失败步骤。
-**防止**：`S02`、`C04a`、`C02b`、`C03e`
+**防止**：`S02`、`C04a`、`C02b`、`C03e`、`X86`
 **评审时问**：
 - 前端点击启动时是否只发一次启动请求，而不是先保存再启动？
 - 网关是否在设备预留、接管、工作线程准入、取消和设备换代检查全部通过之后才调用 `commit`？
@@ -31,7 +31,7 @@
 
 **验证**：在每个可失败步骤注入失败（设备被占用、接管取消、换代、拒建线程、拒写、配置损坏），断言原件逐字节不变、样本数不变、没有发出游戏键。成功路径断言只提交一次。
 **依据**：R.3、R.5、`SPEC-9C`、`SPEC-22`、`SPEC-LOCK`
-**现有回归**：[`tid_start_commits_only_after_takeover_and_worker_admission`](../../crates/core_scenarios/tests/tid.rs)、[`corrupt_config_during_reverse_does_not_append_a_failed_round`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`denied_atomic_replace_preserves_cached_and_persisted_values`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[tid-start.test.ts](../../frontend/src/pages/tid-start.test.ts)、[hunt-review.test.ts](../../frontend/src/pages/hunt-review.test.ts)
+**现有回归**：[`tid_start_commits_only_after_takeover_and_worker_admission`](../../crates/core_scenarios/tests/tid.rs)、[`corrupt_config_during_reverse_does_not_append_a_failed_round`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`denied_atomic_replace_preserves_cached_and_persisted_values`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`log_settings_commit_only_after_session_flush`](../../crates/bdsp_core_gateway/src/data/logs.rs)、[tid-start.test.ts](../../frontend/src/pages/tid-start.test.ts)、[hunt-review.test.ts](../../frontend/src/pages/hunt-review.test.ts)
 
 ## CFG.3：配置按名解析；已有配置时，缺失、`null`、位置数组和重复键不能变成默认值覆盖原件
 
