@@ -2,7 +2,7 @@
 //! 不执行指令、读取设备或按玩家的循环次数展开，编辑器仍可保存和检查未完成的脚本。
 
 use super::{
-    Elements, Initial, Op, ScriptError, ScriptProgram, Value, assignment, expr, head, loop_range,
+    Elements, Function, Initial, Op, ScriptError, ScriptProgram, Value, assignment, expr, head,
 };
 use Initial::{Array, DynamicBool, DynamicDouble, DynamicInt, Known, Text};
 use std::{
@@ -82,6 +82,13 @@ fn common_element(array: &Initial) -> Operand {
 fn binary(op: &str, a: Operand, b: Operand) -> Result<Operand, String> {
     let (left, right) = (kind(&a), kind(&b));
     let numeric = matches!(left, "INT" | "DOUBLE") && matches!(right, "INT" | "DOUBLE");
+    // SPEC-05：保留纯常量比较结果。收到设备读数或待注入参数时只能判断类型。
+    if matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=")
+        && let (Some(Known(x)), Some(Known(y))) = (&a, &b)
+        && let Ok(v) = expr::binary(op, x.clone(), y.clone())
+    {
+        return Ok(Some(Known(v)));
+    }
     Ok(Some(match op {
         "==" | "!=" => DynamicBool,
         "&" if left == "STRING" || right == "STRING" => Text(None),
@@ -115,6 +122,167 @@ enum Reach {
     Skipped,
     Conditional,
     Direct,
+}
+
+type Key<'a> = (bool, &'a str);
+type Symbol<'a> = (&'a [usize], Key<'a>);
+
+// SPEC-05/30：不同分支与返回路径只能合并共同类型。数组签名不转换元素，不能拿
+// BOOL[] 拒绝真正返回整数的表，也不能把第一条返回路径的整数套到其它分支。
+fn common_type(left: &Operand, right: &Operand) -> Operand {
+    if !left.as_ref()?.same_type(right.as_ref()?) {
+        return None;
+    }
+    if let (Some(Known(a)), Some(Known(b))) = (left, right)
+        && a == b
+    {
+        return left.clone();
+    }
+    if kind(left) == "ARRAY" {
+        let common = left.as_ref().and_then(common_element).filter(|a| {
+            right
+                .as_ref()
+                .and_then(common_element)
+                .is_some_and(|b| a.same_type(&b))
+        });
+        Some(Array(None, Rc::new(Elements::Dynamic(common))))
+    } else {
+        Some(declared(kind(left)))
+    }
+}
+
+// SPEC-05：已知计数器直接用作动作下标时，按拼接段与步长求交。不按玩家写的
+// 循环次数试跑，也不把仅在被跳过的下标上出现的布尔值认作一次真实按键。
+#[derive(Clone, Copy)]
+struct IndexRange {
+    low: i64,
+    high: i64,
+    step: i64,
+}
+
+impl IndexRange {
+    fn non_integer(self, table: &Initial) -> Option<&'static str> {
+        let Array(Some(len), _) = table else {
+            return None;
+        };
+        if self.low < 0 || self.high >= *len as i64 {
+            return None;
+        }
+        let mut pending = vec![(table, self.low, self.high)];
+        let mut seen = BTreeSet::new();
+        while let Some((part, first, last)) = pending.pop() {
+            let Array(_, data) = part else { continue };
+            // SPEC-05：共享节点需要连同实际访问区间去重。右侧只读首项时，
+            // 不能把左侧同一张表的第二项也标成已检查。
+            if !seen.insert((Rc::as_ptr(data), first, last)) {
+                continue;
+            }
+            match data.as_ref() {
+                Elements::Join(split, left, right) => {
+                    let split = *split as i64;
+                    if first < split {
+                        pending.push((left, first, last.min(split - 1)));
+                    }
+                    let next = split + (first - split).rem_euclid(self.step);
+                    if next <= last {
+                        pending.push((right, first.max(next) - split, last - split));
+                    }
+                }
+                Elements::Slice(a, start) => {
+                    pending.push((a, first + *start as i64, last + *start as i64))
+                }
+                // 字面量本段元素同型。遇到无法证明的元素，保留运行期检查。
+                _ => {
+                    let ty = kind(&part.element(first as usize));
+                    if !matches!(ty, "INT" | UNKNOWN) {
+                        return Some(ty);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+// SPEC-05：只读扫描编译后的操作数，不执行脚本。独立保存调用处的局部变量、
+// 剩余表达式和跳转位置，这样形参与计数器都不会覆盖其它调用或根变量。
+#[derive(Default)]
+struct TypeFrame<'a> {
+    code: std::ops::Range<usize>,
+    function: Option<&'a Function>,
+    stack: Vec<Operand>,
+    locals: BTreeMap<Symbol<'a>, Operand>,
+    joined: BTreeMap<&'a [usize], BTreeMap<Key<'a>, Vec<&'a [usize]>>>,
+    result: Option<Operand>,
+    incoming: BTreeSet<usize>,
+    uncertain_until: usize,
+    short: BTreeMap<usize, bool>,
+    empty_loop: Option<bool>,
+    conditional_call: bool,
+    cached_args: Option<Vec<Value>>,
+    ranges: BTreeMap<Symbol<'a>, IndexRange>,
+    read_range: Option<IndexRange>,
+}
+
+impl<'a> TypeFrame<'a> {
+    fn new(code: std::ops::Range<usize>, function: Option<&'a Function>) -> Self {
+        Self {
+            incoming: BTreeSet::from([code.start]),
+            code,
+            function,
+            ..Self::default()
+        }
+    }
+
+    // SPEC-05：每次只前进一条编译指令，绝不沿回边展开玩家循环。实参和局部赋值在
+    // 本调用内已知时，可像字面量一样决定条件。跳过的分支不能污染其它路径的类型。
+    fn reach(&mut self, script: &ScriptProgram, pc: usize) -> Reach {
+        if !self.incoming.remove(&pc) {
+            return Reach::Skipped;
+        }
+        let reach = if pc < self.uncertain_until {
+            Reach::Conditional
+        } else {
+            Reach::Direct
+        };
+        let (target, jump) = match script.code[pc].op {
+            Op::Halt | Op::Return => return reach,
+            Op::Jump(to) if to < pc => {
+                if let Op::LoopTest { target, .. } = script.code[to + 1].op {
+                    self.incoming.insert(target);
+                } else if script.while_test(&script.code[to]).is_some() {
+                    // SPEC-05：WHILE 首次为真不能证明下一拍仍然为真。正文或函数会改写
+                    // 条件，正常退出仍须检查 END 后的语句；BREAK 已另有独立跳转。
+                    self.incoming.insert(pc + 1);
+                }
+                return reach;
+            }
+            Op::Jump(to) => (to, Some(true)),
+            Op::Branch { target, truth } => {
+                let decision = self
+                    .stack
+                    .last()
+                    .and_then(|v| v.as_ref()?.truth())
+                    .map(|v| v == truth);
+                (target, decision)
+            }
+            Op::LoopTest { target, .. } => (target, self.empty_loop.take()),
+            _ => {
+                self.incoming.insert(pc + 1);
+                return reach;
+            }
+        };
+        if jump != Some(true) {
+            self.incoming.insert(pc + 1);
+        }
+        if jump != Some(false) {
+            self.incoming.insert(target);
+            if jump.is_none() || reach == Reach::Conditional {
+                self.uncertain_until = self.uncertain_until.max(target);
+            }
+        }
+        reach
+    }
 }
 
 impl ScriptProgram {
@@ -164,154 +332,55 @@ impl ScriptProgram {
         })))
     }
 
-    // SPEC-30：数组签名只保证值是数组，解释器不转换实际元素。直接返回常量表时
-    // 可在调用处取到元素类型。依赖实参、外部读数或分支的返回值不从签名猜测。
-    fn returned_array(&self, entry: usize) -> Operand {
-        let line = self.code.get(entry + 1)?;
-        let (op, text) = head(self.signatures.get(&line.address)?);
-        if op != "RETURN"
-            || self.code[entry + 1..]
-                .iter()
-                .take_while(|i| i.address == line.address)
-                .any(|i| match &i.op {
-                    // SPEC-05：直接对常量表取长度或追加元素不执行用户代码，可以保留实际元素类型。
-                    Op::Call(name, _) => {
-                        !name.eq_ignore_ascii_case("APPEND") && !name.eq_ignore_ascii_case("LEN")
-                    }
-                    Op::Read(_) => true,
-                    _ => false,
-                })
-        {
-            return None;
-        }
-        self.initial_value(
-            expr::parse(text).ok()?,
-            &BTreeMap::new(),
-            false,
-            &line.address,
-            None,
-        )
-    }
-
-    // SPEC-05：有返回类型的函数可能绕过 RETURN，解释器在函数尾才发现类型不符。
-    // 顺序检查每条指令一次。遇到回边仅考虑退出，首轮已覆盖循环体内所有可能分支。
-    // 空循环、BREAK 后及未选分支中的赋值不改变外层实际类型。
-    fn automation_reach(&self) -> Vec<Reach> {
-        use Reach::{Conditional, Direct, Skipped};
-        let mut reach = vec![Skipped; self.code.len() + 1];
-        reach[0] = Direct;
-        for f in self.functions.values() {
-            reach[f.entry] = Direct;
-        }
-        let mut uncertain_until = 0;
-        for (pc, ins) in self.code.iter().enumerate() {
-            if reach[pc] == Skipped {
-                continue;
-            }
-            if pc < uncertain_until {
-                reach[pc] = Conditional;
-            }
-            // SPEC-05：只折叠完全由常量组成的条件，不能把未赋值按零处理，或代入任务默认参数。
-            let constant = |text: &str| {
-                if self.code[pc - ins.phase..pc]
-                    .iter()
-                    .any(|i| matches!(i.op, Op::Read(_) | Op::Call(..)))
-                {
-                    return None;
-                }
-                self.initial_value(
-                    expr::parse(text).ok()?,
-                    &BTreeMap::new(),
-                    false,
-                    &ins.address,
-                    None,
-                )
-            };
-            let (target, jump) = match &ins.op {
-                Op::Halt | Op::Return => continue,
-                Op::Jump(to) if *to < pc => {
-                    // 计次 FOR 首轮确定进入时，只有跑到 NEXT 的路径还需要考虑正常退出。
-                    if let Op::LoopTest { target, .. } = self.code[to + 1].op {
-                        reach[target] = Direct;
-                    }
-                    continue;
-                }
-                Op::Jump(to) => (*to, Some(true)),
-                Op::Branch { target, truth } => (
-                    *target,
-                    self.literal_branch(pc).or_else(|| {
-                        // 短路跳往布尔常量。仅最终条件能用整条 IF 或 WHILE 表达式判断去向。
-                        if !matches!(self.code[*target].op, Op::Mark) {
-                            return None;
-                        }
-                        let test = self
-                            .while_test(ins)
-                            .unwrap_or(&self.signatures[&ins.address]);
-                        Some(constant(test)?.truth()? == *truth)
-                    }),
-                ),
-                Op::LoopTest { owner, target } => {
-                    let (_, test) = head(&self.signatures[owner]);
-                    let (start, end, step) =
-                        loop_range(test).map_or(("1", test, "1"), |(_, bounds)| bounds);
-                    let empty = match (constant(start), constant(end), constant(step)) {
-                        (
-                            Some(Known(Value::Int(a))),
-                            Some(Known(Value::Int(b))),
-                            Some(Known(Value::Int(s))),
-                        ) if s != 0 => Some(if s > 0 { a > b } else { a < b }),
-                        _ => None,
-                    };
-                    (*target, empty)
-                }
-                _ => {
-                    reach[pc + 1] = Direct;
-                    continue;
-                }
-            };
-            if jump != Some(true) {
-                reach[pc + 1] = Direct;
-            }
-            if jump != Some(false) {
-                reach[target] = Direct;
-                if jump.is_none() || reach[pc] == Conditional {
-                    uncertain_until = uncertain_until.max(target);
-                }
-            }
-        }
-        reach
+    // SPEC-05：END 前的隐式 VOID 与实际 RETURN 共用检查，函数头和尾不参与表达式运算。
+    fn type_frame<'a>(&'a self, f: &'a Function) -> TypeFrame<'a> {
+        let Op::Jump(end) = self.code[f.entry - 1].op else {
+            unreachable!()
+        };
+        TypeFrame::new(f.entry + 1..end - 2, Some(f))
     }
 
     /// 按原版检查自动脚本中可确定的循环次数、上下界、步长及动作毫秒数等类型。
-    /// `inputs` 是按实际模式另行校验的入口参数名。只读，不代入任务注入值。
-    /// 循环计数器、只读常量、返回路径或操作数冲突时返回源文件与行号。
+    /// `inputs` 为执行前替换的入口名，只有 `_` 参数会替换整个右值，单 `$` 保留后续运算。
+    /// 只读，不代入实际值。类型冲突返回源文件与行号。
     pub fn validate_automation_types(&self, inputs: &[&str]) -> Result<(), ScriptError> {
+        self.validate_automation_types_with_replacements(inputs, inputs)
+    }
+
+    /// SPEC-05/09/31：`inputs` 是按实际模式另行校验的入口参数名，`replacements` 是其中
+    /// 一定会在执行前替换整个右值的名称。普通运行期覆盖仍先计算原式，不能忽略其写入。
+    /// 不执行脚本。循环计数器、只读常量、返回路径或操作数冲突时返回源文件与行号。
+    pub fn validate_automation_types_with_replacements(
+        &self,
+        inputs: &[&str],
+        replacements: &[&str],
+    ) -> Result<(), ScriptError> {
         // SPEC-30：地址前缀区分函数、分支和计数器。入口和库按定义处区分单 $，
         // 与解释器相同，形参与计数器只在正文里遮蔽同名外层变量。
-        let reach = self.automation_reach();
         let mut counters = BTreeSet::new();
-        let mut assigned = BTreeMap::new();
+        let mut assigned = BTreeSet::new();
         let mut repeated = BTreeSet::new();
-        let mut root_writes = BTreeMap::new();
-        let mut direct_calls = BTreeMap::new();
-        let mut symbols = BTreeMap::new();
-        let mut calls = BTreeMap::new();
-        let mut written = BTreeSet::new();
-        for (pc, ins) in self.code.iter().enumerate() {
+        let mut called = BTreeSet::new();
+        let mut replaced = BTreeSet::new();
+        for ins in &self.code {
             match &ins.op {
                 Op::Call(name, _) => {
-                    *calls.entry(name).or_insert(0usize) += 1;
-                    if !self.in_function(&ins.address) {
-                        direct_calls.insert(name, pc);
-                    }
+                    called.insert(name);
                 }
                 Op::Set(name) => {
                     let key = self.variable_key(&ins.address, name.as_str());
-                    *assigned.entry(key).or_insert(0usize) += 1;
-                    if self.in_function(&ins.address) {
-                        written.insert(key);
-                    } else if reach[pc] == Reach::Direct {
-                        root_writes.entry(key).or_insert(pc);
+                    assigned.insert(key);
+                    // SPEC-05/31：执行副本改写整个入口右值，原有调用不再更新根变量。
+                    // 单 $ 开关只替换开头数字，不能把随后的真实调用一起抹去。
+                    if ins.address[0] + 1 == self.units.len()
+                        && name.starts_with('_')
+                        && replacements.contains(&name.as_str())
+                        && matches!(
+                            assignment(&self.signatures[&ins.address]),
+                            Some((_, "=", _))
+                        )
+                    {
+                        replaced.insert(ins.address.as_slice());
                     }
                     // SPEC-05：反复改写的下标或数组不能沿用首轮的值，单次 FOR 仍可按顺序推断。
                     for depth in (2..ins.address.len()).step_by(2) {
@@ -324,397 +393,672 @@ impl ScriptProgram {
                 _ => {}
             }
         }
-        let mut returns = BTreeMap::new();
-        let mut arrays = BTreeMap::new();
-        for (name, f) in &self.functions {
-            // SPEC-05：EXTERN 没有本地函数体，STRING 允许运行时的文本转换。
-            // 函数尾的隐式 VOID 与显式 RETURN 共用解释器，不能用签名假定每条路径都返回了值。
-            if calls.contains_key(name)
-                && f.external_module.is_none()
-                && !matches!(f.returns.as_str(), "VOID" | "STRING")
-            {
-                let Op::Jump(end) = self.code[f.entry - 1].op else {
-                    unreachable!()
+        // SPEC-05/30：不同入口调用有各自的实参，不能因复用内层调用行而漏掉后一组。
+        // 仅沿新的调用点组合向下检查，未调用函数仍按声明检查内部语法。
+        // 若函数只读写自己的形参且没有其它调用，相同实参可复用已核验的标量返回类型。
+        let independent: BTreeSet<_> = self
+            .functions
+            .values()
+            .filter(|f| {
+                f.external_module.is_none()
+                    && !f.returns.ends_with("[]")
+                    && self.type_frame(f).code.all(|pc| match &self.code[pc].op {
+                        Op::Read(key) | Op::Set(key) => {
+                            f.parameters.iter().any(|(param, _)| param == key)
+                        }
+                        Op::Call(..) => false,
+                        _ => true,
+                    })
+            })
+            .map(|f| f.entry)
+            .collect();
+        let mut previous_args: BTreeMap<usize, (Vec<Value>, Operand)> = BTreeMap::new();
+        let mut root = BTreeMap::new();
+        let mut checked = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        let mut unused = self.functions.iter();
+        let mut parents: Vec<TypeFrame> = Vec::new();
+        let mut frame = TypeFrame::new(0..self.code.len(), None);
+        loop {
+            let Some(pc) = frame.code.next() else {
+                if let Some(f) = frame.function {
+                    if frame.incoming.contains(&frame.code.end)
+                        && !matches!(f.returns.as_str(), "VOID" | "STRING")
+                        && !parents.is_empty()
+                    {
+                        let loc = &self.code[f.entry].location;
+                        let name = self
+                            .functions
+                            .iter()
+                            .find(|(_, g)| g.entry == f.entry)
+                            .unwrap()
+                            .0;
+                        return Err(ScriptError::new(
+                            "SCRIPT_COMPILE",
+                            format!("函数 {name} 并非所有路径都返回 {} 值", f.returns),
+                            loc,
+                        ));
+                    }
+                    if let Some(mut caller) = parents.pop() {
+                        // SPEC-05/30：同一批实参与同一路径返回的确定整数可用于后续条件。
+                        // 数组仍保留实际元素，STRING/VOID 等可能有转换的结果只用声明类型。
+                        let result = frame
+                            .result
+                            .flatten()
+                            .or_else(|| Some(declared(&f.returns)));
+                        if let Some(args) = frame.cached_args {
+                            previous_args.insert(f.entry, (args, result.clone()));
+                        }
+                        caller.stack.push(result);
+                        frame = caller;
+                        continue;
+                    }
+                }
+                let Some((_, f)) = unused.find(|(name, f)| {
+                    !called.contains(*name)
+                        && f.external_module.is_none()
+                        && !visited.contains(&f.entry)
+                }) else {
+                    break;
                 };
-                if reach[end - 1] != Reach::Skipped {
-                    return Err(ScriptError::new(
-                        "SCRIPT_COMPILE",
-                        format!("函数 {name} 并非所有路径都返回 {} 值", f.returns),
-                        &self.code[f.entry].location,
-                    ));
+                frame = self.type_frame(f);
+                frame.conditional_call = true;
+                let owner = self.code[f.entry].address.as_slice();
+                for (name, ty) in &f.parameters {
+                    frame.locals.insert(
+                        (owner, self.variable_key(owner, name.as_str())),
+                        Some(declared(ty)),
+                    );
                 }
+                continue;
+            };
+            let ins = &self.code[pc];
+            let addr = ins.address.as_slice();
+            let body = frame.function.is_some();
+            if !body && self.in_function(addr) {
+                continue;
             }
-            // SPEC-30：同一函数可能被大量调用，常量表只解析一次并共享，不能反复展开。
-            if f.returns.ends_with("[]")
-                && f.external_module.is_none()
-                && let Some(array) = self.returned_array(f.entry)
-            {
-                arrays.insert(f.entry, array);
+            if ins.phase == 0 {
+                frame.stack.clear();
             }
-            let owner = self.code[f.entry].address.as_slice();
-            let site = direct_calls.get(name).copied().filter(|_| calls[name] == 1);
-            returns.insert(owner, (f.returns.as_str(), site));
-            for (name, kind) in &f.parameters {
-                symbols.insert(
-                    (owner, self.variable_key(owner, name.as_str())),
-                    Some(declared(kind)),
-                );
-            }
-        }
-        let mut stack: Vec<Operand> = Vec::new();
-        // SPEC-05：函数可以写在根变量的声明之前。先绑定顶层和各分支，再检查函数体。
-        for body in [false, true] {
-            let mut skip_until = 0;
-            for (pc, ins) in self.code.iter().enumerate() {
-                let addr = ins.address.as_slice();
-                if pc < skip_until || self.in_function(addr) != body {
-                    continue;
+            let reach = frame.reach(self, pc);
+            let stack = &mut frame.stack;
+            let symbols = &mut frame.locals;
+            let error = |msg| ScriptError::new("SCRIPT_COMPILE", msg, &ins.location);
+            let integer = |ty: &str| {
+                if matches!(ty, "INT" | UNKNOWN) {
+                    Ok(())
+                } else {
+                    Err(error(format!("表达式需要整数，实际为 {ty}")))
                 }
-                if ins.phase == 0 {
-                    stack.clear();
-                }
-                let error = |msg| ScriptError::new("SCRIPT_COMPILE", msg, &ins.location);
-                let integer = |ty: &str| {
-                    if matches!(ty, "INT" | UNKNOWN) {
+            };
+            let check = |expected: &str, value: &Operand| {
+                let actual = kind(value);
+                match expected {
+                    "INT" => integer(actual),
+                    "STRING" | "VOID" => Ok(()),
+                    // SPEC-05/30：解释器只允许整数零作为空指针。动态整数留待实际调用时检查。
+                    "PTR" if matches!(value,Some(Known(Value::Int(n))) if *n!=0) => {
+                        Err(error("PTR 仅接受空指针整数 0".into()))
+                    }
+                    "PTR" if actual == "INT" => Ok(()),
+                    _ if actual == UNKNOWN
+                        || expected == actual
+                        || expected.ends_with("[]") && actual == "ARRAY" =>
+                    {
                         Ok(())
-                    } else {
-                        Err(error(format!("表达式需要整数，实际为 {ty}")))
                     }
-                };
-                let check = |expected: &str, value: &Operand| {
-                    let actual = kind(value);
-                    match expected {
-                        "INT" => integer(actual),
-                        "STRING" | "VOID" => Ok(()),
-                        // SPEC-05/30：解释器只允许整数零作为空指针。动态整数留待实际调用时检查。
-                        "PTR" if matches!(value,Some(Known(Value::Int(n))) if *n!=0) => {
-                            Err(error("PTR 仅接受空指针整数 0".into()))
-                        }
-                        "PTR" if actual == "INT" => Ok(()),
-                        _ if actual == UNKNOWN
-                            || expected == actual
-                            || expected.ends_with("[]") && actual == "ARRAY" =>
-                        {
-                            Ok(())
-                        }
-                        _ => Err(error(format!("需要 {expected} 类型，实际为 {actual}"))),
-                    }
-                };
-                let in_repeat = |key| {
-                    (2..addr.len())
-                        .step_by(2)
-                        .any(|depth| repeated.contains(&(&addr[..depth], key)))
-                };
-                let binding = |key| {
-                    (0..addr.len()).rev().find_map(|i| {
+                    _ => Err(error(format!("需要 {expected} 类型，实际为 {actual}"))),
+                }
+            };
+            let in_repeat = |key| {
+                (2..addr.len())
+                    .step_by(2)
+                    .any(|depth| repeated.contains(&(&addr[..depth], key)))
+            };
+            let binding = |key| {
+                (1..addr.len())
+                    .rev()
+                    .find_map(|i| {
                         let owner = &addr[..i];
-                        // SPEC-30：函数在根声明前被调用时，同名单次写入属于调用帧，不能与后来的根值冲突。
-                        if i == 0
-                            && body
-                            && let Some(site) = returns[&addr[..2]].1
-                            && root_writes.get(&key).is_some_and(|first| *first > site)
-                        {
-                            return None;
-                        }
                         symbols.get(&(owner, key)).map(|kind| (owner, kind.clone()))
                     })
-                };
-                let result = match &ins.op {
-                    Op::Push(v) => Some(Known(v.clone())),
-                    Op::Read(name)
-                        if name.starts_with('@') || name.eq_ignore_ascii_case("$$TIME") =>
-                    {
-                        Some(DynamicInt)
-                    }
-                    Op::Read(name) => {
-                        let key = self.variable_key(addr, name.as_str());
-                        // SPEC-30：从未有赋值来源的变量在 Rust 中读作整数零。可能来自别的分支时仍保留未知。
-                        if !assigned.contains_key(&key) && binding(key).is_none() {
-                            stack.push(Some(DynamicInt));
-                            continue;
-                        }
-                        // SPEC-30：函数可能重写根数组。调用帧本地新建的表不受其他函数同名赋值影响。
-                        binding(key).and_then(|(owner, v)| {
-                            // SPEC-05：函数可能在计数器遮蔽根变量时调用，不能代入主流程最后的下标。
-                            // 没有重写的根表仍保留元素类型，函数内读取其布尔元素不能被准许用作次数。
-                            let stable_array =
-                                kind(&v) == "ARRAY" && assigned.get(&key) == Some(&1);
-                            if in_repeat(key)
-                                || owner.is_empty()
-                                    && (written.contains(&key) || body && !stable_array)
-                            {
-                                v.as_ref().map(|_| declared(kind(&v)))
-                            } else {
-                                v
-                            }
-                        })
-                    }
-                    Op::Set(name) => {
-                        let value = stack.pop().unwrap();
-                        let key = self.variable_key(addr, name.as_str());
-                        let input = !key.0 && inputs.contains(&name.as_str());
-                        if reach[pc] == Reach::Skipped {
-                            // 未选分支自身仍按原版检查类型，其赋值不能改写已选分支的值。
-                            if addr.len() > 2 {
-                                symbols.insert((&addr[..addr.len() - 1], key), value);
-                            }
-                            continue;
-                        }
-                        if let Some((owner, previous)) = binding(key) {
-                            // SPEC-05/09：在循环体内重写计数器或再次定义普通常量必然失败。
-                            // 覆盖参数的唯一性由实际启用的槽单独判定，不能拦截未启用的瞬移槽。
-                            if counters.contains(&(owner, key)) || name.starts_with('_') && !input {
-                                return Err(error(format!("变量 {name} 是只读的")));
-                            }
-                            let (before, after) = (kind(&previous), kind(&value));
-                            // SPEC-05：整表重写、字符串长度变化或下标重新赋值，均不能沿用之前的值。
-                            if (before == after || after == UNKNOWN)
-                                && matches!(before, "ARRAY" | "INT" | "STRING")
-                            {
-                                symbols.insert(
-                                    (owner, key),
-                                    if reach[pc] == Reach::Direct && !input && in_repeat(key) {
-                                        self.repeated_index(pc, name, &previous)
-                                            .or_else(|| Some(declared(before)))
-                                    } else if reach[pc] == Reach::Direct && !input {
-                                        value
-                                    } else {
-                                        Some(declared(before))
-                                    },
-                                );
-                            } else if before != after
-                                && before != UNKNOWN
-                                && after != UNKNOWN
-                                && !input
-                            {
-                                // SPEC-09：入口开关由对应模式校验。未启用的开关不能阻止其他模式启动。
-                                return Err(error(format!(
-                                    "不能把 {after} 赋给 {before} 变量 {name}"
-                                )));
-                            }
+                    .or_else(|| root.get(&key).cloned().map(|value| (&addr[..0], value)))
+            };
+            let read_range = frame.read_range.take();
+            let result = match &ins.op {
+                Op::Push(v) => {
+                    if let Some(unknown) = frame.short.remove(&pc) {
+                        if unknown {
+                            stack.pop();
+                            Some(DynamicBool)
                         } else {
-                            // SPEC-30：WHILE 与外层共享作用域，只有 IF 分支、FOR 和函数会新建局部作用域。
-                            let mut depth = addr.len() - 2;
-                            // SPEC-05/30：运行期只有函数建立调用帧。必经分支中新建的变量在
-                            // ENDIF 后仍是原类型。条件未知时按词法范围检查，不能覆盖外层。
-                            if reach[pc] == Reach::Direct {
-                                depth = if body { 2 } else { 0 };
-                            }
-                            while depth != 0
-                                && self.signatures[&addr[..depth]]
-                                    .split_whitespace()
-                                    .next()
-                                    .is_some_and(|v| v.eq_ignore_ascii_case("WHILE"))
-                            {
-                                depth -= 2;
-                            }
-                            let owner = &addr[..if depth == 0 { 0 } else { depth + 1 }];
-                            // SPEC-05：只有稳定整数可作为已知下标，不可代入注入前的默认值。
-                            let ty = if in_repeat(key) {
-                                value.as_ref().map(|_| declared(kind(&value)))
-                            } else if matches!(value, Some(Known(Value::Int(_))))
-                                && (input || reach[pc] != Reach::Direct)
-                            {
-                                Some(DynamicInt)
-                            } else {
+                            continue;
+                        }
+                    } else {
+                        Some(Known(v.clone()))
+                    }
+                }
+                Op::Read(name) if name.starts_with('@') || name.eq_ignore_ascii_case("$$TIME") => {
+                    Some(DynamicInt)
+                }
+                Op::Read(name) => {
+                    let key = self.variable_key(addr, name.as_str());
+                    // SPEC-30：从未有赋值来源的变量在 Rust 中读作整数零。可能来自别的分支时仍保留未知。
+                    // SPEC-05：函数取根变量时，主流程计数器只在循环体内暂时遮蔽同名变量。
+                    // 外层反复改写的根值不能代表后续调用，按实际类型检查每个可能出口。
+                    let mut value = binding(key);
+                    if body
+                        && value.as_ref().is_none_or(|(owner, _)| owner.is_empty())
+                        && let Some(main) = parents.first()
+                    {
+                        let site = &self.code[main.code.start - 1].address;
+                        if let Some(counter) = (2..site.len()).rev().find_map(|i| {
+                            main.locals
+                                .get(&(&site[..i], key))
+                                .filter(|_| counters.contains(&(&site[..i], key)))
+                        }) {
+                            value = Some((&addr[..0], counter.clone()));
+                        }
+                    }
+                    if value.is_none() && !assigned.contains(&key) {
+                        stack.push(Some(DynamicInt));
+                        continue;
+                    }
+                    if let Some((owner, _)) = &value
+                        && reach == Reach::Direct
+                    {
+                        frame.read_range = frame.ranges.get(&(*owner, key)).copied();
+                    }
+                    value.and_then(|(owner, v)| {
+                        if in_repeat(key)
+                            || owner.is_empty()
+                                && parents.iter().any(|caller| {
+                                    let call = &self.code[caller.code.start - 1].address;
+                                    (2..call.len())
+                                        .step_by(2)
+                                        .any(|i| repeated.contains(&(&call[..i], key)))
+                                })
+                        {
+                            v.as_ref().map(|_| declared(kind(&v)))
+                        } else {
+                            v
+                        }
+                    })
+                }
+                Op::Set(name) => {
+                    let value = stack.pop().unwrap();
+                    let key = self.variable_key(addr, name.as_str());
+                    let input = !key.0 && inputs.contains(&name.as_str());
+                    if reach == Reach::Skipped {
+                        // 未选分支自身仍按原版检查类型，其赋值不能改写已选分支的值。
+                        if addr.len() > 2 {
+                            symbols.insert((&addr[..addr.len() - 1], key), value);
+                        }
+                        continue;
+                    }
+                    if let Some((owner, previous)) = binding(key) {
+                        // SPEC-05/09：在循环体内重写计数器或再次定义普通常量必然失败。
+                        // 覆盖参数的唯一性由实际启用的槽单独判定，不能拦截未启用的瞬移槽。
+                        if counters.contains(&(owner, key)) || name.starts_with('_') && !input {
+                            return Err(error(format!("变量 {name} 是只读的")));
+                        }
+                        let (before, after) = (kind(&previous), kind(&value));
+                        // SPEC-05：整表重写、字符串长度变化或下标重新赋值，均不能沿用之前的值。
+                        if (before == after || after == UNKNOWN)
+                            && matches!(before, "ARRAY" | "INT" | "STRING" | "BOOL" | "DOUBLE")
+                        {
+                            // 分支本身可能不进入，但本臂的后续赋值确定覆盖同臂首次写入。
+                            let exact = (reach == Reach::Direct || owner.len() == addr.len() - 1)
+                                && !input
+                                && !(owner.is_empty() && frame.conditional_call);
+                            let updated = if exact && in_repeat(key) {
+                                self.repeated_index(pc, name, &previous)
+                                    .or_else(|| Some(declared(before)))
+                            } else if exact {
                                 value
+                            } else {
+                                Some(declared(before))
                             };
+                            if owner.is_empty() {
+                                root.insert(key, updated);
+                            } else {
+                                symbols.insert((owner, key), updated);
+                            }
+                        } else if before != after && before != UNKNOWN && after != UNKNOWN && !input
+                        {
+                            // SPEC-09：入口开关由对应模式校验。未启用的开关不能阻止其他模式启动。
+                            return Err(error(format!("不能把 {after} 赋给 {before} 变量 {name}")));
+                        }
+                    } else {
+                        // SPEC-30：WHILE 与外层共享作用域，只有 IF 分支、FOR 和函数会新建局部作用域。
+                        let mut depth = addr.len() - 2;
+                        // SPEC-05/30：运行期只有函数建立调用帧。必经分支中新建的变量在
+                        // ENDIF 后仍是原类型。条件未知时按词法范围检查，不能覆盖外层。
+                        if reach == Reach::Direct {
+                            // SPEC-30：与解释器同用当前帧和主帧。函数首次写入 $$ 也直接
+                            // 进入主帧，条件调用和未调用函数不能制造一个已经生效的值。
+                            let global = name.starts_with("$$")
+                                || self.import_globals.contains(&(key.0, name.clone()));
+                            depth = if body && (!global || frame.conditional_call) {
+                                2
+                            } else {
+                                0
+                            };
+                        }
+                        while depth != 0
+                            && self.signatures[&addr[..depth]]
+                                .split_whitespace()
+                                .next()
+                                .is_some_and(|v| v.eq_ignore_ascii_case("WHILE"))
+                        {
+                            depth -= 2;
+                        }
+                        let owner = &addr[..if depth == 0 { 0 } else { depth + 1 }];
+                        // SPEC-05：只有稳定整数可作为已知下标，不可代入注入前的默认值。
+                        let ty = if in_repeat(key) {
+                            value.as_ref().map(|_| declared(kind(&value)))
+                        } else if matches!(value, Some(Known(Value::Int(_))))
+                            && (input || reach != Reach::Direct)
+                        {
+                            Some(DynamicInt)
+                        } else {
+                            value
+                        };
+                        if owner.is_empty() {
+                            root.insert(key, ty);
+                        } else {
+                            // SPEC-05：若 IF 的每个出口均给新变量赋同型值，越过 ENDIF 仍有
+                            // 该类型。缺 ELSE 或任一分支类型不同，不能据某次注入猜测结果。
+                            if reach == Reach::Conditional
+                                && depth > 0
+                                && addr.len() == (if body { 6 } else { 4 })
+                                && head(&self.signatures[&addr[..depth]]).0 == "IF"
+                            {
+                                frame
+                                    .joined
+                                    .entry(&addr[..depth])
+                                    .or_default()
+                                    .entry(key)
+                                    .or_default()
+                                    .push(owner);
+                            }
                             symbols.insert((owner, key), ty);
                         }
-                        continue;
                     }
-                    // SPEC-05：短路两臂都产生 BOOL。顺序读编译结果时先丢掉条件与右值，
-                    // 保留跳转目标处的布尔常量作为唯一结果，不把它当作 0 或 1。
-                    Op::Branch { .. } | Op::Bool => {
-                        stack.pop();
-                        // SPEC-05：字面短路必跳过的右侧不能触发参数检查。保留目标处的 BOOL 压栈。
-                        if let Op::Branch { target, .. } = ins.op
-                            && matches!(self.code[target].op, Op::Push(Value::Bool(_)))
-                            && self.literal_branch(pc) == Some(true)
-                        {
-                            skip_until = target;
-                        }
-                        continue;
-                    }
-                    Op::Unary(op) => {
-                        let v = stack.pop().unwrap();
-                        match op.as_str() {
-                            "not" => Some(DynamicBool),
-                            "+" | "-" if kind(&v) == "DOUBLE" => Some(DynamicDouble),
-                            _ => {
-                                integer(kind(&v))?;
-                                if let Some(Known(n)) = v {
-                                    Some(expr::unary(op, n).map_or(DynamicInt, Known))
+                    continue;
+                }
+                Op::Mark if reach == Reach::Direct => {
+                    if let Some(vars) = frame.joined.remove(addr) {
+                        for (key, arms) in vars {
+                            let mut last = addr.to_vec();
+                            last.push(2 * (arms.len() - 1));
+                            // SPEC-05：按最后一次写入合并，不能让两臂的首次声明覆盖实际返回的表。
+                            let ty = arms
+                                .into_iter()
+                                .map(|owner| symbols[&(owner, key)].clone())
+                                .reduce(|a, b| common_type(&a, &b))
+                                .flatten();
+                            if ty.is_some()
+                                && self.signatures.get(&last).is_some_and(|v| v == "ELSE")
+                            {
+                                if body {
+                                    symbols.insert((&addr[..3], key), ty);
                                 } else {
-                                    Some(DynamicInt)
+                                    root.insert(key, ty);
                                 }
                             }
                         }
                     }
-                    Op::Binary(op) => {
-                        let (b, a) = (stack.pop().unwrap(), stack.pop().unwrap());
-                        binary(op, a, b).map_err(error)?
-                    }
-                    Op::Call(name, n) => {
-                        let args = &stack[stack.len() - n..];
-                        let ty = match name.to_ascii_uppercase().as_str() {
-                            "WAIT" | "BEEP" | "RAND" => {
-                                for arg in args {
-                                    integer(kind(arg))?;
-                                }
-                                if name.eq_ignore_ascii_case("RAND") {
-                                    Some(DynamicInt)
-                                } else {
-                                    Some(Known(Value::Void))
-                                }
-                            }
-                            "LEN" if !matches!(kind(&args[0]), UNKNOWN | "STRING" | "ARRAY") => {
-                                return Err(error("LEN 需要字符串或数组".into()));
-                            }
-                            // SPEC-05：长度只取已有元数据，不为预检复制或展开数组。
-                            "LEN" => Some(match &args[0] {
-                                Some(Array(Some(n), _) | Text(Some(n))) => {
-                                    Known(Value::Int(*n as i32))
-                                }
-                                Some(Known(Value::Text(v))) => {
-                                    Known(Value::Int(v.chars().count() as i32))
-                                }
-                                _ => DynamicInt,
-                            }),
-                            "TIME" => Some(DynamicInt),
-                            "PRINT" | "ALERT" => Some(Known(Value::Void)),
-                            "APPEND" => match (&args[0], &args[1]) {
-                                (Some(a @ Array(Some(_), _)), Some(v)) => Some(
-                                    a.clone()
-                                        .append(v.clone(), false)
-                                        .ok_or_else(|| error("APPEND 元素类型与数组不符".into()))?,
-                                ),
-                                _ if matches!(kind(&args[0]), "ARRAY" | UNKNOWN) => {
-                                    Some(declared("ARRAY"))
-                                }
-                                _ => return Err(error("APPEND 需要数组".into())),
-                            },
-                            _ => {
-                                let f = &self.functions[name];
-                                let owner = self.code[f.entry].address.as_slice();
-                                for ((param, expected), actual) in f.parameters.iter().zip(args) {
-                                    check(expected, actual)?;
-                                    // SPEC-30：只用唯一调用处实际传入的数组。多处调用不能相互污染。
-                                    if expected.ends_with("[]") && calls[name] == 1 {
-                                        symbols.insert(
-                                            (owner, self.variable_key(owner, param.as_str())),
-                                            actual.clone(),
-                                        );
-                                    }
-                                }
-                                Some(
-                                    arrays
-                                        .get(&f.entry)
-                                        .cloned()
-                                        .unwrap_or_else(|| declared(&f.returns)),
-                                )
-                            }
-                        };
-                        stack.truncate(stack.len() - n);
-                        ty
-                    }
-                    Op::Array(n) => {
-                        // SPEC-05：字面量本身必须同型，即使随后只取 LEN。异型拼接走加法。
-                        let mut known = stack[stack.len() - n..]
-                            .iter()
-                            .map(kind)
-                            .filter(|v| *v != UNKNOWN);
-                        if let Some(first) = known.next()
-                            && known.any(|v| v != first)
-                        {
-                            return Err(error("数组元素类型必须一致".into()));
-                        }
-                        let items: Option<Vec<_>> = stack.drain(stack.len() - n..).collect();
-                        Some(items.map_or_else(
-                            || declared("ARRAY"),
-                            |v| Array(Some(*n), Rc::new(Elements::Items(v))),
-                        ))
-                    }
-                    Op::Index | Op::Slice => {
-                        let bound = |v: Operand| {
-                            // SPEC-05：只有切片可省略边界，普通下标不能用 WAIT 等 VOID 结果。
-                            if matches!(ins.op, Op::Index) || kind(&v) != "VOID" {
-                                integer(kind(&v))?;
-                            }
-                            Ok::<_, ScriptError>(v.unwrap_or(DynamicInt))
-                        };
-                        let end = if matches!(ins.op, Op::Slice) {
-                            Some(bound(stack.pop().unwrap())?)
+                    continue;
+                }
+                // SPEC-05：跳过的短路右侧不执行检查。条件未定时只保留两臂共有的 BOOL。
+                Op::Branch { target, truth } => {
+                    let condition = stack.pop().flatten().and_then(|v| v.truth());
+                    if matches!(self.code[*target].op, Op::Push(Value::Bool(_))) {
+                        if condition == Some(*truth) {
+                            frame.code.start = *target;
                         } else {
-                            None
-                        };
-                        let start = bound(stack.pop().unwrap())?;
-                        let target = stack.pop().unwrap();
-                        if !matches!(kind(&target), "STRING" | "ARRAY" | UNKNOWN) {
-                            return Err(error("索引或切片需要字符串或数组".into()));
+                            frame.short.insert(*target, condition.is_none());
                         }
-                        if let Some(end) = end {
-                            target.map(|v| {
-                                if v.text() {
-                                    return Text(None);
-                                }
-                                if !matches!(start, DynamicInt)
-                                    && !matches!(end, DynamicInt)
-                                    && let Some(slice) = v.clone().slice(start, end)
+                    }
+                    continue;
+                }
+                Op::Bool => {
+                    let v = stack.pop().flatten().and_then(|v| v.truth());
+                    Some(v.map_or(DynamicBool, |v| Known(Value::Bool(v))))
+                }
+                Op::Unary(op) => {
+                    let v = stack.pop().unwrap();
+                    match op.as_str() {
+                        "not" => Some(
+                            v.as_ref()
+                                .and_then(Initial::truth)
+                                .map_or(DynamicBool, |v| Known(Value::Bool(!v))),
+                        ),
+                        "+" | "-" if kind(&v) == "DOUBLE" => Some(DynamicDouble),
+                        _ => {
+                            integer(kind(&v))?;
+                            if let Some(Known(n)) = v {
+                                Some(expr::unary(op, n).map_or(DynamicInt, Known))
+                            } else {
+                                Some(DynamicInt)
+                            }
+                        }
+                    }
+                }
+                Op::Binary(op) => {
+                    let (b, a) = (stack.pop().unwrap(), stack.pop().unwrap());
+                    binary(op, a, b).map_err(error)?
+                }
+                Op::Call(name, n) => {
+                    let args = &stack[stack.len() - n..];
+                    let ty = match name.to_ascii_uppercase().as_str() {
+                        "WAIT" | "BEEP" | "RAND" => {
+                            for arg in args {
+                                integer(kind(arg))?;
+                            }
+                            if name.eq_ignore_ascii_case("RAND") {
+                                Some(DynamicInt)
+                            } else {
+                                Some(Known(Value::Void))
+                            }
+                        }
+                        "LEN" if !matches!(kind(&args[0]), UNKNOWN | "STRING" | "ARRAY") => {
+                            return Err(error("LEN 需要字符串或数组".into()));
+                        }
+                        // SPEC-05：长度只取已有元数据，不为预检复制或展开数组。
+                        "LEN" => Some(match &args[0] {
+                            Some(Array(Some(n), _) | Text(Some(n))) => Known(Value::Int(*n as i32)),
+                            Some(Known(Value::Text(v))) => {
+                                Known(Value::Int(v.chars().count() as i32))
+                            }
+                            _ => DynamicInt,
+                        }),
+                        "TIME" => Some(DynamicInt),
+                        "PRINT" | "ALERT" => Some(Known(Value::Void)),
+                        "APPEND" => match (&args[0], &args[1]) {
+                            (Some(a @ Array(Some(_), _)), Some(v)) => Some(
+                                a.clone()
+                                    .append(v.clone(), false)
+                                    .ok_or_else(|| error("APPEND 元素类型与数组不符".into()))?,
+                            ),
+                            _ if matches!(kind(&args[0]), "ARRAY" | UNKNOWN) => {
+                                Some(declared("ARRAY"))
+                            }
+                            _ => return Err(error("APPEND 需要数组".into())),
+                        },
+                        _ => {
+                            let f = &self.functions[name];
+                            let owner = self.code[f.entry].address.as_slice();
+                            for ((_, expected), actual) in f.parameters.iter().zip(args) {
+                                check(expected, actual)?;
+                            }
+                            // SPEC-05：入口一旦注入，旧表达式中的调用既不能改写根变量，
+                            // 也不能被记为已校验过，之后同一函数的真实调用仍须检查。
+                            let invoked = reach != Reach::Skipped && !replaced.contains(addr);
+                            let cache_args = if invoked && independent.contains(&f.entry) {
+                                args.iter()
+                                    .map(|arg| match arg {
+                                        Some(Known(v)) => Some(v.clone()),
+                                        _ => None,
+                                    })
+                                    .collect::<Option<Vec<_>>>()
+                            } else {
+                                None
+                            };
+                            if let Some((previous, value)) = previous_args.get(&f.entry)
+                                && cache_args.as_ref() == Some(previous)
+                            {
+                                stack.truncate(stack.len() - n);
+                                stack.push(value.clone());
+                                continue;
+                            }
+                            // SPEC-05/30：同一行可经多层包装收到不同实参。沿途只要有一个
+                            // 调用点从未到达过本行，就检查这次调用。按源码位置对去重而非
+                            // 展开所有路径，避免分叉后反复汇合时出现指数开销。递归只看签名。
+                            if invoked
+                                && f.external_module.is_none()
+                                && !parents
+                                    .iter()
+                                    .filter_map(|p| p.function)
+                                    .chain(frame.function)
+                                    .any(|outer| outer.entry == f.entry)
+                                && (parents.is_empty()
+                                    || parents
+                                        .iter()
+                                        .rev()
+                                        .any(|p| checked.insert((pc, p.code.start - 1))))
+                            {
+                                let mut inner = self.type_frame(f);
+                                inner.cached_args = cache_args;
+                                // SPEC-05：计数器作为实参直接传给无分支、无写入的函数时仍逐项取时长。
+                                if let Some(range) = read_range
+                                    && let Some((param, ty)) = f.parameters.last()
+                                    && ty == "INT"
+                                    && inner.code.clone().all(|i| {
+                                        matches!(
+                                            self.code[i].op,
+                                            Op::Mark
+                                                | Op::Push(_)
+                                                | Op::Read(_)
+                                                | Op::Binary(_)
+                                                | Op::Unary(_)
+                                                | Op::Array(_)
+                                                | Op::Slice
+                                                | Op::Index
+                                                | Op::Button { .. }
+                                                | Op::Stick { .. }
+                                                | Op::Wait
+                                        )
+                                    })
                                 {
-                                    return slice;
+                                    inner.ranges.insert(
+                                        (owner, self.variable_key(owner, param.as_str())),
+                                        range,
+                                    );
                                 }
-                                // SPEC-05：无法确定的切片只保留共同元素类型，不能沿用首项。
-                                Array(None, Rc::new(Elements::Dynamic(common_element(&v))))
-                            })
-                        } else if let Known(Value::Int(i)) = start {
-                            target.and_then(|v| {
-                                usize::try_from(i)
-                                    .ok()
-                                    .and_then(|n| v.element(n))
-                                    .or_else(|| common_element(&v))
-                            })
-                        } else {
-                            target.as_ref().and_then(common_element)
+                                inner.conditional_call = frame.conditional_call
+                                    || reach != Reach::Direct
+                                    || (2..addr.len()).step_by(2).any(|d| {
+                                        let (op, count) = head(&self.signatures[&addr[..d]]);
+                                        op == "WHILE" || op == "FOR" && count != "1"
+                                    });
+                                for ((param, ty), arg) in f.parameters.iter().zip(args) {
+                                    let value = if ty == "STRING" && kind(arg) != "STRING" {
+                                        Some(Text(None))
+                                    } else {
+                                        arg.clone()
+                                    };
+                                    inner.locals.insert(
+                                        (owner, self.variable_key(owner, param.as_str())),
+                                        value,
+                                    );
+                                }
+                                visited.insert(f.entry);
+                                stack.truncate(stack.len() - n);
+                                parents.push(std::mem::replace(&mut frame, inner));
+                                continue;
+                            }
+                            Some(declared(&f.returns))
                         }
+                    };
+                    stack.truncate(stack.len() - n);
+                    ty
+                }
+                Op::Array(n) => {
+                    // SPEC-05：字面量本身必须同型，即使随后只取 LEN。异型拼接走加法。
+                    let mut known = stack[stack.len() - n..]
+                        .iter()
+                        .map(kind)
+                        .filter(|v| *v != UNKNOWN);
+                    if let Some(first) = known.next()
+                        && known.any(|v| v != first)
+                    {
+                        return Err(error("数组元素类型必须一致".into()));
                     }
-                    Op::Return if body => {
-                        check(returns[&addr[..2]].0, &stack.pop().unwrap())?;
-                        continue;
-                    }
-                    Op::LoopInit(counter) => {
-                        for operand in &stack {
-                            integer(kind(operand))?;
+                    let items: Option<Vec<_>> = stack.drain(stack.len() - n..).collect();
+                    Some(items.map_or_else(
+                        || declared("ARRAY"),
+                        |v| Array(Some(*n), Rc::new(Elements::Items(v))),
+                    ))
+                }
+                Op::Index | Op::Slice => {
+                    let bound = |v: Operand| {
+                        // SPEC-05：只有切片可省略边界，普通下标不能用 WAIT 等 VOID 结果。
+                        if matches!(ins.op, Op::Index) || kind(&v) != "VOID" {
+                            integer(kind(&v))?;
                         }
-                        if let Some(name) = counter {
-                            counters.insert((addr, self.variable_key(addr, name.as_str())));
-                            symbols.insert(
-                                (addr, self.variable_key(addr, name.as_str())),
-                                Some(DynamicInt),
+                        Ok::<_, ScriptError>(v.unwrap_or(DynamicInt))
+                    };
+                    let end = if matches!(ins.op, Op::Slice) {
+                        Some(bound(stack.pop().unwrap())?)
+                    } else {
+                        None
+                    };
+                    let start = bound(stack.pop().unwrap())?;
+                    let target = stack.pop().unwrap();
+                    if !matches!(kind(&target), "STRING" | "ARRAY" | UNKNOWN) {
+                        return Err(error("索引或切片需要字符串或数组".into()));
+                    }
+                    if let Some(range) = read_range
+                        && end.is_none()
+                        && matches!(
+                            self.code[pc + 1].op,
+                            Op::Button { timed: true, .. }
+                                | Op::Stick { timed: true, .. }
+                                | Op::Wait
+                        )
+                        && let Some(ty) = target.as_ref().and_then(|t| range.non_integer(t))
+                    {
+                        integer(ty)?;
+                    }
+                    if let Some(end) = end {
+                        target.map(|v| {
+                            if v.text() {
+                                return Text(None);
+                            }
+                            if !matches!(start, DynamicInt)
+                                && !matches!(end, DynamicInt)
+                                && let Some(slice) = v.clone().slice(start, end)
+                            {
+                                return slice;
+                            }
+                            // SPEC-05：无法确定的切片只保留共同元素类型，不能沿用首项。
+                            Array(None, Rc::new(Elements::Dynamic(common_element(&v))))
+                        })
+                    } else if let Known(Value::Int(i)) = start {
+                        target.and_then(|v| {
+                            usize::try_from(i)
+                                .ok()
+                                .and_then(|n| v.element(n))
+                                .or_else(|| common_element(&v))
+                        })
+                    } else {
+                        target.as_ref().and_then(common_element)
+                    }
+                }
+                Op::Return if body => {
+                    let ty = &frame.function.unwrap().returns;
+                    let value = stack.pop().unwrap();
+                    check(ty, &value)?;
+                    if reach != Reach::Skipped
+                        && (ty.ends_with("[]") || matches!(ty.as_str(), "INT" | "BOOL" | "DOUBLE"))
+                    {
+                        frame.result = Some(match frame.result.take() {
+                            None => value,
+                            Some(other) => common_type(&other, &value),
+                        });
+                    }
+                    continue;
+                }
+                Op::LoopInit(counter) => {
+                    for operand in stack.iter() {
+                        integer(kind(operand))?;
+                    }
+                    // SPEC-05：单轮计数器才是确定下标，判下一步时与解释器同用 i64。
+                    let bounds = match stack.as_slice() {
+                        [Some(Known(Value::Int(n)))] => Some((1, *n, 1)),
+                        [
+                            Some(Known(Value::Int(a))),
+                            Some(Known(Value::Int(b))),
+                            Some(Known(Value::Int(s))),
+                        ] if *s != 0 => Some((*a, *b, *s)),
+                        _ => None,
+                    };
+                    let mut index = DynamicInt;
+                    frame.empty_loop = bounds.map(|(a, b, s)| {
+                        let past = |n: i64| {
+                            if s > 0 {
+                                n > i64::from(b)
+                            } else {
+                                n < i64::from(b)
+                            }
+                        };
+                        if !past(a.into()) && past(i64::from(a) + i64::from(s)) {
+                            index = Known(Value::Int(a));
+                        }
+                        past(a.into())
+                    });
+                    if let Some(name) = counter {
+                        let key = (addr, self.variable_key(addr, name.as_str()));
+                        // SPEC-05：只有直线正文才一定访问完整范围。跳转、提前返回、表改写
+                        // 或可能改根变量的调用，都不能把后续某次取值当成必经动作。
+                        if frame.empty_loop == Some(false)
+                            && matches!(index, DynamicInt)
+                            && let Some((a, b, s)) = bounds
+                            // loop_block 在 LoopInit 后发 Mark、LoopTest，出口前一条是回边。
+                            && let Op::LoopTest { target, .. } = self.code[pc + 2].op
+                            && self.code[pc + 3..target - 1]
+                                .iter()
+                                .all(|instr| match &instr.op {
+                                    Op::Branch { .. }
+                                    | Op::Jump(_)
+                                    | Op::Return
+                                    | Op::Set(_)
+                                    | Op::LoopTest { .. } => false,
+                                    Op::Call(name, _) => self
+                                        .functions
+                                        .get(name)
+                                        .is_some_and(|f| independent.contains(&f.entry)),
+                                    _ => true,
+                                })
+                        {
+                            let (a, b, s) = (i64::from(a), i64::from(b), i64::from(s));
+                            let last = a + (b - a) / s * s;
+                            frame.ranges.insert(
+                                key,
+                                IndexRange {
+                                    low: a.min(last),
+                                    high: a.max(last),
+                                    step: s.abs(),
+                                },
                             );
                         }
-                        continue;
+                        counters.insert(key);
+                        symbols.insert(key, Some(index));
                     }
-                    Op::Stick { polar, timed, .. } => {
-                        // SPEC-30：录制坐标为整数；手写极角仍支持小数，不能套用时长规则。
-                        if *timed {
-                            integer(kind(&stack.pop().unwrap()))?;
-                        }
-                        for v in stack.iter().map(kind) {
-                            if !*polar || v != "DOUBLE" {
-                                integer(v)?;
-                            }
-                        }
-                        continue;
-                    }
-                    Op::Wait | Op::Button { timed: true, .. } => {
+                    continue;
+                }
+                Op::Stick { polar, timed, .. } => {
+                    // SPEC-30：录制坐标为整数；手写极角仍支持小数，不能套用时长规则。
+                    if *timed {
                         integer(kind(&stack.pop().unwrap()))?;
-                        continue;
                     }
-                    _ => continue,
-                };
-                stack.push(result);
-            }
+                    for v in stack.iter().map(kind) {
+                        if !*polar || v != "DOUBLE" {
+                            integer(v)?;
+                        }
+                    }
+                    continue;
+                }
+                Op::Wait | Op::Button { timed: true, .. } => {
+                    integer(kind(&stack.pop().unwrap()))?;
+                    continue;
+                }
+                _ => continue,
+            };
+            stack.push(result);
         }
         Ok(())
     }

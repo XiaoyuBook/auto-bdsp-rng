@@ -624,3 +624,31 @@ fn spec05_integer_action_arguments_are_checked_inside_expressions() {
         }
     }
 }
+
+#[test]
+fn spec09_teleport_keeps_rhs_effects_while_advance_replaces_the_expression() {
+    // SPEC-05/09：只有过帧量一定替换整个右值。撞闪的瞬移槽按运行期参数覆盖，
+    // 未启用游走时同名量是普通变量，原表达式中的 CALL 仍会执行。
+    for (slot, name, index) in [
+        ("shiny", "_瞬移精灵槽位", 1),
+        ("naming", "_目标帧数", 1),
+        ("advance", "_目标帧数", 0),
+    ] {
+        for (table, good) in [("[37]+[true]", 0), ("[true]+[37]", 1)] {
+            let text = format!(
+                "$i=0\nFUNC 改(): INT\n$i=1\nRETURN 10\nENDFUNC\n{name}=改()\nB 37\nA ({table})[$i]"
+            );
+            let bundle = ScriptBundle::standalone("分槽.ecs", &text);
+            let checked = FrozenScript::compile_for_slot(&bundle, slot);
+            if index == good {
+                checked.unwrap_or_else(|e| panic!("{slot} {text} {e:?}"));
+            } else {
+                let issue = checked.unwrap_err();
+                assert!(
+                    issue.message.contains("分槽.ecs:8:") && issue.message.contains("整数"),
+                    "{issue:?}"
+                );
+            }
+        }
+    }
+}

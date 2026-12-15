@@ -96,7 +96,16 @@ impl FrozenScript {
         // SPEC-05：神奥图鉴先声明局部变量。自动任务按编译后的主流程检查可注入整数，
         // 编辑器仍只展示文件顶部可编辑的参数，不能据此判断执行副本能否接受推进量。
         let has_advance_parameter = program.integer_initializer(ADVANCE_PARAMETER).is_some();
-        if let Err(error) = program.validate_automation_types(inputs) {
+        // SPEC-05/09/31：过帧量总会替换整个右值。瞬移槽先求原式再覆盖，闪帧只在
+        // 临近触发时缩短。不能把这些槽中本应执行的函数调用和变量写入当作已经消失。
+        let replacements: &[&str] = if slot == "advance" {
+            &[ADVANCE_PARAMETER]
+        } else {
+            &[]
+        };
+        if let Err(error) =
+            program.validate_automation_types_with_replacements(inputs, replacements)
+        {
             // SPEC-05：声明本身引用了错误类型时，同时保留参数名和源文件行号。
             return Err(WorkflowFailure::script(
                 if slot == "advance" && !has_advance_parameter {

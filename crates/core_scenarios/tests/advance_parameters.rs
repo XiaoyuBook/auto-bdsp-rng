@@ -562,6 +562,38 @@ fn spec05_valid_injection_does_not_hide_operand_or_variable_errors() {
         ("B 100\n$i=1\n$table=[37]+[true]\nA $table[$i]", 5, "整数"),
         ("B 100\nA [37][WAIT(1)]", 3, "整数"),
         ("B 100\nCALL 指(1)\nFUNC 指($p: PTR)\nENDFUNC", 3, "PTR"),
+        // SPEC-05：表经过局部变量或函数返回、条件来自前一条赋值时，也必须在测种前指出时长错误。
+        (
+            "B _目标帧数\nFUNC 表(): BOOL[]\n$t=[true]\nRETURN $t\nENDFUNC\nA 表()[0]",
+            7,
+            "整数",
+        ),
+        (
+            "B _目标帧数\nA 取()[0]\nFUNC 表(): BOOL[]\nRETURN [true]\nENDFUNC\nFUNC 取(): BOOL[]\nRETURN 表()\nENDFUNC",
+            3,
+            "整数",
+        ),
+        ("B _目标帧数\n_k=1\nIF _k\n$n=true\nENDIF\nA $n", 7, "整数"),
+        (
+            "B _目标帧数\nFUNC 改\n$$n=true\nENDFUNC\nCALL 改\nA $$n",
+            7,
+            "整数",
+        ),
+        (
+            "B _目标帧数\nFUNC 取(): INT\nRETURN 1\nENDFUNC\nIF 取()\n$n=true\nENDIF\nA $n",
+            9,
+            "整数",
+        ),
+        (
+            "B _目标帧数\nFOR $i=0 TO 2\nA ([37]+[true]+[37])[$i]\nNEXT",
+            4,
+            "整数",
+        ),
+        (
+            "B _目标帧数\n$g=1\nIF $g\n_页=2\nENDIF\n_页=1\nA _页",
+            7,
+            "_页",
+        ),
     ] {
         let text = format!("_目标帧数=10\n{body}");
         replay.request("scripts.save", json!({"path":"advance.txt","text":text}));

@@ -2537,7 +2537,12 @@ fn spec05_action_element_types_come_from_the_actual_array() {
 // 冻结检查本身不调用解释器。合法对照必须真的按下 B 和 A，分别在 37 和 74 毫秒释放。
 fn check_frozen_program(body: &str, failure: Option<(u32, &str)>) {
     let text = format!("_目标帧数=10\nB _目标帧数\n{body}");
-    let mut program = compile_text("只读.ecs", &text).unwrap();
+    check_frozen_source(&text, failure);
+}
+
+// SPEC-05：用真实入口替换整条声明的右值。即使预检拒绝也在隔离解释器中核对原来的失败和按键。
+fn check_frozen_source(body: &str, failure: Option<(u32, &str)>) {
+    let mut program = compile_text("只读.ecs", body).unwrap();
     assert!(program.integer_initializer("_目标帧数").is_some(), "{body}");
     let checked = program.validate_automation_types(&["_目标帧数"]);
     program.replace_entry_integer("_目标帧数", 37);
@@ -2830,4 +2835,443 @@ fn spec05_static_loop_indices_do_not_reuse_the_first_iteration() {
     ] {
         check_frozen_program(body, None);
     }
+}
+
+#[test]
+fn spec05_returned_local_arrays_keep_their_actual_elements() {
+    // SPEC-05/30：归档在按键前拒绝布尔时长。Rust 接受数组签名与元素类型不同，
+    // 因此既检查真实返回值，也必须保留声明 BOOL[] 但返回整数的可执行脚本。
+    for signature in ["INT[]", "BOOL[]"] {
+        for (value, bad) in [
+            ("true", true),
+            ("'37'", true),
+            ("37.0", true),
+            ("37", false),
+        ] {
+            for body in [
+                "$t=[@]\nRETURN $t",
+                "$t=[@]\n$u=$t\nRETURN $u",
+                "$t=[@]\nRETURN $t[0:1]",
+                "$t=[@]\nRETURN APPEND($t,@)",
+                "$t=[@]\nRETURN $t+$t",
+                "$t=[37]\n$t=[@]\nRETURN $t",
+                "$t=[@]\nIF _目标帧数\nRETURN $t\nELSE\nRETURN [@]\nENDIF",
+            ] {
+                let f = format!(
+                    "FUNC 表(): {signature}\n{}\nENDFUNC",
+                    body.replace('@', value)
+                );
+                for text in [format!("{f}\nA 表()[0]"), format!("A 表()[0]\n{f}")] {
+                    let line = text.lines().position(|s| s.starts_with("A ")).unwrap() as u32 + 3;
+                    check_frozen_program(&text, bad.then_some((line, "整数")));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn spec05_returned_arrays_flow_through_callers_without_using_the_declaration() {
+    // SPEC-05：传入实参、两层包装、前向引用与重复调用均不应丢掉已确定的元素类型。
+    for (value, bad) in [("true", true), ("37", false)] {
+        for body in [
+            "A 取([@])[0]\nFUNC 取($表: INT[]): BOOL[]\nRETURN $表\nENDFUNC",
+            "A 取()[0]\nFUNC 取(): INT[]\nRETURN 表()\nENDFUNC\nFUNC 表(): BOOL[]\n$t=[@]\nRETURN $t\nENDFUNC",
+            "A 取()[0]\nFUNC 表(): BOOL[]\nRETURN [@]\nENDFUNC\nFUNC 取(): INT[]\n$t=表()\nRETURN $t\nENDFUNC",
+            "A 取()[0]\nFUNC 取(): INT[]\nRETURN 包([@])\nENDFUNC\nFUNC 包($表: INT[]): BOOL[]\nRETURN $表\nENDFUNC",
+            "A 取()[0]\n$备=取()\nFUNC 取(): BOOL[]\n$t=[@]\nRETURN $t\nENDFUNC",
+        ] {
+            check_frozen_program(&body.replace('@', value), bad.then_some((3, "整数")));
+        }
+    }
+    // 多处调用不能拿另一次实参或未执行的返回分支判定本次时长。
+    for body in [
+        "$备=取([true])\nA 取([37])[0]\nFUNC 取($表: INT[]): BOOL[]\nRETURN $表\nENDFUNC",
+        "A 取()[0]\nFUNC 取(): BOOL[]\nIF 0\nRETURN [true]\nENDIF\nRETURN [37]\nENDFUNC",
+        "A 取()[0]\nFUNC 取(): BOOL[]\nIF _目标帧数==37\nRETURN [37]\nENDIF\nRETURN [true]\nENDFUNC",
+    ] {
+        check_frozen_program(body, None);
+    }
+}
+
+#[test]
+fn spec05_known_conditions_use_only_values_available_at_the_branch() {
+    // SPEC-05/30：已执行的赋值和纯表达式可决定后续分支；会被注入、改写或遮蔽的值不能直接套用。
+    for key in ["$k", "_k", "$$k"] {
+        for test in ["@", "@==1", "@>0", "NOT (@==0)", "@ AND 1"] {
+            let test = test.replace('@', key);
+            for (yes, no) in [("true", "37"), ("37", "true")] {
+                let text = format!("{key}=1\nIF {test}\n$n={yes}\nELSE\n$n={no}\nENDIF\nA $n");
+                check_frozen_program(&text, (yes != "37").then_some((9, "整数")));
+            }
+        }
+    }
+    for (body, line, reason) in [
+        ("_k=1\nIF _k\n$n=true\nENDIF\nA $n", 7, "整数"),
+        ("$g=1\nIF $g\n_页=2\nENDIF\n_页=1\nA _页", 7, "_页"),
+        ("$g=1\n$h=$g\nIF $h\n$n='37'\nENDIF\nA $n", 8, "整数"),
+        ("$g=1\nWHILE $g\n$n=true\nBREAK\nEND\nA $n", 8, "整数"),
+    ] {
+        check_frozen_program(body, Some((line, reason)));
+    }
+    for body in [
+        "$k=1\n$k=0\nIF $k\n$n=true\nELSE\n$n=37\nENDIF\nA $n",
+        "$k=1\nCALL 清除\nIF $k\n$n=true\nELSE\n$n=37\nENDIF\nA $n\nFUNC 清除\n$k=0\nENDFUNC",
+        "$k=1\nFOR $k=0 TO 0\nIF $k\n$n=true\nELSE\n$n=37\nENDIF\nA $n\nNEXT",
+        "IF _目标帧数==10\n$n=true\nELSE\n$n=37\nENDIF\nA $n",
+        "$k=1\nFOR 2\n$k=0\nNEXT\nIF $k\n$n=true\nELSE\n$n=37\nENDIF\nA $n",
+    ] {
+        check_frozen_program(body, None);
+    }
+}
+
+#[test]
+fn spec05_known_counter_range_and_constant_count_respect_shadowing() {
+    // SPEC-05：表的两侧不同型，仅一次执行的计数器可以直接选中对应元素。离开后读外层原值。
+    for (start, end, step) in [(0, 0, 1), (1, 1, 1), (0, 1, 2), (1, 0, -2)] {
+        for (list, good) in [("([37]+[true])", 0), ("([true]+[37])", 1)] {
+            let body = format!("FOR $i={start} TO {end} STEP {step}\nA {list}[$i]\nNEXT");
+            check_frozen_program(&body, (start != good).then_some((4, "整数")));
+        }
+    }
+    check_frozen_program(
+        "$g=1\nFOR $g=0 TO 0\nNEXT\nIF $g\n$n=true\nENDIF\nA $n",
+        Some((9, "整数")),
+    );
+    check_frozen_program("_次数=1\nFOR _次数\n$n=true\nNEXT\nA $n", Some((7, "整数")));
+    check_frozen_program("$g=0\nWHILE $g\n$n=true\nBREAK\nEND\nA ($n+37)", None);
+}
+
+#[test]
+fn spec05_repeated_calls_and_parameters_keep_the_individual_argument() {
+    // SPEC-05/30：不能因同一函数被调用两次而丢掉各自的实参，也不能让不用的结果污染下一次调用。
+    let echo = "FUNC 取($表: INT[]): BOOL[]\nRETURN $表\nENDFUNC";
+    for first in ["37", "true"] {
+        for second in ["37", "true"] {
+            let body = format!("{echo}\n$备=取([{first}])\nA 取([{second}])[0]");
+            check_frozen_program(&body, (second != "37").then_some((7, "整数")));
+        }
+    }
+    for (body, line) in [
+        (
+            "FUNC 表(): BOOL[]\n$t=[true]\nRETURN $t\nENDFUNC\nFUNC 用($表: BOOL[])\nA $表[0]\nENDFUNC\nCALL 用(表())",
+            8,
+        ),
+        (
+            "FUNC 用($表: BOOL[])\nA $表[0]\nENDFUNC\nCALL 用([true])\nCALL 用([37])",
+            4,
+        ),
+        (
+            "FUNC 用($g: INT)\nIF $g\n$n=true\nENDIF\nA ($n+37)\nENDFUNC\nCALL 用(1)",
+            7,
+        ),
+        (
+            "$g=0\nFUNC 改\n$g=1\nENDFUNC\nCALL 改\nIF $g\n$n=true\nENDIF\nA ($n+37)",
+            11,
+        ),
+    ] {
+        check_frozen_program(
+            body,
+            Some((
+                line,
+                if body.contains("+37") {
+                    "运算符"
+                } else {
+                    "整数"
+                },
+            )),
+        );
+    }
+    for g in [0, 1] {
+        let body = format!(
+            "FUNC 取($g: INT): BOOL[]\nIF $g\nRETURN [true]\nELSE\nRETURN [37]\nENDIF\nENDFUNC\nA 取({g})[0]"
+        );
+        check_frozen_program(&body, (g == 1).then_some((10, "整数")));
+    }
+}
+
+#[test]
+fn spec05_all_paths_must_agree_before_a_dynamic_value_is_rejected() {
+    // SPEC-05：入口会注入 37，不能拿磁盘默认 10 选择分支。所有出口均非整数时才可确定拒绝。
+    for condition in ["_目标帧数%2", "_目标帧数==10"] {
+        let same = format!("IF {condition}\n$n=true\nELSE\n$n=false\nENDIF\nA $n");
+        check_frozen_program(&same, Some((8, "整数")));
+    }
+    check_frozen_program("IF _目标帧数%2\n$n=37\nELSE\n$n=true\nENDIF\nA $n", None);
+    check_frozen_program("IF _目标帧数==10\n$n=true\nENDIF\nA ($n+37)", None);
+    check_frozen_program(
+        "$g=0\n$g+=1\nIF $g\n$n=true\nENDIF\nA $n",
+        Some((8, "整数")),
+    );
+    check_frozen_program("$g=0\n$n=37\nIF $g\n$n=true\nENDIF\nA $n", None);
+    check_frozen_program("$g=0\n_页=37\nIF $g\n_页=1\nENDIF\nA _页", None);
+}
+
+#[test]
+fn spec05_while_exit_is_checked_after_the_first_true_test() {
+    // SPEC-05：首次进循环后可以经普通回边退出，END 后仍要检查动作与只读写入。
+    for step in ["$g=0", "$g-=1", "CALL 关"] {
+        let prefix = format!("$g=1\nWHILE $g\n{step}\nEND");
+        for (tail, bad) in [
+            ("$n=37\nA $n", None),
+            ("$n=true\nA $n", Some((8, "整数"))),
+            ("_页=1\n_页=2", Some((8, "_页"))),
+        ] {
+            check_frozen_program(&format!("{prefix}\n{tail}\nFUNC 关\n$g=0\nENDFUNC"), bad);
+        }
+    }
+}
+
+#[test]
+fn spec05_reused_call_sites_distinguish_later_arguments_and_loop_writes() {
+    // SPEC-05：包装函数内同一行会接收不同参数，第二次可能走到隐式空返回。
+    let callee = "FUNC 单($n: INT): INT\nIF $n\nRETURN 37\nENDIF\nENDFUNC\nFUNC 包($n: INT): INT\nRETURN 单($n)\nENDFUNC";
+    for n in [0, 1] {
+        let calls = format!("CALL 包(1)\nCALL 包({n})");
+        for call in [
+            calls.clone(),
+            format!("FUNC 外层\n{calls}\nENDFUNC\nCALL 外层"),
+        ] {
+            check_frozen_program(
+                &format!("{callee}\n{call}\nA 37"),
+                (n == 0).then_some((3, "返回")),
+            );
+        }
+    }
+    // SPEC-05：循环中根变量第二次会改变，不能按首轮常量跳过实际会执行的短路右侧。
+    for (op, initial) in [("AND", 0), ("OR", 1)] {
+        for count in [1, 2] {
+            let body = format!(
+                "$g={initial}\nFOR {count}\nCALL 核\n$g=1-$g\nNEXT\nFUNC 核\n$n=$g {op} RAND(false)\nENDFUNC\nA 37"
+            );
+            check_frozen_program(&body, (count == 2).then_some((9, "整数")));
+        }
+    }
+}
+
+#[test]
+fn spec05_injected_initializer_does_not_call_the_original_rhs() {
+    // SPEC-05/31：被覆盖的旧表达式不会改写 $i，独立 CALL 才能生效。用相反的表顺序交叉验证。
+    let start = "$i=0\nFUNC 改(): INT\n$i=1\nRETURN 10\nENDFUNC";
+    for (declaration, real) in [("_目标帧数=改()", false), ("CALL 改\n_目标帧数=10", true)]
+    {
+        let prefix = format!("{start}\n{declaration}\nB _目标帧数");
+        let line = if real { 9 } else { 8 };
+        for (list, second) in [("([37]+[true])", false), ("([true]+[37])", true)] {
+            check_frozen_source(
+                &format!("{prefix}\nA {list}[$i]"),
+                (real != second).then_some((line, "整数")),
+            );
+        }
+        check_frozen_source(
+            &format!("{prefix}\n$v=$i OR RAND(false)\nA 37"),
+            (!real).then_some((line, "整数")),
+        );
+    }
+}
+
+#[test]
+fn spec09_runtime_overrides_evaluate_the_original_rhs_before_assignment() {
+    // SPEC-09：运行期覆盖改变槽位值但不会跳过求值。按下 B 的时长来自覆盖，A 的下标来自原调用。
+    let text =
+        "$i=0\nFUNC 改(): INT\n$i=1\nRETURN 10\nENDFUNC\n_槽=改()\nB _槽\nA ([true]+[37])[$i]";
+    let program = compile_text("运行期.ecs", text).unwrap();
+    let (events, clock, mut pad, mut labels, _) = fixtures();
+    let mut run = ScriptRuntime::new("运行期", program, clock.clone(), &mut pad, &mut labels)
+        .with_parameter_overrides([("_槽".into(), ScriptValue::Int(31))]);
+    drain(&mut run, &clock).unwrap();
+    let inputs: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|e| match e {
+            Event::Input(t, k) => Some((*t, k.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        inputs,
+        [
+            (0, button("B", true)),
+            (31, button("B", false)),
+            (31, button("A", true)),
+            (68, button("A", false))
+        ]
+    );
+}
+
+#[test]
+fn spec05_join_only_the_last_assignment_of_each_reachable_arm() {
+    // SPEC-05/30：入口与函数体的两臂都可能先写临时表，时长只取最后的表。
+    for (first, last) in [("true", "37"), ("37", "true")] {
+        let arm = format!("$t=[{first}]\n$t=[{last}]");
+        let choice = format!("IF _目标帧数%2\n{arm}\nELSE\n{arm}\nENDIF\nA $t[0]");
+        for (body, line) in [
+            (choice.clone(), 10),
+            (format!("CALL 计\nFUNC 计\n{choice}\nENDFUNC"), 12),
+        ] {
+            check_frozen_program(&body, (last != "37").then_some((line, "整数")));
+        }
+    }
+}
+
+#[test]
+fn spec05_nested_checks_do_not_unroll_recursive_or_branching_calls() {
+    // SPEC-05/30：只编译不执行。递归和每层两次调用会产生无穷或指数条路径，检查按源码位置去重。
+    let mut text =
+        String::from("_目标帧数=10\nCALL 起点\nFUNC 起点\nCALL 起点\nCALL 层0\nENDFUNC\n");
+    for n in 0..32 {
+        text.push_str(&format!(
+            "FUNC 层{n}\nCALL 层{0}\nCALL 层{0}\nENDFUNC\n",
+            n + 1
+        ));
+    }
+    text.push_str("FUNC 层32\nA _目标帧数\nENDFUNC");
+    for value in ["_目标帧数", "false"] {
+        let source = text.replace("A _目标帧数", &format!("A {value}"));
+        let program = compile_text("调用.ecs", &source).unwrap();
+        let result = program.validate_automation_types(&["_目标帧数"]);
+        if value == "false" {
+            let err = result.unwrap_err();
+            assert_eq!(err.location.line, 136);
+            assert!(err.message.contains("整数"));
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn spec05_call_results_and_new_globals_reach_their_actual_reader() {
+    // SPEC-05/30：函数首次写入的 $$ 立即全局可读，单 $ 若没有外层绑定仍留在函数内。
+    for (rhs, use_at) in [
+        ("true", "$$n"),
+        ("[true]", "$$n[0]"),
+        ("37", "$$n"),
+        ("[37]", "$$n[0]"),
+    ] {
+        let body = format!("FUNC 改\n$$n={rhs}\nENDFUNC\nCALL 改\nA {use_at}");
+        check_frozen_program(&body, rhs.contains("true").then_some((7, "整数")));
+    }
+    check_frozen_program("FUNC 改\n$n=true\nENDFUNC\nCALL 改\nA ($n+37)", None);
+    check_frozen_program(
+        "FUNC 改\n$$n=true\nENDFUNC\nIF 0\nCALL 改\nENDIF\nA ($$n+37)",
+        None,
+    );
+    for n in [0, 1] {
+        let f = format!(
+            "FUNC 取($x: INT): INT\nRETURN $x\nENDFUNC\nIF 取({n})\n$n=true\nENDIF\nA ($n+37)"
+        );
+        check_frozen_program(&f, (n == 1).then_some((9, "运算符")));
+        let f =
+            format!("FUNC 改($x: INT)\nIF $x\n$$n=true\nENDIF\nENDFUNC\nCALL 改({n})\nA ($$n+37)");
+        check_frozen_program(&f, (n == 1).then_some((9, "运算符")));
+    }
+    // SPEC-05：同一实参再次调用时，复用结果也必须保留返回的 1。
+    check_frozen_program(
+        "FUNC 取(): INT\nRETURN 1\nENDFUNC\nCALL 取\nIF 取()\n$n=true\nENDIF\nA $n",
+        Some((10, "整数")),
+    );
+}
+
+#[test]
+fn spec05_counted_durations_cover_only_the_elements_actually_selected() {
+    // SPEC-05：跨过拼接点才遇到错误时，不能仅看第一项，也不能拦截步长正好跳过坏元素的写法。
+    for (start, end, step) in [
+        (0, 2, 1),
+        (2, 0, -1),
+        (0, 2, 2),
+        (2, 0, -2),
+        (0, 1, 1),
+        (2, 1, -1),
+    ] {
+        for nested in [false, true] {
+            let table = "([37]+[true]+[37])";
+            let body = if nested {
+                format!(
+                    "FOR $i={start} TO {end} STEP {step}\nCALL 用($i)\nNEXT\nFUNC 用($k: INT)\nA {table}[$k]\nENDFUNC"
+                )
+            } else {
+                format!("FOR $i={start} TO {end} STEP {step}\nA {table}[$i]\nNEXT")
+            };
+            let text = format!("_目标帧数=10\nB _目标帧数\n{body}");
+            let mut program = compile_text("遍历.ecs", &text).unwrap();
+            let result = program.validate_automation_types(&["_目标帧数"]);
+            program.replace_entry_integer("_目标帧数", 37);
+            let (events, clock, mut pad, mut labels, _) = fixtures();
+            let mut run = ScriptRuntime::new("遍历", program, clock.clone(), &mut pad, &mut labels);
+            let actual = drain(&mut run, &clock);
+            let mut expected = vec![
+                (0, button("B", true)),
+                (37, button("B", false)),
+                (37, button("A", true)),
+                (74, button("A", false)),
+            ];
+            if step == 1 || step == -1 {
+                let issue = result.expect_err(&text);
+                assert_eq!(issue.location.line, if nested { 7 } else { 4 });
+                assert!(issue.message.contains("整数"));
+                assert!(actual.expect_err(&text).message.contains("整数"));
+            } else {
+                result.unwrap();
+                actual.unwrap();
+                expected.extend([(74, button("A", true)), (111, button("A", false))]);
+            }
+            let inputs: Vec<_> = events
+                .borrow()
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Input(t, k) => Some((*t, k.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(inputs, expected, "{text}");
+        }
+    }
+    check_frozen_program("FOR $i=0 TO 1\nA ([37]+[true])[$i]\nBREAK\nNEXT", None);
+    check_frozen_program(
+        "FOR $i=0 TO 1\nIF $i==0\nA ([37]+[true])[$i]\nENDIF\nNEXT",
+        None,
+    );
+}
+
+#[test]
+fn spec05_counter_stride_intersects_slices_and_shared_array_segments() {
+    // SPEC-05：同一张表拼接到两个位置时，两次访问区间可以不同。按原始序列枚举独立期望。
+    for (table, flags) in [
+        ("$t+$t", vec![false, true, false, true]),
+        ("($t+$t)[1:4]", vec![true, false, true]),
+        ("[37]+$t+[37]", vec![false, false, true, false]),
+    ] {
+        for first in 0..flags.len() {
+            for last in 0..flags.len() {
+                for by in 1..=4 {
+                    let sign = if last >= first { 1 } else { -1 };
+                    let step = sign * by as i32;
+                    let bad = (0..=first.abs_diff(last))
+                        .step_by(by)
+                        .any(|offset| flags[(first as i32 + sign * offset as i32) as usize]);
+                    let text = format!(
+                        "_目标帧数=10\n$t=[37]+[true]\nFOR $i={first} TO {last} STEP {step}\nA ({table})[$i]\nNEXT"
+                    );
+                    let check = compile_text("遍历.ecs", &text)
+                        .unwrap()
+                        .validate_automation_types(&["_目标帧数"]);
+                    assert_eq!(check.is_err(), bad, "{text} {check:?}");
+                    if let Err(issue) = check {
+                        assert_eq!(issue.location.line, 4);
+                        assert!(issue.message.contains("整数"));
+                    }
+                }
+            }
+        }
+    }
+    // SPEC-05：避免预检按十亿轮展开，计数边界用 i64 且不需要真正创建十亿项的表。
+    let text = format!(
+        "$t=[37]\n{}FOR $i=0 TO 1000000000\nA $t[$i]\nNEXT",
+        "$t=$t+$t\n".repeat(30)
+    );
+    compile_text("大表.ecs", &text)
+        .unwrap()
+        .validate_automation_types(&[])
+        .unwrap();
 }
