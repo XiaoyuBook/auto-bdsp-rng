@@ -2532,3 +2532,302 @@ fn spec05_action_element_types_come_from_the_actual_array() {
     }
     assert!(mismatches.is_empty(), "{mismatches:?}");
 }
+
+// SPEC-05/30：每组都把实际的 B 放在错误之前。保留编辑器运行路径作为反例的独立依据，
+// 冻结检查本身不调用解释器。合法对照必须真的按下 B 和 A，分别在 37 和 74 毫秒释放。
+fn check_frozen_program(body: &str, failure: Option<(u32, &str)>) {
+    let text = format!("_目标帧数=10\nB _目标帧数\n{body}");
+    let mut program = compile_text("只读.ecs", &text).unwrap();
+    assert!(program.integer_initializer("_目标帧数").is_some(), "{body}");
+    let checked = program.validate_automation_types(&["_目标帧数"]);
+    program.replace_entry_integer("_目标帧数", 37);
+    let (events, clock, mut pad, mut labels, _) = fixtures();
+    let mut run = ScriptRuntime::new("冻结", program, clock.clone(), &mut pad, &mut labels);
+    let actual = drain(&mut run, &clock);
+    let inputs: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|v| match v {
+            Event::Input(t, k) => Some((*t, k.clone())),
+            _ => None,
+        })
+        .collect();
+    let mut expected = vec![(0, button("B", true)), (37, button("B", false))];
+    if let Some((line, reason)) = failure {
+        actual.expect_err(body);
+        let issue = checked.expect_err(body);
+        assert_eq!(issue.code, "SCRIPT_COMPILE");
+        assert_eq!(
+            (issue.location.file.as_str(), issue.location.line),
+            ("只读.ecs", line),
+            "{body}"
+        );
+        assert!(issue.message.contains(reason), "{body}: {issue}");
+    } else {
+        actual.unwrap();
+        checked.unwrap_or_else(|err| panic!("{body}: {err}"));
+        expected.extend([(37, button("A", true)), (74, button("A", false))]);
+    }
+    assert_eq!(inputs, expected, "{body}");
+}
+
+#[test]
+fn spec05_readonly_counter_is_local_to_the_active_loop() {
+    // SPEC-05：正文内包括多层分支均不能写当前计数器。内层同名计数器退出后恢复外层。
+    for op in ["=", "+=", "-=", "*="] {
+        for (prefix, suffix, line) in [
+            ("", "", 4),
+            ("IF 1\n", "\nENDIF", 5),
+            ("FOR 1\n", "\nNEXT", 5),
+        ] {
+            let body = format!("FOR $页=1 TO 1\n{prefix}$页{op}1{suffix}\nNEXT");
+            check_frozen_program(&body, Some((line, "$页")));
+        }
+    }
+    for body in [
+        "$页=0\nFOR $页=1 TO 1\nBREAK\nNEXT\n$页=_目标帧数\nA $页",
+        "FOR $页=37 TO 37\nFOR $页=1 TO 1\nCONTINUE\nNEXT\nA $页\nNEXT",
+        "FOR $页=1 TO 1\nCALL 计时(1)\nNEXT\nFUNC 计时($页: INT)\n$页=_目标帧数\nA $页\nENDFUNC",
+    ] {
+        check_frozen_program(body, None);
+    }
+}
+
+#[test]
+fn spec05_readonly_constants_are_distinct_from_the_injected_parameter() {
+    // SPEC-05/09：普通常量重复定义也会在首键后失败。互斥分支和调用帧分别核对。
+    for (body, line) in [
+        ("_页=1\n_页=2", 4),
+        ("_页='一'\n_页='二'", 4),
+        ("_页=1\nIF 1\n_页=2\nENDIF", 5),
+        ("IF 1\n_页=1\n_页=2\nENDIF", 5),
+        ("FUNC 页数\n_页=1\n_页=2\nENDFUNC\nCALL 页数", 5),
+    ] {
+        check_frozen_program(body, Some((line, "_页")));
+    }
+    for body in [
+        "IF 0\n_页=1\nELSE\n_页=_目标帧数\nENDIF\nA _页",
+        "FUNC 计时\n_页=1\nENDFUNC\nCALL 计时\nCALL 计时\nA _目标帧数",
+        "_页=_目标帧数\nIF 0\n_页=2\nENDIF\nA _页",
+    ] {
+        check_frozen_program(body, None);
+    }
+}
+
+#[test]
+fn spec05_typed_functions_cannot_fall_through_to_the_implicit_return() {
+    // SPEC-05：函数签名不是返回值。检查未覆盖分支、嵌套和可跳过的循环，同时保留有兜底的函数。
+    for missing in [
+        "",
+        "IF $页\nRETURN 1\nENDIF",
+        "FOR 0\nRETURN 1\nNEXT",
+        "IF $页\nRETURN 1\nELIF $页==0\nIF $页\nRETURN 2\nENDIF\nELSE\nRETURN 3\nENDIF",
+    ] {
+        let body = format!("FUNC 页数($页: INT): INT\n{missing}\nENDFUNC\nA 页数(0)");
+        check_frozen_program(&body, Some((3, "页数")));
+    }
+    for complete in [
+        "RETURN _目标帧数",
+        "IF $页\nRETURN 1\nELSE\nRETURN _目标帧数\nENDIF",
+        "IF $页\nRETURN 1\nELIF $页==0\nRETURN _目标帧数\nELSE\nRETURN 3\nENDIF",
+        "FOR $页\nRETURN 1\nNEXT\nRETURN _目标帧数",
+    ] {
+        let body = format!("A 页数(0)\nFUNC 页数($页: INT): INT\n{complete}\nENDFUNC");
+        check_frozen_program(&body, None);
+    }
+}
+
+#[test]
+fn spec05_guaranteed_branch_values_keep_their_runtime_type() {
+    // SPEC-05/30：解释器在同一调用帧保存已选分支的变量。不能在 ENDIF 后把布尔时长当成未知整数。
+    for (body, line) in [
+        ("IF 1\n$时长=true\nENDIF\nA $时长", 6),
+        ("$值=true\nIF 1\n$时长=$值\nENDIF\nA $时长", 7),
+        ("IF 0\n$时长=37\nELSE\n$时长=true\nENDIF\nA $时长", 8),
+        ("IF 0\n$时长=37\nELIF 1\n$时长=true\nENDIF\nA $时长", 8),
+    ] {
+        check_frozen_program(body, Some((line, "整数")));
+    }
+    for body in [
+        "IF 1\n$时长=_目标帧数\nELSE\n$时长=true\nENDIF\nA $时长",
+        "IF 0\n$时长=true\nELSE\n$时长=_目标帧数\nENDIF\nA $时长",
+        "IF 0\n$时长=true\nENDIF\nA _目标帧数+$时长",
+        "WHILE 0\n$时长=true\nEND\nA _目标帧数+$时长",
+    ] {
+        check_frozen_program(body, None);
+    }
+}
+
+#[test]
+fn spec05_known_index_expressions_select_the_actual_element_type() {
+    // SPEC-05：下标计算、局部复制和切片仍取实际元素。副本重写、函数副作用和计数器不能用默认值代替。
+    for index in ["1+0", "2*2-3", "-(-1)", "LEN([0])", "3%2", "1<<0"] {
+        for (value, ok) in [("true", false), ("'错'", false), ("37", true)] {
+            let body = format!("A ([37]+[{value}])[{index}]");
+            check_frozen_program(&body, (!ok).then_some((3, "整数")));
+        }
+    }
+    for (body, line) in [
+        ("A [true][0:1][0+0]", 3),
+        ("A [[true]][0+0][0]", 3),
+        ("$i=0\n$j=1\nA [true][$i:$j][0]", 5),
+        ("$i=1\n$table=[37]+[true]\nA $table[$i]", 5),
+        ("_号=1\nA ([37]+['错'])[_号]", 4),
+        ("A [37][WAIT(1)]", 3),
+    ] {
+        check_frozen_program(body, Some((line, "整数")));
+    }
+    check_frozen_program("A LEN($无)", Some((3, "LEN")));
+    check_frozen_program("A $无[0]", Some((3, "索引")));
+    for body in [
+        "A [37][:][0]",
+        "A [37][WAIT(0):][0]",
+        "$i=0\n$j=1\nA [37][$i:$j][0]",
+        "$i=1\n$table=[true]+[37]\nA $table[$i]",
+        "_号=1\nA ([true]+[37])[_号]",
+        "A ([true]+[37])[_目标帧数%2]",
+        "$i=_目标帧数%2\nA ([true]+[37])[$i]",
+        "$i=0\nFOR 1\n$i+=1\nNEXT\nA ([true]+[37])[$i]",
+        "$i=0\nFOR $i=1 TO 1\nA ([true]+[37])[$i]\nNEXT",
+        "$i=0\nIF 1\n$i=1\nENDIF\nA ([true]+[37])[$i]",
+        "$i=0\nFUNC 改\n$i=1\nENDFUNC\nCALL 改\nA ([true]+[37])[$i]",
+        "$a=[true]\nFOR 1\n$a=[37]\nNEXT\nA $a[0]",
+        "$无+=37\nA $无",
+    ] {
+        check_frozen_program(body, None);
+    }
+}
+
+#[test]
+fn spec05_dynamic_indices_need_a_common_element_type() {
+    // SPEC-05：注入前的默认下标不能决定异型切片。元素都是布尔值时，任何有效下标都不是时长。
+    for list in ["([@]+[@])", "[@,@][0:2]", "APPEND([@],@)", "([@,@][:]+[@])"] {
+        for (value, ok) in [("true", false), ("37", true)] {
+            let text = format!("A {}[_目标帧数%2]", list.replace('@', value));
+            check_frozen_program(&text, (!ok).then_some((3, "整数")));
+        }
+    }
+    check_frozen_program("A ([true]+[37])[_目标帧数%2:][0]", None);
+    // SPEC-05：首段动态切片可以为空。拼接后只能使用两侧共有类型，不能套用左表首元素。
+    check_frozen_program("A ([true][_目标帧数%2:]+[37])[0]", None);
+    check_frozen_program("A ([true][_目标帧数%2:]+[true])[0]", Some((3, "整数")));
+    check_frozen_program(
+        "$表=[true,false]\nFUNC 执行\nFOR $表[1]\nNEXT\nENDFUNC\nCALL 执行",
+        Some((5, "整数")),
+    );
+    check_frozen_program("$i=0\n$i=1-$i\nA ([true]+[37])[$i:][0]", None);
+    check_frozen_program("$i=0\n$i=1-$i\nA ([37]+[true])[$i]", Some((5, "整数")));
+}
+
+#[test]
+fn spec05_array_element_types_survive_indirect_bounds_and_pure_returns() {
+    // SPEC-05：越界本身仍是运行期错误，但不能因下标未知或越界而丢掉同型数组的静态错误。
+    for (body, line) in [
+        ("A [true][1+0]", 3),
+        ("$i=1\nA [true][$i]", 4),
+        ("A [true][-1]", 3),
+        ("A [true][LEN([1])]", 3),
+        ("A [true][0:1+1][0]", 3),
+        ("A '字'[1+0]", 3),
+        (
+            "FUNC 计(): INT[]\nRETURN APPEND([true],true)\nENDFUNC\nA 计()[0]",
+            6,
+        ),
+    ] {
+        check_frozen_program(body, Some((line, "整数")));
+    }
+    check_frozen_program(
+        "FUNC 计(): BOOL[]\nRETURN APPEND([37],37)\nENDFUNC\nA 计()[1]",
+        None,
+    );
+    // SPEC-05：纯按键运行仍保留短路和首轮与末轮不同的下标来源。
+    for body in [
+        "IF 1 OR LEN($无)\nA _目标帧数\nENDIF",
+        "IF 1 OR 指(1)\nA _目标帧数\nENDIF\nFUNC 指($p: PTR): INT\nRETURN 1\nENDFUNC",
+        "$表=[true]\nFOR 2\n$首=$表\n$表=[37]\nNEXT\nA $首[0]",
+    ] {
+        check_frozen_program(body, None);
+    }
+}
+
+#[test]
+fn spec05_pointer_conversion_only_accepts_known_null_integers() {
+    // SPEC-05/30：解释器对 PTR 只放行空指针整数，运行期值不能在预检时猜测。
+    for value in ["1", "-1", "2+1", "0"] {
+        let bad = value != "0";
+        let call = format!("CALL 指({value})\nA _目标帧数\nFUNC 指($p: PTR)\nENDFUNC");
+        check_frozen_program(&call, bad.then_some((3, "PTR")));
+        let ret = format!("CALL 指\nA _目标帧数\nFUNC 指(): PTR\nRETURN {value}\nENDFUNC");
+        check_frozen_program(&ret, bad.then_some((6, "PTR")));
+    }
+    check_frozen_program(
+        "CALL 指(_目标帧数-37)\nA _目标帧数\nFUNC 指($p: PTR)\nENDFUNC",
+        None,
+    );
+}
+
+#[test]
+fn spec05_function_calls_use_the_active_state_instead_of_the_last_root_value() {
+    // SPEC-05/30：函数可能在根变量首次赋值前调用，或看到嵌套的计数器。不能代入主流程结束时的值。
+    for body in [
+        "$i=1\nFOR $i=0 TO 0\nCALL 取\nNEXT\nFUNC 取\nA ([37]+[true])[$i]\nENDFUNC",
+        "CALL 取\n$i=1\nFUNC 取\nA ([37]+[true])[$i]\nENDFUNC",
+        "CALL 取\n_页=1\nFUNC 取\n_页=_目标帧数\nA _页\nENDFUNC",
+        "IF 1\n$时长=true\nELSE\n$时长=37\nA $时长\nENDIF\nA _目标帧数",
+        "A 取()\nFUNC 取(): INT\nIF 1 AND 1\nRETURN _目标帧数\nENDIF\nENDFUNC",
+        "A 取()\nFUNC 取(): INT\nIF 1==1\nRETURN _目标帧数\nENDIF\nENDFUNC",
+        "A 取()\nFUNC 取(): INT\nFOR 1+0\nRETURN _目标帧数\nNEXT\nENDFUNC",
+        "FUNC 未用(): INT\nENDFUNC\nA _目标帧数",
+        "FOR 1\n$时长=_目标帧数\nNEXT\nA $时长",
+        "FOR 0\n$时长=true\nNEXT\nA $时长+_目标帧数",
+        "FOR 1\nBREAK\n$时长=true\nNEXT\nA $时长+_目标帧数",
+    ] {
+        check_frozen_program(body, None);
+    }
+    check_frozen_program(
+        "_页=1\nCALL 取\nFUNC 取\n_页=_目标帧数\nA _页\nENDFUNC",
+        Some((6, "_页")),
+    );
+    check_frozen_program("FOR 1\n$时长=true\nNEXT\nA $时长", Some((6, "整数")));
+}
+
+#[test]
+fn spec05_known_lengths_follow_exact_replacements() {
+    // SPEC-05：同型字符串改写会改变 LEN，当下标使用时不能读到第一次赋值的长度。
+    check_frozen_program("$字='a'\n$字=''\nA ([37]+[true])[LEN($字)]", None);
+    check_frozen_program(
+        "$字=''\n$字='a'\nA ([37]+[true])[LEN($字)]",
+        Some((5, "整数")),
+    );
+}
+
+#[test]
+fn spec05_static_loop_indices_do_not_reuse_the_first_iteration() {
+    // SPEC-05：同一纯整数变换可能不再变化，也可能在两个下标间交替。独立按奇偶计算最终下标。
+    for start in [0, 1] {
+        for count in 1..=8 {
+            for update in ["$i=1-$i", "$i=$i^1", "$i=1", "$i=$i"] {
+                let index = match update {
+                    "$i=1" => 1,
+                    "$i=$i" => start,
+                    _ => (start + count) % 2,
+                };
+                for (table, good) in [("([37]+[true])", 0), ("([true]+[37])", 1)] {
+                    for select in ["[$i]", "[$i+0]", "[$i:2][0]"] {
+                        let body =
+                            format!("$i={start}\nFOR {count}\n{update}\nNEXT\nA {table}{select}");
+                        check_frozen_program(&body, (index != good).then_some((7, "整数")));
+                    }
+                }
+            }
+        }
+    }
+    // 右值依赖注入，或循环提前退出时，按实际结果发 A，不能套用固定的交替规律。
+    for body in [
+        "$i=0\nFOR 2\n$i=_目标帧数%2\nNEXT\nA ([true]+[37])[$i]",
+        "$i=0\nFOR 2\n$i=1-$i\nBREAK\nNEXT\nA ([true]+[37])[$i]",
+        "$i=0\nFOR 3\n$i=($i+1)%3\nNEXT\nA ([37]+[true,true])[$i]",
+    ] {
+        check_frozen_program(body, None);
+    }
+}

@@ -144,6 +144,8 @@ fn spec05_loop_advance_reaches_the_wire_after_gateway_admission() {
 
     // SPEC-05：达克莱伊黄金行 295，Delay 258，无闪帧。测种后应过 37 帧，验证不会按默认 10 松开。
     for text in [
+        // SPEC-05：计数器恢复后能在原作用域改写。分支全部返回，实发时长取 37。
+        "_目标帧数=10\n$i=0\nFOR $i=1 TO 1\nBREAK\nNEXT\n$i=_目标帧数\nA 时长($i)\nFUNC 时长($i: INT): INT\nIF $i\nRETURN $i\nELSE\nRETURN 1\nENDIF\nENDFUNC",
         // SPEC-05：函数返回的整数和遮蔽布尔变量的 FOR 计数器都能用，覆盖量仍是 37。
         "_目标帧数=10\n$n=true\nFOR $n=次数() TO 1\nA _目标帧数\nNEXT\nFUNC 次数(): INT\nRETURN 1\nENDFUNC",
         "FOR 2\n_目标帧数=10\nA _目标帧数\nBREAK\nNEXT",
@@ -551,6 +553,15 @@ fn spec05_valid_injection_does_not_hide_operand_or_variable_errors() {
         ("B 100\nWHILE 1\n$n=true\nBREAK\nEND\nWAIT $n", 7, "整数"),
         ("B 100\nWAIT LEN([1,true])", 3, "数组"),
         ("B 100\nFOR RAND(false)\nNEXT", 3, "整数"),
+        // SPEC-05：入口赋值合法，后面的只读写入、缺少返回值与分支变量也要在测种首键前拦截。
+        ("B _目标帧数\nFOR $i=1 TO 1\n$i=5\nNEXT", 4, "$i"),
+        ("B _目标帧数\n_页=1\n_页=2", 4, "_页"),
+        ("B _目标帧数\nFUNC 取(): INT\nENDFUNC\nA 取()", 3, "取"),
+        ("B _目标帧数\nIF 1\n$a=true\nENDIF\nA $a", 6, "整数"),
+        ("B 100\nA ([true]+[false])[1+0]", 3, "整数"),
+        ("B 100\n$i=1\n$table=[37]+[true]\nA $table[$i]", 5, "整数"),
+        ("B 100\nA [37][WAIT(1)]", 3, "整数"),
+        ("B 100\nCALL 指(1)\nFUNC 指($p: PTR)\nENDFUNC", 3, "PTR"),
     ] {
         let text = format!("_目标帧数=10\n{body}");
         replay.request("scripts.save", json!({"path":"advance.txt","text":text}));
