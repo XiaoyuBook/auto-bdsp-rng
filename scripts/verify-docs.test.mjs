@@ -1,11 +1,12 @@
 // verify-docs 门禁自身的测试。每类检查先用反例证明会失败，再用正例证明不误报。
 // 运行：node --test scripts/verify-docs.test.mjs
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, test } from 'node:test';
-import { anchorLabelState, checkRepository, githubSlug, headingAnchors, main, markdownLinks, proseKey } from './verify-docs.mjs';
+import { anchorLabelState, checkRepository, githubSlug, headingAnchors, listFiles, main, markdownLinks, proseKey } from './verify-docs.mjs';
 
 const roots = [];
 afterEach(() => {
@@ -65,6 +66,65 @@ describe('标题锚点', () => {
   test('重名标题依次加 -1、-2，显式 id 同样可用', () => {
     const anchors = headingAnchors('# 记录\n## 记录\n### 记录\n<a id="r1"></a>\n```\n# 代码里的井号\n```\n');
     assert.deepEqual([...anchors].sort(), ['r1', '记录', '记录-1', '记录-2']);
+  });
+});
+
+/** 在临时目录建 git 仓库：tracked 加入索引，untracked 只写文件。返回仓库根。 */
+function gitFixture(tracked, untracked = {}) {
+  const { root } = fixture({ ...tracked, ...untracked });
+  const git = (...args) => execFileSync('git', args, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
+  git('init', '-q');
+  if (Object.keys(tracked).length > 0) git('add', '--', ...Object.keys(tracked));
+  return root;
+}
+
+describe('参与检查的文件', () => {
+  test('反例：12-15 另一台机器的 work/ 有大量未跟踪文件，git 输出超过 1 MiB 后退回遍历，把本机产物当文档报错', () => {
+    // 约 1.2 MiB 的文件名，超过 Node 旧默认缓冲区。
+    const noise = Object.fromEntries(Array.from({ length: 6000 }, (_, i) => [`work/out/${String(i).padStart(6, '0')}-${'x'.repeat(190)}.txt`, '']));
+    const root = gitFixture({ 'docs/a.md': '# A\n' }, { ...noise, 'work/report.md': '[缺失](missing.md)\n' });
+    const files = listFiles(root);
+    assert.deepEqual(files, ['docs/a.md']);
+    assert.deepEqual(checkRepository({ root, files }).errors, []);
+  });
+
+  test('git 失败时报错，不静默退回遍历', () => {
+    const root = gitFixture({ 'docs/a.md': '# A\n' });
+    assert.throws(() => listFiles(root, { maxBuffer: 4 }), /maxBuffer|ENOBUFS/);
+  });
+
+  test('属性：结果为已跟踪文件，加上所在目录子树中已有跟踪文件的未忽略新文件', () => {
+    const dirs = ['', 'docs', 'docs/sub', 'work', 'work/deep', 'crates/a'];
+    for (const seed of [4, 19, 20261215]) {
+      const random = rng(seed);
+      for (let round = 0; round < 6; round++) {
+        const tracked = { '.gitignore': '*.log\n' };
+        const untracked = {};
+        let n = 0;
+        for (const dir of dirs) {
+          for (let k = Math.floor(random() * 3); k > 0; k--) {
+            const roll = random();
+            const ext = roll < 0.15 ? 'log' : 'md';
+            const path = `${dir ? `${dir}/` : ''}f${n++}.${ext}`;
+            if (ext === 'md' && roll < 0.55) tracked[path] = '# t\n';
+            else untracked[path] = '# u\n';
+          }
+        }
+        const root = gitFixture(tracked, untracked);
+        const parent = (path) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
+        const hasTracked = (dir) => Object.keys(tracked).some((path) => dir === '' || path.startsWith(`${dir}/`));
+        const expected = [
+          ...Object.keys(tracked),
+          ...Object.keys(untracked).filter((path) => !path.endsWith('.log') && hasTracked(parent(path))),
+        ].sort();
+        assert.deepEqual(listFiles(root).sort(), expected, `seed=${seed} round=${round}`);
+      }
+    }
+  });
+
+  test('没有 .git 的同步副本遍历目录，跳过依赖和本机说明', () => {
+    const { root } = fixture({ 'docs/a.md': '# A\n', 'node_modules/x/README.md': '', 'CLAUDE.local.md': '' });
+    assert.deepEqual(listFiles(root), ['docs/a.md']);
   });
 });
 

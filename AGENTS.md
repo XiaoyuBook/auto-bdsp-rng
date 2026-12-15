@@ -34,7 +34,7 @@
 
 ## 门禁
 
-- `node scripts/verify-docs.mjs` 检查链接、行号锚点、SPEC 追踪、决策与防御性模式的格式和常设文档体积。`scripts/test-affected.ps1` 每次都会运行它，CI 另有不受路径过滤的文档门禁。基线 `scripts/verify-docs.baseline.json` 只减不增，用 `--prune` 清理失效条目。
+- `node scripts/verify-docs.mjs` 检查链接、行号锚点、SPEC 追踪、决策与防御性模式的格式和常设文档体积。`scripts/test-affected.ps1` 每次都会运行它，CI 另有不受路径过滤的文档门禁。整个目录都未跟踪时，其中的文件 `git add` 后才检查。基线 `scripts/verify-docs.baseline.json` 只减不增，用 `--prune` 清理失效条目。
 - 常设文档超过 `scripts/doc-budgets.json` 的上限时，先把不属于这一层的内容移走或精简；确需扩容时，在同一提交中提高上限并写明理由。
 - 可选的提交前检查：`git config core.hooksPath .githooks`。
 

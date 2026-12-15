@@ -32,19 +32,22 @@ const LINE_ANCHOR = /^L(\d+)(?:-L?\d+)?$/;
 // 行号锚点允许的偏差。标签在目标行上下两行内出现即视为仍指向原处。
 const ANCHOR_SLACK = 2;
 
-/** 列出参与检查的仓库相对路径（统一 `/` 分隔）。有 git 时取已跟踪和未忽略的文件。 */
-export function listFiles(root) {
-  try {
-    const out = execFileSync('git', ['-c', 'core.quotepath=false', 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
-      cwd: root,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    return out.split('\0').filter((file) => file && !LOCAL_ONLY_FILES.has(file) && existsSync(join(root, file)));
-  } catch {
-    // 同步副本没有 .git：git 报错属于预期，改为遍历目录。
-    return walk(root, '');
-  }
+/**
+ * 列出参与检查的仓库相对路径（统一 `/` 分隔）。
+ * 有 .git 时取已跟踪文件，以及所在目录已有跟踪文件的未忽略新文件。整个目录都未跟踪的
+ * （如本机工作目录、生成产物）由 git 折叠为一项目录并跳过，`git add` 之后才检查。
+ * 没有 .git 的同步副本遍历目录。git 失败时直接报错，不退回遍历：遍历会把本机产物当成文档。
+ * @param {{maxBuffer?: number}} options maxBuffer 为 git 输出上限（字节），测试用来制造超限。
+ */
+export function listFiles(root, { maxBuffer = 256 * 1024 * 1024 } = {}) {
+  if (!existsSync(join(root, '.git'))) return walk(root, '');
+  const out = execFileSync('git', ['-c', 'core.quotepath=false', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--directory'], {
+    cwd: root,
+    encoding: 'utf8',
+    maxBuffer,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return [...new Set(out.split('\0'))].filter((file) => file && !file.endsWith('/') && !LOCAL_ONLY_FILES.has(file) && existsSync(join(root, file)));
 }
 
 function walk(root, prefix) {
