@@ -1,7 +1,105 @@
 //! 仅测量 Windows 进程内的网关启动和空闲成本，配置、脚本目录与玩家数据隔离。
 
 use super::*;
-use std::{env, process::Command, sync::OnceLock};
+use std::{cell::Cell, env, process::Command};
+
+thread_local! {
+    // 只统计基准线程主动执行的扫描，排除同时运行的观察线程。
+    static STATUS_BUILDS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static REFERENCE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn count_status(event: &Value) {
+    if matches!(
+        event["type"].as_str(),
+        Some("device.status" | "controller.output" | "app.activity")
+    ) {
+        STATUS_BUILDS.set(STATUS_BUILDS.get() + 1);
+    }
+}
+
+#[test]
+#[ignore = "分段计时一次空闲扫描，记录真正构造的状态事件数"]
+fn bench_observer_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = GatewayOptions::new(dir.path(), dir.path());
+    options.ocr = Some(Arc::new(vision_ops::ocr::MockOcrEngine::fixed("", 1.0)));
+    let gateway = CoreGateway::new(options).unwrap();
+    let events = gateway.subscribe_events();
+    let steps: [fn(&CoreGateway); 6] = [
+        CoreGateway::sync_manual_taps,
+        CoreGateway::sync_controller,
+        CoreGateway::scan_devices_for_test,
+        CoreGateway::sync_activity,
+        CoreGateway::sync_logs,
+        CoreGateway::persist_logs,
+    ];
+    let mut builds = [0; 2];
+    let mut samples: [[Vec<_>; 6]; 2] =
+        std::array::from_fn(|_| std::array::from_fn(|_| Vec::with_capacity(1001)));
+    let mut totals = [Vec::new(), Vec::new()];
+    for round in 0..1001 {
+        for index in [round % 2, 1 - round % 2] {
+            REFERENCE.set(index == 0);
+            STATUS_BUILDS.set(0);
+            let scan = Instant::now();
+            for (step, times) in steps.iter().zip(&mut samples[index]) {
+                let start = Instant::now();
+                step(&gateway);
+                times.push(start.elapsed().as_nanos());
+            }
+            totals[index].push(scan.elapsed().as_nanos());
+            builds[index] += STATUS_BUILDS.get();
+        }
+    }
+    REFERENCE.set(false);
+    assert!(events.try_recv().is_err());
+    assert_eq!(builds, [3003, 0]);
+    let stats = |mut times: Vec<u128>| {
+        times.sort_unstable();
+        [times[500], times[950], times[990], times[1000]]
+    };
+    for (index, (steps, total)) in samples.into_iter().zip(totals).enumerate() {
+        println!(
+            "observer_scan reference={} n=1001 status_json={} sent=0 ns(median/p95/p99/max) total={:?} taps/controller/devices/activity/logs/persist={:?}",
+            index == 0,
+            builds[index],
+            stats(total),
+            steps.map(stats)
+        );
+    }
+    gateway.shutdown_drain().unwrap();
+}
+
+#[test]
+#[ignore = "完整日志对话框查询返回的 UTF-8 字节数"]
+fn bench_log_query_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = GatewayOptions::new(dir.path(), dir.path());
+    options.ocr = Some(Arc::new(vision_ops::ocr::MockOcrEngine::fixed("", 1.0)));
+    let gateway = CoreGateway::new(options).unwrap();
+    for id in 1..=10_000 {
+        let source = if id % 2 == 0 { "hunt" } else { "app" };
+        gateway.logs.publish(LogMessage::new(
+            1_700_000_000_000 + id,
+            LogLevel::Info,
+            source,
+            format!("运行记录 {id}"),
+        ));
+        if id == 1000 || id == 10_000 {
+            let sizes: [usize; 3] = std::array::from_fn(|_| {
+                let rows = gateway
+                    .request("logs.query", json!({"limit": 10_000}))
+                    .unwrap();
+                assert_eq!(rows.as_array().unwrap().len(), id as usize);
+                serde_json::to_vec(&rows).unwrap().len()
+            });
+            assert_eq!(sizes, [sizes[0]; 3]);
+            println!("logs.query rows={id} n=3 bytes(median=max)={}", sizes[0]);
+        }
+    }
+    gateway.shutdown_drain().unwrap();
+}
 
 #[test]
 #[ignore = "Windows 空闲进程基准，串行运行"]

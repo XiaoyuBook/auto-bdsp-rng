@@ -4,7 +4,7 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -194,6 +194,9 @@ pub struct GatewayOptions {
     pub automation_sleeper: Option<Arc<AutomationSleeper<'static>>>,
     pub ocr: Option<Arc<dyn OcrEngine>>,
     pub host: Arc<dyn GatewayHostPorts>,
+    /// 差分回放在每次输入后主动执行同一轮观察，避免后台扫描抢先发布增量。
+    #[cfg(test)]
+    pub(crate) manual_scan: bool,
 }
 
 impl GatewayOptions {
@@ -209,6 +212,8 @@ impl GatewayOptions {
             automation_sleeper: None,
             ocr: None,
             host: Arc::new(HeadlessHostPorts::default()),
+            #[cfg(test)]
+            manual_scan: false,
         }
     }
 }
@@ -290,6 +295,8 @@ impl CoreGateway {
             automation_sleeper,
             ocr,
             host,
+            #[cfg(test)]
+            manual_scan,
         } = options;
         fs::create_dir_all(&config_dir).map_err(GatewayError::from_error)?;
         let video = VideoCapture::new(NonZeroUsize::new(12).unwrap(), 30, 80)
@@ -351,6 +358,10 @@ impl CoreGateway {
         gateway.sync_devices();
         gateway.sync_controller();
         gateway.sync_activity();
+        #[cfg(test)]
+        if manual_scan {
+            return Ok(gateway);
+        }
         gateway.start_observer()?;
         Ok(gateway)
     }
@@ -640,7 +651,31 @@ impl CoreGateway {
     }
 
     pub(crate) fn emit(&self, event: Value) {
+        #[cfg(all(test, windows))]
+        bench::count_status(&event);
         self.events.emit(event, self.ledger.snapshot().epoch());
+    }
+
+    /// 只复用同一输入的状态正文。是否重发仍由事件中心根据当前快照判定。
+    pub(crate) fn emit_stable(&self, slot: &OnceLock<Value>, build: impl FnOnce() -> Value) {
+        #[cfg(all(test, windows))]
+        if bench::REFERENCE.get() {
+            let event = build();
+            bench::count_status(&event);
+            self.events
+                .emit_reference(event, self.ledger.snapshot().epoch());
+            return;
+        }
+        let event = slot.get_or_init(|| {
+            let event = build();
+            #[cfg(all(test, windows))]
+            bench::count_status(&event);
+            event
+        });
+        self.events.emit_event(
+            std::borrow::Cow::Borrowed(event),
+            self.ledger.snapshot().epoch(),
+        );
     }
 
     pub(crate) fn spawn(
@@ -692,10 +727,24 @@ impl CoreGateway {
     }
 
     pub(crate) fn sync_activity(&self) {
-        self.emit(json!({"type":"app.activity", "activity":self.activity()}));
+        let blockers = self.activity_blockers();
+        let closing = self.closing();
+        let idle = blockers.is_empty() && !closing;
+        let build = || json!({"type":"app.activity", "activity":activity_wire(blockers, closing)});
+        if idle {
+            // SPEC-LOCK：只有预留、租约对应的阻塞项和后台作业均已清空，且未关窗时才复用。
+            static IDLE: OnceLock<Value> = OnceLock::new();
+            self.emit_stable(&IDLE, build);
+        } else {
+            self.emit(build());
+        }
     }
 
     fn activity(&self) -> Value {
+        activity_wire(self.activity_blockers(), self.closing())
+    }
+
+    fn activity_blockers(&self) -> Vec<Value> {
         let mut blockers = Vec::new();
         match self.arbiter.state() {
             RunSlotState::Idle => {
@@ -738,8 +787,12 @@ impl CoreGateway {
                 };
             blockers.push(json!({"id":job.job_id.to_string(), "kind":kind, "label":label, "stage":"running", "cancellable":!job.cancelled}));
         }
-        json!({"busy":!blockers.is_empty(), "mode":if self.closing() { "shuttingDown" } else { "normal" }, "blockers":blockers})
+        blockers
     }
+}
+
+fn activity_wire(blockers: Vec<Value>, closing: bool) -> Value {
+    json!({"busy":!blockers.is_empty(), "mode":if closing { "shuttingDown" } else { "normal" }, "blockers":blockers})
 }
 
 fn remaining_ms(deadline: Instant) -> u64 {

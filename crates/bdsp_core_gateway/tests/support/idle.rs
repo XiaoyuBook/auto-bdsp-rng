@@ -47,8 +47,11 @@ fn process_ticks() -> u64 {
 
 /// 等线程真正进入等待后取三个连续空闲窗口。固定时长只界定采样范围。
 pub fn measure(name: &str) {
+    // 同一测试进程可能已构造过其他网关，等本轮观察线程进入一次完整的等待。
+    let mut waits = WAITS.lock().unwrap();
+    *waits = 0;
     let (waits, _) = STARTED
-        .wait_timeout_while(WAITS.lock().unwrap(), Duration::from_secs(10), |n| *n == 0)
+        .wait_timeout_while(waits, Duration::from_secs(10), |n| *n == 0)
         .unwrap();
     assert!(*waits > 0, "{name} 未进入等待");
     let mut previous = *waits;

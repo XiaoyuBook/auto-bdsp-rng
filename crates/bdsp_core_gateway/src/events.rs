@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, VecDeque},
     sync::{Mutex, mpsc},
 };
@@ -182,31 +183,36 @@ impl EventHub {
     }
 
     pub(crate) fn emit(&self, event: Value, ledger_epoch: u64) {
+        self.emit_event(Cow::Owned(event), ledger_epoch);
+    }
+
+    // 稳定状态借用现有 JSON，仍在同一把锁内去重、推进水位和发布。重新进入该状态时也要发送。
+    pub(crate) fn emit_event(&self, event: Cow<'_, Value>, ledger_epoch: u64) {
         let Some(kind) = event["type"].as_str() else {
             return;
         };
         let mut state = self.state.lock().unwrap();
         let mut envelope = GatewayEventEnvelope {
-            session_epoch: self.epoch.clone(),
+            session_epoch: String::new(),
             slice: None,
             slice_seq: None,
             stream: None,
             cursor: None,
             gap: None,
-            event: event.clone(),
+            event: Value::Null,
         };
         match kind {
             "timeline" => {
                 state.cursors.timeline += 1;
                 envelope.stream = Some(GatewayStream::Timeline);
                 envelope.cursor = Some(state.cursors.timeline);
-                push_bounded(&mut state.timeline, event, TIMELINE_WINDOW);
+                push_bounded(&mut state.timeline, event.as_ref().clone(), TIMELINE_WINDOW);
             }
             "script.recorded" => {
                 state.cursors.recorded += 1;
                 envelope.stream = Some(GatewayStream::Recorded);
                 envelope.cursor = Some(state.cursors.recorded);
-                push_bounded(&mut state.recorded, event, RECORDED_WINDOW);
+                push_bounded(&mut state.recorded, event.as_ref().clone(), RECORDED_WINDOW);
             }
             "notice" => {}
             _ => {
@@ -227,6 +233,8 @@ impl EventHub {
                 envelope.slice_seq = Some(*watermark);
             }
         }
+        envelope.session_epoch = self.epoch.clone();
+        envelope.event = event.into_owned();
         Self::publish(&mut state, envelope);
     }
 
@@ -635,6 +643,9 @@ impl State {
         }
     }
 }
+
+#[cfg(test)]
+mod equivalence;
 
 #[cfg(test)]
 mod tests {

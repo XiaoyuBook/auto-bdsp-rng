@@ -1,12 +1,12 @@
 use std::{
     collections::{BTreeSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 use controller_port::{
-    HatDir, ManualChannelState, ManualInputChange, ManualInputEdge, NeutralReceipt, StickPos,
-    SwitchButton, SwitchReport, SystemSerialTransport,
+    ControllerOutput, HatDir, ManualChannelState, ManualInputChange, ManualInputEdge,
+    NeutralReceipt, StickPos, SwitchButton, SwitchReport, SystemSerialTransport,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -46,6 +46,8 @@ impl DeviceState {
 
 #[derive(Default)]
 struct Devices {
+    // 仅在未打开视频、控制器未连接且未占用时使用。设备清单、偏好、端口和错误由设备请求统一作废。
+    idle_event: OnceLock<Value>,
     preference: Option<VideoPreference>,
     current_video: Option<VideoPreference>,
     video_error: Option<String>,
@@ -162,12 +164,14 @@ impl CoreGateway {
         if self.closing() {
             return Err(GatewayError::coded("SHUTTING_DOWN", "正在关闭设备"));
         }
+        // 连接或枚举在返回错误前也可能已更改状态，必须在进入请求前失效。
+        self.devices.state.lock().unwrap().idle_event.take();
         let result = match command {
             "devices.list" => {
                 let req: VideoRequest = decode(payload)?;
                 self.refresh_devices(req.api.unwrap_or_default());
                 let state = self.devices.state.lock().unwrap();
-                let value = self.devices_wire(&state);
+                let value = self.devices_wire(&state, None);
                 self.emit(json!({"type":"devices", "devices":value}));
                 Ok(value)
             }
@@ -356,7 +360,7 @@ impl CoreGateway {
         {
             let mut state = self.devices.state.lock().unwrap();
             state.current_video = Some(current.clone());
-            let mut devices = self.devices_wire(&state);
+            let mut devices = self.devices_wire(&state, None);
             devices["video"]["status"] = json!("connecting");
             self.emit(json!({"type":"device.status", "devices":devices}));
         }
@@ -445,7 +449,7 @@ impl CoreGateway {
         state.port_error = None;
         state.port_opening = true;
         state.directions.clear();
-        self.emit(json!({"type":"device.status", "devices":self.devices_wire(&state)}));
+        self.emit(json!({"type":"device.status", "devices":self.devices_wire(&state, None)}));
         drop(state);
         let result = if port == VIRTUAL_EASYCON_PORT {
             self.controller.connect_with(
@@ -504,7 +508,21 @@ impl CoreGateway {
     fn sync_devices_locked(&self) {
         let latest = self.frames.latest(self.frames.generation()).ok();
         let mut state = self.devices.state.lock().unwrap();
-        self.emit(json!({"type":"device.status", "devices":self.devices_wire(&state)}));
+        // 无视频时先读一次控制器，判定复用与构造正文使用同一份输出。有视频时仍先取视频状态。
+        let controller = state
+            .current_video
+            .is_none()
+            .then(|| self.controller.output());
+        let idle = controller
+            .as_ref()
+            .is_some_and(|output| output.baud_rate.is_none() && !output.input_locked());
+        let build =
+            || json!({"type":"device.status", "devices":self.devices_wire(&state, controller)});
+        if idle {
+            self.emit_stable(&state.idle_event, build);
+        } else {
+            self.emit(build());
+        }
         let frame = latest.filter(|frame| {
             state
                 .last_emit
@@ -534,7 +552,7 @@ impl CoreGateway {
         }
     }
 
-    fn devices_wire(&self, state: &Devices) -> Value {
+    fn devices_wire(&self, state: &Devices, controller: Option<ControllerOutput>) -> Value {
         let generation = self.frames.generation();
         let mut video = json!({"status":"disconnected"});
         if let Some(current) = &state.current_video {
@@ -569,7 +587,7 @@ impl CoreGateway {
                 }
             }
         }
-        let controller = self.controller.output();
+        let controller = controller.unwrap_or_else(|| self.controller.output());
         let mut easycon = json!({"status": if state.port_opening { "connecting" } else if controller.baud_rate.is_some() { "connected" } else if state.port.is_some() { "error" } else { "disconnected" }});
         if let Some(port) = &state.port {
             easycon["port"] = json!(port);
@@ -647,7 +665,12 @@ impl CoreGateway {
 
     pub(crate) fn sync_controller(&self) {
         let report = self.controller.output().report;
-        self.emit(controller_wire(&report));
+        if report == SwitchReport::NEUTRAL {
+            static NEUTRAL: OnceLock<Value> = OnceLock::new();
+            self.emit_stable(&NEUTRAL, || controller_wire(&report));
+        } else {
+            self.emit(controller_wire(&report));
+        }
     }
 
     fn manual_key(&self, payload: Value) -> Result<Value, GatewayError> {
@@ -962,6 +985,9 @@ fn open_camera(_: Camera, _: u64) -> Result<Box<dyn CaptureSource>, GatewayError
         "原生视频后端需要 Windows",
     ))
 }
+
+#[cfg(test)]
+mod bench;
 
 #[cfg(test)]
 mod tests {
