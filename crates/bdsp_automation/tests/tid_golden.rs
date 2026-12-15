@@ -111,7 +111,7 @@ impl Replay {
                     offset: 0,
                     stride: 2,
                 }],
-                bytes: Arc::from(pixels),
+                bytes: Arc::new(pixels.to_vec()),
                 ..self.frame.clone()
             };
             self.hub.publish(Arc::new(frame)).unwrap();

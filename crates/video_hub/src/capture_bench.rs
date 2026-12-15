@@ -2,7 +2,6 @@
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
@@ -10,6 +9,8 @@ use std::{
 };
 
 use crate::{CaptureCancellation, CaptureSource, RawFrame, VideoError, worker::NativeSource};
+#[cfg(test)]
+use crate::{PixelFormat, PlaneLayout, pixels::Pixels};
 
 /// 测试进程专用系统分配器，跨线程累计在用字节和峰值。
 pub struct Meter;
@@ -65,17 +66,36 @@ pub fn process_metrics() -> (u64, usize, usize) {
     )
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Default)]
+struct Sample {
+    calls: usize,
+    bytes: usize,
+    frame_size: usize,
+    frame_allocs: usize,
+    frame_bytes: usize,
+    copied: usize,
+}
+
+#[cfg(test)]
 thread_local! {
-    // 只计当前线程从原始缓冲生成共享帧的申请次数、字节数，含 realloc 的新容量。
-    static ALLOCATIONS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    // 只计采样线程从原始缓冲生成共享帧的申请，含 realloc 的新容量。
+    static SAMPLE: std::cell::Cell<Option<Sample>> = const { std::cell::Cell::new(None) };
 }
 
 fn count(size: usize) {
     let live = LIVE.fetch_add(size, Relaxed) + size;
     PEAK.fetch_max(live, Relaxed);
-    let _ = ALLOCATIONS.try_with(|stats| {
-        if let Some((calls, bytes)) = stats.get() {
-            stats.set(Some((calls + 1, bytes + size)));
+    #[cfg(test)]
+    let _ = SAMPLE.try_with(|stats| {
+        if let Some(mut sample) = stats.get() {
+            sample.calls += 1;
+            sample.bytes += size;
+            if size >= sample.frame_size {
+                sample.frame_allocs += 1;
+                sample.frame_bytes += size;
+            }
+            stats.set(Some(sample));
         }
     });
 }
@@ -179,30 +199,147 @@ pub fn capture_frame(
     Ok(Arc::new(pixels.frame("bench", seq, 1, at_ms)))
 }
 
+/// 只在实际复制同内容的切片后记账。格式展开、解码和清零不计入复制。
+#[cfg(test)]
+pub(crate) fn record_copy(input: &[u8]) {
+    if let Some(mut sample) = SAMPLE.get() {
+        sample.copied += input.len();
+        SAMPLE.set(Some(sample));
+    }
+}
+
+#[cfg(test)]
+fn sample<T>(frame_size: usize, run: impl FnOnce() -> T) -> (T, Sample) {
+    SAMPLE.set(Some(Sample {
+        frame_size,
+        ..Sample::default()
+    }));
+    let result = run();
+    (result, SAMPLE.replace(None).unwrap())
+}
+
 /// 单次调用的返回值、Rust 堆申请次数和累计字节数。系统编解码器内部的申请由系统管理。
 #[cfg(test)]
 pub(crate) fn allocations<T>(run: impl FnOnce() -> T) -> (T, usize, usize) {
-    ALLOCATIONS.set(Some((0, 0)));
-    let result = run();
-    let (calls, bytes) = ALLOCATIONS.replace(None).unwrap();
-    (result, calls, bytes)
+    let (result, stats) = sample(usize::MAX, run);
+    (result, stats.calls, stats.bytes)
 }
 
-/// 计时覆盖后端取像素和构造 Arc<RawFrame>，分配单独采样。拷贝按实际行宽和共享缓冲长度核算。
+/// 以旧的 Vec → Arc 切片为参照，核对完整缓冲、成帧共享和实际复制量。
 #[cfg(test)]
-pub(crate) fn measure(
-    name: &str,
-    row_copy_bytes: usize,
-    mut read: impl FnMut() -> Result<crate::pixels::Pixels, VideoError>,
-) {
+pub(crate) fn check_capture(
+    read: impl FnOnce() -> Result<Pixels, VideoError>,
+    expected: Vec<u8>,
+    copied: usize,
+) -> RawFrame {
+    let reference: Arc<[u8]> = expected.into();
+    let (pixels, stats) = sample(reference.len(), || read().unwrap());
+    let frame = pixels.frame("test", 1, 2, 3);
+    frame.validate_layout().unwrap();
+    assert_eq!(&frame.bytes[..], &*reference);
+    assert!(Arc::ptr_eq(&pixels.bytes, &frame.bytes));
+    assert_eq!(stats.copied, copied);
+    frame
+}
+
+/// MF 和 DirectShow 都要保留 JPEG 解码器给出的 RGBA 原字节和解码错误。
+#[cfg(test)]
+pub(crate) fn check_mjpg(read: impl Fn(&mut [u8]) -> Result<Pixels, VideoError>) {
+    use image::{ExtendedColorType, ImageFormat, codecs::jpeg::JpegEncoder};
+
+    for (width, height) in [(1, 1), (7, 5), (16, 9)] {
+        let rgb: Vec<_> = (0..width * height * 3).map(|i| (i * 47) as u8).collect();
+        let mut jpeg = Vec::new();
+        JpegEncoder::new(&mut jpeg)
+            .encode(&rgb, width, height, ExtendedColorType::Rgb8)
+            .unwrap();
+        let expected = image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg)
+            .unwrap()
+            .into_rgba8()
+            .into_raw();
+        let frame = check_capture(|| read(&mut jpeg), expected, 0);
+        assert_eq!((frame.width, frame.height), (width, height));
+        assert_eq!(frame.pixel_format, PixelFormat::Rgba8);
+        assert_eq!(frame.planes[0].stride, width as usize * 4);
+    }
+    let mut broken = [0xff, 0xd8, 0xff];
+    let error = image::load_from_memory_with_format(&broken, ImageFormat::Jpeg).unwrap_err();
+    assert_eq!(read(&mut broken).err(), Some(crate::worker::backend(error)));
+}
+
+#[test]
+fn shared_frame_keeps_the_original_pixel_buffer() {
+    for len in [1, 17, 4096, 1920 * 1080 * 4] {
+        let mut bytes = Vec::with_capacity(len + 31);
+        bytes.resize(len, 91);
+        let source = bytes.as_ptr();
+        let pixels = Pixels {
+            width: len as u32,
+            height: 1,
+            format: PixelFormat::Gray8,
+            planes: vec![PlaneLayout {
+                offset: 0,
+                stride: len,
+            }],
+            bytes: crate::pixels::share(bytes),
+        };
+        let frame = pixels.frame("test", 1, 2, 3);
+        assert_eq!(frame.bytes.as_ptr(), source);
+        assert_eq!(frame.bytes.len(), len);
+        assert!(frame.bytes.iter().all(|&byte| byte == 91));
+    }
+}
+
+#[test]
+#[ignore = "同进程交替测量写入 Vec 和共享像素的总耗时，使用 release 运行"]
+fn bench_shared_pixels_paired() {
+    use std::{hint::black_box, time::Instant};
+
+    // 两边都从同一份输入写入 Vec，分别覆盖带行尾填充的 NV12 和紧凑 BGRA。
+    for size in [(1920 + 64) * 1620, 1920 * 1080 * 4] {
+        let input: Vec<_> = (0..size).map(|i| (i * 23) as u8).collect();
+        let old = || Arc::<[u8]>::from(input.clone());
+        let new = || crate::pixels::share(input.clone());
+        assert!(old()[..] == new()[..]);
+        let mut times = [[0.0; 15]; 2];
+        for i in 0..15 {
+            for index in [i % 2, 1 - i % 2] {
+                let start = Instant::now();
+                if index == 0 {
+                    black_box(old());
+                } else {
+                    black_box(new());
+                }
+                times[index][i] = start.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+        for values in &mut times {
+            values.sort_by(f64::total_cmp);
+        }
+        let [before, after] = times;
+        println!(
+            "share bytes={size} n=15 median/max ms old={:.3}/{:.3} new={:.3}/{:.3} speedup={:.2}x",
+            before[7],
+            before[14],
+            after[7],
+            after[14],
+            before[7] / after[7]
+        );
+    }
+}
+
+/// 计时覆盖后端取像素和构造 Arc<RawFrame>。独立采样复制和申请，按实际帧长统计大块申请。
+#[cfg(test)]
+pub(crate) fn measure(name: &str, mut read: impl FnMut() -> Result<Pixels, VideoError>) {
     use std::{hint::black_box, time::Instant};
 
     let mut capture = || Arc::new(read().unwrap().frame("bench", 1, 1, 0));
-    capture().validate_layout().unwrap();
-    let (frame, calls, bytes) = allocations(&mut capture);
-    // 所有入口均有一次切片或 Vec 到 Arc 的整块复制。RGB24 展宽、JPEG 解码、清零不算拷贝。
-    let copies = row_copy_bytes + frame.bytes.len();
-    drop(frame);
+    let first = capture();
+    first.validate_layout().unwrap();
+    let size = first.bytes.len();
+    drop(first);
+    let (_, stats) = sample(size, &mut capture);
+    assert_eq!((stats.frame_allocs, stats.frame_bytes), (1, size), "{name}");
     let mut samples = [0.0; 15];
     for sample in &mut samples {
         let start = Instant::now();
@@ -212,9 +349,14 @@ pub(crate) fn measure(
     }
     samples.sort_by(f64::total_cmp);
     println!(
-        "capture {name} 1080p n={} median={:.3}ms max={:.3}ms allocs={calls} alloc_B={bytes} copy_B={copies}",
+        "capture {name} 1080p n={} median={:.3}ms max={:.3}ms allocs={} alloc_B={} copy_B={} frame_allocs={} frame_B={}",
         samples.len(),
         samples[7],
-        samples[14]
+        samples[14],
+        stats.calls,
+        stats.bytes,
+        stats.copied,
+        stats.frame_allocs,
+        stats.frame_bytes,
     );
 }

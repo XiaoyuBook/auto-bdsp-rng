@@ -60,7 +60,7 @@ fn frames(format: PixelFormat) -> [Arc<RawFrame>; 3] {
             bytes[start..start + colors].fill((state >> 24) as u8);
         }
     }
-    let open: Arc<[u8]> = bytes.clone().into();
+    let open = Arc::new(bytes.clone());
     // 遮住下半模板，闭眼的相关系数约为 0.7，落在 SPEC-15 的主角闭眼区间内。
     bytes[(EYE.y + EYE.height / 2) as usize * stride..].fill(128);
     let frame = |id, captured_at_ms, bytes| {

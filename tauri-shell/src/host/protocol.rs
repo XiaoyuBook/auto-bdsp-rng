@@ -536,7 +536,7 @@ mod tests {
                 offset: 0,
                 stride: 8,
             }],
-            bytes: Arc::from([
+            bytes: Arc::new(vec![
                 10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
             ]),
         });

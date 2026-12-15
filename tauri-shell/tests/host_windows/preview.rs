@@ -36,7 +36,7 @@ fn publish(state: &ProtocolState, frame_id: u64, frame_seq: u64) -> Arc<RawFrame
             offset: 1,
             stride: 10,
         }],
-        bytes: Arc::from([
+        bytes: Arc::new(vec![
             99, 30, 20, 10, 255, 60, 50, 40, 255, 99, 99, 90, 80, 70, 255, 120, 110, 100, 255,
         ]),
     });

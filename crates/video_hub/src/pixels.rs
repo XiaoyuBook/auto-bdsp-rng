@@ -15,7 +15,19 @@ pub(crate) struct Pixels {
     pub(crate) height: u32,
     pub(crate) format: PixelFormat,
     pub(crate) planes: Vec<PlaneLayout>,
-    pub(crate) bytes: Arc<[u8]>,
+    pub(crate) bytes: Arc<Vec<u8>>,
+}
+
+/// 共享 Vec 的所有权，保留采集端已成功分配的像素缓冲。
+pub(crate) fn share(bytes: Vec<u8>) -> Arc<Vec<u8>> {
+    #[cfg(all(test, windows))]
+    let source = bytes.as_ptr();
+    let shared = Arc::new(bytes);
+    #[cfg(all(test, windows))]
+    if shared.as_ptr() != source {
+        crate::capture_bench::record_copy(&shared);
+    }
+    shared
 }
 
 impl Pixels {
@@ -50,7 +62,7 @@ impl Pixels {
                 offset: 0,
                 stride: width as usize * 4,
             }],
-            bytes: rgba.into_raw().into(),
+            bytes: share(rgba.into_raw()),
         })
     }
 }
@@ -438,7 +450,7 @@ mod tests {
                 height: 2,
                 format,
                 planes,
-                bytes: Arc::from(bytes),
+                bytes: Arc::new(bytes.to_vec()),
             }
             .frame("test", 1, 1, 0)
         };

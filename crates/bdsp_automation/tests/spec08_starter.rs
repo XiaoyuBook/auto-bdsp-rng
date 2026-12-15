@@ -122,7 +122,7 @@ fn zoom_recovery_failure_stops_before_starter_dialogue() {
             offset: 0,
             stride: 2,
         }],
-        bytes: [0, 64, 128, 255].into(),
+        bytes: vec![0, 64, 128, 255].into(),
     }))
     .unwrap();
     let hub: Arc<dyn FrameHub> = hub;

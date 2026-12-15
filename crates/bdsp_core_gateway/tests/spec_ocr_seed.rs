@@ -232,7 +232,7 @@ fn publish_gray(fixture: &Fixture, at: u64, width: u32, height: u32, pixels: &[u
             offset: 0,
             stride: width as usize,
         }],
-        bytes: Arc::from(pixels),
+        bytes: Arc::new(pixels.to_vec()),
     }))
     .unwrap();
 }

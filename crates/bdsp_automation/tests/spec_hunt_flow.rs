@@ -657,7 +657,7 @@ mod hunt_combinations {
                     offset: 0,
                     stride: 2,
                 }],
-                bytes: pixels.into(),
+                bytes: Arc::new(pixels.to_vec()),
             }))
         }
     }

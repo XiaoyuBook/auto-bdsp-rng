@@ -186,7 +186,7 @@ impl Frames {
                 frame_id: self.sequence,
                 frame_seq: self.sequence,
                 captured_at_ms: time,
-                bytes: Arc::from(if closed { CLOSED } else { OPEN }),
+                bytes: Vec::from(if closed { CLOSED } else { OPEN }).into(),
                 ..self.base.clone()
             }))
             .unwrap();

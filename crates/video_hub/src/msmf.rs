@@ -499,8 +499,10 @@ unsafe fn copy_pixels(
                 return Err(VideoError::InvalidFrame);
             }
         }
-        bytes[output..output + active]
-            .copy_from_slice(unsafe { slice::from_raw_parts(input, active) });
+        let row = unsafe { slice::from_raw_parts(input, active) };
+        bytes[output..output + active].copy_from_slice(row);
+        #[cfg(test)]
+        crate::capture_bench::record_copy(row);
         Ok(())
     };
     for row in 0..h {
@@ -534,7 +536,7 @@ unsafe fn copy_pixels(
         height: format.height,
         format: pixel_format,
         planes,
-        bytes: bytes.into(),
+        bytes: crate::pixels::share(bytes),
     })
 }
 
@@ -571,7 +573,7 @@ mod tests {
                 pitch: stride as i32,
             };
             let mut input = vec![91; stride * rows];
-            crate::capture_bench::measure(name, active * rows, || {
+            crate::capture_bench::measure(name, || {
                 locked_pixels(format, input.as_mut_ptr(), input.len())
             });
         }
@@ -594,5 +596,91 @@ mod tests {
             locked_pixels(format, base, 9),
             Err(VideoError::InvalidFrame)
         ));
+    }
+
+    fn check_locked_rows(format: Format, pixel_format: PixelFormat, active: usize) {
+        let h = format.height as usize;
+        let nv12 = pixel_format == PixelFormat::Nv12;
+        let rows = if nv12 { h + h / 2 } else { h };
+        let stride = active.max(format.pitch.unsigned_abs() as usize);
+        // 末行恰好只剩有效字节。其余填充含非零值，输出应逐行清零。
+        let len = (rows - 1) * stride + active;
+        let mut input: Vec<_> = (0..len).map(|i| (i * 37 + 1) as u8).collect();
+        let base = input.as_mut_ptr();
+        assert!(matches!(
+            locked_pixels(format, base, len - 1),
+            Err(VideoError::InvalidFrame)
+        ));
+        if (pixel_format != PixelFormat::Bgra8 && !format.width.is_multiple_of(2))
+            || (nv12 && !h.is_multiple_of(2))
+        {
+            assert!(matches!(
+                locked_pixels(format, base, len),
+                Err(VideoError::InvalidFrame)
+            ));
+            return;
+        }
+        // 负步长时，各平面分别反转行序，UV 仍排在 Y 之后。
+        let mut planes = vec![PlaneLayout { offset: 0, stride }];
+        if nv12 {
+            planes.push(PlaneLayout {
+                offset: h * stride,
+                stride,
+            });
+        }
+        let mut ordered: Vec<_> = input.chunks(stride).collect();
+        if format.pitch < 0 {
+            ordered[..h].reverse();
+            ordered[h..].reverse();
+        }
+        let mut expected = vec![0; rows * stride];
+        for (dst, src) in expected.chunks_exact_mut(stride).zip(ordered) {
+            dst[..active].copy_from_slice(&src[..active]);
+        }
+        let frame = crate::capture_bench::check_capture(
+            || locked_pixels(format, base, len),
+            expected,
+            active * rows,
+        );
+        assert_eq!((frame.width, frame.height), (format.width, format.height));
+        assert_eq!(frame.pixel_format, pixel_format);
+        assert_eq!(frame.planes, planes);
+    }
+
+    #[test]
+    fn locked_planes_keep_active_bytes_and_zero_padding_in_both_directions() {
+        for (subtype, pixel_format, bpp) in [
+            (MF_VIDEO_FORMAT_NV12, PixelFormat::Nv12, 1),
+            (MF_VIDEO_FORMAT_YUY2, PixelFormat::Yuy2, 2),
+            (MF_VIDEO_FORMAT_RGB32, PixelFormat::Bgra8, 4),
+        ] {
+            for width in 1..=6 {
+                let active = width as usize * bpp;
+                for height in 1..=6 {
+                    for pitch in [0, active as i32 + 3, -(active as i32 + 3)] {
+                        let format = Format {
+                            subtype,
+                            width,
+                            height,
+                            pitch,
+                        };
+                        check_locked_rows(format, pixel_format, active);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn locked_mjpg_preserves_decoded_bytes_and_errors() {
+        let format = Format {
+            subtype: MFVideoFormat_MJPG,
+            width: 1,
+            height: 1,
+            pitch: 0,
+        };
+        crate::capture_bench::check_mjpg(|input| {
+            locked_pixels(format, input.as_mut_ptr(), input.len())
+        });
     }
 }

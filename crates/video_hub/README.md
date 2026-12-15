@@ -41,6 +41,7 @@ fn example() -> Result<(), VideoError> {
 ```
 
 - 超时、采集时间及录制时间使用毫秒，画面尺寸和裁剪位置使用像素，平面偏移及行步长使用字节。帧头时间来自进程单调时钟。离线录制以同一个单调时钟为基点叠加录制时间。
+- `RawFrame.bytes` 为 `Arc<Vec<u8>>`。采集端将填好的 `Vec<u8>` 移入 `Arc::new`，读者用 `frame.bytes.as_slice()` 和 `frame.planes` 读取各行。DirectShow 的 NV12、YUY2 在回调返回前复制一次驱动样本，保留行尾填充。预览的 `JpegFrame.bytes` 为 `Arc<[u8]>`。
 - 原始帧订阅无队列。每次轮询最多取得一张当前代尚未读过的最新帧，多读者克隆同一个 `Arc<RawFrame>`。预览线程仅为当前代仍有订阅的连接编码，并保留单张最新 JPEG。最后一位读者离开后，正在执行的编码可以结束，当前代最后的 JPEG 供后续请求复用。桌面宿主的目标为 30 FPS。实时 JPEG 最长边 1280 像素，`JpegFrame.width/height` 对应 JPEG 尺寸，`raw_frame`、`pin_frame` 保留原始分辨率。Windows 使用系统 WIC 编码，后备使用 `image` 编码器。
 - NV12、YUY2 预览按目标像素中心采样，以视频范围 BT.601 转成 RGB。编码线程按源尺寸、目标尺寸和格式复用列偏移及 RGB 缓冲，每帧根据当前平面和行距填满缓冲，进入无订阅休眠时释放。
 - `status` 报告等待首帧、运行、无帧及失败。达到首帧超时或运行中 1 秒未发布新帧时报告 `NoFrames`。最后一张原始帧仍可读，接收有效帧后状态恢复。
@@ -56,8 +57,11 @@ fn example() -> Result<(), VideoError> {
 cargo test -p video_hub --all-features
 cargo clippy -p video_hub --all-features -- -D warnings
 cargo test --release -p video_hub --lib benchmark_preview_1080p -- --ignored --nocapture
+cargo test --release -p video_hub --all-features -- --ignored --nocapture --test-threads=1 bench
 ```
 
 `capture-bench` 功能在 Windows 上提供合成采集回调、按代数和序号计时的发布记录及进程计量入口，供跨包基准通过 `--all-features` 启用。合成回调以 `NoFrames` 结束时，读方收到 `SourceLost`，采集线程随即退出。分配计数器由运行基准的测试程序安装。
+
+采集基准的 `copy_B` 累计实际复制的像素切片长度，排除清零、格式展开、解码器内部处理和 GPU 下载。`frame_allocs` 和 `frame_B` 分别为本次构帧中单笔申请达到原帧缓冲长度的 Rust 堆申请次数和字节总数。
 
 仍需在实际 Windows 主机验证采集卡的格式协商、拔线后释放与重开，以及 OBS 投影窗口的最小化、关闭、跨 DPI 屏幕移动和连续缩放。

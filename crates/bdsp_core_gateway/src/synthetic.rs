@@ -152,7 +152,7 @@ struct BlinkVideo {
     cadence: SyntheticSource,
     clock: Arc<dyn Clock>,
     start: u64,
-    frames: [Arc<[u8]>; 4],
+    frames: [Arc<Vec<u8>>; 4],
     blink: BlinkSchedule,
 }
 
@@ -230,7 +230,7 @@ impl BlinkSchedule {
     }
 }
 
-fn fixture_pixels() -> [Arc<[u8]>; 4] {
+fn fixture_pixels() -> [Arc<Vec<u8>>; 4] {
     let mut frames: [Vec<u8>; 4] =
         std::array::from_fn(|_| Vec::with_capacity((WIDTH * HEIGHT * 4) as usize));
     let bars = [
@@ -266,7 +266,7 @@ fn fixture_pixels() -> [Arc<[u8]>; 4] {
             }
         }
     }
-    frames.map(Arc::from)
+    frames.map(Arc::new)
 }
 
 fn hash_pixel(x: u32, y: u32, salt: u32) -> i32 {

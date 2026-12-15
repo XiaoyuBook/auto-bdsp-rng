@@ -278,7 +278,7 @@ fn eye_frame(video: &LatestFrameHub, seq: u64, at: u64, left: [u8; 4], right: [u
                 offset: 0,
                 stride: 4,
             }],
-            bytes: [
+            bytes: vec![
                 left[0], left[1], right[0], right[1], left[2], left[3], right[2], right[3],
             ]
             .into(),

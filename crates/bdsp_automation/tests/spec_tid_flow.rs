@@ -126,7 +126,7 @@ impl FrameHub for Replay {
                 offset: 0,
                 stride: 2,
             }],
-            bytes: if closed { CLOSED } else { OPEN }.into(),
+            bytes: Vec::from(if closed { CLOSED } else { OPEN }).into(),
         }))
     }
 }

@@ -549,7 +549,7 @@ fn unpack(format: Format, bytes: &[u8]) -> Result<Pixels, VideoError> {
                 offset: 0,
                 stride: out_stride,
             }],
-            bytes: output.into(),
+            bytes: crate::pixels::share(output),
         });
     }
     if !w.is_multiple_of(2) {
@@ -577,8 +577,11 @@ fn unpack(format: Format, bytes: &[u8]) -> Result<Pixels, VideoError> {
         height: format.height,
         format: pixel_format,
         planes,
-        bytes: Arc::from(bytes),
+        // 回调返回后驱动可复用此样本，整块保留含行尾填充的 YUV 字节。
+        bytes: crate::pixels::share(bytes.to_vec()),
     };
+    #[cfg(test)]
+    crate::capture_bench::record_copy(bytes);
     pixels.frame("", 0, 0, 0).validate_layout()?;
     Ok(pixels)
 }
@@ -612,7 +615,7 @@ mod tests {
                 bottom_up: true,
                 size_image: input.len() as u32,
             };
-            crate::capture_bench::measure(name, 0, || unpack(format, &input));
+            crate::capture_bench::measure(name, || unpack(format, &input));
         }
     }
 
@@ -673,5 +676,99 @@ mod tests {
             &*unpack(format, &[1, 2, 3, 0, 4, 5, 6, 0]).unwrap().bytes,
             &[4, 5, 6, 255, 1, 2, 3, 255]
         );
+    }
+
+    #[test]
+    fn rgb24_expands_both_directions_without_copying_the_output() {
+        for w in 1..=8 {
+            let active = w * 3;
+            let stride = (active + 3) & !3;
+            for bottom_up in [false, true] {
+                let format = Format {
+                    subtype: MEDIASUBTYPE_RGB24,
+                    width: w as u32,
+                    height: 3,
+                    bottom_up,
+                    size_image: (stride * 3) as u32,
+                };
+                let input: Vec<_> = (0..2 * stride + active).map(|i| i as u8).collect();
+                let mut expected = Vec::new();
+                for y in 0..3 {
+                    let row = if bottom_up { 2 - y } else { y };
+                    for x in 0..w {
+                        let i = row * stride + x * 3;
+                        expected.extend_from_slice(&input[i..i + 3]);
+                        expected.push(255);
+                    }
+                }
+                let frame =
+                    crate::capture_bench::check_capture(|| unpack(format, &input), expected, 0);
+                assert_eq!(frame.pixel_format, PixelFormat::Bgra8);
+                assert_eq!(frame.planes[0].stride, w * 4);
+                assert!(matches!(
+                    unpack(format, &input[..input.len() - 1]),
+                    Err(VideoError::InvalidFrame)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn yuv_copies_the_borrowed_sample_once_including_padding() {
+        for (subtype, pixel_format, active, rows) in [
+            (MEDIASUBTYPE_NV12, PixelFormat::Nv12, 4, 6),
+            (MEDIASUBTYPE_YUY2, PixelFormat::Yuy2, 8, 4),
+        ] {
+            for padding in 0..=4 {
+                let stride = active + padding;
+                let format = Format {
+                    subtype,
+                    width: 4,
+                    height: 4,
+                    bottom_up: false,
+                    size_image: (stride * rows) as u32,
+                };
+                let input: Vec<_> = (0..stride * rows).map(|i| (i * 19) as u8).collect();
+                let required = input.len() - padding;
+                for len in required..=input.len() {
+                    let sample = &input[..len];
+                    let frame = crate::capture_bench::check_capture(
+                        || unpack(format, sample),
+                        sample.to_vec(),
+                        len,
+                    );
+                    assert_ne!(frame.bytes.as_ptr(), sample.as_ptr());
+                    assert_eq!(frame.pixel_format, pixel_format);
+                    assert_eq!(frame.planes[0], PlaneLayout { offset: 0, stride });
+                    if pixel_format == PixelFormat::Nv12 {
+                        assert_eq!(
+                            frame.planes[1],
+                            PlaneLayout {
+                                offset: 4 * stride,
+                                stride
+                            }
+                        );
+                    }
+                }
+                assert!(matches!(
+                    unpack(format, &input[..required - 1]),
+                    Err(VideoError::InvalidFrame)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn mjpg_preserves_decoded_bytes_and_errors() {
+        crate::capture_bench::check_mjpg(|input| {
+            let format = Format {
+                subtype: MEDIASUBTYPE_MJPG,
+                width: 1,
+                height: 1,
+                bottom_up: false,
+                size_image: input.len() as u32,
+            };
+            unpack(format, input)
+        });
     }
 }

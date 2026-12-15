@@ -143,7 +143,8 @@ pub struct RawFrame {
     pub pixel_format: PixelFormat,
     /// NV12 依次为 Y、UV，其余格式仅有一个平面。
     pub planes: Vec<PlaneLayout>,
-    pub bytes: Arc<[u8]>,
+    /// 共享采集或解码得到的原始缓冲。按 `planes` 读取各行，长度和偏移均以字节计。
+    pub bytes: Arc<Vec<u8>>,
 }
 
 impl RawFrame {
@@ -337,7 +338,7 @@ mod tests {
                     stride: 8,
                 },
             ],
-            bytes: Arc::from([0; 20]),
+            bytes: Arc::new(vec![0; 20]),
         };
         assert_eq!(frame.validate_layout(), Ok(()));
         frame.planes[1].offset = 11;

@@ -473,14 +473,17 @@ unsafe fn copy_crop(data: *const u8, pitch: usize, crop: RectPx) -> Result<Pixel
             .checked_mul(pitch)
             .and_then(|start| start.checked_add(left))
             .ok_or(VideoError::InvalidFrame)?;
-        bytes.extend_from_slice(unsafe { slice::from_raw_parts(data.add(start), stride) });
+        let row = unsafe { slice::from_raw_parts(data.add(start), stride) };
+        bytes.extend_from_slice(row);
+        #[cfg(test)]
+        crate::capture_bench::record_copy(row);
     }
     Ok(Pixels {
         width: crop.w,
         height: crop.h,
         format: PixelFormat::Bgra8,
         planes: vec![PlaneLayout { offset: 0, stride }],
-        bytes: bytes.into(),
+        bytes: crate::pixels::share(bytes),
     })
 }
 
@@ -605,8 +608,7 @@ mod tests {
         };
         let pitch = 1920 * 4 + 64;
         let input = vec![91; pitch * (crop.y + crop.h) as usize];
-        let active = crop.w as usize * crop.h as usize * 4;
-        crate::capture_bench::measure("WGC/BGRA", active, || bench_bgra(&input, pitch, crop));
+        crate::capture_bench::measure("WGC/BGRA", || bench_bgra(&input, pitch, crop));
     }
 
     #[test]
@@ -644,5 +646,43 @@ mod tests {
                 .bytes,
             &[1, 2, 3, 4, 5, 6, 7, 8]
         );
+    }
+
+    #[test]
+    fn mapped_crop_copies_only_client_rows_once() {
+        for pitch in [24, 28, 37] {
+            for x in 0..6 {
+                for w in 1..=6 - x {
+                    let crop = RectPx { x, y: 2, w, h: 3 };
+                    let input: Vec<_> = (0..pitch * 5).map(|i| (i * 23) as u8).collect();
+                    let left = x as usize * 4;
+                    let stride = w as usize * 4;
+                    let expected = input
+                        .chunks_exact(pitch)
+                        .skip(2)
+                        .flat_map(|row| &row[left..left + stride])
+                        .copied()
+                        .collect();
+                    let frame = crate::capture_bench::check_capture(
+                        || bench_bgra(&input, pitch, crop),
+                        expected,
+                        stride * 3,
+                    );
+                    assert_eq!((frame.width, frame.height), (w, 3));
+                    assert_eq!(frame.pixel_format, PixelFormat::Bgra8);
+                    assert_eq!(frame.planes, [PlaneLayout { offset: 0, stride }]);
+                }
+            }
+            let crop = RectPx {
+                x: 1,
+                y: 0,
+                w: (pitch / 4) as u32,
+                h: 1,
+            };
+            assert!(matches!(
+                bench_bgra(&vec![0; pitch], pitch, crop),
+                Err(VideoError::InvalidFrame)
+            ));
+        }
     }
 }

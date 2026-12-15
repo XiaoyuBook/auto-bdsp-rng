@@ -240,7 +240,7 @@ impl Rig {
         wait_for(&events, |e| {
             e["type"] == "device.status" && e["devices"]["video"]["sourceId"] == source_id
         });
-        assert_eq!(hub.latest(generation).unwrap().bytes.as_ref(), &OPEN);
+        assert_eq!(hub.latest(generation).unwrap().bytes.as_slice(), &OPEN);
     }
 
     fn connect_port(&self) -> (MockEasyConTransport, SerialWrites) {
@@ -304,7 +304,7 @@ impl Rig {
                 offset: 0,
                 stride: 2,
             }],
-            bytes: Arc::from(bytes),
+            bytes: Arc::new(bytes.to_vec()),
         }))
         .unwrap();
     }

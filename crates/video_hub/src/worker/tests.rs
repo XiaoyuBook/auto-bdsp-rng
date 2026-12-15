@@ -175,7 +175,7 @@ pub(crate) fn frame(seq: u64) -> Arc<RawFrame> {
             offset: 0,
             stride: 1,
         }],
-        bytes: Arc::from([seq as u8]),
+        bytes: Arc::new(vec![seq as u8]),
     })
 }
 

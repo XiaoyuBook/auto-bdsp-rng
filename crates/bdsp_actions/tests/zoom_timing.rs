@@ -24,8 +24,8 @@ const H: usize = 48;
 struct ZoomFrames<'a> {
     now: &'a AtomicU64,
     until_ms: u64,
-    zoomed: Arc<[u8]>,
-    normal: Arc<[u8]>,
+    zoomed: Arc<Vec<u8>>,
+    normal: Arc<Vec<u8>>,
 }
 
 impl<'a> ZoomFrames<'a> {
