@@ -11,7 +11,7 @@ use std::{
     rc::Rc,
 };
 
-// SPEC-05：None 表示此处没有静态类型证据。与入口声明复用 Initial 的数组、拼接和切片，
+// SPEC-05：None 表示此处没有静态类型证据。与计数器表达式复用 Initial 的数组、拼接和切片，
 // 只保留下标及空指针检查需要的确定值，不展开循环、不执行调用或据此判断运行必然成功。
 type Operand = Option<Initial>;
 const UNKNOWN: &str = "?";
@@ -489,7 +489,7 @@ impl<'a> TypeFrame<'a> {
 }
 
 impl ScriptProgram {
-    // SPEC-05：与 write_passes 一样，在计数器与常量的比较分界切段。同段内每次迭代走
+    // SPEC-05：在计数器与常量的比较分界切段。同段内每次迭代走
     // 相同的 IF/ELIF/ELSE、BREAK 和 CONTINUE，按编译跳转只收集实际到达的读操作。
     // 分段次数取决于脚本中的比较，不随玩家填写的循环次数增长。不执行函数或设备指令。
     fn guarded_reads(
@@ -566,13 +566,7 @@ impl ScriptProgram {
                     }
                     Op::Branch { target, truth } => {
                         let Some(chosen) = self
-                            .initial_value(
-                                conditions[&pc].clone(),
-                                &vars,
-                                false,
-                                &ins.address,
-                                None,
-                            )
+                            .initial_value(conditions[&pc].clone(), &vars, false, &ins.address)
                             .and_then(|v| v.truth())
                         else {
                             return;
@@ -634,8 +628,7 @@ impl ScriptProgram {
         let rhs = expr::parse(text).ok()?;
         let next = |value| {
             let vars = BTreeMap::from([(self.variable_key(addr, name), Known(Value::Int(value)))]);
-            let Known(Value::Int(n)) = self.initial_value(rhs.clone(), &vars, false, addr, None)?
-            else {
+            let Known(Value::Int(n)) = self.initial_value(rhs.clone(), &vars, false, addr)? else {
                 return None;
             };
             Some(n)
@@ -660,15 +653,15 @@ impl ScriptProgram {
         TypeFrame::new(f.entry + 1..end - 2, Some(f))
     }
 
-    /// 按原版检查自动脚本中可确定的循环次数、上下界、步长及动作毫秒数等类型。
-    /// `inputs` 为执行前替换的入口名，只有 `_` 参数会替换整个右值，单 `$` 保留后续运算。
+    /// 检查编译程序中可确定的循环次数、上下界、步长及动作毫秒数等类型。
+    /// `inputs` 按动态整数检查，其中 `_` 参数按整条替换处理，单 `$` 按运行期覆盖处理。
     /// 只读，不代入实际值。类型冲突返回源文件与行号。
     pub fn validate_automation_types(&self, inputs: &[&str]) -> Result<(), ScriptError> {
         self.validate_automation_types_with_replacements(inputs, inputs)
     }
 
-    /// SPEC-05/09/31：`inputs` 是按实际模式另行校验的入口参数名，`replacements` 是其中
-    /// 一定会在执行前替换整个右值的名称。普通运行期覆盖仍先计算原式，不能忽略其写入。
+    /// SPEC-05/09/31：`inputs` 是按动态整数检查的入口名，`replacements` 指定其中会整条
+    /// 替换的 `_` 参数。自动任务的合法声明只有固定数字，传空切片以保留普通表达式的写入。
     /// 不执行脚本。循环计数器、只读常量、返回路径或操作数冲突时返回源文件与行号。
     pub fn validate_automation_types_with_replacements(
         &self,
@@ -682,7 +675,6 @@ impl ScriptProgram {
         let mut assigned = BTreeSet::new();
         let mut repeated = BTreeSet::new();
         let mut called = BTreeSet::new();
-        let mut replaced = BTreeSet::new();
         for ins in &self.code {
             match &ins.op {
                 Op::Index => has_index = true,
@@ -692,18 +684,6 @@ impl ScriptProgram {
                 Op::Set(name) => {
                     let key = self.variable_key(&ins.address, name.as_str());
                     assigned.insert(key);
-                    // SPEC-05/31：执行副本改写整个入口右值，原有调用不再更新根变量。
-                    // 单 $ 开关只替换开头数字，不能把随后的真实调用一起抹去。
-                    if ins.address[0] + 1 == self.units.len()
-                        && name.starts_with('_')
-                        && replacements.contains(&name.as_str())
-                        && matches!(
-                            assignment(&self.signatures[&ins.address]),
-                            Some((_, "=", _))
-                        )
-                    {
-                        replaced.insert(ins.address.as_slice());
-                    }
                     // SPEC-05：反复改写的下标或数组不能沿用首轮的值，单次 FOR 仍可按顺序推断。
                     for depth in (2..ins.address.len()).step_by(2) {
                         let (op, test) = head(&self.signatures[&ins.address[..depth]]);
@@ -735,13 +715,23 @@ impl ScriptProgram {
             .map(|f| f.entry)
             .collect();
         // SPEC-05/30：读取外层表或注入量需要按本次调用检查，但不会改变计数器或表。
-        // 沿用入口分析的传递写入检查，包含经包装函数改写根变量的情形。
+        // 包装函数间接改写根变量也会使先前复制的下标失效。
         let preserves_variables = |name: &str| {
             self.functions.get(name).is_none_or(|f| {
                 f.external_module.is_none()
-                    && (independent.contains(&f.entry)
-                        || self.called_writes(name, &assigned).is_empty())
+                    && (independent.contains(&f.entry) || !self.may_write_variables(name))
             })
+        };
+        // SPEC-05/31：普通程序显式整条替换时，只有入口直接赋值里的调用会消失。
+        // IF/ELIF 的条件地址多一层，其中的 `_参数 == 函数()` 必须保留实际调用。
+        let replaces_rhs = |addr: &[usize]| {
+            !replacements.is_empty()
+                && addr[0] + 1 == self.units.len()
+                && addr.len().is_multiple_of(2)
+                && matches!(
+                    assignment(&self.signatures[addr]),
+                    Some((key, "=", _)) if key.starts_with('_') && replacements.contains(&key)
+                )
         };
         let mut previous_args: BTreeMap<usize, (Vec<Value>, Operand)> = BTreeMap::new();
         let mut root = BTreeMap::new();
@@ -1190,9 +1180,8 @@ impl ScriptProgram {
                                     check(expected, &actual.value)?;
                                 }
                             }
-                            // SPEC-05：入口一旦注入，旧表达式中的调用既不能改写根变量，
-                            // 也不能被记为已校验过，之后同一函数的真实调用仍须检查。
-                            let invoked = reach != Reach::Skipped && !replaced.contains(addr);
+                            // SPEC-05：未执行的调用不能改写根变量，也不能替代后续实际调用的检查。
+                            let invoked = reach != Reach::Skipped && !replaces_rhs(addr);
                             if invoked && !frame.copies.is_empty() && !preserves_variables(name) {
                                 // SPEC-05：调用可能在本轮按键前改写临时下标，原先复制的值不再可信。
                                 frame.copies.clear();

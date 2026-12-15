@@ -215,44 +215,6 @@ impl ScriptProgram {
         }
     }
 
-    /// 将入口文件中单 `$` 开关各次直接赋值开头的十进制整数换为 `value`。
-    /// 支持 Rust 的显式正号，`signed` 指原脚本是否匹配负号。名称无效、引用、复合赋值与导入库保持原样。
-    pub fn replace_entry_local_digits(&mut self, name: &str, value: i32, signed: bool) {
-        if !single_dollar(name) {
-            return;
-        }
-        for pc in 0..self.code.len() {
-            let ins = &self.code[pc];
-            if ins.address[0] + 1 != self.units.len()
-                || !matches!(&ins.op, Op::Set(key) if key == name)
-            {
-                continue;
-            }
-            let Some((_, "=", rhs)) = assignment(&self.signatures[&ins.address]) else {
-                continue;
-            };
-            // SPEC-05/09：原版只替换赋值开头的数字。保留右侧其它计算、非数字赋值及调用帧作用域，
-            // 直接改副本中的常量，避免替换到注释、字符串或同名的导入库变量。
-            // SPEC-05/09：Rust 接受 +1、+ 01 等十进制初值，出洞或切队首后也要改写。
-            // 一元正号不改变数值，仍只替换第一个数字，保留其余运算和原版负号规则。
-            let rhs = rhs.strip_prefix('+').map_or(rhs, str::trim_start);
-            let negative = signed && rhs.starts_with('-');
-            let digits = if negative { &rhs[1..] } else { rhs };
-            let start = pc - ins.phase;
-            if digits.as_bytes().first().is_some_and(u8::is_ascii_digit)
-                && !digits.starts_with("0x")
-                && !digits.starts_with("0X")
-                && let Op::Push(Value::Int(number)) = &mut self.code[start].op
-            {
-                *number = if negative {
-                    value.wrapping_neg()
-                } else {
-                    value
-                };
-            }
-        }
-    }
-
     // SPEC-05/30：入口和库的函数体都有自己的调用栈，不是主流程声明。
     pub(crate) fn in_function(&self, address: &[usize]) -> bool {
         address.len() > 2
@@ -273,220 +235,22 @@ impl ScriptProgram {
         }
     }
 
-    // SPEC-05/09：只核对通向本次调用的短路条件。左子树会先求值，外层右值不能撤回写入。
-    // IF 的首个条件必经，ELIF 可能已被前面的分支跳过，不能假定其中的调用会执行。
-    fn expression_calls(&self, pc: usize, vars: &BTreeMap<(bool, &str), Initial>) -> Option<bool> {
-        let ins = &self.code[pc];
-        let condition = ins.address.len() % 2 == 1;
-        if condition && ins.address.last() != Some(&0) {
-            return None;
-        }
-        let prefix = &self.code[pc - ins.phase..pc];
-        if !prefix.iter().any(|i| matches!(i.op, Op::Branch { .. })) {
-            return Some(true);
-        }
-        if prefix
-            .iter()
-            .chain(
-                self.code[pc + 1..]
-                    .iter()
-                    .take_while(|i| i.address == ins.address),
-            )
-            .any(|i| matches!(i.op, Op::Call(..)))
-        {
-            return None;
-        }
-        // SPEC-05：同一表达式只有一次调用。沿原有语法树回溯，只在调用位于右侧时
-        // 记录左值应有的真假，再从外向内检查；已短路的内层不读取设备或变量。
-        fn call_guards(node: Expr, guards: &mut Vec<(Expr, bool)>) -> bool {
-            match node {
-                Expr::Call(..) => true,
-                Expr::Binary(op, left, right) if matches!(op.as_str(), "and" | "or") => {
-                    if call_guards(*right, guards) {
-                        guards.push((*left, op == "and"));
-                        true
-                    } else {
-                        call_guards(*left, guards)
-                    }
-                }
-                // SPEC-05/09：NOT、比较、数组和下标都先求操作数，不会撤回内部已执行的调用。
-                Expr::Unary(_, value) => call_guards(*value, guards),
-                Expr::Binary(_, left, right) | Expr::Index(left, right) => {
-                    call_guards(*left, guards) || call_guards(*right, guards)
-                }
-                Expr::Array(items) => items.into_iter().any(|item| call_guards(item, guards)),
-                Expr::Slice(value, start, end) => {
-                    call_guards(*value, guards)
-                        || start.is_some_and(|v| call_guards(*v, guards))
-                        || end.is_some_and(|v| call_guards(*v, guards))
-                }
-                Expr::Value(_) | Expr::Read(_) => false,
-            }
-        }
-        let text = self.signatures.get(&ins.address)?;
-        let rhs = if condition {
-            text.as_str()
-        } else {
-            let (_, "=", rhs) = assignment(text)? else {
-                return None;
-            };
-            rhs
-        };
-        let mut guards = Vec::new();
-        if !call_guards(expr::parse(rhs).ok()?, &mut guards) {
-            return None;
-        }
-        for (left, required) in guards.into_iter().rev() {
-            if self
-                .initial_value(left, vars, false, &ins.address, None)?
-                .truth()?
-                != required
-            {
-                return Some(false);
-            }
-        }
-        Some(true)
-    }
-
     // SPEC-05/09：WHILE 的回边在条件前，退出那次也会调用函数。FOR 的计数表达式在回边外。
     fn while_test(&self, site: &Instruction) -> Option<&str> {
         let (kind, test) = head(self.signatures.get(&site.address)?);
         (site.address.len().is_multiple_of(2) && kind == "WHILE").then_some(test)
     }
 
-    // SPEC-05/09：只对每次等量增减同一整数并立即返回它的条件求末值，不实际调用函数。
-    // 循环体内若有相关写入或可能提前跳出，末值不能用于证明本轮或循环后的声明必达。
-    fn while_exit_value(
-        &self,
-        pc: usize,
-        test: &str,
-        write: &Instruction,
-        first: &Initial,
-        relevant: &BTreeSet<usize>,
-        vars: &BTreeMap<(bool, &str), Initial>,
-    ) -> Option<Initial> {
-        let owner = &self.code[pc].address;
-        let mut may_continue = false;
-        let mut once = false;
-        for (site, ins) in self
-            .code
-            .iter()
-            .enumerate()
-            .skip(pc + 1)
-            .take_while(|(_, i)| i.address.starts_with(owner))
-        {
-            if ins.address == *owner {
-                continue;
-            }
-            if relevant.contains(&site) {
-                return None;
-            }
-            if matches!(ins.op, Op::Jump(_)) {
-                match head(&self.signatures[&ins.address]).0.as_str() {
-                    // SPEC-05：直接 BREAK 与条件首次为假均只求值一次，CONTINUE 则会回到条件。
-                    "BREAK" if !may_continue && ins.address.len() == owner.len() + 2 => {
-                        once = true;
-                        break;
-                    }
-                    "BREAK" => return None,
-                    "CONTINUE" => may_continue = true,
-                    _ => {}
-                }
-            }
-        }
-        let mut condition = expr::parse(test).ok()?;
-        // SPEC-05：必经的独立整数常量不会累加。首次后直接退出也只写一次，但条件本身须类型相容。
-        let statement = &self.signatures[&write.address];
-        if once
-            || assignment(statement)
-                .is_some_and(|(_, op, rhs)| op == "=" && rhs.parse::<i32>().is_ok())
-        {
-            self.initial_value(condition, vars, false, owner, None)?;
-            return Some(first.clone());
-        }
-        let Op::Call(name, 0) = &self.code[pc].op else {
-            return None;
-        };
-        let function = self.functions.get(name)?;
-        let Op::Set(key) = &write.op else { return None };
-        let start = function.entry + 1;
-        let set = start + write.phase;
-        if function.returns != "INT"
-            || self.code.get(start)?.address != write.address
-            || !matches!(&self.code.get(set + 1)?.op, Op::Read(k) if k == key)
-            || !matches!(&self.code.get(set + 2)?.op, Op::Return)
-        {
-            return None;
-        }
-        let Initial::Known(Value::Int(first)) = first else {
-            return None;
-        };
-        let step = loop_increment(statement)?;
-        let start = i64::from(*first) - step;
-        i32::try_from(start).ok()?;
-        // SPEC-05：只越过不改变真假与求值次数的外层运算，不能忽略另一侧的调用或设备读数。
-        let mut negated = false;
-        let (op, left, right) = loop {
-            match condition {
-                Expr::Unary(op, value) if op == "not" => {
-                    negated = !negated;
-                    condition = *value;
-                }
-                Expr::Binary(op, left, right) if matches!(op.as_str(), "and" | "or") => {
-                    let Expr::Value(v) = *right else { return None };
-                    if v.truth() != (op == "and") {
-                        return None;
-                    }
-                    condition = *left;
-                }
-                Expr::Binary(op, left, right) if matches!(op.as_str(), "<" | "<=" | ">" | ">=") => {
-                    break (op, *left, *right);
-                }
-                _ => return None,
-            }
-        };
-        // SPEC-05：包装(检查()) 的比较值来自外层，不能用内层的自增推算退出时刻。
-        let (reverse, bound) = match (left, right) {
-            (Expr::Call(f, args), n) if &f == name && args.is_empty() => {
-                (false, integer_literal(n)?)
-            }
-            (n, Expr::Call(f, args)) if &f == name && args.is_empty() => {
-                (true, integer_literal(n)?)
-            }
-            _ => return None,
-        };
-        let increasing = op.starts_with('<') ^ reverse ^ negated;
-        let direction = if increasing { 1 } else { -1 };
-        let distance = (bound - start) * direction + i64::from(op.ends_with('=') ^ negated);
-        if step * direction >= distance {
-            return Some(Initial::Known(Value::Int(*first)));
-        }
-        if step.signum() != direction {
-            return None;
-        }
-        // SPEC-05：含等条件需再跨过一个整数。以 i64 算首次为假的位置，发生 i32 回绕就放弃推算。
-        let calls = (distance + step.abs() - 1) / step.abs();
-        let last = i32::try_from(start + calls * step).ok()?;
-        Some(Initial::Known(Value::Int(last)))
-    }
-
-    // SPEC-05/09/30：函数可改写 $$ 和定义方已有的根变量。只从调用点追踪相关写入，
-    // 不执行函数、不读设备。沿用真实跳转目的地，只保留必经的常量，递归或条件写入视作未知。
-    fn called_writes<'a>(
-        &'a self,
-        name: &'a str,
-        needed: &BTreeSet<(bool, &str)>,
-    ) -> Vec<(&'a Instruction, bool)> {
-        let mut result = Vec::new();
+    // SPEC-05/30：函数可能改写 $$ 或定义方的根变量，调用前复制的下标随之失效。
+    // 沿确定的前向跳转排除未执行的写入，间接调用按定义去重，单 $ 形参只改调用帧。
+    fn may_write_variables(&self, name: &str) -> bool {
         let mut pending = vec![(name, true)];
         let mut seen = BTreeSet::new();
-        let mut repeated = false;
         while let Some((callee, mut direct)) = pending.pop() {
             let Some(function) = self.functions.get(callee) else {
                 continue;
             };
             if !seen.insert(callee) {
-                repeated = true;
                 continue;
             }
             let owner = &self.code[function.entry].address;
@@ -510,839 +274,21 @@ impl ScriptProgram {
                     Op::Jump(to) if direct && *to > pc => skip = *to,
                     Op::LoopTest { .. } | Op::Jump(_) => direct = false,
                     Op::Return if direct => break,
-                    Op::Call(other, _) if self.functions.contains_key(other) => {
-                        // SPEC-05：外层函数内的 WHILE 同样会重访条件，不能把间接写入当成单次。
+                    Op::Call(other, _) => {
+                        // WHILE 条件可能在不同轮次进入不同分支，保守检查间接调用中的写入。
                         pending.push((other.as_str(), direct && self.while_test(ins).is_none()))
                     }
-                    Op::Set(key)
-                        if needed.contains(&self.variable_key(&ins.address, key.as_str())) =>
-                    {
+                    Op::Set(key) => {
                         if single_dollar(key) && function.parameters.iter().any(|(p, _)| p == key) {
                             continue;
                         }
-                        let constant = direct
-                            && !self.code[pc - ins.phase..pc].iter().any(|i| {
-                                matches!(&i.op, Op::Read(k) if k != key)
-                                    || matches!(i.op, Op::Call(..))
-                            });
-                        result.push((ins, constant));
+                        return true;
                     }
                     _ => {}
                 }
             }
         }
-        // 间接调用被去重后不能推断跨函数的写入次序，更不能将递归看成只执行一次。
-        if repeated || (seen.len() > 1 && result.len() > 1) {
-            for (_, constant) in &mut result {
-                *constant = false;
-            }
-        }
-        result
-    }
-
-    // SPEC-05：找出循环内会变的变量。只有必经的常量调用独占所有跨轮依赖，且没有计数器、
-    // 提前跳转或只读写入，才能用第二轮代表余下各轮。其它情况沿用未知值，不能将首轮当作末轮。
-    fn loop_dependencies<'a>(
-        &'a self,
-        owner: &[usize],
-        name: &str,
-        needed: &BTreeSet<(bool, &str)>,
-        relevant: &BTreeSet<usize>,
-    ) -> Option<(BTreeSet<(bool, &'a str)>, bool)> {
-        let mut writes = BTreeSet::new();
-        let mut reset = BTreeSet::new();
-        let mut reads = BTreeSet::new();
-        let mut stable =
-            owner.len() == 2 && loop_counter(head(&self.signatures[owner]).1).is_none();
-        let start = self.positions[&(owner.to_vec(), 0)];
-        for (site, item) in self
-            .code
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take_while(|(_, i)| i.address.starts_with(owner))
-        {
-            if item.address.len() <= owner.len() {
-                continue;
-            }
-            match &item.op {
-                Op::Read(key) => {
-                    reads.insert(self.variable_key(&item.address, key.as_str()));
-                }
-                Op::Set(key) => {
-                    let binding = self.variable_key(&item.address, key.as_str());
-                    stable &= !key.starts_with('_') && key != name && !reset.contains(&binding);
-                    writes.insert(binding);
-                }
-                // SPEC-05：只把必经的独立常量写入视作稳定；条件调用、复合赋值和提前跳转须保留未知值。
-                Op::Call(f, _) => {
-                    for (write, constant) in self.called_writes(f, needed) {
-                        let (key, op, rhs) = assignment(&self.signatures[&write.address])?;
-                        let binding = self.variable_key(&write.address, key);
-                        stable &= relevant.contains(&site)
-                            && constant
-                            && item.address.len() == owner.len() + 2
-                            && item.phase == 0
-                            && op == "="
-                            && rhs.parse::<i32>().is_ok()
-                            && key.starts_with("$$")
-                            && !writes.contains(&binding);
-                        reset.insert(binding);
-                        writes.insert(binding);
-                    }
-                }
-                Op::LoopInit(_) | Op::Jump(_) if item.address.len() % 2 == 0 => stable = false,
-                _ => {}
-            }
-        }
-        stable &= !reset.is_empty() && reads.intersection(&writes).all(|key| reset.contains(key));
-        Some((writes, stable))
-    }
-
-    /// 查询入口主流程中能接收整数覆盖的 `_` 参数或单 `$` 局部初值，返回去注释后的原始表达式。
-    /// 不执行脚本或读设备。缺声明、无法确认声明必达、只读参数重复写入或初值类型不符均返回 `None`。
-    pub fn integer_initializer(&self, name: &str) -> Option<&str> {
-        self.integer_initializer_with_inputs(name, &[])
-    }
-
-    /// 按任务实际可能改写的其他入口整数名 `inputs` 复核声明。返回原始右值，不修改程序。
-    /// 若只有某个默认值才能到达该声明，运行副本不能保证注入，返回 `None`。
-    pub fn integer_initializer_with_inputs(&self, name: &str, inputs: &[&str]) -> Option<&str> {
-        if !name.starts_with(['_', '$']) || name.starts_with("$$") {
-            return None;
-        }
-        // SPEC-05/09：从编译后的赋值反查初值依赖，只检查相关声明，不探跑按键、循环或函数体。
-        let mut needed = BTreeSet::from([(false, name)]);
-        let mut guards = BTreeSet::new();
-        let mut assignments = Vec::new();
-        let mut calls = BTreeMap::new();
-        for (pc, ins) in self.code.iter().enumerate().rev() {
-            // SPEC-05/09：沿循环回边补齐条件和赋值右侧的传递依赖。比如第二轮才执行 h=g，
-            // 必须先知道首轮末尾改写的 g 也有关，不能用循环前的值误放缺失或重复的声明。
-            if let Op::Jump(start) = ins.op
-                && start < pc
-                && !self.in_function(&ins.address)
-            {
-                let body = &self.code[start..pc];
-                loop {
-                    let before = needed.len();
-                    // SPEC-05：CONTINUE 也可能受上轮末值控制。只追踪能跳过相关写入的跳转。
-                    let mut next_write = pc;
-                    for (offset, item) in body.iter().enumerate().rev() {
-                        let related = match &item.op {
-                            Op::Set(key)
-                                if needed
-                                    .contains(&self.variable_key(&item.address, key.as_str())) =>
-                            {
-                                next_write = start + offset;
-                                true
-                            }
-                            Op::Jump(to) => next_write < *to && next_write < pc,
-                            _ => false,
-                        };
-                        if related {
-                            for depth in (ins.address.len() + 2..=item.address.len()).step_by(2) {
-                                guards.insert(&item.address[..depth]);
-                            }
-                        }
-                    }
-                    for item in body {
-                        if let Op::Read(key) = &item.op
-                            && guards.contains(&item.address[..item.address.len() / 2 * 2])
-                        {
-                            needed.insert(self.variable_key(&item.address, key.as_str()));
-                        }
-                    }
-                    if before == needed.len() {
-                        break;
-                    }
-                }
-            }
-            // SPEC-05：影响初值的条件也可能读取前面的变量。IF 的条件比语句地址多一级，
-            // WHILE / FOR 直接使用语句地址。只追踪包围相关赋值的条件，忽略后续无关动作。
-            if let Op::Read(key) = &ins.op {
-                let owner = &ins.address[..ins.address.len() / 2 * 2];
-                if guards.contains(owner) {
-                    needed.insert(self.variable_key(&ins.address, key.as_str()));
-                }
-            }
-            if !matches!(ins.op, Op::Set(_) | Op::Call(..) | Op::Jump(_))
-                || self.in_function(&ins.address)
-            {
-                continue;
-            }
-            match &ins.op {
-                Op::Set(key) if needed.contains(&self.variable_key(&ins.address, key.as_str())) => {
-                }
-                Op::Call(callee, _) if self.functions.contains_key(callee) => {
-                    // SPEC-05/09/31：运行前已替换的右值、被短路的调用不会改变声明条件。
-                    if (ins.address.len() % 2 == 0
-                        && ins.address[0] + 1 == self.units.len()
-                        && assignment(&self.signatures[&ins.address]).is_some_and(|(k, op, _)| {
-                            op == "=" && k.starts_with('_') && (k == name || inputs.contains(&k))
-                        }))
-                        || (pc - ins.phase..pc).any(|i| {
-                            matches!(self.code[i].op, Op::Branch { target, .. } if target > pc)
-                                && self.literal_branch(i) == Some(true)
-                        })
-                    {
-                        continue;
-                    }
-                    let writes = self.called_writes(callee, &needed);
-                    if writes.is_empty() {
-                        continue;
-                    }
-                    calls.insert(pc, writes);
-                }
-                // SPEC-05：只追踪能跳过相关赋值的 BREAK / CONTINUE。跳转目的地沿用编译器的
-                // 多层循环地址，不把表达式短路或 IF 自己的跳转当作提前结束。
-                Op::Jump(to)
-                    if *to > pc
-                        && assignments.last().is_some_and(|(next, _, _)| next < to)
-                        && self.signatures.get(&ins.address).is_some_and(|s| {
-                            matches!(head(s).0.as_str(), "BREAK" | "CONTINUE")
-                        }) => {}
-                _ => continue,
-            }
-            for depth in (2..ins.address.len() / 2 * 2).step_by(2) {
-                guards.insert(&ins.address[..depth]);
-            }
-            let reads = self
-                .code
-                .get(pc.checked_sub(ins.phase)?..pc)?
-                .iter()
-                .filter_map(|input| match &input.op {
-                    Op::Read(key) => Some(self.variable_key(&input.address, key.as_str())),
-                    _ => None,
-                });
-            needed.extend(reads.clone());
-            assignments.push((pc, ins, reads));
-        }
-        // SPEC-05：循环计数和日志变量不消耗参数写入次数。只保留反查到的声明及其依赖，
-        // 跳转仍按实际顺序单独处理，声明后的 BREAK 也能阻止下一轮再次写入。
-        let relevant = assignments.iter().map(|(pc, _, _)| *pc).collect();
-        let mut vars: BTreeMap<_, Initial> = BTreeMap::new();
-        let mut choices = BTreeMap::new();
-        let mut loop_writes = BTreeMap::new();
-        let mut earlier_reads = BTreeMap::<&[usize], BTreeSet<_>>::new();
-        let mut counters: Vec<(&[usize], _, _)> = Vec::new();
-        let mut initializer = None;
-        let (mut skip_until, mut uncertain_until) = (0, 0);
-        let mut left = assignments.len();
-        let mut repeat: Option<(&[usize], usize, std::vec::IntoIter<LoopPass>)> = None;
-        'assignment: while left > 0 || repeat.is_some() {
-            // SPEC-05：只在控制条件或条件变量可能变化的轮次重新选择 IF。上一轮的 CONTINUE
-            // 只能跳至本轮末尾，不得越过下一轮。计数器出循环时仍由外层绑定恢复。
-            if let Some((owner, first, passes)) = repeat.as_mut()
-                && (left == 0 || !assignments[left - 1].1.address.starts_with(owner))
-            {
-                if let Some(pass) = passes.next() {
-                    choices.retain(|scope: &&[usize], _| {
-                        *scope == *owner || !scope.starts_with(owner)
-                    });
-                    if let Some((_, binding, _)) =
-                        counters.iter().find(|(scope, _, _)| scope == owner)
-                    {
-                        vars.insert(*binding, Initial::Known(Value::Int(pass.index)));
-                    }
-                    // SPEC-05：分段省略的轮次也更新开关。与只读计数器不同，它的末值要留在循环外。
-                    if let Some((key, value)) = pass.gate {
-                        vars.insert(
-                            self.variable_key(owner, key),
-                            Initial::Known(Value::Int(value)),
-                        );
-                    }
-                    skip_until = 0;
-                    left = *first;
-                } else {
-                    repeat = None;
-                    if left == 0 {
-                        break;
-                    }
-                }
-            }
-            left -= 1;
-            let (pc, ins, reads) = assignments[left].clone();
-            if pc < skip_until {
-                continue;
-            }
-            // SPEC-05/30：沿语句地址进出 FOR 作用域。NEXT、BREAK（含多层）后都恢复同侧外层变量，
-            // 不把循环里的计数值带到下一条声明，也不拿外层旧值当循环中的下标或分母。
-            while let Some(&(owner, _, _)) = counters.last() {
-                if ins.address.starts_with(owner) {
-                    break;
-                }
-                let (_, binding, previous) = counters.pop()?;
-                if let Some(old) = previous {
-                    vars.insert(binding, old);
-                } else {
-                    vars.remove(&binding);
-                }
-            }
-            let mut certain = pc >= uncertain_until;
-            let mut repeated: Option<&[usize]> = None;
-            for depth in (2..ins.address.len() / 2 * 2).step_by(2) {
-                let owner = &ins.address[..depth];
-                // SPEC-05：分支一旦选定，内部即使改写了条件变量也不能再进入同层 ELSE。
-                let choice = choices.entry(owner).or_insert_with(|| {
-                    let choice = self.initial_branch(
-                        owner,
-                        &vars,
-                        repeated.and_then(|outer| loop_writes.get(outer)),
-                        &relevant,
-                    )?;
-                    let choice = if let InitialBranch::Passes(indices) = choice {
-                        let mut passes = indices.into_iter();
-                        let first = passes.next()?.index;
-                        repeat = Some((owner, left + 1, passes));
-                        InitialBranch::Single(first)
-                    } else {
-                        choice
-                    };
-                    // SPEC-05：多轮条件可能读到上一轮末尾的赋值。只在条件读到这些变量时丢弃
-                    // 常量推断，不改外部实际值，避免 CONTINUE 跳过的赋值仍能改变循环后的分母。
-                    if matches!(choice, InitialBranch::Repeated) && repeated.is_none() {
-                        let (writes, stable) =
-                            self.loop_dependencies(owner, name, &needed, &relevant)?;
-                        if stable {
-                            repeat = Some((owner, left + 1, vec![LoopPass::default()].into_iter()));
-                            return Some(InitialBranch::Single(0));
-                        }
-                        loop_writes.insert(owner, writes);
-                    }
-                    let (kind, test) = head(&self.signatures[owner]);
-                    if kind == "FOR"
-                        && let Some((key, _)) = loop_counter(test)
-                    {
-                        let binding = self.variable_key(owner, key);
-                        let value = match choice {
-                            InitialBranch::Single(first) => Initial::Known(Value::Int(first)),
-                            _ => Initial::DynamicInt,
-                        };
-                        counters.push((owner, binding, vars.insert(binding, value)));
-                    }
-                    Some(choice)
-                });
-                match choice.as_ref()? {
-                    InitialBranch::Selected(arm) if *arm == ins.address[depth] => {}
-                    InitialBranch::Single(_) => {}
-                    InitialBranch::Repeated => {
-                        repeated.get_or_insert(owner);
-                    }
-                    InitialBranch::Dynamic => certain = false,
-                    _ => continue 'assignment,
-                }
-            }
-            if let Op::Jump(to) = ins.op {
-                if certain {
-                    skip_until = to;
-                } else {
-                    uncertain_until = uncertain_until.max(to);
-                }
-                continue;
-            }
-            if let Some(writes) = calls.get(&pc) {
-                // SPEC-05/09：调用正常返回也可能使唯一声明被跳过。只在无条件调用时传播确定值，
-                // 短路、跳转或动态实参不能沿用调用前的真值。单 $ 的局部写入不能新建入口变量。
-                let direct = if certain && repeated.is_none() {
-                    match self.expression_calls(pc, &vars) {
-                        Some(false) => continue,
-                        Some(true) => true,
-                        None => false,
-                    }
-                } else {
-                    false
-                };
-                // SPEC-05/09：IF 先读取左值再调用。函数可改变后续条件，却不能用新值
-                // 重选当前分支，尤其不能将返回值未知的调用当成必然进入声明的依据。
-                if direct && ins.address.len() % 2 == 1 {
-                    let owner = &ins.address[..ins.address.len() - 1];
-                    choices
-                        .entry(owner)
-                        .or_insert_with(|| self.initial_branch(owner, &vars, None, &relevant));
-                }
-                for (write, constant) in writes {
-                    let (key, op, rhs) = assignment(&self.signatures[&write.address])?;
-                    let binding = self.variable_key(&write.address, key);
-                    let old = vars.get(&binding).cloned();
-                    if !key.starts_with("$$")
-                        && old.is_none()
-                        && !self.import_globals.contains(&(binding.0, key.to_owned()))
-                    {
-                        continue;
-                    }
-                    if key.starts_with('_') {
-                        return None;
-                    }
-                    // SPEC-05/09：同一右值里调用前读到的变量已经入栈，不能用函数刚写的新值
-                    // 重算左侧短路条件来证明后续声明必达。其它语句仍然使用调用后的值。
-                    if direct && ins.address.len() % 2 == 0 && reads.clone().any(|k| k == binding) {
-                        earlier_reads
-                            .entry(&ins.address)
-                            .or_default()
-                            .insert(binding);
-                    }
-                    // SPEC-09/30：即使值会在换队首时改写，根变量的类型仍不能由函数改变。
-                    // 动态路径只保留已知类型，不能让默认的开关数值决定另一项声明是否可达。
-                    let overridden = !binding.0 && (key == name || inputs.contains(&key));
-                    let mut value = if direct && *constant {
-                        let value = self.initial_value(
-                            expr::parse(rhs).ok()?,
-                            &vars,
-                            false,
-                            &write.address,
-                            None,
-                        )?;
-                        if op != "=" {
-                            old.clone()
-                                .unwrap_or(Initial::Known(Value::Int(0)))
-                                .binary(op.trim_end_matches('='), value, false)?
-                        } else {
-                            value
-                        }
-                    } else {
-                        old.clone().map_or(Initial::DynamicInt, Initial::shape)
-                    };
-                    if old.is_some_and(|prior| !prior.same_type(&value)) {
-                        return None;
-                    }
-                    // SPEC-05/09：只有可证明的条件终值才可决定后续分支。其他循环仅保留类型，
-                    // 不用首轮代替离开循环的那一轮，也不影响后续确实执行的独立覆盖。
-                    if direct
-                        && *constant
-                        && let Some(test) = self.while_test(ins)
-                    {
-                        value = self
-                            .while_exit_value(pc, test, write, &value, &relevant, &vars)
-                            .unwrap_or_else(|| value.shape());
-                    }
-                    if overridden {
-                        value = value.shape();
-                    }
-                    vars.insert(binding, value);
-                }
-                continue;
-            }
-            let (key, op, rhs) = assignment(self.signatures.get(&ins.address)?)?;
-            // SPEC-05/09：入口只覆盖自身开关，库内单 $ 仍可独立参与共享参数的初值计算。
-            let binding = self.variable_key(&ins.address, key);
-            if counters.iter().any(|(_, counter, _)| *counter == binding) {
-                // SPEC-30：运行时的循环计数变量只读，不能用来接收自动化参数。
-                return None;
-            }
-            // SPEC-05：反复赋同一个常量或复制外部不变的值，循环后仍确定。循环内改写过的变量
-            // 不能用第一轮代替末轮，且反复执行的只读赋值本身就会失败。
-            if let Some(owner) = repeated {
-                if key.starts_with('_') {
-                    return None;
-                }
-                certain &= op == "=" && reads.clone().all(|key| !loop_writes[owner].contains(&key));
-            }
-            // SPEC-05：直接常量仍复用真实运算，反复组合既有集合时保留下标与长度而不展开。
-            let materialize = binding == (false, name)
-                || reads
-                    .filter(|read| {
-                        matches!(
-                            vars.get(read),
-                            Some(Initial::Known(Value::Array(_) | Value::Text(_)))
-                        )
-                    })
-                    .nth(1)
-                    .is_none();
-            let changed = earlier_reads.remove(ins.address.as_slice());
-            let mut value = self.initial_value(
-                expr::parse(rhs).ok()?,
-                &vars,
-                materialize,
-                &ins.address,
-                changed.as_ref(),
-            )?;
-            if op != "=" {
-                let mut previous = vars
-                    .get(&binding)
-                    .cloned()
-                    .unwrap_or(Initial::Known(Value::Int(0)));
-                if changed.is_some_and(|keys| keys.contains(&binding)) {
-                    previous = previous.shape();
-                }
-                value = previous.binary(op.trim_end_matches('='), value, materialize)?;
-            }
-            if let Some(old) = vars.get(&binding)
-                && (key.starts_with('_') || !value.same_type(old))
-            {
-                // SPEC-05/09：只读参数在分支中再次赋值也可能终止任务。单 `$` 开关允许后续同型写入。
-                return None;
-            }
-            if binding == (false, name) {
-                if !value.integer() {
-                    return None;
-                }
-                if initializer.is_none() {
-                    // SPEC-05/09：未确定会执行的分支不能作为唯一声明，导入库也不能先消耗初值。
-                    if !certain || ins.address[0] + 1 != self.units.len() || op != "=" {
-                        return None;
-                    }
-                    initializer = Some(rhs);
-                }
-            }
-            // SPEC-05：动态条件中的写入不一定发生，注入值也未在启动时确定。不能拿某条路径的
-            // 常量或未覆盖的原值替代真实运行值，尤其不能据此拒绝合法的除数或数组下标。
-            if !certain || binding == (false, name) || (!binding.0 && inputs.contains(&key)) {
-                value = value.shape();
-            }
-            vars.insert(binding, value);
-        }
-        initializer
-    }
-
-    // SPEC-05：按只读计数器或每轮等量增减的开关与常量的比较边界分段。
-    // 无法证明变化规律时交给原有的依赖检查，不按循环长度展开脚本。
-    fn write_passes(
-        &self,
-        owner: &[usize],
-        bounds: Option<[i64; 3]>,
-        relevant: &BTreeSet<usize>,
-        vars: &BTreeMap<(bool, &str), Initial>,
-    ) -> Option<InitialBranch<'_>> {
-        let counter = bounds
-            .and_then(|_| loop_counter(head(&self.signatures[owner]).1))
-            .map(|(key, _)| key);
-        let [first, last, step] = bounds.unwrap_or([0, 0, 1]);
-        let count = (last - first) / step + 1;
-        let mut cuts = BTreeSet::from([0, count]);
-        let start = self.positions[&(owner.to_vec(), 0)];
-        let body = self
-            .code
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take_while(|(_, ins)| ins.address.starts_with(owner));
-        let mut actions = Vec::new();
-        let mut guards = BTreeSet::new();
-        for (pc, ins) in body.clone() {
-            if ins.address.len() > owner.len()
-                && (relevant.contains(&pc)
-                    || matches!(ins.op, Op::Jump(to) if self.code[to].address == owner))
-            {
-                actions.push(ins);
-                for depth in (owner.len() + 2..ins.address.len()).step_by(2) {
-                    guards.insert(&ins.address[..depth]);
-                }
-            }
-        }
-        let simple = owner.len() == 2
-            && bounds.is_some()
-            && guards
-                .iter()
-                .all(|guard| head(&self.signatures[*guard]).0 == "IF");
-        // SPEC-05/09：若现有分段检查的三轮（首次、跨轮、重复写）已覆盖全程，就按每轮
-        // 实际值选择分支，不要求反馈变量单调。提前退出仍须按跳转目的地单独判定。
-        if simple
-            && count <= 3
-            && actions.iter().all(|ins| {
-                matches!(ins.op, Op::Set(_))
-                    || (matches!(ins.op, Op::Jump(_))
-                        && head(&self.signatures[&ins.address]).0 == "CONTINUE")
-            })
-        {
-            return Some(InitialBranch::Passes(
-                (0..count)
-                    .map(|at| LoopPass {
-                        index: (first + step * at) as i32,
-                        gate: None,
-                    })
-                    .collect(),
-            ));
-        }
-        // SPEC-05：除常量赋值外，只推导一个每轮必经、且没有其它写入的等差变量。
-        // 同名计数器只读。跳过更新或发生整数回绕后，比较边界不再能按等差数列计算。
-        let mut updates = actions.iter().copied().filter(|ins| match ins.op {
-            Op::Jump(_) => false,
-            Op::Set(_) => !assignment(&self.signatures[&ins.address])
-                .is_some_and(|(_, op, rhs)| op == "=" && rhs.parse::<i32>().is_ok()),
-            _ => true,
-        });
-        let update = updates.next();
-        let gate = update.and_then(|ins| {
-            let Op::Set(key) = &ins.op else { return None };
-            if updates.next().is_some()
-                || !key.starts_with('$')
-                || Some(key.as_str()) == counter
-                || ins.address.len() != owner.len() + 2
-                || actions.iter().any(|other| match &other.op {
-                    Op::Set(k) => k == key && other.address != ins.address,
-                    Op::Jump(_) if other.address < ins.address => {
-                        head(&self.signatures[&other.address]).0 == "CONTINUE"
-                    }
-                    _ => false,
-                })
-            {
-                return None;
-            }
-            let binding = self.variable_key(owner, key.as_str());
-            let Initial::Known(Value::Int(value)) = vars.get(&binding)? else {
-                return None;
-            };
-            let initial = i64::from(*value);
-            let delta = loop_increment(&self.signatures[&ins.address])?;
-            i32::try_from(initial.checked_add(delta.checked_mul(count)?)?).ok()?;
-            Some((key.as_str(), initial, delta, &ins.address))
-        });
-        // SPEC-05：长区间内，若右值只读取不变的入口值或无条件覆盖的常量，第二轮起复制值
-        // 就已稳定。计数器、反馈链和可被跳过的覆盖不具备此性质，不能按前三轮外推。
-        let stable_copies = || {
-            let mut sources = BTreeSet::new();
-            let mut changing = BTreeSet::new();
-            for ins in &actions {
-                let Op::Set(key) = &ins.op else { return false };
-                let Some((_, "=", rhs)) = assignment(&self.signatures[&ins.address]) else {
-                    return false;
-                };
-                if rhs.parse::<i32>().is_err() {
-                    let Ok(Expr::Read(source)) = expr::parse(rhs) else {
-                        return false;
-                    };
-                    sources.insert(source);
-                } else if ins.address.len() == owner.len() + 2 {
-                    continue;
-                }
-                changing.insert(key.as_str());
-            }
-            sources
-                .iter()
-                .all(|s| Some(s.as_str()) != counter && !changing.contains(s.as_str()))
-        };
-        let copied = simple && update.is_some() && gate.is_none() && stable_copies();
-        let fixed = simple && (update.is_none() || gate.is_some() || copied);
-        let gate = gate.filter(|_| fixed);
-        if gate.is_some() {
-            cuts.insert(count - 1);
-        }
-        let condition_keys: BTreeSet<_> = body
-            .clone()
-            .filter_map(|(_, ins)| match &ins.op {
-                Op::Read(key)
-                    if ins.address.len() % 2 == 1
-                        && guards.contains(&ins.address[..ins.address.len() - 1]) =>
-                {
-                    Some(key)
-                }
-                _ => None,
-            })
-            .collect();
-        for (_, ins) in body {
-            match &ins.op {
-                // SPEC-05：只为控制相关写入或跳转的 IF、ELIF 分段，忽略单独更新统计的分支。
-                Op::Branch { .. }
-                    if ins.address.len() % 2 == 1
-                        && guards.contains(&ins.address[..ins.address.len() - 1]) =>
-                {
-                    let (key, value) = match expr::parse(self.signatures.get(&ins.address)?).ok()? {
-                        Expr::Value(_) => continue,
-                        Expr::Read(key) => (key, 0),
-                        Expr::Binary(op, a, b)
-                            if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") =>
-                        {
-                            match (*a, *b) {
-                                // SPEC-05/09：只有计数器或等差开关在变，另一侧须是已知且全程不变的整数。
-                                // 不用空环境求值。计数器遮蔽、调用、跳转或注入值都不能拿旧值推算分界。
-                                (Expr::Read(a), Expr::Read(b)) if fixed => {
-                                    let advances = |k: &str| {
-                                        counter == Some(k) || gate.is_some_and(|g| g.0 == k)
-                                    };
-                                    let (key, bound) = if advances(&a) { (a, b) } else { (b, a) };
-                                    let invariant = actions.iter().all(
-                                        |action| matches!(&action.op, Op::Set(k) if k != &bound),
-                                    );
-                                    if !advances(&key) || advances(&bound) || !invariant {
-                                        return None;
-                                    }
-                                    let Initial::Known(Value::Int(value)) =
-                                        vars.get(&self.variable_key(owner, bound.as_str()))?
-                                    else {
-                                        return None;
-                                    };
-                                    (key, i64::from(*value))
-                                }
-                                (Expr::Read(key), other) | (other, Expr::Read(key)) => {
-                                    (key, integer_literal(other)?)
-                                }
-                                _ => return None,
-                            }
-                        }
-                        _ => return None,
-                    };
-                    // SPEC-05：比较位于增减之后就要用本轮新值。其余开关可决定循环外
-                    // 使用的常量，但不能回写循环条件，否则第二轮不代表后续各轮。
-                    let at = if Some(key.as_str()) == counter {
-                        (value - first) / step
-                    } else if let Some((_, initial, delta, site)) = gate.filter(|g| g.0 == key) {
-                        (value - initial) / delta - i64::from(ins.address > *site)
-                    } else {
-                        if fixed
-                            && actions.iter().all(|action| {
-                                !action
-                                    .address
-                                    .starts_with(&ins.address[..ins.address.len() - 1])
-                                    || matches!(&action.op, Op::Set(key) if key.starts_with('_') || !condition_keys.contains(key))
-                            })
-                        {
-                            continue;
-                        }
-                        return None;
-                    };
-                    // 与终点一样先在 i64 中算轮次。分界值不一定命中，前后两侧也要分别检查。
-                    cuts.extend([at, at + 1].into_iter().filter(|k| (0..count).contains(k)));
-                }
-                _ => {}
-            }
-        }
-        // SPEC-05：分段内计数器和等差开关的比较结果不变。常量在下一轮可见，再经一次
-        // 复制则可能到第三轮才读到，必须再检查一轮以排除重复声明。等差开关另保留末轮。
-        let pass = |at| LoopPass {
-            index: (first + step * at) as i32,
-            gate: gate.map(|(key, initial, delta, _)| (key, (initial + delta * at) as i32)),
-        };
-        let mut passes = Vec::new();
-        let mut only = None;
-        let mut cuts = cuts.into_iter().peekable();
-        while let Some(at) = cuts.next()
-            && let Some(&end) = cuts.peek()
-        {
-            let current = pass(at).index;
-            let mut inputs = BTreeMap::new();
-            if let Some(key) = counter {
-                inputs.insert(
-                    self.variable_key(owner, key),
-                    Initial::Known(Value::Int(current)),
-                );
-            }
-            if fixed {
-                passes.push(pass(at));
-            }
-            let mut writes = false;
-            'action: for ins in &actions {
-                if fixed && !matches!(ins.op, Op::Jump(_)) {
-                    continue;
-                }
-                if let Some((key, initial, delta, site)) = gate {
-                    let value = initial + delta * (at + i64::from(ins.address > *site));
-                    inputs.insert(
-                        self.variable_key(owner, key),
-                        Initial::Known(Value::Int(value as i32)),
-                    );
-                }
-                for depth in (owner.len() + 2..ins.address.len()).step_by(2) {
-                    let guard = &ins.address[..depth];
-                    if head(&self.signatures[guard]).0 != "IF" {
-                        return None;
-                    }
-                    match self.initial_branch(guard, &inputs, None, relevant)? {
-                        InitialBranch::Selected(arm) if arm == ins.address[depth] => {}
-                        InitialBranch::Selected(_) | InitialBranch::Skipped => continue 'action,
-                        _ => return None,
-                    }
-                }
-                if matches!(ins.op, Op::Jump(_)) {
-                    match head(&self.signatures[&ins.address]).0.as_str() {
-                        "BREAK" if fixed => {
-                            return Some(InitialBranch::Passes(passes));
-                        }
-                        "BREAK" => return only.map(InitialBranch::Single),
-                        "CONTINUE" => break,
-                        _ => return None,
-                    }
-                }
-                if !writes {
-                    if only.is_some() {
-                        return None;
-                    }
-                    only = Some(current);
-                    writes = true;
-                }
-            }
-            if fixed {
-                passes.extend((at + 1..end).take(2 + usize::from(copied)).map(pass));
-            }
-            if writes && (bounds.is_none() || end - at > 1) {
-                return None;
-            }
-        }
-        if fixed {
-            Some(InitialBranch::Passes(passes))
-        } else {
-            only.map(InitialBranch::Single)
-        }
-    }
-
-    // SPEC-05：按编译器的分支地址选择真正会运行的赋值。只解释纯条件，不执行脚本来试探设备，
-    // 也不逐次展开可能无限次的循环。已知空循环不产生写入，多次循环的最终值留给执行器。
-    fn initial_branch(
-        &self,
-        owner: &[usize],
-        vars: &BTreeMap<(bool, &str), Initial>,
-        changing: Option<&BTreeSet<(bool, &str)>>,
-        relevant: &BTreeSet<usize>,
-    ) -> Option<InitialBranch<'_>> {
-        use InitialBranch::{Dynamic, Repeated, Selected, Single, Skipped};
-        let evaluate =
-            |text: &str| self.initial_value(expr::parse(text).ok()?, vars, true, owner, changing);
-        let (kind, test) = head(&self.signatures[owner]);
-        Some(match kind.as_str() {
-            "IF" => {
-                // 与 conditional 的布局相同，偶数是条件，紧跟的奇数是该段正文。
-                let mut gate = 0;
-                while let Some(text) = self.signatures.get(&child(owner, gate)) {
-                    if text == "ELSE" {
-                        return Some(Selected(gate + 1));
-                    }
-                    match evaluate(text)?.truth() {
-                        Some(true) => return Some(Selected(gate + 1)),
-                        Some(false) => gate += 2,
-                        None => return Some(Dynamic),
-                    }
-                }
-                Skipped
-            }
-            // SPEC-05：先确认实际进入循环。空范围、未知条件即使有 BREAK 也不能证明声明执行过。
-            "WHILE" => match evaluate(test)?.truth() {
-                Some(false) => Skipped,
-                Some(true) => self
-                    .write_passes(owner, None, relevant, vars)
-                    .unwrap_or(Dynamic),
-                _ => Dynamic,
-            },
-            "FOR" if test.is_empty() => self
-                .write_passes(owner, None, relevant, vars)
-                .unwrap_or(Dynamic),
-            "FOR" => {
-                // SPEC-05：与 LoopTest 一样包含终点，支持负步长。多次循环只检查条件分界。
-                let (first, last, step) =
-                    loop_range(test).map_or(("1", test, "1"), |(_, values)| values);
-                let mut bounds = [0_i64; 3];
-                for (slot, value) in bounds.iter_mut().zip([first, last, step]) {
-                    *slot = match evaluate(value)? {
-                        Initial::Known(Value::Int(n)) => i64::from(n),
-                        Initial::DynamicInt => return Some(Dynamic),
-                        _ => return None,
-                    };
-                }
-                let [first, last, step] = bounds;
-                if step == 0 {
-                    return None;
-                }
-                let within = |v| if step > 0 { v <= last } else { v >= last };
-                if !within(first) {
-                    Skipped
-                } else if within(first + step) {
-                    self.write_passes(owner, Some(bounds), relevant, vars)
-                        .unwrap_or(Repeated)
-                } else {
-                    Single(first as i32)
-                }
-            }
-            _ => Dynamic,
-        })
+        false
     }
 
     // SPEC-05：沿用 ECS 表达式树和运行时的纯运算。动态整数只检查类型，不伪造时间或标签分值。
@@ -1352,10 +298,9 @@ impl ScriptProgram {
         vars: &BTreeMap<(bool, &str), Initial>,
         materialize: bool,
         address: &[usize],
-        changing: Option<&BTreeSet<(bool, &str)>>,
     ) -> Option<Initial> {
         use Initial::{Array, DynamicBool, DynamicDouble, DynamicInt, Known, Text};
-        let evaluate = |e| self.initial_value(e, vars, materialize, address, changing);
+        let evaluate = |e| self.initial_value(e, vars, materialize, address);
         Some(match expr {
             Expr::Value(v) => Known(v),
             Expr::Read(key) if key.starts_with('@') || key.eq_ignore_ascii_case("$$TIME") => {
@@ -1363,12 +308,7 @@ impl ScriptProgram {
             }
             Expr::Read(key) => {
                 let binding = self.variable_key(address, key.as_str());
-                let value = vars.get(&binding).cloned().unwrap_or(Known(Value::Int(0)));
-                if changing.is_some_and(|set| set.contains(&binding)) {
-                    value.shape()
-                } else {
-                    value
-                }
+                vars.get(&binding).cloned().unwrap_or(Known(Value::Int(0)))
             }
             Expr::Unary(op, value) => match evaluate(*value)? {
                 Known(v) => Known(expr::unary(&op, v).ok()?),
@@ -1457,22 +397,6 @@ impl ScriptProgram {
             }
         })
     }
-}
-
-// SPEC-05：恢复被分段省略的轮次时，计数器和可变开关要各自恢复到当前轮初值。
-#[derive(Default)]
-struct LoopPass<'a> {
-    index: i32,
-    gate: Option<(&'a str, i32)>,
-}
-
-enum InitialBranch<'a> {
-    Passes(Vec<LoopPass<'a>>),
-    Selected(usize),
-    Single(i32),
-    Repeated,
-    Skipped,
-    Dynamic,
 }
 
 #[derive(Clone)]
@@ -2635,7 +1559,7 @@ fn assignment(text: &str) -> Option<(&str, &str, &str)> {
     Some((name, op, rest[op.len()..].trim()))
 }
 
-// SPEC-05：比较分界和每轮增量只认带符号的整数字面量，不能把未知变量当作零。
+// SPEC-05：计数器的比较分界只认带符号的整数字面量，不能把未知变量当作零。
 fn integer_literal(value: Expr) -> Option<i64> {
     match value {
         Expr::Value(Value::Int(n)) => Some(i64::from(n)),
@@ -2647,25 +1571,7 @@ fn integer_literal(value: Expr) -> Option<i64> {
     }
 }
 
-// SPEC-05：同一变量的直接增减与展开赋值等价；其它表达式不按等差更新推断。
-fn loop_increment(text: &str) -> Option<i64> {
-    let (key, op, rhs) = assignment(text)?;
-    let delta = match (op, expr::parse(rhs).ok()?) {
-        ("+=", value) => integer_literal(value)?,
-        ("-=", value) => -integer_literal(value)?,
-        ("=", Expr::Binary(op, left, right)) => match (*left, *right) {
-            (Expr::Read(name), value) if name == key && op == "-" => -integer_literal(value)?,
-            (Expr::Read(name), value) | (value, Expr::Read(name)) if name == key && op == "+" => {
-                integer_literal(value)?
-            }
-            _ => return None,
-        },
-        _ => return None,
-    };
-    (delta != 0).then_some(delta)
-}
-
-// SPEC-05：预检与编译共用范围语法，保留缺 TO 时的原行错误。
+// SPEC-05：先识别计数器，缺 TO 时由循环编译器在原行报错。
 fn loop_counter(condition: &str) -> Option<(&str, &str)> {
     let (var, range) = condition.split_once('=')?;
     let var = var.trim();
@@ -2702,8 +1608,8 @@ fn valid_type(name: &str, allow_void: bool) -> bool {
 }
 
 #[test]
-fn integer_preflight_checks_known_indices_after_concatenation() {
-    // SPEC-05/09：最小反例是 $a=[1]、$b=$a+$a、_目标帧数=$b[2]。缓存中间结果不能改变边界。
+fn spec05_index_expressions_are_never_fixed_integers() {
+    // SPEC-05/09：$a=[1]、$b=$a+$a、_目标帧数=$b[2] 和下标有效的写法都属于表达式。
     for n in 1..=3 {
         let values = vec!["1"; n].join(",");
         for (setup, array) in [
@@ -2716,18 +1622,15 @@ fn integer_preflight_checks_known_indices_after_concatenation() {
             for i in -1..=len + 1 {
                 let text = format!("$a=[{values}]\n{setup}\n_目标帧数={array}[{i}]");
                 let program = compile_text("入口.ecs", &text).unwrap();
-                assert_eq!(
-                    program.integer_initializer("_目标帧数").is_some(),
-                    (0..len).contains(&i),
-                    "{text}"
-                );
+                let write = program.assignments("_目标帧数").next().unwrap();
+                assert_eq!(write.fixed_integer(), None, "{text}");
             }
         }
     }
 }
 
 #[test]
-fn integer_preflight_keeps_lengths_and_selected_values_without_guessing_dynamic_data() {
+fn expressions_keep_lengths_and_selected_values_without_guessing_dynamic_data() {
     // SPEC-05：数组拼接允许两侧类型不同。只校验选中位置，切片和 LEN 使用真实长度，未知量不当零。
     for (body, valid) in [
         ("$a=[1]\n$b=['错']\n$c=$a+$b\n_目标帧数=$c[1]", false),
@@ -2756,35 +1659,36 @@ fn integer_preflight_keeps_lengths_and_selected_values_without_guessing_dynamic_
         ("_目标帧数=LEN('' & ('a'+'b'=='ab'))", true),
     ] {
         let program = compile_text("入口.ecs", body).unwrap();
-        assert_eq!(
-            program.integer_initializer("_目标帧数").is_some(),
-            valid,
-            "{body}"
-        );
+        let write = program.assignments("_目标帧数").next().unwrap();
+        assert_eq!(write.fixed_integer(), None, "{body}");
+        // 只检查普通表达式的运算结果。局部数组采用共享节点，下标和切片应保留成员类型。
+        let mut vars = BTreeMap::new();
+        for line in body.lines().take_while(|line| line.starts_with('$')) {
+            let (name, _, rhs) = assignment(line).unwrap();
+            let value = program
+                .initial_value(expr::parse(rhs).unwrap(), &vars, false, &[0])
+                .unwrap();
+            vars.insert(program.variable_key(&[0], name), value);
+        }
+        let result = program.initial_value(expr::parse(write.rhs).unwrap(), &vars, true, &[0]);
+        assert_eq!(result.is_some_and(|v| v.integer()), valid, "{body}");
     }
 }
 
 #[test]
-fn integer_preflight_does_not_materialize_concatenations() {
-    // SPEC-05：仅用八次自拼接，验证预检不会真的展开集合作为初值。没有任何设备或大内存请求。
+fn expression_checks_share_concatenated_arrays_and_text_lengths() {
+    // SPEC-05：八次自拼接只需保留长度与共享节点，避免类型检查实际展开集合。
     for literal in ["'a'", "[1]"] {
         let script = format!(
             "$值 = {literal}\n{}_目标帧数 = LEN($值)",
             "$值 = $值 + $值\n".repeat(8)
         );
         let program = compile_text("入口.ecs", &script).unwrap();
-        assert_eq!(program.integer_initializer("_目标帧数"), Some("LEN($值)"));
         let mut vars = BTreeMap::new();
         let key = program.variable_key(&[0], "$值");
         for source in std::iter::once(literal).chain(std::iter::repeat_n("$值 + $值", 8)) {
             let value = program
-                .initial_value(
-                    expr::parse(source).unwrap(),
-                    &vars,
-                    source == literal,
-                    &[0],
-                    None,
-                )
+                .initial_value(expr::parse(source).unwrap(), &vars, source == literal, &[0])
                 .unwrap();
             vars.insert(key, value);
         }

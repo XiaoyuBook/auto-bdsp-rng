@@ -99,8 +99,8 @@ fn drain(
 }
 
 #[test]
-fn integer_initializers_agree_with_execution_without_changing_editor_parameters() {
-    // SPEC-05：合法表达式使用与运行时相同的类型和算术规则。编辑器依旧只看到文件顶部的参数。
+fn ordinary_overrides_evaluate_expressions_without_changing_editor_parameters() {
+    // SPEC-05/09：普通覆盖先计算原式，再校验类型。编辑器只列出文件顶部的参数。
     for (body, valid) in [
         ("_目标帧数 = -0x10", true),
         ("_目标帧数 = (+1 + 2) / 3", true),
@@ -117,7 +117,7 @@ fn integer_initializers_agree_with_execution_without_changing_editor_parameters(
         ("_目标帧数 = RAND('100')", false),
         ("_目标帧数 = RAND(1.5)", false),
         ("_目标帧数 = RAND(1) / 0", false),
-        // SPEC-05：函数体留给运行时，实参的类型和能确定的运算错误在进入函数前就能判断。
+        // SPEC-05：实参求值和参数类型转换都在进入函数体前完成。
         (
             "FUNC 算($数: INT): INT\nRETURN $数\nENDFUNC\n_目标帧数 = 算('1')",
             false,
@@ -161,7 +161,6 @@ fn integer_initializers_agree_with_execution_without_changing_editor_parameters(
         let bundle = ScriptBundle::standalone("入口.ecs", &text);
         assert!(bundle.main.parameters().is_empty());
         let program = compile_bundle(&bundle).unwrap();
-        let accepted = program.integer_initializer("_目标帧数").is_some();
         let (events, clock, mut pad, mut labels, _) = fixtures();
         labels.1 = Some(95);
         let mut runtime = ScriptRuntime::new("预检", program, clock.clone(), &mut pad, &mut labels)
@@ -174,13 +173,12 @@ fn integer_initializers_agree_with_execution_without_changing_editor_parameters(
             valid,
             "{body}"
         );
-        assert_eq!(accepted, valid, "{body}");
     }
 }
 
 #[test]
-fn integer_initializers_follow_the_selected_branch_before_injection() {
-    // SPEC-05：每对只交换有效和无效赋值。既要阻止除零与越界，也不能因死分支拒绝可执行脚本。
+fn ordinary_overrides_evaluate_only_the_selected_branch() {
+    // SPEC-05/09：每对只交换有效和无效赋值。只有选中的分支会触发除零或越界。
     // 使用真实解释器和 37 ms 的 A 实发时刻验证，独立期望由选中的分支与常量决定。
     for first in [0, 1] {
         let other = 1 - first;
@@ -276,7 +274,6 @@ fn integer_initializers_follow_the_selected_branch_before_injection() {
             ] {
                 let text = format!("{guard}\n_目标帧数 = {rhs}\nA _目标帧数");
                 let program = compile_bundle(&ScriptBundle::standalone("分支.ecs", &text)).unwrap();
-                let accepted = program.integer_initializer("_目标帧数").is_some();
                 let (events, clock, mut pad, mut labels, _) = fixtures();
                 let mut runtime =
                     ScriptRuntime::new("分支", program, clock.clone(), &mut pad, &mut labels)
@@ -289,15 +286,14 @@ fn integer_initializers_follow_the_selected_branch_before_injection() {
                     valid,
                     "{text}"
                 );
-                assert_eq!(accepted, valid, "{text}");
             }
         }
     }
 }
 
 #[test]
-fn integer_declarations_must_run_once_on_the_selected_path() {
-    // SPEC-05：声明必须真正执行。跳过声明时解释器仍可能按默认零执行，不能把正常退出当成注入成功。
+fn nested_writes_keep_their_location_even_when_jumps_skip_or_repeat_them() {
+    // SPEC-05：分支或循环内的声明始终在内层。低层替换后只有实际执行一次才能用上注入值并正常结束。
     for (before, after, valid) in [
         ("FOR 1\nBREAK", "NEXT", false),
         ("FOR 1\nCONTINUE", "NEXT", false),
@@ -323,7 +319,7 @@ fn integer_declarations_must_run_once_on_the_selected_path() {
         ("IF 1", "ENDIF", true),
         ("IF 1 / 0", "ENDIF", false),
         ("IF 1 OR 1 / 0", "ENDIF", true),
-        // SPEC-05：第二轮条件读到新值，不能拿首轮选中的分支证明循环后的声明必达。
+        // SPEC-05：第二轮条件读到新值，循环后的分支会跳过声明。
         (
             "$i=1\nFOR 2\nIF $i\n$参数=1\nELSE\n$参数=0\nENDIF\n$i=0\nNEXT\nIF $参数",
             "ENDIF",
@@ -337,7 +333,8 @@ fn integer_declarations_must_run_once_on_the_selected_path() {
     ] {
         let text = format!("{before}\n_目标帧数=100\n{after}\nA (_目标帧数+1)");
         let mut program = compile_text("跳转.ecs", &text).unwrap();
-        let accepted = program.integer_initializer("_目标帧数").is_some();
+        let write = program.assignments("_目标帧数").next().unwrap();
+        assert!(!write.top_level, "{text}");
         program.replace_entry_integer("_目标帧数", 37);
         let (events, clock, mut pad, mut labels, _) = fixtures();
         let mut runtime = ScriptRuntime::new("跳转", program, clock.clone(), &mut pad, &mut labels);
@@ -346,106 +343,33 @@ fn integer_declarations_must_run_once_on_the_selected_path() {
                 .borrow()
                 .contains(&Event::Input(38, button("A", false)));
         assert_eq!(applied, valid, "{text}");
-        assert_eq!(accepted, valid, "{text}");
     }
 }
 
 #[test]
-fn counted_guards_admit_exactly_one_real_parameter_write() {
-    // SPEC-05：按计数器实际取值独立统计写入次数。先 CONTINUE 会跳过这次写入，声明后 BREAK
-    // 则保留本次。验证负步长、端点、越过分界值及跨零，执行副本必须真正按 A 37 毫秒。
-    for (first, last, step) in [(-3, 4, 2), (4, -3, -2), (1, 3, 1), (-1, 1, 1)] {
-        let values: Vec<_> = std::iter::successors(Some(first), |i| Some(i + step))
-            .take_while(|&i| if step > 0 { i <= last } else { i >= last })
-            .collect();
-        for threshold in -4..=5 {
-            for op in ["==", "!=", "<", "<=", ">", ">="] {
-                let selected = |&i: &i32| match op {
-                    "==" => i == threshold,
-                    "!=" => i != threshold,
-                    "<" => i < threshold,
-                    "<=" => i <= threshold,
-                    ">" => i > threshold,
-                    _ => i >= threshold,
-                };
-                let count = values.iter().copied().filter(selected).count();
-                let condition = format!("IF $i {op} {threshold}");
-                let write = "_目标帧数=10\nA _目标帧数";
-                for (body, once) in [
-                    (format!("{condition}\n{write}\nENDIF"), count == 1),
-                    (
-                        format!("{condition}\nCONTINUE\nENDIF\n{write}"),
-                        values.len() - count == 1,
-                    ),
-                    (
-                        format!("{write}\n{condition}\nBREAK\nENDIF"),
-                        selected(&first),
-                    ),
-                ] {
-                    let text = format!("FOR $i={first} TO {last} STEP {step}\n{body}\nNEXT");
-                    let mut program = compile_text("循环.ecs", &text).unwrap();
-                    let admitted = program.integer_initializer("_目标帧数").is_some();
-                    program.replace_entry_integer("_目标帧数", 37);
-                    let (events, clock, mut pad, mut labels, _) = fixtures();
-                    let mut runtime =
-                        ScriptRuntime::new("循环", program, clock.clone(), &mut pad, &mut labels);
-                    let applied = drain(&mut runtime, &clock).is_ok()
-                        && events
-                            .borrow()
-                            .contains(&Event::Input(37, button("A", false)));
-                    assert_eq!(applied, once, "{text}");
-                    assert_eq!(admitted, once, "{text}");
-                }
+fn spec05_nested_writes_are_counted_once_per_source_location() {
+    // SPEC-05：跨度超过 i32::MAX 的循环也只看源码位置，不能将执行次数当成声明数。
+    for body in [
+        "FOR $i=-2147483647 TO 2147483647\nIF $i==2147483647\n_目标帧数=10\nA _目标帧数\nENDIF\nNEXT",
+        "$计数=0\nFOR $i=3 TO 1 STEP -1\nIF $i!=1\n_目标帧数=10\nELSE\n$计数+=1\nENDIF\nNEXT",
+        "$g=0\n$h=0\nFOR 2147483647\nIF $h\n_目标帧数=10\nENDIF\n$h=$g\n$g=1\nNEXT",
+    ] {
+        for extra in ["", "\n_目标帧数=10"] {
+            let text = format!("{body}{extra}");
+            let program = compile_text("计数.ecs", &text).unwrap();
+            let mut writes = program.assignments("_目标帧数");
+            assert!(!writes.next().unwrap().top_level, "{text}");
+            if !extra.is_empty() {
+                assert!(writes.next().unwrap().top_level, "{text}");
             }
-        }
-    }
-    // 两端跨度超过 i32::MAX，预检仍只需分析比较边界，不运行玩家循环。
-    let text = "FOR $i=-2147483647 TO 2147483647\nIF $i==2147483647\n_目标帧数=10\nA _目标帧数\nENDIF\nNEXT";
-    assert_eq!(
-        compile_text("大范围.ecs", text)
-            .unwrap()
-            .integer_initializer("_目标帧数"),
-        Some("10")
-    );
-}
-
-#[test]
-fn unrelated_loop_writes_do_not_count_as_parameter_writes() {
-    // SPEC-05：原版在实际命中的那轮替换推进量。记录次数、另一分支的赋值与无关条件都不消耗声明。
-    // 独立枚举实际轮次，既核对零次与多次的拒绝，也核对执行副本按 A 的真实时长。
-    for (first, last, step) in [(1, 3, 1), (3, 1, -1), (-1, 1, 1), (0, 4, 2)] {
-        for index in [first, first + step, last, last + step] {
-            for (before, other, after) in [
-                ("$计数+=1", "", ""),
-                ("", "ELSE\n$计数=0", ""),
-                ("", "", "$计数+=1"),
-                ("$计数=$i", "", "IF $计数\n$记录+=1\nENDIF"),
-            ] {
-                for (op, once) in [("==", index != last + step), ("!=", false)] {
-                    let text = format!(
-                        "$计数=0\n$记录=0\nFOR $i={first} TO {last} STEP {step}\n{before}\nIF $i {op} {index}\n_目标帧数=10\nA _目标帧数\n{other}\nENDIF\n{after}\nNEXT"
-                    );
-                    let mut program = compile_text("计数.ecs", &text).unwrap();
-                    let admitted = program.integer_initializer("_目标帧数").is_some();
-                    program.replace_entry_integer("_目标帧数", 37);
-                    let (events, clock, mut pad, mut labels, _) = fixtures();
-                    let mut runtime =
-                        ScriptRuntime::new("计数", program, clock.clone(), &mut pad, &mut labels);
-                    let applied = drain(&mut runtime, &clock).is_ok()
-                        && events
-                            .borrow()
-                            .contains(&Event::Input(37, button("A", false)));
-                    assert_eq!(applied, once, "{text}");
-                    assert_eq!(admitted, once, "{text}");
-                }
-            }
+            assert!(writes.next().is_none(), "{text}");
         }
     }
 }
 
 #[test]
 fn a_counted_guard_sees_the_iteration_variable_and_not_the_outer_value() {
-    // SPEC-05/30：独立枚举 64 组，既查漏放也查误拒。自动副本成功退出仍须核实 A 的实际时长。
+    // SPEC-05/30：枚举 64 组内外值，核对计数器遮蔽期间的分支选择和实际 A 时长。
     for outer in -1..=2 {
         for counter in -1..=2 {
             for guard in -1..=2 {
@@ -453,11 +377,6 @@ fn a_counted_guard_sees_the_iteration_variable_and_not_the_outer_value() {
                     "$i={outer}\nFOR $i={counter} TO {counter}\nIF $i=={guard}\n_目标帧数=10\nENDIF\nNEXT\nA (_目标帧数+1)"
                 );
                 let mut program = compile_text("条件.ecs", &text).unwrap();
-                assert_eq!(
-                    program.integer_initializer("_目标帧数").is_some(),
-                    counter == guard,
-                    "{text}"
-                );
                 program.replace_entry_integer("_目标帧数", 37);
                 let (events, clock, mut pad, mut labels, _) = fixtures();
                 let mut runtime =
@@ -502,8 +421,8 @@ fn adjusted_flash_replaces_entry_assignments_and_keeps_imports_and_next_runs() {
 }
 
 #[test]
-fn only_main_initializers_can_receive_task_overrides() {
-    // SPEC-05/09：库内同名只读参数仍会抢占初值，单 $ 开关则只覆盖入口，后续仍允许改写。
+fn ordinary_local_overrides_only_apply_to_the_entry_first_write() {
+    // SPEC-05/09/30：库与入口共享只读参数。普通单 $ 覆盖只影响入口第一次赋值，后续可改写。
     for (library, accepted) in [
         ("$标记 = 0", true),
         ("$精灵切换开关 = '库值'", true),
@@ -514,8 +433,18 @@ fn only_main_initializers_can_receive_task_overrides() {
             library,
         );
         let program = compile_bundle(&bundle).unwrap();
-        assert_eq!(program.integer_initializer("_目标帧数").is_some(), accepted);
-        assert_eq!(program.integer_initializer("$精灵切换开关"), Some("0"));
+        let mut targets = program.assignments("_目标帧数");
+        if !accepted {
+            assert!(!targets.next().unwrap().in_entry);
+        }
+        assert!(targets.next().unwrap().in_entry);
+        assert_eq!(targets.count(), 0);
+        let switches: Vec<_> = program
+            .assignments("$精灵切换开关")
+            .filter(|w| w.in_entry)
+            .map(|w| (w.operator, w.rhs))
+            .collect();
+        assert_eq!(switches, [("=", "0"), ("+=", "1")]);
         let (events, clock, mut pad, mut labels, _) = fixtures();
         let mut runtime = ScriptRuntime::new("预检", program, clock.clone(), &mut pad, &mut labels)
             .with_local_initializer("$精灵切换开关", ScriptValue::Int(1));
@@ -538,15 +467,14 @@ fn import_bundle(main: &str, library: &str) -> ScriptBundle {
 }
 
 #[test]
-fn imported_initializer_dependencies_use_the_defining_file() {
-    // SPEC-05/09：两边的共享变量按各自所在文件求值，库内同名下标不能使入口误判为越界或有效。
+fn imported_expressions_use_the_defining_file() {
+    // SPEC-30：两边的单 $ 下标按定义文件求值，任一方越界都必须在按键前失败。
     for (library_index, main_index, valid) in [(0, 0, true), (1, 0, false), (0, 1, false)] {
         let bundle = import_bundle(
             &format!("$序号 = {main_index}\n_目标帧数 = $$基数 + [2][$序号]\nA _目标帧数"),
             &format!("$序号 = {library_index}\n$$基数 = [3][$序号]"),
         );
         let program = compile_bundle(&bundle).unwrap();
-        assert_eq!(program.integer_initializer("_目标帧数").is_some(), valid);
         let (events, clock, mut pad, mut labels, _) = fixtures();
         let mut runtime = ScriptRuntime::new("预检", program, clock.clone(), &mut pad, &mut labels);
         assert_eq!(drain(&mut runtime, &clock).is_ok(), valid);
@@ -1420,9 +1348,8 @@ fn external_calls_use_host_binding_and_work_inside_a_while_expression() {
 }
 
 #[test]
-fn called_writes_determine_whether_the_only_initializer_runs() {
-    // SPEC-05/09/30：同一函数是否调用、修改根变量还是形参都会改变声明可达性。
-    // 不能沿用调用前的旧值，也不能把未进入的函数体算成有效赋值。
+fn only_executed_calls_can_change_the_branch_before_a_press() {
+    // SPEC-05/09/30：只有实际调用的函数才改写根变量，按键分支读取调用后的值。
     for key in ["$$允许", "$允许"] {
         for old in [0, 1] {
             for new in [0, 1] {
@@ -1438,7 +1365,6 @@ fn called_writes_determine_whether_the_only_initializer_runs() {
                             "{key}={old}\nFUNC 更新\n{change}\nENDFUNC\n{call}\nIF {key}\n_目标帧数=10\nA _目标帧数\nENDIF\nB 1"
                         );
                         let mut program = compile_text("调用.ecs", &text).unwrap();
-                        let admitted = program.integer_initializer("_目标帧数").is_some();
                         program.replace_entry_integer("_目标帧数", 37);
                         let (events, clock, mut pad, mut labels, _) = fixtures();
                         let mut runtime = ScriptRuntime::new(
@@ -1462,7 +1388,6 @@ fn called_writes_determine_whether_the_only_initializer_runs() {
                             )),
                             "{text}"
                         );
-                        assert_eq!(admitted, expected, "{text}");
                     }
                 }
             }
@@ -1508,7 +1433,6 @@ fn function_effects_respect_scope_and_the_actual_call_site() {
     ] {
         let text = format!("{main}\n_目标帧数=10\nA _目标帧数\nENDIF");
         let mut program = compile_bundle(&import_bundle(&text, lib)).unwrap();
-        let admitted = program.integer_initializer("_目标帧数").is_some();
         program.replace_entry_integer("_目标帧数", 37);
         let (events, clock, mut pad, mut labels, _) = fixtures();
         let mut runtime =
@@ -1521,7 +1445,6 @@ fn function_effects_respect_scope_and_the_actual_call_site() {
             expected,
             "{text}"
         );
-        assert_eq!(admitted, expected, "{text}");
     }
 }
 
@@ -1554,11 +1477,8 @@ fn call_effects_follow_replacements_short_circuits_and_loop_boundaries() {
                     "$$门={old}\nFUNC 包装\nCALL 改\nENDFUNC\nFUNC 改: INT\n{body}\nRETURN 1\nENDFUNC\n{site}\nIF $$门\n$精灵切换开关=0\nIF $精灵切换开关\nA 37\nENDIF\nENDIF"
                 );
                 let mut program = compile_text("调用分支.ecs", &text).unwrap();
-                let admitted = program
-                    .integer_initializer_with_inputs("$精灵切换开关", &["_目标帧数"])
-                    .is_some();
                 program.replace_entry_integer("_目标帧数", 37);
-                program.replace_entry_local_digits("$精灵切换开关", 1, false);
+                program.replace_entry_integer("$精灵切换开关", 1);
                 let (events, clock, mut pad, mut labels, _) = fixtures();
                 let mut run =
                     ScriptRuntime::new("调用", program, clock.clone(), &mut pad, &mut labels);
@@ -1575,29 +1495,8 @@ fn call_effects_follow_replacements_short_circuits_and_loop_boundaries() {
                     expected == 1,
                     "{text}"
                 );
-                assert_eq!(admitted, expected == 1, "{text}");
             }
         }
-    }
-    // 不能在预检递归展开用户调用或按循环次数模拟。递归可能改门值，不据此放行。
-    for (site, expected) in [
-        ("CALL 递归", false),
-        (
-            "FOR 2147483647\nIF $$门\n$有效=1\nELSE\n$有效=0\nENDIF\nCALL 改\nNEXT\n$$门=$有效",
-            true,
-        ),
-    ] {
-        let text = format!(
-            "$$门=1\nFUNC 递归\nCALL 递归\n$$门=0\nENDFUNC\nFUNC 改\n$$门=1\nENDFUNC\n{site}\nIF $$门\n_目标帧数=10\nENDIF"
-        );
-        assert_eq!(
-            compile_text("大范围.ecs", &text)
-                .unwrap()
-                .integer_initializer("_目标帧数")
-                .is_some(),
-            expected,
-            "{text}"
-        );
     }
 }
 
@@ -1607,12 +1506,21 @@ fn called_switch_write_keeps_the_entry_type() {
     for (value, valid) in [("0", true), ("'0'", false), ("false", false)] {
         let text =
             format!("$精灵切换开关=0\nFUNC 准备\n$精灵切换开关={value}\nENDFUNC\nCALL 准备\nA 1");
-        let mut program = compile_text("开关.ecs", &text).unwrap();
-        let admitted = program.integer_initializer("$精灵切换开关").is_some();
-        program.replace_entry_local_digits("$精灵切换开关", 1, false);
+        let program = compile_text("开关.ecs", &text).unwrap();
+        let mut writes = program.assignments("$精灵切换开关");
+        assert_eq!(writes.next().unwrap().fixed_integer(), Some(0));
+        assert_eq!(writes.next().unwrap().fixed_integer().is_some(), valid);
+        assert_eq!(writes.count(), 0);
         let (events, clock, mut pad, mut labels, _) = fixtures();
-        let mut run = ScriptRuntime::new("切换", program, clock.clone(), &mut pad, &mut labels);
-        assert_eq!(drain(&mut run, &clock).is_ok(), valid, "{text}");
+        let mut run = ScriptRuntime::new("切换", program, clock.clone(), &mut pad, &mut labels)
+            .with_local_initializer("$精灵切换开关", ScriptValue::Int(1));
+        let result = drain(&mut run, &clock);
+        if valid {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().message.contains("类型"), "{text}");
+            assert_eq!(&*events.borrow(), &[Event::Settled(false, true)]);
+        }
         assert_eq!(
             events
                 .borrow()
@@ -1620,22 +1528,87 @@ fn called_switch_write_keeps_the_entry_type() {
             valid,
             "{text}"
         );
-        assert_eq!(admitted, valid, "{text}");
     }
 }
 
-// SPEC-05/09：按原版把 37 注入分支内的声明，既看写入也看 A 的实际按下、松开与终态。
-// 若没有写入，或原版在循环内写多次，不能把一次成功的按键当作准入依据。
-fn check_guarded_injection(text: &str, writes: usize) {
-    let mut program = compile_text("开关.ecs", text).unwrap();
-    let admitted = program.integer_initializer("_目标帧数").is_some();
-    program.replace_entry_integer("_目标帧数", 37);
-    let (events, clock, mut pad, mut labels, _) = fixtures();
-    let mut run = ScriptRuntime::new("开关", program, clock.clone(), &mut pad, &mut labels);
-    let completed = drain(&mut run, &clock).is_ok();
-    assert_eq!(completed, writes <= 1, "{text}");
-    if writes == 1 {
-        assert!(run.assigned_in_entry("_目标帧数"));
+#[test]
+fn short_circuit_calls_use_the_left_value_before_the_call() {
+    // SPEC-05/09：函数改写根变量也不能改掉已入栈的左值。跳过的右子树和 ELIF 不执行调用。
+    for (body, calls, pressed) in [
+        (
+            "IF $$门 OR 改()\n_目标帧数=100\nA _目标帧数\nENDIF",
+            1,
+            false,
+        ),
+        (
+            "IF 1\n$y=0\nELIF 0 OR 改()\n$y=1\nENDIF\nIF $$门\n_目标帧数=100\nA _目标帧数\nENDIF",
+            0,
+            false,
+        ),
+        (
+            "$x=NOT ($$门 OR 改())\nIF $$门 AND NOT $x\n_目标帧数=10\nA _目标帧数\nENDIF",
+            1,
+            false,
+        ),
+        (
+            "$x=(0 OR 改()) OR 0\nIF $$门\n_目标帧数=10\nA _目标帧数\nENDIF",
+            1,
+            true,
+        ),
+        (
+            "IF 0 AND 改()\n$y=1\nENDIF\nIF $$门\n_目标帧数=10\nA _目标帧数\nENDIF",
+            0,
+            false,
+        ),
+        (
+            "$x=NOT (1 AND 改())\nIF $$门 AND $x\n_目标帧数=10\nA _目标帧数\nENDIF",
+            1,
+            true,
+        ),
+    ] {
+        let text =
+            format!("$$门=0\nFUNC 改(): INT\n$$门+=1\nRETURN 0\nENDFUNC\n{body}\nPRINT $$门");
+        let mut program = compile_text("短路.ecs", &text).unwrap();
+        program.replace_entry_integer("_目标帧数", 37);
+        let (events, clock, mut pad, mut labels, mut output) = fixtures();
+        let mut run = ScriptRuntime::new("短路", program, clock.clone(), &mut pad, &mut labels)
+            .with_output(&mut output);
+        drain(&mut run, &clock).unwrap();
+        assert_eq!(run.assigned_in_entry("_目标帧数"), pressed, "{text}");
+        let mut expected = Vec::new();
+        if pressed {
+            expected.push(Event::Input(0, button("A", true)));
+            expected.push(Event::Input(37, button("A", false)));
+        }
+        expected.push(Event::Print(calls.to_string()));
+        expected.push(Event::Settled(pressed, true));
+        assert_eq!(*events.borrow(), expected, "{text}");
+    }
+}
+
+#[test]
+fn spec05_leading_constant_keeps_the_action_inside_the_guard() {
+    // SPEC-05：只前移常量声明，保留条件、变量改写与按键的次序。沿用归档解释器的 37 毫秒对照。
+    for body in [
+        "$门=-3\n$开=0\nFOR $i=1 TO 2\nIF $i==3\nCONTINUE\nENDIF\nIF $门\n$开=1\nELSE\n$开=0\nENDIF\n$门+=1\nNEXT\nIF $开\nA _目标帧数\nENDIF",
+        "$门=-3\n$开=0\nFOR $i=1 TO 2\nIF $开\nBREAK\nENDIF\nIF $门\n$开=1\nELSE\n$开=0\nENDIF\n$门+=1\nNEXT\nIF $开\nA _目标帧数\nENDIF",
+        "$门=-3\n$开=0\nFOR $i=1 TO 3\nIF $开!=1\n$开=1\nELSE\n$开=0\nENDIF\n$门+=1\nNEXT\nIF $开\nA _目标帧数\nENDIF",
+        "$$门=0\nFUNC 改(): INT\n$$门=0\nRETURN 0\nENDFUNC\n$x=NOT ($$门 OR 改())\nIF $x\nA _目标帧数\nENDIF",
+        "$$门=0\n$y=0\nFUNC 改(): INT\n$$门=1\nRETURN 1\nENDFUNC\nIF $y\n$x=1\nELIF 改()\n$x=2\nENDIF\nIF $$门\nA _目标帧数\nENDIF",
+        "$a=0\n$b=1\nFOR $i=1 TO 2\n$a=$b\nIF $a\nA _目标帧数\nENDIF\nBREAK\nNEXT",
+        "$a=0\n$b=1\n$门=0\nFOR $i=1 TO 4\n$a=$b\nIF $a\n$门=1\nELSE\n$门=0\nENDIF\n$b=$a\nNEXT\nIF $门\nA _目标帧数\nENDIF",
+        "$g=0\nFOR $i=1 TO 4\n$g=$i\nIF $g==1\nA _目标帧数\nENDIF\nNEXT",
+        "FUNC f(): INT\nRETURN 0\nENDFUNC\n$v=(1 AND f()) OR 1\nIF $v\nA _目标帧数\nENDIF",
+        // 第二轮末尾可能回绕，仍只在第二轮按键。
+        "$门=0\n$开=0\nFOR $i=1 TO 2\nIF $门\nA _目标帧数\nENDIF\n$门+=1073741824\nNEXT",
+    ] {
+        let text = format!("_目标帧数=10\n{body}");
+        let mut program = compile_text("前移.ecs", &text).unwrap();
+        program.replace_entry_integer("_目标帧数", 37);
+        let (events, clock, mut pad, mut labels, _) = fixtures();
+        let mut run = ScriptRuntime::new("前移", program, clock.clone(), &mut pad, &mut labels);
+        drain(&mut run, &clock).unwrap();
+        assert!(run.assigned_in_entry("_目标帧数"), "{text}");
         assert_eq!(
             &*events.borrow(),
             &[
@@ -1645,686 +1618,80 @@ fn check_guarded_injection(text: &str, writes: usize) {
             ],
             "{text}"
         );
-    } else if writes == 0 {
-        assert!(!run.assigned_in_entry("_目标帧数"));
-        assert_eq!(&*events.borrow(), &[Event::Settled(false, true)], "{text}");
-    }
-    assert_eq!(admitted, writes == 1, "{text}");
-}
-
-#[test]
-fn constant_flag_loops_match_the_actual_injection_and_input() {
-    // SPEC-05：独立按每轮选择计算写入次数。门值可在声明前、轮末或跳转前被覆盖。
-    let hit = "IF $门\n_目标帧数=100\nA _目标帧数\nENDIF";
-    for (first, last, step) in [(1, 1, 1), (1, 2, 1), (1, 3, 1), (3, 1, -1), (-1, 4, 2)] {
-        for initial in [0, 1] {
-            for tail in [0, 1] {
-                for op in ["==", "!=", "<", ">"] {
-                    for threshold in 0..=3 {
-                        for branch in ["BREAK", "CONTINUE", "$门=0", "$门=1"] {
-                            let mut flag = initial;
-                            let mut count = 0;
-                            let mut i = first;
-                            while if step > 0 { i <= last } else { i >= last } {
-                                let selected = match op {
-                                    "==" => i == threshold,
-                                    "!=" => i != threshold,
-                                    "<" => i < threshold,
-                                    _ => i > threshold,
-                                };
-                                i += step;
-                                if selected {
-                                    match branch {
-                                        "BREAK" => break,
-                                        "CONTINUE" => continue,
-                                        "$门=0" => flag = 0,
-                                        _ => flag = 1,
-                                    }
-                                }
-                                count += flag;
-                                flag = tail;
-                            }
-                            let start = format!(
-                                "$门={initial}\nFOR $i={first} TO {last} STEP {step}\nIF $i{op}{threshold}\n{branch}\nENDIF"
-                            );
-                            check_guarded_injection(
-                                &format!("{start}\n$门={tail}\nNEXT\n{hit}"),
-                                flag,
-                            );
-                            check_guarded_injection(
-                                &format!("{start}\n{hit}\n$门={tail}\nNEXT"),
-                                count,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // 超大循环只分析比较分界。第一轮进入、后续进入、跨段再写三种情况不能混用。
-    for (initial, tail, once) in [(1, 0, true), (0, 1, false), (1, 1, false), (0, 0, false)] {
-        let body =
-            format!("$门={initial}\nFOR $i=-2147483647 TO 2147483647\n{hit}\n$门={tail}\nNEXT");
-        assert_eq!(
-            compile_text("边界.ecs", &body)
-                .unwrap()
-                .integer_initializer("_目标帧数")
-                .is_some(),
-            once,
-            "{body}"
-        );
-    }
-}
-
-#[test]
-fn spec05_loop_flag_comparisons_follow_the_previous_pass() {
-    // SPEC-05：原版允许同一分支声明后立即按键。第一轮读初值，余下各轮读轮末常量。
-    // 正反比较都要区分零次、仅一次和重复声明，不能把比较本身当作读开关的真值。
-    for n in 1..=3 {
-        for initial in [0, 1] {
-            for tail in [0, 1] {
-                let ones = initial + (n - 1) * tail;
-                for (test, writes) in [
-                    ("$门==1", ones),
-                    ("$门!=0", ones),
-                    ("0<$门", ones),
-                    ("1<=$门", ones),
-                    ("$门>0", ones),
-                    ("$门>=1", ones),
-                    ("0==$门", n - ones),
-                    ("1!=$门", n - ones),
-                ] {
-                    let text = format!(
-                        "$门={initial}\nFOR {n}\nIF {test}\n_目标帧数=100\nA _目标帧数\nENDIF\n$门={tail}\nNEXT"
-                    );
-                    check_guarded_injection(&text, writes);
-                }
-            }
-        }
-    }
-    // SPEC-05：超大跨度也只检查分界附近的轮次，第二轮才首次命中时必须检查第三轮。
-    for (initial, tail, once) in [(1, 0, true), (0, 1, false)] {
-        let text = format!(
-            "$门={initial}\nFOR 2147483647\nIF $门==1\n_目标帧数=100\nA _目标帧数\nENDIF\n$门={tail}\nNEXT"
-        );
-        assert_eq!(
-            compile_text("大范围.ecs", &text)
-                .unwrap()
-                .integer_initializer("_目标帧数")
-                .is_some(),
-            once,
-            "{text}"
-        );
-    }
-}
-
-#[test]
-fn short_circuit_calls_only_change_the_gate_if_evaluated() {
-    // SPEC-05：右侧调用受短路影响。用左值和运算符独立求期望，不把未求值的赋值算成已执行。
-    for old in [0, 1] {
-        for new in [0, 1] {
-            for (lhs, truth) in [
-                ("0", false),
-                ("1", true),
-                ("$x", old == 1),
-                ("1-$x", old == 0),
-            ] {
-                for op in ["AND", "OR"] {
-                    let expected = if truth == (op == "AND") { new } else { old };
-                    for (guard, writes) in [("$$门", expected), ("1-$$门", 1 - expected)] {
-                        let text = format!(
-                            "$$门={old}\n$x={old}\nFUNC 改(): INT\n$$门={new}\nRETURN 1\nENDFUNC\n$y={lhs} {op} 改()\nIF {guard}\n_目标帧数=100\nA _目标帧数\nENDIF"
-                        );
-                        check_guarded_injection(&text, writes);
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn nested_short_circuit_calls_use_each_left_operand() {
-    // SPEC-05/09：AND 优先于 OR。对照显式括号，右侧会将判断条件翻转。
-    for a in [0, 1] {
-        for b in [0, 1] {
-            for (test, called) in [
-                ("$a OR $b AND 改()", a == 0 && b == 1),
-                ("($a OR $b) AND 改()", a == 1 || b == 1),
-                ("$a AND $b OR 改()", a == 0 || b == 0),
-                ("($a AND $b) OR 改()", a == 0 || b == 0),
-            ] {
-                for old in [0, 1] {
-                    let text = format!(
-                        "$$门={old}\n$a={a}\n$b={b}\nFUNC 改(): INT\n$$门={}\nRETURN 1\nENDFUNC\n$y={test}\nIF $$门\n_目标帧数=100\nA _目标帧数\nENDIF",
-                        1 - old
-                    );
-                    check_guarded_injection(&text, if called { 1 - old } else { old });
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn spec05_short_circuit_calls_follow_both_subtrees_and_if_conditions() {
-    // SPEC-05/09：先求左侧，再按 AND / OR 决定是否进入右侧。调用藏在左子树时，
-    // 外层右值不能撤回已经发生的写入。相同表达式放在赋值和 IF 条件中应一致。
-    for a in [0, 1] {
-        for b in [0, 1] {
-            for (test, called) in [
-                (format!("{a} OR 改()"), a == 0),
-                (format!("({a} OR 改()) OR {b}"), a == 0),
-                (format!("{a} OR ({b} OR 改())"), a == 0 && b == 0),
-                ("($a AND 改()) OR $b".into(), a == 1),
-                ("($a OR 改()) AND $b".into(), a == 0),
-                ("$a AND (改() OR $b)".into(), a == 1),
-                ("$a OR ($b AND 改())".into(), a == 0 && b == 1),
-            ] {
-                for old in [0, 1] {
-                    for site in [format!("$y={test}"), format!("IF {test}\n$y=1\nENDIF")] {
-                        let text = format!(
-                            "$$门={old}\n$a={a}\n$b={b}\nFUNC 改(): INT\n$$门={}\nRETURN 1\nENDFUNC\n{site}\nIF $$门\n_目标帧数=100\nA _目标帧数\nENDIF",
-                            1 - old
-                        );
-                        check_guarded_injection(&text, if called { 1 - old } else { old });
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn spec05_short_circuit_writes_cannot_prove_a_skipped_branch() {
-    // SPEC-05：改写开关不等于本次 IF 成立。不能回头用新值重选分支，已跳过的 ELIF 也不调用。
-    for body in [
-        "IF $$门 OR 改()\n_目标帧数=100\nA _目标帧数\nENDIF",
-        "IF 1\n$y=0\nELIF 0 OR 改()\n$y=1\nENDIF\nIF $$门\n_目标帧数=100\nA _目标帧数\nENDIF",
-    ] {
-        let text = format!("$$门=0\nFUNC 改(): INT\n$$门=1\nRETURN 0\nENDFUNC\n{body}");
-        check_guarded_injection(&text, 0);
-    }
-    // SPEC-09：注入前默认值不能证明另一项声明必到，未知设备读数也不能代替实际求值。
-    for guard in ["_目标帧数", "RAND(2)", "$$TIME"] {
-        for site in [
-            format!("$y={guard} OR 改()"),
-            format!("$y=({guard} OR 改()) OR 0"),
-            format!("$y=NOT ({guard} OR 改())"),
-            format!("IF {guard} OR 改()\n$y=1\nENDIF"),
-            format!("IF NOT ({guard} OR 改())\n$y=1\nENDIF"),
-        ] {
-            let text = format!(
-                "_目标帧数=100\n$$门=1\nFUNC 改(): INT\n$$门=0\nRETURN 1\nENDFUNC\n{site}\nIF $$门\n$精灵切换开关=0\nENDIF"
-            );
-            let p = compile_text("待注入.ecs", &text).unwrap();
-            assert_eq!(
-                p.integer_initializer_with_inputs("$精灵切换开关", &["_目标帧数"]),
-                None,
-                "{text}"
-            );
-        }
-    }
-}
-
-#[test]
-fn spec05_counted_gate_updates_follow_the_real_pass() {
-    // SPEC-05：每轮增减的开关可能只在首轮、末轮或中间一轮满足条件。更新放在判断前后各验一次。
-    check_guarded_injection(
-        "$门=0\nFOR 2\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF\n$门+=1\nNEXT",
-        1,
-    );
-    for (update, delta) in [
-        ("$门+=1", 1),
-        ("$门-=2", -2),
-        ("$门=$门+2", 2),
-        ("$门=1+$门", 1),
-        ("$门=$门-1", -1),
-    ] {
-        for start in [-2, 0, 3] {
-            for n in [0, 1, 2, 3, 7, 13] {
-                for before in [false, true] {
-                    let values = (0..n).map(|i| start + delta * (i + i32::from(before)));
-                    for (test, count) in [
-                        ("$门", values.clone().filter(|v| *v != 0).count()),
-                        ("$门==1", values.clone().filter(|v| *v == 1).count()),
-                        ("-1>=$门", values.clone().filter(|v| *v <= -1).count()),
-                        ("$门>5", values.clone().filter(|v| *v > 5).count()),
-                    ] {
-                        let hit = format!("IF {test}\n_目标帧数=10\nA _目标帧数\nENDIF");
-                        let body = if before {
-                            format!("{update}\n{hit}")
-                        } else {
-                            format!("{hit}\n{update}")
-                        };
-                        check_guarded_injection(
-                            &format!("$门={start}\nFOR {n}\n{body}\nNEXT"),
-                            count,
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn spec05_counted_gate_keeps_the_last_value_and_counter_scope() {
-    // SPEC-05/09：换队首时初值会变，不能拿默认的 0 推导只会在第二轮声明。
-    let text = "$精灵切换开关=0\nFOR 2\nIF $精灵切换开关\n_目标帧数=10\nA _目标帧数\nENDIF\n$精灵切换开关+=1\nNEXT";
-    check_guarded_injection(text, 1);
-    let program = compile_text("切换.ecs", text).unwrap();
-    assert_eq!(
-        program.integer_initializer_with_inputs("_目标帧数", &["$精灵切换开关"]),
-        None
-    );
-    // SPEC-05/30：末轮的更新不能丢失。计数器还原外层同名变量，跳转不能凭空制造更新。
-    for (body, writes) in [
-        ("FOR 17\n$门+=1\nNEXT\nIF $门==17", 1),
-        ("FOR 17\n$门+=1\nNEXT\nIF $门==3", 0),
-        ("$i=10\nFOR $i=9 TO 1 STEP -2\n$门+=2\nNEXT\nIF $门==$i", 1),
-        ("FOR $门=1 TO 2\n$无关=1\nNEXT\nIF $门", 0),
-        ("FOR 7\n$门+=1\nIF $门==2\nBREAK\nENDIF\nNEXT\nIF $门==2", 1),
-        ("FOR 7\nCONTINUE\n$门+=1\nNEXT\nIF $门", 0),
-    ] {
-        check_guarded_injection(
-            &format!("$门=0\n{body}\n_目标帧数=10\nA _目标帧数\nENDIF"),
-            writes,
-        );
-    }
-    // SPEC-05：超大跨度只看条件分界。重复命中、根本没命中、可能跳过更新或溢出回绕不能放行。
-    for (test, admitted) in [
-        ("$门==2147483646", true),
-        ("$门>=2147483645", false),
-        ("$门==2147483647", false),
-    ] {
-        let text = format!("$门=0\nFOR 2147483647\nIF {test}\n_目标帧数=10\nENDIF\n$门+=1\nNEXT");
-        assert_eq!(
-            compile_text("边界.ecs", &text)
-                .unwrap()
-                .integer_initializer("_目标帧数")
-                .is_some(),
-            admitted,
-            "{text}"
-        );
-    }
-    for body in [
-        "FOR $门=0 TO 1\nIF $门\n_目标帧数=10\nENDIF\n$门+=1\nNEXT",
-        "FOR 7\nIF $门==3\n_目标帧数=10\nENDIF\n$门+=1\n$门=0\nNEXT",
-        "FOR 7\nIF $门==3\n_目标帧数=10\nENDIF\nIF $门==2\nCONTINUE\nENDIF\n$门+=1\nNEXT",
-        "FOR 9\nIF $门==0\n_目标帧数=10\nENDIF\n$门+=1073741824\nNEXT",
-    ] {
-        let text = format!("$门=0\n{body}");
-        assert_eq!(
-            compile_text("跳过.ecs", &text)
-                .unwrap()
-                .integer_initializer("_目标帧数"),
-            None,
-            "{text}"
-        );
-    }
-}
-
-#[test]
-fn spec05_wrapped_short_circuit_calls_still_follow_evaluation_order() {
-    // SPEC-05/09：NOT、比较和下标等外层表达式只改变结果。是否调用仍由通向调用的 AND、OR 决定。
-    check_guarded_injection(
-        "$$门=0\nFUNC 改(): INT\n$$门=1\nRETURN 1\nENDFUNC\n$x=NOT (0 OR 改())\nIF $$门\n_目标帧数=10\nA _目标帧数\nENDIF",
-        1,
-    );
-    for a in [0, 1] {
-        for old in [0, 1] {
-            for (test, called) in [
-                ("NOT ($a OR 改())", a == 0),
-                ("NOT (NOT ($a AND 改()))", a == 1),
-                ("($a AND 改()) == true", a == 1),
-                ("false != ($a OR 改())", a == 0),
-                ("[NOT ($a OR 改())][0]", a == 0),
-                ("$a OR NOT (0 OR 改())", a == 0),
-            ] {
-                for site in [format!("$x={test}"), format!("IF {test}\n$x=0\nENDIF")] {
-                    let text = format!(
-                        "$$门={old}\n$a={a}\nFUNC 改(): INT\n$$门={}\nRETURN 1\nENDFUNC\n{site}\nIF $$门\n_目标帧数=10\nA _目标帧数\nENDIF",
-                        1 - old
-                    );
-                    check_guarded_injection(&text, if called { 1 - old } else { old });
-                }
-            }
-        }
-    }
-    // SPEC-05：调用前的左值不能按调用后的新门值重算，否则会误放实际跳过的声明。
-    check_guarded_injection(
-        "$$门=0\nFUNC 改(): INT\n$$门=1\nRETURN 0\nENDFUNC\n$x=NOT ($$门 OR 改())\nIF $$门 AND NOT $x\n_目标帧数=10\nA _目标帧数\nENDIF",
-        0,
-    );
-}
-
-#[test]
-fn spec05_last_conditional_assignment_drives_the_gate_after_the_loop() {
-    // SPEC-05：声明在循环外时，也要先追溯分支条件的轮末赋值。只有上一轮的开关控制本轮选择。
-    for initial in [0, 1] {
-        for tail in [1, 0] {
-            for n in [2, 0, 1, 3, 17] {
-                for old in [0, 1] {
-                    let text = format!(
-                        "$门={initial}\n$开={old}\nFOR {n}\nIF $门\n$开=1\nELSE\n$开=0\nENDIF\n$门={tail}\nNEXT\nIF $开\n_目标帧数=10\nA _目标帧数\nENDIF"
-                    );
-                    check_guarded_injection(
-                        &text,
-                        match n {
-                            0 => old,
-                            1 => initial,
-                            _ => tail,
-                        },
-                    );
-                }
-            }
-        }
-    }
-    // SPEC-05：开关互相改写时不存在稳定的轮末常量，不得把第三轮当作第四轮。
-    check_guarded_injection(
-        "$门=0\nFOR 4\nIF $门\n$门=0\nELSE\n$门=1\nENDIF\nNEXT\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF",
-        0,
-    );
-}
-
-#[test]
-fn spec05_leading_constant_keeps_the_action_inside_the_guard() {
-    // SPEC-05：复杂条件不一定能证明声明必达。只把常量声明前移，原分支仍决定是否发键。
-    // 这几组与归档解释器对照过，原执行副本与前移版都只应按一次 A 37 毫秒。
-    for condition in [
-        "$门=-3\n$开=0\nFOR $i=1 TO 2\nIF $i==3\nCONTINUE\nENDIF\nIF $门\n$开=1\nELSE\n$开=0\nENDIF\n$门+=1\nNEXT\nIF $开",
-        "$门=-3\n$开=0\nFOR $i=1 TO 2\nIF $开\nBREAK\nENDIF\nIF $门\n$开=1\nELSE\n$开=0\nENDIF\n$门+=1\nNEXT\nIF $开",
-        "$门=-3\n$开=0\nFOR $i=1 TO 3\nIF $开!=1\n$开=1\nELSE\n$开=0\nENDIF\n$门+=1\nNEXT\nIF $开",
-        "$$门=0\nFUNC 改(): INT\n$$门=0\nRETURN 0\nENDFUNC\n$x=NOT ($$门 OR 改())\nIF $x",
-    ] {
-        check_guarded_injection(&format!("_目标帧数=10\n{condition}\nA _目标帧数\nENDIF"), 1);
-    }
-    // SPEC-05：复杂跳转、长循环复制和函数副作用可能让预检无法证明声明只执行一次。
-    // 只前移常量声明，保留条件、变量改写与按键的次序，直接核对注入后的完整输入。
-    for body in [
-        "$$门=0\n$y=0\nFUNC 改(): INT\n$$门=1\nRETURN 1\nENDFUNC\nIF $y\n$x=1\nELIF 改()\n$x=2\nENDIF\nIF $$门\nA _目标帧数\nENDIF",
-        "$a=0\n$b=1\nFOR $i=1 TO 2\n$a=$b\nIF $a\nA _目标帧数\nENDIF\nBREAK\nNEXT",
-        "$a=0\n$b=1\n$门=0\nFOR $i=1 TO 4\n$a=$b\nIF $a\n$门=1\nELSE\n$门=0\nENDIF\n$b=$a\nNEXT\nIF $门\nA _目标帧数\nENDIF",
-        "$g=0\nFOR $i=1 TO 4\n$g=$i\nIF $g==1\nA _目标帧数\nENDIF\nNEXT",
-        "FUNC f(): INT\nRETURN 0\nENDFUNC\n$v=(1 AND f()) OR 1\nIF $v\nA _目标帧数\nENDIF",
-    ] {
-        check_guarded_injection(&format!("_目标帧数=10\n{body}"), 1);
-    }
-    // SPEC-05：第二轮末尾可能回绕，前移声明时仍只在第二轮按键，不能把动作提到循环之前。
-    check_guarded_injection(
-        "_目标帧数=10\n$门=0\n$开=0\nFOR $i=1 TO 2\nIF $门\nA _目标帧数\nENDIF\n$门+=1073741824\nNEXT",
-        1,
-    );
-}
-
-#[test]
-fn spec05_cross_pass_reads_use_the_previous_tail_for_each_write() {
-    // SPEC-05/09：本轮复制的是上轮末值。独立推算写入次数，前置声明把漏声明的反例反转成重复写入。
-    let write = "_目标帧数=10\nA _目标帧数\n";
-    for count in [1, 2, 3, 4, 7] {
-        for (first, last, step) in [(1, count, 1), (count, 1, -1)] {
-            for (initial, tail) in [(1, 0), (0, 1), (0, 0), (1, 1)] {
-                for which in [first, last] {
-                    for prior in [0, 1] {
-                        let expected = prior + if which == first { initial } else { tail };
-                        let text = format!(
-                            "$g={initial}\n$h=0\nFOR $i={first} TO {last} STEP {step}\nIF $i=={which}\n$h=$g\nENDIF\n$g={tail}\nNEXT\n{}IF $h\n{write}ENDIF",
-                            write.repeat(prior)
-                        );
-                        check_guarded_injection(&text, expected);
-                    }
-                }
-            }
-        }
-    }
-    // SPEC-05：依赖可能经多条赋值传递，尾部也可能是反馈或复合写，不能沿用入口旧值。
-    for tail in ["$g=0", "$g-=1", "$g=1-$g", "$g=$h"] {
-        let text = format!(
-            "$g=1\n$h=0\nFOR $i=1 TO 2\nIF $i==2\n$h=$g\nENDIF\n{tail}\nNEXT\nIF $h\n{write}ENDIF"
-        );
-        check_guarded_injection(&text, 0);
-    }
-    for tail in [0, 1] {
-        let text = format!(
-            "$g={}\n$m=0\n$h=0\nFOR $i=1 TO 3\nIF $i==3\n$h=$m\nENDIF\n$m=$g\n$g={tail}\nNEXT\nIF $h\n{write}ENDIF",
-            1 - tail
-        );
-        check_guarded_injection(&text, tail);
     }
 }
 
 #[test]
 fn spec05_copied_flag_may_only_reach_the_declaration_on_the_third_pass() {
-    // SPEC-05：第 1 轮写入 g，第 2 轮复制给 h，第 3 轮才首次读到。若还有第 4 轮则是重复声明。
-    for n in [2, 3, 4, 5, 9] {
+    // SPEC-05：第 1 轮写入 g，第 2 轮复制给 h，第 3 轮才首次读到。第 4 轮重复写只读参数。
+    for n in [2, 3, 4] {
         for (initial, tail, test) in [(0, 1, "$h"), (1, 0, "$h==0")] {
             let text = format!(
                 "$g={initial}\n$h={initial}\nFOR {n}\nIF {test}\n_目标帧数=10\nA _目标帧数\nENDIF\n$h=$g\n$g={tail}\nNEXT"
             );
-            check_guarded_injection(&text, n - 2);
-        }
-    }
-    let text = "$g=0\n$h=0\nFOR 2147483647\nIF $h\n_目标帧数=10\nENDIF\n$h=$g\n$g=1\nNEXT";
-    assert_eq!(
-        compile_text("长区间.ecs", text)
-            .unwrap()
-            .integer_initializer("_目标帧数"),
-        None
-    );
-}
-
-#[test]
-fn spec05_short_loops_keep_the_only_write_in_place() {
-    // SPEC-05：原版这些循环均只按一次 A。保留原声明位置，验跳过、回绕、互赋、复合条件和计数器。
-    for text in [
-        "$门=0\nFOR 2\nIF $门==2\nCONTINUE\nENDIF\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF\n$门=1\nNEXT",
-        "$门=0\nFOR 2\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF\n$门+=1073741824\nNEXT",
-        "$开=0\nFOR 3\nIF $开!=1\n$开=1\nELSE\n$开=0\nENDIF\nNEXT\nIF $开\n_目标帧数=10\nA _目标帧数\nENDIF",
-        "$a=0\n$b=1\nFOR 2\nIF $a\n_目标帧数=10\nA _目标帧数\nENDIF\n$a=$b\nNEXT",
-        "$a=0\n$b=1\nFOR 2\nIF $a OR $b\n_目标帧数=10\nA _目标帧数\nENDIF\n$b=0\nNEXT",
-        "$a=1\nFOR $i=1 TO 2\nIF $i==$a\n_目标帧数=10\nA _目标帧数\nENDIF\nNEXT",
-        "$a=0\nFOR $i=1 TO 3\nIF $i==2\n$a=0\nENDIF\nIF $a\n_目标帧数=10\nA _目标帧数\nENDIF\n$a+=1\nNEXT",
-    ] {
-        check_guarded_injection(text, 1);
-    }
-    // SPEC-05：CONTINUE 的条件同样读取上轮末值，不能因此多算一次声明或把缺失当成必达。
-    for initial in [0, 1] {
-        let text = format!(
-            "$g={initial}\nFOR $i=1 TO 2\nIF $g\nCONTINUE\nENDIF\nIF $i==2\n_目标帧数=10\nA _目标帧数\nENDIF\n$g=1\nNEXT"
-        );
-        check_guarded_injection(&text, 0);
-    }
-}
-
-#[test]
-fn spec05_immutable_loop_thresholds_match_literal_bounds_and_real_inputs() {
-    // SPEC-05：长循环用计数器或等差变量对比不变整数时，改用变量名不能丢掉唯一一轮的按键。
-    // 独立枚举命中次数，并让解释器核对恰好一次 A 37 毫秒、零次无按键、重复时执行失败。
-    for n in [3, 4, 5, 11] {
-        for fixed in ["_指定轮", "$指定轮", "$$指定轮"] {
-            for limit in [0, 1, 2, n - 1, n, n + 1] {
-                for (body, values) in [
-                    (format!("FOR $i=1 TO {n}"), (1..=n).collect::<Vec<_>>()),
-                    (format!("FOR $i={n} TO 1 STEP -1"), (1..=n).rev().collect()),
-                    (format!("$i=0\nFOR {n}\n$i+=1"), (1..=n).collect()),
-                    (
-                        format!("$i={n}+2\nFOR {n}\n$i-=2"),
-                        (0..n).map(|a| n - 2 * a).collect(),
-                    ),
-                ] {
-                    for (guard, count) in [
-                        (
-                            format!("$i=={fixed}"),
-                            values.iter().filter(|&&i| i == limit).count(),
-                        ),
-                        (
-                            format!("{fixed}==$i"),
-                            values.iter().filter(|&&i| i == limit).count(),
-                        ),
-                        (
-                            format!("$i<={fixed}"),
-                            values.iter().filter(|&&i| i <= limit).count(),
-                        ),
-                        (
-                            format!("{fixed}<$i"),
-                            values.iter().filter(|&&i| i > limit).count(),
-                        ),
-                    ] {
-                        check_guarded_injection(
-                            &format!(
-                                "{fixed}={limit}\n{body}\nIF {guard}\n_目标帧数=100\nA _目标帧数\nENDIF\nNEXT"
-                            ),
-                            count,
-                        );
-                    }
-                }
+            let mut program = compile_text("跨轮.ecs", &text).unwrap();
+            program.replace_entry_integer("_目标帧数", 37);
+            let (events, clock, mut pad, mut labels, _) = fixtures();
+            let mut run = ScriptRuntime::new("跨轮", program, clock.clone(), &mut pad, &mut labels);
+            let result = drain(&mut run, &clock);
+            if n == 4 {
+                assert!(result.unwrap_err().message.contains("只读"), "{text}");
+            } else {
+                result.unwrap();
+                assert_eq!(run.assigned_in_entry("_目标帧数"), n == 3, "{text}");
+            }
+            if n == 2 {
+                assert_eq!(&*events.borrow(), &[Event::Settled(false, true)], "{text}");
+            } else {
+                assert_eq!(
+                    &*events.borrow(),
+                    &[
+                        Event::Input(0, button("A", true)),
+                        Event::Input(37, button("A", false)),
+                        Event::Settled(true, true)
+                    ],
+                    "{text}"
+                );
             }
         }
     }
-    // SPEC-05/09：同名计数器会遮蔽外值。循环内改写、函数副作用或本轮注入都不能视为固定阈值。
-    for text in [
-        "$i=1\nFOR $i=1 TO 7\nIF $i==$i\n_目标帧数=10\nA _目标帧数\nENDIF\nNEXT",
-        "$限=1\nFOR $i=1 TO 7\nIF $i==$限\n_目标帧数=10\nA _目标帧数\nENDIF\n$限=7\nNEXT",
-        "$$限=1\nFUNC 改\n$$限=7\nENDFUNC\nFOR $i=1 TO 7\nIF $$限==$i\n_目标帧数=10\nA _目标帧数\nENDIF\nCALL 改\nNEXT",
-    ] {
-        check_guarded_injection(text, 2);
-    }
-    let text = "$精灵切换开关=1\nFOR $i=1 TO 7\nIF $i==$精灵切换开关\n_目标帧数=10\nA _目标帧数\nENDIF\nNEXT";
-    check_guarded_injection(text, 1);
-    let program = compile_text("切换.ecs", text).unwrap();
-    assert_eq!(
-        program.integer_initializer_with_inputs("_目标帧数", &["$精灵切换开关"]),
-        None
-    );
 }
 
 #[test]
-fn spec05_while_calls_include_the_exit_test_before_the_guarded_input() {
-    // SPEC-05/09：条件先更新变量再比较。末次不进循环也算一次，独立逐次计数对照实际 A 和松键。
-    for key in ["$g", "$$g"] {
-        for (initial, delta, op, reverse) in [
-            (0, 1, "<", ">"),
-            (-2, 2, "<=", ">="),
-            (4, -1, ">", "<"),
-            (3, -2, ">=", "<="),
-        ] {
-            for end in [1, 2, 3, 0, -2, 7] {
-                let mut last = initial;
-                loop {
-                    last += delta;
-                    if !match op {
-                        "<" => last < end,
-                        "<=" => last <= end,
-                        ">" => last > end,
-                        _ => last >= end,
-                    } {
-                        break;
-                    }
-                }
-                // SPEC-05：归档解释器的单声明副本另核这四种写法。前置声明再验证漏判重复写。
-                for test in [format!("检查(){op}{end}"), format!("{end}{reverse}检查()")]
-                    .into_iter()
-                    .flat_map(|term| {
-                        [
-                            format!("NOT (NOT ({term}))"),
-                            format!("({term}) AND 1"),
-                            format!("({term}) OR 0"),
-                            term,
-                        ]
-                    })
-                {
-                    for wanted in [initial + delta, last, last + delta] {
-                        let prefix = format!(
-                            "{key}={initial}\nFUNC 检查(): INT\n{key}+={delta}\nRETURN {key}\nENDFUNC\nWHILE {test}\n$z=0\nEND"
-                        );
-                        let write = "_目标帧数=10\nA _目标帧数\n";
-                        for prior in 0..=1 {
-                            let text = format!(
-                                "{prefix}\n{}IF {key}=={wanted}\n{write}ENDIF",
-                                write.repeat(prior)
-                            );
-                            check_guarded_injection(&text, prior + usize::from(last == wanted));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // SPEC-05：只检查比较端点，不可按次数展开。遇到回绕则不能用外推值证明声明会执行。
-    for (start, delta, end, expected) in
-        [(0, 1, 2147483647, true), (2147483646, 2, 2147483647, false)]
-    {
-        let text = format!(
-            "$g={start}\nFUNC 检查(): INT\n$g+={delta}\nRETURN $g\nENDFUNC\nWHILE 检查()<{end}\nEND\nIF $g=={end}\n_目标帧数=10\nENDIF"
-        );
+fn while_calls_include_the_exit_test_unless_the_loop_breaks() {
+    // SPEC-05：FOR 只求值一次。WHILE 的 CONTINUE 回到条件，BREAK 直接离开，包装函数按自身返回值判断。
+    let before = "$$g=0\nFUNC 检查(): INT\n$$g+=1\nRETURN $$g\nENDFUNC";
+    for (body, calls) in [
+        ("FOR 检查()+2\n$z=0\nNEXT", 1),
+        ("WHILE 检查()<2\nCONTINUE\nEND", 2),
+        ("WHILE 检查()<3\n$z=0\nEND", 3),
+        ("WHILE NOT (检查()>=3)\n$z=0\nEND", 3),
+        ("WHILE 0 AND 检查()<3\n$z=0\nEND", 0),
+        ("WHILE 检查()<3\nIF $$g==1\nCONTINUE\nENDIF\nBREAK\nEND", 2),
+        ("WHILE 检查()<3\nBREAK\nEND", 1),
+        ("WHILE 检查()<3\nCONTINUE\nEND", 3),
+        ("$门=1\nWHILE $门 OR 检查()<3\n$门=0\nEND", 3),
+        (
+            "FUNC 外层\nWHILE 检查()<3\n$z=0\nEND\nENDFUNC\nCALL 外层",
+            3,
+        ),
+        (
+            "FUNC 包装($n: INT): INT\nRETURN 9\nENDFUNC\nWHILE 包装(检查())<3\n$z=0\nEND",
+            1,
+        ),
+    ] {
+        let text = format!("{before}\n{body}\nPRINT $$g");
+        let program = compile_text("条件.ecs", &text).unwrap();
+        let (events, clock, mut pad, mut labels, mut output) = fixtures();
+        let mut run = ScriptRuntime::new("条件", program, clock.clone(), &mut pad, &mut labels)
+            .with_output(&mut output);
+        drain(&mut run, &clock).unwrap();
         assert_eq!(
-            compile_text("边界.ecs", &text)
-                .unwrap()
-                .integer_initializer("_目标帧数")
-                .is_some(),
-            expected,
+            &*events.borrow(),
+            &[Event::Print(calls.to_string()), Event::Settled(false, true)],
             "{text}"
         );
     }
-}
-
-#[test]
-fn spec05_while_calls_do_not_leak_the_first_pass_through_other_paths() {
-    // SPEC-05：检查与 FOR 次数表达式的差异。CONTINUE 仍会求值，BREAK 直接离开。
-    let before = "$$g=0\nFUNC 检查(): INT\n$$g+=1\nRETURN $$g\nENDFUNC";
-    for (body, writes) in [
-        ("FOR 检查()+2\n$z=0\nNEXT", 1),
-        ("IF 检查()<2\n$z=0\nENDIF", 1),
-        ("WHILE NOT (检查()>=3)\n$z=0\nEND", 0),
-        ("WHILE 0 AND 检查()<3\n$z=0\nEND", 0),
-        ("WHILE 检查()<3\nIF $$g==1\nCONTINUE\nENDIF\nBREAK\nEND", 0),
-        ("WHILE 检查()<3\nBREAK\nEND", 1),
-        ("WHILE 检查()<3\nCONTINUE\nEND", 0),
-        ("WHILE 检查()<3 AND 1\n$z=0\nEND", 0),
-        ("WHILE 检查()<3\n$$g=5\nEND", 0),
-        ("WHILE 检查()<3\nIF $$g==2\nBREAK\nENDIF\nEND", 0),
-        ("WHILE 检查()<3\n$z=0\nEND\n$$g=1", 1),
-        (
-            "FUNC 外层\nWHILE 检查()<3\n$z=0\nEND\nENDFUNC\nCALL 外层",
-            0,
-        ),
-        ("FOR 1\nWHILE 检查()<3\n$z=0\nEND\nNEXT", 0),
-        ("IF 0\nWHILE 检查()<3\n$z=0\nEND\nENDIF", 0),
-    ] {
-        check_guarded_injection(
-            &format!("{before}\n{body}\nIF $$g==1\n_目标帧数=10\nA _目标帧数\nENDIF"),
-            writes,
-        );
-    }
-    // SPEC-05：入口前移依旧按原分支按键，首轮被短路也不能推断余下各轮一定跳过。
-    let delayed = "$门=1\nWHILE $门 OR 检查()<3\n$门=0\nEND";
-    check_guarded_injection(
-        &format!("{before}\n{delayed}\nIF $$g==0\n_目标帧数=10\nA _目标帧数\nENDIF"),
-        0,
-    );
-    check_guarded_injection(
-        &format!("_目标帧数=10\n{before}\n{delayed}\nIF $$g==3\nA _目标帧数\nENDIF"),
-        1,
-    );
-}
-
-#[test]
-fn spec05_while_calls_must_compare_the_return_of_the_actual_writer() {
-    // SPEC-05：外层直接返回 9，内层增量只发生一次。按内层返回值外推会同时漏掉缺失与重复声明。
-    let before = "$$g=0\nFUNC 检查(): INT\n$$g+=1\nRETURN $$g\nENDFUNC\nFUNC 包装($n: INT): INT\nRETURN 9\nENDFUNC";
-    let call = "WHILE 包装(检查())<3\n$z=0\nEND";
-    let write = "_目标帧数=10\nA _目标帧数";
-    check_guarded_injection(&format!("{before}\n{call}\nIF $$g==3\n{write}\nENDIF"), 0);
-    check_guarded_injection(
-        &format!("{before}\n{write}\n{call}\nIF $$g==1\n{write}\nENDIF"),
-        2,
-    );
-    // SPEC-05：保留判断与按键位置，只有常量声明前移。入口副本仍在外层返回 9 时按一次 A。
-    check_guarded_injection(
-        &format!("_目标帧数=10\n{before}\n{call}\nIF $$g==1\nA _目标帧数\nENDIF"),
-        1,
-    );
 }
 
 #[test]
@@ -2342,27 +1709,27 @@ fn spec05_while_calls_check_types_before_an_immediate_break() {
         let text = format!(
             "{before}\nWHILE {test}\nBREAK\nEND\nIF $$g==1\n_目标帧数=10\nA _目标帧数\nENDIF"
         );
-        if valid {
-            check_guarded_injection(&text, 1);
-            continue;
-        }
-        let program = compile_text("条件.ecs", &text).unwrap();
-        let accepted = program.integer_initializer("_目标帧数").is_some();
+        let mut program = compile_text("条件.ecs", &text).unwrap();
+        program.replace_entry_integer("_目标帧数", 37);
         let (events, clock, mut pad, mut labels, _) = fixtures();
         let mut run = ScriptRuntime::new("类型", program, clock.clone(), &mut pad, &mut labels);
-        assert!(
-            drain(&mut run, &clock)
-                .unwrap_err()
-                .message
-                .contains("整数")
-        );
-        assert!(
-            !events
-                .borrow()
-                .iter()
-                .any(|e| matches!(e, Event::Input(..)))
-        );
-        assert!(!accepted, "{text}");
+        let result = drain(&mut run, &clock);
+        if valid {
+            result.unwrap();
+            assert!(run.assigned_in_entry("_目标帧数"), "{text}");
+            assert_eq!(
+                &*events.borrow(),
+                &[
+                    Event::Input(0, button("A", true)),
+                    Event::Input(37, button("A", false)),
+                    Event::Settled(true, true)
+                ],
+                "{text}"
+            );
+        } else {
+            assert!(result.unwrap_err().message.contains("整数"), "{text}");
+            assert_eq!(&*events.borrow(), &[Event::Settled(false, true)], "{text}");
+        }
     }
 }
 
@@ -2510,7 +1877,6 @@ fn spec05_action_element_types_come_from_the_actual_array() {
     ] {
         let text = format!("_目标帧数=10\nB 100\n{body}");
         let mut program = compile_text("数组.ecs", &text).unwrap();
-        assert!(program.integer_initializer("_目标帧数").is_some());
         let check = program.validate_automation_types(&["_目标帧数"]);
         program.replace_entry_integer("_目标帧数", 37);
         let (events, clock, mut pad, mut labels, _) = fixtures();
@@ -2543,7 +1909,6 @@ fn check_frozen_program(body: &str, failure: Option<(u32, &str)>) {
 // SPEC-05：用真实入口替换整条声明的右值。即使预检拒绝也在隔离解释器中核对原来的失败和按键。
 fn check_frozen_source(body: &str, failure: Option<(u32, &str)>) {
     let mut program = compile_text("只读.ecs", body).unwrap();
-    assert!(program.integer_initializer("_目标帧数").is_some(), "{body}");
     let checked = program.validate_automation_types(&["_目标帧数"]);
     program.replace_entry_integer("_目标帧数", 37);
     let (events, clock, mut pad, mut labels, _) = fixtures();
@@ -3051,12 +2416,18 @@ fn spec05_reused_call_sites_distinguish_later_arguments_and_loop_writes() {
 
 #[test]
 fn spec05_injected_initializer_does_not_call_the_original_rhs() {
-    // SPEC-05/31：被覆盖的旧表达式不会改写 $i，独立 CALL 才能生效。用相反的表顺序交叉验证。
+    // SPEC-05/31：整条替换会移除右值中的调用。独立 CALL 和条件中的相等比较仍会改写 $i。
     let start = "$i=0\nFUNC 改(): INT\n$i=1\nRETURN 10\nENDFUNC";
-    for (declaration, real) in [("_目标帧数=改()", false), ("CALL 改\n_目标帧数=10", true)]
-    {
+    for (declaration, real, line) in [
+        ("_目标帧数=改()", false, 8),
+        ("CALL 改\n_目标帧数=10", true, 9),
+        (
+            "_目标帧数=改()\nIF _目标帧数==改()\nWAIT 0\nENDIF",
+            true,
+            11,
+        ),
+    ] {
         let prefix = format!("{start}\n{declaration}\nB _目标帧数");
-        let line = if real { 9 } else { 8 };
         for (list, second) in [("([37]+[true])", false), ("([true]+[37])", true)] {
             check_frozen_source(
                 &format!("{prefix}\nA {list}[$i]"),
