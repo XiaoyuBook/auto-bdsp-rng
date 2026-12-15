@@ -2365,3 +2365,170 @@ fn spec05_while_calls_check_types_before_an_immediate_break() {
         assert!(!accepted, "{text}");
     }
 }
+
+#[test]
+fn spec05_action_types_preserve_the_source_scope_and_actual_hold() {
+    // SPEC-05/30：导入与入口的单 $ 各自绑定，函数可先定义。WHILE 的赋值留在外层，
+    // 而 FOR 计数器在 NEXT 和 BREAK 之后必须还原。既验证文件和行号，也实跑同一副本。
+    for (main, library, file, line) in [
+        ("$n=37\nA $n", "$n=true", "", 0),
+        (
+            "$n=true\nCALL 动作",
+            "FUNC 动作\nA $n\nENDFUNC\n$n=37",
+            "",
+            0,
+        ),
+        (
+            "$n=37\nCALL 动作",
+            "FUNC 动作\nA $n\nENDFUNC\n$n=true",
+            "lib/库.ecs",
+            2,
+        ),
+        ("$n=true\nFOR $n=37 TO 37\nA $n\nNEXT", "", "", 0),
+        (
+            "$n=true\nFOR $n=1 TO 1\nBREAK\nNEXT\nA $n",
+            "",
+            "入口.ecs",
+            6,
+        ),
+        ("WHILE 1\n$n=true\nBREAK\nEND\nA $n", "", "入口.ecs", 6),
+        (
+            "WHILE 1\nWHILE 1\n$n=true\nBREAK 2\nEND\nEND\nWAIT $n",
+            "",
+            "入口.ecs",
+            8,
+        ),
+        (
+            "FUNC 动作($n: BOOL)\nA $n\nENDFUNC\n$n=37\nCALL 动作(true)",
+            "",
+            "入口.ecs",
+            3,
+        ),
+        (
+            "FUNC 时长(): INT\nRETURN false\nENDFUNC\nA 时长()",
+            "",
+            "入口.ecs",
+            3,
+        ),
+    ] {
+        let program = compile_bundle(&import_bundle(main, library)).unwrap();
+        let check = program.validate_automation_types(&[]);
+        let (events, clock, mut pad, mut labels, _) = fixtures();
+        let mut run = ScriptRuntime::new("作用域", program, clock.clone(), &mut pad, &mut labels);
+        let executed = drain(&mut run, &clock);
+        if line == 0 {
+            executed.unwrap();
+            check.unwrap();
+            assert!(
+                events
+                    .borrow()
+                    .contains(&Event::Input(37, button("A", false))),
+                "{main}"
+            );
+        } else {
+            assert!(executed.is_err(), "{main}");
+            let error = check.expect_err(main);
+            assert_eq!(
+                (error.location.file.as_str(), error.location.line),
+                (file, line)
+            );
+        }
+    }
+}
+
+#[test]
+fn spec05_action_arrays_distinguish_literal_types_from_concatenation() {
+    // SPEC-05：字面量必须同型。Rust 的数组拼接和整表替换可改变取到的元素类型，
+    // 编译期不能把先前的布尔元素误当成现在的按键时长。
+    for (text, ok) in [
+        ("$a=[true]\n$a=[37]\nA $a[0]", true),
+        ("$a=[37]\n$a=[true]\nA $a[0]", false),
+        ("$a=[true]\nIF 1\n$a=[37]\nENDIF\nA $a[0]", true),
+        ("$a=[true]+[37]\nA $a[1]", true),
+        ("A [37,true][0]", false),
+        ("A LEN([37,false])", false),
+        ("A LEN([true,'1'])", false),
+    ] {
+        let program = compile_text("数组.ecs", text).unwrap();
+        let check = program.validate_automation_types(&[]);
+        let (events, clock, mut pad, mut labels, _) = fixtures();
+        let mut run = ScriptRuntime::new("数组", program, clock.clone(), &mut pad, &mut labels);
+        assert_eq!(drain(&mut run, &clock).is_ok(), ok, "{text}");
+        assert_eq!(
+            events
+                .borrow()
+                .contains(&Event::Input(37, button("A", false))),
+            ok,
+            "{text}"
+        );
+        assert_eq!(check.is_ok(), ok, "{text}: {check:?}");
+    }
+}
+
+#[test]
+fn spec05_action_element_types_come_from_the_actual_array() {
+    // SPEC-05/30：Rust 函数边界只检查是否为数组，不按签名转换元素。空切片可从头 APPEND，
+    // 不能用原表或形参名字推定首元素，也不能仅因数组签名不同就拒绝只取长度的合法调用。
+    let mut mismatches = Vec::new();
+    for (body, hold) in [
+        ("$i=0\nA [true,false][$i]", None),
+        ("$i=0\nA [37,2][$i]", Some(37)),
+        ("$i=0\nA '1'[$i]", None),
+        ("FUNC 试\n$a=[true]\nA $a[0]\nENDFUNC\nCALL 试", None),
+        ("FUNC 试\n$a=[37]\nA $a[0]\nENDFUNC\nCALL 试", Some(37)),
+        ("A [[true]][0][0]", None),
+        ("A [[37]][0][0]", Some(37)),
+        ("A ([37]+[true])[1]", None),
+        ("A APPEND([true][0:0],37)[0]", Some(37)),
+        ("A APPEND([],true)[0]", None),
+        (
+            "CALL 计时([37])\nFUNC 计时($a: BOOL[])\nA $a[0]\nENDFUNC",
+            Some(37),
+        ),
+        (
+            "CALL 计时([true])\nFUNC 计时($a: INT[])\nA $a[0]\nENDFUNC",
+            None,
+        ),
+        (
+            "CALL 计时([true])\nFUNC 计时($a: INT[])\nA LEN($a)\nENDFUNC",
+            Some(1),
+        ),
+        (
+            "A 计时()[0]\nFUNC 计时(): BOOL[]\nRETURN [37]\nENDFUNC",
+            Some(37),
+        ),
+        (
+            "A 计时()[0]\nFUNC 计时(): INT[]\nRETURN [true]\nENDFUNC",
+            None,
+        ),
+        ("$a=[37]\nIF 1\n$a=[true]\nENDIF\nA $a[0]", None),
+        ("$a=[37]\nIF 0\n$a=[true]\nENDIF\nA $a[0]", Some(37)),
+        (
+            "$a=[true]\nFUNC 改\n$a=[37]\nENDFUNC\nCALL 改\nA $a[0]",
+            Some(37),
+        ),
+    ] {
+        let text = format!("_目标帧数=10\nB 100\n{body}");
+        let mut program = compile_text("数组.ecs", &text).unwrap();
+        assert!(program.integer_initializer("_目标帧数").is_some());
+        let check = program.validate_automation_types(&["_目标帧数"]);
+        program.replace_entry_integer("_目标帧数", 37);
+        let (events, clock, mut pad, mut labels, _) = fixtures();
+        let mut run = ScriptRuntime::new("数组", program, clock.clone(), &mut pad, &mut labels);
+        assert_eq!(drain(&mut run, &clock).is_ok(), hold.is_some(), "{body}");
+        assert!(
+            events
+                .borrow()
+                .contains(&Event::Input(100, button("B", false)))
+        );
+        let release = events.borrow().iter().find_map(|e| match e {
+            Event::Input(t, key) if *key == button("A", false) => Some(*t - 100),
+            _ => None,
+        });
+        assert_eq!(release, hold, "{body}");
+        if check.is_ok() != hold.is_some() {
+            mismatches.push((body, check));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}

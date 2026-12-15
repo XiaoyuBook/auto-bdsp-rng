@@ -488,3 +488,86 @@ fn spec31_flash_header_is_only_a_deadline_in_the_shiny_slot() {
         }
     }
 }
+
+#[test]
+fn spec05_loop_and_action_operand_types_follow_the_lexical_scope() {
+    // SPEC-05/09/30：入口、调用栈与导入库的同名量要分开。布尔判断仍能用于 IF 和 WHILE，
+    // 只有次数、边界、步长和动作时长等整数位置不能接收它。动态读数不靠执行脚本猜测。
+    for expr in [
+        "true",
+        "1 OR 0",
+        "NOT 0",
+        "1==1",
+        "1.5",
+        "1/2.0",
+        "'1'",
+        "[1]",
+        "判断()",
+        "$值",
+        "[true][0]",
+    ] {
+        for action in [
+            format!("FOR {expr}\nNEXT"),
+            format!("FOR $i={expr} TO 1\nNEXT"),
+            format!("FOR $i=1 TO {expr}\nNEXT"),
+            format!("FOR $i=1 TO 2 STEP {expr}\nNEXT"),
+            format!("WAIT {expr}"),
+            format!("CALL WAIT({expr})"),
+            format!("HOME {expr}"),
+            format!("LS (1,2), {expr}"),
+            format!("RS 45.5, {expr}"),
+        ] {
+            let text = format!(
+                "$值=1 AND 1\n_目标帧数=100\n{action}\nFUNC 判断(): BOOL\nRETURN true\nENDFUNC"
+            );
+            let bundle = ScriptBundle::standalone("入口.ecs", &text);
+            let result = FrozenScript::compile_for_slot(&bundle, "advance");
+            assert!(result.is_err(), "{action}");
+            let why = result.unwrap_err().message;
+            assert!(
+                why.contains("入口.ecs:3:") && why.contains("整数"),
+                "{action}: {why}"
+            );
+        }
+    }
+    for text in [
+        "IF true\nFOR 2\nWAIT 0\nNEXT\nENDIF\nWHILE 1 OR 0\nBREAK\nEND",
+        "$时长=true\nFOR $时长=0 TO 1\nWAIT $时长\nNEXT\nIF $时长\nA 1\nENDIF",
+        "$时长=true\nFUNC 计时($时长: INT)\nWAIT $时长\nENDFUNC\nCALL 计时(3)",
+        "FOR 次数()\nWAIT RAND(10)\nNEXT\nFUNC 次数(): INT\nRETURN 2\nENDFUNC",
+        "LS 45.5, 30\nRS (128,128), 10\nA DOWN\nA UP\nWAIT LEN('时长')",
+        "IF 0\nFOR 1/0\nNEXT\nFOR $i=1 TO 2 STEP 0\nNEXT\nENDIF\nWAIT $$TIME",
+        "$a=['字']+[1]\nA $a[1]",
+    ] {
+        let bundle = ScriptBundle::standalone("合法.ecs", format!("_目标帧数=1\n{text}"));
+        FrozenScript::compile_for_slot(&bundle, "advance")
+            .unwrap_or_else(|e| panic!("{text}: {e:?}"));
+    }
+}
+
+#[test]
+fn spec05_integer_action_arguments_are_checked_inside_expressions() {
+    // SPEC-05：外层 WAIT 或 FOR 看到返回 INT 不代表内层函数、下标和运算能完成。
+    // 动作在前、声明在后也必须在冻结时指出实际错误行，不能先运行 B。
+    for expr in ["false", "1 OR 0", "1.0", "'2'", "[1]", "$布尔", "判断()"] {
+        for action in [
+            format!("FOR RAND({expr})\nNEXT"),
+            format!("FOR 计时({expr})\nNEXT"),
+            format!("WAIT $表[{expr}]"),
+            format!("WAIT LEN($表[{expr}:1])"),
+            format!("WAIT LEN($表[0:{expr}])"),
+            format!("WAIT ({expr}) + 1"),
+        ] {
+            let text = format!(
+                "$表=[1,2]\n$布尔=false\nB 100\n{action}\n_目标帧数=10\nFUNC 判断(): BOOL\nRETURN true\nENDFUNC\nFUNC 计时($n: INT): INT\nRETURN $n\nENDFUNC"
+            );
+            let bundle = ScriptBundle::standalone("嵌套.ecs", text);
+            let result = FrozenScript::compile_for_slot(&bundle, "advance");
+            assert!(result.is_err(), "{action}");
+            assert!(
+                result.unwrap_err().message.contains("嵌套.ecs:4:"),
+                "{action}"
+            );
+        }
+    }
+}

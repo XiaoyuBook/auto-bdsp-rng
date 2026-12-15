@@ -79,6 +79,13 @@ impl FrozenScript {
             None
         };
         let program = compile_bundle(bundle).map_err(WorkflowFailure::script)?;
+        // SPEC-05/09：过帧脚本可能先按键再进入错误的 FOR。冻结时同时检查动作类型，
+        // 交给下方按实际模式判断的入口开关不在这里重复推断。
+        let inputs: &[&str] = match slot {
+            "advance" => &[ADVANCE_PARAMETER, UNDERGROUND_LOCAL, SWITCH_LOCAL],
+            "shiny" => &[HIT_PARAMETER, TELEPORT_PARAMETER],
+            _ => &[],
+        };
         // 如有视觉标签，在启动前报告缺失资产，避免运行中才发现路径有误。
         for label in program.label_references() {
             if !bundle.labels.contains_key(label) {
@@ -88,6 +95,16 @@ impl FrozenScript {
         // SPEC-05：神奥图鉴先声明局部变量。自动任务按编译后的主流程检查可注入整数，
         // 编辑器仍只展示文件顶部可编辑的参数，不能据此判断执行副本能否接受推进量。
         let has_advance_parameter = program.integer_initializer(ADVANCE_PARAMETER).is_some();
+        if let Err(error) = program.validate_automation_types(inputs) {
+            // SPEC-05：声明本身引用了错误类型时，同时保留参数名和源文件行号。
+            return Err(WorkflowFailure::script(
+                if slot == "advance" && !has_advance_parameter {
+                    format!("无法确认整数参数 {ADVANCE_PARAMETER}。{error}")
+                } else {
+                    error.to_string()
+                },
+            ));
+        }
         // SPEC-09/31：原版开关和瞬移槽要求固定数字。推进量与闪帧会在该次执行前改写，不能拿
         // 默认 1000 或 60 证明依赖它的唯一声明必然执行，否则脚本可正常退出却没有实际换队首。
         let fixed_integer = |name, inputs: &[&str]| {

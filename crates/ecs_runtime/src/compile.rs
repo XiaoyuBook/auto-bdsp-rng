@@ -1,3 +1,5 @@
+mod automation_types;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::rc::Rc;

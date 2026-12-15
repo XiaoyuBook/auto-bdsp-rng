@@ -144,6 +144,8 @@ fn spec05_loop_advance_reaches_the_wire_after_gateway_admission() {
 
     // SPEC-05：达克莱伊黄金行 295，Delay 258，无闪帧。测种后应过 37 帧，验证不会按默认 10 松开。
     for text in [
+        // SPEC-05：函数返回的整数和遮蔽布尔变量的 FOR 计数器都能用，覆盖量仍是 37。
+        "_目标帧数=10\n$n=true\nFOR $n=次数() TO 1\nA _目标帧数\nNEXT\nFUNC 次数(): INT\nRETURN 1\nENDFUNC",
         "FOR 2\n_目标帧数=10\nA _目标帧数\nBREAK\nNEXT",
         // SPEC-05：条件第二次调用才退出，退出时的计数应能让唯一声明实际接到 37。
         "$g=0\nFUNC 检查(): INT\n$g+=1\nRETURN $g\nENDFUNC\nWHILE 检查()<2\n$z=0\nEND\nIF $g==2\n_目标帧数=10\nA _目标帧数\nENDIF",
@@ -474,5 +476,102 @@ fn spec31_only_the_hit_slot_interprets_the_flash_header() {
     assert_eq!(err.code.as_deref(), Some("PREFLIGHT_BLOCKED"));
     assert!(err.message.contains("_闪帧"), "{err:?}");
     assert_eq!(replay.reports(), before);
+    replay.shutdown();
+}
+
+#[test]
+fn spec05_non_integer_actions_block_before_any_seed_or_advance_key() {
+    // SPEC-05：原版在编译脚本时拒绝这些类型。旧网关已发出 ZL、三次 L、B 才报错。
+    let replay = Replay::new(|_, _, _| String::new(), |_| {});
+    let ivs = [31, 22, 31, 25, 27, 31];
+    for (line, case) in [
+        (7, "FOR 0 AND 改()\n$x=1\nNEXT"),
+        (7, "FOR 改()>=1\n$x=1\nNEXT"),
+        (7, "FOR $i=true TO 2\n$x=1\nNEXT"),
+        (7, "FOR $i=0 TO '2'\n$x=1\nNEXT"),
+        (7, "FOR $i=0 TO 2 STEP 1.0\n$x=1\nNEXT"),
+        (8, "$n=1 OR 0\nFOR $n\n$x=1\nNEXT"),
+        (7, "WAIT 1 OR 0"),
+        (7, "A true"),
+        (7, "LS LEFT, 1.0"),
+    ] {
+        let text = format!(
+            "$g=0\nFUNC 改(): INT\n$g=1\nRETURN 1\nENDFUNC\nB 100\n{case}\n_目标帧数=10\nA _目标帧数"
+        );
+        replay.request("scripts.save", json!({"path":"advance.txt","text":text}));
+        for max_wait in [1, 295] {
+            let config = full_hunt_config(json!({
+                "target":{"species":491,"groups":[{"ivMin":ivs,"ivMax":ivs,"height":[143,143],"weight":[70,70]}]},
+                "seedConfigId":"config_hunt_replay.json","start":"script","range":295,"maxWait":max_wait,
+                "delay":{"strategy":"fixed","base":258,"nextEstimate":258,"window":5},"shinyThresholdSec":0,
+                "scripts":{"seed":"seed.txt","advance":"advance.txt","shiny":"shiny.txt"}
+            }));
+            let before = replay.reports();
+            let payload = json!({"config":config});
+            let checks = replay.request("hunt.preflight", payload.clone());
+            let item = checks["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == "advance")
+                .unwrap();
+            assert_eq!(item["status"], "missing", "{case}: {item}");
+            let detail = item["detail"].as_str().unwrap();
+            assert!(
+                detail.contains(&format!("advance.txt:{line}:")) && detail.contains("整数"),
+                "{case}: {detail}"
+            );
+            let error = replay.core.request("hunt.start", payload).unwrap_err();
+            assert_eq!(error.code.as_deref(), Some("PREFLIGHT_BLOCKED"));
+            assert!(error.message.contains("过帧脚本") && error.message.contains(detail));
+            assert_eq!(before, replay.reports());
+        }
+        assert_eq!(
+            replay.request("scripts.read", json!({"path":"advance.txt"}))["text"],
+            text
+        );
+    }
+    replay.shutdown();
+}
+
+#[test]
+fn spec05_valid_injection_does_not_hide_operand_or_variable_errors() {
+    // SPEC-05：491 锁 129，Delay 92。原先 B 已经按注入值按住 37 ms 并松开才报错。
+    // 普通变量类型改变也须在测种前拦截。声明本身正确，错误只能归到相应的源行。
+    let replay = Replay::new(|_, _, _| String::new(), |_| {});
+    let config = full_hunt_config(json!({
+        "target":{"species":491,"groups":[{"height":[72,72],"weight":[124,124]}]},
+        "seedConfigId":"config_hunt_replay.json","start":"script","range":160,"maxWait":1,
+        "delay":{"strategy":"fixed","base":92,"nextEstimate":92,"window":5},"shinyThresholdSec":0,
+        "scripts":{"seed":"seed.txt","advance":"advance.txt","shiny":"shiny.txt"}
+    }));
+    for (body, line, reason) in [
+        ("B _目标帧数\nFOR 0 AND 1\nA 100\nNEXT", 3, "整数"),
+        ("B 100\n$x=0\n$x=NOT $x", 4, "$x"),
+        ("B 100\nWHILE 1\n$n=true\nBREAK\nEND\nWAIT $n", 7, "整数"),
+        ("B 100\nWAIT LEN([1,true])", 3, "数组"),
+        ("B 100\nFOR RAND(false)\nNEXT", 3, "整数"),
+    ] {
+        let text = format!("_目标帧数=10\n{body}");
+        replay.request("scripts.save", json!({"path":"advance.txt","text":text}));
+        let before = replay.reports();
+        let payload = json!({"config":config});
+        let checks = replay.request("hunt.preflight", payload.clone());
+        let item = checks["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == "advance")
+            .unwrap();
+        assert_eq!(item["status"], "missing", "{item}");
+        let error = replay.core.request("hunt.start", payload).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("PREFLIGHT_BLOCKED"));
+        assert!(
+            error.message.contains(&format!("advance.txt:{line}:"))
+                && error.message.contains(reason),
+            "{body}: {error:?}"
+        );
+        assert_eq!(before, replay.reports());
+    }
     replay.shutdown();
 }
