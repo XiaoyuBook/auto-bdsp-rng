@@ -19,6 +19,8 @@ const SOURCE_EXT = /\.(?:rs|ts|tsx|mjs|js|ps1)$/;
 // 只有生产和测试代码中的条款注释才算“源码注释”，门禁脚本自身不计入。
 const SPEC_COMMENT_EXT = /\.(?:rs|ts|tsx)$/;
 const LOCAL_LINK = /thread:\/\/|[?&]hostId=/;
+// 只在本机有效的链接目标：Windows 盘符路径（单字母后跟冒号，没有这样的网址协议）、UNC 共享路径和 file: 地址。
+const LOCAL_PATH = /^(?:[a-z]:|\\\\|file:)/i;
 // 标识符标签：函数、类型、常量或测试名，可带 `::` 路径。带扩展名的文件名不算标识符。
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*$/;
 const LINE_ANCHOR = /^L(\d+)(?:-L?\d+)?$/;
@@ -184,6 +186,11 @@ export function checkRepository({ root, files, baseline = [], budgets = {} }) {
       if (LOCAL_LINK.test(plain)) errors.push(`${doc}:${line}: 引用了本机专用的会话链接（thread:// 或 hostId=），其他机器无法打开`);
     }
     for (const { line, label, dest } of markdownLinks(text)) {
+      // 盘符的写法与网址协议相同（`D:` 对 `https:`），必须先于协议判断，否则会被当作外链跳过。
+      if (LOCAL_PATH.test(dest)) {
+        errors.push(`${doc}:${line}: 链接指向本机绝对路径：${dest}。改用仓库内相对路径（R.7）`);
+        continue;
+      }
       if (/^[a-z][a-z0-9+.-]*:/i.test(dest) || dest.startsWith('//')) continue;
       const hash = dest.indexOf('#');
       const pathPart = decode(hash < 0 ? dest : dest.slice(0, hash));

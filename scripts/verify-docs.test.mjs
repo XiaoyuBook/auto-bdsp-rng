@@ -170,6 +170,37 @@ describe('本机专用链接', () => {
   test('行内代码和代码围栏里提到这种写法不算引用', () => {
     assert.deepEqual(check({ 'docs/a.md': '不要提交 `thread://…?hostId=local`。\n```\nthread://x\n```\n' }).errors, []);
   });
+
+  test('反例：12-15 防御性模式草稿把盘符路径当链接，门禁曾当作网址协议跳过', () => {
+    const draft = '[prepared_tid_preserves_damage_during_takeover](D:/codex_project/auto_bdsp_rng/crates/bdsp_core_gateway/tests/hunt_transactions.rs:229)\n';
+    const { errors } = check({ 'docs/draft.md': draft });
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /^docs\/draft.md:1: 链接指向本机绝对路径/);
+  });
+
+  test('属性：盘符、UNC 和 file: 链接都报本机路径，网址和仓库内相对链接不受影响', () => {
+    for (const seed of [5, 13, 20261215]) {
+      const random = rng(seed);
+      const pick = (items) => items[Math.floor(random() * items.length)];
+      for (let round = 0; round < 60; round++) {
+        const letter = String.fromCharCode(65 + Math.floor(random() * 26));
+        const drive = random() < 0.5 ? letter : letter.toLowerCase();
+        const slash = pick(['/', '\\']);
+        const segments = Array.from({ length: 1 + Math.floor(random() * 3) }, () => pick(['dev', 'codex_project', 'auto-bdsp-rng', 'a.rs']));
+        const local = pick([
+          `${drive}:${slash}${segments.join(slash)}`,
+          `<${drive}:${slash}${segments.join(slash)}>`,
+          `\\\\host\\share\\${segments.join('\\')}`,
+          `${pick(['file', 'FILE'])}:///${drive}:/${segments.join('/')}`,
+        ]);
+        const remote = pick(['https://example.com/a', 'http://example.com', 'mailto:x@example.com']);
+        const doc = `[本机](${local}) [远端](${remote}) [仓库](b.md)\n`;
+        const { errors } = check({ 'docs/a.md': doc, 'docs/b.md': '# b\n' });
+        assert.equal(errors.length, 1, `seed=${seed} round=${round} link=${local}`);
+        assert.match(errors[0], /链接指向本机绝对路径/, `seed=${seed} round=${round} link=${local}`);
+      }
+    }
+  });
 });
 
 describe('SPEC 追踪', () => {
