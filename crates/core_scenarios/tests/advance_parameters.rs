@@ -618,3 +618,60 @@ fn spec05_valid_injection_does_not_hide_operand_or_variable_errors() {
     }
     replay.shutdown();
 }
+
+#[test]
+fn spec05_one_based_duration_tables_are_checked_before_the_seed_key() {
+    // SPEC-05：491 锁定 295，Delay 258 时注入 37。原先按完 ZL、三次 L 和 A 才碰到第二项。
+    // 即使本轮可以原地等，已选的槽仍需检查。正确的整数表和只用整数的一轮不受影响。
+    let replay = Replay::new(|_, _, _| String::new(), |_| {});
+    let ivs = [31, 22, 31, 25, 27, 31];
+    let mut config = full_hunt_config(json!({
+        "target":{"species":491,"groups":[{"ivMin":ivs,"ivMax":ivs,"height":[143,143],"weight":[70,70]}]},
+        "seedConfigId":"config_hunt_replay.json","start":"script","range":295,"maxWait":1,
+        "delay":{"strategy":"fixed","base":258,"nextEstimate":258,"window":5},"shinyThresholdSec":0,
+        "scripts":{"seed":"seed.txt","advance":"advance.txt","shiny":"shiny.txt"}
+    }));
+    let before = replay.reports();
+    for max_wait in [1, 295] {
+        config["maxWait"] = json!(max_wait);
+        let payload = json!({"config":config, "delayUpdates":[{
+            "species":491,"starter":false,"delay":config["delay"]
+        }]});
+        for (end, extra, index, last, bad_line) in [
+            (2, "", "$i-1", "71", 0),
+            (1, "", "$i-1", "true", 0),
+            (2, "", "$i-1", "true", 3),
+            (2, "$j=$i-1\n", "$j", "true", 4),
+            (2, "$p=17\n", "2-$i", "'错'", 4),
+        ] {
+            let text = format!(
+                "_目标帧数=10\nFOR $i=1 TO {end}\n{extra}A ([_目标帧数]+[{last}])[{index}]\nNEXT"
+            );
+            replay.request("scripts.save", json!({"path":"advance.txt", "text":text}));
+            let checks = replay.request("hunt.preflight", payload.clone());
+            let item = checks["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == "advance")
+                .unwrap();
+            if bad_line == 0 {
+                assert_eq!(item["status"], "ok", "{text}: {item}");
+            } else {
+                assert_eq!(item["status"], "missing", "{text}: {item}");
+                let error = replay
+                    .core
+                    .request("hunt.start", payload.clone())
+                    .unwrap_err();
+                assert_eq!(error.code.as_deref(), Some("PREFLIGHT_BLOCKED"));
+                assert!(
+                    error.message.contains(&format!("advance.txt:{bad_line}:"))
+                        && error.message.contains("整数"),
+                    "{error:?}"
+                );
+            }
+            assert_eq!(replay.reports(), before);
+        }
+    }
+    replay.shutdown();
+}

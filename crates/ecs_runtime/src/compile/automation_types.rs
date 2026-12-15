@@ -2,7 +2,8 @@
 //! 不执行指令、读取设备或按玩家的循环次数展开，编辑器仍可保存和检查未完成的脚本。
 
 use super::{
-    Elements, Function, Initial, Op, ScriptError, ScriptProgram, Value, assignment, expr, head,
+    Elements, Expr, Function, Initial, Op, ScriptError, ScriptProgram, Value, assignment, expr,
+    head, integer_literal,
 };
 use Initial::{Array, DynamicBool, DynamicDouble, DynamicInt, Known, Text};
 use std::{
@@ -151,7 +152,7 @@ fn common_type(left: &Operand, right: &Operand) -> Operand {
     }
 }
 
-// SPEC-05：已知计数器直接用作动作下标时，按拼接段与步长求交。不按玩家写的
+// SPEC-05：已知计数器参与计算动作下标时，按拼接段与步长求交。不按玩家写的
 // 循环次数试跑，也不把仅在被跳过的下标上出现的布尔值认作一次真实按键。
 #[derive(Clone, Copy)]
 struct IndexRange {
@@ -161,12 +162,77 @@ struct IndexRange {
 }
 
 impl IndexRange {
-    fn non_integer(self, table: &Initial) -> Option<&'static str> {
-        let Array(Some(len), _) = table else {
+    // SPEC-05：页码常从 1 开始，数组从 0 开始。只沿能证明实际访问集合的整数运算
+    // 传递范围。按解释器的 i32 回绕求端点，跨过回绕分界时不能把两端之间全部当成必经。
+    fn mapped(self, op: &str, n: i32, reversed: bool) -> Option<Self> {
+        let apply = |v: i64| {
+            let (a, b) = if reversed {
+                (n, v as i32)
+            } else {
+                (v as i32, n)
+            };
+            index_operation(op, a, b).map(i64::from)
+        };
+        let (a, b) = (apply(self.low)?, apply(self.high)?);
+        let mut out = Self {
+            low: a.min(b),
+            high: a.max(b),
+            step: (b - a).abs().max(1),
+        };
+        let span = self.high - self.low;
+        if span <= self.step {
+            return Some(out);
+        }
+        let n = i64::from(n);
+        let scale = match op {
+            "-" if reversed => -1,
+            "+" | "-" => 1,
+            "*" => n,
+            "/" if !reversed && self.step == 1 && !(n == -1 && self.low == i64::from(i32::MIN)) => {
+                // 连续整数除以非零常数只会停留或步进一格，不会跳过商之间的整数。
+                out.step = 1;
+                return Some(out);
+            }
+            "/" if !reversed && self.step % n == 0 && self.low % n == 0 => {
+                out.step = (self.step / n).abs();
+                return (b - a == span / n).then_some(out);
+            }
+            // SPEC-05：连续非负页码按周期轮流取表项。低位掩码只在等价于取余时使用。
+            "%" | "&" if !reversed && self.low >= 0 && self.step == 1 => {
+                let period = if op == "%" {
+                    n.abs()
+                } else if n >= 0 && ((n + 1) as u64).is_power_of_two() {
+                    n + 1
+                } else {
+                    return None;
+                };
+                if span + 1 >= period {
+                    return Some(Self {
+                        low: 0,
+                        high: period - 1,
+                        step: 1,
+                    });
+                }
+                if b - a != span {
+                    return None;
+                }
+                1
+            }
+            _ => return None,
+        };
+        if b - a != span.checked_mul(scale)? {
             return None;
+        }
+        out.step = (self.step * scale.abs()).max(1);
+        Some(out)
+    }
+
+    fn selected_types(self, table: &Initial, found: &mut BTreeSet<&'static str>) {
+        let Array(Some(len), _) = table else {
+            return;
         };
         if self.low < 0 || self.high >= *len as i64 {
-            return None;
+            return;
         }
         let mut pending = vec![(table, self.low, self.high)];
         let mut seen = BTreeSet::new();
@@ -193,14 +259,149 @@ impl IndexRange {
                 }
                 // 字面量本段元素同型。遇到无法证明的元素，保留运行期检查。
                 _ => {
-                    let ty = kind(&part.element(first as usize));
-                    if !matches!(ty, "INT" | UNKNOWN) {
-                        return Some(ty);
-                    }
+                    found.insert(kind(&part.element(first as usize)));
                 }
             }
         }
-        None
+    }
+}
+
+fn index_operation(op: &str, a: i32, b: i32) -> Option<i32> {
+    match expr::binary(op, Value::Int(a), Value::Int(b)).ok()? {
+        Value::Int(v) => Some(v),
+        _ => None,
+    }
+}
+
+// SPEC-05：用首项、相邻项、末项验证起点、步长和终点。若回绕或运算破坏等差关系，
+// 这些下标仍确实会被访问，但绝不将它们之间的整数视作必经。不同循环的下标不能逐项相加。
+#[derive(Clone, Copy)]
+struct Indices {
+    owner: usize,
+    points: [i32; 3],
+    range: Option<IndexRange>,
+}
+
+impl Indices {
+    fn sequence(owner: usize, first: i64, last: i64, step: i64) -> Self {
+        Self {
+            owner,
+            points: [
+                first as i32,
+                if first == last {
+                    first as i32
+                } else {
+                    (first + step) as i32
+                },
+                last as i32,
+            ],
+            range: Some(IndexRange {
+                low: first.min(last),
+                high: first.max(last),
+                step: step.abs(),
+            }),
+        }
+    }
+
+    fn map(self, op: &str, n: i32, reverse: bool) -> Option<Self> {
+        let mut out = self;
+        for v in &mut out.points {
+            *v = if reverse {
+                index_operation(op, n, *v)?
+            } else {
+                index_operation(op, *v, n)?
+            };
+        }
+        out.range = self.range.and_then(|r| r.mapped(op, n, reverse));
+        Some(out)
+    }
+
+    fn combine(mut self, op: &str, other: Self) -> Option<Self> {
+        if self.owner != other.owner {
+            return None;
+        }
+        for (v, right) in self.points.iter_mut().zip(other.points) {
+            *v = index_operation(op, *v, right)?;
+        }
+        self.range = None;
+        Some(self)
+    }
+
+    fn selected_types(self, table: &Initial, found: &mut BTreeSet<&'static str>) {
+        if let Some(range) = self.range {
+            range.selected_types(table, found);
+        }
+        for point in self.points {
+            if let Ok(i) = usize::try_from(point) {
+                found.insert(kind(&table.element(i)));
+            }
+        }
+    }
+}
+
+// SPEC-05：记录每个操作数自己的来源。访问区间中有非整数项，只能证明它不能当整数用，
+// 不能把它视为每一轮的实际值来决定条件、比较结果或其余实参。
+#[derive(Clone)]
+enum Series {
+    Indices(Vec<Indices>),
+    Elements(BTreeSet<&'static str>),
+}
+
+struct Slot {
+    value: Operand,
+    series: Option<Series>,
+}
+
+impl Slot {
+    fn plain(value: Operand) -> Self {
+        Self {
+            value,
+            series: None,
+        }
+    }
+
+    fn integer_kind(&self) -> &'static str {
+        self.kind_except(UNKNOWN)
+    }
+
+    // SPEC-05/30：空值可作省略的切片边界，小数可作摇杆极角。这些例外不能掩盖
+    // 同一位置实际使用的布尔值。只向对应的消费指令报告与其要求冲突的类型。
+    fn kind_except(&self, exception: &str) -> &'static str {
+        if let Some(Series::Elements(types)) = &self.series
+            && let Some(ty) = types.iter().find(|&&v| v != "INT" && v != exception)
+        {
+            return ty;
+        }
+        kind(&self.value)
+    }
+
+    // SPEC-05：下标两边都可能是计数器。只有相同的读操作才能按同一个变量化简。
+    fn binary(&self, op: &str, rhs: &Self, same_read: bool) -> Option<Series> {
+        use Series::{Elements, Indices};
+        let range: Option<Vec<_>> = match (&self.series, &rhs.series, &self.value, &rhs.value) {
+            (Some(Indices(r)), _, _, Some(Known(Value::Int(n)))) => {
+                r.iter().map(|v| v.map(op, *n, false)).collect()
+            }
+            (_, Some(Indices(r)), Some(Known(Value::Int(n))), _) => {
+                r.iter().map(|v| v.map(op, *n, true)).collect()
+            }
+            (Some(Indices(r)), Some(Indices(_)), _, _) if same_read && matches!(op, "+" | "-") => r
+                .iter()
+                .map(|v| v.map("*", if op == "+" { 2 } else { 0 }, false))
+                .collect(),
+            (Some(Indices(a)), Some(Indices(b)), _, _) if a.len() == b.len() => {
+                a.iter().zip(b).map(|(x, y)| x.combine(op, *y)).collect()
+            }
+            // 数值运算不能把布尔值、字符串或浮点数变成整数。比较只产生布尔值，
+            // 不能将某次比较的输入类型用作分支是否会执行的依据。
+            (Some(Elements(ty)), _, _, _) | (_, Some(Elements(ty)), _, _)
+                if !matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=") =>
+            {
+                return Some(Elements(ty.clone()));
+            }
+            _ => None,
+        };
+        range.map(Indices)
     }
 }
 
@@ -210,18 +411,20 @@ impl IndexRange {
 struct TypeFrame<'a> {
     code: std::ops::Range<usize>,
     function: Option<&'a Function>,
-    stack: Vec<Operand>,
+    stack: Vec<Slot>,
     locals: BTreeMap<Symbol<'a>, Operand>,
     joined: BTreeMap<&'a [usize], BTreeMap<Key<'a>, Vec<&'a [usize]>>>,
     result: Option<Operand>,
+    result_series: Option<Series>,
     incoming: BTreeSet<usize>,
     uncertain_until: usize,
     short: BTreeMap<usize, bool>,
     empty_loop: Option<bool>,
     conditional_call: bool,
     cached_args: Option<Vec<Value>>,
-    ranges: BTreeMap<Symbol<'a>, IndexRange>,
-    read_range: Option<IndexRange>,
+    ranges: BTreeMap<Symbol<'a>, Vec<Indices>>,
+    guarded: BTreeMap<usize, Vec<Indices>>,
+    copies: BTreeMap<Key<'a>, (&'a [usize], Series)>,
 }
 
 impl<'a> TypeFrame<'a> {
@@ -262,7 +465,7 @@ impl<'a> TypeFrame<'a> {
                 let decision = self
                     .stack
                     .last()
-                    .and_then(|v| v.as_ref()?.truth())
+                    .and_then(|v| v.value.as_ref()?.truth())
                     .map(|v| v == truth);
                 (target, decision)
             }
@@ -286,6 +489,123 @@ impl<'a> TypeFrame<'a> {
 }
 
 impl ScriptProgram {
+    // SPEC-05：与 write_passes 一样，在计数器与常量的比较分界切段。同段内每次迭代走
+    // 相同的 IF/ELIF/ELSE、BREAK 和 CONTINUE，按编译跳转只收集实际到达的读操作。
+    // 分段次数取决于脚本中的比较，不随玩家填写的循环次数增长。不执行函数或设备指令。
+    fn guarded_reads(
+        &self,
+        out: &mut BTreeMap<usize, Vec<Indices>>,
+        name: &str,
+        end: usize,
+        owner: usize,
+        [a, b, s]: [i64; 3],
+    ) {
+        let start = owner + 3;
+        let count = (b - a) / s + 1;
+        let mut cuts = BTreeSet::from([0, count]);
+        let mut conditions = BTreeMap::new();
+        for pc in start..end - 3 {
+            let ins = &self.code[pc];
+            match ins.op {
+                Op::LoopInit(_) | Op::Return => return,
+                Op::Jump(to) if to <= pc => return,
+                Op::Branch { target, .. } => {
+                    // 未知值、短路和其它计数器不可直接代入。保留常规的确定分支检查。
+                    if ins.address.len().is_multiple_of(2)
+                        || matches!(self.code[target].op, Op::Push(_))
+                    {
+                        return;
+                    }
+                    let Ok(test) = expr::parse(&self.signatures[&ins.address]) else {
+                        return;
+                    };
+                    let boundary = match &test {
+                        Expr::Value(_) => None,
+                        Expr::Read(k) if k == name => Some(0),
+                        Expr::Binary(op, l, r)
+                            if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") =>
+                        {
+                            let literal = match (&**l, &**r) {
+                                (Expr::Read(k), v) | (v, Expr::Read(k)) if k == name => v,
+                                _ => return,
+                            };
+                            let Some(n) = integer_literal(literal.clone()) else {
+                                return;
+                            };
+                            Some(n)
+                        }
+                        _ => return,
+                    };
+                    if let Some(n) = boundary {
+                        let at = (n - a) / s;
+                        cuts.extend([at, at + 1].into_iter().filter(|v| (0..count).contains(v)));
+                    }
+                    conditions.insert(pc, test);
+                }
+                _ => {}
+            }
+        }
+        let mut cuts = cuts.into_iter().peekable();
+        while let Some(from) = cuts.next()
+            && let Some(&until) = cuts.peek()
+        {
+            let first = a + s * from;
+            let last = a + s * (until - 1);
+            let vars = BTreeMap::from([(
+                self.variable_key(&self.code[owner].address, name),
+                Known(Value::Int(first as i32)),
+            )]);
+            let mut pc = start;
+            let mut reads = Vec::new();
+            while pc < end - 3 {
+                let ins = &self.code[pc];
+                match &ins.op {
+                    Op::Jump(to) => {
+                        pc = *to;
+                        continue;
+                    }
+                    Op::Branch { target, truth } => {
+                        let Some(chosen) = self
+                            .initial_value(
+                                conditions[&pc].clone(),
+                                &vars,
+                                false,
+                                &ins.address,
+                                None,
+                            )
+                            .and_then(|v| v.truth())
+                        else {
+                            return;
+                        };
+                        if chosen == *truth {
+                            pc = *target;
+                            continue;
+                        }
+                    }
+                    Op::Read(k) if k == name => reads.push(pc),
+                    _ => {}
+                }
+                pc += 1;
+            }
+            // SPEC-05：遇到 BREAK 的分段只执行第一次。必须看完本段跳转再登记此前的读取，
+            // 否则首轮按 A 就退出的脚本也会被从未访问的第二项误拦。
+            let last = if pc >= end { first } else { last };
+            for read in reads {
+                let parts = out.entry(read).or_default();
+                if let Some(prev) = parts.last_mut()
+                    && i64::from(prev.points[2]) + s == first
+                {
+                    *prev = Indices::sequence(owner, i64::from(prev.points[0]), last, s);
+                } else {
+                    parts.push(Indices::sequence(owner, first, last, s));
+                }
+            }
+            if pc >= end {
+                return;
+            }
+        }
+    }
+
     // SPEC-05：切换页码的循环可让同一个下标在两个值间交替。仅对正文恰好一条、只读自身
     // 的纯赋值证明不动点或两步回到原值。工作量与循环次数无关，不能证明时保留动态类型。
     fn repeated_index(&self, pc: usize, name: &str, old: &Operand) -> Operand {
@@ -357,6 +677,7 @@ impl ScriptProgram {
     ) -> Result<(), ScriptError> {
         // SPEC-30：地址前缀区分函数、分支和计数器。入口和库按定义处区分单 $，
         // 与解释器相同，形参与计数器只在正文里遮蔽同名外层变量。
+        let mut has_index = false;
         let mut counters = BTreeSet::new();
         let mut assigned = BTreeSet::new();
         let mut repeated = BTreeSet::new();
@@ -364,6 +685,7 @@ impl ScriptProgram {
         let mut replaced = BTreeSet::new();
         for ins in &self.code {
             match &ins.op {
+                Op::Index => has_index = true,
                 Op::Call(name, _) => {
                     called.insert(name);
                 }
@@ -412,6 +734,15 @@ impl ScriptProgram {
             })
             .map(|f| f.entry)
             .collect();
+        // SPEC-05/30：读取外层表或注入量需要按本次调用检查，但不会改变计数器或表。
+        // 沿用入口分析的传递写入检查，包含经包装函数改写根变量的情形。
+        let preserves_variables = |name: &str| {
+            self.functions.get(name).is_none_or(|f| {
+                f.external_module.is_none()
+                    && (independent.contains(&f.entry)
+                        || self.called_writes(name, &assigned).is_empty())
+            })
+        };
         let mut previous_args: BTreeMap<usize, (Vec<Value>, Operand)> = BTreeMap::new();
         let mut root = BTreeMap::new();
         let mut checked = BTreeSet::new();
@@ -449,7 +780,10 @@ impl ScriptProgram {
                         if let Some(args) = frame.cached_args {
                             previous_args.insert(f.entry, (args, result.clone()));
                         }
-                        caller.stack.push(result);
+                        caller.stack.push(Slot {
+                            value: result,
+                            series: frame.result_series,
+                        });
                         frame = caller;
                         continue;
                     }
@@ -525,7 +859,7 @@ impl ScriptProgram {
                     })
                     .or_else(|| root.get(&key).cloned().map(|value| (&addr[..0], value)))
             };
-            let read_range = frame.read_range.take();
+            let mut series = None;
             let result = match &ins.op {
                 Op::Push(v) => {
                     if let Some(unknown) = frame.short.remove(&pc) {
@@ -562,13 +896,29 @@ impl ScriptProgram {
                         }
                     }
                     if value.is_none() && !assigned.contains(&key) {
-                        stack.push(Some(DynamicInt));
+                        stack.push(Slot::plain(Some(DynamicInt)));
                         continue;
                     }
                     if let Some((owner, _)) = &value
                         && reach == Reach::Direct
                     {
-                        frame.read_range = frame.ranges.get(&(*owner, key)).copied();
+                        series = frame
+                            .ranges
+                            .get(&(*owner, key))
+                            .cloned()
+                            .map(Series::Indices);
+                        if series.is_none()
+                            && !counters.contains(&(*owner, key))
+                            && let Some((scope, fact)) = frame.copies.get(&key)
+                            && addr.starts_with(scope)
+                        {
+                            series = Some(fact.clone());
+                        }
+                    }
+                    if reach != Reach::Skipped
+                        && let Some(proof) = frame.guarded.remove(&pc)
+                    {
+                        series = Some(Series::Indices(proof));
                     }
                     value.and_then(|(owner, v)| {
                         if in_repeat(key)
@@ -587,7 +937,7 @@ impl ScriptProgram {
                     })
                 }
                 Op::Set(name) => {
-                    let value = stack.pop().unwrap();
+                    let Slot { value, series } = stack.pop().unwrap();
                     let key = self.variable_key(addr, name.as_str());
                     let input = !key.0 && inputs.contains(&name.as_str());
                     if reach == Reach::Skipped {
@@ -596,6 +946,23 @@ impl ScriptProgram {
                             symbols.insert((&addr[..addr.len() - 1], key), value);
                         }
                         continue;
+                    }
+                    // SPEC-05：同一循环帧中直接把不同类型的元素写给同一变量，解释器在赋值
+                    // 行就会停机。不能指向下一次按键，也不能把比较或数值转换前的类型当作赋值结果。
+                    if !input
+                        && matches!(self.code[pc - 1].op, Op::Index)
+                        && let Some(Series::Elements(types)) = &series
+                        && types.len() > 1
+                    {
+                        return Err(error(format!("不能修改变量 {name} 的类型")));
+                    }
+                    // SPEC-05：临时下标只在本轮赋值以后的同一块内有效，重写和离开块后都不能沿用。
+                    frame.copies.remove(&key);
+                    if !input
+                        && reach == Reach::Direct
+                        && let Some(fact) = series
+                    {
+                        frame.copies.insert(key, (&addr[..addr.len() - 1], fact));
                     }
                     if let Some((owner, previous)) = binding(key) {
                         // SPEC-05/09：在循环体内重写计数器或再次定义普通常量必然失败。
@@ -714,7 +1081,10 @@ impl ScriptProgram {
                 }
                 // SPEC-05：跳过的短路右侧不执行检查。条件未定时只保留两臂共有的 BOOL。
                 Op::Branch { target, truth } => {
-                    let condition = stack.pop().flatten().and_then(|v| v.truth());
+                    let condition = stack
+                        .pop()
+                        .and_then(|slot| slot.value)
+                        .and_then(|v| v.truth());
                     if matches!(self.code[*target].op, Op::Push(Value::Bool(_))) {
                         if condition == Some(*truth) {
                             frame.code.start = *target;
@@ -725,11 +1095,28 @@ impl ScriptProgram {
                     continue;
                 }
                 Op::Bool => {
-                    let v = stack.pop().flatten().and_then(|v| v.truth());
+                    let v = stack
+                        .pop()
+                        .and_then(|slot| slot.value)
+                        .and_then(|v| v.truth());
                     Some(v.map_or(DynamicBool, |v| Known(Value::Bool(v))))
                 }
                 Op::Unary(op) => {
-                    let v = stack.pop().unwrap();
+                    let slot = stack.pop().unwrap();
+                    let v = slot.value;
+                    if let Some(Series::Elements(_)) = slot.series
+                        && op != "not"
+                    {
+                        series = slot.series;
+                    } else if let Some(Series::Indices(r)) = slot.series {
+                        series = match op.as_str() {
+                            "+" => Some(r),
+                            "-" => r.into_iter().map(|v| v.map("-", 0, true)).collect(),
+                            "~" => r.into_iter().map(|v| v.map("-", -1, true)).collect(),
+                            _ => None,
+                        }
+                        .map(Series::Indices);
+                    }
                     match op.as_str() {
                         "not" => Some(
                             v.as_ref()
@@ -749,14 +1136,19 @@ impl ScriptProgram {
                 }
                 Op::Binary(op) => {
                     let (b, a) = (stack.pop().unwrap(), stack.pop().unwrap());
-                    binary(op, a, b).map_err(error)?
+                    let same = matches!(
+                        (&self.code[pc - 2].op, &self.code[pc - 1].op),
+                        (Op::Read(x), Op::Read(y)) if x == y
+                    );
+                    series = a.binary(op, &b, same);
+                    binary(op, a.value, b.value).map_err(error)?
                 }
                 Op::Call(name, n) => {
                     let args = &stack[stack.len() - n..];
                     let ty = match name.to_ascii_uppercase().as_str() {
                         "WAIT" | "BEEP" | "RAND" => {
                             for arg in args {
-                                integer(kind(arg))?;
+                                integer(arg.integer_kind())?;
                             }
                             if name.eq_ignore_ascii_case("RAND") {
                                 Some(DynamicInt)
@@ -764,11 +1156,11 @@ impl ScriptProgram {
                                 Some(Known(Value::Void))
                             }
                         }
-                        "LEN" if !matches!(kind(&args[0]), UNKNOWN | "STRING" | "ARRAY") => {
+                        "LEN" if !matches!(kind(&args[0].value), UNKNOWN | "STRING" | "ARRAY") => {
                             return Err(error("LEN 需要字符串或数组".into()));
                         }
                         // SPEC-05：长度只取已有元数据，不为预检复制或展开数组。
-                        "LEN" => Some(match &args[0] {
+                        "LEN" => Some(match &args[0].value {
                             Some(Array(Some(n), _) | Text(Some(n))) => Known(Value::Int(*n as i32)),
                             Some(Known(Value::Text(v))) => {
                                 Known(Value::Int(v.chars().count() as i32))
@@ -777,13 +1169,13 @@ impl ScriptProgram {
                         }),
                         "TIME" => Some(DynamicInt),
                         "PRINT" | "ALERT" => Some(Known(Value::Void)),
-                        "APPEND" => match (&args[0], &args[1]) {
+                        "APPEND" => match (&args[0].value, &args[1].value) {
                             (Some(a @ Array(Some(_), _)), Some(v)) => Some(
                                 a.clone()
                                     .append(v.clone(), false)
                                     .ok_or_else(|| error("APPEND 元素类型与数组不符".into()))?,
                             ),
-                            _ if matches!(kind(&args[0]), "ARRAY" | UNKNOWN) => {
+                            _ if matches!(kind(&args[0].value), "ARRAY" | UNKNOWN) => {
                                 Some(declared("ARRAY"))
                             }
                             _ => return Err(error("APPEND 需要数组".into())),
@@ -792,14 +1184,22 @@ impl ScriptProgram {
                             let f = &self.functions[name];
                             let owner = self.code[f.entry].address.as_slice();
                             for ((_, expected), actual) in f.parameters.iter().zip(args) {
-                                check(expected, actual)?;
+                                if expected == "INT" {
+                                    integer(actual.integer_kind())?;
+                                } else {
+                                    check(expected, &actual.value)?;
+                                }
                             }
                             // SPEC-05：入口一旦注入，旧表达式中的调用既不能改写根变量，
                             // 也不能被记为已校验过，之后同一函数的真实调用仍须检查。
                             let invoked = reach != Reach::Skipped && !replaced.contains(addr);
+                            if invoked && !frame.copies.is_empty() && !preserves_variables(name) {
+                                // SPEC-05：调用可能在本轮按键前改写临时下标，原先复制的值不再可信。
+                                frame.copies.clear();
+                            }
                             let cache_args = if invoked && independent.contains(&f.entry) {
                                 args.iter()
-                                    .map(|arg| match arg {
+                                    .map(|arg| match &arg.value {
                                         Some(Known(v)) => Some(v.clone()),
                                         _ => None,
                                     })
@@ -811,7 +1211,7 @@ impl ScriptProgram {
                                 && cache_args.as_ref() == Some(previous)
                             {
                                 stack.truncate(stack.len() - n);
-                                stack.push(value.clone());
+                                stack.push(Slot::plain(value.clone()));
                                 continue;
                             }
                             // SPEC-05/30：同一行可经多层包装收到不同实参。沿途只要有一个
@@ -832,31 +1232,25 @@ impl ScriptProgram {
                             {
                                 let mut inner = self.type_frame(f);
                                 inner.cached_args = cache_args;
-                                // SPEC-05：计数器作为实参直接传给无分支、无写入的函数时仍逐项取时长。
-                                if let Some(range) = read_range
-                                    && let Some((param, ty)) = f.parameters.last()
-                                    && ty == "INT"
-                                    && inner.code.clone().all(|i| {
-                                        matches!(
-                                            self.code[i].op,
-                                            Op::Mark
-                                                | Op::Push(_)
-                                                | Op::Read(_)
-                                                | Op::Binary(_)
-                                                | Op::Unary(_)
-                                                | Op::Array(_)
-                                                | Op::Slice
-                                                | Op::Index
-                                                | Op::Button { .. }
-                                                | Op::Stick { .. }
-                                                | Op::Wait
-                                        )
-                                    })
+                                // SPEC-05：计数器或偏移可以是任意一个实参，不能拿最后一项代替所有形参。
+                                if args
+                                    .iter()
+                                    .any(|arg| matches!(arg.series, Some(Series::Indices(_))))
+                                    && inner
+                                        .code
+                                        .clone()
+                                        .all(|i| !matches!(self.code[i].op, Op::Set(_)))
                                 {
-                                    inner.ranges.insert(
-                                        (owner, self.variable_key(owner, param.as_str())),
-                                        range,
-                                    );
+                                    for ((param, ty), arg) in f.parameters.iter().zip(args) {
+                                        if ty == "INT"
+                                            && let Some(Series::Indices(range)) = &arg.series
+                                        {
+                                            inner.ranges.insert(
+                                                (owner, self.variable_key(owner, param.as_str())),
+                                                range.clone(),
+                                            );
+                                        }
+                                    }
                                 }
                                 inner.conditional_call = frame.conditional_call
                                     || reach != Reach::Direct
@@ -865,10 +1259,10 @@ impl ScriptProgram {
                                         op == "WHILE" || op == "FOR" && count != "1"
                                     });
                                 for ((param, ty), arg) in f.parameters.iter().zip(args) {
-                                    let value = if ty == "STRING" && kind(arg) != "STRING" {
+                                    let value = if ty == "STRING" && kind(&arg.value) != "STRING" {
                                         Some(Text(None))
                                     } else {
-                                        arg.clone()
+                                        arg.value.clone()
                                     };
                                     inner.locals.insert(
                                         (owner, self.variable_key(owner, param.as_str())),
@@ -890,48 +1284,45 @@ impl ScriptProgram {
                     // SPEC-05：字面量本身必须同型，即使随后只取 LEN。异型拼接走加法。
                     let mut known = stack[stack.len() - n..]
                         .iter()
-                        .map(kind)
+                        .map(|arg| kind(&arg.value))
                         .filter(|v| *v != UNKNOWN);
                     if let Some(first) = known.next()
                         && known.any(|v| v != first)
                     {
                         return Err(error("数组元素类型必须一致".into()));
                     }
-                    let items: Option<Vec<_>> = stack.drain(stack.len() - n..).collect();
+                    let items: Option<Vec<_>> =
+                        stack.drain(stack.len() - n..).map(|s| s.value).collect();
                     Some(items.map_or_else(
                         || declared("ARRAY"),
                         |v| Array(Some(*n), Rc::new(Elements::Items(v))),
                     ))
                 }
                 Op::Index | Op::Slice => {
-                    let bound = |v: Operand| {
+                    let bound = |slot: &Slot| {
+                        let actual = slot.kind_except(if matches!(ins.op, Op::Slice) {
+                            "VOID"
+                        } else {
+                            UNKNOWN
+                        });
+                        let v = slot.value.clone();
                         // SPEC-05：只有切片可省略边界，普通下标不能用 WAIT 等 VOID 结果。
-                        if matches!(ins.op, Op::Index) || kind(&v) != "VOID" {
-                            integer(kind(&v))?;
+                        if matches!(ins.op, Op::Index) || actual != "VOID" {
+                            integer(actual)?;
                         }
                         Ok::<_, ScriptError>(v.unwrap_or(DynamicInt))
                     };
                     let end = if matches!(ins.op, Op::Slice) {
-                        Some(bound(stack.pop().unwrap())?)
+                        Some(bound(&stack.pop().unwrap())?)
                     } else {
                         None
                     };
-                    let start = bound(stack.pop().unwrap())?;
-                    let target = stack.pop().unwrap();
+                    let index = stack.pop().unwrap();
+                    let start = bound(&index)?;
+                    let sequence = index.series;
+                    let target = stack.pop().unwrap().value;
                     if !matches!(kind(&target), "STRING" | "ARRAY" | UNKNOWN) {
                         return Err(error("索引或切片需要字符串或数组".into()));
-                    }
-                    if let Some(range) = read_range
-                        && end.is_none()
-                        && matches!(
-                            self.code[pc + 1].op,
-                            Op::Button { timed: true, .. }
-                                | Op::Stick { timed: true, .. }
-                                | Op::Wait
-                        )
-                        && let Some(ty) = target.as_ref().and_then(|t| range.non_integer(t))
-                    {
-                        integer(ty)?;
                     }
                     if let Some(end) = end {
                         target.map(|v| {
@@ -955,16 +1346,46 @@ impl ScriptProgram {
                                 .or_else(|| common_element(&v))
                         })
                     } else {
-                        target.as_ref().and_then(common_element)
+                        // SPEC-05：同型表已知全部元素类型，尤其共享拼接的大表不必再按步长求交。
+                        let common = target.as_ref().and_then(common_element);
+                        if common.is_none()
+                            && let Some(Series::Indices(indices)) = sequence
+                            && let Some(table) = &target
+                        {
+                            let mut types = BTreeSet::new();
+                            for part in indices {
+                                part.selected_types(table, &mut types);
+                            }
+                            types.remove(UNKNOWN);
+                            if !types.is_empty() {
+                                series = Some(Series::Elements(types));
+                            }
+                        }
+                        common
                     }
                 }
                 Op::Return if body => {
                     let ty = &frame.function.unwrap().returns;
-                    let value = stack.pop().unwrap();
+                    let slot = stack.pop().unwrap();
+                    if ty == "INT" {
+                        integer(slot.integer_kind())?;
+                    }
+                    let value = slot.value;
                     check(ty, &value)?;
                     if reach != Reach::Skipped
                         && (ty.ends_with("[]") || matches!(ty.as_str(), "INT" | "BOOL" | "DOUBLE"))
                     {
+                        // SPEC-05：单一路径把计数器计算结果作为下标返回时，调用者仍使用同一批下标。
+                        // 多个出口或当前调用内部的独立循环不能把某一条路径的证据带回去。
+                        frame.result_series = if reach == Reach::Direct
+                            && frame.result.is_none()
+                            && ty == "INT"
+                            && addr.len() == 4
+                        {
+                            slot.series
+                        } else {
+                            None
+                        };
                         frame.result = Some(match frame.result.take() {
                             None => value,
                             Some(other) => common_type(&other, &value),
@@ -974,10 +1395,11 @@ impl ScriptProgram {
                 }
                 Op::LoopInit(counter) => {
                     for operand in stack.iter() {
-                        integer(kind(operand))?;
+                        integer(operand.integer_kind())?;
                     }
                     // SPEC-05：单轮计数器才是确定下标，判下一步时与解释器同用 i64。
-                    let bounds = match stack.as_slice() {
+                    let values: Vec<_> = stack.iter().map(|arg| arg.value.as_ref()).collect();
+                    let bounds = match values.as_slice() {
                         [Some(Known(Value::Int(n)))] => Some((1, *n, 1)),
                         [
                             Some(Known(Value::Int(a))),
@@ -1002,38 +1424,48 @@ impl ScriptProgram {
                     });
                     if let Some(name) = counter {
                         let key = (addr, self.variable_key(addr, name.as_str()));
-                        // SPEC-05：只有直线正文才一定访问完整范围。跳转、提前返回、表改写
-                        // 或可能改根变量的调用，都不能把后续某次取值当成必经动作。
-                        if frame.empty_loop == Some(false)
+                        // SPEC-05：只有必经的读取才可使用完整范围。BREAK、CONTINUE、提前返回或可能改写
+                        // 根变量的调用会中断证明。普通赋值按实际变量失效，不丢掉无关计数器的范围。
+                        // 未使用下标的脚本不需要按计数器拆分分支。
+                        if has_index
+                            && frame.empty_loop == Some(false)
                             && matches!(index, DynamicInt)
                             && let Some((a, b, s)) = bounds
                             // loop_block 在 LoopInit 后发 Mark、LoopTest，出口前一条是回边。
                             && let Op::LoopTest { target, .. } = self.code[pc + 2].op
-                            && self.code[pc + 3..target - 1]
-                                .iter()
-                                .all(|instr| match &instr.op {
-                                    Op::Branch { .. }
-                                    | Op::Jump(_)
-                                    | Op::Return
-                                    | Op::Set(_)
-                                    | Op::LoopTest { .. } => false,
-                                    Op::Call(name, _) => self
-                                        .functions
-                                        .get(name)
-                                        .is_some_and(|f| independent.contains(&f.entry)),
-                                    _ => true,
-                                })
                         {
                             let (a, b, s) = (i64::from(a), i64::from(b), i64::from(s));
-                            let last = a + (b - a) / s * s;
-                            frame.ranges.insert(
-                                key,
-                                IndexRange {
-                                    low: a.min(last),
-                                    high: a.max(last),
-                                    step: s.abs(),
-                                },
-                            );
+                            // SPEC-05：跳到 NEXT 或出口的指令可能跳过某次读取。能按检测到的分界
+                            // 核对实际读取时使用分段结果，无法判断退出点时只保留第一次必经的下标。
+                            let mut complete = true;
+                            let mut guarded = false;
+                            for ins in &self.code[pc + 3..target - 1] {
+                                match &ins.op {
+                                    Op::Branch { .. } => guarded = true,
+                                    Op::Jump(to) if *to >= target - 3 => {
+                                        complete = false;
+                                        guarded = true;
+                                    }
+                                    Op::Return => {
+                                        complete = false;
+                                        guarded = false;
+                                        break;
+                                    }
+                                    Op::Call(name, _) if !preserves_variables(name) => {
+                                        complete = false;
+                                        guarded = false;
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if guarded && reach == Reach::Direct {
+                                self.guarded_reads(&mut frame.guarded, name, target, pc, [a, b, s]);
+                            }
+                            let last = if complete { a + (b - a) / s * s } else { a };
+                            frame
+                                .ranges
+                                .insert(key, vec![Indices::sequence(pc, a, last, s)]);
                         }
                         counters.insert(key);
                         symbols.insert(key, Some(index));
@@ -1043,9 +1475,12 @@ impl ScriptProgram {
                 Op::Stick { polar, timed, .. } => {
                     // SPEC-30：录制坐标为整数；手写极角仍支持小数，不能套用时长规则。
                     if *timed {
-                        integer(kind(&stack.pop().unwrap()))?;
+                        integer(stack.pop().unwrap().integer_kind())?;
                     }
-                    for v in stack.iter().map(kind) {
+                    for v in stack
+                        .iter()
+                        .map(|slot| slot.kind_except(if *polar { "DOUBLE" } else { UNKNOWN }))
+                    {
                         if !*polar || v != "DOUBLE" {
                             integer(v)?;
                         }
@@ -1053,12 +1488,15 @@ impl ScriptProgram {
                     continue;
                 }
                 Op::Wait | Op::Button { timed: true, .. } => {
-                    integer(kind(&stack.pop().unwrap()))?;
+                    integer(stack.pop().unwrap().integer_kind())?;
                     continue;
                 }
                 _ => continue,
             };
-            stack.push(result);
+            stack.push(Slot {
+                value: result,
+                series,
+            });
         }
         Ok(())
     }

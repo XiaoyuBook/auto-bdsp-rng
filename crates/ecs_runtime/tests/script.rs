@@ -3275,3 +3275,467 @@ fn spec05_counter_stride_intersects_slices_and_shared_array_segments() {
         .validate_automation_types(&[])
         .unwrap();
 }
+
+#[test]
+fn spec05_transformed_counter_indices_match_real_holds_and_failures() {
+    // SPEC-05：从一开始计数的页码、反向翻页和隔项读取都可映射到同一张表。
+    // 按实际访问次序列出下标，逐个移动坏项。预检必须精确区分会触碰和会跳过的情况。
+    for (bounds, expression, indices) in [
+        ("1 TO 3", "$i-1", [0, 1, 2]),
+        ("3 TO 1 STEP -1", "$i-_首", [2, 1, 0]),
+        ("1 TO 3", "3-$i", [2, 1, 0]),
+        ("-2 TO 0", "2+$i", [0, 1, 2]),
+        ("-2 TO 0", "-$i", [2, 1, 0]),
+        ("0 TO 2", "$i*2", [0, 2, 4]),
+        ("0 TO 2", "$i+$i", [0, 2, 4]),
+        ("0 TO 2", "$i-$i", [0, 0, 0]),
+        ("0 TO 4 STEP 2", "$i/2", [0, 1, 2]),
+        ("0 TO 2", "(2-$i)*2", [4, 2, 0]),
+        ("0 TO 2", "$i%2", [0, 1, 0]),
+        ("0 TO 2", "$i & 1", [0, 1, 0]),
+        (
+            "2147483645 TO 2147483647",
+            "($i+3)-(-2147483647-1)",
+            [0, 1, 2],
+        ),
+    ] {
+        for bad in 0..5 {
+            let table = (0..5)
+                .map(|i| {
+                    if bad == i {
+                        "[true]"
+                    } else {
+                        "[_目标帧数]"
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("+");
+            let text =
+                format!("_目标帧数=10\n_首=1\nFOR $i={bounds}\nA ({table})[{expression}]\nNEXT");
+            let mut program = compile_text("偏移.ecs", &text).unwrap();
+            let checked = program.validate_automation_types(&["_目标帧数"]);
+            program.replace_entry_integer("_目标帧数", 37);
+            let (events, clock, mut pad, mut labels, _) = fixtures();
+            let mut run = ScriptRuntime::new("偏移", program, clock.clone(), &mut pad, &mut labels);
+            let actual = drain(&mut run, &clock);
+            let count = indices.iter().take_while(|&&i| i != bad).count();
+            let inputs: Vec<_> = events
+                .borrow()
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Input(t, k) => Some((*t, k.clone())),
+                    _ => None,
+                })
+                .collect();
+            let expected: Vec<_> = (0..count as u64)
+                .flat_map(|i| {
+                    [
+                        (37 * i, button("A", true)),
+                        (37 * (i + 1), button("A", false)),
+                    ]
+                })
+                .collect();
+            assert_eq!(inputs, expected, "{text}");
+            if count == indices.len() {
+                actual.unwrap();
+                checked.unwrap_or_else(|e| panic!("{text}: {e}"));
+            } else {
+                assert!(actual.expect_err(&text).message.contains("整数"));
+                let issue = checked.expect_err(&text);
+                assert_eq!(issue.location.line, 4);
+                assert!(issue.message.contains("整数"));
+            }
+        }
+    }
+}
+
+// SPEC-05：即使预检拒绝也在虚拟解释器核验。第二项非法时只有第一段 37 ms，合法时共 74 ms。
+fn check_two_durations(text: &str, invalid_second: bool) {
+    let mut program = compile_text("两次读取.ecs", text).unwrap();
+    let checked = program.validate_automation_types(&["_目标帧数"]);
+    program.replace_entry_integer("_目标帧数", 37);
+    let (_, clock, mut pad, mut labels, _) = fixtures();
+    let mut run = ScriptRuntime::new("两次读取", program, clock.clone(), &mut pad, &mut labels);
+    let actual = drain(&mut run, &clock);
+    assert_eq!(actual.is_err(), invalid_second, "{text}: {actual:?}");
+    assert_eq!(
+        clock.now_ms(),
+        if invalid_second { 37 } else { 74 },
+        "{text}"
+    );
+    assert_eq!(checked.is_err(), invalid_second, "{text}: {checked:?}");
+}
+
+#[test]
+fn spec05_counter_proofs_follow_local_variables_and_call_arguments() {
+    // SPEC-05/30：动作可以先取下标、先读时长、经函数传入或直接等待。检查每种写法
+    // 的错误和合法对照，并且在预检拒绝时仍单独复跑解释器，防止把合法扩展一起拦掉。
+    for body in [
+        "$j=$i-1\nA 表[$j]",
+        "$other=17\nA 表[$i-1]",
+        "$n=表[$i-1]\nA $n",
+        "WAIT 表[$i-1]",
+        "LS LEFT, 表[$i-1]",
+        "A 表[$i-1]+0",
+        "CALL 读($i-1,37)",
+        "CALL 读($i-1,$i)",
+        "CALL 按(表[$i-1])",
+        "IF 1\nA 表[$i-1]\nENDIF",
+        "FOR 1\nA 表[$i-1]\nNEXT",
+    ] {
+        for last in ["true", "37"] {
+            let text = format!(
+                "_目标帧数=10\nFOR $i=1 TO 2\n{body}\nNEXT\n\
+                 FUNC 读($n: INT,$x: INT)\nA 表[$n]\nENDFUNC\nFUNC 按($n: INT)\nA $n\nENDFUNC"
+            )
+            .replace("表", &format!("([37]+[{last}])"));
+            check_two_durations(&text, last == "true");
+        }
+    }
+}
+
+#[test]
+fn spec05_unused_or_skipped_table_entries_cannot_block_automation() {
+    // SPEC-05：BREAK、重复改写、计数器遮蔽与现场值决定的下标，都不能按整段访问处理。
+    for body in [
+        "FOR $i=1 TO 2\nA 表[$i-1]\nBREAK\nNEXT",
+        "FOR $i=1 TO 2\nIF $i==1\nA 表[$i-1]\nENDIF\nNEXT",
+        "FOR $i=1 TO 2\n$j=$i-1\n$j=0\nA 表[$j]\nNEXT",
+        "FOR $i=1 TO 2\nFOR $i=0 TO 0\nA 表[$i]\nNEXT\nNEXT",
+        "FOR $i=1 TO 2\nIF 表[$i-1]==0\nA 37\nENDIF\nNEXT",
+        "FOR $i=1 TO 2\nA LEN(表)\nNEXT",
+        "FOR $i=1 TO 2\nA 表[$i-_目标帧数+37-1]\nBREAK\nNEXT",
+        "FOR $i=1 TO 2\nA 表[$i-1]\n$表=[37,37]\nNEXT",
+    ] {
+        let text = if body.contains("$表=") {
+            format!(
+                "_目标帧数=10\n$表=[37]+[true]\n{}",
+                body.replace("A 表", "A $表")
+            )
+        } else {
+            format!("_目标帧数=10\n{}", body.replace("表", "([37]+[true])"))
+        };
+        let mut program = compile_text("跳过.ecs", &text).unwrap();
+        let checked = program.validate_automation_types(&["_目标帧数"]);
+        program.replace_entry_integer("_目标帧数", 37);
+        let (_, clock, mut pad, mut labels, _) = fixtures();
+        let mut run = ScriptRuntime::new("跳过", program, clock.clone(), &mut pad, &mut labels);
+        drain(&mut run, &clock).unwrap_or_else(|e| panic!("{text}: {e}"));
+        checked.unwrap_or_else(|e| panic!("{text}: {e}"));
+    }
+}
+
+#[test]
+fn spec05_early_exit_limits_the_proof_to_the_first_reached_index() {
+    // SPEC-05：只访问第一项也可能失败。不能因 BREAK 放行该项，也不能误报未访问的项。
+    for (bounds, index) in [("1 TO 2", "$i-1"), ("2 TO 1 STEP -1", "2-$i")] {
+        for tail in ["BREAK", "BREAK 1"] {
+            let first = format!("FOR $i={bounds}\nA ([true]+[37])[{index}]\n{tail}\nNEXT");
+            check_frozen_program(&first, Some((4, "整数")));
+            check_frozen_program(&first.replace("[true]+[37]", "[37]+[true]"), None);
+        }
+    }
+}
+
+#[test]
+fn spec05_counter_expression_types_survive_return_and_further_arithmetic() {
+    // SPEC-05：下标传过返回语句后仍指向同一项。明确的非整数项也不能经过正号或相加后充当时长。
+    for action in [
+        "A 表[页($i)]",
+        "A 时长($i)",
+        "A +表[$i-1]",
+        "A 表[$i-1]+表[$i-1]-37",
+    ] {
+        for last in ["true", "37"] {
+            let text = format!(
+                "_目标帧数=10\nFOR $i=1 TO 2\n{action}\nNEXT\n\
+                 FUNC 页($n: INT): INT\nRETURN $n-1\nENDFUNC\nFUNC 时长($n: INT): INT\nRETURN 表[$n-1]\nENDFUNC"
+            ).replace("表", &format!("([37]+[{last}])"));
+            check_two_durations(&text, last == "true");
+        }
+    }
+}
+
+#[test]
+fn spec05_signed_span_distinguishes_wraparound_from_interior_indices() {
+    // SPEC-05：乘积抵达 i32::MIN 时，端点之差的绝对值恰好仍是 2^31。
+    // 实际下标为 2、3、0，中间的 1 从未访问。解释器在两端极值后也须正常退出。
+    for (bounds, expr, durations) in [
+        ("0 TO 2", "($i*1073741824)/1073741824+2", vec![13, 14, 12]),
+        ("2147483646 TO 2147483647", "$i-2147483646", vec![12, 13]),
+        (
+            "-2147483647 TO (-2147483647-1) STEP -1",
+            "-2147483647-$i",
+            vec![12, 13],
+        ),
+    ] {
+        let table = if bounds == "0 TO 2" {
+            "[12]+[true]+[13,14]"
+        } else {
+            "[12,13]+[true]"
+        };
+        check_counter_holds(
+            &format!("FOR $i={bounds}\nA ({table})[{expr}]\nNEXT"),
+            0,
+            &durations,
+        );
+    }
+}
+
+#[test]
+fn spec05_selected_void_can_omit_a_slice_bound_but_cannot_index_an_array() {
+    // SPEC-05：WAIT(1) 的结果在切片中表示省略边界。先等一毫秒，再按实际选中的时长执行。
+    for (slice, durations) in [("[下标:][0]", [13, 12]), ("[:下标][0]", [12, 12])] {
+        let text = format!(
+            "FOR $i=0 TO 1\nA [12,13]{}\nNEXT",
+            slice.replace("下标", "([1]+[WAIT(1)])[$i]")
+        );
+        check_counter_holds(&text, 1, &durations);
+    }
+    let text = "FOR $i=0 TO 1\nA [12,13][([WAIT(1)]+[1])[$i]]\nNEXT";
+    check_frozen_program(text, Some((4, "整数")));
+}
+
+// SPEC-05：核对完整虚拟按键序列，断言每次等待、按下与释放均未被预检改变。
+fn check_counter_holds(body: &str, wait: u64, durations: &[u64]) {
+    let program = compile_text("区间.ecs", body).unwrap();
+    let checked = program.validate_automation_types(&[]);
+    let (events, clock, mut pad, mut labels, _) = fixtures();
+    let mut run = ScriptRuntime::new("区间", program, clock.clone(), &mut pad, &mut labels);
+    drain(&mut run, &clock).unwrap_or_else(|e| panic!("{body}: {e}"));
+    let mut t = 0;
+    let mut expected = Vec::new();
+    for n in durations {
+        t += wait;
+        expected.push(Event::Input(t, button("A", true)));
+        t += n;
+        expected.push(Event::Input(t, button("A", false)));
+    }
+    expected.push(Event::Settled(true, true));
+    assert_eq!(*events.borrow(), expected, "{body}");
+    checked.unwrap_or_else(|e| panic!("{body}: {e}"));
+}
+
+#[test]
+fn spec05_mixed_bounds_and_angles_check_all_reached_types() {
+    // SPEC-05/30：极角允许小数，切片允许 VOID 表示省略。表尾的例外不能掩盖表中间的布尔值。
+    for (template, special) in [
+        ("LS 表[$i],1", "45.0"),
+        ("A [12,13][表[$i]:][0]", "WAIT(1)"),
+    ] {
+        for mid in ["true", "1"] {
+            for row in [
+                format!("[0]+[{mid}]+[{special}]"),
+                format!("[{special}]+[{mid}]+[0]"),
+            ] {
+                let text = format!(
+                    "FOR $i=0 TO 2\n{}\nNEXT",
+                    template.replace("表", &format!("({row})"))
+                );
+                let program = compile_text("混合.ecs", &text).unwrap();
+                let checked = program.validate_automation_types(&[]);
+                let (_, clock, mut pad, mut labels, _) = fixtures();
+                let mut run =
+                    ScriptRuntime::new("混合", program, clock.clone(), &mut pad, &mut labels);
+                let actual = drain(&mut run, &clock);
+                assert_eq!(actual.is_err(), mid == "true", "{text}: {actual:?}");
+                assert_eq!(checked.is_err(), mid == "true", "{text}: {checked:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn spec05_nonuniform_indices_use_only_proven_points() {
+    // SPEC-05：回绕、位运算和两项下标运算不一定等差。与真实的三次取值核对，不可填满间隙。
+    for (index, visits) in [
+        ("($i*1073741824)/1073741824+2", [2, 3, 0]),
+        ("1<<$i", [1, 2, 4]),
+        ("$i*$i", [0, 1, 4]),
+        ("($i+1)-$i", [1, 1, 1]),
+        ("$i&2", [0, 0, 2]),
+        ("$i>>1", [0, 0, 1]),
+    ] {
+        for bad in 0..5 {
+            let row = (0..5)
+                .map(|i| if i == bad { "[true]" } else { "[37]" })
+                .collect::<Vec<_>>()
+                .join("+");
+            let text = format!("FOR $i=0 TO 2\nA ({row})[{index}]\nNEXT");
+            let program = compile_text("离散.ecs", &text).unwrap();
+            let checked = program.validate_automation_types(&[]);
+            let (_, clock, mut pad, mut labels, _) = fixtures();
+            let mut run = ScriptRuntime::new("离散", program, clock.clone(), &mut pad, &mut labels);
+            let actual = drain(&mut run, &clock);
+            assert_eq!(actual.is_err(), visits.contains(&bad), "{text}: {actual:?}");
+            assert_eq!(
+                clock.now_ms(),
+                37 * visits.iter().take_while(|&&i| i != bad).count() as u64,
+                "{text}"
+            );
+            assert_eq!(
+                checked.is_err(),
+                visits.contains(&bad),
+                "{text}: {checked:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn spec05_counter_guards_and_early_jumps_preserve_the_visited_indices() {
+    // SPEC-05：固定条件的作用要按源码先后顺序判断。先按再退出仍会用本轮下标，
+    // 先退出再按则必须跳过，不能因循环中有跳转就一律放行或拒绝。
+    for (body, indices) in [
+        ("IF $i<=1\n按键\nENDIF", vec![0, 1]),
+        ("IF $i==1\n按键\nENDIF", vec![1]),
+        ("IF $i!=0\n按键\nENDIF", vec![1]),
+        ("IF $i==0\n按键\nENDIF", vec![0]),
+        ("IF 0\nBREAK\nENDIF\n按键", vec![0, 1]),
+        ("按键\nIF $i==1\nBREAK\nENDIF", vec![0, 1]),
+        ("按键\nIF $i==0\nBREAK\nENDIF", vec![0]),
+        ("IF $i==1\nBREAK\nENDIF\n按键", vec![0]),
+        ("IF $i==1\nCONTINUE\nENDIF\n按键", vec![0]),
+        ("CALL 取($i,0)", vec![0, 1]),
+    ] {
+        for bad in 0..3 {
+            let row = (0..3)
+                .map(|i| if i == bad { "[true]" } else { "[37]" })
+                .collect::<Vec<_>>()
+                .join("+");
+            let body = body.replace("按键", &format!("A ({row})[$i]"));
+            let text = format!(
+                "FOR $i=0 TO 1\n{body}\nNEXT\nFUNC 取($x: INT, $y: INT)\nIF 1\nA ({row})[$x]\nENDIF\nENDFUNC"
+            );
+            let program = compile_text("分支.ecs", &text).unwrap();
+            let checked = program.validate_automation_types(&[]);
+            let (_, clock, mut pad, mut labels, _) = fixtures();
+            let mut run = ScriptRuntime::new("分支", program, clock.clone(), &mut pad, &mut labels);
+            let actual = drain(&mut run, &clock);
+            assert_eq!(
+                actual.is_err(),
+                indices.contains(&bad),
+                "{text}: {actual:?}"
+            );
+            assert_eq!(
+                clock.now_ms(),
+                37 * indices.iter().take_while(|&&i| i != bad).count() as u64,
+                "{text}"
+            );
+            assert_eq!(
+                checked.is_err(),
+                indices.contains(&bad),
+                "{text}: {checked:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn spec05_interior_counter_guards_do_not_reduce_to_endpoints() {
+    // SPEC-05：坏项可位于任意一次翻页。用实际页码序列生成期望，不以预检选中的点为参考。
+    for (bounds, pages) in [
+        ("0 TO 6", (0..=6).collect::<Vec<_>>()),
+        ("6 TO 0 STEP -1", (0..=6).rev().collect()),
+        ("1 TO 6 STEP 2", vec![1, 3, 5]),
+    ] {
+        for split in 0..=6 {
+            for (pattern, visited) in [
+                (
+                    "IF $i==界\n按\nENDIF",
+                    pages
+                        .iter()
+                        .copied()
+                        .filter(|&i| i == split)
+                        .collect::<Vec<_>>(),
+                ),
+                (
+                    "IF $i==界\nCONTINUE\nENDIF\n按",
+                    pages.iter().copied().filter(|&i| i != split).collect(),
+                ),
+                (
+                    "IF $i>=界\nBREAK\nENDIF\n按",
+                    pages.iter().copied().take_while(|&i| i < split).collect(),
+                ),
+                (
+                    "IF $i<界\nWAIT 0\nELSE\n按\nENDIF",
+                    pages.iter().copied().filter(|&i| i >= split).collect(),
+                ),
+            ] {
+                for bad in 0..=6 {
+                    let row = (0..7)
+                        .map(|i| if i == bad { "[true]" } else { "[37]" })
+                        .collect::<Vec<_>>()
+                        .join("+");
+                    let body = pattern
+                        .replace('界', &split.to_string())
+                        .replace('按', &format!("A ({row})[$i]"));
+                    let text = format!("FOR $i={bounds}\n{body}\nNEXT");
+                    let program = compile_text("分段.ecs", &text).unwrap();
+                    let checked = program.validate_automation_types(&[]);
+                    assert_eq!(
+                        checked.is_err(),
+                        visited.contains(&bad),
+                        "{text}: {checked:?}"
+                    );
+                }
+            }
+        }
+    }
+    // 只验证比较分界，不得执行这条极长循环。
+    let text =
+        "FOR $i=0 TO 2000000000\nIF $i==1000000001\nA ([37]+[true])[$i-1000000000]\nENDIF\nNEXT";
+    let e = compile_text("长循环.ecs", text)
+        .unwrap()
+        .validate_automation_types(&[])
+        .unwrap_err();
+    assert!(e.message.contains("整数"));
+    assert_eq!(e.location.line, 3);
+}
+
+#[test]
+fn spec05_selected_values_cannot_change_the_type_of_a_local_between_iterations() {
+    // SPEC-05/30：临时变量属于同一调用帧，第二轮赋值已经报错，不能等到某个按键使用时才拦截。
+    // 反过来，取值经比较变为布尔值、步长跳过异型项时，不能按原表类型判定赋值失败。
+    for (expression, step, bad) in [
+        ("([37]+[true])[$i]", 1, true),
+        ("([true]+[false])[$i]", 1, false),
+        ("([37]+[1.5])[$i]", 1, true),
+        ("([true]+['文字'])[$i]", 1, true),
+        ("([37]+[true])[$i]==0", 1, false),
+        ("([37]+[1.5])[$i]+1.0", 1, false),
+        ("([37]+[true]+[38])[$i]", 2, false),
+    ] {
+        let body = format!("FOR $i=0 TO {step} STEP {step}\n$时长={expression}\nNEXT\nA 37");
+        check_frozen_program(&body, bad.then_some((4, "类型")));
+    }
+}
+
+#[test]
+fn spec05_read_only_helpers_may_use_the_injected_duration_or_an_outer_table() {
+    // SPEC-05：读取注入量或外层表不会改写表。只有无外部读写的标量函数可以按同参复用，
+    // 但传给只读函数的下标仍应按本次调用判断，不能因为要重新读取外层变量而丢失。
+    for table in ["([_目标帧数]+[末项])", "$表"] {
+        for forwarding in [false, true] {
+            for last in ["true", "_目标帧数"] {
+                let call = if forwarding { "转发" } else { "取" };
+                let text = format!(
+                    "_目标帧数=10\n$表=[_目标帧数]+[末项]\nFOR $i=1 TO 2\nCALL {call}($i)\nNEXT\n\
+                     FUNC 转发($k: INT)\nCALL 取($k)\nENDFUNC\nFUNC 取($k: INT)\nA {table}[$k-1]\nENDFUNC"
+                ).replace("末项", last);
+                check_two_durations(&text, last == "true");
+            }
+        }
+    }
+}
+
+#[test]
+fn spec05_call_writes_clear_old_counter_copies() {
+    // SPEC-05：函数在按键前改写外层下标，预检不能拿改写前的页码误拒真实可运行的脚本。
+    for body in ["CALL 改", "CALL 包"] {
+        let text = format!(
+            "FOR $i=0 TO 1\n$$页=$i\n{body}\nA ([true]+[37])[$$页]\nNEXT\nFUNC 改\n$$页=1\nENDFUNC\nFUNC 包\nCALL 改\nENDFUNC"
+        );
+        check_counter_holds(&text, 0, &[37, 37]);
+    }
+}
