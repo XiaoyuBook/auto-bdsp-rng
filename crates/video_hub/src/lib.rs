@@ -6,8 +6,9 @@ use std::{
     time::Instant,
 };
 
-#[cfg(all(test, windows))]
-mod capture_bench;
+#[cfg(all(windows, any(test, feature = "capture-bench")))]
+#[doc(hidden)]
+pub mod capture_bench;
 #[cfg(windows)]
 pub mod dshow;
 mod hub;
@@ -205,18 +206,31 @@ pub trait CaptureSource: Send {
         None
     }
 
+    /// `next_frame` 是否在等满调用方给出的毫秒预算后才返回 `NoFrames`。
+    /// 默认允许立即空读，采集线程会在空读后短暂退避，避免忙等。
+    fn waits_on_no_frames(&self) -> bool {
+        false
+    }
+
     /// 最多等待 `timeout_ms` 毫秒取得下一帧。`0` 表示只轮询。
     /// 后端在帧抵达时记录单调时间，在同一会话内分配严格递增的帧号及序号。
-    /// 等待到期返回 `NoFrames`，断开后返回 `SourceLost`。
+    /// 等待到期返回 `NoFrames`，断开后返回 `SourceLost`。后端故障立即交付。
+    /// 原生源因工作线程退出而报告 `SourceLost` 时，线程已结束，可用 `stop(0)` 收取回执。
     fn next_frame(&mut self, timeout_ms: u64) -> Result<Arc<RawFrame>, VideoError>;
 
-    /// 请求停止并释放源，等待上限为 `timeout_ms` 毫秒。重复停止返回同一次释放结果。
+    /// 请求停止并释放源，等待上限为 `timeout_ms` 毫秒。已收取的释放结果可重复读取。
+    /// 原生源已向读方交付具体故障而线程仍在收尾时，超时后可再次限时收取回执。
+    /// 其余情况下停止到期即分离线程，重复调用返回 `StopTimedOut`。
     fn stop(&mut self, timeout_ms: u64) -> Result<(), VideoError>;
 }
 
 impl<T: CaptureSource + ?Sized> CaptureSource for Box<T> {
     fn cancellation(&self) -> Option<CaptureCancellation> {
         (**self).cancellation()
+    }
+
+    fn waits_on_no_frames(&self) -> bool {
+        (**self).waits_on_no_frames()
     }
 
     fn next_frame(&mut self, timeout_ms: u64) -> Result<Arc<RawFrame>, VideoError> {

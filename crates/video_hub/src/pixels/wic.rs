@@ -1,6 +1,5 @@
 //! Windows Imaging Component 负责实时预览的缩放、颜色转换与 JPEG 编码。
 
-use super::rgb_at_size;
 use crate::{
     PixelFormat, RawFrame, VideoError,
     worker::{Apartment, backend},
@@ -21,11 +20,12 @@ use windows::{
     core::{Interface, PWSTR, w},
 };
 
-pub(super) fn encode(
+pub(super) fn encode<Rgb: AsRef<[u8]>>(
     frame: &RawFrame,
     width: u32,
     height: u32,
     quality: u8,
+    sample_rgb: impl FnOnce() -> Result<Rgb, VideoError>,
 ) -> Result<Arc<[u8]>, VideoError> {
     let _apartment = Apartment::enter()?;
     // 所有 COM 对象在本次调用及当前线程内释放，最后退出 MTA。
@@ -66,14 +66,14 @@ pub(super) fn encode(
                 }
             }
             PixelFormat::Yuy2 | PixelFormat::Nv12 => {
-                let rgb = rgb_at_size(frame, width, height)?;
+                let rgb = sample_rgb()?;
                 factory
                     .CreateBitmapFromMemory(
                         width,
                         height,
                         &GUID_WICPixelFormat24bppRGB,
                         width * 3,
-                        &rgb,
+                        rgb.as_ref(),
                     )
                     .map_err(backend)?
                     .cast()

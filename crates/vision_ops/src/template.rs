@@ -2,6 +2,11 @@
 
 use crate::pixel::GrayImage;
 
+#[cfg(test)]
+mod reference;
+#[cfg(test)]
+mod tests;
+
 /// 模板匹配失败。方差为灰度级的平方，最小纹理方差为 1。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TemplateError {
@@ -129,13 +134,22 @@ impl<'a> RawImage<'a> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Stats {
-    sum: [u64; 3],
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Stats<const CHANNELS: usize = 3> {
+    sum: [u64; CHANNELS],
     square: u64,
 }
 
-impl Stats {
+impl<const CHANNELS: usize> Default for Stats<CHANNELS> {
+    fn default() -> Self {
+        Self {
+            sum: [0; CHANNELS],
+            square: 0,
+        }
+    }
+}
+
+impl<const CHANNELS: usize> Stats<CHANNELS> {
     fn add(&mut self, pixel: &[u8]) {
         for (sum, &v) in self.sum.iter_mut().zip(pixel) {
             let v = u64::from(v);
@@ -157,12 +171,12 @@ impl Stats {
     }
 }
 
-struct Integral {
+struct Integral<const CHANNELS: usize> {
     width: usize,
-    entries: Vec<Stats>,
+    entries: Vec<Stats<CHANNELS>>,
 }
 
-impl Integral {
+impl<const CHANNELS: usize> Integral<CHANNELS> {
     fn new(image: RawImage<'_>) -> Result<Self, TemplateError> {
         let width = image
             .width
@@ -177,13 +191,13 @@ impl Integral {
         entries
             .try_reserve_exact(len)
             .map_err(|_| TemplateError::ImageTooLarge)?;
-        entries.resize(len, Stats::default());
+        entries.resize(len, Stats::<CHANNELS>::default());
         for (y, row) in image
             .bytes
             .chunks_exact(image.width * image.step)
             .enumerate()
         {
-            let mut row_sum = Stats::default();
+            let mut row_sum = Stats::<CHANNELS>::default();
             for (x, pixel) in row.chunks_exact(image.step).enumerate() {
                 row_sum.add(&pixel[..image.channels]);
                 let above = entries[y * width + x + 1];
@@ -201,12 +215,15 @@ impl Integral {
         let right_top = self.entries[y * self.width + x + w];
         let left_bottom = self.entries[(y + h) * self.width + x];
         let right_bottom = self.entries[(y + h) * self.width + x + w];
-        // 先做纵向差，再做横向差，避免 u64 中间值下溢。
+        // 先做纵向差，再做横向差，避免 u64 中间值下溢。灰度窗口补两个零通道，
+        // 使去均值和归一化沿用三通道的浮点运算顺序。
+        let mut sum = [0; 3];
+        for (ch, value) in sum[..CHANNELS].iter_mut().enumerate() {
+            *value = (right_bottom.sum[ch] - right_top.sum[ch])
+                - (left_bottom.sum[ch] - left_top.sum[ch]);
+        }
         Stats {
-            sum: std::array::from_fn(|ch| {
-                (right_bottom.sum[ch] - right_top.sum[ch])
-                    - (left_bottom.sum[ch] - left_top.sum[ch])
-            }),
+            sum,
             square: (right_bottom.square - right_top.square)
                 - (left_bottom.square - left_top.square),
         }
@@ -229,7 +246,42 @@ impl Precision {
     }
 }
 
+/// SPEC-15：点积必须为精确整数，避免阈值两侧的闭眼判定因舍入发生变化。
+/// 65,536 × 255² = 4,261,478,400，小于 2³²。超长行逐块扩至 u64 后再相加。
+#[inline]
+fn gray_dot(left: &[u8], right: &[u8]) -> u64 {
+    const BLOCK: usize = 65_536;
+    let block_dot = |a: &[u8], b: &[u8]| {
+        a.iter()
+            .zip(b)
+            .map(|(&a, &b)| u32::from(a) * u32::from(b))
+            .sum::<u32>()
+    };
+    if left.len() <= BLOCK {
+        return u64::from(block_dot(left, right));
+    }
+    left.chunks(BLOCK)
+        .zip(right.chunks(BLOCK))
+        .map(|(a, b)| u64::from(block_dot(a, b)))
+        .sum()
+}
+
 pub(crate) fn find(
+    search: RawImage<'_>,
+    template: RawImage<'_>,
+    template_stats: Stats,
+    method: Method,
+    precision: Precision,
+) -> Result<Match, TemplateError> {
+    // 灰度积分图只存一个通道和及平方和。RGBA 标签仅前三通道参与匹配。
+    if search.channels == 1 {
+        find_channels::<1>(search, template, template_stats, method, precision)
+    } else {
+        find_channels::<3>(search, template, template_stats, method, precision)
+    }
+}
+
+fn find_channels<const CHANNELS: usize>(
     search: RawImage<'_>,
     template: RawImage<'_>,
     template_stats: Stats,
@@ -253,7 +305,7 @@ pub(crate) fn find(
             score: 1.0,
         });
     }
-    let integral = Integral::new(search)?;
+    let integral = Integral::<CHANNELS>::new(search)?;
     let minimize = matches!(method, Method::SqDiff | Method::SqDiffNormed);
     let mut best = Match {
         x: 0,
@@ -276,11 +328,7 @@ pub(crate) fn find(
                 let start = ((y + j) * search.width + x) * search.step;
                 let image_row = &search.bytes[start..start + template.width * search.step];
                 if template.channels == template.step {
-                    dot += row
-                        .iter()
-                        .zip(image_row)
-                        .map(|(&a, &b)| u64::from(a) * u64::from(b))
-                        .sum::<u64>();
+                    dot += gray_dot(row, image_row);
                 } else {
                     dot += row
                         .chunks_exact(template.step)

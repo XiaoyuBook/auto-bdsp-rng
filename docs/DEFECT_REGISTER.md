@@ -10,6 +10,8 @@
 
 [X56d、i、j、k、l、m、n、o、p](#x56-自定义过帧脚本的兼容边界) 的 9 项历史误拒按 SPEC-05 契约变更结案。X56a～c、e～h 保留原位曾获支持的修复记录，现也要求前移常量声明。仍暂缓的 [X77](records/STABILITY_VALIDATION.md#x77-同步搜索的去重内存) 是双表全命中时去重集合占用随可达键数量增长。X74 已查明归档参考值回绕，游戏实际体型仍待确认。R02 等已撤回或不成立的结论见下文，不计入总数。
 
+12-16 另登记 X90（WGC 关闭窗口期间可能交付实时帧，P1 待确认），由 HW-05 核对实际调度及门禁影响。上述统计仅含已确认条目。
+
 ## 来源与版本
 
 |代号|首次记录、观察点与原证据|
@@ -278,6 +280,7 @@ X 的首次复核日期为 12-14，跨日复核另注。无另注时基于 `8290
 |X87|X 12-15 配置写盘 / 9C / P0|已有一轮样本，`append_checked` 回调把原件写成 `{` 后成功返回。只在回调前刷新，提交时把坏原件覆盖成两轮样本|回 88bc75f|离线关闭，提交前按文件戳复核原件。已有回归只在追加前改坏文件，漏掉回执计算窗口。`append_checked_revalidates_changed_original_before_commit` 在回调内覆盖未改、损坏、重复键、坏版本与合法改写五种情况，拒绝时核对原件字节、缓存及修订号|—|
 |X88|X 12-15 `bb67e0e3` 网关回放 / LOCK、LOOP / P2|A 停止并结束，B 收到系统停止后，迟到的 A 用户停止覆盖 B 的停止来源，运行水位从 7 升到 8，订阅多收到一条。停止入口复制许可后释放锁，分开去重和更新缓存，发布时未核对当前运行号|旧 7553a2c0，停止入口 e9cba5a2|离线关闭，事件缓存持锁按当前 `runId` 判重。[`late_stop_cannot_replace_the_current_run_stop`](../crates/bdsp_core_gateway/src/events.rs#L900) 保留反例，[`late_stops_and_repeated_preparations_preserve_every_run_snapshot`](../crates/bdsp_core_gateway/src/events.rs#L934) 穷举 66 组插入，[`stale_task_stop_preserves_the_next_run_until_its_own_stop`](../crates/bdsp_core_gateway/src/automation.rs#L2149) 核对取消令牌、账本进度与终态订阅|—|
 |X89|X 12-16 完整日志 / — / P3|桌面打开完整日志，勾选框固定显示「自动保存（7 天）」，会话日志没有按天清理逻辑|旧 4634ebb9|离线关闭，显示每段 32 MiB，所有会话合计保留最近 8 段，提示保留旧版文件。[FullLogModal.test.ts](../frontend/src/ui/FullLogModal.test.ts) 在设置未返回、关闭和开启时核对原反例、轮转文案与[验收脚本](../frontend/scripts/verify-records-logs.mjs)的复选框名称|—|
+|X90|X 12-16 `683a5844` 静态审查 / 06 / P1 可能|WGC 通过窗口检查，在 `download` 下载有效帧期间关闭 OBS。`Closed` 回调已置位，采集尚未取消。下载成功后读取线程若先于下一轮窗口检查运行，可能先取得一帧，再收到 `WindowClosed`|旧 a6754939，[窗口采集循环](../crates/video_hub/src/wgc/native.rs)在下载后仅检查取消就写入单槽，关闭状态由下一轮检查|待确认。已有用例覆盖取时间戳前已关闭的窗口，遗漏下载中关闭。待用可控回放阻塞下载、触发关闭后再放行，核对实时取帧应立即报错、仅保护动作可读末帧，并实机检查自动化门禁|05|
 
 ### X56 自定义过帧脚本的兼容边界
 

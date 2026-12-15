@@ -513,6 +513,28 @@ mod tests {
     use super::*;
     use crate::pixel::{ImageView, PixelFormat, Plane, Rect};
 
+    #[test]
+    #[ignore = "OCR 输入转换耗时和临时 RGB 容量，使用 release 运行"]
+    fn bench_dialog_ocr_conversion() {
+        for (width, height) in [(280, 72), (280, 144), (1920, 1080)] {
+            let bytes = (0..width * height * 4).map(|i| (i * 13) as u8).collect();
+            let rgba = RgbaImage::new(width, height, bytes).unwrap();
+            let run = || rgba_to_rgb(std::hint::black_box(&rgba)).unwrap();
+            let capacity = run().into_raw().capacity();
+            let mut times = [0.0; 15];
+            for time in &mut times {
+                let start = Instant::now();
+                std::hint::black_box(run());
+                *time = start.elapsed().as_secs_f64() * 1000.0;
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "dialog_ocr_conversion {width}x{height} n=15 median={:.3}ms max={:.3}ms rgb_B={capacity}",
+                times[7], times[14]
+            );
+        }
+    }
+
     /// 用确定性生成器覆盖尺寸、颜色、行填充和裁剪区域，验证生产 RGBA→RGB 路径逐字节等价。
     #[test]
     fn rgba_to_rgb_preserves_every_cropped_pixel() {
@@ -525,9 +547,7 @@ mod tests {
                 for y in 0..height {
                     for x in 0..width {
                         for channel in 0..4 {
-                            state = state
-                                .wrapping_mul(1_664_525)
-                                .wrapping_add(1_013_904_223);
+                            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                             bytes[offset + y as usize * stride + x as usize * 4 + channel] =
                                 (state >> 24) as u8;
                         }
@@ -558,7 +578,8 @@ mod tests {
                                 let mut expected = Vec::new();
                                 for row in y..y + crop_height {
                                     let row_start = offset + row as usize * stride + x as usize * 4;
-                                    for pixel in bytes[row_start..row_start + crop_width as usize * 4]
+                                    for pixel in bytes
+                                        [row_start..row_start + crop_width as usize * 4]
                                         .chunks_exact(4)
                                     {
                                         expected.extend_from_slice(&pixel[..3]);

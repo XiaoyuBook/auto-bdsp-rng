@@ -32,6 +32,8 @@ pub fn is_obs_projector_title(title: &str) -> bool {
 
 #[cfg(windows)]
 mod native;
+#[cfg(all(windows, any(test, feature = "capture-bench")))]
+pub(crate) use native::bench_bgra;
 #[cfg(windows)]
 pub use native::{ObsWindow, enumerate_windows, open};
 

@@ -263,12 +263,12 @@ impl IMFSourceReaderCallback_Impl for ReaderCallback_Impl {
                 && !self.cancel.is_cancelled()
             {
                 let sequence = self.state.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-                self.inbox.frame.store(Some(Arc::new(pixels.frame(
+                self.inbox.publish(Arc::new(pixels.frame(
                     &self.id,
                     sequence,
                     self.generation,
                     received,
-                ))));
+                )));
             }
         }
         self.state.read_complete.store(true, Ordering::Release);
@@ -333,7 +333,7 @@ fn run(
         if ready.send(Ok(())).is_err() {
             return Ok(());
         }
-        while !cancel.is_cancelled() && inbox.fault.load().is_none() {
+        while !cancel.is_cancelled() && !inbox.failed() {
             state.read_complete.store(false, Ordering::Release);
             if reader.ReadSample(VIDEO, 0, None, None, None, None).is_err() {
                 inbox.fail(VideoError::SourceLost);
@@ -536,6 +536,17 @@ unsafe fn copy_pixels(
         planes,
         bytes: bytes.into(),
     })
+}
+
+#[cfg(any(test, feature = "capture-bench"))]
+pub(crate) fn bench_nv12(input: &mut [u8]) -> Result<Pixels, VideoError> {
+    let format = Format {
+        subtype: MF_VIDEO_FORMAT_NV12,
+        width: 1920,
+        height: 1080,
+        pitch: 1920 + 16,
+    };
+    locked_pixels(format, input.as_mut_ptr(), input.len())
 }
 
 #[cfg(test)]

@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+capture-bench = ["video_hub/capture-bench"]
+
 [dependencies]
 bdsp_rng = { path = "../bdsp_rng" }
 vision_ops = { path = "../vision_ops" }

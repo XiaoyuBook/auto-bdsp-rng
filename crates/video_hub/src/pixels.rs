@@ -4,6 +4,8 @@ use image::{ExtendedColorType, ImageFormat, codecs::jpeg::JpegEncoder};
 
 use crate::{PixelFormat, PlaneLayout, RawFrame, VideoError, worker::backend};
 
+#[cfg(test)]
+mod reference;
 #[cfg(windows)]
 mod wic;
 
@@ -61,52 +63,91 @@ fn yuv(y: u8, u: u8, v: u8) -> [u8; 3] {
     [y + 409 * v, y - 100 * u - 208 * v, y + 516 * u].map(|c| ((c + 128) >> 8).clamp(0, 255) as u8)
 }
 
-fn rgb_at_size(frame: &RawFrame, out_width: u32, out_height: u32) -> Result<Vec<u8>, VideoError> {
-    frame.validate_layout()?;
-    let width = out_width as usize;
-    let height = out_height as usize;
-    // 预览按目标像素中心采样，尤其对 YUV 只转换会显示的像素；原尺寸时坐标恒等。
-    let sample = |i: usize, src: u32, dst: u32| {
-        ((2 * i as u64 + 1) * u64::from(src) / (2 * u64::from(dst))) as usize
-    };
-    let columns: Vec<_> = (0..width)
-        .map(|i| sample(i, frame.width, out_width))
-        .collect();
-    let capacity = width
-        .checked_mul(height)
-        .and_then(|n| n.checked_mul(3))
-        .ok_or(VideoError::InvalidFrame)?;
-    let mut output = Vec::new();
-    output.try_reserve_exact(capacity).map_err(backend)?;
-    let row = |plane: usize, y: usize| frame.planes[plane].offset + y * frame.planes[plane].stride;
-    for i in 0..height {
-        let y = sample(i, frame.height, out_height);
-        let first = row(0, y);
-        for &x in &columns {
-            let data = &frame.bytes;
-            let pixel = match frame.pixel_format {
+/// 编码线程独占。列偏移仅依赖源和目标尺寸、格式，平面及行距取自当前帧。
+#[derive(Default)]
+pub(crate) struct PreviewBuffer {
+    layout: Option<(PixelFormat, u32, u32, u32, u32)>,
+    columns: Vec<(usize, usize)>,
+    pixels: Vec<[u8; 3]>,
+}
+
+impl PreviewBuffer {
+    fn rgb_at_size(
+        &mut self,
+        frame: &RawFrame,
+        out_width: u32,
+        out_height: u32,
+    ) -> Result<&[u8], VideoError> {
+        frame.validate_layout()?;
+        let width = out_width as usize;
+        let height = out_height as usize;
+        let len = width.checked_mul(height).ok_or(VideoError::InvalidFrame)?;
+        len.checked_mul(3).ok_or(VideoError::InvalidFrame)?;
+        // 采样目标像素中心，原尺寸时坐标恒等。色度以原图的偶数列为起点。
+        let sample = |i: usize, src: u32, dst: u32| {
+            ((2 * i as u64 + 1) * u64::from(src) / (2 * u64::from(dst))) as usize
+        };
+        let format = frame.pixel_format;
+        let layout = (format, frame.width, frame.height, out_width, out_height);
+        if self.layout != Some(layout) {
+            self.pixels
+                .try_reserve_exact(len.saturating_sub(self.pixels.len()))
+                .map_err(backend)?;
+            self.columns
+                .try_reserve_exact(width.saturating_sub(self.columns.len()))
+                .map_err(backend)?;
+            self.pixels.resize(len, [0; 3]);
+            self.columns.clear();
+            self.columns.extend((0..width).map(|i| {
+                let x = sample(i, frame.width, out_width);
+                match format {
+                    PixelFormat::Yuy2 => (x * 2, x / 2 * 4 + 1),
+                    PixelFormat::Nv12 => (x, x / 2 * 2),
+                    PixelFormat::Bgra8 | PixelFormat::Rgba8 => (x * 4, 0),
+                    PixelFormat::Gray8 => (x, 0),
+                }
+            }));
+            self.layout = Some(layout);
+        }
+        let row = |index: usize, y: usize| {
+            let plane = frame.planes[index];
+            &frame.bytes[plane.offset + y * plane.stride..]
+        };
+        for (i, output) in self.pixels.chunks_exact_mut(width).enumerate() {
+            let y = sample(i, frame.height, out_height);
+            let data = row(0, y);
+            let pixels = output.iter_mut().zip(&self.columns);
+            match format {
+                PixelFormat::Nv12 => {
+                    let chroma = row(1, y / 2);
+                    for (pixel, &(x, uv)) in pixels {
+                        *pixel = yuv(data[x], chroma[uv], chroma[uv + 1]);
+                    }
+                }
+                PixelFormat::Yuy2 => {
+                    for (pixel, &(x, uv)) in pixels {
+                        *pixel = yuv(data[x], data[uv], data[uv + 2]);
+                    }
+                }
                 PixelFormat::Bgra8 => {
-                    let i = first + x * 4;
-                    [data[i + 2], data[i + 1], data[i]]
+                    for (pixel, &(x, _)) in pixels {
+                        *pixel = [data[x + 2], data[x + 1], data[x]];
+                    }
                 }
                 PixelFormat::Rgba8 => {
-                    let i = first + x * 4;
-                    [data[i], data[i + 1], data[i + 2]]
+                    for (pixel, &(x, _)) in pixels {
+                        *pixel = [data[x], data[x + 1], data[x + 2]];
+                    }
                 }
-                PixelFormat::Gray8 => [data[first + x]; 3],
-                PixelFormat::Yuy2 => {
-                    let i = first + (x / 2) * 4;
-                    yuv(data[i + (x % 2) * 2], data[i + 1], data[i + 3])
+                PixelFormat::Gray8 => {
+                    for (pixel, &(x, _)) in pixels {
+                        *pixel = [data[x]; 3];
+                    }
                 }
-                PixelFormat::Nv12 => {
-                    let i = row(1, y / 2) + (x / 2) * 2;
-                    yuv(data[first + x], data[i], data[i + 1])
-                }
-            };
-            output.extend_from_slice(&pixel);
+            }
         }
+        Ok(self.pixels.as_flattened())
     }
-    Ok(output)
 }
 
 /// 返回实时 JPEG 的像素尺寸。原图以等比例缩至最长边 1280，小图保持源尺寸。
@@ -124,31 +165,37 @@ pub(crate) fn preview_size(width: u32, height: u32) -> (u32, u32) {
 }
 
 /// 按预览尺寸编码共享帧。`quality` 为 1–100；布局错误或编码失败时丢弃本次预览。
-pub(crate) fn preview_jpeg(frame: &RawFrame, quality: u8) -> Result<Arc<[u8]>, VideoError> {
+pub(crate) fn preview_jpeg(
+    frame: &RawFrame,
+    quality: u8,
+    buffer: &mut PreviewBuffer,
+) -> Result<Arc<[u8]>, VideoError> {
     frame.validate_layout()?;
     let (width, height) = preview_size(frame.width, frame.height);
     #[cfg(windows)]
-    if let Ok(bytes) = wic::encode(frame, width, height, quality) {
+    if let Ok(bytes) = wic::encode(frame, width, height, quality, || {
+        buffer.rgb_at_size(frame, width, height)
+    }) {
         return Ok(bytes);
     }
     // 未安装 Windows 编码组件的环境沿用跨平台实现，仍满足预览尺寸约定。
-    portable_jpeg(frame, width, height, quality)
+    portable_jpeg(
+        buffer.rgb_at_size(frame, width, height)?,
+        width,
+        height,
+        quality,
+    )
 }
 
 fn portable_jpeg(
-    frame: &RawFrame,
+    rgb: &[u8],
     width: u32,
     height: u32,
     quality: u8,
 ) -> Result<Arc<[u8]>, VideoError> {
     let mut output = Vec::new();
     JpegEncoder::new_with_quality(&mut output, quality)
-        .encode(
-            &rgb_at_size(frame, width, height)?,
-            width,
-            height,
-            ExtendedColorType::Rgb8,
-        )
+        .encode(rgb, width, height, ExtendedColorType::Rgb8)
         .map_err(backend)?;
     Ok(output.into())
 }
@@ -156,6 +203,7 @@ fn portable_jpeg(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod sampling;
 
     /// 带非零偏移、行填充和缺省末行填充的测试帧；图案含渐变及清晰边界。
     fn sample_frame(format: PixelFormat, w: usize, h: usize) -> RawFrame {
@@ -221,7 +269,7 @@ mod tests {
         ] {
             let frame = sample_frame(format, 1440, 90);
             let (w, h) = preview_size(frame.width, frame.height);
-            let reference = rgb_at_size(&frame, w, h).unwrap();
+            let reference = reference::rgb_at_size(&frame, w, h).unwrap();
             let check = |bytes: Arc<[u8]>| {
                 let preview = image::load_from_memory(&bytes).unwrap().to_rgb8();
                 assert_eq!(preview.dimensions(), (w, h));
@@ -238,9 +286,11 @@ mod tests {
                     );
                 }
             };
-            check(portable_jpeg(&frame, w, h, 85).unwrap());
+            let mut buffer = PreviewBuffer::default();
+            let rgb = buffer.rgb_at_size(&frame, w, h).unwrap();
+            check(portable_jpeg(rgb, w, h, 85).unwrap());
             #[cfg(windows)]
-            check(wic::encode(&frame, w, h, 85).unwrap());
+            check(wic::encode(&frame, w, h, 85, || Ok(rgb)).unwrap());
         }
     }
 
@@ -248,7 +298,10 @@ mod tests {
     fn rejects_invalid_plane_before_calling_native_encoder() {
         let mut frame = sample_frame(PixelFormat::Nv12, 16, 8);
         frame.planes[1].offset -= 16;
-        assert_eq!(preview_jpeg(&frame, 80), Err(VideoError::InvalidFrame));
+        assert_eq!(
+            preview_jpeg(&frame, 80, &mut PreviewBuffer::default()),
+            Err(VideoError::InvalidFrame)
+        );
     }
 
     #[test]
@@ -257,55 +310,21 @@ mod tests {
         use std::time::{Duration, Instant};
 
         #[cfg(windows)]
-        fn process_metrics() -> (u64, usize) {
-            use windows::Win32::System::{
-                ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
-                Threading::{GetCurrentProcess, GetProcessTimes},
-            };
-            let process = unsafe { GetCurrentProcess() };
-            let mut creation = windows::Win32::Foundation::FILETIME::default();
-            let mut exit = windows::Win32::Foundation::FILETIME::default();
-            let mut kernel = windows::Win32::Foundation::FILETIME::default();
-            let mut user = windows::Win32::Foundation::FILETIME::default();
-            let cpu_100ns = unsafe {
-                GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user)
-                    .ok()
-                    .map(|_| {
-                        (u64::from(user.dwHighDateTime) << 32 | u64::from(user.dwLowDateTime))
-                            + (u64::from(kernel.dwHighDateTime) << 32
-                                | u64::from(kernel.dwLowDateTime))
-                    })
-                    .unwrap_or_default()
-            };
-            let mut counters = PROCESS_MEMORY_COUNTERS {
-                cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-                ..Default::default()
-            };
-            let working_set = unsafe {
-                GetProcessMemoryInfo(
-                    process,
-                    &mut counters,
-                    std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-                )
-                .ok()
-                .map(|_| counters.PeakWorkingSetSize)
-                .unwrap_or_default()
-            };
-            (cpu_100ns, working_set)
-        }
+        use crate::capture_bench::process_metrics;
 
         #[cfg(not(windows))]
-        fn process_metrics() -> (u64, usize) {
-            (0, 0)
+        fn process_metrics() -> (u64, usize, usize) {
+            (0, 0, 0)
         }
 
         let frame = sample_frame(PixelFormat::Bgra8, 1920, 1080);
+        let mut buffer = PreviewBuffer::default();
         for fps in [30_u32, 60] {
             let mut deliveries = Vec::new();
             let mut cpu_ms = Vec::new();
             let mut peak_mb = Vec::new();
             for round in 0..5 {
-                let (cpu_before, _) = process_metrics();
+                let (cpu_before, _, _) = process_metrics();
                 let started = Instant::now();
                 let duration = Duration::from_secs(2);
                 let period = Duration::from_secs_f64(1.0 / f64::from(fps));
@@ -316,12 +335,12 @@ mod tests {
                         std::thread::sleep(wait);
                         continue;
                     }
-                    let _ = std::hint::black_box(preview_jpeg(&frame, 80).unwrap());
+                    let _ = std::hint::black_box(preview_jpeg(&frame, 80, &mut buffer).unwrap());
                     count += 1;
                     next += period;
                 }
                 let elapsed = started.elapsed().as_secs_f64();
-                let (cpu_after, peak) = process_metrics();
+                let (cpu_after, _, peak) = process_metrics();
                 deliveries.push(count as f64 / elapsed);
                 cpu_ms.push((cpu_after.saturating_sub(cpu_before)) as f64 / 10_000.0);
                 peak_mb.push(peak as f64 / (1024.0 * 1024.0));
@@ -348,12 +367,12 @@ mod tests {
     #[ignore = "本机 1080p JPEG 编码耗时测试，请以 --release --ignored --nocapture 运行"]
     fn benchmark_preview_1080p() {
         use std::time::Instant;
-        fn measure<T: AsRef<[u8]>>(
+        fn measure(
             format: PixelFormat,
             name: &str,
-            encode: impl Fn() -> Result<T, VideoError>,
+            mut encode: impl FnMut() -> Result<usize, VideoError>,
         ) {
-            let bytes = encode().unwrap().as_ref().len();
+            let bytes = encode().unwrap();
             #[cfg(windows)]
             let heap = {
                 let (_, calls, size) = crate::capture_bench::allocations(|| encode().unwrap());
@@ -384,21 +403,31 @@ mod tests {
         ] {
             let frame = sample_frame(format, 1920, 1080);
             let (w, h) = preview_size(frame.width, frame.height);
+            let mut buffer = PreviewBuffer::default();
             // 单测 YUV 目标尺寸采样，区分像素转换和整条编码路径的成本。
             if matches!(format, PixelFormat::Nv12 | PixelFormat::Yuy2) {
-                measure(format, "RGB preview", || rgb_at_size(&frame, w, h));
+                measure(format, "RGB preview", || {
+                    Ok(std::hint::black_box(buffer.rgb_at_size(&frame, w, h)?).len())
+                });
             }
             measure(format, "image 1080p", || {
-                portable_jpeg(&frame, frame.width, frame.height, 80)
+                let rgb = buffer.rgb_at_size(&frame, frame.width, frame.height)?;
+                Ok(portable_jpeg(rgb, frame.width, frame.height, 80)?.len())
             });
-            measure(format, "image preview", || portable_jpeg(&frame, w, h, 80));
+            measure(format, "image preview", || {
+                Ok(portable_jpeg(buffer.rgb_at_size(&frame, w, h)?, w, h, 80)?.len())
+            });
             #[cfg(windows)]
-            measure(format, "WIC preview", || wic::encode(&frame, w, h, 80));
+            measure(format, "WIC preview", || {
+                Ok(wic::encode(&frame, w, h, 80, || buffer.rgb_at_size(&frame, w, h))?.len())
+            });
         }
     }
 
     fn rgb(frame: &RawFrame) -> Result<Vec<u8>, VideoError> {
-        rgb_at_size(frame, frame.width, frame.height)
+        PreviewBuffer::default()
+            .rgb_at_size(frame, frame.width, frame.height)
+            .map(<[u8]>::to_vec)
     }
 
     #[test]

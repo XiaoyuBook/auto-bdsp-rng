@@ -26,4 +26,13 @@ cargo clippy --manifest-path crates/Cargo.toml -p bdsp_actions --all-features --
 powershell -ExecutionPolicy Bypass -File scripts/check-rust-architecture.ps1
 ```
 
+Windows 上从仓库根目录运行虚拟时钟判眼、真实节拍合成采集和对话框 OCR 基准。`bench_dialog_ocr` 默认在 `%APPDATA%\org.xiaoyubook.auto-bdsp-rng\ocr` 查找 `det.onnx`、`rec.onnx`、`dict.txt`，运行库默认取同目录的 `onnxruntime.dll`。使用 [NSIS 安装包或便携版](../../tauri-shell/README.md#ocr-资源加载)的随包资源时，在 PowerShell 中指定目录和运行库。
+
+```powershell
+$packageDir = Read-Host '输入包含 tauri-shell.exe 的安装或解压目录'
+$env:VISION_TEST_MODEL_DIR = Join-Path $packageDir 'ocr'
+$env:VISION_TEST_ORT_LIB = Join-Path $env:VISION_TEST_MODEL_DIR 'onnxruntime.dll'
+cargo test --release --manifest-path crates/Cargo.toml --locked -p bdsp_actions --all-features -- --ignored --nocapture --test-threads=1 bench
+```
+
 离线回放覆盖采集、报文、重定位边界、面板重读及取消。真机仍需确认采集卡对实际缩放边框和对话框的呈现、模型读数与 EasyCon 写入时序。

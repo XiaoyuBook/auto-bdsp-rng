@@ -374,21 +374,12 @@ impl ISampleGrabberCB_Impl for GrabberCallback_Impl {
                     && !self.cancel.is_cancelled()
                 {
                     let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-                    self.inbox.frame.rcu(|latest| {
-                        if latest
-                            .as_ref()
-                            .is_some_and(|frame| frame.frame_seq >= sequence)
-                        {
-                            latest.clone()
-                        } else {
-                            Some(Arc::new(pixels.frame(
-                                &self.id,
-                                sequence,
-                                self.generation,
-                                captured_at,
-                            )))
-                        }
-                    });
+                    self.inbox.publish(Arc::new(pixels.frame(
+                        &self.id,
+                        sequence,
+                        self.generation,
+                        captured_at,
+                    )));
                 }
             }
         }

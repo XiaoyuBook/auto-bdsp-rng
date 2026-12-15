@@ -188,7 +188,8 @@ pub fn match_image_label(
     cv_match(rgb(&search), rgb(template), cv_method)
 }
 
-fn rgb(image: &RgbaImage) -> RawImage<'_> {
+// 共享四字节步长、前三通道参与匹配的布局，供算子差分覆盖真实标签输入。
+pub(crate) fn rgb(image: &RgbaImage) -> RawImage<'_> {
     RawImage {
         bytes: image.bytes(),
         width: image.width() as usize,

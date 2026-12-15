@@ -38,7 +38,7 @@ fn frames(format: PixelFormat) -> [Arc<RawFrame>; 3] {
     let step = match format {
         PixelFormat::Nv12 => 1,
         PixelFormat::Yuy2 => 2,
-        PixelFormat::Bgra8 => 4,
+        PixelFormat::Bgra8 | PixelFormat::Rgba8 => 4,
         _ => unreachable!(),
     };
     let stride = 1920 * step + 16;
@@ -56,7 +56,7 @@ fn frames(format: PixelFormat) -> [Arc<RawFrame>; 3] {
         for x in EYE.x..EYE.x + EYE.width {
             state = state.wrapping_mul(1664525).wrapping_add(1013904223);
             let start = y as usize * stride + x as usize * step;
-            let colors = if format == PixelFormat::Bgra8 { 3 } else { 1 };
+            let colors = if step == 4 { 3 } else { 1 };
             bytes[start..start + colors].fill((state >> 24) as u8);
         }
     }
@@ -147,3 +147,7 @@ fn bench_blink_capture() {
         );
     }
 }
+
+#[cfg(all(windows, feature = "capture-bench"))]
+#[path = "bench_blink/cadence.rs"]
+mod cadence;

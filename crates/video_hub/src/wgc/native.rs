@@ -6,6 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use windows::{
@@ -183,6 +184,57 @@ impl Drop for WinRt {
     }
 }
 
+/// WGC 的到帧和关闭回调只更新单槽。窗口状态检查和帧池操作留在拥有设备的线程。
+struct WindowEvents {
+    cancel: CaptureCancellation,
+    stamp: AtomicU64,
+    closed: AtomicBool,
+}
+
+impl WindowEvents {
+    fn new(cancel: CaptureCancellation) -> Self {
+        Self {
+            cancel,
+            stamp: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn arrived(&self, captured_ms: u64) {
+        // 单调时钟起点 0 也是有效采集时间，槽内加一以区分空槽。
+        self.stamp
+            .store(captured_ms.saturating_add(1), Ordering::Release);
+        self.cancel.notify();
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.cancel.notify();
+    }
+
+    fn take_stamp(
+        &self,
+        check_window: impl FnOnce() -> Result<(), VideoError>,
+    ) -> Result<Option<u64>, VideoError> {
+        // SPEC-06：先报关闭和最小化，不能让待取的帧盖住窗口硬故障。
+        if self.closed.load(Ordering::Acquire) {
+            return Err(VideoError::WindowClosed);
+        }
+        check_window()?;
+        Ok(self.stamp.swap(0, Ordering::AcqRel).checked_sub(1))
+    }
+
+    fn wait(&self, timeout: Duration) {
+        // 最小化和句柄复用可能没有回调，超时后也要回到窗口检查。
+        self.cancel.wait_for(timeout, |cancelled, _| {
+            (cancelled
+                || self.closed.load(Ordering::Acquire)
+                || self.stamp.load(Ordering::Acquire) != 0)
+                .then_some(())
+        });
+    }
+}
+
 fn run(
     window: ObsWindow,
     generation: u64,
@@ -216,23 +268,22 @@ fn run(
     let session = pool.CreateCaptureSession(&item).map_err(backend)?;
     let _ = session.SetIsCursorCaptureEnabled(false);
     let _ = session.SetIsBorderRequired(false);
-    let stamp = Arc::new(AtomicU64::new(0));
-    let on_arrived = stamp.clone();
+    let events = Arc::new(WindowEvents::new(cancel.clone()));
+    let on_arrived = events.clone();
     let arrive_handler =
         TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
-            on_arrived.store(monotonic_ms().saturating_add(1), Ordering::Release);
+            on_arrived.arrived(monotonic_ms());
             Ok(())
         });
-    let closed = Arc::new(AtomicBool::new(false));
-    let on_closed = closed.clone();
+    let on_closed = events.clone();
     let closed_handler =
         TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
-            on_closed.store(true, Ordering::Release);
+            on_closed.close();
             Ok(())
         });
     let arrival_registration = pool.FrameArrived(&arrive_handler).map_err(backend)?;
     let closed_registration = item.Closed(&closed_handler).map_err(backend)?;
-    let result = (|| {
+    let result: Result<(), VideoError> = (|| {
         session.StartCapture().map_err(backend)?;
         if ready.send(Ok(())).is_err() {
             return Ok(());
@@ -241,12 +292,7 @@ fn run(
         let mut staging = None;
         let mut sequence = 0;
         while !cancel.is_cancelled() {
-            if closed.load(Ordering::Acquire) {
-                return Err(VideoError::WindowClosed);
-            }
-            ensure_window(hwnd, window.process_id)?;
-            let captured = stamp.swap(0, Ordering::AcqRel);
-            if captured != 0
+            if let Some(captured) = events.take_stamp(|| ensure_window(hwnd, window.process_id))?
                 && let Ok(mut frame) = pool.TryGetNextFrame()
             {
                 // 池内最多两帧。优先处理最近一帧，避免把落后的捕获堆积到宿主。
@@ -274,16 +320,13 @@ fn run(
                     let pixels = download(&device, &context, &texture, crop, &mut staging)?;
                     if !cancel.is_cancelled() {
                         sequence += 1;
-                        inbox.frame.store(Some(Arc::new(pixels.frame(
-                            &name,
-                            sequence,
-                            generation,
-                            captured - 1,
-                        ))));
+                        inbox.publish(Arc::new(
+                            pixels.frame(&name, sequence, generation, captured),
+                        ));
                     }
                 }
             }
-            cancel.wait(TICK);
+            events.wait(TICK);
         }
         Ok(())
     })();
@@ -441,9 +484,115 @@ unsafe fn copy_crop(data: *const u8, pitch: usize, crop: RectPx) -> Result<Pixel
     })
 }
 
+#[cfg(any(test, feature = "capture-bench"))]
+pub(crate) fn bench_bgra(input: &[u8], pitch: usize, crop: RectPx) -> Result<Pixels, VideoError> {
+    let rows = crop.y.checked_add(crop.h).ok_or(VideoError::InvalidFrame)?;
+    if pitch.checked_mul(rows as usize) != Some(input.len()) {
+        return Err(VideoError::InvalidFrame);
+    }
+    // 安全性：持有完整的模拟映射，行内的起点和宽度由 copy_crop 校验。
+    unsafe { copy_crop(input.as_ptr(), pitch, crop) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::tests::{LIMIT, MOMENTS, WAIT, interleave, source, watch_waits};
+
+    #[test]
+    fn shared_signal_rechecks_each_waiter_and_cancels_all() {
+        use std::{collections::HashSet, sync::mpsc, thread, time::Instant};
+
+        let mut native = source();
+        let signal = native.cancellation().unwrap();
+        let events = WindowEvents::new(signal.clone());
+        let sleeps = watch_waits(&signal);
+        let (frame, read) = mpsc::channel();
+        let (window, ready) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| frame.send(native.next_frame(15_000)).unwrap());
+            scope.spawn(|| {
+                events.wait(WAIT);
+                window.send(signal.is_cancelled()).unwrap();
+            });
+            // 同一线程的虚假唤醒不能替另一方作证，每次通知后两方都必须复查并继续等。
+            let wait_both = |notifications| {
+                let start = Instant::now();
+                let mut waiting = HashSet::new();
+                while waiting.len() < 2 {
+                    let sleep = sleeps
+                        .recv_timeout(LIMIT.saturating_sub(start.elapsed()))
+                        .unwrap();
+                    if sleep.notifications == notifications {
+                        waiting.insert(sleep.thread);
+                    }
+                }
+            };
+            wait_both(0);
+            signal.notify();
+            wait_both(1);
+            assert!(read.try_recv().is_err());
+            assert!(ready.try_recv().is_err());
+            signal.cancel();
+            assert!(ready.recv_timeout(LIMIT).unwrap());
+            assert_eq!(
+                read.recv_timeout(LIMIT).unwrap().unwrap_err(),
+                VideoError::SourceLost
+            );
+        });
+        native.stop(3000).unwrap();
+    }
+
+    #[test]
+    fn arrival_close_and_cancel_cover_every_wait_boundary() {
+        for when in MOMENTS {
+            for event in ["到帧", "关闭", "停止"] {
+                let signal = CaptureCancellation::default();
+                let events = WindowEvents::new(signal.clone());
+                interleave(
+                    &signal,
+                    when,
+                    || events.wait(WAIT),
+                    || match event {
+                        "到帧" => events.arrived(0),
+                        "关闭" => events.close(),
+                        _ => signal.cancel(),
+                    },
+                );
+                assert_eq!(signal.is_cancelled(), event == "停止");
+                if event == "关闭" {
+                    assert_eq!(events.take_stamp(|| Ok(())), Err(VideoError::WindowClosed));
+                } else {
+                    let expected = (event == "到帧").then_some(0);
+                    assert_eq!(events.take_stamp(|| Ok(())), Ok(expected));
+                    assert_eq!(events.take_stamp(|| Ok(())), Ok(None));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn window_status_precedes_pending_stamp_and_latest_arrival_is_consumed_once() {
+        let events = WindowEvents::new(CaptureCancellation::default());
+        // 无到帧回调时仍回到窗口状态检查，最小化不能被等待吞掉。
+        events.wait(Duration::ZERO);
+        let minimized = || Err(VideoError::WindowMinimized);
+        assert_eq!(
+            events.take_stamp(minimized),
+            Err(VideoError::WindowMinimized)
+        );
+        events.arrived(9);
+        events.arrived(12);
+        assert_eq!(events.take_stamp(|| Ok(())), Ok(Some(12)));
+        assert_eq!(events.take_stamp(|| Ok(())), Ok(None));
+        events.arrived(23);
+        assert_eq!(
+            events.take_stamp(minimized),
+            Err(VideoError::WindowMinimized)
+        );
+        events.close();
+        assert_eq!(events.take_stamp(minimized), Err(VideoError::WindowClosed));
+    }
 
     #[test]
     #[ignore = "合成 WGC 映射行到共享帧，使用 release 运行"]
@@ -457,10 +606,7 @@ mod tests {
         let pitch = 1920 * 4 + 64;
         let input = vec![91; pitch * (crop.y + crop.h) as usize];
         let active = crop.w as usize * crop.h as usize * 4;
-        // 安全性：持有完整的模拟映射，左右各留 32 字节，末行也在缓冲内。
-        crate::capture_bench::measure("WGC/BGRA", active, || unsafe {
-            copy_crop(input.as_ptr(), pitch, crop)
-        });
+        crate::capture_bench::measure("WGC/BGRA", active, || bench_bgra(&input, pitch, crop));
     }
 
     #[test]

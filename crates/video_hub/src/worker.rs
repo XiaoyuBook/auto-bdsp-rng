@@ -8,7 +8,13 @@ use crate::VideoError;
 #[cfg(windows)]
 use crate::{CaptureSource, RawFrame};
 #[cfg(windows)]
-use std::sync::mpsc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+
+#[cfg(all(windows, test))]
+pub(crate) mod tests;
 
 #[cfg(windows)]
 pub(crate) struct Apartment;
@@ -41,27 +47,79 @@ pub(crate) type Ready = mpsc::SyncSender<Result<(), VideoError>>;
 
 /// 一次性跨线程取消信号。取消后新开的会话需使用新的句柄。
 #[derive(Clone, Default)]
-pub struct CaptureCancellation(Arc<(Mutex<bool>, Condvar)>);
+pub struct CaptureCancellation(Arc<Signal>);
+
+#[derive(Default)]
+struct Signal {
+    cancelled: Mutex<bool>,
+    wake: Condvar,
+    #[cfg(all(windows, test))]
+    probe: tests::Probe,
+}
 
 impl CaptureCancellation {
     /// 唤醒所有等待者。重复取消无副作用。
     pub fn cancel(&self) {
-        *self.0.0.lock().unwrap() = true;
-        self.0.1.notify_all();
+        #[cfg(all(windows, test))]
+        self.0.probe.before_lock();
+        *self.0.cancelled.lock().unwrap() = true;
+        self.0.wake.notify_all();
     }
 
     /// 查询本次采集是否已经请求停止。
     pub fn is_cancelled(&self) -> bool {
-        *self.0.0.lock().unwrap()
+        *self.0.cancelled.lock().unwrap()
     }
 
     /// 等待取消信号或指定时长，收到取消时返回 `true`。
     pub fn wait(&self, duration: Duration) -> bool {
-        let (lock, wake) = &*self.0;
-        let (cancelled, _) = wake
-            .wait_timeout_while(lock.lock().unwrap(), duration, |value| !*value)
+        let cancelled = self.0.cancelled.lock().unwrap();
+        let (cancelled, _) = self
+            .0
+            .wake
+            .wait_timeout_while(cancelled, duration, |value| !*value)
             .unwrap();
         *cancelled
+    }
+
+    /// 写完原子单槽后与等待者同步，避免通知落在最后一次检查与实际入睡之间。
+    #[cfg(windows)]
+    pub(crate) fn notify(&self) {
+        #[cfg(test)]
+        self.0.probe.before_lock();
+        let _guard = self.0.cancelled.lock().unwrap();
+        #[cfg(test)]
+        self.0.probe.notified();
+        self.0.wake.notify_all();
+    }
+
+    /// 锁内检查取消标志和原子状态。检查方可缩短本次休眠，所有复查共用入口时的预算。
+    #[cfg(windows)]
+    pub(crate) fn wait_for<T>(
+        &self,
+        timeout: Duration,
+        mut check: impl FnMut(bool, &mut Duration) -> Option<T>,
+    ) -> Option<T> {
+        let started = Instant::now();
+        let mut cancelled = self.0.cancelled.lock().unwrap();
+        loop {
+            let mut interval = timeout;
+            if let Some(value) = check(*cancelled, &mut interval) {
+                return Some(value);
+            }
+            let elapsed = started.elapsed();
+            #[cfg(test)]
+            let elapsed = self.0.probe.elapsed(elapsed);
+            let remaining = timeout.saturating_sub(elapsed).min(interval);
+            #[cfg(test)]
+            let remaining = self.0.probe.remaining(remaining);
+            if remaining.is_zero() {
+                return None;
+            }
+            #[cfg(test)]
+            self.0.probe.sleeping(started, remaining);
+            (cancelled, _) = self.0.wake.wait_timeout(cancelled, remaining).unwrap();
+        }
     }
 }
 
@@ -79,49 +137,89 @@ pub(crate) fn backend(error: impl std::fmt::Display) -> VideoError {
     VideoError::Backend(error.to_string())
 }
 
+pub(crate) type Worker = JoinHandle<Result<(), VideoError>>;
+
+/// 在给定时长内回收线程并返回驱动的实际回执。超时交还句柄，由调用方决定是否分离。
 pub(crate) fn join_until(
-    worker: JoinHandle<Result<(), VideoError>>,
+    worker: Worker,
     timeout: Duration,
-) -> Result<(), VideoError> {
+) -> Result<Result<(), VideoError>, Worker> {
     let started = Instant::now();
     while !worker.is_finished() {
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
-            // 驱动调用可能未返回。丢弃句柄仅分离线程，绝不能在宿主线程无限 join。
-            return Err(VideoError::StopTimedOut);
+            return Err(worker);
         }
         thread::sleep(remaining.min(Duration::from_millis(2)));
     }
-    worker
+    Ok(worker
         .join()
-        .map_err(|_| VideoError::Backend("视频线程异常终止".into()))?
+        .unwrap_or_else(|_| Err(backend("视频线程异常终止"))))
 }
 
-/// 后端循环以短周期等待并检查取消，回调写入仅替换最新值。
+/// 用于检查缺少主动通知的驱动状态和窗口状态。
 #[cfg(windows)]
 pub(crate) const TICK: Duration = Duration::from_millis(5);
 
 #[cfg(windows)]
 #[derive(Default)]
 pub(crate) struct Inbox {
-    pub(crate) frame: arc_swap::ArcSwapOption<RawFrame>,
-    pub(crate) fault: arc_swap::ArcSwapOption<VideoError>,
+    frame: arc_swap::ArcSwapOption<RawFrame>,
+    fault: arc_swap::ArcSwapOption<VideoError>,
+    exited: AtomicBool,
+    cancel: CaptureCancellation,
 }
 
 #[cfg(windows)]
 impl Inbox {
+    pub(crate) fn publish(&self, frame: Arc<RawFrame>) {
+        // DirectShow 可并发回调，先取序号的慢回调不能覆盖更新的单槽。
+        let newer = |latest: &Option<Arc<RawFrame>>| {
+            latest
+                .as_ref()
+                .is_none_or(|old| old.frame_seq < frame.frame_seq)
+        };
+        let previous = self.frame.rcu(|latest| {
+            if newer(latest) {
+                Some(frame.clone())
+            } else {
+                latest.clone()
+            }
+        });
+        if newer(&previous) {
+            self.cancel.notify();
+        }
+    }
+
     pub(crate) fn fail(&self, error: VideoError) {
         self.fault.store(Some(Arc::new(error)));
+        self.cancel.notify();
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.fault.load().is_some()
+    }
+}
+
+#[cfg(windows)]
+struct WorkerExit<'a>(&'a Inbox);
+
+#[cfg(windows)]
+impl Drop for WorkerExit<'_> {
+    fn drop(&mut self) {
+        // SPEC-06：正常返回和 panic 展开都必须唤醒取帧方，线程的实际结果由 stop 回收。
+        self.0.exited.store(true, Ordering::Release);
+        self.0.cancel.notify();
     }
 }
 
 #[cfg(windows)]
 pub(crate) struct NativeSource {
     inbox: Arc<Inbox>,
-    cancel: CaptureCancellation,
-    worker: Option<JoinHandle<Result<(), VideoError>>>,
+    worker: Option<Worker>,
     stopped: Option<Result<(), VideoError>>,
     delivered: u64,
+    fault_delivered: bool,
 }
 
 #[cfg(windows)]
@@ -138,16 +236,23 @@ impl NativeSource {
         + 'static,
     ) -> Result<Self, VideoError> {
         let inbox = Arc::new(Inbox::default());
-        let cancel = CaptureCancellation::default();
+        let cancel = inbox.cancel.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let writer = inbox.clone();
         let signal = cancel.clone();
         let worker = spawn(name, move || {
+            let _exit = WorkerExit(&writer);
             let result = run(writer.clone(), signal.clone(), ready_tx.clone());
             if let Err(error) = &result {
                 let _ = ready_tx.try_send(Err(error.clone()));
+                #[cfg(test)]
+                signal.0.probe.before_lock();
                 if !signal.is_cancelled() {
                     writer.fail(error.clone());
+                    #[cfg(test)]
+                    if let Some(gate) = signal.0.probe.after_fault.get() {
+                        gate.send(()).unwrap();
+                    }
                 }
             }
             result
@@ -155,10 +260,10 @@ impl NativeSource {
         match ready_rx.recv_timeout(Duration::from_millis(timeout_ms)) {
             Ok(Ok(())) => Ok(Self {
                 inbox,
-                cancel,
                 worker: Some(worker),
                 stopped: None,
                 delivered: 0,
+                fault_delivered: false,
             }),
             Ok(Err(error)) => {
                 cancel.cancel();
@@ -175,43 +280,59 @@ impl NativeSource {
 #[cfg(windows)]
 impl CaptureSource for NativeSource {
     fn cancellation(&self) -> Option<CaptureCancellation> {
-        Some(self.cancel.clone())
+        Some(self.inbox.cancel.clone())
+    }
+
+    fn waits_on_no_frames(&self) -> bool {
+        true
     }
 
     fn next_frame(&mut self, timeout_ms: u64) -> Result<Arc<RawFrame>, VideoError> {
-        let started = Instant::now();
         let timeout = Duration::from_millis(timeout_ms);
-        loop {
-            if self.cancel.is_cancelled() {
-                return Err(VideoError::SourceLost);
+        let inbox = &self.inbox;
+        let next = inbox.cancel.wait_for(timeout, |cancelled, interval| {
+            if cancelled {
+                return Some(Err(VideoError::SourceLost));
             }
-            if let Some(error) = self.inbox.fault.load_full() {
-                return Err((*error).clone());
+            // SPEC-06：先观察退出，再取帧和故障，确保退出前写入的末帧或具体故障可见。
+            // 同时就绪时故障优先于帧，未交付的新帧优先于正常退出。
+            let exited = inbox.exited.load(Ordering::Acquire);
+            let latest = inbox.frame.load();
+            if let Some(error) = inbox.fault.load().as_ref() {
+                self.fault_delivered = true;
+                return Some(Err((**error).clone()));
             }
-            if let Some(frame) = self
-                .inbox
-                .frame
-                .load_full()
-                .filter(|frame| frame.frame_seq > self.delivered)
-            {
-                self.delivered = frame.frame_seq;
-                return Ok(frame);
+            if let Some(frame) = latest.as_ref().filter(|f| f.frame_seq > self.delivered) {
+                return Some(Ok(frame.clone()));
             }
-            if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
-                return Err(VideoError::SourceLost);
+            if exited {
+                // SPEC-06：守卫通知时线程还可能在收尾。确认已结束，读方随后 stop(0) 才能拿到回执。
+                // JoinHandle 完成时没有第二次通知，放锁短等后复查，仍受本次取帧期限约束。
+                if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
+                    return Some(Err(VideoError::SourceLost));
+                }
+                *interval = TICK;
             }
-            let remaining = timeout.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                return Err(VideoError::NoFrames);
-            }
-            self.cancel.wait(remaining.min(TICK));
-        }
+            None
+        });
+        let frame = next.unwrap_or(Err(VideoError::NoFrames))?;
+        self.delivered = frame.frame_seq;
+        Ok(frame)
     }
 
     fn stop(&mut self, timeout_ms: u64) -> Result<(), VideoError> {
-        self.cancel.cancel();
+        self.inbox.cancel.cancel();
         if let Some(worker) = self.worker.take() {
-            self.stopped = Some(join_until(worker, Duration::from_millis(timeout_ms)));
+            match join_until(worker, Duration::from_millis(timeout_ms)) {
+                Ok(result) => self.stopped = Some(result),
+                Err(worker) if self.fault_delivered => {
+                    // SPEC-06：具体故障必须立即交付，线程可能仍在释放设备。允许再次限时回收真实回执。
+                    self.worker = Some(worker);
+                    return Err(VideoError::StopTimedOut);
+                }
+                // 未交付具体故障就直接停止时，到期分离线程，重复停止沿用本次超时回执。
+                Err(_) => self.stopped = Some(Err(VideoError::StopTimedOut)),
+            }
         }
         self.stopped.clone().unwrap_or(Ok(()))
     }
@@ -220,7 +341,7 @@ impl CaptureSource for NativeSource {
 #[cfg(windows)]
 impl Drop for NativeSource {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        self.inbox.cancel.cancel();
     }
 }
 

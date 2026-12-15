@@ -13,8 +13,8 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 
 use crate::{
     CaptureCancellation, CaptureSource, FrameHub, FrameKey, PinnedFrames, RawFrame, VideoError,
-    pixels::{preview_jpeg, preview_size},
-    worker::{join_until, spawn},
+    pixels::{PreviewBuffer, preview_jpeg, preview_size},
+    worker::{Worker, join_until, spawn},
 };
 
 const RUNNING_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
@@ -75,6 +75,8 @@ pub struct LatestFrameHub {
     snapshot: ArcSwap<Snapshot>,
     pin_capacity: NonZeroUsize,
     pins: Mutex<PinState>,
+    #[cfg(all(windows, feature = "capture-bench"))]
+    publications: OnceLock<PublicationLog>,
 }
 
 impl LatestFrameHub {
@@ -93,6 +95,8 @@ impl LatestFrameHub {
                 expired_through: 0,
                 frames: VecDeque::new(),
             }),
+            #[cfg(all(windows, feature = "capture-bench"))]
+            publications: OnceLock::new(),
         }
     }
 
@@ -208,6 +212,16 @@ impl FrameHub for LatestFrameHub {
             });
             let previous = self.snapshot.compare_and_swap(&current, next);
             if Arc::ptr_eq(&previous, &current) {
+                #[cfg(all(windows, feature = "capture-bench"))]
+                if let Some(log) = self.publications.get()
+                    && log.generation == frame.video_generation
+                    && (1..=log.times.len() as u64).contains(&frame.frame_seq)
+                {
+                    // 成功发布后记录该次快照的入口时刻。慢读者跳过的帧也要计入发布延迟。
+                    log.times[frame.frame_seq as usize - 1]
+                        .set(received)
+                        .unwrap();
+                }
                 return Ok(());
             }
         }
@@ -428,6 +442,7 @@ impl Drop for PreviewSubscription {
 }
 
 fn encode_preview(hub: Weak<LatestFrameHub>, preview: Arc<Preview>, period: Duration, quality: u8) {
+    let mut buffer = PreviewBuffer::default();
     let mut seen = None;
     let mut next_encode = Instant::now();
     while !preview.closed.load(Ordering::Acquire) {
@@ -437,7 +452,8 @@ fn encode_preview(hub: Weak<LatestFrameHub>, preview: Arc<Preview>, period: Dura
             (readers.count > 0).then_some(readers.generation)
         };
         let Some(generation) = active.filter(|generation| *generation == hub.generation()) else {
-            // 没有订阅者时停止周期调度。下个读者负责唤醒线程。
+            // 无订阅时释放采样缓冲并停止调度。下个读者负责唤醒线程。
+            buffer = PreviewBuffer::default();
             thread::park();
             continue;
         };
@@ -462,7 +478,7 @@ fn encode_preview(hub: Weak<LatestFrameHub>, preview: Arc<Preview>, period: Dura
             }
             seen = Some(frame.key());
             next_encode = Instant::now() + period;
-            if let Ok(bytes) = preview_jpeg(&frame, quality) {
+            if let Ok(bytes) = preview_jpeg(&frame, quality, &mut buffer) {
                 let readers = preview.readers.lock().unwrap();
                 if readers.generation == generation && hub.generation() == generation {
                     let (width, height) = preview_size(frame.width, frame.height);
@@ -489,7 +505,7 @@ struct Running {
     cancel: CaptureCancellation,
     source_cancel: Option<CaptureCancellation>,
     deadline: Arc<OnceLock<(Instant, Duration)>>,
-    worker: JoinHandle<Result<(), VideoError>>,
+    worker: Worker,
 }
 
 /// 持有单个采集会话及独立的预览线程，负责源切换、取消和限时等待释放。
@@ -584,7 +600,10 @@ impl VideoCapture {
                         }
                     }
                     Err(VideoError::NoFrames) => {
-                        run_cancel.wait(Duration::from_millis(1));
+                        // 原生源已等满取帧期限。直接重新等待，让到帧、故障和取消都能唤醒。
+                        if !source.waits_on_no_frames() {
+                            run_cancel.wait(Duration::from_millis(1));
+                        }
                     }
                     Err(error) => {
                         // SPEC-06: 保存本代后端错误并沿用最新帧缓存，纯倒计时也能停机，末帧仅供保护动作识别缩放。
@@ -659,10 +678,11 @@ impl VideoCapture {
             if let Some(signal) = run.source_cancel {
                 signal.cancel();
             }
-            self.last_stop = Some(join_until(
-                run.worker,
-                limit.saturating_sub(started.elapsed()),
-            ));
+            // 旧代已失效，超过预算即分离采集线程，重复停止返回同一次回执。
+            self.last_stop = Some(
+                join_until(run.worker, limit.saturating_sub(started.elapsed()))
+                    .unwrap_or(Err(VideoError::StopTimedOut)),
+            );
         }
         self.last_stop.clone().unwrap_or(Ok(()))
     }
@@ -712,5 +732,62 @@ mod tests {
         state.phase = Phase::Active(Duration::from_secs(1));
         state.current = None;
         assert!(state.hard_fault_at(now + Duration::from_secs(6)).is_none());
+    }
+
+    #[cfg(all(windows, feature = "capture-bench"))]
+    #[test]
+    fn successful_publications_survive_cursor_gaps_and_generation_changes() {
+        use crate::worker::tests::frame;
+
+        for seq in [2, 3, 8] {
+            let hub = Arc::new(LatestFrameHub::new(NonZeroUsize::MIN));
+            let mut cursor = hub.subscribe();
+            hub.bench_record_publications(8);
+            let first = frame(1);
+            hub.publish(first.clone()).unwrap();
+            let at = hub.bench_publications()[0].unwrap();
+            assert_eq!(hub.publish(first), Err(VideoError::StaleFrame));
+            let mut second = frame(seq);
+            Arc::make_mut(&mut second).frame_id += 10;
+            hub.publish(second).unwrap();
+            assert_eq!(cursor.try_next().unwrap().unwrap().frame_seq, seq);
+            let times = hub.bench_publications();
+            assert_eq!(times[0], Some(at));
+            assert_eq!(times[seq as usize - 1], Some(hub.snapshot.load().updated));
+            assert_eq!(times.iter().flatten().count(), 2);
+            let mut next = frame(4);
+            Arc::make_mut(&mut next).video_generation = hub.advance_generation();
+            assert_eq!(hub.publish(frame(5)), Err(VideoError::FrameExpired));
+            hub.publish(next).unwrap();
+            assert_eq!(hub.bench_publications(), times);
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "capture-bench"))]
+#[derive(Debug)]
+struct PublicationLog {
+    generation: u64,
+    times: Vec<OnceLock<Instant>>,
+}
+
+#[cfg(all(windows, feature = "capture-bench"))]
+impl LatestFrameHub {
+    /// 在首帧前为本代序号 1 至 `count` 开启发布计时。每条基准总线只能开启一次。
+    #[doc(hidden)]
+    pub fn bench_record_publications(&self, count: usize) {
+        self.publications
+            .set(PublicationLog {
+                generation: self.generation(),
+                times: vec![OnceLock::new(); count],
+            })
+            .expect("重复开启发布计时");
+    }
+
+    /// 停止采集后按帧序号读取成功发布的单调时刻，未发布的序号为 `None`。
+    #[doc(hidden)]
+    pub fn bench_publications(&self) -> Vec<Option<Instant>> {
+        let log = self.publications.get().expect("尚未开启发布计时");
+        log.times.iter().map(|time| time.get().copied()).collect()
     }
 }
