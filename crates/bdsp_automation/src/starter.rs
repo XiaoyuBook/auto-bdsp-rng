@@ -379,7 +379,7 @@ impl StarterRecipe {
 
     /// 启动观察线程并推进至选球确认。`target_adv` 是搜索结果的原始 Adv（单位帧）。
     /// 迟到返回 `MissedTrigger`，由外层标记 `StarterMissed` 并决定是否重开。
-    /// 对话锚点超时返回 `StarterUnknown`。取消或设备换代沿用工作流错误。
+    /// 对话观察线程创建失败或锚点超时返回 `StarterUnknown`，交还已归中的租约。取消或设备换代沿用工作流错误。
     pub fn run(
         &self,
         ctx: &AutomationContext<'_>,
@@ -411,7 +411,12 @@ impl StarterRecipe {
             Arc::clone(ocr),
             ctx.expected_video_gen,
             ctx.permit.cancel_token().child_token(),
-        )?;
+        )
+        .inspect_err(|_| {
+            // SPEC-LOCK/06：对话线程创建失败时尚未选球。同步交回已归中的租约，
+            // 让停机保护能立即接管，并保留原观察器错误。
+            let _ = lease.release_neutral();
+        })?;
         let mut io = LiveStarterIo {
             ctx,
             key,
@@ -440,6 +445,12 @@ struct DialogObserver {
     worker: thread::Thread,
 }
 
+#[cfg(test)]
+thread_local! {
+    // SPEC-06/LOCK：仅让当前测试线程下一次对话观察器启动失败，不干扰并行的托管回放。
+    pub(super) static FAIL_DIALOG_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl DialogObserver {
     fn spawn(
         clock: Arc<dyn Clock>,
@@ -448,6 +459,10 @@ impl DialogObserver {
         video_gen: u64,
         cancel: CancelToken,
     ) -> Result<Self, WorkflowFailure> {
+        #[cfg(test)]
+        if FAIL_DIALOG_SPAWN.take() {
+            return Err(unknown("无法启动御三家对话观察：模拟线程创建失败"));
+        }
         let state = Arc::new(Mutex::new(ObserverState {
             enabled: false,
             generation: 0,

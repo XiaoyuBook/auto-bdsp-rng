@@ -58,6 +58,7 @@ interface Backend {
 - 前端用 `records.candidates { runId, round, offset, limit }` 取本轮候选快照，并按 id 定位高亮。用 `logs.query { runId, round }` 取**只属于本轮**的日志。后端需要保存每轮的候选快照，至少保留到对应记录被删除。
 - `records.reverseEvidence` 和停机报告的 `candidateRefs` 指向同一快照中的反查行。`records.candidates`、`records.copy` 和 `records.export` 按 `snapshotId` 与 `rowId` 定位，无快照的旧调用仍可用 `candidateId`。后两者的整份快照、轮次和会话范围均包含反查行。`rawCount` 仍记录搜索结果数量，分页 `total` 含后续追加的证据。反查标签 `unique` 单独表示唯一匹配，`matched` 表示多重匹配，兼容两者并存。
 - 已定义的 `code`：`user`、`completed`、`shinyFound`、`reverseGuard`、`sameSeedNoCandidate`、`starterUnknown`、`starterShiny`、`deviceLost`、`scriptError`、`missedTrigger`。
+- 御三家对话观察线程创建失败按 `starterUnknown` 保留原错误，选球前停止。交还中立动作租约后，任务预留仍覆盖停机收尾。若同时发生视频硬故障，按 `deviceLost` 报告保护结果。
 
 ## 3. 进度和时间
 

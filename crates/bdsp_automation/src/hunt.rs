@@ -8444,4 +8444,60 @@ mod tests {
             assert!(rng_filter(&filter).is_err());
         }
     }
+
+    #[test]
+    fn spec_lock_starter_observer_failure_returns_the_neutral_lease_before_stop() {
+        use crate::starter::{FAIL_DIALOG_SPAWN, StarterRecipe, StarterSeed};
+        use bdsp_actions::{
+            controller_port::SwitchReport,
+            vision_ops::ocr::{MockOcrEngine, OcrEngine},
+        };
+
+        // SPEC-06/LOCK：观察线程建不起来也要允许同一任务立即接管停机保护，不能多发异步归中或选球键。
+        let mut h = Harness::new();
+        h.controller = h
+            .controller
+            .reserve_for_automation(h.controller.output().connection_generation)
+            .unwrap();
+        let engine: Arc<dyn OcrEngine> =
+            Arc::new(MockOcrEngine::new(|_, _| Ok((String::new(), 0.99))));
+        let wait = |duration, _: &arbiter::CancelToken| {
+            h.now.advance_by(duration);
+        };
+        let mut ctx = h.context(&wait);
+        ctx.ocr = Some(&engine);
+        let seed = StarterSeed {
+            seed: SeedPair64(1, 2),
+            base_adv: 1,
+            measured_at_sec: 0.0,
+            menu_close: false,
+        };
+        let key = RoundKey::new(ctx.permit.run_id(), 1);
+        let before = h.transport.reports().len();
+        let writes = std::sync::atomic::AtomicUsize::new(0);
+        h.transport.observe_reports(move |_| {
+            if writes.fetch_add(1, Ordering::Relaxed) == 2 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        });
+        FAIL_DIALOG_SPAWN.set(true);
+        let error = StarterRecipe::new(390, 40)
+            .unwrap()
+            .run(&ctx, &key, seed, 401)
+            .unwrap_err();
+        assert_eq!(error.code, StopCode::StarterUnknown);
+        assert!(error.message.contains("模拟线程创建失败"));
+        let status = h.controller.output();
+        assert!(status.automation_reserved && !status.lease_active);
+        h.controller
+            .acquire_neutral()
+            .unwrap()
+            .release_neutral()
+            .unwrap();
+        // 只有退放大预检与托管接管各一次归中，没有析构补包。
+        assert_eq!(
+            &h.transport.reports()[before..],
+            &[SwitchReport::NEUTRAL; 2]
+        );
+    }
 }
