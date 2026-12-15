@@ -6,7 +6,7 @@
 
 ## 当前离线状态
 
-[稳定性专项验收](records/STABILITY_VALIDATION.md)在候选 `7a9f694` 记录 415 项，其中历史 190 项、专项 225 项，405 项离线关闭、10 项 P2 暂缓。候选之后另登记并离线关闭 X85（测试工具）、X86（日志设置）、X87（Delay 样本）、X88（运行停止事件）。截至 12-15 共 419 项，409 项离线关闭，9 项按契约变更结案，1 项 P2 暂缓。P0、P1 没有已确认且仍未关闭的条目。硬件列有编号的 320 项仍按实机操作单复测。
+[稳定性专项验收](records/STABILITY_VALIDATION.md)在候选 `7a9f694` 记录 415 项，其中历史 190 项、专项 225 项，405 项离线关闭、10 项 P2 暂缓。候选之后另登记并离线关闭 X85（测试工具）、X86（日志设置）、X87（Delay 样本）、X88（运行停止事件）、X89（日志保留文案）。截至 12-16 共 420 项，410 项离线关闭，9 项按契约变更结案，1 项 P2 暂缓。P0、P1 没有已确认且仍未关闭的条目。硬件列有编号的 320 项仍按实机操作单复测。
 
 [X56d、i、j、k、l、m、n、o、p](#x56-自定义过帧脚本的兼容边界) 的 9 项历史误拒按 SPEC-05 契约变更结案。X56a～c、e～h 保留原位曾获支持的修复记录，现也要求前移常量声明。仍暂缓的 [X77](records/STABILITY_VALIDATION.md#x77-同步搜索的去重内存) 是双表全命中时去重集合占用随可达键数量增长。X74 已查明归档参考值回绕，游戏实际体型仍待确认。R02 等已撤回或不成立的结论见下文，不计入总数。
 
@@ -276,7 +276,8 @@ X 的首次复核日期为 12-14，跨日复核另注。无另注时基于 `8290
 |X85|X 12-15 CI 偶发失败 / 04、11、19 / P2|`spec04_escape_restores_tracking_and_normal_template_before_second_transition` 首次运行得 4 次搜索（期望 3），重跑通过。判闪线程等画面时与运行线程共用测试 sleeper，各自累加虚拟时钟；运行线程开始监看后、首键复核前被抢占约 20 µs，时钟即被推过触发帧，判迟到并重搜。真实时钟下轮询不让时间多走，生产逻辑无误。`spec19_and_21_replay_escape_then_relock_or_reverse_in_the_last_battle` 同理。已有用例从不在这段窗口制造抢占，所以没有拦住|测 ≤ffb229e|离线关闭 fd32173，`judge_waits_for_runner` 让判闪线程在脚本期间只等运行线程推进时钟；两项用例加种子化调度扰动（撞闪阶段运行线程随机停顿 0～1 ms），修前分别得 5 次搜索和按键 [B, X]，修后 4 路并行 40 轮 0 失败|—|
 |X86|X 12-15 配置写盘 / — / P2|自动保存开启，旧会话缓冲区有待写数据，关闭时刷新失败。先发布设置并取走句柄，导致请求报错而磁盘已关闭、内存仍开启|旧 939fed52|离线关闭，先刷新同步再发布设置，成功后释放句柄。`log_settings_commit_only_after_session_flush` 穷举 12 组初值、目标与刷新结果，核对文件、内存和事件|—|
 |X87|X 12-15 配置写盘 / 9C / P0|已有一轮样本，`append_checked` 回调把原件写成 `{` 后成功返回。只在回调前刷新，提交时把坏原件覆盖成两轮样本|回 88bc75f|离线关闭，提交前按文件戳复核原件。已有回归只在追加前改坏文件，漏掉回执计算窗口。`append_checked_revalidates_changed_original_before_commit` 在回调内覆盖未改、损坏、重复键、坏版本与合法改写五种情况，拒绝时核对原件字节、缓存及修订号|—|
-|X88|X 12-15 `bb67e0e3` 网关回放 / LOCK、LOOP / P2|A 停止并结束，B 收到系统停止后，迟到的 A 用户停止覆盖 B 的停止来源，运行水位从 7 升到 8，订阅多收到一条。停止入口复制许可后释放锁，分开去重和更新缓存，发布时未核对当前运行号|旧 7553a2c0，停止入口 e9cba5a2|离线关闭，事件缓存持锁按当前 `runId` 判重。[`late_stop_cannot_replace_the_current_run_stop`](../crates/bdsp_core_gateway/src/events.rs#L889) 保留反例，[`late_stops_and_repeated_preparations_preserve_every_run_snapshot`](../crates/bdsp_core_gateway/src/events.rs#L923) 穷举 66 组插入，[`stale_task_stop_preserves_the_next_run_until_its_own_stop`](../crates/bdsp_core_gateway/src/automation.rs#L2149) 核对取消令牌、账本进度与终态订阅|—|
+|X88|X 12-15 `bb67e0e3` 网关回放 / LOCK、LOOP / P2|A 停止并结束，B 收到系统停止后，迟到的 A 用户停止覆盖 B 的停止来源，运行水位从 7 升到 8，订阅多收到一条。停止入口复制许可后释放锁，分开去重和更新缓存，发布时未核对当前运行号|旧 7553a2c0，停止入口 e9cba5a2|离线关闭，事件缓存持锁按当前 `runId` 判重。[`late_stop_cannot_replace_the_current_run_stop`](../crates/bdsp_core_gateway/src/events.rs#L900) 保留反例，[`late_stops_and_repeated_preparations_preserve_every_run_snapshot`](../crates/bdsp_core_gateway/src/events.rs#L934) 穷举 66 组插入，[`stale_task_stop_preserves_the_next_run_until_its_own_stop`](../crates/bdsp_core_gateway/src/automation.rs#L2149) 核对取消令牌、账本进度与终态订阅|—|
+|X89|X 12-16 完整日志 / — / P3|桌面打开完整日志，勾选框固定显示「自动保存（7 天）」，会话日志没有按天清理逻辑|旧 4634ebb9|离线关闭，显示每段 32 MiB，所有会话合计保留最近 8 段，提示保留旧版文件。[FullLogModal.test.ts](../frontend/src/ui/FullLogModal.test.ts) 在设置未返回、关闭和开启时核对原反例、轮转文案与[验收脚本](../frontend/scripts/verify-records-logs.mjs)的复选框名称|—|
 
 ### X56 自定义过帧脚本的兼容边界
 

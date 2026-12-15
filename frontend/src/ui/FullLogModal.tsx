@@ -211,8 +211,9 @@ function LogView({ initialRun, initialRound, initialSource }: { initialRun?: str
       <div className="row wrap full-log-tools">
         <label className="chk"><input type="checkbox" checked={autoFollow} onChange={(event) => setFollow(event.target.checked)} />自动跟随</label>
         {isTauri && <>
-          <label className="chk"><input type="checkbox" checked={settings?.autoSave ?? false} disabled={!settings || savingSettings}
-            onChange={(event) => void saveAuto(event.target.checked)} />自动保存（7 天）</label>
+          <label className="chk" title="所有会话合计最多保留最近 8 段，另行保留旧版 session-*.jsonl 文件。">
+            <input type="checkbox" checked={settings?.autoSave ?? false} disabled={!settings || savingSettings}
+              onChange={(event) => void saveAuto(event.target.checked)} />自动保存（保留最近 8 段，每段 32 MiB）</label>
           <button className="btn sm" title={settings?.logDirectory} onClick={() => {
             setError('');
             api().request('logs.openFolder', {}).catch((err: unknown) => setError(errorText(err)));

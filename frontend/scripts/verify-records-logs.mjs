@@ -197,7 +197,7 @@ try {
   assert.equal(copied.split(/\r?\n/).length, 2);
   await button('导出筛选结果').click();
   assert.deepEqual(await transferScope('logs.export'), { runId: 'test-run', round: 1, sources: ['hunt'], q: 'keyword', level: 'warn', limit: 10000 });
-  await dialog.getByRole('checkbox', { name: '自动保存（7 天）' }).check();
+  await dialog.getByRole('checkbox', { name: '自动保存（保留最近 8 段，每段 32 MiB）' }).check();
   assert.deepEqual(await lastPayload('logs.saveSettings'), { autoSave: true });
   await button('打开日志目录').click();
   assert.deepEqual(await lastPayload('logs.openFolder'), {});
