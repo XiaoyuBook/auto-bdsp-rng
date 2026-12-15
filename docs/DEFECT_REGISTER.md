@@ -214,6 +214,9 @@ X 的首次复核日期为 12-14，跨日复核另注。无另注时基于 `8290
 |X75b|X 12-15 `bdcebf9` 相邻时序 / LOCK、03、14 / P2|运行中点停止，换轮后唯一倒计时或眨眼进度在 IPC 失败前送达。停止中一律丢弃，恢复后仍缺读数|旧 2ccfe8c|离线关闭 81f7e1f，`tauri.test.ts` 检查当前轮的眨数 7 与 Adv 42，过滤旧轮、异号和停机确认后的采样|05|
 |X75c|X 12-15 `bdcebf9` 会话交接 / LOCK / P2|两代快照复用相同运行号，两次停止重叠。只检查运行号就处理旧失败，误解锁新请求并弹旧错误|迁 a7f7833 只重置事件读模型|离线关闭 81f7e1f，`tauri.test.ts` 让两次点击同毫秒，按请求身份丢弃旧回执，仅新请求失败才能恢复准备按钮。宿主换代用模拟 IPC|—|
 |X75d|X 12-15 `bdcebf9` 错误提示 / LOCK / P3|停止失败返回含 message 的宿主对象，直接转字符串显示 [object Object]|旧 2ccfe8c|离线关闭 81f7e1f，`tauri.test.ts` 核对结构化错误原文和重试，Edge 显示中文提示|—|
+|X76a|X 12-15 独立复审 `60991f7` / 06、20、LOCK / P1|出闪长按截图键时断流或持续 5 秒无新帧。原手柄在线，松键后异步归中延迟 2 ms，停机保护被同一任务占锁，0 次 HOME|旧 dd91719，录像中断先传播错误，跳过静默释放|离线关闭 420cd2f，`spec06_recording_loss_hands_the_neutral_controller_to_home_before_stopping` 走网关和 40 眨，核延迟 25 ms、录像中途与近结束断流、单次和三次 HOME 全时序、换代零补键。实时时钟以合成帧验证自然超时|05、08|
+|X76b|X 12-15 `60991f7` 相邻取消 / 20、LOCK / P2|录像按住 10 ms 时主动停止，已松键却因异步归中在途，停机报告仍为 inputsStopped=false|旧 dd91719，同 X76a 的提前返回|离线关闭 420cd2f，`spec06_recording_loss_hands_the_neutral_controller_to_home_before_stopping` 另核取消时松键一次、零 HOME、报告输入已停且解除预留，保留判闪结果|05、08|
+|X76c|X 12-15 `60991f7` 相邻接管 / 08、06、LOCK / P2|托管 390 接管后创建对话观察线程失败，额外异步归中在途，动作租约仍忙。同一任务不能立即接管停机保护|旧 0db179f，观察器创建错误在结算前返回|离线关闭 86f4add，`spec_lock_starter_observer_failure_returns_the_neutral_lease_before_stop` 注入创建失败，核原错误、只两次接管归中、零选球输入和立即再接管。未耗尽系统线程，未观察到实机故障|—|
 
 ### X56 自定义过帧脚本的兼容边界
 
