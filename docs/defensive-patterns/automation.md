@@ -5,16 +5,16 @@
 ## AUT.1：发出首个游戏键前，在最后一个可能阻塞的交接之后复核可达性
 
 **适用**：脚本首键前的检查；取名、定拍、撞闪等按目标帧发键的路径；在发键前加入接管手柄、等待旧写完成、扫描搜索等耗时步骤。
-**防止**：`G06a`、`G06b`、`AN07b`、`AN08`
+**防止**：`G06a`、`G06b`、`AN07b`、`AN08`、`X85`
 **评审时问**：
 - 可达性是在取得手柄（`acquire_neutral`，会等旧写结算）之后才读时钟判断的吗？
 - 判断“还来得及”时用的是此刻的时钟，而不是更早算出的余量或扫描开始时的帧号？
 - 已经迟到时，是只释放手柄，还是会额外写出归中报文或读取视频？
 - 余量比较是否严格计入准备耗时（如御三家的首拍已在测量时消耗）？
 
-**验证**：用可控时钟让交接或扫描恰好跨过目标帧，断言窗口内串口零字节、报告为迟到；再把时钟拨回边界内一帧，断言正常发键。
+**验证**：用可控时钟让交接或扫描恰好跨过目标帧，断言窗口内串口零字节、报告为迟到；再把时钟拨回边界内一帧，断言正常发键。可控时钟同一时刻只能由一个线程推进：判闪等后台线程在运行线程执行脚本时只等待（见 `Harness::judge_waits_for_runner`），否则推进量取决于调度，用例会偶发判迟到。
 **依据**：R.4、`SPEC-07`、`SPEC-08`、`SPEC-14`、`SPEC-LOCK`
-**现有回归**：[`naming_slow_handoff_crosses_frame_without_sending_any_bytes_in_window`](../../crates/core_scenarios/tests/tid.rs)、[`first_input_guard_releases_without_extra_report_or_video_access`](../../crates/bdsp_automation/tests/preflight_and_scripts.rs)、[`spec07_and_17_search_results_follow_the_clock_at_the_end_of_the_window`](../../crates/bdsp_automation/src/hunt.rs)、[`nineteenth_tick_is_late_from_starter_adv_one`](../../crates/bdsp_automation/tests/spec08_starter.rs)
+**现有回归**：[`naming_slow_handoff_crosses_frame_without_sending_any_bytes_in_window`](../../crates/core_scenarios/tests/tid.rs)、[`first_input_guard_releases_without_extra_report_or_video_access`](../../crates/bdsp_automation/tests/preflight_and_scripts.rs)、[`spec07_and_17_search_results_follow_the_clock_at_the_end_of_the_window`](../../crates/bdsp_automation/src/hunt.rs)、[`nineteenth_tick_is_late_from_starter_adv_one`](../../crates/bdsp_automation/tests/spec08_starter.rs)、[`spec04_escape_restores_tracking_and_normal_template_before_second_transition`](../../crates/bdsp_automation/src/hunt.rs)
 
 ## AUT.2：手柄由任务独占到收尾结束，发键前复核设备，换端口先归中
 
