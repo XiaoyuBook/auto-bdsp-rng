@@ -1,5 +1,6 @@
 use crate::{CoreGateway, GatewayError, wall_ms};
-use serde::{Deserialize, Serialize};
+use bdsp_config_store::configs::ConfigStore;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
@@ -51,7 +52,7 @@ impl LogFilter {
     }
 }
 
-#[derive(Deserialize, Serialize, Default)]
+#[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct LogPreference {
     auto_save: bool,
@@ -136,21 +137,9 @@ impl CoreGateway {
         let result = {
             let mut guard = self.data.log.lock().unwrap();
             let log = guard.get_or_insert_with(|| SessionLog::load(&self.config_dir));
-            fs::create_dir_all(&self.config_dir).map_err(GatewayError::from_error)?;
-            let tmp = self
-                .config_dir
-                .join(format!("logs.json.{}.tmp", std::process::id()));
-            let persist = (|| {
-                let mut file = File::create(&tmp)?;
-                serde_json::to_writer(&mut file, &preference)?;
-                file.sync_all()?;
-                drop(file);
-                fs::rename(&tmp, self.config_dir.join("logs.json"))
-            })();
-            if let Err(err) = persist {
-                let _ = fs::remove_file(tmp);
-                return Err(GatewayError::from_error(err));
-            }
+            ConfigStore::new(&self.config_dir)
+                .save_log_auto_save(preference.auto_save)
+                .map_err(GatewayError::from_error)?;
             if preference.auto_save != log.preference.auto_save {
                 log.last = self.logs.query(LogQuery::default()).latest_seq;
                 if !preference.auto_save
@@ -256,6 +245,34 @@ mod tests {
     use super::*;
     use crate::decode;
     use bdsp_ledger::RoundKey;
+
+    #[test]
+    fn log_settings_keep_compact_bytes_and_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.json");
+        let open = || CoreGateway::new(crate::GatewayOptions::new(dir.path(), dir.path())).unwrap();
+        let mut core = open();
+        assert_eq!(
+            core.request("logs.settings", json!({})).unwrap()["autoSave"],
+            false
+        );
+        assert!(!path.exists());
+
+        // 首次开启和切换关闭都按紧凑格式落盘，重建网关后从磁盘读回。
+        for (enabled, bytes) in [
+            (true, r#"{"autoSave":true}"#),
+            (false, r#"{"autoSave":false}"#),
+        ] {
+            let saved = core
+                .request("logs.saveSettings", json!({"autoSave": enabled}))
+                .unwrap();
+            assert_eq!(saved["autoSave"], enabled);
+            assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+            drop(core);
+            core = open();
+            assert_eq!(core.request("logs.settings", json!({})).unwrap(), saved);
+        }
+    }
 
     #[test]
     fn log_query_uses_frontend_names_and_exact_round() {

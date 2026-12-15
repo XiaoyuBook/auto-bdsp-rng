@@ -376,6 +376,12 @@ impl ConfigStore {
         atomic::write_json(&self.notification_path(qq), value, false)
     }
 
+    /// `auto_save` 为真时启用日志自动保存。以紧凑 JSON 原子替换 logs.json，失败时返回错误并保留原件。
+    pub fn save_log_auto_save(&mut self, auto_save: bool) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec(&serde_json::json!({"autoSave": auto_save}))?;
+        Ok(atomic::write(&self.root.join("logs.json"), &bytes, false)?)
+    }
+
     fn notification_path(&self, qq: bool) -> PathBuf {
         self.root.join(if qq {
             "qq-notifications.json"

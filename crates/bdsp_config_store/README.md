@@ -5,7 +5,7 @@
 | 公开入口 | 文件或状态 |
 | --- | --- |
 | `SeedStore` | `seed-config/configs/config_*.json`、`seed-config/images/<SHA-256>.png`，可选只读 Project_Xs 根目录 |
-| `ConfigStore` | `ocr/regions-v1.json`、`automation/static-presets.json`、`automation/hunt.json`、`automation/tid.json`、`automation/desktop-preferences.json`、`notifications.json`、`qq-notifications.json` |
+| `ConfigStore` | `ocr/regions-v1.json`、`automation/static-presets.json`、`automation/hunt.json`、`automation/tid.json`、`automation/desktop-preferences.json`、`notifications.json`、`qq-notifications.json`、`logs.json`（写入日志自动保存开关） |
 | `DelayStore` | `automation/delay-samples-v1.json`，持久化的校准库，生命周期独立于运行会话 |
 
 宿主先按 `frameId`、`sourceId` 取得仍可使用的原始帧，再将原始帧和源像素矩形传入 `SeedStore::capture_template`。截图草稿只存在内存。取消编辑调用 `select_config(None)`，切换编辑对象传入新的配置名。保存时按草稿、显式复制源、现有模板的顺序选择模板。御三家开放模板、ROI 与阈值。`needs_template_capture` 为 `true` 时，宿主应引导玩家自截眼睛模板后再启动。托管 NPC、时序与 1 PK NPC 参数由后端提供。
