@@ -1,5 +1,8 @@
 //! 轮前配置复核与反查后落盘的基准。只在独立临时目录使用合成数据。
 
+#[path = "../../bdsp_automation/tests/support/allocations.rs"]
+pub mod allocations;
+
 use bdsp_config_store::{
     configs::{ConfigStore, HuntConfig, HuntDelay},
     delay_store::{DelaySample, DelayStore},
@@ -84,7 +87,7 @@ fn bench_delay_store_append() {
                 .append(387, "normal", vec![73], Some(at.into()), false)
                 .unwrap()
         };
-        let expected = append(&mut store);
+        let (expected, stats) = allocations::measured(|| append(&mut store));
         assert_eq!(expected.round_number, count + 1);
         let moved = store
             .mode_samples(387, "normal")
@@ -107,7 +110,7 @@ fn bench_delay_store_append() {
         );
         let bytes = fs::metadata(&path).unwrap().len();
         report(
-            &format!("DelayStore::append rows={count} moved={moved} bytes={bytes}"),
+            &format!("DelayStore::append rows={count} moved={moved} bytes={bytes} {stats:?}"),
             &mut times,
         );
     }

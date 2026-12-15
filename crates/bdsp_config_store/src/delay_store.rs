@@ -352,21 +352,55 @@ impl DelayStore {
             extra: Default::default(),
         };
         sample.normalize()?;
-        let mut next = self.document.clone();
-        next.modes
-            .entry(species)
-            .or_default()
+
+        // SPEC-9C：仓库只由本次追加独占。回执读取含本轮的候选库，回执、复核或写入
+        // 失败以及栈展开时精确恢复原桶结构，已有的空桶也属于磁盘原件。
+        struct PendingAppend<'a> {
+            store: &'a mut DelayStore,
+            species: u32,
+            mode: &'a str,
+            new_species: bool,
+            new_mode: bool,
+            committed: bool,
+        }
+        impl Drop for PendingAppend<'_> {
+            fn drop(&mut self) {
+                if self.committed {
+                    return;
+                }
+                let modes = &mut self.store.document.modes;
+                if self.new_species {
+                    modes.remove(&self.species);
+                } else {
+                    let buckets = modes.get_mut(&self.species).expect("追加的物种桶");
+                    if self.new_mode {
+                        buckets.remove(self.mode);
+                    } else {
+                        buckets.get_mut(self.mode).expect("追加的模式桶").pop();
+                    }
+                }
+            }
+        }
+
+        let new_species = !self.document.modes.contains_key(&species);
+        let buckets = self.document.modes.entry(species).or_default();
+        let new_mode = !buckets.contains_key(mode);
+        buckets
             .entry(mode.to_owned())
             .or_default()
             .push(sample.clone());
-        let pending = Self {
-            path: self.path.clone(),
-            stamp: self.stamp,
-            document: next,
-            revision: self.revision,
+        let mut pending = PendingAppend {
+            store: self,
+            species,
+            mode,
+            new_species,
+            new_mode,
+            committed: false,
         };
-        let result = check(&pending, &sample)?;
-        self.commit(pending.document)?;
+        let result = check(pending.store, &sample)?;
+        pending.store.persist(&pending.store.document)?;
+        pending.committed = true;
+        pending.store.record_commit();
         Ok(result)
     }
 
@@ -463,17 +497,25 @@ impl DelayStore {
     }
 
     fn commit(&mut self, next: Document) -> Result<(), StoreError> {
+        self.persist(&next)?;
+        self.document = next;
+        self.record_commit();
+        Ok(())
+    }
+
+    fn persist(&self, next: &Document) -> Result<(), StoreError> {
         // SPEC-9C：计算回执期间原件可能损坏。戳记变化时只复核原件，
         // 保持回执与候选库一致，校验或发布失败时保留旧缓存和修订号。
         if Self::stamp(&self.path)? != self.stamp {
             Self::load(self.path.clone())?;
         }
-        atomic::write_json(&self.path, &next, false)?;
+        atomic::write_json(&self.path, next, false)
+    }
+
+    fn record_commit(&mut self) {
         // 替换已经完成，无法获取元数据时只标记下次重读，不把成功报告成失败。
         self.stamp = Self::stamp(&self.path).ok().flatten();
-        self.document = next;
         self.advance_revision();
-        Ok(())
     }
 }
 
@@ -519,6 +561,9 @@ fn normalize_baseline(baseline: &mut LegacyBaseline) -> Result<(), StoreError> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod append_tests;
 
 #[cfg(test)]
 mod mutation_tests {
