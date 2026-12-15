@@ -291,6 +291,128 @@ impl ScriptProgram {
         Some(true)
     }
 
+    // SPEC-05/09：WHILE 的回边在条件前，退出那次也会调用函数。FOR 的计数表达式在回边外。
+    fn while_test(&self, site: &Instruction) -> Option<&str> {
+        let (kind, test) = head(self.signatures.get(&site.address)?);
+        (site.address.len().is_multiple_of(2) && kind == "WHILE").then_some(test)
+    }
+
+    // SPEC-05/09：只对每次等量增减同一整数并立即返回它的条件求末值，不实际调用函数。
+    // 循环体内若有相关写入或可能提前跳出，末值不能用于证明本轮或循环后的声明必达。
+    fn while_exit_value(
+        &self,
+        pc: usize,
+        test: &str,
+        write: &Instruction,
+        first: &Initial,
+        relevant: &BTreeSet<usize>,
+        vars: &BTreeMap<(bool, &str), Initial>,
+    ) -> Option<Initial> {
+        let owner = &self.code[pc].address;
+        let mut may_continue = false;
+        let mut once = false;
+        for (site, ins) in self
+            .code
+            .iter()
+            .enumerate()
+            .skip(pc + 1)
+            .take_while(|(_, i)| i.address.starts_with(owner))
+        {
+            if ins.address == *owner {
+                continue;
+            }
+            if relevant.contains(&site) {
+                return None;
+            }
+            if matches!(ins.op, Op::Jump(_)) {
+                match head(&self.signatures[&ins.address]).0.as_str() {
+                    // SPEC-05：直接 BREAK 与条件首次为假均只求值一次，CONTINUE 则会回到条件。
+                    "BREAK" if !may_continue && ins.address.len() == owner.len() + 2 => {
+                        once = true;
+                        break;
+                    }
+                    "BREAK" => return None,
+                    "CONTINUE" => may_continue = true,
+                    _ => {}
+                }
+            }
+        }
+        let mut condition = expr::parse(test).ok()?;
+        // SPEC-05：必经的独立整数常量不会累加。首次后直接退出也只写一次，但条件本身须类型相容。
+        let statement = &self.signatures[&write.address];
+        if once
+            || assignment(statement)
+                .is_some_and(|(_, op, rhs)| op == "=" && rhs.parse::<i32>().is_ok())
+        {
+            self.initial_value(condition, vars, false, owner, None)?;
+            return Some(first.clone());
+        }
+        let Op::Call(name, 0) = &self.code[pc].op else {
+            return None;
+        };
+        let function = self.functions.get(name)?;
+        let Op::Set(key) = &write.op else { return None };
+        let start = function.entry + 1;
+        let set = start + write.phase;
+        if function.returns != "INT"
+            || self.code.get(start)?.address != write.address
+            || !matches!(&self.code.get(set + 1)?.op, Op::Read(k) if k == key)
+            || !matches!(&self.code.get(set + 2)?.op, Op::Return)
+        {
+            return None;
+        }
+        let Initial::Known(Value::Int(first)) = first else {
+            return None;
+        };
+        let step = loop_increment(statement)?;
+        let start = i64::from(*first) - step;
+        i32::try_from(start).ok()?;
+        // SPEC-05：只越过不改变真假与求值次数的外层运算，不能忽略另一侧的调用或设备读数。
+        let mut negated = false;
+        let (op, left, right) = loop {
+            match condition {
+                Expr::Unary(op, value) if op == "not" => {
+                    negated = !negated;
+                    condition = *value;
+                }
+                Expr::Binary(op, left, right) if matches!(op.as_str(), "and" | "or") => {
+                    let Expr::Value(v) = *right else { return None };
+                    if v.truth() != (op == "and") {
+                        return None;
+                    }
+                    condition = *left;
+                }
+                Expr::Binary(op, left, right) if matches!(op.as_str(), "<" | "<=" | ">" | ">=") => {
+                    break (op, *left, *right);
+                }
+                _ => return None,
+            }
+        };
+        // SPEC-05：包装(检查()) 的比较值来自外层，不能用内层的自增推算退出时刻。
+        let (reverse, bound) = match (left, right) {
+            (Expr::Call(f, args), n) if &f == name && args.is_empty() => {
+                (false, integer_literal(n)?)
+            }
+            (n, Expr::Call(f, args)) if &f == name && args.is_empty() => {
+                (true, integer_literal(n)?)
+            }
+            _ => return None,
+        };
+        let increasing = op.starts_with('<') ^ reverse ^ negated;
+        let direction = if increasing { 1 } else { -1 };
+        let distance = (bound - start) * direction + i64::from(op.ends_with('=') ^ negated);
+        if step * direction >= distance {
+            return Some(Initial::Known(Value::Int(*first)));
+        }
+        if step.signum() != direction {
+            return None;
+        }
+        // SPEC-05：含等条件需再跨过一个整数。以 i64 算首次为假的位置，发生 i32 回绕就放弃推算。
+        let calls = (distance + step.abs() - 1) / step.abs();
+        let last = i32::try_from(start + calls * step).ok()?;
+        Some(Initial::Known(Value::Int(last)))
+    }
+
     // SPEC-05/09/30：函数可改写 $$ 和定义方已有的根变量。只从调用点追踪相关写入，
     // 不执行函数、不读设备。沿用真实跳转目的地，只保留必经的常量，递归或条件写入视作未知。
     fn called_writes<'a>(
@@ -332,7 +454,8 @@ impl ScriptProgram {
                     Op::LoopTest { .. } | Op::Jump(_) => direct = false,
                     Op::Return if direct => break,
                     Op::Call(other, _) if self.functions.contains_key(other) => {
-                        pending.push((other.as_str(), direct))
+                        // SPEC-05：外层函数内的 WHILE 同样会重访条件，不能把间接写入当成单次。
+                        pending.push((other.as_str(), direct && self.while_test(ins).is_none()))
                     }
                     Op::Set(key)
                         if needed.contains(&self.variable_key(&ins.address, key.as_str())) =>
@@ -725,6 +848,16 @@ impl ScriptProgram {
                     };
                     if old.is_some_and(|prior| !prior.same_type(&value)) {
                         return None;
+                    }
+                    // SPEC-05/09：只有可证明的条件终值才可决定后续分支。其他循环仅保留类型，
+                    // 不用首轮代替离开循环的那一轮，也不影响后续确实执行的独立覆盖。
+                    if direct
+                        && *constant
+                        && let Some(test) = self.while_test(ins)
+                    {
+                        value = self
+                            .while_exit_value(pc, test, write, &value, &relevant, &vars)
+                            .unwrap_or_else(|| value.shape());
                     }
                     if overridden {
                         value = value.shape();
@@ -1502,7 +1635,14 @@ impl Initial {
         }
         match (left, right) {
             (Self::Known(a), Self::Known(b)) => Some(Self::Known(expr::binary(op, a, b).ok()?)),
-            _ if matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=") => Some(Self::DynamicBool),
+            _ if matches!(op, "==" | "!=") => Some(Self::DynamicBool),
+            // SPEC-05：有动态值时也须遵守解释器的比较类型，NOT 的布尔结果不能与整数比大小。
+            (a, b) if matches!(op, "<" | "<=" | ">" | ">=") => {
+                let number = |v: &Self| {
+                    v.integer() || matches!(v, Self::Known(Value::Double(_)) | Self::DynamicDouble)
+                };
+                (a.text() && b.text() || number(&a) && number(&b)).then_some(Self::DynamicBool)
+            }
             (_, Self::Known(Value::Int(0))) if matches!(op, "/" | "\\" | "%") => None,
             (a, b)
                 if a.integer()

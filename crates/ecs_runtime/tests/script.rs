@@ -2198,3 +2198,170 @@ fn spec05_immutable_loop_thresholds_match_literal_bounds_and_real_inputs() {
         None
     );
 }
+
+#[test]
+fn spec05_while_calls_include_the_exit_test_before_the_guarded_input() {
+    // SPEC-05/09：条件先更新变量再比较。末次不进循环也算一次，独立逐次计数对照实际 A 和松键。
+    for key in ["$g", "$$g"] {
+        for (initial, delta, op, reverse) in [
+            (0, 1, "<", ">"),
+            (-2, 2, "<=", ">="),
+            (4, -1, ">", "<"),
+            (3, -2, ">=", "<="),
+        ] {
+            for end in [1, 2, 3, 0, -2, 7] {
+                let mut last = initial;
+                loop {
+                    last += delta;
+                    if !match op {
+                        "<" => last < end,
+                        "<=" => last <= end,
+                        ">" => last > end,
+                        _ => last >= end,
+                    } {
+                        break;
+                    }
+                }
+                // SPEC-05：归档解释器的单声明副本另核这四种写法。前置声明再验证漏判重复写。
+                for test in [format!("检查(){op}{end}"), format!("{end}{reverse}检查()")]
+                    .into_iter()
+                    .flat_map(|term| {
+                        [
+                            format!("NOT (NOT ({term}))"),
+                            format!("({term}) AND 1"),
+                            format!("({term}) OR 0"),
+                            term,
+                        ]
+                    })
+                {
+                    for wanted in [initial + delta, last, last + delta] {
+                        let prefix = format!(
+                            "{key}={initial}\nFUNC 检查(): INT\n{key}+={delta}\nRETURN {key}\nENDFUNC\nWHILE {test}\n$z=0\nEND"
+                        );
+                        let write = "_目标帧数=10\nA _目标帧数\n";
+                        for prior in 0..=1 {
+                            let text = format!(
+                                "{prefix}\n{}IF {key}=={wanted}\n{write}ENDIF",
+                                write.repeat(prior)
+                            );
+                            check_guarded_injection(&text, prior + usize::from(last == wanted));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // SPEC-05：只检查比较端点，不可按次数展开。遇到回绕则不能用外推值证明声明会执行。
+    for (start, delta, end, expected) in
+        [(0, 1, 2147483647, true), (2147483646, 2, 2147483647, false)]
+    {
+        let text = format!(
+            "$g={start}\nFUNC 检查(): INT\n$g+={delta}\nRETURN $g\nENDFUNC\nWHILE 检查()<{end}\nEND\nIF $g=={end}\n_目标帧数=10\nENDIF"
+        );
+        assert_eq!(
+            compile_text("边界.ecs", &text)
+                .unwrap()
+                .integer_initializer("_目标帧数")
+                .is_some(),
+            expected,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn spec05_while_calls_do_not_leak_the_first_pass_through_other_paths() {
+    // SPEC-05：检查与 FOR 次数表达式的差异。CONTINUE 仍会求值，BREAK 直接离开。
+    let before = "$$g=0\nFUNC 检查(): INT\n$$g+=1\nRETURN $$g\nENDFUNC";
+    for (body, writes) in [
+        ("FOR 检查()+2\n$z=0\nNEXT", 1),
+        ("IF 检查()<2\n$z=0\nENDIF", 1),
+        ("WHILE NOT (检查()>=3)\n$z=0\nEND", 0),
+        ("WHILE 0 AND 检查()<3\n$z=0\nEND", 0),
+        ("WHILE 检查()<3\nIF $$g==1\nCONTINUE\nENDIF\nBREAK\nEND", 0),
+        ("WHILE 检查()<3\nBREAK\nEND", 1),
+        ("WHILE 检查()<3\nCONTINUE\nEND", 0),
+        ("WHILE 检查()<3 AND 1\n$z=0\nEND", 0),
+        ("WHILE 检查()<3\n$$g=5\nEND", 0),
+        ("WHILE 检查()<3\nIF $$g==2\nBREAK\nENDIF\nEND", 0),
+        ("WHILE 检查()<3\n$z=0\nEND\n$$g=1", 1),
+        (
+            "FUNC 外层\nWHILE 检查()<3\n$z=0\nEND\nENDFUNC\nCALL 外层",
+            0,
+        ),
+        ("FOR 1\nWHILE 检查()<3\n$z=0\nEND\nNEXT", 0),
+        ("IF 0\nWHILE 检查()<3\n$z=0\nEND\nENDIF", 0),
+    ] {
+        check_guarded_injection(
+            &format!("{before}\n{body}\nIF $$g==1\n_目标帧数=10\nA _目标帧数\nENDIF"),
+            writes,
+        );
+    }
+    // SPEC-05：入口前移依旧按原分支按键，首轮被短路也不能推断余下各轮一定跳过。
+    let delayed = "$门=1\nWHILE $门 OR 检查()<3\n$门=0\nEND";
+    check_guarded_injection(
+        &format!("{before}\n{delayed}\nIF $$g==0\n_目标帧数=10\nA _目标帧数\nENDIF"),
+        0,
+    );
+    check_guarded_injection(
+        &format!("_目标帧数=10\n{before}\n{delayed}\nIF $$g==3\nA _目标帧数\nENDIF"),
+        1,
+    );
+}
+
+#[test]
+fn spec05_while_calls_must_compare_the_return_of_the_actual_writer() {
+    // SPEC-05：外层直接返回 9，内层增量只发生一次。按内层返回值外推会同时漏掉缺失与重复声明。
+    let before = "$$g=0\nFUNC 检查(): INT\n$$g+=1\nRETURN $$g\nENDFUNC\nFUNC 包装($n: INT): INT\nRETURN 9\nENDFUNC";
+    let call = "WHILE 包装(检查())<3\n$z=0\nEND";
+    let write = "_目标帧数=10\nA _目标帧数";
+    check_guarded_injection(&format!("{before}\n{call}\nIF $$g==3\n{write}\nENDIF"), 0);
+    check_guarded_injection(
+        &format!("{before}\n{write}\n{call}\nIF $$g==1\n{write}\nENDIF"),
+        2,
+    );
+    // SPEC-05：保留判断与按键位置，只有常量声明前移。入口副本仍在外层返回 9 时按一次 A。
+    check_guarded_injection(
+        &format!("_目标帧数=10\n{before}\n{call}\nIF $$g==1\nA _目标帧数\nENDIF"),
+        1,
+    );
+}
+
+#[test]
+fn spec05_while_calls_check_types_before_an_immediate_break() {
+    // SPEC-05：NOT 只作用于函数时布尔结果不能与整数比较。直接 BREAK 也不能跳过该错误。
+    let before = "$$g=0\nFUNC 检查(): INT\n$$g+=1\nRETURN $$g\nENDFUNC";
+    for (test, valid) in [
+        ("NOT 检查()>=3", false),
+        ("检查()<true", false),
+        ("检查()>'0'", false),
+        ("检查()>=1.0", true),
+        ("检查()!=false", true),
+        ("NOT (检查()>=3)", true),
+    ] {
+        let text = format!(
+            "{before}\nWHILE {test}\nBREAK\nEND\nIF $$g==1\n_目标帧数=10\nA _目标帧数\nENDIF"
+        );
+        if valid {
+            check_guarded_injection(&text, 1);
+            continue;
+        }
+        let program = compile_text("条件.ecs", &text).unwrap();
+        let accepted = program.integer_initializer("_目标帧数").is_some();
+        let (events, clock, mut pad, mut labels, _) = fixtures();
+        let mut run = ScriptRuntime::new("类型", program, clock.clone(), &mut pad, &mut labels);
+        assert!(
+            drain(&mut run, &clock)
+                .unwrap_err()
+                .message
+                .contains("整数")
+        );
+        assert!(
+            !events
+                .borrow()
+                .iter()
+                .any(|e| matches!(e, Event::Input(..)))
+        );
+        assert!(!accepted, "{text}");
+    }
+}
