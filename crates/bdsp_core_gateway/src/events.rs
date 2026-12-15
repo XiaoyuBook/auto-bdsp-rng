@@ -338,6 +338,19 @@ fn slice_of(kind: &str, event: &Value) -> GatewaySlice {
 }
 
 impl State {
+    fn current_run_id(&self) -> Option<&str> {
+        self.current
+            .get("run.started")
+            .or_else(|| self.current.get("run.preparing"))
+            .and_then(|event| event["runId"].as_str())
+    }
+
+    fn stopping_or_stopped(&self) -> bool {
+        ["run.stopping", "run.releasing", "run.stopped"]
+            .iter()
+            .any(|key| self.current.contains_key(*key))
+    }
+
     // SPEC-LOOP：单轮清理只删指定轮，批量清理才按已提交的最大轮号裁剪。
     fn deleted_round(clear: &Value, round: u64) -> bool {
         clear["round"].as_u64() == Some(round)
@@ -367,6 +380,10 @@ impl State {
                 self.current.remove("frame.clear");
             }
             "run.preparing" => {
+                // SPEC-LOCK/LOOP：准入和运行器都会发布准备事件，同次准备不能清空已发布的轮次和进度。
+                if self.current_run_id().is_some_and(|id| event["runId"] == id) {
+                    return false;
+                }
                 self.rounds.clear();
                 self.timeline.clear();
                 // SPEC-09：新启动可能同时改写策略，旧运行的估算不能在重连后覆盖本次冻结值。
@@ -384,6 +401,15 @@ impl State {
             }
             "run.started" => {
                 self.current.remove("run.preparing");
+            }
+            "run.stopping" => {
+                // SPEC-LOCK：取到许可后才发布的停止事件可能跨过任务交接。只保留当前运行的
+                // 首次停止来源，释放或结束后也不能让重连快照退回停止中。
+                if self.current_run_id().is_none_or(|id| event["runId"] != id)
+                    || self.stopping_or_stopped()
+                {
+                    return false;
+                }
             }
             "round.started" | "round.updated" => {
                 if let Some(round) = event["summary"]["round"].as_u64() {
@@ -423,24 +449,16 @@ impl State {
                 return true;
             }
             "records.cleared" => {
-                let current_id = self
-                    .current
-                    .get("run.started")
-                    .or_else(|| self.current.get("run.preparing"))
-                    .and_then(|event| event["runId"].as_str());
                 if event["runId"]
                     .as_str()
-                    .is_none_or(|id| Some(id) == current_id)
+                    .is_none_or(|id| Some(id) == self.current_run_id())
                 {
                     let deleted = |round| Self::deleted_round(event, round);
                     // SPEC-24/SPEC-LOOP：停机前后保留最后一轮摘要供报告关联。轮间已归档的末轮仍属历史。
-                    let stopping = ["run.stopping", "run.releasing", "run.stopped"]
-                        .iter()
-                        .any(|key| self.current.contains_key(*key));
                     let last = self
                         .rounds
                         .last_key_value()
-                        .filter(|_| stopping)
+                        .filter(|_| self.stopping_or_stopped())
                         .map(|(round, _)| *round);
                     self.rounds
                         .retain(|round, _| !deleted(*round) || last == Some(*round));
@@ -865,5 +883,141 @@ mod tests {
         let reset = rx.recv().unwrap();
         assert_eq!(reset.cursor, Some(0));
         assert_eq!(reset.gap, Some(true));
+    }
+
+    #[test]
+    fn late_stop_cannot_replace_the_current_run_stop() {
+        // SPEC-LOCK：A 的停止请求取走许可副本后可能迟到。B 已由系统请求停止时，
+        // 重连仍要看到 B 的首次停止来源，订阅和运行水位也不能被 A 推进。
+        let hub = EventHub::new().unwrap();
+        let logs = LogHub::new(2);
+        let stop_a = json!({"type":"run.stopping","runId":"A","by":"user"});
+        let stop_b = json!({"type":"run.stopping","runId":"B","by":"system"});
+        for event in [
+            json!({"type":"run.preparing","runId":"A"}),
+            json!({"type":"run.started","runId":"A"}),
+            stop_a.clone(),
+            json!({"type":"run.stopped","report":{"runId":"A","round":1}}),
+            json!({"type":"run.preparing","runId":"B"}),
+            json!({"type":"run.started","runId":"B"}),
+            stop_b.clone(),
+        ] {
+            hub.emit(event, 0);
+        }
+        let before = hub.snapshot(&logs);
+        assert_eq!(before.events.last(), Some(&stop_b));
+        let rx = hub.subscribe();
+        hub.emit(stop_a, 0);
+        let after = hub.snapshot(&logs);
+        assert_eq!(
+            (
+                after.events.last(),
+                after.watermarks.run,
+                rx.try_iter().count()
+            ),
+            (Some(&stop_b), before.watermarks.run, 0)
+        );
+    }
+
+    #[test]
+    fn late_stops_and_repeated_preparations_preserve_every_run_snapshot() {
+        // SPEC-LOCK/LOOP：在 B 的每个发布间隙插入迟到事件，与删去这些事件的同会话回放逐步比较。
+        let logs = LogHub::new(2);
+        let stop_a = json!({"type":"run.stopping","runId":"A","by":"user"});
+        let prepare_b = json!({"type":"run.preparing","runId":"B","startedAt":2});
+        let run_b = [
+            json!({"type":"run.preparing","runId":"B","startedAt":1}),
+            json!({"type":"run.started","runId":"B"}),
+            json!({"type":"round.started","summary":{"runId":"B","round":1,"frozen":{"delayRevision":10}}}),
+            json!({"type":"phase","runId":"B","round":1,"phase":"search"}),
+            json!({"type":"search.snapshot","snapshot":{"runId":"B","round":1,"snapshotId":"B:1:s1"}}),
+            json!({"type":"progress","progress":{"runId":"B","round":1,"currentAdv":17}}),
+            json!({"type":"timeline","item":{"runId":"B","round":1}}),
+            json!({"type":"delay.estimate","species":387,"starter":true,"nextEstimate":76,"delayRevision":11}),
+            json!({"type":"run.stopping","runId":"B","by":"system"}),
+            json!({"type":"run.releasing","runId":"B"}),
+            json!({"type":"run.stopped","report":{"runId":"B","round":1}}),
+        ];
+        let replay = |after: usize, extra: &Value, repeats: usize| {
+            let hub = EventHub {
+                epoch: "同一会话".into(),
+                state: Mutex::default(),
+            };
+            for event in [
+                json!({"type":"run.preparing","runId":"A"}),
+                json!({"type":"run.started","runId":"A"}),
+                stop_a.clone(),
+                json!({"type":"run.stopped","report":{"runId":"A","round":1}}),
+            ] {
+                hub.emit(event, 0);
+            }
+            let rx = hub.subscribe();
+            let mut snapshots = Vec::new();
+            for (index, event) in run_b.iter().enumerate() {
+                hub.emit(event.clone(), 0);
+                if index == after {
+                    for _ in 0..repeats {
+                        hub.emit(extra.clone(), 0);
+                    }
+                }
+                snapshots.push(hub.snapshot(&logs));
+            }
+            (snapshots, rx.try_iter().collect::<Vec<_>>())
+        };
+        let expected = replay(0, &stop_a, 0);
+        assert!(expected.1.iter().map(|e| &e.event).eq(&run_b));
+        for extra in [&stop_a, &prepare_b] {
+            for after in 0..run_b.len() {
+                for repeats in 1..=3 {
+                    assert_eq!(
+                        replay(after, extra, repeats),
+                        expected,
+                        "在 {} 后插入 {extra} × {repeats}",
+                        run_b[after]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_first_stop_before_release_is_published() {
+        // SPEC-LOCK：准备阶段也允许停止。用户和系统争用时以首次请求为准，释放和终态拒收补发。
+        let logs = LogHub::new(2);
+        let stop = |by: &str| json!({"type":"run.stopping","runId":"B","by":by});
+        for (first, second) in [("user", "system"), ("system", "user")] {
+            for started in [false, true] {
+                let hub = EventHub::new().unwrap();
+                hub.emit(json!({"type":"run.preparing","runId":"B"}), 0);
+                if started {
+                    hub.emit(json!({"type":"run.started","runId":"B"}), 0);
+                }
+                let rx = hub.subscribe();
+                hub.emit(stop(first), 0);
+                let before = hub.snapshot(&logs);
+                assert_eq!(before.events.last(), Some(&stop(first)));
+                hub.emit(stop(second), 0);
+                assert_eq!(hub.snapshot(&logs), before);
+                assert_eq!(
+                    rx.try_iter().map(|e| e.event).collect::<Vec<_>>(),
+                    [stop(first)]
+                );
+            }
+        }
+        let hub = EventHub::new().unwrap();
+        hub.emit(stop("user"), 0);
+        assert!(hub.snapshot(&logs).events.is_empty());
+        hub.emit(json!({"type":"run.preparing","runId":"B"}), 0);
+        for event in [
+            json!({"type":"run.releasing","runId":"B"}),
+            json!({"type":"run.stopped","report":{"runId":"B","round":0}}),
+        ] {
+            hub.emit(event, 0);
+            let before = hub.snapshot(&logs);
+            let rx = hub.subscribe();
+            hub.emit(stop("user"), 0);
+            assert_eq!(hub.snapshot(&logs), before);
+            assert_eq!(rx.try_iter().count(), 0);
+        }
     }
 }

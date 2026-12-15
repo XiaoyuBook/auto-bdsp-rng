@@ -62,8 +62,6 @@ pub(crate) struct AutomationState {
     delay: OnceLock<Mutex<DelayStore>>,
     delay_init: Mutex<()>,
     active: Mutex<Option<(RunPermit, TaskKind)>>,
-    last_preparing: Mutex<Option<String>>,
-    last_stopping: Mutex<Option<String>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1391,11 +1389,6 @@ impl AutomationSink for CoreGateway {
                 video_gen,
                 controller_gen,
             } => {
-                let mut last = self.automation.last_preparing.lock().unwrap();
-                if last.as_deref() == Some(run_id.as_str()) {
-                    return;
-                }
-                *last = Some(run_id.clone());
                 json!({"type":"run.preparing", "runId":run_id, "kind":kind, "startPoint":start_point, "loop":loop_mode, "startedAt":started_at, "deviceGeneration":{"video":video_gen,"controller":controller_gen}})
             }
             WorkflowEvent::RunStarted {
@@ -1518,11 +1511,6 @@ impl AutomationSink for CoreGateway {
                 json!({"type":"delay.estimate", "species":species, "starter":starter, "nextEstimate":next_estimate, "reason":reason, "delayRevision":delay_revision})
             }
             WorkflowEvent::RunStopping { run_id, by_user } => {
-                let mut last = self.automation.last_stopping.lock().unwrap();
-                if last.as_deref() == Some(&run_id) {
-                    return;
-                }
-                *last = Some(run_id.clone());
                 json!({"type":"run.stopping", "runId":run_id, "by":if by_user {"user"} else {"system"}})
             }
             WorkflowEvent::RunReleasing { run_id } => {
@@ -2155,5 +2143,129 @@ mod tests {
         assert_eq!(automated_capture_timeout_ms(SeedKind::Transition), 600_000);
         assert_eq!(automated_capture_timeout_ms(SeedKind::Starter), 600_000);
         assert_eq!(automated_capture_timeout_ms(SeedKind::Tid), 1_200_000);
+    }
+
+    #[test]
+    fn stale_task_stop_preserves_the_next_run_until_its_own_stop() {
+        use std::sync::mpsc;
+
+        use bdsp_ledger::{DelayStrategy, Progress, RoundFrozen};
+
+        // SPEC-LOCK/LOOP：两次任务共用网关和控制器。让工作线程停在进度发布后，
+        // 确保旧任务的停止请求恰好落在新任务持有许可且账本有活跃轮的窗口。
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreGateway::new(crate::GatewayOptions::new(dir.path(), dir.path())).unwrap();
+        let serial = controller_port::MockEasyConTransport::new();
+        core.controller_port()
+            .connect_with("COM17", Box::new(serial))
+            .unwrap();
+        let run = |previous: Option<&str>| {
+            let generation = core.automation_devices().generation;
+            let controller = core
+                .reserve_automation_controller(generation.controller)
+                .unwrap();
+            let permit = arbiter::ReadinessChecker::default()
+                .check_and_prepare(&(), &core.arbiter, StopPlan::default())
+                .admission
+                .unwrap();
+            let cancel = permit.cancel_token();
+            let config = TidConfig::default();
+            let info = RunInfo {
+                kind: TaskKind::Tid,
+                start_point: config.start,
+                loop_mode: config.loop_mode,
+                started_at: wall_ms(),
+            };
+            let (ready, published) = mpsc::channel();
+            let (resume, wait) = mpsc::channel();
+            let receipt = core
+                .launch_automation(
+                    permit,
+                    generation,
+                    controller,
+                    info,
+                    || Ok(None),
+                    move |_, context| {
+                        context.start_run(info)?;
+                        let key = RoundKey::new(context.permit.run_id(), 1);
+                        let frozen = RoundFrozen {
+                            delay: i64::from(config.delay),
+                            delay_revision: None,
+                            strategy: DelayStrategy::Fixed,
+                            species: 0,
+                            target: None,
+                            script_wait_frames: 0,
+                            shiny_threshold_sec: None,
+                        };
+                        context.start_round(&key, info.kind, Phase::WaitTrigger, frozen)?;
+                        let progress = Progress {
+                            key,
+                            at: wall_ms(),
+                            current_adv: 17,
+                            base_adv: 0,
+                            target_adv: 100,
+                            trigger_adv: 80,
+                            eta_ms: 1000.0,
+                            adv_per_sec: None,
+                        };
+                        context.ledger.set_progress(progress.clone())?;
+                        context.sink.on_event(WorkflowEvent::ProgressUpdated {
+                            progress: progress.clone(),
+                        });
+                        ready.send(progress).unwrap();
+                        wait.recv().unwrap();
+                        context.check()
+                    },
+                )
+                .unwrap();
+            let progress = published.recv_timeout(STOP_TIMEOUT).unwrap();
+            assert_eq!(receipt["runId"], progress.key.run_id);
+            let terminal = core.ledger.subscribe_terminal();
+            let events = core.subscribe_events();
+            if let Some(old) = previous {
+                assert_ne!(old, progress.key.run_id);
+                let before = core.snapshot_bundle().watermarks.run;
+                core.request("task.stop", json!({"runId":old})).unwrap();
+                assert!(!cancel.is_cancelled());
+                let ledger = core.ledger.snapshot();
+                let active = ledger.active().unwrap();
+                assert_eq!(active.summary.key, progress.key);
+                assert_eq!(active.progress.as_ref(), Some(&progress));
+                assert_eq!(terminal.try_iter().count(), 0);
+                assert!(
+                    !events
+                        .try_iter()
+                        .any(|e| e.slice == Some(crate::GatewaySlice::Run))
+                );
+                let after = core.snapshot_bundle();
+                assert_eq!(after.watermarks.run, before);
+                let wire = json!({"type":"progress","progress":progress_wire(&progress)});
+                assert!(after.events.contains(&wire));
+            }
+            core.request("task.stop", receipt).unwrap();
+            assert!(cancel.is_cancelled());
+            resume.send(()).unwrap();
+            let report = terminal.recv_timeout(STOP_TIMEOUT).unwrap().report;
+            assert_eq!(report.key, progress.key);
+            assert_eq!(report.code, StopCode::UserStopped);
+            let deadline = Instant::now() + STOP_TIMEOUT;
+            while core.automation_active() {
+                assert!(Instant::now() < deadline, "停止后未交还运行许可");
+                std::thread::yield_now();
+            }
+            let stops: Vec<_> = events
+                .try_iter()
+                .map(|e| e.event)
+                .filter(|e| e["type"] == "run.stopping")
+                .collect();
+            assert_eq!(
+                stops,
+                [json!({"type":"run.stopping","runId":progress.key.run_id,"by":"user"})]
+            );
+            progress.key.run_id
+        };
+        let first = run(None);
+        run(Some(&first));
+        core.shutdown_drain().unwrap();
     }
 }

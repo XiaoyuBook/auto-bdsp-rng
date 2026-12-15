@@ -24,6 +24,7 @@
 
 ## 自动流程接口
 
+- `run.preparing` 按当前 `runId` 只发布一次，重复准备保留已发布的轮次、进度和时间轴。`run.stopping` 只接收当前任务在释放前的首次请求，重连时保留其 `by` 来源。旧任务的停止、重复停止以及释放或结束后到达的停止均不更新快照、推进运行水位或广播。
 - 定点配置的 `profile` 保存玩家游戏版本、表 ID 和里 ID。旧配置默认双版本通用 `BDSP`、TID `12345`、SID `54321`。预检依版本校验独占物种，候选和反查使用启动时冻结的档案。玩家 ID 影响显示 PID。
 - 普通定点冻结 `seed`、`advance`、`shiny`、`transition`、`reverse`、`escape` 六个脚本槽。历史 `sync_switch`、`sync_shiny` 路径仍可随配置读取。`autoRecordOnShiny` 默认为 `true`，定点和御三家均使用内建长按 `Capture 5000`。旧 `scripts.record` 安全忽略。
 - `capture.state.lastSuccessfulSeed` 和 `capture.lastSuccessfulSeed` 事件都携带 `seed0`、`seed1`、`source`。自动入口的 `source` 为 `hunt`、`starter` 或 `tid`。同 Seed 连续测种成功也逐次广播，快照保留最近一次。
