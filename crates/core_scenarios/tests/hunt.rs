@@ -148,8 +148,8 @@ fn spec02_empty_slot_covers_wait_and_the_transition_boundary_before_any_input() 
 }
 
 #[test]
-fn spec05_only_active_overrides_can_bypass_an_advance_declaration() {
-    // SPEC-05/09：四个开关组合分别核验声明是否必达。启用后若注入会绕过声明，测种前拒绝。
+fn spec05_advance_declaration_is_required_independently_of_active_switches() {
+    // SPEC-05/09：最外层目标声明始终必需，过场和换队首只决定是否校验各自的开关。
     let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
     let transition = save_transition(&mut replay, false, json!({}));
     let mut setup = config(vec![json!({"height":[0,254]})]);
@@ -157,7 +157,8 @@ fn spec05_only_active_overrides_can_bypass_an_advance_declaration() {
     setup["syncNature"] = json!("固执");
     setup["start"] = json!("script");
     setup["scripts"] = json!({"seed":"seed.txt", "advance":"advance.txt", "shiny":"shiny.txt", "transition":"transition.txt"});
-    for reserve in [0, 10] {
+    for (wait, reserve) in [(1, 0), (1, 10), (100_000, 0), (100_000, 10)] {
+        setup["maxWait"] = json!(wait);
         for mode in ["off", "sync", "noSync"] {
             let passed = reserve > 0;
             let switch = mode != "off";
@@ -166,21 +167,32 @@ fn spec05_only_active_overrides_can_bypass_an_advance_declaration() {
             for (text, blocked) in [
                 (
                     "$地下过帧=1\n$精灵切换开关=0\nIF $地下过帧\n_目标帧数=100\nENDIF",
-                    passed,
+                    true,
                 ),
                 (
                     "$精灵切换开关=0\nIF $精灵切换开关==0\n_目标帧数=100\nENDIF",
-                    switch,
+                    true,
                 ),
                 (
                     "_目标帧数=100\n$地下过帧=1\nIF $地下过帧\n$精灵切换开关=0\nENDIF",
-                    passed && switch,
+                    switch,
                 ),
                 (
                     "_目标帧数=1000\nIF _目标帧数>300\n$精灵切换开关=0\nENDIF",
                     switch,
                 ),
-                ("$精灵切换开关=0\n_目标帧数=[5][$精灵切换开关]", false),
+                ("$精灵切换开关=0\n_目标帧数=[5][$精灵切换开关]", true),
+                ("_目标帧数=100\n$精灵切换开关=0\n$地下过帧=-1+5", passed),
+                (
+                    "_目标帧数=100\n$精灵切换开关=0\nFUNC 补帧\n$地下过帧+=1\nENDFUNC",
+                    passed,
+                ),
+                (
+                    "_目标帧数=100\n$精灵切换开关=0\nFUNC 补帧\n$地下过帧=+ 001\nENDFUNC",
+                    false,
+                ),
+                ("_目标帧数=100\n$精灵切换开关=0\n$精灵切换开关=+0+2", switch),
+                ("_目标帧数=100\n$精灵切换开关=0", false),
             ] {
                 replay.request(
                     "scripts.save",
@@ -204,6 +216,10 @@ fn spec05_only_active_overrides_can_bypass_an_advance_declaration() {
                     let error = replay.core.request("hunt.start", payload).unwrap_err();
                     assert_eq!(error.code.as_deref(), Some("PREFLIGHT_BLOCKED"));
                     assert!(error.message.contains("过帧脚本"), "{error:?}");
+                    assert!(
+                        error.message.contains(item["why"].as_str().unwrap()),
+                        "{error:?}"
+                    );
                 }
                 assert_eq!(replay.reports(), before);
             }
@@ -246,10 +262,10 @@ fn spec09_only_an_otherwise_reachable_lead_switch_explains_the_empty_search() {
 
 #[test]
 fn spec09_new_body_filter_reuses_only_the_frozen_scripts_executable_paths() {
-    // SPEC-05/09/21：首轮单表允许开关为零时才声明推进量。保存筛选后第二轮增加同步表，
-    // 换队首会跳过该声明，不能让另一表的 0 抢占可直接执行的 2。
+    // SPEC-05/09/21：首轮单表只需推进量。保存筛选后第二轮增加同步表，冻结脚本缺少
+    // 换队首开关，不能让另一表的 0 抢占可直接执行的 2。
     let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
-    let text = "$精灵切换开关=0\nIF $精灵切换开关==0\n_目标帧数=100\nENDIF\nB (_目标帧数+1)";
+    let text = "_目标帧数=100\nB (_目标帧数+1)";
     replay.request("scripts.save", json!({"path":"advance.txt","text":text}));
     let mut setup = full_hunt_config(json!({
         "target":{"species":491,"groups":[{"natures":["冷静"]}]},

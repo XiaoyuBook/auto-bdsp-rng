@@ -88,11 +88,29 @@ function staticFilterIssue(filter: TargetFilter, groups: TargetFilter[] = []) {
   return filterIssue([filter, ...groups], 'static');
 }
 
-// SPEC-31：仅撞闪槽需要固定闪帧。未声明时由软件等待，非法声明不能静默视为零。
-function fixedFlashFrames(text?: string) {
-  const rhs = text?.match(/^[ \t]*_闪帧[ \t]*=([^#\r\n]*)/m)?.[1].trim();
-  if (rhs === undefined) return 0;
-  return /^\+?\d+$/.test(rhs) && Number(rhs) <= 1_000_000 ? Number(rhs) : null;
+// SPEC-05/09/31：样例只识别入口中简单的代码块和赋值行。导入、作用域与动作类型由桌面端编译检查。
+function sampleAssignments(text = '') {
+  const writes: { name: string; topLevel: boolean; value: number | null }[] = [];
+  let depth = 0;
+  for (const line of text.split('\n')) {
+    const code = line.split('#', 1)[0].trim();
+    if (/^(IF|FOR|WHILE|FUNC)(?:\s|$)/i.test(code)) depth++;
+    if (/^(ENDIF|NEXT|END|ENDWHILE|ENDFUNC)(?:\s|$)/i.test(code)) depth--;
+    const match = code.match(/^(_目标帧数|_瞬移精灵槽位|_闪帧|\$精灵切换开关|\$地下过帧)\s*((?:<<|>>|[-+*/\\%&|^])?=)(?!=)(.*)$/);
+    if (!match) continue;
+    const [, name, operator, rhs] = match;
+    const decimal = operator === '=' && rhs.trim().match(/^([+-]?)\s*([0-9]+)$/);
+    const value = decimal ? Number(decimal[1] + decimal[2]) : NaN;
+    writes.push({ name, topLevel: depth === 0, value: value >= -2147483648 && value <= 2147483647 ? value : null });
+  }
+  return writes;
+}
+
+// SPEC-31：首处决定等待，所有入口写回都可能被缩短。缺省由软件等待，显式零保留为零。
+function fixedFlashFrames(writes: ReturnType<typeof sampleAssignments>) {
+  const flash = writes.filter((w) => w.name === '_闪帧');
+  if (flash.some((w) => w.value === null || w.value < 0 || w.value > 1_000_000)) return null;
+  return flash[0]?.value;
 }
 
 // SPEC-10/13: 现场捕获或校正可以完成首轮，空测种槽只影响后续重开。样例只展示提示。
@@ -1185,7 +1203,7 @@ export class SampleBackend implements Backend {
 
   // SPEC-02/31：脚本内等待单位为帧。样例仅复现固定值和槽位条件，不在浏览器编译 ECS。
   private flashFrames(config: HuntConfig) {
-    return fixedFlashFrames(this.scriptSource(config.scripts.shiny)) ?? 0;
+    return fixedFlashFrames(sampleAssignments(this.scriptSource(config.scripts.shiny))) ?? 0;
   }
 
   private checkScript(item: PreflightItem, path?: string | null, config?: HuntConfig): PreflightItem {
@@ -1194,19 +1212,28 @@ export class SampleBackend implements Backend {
     const fail = (detail: string): PreflightItem => ({ ...item, status: item.required ? 'missing' : 'warn', detail, why: detail });
     if (text === undefined) return fail(`脚本文件不存在：${path}`);
     if (!text.trim()) return fail('脚本为空');
-    if (item.id === 'shiny' && fixedFlashFrames(text) === null) return fail('_闪帧 必须是 0 至 1000000 的固定整数');
+    if (item.id !== 'advance' && item.id !== 'shiny') return item;
+    const writes = sampleAssignments(text);
+    const uniqueInteger = (name: string) => {
+      const matches = writes.filter((w) => w.name === name);
+      return matches.length === 1 && matches[0].topLevel && matches[0].value !== null;
+    };
     const sync = config?.syncMode === 'sync' || config?.syncMode === 'noSync';
     if (item.id === 'advance') {
-      // SPEC-05/09：简单整数声明可以在局部变量之后。复杂表达式交给正式网关判断，避免误报已验证。
-      const declarations = [...text.matchAll(/^[ \t]*_目标帧数[ \t]*=(?!=)[ \t]*([^#\r\n]*)/gm)];
-      const value = declarations[0]?.[1].trim();
-      if (declarations.length !== 1 || !value || /^".*"$/.test(value)) return fail('过帧脚本须声明一次可注入的整数参数 _目标帧数');
+      if (!uniqueInteger('_目标帧数')) return fail('请在入口主流程最外层只写一次固定十进制整数，例如 _目标帧数 = 100');
+      if (config?.scripts.transition && config.transitionReserve > 0
+        && writes.some((w) => w.name === '$地下过帧' && w.value === null)) return fail('$地下过帧 每处都须直接赋固定十进制整数');
       const body = config?.target.groups.some((group) => activeFields(group).some((field) => field === 'height' || field === 'weight'));
-      if (sync && body && !/^\s*\$精灵切换开关\s*=\s*[+-]?\d+\s*(?:#.*)?$/m.test(text)) return fail('过帧脚本须声明整数开关 $精灵切换开关');
-      if (!/^[+-]?\d+$/.test(value)) return { ...item, status: 'warn', detail: '表达式类型需在桌面端编译确认' };
+      const switches = writes.filter((w) => w.name === '$精灵切换开关');
+      if (sync && body && (!switches.some((w) => w.topLevel) || switches.some((w) => w.value === null))) {
+        return fail('请在入口主流程最外层写 $精灵切换开关 = 0，每处写回都须直接赋固定十进制整数');
+      }
+    } else {
+      if (fixedFlashFrames(writes) === null) return fail('_闪帧 每处都须直接赋 0 至 1000000 的固定十进制整数');
+      if (sync && [481, 488].includes(config.target.species) && !uniqueInteger('_瞬移精灵槽位')) {
+        return fail('请在入口主流程最外层只写一次固定十进制整数，例如 _瞬移精灵槽位 = 1');
+      }
     }
-    if (item.id === 'shiny' && sync && [481, 488].includes(config.target.species)
-      && !/^\s*_瞬移精灵槽位\s*=\s*[+-]?\d+\s*(?:#.*)?$/m.test(text)) return fail('撞闪脚本须声明固定整数参数 _瞬移精灵槽位');
     return item;
   }
 

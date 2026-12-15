@@ -38,22 +38,23 @@ impl LabelEvaluator for ObservedLabels<'_, '_> {
 /// 脚本首个物理输入前的一次性门禁。
 pub type FirstInputCheck<'a> = dyn FnMut(&ScriptLocation) -> Result<(), AdapterError> + 'a;
 
-pub(crate) const HIT_PARAMETER: &str = "_闪帧";
-
-pub(crate) const ADVANCE_PARAMETER: &str = "_目标帧数";
-pub(crate) const SWITCH_LOCAL: &str = "$精灵切换开关";
+const HIT_PARAMETER: &str = "_闪帧";
+const ADVANCE_PARAMETER: &str = "_目标帧数";
+const SWITCH_LOCAL: &str = "$精灵切换开关";
 const UNDERGROUND_LOCAL: &str = "$地下过帧";
-pub(crate) const TELEPORT_PARAMETER: &str = "_瞬移精灵槽位";
+const TELEPORT_PARAMETER: &str = "_瞬移精灵槽位";
 
 /// 运行期保持不变的脚本、导入与标签。编译失败时不得进入自动流程。
 #[derive(Clone, Debug)]
 pub struct FrozenScript {
     program: Arc<ScriptProgram>,
     labels: Arc<BTreeMap<String, ImageLabel>>,
-    // SPEC-05/09：按 [过场][换队首] 冻结四种组合缺少的声明，供预检、换轮重筛和执行共用。
-    advance_issues: [[Option<&'static str>; 2]; 2],
-    pub(crate) has_integer_teleport_parameter: bool,
-    /// 脚本头的 `_闪帧`，单位为帧。缺失时为零。
+    // SPEC-05/09：下轮可能新增体型条件。独立冻结各参数的诊断，按实际模式决定是否阻塞。
+    advance_issue: Option<String>,
+    switch_issue: Option<String>,
+    underground_issue: Option<String>,
+    teleport_issue: Option<String>,
+    /// 撞闪入口首个 `_闪帧` 的等待帧数。缺失时为零。
     pub script_wait_frames: u64,
     /// 显式脚本等待，单位为帧。`None` 表示没有 `_闪帧`，由流程等待。
     pub declared_flash_frames: Option<u64>,
@@ -72,14 +73,30 @@ impl FrozenScript {
         if text.trim().is_empty() {
             return Err(WorkflowFailure::script("脚本为空"));
         }
-        // SPEC-14/31：取名依据第 64 眨定时，测种等槽也不扣撞闪等待。共用脚本中的
-        // _闪帧 表达式是普通 ECS 参数，不能令这些槽误报固定帧数错误。
-        let declared_flash_frames = if slot == "shiny" {
-            fixed_wait_frames(text)?
-        } else {
-            None
-        };
         let program = compile_bundle(bundle).map_err(WorkflowFailure::script)?;
+        // 如有视觉标签，在启动前报告缺失资产，避免运行中才发现路径有误。
+        for label in program.label_references() {
+            if !bundle.labels.contains_key(label) {
+                return Err(WorkflowFailure::script(format!("脚本缺少标签 {label}")));
+            }
+        }
+        // SPEC-14/31：取名依据第 64 眨定时，测种等槽也不扣撞闪等待。只有撞闪入口全文
+        // 会在临近触发时改写，首处决定等待帧数，函数与分支内的后续写入也须可替换。
+        let mut declared_flash_frames = None;
+        if slot == "shiny" {
+            for write in program.assignments(HIT_PARAMETER).filter(|w| w.in_entry) {
+                let Some(frames) = write
+                    .fixed_integer()
+                    .filter(|n| (0..=1_000_000).contains(n))
+                else {
+                    return Err(WorkflowFailure::script(format!(
+                        "{}:{}: _闪帧 必须是 0 至 1000000 的固定整数，请直接写 _闪帧 = 60",
+                        write.location.file, write.location.line
+                    )));
+                };
+                declared_flash_frames.get_or_insert(frames as u64);
+            }
+        }
         // SPEC-05/09：过帧脚本可能先按键再进入错误的 FOR。冻结时同时检查动作类型，
         // 交给下方按实际模式判断的入口开关不在这里重复推断。
         let inputs: &[&str] = match slot {
@@ -87,75 +104,23 @@ impl FrozenScript {
             "shiny" => &[HIT_PARAMETER, TELEPORT_PARAMETER],
             _ => &[],
         };
-        // 如有视觉标签，在启动前报告缺失资产，避免运行中才发现路径有误。
-        for label in program.label_references() {
-            if !bundle.labels.contains_key(label) {
-                return Err(WorkflowFailure::script(format!("脚本缺少标签 {label}")));
-            }
-        }
-        // SPEC-05：神奥图鉴先声明局部变量。自动任务按编译后的主流程检查可注入整数，
-        // 编辑器仍只展示文件顶部可编辑的参数，不能据此判断执行副本能否接受推进量。
-        let has_advance_parameter = program.integer_initializer(ADVANCE_PARAMETER).is_some();
-        // SPEC-05/09/31：过帧量总会替换整个右值。瞬移槽先求原式再覆盖，闪帧只在
-        // 临近触发时缩短。不能把这些槽中本应执行的函数调用和变量写入当作已经消失。
-        let replacements: &[&str] = if slot == "advance" {
-            &[ADVANCE_PARAMETER]
-        } else {
-            &[]
-        };
-        if let Err(error) =
-            program.validate_automation_types_with_replacements(inputs, replacements)
-        {
-            // SPEC-05：声明本身引用了错误类型时，同时保留参数名和源文件行号。
-            return Err(WorkflowFailure::script(
-                if slot == "advance" && !has_advance_parameter {
-                    format!("无法确认整数参数 {ADVANCE_PARAMETER}。{error}")
-                } else {
-                    error.to_string()
-                },
-            ));
-        }
-        // SPEC-09/31：原版开关和瞬移槽要求固定数字。推进量与闪帧会在该次执行前改写，不能拿
-        // 默认 1000 或 60 证明依赖它的唯一声明必然执行，否则脚本可正常退出却没有实际换队首。
-        let fixed_integer = |name, inputs: &[&str]| {
-            program
-                .integer_initializer_with_inputs(name, inputs)
-                .is_some_and(|rhs| rhs.parse::<i32>().is_ok())
-        };
-        let has_integer_teleport_parameter = fixed_integer(TELEPORT_PARAMETER, &[HIT_PARAMETER]);
-        // SPEC-09：之后轮次可以修改体型筛选。预检未启用双表也要记住脚本能否真的切换，
-        // 不能等到搜索锁定再重新编译，也不能让某个无效模式阻止其它模式单独启动。
-        let check = |transition, switch| {
-            let other: &[&str] = match (transition, switch) {
-                (false, false) => &[],
-                (true, false) => &[UNDERGROUND_LOCAL],
-                (false, true) => &[SWITCH_LOCAL],
-                (true, true) => &[UNDERGROUND_LOCAL, SWITCH_LOCAL],
-            };
-            if !has_advance_parameter
-                || (!other.is_empty()
-                    && program
-                        .integer_initializer_with_inputs(ADVANCE_PARAMETER, other)
-                        .is_none())
+        let advance_issue = input_issue(&program, ADVANCE_PARAMETER, 100);
+        if let Err(error) = program.validate_automation_types_with_replacements(inputs, &[]) {
+            // SPEC-05：声明本身引用了错误类型时，同时保留参数诊断和通用类型错误的位置。
+            if slot == "advance"
+                && let Some(issue) = &advance_issue
             {
-                return Some(ADVANCE_PARAMETER);
+                return Err(WorkflowFailure::script(format!("{issue}。{error}")));
             }
-            let inputs: &[&str] = if transition {
-                &[ADVANCE_PARAMETER, UNDERGROUND_LOCAL]
-            } else {
-                &[ADVANCE_PARAMETER]
-            };
-            (switch && !fixed_integer(SWITCH_LOCAL, inputs)).then_some(SWITCH_LOCAL)
-        };
-        let advance_issues = [
-            [check(false, false), check(false, true)],
-            [check(true, false), check(true, true)],
-        ];
+            return Err(WorkflowFailure::script(error));
+        }
         Ok(Self {
+            advance_issue,
+            switch_issue: input_issue(&program, SWITCH_LOCAL, 0),
+            underground_issue: input_issue(&program, UNDERGROUND_LOCAL, 1),
+            teleport_issue: input_issue(&program, TELEPORT_PARAMETER, 1),
             program: Arc::new(program),
             labels: Arc::new(bundle.labels.clone()),
-            advance_issues,
-            has_integer_teleport_parameter,
             script_wait_frames: declared_flash_frames.unwrap_or_default(),
             declared_flash_frames,
         })
@@ -174,14 +139,17 @@ impl FrozenScript {
             .map(|name| format!("未配置 OCR 引擎，无法读取文字标签「{name}」"))
     }
 
-    /// SPEC-05/09：仅按本次启用的过场、换队首路径复核入口开关相互依赖。返回首个无法
-    /// 保证写入的变量名，正常时返回 `None`。不执行动作，也不影响未开启这些模式的脚本。
-    pub(crate) fn missing_advance_input(
-        &self,
-        transition: bool,
-        switch: bool,
-    ) -> Option<&'static str> {
-        self.advance_issues[usize::from(transition)][usize::from(switch)]
+    /// SPEC-05/09：过帧量始终必需，过场和换队首各自启用时才检查对应开关。返回首个问题。
+    pub(crate) fn missing_advance_input(&self, transition: bool, switch: bool) -> Option<&str> {
+        self.advance_issue
+            .as_deref()
+            .or(self.underground_issue.as_deref().filter(|_| transition))
+            .or(self.switch_issue.as_deref().filter(|_| switch))
+    }
+
+    /// SPEC-09：供同步游走预检和启动共用，瞬移槽可注入时返回 `None`。
+    pub(crate) fn teleport_issue(&self) -> Option<&str> {
+        self.teleport_issue.as_deref()
     }
 
     /// 执行冻结脚本。首键门禁在解释器将输入交给手柄前复核，`MISSED_TRIGGER` 映射为迟到。
@@ -201,16 +169,16 @@ impl FrozenScript {
         before_lease: Option<&mut dyn FnMut() -> Result<(), WorkflowFailure>>,
         before_first_input: Option<&mut FirstInputCheck<'_>>,
     ) -> Result<(), WorkflowFailure> {
-        self.execute(ctx, before_lease, before_first_input, [], None, None)
+        self.execute(ctx, before_lease, before_first_input, [], None, &[])
     }
 
-    /// 执行冻结脚本并为本轮注入只读 ECS 参数。
+    /// 按参数原单位覆盖本次执行的只读 ECS 参数。先计算原式，类型冲突或执行失败时返回脚本错误。
     pub fn run_with_parameters<const N: usize>(
         &self,
         ctx: &AutomationContext<'_>,
         parameters: [(String, ScriptValue); N],
     ) -> Result<(), WorkflowFailure> {
-        self.execute(ctx, None, None, parameters, None, None)
+        self.execute(ctx, None, None, parameters, None, &[])
     }
 
     /// 运行撞闪副本，按本轮槽位和等待帧数注入参数，转发游走标签分值。
@@ -229,9 +197,12 @@ impl FrozenScript {
             ctx,
             before_lease,
             before_first_input,
-            teleport_slot.map(|slot| (TELEPORT_PARAMETER.into(), ScriptValue::Int(slot))),
-            Some((stop_hit, observe, flash_frames)),
-            None,
+            [],
+            Some((stop_hit, observe)),
+            &[
+                (TELEPORT_PARAMETER, teleport_slot),
+                (HIT_PARAMETER, flash_frames),
+            ],
         )
     }
 
@@ -249,7 +220,11 @@ impl FrozenScript {
             None,
             [],
             None,
-            Some((frames, passed, switch_lead)),
+            &[
+                (ADVANCE_PARAMETER, Some(frames)),
+                (UNDERGROUND_LOCAL, passed.then_some(0)),
+                (SWITCH_LOCAL, switch_lead.then_some(1)),
+            ],
         )
     }
 
@@ -259,41 +234,34 @@ impl FrozenScript {
         before_lease: Option<&mut dyn FnMut() -> Result<(), WorkflowFailure>>,
         mut before_first_input: Option<&mut FirstInputCheck<'_>>,
         parameters: impl IntoIterator<Item = (String, ScriptValue)>,
-        judgment: Option<(&CancelToken, Option<LabelObserver<'_>>, Option<i32>)>,
-        advance: Option<(i32, bool, bool)>,
+        judgment: Option<(&CancelToken, Option<LabelObserver<'_>>)>,
+        injections: &[(&str, Option<i32>)],
     ) -> Result<(), WorkflowFailure> {
         ctx.check()?;
         let mut program = (*self.program).clone();
-        if let Some((frames, passed, switch_lead)) = advance {
-            // SPEC-05：预检校验原声明，原版运行时先替换右值再执行。旧表达式中的函数可能按键，
-            // 换队首后的下标也可能越界，不能等它求值完才覆盖。编辑器的普通覆盖语义保持不变。
-            program.replace_entry_integer(ADVANCE_PARAMETER, frames);
-            // SPEC-05/09：原版在入口全文替换数字赋值。只覆盖主调用帧首个初值会被后续分支或函数
-            // 写回，脚本没有实际换队首，流程却已翻转内部状态。导入库和下一次执行仍用冻结原值。
-            if passed {
-                program.replace_entry_local_digits(UNDERGROUND_LOCAL, 0, true);
-            }
-            if switch_lead {
-                program.replace_entry_local_digits(SWITCH_LOCAL, 1, false);
+        // SPEC-05/09/31：在准备时间复核前改好整份执行副本。仅入口中本次启用的参数
+        // 替换整条右值，函数、分支写回也须覆盖，避免实际按键和流程记录的队首不一致。
+        for &(name, value) in injections {
+            if let Some(value) = value {
+                program.replace_entry_integer(name, value);
             }
         }
+        // SPEC-05/09：地下开关可缺省，闪帧可只写在函数中，仅复核本次必需的主流程赋值。
+        let mut required = injections
+            .iter()
+            .filter_map(|&(name, value)| value.map(|_| name))
+            .filter(|&name| matches!(name, ADVANCE_PARAMETER | SWITCH_LOCAL | TELEPORT_PARAMETER));
+        let (stop_hit, observe) = judgment.unzip();
         let mut labels =
             VisionLabelEvaluator::new(ctx.frame_hub.as_ref(), ctx.expected_video_gen, &self.labels);
         if let Some(ocr) = ctx.ocr {
             labels = labels.with_ocr(ocr.as_ref());
         }
-        let (stop_hit, observe) = if let Some((stop, observe, flash_frames)) = judgment {
-            // SPEC-31：原版撞闪按入口全文替换，函数内的等待也要缩短。只改本次副本，
-            // 并在首键准备复核前完成，不能占用下一次候选的时钟或改动原脚本。
-            if let Some(frames) = flash_frames {
-                program.replace_entry_integer(HIT_PARAMETER, frames);
-            }
-            (Some(stop), observe)
-        } else {
-            (None, None)
-        };
         let stopped = || stop_hit.is_some_and(CancelToken::is_cancelled);
-        let mut labels = ObservedLabels { labels, observe };
+        let mut labels = ObservedLabels {
+            labels,
+            observe: observe.flatten(),
+        };
         if let Some(check) = before_lease {
             check()?;
         }
@@ -315,19 +283,6 @@ impl FrozenScript {
         let mut output = |alert, message: &str, location: &ScriptLocation| {
             ctx.sink.on_script_output(alert, message, location, key);
             Ok(())
-        };
-        // SPEC-05/09：只核对这次自动副本必须注入的声明。普通运行、编辑器和未启用的开关保持原样。
-        let mut parameters = parameters.into_iter().peekable();
-        let required = match advance {
-            Some((_, _, switch)) => [Some(ADVANCE_PARAMETER), switch.then_some(SWITCH_LOCAL)],
-            None if stop_hit.is_some()
-                && parameters
-                    .peek()
-                    .is_some_and(|(name, _)| name == TELEPORT_PARAMETER) =>
-            {
-                [Some(TELEPORT_PARAMETER), None]
-            }
-            None => [None; 2],
         };
         let mut runtime = ScriptRuntime::new(
             ctx.permit.run_id(),
@@ -354,10 +309,6 @@ impl FrozenScript {
             }
             Ok(())
         });
-        if let Some((_, _, true)) = advance {
-            // SPEC-09：保留主线已接受的显式有符号开关初值。后续写入只按原版匹配无符号数字。
-            runtime = runtime.with_local_initializer(SWITCH_LOCAL, ScriptValue::Int(1));
-        }
         // SPEC-11/12：长 WAIT、持续按键及无等待的循环都要能响应本次判闪；整轮取消或换代优先。
         let interrupted = || stopped() || ctx.check().is_err();
         let action = ActionContext::new(ctx, &interrupted);
@@ -377,10 +328,7 @@ impl FrozenScript {
                     // SPEC-05/09：动态分支跳过声明时解释器也可能正常退出。必须在提交队首前复核，
                     // 保留设备故障、取消及判闪叫停的优先级，不能把未执行的切换当成成功。
                     if !stopped()
-                        && let Some(name) = required
-                            .into_iter()
-                            .flatten()
-                            .find(|name| !runtime.assigned_in_entry(name))
+                        && let Some(name) = required.find(|name| !runtime.assigned_in_entry(name))
                     {
                         return Err(WorkflowFailure::script(format!(
                             "脚本未执行 {name} 的入口赋值"
@@ -416,23 +364,48 @@ impl FrozenScript {
     }
 }
 
-fn fixed_wait_frames(text: &str) -> Result<Option<u64>, WorkflowFailure> {
-    for line in text.lines() {
-        let code = line.split('#').next().unwrap_or_default();
-        let Some((key, value)) = code.split_once('=') else {
+// SPEC-05/09/30：只读参数在入口与库之间共享，任何额外写入都可能冲突。单 $ 在库中
+// 独立，入口可多次写回固定整数。声明位置只按编译层级判断，条件计算留给解释器。
+fn input_issue(program: &ScriptProgram, name: &str, example: i32) -> Option<String> {
+    let readonly = name.starts_with('_');
+    let mut first = None;
+    let mut top_level = false;
+    for write in program.assignments(name) {
+        let location = write.location;
+        if !write.in_entry {
+            if readonly {
+                return Some(format!(
+                    "{}:{}: 导入库与入口共享只读参数 {name}，请移除库内写入，只在入口主流程最外层写 {name} = {example}",
+                    location.file, location.line
+                ));
+            }
             continue;
-        };
-        if key.trim() == HIT_PARAMETER {
-            return value
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .filter(|value| *value <= 1_000_000)
-                .map(Some)
-                .ok_or_else(|| WorkflowFailure::script("_闪帧 必须是 0 至 1000000 的固定整数"));
         }
+        if readonly && first.is_some() {
+            return Some(format!(
+                "{}:{}: {name} 重复赋值，请只在主流程最外层保留一条 {name} = {example}",
+                location.file, location.line
+            ));
+        }
+        if write.fixed_integer().is_none() {
+            return Some(format!(
+                "{}:{}: {name} 须直接赋固定十进制整数（-2147483648 至 2147483647），例如 {name} = {example}",
+                location.file, location.line
+            ));
+        }
+        first.get_or_insert(location);
+        top_level |= write.top_level;
     }
-    Ok(None)
+    if top_level || name == UNDERGROUND_LOCAL {
+        return None;
+    }
+    Some(match first {
+        Some(location) => format!(
+            "{}:{}: {name} 位于分支、循环或函数内，请将 {name} = {example} 放到入口主流程最外层，保留原按键位置",
+            location.file, location.line
+        ),
+        None => format!("入口缺少 {name}，请在主流程最外层写 {name} = {example}"),
+    })
 }
 
 struct ScriptClock<'a, 'ctx>(&'a AutomationContext<'ctx>);

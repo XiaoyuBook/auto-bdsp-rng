@@ -78,17 +78,76 @@ it('三份过帧脚本、简单自定义声明及全范围体型', async () => {
   expect(status(path)).toBe('missing');
 });
 
+// SPEC-05/09：和桌面端共用十进制边界与物理写入规则。死分支也会占用只读参数名。
+it('过帧与游走只读参数需要唯一最外层固定整数', async () => {
+  const backend = new SampleBackend();
+  for (const [slot, name] of [['advance', '_目标帧数'], ['shiny', '_瞬移精灵槽位']] as const) {
+    const path = `${slot}.txt`;
+    const check = async (text: string, valid: boolean) => {
+      await backend.request('scripts.save', { path, text });
+      const config = { ...backend.hunt, syncMode: 'sync' as const, syncNature: '固执',
+        target: { species: 481, groups: [{}] }, scripts: { ...backend.hunt.scripts, [slot]: path } };
+      const row = backend.huntPreflight(config).find((item) => item.id === slot);
+      expect(row?.status, text).toBe(valid ? 'ok' : 'missing');
+      if (!valid) expect(row?.detail).toContain(name);
+    };
+    for (const rhs of ['0', '001', '+ 001', '-10', '- 0002147483648', '+\t2147483647']) {
+      await check(`\uFEFF$局部 = 0\r\n  ${name} = ${rhs} # ${name}=2`, true);
+    }
+    for (const rhs of ['2147483648', '-2147483649', '4294967295', '0x10', '1.0', 'true', '1+2',
+      '"100"', '(10)', '[10]', '[10][0]', '$变量', 'RAND(10)', '初始帧()', '++1', '- 1 0']) {
+      await check(`${name} = ${rhs}`, false);
+    }
+    for (const text of [`# ${name}=1\n${name}后=2`, `IF ${name}==1\nA 1\nENDIF`, `${name}+=1`,
+      `IF 1\n${name}=10\nENDIF`, `FOR 2\n${name}=10\nBREAK\nNEXT`, `FUNC 入口\n${name}=1\nENDFUNC`,
+      `IF 1\n${name}=1\nELSE\n${name}=2\nENDIF`, `WHILE 0\n${name}=1\nEND`,
+      `${name}=1\nIF 0\n${name}=2\nENDIF`, `${name}=1\n${name}+=2`]) await check(text, false);
+  }
+});
+
+// SPEC-05/09：体型双表、游走与过场各自决定是否使用参数。单 $ 后续写回也必须是直接数字。
+it('只按生效的模式检查开关写回与瞬移槽位', async () => {
+  const backend = new SampleBackend();
+  await backend.request('scripts.save', { path: '撞闪.txt', text: '_瞬移精灵槽位=1+1' });
+  for (const [body, badSwitch, badUnderground] of [
+    ['$$精灵切换开关=0', true, false],
+    ['FUNC 切换\n$精灵切换开关=0\nENDFUNC', true, false],
+    ['$精灵切换开关=0\nFUNC 补帧\n$地下过帧=-1+5\nENDFUNC', false, true],
+    ['$精灵切换开关=0\n$地下过帧+=1', false, true],
+    ['$精灵切换开关=0\n$精灵切换开关+=1', true, false],
+    ['$精灵切换开关=0\nFUNC 补帧\n$精灵切换开关=0+2\nENDFUNC', true, false],
+    ['$精灵切换开关=+ 0\nFUNC 补帧\n$精灵切换开关=- 1\n$地下过帧=+ 001\nENDFUNC', false, false],
+  ] as const) {
+    const text = `_目标帧数=+ 001\n${body}`;
+    await backend.request('scripts.save', { path: '补帧.txt', text });
+    for (const syncMode of ['off', 'sync', 'noSync'] as const) for (const species of [481, 488, 483]) {
+      for (const upper of [254, 255]) for (const reserve of [0, 10]) {
+        const rows = backend.huntPreflight({ ...backend.hunt, syncMode, syncNature: '固执', transitionReserve: reserve,
+          target: { species, groups: [{ height: [0, upper] }] },
+          scripts: { advance: '补帧.txt', shiny: '撞闪.txt', transition: '达克莱伊过场.txt' } });
+        const needsSwitch = syncMode !== 'off' && upper < 255;
+        const invalid = (badUnderground && reserve > 0) || (badSwitch && needsSwitch);
+        expect(rows.find((r) => r.id === 'advance')?.status, text).toBe(invalid ? 'missing' : 'ok');
+        expect(rows.find((r) => r.id === 'shiny')?.status).toBe(syncMode !== 'off' && species !== 483 ? 'missing' : 'ok');
+      }
+    }
+  }
+});
+
 // SPEC-14/31：只有普通定点的撞闪槽要求固定闪帧。取名和测种允许同名普通表达式。
 it('按槽位区分 _闪帧 的用途', async () => {
   const backend = new SampleBackend();
   const path = '两用.txt';
-  for (const rhs of ['10', '+10', '1 + 1', '"普通文字"', '1000001']) {
+  for (const [rhs, valid] of [['10', true], ['+10', true], ['+ 001', true], ['0', true], ['1000000', true],
+    ['1 + 1', false], ['"普通文字"', false], ['1000001', false], ['-1', false],
+    ['60\nFUNC 另一次\n_闪帧=30+2\nENDFUNC', false], ['60\n_闪帧+=1', false],
+    ['60\nFUNC 另一次\n_闪帧=+ 010\nENDFUNC', true]] as const) {
     await backend.request('scripts.save', { path, text: `_闪帧 = ${rhs} # 普通参数\nA 1` });
     const tid = backend.tidPreflight({ ...backend.tid, scripts: { seed: path, naming: path } });
     expect(tid.find((item) => item.id === 'tidNaming')?.status).toBe('ok');
     const hunt = backend.huntPreflight({ ...backend.hunt, start: 'script', scripts: { ...backend.hunt.scripts, seed: path, shiny: path } });
     expect(hunt.find((item) => item.id === 'seed')?.status).toBe('ok');
-    expect(hunt.find((item) => item.id === 'shiny')?.status, rhs).toBe(['10', '+10'].includes(rhs) ? 'ok' : 'missing');
+    expect(hunt.find((item) => item.id === 'shiny')?.status, rhs).toBe(valid ? 'ok' : 'missing');
   }
 });
 

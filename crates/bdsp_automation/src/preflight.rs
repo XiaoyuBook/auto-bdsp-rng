@@ -19,7 +19,7 @@ use serde_json::Value;
 use crate::{
     hunt::HuntRecipe,
     ports::WorkflowFailure,
-    scripts::{ADVANCE_PARAMETER, FrozenScript, FrozenScripts, SWITCH_LOCAL, TELEPORT_PARAMETER},
+    scripts::{FrozenScript, FrozenScripts},
 };
 
 /// SPEC-09: 与原版 `auto_rng_panel.py` 及前端摘要口径一致，仅当至少一组条件
@@ -334,15 +334,14 @@ fn hunt_checker<'a>(config: &HuntConfig) -> ReadinessChecker<HuntPreflight<'a>> 
         custom.then(|| {
             let issue = match ctx.scripts.get("shiny") {
                 None => Some("撞闪脚本未选择或编译失败".into()),
-                Some(script)
-                    if sync_enabled(ctx.config)
-                        && uses_teleport_slot(ctx.config.target.species)
-                        && !script.has_integer_teleport_parameter =>
-                {
-                    // SPEC-09: 同一撞闪脚本按实际队首选择瞬移手；只有两种游走精灵会注入槽位。
-                    Some(format!("撞闪脚本须声明固定整数参数 {TELEPORT_PARAMETER}"))
-                }
-                Some(script) => script.missing_ocr(ctx.devices.ocr_ready),
+                // SPEC-09：只有两种游走精灵启用同步时才按实际队首选择瞬移手。
+                Some(script) => script
+                    .teleport_issue()
+                    .filter(|_| {
+                        sync_enabled(ctx.config) && uses_teleport_slot(ctx.config.target.species)
+                    })
+                    .map(str::to_owned)
+                    .or_else(|| script.missing_ocr(ctx.devices.ocr_ready)),
             };
             check_item(
                 "shiny",
@@ -381,13 +380,10 @@ fn hunt_checker<'a>(config: &HuntConfig) -> ReadinessChecker<HuntPreflight<'a>> 
                     let switch = sync_enabled(ctx.config)
                         && decode_target(&ctx.config.target)
                             .is_ok_and(|target| has_body_filters(&target));
-                    script.missing_advance_input(transition, switch).map(|name| {
-                        if name == SWITCH_LOCAL {
-                            format!("过帧脚本须声明整数开关 {SWITCH_LOCAL}")
-                        } else {
-                            format!("过帧脚本须在主流程中声明一次可注入的整数参数 {ADVANCE_PARAMETER}")
-                        }
-                    }).or_else(|| script.missing_ocr(ctx.devices.ocr_ready))
+                    script
+                        .missing_advance_input(transition, switch)
+                        .map(str::to_owned)
+                        .or_else(|| script.missing_ocr(ctx.devices.ocr_ready))
                 }
             };
             check_item(

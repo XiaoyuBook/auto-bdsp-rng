@@ -12,7 +12,7 @@ use arbiter::{
 };
 use bdsp_actions::{
     blink::{BlinkCaptureConfig, BlinkEntryMode, EyeTemplate},
-    controller_port::{ControllerPort, HatDir, MockEasyConTransport, SwitchButton},
+    controller_port::{ControllerPort, HatDir, MockEasyConTransport},
     video_hub::{
         CaptureSource, FrameHub, LatestFrameHub, RawFrame, VideoError,
         synthetic::{Fault, SyntheticSource},
@@ -322,40 +322,30 @@ fn advance_integer_declarations_match_the_executed_controller_inputs() {
     }))
     .unwrap();
     let template = template();
+    // SPEC-05：下标和分母即使在运行时有效，计算式也不能用于自动推进量声明。
+    let expressions = [
+        "$基准 = 0x10\n_目标帧数 = ($基准 + 1) * 2 # 初始值\nA _目标帧数",
+        "$前 = ['错']\n$后 = [7]\n$表 = $前 + $后\n_目标帧数 = $表[1]\nA _目标帧数",
+        "$参数 = 1\nIF 0\n$参数 = 0\nENDIF\n_目标帧数 = 10 / $参数\nA _目标帧数",
+        "$参数 = 0\nIF 0\n$参数 = 1\nENDIF\n_目标帧数 = [8][$参数]\nA _目标帧数",
+        "IF 1\n$参数 = 1\nELSE\n$参数 = 0\nENDIF\n_目标帧数 = 10 / $参数\nA _目标帧数",
+    ];
     // SPEC-05：每个脚本独立冻结，分别用预留量、预留量加一页及两页验证真正发出的方向键。
-    for (text, reserve, extra_hats) in [
-        (include_str!("../../../script/神奥图鉴过帧.txt"), 400, 0),
-        (include_str!("../../../script/bdsp过帧.txt"), 300, 1),
-        (include_str!("../../../script/bdsp过帧(优化）.txt"), 300, 2),
+    let bundled = [
+        (include_str!("../../../script/神奥图鉴过帧.txt"), (400, 0)),
+        (include_str!("../../../script/bdsp过帧.txt"), (300, 1)),
         (
-            "$基准 = 0x10\n_目标帧数 = ($基准 + 1) * 2 # 初始值\nA _目标帧数",
-            100,
-            0,
+            include_str!("../../../script/bdsp过帧(优化）.txt"),
+            (300, 2),
         ),
-        // SPEC-05：取拼接后第二个整数，与首元素的字符串类型无关。分别检查注入后的 A 持续时间。
-        (
-            "$前 = ['错']\n$后 = [7]\n$表 = $前 + $后\n_目标帧数 = $表[1]\nA _目标帧数",
-            100,
-            0,
-        ),
-        // SPEC-05：合法分母与下标不能被死分支改坏。用接管后的实际按住时长确认覆盖成功。
-        (
-            "$参数 = 1\nIF 0\n$参数 = 0\nENDIF\n_目标帧数 = 10 / $参数\nA _目标帧数",
-            100,
-            0,
-        ),
-        (
-            "$参数 = 0\nIF 0\n$参数 = 1\nENDIF\n_目标帧数 = [8][$参数]\nA _目标帧数",
-            100,
-            0,
-        ),
-        (
-            "IF 1\n$参数 = 1\nELSE\n$参数 = 0\nENDIF\n_目标帧数 = 10 / $参数\nA _目标帧数",
-            100,
-            0,
-        ),
-    ] {
-        let advance = script(text);
+    ];
+    for (text, expected) in expressions
+        .map(|text| (text, None))
+        .into_iter()
+        .chain(bundled.map(|(text, hats)| (text, Some(hats))))
+    {
+        let bundle = ScriptBundle::standalone("过帧.ecs", text);
+        let advance = FrozenScript::compile_for_slot(&bundle, "advance").unwrap();
         let scripts = FrozenScripts::from([
             ("advance".into(), advance.clone()),
             ("shiny".into(), script("A 1")),
@@ -378,6 +368,14 @@ fn advance_integer_declarations_match_the_executed_controller_inputs() {
         };
         let slot = AutomationRunSlot::default();
         let admission = prepare_hunt(&checks, &slot, StopPlan::default());
+        let Some((reserve, extra_hats)) = expected else {
+            assert!(admission.admission.is_err(), "{text}");
+            assert!(admission.items.iter().any(|item| item.id == "advance"
+                && item.status == ReadinessCheckStatus::Missing
+                && item.why.contains("_目标帧数")));
+            assert!(transport.reports().is_empty());
+            continue;
+        };
         let permit = admission
             .admission
             .unwrap_or_else(|_| panic!("{:?}", admission.items));
@@ -399,26 +397,20 @@ fn advance_integer_declarations_match_the_executed_controller_inputs() {
         for pages in [0, 1, 2] {
             let frames = reserve + pages * 180;
             let before = transport.reports().len();
-            let start = now.now_ms();
             advance
                 .run_with_parameters(&ctx, [("_目标帧数".into(), ScriptValue::Int(frames))])
                 .unwrap();
             let reports = transport.reports();
             let sent = &reports[before..];
-            if reserve == 100 {
-                assert_eq!(now.now_ms() - start, frames as u64);
-                assert!(sent.iter().any(|r| r.buttons == [SwitchButton::A]));
-            } else {
-                let hats = sent
-                    .iter()
-                    .filter(|r| matches!(r.hat, HatDir::Right | HatDir::Left))
-                    .count();
-                assert_eq!(
-                    hats,
-                    pages as usize + extra_hats,
-                    "预留 {reserve}，注入 {frames}"
-                );
-            }
+            let hats = sent
+                .iter()
+                .filter(|r| matches!(r.hat, HatDir::Right | HatDir::Left))
+                .count();
+            assert_eq!(
+                hats,
+                pages as usize + extra_hats,
+                "预留 {reserve}，注入 {frames}"
+            );
         }
         ctx.abort_run(StopCode::UserStopped);
     }
@@ -530,6 +522,10 @@ fn spec31_flash_header_is_only_a_deadline_in_the_shiny_slot() {
         ("# _闪帧 = 10\nA 1", None),
         ("_闪帧 = 0\nA 1", Some(0)),
         ("_闪帧 = +10 # 帧\nIF _闪帧 == 10\nA 1\nENDIF", Some(10)),
+        (
+            "FUNC 先\n_闪帧 = + 005\nENDFUNC\nFUNC 后\n_闪帧 = 6\nENDFUNC",
+            Some(5),
+        ),
         ("_闪帧 = 1000000\nA 1", Some(1_000_000)),
     ] {
         let bundle = ScriptBundle::standalone("两用.ecs", body);
@@ -539,6 +535,25 @@ fn spec31_flash_header_is_only_a_deadline_in_the_shiny_slot() {
             assert_eq!(frozen.declared_flash_frames, frames);
             assert_eq!(frozen.script_wait_frames, frames.unwrap_or_default());
         }
+    }
+    // SPEC-14/31：撞闪槽按首个物理写入取值。普通槽的根作用域同名只读参数仍受类型检查。
+    let text = "FUNC 先\n_闪帧 = + 005\nENDFUNC\n_闪帧 = 6";
+    let bundle = ScriptBundle::standalone("两用.ecs", text);
+    assert_eq!(
+        FrozenScript::compile(&bundle)
+            .unwrap()
+            .declared_flash_frames,
+        Some(5)
+    );
+    for slot in ["naming", "advance"] {
+        let error = FrozenScript::compile_for_slot(&bundle, slot).unwrap_err();
+        assert!(error.message.contains("两用.ecs:2: 变量 _闪帧 是只读的"));
+    }
+    for rhs in ["=-1", "=1000001", "=0x10", "=60+1", "+=1", "=$变量"] {
+        let text = format!("_闪帧=60\nFUNC 后写\n_闪帧{rhs}\nENDFUNC");
+        let bundle = ScriptBundle::standalone("等待.ecs", text);
+        let issue = FrozenScript::compile_for_slot(&bundle, "shiny").unwrap_err();
+        assert!(issue.message.contains("等待.ecs:3: _闪帧"), "{issue:?}");
     }
 }
 
@@ -626,13 +641,12 @@ fn spec05_integer_action_arguments_are_checked_inside_expressions() {
 }
 
 #[test]
-fn spec09_teleport_keeps_rhs_effects_while_advance_replaces_the_expression() {
-    // SPEC-05/09：只有过帧量一定替换整个右值。撞闪的瞬移槽按运行期参数覆盖，
-    // 未启用游走时同名量是普通变量，原表达式中的 CALL 仍会执行。
-    for (slot, name, index) in [
-        ("shiny", "_瞬移精灵槽位", 1),
-        ("naming", "_目标帧数", 1),
-        ("advance", "_目标帧数", 0),
+fn spec09_ordinary_rhs_effects_remain_visible_to_action_type_checks() {
+    // SPEC-05/09：通用检查按原文保留调用对下标的影响，只有自动注入的准入另要求固定数字。
+    for (slot, name) in [
+        ("shiny", "_瞬移精灵槽位"),
+        ("naming", "_目标帧数"),
+        ("advance", "_目标帧数"),
     ] {
         for (table, good) in [("[37]+[true]", 0), ("[true]+[37]", 1)] {
             let text = format!(
@@ -640,7 +654,7 @@ fn spec09_teleport_keeps_rhs_effects_while_advance_replaces_the_expression() {
             );
             let bundle = ScriptBundle::standalone("分槽.ecs", &text);
             let checked = FrozenScript::compile_for_slot(&bundle, slot);
-            if index == good {
+            if good == 1 {
                 checked.unwrap_or_else(|e| panic!("{slot} {text} {e:?}"));
             } else {
                 let issue = checked.unwrap_err();

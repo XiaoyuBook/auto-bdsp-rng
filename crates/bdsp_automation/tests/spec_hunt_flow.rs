@@ -115,6 +115,114 @@ fn compile(name: &str, text: &str) -> FrozenScript {
 }
 
 #[test]
+fn spec05_readonly_inputs_have_one_entry_declaration() {
+    // SPEC-05/09/30：只读名跨入口与库共享。物理写入次数与位置决定准入，互斥分支也会占用同名参数。
+    let config = HuntConfig::normalize(json!({
+        "target":{"species":481,"groups":[{}]}, "syncMode":"sync","syncNature":NATURES[0]
+    }))
+    .unwrap();
+    for (slot, name) in [("advance", "_目标帧数"), ("shiny", "_瞬移精灵槽位")] {
+        let check_entry = |body: &str, library: &str, accepted: bool| {
+            let text = format!("IMPORT '库.ecs'\n$局部=1\n{body}\nA 1");
+            let mut bundle = ScriptBundle::standalone("入口.ecs", &text);
+            bundle.libraries.push((
+                "lib/库.ecs".into(),
+                ScriptBundle::standalone("库.ecs", library).main,
+            ));
+            let script = FrozenScript::compile_for_slot(&bundle, slot).unwrap();
+            let scripts = FrozenScripts::from([(slot.into(), script)]);
+            let expected = if accepted {
+                ReadinessCheckStatus::Ok
+            } else {
+                ReadinessCheckStatus::Missing
+            };
+            assert_eq!(
+                check(&config, &scripts, slot),
+                Some(expected),
+                "{text} {library}"
+            );
+        };
+        for count in 0..=3 {
+            let body = format!("  {name}=+ 001 # 默认值\n").repeat(count);
+            check_entry(&body, "FUNC 空\nENDFUNC", count == 1);
+            check_entry(&body, &format!("FUNC 库内\n{name}=1\nENDFUNC"), false);
+        }
+        for rhs in ["- 2147483648", "0", "+ 001", "+2147483647"] {
+            check_entry(&format!("{name}={rhs}"), "FUNC 空\nENDFUNC", true);
+        }
+        for guard in ["0", "1", "1 OR 0", "$局部"] {
+            check_entry(
+                &format!("IF {guard}\n{name}=1\nELSE\n{name}=2\nENDIF"),
+                "FUNC 空\nENDFUNC",
+                false,
+            );
+            check_entry(
+                &format!("{name}=1\nIF {guard}\n{name}=2\nENDIF"),
+                "FUNC 空\nENDFUNC",
+                false,
+            );
+        }
+    }
+}
+
+#[test]
+fn spec09_inactive_inputs_do_not_block_unrelated_modes() {
+    // SPEC-05/09：关闭同步、全范围体型和过场预留为零时，对应开关可作为普通 ECS 表达式执行。
+    let shiny = compile(
+        "撞闪.ecs",
+        "FUNC 槽位: INT\nB 1\nRETURN 1\nENDFUNC\n_瞬移精灵槽位=槽位()",
+    );
+    for (suffix, bad_switch, bad_underground) in [
+        ("$精灵切换开关=0+2", true, false),
+        ("FUNC 补帧\n$地下过帧=-1+5\nENDFUNC", false, true),
+        ("$精灵切换开关=+ 0\n$地下过帧=+ 001", false, false),
+    ] {
+        let text = format!("_目标帧数=10\n$精灵切换开关=0\n{suffix}");
+        let bundle = ScriptBundle::standalone("过帧.ecs", text);
+        let scripts = FrozenScripts::from([
+            (
+                "advance".into(),
+                FrozenScript::compile_for_slot(&bundle, "advance").unwrap(),
+            ),
+            ("shiny".into(), shiny.clone()),
+        ]);
+        for mode in ["off", "sync", "noSync"] {
+            for species in [481, 488, 483] {
+                for height in [254, 255] {
+                    for reserve in [0, 10] {
+                        let config = HuntConfig::normalize(json!({
+                            "target":{"species":species,"groups":[{"height":[0,height]}]},
+                            "syncMode":mode,"syncNature":NATURES[0],
+                            "transitionReserve":reserve,"scripts":{"transition":"过场.ecs"}
+                        }))
+                        .unwrap();
+                        let switch = mode != "off" && height < 255;
+                        for (slot, blocked) in [
+                            (
+                                "advance",
+                                bad_switch && switch || bad_underground && reserve > 0,
+                            ),
+                            ("shiny", mode != "off" && species != 483),
+                        ] {
+                            let expected = if blocked {
+                                ReadinessCheckStatus::Missing
+                            } else {
+                                ReadinessCheckStatus::Ok
+                            };
+                            assert_eq!(
+                                check(&config, &scripts, slot),
+                                Some(expected),
+                                "{mode} {species} {height} {reserve}: {suffix} {slot}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn spec09_preflight_checks_only_the_parameters_each_sync_mode_uses() {
     for (mode, enabled) in [("off", false), ("sync", true), ("noSync", true)] {
         for species in [481, 488, 483] {

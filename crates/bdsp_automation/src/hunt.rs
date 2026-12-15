@@ -55,7 +55,7 @@ use crate::{
         SearchSnapshotWire, WorkflowEvent, WorkflowFailure,
     },
     preflight::{decode_target, has_body_filters, needs_transition_advance, uses_teleport_slot},
-    scripts::{FrozenScript, FrozenScripts, TELEPORT_PARAMETER},
+    scripts::{FrozenScript, FrozenScripts},
     starter::{Judgment, ManagedRecipe},
 };
 
@@ -336,11 +336,9 @@ impl HuntRunFrozen {
         let sync_lead = match config.sync_mode.as_str() {
             "sync" | "noSync" if !matches!(recipe, HuntRecipe::Managed(_)) => {
                 if uses_teleport_slot(config.target.species)
-                    && !prepared.scripts["shiny"].has_integer_teleport_parameter
+                    && let Some(issue) = prepared.scripts["shiny"].teleport_issue()
                 {
-                    return Err(WorkflowFailure::script(format!(
-                        "撞闪脚本须声明固定整数参数 {TELEPORT_PARAMETER}"
-                    )));
+                    return Err(WorkflowFailure::script(issue));
                 }
                 Some(Lead::Synchronize(
                     lexicon_index(&NATURES, &config.sync_nature)
@@ -1296,10 +1294,9 @@ impl HuntRound<'_, '_, '_> {
         switch_lead: bool,
     ) -> Result<AdvanceRecovery, WorkflowFailure> {
         let script = self.get_script("advance")?;
-        // SPEC-05/09：同一份冻结脚本可跨轮复用。切换会跳过唯一声明时必须在控制器接管前拒绝，
-        // 保留实际队首，不能把解释器正常退出误当成切换成功。
-        if let Some(name) = script.missing_advance_input(passed, switch_lead) {
-            return Err(WorkflowFailure::script(format!("过帧脚本无法注入 {name}")));
+        // SPEC-05/09：跨轮复用冻结脚本时按本段所需开关复核，缺声明须在控制器接管前拒绝。
+        if let Some(issue) = script.missing_advance_input(passed, switch_lead) {
+            return Err(WorkflowFailure::script(issue));
         }
         let recovery = advance_and_plan(
             script,
@@ -3662,12 +3659,15 @@ mod tests {
     }
 
     #[test]
-    fn spec05_advance_replaces_the_default_expression_before_it_can_send_input() {
-        // SPEC-05/09：原版先替换 _目标帧数 再执行。旧右值不能多按 B，也不能因切换开关
-        // 由 0 变 1 才越界。两种情况下真正的推进副本都只能按 A，按住时长等于注入值。
-        for initial in [
-            "FUNC 初始帧: INT\nB 1\nRETURN 10\nENDFUNC\n_目标帧数 = 初始帧()",
-            "_目标帧数 = [5][$精灵切换开关]",
+    fn spec05_expressions_block_automatic_advance_but_keep_ordinary_rhs_effects() {
+        // SPEC-05/09：自动过帧在首键前拦截调用及可变下标。普通参数覆盖仍先执行初值，
+        // 函数内 B 持续 1 ms，随后才按覆盖的时长发送 A。
+        for (initial, calls_function) in [
+            (
+                "FUNC 初始帧: INT\nB 1\nRETURN 10\nENDFUNC\n_目标帧数 = 初始帧()",
+                true,
+            ),
+            ("_目标帧数 = [5][$精灵切换开关]", false),
         ] {
             let h = Harness::new();
             let sleep = |duration, _: &arbiter::CancelToken| {
@@ -3675,29 +3675,42 @@ mod tests {
             };
             let ctx = h.context(&sleep);
             let text = format!("$精灵切换开关 = 0\n{initial}\nA _目标帧数");
-            let script =
-                FrozenScript::compile(&ScriptBundle::standalone("副本.ecs", &text)).unwrap();
-            assert_eq!(script.missing_advance_input(false, true), None);
-            for (frames, switch) in [(17, true), (37, false)] {
+            let bundle = ScriptBundle::standalone("副本.ecs", &text);
+            let script = FrozenScript::compile_for_slot(&bundle, "advance").unwrap();
+            for switch in [false, true] {
+                let issue = script.missing_advance_input(false, switch).unwrap();
+                assert!(issue.contains("_目标帧数") && issue.contains("固定十进制整数"));
+            }
+            assert!(h.transport.reports().is_empty());
+            for frames in [17, 37] {
                 let fence = h.transport.reports().len();
                 let start = h.now.now_ms();
                 script
-                    .run_hunt_advance(&ctx, frames, false, switch)
+                    .run_with_parameters(
+                        &ctx,
+                        [("_目标帧数".into(), ecs_runtime::ScriptValue::Int(frames))],
+                    )
                     .unwrap();
                 let presses: Vec<_> = h.transport.reports()[fence..]
                     .iter()
                     .flat_map(|report| report.buttons.iter().copied())
                     .collect();
-                assert_eq!(presses, [SwitchButton::A], "{initial}");
-                assert_eq!(h.now.now_ms() - start, frames as u64);
+                if calls_function {
+                    assert_eq!(presses, [SwitchButton::B, SwitchButton::A], "{initial}");
+                } else {
+                    assert_eq!(presses, [SwitchButton::A], "{initial}");
+                }
+                assert_eq!(
+                    h.now.now_ms() - start,
+                    frames as u64 + u64::from(calls_function)
+                );
             }
         }
     }
 
     #[test]
     fn spec05_loop_declaration_drives_one_real_advance_press() {
-        // SPEC-05：原版对这些入口注入 37 时均只按 A 37 ms。必须用自动副本和模拟报文验证，
-        // 不能只看编辑器的形参或预检返回成功。条件内的参数在同一分支中读取。
+        // SPEC-05：把唯一数字声明前移，保留循环与按键的相对位置。注入后只能按一次 A 37 ms。
         for text in [
             "FOR 2\n_目标帧数=10\nA _目标帧数\nBREAK\nNEXT",
             "WHILE 1\n_目标帧数=10\nBREAK\nEND\nA _目标帧数",
@@ -3713,8 +3726,16 @@ mod tests {
                 h.now.advance_by(duration);
             };
             let ctx = h.context(&sleep);
-            let script =
-                FrozenScript::compile(&ScriptBundle::standalone("循环.ecs", text)).unwrap();
+            let compile = |source: &str| {
+                let bundle = ScriptBundle::standalone("循环.ecs", source);
+                FrozenScript::compile_for_slot(&bundle, "advance").unwrap()
+            };
+            let original = compile(text);
+            let issue = original.missing_advance_input(false, false).unwrap();
+            assert!(issue.contains("主流程最外层"));
+            assert!(h.transport.reports().is_empty());
+            let body = text.replace("_目标帧数=10\n", "");
+            let script = compile(&format!("_目标帧数=10\n{body}"));
             assert_eq!(script.missing_advance_input(false, false), None, "{text}");
             let start = h.now.now_ms();
             script.run_hunt_advance(&ctx, 37, false, false).unwrap();
@@ -3761,8 +3782,46 @@ mod tests {
     }
 
     #[test]
+    fn spec09_condition_error_cannot_commit_the_lead() {
+        // SPEC-05/09：两处开关都是固定整数。条件除零只能产生接管归中，不能按 A 或翻转队首。
+        let text = "_目标帧数=10\n$精灵切换开关=0\nIF 1/0\n    $精灵切换开关=0\nENDIF\nA _目标帧数";
+        for active in [false, true] {
+            let h = Harness::new();
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                h.now.advance_by(duration);
+            };
+            let ctx = h.context(&sleep);
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Once,
+            );
+            let bundle = ScriptBundle::standalone("过帧.ecs", text);
+            let script = FrozenScript::compile_for_slot(&bundle, "advance").unwrap();
+            run.prepared.scripts.insert("advance".into(), script);
+            let provider = Provider::default();
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let mut round = start_search(&runner, &ctx, &key);
+            round.sync_active = active;
+            let error = round.advance(0, 37, 100, false, true).unwrap_err();
+            assert_eq!(round.sync_active, active);
+            assert_eq!(error.code, StopCode::ScriptError);
+            assert!(
+                error.message.contains("过帧.ecs:3:") && error.message.contains("除数不能为 0"),
+                "{error:?} {:?}",
+                h.transport.reports()
+            );
+            assert_eq!(
+                h.transport.reports(),
+                [bdsp_actions::controller_port::SwitchReport::NEUTRAL]
+            );
+        }
+    }
+
+    #[test]
     fn spec05_and_09_every_entry_switch_write_matches_the_actual_lead() {
-        // SPEC-05/09：旧版在执行前改入口全文。局部开关可在分支、函数内重新赋值，
+        // SPEC-05/09：执行前覆盖入口全文。局部开关可在分支、函数内重新赋值，
         // 不能只翻转运行器里的队首，实际按键却仍走洞内或不换队首的分支。
         for setup in [
             "$精灵切换开关 = 0\n$地下过帧 = 1",
@@ -3774,6 +3833,8 @@ mod tests {
             "$精灵切换开关 = +0\n$地下过帧 = +1",
             "FOR 2\n$精灵切换开关 = +00\n$地下过帧 = +01\nNEXT",
             "FUNC 补帧\n$精灵切换开关 = + 0\n$地下过帧 = + 1\nENDFUNC\nCALL 补帧",
+            "FUNC 补帧\n    $精灵切换开关=+ 0\n    $地下过帧=+ 001\nENDFUNC\nCALL 补帧",
+            "FUNC 补帧\n$精灵切换开关=- 1\n$地下过帧=- 001\nENDFUNC\nCALL 补帧",
         ] {
             let h = Harness::new();
             let sleep = |duration, _: &arbiter::CancelToken| {
@@ -3786,10 +3847,13 @@ mod tests {
                 LoopMode::Once,
             );
             let text = format!(
-                "_目标帧数 = 1\n$精灵切换开关 = 0\n$地下过帧 = 1\n{setup}\nIF $精灵切换开关 == 1\nA 1\nELSE\nB 1\nENDIF\nIF $地下过帧 == 0\nX 1\nELSE\nY 1\nENDIF"
+                "_目标帧数=100\n$精灵切换开关=0\n$地下过帧=1\n{setup}\nIF $精灵切换开关 == 1\nA 1\nELSE\nB 1\nENDIF\nIF $地下过帧 == 0\nX 1\nELSE\nY 1\nENDIF"
             );
-            let script =
-                FrozenScript::compile(&ScriptBundle::standalone("切换.ecs", &text)).unwrap();
+            let script = FrozenScript::compile_for_slot(
+                &ScriptBundle::standalone("切换.ecs", &text),
+                "advance",
+            )
+            .unwrap();
             assert_eq!(script.missing_advance_input(true, true), None);
             run.prepared.scripts.insert("advance".into(), script);
             let provider = Provider::default();
@@ -3855,8 +3919,48 @@ mod tests {
     }
 
     #[test]
+    fn spec09_switch_expressions_block_only_the_enabled_override() {
+        // SPEC-05/09：仅改数字前缀会使后续计算覆盖开关。启用时须检查入口内的每一处写回。
+        for name in ["$精灵切换开关", "$地下过帧"] {
+            for write in [
+                "=0+2",
+                "=+0+2",
+                "=-1+5",
+                "+=1",
+                "=+0x1",
+                "=$局部",
+                "=2147483648",
+            ] {
+                let text = format!(
+                    "_目标帧数=10\n$精灵切换开关=0\n$地下过帧=1\n$局部=1\nFUNC 补帧\n{name}{write}\nENDFUNC"
+                );
+                let bundle = ScriptBundle::standalone("过帧.ecs", &text);
+                let script = FrozenScript::compile_for_slot(&bundle, "advance").unwrap();
+                for passed in [false, true] {
+                    for switch in [false, true] {
+                        let issue = script.missing_advance_input(passed, switch);
+                        let enabled = if name == "$地下过帧" {
+                            passed
+                        } else {
+                            switch
+                        };
+                        if enabled {
+                            assert!(
+                                issue.unwrap().contains(&format!("过帧.ecs:6: {name}")),
+                                "{text}"
+                            );
+                        } else {
+                            assert_eq!(issue, None, "{text}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn spec09_numeric_switches_preserve_imports_and_following_expressions() {
-        // SPEC-05/09/30：库内开关、字符串、右侧表达式和复合赋值不在原版数字替换范围内。
+        // SPEC-05/09/30：未启用的开关照常执行计算式。导入库同名单 $ 和字符串内容独立于入口。
         let h = Harness::new();
         let sleep = |duration, _: &arbiter::CancelToken| {
             h.now.advance_by(duration);
@@ -3874,40 +3978,69 @@ mod tests {
             "lib/库.ecs".into(),
             ScriptBundle::standalone("库.ecs", library).main,
         ));
-        let script = FrozenScript::compile(&bundle).unwrap();
-        script.run_hunt_advance(&ctx, 17, true, true).unwrap();
+        let script = FrozenScript::compile_for_slot(&bundle, "advance").unwrap();
+        let switch = script.missing_advance_input(false, true).unwrap();
+        let underground = script.missing_advance_input(true, false).unwrap();
+        assert!(switch.contains("$精灵切换开关"));
+        assert!(underground.contains("$地下过帧"));
+        assert_eq!(script.missing_advance_input(false, false), None);
+        script.run_hunt_advance(&ctx, 17, false, false).unwrap();
         let presses: Vec<_> = h
             .transport
             .reports()
             .iter()
             .flat_map(|report| report.buttons.iter().copied())
             .collect();
-        assert_eq!(
-            presses,
-            [
-                SwitchButton::A,
-                SwitchButton::B,
-                SwitchButton::X,
-                SwitchButton::Y
-            ]
-        );
+        assert_eq!(presses, [SwitchButton::B, SwitchButton::Y]);
         assert_eq!(bundle.main.text(), text);
         assert_eq!(bundle.libraries[0].1.text(), library);
+
+        let direct = "IMPORT '库.ecs'\n_目标帧数=10\n$精灵切换开关=0\n$地下过帧=1\n\
+            $注释='$精灵切换开关 = 0'\n$精灵切换开关=+ 0\n$地下过帧=- 1\n\
+            IF $精灵切换开关 == 1 AND $地下过帧 == 0 AND $注释 == '$精灵切换开关 = 0'\nA _目标帧数\nENDIF\nCALL 库内";
+        bundle.main = ScriptBundle::standalone("入口.ecs", direct).main;
+        let script = FrozenScript::compile_for_slot(&bundle, "advance").unwrap();
+        assert_eq!(script.missing_advance_input(true, true), None);
+        for (frames, inject) in [(17, false), (17, true), (37, true), (37, false)] {
+            let fence = h.transport.reports().len();
+            let start = h.now.now_ms();
+            script
+                .run_hunt_advance(&ctx, frames, inject, inject)
+                .unwrap();
+            let presses: Vec<_> = h.transport.reports()[fence..]
+                .iter()
+                .flat_map(|r| &r.buttons)
+                .copied()
+                .collect();
+            if inject {
+                assert_eq!(presses, [SwitchButton::A, SwitchButton::B]);
+                assert_eq!(h.now.now_ms() - start, frames as u64 + 1);
+            } else {
+                assert_eq!(presses, [SwitchButton::B]);
+                assert_eq!(h.now.now_ms() - start, 1);
+            }
+            assert_eq!(bundle.main.text(), direct);
+            assert_eq!(bundle.libraries[0].1.text(), library);
+        }
     }
 
     #[test]
     fn spec09_switch_commits_only_on_success_and_does_not_leak() {
-        for (initial, passed, failure) in [
-            (false, false, 0),
-            (true, true, 0),
-            (false, true, 1),
-            (true, false, 2),
-        ] {
+        for (initial, passed, failure) in [false, true].into_iter().flat_map(|initial| {
+            [
+                (initial, initial, None),
+                (initial, !initial, Some(StopCode::ScriptError)),
+                (initial, !initial, Some(StopCode::UserStopped)),
+                (initial, initial, Some(StopCode::DeviceLost)),
+            ]
+        }) {
             let h = Harness::new();
             let sleep = |duration, _: &arbiter::CancelToken| {
                 h.now.advance_by(duration);
-                if failure == 2 {
+                if failure == Some(StopCode::UserStopped) {
                     h.slot.request_stop(&h.permit, std::time::Instant::now());
+                } else if failure == Some(StopCode::DeviceLost) {
+                    h.controller.disconnect();
                 }
             };
             let ctx = h.context(&sleep);
@@ -3916,27 +4049,30 @@ mod tests {
                 ctx.expected_controller_gen,
                 LoopMode::Once,
             );
-            let script = if failure == 1 { "A -1" } else { "A 1" };
+            let script = if failure == Some(StopCode::ScriptError) {
+                "A -1"
+            } else {
+                "A 1"
+            };
             let body = format!(
                 "_目标帧数 = 0\n$精灵切换开关 = 0\n$地下过帧 = 1\nIF $精灵切换开关 == 1 AND _目标帧数 == 17 AND $地下过帧 == {}\n{script}\nELSE\nB 1\nENDIF",
                 i32::from(!passed)
             );
-            run.prepared.scripts.insert(
-                "advance".into(),
-                FrozenScript::compile(&ScriptBundle::standalone("切换.ecs", &body)).unwrap(),
-            );
+            let bundle = ScriptBundle::standalone("切换.ecs", &body);
+            let script = FrozenScript::compile_for_slot(&bundle, "advance").unwrap();
+            run.prepared.scripts.insert("advance".into(), script);
             let provider = Provider::default();
             let runner = HuntRunner::new(run, &provider);
             let key = RoundKey::new(ctx.permit.run_id(), 1);
             let mut round = start_search(&runner, &ctx, &key);
             round.sync_active = initial;
             let result = round.advance(0, 17, 100, passed, true);
-            if failure == 0 {
+            if let Some(code) = failure {
+                assert_eq!(result.unwrap_err().code, code);
+                assert_eq!(round.sync_active, initial);
+            } else {
                 assert_eq!(result.unwrap(), AdvanceRecovery::Relocate { hint: 17 });
                 assert_ne!(round.sync_active, initial);
-            } else {
-                assert!(result.is_err(), "{failure}");
-                assert_eq!(round.sync_active, initial);
             }
             // SPEC-09: 即使前次中途失败，新执行实例仍读取冻结的开关默认值。
             let fresh = Harness::new();
@@ -3990,6 +4126,73 @@ mod tests {
                 })
                 .count();
             assert_eq!(hats, expected_page_turns + 1, "{frames}");
+        }
+    }
+
+    #[test]
+    fn spec31_flash_boundaries_and_all_entry_writes() {
+        // SPEC-31：缺省和显式零在余量为零时有不同结论。正值只在 6..F 内缩短一帧。
+        for declared in [
+            None,
+            Some(0_u64),
+            Some(1),
+            Some(5),
+            Some(6),
+            Some(7),
+            Some(60),
+            Some(1_000_000),
+        ] {
+            let frames = declared.unwrap_or_default();
+            for remaining in [0, 1, 5, 6, frames.saturating_sub(1), frames, frames + 1] {
+                let expected = if declared.is_none() || frames > 0 && remaining > frames {
+                    FinalTiming::Wait
+                } else if remaining == 0 || remaining < frames && remaining < 6 {
+                    FinalTiming::Missed
+                } else if remaining < frames {
+                    FinalTiming::Adjust((remaining - 1) as i32)
+                } else {
+                    FinalTiming::Calibrate
+                };
+                assert_eq!(
+                    final_timing(remaining, declared),
+                    expected,
+                    "{declared:?} {remaining}"
+                );
+            }
+        }
+
+        // SPEC-31/30：入口函数各自的等待都要缩短，库内普通表达式及下次执行使用各自原值。
+        let text = "IMPORT '库.ecs'\nFUNC 第一段\n_闪帧=+ 060\nA _闪帧\nENDFUNC\n\
+            FUNC 第二段\nIF 1\n_闪帧=7\nB _闪帧\nENDIF\nENDFUNC\nCALL 第一段\nCALL 第二段\nCALL 库内";
+        let library = "FUNC 库内\n_闪帧=2+1\nX _闪帧\nENDFUNC";
+        let mut bundle = ScriptBundle::standalone("撞闪.ecs", text);
+        bundle.libraries.push((
+            "lib/库.ecs".into(),
+            ScriptBundle::standalone("库.ecs", library).main,
+        ));
+        let frozen = FrozenScript::compile_for_slot(&bundle, "shiny").unwrap();
+        assert_eq!(frozen.declared_flash_frames, Some(60));
+        let h = Harness::new();
+        let sleep = |duration, _: &arbiter::CancelToken| {
+            h.now.advance_by(duration);
+        };
+        let ctx = h.context(&sleep);
+        for (adjust, elapsed) in [(None, 70), (Some(8), 19), (Some(5), 13), (None, 70)] {
+            let start = h.now.now_ms();
+            let fence = h.transport.reports().len();
+            let stop_hit = ctx.permit.cancel_token();
+            frozen
+                .run_hunt_hit(&ctx, None, None, None, (None, adjust), &stop_hit)
+                .unwrap();
+            assert_eq!(h.now.now_ms() - start, elapsed);
+            let presses: Vec<_> = h.transport.reports()[fence..]
+                .iter()
+                .flat_map(|r| &r.buttons)
+                .copied()
+                .collect();
+            assert_eq!(presses, [SwitchButton::A, SwitchButton::B, SwitchButton::X]);
+            assert_eq!(bundle.main.text(), text);
+            assert_eq!(bundle.libraries[0].1.text(), library);
         }
     }
 
@@ -4235,6 +4438,33 @@ mod tests {
             Some(true),
             true,
         )
+    }
+
+    #[test]
+    fn spec09_teleport_expression_runs_only_as_an_ordinary_parameter() {
+        // SPEC-09：游走同步启用时函数型初值无法注入。关闭同步时仍先按 B，接着按函数结果等待。
+        let text = "FUNC 槽位: INT\nB 1\nRETURN 2\nENDFUNC\n_瞬移精灵槽位=槽位()\nA _瞬移精灵槽位";
+        let bundle = ScriptBundle::standalone("撞闪.ecs", text);
+        let script = FrozenScript::compile_for_slot(&bundle, "shiny").unwrap();
+        let issue = script.teleport_issue().unwrap();
+        assert!(issue.contains("撞闪.ecs:5: _瞬移精灵槽位"));
+        let h = Harness::new();
+        let sleep = |duration, _: &arbiter::CancelToken| {
+            h.now.advance_by(duration);
+        };
+        let ctx = h.context(&sleep);
+        let stop_hit = ctx.permit.cancel_token();
+        script
+            .run_hunt_hit(&ctx, None, None, None, (None, None), &stop_hit)
+            .unwrap();
+        let presses: Vec<_> = h
+            .transport
+            .reports()
+            .into_iter()
+            .flat_map(|r| r.buttons)
+            .collect();
+        assert_eq!(presses, [SwitchButton::B, SwitchButton::A]);
+        assert_eq!(h.now.now_ms(), 3);
     }
 
     #[test]
@@ -8386,8 +8616,11 @@ mod tests {
                     LoopMode::Once,
                 );
                 let body = "_目标帧数=100\n$$允许=1\nFUNC 准备\nIF _目标帧数 < 50\n$$允许=0\nENDIF\nENDFUNC\nCALL 准备\nIF $$允许\n$精灵切换开关=0\nENDIF\nIF $精灵切换开关\nA _目标帧数\nENDIF\nB 1";
-                let script =
-                    FrozenScript::compile(&ScriptBundle::standalone("切换.ecs", body)).unwrap();
+                let script = FrozenScript::compile_for_slot(
+                    &ScriptBundle::standalone("切换.ecs", body),
+                    "advance",
+                )
+                .unwrap();
                 assert_eq!(script.missing_advance_input(false, false), None);
                 run.prepared
                     .scripts
@@ -8704,7 +8937,7 @@ mod tests {
             }
             let frozen = FrozenScript::compile_for_slot(&bundle, slot).unwrap();
             assert_eq!(frozen.declared_flash_frames, flash, "{name}");
-            assert_eq!(frozen.has_integer_teleport_parameter, roamer, "{name}");
+            assert_eq!(frozen.teleport_issue().is_none(), roamer, "{name}");
             let h = Harness::new();
             let sleep = |duration, _: &arbiter::CancelToken| {
                 h.now.advance_by(duration);

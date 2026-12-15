@@ -60,13 +60,15 @@
 
 ## AUT.5：冻结的脚本按次复制，注入值覆盖入口全文
 
-**适用**：向冻结脚本注入本次推进量、撞闪帧数、换队首或地下过帧变量；新增注入参数；改脚本运行时的参数覆盖语义。
-**防止**：`G09a`、`AN05b`、`X20`
+**适用**：向冻结脚本注入本次推进量、换队首、地下过帧、瞬移槽位或撞闪帧数，新增注入参数或改脚本运行时的参数覆盖语义。
+**防止**：`G09a`、`AN05b`、`X20`、`X34a`、`X34b`、`X37`、`X44a`、`X70a`、`X70b`
 **评审时问**：
+- 是否只对本次模式需要的参数检查固定整数、最外层位置、只读名称冲突及允许的重复写回？预检、换轮筛选与执行复核是否共用冻结结果？
 - 注入是否只改本次执行的副本，原脚本、导入库和下一次执行仍使用冻结时的原值？
-- 注入是否覆盖入口全文中的同名赋值，包括函数内部和后续分支里的写回，而不只是主调用帧的首个初值？
+- 是否整条替换入口所有同名直接赋值的右值，包括函数、循环和分支中带正负号的写回？普通参数覆盖是否仍先求原式？
 - 注入是否在首键准备复核之前完成，不占用下一次候选的时钟？
+- 正常结束时是否复核本次必需的入口赋值？漏执行、报错、取消或设备丢失时能否保留实际队首？
 
-**验证**：脚本在函数内和分支中重复赋值同名变量，断言执行时取注入值，且下一次执行仍取默认值、原文件不变。
-**依据**：R.1、`SPEC-05`、`SPEC-09`、`SPEC-31`
-**现有回归**：[`one_frozen_advance_script_gets_current_frames_and_selects_the_recovery_route`](../../crates/bdsp_automation/src/hunt.rs)、[`spec05_advance_clears_legacy_underground_variable_for_each_post_transition_segment`](../../crates/bdsp_automation/src/hunt.rs)、[`spec31_adjusts_flash_in_the_entry_function_before_home`](../../crates/core_scenarios/tests/advance_parameters.rs)
+**验证**：非法声明经网关预检和启动均拒绝且零报文。交替执行默认、注入和再次默认的副本，核对时钟、实发按键、归中、队首与源文件。隔离运行跳过声明的副本，验证完成时复核。
+**依据**：R.1、R.3、R.5、`SPEC-05`、`SPEC-09`、`SPEC-31`
+**现有回归**：[`spec05_preflight_and_start_agree_with_zero_reports`](../../crates/core_scenarios/tests/advance_parameters.rs)、[`one_frozen_advance_script_gets_current_frames_and_selects_the_recovery_route`](../../crates/bdsp_automation/src/hunt.rs)、[`spec05_advance_clears_legacy_underground_variable_for_each_post_transition_segment`](../../crates/bdsp_automation/src/hunt.rs)、[`spec05_and_09_every_entry_switch_write_matches_the_actual_lead`](../../crates/bdsp_automation/src/hunt.rs)、[`spec05_and_09_skipped_task_inputs_cannot_finish_as_success`](../../crates/bdsp_automation/src/hunt.rs)、[`spec31_adjusts_flash_in_the_entry_function_before_home`](../../crates/core_scenarios/tests/advance_parameters.rs)

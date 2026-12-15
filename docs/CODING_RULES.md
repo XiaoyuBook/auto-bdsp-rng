@@ -154,7 +154,7 @@ R.7 的“文字标签行号链接”由 `scripts/verify-docs.mjs` 检查。存�
 
 ### 示例
 
-追踪表写作：属性 [`spec02_and_05_split_at_reserve_and_keep_advancing_until_wait`](../crates/bdsp_automation/src/hunt.rs#L3565)。这一行本身也受门禁检查。
+追踪表写作：属性 [`spec02_and_05_split_at_reserve_and_keep_advancing_until_wait`](../crates/bdsp_automation/src/hunt.rs#L3562)。这一行本身也受门禁检查。
 
 链接文字是函数、类型、常量或测试名，门禁检查它出现在目标行上下两行内。指向 Markdown 的链接用标题锚点。
 

@@ -5,7 +5,192 @@
 mod replay;
 
 use replay::{Replay, full_hunt_config};
-use serde_json::json;
+use serde_json::{Value, json};
+
+// SPEC-05/09/31：网关冻结失败时原因在 detail，按模式检查出的声明问题在 why。
+// 两个入口须指向同一槽和同一处错误，拒绝期间不能接管手柄或发测种键。
+#[track_caller]
+fn assert_script_blocked(replay: &Replay, config: &Value, slot: &str, reason: &str) {
+    let before = replay.reports();
+    let payload = json!({"config":config});
+    let checks = replay.request("hunt.preflight", payload.clone());
+    let item = checks["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == slot)
+        .unwrap();
+    assert_eq!(item["status"], "missing", "{item}");
+    let detail = item.get("detail").unwrap_or(&item["why"]).as_str().unwrap();
+    assert!(detail.contains(reason), "{detail}，期望含 {reason}");
+    let error = replay.core.request("hunt.start", payload).unwrap_err();
+    assert_eq!(error.code.as_deref(), Some("PREFLIGHT_BLOCKED"));
+    assert!(error.message.contains(detail), "{error:?}");
+    let label = if slot == "advance" {
+        "过帧脚本"
+    } else {
+        "撞闪脚本"
+    };
+    assert_eq!(item["label"], label);
+    assert!(error.message.contains(label));
+    assert_eq!(replay.reports(), before);
+}
+
+#[test]
+fn spec05_and_09_condition_error_stops_before_the_switch_key() {
+    use controller_port::{
+        SwitchButton::{L, Zl},
+        SwitchReport,
+    };
+
+    // SPEC-05/09：两个开关写入都是直接数字，普通 IF 的除法在真正换队首时执行。
+    // 该组黄金行从非同步表切到同步表的 0，允许测种及保活，禁止发出过帧的 A。
+    let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
+    let text = "_目标帧数=10\n$精灵切换开关=0\nIF 1/0\n    $精灵切换开关=0\nENDIF\nA _目标帧数";
+    replay.request("scripts.save", json!({"path":"advance.txt","text":text}));
+    let config = full_hunt_config(json!({
+        "target":{"species":491,"groups":[{"natures":["冷静"],"height":[0,254]}]},
+        "seedConfigId":"config_hunt_replay.json","start":"script","range":250,"maxWait":500,
+        "syncMode":"noSync","syncNature":"固执","loop":{"kind":"once"},
+        "delay":{"strategy":"fixed","base":0,"nextEstimate":0,"window":5},"shinyThresholdSec":0,
+        "scripts":{"seed":"seed.txt","advance":"advance.txt","shiny":"shiny.txt"}
+    }));
+    let payload = json!({"config":config});
+    let checks = replay.request("hunt.preflight", payload.clone());
+    let item = checks["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "advance")
+        .unwrap();
+    assert_eq!(item["status"], "ok", "{item}");
+    replay.request("hunt.start", payload);
+    replay.release_after(0, |r| r.buttons == [Zl]);
+    replay.capture(1, &replay::corpus());
+    let lock = replay.event("target.locked", |_| true);
+    assert_eq!(lock["candidate"]["syncSource"], "sync", "{lock}");
+    assert_eq!(lock["candidate"]["adv"], 0, "{lock}");
+    let stop = replay.event("run.stopped", |_| true);
+    assert_eq!(stop["report"]["code"], "scriptError", "{stop}");
+    let detail = stop["report"]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("advance.txt:3:") && detail.contains("除数不能为 0"),
+        "{detail}"
+    );
+    let reports = replay.reports();
+    let keys: Vec<_> = reports.iter().flat_map(|r| &r.buttons).copied().collect();
+    assert_eq!(keys, [Zl, L, L, L]);
+    assert!(reports.len() > replay.capture_fence);
+    assert!(
+        reports[replay.capture_fence..]
+            .iter()
+            .all(|r| *r == SwitchReport::NEUTRAL)
+    );
+    replay.shutdown();
+}
+
+#[test]
+fn spec05_preflight_and_start_agree_with_zero_reports() {
+    let replay = Replay::new(|_, _, _| String::new(), |_| {});
+    let mut config = full_hunt_config(json!({
+        "target":{"species":481,"groups":[{"height":[1,255]}]},
+        "seedConfigId":"config_hunt_replay.json","start":"script","range":60,
+        "syncMode":"sync","syncNature":"固执","shinyThresholdSec":0,
+        "scripts":{"seed":"seed.txt","advance":"advance.txt","shiny":"shiny.txt"}
+    }));
+    // SPEC-05/09：先编译原文。表达式即使能算出整数，脚本中带按键的调用也必须在测种前拦截。
+    let target = "_目标帧数=10\n$精灵切换开关=0";
+    let teleport = "_瞬移精灵槽位=1";
+    replay.request(
+        "scripts.save",
+        json!({"path":"lib/params.ecs","text":"FUNC 库内\n_目标帧数=1\n_瞬移精灵槽位=2\nENDFUNC"}),
+    );
+    for wait in [1, 60] {
+        config["maxWait"] = json!(wait);
+        replay.request("scripts.save", json!({"path":"shiny.txt","text":teleport}));
+        let text =
+            "FUNC 初始帧: INT\n    B 1\n    RETURN 10\nENDFUNC\n_目标帧数 = 初始帧()\nA _目标帧数";
+        replay.request("scripts.save", json!({"path":"advance.txt","text":text}));
+        for mode in ["off", "noSync", "sync"] {
+            config["syncMode"] = json!(mode);
+            assert_script_blocked(&replay, &config, "advance", "advance.txt:5:");
+        }
+        for (advance, reason) in [
+            ("$精灵切换开关=0", "_目标帧数 = 100"),
+            (
+                "IMPORT 'params.ecs'\n_目标帧数=10\n$精灵切换开关=0",
+                "params.ecs:2:",
+            ),
+            ("IF 1\n_目标帧数=10\nENDIF", "advance.txt:2:"),
+            (
+                "IF 1\n_目标帧数=10\nELSE\n_目标帧数=20\nENDIF",
+                "advance.txt:4:",
+            ),
+            ("_目标帧数=10\nIF 0\n_目标帧数=2\nENDIF", "advance.txt:3:"),
+            (
+                "_目标帧数=10\nFUNC 空\n_目标帧数=10\nENDFUNC",
+                "advance.txt:3:",
+            ),
+            ("_目标帧数=10\n$$精灵切换开关=0", "$精灵切换开关 = 0"),
+            (
+                "_目标帧数=10\n$精灵切换开关=0\n$精灵切换开关+=1",
+                "advance.txt:3:",
+            ),
+            (
+                "_目标帧数=10\n$精灵切换开关=0\nIF 0\n$精灵切换开关=0+2\nENDIF",
+                "advance.txt:4:",
+            ),
+        ] {
+            replay.request("scripts.save", json!({"path":"advance.txt","text":advance}));
+            assert_script_blocked(&replay, &config, "advance", reason);
+        }
+        replay.request("scripts.save", json!({"path":"advance.txt","text":target}));
+        for (shiny, reason) in [
+            ("A 1", "_瞬移精灵槽位 = 1"),
+            ("IMPORT 'params.ecs'\n_瞬移精灵槽位=1", "params.ecs:3:"),
+            (
+                "FUNC 初值: INT\nB 1\nRETURN 1\nENDFUNC\n_瞬移精灵槽位=初值()",
+                "shiny.txt:5:",
+            ),
+            (
+                "_瞬移精灵槽位=1\nIF 0\n_瞬移精灵槽位=1\nENDIF",
+                "shiny.txt:3:",
+            ),
+            ("IF 1\n_瞬移精灵槽位=1\nENDIF", "shiny.txt:2:"),
+            ("_闪帧=60\nFUNC 另一次\n_闪帧=30+2\nENDFUNC", "shiny.txt:3:"),
+        ] {
+            replay.request("scripts.save", json!({"path":"shiny.txt","text":shiny}));
+            assert_script_blocked(&replay, &config, "shiny", reason);
+        }
+        for rhs in [
+            "2147483648",
+            "-2147483649",
+            "4294967295",
+            "0x10",
+            "100.0",
+            "true",
+            "\"100\"",
+            "1+2",
+            "(10)",
+            "[10]",
+            "[10][0]",
+            "$变量",
+            "RAND(10)",
+        ] {
+            let bad_target = format!("_目标帧数={rhs}\n$精灵切换开关=0");
+            let bad_slot = format!("_瞬移精灵槽位={rhs}");
+            for (slot, advance, shiny) in [
+                ("advance", &bad_target[..], teleport),
+                ("shiny", target, &bad_slot[..]),
+            ] {
+                replay.request("scripts.save", json!({"path":"advance.txt","text":advance}));
+                replay.request("scripts.save", json!({"path":"shiny.txt","text":shiny}));
+                assert_script_blocked(&replay, &config, slot, &format!("{slot}.txt:1:"));
+            }
+        }
+    }
+    replay.shutdown();
+}
 
 #[test]
 fn rejects_invalid_advance_before_any_controller_input() {
@@ -22,24 +207,24 @@ fn rejects_invalid_advance_before_any_controller_input() {
         "_目标帧数 = true",
         "_目标帧数 = [100]",
         "_目标帧数 = 1 / 0",
-        // SPEC-05：未进入的分支不能修好分母或下标。错误须在测种脚本首个按键之前暴露。
+        // SPEC-05：声明只认固定整数，分支内对分母或下标的赋值不影响准入。
         "$参数 = 0\nIF 0\n$参数 = 1\nENDIF\n_目标帧数 = 10 / $参数\nA 1",
         "$参数 = 1\nIF 0\n$参数 = 0\nENDIF\n_目标帧数 = [8][$参数]\nA 1",
         "IF 1\n$参数 = 0\nELSE\n$参数 = 1\nENDIF\n_目标帧数 = 10 / $参数\nA 1",
         "IF 1 / 0\n$参数 = 1\nENDIF\n_目标帧数 = $参数",
         "FOR 1\nBREAK\n_目标帧数 = 1\nNEXT\nA 1",
-        // SPEC-05：即使出现 BREAK，也不能把跳过、反复执行或依赖旧变量的赋值算作一次。
+        // SPEC-05：即使出现 BREAK，也不能用循环内的赋值提供必需声明。
         "FOR 2\n_目标帧数=1\nCONTINUE\nBREAK\nNEXT",
         "FOR $i=1 TO 3\nIF $i>=2\n_目标帧数=1\nENDIF\nNEXT",
         "$x=2\nFOR $i=0 TO 1\nIF $i!=$x\n_目标帧数=1\nENDIF\nNEXT",
         "WHILE 0\n_目标帧数=1\nBREAK\nEND",
         "FOR 2\n$参数 = 0\nNEXT\n_目标帧数 = 10 / $参数",
         "FUNC 计算($值: INT): INT\nRETURN $值\nENDFUNC\n_目标帧数 = 计算('1')",
-        // SPEC-05：预检验证原声明，执行副本再替换右值。确定的越界和字符串必须在测种首键前拦下。
+        // SPEC-05：读下标和数组拼接式均须在测种首键前拦下。
         "_序号 = 1\n_目标帧数 = [4000][_序号]",
         "$序号 = 0\n$序号 += 1\n_目标帧数 = ([1] + ['错'])[$序号]",
         "$页 = [1]\n_目标帧数 = ($页 + [2])[2]",
-        // SPEC-05：相同拼接先存入局部变量，不能丢弃长度、顺序或确定的元素值。
+        // SPEC-05：相同拼接先存入局部变量，仍不满足固定整数约定。
         "$页 = [1]\n$表 = $页 + $页\n_目标帧数 = $表[2]",
         "$页 = [1]\n$页 += $页\n_目标帧数 = LEN($页[0:3])",
         "$页 = [1]\n$表 = $页 + $页\n_目标帧数 = 1 / (LEN($表) - 2)",
@@ -80,23 +265,7 @@ fn rejects_invalid_advance_before_any_controller_input() {
         "A 1",
     ] {
         replay.request("scripts.save", json!({"path":"advance.txt","text":text}));
-        let before = replay.reports().len();
-        let payload = json!({"config":config});
-        let checks = replay.request("hunt.preflight", payload.clone());
-        let item = checks["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|item| item["id"] == "advance")
-            .unwrap();
-        assert_eq!(item["status"], "missing", "{text}: {item}");
-        let error = replay.core.request("hunt.start", payload).unwrap_err();
-        assert_eq!(error.code.as_deref(), Some("PREFLIGHT_BLOCKED"), "{text}");
-        assert!(
-            error.message.contains("过帧脚本") && error.message.contains("_目标帧数"),
-            "{text}: {error:?}"
-        );
-        assert_eq!(replay.reports().len(), before, "{text}");
+        assert_script_blocked(&replay, &config, "advance", "_目标帧数");
     }
     replay.shutdown();
 }
@@ -137,6 +306,28 @@ fn spec05_while_calls_block_a_skipped_assignment_before_the_first_seed_key() {
     replay.shutdown();
 }
 
+// SPEC-05：X56a～p 的原始反例。迁移时只挪动数字声明，循环、条件、调用和按键留在原处。
+const X56: &[&str] = &[
+    "$门=0\nFOR 2\nIF $门==2\nCONTINUE\nENDIF\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF\n$门=1\nNEXT",
+    "$门=0\nFOR 2\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF\n$门+=1073741824\nNEXT",
+    "$开=0\nFOR 3\nIF $开!=1\n$开=1\nELSE\n$开=0\nENDIF\nNEXT\nIF $开\n_目标帧数=10\nA _目标帧数\nENDIF",
+    "$$门=0\nFUNC 改(): INT\n$$门=0\nRETURN 0\nENDFUNC\n$x=NOT ($$门 OR 改())\nIF $x\n_目标帧数=10\nA _目标帧数\nENDIF",
+    "$a=0\n$b=1\nFOR 2\nIF $a\n_目标帧数=10\nA _目标帧数\nENDIF\n$a=$b\nNEXT",
+    "$a=0\n$b=1\nFOR 2\nIF $a OR $b\n_目标帧数=10\nA _目标帧数\nENDIF\n$b=0\nNEXT",
+    "$a=1\nFOR $i=1 TO 2\nIF $i==$a\n_目标帧数=10\nA _目标帧数\nENDIF\nNEXT",
+    "$a=0\nFOR $i=1 TO 3\nIF $i==2\n$a=0\nENDIF\nIF $a\n_目标帧数=10\nA _目标帧数\nENDIF\n$a+=1\nNEXT",
+    "$$门=0\n$y=0\nFUNC 改(): INT\n$$门=1\nRETURN 1\nENDFUNC\nIF $y\n$x=1\nELIF 改()\n$x=2\nENDIF\nIF $$门\n_目标帧数=10\nA _目标帧数\nENDIF",
+    "$a=0\n$b=1\nFOR $i=1 TO 2\n$a=$b\nIF $a\n_目标帧数=10\nA _目标帧数\nENDIF\nBREAK\nNEXT",
+    "$a=0\n$b=1\n$门=0\nFOR $i=1 TO 4\n$a=$b\nIF $a\n$门=1\nELSE\n$门=0\nENDIF\n$b=$a\nNEXT\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF",
+    "$g=0\nFOR $i=1 TO 4\n    $g=$i\n    IF $g==1\n        _目标帧数=10\n        A _目标帧数\n    ENDIF\nNEXT",
+    "FUNC f(): INT\nRETURN 0\nENDFUNC\n$v=(1 AND f()) OR 1\nIF $v\n_目标帧数=10\nA _目标帧数\nENDIF",
+    "IF 1\n$g=0\nFOR 2\nIF $g\n_目标帧数=10\nA _目标帧数\nENDIF\n$g=1\nNEXT\nENDIF",
+    "FOR 1\n$g=0\nFOR 2\nIF $g\n_目标帧数=10\nA _目标帧数\nENDIF\n$g=1\nNEXT\nNEXT",
+    "$$g=0\nFUNC 检查(): INT\n$$g+=1\nRETURN $$g\nENDFUNC\nFUNC 包装($n: INT): INT\nRETURN 9\nENDFUNC\nWHILE 包装(检查())<3\n$z=0\nEND\nIF $$g==1\n_目标帧数=10\nA _目标帧数\nENDIF",
+    "$$g=0\nFUNC 检查(): INT\n$$g+=1\nRETURN $$g\nENDFUNC\nWHILE 1 AND 检查()<3\n$z=0\nEND\nIF $$g==3\n_目标帧数=10\nA _目标帧数\nENDIF",
+    "$$g=0\nFUNC 检查(): INT\n$$g+=1\nRETURN $$g\nENDFUNC\nWHILE 检查()<3\n$$g=4\nEND\nIF $$g==5\n_目标帧数=10\nA _目标帧数\nENDIF",
+];
+
 #[test]
 fn spec05_loop_advance_reaches_the_wire_after_gateway_admission() {
     use arbiter::Clock;
@@ -149,11 +340,11 @@ fn spec05_loop_advance_reaches_the_wire_after_gateway_admission() {
         // SPEC-05：函数返回的整数和遮蔽布尔变量的 FOR 计数器都能用，覆盖量仍是 37。
         "_目标帧数=10\n$n=true\nFOR $n=次数() TO 1\nA _目标帧数\nNEXT\nFUNC 次数(): INT\nRETURN 1\nENDFUNC",
         "FOR 2\n_目标帧数=10\nA _目标帧数\nBREAK\nNEXT",
-        // SPEC-05：条件第二次调用才退出，退出时的计数应能让唯一声明实际接到 37。
+        // SPEC-05：条件第二次调用才退出，声明前移后仍由退出时的计数决定按键。
         "$g=0\nFUNC 检查(): INT\n$g+=1\nRETURN $g\nENDFUNC\nWHILE 检查()<2\n$z=0\nEND\nIF $g==2\n_目标帧数=10\nA _目标帧数\nENDIF",
         // SPEC-05：比较使用了包装函数的返回值，只前移常量声明，仍由原分支决定是否按 A。
         "_目标帧数=10\n$$g=0\nFUNC 检查(): INT\n$$g+=1\nRETURN $$g\nENDFUNC\nFUNC 包装($n: INT): INT\nRETURN 9\nENDFUNC\nWHILE 包装(检查())<3\n$z=0\nEND\nIF $$g==1\nA _目标帧数\nENDIF",
-        // SPEC-05：条件只在第一轮为真。改用不变的阈值名称后仍须注入 37，不能误拒四轮及以上。
+        // SPEC-05：循环次数和比较顺序只影响按键位置，前移后仍须注入 37。
         "_首轮=1\n$n=0\nFOR 4\n$n+=1\nIF $n == _首轮\n_目标帧数=100\nA _目标帧数\nENDIF\nNEXT",
         "$末轮=7\nFOR $i=1 TO 7\nIF $末轮 == $i\n_目标帧数=100\nA _目标帧数\nENDIF\nNEXT",
         // SPEC-05：轮末开关只在下一轮生效，最后一轮的写入也可能决定循环外的声明。
@@ -161,7 +352,7 @@ fn spec05_loop_advance_reaches_the_wire_after_gateway_admission() {
         "$门=0\nFOR $i=1 TO 2\nIF $i==0\nBREAK\nENDIF\n$门=1\nNEXT\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF",
         // SPEC-05：第一轮把 g 写成 1，第二轮才复制给 h，实际按键不能被误拒。
         "$g=0\n$h=0\nFOR $i=1 TO 2\nIF $i==2\n$h=$g\nENDIF\n$g=1\nNEXT\nIF $h\n_目标帧数=10\nA _目标帧数\nENDIF",
-        // SPEC-05/09：右侧调用未被短路时，要按实际写入的条件变量决定能否注入。
+        // SPEC-05/09：右侧调用未被短路时，原有条件变量决定是否按 A。
         "$$门=0\n$x=0\nFUNC 改(): INT\n$$门=1\nRETURN 1\nENDFUNC\n$y=$x OR 改()\nIF $$门\n_目标帧数=10\nA _目标帧数\nENDIF",
         // SPEC-05：比较上一轮保留的值、赋值左子树和 IF 条件内的调用都可使第二个判断成立。
         "$门=0\nFOR 2\nIF $门==1\n_目标帧数=10\nA _目标帧数\nENDIF\n$门=1\nNEXT",
@@ -171,7 +362,10 @@ fn spec05_loop_advance_reaches_the_wire_after_gateway_admission() {
         "$门=0\nFOR 2\nIF $门\n_目标帧数=10\nA _目标帧数\nENDIF\n$门+=1\nNEXT",
         "$门=0\n$开=0\nFOR 2\nIF $门\n$开=1\nELSE\n$开=0\nENDIF\n$门=1\nNEXT\nIF $开\n_目标帧数=10\nA _目标帧数\nENDIF",
         "$$门=0\nFUNC 改(): INT\n$$门=1\nRETURN 1\nENDFUNC\n$x=NOT (0 OR 改())\nIF $$门\n_目标帧数=10\nA _目标帧数\nENDIF",
-    ] {
+    ]
+    .into_iter()
+    .chain(X56.iter().copied())
+    {
         let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
         replay.request("scripts.save", json!({"path":"advance.txt","text":text}));
         let ivs = [31, 22, 31, 25, 27, 31];
@@ -181,6 +375,16 @@ fn spec05_loop_advance_reaches_the_wire_after_gateway_admission() {
             "delay":{"strategy":"fixed","base":258,"nextEstimate":258,"window":5}, "shinyThresholdSec":0,
             "scripts":{"advance":"advance.txt","shiny":"shiny.txt"}
         }));
+        if !text.starts_with("_目标帧数=") {
+            assert_script_blocked(&replay, &config, "advance", "主流程最外层");
+            let declaration = text
+                .lines()
+                .find(|line| line.trim_start().starts_with("_目标帧数="))
+                .unwrap();
+            let body = text.replacen(&format!("{declaration}\n"), "", 1);
+            let moved = format!("{declaration}\n{body}");
+            replay.request("scripts.save", json!({"path":"advance.txt","text":moved}));
+        }
         let checks = replay.request("hunt.preflight", json!({"config":config}));
         assert!(
             checks["items"]
@@ -188,7 +392,7 @@ fn spec05_loop_advance_reaches_the_wire_after_gateway_admission() {
                 .unwrap()
                 .iter()
                 .any(|i| i["id"] == "advance" && i["status"] == "ok"),
-            "{checks}"
+            "{text}: {checks}"
         );
         replay.request("hunt.start", json!({"config":config}));
         replay.capture(1, &replay::corpus());
@@ -208,7 +412,15 @@ fn spec05_loop_advance_reaches_the_wire_after_gateway_admission() {
         replay.clock.tick_to(start + 36);
         replay.clock.tick_to(start + 37);
         replay.event("phase", |e| e["phase"] == "correction");
-        assert_eq!(replay.reports()[pressed + 1], SwitchReport::NEUTRAL);
+        let reports = replay.reports();
+        assert_eq!(reports[pressed + 1], SwitchReport::NEUTRAL);
+        assert_eq!(reports.last(), Some(&SwitchReport::NEUTRAL));
+        let keys: Vec<_> = reports[replay.capture_fence..]
+            .iter()
+            .flat_map(|r| &r.buttons)
+            .copied()
+            .collect();
+        assert_eq!(keys, [SwitchButton::A], "{text}");
         assert_eq!(received.try_recv().unwrap(), start + 37);
         replay.core.emergency_stop();
         replay.shutdown();
@@ -231,21 +443,26 @@ fn sync_injection_requires_real_main_script_initializers() {
             ["ok", "ok"],
         ),
         (
+            "$精灵切换开关=+ 0\n$地下过帧=+ 001",
+            "_瞬移精灵槽位=+ 001",
+            ["ok", "ok"],
+        ),
+        (
             "IF 0\n$精灵切换开关 = 0\nENDIF",
             "_瞬移精灵槽位 = 1",
             ["missing", "ok"],
         ),
-        // SPEC-09：两个槽都按条件终值选择声明，必须保留原位合法注入。
+        // SPEC-09：两个槽都需要最外层声明，条件的终值不能改变准入。
         (
             "$$g=0\nFUNC 检查(): INT\n$$g+=1\nRETURN $$g\nENDFUNC\nWHILE 检查()<2\n$z=0\nEND\nIF $$g==2\n$精灵切换开关=0\nENDIF",
             "$$g=0\nFUNC 检查(): INT\n$$g+=1\nRETURN $$g\nENDFUNC\nWHILE 检查()<3\n$z=0\nEND\nIF $$g==3\n_瞬移精灵槽位=1\nENDIF",
-            ["ok", "ok"],
+            ["missing", "missing"],
         ),
-        // SPEC-09：同样的跨轮依赖也决定换队首与瞬移槽是否会接到注入值。
+        // SPEC-09：跨轮条件即使成立也不能替代最外层声明。
         (
             "$g=0\n$h=0\nFOR $i=1 TO 2\nIF $i==2\n$h=$g\nENDIF\n$g=1\nNEXT\nIF $h\n$精灵切换开关=0\nENDIF",
             "$g=0\n$h=0\nFOR $i=1 TO 2\nIF $i==2\n$h=$g\nENDIF\n$g=1\nNEXT\nIF $h\n_瞬移精灵槽位=1\nENDIF",
-            ["ok", "ok"],
+            ["missing", "missing"],
         ),
         // SPEC-09：推进副本会改写默认 1，撞闪副本也可能缩短 60。不能用旧值证明开关一定会执行。
         (
