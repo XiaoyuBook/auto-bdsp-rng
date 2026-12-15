@@ -26,17 +26,18 @@ $metadata = & $cargoCommand metadata --locked --no-deps --format-version 1 --man
 $coreScenarioTargets = @($metadata.packages | Where-Object name -eq 'core_scenarios' | Select-Object -ExpandProperty targets | Where-Object { $_.kind -contains 'test' } | Select-Object -ExpandProperty name)
 if ($coreScenarioTargets.Count -eq 0) { throw 'Cargo metadata returned no core_scenarios test targets.' }
 
+# SPEC-24/30：标签解析、引用、评分和自动准入的公开契约变化，都要跑文字标签的真实网关回放。
 # 主要公共入口的场景组合属性。每个被选出的目标必须存在，且模块变更不能漏掉其覆盖场景。
 $scenarioCases = [ordered]@{
-    'crates/bdsp_core_gateway/src/lib.rs' = @('a_core', 'advance_parameters', 'blink', 'hunt', 'script', 'spec_lock', 'starter', 'tid')
+    'crates/bdsp_core_gateway/src/lib.rs' = @('a_core', 'advance_parameters', 'blink', 'hunt', 'ocr_readiness', 'script', 'spec_lock', 'starter', 'tid')
     # SPEC-05/09/31：可注入性和真实首键跨越脚本编译、运行器与网关，任一公开契约改变均需复验。
-    'crates/ecs_runtime/src/lib.rs' = @('advance_parameters', 'script')
-    'crates/bdsp_automation/src/lib.rs' = @('advance_parameters', 'hunt', 'tid')
+    'crates/ecs_runtime/src/lib.rs' = @('advance_parameters', 'ocr_readiness', 'script')
+    'crates/bdsp_automation/src/lib.rs' = @('advance_parameters', 'hunt', 'ocr_readiness', 'tid')
     'crates/bdsp_rng/src/lib.rs' = @('hunt', 'spec26_calibration', 'spec_lock', 'starter', 'tid')
     'crates/bdsp_config_store/src/lib.rs' = @('starter')
-    'crates/vision_ops/src/lib.rs' = @('hunt', 'script', 'spec26_calibration', 'starter', 'tid')
-    'crates/ecs_assets/src/lib.rs' = @('script')
-    'crates/bdsp_actions/src/lib.rs' = @('script')
+    'crates/vision_ops/src/lib.rs' = @('hunt', 'ocr_readiness', 'script', 'spec26_calibration', 'starter', 'tid')
+    'crates/ecs_assets/src/lib.rs' = @('ocr_readiness', 'script')
+    'crates/bdsp_actions/src/lib.rs' = @('ocr_readiness', 'script')
 }
 foreach ($case in $scenarioCases.GetEnumerator()) {
     $lines = @(& $selector -DryRun -ChangedFiles $case.Key 6>&1 | ForEach-Object { $_.ToString() })
