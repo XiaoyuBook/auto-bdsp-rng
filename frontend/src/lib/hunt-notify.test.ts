@@ -51,7 +51,7 @@ describe('定点任务配置', () => {
     expect(huntDelayUpdates(applyHuntDelayUpdates(draft, [{ species: 390, starter: true, delay: { ...delay, nextEstimate: 99 } }]), draft)).toEqual([]);
   });
 
-  it('普通模式显式保存过的 100 帧在首次启用御三家时保留，并阻止启动', async () => {
+  it('普通模式显式保存过的 100 帧在首次启用御三家时仍按原值回显', async () => {
     const backend = new SampleBackend();
     const config = await backend.request('hunt.getConfig', {});
     const target = { ...config.target, species: 393 };
@@ -65,7 +65,7 @@ describe('定点任务配置', () => {
     const checks = items(await backend.request('hunt.preflight', { config: saved }));
     expect(saved.starterDelaysBySpecies?.[393]).toBeUndefined();
     expect(huntDelay(saved, true).base).toBe(100);
-    expect(checks.find((item) => item.id === 'delay')).toMatchObject({ required: true, status: 'missing', delay: { base: 100, nextEstimate: 100 } });
+    expect(checks.find((item) => item.id === 'delay')?.delay).toMatchObject({ base: 100, nextEstimate: 100 });
   });
 
   // SPEC-08: 复现表单单独提交判闪阈值后，把 72 帧回退误当作专属草稿。
@@ -121,9 +121,6 @@ describe('定点任务配置', () => {
     expect(reopened.target.groups[0].natures).toEqual(['胆小']);
     expect(huntShinyThreshold(reopened, true)).toBe(6.25);
     expect(shinyThresholdText(huntShinyThreshold(reopened, false))).toBe('自动 OCR 判闪已关闭');
-    const checks = items(await backend.request('hunt.preflight', { config: reopened }));
-    expect(checks.some((item) => item.id === 'shinyDialog')).toBe(false);
-    expect(checks.some((item) => item.id === 'reverseOcr')).toBe(true);
   });
 });
 

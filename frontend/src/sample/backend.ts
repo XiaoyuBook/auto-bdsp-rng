@@ -3,7 +3,7 @@
  * 只用于开发与验收；所有数据带「样例数据」标记，不代表真实计算结果。
  */
 import type {
-  ActivitySnapshot, AppliedStaticProfile, SearchSnapshot, AcceptedCapture, LastSuccessfulSeed, CaptureMode, HuntDelayUpdate, Backend, BackendEvent, Candidate, Commands, Devices, HuntConfig, HuntDelay, LogEntry, LogSource, Level, OcrRegion,
+  ActivitySnapshot, AppliedStaticProfile, SearchSnapshot, AcceptedCapture, LastSuccessfulSeed, CaptureMode, HuntDelayUpdate, Backend, BackendEvent, Candidate, Commands, Devices, HuntConfig, HuntDelay, HuntScriptSlot, LogEntry, LogSource, Level, OcrRegion,
   Phase, PreflightItem, Progress, RoundSummary, ScriptRunState, SeedConfig, StaticRow, StopReport, TidConfig,
   TidRow, TimelineItem, StartPoint, TaskKind, NamingResult, Rect, SeedPreview, TemplateDraft, ImageLabel, TargetFilter,
 } from '../contract/types';
@@ -12,8 +12,8 @@ import { SCRIPT_FILES, scriptText } from './scripts';
 
 import { SampleMatcher, type Template } from './match';
 import { copyText, downloadText, fmtInt, tid6 } from '../lib/format';
-import { activeFields, filterCharacteristicIds, IV_RANGE, migrateTarget, SIZE_RANGE, STAT_RANGE, targetDetail, targetSummary } from '../lib/target';
-import { applyHuntDelayUpdates, DEFAULT_HUNT_PROFILE, huntDelay, huntShinyThreshold, HUNT_PROFILE_ERROR, HUNT_VERSION_LABELS, normalizeHuntConfig, STARTER_DELAY_LIMIT, validHuntProfile } from '../lib/hunt';
+import { filterCharacteristicIds, IV_RANGE, migrateTarget, SIZE_RANGE, STAT_RANGE, targetSummary } from '../lib/target';
+import { applyHuntDelayUpdates, DEFAULT_HUNT_PROFILE, huntDelay, huntShinyThreshold, HUNT_PROFILE_ERROR, normalizeHuntConfig, STARTER_DELAY_LIMIT, validHuntProfile } from '../lib/hunt';
 import { labelProblems } from '../lib/labels';
 import { validSeedTimeDelay } from '../lib/seedConfig';
 
@@ -88,47 +88,14 @@ function staticFilterIssue(filter: TargetFilter, groups: TargetFilter[] = []) {
   return filterIssue([filter, ...groups], 'static');
 }
 
-// SPEC-05/09/31：样例只识别入口中简单的代码块和赋值行。导入、作用域与动作类型由桌面端编译检查。
-function sampleAssignments(text = '') {
-  const writes: { name: string; topLevel: boolean; value: number | null }[] = [];
-  let depth = 0;
-  for (const line of text.split('\n')) {
-    const code = line.split('#', 1)[0].trim();
-    if (/^(IF|FOR|WHILE|FUNC)(?:\s|$)/i.test(code)) depth++;
-    if (/^(ENDIF|NEXT|END|ENDWHILE|ENDFUNC)(?:\s|$)/i.test(code)) depth--;
-    const match = code.match(/^(_目标帧数|_瞬移精灵槽位|_闪帧|\$精灵切换开关|\$地下过帧)\s*((?:<<|>>|[-+*/\\%&|^])?=)(?!=)(.*)$/);
-    if (!match) continue;
-    const [, name, operator, rhs] = match;
-    const decimal = operator === '=' && rhs.trim().match(/^([+-]?)\s*([0-9]+)$/);
-    const value = decimal ? Number(decimal[1] + decimal[2]) : NaN;
-    writes.push({ name, topLevel: depth === 0, value: value >= -2147483648 && value <= 2147483647 ? value : null });
-  }
-  return writes;
-}
-
-// SPEC-31：首处决定等待，所有入口写回都可能被缩短。缺省由软件等待，显式零保留为零。
-function fixedFlashFrames(writes: ReturnType<typeof sampleAssignments>) {
-  const flash = writes.filter((w) => w.name === '_闪帧');
-  if (flash.some((w) => w.value === null || w.value < 0 || w.value > 1_000_000)) return null;
-  return flash[0]?.value;
-}
-
-// SPEC-10/13: 现场捕获或校正可以完成首轮，空测种槽只影响后续重开。样例只展示提示。
-function seedScriptCheck(config: HuntConfig | TidConfig, id: 'seed' | 'tidSeed'): PreflightItem {
-  const required = config.start === 'script';
-  const path = config.scripts.seed;
-  return { id, group: 'script', label: id === 'seed' ? '测种脚本' : 'id 测种脚本', required,
-    status: path ? 'ok' : required ? 'missing' : 'warn', detail: path ?? '未选择',
-    why: required ? '从测种脚本开始需要' : '首轮可不选，未选择时无法重开下一轮', fix: { kind: 'pickScript', slot: id } };
+// SPEC-05/09/31：选择器从脚本目录回显参数，样例预检只展示槽位选择。声明和执行条件由桌面端检查。
+function scriptSelection(id: HuntScriptSlot | 'tidSeed' | 'tidNaming', label: string, path?: string | null, required = false): PreflightItem {
+  return { id, group: 'script', label, required, status: path ? 'ok' : required ? 'missing' : 'warn',
+    detail: path || '未选择', fix: { kind: 'pickScript', slot: id } };
 }
 
 type Listener = (e: BackendEvent) => void;
 
-// SPEC-32: 对齐 bdsp_rng 的定点物种表，双版本通用仍可查两边。
-const VERSION_EXCLUSIVE_SPECIES: Partial<Record<number, 'BD' | 'SP'>> = {
-  243: 'BD', 244: 'BD', 245: 'BD', 250: 'BD', 483: 'BD',
-  144: 'SP', 145: 'SP', 146: 'SP', 249: 'SP', 484: 'SP',
-};
 export type SceneId = 'setup' | 'capture' | 'waiting' | 'ocr' | 'guard' | 'starter' | 'starterUnknown' | 'tid' | 'tidDone' | 'fresh';
 
 const PREVIEW_PREFERENCES_KEY = 'auto-bdsp-rng.sample.preview';
@@ -788,10 +755,15 @@ export class SampleBackend implements Backend {
         this.pushOverlay();
         return r(structuredClone(this.hunt));
       }
-      case 'hunt.preflight': {
-        const items = this.huntPreflight(this.mergeHuntConfig(p.config, undefined, p.delayUpdates));
-        const meta = { requestId: p.requestId, configRevision: p.configRevision };
-        this.emit({ type: 'preflight', task: 'hunt', items, ...meta });
+      case 'hunt.preflight':
+      case 'tid.preflight': {
+        // SPEC-LOCK：两种任务的回执与事件都带上发起检查的草稿和设备版本，供页面识别迟到结果。
+        const task = cmd === 'hunt.preflight' ? 'hunt' : 'tid';
+        const items = task === 'hunt'
+          ? this.huntPreflight(this.mergeHuntConfig(p.config, undefined, p.delayUpdates))
+          : this.tidPreflight(p.config);
+        const meta = { requestId: p.requestId, configRevision: p.configRevision, deviceGeneration: p.deviceGeneration };
+        this.emit({ type: 'preflight', task, items, ...meta });
         return r(p.requestId ? { items, ...meta } : items);
       }
       case 'hunt.start': {
@@ -809,12 +781,6 @@ export class SampleBackend implements Backend {
       case 'tid.saveConfig':
         this.tid = structuredClone(p.config);
         return r(undefined);
-      case 'tid.preflight': {
-        const items = this.tidPreflight(p.config);
-        const meta = { requestId: p.requestId, configRevision: p.configRevision };
-        this.emit({ type: 'preflight', task: 'tid', items, ...meta });
-        return r(p.requestId ? { items, ...meta } : items);
-      }
       case 'tid.start': {
         // SPEC-22/LOCK：显式保存允许空池，启动须先通过预检和独占准入。拒绝的草稿不参与后续回放。
         const config = structuredClone(p.config);
@@ -1195,147 +1161,71 @@ export class SampleBackend implements Backend {
     }, (delayUpdates ?? []).map((update) => ({ ...update, delay: displayDelay(update.delay) })));
   }
 
-  // SPEC-05：读取预览中真正存在的文件。编辑器的通用演示文本不能让已移走的文件通过预检。
-  private scriptSource(path?: string | null) {
-    if (!path) return undefined;
-    return this.savedScripts.get(path) ?? (SCRIPT_FILES.some((f) => f.path === path) ? scriptText(path) : undefined);
-  }
-
-  // SPEC-02/31：脚本内等待单位为帧。样例仅复现固定值和槽位条件，不在浏览器编译 ECS。
-  private flashFrames(config: HuntConfig) {
-    return fixedFlashFrames(sampleAssignments(this.scriptSource(config.scripts.shiny))) ?? 0;
-  }
-
-  private checkScript(item: PreflightItem, path?: string | null, config?: HuntConfig): PreflightItem {
-    if (!path) return item;
-    const text = this.scriptSource(path);
-    const fail = (detail: string): PreflightItem => ({ ...item, status: item.required ? 'missing' : 'warn', detail, why: detail });
-    if (text === undefined) return fail(`脚本文件不存在：${path}`);
-    if (!text.trim()) return fail('脚本为空');
-    if (item.id !== 'advance' && item.id !== 'shiny') return item;
-    const writes = sampleAssignments(text);
-    const uniqueInteger = (name: string) => {
-      const matches = writes.filter((w) => w.name === name);
-      return matches.length === 1 && matches[0].topLevel && matches[0].value !== null;
-    };
-    const sync = config?.syncMode === 'sync' || config?.syncMode === 'noSync';
-    if (item.id === 'advance') {
-      if (!uniqueInteger('_目标帧数')) return fail('请在入口主流程最外层只写一次固定十进制整数，例如 _目标帧数 = 100');
-      if (config?.scripts.transition && config.transitionReserve > 0
-        && writes.some((w) => w.name === '$地下过帧' && w.value === null)) return fail('$地下过帧 每处都须直接赋固定十进制整数');
-      const body = config?.target.groups.some((group) => activeFields(group).some((field) => field === 'height' || field === 'weight'));
-      const switches = writes.filter((w) => w.name === '$精灵切换开关');
-      if (sync && body && (!switches.some((w) => w.topLevel) || switches.some((w) => w.value === null))) {
-        return fail('请在入口主流程最外层写 $精灵切换开关 = 0，每处写回都须直接赋固定十进制整数');
-      }
-    } else {
-      if (fixedFlashFrames(writes) === null) return fail('_闪帧 每处都须直接赋 0 至 1000000 的固定十进制整数');
-      if (sync && [481, 488].includes(config.target.species) && !uniqueInteger('_瞬移精灵槽位')) {
-        return fail('请在入口主流程最外层只写一次固定十进制整数，例如 _瞬移精灵槽位 = 1');
-      }
-    }
-    return item;
-  }
-
-  huntPreflight(c: HuntConfig): PreflightItem[] {
-    const items: PreflightItem[] = [];
-    const t = c.target;
-    const starter = c.starterAuto && !!t && isStarter(t.species);
-    const delay = displayDelay(huntDelay(c, starter));
-    const startWhy: Record<StartPoint, string> = {
-      script: '从测种脚本开始',
-      capture: '直接捕获 Seed',
-      correction: '用已有 Seed 从校正开始',
-    };
-    const hasT = !!t?.species && t.groups.length > 0;
-    const profile = c.profile ?? DEFAULT_HUNT_PROFILE;
-    const exclusive = t && VERSION_EXCLUSIVE_SPECIES[t.species];
-    // SPEC-32: 拒绝档案选中另一个版本的独占目标，兼容档案照常通过。
-    const conflict = !!exclusive && profile.version !== 'BDSP' && profile.version !== exclusive;
-    const issue = hasT ? filterIssue(t.groups, 'hunt') : undefined;
-    const targetReady = hasT && !conflict && !issue;
-    items.push({ id: 'target', group: 'target', label: '目标精灵', status: targetReady ? 'ok' : 'missing', required: true,
-      detail: issue ?? (conflict ? `${spName(t.species)}属于${HUNT_VERSION_LABELS[exclusive]}独占定点。`
-        : hasT ? targetSummary(t) : t?.species ? `${spName(t.species)} · 至少需要 1 组条件` : '选择 1 种宝可梦'),
-      why: targetReady ? `${targetDetail(t)}。同组条件全部满足，任一组满足即可` : undefined, fix: { kind: 'addTarget' } });
-    if (!validHuntProfile(profile)) items.push({ id: 'profile', group: 'target', label: '玩家档案', status: 'missing', required: true, detail: HUNT_PROFILE_ERROR });
-    const v = this.devices.video.status === 'connected';
-    items.push({ id: 'video', group: 'device', label: '视频源', status: v ? 'ok' : 'missing', required: c.start !== 'correction' || true,
-      detail: v ? `${this.devices.video.device}` : '未连接', why: '捕获 Seed、校正与 OCR 判闪需要画面', fix: { kind: 'connectVideo' } });
-    const e = this.devices.easycon.status === 'connected';
-    items.push({ id: 'easycon', group: 'device', label: '伊机控', status: e ? 'ok' : 'missing', required: true,
-      detail: e ? this.devices.easycon.port : '未连接', why: '运行脚本需要单片机', fix: { kind: 'connectEasyCon' } });
-    const cfgId = starter ? 'config_starter.json' : c.seedConfigId;
-    const cfg = this.seedConfigs.find((x) => x.id === cfgId);
-    items.push({ id: 'seedConfig', group: 'seed', label: 'Seed 配置', status: cfg?.hasTemplate ? 'ok' : 'missing', required: true,
-      detail: cfg ? `${cfg.id}${starter ? '（御三家固定）' : ''}` : '未选择', fix: { kind: 'editSeedConfig', configId: cfgId } });
-    if (c.start === 'correction') {
-      items.push({ id: 'existingSeed', group: 'seed', label: '已有 Seed', status: c.existingSeed?.seed0 ? 'ok' : 'missing', required: true,
-        detail: c.existingSeed?.seed0 ? `Adv ${fmtInt(c.existingSeed.adv)}` : '需要输入 Seed0 / Seed1 和当前 Adv', why: startWhy.correction + '需要', fix: { kind: 'enterSeed' } });
-    }
-    if (starter) {
-      items.push({ id: 'starterScripts', group: 'script', label: '御三家脚本', status: 'ok', required: true, detail: '已自动绑定内置测种与反查脚本（bdsp-starter-reverse 0.0.5）' });
-    } else {
-      const s = c.scripts;
-      // SPEC-02/03: 有脚本且预留为正才启用过场，启动前只检查玩家选中的过场配置。
-      const enabled = !!s.transition && c.transitionReserve > 0;
-      if (enabled) {
-        items.push({ id: 'transition', group: 'script', label: '过场脚本', required: true, status: 'ok',
-          detail: s.transition!, fix: { kind: 'pickScript', slot: 'transition' } });
-        const transition = this.seedConfigs.find((config) => config.kind === 'transition' && config.id === c.transitionConfigId);
-        items.push({ id: 'transitionConfig', group: 'seed', label: '过场校正配置', required: true,
-          status: transition?.hasTemplate ? 'ok' : 'missing',
-          detail: transition?.id ?? (c.transitionConfigId ? `${c.transitionConfigId}（未找到）` : '请选择过场配置'),
-          fix: transition ? { kind: 'editSeedConfig', configId: transition.id } : undefined });
-      }
-      items.push(seedScriptCheck(c, 'seed'));
-      // SPEC-02/05：最大等待覆盖上限时，还要检查最晚触发点是否已在过场预留内。
-      const advance = s.advance?.trim();
-      const needsTransition = enabled && c.range - delay.nextEstimate - this.flashFrames(c) > c.transitionReserve;
-      const required = !!advance || c.maxWait < c.range || needsTransition;
-      items.push({ id: 'advance', group: 'script', label: '过帧脚本', status: advance ? 'ok' : required ? 'missing' : 'warn', required,
-        detail: advance || '未选择', why: advance ? '把 RNG 推进到目标附近' : needsTransition ? '最晚触发帧超过过场预留，请选择过帧脚本' : required
-          ? `请选择过帧脚本，或将最大等待调至不低于搜索上限（${fmtInt(c.range)} 帧）` : '最大等待已覆盖搜索上限，可原地等待',
-        fix: { kind: 'pickScript', slot: 'advance' } });
-      items.push({ id: 'shiny', group: 'script', label: '撞闪脚本', status: s.shiny ? 'ok' : 'missing', required: true,
-        detail: s.shiny ?? '未选择', why: '在触发帧与目标遭遇', fix: { kind: 'pickScript', slot: 'shiny' } });
-      items.push({ id: 'reverse', group: 'script', label: '捕捉反查脚本', status: s.reverse ? 'ok' : 'warn', required: !!s.reverse,
-        detail: s.reverse ?? '未选择：不出闪时不会反查，也不会产生 delay 样本', fix: { kind: 'pickScript', slot: 'reverse' } });
-      // SPEC-19: 只有选择了逃跑脚本才会执行续搜，缺少脚本不妨碍反查。
-      if (c.escapeContinue)
-        items.push({ id: 'escape', group: 'script', label: '逃跑脚本', status: s.escape ? 'ok' : 'warn', required: !!s.escape,
-          detail: s.escape ?? '未选择，不执行逃跑续搜', fix: { kind: 'pickScript', slot: 'escape' } });
-    }
-    const invalidDelay = starter && delay.nextEstimate >= STARTER_DELAY_LIMIT;
-    items.push({ id: 'delay', group: 'target', label: 'Delay 策略', status: invalidDelay ? 'missing' : 'ok', required: true, delay,
-      detail: invalidDelay ? '御三家固定 200 帧窗口要求 Delay 小于 78 帧。' : '预计 Delay ' + delay.nextEstimate });
-    // SPEC-09: 两种起始队首共用过帧和撞闪脚本，预检只补齐同步性格。
-    if (!starter && c.syncMode && c.syncMode !== 'off' && !NATURES.some((nature) => nature === c.syncNature)) {
-      items.push({ id: 'sync', group: 'target', label: '同步性格', status: 'missing', required: true, detail: '请选择同步精灵的性格。' });
-    }
-    const usesOcr = huntShinyThreshold(c, starter) > 0;
-    if (!starter && c.escapeContinue && !usesOcr) items.push({ id: 'parameters', group: 'target', label: '运行参数', status: 'missing', required: true, detail: '启用逃跑续搜后必须将判闪阈值设为大于 0。' });
-    // SPEC-12: 自定义脚本刷御三家也要显示战斗按钮区域。
-    if (usesOcr) items.push({ id: 'shinyDialog', group: 'ocr', label: 'OCR 判闪对话', status: 'ok', required: true, detail: isStarter(c.target.species) ? '判闪对话与御三家战斗按钮' : '判闪对话', fix: { kind: 'openOcr', region: 'shinyDialog' } });
-    if (starter || c.scripts.reverse) items.push({ id: 'reverseOcr', group: 'ocr', label: '反查 OCR 区域', status: 'ok', required: true, detail: '性格、个性、六项能力值', fix: { kind: 'openOcr' } });
-    return items.map((item) => item.fix?.kind === 'pickScript' && item.fix.slot in c.scripts
-      ? this.checkScript(item, c.scripts[item.fix.slot as keyof HuntConfig['scripts']], issue ? undefined : c) : item);
-  }
-  tidPreflight(c: TidConfig): PreflightItem[] {
-    const v = this.devices.video.status === 'connected';
-    const e = this.devices.easycon.status === 'connected';
-    // SPEC-22: 与自动 TID 实际搜索上限对齐，目标号码仍为六位。
-    const validRange = Number.isInteger(c.range) && c.range >= 0 && c.range <= 1_000_000_000;
+  // 两个任务共用设备和眼睛模板的补齐入口。提示项始终可见，避免将选择回显误作桌面端检查结果。
+  private commonPreflight(configId: string, label: string): PreflightItem[] {
+    const { video, easycon } = this.devices;
+    const videoReady = video.status === 'connected';
+    const controllerReady = easycon.status === 'connected';
+    const config = this.seedConfigs.find((item) => item.id === configId);
     return [
-      { id: 'parameters', group: 'target', label: '搜索范围', status: validRange ? 'ok' : 'missing', required: true, detail: validRange ? `${fmtInt(c.range)} 帧` : '搜索范围必须为 0～1,000,000,000 帧' },
-      { id: 'targets', group: 'target', label: '目标 Display TID', status: c.targets.length ? 'ok' : 'missing', required: true, detail: c.targets.length ? c.targets.map(tid6).join('、') : '至少加入 1 个号码', fix: { kind: 'addTarget' } },
-      { id: 'video', group: 'device', label: '视频源', status: v ? 'ok' : 'missing', required: true, detail: v ? this.devices.video.device : '未连接', fix: { kind: 'connectVideo' } },
-      { id: 'easycon', group: 'device', label: '伊机控', status: e ? 'ok' : 'missing', required: true, detail: e ? this.devices.easycon.port : '未连接', fix: { kind: 'connectEasyCon' } },
-      { id: 'seedConfig', group: 'seed', label: 'TID Seed 配置', status: 'ok', required: true, detail: c.seedConfigId, fix: { kind: 'editSeedConfig', configId: c.seedConfigId } },
-      this.checkScript(seedScriptCheck(c, 'tidSeed'), c.scripts.seed),
-      this.checkScript({ id: 'tidNaming', group: 'script', label: '取名脚本', status: c.scripts.naming ? 'ok' : 'missing', required: true, detail: c.scripts.naming ?? '未选择', why: '在触发帧运行', fix: { kind: 'pickScript', slot: 'tidNaming' } }, c.scripts.naming),
+      { id: 'sample', group: 'target', label: '样例说明', status: 'warn', required: false, detail: '样例仅演示操作，实际检查以桌面端为准' },
+      { id: 'video', group: 'device', label: '视频源', required: true, status: videoReady ? 'ok' : 'missing',
+        detail: videoReady ? video.device : '未连接', fix: { kind: 'connectVideo' } },
+      { id: 'easycon', group: 'device', label: '伊机控', required: true, status: controllerReady ? 'ok' : 'missing',
+        detail: controllerReady ? easycon.port : '未连接', fix: { kind: 'connectEasyCon' } },
+      { id: 'seedConfig', group: 'seed', label, required: true, status: config?.hasTemplate ? 'ok' : 'missing',
+        detail: config?.id ?? '未选择', fix: { kind: 'editSeedConfig', configId } },
     ];
   }
+
+  private huntPreflight(c: HuntConfig): PreflightItem[] {
+    const starter = c.starterAuto && isStarter(c.target.species);
+    const delay = displayDelay(huntDelay(c, starter));
+    const items: PreflightItem[] = [
+      { id: 'target', group: 'target', label: '目标精灵', required: true, status: c.target.species && c.target.groups.length ? 'ok' : 'missing',
+        detail: targetSummary(c.target), fix: { kind: 'addTarget' } },
+      ...this.commonPreflight(starter ? 'config_starter.json' : c.seedConfigId, 'Seed 配置'),
+      { id: 'delay', group: 'target', label: 'Delay 回显', status: 'ok', required: false, delay, detail: `预计 Delay ${delay.nextEstimate}` },
+    ];
+    if (c.start === 'correction') {
+      const seed = c.existingSeed;
+      const hasSeed = seed?.seed0 && seed.seed1;
+      items.push({ id: 'existingSeed', group: 'seed', label: '已有 Seed', required: true,
+        status: hasSeed ? 'ok' : 'missing', detail: hasSeed ? `Adv ${fmtInt(seed.adv)}` : '需要输入 Seed0 / Seed1', fix: { kind: 'enterSeed' } });
+    }
+    if (starter) {
+      items.push({ id: 'starterScripts', group: 'script', label: '御三家脚本', status: 'ok', required: true, detail: '内置测种与反查脚本' });
+      return items;
+    }
+    const s = c.scripts;
+    items.push(
+      scriptSelection('seed', '测种脚本', s.seed, c.start === 'script'),
+      scriptSelection('advance', '过帧脚本', s.advance),
+      scriptSelection('shiny', '撞闪脚本', s.shiny, true),
+      scriptSelection('reverse', '捕捉反查脚本', s.reverse),
+    );
+    // SPEC-03：展开过场选择后，缺配置时定位到下拉框，已有配置缺模板时定位到编辑卡。
+    if (s.transition && c.transitionReserve > 0) {
+      const transition = this.seedConfigs.find((config) => config.kind === 'transition' && config.id === c.transitionConfigId);
+      items.push(scriptSelection('transition', '过场脚本', s.transition), {
+        id: 'transitionConfig', group: 'seed', label: '过场校正配置', required: true, status: transition?.hasTemplate ? 'ok' : 'missing',
+        detail: transition?.id ?? '请选择过场配置', fix: transition ? { kind: 'editSeedConfig', configId: transition.id } : undefined,
+      });
+    }
+    if (c.escapeContinue) items.push(scriptSelection('escape', '逃跑脚本', s.escape));
+    return items;
+  }
+
+  private tidPreflight(c: TidConfig): PreflightItem[] {
+    return [
+      { id: 'targets', group: 'target', label: '目标 Display TID', status: c.targets.length ? 'ok' : 'missing', required: true,
+        detail: c.targets.length ? c.targets.map(tid6).join('、') : '至少加入 1 个号码', fix: { kind: 'addTarget' } },
+      ...this.commonPreflight(c.seedConfigId, 'TID Seed 配置'),
+      scriptSelection('tidSeed', 'id 测种脚本', c.scripts.seed, c.start === 'script'),
+      scriptSelection('tidNaming', '取名脚本', c.scripts.naming, true),
+    ];
+  }
+
   private refreshPreflight() {
     this.emit({ type: 'preflight', task: 'hunt', items: this.huntPreflight(this.hunt) });
     this.emit({ type: 'preflight', task: 'tid', items: this.tidPreflight(this.tid) });
@@ -1347,9 +1237,10 @@ export class SampleBackend implements Backend {
     this.run.phase = phase;
     this.emit({ type: 'phase', runId: this.run.runId, round: this.run.round, phase, label: label ?? PHASE_LABEL[phase], attempt, of });
   }
-  private newRound(round: number, kind: TaskKind, species: number, delay: number, waitFrames: number, startedAt = Date.now()): RoundSummary {
+  private newRound(round: number, kind: TaskKind, species: number, delay: number, startedAt = Date.now()): RoundSummary {
+    // SPEC-02/31：普通定点沿用等待场景的 36 帧，手动启动和回放共用同一条时间轴。
     return { runId: this.run!.runId, round, startedAt, kind, outcome: 'running',
-      frozen: { delay, strategy: 'fixed', species, scriptWaitFrames: waitFrames,
+      frozen: { delay, strategy: 'fixed', species, scriptWaitFrames: kind === 'hunt' ? 36 : 0,
         ...(kind === 'tid' ? {} : { target: structuredClone(this.hunt.target), shinyThresholdSec: huntShinyThreshold(this.hunt, kind === 'starter') }) },
       candidateCount: 0, warnings: [], researchCount: 0 };
   }
@@ -1389,7 +1280,7 @@ export class SampleBackend implements Backend {
     this.run = { runId, kind, round: 1, phase: 'idle', startPoint: this.hunt.start, summary: null as never };
     this.emit({ type: 'run.started', runId, kind, startPoint: this.hunt.start, loop: this.hunt.loop, startedAt: Date.now() });
     // 手动启动只进入捕获画面，保持到用户停止；不根据表单推演判闪、历史或后续轮次。
-    this.beginRound(this.newRound(1, kind, species, huntDelay(this.hunt, starter).nextEstimate, starter ? 0 : this.flashFrames(this.hunt)));
+    this.beginRound(this.newRound(1, kind, species, huntDelay(this.hunt, starter).nextEstimate));
     this.showCapture();
   }
   private showCapture() {
@@ -1485,7 +1376,7 @@ export class SampleBackend implements Backend {
     this.run = { runId, kind: 'tid', round: 1, phase: 'idle', startPoint: config.start, summary: null as never };
     this.emit({ type: 'run.started', runId, kind: 'tid', startPoint: config.start, loop: config.loop, startedAt: Date.now() });
     this.run.round = 1;
-    this.beginRound({ ...this.newRound(1, 'tid', 0, config.delay, 0), seed0: this.tidSeed[0], seed1: this.tidSeed[1] });
+    this.beginRound({ ...this.newRound(1, 'tid', 0, config.delay), seed0: this.tidSeed[0], seed1: this.tidSeed[1] });
     this.setPhase('waitTrigger');
     this.computeTid(runId, 1);
     const table = this.tidTables.get(`${runId}:1`)!;
@@ -1519,10 +1410,10 @@ export class SampleBackend implements Backend {
       this.run = { runId, kind: 'tid', round: 2, phase: 'waitTrigger', startPoint: 'script', summary: null as never };
       this.emit({ type: 'run.started', runId, kind: 'tid', startPoint: 'script', loop: this.tid.loop, startedAt: now - 9 * 60_000 });
       this.run.round = 1;
-      this.beginRound({ ...this.newRound(1, 'tid', 0, this.tid.delay, 0, now - 9 * 60_000), outcome: 'missed', endedAt: now - 5 * 60_000, seed0: '1B0F3C9A7E2D4410', seed1: '9C3E02B7A1D5F688', warnings: ['搜索范围内未命中目标'] });
+      this.beginRound({ ...this.newRound(1, 'tid', 0, this.tid.delay, now - 9 * 60_000), outcome: 'missed', endedAt: now - 5 * 60_000, seed0: '1B0F3C9A7E2D4410', seed1: '9C3E02B7A1D5F688', warnings: ['搜索范围内未命中目标'] });
       this.run.round = 2;
       this.computeTid(runId, 2);
-      this.beginRound({ ...this.newRound(2, 'tid', 0, this.tid.delay, 0, now - 5 * 60_000), seed0: this.tidSeed[0], seed1: this.tidSeed[1] });
+      this.beginRound({ ...this.newRound(2, 'tid', 0, this.tid.delay, now - 5 * 60_000), seed0: this.tidSeed[0], seed1: this.tidSeed[1] });
       this.emit({ type: 'phase', runId, round: 2, phase: 'waitTrigger', label: PHASE_LABEL.waitTrigger });
       const table = this.tidTables.get(`${runId}:2`)!;
       const target = table.matches[0] ?? 0;
@@ -1551,7 +1442,7 @@ export class SampleBackend implements Backend {
     for (let round = 1; round <= 3; round++) {
       this.run.round = round;
       const outcome: RoundSummary['outcome'] = round === 2 && !starter ? 'noCandidate' : round === 1 && starter ? 'starterMissed' : 'notShiny';
-      const summary = { ...this.newRound(round, kind, species, starter ? 66 : 78 + round - 1, starter ? 0 : 36, t0 + round * 9 * 60_000), outcome, endedAt: t0 + round * 9 * 60_000 + 8 * 60_000, warnings: outcome === 'starterMissed' ? ['错过选择时机'] : [] };
+      const summary = { ...this.newRound(round, kind, species, starter ? 66 : 78 + round - 1, t0 + round * 9 * 60_000), outcome, endedAt: t0 + round * 9 * 60_000 + 8 * 60_000, warnings: outcome === 'starterMissed' ? ['错过选择时机'] : [] };
       this.beginRound(summary);
       const rows = outcome === 'noCandidate' ? [] : this.fixtureCandidates(species, 12 + round, 1200, round);
       this.candidates.set(`${runId}:${round}`, rows);
@@ -1559,12 +1450,12 @@ export class SampleBackend implements Backend {
     }
     this.run.round = 4;
     if (scene === 'capture') {
-      this.beginRound(this.newRound(4, kind, species, 80, 36));
+      this.beginRound(this.newRound(4, kind, species, 80));
       this.showCapture();
       return;
     }
     const rows = this.fixtureCandidates(species, 12, 2000, 4);
-    this.beginRound({ ...this.newRound(4, kind, species, starter ? 67 : 80, starter ? 0 : 36, now - 4 * 60_000), seed0: 'E4C1A9077B2D53F0', seed1: '19A0BC77D3E2F481' });
+    this.beginRound({ ...this.newRound(4, kind, species, starter ? 67 : 80, now - 4 * 60_000), seed0: 'E4C1A9077B2D53F0', seed1: '19A0BC77D3E2F481' });
     this.candidates.set(`${runId}:4`, rows);
     this.updateRound({ candidateCount: rows.length, lockedAdv: rows[5].adv, researchCount: starter ? 0 : 1 });
     if (scene === 'guard') {

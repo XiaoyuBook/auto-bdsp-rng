@@ -1,8 +1,136 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { BackendEvent, PreflightResult } from '../contract/types';
+import { missingRequired } from '../store';
 import { SampleBackend } from './backend';
 
-beforeEach(() => vi.stubGlobal('Image', class {}));
-afterEach(() => vi.unstubAllGlobals());
+beforeEach(() => {
+  vi.stubGlobal('Image', class {});
+  vi.useFakeTimers();
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+const rows = (result: PreflightResult) => Array.isArray(result) ? result : result.items;
+
+// SPEC-02/05/09/19/32：版本、同步、过场等待与判闪准入交给桌面检查，样例仍能演示选择和补齐。
+it('版本与同步等复杂条件仅提示，过场配置缺项仍能定位', async () => {
+  const backend = new SampleBackend();
+  const saved = await backend.request('hunt.getConfig', {});
+  const config = { ...saved, target: { species: 483, groups: [{}] }, profile: { version: 'SP' as const, tid: 1, sid: 2 },
+    syncMode: 'sync' as const, escapeContinue: true, shinyThresholdSec: 0, transitionReserve: 1,
+    scripts: { ...saved.scripts, advance: null, shiny: '达克莱伊.txt', transition: '达克莱伊过场.txt' } };
+  const items = rows(await backend.request('hunt.preflight', { config }));
+  expect(missingRequired(items)).toEqual([]);
+  expect(items).toContainEqual(expect.objectContaining({ status: 'warn', detail: '样例仅演示操作，实际检查以桌面端为准' }));
+  const missing = rows(await backend.request('hunt.preflight', { config: { ...config, transitionConfigId: undefined } }));
+  expect(missingRequired(missing)).toMatchObject([{ id: 'transitionConfig', detail: '请选择过场配置' }]);
+});
+
+// SPEC-05/09/22/31：正文仅供编辑。各场景只回显本次选择和修订，预检不能保存草稿或启动任务。
+it.each(['setup', 'fresh', 'capture', 'waiting', 'ocr', 'guard', 'starter', 'starterUnknown', 'tid', 'tidDone'] as const)(
+  '%s 预检关联本次请求，脚本内容不改变回执', async (scene) => {
+    const backend = new SampleBackend();
+    backend.boot(scene);
+    const hunt = await backend.request('hunt.getConfig', {});
+    const tid = await backend.request('tid.getConfig', {});
+    const path = '我的/编辑中.txt';
+    const config = { ...hunt, scripts: { ...hunt.scripts, shiny: path, advance: path } };
+    const delayUpdates = [{ species: hunt.target.species, starter: hunt.starterAuto, delay: { ...hunt.delay, base: 100 } }];
+    const tidDraft = { ...tid, targets: [42], scripts: { seed: path, naming: path } };
+    const events: BackendEvent[] = [];
+    backend.subscribe((event) => events.push(event));
+    let first: PreflightResult[] | undefined;
+    for (const [configRevision, text] of ['', '_目标帧数 = ++1\n_闪帧 = 1 + 1', '_目标帧数 = 10\n_闪帧 = 60'].entries()) {
+      await backend.request('scripts.save', { path, text });
+      expect(await backend.request('scripts.read', { path })).toEqual({ text });
+      expect(await backend.request('scripts.list', {})).toContainEqual(expect.objectContaining({ path }));
+      events.length = 0;
+      const meta = { configRevision, requestId: `${scene}-${configRevision}`, deviceGeneration: { video: 2, controller: 3 } };
+      const checks = [
+        await backend.request('hunt.preflight', { ...meta, config, delayUpdates }),
+        await backend.request('tid.preflight', { ...meta, config: tidDraft }),
+      ];
+      for (const check of checks) {
+        expect(check).toMatchObject(meta);
+        expect(missingRequired(rows(check)).map((item) => item.id)).toEqual(scene === 'fresh' ? ['video', 'easycon'] : []);
+        expect(rows(check)).toContainEqual(expect.objectContaining({
+          required: false, status: 'warn', detail: '样例仅演示操作，实际检查以桌面端为准',
+        }));
+      }
+      expect(events).toEqual([
+        { type: 'preflight', task: 'hunt', ...meta, items: rows(checks[0]) },
+        { type: 'preflight', task: 'tid', ...meta, items: rows(checks[1]) },
+      ]);
+      first ??= checks;
+      expect(checks.map(rows)).toEqual(first.map(rows));
+      expect(await backend.request('hunt.getConfig', {})).toEqual(hunt);
+      expect(await backend.request('tid.getConfig', {})).toEqual(tid);
+    }
+    backend.dispose();
+  },
+);
+
+// SPEC-03/05/22：场景刷新和编辑页请求提供相同的补齐动作。连接后只剩未选的撞闪脚本。
+it.each(['setup', 'fresh'] as const)('%s 刷新与主动预检一致，缺项可就地补齐', async (scene) => {
+  const backend = new SampleBackend();
+  const events: BackendEvent[] = [];
+  backend.subscribe((event) => events.push(event));
+  backend.boot(scene);
+  const refreshed = events.filter((e) => e.type === 'preflight');
+  const hunt = await backend.request('hunt.getConfig', {});
+  const tid = await backend.request('tid.getConfig', {});
+  const checks = rows(await backend.request('hunt.preflight', { config: hunt }));
+  const tidChecks = rows(await backend.request('tid.preflight', { config: tid }));
+  expect(refreshed).toEqual([{ type: 'preflight', task: 'hunt', items: checks }, { type: 'preflight', task: 'tid', items: tidChecks }]);
+  const devices = scene === 'fresh' ? [{ kind: 'connectVideo' }, { kind: 'connectEasyCon' }] : [];
+  expect(missingRequired(checks).map((item) => item.fix)).toEqual([...devices, { kind: 'pickScript', slot: 'shiny' }]);
+  expect(missingRequired(tidChecks).map((item) => item.fix)).toEqual(devices);
+  if (scene === 'fresh') {
+    const { cameras, ports } = await backend.request('devices.list', {});
+    await backend.request('devices.connectVideo', { device: cameras[0], api: 'auto' });
+    await backend.request('devices.connectEasyCon', { port: ports[0] });
+    await vi.runAllTimersAsync();
+  }
+  const connected = rows(await backend.request('hunt.preflight', { config: hunt }));
+  expect(missingRequired(connected).map((item) => item.id)).toEqual(['shiny']);
+  const empty = rows(await backend.request('tid.preflight', { config: { ...tid, targets: [], scripts: { ...tid.scripts, naming: null } } }));
+  expect(missingRequired(empty).map((item) => item.fix)).toEqual([{ kind: 'addTarget' }, { kind: 'pickScript', slot: 'tidNaming' }]);
+});
+
+// SPEC-9C/LOCK：缺项和任务占用都不能让定点草稿或 Delay 覆盖已保存的配置。
+it.each(['hunt', 'starter', 'tid'] as const)('%s 补齐后可启动和停止，拒绝第二次启动后仍可编辑', async (kind) => {
+  const backend = new SampleBackend();
+  const saved = await backend.request('hunt.getConfig', {});
+  const tid = await backend.request('tid.getConfig', {});
+  const draft = { ...saved, range: 12345 };
+  const delayUpdates = [{ species: saved.target.species, starter: false, delay: { ...saved.delay, base: 72 } }];
+  await expect(backend.request('hunt.start', { config: draft, delayUpdates })).rejects.toThrow('启动条件未满足');
+  expect(await backend.request('hunt.getConfig', {})).toEqual(saved);
+  const config = kind === 'starter'
+    ? { ...saved, starterAuto: true, target: { species: 387, groups: [{}] } }
+    : { ...saved, scripts: { ...saved.scripts, shiny: '达克莱伊.txt' } };
+  const { runId } = kind === 'tid'
+    ? await backend.request('tid.start', { config: tid })
+    : await backend.request('hunt.start', { config });
+  const accepted = await backend.request('hunt.getConfig', {});
+  await expect(backend.request('hunt.start', { config: { ...config, range: draft.range }, delayUpdates })).rejects.toThrow('已有任务');
+  expect(await backend.request('hunt.getConfig', {})).toEqual(accepted);
+  await vi.runAllTimersAsync();
+  const rounds = () => backend.request('records.rounds', { runId });
+  expect(await rounds()).toMatchObject([{ kind, outcome: 'running', frozen: { scriptWaitFrames: kind === 'hunt' ? 36 : 0 } }]);
+  await backend.request('task.stop', { runId });
+  await vi.runAllTimersAsync();
+  expect(await rounds()).toMatchObject([{ kind, outcome: 'stopped' }]);
+  if (kind === 'tid') {
+    await backend.request('tid.saveConfig', { config: { ...tid, targets: [42] } });
+    expect((await backend.request('tid.getConfig', {})).targets).toEqual([42]);
+  } else {
+    await backend.request('hunt.saveConfig', { config: { ...config, range: draft.range } });
+    expect((await backend.request('hunt.getConfig', {})).range).toBe(draft.range);
+  }
+});
 
 // SPEC-09/10/22/9C：位置数组和对象形式的枚举不能被当成有效起点、轮次或失败处理策略。
 it('预览保留原配置，拒绝误解为有效选项的错误结构', async () => {
@@ -28,127 +156,18 @@ it('预览保留原配置，拒绝误解为有效选项的错误结构', async (
   }
 });
 
-// SPEC-02/05/19：使用与生产网关相同的文件名和边界。预检与模拟启动都不能放过失效路径。
-it.each([
-  ['advance', '录屏.txt'], ['advance', '已移走.txt'], ['shiny', '已移走.txt'],
-  ['transition', '已移走.txt'], ['escape', '已移走.txt'], ['reverse', '已移走.txt'],
-  ['seed', '已移走.txt'],
-])('阻止已选择的无效脚本 %s / %s', async (slot, path) => {
+// SPEC-05/31：选择器读取目录中的参数，脚本编辑器可以独立读写正文。
+it('保留随包脚本和选择器参数，编辑不改变列表中的固定样例', async () => {
   const backend = new SampleBackend();
-  const config = { ...backend.hunt, escapeContinue: true, range: 60, maxWait: 60,
-    scripts: { ...backend.hunt.scripts, shiny: '达克莱伊.txt', [slot]: path } };
-  const issue = backend.huntPreflight(config).filter((row) => row.status === 'missing' && row.required);
-  expect(issue.map((row) => row.id)).toEqual([slot]);
-  expect(issue[0].fix).toEqual({ kind: 'pickScript', slot });
-  await expect(backend.request('hunt.start', { config })).rejects.toThrow('启动条件未满足');
-  expect(backend.hunt.scripts.shiny).toBeNull();
-});
-
-it('过场预留只比较扣掉本轮 Delay 和脚本等待的最晚触发帧', () => {
-  const backend = new SampleBackend();
-  for (const [range, reserve, required] of [[60, 10, true], [10, 10, false], [60, 0, false]] as const) {
-    for (const [shiny, flash] of [['录屏.txt', 0], ['达克莱伊.txt', 60]] as const) {
-      for (const base of [0, 5]) {
-        const rows = backend.huntPreflight({ ...backend.hunt, range: range + flash + base, maxWait: 500,
-          transitionReserve: reserve, escapeContinue: true, delay: { ...backend.hunt.delay, base, nextEstimate: base },
-          scripts: { shiny, advance: null, transition: reserve ? '达克莱伊过场.txt' : '已移走.txt', seed: 'BDSP测种.txt' } });
-        expect(rows.filter((item) => item.required && item.status === 'missing').map((item) => item.id)).toEqual(required ? ['advance'] : []);
-      }
-    }
-  }
-});
-
-// SPEC-05/09：执行副本能看到局部变量之后的声明。预览不将编辑器的顶部参数列表当成依据。
-it('三份过帧脚本、简单自定义声明及全范围体型', async () => {
-  const backend = new SampleBackend();
-  const status = (advance: string, upper = 254) => backend.huntPreflight({ ...backend.hunt,
-    target: { species: 491, groups: [{ height: [0, upper] }] }, syncMode: 'noSync', syncNature: '固执',
-    scripts: { ...backend.hunt.scripts, advance, shiny: '达克莱伊.txt' } }).find((row) => row.id === 'advance')?.status;
+  const files = await backend.request('scripts.list', {});
   for (const path of ['bdsp过帧.txt', 'bdsp过帧(优化）.txt', '神奥图鉴过帧.txt']) {
-    expect(status(path)).toBe('ok');
     expect((await backend.request('scripts.read', { path })).text).toContain('_目标帧数 =');
   }
-  const path = '草稿.txt';
-  for (const text of ['# _目标帧数 = 1', 'PRINT _目标帧数', '_目标帧数 = "100"', '_目标帧数 = 1\n_目标帧数 = 2']) {
-    await backend.request('scripts.save', { path, text });
-    expect(status(path, 255)).toBe('missing');
-  }
-  await backend.request('scripts.save', { path, text: '$局部 = 1\n_目标帧数 = 20' });
-  expect(status(path, 255)).toBe('ok');
-  expect(status(path)).toBe('missing');
-});
-
-// SPEC-05/09：和桌面端共用十进制边界与物理写入规则。死分支也会占用只读参数名。
-it('过帧与游走只读参数需要唯一最外层固定整数', async () => {
-  const backend = new SampleBackend();
-  for (const [slot, name] of [['advance', '_目标帧数'], ['shiny', '_瞬移精灵槽位']] as const) {
-    const path = `${slot}.txt`;
-    const check = async (text: string, valid: boolean) => {
-      await backend.request('scripts.save', { path, text });
-      const config = { ...backend.hunt, syncMode: 'sync' as const, syncNature: '固执',
-        target: { species: 481, groups: [{}] }, scripts: { ...backend.hunt.scripts, [slot]: path } };
-      const row = backend.huntPreflight(config).find((item) => item.id === slot);
-      expect(row?.status, text).toBe(valid ? 'ok' : 'missing');
-      if (!valid) expect(row?.detail).toContain(name);
-    };
-    for (const rhs of ['0', '001', '+ 001', '-10', '- 0002147483648', '+\t2147483647']) {
-      await check(`\uFEFF$局部 = 0\r\n  ${name} = ${rhs} # ${name}=2`, true);
-    }
-    for (const rhs of ['2147483648', '-2147483649', '4294967295', '0x10', '1.0', 'true', '1+2',
-      '"100"', '(10)', '[10]', '[10][0]', '$变量', 'RAND(10)', '初始帧()', '++1', '- 1 0']) {
-      await check(`${name} = ${rhs}`, false);
-    }
-    for (const text of [`# ${name}=1\n${name}后=2`, `IF ${name}==1\nA 1\nENDIF`, `${name}+=1`,
-      `IF 1\n${name}=10\nENDIF`, `FOR 2\n${name}=10\nBREAK\nNEXT`, `FUNC 入口\n${name}=1\nENDFUNC`,
-      `IF 1\n${name}=1\nELSE\n${name}=2\nENDIF`, `WHILE 0\n${name}=1\nEND`,
-      `${name}=1\nIF 0\n${name}=2\nENDIF`, `${name}=1\n${name}+=2`]) await check(text, false);
-  }
-});
-
-// SPEC-05/09：体型双表、游走与过场各自决定是否使用参数。单 $ 后续写回也必须是直接数字。
-it('只按生效的模式检查开关写回与瞬移槽位', async () => {
-  const backend = new SampleBackend();
-  await backend.request('scripts.save', { path: '撞闪.txt', text: '_瞬移精灵槽位=1+1' });
-  for (const [body, badSwitch, badUnderground] of [
-    ['$$精灵切换开关=0', true, false],
-    ['FUNC 切换\n$精灵切换开关=0\nENDFUNC', true, false],
-    ['$精灵切换开关=0\nFUNC 补帧\n$地下过帧=-1+5\nENDFUNC', false, true],
-    ['$精灵切换开关=0\n$地下过帧+=1', false, true],
-    ['$精灵切换开关=0\n$精灵切换开关+=1', true, false],
-    ['$精灵切换开关=0\nFUNC 补帧\n$精灵切换开关=0+2\nENDFUNC', true, false],
-    ['$精灵切换开关=+ 0\nFUNC 补帧\n$精灵切换开关=- 1\n$地下过帧=+ 001\nENDFUNC', false, false],
-  ] as const) {
-    const text = `_目标帧数=+ 001\n${body}`;
-    await backend.request('scripts.save', { path: '补帧.txt', text });
-    for (const syncMode of ['off', 'sync', 'noSync'] as const) for (const species of [481, 488, 483]) {
-      for (const upper of [254, 255]) for (const reserve of [0, 10]) {
-        const rows = backend.huntPreflight({ ...backend.hunt, syncMode, syncNature: '固执', transitionReserve: reserve,
-          target: { species, groups: [{ height: [0, upper] }] },
-          scripts: { advance: '补帧.txt', shiny: '撞闪.txt', transition: '达克莱伊过场.txt' } });
-        const needsSwitch = syncMode !== 'off' && upper < 255;
-        const invalid = (badUnderground && reserve > 0) || (badSwitch && needsSwitch);
-        expect(rows.find((r) => r.id === 'advance')?.status, text).toBe(invalid ? 'missing' : 'ok');
-        expect(rows.find((r) => r.id === 'shiny')?.status).toBe(syncMode !== 'off' && species !== 483 ? 'missing' : 'ok');
-      }
-    }
-  }
-});
-
-// SPEC-14/31：只有普通定点的撞闪槽要求固定闪帧。取名和测种允许同名普通表达式。
-it('按槽位区分 _闪帧 的用途', async () => {
-  const backend = new SampleBackend();
-  const path = '两用.txt';
-  for (const [rhs, valid] of [['10', true], ['+10', true], ['+ 001', true], ['0', true], ['1000000', true],
-    ['1 + 1', false], ['"普通文字"', false], ['1000001', false], ['-1', false],
-    ['60\nFUNC 另一次\n_闪帧=30+2\nENDFUNC', false], ['60\n_闪帧+=1', false],
-    ['60\nFUNC 另一次\n_闪帧=+ 010\nENDFUNC', true]] as const) {
-    await backend.request('scripts.save', { path, text: `_闪帧 = ${rhs} # 普通参数\nA 1` });
-    const tid = backend.tidPreflight({ ...backend.tid, scripts: { seed: path, naming: path } });
-    expect(tid.find((item) => item.id === 'tidNaming')?.status).toBe('ok');
-    const hunt = backend.huntPreflight({ ...backend.hunt, start: 'script', scripts: { ...backend.hunt.scripts, seed: path, shiny: path } });
-    expect(hunt.find((item) => item.id === 'seed')?.status).toBe('ok');
-    expect(hunt.find((item) => item.id === 'shiny')?.status, rhs).toBe(valid ? 'ok' : 'missing');
-  }
+  const path = '达克莱伊.txt';
+  expect(files.find((file) => file.path === path)?.params).toEqual({ _闪帧: 60 });
+  await backend.request('scripts.save', { path, text: '_闪帧 = 1 + 1' });
+  expect(await backend.request('scripts.read', { path })).toEqual({ text: '_闪帧 = 1 + 1' });
+  expect(await backend.request('scripts.list', {})).toEqual(files);
 });
 
 // SPEC-21/9C、接口 5a：任一组的能力值非法都必须阻止保存和执行，不能用另一组掩盖。
@@ -160,8 +179,12 @@ it('能力值六项的范围与空值在自动和独立定点一致', async () =
       const filter = { [key]: [null, null, null, null, null, value] };
       const config = { ...saved, target: { ...saved.target, groups: [{}, filter] } };
       const ok = value === null || value === 1 || value === 999;
-      expect(backend.huntPreflight(config).find((item) => item.id === 'target')?.status).toBe(ok ? 'ok' : 'missing');
-      if (ok) continue;
+      if (ok) {
+        const checks = rows(await backend.request('hunt.preflight', { config }));
+        expect(checks.find((item) => item.id === 'target')?.status).toBe('ok');
+        continue;
+      }
+      await expect(backend.request('hunt.preflight', { config })).rejects.toThrow('能力值');
       await expect(backend.request('hunt.saveConfig', { config, delayUpdates: [] })).rejects.toThrow('能力值');
       await expect(backend.request('hunt.start', { config })).rejects.toThrow();
       expect(backend.hunt).toEqual(saved);
@@ -180,7 +203,6 @@ it('预检、保存、启动和独立定点在读取坏条件前给出原因', a
     { ability: 3 }, { ability: '1' }, { gender: [] }, { shiny: 'unknown' }]) {
     const filter = bad as unknown as import('../contract/types').TargetFilter;
     const config = { ...saved, target: { ...saved.target, groups: [filter] } };
-    expect(backend.huntPreflight(config).find((item) => item.id === 'target')?.status).toBe('missing');
     await expect(backend.request('hunt.saveConfig', { config, delayUpdates: [] })).rejects.toThrow('原配置未修改');
     await expect(backend.request('hunt.preflight', { config })).rejects.toThrow('原配置未修改');
     await expect(backend.request('hunt.start', { config })).rejects.toThrow('原配置未修改');
@@ -250,7 +272,6 @@ it('样例按生效名称校验自动目标与独立表的公共和附加条件'
   ]) {
     for (const starterAuto of [false, true]) {
       const config = { ...saved, starterAuto, target: { species: starterAuto ? 387 : 493, groups: [{}, bad] } };
-      expect(backend.huntPreflight(config).find(i => i.id === 'target')?.status).toBe('missing');
       for (const cmd of ['hunt.preflight', 'hunt.saveConfig', 'hunt.start'] as const) {
         await expect(backend.request(cmd, { config })).rejects.toThrow('原配置未修改');
       }

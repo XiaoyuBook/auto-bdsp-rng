@@ -1,6 +1,6 @@
 import { Children, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { BackendEvent, Commands, HuntConfig, LoopMode, PreflightItem, RoundSummary } from '../contract/types';
+import type { BackendEvent, Commands, HuntConfig, PreflightItem, RoundSummary } from '../contract/types';
 import preflight from '../../../crates/core_scenarios/tests/fixtures/sample-preflight.json';
 import { SampleBackend } from '../sample/backend';
 import { beginSeedEdit, cancelSeedEdit, connectBackend, getState, missingRequired, navigate, saveSeedEdit, setState, updateSeedEdit } from '../store';
@@ -617,52 +617,20 @@ it.each(['direct', 'preflight'] as const)('通过 %s 编辑、取消并重开普
   const reopened = await settle(backend.request('hunt.getConfig', {}));
   expect(reopened).toMatchObject({ seedConfigId: normalId, transitionConfigId: transitionId });
   expect(backend.seedConfigs.find((item) => item.id === transitionId)?.onePkNpc).toBe(true);
-  const items = backend.huntPreflight(reopened);
+  const result = await backend.request('hunt.preflight', { config: reopened });
+  const items = Array.isArray(result) ? result : result.items;
   expect(items.filter((item) => item.id === 'seedConfig' || item.id === 'transitionConfig').map(({ id, status }) => [id, status]))
     .toEqual([['seedConfig', 'ok'], ['transitionConfig', 'ok']]);
   expect(missingRequired(items)).toEqual([]);
   view();
   await vi.advanceTimersByTimeAsync(300);
+  expect(text(find(view(), 'preflight'))).toContain('样例仅演示操作，实际检查以桌面端为准');
   expect(find(view(), 'start').props.disabled).toBe(false);
   const started = find(view(), 'start').props.onClick();
   await vi.advanceTimersByTimeAsync(350);
   await started;
   for (const command of ['hunt.preflight', 'hunt.start']) {
     expect(request).toHaveBeenCalledWith(command, expect.objectContaining({ config: expect.objectContaining({ seedConfigId: normalId, transitionConfigId: transitionId }) }));
-  }
-});
-
-// SPEC-05/10/13/19: 样例依照正式预检显示首轮的必需槽，重开和未闪后的可选动作不能拦截首轮。
-const loopModes: LoopMode[] = [{ kind: 'once' }, { kind: 'count', count: 2 }, { kind: 'infinite' }];
-it.each(loopModes.flatMap((loop) => (['script', 'capture', 'correction'] as const).flatMap((start) =>
-  ['seed', 'advance', 'escape'].map((slot) => ({ loop, start, slot })))),
-)('样例定点首轮 $loop.kind / $start 缺 $slot', ({ loop, start, slot }) => {
-  const backend = new SampleBackend();
-  const config = readyHunt(backend);
-  config.loop = loop;
-  config.start = start;
-  config.existingSeed = { seed0: '0000000000000001', seed1: '0000000000000002', adv: 3 };
-  config.escapeContinue = true;
-  config.scripts = { ...config.scripts, escape: '我的/逃跑.txt', [slot]: null };
-  const checks = backend.huntPreflight(config);
-  const required = (slot === 'seed' && start === 'script') || (slot === 'advance' && config.maxWait < config.range);
-  expect(missingRequired(checks).map(({ id }) => id)).toEqual(required ? [slot] : []);
-  expect(checks.find(({ id }) => id === slot)).toMatchObject({ required, status: required ? 'missing' : 'warn' });
-  // 即使未选逃跑脚本，打开续搜开关时也必须保留正阈值保护。
-  expect(missingRequired(backend.huntPreflight({ ...config, shinyThresholdSec: 0 })).map(({ id }) => id)).toContain('parameters');
-});
-
-// SPEC-05：最大等待覆盖整个搜索区间才可留空，御三家托管始终走内置流程。
-it.each([0, 1, 60, 1_000_000_000])('过帧槽预检按搜索上限 %i 的含等边界放行', (range) => {
-  const backend = new SampleBackend();
-  const cfg = readyHunt(backend);
-  cfg.scripts.advance = null;
-  for (const maxWait of [Math.max(0, range - 1), range, Math.min(range + 1, 1_000_000_000)]) {
-    const config = { ...cfg, range, maxWait };
-    const item = backend.huntPreflight(config).find((i) => i.id === 'advance');
-    expect(item).toMatchObject({ required: maxWait < range, status: maxWait < range ? 'missing' : 'warn' });
-    expect(backend.huntPreflight({ ...config, starterAuto: true, target: { ...cfg.target, species: 387 } })
-      .some((i) => i.id === 'advance')).toBe(false);
   }
 });
 
@@ -688,15 +656,6 @@ it.each(['tid.saveConfig', 'tid.preflight', 'tid.start'] as const)('%s 拒绝空
   }
 });
 
-it.each(loopModes.flatMap((loop) => (['script', 'capture'] as const).map((start) => ({ loop, start }))))(
-  '样例自动 TID 首轮 $loop.kind / $start 缺测种脚本', ({ loop, start }) => {
-    const backend = new SampleBackend();
-    const checks = backend.tidPreflight({ ...backend.tid, loop, start, scripts: { naming: '取名.txt' } });
-    expect(missingRequired(checks).map(({ id }) => id)).toEqual(start === 'script' ? ['tidSeed'] : []);
-    expect(checks.find(({ id }) => id === 'tidSeed')?.status).toBe(start === 'script' ? 'missing' : 'warn');
-  },
-);
-
 // SPEC-19: 正式网关没有为未选逃跑脚本返回必需项，表单也应提示按反查配置收尾。
 it.each([false, true])('空逃跑槽不标为必需，反查脚本已选 %s', (reverse) => {
   const cfg = readyHunt(new SampleBackend());
@@ -708,19 +667,6 @@ it.each([false, true])('空逃跑槽不标为必需，反查脚本已选 %s', (r
   expect(text(view())).toContain('未选择逃跑脚本时按反查配置收尾');
 });
 
-// SPEC-02/03: 只有过场脚本启用且预留大于零时才要求有效的过场配置。
-it.each([undefined, 'deleted.json', 'config_cave.json', 'config_transition.json'].flatMap((id) =>
-  [false, true].flatMap((script) => [0, 1].map((reserve) => ({ id, script, reserve })))),
-)('按 $script / $reserve / $id 检查过场启用与配置', ({ id, script, reserve }) => {
-  const backend = new SampleBackend();
-  const config = readyHunt(backend);
-  const items = backend.huntPreflight({ ...config, transitionConfigId: id, transitionReserve: reserve,
-    scripts: { ...config.scripts, transition: script ? '达克莱伊过场.txt' : null } });
-  const item = items.find((check) => check.id === 'transitionConfig');
-  if (script && reserve) expect(item).toMatchObject({ required: true, status: id === 'config_transition.json' ? 'ok' : 'missing' });
-  else expect(item?.required ?? false).toBe(false);
-});
-
 // SPEC-09: 旧槽字段兼容往返，两种队首状态均只用六个脚本槽通过预检。
 it.each((['sync', 'noSync'] as const).flatMap((mode) => [false, true].map((legacy) => ({ mode, legacy }))))('预检与重开 $mode / 旧槽 $legacy', async ({ mode, legacy }) => {
   const backend = new SampleBackend();
@@ -730,7 +676,8 @@ it.each((['sync', 'noSync'] as const).flatMap((mode) => [false, true].map((legac
   await settle(backend.request('hunt.saveConfig', { config: { ...config, scripts, syncMode: mode, syncNature: '固执' } }));
   const reopened = await settle(backend.request('hunt.getConfig', {}));
   expect(reopened.scripts).toEqual(scripts);
-  const items = backend.huntPreflight(reopened);
+  const result = await backend.request('hunt.preflight', { config: reopened });
+  const items = Array.isArray(result) ? result : result.items;
   expect(missingRequired(items)).toEqual([]);
   expect(items.some(({ id }) => id === 'sync_switch' || id === 'sync_shiny')).toBe(false);
 });
@@ -757,8 +704,6 @@ it.each([
     shinyThresholdSec: managed ? 4.5 : 6.5, starterShinyThresholdSec: managed ? 6.5 : 5.5,
   }));
   expect(text(tree)).toContain(battle ? '「去吧/上吧」到战斗按钮' : '「出现了！」到「去吧/上吧」');
-  expect(backend.huntPreflight(cfg).find((item) => item.id === 'shinyDialog')?.detail)
-    .toBe(battle ? '判闪对话与御三家战斗按钮' : '判闪对话');
   expect(text(tree)).toContain('间隔达到阈值');
   if (!managed) {
     expect(text(tree)).toContain('设为 0 可关闭自动判闪');
@@ -868,23 +813,6 @@ it.each((['tid', 'sid'] as const).flatMap((key) => [-1, 65536, 0.5, NaN, Infinit
     await vi.advanceTimersByTimeAsync(160);
     await check;
     expect((await settle(backend.request('hunt.getConfig', {}))).profile).toEqual({ version: 'BDSP', tid: 12345, sid: 54321 });
-  },
-);
-
-// SPEC-32: 预览与桌面遵循相同的版本独占规则，双版本和旧配置可查两边。
-it.each([
-  ...[483, 243, 244, 245, 250].map((species) => ({ species, exclusive: 'BD' })),
-  ...[484, 144, 145, 146, 249].map((species) => ({ species, exclusive: 'SP' })),
-  { species: 493, exclusive: 'BDSP' },
-].flatMap(({ species, exclusive }) => (['BD', 'SP', 'BDSP', undefined] as const).map((version) => ({ species, exclusive, version }))))(
-  '版本 $version 的定点物种 $species（$exclusive）预检', async ({ species, exclusive, version }) => {
-    const backend = new SampleBackend();
-    const draft = readyHunt(backend);
-    const config = { ...draft, target: { ...draft.target, species }, profile: version ? { version, tid: 0, sid: 65535 } : undefined };
-    const preflight = await settle(backend.request('hunt.preflight', { config }));
-    const items = Array.isArray(preflight) ? preflight : preflight.items;
-    const compatible = !version || version === 'BDSP' || exclusive === 'BDSP' || version === exclusive;
-    expect(missingRequired(items).map((item) => item.id)).toEqual(compatible ? [] : ['target']);
   },
 );
 

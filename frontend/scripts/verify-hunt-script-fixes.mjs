@@ -1,8 +1,10 @@
 // 启动开发预览后运行 node frontend/scripts/verify-hunt-script-fixes.mjs [预览地址]。
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { chromium } from 'playwright-core';
 
 const base = process.argv[2] ?? 'http://127.0.0.1:5173/';
+const preflight = JSON.parse(readFileSync(new URL('../../crates/core_scenarios/tests/fixtures/sample-preflight.json', import.meta.url), 'utf8'));
 const browser = await chromium.launch({ channel: 'msedge' });
 try {
   for (const [slot, path] of [['transition', '达克莱伊过场.txt'], ['escape', '我的/逃跑.txt']]) {
@@ -10,13 +12,21 @@ try {
     page.setDefaultTimeout(10000);
     await page.goto(`${base}?scene=setup&page=static`);
     await page.waitForFunction(() => window.__store?.getState().connected);
-    // SPEC-03/19：只注入失效路径，让样例实际检查文件，选择、预检与保存都经过 React。
-    await page.evaluate((slot) => {
+    // SPEC-03/19：失效路径回放网关缺项，选择有效脚本后恢复样例回执。取消和保存仍由页面处理。
+    await page.evaluate(({ slot, path, issue }) => {
       const backend = window.__backend;
       backend.hunt.escapeContinue = slot === 'escape';
       backend.hunt.scripts.shiny = '达克莱伊.txt';
       backend.hunt.scripts[slot] = '已移走.txt';
-    }, slot);
+      const request = backend.request.bind(backend);
+      backend.request = async (command, payload) => {
+        const result = await request(command, payload);
+        if (command === 'hunt.preflight' && payload.config.scripts[slot] !== path) {
+          result.items = [...result.items.filter((item) => item.id !== slot), issue];
+        }
+        return result;
+      };
+    }, { slot, path, issue: preflight[slot] });
     await page.locator('[data-nav=hunt]').click();
     const advanced = page.getByRole('button', { name: '过场与逃跑续搜' });
     const target = page.locator(`[data-slot=${slot}]`);
