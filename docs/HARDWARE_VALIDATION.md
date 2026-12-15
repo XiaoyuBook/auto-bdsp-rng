@@ -100,11 +100,11 @@ PAD-01 在当晚多次复现，12 月 8 日 00:07 玩家确认修复版实机通
 
 **2026-12-09 代码审查，提交 `d4b8ab2`。** 用户确认 `SPEC-LOCK` 要求自动定点、御三家托管、自动 TID 从任务获准启动到停机收尾完成，全程锁住玩家的虚拟手柄。准备、搜索、倒计时等暂时不向伊机控发键的阶段也在锁定范围内。当前状态为待修复、待实机复测。
 
-**最小反例。** 连接伊机控，保持虚拟手柄关闭，启动自动定点。进入撞闪倒计时后，从主窗「伊机控 → 打开虚拟手柄」，轻按默认键盘 `L`（Switch 的 A 键）。开窗入口只检查设备已连接，宿主启用键盘时只检查连接及当前动作租约。倒计时没有动作持有租约时，这条路径允许手动 A 送往串口。[主窗入口](../frontend/src/ui/Shell.tsx#L404)、[开窗请求](../frontend/src/store.ts#L318)、[宿主启用键盘](../tauri-shell/src/host/host_commands.rs#L613)、[键盘租约检查](../tauri-shell/src/host/keyboard_hook.rs#L1161)、[手动通道](../crates/controller_port/src/controller.rs#L478)
+**最小反例。** 连接伊机控，保持虚拟手柄关闭，启动自动定点。进入撞闪倒计时后，从主窗「伊机控 → 打开虚拟手柄」，轻按默认键盘 `L`（Switch 的 A 键）。开窗入口只检查设备已连接，宿主启用键盘时只检查连接及当前动作租约。倒计时没有动作持有租约时，这条路径允许手动 A 送往串口。[主窗入口](../frontend/src/ui/Shell.tsx#L405)、[开窗请求](../frontend/src/store.ts#L342)、[宿主启用键盘](../tauri-shell/src/host/host_commands.rs#L615)、[键盘租约检查](../tauri-shell/src/host/keyboard_hook.rs#L1161)、[手动通道](../crates/controller_port/src/controller.rs#L478)
 
 **修复验收。** 保留上述反例，模拟串口应收到 **0 次手动 A**。三类自动任务都应覆盖启动前浮窗已启用、运行中打开或重新启用浮窗的情况。从任务启动到正常结束、取消或故障的收尾完成，手动输入始终无效，自动流程自身的保活及停机保护仍可发键。收尾完成后，玩家主动启用虚拟手柄，再轻按一次 `L` 应发出一次 A。
 
-**2026-12-09 代码修复与离线回归（待实机复测）。** 在 `controller_port` 新增任务级预留 `AutomationReservation`（[预留入口](../crates/controller_port/src/controller.rs#L249)、[`input_locked`](../crates/controller_port/src/controller.rs#L45)），由[`launch_automation`](../crates/bdsp_core_gateway/src/automation.rs#L940)在自动定点、御三家托管、自动 TID 获准启动时持有，直至正常结束、取消或故障归中收尾完成后释放；[宿主开窗与键盘状态](../tauri-shell/src/host/host_commands.rs#L432)及[键盘钩子](../tauri-shell/src/host/keyboard_hook.rs#L991)统一按 `input_locked()` 拦截手动启用和输入。修复前撞闪倒计时重开反例收到 1 次手动 A；修复后离线回归全部通过（[串口与间隙属性](../crates/controller_port/tests/easycon.rs#L620)、[三类任务接管](../crates/bdsp_core_gateway/tests/support/synthetic_tasks.rs#L136)、[宿主开窗与恢复](../tauri-shell/src/host/host_commands.rs#L1553)、[倒计时反例与故障收尾回放](../crates/core_scenarios/tests/spec_lock.rs#L70)），**待实机复测（HW-05）**。
+**2026-12-09 代码修复与离线回归（待实机复测）。** 在 `controller_port` 新增任务级预留 `AutomationReservation`（[预留入口](../crates/controller_port/src/controller.rs#L249)、[`input_locked`](../crates/controller_port/src/controller.rs#L45)），由[`launch_automation`](../crates/bdsp_core_gateway/src/automation.rs#L940)在自动定点、御三家托管、自动 TID 获准启动时持有，直至正常结束、取消或故障归中收尾完成后释放；[宿主开窗与键盘状态](../tauri-shell/src/host/host_commands.rs#L434)及[键盘钩子](../tauri-shell/src/host/keyboard_hook.rs#L991)统一按 `input_locked()` 拦截手动启用和输入。修复前撞闪倒计时重开反例收到 1 次手动 A；修复后离线回归全部通过（[串口与间隙属性](../crates/controller_port/tests/easycon.rs#L620)、[三类任务接管](../crates/bdsp_core_gateway/tests/support/synthetic_tasks.rs#L136)、[宿主开窗与恢复](../tauri-shell/src/host/host_commands.rs#L1555)、[倒计时反例与故障收尾回放](../crates/core_scenarios/tests/spec_lock.rs#L70)），**待实机复测（HW-05）**。
 
 ## 自动定点 · 首轮直接捕获 Seed（HUNT-01）
 
@@ -132,7 +132,7 @@ PAD-01 在当晚多次复现，12 月 8 日 00:07 玩家确认修复版实机通
 
 **修复验收。** 自定义任务应读到 4.800 秒，测得 4.500 秒时按未闪处理。再开启托管，应用另一组校准值并启动，托管任务应读到该值。分别对照默认关键词和手动切换关键词，检查每次只更新当前任务模式使用的阈值。
 
-**2026-12-09 代码修复与离线回归（待实机复测）。** 修正[判闪校准应用逻辑](../frontend/src/pages/Tools.tsx#L442)：校准关键词仍按物种默认并允许手动切换，点击「应用建议阈值」时改为按当前最新「御三家全自动」开关（`starterAuto`）决定写入 `shinyThresholdSec` 或 `starterShinyThresholdSec`，且仅更新对应字段。修复前草苗龟自定义脚本点击应用后普通阈值仍停在 `4.000 s`；修复后通过共享载荷夹具（[校准载荷](../crates/core_scenarios/tests/fixtures/shiny-calibration.json)）贯穿前端点击到后端任务读取与判闪决策，离线回归全部通过（[前端模式与写回属性](../frontend/src/pages/wave3-tools.test.ts#L219)、[自定义脚本读值判未闪与托管冻结阈值回放](../crates/core_scenarios/tests/spec26_calibration.rs#L18)），**待实机复测（HW-08）**。
+**2026-12-09 代码修复与离线回归（待实机复测）。** 修正[判闪校准应用逻辑](../frontend/src/pages/Tools.tsx#L442)：校准关键词仍按物种默认并允许手动切换，点击「应用建议阈值」时改为按当前最新「御三家全自动」开关（`starterAuto`）决定写入 `shinyThresholdSec` 或 `starterShinyThresholdSec`，且仅更新对应字段。修复前草苗龟自定义脚本点击应用后普通阈值仍停在 `4.000 s`；修复后通过共享载荷夹具（[校准载荷](../crates/core_scenarios/tests/fixtures/shiny-calibration.json)）贯穿前端点击到后端任务读取与判闪决策，离线回归全部通过（[前端模式与写回属性](../frontend/src/pages/wave3-tools.test.ts#L220)、[自定义脚本读值判未闪与托管冻结阈值回放](../crates/core_scenarios/tests/spec26_calibration.rs#L18)），**待实机复测（HW-08）**。
 
 <a id="hunt-first-dialog-timeout"></a>
 
@@ -211,7 +211,7 @@ PAD-01 在当晚多次复现，12 月 8 日 00:07 玩家确认修复版实机通
 
 **根因与最小反例。** 网关推送与缓存 `WorkflowEvent::SearchSnapshotPublished` 时（[`on_event`](../crates/bdsp_core_gateway/src/automation.rs#L1381)）仅写入顶层 `seed0` / `seed1`，未写入 `SearchSnapshot` 契约要求的嵌套 `seed: { seed0, seed1 }` 对象；「轮次记录」页（[Records.tsx](../frontend/src/pages/Records.tsx#L360)）渲染快照时直接访问 `snapshot.seed.seed0`，抛出未捕获 `TypeError: Cannot read properties of undefined (reading 'seed0')` 导致整棵 React 树卸载。
 
-**2026-12-10 代码修复与离线回归（待实机复测）。** 网关发布并缓存搜索快照时补齐规范化大写的 `seed: { seed0, seed1 }` 与 `searchId`（同时保留顶层 `seed0`/`seed1` 兼容既有消费者），前端「轮次记录」同步兼容嵌套 `seed` 与顶层/缺省回退；修复前属性测试在后端快照断言与前端 `Records.tsx:350` 均精确复现崩溃，修复后离线回归全部通过（[`search_snapshot_wire_and_records_snapshots_always_include_seed_object`](../crates/bdsp_core_gateway/src/automation.rs#L1913)、[前端轮次记录渲染属性](../frontend/src/pages/wave3-tools.test.ts#L458)），**待实机复测**。
+**2026-12-10 代码修复与离线回归（待实机复测）。** 网关发布并缓存搜索快照时补齐规范化大写的 `seed: { seed0, seed1 }` 与 `searchId`（同时保留顶层 `seed0`/`seed1` 兼容既有消费者），前端「轮次记录」同步兼容嵌套 `seed` 与顶层/缺省回退；修复前属性测试在后端快照断言与前端 `Records.tsx:350` 均精确复现崩溃，修复后离线回归全部通过（[`search_snapshot_wire_and_records_snapshots_always_include_seed_object`](../crates/bdsp_core_gateway/src/automation.rs#L1913)、[前端轮次记录渲染属性](../frontend/src/pages/wave3-tools.test.ts#L459)），**待实机复测**。
 
 ## 2026-12-13 第三轮候选复测安排
 

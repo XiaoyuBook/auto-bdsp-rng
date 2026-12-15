@@ -626,6 +626,9 @@ pub(crate) fn native_window(app: &AppHandle, label: &str) -> Option<isize> {
 }
 
 #[cfg(test)]
+mod bench;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
