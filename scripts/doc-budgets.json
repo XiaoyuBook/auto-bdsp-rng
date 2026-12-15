@@ -1,8 +1,11 @@
 {
-  "note": "常设规范、契约与架构文档的字符上限（按 Unicode 码点计）。只在内容确实需要时提高，并在提交说明中写明理由。登记簿和历史记录不设上限。",
+  "note": "常设规范、评审清单、契约与架构文档的字符上限（按 Unicode 码点计）。只在内容确实需要时提高，并在提交说明中写明理由。登记簿和历史记录不设上限。",
   "ceilings": {
     "AGENTS.md": 3000,
     "docs/CODING_RULES.md": 6000,
+    "docs/defensive-patterns/README.md": 2000,
+    "docs/defensive-patterns/configuration.md": 8000,
+    "docs/defensive-patterns/automation.md": 8000,
     "docs/BEHAVIOR_SPEC.md": 56000,
     "docs/RUST_TAURI_ARCHITECTURE.md": 51000
   }

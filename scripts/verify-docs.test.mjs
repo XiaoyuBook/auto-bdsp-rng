@@ -228,6 +228,112 @@ describe('SPEC 追踪', () => {
   });
 });
 
+describe('防御性模式', () => {
+  const ENTRY = (id, overrides = {}) => {
+    const fields = {
+      适用: '改配置写入口。',
+      防止: '`X07`、`S02`',
+      评审时问: '\n- 写入前复核原件吗？',
+      验证: '改坏原件后断言逐字节不变。',
+      依据: 'R.2、`SPEC-01`',
+      现有回归: '[`kept_original`](../../crates/a/tests/t.rs)',
+      ...overrides,
+    };
+    return [`## ${id}：写盘前复核原件`, '', ...Object.entries(fields).map(([name, text]) => `**${name}**：${text}`), ''].join('\n');
+  };
+  const repo = (pages, readme = Object.keys(pages).map((name) => `[页](${name})`).join(' ')) => ({
+    'docs/DEFECT_REGISTER.md': '|编号|说明|\n|---|---|\n|X07|损坏原件|\n|S02|先保存|\n|H|来源|\n',
+    'docs/CODING_RULES.md': '# 编码规则\n## R.2：边界解析\n### 原因\n## R.3：一处判定\n',
+    'docs/BEHAVIOR_SPEC.md': SPEC,
+    'crates/a/src/lib.rs': SPEC_SOURCE,
+    'crates/a/tests/t.rs': '#[test]\nfn kept_original() {}\n',
+    'docs/defensive-patterns/README.md': `# 防御性模式\n\n${readme}\n\n\`\`\`md\n## 示例：代码块里的标题不算条目\n\`\`\`\n`,
+    ...Object.fromEntries(Object.entries(pages).map(([name, text]) => [`docs/defensive-patterns/${name}`, `# 页\n\n${text}`])),
+  });
+
+  test('格式齐全、引用存在且已列入路由表时通过', () => {
+    // 代码围栏里的标题和字段只是示例，不算条目。
+    const example = '```md\n## 示例\n**适用**：x\n```\n';
+    assert.deepEqual(check(repo({ 'configuration.md': `${ENTRY('CFG.1')}\n${example}\n${ENTRY('CFG.2')}` })).errors, []);
+  });
+
+  test('反例：12-15 另一会话起草的 CFG.1，字段名不符且回归链接为本机盘符路径', () => {
+    const draft = [
+      '## CFG.1：配置提交时必须重新确认磁盘原件有效',
+      '**适用范围**：配置事务。',
+      '**防止的缺陷**：`S02`、`X07`',
+      '**评审检查**：提交前是否复核原件？',
+      '**验证要求**：改坏原件。',
+      '**依据**：R.2、R.3、`SPEC-9C`',
+      '**现有回归**：[prepared_tid_preserves_damage_during_takeover (line 229)](D:/codex_project/auto_bdsp_rng/crates/bdsp_core_gateway/tests/hunt_transactions.rs:229)',
+      '',
+    ].join('\n');
+    const { errors } = check(repo({ 'configuration.md': draft }));
+    assert.equal(errors.length, 2, errors.join('\n'));
+    assert.ok(errors.some((error) => /链接指向本机绝对路径/.test(error)));
+    assert.ok(errors.some((error) => /CFG.1 的字段应依次为 适用、防止、评审时问、验证、依据、现有回归/.test(error)));
+  });
+
+  test('反例：编号重复、前缀不一致、标题不合格式、页面未列入路由表', () => {
+    const duplicate = check(repo({ 'a.md': ENTRY('CFG.1'), 'b.md': ENTRY('CFG.1') }));
+    assert.equal(duplicate.errors.length, 1);
+    assert.match(duplicate.errors[0], /编号 CFG.1 已在 docs\/defensive-patterns\/a.md:3 使用/);
+    assert.match(check(repo({ 'a.md': `${ENTRY('CFG.1')}\n${ENTRY('AUT.2')}` })).errors[0], /AUT.2 的前缀与本页首条 CFG 不一致/);
+    assert.match(check(repo({ 'a.md': `## 杂项\n\n${ENTRY('CFG.1')}` })).errors[0], /条目标题应为/);
+    assert.match(check(repo({ 'a.md': ENTRY('CFG.1') }, '无链接')).errors[0], /路由表没有链接到 docs\/defensive-patterns\/a.md/);
+  });
+
+  test('反例：缺陷、规则、条款不存在，回归名不在目标文件中', () => {
+    const cases = [
+      [{ 防止: '`X99`' }, /不存在的缺陷 X99/],
+      [{ 防止: '无' }, /至少引用一个缺陷编号/],
+      [{ 防止: '`H`' }, /至少引用一个缺陷编号/],
+      [{ 依据: 'R.9' }, /不存在的规则 R.9/],
+      // 拼接写出不存在的条款，避免本文件被门禁当成源码引用。
+      [{ 依据: `\`${['SPEC', '77'].join('-')}\`` }, /不存在的条款 SPEC.77/],
+      [{ 依据: '见上文' }, /至少引用一条编码规则或行为条款/],
+      [{ 现有回归: '[`renamed_test`](../../crates/a/tests/t.rs)' }, /回归 renamed_test 不在 crates\/a\/tests\/t.rs 中/],
+      [{ 现有回归: '无' }, /至少链接一个测试/],
+    ];
+    for (const [overrides, expected] of cases) {
+      const { errors } = check(repo({ 'a.md': ENTRY('CFG.1', overrides) }));
+      assert.equal(errors.length, 1, `${JSON.stringify(overrides)}\n${errors.join('\n')}`);
+      assert.match(errors[0], expected);
+    }
+    // 文件名作文字的链接只核对目标存在，由通用链接检查负责。
+    assert.deepEqual(check(repo({ 'a.md': ENTRY('CFG.1', { 现有回归: '[t.rs](../../crates/a/tests/t.rs)' }) })).errors, []);
+  });
+
+  test('属性：字段序列恰为六个字段按序时才通过；缺陷违规数等于引用中不存在的编号数', () => {
+    const names = ['适用', '防止', '评审时问', '验证', '依据', '现有回归'];
+    for (const seed of [2, 17, 20261215]) {
+      const random = rng(seed);
+      for (let round = 0; round < 40; round++) {
+        // 随机删除、重复或交换字段。
+        let order = names.filter(() => random() > 0.12);
+        if (random() < 0.3 && order.length > 1) {
+          const i = Math.floor(random() * (order.length - 1));
+          order = [...order.slice(0, i), order[i + 1], order[i], ...order.slice(i + 2)];
+        }
+        if (random() < 0.15) order.push(order[0] ?? '适用');
+        const pool = ['X07', 'S02', 'X99', 'C01a', 'S02'];
+        const cited = pool.filter(() => random() < 0.5);
+        const missing = cited.filter((id) => !['X07', 'S02'].includes(id)).length;
+        const valid = order.join('/') === names.join('/');
+        const body = ENTRY('CFG.1', { 防止: cited.map((id) => `\`${id}\``).join('、') || '`X07`' });
+        const kept = body
+          .split('\n')
+          .filter((line) => !/^\*\*/.test(line))
+          .concat(order.map((name) => body.split('\n').find((line) => line.startsWith(`**${name}**`))))
+          .join('\n');
+        const { errors } = check(repo({ 'a.md': kept }));
+        const expected = valid ? missing : 1;
+        assert.equal(errors.length, expected, `seed=${seed} round=${round} order=${order} cited=${cited}\n${errors.join('\n')}`);
+      }
+    }
+  });
+});
+
 describe('决策记录与体积上限', () => {
   test('决策记录的文件名和开头三行', () => {
     const ok = '# 决策：标题\n\n状态：已否决 — 成本过高\n';

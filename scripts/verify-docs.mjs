@@ -10,6 +10,11 @@ import { fileURLToPath } from 'node:url';
 export const BASELINE_PATH = 'scripts/verify-docs.baseline.json';
 export const BUDGETS_PATH = 'scripts/doc-budgets.json';
 export const SPEC_PATH = 'docs/BEHAVIOR_SPEC.md';
+export const RULES_PATH = 'docs/CODING_RULES.md';
+export const DEFECTS_PATH = 'docs/DEFECT_REGISTER.md';
+export const PATTERNS_DIR = 'docs/defensive-patterns/';
+// 防御性模式条目的六个字段，顺序固定，见 docs/defensive-patterns/README.md。
+const PATTERN_FIELDS = ['适用', '防止', '评审时问', '验证', '依据', '现有回归'];
 
 // 没有 .git 的同步副本退回目录遍历，跳过依赖、产物、子模块和本机说明。
 const WALK_SKIP = new Set(['.git', 'node_modules', 'target', 'dist', 'third_party', '.venv', 'build', 'release', 'logs']);
@@ -245,6 +250,7 @@ export function checkRepository({ root, files, baseline = [], budgets = {} }) {
 
   errors.push(...checkSpecTrace(root, files, cache));
   errors.push(...checkDecisions(root, files, cache));
+  errors.push(...checkDefensivePatterns(root, files, cache));
 
   for (const [file, ceiling] of Object.entries(budgets)) {
     if (!fileSet.has(file)) {
@@ -275,17 +281,114 @@ function checkDecisions(root, files, cache) {
   return errors;
 }
 
+/**
+ * 防御性模式的格式与引用（第一阶段只查格式和引用，是否遵守由评审和测试负责）：
+ * 编号全局唯一且同页前缀一致；六个字段齐全且按序；“防止”中的缺陷编号在缺陷登记中存在；
+ * “依据”中的 R.n 和 SPEC 条款存在；“现有回归”中以标识符为文字的链接，目标文件里能找到该名字；
+ * 每页都列在 README 的路由表中。
+ */
+function checkDefensivePatterns(root, files, cache) {
+  const errors = [];
+  const readme = `${PATTERNS_DIR}README.md`;
+  const pages = files.filter((file) => file.startsWith(PATTERNS_DIR) && /^[^/]+\.md$/.test(file.slice(PATTERNS_DIR.length)) && file !== readme);
+  if (pages.length === 0) return errors;
+  const fileSet = new Set(files);
+  const defects = new Set();
+  if (fileSet.has(DEFECTS_PATH)) {
+    for (const match of readText(root, DEFECTS_PATH, cache).matchAll(/^\|([A-Z]+\d[0-9A-Za-z]*)\|/gm)) defects.add(match[1]);
+  }
+  const rules = new Set();
+  if (fileSet.has(RULES_PATH)) {
+    for (const match of readText(root, RULES_PATH, cache).matchAll(/^## (R\.\d+)：/gm)) rules.add(match[1]);
+  }
+  const specs = fileSet.has(SPEC_PATH) ? specClauses(readText(root, SPEC_PATH, cache)).defined : new Set();
+  const routed = new Set(
+    fileSet.has(readme)
+      ? markdownLinks(readText(root, readme, cache)).map(({ dest }) => `${PATTERNS_DIR}${decode(dest.split('#')[0])}`)
+      : [],
+  );
+  const owners = new Map();
+
+  for (const page of pages) {
+    if (!routed.has(page)) errors.push(`${readme}: 路由表没有链接到 ${page}`);
+    const sections = [];
+    for (const { line, text } of contentLines(readText(root, page, cache))) {
+      if (/^#{1,2}\s/.test(text)) {
+        if (text.startsWith('# ')) {
+          sections.push(null);
+          continue;
+        }
+        const heading = /^## ([A-Z]{2,4})\.(\d+)：\S/.exec(text);
+        if (!heading) {
+          errors.push(`${page}:${line}: 条目标题应为“## 前缀.编号：一句话要求”`);
+          sections.push(null);
+          continue;
+        }
+        sections.push({ line, prefix: heading[1], id: `${heading[1]}.${heading[2]}`, fields: [] });
+        continue;
+      }
+      const section = sections.at(-1);
+      if (!section) continue;
+      const field = /^\*\*([^*]+)\*\*：(.*)$/.exec(text);
+      if (field) section.fields.push({ name: field[1], line, text: field[2] });
+      else if (section.fields.length > 0) section.fields.at(-1).text += `\n${text}`;
+    }
+    const patterns = sections.filter(Boolean);
+    for (const pattern of patterns) {
+      const where = `${page}:${pattern.line}`;
+      if (pattern.prefix !== patterns[0].prefix) errors.push(`${where}: ${pattern.id} 的前缀与本页首条 ${patterns[0].prefix} 不一致`);
+      if (owners.has(pattern.id)) errors.push(`${where}: 编号 ${pattern.id} 已在 ${owners.get(pattern.id)} 使用`);
+      else owners.set(pattern.id, where);
+      const names = pattern.fields.map((field) => field.name);
+      if (names.join('/') !== PATTERN_FIELDS.join('/')) {
+        errors.push(`${where}: ${pattern.id} 的字段应依次为 ${PATTERN_FIELDS.join('、')}，实际为 ${names.join('、') || '无'}`);
+        continue;
+      }
+      const field = (name) => pattern.fields.find((item) => item.name === name);
+      const prevents = field('防止');
+      const cited = [...prevents.text.matchAll(/`([A-Z]+\d[0-9A-Za-z]*)`/g)].map((match) => match[1]);
+      if (cited.length === 0) errors.push(`${page}:${prevents.line}: ${pattern.id} 的“防止”至少引用一个缺陷编号`);
+      for (const id of cited) {
+        if (!defects.has(id)) errors.push(`${page}:${prevents.line}: ${pattern.id} 引用了 ${DEFECTS_PATH} 中不存在的缺陷 ${id}`);
+      }
+      const basis = field('依据');
+      const ruleRefs = [...basis.text.matchAll(/\bR\.\d+\b/g)].map((match) => match[0]);
+      const specRefs = [...basis.text.matchAll(/\bSPEC-[0-9A-Z]+\b/g)].map((match) => match[0]);
+      if (ruleRefs.length + specRefs.length === 0) errors.push(`${page}:${basis.line}: ${pattern.id} 的“依据”至少引用一条编码规则或行为条款`);
+      for (const id of ruleRefs) {
+        if (!rules.has(id)) errors.push(`${page}:${basis.line}: ${pattern.id} 引用了 ${RULES_PATH} 中不存在的规则 ${id}`);
+      }
+      for (const id of specRefs) {
+        if (!specs.has(id)) errors.push(`${page}:${basis.line}: ${pattern.id} 引用了 ${SPEC_PATH} 中不存在的条款 ${id}`);
+      }
+      const regression = field('现有回归');
+      const links = markdownLinks(regression.text);
+      if (links.length === 0) errors.push(`${page}:${regression.line}: ${pattern.id} 的“现有回归”至少链接一个测试`);
+      for (const { label, dest } of links) {
+        const name = label.replace(/`/g, '').trim();
+        const path = decode(dest.split('#')[0]);
+        if (!IDENTIFIER.test(name) || !path || LOCAL_PATH.test(path) || /^[a-z][a-z0-9+.-]*:/i.test(path)) continue;
+        const target = relative(root, resolve(root, dirname(page), path)).split(sep).join('/');
+        // 目标不存在由通用链接检查报告，这里只核对名字。
+        if (!fileSet.has(target)) continue;
+        const word = name.split('::').pop();
+        if (!new RegExp(`(?<![A-Za-z0-9_])${word}(?![A-Za-z0-9_])`).test(readText(root, target, cache))) {
+          errors.push(`${page}:${regression.line}: ${pattern.id} 的回归 ${name} 不在 ${target} 中`);
+        }
+      }
+    }
+  }
+  return errors;
+}
+
 /** `.gitmodules` 中声明的子模块路径。 */
 function submodulePaths(root, cache) {
   if (!existsSync(join(root, '.gitmodules'))) return [];
   return [...readText(root, '.gitmodules', cache).matchAll(/^\s*path\s*=\s*(.+?)\s*$/gm)].map((match) => match[1]);
 }
 
-/** 行为规格条款与源码注释、追踪表互相对应。 */
-function checkSpecTrace(root, files, cache) {
-  const errors = [];
-  if (!files.includes(SPEC_PATH)) return errors;
-  const spec = readText(root, SPEC_PATH, cache);
+/** 行为规格中的条款（`###` 标题里的编号）与第 9 节追踪表的行。 */
+function specClauses(spec) {
   const defined = new Set();
   const tableRows = new Set();
   let inTable = false;
@@ -301,6 +404,14 @@ function checkSpecTrace(root, files, cache) {
     const row = /^\|\s*`(SPEC-[0-9A-Z]+)`\s*\|/.exec(text);
     if (inTable && row) tableRows.add(row[1]);
   }
+  return { defined, tableRows };
+}
+
+/** 行为规格条款与源码注释、追踪表互相对应。 */
+function checkSpecTrace(root, files, cache) {
+  const errors = [];
+  if (!files.includes(SPEC_PATH)) return errors;
+  const { defined, tableRows } = specClauses(readText(root, SPEC_PATH, cache));
   const commented = new Set();
   for (const file of files) {
     if (!SOURCE_DIRS.some((dir) => file.startsWith(dir)) || !SOURCE_EXT.test(file)) continue;
