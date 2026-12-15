@@ -19,7 +19,7 @@ use serde_json::Value;
 use crate::{
     hunt::HuntRecipe,
     ports::WorkflowFailure,
-    scripts::{ADVANCE_PARAMETER, FrozenScripts, SWITCH_LOCAL, TELEPORT_PARAMETER},
+    scripts::{ADVANCE_PARAMETER, FrozenScript, FrozenScripts, SWITCH_LOCAL, TELEPORT_PARAMETER},
 };
 
 /// SPEC-09: 与原版 `auto_rng_panel.py` 及前端摘要口径一致，仅当至少一组条件
@@ -117,8 +117,7 @@ pub struct HuntPreflight<'a> {
     pub existing_seed: Option<(SeedPair64, u64)>,
 }
 
-/// TID 预检使用提交的配置。
-// SPEC-24: 取名后交给玩家核对，设备准入不要求 OCR。
+/// SPEC-24：取名结果由玩家核对。只有脚本自身的文字标签才需要 OCR 引擎。
 pub struct TidPreflight<'a> {
     pub request: &'a PreflightRequest,
     pub devices: PreflightDevices,
@@ -324,8 +323,8 @@ fn hunt_checker<'a>(config: &HuntConfig) -> ReadinessChecker<HuntPreflight<'a>> 
         // SPEC-10: 从玩家现场起步可完成首轮，未配脚本时只禁止重开。
         let required = ctx.config.start == StartPoint::Script;
         Some(script_item(
-            ctx.scripts,
-            "seed",
+            ctx.scripts.get("seed"),
+            ctx.devices,
             "seed",
             "测种脚本",
             required,
@@ -343,7 +342,7 @@ fn hunt_checker<'a>(config: &HuntConfig) -> ReadinessChecker<HuntPreflight<'a>> 
                     // SPEC-09: 同一撞闪脚本按实际队首选择瞬移手；只有两种游走精灵会注入槽位。
                     Some(format!("撞闪脚本须声明固定整数参数 {TELEPORT_PARAMETER}"))
                 }
-                _ => None,
+                Some(script) => script.missing_ocr(ctx.devices.ocr_ready),
             };
             check_item(
                 "shiny",
@@ -388,7 +387,7 @@ fn hunt_checker<'a>(config: &HuntConfig) -> ReadinessChecker<HuntPreflight<'a>> 
                         } else {
                             format!("过帧脚本须在主流程中声明一次可注入的整数参数 {ADVANCE_PARAMETER}")
                         }
-                    })
+                    }).or_else(|| script.missing_ocr(ctx.devices.ocr_ready))
                 }
             };
             check_item(
@@ -402,21 +401,35 @@ fn hunt_checker<'a>(config: &HuntConfig) -> ReadinessChecker<HuntPreflight<'a>> 
     });
     checker.register(move |ctx| {
         Some(script_item(
-            ctx.scripts,
-            "reverse",
+            ctx.scripts.get("reverse"),
+            ctx.devices,
             "reverse",
             "捕捉反查脚本",
             spec.map_or_else(|| selected(ctx, "reverse"), |spec| spec.requires_summary),
         ))
     });
     checker.register(move |ctx| {
-        transition_configured(ctx, custom)
-            .then(|| script_item(ctx.scripts, "transition", "transition", "过场脚本", true))
+        transition_configured(ctx, custom).then(|| {
+            script_item(
+                ctx.scripts.get("transition"),
+                ctx.devices,
+                "transition",
+                "过场脚本",
+                true,
+            )
+        })
     });
     checker.register(move |ctx| {
         // SPEC-19: 未选逃跑脚本时允许正常收尾，反查槽独立生效。
-        (custom && ctx.config.escape_continue && selected(ctx, "escape"))
-            .then(|| script_item(ctx.scripts, "escape", "escape", "逃跑脚本", true))
+        (custom && ctx.config.escape_continue && selected(ctx, "escape")).then(|| {
+            script_item(
+                ctx.scripts.get("escape"),
+                ctx.devices,
+                "escape",
+                "逃跑脚本",
+                true,
+            )
+        })
     });
     checker.register(move |ctx| {
         if !custom {
@@ -512,8 +525,8 @@ fn tid_checker<'a>() -> ReadinessChecker<TidPreflight<'a>> {
     });
     checker.register(|ctx| {
         Some(script_item(
-            ctx.scripts,
-            "seed",
+            ctx.scripts.get("seed"),
+            ctx.devices,
             "tidSeed",
             "TID 测种脚本",
             // SPEC-13: 直接捕获可先完成首轮；未配测种脚本时只禁止启动下一轮。
@@ -522,8 +535,8 @@ fn tid_checker<'a>() -> ReadinessChecker<TidPreflight<'a>> {
     });
     checker.register(|ctx| {
         Some(script_item(
-            ctx.scripts,
-            "naming",
+            ctx.scripts.get("naming"),
+            ctx.devices,
             "tidNaming",
             "取名脚本",
             true,
@@ -605,20 +618,24 @@ fn template_item(
 }
 
 fn script_item(
-    scripts: &FrozenScripts,
-    slot: &str,
+    script: Option<&FrozenScript>,
+    devices: PreflightDevices,
     id: &str,
     label: &str,
     required: bool,
 ) -> ReadinessCheckItem {
-    condition(
-        id,
-        label,
-        required,
-        scripts.contains_key(slot),
-        "脚本未选择或编译失败",
-        "选择可编译的脚本",
-    )
+    // SPEC-10/13/24/30：缺少文字识别能力沿用该槽的必选或可选规则。直接捕获时
+    // 测种槽只警告，不能因为下一轮重开的资源不足而拒绝玩家当前画面。
+    let issue = match script {
+        None => Some("脚本未选择或编译失败".into()),
+        Some(script) => script
+            .missing_ocr(devices.ocr_ready)
+            .map(|reason| match (required, id) {
+                (false, "seed" | "tidSeed") => format!("{reason}，本次只能运行首轮"),
+                _ => reason,
+            }),
+    };
+    check_item(id, label, required, issue, "选择可编译的脚本")
 }
 
 fn condition(

@@ -104,7 +104,7 @@ PAD-01 在当晚多次复现，12 月 8 日 00:07 玩家确认修复版实机通
 
 **修复验收。** 保留上述反例，模拟串口应收到 **0 次手动 A**。三类自动任务都应覆盖启动前浮窗已启用、运行中打开或重新启用浮窗的情况。从任务启动到正常结束、取消或故障的收尾完成，手动输入始终无效，自动流程自身的保活及停机保护仍可发键。收尾完成后，玩家主动启用虚拟手柄，再轻按一次 `L` 应发出一次 A。
 
-**2026-12-09 代码修复与离线回归（待实机复测）。** 在 `controller_port` 新增任务级预留 `AutomationReservation`（[预留入口](../crates/controller_port/src/controller.rs#L249)、[`input_locked`](../crates/controller_port/src/controller.rs#L45)），由[网关自动任务入口](../crates/bdsp_core_gateway/src/automation.rs#L941)在自动定点、御三家托管、自动 TID 获准启动时持有，直至正常结束、取消或故障归中收尾完成后释放；[宿主开窗与键盘状态](../tauri-shell/src/host/host_commands.rs#L432)及[键盘钩子](../tauri-shell/src/host/keyboard_hook.rs#L991)统一按 `input_locked()` 拦截手动启用和输入。修复前撞闪倒计时重开反例收到 1 次手动 A；修复后离线回归全部通过（[串口与间隙属性](../crates/controller_port/tests/easycon.rs#L620)、[三类任务接管](../crates/bdsp_core_gateway/tests/support/synthetic_tasks.rs#L136)、[宿主开窗与恢复](../tauri-shell/src/host/host_commands.rs#L1553)、[倒计时反例与故障收尾回放](../crates/core_scenarios/tests/spec_lock.rs#L70)），**待实机复测（HW-05）**。
+**2026-12-09 代码修复与离线回归（待实机复测）。** 在 `controller_port` 新增任务级预留 `AutomationReservation`（[预留入口](../crates/controller_port/src/controller.rs#L249)、[`input_locked`](../crates/controller_port/src/controller.rs#L45)），由[网关自动任务入口](../crates/bdsp_core_gateway/src/automation.rs#L942)在自动定点、御三家托管、自动 TID 获准启动时持有，直至正常结束、取消或故障归中收尾完成后释放；[宿主开窗与键盘状态](../tauri-shell/src/host/host_commands.rs#L432)及[键盘钩子](../tauri-shell/src/host/keyboard_hook.rs#L991)统一按 `input_locked()` 拦截手动启用和输入。修复前撞闪倒计时重开反例收到 1 次手动 A；修复后离线回归全部通过（[串口与间隙属性](../crates/controller_port/tests/easycon.rs#L620)、[三类任务接管](../crates/bdsp_core_gateway/tests/support/synthetic_tasks.rs#L136)、[宿主开窗与恢复](../tauri-shell/src/host/host_commands.rs#L1553)、[倒计时反例与故障收尾回放](../crates/core_scenarios/tests/spec_lock.rs#L70)），**待实机复测（HW-05）**。
 
 ## 自动定点 · 首轮直接捕获 Seed（HUNT-01）
 
@@ -148,11 +148,11 @@ PAD-01 在当晚多次复现，12 月 8 日 00:07 玩家确认修复版实机通
 
 ## 眨眼采集 · 各入口对匹配阈值的限制不同（SPEC-15）
 
-**2026-12-09 审查定案，待修复及实机复测。** 在版本 `4d5b3e8` 加载一份阈值为 `0.35` 的主角眼睛配置。保存后可以开始试测，自动定点预检却要求阈值大于 `0.40`。编辑器可调范围为 `0.50～0.99`，同样的低阈值在小卡比兽试测入口也会被拒绝。[配置存储](../crates/bdsp_config_store/src/seed_config.rs#L625)、[编辑控件](../frontend/src/ui/SeedConfigEditor.tsx#L267)、[试测及手动采集](../crates/bdsp_core_gateway/src/capture.rs#L267)、[自动预检](../crates/bdsp_automation/src/preflight.rs#L593)
+**2026-12-09 审查定案，待修复及实机复测。** 在版本 `4d5b3e8` 加载一份阈值为 `0.35` 的主角眼睛配置。保存后可以开始试测，自动定点预检却要求阈值大于 `0.40`。编辑器可调范围为 `0.50～0.99`，同样的低阈值在小卡比兽试测入口也会被拒绝。[配置存储](../crates/bdsp_config_store/src/seed_config.rs#L625)、[编辑控件](../frontend/src/ui/SeedConfigEditor.tsx#L267)、[试测及手动采集](../crates/bdsp_core_gateway/src/capture.rs#L267)、[自动预检](../crates/bdsp_automation/src/preflight.rs#L606)
 
 **验收按 Project_Xs 的输入范围和识别条件分别核对。** 枚举阈值 `0`、`0.01`、`0.35`、`0.40`、`1`。在其他启动条件满足时，两种模板均可编辑、保存、试测并启动采集，自动预检接受相同的值。固定反例用阈值 `0.35`，在可接收新眨眼时给入匹配分数 `0.20` 的一帧，主角应进入闭眼判定。小卡比兽在该阈值下也能启动，但任何匹配分数都不会计为眨眼。另以分数恰好等于检测下界或等于阈值的帧核对严格比较。[Project_Xs 阈值控件](../third_party/Project_Xs_CHN/src/player_blink_gui.py#L225)、[主角检测](../third_party/Project_Xs_CHN/src/rngtool.py#L87)、[小卡比兽检测](../third_party/Project_Xs_CHN/src/rngtool.py#L251)
 
-**2026-12-09 代码修复与离线回归（待实机复测）。** 统一[Seed 配置编辑器](../frontend/src/ui/SeedConfigEditor.tsx#L267)、[试测与手动采集](../crates/bdsp_core_gateway/src/capture.rs#L267)、[自动预检](../crates/bdsp_automation/src/preflight.rs#L593)及[眨眼采集动作](../crates/bdsp_actions/src/blink.rs#L225)对眼睛匹配阈值的合法区间为闭区间 `[0, 1]`，并将检测下界仅保留在[逐帧闭眼判定](../crates/bdsp_rng/src/blink.rs#L27)的严格比较（主角 `0.01 < score < threshold`，小卡比兽 `0.40 < score < threshold`）。修复前编辑器限制 `0.50～0.99` 且小卡比兽 `0.35` 被 `capture.start` 与预检拒绝；修复后离线回归覆盖 `[0, 0.01, 0.35, 0.40, 1]`、越界与非有限值以及所有严格比较边界（[前端滑块与数值框](../frontend/src/lib/capture-spec.test.ts#L34)、[多入口阈值与越界拒绝](../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs#L417)、[逐帧严格边界枚举](../crates/bdsp_rng/tests/golden.rs#L104)），**待实机复测（HW-12）**。
+**2026-12-09 代码修复与离线回归（待实机复测）。** 统一[Seed 配置编辑器](../frontend/src/ui/SeedConfigEditor.tsx#L267)、[试测与手动采集](../crates/bdsp_core_gateway/src/capture.rs#L267)、[自动预检](../crates/bdsp_automation/src/preflight.rs#L606)及[眨眼采集动作](../crates/bdsp_actions/src/blink.rs#L225)对眼睛匹配阈值的合法区间为闭区间 `[0, 1]`，并将检测下界仅保留在[逐帧闭眼判定](../crates/bdsp_rng/src/blink.rs#L27)的严格比较（主角 `0.01 < score < threshold`，小卡比兽 `0.40 < score < threshold`）。修复前编辑器限制 `0.50～0.99` 且小卡比兽 `0.35` 被 `capture.start` 与预检拒绝；修复后离线回归覆盖 `[0, 0.01, 0.35, 0.40, 1]`、越界与非有限值以及所有严格比较边界（[前端滑块与数值框](../frontend/src/lib/capture-spec.test.ts#L34)、[多入口阈值与越界拒绝](../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs#L417)、[逐帧严格边界枚举](../crates/bdsp_rng/tests/golden.rs#L104)），**待实机复测（HW-12）**。
 
 <a id="pre-hardware-review-2026-12-09"></a>
 
@@ -167,6 +167,7 @@ PAD-01 在当晚多次复现，12 月 8 日 00:07 玩家确认修复版实机通
 5. **全入口眼睛模板与识别框尺寸校验（SPEC-15）**：手动采集、试测与自动预检（含启用过场模板）发键前统一校验模板宽高不超过识别框且识别框在画面内；离线回归见[手动与试测尺寸边界](../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs#L622)、[自动预检尺寸边界](../crates/bdsp_automation/tests/spec_hunt_flow.rs#L314)，**待实机复测（HW-12）**。
 6. **关闭判闪与未识别记为「未判定／待人工核对」（SPEC-12）**：仅明确未闪才记 `notShiny`，关闭判闪（阈值 0 且无反查）或识别失败均记 `unknown`；离线回归见[各轮次策略未判定回放](../crates/core_scenarios/tests/hunt.rs#L567)、[前端历史展示](../frontend/src/pages/hunt-review.test.ts#L761)，**待实机复测（HW-08）**。
 7. **无关损坏 `.IL` 标签隔离（SPEC-30）**：损坏 `.IL` 在打包时记入 `label_errors`，仅在主脚本或其 `IMPORT` 实际引用时编译报错，不阻断 `取名.txt` 等纯按键脚本；离线回归见[无关与引用损坏标签](../crates/ecs_runtime/tests/script.rs#L726)。
+   - **2026-12-15 离线反例，待设备核对。** 无 OCR 引擎时用测试配置新建方法 107 的「对白」标签，在测种脚本中依次写 `B 100`、`$v=@对白`、`A 100`。普通定点关闭判闪和反查，自动 TID 使用脚本起步。`08a7713` 在两种任务中均先按 B 再报错。修复后应在首键前标明「对白」且启动被拒。仅在安全的测试画面恢复引擎核对 B、A 顺序。改为直接捕获，缺引擎时应警告无法重开并保留测种槽。手动运行时将读取放入 `IF FALSE` 应跳过。[网关回放](../crates/core_scenarios/tests/ocr_readiness.rs)使用模拟串口和识别器。
 8. **时间延迟（Time Delay）非负有限约束统一（SPEC-15）**：编辑器输入与后端保存均限制为非负有限秒数（保留小数精度，保留 `timelineNpc = -1` 历史哨兵）；离线回归见[配置存储非负延迟](../crates/bdsp_config_store/tests/migration.rs#L198)、[编辑器非负约束](../frontend/src/pages/hunt-review.test.ts#L784)。
 9. **临近目标动态缩短 `_闪帧`（SPEC-31，定案对齐原版）**：当撞闪脚本声明正 `_闪帧` 且 `6 <= remaining < _闪帧` 时，按原版 `FINAL_ADJUST` 将执行副本 `_闪帧` 设为 `remaining - 1`、内存 `Adv + 1` 并立即运行；`< 6` 判错过交由 `SPEC-07` 顺延；离线回归见[`spec31_original_final_adjust_and_fixed_wait_boundaries`](../crates/bdsp_automation/src/hunt.rs#L3949)，**待实机复测（HW-03）**。
 10. **自动定点玩家版本与 TID／SID 档案（SPEC-32，定案对齐原版）**：新增 `profile`（`BD`/`SP`/`BDSP` 与 16 位 `TID`/`SID`，历史缺省默认 `BDSP / 12345 / 54321`），启动冻结、预检拦截版本独占冲突、搜索与反查共用；离线回归见[档案迁移与越界校验](../crates/bdsp_config_store/tests/migration.rs#L113)、[版本独占拦截与冻结搜索](../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs#L454)、[前端档案编辑与版本预检](../frontend/src/pages/hunt-review.test.ts#L811)，**待实机复测（HW-07）**。
@@ -208,9 +209,9 @@ PAD-01 在当晚多次复现，12 月 8 日 00:07 玩家确认修复版实机通
 
 **2026-12-10 玩家反馈。** 运行自动定点（如红圣菇艾姆利多）产生搜索快照后，无论任务仍在运行还是已停止，点击侧栏「轮次记录」整个窗口立即黑屏（仅剩深色背景，界面全部消失）。
 
-**根因与最小反例。** 网关推送与缓存 `WorkflowEvent::SearchSnapshotPublished` 时（[automation.rs](../crates/bdsp_core_gateway/src/automation.rs#L1428)）仅写入顶层 `seed0` / `seed1`，未写入 `SearchSnapshot` 契约要求的嵌套 `seed: { seed0, seed1 }` 对象；「轮次记录」页（[Records.tsx](../frontend/src/pages/Records.tsx#L360)）渲染快照时直接访问 `snapshot.seed.seed0`，抛出未捕获 `TypeError: Cannot read properties of undefined (reading 'seed0')` 导致整棵 React 树卸载。
+**根因与最小反例。** 网关推送与缓存 `WorkflowEvent::SearchSnapshotPublished` 时（[automation.rs](../crates/bdsp_core_gateway/src/automation.rs#L1440)）仅写入顶层 `seed0` / `seed1`，未写入 `SearchSnapshot` 契约要求的嵌套 `seed: { seed0, seed1 }` 对象；「轮次记录」页（[Records.tsx](../frontend/src/pages/Records.tsx#L360)）渲染快照时直接访问 `snapshot.seed.seed0`，抛出未捕获 `TypeError: Cannot read properties of undefined (reading 'seed0')` 导致整棵 React 树卸载。
 
-**2026-12-10 代码修复与离线回归（待实机复测）。** 网关发布并缓存搜索快照时补齐规范化大写的 `seed: { seed0, seed1 }` 与 `searchId`（同时保留顶层 `seed0`/`seed1` 兼容既有消费者），前端「轮次记录」同步兼容嵌套 `seed` 与顶层/缺省回退；修复前属性测试在后端快照断言与前端 `Records.tsx:350` 均精确复现崩溃，修复后离线回归全部通过（[网关快照属性](../crates/bdsp_core_gateway/src/automation.rs#L1913)、[前端轮次记录渲染属性](../frontend/src/pages/wave3-tools.test.ts#L458)），**待实机复测**。
+**2026-12-10 代码修复与离线回归（待实机复测）。** 网关发布并缓存搜索快照时补齐规范化大写的 `seed: { seed0, seed1 }` 与 `searchId`（同时保留顶层 `seed0`/`seed1` 兼容既有消费者），前端「轮次记录」同步兼容嵌套 `seed` 与顶层/缺省回退；修复前属性测试在后端快照断言与前端 `Records.tsx:350` 均精确复现崩溃，修复后离线回归全部通过（[网关快照属性](../crates/bdsp_core_gateway/src/automation.rs#L1925)、[前端轮次记录渲染属性](../frontend/src/pages/wave3-tools.test.ts#L458)），**待实机复测**。
 
 ## 2026-12-13 第三轮候选复测安排
 

@@ -5,6 +5,7 @@ use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 use arbiter::CancelToken;
 use bdsp_actions::script_bridge::{LeaseGamepadSink, VisionLabelEvaluator};
 use bdsp_actions::timing::ActionContext;
+use bdsp_actions::vision_ops::image_label::SearchMethod;
 use bdsp_ledger::StopCode;
 use ecs_runtime::{
     AdapterError, GamepadSink, ImageLabel, LabelEvaluator, RuntimeClock, ScriptBundle, ScriptInput,
@@ -149,6 +150,19 @@ impl FrozenScript {
             script_wait_frames: declared_flash_frames.unwrap_or_default(),
             declared_flash_frames,
         })
+    }
+
+    /// SPEC-24/30：自动任务在首键前检查入口及 IMPORT 的静态引用，含条件分支。
+    /// 冻结时已确认这些标签存在。共享库的其它标签不参与检查，也不提前取帧或识别。
+    pub(crate) fn missing_ocr(&self, ocr_ready: bool) -> Option<String> {
+        if ocr_ready {
+            return None;
+        }
+        self.program
+            .label_references()
+            .iter()
+            .find(|name| self.labels[*name].search_method == SearchMethod::TesserDetect as i32)
+            .map(|name| format!("未配置 OCR 引擎，无法读取文字标签「{name}」"))
     }
 
     /// SPEC-05/09：仅按本次启用的过场、换队首路径复核入口开关相互依赖。返回首个无法

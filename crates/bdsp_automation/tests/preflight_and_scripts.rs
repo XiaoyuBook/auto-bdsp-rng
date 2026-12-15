@@ -110,6 +110,59 @@ fn tid_preflight_uses_runtime_range_and_allows_capture_without_restart_script() 
 }
 
 #[test]
+fn automatic_label_methods_require_ocr_only_for_referenced_text() {
+    // SPEC-24/30：复用合法图像模板，枚举 .IL 接受的全部方法。每个脚本包另有无关文字标签。
+    let template = template();
+    let config = TidConfig {
+        start: StartPoint::Capture,
+        targets: vec![42],
+        ..TidConfig::default()
+    };
+    let mut image =
+        ecs_runtime::ImageLabel::decode(include_bytes!("../../../script/ImgLabel/宝可表.IL"))
+            .unwrap();
+    let mut text = image.clone();
+    text.name = "无关".into();
+    text.search_method = 107;
+    text.image_base64 = "宝可梦".into();
+    for method in (0..=9).chain(11..=14).chain([107]) {
+        let mut bundle = ScriptBundle::standalone("取名.ecs", "$v=@画面\nA 1");
+        image.name = "画面".into();
+        image.search_method = method;
+        if method == 107 {
+            image.image_base64 = "宝可梦".into();
+        }
+        bundle.labels.insert(image.name.clone(), image.clone());
+        bundle.labels.insert(text.name.clone(), text.clone());
+        let naming = FrozenScript::compile_for_slot(&bundle, "naming").unwrap();
+        let scripts = FrozenScripts::from([("naming".into(), naming)]);
+        for ocr_ready in [false, true] {
+            let checks = TidPreflight {
+                request: &PreflightRequest::default(),
+                devices: PreflightDevices {
+                    ocr_ready,
+                    ..devices()
+                },
+                config: &config,
+                template: Some(TemplateReadiness {
+                    kind: SeedKind::Tid,
+                    template: &template,
+                    capture: CAPTURE,
+                }),
+                scripts: &scripts,
+            };
+            let allowed = method != 107 || ocr_ready;
+            let result = tid_preflight(&checks);
+            assert_eq!(result.ready(), allowed, "{method} {ocr_ready} {result:?}");
+            let slot = AutomationRunSlot::default();
+            let decision = prepare_tid(&checks, &slot, StopPlan::default());
+            assert_eq!(decision.admission.is_ok(), allowed, "{method} {ocr_ready}");
+            assert_eq!(decision.items, result.items);
+        }
+    }
+}
+
+#[test]
 fn tid_preflight_echoes_request_and_checks_stale_devices_without_ocr() {
     let req = PreflightRequest {
         request_id: Some("seed-draft-42".into()),

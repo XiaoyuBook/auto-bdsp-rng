@@ -752,7 +752,7 @@ impl CoreGateway {
             let rounds = StoreRoundConfigProvider::new(&self.config, self.delay_store()?);
             let first_round = rounds.freeze_first_round(config).map_err(error)?;
             let prepared = HuntPreparation {
-                scripts: assets.scripts,
+                scripts: admitted_scripts(assets.scripts, &result),
                 seed: assets
                     .seed
                     .ok_or_else(|| GatewayError::new("缺少测种模板"))?
@@ -800,7 +800,7 @@ impl CoreGateway {
         let devices = self.automation_devices();
         let request = correlation.request(devices.generation);
         let seed = self.freeze_seed(&config.seed_config_id).ok();
-        let (mut scripts, failures) = self.freeze_scripts(&config.scripts);
+        let (scripts, failures) = self.freeze_scripts(&config.scripts);
         // SPEC-24: 启动时只冻结 64 眨测种与取名资产，结果由玩家核对。
         let context = TidPreflight {
             request: &request,
@@ -838,6 +838,7 @@ impl CoreGateway {
             // SPEC-22：冻结和写盘共用去重后的目标池与规范化脚本槽，接管失败时丢弃候选。
             let pending = self.config.prepare_tid(config).map_err(error)?;
             let (_, seed) = seed.ok_or_else(|| GatewayError::new("缺少 TID 测种模板"))?;
+            let mut scripts = admitted_scripts(scripts, &result);
             let naming = scripts
                 .remove("naming")
                 .ok_or_else(|| GatewayError::new("缺少取名脚本"))?;
@@ -1253,6 +1254,17 @@ fn script_asset_slot(id: &str) -> &str {
         "tidNaming" => "naming",
         _ => id,
     }
+}
+
+// SPEC-01/10/13：两种运行器均根据冻结副本中是否有测种脚本决定能否重开。
+// 可选槽缺少 OCR 时保留首轮和磁盘选择，不能在下一轮先发脚本按键再报错。
+fn admitted_scripts(mut scripts: FrozenScripts, result: &PreflightResult) -> FrozenScripts {
+    if result.items.iter().any(|item| {
+        script_asset_slot(&item.id) == "seed" && item.status == ReadinessCheckStatus::Warn
+    }) {
+        scripts.remove("seed");
+    }
+    scripts
 }
 
 fn require_ready(
