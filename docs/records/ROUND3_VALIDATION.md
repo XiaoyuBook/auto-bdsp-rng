@@ -38,7 +38,7 @@
 `ea9dec8` 的配方声明尚未控制生产路径。`87ddea7`、`cbacdf6`、`f0467ec` 接通下列调用。只注册 387、390、393，选中托管且物种不支持时直接拒绝。
 
 1. [Gateway](../../crates/bdsp_core_gateway/src/automation.rs) 在预检与启动使用 `HuntRecipe::resolve`。托管配方声明 Seed 种类、内置资源、必需脚本、OCR、起点、任务类型和模式。`configure` 只调整运行副本。`hunt_checker` 和 `HuntRunFrozen::new` 校验要实际执行的路径。
-2. [首轮与后续冻结](../../crates/bdsp_automation/src/hunt.rs) 使用 `ManagedRecipe::policy` 和对应样本桶。[托管动作](../../crates/bdsp_automation/src/starter.rs) 用 `anchor` 设置 Adv=1 与 NPC=1，`trigger` 按严格大于 19.190 秒筛选，`run` 进入选球与两拍，`recovery` 区分错过触发和未知停机。独立 OCR 观察线程不占用按键定拍。`Judgment::for_species` 同时为自定义脚本提供御三家判定。
+2. [首轮与后续冻结](../../crates/bdsp_automation/src/hunt/provider.rs) 使用 `ManagedRecipe::policy` 和对应样本桶。[托管动作](../../crates/bdsp_automation/src/starter.rs) 用 `anchor` 设置 Adv=1 与 NPC=1，`trigger` 按严格大于 19.190 秒筛选，`run` 进入选球与两拍，`recovery` 区分错过触发和未知停机。独立 OCR 观察线程不占用按键定拍。`Judgment::for_species` 同时为自定义脚本提供御三家判定。
 3. 公共 `HuntRunner` 继续拥有任务和轮次、测种、搜索、校正、顺延、同 Seed 表、控制器租约、判闪、反查、故障保护、历史与通知。[循环策略](../../crates/bdsp_automation/src/loop_policy.rs) 负责重试和停机，自动 TID 仍由独立 `TidRunner` 执行。
 
 未来增加全自动定点时，在 `bdsp_automation` 注册实际物种和动作模块，实现资源声明、起点、推进、可达性、时序、判定及恢复。为对应模板、脚本、OCR 区域补齐 `data/` 和打包映射。现有 `starterAuto`、`starterDelaysBySpecies`、`starter` 和 `TaskKind::Starter` 只描述御三家。新物种需要独立模式时，联动配置仓库、账本、Gateway 契约及 React 选择入口。增加真实预检、按键、取消和故障回放。共用测种到反查的流程仍由原运行器执行。

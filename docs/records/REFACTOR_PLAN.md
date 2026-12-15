@@ -72,7 +72,7 @@
 
 1. `bdsp_rng` 独立实现固定、最近一次、众数、中位数、滚动平均、指数移动平均、截尾平均、最密集区间。验证空样本、排除、每轮候选去重、单轮多候选权重、平权参考、4/5 轮分界、半帧向上取整、非法参数和 `u32/u64` 边界。保持精确分数和有效轮数、回退原因语义，检查窄化转换。
 2. `bdsp_config_store` 负责配置、原子保存、样本和排除状态。按 [依赖检查](../../scripts/check-rust-architecture.ps1) 的现有方向，在同时依赖两者的 `bdsp_automation` 组合取样与计算。用现有上层测试做跨模块对照。不要让存储层直接依赖 RNG，也不需要新增 crate。
-3. 合并 [Gateway](../../crates/bdsp_core_gateway/src/automation.rs) 的 `pick_delay / bucket / estimate` 和 [自动化](../../crates/bdsp_automation/src/hunt.rs) 的 `delay_policy / delay_bucket / estimate_delay` 中相同规则。保留界面草稿、持久化和运行错误的不同处理。相同物种、模式、策略、样本和参考值应得出相同整数帧。新样本和修改按轮次冻结规则生效。
+3. 合并 [Gateway](../../crates/bdsp_core_gateway/src/automation.rs) 的 `pick_delay / bucket / estimate` 和 [自动化](../../crates/bdsp_automation/src/hunt/provider.rs) 的 `delay_policy / delay_bucket / estimate_delay` 中相同规则。保留界面草稿、持久化和运行错误的不同处理。相同物种、模式、策略、样本和参考值应得出相同整数帧。新样本和修改按轮次冻结规则生效。
 4. 每个物种独立。现行 `normal` 与 `starter` 分开记录新增样本。同物种不同自定义脚本仍共用普通模式。御三家优先专属策略，其次同物种明确保存的普通策略，再回退 66 帧。已存入当前格式的同物种只读基线与外部旧版导入入口分别处理，见第 9 项。为未来配方保留选择样本模式的位置，禁止按物种名硬编码新模式。
 
 验收包含多物种交替写入、重启读取、排除或清空单一模式、预览未保存草稿、运行中切换物种和下一轮生效。删除临时对照实现后，仍保留固定反例、独立期望值和生成属性测试。只有确认无其他用途后才移除依赖。
@@ -93,7 +93,7 @@
 
 ### 7B+ · 托管是运行方式，御三家是首个实例
 
-保留两个执行器 `HuntRunner` 和 `TidRunner`。从 [现有 HuntRecipe](../../crates/bdsp_automation/src/hunt.rs)、[预检](../../crates/bdsp_automation/src/preflight.rs)、[御三家动作](../../crates/bdsp_automation/src/starter.rs) 及 [TID](../../crates/bdsp_automation/src/tid.rs) 开始。可用 `HuntRecipe::Custom` 与 `HuntRecipe::Managed(ManagedRecipe::Starter { species })` 表达。先把现有配置映射到内部配方，避免为内部重构无故改写当前配置。
+保留两个执行器 `HuntRunner` 和 `TidRunner`。从 [现有 HuntRecipe](../../crates/bdsp_automation/src/hunt/frozen.rs)、[预检](../../crates/bdsp_automation/src/preflight.rs)、[御三家动作](../../crates/bdsp_automation/src/starter.rs) 及 [TID](../../crates/bdsp_automation/src/tid.rs) 开始。可用 `HuntRecipe::Custom` 与 `HuntRecipe::Managed(ManagedRecipe::Starter { species })` 表达。先把现有配置映射到内部配方，避免为内部重构无故改写当前配置。
 
 - 主流程共用测种、候选表、校正、控制器预留、取消、故障处理、历史和停机保护。收拢分散的 `starter_auto` 分支。配方只决定有差异的预检、起点、可达性、动作、判定和恢复。物种特有判闪词仍适用于自定义脚本。将来其他定点可以加入托管，本次不交付新物种脚本或空配方。
 - 共用轮次上限判断，保留每种任务何时进入下一轮的决定。`SPEC-LOOP` 下单次最多一轮，指定 N 次最多 N 轮，无限模式不得因整数回绕引发错误或暗增轮数上限。基线 `allows_next` 在 `u32::MAX` 的处理不同，先做边界反例，核对历史键、序列化和计数契约。顺延、普通原地重测、逃跑续搜和多段过帧均不加轮次。TID 取名完成即停，捕获或求解失败按 `SPEC-13` 处理，第 64 次闭眼按 `SPEC-23` 交接。

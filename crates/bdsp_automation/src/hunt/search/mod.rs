@@ -1,0 +1,516 @@
+mod reachability;
+
+use super::{
+    HuntRound, Position, Selection,
+    candidate::{candidate_row, matches_extra, rng_filter},
+};
+use crate::{
+    ports::{SearchSnapshotKind, SearchSnapshotWire, WorkflowEvent, WorkflowFailure},
+    preflight::has_body_filters,
+};
+use bdsp_ledger::{CandidateColumns, CandidateSource, CandidateTable, Phase, RoundObservation};
+use bdsp_rng::{
+    SeedPair64,
+    blink::{TimelineClock, project_adv},
+    filter::TargetFilter as RngFilter,
+    generator::{Lead, ScanRange, StaticRequest, StaticRow, generate_static},
+};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
+
+pub(super) const MAX_CANDIDATES: usize = 200_000;
+// SPEC-21: 轻量索引预算至少覆盖 150 万帧双表扫描，限制缓存而非搜索范围。
+const MAX_SEARCH_MATCH_KEYS: usize = MAX_CANDIDATES * 16;
+pub(super) const SEARCH_CHUNK_FRAMES: u64 = 16_384;
+
+// SPEC-21: 键只保存 Seed 的绝对推进、来源和同步去重信息；完整行由展示列共享。
+type SearchKey = (u32, Lead, u32, u32);
+type SearchRow = (usize, u64, Lead, Option<u64>);
+
+pub(super) struct SearchBlock {
+    // SPEC-21：原表中本块的首行号，复核跨入尾部时不能从第一块开始重新生成。
+    pub(super) base: usize,
+    pub(super) start: u64,
+    pub(super) count: usize,
+    pub(super) residues: [Vec<u16>; 2],
+}
+
+pub(super) struct SearchBatch {
+    pub(super) seed: SeedPair64,
+    pub(super) target: bdsp_ledger::HuntTarget,
+    origin_round: u32,
+    pub(super) last_adv: Option<u64>,
+    end: u64,
+    pub(super) leads: Vec<(Lead, Vec<RngFilter>)>,
+    pub(super) keys: Vec<SearchKey>,
+    pub(super) tail: Vec<SearchBlock>,
+    columns: CandidateColumns,
+    pub(super) display: Vec<SearchRow>,
+}
+
+impl SearchBatch {
+    fn chunk_end(&self, from: u64) -> u64 {
+        self.end.min(from.saturating_add(SEARCH_CHUNK_FRAMES - 1))
+    }
+
+    fn match_key(row: &StaticRow, lead: Lead) -> SearchKey {
+        (row.advances as u32, lead, row.pid, row.ec)
+    }
+}
+
+pub(super) struct SearchResult {
+    retained: Vec<SearchRow>,
+    pub(super) reachable: Vec<bool>,
+    first: Option<SearchRow>,
+    // 上次已纳入计算的最低候选 Adv（含）。顺延时只扣除新排除的区间。
+    after: u64,
+    pub(super) raw_count: usize,
+    pub(super) reachable_count: usize,
+    // SPEC-07/09：只保留本次时钟复核需要的状态。相同来源有冲突才保存重复行位置。
+    at: f64,
+    current: u64,
+    timeline: Option<TimelineClock>,
+    blocked_lead: Option<bool>,
+    pub(super) blocked_count: usize,
+    duplicates: HashMap<SearchIdentity, BTreeSet<usize>>,
+    pub(super) preferred: Option<(SearchRow, SearchIdentity)>,
+}
+
+// SPEC-09：同来源、同 PID/EC 才互相遮挡。不同队首即使帧和精灵完全相同也分别参与选择。
+type SearchIdentity = (bool, u32, u32);
+
+impl HuntRound<'_, '_, '_> {
+    pub(super) fn request(&self, seed: SeedPair64, range: ScanRange, lead: Lead) -> StaticRequest {
+        let run = &self.runner.frozen;
+        StaticRequest {
+            seed,
+            range,
+            encounter: run.encounter,
+            // SPEC-32: 普通与同步搜索及反查都读取同一份启动时冻结的玩家档案。
+            profile: run.prepared.profile,
+            lead,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn search(
+        &mut self,
+        position: &Position,
+        after_adv: Option<u64>,
+        kind: SearchSnapshotKind,
+    ) -> Result<(Option<Selection>, usize), WorkflowFailure> {
+        let batch = self.prepare_search(position, after_adv)?;
+        self.lock_search(position, &batch, after_adv, kind, None)
+            .map(|(selection, view)| (selection, view.reachable_count))
+    }
+
+    fn scan_search_chunk(
+        &self,
+        position: &Position,
+        batch: &SearchBatch,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<(StaticRow, Lead)>, WorkflowFailure> {
+        // SPEC-21: 初扫、补展示和超预算块回放都要及时响应设备异常及取消。
+        self.ctx.check()?;
+        let range = ScanRange {
+            initial_adv: from,
+            extra_adv: through - from,
+            offset: 0,
+        };
+        let target = self.frozen.target.as_ref().expect("目标已验证");
+        let mut chunk = Vec::new();
+        for (lead, filters) in &batch.leads {
+            let rows =
+                generate_static(&self.request(position.seed, range, *lead), filters, None)
+                    .map_err(|error| WorkflowFailure::script(format!("定点搜索失败：{error:?}")))?;
+            for mut row in rows {
+                let mut groups = std::mem::take(&mut row.matched_groups);
+                groups.retain(|&i| matches_extra(&target.groups[i], &row));
+                row.matched_groups = groups;
+                if !row.matched_groups.is_empty() {
+                    chunk.push((row, *lead));
+                }
+            }
+        }
+        if batch.leads.len() > 1 {
+            chunk.sort_by_key(|(row, _)| row.advances);
+        }
+        Ok(chunk)
+    }
+
+    pub(super) fn begin_search_snapshot(&mut self) {
+        // SPEC-21: 每轮发布自己的快照，底层行可与上一轮共享。
+        self.search_count += 1;
+        self.parent_snapshot_id = self.snapshot_id.replace(format!(
+            "{}:{}:{}",
+            self.key.run_id, self.key.round, self.search_count
+        ));
+    }
+
+    pub(super) fn prepare_search(
+        &mut self,
+        position: &Position,
+        after_adv: Option<u64>,
+    ) -> Result<SearchBatch, WorkflowFailure> {
+        self.phase(Phase::Search, "搜索目标候选")?;
+        self.begin_search_snapshot();
+        let run = &self.runner.frozen;
+        let target = self.frozen.target.as_ref().expect("目标已验证");
+        let filters = target
+            .groups
+            .iter()
+            .map(rng_filter)
+            .collect::<Result<Vec<_>, _>>()?;
+        // SPEC-21: 配置为 Seed 的绝对上限，校正推进仅影响筛选视图。
+        let end = u64::from(run.config.range);
+        let leads = if let Some(Lead::Synchronize(nature)) = run.sync_lead {
+            // SPEC-09: 单表只使用当前队首；体型筛选才查另一表，同步表覆盖性格筛选。
+            let mut sync_filters = filters.clone();
+            for filter in &mut sync_filters {
+                filter.natures = vec![nature];
+            }
+            let normal = (Lead::None, filters);
+            let sync = (Lead::Synchronize(nature), sync_filters);
+            let (primary, secondary) = if self.sync_active {
+                (sync, normal)
+            } else {
+                (normal, sync)
+            };
+            let mut leads = vec![primary];
+            if has_body_filters(target) {
+                leads.push(secondary);
+            }
+            leads
+        } else {
+            vec![(Lead::None, filters)]
+        };
+        let snapshot_id = self.snapshot_id.as_deref().expect("已准备搜索快照");
+        let mut batch = SearchBatch {
+            seed: position.seed,
+            target: target.clone(),
+            origin_round: self.key.round,
+            last_adv: None,
+            end,
+            leads,
+            keys: Vec::new(),
+            tail: Vec::new(),
+            columns: CandidateColumns::default(),
+            display: Vec::new(),
+        };
+        // SPEC-21: 预记正常及过场线性步长，校正切时钟后仍可用原尾块摘要。
+        let steps = if run.recipe.is_managed() || run.sync_lead.is_some() {
+            [None, None]
+        } else {
+            [
+                Some(usize::from(run.prepared.seed.npc) + 1),
+                run.prepared
+                    .transition
+                    .as_ref()
+                    .filter(|t| t.npc != run.prepared.seed.npc)
+                    .map(|t| usize::from(t.npc) + 1),
+            ]
+        };
+        let mut rows = Vec::new();
+        let mut from = 0;
+        loop {
+            let chunk = self.scan_search_chunk(position, &batch, from, batch.chunk_end(from))?;
+            // SPEC-19 / SPEC-21: 晚候选的存在与实时触发帧无关，统计包括溢出块与同步表。
+            if let Some((row, _)) = chunk.last() {
+                batch.last_adv = Some(row.advances);
+            }
+            // SPEC-21: 保留原轻量键预算；普通时钟的溢出块只需记录步长余数计数。
+            if batch.tail.is_empty() && batch.keys.len() + chunk.len() <= MAX_SEARCH_MATCH_KEYS {
+                let keys = chunk
+                    .iter()
+                    .map(|(row, lead)| SearchBatch::match_key(row, *lead))
+                    .collect::<Vec<_>>();
+                batch.keys.extend(keys);
+                rows.extend(
+                    chunk
+                        .into_iter()
+                        .take(MAX_CANDIDATES - rows.len())
+                        .map(|(row, _)| row),
+                );
+            } else {
+                let residues = steps.map(|step| {
+                    let Some(step) = step else { return Vec::new() };
+                    let mut residues = vec![0; step];
+                    for (row, _) in &chunk {
+                        residues[(row.advances % step as u64) as usize] += 1;
+                    }
+                    residues
+                });
+                batch.tail.push(SearchBlock {
+                    base: batch
+                        .tail
+                        .last()
+                        .map_or(batch.keys.len(), |block| block.base + block.count),
+                    start: from,
+                    count: chunk.len(),
+                    residues,
+                });
+            }
+            let to = batch.chunk_end(from);
+            if to == end {
+                break;
+            }
+            from = to + 1;
+        }
+        // SPEC-07: 先整理候选展示行；字符串分配等工作结束后才重新采样并发布锁定。
+        let now_sec = self.ctx.now_sec();
+        let result = self.search_result(position, &batch, after_adv, now_sec, true)?;
+        let mut extra_rows = Vec::new().into_iter();
+        let mut extra_end = None;
+        for &(index, adv, lead, _) in &result.retained {
+            let extra_row;
+            let row = if let Some(row) = rows.get(index) {
+                row
+            } else {
+                // SPEC-21: 展示优先保留可达行，只补生成含这些行的小块。
+                if extra_end.is_none_or(|end| adv > end) {
+                    extra_rows = self
+                        .scan_search_chunk(position, &batch, adv, batch.chunk_end(adv))?
+                        .into_iter();
+                    extra_end = Some(batch.chunk_end(adv));
+                }
+                (extra_row, _) = extra_rows
+                    .find(|(row, source)| row.advances == adv && *source == lead)
+                    .ok_or_else(|| WorkflowFailure::script("定点搜索未能重建展示候选"))?;
+                &extra_row
+            };
+            batch.columns.push(candidate_row(
+                row,
+                self.key.round,
+                snapshot_id,
+                lead,
+                CandidateSource::Normal,
+                None,
+                false,
+            ));
+        }
+        batch.display = result.retained;
+        Ok(batch)
+    }
+
+    // SPEC-06/21：从绝对 Adv 二分定位，沿原表顺序访问闭区间。访客返回 false 即停止，
+    // 过预算的候选只重建相交小块，行号始终为两表合并后的原始序号。
+    fn visit_search_keys(
+        &self,
+        position: &Position,
+        batch: &SearchBatch,
+        from: u64,
+        to: u64,
+        mut visit: impl FnMut(usize, SearchKey) -> Result<bool, WorkflowFailure>,
+    ) -> Result<(), WorkflowFailure> {
+        if from > to || from > batch.end {
+            return Ok(());
+        }
+        let first = batch.keys.partition_point(|k| u64::from(k.0) < from);
+        for (i, &key) in batch.keys.iter().enumerate().skip(first) {
+            if (i - first).is_multiple_of(SEARCH_CHUNK_FRAMES as usize) {
+                self.ctx.check()?;
+            }
+            if u64::from(key.0) > to || !visit(i, key)? {
+                return Ok(());
+            }
+        }
+        let first = batch
+            .tail
+            .partition_point(|b| batch.chunk_end(b.start) < from);
+        for block in &batch.tail[first..] {
+            if block.start > to {
+                break;
+            }
+            if block.count == 0 {
+                self.ctx.check()?;
+                continue;
+            }
+            for (i, (row, lead)) in self
+                .scan_search_chunk(
+                    position,
+                    batch,
+                    block.start,
+                    to.min(batch.chunk_end(block.start)),
+                )?
+                .iter()
+                .enumerate()
+            {
+                if row.advances > to {
+                    return Ok(());
+                }
+                if row.advances >= from
+                    && !visit(block.base + i, SearchBatch::match_key(row, *lead))?
+                {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn lock_search(
+        &mut self,
+        position: &Position,
+        batch: &SearchBatch,
+        after_adv: Option<u64>,
+        kind: SearchSnapshotKind,
+        resume: Option<SearchResult>,
+    ) -> Result<(Option<Selection>, SearchResult), WorkflowFailure> {
+        let snapshot_id = self.snapshot_id.as_ref().expect("已准备搜索快照");
+        self.ctx.check()?;
+        let mut result = if let Some(mut view) = resume {
+            // SPEC-07/31：末段错过后不能再优先旧锁。保持逐条锁定、报错过和原有熔断口径。
+            view.preferred = None;
+            let now = self.ctx.now_sec();
+            let current = project_adv(&position.anchor, now)
+                .ok_or_else(|| WorkflowFailure::script("无法计算当前 RNG 推进"))?;
+            self.advance_search_clock(position, batch, after_adv, &mut view, now, current)?;
+            view
+        } else {
+            self.search_result(position, batch, after_adv, self.ctx.now_sec(), false)?
+        };
+        // SPEC-07/21：展示外只补锁定的那一帧。时钟变化但仍锁同一行时复用静态内容，
+        // 每次按新的可达标记重新选择展示位置，不能为同一行反复生成一整块而错过首键。
+        let mut restored: Option<(usize, StaticRow)> = None;
+        let (locked, table) = loop {
+            let mut replacement = None;
+            let locked = result
+                .locked()
+                .map(|(index, adv, lead, _)| -> Result<_, WorkflowFailure> {
+                    match batch.display.binary_search_by_key(&index, |row| row.0) {
+                        Ok(slot) => Ok(slot),
+                        Err(slot) => {
+                            let row = match &restored {
+                                Some((saved, row)) if *saved == index => row,
+                                _ => {
+                                    let (row, _) = self
+                                        .scan_search_chunk(position, batch, adv, adv)?
+                                        .into_iter()
+                                        .find(|(row, source)| {
+                                            row.advances == adv && *source == lead
+                                        })
+                                        .ok_or_else(|| {
+                                            WorkflowFailure::script("定点搜索未能重建锁定候选")
+                                        })?;
+                                    &restored.insert((index, row)).1
+                                }
+                            };
+                            let removed = result
+                                .reachable
+                                .iter()
+                                .rposition(|live| !*live)
+                                .unwrap_or(batch.display.len() - 1);
+                            let inserted = slot - usize::from(removed < slot);
+                            replacement = Some((
+                                removed,
+                                inserted,
+                                candidate_row(
+                                    row,
+                                    batch.origin_round,
+                                    snapshot_id,
+                                    lead,
+                                    CandidateSource::Normal,
+                                    Some(true),
+                                    true,
+                                ),
+                            ));
+                            Ok(inserted)
+                        }
+                    }
+                })
+                .transpose()?;
+            let table = CandidateTable::new(batch.columns.search_view(
+                result.reachable.clone(),
+                locked,
+                replacement,
+                (batch.origin_round, self.key.round, snapshot_id),
+            ))
+            .map_err(WorkflowFailure::script)?;
+            // SPEC-07: 整理完成后按同一个最新时钟样本确认锁帧，迟到只重选同批键。
+            self.ctx.check()?;
+            let latest = self.ctx.now_sec();
+            let current = project_adv(&position.anchor, latest)
+                .ok_or_else(|| WorkflowFailure::script("无法计算当前 RNG 推进"))?;
+            // SPEC-03/07/08：临时首行即使仍准点，也可能有其他行刚被跳过、旧锁恢复或换队首
+            // 提示过期。托管还要独立核对 19.190 秒准备余量，不能只比较整帧。
+            let expired = self.runner.frozen.recipe.managed().is_some_and(|recipe| {
+                result.first.is_some_and(|(_, adv, _, due)| {
+                    recipe.trigger(&position.anchor, adv, latest) != due
+                })
+            });
+            if (current != result.current || expired)
+                && (result.reachable_count != 0 || result.blocked_count != 0)
+            {
+                self.advance_search_clock(
+                    position,
+                    batch,
+                    after_adv,
+                    &mut result,
+                    latest,
+                    current,
+                )?;
+                continue;
+            }
+            break (locked, table);
+        };
+        let first = locked
+            .and_then(|index| table.table().row(index))
+            .zip(result.locked().and_then(|(_, _, _, due)| due));
+        self.locked_target = first
+            .as_ref()
+            .and_then(|(candidate, _)| candidate.sync_source.map(|source| (candidate.adv, source)));
+        self.ctx
+            .ledger
+            .set_candidates(self.key, Some(snapshot_id.clone()), Arc::new(table))?;
+        let SeedPair64(seed0, seed1) = position.seed;
+        self.ctx.ledger.observe(
+            self.key,
+            RoundObservation {
+                seed: Some([seed0, seed1]),
+                locked_adv: first.as_ref().map(|(row, _)| row.adv),
+                research_count: Some(self.search_count - 1),
+                ..RoundObservation::default()
+            },
+        )?;
+        self.ctx
+            .sink
+            .on_event(WorkflowEvent::SearchSnapshotPublished {
+                snapshot: SearchSnapshotWire {
+                    run_id: self.key.run_id.clone(),
+                    round: self.key.round,
+                    snapshot_id: snapshot_id.clone(),
+                    seed_epoch: u64::from(self.key.round),
+                    kind,
+                    reason: None,
+                    parent_snapshot_id: self.parent_snapshot_id.clone(),
+                    seed0: Some(format!("{seed0:016x}")),
+                    seed1: Some(format!("{seed1:016x}")),
+                    created_at: (self.ctx.wall_now_ms)(),
+                    status: if first.is_some() { "locked" } else { "empty" }.into(),
+                    raw_count: result.raw_count,
+                    reachable_count: result.reachable_count,
+                    locked_row_id: first
+                        .as_ref()
+                        .and_then(|(row, _)| row.row_id.as_deref().map(str::to_owned)),
+                    locked_adv: first.as_ref().map(|(row, _)| row.adv),
+                },
+            });
+        self.ctx.round_updated(self.key);
+        if let Some((candidate, trigger)) = first {
+            self.ctx.sink.on_event(WorkflowEvent::TargetLocked {
+                key: self.key.clone(),
+                candidate: candidate.clone(),
+                researched: self.search_count > 1,
+                snapshot_id: snapshot_id.clone(),
+            });
+            return Ok((Some(Selection { candidate, trigger }), result));
+        }
+        self.ctx.sink.on_event(WorkflowEvent::TargetCleared {
+            key: self.key.clone(),
+        });
+        Ok((None, result))
+    }
+}

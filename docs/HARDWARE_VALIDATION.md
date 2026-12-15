@@ -118,17 +118,17 @@ PAD-01 在当晚多次复现，12 月 8 日 00:07 玩家确认修复版实机通
 
 **2026-12-09 审查定案，待开发及实机复测。** 自动定点选择的过场配置未勾「1 PK NPC 校正」时，在「编辑此配置」旁提示「当前配置将采集 7 眨。若过场后有宝可梦干扰，请勾选『1 PK NPC 校正』以采集 20 眨。」玩家可保留当前配置并启动。
 
-**最小反例。** 启用过场流程，选择未勾选的模板并直接启动。审查版本 `ffd369f` 的选择框只说明失败后的重试规则，首次过场校正仍强制采 20 眨。验收时应能看到提示并启动，从首校到再校正均采 7 眨。用可解的 7 眨观测回放验证校正成功后按线性时钟撞闪。[过场配置选择入口](../frontend/src/pages/Hunt.tsx#L441)、[首次校正分支](../crates/bdsp_automation/src/hunt.rs#L169)
+**最小反例。** 启用过场流程，选择未勾选的模板并直接启动。审查版本 `ffd369f` 的选择框只说明失败后的重试规则，首次过场校正仍强制采 20 眨。验收时应能看到提示并启动，从首校到再校正均采 7 眨。用可解的 7 眨观测回放验证校正成功后按线性时钟撞闪。[过场配置选择入口](../frontend/src/pages/Hunt.tsx#L441)、[`CorrectionKind::settings`](../crates/bdsp_automation/src/hunt/capture.rs#L30)
 
 **勾选后的对照。** 勾选并保存，再分别把「宝可梦 NPC 数」设为 0、1、2 启动。首校、再校正均采 20 眨，成功后的撞闪时间线分别按 0、1、2 只计算。白屏等待、固定 NPC 和两段推进补偿均取本次启动时保存的配置。[配置字段](../frontend/src/ui/SeedConfigEditor.tsx#L312)、[配置冻结](../crates/bdsp_core_gateway/src/automation.rs#L580)、[时间线事件](../crates/bdsp_rng/src/blink.rs#L705)
 
-**2026-12-09 代码修复与离线回归（待实机复测）。** 在[过场配置选择槽](../frontend/src/pages/Hunt.tsx#L21)的「编辑此配置」旁为未勾「1 PK NPC 校正」的配置展示 7 眨/20 眨提示且允许直接启动；[首次与后续过场校正分支](../crates/bdsp_automation/src/hunt.rs#L169)统一按启动时冻结的 `one_pk_npc` 决定 7 眨 + 线性时钟或 20 眨 + `Timeline`，首校保持 `0..=1,000,000` 全域搜索，`pokemon_npc`（0/1/2）独立控制 `Timeline` 模拟数量。修复前首校强制走 20 眨且界面缺提示；修复后离线回归全部通过（[前端提示属性](../frontend/src/lib/hunt-spec.test.ts#L39)、[`spec03_transition_uses_full_first_search_then_the_template_mode`](../crates/bdsp_automation/src/hunt/tests/timing.rs#L104)、[7 眨线性与 0/1/2 只宝可梦 Timeline 端到端回放](../crates/core_scenarios/tests/hunt.rs#L1612)），**待实机复测（HW-03）**。
+**2026-12-09 代码修复与离线回归（待实机复测）。** 在[过场配置选择槽](../frontend/src/pages/Hunt.tsx#L21)的「编辑此配置」旁为未勾「1 PK NPC 校正」的配置展示 7 眨/20 眨提示且允许直接启动；[`CorrectionKind::settings`](../crates/bdsp_automation/src/hunt/capture.rs#L30)统一按启动时冻结的 `one_pk_npc` 决定 7 眨 + 线性时钟或 20 眨 + `Timeline`，首校保持 `0..=1,000,000` 全域搜索，`pokemon_npc`（0/1/2）独立控制 `Timeline` 模拟数量。修复前首校强制走 20 眨且界面缺提示；修复后离线回归全部通过（[前端提示属性](../frontend/src/lib/hunt-spec.test.ts#L39)、[`spec03_transition_uses_full_first_search_then_the_template_mode`](../crates/bdsp_automation/src/hunt/tests/timing.rs#L104)、[7 眨线性与 0/1/2 只宝可梦 Timeline 端到端回放](../crates/core_scenarios/tests/hunt.rs#L1612)），**待实机复测（HW-03）**。
 
 <a id="tool-n02-threshold"></a>
 
 ## 判闪校准 · 自定义脚本刷御三家时建议阈值写入托管设置（TOOL-N02）
 
-**2026-12-09 代码审查，待修复及实机复测。** 选择草苗龟，关闭「御三家全自动」，将普通定点判闪阈值设为 4.000 秒。在「OCR 区域 → 判闪计时」用御三家关键词测得 4.000 秒，点击「应用建议阈值」。审查版本 `81ba071` 将建议值 4.800 秒写入托管设置。随后启动自定义脚本，任务仍读取 4.000 秒，遇到 4.500 秒的对话间隔就会以疑似闪光停机。[应用建议阈值](../frontend/src/pages/Tools.tsx#L442)、[任务读取阈值](../crates/bdsp_automation/src/hunt.rs#L443)
+**2026-12-09 代码审查，待修复及实机复测。** 选择草苗龟，关闭「御三家全自动」，将普通定点判闪阈值设为 4.000 秒。在「OCR 区域 → 判闪计时」用御三家关键词测得 4.000 秒，点击「应用建议阈值」。审查版本 `81ba071` 将建议值 4.800 秒写入托管设置。随后启动自定义脚本，任务仍读取 4.000 秒，遇到 4.500 秒的对话间隔就会以疑似闪光停机。[应用建议阈值](../frontend/src/pages/Tools.tsx#L442)、[`StoreRoundConfigProvider::freeze`](../crates/bdsp_automation/src/hunt/provider.rs#L55)
 
 **修复验收。** 自定义任务应读到 4.800 秒，测得 4.500 秒时按未闪处理。再开启托管，应用另一组校准值并启动，托管任务应读到该值。分别对照默认关键词和手动切换关键词，检查每次只更新当前任务模式使用的阈值。
 
@@ -138,11 +138,11 @@ PAD-01 在当晚多次复现，12 月 8 日 00:07 玩家确认修复版实机通
 
 ## 普通定点 · 撞闪脚本占用首段对话等待时间（SPEC-11）
 
-**2026-12-09 审查定案，已离线修复，待实机复测。** 启用普通定点判闪，撞闪脚本在第 0 秒启动、第 20 秒结束。第 35 秒出现「出现了」，第 39 秒出现「去吧」。PySide6 离线回放测得间隔 4.000 秒。主线从脚本启动计时，第 30 秒首段即超时，流程停机等待人工核对。[原版计时器](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/automation/auto_rng/dialog_timing.py#L142)、[主线计时器](../crates/bdsp_automation/src/hunt.rs#L2770)
+**2026-12-09 审查定案，已离线修复，待实机复测。** 启用普通定点判闪，撞闪脚本在第 0 秒启动、第 20 秒结束。第 35 秒出现「出现了」，第 39 秒出现「去吧」。PySide6 离线回放测得间隔 4.000 秒。主线从脚本启动计时，第 30 秒首段即超时，流程停机等待人工核对。[原版计时器](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/automation/auto_rng/dialog_timing.py#L142)、[`measure_shiny`](../crates/bdsp_automation/src/hunt/judgment.rs#L192)
 
 **修复验收。** 上述回放应读到两段文字并返回 4.000 秒。首段始终缺失时，脚本结束后满 30 秒才超时，在此例中为第 50 秒。另测首段在脚本运行中出现的情况，第二段的 30 秒从首次识别首段时起算，跨过脚本结束时刻也继续沿用这个起点。
 
-**2026-12-09 代码修复与离线回归（待实机复测）。** 在[普通定点并发监看](../crates/bdsp_automation/src/hunt.rs#L2606)与[脚本结束通知](../crates/bdsp_automation/src/hunt.rs#L2648)中接入显式截止时间[计时器接口](../crates/bdsp_actions/src/timing.rs#L216)：撞闪脚本启动即并发识别画面；首段在脚本结束前未出现时，待脚本结束时刻起再给 30 秒；一旦识别到首段，立即以首段识别时刻起给第二段 30 秒，跨过脚本结束时刻不重置。修复前 0–20 s 脚本 + 35/39 s 对话反例在第 30 秒超时返回 `None`；修复后可控时钟回放（[`spec11_ordinary_hit_uses_two_timeout_origins`](../crates/bdsp_automation/src/hunt/tests/judgment.rs#L49)）完整覆盖 35/39 s 测得 `4.000 s`、首段缺失 50 s 超时，以及 15 s 出现首段后 44 s 成功与 46 s 在 45 s 超时，**待实机复测（HW-08）**。
+**2026-12-09 代码修复与离线回归（待实机复测）。** 在[`measure_shiny`](../crates/bdsp_automation/src/hunt/judgment.rs#L192)与[`with_judgment`](../crates/bdsp_automation/src/hunt/judgment.rs#L24)中接入显式截止时间[计时器接口](../crates/bdsp_actions/src/timing.rs#L216)：撞闪脚本启动即并发识别画面；首段在脚本结束前未出现时，待脚本结束时刻起再给 30 秒；一旦识别到首段，立即以首段识别时刻起给第二段 30 秒，跨过脚本结束时刻不重置。修复前 0–20 s 脚本 + 35/39 s 对话反例在第 30 秒超时返回 `None`；修复后可控时钟回放（[`spec11_ordinary_hit_uses_two_timeout_origins`](../crates/bdsp_automation/src/hunt/tests/judgment.rs#L49)）完整覆盖 35/39 s 测得 `4.000 s`、首段缺失 50 s 超时，以及 15 s 出现首段后 44 s 成功与 46 s 在 45 s 超时，**待实机复测（HW-08）**。
 
 <a id="seed-match-threshold"></a>
 
