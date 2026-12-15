@@ -30,30 +30,32 @@
 **依据**：R.4、`SPEC-06`、`SPEC-LOCK`
 **现有回归**：[`reopening_virtual_pad_during_hunt_countdown_blocks_default_l`](../../crates/core_scenarios/tests/spec_lock.rs)、[`disconnect_and_replacement_neutralize_a_held_editor_key`](../../crates/core_scenarios/tests/script.rs)、[`source_lost_during_wait_blocks_the_next_game_button`](../../crates/bdsp_automation/tests/spec06_video_fault.rs)、[`video_fault_parks_controller_and_notifies_during_preparation_and_wait`](../../crates/core_scenarios/tests/hunt.rs)
 
-## AUT.3：识别结果绑定采集帧，按采集时刻判断新旧
+## AUT.3：识别结果绑定采集帧；新鲜度和间隔按采集时刻，等待期限按识别完成时刻
 
-**适用**：后台 OCR 或模板识别线程；“连续 N 次稳定”这类计数；观察阶段切换；识别耗时可能超过一帧的路径。
+**适用**：后台 OCR 或模板识别线程；“连续 N 次稳定”这类计数；观察阶段切换；判闪对话的间隔与等待期限；识别耗时可能超过一帧的路径。
 **防止**：`G08a`、`G08b`
 **评审时问**：
 - 同一帧（视频代数和帧序号相同）是否只计一次，即使跨了观察阶段？
-- 结果是否按帧的采集时刻判断是否过期，而不是推理结束的时刻？
+- 判断结果是否过期、计算两次对话的间隔时，用的是帧的采集时刻，而不是推理结束的时刻？
+- 判断是否超过等待期限、为下一段等待起算时，用的是识别完成的时刻？画面在期限前到达但推理跨过期限，按超时处理。
 - 观察阶段或视频代数已变时，迟到的旧结果是否被丢弃，且不会阻塞新阶段？
 
-**验证**：让视频停在一帧、OCR 延迟返回，断言不会凑出稳定计数；在推理期间切换阶段或视频代数，断言旧结果被丢弃。
-**依据**：R.1、R.4、`SPEC-06`、`SPEC-08`
-**现有回归**：[`managed_starter_rejects_one_stopped_frame_with_delayed_ocr`](../../crates/core_scenarios/tests/starter.rs)、[`observer_rejects_stale_generation_and_detaches_blocked_ocr`](../../crates/bdsp_automation/src/starter.rs)
+**验证**：让视频停在一帧、OCR 延迟返回，断言不会凑出稳定计数；在推理期间切换阶段或视频代数，断言旧结果被丢弃。普通判闪用可控时钟把采集时刻和推理耗时分别放在 30 秒期限两侧，断言间隔按采集时刻、超时按完成时刻。
+**依据**：R.1、R.4、`SPEC-06`、`SPEC-08`、`SPEC-11`
+**现有回归**：[`managed_starter_rejects_one_stopped_frame_with_delayed_ocr`](../../crates/core_scenarios/tests/starter.rs)、[`observer_rejects_stale_generation_and_detaches_blocked_ocr`](../../crates/bdsp_automation/src/starter.rs)、[`spec11_ordinary_hit_uses_two_timeout_origins`](../../crates/bdsp_automation/src/hunt.rs)
 
-## AUT.4：每轮重新读取的参数，复用启动时的同一套校验
+## AUT.4：重开游戏进入下一轮时，重新读取的参数复用启动时的同一套校验；同轮动作沿用本轮冻结参数
 
-**适用**：多轮流程中每轮从配置读取的参数（判闪阈值、Delay、目标条件）；逃跑续搜、重开等进入下一轮的分支；新增每轮可变的参数。
+**适用**：多轮流程中每轮从配置读取的参数（判闪阈值、Delay、目标条件）；重开游戏进入下一轮的分支；新增每轮可变的参数；改同轮动作（逃跑续搜、错过首帧顺延、分段过帧、原地补救重测）。
 **防止**：`C04e`、`C04f`
 **评审时问**：
 - 下一轮读到的参数是否经过与首轮相同的校验函数（定点流程为 `validate_round`），而不是直接使用？
-- 玩家在运行中把必需条件改成关闭（如判闪阈值改为 0）时，流程是停下并报告，还是带着关闭的条件继续？
+- 玩家在运行中把必需条件改成关闭（如判闪阈值改为 0）时，流程是停下并报告，还是带着关闭的条件重开下一轮？
 - 校验失败是否在重开游戏之前发现？
+- 同轮动作是否沿用本轮开始时冻结的参数，没有在中途重新读取配置？哪些动作属于同轮，以 `SPEC-LOOP` 为准。
 
 **验证**：首轮参数合法，第二轮由配置提供非法值，断言在重开前以脚本错误停止；对不要求该条件的模式断言可以继续。
-**依据**：R.3、R.5、`SPEC-12`、`SPEC-19`
+**依据**：R.3、R.5、`SPEC-LOOP`、`SPEC-12`、`SPEC-19`
 **现有回归**：[`next_round_cannot_disable_judgment_required_at_launch`](../../crates/bdsp_automation/src/hunt.rs)、[`escape_stops_before_restarting_with_zero_threshold`](../../crates/bdsp_automation/src/hunt.rs)
 
 ## AUT.5：冻结的脚本按次复制，注入值覆盖入口全文

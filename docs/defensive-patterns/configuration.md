@@ -33,20 +33,23 @@
 **依据**：R.3、R.5、`SPEC-9C`、`SPEC-22`、`SPEC-LOCK`
 **现有回归**：[`tid_start_commits_only_after_takeover_and_worker_admission`](../../crates/core_scenarios/tests/tid.rs)、[`corrupt_config_during_reverse_does_not_append_a_failed_round`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`denied_atomic_replace_preserves_cached_and_persisted_values`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[tid-start.test.ts](../../frontend/src/pages/tid-start.test.ts)、[hunt-review.test.ts](../../frontend/src/pages/hunt-review.test.ts)
 
-## CFG.3：配置按名解析，缺失、`null`、位置数组和重复键都不能变成默认值
+## CFG.3：配置按名解析；已有配置时，缺失、`null`、位置数组和重复键不能变成默认值覆盖原件
 
 **适用**：增删配置字段或 IPC 请求字段；给结构体加 `#[serde(default)]`、枚举或嵌套对象；读取旧版本文件的兼容分支。
 **防止**：`D01`、`G26a`、`X52b`、`X52c`、`X57d`、`X57e`、`X61c`、`X61d`、`X61f`
 **评审时问**：
 - 嵌套对象是否经 `named_object` 读取，拒绝按字段顺序解码的数组？
 - 枚举选项是否经 `enum_name` 只读字符串，`{"script":null}` 不会被当成一个选择？
-- 完整配置请求缺字段时是否拒绝，而不是补默认值后覆盖玩家设置？
+- 新字段属于哪一类：已有配置时必填（缺失即拒绝）、可选（旧客户端可省略，沿用已保存值），还是只在首次建档时取默认值？分类是否与[后端契约](../../frontend/BACKEND_CONTRACT.md)一致？
+- 已有配置时，必填字段缺失或类型错误是否拒绝，而不是补默认值后覆盖玩家设置？
 - 旧文件缺字段时，补出的默认值是否只用于显示和兼容，不会当成玩家选择去判闪或启动（如缺 SID 的档案）？
 - 请求本身残缺时，错误是否提示重新读取页面，而不是让玩家备份原件？
 
-**验证**：对每个字段穷举“缺失、`null`、位置数组、重名、类型错误”，断言保存、预检、启动都拒绝且原件不变。旧文件兼容用真实旧版样本单独断言仍可读取。
-**依据**：R.2、`SPEC-9C`、`SPEC-32`
-**现有回归**：[`empty_or_truncated_full_requests_cannot_reset_saved_player_settings`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`named_seed_settings_and_ocr_boxes_reject_positional_payloads`](../../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs)、[`spec32_persisted_partial_profiles_never_use_default_ids`](../../crates/bdsp_config_store/tests/migration.rs)、[`invalid_documents_cannot_be_hidden_or_replaced_by_any_entry`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)
+显式的空值是玩家的选择，不算缺失：TID 的 `targets: []`、`scripts: {}` 可以保存。
+
+**验证**：已有配置时，对每个必填字段穷举“缺失、`null`、位置数组、重名、类型错误”，断言保存、预检、启动都拒绝且原件不变；可选字段缺省时断言沿用已保存值；首次建档断言取默认值。旧文件兼容用真实旧版样本断言仍可读取。
+**依据**：R.2、`SPEC-9C`、`SPEC-22`、`SPEC-32`
+**现有回归**：[`empty_or_truncated_full_requests_cannot_reset_saved_player_settings`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`tid_drafts_cannot_reset_saved_targets_or_scripts`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`named_seed_settings_and_ocr_boxes_reject_positional_payloads`](../../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs)、[`spec32_persisted_partial_profiles_never_use_default_ids`](../../crates/bdsp_config_store/tests/migration.rs)、[`invalid_documents_cannot_be_hidden_or_replaced_by_any_entry`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)
 
 ## CFG.4：写回保留未操作的内容
 
@@ -61,16 +64,18 @@
 **依据**：R.2、`SPEC-9C`、`SPEC-21`
 **现有回归**：[`unrelated_edits_preserve_nested_extensions`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`spec9c_editing_one_preset_preserves_other_raw_filters`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)
 
-## CFG.5：预检、保存和启动对同一份草稿给出同一结论
+## CFG.5：预检、保存和启动共有的草稿校验结论一致
 
-**适用**：新增或修改配置校验（Delay 可达性、阈值范围、脚本与模板就绪）；新增一种更新请求（如批量 Delay 更新）。
+**适用**：新增或修改配置校验（Delay 可达性、阈值范围、字段格式）；新增一种更新请求（如批量 Delay 更新）；改启动专属的业务预检。
 **防止**：`C03c`、`D03`、`X06`、`AN15a`
 **评审时问**：
-- 新校验是否放在预检、保存、启动共用的函数里，而不是只加在其中一个入口？
+- 新校验属于哪一类：草稿本身是否合法（格式、范围、可达性），还是只有启动才需要的业务预检（目标池非空、设备与模板就绪）？
+- 草稿校验是否放在预检、保存、启动共用的函数里，而不是只加在其中一个入口？
+- 启动专属的预检是否没有误加到保存上，让玩家无法保存未完成的草稿？
 - 批量更新时，校验是否覆盖本次提交的每个槽，而不只是当前选中的槽？
 - 试测等辅助入口读取的是即将正式使用的已保存配置吗？有未保存改动时是否提示先保存？
 - 同一请求里新旧两种更新格式同时出现时，是否只有一种生效，且三个入口一致？
 
-**验证**：对同一组合法和非法输入，依次调用 `preflight`、`saveConfig`、`start`，断言三者结论一致。非法输入同时断言原件不变。
-**依据**：R.3、`SPEC-08`、`SPEC-09`、`SPEC-15`
-**现有回归**：[`preflight_save_and_start_reject_the_same_explicit_delay_updates`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`fixed_and_measured_delays_use_the_actual_200_frame_window`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`modern_delay_lists_supersede_legacy_starter_updates_in_all_requests`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`probe_rejects_missing_config_or_unsaved_changes_before_looking_for_video`](../../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs)
+**验证**：对同一组草稿校验的合法和非法输入，依次调用 `preflight`、`saveConfig`、`start`，断言三者结论一致，非法输入同时断言原件不变。对启动专属预检，断言保存成功而启动拒绝（如 TID 空目标池）。
+**依据**：R.3、`SPEC-08`、`SPEC-09`、`SPEC-15`、`SPEC-22`
+**现有回归**：[`preflight_save_and_start_reject_the_same_explicit_delay_updates`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`fixed_and_measured_delays_use_the_actual_200_frame_window`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`modern_delay_lists_supersede_legacy_starter_updates_in_all_requests`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`probe_rejects_missing_config_or_unsaved_changes_before_looking_for_video`](../../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs)、[`tid_drafts_cannot_reset_saved_targets_or_scripts`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)
