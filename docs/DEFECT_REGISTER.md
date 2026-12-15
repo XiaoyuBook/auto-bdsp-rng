@@ -465,7 +465,7 @@ G 取自上述 173 个提交中可定位的源码差异和回归。日期取首�
 
 ## A · 12-08 原版逐项对照
 
-[原报告](records/AUTOMATION_PARITY_AUDIT.md)检查 `0137bcb`，与 `f0d4113` 同树。第 1 项的首轮直接捕获见 H06。下列 A01 是另一处独立的托管接管时机。TID 首轮脚本前检查放大按已确认的主线规则保留。旧报告中的 `d2cfe29`、`d18dc06`、`c3d1ea8`、`8ced7c4` 分别与主线 `01dd053`、`dd91719`、`ffb229e`、`ecf4dd1` 同树。主要回归见[定点运行器](../crates/bdsp_automation/src/hunt.rs)、[托管用例](../crates/bdsp_automation/tests/spec08_starter.rs)及[TID 用例](../crates/bdsp_automation/tests/spec_tid_flow.rs)。
+[原报告](records/AUTOMATION_PARITY_AUDIT.md)检查 `0137bcb`，与 `f0d4113` 同树。第 1 项的首轮直接捕获见 H06。下列 A01 是另一处独立的托管接管时机。TID 首轮脚本前检查放大按已确认的主线规则保留。旧报告中的 `d2cfe29`、`d18dc06`、`c3d1ea8`、`8ced7c4` 分别与主线 `01dd053`、`dd91719`、`ffb229e`、`ecf4dd1` 同树。主要回归见[定点用例](../crates/bdsp_automation/src/hunt/tests/)、[托管用例](../crates/bdsp_automation/tests/spec08_starter.rs)及[TID 用例](../crates/bdsp_automation/tests/spec_tid_flow.rs)。
 
 |编号|来源 / SPEC / 级别|最小输入及根因|引入|状态、修复和回归|HW|
 |---|---|---|---|---|---|
@@ -516,7 +516,7 @@ G 取自上述 173 个提交中可定位的源码差异和回归。日期取首�
 
 ## A 补录 · 12-08 规格初稿与候选回归
 
-下表补齐 `96e2938` 的审计编号和当晚 `ffb229e`、`ecf4dd1` 的验收反例。AN 以规格号编号。初稿对应的迁移实现可在 `f0d4113` 核对，`≤` 只给已证实存在问题的上界。现行验收按[规格追踪表](BEHAVIOR_SPEC.md#9-落地追踪总表)。定点分支见[运行器与回放](../crates/bdsp_automation/src/hunt.rs)，时钟边界见[观测与走表](../crates/bdsp_rng/tests/spec03_25_blink.rs)，设备故障见[控制器保护](../crates/bdsp_automation/tests/spec06_video_fault.rs)。
+下表补齐 `96e2938` 的审计编号和当晚 `ffb229e`、`ecf4dd1` 的验收反例。AN 以规格号编号。初稿对应的迁移实现可在 `f0d4113` 核对，`≤` 只给已证实存在问题的上界。现行验收按[规格追踪表](BEHAVIOR_SPEC.md#9-落地追踪总表)。定点分支见[运行器](../crates/bdsp_automation/src/hunt.rs)与[回放](../crates/bdsp_automation/src/hunt/tests/round.rs)，时钟边界见[观测与走表](../crates/bdsp_rng/tests/spec03_25_blink.rs)，设备故障见[控制器保护](../crates/bdsp_automation/tests/spec06_video_fault.rs)。
 
 |编号|来源 / SPEC / 级别|最小输入及根因|引入|状态、修复和回归|HW|
 |AN01|A 候选 `c3d1ea8` / 01 / P0|测种脚本前画面已放大但未装 OCR，恢复函数直接返回，跳过缩放检查|迁 ≤ffb229e|离线关闭 ecf4dd1，`zoom_recovery_checks_geometry_without_ocr`、`zoom_recovery_requires_distinct_frames_and_verifies_home` 验独立双帧与退出复验。断流单帧见 AN06c|01|

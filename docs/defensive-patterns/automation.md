@@ -14,7 +14,7 @@
 
 **验证**：用可控时钟让交接或扫描恰好跨过目标帧，断言窗口内串口零字节、报告为迟到；再把时钟拨回边界内一帧，断言正常发键。可控时钟同一时刻只能由一个线程推进：判闪等后台线程在运行线程执行脚本时只等待（见 `Harness::judge_waits_for_runner`），否则推进量取决于调度，用例会偶发判迟到。
 **依据**：R.4、`SPEC-07`、`SPEC-08`、`SPEC-14`、`SPEC-LOCK`
-**现有回归**：[`naming_slow_handoff_crosses_frame_without_sending_any_bytes_in_window`](../../crates/core_scenarios/tests/tid.rs)、[`first_input_guard_releases_without_extra_report_or_video_access`](../../crates/bdsp_automation/tests/preflight_and_scripts.rs)、[`spec07_and_17_search_results_follow_the_clock_at_the_end_of_the_window`](../../crates/bdsp_automation/src/hunt.rs)、[`nineteenth_tick_is_late_from_starter_adv_one`](../../crates/bdsp_automation/tests/spec08_starter.rs)、[`spec04_escape_restores_tracking_and_normal_template_before_second_transition`](../../crates/bdsp_automation/src/hunt.rs)
+**现有回归**：[`naming_slow_handoff_crosses_frame_without_sending_any_bytes_in_window`](../../crates/core_scenarios/tests/tid.rs)、[`first_input_guard_releases_without_extra_report_or_video_access`](../../crates/bdsp_automation/tests/preflight_and_scripts.rs)、[`spec07_and_17_search_results_follow_the_clock_at_the_end_of_the_window`](../../crates/bdsp_automation/src/hunt/tests/search_clock.rs)、[`nineteenth_tick_is_late_from_starter_adv_one`](../../crates/bdsp_automation/tests/spec08_starter.rs)、[`spec04_escape_restores_tracking_and_normal_template_before_second_transition`](../../crates/bdsp_automation/src/hunt/tests/round.rs)
 
 ## AUT.2：手柄由任务独占到收尾结束，发键前复核设备，换端口先归中
 
@@ -42,7 +42,7 @@
 
 **验证**：让视频停在一帧、OCR 延迟返回，断言不会凑出稳定计数；在推理期间切换阶段或视频代数，断言旧结果被丢弃。普通判闪用可控时钟把采集时刻和推理耗时分别放在 30 秒期限两侧，断言间隔按采集时刻、超时按完成时刻。
 **依据**：R.1、R.4、`SPEC-06`、`SPEC-08`、`SPEC-11`
-**现有回归**：[`managed_starter_rejects_one_stopped_frame_with_delayed_ocr`](../../crates/core_scenarios/tests/starter.rs)、[`observer_rejects_stale_generation_and_detaches_blocked_ocr`](../../crates/bdsp_automation/src/starter.rs)、[`spec11_ordinary_hit_uses_two_timeout_origins`](../../crates/bdsp_automation/src/hunt.rs)
+**现有回归**：[`managed_starter_rejects_one_stopped_frame_with_delayed_ocr`](../../crates/core_scenarios/tests/starter.rs)、[`observer_rejects_stale_generation_and_detaches_blocked_ocr`](../../crates/bdsp_automation/src/starter.rs)、[`spec11_ordinary_hit_uses_two_timeout_origins`](../../crates/bdsp_automation/src/hunt/tests/judgment.rs)
 
 ## AUT.4：重开游戏进入下一轮时，重新读取的参数复用启动时的同一套校验；同轮动作沿用本轮冻结参数
 
@@ -56,7 +56,7 @@
 
 **验证**：首轮参数合法，第二轮由配置提供非法值，断言在重开前以脚本错误停止；对不要求该条件的模式断言可以继续。
 **依据**：R.3、R.5、`SPEC-LOOP`、`SPEC-12`、`SPEC-19`
-**现有回归**：[`next_round_cannot_disable_judgment_required_at_launch`](../../crates/bdsp_automation/src/hunt.rs)、[`escape_stops_before_restarting_with_zero_threshold`](../../crates/bdsp_automation/src/hunt.rs)
+**现有回归**：[`next_round_cannot_disable_judgment_required_at_launch`](../../crates/bdsp_automation/src/hunt/tests/round.rs)、[`escape_stops_before_restarting_with_zero_threshold`](../../crates/bdsp_automation/src/hunt/tests/round.rs)
 
 ## AUT.5：冻结的脚本按次复制，注入值覆盖入口全文
 
@@ -71,4 +71,4 @@
 
 **验证**：非法声明经网关预检和启动均拒绝且零报文。交替执行默认、注入和再次默认的副本，核对时钟、实发按键、归中、队首与源文件。隔离运行跳过声明的副本，验证完成时复核。
 **依据**：R.1、R.3、R.5、`SPEC-05`、`SPEC-09`、`SPEC-31`
-**现有回归**：[`spec05_preflight_and_start_agree_with_zero_reports`](../../crates/core_scenarios/tests/advance_parameters.rs)、[`one_frozen_advance_script_gets_current_frames_and_selects_the_recovery_route`](../../crates/bdsp_automation/src/hunt.rs)、[`spec05_advance_clears_legacy_underground_variable_for_each_post_transition_segment`](../../crates/bdsp_automation/src/hunt.rs)、[`spec05_and_09_every_entry_switch_write_matches_the_actual_lead`](../../crates/bdsp_automation/src/hunt.rs)、[`spec05_and_09_skipped_task_inputs_cannot_finish_as_success`](../../crates/bdsp_automation/src/hunt.rs)、[`spec31_adjusts_flash_in_the_entry_function_before_home`](../../crates/core_scenarios/tests/advance_parameters.rs)
+**现有回归**：[`spec05_preflight_and_start_agree_with_zero_reports`](../../crates/core_scenarios/tests/advance_parameters.rs)、[`one_frozen_advance_script_gets_current_frames_and_selects_the_recovery_route`](../../crates/bdsp_automation/src/hunt/tests/timing.rs)、[`spec05_advance_clears_legacy_underground_variable_for_each_post_transition_segment`](../../crates/bdsp_automation/src/hunt/tests/timing.rs)、[`spec05_and_09_every_entry_switch_write_matches_the_actual_lead`](../../crates/bdsp_automation/src/hunt/tests/timing.rs)、[`spec05_and_09_skipped_task_inputs_cannot_finish_as_success`](../../crates/bdsp_automation/src/hunt/tests/timing.rs)、[`spec31_adjusts_flash_in_the_entry_function_before_home`](../../crates/core_scenarios/tests/advance_parameters.rs)

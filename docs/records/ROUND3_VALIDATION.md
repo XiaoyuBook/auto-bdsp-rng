@@ -46,7 +46,7 @@
 | 修前证据与类别 | 调整及修后验证 |
 | --- | --- |
 | 配方集成中间回归。直捕首轮预检错误地要求重开脚本，普通御三家错用 10×4 的框 | 按起点和轮次决定必需脚本，恢复判定区域及停机码。[预检](../../crates/bdsp_automation/src/preflight.rs) 修后相关 4/4。[SPEC-26](../../crates/core_scenarios/tests/spec26_calibration.rs) 按三个物种和三个入口验收，覆盖自定义 23×11 框、默认 6×5 框及实际判闪。`cbacdf6`、`f0467ec` |
-| 独审发现运行中将判闪阈值改成 0 仍放行。逃跑续搜一直到第 5 轮捕获耗尽 | [轮次测试](../../crates/bdsp_automation/src/hunt.rs) `next_round_cannot_disable_judgment_required_at_launch`、`escape_stops_before_restarting_with_zero_threshold` 修前均失败。每轮冻结复核，后者第 2 轮 `ScriptError`，没有重开动作。自动化单元测试 46/46。`b07a9ab` |
+| 独审发现运行中将判闪阈值改成 0 仍放行。逃跑续搜一直到第 5 轮捕获耗尽 | [轮次测试](../../crates/bdsp_automation/src/hunt/tests/round.rs) `next_round_cannot_disable_judgment_required_at_launch`、`escape_stops_before_restarting_with_zero_threshold` 修前均失败。每轮冻结复核，后者第 2 轮 `ScriptError`，没有重开动作。自动化单元测试 46/46。`b07a9ab` |
 | 回放竞态。消费者迟读首轮快照时，第二轮 OCR 已计入全局次数，得到 1 而期望 0。全局读钟次数也可能早于实际定时等待，导致收不到 A | [Hunt 场景](../../crates/core_scenarios/tests/hunt.rs) 故意等到第二轮缩放 OCR 后才消费第一轮快照。用 runId、轮次和串口边界判断直捕、脚本与重开。[回放驱动](../../crates/core_scenarios/tests/hunt/replay.rs) 按真实等待和按下、释放回执推进虚拟时钟。覆盖 7/20 眨、NPC 0/1/2，保留 ETA 0.001 ms 与按键 3 ms 精度。`d604f9a` |
 | 同类回放竞态。[TID 接管取消](../../crates/core_scenarios/tests/script.rs) 修前 7/8，冷启动第十眨的 L 保活尚未结束时继续送帧导致超时 | 取消按真实运行阶段和终态同步。[送帧用例](../../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs) 按眨眼叠加与保活回执同步。修后分别 8/8、17/17。`a1c862e`、`897e829` |
 
