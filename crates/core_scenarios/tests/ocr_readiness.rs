@@ -1,4 +1,4 @@
-//! SPEC-01/10/13/24/30：经实际脚本库、预检与启动入口核对文字标签的 OCR 依赖。
+//! SPEC-01/10/13/24/30：经实际脚本库、预检与启动入口核对脚本、OCR 依赖和页面补齐回执。
 
 #[allow(dead_code)]
 #[path = "hunt/replay.rs"]
@@ -6,6 +6,7 @@ mod replay;
 
 use std::{fs, path::PathBuf};
 
+use arbiter::Clock;
 use controller_port::SwitchButton;
 use replay::{Replay, full_hunt_config};
 use serde_json::{Value, json};
@@ -91,6 +92,191 @@ fn ready(checks: &Value) {
             .any(|i| i["required"] == true && i["status"] == "missing"),
         "{checks}"
     );
+}
+
+// SPEC-05/19/22：一个缺项应能单独阻止启动并指向补齐入口。请求关联和设备代次按现场核对，
+// 夹具只取页面消费的检查项，不能带入请求号、时钟或临时目录。
+fn blocked_item(replay: &Replay, mode: &str, config: &Value, id: &str) -> Value {
+    let request = json!({"config":config,"requestId":format!("{mode}-{id}"),"configRevision":7});
+    let before = replay.reports();
+    let now = replay.clock.now_ms();
+    let events = replay.core.subscribe_events();
+    let checks = replay.request(&format!("{mode}.preflight"), request.clone());
+    assert_eq!(checks["requestId"], request["requestId"]);
+    assert_eq!(checks["configRevision"], request["configRevision"]);
+    assert_eq!(
+        checks["deviceGeneration"],
+        json!({"video":replay.core.frame_hub().generation(),
+            "controller":replay.core.controller_port().output().connection_generation})
+    );
+    let missing: Vec<_> = checks["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["required"] == true && row["status"] == "missing")
+        .map(|row| &row["id"])
+        .collect();
+    assert_eq!(missing, [id], "{checks}");
+    let row = item(&checks, id);
+    if mode == "hunt" {
+        assert_eq!(row["fix"], json!({"kind":"pickScript","slot":id}));
+    }
+    let error = replay
+        .core
+        .request(&format!("{mode}.start"), json!({"config":config}))
+        .unwrap_err();
+    assert_eq!(error.code.as_deref(), Some("PREFLIGHT_BLOCKED"));
+    let reason = row.get("detail").unwrap_or(&row["why"]).as_str().unwrap();
+    assert!(error.message.contains(reason), "{error:?}");
+    assert_eq!(replay.reports(), before);
+    assert_eq!(replay.clock.now_ms(), now);
+    for event in events.try_iter() {
+        assert_ne!(event.event["type"], "run.preparing");
+        assert_ne!(event.event["type"], "delay.estimate");
+    }
+    row.clone()
+}
+
+#[test]
+fn sample_preflight_matches_gateway() {
+    let (mut hunt, config, file) = fixture("hunt", true);
+    save_template(&mut hunt, "config_transition_replay.json", "transition");
+    hunt.request("hunt.saveConfig", json!({"config":config}));
+    let original = fs::read(&file).unwrap();
+    let mut draft = config.clone();
+    draft["scripts"]["shiny"] = Value::Null;
+    let mut actual = json!({"shiny":blocked_item(&hunt, "hunt", &draft, "shiny")});
+    assert_eq!(fs::read(&file).unwrap(), original);
+    // SPEC-02/05/19：等待覆盖搜索上限，过场预留恰好等于上限，隔离六槽各自的失效路径。
+    for slot in [
+        "seed",
+        "advance",
+        "shiny",
+        "reverse",
+        "transition",
+        "escape",
+    ] {
+        let mut draft = config.clone();
+        draft["scripts"][slot] = json!("已移走.txt");
+        draft["transitionReserve"] = draft["range"].clone();
+        draft["transitionConfigId"] = json!("config_transition_replay.json");
+        draft["escapeContinue"] = json!(true);
+        draft["shinyThresholdSec"] = json!(1);
+        let row = blocked_item(&hunt, "hunt", &draft, slot);
+        assert_eq!(row["detail"], "脚本文件不存在：已移走.txt");
+        assert_eq!(fs::read(&file).unwrap(), original);
+        if matches!(slot, "transition" | "escape") {
+            actual[slot] = row;
+        }
+    }
+    hunt.shutdown();
+
+    let (tid, mut config, file) = fixture("tid", true);
+    tid.request("tid.saveConfig", json!({"config":config}));
+    let original = fs::read(&file).unwrap();
+    config["targets"] = json!([]);
+    actual["targets"] = blocked_item(&tid, "tid", &config, "targets");
+    assert_eq!(fs::read(&file).unwrap(), original);
+    tid.shutdown();
+
+    let expected: Value =
+        serde_json::from_str(include_str!("fixtures/sample-preflight.json")).unwrap();
+    assert_eq!(
+        actual,
+        expected,
+        "请核对网关实际回执：\n{}",
+        serde_json::to_string_pretty(&actual).unwrap()
+    );
+}
+
+#[test]
+fn first_round_seed_requirement_depends_on_start_not_loop_count() {
+    // SPEC-01/10/13：任选轮数，现场起步缺测种脚本只影响重开，从测种开始则必须先补齐。
+    for (mode, slot) in [("hunt", "seed"), ("tid", "tidSeed")] {
+        let (replay, mut config, _) = fixture(mode, true);
+        config["scripts"]["seed"] = Value::Null;
+        let starts = if mode == "hunt" {
+            config["existingSeed"] = json!({"seed0":"1","seed1":"2","adv":3});
+            &["script", "capture", "correction"][..]
+        } else {
+            &["script", "capture"][..]
+        };
+        for &start in starts {
+            config["start"] = json!(start);
+            let required = start == "script";
+            for policy in [
+                json!({"kind":"once"}),
+                json!({"kind":"count","count":2}),
+                json!({"kind":"infinite"}),
+            ] {
+                config["loop"] = policy;
+                let checks = replay.request(&format!("{mode}.preflight"), json!({"config":config}));
+                let seed = item(&checks, slot);
+                assert_eq!(seed["required"], required);
+                assert_eq!(seed["status"], if required { "missing" } else { "warn" });
+                if !required {
+                    ready(&checks);
+                }
+            }
+        }
+        replay.shutdown();
+    }
+}
+
+#[test]
+fn transition_template_is_required_only_for_an_active_transition() {
+    // SPEC-02/03：普通模板不能充当过场模板，未启用过场时不要求选中有效配置。
+    let (mut replay, mut config, _) = fixture("hunt", true);
+    let transition = "config_transition_replay.json";
+    save_template(&mut replay, transition, "transition");
+    for script in [None, Some("seed.txt")] {
+        config["scripts"]["transition"] = json!(script);
+        for reserve in [0, 1] {
+            config["transitionReserve"] = json!(reserve);
+            for id in [
+                None,
+                Some("deleted.json"),
+                Some("config_hunt_replay.json"),
+                Some(transition),
+            ] {
+                let mut draft = config.clone();
+                if let Some(id) = id {
+                    draft["transitionConfigId"] = json!(id);
+                }
+                let checks = replay.request("hunt.preflight", json!({"config":draft}));
+                if script.is_some() && reserve > 0 {
+                    let row = item(&checks, "transitionConfig");
+                    let valid = id == Some(transition);
+                    assert_eq!(row["required"], true);
+                    assert_eq!(row["status"], if valid { "ok" } else { "missing" });
+                } else {
+                    ready(&checks);
+                    let items = checks["items"].as_array().unwrap();
+                    assert!(items.iter().all(|i| i["id"] != "transitionConfig"));
+                }
+            }
+        }
+    }
+    replay.shutdown();
+}
+
+#[test]
+fn escape_and_reverse_keep_their_own_judgment_requirements() {
+    // SPEC-12/19：关闭判闪的普通定点只在反查时需要 OCR。空逃跑槽允许收尾，但开启续搜仍须判闪。
+    let (replay, mut config, _) = fixture("hunt", false);
+    ready(&replay.request("hunt.preflight", json!({"config":config})));
+    config["scripts"]["reverse"] = json!("reverse.txt");
+    let checks = replay.request("hunt.preflight", json!({"config":config}));
+    assert_eq!(item(&checks, "ocr")["status"], "missing");
+    replay.shutdown();
+
+    let (replay, mut config, _) = fixture("hunt", true);
+    config["escapeContinue"] = json!(true);
+    let checks = replay.request("hunt.preflight", json!({"config":config}));
+    assert_eq!(item(&checks, "parameters")["status"], "missing");
+    config["shinyThresholdSec"] = json!(1);
+    ready(&replay.request("hunt.preflight", json!({"config":config})));
+    replay.shutdown();
 }
 
 fn rejected(replay: &Replay, mode: &str, config: &Value, id: &str) {
@@ -314,6 +500,8 @@ fn managed_starter_uses_its_own_scripts_and_still_requires_dialog_ocr() {
         for id in ["seed", "reverse", "starterScripts"] {
             assert_eq!(item(&checks, id)["status"], "ok", "{checks}");
         }
+        let items = checks["items"].as_array().unwrap();
+        assert!(items.iter().all(|i| i["id"] != "advance"));
         if ocr {
             ready(&checks);
             replay.request("hunt.start", request);

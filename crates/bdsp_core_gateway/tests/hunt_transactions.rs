@@ -1079,11 +1079,17 @@ fn empty_or_truncated_full_requests_cannot_reset_saved_player_settings() {
     // SPEC-09/10/9C：畸形的有效枚举、位置参数和未知处理策略也要在提交前拒绝。
     for (field, wrong) in [
         ("/target", json!([387, [{}]])),
+        ("/loop", json!(["count", 2])),
         ("/loop", json!(["infinite"])),
         ("/start", json!({"script":null})),
+        ("/start", json!({"capture":null})),
         ("/correction/onFail", json!("oops")),
         ("/syncMode", json!("oops")),
         ("/delay/strategy", json!({"fixed":null})),
+        (
+            "/delay",
+            json!({"strategy":"fixed","base":72,"nextEstimate":72,"window":5,"multiCandidatePolicy":{"ignore":null}}),
+        ),
     ] {
         let mut typed = saved.clone();
         *typed.pointer_mut(field).unwrap() = wrong.clone();
@@ -1105,6 +1111,17 @@ fn empty_or_truncated_full_requests_cannot_reset_saved_player_settings() {
             bad.push((
                 format!("{field}={wrong}"),
                 json!({"config":typed,"delayUpdates":[]}),
+            ));
+        }
+    }
+    // SPEC-32：输入框内的非有限数经 JSON 传输会变为 null，不能用缺省 ID 覆盖玩家档案。
+    for field in ["tid", "sid"] {
+        for value in [json!(-1), json!(65536), json!(0.5), Value::Null] {
+            let mut draft = saved.clone();
+            draft["profile"][field] = value.clone();
+            bad.push((
+                format!("profile.{field}={value}"),
+                json!({"config":draft,"delayUpdates":[]}),
             ));
         }
     }
@@ -1415,8 +1432,10 @@ fn spec9c_filter_names_protect_saved_hunt_and_starter_targets() {
         let before = fs::read(&file).unwrap();
         let events = g.subscribe_events();
         for (field, group) in [
+            ("性格", json!({"natures":["固执", "未知"]})),
             ("性格", json!({"natures":["不存在的性格"]})),
             ("个性", json!({"characteristics":["不存在的个性"]})),
+            ("个性", json!({"characteristics":[" "]})),
             (
                 "性格",
                 json!({"natures":["胆小", " "], "characteristicIds":[15]}),
@@ -1497,6 +1516,10 @@ fn spec9c_filter_names_protect_static_queries_and_stored_presets() {
     let before = fs::read(&file).unwrap();
     for bad in [
         json!({"natures":["不存在的性格"]}),
+        json!({"natures":["固执", "未知"]}),
+        json!({"natures":["未知"], "characteristicIds":[15]}),
+        json!({"characteristics":["喜欢跑步", "未知"], "characteristicIds":[]}),
+        json!({"characteristics":[" "]}),
         // SPEC-21：独立表性格沿用精确匹配，不能因自动目标去除空白而放宽预设的校验。
         json!({"natures":[" 胆小 "]}),
         json!({"characteristics":["不存在的个性"]}),
@@ -1532,6 +1555,55 @@ fn spec9c_filter_names_protect_static_queries_and_stored_presets() {
             }
             fs::write(&file, &before).unwrap();
         }
+    }
+}
+
+#[test]
+fn spec21_invalid_filter_fields_cannot_replace_a_hunt_or_static_preset() {
+    // SPEC-21/9C：第二组中的坏字段不能被第一组掩盖，也不能把越界的体型规范化成不限。
+    let dir = tempfile::tempdir().unwrap();
+    let g = gateway(dir.path());
+    let saved = save(&g, &read(&g));
+    let preset = json!({"name":"保留","filter":{"height":[0,254]}});
+    g.request("static.savePreset", preset).unwrap();
+    let files = || {
+        (
+            fs::read(dir.path().join("automation/hunt.json")).unwrap(),
+            fs::read(dir.path().join("automation/static-presets.json")).unwrap(),
+        )
+    };
+    let before = files();
+    let events = g.subscribe_events();
+    for bad in [
+        json!({"statMin":0}),
+        json!({"ivMax":"坏数据"}),
+        json!({"height":[0,256]}),
+        json!({"weight":[2,1]}),
+        json!({"ivMin":[32,0,0,0,0,0]}),
+        json!({"natures":[1]}),
+        json!({"characteristics":"错"}),
+        json!({"characteristicIds":[30]}),
+        json!({"ability":3}),
+        json!({"ability":"1"}),
+        json!({"gender":[]}),
+        json!({"shiny":"unknown"}),
+    ] {
+        let mut draft = saved.clone();
+        draft["target"]["groups"] = json!([{}, bad]);
+        for command in ["hunt.saveConfig", "hunt.preflight", "hunt.start"] {
+            let err = g.request(command, json!({"config":draft})).unwrap_err();
+            assert_eq!(err.code.as_deref(), Some("CONFIG_INVALID"), "{bad}");
+            assert!(err.message.contains("原配置未修改"), "{err:?}");
+            assert_eq!(files(), before, "{command} {bad}");
+        }
+        let result = g.request("static.savePreset", json!({"name":"保留","filter":bad}));
+        assert!(result.is_err(), "{bad}");
+        assert_eq!(files(), before, "{bad}");
+    }
+    assert_eq!(read(&g), saved);
+    for event in events.try_iter() {
+        assert_ne!(event.event["type"], "run.preparing");
+        assert_ne!(event.event["type"], "delay.estimate");
     }
 }
 
@@ -1696,6 +1768,14 @@ fn named_delay_updates_reject_tuples_before_any_commit_or_broadcast() {
             json!({"config":cfg,"delayUpdates":[update(387,false,75),[390,true,policy(74)]]}),
         ),
         (
+            "合法托管首项与位置数组",
+            json!({"config":cfg,"delayUpdates":[update(387,true,74),[390,true,policy(74)]]}),
+        ),
+        (
+            "空数组策略",
+            json!({"config":cfg,"delayUpdates":[{"species":387,"starter":true,"delay":[]}]}),
+        ),
+        (
             "位置策略",
             json!({"config":cfg,"delayUpdates":[{"species":390,"starter":true,"delay":["fixed",74,74,5]}]}),
         ),
@@ -1731,11 +1811,10 @@ fn named_delay_updates_reject_tuples_before_any_commit_or_broadcast() {
         failures.is_empty(),
         "请求、入口、是否成功、原件是否保留：{failures:?}"
     );
-    assert!(
-        !events
-            .try_iter()
-            .any(|e| e.event["type"] == "delay.estimate")
-    );
+    for event in events.try_iter() {
+        assert_ne!(event.event["type"], "delay.estimate");
+        assert_ne!(event.event["type"], "run.preparing");
+    }
     assert_eq!(read(&gateway(dir.path())), cfg);
 }
 
@@ -1832,6 +1911,24 @@ fn spec9c_preset_updates_require_an_unambiguous_valid_list() {
         g.request("static.presets", json!({})).unwrap(),
         json!([valid, limit])
     );
+    // SPEC-21：名称去空白后原位替换，越界的新请求不能把合法方案变成随后无法读取的原件。
+    let edited = json!({"name":"可用","filter":{"natures":["固执"]}});
+    let mut padded = edited.clone();
+    padded["name"] = json!(" 可用 ");
+    assert_eq!(
+        g.request("static.savePreset", padded).unwrap(),
+        json!([edited, limit])
+    );
+    let before = fs::read(&file).unwrap();
+    for bad in [
+        json!({"name":" ","filter":{}}),
+        json!({"name":"名".repeat(81),"filter":{}}),
+        json!({"name":"可用","filter":{},"groups":vec![json!({});33]}),
+    ] {
+        let result = g.request("static.savePreset", bad.clone());
+        assert!(result.is_err(), "{bad}");
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
     let mut missed = Vec::new();
     for (case, bad) in [
         ("重名", json!({"name":"可用","filter":{"shiny":"star"}})),

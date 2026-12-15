@@ -1,0 +1,51 @@
+{
+  "escape": {
+    "detail": "脚本文件不存在：已移走.txt",
+    "fix": {
+      "kind": "pickScript",
+      "slot": "escape"
+    },
+    "group": "script",
+    "id": "escape",
+    "label": "逃跑脚本",
+    "required": true,
+    "status": "missing",
+    "why": "脚本未选择或编译失败"
+  },
+  "shiny": {
+    "fix": {
+      "kind": "pickScript",
+      "slot": "shiny"
+    },
+    "group": "script",
+    "id": "shiny",
+    "label": "撞闪脚本",
+    "required": true,
+    "status": "missing",
+    "why": "撞闪脚本未选择或编译失败"
+  },
+  "targets": {
+    "fix": {
+      "kind": "addTarget"
+    },
+    "group": "target",
+    "id": "targets",
+    "label": "目标 Display TID",
+    "required": true,
+    "status": "missing",
+    "why": "至少需要一个 0 至 999999 的目标号码"
+  },
+  "transition": {
+    "detail": "脚本文件不存在：已移走.txt",
+    "fix": {
+      "kind": "pickScript",
+      "slot": "transition"
+    },
+    "group": "script",
+    "id": "transition",
+    "label": "过场脚本",
+    "required": true,
+    "status": "missing",
+    "why": "脚本未选择或编译失败"
+  }
+}

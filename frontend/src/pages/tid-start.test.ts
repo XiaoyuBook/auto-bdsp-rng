@@ -1,7 +1,8 @@
 import { Children, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { Commands, PreflightItem, TidConfig } from '../contract/types';
-import type { AppState, TaskView } from '../store';
+import { clearFix, getState, type AppState, type TaskView } from '../store';
+import preflight from '../../../crates/core_scenarios/tests/fixtures/sample-preflight.json';
 import { Countdown } from '../ui/run';
 import { TidPage } from './Tid';
 
@@ -59,13 +60,32 @@ it('SPEC-22 启动只提交一次，拒绝时保留未保存草稿，主动保�
   });
   const pageSlots: Slot[] = [], viewSlots: Slot[] = [];
   const page = () => render(pageSlots, TidPage);
-  const button = (id: string) => {
+  const view = () => {
     const { type, props } = page();
-    const tree = render(viewSlots, () => (type as (p: Element['props']) => ReactNode)(props));
-    return nodes(tree).find((n) => n.props['data-testid'] === id)!.props;
+    return nodes(render(viewSlots, () => (type as (p: Element['props']) => ReactNode)(props)));
   };
+  const button = (id: string) => view().find((n) => n.props['data-testid'] === id)!.props;
   page();
   await vi.advanceTimersByTimeAsync(0);
+  // SPEC-22：真实空池回执应显示原因并提供两处补齐入口，补入目标后再按新修订提交。
+  const empty = { ...original, targets: [] };
+  page().props.setCfg(empty);
+  request.mockImplementationOnce(async (_, payload) => ({
+    requestId: payload.requestId, configRevision: payload.configRevision, items: [preflight.targets],
+  }));
+  view();
+  await vi.advanceTimersByTimeAsync(150);
+  expect(request).toHaveBeenCalledWith('tid.preflight', expect.objectContaining({ config: empty }));
+  expect(button('tid-start').disabled).toBe(true);
+  expect(view().find((n) => n.props.className === 'issue')?.props.children).toBe(preflight.targets.why);
+  const fixes = view().filter((n) => n.type === 'button' && n.props.className.includes('fix'));
+  expect(fixes).toHaveLength(2);
+  for (const fix of fixes) {
+    fix.props.onClick();
+    expect(getState().fixRequest?.action).toEqual({ kind: 'addTarget' });
+    clearFix();
+  }
+  expect(persisted).toEqual(original);
   for (const targets of [[456789], [456789, 123456]]) {
     const draft = { ...original, targets };
     page().props.setCfg(draft);

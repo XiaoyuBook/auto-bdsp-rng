@@ -61,9 +61,11 @@ try {
   for (const path of ['fonts', 'pokemon', 'app-icon.png']) {
     cpSync(resolve(project, '../docs/assets', path), resolve(sandbox, 'docs/assets', path), { recursive: true });
   }
-  // tsc 同时检查前端测试，校准样本与 Rust 场景共用。
-  const calibration = 'crates/core_scenarios/tests/fixtures/shiny-calibration.json';
-  cpSync(resolve(project, '..', calibration), resolve(sandbox, calibration));
+  // tsc 同时检查前端测试，校准和预检回执与 Rust 场景共用。
+  for (const name of ['shiny-calibration.json', 'sample-preflight.json']) {
+    const fixture = `crates/core_scenarios/tests/fixtures/${name}`;
+    cpSync(resolve(project, '..', fixture), resolve(sandbox, fixture));
+  }
   symlinkSync(resolve(project, 'node_modules'), resolve(root, 'node_modules'), 'junction');
   build('clean → build');
   // 第二组从无构建产物、无开发资源的状态开始。

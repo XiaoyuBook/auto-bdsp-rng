@@ -1,6 +1,7 @@
 import { Children, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { BackendEvent, HuntConfig, LoopMode, RoundSummary } from '../contract/types';
+import type { BackendEvent, Commands, HuntConfig, LoopMode, PreflightItem, RoundSummary } from '../contract/types';
+import preflight from '../../../crates/core_scenarios/tests/fixtures/sample-preflight.json';
 import { SampleBackend } from '../sample/backend';
 import { beginSeedEdit, cancelSeedEdit, connectBackend, getState, missingRequired, navigate, saveSeedEdit, setState, updateSeedEdit } from '../store';
 import { SeedConfigField, SeedEditCard } from '../ui/SeedConfigEditor';
@@ -92,6 +93,16 @@ function readyHunt(backend: SampleBackend): HuntConfig {
   return { ...backend.hunt, loop: { kind: 'once' }, scripts: { ...backend.hunt.scripts, shiny: '阿尔宙斯.txt', reverse: null } };
 }
 
+// 回放网关检查项时保留页面发出的请求号与草稿修订号，其他操作仍通过样例公开接口。
+function replayHuntChecks(backend: SampleBackend, checks: (config: HuntConfig) => PreflightItem[]) {
+  const request = backend.request.bind(backend);
+  vi.spyOn(backend, 'request').mockImplementation(async (command, payload) => {
+    if (command !== 'hunt.preflight') return request(command, payload);
+    const { config, requestId, configRevision } = payload as Commands['hunt.preflight']['req'];
+    return { requestId, configRevision, items: checks(config) };
+  });
+}
+
 // SPEC-03/05/10：实际执行输入控件的失焦提交。既要能输入原版允许的值，也不能只点一下就改写旧档。
 it.each([
   { original: [900000, 2, 1], edited: [0, 11, 6] },
@@ -126,13 +137,13 @@ it.each(['宽度', '高度'].flatMap((axis) => [true, false].map((more) => ({ ax
     setState(() => ({ connected: true, seedConfigs: backend.seedConfigs }));
     const cfg = readyHunt(backend);
     const why = `眼睛模板${axis} 16 像素大于识别区域${axis} 15 像素`;
-    const checks: ReturnType<SampleBackend['huntPreflight']> = [
+    const checks: PreflightItem[] = [
       { id: 'seedConfig', label: 'Seed 配置', group: 'seed', required: true, status: 'missing', why,
         fix: { kind: 'editSeedConfig', configId: cfg.seedConfigId } },
       { id: 'video', label: '画面', group: 'device', required: true, status: 'ok', why: '视频未就绪或已经换代' },
     ];
     if (more) checks.push({ id: 'shiny', label: '撞闪脚本', group: 'script', required: true, status: 'missing', why: '需要脚本', detail: '脚本第一行无效' });
-    vi.spyOn(backend, 'huntPreflight').mockReturnValue(checks);
+    replayHuntChecks(backend, () => checks);
     const view = mount(() => HuntConfigView({ cfg, savedConfig: cfg, dirty: false, setCfg: vi.fn(), applySaved: vi.fn() }));
     view();
     await vi.advanceTimersByTimeAsync(300);
@@ -146,31 +157,36 @@ it.each(['宽度', '高度'].flatMap((axis) => [true, false].map((more) => ({ ax
     expect(find(tree, 'start').props.disabled).toBe(true);
   });
 
-// SPEC-03/19：回放网关报脚本失效时的补齐动作。预检行与唯一阻塞项均须定位到折叠区内的同一个槽。
-it.each(['transition', 'escape'] as const)('从两个入口重复补齐折叠的 %s 脚本', async (slot) => {
+// SPEC-03/05/19：缺撞闪和已移走的脚本均能从两处补齐，仅过场、逃跑需要先展开折叠区。
+it.each(['shiny', 'transition', 'escape'] as const)('从两个入口重复补齐 %s 脚本', async (slot) => {
   const backend = new SampleBackend();
+  const row = preflight[slot];
+  replayHuntChecks(backend, () => [row as PreflightItem]);
   disconnect = connectBackend(backend);
   setState(() => ({ connected: true, seedConfigs: backend.seedConfigs }));
   const cfg = readyHunt(backend);
   cfg.escapeContinue = true;
-  cfg.scripts[slot] = '已移走.txt';
+  cfg.scripts[slot] = slot === 'shiny' ? null : '已移走.txt';
   const setCfg = vi.fn();
   const view = mount(() => HuntConfigView({ cfg, savedConfig: cfg, dirty: false, setCfg, applySaved: vi.fn() }));
   view();
   await vi.advanceTimersByTimeAsync(300);
+  expect(text(find(view(), 'preflight'))).toContain('detail' in row ? row.detail : row.why);
+  expect(text(find(view(), 'blocker'))).toContain(row.label);
+  expect(find(view(), 'start').props.disabled).toBe(true);
   let seq = 0;
   for (const entry of ['row', 'blocker']) {
     expect(button(view(), '过场与逃跑续搜').props['aria-expanded']).toBe(false);
     const fix = entry === 'row' ? nodes(view()).find((node) => node.props['data-fix'] === slot)! : find(view(), 'blocker-fix');
     fix.props.onClick();
     view();
-    expect(button(view(), '过场与逃跑续搜').props['aria-expanded']).toBe(true);
+    expect(button(view(), '过场与逃跑续搜').props['aria-expanded']).toBe(slot !== 'shiny');
     const pickers = nodes(view()).filter(({ props }) => props.autoOpen);
     expect(pickers.map(({ props }) => props.category)).toEqual([slot]);
     expect(pickers[0].props.autoOpen).toBeGreaterThan(seq);
     seq = pickers[0].props.autoOpen;
     expect(getState().fixRequest).toBeNull();
-    button(view(), '过场与逃跑续搜').props.onClick();
+    if (slot !== 'shiny') button(view(), '过场与逃跑续搜').props.onClick();
   }
   expect(setCfg).not.toHaveBeenCalled();
 });
@@ -900,9 +916,10 @@ it.each([[387, 390, 393, 493, 387], [393, 493, 390, 387, 393]].map((sequence) =>
     backend.hunt = saved;
     const display: Record<number, number> = { 387: 71, 390: 73, 393: 77, 493: 101 };
     // 夹具刻意让有效估算与配置默认值不同，检查表单实际消费预检响应。
-    const original = backend.huntPreflight.bind(backend);
-    vi.spyOn(backend, 'huntPreflight').mockImplementation((config) => original(config).map((item) =>
-      item.id === 'delay' ? { ...item, delay: { ...saved.delay, strategy: 'last', nextEstimate: display[config.target.species] } } : item));
+    replayHuntChecks(backend, (config) => [{
+      id: 'delay', group: 'target', label: 'Delay 策略', status: 'ok', required: true,
+      delay: { ...saved.delay, strategy: 'last', nextEstimate: display[config.target.species] },
+    }]);
     disconnect = connectBackend(backend);
     setState(() => ({ seedConfigs: backend.seedConfigs, connected: true, devices: backend.devices }));
     const applySaved = vi.fn((draft: HuntConfig, _saved: HuntConfig) => draft);

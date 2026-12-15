@@ -458,29 +458,31 @@ fn hunt_profile_rejects_exclusive_targets_before_any_input() {
     let reports_before = mock.reports();
     fixture.request("scripts.save", json!({"path":"profile.txt","text":"A 20"}));
     // SPEC-05/32：等待覆盖搜索上限，隔离版本限制。仅版本不匹配时也须在脚本首键前拒绝。
-    for (species, exclusive) in [(483, "BD"), (484, "SP")] {
-        for version in ["SP", "BD", "BDSP"] {
-            let payload = json!({"config":{
+    for species in [483, 243, 244, 245, 250, 484, 144, 145, 146, 249, 493] {
+        for version in [None, Some("SP"), Some("BD"), Some("BDSP")] {
+            let mut payload = json!({"config":{
                 "seedConfigId":SEED_CONFIG_ID,"start":"script","shinyThresholdSec":0,
                 "range":100000,"maxWait":100000,
-                "target":{"species":species,"groups":[{}]},"scripts":{"seed":"profile.txt","shiny":"profile.txt"},
-                "profile":{"version":version,"tid":0,"sid":65535}
+                "target":{"species":species,"groups":[{}]},"scripts":{"seed":"profile.txt","shiny":"profile.txt"}
             }});
+            if let Some(version) = version {
+                payload["config"]["profile"] = json!({"version":version,"tid":0,"sid":65535});
+            }
             let check = fixture.request("hunt.preflight", payload.clone());
             let items = check["items"].as_array().unwrap();
             let target = items.iter().find(|item| item["id"] == "target").unwrap();
-            let allowed = version == "BDSP" || version == exclusive;
-            assert_eq!(
-                target["status"],
-                if allowed { "ok" } else { "missing" },
-                "{payload}: {check}"
-            );
-            assert!(
-                items.iter().all(|item| item["id"] == "target"
-                    || item["required"] != true
-                    || item["status"] == "ok"),
-                "{check}"
-            );
+            // SPEC-32：双版本和未提供档案的旧请求可以选择两版物种，493 在两版均可选。
+            let allowed = match version {
+                Some("SP") => !matches!(species, 483 | 243 | 244 | 245 | 250),
+                Some("BD") => !matches!(species, 484 | 144 | 145 | 146 | 249),
+                _ => true,
+            };
+            let expected = if allowed { "ok" } else { "missing" };
+            assert_eq!(target["status"], expected, "{payload}: {check}");
+            let required = items.iter().filter(|item| item["required"] == true);
+            for item in required.filter(|item| item["id"] != "target") {
+                assert_eq!(item["status"], "ok", "{check}");
+            }
             if !allowed {
                 let error = fixture.core.request("hunt.start", payload).unwrap_err();
                 assert_eq!(error.code.as_deref(), Some("PREFLIGHT_BLOCKED"));
