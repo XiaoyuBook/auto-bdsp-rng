@@ -17,7 +17,7 @@ use bdsp_ledger::{
 };
 use bdsp_rng::{
     blink::AdvAnchor,
-    generator::{IdFilter, ScanRange, generate_ids},
+    generator::{ScanRange, generate_numeric_ids},
     munchlax::MunchlaxAdvanceCounter,
     prng::SeedPair64,
 };
@@ -437,14 +437,14 @@ fn search_rows(
     for from in (anchor.advances..=end).step_by(SEARCH_CHUNK as usize) {
         ctx.check()?;
         let count = (end - from + 1).min(SEARCH_CHUNK);
-        let rows = generate_ids(
+        // SPEC-14/22：逐帧排程和目标池只读数值，按原块边界检查设备并保留完整预览。
+        let rows = generate_numeric_ids(
             anchor.state.into(),
             ScanRange {
                 initial_adv: from - anchor.advances,
                 extra_adv: count - 1,
                 offset: 0,
             },
-            IdFilter::default(),
             None,
         )
         .map_err(|err| WorkflowFailure::script(format!("TID 行表生成失败：{err:?}")))?;

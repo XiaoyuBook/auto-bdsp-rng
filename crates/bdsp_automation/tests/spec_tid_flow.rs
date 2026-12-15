@@ -1,10 +1,10 @@
 use std::{
     io,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use arbiter::{
@@ -141,6 +141,7 @@ struct Lag {
     first_input_ms: u64,
     // SPEC-14：指定取名解释器完成准备时距第 64 眨的微秒数，消除采样轮询误差。
     ready_us: Option<u64>,
+    compare_rows: bool,
 }
 
 // 记录阶段、事件码、轮次和玩家可见说明，供回放比较失败顺序。
@@ -159,6 +160,8 @@ struct Events<'a> {
     reads_at_search: AtomicUsize,
     writes_at_search: AtomicUsize,
     measured_at: AtomicU64,
+    solve_started: OnceLock<Instant>,
+    lock_us: AtomicU64,
     naming_started: AtomicBool,
 }
 
@@ -176,6 +179,7 @@ impl AutomationSink for Events<'_> {
                 self.replay.captures.fetch_add(1, Relaxed);
             }
             WorkflowEvent::CaptureProgress { done: 64, .. } => {
+                self.solve_started.get_or_init(Instant::now);
                 let capture = self.replay.captures.load(Relaxed);
                 let frames = &self.replay.frames[(capture - 1).min(self.replay.frames.len() - 1)];
                 let measured = self.replay.origin.load(Relaxed) + frames.last().unwrap().0;
@@ -190,6 +194,8 @@ impl AutomationSink for Events<'_> {
                 ..
             } => self.searching.store(true, Relaxed),
             WorkflowEvent::TidRowsPublished { .. } => {
+                let elapsed = self.solve_started.get().unwrap().elapsed();
+                self.lock_us.store(elapsed.as_micros() as u64, Relaxed);
                 self.searching.store(false, Relaxed);
                 self.reads_at_search
                     .store(self.replay.reads.load(Relaxed), Relaxed);
@@ -295,6 +301,8 @@ struct ResultWire {
     keepalive_writes: usize,
     sent_game_input: bool,
     measured_at: u64,
+    lock_us: u64,
+    retained: allocations::Stats,
     naming_started: bool,
 }
 
@@ -403,6 +411,8 @@ fn run_with_keepalive_fault(
         reads_at_search: 0.into(),
         writes_at_search: 0.into(),
         measured_at: 0.into(),
+        solve_started: OnceLock::new(),
+        lock_us: 0.into(),
         naming_started: false.into(),
     };
     let ocr: Arc<dyn OcrEngine> = Arc::new(MockOcrEngine::new({
@@ -454,6 +464,12 @@ fn run_with_keepalive_fault(
     let report = TidRunner.run(&ctx, &frozen).unwrap();
     assert_eq!(slot.state(), RunSlotState::Idle);
     assert!(!controller.output().lease_active);
+    if lag.compare_rows {
+        let snapshot = ledger.snapshot();
+        let round = snapshot.round(&RoundKey::new(permit.run_id(), 1)).unwrap();
+        let rows = round.tid_rows.as_ref().unwrap();
+        compare_text_schedule(rows, frozen.config(), sink.measured_at.load(Relaxed));
+    }
     let reports = mock.reports();
     ResultWire {
         report,
@@ -473,6 +489,8 @@ fn run_with_keepalive_fault(
             .count(),
         sent_game_input: reports.iter().any(|r| *r != SwitchReport::NEUTRAL),
         measured_at: sink.measured_at.load(Relaxed),
+        lock_us: sink.lock_us.load(Relaxed),
+        retained: allocations::sample(),
         naming_started: sink.naming_started.load(Relaxed),
     }
 }
@@ -991,7 +1009,7 @@ fn sparse_search_checks_stop_and_video_before_publishing_a_hit() {
 #[test]
 #[ignore = "Release 自动 TID 百万帧基准"]
 fn bench_tid_million() {
-    use std::{hint::black_box, time::Instant};
+    use std::hint::black_box;
 
     const FRAMES: u64 = 1_000_000;
     let measure = |name: &str, run: &dyn Fn()| {
@@ -1042,4 +1060,151 @@ fn bench_tid_million() {
                 if *total == FRAMES as usize && matches.contains(&4)
         )));
     });
+}
+
+#[path = "support/allocations.rs"]
+pub mod allocations;
+
+#[test]
+#[ignore = "Release TID 全表边界和首眨余量"]
+fn bench_search_memory_tid() {
+    // SPEC-14/22：将同一个第 4 帧目标锁在第 0 帧，闭区间多一帧即切换到首块预览。
+    for (range, rows) in [
+        (999_999, 1_000_000),
+        (1_999_999, 2_000_000),
+        (2_000_000, 8192),
+    ] {
+        let mut setup = config(ids(4, 0));
+        setup.range = range;
+        setup.delay = 4;
+        let sample = || {
+            let result = run(setup.clone(), false, &[Capture::Good], Lag::default());
+            assert_eq!(result.report.code, StopCode::Completed);
+            assert_eq!(result.naming().actual_adv, 0);
+            assert_eq!(result.writes_after_search, 2);
+            assert!(result.events.iter().any(|event| matches!(event,
+                WorkflowEvent::TidRowsPublished { total, matches, .. }
+                    if *total == rows && matches.contains(&4)
+            )));
+            result
+        };
+        let warm = sample();
+        let anchor = warm.measured_at as f64 / 1000.;
+        let next = MunchlaxAdvanceCounter::new(SEED.into(), 0, anchor)
+            .unwrap()
+            .next_tick_at();
+        let margin = (next - anchor) * 1e6 - warm.naming().waited_ms * 1000.;
+        let mut locks = [0; 5];
+        let mut peak = [0; 5];
+        let mut history = [0; 5];
+        let mut residual = [0; 5];
+        let mut counts = [0; 5];
+        for i in 0..5 {
+            let timed = sample();
+            locks[i] = timed.lock_us;
+            assert_eq!(
+                timed.naming().waited_ms.to_bits(),
+                warm.naming().waited_ms.to_bits()
+            );
+            allocations::begin();
+            let stats = sample().retained;
+            residual[i] = allocations::end().live;
+            peak[i] = stats.peak;
+            history[i] = stats.live;
+            counts[i] = stats.allocations;
+        }
+        fn stats<T: Copy + Ord>(mut values: [T; 5]) -> (T, T) {
+            values.sort_unstable();
+            (values[2], values[4])
+        }
+        let temporary = std::array::from_fn(|i| peak[i] - history[i]);
+        println!(
+            "tid rows={rows} range={range} n=5 (median,max) lock_us={:?} margin_us={margin:.3} missed={} allocations={:?} peak_B={:?} history_B={:?} temporary_B={:?} residual_B={:?}",
+            stats(locks),
+            warm.naming().actual_adv - u64::try_from(warm.naming().trigger_adv).unwrap(),
+            stats(counts),
+            stats(peak),
+            stats(history),
+            stats(temporary),
+            stats(residual),
+        );
+    }
+}
+
+// SPEC-14/22：逐帧从六位文本入口重放数值和计时，以第 64 眨为墙钟与单调钟共同原点。
+fn compare_text_schedule(table: &bdsp_ledger::TidTable, settings: &TidConfig, measured_ms: u64) {
+    let anchor = measured_ms as f64 / 1000.;
+    let mut schedule = MunchlaxAdvanceCounter::new(SEED.into(), 0, anchor).unwrap();
+    let mut actual = table.rows();
+    let end = u64::from(settings.range);
+    let sparse = end >= 2_000_000;
+    let lock = u64::from(settings.delay);
+    let last = if sparse { lock.max(8191) } else { end };
+    for from in (0..=last).step_by(8192) {
+        let reference = generate_ids(
+            SEED,
+            ScanRange {
+                initial_adv: from,
+                extra_adv: (last - from).min(8191),
+                offset: 0,
+            },
+            IdFilter::default(),
+            None,
+        )
+        .unwrap();
+        for row in reference {
+            let adv = row.advances;
+            assert_eq!(schedule.current_advances(), adv);
+            if !sparse || adv < 8192 || adv == lock {
+                let arrival = schedule.last_tick_at().unwrap_or(anchor);
+                let elapsed = ((arrival - anchor) * 1000.).round() as i64;
+                assert_eq!(
+                    actual.next().unwrap(),
+                    bdsp_ledger::TidRow {
+                        adv,
+                        tid: row.tid,
+                        sid: row.sid,
+                        tsv: row.tsv,
+                        display: row.display_tid,
+                        elapsed_ms: Some(elapsed),
+                        arrival_at: Some(1_700_000_000_000 + measured_ms + elapsed as u64),
+                    },
+                    "range={end} lock={lock}"
+                );
+            }
+            if adv < last {
+                schedule.advance_to(schedule.next_tick_at()).unwrap();
+            }
+        }
+    }
+    assert!(actual.next().is_none());
+}
+
+#[test]
+fn spec14_numeric_search_keeps_every_timestamp_and_sparse_lock() {
+    for (end, lock) in [
+        (0, 0),
+        (8191, 8191),
+        (8192, 8192),
+        (1_999_999, 4),
+        (2_000_000, 4),
+        (2_000_000, 16_385),
+    ] {
+        let mut settings = config(ids(u64::from(lock), 0));
+        settings.delay = lock;
+        settings.range = end;
+        let result = run(
+            settings,
+            false,
+            &[Capture::Good],
+            Lag {
+                compare_rows: true,
+                ..Lag::default()
+            },
+        );
+        assert_eq!(result.report.code, StopCode::Completed);
+        assert_eq!(result.naming().target_adv, u64::from(lock));
+        assert_eq!(result.naming().trigger_adv, 0);
+        assert_eq!(result.writes_after_search, 2);
+    }
 }

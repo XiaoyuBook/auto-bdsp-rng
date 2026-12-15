@@ -126,6 +126,21 @@ pub struct IdRow {
     pub display_tid_text: String,
 }
 
+/// 自动取名使用的数值行，展示文本由读取行表的一端按需生成。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NumericIdRow {
+    /// 报告帧号，不含 RNG 偏移。
+    pub advances: u64,
+    /// 公开 TID。
+    pub tid: u16,
+    /// 秘密 SID。
+    pub sid: u16,
+    /// ID 闪光值 `(TID xor SID) >> 4`。
+    pub tsv: u16,
+    /// 六位展示 TID 的整数值，范围 0–999999。
+    pub display_tid: u32,
+}
+
 /// 可选的 ID 精确筛选条件。组内字段按 AND 比较，`None` 表示不限。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IdFilter {
@@ -278,7 +293,8 @@ fn draw_static(
     request: &StaticRequest,
     info: PersonalInfo,
     sampling: GeneratorPersonal,
-) -> StaticRow {
+    accepted_shiny: [bool; 3],
+) -> Option<StaticRow> {
     let entry = request.encounter;
     let ec = static_draw(&mut rng);
     let mut roamer = Xoroshiro128Plus::from_bdsp_seed(u64::from(ec));
@@ -306,6 +322,11 @@ fn draw_static(
         } else if entry.fateful && shiny != 0 {
             shiny = 2;
         }
+    }
+    // SPEC-09/21：锁闪、命运相遇及漫游规则确定最终类别后，才可排除所有组均拒绝的帧。
+    // 当前帧使用 RNG 副本，外层仍逐帧推进并在原分块和 64 帧边界检查取消。
+    if !accepted_shiny[usize::from(shiny)] {
+        return None;
     }
     let pid = adjust_pid(
         original_pid,
@@ -337,7 +358,7 @@ fn draw_static(
     let nature = nature(&mut next, request.lead);
     let height = (next(129) + next(128)) as u8;
     let weight = (next(129) + next(128)) as u8;
-    StaticRow {
+    Some(StaticRow {
         advances,
         ec,
         sidtid,
@@ -361,7 +382,7 @@ fn draw_static(
             [0; 6],
         ),
         matched_groups: Vec::new(),
-    }
+    })
 }
 
 /// 扫描静态、御三家或漫游候选。组与组之间按 OR 筛选，空组列表保留全部结果。
@@ -371,7 +392,7 @@ pub fn generate_static(
     filters: &[TargetFilter],
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<StaticRow>, ScanError> {
-    generate_static_with(request, cancel, |mut row| {
+    generate_static_with(request, filters, cancel, |mut row| {
         row.matched_groups = matching_groups(&row, filters);
         (filters.is_empty() || !row.matched_groups.is_empty()).then_some(row)
     })
@@ -379,6 +400,7 @@ pub fn generate_static(
 
 fn generate_static_with(
     request: &StaticRequest,
+    filters: &[TargetFilter],
     cancel: Option<&AtomicBool>,
     accept: impl Fn(StaticRow) -> Option<StaticRow> + Sync,
 ) -> Result<Vec<StaticRow>, ScanError> {
@@ -396,8 +418,48 @@ fn generate_static_with(
         gender_ratio: info.gender_ratio,
         ability_slots: 2,
     };
+    // 空组用于全表和反查，三类都要保留。命中后仍按原组序收集所有匹配下标。
+    let accepted_shiny = [0, 1, 2]
+        .map(|code| filters.is_empty() || filters.iter().any(|filter| filter.shiny.matches(code)));
     scan(request.seed, request.range, cancel, |advances, rng| {
-        accept(draw_static(advances, rng, request, info, sampling))
+        accept(draw_static(
+            advances,
+            rng,
+            request,
+            info,
+            sampling,
+            accepted_shiny,
+        )?)
+    })
+}
+
+fn draw_id(advances: u64, mut rng: Xorshift128) -> NumericIdRow {
+    // SPEC-22：原始字为零时在本帧的 RNG 副本内重抽，下一帧仍只推进一次。
+    let mut sidtid = static_draw(&mut rng);
+    while sidtid == 0 {
+        sidtid = static_draw(&mut rng);
+    }
+    let tid = sidtid as u16;
+    let sid = (sidtid >> 16) as u16;
+    NumericIdRow {
+        advances,
+        tid,
+        sid,
+        tsv: (tid ^ sid) >> 4,
+        display_tid: sidtid % 1_000_000,
+    }
+}
+
+/// 从 `seed` 按帧扫描 `range` 闭区间，按 Adv 升序返回全量数值行，偏移仅影响 RNG。
+/// 输入种子按值传入。无效范围或全零种子返回 `InvalidRequest`，取消返回 `Cancelled`，
+/// 两种失败均丢弃整次扫描结果。
+pub fn generate_numeric_ids(
+    seed: SeedPair64,
+    range: ScanRange,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<NumericIdRow>, ScanError> {
+    scan(seed, range, cancel, |advances, rng| {
+        Some(draw_id(advances, rng))
     })
 }
 
@@ -410,15 +472,14 @@ pub fn generate_ids(
     filter: IdFilter,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<IdRow>, ScanError> {
-    scan(seed, range, cancel, |advances, mut rng| {
-        let mut sidtid = static_draw(&mut rng);
-        while sidtid == 0 {
-            sidtid = static_draw(&mut rng);
-        }
-        let tid = sidtid as u16;
-        let sid = (sidtid >> 16) as u16;
-        let tsv = (tid ^ sid) >> 4;
-        let display_tid = sidtid % 1_000_000;
+    scan(seed, range, cancel, |advances, rng| {
+        let NumericIdRow {
+            tid,
+            sid,
+            tsv,
+            display_tid,
+            ..
+        } = draw_id(advances, rng);
         if filter.tid.is_some_and(|value| value != tid)
             || filter.sid.is_some_and(|value| value != sid)
             || filter.tsv.is_some_and(|value| value != tsv)
@@ -452,7 +513,7 @@ pub fn reverse_lookup(
     let mut found = Vec::new();
     let alternatives = reverse_encounters(request.encounter.species, request.profile.version);
     if alternatives.len() <= 1 {
-        return generate_static_with(request, cancel, |row| {
+        return generate_static_with(request, &[], cancel, |row| {
             panel.matches(&row, request.encounter.form).then_some(row)
         });
     }
@@ -461,11 +522,75 @@ pub fn reverse_lookup(
             encounter,
             ..*request
         };
-        found.extend(generate_static_with(&next, cancel, |row| {
+        found.extend(generate_static_with(&next, &[], cancel, |row| {
             panel.matches(&row, encounter.form).then_some(row)
         })?);
     }
     found.sort_by_key(|row| row.advances);
     check_cancel(cancel)?;
     Ok(found)
+}
+
+#[cfg(test)]
+mod id_tests;
+#[cfg(test)]
+mod static_tests;
+
+#[cfg(test)]
+#[test]
+#[ignore = "Release 区分短块调度与逐帧遭遇计算"]
+fn bench_static_chunks() {
+    use crate::{filter::ShinyFilter, species::encounter};
+    use std::{hint::black_box, time::Instant};
+
+    // SPEC-21：复现自动搜索的 611 次调用。空绘制保留起点跳转、分块、逐帧推进和并行收集。
+    let seed = SeedPair64(0x123456789abcdef0, 0x1111111122222222);
+    let filters = [TargetFilter {
+        shiny: ShinyFilter::Either,
+        ..Default::default()
+    }];
+    let run = |draw: bool| {
+        let start = Instant::now();
+        let mut hits = 0;
+        for from in (0..10_000_000u64).step_by(16_384) {
+            let range = ScanRange {
+                initial_adv: from,
+                extra_adv: (10_000_000 - from).min(16_384) - 1,
+                offset: 0,
+            };
+            let rows = if draw {
+                let request = StaticRequest {
+                    seed,
+                    range,
+                    encounter: *encounter(493, GameVersion::Bdsp).unwrap(),
+                    profile: TrainerProfile::default(),
+                    lead: Lead::None,
+                };
+                generate_static(&request, &filters, None)
+            } else {
+                scan(seed, range, None, |_, rng| {
+                    black_box(rng);
+                    None
+                })
+            }
+            .unwrap();
+            hits += black_box(rows).len();
+        }
+        assert_eq!(hits, if draw { 2486 } else { 0 });
+        start.elapsed()
+    };
+    run(true);
+    let mut times = [Vec::new(), Vec::new()];
+    for i in 0..9 {
+        for draw in [i % 2 == 0, i % 2 != 0] {
+            times[usize::from(draw)].push(run(draw));
+        }
+    }
+    for (name, mut data) in ["scan_no_draw", "generate_static"].into_iter().zip(times) {
+        data.sort_unstable();
+        println!(
+            "{name} chunks=611 n=9 median={:?} max={:?}",
+            data[4], data[8]
+        );
+    }
 }

@@ -20,6 +20,19 @@ pub enum ShinyFilter {
     Either,
 }
 
+impl ShinyFilter {
+    // SPEC-21：逐帧预筛和完整组匹配共用同一套闪光编码。
+    pub(crate) fn matches(self, shiny: u8) -> bool {
+        match self {
+            Self::Any => true,
+            Self::None => shiny == 0,
+            Self::Star => shiny == 1,
+            Self::Square => shiny == 2,
+            Self::Either => (1..=2).contains(&shiny),
+        }
+    }
+}
+
 /// 单个条件组。组内所有已指定的条件必须成立，缺省或空的列表为不限。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -47,14 +60,7 @@ pub struct TargetFilter {
 impl TargetFilter {
     /// 检查候选的全部条件。若条件有上、下界，则边界值均可命中。
     pub fn matches(&self, row: &StaticRow) -> bool {
-        let shiny = match self.shiny {
-            ShinyFilter::Any => true,
-            ShinyFilter::None => row.shiny == 0,
-            ShinyFilter::Star => row.shiny == 1,
-            ShinyFilter::Square => row.shiny == 2,
-            ShinyFilter::Either => (1..=2).contains(&row.shiny),
-        };
-        shiny
+        self.shiny.matches(row.shiny)
             && (self.natures.is_empty() || self.natures.contains(&row.nature))
             && (self.characteristics.is_empty()
                 || self.characteristics.contains(&row.characteristic))
