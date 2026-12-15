@@ -321,3 +321,50 @@ fn unsigned_prefix_uses_numeric_order_across_decimal_lengths() {
         );
     }
 }
+
+#[test]
+#[ignore = "Release 日志发布吞吐基准"]
+fn bench_log_hub_publish() {
+    const BATCH: usize = 10_000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let key = RoundKey::new("bench-hunt", 1);
+    let message = LogMessage::new(
+        1_700_000_000_000,
+        LogLevel::Info,
+        "hunt",
+        "校正成功，准备按触发帧锁定下一候选",
+    )
+    .with_round(&key);
+    // 网关使用一万条内存环。另测 LogHub 自带写端，消息构造和最终同步均在批次外。
+    for (name, hub) in [
+        ("memory", LogHub::new(BATCH)),
+        ("jsonl", LogHub::open_session(BATCH, &path).unwrap()),
+    ] {
+        let batch = || {
+            let messages = vec![message.clone(); BATCH];
+            let start = Instant::now();
+            for message in messages {
+                assert!(hub.publish(message).persistence_error.is_none());
+            }
+            start.elapsed()
+        };
+        batch();
+        let mut times = [Duration::ZERO; 9];
+        for time in &mut times {
+            *time = batch();
+        }
+        hub.flush().unwrap();
+        let page = hub.query(LogQuery::default());
+        assert_eq!(page.latest_seq, (BATCH * (times.len() + 1)) as u64);
+        assert_eq!(page.entries.len(), BATCH);
+        times.sort_unstable();
+        let median = times[times.len() / 2];
+        println!(
+            "LogHub::publish {name} batch={BATCH} median={median:?} max={:?} n={} rows/s={:.0}",
+            times.last().unwrap(),
+            times.len(),
+            BATCH as f64 / median.as_secs_f64()
+        );
+    }
+}

@@ -1223,3 +1223,108 @@ fn spec03_and_07_timeline_hit_waits_for_the_actual_event_and_skips_overdue_targe
             .any(|report| report.buttons == [SwitchButton::A])
     );
 }
+
+#[test]
+#[ignore = "Release 自动定点初扫和锁帧基准"]
+fn bench_hunt_search() {
+    use std::time::{Duration, Instant};
+
+    // SPEC-07/21：从零时刻搜索并锁帧，测量实际 16,384 帧分块及发布候选快照的总成本。
+    let position = search_origin(SeedPair64(0x123456789abcdef0, 0x1111111122222222), 0);
+    for frames in [100_000, 1_000_000, 10_000_000] {
+        let sample = || {
+            let h = Harness::new();
+            let ctx = h.context(&|_, _| {});
+            let provider = Provider::default();
+            let mut run = dense_run(&ctx, frames - 1);
+            let target = run.prepared.first_round.target.as_mut().unwrap();
+            target.groups[0].shiny = Some(ShinyFilter::Either);
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let mut round = start_search(&runner, &ctx, &key);
+            let start = Instant::now();
+            let (selection, count) = round
+                .search(&position, None, SearchSnapshotKind::Initial)
+                .unwrap();
+            let elapsed = start.elapsed();
+            (elapsed, selection.unwrap().candidate.adv, count)
+        };
+        let (_, first, expected) = sample();
+        let mut times = [Duration::ZERO; 9];
+        for time in &mut times {
+            let (elapsed, adv, count) = sample();
+            assert_eq!((adv, count), (first, expected));
+            *time = elapsed;
+        }
+        times.sort_unstable();
+        println!(
+            "hunt_search frames={frames} hits={expected} median={:?} max={:?} n={}",
+            times[times.len() / 2],
+            times.last().unwrap(),
+            times.len()
+        );
+    }
+}
+
+#[test]
+#[ignore = "Release 反查发布二十万行基准"]
+fn bench_apply_reverse() {
+    use std::time::{Duration, Instant};
+
+    let h = Harness::new();
+    let ctx = h.context(&|_, _| {});
+    let provider = Provider::default();
+    let mut run = dense_run(&ctx, MAX_CANDIDATES as u32 - 1);
+    run.prepared.first_round.delay = 72;
+    let runner = HuntRunner::new(run, &provider);
+    let key = RoundKey::new(ctx.permit.run_id(), 1);
+    let mut round = start_search(&runner, &ctx, &key);
+    let position = search_origin(SeedPair64(1, 2), 0);
+    let (selection, _) = round
+        .search(&position, None, SearchSnapshotKind::Initial)
+        .unwrap();
+    let selection = selection.unwrap();
+    let snapshot = h.ledger.snapshot();
+    let original = snapshot.round(&key).unwrap().candidates.as_ref().unwrap();
+    assert_eq!(original.table().len(), MAX_CANDIDATES);
+    let range = ScanRange {
+        initial_adv: selection.candidate.adv,
+        ..Default::default()
+    };
+    let hit = generate_static(&round.request(position.seed, range, Lead::None), &[], None).unwrap();
+    assert_eq!(hit[0].shiny, 0);
+
+    // SPEC-19/21：每次从同一已锁定表开始，空反查和同帧唯一命中分开测。还原快照在计时外。
+    for hits in [&hit[..0], &hit[..]] {
+        let sample = || {
+            h.ledger
+                .set_candidates(&key, round.snapshot_id.clone(), original.clone())
+                .unwrap();
+            h.ledger.set_reverse(&key, None).unwrap();
+            let start = Instant::now();
+            let terminal = round.apply_reverse(&selection, hits).unwrap();
+            let elapsed = start.elapsed();
+            assert!(terminal.is_none());
+            let snapshot = h.ledger.snapshot();
+            let view = snapshot.round(&key).unwrap();
+            let table = view.candidates.as_ref().unwrap().table();
+            assert_eq!(table.len(), MAX_CANDIDATES + hits.len());
+            assert_eq!(view.reverse.as_ref().unwrap().candidates.len(), hits.len());
+            assert_eq!(table.row(72).unwrap(), selection.candidate);
+            elapsed
+        };
+        sample();
+        let mut times = [Duration::ZERO; 7];
+        for time in &mut times {
+            *time = sample();
+        }
+        times.sort_unstable();
+        println!(
+            "apply_reverse rows={MAX_CANDIDATES} hits={} median={:?} max={:?} n={}",
+            hits.len(),
+            times[times.len() / 2],
+            times.last().unwrap(),
+            times.len()
+        );
+    }
+}

@@ -987,3 +987,59 @@ fn sparse_search_checks_stop_and_video_before_publishing_a_hit() {
         assert_eq!(result.keepalive_writes, 6);
     }
 }
+
+#[test]
+#[ignore = "Release 自动 TID 百万帧基准"]
+fn bench_tid_million() {
+    use std::{hint::black_box, time::Instant};
+
+    const FRAMES: u64 = 1_000_000;
+    let measure = |name: &str, run: &dyn Fn()| {
+        run();
+        let mut times = [Duration::ZERO; 9];
+        for time in &mut times {
+            let start = Instant::now();
+            run();
+            *time = start.elapsed();
+        }
+        times.sort_unstable();
+        println!(
+            "{name} frames={FRAMES} median={:?} max={:?} n={}",
+            times[times.len() / 2],
+            times.last().unwrap(),
+            times.len()
+        );
+    };
+    // 按自动搜索的分块生成并释放完整 ID 行，包含每条六位文本的分配成本。
+    measure("generate_ids", &|| {
+        for from in (0..FRAMES).step_by(8192) {
+            let count = (FRAMES - from).min(8192);
+            let rows = generate_ids(
+                SEED,
+                ScanRange {
+                    initial_adv: from,
+                    extra_adv: count - 1,
+                    offset: 0,
+                },
+                IdFilter::default(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(black_box(rows).len(), count as usize);
+        }
+    });
+
+    // SPEC-14/22：实跑虚拟视频、求解、搜索、排程与取名。触发在第 0 帧，仍须发布全部行。
+    let mut settings = config(ids(4, 0));
+    settings.range = FRAMES as u32 - 1;
+    settings.delay = 4;
+    measure("auto_tid replay", &|| {
+        let result = run(settings.clone(), false, &[Capture::Good], Lag::default());
+        assert_eq!(result.report.code, StopCode::Completed);
+        assert_eq!(result.naming().trigger_adv, 0);
+        assert!(result.events.iter().any(|event| matches!(event,
+            WorkflowEvent::TidRowsPublished { total, matches, .. }
+                if *total == FRAMES as usize && matches.contains(&4)
+        )));
+    });
+}

@@ -369,4 +369,55 @@ mod tests {
             json!({"id":3,"ts":100,"source":"tid","level":"info","text":"命中一行","runId":"run","round":3})
         );
     }
+
+    #[test]
+    #[ignore = "Release 网关会话文件写入基准"]
+    fn bench_session_log() {
+        use std::time::{Duration, Instant};
+
+        const BATCH: usize = 1_000;
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreGateway::new(crate::GatewayOptions::new(dir.path(), dir.path())).unwrap();
+        core.request("logs.saveSettings", json!({"autoSave": true}))
+            .unwrap();
+        let message = table_and_logs::LogMessage::new(
+            1_700_000_000_000,
+            LogLevel::Info,
+            "hunt",
+            "校正成功，准备按触发帧锁定下一候选",
+        )
+        .with_round(&RoundKey::new("bench-hunt", 1));
+        // 实际文件由网关按内存游标写入。每批含序列化和 flush，关闭时的 sync_all 单独验证。
+        let batch = || {
+            // 备齐本批再允许后台观察线程取走，计时覆盖整批抢锁和落盘。
+            let guard = core.data.log.lock().unwrap();
+            let mut last = 0;
+            for _ in 0..BATCH {
+                last = core.logs.publish(message.clone()).entry.log_seq;
+            }
+            let start = Instant::now();
+            drop(guard);
+            core.persist_logs();
+            let elapsed = start.elapsed();
+            let guard = core.data.log.lock().unwrap();
+            let log = guard.as_ref().unwrap();
+            assert!(log.write_error.is_none());
+            assert!(log.last >= last);
+            elapsed
+        };
+        batch();
+        let mut times = [Duration::ZERO; 9];
+        for time in &mut times {
+            *time = batch();
+        }
+        core.flush_logs().unwrap();
+        times.sort_unstable();
+        let median = times[times.len() / 2];
+        println!(
+            "persist_logs batch={BATCH} median={median:?} max={:?} n={} rows/s={:.0}",
+            times.last().unwrap(),
+            times.len(),
+            BATCH as f64 / median.as_secs_f64()
+        );
+    }
 }

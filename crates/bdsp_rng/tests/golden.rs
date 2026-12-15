@@ -643,3 +643,6 @@ fn project_adv_respects_tracking_cadence_and_pokemon_timeline() {
     assert_eq!(project_adv(&anchor, 103.32084289978062), Some(16));
     assert_eq!(project_adv(&anchor, 104.068), Some(17));
 }
+
+#[path = "golden/bench.rs"]
+mod bench;
