@@ -464,8 +464,28 @@ fn reidentify_noisy_window(
     let mut stream = Vec::new();
     stream.try_reserve_exact(window).ok()?;
     stream.extend((0..window).map(|_| is_blink(rng.next_u32())));
+    let (_, end) = noisy_match(&stream, &pattern, starts, start, min_adv)?;
+    let advances = start.checked_add(end as u64)?;
+    Some(located(seed, advances, observation))
+}
+
+fn noisy_match(
+    stream: &[bool],
+    pattern: &[bool],
+    starts: usize,
+    start: u64,
+    min_adv: Option<u64>,
+) -> Option<(usize, usize)> {
+    let window = stream.len();
+    let pattern_len = pattern.len();
+    let possible_len = pattern_len * 4 / 3;
     let mut best: Option<(usize, usize)> = None;
     for i in 0..starts {
+        // SPEC-03/25：首项必为眨眼。共用首次眨眼的起点贪心结束位置相同，最右起点
+        // 跳过最少且能容纳最长后缀。首眨可能在合法起点区间外，仍须试最后一个起点。
+        if !stream[i] && i + 1 < starts {
+            continue;
+        }
         let mut consumed = 0;
         let mut matched = 0;
         for &next in &stream[i..][..possible_len.min(window - i)] {
@@ -490,9 +510,11 @@ fn reidentify_noisy_window(
             break;
         }
     }
-    let advances = start.checked_add(best?.1 as u64)?;
-    Some(located(seed, advances, observation))
+    best
 }
+
+#[cfg(test)]
+mod noisy_tests;
 
 /// 默认在 `0..=1_000_000` 内校正，按需先查提示窗口。未匹配返回 `None`。
 pub fn reidentify(
