@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, test } from 'node:test';
-import { anchorLabelState, checkRepository, githubSlug, headingAnchors, listFiles, main, markdownLinks, proseKey } from './verify-docs.mjs';
+import { anchorLabelState, checkRepository, githubSlug, headingAnchors, listFiles, main, markdownLinks, proseKey, testFunctionState } from './verify-docs.mjs';
 
 const roots = [];
 afterEach(() => {
@@ -364,6 +364,56 @@ describe('防御性模式', () => {
     assert.deepEqual(check(repo({ 'a.md': ENTRY('CFG.1', { 现有回归: '[t.rs](../../crates/a/tests/t.rs)' }) })).errors, []);
   });
 
+  test('反例：12-15 独立评审的三处破坏——删光条目、清空评审问题、回归改指使用指南——曾全部通过', () => {
+    const empty = check(repo({ 'a.md': '一段说明，没有条目。\n' }));
+    assert.equal(empty.errors.length, 1);
+    assert.match(empty.errors[0], /^docs\/defensive-patterns\/a.md: 没有任何条目/);
+    const noQuestion = check(repo({ 'a.md': ENTRY('CFG.1', { 评审时问: '' }) }));
+    assert.equal(noQuestion.errors.length, 1);
+    assert.match(noQuestion.errors[0], /CFG.1 的“评审时问”为空/);
+    const prose = check(repo({ 'a.md': ENTRY('CFG.1', { 评审时问: '见上文。' }) }));
+    assert.match(prose.errors[0], /“评审时问”至少列一个问题/);
+    const guide = check({ ...repo({ 'a.md': ENTRY('CFG.1', { 现有回归: '[使用指南](../USAGE.md)' }) }), 'docs/USAGE.md': '# 使用\n' });
+    assert.equal(guide.errors.length, 1);
+    assert.match(guide.errors[0], /回归 \[使用指南\] 不是测试文件/);
+  });
+
+  test('回归必须是测试函数或测试文件：普通函数、外链和空字段都报错', () => {
+    const files = { 'crates/a/src/lib.rs': `${SPEC_SOURCE}pub fn helper() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    #[cfg(windows)]\n    // 说明\n    fn inline_case() {}\n}\n` };
+    const run = (regression) => check({ ...repo({ 'a.md': ENTRY('CFG.1', { 现有回归: regression }) }), ...files }).errors;
+    assert.deepEqual(run('[`inline_case`](../../crates/a/src/lib.rs)'), []);
+    assert.deepEqual(run('[x.test.ts](../../crates/a/tests/t.rs)'), []);
+    assert.match(run('[`helper`](../../crates/a/src/lib.rs)')[0], /helper 在 crates\/a\/src\/lib.rs 中不是测试函数/);
+    assert.match(run('[`kept_original`](https://example.com/t.rs)')[0], /kept_original 不在 https:\/\/example.com\/t.rs 中/);
+    assert.match(run('[说明](https://example.com)')[0], /不是测试文件/);
+    assert.match(run('')[0], /“现有回归”为空/);
+  });
+
+  test('属性：函数前连续的属性、注释和空行中有测试属性才算测试函数', () => {
+    const pieces = [
+      ['#[test]', 'attr'],
+      ['    #[tokio::test]', 'attr'],
+      ['#[cfg(windows)]', 'other'],
+      ['    // 说明', 'other'],
+      ['', 'other'],
+      ['let x = 1;', 'code'],
+      ['}', 'code'],
+    ];
+    for (const seed of [6, 23, 20261215]) {
+      const random = rng(seed);
+      for (let round = 0; round < 80; round++) {
+        const before = Array.from({ length: Math.floor(random() * 6) }, () => pieces[Math.floor(random() * pieces.length)]);
+        let expected = 'not-test';
+        for (let i = before.length - 1; i >= 0 && before[i][1] !== 'code'; i--) {
+          if (before[i][1] === 'attr') expected = 'test';
+        }
+        const source = [...before.map(([line]) => line), random() < 0.5 ? 'fn target_case() {}' : '    pub async fn target_case() {}', 'fn target_case_two() {}'].join('\n');
+        assert.equal(testFunctionState(source, 'target_case'), expected, `seed=${seed} round=${round}\n${source}`);
+      }
+    }
+    assert.equal(testFunctionState('fn other() {}\n', 'target_case'), 'missing');
+  });
+
   test('属性：字段序列恰为六个字段按序时才通过；缺陷违规数等于引用中不存在的编号数', () => {
     const names = ['适用', '防止', '评审时问', '验证', '依据', '现有回归'];
     for (const seed of [2, 17, 20261215]) {
@@ -380,12 +430,9 @@ describe('防御性模式', () => {
         const cited = pool.filter(() => random() < 0.5);
         const missing = cited.filter((id) => !['X07', 'S02'].includes(id)).length;
         const valid = order.join('/') === names.join('/');
-        const body = ENTRY('CFG.1', { 防止: cited.map((id) => `\`${id}\``).join('、') || '`X07`' });
-        const kept = body
-          .split('\n')
-          .filter((line) => !/^\*\*/.test(line))
-          .concat(order.map((name) => body.split('\n').find((line) => line.startsWith(`**${name}**`))))
-          .join('\n');
+        const prevents = cited.map((id) => `\`${id}\``).join('、') || '`X07`';
+        const blocks = Object.fromEntries(ENTRY('CFG.1', { 防止: prevents }).split(/\n(?=\*\*)/).slice(1).map((block) => [/^\*\*([^*]+)\*\*/.exec(block)[1], block.trimEnd()]));
+        const kept = ['## CFG.1：写盘前复核原件', '', ...order.map((name) => blocks[name]), ''].join('\n');
         const { errors } = check(repo({ 'a.md': kept }));
         const expected = valid ? missing : 1;
         assert.equal(errors.length, expected, `seed=${seed} round=${round} order=${order} cited=${cited}\n${errors.join('\n')}`);

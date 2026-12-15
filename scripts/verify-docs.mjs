@@ -15,6 +15,8 @@ export const DEFECTS_PATH = 'docs/DEFECT_REGISTER.md';
 export const PATTERNS_DIR = 'docs/defensive-patterns/';
 // 防御性模式条目的六个字段，顺序固定，见 docs/defensive-patterns/README.md。
 const PATTERN_FIELDS = ['适用', '防止', '评审时问', '验证', '依据', '现有回归'];
+// 测试文件：Rust 的 tests/ 目录、前端 *.test.ts(x)、PowerShell *.Tests.ps1。
+const TEST_FILE = /(?:^|\/)tests\/|\.test\.[cm]?[jt]sx?$|\.Tests\.ps1$/;
 
 // 没有 .git 的同步副本退回目录遍历，跳过依赖、产物、子模块和本机说明。
 const WALK_SKIP = new Set(['.git', 'node_modules', 'target', 'dist', 'third_party', '.venv', 'build', 'release', 'logs']);
@@ -337,6 +339,7 @@ function checkDefensivePatterns(root, files, cache) {
       else if (section.fields.length > 0) section.fields.at(-1).text += `\n${text}`;
     }
     const patterns = sections.filter(Boolean);
+    if (patterns.length === 0) errors.push(`${page}: 没有任何条目。空页面从路由表和目录中删除`);
     for (const pattern of patterns) {
       const where = `${page}:${pattern.line}`;
       if (pattern.prefix !== patterns[0].prefix) errors.push(`${where}: ${pattern.id} 的前缀与本页首条 ${patterns[0].prefix} 不一致`);
@@ -348,6 +351,11 @@ function checkDefensivePatterns(root, files, cache) {
         continue;
       }
       const field = (name) => pattern.fields.find((item) => item.name === name);
+      for (const { name, line, text } of pattern.fields) {
+        if (!text.trim()) errors.push(`${page}:${line}: ${pattern.id} 的“${name}”为空`);
+      }
+      const questions = field('评审时问');
+      if (questions.text.trim() && !/^\s*- \S/m.test(questions.text)) errors.push(`${page}:${questions.line}: ${pattern.id} 的“评审时问”至少列一个问题（以“- ”开头）`);
       const prevents = field('防止');
       const cited = [...prevents.text.matchAll(/`([A-Z]+\d[0-9A-Za-z]*)`/g)].map((match) => match[1]);
       if (cited.length === 0) errors.push(`${page}:${prevents.line}: ${pattern.id} 的“防止”至少引用一个缺陷编号`);
@@ -370,18 +378,41 @@ function checkDefensivePatterns(root, files, cache) {
       for (const { label, dest } of links) {
         const name = label.replace(/`/g, '').trim();
         const path = decode(dest.split('#')[0]);
-        if (!IDENTIFIER.test(name) || !path || LOCAL_PATH.test(path) || /^[a-z][a-z0-9+.-]*:/i.test(path)) continue;
-        const target = relative(root, resolve(root, dirname(page), path)).split(sep).join('/');
-        // 目标不存在由通用链接检查报告，这里只核对名字。
-        if (!fileSet.has(target)) continue;
-        const word = name.split('::').pop();
-        if (!new RegExp(`(?<![A-Za-z0-9_])${word}(?![A-Za-z0-9_])`).test(readText(root, target, cache))) {
-          errors.push(`${page}:${regression.line}: ${pattern.id} 的回归 ${name} 不在 ${target} 中`);
+        // 本机路径和失效目标由通用链接检查报告。
+        if (LOCAL_PATH.test(path)) continue;
+        const external = !path || /^[a-z][a-z0-9+.-]*:/i.test(path) || path.startsWith('//');
+        const target = external ? '' : relative(root, resolve(root, dirname(page), path)).split(sep).join('/');
+        if (!external && !fileSet.has(target)) continue;
+        if (!IDENTIFIER.test(name)) {
+          // 前端用例名是句子，只能链接到测试文件本身。
+          if (external || !TEST_FILE.test(target)) errors.push(`${page}:${regression.line}: ${pattern.id} 的回归 [${name}] 不是测试文件，链接文字用测试函数名或指向测试文件`);
+          continue;
         }
+        const state = external ? 'missing' : testFunctionState(readText(root, target, cache), name.split('::').pop());
+        if (state === 'missing') errors.push(`${page}:${regression.line}: ${pattern.id} 的回归 ${name} 不在 ${target || dest} 中`);
+        else if (state === 'not-test') errors.push(`${page}:${regression.line}: ${pattern.id} 的回归 ${name} 在 ${target} 中不是测试函数`);
       }
     }
   }
   return errors;
+}
+
+/**
+ * 名字在测试源码中的状态：`missing` 找不到 `fn 名字`；`not-test` 找到了但紧邻的属性里没有
+ * `#[test]`（含 `#[tokio::test]` 等）；`test` 为测试函数。只看函数前连续的属性、注释和空行。
+ */
+export function testFunctionState(source, name) {
+  const lines = source.split(/\r?\n/);
+  const definition = new RegExp(`^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+)?fn\\s+${name}\\b`);
+  let found = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (!definition.test(lines[i])) continue;
+    found = true;
+    for (let j = i - 1; j >= 0 && /^\s*(?:#\[|\/\/|$)/.test(lines[j]); j--) {
+      if (/^\s*#\[(?:[\w]+::)*test\b/.test(lines[j])) return 'test';
+    }
+  }
+  return found ? 'not-test' : 'missing';
 }
 
 /** `.gitmodules` 中声明的子模块路径。 */
