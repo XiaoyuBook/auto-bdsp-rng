@@ -2330,3 +2330,8 @@ fn spec06_recording_loss_hands_the_neutral_controller_to_home_before_stopping() 
         replay.shutdown();
     }
 }
+
+#[path = "../../bdsp_automation/tests/support/allocations.rs"]
+pub mod allocations;
+#[path = "hunt/bench.rs"]
+mod bench;

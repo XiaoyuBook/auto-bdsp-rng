@@ -14,6 +14,7 @@ cargo clippy -p bdsp_rng --all-features -- -D warnings
 - `recover_player_seed` 定位在末次主角眨眼对应调用之前。`recover_munchlax_seed` 定位在末次间隔完成之后。普通校正的结果保留原 Seed 和匹配 Adv，噪声校正遵守归档窗口长度与最少跳步规则。`AdvAnchor` 使用测量时刻。跟踪采用 1.018 秒，Timeline 采用 1.017 秒并可插入独立宝可梦眨眼。手动测种把新状态作为 Adv 0，校正则使用匹配后的状态和匹配 Adv。
 - `species::filter_characteristic_ids` 解析 PokeFinder 原始个性编号，速度为 15–19。编号为空才使用名称，兼容前端的八种旧译名。未知的生效编号或名称返回错误。
 - `ScanRange.extra_adv` 的首尾都纳入生成。归档 ID 示例的 `max_advances` 为排他帧数，换算为本接口时减一。`offset` 仅影响 RNG。筛选与取消在生成期间执行，候选按 Adv 排序。`reverse_lookup` 使用指定的等级、努力值和面板，并按版本展开玫瑰公园同组。
+- `generate_ids` 支持精确筛选，返回含前导零的六位展示文本。自动取名用 `generate_numeric_ids` 获取全量数值行，两个入口共用原始 ID 为零时的帧内重抽规则。
 - 性格与个性使用从零开始的索引。面板、种族值和 IV 数组均按 HP / 攻击 / 防御 / 特攻 / 特防 / 速度。个性词条按游戏的 HP / 攻击 / 防御 / 速度 / 特攻 / 特防 扫描顺序编号。
 - Delay 的候选为非负整数帧，同轮重复候选先去重。加权模式把每轮权重均分给候选，使用有理数保留同权判断和半帧舍入。
 - `estimate_borrowed` 接受从旧到新的排除标记和 `u32` 或 `u64` 候选切片。Fixed 不读样本，Last 从末尾找唯一候选，其余策略只收集有效窗口。`bdsp_automation::delay` 将同物种 `legacy_baselines` 接在当前模式样本之前。分页从最新轮开始使用 `DelayWindow` 分类，跳过前页时仍扣除其中有效的轮次。
@@ -25,4 +26,4 @@ cargo clippy -p bdsp_rng --all-features -- -D warnings
 - [Rayon 1.12.0](https://docs.rs/rayon/1.12.0/) 扫描 4096 帧的连续分块。[num-rational 0.4.2](https://docs.rs/num-rational/0.4.2/) 和 [num-bigint 0.4.8](https://docs.rs/num-bigint/0.4.8/) 用于精确重现归档 Delay 的 `Fraction` 语义。
 - 集成测试加载 `crates/test_corpus/rng/` 下的四份黄金记录。`first_blink_entry_diff.json` 另测三种首眨时刻和六种玩家入口。NCC、真实视频采样延迟、脚本触发与手柄上报需要对应模块或实机继续验收。
 - `tests/delay_differential.rs` 使用 `3ef82ce` 冻结的测试专用算法，逐轮对照分类、估值、实际策略、回退及参与计数。另有手写答案覆盖空库、多候选、半帧及极值。
-- 在 `crates/` 下运行 `cargo test -p bdsp_automation --release --test delay_allocations -- --nocapture` 可测真实首轮冻结入口。历史对照可将同一测试复制到旧版独立目录。使用带 ISO 时间、候选为 72 的 10、1,000、100,000 轮内存快照，均值取最近 5 轮。计时为预热后 5 批的单次调用中位数（纳秒），字节数为该线程调用中申请的总容量，含重新分配的新容量和目标解析，不含读盘与建库。
+- 在 `crates/` 下运行 `cargo test -p bdsp_automation --release --test delay_allocations -- --nocapture` 可测真实首轮冻结入口。历史对照可将同一测试和 `tests/support/allocations.rs` 一起复制到旧版独立目录。使用带 ISO 时间、候选为 72 的 10、1,000、100,000 轮内存快照，均值取最近 5 轮。计时为预热后 5 批的单次调用中位数（纳秒），字节数为该线程调用中申请的总容量，含重新分配的新容量和目标解析，不含读盘与建库。

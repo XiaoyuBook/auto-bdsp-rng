@@ -356,6 +356,11 @@ impl Replay {
     }
 
     pub fn capture(&mut self, round: u32, corpus: &Value) -> u64 {
+        self.capture_timed(round, corpus).0
+    }
+
+    // SPEC-03：末眨锚点仍取闭眼时间，求解墙钟则从放行最后一张分类帧之前开始计。
+    pub fn capture_timed(&mut self, round: u32, corpus: &Value) -> (u64, Instant) {
         self.event("capture.progress", |e| {
             e["round"] == round && e["mode"] == "seed" && e["done"] == 0 && e["total"] == 40
         });
@@ -371,6 +376,7 @@ impl Replay {
                 .is_some_and(|item| offset == as_ms(&item[0]));
             let before = self.reports().len();
             let closed = sample[1].as_f64().unwrap() < 0.9;
+            let solve = (done == 40 && !closed).then(Instant::now);
             // 第二段闭眼保持相同匹配分数，亮度偏移使 ROI 去重不吞双眨。
             self.next_frame(
                 at,
@@ -383,9 +389,9 @@ impl Replay {
                 },
                 "automation-run",
             );
-            if done == 40 && !closed {
+            if let Some(started) = solve {
                 self.capture_fence = before;
-                return at;
+                return (at, started);
             }
             if next_blink {
                 done += 1;
