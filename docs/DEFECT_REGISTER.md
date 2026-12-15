@@ -258,6 +258,7 @@ X 的首次复核日期为 12-14，跨日复核另注。无另注时基于 `8290
 |X81l|X 12-15 `08a7713` 后隔离计时 / 05、30 / P2|64 个相同实参的调用点，函数体 64 次形参加一，重复扫描使测试态预检中位用时从 880 增至 15889 µs|回 本次未提交草稿|离线关闭 540c78a，`spec05_nested_checks_do_not_unroll_recursive_or_branching_calls`、`spec05_call_results_and_new_globals_reach_their_actual_reader` 保留递归终止和返回值。相同实参仅在无外部读写和嵌套调用的标量函数中复用，计时另列|—|
 |X81m|X 12-15 `08a7713` 后分槽复核 / 05、09、31 / P1|撞闪槽 `_瞬移精灵槽位=改()` 把下标改为 1，随后 B、A 取混合表。草稿将所有入口参数当成整段替换，忽略实际调用，正反表序会误放或误拒|回 本次未提交草稿|离线关闭 540c78a，`spec09_teleport_keeps_rhs_effects_while_advance_replaces_the_expression`、`spec09_runtime_overrides_evaluate_the_original_rhs_before_assignment` 验取名、撞闪、过帧和普通覆盖后的实按|—|
 |X82|X 12-15 第一轮独立复审 `08a7713` / 01、10、13、24、30 / P1|普通定点关闭判闪和反查，或 TID 脚本起步。B 后读方法 107 的「对白」，缺引擎时仍先按 B。只核对引用标签存在，未查其文字识别依赖|旧 b2945e8，7553a2c 网关可触发|离线关闭 124cd5d，`automatic_label_methods_require_ocr_only_for_referenced_text`、`required_text_labels_block_before_the_first_key_and_keep_the_saved_config`、`active_hunt_slots_check_their_own_text_labels`、`optional_seed_keeps_the_first_capture_and_skips_an_unavailable_restart`、`available_text_labels_and_ordinary_scripts_reach_both_buttons`、`managed_starter_uses_its_own_scripts_and_still_requires_dialog_ocr`、`automatic_label_checks_are_static_but_manual_ocr_is_lazy` 验 15 种方法、导入、可选重开、托管及手动分支|04、09|
+|X83|X 12-15 `5efbbaf` 强制检查 / 工具 / P2|新增文字标签场景未登记选测，单文件变化退回全场景包，网关等公开契约变化则漏跑该场景。全量入口在自检阶段失败|测 124cd5d|离线关闭 7a464a8，`test-affected.Tests.ps1` 修前分别复现直接目标和公开契约两种错误，修后 10 个场景均可直选，六处公开入口均选中文字标签回放，24 项自检通过|—|
 
 ### X56 自定义过帧脚本的兼容边界
 
