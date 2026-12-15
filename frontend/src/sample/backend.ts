@@ -5,87 +5,23 @@
 import type {
   ActivitySnapshot, AppliedStaticProfile, SearchSnapshot, AcceptedCapture, LastSuccessfulSeed, CaptureMode, HuntDelayUpdate, Backend, BackendEvent, Candidate, Commands, Devices, HuntConfig, HuntDelay, HuntScriptSlot, LogEntry, LogSource, Level, OcrRegion,
   Phase, PreflightItem, Progress, RoundSummary, ScriptRunState, SeedConfig, StaticRow, StopReport, TidConfig,
-  TidRow, TimelineItem, StartPoint, TaskKind, NamingResult, Rect, SeedPreview, TemplateDraft, ImageLabel, TargetFilter,
+  TidRow, TimelineItem, StartPoint, TaskKind, NamingResult, Rect, SeedPreview, TemplateDraft, ImageLabel,
 } from '../contract/types';
-import { NATURES, isStarter, spName, speciesById } from '../data/game';
+import { isStarter, spName, speciesById } from '../data/game';
 import { SCRIPT_FILES, scriptText } from './scripts';
 
 import { SampleMatcher, type Template } from './match';
 import { copyText, downloadText, fmtInt, tid6 } from '../lib/format';
-import { filterCharacteristicIds, IV_RANGE, migrateTarget, SIZE_RANGE, STAT_RANGE, targetSummary } from '../lib/target';
-import { applyHuntDelayUpdates, DEFAULT_HUNT_PROFILE, huntDelay, huntShinyThreshold, HUNT_PROFILE_ERROR, normalizeHuntConfig, STARTER_DELAY_LIMIT, validHuntProfile } from '../lib/hunt';
-import { labelProblems } from '../lib/labels';
+import { migrateTarget, targetSummary } from '../lib/target';
+import { applyHuntDelayUpdates, huntDelay, huntShinyThreshold, normalizeHuntConfig } from '../lib/hunt';
+import { labelProblems, methodInfo, OCR_METHOD } from '../lib/labels';
 import { validSeedTimeDelay } from '../lib/seedConfig';
 
 // SPEC-08: 固定策略直接回显输入，动态策略只显示夹具或已有响应，不在浏览器估算。
 const displayDelay = (delay: HuntDelay): HuntDelay => ({ ...delay, nextEstimate: delay.strategy === 'fixed' ? delay.base : delay.nextEstimate });
 
-// SPEC-09/9C：先检查整批对象，再改动样例配置和推送估算。未提供列表与显式空列表仍按原语义区分。
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function checkDelayUpdates(p: Record<string, unknown>, saving: boolean) {
-  const policy = (value: unknown) => isObject(value) && typeof value.strategy === 'string'
-    && [value.base, value.nextEstimate, value.window].every(Number.isInteger);
-  const update = (value: unknown) => isObject(value) && Number.isInteger(value.species)
-    && typeof value.starter === 'boolean' && policy(value.delay);
-  if (('delayUpdate' in p && (!saving || 'config' in p || 'delayUpdates' in p || 'starterDelayUpdates' in p || !update(p.delayUpdate)))
-    || ('delayUpdates' in p && (!Array.isArray(p.delayUpdates) || !p.delayUpdates.every(update)))
-    || ('starterDelayUpdates' in p && (!isObject(p.starterDelayUpdates) || !Object.values(p.starterDelayUpdates).every(policy)))) {
-    throw new Error('定点 Delay 更新格式无效，原配置未修改。');
-  }
-}
-
-// SPEC-22/9C：起点是字符串，轮次是带 kind 的对象。不能把位置数组或对象形式的起点交给回放。
-function checkRunOptions(config: HuntConfig | TidConfig, allowCorrection: boolean) {
-  const start = config.start;
-  const loop = config.loop;
-  if (!(start === 'script' || start === 'capture' || (allowCorrection && start === 'correction'))
-    || !['once', 'count', 'infinite'].includes(loop?.kind)
-    || (loop.kind === 'count' && !Number.isInteger(loop.count))) {
-    throw new Error('起点或轮次格式无效，原配置未修改。');
-  }
-}
-
-// SPEC-21/9C、接口 5a：在规范化体型和生成卡片前检查已知选项，拒绝整个损坏条件组。
-function filterIssue(groups: TargetFilter[], source: 'hunt' | 'static'): string | undefined {
-  const integer = (n: number, min: number, max: number) => Number.isInteger(n) && min <= n && n <= max;
-  for (const group of groups) {
-    if (!group || typeof group !== 'object' || Array.isArray(group)) return '目标条件须为对象';
-    const { statMin, statMax, ivMin, ivMax } = group;
-    if ([statMin, statMax].some((row) => row != null && (!Array.isArray(row) || row.length !== 6
-      || row.some((n) => n != null && !integer(n, STAT_RANGE.min, STAT_RANGE.max))))
-      || statMin?.some((n, i) => n != null && n > (statMax?.[i] ?? STAT_RANGE.max))) {
-      return '目标条件的六项能力值须为 1–999 的整数或留空，且下限不能大于上限';
-    }
-    if ([ivMin, ivMax].some((row) => row != null && (!Array.isArray(row) || row.length !== 6
-      || row.some((n) => !integer(n, IV_RANGE.min, IV_RANGE.max))))
-      || ivMin?.some((n, i) => n > (ivMax?.[i] ?? IV_RANGE.max))) return '目标条件的六项个体值或上下限无效';
-    for (const size of [group.height, group.weight]) {
-      if (size != null && (!Array.isArray(size) || size.length !== 2 || size[0] > size[1]
-        || size.some((n) => !integer(n, SIZE_RANGE.min, SIZE_RANGE.max)))) return '目标条件的体型区间无效';
-    }
-    for (const names of [group.natures, group.characteristics]) {
-      if (names !== undefined && (!Array.isArray(names) || names.some((name) => typeof name !== 'string'))) return '目标条件的性格或个性名称无效';
-    }
-    const ids = group.characteristicIds;
-    if (ids !== undefined && (!Array.isArray(ids) || ids.some((id) => !integer(id, 0, 29)))) return '目标条件的个性编号无效';
-    // SPEC-21/9C：静态表精确比对性格，自动流程忽略首尾空白。非空个性编号优先于残留文字。
-    if (group.natures?.some((name) => !NATURES.includes(source === 'hunt' ? name.trim() : name))) return '目标条件中有未知性格';
-    if (!ids?.length && group.characteristics?.length && filterCharacteristicIds(group).length !== group.characteristics.length) {
-      return '目标条件中有未知个性';
-    }
-    if (group.ability != null && group.ability !== 'any' && !integer(group.ability, 0, 2)) return '目标条件的特性无效';
-    if (group.gender != null && !['any', 'male', 'female', 'genderless'].includes(group.gender)) return '目标条件的性别无效';
-    if (group.shiny != null && !['any', 'none', 'star', 'square', 'either'].includes(group.shiny)) return '目标条件的异色选项无效';
-  }
-}
-
-// SPEC-21：独立表的 32 位掩码只统计附加组，公共条件单独检查。自动定点不受此限制。
-function staticFilterIssue(filter: TargetFilter, groups: TargetFilter[] = []) {
-  if (!Array.isArray(groups) || groups.length > 32) return '独立定点表最多支持 32 组附加条件';
-  return filterIssue([filter, ...groups], 'static');
 }
 
 // SPEC-05/09/31：选择器从脚本目录回显参数，样例预检只展示槽位选择。声明和执行条件由桌面端检查。
@@ -119,6 +55,7 @@ function samplePreviewPreferences(): Commands['preview.prefs.get']['res'] {
   }
 }
 
+const SAMPLE_DIALOG = '野生的阿尔宙斯出现了！';
 export const SAMPLE_FRAME = { url: './sample/frame-cave.jpg', sourceWidth: 1920, sourceHeight: 1080 };
 /** 样例帧中眼睛模板所在位置（源像素） */
 const EYE_TEMPLATE: Rect = { x: 884, y: 426, w: 156, h: 63 };
@@ -471,23 +408,17 @@ export class SampleBackend implements Backend {
     if (!isObject(payload)) throw new Error('请求参数必须是对象。');
     const p = payload as never as Record<string, any>;
     const r = (v: unknown) => v as Commands[K]['res'];
-    if (cmd === 'hunt.saveConfig' || cmd === 'hunt.preflight' || cmd === 'hunt.start') {
-      checkDelayUpdates(p, cmd === 'hunt.saveConfig');
+    // SPEC-15/30：新建和更新分别保护同名原件及编辑目标，保存方式不明时不能跳过这两项检查。
+    if ((cmd === 'config.saveSeed' || cmd === 'labels.save') && p.mode !== 'create' && p.mode !== 'update') {
+      throw new Error('保存方式无效，原配置未修改。');
     }
-    // SPEC-03/15/27/30：样例也要在创建草稿、试匹配及写入前拦截数组，避免先改变页面再抛错。
+    // SPEC-15/22/27：画布直接读取矩形，TID 页直接枚举目标池并访问脚本和轮次。缺少这些对象时保护样例内存。
     if (((cmd === 'config.captureTemplate' || cmd === 'labels.captureTemplate' || cmd === 'ocr.setRegion') && !isObject(p.rect))
       || (cmd === 'config.previewRoi' && !p.clear && !isObject(p.roi))
-      || ((cmd === 'config.saveSeed' || cmd === 'labels.save') && p.mode !== 'create' && p.mode !== 'update')
-      || (cmd === 'config.saveSeed' && (!isObject(p.config) || !isObject(p.config.roi)
-        || (p.config.advanced !== undefined && !isObject(p.config.advanced)) || isObject(p.config.kind)))
-      || ((cmd === 'labels.test' || cmd === 'labels.save') && (!isObject(p.label) || !isObject(p.label.range) || !isObject(p.label.target)))) {
-      throw new Error('配置对象或选项格式无效，原配置未修改。');
-    }
-    // SPEC-22：样例已有预置配置，和正式网关一样在保存、预检、启动前拒绝缺字段的草稿。
-    if (cmd === 'tid.saveConfig' || cmd === 'tid.preflight' || cmd === 'tid.start') {
-      const fields = ['targets', 'seedConfigId', 'range', 'delay', 'start', 'loop', 'scripts'] as const;
-      if (fields.some((key) => p.config?.[key] == null)) throw new Error('TID 配置不完整，原配置未修改。');
-      checkRunOptions(p.config, false);
+      || (cmd === 'config.saveSeed' && !isObject(p.config?.roi))
+      || ((cmd === 'tid.saveConfig' || cmd === 'tid.preflight' || cmd === 'tid.start')
+        && (!Array.isArray(p.config?.targets) || !isObject(p.config.scripts) || !isObject(p.config.loop)))) {
+      throw new Error('缺少画布或任务数据，原配置未修改。');
     }
     switch (cmd) {
       case 'devices.list':
@@ -593,8 +524,7 @@ export class SampleBackend implements Backend {
       case 'config.saveSeed': {
         const c = p.config as SeedConfig;
         const mode = p.mode as 'create' | 'update';
-        const id = String(c.id).trim();
-        if (!/^[\w\-.\u4e00-\u9fa5]+\.json$/.test(id)) throw new Error('配置名只能包含字母、数字、中文、- _ .，并以 .json 结尾');
+        const id = c.id.trim();
         const i = this.seedConfigs.findIndex((x) => x.id === id);
         if (mode === 'create' && i >= 0) throw new Error(`已存在同名配置 ${id}`);
         if (mode === 'update' && i < 0) throw new Error(`找不到配置 ${id}`);
@@ -630,12 +560,14 @@ export class SampleBackend implements Backend {
         this.refreshPreflight();
         return r(structuredClone(next));
       }
-      case 'config.captureTemplate': {
+      case 'config.captureTemplate':
+      case 'labels.captureTemplate': {
+        // SPEC-15/30：等待样例画面就绪后核对帧身份，眼睛和标签的草稿分别沿用各自的编号前缀。
         await this.matcher.ready;
         this.checkFrame(p);
         const t = this.matcher.makeTemplate(p.rect);
         if (!t) throw new Error('当前没有可用画面');
-        const draftId = 'T' + this.draftSeq++;
+        const draftId = (cmd === 'config.captureTemplate' ? 'T' : 'L') + this.draftSeq++;
         this.drafts.set(draftId, t);
         const draft: TemplateDraft = { draftId, frameId: p.frameId, sourceId: p.sourceId, rect: t.rect, url: t.url };
         return r(draft);
@@ -721,30 +653,17 @@ export class SampleBackend implements Backend {
         const request = payload as Commands['hunt.saveConfig']['req'];
         if ('calibrationThresholdSec' in request) {
           // SPEC-26/9C：与桌面事务一致，在写入时选择模式，不广播无关的 Delay 更新。
-          if (['config', 'delayUpdate', 'delayUpdates', 'starterDelayUpdates'].some((key) => key in request)) throw new Error('校准阈值不能与其他配置更新混用');
-          const seconds = request.calibrationThresholdSec;
-          if (!Number.isFinite(seconds) || seconds < 0 || seconds > 300) throw new Error('判闪阈值必须为 0–300 秒。');
           const key = this.hunt.starterAuto ? 'starterShinyThresholdSec' : 'shinyThresholdSec';
-          this.hunt = { ...this.hunt, [key]: seconds };
+          this.hunt = { ...this.hunt, [key]: request.calibrationThresholdSec };
           return r(structuredClone(this.hunt));
         }
         if ('delayUpdate' in request) {
-          const { delay, species, starter } = request.delayUpdate;
-          const next = displayDelay(delay);
-          if (starter && (!isStarter(species) || next.nextEstimate >= STARTER_DELAY_LIMIT)) {
-            throw new Error(`御三家实际 Delay 须小于 ${STARTER_DELAY_LIMIT} 帧。`);
-          }
-          this.hunt = starter
-            ? { ...this.hunt, starterDelaysBySpecies: { ...this.hunt.starterDelaysBySpecies, [species]: next } }
-            : { ...this.hunt, delaysBySpecies: { ...this.hunt.delaysBySpecies, [species]: next }, delay: next, delaySpecies: species };
+          // SPEC-08/09：运行页只编辑一个物种和模式。普通策略同时回显在旧版的 delay 字段。
+          const { species, starter } = request.delayUpdate;
+          const delay = displayDelay(request.delayUpdate.delay);
+          const config = starter ? this.hunt : { ...this.hunt, delay, delaySpecies: species };
+          this.hunt = applyHuntDelayUpdates(config, [{ species, starter, delay }]);
         } else {
-          // SPEC-32: 越界或非整数 ID 不得覆盖已保存的玩家档案。
-          if (!validHuntProfile(request.config.profile ?? DEFAULT_HUNT_PROFILE)) throw new Error(HUNT_PROFILE_ERROR);
-          for (const { species, starter, delay } of request.delayUpdates ?? []) {
-            if (starter && (!isStarter(species) || displayDelay(delay).nextEstimate >= STARTER_DELAY_LIMIT)) {
-              throw new Error(`御三家实际 Delay 须小于 ${STARTER_DELAY_LIMIT} 帧。`);
-            }
-          }
           this.hunt = this.mergeHuntConfig(request.config, request.starterDelayUpdates, request.delayUpdates);
         }
         // SPEC-08/09: 样例只回显当前模式的夹具值，动态估算由真实后端负责。
@@ -916,12 +835,9 @@ export class SampleBackend implements Backend {
       case 'static.presets': return r(structuredClone(this.presets));
       case 'static.savePreset': {
         // SPEC-21/9C：桌面按去除首尾空白的名称原位替换，不得在样例中追加同名方案。
-        const name = typeof p.name === 'string' ? p.name.trim() : '';
-        if (!name || [...name].length > 80) throw new Error('预设名称无效');
-        const issue = staticFilterIssue(p.filter, p.groups);
-        if (issue) throw new Error(issue);
-        const entry = structuredClone({ ...p, name } as Commands['static.savePreset']['req']);
-        const index = this.presets.findIndex((preset) => preset.name === name);
+        const entry = structuredClone(payload as Commands['static.savePreset']['req']);
+        entry.name = entry.name.trim();
+        const index = this.presets.findIndex((preset) => preset.name === entry.name);
         if (index < 0) this.presets.push(entry);
         else this.presets[index] = entry;
         return r(structuredClone(this.presets));
@@ -994,17 +910,11 @@ export class SampleBackend implements Backend {
       case 'ocr.test':
       case 'ocr.testAll': {
         this.checkFrame(p);
-        // SPEC-27: 只读已保存的区域，能力值页需要手柄翻页。
+        // SPEC-27：测试全部只回放已保存的宝可梦区域，按钮的可用状态由 OCR 页面控制。
         const saved = this.ocrRegions.filter(({ group, isDefault, rect }) => group === 'pokemon' && !isDefault && rect.w > 0 && rect.h > 0);
-        if (cmd === 'ocr.testAll') {
-          if (!saved.length) throw new Error('请先框选并保存至少 1 个 OCR 区域。');
-          if (saved.some(({ id }) => id !== 'nature' && id !== 'characteristic') && this.devices.easycon.status !== 'connected') {
-            throw new Error('请先连接伊机控，以便翻到能力值页。');
-          }
-        }
         const sample: Record<string, string> = {
           nature: '固执', characteristic: '喜欢胡闹', hp: '173', atk: '161', def: '130', spa: '129', spd: '135', spe: '146',
-          shinyDialog: '野生的阿尔宙斯出现了！', starterBattle: '战斗',
+          shinyDialog: SAMPLE_DIALOG, starterBattle: '战斗',
         };
         const result = (id: string) => ({ text: sample[id] ?? '', ok: id in sample });
         return r(cmd === 'ocr.testAll' ? { results: Object.fromEntries(saved.map(({ id }) => [id, result(id)])) } : result(p.id));
@@ -1012,29 +922,14 @@ export class SampleBackend implements Backend {
       case 'labels.list':
         await this.matcher.ready;
         return r(structuredClone([...this.labels].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))));
-      case 'labels.captureTemplate': {
-        await this.matcher.ready;
-        this.checkFrame(p);
-        const t = this.matcher.makeTemplate(p.rect);
-        if (!t) throw new Error('当前没有可用画面');
-        const draftId = 'L' + this.draftSeq++;
-        this.drafts.set(draftId, t);
-        return r({ draftId, frameId: p.frameId, sourceId: p.sourceId, rect: t.rect, url: t.url } satisfies TemplateDraft);
-      }
       case 'labels.test': {
         await this.matcher.ready;
         this.checkFrame(p);
         const label = p.label as ImageLabel;
+        // SPEC-30：文字识别用固定读数演示结果，只有画布中的图像模板需要即时匹配反馈。
+        if (label.method === OCR_METHOD) return r({ text: SAMPLE_DIALOG, score: 96 });
+        if (methodInfo(label.method)?.supported === false) return r({ score: 0, reason: '该方法在兼容模式下始终返回 0' });
         const started = performance.now();
-        if (label.method === 107) {
-          // 样例没有 OCR：固定返回一段文字，按字符重合率粗略估分（真实后端为编辑距离相似度 × 置信度）
-          const text = '野生的阿尔宙斯出现了！';
-          const want = (label.text ?? '').trim();
-          const hit = [...want].filter((c) => text.includes(c)).length;
-          const score = want ? Math.trunc((hit / Math.max(want.length, text.length)) * 0.96 * 100) : 0;
-          return r({ text, score, elapsedMs: Math.round(performance.now() - started), reason: want ? undefined : '尚未填写期望文字' });
-        }
-        if ([6, 7, 8, 9, 13, 14].includes(label.method)) return r({ score: 0, reason: '该方法在兼容模式下始终返回 0' });
         const tpl = p.templateDraftId ? this.drafts.get(p.templateDraftId) : this.labelTemplates.get(label.name);
         const m = this.matcher.match(label.range, tpl);
         return r({ score: m.score === undefined ? undefined : Math.round(m.score * 1000) / 10, at: m.at,
@@ -1049,8 +944,8 @@ export class SampleBackend implements Backend {
         if (p.mode === 'update' && previous !== label.name && exists(label.name)) throw new Error(`标签「${label.name}」已存在。`);
         const draft = p.templateDraftId ? this.drafts.get(p.templateDraftId) : undefined;
         if (p.templateDraftId && !draft) throw new Error('模板草稿已失效，请重新截取。');
-        const oldTemplate = this.labelTemplates.get(previous);
-        const problems = labelProblems(label, { hasTemplate: !!(draft ?? oldTemplate) });
+        const template = draft ?? this.labelTemplates.get(previous);
+        const problems = labelProblems(label, { hasTemplate: !!template });
         if (problems.length) throw new Error(problems[0]);
         const old = this.labels.find((item) => item.name === previous);
         delete label.templateUrl;
@@ -1058,7 +953,7 @@ export class SampleBackend implements Backend {
         label.usedBy = old?.usedBy ?? [];
         this.labels = [...this.labels.filter((item) => item.name !== previous), label];
         this.labelTemplates.delete(previous);
-        if (label.method !== 107 && (draft ?? oldTemplate)) this.attachLabelTemplate(label, (draft ?? oldTemplate)!);
+        if (label.method !== OCR_METHOD && template) this.attachLabelTemplate(label, template);
         if (p.templateDraftId) this.drafts.delete(p.templateDraftId);
         this.log('script', `已${p.mode === 'create' ? '新建' : '保存'}搜图标签 ${label.name}.IL`);
         return r(structuredClone(label));
@@ -1133,26 +1028,19 @@ export class SampleBackend implements Backend {
   }
 
   // ───────────── 启动检查 ─────────────
-  private normHunt(c: HuntConfig): HuntConfig {
-    const x = normalizeHuntConfig(structuredClone(c));
-    x.target = migrateTarget(x);
-    delete (x as any).targets;
-    x.starterShinyThresholdSec = huntShinyThreshold(x, true);
-    x.shinyThresholdSec = huntShinyThreshold(x, false);
-    return x;
+  private normHunt(input: HuntConfig): HuntConfig {
+    // SPEC-21：仅旧版 targets 需要迁移，新草稿保留页面当前选择的条件组。
+    const config = structuredClone(input);
+    if ('targets' in config) {
+      config.target ??= migrateTarget(config);
+      delete config.targets;
+    }
+    const normalized = normalizeHuntConfig(config);
+    normalized.starterShinyThresholdSec = huntShinyThreshold(normalized, true);
+    normalized.shinyThresholdSec = huntShinyThreshold(normalized, false);
+    return normalized;
   }
   private mergeHuntConfig(input: HuntConfig, updates?: HuntConfig['starterDelaysBySpecies'], delayUpdates?: HuntDelayUpdate[]): HuntConfig {
-    // SPEC-09/10/9C：先按接口核对选项。旧版可省略同步模式，未知的失败策略不能被回退为重开。
-    checkRunOptions(input, true);
-    if ((input.syncMode !== undefined && !['off', 'sync', 'noSync'].includes(input.syncMode))
-      || !['nextRound', 'reseed'].includes(input.correction?.onFail)
-      || typeof input.delay?.strategy !== 'string'
-      || (input.delay.multiCandidatePolicy != null && typeof input.delay.multiCandidatePolicy !== 'string')) {
-      throw new Error('同步模式、校正或 Delay 策略无效，原配置未修改。');
-    }
-    // SPEC-9C：保存、预检和启动在移除全范围体型之前核对原始输入，避免越界或空组被改成不限。
-    const issue = Array.isArray(input.target?.groups) && input.target.groups.length ? filterIssue(input.target.groups, 'hunt') : '定点至少需要一组目标条件';
-    if (issue) throw new Error(`${issue}，原配置未修改。`);
     const config = this.normHunt(input);
     // SPEC-08/09：校准会传空更新列表。只要提供现代列表，同传的旧托管表不能覆盖已保存策略。
     return applyHuntDelayUpdates({ ...config, delay: this.hunt.delay, delaySpecies: this.hunt.delaySpecies,
@@ -1490,12 +1378,6 @@ export class SampleBackend implements Backend {
 
   // ───────────── 定点数据（离线） ─────────────
   private staticGenerate(q: Commands['static.generate']['req']['query']) {
-    // SPEC-21：独立表查询与档案是具名对象，档案版本不能从嵌套对象推断。
-    if (!isObject(q) || (q.profile !== undefined && (!isObject(q.profile) || isObject(q.profile.version)))) {
-      throw new Error('定点查询或档案格式无效。');
-    }
-    const issue = staticFilterIssue(q.filter, q.groups);
-    if (issue) throw new Error(issue);
     const jobId = 'J' + rid();
     const profile: AppliedStaticProfile = { version: q.profile?.version ?? 'BD', tid: q.profile?.tid ?? 12345, sid: q.profile?.sid ?? 54321, pid: q.pid?.toUpperCase() };
     // 浏览器样例只提供固定候选夹具，数量覆盖分页走查；实际百万帧计算由 Rust 入口负责。

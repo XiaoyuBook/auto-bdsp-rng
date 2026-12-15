@@ -93,7 +93,6 @@ describe('定点任务配置', () => {
     const saved = await backend.request('hunt.saveConfig', { config, starterDelayUpdates: { 387: turtle, 390: monkey } });
     const updated = await backend.request('hunt.saveConfig', { delayUpdate: { species: 387, starter: true, delay: { ...turtle, base: 72 } } });
     expect(updated).toEqual({ ...saved, starterDelaysBySpecies: { 387: { ...turtle, base: 72, nextEstimate: 72 }, 390: monkey } });
-    await expect(backend.request('hunt.saveConfig', { delayUpdate: { species: 387, starter: true, delay: { ...turtle, base: 78 } } })).rejects.toThrow('78');
     expect(await backend.request('hunt.getConfig', {})).toEqual(updated);
   });
 

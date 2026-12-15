@@ -9,7 +9,7 @@ interface Backend {
 }
 ```
 
-[`src/App.tsx`](./src/App.tsx) 在 Tauri v2 中通过 `window.__TAURI_INTERNALS__` 发送命令，并通过 Tauri 事件接口订阅更新。在普通浏览器中使用样例后端。`hello { sample: false }` 隐藏样例徽章和场景菜单，`hello.runtimeError` 可报告运行时启动失败。验收脚本的 `window.__backend` 和 `window.__store` 只在浏览器样例中提供。构建与验收命令见 [前端说明](./README.md#启动)。
+[`src/App.tsx`](./src/App.tsx) 在 Tauri v2 中通过 `window.__TAURI_INTERNALS__` 发送命令，并通过 Tauri 事件接口订阅更新。Vite 开发服务器在普通浏览器中加载样例后端。`hello { sample: false }` 隐藏样例徽章和场景菜单，`hello.runtimeError` 可报告运行时启动失败。验收脚本的 `window.__backend` 和 `window.__store` 只在浏览器样例中提供。构建与验收命令见 [前端说明](./README.md#启动)。
 
 桌面入口支持离线定点查询、个体值计算、视频和伊机控、脚本、手动测种与校正、Seed 配置、OCR、自动定点、御三家、自动 TID 与轮次记录。离线数值查询无需连接设备。自动流程启动前会检查与起点和任务相关的视频、伊机控、脚本和 OCR 区域。定点使用玩家档案中的版本与 16 位 TID/SID，缺档案时取 `BDSP / 12345 / 54321`。自动 TID 在取名后由玩家核对结果。
 
@@ -96,6 +96,8 @@ Adv 轴按开始等待、触发、目标三处读数定位。若两段都非空�
 
 前端以必需且缺失的项判断能否启动；只缺 1 项时显示「还差 1 项：xxx」。
 
+开发样例根据设备连接、模板、脚本选择和目标池生成补齐动作，并用 `status: "warn"` 的非必需项提示「样例仅演示操作，实际检查以桌面端为准」。带请求编号的检查在响应和事件中回显请求编号、配置修订及传入的设备代次。脚本失效等网关错误通过测试夹具回放。下列配置校验、编译、启动准入和持久化约定适用于桌面端。详见[样例场景](./README.md#样例场景)。
+
 ## 5a. 自动定点目标：一种宝可梦 + 多组条件
 
 `hunt` 配置里的目标是 `HuntTarget { species, groups: TargetFilter[] }`：一次任务只针对一种宝可梦，`groups` 至少 1 组。
@@ -120,7 +122,7 @@ Adv 轴按开始等待、触发、目标三处读数定位。若两段都非空�
 - `hunt.getConfig` 和 `hunt.saveConfig` 返回规范化的 `HuntConfig`。磁盘中的 `correction` 允许整体缺省，存在时必须带齐 `maxAdv`、`attempts`、`onFail`、`reseedAttempts`，否则拒绝读写，含单项 Delay 提交。普通 `shinyThresholdSec` 允许为 `0`，托管读 `starterShinyThresholdSec`。已有文件缺少现行托管字段或含退役 `starterDelay` 时拒绝读写，提示备份后重配（SPEC-9C）。
 - `hunt.saveConfig`、`hunt.preflight`、`hunt.start` 的 `config` 必须是对象。已有 `hunt.json` 时还必须带齐 `HuntConfig` 的必填字段（`target`、`seedConfigId`、`range`、`maxWait`、`start`、`loop`、`delay`、`scripts`、`starterAuto`、`shinyThresholdSec`、`escapeContinue`、`correction`、`transitionReserve`）。空对象、`null`、错误类型或缺字段的草稿返回 `CONFIG_INVALID`，消息含「已拒绝本次提交，原配置未修改」，两个文件和内存均不变。已有配置时，已提供的 profile 和 correction 必须带齐其内部字段；旧客户端可省略 `profile`、`autoRecordOnShiny`、`starterShinyThresholdSec`、`reverseWindow`、`syncMode`、`syncNature`，此时沿用已保存值。首次创建时缺省字段取默认值（SPEC-32、SPEC-9C）。
 - `correction.maxAdv` 以帧为单位，编辑范围为 0 到 1,000,000，`attempts` 和 `reseedAttempts` 分别为普通校正和重测次数，按原版可填 1 到 2,147,483,647。打开已有配置时输入框兼容原有的更高上限和零次数，失焦保留该值。过场校正固定两次，连续五次测种失败停机和普通校正失败后每轮仅补救一次分别由运行器控制（SPEC-03、05、10）。
-- `hunt.preflight` 与 `hunt.start` 共用 [SPEC-05/09/31 自动参数契约](../docs/BEHAVIOR_SPEC.md)。已选 `advance` 的 `_目标帧数` 和启用 `sync` / `noSync` 的 481、488 撞闪槽 `_瞬移精灵槽位`，各自在入口主流程最外层恰有一次固定十进制 `i32` 直接赋值。允许前置局部变量、前导零和带空白的正负号。嵌套声明、额外写入和导入库同名写入均拒绝。样例按入口文本识别简单块、固定整数、缺失、重复和模式条件，完整编译及导入检查以桌面端为准。
+- `hunt.preflight` 与 `hunt.start` 共用 [SPEC-05/09/31 自动参数契约](../docs/BEHAVIOR_SPEC.md)。已选 `advance` 的 `_目标帧数` 和启用 `sync` / `noSync` 的 481、488 撞闪槽 `_瞬移精灵槽位`，各自在入口主流程最外层恰有一次固定十进制 `i32` 直接赋值。允许前置局部变量、前导零和带空白的正负号。嵌套声明、额外写入和导入库同名写入均拒绝。
 - 同步且至少一组身高或体重收窄时，已选 `advance` 须在入口最外层至少声明一次 `$精灵切换开关`。有过场脚本且 `transitionReserve > 0` 时校验可选的 `$地下过帧`，允许仅在入口函数内出现。启用的开关在入口每一处都须直接赋固定整数。每段执行副本整条替换实际推进量，换队首时开关设为 `1`，过场后地下开关设为 `0`。游走按同步手是否在首位注入 `1` 或 `2`。未启用的参数按普通 ECS 处理。
 - 文件、编译、资源、声明或可确定的 ECS 类型问题使必需槽返回 `status: missing`。冻结错误见 `detail`，模式相关的声明问题见 `why`。有来源的错误含文件和从 1 起的物理行号。`hunt.start` 以 `PREFLIGHT_BLOCKED` 返回同一槽位及原因，控制器零报文。脚本原文仍可保存和读取。循环次数和边界、动作时长、只读与计数器写入、函数实参和返回路径、数组实际访问项与局部变量类型均按通用检查处理。普通计算错误可能到执行时才以 `scriptError` 停机，例如两次合法开关赋值之间的 `IF 1/0`。结束时复核本次必需的入口赋值，只有换队首副本成功完成才翻转队首。
 - 仅 `scripts.shiny` 检查入口文件所有 `_闪帧` 直接赋值，范围 `0..=1000000`，首处决定 `scriptWaitFrames`。缺省由流程等待，显式零走已声明的校准边界。仅 `FINAL_ADJUST` 将入口包括函数在内的每处右值改为剩余帧数减一。其他槽照常计算同名表达式，取名触发帧只扣 Delay。
@@ -128,7 +130,7 @@ Adv 轴按开始等待、触发、目标三处读数定位。若两段都非空�
 - 配置页向 `hunt.preflight`、`hunt.saveConfig` 传 `{ config, delayUpdates }`。每条更新为 `{ species, starter, delay }`，同一物种和模式只能出现一次。旧版判闪校准传 `delayUpdates: []` 的完整表单仍按本规则处理。只要带 `delayUpdates`（含空列表），后端只认列表中的显式更新，草稿里的 `delay`、`delaySpecies`、`delaysBySpecies`、`starterDelaysBySpecies` 只是回显，不会初始化或覆盖任何槽（SPEC-09）。同时传入合法的旧 `starterDelayUpdates` 表时忽略其内容。未传 `delayUpdates` 的旧调用仍可首次填入当前物种的普通空槽，两种更新表都未传时还可在托管模式下首次填入专属空槽。显式 null 不是省略，两个更新列表均拒绝类型不符的值。运行页单项 `hunt.saveConfig { delayUpdate }` 不得混用全量载荷。单项与列表内各项都是 `{ species, starter, delay }` 对象，位置数组导致整次请求返回 `CONFIG_INVALID`，不落盘、不广播估算。
 - `delaysBySpecies` 和 `starterDelaysBySpecies` 只存显式策略。普通缺省 100 帧，托管依次使用专属、同物种普通、66 帧。显式普通 100 也会参与回退，此时托管无法启动。`delay` 回显普通值，界面从预检 `items` 中 `id=delay` 的 `delay.nextEstimate` 读取实际估算。提交专属策略按托管样本重算，必须在 0–77 帧内。`hunt.preflight`、`hunt.saveConfig`、`hunt.start` 对本次提交的全部显式托管更新（包括非当前目标的物种）使用同一校验，不信任客户端的 `nextEstimate`：预检把 `id=delay` 标为缺失并在 `why` 中写明图鉴号，保存和启动返回同一消息且不写盘。普通策略（含显式 100）照常保存，只在托管启动时由 Delay 检查项拦截。只在下一轮刷新冻结值。
 - `hunt.delaySamples { species, starter, offset, limit, delay? }` 按最新轮优先分页，`delay` 可传弹窗草稿。`hunt.setDelaySampleExcluded { species, starter, round, excluded }` 仅编辑当前桶，旧调用省略 `starter` 时按唯一匹配桶或已保存模式选择。`hunt.clearDelaySamples { species }` 清除该物种所有模式的新历史，保留只读 `legacy_baselines`。
-- `records.clear` 不清除 Delay 样本。浏览器样例也分开这两份历史，遇到两个模式有相同样本号时仍按模式划除，已清除的样本不能再编辑。样例使用固定读数，动态估算由桌面端执行。
+- `records.clear` 不清除 Delay 样本。浏览器样例按物种和模式保存样本，两个模式有相同样本号时仍按模式划除。已清除的样本不能再编辑。样例回显完整草稿、运行页单项更新和校准写回的结果，固定策略显示输入的基础帧数，动态策略显示已有估算。
 - 启动按钮只发 `hunt.start { config, delayUpdates? }`，成功返回 `{ runId, config }`，页面用确认的配置刷新草稿。失败保留草稿，不预先调用 `hunt.saveConfig`。
 - 保存先验证原文件、合并草稿、计算估算与回执，最后一次原子替换。启动在完成预检、冻结和控制器接管后提交，提交失败不会放行工作线程。已写盘的样本不会因刷新事件失败而返回保存失败。
 - 判闪校准 `ocr.calibrateShiny` 返回 `{ intervalMs, suggestedThresholdSec, mode }`，建议值为实测秒数 × 1.2，点击应用时只发送 `hunt.saveConfig { calibrationThresholdSec }`，传原精度秒数，范围为 0 至 300。不能与完整配置或 Delay 更新混用。网关以同一事务中的已保存托管开关决定字段，返回合并后的完整配置，失败保留原件。`ocr.testAll` 仅返回保存过的区域，只有测试能力页时才需要手柄翻页（SPEC-26、SPEC-27）。

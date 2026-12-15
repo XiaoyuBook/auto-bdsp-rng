@@ -646,16 +646,6 @@ it.each(['empty', 'explicit', 'legacy'] as const)('同传旧托管表时按显�
   expect(config.starterDelaysBySpecies?.[387]?.base).toBe(mode === 'legacy' ? 70 : mode === 'empty' ? 72 : 74);
 });
 
-// SPEC-22：样例有预置目标与脚本，三个入口都不能让残缺草稿把它们清空。
-it.each(['tid.saveConfig', 'tid.preflight', 'tid.start'] as const)('%s 拒绝空对象和残缺的 TID 配置', async (cmd) => {
-  const backend = new SampleBackend();
-  const saved = structuredClone(backend.tid);
-  for (const config of [{}, ...Object.keys(saved).map((key) => ({ ...saved, [key]: undefined }))]) {
-    await expect(backend.request(cmd, { config: config as typeof saved })).rejects.toThrow('原配置未修改');
-    expect(backend.tid).toEqual(saved);
-  }
-});
-
 // SPEC-19: 正式网关没有为未选逃跑脚本返回必需项，表单也应提示按反查配置收尾。
 it.each([false, true])('空逃跑槽不标为必需，反查脚本已选 %s', (reverse) => {
   const cfg = readyHunt(new SampleBackend());
@@ -808,10 +798,11 @@ it.each((['tid', 'sid'] as const).flatMap((key) => [-1, 65536, 0.5, NaN, Infinit
     nodes(view()).find(({ props }) => props.id === `hunt-profile-${key}`)?.props.onChange({ currentTarget: { valueAsNumber: id } });
     expect(button(view(), '保存配置').props.disabled).toBe(true);
     expect(find(view(), 'start').props.disabled).toBe(true);
-    const request = backend.request('hunt.saveConfig', { config });
-    const check = expect(request).rejects.toThrow('0–65535');
-    await vi.advanceTimersByTimeAsync(160);
-    await check;
+    const request = vi.spyOn(backend, 'request');
+    await button(view(), '保存配置').props.onClick();
+    await find(view(), 'start').props.onClick();
+    expect(request.mock.calls.map(([command]) => command)).not.toContain('hunt.saveConfig');
+    expect(request.mock.calls.map(([command]) => command)).not.toContain('hunt.start');
     expect((await settle(backend.request('hunt.getConfig', {}))).profile).toEqual({ version: 'BDSP', tid: 12345, sid: 54321 });
   },
 );
