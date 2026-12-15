@@ -1,5 +1,6 @@
 use super::{
-    HuntRound, OCR_MIN_CONFIDENCE, Position, Selection, Terminal, candidate::candidate_row,
+    HuntRound, OCR_MIN_CONFIDENCE, Position, Selection, Terminal,
+    candidate::{candidate_row, merge_reverse_rows},
 };
 use crate::ports::{WorkflowEvent, WorkflowFailure};
 use bdsp_actions::{
@@ -7,9 +8,9 @@ use bdsp_actions::{
     timing::FrameCursor,
 };
 use bdsp_ledger::{
-    CandidateColumns, CandidateRef, CandidateSource, CandidateTable, CandidateTag, Phase,
-    ReverseMatchKind, ReversePanel, RoundObservation, RoundOutcome, StopCode, Suggestion,
-    SuggestionAction, SyncSource,
+    CandidateRef, CandidateSource, CandidateTable, CandidateTag, Phase, ReverseMatchKind,
+    ReversePanel, RoundObservation, RoundOutcome, StopCode, Suggestion, SuggestionAction,
+    SyncSource,
 };
 use bdsp_rng::{
     generator::{Lead, ScanRange, StaticRow, reverse_lookup},
@@ -117,16 +118,6 @@ impl HuntRound<'_, '_, '_> {
     ) -> Result<Option<Terminal>, WorkflowFailure> {
         let snapshot_id = self.snapshot_id.as_ref().expect("反查前已发布快照");
         let evidence_id = format!("{snapshot_id}:reverse");
-        let mut columns = CandidateColumns::default();
-        let snapshot = self.ctx.ledger.snapshot();
-        if let Some(search) = snapshot
-            .round(self.key)
-            .and_then(|round| round.candidates.as_ref())
-        {
-            for row in search.table().rows() {
-                columns.push(row);
-            }
-        }
         let match_kind = match hits {
             [] => ReverseMatchKind::None,
             [_] => ReverseMatchKind::Unique,
@@ -134,7 +125,7 @@ impl HuntRound<'_, '_, '_> {
         };
         let mut refs = Vec::with_capacity(hits.len());
         let mut candidate_ids = Vec::with_capacity(hits.len());
-        for (index, hit) in hits.iter().enumerate() {
+        let appended = hits.iter().enumerate().map(|(index, hit)| {
             let mut row = candidate_row(
                 hit,
                 self.key.round,
@@ -163,9 +154,15 @@ impl HuntRound<'_, '_, '_> {
                 evidence_id: Some(evidence_id.clone()),
             });
             candidate_ids.push(row.id.to_string());
-            columns.push(row);
-        }
+            row
+        });
+        // SPEC-19：空反查只发布空证据面板，保留原候选表及其索引。
         if !hits.is_empty() {
+            let snapshot = self.ctx.ledger.snapshot();
+            let search = snapshot
+                .round(self.key)
+                .and_then(|round| round.candidates.as_deref());
+            let columns = merge_reverse_rows(search, appended);
             let table = CandidateTable::new(columns).map_err(WorkflowFailure::script)?;
             self.ctx
                 .ledger
@@ -258,3 +255,6 @@ fn measured_delay(hit_adv: u64, expected_base: u64) -> Option<u32> {
 fn reverse_guard(hits: &[StaticRow]) -> bool {
     matches!(hits, [hit] if matches!(hit.shiny, 1 | 2))
 }
+
+#[cfg(test)]
+mod reference;

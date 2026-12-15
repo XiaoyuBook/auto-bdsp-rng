@@ -222,12 +222,20 @@ impl HuntRound<'_, '_, '_> {
                 batch.last_adv = Some(row.advances);
             }
             // SPEC-21: 保留原轻量键预算；普通时钟的溢出块只需记录步长余数计数。
-            if batch.tail.is_empty() && batch.keys.len() + chunk.len() <= MAX_SEARCH_MATCH_KEYS {
-                let keys = chunk
-                    .iter()
-                    .map(|(row, lead)| SearchBatch::match_key(row, *lead))
-                    .collect::<Vec<_>>();
-                batch.keys.extend(keys);
+            let key_count = batch.keys.len() + chunk.len();
+            if batch.tail.is_empty() && key_count <= MAX_SEARCH_MATCH_KEYS {
+                // SPEC-21：只有实际命中需要扩容且翻倍会超预算时，才预留剩下的键空间。
+                let capacity = batch.keys.capacity();
+                if key_count > capacity && capacity > MAX_SEARCH_MATCH_KEYS / 2 {
+                    batch
+                        .keys
+                        .reserve_exact(MAX_SEARCH_MATCH_KEYS - batch.keys.len());
+                }
+                batch.keys.extend(
+                    chunk
+                        .iter()
+                        .map(|(row, lead)| SearchBatch::match_key(row, *lead)),
+                );
                 rows.extend(
                     chunk
                         .into_iter()
@@ -264,10 +272,13 @@ impl HuntRound<'_, '_, '_> {
         let result = self.search_result(position, &batch, after_adv, now_sec, true)?;
         let mut extra_rows = Vec::new().into_iter();
         let mut extra_end = None;
-        for &(index, adv, lead, _) in &result.retained {
-            let extra_row;
-            let row = if let Some(row) = rows.get(index) {
-                row
+        // SPEC-21：展示名额先由前缀填满，后续只替换。保留行按原行号严格递增，
+        // 原行号不会小于目标槽，向前交换不会覆盖后面仍要读取的候选。
+        for (slot, &(index, adv, lead, _)) in result.retained.iter().enumerate() {
+            if index < rows.len() {
+                if slot != index {
+                    rows.swap(slot, index);
+                }
             } else {
                 // SPEC-21: 展示优先保留可达行，只补生成含这些行的小块。
                 if extra_end.is_none_or(|end| adv > end) {
@@ -276,22 +287,27 @@ impl HuntRound<'_, '_, '_> {
                         .into_iter();
                     extra_end = Some(batch.chunk_end(adv));
                 }
-                (extra_row, _) = extra_rows
+                (rows[slot], _) = extra_rows
                     .find(|(row, source)| row.advances == adv && *source == lead)
                     .ok_or_else(|| WorkflowFailure::script("定点搜索未能重建展示候选"))?;
-                &extra_row
-            };
-            batch.columns.push(candidate_row(
-                row,
-                self.key.round,
-                snapshot_id,
-                lead,
-                CandidateSource::Normal,
-                None,
-                false,
-            ));
+            }
         }
+        drop(extra_rows);
         batch.display = result.retained;
+        // 已知准确行数，按展示顺序一次建列。每行转换后即释放该帧的命中组数组。
+        batch.columns = CandidateColumns::from_rows(rows.into_iter().zip(&batch.display).map(
+            |(row, &(_, _, lead, _))| {
+                candidate_row(
+                    &row,
+                    self.key.round,
+                    snapshot_id,
+                    lead,
+                    CandidateSource::Normal,
+                    None,
+                    false,
+                )
+            },
+        ));
         Ok(batch)
     }
 
@@ -514,3 +530,6 @@ impl HuntRound<'_, '_, '_> {
         Ok((None, result))
     }
 }
+
+#[cfg(test)]
+mod reference;

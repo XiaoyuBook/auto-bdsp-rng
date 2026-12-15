@@ -1296,13 +1296,18 @@ fn bench_apply_reverse() {
 
     // SPEC-19/21：每次从同一已锁定表开始，空反查和同帧唯一命中分开测。还原快照在计时外。
     for hits in [&hit[..0], &hit[..]] {
-        let sample = || {
+        let sample = |reference| {
             h.ledger
                 .set_candidates(&key, round.snapshot_id.clone(), original.clone())
                 .unwrap();
             h.ledger.set_reverse(&key, None).unwrap();
             let start = Instant::now();
-            let terminal = round.apply_reverse(&selection, hits).unwrap();
+            let terminal = if reference {
+                round.apply_reverse_reference(&selection, hits)
+            } else {
+                round.apply_reverse(&selection, hits)
+            }
+            .unwrap();
             let elapsed = start.elapsed();
             assert!(terminal.is_none());
             let snapshot = h.ledger.snapshot();
@@ -1313,18 +1318,193 @@ fn bench_apply_reverse() {
             assert_eq!(table.row(72).unwrap(), selection.candidate);
             elapsed
         };
-        sample();
+        sample(true);
+        sample(false);
+        let mut old = [Duration::ZERO; 7];
         let mut times = [Duration::ZERO; 7];
-        for time in &mut times {
-            *time = sample();
+        for i in 0..times.len() {
+            if i % 2 == 0 {
+                old[i] = sample(true);
+                times[i] = sample(false);
+            } else {
+                times[i] = sample(false);
+                old[i] = sample(true);
+            }
         }
+        old.sort_unstable();
         times.sort_unstable();
         println!(
-            "apply_reverse rows={MAX_CANDIDATES} hits={} median={:?} max={:?} n={}",
+            "apply_reverse rows={MAX_CANDIDATES} hits={} old median={:?} max={:?} new median={:?} max={:?} n={} speedup={:.2}x",
             hits.len(),
+            old[old.len() / 2],
+            old.last().unwrap(),
             times[times.len() / 2],
             times.last().unwrap(),
-            times.len()
+            times.len(),
+            old[old.len() / 2].as_secs_f64() / times[times.len() / 2].as_secs_f64()
         );
+    }
+}
+
+#[test]
+fn spec19_reverse_matches_original_rows_evidence_delay_and_stop() {
+    use serde_json::json;
+
+    // 两套隔离账本使用同一个键，逐项比较候选、反查面板、回执事件顺序、停机报告与现场。
+    for count in [0, 7, 64, 257] {
+        for (hits, shiny) in [(0, 0), (1, 0), (1, 1), (1, 2), (2, 1), (4, 0)] {
+            let run = |reference| {
+                let h = Harness::new();
+                let ctx = h.context(&|_, _| {});
+                let provider = Provider::default();
+                let mut run = dense_run(&ctx, count);
+                run.prepared.first_round.delay = 4;
+                let runner = HuntRunner::new(run, &provider);
+                let key = RoundKey::new("reverse", 1);
+                let mut round = start_search(&runner, &ctx, &key);
+                let position = search_origin(SeedPair64(1 + u64::from(count), 2), 0);
+                let selection = if count == 0 {
+                    round.begin_search_snapshot();
+                    Selection {
+                        candidate: test_candidate(&round, position.seed),
+                        trigger: 0,
+                    }
+                } else {
+                    round
+                        .search(&position, None, SearchSnapshotKind::Initial)
+                        .unwrap()
+                        .0
+                        .unwrap()
+                };
+                let snapshot = h.ledger.snapshot();
+                let original = snapshot.round(&key).unwrap();
+                let range = ScanRange {
+                    initial_adv: selection.candidate.adv,
+                    extra_adv: 3,
+                    offset: 0,
+                };
+                let mut rows =
+                    generate_static(&round.request(position.seed, range, Lead::None), &[], None)
+                        .unwrap();
+                rows[0].shiny = shiny;
+                h.sink.0.lock().unwrap().clear();
+                let terminal = if reference {
+                    round.apply_reverse_reference(&selection, &rows[..hits])
+                } else {
+                    round.apply_reverse(&selection, &rows[..hits])
+                }
+                .unwrap();
+                let snapshot = h.ledger.snapshot();
+                let view = snapshot.round(&key).unwrap();
+                let candidates = view
+                    .candidates
+                    .as_ref()
+                    .map(|search| search.table().rows().collect::<Vec<_>>());
+                if let Some(search) = &original.candidates {
+                    if hits == 0 {
+                        assert!(Arc::ptr_eq(search, view.candidates.as_ref().unwrap()));
+                    } else {
+                        let added = &candidates.as_ref().unwrap()[search.table().len()];
+                        assert_eq!(added.adv, selection.candidate.adv);
+                        assert_ne!(added.id, selection.candidate.id);
+                    }
+                }
+                let events = h
+                    .sink
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|event| match event {
+                        WorkflowEvent::DelayEstimateChanged {
+                            species,
+                            starter,
+                            next_estimate,
+                            delay_revision,
+                            reason,
+                        } => json!([species, starter, next_estimate, delay_revision, reason]),
+                        WorkflowEvent::RoundUpdated { summary } => json!(summary.as_ref()),
+                        _ => panic!("意外反查事件 {event:?}"),
+                    })
+                    .collect::<Vec<_>>();
+                let delays = provider.samples.lock().unwrap().clone();
+                (
+                    candidates,
+                    view.reverse.clone(),
+                    view.summary.clone(),
+                    events,
+                    delays,
+                    terminal.map(|t| t.report(key.clone(), Phase::Reverse)),
+                    view.frame.as_ref().map(|frame| frame.png().to_vec()),
+                    h.transport.reports(),
+                )
+            };
+            assert_eq!(run(false), run(true), "{count} {hits} {shiny}");
+        }
+    }
+}
+
+#[test]
+fn spec21_compacted_display_keeps_original_order_and_every_field() {
+    // SPEC-07/09/21：稀疏表、单块末端、展示边界、同帧两来源、超展示的优先行与补生成。
+    for (last, both, after, sparse) in [
+        (0, false, None, false),
+        (16_383, true, None, false),
+        (16_384, false, Some(16_383), false),
+        (200_003, false, Some(4096), true),
+        (199_999, false, None, false),
+        (216_384, false, Some(20_000), false),
+        (100_031, true, Some(31), false),
+    ] {
+        let run = |reference| {
+            let h = Harness::new();
+            let ctx = h.context(&|_, _| {});
+            let provider = Provider::default();
+            let mut run = dense_run(&ctx, last);
+            let groups = &mut run.prepared.first_round.target.as_mut().unwrap().groups;
+            if both {
+                run.sync_lead = Some(Lead::Synchronize(5));
+                groups[0].height = Some([0, 254]);
+                let mut high = groups[0].clone();
+                high.height = Some([255, 255]);
+                groups.push(high);
+            }
+            if sparse {
+                groups[0].shiny = Some(ShinyFilter::Either);
+            }
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new("display", 1);
+            let mut round = start_search(&runner, &ctx, &key);
+            let position = search_origin(SeedPair64(4, 68), 0);
+            round.locked_target = Some((u64::from(last), SyncSource::NoSync));
+            let batch = if reference {
+                round.prepare_search_reference(&position, after)
+            } else {
+                round.prepare_search(&position, after)
+            }
+            .unwrap();
+            let (selection, view) = round
+                .lock_search(&position, &batch, after, SearchSnapshotKind::Initial, None)
+                .unwrap();
+            let snapshot = h.ledger.snapshot();
+            let table = snapshot.round(&key).unwrap().candidates.clone().unwrap();
+            let summary = (
+                batch.last_adv,
+                view.raw_count,
+                view.reachable_count,
+                view.blocked_count,
+                selection.map(|s| (s.candidate, s.trigger)),
+            );
+            (batch.keys, batch.display, summary, table)
+        };
+        let old = run(true);
+        let new = run(false);
+        assert_eq!(old.0, new.0, "{last} {both} keys");
+        assert_eq!(old.1, new.1, "{last} {both} display");
+        assert_eq!(old.2, new.2, "{last} {both} selection");
+        assert_eq!(old.3.table().len(), new.3.table().len());
+        for (expected, row) in old.3.table().rows().zip(new.3.table().rows()) {
+            assert_eq!(expected, row, "{last} {both} {after:?}");
+        }
     }
 }

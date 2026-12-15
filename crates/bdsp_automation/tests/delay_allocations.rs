@@ -1,4 +1,7 @@
-//! 用真实首轮冻结入口测量 Delay 计算。将此测试原样复制到历史版本可作同口径对照。
+//! 用真实首轮冻结入口测量 Delay 计算。连同计量器复制到历史版本可作同口径对照。
+
+#[path = "support/allocations.rs"]
+pub mod allocations;
 
 use bdsp_automation::hunt::StoreRoundConfigProvider;
 use bdsp_config_store::{
@@ -6,8 +9,6 @@ use bdsp_config_store::{
     delay_store::{DelayStore, DelayStrategy},
 };
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
     fs,
     io::Write,
     sync::{
@@ -18,42 +19,9 @@ use std::{
 #[cfg(not(debug_assertions))]
 use std::{hint::black_box, time::Instant};
 
-struct Meter;
-#[global_allocator]
-static ALLOCATOR: Meter = Meter;
-
-thread_local! {
-    // 只累计测试线程本次调用的新申请字节（含 realloc 新容量），排除并发测试和建库。
-    static BYTES: Cell<Option<usize>> = const { Cell::new(None) };
-}
-
-fn count(bytes: usize) {
-    let _ = BYTES.try_with(|total| {
-        if let Some(value) = total.get() {
-            total.set(Some(value.saturating_add(bytes)));
-        }
-    });
-}
-
-// 安全性：原样转交系统分配器；计数器只访问无析构的线程局部整数，不分配内存。
-unsafe impl GlobalAlloc for Meter {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count(layout.size());
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        count(size);
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-}
-
 fn measured<T>(run: impl FnOnce() -> T) -> (T, usize) {
-    BYTES.set(Some(0));
-    let result = run();
-    (result, BYTES.replace(None).unwrap())
+    let (result, stats) = allocations::measured(run);
+    (result, stats.bytes)
 }
 
 // SPEC-9C：读取真实格式的快照，生产入口从只读基线与当前模式的有序样本取值。
