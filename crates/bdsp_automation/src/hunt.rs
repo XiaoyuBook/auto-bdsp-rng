@@ -3447,6 +3447,54 @@ mod tests {
                 now,
             }
         }
+        /// 最近一次阶段事件。
+        fn last_phase(&self) -> Option<Phase> {
+            self.sink
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    WorkflowEvent::PhaseChanged { phase, .. } => Some(*phase),
+                    _ => None,
+                })
+        }
+
+        /// SPEC-11 测试时钟：真实时钟下，判闪线程的轮询与撞闪脚本并行，不会让时间多走。
+        /// 共享虚拟时钟若被两个线程各自累加，推进量取决于调度，运行线程可能在首键复核时
+        /// 被判越过触发帧。运行线程仍在执行脚本时，判闪线程的等待只让出 CPU，由运行线程推进；
+        /// 运行线程进入“读取撞闪结果”后在等判闪线程结束，才由判闪线程推进。
+        /// 返回 `true` 时调用方的 sleeper 应直接返回，不推进时钟、不发布画面。
+        fn judge_waits_for_runner(&self) -> bool {
+            if thread::current().name() != Some("定点判闪") || self.last_phase() == Some(Phase::Ocr)
+            {
+                return false;
+            }
+            thread::sleep(std::time::Duration::from_micros(50));
+            true
+        }
+
+        /// 可重放的调度扰动（真实时间）：运行线程在撞闪阶段每次复核设备时随机停顿 0～1 毫秒，
+        /// 模拟 CPU 繁忙时被抢占。`generation` 原样返回，作 `video_generation` 使用。
+        fn runner_jitter(&self, seed: u64, generation: u64) -> impl Fn() -> u64 + Send + Sync + '_ {
+            let state = Mutex::new(seed.max(1));
+            move || {
+                if thread::current().name() != Some("定点判闪")
+                    && self.last_phase() == Some(Phase::Shiny)
+                {
+                    let mut x = state.lock().unwrap();
+                    *x ^= *x << 13;
+                    *x ^= *x >> 7;
+                    *x ^= *x << 17;
+                    let micros = [0, 20, 200, 1_000][(*x % 4) as usize];
+                    drop(x);
+                    thread::sleep(std::time::Duration::from_micros(micros));
+                }
+                generation
+            }
+        }
+
         fn context<'a>(
             &'a self,
             sleeper: &'a crate::ports::AutomationSleeper<'a>,
@@ -7397,7 +7445,11 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
 
         // SPEC-04: 过场和逃跑落点分别使用不同区域；逃跑后只给正常模板合法的 7 眨。
-        for normal_npc in [1, 2] {
+        // 属性：结果与线程调度无关。每组种子在撞闪阶段给运行线程注入不同的真实停顿。
+        for (jitter_seed, normal_npc) in [1, 7, 20_261_215]
+            .into_iter()
+            .flat_map(|seed| [(seed, 1), (seed, 2)])
+        {
             let observations = |first, npc, count| {
                 let step = u64::from(npc) + 1;
                 let mut rng = Xorshift128::new(REPLAY_SEED).advanced(first);
@@ -7428,6 +7480,9 @@ mod tests {
             let frames: Arc<dyn FrameHub> = video.clone();
             let playback = Mutex::new((0, 0, 0, 0));
             let sleep = |duration, _: &arbiter::CancelToken| {
+                if h.judge_waits_for_runner() {
+                    return;
+                }
                 let events = h.sink.0.lock().unwrap();
                 let corrections = events
                     .iter()
@@ -7487,7 +7542,9 @@ mod tests {
                 };
                 Ok((text.into(), 0.99))
             }));
+            let jitter = h.runner_jitter(jitter_seed, (h.context(&sleep).video_generation)());
             let mut ctx = h.context(&sleep);
+            ctx.video_generation = &jitter;
             ctx.frame_hub = &frames;
             ctx.ocr = Some(&engine);
             let mut run = fixture_run(
@@ -7627,20 +7684,27 @@ mod tests {
         // SPEC-19 / SPEC-21: 固定范围、越过触发帧、恰好触发帧及旧战斗时钟均通过真实回放验证。
         // SPEC-11/19：29 秒已跨过相隔 20 帧的旧目标，仍在第二段期限内。
         // 原夹具的 30 秒正好触发超时，保留它单独检查现场保护与零逃跑输入。
-        for (limit, first, second, outside, inference_sec) in [
+        // 属性：结果与线程调度无关。每组种子在撞闪阶段给运行线程注入不同的真实停顿。
+        for (jitter_seed, (limit, first, second, outside, inference_sec)) in [
             (1_000_000, 100_000, 900_000, Some(1_050_000), 0),
             (110_000, 109_979, 109_999, None, 0),
             (110_000, 109_979, 109_999, None, 29),
             (110_000, 109_980, 110_000, None, 29),
             (110_000, 109_979, 109_999, None, 30),
             (110_000, 109_980, 110_000, None, 30),
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|case| [1, 7, 20_261_215].map(|seed| (seed, case)))
+        {
             let h = Harness::new();
             let video = Arc::new(LatestFrameHub::new(NonZeroUsize::MIN));
             let frames: Arc<dyn FrameHub> = video.clone();
             let image = h.hub.latest(1).unwrap();
             let playback = Mutex::new((0, 0, None));
             let sleep = |duration, _: &arbiter::CancelToken| {
+                if h.judge_waits_for_runner() {
+                    return;
+                }
                 let mut playback = playback.lock().unwrap();
                 let (seq, next_eye, correction_start) = &mut *playback;
                 let events = h.sink.0.lock().unwrap();
@@ -7699,7 +7763,9 @@ mod tests {
                 };
                 Ok((text.into(), 0.99))
             }));
+            let jitter = h.runner_jitter(jitter_seed, (h.context(&sleep).video_generation)());
             let mut ctx = h.context(&sleep);
+            ctx.video_generation = &jitter;
             ctx.frame_hub = &frames;
             ctx.ocr = Some(&engine);
             let mut run = fixture_run(
