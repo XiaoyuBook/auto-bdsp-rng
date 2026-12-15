@@ -85,6 +85,54 @@ describe('仅打开视频源的实时预览', () => {
     expect(fetchFrame).toHaveBeenCalledTimes(1);
   });
 
+  it('独立预览隐藏恢复 20 次，同帧保留画面，新图替换旧 URL，换代和卸载回收资源', async () => {
+    const fetchFrame = vi.fn<typeof fetch>().mockResolvedValueOnce(jpeg('1'));
+    vi.stubGlobal('fetch', fetchFrame);
+    const create = vi.spyOn(URL, 'createObjectURL');
+    const revoke = vi.spyOn(URL, 'revokeObjectURL');
+    const add = vi.spyOn(document, 'addEventListener');
+    const remove = vi.spyOn(document, 'removeEventListener');
+    const setHidden = (hidden: boolean) => {
+      Object.assign(document, { hidden });
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+    stop = startLivePreview(true, video);
+    await vi.advanceTimersByTimeAsync(0);
+    for (let cycle = 1; cycle <= 20; cycle++) {
+      const previous = getState().frame!;
+      const requests = fetchFrame.mock.calls.length;
+      setHidden(true);
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(fetchFrame).toHaveBeenCalledTimes(requests);
+      // 恢复时最新序号可能未变，204 需要沿用隐藏前的图像和原帧身份。
+      fetchFrame.mockResolvedValueOnce(new Response(null, { status: 204 }));
+      setHidden(false);
+      await vi.advanceTimersByTimeAsync(0);
+      const url = new URL(String(fetchFrame.mock.lastCall![0]));
+      expect(url.searchParams.get('after')).toBe(previous.frameSequence);
+      expect(getState().frame).toBe(previous);
+      expect(revoke).not.toHaveBeenCalledWith(previous.url);
+
+      fetchFrame.mockResolvedValueOnce(jpeg(String(cycle + 1)));
+      await vi.advanceTimersToNextTimerAsync();
+      expect(getState().frame?.frameSequence).toBe(String(cycle + 1));
+      expect(revoke).toHaveBeenLastCalledWith(previous.url);
+      expect(create.mock.calls.length - revoke.mock.calls.length).toBe(1);
+      expect(vi.getTimerCount()).toBe(1);
+    }
+    fetchFrame.mockResolvedValueOnce(new Response(null, { status: 409 }));
+    await vi.advanceTimersToNextTimerAsync();
+    expect(getState().frame).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+    stop?.();
+    stop = undefined;
+    expect(revoke.mock.calls.map(([url]) => url)).toEqual(create.mock.results.map(result => result.value));
+    expect(add).toHaveBeenCalledOnce();
+    expect(remove).toHaveBeenCalledOnce();
+    expect(remove).toHaveBeenCalledWith('visibilitychange', add.mock.calls[0][1]);
+  });
+
   it('收起时取消在途请求，迟到的旧帧不会占用显示资源或重启轮询', async () => {
     let resolve!: (response: Response) => void;
     const fetchFrame = vi.fn<typeof fetch>(() => new Promise(r => { resolve = r; }));

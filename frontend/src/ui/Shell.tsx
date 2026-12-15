@@ -1,7 +1,8 @@
 import { buildEyeOverlayRects, scoreView } from './MatchScore';
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { recentLogs } from '../lib/logs';
 import type { Commands, ControllerStick, LinkStatus, LogEntry, LogSource, VideoState } from '../contract/types';
-import { api, closeVirtualPad, controllerOccupied, etaNow, handleVirtualPadShortcut, isBlinkPhase, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, toggleVirtualPad, useStore, getState, setState, type AppState, type Page } from '../store';
+import { api, closeVirtualPad, controllerOccupied, etaNow, handleVirtualPadShortcut, isBlinkPhase, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, toggleVirtualPad, usePreviewFrame, useStore, getState, setState, type AppState, type Page } from '../store';
 import { I, Spinner } from './icons';
 import { Popover, Seed, useNow, Modal, Seg } from './common';
 import { QqNotifyPanel } from './QqNotifyPanel';
@@ -471,7 +472,8 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
       <I.chevron s={13} />
     </button>
   );
-  const { frame, overlay, devices, showBoxes, task, live, framing } = useStore((s) => ({ frame: logOnly || s.framing ? null : s.frame, overlay: s.overlay, devices: s.devices, showBoxes: s.ui.showBoxes, task: s.task, live: s.captureLive, framing: s.framing }), shallow);
+  const { overlay, devices, showBoxes, task, live, framing } = useStore((s) => ({ overlay: s.overlay, devices: s.devices, showBoxes: s.ui.showBoxes, task: s.task, live: s.captureLive, framing: s.framing }), shallow);
+  const frame = usePreviewFrame(!logOnly && !framing);
   const rng = task?.status === 'running' || !live?.active ? overlay : live;
   const video = devices.video;
   const connected = video.status === 'connected';
@@ -560,7 +562,7 @@ function LiveLog({ topBar = false, trailing, banner }: { topBar?: boolean; trail
   const [src, setSrc] = useState<'all' | LogSource>('all');
   const [follow, setFollow] = useState(true);
   const list = useRef<HTMLDivElement>(null);
-  const shown = useMemo(() => (src === 'all' ? logs : logs.filter((l) => l.source === src)).slice(-300), [logs, src]);
+  const shown = useMemo(() => recentLogs(logs, src), [logs, src]);
   useEffect(() => {
     if (follow && list.current) list.current.scrollTop = list.current.scrollHeight;
   }, [shown, follow]);
@@ -585,12 +587,15 @@ function LiveLog({ topBar = false, trailing, banner }: { topBar?: boolean; trail
         const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 12;
         if (!atBottom && follow) setFollow(false);
       }}>
-        {shown.map((l) => <LogLine key={l.id} l={l} />)}
+        {shown.map((l) => <LiveLogLine key={l.id} l={l} offsetMinutes={new Date(l.ts).getTimezoneOffset()} />)}
         {!shown.length && <div className="empty">暂无日志</div>}
       </div>
     </div>
   );
 }
+
+// 本地时间取决于日志发生时的时区偏移。时区或夏令时规则改变、同 id 换新对象时都需重绘。
+const LiveLogLine = memo<{ l: LogEntry; offsetMinutes: number }>(LogLine);
 
 export function LogLine({ l, withRound }: { l: LogEntry; withRound?: boolean }) {
   const srcText = SRC_LABEL[l.source] ?? EXTRA_SRC_LABEL[l.source] ?? l.source;

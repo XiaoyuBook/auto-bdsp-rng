@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PreviewFrame, Rect } from '../contract/types';
-import { api, applyEyeCanvas, cancelEyeCanvas, getState, patchFraming, setUi, useStore } from '../store';
+import { api, applyEyeCanvas, cancelEyeCanvas, getState, patchFraming, setUi, usePreviewFrame, useStore } from '../store';
 import { VideoStage, type StageFocus, type StageHandle } from './VideoStage';
 import { I, Spinner } from './icons';
 import { NumInput } from './common';
@@ -17,7 +17,7 @@ const TITLE = { roi: '框选眼睛范围', template: '截取眼睛模板' } as c
  */
 export function FramingWorkspace({ onCollapse }: { onCollapse?: () => void }) {
   const f = useStore((s) => s.framing);
-  const live = useStore((s) => s.frame);
+  const live = usePreviewFrame();
   const video = useStore((s) => s.devices.video);
   const overlay = useStore((s) => s.overlay);
   const seedEdit = useStore((s) => s.seedEdit);

@@ -4,7 +4,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ImageLabel, LabelTestResult, PreviewFrame, Rect, TemplateDraft } from '../contract/types';
-import { api, navigate, setUi, toast, useStore } from '../store';
+import { api, navigate, setUi, toast, usePreviewFrame, useStore } from '../store';
 import { I, Spinner } from '../ui/icons';
 import { Modal, NumInput, Seg } from '../ui/common';
 import { VideoStage, type StageFocus, type StageHandle, type StageRect } from '../ui/VideoStage';
@@ -20,7 +20,7 @@ const hasArea = (r: Rect) => r.w > 0 && r.h > 0;
 const sameRect = (a: Rect, b: Rect) => a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
 
 export function LabelPage() {
-  const frame = useStore((s) => s.frame);
+  const frame = usePreviewFrame();
   const connected = useStore((s) => s.connected);
   const video = useStore((s) => s.devices.video);
   const nav = useStore((s) => s.nav);

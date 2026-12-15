@@ -37,6 +37,7 @@ vi.mock('../store', async (load) => {
     getState: () => wire.state ?? actual.getState(),
     api: () => ({ request: wire.request }),
     useStore: (select: (state: AppState) => unknown) => select(wire.state),
+    usePreviewFrame: (enabled = true) => enabled ? wire.state.frame : null,
   };
 });
 vi.mock('../desktop/backend', () => ({ isTauri: true }));

@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type RefObject } from 'react';
-import { api, cancelEyeCanvas, connectBackend, controllerOccupied, savePreferences, getState, refreshCaptureState, setState, setUi, syncControllerKeyboard, useStore, shallow, toast } from './store';
+import { api, cancelEyeCanvas, connectBackend, controllerOccupied, savePreferences, getState, refreshCaptureState, setState, setUi, syncControllerKeyboard, usePreviewFrame, useStore, shallow, toast } from './store';
 type SampleBackend = import('./sample/backend').SampleBackend;
 type SceneId = import('./sample/backend').SceneId;
 import { createDesktopBackend, isTauri, cancelTauriInput } from './desktop/backend';
@@ -309,7 +309,7 @@ function PadOverlayWindow() {
 function PreviewWindow() {
   useTauriPreview(true);
   const sample = useStore((s) => s.sample);
-  const frame = useStore((s) => s.frame);
+  const frame = usePreviewFrame();
   const video = useStore((s) => s.devices.video);
   const o = useStore((s) => s.overlay);
   const live = useStore((s) => s.task?.status !== 'running' && s.captureLive?.active ? s.captureLive : null);

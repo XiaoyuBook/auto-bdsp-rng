@@ -67,7 +67,7 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
   const canvas = useRef<HTMLCanvasElement>(null);
   const decoded = useRef<DecodedFrame | null>(null);
   const painted = useRef<DecodedFrame | null>(null);
-  const [imgReady, setImgReady] = useState(0);
+  const drawTarget = useRef<{ frame: PreviewFrame | null; draw: () => void }>();
   const [size, setSize] = useState({ w: 0, h: 0 });
   const view = useRef<View | null>(null);
   const isFit = useRef(true);
@@ -92,8 +92,10 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     }
     const image = new Image();
     image.onload = () => {
+      // SPEC-15/27：旧图在换源或重拍后才完成解码时，不能覆盖画布实际显示的帧和框选身份。
+      if (drawTarget.current?.frame !== frame) return;
       decoded.current = { frame, image };
-      setImgReady((n) => n + 1);
+      drawTarget.current.draw();
     };
     image.src = frame.url;
     return () => { image.onload = null; };
@@ -277,7 +279,9 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     }
   }, [size.w, size.h, hasFrame, frameSource, sw, sh, dim, interactive]);
 
-  useEffect(draw, [draw, imgReady, rects, focus]);
+  // 解码期间可能调整视图。只向回调暴露已提交的帧与绘制函数，拖拽时仍由 draw 优先使用定格图。
+  useLayoutEffect(() => { drawTarget.current = { frame, draw }; }, [frame, draw]);
+  useEffect(draw, [draw, rects, focus]);
 
   const local = (e: { clientX: number; clientY: number }): Pt => {
     const b = wrap.current!.getBoundingClientRect();

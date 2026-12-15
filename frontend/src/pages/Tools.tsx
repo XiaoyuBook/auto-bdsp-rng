@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Commands, OcrRegion, PreviewFrame, Rect, ScriptFile } from '../contract/types';
 import { isStarter } from '../data/game';
-import { api, controllerOccupied, getState, navigate, openVirtualPad, setState, showRecordingPad, setUi, takeRecordedLines, toast, useStore, shallow } from '../store';
+import { api, controllerOccupied, getState, navigate, openVirtualPad, setState, showRecordingPad, setUi, takeRecordedLines, toast, usePreviewFrame, useStore, shallow } from '../store';
 import { I, Spinner } from '../ui/icons';
 import { Modal, Seed, Seg } from '../ui/common';
 import { VideoStage, type StageHandle } from '../ui/VideoStage';
@@ -338,7 +338,7 @@ export function ScriptPage() {
 
 // ════════════════ OCR ════════════════
 export function OcrPage() {
-  const frame = useStore((s) => s.frame);
+  const frame = usePreviewFrame();
   const connected = useStore((s) => s.connected);
   const video = useStore((s) => s.devices.video);
   const videoConnected = video.status === 'connected';

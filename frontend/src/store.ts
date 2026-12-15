@@ -1,5 +1,6 @@
 import { useSyncExternalStore, useRef, useCallback } from 'react';
 import { errorText } from './lib/frames';
+import { appendLog, LOG_LIMIT } from './lib/logs';
 import type {
   ActivitySnapshot, LogSettings, SearchSnapshot, PreflightResult, AcceptedCapture, LastSuccessfulSeed, CaptureLive, CaptureMode, CaptureResult, ControllerKeyboard, ControllerOutput, Preferences, UpdateStatus, Backend, BackendEvent, Candidate, Devices, FixAction, LogEntry, LoopMode, NamingResult, Phase, PreflightItem,
   HuntConfig, PreviewFrame, Progress, Rect, RoundSummary, ScriptRunState, SeedConfig, StartPoint, VideoState, StopReport, TaskKind, TemplateDraft, TimelineItem, VideoOverlay,
@@ -202,6 +203,7 @@ const initial: AppState = {
 type Listener = () => void;
 let state: AppState = initial;
 const listeners = new Set<Listener>();
+const frameListeners = new Set<Listener>();
 let backend: Backend | null = null;
 let tauriPadBackend: Backend | null = null;
 let toastId = 1;
@@ -218,12 +220,34 @@ export function getState() {
   return state;
 }
 export function setState(fn: (s: AppState) => Partial<AppState> | AppState) {
-  state = { ...state, ...fn(state) };
-  for (const l of listeners) l();
+  const previous = state;
+  const patch = fn(previous);
+  state = { ...previous, ...patch };
+  // 同步读和画布共用一次提交。只更新帧时跳过其他选择器，换源、清帧、会话重置仍按完整快照通知。
+  if (!Object.hasOwn(patch, 'frame') || Object.keys(patch).length !== 1) {
+    for (const l of listeners) l();
+  }
+  if (state.frame !== previous.frame) {
+    for (const l of frameListeners) l();
+  }
 }
 function subscribe(l: Listener) {
   listeners.add(l);
   return () => listeners.delete(l);
+}
+
+function subscribeFrame(listener: Listener) {
+  frameListeners.add(listener);
+  return () => frameListeners.delete(listener);
+}
+const readFrame = () => state.frame;
+const skipFrame = () => null;
+const skipSubscription = () => () => {};
+
+/** 读取当前预览帧。停用的监看栏返回空帧，重新启用时直接读取最新快照。 */
+export function usePreviewFrame(enabled = true) {
+  const read = enabled ? readFrame : skipFrame;
+  return useSyncExternalStore(enabled ? subscribeFrame : skipSubscription, read, read);
 }
 
 export function useStore<T>(sel: (s: AppState) => T, eq: (a: T, b: T) => boolean = Object.is): T {
@@ -640,7 +664,7 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
         recordedSeq: s.recordedSeq + 1, logSettings: undefined,
       };
     case 'log.reset':
-      return { logs: e.entries.slice(-10_000), unseenWarn: 0 };
+      return { logs: e.entries.slice(-LOG_LIMIT), unseenWarn: 0 };
     case 'hello':
       return { connected: true, sample: e.sample, version: e.version, runtimeError: e.runtimeError };
     case 'devices':
@@ -670,7 +694,7 @@ function reduce(s: AppState, e: BackendEvent): Partial<AppState> {
     case 'overlay':
       return { overlay: e.overlay };
     case 'log': {
-      const logs = [...(s.logs.length >= 10_000 ? s.logs.slice(-9_999) : s.logs), e.entry];
+      const logs = appendLog(s.logs, e.entry);
       const warn = e.entry.level === 'warn' || e.entry.level === 'error';
       return { logs, unseenWarn: warn && s.ui.modal !== 'log' ? s.unseenWarn + 1 : s.unseenWarn };
     }
