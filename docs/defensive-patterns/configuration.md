@@ -5,7 +5,7 @@
 ## CFG.1：写盘前用同一读取函数复核磁盘原件
 
 **适用**：新增或修改写 `automation/`、`ocr/` 下任何文件的入口；在准备与提交之间加入可能阻塞的步骤（接管设备、估算、等待工作线程）；给配置读取加缓存。
-**防止**：`X07`、`X50a`、`X50b`、`X50c`、`X57a`、`X57b`、`C02d`
+**防止**：`X07`、`X50a`、`X50b`、`X50c`、`X57a`、`X57b`、`C02d`、`X87`
 **评审时问**：
 - 写入前是否调用了该文件的读取函数（如 `saved_tid`、`saved_hunt`、`static_presets`），而不是只校验请求或页面缓存的草稿？
 - 读取是否按原始字节检查各层字段重名（`read_with_keys`），而不是先转成 `Value` 或映射再检查？
@@ -17,7 +17,7 @@
 
 **验证**：对每个写入口，把原件改成残缺 JSON、重复键、位置数组或错误类型，断言请求失败且原件逐字节不变。有阻塞步骤的，在准备之后、提交之前改坏原件。
 **依据**：R.2、R.3、`SPEC-9C`、`SPEC-22`
-**现有回归**：[`corrupt_tid_file_blocks_cached_drafts_but_readable_legacy_files_still_work`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`prepared_tid_preserves_damage_during_takeover`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`prepared_hunt_and_starter_configs_preserve_damage_during_takeover`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`invalid_documents_cannot_be_hidden_or_replaced_by_any_entry`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`restored_write_time_cannot_hide_replaced_sample_library`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)
+**现有回归**：[`corrupt_tid_file_blocks_cached_drafts_but_readable_legacy_files_still_work`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`prepared_tid_preserves_damage_during_takeover`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`prepared_hunt_and_starter_configs_preserve_damage_during_takeover`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`invalid_documents_cannot_be_hidden_or_replaced_by_any_entry`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`append_checked_revalidates_changed_original_before_commit`](../../crates/bdsp_config_store/src/delay_store.rs)、[`restored_write_time_cannot_hide_replaced_sample_library`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)
 
 ## CFG.2：所有可失败步骤成功之后才写盘，且只写一次
 

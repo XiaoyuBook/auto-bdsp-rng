@@ -463,6 +463,11 @@ impl DelayStore {
     }
 
     fn commit(&mut self, next: Document) -> Result<(), StoreError> {
+        // SPEC-9C：计算回执期间原件可能损坏。戳记变化时只复核原件，
+        // 保持回执与候选库一致，校验或发布失败时保留旧缓存和修订号。
+        if Self::stamp(&self.path)? != self.stamp {
+            Self::load(self.path.clone())?;
+        }
         atomic::write_json(&self.path, &next, false)?;
         // 替换已经完成，无法获取元数据时只标记下次重读，不把成功报告成失败。
         self.stamp = Self::stamp(&self.path).ok().flatten();
@@ -518,6 +523,60 @@ fn normalize_baseline(baseline: &mut LegacyBaseline) -> Result<(), StoreError> {
 #[cfg(test)]
 mod mutation_tests {
     use super::*;
+
+    #[test]
+    fn append_checked_revalidates_changed_original_before_commit() {
+        // SPEC-9C：回执计算期间原件可能被外部改写，首例保留单字节损坏反例。
+        for (replacement, valid) in [
+            (Some("{"), false),
+            (None, true),
+            (
+                Some(r#"{"version":1,"legacy_baselines":{},"modes":{},"modes":{}}"#),
+                false,
+            ),
+            (
+                Some(r#"{"version":2,"legacy_baselines":{},"modes":{}}"#),
+                false,
+            ),
+            (
+                Some(r#"{"version":1,"legacy_baselines":{},"modes":{}}"#),
+                true,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = DelayStore::open(dir.path()).unwrap();
+            store.append(487, "hunt", vec![104], None, false).unwrap();
+            let revision = store.revision();
+            let samples = store.mode_samples(487, "hunt").to_vec();
+            let result =
+                store.append_checked(487, "hunt", vec![106], None, false, |pending, sample| {
+                    if let Some(bytes) = replacement {
+                        std::fs::write(&pending.path, bytes)?;
+                    }
+                    Ok(sample.round_number)
+                });
+            if valid {
+                assert_eq!(result.unwrap(), 2);
+                assert_eq!(store.revision(), revision + 1);
+                let reopened = DelayStore::open(dir.path()).unwrap();
+                let saved = reopened.mode_samples(487, "hunt");
+                assert_eq!(saved, store.mode_samples(487, "hunt"));
+                assert_eq!(saved.len(), 2);
+                assert_eq!(saved[0], samples[0]);
+                assert_eq!(saved[1].candidates, [106]);
+            } else {
+                let bytes = std::fs::read(&store.path).unwrap();
+                assert_eq!(
+                    bytes,
+                    replacement.unwrap().as_bytes(),
+                    "提交结果 {result:?}"
+                );
+                assert!(result.unwrap_err().to_string().contains("备份原文件"));
+                assert_eq!(store.mode_samples(487, "hunt"), samples);
+                assert_eq!(store.revision(), revision);
+            }
+        }
+    }
 
     #[test]
     fn current_format_round_trip_preserves_samples_and_exclusions() {
