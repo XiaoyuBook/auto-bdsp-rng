@@ -2,7 +2,13 @@
 
 按可独立复现的行为编号。重复发现沿用同一行，重开时保留旧修复。日期均为 2026 年，取能查到的最早报告或失败版本。未记录玩家构建时用「未知」，不把审查版本当成玩家构建。条款数字指 [SPEC](BEHAVIOR_SPEC.md)，HW 数字指[实机操作单](HARDWARE_VALIDATION.md#behavior-hardware-checklist)。原版为 `archive/pyside6@5d926c9`，与规格引用的 `4aeb226` 同树。
 
-「迁」为迁移漏项，「旧」为既有实现缺陷，「回」为后续改动引入的回归，「测」为测试或验收工具问题。引入列只记有代码证据的版本，`≤` 表示至迟已存在。P0 为现场保护或核心结果错误，P1 为主要流程错误或数据损失，P2 为有替代路径的错误或明显延迟，P3 为操作不便。**离线关闭**须有实现与对应回归，硬件列独立结算。`待验` 表示历史修复已有证据、仍需在当前候选核对。`—` 表示无对应修复或不需设备。
+「迁」为迁移漏项，「旧」为既有实现缺陷，「回」为后续改动引入的回归，「测」为测试或验收工具问题。引入列只记有代码证据的版本，`≤` 表示至迟已存在。P0 为现场保护或核心结果错误，P1 为主要流程错误或数据损失，P2 为有替代路径的错误或明显延迟，P3 为操作不便。**离线关闭**须有实现与对应回归，硬件列独立结算。下次登记时用 `待验` 表示已有修复、仍需核对当前候选。`—` 表示无对应修复或不需设备。
+
+## 当前离线状态
+
+[稳定性专项验收](STABILITY_VALIDATION.md)按候选 `7a9f694` 核对。历史 190 项均已离线关闭，本次专项追查 225 项中 215 项离线关闭。共 415 项，405 项离线关闭，10 项 P2 暂缓。P0、P1 没有已确认且仍未关闭的条目。硬件列有编号的 320 项仍按实机操作单复测。
+
+有 9 项涉及 [X56d、i、j、k、l、m、n、o、p](#x56-自定义过帧脚本的兼容边界) 的自定义脚本误拒。临时可把单个无副作用的数字常量声明移至主流程入口，保留按键和条件。另一项是 [X77](STABILITY_VALIDATION.md#x77-同步搜索的去重内存)，双表全命中时去重集合占用随可达键数量增长。X74 已查明归档参考值回绕，游戏实际体型仍待确认。R02 等已撤回或不成立的结论见下文，不计入总数。
 
 ## 来源与版本
 
@@ -32,9 +38,9 @@
 |S06|S.6 / 26、27、9C / P2|7.5 秒、reverse.txt，跳转 OCR 再返回，卸载丢失本地表单及未保存标记|旧 ≤5ea1c8d|离线关闭 b9e8d75，`verify-hunt-draft.mjs` 编辑性格框后返回、同值校准、另存策略及放弃，`hunt-review.test.ts` 覆盖迟到回执|08、12|
 |S07|S.7 / LOCK、29 / P2|预留中无动作租约，录制只检查租约，能开始却无法归中停止|回 e54af4c 漏接预留门禁|离线关闭 b1a8aac，`automation_reservation_blocks_recording_even_in_action_gaps`、`ending_recording_during_automation_handoff_keeps_edges_without_second_neutral` 与三任务回放|05、13|
 |S08|B2.6 = S.8 / 03、19 / P3|高级区折叠，过场或逃跑脚本失效，补齐未展开或未传打开动作|旧 ≤5ea1c8d|离线关闭 a044d84，`hunt-review.test.ts` 折叠双入口与 `verify-hunt-script-fixes.mjs` 实测取消、重复、选择、保存|04|
-|B2-04|B2.4 / 09 / P2|显式 0–255 按字段存在启用双表，错误要求切换开关|回 5ea1c8d|待验 0c4774b `spec09_full_size_range_never_enables_body_filter_or_lead_switch`|07|
+|B2-04|B2.4 / 09 / P2|显式 0–255 按字段存在启用双表，错误要求切换开关|回 5ea1c8d|离线关闭 0c4774b `spec09_full_size_range_never_enables_body_filter_or_lead_switch`|07|
 |B2-07|B2.7 / 05、19 / P2|预览与生产对过帧空槽、录像、缺文件或逃跑空槽给出不同准入|旧 ≤5ea1c8d|离线关闭 52688f6、82905a3、3a02d60，`hunt-review.test.ts` 验三份过帧、录像、空逃跑和缺文件，复杂表达式提示桌面复核|—|
-|B2-08|B2.8 / 12、26 / P2|草苗龟自定义显示普通判词，界面误按托管开关选词|旧 ≤5ea1c8d|待验 62d3d17 `hunt-review.test.ts` 物种提示|08|
+|B2-08|B2.8 / 12、26 / P2|草苗龟自定义显示普通判词，界面误按托管开关选词|旧 ≤5ea1c8d|离线关闭 62d3d17 `hunt-review.test.ts` 物种提示|08|
 
 ### 本次专项新增
 
@@ -156,7 +162,7 @@ X 的首次复核日期为 12-14，跨日复核另注。无另注时基于 `8290
 |X56k|X 12-15 `8a040e7` → `9d8bf8f` / 05 / P2|a=0、b=1，四轮中先 a=b，按 a 置门为 1 或 0，再 b=a，循环外按门声明并按 A。长区间内的反馈、复合条件和多次改写未证明稳定|回 5ea1c8d，9d8bf8f 未覆盖|暂缓 未修复，9d8bf8f 隔离对照及 `spec05_leading_constant_keeps_the_action_inside_the_guard` 的替代写法见下|04|
 |X56l|X 12-15 独立复审 `2d2e2e7` / 05 / P2|四轮从 1 开始，先 `$g=$i`，再按 `$g==1` 声明并按 A。副本随计数器改写，当前只识别直接比较和等差增减，不能直接套用 X71|回 5ea1c8d，918e1af 未覆盖|暂缓 未修复，a3ffdda 的 `spec05_leading_constant_keeps_the_action_inside_the_guard` 验前移声明。复制前后的读数可能跨轮，不能一律将副本替换为当前计数器|04|
 |X56m|X 12-15 独立复审 `2d2e2e7` / 05 / P2|函数返回 0，`$v=(1 AND f()) OR 1` 后按 v 声明并按 A。即使结果必为真，预检仍保守处理含调用的复合表达式|回 5ea1c8d，f57080d 未覆盖|暂缓 未修复，a3ffdda 的 `spec05_leading_constant_keeps_the_action_inside_the_guard` 验前移声明。左侧调用仍会执行，不能折叠后跳过其写入和失败路径|04|
-|X56n|X 12-15 独立复审 `bdcebf9` / 05 / P2|g 初值 0，两轮开头按 g 声明并按 A，轮末置 1。仅加外层 IF 1 或单轮 FOR 就误拒。短循环按轮分析只处理顶层|回 5ea1c8d，9d8bf8f 未覆盖嵌套|暂缓 未修复，bdcebf9 四种形态的 16 个网关实跑和六版参数对照。a3ffdda 的 `spec05_leading_constant_keeps_the_action_inside_the_guard` 覆盖同类前移方法。须先证明外层不重入且不改变绑定|04|
+|X56n|X 12-15 独立复审 `bdcebf9` / 05 / P2|g 初值 0，两轮开头按 g 声明并按 A，轮末置 1。仅加外层 IF 1 或单轮 FOR 就误拒。短循环按轮分析只处理顶层|回 5ea1c8d，9d8bf8f 未覆盖嵌套|暂缓 未修复，bdcebf9 [四种形态的 16 个网关实跑和六版参数对照](STABILITY_VALIDATION.md#x56n-短循环包在必经的外层时被拒绝)。a3ffdda 的 `spec05_leading_constant_keeps_the_action_inside_the_guard` 覆盖同类前移方法。须先证明外层不重入且不改变绑定|04|
 |X56o|X 12-15 `2ca68ea` 后隔离整改 / 05 / P2|检查函数给共享计数加 1，外层包装始终返回 9。循环按包装结果小于 3 继续，退出后计数等于 1 才声明，原位脚本只按一次 A。预检不推算任意外层返回值|回 7777a3f，排除 X78e 后不再假定只调用一次|暂缓 未修复，7777a3f 的 `spec05_while_calls_must_compare_the_return_of_the_actual_writer` 和 `spec05_loop_advance_reaches_the_wire_after_gateway_admission` 验前移常量后按 A 37 ms。直接将包装函数当作透传会误放，见下|04|
 |X56p|X 12-15 `2ca68ea` 追加差分 / 05 / P2|计数从 0 开始，循环判断为 1 AND 检查结果小于 3，或在循环体写入 4。分别只有 3、5 能在退出后按一次 A。预检未证明复合短路或非等差反馈的终值|回 5ea1c8d，e00ab63 至 2ca68ea 仍拒绝|暂缓 未修复，7777a3f 的 `spec05_while_calls_do_not_leak_the_first_pass_through_other_paths` 验条件变动及前移，另实跑两例。随轮次改变的左值或其他写入可能跳过调用，见下|04|
 |X57a|X 12-15 独立预审 `beecd48` / 9C、32 / P1|`hunt.json` 先写残缺档案再写完整同名档案，改一次校准阈值就覆盖原件。转 JSON 值时合并了重复名称，条件、轮次和策略表也受影响|旧 4128979，46c3965 未覆盖|离线关闭 9ca2339，`invalid_documents_cannot_be_hidden_or_replaced_by_any_entry` 验根对象、转义后同名、条件数组与策略，以及校准、启动和样本操作逐字节拒写|12|
@@ -219,7 +225,7 @@ X 的首次复核日期为 12-14，跨日复核另注。无另注时基于 `8290
 |X76a|X 12-15 独立复审 `60991f7` / 06、20、LOCK / P1|出闪长按截图键时断流或持续 5 秒无新帧。原手柄在线，松键后异步归中延迟 2 ms，停机保护被同一任务占锁，0 次 HOME|旧 dd91719，录像中断先传播错误，跳过静默释放|离线关闭 420cd2f，`spec06_recording_loss_hands_the_neutral_controller_to_home_before_stopping` 走网关和 40 眨，核延迟 25 ms、录像中途与近结束断流、单次和三次 HOME 全时序、换代零补键。实时时钟以合成帧验证自然超时|05、08|
 |X76b|X 12-15 `60991f7` 相邻取消 / 20、LOCK / P2|录像按住 10 ms 时主动停止，已松键却因异步归中在途，停机报告仍为 inputsStopped=false|旧 dd91719，同 X76a 的提前返回|离线关闭 420cd2f，`spec06_recording_loss_hands_the_neutral_controller_to_home_before_stopping` 另核取消时松键一次、零 HOME、报告输入已停且解除预留，保留判闪结果|05、08|
 |X76c|X 12-15 `60991f7` 相邻接管 / 08、06、LOCK / P2|托管 390 接管后创建对话观察线程失败，额外异步归中在途，动作租约仍忙。同一任务不能立即接管停机保护|旧 0db179f，观察器创建错误在结算前返回|离线关闭 86f4add，`spec_lock_starter_observer_failure_returns_the_neutral_lease_before_stop` 注入创建失败，核原错误、只两次接管归中、零选球输入和立即再接管。未耗尽系统线程，未观察到实机故障|—|
-|X77|X 12-15 独立复审 `513bd68`，`2ca68ea` 复算 / 09、21 / P2|体型双表、两种队首都可执行且几乎全命中。上限 200 万，展示 20 万、缓存 3,178,320 键，去重集合仍含 3,999,771 个不同键|回 ecf4dd1，修复 20 万截断后对所有块统一去重。6a16251 的分块只限制检索缓存，X67 的跨拍修复保留原规则|暂缓 未修复，2ca68ea 的 `dense_window_sync_single_and_both_leads` 验首键与锁帧，独立计数及进程峰值另测。确认内存随可达键增长，未观察到耗尽。直接截断或清空会误计跨块同源候选，分区须再验去重、锁定时机和取消。先用所需的筛选条件，避免极宽全命中双表|07|
+|X77|X 12-15 独立复审 `513bd68`，`2ca68ea` 复算 / 09、21 / P2|体型双表、两种队首都可执行且几乎全命中。上限 200 万，展示 20 万、缓存 3,178,320 键，去重集合仍含 3,999,771 个不同键|回 ecf4dd1，修复 20 万截断后对所有块统一去重。6a16251 的分块只限制检索缓存，X67 的跨拍修复保留原规则|暂缓 未修复，2ca68ea 的 `dense_window_sync_single_and_both_leads` 验首键与锁帧，独立计数及[进程峰值](STABILITY_VALIDATION.md#x77-同步搜索的去重内存)另测。确认内存随可达键增长，未观察到耗尽。直接截断或清空会误计跨块同源候选，分区须再验去重、锁定时机和取消。先用所需的筛选条件，避免极宽全命中双表|07|
 |X78a|X 12-15 第二轮独立复审 `2ca68ea` / 05、09 / P1|计数从 0 开始，检查函数自增并返回。`WHILE 检查()<2` 后仅计数等于 1 时声明。把首次写入当终值，491 锁 295、Delay 258，已发 ZL、三次 L、B 才报未赋值。切换与瞬移同源|回 f57080d，76a165d 拒绝|离线关闭 7777a3f，`spec05_while_calls_block_a_skipped_assignment_before_the_first_seed_key`、`spec09_called_input_guards_are_rejected_before_the_seed_script`、`spec05_while_calls_do_not_leak_the_first_pass_through_other_paths` 验必选和已选、保留脚本、三参数拦截、两种队首与关闭同步、间接调用及零报文|04、07|
 |X78b|X 12-15 独立复审 `2ca68ea` 相邻输入 / 05 / P1|先声明再按 A，随后与 X78a 相同循环，计数等于 2 时再次声明。原先忽略条件调用或只看首次，未识别只读参数重复写入|回 9222669，e00ab63 拒绝，f57080d 仍误放|离线关闭 7777a3f，`spec05_while_calls_include_the_exit_test_before_the_guarded_input`、`rejects_invalid_advance_before_any_controller_input` 核实际重复赋值失败和启动零报文|04|
 |X78c|X 12-15 独立复审 `2ca68ea` 反向对照 / 05、09 / P2|不预先声明，退出值为 2 或 3 时恰好写一次。早期只认文件头，后续追踪仍未算最后一次检查|回 5ea1c8d，f57080d 仍误拒|离线关闭 7777a3f，`spec05_while_calls_include_the_exit_test_before_the_guarded_input`、`spec05_loop_advance_reaches_the_wire_after_gateway_admission`、`sync_injection_requires_real_main_script_initializers` 验等差增减、正反边界、按 A 37 ms 后归中及切换与瞬移|04、07|
@@ -284,7 +290,7 @@ X 的首次复核日期为 12-14，跨日复核另注。无另注时基于 `8290
 
 `bdcebf9` 首轮独立验收另测 31,936 组。单层、嵌套定长循环分别误拒 536、1,450 组，单次和两次调用短路分别误拒 0、1,272 组。未见误放。双调用组全部被拒，不能据此证明此类条件可安全放宽。归档解释器按 37 注入，3,258 份误拒脚本的原位与常量前移版都只按一次 A 37 ms。X56d/i/j/k/l/m 和新增的 X56n 另用生产网关核过首键、时间与归中。X56n 在顶层两轮可以执行，外层必经时也应只在第二轮执行一次。直接取消嵌套判断会影响外层可重复进入、跳过或改变变量作用域的脚本，也可能增加逐层展开成本。须保留内层一轮和三轮分别未写与重复写入的反例。其他复杂门值、函数返回和调用顺序的变体沿用对应编号，不按样本数重复记账。
 
-`2ca68ea` 第二轮复审后追加 24,640 组条件调用样本，比较预检和实际赋值，含未写、唯一写与重复写。其中 2,240 组是 `NOT` 先产生布尔值再与整数比较的类型错误。修前误放 1,064 组，含上述类型错误 560 组。`7777a3f` 后这批未见误放。实际完成且写入的 11,200 组里，准入从 3,808 降为 1,092，保守拒绝从 7,392 增至 10,108。此批特意组合了循环体改写、两层调用、短路、跳转与外层重复执行，包含数字声明在前或在后的情况，只比较 Rust。简单等差类 24 组另测，修后准入 6 组，零误拒和误放。两批不能相加。
+`2ca68ea` 第二轮复审后追加 24,640 组条件调用样本，比较预检和实际赋值，含未写、唯一写与重复写。其中 2,240 组是 `NOT` 先产生布尔值再与整数比较的类型错误。修前误放 1,064 组，含上述类型错误 560 组。`7777a3f` 后这批未见误放。实际完成且写入的 11,200 组里，准入从 3,808 降为 1,092，保守拒绝从 7,392 增至 10,108。此批特意组合了循环体改写、两层调用、短路、跳转与外层重复执行，包含数字声明在前或在后的情况，只比较 Rust。简单等差类 24 组另测，修后准入 6 组，零误拒和误放。两批不能相加。另将单声明样本的改前改后及[原版按键逐份对照](STABILITY_VALIDATION.md#x56op-的实际影响)，原本可执行且曾获准的 280 个构造组合现需调整声明位置。
 
 X56o、p 的三例均先在归档解释器原位和只前移一个常量声明后注入 37，各实际按一次 A 37 ms。原位在新网关预检拒绝，启动被拦且零报文。前移后同一金样锁定 295，Delay 258，均按一次 A 37 ms 后归中。X56o 在 `2ca68ea` 曾可用。包装结果并不一定等于实参，未知调用不能凭一次成功假设每轮终值。X56p 两例从 `e00ab63` 起的五份历史副本均拒绝。不能把复杂表达式或带副作用的声明直接移到入口。
 
@@ -294,11 +300,11 @@ X56o、p 的三例均先在归档解释器原位和只前移一个常量声明�
 
 |编号|来源 / SPEC / 级别|最小输入及根因|引入|状态、修复和回归|HW|
 |---|---|---|---|---|---|
-|R01|R.1 / 03、10 / P2|20 眨失败后原地 40 眨成功，旧校正标志遮住线性时钟。玩家指出实际很难测成|旧 ≤3500c62|待验 82905a3 `noisy_correction_is_required_again_after_successful_rescue`|04|
-|R03|R.3 / 05 / P1|上限 60、等待 50，空槽放行远目标。按批注要求等待覆盖上限|旧 ≤3500c62|待验 82905a3 `missing_advance_requires_wait_covering_the_whole_search`，特殊分支见 S03a/b|04|
-|R04|R.4 / 22 / P1|已有 TID 后提交空对象，反序列化补默认覆盖目标池|旧 e9cba5a|待验 82905a3 `tid_drafts_cannot_reset_saved_targets_or_scripts`，完整请求另见 S02|09|
-|R05|R.5 / 9C / P1|磁盘 correction 仅 maxAdv，无关 Delay 编辑把缺项永久补成默认|旧 ≤3500c62|待验 82905a3 `partial_disk_correction_blocks_even_an_unrelated_delay_edit`|12|
-|R06|R.6 / 09 / P2|首轮摘要前 387、390 同模式广播共用一个估算，丢 387 的新值|旧 ≤3500c62|待验 82905a3 `hunt-review.test.ts` 首轮乱序|07|
+|R01|R.1 / 03、10 / P2|20 眨失败后原地 40 眨成功，旧校正标志遮住线性时钟。玩家指出实际很难测成|旧 ≤3500c62|离线关闭 82905a3 `noisy_correction_is_required_again_after_successful_rescue`|04|
+|R03|R.3 / 05 / P1|上限 60、等待 50，空槽放行远目标。按批注要求等待覆盖上限|旧 ≤3500c62|离线关闭 82905a3 `missing_advance_requires_wait_covering_the_whole_search`，特殊分支见 S03a/b|04|
+|R04|R.4 / 22 / P1|已有 TID 后提交空对象，反序列化补默认覆盖目标池|旧 e9cba5a|离线关闭 82905a3 `tid_drafts_cannot_reset_saved_targets_or_scripts`，完整请求另见 S02|09|
+|R05|R.5 / 9C / P1|磁盘 correction 仅 maxAdv，无关 Delay 编辑把缺项永久补成默认|旧 ≤3500c62|离线关闭 82905a3 `partial_disk_correction_blocks_even_an_unrelated_delay_edit`|12|
+|R06|R.6 / 09 / P2|首轮摘要前 387、390 同模式广播共用一个估算，丢 387 的新值|旧 ≤3500c62|离线关闭 82905a3 `hunt-review.test.ts` 首轮乱序|07|
 
 以下决定不计入缺陷总数。
 
@@ -313,28 +319,28 @@ X56o、p 的三例均先在归档解释器原位和只前移一个常量声明�
 
 |编号|来源 / SPEC / 级别|最小输入及根因|引入|状态、修复和回归|HW|
 |---|---|---|---|---|---|
-|C02a|C.2 / 9C / P1|专属槽写 483，归一化先过滤，读取成功却变空表|旧 ≤d722c15|待验 e9a0a0a、7fe9db4，`spec_9c_rejects_unsupported_starter_species_without_filtering_or_rewrite` 枚举 0–494 和 u32 最大值，保留原件|12|
-|C02b|C.2 / 9C / P1|样本库版本 2，阈值 4 改 7.5 秒。校验库之前已落盘，报错仍改了配置|旧 ≤d722c15|待验 e9a0a0a、556d07a，`invalid_documents_cannot_be_hidden_or_replaced_by_any_entry` 覆盖 14 种坏文件与 8 个入口，`denied_atomic_replace_preserves_cached_and_persisted_values` 另验系统拒写|12|
-|C02c|C.2 / 9C / P1|顶层 `delay.window=0`，387 普通策略有效，解析回填遮住非法原值|旧 ≤d722c15|待验 556d07a、06697c4，`invalid_documents_cannot_be_hidden_or_replaced_by_any_entry` 的 shadow、ordinary、invalid_strategy 分支|12|
-|C02d|C.2 / 9C / P1|缓存预热后以等长坏库换件并还原修改时间，长度和时间都命中，仍允许保存|旧 ≤556d07a|待验 06697c4，`restored_write_time_cannot_hide_replaced_sample_library` 复读并拒写|12|
-|C02e|C.2 / 9C / P2|请求 483 托管或 494 普通样本，查询前未验物种与模式，返回貌似有效的空页|旧 ≤556d07a|待验 06697c4，`invalid_buckets_do_not_return_a_plausible_empty_page` 验四种非法桶|—|
-|C02f|C.2 / 9C / P1|全量配置混传单项更新，或同一普通槽批量写 74 和 77。请求未先检查互斥与重复|旧 ≤d722c15|待验 556d07a、06697c4，`mixed_or_invalid_requests_are_atomic_even_after_cache_warmup` 逐次比对磁盘原件|—|
-|C02g|C.2 / 9C / P1|保存无关配置时重建已知字段，嵌套扩展丢失|旧 ≤556d07a|待验 06697c4，`unrelated_edits_preserve_nested_extensions` 检查修改及重读|—|
-|C03a|C.3 / 08、9C / P1|387 普通 72，托管只改阈值，再改普通为 74。把回退 72 固化为专属策略|旧 ≤d722c15|待验 e9a0a0a、556d07a，`threshold_edit_must_follow_72_then_74_across_restarts_and_stale_windows` 三物种重启后均得 74|06|
-|C03b|C.3 / 08、9C / P1|草稿含陈旧专属 72，显式更新为空，保存时仍从回显表导入专属槽|旧 ≤556d07a|待验 06697c4，`empty_update_lists_never_import_stale_starter_readback` 覆盖两种空列表，普通空槽另见 D02|06|
-|C03c|C.3 / 08 / P1|托管 fixed 78 保存成功，启动才因 200 帧窗口拒绝。保存未复用可达性校验|旧 ≤d722c15|待验 38cc64f、556d07a，`fixed_and_measured_delays_use_the_actual_200_frame_window` 覆盖 0、1、66、77、78 及 u32 最大值|06|
-|C03d|C.3 / 08 / P1|真实样本 77，客户端回传 `nextEstimate=999`。托管更新误信回显，合法策略被拒|回 38cc64f|待验 556d07a、06697c4，`fixed_and_measured_delays_use_the_actual_200_frame_window` 核对单项、混合批量、回执、重读和预检|06|
-|C03e|C.3 / 19、9C / P1|反查期间配置损坏，返回失败，样本却从 1 增至 2。追加先于可失败步骤|旧 ≤556d07a|待验 88bc75f，`corrupt_config_during_reverse_does_not_append_a_failed_round`|10|
-|C03f|C.3 / 09、9C / P1|在托管弹窗划除第 1 轮，请求漏传当前模式，可能改动同物种普通样本|旧 ≤d722c15|待验 872ce70，`hunt-review.test.ts` 划除轮号与模式，`baseline_exclusions_and_species_clear_only_affect_future_rounds` 复核冻结值和基线|06|
-|C03g|C.3 / 09 / P2|托管样本 72 已划除，发布估算时错取普通 100，托管应为 66|旧 ≤556d07a|待验 88bc75f、06697c4，`delay_events_follow_the_edited_species_and_bucket` 检查通知物种和模式|07|
-|C03h|C.3 / 09 / P2|运行卡托管 71 被同物种普通 75 覆盖，事件未按运行上下文筛选|旧 ≤d722c15|待验 a7c1b9e、748ebb9，`hunt-review.test.ts` 下轮估算只接收当前物种和模式|07|
-|C03i|C.3 / 09 / P2|新任务冻结 73，重连重放上一任务 71，缓存跨任务保留|旧 ≤d722c15|待验 748ebb9，`reconnect_only_replays_estimates_from_this_run_after_the_frozen_round`，同任务跨轮见 D04|07|
-|C04a|C.4 / LOCK、9C / P1|启动时设备被占用。React 先保存再启动，锁失败也改变原配置|旧 ≤d722c15|待验 556d07a、e99bf8f、88bc75f，`hunt-review.test.ts` 启动仅一次提交，`managed_starter_freezes_the_applied_threshold_on_launch` 验拒绝后重启|05、08|
-|C04b|C.4 / 26、9C / P1|启动接受草稿后回执配置为空，界面已改读 started.config，网关仍只返回 runId|回 e99bf8f|待验 88bc75f，`managed_starter_freezes_the_applied_threshold_on_launch` 对照返回的 runId、配置与实际任务|08|
-|C04c|C.4 / 01、08 / P1|托管从直接捕获启动，首轮无重开脚本，预检错误地要求重开槽|回 C.4 中间版，提交未知|待验 88bc75f，`starter_preflight_distinguishes_77_from_78_and_rejects_bad_filters` 先验证仅有反查脚本时可启动|01、06|
-|C04d|C.4 / 12、26 / P0|自定义脚本选御三家，配方集成错取 10×4 判定框，可能错判战斗提示|回 38cc64f|待验 556d07a、88bc75f，`custom_starter_task_judges_using_the_applied_calibration_threshold` 验 23×11 自定义框与 6×5 默认框|08|
-|C04e|C.4 / 08、12 / P0|托管启动后把判闪阈值改为 0，后续冻结未复核必需判闪条件|旧 ≤88bc75f|待验 241720a，`next_round_cannot_disable_judgment_required_at_launch`|08|
-|C04f|C.4 / 12、19 / P0|逃跑续搜时把判闪阈值改为 0，下一轮仍重开，直至第 5 轮捕获耗尽|旧 ≤88bc75f|待验 241720a，`escape_stops_before_restarting_with_zero_threshold` 在第 2 轮报脚本错误，未重开|08、10|
+|C02a|C.2 / 9C / P1|专属槽写 483，归一化先过滤，读取成功却变空表|旧 ≤d722c15|离线关闭 e9a0a0a、7fe9db4，`spec_9c_rejects_unsupported_starter_species_without_filtering_or_rewrite` 枚举 0–494 和 u32 最大值，保留原件|12|
+|C02b|C.2 / 9C / P1|样本库版本 2，阈值 4 改 7.5 秒。校验库之前已落盘，报错仍改了配置|旧 ≤d722c15|离线关闭 e9a0a0a、556d07a，`invalid_documents_cannot_be_hidden_or_replaced_by_any_entry` 覆盖 14 种坏文件与 8 个入口，`denied_atomic_replace_preserves_cached_and_persisted_values` 另验系统拒写|12|
+|C02c|C.2 / 9C / P1|顶层 `delay.window=0`，387 普通策略有效，解析回填遮住非法原值|旧 ≤d722c15|离线关闭 556d07a、06697c4，`invalid_documents_cannot_be_hidden_or_replaced_by_any_entry` 的 shadow、ordinary、invalid_strategy 分支|12|
+|C02d|C.2 / 9C / P1|缓存预热后以等长坏库换件并还原修改时间，长度和时间都命中，仍允许保存|旧 ≤556d07a|离线关闭 06697c4，`restored_write_time_cannot_hide_replaced_sample_library` 复读并拒写|12|
+|C02e|C.2 / 9C / P2|请求 483 托管或 494 普通样本，查询前未验物种与模式，返回貌似有效的空页|旧 ≤556d07a|离线关闭 06697c4，`invalid_buckets_do_not_return_a_plausible_empty_page` 验四种非法桶|—|
+|C02f|C.2 / 9C / P1|全量配置混传单项更新，或同一普通槽批量写 74 和 77。请求未先检查互斥与重复|旧 ≤d722c15|离线关闭 556d07a、06697c4，`mixed_or_invalid_requests_are_atomic_even_after_cache_warmup` 逐次比对磁盘原件|—|
+|C02g|C.2 / 9C / P1|保存无关配置时重建已知字段，嵌套扩展丢失|旧 ≤556d07a|离线关闭 06697c4，`unrelated_edits_preserve_nested_extensions` 检查修改及重读|—|
+|C03a|C.3 / 08、9C / P1|387 普通 72，托管只改阈值，再改普通为 74。把回退 72 固化为专属策略|旧 ≤d722c15|离线关闭 e9a0a0a、556d07a，`threshold_edit_must_follow_72_then_74_across_restarts_and_stale_windows` 三物种重启后均得 74|06|
+|C03b|C.3 / 08、9C / P1|草稿含陈旧专属 72，显式更新为空，保存时仍从回显表导入专属槽|旧 ≤556d07a|离线关闭 06697c4，`empty_update_lists_never_import_stale_starter_readback` 覆盖两种空列表，普通空槽另见 D02|06|
+|C03c|C.3 / 08 / P1|托管 fixed 78 保存成功，启动才因 200 帧窗口拒绝。保存未复用可达性校验|旧 ≤d722c15|离线关闭 38cc64f、556d07a，`fixed_and_measured_delays_use_the_actual_200_frame_window` 覆盖 0、1、66、77、78 及 u32 最大值|06|
+|C03d|C.3 / 08 / P1|真实样本 77，客户端回传 `nextEstimate=999`。托管更新误信回显，合法策略被拒|回 38cc64f|离线关闭 556d07a、06697c4，`fixed_and_measured_delays_use_the_actual_200_frame_window` 核对单项、混合批量、回执、重读和预检|06|
+|C03e|C.3 / 19、9C / P1|反查期间配置损坏，返回失败，样本却从 1 增至 2。追加先于可失败步骤|旧 ≤556d07a|离线关闭 88bc75f，`corrupt_config_during_reverse_does_not_append_a_failed_round`|10|
+|C03f|C.3 / 09、9C / P1|在托管弹窗划除第 1 轮，请求漏传当前模式，可能改动同物种普通样本|旧 ≤d722c15|离线关闭 872ce70，`hunt-review.test.ts` 划除轮号与模式，556d07a 的 `baseline_exclusions_and_species_clear_only_affect_future_rounds` 复核冻结值和基线|06|
+|C03g|C.3 / 09 / P2|托管样本 72 已划除，发布估算时错取普通 100，托管应为 66|旧 ≤556d07a|离线关闭 88bc75f、06697c4，`delay_events_follow_the_edited_species_and_bucket` 检查通知物种和模式|07|
+|C03h|C.3 / 09 / P2|运行卡托管 71 被同物种普通 75 覆盖，事件未按运行上下文筛选|旧 ≤d722c15|离线关闭 a7c1b9e、748ebb9，`hunt-review.test.ts` 下轮估算只接收当前物种和模式|07|
+|C03i|C.3 / 09 / P2|新任务冻结 73，重连重放上一任务 71，缓存跨任务保留|旧 ≤d722c15|离线关闭 748ebb9，`reconnect_only_replays_estimates_from_this_run_after_the_frozen_round`，同任务跨轮见 D04|07|
+|C04a|C.4 / LOCK、9C / P1|启动时设备被占用。React 先保存再启动，锁失败也改变原配置|旧 ≤d722c15|离线关闭 556d07a、e99bf8f、88bc75f，`hunt-review.test.ts` 启动仅一次提交，`managed_starter_freezes_the_applied_threshold_on_launch` 验拒绝后重启|05、08|
+|C04b|C.4 / 26、9C / P1|启动接受草稿后回执配置为空，界面已改读 started.config，网关仍只返回 runId|回 e99bf8f|离线关闭 88bc75f，`managed_starter_freezes_the_applied_threshold_on_launch` 对照返回的 runId、配置与实际任务|08|
+|C04c|C.4 / 01、08 / P1|托管从直接捕获启动，首轮无重开脚本，预检错误地要求重开槽|回 C.4 中间版，提交未知|离线关闭 88bc75f，`starter_preflight_distinguishes_77_from_78_and_rejects_bad_filters` 先验证仅有反查脚本时可启动|01、06|
+|C04d|C.4 / 12、26 / P0|自定义脚本选御三家，配方集成错取 10×4 判定框，可能错判战斗提示|回 38cc64f|离线关闭 556d07a、88bc75f，`custom_starter_task_judges_using_the_applied_calibration_threshold` 验 23×11 自定义框与 6×5 默认框|08|
+|C04e|C.4 / 08、12 / P0|托管启动后把判闪阈值改为 0，后续冻结未复核必需判闪条件|旧 ≤88bc75f|离线关闭 241720a，`next_round_cannot_disable_judgment_required_at_launch`|08|
+|C04f|C.4 / 12、19 / P0|逃跑续搜时把判闪阈值改为 0，下一轮仍重开，直至第 5 轮捕获耗尽|旧 ≤88bc75f|离线关闭 241720a，`escape_stops_before_restarting_with_zero_threshold` 在第 2 轮报脚本错误，未重开|08、10|
 
 ## 第三轮性能、回放与构建
 
@@ -342,35 +348,35 @@ X56o、p 的三例均先在归档解释器原位和只前移一个常量声明�
 
 |编号|来源 / SPEC / 级别|最小输入及根因|引入|状态、修复和回归|HW|
 |---|---|---|---|---|---|
-|C05a|C.5 / 09 / P2|Last 空库，差分参考返回 None，漏用基准 100|测 d6faf23|待验 f870719、b4c0604，`oracle_last_empty`|—|
-|C05b|C.5 / 09 / P2|Rolling 全部划除，参考把无有效轮当成无结果，应回退 100|测 d6faf23|待验 f870719、b4c0604，`oracle_rolling_excluded`|—|
-|C05c|C.5 / 09 / P2|Dense 在 u64 上界平局，参考使用饱和乘加，结果比最大值小 2|测 d6faf23|待验 f870719、b4c0604，`oracle_dense_tie` 与 `legacy_fallback_and_dense_u64_extremes_are_replayed_exactly`|—|
-|C05d|C.5 / 09 / P2|首轮只取 Fixed、Last 或最近 5 轮，适配层仍复制全部历史候选与时间文本。10 万轮 Fixed 申请 9,201,219 B|回 2506fec|待验 b4c0604，`history_outside_the_window_and_ignored_candidates_allocate_nothing`，`release_first_round_cost` 同输入 Fixed、Last 各 1,219 B，Mean 2,355 B|—|
-|C06a|C.6 / 01 / P2|消费者迟读首轮快照，全局计数已包含第二轮缩放 OCR，误判首轮多执行一次|测 ≤38cc64f|待验 56e6b77，`zoom_is_checked_only_before_starting_a_seed_script` 按任务、轮次和串口边界断言|—|
-|C06b|C.6 / 03 / P2|回放用读钟次数推进虚拟时间，等待尚未开始便放行，偶发收不到 A|测 ≤38cc64f|待验 56e6b77，`transition_correction_waits_for_the_frozen_clock` 按等待与按下、释放回执推进|—|
-|C06c|C.6 / LOCK / P2|TID 接管后依靠观察时序取消，运行状态与终态错位，历史仅 7/8 通过|测 ≤d722c15|待验 309a23d，`tid_takeover_keeps_keyboard_in_standby_after_cancel` 等实际阶段与终态|—|
-|C06d|C.6 / 18、32 / P2|档案冻结回放冷启动时第十眨 L 尚未完成就送下一帧，随后超时|测 ≤d722c15|待验 e849d58，`hunt_search_uses_the_trainer_profile_frozen_at_admission` 等叠加及保活回执|—|
-|C07a|C.7 / 样例 / P2|动态加载后重复挂卸，effect 未接收异步返回的清理函数，订阅和录制定时器残留|旧 ≤d722c15|待验 d095651、e70f656、6e5e484，`sample-lifecycle.test.ts` 和 `shots.mjs` 验加载前卸载、旧回调与 StrictMode 两次挂卸|—|
-|C07b|C.7 / 样例 / P2|静态候选上限 64 条，无法走查单页 200 条之后的定位和完整导出|测 ≤d722c15|待验 d095651、6e5e484，`shots.mjs` 验 512 条跨三页、末项定位与 CSV 行数|—|
-|C07c|C.7 / 样例 / P2|浏览器演示仍计算 Delay，静态回放与生产计算混在一起，无法固定输入事件|测 ≤d722c15|待验 6e5e484，`shots.mjs`、`verify-r2.mjs` 核对固定场景，策略另按 C05 复核|—|
-|C07d|C.7 / 走查 / P3|旧走查查找「星或方」和 `framing-title` 超时，定位条件与界面脱节|测 ≤d722c15|待验 d095651、6e5e484，`shots.mjs`、`verify-r2.mjs` 走查实际入口|—|
-|C07e|C.7 / 15 / P2|画布未聚焦即拖框，编辑尚未结束便读回范围|测 ≤6e5e484|待验 924f15e，`framing-check.test.mjs` 检查静帧与当前眼睛放大范围，`verify-r2.mjs` 等待聚焦和编辑结束|—|
-|C07f|C.7 / 15 / P2|模板匹配结果错误仍通过走查，断言漏验阈值和稳定性|测 ≤6e5e484|待验 924f15e，`framing-check.test.mjs` 只接受 0.80 且匹配稳定|—|
-|C08a|C.8 / 构建 / P2|npm 吞掉 `--dev`，开发后再构建实际未准备开发样例|测 ≤d722c15|待验 d095651、36fd552，`verify-build-order.mjs` 直接运行复制脚本，先核对两份样例字节|—|
-|C08b|C.8 / 构建 / P2|正式目录根级 `sample/` 或非入口 JS 含开发内容，原检查漏报|测 ≤d722c15|待验 36fd552，`assets.test.mjs` 验根级、嵌套路径及所有脚本分块|—|
-|C08c|C.8 / 构建 / P1|`public/sample` 已有用户探针，资源准备按整目录清理导致丢失|回 533829b|待验 36fd552，`assets.test.mjs` 核对已有文件全部保留|—|
-|C08d|C.8 / 构建 / P1|开发目录放同名图标，生产包采用开发副本，构建顺序改变产物|旧 ≤36fd552|待验 6ef06f0，`verify-build-order.mjs` 对照仓库正式资源及四种构建顺序|—|
-|C09|C.9 / 27 / P2|OCR 已持有图像，转 RGB 前仍再次复制 RGBA。八张 1080p 图像准备中位数 37.146 ms|旧 ≤45b7dec|待验 e50635f、9f5f30e、246da8c，`owned_ocr_submission_preserves_reading_and_measures_copy_savings` 同输入 20.926 ms，`real_onnx_inference` 另验模型读数|12|
+|C05a|C.5 / 09 / P2|Last 空库，差分参考返回 None，漏用基准 100|测 d6faf23|离线关闭 f870719、b4c0604，`oracle_last_empty`|—|
+|C05b|C.5 / 09 / P2|Rolling 全部划除，参考把无有效轮当成无结果，应回退 100|测 d6faf23|离线关闭 f870719、b4c0604，`oracle_rolling_excluded`|—|
+|C05c|C.5 / 09 / P2|Dense 在 u64 上界平局，参考使用饱和乘加，结果比最大值小 2|测 d6faf23|离线关闭 f870719、b4c0604，`oracle_dense_tie` 与 `legacy_fallback_and_dense_u64_extremes_are_replayed_exactly`|—|
+|C05d|C.5 / 09 / P2|首轮只取 Fixed、Last 或最近 5 轮，适配层仍复制全部历史候选与时间文本。10 万轮 Fixed 申请 9,201,219 B|回 2506fec|离线关闭 b4c0604，`history_outside_the_window_and_ignored_candidates_allocate_nothing`，`release_first_round_cost` 同输入 Fixed、Last 各 1,219 B，Mean 2,355 B|—|
+|C06a|C.6 / 01 / P2|消费者迟读首轮快照，全局计数已包含第二轮缩放 OCR，误判首轮多执行一次|测 ≤38cc64f|离线关闭 56e6b77，`zoom_is_checked_only_before_starting_a_seed_script` 按任务、轮次和串口边界断言|—|
+|C06b|C.6 / 03 / P2|回放用读钟次数推进虚拟时间，等待尚未开始便放行，偶发收不到 A|测 ≤38cc64f|离线关闭 56e6b77，`transition_correction_waits_for_the_frozen_clock` 按等待与按下、释放回执推进|—|
+|C06c|C.6 / LOCK / P2|TID 接管后依靠观察时序取消，运行状态与终态错位，历史仅 7/8 通过|测 ≤d722c15|离线关闭 309a23d，`tid_takeover_keeps_keyboard_in_standby_after_cancel` 等实际阶段与终态|—|
+|C06d|C.6 / 18、32 / P2|档案冻结回放冷启动时第十眨 L 尚未完成就送下一帧，随后超时|测 ≤d722c15|离线关闭 e849d58，`hunt_search_uses_the_trainer_profile_frozen_at_admission` 等叠加及保活回执|—|
+|C07a|C.7 / 样例 / P2|动态加载后重复挂卸，effect 未接收异步返回的清理函数，订阅和录制定时器残留|旧 ≤d722c15|离线关闭 d095651、e70f656、6e5e484，`sample-lifecycle.test.ts` 和 `shots.mjs` 验加载前卸载、旧回调与 StrictMode 两次挂卸|—|
+|C07b|C.7 / 样例 / P2|静态候选上限 64 条，无法走查单页 200 条之后的定位和完整导出|测 ≤d722c15|离线关闭 d095651、6e5e484，`shots.mjs` 验 512 条跨三页、末项定位与 CSV 行数|—|
+|C07c|C.7 / 样例 / P2|浏览器演示仍计算 Delay，静态回放与生产计算混在一起，无法固定输入事件|测 ≤d722c15|离线关闭 6e5e484，`shots.mjs`、`verify-r2.mjs` 核对固定场景，策略另按 C05 复核|—|
+|C07d|C.7 / 走查 / P3|旧走查查找「星或方」和 `framing-title` 超时，定位条件与界面脱节|测 ≤d722c15|离线关闭 d095651、6e5e484，`shots.mjs`、`verify-r2.mjs` 走查实际入口|—|
+|C07e|C.7 / 15 / P2|画布未聚焦即拖框，编辑尚未结束便读回范围|测 ≤6e5e484|离线关闭 924f15e，`framing-check.test.mjs` 检查静帧与当前眼睛放大范围，`verify-r2.mjs` 等待聚焦和编辑结束|—|
+|C07f|C.7 / 15 / P2|模板匹配结果错误仍通过走查，断言漏验阈值和稳定性|测 ≤6e5e484|离线关闭 924f15e，`framing-check.test.mjs` 只接受 0.80 且匹配稳定|—|
+|C08a|C.8 / 构建 / P2|npm 吞掉 `--dev`，开发后再构建实际未准备开发样例|测 ≤d722c15|离线关闭 d095651、36fd552，`verify-build-order.mjs` 直接运行复制脚本，先核对两份样例字节|—|
+|C08b|C.8 / 构建 / P2|正式目录根级 `sample/` 或非入口 JS 含开发内容，原检查漏报|测 ≤d722c15|离线关闭 36fd552，`assets.test.mjs` 验根级、嵌套路径及所有脚本分块|—|
+|C08c|C.8 / 构建 / P1|`public/sample` 已有用户探针，资源准备按整目录清理导致丢失|回 533829b|离线关闭 36fd552，`assets.test.mjs` 核对已有文件全部保留|—|
+|C08d|C.8 / 构建 / P1|开发目录放同名图标，生产包采用开发副本，构建顺序改变产物|旧 ≤36fd552|离线关闭 6ef06f0，`verify-build-order.mjs` 对照仓库正式资源及四种构建顺序|—|
+|C09|C.9 / 27 / P2|OCR 已持有图像，转 RGB 前仍再次复制 RGBA。八张 1080p 图像准备中位数 37.146 ms|旧 ≤45b7dec|离线关闭 e50635f、9f5f30e、246da8c，`owned_ocr_submission_preserves_reading_and_measures_copy_savings` 同输入 20.926 ms，`real_onnx_inference` 另验模型读数|12|
 
 ## 第四轮专项
 
 |编号|来源 / SPEC / 级别|最小输入及根因|引入|状态、修复和回归|HW|
 |---|---|---|---|---|---|
-|D01|D.01 / 9C、32 / P1|已有 493、SP、444/555、7.5 秒、`p.ecs`，提交空 config 和空更新，反序列化补默认覆盖玩家设置|旧 ≤eb4f763|待验 bebad96，`empty_or_truncated_full_requests_cannot_reset_saved_player_settings` 逐一缺失 13 个字段及 48 组组合，三入口校验原件|07、12|
-|D02|D.02 / 08、9C / P1|387 两槽空，托管 66。草稿带普通 100，空 `delayUpdates` 只改阈值，普通空槽被填，重启后托管变 100|旧 ≤eb4f763|待验 8f8ff80，`explicit_update_lists_never_turn_stale_draft_delays_into_slots` 验五种目标和旧调用首次填写|06|
-|D03|D.03 / 08、9C / P1|当前托管 387 合法，批量更新 390 fixed 78。预检只看当前槽，保存和启动拒绝|旧 ≤eb4f763|待验 f82ed16，`preflight_save_and_start_reject_the_same_explicit_delay_updates` 非法值验三入口，合法值验预检和保存|06|
-|D04|D.04 / 09 / P2|首轮冻结 73，估算 76，第二轮仍冻结 73。界面与重连缓存只在换任务时清理，继续显示 76|旧 ≤eb4f763|待验 d88ee2a，`reconnect_drops_estimates_superseded_by_a_new_round` 和 `hunt-review.test.ts` 复核换轮与同轮重复摘要|07|
-|D05|D.05 / PAD-01 / P2|隐藏 WebView2 首帧绘制前投递可信 P，CDP 成功却未进入 DOM，5 秒超时|测 ≤eb4f763|待验 31408f2，`hidden_webview_closes_on_first_escape_and_filters_mapped_text` 先等 first-paint。历史显式运行连续 3 次通过，默认跳过|PAD-01|
+|D01|D.01 / 9C、32 / P1|已有 493、SP、444/555、7.5 秒、`p.ecs`，提交空 config 和空更新，反序列化补默认覆盖玩家设置|旧 ≤eb4f763|离线关闭 bebad96，`empty_or_truncated_full_requests_cannot_reset_saved_player_settings` 逐一缺失 13 个字段及 48 组组合，三入口校验原件|07、12|
+|D02|D.02 / 08、9C / P1|387 两槽空，托管 66。草稿带普通 100，空 `delayUpdates` 只改阈值，普通空槽被填，重启后托管变 100|旧 ≤eb4f763|离线关闭 8f8ff80，`explicit_update_lists_never_turn_stale_draft_delays_into_slots` 验五种目标和旧调用首次填写|06|
+|D03|D.03 / 08、9C / P1|当前托管 387 合法，批量更新 390 fixed 78。预检只看当前槽，保存和启动拒绝|旧 ≤eb4f763|离线关闭 f82ed16，`preflight_save_and_start_reject_the_same_explicit_delay_updates` 非法值验三入口，合法值验预检和保存|06|
+|D04|D.04 / 09 / P2|首轮冻结 73，估算 76，第二轮仍冻结 73。界面与重连缓存只在换任务时清理，继续显示 76|旧 ≤eb4f763|离线关闭 d88ee2a，`reconnect_drops_estimates_superseded_by_a_new_round` 和 `hunt-review.test.ts` 复核换轮与同轮重复摘要|07|
+|D05|D.05 / PAD-01 / P2|隐藏 WebView2 首帧绘制前投递可信 P，CDP 成功却未进入 DOM，5 秒超时|测 ≤eb4f763|离线关闭 31408f2，`hidden_webview_closes_on_first_escape_and_filters_mapped_text` 先等 first-paint。历史显式运行连续 3 次通过，默认跳过|PAD-01|
 
 ## Git 补录的网关、自动流程与脚本反例
 
@@ -379,55 +385,55 @@ G 取自上述 173 个提交中可定位的源码差异和回归。日期取首�
 |编号|来源 / SPEC / 级别|最小输入及根因|引入|状态、修复和回归|HW|
 |---|---|---|---|---|---|
 |G01|G 12-06 / LOOP / P1|准备阶段已接收任务，首轮前出错或取消，处理器只发通知，账本缺终态|迁 e9cba5a|离线关闭 8f4e22c、3519de9，`preparation_failure_and_cancel_publish_round_zero_before_reconnect` 验失败和取消的轮号、报告与重连|05、09|
-|G02|G 12-06 / 22 / P2|TID 取名脚本首行错误，预检用页面槽名查内部失败表，详情和补齐入口丢失|迁 e9cba5a|待验 8f4e22c、83ecf43，`readiness_replays_correlations_and_tid_slot_fix` 对照 naming 和 tidNaming|09|
-|G03|G 12-06 / 29 / P1|录制右上转左下，导出 `UP_RIGHT` 等旧方向名，脚本无法编译|迁 3a51ca7|待验 2c292a3，`direction_changes_record_compilable_keys` 验按下、间隔、松开与重新编译|13|
+|G02|G 12-06 / 22 / P2|TID 取名脚本首行错误，预检用页面槽名查内部失败表，详情和补齐入口丢失|迁 e9cba5a|离线关闭 8f4e22c、83ecf43，`readiness_replays_correlations_and_tid_slot_fix` 对照 naming 和 tidNaming|09|
+|G03|G 12-06 / 29 / P1|录制右上转左下，导出 `UP_RIGHT` 等旧方向名，脚本无法编译|迁 3a51ca7|离线关闭 2c292a3，`direction_changes_record_compilable_keys` 验按下、间隔、松开与重新编译|13|
 |G04|G 12-06 / LOCK / P1|编辑器脚本首行即发键，工作线程可先于初始运行态写手柄|迁 3a51ca7|离线关闭 2c292a3、3519de9，`first_editor_key_sees_the_published_running_state` 在首个串口报文检查运行态|05|
-|G05a|G 12-06 / 13、23 / P1|自动 40 眨或小卡比兽 64 眨耗时超过 120 秒，原统一预算提前终止正常采集|迁 e9cba5a|待验 c216cec，`automated_capture_timeout_covers_40_and_64_blink_replays` 只验普通、过场、托管 600 秒及 TID 1,200 秒的配置值|01、09|
-|G05b|G 12-06 / 15、23 / P1|手动小卡比兽 64 眨与 40 眨共用 600 秒，长间隔样本提前超时|迁 3a51ca7|待验 c216cec，`manual_capture_timeout_extends_for_munchlax_64_blinks` 只验 64 眨 1,200 秒和其他入口 600 秒|12|
-|G06a|G 12-06 / 14、LOCK / P0|取名脚本等待后首键已迟，仍先租用手柄，额外写出归中报文|迁 ≤7bfcac6|待验 d82ee7e、81e5267，`first_input_guard_releases_without_extra_report_or_video_access` 与 `naming_replays_all_four_late_paths_and_reports_no_input_after_fence`|05、09|
-|G06b|G 12-06 / 14、LOCK / P0|首键检查时尚可达，慢串口交接跨过目标帧，原先没有在交接边界复核|旧 ≤d82ee7e|待验 81e5267，`naming_slow_handoff_crosses_frame_without_sending_any_bytes_in_window` 核对窗口内零字节|05、09|
-|G07a|G 12-06 / LOCK / P0|编辑器按键未松时断开或更换端口，旧连接未先归中|迁 ≤7553a2c|待验 81e5267，`disconnect_and_replacement_neutralize_a_held_editor_key` 核对旧端口最后一帧|05|
-|G07b|G 12-06 / LOCK / P1|旧端口已拔出，断开时归中失败，调用端未获得真实错误|迁 ≤7553a2c|待验 81e5267，`disconnect_reports_failure_when_the_old_endpoint_is_unplugged`|05|
-|G08a|G 12-06 / 06、08 / P0|托管对话停在一帧，轮询多次把同帧识别成连续稳定对话|迁 0db179f|待验 5bde714、9c7b308，`managed_starter_rejects_one_stopped_frame_with_delayed_ocr` 检查独立采集帧|05、06|
-|G08b|G 12-06 / 06、08 / P0|慢 OCR 返回时已换观察阶段或画面过期，用推理结束时刻冒充采集时刻|迁 0db179f|待验 5bde714、9c7b308，`observer_rejects_stale_generation_and_detaches_blocked_ocr` 与 `managed_starter_rejects_one_stopped_frame_with_delayed_ocr`|05、06|
-|G09a|G 12-06 / 05 / P1|过帧脚本默认 1,000，本次推进 3,000，冻结脚本执行时没有注入本次数值|迁 ac2f576|待验 81e5267，`one_frozen_advance_script_gets_current_frames_and_selects_the_recovery_route` 验 A 键及下次仍用默认值|04|
-|G09b|G 12-06 / 05 / P1|推进 900,001，校正上限 900,000，过帧后仍校正，未转入重测|迁 ac2f576|待验 81e5267，`one_frozen_advance_script_gets_current_frames_and_selects_the_recovery_route` 核对等于上限和多一帧|04|
-|G10|G 12-06 / ECS / P1|图像标签方法 2、4 的原始分数被截到 0–100，脚本比较大于 100 永远不触发|迁 1eb5eee|待验 81e5267，`archive_raw_image_scores_drive_both_ecs_button_branches` 按 35,272,200 和 7,391,883 分别发 A、B|12|
-|G11a|G 12-06 / ECS / P2|编辑器运行两行 PRINT、ALERT，执行输出没有带行号进入实时日志|迁 ≤3a51ca7|待验 81e5267，`editor_print_and_alert_reach_the_live_log_once_with_source_lines` 验级别、文件、行号和次数|—|
-|G11b|G 12-06 / ECS / P2|自动任务脚本输出缺少可追溯的轮次和脚本位置，无法对应本轮动作|迁 ≤e9cba5a|待验 81e5267，`automation_print_and_alert_keep_script_position_and_round`|—|
-|G12a|G 12-06 / 记录 / P1|`records.clear` 只指定部分轮号，后端忽略筛选，可能连带清除其他历史|迁 939fed5|待验 2d26725，`exact_history_clear_and_concurrent_archive_share_the_committed_watermark` 核对保留与删除的轮号|—|
-|G12b|G 12-06 / 记录 / P1|指定轮次清理与归档并发，事件水位和实际清理结果分两次读取，可能不一致|迁 ≤939fed5|待验 2d26725，`exact_history_clear_and_concurrent_archive_share_the_committed_watermark` 核对同一次提交的水位|—|
-|G13|G 12-06 / 18、25 / P1|手动一只 NPC 校正共 20 眨，租约只给至少 40 眨的任务，第十眨漏发 L|迁 3a51ca7|待验 2d26725，`manual_one_pokemon_npc_correction_keeps_alive_on_blink_ten_only` 只在第十眨保活|03、12|
+|G05a|G 12-06 / 13、23 / P1|自动 40 眨或小卡比兽 64 眨耗时超过 120 秒，原统一预算提前终止正常采集|迁 e9cba5a|离线关闭 c216cec，`automated_capture_timeout_covers_40_and_64_blink_replays` 只验普通、过场、托管 600 秒及 TID 1,200 秒的配置值|01、09|
+|G05b|G 12-06 / 15、23 / P1|手动小卡比兽 64 眨与 40 眨共用 600 秒，长间隔样本提前超时|迁 3a51ca7|离线关闭 c216cec，`manual_capture_timeout_extends_for_munchlax_64_blinks` 只验 64 眨 1,200 秒和其他入口 600 秒|12|
+|G06a|G 12-06 / 14、LOCK / P0|取名脚本等待后首键已迟，仍先租用手柄，额外写出归中报文|迁 ≤7bfcac6|离线关闭 d82ee7e、81e5267，`first_input_guard_releases_without_extra_report_or_video_access` 与 `naming_replays_all_four_late_paths_and_reports_no_input_after_fence`|05、09|
+|G06b|G 12-06 / 14、LOCK / P0|首键检查时尚可达，慢串口交接跨过目标帧，原先没有在交接边界复核|旧 ≤d82ee7e|离线关闭 81e5267，`naming_slow_handoff_crosses_frame_without_sending_any_bytes_in_window` 核对窗口内零字节|05、09|
+|G07a|G 12-06 / LOCK / P0|编辑器按键未松时断开或更换端口，旧连接未先归中|迁 ≤7553a2c|离线关闭 81e5267，`disconnect_and_replacement_neutralize_a_held_editor_key` 核对旧端口最后一帧|05|
+|G07b|G 12-06 / LOCK / P1|旧端口已拔出，断开时归中失败，调用端未获得真实错误|迁 ≤7553a2c|离线关闭 81e5267，`disconnect_reports_failure_when_the_old_endpoint_is_unplugged`|05|
+|G08a|G 12-06 / 06、08 / P0|托管对话停在一帧，轮询多次把同帧识别成连续稳定对话|迁 0db179f|离线关闭 5bde714、9c7b308，`managed_starter_rejects_one_stopped_frame_with_delayed_ocr` 检查独立采集帧|05、06|
+|G08b|G 12-06 / 06、08 / P0|慢 OCR 返回时已换观察阶段或画面过期，用推理结束时刻冒充采集时刻|迁 0db179f|离线关闭 5bde714、9c7b308，`observer_rejects_stale_generation_and_detaches_blocked_ocr` 与 `managed_starter_rejects_one_stopped_frame_with_delayed_ocr`|05、06|
+|G09a|G 12-06 / 05 / P1|过帧脚本默认 1,000，本次推进 3,000，冻结脚本执行时没有注入本次数值|迁 ac2f576|离线关闭 81e5267，`one_frozen_advance_script_gets_current_frames_and_selects_the_recovery_route` 验 A 键及下次仍用默认值|04|
+|G09b|G 12-06 / 05 / P1|推进 900,001，校正上限 900,000，过帧后仍校正，未转入重测|迁 ac2f576|离线关闭 81e5267，`one_frozen_advance_script_gets_current_frames_and_selects_the_recovery_route` 核对等于上限和多一帧|04|
+|G10|G 12-06 / ECS / P1|图像标签方法 2、4 的原始分数被截到 0–100，脚本比较大于 100 永远不触发|迁 1eb5eee|离线关闭 81e5267，`archive_raw_image_scores_drive_both_ecs_button_branches` 按 35,272,200 和 7,391,883 分别发 A、B|12|
+|G11a|G 12-06 / ECS / P2|编辑器运行两行 PRINT、ALERT，执行输出没有带行号进入实时日志|迁 ≤3a51ca7|离线关闭 81e5267，`editor_print_and_alert_reach_the_live_log_once_with_source_lines` 验级别、文件、行号和次数|—|
+|G11b|G 12-06 / ECS / P2|自动任务脚本输出缺少可追溯的轮次和脚本位置，无法对应本轮动作|迁 ≤e9cba5a|离线关闭 81e5267，`automation_print_and_alert_keep_script_position_and_round`|—|
+|G12a|G 12-06 / 记录 / P1|`records.clear` 只指定部分轮号，后端忽略筛选，可能连带清除其他历史|迁 939fed5|离线关闭 2d26725，`exact_history_clear_and_concurrent_archive_share_the_committed_watermark` 核对保留与删除的轮号|—|
+|G12b|G 12-06 / 记录 / P1|指定轮次清理与归档并发，事件水位和实际清理结果分两次读取，可能不一致|迁 ≤939fed5|离线关闭 2d26725，`exact_history_clear_and_concurrent_archive_share_the_committed_watermark` 核对同一次提交的水位|—|
+|G13|G 12-06 / 18、25 / P1|手动一只 NPC 校正共 20 眨，租约只给至少 40 眨的任务，第十眨漏发 L|迁 3a51ca7|离线关闭 2d26725，`manual_one_pokemon_npc_correction_keeps_alive_on_blink_ten_only` 只在第十眨保活|03、12|
 
 ## Git 补录的预览、配置、设备与验收反例
 
 |编号|来源 / SPEC / 级别|最小输入及根因|引入|状态、修复和回归|HW|
 |---|---|---|---|---|---|
-|G14a|G 12-06 / 15、27 / P1|预览已显示某帧，采集推进后再框选，原帧未保留，编辑和识别无法对应所见画面|迁 ≤3705b07|待验 cf8dba5，`gateway_serves_live_advertised_and_pinned_frames` 逐一检查直播、已发布与固定帧|12|
-|G14b|G 12-06 / 27 / P1|frameSeq 与 frameId 不同且帧号超过 JS 安全整数，混用序号或转成数字导致 OCR 请求错帧|迁 ≤3705b07|待验 cf8dba5，`live-preview.test.ts` 核对独立序号及完整 u64 字符串|12|
-|G15|G 12-06 / 29 / P1|浮窗已重开并开始新录制，上一代重复关窗到达，误停当前录制|旧 ≤cf8dba5|待验 deda257，`delayed_duplicate_pad_close_preserves_the_next_recording`|13|
-|G16a|G 12-06 / 回放 / P2|空闲广播先于终态且被合并，回放仍在终态后等待下一次空闲，偶发超时|测 ≤a54933e|待验 2c0e18c，`real_snapshot_seeds_tauri_watermarks_and_replays_task_in_causal_order` 先查当前占用|—|
-|G16b|G 12-06 / 回放 / P2|关窗归中与日志刷盘并发，注入刷盘失败前可能还没有日志，无法稳定复现重试|测 ≤a54933e|待验 2c0e18c，`second_close_retries_recoverable_log_flush` 先同步写入模拟串口日志|—|
-|G17|G 12-06 / ECS / P3|加载搜图标签列表后每张缩略图还要额外请求预览，依赖临时预览状态|旧 6106d42|待验 ada116c，`label_list_embeds_every_bundled_template_without_preview_requests` 验随包模板均含 PNG|—|
-|G18|G 12-06 / 27 / P3|同一 OCR 目录以 Windows 普通路径和扩展路径出现，诊断重复列出缺失项|旧 ≤ada116c|待验 9ea7aa4，`windows_verbatim_and_plain_ocr_roots_deduplicate_in_diagnostics`|—|
-|G19a|G 12-07 / 15 / P0|主角第 40 眨闭眼、睁眼后再次闭眼，第一次睁眼就封存，双眨误分为单眨|迁 d474933|待验 42298a1，`player_40_double_blink_has_an_open_frame_between_closures`|12|
-|G19b|G 12-07 / 15 / P1|末眨后超过 0.7 秒，后续新帧睁眼区域相同，去重跳过窗口结束判断|旧 ≤f56467e|待验 42298a1，`identical_open_roi_after_final_blink_still_closes_the_window`|12|
-|G19c|G 12-07 / 15 / P2|试测求解失败，日志没有保留求解所用的原始观测，无法独立回查|迁 ≤f56467e|待验 42298a1，`failed_seed_test_logs_the_observation_used_by_the_solver`|12|
-|G20|G 12-07 / 视频 / P2|同一采集卡提供目标尺寸流畅模式和低帧率原生模式，排序优先格式或分辨率，预览卡顿|旧 ≤f56467e|待验 42298a1，`smooth_target_beats_slow_native_format_and_4k` 验排序，实际帧率仍须设备确认|05|
-|G21a|G 12-10 / 03、10 / P2|校正或补救重测刚开始，第一眨之前未发送 0 进度，界面保留上次进度|旧 ≤5ea1c8d|待验 b709c17，`capture_and_correction_attempts_emit_zero_progress_before_first_blink`|03、04|
-|G21b|G 12-10 / 15、25 / P2|自动任务开始采集后，眼睛识别叠加与任务实际模板、代次或翻转状态不同步|旧 ≤5ea1c8d|待验 b709c17，`automation_sink_live_blink_overlay_respects_generation_state_flip_and_cleanup`、`automated_hunt_capture_emits_live_eye_overlay_and_clears_on_stop`|03、12|
-|G22|G 12-12 / 选测 / P2|改动公共 crate 后选测脚本仍提交 `b_hunt` 等旧别名，Cargo 无对应目标|测 ≤45b7dec|待验 ac52add，`test-affected.Tests.ps1` 枚举目标和实际场景文件|—|
-|G23|G 12-12 / 9C / P1|已存文件缺独立托管阈值或专属表，补默认后被当作现行配置，旧字段或错误类型也缺少备份提示|旧 ≤46c3965|待验 9c354e7，`spec_9c_retired_and_partial_hunt_files_are_rejected_without_rewrite` 与 `spec_9c_rejects_json_field_type_variants_and_preserves_bytes`|12|
-|G24a|G 12-12 / 构建 / P2|先开发再正式构建，开发样例随静态目录复制到正式产物|回 545a912|待验 533829b、36fd552，`verify-build-order.mjs` 比较四种构建顺序，清理误删另见 C08c|—|
-|G24b|G 12-12 / 构建 / P2|生产页面也挂出 `window.__store`，调试状态入口没有限制在开发模式|旧 ≤545a912|待验 533829b、36fd552，`assets.test.mjs` 及 `verify-build-order.mjs` 检查脚本分块|—|
-|G25a|G 12-12 / PAD-03 / P2|生产像素检查依赖已禁用的开发入口，无法注入启用和待机状态|测 533829b|待验 d722c15，`verify-pad-pixels.mjs` 通过 Tauri 事件桥检查两态像素|—|
-|G25b|G 12-12 / 09、9C / P2|六槽冻结夹具缺托管阈值与专属表，触发新格式拒绝，未进入待测分支|测 9c354e7|待验 d722c15，`hunt_freeze_uses_six_current_slots_even_with_legacy_sync_paths` 补齐现行字段|—|
-|G26a|G 12-14 / 32、9C / P0|磁盘 profile 仅含 SP 和 TID，缺 SID 被补默认值，可能用另一档案判闪|旧 ≤31408f2|待验 3500c62，`spec32_persisted_partial_profiles_never_use_default_ids` 穷举三字段子集并保留原件|07|
-|G26b|G 12-14 / 32、9C / P1|全量请求有 profile 或 correction，但对象内部缺字段，顶层齐全仍可覆盖原值|旧 ≤31408f2|待验 3500c62，`empty_or_truncated_full_requests_cannot_reset_saved_player_settings` 穷举两种对象的残缺子集，磁盘校正另见 R05|07、12|
-|G27a|G 12-14 / 09 / P2|轮次冻结修订 10 后提交 11，估算 76 先于摘要到达，换轮无条件清空，显示回退 73|回 d88ee2a|待验 3500c62，`reconnect_keeps_newer_delay_revision_across_round_publication` 和 `hunt-review.test.ts` 遍历 6 种顺序|07|
-|G27b|G 12-14 / 09 / P2|同桶新版 11 已到，冻结修订 10 的旧广播迟到，按到达顺序覆盖新版|旧 ≤31408f2|待验 3500c62，`reconnect_keeps_newer_delay_revision_across_round_publication` 验旧版迟到和下一轮吸收新版|07|
-|G28a|G 12-14 / PAD-01 / P1|按住小键盘键后改变 NumLock、Shift 或布局，松开时 VK 改变，原映射键未释放|旧 ≤31408f2|待验 3500c62，`pad01_release_always_uses_key_down_mapping` 依据按下时的扫描码映射释放|PAD-01|
-|G28b|G 12-14 / PAD-01 / P1|按住映射键时拔下设备，末次松开缺失。两台键盘共用同键时还须保留另一台的按住状态|旧 ≤31408f2|待验 3500c62，`pad01_removal_releases_only_last_physical_owner`，见[实体键复测](HARDWARE_VALIDATION.md#第四轮后整机审查原始键盘松键pad-01)|PAD-01|
+|G14a|G 12-06 / 15、27 / P1|预览已显示某帧，采集推进后再框选，原帧未保留，编辑和识别无法对应所见画面|迁 ≤3705b07|离线关闭 cf8dba5，`gateway_serves_live_advertised_and_pinned_frames` 逐一检查直播、已发布与固定帧|12|
+|G14b|G 12-06 / 27 / P1|frameSeq 与 frameId 不同且帧号超过 JS 安全整数，混用序号或转成数字导致 OCR 请求错帧|迁 ≤3705b07|离线关闭 cf8dba5，`live-preview.test.ts` 核对独立序号及完整 u64 字符串|12|
+|G15|G 12-06 / 29 / P1|浮窗已重开并开始新录制，上一代重复关窗到达，误停当前录制|旧 ≤cf8dba5|离线关闭 deda257，`delayed_duplicate_pad_close_preserves_the_next_recording`|13|
+|G16a|G 12-06 / 回放 / P2|空闲广播先于终态且被合并，回放仍在终态后等待下一次空闲，偶发超时|测 ≤a54933e|离线关闭 2c0e18c，`real_snapshot_seeds_tauri_watermarks_and_replays_task_in_causal_order` 先查当前占用|—|
+|G16b|G 12-06 / 回放 / P2|关窗归中与日志刷盘并发，注入刷盘失败前可能还没有日志，无法稳定复现重试|测 ≤a54933e|离线关闭 2c0e18c，`second_close_retries_recoverable_log_flush` 先同步写入模拟串口日志|—|
+|G17|G 12-06 / ECS / P3|加载搜图标签列表后每张缩略图还要额外请求预览，依赖临时预览状态|旧 6106d42|离线关闭 ada116c，`label_list_embeds_every_bundled_template_without_preview_requests` 验随包模板均含 PNG|—|
+|G18|G 12-06 / 27 / P3|同一 OCR 目录以 Windows 普通路径和扩展路径出现，诊断重复列出缺失项|旧 ≤ada116c|离线关闭 9ea7aa4，`windows_verbatim_and_plain_ocr_roots_deduplicate_in_diagnostics`|—|
+|G19a|G 12-07 / 15 / P0|主角第 40 眨闭眼、睁眼后再次闭眼，第一次睁眼就封存，双眨误分为单眨|迁 d474933|离线关闭 42298a1，`player_40_double_blink_has_an_open_frame_between_closures`|12|
+|G19b|G 12-07 / 15 / P1|末眨后超过 0.7 秒，后续新帧睁眼区域相同，去重跳过窗口结束判断|旧 ≤f56467e|离线关闭 42298a1，`identical_open_roi_after_final_blink_still_closes_the_window`|12|
+|G19c|G 12-07 / 15 / P2|试测求解失败，日志没有保留求解所用的原始观测，无法独立回查|迁 ≤f56467e|离线关闭 42298a1，`failed_seed_test_logs_the_observation_used_by_the_solver`|12|
+|G20|G 12-07 / 视频 / P2|同一采集卡提供目标尺寸流畅模式和低帧率原生模式，排序优先格式或分辨率，预览卡顿|旧 ≤f56467e|离线关闭 42298a1，`smooth_target_beats_slow_native_format_and_4k` 验排序，实际帧率仍须设备确认|05|
+|G21a|G 12-10 / 03、10 / P2|校正或补救重测刚开始，第一眨之前未发送 0 进度，界面保留上次进度|旧 ≤5ea1c8d|离线关闭 b709c17，`capture_and_correction_attempts_emit_zero_progress_before_first_blink`|03、04|
+|G21b|G 12-10 / 15、25 / P2|自动任务开始采集后，眼睛识别叠加与任务实际模板、代次或翻转状态不同步|旧 ≤5ea1c8d|离线关闭 b709c17，`automation_sink_live_blink_overlay_respects_generation_state_flip_and_cleanup`、`automated_hunt_capture_emits_live_eye_overlay_and_clears_on_stop`|03、12|
+|G22|G 12-12 / 选测 / P2|改动公共 crate 后选测脚本仍提交 `b_hunt` 等旧别名，Cargo 无对应目标|测 ≤45b7dec|离线关闭 ac52add，`test-affected.Tests.ps1` 枚举目标和实际场景文件|—|
+|G23|G 12-12 / 9C / P1|已存文件缺独立托管阈值或专属表，补默认后被当作现行配置，旧字段或错误类型也缺少备份提示|旧 ≤46c3965|离线关闭 9c354e7，`spec_9c_retired_and_partial_hunt_files_are_rejected_without_rewrite` 与 `spec_9c_rejects_json_field_type_variants_and_preserves_bytes`|12|
+|G24a|G 12-12 / 构建 / P2|先开发再正式构建，开发样例随静态目录复制到正式产物|回 545a912|离线关闭 533829b、36fd552，`verify-build-order.mjs` 比较四种构建顺序，清理误删另见 C08c|—|
+|G24b|G 12-12 / 构建 / P2|生产页面也挂出 `window.__store`，调试状态入口没有限制在开发模式|旧 ≤545a912|离线关闭 533829b、36fd552，`assets.test.mjs` 及 `verify-build-order.mjs` 检查脚本分块|—|
+|G25a|G 12-12 / PAD-03 / P2|生产像素检查依赖已禁用的开发入口，无法注入启用和待机状态|测 533829b|离线关闭 d722c15，`verify-pad-pixels.mjs` 通过 Tauri 事件桥检查两态像素|—|
+|G25b|G 12-12 / 09、9C / P2|六槽冻结夹具缺托管阈值与专属表，触发新格式拒绝，未进入待测分支|测 9c354e7|离线关闭 d722c15，`hunt_freeze_uses_six_current_slots_even_with_legacy_sync_paths` 补齐现行字段|—|
+|G26a|G 12-14 / 32、9C / P0|磁盘 profile 仅含 SP 和 TID，缺 SID 被补默认值，可能用另一档案判闪|旧 ≤31408f2|离线关闭 3500c62，`spec32_persisted_partial_profiles_never_use_default_ids` 穷举三字段子集并保留原件|07|
+|G26b|G 12-14 / 32、9C / P1|全量请求有 profile 或 correction，但对象内部缺字段，顶层齐全仍可覆盖原值|旧 ≤31408f2|离线关闭 3500c62，`empty_or_truncated_full_requests_cannot_reset_saved_player_settings` 穷举两种对象的残缺子集，磁盘校正另见 R05|07、12|
+|G27a|G 12-14 / 09 / P2|轮次冻结修订 10 后提交 11，估算 76 先于摘要到达，换轮无条件清空，显示回退 73|回 d88ee2a|离线关闭 3500c62，`reconnect_keeps_newer_delay_revision_across_round_publication` 和 `hunt-review.test.ts` 遍历 6 种顺序|07|
+|G27b|G 12-14 / 09 / P2|同桶新版 11 已到，冻结修订 10 的旧广播迟到，按到达顺序覆盖新版|旧 ≤31408f2|离线关闭 3500c62，`reconnect_keeps_newer_delay_revision_across_round_publication` 验旧版迟到和下一轮吸收新版|07|
+|G28a|G 12-14 / PAD-01 / P1|按住小键盘键后改变 NumLock、Shift 或布局，松开时 VK 改变，原映射键未释放|旧 ≤31408f2|离线关闭 3500c62，`pad01_release_always_uses_key_down_mapping` 依据按下时的扫描码映射释放|PAD-01|
+|G28b|G 12-14 / PAD-01 / P1|按住映射键时拔下设备，末次松开缺失。两台键盘共用同键时还须保留另一台的按住状态|旧 ≤31408f2|离线关闭 3500c62，`pad01_removal_releases_only_last_physical_owner`，见[实体键复测](HARDWARE_VALIDATION.md#第四轮后整机审查原始键盘松键pad-01)|PAD-01|
 
 ## H · 玩家反馈及同次排查的独立反例
 
@@ -435,22 +441,22 @@ G 取自上述 173 个提交中可定位的源码差异和回归。日期取首�
 
 |编号|来源 / SPEC / 级别|最小输入及根因|引入|状态、修复和回归|HW|
 |---|---|---|---|---|---|
-|H01a|H 12-07 PAD-01 / LOCK / P1|菜单开窗即点 L，开窗与启用分两次请求，创建或显示期间首键穿透|旧 ≤42298a1|待验 c347413，主动开窗先启用再创建，`first_key_during_pad_creation_reaches_serial_before_show`、`first_mapped_key_on_pad_presentation_obeys_open_intent` 区分录制开窗|PAD-01|
-|H01b|H 12-07 PAD-01 / LOCK / P1|开窗归中尚未写完，L 按下又松开。两条边沿合并后仅写中立|旧 ≤21:32:18 构建|待验 c347413，`first_keyboard_tap_survives_opening_neutral_and_reopen` 验首个非中立报告单发、下帧松开及重开|PAD-01|
-|H01c|H 12-07 PAD-01 / LOCK / P1|外窗前台首按 L 或 Esc，钩子重查异步键态，误放行新按下|旧 ≤21:40 构建|待验 c347413，按收到的边沿去重，`native_first_down_and_repeats_follow_observed_edges_across_windows` 对照未绑定 P|PAD-01|
-|H01d|H 12-07 PAD-01 / LOCK / P1|排队超过 100 ms 后重新按 L，旧输入归中时连当前启用状态一起清掉|旧 12-07 修前回放，构建未知|待验 c347413，`queued_keyboard_timeout_preserves_only_the_current_background_session` 区分后续新按键、旧边沿和租约交接|PAD-01|
-|H01e|H 12-07 PAD-01 / LOCK / P1|主窗输入页发暂停标志，L 可打字却无 A，切到别的软件才有效。见[现场截图](evidence/virtual-pad-mapped-text-foreground.jpg)|旧 ≤22:44:45 构建|待验 c347413，显式待机才放行，`enabled_pad_accepts_first_key_in_any_foreground_with_ui_signals` 与 `virtual-pad.test.ts` 跨页组合|PAD-01|
-|H01f|H 12-07 PAD-01 / LOCK / P1|23:38 仍无响应。仅应用内设备边沿到达时缺输入通道，默认 C 无 HOME|旧 ≤23:35:16 构建|待验 c347413，接入 Wry 设备输入，`device_only_keys_drive_serial_and_close_through_the_native_pump`、`native_release_before_delayed_device_press_cannot_leave_a_held_key`|PAD-01|
-|H01g|H 12-07 PAD-01 / LOCK / P1|[十次 Esc 仍未关闭](evidence/virtual-pad-foreground-escape-count.png)，窗口脚本只累计计数，首键未请求关闭|旧 ≤23:44 现场，构建未知|待验 c347413，`window-pad-input.test.ts` 验首个 Esc、IME、重试，`window_escape_only_closes_the_active_capture_generation` 验旧代隔离。走查故障见 D05|PAD-01|
-|H01h|H 12-07 PAD-01 / 诊断 / P3|[21:17:47 只见开窗](evidence/virtual-pad-open-only-2117.png)。单次 L 已入队也可能没有中间日志，无法区分接收与写出|旧 ≤21:17:03 构建|待验 c347413，`mapped_input_stages_are_reported_once_without_unmapped_keys_or_key_releases` 按窗口记录各阶段，`opening_boundary_keeps_first_tap_and_diagnostics_in_its_generation` 核对归属|—|
-|H01i|H 12-07 PAD-01 / LOCK / P2|开窗期间宿主已启用，较早的待机广播覆盖快照，控制状态显示相反|旧 ≤12-07 开发回放|待验 c347413，`tauri.test.ts` 枚举快照前、后、再次读取期间的启用、待机和不可用切换|PAD-01|
-|H02|H 12-07 PAD-02 / LOCK / P1|按住 D 切窗松手，停止操作数秒后仍有动作。慢写可重放积压输入，现场触发环节未确定|旧 ≤12-07，构建未知|待验 c347413，`expired_manual_backlog_neutralizes_without_replaying_or_recording_old_actions` 验 100 ms 过期归中，`keyboard_window_after_slow_write_merges_fields_and_records_only_wire_changes` 验写完后至少 30 ms 才发下一帧。另测物理松键见 G28a/b|PAD-02|
-|H03|H 12-07 PAD-03 / 浮窗 / P2|拖到文字上，标题、关闭钮及矩形底板可见，[旧图](evidence/virtual-pad-window-before.png)可区分窗体样式和外壳透明问题|旧 ≤12-07，构建未知|待验 9ea7aa4、c347413、e9c29bf、0bb9dd3，`real_win32_pad_styles_and_dpi_size_survive_non_client_redraw`、`verify-pad-pixels.mjs` 验 100×100 逻辑像素、实体遮字和透明四角。像素工具另见 G25a|PAD-03|
-|H04|H 12-07 PAD-04 / LOCK / P1|外部文本框输入 L、P，控制态两键都能打字。钩子只允许本应用前台接管|迁 e1cfbdc|待验 c347413，`original_routing_accepts_remapped_keys_only_in_control`、`global_gameplay_keeps_held_keys_across_focus`。控制态只留 p，待机及关窗后均为 lp|PAD-04|
-|H05a|H 12-08 开发回放 / 浮窗 / P2|两指按住，第二指先松开并丢失捕获，误取消第一指的切换|旧 ≤e9c29bf|待验 0bb9dd3、f0d4113，`virtual-pad.test.ts` 验第一指切换一次、宿主取消零次|触屏|
-|H05b|H 12-08 开发回放 / 浮窗 / P2|右拖 100→110，另一指针取消，再拖到 120。宿主清掉拖动基点，窗口到 130|旧 ≤0bb9dd3|待验 f0d4113，`virtual-pad.test.ts` 仅所属指针可取消，最终位置 120|触屏|
-|H06|H 12-08 HUNT-01 = A.1 / 01 / P0|[放大画面直接捕获](HARDWARE_VALIDATION.md#自动定点--首轮直接捕获-seedhunt-01)，分起点前双 HOME，眼睛离开识别框，首轮无法测种。玩家构建未知|迁 ac2f576|待验 dd91719、ecf4dd1，`spec01_preserves_capture_and_correction_views_until_a_seed_script`、`zoom_is_checked_only_before_starting_a_seed_script` 验直接捕获保持放大，第二轮脚本前再查|01|
-|H07|H 12-10 REC-01 / 记录、21 / P1|[产生搜索快照后进入轮次记录](HARDWARE_VALIDATION.md#records-snapshot-black-screen)，运行中、停机后均黑屏。网关仅给顶层 seed0/1，页面直接读取嵌套 seed。玩家构建未知|迁 e9cba5a|待验 f08d369，`search_snapshot_wire_and_records_snapshots_always_include_seed_object` 验规范化快照，`wave3-tools.test.ts` 验嵌套、顶层及缺省回退|REC-01|
+|H01a|H 12-07 PAD-01 / LOCK / P1|菜单开窗即点 L，开窗与启用分两次请求，创建或显示期间首键穿透|旧 ≤42298a1|离线关闭 c347413，主动开窗先启用再创建，`first_key_during_pad_creation_reaches_serial_before_show`、`first_mapped_key_on_pad_presentation_obeys_open_intent` 区分录制开窗|PAD-01|
+|H01b|H 12-07 PAD-01 / LOCK / P1|开窗归中尚未写完，L 按下又松开。两条边沿合并后仅写中立|旧 ≤21:32:18 构建|离线关闭 c347413，`first_keyboard_tap_survives_opening_neutral_and_reopen` 验首个非中立报告单发、下帧松开及重开|PAD-01|
+|H01c|H 12-07 PAD-01 / LOCK / P1|外窗前台首按 L 或 Esc，钩子重查异步键态，误放行新按下|旧 ≤21:40 构建|离线关闭 c347413，按收到的边沿去重，`native_first_down_and_repeats_follow_observed_edges_across_windows` 对照未绑定 P|PAD-01|
+|H01d|H 12-07 PAD-01 / LOCK / P1|排队超过 100 ms 后重新按 L，旧输入归中时连当前启用状态一起清掉|旧 12-07 修前回放，构建未知|离线关闭 c347413，`queued_keyboard_timeout_preserves_only_the_current_background_session` 区分后续新按键、旧边沿和租约交接|PAD-01|
+|H01e|H 12-07 PAD-01 / LOCK / P1|主窗输入页发暂停标志，L 可打字却无 A，切到别的软件才有效。见[现场截图](evidence/virtual-pad-mapped-text-foreground.jpg)|旧 ≤22:44:45 构建|离线关闭 c347413，显式待机才放行，`enabled_pad_accepts_first_key_in_any_foreground_with_ui_signals` 与 `virtual-pad.test.ts` 跨页组合|PAD-01|
+|H01f|H 12-07 PAD-01 / LOCK / P1|23:38 仍无响应。仅应用内设备边沿到达时缺输入通道，默认 C 无 HOME|旧 ≤23:35:16 构建|离线关闭 c347413，接入 Wry 设备输入，`device_only_keys_drive_serial_and_close_through_the_native_pump`、`native_release_before_delayed_device_press_cannot_leave_a_held_key`|PAD-01|
+|H01g|H 12-07 PAD-01 / LOCK / P1|[十次 Esc 仍未关闭](evidence/virtual-pad-foreground-escape-count.png)，窗口脚本只累计计数，首键未请求关闭|旧 ≤23:44 现场，构建未知|离线关闭 c347413，`window-pad-input.test.ts` 验首个 Esc、IME、重试，`window_escape_only_closes_the_active_capture_generation` 验旧代隔离。走查故障见 D05|PAD-01|
+|H01h|H 12-07 PAD-01 / 诊断 / P3|[21:17:47 只见开窗](evidence/virtual-pad-open-only-2117.png)。单次 L 已入队也可能没有中间日志，无法区分接收与写出|旧 ≤21:17:03 构建|离线关闭 c347413，`mapped_input_stages_are_reported_once_without_unmapped_keys_or_key_releases` 按窗口记录各阶段，`opening_boundary_keeps_first_tap_and_diagnostics_in_its_generation` 核对归属|—|
+|H01i|H 12-07 PAD-01 / LOCK / P2|开窗期间宿主已启用，较早的待机广播覆盖快照，控制状态显示相反|旧 ≤12-07 开发回放|离线关闭 c347413，`tauri.test.ts` 枚举快照前、后、再次读取期间的启用、待机和不可用切换|PAD-01|
+|H02|H 12-07 PAD-02 / LOCK / P1|按住 D 切窗松手，停止操作数秒后仍有动作。慢写可重放积压输入，现场触发环节未确定|旧 ≤12-07，构建未知|离线关闭 c347413，`expired_manual_backlog_neutralizes_without_replaying_or_recording_old_actions` 验 100 ms 过期归中，`keyboard_window_after_slow_write_merges_fields_and_records_only_wire_changes` 验写完后至少 30 ms 才发下一帧。另测物理松键见 G28a/b|PAD-02|
+|H03|H 12-07 PAD-03 / 浮窗 / P2|拖到文字上，标题、关闭钮及矩形底板可见，[旧图](evidence/virtual-pad-window-before.png)可区分窗体样式和外壳透明问题|旧 ≤12-07，构建未知|离线关闭 9ea7aa4、c347413、e9c29bf、0bb9dd3，`real_win32_pad_styles_and_dpi_size_survive_non_client_redraw`、`verify-pad-pixels.mjs` 验 100×100 逻辑像素、实体遮字和透明四角。像素工具另见 G25a|PAD-03|
+|H04|H 12-07 PAD-04 / LOCK / P1|外部文本框输入 L、P，控制态两键都能打字。钩子只允许本应用前台接管|迁 e1cfbdc|离线关闭 c347413，`original_routing_accepts_remapped_keys_only_in_control`、`global_gameplay_keeps_held_keys_across_focus`。控制态只留 p，待机及关窗后均为 lp|PAD-04|
+|H05a|H 12-08 开发回放 / 浮窗 / P2|两指按住，第二指先松开并丢失捕获，误取消第一指的切换|旧 ≤e9c29bf|离线关闭 0bb9dd3、f0d4113，`virtual-pad.test.ts` 验第一指切换一次、宿主取消零次|触屏|
+|H05b|H 12-08 开发回放 / 浮窗 / P2|右拖 100→110，另一指针取消，再拖到 120。宿主清掉拖动基点，窗口到 130|旧 ≤0bb9dd3|离线关闭 f0d4113，`virtual-pad.test.ts` 仅所属指针可取消，最终位置 120|触屏|
+|H06|H 12-08 HUNT-01 = A.1 / 01 / P0|[放大画面直接捕获](HARDWARE_VALIDATION.md#自动定点--首轮直接捕获-seedhunt-01)，分起点前双 HOME，眼睛离开识别框，首轮无法测种。玩家构建未知|迁 ac2f576|离线关闭 dd91719、ecf4dd1，`spec01_preserves_capture_and_correction_views_until_a_seed_script`、`zoom_is_checked_only_before_starting_a_seed_script` 验直接捕获保持放大，第二轮脚本前再查|01|
+|H07|H 12-10 REC-01 / 记录、21 / P1|[产生搜索快照后进入轮次记录](HARDWARE_VALIDATION.md#records-snapshot-black-screen)，运行中、停机后均黑屏。网关仅给顶层 seed0/1，页面直接读取嵌套 seed。玩家构建未知|迁 e9cba5a|离线关闭 f08d369，`search_snapshot_wire_and_records_snapshots_always_include_seed_object` 验规范化快照，`wave3-tools.test.ts` 验嵌套、顶层及缺省回退|REC-01|
 
 ## A · 12-08 原版逐项对照
 
@@ -458,19 +464,19 @@ G 取自上述 173 个提交中可定位的源码差异和回归。日期取首�
 
 |编号|来源 / SPEC / 级别|最小输入及根因|引入|状态、修复和回归|HW|
 |---|---|---|---|---|---|
-|A01|A.1 / 01、08 / P0|御三家锁定后仍在放大画面，托管入口跳过退出放大，直接识别博士对话|迁 0db179f|待验 01dd053，`zoom_recovery_failure_stops_before_starter_dialogue` 失败即停，未启动对话|01、06|
-|A02|A.2 / 08 / P0|NPC=1，目标 401，博士对话起点 201。测种沿用普通 Adv 0，奇偶性相反，漏掉可达目标|迁 ac2f576|待验 01dd053、dd91719，托管从 Adv 1 交接，`reachable_requires_correct_parity_and_strict_preparation_window`、`managed_starter_selects_at_target_minus_delay`。关菜单消耗另见 X01|06|
-|A03|A.3 / 09 / P0|开启同步且收窄体型，唯一匹配在另一队首。固定一种首位生成候选，漏锁|迁 ac2f576|待验 dd91719 增加双表，5ea1c8d 按体型启用，`spec09_prepare_search_searches_other_lead_iff_size_range_is_narrowed`、`spec09_same_batch_prefers_the_active_lead_at_equal_adv`。旧槽问题见 B1-03|07|
-|A04|A.4 / 17 / P2|无限循环连续三轮同 Seed，原始候选数大于零但全部不可达，按原始数计数导致继续重开|迁 ac2f576|待验 dd91719、ffb229e，`spec17_three_same_seed_rounds_stop_when_filtered_rows_are_all_unreachable` 第三轮熔断。已锁定后错过的撤回决定见 R02|10|
-|A05|A.5 / 10 / P1|过场眼睛位置已变，普通失败策略选补救，过场校正连败两次仍用起点模板抓 40 眨|迁 ac2f576|待验 dd91719、ffb229e，`spec10_transition_failure_restarts_while_normal_failure_recaptures_in_place` 区分按轮重开与原地补救。普通补救成功另见 R01|04|
-|A06|A.6 / 18 / P2|自动校正 20 眨传空手柄租约，第 10 眨漏 L 100 ms|迁 ac2f576|待验 dd91719，`transition_correction_waits_for_the_frozen_clock`、`keepalive_failures_are_warnings_at_every_scheduled_blink` 验 7 眨不发、20 眨只发一次。手动入口见 G13|03|
-|A07a|A.7 / 11 / P1|撞闪脚本 8 秒，文字在第 2、6 秒出现。脚本返回才开读帧游标，漏掉两段对话|迁 ac2f576|待验 dd91719，`spec11_observer_reads_during_the_hit_and_is_reaped_on_error` 验并行监看与失败回收，游走按进战信号启动|08|
-|A07b|A.7 / 11 / P1|脚本第 1 秒结束，文字在第 3、30 秒出现。间隔 27 秒，第二段按 25 秒提前超时|迁 ac2f576|待验 dd91719 改两段各 30 秒，`spec11_ordinary_hit_uses_two_timeout_origins` 验第二段 29 秒成功、31 秒超时。首段起算另见 B04|08|
-|A08a|A.8 / 12 / P1|387、390、393 关闭托管，自定义脚本出现「去吧／上吧→战斗」，按托管开关选普通判词导致超时|迁 ac2f576|待验 dd91719 按物种选词，`custom_starter_task_judges_using_the_applied_calibration_threshold`。页面提示见 B2-08，判定框见 C04d|08|
-|A08b|A.8 / 12 / P1|自定义御三家判闪无读数，保护只认托管，可能反查、逃跑或重开而丢现场|迁 ac2f576|待验 dd91719，`spec12_and_20_preserve_unknown_and_hold_capture_only_for_enabled_shiny` 验未知停机。关闭识别的历史结果见 B1-06|08|
-|A09|A.9 / 19 / P2|未闪且有更晚候选，反查、逃跑均启用，先捕捉翻页破坏逃跑起点。初修又按旧战斗时钟提前排除晚候选|迁 ac2f576|待验 dd91719、ffb229e，12-09 `8c3d065` 按原表先逃跑再校正，`spec19_and_21_replay_escape_then_relock_or_reverse_in_the_last_battle` 验续锁、耗尽与末场反查|10|
-|A10|A.10 / 20 / P2|判到闪光，录像脚本留空，仅保留当前帧停机，漏发默认录像键|迁 ac2f576|待验 dd91719、ffb229e，按新定案用统一开关和内建 Capture 5000 ms，`spec12_and_20_preserve_unknown_and_hold_capture_only_for_enabled_shiny`、`spec20_ignores_the_legacy_record_asset`|08|
-|A-TID|A.TID 已有 2 / 13、LOOP / P1|64 眨失败，已配置脚本且尚有下一轮，旧 `captureRetries=0` 直接停机，正值则同画面重抓|迁 7bfcac6|待验 dd91719，`capture_and_solver_failures_follow_round_policy`、`capture_timeout_with_zero_legacy_retries_restarts_counted_round` 验捕获与求解失败均服从轮次策略|01、09|
+|A01|A.1 / 01、08 / P0|御三家锁定后仍在放大画面，托管入口跳过退出放大，直接识别博士对话|迁 0db179f|离线关闭 01dd053，`zoom_recovery_failure_stops_before_starter_dialogue` 失败即停，未启动对话|01、06|
+|A02|A.2 / 08 / P0|NPC=1，目标 401，博士对话起点 201。测种沿用普通 Adv 0，奇偶性相反，漏掉可达目标|迁 ac2f576|离线关闭 01dd053、dd91719，托管从 Adv 1 交接，`reachable_requires_correct_parity_and_strict_preparation_window`、`managed_starter_selects_at_target_minus_delay`。关菜单消耗另见 X01|06|
+|A03|A.3 / 09 / P0|开启同步且收窄体型，唯一匹配在另一队首。固定一种首位生成候选，漏锁|迁 ac2f576|离线关闭 dd91719 增加双表，5ea1c8d 按体型启用，0c4774b 的 `spec09_prepare_search_searches_other_lead_iff_size_range_is_narrowed`、`spec09_same_batch_prefers_the_active_lead_at_equal_adv`。旧槽问题见 B1-03|07|
+|A04|A.4 / 17 / P2|无限循环连续三轮同 Seed，原始候选数大于零但全部不可达，按原始数计数导致继续重开|迁 ac2f576|离线关闭 dd91719、ffb229e，`spec17_three_same_seed_rounds_stop_when_filtered_rows_are_all_unreachable` 第三轮熔断。已锁定后错过的撤回决定见 R02|10|
+|A05|A.5 / 10 / P1|过场眼睛位置已变，普通失败策略选补救，过场校正连败两次仍用起点模板抓 40 眨|迁 ac2f576|离线关闭 dd91719、ffb229e，`spec10_transition_failure_restarts_while_normal_failure_recaptures_in_place` 区分按轮重开与原地补救。普通补救成功另见 R01|04|
+|A06|A.6 / 18 / P2|自动校正 20 眨传空手柄租约，第 10 眨漏 L 100 ms|迁 ac2f576|离线关闭 dd91719，e54af4c 的 `transition_correction_waits_for_the_frozen_clock`、`keepalive_failures_are_warnings_at_every_scheduled_blink` 验 7 眨不发、20 眨只发一次。手动入口见 G13|03|
+|A07a|A.7 / 11 / P1|撞闪脚本 8 秒，文字在第 2、6 秒出现。脚本返回才开读帧游标，漏掉两段对话|迁 ac2f576|离线关闭 dd91719，`spec11_observer_reads_during_the_hit_and_is_reaped_on_error` 验并行监看与失败回收，游走按进战信号启动|08|
+|A07b|A.7 / 11 / P1|脚本第 1 秒结束，文字在第 3、30 秒出现。间隔 27 秒，第二段按 25 秒提前超时|迁 ac2f576|离线关闭 dd91719 改两段各 30 秒，e54af4c 的 `spec11_ordinary_hit_uses_two_timeout_origins` 验第二段 29 秒成功、31 秒超时。首段起算另见 B04|08|
+|A08a|A.8 / 12 / P1|387、390、393 关闭托管，自定义脚本出现「去吧／上吧→战斗」，按托管开关选普通判词导致超时|迁 ac2f576|离线关闭 dd91719 按物种选词，e54af4c 的 `custom_starter_task_judges_using_the_applied_calibration_threshold`。页面提示见 B2-08，判定框见 C04d|08|
+|A08b|A.8 / 12 / P1|自定义御三家判闪无读数，保护只认托管，可能反查、逃跑或重开而丢现场|迁 ac2f576|离线关闭 dd91719，`spec12_and_20_preserve_unknown_and_hold_capture_only_for_enabled_shiny` 验未知停机。关闭识别的历史结果见 B1-06|08|
+|A09|A.9 / 19 / P2|未闪且有更晚候选，反查、逃跑均启用，先捕捉翻页破坏逃跑起点。初修又按旧战斗时钟提前排除晚候选|迁 ac2f576|离线关闭 dd91719、ffb229e，12-09 `8c3d065` 按原表先逃跑再校正，`spec19_and_21_replay_escape_then_relock_or_reverse_in_the_last_battle` 验续锁、耗尽与末场反查|10|
+|A10|A.10 / 20 / P2|判到闪光，录像脚本留空，仅保留当前帧停机，漏发默认录像键|迁 ac2f576|离线关闭 dd91719、ffb229e，按新定案用统一开关和内建 Capture 5000 ms，`spec12_and_20_preserve_unknown_and_hold_capture_only_for_enabled_shiny`、`spec20_ignores_the_legacy_record_asset`|08|
+|A-TID|A.TID 已有 2 / 13、LOOP / P1|64 眨失败，已配置脚本且尚有下一轮，旧 `captureRetries=0` 直接停机，正值则同画面重抓|迁 7bfcac6|离线关闭 dd91719，`capture_and_solver_failures_follow_round_policy`、`capture_timeout_with_zero_legacy_retries_restarts_counted_round` 验捕获与求解失败均服从轮次策略|01、09|
 
 ## B · 12-09 复审五项
 
@@ -478,11 +484,11 @@ G 取自上述 173 个提交中可定位的源码差异和回归。日期取首�
 
 |编号|来源 / SPEC / 级别|最小输入及根因|引入|状态、修复和回归|HW|
 |---|---|---|---|---|---|
-|B01|B PAD-05 `d4b8ab2` / LOCK / P0|撞闪倒计时重开手柄按 L，动作租约已空，手动 A 混入本轮|旧 ≤8c3d065|待验 e54af4c，任务级预留贯穿接管、空档与收尾，`reopening_virtual_pad_during_hunt_countdown_blocks_default_l` 验手动 A 从 1 变 0。录制另见 S07|05|
-|B02|B [HUNT-N02](HARDWARE_VALIDATION.md#hunt-n02-config) `ffd369f` / 03 / P0|过场未勾 1 PK NPC，首校仍强制 20 眨，页面无提示。勾选后 NPC 数也须按实际设置|旧 ≤df8e10e|待验 e54af4c，`hunt-spec.test.ts` 验提示与可启动，`transition_correction_waits_for_the_frozen_clock` 验 7 眨线性、20 眨按 0/1/2 只走表|03|
-|B03|B [TOOL-N02](HARDWARE_VALIDATION.md#tool-n02-threshold) `81ba071` / 26 / P2|草苗龟自定义，实测 4 秒，按关键词模式把 4.8 写入托管。普通阈值仍 4，遇 4.5 秒误停|回 ffb229e|待验 e54af4c，`wave3-tools.test.ts` 按应用时开关写回，`custom_starter_task_judges_using_the_applied_calibration_threshold` 验普通读 4.8 判未闪|08|
-|B04|B [普通判闪](HARDWARE_VALIDATION.md#hunt-first-dialog-timeout) / 11 / P1|脚本 0–20 秒，文字第 35、39 秒。并发监看从启动扣首段预算，第 30 秒已超时|回 dd91719|待验 e54af4c，`spec11_ordinary_hit_uses_two_timeout_origins` 验间隔 4 秒、首段缺失第 50 秒超时、第二段跨脚本结束不重置|08|
-|B05|B [眼睛匹配](HARDWARE_VALIDATION.md#seed-match-threshold) `4d5b3e8` / 15 / P1|阈值 0.35 可存，编辑器下限 0.50、部分入口要求大于 0.40，混淆输入范围与闭眼判据|旧 ≤63b5065|待验 e54af4c，`seed_eye_threshold_accepts_the_same_range_in_every_start_path` 验 0、0.01、0.35、0.40、1，逐帧仍严格比较主角 0.01 和小卡比兽 0.40 下界|12|
+|B01|B PAD-05 `d4b8ab2` / LOCK / P0|撞闪倒计时重开手柄按 L，动作租约已空，手动 A 混入本轮|旧 ≤8c3d065|离线关闭 e54af4c，任务级预留贯穿接管、空档与收尾，`reopening_virtual_pad_during_hunt_countdown_blocks_default_l` 验手动 A 从 1 变 0。录制另见 S07|05|
+|B02|B [HUNT-N02](HARDWARE_VALIDATION.md#hunt-n02-config) `ffd369f` / 03 / P0|过场未勾 1 PK NPC，首校仍强制 20 眨，页面无提示。勾选后 NPC 数也须按实际设置|旧 ≤df8e10e|离线关闭 e54af4c，`hunt-spec.test.ts` 验提示与可启动，`transition_correction_waits_for_the_frozen_clock` 验 7 眨线性、20 眨按 0/1/2 只走表|03|
+|B03|B [TOOL-N02](HARDWARE_VALIDATION.md#tool-n02-threshold) `81ba071` / 26 / P2|草苗龟自定义，实测 4 秒，按关键词模式把 4.8 写入托管。普通阈值仍 4，遇 4.5 秒误停|回 ffb229e|离线关闭 e54af4c，`wave3-tools.test.ts` 按应用时开关写回，`custom_starter_task_judges_using_the_applied_calibration_threshold` 验普通读 4.8 判未闪|08|
+|B04|B [普通判闪](HARDWARE_VALIDATION.md#hunt-first-dialog-timeout) / 11 / P1|脚本 0–20 秒，文字第 35、39 秒。并发监看从启动扣首段预算，第 30 秒已超时|回 dd91719|离线关闭 e54af4c，`spec11_ordinary_hit_uses_two_timeout_origins` 验间隔 4 秒、首段缺失第 50 秒超时、第二段跨脚本结束不重置|08|
+|B05|B [眼睛匹配](HARDWARE_VALIDATION.md#seed-match-threshold) `4d5b3e8` / 15 / P1|阈值 0.35 可存，编辑器下限 0.50、部分入口要求大于 0.40，混淆输入范围与闭眼判据|旧 ≤63b5065|离线关闭 e54af4c，`seed_eye_threshold_accepts_the_same_range_in_every_start_path` 验 0、0.01、0.35、0.40、1，逐帧仍严格比较主角 0.01 和小卡比兽 0.40 下界|12|
 
 ## B1 · 12-09 首轮实机前审查
 
@@ -490,46 +496,46 @@ G 取自上述 173 个提交中可定位的源码差异和回归。日期取首�
 
 |编号|来源 / SPEC / 级别|最小输入及根因|引入|状态、修复和回归|HW|
 |---|---|---|---|---|---|
-|B1-01|B1.1 / 03 / P1|测种选 `config_cave.json`，编辑 `config_transition.json` 后两槽都变成过场 ID。两入口共用 `hunt.seed` 保存通知|旧 0ccb337|待验 5ea1c8d，`hunt-review.test.ts` 分离 `hunt.transition`，验直接编辑及预检补齐、取消、保存和重开|03|
-|B1-02|B1.2 / 03 / P1|未选过场 ID，唯一预设 `config_starter_room.json` 自动显示却不可编辑，启用过场后仍报缺配置|旧 ≤0ccb337|待验 5ea1c8d，`hunt-review.test.ts` 验无、单、多预设及失效 ID，未选显示「请选择」，正预留且有脚本才必需|03|
-|B1-03a|B1.3 / 09 / P1|481 固执，配置随包测种、过帧、撞闪，开启同步就额外要求 `sync_switch`、`sync_shiny`，六槽方案被拒|回 dd91719|待验 5ea1c8d，`spec09_both_sync_modes_use_the_bundled_six_slots`、`spec09_switch_commits_only_on_success_and_does_not_leak` 验过帧副本切换，`spec09_only_sync_roamers_override_teleport_slot_for_each_lead` 限 481、488|07|
-|B1-03b|B1.3 / 09 / P1|无身高体重筛选也查双表，产生额外换队首动作。与 A03 的漏查方向相反|回 dd91719|待验 5ea1c8d，`spec09_only_body_filters_search_the_other_lead`。已填写但全范围见 B2-04，空槽候选见 S03b|07|
-|B1-04a|B1.4 / 05 / P1|最大等待 0、目标 Adv 100，过帧选 `录屏.txt`，只检查可编译，40 眨后实际按 Capture 5000|迁 b2945e8|待验 5ea1c8d，`invalid_selected_advance_is_rejected_before_any_button` 拦截缺 `_目标帧数` 的脚本。声明位置和类型见 S04a/b|04|
-|B1-04b|B1.4 / 05 / P1|过帧文件选定后被移走，预检仍按未选的可选项处理，允许启动|迁 b2945e8|待验 5ea1c8d，`selected_advance_requires_a_compiled_target_parameter` 验已选文件可加载且可编译。主动留空规则后改，见 R03、S03a/b|04|
-|B1-05|B1.5 / 15 / P1|64×64 画面，16×16 模板配 8×8 框。自动预检没比两边尺寸，先发 ZL 后报错|迁 ≤b2945e8|待验 5ea1c8d，`template_must_fit_in_the_search_region_and_video`、`manual_capture_and_probe_validate_both_template_edges_before_any_input` 验同尺寸及任一边小 1 像素|12|
-|B1-06|B1.6 / 12 / P1|普通单次，阈值 0 且无反查，把流程执行完成写为 `notShiny`，无依据显示未出闪|迁 ac2f576|待验 5ea1c8d，`disabled_judgment_records_unknown_with_each_round_policy`、`history_preserves_round_outcome_independently_of_the_stop_code` 分开停机码与判闪结论|08|
-|B1-07|B1.7 / 30 / P1|纯按键 `取名.txt` 同目录中未引用的 `.IL` 仅含左花括号。打包遍历所有标签，单个坏 JSON 阻断脚本|迁 ≤3efef73|待验 5ea1c8d，`damaged_labels_only_block_scripts_that_reference_them`、`preflight_and_start_report_only_referenced_corrupt_labels` 只在主文件或导入实际引用时拒绝|09|
-|B1-08|B1.8 / 15 / P3|编辑器接受 Time Delay −1 秒，保存才失败，控件下限与后端非负要求不一致|旧 ≤3efef73|待验 5ea1c8d，`seed_delay_only_saves_nonnegative_finite_seconds`、`hunt-review.test.ts` 验负值、零和小数，保留 `timelineNpc=-1`|12|
-|B1-09|B1.9 定案 / 31 / P1|达克莱伊 Adv 0，目标 99、Delay 30、`_闪帧=60`，余 9 帧，固定副本比原版多等 52 次|旧 ≤3efef73|待验 5ea1c8d，`spec31_original_final_adjust_and_fixed_wait_boundaries` 验副本改 8、内存 Adv 加 1。补偿和原时钟相位见 S01、X04，未声明等待见 R02|03|
-|B1-10|B1.10 定案 / 32 / P1|SP 选择 483，网关固定 BDSP、12345/54321，放行版本独占，部分展示 PID 也与存档不同|旧 e9cba5a|待验 5ea1c8d，`hunt_profile_rejects_exclusive_targets_before_any_input`、`hunt_search_uses_the_trainer_profile_frozen_at_admission` 验档案预检、冻结和搜索。残缺档案另见 G26a/b|07|
+|B1-01|B1.1 / 03 / P1|测种选 `config_cave.json`，编辑 `config_transition.json` 后两槽都变成过场 ID。两入口共用 `hunt.seed` 保存通知|旧 0ccb337|离线关闭 5ea1c8d，`hunt-review.test.ts` 分离 `hunt.transition`，验直接编辑及预检补齐、取消、保存和重开|03|
+|B1-02|B1.2 / 03 / P1|未选过场 ID，唯一预设 `config_starter_room.json` 自动显示却不可编辑，启用过场后仍报缺配置|旧 ≤0ccb337|离线关闭 5ea1c8d，`hunt-review.test.ts` 验无、单、多预设及失效 ID，未选显示「请选择」，正预留且有脚本才必需|03|
+|B1-03a|B1.3 / 09 / P1|481 固执，配置随包测种、过帧、撞闪，开启同步就额外要求 `sync_switch`、`sync_shiny`，六槽方案被拒|回 dd91719|离线关闭 5ea1c8d，`spec09_both_sync_modes_use_the_bundled_six_slots`、`spec09_switch_commits_only_on_success_and_does_not_leak` 验过帧副本切换，`spec09_only_sync_roamers_override_teleport_slot_for_each_lead` 限 481、488|07|
+|B1-03b|B1.3 / 09 / P1|无身高体重筛选也查双表，产生额外换队首动作。与 A03 的漏查方向相反|回 dd91719|离线关闭 5ea1c8d，`spec09_only_body_filters_search_the_other_lead`。已填写但全范围见 B2-04，空槽候选见 S03b|07|
+|B1-04a|B1.4 / 05 / P1|最大等待 0、目标 Adv 100，过帧选 `录屏.txt`，只检查可编译，40 眨后实际按 Capture 5000|迁 b2945e8|离线关闭 5ea1c8d，`invalid_selected_advance_is_rejected_before_any_button` 拦截缺 `_目标帧数` 的脚本。声明位置和类型见 S04a/b|04|
+|B1-04b|B1.4 / 05 / P1|过帧文件选定后被移走，预检仍按未选的可选项处理，允许启动|迁 b2945e8|离线关闭 5ea1c8d，`selected_advance_requires_a_compiled_target_parameter` 验已选文件可加载且可编译。主动留空规则后改，见 R03、S03a/b|04|
+|B1-05|B1.5 / 15 / P1|64×64 画面，16×16 模板配 8×8 框。自动预检没比两边尺寸，先发 ZL 后报错|迁 ≤b2945e8|离线关闭 5ea1c8d，`template_must_fit_in_the_search_region_and_video`、`manual_capture_and_probe_validate_both_template_edges_before_any_input` 验同尺寸及任一边小 1 像素|12|
+|B1-06|B1.6 / 12 / P1|普通单次，阈值 0 且无反查，把流程执行完成写为 `notShiny`，无依据显示未出闪|迁 ac2f576|离线关闭 5ea1c8d，`disabled_judgment_records_unknown_with_each_round_policy`、`history_preserves_round_outcome_independently_of_the_stop_code` 分开停机码与判闪结论|08|
+|B1-07|B1.7 / 30 / P1|纯按键 `取名.txt` 同目录中未引用的 `.IL` 仅含左花括号。打包遍历所有标签，单个坏 JSON 阻断脚本|迁 ≤3efef73|离线关闭 5ea1c8d，`damaged_labels_only_block_scripts_that_reference_them`、`preflight_and_start_report_only_referenced_corrupt_labels` 只在主文件或导入实际引用时拒绝|09|
+|B1-08|B1.8 / 15 / P3|编辑器接受 Time Delay −1 秒，保存才失败，控件下限与后端非负要求不一致|旧 ≤3efef73|离线关闭 5ea1c8d，`seed_delay_only_saves_nonnegative_finite_seconds`、`hunt-review.test.ts` 验负值、零和小数，保留 `timelineNpc=-1`|12|
+|B1-09|B1.9 定案 / 31 / P1|达克莱伊 Adv 0，目标 99、Delay 30、`_闪帧=60`，余 9 帧，固定副本比原版多等 52 次|旧 ≤3efef73|离线关闭 5ea1c8d，`spec31_original_final_adjust_and_fixed_wait_boundaries` 验副本改 8、内存 Adv 加 1。补偿和原时钟相位见 S01、X04，未声明等待见 R02|03|
+|B1-10|B1.10 定案 / 32 / P1|SP 选择 483，网关固定 BDSP、12345/54321，放行版本独占，部分展示 PID 也与存档不同|旧 e9cba5a|离线关闭 5ea1c8d，`hunt_profile_rejects_exclusive_targets_before_any_input`、`hunt_search_uses_the_trainer_profile_frozen_at_admission` 验档案预检、冻结和搜索。残缺档案另见 G26a/b|07|
 
 ## A 补录 · 12-08 规格初稿与候选回归
 
 下表补齐 `96e2938` 的审计编号和当晚 `ffb229e`、`ecf4dd1` 的验收反例。AN 以规格号编号。初稿对应的迁移实现可在 `f0d4113` 核对，`≤` 只给已证实存在问题的上界。现行验收按[规格追踪表](BEHAVIOR_SPEC.md#9-落地追踪总表)。定点分支见[运行器与回放](../crates/bdsp_automation/src/hunt.rs)，时钟边界见[观测与走表](../crates/bdsp_rng/tests/spec03_25_blink.rs)，设备故障见[控制器保护](../crates/bdsp_automation/tests/spec06_video_fault.rs)。
 
 |编号|来源 / SPEC / 级别|最小输入及根因|引入|状态、修复和回归|HW|
-|AN01|A 候选 `c3d1ea8` / 01 / P0|测种脚本前画面已放大但未装 OCR，恢复函数直接返回，跳过缩放检查|迁 ≤ffb229e|待验 ecf4dd1，`zoom_recovery_checks_geometry_without_ocr`、`zoom_recovery_requires_distinct_frames_and_verifies_home` 验独立双帧与退出复验。断流单帧见 AN06c|01|
-|AN02a|A HUNT-N01 / 02 / P0|预留 500、剩 501，旧分支直接过场，剩 500 却不过场。比较方向反了|迁 ac2f576|待验 dd91719、ffb229e，`spec02_and_05_split_at_reserve_and_keep_advancing_until_wait` 验先过 1 帧，等于预留才过场|02|
-|AN02b|A HUNT-N01 / 02 / P0|预留 0、已选过场脚本，任意正剩余量都触发过场，还要求过场模板|迁 ≤f0d4113|待验 dd91719，`spec02_zero_reserve_does_not_require_a_transition_template` 验禁用过场、仅走普通推进|02|
-|AN03a|A HUNT-N02 / 03 / P0|过场后按普通提示和上限校正，真实观测超出该窗口，首次定位失败|迁 ac2f576|待验 dd91719，`spec03_transition_uses_full_first_search_then_the_template_mode` 首校无提示搜 0～1,000,000，再校正沿用过场模板。首校眨数后按 B02 定案|03|
-|AN03b|A HUNT-N02 / 03 / P0|20 眨成功后仍线性等待，网关只交接 NPC 和勾选值，白屏等待与两段推进补偿未生效|迁 ac2f576、e9cba5a|待验 01dd053、dd91719，`timeline_agrees_with_archived_counter_at_compensation_and_wild_blinks`、`spec03_and_07_timeline_hit_waits_for_the_actual_event_and_skips_overdue_targets` 验冻结时钟贯穿撞闪|03|
-|AN03c|A 第 25 项 / 03 / P0|20 眨观测取自 Adv 130,000，提示 0，前 20,000 帧落空就返回失败|迁 d474933|待验 01dd053、dd91719，`noisy_hint_miss_reuses_observation_in_full_search` 复用同批观测回退至全域，不重复采集|03|
-|AN03d|A 第 25 项 / 03 / P0|7 眨上限允许超过百万，观测从 1,001,000 开始，普通求解器仍截到百万|迁 d474933|待验 01dd053、dd91719，`bounded_reidentification_accepts_last_frame_at_and_above_default_limit` 验设定上下限和闭区间末帧|03|
-|AN04|A HUNT-N06 / 04 / P0|过场并逃跑回到起点，仍用过场模板校正，已过场标志阻止再次过场|迁 ac2f576|待验 dd91719、ffb229e，`spec04_escape_restores_tracking_and_normal_template_before_second_transition` 验复位后切回普通模板和线性时钟|04|
-|AN05a|A HUNT-N03 / 05 / P0|最大等待 300，首段过帧并校正后仍剩 650。已过帧标志禁止第二段，远目标提前放弃|迁 ac2f576|待验 dd91719，`spec02_and_05_split_at_reserve_and_keep_advancing_until_wait` 验 650、510、301 继续推进，300 等待|04|
-|AN05b|A HUNT-N03 / 05 / P0|出洞后再过帧，脚本的 `$地下过帧` 仍取原文件值，沿用洞内动作|迁 ≤f0d4113|待验 dd91719，`spec05_advance_clears_legacy_underground_variable_for_each_post_transition_segment` 验每段执行副本置 0|04|
-|AN05c|A HUNT-N03 / 05 / P0|出洞后需推进 1,001，重测阈值 1,000，旧分支在不同画面用起点模板重测|旧 ≤f0d4113|待验 dd91719，`spec02_and_05_split_at_reserve_and_keep_advancing_until_wait` 验直接重开。普通阈值见 G09b，等待内换队首见 X05|04|
-|AN06a|A HUNT-N04、TID-N06 / 06 / P0|倒计时中采集源报告硬故障但未换代，门禁只查代数与手柄，仍可能发游戏键，故障原因丢失|迁 ≤f0d4113|待验 01dd053、dd91719、ffb229e，`source_lost_during_wait_blocks_the_next_game_button`、`video_fault_parks_controller_and_notifies_during_preparation_and_wait` 验阻键、归中、HOME 和通知|05|
-|AN06b|A 候选 `c3d1ea8` / 06 / P0|实时源已有首帧，此后一直无帧。按暂时缺帧处理，6.1 秒后倒计时仍可继续|旧 ≤ffb229e|待验 ecf4dd1，`running_frame_fault_has_an_inclusive_five_second_boundary` 验满 5 秒封住本代，`starter_countdown_blocks_buttons_after_sustained_video_outage`、`tid_countdown_blocks_naming_after_sustained_video_outage` 验零游戏输入|05|
-|AN06c|A 候选 `8ced7c4` / 06 / P0|断流仅剩一帧黑边亮框，单帧几何误认放大，无 OCR 确认也可能额外双 HOME|回 ecf4dd1|待验 6a16251，`sustained_no_frames_without_ocr_confirmation_sends_one_home`、`sustained_no_frames_with_ocr_confirmation_sends_three_homes`，只认末帧 OCR 确认|05|
-|AN07a|A HUNT-N05 / 07 / P0|同 Seed 有两个可达目标，准备期间错过第一帧，旧分支直接放弃整轮|迁 ac2f576|待验 dd91719，`spec07_missed_first_input_advances_within_the_same_window`、`spec07_trigger_boundaries_and_repeated_misses_use_one_batch` 验等于可发、迟到顺延、整批耗尽|03|
-|AN07b|A 候选 `8ced7c4` / 07、17、21 / P0|扫描 150 万帧期间又推进 3 帧，早期区块的旧时钟仍用于选优及熔断计数，锁到了已过期行|旧 ≤ecf4dd1|待验 6a16251、b6d7d3e，`spec07_run_locks_a_live_target_after_scanning_1_500_000_frames`、`spec07_and_17_search_results_follow_the_clock_at_the_end_of_the_window` 按扫完时刻复核|03、10|
-|AN08|A STARTER-N01 / 08 / P0|Adv 1、目标 239，整数余量看似有 19 拍，测量时首拍已消耗，实际不足 19.190 秒|迁 ac2f576|待验 01dd053、dd91719，`nineteenth_tick_is_late_from_starter_adv_one` 拒 239、收 241，严格大于准备余量。奇偶交接见 A02，微秒边界见 X01|06|
-|AN18a|A SEED-N02 / 18 / P2|手动或试测第 10 眨，租约获取失败被转为空值，写入失败事件也未显示|迁 3a51ca7|待验 01dd053、dd91719、ffb229e，`keepalive_lease_and_write_errors_are_visible_in_manual_and_probe` 验占用及真实写入错误可见|03、12|
-|AN18b|A 候选 `c3d1ea8` / 18 / P2|自动 TID 第 10 眨 L 写失败并换代，只剩设备丢失，遮住具体眨次和底层错误|旧 ≤ffb229e|待验 ecf4dd1，`tenth_blink_write_failure_is_reported_before_device_loss`、`every_scheduled_tid_keepalive_reports_failure_and_final_blink_sends_no_keepalive` 验 10～60 眨与末眨|09|
-|AN21|A 候选 `c3d1ea8` / 17、21 / P0|前 20 万行都不可达，尾部仍有匹配，展示上限截掉搜索和计数，误判空轮|旧 ≤ffb229e|待验 ecf4dd1、6a16251，`spec21_reaches_unfiltered_candidates_at_the_end_of_a_large_window`、`spec21_and_17_count_the_inclusive_large_window_before_applying_the_table_limit` 验尾行可锁且不误熔断|02、10|
-|AN22|A TID-N02 / 22 / P2|界面输入 1,000,000 帧，预检将搜索范围硬编码为最多 999,999 帧，拒绝有效设置|迁 b2945e8|待验 dd91719、ffb229e，`range_bounds_and_large_scan_reach_final_candidate` 验 10 亿帧上限及末候选。多目标池本身沿用原规则|09|
-|AN23|A TID-N03 / 23 / P2|小卡比兽第 64 次闭眼后不再来帧。继续等睁眼导致求解延迟或超时|迁 ≤f0d4113|待验 01dd053，`munchlax_64_stops_on_the_last_closed_frame_and_hands_off_adv_zero` 验末次闭眼即封存。主角双眨见 G19a/b|09|
+|AN01|A 候选 `c3d1ea8` / 01 / P0|测种脚本前画面已放大但未装 OCR，恢复函数直接返回，跳过缩放检查|迁 ≤ffb229e|离线关闭 ecf4dd1，`zoom_recovery_checks_geometry_without_ocr`、`zoom_recovery_requires_distinct_frames_and_verifies_home` 验独立双帧与退出复验。断流单帧见 AN06c|01|
+|AN02a|A HUNT-N01 / 02 / P0|预留 500、剩 501，旧分支直接过场，剩 500 却不过场。比较方向反了|迁 ac2f576|离线关闭 dd91719、ffb229e，`spec02_and_05_split_at_reserve_and_keep_advancing_until_wait` 验先过 1 帧，等于预留才过场|02|
+|AN02b|A HUNT-N01 / 02 / P0|预留 0、已选过场脚本，任意正剩余量都触发过场，还要求过场模板|迁 ≤f0d4113|离线关闭 dd91719，`spec02_zero_reserve_does_not_require_a_transition_template` 验禁用过场、仅走普通推进|02|
+|AN03a|A HUNT-N02 / 03 / P0|过场后按普通提示和上限校正，真实观测超出该窗口，首次定位失败|迁 ac2f576|离线关闭 dd91719，`spec03_transition_uses_full_first_search_then_the_template_mode` 首校无提示搜 0～1,000,000，再校正沿用过场模板。首校眨数后按 B02 定案|03|
+|AN03b|A HUNT-N02 / 03 / P0|20 眨成功后仍线性等待，网关只交接 NPC 和勾选值，白屏等待与两段推进补偿未生效|迁 ac2f576、e9cba5a|离线关闭 01dd053、dd91719，`timeline_agrees_with_archived_counter_at_compensation_and_wild_blinks`、`spec03_and_07_timeline_hit_waits_for_the_actual_event_and_skips_overdue_targets` 验冻结时钟贯穿撞闪|03|
+|AN03c|A 第 25 项 / 03 / P0|20 眨观测取自 Adv 130,000，提示 0，前 20,000 帧落空就返回失败|迁 d474933|离线关闭 01dd053、dd91719，`noisy_hint_miss_reuses_observation_in_full_search` 复用同批观测回退至全域，不重复采集|03|
+|AN03d|A 第 25 项 / 03 / P0|7 眨上限允许超过百万，观测从 1,001,000 开始，普通求解器仍截到百万|迁 d474933|离线关闭 01dd053、dd91719，`bounded_reidentification_accepts_last_frame_at_and_above_default_limit` 验设定上下限和闭区间末帧|03|
+|AN04|A HUNT-N06 / 04 / P0|过场并逃跑回到起点，仍用过场模板校正，已过场标志阻止再次过场|迁 ac2f576|离线关闭 dd91719、ffb229e，`spec04_escape_restores_tracking_and_normal_template_before_second_transition` 验复位后切回普通模板和线性时钟|04|
+|AN05a|A HUNT-N03 / 05 / P0|最大等待 300，首段过帧并校正后仍剩 650。已过帧标志禁止第二段，远目标提前放弃|迁 ac2f576|离线关闭 dd91719，`spec02_and_05_split_at_reserve_and_keep_advancing_until_wait` 验 650、510、301 继续推进，300 等待|04|
+|AN05b|A HUNT-N03 / 05 / P0|出洞后再过帧，脚本的 `$地下过帧` 仍取原文件值，沿用洞内动作|迁 ≤f0d4113|离线关闭 dd91719，`spec05_advance_clears_legacy_underground_variable_for_each_post_transition_segment` 验每段执行副本置 0|04|
+|AN05c|A HUNT-N03 / 05 / P0|出洞后需推进 1,001，重测阈值 1,000，旧分支在不同画面用起点模板重测|旧 ≤f0d4113|离线关闭 dd91719，`spec02_and_05_split_at_reserve_and_keep_advancing_until_wait` 验直接重开。普通阈值见 G09b，等待内换队首见 X05|04|
+|AN06a|A HUNT-N04、TID-N06 / 06 / P0|倒计时中采集源报告硬故障但未换代，门禁只查代数与手柄，仍可能发游戏键，故障原因丢失|迁 ≤f0d4113|离线关闭 01dd053、dd91719、ffb229e，`source_lost_during_wait_blocks_the_next_game_button`、`video_fault_parks_controller_and_notifies_during_preparation_and_wait` 验阻键、归中、HOME 和通知|05|
+|AN06b|A 候选 `c3d1ea8` / 06 / P0|实时源已有首帧，此后一直无帧。按暂时缺帧处理，6.1 秒后倒计时仍可继续|旧 ≤ffb229e|离线关闭 ecf4dd1，`running_frame_fault_has_an_inclusive_five_second_boundary` 验满 5 秒封住本代，`starter_countdown_blocks_buttons_after_sustained_video_outage`、`tid_countdown_blocks_naming_after_sustained_video_outage` 验零游戏输入|05|
+|AN06c|A 候选 `8ced7c4` / 06 / P0|断流仅剩一帧黑边亮框，单帧几何误认放大，无 OCR 确认也可能额外双 HOME|回 ecf4dd1|离线关闭 6a16251，`sustained_no_frames_without_ocr_confirmation_sends_one_home`、`sustained_no_frames_with_ocr_confirmation_sends_three_homes`，只认末帧 OCR 确认|05|
+|AN07a|A HUNT-N05 / 07 / P0|同 Seed 有两个可达目标，准备期间错过第一帧，旧分支直接放弃整轮|迁 ac2f576|离线关闭 dd91719，b6d7d3e 的 `spec07_missed_first_input_advances_within_the_same_window`、`spec07_trigger_boundaries_and_repeated_misses_use_one_batch` 验等于可发、迟到顺延、整批耗尽|03|
+|AN07b|A 候选 `8ced7c4` / 07、17、21 / P0|扫描 150 万帧期间又推进 3 帧，早期区块的旧时钟仍用于选优及熔断计数，锁到了已过期行|旧 ≤ecf4dd1|离线关闭 6a16251、b6d7d3e，`spec07_run_locks_a_live_target_after_scanning_1_500_000_frames`、`spec07_and_17_search_results_follow_the_clock_at_the_end_of_the_window` 按扫完时刻复核|03、10|
+|AN08|A STARTER-N01 / 08 / P0|Adv 1、目标 239，整数余量看似有 19 拍，测量时首拍已消耗，实际不足 19.190 秒|迁 ac2f576|离线关闭 01dd053、dd91719，`nineteenth_tick_is_late_from_starter_adv_one` 拒 239、收 241，严格大于准备余量。奇偶交接见 A02，微秒边界见 X01|06|
+|AN18a|A SEED-N02 / 18 / P2|手动或试测第 10 眨，租约获取失败被转为空值，写入失败事件也未显示|迁 3a51ca7|离线关闭 01dd053、dd91719、ffb229e，`keepalive_lease_and_write_errors_are_visible_in_manual_and_probe` 验占用及真实写入错误可见|03、12|
+|AN18b|A 候选 `c3d1ea8` / 18 / P2|自动 TID 第 10 眨 L 写失败并换代，只剩设备丢失，遮住具体眨次和底层错误|旧 ≤ffb229e|离线关闭 ecf4dd1，`tenth_blink_write_failure_is_reported_before_device_loss`、`every_scheduled_tid_keepalive_reports_failure_and_final_blink_sends_no_keepalive` 验 10～60 眨与末眨|09|
+|AN21|A 候选 `c3d1ea8` / 17、21 / P0|前 20 万行都不可达，尾部仍有匹配，展示上限截掉搜索和计数，误判空轮|旧 ≤ffb229e|离线关闭 ecf4dd1、6a16251，`spec21_reaches_unfiltered_candidates_at_the_end_of_a_large_window`、`spec21_and_17_count_the_inclusive_large_window_before_applying_the_table_limit` 验尾行可锁且不误熔断|02、10|
+|AN22|A TID-N02 / 22 / P2|界面输入 1,000,000 帧，预检将搜索范围硬编码为最多 999,999 帧，拒绝有效设置|迁 b2945e8|离线关闭 dd91719、ffb229e，`range_bounds_and_large_scan_reach_final_candidate` 验 10 亿帧上限及末候选。多目标池本身沿用原规则|09|
+|AN23|A TID-N03 / 23 / P2|小卡比兽第 64 次闭眼后不再来帧。继续等睁眼导致求解延迟或超时|迁 ≤f0d4113|离线关闭 01dd053，`munchlax_64_stops_on_the_last_closed_frame_and_hands_off_adv_zero` 验末次闭眼即封存。主角双眨见 G19a/b|09|
 
 ### 试测、通知、OCR 和录制
 
@@ -537,19 +543,19 @@ G 取自上述 173 个提交中可定位的源码差异和回归。日期取首�
 
 |编号|来源 / SPEC / 级别|最小输入及根因|引入|状态、修复和回归|HW|
 |---|---|---|---|---|---|
-|AN15a|A PROBE-N01 / 15 / P1|编辑 NPC 或过场参数后未保存即试测，入口可读草稿，正式采集却读已保存配置，结果不能复用|迁 3a51ca7|待验 dd91719、ffb229e，`probe_rejects_missing_config_or_unsaved_changes_before_looking_for_video`、`transition_probe_uses_the_saved_correction_mode_and_advanced_settings` 验保存提示及实际试测参数|12|
-|AN15b|A PROBE-N02 / 15 / P1|试测或自动流程求解成功后返回 Seed 工具，缺少各入口共享的最近成功结果，仍见旧值|旧 ≤f0d4113|待验 dd91719、ffb229e，`probe_and_manual_seed_capture_share_recent_success_and_use_saved_parameters`、`capture-spec.test.ts` 验事件、快照和手动锚点相互独立|12|
-|AN16a|A TOOL-N01 / 16 / P1|凭据已验证，点私聊或群聊绑定，网关固定返回失败，没有监听回传|迁 e9cba5a|待验 01dd053、dd91719、ffb229e，`matched_code_auto_saves_once_and_refreshes_all_recipients`、`cancellation_rejects_stale_bindings_on_each_transition` 验六位码、换码、取消及保存|11|
-|AN16b|A TOOL-N01 / 16 / P1|加载带 `user_openid`、`group_openid` 的旧配置，序列化只认驼峰键，已绑定收件方显示为空|迁 e9cba5a|待验 01dd053、dd91719，`legacy_recipient_fields_survive_loading` 兼容旧键并保留额外群|11|
-|AN25|A SEED-N03 / 25 / P2|手动测种或 7 眨校正后已过 1.017 秒，线性走表沿用观测量化周期，比自动走表提前推进|迁 ≤f0d4113|待验 01dd053、dd91719，`linear_ticks_use_tracking_period_at_every_npc_stride` 验首拍及第 1,000 拍按 1.018 秒，Timeline 另计|12|
-|AN26|A TOOL-N02 / 26 / P2|判闪校准测得 4 秒，仅返回间隔，缺建议阈值和应用入口，打开页面也未按物种选默认判词|迁 ≤f0d4113|待验 dd91719、ffb229e，`calibration_suggests_one_point_two_times_the_measured_interval_in_either_mode`、`wave3-tools.test.ts` 验 4.8 秒、手动反选、确认写回。错写模式见 B03|08|
-|AN27a|A TOOL-N03 / 27 / P2|反查后立即读笔记，翻页按住和等待自动为 100/100 ms、手动为 100/250 ms，可能读到切页动画|迁 ac2f576、3a51ca7|待验 01dd053、dd91719，`standard_lease_timing_rejects_frames_taken_before_each_deadline` 验笔记稳定 1 秒，右键 200 ms、松开后再等 2 秒取新帧|12|
-|AN27b|A TOOL-N03 / 27 / P2|笔记地点换行，个性文字移出框，局部读取失败时无全图补缺|迁 ≤f0d4113|待验 01dd053、dd91719，`note_crop_missing_characteristic_uses_full_frame_without_overwriting_nature`、`partial_notes_skip_unconfigured_fields_and_reject_ambiguous_fallback` 仅补唯一命中|12|
-|AN27c|A 自动反查 / 27 / P1|能力六项都读到合法数字却查无匹配。原扩框循环在数字读全时就返回，错误读数没有复查机会|迁 1eb5eee、ac2f576|待验 01dd053、dd91719，`spec27_reverse_rechecks_all_three_crops_when_valid_digits_match_nothing`、`retries_ocr_and_reverse_lookup_in_one_bounded_loop` 验间隔 0.5 秒取新帧，按 0%、+12%、+24% 重查|10、12|
-|AN27d|A TOOL-N03 / 27 / P2|只存性格或 HP 框点「测试全部」，旧入口遍历八框、总要求手柄，不能只测所选项|迁 3a51ca7|待验 01dd053、dd91719、ffb229e，`partial_stats_test_every_subset_without_requiring_six_boxes`、`test_all_with_only_hp_waits_for_the_stable_stats_and_expands_the_box`。只测笔记不翻页|12|
-|AN29a|A ECS-N01 / 29 / P1|短按后立刻暂停或停止，串口已经写出，观察线程尚未消费就结算录制，导出缺失这次操作|迁 3a51ca7|待验 dd91719，`pause_or_stop_keeps_the_press_already_in_the_serial_driver` 验在途按下与边沿排空|13|
-|AN29b|A ECS-N01 / 29 / P1|按住 A 直接停止，结算只生成文本，没有立即释放 Switch 上的按键|迁 3a51ca7|待验 01dd053、dd91719，`recording_finish_releases_every_held_control`、`ending_recording_preserves_written_edges_and_trims_idle_waits` 验导出 UP 与实际归中。自动接管例外见 S07|13|
-|AN30|A ECS-N02 / 30 / P3|开录后空等，松手后再空等，导出带首尾 WAIT，空录也产生等待|迁 fba0a2e|待验 01dd053，`recording_idle_does_not_change_exports`、`empty_recording_has_no_wait` 验裁剪空闲，动作间及实际按住时间保留|13|
+|AN15a|A PROBE-N01 / 15 / P1|编辑 NPC 或过场参数后未保存即试测，入口可读草稿，正式采集却读已保存配置，结果不能复用|迁 3a51ca7|离线关闭 dd91719、ffb229e，`probe_rejects_missing_config_or_unsaved_changes_before_looking_for_video`、`transition_probe_uses_the_saved_correction_mode_and_advanced_settings` 验保存提示及实际试测参数|12|
+|AN15b|A PROBE-N02 / 15 / P1|试测或自动流程求解成功后返回 Seed 工具，缺少各入口共享的最近成功结果，仍见旧值|旧 ≤f0d4113|离线关闭 dd91719、ffb229e，`probe_and_manual_seed_capture_share_recent_success_and_use_saved_parameters`、`capture-spec.test.ts` 验事件、快照和手动锚点相互独立|12|
+|AN16a|A TOOL-N01 / 16 / P1|凭据已验证，点私聊或群聊绑定，网关固定返回失败，没有监听回传|迁 e9cba5a|离线关闭 01dd053、dd91719、ffb229e，`matched_code_auto_saves_once_and_refreshes_all_recipients`、`cancellation_rejects_stale_bindings_on_each_transition` 验六位码、换码、取消及保存|11|
+|AN16b|A TOOL-N01 / 16 / P1|加载带 `user_openid`、`group_openid` 的旧配置，序列化只认驼峰键，已绑定收件方显示为空|迁 e9cba5a|离线关闭 01dd053、dd91719，`legacy_recipient_fields_survive_loading` 兼容旧键并保留额外群|11|
+|AN25|A SEED-N03 / 25 / P2|手动测种或 7 眨校正后已过 1.017 秒，线性走表沿用观测量化周期，比自动走表提前推进|迁 ≤f0d4113|离线关闭 01dd053、dd91719，`linear_ticks_use_tracking_period_at_every_npc_stride` 验首拍及第 1,000 拍按 1.018 秒，Timeline 另计|12|
+|AN26|A TOOL-N02 / 26 / P2|判闪校准测得 4 秒，仅返回间隔，缺建议阈值和应用入口，打开页面也未按物种选默认判词|迁 ≤f0d4113|离线关闭 dd91719、ffb229e，`calibration_suggests_one_point_two_times_the_measured_interval_in_either_mode`、`wave3-tools.test.ts` 验 4.8 秒、手动反选、确认写回。错写模式见 B03|08|
+|AN27a|A TOOL-N03 / 27 / P2|反查后立即读笔记，翻页按住和等待自动为 100/100 ms、手动为 100/250 ms，可能读到切页动画|迁 ac2f576、3a51ca7|离线关闭 01dd053、dd91719，`standard_lease_timing_rejects_frames_taken_before_each_deadline` 验笔记稳定 1 秒，右键 200 ms、松开后再等 2 秒取新帧|12|
+|AN27b|A TOOL-N03 / 27 / P2|笔记地点换行，个性文字移出框，局部读取失败时无全图补缺|迁 ≤f0d4113|离线关闭 01dd053、dd91719，`note_crop_missing_characteristic_uses_full_frame_without_overwriting_nature`、`partial_notes_skip_unconfigured_fields_and_reject_ambiguous_fallback` 仅补唯一命中|12|
+|AN27c|A 自动反查 / 27 / P1|能力六项都读到合法数字却查无匹配。原扩框循环在数字读全时就返回，错误读数没有复查机会|迁 1eb5eee、ac2f576|离线关闭 01dd053、dd91719，`spec27_reverse_rechecks_all_three_crops_when_valid_digits_match_nothing`、`retries_ocr_and_reverse_lookup_in_one_bounded_loop` 验间隔 0.5 秒取新帧，按 0%、+12%、+24% 重查|10、12|
+|AN27d|A TOOL-N03 / 27 / P2|只存性格或 HP 框点「测试全部」，旧入口遍历八框、总要求手柄，不能只测所选项|迁 3a51ca7|离线关闭 01dd053、dd91719、ffb229e，`partial_stats_test_every_subset_without_requiring_six_boxes`、`test_all_with_only_hp_waits_for_the_stable_stats_and_expands_the_box`。只测笔记不翻页|12|
+|AN29a|A ECS-N01 / 29 / P1|短按后立刻暂停或停止，串口已经写出，观察线程尚未消费就结算录制，导出缺失这次操作|迁 3a51ca7|离线关闭 dd91719，`pause_or_stop_keeps_the_press_already_in_the_serial_driver` 验在途按下与边沿排空|13|
+|AN29b|A ECS-N01 / 29 / P1|按住 A 直接停止，结算只生成文本，没有立即释放 Switch 上的按键|迁 3a51ca7|离线关闭 01dd053、dd91719，`recording_finish_releases_every_held_control`、`ending_recording_preserves_written_edges_and_trims_idle_waits` 验导出 UP 与实际归中。自动接管例外见 S07|13|
+|AN30|A ECS-N02 / 30 / P3|开录后空等，松手后再空等，导出带首尾 WAIT，空录也产生等待|迁 fba0a2e|离线关闭 01dd053，`recording_idle_does_not_change_exports`、`empty_recording_has_no_wait` 验裁剪空闲，动作间及实际按住时间保留|13|
 
 ### 原有正确行为、规则变更及范围决定
 
