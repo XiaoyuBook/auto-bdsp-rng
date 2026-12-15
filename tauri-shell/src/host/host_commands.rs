@@ -218,6 +218,8 @@ impl HostState {
                 use std::sync::mpsc::RecvTimeoutError;
                 let mut last_keyboard = None;
                 while !stop.load(Ordering::Acquire) {
+                    #[cfg(test)]
+                    idle::before_wait();
                     match events.recv_timeout(Duration::from_millis(50)) {
                         Ok(envelope) => {
                             let _ = app.emit(BACKEND_EVENT, &envelope);
@@ -2049,4 +2051,31 @@ mod regression_tests {
         assert!(host.set_keymap(next).is_err());
         assert_eq!(host.keymap.lock().unwrap().bindings(), &mapping);
     }
+}
+
+#[cfg(test)]
+#[path = "../../../crates/bdsp_core_gateway/tests/support/idle.rs"]
+mod idle;
+
+#[test]
+#[ignore = "Windows 空闲进程基准，串行运行"]
+fn bench_core_events_idle() {
+    use bdsp_core_gateway::GatewayOptions;
+
+    // 使用正式转发线程与真实网关，创建宿主但不开窗口，排除 WebView 绘制及设备输入。
+    let app = tauri::Builder::default()
+        .any_thread()
+        .manage(HostState::default())
+        .build(tauri::generate_context!())
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = GatewayOptions::new(dir.path(), dir.path());
+    options.ocr = Some(Arc::new(vision_ops::ocr::MockOcrEngine::fixed("", 1.0)));
+    let gateway = Arc::new(CoreGateway::new(options).unwrap());
+    let host = app.state::<HostState>();
+    host.attach_gateway(gateway.clone());
+    host.forward_events(app.handle().clone(), &gateway).unwrap();
+    idle::measure("tauri-core-events");
+    host.teardown();
+    gateway.shutdown_drain().unwrap();
 }

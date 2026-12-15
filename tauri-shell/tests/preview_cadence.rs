@@ -118,8 +118,13 @@ fn gateway_encodes_only_the_latest_requested_frame_across_windows() {
 
 #[test]
 #[ignore = "本机预览性能测量，请在空闲时运行"]
-fn report_1080p_preview_delivery() {
+fn bench_1080p_preview_delivery() {
     for source_fps in [30, 60] {
+        let mut rates = [0.0; 3];
+        let mut preview = [0.0; 3];
+        let mut idle = [0.0; 3];
+        let mut delivered_total = 0;
+        let mut encoded_total = 0;
         let (_dir, gateway, state) = fixture();
         let mut capture = state.capture().lock().unwrap();
         let source = SyntheticSource::color_bars(
@@ -167,41 +172,47 @@ fn report_1080p_preview_delivery() {
             }
             thread::sleep(period);
         }
-        let initial_encodes = state.capture().lock().unwrap().preview_encodes();
-        let mut delivered = 0;
-        let initial_cpu = cpu_seconds();
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(4) {
-            let tick = Instant::now();
-            if let Some(seq) = next(after) {
-                after = Some(seq);
-                delivered += 1;
+        // 每轮都独立检查交付下限和停止请求后的编码数，保留最慢一轮的失败信号。
+        for index in 0..rates.len() {
+            let initial_encodes = state.capture().lock().unwrap().preview_encodes();
+            let mut delivered = 0;
+            let initial_cpu = cpu_seconds();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(4) {
+                let tick = Instant::now();
+                if let Some(seq) = next(after) {
+                    after = Some(seq);
+                    delivered += 1;
+                }
+                thread::sleep(period.saturating_sub(tick.elapsed()));
             }
-            thread::sleep(period.saturating_sub(tick.elapsed()));
+            let elapsed = start.elapsed().as_secs_f64();
+            preview[index] = (cpu_seconds() - initial_cpu) * 100.0 / elapsed;
+            let encodes = state.capture().lock().unwrap().preview_encodes();
+            encoded_total += encodes - initial_encodes;
+            delivered_total += delivered;
+            let fps = f64::from(delivered) / elapsed;
+            rates[index] = fps;
+            assert!(
+                fps >= 20.0,
+                "1080p/{source_fps} 实测 {fps:.2} FPS，低于 20 FPS；{elapsed:.2} 秒交付 {delivered} 张不同 JPEG"
+            );
+            let idle_cpu = cpu_seconds();
+            let idle_start = Instant::now();
+            thread::sleep(Duration::from_secs(1));
+            idle[index] = (cpu_seconds() - idle_cpu) * 100.0 / idle_start.elapsed().as_secs_f64();
+            assert_eq!(
+                state.capture().lock().unwrap().preview_encodes(),
+                encodes,
+                "停止请求后仍在编码"
+            );
         }
-        let elapsed = start.elapsed().as_secs_f64();
-        let preview_cpu = (cpu_seconds() - initial_cpu) * 100.0 / elapsed;
-        let encodes = state.capture().lock().unwrap().preview_encodes();
-        let measured_encodes = encodes - initial_encodes;
-        let fps = f64::from(delivered) / elapsed;
+        rates.sort_by(f64::total_cmp);
+        preview.sort_by(f64::total_cmp);
+        idle.sort_by(f64::total_cmp);
         println!(
-            "1080p/{source_fps} 输入，{elapsed:.2} 秒交付 {delivered} 张不同 JPEG，{fps:.1} FPS，编码 {measured_encodes} 次，进程 CPU {preview_cpu:.1}%（单核为 100%）"
-        );
-        assert!(
-            fps >= 20.0,
-            "1080p/{source_fps} 实测 {fps:.2} FPS，低于 20 FPS；{elapsed:.2} 秒交付 {delivered} 张不同 JPEG"
-        );
-        let idle_cpu = cpu_seconds();
-        let idle_start = Instant::now();
-        thread::sleep(Duration::from_secs(1));
-        println!(
-            "仅合成采集，进程 CPU {:.1}%（单核为 100%）",
-            (cpu_seconds() - idle_cpu) * 100.0 / idle_start.elapsed().as_secs_f64()
-        );
-        assert_eq!(
-            state.capture().lock().unwrap().preview_encodes(),
-            encodes,
-            "停止请求后仍在编码"
+            "1080p/{source_fps} n=3 × 4s delivered={delivered_total} encoded={encoded_total} median/max fps={:.2}/{:.2} process_cpu_pct={:.2}/{:.2} capture_only_pct={:.2}/{:.2}",
+            rates[1], rates[2], preview[1], preview[2], idle[1], idle[2],
         );
         gateway.shutdown_drain().unwrap();
     }

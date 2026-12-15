@@ -684,6 +684,8 @@ impl CoreGateway {
                 gateway.events.sync_logs(&gateway.logs);
                 gateway.persist_logs();
                 drop(gateway);
+                #[cfg(all(test, windows))]
+                idle::before_wait();
                 thread::park_timeout(Duration::from_millis(16));
             }
         })
@@ -758,6 +760,8 @@ fn load_ocr<'a>(
     roots: impl Iterator<Item = &'a Path>,
     logs: &LogHub,
 ) -> Option<Arc<dyn OcrEngine>> {
+    #[cfg(all(test, windows))]
+    let _probe = bench::OcrProbe::start();
     discover_ocr(roots, logs, |dir| {
         OrtPaddleOcrEngine::open(dir, dir.join(OCR_RUNTIME_NAME), OcrBackend::DirectMl)
             .map(|engine| Arc::new(engine) as Arc<dyn OcrEngine>)
@@ -887,6 +891,13 @@ fn normalize_windows_ocr_dir(dir: &Path) -> PathBuf {
     }
     normalized
 }
+
+#[cfg(all(test, windows))]
+#[path = "../tests/support/idle.rs"]
+mod idle;
+
+#[cfg(all(test, windows))]
+mod bench;
 
 #[cfg(test)]
 mod ocr_discovery_tests {

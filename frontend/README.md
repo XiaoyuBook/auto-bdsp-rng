@@ -15,6 +15,7 @@ npm.cmd run dev      # http://127.0.0.1:5173/
 | `npm run dev` | 开发服务器（含样例后端） |
 | `npm run build` | 类型检查 + 生产构建到 `dist/` |
 | `npm test` | 单元测试（宿主适配器、任务状态、框选几何等） |
+| `npx vitest run src/desktop/preview-bench.test.ts` | 用虚拟时钟逐帧统计主窗和独立预览窗的 store 监听、选择器、序列化、React 渲染及画布绘制次数 |
 | `npm run verify:build-order` | 在临时目录检查干净构建、开发后构建、构建后开发再构建及重复构建的所有产物路径和 SHA-256 |
 | `npm run shots` | 验收走查：用本机 Edge 无头浏览器走通关键情形，断言并截图到 `screenshots/`（需先 `npm run dev`；可用 `EDGE=` 指定浏览器路径） |
 | `npm run verify:r2` | 第二轮整改验收：条件组、Seed 配置新增/编辑与眼睛画布、搜索选择器、表单对齐、监看栏，截图到 `screenshots/r2/` |

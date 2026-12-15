@@ -48,3 +48,5 @@ cargo clippy --manifest-path crates/Cargo.toml -p bdsp_core_gateway --all-featur
 cargo run --locked --manifest-path crates/Cargo.toml -p bdsp_core_gateway --features specta --bin export-core-contract
 powershell -ExecutionPolicy Bypass -File scripts/check-rust-architecture.ps1
 ```
+
+Windows 下在仓库根目录运行 `cargo test --release --locked --manifest-path crates/Cargo.toml -p bdsp_core_gateway --all-features -- --ignored --nocapture --test-threads=1 bench`，测量观察线程空闲唤醒和进程 CPU 时间，并在独立进程的每次网关启动中单列 OCR 加载耗时和工作集增量。启动基准从 `BDSP_BENCH_RESOURCE_DIR` 下的 `ocr/` 读取[发行资源](../../tauri-shell/README.md#ocr-资源加载)。变量缺省时使用应用的默认漫游数据目录，配置和脚本使用测试临时目录。

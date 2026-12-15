@@ -36,6 +36,13 @@ const MAX_IN_FLIGHT: usize = 4;
 // 首次 1080p JPEG 转码在低性能设备或调试构建中可能超过 1 秒。
 const LIVE_WAIT: Duration = Duration::from_millis(2500);
 
+#[cfg(test)]
+thread_local! {
+    // respond 同步处理一次请求，只计当前测试线程在 /live 路径实际触发的操作。
+    static LIVE_SUBSCRIPTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LIVE_COPY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy)]
 struct FrameStamp {
     generation: u64,
@@ -245,6 +252,8 @@ impl ProtocolState {
                     .body(Vec::new())
                     .expect("固定响应头"));
             }
+            #[cfg(test)]
+            LIVE_SUBSCRIPTIONS.set(LIVE_SUBSCRIPTIONS.get() + 1);
             (capture.subscribe_preview(), raw.frame_seq)
         };
         // 其他窗口可能已取得同帧，也可能正在编码。请求只等待一份共享结果。
@@ -263,6 +272,8 @@ impl ProtocolState {
                 .retain_live_frame(raw.clone())
                 .map_err(|_| ProtocolError::Expired)?;
         }
+        #[cfg(test)]
+        LIVE_COPY_BYTES.set(LIVE_COPY_BYTES.get() + frame.bytes.len());
         self.frame_response(&raw, "image/jpeg", frame.bytes.to_vec())
     }
 
@@ -558,6 +569,82 @@ mod tests {
     fn assert_expired(response: Response<Vec<u8>>) {
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(response.body(), b"FRAME_EXPIRED");
+    }
+
+    #[test]
+    #[ignore = "1080p 协议请求成本，独立统计新帧、另一窗口同帧和 204"]
+    fn bench_live_request_cost() {
+        use video_hub::{
+            CaptureSource,
+            synthetic::{Fault, SyntheticSource},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let gateway =
+            Arc::new(CoreGateway::new(GatewayOptions::new(dir.path(), dir.path())).unwrap());
+        let state = ProtocolState::from_gateway(gateway.clone());
+        let hub = gateway.frame_hub();
+        let generation = hub.generation();
+        let url = format!("{PREVIEW_ORIGIN}/live/{generation}");
+        let mut source =
+            SyntheticSource::color_bars("bars", generation, 1920, 1080, 30, Fault::None).unwrap();
+        const N: usize = 21;
+        #[derive(Default)]
+        struct Costs {
+            time_ns: [usize; N],
+            copies: [usize; N],
+            subscriptions: [usize; N],
+        }
+        let mut samples: [Costs; 3] = Default::default();
+        let mut after = None;
+        // 由同一线程依次请求新帧、另一个窗口读取同帧、带相同游标查询。每张原帧只编码一次。
+        for index in 0..N {
+            let frame = source.next_frame(1_000).unwrap();
+            hub.publish(frame.clone()).unwrap();
+            let first = after.map_or_else(|| url.clone(), |seq| format!("{url}?after={seq}"));
+            let same = format!("{url}?after={}", frame.frame_seq);
+            let mut jpeg = None;
+            for (case, path) in [&first, &url, &same].into_iter().enumerate() {
+                let request = Request::get(path.as_str()).body(()).unwrap();
+                let start = Instant::now();
+                let response = state.respond(&request);
+                let sample = &mut samples[case];
+                sample.time_ns[index] = start.elapsed().as_nanos() as usize;
+                sample.copies[index] = LIVE_COPY_BYTES.take();
+                sample.subscriptions[index] = LIVE_SUBSCRIPTIONS.take();
+                if case == 2 {
+                    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                    assert!(response.body().is_empty());
+                } else {
+                    assert_frame(&response, "image/jpeg", &frame);
+                    assert!(response.body().starts_with(b"\xff\xd8\xff"));
+                    if let Some(first) = &jpeg {
+                        assert_eq!(first, response.body());
+                    }
+                    jpeg = Some(response.into_body());
+                }
+            }
+            after = Some(frame.frame_seq);
+        }
+        assert_eq!(state.capture().lock().unwrap().preview_encodes(), N as u64);
+        for (case, sample) in ["new", "second-window", "204"]
+            .into_iter()
+            .zip(&mut samples)
+        {
+            sample.time_ns.sort_unstable();
+            sample.copies.sort_unstable();
+            sample.subscriptions.sort_unstable();
+            println!(
+                "live {case} n={N} median/max time_ns={}/{} copied_bytes={}/{} subscriptions={}/{}",
+                sample.time_ns[N / 2],
+                sample.time_ns[N - 1],
+                sample.copies[N / 2],
+                sample.copies[N - 1],
+                sample.subscriptions[N / 2],
+                sample.subscriptions[N - 1]
+            );
+        }
+        gateway.shutdown_drain().unwrap();
     }
 
     #[test]
