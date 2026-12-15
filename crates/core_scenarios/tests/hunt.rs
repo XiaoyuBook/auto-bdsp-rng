@@ -2178,3 +2178,139 @@ fn spec09_static_size_uses_fresh_draws_after_duplicate_guaranteed_ivs() {
     }
     replay.shutdown();
 }
+
+#[test]
+fn spec06_recording_loss_hands_the_neutral_controller_to_home_before_stopping() {
+    use controller_port::{MockEasyConTransport, SwitchReport};
+    use video_hub::VideoError;
+
+    // SPEC-06/20：截图键尚未按满 5 秒时断流。覆盖末帧正常、放大、玩家主动停止和手柄换代。仅视频故障且原手柄在线才退 HOME。
+    for (elapsed, zoomed, cancel, replace) in [
+        (2_000, false, false, false),
+        (4_990, true, false, false),
+        (10, false, true, false),
+        (250, true, false, true),
+    ] {
+        let (fault, source) = mpsc::channel();
+        let (read, reads) = mpsc::channel();
+        let mut replay = Replay::new(
+            move |image, path, _| match (path, image.width(), image.bytes()[0]) {
+                (OcrPath::DetRec, 10, 140) => {
+                    read.send(()).unwrap();
+                    "出现了！".into()
+                }
+                (OcrPath::DetRec, 10, 127) => "去吧".into(),
+                (OcrPath::DetRec, 64, _) if zoomed => "缩放模式".into(),
+                _ => String::new(),
+            },
+            |_| {},
+        );
+        replay
+            .core
+            .video_capture()
+            .lock()
+            .unwrap()
+            .start(ControlledCapture(source), 1_000)
+            .unwrap();
+        let corpus = corpus();
+        let mut setup = config(vec![exact(&rows(golden_seed(&corpus))[60])]);
+        setup["scripts"]["reverse"] = Value::Null;
+        setup["loop"] = json!({"kind":"once"});
+        setup["shinyThresholdSec"] = json!(1.0);
+        setup["autoRecordOnShiny"] = json!(true);
+        let run = replay.request("hunt.start", json!({"config":setup}));
+        let anchor = replay.capture(1, &corpus);
+        let progress = replay.event("progress", |_| true);
+        replay
+            .clock
+            .tick_to(anchor + progress["progress"]["etaMs"].as_f64().unwrap().ceil() as u64);
+        let fence = replay.release_after(replay.capture_fence, |r| r.buttons == [SwitchButton::A]);
+        replay.event("phase", |e| e["label"] == "读取撞闪结果");
+        replay.next_frame(replay.clock.now_ms() + 20, 4, "定点判闪");
+        reads.recv_timeout(replay::WAIT).unwrap();
+        replay.next_frame(replay.clock.now_ms() + 1_000, 5, "定点判闪");
+        let capture = replay.pressed_index(fence, |r| r.buttons == [SwitchButton::Capture]);
+        let start = replay.clock.now_ms();
+        // SPEC-LOCK：松开截图键后的第二个中立包模拟 25 ms 串口写入。不能让异步析构抢占保护动作的租约。
+        let (sent, received) = mpsc::channel();
+        let clock = replay.clock.clone();
+        let writes = AtomicUsize::new(0);
+        replay.serial.observe_reports(move |r| {
+            let _ = sent.send(clock.now_ms());
+            if writes.fetch_add(1, Ordering::Relaxed) == 1 && *r == SwitchReport::NEUTRAL {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        replay.clock.tick_to(start + elapsed);
+        let port = replay.core.controller_port();
+        assert!(port.output().automation_reserved && port.output().lease_active);
+        let replacement = MockEasyConTransport::new();
+        if replace {
+            // SPEC-LOCK：换代先释放旧端点，不能把旧任务的退桌面动作转发给新手柄。
+            let generation = port.output().connection_generation;
+            assert_ne!(
+                port.connect_with("VIRTUAL-NEXT", Box::new(replacement.clone()))
+                    .unwrap(),
+                generation
+            );
+        }
+        if cancel {
+            replay.request("task.stop", json!({"runId":run["runId"]}));
+        } else {
+            fault.send(VideoError::SourceLost).unwrap();
+        }
+        let mut expected = vec![SwitchReport::NEUTRAL];
+        let mut times = vec![0u64];
+        if !cancel && !replace {
+            times.extend(if zoomed {
+                &[0, 0, 100, 200, 300, 800, 900][..]
+            } else {
+                &[0, 0, 100][..]
+            });
+            // SPEC-06：录像松键、保护归中、每次 HOME 按 100 ms 再松开。双击间隔 100 ms，退出放大后等 500 ms。
+            expected.push(SwitchReport::NEUTRAL);
+            let mut before = capture + 1;
+            for index in 0..if zoomed { 3 } else { 1 } {
+                if index != 0 {
+                    replay
+                        .clock
+                        .tick_to(replay.clock.now_ms() + if index == 1 { 100 } else { 500 });
+                }
+                before = replay.release_after(before, |r| r.buttons == [SwitchButton::Home]);
+                expected.push(SwitchReport {
+                    buttons: vec![SwitchButton::Home],
+                    ..SwitchReport::NEUTRAL
+                });
+                expected.push(SwitchReport::NEUTRAL);
+            }
+        }
+        let stop = replay.event("run.stopped", |_| true);
+        assert_eq!(stop["report"]["inputsStopped"], true, "{stop}");
+        assert_eq!(&replay.reports()[capture + 1..], expected);
+        assert_eq!(
+            received
+                .try_iter()
+                .map(|at| at - start - elapsed)
+                .collect::<Vec<_>>(),
+            times
+        );
+        assert!(
+            replacement
+                .reports()
+                .iter()
+                .all(|r| *r == SwitchReport::NEUTRAL)
+        );
+        assert!(!port.output().input_locked());
+        if !cancel && !replace {
+            assert_eq!(stop["report"]["code"], "deviceLost");
+            assert_eq!(stop["report"]["controllerNeutral"]["status"], "unconfirmed");
+            assert!(
+                stop["report"]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("SOURCE_LOST")
+            );
+        }
+        replay.shutdown();
+    }
+}

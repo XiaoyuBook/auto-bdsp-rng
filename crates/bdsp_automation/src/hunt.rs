@@ -2739,12 +2739,15 @@ impl HuntRound<'_, '_, '_> {
 
     fn record_shiny(&self) -> Result<(), WorkflowFailure> {
         let lease = self.ctx.lease()?;
-        self.ctx.with_action(self.ctx.action_context().tap_button(
-            &lease,
-            SwitchButton::Capture,
-            5000,
-        ))?;
-        lease.release_neutral()?;
+        let result = self
+            .ctx
+            .action_context()
+            .tap_button(&lease, SwitchButton::Capture, 5000);
+        // SPEC-06/20/LOCK：断流或取消也会松开截图键。先交还已归中的租约再上报错误，
+        // 否则异步析构仍占用串口，紧接着的 HOME 保护会被自己的录像租约拦住。
+        let released = lease.release_neutral();
+        self.ctx.with_action(result)?;
+        released?;
         Ok(())
     }
 
