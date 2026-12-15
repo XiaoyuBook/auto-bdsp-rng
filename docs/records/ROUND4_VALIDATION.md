@@ -1,6 +1,6 @@
 # 第四轮专项修复与验收记录
 
-2026-12-14，Windows x64（WSL 编辑，Windows 同步副本编译与运行）。开工基线 `ae7eab6`，本轮只处理第三轮独立验收发现的四个缺陷和一项 WebView2 测试问题，未新增业务功能，也未修改[禁止变更范围](#未变更的业务范围)内的行为。实体设备项目继续列在[实机复测安排](HARDWARE_VALIDATION.md#2026-12-14-第四轮复测补充)。
+2026-12-14，Windows x64（WSL 编辑，Windows 同步副本编译与运行）。开工基线 `ae7eab6`，本轮只处理第三轮独立验收发现的四个缺陷和一项 WebView2 测试问题，未新增业务功能，也未修改[禁止变更范围](#未变更的业务范围)内的行为。实体设备项目继续列在[实机复测安排](../HARDWARE_VALIDATION.md#2026-12-14-第四轮复测补充)。
 
 | 任务 | 状态 | 提交 | 结论 |
 | --- | --- | --- | --- |
@@ -35,12 +35,12 @@
 
 | 位置 | 覆盖 |
 | --- | --- |
-| [`empty_or_truncated_full_requests_cannot_reset_saved_player_settings`](../crates/bdsp_core_gateway/tests/hunt_transactions.rs) | 原始反例、`{}`、缺 `config`、`null`/数组/字符串/数字/布尔、只有目标；13 个必填字段逐一缺失（带/不带更新列表）、置 `null`、错误类型；固定种子 `0x5EED0401` 的 48 组随机缺失组合。每例分别走保存、预检、启动，均返回“原配置未修改”，`hunt.json` 与样本库逐字节不变，内存、重新读取、重启一致。旧客户端缺省 6 个后续字段沿用已保存值；合法全量保存、单项 Delay、扩展字段、档案、脚本与托管表保留；首次创建 `{}` 建立默认档案 |
-| [`explicit_update_lists_never_turn_stale_draft_delays_into_slots`](../crates/bdsp_core_gateway/tests/hunt_transactions.rs) | 387、390、393、483、493 × 陈旧表项、顶层 `delay`+`delaySpecies`、托管表、全物种 100；只改阈值并提交空列表后表为空，重启后托管仍 66、普通仍 100。显式普通 100 托管拒绝启动，专属 70 优先，其他御三家仍 66。两种旧调用仍可首次填写且不改已有槽 |
-| [`preflight_save_and_start_reject_the_same_explicit_delay_updates`](../crates/bdsp_core_gateway/tests/hunt_transactions.rs) | 8 种策略 × 0、1、66、77、78、`u32::MAX`，伪造 `nextEstimate`，单条及普通/托管混合多物种批量。预检 Delay 项、保存、启动三者结论一致，消息定位图鉴 390 与托管模式；预检无副作用，拒绝时两个文件逐字节不变 |
-| [`preflight_and_scripts.rs`](../crates/bdsp_automation/tests/preflight_and_scripts.rs) | `delay_update_issue` 使 Delay 项缺失、保留修复入口并阻止就绪 |
-| [前端轮次用例](../frontend/src/pages/hunt-review.test.ts) `新一轮按实际冻结值重置下轮预计` | 三只御三家及普通 483 × Fixed/Last：首轮前事件、连续三轮、同轮重复快照、跨物种和跨模式事件、保存回执先到与事件先到、重连回放、上一任务结束后立即启动新任务 |
-| [`reconnect_drops_estimates_superseded_by_a_new_round`](../crates/bdsp_core_gateway/src/events.rs) | 三只御三家与普通模式：新一轮作废旧估算，同轮 `round.started`/`round.updated` 保留本轮估算，回放顺序在本轮摘要之后 |
+| [`empty_or_truncated_full_requests_cannot_reset_saved_player_settings`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs) | 原始反例、`{}`、缺 `config`、`null`/数组/字符串/数字/布尔、只有目标；13 个必填字段逐一缺失（带/不带更新列表）、置 `null`、错误类型；固定种子 `0x5EED0401` 的 48 组随机缺失组合。每例分别走保存、预检、启动，均返回“原配置未修改”，`hunt.json` 与样本库逐字节不变，内存、重新读取、重启一致。旧客户端缺省 6 个后续字段沿用已保存值；合法全量保存、单项 Delay、扩展字段、档案、脚本与托管表保留；首次创建 `{}` 建立默认档案 |
+| [`explicit_update_lists_never_turn_stale_draft_delays_into_slots`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs) | 387、390、393、483、493 × 陈旧表项、顶层 `delay`+`delaySpecies`、托管表、全物种 100；只改阈值并提交空列表后表为空，重启后托管仍 66、普通仍 100。显式普通 100 托管拒绝启动，专属 70 优先，其他御三家仍 66。两种旧调用仍可首次填写且不改已有槽 |
+| [`preflight_save_and_start_reject_the_same_explicit_delay_updates`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs) | 8 种策略 × 0、1、66、77、78、`u32::MAX`，伪造 `nextEstimate`，单条及普通/托管混合多物种批量。预检 Delay 项、保存、启动三者结论一致，消息定位图鉴 390 与托管模式；预检无副作用，拒绝时两个文件逐字节不变 |
+| [`preflight_and_scripts.rs`](../../crates/bdsp_automation/tests/preflight_and_scripts.rs) | `delay_update_issue` 使 Delay 项缺失、保留修复入口并阻止就绪 |
+| [前端轮次用例](../../frontend/src/pages/hunt-review.test.ts) `新一轮按实际冻结值重置下轮预计` | 三只御三家及普通 483 × Fixed/Last：首轮前事件、连续三轮、同轮重复快照、跨物种和跨模式事件、保存回执先到与事件先到、重连回放、上一任务结束后立即启动新任务 |
+| [`reconnect_drops_estimates_superseded_by_a_new_round`](../../crates/bdsp_core_gateway/src/events.rs) | 三只御三家与普通模式：新一轮作废旧估算，同轮 `round.started`/`round.updated` 保留本轮估算，回放顺序在本轮摘要之后 |
 
 已有测试夹具中 4 处在落盘后再提交缺必填字段的草稿，正是本轮要拒绝的形态。这些夹具改为以 `HuntConfig::default()` 补齐其余字段，与网关原先隐式补齐的值相同。`spec26_calibration` 原先依赖顶层 `delay` 加 `delayUpdates: []` 隐式填槽，改为显式 `delayUpdates`。未删除或放宽任何断言。
 

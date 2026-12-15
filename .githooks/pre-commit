@@ -1,0 +1,9 @@
+#!/bin/sh
+# 提交前的快速检查（启用：git config core.hooksPath .githooks）。完整测试由 scripts/test-affected.ps1 和 CI 负责。
+# 暂存内容的空白错误；文档门禁检查的是工作区，与暂存区不一致时以 CI 结果为准。
+git diff --cached --check || exit 1
+if command -v node >/dev/null 2>&1; then
+  node scripts/verify-docs.mjs || exit 1
+else
+  echo "未找到 node，跳过文档门禁（CI 仍会检查）。" >&2
+fi

@@ -5,6 +5,9 @@ $ErrorActionPreference = 'Stop'
 $selector = Join-Path $PSScriptRoot 'test-affected.ps1'
 $architecture = '.\scripts\check-rust-architecture.ps1'
 $coreTest = 'cargo test --manifest-path crates/Cargo.toml --locked'
+# R.6/R.7：文档门禁在每个计划的最前面运行，改到门禁本身或全量验收时再加上门禁的测试。
+$docGate = 'node scripts/verify-docs.mjs'
+$docGateTests = 'node --test scripts/verify-docs.test.mjs'
 $frontendAndShell = @(
     'npm.cmd --prefix frontend test'
     'npm.cmd --prefix frontend run build'
@@ -58,7 +61,8 @@ foreach ($case in $scenarioCases.GetEnumerator()) {
 Write-Host "PASS core_scenarios target existence and coverage property ($($coreScenarioTargets -join ', '))"
 
 # 比较实际执行命令及其顺序，忽略场景提示，避免依赖 Pester 或 Git 工作区状态。
-function Assert-Plan([string]$Name, [hashtable]$Options, [string[]]$Expected, [string]$Jobs = '') {
+function Assert-Plan([string]$Name, [hashtable]$Options, [string[]]$Expected, [string]$Jobs = '', [string[]]$Gate = @($docGate)) {
+    $Expected = @($Gate) + @($Expected)
     # 宿主默认限制并行链接。显式指定 Cargo 并发时不得覆盖，验证后恢复调用方环境。
     $previous = $env:CARGO_BUILD_JOBS
     try {
@@ -132,7 +136,7 @@ Assert-Plan 'generated TypeScript contract' @{ ChangedFiles = @('frontend/src/co
     "$coreTest -p bdsp_core_gateway --features specta"
     $frontendAndShell[3]
 )
-Assert-Plan 'full CI suite' @{ Full = $true } @(
+Assert-Plan 'full CI suite' @{ Full = $true } -Gate @($docGate, $docGateTests) -Expected @(
     $frontendAndShell[0]
     $frontendAndShell[1]
     $frontendAndShell[2]
@@ -142,3 +146,7 @@ Assert-Plan 'full CI suite' @{ Full = $true } @(
     $frontendAndShell[3]
 )
 Assert-Plan 'unrelated file' @{ ChangedFiles = @('LICENSE.txt') } @()
+Assert-Plan 'documentation only' @{ ChangedFiles = @('docs/BEHAVIOR_SPEC.md', 'docs/records/README.md') } @()
+foreach ($gateFile in 'scripts/verify-docs.mjs', 'scripts/verify-docs.test.mjs', 'scripts/verify-docs.baseline.json', 'scripts/doc-budgets.json') {
+    Assert-Plan "doc gate $gateFile" @{ ChangedFiles = @($gateFile) } -Gate @($docGate, $docGateTests) -Expected @()
+}

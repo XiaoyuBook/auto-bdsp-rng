@@ -54,7 +54,7 @@ Remove-Item -LiteralPath $replay -Recurse
 
 ## 仓内图像与实机缺口
 
-- 固定资产提交包含 7 个游戏内图像标签、Electron 界面截图、物种图标和洞穴示例静帧。洞穴 JPEG 实测 1280×720，前端示例后端声明的 1920×1080 用于模拟源坐标。当前 Git 树的 `image/` 无文件，未发现跟踪的 `.onnx` 或游戏视频文件。Project_Xs 子模块固定提交包含 23 个眼睛模板、`Nursery.png`、`Repel.png` 和对应配置。[图像标签](../../script/ImgLabel) · [桌面截图](../../frontend/screenshots) · [洞穴示例](../../frontend/public/sample/frame-cave.jpg)
+- 固定资产提交包含 7 个游戏内图像标签、Electron 界面截图、物种图标和洞穴示例静帧。洞穴 JPEG 实测 1280×720，前端示例后端声明的 1920×1080 用于模拟源坐标。当前 Git 树的 `image/` 无文件，未发现跟踪的 `.onnx` 或游戏视频文件。Project_Xs 子模块固定提交包含 23 个眼睛模板、`Nursery.png`、`Repel.png` 和对应配置。[图像标签](../../script/ImgLabel) · [洞穴示例](../../frontend/sample-assets/frame-cave.jpg)
 - PySide6 归档保留眼睛框选教程图 `docs/assets/guide-eye/screenshot.jpg`（1586×1280）、笔记页教程图 `docs/assets/guide-ocr/notes.jpg`（1280×720）、桌面界面截图和三个打包用自定义眼睛模板。
 - T03 需提供有相对时间戳的真实 1920×1080 玩家与小卡比兽视频、红字笔记页与能力页原始连续帧（含扩框和 OCR 掉位）、连续两帧 Switch 放大框及退出帧、御三家白底对话框和两次定拍录像。TID 屏幕校验还需要结束页匹配、不符、读不清的样本及真实检测/识别 ONNX 模型。
 - 用采集卡确认颜色范围、对焦和帧率变化，用 EasyCon 确认握手和掉线情形，用游戏画面校准 NCC 低纹理阈值及 OCR 行为。离线报告只覆盖 JSON 中标明的参考输入与观察值。

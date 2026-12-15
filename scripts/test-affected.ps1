@@ -50,6 +50,8 @@ $allCore = $Full.IsPresent
 $checkShell = $Full.IsPresent
 $checkWindows = $Full.IsPresent
 $offline = $Full.IsPresent
+# R.6/R.7：文档门禁很快，代码移动也会让文档里的行号链接失效，所以每次都运行；改到门禁本身时再跑它的测试。
+$checkDocGate = $Full.IsPresent
 
 function Add-ContractTests([string]$Name) {
     if (-not $contracts.Contains($Name)) { throw "Unknown Rust crate: $Name" }
@@ -84,6 +86,7 @@ try {
     }
     foreach ($path in $ChangedFiles) {
         $file = $path -replace '\\', '/' -replace '^\./', ''
+        if ($file -match '^scripts/(?:verify-docs(?:\.test)?\.mjs|verify-docs\.baseline\.json|doc-budgets\.json)$') { $checkDocGate = $true }
         if ($file -in @('rust-toolchain.toml', 'scripts/test-affected.ps1', 'scripts/test-affected.Tests.ps1', 'scripts/check-rust-architecture.ps1', '.github/workflows/rust-tauri-ci.yml')) {
             $checkCore = $allCore = $checkShell = $true
         } elseif ($file -match '^crates/(Cargo\.(?:toml|lock)$|test_corpus/)') {
@@ -118,6 +121,9 @@ try {
             }
         }
     }
+
+    Invoke-TestPlan 'node' @('scripts/verify-docs.mjs')
+    if ($checkDocGate) { Invoke-TestPlan 'node' @('--test', 'scripts/verify-docs.test.mjs') }
 
     if ($checkShell) {
         # 宿主会编译嵌入 React 产物，先验证前端并生成最新的 dist。
