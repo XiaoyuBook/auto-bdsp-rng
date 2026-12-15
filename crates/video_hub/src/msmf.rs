@@ -543,6 +543,30 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "合成 MF 锁定缓冲到共享帧，使用 release 运行"]
+    fn bench_msmf_capture_1080p() {
+        for (name, subtype, bpp, rows) in [
+            ("MF/NV12", MF_VIDEO_FORMAT_NV12, 1, 1080 + 540),
+            ("MF/YUY2", MF_VIDEO_FORMAT_YUY2, 2, 1080),
+            ("MF/RGB32", MF_VIDEO_FORMAT_RGB32, 4, 1080),
+        ] {
+            // 每行多 64 字节，覆盖有效行复制和保留步长的零填充。
+            let active = 1920 * bpp;
+            let stride = active + 64;
+            let format = Format {
+                subtype,
+                width: 1920,
+                height: 1080,
+                pitch: stride as i32,
+            };
+            let mut input = vec![91; stride * rows];
+            crate::capture_bench::measure(name, active * rows, || {
+                locked_pixels(format, input.as_mut_ptr(), input.len())
+            });
+        }
+    }
+
+    #[test]
     fn normalizes_negative_pitch_and_preserves_stride() {
         let mut input = [5, 6, 7, 8, 90, 91, 1, 2, 3, 4, 92, 93];
         let base = input.as_mut_ptr();

@@ -444,6 +444,25 @@ unsafe fn copy_crop(data: *const u8, pitch: usize, crop: RectPx) -> Result<Pixel
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "合成 WGC 映射行到共享帧，使用 release 运行"]
+    fn bench_wgc_capture_1080p() {
+        let crop = RectPx {
+            x: 8,
+            y: 2,
+            w: 1920,
+            h: 1080,
+        };
+        let pitch = 1920 * 4 + 64;
+        let input = vec![91; pitch * (crop.y + crop.h) as usize];
+        let active = crop.w as usize * crop.h as usize * 4;
+        // 安全性：持有完整的模拟映射，左右各留 32 字节，末行也在缓冲内。
+        crate::capture_bench::measure("WGC/BGRA", active, || unsafe {
+            copy_crop(input.as_ptr(), pitch, crop)
+        });
+    }
+
     #[test]
     fn crops_client_bounds_using_mapped_row_pitch() {
         let crop = crop_rect(

@@ -338,7 +338,7 @@ mod tests {
             let median = sorted[2];
             let min = sorted[0];
             let max = sorted[4];
-            println!("preview fps={fps} delivered median={median:.2} range={min:.2}-{max:.2}");
+            println!("preview fps={fps} n=5 median={median:.2} min={min:.2} max={max:.2}");
             println!("preview fps={fps} cpu_ms rounds={cpu_ms:?}");
             println!("preview fps={fps} peak_mb rounds={peak_mb:?}");
         }
@@ -348,30 +348,52 @@ mod tests {
     #[ignore = "本机 1080p JPEG 编码耗时测试，请以 --release --ignored --nocapture 运行"]
     fn benchmark_preview_1080p() {
         use std::time::Instant;
-        let measure = |name, encode: &dyn Fn() -> Result<Arc<[u8]>, VideoError>| {
-            let bytes = encode().unwrap().len();
-            let mut times = vec![];
-            for _ in 0..15 {
+        fn measure<T: AsRef<[u8]>>(
+            format: PixelFormat,
+            name: &str,
+            encode: impl Fn() -> Result<T, VideoError>,
+        ) {
+            let bytes = encode().unwrap().as_ref().len();
+            #[cfg(windows)]
+            let heap = {
+                let (_, calls, size) = crate::capture_bench::allocations(|| encode().unwrap());
+                format!(" allocs={calls} alloc_B={size}")
+            };
+            #[cfg(not(windows))]
+            let heap = "";
+            let mut times = [0.0; 15];
+            for sample in &mut times {
                 let begin = Instant::now();
                 std::hint::black_box(encode().unwrap());
-                times.push(begin.elapsed().as_secs_f64() * 1000.0);
+                *sample = begin.elapsed().as_secs_f64() * 1000.0;
             }
             times.sort_by(f64::total_cmp);
             println!(
-                "{name}: median={:.2}ms max={:.2}ms bytes={bytes}",
-                times[7], times[14]
+                "{format:?} {name} q=80 n={} median={:.3}ms max={:.3}ms bytes={bytes}{heap}",
+                times.len(),
+                times[7],
+                times[14]
             );
-        };
-        for format in [PixelFormat::Bgra8, PixelFormat::Nv12] {
+        }
+        for format in [
+            PixelFormat::Bgra8,
+            PixelFormat::Nv12,
+            PixelFormat::Yuy2,
+            PixelFormat::Rgba8,
+            PixelFormat::Gray8,
+        ] {
             let frame = sample_frame(format, 1920, 1080);
             let (w, h) = preview_size(frame.width, frame.height);
-            println!("{format:?}, q=80, samples=15");
-            measure("image 1080p", &|| {
+            // 单测 YUV 目标尺寸采样，区分像素转换和整条编码路径的成本。
+            if matches!(format, PixelFormat::Nv12 | PixelFormat::Yuy2) {
+                measure(format, "RGB preview", || rgb_at_size(&frame, w, h));
+            }
+            measure(format, "image 1080p", || {
                 portable_jpeg(&frame, frame.width, frame.height, 80)
             });
-            measure("image preview", &|| portable_jpeg(&frame, w, h, 80));
+            measure(format, "image preview", || portable_jpeg(&frame, w, h, 80));
             #[cfg(windows)]
-            measure("WIC preview", &|| wic::encode(&frame, w, h, 80));
+            measure(format, "WIC preview", || wic::encode(&frame, w, h, 80));
         }
     }
 

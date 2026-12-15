@@ -6,6 +6,8 @@ use std::{
     time::Instant,
 };
 
+#[cfg(all(test, windows))]
+mod capture_bench;
 #[cfg(windows)]
 pub mod dshow;
 mod hub;

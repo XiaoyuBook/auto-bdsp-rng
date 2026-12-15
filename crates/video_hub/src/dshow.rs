@@ -597,6 +597,35 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "合成 DirectShow 样本到共享帧，使用 release 运行"]
+    fn bench_dshow_capture_1080p() {
+        use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
+
+        // MJPG 与 MF 共用解码入口。压缩在计时外完成，RGB24 按正高位图从底向上读。
+        let pixels = 1920 * 1080;
+        let rgb: Vec<u8> = (0..pixels * 3).map(|i| (i / 23 + i / 5760) as u8).collect();
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 80)
+            .encode(&rgb, 1920, 1080, ExtendedColorType::Rgb8)
+            .unwrap();
+        for (name, subtype, input) in [
+            ("DS/NV12", MEDIASUBTYPE_NV12, vec![91; pixels * 3 / 2]),
+            ("DS/YUY2", MEDIASUBTYPE_YUY2, vec![91; pixels * 2]),
+            ("DS/RGB24", MEDIASUBTYPE_RGB24, rgb),
+            ("DS/MJPG", MEDIASUBTYPE_MJPG, jpeg),
+        ] {
+            let format = Format {
+                subtype,
+                width: 1920,
+                height: 1080,
+                bottom_up: true,
+                size_image: input.len() as u32,
+            };
+            crate::capture_bench::measure(name, 0, || unpack(format, &input));
+        }
+    }
+
+    #[test]
     fn ranks_range_adjusted_period_and_retains_driver_default() {
         let slow = frame_period(5, 1);
         let target = frame_period(30, 1);
