@@ -44,6 +44,7 @@ impl std::error::Error for ScriptError {}
 pub(crate) type Address = Vec<usize>;
 
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) enum Op {
     Mark,
     Push(Value),
@@ -104,6 +105,40 @@ pub(crate) struct Function {
     pub external_module: Option<String>,
 }
 
+/// 编译时的单条赋值。位置是源文件中从 1 起算的物理行，右值保留去掉注释和首尾空白后的原文。
+#[derive(Clone, Copy, Debug)]
+pub struct ScriptAssignment<'a> {
+    pub name: &'a str,
+    pub operator: &'a str,
+    pub rhs: &'a str,
+    pub in_entry: bool,
+    pub top_level: bool,
+    pub location: &'a ScriptLocation,
+}
+
+impl ScriptAssignment<'_> {
+    /// 读取直接赋值的固定十进制整数，单位由变量决定。复合赋值、表达式或超出 i32 范围返回 `None`。
+    pub fn fixed_integer(&self) -> Option<i32> {
+        // SPEC-05/09/31：ECS 允许单个符号后有空白。按原文检查范围，避免通用表达式的
+        // 无符号转有符号回绕把越界默认值变成合法值，同时允许 -2147483648。
+        let digits = self
+            .rhs
+            .strip_prefix(['+', '-'])
+            .unwrap_or(self.rhs)
+            .trim_start();
+        if self.operator != "=" || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let magnitude = digits.parse::<i64>().ok()?;
+        let value = if self.rhs.starts_with('-') {
+            -magnitude
+        } else {
+            magnitude
+        };
+        i32::try_from(value).ok()
+    }
+}
+
 /// 已编译的脚本 AST 所生成的可执行程序。可在多个运行之间克隆和复用。
 /// 编译阶段只处理字符串及包内路径，视觉标签的实际求值由运行时负责。
 #[derive(Clone, Debug)]
@@ -133,26 +168,46 @@ impl ScriptProgram {
         &self.labels
     }
 
-    /// 将本次执行副本入口文件中的全部同名 `_参数 = 表达式` 换成整数，单位沿用脚本参数。
+    /// 按编译顺序只读枚举导入库和入口中完整匹配 `name` 的赋值。无匹配时迭代器为空。
+    /// 每个物理写入位置只列一次，包括未调用函数和未执行分支。执行副本替换后仍返回源声明。
+    pub fn assignments<'a>(&'a self, name: &'a str) -> impl Iterator<Item = ScriptAssignment<'a>> {
+        (0..self.code.len()).filter_map(move |pc| self.assignment_at(pc, name))
+    }
+
+    fn assignment_at(&self, pc: usize, name: &str) -> Option<ScriptAssignment<'_>> {
+        let ins = &self.code[pc];
+        if !matches!(&ins.op, Op::Set(key) if key == name) {
+            return None;
+        }
+        // SPEC-05/09：只有实际赋值才产生 Set。入口是最后一个文件单元，最外层地址只含
+        // 文件和语句序号，缩进、函数形参、FOR 计数器及条件真值都不能改变声明层级。
+        let (name, operator, rhs) = assignment(&self.signatures[&ins.address])?;
+        Some(ScriptAssignment {
+            name,
+            operator,
+            rhs,
+            in_entry: ins.address[0] + 1 == self.units.len(),
+            top_level: ins.address.len() == 2,
+            location: &ins.location,
+        })
+    }
+
+    /// 将本次执行副本入口文件中同名 `_` 参数或单 `$` 变量的全部直接赋值右值换成整数，单位沿用脚本变量。
     /// 保留原位置和导入库，不改其它赋值。名称不符或入口没有该声明时不修改程序。
     pub fn replace_entry_integer(&mut self, name: &str, value: i32) {
-        if !name.starts_with('_') {
+        if !name.starts_with('_') && !single_dollar(name) {
             return;
         }
         for pc in 0..self.code.len() {
-            let ins = &self.code[pc];
-            if ins.address[0] + 1 != self.units.len()
-                || !matches!(&ins.op, Op::Set(key) if key == name)
-                || !matches!(
-                    assignment(&self.signatures[&ins.address]),
-                    Some((_, "=", _))
-                )
+            if !self
+                .assignment_at(pc, name)
+                .is_some_and(|write| write.in_entry && write.operator == "=")
             {
                 continue;
             }
-            // SPEC-31：原版先替换入口全文再运行，函数和分支也须命中，且不能先执行旧右值。
+            // SPEC-05/09/31：入口全文替换须覆盖函数和分支，执行原右值中的调用可能多发按键。
             // 赋值的前序指令只计算右值；保留指令数，避免移动跳转、调用和报错位置。
-            let start = pc - ins.phase;
+            let start = pc - self.code[pc].phase;
             self.code[start].op = Op::Push(Value::Int(value));
             for old in &mut self.code[start + 1..pc] {
                 old.op = Op::Mark;
@@ -2748,6 +2803,48 @@ fn integer_preflight_does_not_materialize_concatenations() {
                 panic!("应保留数组拼接关系")
             };
             assert!(Rc::ptr_eq(left, right));
+        }
+    }
+}
+
+#[test]
+fn spec05_entry_replacements_keep_addresses_labels_and_source_lines() {
+    // SPEC-05/09/31：右值可以生成多条指令和短路跳转。只在原位填充，避免影响其它语句、
+    // 入口赋值复核、导入库，以及按物理行报告的错误。
+    let mut bundle = ScriptBundle::standalone(
+        "入口.ecs",
+        "IMPORT '库.ecs'\n_目标帧数 = 1 + @画面\nIF _目标帧数\n$开关 = 0 OR 检查()\n\
+         $开关 += 1\nENDIF\nFUNC 检查: INT\nRETURN 1\nENDFUNC",
+    );
+    bundle.libraries.push((
+        "lib/库.ecs".into(),
+        ScriptBundle::standalone("库.ecs", "$开关 = 1 + @库标签").main,
+    ));
+    let frozen = compile_bundle(&bundle).unwrap();
+    for value in [i32::MIN, 0, 37, i32::MAX] {
+        let mut copy = frozen.clone();
+        copy.replace_entry_integer("_目标帧数", value);
+        copy.replace_entry_integer("$开关", value);
+        assert_eq!(copy.code.len(), frozen.code.len());
+        assert_eq!(copy.signatures, frozen.signatures);
+        assert_eq!(copy.positions, frozen.positions);
+        assert_eq!(copy.units, frozen.units);
+        assert_eq!(copy.label_references(), frozen.label_references());
+        assert_eq!(copy.functions["检查"].entry, frozen.functions["检查"].entry);
+        for (before, after) in frozen.code.iter().zip(&copy.code) {
+            assert_eq!(after.address, before.address);
+            assert_eq!(after.phase, before.phase);
+            assert_eq!(after.location, before.location);
+            if before.location.file != "入口.ecs"
+                || !matches!(before.location.line, 2 | 4)
+                || matches!(before.op, Op::Set(_))
+            {
+                assert_eq!(after.op, before.op);
+            } else if before.phase == 0 {
+                assert_eq!(after.op, Op::Push(Value::Int(value)));
+            } else {
+                assert_eq!(after.op, Op::Mark);
+            }
         }
     }
 }

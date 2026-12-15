@@ -3739,3 +3739,206 @@ fn spec05_call_writes_clear_old_counter_copies() {
         check_counter_holds(&text, 0, &[37, 37]);
     }
 }
+
+#[test]
+fn spec05_execution_copy_preserves_source_and_imports() {
+    // SPEC-05/09：整条替换必须跳过会按 B 的右值和数字后的运算。库内单 $、同名前缀、
+    // $$ 与复合赋值仍由解释器按原文处理。两次默认执行夹住所有注入组合，检查副本隔离。
+    let text = "FUNC 初始帧: INT\nB 1\nRETURN 10\nENDFUNC\n_目标帧数 = 初始帧()\nA _目标帧数\n\
+        $精灵切换开关=0+2\n$地下过帧=-1+5\nPRINT $精灵切换开关 & $地下过帧\n\
+        FUNC 补帧\nIF 1\n$精灵切换开关=+ 0\n$地下过帧=+ 001\nENDIF\n\
+        $地下过帧+=1\nPRINT $精灵切换开关 & $地下过帧\nENDFUNC\nCALL 补帧\n\
+        $$精灵切换开关=3\n$地下过帧后=4\nPRINT $$精灵切换开关 & $地下过帧后\nCALL 库内";
+    let library =
+        "FUNC 库内\n$精灵切换开关=0\n$地下过帧=1\nPRINT $精灵切换开关 & $地下过帧\nENDFUNC";
+    let bundle = import_bundle(text, library);
+    let frozen = compile_bundle(&bundle).unwrap();
+    for (frames, switch, passed) in [
+        (None, false, false),
+        (Some(17), false, false),
+        (Some(37), true, false),
+        (Some(17), true, true),
+        (Some(37), false, true),
+        (None, false, false),
+    ] {
+        let mut program = frozen.clone();
+        if let Some(value) = frames {
+            program.replace_entry_integer("_目标帧数", value);
+        }
+        if switch {
+            program.replace_entry_integer("$精灵切换开关", 1);
+            program.replace_entry_integer("$$精灵切换开关", 1);
+        }
+        if passed {
+            program.replace_entry_integer("$地下过帧", 0);
+        }
+        let (events, clock, mut pad, mut labels, mut output) = fixtures();
+        let mut runtime = ScriptRuntime::new("副本", program, clock.clone(), &mut pad, &mut labels)
+            .with_output(&mut output);
+        drain(&mut runtime, &clock).unwrap();
+        let mut expected = Vec::new();
+        if frames.is_none() {
+            expected.push(Event::Input(0, button("B", true)));
+            expected.push(Event::Input(1, button("B", false)));
+        }
+        let start = u64::from(frames.is_none());
+        expected.extend([
+            Event::Input(start, button("A", true)),
+            Event::Input(start + frames.unwrap_or(10) as u64, button("A", false)),
+            Event::Print(format!(
+                "{}{}",
+                if switch { 1 } else { 2 },
+                if passed { 0 } else { 4 }
+            )),
+            Event::Print(format!(
+                "{}{}",
+                i32::from(switch),
+                if passed { 1 } else { 2 }
+            )),
+            Event::Print("34".into()),
+            Event::Print("01".into()),
+            Event::Settled(true, true),
+        ]);
+        assert_eq!(*events.borrow(), expected, "{frames:?} {switch} {passed}");
+        assert_eq!(bundle.main.text(), format!("IMPORT '库.ecs'\n{text}"));
+        assert_eq!(bundle.libraries[0].1.text(), library);
+    }
+}
+
+#[test]
+fn spec05_decimal_inputs_match_the_literal_contract() {
+    // SPEC-05/09：符号后的空白由 ECS 词法处理。十进制边界按有符号值判断，
+    // 尤其不能把 2147483648 或 4294967295 当成回绕后的负数。
+    for name in [
+        "$精灵切换开关",
+        "_瞬移精灵槽位",
+        "_目标帧数",
+        "$地下过帧",
+        "_闪帧",
+    ] {
+        for (rhs, expected) in [
+            ("+ 001", Some(1)),
+            ("0", Some(0)),
+            ("-0", Some(0)),
+            ("+1", Some(1)),
+            ("-10", Some(-10)),
+            ("- 0002147483648", Some(i32::MIN)),
+            ("+\t2147483647", Some(i32::MAX)),
+            ("2147483648", None),
+            ("+ 2147483648", None),
+            ("-2147483649", None),
+            ("4294967295", None),
+            ("--1", None),
+            ("+ +1", None),
+            ("-+1", None),
+            ("0x10", None),
+            ("1.0", None),
+            ("true", None),
+            ("\"100\"", None),
+            ("(10)", None),
+            ("1+2", None),
+            ("$变量", None),
+            ("RAND(10)", None),
+            ("[10]", None),
+            ("[10][0]", None),
+        ] {
+            let text = format!("{name} = {rhs} # 尾注");
+            let program = compile_text("声明.ecs", &text).unwrap();
+            let write = program.assignments(name).next().unwrap();
+            assert_eq!(write.rhs, rhs);
+            assert_eq!(write.fixed_integer(), expected, "{text}");
+        }
+    }
+}
+
+#[test]
+fn spec05_declaration_is_structural_and_independent_of_guards() {
+    // SPEC-05：编译得到的语法层级与条件真值、短路调用、循环次数和提前跳出无关。
+    let declaration = "_目标帧数=10";
+    for guard in ["1", "0", "检查()", "1 OR 检查()", "0 AND 检查()"] {
+        for (prefix, suffix) in [
+            (format!("IF {guard}"), "ENDIF"),
+            (format!("IF 0\nELIF {guard}"), "ENDIF"),
+            (format!("IF {guard}\nELSE"), "ENDIF"),
+            (format!("WHILE {guard}"), "BREAK\nEND"),
+            (format!("FOR {guard}"), "BREAK\nNEXT"),
+            (format!("FUNC 写入\nIF {guard}"), "ENDIF\nENDFUNC"),
+            (
+                format!("FOR $i=1 TO 4\n$g=$i\nIF $g=={guard}"),
+                "ENDIF\nNEXT",
+            ),
+        ] {
+            for top_level in [true, false] {
+                let body = if top_level {
+                    format!("  {declaration}\n{prefix}\nWAIT 1\n{suffix}")
+                } else {
+                    format!("{prefix}\n{declaration}\n{suffix}")
+                };
+                let text = format!("FUNC 检查: INT\nRETURN 1\nENDFUNC\n$g=0\n{body}");
+                let program = compile_text("位置.ecs", &text).unwrap();
+                let mut writes = program.assignments("_目标帧数");
+                let write = writes.next().unwrap();
+                assert!(write.in_entry);
+                assert_eq!(write.top_level, top_level, "{text}");
+                assert_eq!(write.fixed_integer(), Some(10));
+                assert!(writes.next().is_none(), "{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn spec05_declarations_ignore_comments_strings_and_similar_names() {
+    // SPEC-05/09：入口与库可以有同名单 $，按定义文件区分。形参和计数器不产生赋值。
+    let library = "$精灵切换开关=9\nFUNC 库内\n$精灵切换开关=8\nENDFUNC";
+    for newline in ["\n", "\r\n"] {
+        for indent in ["", "  ", "\t"] {
+            let main = [
+                "# $精灵切换开关=7",
+                "",
+                "$说明 = '文本 # $精灵切换开关=6'",
+                "$$精灵切换开关=5",
+                "$精灵切换开关后=4",
+                "FUNC 比较($精灵切换开关: INT)",
+                "IF $精灵切换开关 == 3",
+                "PRINT $精灵切换开关",
+                "ENDIF",
+                "ENDFUNC",
+                "FOR $精灵切换开关=1 TO 2",
+                "NEXT",
+                "$精灵切换开关 = + 001 # 初值",
+                "$精灵切换开关 += 1",
+            ]
+            .join(&format!("\n{indent}"));
+            let mut bundle = import_bundle(&main, library);
+            let source = bundle.main.text().replace('\n', newline);
+            bundle.main = TextDocument::new(format!("\u{feff}{source}"));
+            let program = compile_bundle(&bundle).unwrap();
+            let writes: Vec<_> = program
+                .assignments("$精灵切换开关")
+                .map(|write| {
+                    assert_eq!(write.name, "$精灵切换开关");
+                    (
+                        write.location.file.as_str(),
+                        write.location.line,
+                        write.in_entry,
+                        write.top_level,
+                        write.operator,
+                        write.rhs,
+                        write.fixed_integer(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                writes,
+                [
+                    ("lib/库.ecs", 1, false, true, "=", "9", Some(9)),
+                    ("lib/库.ecs", 3, false, false, "=", "8", Some(8)),
+                    ("入口.ecs", 14, true, true, "=", "+ 001", Some(1)),
+                    ("入口.ecs", 15, true, true, "+=", "1", None),
+                ]
+            );
+            assert_eq!(program.assignments("$精灵").count(), 0);
+        }
+    }
+}

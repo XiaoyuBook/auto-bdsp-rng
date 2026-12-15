@@ -8566,4 +8566,200 @@ mod tests {
             &[SwitchReport::NEUTRAL; 2]
         );
     }
+
+    #[test]
+    fn spec05_bundled_scripts_match_the_frozen_execution_baseline() {
+        use bdsp_actions::{
+            controller_port::SwitchReport,
+            vision_ops::ocr::{MockOcrEngine, OcrEngine},
+        };
+        use std::{fs, path::Path};
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../script");
+        let ocr: Arc<dyn OcrEngine> = Arc::new(MockOcrEngine::fixed("艾姆利多在水域", 1.0));
+        // SPEC-05/09/31：按真实槽位冻结。每份脚本连续跑完各个副本，比较总毫秒数、报告数
+        // 和按发送顺序拼接的「虚拟毫秒时刻 + EasyCon 八字节」FNV-1a 摘要，含接管和归中。
+        for ((name, slot, flash), expected) in [
+            (
+                ("bdsp过帧.txt", "advance", None),
+                (100500, 184, 0xf92e1abcbee8c702),
+            ),
+            (
+                ("bdsp过帧(优化）.txt", "advance", None),
+                (109100, 192, 0x25f4c27499fcad6c),
+            ),
+            (
+                ("神奥图鉴过帧.txt", "advance", None),
+                (141300, 200, 0xfa768728ec292cef),
+            ),
+            (
+                ("阿尔宙斯.txt", "shiny", Some(1)),
+                (84248, 357, 0x0bc85cc18234afa4),
+            ),
+            (
+                ("冥王龙.txt", "shiny", Some(10)),
+                (28150, 134, 0x6e80e1b02f84064c),
+            ),
+            (
+                ("谢米.txt", "shiny", Some(5)),
+                (23170, 419, 0xee21378f912eb232),
+            ),
+            (
+                ("达克莱伊.txt", "shiny", Some(60)),
+                (83508, 158, 0x67914a41b460e30c),
+            ),
+            (
+                ("玫瑰公园.txt", "shiny", Some(60)),
+                (109424, 302, 0x50db7d779b1a71db),
+            ),
+            (
+                ("御三家撞帧.txt", "shiny", Some(5)),
+                (34483, 37, 0xe521d2488691b5b8),
+            ),
+            (
+                ("红圣菇.txt", "shiny", None),
+                (303150, 1865, 0x50622799e87dbf68),
+            ),
+            (
+                ("美梦神.txt", "shiny", None),
+                (271800, 1001, 0x1d7e2535a7dc5591),
+            ),
+            (
+                ("BDSP测种.txt", "seed", None),
+                (36350, 329, 0xc2c2fd6cb9617118),
+            ),
+            (
+                ("BDSP地下测种.txt", "seed", None),
+                (50800, 429, 0x1de1d2854c93119d),
+            ),
+            (
+                ("id测种.txt", "seed", None),
+                (46499, 51, 0x94be5e2b8489ebbe),
+            ),
+            (
+                ("御三家测种.txt", "seed", None),
+                (61947, 59, 0xa9e71017bc1e7d0f),
+            ),
+            (("取名.txt", "naming", None), (9185, 43, 0x29c09df0a7d8cab9)),
+            (
+                ("达克莱伊过场.txt", "transition", None),
+                (20623, 35, 0x441b19b67dd772ee),
+            ),
+            (
+                ("捕捉反查脚本.txt", "reverse", None),
+                (44600, 153, 0x3373ad6f7253523c),
+            ),
+            (
+                ("捕捉反查脚本 游走.txt", "reverse", None),
+                (44600, 153, 0xc61b1a400427d07c),
+            ),
+            (
+                ("玫瑰公园捕捉反查脚本.txt", "reverse", None),
+                (53350, 203, 0xca18b4be7a7fbd36),
+            ),
+            (
+                ("达克莱伊捕捉反查.txt", "reverse", None),
+                (63600, 261, 0x0dbc29632f8f44a8),
+            ),
+            (
+                ("御三家反查.txt", "reverse", None),
+                (98537, 67, 0xec491f4c1394ce68),
+            ),
+            (("录屏.txt", "capture", None), (5000, 3, 0x5e8ff7f8d4233832)),
+            (("seed.ecs", "seed", None), (61947, 59, 0xa9e71017bc1e7d0f)),
+            (
+                ("reverse.ecs", "reverse", None),
+                (98537, 67, 0xec491f4c1394ce68),
+            ),
+        ] {
+            let text = if name.ends_with(".ecs") {
+                let spec = ManagedRecipe::Starter { species: 387 }.spec();
+                let (_, source) = spec.scripts.iter().find(|(key, _)| *key == slot).unwrap();
+                source.to_string()
+            } else {
+                fs::read_to_string(root.join(name)).unwrap()
+            };
+            let mut bundle = ScriptBundle::standalone(name, &text);
+            let roamer = matches!(name, "红圣菇.txt" | "美梦神.txt");
+            if roamer {
+                // SPEC-09：用随包标签名模拟右侧水域命中、宝可表消失，走完实际瞬移和遭遇动作。
+                for key in ["艾姆利多在水域", "艾姆利多在202路", "喷雾消失了", "宝可表"]
+                {
+                    let mut label =
+                        ecs_runtime::ImageLabel::read(root.join(format!("ImgLabel/{key}.IL")))
+                            .unwrap();
+                    label.search_method =
+                        bdsp_actions::vision_ops::image_label::SearchMethod::TesserDetect as i32;
+                    label.image_base64 = key.into();
+                    label.target_x = 0;
+                    label.target_y = 0;
+                    label.target_width = 2;
+                    label.target_height = 2;
+                    label.range_x = 0;
+                    label.range_y = 0;
+                    label.range_width = 2;
+                    label.range_height = 2;
+                    bundle.labels.insert(key.into(), label);
+                }
+            }
+            let frozen = FrozenScript::compile_for_slot(&bundle, slot).unwrap();
+            assert_eq!(frozen.declared_flash_frames, flash, "{name}");
+            assert_eq!(frozen.has_integer_teleport_parameter, roamer, "{name}");
+            let h = Harness::new();
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                h.now.advance_by(duration);
+            };
+            let mut ctx = h.context(&sleep);
+            ctx.ocr = Some(&ocr);
+            let digest = Arc::new(Mutex::new(0xcbf29ce484222325_u64));
+            let recorded = digest.clone();
+            let clock = h.now.clone();
+            h.transport.observe_reports(move |report| {
+                let mut hash = recorded.lock().unwrap();
+                let timestamp = clock.now_ms().to_le_bytes();
+                for byte in timestamp.into_iter().chain(report.to_easycon_bytes()) {
+                    *hash = (*hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+                }
+            });
+            match slot {
+                "advance" => {
+                    for passed in [false, true] {
+                        for switch in [false, true] {
+                            assert_eq!(
+                                frozen.missing_advance_input(passed, switch),
+                                None,
+                                "{name}"
+                            );
+                            frozen
+                                .run_hunt_advance(&ctx, 1_120, passed, switch)
+                                .unwrap();
+                            assert_eq!(h.transport.reports().last(), Some(&SwitchReport::NEUTRAL));
+                        }
+                    }
+                }
+                "shiny" => {
+                    let inputs = if roamer {
+                        &[(Some(1), None), (Some(2), None), (None, None)][..]
+                    } else if flash.is_some_and(|frames| frames > 9) {
+                        &[(None, Some(8)), (None, None)][..]
+                    } else {
+                        &[(None, None)][..]
+                    };
+                    let stop_hit = ctx.permit.cancel_token();
+                    for &parameters in inputs {
+                        frozen
+                            .run_hunt_hit(&ctx, None, None, None, parameters, &stop_hit)
+                            .unwrap();
+                        assert_eq!(h.transport.reports().last(), Some(&SwitchReport::NEUTRAL));
+                    }
+                }
+                _ => frozen.run(&ctx, None).unwrap(),
+            }
+            let reports = h.transport.reports();
+            assert_eq!(reports.last(), Some(&SwitchReport::NEUTRAL), "{name}");
+            assert_eq!(bundle.main.text(), text);
+            let trace = (h.now.now_ms(), reports.len(), *digest.lock().unwrap());
+            assert_eq!(trace, expected, "{name}");
+        }
+    }
 }

@@ -7,7 +7,7 @@ mod expr;
 mod recorder;
 mod runtime;
 
-pub use compile::{ScriptError, ScriptProgram, compile_bundle, compile_text};
+pub use compile::{ScriptAssignment, ScriptError, ScriptProgram, compile_bundle, compile_text};
 pub use ecs_assets::{ImageLabel, ScriptBundle, ScriptLocation};
 pub use expr::ScriptValue;
 pub use recorder::ScriptRecorder;
