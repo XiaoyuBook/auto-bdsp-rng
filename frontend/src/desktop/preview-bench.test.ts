@@ -49,6 +49,8 @@ vi.mock('./backend', () => ({
         case 'controller.getKeyboard': return { enabled: false, available: false };
         case 'preview.prefs.get': return { alwaysOnTop: false, showOverlay: false };
         case 'ocr.regions': case 'labels.list': return [];
+        case 'devices.beginFrameEdit': return { sessionId: '1' };
+        case 'devices.endFrameEdit': case 'devices.releaseSnapshot': return;
         case 'devices.captureSnapshot': return getState().frame;
         case 'config.previewRoi': return;
         case 'app.rendererReady': return;
@@ -87,7 +89,8 @@ it.each(['', '#/preview'])('bench 预览逐帧计数，窗口 "%s"', async (hash
     // 第一帧建立画布及订阅。之后每个 30 Hz 周期单独交付一张新图，读完计数才做断言。
     for (let seq = 1; seq <= 31; seq++) {
       const response = new Response(new Uint8Array([1]), {
-        headers: { 'X-Frame-Key': String(seq + 100), 'X-Frame-Seq': String(seq) },
+        headers: { 'X-Frame-Key': String(seq + 100), 'X-Frame-Seq': String(seq),
+          'X-Stream-Gen': '7', 'X-Source-Width': '1920', 'X-Source-Height': '1080' },
       });
       counts.listeners = counts.selectors = counts.commits = 0;
       vi.clearAllMocks();

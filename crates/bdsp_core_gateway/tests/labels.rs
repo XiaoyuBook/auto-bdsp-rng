@@ -87,11 +87,14 @@ fn pinned_image_label_round_trip_and_script_visibility() {
     let mut bytes = vec![0; 60];
     bytes[21..27].copy_from_slice(&[25, 50, 75, 90, 100, 110]);
     let source_id = publish(&core, 1, bytes);
-    request(
-        &core,
-        "devices.pinFrame",
-        json!({"frameId": 1, "sourceId": source_id}),
-    );
+    // 标签从画布清单读取已绘原帧，后续新帧不能改变裁剪原图或试匹配位置。
+    let hub = core.frame_hub();
+    let generation = hub.generation();
+    let session = core.begin_frame_edit("main", generation).unwrap();
+    core.confirm_frame_edit("main", generation, session, 1, &[])
+        .unwrap();
+    core.retain_live_frame("main", session, 1, hub.latest(generation).unwrap())
+        .unwrap();
     publish(&core, 2, vec![0; 60]);
     let target = json!({"x": 2, "y": 1, "w": 2, "h": 1});
     let draft = request(

@@ -1,16 +1,22 @@
-import { useEffect } from 'react';
-import { getState, setState, useStore, type Page } from '../store';
+import { useLayoutEffect } from 'react';
+import { api, getState, setState, toast, useStore, type Page } from '../store';
 import type { VideoState } from '../contract/types';
+import { FrameEdit } from '../lib/frame-edit';
+import { errorText } from '../lib/frames';
 import { isTauri } from './backend';
 import { isTauriLiveUrl } from './preview';
 
-/** 帧号用于定格，序号只用于显示顺序，两者均可能超出 JS 的安全整数范围。 */
-export function liveFrameIdentity(headers: Headers) {
+/** 帧号、序号和代数都是独立的 u64。WGC 同代也会变尺寸，选框坐标必须对应这张原图。 */
+export function liveFrameIdentity(headers: Headers, sourceId: string) {
   const frameId = headers.get('X-Frame-Key');
   const frameSequence = headers.get('X-Frame-Seq');
+  const width = headers.get('X-Source-Width');
+  const height = headers.get('X-Source-Height');
   const valid = (value: string | null): value is string => value !== null
-    && /^\d{1,20}$/.test(value) && BigInt(value) <= 0xffffffffffffffffn;
-  return valid(frameId) && valid(frameSequence) ? { frameId, frameSequence } : null;
+    && /^[1-9]\d{0,19}$/.test(value) && BigInt(value) <= 0xffffffffffffffffn;
+  if (!valid(frameId) || !valid(frameSequence) || !valid(sourceId) || headers.get('X-Stream-Gen') !== sourceId
+    || !valid(width) || !valid(height) || Number(width) > 0xffffffff || Number(height) > 0xffffffff) return null;
+  return { frameId, frameSequence, sourceId, sourceWidth: Number(width), sourceHeight: Number(height) };
 }
 
 /** 单窗口最多一个在途请求。30 FPS 周期从请求开始计时，隐藏时停表，可见时立即取最新帧。 */
@@ -27,8 +33,9 @@ export function pollVisiblePreview(read: (signal: AbortSignal) => Promise<'ready
       const result = await read(abort.signal);
       if (result === 'expired') abort.abort(); // 旧地址已失效，只能由新代数重新启用。
       if (result === 'ready') delay = Math.max(0, 1000 / 30 - (performance.now() - started));
-    } catch {
+    } catch (error) {
       // 首帧未就绪或临时请求错误时退避，避免空转。
+      if (!abort.signal.aborted) console.warn('实时预览取图失败，将重试', error);
     } finally {
       busy = false;
       if (!abort.signal.aborted && !document.hidden) timer = window.setTimeout(refresh, delay);
@@ -47,44 +54,127 @@ export function pollVisiblePreview(read: (signal: AbortSignal) => Promise<'ready
   };
 }
 
-/** 主窗口同一时刻只有一个实时画布，OCR 和搜图标签优先使用页面画布。 */
-export function mainPreviewSurface(page: Page, monitorOpen: boolean): 'page' | 'monitor' | null {
-  if (page === 'ocr' || page === 'label') return 'page';
+type PreviewSurface = 'ocr' | 'label' | 'monitor' | 'preview' | null;
+
+/** 主窗口同一时刻只有一个实时画布，切换编辑页也需要重新取得受保护的首帧。 */
+export function mainPreviewSurface(page: Page, monitorOpen: boolean): PreviewSurface {
+  if (page === 'ocr' || page === 'label') return page;
   return monitorOpen ? 'monitor' : null;
 }
 
+const pendingIdleEnds = new WeakMap<object, Promise<void>>();
+
+// SPEC-27/30：同窗新会话立即建立，旧会话等自己的业务引用落定后再结束。
+export function editSession(sourceId: string) {
+  const backend = api();
+  const frames = new FrameEdit();
+  let opening: Promise<{ sessionId: string } | undefined> | undefined;
+  let requestId = 0n;
+  let closed = false;
+  return {
+    frames,
+    async prepare(url: URL) {
+      if (!opening) {
+        if (closed) return;
+        const pendingIdleEnd = pendingIdleEnds.get(backend) ?? Promise.resolve();
+        opening = (async () => {
+          await pendingIdleEnd;
+          // SPEC-27：关闭发生在旧会话结束回执期间时，不创建没有实际用途的后端会话。
+          if (closed) return undefined;
+          return backend.request('devices.beginFrameEdit', { sourceId });
+        })();
+      }
+      const session = await opening.catch(error => {
+        opening = undefined;
+        throw error; // 沿用预览轮询的失败退避，下次重新申请。
+      });
+      if (!session || closed) return;
+      const { sessionId } = session;
+      url.searchParams.set('sessionId', sessionId);
+      url.searchParams.set('requestId', String(++requestId));
+      // 保留清单只含十进制帧号，用协议约定的字面逗号分隔。
+      url.search += `&keep=${frames.keep()}`;
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      const idle = frames.close();
+      const session = opening;
+      if (!session) return;
+      const end = async () => {
+        let identity: { sessionId: string } | undefined;
+        try {
+          identity = await session;
+        } catch {
+          // SPEC-27：会话尚未建立时没有可结束的后端资源，begin 的失败交给预览轮询退避。
+          return;
+        }
+        if (!identity) return;
+        if (idle) await idle;
+        try {
+          await backend.request('devices.endFrameEdit', identity);
+        } catch (error) {
+          const code = (error as { code?: string } | undefined)?.code;
+          if (code === 'FRAME_EXPIRED' || code === 'SHUTTING_DOWN'
+            || errorText(error) === 'FRAME_EXPIRED' || errorText(error) === 'SHUTTING_DOWN') return;
+          toast(`无法结束画面编辑：${errorText(error)}`, 'error');
+        }
+      };
+      if (idle) {
+        // SPEC-27：有在途业务引用的旧会话不得阻塞新页首帧。
+        void end();
+      } else {
+        // SPEC-27：空闲旧会话必须等 endFrameEdit 回执后，新会话才可进入后端。
+        const pendingIdleEnd = pendingIdleEnds.get(backend) ?? Promise.resolve();
+        pendingIdleEnds.set(backend, pendingIdleEnd.then(end, end));
+      }
+    },
+  };
+}
+
 /** 为一个可见画布订阅 /live，返回取消函数。未连接或画布收起时不创建请求和定时器。 */
-export function startLivePreview(enabled: boolean, video: VideoState) {
-  const { status, sourceId, sourceWidth, sourceHeight, previewUrl } = video;
-  if (!enabled || status !== 'connected' || !isTauriLiveUrl(previewUrl) || !sourceId || !sourceWidth || !sourceHeight) return;
+export function startLivePreview(surface: PreviewSurface, video: VideoState) {
+  const { status, sourceId, previewUrl } = video;
+  if (!surface || status !== 'connected' || !isTauriLiveUrl(previewUrl) || !sourceId) return;
+  const edit = surface === 'ocr' || surface === 'label' ? editSession(sourceId) : undefined;
+  if (edit && getState().frame) setState(() => ({ frame: null }));
   let shownUrl: string | undefined;
   const clear = () => {
+    edit?.close();
     if (!shownUrl) return;
     if (getState().frame?.url === shownUrl) setState(() => ({ frame: null }));
     URL.revokeObjectURL(shownUrl);
     shownUrl = undefined;
   };
   const stop = pollVisiblePreview(async (signal) => {
+    const expired = () => {
+      const current = getState().devices.video;
+      return signal.aborted || current.status !== 'connected' || current.sourceId !== sourceId || current.previewUrl !== previewUrl;
+    };
     const current = getState().frame;
-    const after = current?.sourceId === sourceId ? current.frameSequence : undefined;
+    if (!current && shownUrl) edit?.frames.clear();
+    const after = current && current.url === shownUrl && (!edit || edit.frames.candidate === current)
+      ? current.frameSequence : undefined;
     const url = new URL(previewUrl);
     if (after !== undefined) url.searchParams.set('after', after);
+    if (edit) await edit.prepare(url);
+    if (expired()) { clear(); return 'expired'; }
     const response = await fetch(url, { signal });
-    if (signal.aborted) return 'expired';
-    if (response.status === 409) { clear(); return 'expired'; }
+    if (expired() || response.status === 409) { clear(); return 'expired'; }
     if (response.status === 204) return 'ready';
-    if (!response.ok) return 'retry';
-    const identity = liveFrameIdentity(response.headers);
+    if (response.status !== 200) return 'retry';
+    const identity = liveFrameIdentity(response.headers, sourceId);
     if (!identity) return 'retry';
-    if (after !== undefined && BigInt(after) >= BigInt(identity.frameSequence)) return 'ready';
+    // SPEC-27/30：慢解码仍继续轮询和确认。丢弃的响应不能推进游标，否则静止后取不回最后一张。
+    if (edit?.frames.decoding || (after !== undefined && BigInt(after) >= BigInt(identity.frameSequence))) return 'ready';
     const blob = await response.blob();
-    const state = getState();
-    if (signal.aborted || state.devices.video.sourceId !== sourceId || state.devices.video.previewUrl !== previewUrl) return 'expired';
+    if (expired()) { clear(); return 'expired'; }
     if (!document.hidden) {
       const oldUrl = shownUrl;
-      const url = URL.createObjectURL(blob);
-      shownUrl = url;
-      setState(() => ({ frame: { ...identity, sourceId, sourceWidth, sourceHeight, ts: Date.now(), url } }));
+      const frame = { ...identity, ts: Date.now(), url: URL.createObjectURL(blob) };
+      shownUrl = frame.url;
+      edit?.frames.accept(frame);
+      setState(() => ({ frame }));
       if (oldUrl) URL.revokeObjectURL(oldUrl);
     }
     return 'ready';
@@ -92,9 +182,9 @@ export function startLivePreview(enabled: boolean, video: VideoState) {
   return () => { stop(); clear(); };
 }
 
-export function useTauriPreview(enabled: boolean) {
-  const { status, sourceId, sourceWidth, sourceHeight, previewUrl } = useStore(s => s.devices.video);
-  useEffect(() => {
-    if (isTauri) return startLivePreview(enabled, { status, sourceId, sourceWidth, sourceHeight, previewUrl });
-  }, [enabled, status, sourceId, sourceWidth, sourceHeight, previewUrl]);
+export function useTauriPreview(surface: PreviewSurface) {
+  const { status, sourceId, previewUrl } = useStore(s => s.devices.video);
+  useLayoutEffect(() => {
+    if (isTauri) return startLivePreview(surface, { status, sourceId, previewUrl });
+  }, [surface, status, sourceId, previewUrl]);
 }

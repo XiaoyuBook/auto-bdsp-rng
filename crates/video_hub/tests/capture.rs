@@ -262,3 +262,62 @@ fn noncooperative_reader_is_detached_at_deadline_and_late_result_cannot_publish(
     ));
     assert!(matches!(hub.latest(gen2), Err(VideoError::NoFrames)));
 }
+
+// SPEC-15：静止帧允许再次定格。按固定种子对照容量淘汰、重复释放和换代后的原图身份。
+#[test]
+fn explicit_release_allows_static_recapture_but_eviction_is_final() {
+    let hub = LatestFrameHub::new(NonZeroUsize::new(12).unwrap());
+    let mut base = (*bars(Fault::None).next_frame(100).unwrap()).clone();
+    let mut seed = 0x9142_u32;
+    for _ in 0..4 {
+        let generation = hub.generation();
+        base.video_generation = generation;
+        let mut fifo = Vec::new();
+        let mut expired = 0;
+        for step in 0..160 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let id = match step {
+                0..=2 => 42,
+                3..=14 => step + 40,
+                _ => 40 + u64::from(seed % 40),
+            };
+            base.frame_id = id;
+            base.frame_seq = id;
+            let key = base.key();
+            if step == 1 || (step > 14 && seed & 256 != 0) {
+                hub.release(key);
+                hub.release(key);
+                fifo.retain(|&held| held != id);
+            } else {
+                let result = hub.pin(Arc::new(base.clone()));
+                if fifo.contains(&id) {
+                    assert_eq!(result, Ok(key));
+                } else if id <= expired {
+                    assert_eq!(result, Err(VideoError::FrameExpired));
+                } else {
+                    assert_eq!(result, Ok(key), "step={step} seed={seed}");
+                    fifo.push(id);
+                    if fifo.len() > 12 {
+                        expired = expired.max(fifo.remove(0));
+                    }
+                }
+            }
+            for frame_id in 40..80 {
+                let actual = hub.get(video_hub::FrameKey {
+                    video_generation: generation,
+                    frame_id,
+                });
+                assert_eq!(
+                    actual.is_ok(),
+                    fifo.contains(&frame_id),
+                    "step={step} seed={seed}"
+                );
+            }
+        }
+        hub.advance_generation();
+        assert_eq!(
+            hub.pin(Arc::new(base.clone())),
+            Err(VideoError::FrameExpired)
+        );
+    }
+}

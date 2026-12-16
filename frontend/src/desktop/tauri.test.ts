@@ -385,6 +385,24 @@ describe('Tauri 宿主适配器', () => {
     expect(await backend.request('tid.getConfig', {})).toEqual(tid);
   });
 
+  it('主窗的编辑会话与快照释放身份原样交给宿主，u64 不经 JS 数值转换', async () => {
+    const h = host();
+    const backend = new TauriBackend(h.runtime);
+    const sourceId = '9007199254740995';
+    const sessionId = '18446744073709551615';
+    const frameId = '9007199254740993';
+    h.invoke.mockResolvedValueOnce({ sessionId });
+    const session = await backend.request('devices.beginFrameEdit', { sourceId });
+    expect(session).toEqual({ sessionId });
+    await backend.request('devices.endFrameEdit', session);
+    await backend.request('devices.releaseSnapshot', { sourceId, frameId });
+    expect(h.invoke.mock.calls).toEqual([
+      ['host_request', { command: 'devices.beginFrameEdit', payload: { sourceId } }],
+      ['host_request', { command: 'devices.endFrameEdit', payload: { sessionId } }],
+      ['host_request', { command: 'devices.releaseSnapshot', payload: { sourceId, frameId } }],
+    ]);
+  });
+
   it('御三家可截取模板，显式锁定的字段只读', async () => {
     const h = host();
     h.invoke.mockResolvedValueOnce([starter]).mockResolvedValueOnce([{ ...starter, hasTemplate: true, locked: ['template', ...starter.locked!] }]);

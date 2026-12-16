@@ -184,6 +184,8 @@ impl StartupOptions {
             })
             .find(|root| root.join("configs").is_dir());
         let mut options = GatewayOptions::new(data_root, scripts_dir);
+        // 所有正式 WebView 经 /live 取图，帧事件只用于状态回放和叠加信息。
+        options.live_preview = true;
         options.legacy_root = legacy_root;
         options.synthetic = self.synthetic.clone();
         Ok(options)
@@ -387,6 +389,7 @@ mod tests {
         }
         fs::create_dir_all(vendor.join("configs"))?;
         let result = options.gateway_options_from_roots(data.clone(), roots())?;
+        assert!(result.live_preview);
         assert_eq!(result.scripts_dir, bundle.join("script"));
         assert_eq!(result.legacy_root, Some(vendor));
         assert_eq!(result.config_dir, data);

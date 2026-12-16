@@ -1,6 +1,9 @@
 //! 三个本地 WebView 的生命周期。创建、聚焦和关闭均串行在窗口线程上。
 
-use std::sync::Mutex;
+use std::{
+    sync::{Mutex, mpsc},
+    time::{Duration, Instant},
+};
 
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -47,6 +50,7 @@ pub const PREVIEW: &str = "preview";
 pub const PAD: &str = "pad";
 
 const INPUT_SCRIPT: &str = include_str!("window_input.js");
+const PREVIEW_IDLE: Duration = Duration::from_secs(5 * 60);
 
 /// 当前会话的独立预览偏好。保存在会话内，窗口关闭或隐藏时保留。
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -73,7 +77,7 @@ pub struct PreviewPatch {
     pub show_overlay: Option<bool>,
 }
 
-/// 主窗正常状态的外框位置和客户区尺寸，均为物理像素。
+/// 主窗与独立预览在正常状态下的外框位置和客户区尺寸，均为物理像素。
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 pub(crate) struct MainGeometry {
     x: i32,
@@ -283,6 +287,55 @@ fn pad_position(
     )
 }
 
+/// 窗口线程串行处理关闭、重开和到期。替换隐藏状态会断开通道，唤醒等待中的计时任务。
+#[derive(Default)]
+enum PreviewLifetime {
+    #[default]
+    Ready,
+    Hidden {
+        deadline: Instant,
+        _cancel: mpsc::Sender<()>,
+    },
+    Destroying(Vec<async_runtime::Sender<()>>),
+}
+
+impl PreviewLifetime {
+    fn hide(&mut self, now: Instant) -> (Instant, mpsc::Receiver<()>) {
+        let deadline = now + PREVIEW_IDLE;
+        let (cancel, timer) = mpsc::channel();
+        *self = Self::Hidden {
+            deadline,
+            _cancel: cancel,
+        };
+        (deadline, timer)
+    }
+
+    fn expire(&mut self, deadline: Instant, now: Instant, visible: bool) -> bool {
+        // 超时消息排入窗口线程后，玩家可能已重开甚至再次隐藏，只认本次隐藏的截止时刻。
+        if !matches!(self, Self::Hidden { deadline: current, .. } if *current == deadline)
+            || now < deadline
+        {
+            return false;
+        }
+        if visible {
+            *self = Self::Ready;
+            return false;
+        }
+        *self = Self::Destroying(Vec::new());
+        true
+    }
+
+    fn wait_for_destroy(&mut self) -> Option<async_runtime::Receiver<()>> {
+        // Wry 的 destroy 只投递消息。等 Destroyed 释放旧标签后再建窗，避免恢复即将销毁的窗口。
+        let Self::Destroying(waiters) = self else {
+            return None;
+        };
+        let (tx, rx) = async_runtime::channel(1);
+        waiters.push(tx);
+        Some(rx)
+    }
+}
+
 /// 窗口偏好及当前拖动基点。窗口对象仍由 Tauri 维护。
 #[derive(Default)]
 pub struct Windows {
@@ -290,6 +343,8 @@ pub struct Windows {
     drag_origin: Mutex<Option<(String, PhysicalPosition<i32>)>>,
     pad_geometry: Mutex<Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>>,
     normal_geometry: Mutex<Option<MainGeometry>>,
+    preview_geometry: Mutex<Option<MainGeometry>>,
+    preview_lifetime: Mutex<PreviewLifetime>,
 }
 
 impl Windows {
@@ -332,7 +387,7 @@ impl Windows {
             .build()?;
         let host = app.state::<HostState>();
         match host.prefs().main_geometry() {
-            Ok(Some(saved)) => restore_main_geometry(&window, saved)?,
+            Ok(Some(saved)) => restore_geometry(&window, saved)?,
             Ok(None) => {}
             Err(error) => eprintln!("恢复主窗位置失败：{error}"),
         }
@@ -340,26 +395,81 @@ impl Windows {
         Ok(window)
     }
 
-    /// 在窗口线程打开或恢复独立预览，沿用会话置顶偏好。
+    /// 在窗口线程打开或恢复独立预览，沿用置顶偏好。创建、定位或显示失败时返回系统错误。
     pub fn show_preview(&self, app: &AppHandle) -> tauri::Result<WebviewWindow> {
         let window = match app.get_webview_window(PREVIEW) {
             Some(window) => window,
-            None => WebviewWindowBuilder::new(
-                app,
-                PREVIEW,
-                WebviewUrl::App("index.html#/preview".into()),
-            )
-            .title("Auto BDSP RNG · 预览")
-            // 独立预览保留原生标题栏，深色主题与暗色背景避免亮色标题栏或缩放白边压在画面上方。
-            .theme(Some(tauri::Theme::Dark))
-            .background_color(tauri::window::Color(12, 15, 20, 255))
-            .inner_size(800.0, 480.0)
-            .always_on_top(self.preview_preferences().always_on_top)
-            .initialization_script(INPUT_SCRIPT)
-            .build()?,
+            None => {
+                // 创建期间可能已收到移动或尺寸事件，先取出上次关闭前的几何。
+                let saved = *self.preview_geometry.lock().unwrap();
+                let window = WebviewWindowBuilder::new(
+                    app,
+                    PREVIEW,
+                    WebviewUrl::App("index.html#/preview".into()),
+                )
+                .title("Auto BDSP RNG · 预览")
+                // 独立预览保留原生标题栏，深色主题与暗色背景避免亮色标题栏或缩放白边压在画面上方。
+                .theme(Some(tauri::Theme::Dark))
+                .background_color(tauri::window::Color(12, 15, 20, 255))
+                .inner_size(800.0, 480.0)
+                .always_on_top(self.preview_preferences().always_on_top)
+                .visible(false)
+                .initialization_script(INPUT_SCRIPT)
+                .build()?;
+                if let Some(saved) = saved {
+                    restore_geometry(&window, saved)?;
+                }
+                window
+            }
         };
         restore(&window)?;
+        self.reset_preview_lifetime();
+        self.track_geometry(&window.as_ref().window());
         Ok(window)
+    }
+
+    /// 重开、销毁或宿主退出时撤销计时，释放等待旧窗销毁的请求。会话几何和置顶偏好单独保留。
+    pub(super) fn reset_preview_lifetime(&self) {
+        *self.preview_lifetime.lock().unwrap() = PreviewLifetime::Ready;
+    }
+
+    fn hide_preview(&self, window: &Window) -> tauri::Result<()> {
+        self.track_geometry(window);
+        window.hide()?;
+        let (deadline, timer) = self.preview_lifetime.lock().unwrap().hide(Instant::now());
+        let app = window.app_handle().clone();
+        async_runtime::spawn_blocking(move || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if timer.recv_timeout(remaining) != Err(mpsc::RecvTimeoutError::Timeout) {
+                return;
+            }
+            let handle = app.clone();
+            if let Err(error) = app.run_on_main_thread(move || {
+                let host = handle.state::<HostState>();
+                if let Err(error) = host.windows().expire_preview(&handle, deadline) {
+                    eprintln!("销毁隐藏预览失败：{error}");
+                }
+            }) {
+                eprintln!("调度预览回收失败：{error}");
+            }
+        });
+        Ok(())
+    }
+
+    fn expire_preview(&self, app: &AppHandle, deadline: Instant) -> tauri::Result<()> {
+        if let Some(window) = app.get_webview_window(PREVIEW) {
+            let visible = window.is_visible()?;
+            let expired =
+                self.preview_lifetime
+                    .lock()
+                    .unwrap()
+                    .expire(deadline, Instant::now(), visible);
+            if expired && let Err(error) = window.destroy() {
+                self.reset_preview_lifetime();
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// 在窗口线程准备 100×100 逻辑像素的手柄窗。新窗口保持隐藏，等待宿主完成输入交接。
@@ -396,8 +506,8 @@ impl Windows {
         Ok(PreparedPad(hwnd))
     }
 
-    /// 移动/缩放只缓存正常位置，正常关窗再原子刷盘，避开窗口拖动期间的磁盘写入。
-    pub(crate) fn track_main_geometry(&self, window: &Window) {
+    /// 两窗共用正常位置跟踪，只有主窗在退出时将几何刷盘。
+    fn track_geometry(&self, window: &Window) {
         if !matches!(window.is_maximized(), Ok(false))
             || !matches!(window.is_minimized(), Ok(false))
         {
@@ -415,17 +525,23 @@ impl Windows {
                 height: size.height,
                 scale,
             };
-            if next.valid() {
-                let mut stored = self.normal_geometry.lock().unwrap();
-                if *stored != Some(next) {
-                    *stored = Some(next);
-                }
-            }
+            self.remember_geometry(window.label(), next);
+        }
+    }
+
+    fn remember_geometry(&self, label: &str, next: MainGeometry) {
+        let slot = match label {
+            MAIN => &self.normal_geometry,
+            PREVIEW => &self.preview_geometry,
+            _ => return,
+        };
+        if next.valid() {
+            *slot.lock().unwrap() = Some(next);
         }
     }
 
     pub(crate) fn save_main_geometry(&self, window: &WebviewWindow, prefs: &PreferencesStore) {
-        self.track_main_geometry(&window.as_ref().window());
+        self.track_geometry(&window.as_ref().window());
         if let Some(geometry) = *self.normal_geometry.lock().unwrap()
             && let Err(error) = prefs.save_main_geometry(&geometry)
         {
@@ -531,14 +647,11 @@ pub(crate) fn apply_main_chrome(window: &WebviewWindow, command: &str) -> tauri:
     window.is_maximized()
 }
 
-fn restore_main_geometry(window: &WebviewWindow, saved: MainGeometry) -> tauri::Result<()> {
-    let monitor = window.available_monitors()?.into_iter().find(|monitor| {
-        let area = monitor.work_area();
-        let x = i64::from(saved.x) - i64::from(area.position.x);
-        let y = i64::from(saved.y) - i64::from(area.position.y);
-        (0..i64::from(area.size.width)).contains(&x)
-            && (0..i64::from(area.size.height)).contains(&y)
-    });
+fn restore_geometry(window: &WebviewWindow, saved: MainGeometry) -> tauri::Result<()> {
+    let monitor = window
+        .available_monitors()?
+        .into_iter()
+        .find(|monitor| saved_geometry_on_monitor(saved, &monitor.work_area()));
     let reset = monitor.is_none();
     if let Some(monitor) = monitor.or(window.primary_monitor()?) {
         let outer = window.outer_size()?;
@@ -554,6 +667,15 @@ fn restore_main_geometry(window: &WebviewWindow, saved: MainGeometry) -> tauri::
         window.set_size(size)?;
     }
     Ok(())
+}
+
+fn saved_geometry_on_monitor(saved: MainGeometry, area: &tauri::PhysicalRect<i32, u32>) -> bool {
+    let center_x = i64::from(saved.x) + i64::from(saved.width) / 2;
+    let center_y = i64::from(saved.y) + i64::from(saved.height) / 2;
+    let right = i64::from(area.position.x) + i64::from(area.size.width);
+    let bottom = i64::from(area.position.y) + i64::from(area.size.height);
+    (i64::from(area.position.x)..right).contains(&center_x)
+        && (i64::from(area.position.y)..bottom).contains(&center_y)
 }
 
 fn restore(window: &WebviewWindow) -> tauri::Result<()> {
@@ -584,6 +706,25 @@ pub(crate) async fn on_main<T: Send + 'static>(
         .ok_or_else(|| "宿主窗口线程已停止。".to_string())?
 }
 
+/// 打开独立预览。销毁已投递时异步等待旧窗口注销，重建失败仍由调用方收到错误。
+pub(super) async fn open_preview(app: AppHandle) -> Result<(), String> {
+    while let Some(mut destroyed) = on_main(app.clone(), |app| {
+        let host = app.state::<HostState>();
+        let windows = host.windows();
+        let pending = windows.preview_lifetime.lock().unwrap().wait_for_destroy();
+        if pending.is_none() {
+            windows.show_preview(app).map_err(error)?;
+        }
+        Ok(pending)
+    })
+    .await?
+    {
+        // Destroyed 清理等待列表，通道关闭就是旧窗口的生命周期终点。
+        destroyed.recv().await;
+    }
+    Ok(())
+}
+
 pub(crate) fn handle_event(window: &Window, event: &WindowEvent) {
     let app = window.app_handle();
     let Some(host) = app.try_state::<HostState>() else {
@@ -591,20 +732,24 @@ pub(crate) fn handle_event(window: &Window, event: &WindowEvent) {
     };
     let label = window.label();
     match event {
-        WindowEvent::Resized(size) if label == MAIN => {
+        WindowEvent::Resized(size) if matches!(label, MAIN | PREVIEW) => {
             // 最小化时客户端尺寸归零，直接跳过几何查询。
             if size.width > 0 && size.height > 0 {
-                host.track_main_geometry(window);
+                host.windows().track_geometry(window);
             }
         }
-        WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } if label == MAIN => {
-            host.track_main_geometry(window);
+        WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
+            if matches!(label, MAIN | PREVIEW) =>
+        {
+            host.windows().track_geometry(window);
         }
         WindowEvent::Focused(focused) => host.focus(app, label, *focused),
         WindowEvent::CloseRequested { api, .. } if label == PREVIEW => {
             api.prevent_close();
             host.focus(app, PREVIEW, false);
-            let _ = window.hide();
+            if let Err(error) = host.windows().hide_preview(window) {
+                eprintln!("隐藏独立预览失败：{error}");
+            }
         }
         WindowEvent::CloseRequested { api, .. } if label == PAD => {
             api.prevent_close();
@@ -614,7 +759,10 @@ pub(crate) fn handle_event(window: &Window, event: &WindowEvent) {
             api.prevent_close();
             host.request_exit(app);
         }
-        WindowEvent::Destroyed => host.focus(app, label, false),
+        WindowEvent::Destroyed => {
+            host.window_destroyed(label);
+            host.focus(app, label, false);
+        }
         _ => {}
     }
 }
@@ -631,6 +779,100 @@ mod bench;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_expires_once_at_five_minutes_only_while_hidden() {
+        let start = Instant::now();
+        let mut preview = PreviewLifetime::default();
+        let (deadline, timer) = preview.hide(start);
+        assert_eq!(deadline - start, Duration::from_secs(300));
+        assert!(!preview.expire(deadline, start + Duration::from_millis(299_999), false));
+        assert_eq!(timer.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert!(!preview.expire(deadline, deadline, true));
+        assert_eq!(timer.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert!(!preview.expire(deadline, deadline, false));
+
+        let (next, _) = preview.hide(deadline);
+        assert!(preview.expire(next, next, false));
+        assert!(!preview.expire(next, next, false));
+    }
+
+    #[test]
+    fn preview_reopen_and_repeated_hide_cancel_queued_timeouts() {
+        let host = HostState::default();
+        let windows = host.windows();
+        let start = Instant::now();
+        let hide = |now| windows.preview_lifetime.lock().unwrap().hide(now);
+        let (first, timer) = hide(start);
+        windows.reset_preview_lifetime();
+        assert_eq!(timer.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        let (second, replaced) = hide(start + Duration::from_secs(20));
+        let (third, _) = hide(start + Duration::from_secs(25));
+        assert_eq!(replaced.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        {
+            let mut preview = windows.preview_lifetime.lock().unwrap();
+            assert!(!preview.expire(first, first, false));
+            assert!(!preview.expire(second, third, false));
+            assert!(preview.wait_for_destroy().is_none());
+            assert!(preview.expire(third, third, false));
+        }
+        // destroy 已投递时到达的并发重开，均须等待独窗自己的 Destroyed。
+        let reopen = || windows.preview_lifetime.lock().unwrap().wait_for_destroy();
+        let pending = [reopen().unwrap(), reopen().unwrap()];
+        host.window_destroyed(PAD);
+        assert!(pending.iter().all(|wait| !wait.is_closed()));
+        host.window_destroyed(PREVIEW);
+        assert!(pending.iter().all(|wait| wait.is_closed()));
+        assert!(reopen().is_none());
+        let (_, timer) = hide(third);
+        host.teardown();
+        assert_eq!(timer.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn preview_rebuild_uses_only_session_geometry_and_fits_the_new_work_area() {
+        let host = HostState::default();
+        let windows = host.windows();
+        let main = MainGeometry {
+            x: 64,
+            y: 32,
+            width: 1280,
+            height: 720,
+            scale: 1.0,
+        };
+        windows.remember_geometry(MAIN, main);
+        windows.remember_geometry(PREVIEW, main);
+        let moved = MainGeometry {
+            x: -1600,
+            y: 200,
+            width: 1200,
+            height: 720,
+            scale: 1.5,
+        };
+        windows.remember_geometry(PREVIEW, moved);
+        windows.remember_geometry(PREVIEW, MainGeometry { height: 0, ..moved });
+        windows.preferences.lock().unwrap().always_on_top = false;
+        host.window_destroyed(PREVIEW);
+        let saved = windows.preview_geometry.lock().unwrap().unwrap();
+        assert_eq!(saved, moved);
+        assert_eq!(*windows.normal_geometry.lock().unwrap(), Some(main));
+        assert!(!windows.preview_preferences().always_on_top);
+        let fresh = Windows::default();
+        assert!(fresh.preview_geometry.lock().unwrap().is_none());
+        let primary = tauri::PhysicalRect {
+            position: PhysicalPosition::new(0, 32),
+            size: PhysicalSize::new(1024, 768),
+        };
+        let chrome = PhysicalSize::new(16, 40);
+        assert_eq!(
+            saved.fit(&primary, 1.0, chrome, true),
+            (PhysicalPosition::new(104, 156), PhysicalSize::new(800, 480))
+        );
+        assert_eq!(
+            saved.fit(&primary, 1.5, chrome, false),
+            (PhysicalPosition::new(0, 40), PhysicalSize::new(1008, 720))
+        );
+    }
 
     #[test]
     fn main_geometry_round_trips_and_clamps_to_primary_work_area_after_dpi_change() {
@@ -692,5 +934,37 @@ mod tests {
             pad_position(&area, size, Some(PhysicalPosition::new(0, 600))),
             PhysicalPosition::new(-125, 507)
         );
+    }
+
+    #[test]
+    fn preview_restore_matches_monitor_by_center_at_native_left_edge() {
+        let primary = tauri::PhysicalRect {
+            position: PhysicalPosition::new(0, 0),
+            size: PhysicalSize::new(1920, 1080),
+        };
+        let right = tauri::PhysicalRect {
+            position: PhysicalPosition::new(1920, 0),
+            size: PhysicalSize::new(1920, 1080),
+        };
+        let primary_edge = MainGeometry {
+            x: -7,
+            y: 300,
+            width: 800,
+            height: 480,
+            scale: 1.0,
+        };
+        let chrome = PhysicalSize::new(16, 40);
+        assert_eq!(primary_edge.fit(&primary, 1.0, chrome, false).0.x, 0);
+        assert!(saved_geometry_on_monitor(primary_edge, &primary));
+        let right_edge = MainGeometry {
+            x: 1913,
+            y: 300,
+            width: 800,
+            height: 480,
+            scale: 1.0,
+        };
+        assert_eq!(right_edge.fit(&right, 1.0, chrome, false).0.x, 1920);
+        assert!(saved_geometry_on_monitor(right_edge, &right));
+        assert!(!saved_geometry_on_monitor(right_edge, &primary));
     }
 }

@@ -267,6 +267,7 @@ fn run(dir: PathBuf) {
     let app = protocol::register_managed(builder).build(ctx).unwrap();
     let config = dir.join("config");
     let mut options = GatewayOptions::new(&config, &dir);
+    options.live_preview = true;
     options.synthetic.enabled = true;
     options.resource_dir = Some(
         env::var_os("BDSP_BENCH_RESOURCE_DIR")

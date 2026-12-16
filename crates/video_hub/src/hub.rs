@@ -274,7 +274,7 @@ impl PinnedFrames for LatestFrameHub {
         if pins.frames.iter().any(|entry| entry.key() == key) {
             return Ok(key);
         }
-        // 失效高水位有界。旧于已淘汰或释放帧号的未定格帧也不再接受。
+        // 容量淘汰推进失效水位，防止迟到请求重新占用已被挤出的槽位。
         if key.frame_id <= pins.expired_through {
             return Err(VideoError::FrameExpired);
         }
@@ -306,8 +306,8 @@ impl PinnedFrames for LatestFrameHub {
             return;
         }
         if let Some(index) = pins.frames.iter().position(|frame| frame.key() == key) {
+            // SPEC-15：静止画面可能始终只有同一帧，主动关闭画布后仍须允许再次抓拍。
             pins.frames.remove(index);
-            pins.expired_through = pins.expired_through.max(key.frame_id);
         }
     }
 }
@@ -424,7 +424,7 @@ impl PreviewSubscription {
     }
 
     /// 保存这张预览对应的原始帧。即使最新帧已更新，仍可定格当前显示的原图。
-    /// 换代或原始帧标识已释放时返回 `FrameExpired`。
+    /// 换代或原帧已被容量淘汰时返回 `FrameExpired`。
     pub fn pin_frame(&self, frame: &JpegFrame) -> Result<FrameKey, VideoError> {
         self.hub.pin(self.raw_frame(frame)?)
     }

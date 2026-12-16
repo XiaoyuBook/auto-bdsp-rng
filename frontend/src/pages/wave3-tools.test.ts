@@ -7,6 +7,8 @@ import { RecordsPage } from './Records';
 import { TidPage } from './Tid';
 import { TidIdTable, TidRows } from './TidIdTable';
 import { OcrPage, ScriptPage } from './Tools';
+import { LabelPage } from './LabelEditor';
+import { emptyLabel } from '../lib/labels';
 import calibrationCases from '../../../crates/core_scenarios/tests/fixtures/shiny-calibration.json';
 
 type Slot = { value: unknown; deps?: readonly unknown[]; cleanup?: void | (() => void) };
@@ -21,6 +23,7 @@ vi.mock('react', async (load) => ({
     return [slot.value, (next: unknown) => { slot.value = typeof next === 'function' ? next(slot.value) : next; }];
   },
   useRef: (current: unknown) => (hooks.slots[hooks.index++] ??= { value: { current } }).value,
+  useMemo: (calculate: () => unknown) => calculate(),
   // 页面在每一步操作后显式重绘，重挂载也读取同一份网关作业快照。
   useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
   useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => {
@@ -125,6 +128,9 @@ async function ocrPage(regions: OcrRegion[], {
   wire.state = { ...wire.state, devices: { ...wire.state.devices, easycon: { status: controller ? 'connected' : 'disconnected' } } };
   wire.request.mockImplementation(async (command, payload) => {
     if (command === 'ocr.regions') return regions;
+    if (command === 'devices.beginFrameEdit') return { sessionId: '1' };
+    if (command === 'devices.endFrameEdit') return;
+    if (command === 'ocr.test') return { ok: true, text: '勤奋' };
     if (command === 'hunt.getConfig') return hunt;
     if (command === 'ocr.calibrateShiny') return { intervalMs, suggestedThresholdSec: intervalMs / 1000 * 1.2, mode: payload.starter ? 'starter' : 'normal' };
     if (command === 'hunt.saveConfig') {
@@ -148,8 +154,51 @@ async function ocrPage(regions: OcrRegion[], {
   // OCR 只能读取实际显示帧的身份，模拟 VideoStage 的公开句柄。
   const stage = nodes(render()).find((node) => node.props.ariaLabel === 'OCR 框选画面') as Element & { ref: { current: unknown } };
   stage.ref.current = { displayedFrame: () => frame };
-  return { render, show, currentHunt, updateSavedHunt: () => { hunt = currentHunt; } };
+  return { render, show, stage, currentHunt, updateSavedHunt: () => { hunt = currentHunt; } };
 }
+
+it('SPEC-27：首帧未绘出时提示等待，同一显示帧可重复识别', async () => {
+  const { render, stage } = await ocrPage([region('nature')]);
+  const recognize = async () => {
+    button(render(), '识别')!.props.onClick({ stopPropagation() {} });
+    await flush();
+  };
+  stage.ref.current = { displayedFrame: () => null };
+  await recognize();
+  expect(text(render())).toContain('等待当前视频画面显示后再测试');
+  expect(wire.request).not.toHaveBeenCalledWith('ocr.test', expect.anything());
+  stage.ref.current = { displayedFrame: () => ({ ...frame, frameId: '2' }) };
+  await recognize();
+  await recognize();
+  expect(wire.request.mock.calls.filter(([name]) => name === 'ocr.test')).toEqual(
+    Array(2).fill(['ocr.test', { id: 'nature', frameId: '2', sourceId: '1' }]));
+});
+
+it('搜图截取、重新截取和试匹配都只用按钮点击时实际绘制的原图', async () => {
+  vi.stubGlobal('document', new EventTarget());
+  const rect = { x: 30, y: 40, w: 50, h: 60 };
+  const label = { ...emptyLabel('图标'), target: rect, range: rect };
+  wire.request.mockImplementation(async (command, payload) => {
+    if (command === 'labels.list') return [label];
+    if (command === 'labels.captureTemplate') return { draftId: 'D', ...payload, url: 'png' };
+    if (command === 'labels.test') return { score: 97 };
+    throw new Error(`未预期的请求 ${command}`);
+  });
+  const render = mount(LabelPage);
+  render();
+  await flush();
+  const stage = nodes(render()).find(node => node.props.ariaLabel === '搜图标签框选画面') as Element & { ref: { current: unknown } };
+  stage.ref.current = { displayedFrame: () => null };
+  await button(render(), '截取')!.props.onClick();
+  expect(text(render())).toContain('等待当前视频画面显示后再截取');
+  for (const [action, frameId] of [['截取', '1'], ['重新截取', '2'], ['测试当前画面', '2']]) {
+    stage.ref.current = { displayedFrame: () => ({ ...frame, frameId }) };
+    await button(render(), action)!.props.onClick();
+    expect(wire.request).toHaveBeenLastCalledWith(action === '测试当前画面' ? 'labels.test' : 'labels.captureTemplate',
+      expect.objectContaining({ frameId, sourceId: '1' }));
+  }
+  expect(wire.request.mock.calls.map(([name]) => name)).toEqual(['labels.list', 'labels.captureTemplate', 'labels.captureTemplate', 'labels.test']);
+});
 
 describe('SPEC-27 手动测试全部', () => {
   it.each([

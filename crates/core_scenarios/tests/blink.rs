@@ -528,7 +528,13 @@ fn forty_blinks_template_seed_keepalive_stop_and_reconnect() {
     assert_eq!(hub.publish(old_frame), Err(VideoError::FrameExpired));
     assert!(rig.core.request("capture.liveStart", json!({})).is_err());
     rig.connect_video("devices.reconnectVideo");
-    assert!(rig.core.request("devices.pinFrame", old_snap).is_err());
+    // SPEC-15：重连后即使帧号相同，旧来源的裁剪也必须明确报原图过期。
+    let expired = rig.core.request(
+        "config.captureTemplate",
+        json!({"configId":CONFIG,"rect":{"x":0,"y":0,"w":2,"h":2},
+            "frameId":old_snap["frameId"],"sourceId":old_snap["sourceId"]}),
+    );
+    assert_eq!(expired.unwrap_err().code.as_deref(), Some("FRAME_EXPIRED"));
     let (serial, writes) = rig.connect_port();
     let new_gen = controller.output().connection_generation;
     assert!(new_gen > old_gen);

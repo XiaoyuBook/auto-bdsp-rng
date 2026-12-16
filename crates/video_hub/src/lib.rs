@@ -269,10 +269,10 @@ pub trait PinnedFrames: Send + Sync {
     /// 保存当前代帧的引用。重复锁定仍在池内的同一帧，返回相同标识。
     fn pin(&self, frame: Arc<RawFrame>) -> Result<FrameKey, VideoError>;
 
-    /// 仅返回当前代且仍在池内的帧。旧代和已释放标识均返回 `FrameExpired`。
+    /// 仅返回当前代且仍在池内的帧。旧代或池中缺失的标识返回 `FrameExpired`。
     fn get(&self, key: FrameKey) -> Result<Arc<RawFrame>, VideoError>;
 
-    /// 移除池内的引用。重复释放或释放旧代标识没有副作用。
+    /// 移除池内的引用。重复释放或释放旧代标识没有副作用，主动释放允许静帧再次定格。
     fn release(&self, key: FrameKey);
 }
 

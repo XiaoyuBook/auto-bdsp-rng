@@ -169,6 +169,7 @@ export class SampleBackend implements Backend {
   private scriptLines: string[] = [];
   private savedScripts = new Map<string, string>();
   private sourceSequence = 0;
+  private snapshot?: Commands['devices.captureSnapshot']['res'];
   private lastStopReport: StopReport | null = null;
   private systemNotify = { enabled: false };
   private qqNotify: Commands['notify.getQqSettings']['res'] = {
@@ -226,6 +227,7 @@ export class SampleBackend implements Backend {
   /** 中文注释：窗口卸载时释放样例订阅、运行定时器和录制定时器，避免 StrictMode 重挂载串入旧场景。 */
   dispose() {
     this.disposed = true;
+    this.snapshot = undefined;
     this.clearRunTimers();
     clearInterval(this.recordTimer);
     this.recordTimer = 0;
@@ -398,7 +400,7 @@ export class SampleBackend implements Backend {
   private lastSeed: [string, string] | null = ['52894F4C57C832DD', 'FB09215F46310E06'];
 
   private checkFrame({ frameId, sourceId }: { frameId?: number | string; sourceId?: string }) {
-    if (this.devices.video.status !== 'connected' || (frameId !== undefined && frameId !== 1)
+    if (this.devices.video.status !== 'connected' || (frameId !== undefined && String(frameId) !== '1')
       || (sourceId !== undefined && sourceId !== this.devices.video.sourceId)) throw new Error('FRAME_EXPIRED');
   }
 
@@ -423,16 +425,19 @@ export class SampleBackend implements Backend {
     switch (cmd) {
       case 'devices.list':
         return r(structuredClone(this.devices));
-      case 'devices.pinFrame':
-        this.checkFrame(p);
-        return r(undefined);
       case 'devices.captureSnapshot':
-        this.checkFrame({});
-        return r({ frameId: 1, sourceId: this.devices.video.sourceId, ts: Date.now(), ...SAMPLE_FRAME });
+        this.checkFrame(p);
+        this.snapshot = { frameId: 1, sourceId: this.devices.video.sourceId, ts: Date.now(), ...SAMPLE_FRAME };
+        return r(this.snapshot);
       case 'devices.releaseSnapshot':
+        // SPEC-15：样例重连后静帧号相同，旧回执只能释放原来源的单槽。
+        if (this.snapshot && this.snapshot.sourceId === p.sourceId && String(this.snapshot.frameId) === String(p.frameId)) {
+          this.snapshot = undefined;
+        }
         return r(undefined);
       case 'devices.connectVideo':
       case 'devices.reconnectVideo': {
+        this.snapshot = undefined;
         const device = p.device ?? this.devices.video.device ?? this.devices.cameras[0];
         const api = p.api ?? this.devices.video.api ?? 'auto';
         this.devices.video = { status: 'connecting', device, api };
@@ -447,6 +452,7 @@ export class SampleBackend implements Backend {
         return r(undefined);
       }
       case 'devices.disconnectVideo':
+        this.snapshot = undefined;
         this.devices.video = { status: 'disconnected' };
         this.emit({ type: 'devices', devices: { ...this.devices } });
         this.pushOverlay();

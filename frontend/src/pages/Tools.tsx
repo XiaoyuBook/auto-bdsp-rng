@@ -10,6 +10,7 @@ import { scoreView } from '../ui/MatchScore';
 import { fmtInt, normSeed, rectText } from '../lib/format';
 import { listScripts } from '../ui/ScriptPicker';
 import { errorText, frameError, frameIdentity } from '../lib/frames';
+import { holdFrame } from '../lib/frame-edit';
 import { isTauri } from '../desktop/backend';
 
 // ════════════════ 测种与校正 ════════════════
@@ -350,7 +351,6 @@ export function OcrPage() {
   const [sel, setSel] = useState('nature');
   const [group, setGroup] = useState<'pokemon' | 'shiny'>('pokemon');
   const [draft, setDraft] = useState<{ id: string; rect: Rect } | null>(null);
-  const pin = useRef<Promise<void> | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [failed, setFailed] = useState<string[]>([]);
@@ -391,23 +391,24 @@ export function OcrPage() {
   const cur = regions.find((r) => r.id === sel);
   const list = regions.filter((r) => r.group === group);
   const hasArea = (r: Rect) => r.w > 0 && r.h > 0;
-  const act = async (id: string, retry: string, run: () => Promise<void>) => {
+  const act = async (id: string, retry: string, run: () => Promise<void>, origin?: PreviewFrame) => {
     if (operation.current) return;
+    // SPEC-26/27：首帧取实际画面，业务立即发出；取消和翻页仍由原 OCR 流程处理。
+    const release = holdFrame(origin);
     operation.current = true;
     setBusy(id);
     setError('');
     try { await run(); }
     catch (err) { setError(frameError(err, retry)); }
-    finally { operation.current = false; setBusy(null); }
+    finally { release?.(); operation.current = false; setBusy(null); }
   };
   const commit = (id: string, rect: Rect, origin: PreviewFrame) => {
     setDraft(null);
     return act(id, '请在当前画面重新框选。', async () => {
-      await pin.current;
       await api().request('ocr.setRegion', { id, rect, ...frameIdentity(origin) });
       setRegions((rs) => rs.map((x) => x.id === id ? { ...x, rect, isDefault: false, lastResult: undefined } : x));
       setFailed((ids) => ids.filter((failedId) => failedId !== id));
-    });
+    }, origin);
   };
   const applyResults = (results: Record<string, { text: string; ok: boolean }>) => {
     setRegions((previous) => previous.map((region) => results[region.id] ? { ...region, lastResult: results[region.id].text } : region));
@@ -423,7 +424,7 @@ export function OcrPage() {
       } else {
         applyResults({ [id]: await api().request('ocr.test', { id, ...frameIdentity(origin) }) });
       }
-    });
+    }, origin);
   };
   const reset = (id: string) => act(id, '请刷新后重试。', async () => {
     await api().request('ocr.resetRegion', { id });
@@ -437,7 +438,7 @@ export function OcrPage() {
     return act('shiny-interval', '请重新校准。', async () => {
       setCalibration(null);
       setCalibration(await api().request('ocr.calibrateShiny', { ...frameIdentity(origin), starter: starterShiny }));
-    });
+    }, origin);
   };
   const applyCalibration = () => {
     if (!calibration) return;
@@ -478,17 +479,12 @@ export function OcrPage() {
       <div className="ocr-workspace">
         <div className="card" style={{ overflow: 'hidden', position: 'relative', minHeight: 220 }}>
           <VideoStage ref={stage} frame={frame} sourceWidth={video.sourceWidth} sourceHeight={video.sourceHeight} rects={rects} drawable
-            onRectStart={(origin) => {
-              const pending = api().request('devices.pinFrame', frameIdentity(origin));
-              pin.current = pending;
-              pending.catch(() => {}); // The save surfaces the error when the edit is committed.
-            }}
             onRectCancel={(sourceLost) => {
               setDraft(null);
               if (sourceLost) setError('原始帧已过期。请在当前画面重新框选。');
             }}
             onRectChange={(id, rect, final, origin) => {
-              if (final) commit(id, rect, origin);
+              if (final) return commit(id, rect, origin);
               else if (!busy) setDraft({ id, rect });
             }} ariaLabel="OCR 框选画面" />
           {!frame && <div className="stage" style={{ position: 'absolute', inset: 0 }}><div className="no-video"><I.video s={24} /><span>{videoConnected ? '正在等待视频帧…' : '视频源未连接'}</span>{!videoConnected && <button className="btn sm" onClick={() => setUi({ popover: 'video' })}>连接视频源</button>}</div></div>}

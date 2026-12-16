@@ -6,7 +6,7 @@
 
 ## 当前离线状态
 
-[稳定性专项验收](records/STABILITY_VALIDATION.md)在候选 `7a9f694` 记录 415 项，其中历史 190 项、专项 225 项，405 项离线关闭、10 项 P2 暂缓。候选之后另登记并离线关闭 X85（测试工具）、X86（日志设置）、X87（Delay 样本）、X88（运行停止事件）、X89（日志保留文案）。截至 12-16 共 420 项，410 项离线关闭，9 项按契约变更结案，1 项 P2 暂缓。P0、P1 没有已确认且仍未关闭的条目。硬件列有编号的 320 项仍按实机操作单复测。
+[稳定性专项验收](records/STABILITY_VALIDATION.md)在候选 `7a9f694` 记录 415 项，其中历史 190 项、专项 225 项，405 项离线关闭、10 项 P2 暂缓。候选之后另登记并离线关闭 X85（测试工具）、X86（日志设置）、X87（Delay 样本）、X88（运行停止事件）、X89（日志保留文案）、X91（编辑原帧）、X92（眼睛快照）。截至 12-16 共 422 项，412 项离线关闭，9 项按契约变更结案，1 项 P2 暂缓。P0、P1 没有已确认且仍未关闭的条目。硬件列有编号的 320 项仍按实机操作单复测。
 
 [X56d、i、j、k、l、m、n、o、p](#x56-自定义过帧脚本的兼容边界) 的 9 项历史误拒按 SPEC-05 契约变更结案。X56a～c、e～h 保留原位曾获支持的修复记录，现也要求前移常量声明。仍暂缓的 [X77](records/STABILITY_VALIDATION.md#x77-同步搜索的去重内存) 是双表全命中时去重集合占用随可达键数量增长。X74 已查明归档参考值回绕，游戏实际体型仍待确认。R02 等已撤回或不成立的结论见下文，不计入总数。
 
@@ -281,6 +281,13 @@ X 的首次复核日期为 12-14，跨日复核另注。无另注时基于 `8290
 |X88|X 12-15 `bb67e0e3` 网关回放 / LOCK、LOOP / P2|A 停止并结束，B 收到系统停止后，迟到的 A 用户停止覆盖 B 的停止来源，运行水位从 7 升到 8，订阅多收到一条。停止入口复制许可后释放锁，分开去重和更新缓存，发布时未核对当前运行号|旧 7553a2c0，停止入口 e9cba5a2|离线关闭，事件缓存持锁按当前 `runId` 判重。[`late_stop_cannot_replace_the_current_run_stop`](../crates/bdsp_core_gateway/src/events.rs#L900) 保留反例，[`late_stops_and_repeated_preparations_preserve_every_run_snapshot`](../crates/bdsp_core_gateway/src/events.rs#L934) 穷举 66 组插入，[`stale_task_stop_preserves_the_next_run_until_its_own_stop`](../crates/bdsp_core_gateway/src/automation.rs#L2149) 核对取消令牌、账本进度与终态订阅|—|
 |X89|X 12-16 完整日志 / — / P3|桌面打开完整日志，勾选框固定显示「自动保存（7 天）」，会话日志没有按天清理逻辑|旧 4634ebb9|离线关闭，显示每段 32 MiB，所有会话合计保留最近 8 段，提示保留旧版文件。[FullLogModal.test.ts](../frontend/src/ui/FullLogModal.test.ts) 在设置未返回、关闭和开启时核对原反例、轮转文案与[验收脚本](../frontend/scripts/verify-records-logs.mjs)的复选框名称|—|
 |X90|X 12-16 `683a5844` 静态审查 / 06 / P1 可能|WGC 通过窗口检查，在 `download` 下载有效帧期间关闭 OBS。`Closed` 回调已置位，采集尚未取消。下载成功后读取线程若先于下一轮窗口检查运行，可能先取得一帧，再收到 `WindowClosed`|旧 a6754939，[窗口采集循环](../crates/video_hub/src/wgc/native.rs)在下载后仅检查取消就写入单槽，关闭状态由下一轮检查|待确认。已有用例覆盖取时间戳前已关闭的窗口，遗漏下载中关闭。待用可控回放阻塞下载、触发关闭后再放行，核对实时取帧应立即报错、仅保护动作可读末帧，并实机检查自动化门禁|05|
+|X91|X 12-16 `be2a329e` / 27 / P2|OCR 或标签画出 A，按下、取消再离页，定格池仍持有 A。连续操作 13 帧残留 12 张。`devices.pinFrame` 没有对应释放路径|旧 OCR 2ccfe8ca、标签 bb78522d、网关 7553a2c0|离线关闭。编辑原帧按窗随绘制和业务引用确认，离页清空。[画布操作序列](../frontend/src/pages/frame-lease.test.ts)覆盖取消、失败、方向键和切页，[双窗清单](../crates/bdsp_core_gateway/src/devices/retention_tests.rs)逐步核对可读性与最终回收|—|
+|X92|X 12-16 `be2a329e` / 15 / P2|抓拍 A 后关窗、换源或直接保存，快照槽未释放。清理分散在部分退出按钮，迟到回执缺少身份校验|旧 233fc21d、网关 7553a2c0|离线关闭。画布按来源和帧号归还单槽。[退出路径穷举](../frontend/src/ui/framing-lease.test.ts)核对每次抓拍对应的释放次数与帧键，[静帧重拍](../crates/bdsp_core_gateway/tests/spec_ocr_seed.rs)核对迟到释放与模板像素|—|
+|G1|复审 F3 / 27 / P2|连续切换 OCR、搜图和 OCR 时，空闲页的结束回执晚于新页建会话，第三个会话淘汰仍有在途命令的最旧会话|复审 `review-fix.md`|离线关闭。空闲旧会话的 `endFrameEdit` 回执串入同窗建会话链，在途旧会话继续独立保留。[G1：空闲旧会话结束回执先于新会话，在途旧会话不阻塞首帧](../frontend/src/pages/frame-lease.test.ts)与 `third_same_window_session_evicts_the_oldest_session` 覆盖|—|
+|G2|复审 F4 / 27 / P2|`beginFrameEdit` 建立失败和 `endFrameEdit` 结束失败共用异常处理，非白名单 begin 错误误报结束失败|复审 `review-fix.md`|离线关闭。未建立会话时不发送结束请求也不提示，结束请求自身失败仍提示。[F4：beginFrameEdit 成功但 endFrameEdit 失败时提示结束失败](../frontend/src/desktop/live-preview.test.ts)覆盖错误源|—|
+|G3|复审 F1 / 15 / P2|快照释放回归只发布一帧，最新帧路径可掩盖定格槽已被错误释放|复审 `review-fix.md`|离线关闭。静帧 42 推进到 43 后检查定格协议和最终释放。[late_snapshot_release_cannot_release_replaced_snapshot](../crates/bdsp_core_gateway/src/devices/retention_tests.rs)与 `pinned_snapshot_remains_available_after_latest_advances` 覆盖|—|
+|G4|复审 F1 / 15 / P3|缺少 `snapshotId` 时用帧号伪造快照序号，破坏旧客户端按帧身份释放的兼容路径|复审 `review-fix.md`|离线关闭。仅有非空快照号时发送 `snapshotId`，缺失或空串时发送完整帧身份。[G4：释放快照兼容路径（$name）不伪造 snapshotId](../frontend/src/ui/framing-lease.test.ts)覆盖三种回执|—|
+|G5|复审 F1/F2/F5 / 15、27 / P3|前端抓拍回执顺序、变尺寸框选和边缘显示器夹紧缺少针对性断言|复审 `review-fix.md`|离线关闭。补双挂起抓拍顺序、旧回执归还、快照原图坐标和边缘夹紧回归|—|
 
 ### X56 自定义过帧脚本的兼容边界
 

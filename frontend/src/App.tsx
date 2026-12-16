@@ -163,11 +163,11 @@ function Shell({ onScene }: { onScene?: (id: string) => void }) {
   }, [page]);
   // OCR / 搜图标签大画布占用时只保留一份同源画面：监看栏收成日志栏；眼睛框选直接在右侧监看栏视频区进行
   const surface = mainPreviewSurface(page, monitorOpen);
-  const canvasBusy = surface === 'page';
+  const canvasBusy = surface === 'ocr' || surface === 'label';
   const docked = wide && monitorOpen;
   const drawer = !wide && monitorOpen && !canvasBusy;
   // 监看栏收起时，仅有 OCR / 搜图标签页仍显示实时画布。
-  useTauriPreview(surface !== null);
+  useTauriPreview(surface);
 
   // 仅在偏好变化且未处于本地拖动/待保存态时同步 CSS 变量，窗口尺寸变化由 CSS 自动计算。
   useLayoutEffect(() => {
@@ -307,7 +307,7 @@ function PadOverlayWindow() {
 
 /** 独立预览窗口：只显示画面与叠加信息，可置顶 */
 function PreviewWindow() {
-  useTauriPreview(true);
+  useTauriPreview('preview');
   const sample = useStore((s) => s.sample);
   const frame = usePreviewFrame();
   const video = useStore((s) => s.devices.video);

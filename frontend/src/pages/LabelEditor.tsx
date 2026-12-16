@@ -10,6 +10,7 @@ import { Modal, NumInput, Seg } from '../ui/common';
 import { VideoStage, type StageFocus, type StageHandle, type StageRect } from '../ui/VideoStage';
 import { copyText, rectText } from '../lib/format';
 import { errorText, frameError, frameIdentity } from '../lib/frames';
+import { holdFrame } from '../lib/frame-edit';
 import { LABEL_METHODS, OCR_METHOD, contains, emptyLabel, labelDirty, labelProblems, methodInfo, nameProblem, padRange } from '../lib/labels';
 
 type EditTarget = 'target' | 'range';
@@ -25,7 +26,7 @@ export function LabelPage() {
   const video = useStore((s) => s.devices.video);
   const nav = useStore((s) => s.nav);
   const videoConnected = video.status === 'connected';
-  const bounds = { w: video.sourceWidth || 1920, h: video.sourceHeight || 1080 };
+  const bounds = { w: frame?.sourceWidth ?? video.sourceWidth ?? 1920, h: frame?.sourceHeight ?? video.sourceHeight ?? 1080 };
 
   const [labels, setLabels] = useState<ImageLabel[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -44,7 +45,6 @@ export function LabelPage() {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const stage = useRef<StageHandle>(null);
   const [focus, setFocus] = useState<StageFocus>();
-  const pin = useRef<Promise<void> | null>(null);
   const operation = useRef(false);
 
   const saved = sel && sel !== NEW ? labels.find((l) => l.name === sel) : undefined;
@@ -96,44 +96,43 @@ export function LabelPage() {
   };
   const patch = (next: Partial<ImageLabel>) => setEdit((e) => (e ? { ...e, ...next } : e));
 
-  const act = async (id: string, retry: string, run: () => Promise<void>) => {
+  const act = async (id: string, retry: string, run: () => Promise<void>, origin?: PreviewFrame) => {
     if (operation.current) return;
+    const release = holdFrame(origin);
     operation.current = true;
     setBusy(id);
     setError('');
     try { await run(); }
     catch (err) { setError(frameError(err, retry)); }
-    finally { operation.current = false; setBusy(null); }
+    finally { release?.(); operation.current = false; setBusy(null); }
   };
 
   const capture = (rect: Rect, origin: PreviewFrame | null) => {
     if (!origin) { setError('等待当前视频画面显示后再截取。'); return; }
     return act('capture', '请在当前画面重新截取。', async () => {
-      await pin.current;
       setDraft(await api().request('labels.captureTemplate', { rect, ...frameIdentity(origin) }));
       setResult(null);
-    });
+    }, origin);
   };
   const commitRect = (id: EditTarget, rect: Rect, origin: PreviewFrame) => {
     setLive(null);
     if (!edit) return;
+    setResult(null);
     if (id === 'target') {
       // 首次框选目标时自动生成搜索范围；已有范围不包含目标时保留原值，由校验提示
       const range = !hasArea(edit.range) ? padRange(rect, pad, bounds) : edit.range;
       patch({ target: rect, range });
-      if (edit.method !== OCR_METHOD) void capture(rect, origin);
+      if (edit.method !== OCR_METHOD) return capture(rect, origin);
     } else patch({ range: rect });
-    setResult(null);
   };
   const test = () => {
     const origin = stage.current?.displayedFrame();
     if (!edit || !origin) { setError('等待当前视频画面显示后再测试。'); return; }
     return act('test', '请用当前画面重新测试。', async () => {
-      await pin.current;
       // 尚未保存改名时，旧模板仍以已保存的文件名读取。
       const label = !ocr && !draft && saved ? { ...edit, name: saved.name } : edit;
       setResult(await api().request('labels.test', { label, templateDraftId: draft?.draftId, ...frameIdentity(origin) }));
-    });
+    }, origin);
   };
   const save = () => {
     if (!edit || problems.length || !dirty) return;
@@ -199,18 +198,13 @@ export function LabelPage() {
         <div className="card label-stage">
           <VideoStage ref={stage} focus={focus} frame={frame} sourceWidth={video.sourceWidth} sourceHeight={video.sourceHeight}
             rects={rects} drawable={!!edit && !busy} interactive={!!edit}
-            onRectStart={(origin) => {
-              const pending = api().request('devices.pinFrame', frameIdentity(origin));
-              pin.current = pending;
-              pending.catch(() => {}); // 截取模板时再显示错误
-            }}
             onRectCancel={(sourceLost) => {
               setLive(null);
               if (sourceLost) setError('原始帧已过期。请在当前画面重新框选。');
             }}
             onRectChange={(id, rect, final, origin) => {
               if (id !== 'target' && id !== 'range') return;
-              if (final) commitRect(id, rect, origin);
+              if (final) return commitRect(id, rect, origin);
               else setLive({ id, rect });
             }} ariaLabel="搜图标签框选画面" />
           {!frame && <div className="stage" style={{ position: 'absolute', inset: 0 }}><div className="no-video"><I.video s={24} /><span>{videoConnected ? '正在等待视频帧…' : '视频源未连接'}</span>{!videoConnected && <button className="btn sm" onClick={() => setUi({ popover: 'video' })}>连接视频源</button>}</div></div>}

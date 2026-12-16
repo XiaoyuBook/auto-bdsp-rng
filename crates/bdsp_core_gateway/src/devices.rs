@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -11,7 +11,9 @@ use controller_port::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use table_and_logs::{LogLevel, LogMessage};
-use video_hub::{CaptureSource, CaptureStatus, FrameHub, FrameKey, PinnedFrames, RawFrame};
+use video_hub::{
+    CaptureSource, CaptureStatus, FrameHub, FrameKey, PinnedFrames, RawFrame, VideoError,
+};
 
 use crate::{
     CoreGateway, GatewayError, PREVIEW_ORIGIN, SyntheticOptions, decode,
@@ -25,20 +27,22 @@ const OPEN_MS: u64 = 1_500;
 const STOP_MS: u64 = 1_500;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(125);
 const RECENT_FRAMES: usize = 4;
-const DELIVERED_FRAMES: usize = 12;
+const MAX_EDIT_FRAMES: usize = 6;
 
 pub(crate) struct DeviceState {
     /// 串行化连接、换代和关闭。帧发布观察只尝试获取此锁，避免等待驱动打开。
     pub(crate) transition: Mutex<()>,
     options: SyntheticOptions,
+    live_preview: bool,
     state: Mutex<Devices>,
 }
 
 impl DeviceState {
-    pub(crate) fn new(options: SyntheticOptions) -> Self {
+    pub(crate) fn new(options: SyntheticOptions, live_preview: bool) -> Self {
         Self {
             transition: Mutex::default(),
             options,
+            live_preview,
             state: Mutex::default(),
         }
     }
@@ -58,11 +62,47 @@ struct Devices {
     cameras: Vec<Camera>,
     ports: Vec<String>,
     advertised: VecDeque<Arc<RawFrame>>,
-    delivered: VecDeque<Arc<RawFrame>>,
+    next_edit_id: u64,
+    edits: BTreeMap<String, Vec<FrameEdit>>,
     last_emit: Option<Instant>,
-    snapshot: Option<FrameKey>,
+    last_frame_key: Option<FrameKey>,
+    next_snapshot_id: u64,
+    snapshot: Option<SnapshotSlot>,
     directions: BTreeSet<&'static str>,
     dir_epoch: u64,
+}
+
+// 同一窗口允许两个编辑会话并存，旧会话等待在途业务完成后再结束。
+struct FrameEdit {
+    generation: u64,
+    session_id: u64,
+    request_id: u64,
+    frames: BTreeMap<u64, Arc<RawFrame>>,
+}
+
+struct SnapshotSlot {
+    key: FrameKey,
+    id: u64,
+}
+
+impl Devices {
+    fn clear_announcement(&mut self) {
+        self.advertised.clear();
+        self.last_emit = None;
+        self.last_frame_key = None;
+    }
+
+    fn clear_snapshot(&mut self, hub: &impl PinnedFrames) {
+        if let Some(slot) = self.snapshot.take() {
+            hub.release(slot.key);
+        }
+    }
+
+    fn clear_preview(&mut self, hub: &impl PinnedFrames) {
+        self.edits.clear();
+        self.clear_snapshot(hub);
+        self.clear_announcement();
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -103,8 +143,14 @@ struct PortRequest {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct FrameRequest {
-    #[serde(default)]
+struct SnapshotRequest {
+    source_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotIdentity {
+    snapshot_id: Option<FrameId>,
     frame_id: Option<FrameId>,
     source_id: Option<String>,
 }
@@ -138,21 +184,128 @@ impl TryFrom<WireFrameId> for FrameId {
 }
 
 impl CoreGateway {
-    /// 保留通过实时预览交付的原帧。只保存当前代最近 12 帧，独立于显式定格池。
-    pub fn retain_live_frame(&self, frame: Arc<RawFrame>) -> Result<(), video_hub::VideoError> {
+    /// 为宿主窗口打开指定视频代的编辑会话。同窗最多保留两个会话，第三个会话淘汰最旧会话。
+    /// 三个会话同时有在途命令时，最旧会话可能被淘汰并返回 FRAME_EXPIRED。
+    pub fn begin_frame_edit(&self, window: &str, generation: u64) -> Result<u64, GatewayError> {
+        // SPEC-06：断开会先清理预览再停止采集，不能在两步之间重建即将失效的旧代会话。
+        let _transition = self.devices.transition.lock().unwrap();
         let mut state = self.devices.state.lock().unwrap();
-        let generation = self.frames.generation();
-        if frame.video_generation != generation {
-            return Err(video_hub::VideoError::FrameExpired);
+        if self.closing() {
+            return Err(GatewayError::coded("SHUTTING_DOWN", "正在关闭设备"));
         }
-        state
-            .delivered
-            .retain(|old| old.video_generation == generation && old.key() != frame.key());
-        if state.delivered.len() == DELIVERED_FRAMES {
-            state.delivered.pop_front();
+        if self.frames.generation() != generation || self.frames.hard_fault(generation).is_some() {
+            return Err(video_error(VideoError::FrameExpired));
         }
-        state.delivered.push_back(frame);
+        state.next_edit_id += 1;
+        let session_id = state.next_edit_id;
+        let sessions = state.edits.entry(window.into()).or_default();
+        if sessions.len() >= 2 {
+            // SPEC-27：每窗最多两个会话。超过上限时回收最旧会话，避免异常页面无限堆积原图。
+            sessions.remove(0);
+        }
+        sessions.push(FrameEdit {
+            generation,
+            session_id,
+            request_id: 0,
+            frames: BTreeMap::new(),
+        });
+        Ok(session_id)
+    }
+
+    /// 离页只清理匹配的会话，迟到或重复的结束请求无效。
+    pub fn end_frame_edit(&self, window: &str, session_id: u64) {
+        let mut state = self.devices.state.lock().unwrap();
+        if let Some(sessions) = state.edits.get_mut(window) {
+            sessions.retain(|edit| edit.session_id != session_id);
+            if sessions.is_empty() {
+                state.edits.remove(window);
+            }
+        }
+    }
+
+    /// 编辑窗口销毁时回收该窗的清单及主窗独占的眼睛快照，允许重复调用。
+    pub fn close_frame_editor(&self, window: &str) {
+        let mut state = self.devices.state.lock().unwrap();
+        state.edits.remove(window);
+        state.clear_snapshot(self.frames.as_ref());
+    }
+
+    fn active_frame_edit<'a>(
+        &self,
+        state: &'a mut Devices,
+        window: &str,
+        generation: u64,
+        session_id: u64,
+    ) -> Result<&'a mut FrameEdit, VideoError> {
+        let edit = state
+            .edits
+            .get_mut(window)
+            .and_then(|sessions| {
+                sessions
+                    .iter_mut()
+                    .find(|edit| edit.session_id == session_id)
+            })
+            .ok_or(VideoError::FrameExpired)?;
+        if self.closing()
+            || self.frames.generation() != generation
+            || edit.generation != generation
+            || edit.session_id != session_id
+        {
+            return Err(VideoError::FrameExpired);
+        }
+        Ok(edit)
+    }
+
+    /// 按来源代数核对编辑请求。只保留已交付且仍在 `keep` 中的帧号，204 也提交确认。
+    /// 会话过期或请求号未递增返回 `FrameExpired`，并保留现有清单。
+    pub fn confirm_frame_edit(
+        &self,
+        window: &str,
+        generation: u64,
+        session_id: u64,
+        request_id: u64,
+        keep: &[u64],
+    ) -> Result<(), VideoError> {
+        let mut state = self.devices.state.lock().unwrap();
+        let edit = self.active_frame_edit(&mut state, window, generation, session_id)?;
+        if request_id <= edit.request_id {
+            return Err(VideoError::FrameExpired);
+        }
+        edit.request_id = request_id;
+        edit.frames.retain(|id, _| keep.contains(id));
         Ok(())
+    }
+
+    /// JPEG 就绪后加入本次送出的原图。等待期间已换代、换会话或有更新请求时返回 `FrameExpired`。
+    pub fn retain_live_frame(
+        &self,
+        window: &str,
+        session_id: u64,
+        request_id: u64,
+        frame: Arc<RawFrame>,
+    ) -> Result<(), VideoError> {
+        let mut state = self.devices.state.lock().unwrap();
+        let edit =
+            self.active_frame_edit(&mut state, window, frame.video_generation, session_id)?;
+        if edit.request_id != request_id {
+            return Err(VideoError::FrameExpired);
+        }
+        // SPEC-27：拖动中的已绘帧和唯一候选都要留给画布。异常清单超限时保护本次交付。
+        let sent = frame.frame_id;
+        edit.frames.insert(sent, frame);
+        if edit.frames.len() > MAX_EDIT_FRAMES {
+            let oldest = *edit.frames.keys().find(|&&id| id != sent).unwrap();
+            edit.frames.remove(&oldest);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_preview_frames(&self) {
+        self.devices
+            .state
+            .lock()
+            .unwrap()
+            .clear_preview(self.frames.as_ref());
     }
 
     pub(crate) fn request_device(
@@ -196,32 +349,56 @@ impl CoreGateway {
                 state.directions.clear();
                 receipt.map(|()| Value::Null)
             }
-            "devices.pinFrame" | "devices.captureSnapshot" => {
-                let req: FrameRequest = decode(payload)?;
-                let key = if command == "devices.captureSnapshot" {
-                    None
-                } else {
-                    Some(
-                        req.frame_id
-                            .ok_or_else(|| GatewayError::coded("INVALID_PAYLOAD", "缺少帧号"))?
-                            .0,
-                    )
-                };
-                let frame = self.lookup_frame(key, req.source_id.as_deref())?;
+            "devices.captureSnapshot" => {
+                let req: SnapshotRequest = decode(payload)?;
+                let frame = self.lookup_frame(None, req.source_id.as_deref())?;
                 let key = self.frames.pin(frame.clone()).map_err(video_error)?;
-                if command == "devices.captureSnapshot" {
-                    let old = self.devices.state.lock().unwrap().snapshot.replace(key);
-                    if let Some(old) = old.filter(|old| *old != key) {
-                        self.frames.release(old);
-                    }
-                    Ok(frame_wire(&frame, "pinned"))
-                } else {
-                    Ok(Value::Null)
+                // SPEC-15：重拍成功才替换单槽，同帧重拍仍共享这一个定格。
+                let mut state = self.devices.state.lock().unwrap();
+                state.next_snapshot_id += 1;
+                let id = state.next_snapshot_id;
+                let old = state.snapshot.replace(SnapshotSlot { key, id });
+                drop(state);
+                if let Some(old) = old.filter(|old| old.key != key) {
+                    self.frames.release(old.key);
                 }
+                let mut wire = frame_wire(&frame, "pinned");
+                wire["snapshotId"] = json!(id.to_string());
+                Ok(wire)
             }
             "devices.releaseSnapshot" => {
-                if let Some(key) = self.devices.state.lock().unwrap().snapshot.take() {
-                    self.frames.release(key);
+                // SPEC-15：迟到回执必须匹配单调快照号，来源和帧号存在时继续核对。
+                let identity: Option<SnapshotIdentity> = if payload == json!({}) {
+                    None
+                } else {
+                    let identity: SnapshotIdentity = decode(payload)?;
+                    if identity.snapshot_id.is_none()
+                        && (identity.frame_id.is_none() || identity.source_id.is_none())
+                    {
+                        return Err(GatewayError::coded(
+                            "INVALID_PAYLOAD",
+                            "快照释放需要 snapshotId 或完整帧身份",
+                        ));
+                    }
+                    Some(identity)
+                };
+                let mut state = self.devices.state.lock().unwrap();
+                let matches = state.snapshot.as_ref().is_some_and(|slot| {
+                    identity.as_ref().is_none_or(|id| {
+                        id.snapshot_id
+                            .as_ref()
+                            .is_none_or(|snapshot| snapshot.0 == slot.id)
+                            && id
+                                .frame_id
+                                .as_ref()
+                                .is_none_or(|frame| frame.0 == slot.key.frame_id)
+                            && id.source_id.as_deref().is_none_or(|source| {
+                                source == slot.key.video_generation.to_string()
+                            })
+                    })
+                });
+                if matches && let Some(slot) = state.snapshot.take() {
+                    self.frames.release(slot.key);
                 }
                 Ok(Value::Null)
             }
@@ -392,10 +569,7 @@ impl CoreGateway {
     fn disconnect_video(&self) -> Result<Value, GatewayError> {
         let mut state = self.devices.state.lock().unwrap();
         let was_connected = state.current_video.take().is_some();
-        state.advertised.clear();
-        state.delivered.clear();
-        state.last_emit = None;
-        state.snapshot = None;
+        state.clear_preview(self.frames.as_ref());
         state.video_error = None;
         drop(state);
         let before = self.frames.generation();
@@ -506,8 +680,20 @@ impl CoreGateway {
     }
 
     fn sync_devices_locked(&self) {
-        let latest = self.frames.latest(self.frames.generation()).ok();
+        let generation = self.frames.generation();
+        let latest = self.frames.latest(generation).ok();
         let mut state = self.devices.state.lock().unwrap();
+        state.edits.retain(|_, sessions| {
+            sessions.retain(|edit| edit.generation == generation);
+            !sessions.is_empty()
+        });
+        if state
+            .snapshot
+            .as_ref()
+            .is_some_and(|slot| slot.key.video_generation != generation)
+        {
+            state.clear_snapshot(self.frames.as_ref());
+        }
         // 无视频时先读一次控制器，判定复用与构造正文使用同一份输出。有视频时仍先取视频状态。
         let controller = state
             .current_video
@@ -523,32 +709,45 @@ impl CoreGateway {
         } else {
             self.emit(build());
         }
-        let frame = latest.filter(|frame| {
-            state
+        // SPEC-06：按公告帧键独立处理换代和清帧，断流末帧仍由总线留给停机保护。
+        let Some(frame) = latest else {
+            let announced = state.last_frame_key.is_some();
+            if self.frames.hard_fault(generation).is_some() {
+                state.clear_preview(self.frames.as_ref());
+            } else if announced {
+                state.clear_announcement();
+            }
+            if announced {
+                self.emit(json!({"type":"frame.clear"}));
+            }
+            return;
+        };
+        if state
+            .last_frame_key
+            .is_some_and(|key| key.video_generation != generation)
+        {
+            state.clear_announcement();
+        }
+        // SPEC-15：实时窗口按协议读取画面，匹配覆盖层和重放元数据仍按 125 ms 节流并按帧去重。
+        if state.last_frame_key == Some(frame.key())
+            || state
                 .last_emit
-                .is_none_or(|at| at.elapsed() >= PREVIEW_INTERVAL)
-                && state
-                    .advertised
-                    .back()
-                    .is_none_or(|last| last.key() != frame.key())
-        });
-        if let Some(frame) = frame {
+                .is_some_and(|at| at.elapsed() < PREVIEW_INTERVAL)
+        {
+            return;
+        }
+        if !self.devices.live_preview {
             if state.advertised.len() == RECENT_FRAMES {
                 state.advertised.pop_front();
             }
             state.advertised.push_back(frame.clone());
-            state.last_emit = Some(Instant::now());
-            self.emit(json!({"type":"frame", "frame":frame_wire(&frame, "frame")}));
-            drop(state);
-            if let Some(overlay) = self.frame_overlay(&frame) {
-                self.emit(overlay);
-            }
-        } else if !state.advertised.is_empty()
-            && self.frames.latest(self.frames.generation()).is_err()
-        {
-            state.advertised.clear();
-            state.delivered.clear();
-            self.emit(json!({"type":"frame.clear"}));
+        }
+        state.last_frame_key = Some(frame.key());
+        state.last_emit = Some(Instant::now());
+        self.emit(json!({"type":"frame", "frame":frame_wire(&frame, "frame")}));
+        drop(state);
+        if let Some(overlay) = self.frame_overlay(&frame) {
+            self.emit(overlay);
         }
     }
 
@@ -627,7 +826,7 @@ impl CoreGateway {
         }
     }
 
-    /// 查找当前代的锁帧、最近对界面公布的帧或最新帧。指定帧过期时不静默替换为最新帧。
+    /// 显式帧按当前帧、定格、编辑清单和兼容公告依次查找。未命中返回 FRAME_EXPIRED。
     pub(crate) fn lookup_frame(
         &self,
         frame_id: Option<u64>,
@@ -655,9 +854,11 @@ impl CoreGateway {
         }
         let state = self.devices.state.lock().unwrap();
         state
-            .advertised
-            .iter()
-            .chain(&state.delivered)
+            .edits
+            .values()
+            .flat_map(|sessions| sessions.iter())
+            .filter_map(|edit| edit.frames.get(&frame_id))
+            .chain(&state.advertised)
             .find(|frame| frame.key() == key)
             .cloned()
             .ok_or_else(|| video_error(video_hub::VideoError::FrameExpired))
@@ -988,6 +1189,9 @@ fn open_camera(_: Camera, _: u64) -> Result<Box<dyn CaptureSource>, GatewayError
 
 #[cfg(test)]
 mod bench;
+
+#[cfg(test)]
+mod retention_tests;
 
 #[cfg(test)]
 mod tests {

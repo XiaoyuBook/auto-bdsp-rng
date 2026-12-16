@@ -16,6 +16,7 @@ use tauri_shell::host::{host_commands::HostState, protocol::ProtocolState};
 fn synthetic_gateway_through_host() {
     let root = tempfile::tempdir().unwrap();
     let mut options = GatewayOptions::new(root.path(), root.path().join("scripts"));
+    options.live_preview = true;
     options.synthetic.enabled = true;
     let gateway = Arc::new(CoreGateway::new(options).unwrap());
     let host = HostState::default();
@@ -74,6 +75,8 @@ fn synthetic_gateway_through_host() {
         assert_eq!(error.code.as_deref(), Some("WINDOW_FORBIDDEN"));
         // 自绘标题栏命令只属于无边框主窗，预览和浮窗不能借此移动或关闭主窗。
         for command in [
+            "devices.beginFrameEdit",
+            "devices.endFrameEdit",
             "window.minimize",
             "window.toggleMaximize",
             "window.startDragging",
@@ -151,6 +154,22 @@ fn synthetic_gateway_through_host() {
             .is_ok()
     );
     assert!(live.body().starts_with(b"\xff\xd8\xff"));
+    for bad in [json!({}), json!({"sourceId":1}), json!({"sourceId":"-1"})] {
+        let invalid = host
+            .request_core("main", "devices.beginFrameEdit", bad)
+            .unwrap_err();
+        assert_eq!(invalid.code.as_deref(), Some("INVALID_PAYLOAD"));
+    }
+    let session = request(
+        "devices.beginFrameEdit",
+        json!({"sourceId":generation.to_string()}),
+    );
+    let id = session["sessionId"].as_str().unwrap();
+    let edit_url = format!("{live_url}?sessionId={id}&requestId=1&keep=");
+    let edit = respond(&edit_url);
+    assert_eq!(edit.status(), StatusCode::OK);
+    request("devices.endFrameEdit", session);
+    assert_eq!(respond(&edit_url).status(), StatusCode::CONFLICT);
     assert!(
         events
             .try_iter()
@@ -284,13 +303,40 @@ mod synthetic_tasks;
 fn synthetic_hunt_starter_and_tid_replay_through_host() {
     for scenario in ["hunt", "starter", "tid_punctual"] {
         let root = tempfile::tempdir().unwrap();
-        let core =
-            Arc::new(CoreGateway::new(synthetic_tasks::options(root.path(), scenario)).unwrap());
+        let mut options = synthetic_tasks::options(root.path(), scenario);
+        options.live_preview = true;
+        let core = Arc::new(CoreGateway::new(options).unwrap());
         let host = HostState::default();
         host.attach_gateway(core.clone());
+        let preview = ProtocolState::from_gateway(core.clone());
         synthetic_tasks::replay(&core, scenario, |cmd, payload| {
-            host.request_core("main", cmd, payload)
-                .unwrap_or_else(|error| panic!("{cmd}: {error:?}"))
+            let result = host
+                .request_core("main", cmd, payload)
+                .unwrap_or_else(|error| panic!("{cmd}: {error:?}"));
+            // SPEC-06/LOCK：同一组串口回放在宿主增加主窗编辑与独窗读图，逐键对照直连网关。
+            if matches!(cmd, "hunt.start" | "tid.start") {
+                let generation = core.frame_hub().generation();
+                let live = format!("http://bdsp-preview.localhost/live/{generation}");
+                for _ in 0..3 {
+                    let session = host
+                        .request_core(
+                            "main",
+                            "devices.beginFrameEdit",
+                            json!({"sourceId":generation.to_string()}),
+                        )
+                        .unwrap();
+                    let id = session["sessionId"].as_str().unwrap();
+                    let edit = format!("{live}?sessionId={id}&requestId=1&keep=");
+                    for (window, url) in [("main", &edit), ("preview", &live)] {
+                        let response =
+                            preview.respond_for(window, &Request::get(url).body(()).unwrap());
+                        assert_eq!(response.status(), StatusCode::OK);
+                    }
+                    host.request_core("main", "devices.endFrameEdit", session)
+                        .unwrap();
+                }
+            }
+            result
         });
         core.shutdown_drain().unwrap();
     }

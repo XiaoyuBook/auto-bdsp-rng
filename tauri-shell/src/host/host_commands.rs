@@ -15,7 +15,7 @@ use bdsp_core_gateway::{CoreGateway, CoreSnapshot, GatewayError};
 use controller_port::{ControllerPort, ManualChannelState};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow, Window, async_runtime};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow, async_runtime};
 
 use super::{
     keyboard_hook::{InputBlock, KeyboardActions, KeyboardHook, Keymap},
@@ -154,8 +154,8 @@ impl HostState {
         }
     }
 
-    pub(crate) fn track_main_geometry(&self, window: &Window) {
-        self.windows.track_main_geometry(window);
+    pub(super) fn windows(&self) -> &Windows {
+        &self.windows
     }
 
     pub(crate) fn teardown_keyboard(&self) {
@@ -248,6 +248,7 @@ impl HostState {
     }
 
     pub(crate) fn teardown(&self) {
+        self.windows.reset_preview_lifetime();
         self.forwarder.lock().unwrap().take();
         self.teardown_keyboard();
         self.core.write().unwrap().take();
@@ -324,9 +325,48 @@ impl HostState {
             return self.activity();
         }
         self.check_admission(command)?;
-        self.core()
-            .ok_or_else(|| GatewayError::new(format!("宿主服务未接入命令 {command}。")))?
-            .request(command, payload)
+        let core = self
+            .core()
+            .ok_or_else(|| GatewayError::new(format!("宿主服务未接入命令 {command}。")))?;
+        if let CoreService::Gateway(gateway) = &core {
+            // IPC 和预览协议均由宿主提供窗口身份。业务负载只携带十进制来源或会话号。
+            let id = |key: &str| {
+                payload
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .and_then(super::protocol::decimal_id)
+                    .ok_or_else(|| {
+                        GatewayError::coded(
+                            "INVALID_PAYLOAD",
+                            format!("{key} 必须是十进制正整数串"),
+                        )
+                    })
+            };
+            match command {
+                "devices.beginFrameEdit" => {
+                    let session = gateway.begin_frame_edit(label, id("sourceId")?)?;
+                    return Ok(json!({"sessionId":session.to_string()}));
+                }
+                "devices.endFrameEdit" => {
+                    gateway.end_frame_edit(label, id("sessionId")?);
+                    return Ok(Value::Null);
+                }
+                _ => {}
+            }
+        }
+        core.request(command, payload)
+    }
+
+    pub(crate) fn window_destroyed(&self, label: &str) {
+        if label == PREVIEW {
+            self.windows.reset_preview_lifetime();
+        }
+        // 主窗独占原图编辑与定格；只读预览的销毁不能影响正在进行的框选。
+        if label == MAIN
+            && let Some(CoreService::Gateway(gateway)) = self.core()
+        {
+            gateway.close_frame_editor(label);
+        }
     }
 
     fn check_admission(&self, command: &str) -> Result<(), GatewayError> {
@@ -917,15 +957,9 @@ pub async fn host_request(
     host.check_admission(&command)?;
     match command.as_str() {
         "preview.open" => {
-            windows::on_main(app.clone(), |app| {
-                app.state::<HostState>()
-                    .windows
-                    .show_preview(app)
-                    .map(|_| ())
-                    .map_err(error)
-            })
-            .await
-            .map_err(GatewayError::new)?;
+            windows::open_preview(app.clone())
+                .await
+                .map_err(GatewayError::new)?;
         }
         "preview.prefs.get" => return Ok(json!(host.prefs().preview_preferences())),
         "preview.prefs.set" => {

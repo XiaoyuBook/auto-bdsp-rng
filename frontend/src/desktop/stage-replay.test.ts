@@ -204,3 +204,43 @@ it.each(['same', 'source', 'size', 'clear'] as const)('SPEC-15/27：拖拽时新
     vi.unstubAllGlobals();
   }
 });
+
+it('SPEC-27：拖动中已解码候选被替换，松手和缩放只能重绘已显示帧', async () => {
+  const { root, render, pointer, displayed, load, images, drawImage, change, ref } = setup();
+  try {
+    const first = frame(1);
+    const last = frame(3);
+    await render(first);
+    await load(images[0]);
+    await pointer('pointerdown', 10);
+    await render(frame(2));
+    const late = images[1].onload!.bind(images[1]);
+    await load(images[1]);
+    await render(last);
+    drawImage.mockClear();
+    await act(async () => { late(new Event('load')); });
+    await pointer('pointerup', 32);
+    await act(async () => ref.current!.fit());
+    expect(change).toHaveBeenLastCalledWith('eye', { x: 50, y: 50, w: 110, h: 110 }, true, first);
+    expect(displayed()).toBe(first);
+    expect(drawImage.mock.calls.some(([image]) => image === images[1])).toBe(false);
+    await load(images[2]);
+    expect(displayed()).toBe(last);
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it('SPEC-27：drawImage 失败时不能把没有画出的候选交给业务按钮', async () => {
+  const { root, render, displayed, images, drawImage } = setup();
+  try {
+    await render(frame(1));
+    drawImage.mockImplementationOnce(() => { throw new Error('绘制失败'); });
+    expect(() => images[0].onload!(new Event('load'))).toThrow('绘制失败');
+    expect(displayed()).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});

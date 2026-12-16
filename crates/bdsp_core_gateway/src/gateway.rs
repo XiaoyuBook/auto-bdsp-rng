@@ -189,6 +189,8 @@ pub struct GatewayOptions {
     pub resource_dir: Option<PathBuf>,
     pub legacy_root: Option<PathBuf>,
     pub synthetic: SyntheticOptions,
+    /// 使用 `/live` 取图时事件只公告元数据。默认保留直连事件消费者的四张原图。
+    pub live_preview: bool,
     pub clock: Option<Arc<dyn Clock>>,
     /// 与回放时钟配套，在等待期限已确定后接收本次等待时长和取消信号。缺省沿用可取消的真实等待。
     pub automation_sleeper: Option<Arc<AutomationSleeper<'static>>>,
@@ -208,6 +210,7 @@ impl GatewayOptions {
             resource_dir: None,
             legacy_root: None,
             synthetic: SyntheticOptions::default(),
+            live_preview: false,
             clock: None,
             automation_sleeper: None,
             ocr: None,
@@ -291,6 +294,7 @@ impl CoreGateway {
             resource_dir,
             legacy_root,
             synthetic,
+            live_preview,
             clock,
             automation_sleeper,
             ocr,
@@ -328,7 +332,7 @@ impl CoreGateway {
                 scripts_dir,
                 frames,
                 video: Arc::new(Mutex::new(video)),
-                devices: DeviceState::new(synthetic),
+                devices: DeviceState::new(synthetic, live_preview),
                 controller,
                 clock: clock.unwrap_or_else(|| Arc::new(bdsp_automation::ports::VideoClock)),
                 automation_sleeper,
@@ -598,6 +602,8 @@ impl CoreGateway {
             .map(|failure| failure.message.clone())
             .collect();
         let mut resources_released = !drained.report.timed_out;
+        // SPEC-06/15：手动送帧时 stop 没有运行中的采集器可换代，排空也要回收窗口持有的原图。
+        self.clear_preview_frames();
         if let Err(error) = self.video.lock().unwrap().stop(remaining_ms(deadline)) {
             resources_released = false;
             failures.push(error.to_string());

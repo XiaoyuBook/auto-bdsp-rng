@@ -21,6 +21,25 @@ afterEach(() => {
 
 const rows = (result: PreflightResult) => Array.isArray(result) ? result : result.items;
 
+it('SPEC-15：重连清理样例单槽，旧来源迟到释放不影响新抓拍和静帧重拍', async () => {
+  const backend = new SampleBackend();
+  const old = await backend.request('devices.captureSnapshot', { sourceId: 'sample-0' });
+  await backend.request('devices.reconnectVideo', {});
+  expect(backend['snapshot']).toBeUndefined();
+  await vi.advanceTimersToNextTimerAsync();
+  await expect(backend.request('devices.captureSnapshot', { sourceId: old.sourceId })).rejects.toThrow('FRAME_EXPIRED');
+  const fresh = await backend.request('devices.captureSnapshot', {});
+  expect(fresh.sourceId).not.toBe(old.sourceId);
+  await backend.request('devices.releaseSnapshot', { sourceId: old.sourceId!, frameId: old.frameId });
+  expect(backend['snapshot']).toEqual(fresh);
+  await backend.request('devices.releaseSnapshot', { sourceId: fresh.sourceId!, frameId: String(fresh.frameId) });
+  expect(backend['snapshot']).toBeUndefined();
+  expect(await backend.request('devices.captureSnapshot', {})).toMatchObject({ sourceId: fresh.sourceId, frameId: fresh.frameId });
+  await backend.request('devices.disconnectVideo', {});
+  expect(backend['snapshot']).toBeUndefined();
+  await expect(backend.request('devices.captureSnapshot', {})).rejects.toThrow('FRAME_EXPIRED');
+});
+
 // SPEC-02/05/09/19/32：版本、同步、过场等待与判闪准入交给桌面检查，样例仍能演示选择和补齐。
 it('样例仅提示版本独占和同步限制，缺过场配置仍能补齐', async () => {
   const backend = new SampleBackend();

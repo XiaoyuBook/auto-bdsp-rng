@@ -9,7 +9,9 @@
 - 请求顶层为对象，直连旧调用可用 `null` 表示无参数。`records.clear` 仅支持空对象、指定运行或指定运行中的一轮。Delay 更新、坐标、标签和定点条件按字段名解码，位置数组无效。错误草稿与损坏的磁盘原件分别提示。
 - 先调用 `subscribe_events()`，再读取 `snapshot_bundle()`。按顺序回放 `events`，再用 `sessionEpoch`、`sliceSeq` 或 `cursor` 去重。收到 `gap: true` 的 `log.reset` 时替换日志窗口和游标。`core_snapshot()` 保留既有 Specta 契约。
 - 观察线程复用中立手柄、无阻塞活动和设备空闲时的事件正文。每个设备请求统一作废设备缓存，视频连接、手柄连接或占用时实时构造设备状态。所有事件仍经事件中心在锁内判重并推进水位。
-- `frame_hub()`、`pinned_frames()` 和 `video_capture()` 共享视频连接代数。`preview_frame(key)` 返回近期原始帧，`template_drafts().png(id)` 返回草稿 PNG。已保存的 Seed 与搜图标签模板通过业务响应返回的原尺寸 PNG data URL 读取。
+- `frame_hub()`、`pinned_frames()` 和 `video_capture()` 共享视频连接代数。`preview_frame(key)` 依次查询最新帧、定格池、各窗编辑清单和兼容公告，未命中返回 `FRAME_EXPIRED`。业务取得原图引用后可独立完成处理。`template_drafts().png(id)` 返回草稿 PNG。已保存的 Seed 与搜图标签模板通过业务响应返回的原尺寸 PNG data URL 读取。
+- `GatewayOptions.live_preview` 默认关闭，直连事件消费者可读最近四张公告原图。Tauri 开启此选项，帧键与公告时刻负责去重和 125 ms 节流，通知只带元数据。实时监看和独窗交付 JPEG 时无需登记原图。
+- 宿主调用 `begin_frame_edit` 和 `end_frame_edit` 管理各窗会话。`confirm_frame_edit` 在等待编码前按请求号确认保留清单，`retain_live_frame` 在交付前复核会话及请求号。每窗稳态最多三张，按钮在途期间可另持旧帧。超过六张时保护本次送出帧并淘汰其余最小帧号。换代、硬故障扫描、窗口销毁或排空清理相应引用。眼睛单槽由 `devices.captureSnapshot`、`devices.releaseSnapshot` 管理，详见[视频和坐标](../../frontend/BACKEND_CONTRACT.md#4-视频和坐标框选精度依赖此约定)。
 - `controller_port()` 提供共享手柄。宿主和页面使用 `next_manual_edge()` 分配同一手动输入序号。`GatewayHostPorts::takeover()` 将宿主键盘切至待机，网关结束录制。
 - `emergency_stop()` 请求停止当前自动化，`gamepad_opened(generation)` 与 `gamepad_closed(generation)` 绑定浮窗的录制生命周期。`shutdown_drain()` 在 5 秒真实单调时间内关闭准入、取消任务、核对归中回执、刷新日志并停止采集。失败返回 `DRAIN_FAILED`。用户再次关窗时，宿主可在资源已经释放后调用 `confirm_shutdown_exit()`，期间仅重试可恢复的日志写盘。
 
@@ -52,4 +54,4 @@ powershell -ExecutionPolicy Bypass -File scripts/check-rust-architecture.ps1
 
 Windows 下在仓库根目录运行 `cargo test --release --locked --manifest-path crates/Cargo.toml -p bdsp_core_gateway --all-features -- --ignored --nocapture --test-threads=1 bench`，测量观察线程空闲唤醒和进程 CPU 时间，并在独立进程的每次网关启动中单列 OCR 加载耗时和工作集增量。启动基准从 `BDSP_BENCH_RESOURCE_DIR` 下的 `ocr/` 读取[发行资源](../../tauri-shell/README.md#ocr-资源加载)。变量缺省时使用应用的默认漫游数据目录，配置和脚本使用测试临时目录。
 
-同一命令还配对测量复用前后空闲扫描的分段耗时和状态事件构造次数，统计完整日志查询的响应字节数，以及 1080p BGRA 原帧按像素缓冲区去重后的占用。帧池测量包括公告、交付、显式定格、当前帧、预览缓存和模拟的驱动待取单槽。
+同一命令还配对测量复用前后空闲扫描的分段耗时和状态事件构造次数，统计完整日志查询的响应字节数，以及 1080p BGRA 原帧按像素缓冲区去重后的占用。`bench_frame_retention` 计入兼容公告、双窗编辑、显式定格、当前帧、预览缓存和模拟的驱动待取单槽。`bench_frame_retention_scenarios` 分六种场景单列实时预览与编辑持有量，检查退出与断开后的回收。

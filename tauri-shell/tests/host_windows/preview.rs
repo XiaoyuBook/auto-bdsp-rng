@@ -205,6 +205,10 @@ fn scaled_live_and_full_size_stills_refer_to_the_same_original() {
         let response = get(&state, format!("{WINDOWS}/{url}"));
         assert_image_headers(&response, mime, &frame);
         assert_eq!(response.headers()["x-frame-key"], "7");
+        if url.starts_with("live/") {
+            assert_eq!(response.headers()["x-source-width"], "1920");
+            assert_eq!(response.headers()["x-source-height"], "12");
+        }
         let image = decode_image(response.body()).unwrap();
         assert_eq!((image.width(), image.height()), size);
     }
@@ -309,7 +313,7 @@ fn preview_rejects_unknown_urls_and_limits_cors() {
     );
     assert_eq!(
         allowed.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
-        "X-Frame-Key, X-Frame-Seq, X-Stream-Gen"
+        "X-Frame-Key, X-Frame-Seq, X-Stream-Gen, X-Source-Width, X-Source-Height"
     );
     assert!(
         !cors("https://example.invalid")

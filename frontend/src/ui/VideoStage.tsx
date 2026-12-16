@@ -1,5 +1,6 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import type { PreviewFrame, Rect } from '../contract/types';
+import { canPaint, clearPaint, confirmPaint, finishDecode, holdFrame } from '../lib/frame-edit';
 import { clampPan, fitContain, hitHandle, moveRect, rectFromPoints, rectToScreen, resizeRect, toSource, zoomAt, type Handle, type Pt, type View } from '../lib/geometry';
 
 export interface StageRect {
@@ -71,7 +72,10 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
   const [size, setSize] = useState({ w: 0, h: 0 });
   const view = useRef<View | null>(null);
   const isFit = useRef(true);
-  const drag = useRef<null | { kind: 'pan' | 'draw' | 'move' | 'resize'; id?: string; handle?: Handle; start: Pt; startSrc: Pt; startRect?: Rect; startView: View; pinned?: DecodedFrame }>(null);
+  const drag = useRef<null | {
+    kind: 'pan' | 'draw' | 'move' | 'resize'; id?: string; handle?: Handle; start: Pt; startSrc: Pt;
+    startRect?: Rect; startView: View; pinned?: DecodedFrame; release?: () => void; cancelled?: boolean;
+  }>(null);
   const hoverHandle = useRef<Handle | 'move' | null>(null);
   const [cursor, setCursor] = useState('crosshair');
   const spaceDown = useRef(false);
@@ -81,25 +85,7 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
   const sw = frame?.sourceWidth ?? sourceWidth ?? 1920;
   const sh = frame?.sourceHeight ?? sourceHeight ?? 1080;
 
-  useEffect(() => {
-    if (!frame) {
-      decoded.current = null;
-      return;
-    }
-    if (decoded.current?.frame.url === frame.url) {
-      decoded.current = { ...decoded.current, frame };
-      return;
-    }
-    const image = new Image();
-    image.onload = () => {
-      // SPEC-15/27：旧图在换源或重拍后才完成解码时，不能覆盖画布实际显示的帧和框选身份。
-      if (drawTarget.current?.frame !== frame) return;
-      decoded.current = { frame, image };
-      drawTarget.current.draw();
-    };
-    image.src = frame.url;
-    return () => { image.onload = null; };
-  }, [frame]);
+  useLayoutEffect(() => () => { drag.current?.release?.(); }, []);
 
   // 尺寸
   useEffect(() => {
@@ -155,11 +141,12 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     const c = canvas.current;
     const v = view.current;
     if (!c || !v || !size.w || !size.h) return;
-    const candidate = drag.current?.pinned ?? decoded.current;
+    // SPEC-27/30：松手和布局变化时，解码缓存只能指向唯一候选；候选在途就重绘已显示图。
+    const candidate = drag.current?.cancelled ? null : drag.current?.pinned ?? decoded.current ?? painted.current;
     const shown = hasFrame && candidate
+      && canPaint(candidate.frame)
       && candidate.frame.sourceId === frameSource
       && candidate.frame.sourceWidth === sw && candidate.frame.sourceHeight === sh ? candidate : null;
-    painted.current = shown;
 
     const dpr = window.devicePixelRatio || 1;
     const width = Math.round(size.w * dpr);
@@ -170,6 +157,8 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     const g = c.getContext('2d')!;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
 
+    if (painted.current) clearPaint(painted.current.frame);
+    painted.current = null;
     g.clearRect(0, 0, size.w, size.h);
     g.fillStyle = '#05070a';
     g.fillRect(0, 0, size.w, size.h);
@@ -178,8 +167,9 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
       // 放大到每源像素 ≥ 4 屏幕像素时关闭平滑，看清像素边界
       g.imageSmoothingEnabled = v.scale < 3;
       g.drawImage(im, v.ox, v.oy, sw * v.scale, sh * v.scale);
-    }
-    if (shown) {
+      // SPEC-15/27/30：解码完成时可能仍在拖动。只有实际绘制成功的原图才能交给按钮。
+      painted.current = shown;
+      confirmPaint(shown.frame);
       if (dim) {
         g.fillStyle = 'rgba(5,7,10,0.55)';
         g.fillRect(v.ox, v.oy, sw * v.scale, sh * v.scale);
@@ -281,6 +271,33 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
 
   // 解码期间可能调整视图。只向回调暴露已提交的帧与绘制函数，拖拽时仍由 draw 优先使用定格图。
   useLayoutEffect(() => { drawTarget.current = { frame, draw }; }, [frame, draw]);
+  useLayoutEffect(() => {
+    // SPEC-15/27：换源或尺寸改变后原坐标系失效，即使松手前恢复原尺寸也不得提交。
+    const d = drag.current;
+    const origin = d?.pinned?.frame;
+    if (d && origin && (!frame || !canPaint(origin) || origin.sourceId !== frame.sourceId
+      || origin.sourceWidth !== sw || origin.sourceHeight !== sh)) {
+      d.release?.();
+      d.release = d.pinned = undefined;
+      d.cancelled = true;
+      onRectCancel?.(true);
+    }
+    if (!frame) return;
+    const image = new Image();
+    image.onload = () => {
+      // 即使旧回调已经入队，在新候选提交或画布卸载后也不能再绘制。
+      if (!image.onload || drawTarget.current?.frame !== frame || !canPaint(frame)) return;
+      finishDecode(frame, true);
+      decoded.current = { frame, image };
+      drawTarget.current.draw();
+    };
+    image.onerror = () => { if (image.onerror) finishDecode(frame, false); };
+    image.src = frame.url;
+    return () => {
+      image.onload = image.onerror = null;
+      decoded.current = null;
+    };
+  }, [frame]);
   useEffect(draw, [draw, rects, focus]);
 
   const local = (e: { clientX: number; clientY: number }): Pt => {
@@ -323,14 +340,17 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
 
   function currentDisplayed() {
     const shown = painted.current;
-    return frame && shown && shown.frame.sourceId === frame.sourceId
+    return frame && shown && canPaint(shown.frame) && shown.frame.sourceId === frame.sourceId
       && shown.frame.sourceWidth === sw && shown.frame.sourceHeight === sh ? shown : null;
   }
 
   const editable = rects.find((r) => r.editable);
   const pinDrag = (next: NonNullable<typeof drag.current>) => {
     drag.current = next;
-    if (next.pinned) onRectStart?.(next.pinned.frame);
+    if (next.pinned) {
+      next.release = holdFrame(next.pinned.frame);
+      onRectStart?.(next.pinned.frame);
+    }
     draw();
   };
 
@@ -345,6 +365,7 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
 
   const onPointerDown = (e: React.PointerEvent) => {
     if (!view.current) return;
+    if (drag.current) cancelInteraction();
     wrap.current?.focus();
     const p = local(e);
     const src = toSource(view.current, p);
@@ -408,12 +429,8 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     onRectChange?.(d.id, r, false, d.pinned.frame);
   };
 
-  const onPointerUp = (e: React.PointerEvent) => {
-    const d = drag.current;
-    drag.current = null;
-    setCursor(drawable ? 'crosshair' : 'grab');
-    draw();
-    if (!d || !view.current || !d.id || !d.pinned) return;
+  const commitDrag = (e: React.PointerEvent, d: NonNullable<typeof drag.current>) => {
+    if (!view.current || !d.id || !d.pinned) return;
     if (!frame || d.pinned.frame.sourceId !== frame.sourceId || d.pinned.frame.sourceWidth !== sw || d.pinned.frame.sourceHeight !== sh) {
       onRectCancel?.(true);
       return;
@@ -432,9 +449,23 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     onRectChange?.(d.id, r, true, d.pinned.frame);
   };
 
+  const onPointerUp = (e: React.PointerEvent) => {
+    const d = drag.current;
+    drag.current = null;
+    setCursor(drawable ? 'crosshair' : 'grab');
+    try {
+      draw();
+      if (d) commitDrag(e, d);
+    } finally {
+      // SPEC-27/30：提交函数同步登记业务引用。单击、范围框、文字框或忙碌拒绝也要归还手势引用。
+      d?.release?.();
+    }
+  };
+
   const cancelInteraction = () => {
     if (!drag.current) return;
-    if (drag.current.id) onRectCancel?.();
+    drag.current.release?.();
+    if (drag.current.pinned) onRectCancel?.();
     drag.current = null;
     setCursor(drawable ? 'crosshair' : 'grab');
     draw();
@@ -458,8 +489,13 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     const dy = k === 'ArrowUp' ? -step : k === 'ArrowDown' ? step : 0;
     // Alt：调整尺寸（右/下边）
     const n = e.altKey ? resizeRect(r, 'se', { x: r.x + r.w + dx, y: r.y + r.h + dy }, sw, sh) : moveRect(r, dx, dy, sw, sh);
-    onRectStart?.(shown.frame);
-    onRectChange?.(editable.id, n, true, shown.frame);
+    const release = holdFrame(shown.frame);
+    try {
+      onRectStart?.(shown.frame);
+      onRectChange?.(editable.id, n, true, shown.frame);
+    } finally {
+      release?.();
+    }
   };
 
   return (

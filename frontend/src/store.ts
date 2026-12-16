@@ -210,6 +210,13 @@ let toastId = 1;
 let navSeq = 1;
 let fixSeq = 1;
 let framingSeq = 1;
+// SPEC-15：配置草稿、画布和后端连接都能独立结束。单槽随本次框选、来源和分辨率失效。
+let eyeSnapshot: {
+  seq: number;
+  backend: Backend;
+  video: VideoState;
+  frame?: PreviewFrame;
+} | undefined;
 let deviceRevision = 0;
 let padClosedRevision = 0;
 let seedConfigRequest: Promise<SeedConfig[]> | null = null;
@@ -223,6 +230,9 @@ export function setState(fn: (s: AppState) => Partial<AppState> | AppState) {
   const previous = state;
   const patch = fn(previous);
   state = { ...previous, ...patch };
+  if (eyeSnapshot && (state.framing?.seq !== eyeSnapshot.seq || !sameVideo(eyeSnapshot.video, state.devices.video))) {
+    releaseEyeSnapshot(eyeSnapshot.seq);
+  }
   // 同步读和画布共用一次提交。只更新帧时跳过其他选择器，换源、清帧、会话重置仍按完整快照通知。
   if (!Object.hasOwn(patch, 'frame') || Object.keys(patch).length !== 1) {
     for (const l of listeners) l();
@@ -307,9 +317,6 @@ export function toast(text: string, tone: Toast['tone'] = 'info', ms = 3600) {
 
 export function navigate(page: Page, params?: Record<string, any>) {
   const leaving = page !== state.nav.page;
-  if (leaving && state.framing) {
-    void api().request('devices.releaseSnapshot', {}).catch(() => {});
-  }
   if (leaving && state.seedEdit) {
     stopSeedTest();
     void api().request('config.previewRoi', { clear: true }).catch(() => {});
@@ -518,7 +525,6 @@ export function hideSeedEditor({ scope, baseId }: SeedEdit) {
 
 export function cancelSeedEdit() {
   stopSeedTest();
-  if (state.framing) void api().request('devices.releaseSnapshot', {}).catch(() => {});
   setState(() => ({ seedEdit: null, framing: null }));
   api().request('config.previewRoi', { clear: true }).catch(() => {});
 }
@@ -537,6 +543,7 @@ export async function saveSeedEdit(): Promise<string | null> {
       ? s.seedConfigs.map((config) => config.id === saved.id ? saved : config)
       : [...s.seedConfigs, saved],
     seedEdit: s.seedEdit === e ? null : s.seedEdit,
+    framing: s.seedEdit === e ? null : s.framing,
     // SPEC-03/15：旧草稿的保存仍更新共享列表。再次打开相同选择器后不能替新草稿选中旧文件。
     seedSaved: s.seedEdit === e ? { scope: e.scope, baseId: e.baseId, id: saved.id, seq: Date.now() } : s.seedSaved,
   }));
@@ -575,11 +582,58 @@ export function openEyeCanvas(mode: 'roi' | 'template') {
 export function patchFraming(p: Partial<Framing>) {
   setState((s) => ({ framing: s.framing && { ...s.framing, ...p } }));
 }
+
+function sameVideo(before: VideoState, video: VideoState) {
+  // 同一 sourceId 内 WGC 允许变更原图尺寸，快照身份仍由来源代数和响应帧元数据确定。
+  return video.status === 'connected' && before.sourceId === video.sourceId;
+}
+
+function releaseSnapshot(source: Backend, frame: PreviewFrame) {
+  const { snapshotId, frameId, sourceId } = frame;
+  if (!snapshotId && (!sourceId || frameId === undefined)) throw new Error('抓拍回执缺少快照身份');
+  const payload = snapshotId
+    ? { snapshotId, frameId, sourceId }
+    : { frameId, sourceId };
+  void source.request('devices.releaseSnapshot', payload)
+    .catch(error => toast(`无法释放眼睛快照：${errorText(error)}`, 'error'));
+}
+
+/** 卸载与关窗可先后发生。仅当前画布的第一次清理会向原连接归还快照。 */
+export function releaseEyeSnapshot(seq: number) {
+  if (eyeSnapshot?.seq !== seq) return;
+  const { backend, frame } = eyeSnapshot;
+  eyeSnapshot = undefined;
+  if (frame) releaseSnapshot(backend, frame);
+}
+
+export function ownsEyeSnapshot(frame: PreviewFrame) {
+  return eyeSnapshot?.frame === frame;
+}
+
+/** SPEC-15：每次抓拍用独立对象区分回执。重拍成功由网关替换旧槽，失败保留有效旧图。 */
+export async function captureEyeSnapshot(seq: number) {
+  const video = state.devices.video;
+  if (state.framing?.seq !== seq || video.status !== 'connected') return null;
+  const owner = { seq, backend: api(), video, frame: eyeSnapshot?.frame };
+  eyeSnapshot = owner;
+  const frame = await owner.backend.request('devices.captureSnapshot', { sourceId: video.sourceId });
+  if (eyeSnapshot !== owner) {
+    // F1：每个回执携带自己的 snapshotId，换画布后也必须只归还该回执对应的单槽。
+    releaseSnapshot(owner.backend, frame);
+    return null;
+  }
+  owner.frame = frame;
+  if (frame.sourceId !== video.sourceId) {
+    releaseEyeSnapshot(seq);
+    return null;
+  }
+  return frame;
+}
+
 /** 应用并返回：把框选结果写入配置草稿 */
 export function applyEyeCanvas() {
   const f = state.framing;
   const e = state.seedEdit;
-  void api().request('devices.releaseSnapshot', {}).catch(() => {});
   if (!f || !e) return setState(() => ({ framing: null }));
   setState(() => ({
     framing: null,
@@ -590,7 +644,6 @@ export function applyEyeCanvas() {
 }
 /** 取消或 Esc：回到监视状态，草稿保持进入框选前的样子 */
 export function cancelEyeCanvas() {
-  if (state.framing) void api().request('devices.releaseSnapshot', {}).catch(() => {});
   setState(() => ({ framing: null }));
 }
 /** 关闭画布（兼容旧调用） */
@@ -904,6 +957,7 @@ export function connectBackend(b: Backend, { mainTauriWindow = false } = {}) {
   });
   return () => {
     stopBackend();
+    if (eyeSnapshot?.backend === b) releaseEyeSnapshot(eyeSnapshot.seq);
     // 断开后清除全局后端引用，避免异步页面回调继续写入已卸载窗口。
     if (backend === b) { backend = null; seedTest = null; }
     if (tauriPadBackend === b) {

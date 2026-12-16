@@ -44,7 +44,9 @@ fn cpu_seconds() -> f64 {
 /// 使用与 Windows 宿主相同的网关、编码器配置和协议状态。
 fn fixture() -> (tempfile::TempDir, Arc<CoreGateway>, ProtocolState) {
     let dir = tempfile::tempdir().unwrap();
-    let gateway = Arc::new(CoreGateway::new(GatewayOptions::new(dir.path(), dir.path())).unwrap());
+    let mut options = GatewayOptions::new(dir.path(), dir.path());
+    options.live_preview = true;
+    let gateway = Arc::new(CoreGateway::new(options).unwrap());
     let state = ProtocolState::from_gateway(gateway.clone());
     (dir, gateway, state)
 }

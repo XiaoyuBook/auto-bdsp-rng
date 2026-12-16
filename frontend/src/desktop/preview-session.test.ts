@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getState, setState } from '../store';
+import { connectBackend, getState, setState } from '../store';
 import { mainPreviewSurface, startLivePreview } from './live-preview';
-import type { VideoState } from '../contract/types';
+import type { Backend, VideoState } from '../contract/types';
 
 const video: VideoState = {
   status: 'connected', sourceId: '7', sourceWidth: 1920, sourceHeight: 1080,
@@ -11,7 +11,9 @@ const original = getState();
 let stop: (() => void) | undefined;
 
 function jpeg(seq: string) {
-  return new Response(new Uint8Array([1]), { headers: { 'X-Frame-Key': '17', 'X-Frame-Seq': seq } });
+  return new Response(new Uint8Array([1]), { headers: {
+    'X-Frame-Key': '17', 'X-Frame-Seq': seq, 'X-Stream-Gen': '7', 'X-Source-Width': '1920', 'X-Source-Height': '1080',
+  } });
 }
 
 describe('仅打开视频源的实时预览', () => {
@@ -41,12 +43,12 @@ describe('仅打开视频源的实时预览', () => {
     const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
     const requestUrl = (index: number) => new URL(String(fetchFrame.mock.calls[index][0]));
 
-    stop = startLivePreview(mainPreviewSurface('static', false) !== null, video);
+    stop = startLivePreview(mainPreviewSurface('static', false), video);
     await vi.advanceTimersByTimeAsync(1000);
     expect(fetchFrame).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
 
-    stop = startLivePreview(mainPreviewSurface('static', true) !== null, video);
+    stop = startLivePreview(mainPreviewSurface('static', true), video);
     await vi.advanceTimersByTimeAsync(0);
     const first = getState().frame;
     expect(first).toMatchObject({ sourceId: '7', frameId: '17', frameSequence: seq, sourceWidth: 1920, sourceHeight: 1080 });
@@ -61,7 +63,7 @@ describe('仅打开视频源的实时预览', () => {
     expect(getState().frame).toBe(first);
 
     stop?.();
-    stop = startLivePreview(mainPreviewSurface('static', false) !== null, video);
+    stop = startLivePreview(mainPreviewSurface('static', false), video);
     const atCollapse = fetchFrame.mock.calls.length;
     await vi.advanceTimersByTimeAsync(1000);
     expect(fetchFrame).toHaveBeenCalledTimes(atCollapse);
@@ -70,7 +72,7 @@ describe('仅打开视频源的实时预览', () => {
     expect(getState().frame).toBeNull();
 
     fetchFrame.mockResolvedValueOnce(jpeg('9007199254741049'));
-    stop = startLivePreview(mainPreviewSurface('static', true) !== null, video);
+    stop = startLivePreview(mainPreviewSurface('static', true), video);
     await vi.advanceTimersByTimeAsync(0);
     expect(requestUrl(atCollapse).searchParams.has('after')).toBe(false);
     expect(getState().frame?.frameSequence).toBe('9007199254741049');
@@ -79,10 +81,19 @@ describe('仅打开视频源的实时预览', () => {
   it.each(['ocr', 'label'] as const)('收起监看栏时，%s 页的大画布仍请求实时帧', async page => {
     const fetchFrame = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }));
     vi.stubGlobal('fetch', fetchFrame);
-    expect(mainPreviewSurface(page, false)).toBe('page');
-    stop = startLivePreview(mainPreviewSurface(page, false) !== null, video);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(fetchFrame).toHaveBeenCalledTimes(1);
+    const request = vi.fn(async () => ({ sessionId: '9' }));
+    const disconnect = connectBackend({ request, subscribe: () => () => {} } as Backend);
+    try {
+      expect(mainPreviewSurface(page, false)).toBe(page);
+      stop = startLivePreview(mainPreviewSurface(page, false), video);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(request).toHaveBeenCalledWith('devices.beginFrameEdit', { sourceId: '7' });
+      expect(fetchFrame).toHaveBeenCalledTimes(1);
+      expect(new URL(String(fetchFrame.mock.calls[0][0])).searchParams.get('sessionId')).toBe('9');
+      stop?.();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(request).toHaveBeenLastCalledWith('devices.endFrameEdit', { sessionId: '9' });
+    } finally { disconnect(); }
   });
 
   it('独立预览隐藏恢复 20 次，同帧保留画面，新图替换旧 URL，换代和卸载回收资源', async () => {
@@ -96,7 +107,7 @@ describe('仅打开视频源的实时预览', () => {
       Object.assign(document, { hidden });
       document.dispatchEvent(new Event('visibilitychange'));
     };
-    stop = startLivePreview(true, video);
+    stop = startLivePreview('preview', video);
     await vi.advanceTimersByTimeAsync(0);
     for (let cycle = 1; cycle <= 20; cycle++) {
       const previous = getState().frame!;
@@ -138,7 +149,7 @@ describe('仅打开视频源的实时预览', () => {
     const fetchFrame = vi.fn<typeof fetch>(() => new Promise(r => { resolve = r; }));
     vi.stubGlobal('fetch', fetchFrame);
     const createUrl = vi.spyOn(URL, 'createObjectURL');
-    stop = startLivePreview(true, video);
+    stop = startLivePreview('monitor', video);
     const signal = fetchFrame.mock.calls[0][1]?.signal;
     stop?.();
     expect(signal?.aborted).toBe(true);
@@ -147,6 +158,67 @@ describe('仅打开视频源的实时预览', () => {
     expect(createUrl).not.toHaveBeenCalled();
     expect(getState().frame).toBeNull();
     expect(fetchFrame).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('SPEC-27：申请尚未返回即切页，迟到的会话先回收，下一页静止首帧重新申请', async () => {
+    let begin!: (result: { sessionId: string }) => void;
+    const request = vi.fn(async (name: string) => {
+      if (name === 'devices.beginFrameEdit') {
+        if (request.mock.calls.length === 1) return new Promise(resolve => { begin = resolve; });
+        return { sessionId: '2' };
+      }
+      return;
+    });
+    const disconnect = connectBackend({ request, subscribe: () => () => {} } as Backend);
+    const fetchFrame = vi.fn<typeof fetch>().mockResolvedValueOnce(jpeg('1'));
+    vi.stubGlobal('fetch', fetchFrame);
+    try {
+      stop = startLivePreview('label', video);
+      await vi.advanceTimersByTimeAsync(0);
+      stop?.();
+      stop = startLivePreview('ocr', video);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchFrame).not.toHaveBeenCalled();
+      expect(request).toHaveBeenCalledOnce();
+      begin({ sessionId: '1' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(request.mock.calls).toEqual([
+        ['devices.beginFrameEdit', { sourceId: '7' }],
+        ['devices.endFrameEdit', { sessionId: '1' }],
+        ['devices.beginFrameEdit', { sourceId: '7' }],
+      ]);
+      expect(fetchFrame).toHaveBeenCalledOnce();
+      expect(String(fetchFrame.mock.calls[0][0])).toBe(`${video.previewUrl}?sessionId=2&requestId=1&keep=`);
+      expect(getState().frame?.frameId).toBe('17');
+    } finally { disconnect(); }
+  });
+
+  it('请求失败退避，丢弃错误代数，读取 JPEG 期间断开不接纳迟到的原图', async () => {
+    const stale = jpeg('2');
+    stale.headers.set('X-Stream-Gen', '8');
+    const pending = jpeg('3');
+    let finish!: (blob: Blob) => void;
+    const read = vi.spyOn(pending, 'blob').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const fetchFrame = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockRejectedValueOnce(new Error('请求失败'))
+      .mockResolvedValueOnce(stale)
+      .mockResolvedValueOnce(pending);
+    vi.stubGlobal('fetch', fetchFrame);
+    const create = vi.spyOn(URL, 'createObjectURL');
+    stop = startLivePreview('monitor', video);
+    for (let count = 1; count <= 3; count++) {
+      await vi.advanceTimersByTimeAsync(249);
+      expect(fetchFrame).toHaveBeenCalledTimes(count);
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    expect(read).toHaveBeenCalledOnce();
+    setState(s => ({ devices: { ...s.devices, video: { status: 'disconnected' } } }));
+    finish(new Blob());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(create).not.toHaveBeenCalled();
+    expect(getState().frame).toBeNull();
     expect(vi.getTimerCount()).toBe(0);
   });
 });

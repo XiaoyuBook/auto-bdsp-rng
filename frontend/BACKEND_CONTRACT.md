@@ -28,7 +28,7 @@ interface Backend {
 - 网关增量 `{ sessionEpoch, slice?, sliceSeq?, stream?, cursor?, gap?, event }` 按同代同切片的 `BigInt` 水位去重。`log`、`timeline`、`recorded` 独立走追加游标，`stream` 缺省时由 `event.type` 推断。日志游标发生 `LogGap` 时携带 `gap` 和 `log.reset { entries }` 替换日志窗口，也可把第一个新条目作为 `log` 并随后续传。原生宿主的键盘状态和浮窗关闭可直发 `BackendEvent`。
 - 首批五切片结构 [`core-contract.ts`](./src/contract/generated/core-contract.ts) 仍可读取基础视频、控制器输出和脚本状态。该格式的 Rust 生成方式见 [契约生成与校验](../crates/README.md#重新生成-typescript-契约)。
 - Tauri 主窗页面、控件焦点和弹窗都沿用玩家选定的键盘模式。旧主窗命令 `controller.setTypingInInput` 兼容原载荷，不切换模式。`host_input { command: 'cancel', payload: {} }` 用于指针取消和异常丢失指针捕获。`host_input { command: 'padKeydown', payload: { shortcut } }` 仅供主窗和浮窗报告两种验收按键的到达，宿主在手柄会话中累计计数。Tauri 游戏键由原生钩子发送。
-- 视频路径为 `http://bdsp-preview.localhost/live/<generation>`、`frame/<generation>/<frameId>`、`pinned/<generation>/<frameId>` 和 `draft/<draftId>`。`live` 每次返回一张 JPEG。`X-Frame-Key` 是编辑请求中的原始帧号，`X-Frame-Seq` 是用于比较显示顺序的序号，二者独立并以无符号十进制字符串传输。旧 Electron 安全整数帧号仍兼容。切换视频代数时取消旧请求。模板和画面继续可使用宿主显式给出的地址。
+- 视频路径为 `http://bdsp-preview.localhost/live/<generation>`、`frame/<generation>/<frameId>`、`pinned/<generation>/<frameId>` 和 `draft/<draftId>`。模板和画面可使用宿主显式给出的地址。实时画布和原图的对应规则见第 4 节。
 - Seed 配置只锁定 `locked` 列出的字段。Tauri 御三家允许玩家截取模板。`needsTemplateCapture` 表示尚缺模板，UI 提示截取睁眼画面并保存。
 - 主窗为无边框窗口，顶栏自绘最小化、最大化和关闭。`window.minimize`、`window.toggleMaximize`、`window.startDragging`、`window.close`、`window.state` 均为 `{}` → `{ maximized }`，只允许主窗调用，独立预览和手柄浮窗返回 `WINDOW_FORBIDDEN`。`window.close` 与系统关闭按钮一致，仍走排空退出。排空失败后，主窗再次请求关闭可确认归中失败或重试刷盘，硬件请求继续关闭。排空或安装正在进行时仍拒绝重入。浏览器样例不显示这些按钮，也不发送这些请求。
 
@@ -83,7 +83,11 @@ Adv 轴按开始等待、触发、目标三处读数定位。若两段都非空�
 - 每个 `frame` 都必须带 `sourceWidth`/`sourceHeight`，即采集卡输出的原始分辨率，例如 1920×1080。预览图可以缩小或压缩，**分辨率只影响清晰度，不参与坐标换算**。
 - 所有 ROI、OCR 区域和模板区域都是**源画面整数像素**：原点在左上，`x+w ≤ sourceWidth`，`y+h ≤ sourceHeight`；矩形包含首尾像素，宽度为 w 个像素。
 - 前端负责缩放、平移和窗口尺寸变化下的坐标换算，发给后端的始终是源像素坐标。眼睛画布和搜图标签等到画布尺寸有效再聚焦最后一次请求。缩放后调整窗口保留视口中心的源像素，靠边时限制平移。验收已覆盖 1150×900 → 854×480 缩放后 ROI 源坐标不变，以及控制点拖动和方向键 1px 微调。
-- 桌面 `frame` 携带 `frameId` 和 `sourceId`。框选捕获画布实际显示的帧，用 `devices.pinFrame { frameId, sourceId }` 临时保留编辑帧，再将同样的标识用于模板截取或 OCR 区域提交。后台只读取对应原始帧，换源或帧过期时提示重新取帧。
+- `GET /live/<generation>` 返回 200 JPEG 时通过 CORS 暴露 `X-Stream-Gen`（`sourceId`）、`X-Frame-Key`（`frameId`）、`X-Frame-Seq`（独立的显示序号）及 `X-Source-Width`、`X-Source-Height`（该原图的像素宽高）。WGC 同代尺寸可变，坐标以响应头为准。代数、帧号、序号和会话标识以十进制字符串传递，业务请求兼容安全整数帧号。
+- 每窗至多一个在途请求。首帧省略 `after`，此后传上次接纳的序号，源帧未更新返回 204。慢解码时继续轮询，跳过的新图保留原游标。换源取消旧请求。`503 NO_FRAMES` 或 `503 PREVIEW_BUSY` 时退避，`409 FRAME_EXPIRED` 时停用该订阅。
+- OCR 和搜图标签进入实时画布时由主窗调用 `devices.beginFrameEdit { sourceId } → { sessionId }`，同窗允许两个会话并行。第三个会话建立时淘汰最旧会话，因此三个会话同时有在途命令时最旧命令会返回 `FRAME_EXPIRED`。编辑 GET 必须同时带 `sessionId`、严格递增的 `requestId` 和 `keep`，如 `?after=14&sessionId=2&requestId=5&keep=10,11`。`keep=` 表示空清单，帧号间用半角逗号。宿主从调用窗口和协议上下文取窗口标识。过期会话或重复、逆序请求返回 409，缺项或格式错误返回 404。
+- 每次请求按画布实际绘制成功的帧、唯一可绘候选、手势和未完成业务引用的帧去重。200 和 204 都按 `keep` 取交集，200 再加入送出的原图。按下、方向键或按钮同步引用画布显示帧，业务按 `{ frameId, sourceId }` 精确读取，失效报 `FRAME_EXPIRED`。`ocr.setRegion` 按原帧尺寸保存，测试全部及校准仅首帧用画布身份。离页等待该会话已发命令落定后调用 `devices.endFrameEdit { sessionId }`，新会话无需等待旧会话结束即可开始。普通监看和独立预览只传游标。
+- 眼睛画布调用 `devices.captureSnapshot { sourceId? } → PreviewFrame`，省略来源时取当前代。成功重拍替换单槽并返回网关单调的 `snapshotId`，`pinned` 提供原尺寸 PNG。前端以 `devices.releaseSnapshot { snapshotId, frameId?, sourceId? }` 释放匹配的快照，迟到或重复释放无效，旧客户端可继续用完整 `{ frameId, sourceId }` 身份。直连调用兼容 `{}` 释放当前槽，身份缺项返回 `INVALID_PAYLOAD`。退出画布、切换草稿、重置、直接保存成功、关窗及来源失效均归还快照。同代原图尺寸变化以抓拍响应的宽高为准。保存失败保留当前草稿与有效快照。
 - `devices.list` 刷新发现结果，`device.status` 发布同结构的状态变化。主窗负责发出设备命令，独立预览订阅同一会话的画面和叠加状态。`devices.reconnectVideo` 和 `devices.reconnectEasyCon` 可重新建立最近的连接。
 
 ## 5. 启动前检查 preflight
@@ -167,7 +171,7 @@ Adv 轴按开始等待、触发、目标三处读数定位。若两段都非空�
 | 请求 | 约定 |
 | --- | --- |
 | `labels.list {}` | 返回 `ImageLabel[]`，按名称排序。模板方法给出 `templateUrl`（Tauri 返回源像素 1:1 PNG data URL，不占用视频预览并发名额）和 `templateSize`。`usedBy` 为可选字段，Tauri 目前省略。无法解析的文件跳过并记日志 |
-| `labels.captureTemplate { rect, frameId, sourceId }` | 与 `config.captureTemplate` 相同，从定格的原始帧裁出模板并返回 `TemplateDraft`。不修改已保存标签。帧过期时报 `FRAME_EXPIRED` |
+| `labels.captureTemplate { rect, frameId, sourceId }` | 从画布引用的原始帧裁出模板并返回 `TemplateDraft`。不修改已保存标签。帧过期时报 `FRAME_EXPIRED` |
 | `labels.test { label, templateDraftId?, frameId, sourceId }` | 用编辑中的参数在该帧上试匹配，不落盘。草稿优先，其次使用 `label.name` 已保存的模板。返回 `{ score?, at?, text?, elapsedMs?, reason? }`，`score` 与脚本 `@名称` 得到的值一致（方法 2 和 4 向零取整，其他图像方法用 `script_value()`，107 用 `score_text_label`），非归一化方法可能超出 0~100。帧过期时报 `FRAME_EXPIRED`。`at` 为源像素绝对坐标，即 `range` 左上角加上匹配位置，未命中时省略。无法计算时省略 `score` 并给出 `reason` |
 | `labels.save { label, mode, previousName?, templateDraftId? }` | `create` 遇同名文件报错。`update` 覆盖 `previousName`（缺省为 `label.name`），两者不同表示改名，新名已存在时报错。非 107 方法须有模板。保留文件中前端未知的字段。返回保存后的标签 |
 | `labels.delete { name }` | 删除文件，不存在时报错。脚本引用由前端按 `usedBy` 提示 |

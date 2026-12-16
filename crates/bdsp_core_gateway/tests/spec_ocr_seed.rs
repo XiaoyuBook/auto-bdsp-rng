@@ -14,7 +14,7 @@ use bdsp_config_store::{
 use bdsp_core_gateway::{CoreGateway, GatewayOptions};
 use controller_port::{MockEasyConTransport, SwitchButton, SwitchReport};
 use serde_json::{Value, json};
-use video_hub::FrameHub;
+use video_hub::{FrameHub, PinnedFrames};
 use vision_ops::ocr::MockOcrEngine;
 
 struct Fixture {
@@ -1252,4 +1252,148 @@ fn named_seed_settings_and_ocr_boxes_reject_positional_payloads() {
         invalid.push("ocr.setRegion");
     }
     assert!(invalid.is_empty(), "误收位置数组：{invalid:?}");
+}
+
+// SPEC-15：WGC 静止时两次打开画布可能拿到同一帧，重拍仍须从这张原图截取模板。
+#[test]
+fn recapture_static_frame_and_ignore_late_release() {
+    for replace in [false, true] {
+        let fixture = Fixture::new(MockOcrEngine::fixed("", 1.0));
+        publish_gray(&fixture, 42, 2, 2, &OPEN_EYE);
+        let first = fixture.request("devices.captureSnapshot", json!({}));
+        let release = json!({"sourceId":first["sourceId"],"frameId":first["frameId"]});
+        if replace {
+            publish_gray(&fixture, 43, 2, 2, &OPEN_EYE);
+        } else {
+            fixture.request("devices.releaseSnapshot", release.clone());
+        }
+        let current = fixture.request("devices.captureSnapshot", json!({}));
+        if replace {
+            fixture.request("devices.releaseSnapshot", release);
+        }
+        let hub = fixture.core.frame_hub();
+        let key = hub.latest(hub.generation()).unwrap().key();
+        assert_eq!(key.frame_id, if replace { 43 } else { 42 });
+        for wrong in [
+            json!({"sourceId":"0","frameId":current["frameId"]}),
+            json!({"sourceId":current["sourceId"],"frameId":"41"}),
+        ] {
+            fixture.request("devices.releaseSnapshot", wrong);
+            assert!(hub.get(key).is_ok());
+        }
+        for partial in [
+            json!({"sourceId":current["sourceId"]}),
+            json!({"frameId":current["frameId"]}),
+            json!({"frameId":null,"sourceId":null}),
+        ] {
+            let error = fixture
+                .core
+                .request("devices.releaseSnapshot", partial)
+                .unwrap_err();
+            assert_eq!(error.code.as_deref(), Some("INVALID_PAYLOAD"));
+            assert!(hub.get(key).is_ok());
+        }
+        publish_gray(&fixture, 44, 2, 2, &[0; 4]);
+        let draft = fixture.request(
+            "config.captureTemplate",
+            json!({"configId":SEED_CONFIG_ID,"rect":{"x":0,"y":0,"w":2,"h":2},
+                "frameId":current["frameId"],"sourceId":current["sourceId"]}),
+        );
+        let png = fixture
+            .core
+            .template_drafts()
+            .png(draft["draftId"].as_str().unwrap())
+            .unwrap();
+        let expected = OPEN_EYE
+            .into_iter()
+            .flat_map(|v| [v, v, v, 255])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            vision_ops::pixel::decode_image(&png).unwrap().bytes(),
+            expected
+        );
+        fixture.request("devices.releaseSnapshot", current);
+        assert_eq!(
+            hub.get(key).unwrap_err(),
+            video_hub::VideoError::FrameExpired
+        );
+    }
+}
+
+// SPEC-15/27/9C：同代 WGC 改变分辨率后，模板和 OCR 仍按玩家所见帧的尺寸和像素处理。
+#[test]
+fn selected_pixels_and_size_survive_a_same_generation_resize() {
+    use video_hub::{PixelFormat, PlaneLayout, RawFrame};
+    let (send, reads) = std::sync::mpsc::channel();
+    let fixture = Fixture::new(MockOcrEngine::new(move |image, _| {
+        send.send(image.bytes().to_vec()).unwrap();
+        Ok(("42".into(), 1.0))
+    }));
+    let hub = fixture.core.frame_hub();
+    let generation = hub.generation();
+    let pixels: Vec<u8> = (0..32u8)
+        .flat_map(|i| [i.wrapping_mul(181), 255 - i, i.wrapping_mul(71), 255])
+        .collect();
+    let raw = Arc::new(RawFrame {
+        source_id: generation.to_string(),
+        video_generation: generation,
+        frame_id: 1,
+        frame_seq: 1,
+        captured_at_ms: 1,
+        width: 8,
+        height: 4,
+        pixel_format: PixelFormat::Rgba8,
+        planes: vec![PlaneLayout {
+            offset: 0,
+            stride: 32,
+        }],
+        bytes: Arc::new(pixels.clone()),
+    });
+    hub.publish(raw.clone()).unwrap();
+    let snapshot = fixture.request("devices.captureSnapshot", json!({}));
+    let session = fixture.core.begin_frame_edit("main", generation).unwrap();
+    fixture
+        .core
+        .confirm_frame_edit("main", generation, session, 1, &[])
+        .unwrap();
+    fixture
+        .core
+        .retain_live_frame("main", session, 1, raw)
+        .unwrap();
+    publish_gray(&fixture, 2, 4, 2, &[0; 8]);
+    let request = json!({"configId":SEED_CONFIG_ID,"id":"hp","rect":{"x":5,"y":1,"w":3,"h":2},
+        "frameId":"1","sourceId":generation.to_string()});
+    let expected = [&pixels[52..64], &pixels[84..96]].concat();
+    for command in ["config.captureTemplate", "labels.captureTemplate"] {
+        if command == "labels.captureTemplate" {
+            fixture.request("devices.releaseSnapshot", snapshot.clone());
+        }
+        let draft = fixture.request(command, request.clone());
+        let id = draft["draftId"].as_str().unwrap();
+        let png = fixture.core.template_drafts().png(id).unwrap();
+        assert_eq!(
+            vision_ops::pixel::decode_image(&png).unwrap().bytes(),
+            expected
+        );
+    }
+    fixture.request("ocr.setRegion", request.clone());
+    fixture.request("ocr.test", request.clone());
+    assert_eq!(reads.try_recv().unwrap(), expected);
+    let path = fixture.dir.join("ocr/regions-v1.json");
+    let saved = fs::read(&path).unwrap();
+    for (field, value) in [("frameId", "404"), ("sourceId", "0")] {
+        let mut invalid = request.clone();
+        invalid[field] = json!(value);
+        for cmd in [
+            "ocr.setRegion",
+            "ocr.test",
+            "config.captureTemplate",
+            "labels.captureTemplate",
+        ] {
+            let error = fixture.core.request(cmd, invalid.clone()).unwrap_err();
+            assert_eq!(error.code.as_deref(), Some("FRAME_EXPIRED"));
+            assert_eq!(fs::read(&path).unwrap(), saved);
+        }
+    }
+    fixture.core.end_frame_edit("main", session);
 }

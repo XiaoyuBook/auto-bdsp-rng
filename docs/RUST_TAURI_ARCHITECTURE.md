@@ -180,7 +180,7 @@ flowchart TD
 - **预览协议** `bdsp-preview://` 提供 `live/<generation>?after=<frameSeq>`、`frame/<generation>/<frameId>`、`pinned/<generation>/<frameId>` 和 `draft/<draftId>`。实时预览的 `after` 可选，传上次收到的序号且源帧未更新时返回 204。按键取图和定格使用原始分辨率。已保存搜图标签的 PNG 随标签响应返回，避免占用视频预览请求名额。首条真机链路验证 WebView2 能持续刷新、读者退出能停止编码、换源后旧帧失效。`Arc<RawFrame>` 的共享范围是进程内读者，WebView 展示另计编码与传输耗时。
 - 正式宿主在构建网关前独占数据目录内的 `.bdsp-host.lock`，直到进程退出。这样同一个目录只有一套配置和样本仓库，两个进程不能用旧快照覆盖对方的事务。排空失败保留句柄，进程异常退出由系统释放。
 - 主窗在正常关闭时原子保存正常窗口位置、尺寸及 DPI。显示器变化时按当前工作区恢复。手柄映射沿用数据目录文件 `controller-keymap.json`。宿主校验动作和键位后原子保存，将新映射同步到已安装的钩子。
-- `live` 在交付 JPEG 时保留本代最近 12 张原帧。`X-Frame-Key` 是编辑接口使用的十进制帧号。`X-Frame-Seq` 用于显示排序。换源后，两种标识都须与新代匹配。
+- Tauri 以 `live_preview` 模式运行，事件只公告元数据。普通监看、挂机和独窗取图不保留历史原帧。OCR、搜图标签按窗口和会话确认实际绘制帧、候选及在途操作，交付时复核请求号。`X-Frame-Key` 用于取原图，`X-Frame-Seq` 用于轮询，采集尺寸跟随每次交付。详见[视频和坐标](../frontend/BACKEND_CONTRACT.md#4-视频和坐标框选精度依赖此约定)。
 - **Windows 手柄键盘输入**：
   - 宿主在 `tauri-shell` 进程内接收 `WH_KEYBOARD_LL`。本应用处于前台时，Wry 运行时还会从 Windows Raw Input 提供键盘设备事件。两条来源共享按键生命周期与手动通道。主窗、独立预览与浮窗中的 WebView 用带版本的键位快照同步拦截默认文本输入。主窗和浮窗收到活动 `Esc` 时还可请求关闭当前手柄，宿主在窗口线程核对会话、输入代数和控制状态。网页事件不产生手柄报告。以 `3ef82ce` 归档中的 EasyCon 标准版的键盘模式为基准，控制态下在普通桌面切换前台程序仍应接收按下、松开和 `Esc`。控制态按 EasyCon 的注册虚拟键码和首按结果处理后续重复消息。Windows 投递的普通软件映射按键走同一路径，带 `LLKHF_LOWER_IL_INJECTED` 的输入始终透传。活动 `Esc` 的按下请求关闭，松开交给前台。[原版消息处理](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/3ef82ce63d2ad33ab1339d25311cb8d73ed88252/third_party/EasyCon/src/EasyCon.WinInput/LowLevelKeyboard.cs)、[标准版 Esc 绑定](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/3ef82ce63d2ad33ab1339d25311cb8d73ed88252/third_party/EasyCon/src/EasyCon2/App/EasyConForm.cs)
   1. **控制、待机、关闭**。玩家从菜单、命令面板或工具页主动打开手柄时，主窗直接发送主动开窗命令。宿主启用已连接且空闲的控制器，然后创建并显示浮窗，启用失败向用户返回原因。控制态在当前 Windows 桌面对映射键全局接管，未映射键交给前台程序。切换主窗、预览或第三方应用继续控制。浮窗左键切换待机与启用，活动态按 `Esc` 关闭，待机时普通 `Esc` 放行。菜单、中键和 `Ctrl+Esc` 共用关闭路径，释放输入、停录一次并卸钩。录制自动显示浮窗只影响可见性。[原生键盘绑定](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/3ef82ce63d2ad33ab1339d25311cb8d73ed88252/third_party/EasyCon/src/EasyCon.WinInput/KeyBinder.cs)
@@ -200,7 +200,7 @@ flowchart TD
   - 帧到达瞬间打上单调时钟 `captured_at: Instant`、`frame_seq` 与连接代数 `video_generation`，封装为 `Arc<RawFrame>` 零拷贝共享给预览、眼睛探针、测种和 OCR；
   - 保留首帧超时与运行中 `1s` 无新帧的 `NO_FRAMES` 告警。停止时取消采集并限时等待释放，验收应覆盖读取卡住、拔线、关窗和重新打开同一设备。若驱动会阻塞宿主收尾，沿用归档版的隔离思路，将该采集后端置于可单独终止并重启的 Rust 子进程。[归档版采集进程](https://github.com/XiaoyuBook/auto-bdsp-rng/blob/4aeb2263325852aa3da7dda8929750821276238b/src/auto_bdsp_rng/capture_broker_process.py#L381)
 - **带代数保护的定格帧池（`PinnedFrames`）与按需预览节流**：
-  - 定格画面框选时锁定引用返回 `frameId`；一旦重连或换源（`video_generation` 递增），旧定格帧立即失效报 `FRAME_EXPIRED`；
+  - 眼睛画布使用一个定格槽，抓拍返回 `frameId` 和 `sourceId`，退出时按身份释放。重连或换源时 `video_generation` 递增，旧定格立即失效报 `FRAME_EXPIRED`。
   - 可见画布以 30 FPS 为上限读取最新帧，同一窗口最多一条在途请求。实时 JPEG 最长边 1280 像素，框选坐标、识别和定格使用原始帧。窗口之间共享一份编码，最后一个读者退出后编码线程休眠。
 - **硬边界**：与串口模块完全物理隔离；只读共享不设业务独占锁。
 

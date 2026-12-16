@@ -1,6 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PreviewFrame, Rect } from '../contract/types';
-import { api, applyEyeCanvas, cancelEyeCanvas, getState, patchFraming, setUi, usePreviewFrame, useStore } from '../store';
+import {
+  api, applyEyeCanvas, cancelEyeCanvas, captureEyeSnapshot, getState, ownsEyeSnapshot,
+  patchFraming, releaseEyeSnapshot, setUi, usePreviewFrame, useStore,
+} from '../store';
 import { VideoStage, type StageFocus, type StageHandle } from './VideoStage';
 import { I, Spinner } from './icons';
 import { NumInput } from './common';
@@ -22,7 +25,7 @@ export function FramingWorkspace({ onCollapse }: { onCollapse?: () => void }) {
   const overlay = useStore((s) => s.overlay);
   const seedEdit = useStore((s) => s.seedEdit);
   const stage = useRef<StageHandle>(null);
-  const [still, setStill] = useState<PreviewFrame | null>(live);
+  const [still, setStill] = useState<PreviewFrame | null>(null);
   const [capturingStill, setCapturingStill] = useState(false);
   const [cursor, setCursor] = useState<Pt | null>(null);
   const [zoom, setZoom] = useState(1);
@@ -32,8 +35,7 @@ export function FramingWorkspace({ onCollapse }: { onCollapse?: () => void }) {
   const [captureError, setCaptureError] = useState('');
   const [previewError, setPreviewError] = useState('');
   const operation = useRef(0);
-  const snapOp = useRef(0);
-  useEffect(() => () => { operation.current++; snapOp.current++; }, []);
+  const attempted = useRef(false);
   useEffect(() => {
     // 像素走查只在开发服务器暴露，关闭画布时不保留旧视图。
     if (!import.meta.env.DEV) return;
@@ -43,29 +45,25 @@ export function FramingWorkspace({ onCollapse }: { onCollapse?: () => void }) {
 
   const videoConnected = video.status === 'connected';
   const takeSnapshot = async (autoFocus?: { mode: 'roi' | 'template'; roi: Rect }) => {
-    const op = ++snapOp.current;
+    if (!f || !videoConnected) return;
+    attempted.current = true;
+    const op = ++operation.current;
     setCaptureError('');
-    if (getState().devices.video.status !== 'connected') {
-      setStill(null);
-      return;
-    }
     setCapturingStill(true);
     try {
-      const snap = await api().request('devices.captureSnapshot', {});
-      if (op !== snapOp.current) return;
+      const snap = await captureEyeSnapshot(f.seq);
+      if (op !== operation.current) return;
+      if (!snap) {
+        setCaptureError('视频源已切换或断开，请点「重拍一帧」后重新框选。');
+        return;
+      }
       setStill(snap);
       if (getState().framing?.mode === 'template') setTplPending(true);
     } catch (error: unknown) {
-      if (op !== snapOp.current) return;
-      const fallback = getState().frame;
-      if (fallback) {
-        setStill(fallback);
-        api().request('devices.pinFrame', frameIdentity(fallback)).catch(() => {});
-      } else {
-        setCaptureError(frameError(error, '请确认视频源已连接后点「重拍一帧」。'));
-      }
+      // SPEC-15：实时预览图未经原图定格，不能作为模板抓拍失败时的备选。
+      if (op === operation.current) setCaptureError(`${errorText(error)} 请确认视频源已连接后点「重拍一帧」。`);
     } finally {
-      if (op === snapOp.current) {
+      if (op === operation.current) {
         setCapturingStill(false);
         // SPEC-15：只有当前抓拍可以请求聚焦。正常重拍保留玩家视角，首帧尺寸由画布自己等待。
         if (autoFocus) setFocus({ rect: autoFocus.roi, pad: autoFocus.mode === 'template' ? 0.6 : 0.9 });
@@ -73,19 +71,27 @@ export function FramingWorkspace({ onCollapse }: { onCollapse?: () => void }) {
     }
   };
 
-  const openKey = f ? `${f.seq}|${f.configId}|${f.from}` : '';
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!f) return;
-    setStill(getState().frame);
+    attempted.current = false;
+    setStill(null);
+    setBusy(false);
+    setCapturingStill(false);
+    setCaptureError('');
     setTplPending(f.mode === 'template');
     void takeSnapshot({ mode: f.mode, roi: f.roi });
-  }, [openKey]);
+    return () => {
+      operation.current++;
+      releaseEyeSnapshot(f.seq);
+    };
+  }, [f?.seq]);
 
   useEffect(() => {
-    if (f && !still && live && videoConnected && !capturingStill) {
+    // 先开画布再连视频时等首帧。失败后由玩家重拍，持续推帧不触发重复抓拍。
+    if (f && !attempted.current && live && videoConnected) {
       void takeSnapshot({ mode: f.mode, roi: f.roi });
     }
-  }, [live, still, videoConnected]);
+  }, [live, videoConnected]);
 
   // 编辑期匹配反馈：按画布中的草稿计算
   useEffect(() => {
@@ -133,9 +139,7 @@ export function FramingWorkspace({ onCollapse }: { onCollapse?: () => void }) {
   const mode = f.mode;
   const sw = still?.sourceWidth ?? video.sourceWidth ?? live?.sourceWidth ?? 1920;
   const sh = still?.sourceHeight ?? video.sourceHeight ?? live?.sourceHeight ?? 1080;
-  const sourceLost = !!still && (!videoConnected || (video.sourceId !== undefined && still.sourceId !== video.sourceId)
-    || (video.sourceWidth !== undefined && still.sourceWidth !== video.sourceWidth)
-    || (video.sourceHeight !== undefined && still.sourceHeight !== video.sourceHeight));
+  const sourceLost = !!still && !ownsEyeSnapshot(still);
 
   const retake = () => {
     if (busy || capturingStill) return;
@@ -156,7 +160,7 @@ export function FramingWorkspace({ onCollapse }: { onCollapse?: () => void }) {
   const capture = async (): Promise<boolean> => {
     const rect = f?.tplRect;
     if (!f || !rect || rect.w < 2 || rect.h < 2 || !still || busy) return false;
-    if (!videoConnected || sourceLost) {
+    if (!videoConnected || sourceLost || !ownsEyeSnapshot(still)) {
       setCaptureError('原始帧已过期。请点「重拍一帧」并重新框选。');
       return false;
     }
@@ -166,7 +170,7 @@ export function FramingWorkspace({ onCollapse }: { onCollapse?: () => void }) {
     try {
       const d = await api().request('config.captureTemplate', { configId: f.previewId, rect, ...frameIdentity(still) });
       const current = getState().framing;
-      if (op !== operation.current || !current || current.tplRect !== rect) return false;
+      if (op !== operation.current || current?.seq !== f.seq || current.tplRect !== rect || !ownsEyeSnapshot(still)) return false;
       patchFraming({ template: d, touched: { ...current.touched, template: true } });
       setTplPending(false);
       return true;
@@ -184,7 +188,7 @@ export function FramingWorkspace({ onCollapse }: { onCollapse?: () => void }) {
       const ok = await capture();
       if (!ok) return;
     }
-    applyEyeCanvas();
+    if (getState().framing?.seq === f.seq) applyEyeCanvas();
   };
 
   const setRoi = (r: Rect) => patchFraming({ roi: r, touched: { ...f.touched, roi: true } });
@@ -264,7 +268,7 @@ export function FramingWorkspace({ onCollapse }: { onCollapse?: () => void }) {
           <div className="stage">
             <div className="no-video">
               <I.video s={28} />
-              <span>{videoConnected ? '正在抓拍静帧…' : '视频源未连接'}</span>
+              <span>{videoConnected ? (captureError ? '请重拍一帧' : '正在抓拍静帧…') : '视频源未连接'}</span>
               {!videoConnected && <button className="btn sm" onClick={() => setUi({ popover: 'video' })}>连接视频源</button>}
             </div>
           </div>

@@ -3,7 +3,8 @@
 //! Windows 使用 `http://bdsp-preview.localhost`，Wry 会在进入回调前还原为
 //! `bdsp-preview://localhost`。`sourceId` 是十进制连接代数，换源或重连后不可复用。
 //! Tauri 2 的协议响应体是一次性缓冲区，`live` 每次请求返回一张 JPEG；连续刷新使用
-//! 新请求，`?after=<已显示帧序号>` 在同帧时返回空的 204。`frame` 只返回指定帧号的 JPEG，`pinned` 和 `draft` 返回原尺寸 PNG。
+//! 新请求，`?after=<接收游标>` 在同帧时返回空的 204。编辑请求另带会话、请求号和保留清单。
+//! `frame` 只返回指定帧号的 JPEG，`pinned` 和 `draft` 返回原尺寸 PNG。
 
 use std::{
     collections::VecDeque,
@@ -41,6 +42,8 @@ thread_local! {
     // respond 同步处理一次请求，只计当前测试线程在 /live 路径实际触发的操作。
     static LIVE_SUBSCRIPTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LIVE_COPY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // 在订阅已建立、交付尚未完成的边界阻塞指定请求，其他线程正常获取 JPEG。
+    static WAIT_GATE: std::cell::Cell<Option<Arc<std::sync::Barrier>>> = const { std::cell::Cell::new(None) };
 }
 
 #[derive(Clone, Copy)]
@@ -160,16 +163,27 @@ impl ProtocolState {
     /// 旧代、失效定格或草稿返回 `409 FRAME_EXPIRED`，暂时无实时帧返回 `503 NO_FRAMES`。
     /// 所有响应均禁用缓存。视频帧和独立模式的草稿带十进制帧序号和连接代数，网关草稿返回 PNG。
     pub fn respond<T>(&self, request: &Request<T>) -> Response<Vec<u8>> {
-        let response = self.read(request).unwrap_or_else(|error| error.response());
+        self.respond_for(super::windows::MAIN, request)
+    }
+
+    /// 使用协议上下文的窗口标签处理一次请求。旧编辑会话和重复请求号返回 409。
+    pub fn respond_for<T>(&self, window: &str, request: &Request<T>) -> Response<Vec<u8>> {
+        let response = self
+            .read(window, request)
+            .unwrap_or_else(|error| error.response());
         with_origin(request, response)
     }
 
-    fn read<T>(&self, request: &Request<T>) -> Result<Response<Vec<u8>>, ProtocolError> {
+    fn read<T>(
+        &self,
+        window: &str,
+        request: &Request<T>,
+    ) -> Result<Response<Vec<u8>>, ProtocolError> {
         if request.method() != Method::GET {
             return Err(ProtocolError::Method);
         }
         match Route::parse(request.uri()).ok_or(ProtocolError::Route)? {
-            Route::Live(generation, after) => self.live(generation, after),
+            Route::Live(generation, after, edit) => self.live(window, generation, after, edit),
             Route::Frame(key) => {
                 self.require_current(key.video_generation)?;
                 let frame = match &self.source {
@@ -234,9 +248,22 @@ impl ProtocolState {
 
     fn live(
         &self,
+        window: &str,
         generation: u64,
         after: Option<u64>,
+        edit: Option<EditRequest>,
     ) -> Result<Response<Vec<u8>>, ProtocolError> {
+        // SPEC-27：监看请求可能在切入编辑后才到达，只有匹配会话的新请求可以裁剪清单。
+        let editor = match (&self.source, &edit) {
+            (PreviewSource::Gateway(gateway), Some(edit)) => {
+                gateway
+                    .confirm_frame_edit(window, generation, edit.session, edit.request, &edit.keep)
+                    .map_err(|_| ProtocolError::Expired)?;
+                Some((gateway, edit))
+            }
+            (_, Some(_)) => return Err(ProtocolError::Expired),
+            (_, None) => None,
+        };
         let (subscription, min_seq) = {
             // 与启停使用同一短锁，旧代请求不能唤醒新代的编码器。
             let capture = self.capture.lock().map_err(|_| ProtocolError::Internal)?;
@@ -257,6 +284,11 @@ impl ProtocolState {
             (capture.subscribe_preview(), raw.frame_seq)
         };
         // 其他窗口可能已取得同帧，也可能正在编码。请求只等待一份共享结果。
+        #[cfg(test)]
+        if let Some(gate) = WAIT_GATE.take() {
+            gate.wait();
+            gate.wait();
+        }
         let ready = subscription
             .wait_at_least(min_seq, LIVE_WAIT)
             .map_err(|_| ProtocolError::Expired)?;
@@ -267,14 +299,22 @@ impl ProtocolState {
             .raw_frame(&frame)
             .map_err(|_| ProtocolError::Expired)?;
         drop(subscription);
-        if let PreviewSource::Gateway(gateway) = &self.source {
+        if let Some((gateway, edit)) = editor {
             gateway
-                .retain_live_frame(raw.clone())
+                .retain_live_frame(window, edit.session, edit.request, raw.clone())
                 .map_err(|_| ProtocolError::Expired)?;
         }
         #[cfg(test)]
         LIVE_COPY_BYTES.set(LIVE_COPY_BYTES.get() + frame.bytes.len());
-        self.frame_response(&raw, "image/jpeg", frame.bytes.to_vec())
+        let mut response = self.frame_response(&raw, "image/jpeg", frame.bytes.to_vec())?;
+        // SPEC-15/27：WGC 同代可变尺寸，坐标必须取自对应原图，JPEG 和设备通知都可能与之不同。
+        response
+            .headers_mut()
+            .insert("x-source-width", raw.width.into());
+        response
+            .headers_mut()
+            .insert("x-source-height", raw.height.into());
+        Ok(response)
     }
 
     fn require_live(&self, generation: u64) -> Result<(), ProtocolError> {
@@ -338,9 +378,10 @@ pub fn register_managed<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri:
         }
         let slot = RequestSlot(slots.clone());
         let state = state.inner().clone();
+        let window = ctx.webview_label().to_owned();
         tauri::async_runtime::spawn_blocking(move || {
             let _slot = slot;
-            responder.respond(state.respond(&request));
+            responder.respond(state.respond_for(&window, &request));
         });
     })
 }
@@ -358,7 +399,9 @@ fn with_origin<T>(request: &Request<T>, mut response: Response<Vec<u8>>) -> Resp
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
         headers.insert(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            header::HeaderValue::from_static("X-Frame-Key, X-Frame-Seq, X-Stream-Gen"),
+            header::HeaderValue::from_static(
+                "X-Frame-Key, X-Frame-Seq, X-Stream-Gen, X-Source-Width, X-Source-Height",
+            ),
         );
     }
     response
@@ -372,8 +415,14 @@ impl Drop for RequestSlot {
     }
 }
 
+struct EditRequest {
+    session: u64,
+    request: u64,
+    keep: Vec<u64>,
+}
+
 enum Route<'a> {
-    Live(u64, Option<u64>),
+    Live(u64, Option<u64>, Option<EditRequest>),
     Frame(FrameKey),
     Pinned(FrameKey),
     Draft(u64, &'a str),
@@ -395,20 +444,42 @@ impl<'a> Route<'a> {
         let parsed = match route {
             "live" => {
                 let mut after = None;
+                let mut session = None;
+                let mut request = None;
+                let mut keep = None;
                 // 保留已有的缓存破坏参数等未知查询项。游标只接受单个十进制 u64。
                 for pair in uri.query().unwrap_or_default().split('&') {
                     let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-                    if key == "after" {
-                        if after.is_some()
-                            || value.is_empty()
-                            || !value.bytes().all(|b| b.is_ascii_digit())
-                        {
-                            return None;
+                    match key {
+                        "after" if after.is_none() && value.bytes().all(|b| b.is_ascii_digit()) => {
+                            after = Some(value.parse().ok()?);
                         }
-                        after = Some(value.parse().ok()?);
+                        "sessionId" if session.is_none() => session = Some(decimal_id(value)?),
+                        "requestId" if request.is_none() => request = Some(decimal_id(value)?),
+                        "keep" if keep.is_none() => {
+                            keep = Some(if value.is_empty() {
+                                Vec::new()
+                            } else {
+                                value
+                                    .split(',')
+                                    .map(decimal_id)
+                                    .collect::<Option<Vec<_>>>()?
+                            });
+                        }
+                        "after" | "sessionId" | "requestId" | "keep" => return None,
+                        _ => {}
                     }
                 }
-                Self::Live(decimal_id(name)?, after)
+                let edit = match (session, request, keep) {
+                    (None, None, None) => None,
+                    (Some(session), Some(request), Some(keep)) => Some(EditRequest {
+                        session,
+                        request,
+                        keep,
+                    }),
+                    _ => return None,
+                };
+                Self::Live(decimal_id(name)?, after, edit)
             }
             "draft" => Self::Draft(decimal_id(name)?, name),
             "frame" | "pinned" => {
@@ -428,7 +499,7 @@ impl<'a> Route<'a> {
     }
 }
 
-fn decimal_id(value: &str) -> Option<u64> {
+pub(crate) fn decimal_id(value: &str) -> Option<u64> {
     if value.starts_with('0') || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -571,6 +642,184 @@ mod tests {
         assert_eq!(response.body(), b"FRAME_EXPIRED");
     }
 
+    fn live_gateway(dir: &tempfile::TempDir) -> Arc<CoreGateway> {
+        let mut options = GatewayOptions::new(dir.path(), dir.path());
+        options.live_preview = true;
+        Arc::new(CoreGateway::new(options).unwrap())
+    }
+
+    // 在取到订阅、释放采集锁后推进另一个窗口或 IPC，精确控制请求恢复的先后。
+    fn while_waiting(
+        state: &ProtocolState,
+        label: &str,
+        url: &str,
+        run: impl FnOnce(),
+    ) -> Response<Vec<u8>> {
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                WAIT_GATE.set(Some(gate.clone()));
+                state.respond_for(label, &Request::get(url).body(()).unwrap())
+            });
+            gate.wait();
+            // 断言失败时也让等待的请求退出，再向测试线程传播原始失败。
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+            gate.wait();
+            if let Err(error) = result {
+                std::panic::resume_unwind(error);
+            }
+            waiting.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn late_monitors_and_replaced_edits_cannot_change_the_current_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = live_gateway(&dir);
+        let state = ProtocolState::from_gateway(gateway.clone());
+        let hub = gateway.frame_hub();
+        let generation = hub.generation();
+        let url = format!("{PREVIEW_ORIGIN}/live/{generation}");
+        let target = publish(&hub, 1, 1);
+        let mut session = 0;
+        let main = while_waiting(&state, "main", &url, || {
+            session = gateway.begin_frame_edit("main", generation).unwrap();
+            let preview = while_waiting(&state, "preview", &url, || {
+                let edit = get(
+                    &state,
+                    &format!("{url}?sessionId={session}&requestId=1&keep="),
+                );
+                assert_frame(&edit, "image/jpeg", &target);
+            });
+            assert_frame(&preview, "image/jpeg", &target);
+        });
+        assert_frame(&main, "image/jpeg", &target);
+        publish(&hub, 2, 2);
+        assert!(Arc::ptr_eq(
+            &gateway.preview_frame(target.key()).unwrap(),
+            &target
+        ));
+        let draft = gateway
+            .request(
+                "labels.captureTemplate",
+                json!({
+                    "frameId":"1","sourceId":generation.to_string(),"rect":{"x":0,"y":0,"w":2,"h":2}
+                }),
+            )
+            .unwrap();
+        assert_eq!(draft["frameId"], target.frame_id);
+
+        for (replace, id) in [(false, 3), (true, 5)] {
+            let old_frame = publish(&hub, id, id);
+            let old = gateway.begin_frame_edit("main", generation).unwrap();
+            let edit = format!("{url}?sessionId={old}&requestId=1&keep=");
+            let late = while_waiting(&state, "main", &edit, || {
+                if replace {
+                    session = gateway.begin_frame_edit("main", generation).unwrap();
+                } else {
+                    gateway.end_frame_edit("main", old);
+                }
+            });
+            if replace {
+                // F3：同窗新会话不清空旧会话的保留集，旧请求仍可完成并取得自己的首帧。
+                assert_frame(&late, "image/jpeg", &old_frame);
+                // 相同 requestId 的重复请求仍拒绝，不能把旧会话重新推进。
+                assert_expired(get(&state, &edit));
+            } else {
+                assert_expired(late);
+                assert_expired(get(&state, &edit));
+            }
+            publish(&hub, old_frame.frame_id + 1, old_frame.frame_seq + 1);
+            if replace {
+                assert_eq!(
+                    gateway.preview_frame(old_frame.key()).unwrap().frame_id,
+                    old_frame.frame_id
+                );
+            } else {
+                assert_eq!(
+                    gateway
+                        .preview_frame(old_frame.key())
+                        .unwrap_err()
+                        .code
+                        .as_deref(),
+                    Some("FRAME_EXPIRED")
+                );
+            }
+            if replace {
+                let current = get(
+                    &state,
+                    &format!("{url}?sessionId={session}&requestId=1&keep="),
+                );
+                assert_eq!(current.status(), StatusCode::OK);
+            }
+        }
+        gateway.shutdown_drain().unwrap();
+    }
+
+    #[test]
+    fn edit_queries_acknowledge_204_and_reject_duplicate_or_invalid_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = live_gateway(&dir);
+        let state = ProtocolState::from_gateway(gateway.clone());
+        let hub = gateway.frame_hub();
+        let generation = hub.generation();
+        let session = gateway.begin_frame_edit("main", generation).unwrap();
+        let base = format!("{PREVIEW_ORIGIN}/live/{generation}?sessionId={session}");
+        let first = get(&state, &format!("{base}&requestId=1&keep="));
+        assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(first.body(), b"NO_FRAMES");
+        let target = publish(&hub, 10, 1);
+        let edit = format!("{base}&requestId=2&keep=&v=3");
+        let response = state.respond(
+            &Request::get(&edit)
+                .header(header::ORIGIN, "http://tauri.localhost")
+                .body(())
+                .unwrap(),
+        );
+        assert_frame(&response, "image/jpeg", &target);
+        assert_eq!(response.headers()["x-source-width"], "2");
+        assert_eq!(response.headers()["x-source-height"], "2");
+        let exposed = response.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS]
+            .to_str()
+            .unwrap();
+        assert!(exposed.contains("X-Source-Width") && exposed.contains("X-Source-Height"));
+        assert_expired(get(&state, &edit));
+        for invalid in [
+            "requestId=3",
+            "requestId=0&keep=",
+            "requestId=3&keep=10,",
+            "requestId=3&keep=10&keep=",
+            "requestId=3&keep=-1",
+            "requestId=3&sessionId=1&keep=",
+            "requestId=18446744073709551616&keep=",
+            "requestId=3&keep=18446744073709551616",
+        ] {
+            assert_eq!(
+                get(&state, &format!("{base}&{invalid}")).status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        let ack = format!("{base}&requestId=3&keep=10,{}&after=1", u64::MAX);
+        assert_eq!(get(&state, &ack).status(), StatusCode::NO_CONTENT);
+        publish(&hub, 11, 2);
+        assert!(Arc::ptr_eq(
+            &gateway.preview_frame(target.key()).unwrap(),
+            &target
+        ));
+        let ack = format!("{base}&requestId={}&keep=&after=2", u64::MAX);
+        assert_eq!(get(&state, &ack).status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            gateway
+                .preview_frame(target.key())
+                .unwrap_err()
+                .code
+                .as_deref(),
+            Some("FRAME_EXPIRED")
+        );
+        assert_expired(get(&state, &ack));
+        gateway.shutdown_drain().unwrap();
+    }
+
     #[test]
     #[ignore = "1080p 协议请求成本，独立统计新帧、另一窗口同帧和 204"]
     fn bench_live_request_cost() {
@@ -580,8 +829,7 @@ mod tests {
         };
 
         let dir = tempfile::tempdir().unwrap();
-        let gateway =
-            Arc::new(CoreGateway::new(GatewayOptions::new(dir.path(), dir.path())).unwrap());
+        let gateway = live_gateway(&dir);
         let state = ProtocolState::from_gateway(gateway.clone());
         let hub = gateway.frame_hub();
         let generation = hub.generation();
@@ -684,23 +932,24 @@ mod tests {
             &state,
             &format!("{PREVIEW_ORIGIN}/pinned/{generation}/4"),
         ));
-        let live = get(&state, &live_url);
+        let session = gateway.begin_frame_edit("main", generation).unwrap();
+        let live = get(
+            &state,
+            &format!("{live_url}&sessionId={session}&requestId=1&keep="),
+        );
         assert_frame(&live, "image/jpeg", &latest);
         assert!(live.body().starts_with(&[0xff, 0xd8]));
         let next = publish(&hub, u64::MAX - 80, u64::MAX);
-        gateway
-            .request(
-                "devices.pinFrame",
-                json!({
-                    "frameId": live.headers()["x-frame-key"].to_str().unwrap(),
-                    "sourceId": generation.to_string(),
-                }),
-            )
+        // 最新帧已前进，仍按 200 响应的十进制大帧号查到同一个原图缓冲区。
+        let original = gateway
+            .preview_frame(FrameKey {
+                video_generation: generation,
+                frame_id: decimal_id(live.headers()["x-frame-key"].to_str().unwrap()).unwrap(),
+            })
             .unwrap();
-        use video_hub::PinnedFrames;
-        let original = gateway.pinned_frames().get(latest.key()).unwrap();
         assert!(Arc::ptr_eq(&original, &latest));
         assert_eq!(original.bytes, latest.bytes);
+        gateway.end_frame_edit("main", session);
         let snapshot = gateway
             .request("devices.captureSnapshot", json!({}))
             .unwrap();
@@ -716,6 +965,58 @@ mod tests {
         hub.advance_generation();
         assert_expired(get(&state, &live_url));
         assert_expired(get(&state, &advertised_url));
+        gateway.shutdown_drain().unwrap();
+    }
+
+    #[test]
+    fn pinned_snapshot_remains_available_after_latest_advances() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Arc::new(
+            CoreGateway::new(GatewayOptions::new(dir.path(), dir.path().join("scripts"))).unwrap(),
+        );
+        let state = ProtocolState::from_gateway(gateway.clone());
+        let hub = gateway.frame_hub();
+        let frame = publish(&hub, 42, 42);
+        let first = gateway
+            .request("devices.captureSnapshot", json!({}))
+            .unwrap();
+        let second = gateway
+            .request("devices.captureSnapshot", json!({}))
+            .unwrap();
+        gateway
+            .request(
+                "devices.releaseSnapshot",
+                json!({
+                    "snapshotId": first["snapshotId"],
+                    "frameId": first["frameId"],
+                    "sourceId": first["sourceId"],
+                }),
+            )
+            .unwrap();
+        gateway
+            .request(
+                "devices.releaseSnapshot",
+                json!({
+                    "snapshotId": second["snapshotId"],
+                    "frameId": second["frameId"],
+                    "sourceId": "wrong-source",
+                }),
+            )
+            .unwrap();
+        publish(&hub, 43, 43);
+        let url = format!("{PREVIEW_ORIGIN}/pinned/{}/42", hub.generation());
+        assert_frame(&get(&state, &url), "image/png", &frame);
+        gateway
+            .request(
+                "devices.releaseSnapshot",
+                json!({
+                    "snapshotId": second["snapshotId"],
+                    "frameId": second["frameId"],
+                    "sourceId": second["sourceId"],
+                }),
+            )
+            .unwrap();
+        assert_expired(get(&state, &url));
         gateway.shutdown_drain().unwrap();
     }
 

@@ -71,6 +71,7 @@ export interface Devices {
 export interface PreviewFrame {
   frameSequence?: string;
   frameId: number | string;
+  snapshotId?: string;
   /** 与原始帧缓存中的来源会话一致。 */
   sourceId?: string;
   ts: number;
@@ -635,9 +636,11 @@ export interface QqBinding {
 
 export interface Commands {
   'devices.list': { req: { api?: VideoState['api'] }; res: Devices };
-  'devices.pinFrame': { req: { frameId: number | string; sourceId?: string }; res: void };
-  'devices.captureSnapshot': { req: {}; res: PreviewFrame };
-  'devices.releaseSnapshot': { req: {}; res: void };
+  /** 主窗实时编辑。标识按十进制串传输，结束时只回收匹配的会话。 */
+  'devices.beginFrameEdit': { req: { sourceId: string }; res: { sessionId: string } };
+  'devices.endFrameEdit': { req: { sessionId: string }; res: void };
+  'devices.captureSnapshot': { req: { sourceId?: string }; res: PreviewFrame };
+  'devices.releaseSnapshot': { req: { snapshotId?: string; frameId?: number | string; sourceId?: string }; res: void };
   'devices.connectVideo': { req: { device: string; api: VideoState['api'] }; res: void };
   'devices.reconnectVideo': { req: { device?: string; api?: VideoState['api'] }; res: void };
   'devices.disconnectVideo': { req: {}; res: void };

@@ -278,9 +278,11 @@ fn retention(shared: bool) -> usize {
     let mut options = GatewayOptions::new(dir.path(), dir.path());
     options.ocr = Some(Arc::new(vision_ops::ocr::MockOcrEngine::fixed("", 1.0)));
     let gateway = CoreGateway::new(options).unwrap();
-    let transition = gateway.devices.transition.lock().unwrap();
     let hub = &gateway.frames;
     let generation = hub.generation();
+    // 两个模拟编辑窗分别触及兜底容量，保持十二个交付槽的重合与全错开测量口径。
+    let sessions = ["a", "b"].map(|name| gateway.begin_frame_edit(name, generation).unwrap());
+    let transition = gateway.devices.transition.lock().unwrap();
     let pending = frame(generation, if shared { 12 } else { 31 });
     let inbox = Arc::downgrade(&pending);
     let source = PendingSource {
@@ -310,7 +312,15 @@ fn retention(shared: bool) -> usize {
             gateway.sync_devices_locked();
         }
         if shared || seq > 16 {
-            gateway.retain_live_frame(raw).unwrap();
+            let index = (seq % 2) as usize;
+            let window = ["a", "b"][index];
+            let keep: Vec<_> = (1..seq).collect();
+            gateway
+                .confirm_frame_edit(window, generation, sessions[index], seq, &keep)
+                .unwrap();
+            gateway
+                .retain_live_frame(window, sessions[index], seq, raw)
+                .unwrap();
         }
     }
     if !shared {
@@ -329,11 +339,17 @@ fn retention(shared: bool) -> usize {
     }
     let state = gateway.devices.state.lock().unwrap();
     assert_eq!(state.advertised.len(), RECENT_FRAMES);
-    assert_eq!(state.delivered.len(), DELIVERED_FRAMES);
+    let delivered: Vec<_> = state
+        .edits
+        .values()
+        .flat_map(|sessions| sessions.iter())
+        .flat_map(|edit| edit.frames.values())
+        .collect();
+    assert_eq!(delivered.len(), 12);
     let held: Vec<_> = state
         .advertised
         .iter()
-        .chain(&state.delivered)
+        .chain(delivered)
         .cloned()
         .chain(pins.iter().map(|key| hub.get(*key).unwrap()))
         .chain([
@@ -373,6 +389,128 @@ fn bench_frame_retention() {
         println!(
             "frame_retention shared={shared} n=3 slots=4+12+12+1+1+1 bytes(median/max)={}/{} after_disconnect=0",
             sizes[1], sizes[2]
+        );
+    }
+}
+
+// 只统计预览和编辑持有点。逐帧核对实际槽位，原图指针和像素地址分别去重。
+fn scenario_retention(scene: &str) -> (usize, usize, usize, usize, usize, usize, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = GatewayOptions::new(dir.path(), dir.path());
+    options.live_preview = true;
+    options.ocr = Some(Arc::new(vision_ops::ocr::MockOcrEngine::fixed("", 1.0)));
+    let gateway = CoreGateway::new(options).unwrap();
+    let hub = &gateway.frames;
+    let generation = hub.generation();
+    gateway.set_opening_video_for_test(None);
+    let edit = matches!(scene, "ocr" | "label");
+    let session = edit.then(|| gateway.begin_frame_edit("main", generation).unwrap());
+    let mut references = Vec::new();
+    let mut peak = 0;
+    let sample = |count: u64| {
+        let state = gateway.devices.state.lock().unwrap();
+        let pins: Vec<_> = (1..=count)
+            .filter_map(|frame_id| {
+                hub.get(FrameKey {
+                    video_generation: generation,
+                    frame_id,
+                })
+                .ok()
+            })
+            .collect();
+        let mut frames = HashSet::new();
+        let mut pixels = HashSet::new();
+        let mut bytes = 0;
+        let delivered: Vec<_> = state
+            .edits
+            .values()
+            .flat_map(|sessions| sessions.iter())
+            .flat_map(|edit| edit.frames.values())
+            .collect();
+        let live = delivered.len();
+        for raw in state.advertised.iter().chain(delivered).chain(&pins) {
+            frames.insert(Arc::as_ptr(raw));
+            if pixels.insert(raw.bytes.as_ptr()) {
+                bytes += raw.bytes.len();
+            }
+        }
+        assert_eq!(frames.len(), pixels.len());
+        let latest = hub.latest(generation).unwrap();
+        (
+            state.advertised.len(),
+            live,
+            pins.len(),
+            frames.len(),
+            bytes,
+            usize::from(pixels.contains(&latest.bytes.as_ptr())),
+        )
+    };
+    for seq in 1..=24 {
+        let raw = frame(generation, seq);
+        references.push(Arc::downgrade(&raw));
+        {
+            let _transition = gateway.devices.transition.lock().unwrap();
+            hub.publish(raw.clone()).unwrap();
+            // 每四次交付一次公告，独立于主机编码和调度耗时。
+            gateway.devices.state.lock().unwrap().last_emit =
+                (seq % 4 != 0).then(|| Instant::now() + Duration::from_secs(2));
+            gateway.sync_devices_locked();
+            if scene == "automation" {
+                assert!(Arc::ptr_eq(&hub.latest(generation).unwrap(), &raw));
+            }
+            if let Some(id) = session {
+                // 先连续绘制，随后长拖动定格在 13，上一张响应仍可能成为候选。
+                let keep = [(seq - 1).min(13), seq - 1];
+                gateway
+                    .confirm_frame_edit("main", generation, id, seq, &keep)
+                    .unwrap();
+                gateway.retain_live_frame("main", id, seq, raw).unwrap();
+            }
+        }
+        // 前 13 帧连续编辑，其后手势停在第 13 帧。眼睛编辑在第 13 帧重拍。
+        if edit && seq <= 13 {
+            gateway.lookup_frame(Some(seq), None).unwrap();
+        }
+        if scene == "eye" && matches!(seq, 1 | 13) {
+            gateway
+                .request("devices.captureSnapshot", json!({}))
+                .unwrap();
+        }
+        peak = peak.max(sample(seq).4);
+    }
+    let (events, live, pins, unique, bytes, overlap) = sample(24);
+    if let Some(id) = session {
+        gateway.end_frame_edit("main", id);
+    }
+    if scene == "eye" {
+        gateway
+            .request("devices.releaseSnapshot", json!({}))
+            .unwrap();
+    }
+    let exit = sample(24).3;
+    assert_eq!(events, 0);
+    assert_eq!(live, if edit { 3 } else { 0 });
+    assert_eq!(pins, usize::from(scene == "eye"));
+    assert_eq!(exit, 0);
+    gateway
+        .request("devices.disconnectVideo", json!({}))
+        .unwrap();
+    assert!(references.iter().all(|raw| raw.upgrade().is_none()));
+    gateway.shutdown_drain().unwrap();
+    assert_eq!(peak, bytes);
+    (events, live, pins, unique, bytes, overlap, exit)
+}
+
+#[test]
+#[ignore = "1080p 六种场景，按原帧与像素地址去重并检查退出和断开"]
+fn bench_frame_retention_scenarios() {
+    for scene in ["monitor", "automation", "preview", "ocr", "label", "eye"] {
+        let mut samples: [_; 3] = std::array::from_fn(|_| scenario_retention(scene));
+        samples.sort_unstable();
+        let (events, live, pins, unique, bytes, overlap, exit) = samples[1];
+        assert_eq!(samples[0], samples[2]);
+        println!(
+            "retention {scene} n=3 slots={events}+{live}+{pins} unique={unique} bytes(median=max=peak)={bytes} hub_overlap={overlap} exit={exit} disconnect=0"
         );
     }
 }
