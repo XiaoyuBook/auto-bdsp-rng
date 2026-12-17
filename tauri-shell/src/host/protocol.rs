@@ -23,8 +23,8 @@ use tauri::{
     http::{Method, Request, Response, StatusCode, Uri, header},
 };
 use video_hub::{
-    CaptureStatus, FrameHub, FrameKey, LatestFrameHub, PinnedFrames, PixelFormat,
-    PreviewSubscription, RawFrame, VideoCapture, VideoError,
+    CaptureStatus, DEFAULT_PREVIEW_MAX_EDGE, FrameHub, FrameKey, LatestFrameHub, PinnedFrames,
+    PixelFormat, PreviewSubscription, RawFrame, VideoCapture, VideoError, parse_preview_max_edge,
 };
 use vision_ops::pixel::{self, ImageView, Plane, RgbaImage};
 
@@ -182,8 +182,10 @@ impl ProtocolState {
         if request.method() != Method::GET {
             return Err(ProtocolError::Method);
         }
-        match Route::parse(request.uri()).ok_or(ProtocolError::Route)? {
-            Route::Live(generation, after, edit) => self.live(window, generation, after, edit),
+        match Route::parse(request.uri())? {
+            Route::Live(generation, after, edit, max_edge) => {
+                self.live(window, generation, after, edit, max_edge)
+            }
             Route::Frame(key) => {
                 self.require_current(key.video_generation)?;
                 let frame = match &self.source {
@@ -252,6 +254,7 @@ impl ProtocolState {
         generation: u64,
         after: Option<u64>,
         edit: Option<EditRequest>,
+        max_edge: u32,
     ) -> Result<Response<Vec<u8>>, ProtocolError> {
         // SPEC-27：监看请求可能在切入编辑后才到达，只有匹配会话的新请求可以裁剪清单。
         let editor = match (&self.source, &edit) {
@@ -281,7 +284,10 @@ impl ProtocolState {
             }
             #[cfg(test)]
             LIVE_SUBSCRIPTIONS.set(LIVE_SUBSCRIPTIONS.get() + 1);
-            (capture.subscribe_preview(), raw.frame_seq)
+            (
+                capture.subscribe_preview_with_max_edge(max_edge),
+                raw.frame_seq,
+            )
         };
         // 其他窗口可能已取得同帧，也可能正在编码。请求只等待一份共享结果。
         #[cfg(test)]
@@ -422,40 +428,55 @@ struct EditRequest {
 }
 
 enum Route<'a> {
-    Live(u64, Option<u64>, Option<EditRequest>),
+    Live(u64, Option<u64>, Option<EditRequest>, u32),
     Frame(FrameKey),
     Pinned(FrameKey),
     Draft(u64, &'a str),
 }
 
 impl<'a> Route<'a> {
-    fn parse(uri: &'a Uri) -> Option<Self> {
-        let authority = uri.authority()?.as_str();
-        let mut parts = uri.path().strip_prefix('/')?.split('/');
-        let route = match uri.scheme_str()? {
+    fn parse(uri: &'a Uri) -> Result<Self, ProtocolError> {
+        let authority = uri.authority().ok_or(ProtocolError::Route)?.as_str();
+        let mut parts = uri
+            .path()
+            .strip_prefix('/')
+            .ok_or(ProtocolError::Route)?
+            .split('/');
+        let route = match uri.scheme_str().ok_or(ProtocolError::Route)? {
             "http" | "https" if authority.eq_ignore_ascii_case(WINDOWS_AUTHORITY) => {
-                parts.next()?
+                parts.next().ok_or(ProtocolError::Route)?
             }
-            SCHEME if authority.eq_ignore_ascii_case("localhost") => parts.next()?,
+            SCHEME if authority.eq_ignore_ascii_case("localhost") => {
+                parts.next().ok_or(ProtocolError::Route)?
+            }
             SCHEME if matches!(authority, "live" | "frame" | "pinned" | "draft") => authority,
-            _ => return None,
+            _ => return Err(ProtocolError::Route),
         };
-        let name = parts.next()?;
+        let name = parts.next().ok_or(ProtocolError::Route)?;
         let parsed = match route {
             "live" => {
+                let generation = decimal_id(name).ok_or(ProtocolError::Route)?;
+                if parts.next().is_some() {
+                    return Err(ProtocolError::Route);
+                }
                 let mut after = None;
                 let mut session = None;
                 let mut request = None;
                 let mut keep = None;
-                // 保留已有的缓存破坏参数等未知查询项。游标只接受单个十进制 u64。
+                let mut max_edge = None;
+                // 保留已有的缓存破坏参数等未知查询项。游标只接受单个十进制 u64，maxEdge 只接受约定档位。
                 for pair in uri.query().unwrap_or_default().split('&') {
                     let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
                     match key {
                         "after" if after.is_none() && value.bytes().all(|b| b.is_ascii_digit()) => {
-                            after = Some(value.parse().ok()?);
+                            after = Some(value.parse().map_err(|_| ProtocolError::Route)?);
                         }
-                        "sessionId" if session.is_none() => session = Some(decimal_id(value)?),
-                        "requestId" if request.is_none() => request = Some(decimal_id(value)?),
+                        "sessionId" if session.is_none() => {
+                            session = Some(decimal_id(value).ok_or(ProtocolError::Route)?);
+                        }
+                        "requestId" if request.is_none() => {
+                            request = Some(decimal_id(value).ok_or(ProtocolError::Route)?);
+                        }
                         "keep" if keep.is_none() => {
                             keep = Some(if value.is_empty() {
                                 Vec::new()
@@ -463,10 +484,21 @@ impl<'a> Route<'a> {
                                 value
                                     .split(',')
                                     .map(decimal_id)
-                                    .collect::<Option<Vec<_>>>()?
+                                    .collect::<Option<Vec<_>>>()
+                                    .ok_or(ProtocolError::Route)?
                             });
                         }
-                        "after" | "sessionId" | "requestId" | "keep" => return None,
+                        "maxEdge" if max_edge.is_none() => {
+                            let parsed = decimal_id(value)
+                                .and_then(|n| u32::try_from(n).ok())
+                                .and_then(parse_preview_max_edge)
+                                .ok_or(ProtocolError::InvalidParam)?;
+                            max_edge = Some(parsed);
+                        }
+                        "maxEdge" => return Err(ProtocolError::InvalidParam),
+                        "after" | "sessionId" | "requestId" | "keep" => {
+                            return Err(ProtocolError::Route);
+                        }
                         _ => {}
                     }
                 }
@@ -477,15 +509,21 @@ impl<'a> Route<'a> {
                         request,
                         keep,
                     }),
-                    _ => return None,
+                    _ => return Err(ProtocolError::Route),
                 };
-                Self::Live(decimal_id(name)?, after, edit)
+                return Ok(Self::Live(
+                    generation,
+                    after,
+                    edit,
+                    max_edge.unwrap_or(DEFAULT_PREVIEW_MAX_EDGE),
+                ));
             }
-            "draft" => Self::Draft(decimal_id(name)?, name),
+            "draft" => Self::Draft(decimal_id(name).ok_or(ProtocolError::Route)?, name),
             "frame" | "pinned" => {
                 let key = FrameKey {
-                    video_generation: decimal_id(name)?,
-                    frame_id: decimal_id(parts.next()?)?,
+                    video_generation: decimal_id(name).ok_or(ProtocolError::Route)?,
+                    frame_id: decimal_id(parts.next().ok_or(ProtocolError::Route)?)
+                        .ok_or(ProtocolError::Route)?,
                 };
                 if route == "frame" {
                     Self::Frame(key)
@@ -493,9 +531,13 @@ impl<'a> Route<'a> {
                     Self::Pinned(key)
                 }
             }
-            _ => return None,
+            _ => return Err(ProtocolError::Route),
         };
-        parts.next().is_none().then_some(parsed)
+        parts
+            .next()
+            .is_none()
+            .then_some(parsed)
+            .ok_or(ProtocolError::Route)
     }
 }
 
@@ -538,6 +580,7 @@ fn rgba(frame: &RawFrame) -> Result<RgbaImage, ProtocolError> {
 #[derive(Clone, Copy)]
 enum ProtocolError {
     Method,
+    InvalidParam,
     Route,
     Expired,
     NoFrames,
@@ -550,6 +593,7 @@ impl ProtocolError {
     fn response(self) -> Response<Vec<u8>> {
         let (status, code) = match self {
             Self::Method => (StatusCode::METHOD_NOT_ALLOWED, "METHOD_NOT_ALLOWED"),
+            Self::InvalidParam => (StatusCode::BAD_REQUEST, "INVALID_PREVIEW_PARAM"),
             Self::Route => (StatusCode::NOT_FOUND, "UNKNOWN_PREVIEW_ROUTE"),
             Self::Expired => (StatusCode::CONFLICT, "FRAME_EXPIRED"),
             Self::NoFrames => (StatusCode::SERVICE_UNAVAILABLE, "NO_FRAMES"),
@@ -1118,6 +1162,99 @@ mod tests {
             .request("config.previewRoi", json!({"clear": true}))
             .unwrap();
         assert_expired(get(&state, url));
+        gateway.shutdown_drain().unwrap();
+    }
+
+    #[test]
+    fn live_max_edge_validates_tiers_and_matches_default_1280_bytes() {
+        use video_hub::{
+            CaptureSource,
+            synthetic::{Fault, SyntheticSource},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = live_gateway(&dir);
+        let state = ProtocolState::from_gateway(gateway.clone());
+        let hub = gateway.frame_hub();
+        let generation = hub.generation();
+        let base = format!("{PREVIEW_ORIGIN}/live/{generation}");
+
+        // 非法 maxEdge 返回 400 并沿用纯文本错误响应格式。
+        for invalid in [
+            "maxEdge=",
+            "maxEdge",
+            "maxEdge=0",
+            "maxEdge=0480",
+            "maxEdge=abc",
+            "maxEdge=-800",
+            "maxEdge=500",
+            "maxEdge=720",
+            "maxEdge=1080",
+            "maxEdge=1281",
+            "maxEdge=1920",
+            "maxEdge=18446744073709551616",
+            "maxEdge=800&maxEdge=1280",
+            "maxEdge=800&maxEdge=800",
+        ] {
+            let response = get(&state, &format!("{base}?{invalid}"));
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{invalid}");
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "text/plain; charset=utf-8"
+            );
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(response.body(), b"INVALID_PREVIEW_PARAM");
+        }
+
+        fn jpeg_dimensions(bytes: &[u8]) -> (u32, u32) {
+            assert!(bytes.starts_with(&[0xff, 0xd8]));
+            let mut i = 2;
+            while i + 9 < bytes.len() {
+                while i < bytes.len() && bytes[i] != 0xff {
+                    i += 1;
+                }
+                while i < bytes.len() && bytes[i] == 0xff {
+                    i += 1;
+                }
+                let marker = bytes[i];
+                i += 1;
+                if matches!(marker, 0xc0 | 0xc1 | 0xc2) {
+                    let height = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]);
+                    let width = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]);
+                    return (u32::from(width), u32::from(height));
+                }
+                let len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+                i += len;
+            }
+            panic!("JPEG 缺少 SOF 尺寸段");
+        }
+
+        let mut source =
+            SyntheticSource::color_bars("bars", generation, 1920, 1080, 30, Fault::None).unwrap();
+        let f1 = source.next_frame(1_000).unwrap();
+        hub.publish(f1.clone()).unwrap();
+
+        // 缺省 maxEdge 等于 1280，且字节与显式 maxEdge=1280 完全一致。
+        let default_resp = get(&state, &base);
+        let explicit_1280 = get(&state, &format!("{base}?maxEdge=1280"));
+        assert_frame(&default_resp, "image/jpeg", &f1);
+        assert_frame(&explicit_1280, "image/jpeg", &f1);
+        assert_eq!(default_resp.body(), explicit_1280.body());
+        assert_eq!(default_resp.headers()["x-source-width"], "1920");
+        assert_eq!(default_resp.headers()["x-source-height"], "1080");
+        assert_eq!(jpeg_dimensions(default_resp.body()), (1280, 720));
+
+        // 单独请求 maxEdge=800 时按 800×450 编码，响应头仍保留原图 1920×1080。
+        let mut f2 = (*source.next_frame(1_000).unwrap()).clone();
+        f2.frame_id = 2;
+        f2.frame_seq = 2;
+        let f2 = Arc::new(f2);
+        hub.publish(f2.clone()).unwrap();
+        let resp_800 = get(&state, &format!("{base}?maxEdge=800"));
+        assert_frame(&resp_800, "image/jpeg", &f2);
+        assert_eq!(resp_800.headers()["x-source-width"], "1920");
+        assert_eq!(resp_800.headers()["x-source-height"], "1080");
+        assert_eq!(jpeg_dimensions(resp_800.body()), (800, 450));
         gateway.shutdown_drain().unwrap();
     }
 }

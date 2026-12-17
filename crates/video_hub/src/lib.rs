@@ -25,6 +25,7 @@ pub use hub::{
     CaptureStatus, FrameWake, JpegFrame, LatestFrameHub, PreviewSubscription, PublishGuard,
     RawSubscription, VideoCapture,
 };
+pub use pixels::{DEFAULT_PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE_TIERS, parse_preview_max_edge};
 pub use worker::CaptureCancellation;
 
 /// Windows 采集设备。`id` 为稳定设备路径，`name` 供界面显示。

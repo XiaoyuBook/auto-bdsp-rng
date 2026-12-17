@@ -200,41 +200,84 @@ impl PreviewBuffer {
     }
 }
 
-/// 返回实时 JPEG 的像素尺寸。原图以等比例缩至最长边 1280，小图保持源尺寸。
-pub(crate) fn preview_size(width: u32, height: u32) -> (u32, u32) {
-    const MAX: u32 = 1280;
+/// 实时预览 JPEG 支持的最长边像素档位（升序）。
+pub const PREVIEW_MAX_EDGE_TIERS: [u32; 5] = [480, 640, 800, 960, 1280];
+
+/// 实时预览 JPEG 默认最长边像素档位。
+pub const DEFAULT_PREVIEW_MAX_EDGE: u32 = 1280;
+
+/// 校验预览最长边档位。仅接受 `PREVIEW_MAX_EDGE_TIERS` 中的值，其余返回 `None`。
+pub const fn parse_preview_max_edge(value: u32) -> Option<u32> {
+    match value {
+        480 | 640 | 800 | 960 | 1280 => Some(value),
+        _ => None,
+    }
+}
+
+/// 将请求的最长边映射到档位索引。`0` 或超过默认上限按默认档位，其余向上取到最近档位。
+pub(crate) fn preview_tier_index(max_edge: u32) -> usize {
+    if max_edge == 0 || max_edge > DEFAULT_PREVIEW_MAX_EDGE {
+        return PREVIEW_MAX_EDGE_TIERS.len() - 1;
+    }
+    PREVIEW_MAX_EDGE_TIERS
+        .iter()
+        .position(|&tier| max_edge <= tier)
+        .unwrap_or(PREVIEW_MAX_EDGE_TIERS.len() - 1)
+}
+
+/// 按指定最长边像素上限返回实时 JPEG 的像素尺寸。原图以等比例缩至最长边 `max_edge`，小图保持源尺寸。
+pub(crate) fn preview_size_for(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    let max_edge = max_edge.max(1);
     let longest = width.max(height);
-    if longest <= MAX {
+    if longest <= max_edge {
         return (width, height);
     }
     let scale = |side| {
-        ((u64::from(side) * u64::from(MAX) + u64::from(longest / 2)) / u64::from(longest)).max(1)
-            as u32
+        ((u64::from(side) * u64::from(max_edge) + u64::from(longest / 2)) / u64::from(longest))
+            .max(1) as u32
     };
     (scale(width), scale(height))
 }
 
-/// 按预览尺寸编码共享帧。`quality` 为 1–100；布局错误或编码失败时丢弃本次预览。
+/// 返回默认 1280 档位下实时 JPEG 的像素尺寸。原图以等比例缩至最长边 1280，小图保持源尺寸。
+#[cfg(test)]
+pub(crate) fn preview_size(width: u32, height: u32) -> (u32, u32) {
+    preview_size_for(width, height, DEFAULT_PREVIEW_MAX_EDGE)
+}
+
+/// 按指定最长边档位编码共享帧，返回 `(bytes, width, height)`。`quality` 为 1–100；布局错误或编码失败时丢弃本次预览。
+pub(crate) fn preview_jpeg_sized(
+    frame: &RawFrame,
+    max_edge: u32,
+    quality: u8,
+    buffer: &mut PreviewBuffer,
+) -> Result<(Arc<[u8]>, u32, u32), VideoError> {
+    frame.validate_layout()?;
+    let (width, height) = preview_size_for(frame.width, frame.height, max_edge);
+    #[cfg(windows)]
+    if let Ok(bytes) = wic::encode(frame, width, height, quality, || {
+        buffer.rgb_at_size(frame, width, height)
+    }) {
+        return Ok((bytes, width, height));
+    }
+    // 未安装 Windows 编码组件的环境沿用跨平台实现，仍满足预览尺寸约定。
+    let bytes = portable_jpeg(
+        buffer.rgb_at_size(frame, width, height)?,
+        width,
+        height,
+        quality,
+    )?;
+    Ok((bytes, width, height))
+}
+
+/// 按默认 1280 档位编码共享帧。`quality` 为 1–100；布局错误或编码失败时丢弃本次预览。
+#[cfg(test)]
 pub(crate) fn preview_jpeg(
     frame: &RawFrame,
     quality: u8,
     buffer: &mut PreviewBuffer,
 ) -> Result<Arc<[u8]>, VideoError> {
-    frame.validate_layout()?;
-    let (width, height) = preview_size(frame.width, frame.height);
-    #[cfg(windows)]
-    if let Ok(bytes) = wic::encode(frame, width, height, quality, || {
-        buffer.rgb_at_size(frame, width, height)
-    }) {
-        return Ok(bytes);
-    }
-    // 未安装 Windows 编码组件的环境沿用跨平台实现，仍满足预览尺寸约定。
-    portable_jpeg(
-        buffer.rgb_at_size(frame, width, height)?,
-        width,
-        height,
-        quality,
-    )
+    preview_jpeg_sized(frame, DEFAULT_PREVIEW_MAX_EDGE, quality, buffer).map(|(bytes, _, _)| bytes)
 }
 
 fn portable_jpeg(
@@ -472,6 +515,23 @@ mod tests {
             measure(format, "WIC preview", || {
                 Ok(wic::encode(&frame, w, h, 80, || buffer.rgb_at_size(&frame, w, h))?.len())
             });
+            for max_edge in [960_u32, 800] {
+                let (tw, th) = preview_size_for(frame.width, frame.height, max_edge);
+                let img_label = format!("image preview {max_edge}");
+                measure(format, &img_label, || {
+                    Ok(portable_jpeg(buffer.rgb_at_size(&frame, tw, th)?, tw, th, 80)?.len())
+                });
+                #[cfg(windows)]
+                {
+                    let wic_label = format!("WIC preview {max_edge}");
+                    measure(format, &wic_label, || {
+                        Ok(
+                            wic::encode(&frame, tw, th, 80, || buffer.rgb_at_size(&frame, tw, th))?
+                                .len(),
+                        )
+                    });
+                }
+            }
         }
     }
 

@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { editSession, liveFrameIdentity, pollVisiblePreview, startLivePreview } from './live-preview';
+import { editSession, liveFrameIdentity, pollVisiblePreview, previewMaxEdgeForSize, startLivePreview } from './live-preview';
 import { frameIdentity } from '../lib/frames';
 import { connectBackend, getState, setState } from '../store';
 import type { Backend } from '../contract/types';
@@ -173,5 +173,104 @@ it('H1：等待空闲会话结束期间关闭，不再创建或结束幽灵会�
   } finally {
     stopBackend();
     setState(() => initial);
+  }
+});
+
+it('previewMaxEdgeForSize 按最长边与 DPR 向上取档，超过 1280 夹紧，无效尺寸返回 undefined', () => {
+  // 边界与向上取整
+  expect(previewMaxEdgeForSize(320, 180, 1)).toBe(480);
+  expect(previewMaxEdgeForSize(480, 270, 1)).toBe(480);
+  expect(previewMaxEdgeForSize(481, 270, 1)).toBe(640);
+  expect(previewMaxEdgeForSize(640, 360, 1)).toBe(640);
+  expect(previewMaxEdgeForSize(641, 360, 1)).toBe(800);
+  expect(previewMaxEdgeForSize(800, 450, 1)).toBe(800);
+  expect(previewMaxEdgeForSize(801, 450, 1)).toBe(960);
+  expect(previewMaxEdgeForSize(960, 540, 1)).toBe(960);
+  expect(previewMaxEdgeForSize(961, 540, 1)).toBe(1280);
+  expect(previewMaxEdgeForSize(1280, 720, 1)).toBe(1280);
+  // 竖屏取最长边
+  expect(previewMaxEdgeForSize(300, 700, 1)).toBe(800);
+  // DPR 缩放
+  expect(previewMaxEdgeForSize(640, 360, 1.25)).toBe(800);
+  expect(previewMaxEdgeForSize(640, 360, 1.5)).toBe(960);
+  expect(previewMaxEdgeForSize(400, 225, 1.5)).toBe(640);
+  // 超过 1280 夹紧
+  expect(previewMaxEdgeForSize(1920, 1080, 1)).toBe(1280);
+  expect(previewMaxEdgeForSize(900, 506, 2)).toBe(1280);
+  // 零或非法尺寸不返回档位
+  expect(previewMaxEdgeForSize(0, 360, 1)).toBeUndefined();
+  expect(previewMaxEdgeForSize(640, 0, 1)).toBeUndefined();
+  expect(previewMaxEdgeForSize(-100, 360, 1)).toBeUndefined();
+  expect(previewMaxEdgeForSize(Number.NaN, 360, 1)).toBeUndefined();
+  expect(previewMaxEdgeForSize(Number.POSITIVE_INFINITY, 360, 1)).toBeUndefined();
+});
+
+it('实时预览按画布尺寸与 DPR 附加 maxEdge，编辑页与无画布尺寸时不带该参数', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const initial = getState();
+  const source = {
+    status: 'connected' as const,
+    sourceId: '7',
+    sourceWidth: 1920,
+    sourceHeight: 1080,
+    previewUrl: 'http://bdsp-preview.localhost/live/7',
+  };
+  const request = vi.fn(async (command: string) => {
+    if (command === 'devices.beginFrameEdit') return { sessionId: '3' };
+    return;
+  });
+  const stopBackend = connectBackend({ request, subscribe: () => () => {} } as Backend);
+  const fetchFrame = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }));
+  vi.stubGlobal('fetch', fetchFrame);
+  let rect: { width: number; height: number } | null = { width: 500, height: 281 };
+  const doc = Object.assign(new EventTarget(), {
+    hidden: false,
+    querySelector: vi.fn(() => (rect ? { getBoundingClientRect: () => rect } : null)),
+  });
+  vi.stubGlobal('document', doc);
+  vi.stubGlobal('window', Object.assign(Object.create(globalThis), { devicePixelRatio: 1.5 }));
+  try {
+    setState(s => ({ ...s, connected: true, devices: { ...s.devices, video: source }, frame: null }));
+
+    // 监看栏：500 * 1.5 = 750 -> 800
+    const stopMonitor = startLivePreview('monitor', source);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(new URL(String(fetchFrame.mock.lastCall![0])).searchParams.get('maxEdge')).toBe('800');
+    stopMonitor?.();
+
+    // 独立预览：900 * 1.5 = 1350 -> 夹紧 1280
+    rect = { width: 900, height: 506 };
+    const stopPreview = startLivePreview('preview', source);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(new URL(String(fetchFrame.mock.lastCall![0])).searchParams.get('maxEdge')).toBe('1280');
+    stopPreview?.();
+
+    // 无画布或尺寸为 0 时不带 maxEdge
+    for (const empty of [null, { width: 0, height: 0 }]) {
+      rect = empty;
+      const stopEmpty = startLivePreview('preview', source);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(new URL(String(fetchFrame.mock.lastCall![0])).searchParams.has('maxEdge')).toBe(false);
+      stopEmpty?.();
+    }
+
+    // 编辑页（ocr / label）即使画布较小也不带 maxEdge
+    rect = { width: 400, height: 225 };
+    for (const page of ['ocr', 'label'] as const) {
+      const callsBefore = fetchFrame.mock.calls.length;
+      const stopEdit = startLivePreview(page, source);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchFrame.mock.calls.length).toBe(callsBefore + 1);
+      const url = new URL(String(fetchFrame.mock.lastCall![0]));
+      expect(url.searchParams.has('maxEdge')).toBe(false);
+      expect(url.searchParams.get('sessionId')).toBe('3');
+      stopEdit?.();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+  } finally {
+    stopBackend();
+    setState(() => initial);
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
   }
 });

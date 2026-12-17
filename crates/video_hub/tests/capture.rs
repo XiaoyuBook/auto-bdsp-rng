@@ -321,3 +321,61 @@ fn explicit_release_allows_static_recapture_but_eviction_is_final() {
         );
     }
 }
+
+#[test]
+fn preview_max_edge_uses_highest_active_tier_and_shares_identical_bytes() {
+    for valid in video_hub::PREVIEW_MAX_EDGE_TIERS {
+        assert_eq!(video_hub::parse_preview_max_edge(valid), Some(valid));
+    }
+    for invalid in [0, 1, 479, 481, 720, 1080, 1281, 1920, u32::MAX] {
+        assert_eq!(video_hub::parse_preview_max_edge(invalid), None);
+    }
+
+    let capture = VideoCapture::new(NonZeroUsize::new(2).unwrap(), 240, 80).unwrap();
+    let hub = capture.hub();
+    let generation = hub.generation();
+    let mut source =
+        SyntheticSource::color_bars("hd", generation, 1920, 1080, 30, Fault::None).unwrap();
+    let publish_next = |source: &mut SyntheticSource, seq: u64| {
+        let mut frame = (*source.next_frame(100).unwrap()).clone();
+        frame.frame_id = seq;
+        frame.frame_seq = seq;
+        hub.publish(Arc::new(frame)).unwrap();
+    };
+
+    // 同时存在 800 和 1280 两个订阅时，共享编码按 1280 档位输出，同帧字节逐位一致。
+    let sub_800 = capture.subscribe_preview_with_max_edge(800);
+    let sub_1280 = capture.subscribe_preview_with_max_edge(1280);
+    publish_next(&mut source, 1);
+    let frame_a = sub_800
+        .wait_at_least(1, Duration::from_secs(4))
+        .unwrap()
+        .expect("800 订阅应收到首帧");
+    let frame_b = sub_1280
+        .wait_at_least(1, Duration::from_secs(4))
+        .unwrap()
+        .expect("1280 订阅应收到首帧");
+    assert_eq!((frame_a.width, frame_a.height), (1280, 720));
+    assert_eq!((frame_b.width, frame_b.height), (1280, 720));
+    assert_eq!(frame_a.bytes.as_ref(), frame_b.bytes.as_ref());
+    let decoded = image::load_from_memory(&frame_a.bytes).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (1280, 720));
+
+    // 释放 1280 订阅、仅剩 800 订阅时，下一帧按 800 档位编码；两个 800 订阅同帧字节逐位一致。
+    drop(sub_1280);
+    let sub_800_peer = capture.subscribe_preview_with_max_edge(800);
+    publish_next(&mut source, 2);
+    let f2_a = sub_800
+        .wait_at_least(2, Duration::from_secs(4))
+        .unwrap()
+        .expect("800 订阅应收到第二帧");
+    let f2_b = sub_800_peer
+        .wait_at_least(2, Duration::from_secs(4))
+        .unwrap()
+        .expect("同档位另一订阅应收到第二帧");
+    assert_eq!((f2_a.width, f2_a.height), (800, 450));
+    assert_eq!((f2_b.width, f2_b.height), (800, 450));
+    assert_eq!(f2_a.bytes.as_ref(), f2_b.bytes.as_ref());
+    let decoded = image::load_from_memory(&f2_a.bytes).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (800, 450));
+}

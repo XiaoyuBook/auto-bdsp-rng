@@ -56,6 +56,42 @@ export function pollVisiblePreview(read: (signal: AbortSignal) => Promise<'ready
 
 type PreviewSurface = 'ocr' | 'label' | 'monitor' | 'preview' | null;
 
+/** 实时预览支持的 JPEG 最长边档位（像素，升序），与后端 video_hub 一致。 */
+export const PREVIEW_MAX_EDGE_TIERS = [480, 640, 800, 960, 1280] as const;
+export type PreviewMaxEdge = (typeof PREVIEW_MAX_EDGE_TIERS)[number];
+
+/** 将画布 CSS 尺寸乘以设备像素比后的最长边向上取整到固定档位，超过 1280 按 1280；无效尺寸返回 undefined。 */
+export function previewMaxEdgeForSize(
+  width: number,
+  height: number,
+  dpr = typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+    ? window.devicePixelRatio
+    : 1,
+): PreviewMaxEdge | undefined {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return undefined;
+  const scale = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  const edge = Math.max(width, height) * scale;
+  for (const tier of PREVIEW_MAX_EDGE_TIERS) {
+    if (edge <= tier) return tier;
+  }
+  return PREVIEW_MAX_EDGE_TIERS[PREVIEW_MAX_EDGE_TIERS.length - 1];
+}
+
+/** 读取当前非编辑实时预览容器的 CSS 尺寸，无法获取或尺寸为 0 时返回 undefined。 */
+export function measurePreviewSurface(surface: PreviewSurface): { width: number; height: number } | undefined {
+  if (surface !== 'monitor' && surface !== 'preview') return undefined;
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return undefined;
+  const el = surface === 'monitor'
+    ? (document.querySelector('.mon-video .stage') ?? document.querySelector('.mon-video'))
+    : document.querySelector('.stage');
+  if (!el || typeof el.getBoundingClientRect !== 'function') return undefined;
+  const rect = el.getBoundingClientRect();
+  if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width <= 0 || rect.height <= 0) {
+    return undefined;
+  }
+  return { width: rect.width, height: rect.height };
+}
+
 /** 主窗口同一时刻只有一个实时画布，切换编辑页也需要重新取得受保护的首帧。 */
 export function mainPreviewSurface(page: Page, monitorOpen: boolean): PreviewSurface {
   if (page === 'ocr' || page === 'label') return page;
@@ -157,7 +193,13 @@ export function startLivePreview(surface: PreviewSurface, video: VideoState) {
       ? current.frameSequence : undefined;
     const url = new URL(previewUrl);
     if (after !== undefined) url.searchParams.set('after', after);
-    if (edit) await edit.prepare(url);
+    if (edit) {
+      await edit.prepare(url);
+    } else {
+      const size = measurePreviewSurface(surface);
+      const maxEdge = size ? previewMaxEdgeForSize(size.width, size.height) : undefined;
+      if (maxEdge !== undefined) url.searchParams.set('maxEdge', String(maxEdge));
+    }
     if (expired()) { clear(); return 'expired'; }
     const response = await fetch(url, { signal });
     if (expired() || response.status === 409) { clear(); return 'expired'; }

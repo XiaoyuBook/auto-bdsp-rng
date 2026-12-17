@@ -431,9 +431,16 @@ impl CoreGateway {
     pub fn video_capture(&self) -> Arc<Mutex<VideoCapture>> {
         self.video.clone()
     }
-    /// 获取当前代的预览 JPEG 订阅。丢弃订阅后停止为该订阅编码。
+    /// 获取当前代的预览 JPEG 订阅（默认最长边 1280 像素）。丢弃订阅后停止为该订阅编码。
     pub fn preview_reader(&self) -> PreviewSubscription {
         self.video.lock().unwrap().subscribe_preview()
+    }
+    /// 按指定最长边像素档位获取当前代的预览 JPEG 订阅。丢弃订阅后停止为该订阅编码。
+    pub fn preview_reader_sized(&self, max_edge: u32) -> PreviewSubscription {
+        self.video
+            .lock()
+            .unwrap()
+            .subscribe_preview_with_max_edge(max_edge)
     }
     /// 按已发布的帧键读取预览原图。旧代或在短期缓存中找不到的帧返回 `FRAME_EXPIRED`。
     pub fn preview_frame(

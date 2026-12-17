@@ -17,7 +17,10 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use crate::{
     CaptureCancellation, CaptureSource, FrameHub, FrameKey, PinnedFrames, PublishHook, RawFrame,
     VideoError,
-    pixels::{PreviewBuffer, preview_jpeg, preview_size},
+    pixels::{
+        DEFAULT_PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE_TIERS, PreviewBuffer, preview_jpeg_sized,
+        preview_tier_index,
+    },
     worker::{Worker, join_until, spawn},
 };
 
@@ -540,8 +543,27 @@ pub struct JpegFrame {
 
 #[derive(Default)]
 struct PreviewReaders {
-    count: usize,
+    /// 按 `PREVIEW_MAX_EDGE_TIERS` 顺序记录各档位的在线读者数。
+    tier_counts: [usize; PREVIEW_MAX_EDGE_TIERS.len()],
     generation: u64,
+}
+
+impl PreviewReaders {
+    fn total(&self) -> usize {
+        self.tier_counts.iter().sum()
+    }
+
+    fn max_edge(&self) -> Option<u32> {
+        self.tier_counts
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, &count)| (count > 0).then_some(PREVIEW_MAX_EDGE_TIERS[index]))
+    }
+
+    fn clear(&mut self) {
+        self.tier_counts = [0; PREVIEW_MAX_EDGE_TIERS.len()];
+    }
 }
 
 struct Preview {
@@ -557,6 +579,7 @@ pub struct PreviewSubscription {
     hub: Arc<LatestFrameHub>,
     preview: Arc<Preview>,
     generation: u64,
+    max_edge: u32,
     seen: Option<u64>,
 }
 
@@ -627,7 +650,8 @@ impl Drop for PreviewSubscription {
             return;
         }
         // 保留本代最后一张 JPEG，供下个窗口或下一次单图请求复用。
-        readers.count -= 1;
+        let index = preview_tier_index(self.max_edge);
+        readers.tier_counts[index] -= 1;
     }
 }
 
@@ -639,7 +663,7 @@ fn encode_preview(hub: Weak<LatestFrameHub>, preview: Arc<Preview>, period: Dura
         let Some(hub) = hub.upgrade() else { break };
         let active = {
             let readers = preview.readers.lock().unwrap();
-            (readers.count > 0).then_some(readers.generation)
+            readers.max_edge().map(|_| readers.generation)
         };
         let Some(generation) = active.filter(|generation| *generation == hub.generation()) else {
             // 无订阅时释放采样缓冲并停止调度。下个读者负责唤醒线程。
@@ -656,22 +680,25 @@ fn encode_preview(hub: Weak<LatestFrameHub>, preview: Arc<Preview>, period: Dura
         if let Ok(frame) = hub.latest(generation)
             && seen != Some(frame.key())
         {
-            {
+            let Some(max_edge) = ({
                 let readers = preview.readers.lock().unwrap();
-                if readers.count == 0
-                    || readers.generation != generation
-                    || hub.generation() != generation
-                {
-                    continue;
+                if readers.generation != generation || hub.generation() != generation {
+                    None
+                } else {
+                    readers.max_edge().inspect(|_| {
+                        preview.attempts.fetch_add(1, Ordering::Relaxed);
+                    })
                 }
-                preview.attempts.fetch_add(1, Ordering::Relaxed);
-            }
+            }) else {
+                continue;
+            };
             seen = Some(frame.key());
             next_encode = Instant::now() + period;
-            if let Ok(bytes) = preview_jpeg(&frame, quality, &mut buffer) {
+            if let Ok((bytes, width, height)) =
+                preview_jpeg_sized(&frame, max_edge, quality, &mut buffer)
+            {
                 let readers = preview.readers.lock().unwrap();
                 if readers.generation == generation && hub.generation() == generation {
-                    let (width, height) = preview_size(frame.width, frame.height);
                     preview.latest.store(Some(Arc::new(JpegFrame {
                         key: frame.key(),
                         frame_seq: frame.frame_seq,
@@ -840,23 +867,31 @@ impl VideoCapture {
         Ok(generation)
     }
 
-    /// 订阅当前代的 JPEG。预览只保留一张图，慢读者会跳过旧图。
+    /// 订阅当前代的 JPEG（默认最长边 1280 像素）。预览只保留一张图，慢读者会跳过旧图。
     pub fn subscribe_preview(&self) -> PreviewSubscription {
+        self.subscribe_preview_with_max_edge(DEFAULT_PREVIEW_MAX_EDGE)
+    }
+
+    /// 按指定最长边像素档位订阅当前代的 JPEG。多读者共存时按当前在线最大档位共享编码。
+    pub fn subscribe_preview_with_max_edge(&self, max_edge: u32) -> PreviewSubscription {
+        let index = preview_tier_index(max_edge);
+        let tier = PREVIEW_MAX_EDGE_TIERS[index];
         let mut readers = self.preview.readers.lock().unwrap();
         let generation = self.hub.generation();
         if readers.generation != generation {
-            readers.count = 0;
+            readers.clear();
             readers.generation = generation;
             self.preview.ready.notify_all();
         }
-        if readers.count == 0 {
+        if readers.total() == 0 {
             self.preview_worker.thread().unpark();
         }
-        readers.count += 1;
+        readers.tier_counts[index] += 1;
         PreviewSubscription {
             hub: self.hub.clone(),
             preview: self.preview.clone(),
             generation,
+            max_edge: tier,
             seen: None,
         }
     }
@@ -875,7 +910,7 @@ impl VideoCapture {
             let generation = self.hub.advance_generation();
             {
                 let mut readers = self.preview.readers.lock().unwrap();
-                readers.count = 0;
+                readers.clear();
                 readers.generation = generation;
                 self.preview.latest.store(None);
                 self.preview.ready.notify_all();
