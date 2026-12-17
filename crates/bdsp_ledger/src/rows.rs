@@ -272,6 +272,7 @@ impl StackId {
 enum IdRef<'a> {
     Borrowed(&'a str),
     Stack(StackId),
+    Owned(String),
 }
 
 impl IdRef<'_> {
@@ -279,6 +280,7 @@ impl IdRef<'_> {
         match self {
             Self::Borrowed(s) => s,
             Self::Stack(stack) => stack.as_str(),
+            Self::Owned(s) => s.as_str(),
         }
     }
 }
@@ -800,11 +802,13 @@ impl ColumnStore for CandidateDataColumns {
     }
 }
 
-/// 候选的共享静态列与某次搜索快照的可达、锁定状态。
+/// 候选的共享静态列与某次搜索快照的可达、锁定状态，以及可选的反查增量追加列。
 #[derive(Debug, Default)]
 pub struct CandidateColumns {
     data: Arc<CandidateDataColumns>,
-    search: Option<SearchRowState>,
+    search: Option<Arc<SearchRowState>>,
+    /// 反查等增量追加的尾部行；保留原有静态列与搜索视图的共享引用，避免重建整表。
+    tail: Option<Arc<CandidateDataColumns>>,
 }
 
 #[derive(Debug)]
@@ -813,6 +817,8 @@ struct SearchRowState {
     locked: Option<usize>,
     replacement: Option<(usize, usize, Candidate)>,
     // SPEC-21: 同 Seed 的静态列可跨轮复用，页内 ID 和快照仍归属当前轮。
+    origin_round: u32,
+    round: u32,
     round_prefix: String,
     origin_prefix: String,
     snapshot_id: Box<str>,
@@ -824,6 +830,7 @@ impl CandidateColumns {
         Self {
             data: Arc::new(CandidateDataColumns::with_capacity(capacity)),
             search: None,
+            tail: None,
         }
     }
 
@@ -832,11 +839,13 @@ impl CandidateColumns {
         Self {
             data: Arc::new(CandidateDataColumns::from_rows(rows)),
             search: None,
+            tail: None,
         }
     }
 
     /// 发布前追加候选，保留物理顺序。
     pub fn push(&mut self, row: Candidate) {
+        debug_assert!(self.search.is_none() && self.tail.is_none());
         Arc::get_mut(&mut self.data)
             .expect("只能向未共享的候选列追加行")
             .push(row);
@@ -848,9 +857,46 @@ impl CandidateColumns {
         row: SearchCandidateRow<'_>,
         matched_groups: Option<impl IntoIterator<Item = u32>>,
     ) {
+        debug_assert!(self.search.is_none() && self.tail.is_none());
         Arc::get_mut(&mut self.data)
             .expect("只能向未共享的候选列追加行")
             .push_search_row(row, matched_groups);
+    }
+
+    /// SPEC-19/21: 复用已有静态列与搜索视图状态，仅将新增行写入尾部紧凑列。
+    /// 原有快照视图顺序、可达、锁定及替换状态完整保留，不触发前段大表物化或搬移。
+    pub fn append_rows(&self, rows: impl IntoIterator<Item = Candidate>) -> Self {
+        let mut iter = rows.into_iter();
+        let tail = match &self.tail {
+            None => {
+                let appended = CandidateDataColumns::from_rows(iter);
+                if appended.len() == 0 {
+                    None
+                } else {
+                    Some(Arc::new(appended))
+                }
+            }
+            Some(existing) => {
+                let Some(first) = iter.next() else {
+                    return Self {
+                        data: Arc::clone(&self.data),
+                        search: self.search.clone(),
+                        tail: self.tail.clone(),
+                    };
+                };
+                let mut merged = (**existing).clone();
+                merged.push(first);
+                for row in iter {
+                    merged.push(row);
+                }
+                Some(Arc::new(merged))
+            }
+        };
+        Self {
+            data: Arc::clone(&self.data),
+            search: self.search.clone(),
+            tail,
+        }
     }
 
     /// SPEC-07 / SPEC-21: 以每轮独立的状态发布共享静态列，既避免重建大表也保留历史快照。
@@ -864,23 +910,27 @@ impl CandidateColumns {
         scope: (u32, u32, &str),
     ) -> Self {
         debug_assert_eq!(self.data.len(), reachable.len());
+        debug_assert!(self.tail.is_none());
         Self {
             data: self.data.clone(),
-            search: Some(SearchRowState {
+            search: Some(Arc::new(SearchRowState {
                 reachable,
                 locked,
                 replacement,
+                origin_round: scope.0,
+                round: scope.1,
                 round_prefix: format!("{}:", scope.1),
                 origin_prefix: format!("{}:", scope.0),
                 snapshot_id: scope.2.into(),
-            }),
+            })),
+            tail: None,
         }
     }
 
     /// 根据快照行号定位静态列，或直接取入表的溢出候选。
     fn source(&self, index: usize) -> (usize, Option<&Candidate>) {
         let Some((removed, inserted, row)) =
-            self.search.as_ref().and_then(|s| s.replacement.as_ref())
+            self.search.as_deref().and_then(|s| s.replacement.as_ref())
         else {
             return (index, None);
         };
@@ -891,12 +941,41 @@ impl CandidateColumns {
         (index + usize::from(index >= *removed), None)
     }
 
-    fn id_ref(&self, index: usize) -> IdRef<'_> {
-        let (index, replacement) = self.source(index);
-        replacement.map_or_else(
-            || self.data.id_ref(index),
+    /// 返回与 `ColumnStore::row(index).id` 严格一致的可见候选标识。
+    fn effective_id_ref(&self, index: usize) -> IdRef<'_> {
+        let base_len = self.data.len();
+        if index >= base_len {
+            return self
+                .tail
+                .as_deref()
+                .expect("有效尾部行")
+                .id_ref(index - base_len);
+        }
+        let (base, replacement) = self.source(index);
+        let Some(state) = self.search.as_deref() else {
+            return self.data.id_ref(base);
+        };
+        if state.round == state.origin_round {
+            return replacement.map_or_else(
+                || self.data.id_ref(base),
+                |row| IdRef::Borrowed(row.id.as_ref()),
+            );
+        }
+        if replacement.is_none()
+            && let StoredId::Search { round, synced } = self.data.id[base]
+            && round == state.origin_round
+        {
+            return IdRef::Stack(StackId::search(state.round, self.data.adv[base], synced));
+        }
+        let raw = replacement.map_or_else(
+            || self.data.id_ref(base),
             |row| IdRef::Borrowed(row.id.as_ref()),
-        )
+        );
+        if let Some(suffix) = raw.as_str().strip_prefix(&state.origin_prefix) {
+            IdRef::Owned(format!("{}{suffix}", state.round_prefix))
+        } else {
+            raw
+        }
     }
 }
 
@@ -904,13 +983,21 @@ impl ColumnStore for CandidateColumns {
     type Row = Candidate;
 
     fn len(&self) -> usize {
-        self.data.len()
+        self.data.len() + self.tail.as_deref().map_or(0, ColumnStore::len)
     }
 
     fn row(&self, index: usize) -> Candidate {
+        let base_len = self.data.len();
+        if index >= base_len {
+            return self
+                .tail
+                .as_deref()
+                .expect("有效尾部行")
+                .row(index - base_len);
+        }
         let (base, replacement) = self.source(index);
         let mut row = replacement.cloned().unwrap_or_else(|| self.data.row(base));
-        if let Some(state) = &self.search {
+        if let Some(state) = self.search.as_deref() {
             if let Some(suffix) = row.id.strip_prefix(&state.origin_prefix) {
                 if state.round_prefix != state.origin_prefix {
                     row.id = format!("{}{suffix}", state.round_prefix).into();
@@ -952,52 +1039,56 @@ impl CandidateTable {
     /// 精确二分定位候选标识，找不到时返回 `None`。偏移从 0 开始。
     pub fn find_id(&self, id: &str) -> Option<usize> {
         // SPEC-07: ID 索引在按 ID 查询时才排序，避免发键前排序大表。
-        let columns = self.table.columns();
-        let stored_id;
-        let id = if let Some(state) = &columns.search {
-            let suffix = id.strip_prefix(&state.round_prefix)?;
-            if state.round_prefix == state.origin_prefix {
-                id
-            } else {
-                stored_id = format!("{}{suffix}", state.origin_prefix);
-                &stored_id
-            }
-        } else {
-            id
-        };
         let by_id = self.by_id.get_or_init(|| {
             self.table.sorted(&[SortKey {
                 direction: SortDirection::Ascending,
-                compare: |cols, a, b| cols.id_ref(a).as_str().cmp(cols.id_ref(b).as_str()),
+                compare: |cols, a, b| {
+                    cols.effective_id_ref(a)
+                        .as_str()
+                        .cmp(cols.effective_id_ref(b).as_str())
+                },
             }])
         });
-        let sorted = by_id.find_prefix(|cols, i| cols.id_ref(i).as_str().cmp(id))?;
+        let sorted = by_id.find_prefix(|cols, i| cols.effective_id_ref(i).as_str().cmp(id))?;
         by_id.physical_index(sorted)
     }
 
     /// 按可选快照和行标识定位。返回原始顺序下第一个匹配偏移。
     pub fn find_row(&self, snapshot_id: Option<&str>, row_id: &str) -> Option<usize> {
         let columns = self.table.columns();
-        if let Some(state) = &columns.search {
-            // SPEC-21: 行标识与当前轮候选 ID 相同，定位时核对当前快照。
-            return snapshot_id
-                .is_none_or(|id| id == state.snapshot_id.as_ref())
-                .then(|| self.find_id(row_id))
-                .flatten();
+        let base_len = columns.data.len();
+        if let Some(state) = columns.search.as_deref() {
+            // SPEC-21: 搜索段的行标识与当前轮候选 ID 相同，定位时核对当前快照；
+            // 若存在反查增量尾部，再按物理顺序检索尾部。
+            if snapshot_id.is_none_or(|id| id == state.snapshot_id.as_ref())
+                && let Some(found) = self.find_id(row_id)
+                && found < base_len
+            {
+                return Some(found);
+            }
+            if let Some(tail) = columns.tail.as_deref() {
+                for j in 0..tail.len() {
+                    if tail.row_id_eq(j, row_id)
+                        && snapshot_id
+                            .is_none_or(|expected| tail.snapshot_id_at(j) == Some(expected))
+                    {
+                        return Some(base_len + j);
+                    }
+                }
+            }
+            return None;
         }
         (0..columns.len()).find(|&i| {
-            let (index, replacement) = columns.source(i);
-            let row_matches = match replacement {
-                Some(row) => row.row_id.as_deref() == Some(row_id),
-                None => columns.data.row_id_eq(index, row_id),
-            };
-            if !row_matches {
-                return false;
+            if i >= base_len {
+                let tail = columns.tail.as_deref().expect("有效尾部行");
+                let j = i - base_len;
+                return tail.row_id_eq(j, row_id)
+                    && snapshot_id
+                        .is_none_or(|expected| tail.snapshot_id_at(j) == Some(expected));
             }
-            snapshot_id.is_none_or(|expected| match replacement {
-                Some(row) => row.snapshot_id.as_deref() == Some(expected),
-                None => columns.data.snapshot_id_at(index) == Some(expected),
-            })
+            columns.data.row_id_eq(i, row_id)
+                && snapshot_id
+                    .is_none_or(|expected| columns.data.snapshot_id_at(i) == Some(expected))
         })
     }
 }

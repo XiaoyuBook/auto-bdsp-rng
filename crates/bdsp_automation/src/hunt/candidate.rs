@@ -128,14 +128,14 @@ pub(super) fn candidate_row(
         .into_candidate(Some(row.matched_groups.iter().map(|&group| group as u32)))
 }
 
-// SPEC-19/21：按快照视图顺序保留原行及锁定标记。同 Adv 的反查行独立追加。
-// 两个分支均保留迭代器的精确长度，让每一列一次分配到位。
+// SPEC-19/21：复用已有静态列与搜索快照视图状态，仅将反查行增量追加到尾部，
+// 按原快照视图顺序保留原行、可达、锁定及替换状态，同 Adv 的反查行独立追加。
 pub(super) fn merge_reverse_rows(
     search: Option<&CandidateTable>,
     appended: impl ExactSizeIterator<Item = Candidate>,
 ) -> CandidateColumns {
     match search {
-        Some(search) => CandidateColumns::from_rows(search.table().rows().chain(appended)),
+        Some(search) => search.table().columns().append_rows(appended),
         None => CandidateColumns::from_rows(appended),
     }
 }
