@@ -882,3 +882,185 @@ fn spec07_and_21_chunked_parallel_columns_match_sequential_from_rows() {
         assert!(rows.iter().all(|row| row.matched_groups.is_empty()));
     }
 }
+
+#[test]
+fn prop_lazy_candidate_columns_match_legacy_serialization_and_lookup() {
+    use bdsp_ledger::{CandidateColumns, CandidateTable, Gender, Shiny};
+    use bdsp_rng::{
+        generator::StaticRow,
+        species::{CHARACTERISTICS, NATURES},
+    };
+
+    // 旧版 candidate_row 的逐字段 format! 参考实现，用于逐字节对照序列化与查询。
+    fn legacy_candidate_row(
+        row: &StaticRow,
+        round: u32,
+        snapshot: &str,
+        lead: Lead,
+        source: CandidateSource,
+        reachable: Option<bool>,
+        locked: bool,
+    ) -> Candidate {
+        let synced = matches!(lead, Lead::Synchronize(_));
+        let id = if synced {
+            format!("{round}:{}:sync", row.advances)
+        } else {
+            format!("{round}:{}", row.advances)
+        };
+        Candidate {
+            id: id.clone().into(),
+            row_id: Some(id.into()),
+            snapshot_id: Some(snapshot.into()),
+            source: Some(if synced && source == CandidateSource::Normal {
+                CandidateSource::Sync
+            } else {
+                source
+            }),
+            reachable,
+            adv: row.advances,
+            species: row.species,
+            shiny: match row.shiny {
+                1 => Shiny::Star,
+                2 => Shiny::Square,
+                _ => Shiny::None,
+            },
+            nature: NATURES[usize::from(row.nature)].into(),
+            characteristic: Some(CHARACTERISTICS[usize::from(row.characteristic)].into()),
+            characteristic_id: Some(u16::from(row.characteristic)),
+            ivs: row.ivs,
+            ability: row.ability,
+            gender: match row.gender {
+                0 => Gender::Male,
+                1 => Gender::Female,
+                _ => Gender::Genderless,
+            },
+            ec: format!("{:08X}", row.ec).into(),
+            pid: format!("{:08X}", row.pid).into(),
+            height: row.height,
+            weight: row.weight,
+            tags: locked.then(|| Box::from([CandidateTag::Locked]) as Box<[_]>),
+            sync_source: Some(if synced {
+                SyncSource::Sync
+            } else {
+                SyncSource::NoSync
+            }),
+            matched_groups: Some(row.matched_groups.iter().map(|&g| g as u32).collect()),
+        }
+    }
+
+    let mut state = 0xC1_0001_5EED_u64;
+    let mut next_u64 = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        state
+    };
+
+    for (round, snapshot_id, count) in [
+        (1u32, "run:1:1", 64usize),
+        (42u32, "run:42:3", 128usize),
+    ] {
+        let mut legacy_rows = Vec::with_capacity(count);
+        let mut lazy_columns = CandidateColumns::with_capacity(count);
+        for i in 0..count {
+            let v = next_u64();
+            let adv = (i as u64) * 2 + (v & 1);
+            let lead = if (v >> 3) & 1 == 0 {
+                Lead::None
+            } else {
+                Lead::Synchronize((v % 25) as u8)
+            };
+            let locked = (v >> 7) & 7 == 0;
+            let reachable = match (v >> 11) % 3 {
+                0 => None,
+                1 => Some(true),
+                _ => Some(false),
+            };
+            let group_count = ((v >> 15) % 4) as usize;
+            let matched_groups = (0..group_count)
+                .map(|g| ((v >> (18 + g * 2)) % 6) as usize)
+                .collect();
+            let static_row = StaticRow {
+                advances: adv,
+                ec: v as u32,
+                sidtid: 0,
+                pid: (v >> 32) as u32,
+                species: (387 + (v % 107)) as u16,
+                level: 70,
+                shiny: (v % 3) as u8,
+                nature: (v % 25) as u8,
+                characteristic: ((v >> 4) % 30) as u8,
+                ivs: [
+                    (v & 31) as u8,
+                    ((v >> 5) & 31) as u8,
+                    ((v >> 10) & 31) as u8,
+                    ((v >> 15) & 31) as u8,
+                    ((v >> 20) & 31) as u8,
+                    ((v >> 25) & 31) as u8,
+                ],
+                stats: [100; 6],
+                ability: (v % 3) as u8,
+                gender: (v % 3) as u8,
+                height: (v & 255) as u8,
+                weight: ((v >> 8) & 255) as u8,
+                matched_groups,
+            };
+            legacy_rows.push(legacy_candidate_row(
+                &static_row,
+                round,
+                snapshot_id,
+                lead,
+                CandidateSource::Normal,
+                reachable,
+                locked,
+            ));
+            lazy_columns.push_search_row(
+                super::super::candidate::search_candidate_row(
+                    &static_row,
+                    round,
+                    snapshot_id,
+                    lead,
+                    CandidateSource::Normal,
+                    reachable,
+                    locked,
+                ),
+                Some(static_row.matched_groups.iter().map(|&g| g as u32)),
+            );
+        }
+
+        let legacy_table =
+            CandidateTable::new(CandidateColumns::from_rows(legacy_rows.clone())).unwrap();
+        let lazy_table = CandidateTable::new(lazy_columns).unwrap();
+
+        for i in 0..count {
+            let left = serde_json::to_string(&lazy_table.table().row(i).unwrap()).unwrap();
+            let right = serde_json::to_string(&legacy_rows[i]).unwrap();
+            assert_eq!(left, right, "round={round} index={i}");
+        }
+
+        for row in &legacy_rows {
+            assert_eq!(
+                lazy_table.find_id(&row.id),
+                legacy_table.find_id(&row.id),
+                "find_id({})",
+                row.id
+            );
+            assert_eq!(
+                lazy_table.find_row(Some(snapshot_id), &row.id),
+                legacy_table.find_row(Some(snapshot_id), &row.id)
+            );
+            assert_eq!(
+                lazy_table.find_row(None, &row.id),
+                legacy_table.find_row(None, &row.id)
+            );
+        }
+        for missing in [
+            format!("{round}:99999999"),
+            format!("{round}:99999999:sync"),
+            format!("{}:0", round + 1),
+            "not-an-id".into(),
+            String::new(),
+        ] {
+            assert_eq!(lazy_table.find_id(&missing), None);
+            assert_eq!(lazy_table.find_row(Some(snapshot_id), &missing), None);
+        }
+    }
+}

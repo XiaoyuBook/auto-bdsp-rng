@@ -2,7 +2,7 @@ mod reachability;
 
 use super::{
     HuntRound, Position, Selection,
-    candidate::{candidate_row, matches_extra, rng_filter},
+    candidate::{candidate_row, matches_extra, rng_filter, search_candidate_row},
 };
 use crate::{
     ports::{SearchSnapshotKind, SearchSnapshotWire, WorkflowEvent, WorkflowFailure},
@@ -15,7 +15,6 @@ use bdsp_rng::{
     filter::TargetFilter as RngFilter,
     generator::{Lead, ScanRange, StaticRequest, StaticRow, generate_static},
 };
-use rayon::prelude::*;
 use std::{
     collections::{BTreeSet, HashMap},
     sync::Arc,
@@ -525,42 +524,30 @@ impl HuntRound<'_, '_, '_> {
 #[cfg(test)]
 mod reference;
 
-/// 分块并行构造展示候选列，块间按展示顺序写入并立即释放每行的 `matched_groups`。
+/// 按展示顺序写入紧凑候选列，不提前格式化字符串，并在每行写入后释放其 `matched_groups`。
 pub(super) fn build_candidate_columns(
     rows: &mut [StaticRow],
     display: &[SearchRow],
     round: u32,
     snapshot_id: &str,
 ) -> CandidateColumns {
-    const BUILD_CHUNK: usize = 8_192;
     let count = rows.len().min(display.len());
     let mut columns = CandidateColumns::with_capacity(count);
-    // SPEC-07/21: 分块并行只改变构造耗时，行序与字段与逐行构造一致；块大小限制临时内存。
-    for (chunk, disp) in rows[..count]
-        .chunks_mut(BUILD_CHUNK)
-        .zip(display[..count].chunks(BUILD_CHUNK))
-    {
-        let built: Vec<_> = chunk
-            .par_iter()
-            .zip(disp.par_iter())
-            .map(|(row, &(_, _, lead, _))| {
-                candidate_row(
-                    row,
-                    round,
-                    snapshot_id,
-                    lead,
-                    CandidateSource::Normal,
-                    None,
-                    false,
-                )
-            })
-            .collect();
-        for candidate in built {
-            columns.push(candidate);
-        }
-        for row in chunk {
-            drop(std::mem::take(&mut row.matched_groups));
-        }
+    // SPEC-07/21: 延迟字符串格式化，直接按展示顺序写入数值列，逐行释放命中组数组以限制峰值内存。
+    for (row, &(_, _, lead, _)) in rows[..count].iter_mut().zip(&display[..count]) {
+        columns.push_search_row(
+            search_candidate_row(
+                row,
+                round,
+                snapshot_id,
+                lead,
+                CandidateSource::Normal,
+                None,
+                false,
+            ),
+            Some(row.matched_groups.iter().map(|&group| group as u32)),
+        );
+        drop(std::mem::take(&mut row.matched_groups));
     }
     columns
 }

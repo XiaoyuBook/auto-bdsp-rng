@@ -1,7 +1,7 @@
 use crate::ports::WorkflowFailure;
 use bdsp_ledger::{
     AbilityFilter, Candidate, CandidateColumns, CandidateSource, CandidateTable, CandidateTag,
-    Gender, GenderFilter, Shiny, ShinyFilter, SyncSource, TargetFilter,
+    Gender, GenderFilter, SearchCandidateRow, Shiny, ShinyFilter, SyncSource, TargetFilter,
 };
 use bdsp_rng::{
     filter::{ShinyFilter as RngShinyFilter, TargetFilter as RngFilter},
@@ -65,25 +65,20 @@ pub(super) fn matches_extra(filter: &TargetFilter, row: &StaticRow) -> bool {
         }
 }
 
-pub(super) fn candidate_row(
+pub(super) fn search_candidate_row<'a>(
     row: &StaticRow,
     round: u32,
-    snapshot: &str,
+    snapshot: &'a str,
     lead: Lead,
     source: CandidateSource,
     reachable: Option<bool>,
     locked: bool,
-) -> Candidate {
+) -> SearchCandidateRow<'a> {
     let synced = matches!(lead, Lead::Synchronize(_));
-    let id = if synced {
-        format!("{round}:{}:sync", row.advances)
-    } else {
-        format!("{round}:{}", row.advances)
-    };
-    Candidate {
-        id: id.clone().into(),
-        row_id: Some(id.into()),
-        snapshot_id: Some(snapshot.into()),
+    SearchCandidateRow {
+        round,
+        synced,
+        snapshot_id: Some(snapshot),
         source: Some(if synced && source == CandidateSource::Normal {
             CandidateSource::Sync
         } else {
@@ -97,8 +92,8 @@ pub(super) fn candidate_row(
             2 => Shiny::Square,
             _ => Shiny::None,
         },
-        nature: NATURES[usize::from(row.nature)].into(),
-        characteristic: Some(CHARACTERISTICS[usize::from(row.characteristic)].into()),
+        nature: NATURES[usize::from(row.nature)],
+        characteristic: Some(CHARACTERISTICS[usize::from(row.characteristic)]),
         characteristic_id: Some(u16::from(row.characteristic)),
         ivs: row.ivs,
         ability: row.ability,
@@ -107,23 +102,30 @@ pub(super) fn candidate_row(
             1 => Gender::Female,
             _ => Gender::Genderless,
         },
-        ec: format!("{:08X}", row.ec).into(),
-        pid: format!("{:08X}", row.pid).into(),
+        ec: row.ec,
+        pid: row.pid,
         height: row.height,
         weight: row.weight,
-        tags: locked.then(|| Box::from([CandidateTag::Locked]) as Box<[_]>),
+        tags: locked.then_some(&[CandidateTag::Locked][..]),
         sync_source: Some(if synced {
             SyncSource::Sync
         } else {
             SyncSource::NoSync
         }),
-        matched_groups: Some(
-            row.matched_groups
-                .iter()
-                .map(|&group| group as u32)
-                .collect(),
-        ),
     }
+}
+
+pub(super) fn candidate_row(
+    row: &StaticRow,
+    round: u32,
+    snapshot: &str,
+    lead: Lead,
+    source: CandidateSource,
+    reachable: Option<bool>,
+    locked: bool,
+) -> Candidate {
+    search_candidate_row(row, round, snapshot, lead, source, reachable, locked)
+        .into_candidate(Some(row.matched_groups.iter().map(|&group| group as u32)))
 }
 
 // SPEC-19/21：按快照视图顺序保留原行及锁定标记。同 Adv 的反查行独立追加。
