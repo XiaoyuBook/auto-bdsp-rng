@@ -331,7 +331,7 @@ pub(crate) enum DotStrategy {
 
 /// 估算直接点积与 FFT 互相关成本，FFT 更省时返回 `true`。
 fn prefer_fft(search: RawImage<'_>, template: RawImage<'_>, has_cached_spectrum: bool) -> bool {
-    const K: f64 = 4.0;
+    const K: f64 = 2.0;
     let out_w = (search.width - template.width + 1) as f64;
     let out_h = (search.height - template.height + 1) as f64;
     let channels = template.channels as f64;

@@ -441,3 +441,118 @@ fn p6_spectrum_cache_switching_sizes_and_clone_are_exact() {
     assert_eq!(bits(hit_clone_250), bits(fresh_250));
     assert_eq!(bits(hit_clone_384), bits(fresh_384));
 }
+
+#[test]
+fn p7_odd_rows_and_odd_fft_lengths_match_direct_bits() {
+    assert_eq!(fft_len(45), 45);
+    assert_eq!(fft_len(27), 27);
+    assert_eq!(fft_len(44), 45);
+    assert_eq!(fft_len(25), 25);
+
+    for (sw, sh) in [(45usize, 27usize), (44, 25)] {
+        for (tw, th) in [(1usize, 1usize), (3, 2)] {
+            for (step, channels) in [(1usize, 1usize), (4, 3)] {
+                let s_bytes = lcg_bytes((sw * 31 + sh * 17 + step) as u32, sw * sh * step);
+                let t_bytes = lcg_bytes((tw * 13 + th * 7 + step) as u32, tw * th * step);
+                let search = RawImage {
+                    bytes: &s_bytes,
+                    width: sw,
+                    height: sh,
+                    step,
+                    channels,
+                };
+                let template = RawImage {
+                    bytes: &t_bytes,
+                    width: tw,
+                    height: th,
+                    step,
+                    channels,
+                };
+                assert_all_methods_match(
+                    search,
+                    template,
+                    &format!("P7 odd {sw}x{sh}/{tw}x{th} step={step}"),
+                );
+                let dots = correlate(search, template, None).unwrap();
+                assert_eq!(dots, naive_dots(search, template));
+            }
+        }
+    }
+}
+
+#[test]
+fn p8_thread_local_scratch_reuse_does_not_leak_across_sizes() {
+    let tpl_img = GrayImage::new(33, 19, lcg_bytes(51, 33 * 19)).unwrap();
+    let s_big = GrayImage::new(125, 81, lcg_bytes(52, 125 * 81)).unwrap();
+    let s_small = GrayImage::new(45, 27, lcg_bytes(53, 45 * 27)).unwrap();
+    let bits = |h: Match| (h.x, h.y, h.score.to_bits());
+
+    // 在全新独立线程中单独计算参照结果，避免受当前线程已复用缓冲影响。
+    let fresh_big = {
+        let tpl = tpl_img.clone();
+        let s = s_big.clone();
+        std::thread::spawn(move || {
+            let raw_t = RawImage::gray(&tpl);
+            let raw_s = RawImage::gray(&s);
+            find_with(
+                raw_s,
+                raw_t,
+                raw_t.statistics(),
+                Method::CcoeffNormed,
+                Precision::Full,
+                DotStrategy::Fft,
+                None,
+            )
+            .unwrap()
+        })
+        .join()
+        .unwrap()
+    };
+    let fresh_small = {
+        let tpl = tpl_img.clone();
+        let s = s_small.clone();
+        std::thread::spawn(move || {
+            let raw_t = RawImage::gray(&tpl);
+            let raw_s = RawImage::gray(&s);
+            find_with(
+                raw_s,
+                raw_t,
+                raw_t.statistics(),
+                Method::CcoeffNormed,
+                Precision::Full,
+                DotStrategy::Fft,
+                None,
+            )
+            .unwrap()
+        })
+        .join()
+        .unwrap()
+    };
+
+    let raw_t = RawImage::gray(&tpl_img);
+    let stats = raw_t.statistics();
+    for round in 0..3 {
+        let hit_big = find_with(
+            RawImage::gray(&s_big),
+            raw_t,
+            stats,
+            Method::CcoeffNormed,
+            Precision::Full,
+            DotStrategy::Fft,
+            None,
+        )
+        .unwrap();
+        let hit_small = find_with(
+            RawImage::gray(&s_small),
+            raw_t,
+            stats,
+            Method::CcoeffNormed,
+            Precision::Full,
+            DotStrategy::Fft,
+            None,
+        )
+        .unwrap();
+        assert_eq!(bits(hit_big), bits(fresh_big), "round={round} big");
+        assert_eq!(bits(hit_small), bits(fresh_small), "round={round} small");
+    }
+}
