@@ -22,11 +22,15 @@ macro_rules! column_rows {
         pub struct $columns { $($field: Vec<$ty>,)+ }
 
         impl $columns {
+            /// 按预期行数预分配各列容量。
+            pub fn with_capacity(capacity: usize) -> Self {
+                Self { $($field: Vec::with_capacity(capacity),)+ }
+            }
+
             /// 从任意行迭代器逐行收集。底层只保存列数组，不保留原始行对象。
             pub fn from_rows(rows: impl IntoIterator<Item = $row>) -> Self {
                 let rows = rows.into_iter();
-                let capacity = rows.size_hint().0;
-                let mut columns = Self { $($field: Vec::with_capacity(capacity),)+ };
+                let mut columns = Self::with_capacity(rows.size_hint().0);
                 for row in rows {
                     columns.push(row);
                 }
@@ -178,6 +182,14 @@ struct SearchRowState {
 }
 
 impl CandidateColumns {
+    /// 按预期行数预分配未共享的静态候选列。
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            data: Arc::new(CandidateDataColumns::with_capacity(capacity)),
+            search: None,
+        }
+    }
+
     /// 按输入顺序生成静态候选列。
     pub fn from_rows(rows: impl IntoIterator<Item = Candidate>) -> Self {
         Self {

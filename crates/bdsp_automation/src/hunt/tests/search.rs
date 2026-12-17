@@ -799,3 +799,86 @@ fn spec21_characteristic_ids_take_priority_over_legacy_labels() {
         assert!(rng_filter(&filter).is_err());
     }
 }
+
+#[test]
+fn spec07_and_21_chunked_parallel_columns_match_sequential_from_rows() {
+    use super::super::candidate::candidate_row;
+    use super::super::search::build_candidate_columns;
+    use bdsp_ledger::{CandidateColumns, CandidateSource, CandidateTable};
+    use bdsp_rng::generator::StaticRow;
+
+    // 覆盖单行、块边界（8,191 / 8,192 / 8,193）与多块（40,000 行）及同步/非同步混合来源。
+    for count in [1usize, 8_191, 8_192, 8_193, 40_000] {
+        let mut state = (count as u32).wrapping_mul(1_664_525).wrapping_add(17);
+        let mut next_u32 = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        };
+        let mut rows = Vec::with_capacity(count);
+        let mut display = Vec::with_capacity(count);
+        for i in 0..count {
+            let v = next_u32();
+            let lead = if i % 3 == 0 {
+                Lead::Synchronize((v % 25) as u8)
+            } else {
+                Lead::None
+            };
+            let adv = i as u64 * 2 + u64::from(v & 1);
+            rows.push(StaticRow {
+                advances: adv,
+                species: 493,
+                level: 70,
+                ec: v,
+                pid: v.rotate_left(7),
+                sidtid: 0,
+                shiny: (v % 3) as u8,
+                nature: (v % 25) as u8,
+                characteristic: (v % 30) as u8,
+                ivs: [
+                    (v & 31) as u8,
+                    ((v >> 5) & 31) as u8,
+                    ((v >> 10) & 31) as u8,
+                    ((v >> 15) & 31) as u8,
+                    ((v >> 20) & 31) as u8,
+                    ((v >> 25) & 31) as u8,
+                ],
+                stats: [100; 6],
+                ability: (v % 3) as u8,
+                gender: (v % 3) as u8,
+                height: (v & 255) as u8,
+                weight: ((v >> 8) & 255) as u8,
+                matched_groups: vec![(v % 4) as usize],
+            });
+            display.push((i, adv, lead, None));
+        }
+
+        let snapshot_id = "run:7:1";
+        let expected = CandidateTable::new(CandidateColumns::from_rows(
+            rows.iter().zip(&display).map(|(row, &(_, _, lead, _))| {
+                candidate_row(
+                    row,
+                    7,
+                    snapshot_id,
+                    lead,
+                    CandidateSource::Normal,
+                    None,
+                    false,
+                )
+            }),
+        ))
+        .unwrap();
+        let actual =
+            CandidateTable::new(build_candidate_columns(&mut rows, &display, 7, snapshot_id))
+                .unwrap();
+
+        assert_eq!(actual.table().len(), expected.table().len());
+        for i in 0..count {
+            assert_eq!(
+                actual.table().row(i),
+                expected.table().row(i),
+                "count={count} index={i}"
+            );
+        }
+        assert!(rows.iter().all(|row| row.matched_groups.is_empty()));
+    }
+}

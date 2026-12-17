@@ -15,6 +15,7 @@ use bdsp_rng::{
     filter::TargetFilter as RngFilter,
     generator::{Lead, ScanRange, StaticRequest, StaticRow, generate_static},
 };
+use rayon::prelude::*;
 use std::{
     collections::{BTreeSet, HashMap},
     sync::Arc,
@@ -294,20 +295,10 @@ impl HuntRound<'_, '_, '_> {
         }
         drop(extra_rows);
         batch.display = result.retained;
-        // 已知准确行数，按展示顺序一次建列。每行转换后即释放该帧的命中组数组。
-        batch.columns = CandidateColumns::from_rows(rows.into_iter().zip(&batch.display).map(
-            |(row, &(_, _, lead, _))| {
-                candidate_row(
-                    &row,
-                    self.key.round,
-                    snapshot_id,
-                    lead,
-                    CandidateSource::Normal,
-                    None,
-                    false,
-                )
-            },
-        ));
+        // 已知准确行数，按展示顺序分块并行建列，并在每块转换后立即释放该帧的命中组数组。
+        batch.columns =
+            build_candidate_columns(&mut rows, &batch.display, self.key.round, snapshot_id);
+        drop(rows);
         Ok(batch)
     }
 
@@ -533,3 +524,43 @@ impl HuntRound<'_, '_, '_> {
 
 #[cfg(test)]
 mod reference;
+
+/// 分块并行构造展示候选列，块间按展示顺序写入并立即释放每行的 `matched_groups`。
+pub(super) fn build_candidate_columns(
+    rows: &mut [StaticRow],
+    display: &[SearchRow],
+    round: u32,
+    snapshot_id: &str,
+) -> CandidateColumns {
+    const BUILD_CHUNK: usize = 8_192;
+    let count = rows.len().min(display.len());
+    let mut columns = CandidateColumns::with_capacity(count);
+    // SPEC-07/21: 分块并行只改变构造耗时，行序与字段与逐行构造一致；块大小限制临时内存。
+    for (chunk, disp) in rows[..count]
+        .chunks_mut(BUILD_CHUNK)
+        .zip(display[..count].chunks(BUILD_CHUNK))
+    {
+        let built: Vec<_> = chunk
+            .par_iter()
+            .zip(disp.par_iter())
+            .map(|(row, &(_, _, lead, _))| {
+                candidate_row(
+                    row,
+                    round,
+                    snapshot_id,
+                    lead,
+                    CandidateSource::Normal,
+                    None,
+                    false,
+                )
+            })
+            .collect();
+        for candidate in built {
+            columns.push(candidate);
+        }
+        for row in chunk {
+            drop(std::mem::take(&mut row.matched_groups));
+        }
+    }
+    columns
+}
