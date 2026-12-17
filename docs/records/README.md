@@ -19,5 +19,6 @@
 | [VIDEO_PERF_VALIDATION.md](VIDEO_PERF_VALIDATION.md) | 12-16 视频链路性能验证 |
 | [VIDEO_FRAME_SHARING.md](VIDEO_FRAME_SHARING.md) | 12-16 原始帧缓冲共享验证 |
 | [FRAME_RETENTION.md](FRAME_RETENTION.md) | 12-16 原始帧保留、画布引用与独立预览生命周期验收 |
+| [V5B_VALIDATION.md](V5B_VALIDATION.md) | 12-16 V5b 新帧唤醒、判闪环与 OCR 预热验证 |
 | [RELEASE_PROFILE_LTO.md](RELEASE_PROFILE_LTO.md) | 12-16 Release 链接期优化评估，结论为不启用 |
 | [RUST_TAURI_OVERNIGHT_PROMPT.md](RUST_TAURI_OVERNIGHT_PROMPT.md) | Tauri 迁移早期的夜间开发指令 |

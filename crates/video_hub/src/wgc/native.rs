@@ -212,16 +212,39 @@ impl WindowEvents {
         self.cancel.notify();
     }
 
-    fn take_stamp(
+    fn ensure_open(
         &self,
         check_window: impl FnOnce() -> Result<(), VideoError>,
-    ) -> Result<Option<u64>, VideoError> {
+    ) -> Result<(), VideoError> {
         // SPEC-06：先报关闭和最小化，不能让待取的帧盖住窗口硬故障。
         if self.closed.load(Ordering::Acquire) {
             return Err(VideoError::WindowClosed);
         }
-        check_window()?;
+        check_window()
+    }
+
+    fn take_stamp(
+        &self,
+        check_window: impl FnOnce() -> Result<(), VideoError>,
+    ) -> Result<Option<u64>, VideoError> {
+        self.ensure_open(check_window)?;
         Ok(self.stamp.swap(0, Ordering::AcqRel).checked_sub(1))
+    }
+
+    fn download_and_publish(
+        &self,
+        download: impl FnOnce() -> Result<Pixels, VideoError>,
+        check_window: impl FnOnce() -> Result<(), VideoError>,
+        publish: impl FnOnce(Pixels),
+    ) -> Result<(), VideoError> {
+        let pixels = download()?;
+        if self.cancel.is_cancelled() {
+            return Ok(());
+        }
+        // SPEC-06：GPU 映射可能阻塞到窗口已关闭或句柄被复用，写入单槽前须重新确认来源。
+        self.ensure_open(check_window)?;
+        publish(pixels);
+        Ok(())
     }
 
     fn wait(&self, timeout: Duration) {
@@ -317,13 +340,16 @@ fn run(
                         .map_err(backend)?;
                     let texture: ID3D11Texture2D =
                         unsafe { access.GetInterface().map_err(backend)? };
-                    let pixels = download(&device, &context, &texture, crop, &mut staging)?;
-                    if !cancel.is_cancelled() {
-                        sequence += 1;
-                        inbox.publish(Arc::new(
-                            pixels.frame(&name, sequence, generation, captured),
-                        ));
-                    }
+                    events.download_and_publish(
+                        || download(&device, &context, &texture, crop, &mut staging),
+                        || ensure_window(hwnd, window.process_id),
+                        |pixels| {
+                            sequence += 1;
+                            inbox.publish(Arc::new(
+                                pixels.frame(&name, sequence, generation, captured),
+                            ));
+                        },
+                    )?;
                 }
             }
             events.wait(TICK);
@@ -501,6 +527,101 @@ pub(crate) fn bench_bgra(input: &[u8], pitch: usize, crop: RectPx) -> Result<Pix
 mod tests {
     use super::*;
     use crate::worker::tests::{LIMIT, MOMENTS, WAIT, interleave, source, watch_waits};
+
+    #[test]
+    fn spec06_window_change_during_download_never_replaces_the_last_valid_frame() {
+        use crate::{FrameHub, RawFrame, VideoCapture, worker::tests::frame};
+        use std::{num::NonZeroUsize, sync::mpsc, time::Instant};
+
+        // X90 最小反例：取到时间戳后卡在映射下载，关闭事件到达后才允许下载返回。
+        for stamp in [0, 1, 1234] {
+            for change in ["关闭", "句柄复用", "最小化", "正常", "取消"] {
+                let (started, blocked) = mpsc::channel();
+                let (resume, gate) = mpsc::channel();
+                let native =
+                    NativeSource::open("下载回放", 3000, move |inbox, cancel, ready| {
+                        let events = Arc::new(WindowEvents::new(cancel.clone()));
+                        ready.send(Ok(())).unwrap();
+                        inbox.publish(frame(1));
+                        events.arrived(stamp);
+                        let at = events.take_stamp(|| Ok(()))?.unwrap();
+                        events.download_and_publish(
+                            || {
+                                started.send(events.clone()).unwrap();
+                                gate.recv_timeout(LIMIT).unwrap();
+                                let crop = RectPx {
+                                    x: 0,
+                                    y: 0,
+                                    w: 1,
+                                    h: 1,
+                                };
+                                bench_bgra(&[0; 4], 4, crop)
+                            },
+                            || match change {
+                                "句柄复用" => Err(VideoError::WindowClosed),
+                                "最小化" => Err(VideoError::WindowMinimized),
+                                _ => Ok(()),
+                            },
+                            |pixels| {
+                                inbox.publish(Arc::new(pixels.frame("回放", 2, 1, at)));
+                                // 放行读线程，复现下一轮窗口检查尚未执行的交错。
+                                assert!(cancel.wait(WAIT));
+                            },
+                        )
+                    })
+                    .unwrap();
+                let mut capture = VideoCapture::new(NonZeroUsize::MIN, 30, 80).unwrap();
+                let hub = capture.hub();
+                let generation = capture.start(native, 3000).unwrap();
+                let events = blocked.recv_timeout(LIMIT).unwrap();
+                // SPEC-06：先取版本再查快照，发布和故障都能唤醒被下载栅栏挡住的测试。
+                let wait_until = |pending: &dyn Fn(&Result<Arc<RawFrame>, VideoError>) -> bool| {
+                    let wake = hub.frame_wake().unwrap();
+                    let start = Instant::now();
+                    loop {
+                        let version = wake.version();
+                        let next = hub.latest(generation);
+                        if !pending(&next) {
+                            break next;
+                        }
+                        assert!(wake.wait(
+                            version,
+                            LIMIT.saturating_sub(start.elapsed()),
+                            std::future::pending(),
+                        ));
+                    }
+                };
+                wait_until(&|next| matches!(next, Err(VideoError::NoFrames))).unwrap();
+                assert_eq!(hub.latest(generation).unwrap().frame_seq, 1);
+                match change {
+                    "关闭" => events.close(),
+                    "取消" => events.cancel.cancel(),
+                    _ => {}
+                }
+                resume.send(()).unwrap();
+                let next = wait_until(&|next| matches!(next, Ok(frame) if frame.frame_seq == 1));
+                if change == "正常" {
+                    let frame = next.unwrap();
+                    assert_eq!((frame.frame_seq, frame.captured_at_ms), (2, stamp));
+                    capture.stop(3000).unwrap();
+                } else {
+                    let expected = match change {
+                        "最小化" => VideoError::WindowMinimized,
+                        "取消" => VideoError::SourceLost,
+                        _ => VideoError::WindowClosed,
+                    };
+                    assert_eq!(next.unwrap_err(), expected);
+                    assert_eq!(hub.last_valid_frame(generation).unwrap().frame_seq, 1);
+                    let stopped = if change == "取消" {
+                        Ok(())
+                    } else {
+                        Err(expected)
+                    };
+                    assert_eq!(capture.stop(3000), stopped);
+                }
+            }
+        }
+    }
 
     #[test]
     fn shared_signal_rechecks_each_waiter_and_cancels_all() {

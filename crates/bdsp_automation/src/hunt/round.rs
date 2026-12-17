@@ -11,6 +11,7 @@ use crate::{
     preflight::needs_transition_advance,
     scripts::FrozenScript,
 };
+use bdsp_actions::vision_ops::ocr::OcrError;
 use bdsp_config_store::configs::StartPoint;
 use bdsp_ledger::{
     Phase, RoundKey, RoundObservation, RoundOutcome, StopCode, StopReport, SyncSource, TimelineKind,
@@ -101,12 +102,31 @@ impl<'a> HuntRunner<'a> {
                 }
                 Ok(frozen)
             });
-            let frozen = latest
-                .as_ref()
-                .cloned()
-                .unwrap_or_else(|_| prepared.first_round.clone());
+            let frozen = match latest {
+                Ok(frozen) => frozen,
+                Err(error) => {
+                    // SPEC-05/09: 本轮最新参数校验失败时，必须保留原始错误，不能用首轮冻结参数预热覆盖它。
+                    let frozen = prepared.first_round.clone();
+                    ctx.start_round(&key, kind, phase, frozen)?;
+                    let terminal = Terminal::failure(error);
+                    return ctx.finish_run(
+                        &key,
+                        terminal.outcome,
+                        terminal.report(key.clone(), phase),
+                    );
+                }
+            };
             previous_target = frozen.target.clone();
             ctx.start_round(&key, kind, phase, frozen.clone())?;
+            if let Err(error) = self.warm_up_det_rec(ctx, &frozen) {
+                let error = match ctx.check() {
+                    Err(error) => error,
+                    Ok(()) => error,
+                };
+                // SPEC-06/LOCK: 预热取消或设备故障沿用运行门禁语义，只有 OCR 自身失败才是脚本错误。
+                let terminal = Terminal::failure(error);
+                return ctx.finish_run(&key, terminal.outcome, terminal.report(key.clone(), phase));
+            }
             let mut execution = HuntRound {
                 runner: self,
                 ctx,
@@ -120,7 +140,7 @@ impl<'a> HuntRunner<'a> {
                 sync_active: self.frozen.sync_lead.is_some() && config.sync_mode == "sync",
                 locked_target: None,
             };
-            let result = latest.and_then(|_| execution.play(start, &mut guard));
+            let result = execution.play(start, &mut guard);
             // SPEC-10: 首轮可以从玩家当前现场起步，重开游戏必须有测种脚本。
             let final_round =
                 !allows_next(config.loop_mode, round) || !prepared.scripts.contains_key("seed");
@@ -140,6 +160,39 @@ impl<'a> HuntRunner<'a> {
                 terminal.report(key.clone(), execution.phase),
             );
         }
+    }
+
+    pub(super) fn warm_up_det_rec(
+        &self,
+        ctx: &AutomationContext<'_>,
+        frozen: &bdsp_ledger::RoundFrozen,
+    ) -> Result<(), WorkflowFailure> {
+        if frozen.shiny_threshold_sec.unwrap_or(0.0) <= 0.0 {
+            return Ok(());
+        }
+        ctx.check()?;
+        let Some(engine) = ctx.ocr else {
+            // 准入阶段已拦截生产缺少 OCR 的配置。离线运行器没有引擎时保留原有
+            // 轮次失败边界，真正进入判闪时仍由 with_judgment 报告缺失。
+            return Ok(());
+        };
+        // SPEC-26：每轮首个控制器输入前幂等预热 DetRec。取消、代数和硬故障由同一门禁复查。
+        let cancelled = || ctx.check().is_err();
+        match engine.warm_up_det_rec(&cancelled) {
+            Ok(()) => {}
+            Err(OcrError::Cancelled) => {
+                return Err(WorkflowFailure::new(
+                    StopCode::UserStopped,
+                    "OCR DetRec 预热已取消",
+                ));
+            }
+            Err(error) => {
+                return Err(WorkflowFailure::script(format!(
+                    "OCR DetRec 预热失败：{error}"
+                )));
+            }
+        }
+        ctx.check()
     }
 }
 

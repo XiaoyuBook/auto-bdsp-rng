@@ -439,6 +439,25 @@ fn ocr_constraints_and_text_label_107() {
 }
 
 #[test]
+fn detrec_warmup_callback_observes_cancellation_and_success() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let mock = MockOcrEngine::fixed("", 1.0).with_warmup(move |cancelled| {
+        seen.fetch_add(1, Ordering::Relaxed);
+        if cancelled() {
+            Err(OcrError::Cancelled)
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(mock.warm_up_det_rec(&|| false), Ok(()));
+    assert_eq!(mock.warm_up_det_rec(&|| true), Err(OcrError::Cancelled));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn owned_ocr_submission_preserves_reading_and_measures_copy_savings() {
     use std::{hint::black_box, time::Instant};
 

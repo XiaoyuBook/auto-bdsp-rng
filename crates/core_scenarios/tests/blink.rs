@@ -58,6 +58,15 @@ impl ReplayClock {
 }
 
 impl Clock for ReplayClock {
+    fn is_virtual(&self) -> bool {
+        true
+    }
+
+    // SPEC-18：复核每项期限不能释放下一道采样栅栏或驱动下一张画面。
+    fn peek_ms(&self) -> u64 {
+        self.time()
+    }
+
     fn now_ms(&self) -> u64 {
         let current = thread::current();
         let sender = self
@@ -311,13 +320,26 @@ impl Rig {
 
     fn step_frame(&self, steps: &ClockSteps<'_>, at_ms: u64, bytes: [u8; 4]) {
         let release = steps.next();
-        self.publish(at_ms, bytes);
+        // 注册发布钩子已同步接收当前最新帧。回放在同一时间点再次喂入同一图像只会制造
+        // 单槽语义中不存在的重复观测，先沿用已入环的首帧再释放采样栅栏。
+        let hub = self.core.frame_hub();
+        let generation = hub.generation();
+        let duplicate = hub
+            .latest(generation)
+            .ok()
+            .is_some_and(|frame| frame.captured_at_ms == at_ms && frame.bytes.as_slice() == bytes);
+        if !duplicate {
+            self.publish(at_ms, bytes);
+        }
         self.clock.advance(at_ms);
         release.send(()).unwrap();
     }
 
     fn start_capture(&self, test: bool) {
         // SPEC-15: 配置试测必须使用刚保存的模板，就绪后以 test 区分入口。
+        // 发布钩子注册会同步接收当前最新帧。每次场景采样先喂入起点睁眼帧，
+        // 避免上一轮停在闭眼帧时把它误当成本轮 elapsed=0 的观测。
+        self.publish(self.clock.time(), OPEN);
         self.call(
             "capture.start",
             json!({"configId":CONFIG,"mode":"seed","test":test}),

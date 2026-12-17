@@ -1,11 +1,11 @@
 use super::{HuntOcrRegions, HuntRecipe, HuntRound, OCR_MIN_CONFIDENCE, Selection, Terminal};
 use crate::{
-    ports::{AutomationContext, WorkflowFailure},
+    ports::{AutomationContext, CaptureClock, WorkflowFailure},
     starter::Judgment,
 };
 use bdsp_actions::{
     controller_port::SwitchButton,
-    ocr_panels::PanelOcr,
+    ocr_panels::{OcrMissCache, PanelOcr},
     timing::{self, ActionContext, ActionError, DialogStage, FrameCursor},
     video_hub::RectPx,
 };
@@ -44,10 +44,8 @@ impl HuntRound<'_, '_, '_> {
         let script_deadline = ordinary.then_some(&first_deadline);
         // SPEC-11: 监看与脚本并发；迟到、脚本失败、停机均取消并回收观察线程。
         let cancel = ctx.permit.cancel_token().child_token();
-        let cancelled = || cancel.is_cancelled() || ctx.check().is_err();
         thread::scope(|scope| {
             let (tx, rx) = mpsc::channel();
-            let observe = &cancelled;
             let stop_hit = &cancel;
             let monitor = thread::Builder::new()
                 .name("定点判闪".into())
@@ -59,7 +57,7 @@ impl HuntRound<'_, '_, '_> {
                             judgment,
                             start,
                             script_deadline,
-                            observe,
+                            stop_hit,
                         );
                         // SPEC-11/12：明确未闪按原版结束撞闪副本；未知保护现场，不能等后续按键。
                         // 达到阈值时保留正常尾段及后续录像。局部停止不取消整轮或下一次撞闪。
@@ -84,12 +82,7 @@ impl HuntRound<'_, '_, '_> {
                 if landed {
                     // SPEC-11: 脚本尾段会等动画，普通首段在脚本运行时持续监看，结束后才启用 30 秒期限。
                     if let Some(deadline) = script_deadline {
-                        deadline.store(
-                            ctx.action_context()
-                                .now_ms()
-                                .saturating_add(DIALOG_TIMEOUT_MS),
-                            Ordering::Relaxed,
-                        );
+                        start_first_timeout(ctx, deadline);
                     }
                     self.phase(Phase::Ocr, "读取撞闪结果")?;
                 }
@@ -195,14 +188,24 @@ impl HuntRound<'_, '_, '_> {
         judgment: Judgment,
         start: u64,
         script_deadline: Option<&AtomicU64>,
-        cancelled: &(impl Fn() -> bool + Sync + Send),
+        cancel: &arbiter::CancelToken,
     ) -> Result<f64, WorkflowFailure> {
         let engine = ctx
             .ocr
             .ok_or_else(|| WorkflowFailure::script("判闪需要 OCR 引擎"))?;
-        let panel = PanelOcr::new(engine.as_ref(), OCR_MIN_CONFIDENCE, cancelled)
+        let cancelled = || cancel.is_cancelled() || ctx.check().is_err();
+        let panel = PanelOcr::new(engine.as_ref(), OCR_MIN_CONFIDENCE, &cancelled)
             .map_err(WorkflowFailure::script)?;
-        let action = ActionContext::new(ctx, cancelled);
+        // SPEC-11：脚本失败只取消本次观察。真实等待订阅子令牌，回放仍由注入的等待器推进。
+        let clock = CaptureClock {
+            clock: ctx.clock.as_ref(),
+            token: cancel,
+        };
+        let action = if ctx.sleeper.is_some() {
+            ActionContext::new(ctx, &cancelled)
+        } else {
+            ActionContext::new(&clock, &cancelled)
+        };
         let mut cursor = FrameCursor::new(ctx.frame_hub.as_ref(), ctx.expected_video_gen);
         let mut window_start = start;
         let mut deadline = start.saturating_add(DIALOG_TIMEOUT_MS);
@@ -211,12 +214,13 @@ impl HuntRound<'_, '_, '_> {
             .into_iter()
             .enumerate()
         {
+            let mut miss_cache = OcrMissCache::default();
             loop {
                 let cutoff = || {
                     if stage == DialogStage::First
                         && let Some(deadline) = script_deadline
                     {
-                        deadline.load(Ordering::Relaxed)
+                        deadline.load(Ordering::Acquire)
                     } else {
                         deadline
                     }
@@ -254,7 +258,12 @@ impl HuntRound<'_, '_, '_> {
                     }
                 };
                 let text = panel
-                    .read_dialog_text(&frame, region)
+                    .read_dialog_text_cached(
+                        &frame,
+                        region,
+                        if battle { "battle" } else { "dialog" },
+                        &mut miss_cache,
+                    )
                     .map_err(WorkflowFailure::script)?;
                 action.check()?;
                 let seen_at = action.now_ms();
@@ -274,5 +283,14 @@ impl HuntRound<'_, '_, '_> {
             }
         }
         Ok(times[1].saturating_sub(times[0]) as f64 / 1000.0)
+    }
+}
+
+// SPEC-11：普通撞闪脚本结束后，即便停帧也要唤醒首段观察者，使新期限立刻生效。
+pub(super) fn start_first_timeout(ctx: &AutomationContext<'_>, deadline: &AtomicU64) {
+    let now = ctx.action_context().now_ms();
+    deadline.store(now.saturating_add(DIALOG_TIMEOUT_MS), Ordering::Release);
+    if let Some(wake) = ctx.frame_hub.frame_wake() {
+        wake.notify();
     }
 }

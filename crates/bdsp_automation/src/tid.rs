@@ -349,6 +349,15 @@ fn capture(
     progress(0);
     let _overlay = BlinkOverlayGuard::new(ctx.sink, ctx.expected_video_gen);
     let result = capture_seed_munchlax_64(&action, |event| match event {
+        BlinkEvent::Diagnostics {
+            skipped_frames,
+            ring_overflows,
+        } => ctx.sink.on_log(
+            Phase::Capture,
+            "tid",
+            Some(key),
+            format!("眨眼采集跳帧 {skipped_frames}，环溢出 {ring_overflows}"),
+        ),
         BlinkEvent::Progress(value) => progress(value.done as u32),
         BlinkEvent::Sample(sample) => {
             ctx.sink

@@ -1,17 +1,18 @@
 use std::{
     fs,
     path::PathBuf,
-    sync::{Arc, mpsc},
+    sync::{Arc, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
-use arbiter::VirtualClock;
+use arbiter::{CancelToken, Clock, VirtualClock};
 use bdsp_core_gateway::{
     CoreGateway, GatewayEventEnvelope, GatewayOptions, SYNTHETIC_VIDEO_ID, SYNTHETIC_VIDEO_NAME,
     VIRTUAL_EASYCON_PORT,
 };
 use bdsp_rng::{SeedPair64, Xorshift128};
+use controller_port::{ControllerPort, SwitchButton, SwitchReport};
 use serde_json::{Value, json};
 use video_hub::{FrameHub, PixelFormat};
 
@@ -54,32 +55,86 @@ fn wait_for(
     }
 }
 
-fn advance_frame(core: &CoreGateway, clock: &VirtualClock, at_ms: u64) {
-    clock.advance_to(at_ms);
-    let hub = core.frame_hub();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if hub
-            .latest(hub.generation())
-            .is_ok_and(|frame| frame.captured_at_ms == at_ms)
-        {
-            // 动作轮询以虚拟时间等待下一次读取。先等该帧发布，再越过 10ms 轮询边界。
-            clock.advance_by(Duration::from_millis(12));
-            break;
-        }
-        assert!(Instant::now() < deadline, "合成视频未发布 {at_ms}ms 的帧");
-        thread::park_timeout(Duration::from_millis(2));
+// SPEC-18：进度和串口写成功都早于租期起算。只在按下 L 后登记计时等待时通知驱动方。
+struct CaptureTimeline {
+    time: VirtualClock,
+    controller: OnceLock<ControllerPort>,
+    holding: mpsc::Sender<u64>,
+}
+
+impl Clock for CaptureTimeline {
+    fn now_ms(&self) -> u64 {
+        self.time.now_ms()
     }
+
+    fn now_instant(&self) -> Instant {
+        self.time.now_instant()
+    }
+
+    fn is_virtual(&self) -> bool {
+        true
+    }
+
+    fn advance_signal(&self) -> Option<(u64, CancelToken)> {
+        let signal = self.time.advance_signal()?;
+        if thread::current().name() == Some("manual-capture")
+            && self.controller.get().unwrap().output().report.buttons == [SwitchButton::L]
+        {
+            self.holding.send(signal.0).unwrap();
+        }
+        Some(signal)
+    }
+}
+
+fn advance_frame(core: &CoreGateway, clock: &CaptureTimeline, at_ms: u64) {
+    let hub = core.frame_hub();
+    let generation = hub.generation();
+    let (sent, published) = mpsc::channel();
+    // SPEC-15：注册与发布共用锁。回调只发回执，注销返回时该帧的所有钩子（含 ROI 入环）均已退出。
+    let guard = hub
+        .on_publish(
+            generation,
+            Box::new(move |frame| {
+                if frame.captured_at_ms == at_ms {
+                    let _ = sent.send(frame.frame_seq);
+                }
+            }),
+        )
+        .unwrap()
+        .expect("合成源必须支持发布钩子");
+    assert!(clock.time.advance_to(at_ms));
+    let seq = published
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap_or_else(|error| panic!("合成视频未发布 {at_ms}ms 的帧: {error}"));
+    drop(guard);
+    assert_eq!(hub.latest(generation).unwrap().frame_seq, seq);
+}
+
+fn wait_open(rx: &mpsc::Receiver<GatewayEventEnvelope>) {
+    // SPEC-15：闭眼转睁眼立即上报，只有真实识别消费了 ROI 才有这条回执。
+    wait_for(rx, |e| {
+        e["type"] == "overlay"
+            && e["overlay"]["matchPreview"] == false
+            && e["overlay"]["matchConfigId"] == "config_fixture.json"
+            && e["overlay"]["blinking"] == false
+    });
 }
 
 #[test]
 fn synthetic_devices_template_capture_script_and_preflight() {
     let dir = Temp::new();
-    let clock = Arc::new(VirtualClock::default());
+    let (holding, holds) = mpsc::channel();
+    let clock = Arc::new(CaptureTimeline {
+        time: VirtualClock::default(),
+        controller: OnceLock::new(),
+        holding,
+    });
     let mut options = GatewayOptions::new(&dir.0, dir.0.join("scripts"));
     options.synthetic.enabled = true;
     options.clock = Some(clock.clone());
     let core = CoreGateway::new(options).unwrap();
+    let port = clock.controller.get_or_init(|| core.controller_port());
+    let mut reports = port.subscribe_output();
     let rx = core.subscribe_events();
     let devices = request(&core, "devices.list", json!({}));
     assert!(
@@ -143,8 +198,8 @@ fn synthetic_devices_template_capture_script_and_preflight() {
         json!({"configId":"config_fixture.json", "mode":"seed"}),
     );
 
-    thread::park_timeout(Duration::from_millis(90));
-    // 只推进真实追踪器需要的帧。等待每个进度和新视频头，避免把多个虚拟帧合并。
+    // 注册时同步取得首帧，等实际识别后才允许推进首眨。
+    wait_open(&rx);
     let mut rng = Xorshift128::new(SeedPair64(0x1234_5678_9ABC_DEF0, 0x1234_FEDC_BA98_7654));
     let mut done = 0u64;
     for i in 0..550 {
@@ -158,19 +213,32 @@ fn synthetic_devices_template_capture_script_and_preflight() {
         wait_for(&rx, |value| {
             value["type"] == "capture.progress" && value["done"] == done
         });
-        if done.is_multiple_of(10) && done < 40 {
-            // 保活具有真实串口路径，时间至少满足 100 ms 的按键租期。
-            thread::park_timeout(Duration::from_millis(60));
+        let keepalive = done.is_multiple_of(10) && done < 40;
+        if keepalive {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let at = holds
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("未进入保活租期");
+                if at == begin {
+                    break;
+                }
+                assert!(at < begin);
+            }
+            assert_eq!(port.output().report.buttons, [SwitchButton::L]);
             advance_frame(&core, &clock, begin + 120);
-            thread::park_timeout(Duration::from_millis(40));
+            while reports.next_until(deadline).expect("等待保活松键").report
+                != SwitchReport::NEUTRAL
+            {}
         }
         if blink == 1 {
             advance_frame(&core, &clock, begin + 356);
-            thread::park_timeout(Duration::from_millis(45));
         }
         advance_frame(&core, &clock, begin + 820);
-        thread::park_timeout(Duration::from_millis(40));
+        wait_open(&rx);
         if done == 40 {
+            // 末眨进度允许继续升级双眨。只有消费了超过 700 ms 的样本并成功求解才会写入最近 Seed。
+            wait_for(&rx, |e| e["type"] == "capture.lastSuccessfulSeed");
             break;
         }
     }
@@ -194,7 +262,6 @@ fn synthetic_devices_template_capture_script_and_preflight() {
             .count()
             == 9)
     );
-
     let script = "WAIT 10000\nA 50\n";
     request(
         &core,

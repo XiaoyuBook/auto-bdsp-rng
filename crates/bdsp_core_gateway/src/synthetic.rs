@@ -13,7 +13,7 @@ use controller_port::{MockEasyConTransport, SerialTransport};
 use serde::Deserialize;
 use table_and_logs::{LogHub, LogLevel, LogMessage};
 use video_hub::{
-    CaptureCancellation, CaptureSource, PixelFormat, PlaneLayout, RawFrame, VideoError,
+    CaptureCancellation, CaptureSource, FrameWake, PixelFormat, PlaneLayout, RawFrame, VideoError,
     synthetic::{Encoding, Fault, Recording, SyntheticSource},
 };
 
@@ -93,17 +93,43 @@ pub(crate) fn open_synthetic(
         options.scenario.as_deref(),
         Some("blink64" | "tid_punctual")
     );
-    let cadence =
-        SyntheticSource::color_bars(source_id, generation, WIDTH, HEIGHT, FPS, Fault::None)
-            .map_err(GatewayError::from_error)?;
+    let cadence = SyntheticSource::color_bars(
+        source_id.clone(),
+        generation,
+        WIDTH,
+        HEIGHT,
+        FPS,
+        Fault::None,
+    )
+    .map_err(GatewayError::from_error)?;
+    let virtual_frame = RawFrame {
+        source_id: source_id.clone(),
+        frame_id: 0,
+        frame_seq: 0,
+        video_generation: generation,
+        captured_at_ms: 0,
+        width: WIDTH,
+        height: HEIGHT,
+        pixel_format: PixelFormat::Bgra8,
+        planes: vec![PlaneLayout {
+            offset: 0,
+            stride: WIDTH as usize * 4,
+        }],
+        bytes: Arc::new(Vec::new()),
+    };
     let frames = fixture_pixels();
     let start = clock.now_ms();
     Ok(Box::new(BlinkVideo {
         cadence,
+        source_id,
+        generation,
         clock,
         start,
         frames,
         blink: BlinkSchedule::new(tid),
+        virtual_seq: virtual_frame.frame_seq,
+        virtual_last_ms: None,
+        virtual_frame: Arc::new(virtual_frame),
     }))
 }
 
@@ -150,10 +176,15 @@ fn open_recording(
 
 struct BlinkVideo {
     cadence: SyntheticSource,
+    source_id: String,
+    generation: u64,
     clock: Arc<dyn Clock>,
     start: u64,
     frames: [Arc<Vec<u8>>; 4],
     blink: BlinkSchedule,
+    virtual_seq: u64,
+    virtual_last_ms: Option<u64>,
+    virtual_frame: Arc<RawFrame>,
 }
 
 impl CaptureSource for BlinkVideo {
@@ -161,7 +192,53 @@ impl CaptureSource for BlinkVideo {
         self.cadence.cancellation()
     }
 
+    fn is_virtual(&self) -> bool {
+        self.clock.is_virtual()
+    }
+
+    fn wait_for_advance(&self, wake: &FrameWake, version: u64) -> bool {
+        let (Some((now, advanced)), Some(cancel)) =
+            (self.clock.advance_signal(), self.cancellation())
+        else {
+            return false;
+        };
+        // SPEC-06：每毫秒只生成一帧。若空读后已经换刻就立即重读，否则同时监听时钟与换代。
+        if self.virtual_last_ms == Some(now) {
+            wake.wait_for_change(version, &cancel, advanced.cancelled());
+        }
+        true
+    }
+
     fn next_frame(&mut self, timeout_ms: u64) -> Result<Arc<RawFrame>, VideoError> {
+        if self.clock.is_virtual() {
+            if self
+                .cadence
+                .cancellation()
+                .is_some_and(|cancel| cancel.is_cancelled())
+            {
+                return Err(VideoError::SourceLost);
+            }
+            let captured_at_ms = self.clock.now_ms();
+            if self.virtual_last_ms == Some(captured_at_ms) {
+                return Err(VideoError::NoFrames);
+            }
+            self.virtual_last_ms = Some(captured_at_ms);
+            self.virtual_seq = self
+                .virtual_seq
+                .checked_add(1)
+                .ok_or(VideoError::InvalidFrame)?;
+            let index = self
+                .blink
+                .frame_index(captured_at_ms.saturating_sub(self.start));
+            let mut frame = (*self.virtual_frame).clone();
+            frame.source_id.clone_from(&self.source_id);
+            frame.frame_id = self.virtual_seq;
+            frame.frame_seq = self.virtual_seq;
+            frame.video_generation = self.generation;
+            frame.captured_at_ms = captured_at_ms;
+            frame.bytes = self.frames[index].clone();
+            return Ok(Arc::new(frame));
+        }
         let mut frame = Arc::unwrap_or_clone(self.cadence.next_frame(timeout_ms)?);
         frame.captured_at_ms = self.clock.now_ms();
         let index = self
@@ -337,6 +414,78 @@ mod tests {
         blink::{BlinkMode, BlinkTracker, recover_player_seed},
         munchlax::recover_munchlax_seed,
     };
+
+    #[test]
+    fn virtual_source_parks_once_per_tick_and_stops_without_a_tick() {
+        use arbiter::{CancelToken, VirtualClock};
+        use std::{
+            num::NonZeroUsize,
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                mpsc,
+            },
+            time::Duration,
+        };
+        use video_hub::{FrameHub, VideoCapture};
+
+        struct Driven {
+            time: VirtualClock,
+            reads: AtomicUsize,
+            waiting: mpsc::Sender<(u64, usize)>,
+        }
+        impl Clock for Driven {
+            fn is_virtual(&self) -> bool {
+                true
+            }
+            fn now_ms(&self) -> u64 {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.time.now_ms()
+            }
+            fn advance_signal(&self) -> Option<(u64, CancelToken)> {
+                let pair = self.time.advance_signal().unwrap();
+                self.waiting
+                    .send((pair.0, self.reads.load(Ordering::Relaxed)))
+                    .unwrap();
+                Some(pair)
+            }
+        }
+
+        for direct_cancel in [true, false] {
+            let (waiting, parked) = mpsc::channel();
+            let clock = Arc::new(Driven {
+                time: VirtualClock::default(),
+                reads: AtomicUsize::new(0),
+                waiting,
+            });
+            let mut capture = VideoCapture::new(NonZeroUsize::MIN, 30, 80).unwrap();
+            let hub = capture.hub();
+            let source = open_synthetic(&SyntheticOptions::default(), 1, clock.clone()).unwrap();
+            let cancel = source.cancellation().unwrap();
+            let limit = Duration::from_secs(5);
+            capture.start(source, 3000).unwrap();
+            let (_, mut reads) = parked.recv_timeout(limit).unwrap();
+            for at in [1, 2, 820, 50_000] {
+                assert!(clock.time.advance_to(at));
+                // 每次推进只读一帧和一次同刻空帧，下一次读取必须等到推进。
+                reads += 2;
+                assert_eq!(parked.recv_timeout(limit).unwrap(), (at, reads));
+                assert_eq!(hub.latest(1).unwrap().captured_at_ms, at);
+            }
+            if direct_cancel {
+                // SPEC-06：源单独取消时没有停机换代，仍须唤醒采集线程并交付故障。
+                let wake = hub.frame_wake().unwrap();
+                let version = wake.version();
+                cancel.cancel();
+                assert!(
+                    wake.wait(version, limit, std::future::pending()),
+                    "冻结时钟下源取消未唤醒采集"
+                );
+                assert_eq!(hub.latest(1).unwrap_err(), VideoError::SourceLost);
+            }
+            capture.stop(3000).unwrap();
+            assert_eq!(hub.latest(1).unwrap_err(), VideoError::FrameExpired);
+        }
+    }
 
     #[test]
     fn projected_schedule_recovers_both_fixture_seeds() {

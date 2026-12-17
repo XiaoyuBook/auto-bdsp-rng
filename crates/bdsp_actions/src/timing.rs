@@ -3,7 +3,7 @@
 use std::{fmt, sync::Arc, time::Duration};
 
 use controller_port::{ControllerError, ControllerLease, SwitchButton, SwitchReport};
-use video_hub::{FrameHub, RawFrame, VideoError};
+use video_hub::{FrameHub, FrameWake, RawFrame, VideoError};
 use vision_ops::pixel::{
     Connectivity, HsvRange, ImageView, PixelError, PixelFormat, Plane, Rect, connected_components,
 };
@@ -13,8 +13,18 @@ pub trait ActionClock: Send + Sync {
     /// 返回自共享单调原点起的整数毫秒。
     fn now_ms(&self) -> u64;
 
+    /// 复核当前单调毫秒。读钟会推进回放的实现须提供无副作用的读数。
+    fn peek_ms(&self) -> u64 {
+        self.now_ms()
+    }
+
     /// 等待给定时长，回放可推进虚拟时间并发布到期帧。允许提前醒来。
     fn sleep(&self, duration: Duration);
+
+    /// 空读后尝试按版本和剩余时长等待。已等待返回 true，false 交由原有时钟推进。
+    fn try_wait_frame(&self, _wake: &FrameWake, _version: u64, _budget: Duration) -> bool {
+        false
+    }
 }
 
 /// 生产时钟，沿用视频采集的单调原点。
@@ -28,6 +38,11 @@ impl ActionClock for SystemActionClock {
 
     fn sleep(&self, duration: Duration) {
         std::thread::sleep(duration);
+    }
+
+    fn try_wait_frame(&self, wake: &FrameWake, version: u64, budget: Duration) -> bool {
+        wake.wait(version, budget, std::future::pending());
+        true
     }
 }
 
@@ -117,6 +132,10 @@ impl<'a> ActionContext<'a> {
         self.clock.now_ms()
     }
 
+    pub(crate) fn peek_ms(self) -> u64 {
+        self.clock.peek_ms()
+    }
+
     /// 在耗时操作前后检查停止。收到停止返回 `Cancelled`。
     pub fn check(self) -> Result<(), ActionError> {
         if self.cancel.is_cancelled() {
@@ -188,6 +207,7 @@ pub struct FrameCursor<'a> {
     hub: &'a dyn FrameHub,
     generation: u64,
     last_seq: Option<u64>,
+    skipped_frames: u64,
 }
 
 impl<'a> FrameCursor<'a> {
@@ -197,7 +217,20 @@ impl<'a> FrameCursor<'a> {
             hub,
             generation,
             last_seq: None,
+            skipped_frames: 0,
         }
+    }
+
+    /// 已接受的相邻帧之间缺少的序号总数。首帧没有参照，不计入缺口。
+    pub fn skipped_frames(&self) -> u64 {
+        self.skipped_frames
+    }
+
+    fn accept(&mut self, seq: u64) {
+        if let Some(last) = self.last_seq {
+            self.skipped_frames = self.skipped_frames.saturating_add(seq - last - 1);
+        }
+        self.last_seq = Some(seq);
     }
 
     /// 等待下一张独立帧。`not_before_ms` 和 `deadline_ms` 均为包含边界的绝对单调毫秒。
@@ -219,7 +252,22 @@ impl<'a> FrameCursor<'a> {
         not_before_ms: u64,
         deadline_ms: impl Fn() -> u64,
     ) -> Result<Arc<RawFrame>, ActionError> {
+        self.next_from(ctx, not_before_ms, deadline_ms, |frame| {
+            Ok(Some((frame.frame_seq, frame.captured_at_ms, frame)))
+        })
+    }
+
+    // SPEC-06：单槽与局部缓存共用同一等待和门禁。先读通知版本，再核对实时快照并取一项。
+    pub(crate) fn next_from<T>(
+        &mut self,
+        ctx: ActionContext<'_>,
+        not_before_ms: u64,
+        deadline_ms: impl Fn() -> u64,
+        mut take: impl FnMut(Arc<RawFrame>) -> Result<Option<(u64, u64, T)>, ActionError>,
+    ) -> Result<T, ActionError> {
+        let wake = self.hub.frame_wake();
         loop {
+            let observed = wake.map(|wake| (wake, wake.version()));
             ctx.check()?;
             let now = ctx.now_ms();
             // SPEC-11: 撞闪脚本和取帧并发，首段等待期间脚本结束后需立即启用真实期限。
@@ -233,21 +281,37 @@ impl<'a> FrameCursor<'a> {
                 Ok(frame) if frame.video_generation != self.generation => {
                     return Err(ActionError::Video(VideoError::FrameExpired));
                 }
-                Ok(frame)
-                    if frame.captured_at_ms >= not_before_ms
-                        && frame.captured_at_ms <= deadline_ms
-                        && self.last_seq.is_none_or(|last| frame.frame_seq > last) =>
-                {
-                    self.last_seq = Some(frame.frame_seq);
-                    return Ok(frame);
+                Ok(frame) => {
+                    if let Some((seq, at, item)) = take(frame)?
+                        && (not_before_ms..=deadline_ms).contains(&at)
+                        && self.last_seq.is_none_or(|last| seq > last)
+                    {
+                        self.accept(seq);
+                        return Ok(item);
+                    }
                 }
-                Ok(_) | Err(VideoError::NoFrames) => {}
+                Err(VideoError::NoFrames) => {}
                 Err(err) => return Err(ActionError::Video(err)),
             }
             if now == deadline_ms {
                 return Err(ActionError::TimedOut);
             }
-            ctx.wait_until(now.saturating_add(POLL_MS).min(deadline_ms))?;
+            // SPEC-06/11：版本在读快照前取得。未收到通知时最多等 10 ms，复查推导的断流和动态期限。
+            let due = now.saturating_add(POLL_MS).min(deadline_ms);
+            if let Some((wake, version)) = observed {
+                let remaining = due.saturating_sub(ctx.peek_ms());
+                if remaining == 0 || wake.version() != version {
+                    continue;
+                }
+                // SPEC-15：同一虚拟毫秒也可能先空读再入环，必须让发布通知直接打断取帧等待。
+                if ctx
+                    .clock
+                    .try_wait_frame(wake, version, Duration::from_millis(remaining))
+                {
+                    continue;
+                }
+            }
+            ctx.wait_until(due)?;
         }
     }
 }

@@ -183,6 +183,68 @@ pub struct PanelOcr<'a> {
     cancelled: &'a dyn Fn() -> bool,
 }
 
+#[derive(Default)]
+pub struct OcrMissCache {
+    last: Option<MissKey>,
+}
+
+struct MissKey {
+    generation: u64,
+    source_id: String,
+    stage: String,
+    region: RectPx,
+    width: u32,
+    height: u32,
+    bytes: Vec<u8>,
+}
+
+impl OcrMissCache {
+    /// 只缓存当前阶段上一次 `Unreadable` 的裁剪结果。命中、错误、代数或来源变化都会清空。
+    pub fn should_skip(
+        &self,
+        generation: u64,
+        source_id: &str,
+        stage: &str,
+        region: RectPx,
+        image: &RgbaImage,
+    ) -> bool {
+        self.last.as_ref().is_some_and(|last| {
+            last.generation == generation
+                && last.source_id == source_id
+                && last.stage == stage
+                && last.region == region
+                && last.width == image.width()
+                && last.height == image.height()
+                && last.bytes == image.bytes()
+        })
+    }
+
+    /// 记录一次有效的未命中。调用方必须在 `Unreadable` 语义成立时调用。
+    pub fn record_miss(
+        &mut self,
+        generation: u64,
+        source_id: &str,
+        stage: &str,
+        region: RectPx,
+        image: &RgbaImage,
+    ) {
+        self.last = Some(MissKey {
+            generation,
+            source_id: source_id.to_owned(),
+            stage: stage.to_owned(),
+            region,
+            width: image.width(),
+            height: image.height(),
+            bytes: image.bytes().to_owned(),
+        });
+    }
+
+    /// 命中或错误后清除缓存，避免跨阶段复用旧的未命中。
+    pub fn clear(&mut self) {
+        self.last = None;
+    }
+}
+
 impl<'a> PanelOcr<'a> {
     /// 置信度下限包含端点，必须在 `0..=1` 内。无效选项在执行任何外部操作前返回。
     pub fn new(
@@ -390,11 +452,59 @@ impl<'a> PanelOcr<'a> {
         region: RectPx,
     ) -> Result<Option<String>, PanelOcrError> {
         self.check_cancel()?;
-        self.recognize_owned(
-            crop(frame, region)?,
-            OcrPath::DetRec,
-            OcrConstraint::FreeText,
-        )
+        self.read_dialog_text_image(crop(frame, region)?)
+    }
+
+    /// 识别调用方已裁剪的对话图像，避免阶段内去重时再次裁剪同一帧。
+    pub fn read_dialog_text_image(
+        &self,
+        image: RgbaImage,
+    ) -> Result<Option<String>, PanelOcrError> {
+        self.recognize_owned(image, OcrPath::DetRec, OcrConstraint::FreeText)
+    }
+
+    /// 在一个判闪阶段内按裁剪图像去重未命中，命中或错误都会清空缓存。
+    pub fn read_dialog_text_cached(
+        &self,
+        frame: &RawFrame,
+        region: RectPx,
+        stage: &str,
+        cache: &mut OcrMissCache,
+    ) -> Result<Option<String>, PanelOcrError> {
+        // SPEC-06: 缓存命中也必须尊重入口取消，避免已停止任务返回旧的未命中结果。
+        self.check_cancel()?;
+        let image = crop(frame, region)?;
+        if cache.should_skip(
+            frame.video_generation,
+            &frame.source_id,
+            stage,
+            region,
+            &image,
+        ) {
+            return Ok(None);
+        }
+        // SPEC-06: 裁剪和去重后再次检查，耗时识别前仍须立即响应停止。
+        self.check_cancel()?;
+        match self.read_dialog_text_image(image.clone()) {
+            Ok(Some(text)) => {
+                cache.clear();
+                Ok(Some(text))
+            }
+            Ok(None) => {
+                cache.record_miss(
+                    frame.video_generation,
+                    &frame.source_id,
+                    stage,
+                    region,
+                    &image,
+                );
+                Ok(None)
+            }
+            Err(error) => {
+                cache.clear();
+                Err(error)
+            }
+        }
     }
 
     fn check_cancel(&self) -> Result<(), PanelOcrError> {

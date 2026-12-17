@@ -1,7 +1,7 @@
 use std::{
     fs,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -30,6 +30,14 @@ impl Fixture {
 
     // SPEC-18: 自动测种的保活由手柄写入完成后建立的业务等待驱动。空闲等帧时不推进计时。
     fn with_keepalive(ocr: MockOcrEngine, controller: Option<&MockEasyConTransport>) -> Self {
+        Self::configured(ocr, controller, |_, _| {})
+    }
+
+    fn configured(
+        ocr: MockOcrEngine,
+        controller: Option<&MockEasyConTransport>,
+        configure: impl FnOnce(&mut GatewayOptions, &Arc<VirtualClock>),
+    ) -> Self {
         let mut bytes = [0; 8];
         getrandom::fill(&mut bytes).unwrap();
         let dir = std::env::temp_dir().join(format!(
@@ -55,6 +63,7 @@ impl Fixture {
                 }
             }));
         }
+        configure(&mut options, &clock);
         let core = CoreGateway::new(options).unwrap();
         if let Some(pad) = controller {
             core.controller_port()
@@ -213,6 +222,68 @@ fn calibration_suggests_one_point_two_times_the_measured_interval_in_either_mode
                 < 1e-10
         );
     }
+}
+
+#[test]
+fn calibration_starts_the_100ms_sampling_window_after_warmup_and_cancels_warmup() {
+    let (first_seen_tx, first_seen_rx) = mpsc::channel();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = calls.clone();
+    let engine = MockOcrEngine::new(move |_, _| {
+        let call = seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if call == 0 {
+            first_seen_tx.send(()).unwrap();
+        }
+        Ok((if call == 0 { "出现了" } else { "去吧" }.into(), 0.99))
+    })
+    .with_warmup(move |cancelled| {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(150) {
+            if cancelled() {
+                return Err(vision_ops::ocr::OcrError::Cancelled);
+            }
+            thread::yield_now();
+        }
+        Ok(())
+    });
+    let fixture = Fixture::new(engine);
+    publish_gray(&fixture, 1, 32, 20, &[220; 640]);
+    let core = fixture.core.clone();
+    let calibration = thread::spawn(move || {
+        core.request(
+            "ocr.calibrateShiny",
+            json!({"timeoutMs":100,"starter":false}),
+        )
+    });
+    first_seen_rx.recv().unwrap();
+    publish_gray(&fixture, 2, 32, 20, &[220; 640]);
+    let result = calibration.join().unwrap().unwrap();
+    assert_eq!(result["intervalMs"], 1);
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (cancel_seen_tx, cancel_seen_rx) = mpsc::channel();
+    let engine = MockOcrEngine::fixed("出现了", 0.99).with_warmup(move |cancelled| {
+        entered_tx.send(()).unwrap();
+        while !cancelled() {
+            thread::yield_now();
+        }
+        cancel_seen_tx.send(()).unwrap();
+        Err(vision_ops::ocr::OcrError::Cancelled)
+    });
+    let fixture = Fixture::new(engine);
+    publish_gray(&fixture, 1, 32, 20, &[220; 640]);
+    let core = fixture.core.clone();
+    let calibration = thread::spawn(move || {
+        core.request(
+            "ocr.calibrateShiny",
+            json!({"timeoutMs":100,"starter":false}),
+        )
+    });
+    entered_rx.recv().unwrap();
+    fixture.request("ocr.cancel", json!({}));
+    cancel_seen_rx.recv().unwrap();
+    let error = calibration.join().unwrap().unwrap_err();
+    assert_eq!(error.code.as_deref(), Some("OCR_CANCELLED"));
 }
 
 fn publish_gray(fixture: &Fixture, at: u64, width: u32, height: u32, pixels: &[u8]) {
@@ -761,6 +832,115 @@ fn keepalive_lease_and_write_errors_are_visible_in_manual_and_probe() {
         wait_event(&rx, |e| e["type"] == "capture.result");
         assert!(fixture.request("capture.state", json!({}))["lastSuccessfulSeed"].is_null());
         drop(lease);
+    }
+}
+
+#[test]
+fn spec06_manual_capture_rejects_a_queued_tenth_blink_on_window_close() {
+    use std::sync::{Mutex, mpsc};
+    use video_hub::{CaptureSource, RawFrame, VideoError};
+
+    struct BlockedClock {
+        clock: Arc<VirtualClock>,
+        entered: mpsc::Sender<()>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    }
+    impl Clock for BlockedClock {
+        fn now_ms(&self) -> u64 {
+            let now = self.clock.now_ms();
+            if now == 19_000 && thread::current().name() == Some("manual-capture") {
+                self.entered.send(()).unwrap();
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+            }
+            now
+        }
+    }
+
+    struct ClosedWindow(mpsc::Sender<()>);
+    impl CaptureSource for ClosedWindow {
+        fn next_frame(&mut self, _: u64) -> Result<Arc<RawFrame>, VideoError> {
+            Err(VideoError::WindowClosed)
+        }
+        fn stop(&mut self, _: u64) -> Result<(), VideoError> {
+            self.0.send(()).unwrap();
+            Ok(())
+        }
+    }
+
+    for (test, holding) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (entered, blocked) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let fixture = Fixture::configured(MockOcrEngine::fixed("", 0.99), None, |opts, clock| {
+            if holding {
+                return;
+            }
+            opts.clock = Some(Arc::new(BlockedClock {
+                clock: clock.clone(),
+                entered,
+                resume: Mutex::new(resume),
+            }));
+        });
+        saved_seed(&fixture, "normal", 0, false);
+        let rx = fixture.core.subscribe_events();
+        let mock = mock_controller(&fixture);
+        fixture.request(
+            "capture.start",
+            json!({"seedConfigId":SEED_CONFIG_ID,"mode":"seed","test":test}),
+        );
+        wait_eye(&rx, false);
+        for done in 1..=9 {
+            publish_eye(&fixture, 2000 * done, true);
+            wait_event(&rx, |e| {
+                e["type"] == "capture.progress" && e["done"] == done
+            });
+            publish_eye(&fixture, 2000 * done + 800, false);
+            wait_eye(&rx, false);
+        }
+        // SPEC-06/18：分别在第十眨入环后、L 已写出但虚拟租期尚未结束时关闭窗口。
+        let before = mock.reports().len();
+        if !holding {
+            assert!(fixture.clock.advance_to(19_000));
+            blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        publish_eye(&fixture, 20_000, true);
+        if holding {
+            assert!(mock.wait_for_reports(before + 1, Instant::now() + Duration::from_secs(5)));
+            assert_eq!(mock.reports()[before].buttons, [SwitchButton::L]);
+        }
+        let (stopped, failed) = mpsc::channel();
+        let generation = fixture.core.frame_hub().generation();
+        let video = fixture.core.video_capture();
+        let started = video.lock().unwrap().start(ClosedWindow(stopped), 3000);
+        assert_eq!(started, Ok(generation));
+        failed.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            fixture.core.frame_hub().hard_fault(generation),
+            Some(VideoError::WindowClosed)
+        );
+        if holding {
+            assert!(
+                mock.wait_for_reports(before + 2, Instant::now() + Duration::from_secs(5)),
+                "虚拟时间暂停时硬故障未打断 L 租期"
+            );
+            assert_eq!(mock.reports()[before + 1], SwitchReport::NEUTRAL);
+        } else {
+            release.send(()).unwrap();
+        }
+        let result = wait_event(&rx, |e| e["type"] == "capture.result");
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["message"], "VIDEO_WINDOW_CLOSED");
+        assert_eq!(
+            mock.reports()
+                .iter()
+                .filter(|r| r.buttons.contains(&SwitchButton::L))
+                .count(),
+            usize::from(holding)
+        );
+        video.lock().unwrap().stop(3000).unwrap();
     }
 }
 

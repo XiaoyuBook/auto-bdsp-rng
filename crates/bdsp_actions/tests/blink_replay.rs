@@ -4,7 +4,7 @@ use std::{
     num::NonZeroUsize,
     path::PathBuf,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -19,7 +19,7 @@ use bdsp_actions::{
     controller_port::{ControllerPort, MockEasyConTransport, SwitchButton, SwitchReport},
     timing::{ActionClock, ActionContext, ActionError},
     video_hub::{
-        CaptureSource, FrameHub, LatestFrameHub, PixelFormat, PlaneLayout, RawFrame,
+        CaptureSource, FrameHub, LatestFrameHub, PixelFormat, PlaneLayout, RawFrame, VideoError,
         synthetic::{Encoding, Fault, Recording, SyntheticSource},
     },
     vision_ops::pixel::{GrayImage, Rect},
@@ -299,6 +299,169 @@ fn identical_open_roi_after_final_blink_still_closes_the_window() {
     assert_eq!(obs.blinks, [0]);
     assert_eq!(ms(obs.offset_time), 500);
     assert_eq!(clock.now_ms(), 1300);
+}
+
+#[test]
+fn a_single_closed_frame_survives_stalls_within_the_eye_buffer() {
+    for stall in [20, 50, 100, 200] {
+        for gap in [1, 8, 17] {
+            // 最小反例：读取睁眼后停顿 20 ms，期间闭眼一帧，下一张睁眼已覆盖单槽。
+            let frames = [
+                (1000, false),
+                (1001, true),
+                (1001 + gap, false),
+                (1800, false),
+            ];
+            let hub = hub();
+            let clock = Replay::new(&hub, 0, &frames, None);
+            let eye = eye();
+            let capture = BlinkCapture {
+                ctx: ActionContext::new(&clock, &|| false),
+                hub: &hub,
+                video_generation: 1,
+                template: &eye,
+                config: BlinkCaptureConfig {
+                    timeout_ms: 1900,
+                    ..config(BlinkEntryMode::ManualOrConfigTest)
+                },
+                keepalive: None,
+            };
+            let mut progress = Vec::new();
+            let mut samples = Vec::new();
+            let result = capture_player_blinks(&capture, 1, |event| match event {
+                BlinkEvent::Sample(sample) => {
+                    samples.push(sample.blinking);
+                    if samples.len() == 1 {
+                        clock.sleep(Duration::from_millis(stall));
+                    }
+                }
+                BlinkEvent::Progress(blink) => progress.push(ms(blink.timestamp_sec)),
+                _ => {}
+            });
+            assert_eq!(progress, [1001], "stall={stall} gap={gap} {result:?}");
+            assert_eq!(result.unwrap().blinks, [0]);
+            assert_eq!(samples, [false, true, false]);
+            assert_eq!(clock.now_ms(), 1800);
+        }
+    }
+}
+
+#[test]
+fn pull_only_replay_consumes_the_first_closure_exactly_once() {
+    struct PullOnly(Mutex<VecDeque<RawFrame>>);
+    impl FrameHub for PullOnly {
+        fn publish(&self, _: Arc<RawFrame>) -> Result<(), VideoError> {
+            unreachable!()
+        }
+        fn latest(&self, _: u64) -> Result<Arc<RawFrame>, VideoError> {
+            Ok(Arc::new(
+                self.0.lock().unwrap().pop_front().expect("额外取帧"),
+            ))
+        }
+    }
+    let hub = hub();
+    let clock = Replay::new(&hub, 0, &[], None);
+    let eye = eye();
+    for count in [1, 2, 7, 20] {
+        let frames: Vec<_> = (1..=count)
+            .flat_map(|i| [(2000 * i, true), (2000 * i + 800, false)])
+            .collect();
+        let source = Replay::new(&hub, 0, &frames, None);
+        let pull = PullOnly(source.frames);
+        let capture = BlinkCapture {
+            ctx: ActionContext::new(&clock, &|| false),
+            hub: &pull,
+            video_generation: 1,
+            template: &eye,
+            config: config(BlinkEntryMode::ManualOrConfigTest),
+            keepalive: None,
+        };
+        let found = capture_player_blinks(&capture, count as usize, |_| {}).unwrap();
+        assert_eq!(found.intervals, vec![2; count as usize]);
+        assert_eq!(ms(found.offset_time), 2000 * count);
+        assert!(pull.0.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn spec15_shrinking_stream_reports_the_invalid_region_before_later_good_frames() {
+    for size in [(1, 2), (2, 1), (1, 1)] {
+        let hub = hub();
+        let clock = Replay::new(&hub, 0, &[(0, false), (5, true), (6, false)], None);
+        {
+            let mut pending = clock.frames.lock().unwrap();
+            (pending[0].width, pending[0].height) = size;
+        }
+        let eye = eye();
+        let capture = BlinkCapture {
+            ctx: ActionContext::new(&clock, &|| false),
+            hub: &hub,
+            video_generation: 1,
+            template: &eye,
+            config: config(BlinkEntryMode::ManualOrConfigTest),
+            keepalive: None,
+        };
+        let mut events = Vec::new();
+        let result = capture_player_blinks(&capture, 1, |event| events.push(event));
+        assert!(matches!(result, Err(BlinkActionError::InvalidRegion(_))));
+        assert_eq!(clock.now_ms(), 10);
+        assert!(matches!(
+            events.as_slice(),
+            [BlinkEvent::Sample(_), BlinkEvent::Diagnostics { .. }]
+        ));
+    }
+}
+
+#[test]
+fn spec06_new_observation_sees_only_its_generation_while_the_old_one_is_still_active() {
+    let hub = hub();
+    let eye = eye();
+    let clock = Replay::new(&hub, 0, &[(0, false)], None);
+    let old = BlinkCapture {
+        ctx: ActionContext::new(&clock, &|| false),
+        hub: &hub,
+        video_generation: 1,
+        template: &eye,
+        config: config(BlinkEntryMode::ManualOrConfigTest),
+        keepalive: None,
+    };
+    let mut seen = Vec::new();
+    let mut diagnostics = Vec::new();
+    let result = capture_player_blinks(&old, 1, |event| match event {
+        BlinkEvent::Sample(_) => {
+            let generation = hub.advance_generation();
+            let replay = Replay::new(&hub, 0, &[(0, true), (20, false), (810, false)], None);
+            let current = BlinkCapture {
+                ctx: ActionContext::new(&replay, &|| false),
+                video_generation: generation,
+                ..old
+            };
+            let obs = capture_player_blinks(&current, 1, |event| {
+                if let BlinkEvent::Sample(sample) = event {
+                    seen.push(sample.blinking);
+                }
+            })
+            .unwrap();
+            assert_eq!(obs.blinks, [0]);
+            assert_eq!(ms(obs.offset_time), 0);
+        }
+        BlinkEvent::Diagnostics { .. } => diagnostics.push(event),
+        _ => panic!("旧代不能接收新代进度"),
+    });
+    assert_eq!(
+        result,
+        Err(BlinkActionError::Action(ActionError::Video(
+            VideoError::FrameExpired
+        )))
+    );
+    assert_eq!(seen, [true, false]);
+    assert_eq!(
+        diagnostics,
+        [BlinkEvent::Diagnostics {
+            skipped_frames: 0,
+            ring_overflows: 0
+        }]
+    );
 }
 
 #[test]

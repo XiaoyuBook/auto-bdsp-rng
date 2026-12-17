@@ -13,8 +13,9 @@ use bdsp_actions::{
         blink_keepalive_due, capture_player_blinks, capture_seed_munchlax_64, player_seed_anchor,
         reidentify_seed_with_limit,
     },
-    timing::{ActionContext, ClockFns},
+    timing::ActionContext,
 };
+use bdsp_automation::ports::CaptureClock;
 use bdsp_config_store::seed_config::SeedKind;
 use bdsp_rng::{
     blink::{AdvAnchor, AdvanceMode, REGULAR_LAST_ADVANCE, ReidentifyMode, project_adv},
@@ -23,6 +24,7 @@ use bdsp_rng::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use table_and_logs::{LogLevel, LogMessage};
+use video_hub::FrameHub;
 
 use crate::{
     CoreGateway, GatewayError, decode,
@@ -402,13 +404,22 @@ impl CoreGateway {
         } else {
             None
         };
-        let clock = ClockFns {
-            now_ms: || self.clock.now_ms(),
-            sleep: |duration| {
-                token.wait_cancelled_until(Instant::now() + duration);
-            },
+        let clock = CaptureClock {
+            clock: self.clock.as_ref(),
+            token: &token,
         };
-        let cancelled = || token.is_cancelled() || self.frames.generation() != generation;
+        // SPEC-06/18：保活期间虚拟时间可能停住，同代故障仍须打断租期并松键，收尾保留故障原因。
+        let virtual_fault = || {
+            self.clock
+                .is_virtual()
+                .then(|| self.frames.hard_fault(generation))
+                .flatten()
+        };
+        let cancelled = || {
+            token.is_cancelled()
+                || self.frames.generation() != generation
+                || virtual_fault().is_some()
+        };
         let capture = BlinkCapture {
             ctx: ActionContext::new(&clock, &cancelled),
             hub: self.frames.as_ref(),
@@ -425,6 +436,15 @@ impl CoreGateway {
         let mut done = 0;
         let on_event = |event| {
             match event {
+                BlinkEvent::Diagnostics {
+                    skipped_frames,
+                    ring_overflows,
+                } => {
+                    log.context
+                        .insert("skippedFrames".into(), json!(skipped_frames));
+                    log.context
+                        .insert("ringOverflows".into(), json!(ring_overflows));
+                }
                 BlinkEvent::Progress(progress) => {
                     done = progress.done;
                     if !cancelled() {
@@ -508,6 +528,8 @@ impl CoreGateway {
                 "视频源已断开或切换，本次捕获已停止。".to_owned(),
                 None,
             )
+        } else if let Some(error) = virtual_fault() {
+            ("failed", ("observe", "采集"), error.to_string(), None)
         } else {
             match result {
                 Ok((seed, anchor)) => {

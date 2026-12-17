@@ -1,10 +1,13 @@
 use std::{
     collections::VecDeque,
+    future::Future,
     num::NonZeroUsize,
+    pin::pin,
     sync::{
         Arc, Condvar, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    task::{Context, Wake, Waker},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -12,7 +15,8 @@ use std::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 
 use crate::{
-    CaptureCancellation, CaptureSource, FrameHub, FrameKey, PinnedFrames, RawFrame, VideoError,
+    CaptureCancellation, CaptureSource, FrameHub, FrameKey, PinnedFrames, PublishHook, RawFrame,
+    VideoError,
     pixels::{PreviewBuffer, preview_jpeg, preview_size},
     worker::{Worker, join_until, spawn},
 };
@@ -70,11 +74,142 @@ struct PinState {
     frames: VecDeque<Arc<RawFrame>>,
 }
 
+/// 同一总线的通知版本。读者先记下版本再检查快照，每次等待单独注册取消信号。
+#[derive(Default)]
+pub struct FrameWake {
+    state: Mutex<WakeState>,
+}
+
+#[derive(Default)]
+struct WakeState {
+    version: u64,
+    waiters: Vec<Weak<FrameWaiter>>,
+}
+
+#[derive(Default)]
+struct FrameWaiter {
+    ready: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Wake for FrameWaiter {
+    fn wake(self: Arc<Self>) {
+        *self.ready.lock().unwrap() = true;
+        self.changed.notify_one();
+    }
+}
+
+impl FrameWake {
+    /// 返回当前通知版本，版本变化时读者应重新核对所有取帧条件。
+    pub fn version(&self) -> u64 {
+        self.state.lock().unwrap().version
+    }
+
+    /// 在快照或外部等待条件（如判闪动态截止时刻）变更后通知所有读者重新检查。
+    pub fn notify(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.version = state.version.checked_add(1).expect("帧通知版本耗尽");
+        let waiters = std::mem::take(&mut state.waiters);
+        drop(state);
+        for waiter in waiters.into_iter().filter_map(|weak| weak.upgrade()) {
+            waiter.wake();
+        }
+    }
+
+    /// 等待帧状态变化或取消，最长 `budget`。收到通知返回 true，到期返回 false。
+    /// 每次返回后须重新检查取消、代数、故障、时钟和帧，不从通知推断业务结果。
+    pub fn wait(
+        &self,
+        version: u64,
+        budget: Duration,
+        cancelled: impl Future<Output = ()>,
+    ) -> bool {
+        self.wait_inner(version, Some(budget), cancelled)
+    }
+
+    /// 仅供虚拟源唯一的采集线程使用。等到推进、源取消或总线版本变化，返回后复查源与代数。
+    pub fn wait_for_change(
+        &self,
+        version: u64,
+        cancel: &CaptureCancellation,
+        advanced: impl Future<Output = ()>,
+    ) {
+        let mut advanced = pin!(advanced);
+        let signal = std::future::poll_fn(|cx| {
+            if cancel.register_virtual_reader(cx.waker()) {
+                advanced.as_mut().poll(cx)
+            } else {
+                std::task::Poll::Ready(())
+            }
+        });
+        self.wait_inner(version, None, signal);
+    }
+
+    fn wait_inner(
+        &self,
+        version: u64,
+        budget: Option<Duration>,
+        cancelled: impl Future<Output = ()>,
+    ) -> bool {
+        let start = Instant::now();
+        let waiter = Arc::new(FrameWaiter::default());
+        {
+            // SPEC-06：注册与版本复查共用通知锁，空读至注册间发生的换代或故障也要立即重查。
+            let mut state = self.state.lock().unwrap();
+            if state.version != version {
+                return true;
+            }
+            state.waiters.retain(|entry| entry.strong_count() != 0);
+            state.waiters.push(Arc::downgrade(&waiter));
+        }
+        let waker = Waker::from(waiter.clone());
+        let cancelled = pin!(cancelled);
+        if cancelled.poll(&mut Context::from_waker(&waker)).is_ready() {
+            return true;
+        }
+        // 取消与发布写同一就绪位，注册后、入睡前的通知同样生效。超时丢弃本次等待者。
+        let ready = waiter.ready.lock().unwrap();
+        let Some(budget) = budget else {
+            return *waiter.changed.wait_while(ready, |ready| !*ready).unwrap();
+        };
+        let (ready, _) = waiter
+            .changed
+            .wait_timeout_while(ready, budget.saturating_sub(start.elapsed()), |ready| {
+                !*ready
+            })
+            .unwrap();
+        *ready
+    }
+}
+
+struct Hook {
+    generation: u64,
+    run: PublishHook,
+}
+
+/// 同步发布订阅。释放时等正在执行的回调返回，再移除本订阅。
+#[must_use]
+pub struct PublishGuard<'a> {
+    hub: &'a LatestFrameHub,
+    hook: Arc<Hook>,
+}
+
+impl Drop for PublishGuard<'_> {
+    fn drop(&mut self) {
+        // 与发布共用注册表锁。持有回调自己的锁时禁止注销，避免反向等待。
+        let mut hooks = self.hub.hooks.lock().unwrap();
+        hooks.retain(|hook| !Arc::ptr_eq(hook, &self.hook));
+    }
+}
+
 /// 基于原子快照的帧总线和有界定格帧池。帧发布与最新帧的读取不拿定格池锁。
 pub struct LatestFrameHub {
     snapshot: ArcSwap<Snapshot>,
+    wake: FrameWake,
+    hooks: Mutex<Vec<Arc<Hook>>>,
     pin_capacity: NonZeroUsize,
     pins: Mutex<PinState>,
+    virtual_generation: AtomicU64,
     #[cfg(all(windows, feature = "capture-bench"))]
     publications: OnceLock<PublicationLog>,
 }
@@ -89,12 +224,15 @@ impl LatestFrameHub {
                 updated: Instant::now(),
                 phase: Phase::Idle,
             }),
+            wake: FrameWake::default(),
+            hooks: Mutex::default(),
             pin_capacity,
             pins: Mutex::new(PinState {
                 generation: 1,
                 expired_through: 0,
                 frames: VecDeque::new(),
             }),
+            virtual_generation: AtomicU64::new(0),
             #[cfg(all(windows, feature = "capture-bench"))]
             publications: OnceLock::new(),
         }
@@ -116,6 +254,8 @@ impl LatestFrameHub {
             })
         });
         let generation = previous.generation + 1;
+        self.virtual_generation.store(0, Ordering::Release);
+        self.wake.notify();
         let mut pins = self.pins.lock().unwrap();
         if pins.generation < generation {
             pins.generation = generation;
@@ -131,7 +271,7 @@ impl LatestFrameHub {
         if state.generation != generation {
             return Err(VideoError::FrameExpired);
         }
-        if let Some(error) = state.hard_fault_at(Instant::now()) {
+        if let Some(error) = self.hard_fault_for(&state, Instant::now()) {
             return Ok(CaptureStatus::Failed(error));
         }
         Ok(match &state.phase {
@@ -174,7 +314,7 @@ impl LatestFrameHub {
     }
 
     fn set_phase(&self, generation: u64, phase: Phase, updated: Instant) {
-        self.snapshot.rcu(|old| {
+        let previous = self.snapshot.rcu(|old| {
             if old.generation == generation {
                 Arc::new(Snapshot {
                     phase: phase.clone(),
@@ -185,6 +325,26 @@ impl LatestFrameHub {
                 old.clone()
             }
         });
+        if previous.generation == generation && matches!(phase, Phase::Failed(_)) {
+            self.wake.notify();
+        }
+    }
+
+    fn set_virtual_generation(&self, generation: u64, virtual_source: bool) {
+        self.virtual_generation.store(
+            virtual_source.then_some(generation).unwrap_or(0),
+            Ordering::Release,
+        );
+    }
+
+    fn hard_fault_for(&self, state: &Snapshot, now: Instant) -> Option<VideoError> {
+        // SPEC-06：暂停虚拟钟只豁免墙钟断流推断，后端明确报告的故障仍须封住本代。
+        if matches!(state.phase, Phase::Active(_))
+            && self.virtual_generation.load(Ordering::Acquire) == state.generation
+        {
+            return None;
+        }
+        state.hard_fault_at(now)
     }
 }
 
@@ -192,11 +352,13 @@ impl FrameHub for LatestFrameHub {
     fn publish(&self, frame: Arc<RawFrame>) -> Result<(), VideoError> {
         let received = Instant::now();
         frame.validate_layout()?;
+        // 注册首帧、快照替换和回调交付使用同一把锁，多发布者也只能按序交付一次。
+        let hooks = self.hooks.lock().unwrap();
         loop {
             let current = self.snapshot.load();
             // SPEC-06: 超时后即使后端迟到一帧也不能重开放行，缓存末帧必须留给保护动作。
             if frame.video_generation != current.generation
-                || current.hard_fault_at(received).is_some()
+                || self.hard_fault_for(&current, received).is_some()
             {
                 return Err(VideoError::FrameExpired);
             }
@@ -222,9 +384,37 @@ impl FrameHub for LatestFrameHub {
                         .set(received)
                         .unwrap();
                 }
+                for hook in hooks.iter() {
+                    if hook.generation == frame.video_generation {
+                        (hook.run)(&frame);
+                    }
+                }
+                drop(hooks);
+                self.wake.notify();
                 return Ok(());
             }
         }
+    }
+
+    fn frame_wake(&self) -> Option<&FrameWake> {
+        Some(&self.wake)
+    }
+
+    fn on_publish(
+        &self,
+        generation: u64,
+        run: PublishHook,
+    ) -> Result<Option<PublishGuard<'_>>, VideoError> {
+        let mut hooks = self.hooks.lock().unwrap();
+        // SPEC-06：锁内交付当前代的可读首帧，断流保护保留的末帧不能送给实时观察。
+        match self.latest(generation) {
+            Ok(frame) => run(&frame),
+            Err(VideoError::NoFrames) => {}
+            Err(error) => return Err(error),
+        }
+        let hook = Arc::new(Hook { generation, run });
+        hooks.push(hook.clone());
+        Ok(Some(PublishGuard { hub: self, hook }))
     }
 
     fn latest(&self, generation: u64) -> Result<Arc<RawFrame>, VideoError> {
@@ -233,7 +423,7 @@ impl FrameHub for LatestFrameHub {
             return Err(VideoError::FrameExpired);
         }
         // SPEC-06: 采集卡掉线或窗口关闭后不能把缓存帧交给实时流程，避免误以为只是取帧超时。
-        if let Some(error) = state.hard_fault_at(Instant::now()) {
+        if let Some(error) = self.hard_fault_for(&state, Instant::now()) {
             return Err(error);
         }
         state.current.clone().ok_or(VideoError::NoFrames)
@@ -244,7 +434,7 @@ impl FrameHub for LatestFrameHub {
         if state.generation != expected_gen {
             return None;
         }
-        state.hard_fault_at(Instant::now())
+        self.hard_fault_for(&state, Instant::now())
     }
 
     fn last_valid_frame(&self, expected_gen: u64) -> Option<Arc<RawFrame>> {
@@ -567,6 +757,8 @@ impl VideoCapture {
             return Err(VideoError::Backend("视频源仍处于连接状态".into()));
         }
         let generation = self.hub.generation();
+        let virtual_source = source.is_virtual();
+        self.hub.set_virtual_generation(generation, virtual_source);
         self.hub.set_phase(
             generation,
             Phase::Active(Duration::from_millis(first_frame_timeout_ms)),
@@ -580,6 +772,9 @@ impl VideoCapture {
         let run_deadline = deadline.clone();
         let worker = spawn("video-capture", move || {
             while !run_cancel.is_cancelled() {
+                if virtual_source && hub.generation() != generation {
+                    break;
+                }
                 let result = source.next_frame(CAPTURE_POLL_MS);
                 // SPEC-06: 长时间阻塞的读取也由快照时钟封住，线程返回时不得覆盖超时原因。
                 if run_cancel.is_cancelled() || hub.hard_fault(generation).is_some() {
@@ -602,6 +797,18 @@ impl VideoCapture {
                     Err(VideoError::NoFrames) => {
                         // 原生源已等满取帧期限。直接重新等待，让到帧、故障和取消都能唤醒。
                         if !source.waits_on_no_frames() {
+                            if virtual_source {
+                                // SPEC-06：停机先换代再取消，先取版本再查代数，封住空读到登记间的竞态。
+                                let version = hub.wake.version();
+                                if hub.generation() != generation
+                                    || hub.hard_fault(generation).is_some()
+                                {
+                                    break;
+                                }
+                                if source.wait_for_advance(&hub.wake, version) {
+                                    continue;
+                                }
+                            }
                             run_cancel.wait(Duration::from_millis(1));
                         }
                     }
@@ -702,6 +909,220 @@ impl Drop for VideoCapture {
 mod tests {
     use super::*;
     use crate::synthetic::{Fault, SyntheticSource};
+
+    #[cfg(windows)]
+    #[test]
+    fn registration_and_removal_are_ordered_with_publish_even_across_reconnect() {
+        use crate::worker::tests::{LIMIT, frame};
+        use std::sync::mpsc;
+
+        for reconnect in [false, true] {
+            let hub = LatestFrameHub::new(NonZeroUsize::MIN);
+            let (entered, blocked) = mpsc::channel();
+            let (resume, gate) = mpsc::channel();
+            let gate = Mutex::new(gate);
+            let (old, old_seen) = mpsc::channel();
+            let before = hub
+                .on_publish(
+                    1,
+                    Box::new(move |f| {
+                        if f.frame_seq == 11 {
+                            entered.send(()).unwrap();
+                            gate.lock().unwrap().recv_timeout(LIMIT).unwrap();
+                        }
+                        old.send((f.video_generation, f.frame_seq)).unwrap();
+                    }),
+                )
+                .unwrap()
+                .unwrap();
+            hub.publish(frame(10)).unwrap();
+            let (new, new_seen) = mpsc::channel();
+            let version = hub.wake.version();
+            thread::scope(|scope| {
+                let publisher = scope.spawn(|| hub.publish(frame(11)).unwrap());
+                blocked.recv_timeout(LIMIT).unwrap();
+                // CAS 已生效，读快照无锁。注册、注销仍须等回调结束，通知版本也不能抢先变化。
+                assert_eq!(hub.latest(1).unwrap().frame_seq, 11);
+                assert_eq!(hub.wake.version(), version);
+                assert!(hub.hooks.try_lock().is_err());
+                let generation = if reconnect {
+                    hub.advance_generation()
+                } else {
+                    1
+                };
+                let (start, ready) = mpsc::channel();
+                let current = &hub;
+                let reader = scope.spawn(move || {
+                    start.send(()).unwrap();
+                    current
+                        .on_publish(
+                            generation,
+                            Box::new(move |f| new.send((f.video_generation, f.frame_seq)).unwrap()),
+                        )
+                        .unwrap()
+                        .unwrap()
+                });
+                ready.recv_timeout(LIMIT).unwrap();
+                resume.send(()).unwrap();
+                publisher.join().unwrap();
+                let after = reader.join().unwrap();
+                let send = |seq| {
+                    let mut next = frame(seq);
+                    Arc::make_mut(&mut next).video_generation = generation;
+                    hub.publish(next).unwrap();
+                };
+                send(12);
+                drop(after);
+                send(13);
+                drop(before);
+                send(14);
+            });
+            let mut old = vec![(1, 10), (1, 11)];
+            let new = if reconnect {
+                vec![(2, 12)]
+            } else {
+                old.extend([(1, 12), (1, 13)]);
+                vec![(1, 11), (1, 12)]
+            };
+            assert_eq!(old_seen.try_iter().collect::<Vec<_>>(), old);
+            assert_eq!(new_seen.try_iter().collect::<Vec<_>>(), new);
+            assert!(hub.hooks.lock().unwrap().is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_publishers_deliver_every_success_once_in_order() {
+        use crate::worker::tests::frame;
+        use std::sync::mpsc;
+
+        for writers in 2..=5 {
+            let hub = LatestFrameHub::new(NonZeroUsize::MIN);
+            let (tx, observed) = mpsc::channel();
+            let _guard = hub
+                .on_publish(1, Box::new(move |f| tx.send(f.frame_seq).unwrap()))
+                .unwrap()
+                .unwrap();
+            let mut accepted = thread::scope(|scope| {
+                let mut workers = Vec::new();
+                let hub = &hub;
+                for offset in 1..=writers {
+                    workers.push(scope.spawn(move || {
+                        let mut accepted = Vec::new();
+                        for i in 0..32 {
+                            let seq = i * writers + offset;
+                            match hub.publish(frame(seq)) {
+                                Ok(()) => accepted.push(seq),
+                                Err(VideoError::StaleFrame) => {}
+                                other => panic!("发布错误 {other:?}"),
+                            }
+                        }
+                        accepted
+                    }));
+                }
+                workers
+                    .into_iter()
+                    .flat_map(|worker| worker.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            accepted.sort_unstable();
+            assert_eq!(observed.try_iter().collect::<Vec<_>>(), accepted);
+        }
+    }
+
+    #[test]
+    fn spec06_all_readers_wake_on_publish_fault_or_generation_even_during_registration() {
+        use std::{future::poll_fn, sync::mpsc, task::Poll};
+
+        for event in ["发布", "换代", "硬故障", "取消"] {
+            for readers in [1, 2, 4] {
+                for early in 0..=readers {
+                    let hub = LatestFrameHub::new(NonZeroUsize::MIN);
+                    let wake = hub.frame_wake().unwrap();
+                    let version = wake.version();
+                    let (registered, ready) = mpsc::channel();
+                    let (finished, results) = mpsc::channel();
+                    let limit = Duration::from_secs(3);
+                    thread::scope(|scope| {
+                        for _ in 0..readers {
+                            scope.spawn(|| {
+                                // 取消 future 首次轮询时，帧通知已注册。返回 Pending 前后的通知都须生效。
+                                let cancel = poll_fn(|cx| {
+                                    registered.send(cx.waker().clone()).unwrap();
+                                    Poll::Pending
+                                });
+                                finished
+                                    .send(wake.wait(version, Duration::from_secs(15), cancel))
+                                    .unwrap();
+                            });
+                        }
+                        let mut handles = Vec::new();
+                        for _ in 0..early {
+                            handles.push(ready.recv_timeout(limit).unwrap());
+                        }
+                        match event {
+                            "发布" => {
+                                let mut source =
+                                    SyntheticSource::color_bars("唤醒", 1, 8, 1, 30, Fault::None)
+                                        .unwrap();
+                                let frame = source.next_frame(100).unwrap();
+                                hub.publish(frame.clone()).unwrap();
+                                assert_eq!(hub.publish(frame), Err(VideoError::StaleFrame));
+                            }
+                            "换代" => assert_eq!(hub.advance_generation(), 2),
+                            "硬故障" => hub.set_phase(
+                                1,
+                                Phase::Failed(VideoError::WindowClosed),
+                                Instant::now(),
+                            ),
+                            _ => {
+                                for _ in early..readers {
+                                    handles.push(ready.recv_timeout(limit).unwrap());
+                                }
+                                for handle in handles {
+                                    handle.wake();
+                                }
+                            }
+                        }
+                        for _ in 0..readers {
+                            assert!(results.recv_timeout(limit).unwrap());
+                        }
+                    });
+                    let changed = event != "取消";
+                    assert_eq!(wake.version(), version + u64::from(changed));
+                    assert_eq!(
+                        wake.wait(version, Duration::ZERO, std::future::pending()),
+                        changed
+                    );
+                    assert!(wake.wait(wake.version(), Duration::ZERO, std::future::ready(())));
+                    if event == "硬故障" {
+                        assert_eq!(hub.latest(1).unwrap_err(), VideoError::WindowClosed);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spec06_virtual_pause_only_exempts_elapsed_wall_time() {
+        for fault in [VideoError::SourceLost, VideoError::WindowClosed] {
+            let hub = LatestFrameHub::new(NonZeroUsize::MIN);
+            let mut source = SyntheticSource::color_bars("虚拟", 1, 8, 1, 30, Fault::None).unwrap();
+            hub.set_virtual_generation(1, true);
+            hub.publish(source.next_frame(100).unwrap()).unwrap();
+            hub.set_phase(1, Phase::Active(Duration::ZERO), Instant::now());
+            let later = Instant::now() + RUNNING_FRAME_FAULT;
+            assert_eq!(hub.hard_fault_for(&hub.snapshot.load(), later), None);
+            let version = hub.wake.version();
+            hub.set_phase(1, Phase::Failed(fault.clone()), Instant::now());
+            assert_ne!(hub.wake.version(), version);
+            assert_eq!(hub.latest(1).unwrap_err(), fault);
+            assert_eq!(hub.hard_fault(1), Some(fault));
+            assert!(hub.last_valid_frame(1).is_some());
+            hub.advance_generation();
+            assert_eq!(hub.latest(1).unwrap_err(), VideoError::FrameExpired);
+        }
+    }
 
     #[test]
     fn running_frame_fault_has_an_inclusive_five_second_boundary() {

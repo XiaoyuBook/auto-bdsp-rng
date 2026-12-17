@@ -1,5 +1,6 @@
 use std::{
     sync::{Arc, Condvar, Mutex},
+    task::Waker,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -52,6 +53,7 @@ pub struct CaptureCancellation(Arc<Signal>);
 #[derive(Default)]
 struct Signal {
     cancelled: Mutex<bool>,
+    virtual_reader: Mutex<Option<Waker>>,
     wake: Condvar,
     #[cfg(all(windows, test))]
     probe: tests::Probe,
@@ -64,6 +66,16 @@ impl CaptureCancellation {
         self.0.probe.before_lock();
         *self.0.cancelled.lock().unwrap() = true;
         self.0.wake.notify_all();
+        let reader = self.0.virtual_reader.lock().unwrap().take();
+        if let Some(reader) = reader {
+            reader.wake();
+        }
+    }
+
+    // SPEC-06：每个源只有一个采集线程。先登记再复查，源单独取消也能打断停钟等待。
+    pub(crate) fn register_virtual_reader(&self, waker: &Waker) -> bool {
+        *self.0.virtual_reader.lock().unwrap() = Some(waker.clone());
+        !self.is_cancelled()
     }
 
     /// 查询本次采集是否已经请求停止。

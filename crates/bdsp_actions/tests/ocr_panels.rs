@@ -7,8 +7,8 @@ use std::{
 };
 
 use bdsp_actions::ocr_panels::{
-    NotesRegions, PanelGender, PanelOcr, PanelOcrError, ShinyMark, SummaryPage, SummaryRegions,
-    TextInk, TextRegion,
+    NotesRegions, OcrMissCache, PanelGender, PanelOcr, PanelOcrError, ShinyMark, SummaryPage,
+    SummaryRegions, TextInk, TextRegion,
 };
 use bdsp_rng::species::{CHARACTERISTICS, NATURES};
 use video_hub::{
@@ -399,6 +399,112 @@ fn dialogue_uses_detection_and_preserves_model_errors() {
         ocr.read_dialog_text(&frame, roi),
         Err(PanelOcrError::Ocr(OcrError::WorkerStopped))
     );
+}
+
+#[test]
+fn cached_dialogue_checks_cancel_before_a_cached_miss_is_returned() {
+    let source = frame(1, |_, _| [255; 3]);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let engine = MockOcrEngine::new(|_, _| Err(OcrError::Unreadable));
+    let ocr = PanelOcr::new(&engine, 0.8, &|| false).unwrap();
+    let mut cache = OcrMissCache::default();
+    assert_eq!(
+        ocr.read_dialog_text_cached(&source, rect(0, 0, 10, 10), "first", &mut cache),
+        Ok(None)
+    );
+
+    cancelled.store(true, Ordering::Relaxed);
+    let is_cancelled = || cancelled.load(Ordering::Relaxed);
+    let ocr = PanelOcr::new(&engine, 0.8, &is_cancelled).unwrap();
+    assert_eq!(
+        ocr.read_dialog_text_cached(&source, rect(0, 0, 10, 10), "first", &mut cache),
+        Err(PanelOcrError::Cancelled)
+    );
+
+    let checks = Arc::new(AtomicUsize::new(0));
+    let seen = checks.clone();
+    let cancel_after_crop = move || seen.fetch_add(1, Ordering::Relaxed) >= 1;
+    let ocr = PanelOcr::new(&engine, 0.8, &cancel_after_crop).unwrap();
+    let mut cache = OcrMissCache::default();
+    assert_eq!(
+        ocr.read_dialog_text_cached(&source, rect(0, 0, 10, 10), "second", &mut cache),
+        Err(PanelOcrError::Cancelled)
+    );
+}
+
+#[test]
+fn dialogue_miss_cache_invalidates_on_pixels_region_stage_source_generation_hits_and_errors() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let engine = MockOcrEngine::new(move |_, _| {
+        let call = seen.fetch_add(1, Ordering::Relaxed);
+        match call {
+            0..=5 => Err(OcrError::Unreadable),
+            6..=7 => Ok(("命中".into(), 0.99)),
+            8 => Err(OcrError::WorkerStopped),
+            _ => Err(OcrError::Unreadable),
+        }
+    });
+    let reader = PanelOcr::new(&engine, 0.8, &|| false).unwrap();
+    let base = frame(1, |_, _| [255; 3]);
+    let pixel_changed = frame(2, |_, _| [254; 3]);
+    let mut source_changed = (*base).clone();
+    source_changed.source_id = "另一来源".into();
+    source_changed.frame_seq = 3;
+    let mut generation_changed = (*base).clone();
+    generation_changed.video_generation = 5;
+    generation_changed.frame_seq = 4;
+    let mut cache = OcrMissCache::default();
+    let region = rect(0, 0, 10, 10);
+    assert_eq!(
+        reader.read_dialog_text_cached(&base, region, "stage", &mut cache),
+        Ok(None)
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        reader.read_dialog_text_cached(&base, region, "stage", &mut cache),
+        Ok(None)
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        reader.read_dialog_text_cached(&pixel_changed, region, "stage", &mut cache),
+        Ok(None)
+    );
+    assert_eq!(
+        reader.read_dialog_text_cached(&base, rect(1, 0, 10, 10), "stage", &mut cache),
+        Ok(None)
+    );
+    assert_eq!(
+        reader.read_dialog_text_cached(&base, region, "other", &mut cache),
+        Ok(None)
+    );
+    assert_eq!(
+        reader.read_dialog_text_cached(&source_changed, region, "stage", &mut cache),
+        Ok(None)
+    );
+    assert_eq!(
+        reader.read_dialog_text_cached(&generation_changed, region, "stage", &mut cache),
+        Ok(None)
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 6);
+    assert_eq!(
+        reader.read_dialog_text_cached(&base, region, "stage", &mut cache),
+        Ok(Some("命中".into()))
+    );
+    assert_eq!(
+        reader.read_dialog_text_cached(&base, region, "stage", &mut cache),
+        Ok(Some("命中".into()))
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 8);
+    assert_eq!(
+        reader.read_dialog_text_cached(&base, region, "stage", &mut cache),
+        Err(PanelOcrError::Ocr(OcrError::WorkerStopped))
+    );
+    assert_eq!(
+        reader.read_dialog_text_cached(&base, region, "stage", &mut cache),
+        Ok(None)
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 10);
 }
 
 #[test]

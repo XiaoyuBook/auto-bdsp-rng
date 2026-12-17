@@ -92,7 +92,14 @@ fn quantiles(mut times: Vec<Duration>) -> String {
     format!("{:.3}/{:.3}/{:.3}/{:.3}", ms(50), ms(95), ms(99), ms(100))
 }
 
-fn replay(format: PixelFormat, fps: u32, region: Rect, polling: bool) {
+#[derive(Clone, Copy)]
+enum Mode {
+    PollSource,
+    PollCursor,
+    Notify,
+}
+
+fn replay(format: PixelFormat, fps: u32, region: Rect, mode: Mode) {
     let mut inputs = inputs(format);
     let open = capture_bench::capture_frame(format, &mut inputs[0], 1, 0).unwrap();
     let eye = frame_image(&open).unwrap().crop_gray(EYE).unwrap();
@@ -123,19 +130,31 @@ fn replay(format: PixelFormat, fps: u32, region: Rect, polling: bool) {
     })
     .unwrap();
     let mut capture = VideoCapture::new(NonZeroUsize::MIN, 30, 80).unwrap();
-    let (mode, generation) = if polling {
+    let generation = if matches!(mode, Mode::PollSource) {
         let reference = PollingReference {
             source,
             cancel: CaptureCancellation::default(),
         };
-        ("poll", capture.start(reference, 5000).unwrap())
+        capture.start(reference, 5000).unwrap()
     } else {
-        ("event", capture.start(source, 5000).unwrap())
+        capture.start(source, 5000).unwrap()
     };
     let hub = capture.hub();
     hub.bench_record_publications(COUNT as usize);
     let mut cursor = FrameCursor::new(&*hub, generation);
-    let ctx = ActionContext::new(&SystemActionClock, &|| false);
+    // 保留原生源轮询参照。另两组共用事件采集源，仅切换游标的 10 ms 轮询与通知等待。
+    let polling = ClockFns {
+        now_ms: monotonic_ms,
+        sleep: std::thread::sleep,
+    };
+    let (mode, ctx) = match mode {
+        Mode::PollSource => ("source_poll", ActionContext::new(&polling, &|| false)),
+        Mode::PollCursor => ("cursor_poll", ActionContext::new(&polling, &|| false)),
+        Mode::Notify => (
+            "cursor_wake",
+            ActionContext::new(&SystemActionClock, &|| false),
+        ),
+    };
     let deadline = ctx.now_ms() + 10_000;
     let mut previous = None;
     let mut seen = Vec::with_capacity(COUNT as usize);
@@ -219,8 +238,9 @@ fn bench_capture_to_blink() {
     for format in [PixelFormat::Nv12, PixelFormat::Rgba8, PixelFormat::Bgra8] {
         for fps in [30, 60] {
             for region in [REGION, large] {
-                replay(format, fps, region, true);
-                replay(format, fps, region, false);
+                for mode in [Mode::PollSource, Mode::PollCursor, Mode::Notify] {
+                    replay(format, fps, region, mode);
+                }
             }
         }
     }

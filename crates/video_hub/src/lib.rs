@@ -22,7 +22,8 @@ pub mod wgc;
 mod worker;
 
 pub use hub::{
-    CaptureStatus, JpegFrame, LatestFrameHub, PreviewSubscription, RawSubscription, VideoCapture,
+    CaptureStatus, FrameWake, JpegFrame, LatestFrameHub, PreviewSubscription, PublishGuard,
+    RawSubscription, VideoCapture,
 };
 pub use worker::CaptureCancellation;
 
@@ -207,6 +208,17 @@ pub trait CaptureSource: Send {
         None
     }
 
+    /// 虚拟源在没有推进时间时仍保持在线，不触发真实采集的断流时限。
+    fn is_virtual(&self) -> bool {
+        false
+    }
+
+    /// 虚拟源空读后等待下一刻度或总线版本变化。已等待或发现时间已变返回 true。
+    /// 不支持外部推进通知时返回 false，交给采集线程执行可取消的退避。
+    fn wait_for_advance(&self, _wake: &FrameWake, _version: u64) -> bool {
+        false
+    }
+
     /// `next_frame` 是否在等满调用方给出的毫秒预算后才返回 `NoFrames`。
     /// 默认允许立即空读，采集线程会在空读后短暂退避，避免忙等。
     fn waits_on_no_frames(&self) -> bool {
@@ -230,6 +242,14 @@ impl<T: CaptureSource + ?Sized> CaptureSource for Box<T> {
         (**self).cancellation()
     }
 
+    fn is_virtual(&self) -> bool {
+        (**self).is_virtual()
+    }
+
+    fn wait_for_advance(&self, wake: &FrameWake, version: u64) -> bool {
+        (**self).wait_for_advance(wake, version)
+    }
+
     fn waits_on_no_frames(&self) -> bool {
         (**self).waits_on_no_frames()
     }
@@ -243,6 +263,9 @@ impl<T: CaptureSource + ?Sized> CaptureSource for Box<T> {
     }
 }
 
+/// 在发布线程上同步执行的回调。只允许短时提取局部数据，禁止重入总线或等待业务处理。
+pub type PublishHook = Box<dyn Fn(&RawFrame) + Send + Sync>;
+
 /// 进程内一写多读的帧共享边界。读者复制 `Arc`，共享同一份像素缓冲区。
 /// 实现者在换源时清空最新帧并切换代数。迟到的发布不能恢复已关闭的代数。
 pub trait FrameHub: Send + Sync {
@@ -251,6 +274,21 @@ pub trait FrameHub: Send + Sync {
 
     /// 非阻塞地读该代的最新帧。尚无帧返回 `NoFrames`，非当前代返回 `FrameExpired`，硬故障返回原始错误。
     fn latest(&self, video_generation: u64) -> Result<Arc<RawFrame>, VideoError>;
+
+    /// 帧、代数和硬故障的只读通知。由读操作驱动的回放源默认沿用调用方的时钟。
+    fn frame_wake(&self) -> Option<&FrameWake> {
+        None
+    }
+
+    /// 订阅指定代数的成功发布，注册时先同步交付已有的最新帧。换代或硬故障返回对应错误。
+    /// 返回的守卫控制注销。无此能力的源返回 `Ok(None)`，由调用方按原进度读取。
+    fn on_publish(
+        &self,
+        _generation: u64,
+        _hook: PublishHook,
+    ) -> Result<Option<PublishGuard<'_>>, VideoError> {
+        Ok(None)
+    }
 
     /// 查询绑定代数是否已发生硬故障。不取帧或改变状态；其他代或仍在线时返回 `None`。
     fn hard_fault(&self, _expected_gen: u64) -> Option<VideoError> {

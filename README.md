@@ -23,6 +23,8 @@ cargo run --locked --manifest-path tauri-shell/Cargo.toml
 
 实机行为以经验证的 [PySide6 归档](https://github.com/XiaoyuBook/auto-bdsp-rng/tree/archive/pyside6) 为基准。Tauri 候选版需在真实 Switch、采集卡和伊机控上独立验收。[Electron/C++ 归档](https://github.com/XiaoyuBook/auto-bdsp-rng/tree/archive/electron-cpp) 供查阅旧实现和回放历史用例。[实机验收安排](docs/RUST_TAURI_ARCHITECTURE.md#phase-5--分发与实机验收)
 
+V5b 新帧唤醒、判闪环和 OCR 预热的离线回放矩阵见[验证记录](docs/records/V5B_VALIDATION.md)。HW-05、HW-08、HW-09、HW-12 仍需真实设备复测。
+
 ## 反馈与致谢
 
 反馈问题时请注明 PySide6 正式版版本号或 Tauri 构建的源码提交。请附复现步骤、设备型号和对应轮次的日志，画面识别问题也请注明游戏语言和分辨率。[问题反馈](https://github.com/XiaoyuBook/auto-bdsp-rng/issues) · [正式版更新记录](CHANGELOG.md) · [感谢支持](SPONSORS.md)

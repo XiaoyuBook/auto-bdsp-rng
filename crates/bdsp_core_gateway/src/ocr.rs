@@ -8,7 +8,9 @@ use std::{
 
 use arbiter::CancelToken;
 use bdsp_actions::{
-    ocr_panels::{NotesRegions, PanelOcr, SummaryNavigationTiming, TextInk, TextRegion},
+    ocr_panels::{
+        NotesRegions, OcrMissCache, PanelOcr, SummaryNavigationTiming, TextInk, TextRegion,
+    },
     timing::{ActionContext, ClockFns, contains_dialog_keyword, frame_image},
 };
 use bdsp_config_store::{
@@ -231,15 +233,82 @@ impl CoreGateway {
         let region = regions
             .get(id)
             .ok_or_else(|| GatewayError::new("未知的 OCR 区域插槽。"))?;
+        let engine = self
+            .ocr
+            .as_ref()
+            .ok_or_else(|| GatewayError::coded("OCR_UNAVAILABLE", "OCR 引擎未就绪。"))?;
+        let (rect, image, path, constraint) = self.prepare_ocr_image(frame, region, id)?;
+        let result =
+            self.inspect_ocr_image(frame, engine.as_ref(), image, path, constraint, token)?;
+        self.store_ocr_result(frame, id, rect, retain_revision, result)
+    }
+
+    fn inspect_ocr_cached(
+        &self,
+        frame: &RawFrame,
+        regions: &BTreeMap<String, ResolvedOcrRegion>,
+        id: &str,
+        token: Option<&CancelToken>,
+        cache: &mut OcrMissCache,
+        stage: &str,
+    ) -> Result<String, GatewayError> {
+        self.ensure_ocr_current(frame.video_generation, token)?;
+        let region = regions
+            .get(id)
+            .ok_or_else(|| GatewayError::new("未知的 OCR 区域插槽。"))?;
+        let engine = self
+            .ocr
+            .as_ref()
+            .ok_or_else(|| GatewayError::coded("OCR_UNAVAILABLE", "OCR 引擎未就绪。"))?;
+        let (rect, image, path, constraint) = self.prepare_ocr_image(frame, region, id)?;
+        if cache.should_skip(
+            frame.video_generation,
+            &frame.source_id,
+            stage,
+            rect,
+            &image,
+        ) {
+            return Ok(String::new());
+        }
+        let result = self.inspect_ocr_image(
+            frame,
+            engine.as_ref(),
+            image.clone(),
+            path,
+            constraint,
+            token,
+        )?;
+        if result.is_empty() {
+            cache.record_miss(
+                frame.video_generation,
+                &frame.source_id,
+                stage,
+                rect,
+                &image,
+            );
+        } else {
+            cache.clear();
+        }
+        Ok(result)
+    }
+
+    fn prepare_ocr_image(
+        &self,
+        frame: &RawFrame,
+        region: &ResolvedOcrRegion,
+        id: &str,
+    ) -> Result<(RectPx, RgbaImage, OcrPath, OcrConstraint<'static>), GatewayError> {
         if region.rect.w == 0 || region.rect.h == 0 {
             return Err(GatewayError::new(format!(
                 "请先框选并保存 OCR 区域（{id}）。"
             )));
         }
-        let engine = self
-            .ocr
-            .as_ref()
-            .ok_or_else(|| GatewayError::coded("OCR_UNAVAILABLE", "OCR 引擎未就绪。"))?;
+        let rect = RectPx {
+            x: region.rect.x,
+            y: region.rect.y,
+            w: region.rect.w,
+            h: region.rect.h,
+        };
         let mut image = frame_image(frame)
             .map_err(GatewayError::from_error)?
             .crop_rgba(vision_rect(region.rect))
@@ -259,14 +328,36 @@ impl CoreGateway {
             "shinyDialog" | "starterBattle" => (OcrPath::DetRec, OcrConstraint::FreeText),
             _ => (OcrPath::RecOnly, OcrConstraint::FreeText),
         };
+        Ok((rect, image, path, constraint))
+    }
+
+    fn inspect_ocr_image(
+        &self,
+        frame: &RawFrame,
+        engine: &dyn vision_ops::ocr::OcrEngine,
+        image: RgbaImage,
+        path: OcrPath,
+        constraint: OcrConstraint<'_>,
+        token: Option<&CancelToken>,
+    ) -> Result<String, GatewayError> {
         let result = engine.recognize(&image, path, constraint, 0.5);
         // 引擎同步推理可能与取消、换代并发。结果返回前再次检查，避免把旧画面写入设置。
         self.ensure_ocr_current(frame.video_generation, token)?;
-        let text = match result {
+        Ok(match result {
             Ok(reading) => reading.text.trim().to_owned(),
             Err(OcrError::Unreadable) => String::new(),
             Err(error) => return Err(GatewayError::from_error(error)),
-        };
+        })
+    }
+
+    fn store_ocr_result(
+        &self,
+        frame: &RawFrame,
+        id: &str,
+        rect: RectPx,
+        retain_revision: Option<u64>,
+        text: String,
+    ) -> Result<String, GatewayError> {
         if let Some(revision) = retain_revision {
             let mut state = self.ocr_state.0.lock().unwrap();
             if state.revision == revision {
@@ -274,7 +365,12 @@ impl CoreGateway {
                     id.to_owned(),
                     LastResult {
                         generation: frame.video_generation,
-                        rect: region.rect,
+                        rect: Rect {
+                            x: rect.x,
+                            y: rect.y,
+                            w: rect.w,
+                            h: rect.h,
+                        },
                         text: text.clone(),
                     },
                 );
@@ -479,14 +575,25 @@ impl CoreGateway {
                 ("shinyDialog", &["去吧", "上吧"]),
             ]
         };
+        // SPEC-26：DetRec 首次构建不占用任一阶段的采样期限，预热后重新确认同代视频。
+        self.warm_up_ocr(token)?;
+        self.ensure_ocr_current(frame.video_generation, Some(token))?;
         let mut measured = [0; 2];
         for (index, (id, keywords)) in stages.into_iter().enumerate() {
+            let mut miss_cache = OcrMissCache::default();
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             if index > 0 {
                 frame = self.next_ocr_frame(&frame, token, deadline, None)?;
             }
             loop {
-                let text = self.inspect_ocr(&frame, &regions, id, None, Some(token))?;
+                let text = self.inspect_ocr_cached(
+                    &frame,
+                    &regions,
+                    id,
+                    Some(token),
+                    &mut miss_cache,
+                    id,
+                )?;
                 if Instant::now() >= deadline {
                     return Err(calibration_timeout());
                 }
@@ -522,6 +629,19 @@ impl CoreGateway {
         Ok(())
     }
 
+    fn warm_up_ocr(&self, token: &CancelToken) -> Result<(), GatewayError> {
+        let engine = self
+            .ocr
+            .as_ref()
+            .ok_or_else(|| GatewayError::coded("OCR_UNAVAILABLE", "OCR 引擎未就绪。"))?;
+        let cancelled = || token.is_cancelled() || self.stopping();
+        match engine.warm_up_det_rec(&cancelled) {
+            Ok(()) => Ok(()),
+            Err(OcrError::Cancelled) => Err(GatewayError::coded("OCR_CANCELLED", "OCR 已取消。")),
+            Err(error) => Err(GatewayError::from_error(error)),
+        }
+    }
+
     fn next_ocr_frame(
         &self,
         previous: &RawFrame,
@@ -529,7 +649,9 @@ impl CoreGateway {
         deadline: Instant,
         earliest_ms: Option<u64>,
     ) -> Result<Arc<RawFrame>, GatewayError> {
+        let wake = self.frames.frame_wake().expect("实时总线提供帧通知");
         loop {
+            let version = wake.version();
             self.ensure_ocr_current(previous.video_generation, Some(token))?;
             if Instant::now() >= deadline {
                 return Err(calibration_timeout());
@@ -540,7 +662,13 @@ impl CoreGateway {
             {
                 return Ok(frame);
             }
-            token.wait_cancelled_until(deadline.min(Instant::now() + Duration::from_millis(20)));
+            // SPEC-26/27：到帧或取消即复查，采样间隔与翻页稳定门槛仍按采集时间判断。
+            let budget = deadline.saturating_duration_since(Instant::now());
+            wake.wait(
+                version,
+                budget.min(Duration::from_millis(20)),
+                token.cancelled(),
+            );
         }
     }
 }

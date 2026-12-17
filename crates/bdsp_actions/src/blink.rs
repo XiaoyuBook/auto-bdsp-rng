@@ -1,5 +1,7 @@
 //! 测种、校正及预览匹配。视觉评分和 RNG 数学分别由底层 crate 提供。
 
+mod frames;
+
 use std::fmt;
 
 use bdsp_rng::{
@@ -135,6 +137,11 @@ pub struct BlinkSample {
 pub enum BlinkEvent {
     Progress(BlinkProgress),
     Sample(BlinkSample),
+    /// 每次观测退出时供日志记录，帧序号缺口只用于诊断。
+    Diagnostics {
+        skipped_frames: u64,
+        ring_overflows: u64,
+    },
     KeepAliveFailed {
         blink: usize,
         error: ControllerError,
@@ -230,8 +237,7 @@ impl BlinkCapture<'_> {
         }
         self.ctx.check()?;
         let start = self.ctx.now_ms();
-        let deadline = start.saturating_add(self.config.timeout_ms);
-        let mut cursor = FrameCursor::new(self.hub, self.video_generation);
+        let mut frames = frames::EyeFrames::new(self, start, &mut on_event)?;
         let mut tracker = BlinkTracker::new(
             mode,
             self.config.threshold,
@@ -242,17 +248,13 @@ impl BlinkCapture<'_> {
         let mut previous_roi = None;
         let mut open_score = None;
         let mut last_blink_sec = 0.0;
+        // SPEC-23：第 64 次闭眼即交接，环内即便已有后续帧也不再消费。
         while !tracker.is_finished() {
-            let frame = cursor.next(self.ctx, start, deadline)?;
-            self.template
-                .validate_region(self.config.region, (frame.width, frame.height))?;
-            let roi = frame_image(&frame)?
-                .crop_gray(self.config.region)
-                .map_err(ActionError::from)?;
+            let (captured_at_ms, roi) = frames.next(self)?;
             let matched = self.template.ncc.find_frame(&roi, previous_roi.as_ref())?;
             self.ctx.check()?;
             // 先减整数毫秒，避免较大时钟读数的浮点相减损伤 1.0 秒包含边界。
-            let elapsed = (frame.captured_at_ms - start) as f64 / 1000.0;
+            let elapsed = (captured_at_ms - start) as f64 / 1000.0;
             let FrameMatch::Matched(best) = matched else {
                 // SPEC-15/23：新帧与上次睁眼的像素完全一致时，只省去 NCC 和叠加事件，
                 // 仍要让睁眼分数结束 0.7 秒窗口，否则下一眨会被吞掉。重复闭眼不能变成双眨。
@@ -267,7 +269,7 @@ impl BlinkCapture<'_> {
             let blinking = is_blink_score(mode, best.score, self.config.threshold);
             open_score = (!blinking).then_some(best.score);
             // SPEC-15: 直接复用当次 NCC 匹配与 Project_Xs 闭眼二态规则，保证画面识别框与真实计眨 100% 同源。
-            on_event(BlinkEvent::Sample(BlinkSample {
+            (frames.on_event)(BlinkEvent::Sample(BlinkSample {
                 roi: self.config.region,
                 hit: Rect {
                     x: self.config.region.x + best.x,
@@ -280,8 +282,8 @@ impl BlinkCapture<'_> {
                 blinking,
             }));
             if let Some(progress) = tracker.push(elapsed, best.score) {
-                last_blink_sec = frame.captured_at_ms as f64 / 1000.0;
-                on_event(BlinkEvent::Progress(BlinkProgress {
+                last_blink_sec = captured_at_ms as f64 / 1000.0;
+                (frames.on_event)(BlinkEvent::Progress(BlinkProgress {
                     timestamp_sec: last_blink_sec,
                     ..progress
                 }));
@@ -290,6 +292,8 @@ impl BlinkCapture<'_> {
                 if blink_keepalive_due(progress.done, count)
                     && let Some(lease) = self.keepalive
                 {
+                    // SPEC-18: 已接纳帧可完成识别，但发送保活前仍须复核期限、代数和硬故障。
+                    frames.check(self)?;
                     let pressed = SwitchReport {
                         buttons: vec![SwitchButton::L],
                         ..SwitchReport::NEUTRAL
@@ -298,7 +302,7 @@ impl BlinkCapture<'_> {
                         Ok(()) => {}
                         Err(ActionError::Controller(error)) => {
                             // SPEC-18: 手动与自动都应收到写入告警；若设备换代或取消，仍按动作检查终止。
-                            on_event(BlinkEvent::KeepAliveFailed {
+                            (frames.on_event)(BlinkEvent::KeepAliveFailed {
                                 blink: progress.done,
                                 error,
                             });

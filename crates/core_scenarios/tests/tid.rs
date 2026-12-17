@@ -100,6 +100,15 @@ impl ReplayClock {
 }
 
 impl Clock for ReplayClock {
+    fn is_virtual(&self) -> bool {
+        true
+    }
+
+    // SPEC-18：复核每项期限不能释放下一道采样栅栏或驱动下一张画面。
+    fn peek_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
     fn now_ms(&self) -> u64 {
         self.drive(false);
         self.clock.now_ms()

@@ -1,5 +1,7 @@
 # 视频链路性能验证
 
+V5b 候选状态见[V5B_VALIDATION](V5B_VALIDATION.md)。新增事件唤醒和 8 槽判闪环的 release 对照已完成，真实采集卡、窗口下载和 GPU 调度仍待 HW-05、HW-08、HW-09、HW-12 实机复测。
+
 以[视频性能基线](VIDEO_PERF_BASELINE.md)所列几何和像素序列为准，补测起点 `683a5844`。Windows x64，release，测试单线程运行。入门机结果按倍率推算，待实机。以下命令在仓库根目录执行。前 3 行指定 NSIS 安装包或便携版随附的 OCR 资源，使用[基准默认目录](../../crates/bdsp_actions/README.md#验证)时可省略。
 
 ```powershell

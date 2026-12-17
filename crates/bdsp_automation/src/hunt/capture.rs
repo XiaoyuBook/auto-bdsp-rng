@@ -169,6 +169,15 @@ impl HuntRound<'_, '_, '_> {
 
     fn capture_progress(&self, event: BlinkEvent, mode: CaptureWireMode) {
         match event {
+            BlinkEvent::Diagnostics {
+                skipped_frames,
+                ring_overflows,
+            } => self.ctx.sink.on_log(
+                self.phase,
+                "hunt",
+                Some(self.key),
+                format!("眨眼采集跳帧 {skipped_frames}，环溢出 {ring_overflows}"),
+            ),
             BlinkEvent::Progress(progress) => {
                 self.emit_capture_progress(progress.done as u32, progress.total as u32, mode);
             }

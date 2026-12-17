@@ -1,6 +1,86 @@
 use super::*;
 
 #[test]
+fn spec11_silent_monitor_wakes_on_child_stop_and_script_deadline() {
+    use crate::{hunt::judgment::start_first_timeout, ports::CaptureClock};
+    use bdsp_actions::{
+        timing::{ActionClock, ActionContext, ActionError, FrameCursor},
+        video_hub::FrameWake,
+    };
+    use std::time::Duration;
+
+    struct Observer<'a> {
+        clock: CaptureClock<'a>,
+        waiting: mpsc::Sender<()>,
+        deadline: &'a AtomicU64,
+    }
+    impl ActionClock for Observer<'_> {
+        fn now_ms(&self) -> u64 {
+            // 首段期限一旦写入，让观察线程在该边界复查，期间没有任何新帧。
+            match self.deadline.load(Ordering::Acquire) {
+                u64::MAX => 0,
+                end => end,
+            }
+        }
+        fn sleep(&self, _: Duration) {
+            panic!("真实等待应同时订阅帧版本和判闪子令牌");
+        }
+        fn try_wait_frame(&self, wake: &FrameWake, version: u64, budget: Duration) -> bool {
+            assert_eq!(budget, Duration::from_millis(10));
+            self.waiting.send(()).unwrap();
+            // 放大底层超时，缺失主动通知时必然触发测试失败，避免依赖机器调度精度。
+            self.clock
+                .try_wait_frame(wake, version, Duration::from_secs(15))
+        }
+    }
+
+    for stop in [true, false] {
+        let h = Harness::new();
+        let frames: Arc<dyn FrameHub> = Arc::new(LatestFrameHub::new(NonZeroUsize::MIN));
+        let mut ctx = h.context(&|_, _| unreachable!());
+        ctx.frame_hub = &frames;
+        ctx.sleeper = None;
+        let token = h.permit.cancel_token().child_token();
+        let deadline = AtomicU64::new(u64::MAX);
+        let (waiting, ready) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let clock = Observer {
+            clock: CaptureClock {
+                clock: ctx.clock.as_ref(),
+                token: &token,
+            },
+            waiting,
+            deadline: &deadline,
+        };
+        let limit = Duration::from_secs(3);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut cursor = FrameCursor::new(frames.as_ref(), 1);
+                let cancelled = || token.is_cancelled();
+                let result =
+                    cursor.next_with_deadline(ActionContext::new(&clock, &cancelled), 0, || {
+                        deadline.load(Ordering::Acquire)
+                    });
+                done.send(result.unwrap_err()).unwrap();
+            });
+            ready.recv_timeout(limit).unwrap();
+            if stop {
+                token.cancel();
+                assert_eq!(
+                    finished.recv_timeout(limit).unwrap(),
+                    ActionError::Cancelled
+                );
+                assert!(!h.permit.cancel_token().is_cancelled());
+            } else {
+                start_first_timeout(&ctx, &deadline);
+                assert_eq!(finished.recv_timeout(limit).unwrap(), ActionError::TimedOut);
+                assert_eq!(deadline.load(Ordering::Acquire), h.now.now_ms() + 30_000);
+            }
+        });
+    }
+}
+
+#[test]
 fn spec11_observer_reads_during_the_hit_and_is_reaped_on_error() {
     use bdsp_actions::vision_ops::ocr::{MockOcrEngine, OcrEngine};
     use std::time::Duration;
@@ -91,6 +171,15 @@ fn spec11_ordinary_hit_uses_two_timeout_origins() {
             frame.captured_at_ms = ms;
             frame.frame_seq = ms + 1;
             frame.frame_id = frame.frame_seq;
+            // K9：阶段内去重按裁剪像素判断。模拟文字随时钟变化时同步改变一字节输入，
+            // 保留首段和第二段的原始时序断言。
+            Arc::make_mut(&mut frame.bytes)[0] = if ms >= second {
+                2
+            } else if ms >= first {
+                1
+            } else {
+                0
+            };
             hub.publish(Arc::new(frame)).unwrap();
         };
         publish(0);

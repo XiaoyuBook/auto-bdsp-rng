@@ -40,6 +40,216 @@ fn spec01_preserves_capture_and_correction_views_until_a_seed_script() {
 }
 
 #[test]
+fn detrec_warmup_cancel_and_disconnect_keep_terminal_reason() {
+    use bdsp_actions::vision_ops::ocr::{MockOcrEngine, OcrEngine};
+
+    for disconnect in [false, true] {
+        let h = Harness::new();
+        let (entered, ready) = mpsc::channel();
+        let ocr: Arc<dyn OcrEngine> = Arc::new(MockOcrEngine::fixed("", 0.99).with_warmup(
+            move |cancelled| {
+                entered.send(()).unwrap();
+                while !cancelled() {
+                    thread::yield_now();
+                }
+                Err(bdsp_actions::vision_ops::ocr::OcrError::Cancelled)
+            },
+        ));
+        let mut ctx = h.context(&|_, _| {});
+        ctx.ocr = Some(&ocr);
+        let mut run = fixture_run(
+            ctx.expected_video_gen,
+            ctx.expected_controller_gen,
+            LoopMode::Once,
+        );
+        run.prepared.first_round.shiny_threshold_sec = Some(5.0);
+        let token = h.permit.cancel_token();
+        let controller = h.controller.clone();
+        let signal = thread::spawn(move || {
+            ready.recv().unwrap();
+            if disconnect {
+                controller.disconnect();
+            } else {
+                token.cancel();
+            }
+        });
+        let report = HuntRunner::new(run, &Provider::default())
+            .run(&ctx)
+            .unwrap();
+        signal.join().unwrap();
+        assert_eq!(
+            report.code,
+            if disconnect {
+                StopCode::DeviceLost
+            } else {
+                StopCode::UserStopped
+            }
+        );
+        assert!(report.outcome.is_none());
+    }
+}
+
+#[test]
+fn detrec_cancelled_error_is_not_reported_as_script_error() {
+    use bdsp_actions::vision_ops::ocr::{MockOcrEngine, OcrEngine, OcrError};
+
+    let h = Harness::new();
+    let ocr: Arc<dyn OcrEngine> =
+        Arc::new(MockOcrEngine::fixed("", 0.99).with_warmup(|_| Err(OcrError::Cancelled)));
+    let sleep = |duration, _: &arbiter::CancelToken| {
+        h.now.advance_by(duration);
+    };
+    let mut ctx = h.context(&sleep);
+    ctx.ocr = Some(&ocr);
+    let mut run = fixture_run(
+        ctx.expected_video_gen,
+        ctx.expected_controller_gen,
+        LoopMode::Once,
+    );
+    run.prepared.first_round.shiny_threshold_sec = Some(5.0);
+    let report = HuntRunner::new(run, &Provider::default())
+        .run(&ctx)
+        .unwrap();
+    assert_eq!(report.code, StopCode::UserStopped);
+    assert!(report.outcome.is_none());
+}
+
+#[test]
+fn second_round_validation_error_skips_detrec_warmup() {
+    struct ProviderWithError;
+    impl RoundConfigProvider for ProviderWithError {
+        fn latest_round_params(&self, _: u16, _: bool) -> Result<RoundFrozen, WorkflowFailure> {
+            Err(WorkflowFailure::script("第二轮参数校验失败"))
+        }
+        fn record_delay_sample(
+            &self,
+            _: u16,
+            _: bool,
+            _: Vec<u32>,
+        ) -> Result<(u32, u64), WorkflowFailure> {
+            unreachable!()
+        }
+    }
+
+    let h = Harness::new();
+    let sleep = |duration, _: &arbiter::CancelToken| {
+        h.now.advance_by(duration);
+    };
+    let ctx = h.context(&sleep);
+    let mut run = fixture_run(
+        ctx.expected_video_gen,
+        ctx.expected_controller_gen,
+        LoopMode::Count { count: 2 },
+    );
+    run.config.start = StartPoint::Capture;
+    run.config.transition_reserve = 11;
+    run.config.range = 1474;
+    run.config.max_wait = 1474;
+    run.prepared.transition = Some(run.prepared.seed.clone());
+    run.prepared.first_round.delay = 1454;
+    for (slot, key) in [("seed", "ZL 1"), ("transition", "B 1")] {
+        run.prepared.scripts.insert(
+            slot.into(),
+            FrozenScript::compile(&ScriptBundle::standalone(slot, key)).unwrap(),
+        );
+    }
+    let report = HuntRunner::new(run, &ProviderWithError).run(&ctx).unwrap();
+    assert_eq!(report.code, StopCode::ScriptError);
+    assert_eq!(report.key.round, 2);
+    assert!(report.detail.contains("第二轮参数校验失败"));
+}
+
+#[test]
+fn managed_frozen_threshold_warms_before_the_first_input() {
+    use bdsp_actions::vision_ops::ocr::{MockOcrEngine, OcrEngine};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let h = Harness::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let ocr: Arc<dyn OcrEngine> = Arc::new(MockOcrEngine::fixed("", 0.99).with_warmup(move |_| {
+        seen.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }));
+    let ctx = h.context(&|_, _| {});
+    let run = fixture_run(
+        ctx.expected_video_gen,
+        ctx.expected_controller_gen,
+        LoopMode::Once,
+    );
+    let provider = Provider::default();
+    let runner = HuntRunner::new(run, &provider);
+    let frozen = frozen_round(1452);
+    runner.warm_up_det_rec(&ctx, &frozen).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    let mut frozen = frozen;
+    frozen.shiny_threshold_sec = Some(5.0);
+    let mut ctx = ctx;
+    ctx.ocr = Some(&ocr);
+    runner.warm_up_det_rec(&ctx, &frozen).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn dynamic_second_round_threshold_warms_only_the_second_round() {
+    use bdsp_actions::vision_ops::ocr::{MockOcrEngine, OcrEngine};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SecondRoundProvider {
+        transport: MockEasyConTransport,
+        reports_before_round: Arc<AtomicUsize>,
+    }
+    impl RoundConfigProvider for SecondRoundProvider {
+        fn latest_round_params(&self, _: u16, _: bool) -> Result<RoundFrozen, WorkflowFailure> {
+            self.reports_before_round
+                .store(self.transport.reports().len(), Ordering::Relaxed);
+            let mut frozen = frozen_round(1452);
+            frozen.shiny_threshold_sec = Some(5.0);
+            Ok(frozen)
+        }
+
+        fn record_delay_sample(
+            &self,
+            _: u16,
+            _: bool,
+            _: Vec<u32>,
+        ) -> Result<(u32, u64), WorkflowFailure> {
+            unreachable!()
+        }
+    }
+
+    let h = Harness::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let transport = h.transport.clone();
+    let reports_before_round = Arc::new(AtomicUsize::new(0));
+    let baseline = reports_before_round.clone();
+    let ocr: Arc<dyn OcrEngine> = Arc::new(MockOcrEngine::fixed("", 0.99).with_warmup(move |_| {
+        assert_eq!(transport.reports().len(), baseline.load(Ordering::Relaxed));
+        seen.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }));
+    let sleep = |duration, _: &arbiter::CancelToken| {
+        h.now.advance_by(duration);
+    };
+    let mut ctx = h.context(&sleep);
+    ctx.ocr = Some(&ocr);
+    let mut run = fixture_run(
+        ctx.expected_video_gen,
+        ctx.expected_controller_gen,
+        LoopMode::Count { count: 2 },
+    );
+    run.prepared.first_round.shiny_threshold_sec = Some(0.0);
+    let provider = SecondRoundProvider {
+        transport: h.transport.clone(),
+        reports_before_round,
+    };
+    let report = HuntRunner::new(run, &provider).run(&ctx).unwrap();
+    assert_eq!(report.key.round, 2);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn spec18_only_failed_controller_takeover_warns_about_the_blink_lease() {
     // SPEC-18/LOCK：占锁失败要保留底层原因。归中成功时玩家取消不能在时间线误报为手柄故障。
     for cancel in [false, true] {

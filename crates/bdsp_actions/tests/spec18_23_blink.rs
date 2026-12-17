@@ -10,11 +10,11 @@ use std::{
 
 use bdsp_actions::{
     blink::{
-        BlinkCapture, BlinkCaptureConfig, BlinkEntryMode, BlinkEvent, EyeTemplate,
-        capture_player_blinks, capture_seed_munchlax_64,
+        BlinkActionError, BlinkCapture, BlinkCaptureConfig, BlinkEntryMode, BlinkEvent,
+        EyeTemplate, capture_player_blinks, capture_seed_munchlax_64,
     },
     controller_port::{ControllerLease, ControllerPort, MockEasyConTransport, SwitchButton},
-    timing::{ActionClock, ActionContext},
+    timing::{ActionClock, ActionContext, ActionError},
     video_hub::{FrameHub, LatestFrameHub, PixelFormat, PlaneLayout, RawFrame},
     vision_ops::pixel::{GrayImage, Rect},
 };
@@ -207,6 +207,121 @@ fn automated_keepalive_case(entry: BlinkEntryMode, total: usize, fail_at: Option
 #[test]
 fn automated_20_warns_on_failed_tenth_blink_and_completes() {
     automated_keepalive_case(BlinkEntryMode::Automated, 20, Some(10));
+}
+
+#[test]
+fn spec18_backlog_and_delayed_progress_never_send_l_after_timeout() {
+    for entry in [
+        BlinkEntryMode::ManualOrConfigTest,
+        BlinkEntryMode::Automated,
+    ] {
+        for during_progress in [false, true] {
+            for late in [1, 20, 50, 100, 200] {
+                let frames = (1..=10).flat_map(|n| [(2000 * n, true), (2000 * n + 800, false)]);
+                let replay = Replay::new(frames);
+                let pad = MockEasyConTransport::new();
+                let port = ControllerPort::new();
+                port.connect_with("COM20", Box::new(pad.clone())).unwrap();
+                let lease = port.acquire().unwrap();
+                let deadline = 20_050;
+                let capture = replay.capture(entry, Some(&lease), deadline);
+                let mut progress = 0;
+                let mut diagnostics = 0;
+                let result = capture_player_blinks(&capture, 20, |event| {
+                    let delay = match event {
+                        BlinkEvent::Progress(p) => {
+                            progress = p.done;
+                            during_progress && p.done == 10
+                        }
+                        BlinkEvent::Sample(s) => !during_progress && !s.blinking && progress == 9,
+                        BlinkEvent::Diagnostics { .. } => {
+                            diagnostics += 1;
+                            false
+                        }
+                        _ => panic!("超时后不应尝试保活"),
+                    };
+                    if delay {
+                        // 第十眨在期限前采集。分别阻塞上一帧识别和第十眨进度回调。
+                        replay.sleep(Duration::from_millis(deadline + late - replay.now_ms()));
+                    }
+                });
+                assert_eq!(result, Err(BlinkActionError::Action(ActionError::TimedOut)));
+                assert_eq!(progress, if during_progress { 10 } else { 9 });
+                assert_eq!(diagnostics, 1);
+                assert_eq!(replay.now_ms(), deadline + late);
+                assert!(
+                    pad.reports()
+                        .iter()
+                        .all(|r| !r.buttons.contains(&SwitchButton::L))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn spec18_virtual_backlog_after_deadline_returns_timeout_without_l() {
+    for late_ms in [1, 10, 100] {
+        check_late_keepalive(late_ms);
+    }
+}
+
+#[test]
+fn accepted_final_frame_survives_processing_after_deadline() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../test_corpus/rng/blink_64_munchlax.json")).unwrap();
+    let progress = fixture["progress"].as_array().unwrap();
+    let deadline = (progress.last().unwrap()[0].as_f64().unwrap() * 1000.0).round() as u64;
+    let frames = fixture["frameScores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|pair| {
+            let at = (pair[0].as_f64().unwrap() * 1000.0).round() as u64;
+            (at <= deadline).then_some((at, pair[1].as_f64().unwrap() < 0.9))
+        });
+    let replay = Replay::new(frames);
+    let mut capture = replay.capture(BlinkEntryMode::ManualOrConfigTest, None, deadline);
+    capture.config.timeout_ms = deadline;
+    let mut final_progress_callbacks = 0;
+    let result = capture_seed_munchlax_64(&capture, |event| {
+        if matches!(event, BlinkEvent::Progress(progress) if progress.done == 64) {
+            final_progress_callbacks += 1;
+            replay.now.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    assert_eq!(final_progress_callbacks, 1, "done == 64 回调次数");
+    assert!(
+        result.is_ok(),
+        "已按期限接纳的末帧不应被回调后的时钟复查撤销：{result:?}"
+    );
+}
+
+fn check_late_keepalive(late_ms: u64) {
+    // SPEC-18：第十眨回调阻塞期间，另一张已按采集时间入环的帧会留在积压中。
+    // 回调恢复后当前时钟已越过 deadline，观察器必须先报 TimedOut，不能取出该帧再发送 L。
+    let frames = (1..=10).flat_map(|n| {
+        let close = 2_000 * n;
+        let open = close + if n == 10 { 10 } else { 800 };
+        [(close, true), (open, false)]
+    });
+    let replay = Replay::new(frames);
+    let pad = MockEasyConTransport::new();
+    let port = ControllerPort::new();
+    port.connect_with("COM20", Box::new(pad.clone())).unwrap();
+    let lease = port.acquire().unwrap();
+    let capture = replay.capture(BlinkEntryMode::ManualOrConfigTest, Some(&lease), 20_050);
+    let result = capture_player_blinks(&capture, 20, |event| {
+        if matches!(event, BlinkEvent::Progress(progress) if progress.done == 10) {
+            replay.sleep(Duration::from_millis(20_050 + late_ms - replay.now_ms()));
+        }
+    });
+    assert_eq!(result, Err(BlinkActionError::Action(ActionError::TimedOut)));
+    assert!(
+        pad.reports()
+            .iter()
+            .all(|report| !report.buttons.contains(&SwitchButton::L))
+    );
 }
 
 #[test]
@@ -418,5 +533,59 @@ fn blink_capture_emits_live_samples_matching_project_xs_state() {
             s.blinking,
             is_blink_score(BlinkMode::Pokemon, s.score, s.threshold)
         );
+    }
+}
+
+#[test]
+fn virtual_seal_published_after_empty_read_needs_no_extra_tick() {
+    use bdsp_actions::video_hub::FrameWake;
+
+    // SPEC-15：末眨已计数，时钟先到封存点。刻意等游标空读并复查版本后才让采集线程交付。
+    struct Frozen<'a>(&'a Replay);
+
+    impl ActionClock for Frozen<'_> {
+        fn now_ms(&self) -> u64 {
+            self.0.now_ms()
+        }
+
+        fn sleep(&self, _: Duration) {
+            let wake = self.0.hub.frame_wake().unwrap();
+            let version = wake.version();
+            self.0.publish_due();
+            assert_ne!(wake.version(), version, "封存帧入环后仍要求额外推进时钟");
+        }
+
+        fn try_wait_frame(&self, wake: &FrameWake, version: u64, _: Duration) -> bool {
+            self.0.publish_due();
+            assert!(wake.wait(version, Duration::ZERO, std::future::pending()));
+            true
+        }
+    }
+
+    for offset in [820, 701, 702, 999] {
+        for tail in [0, 1, 7] {
+            let samples = std::iter::once((0, true)).chain((0..=tail).map(|i| (offset + i, false)));
+            let replay = Replay::new(samples);
+            let clock = Frozen(&replay);
+            let mut capture = replay.capture(BlinkEntryMode::ManualOrConfigTest, None, 2000);
+            capture.ctx = ActionContext::new(&clock, &|| false);
+            let mut progress = Vec::new();
+            let mut stats = None;
+            let result = capture_player_blinks(&capture, 1, |event| match event {
+                BlinkEvent::Progress(p) => {
+                    progress.push(p.done);
+                    replay.now.store(offset + tail, Ordering::Relaxed);
+                }
+                BlinkEvent::Diagnostics {
+                    skipped_frames,
+                    ring_overflows,
+                } => stats = Some((skipped_frames, ring_overflows)),
+                _ => {}
+            });
+            assert_eq!(result.unwrap().blinks, [0]);
+            assert_eq!(progress, [1]);
+            assert_eq!(stats, Some((0, 0)));
+            assert_eq!(clock.now_ms(), offset + tail);
+        }
     }
 }

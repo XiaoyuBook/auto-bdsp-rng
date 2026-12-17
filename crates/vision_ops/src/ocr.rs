@@ -69,6 +69,7 @@ pub enum OcrError {
     Inference(String),
     InvalidOptions,
     Unreadable,
+    Cancelled,
     Busy,
     WorkerStopped,
 }
@@ -84,6 +85,7 @@ impl std::fmt::Display for OcrError {
             Self::Inference(message) => write!(f, "OCR 推理失败：{message}"),
             Self::InvalidOptions => f.write_str("OCR 选项无效"),
             Self::Unreadable => f.write_str("文字为空、置信度不足或不满足读取约束"),
+            Self::Cancelled => f.write_str("OCR 预热已取消"),
             Self::Busy => f.write_str("OCR 队列已满"),
             Self::WorkerStopped => f.write_str("OCR 工作线程已停止"),
         }
@@ -114,6 +116,16 @@ pub trait OcrEngine: Send + Sync {
         min_confidence: f64,
     ) -> Result<OcrReading, OcrError> {
         self.recognize(&image, path, constraint, min_confidence)
+    }
+
+    /// 构造 DetRec 会话但不读取业务图像。回调返回 `true` 时立即取消，生产引擎应在
+    /// 队列等待和模型初始化边界检查该状态。默认引擎无需预热。
+    fn warm_up_det_rec(&self, cancelled: &dyn Fn() -> bool) -> Result<(), OcrError> {
+        if cancelled() {
+            Err(OcrError::Cancelled)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -197,6 +209,7 @@ type MockRead = dyn Fn(&RgbaImage, OcrPath) -> Result<(String, f64), OcrError> +
 /// 可注入的离线引擎。回调提供原始文字、置信度或错误，后处理与生产共用。
 pub struct MockOcrEngine {
     read: Box<MockRead>,
+    warmup: Option<Box<dyn Fn(&dyn Fn() -> bool) -> Result<(), OcrError> + Send + Sync>>,
 }
 
 impl MockOcrEngine {
@@ -206,6 +219,7 @@ impl MockOcrEngine {
     ) -> Self {
         Self {
             read: Box::new(read),
+            warmup: None,
         }
     }
 
@@ -213,6 +227,15 @@ impl MockOcrEngine {
     pub fn fixed(text: impl Into<String>, confidence: f64) -> Self {
         let text = text.into();
         Self::new(move |_, _| Ok((text.clone(), confidence)))
+    }
+
+    /// 为自动化预热注入可控回调，测试可验证调用次数、取消和失败传播。
+    pub fn with_warmup(
+        mut self,
+        warmup: impl Fn(&dyn Fn() -> bool) -> Result<(), OcrError> + Send + Sync + 'static,
+    ) -> Self {
+        self.warmup = Some(Box::new(warmup));
+        self
     }
 }
 
@@ -227,6 +250,16 @@ impl OcrEngine for MockOcrEngine {
         validate_options(constraint, min_confidence)?;
         let (text, confidence) = (self.read)(image, path)?;
         apply_constraint(text, confidence, constraint, min_confidence)
+    }
+
+    fn warm_up_det_rec(&self, cancelled: &dyn Fn() -> bool) -> Result<(), OcrError> {
+        if let Some(warmup) = &self.warmup {
+            warmup(cancelled)
+        } else if cancelled() {
+            Err(OcrError::Cancelled)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -268,11 +301,20 @@ struct RawReading {
     backend: OcrBackend,
     timing: OcrTiming,
 }
+enum RequestOp {
+    Infer { image: RgbaImage, path: OcrPath },
+    Warmup,
+}
+
+enum RequestResult {
+    Reading(RawReading),
+    Warmed,
+}
+
 struct Request {
-    image: RgbaImage,
-    path: OcrPath,
+    op: RequestOp,
     queued_at: Instant,
-    reply: mpsc::Sender<Result<RawReading, OcrError>>,
+    reply: mpsc::Sender<Result<RequestResult, OcrError>>,
 }
 
 /// PP-OCR ONNX 生产引擎。每个实例拥有一个串行工作线程和 4 个等待槽。
@@ -330,28 +372,45 @@ impl OrtPaddleOcrEngine {
                 for request in requests {
                     let started = Instant::now();
                     let timing_queue = started.saturating_duration_since(request.queued_at);
-                    let result = sessions
-                        .infer(&paths, request.path, &request.image)
-                        .or_else(|err| {
-                            if sessions.backend == OcrBackend::DirectMl
-                                && err != OcrError::Unreadable
-                            {
-                                // 单个 DML 会话不能并发 Run。仅工作线程替换会话，再重试当前 ROI。
-                                sessions = Sessions::new(&paths, OcrBackend::Cpu)?;
-                                sessions.infer(&paths, request.path, &request.image)
-                            } else {
-                                Err(err)
-                            }
-                        })
-                        .map(|(text, confidence)| RawReading {
-                            text,
-                            confidence,
-                            backend: sessions.backend,
-                            timing: OcrTiming {
-                                queue: timing_queue,
-                                inference: started.elapsed(),
-                            },
-                        });
+                    let result = match request.op {
+                        RequestOp::Warmup => sessions
+                            .warm_up(&paths)
+                            .or_else(|err| {
+                                if sessions.backend == OcrBackend::DirectMl
+                                    && err != OcrError::Unreadable
+                                {
+                                    sessions = Sessions::new(&paths, OcrBackend::Cpu)?;
+                                    sessions.warm_up(&paths)
+                                } else {
+                                    Err(err)
+                                }
+                            })
+                            .map(|()| RequestResult::Warmed),
+                        RequestOp::Infer { image, path } => sessions
+                            .infer(&paths, path, &image)
+                            .or_else(|err| {
+                                if sessions.backend == OcrBackend::DirectMl
+                                    && err != OcrError::Unreadable
+                                {
+                                    // 单个 DML 会话不能并发 Run。仅工作线程替换会话，再重试当前 ROI。
+                                    sessions = Sessions::new(&paths, OcrBackend::Cpu)?;
+                                    sessions.infer(&paths, path, &image)
+                                } else {
+                                    Err(err)
+                                }
+                            })
+                            .map(|(text, confidence)| {
+                                RequestResult::Reading(RawReading {
+                                    text,
+                                    confidence,
+                                    backend: sessions.backend,
+                                    timing: OcrTiming {
+                                        queue: timing_queue,
+                                        inference: started.elapsed(),
+                                    },
+                                })
+                            }),
+                    };
                     let _ = request.reply.send(result);
                 }
             })
@@ -384,8 +443,7 @@ impl OcrEngine for OrtPaddleOcrEngine {
         // SPEC-27：ROI 已由调用方裁剪且只交给一个串行工作线程，直接转移所有权避免整图 clone。
         self.sender
             .try_send(Request {
-                image,
-                path,
+                op: RequestOp::Infer { image, path },
                 queued_at: Instant::now(),
                 reply,
             })
@@ -394,10 +452,43 @@ impl OcrEngine for OrtPaddleOcrEngine {
                 TrySendError::Disconnected(_) => OcrError::WorkerStopped,
             })?;
         let raw = result.recv().map_err(|_| OcrError::WorkerStopped)??;
+        let RequestResult::Reading(raw) = raw else {
+            return Err(OcrError::WorkerStopped);
+        };
         let mut reading = apply_constraint(raw.text, raw.confidence, constraint, min_confidence)?;
         reading.backend = Some(raw.backend);
         reading.timing = Some(raw.timing);
         Ok(reading)
+    }
+
+    fn warm_up_det_rec(&self, cancelled: &dyn Fn() -> bool) -> Result<(), OcrError> {
+        if cancelled() {
+            return Err(OcrError::Cancelled);
+        }
+        let (reply, result) = mpsc::channel();
+        self.sender
+            .try_send(Request {
+                op: RequestOp::Warmup,
+                queued_at: Instant::now(),
+                reply,
+            })
+            .map_err(|err| match err {
+                TrySendError::Full(_) => OcrError::Busy,
+                TrySendError::Disconnected(_) => OcrError::WorkerStopped,
+            })?;
+        loop {
+            if cancelled() {
+                return Err(OcrError::Cancelled);
+            }
+            match result.recv_timeout(Duration::from_millis(10)) {
+                Ok(result) => {
+                    result?;
+                    return Ok(());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(OcrError::WorkerStopped),
+            }
+        }
     }
 }
 
@@ -468,21 +559,8 @@ impl Sessions {
                     .ok_or(OcrError::Unreadable)
             }
             OcrPath::DetRec => {
-                let pipeline = match &mut self.det_rec {
-                    Some(pipeline) => pipeline,
-                    slot @ None => slot.insert(
-                        OAROCRBuilder::new(
-                            paths.det.clone(),
-                            paths.rec.clone(),
-                            paths.dict.clone(),
-                        )
-                        .ort_session(Self::config(self.backend))
-                        .image_batch_size(1)
-                        .region_batch_size(1)
-                        .build()
-                        .map_err(|err| OcrError::Runtime(err.to_string()))?,
-                    ),
-                };
+                self.warm_up(paths)?;
+                let pipeline = self.det_rec.as_mut().expect("DetRec 预热后会话存在");
                 let result = pipeline
                     .predict_with_rows(vec![rgb])
                     .map_err(|err| OcrError::Inference(err.to_string()))?;
@@ -505,6 +583,20 @@ impl Sessions {
                 Ok((text, weighted / len as f64))
             }
         }
+    }
+
+    fn warm_up(&mut self, paths: &ModelPaths) -> Result<(), OcrError> {
+        if self.det_rec.is_none() {
+            self.det_rec = Some(
+                OAROCRBuilder::new(paths.det.clone(), paths.rec.clone(), paths.dict.clone())
+                    .ort_session(Self::config(self.backend))
+                    .image_batch_size(1)
+                    .region_batch_size(1)
+                    .build()
+                    .map_err(|err| OcrError::Runtime(err.to_string()))?,
+            );
+        }
+        Ok(())
     }
 }
 
