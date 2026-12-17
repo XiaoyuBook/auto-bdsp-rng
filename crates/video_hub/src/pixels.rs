@@ -611,6 +611,31 @@ pub(crate) fn preview_tier_index(max_edge: u32) -> usize {
         .unwrap_or(PREVIEW_MAX_EDGE_TIERS.len() - 1)
 }
 
+/// 仅在 Windows 下尝试对尚未物化的 MJPG 帧直接进行 WIC 缩小解码并编码预览 JPEG。
+/// 失败或非 Windows 平台返回 `Err`，由调用方回退到全尺寸 `materialize()` + `preview_jpeg_sized`。
+pub(crate) fn preview_jpeg_from_pending(
+    pending: &PendingJpeg,
+    max_edge: u32,
+    quality: u8,
+    buffer: &mut PreviewBuffer,
+) -> Result<(Arc<[u8]>, u32, u32), VideoError> {
+    if pending.width == 0 || pending.height == 0 {
+        return Err(VideoError::InvalidFrame);
+    }
+    let (width, height) = preview_size_for(pending.width, pending.height, max_edge);
+    #[cfg(windows)]
+    {
+        let bytes =
+            wic::transcode_jpeg_scaled(&mut buffer.wic, &pending.data, width, height, quality)?;
+        Ok((bytes, width, height))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (width, height, quality, buffer);
+        Err(VideoError::Backend("WIC 仅在 Windows 可用".into()))
+    }
+}
+
 /// 按指定最长边像素上限返回实时 JPEG 的像素尺寸。原图以等比例缩至最长边 `max_edge`，小图保持源尺寸。
 pub(crate) fn preview_size_for(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
     let max_edge = max_edge.max(1);

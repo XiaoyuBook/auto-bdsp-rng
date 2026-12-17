@@ -19,7 +19,7 @@ use crate::{
     PixelFormat, PublishHook, RawFrame, VideoError,
     pixels::{
         Captured, DEFAULT_PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE_TIERS, PendingJpeg, PreviewBuffer,
-        preview_jpeg_sized, preview_tier_index,
+        preview_jpeg_from_pending, preview_jpeg_sized, preview_tier_index,
     },
     worker::{Worker, join_until, spawn},
 };
@@ -741,6 +741,46 @@ impl LatestFrameHub {
             .map(FrameMeta::of)
             .ok_or(VideoError::NoFrames)
     }
+
+    /// 供预览线程取得当前代最新可读帧源：门控与 `latest_meta_at` 一致，尚未物化的 MJPG 保持 `Pending`。
+    fn latest_source(&self, generation: u64) -> Result<PreviewBacking, VideoError> {
+        let now = Instant::now();
+        let state = self.snapshot.load();
+        if state.generation != generation {
+            return Err(VideoError::FrameExpired);
+        }
+        // SPEC-06: 后端已明确进入硬故障时直接返回故障，避免无意义的延迟解码。
+        if let Phase::Failed(error) = &state.phase {
+            return Err(error.clone());
+        }
+        let state = self.ensure_materialized(generation, now, false, true);
+        if state.generation != generation {
+            return Err(VideoError::FrameExpired);
+        }
+        if let Some(error) = self.hard_fault_for(&state, now) {
+            return Err(error);
+        }
+        if let Some(pending) = state.pending.as_ref()
+            && state
+                .current
+                .as_ref()
+                .is_none_or(|cur| pending.frame_seq > cur.frame_seq)
+        {
+            match pending.decoded.get() {
+                // 已解码成功则直接复用原帧，走常规缩放编码路径。
+                Some(Some(raw)) => return Ok(PreviewBacking::Raw(raw.clone())),
+                // 已知解码失败则跳过，回退到上一有效帧。
+                Some(None) => {}
+                // 尚未解码则保留 Pending，允许预览线程走 WIC 缩小解码。
+                None => return Ok(PreviewBacking::Pending(pending.clone())),
+            }
+        }
+        state
+            .current
+            .clone()
+            .map(PreviewBacking::Raw)
+            .ok_or(VideoError::NoFrames)
+    }
 }
 
 impl FrameHub for LatestFrameHub {
@@ -869,7 +909,61 @@ impl RawSubscription {
     }
 }
 
-/// 某张原始帧对应的共享 JPEG。宽高是 JPEG 的像素尺寸，时间沿用原始帧时间。
+/// 预览帧关联的底层原图来源。纯预览 MJPG 保持 `Pending`，仅在需要原图（编辑/定格）时按需物化。
+enum PreviewBacking {
+    Raw(Arc<RawFrame>),
+    Pending(Arc<PendingJpeg>),
+}
+
+impl std::fmt::Debug for PreviewBacking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Raw(raw) => f.debug_tuple("Raw").field(&raw.key()).finish(),
+            Self::Pending(pending) => f
+                .debug_tuple("Pending")
+                .field(&FrameKey {
+                    video_generation: pending.video_generation,
+                    frame_id: pending.frame_id,
+                })
+                .finish(),
+        }
+    }
+}
+
+impl PreviewBacking {
+    fn key(&self) -> FrameKey {
+        match self {
+            Self::Raw(raw) => raw.key(),
+            Self::Pending(pending) => FrameKey {
+                video_generation: pending.video_generation,
+                frame_id: pending.frame_id,
+            },
+        }
+    }
+
+    fn frame_seq(&self) -> u64 {
+        match self {
+            Self::Raw(raw) => raw.frame_seq,
+            Self::Pending(pending) => pending.frame_seq,
+        }
+    }
+
+    fn captured_at_ms(&self) -> u64 {
+        match self {
+            Self::Raw(raw) => raw.captured_at_ms,
+            Self::Pending(pending) => pending.captured_at_ms,
+        }
+    }
+
+    fn source_size(&self) -> (u32, u32) {
+        match self {
+            Self::Raw(raw) => (raw.width, raw.height),
+            Self::Pending(pending) => (pending.width, pending.height),
+        }
+    }
+}
+
+/// 某张原始帧对应的共享 JPEG。`width`/`height` 是 JPEG 的像素尺寸，`source_width`/`source_height` 是源画面尺寸，时间沿用原始帧时间。
 #[derive(Debug)]
 pub struct JpegFrame {
     pub key: FrameKey,
@@ -877,8 +971,10 @@ pub struct JpegFrame {
     pub captured_at_ms: u64,
     pub width: u32,
     pub height: u32,
+    pub source_width: u32,
+    pub source_height: u32,
     pub bytes: Arc<[u8]>,
-    raw: Arc<RawFrame>,
+    backing: PreviewBacking,
     owner: Weak<LatestFrameHub>,
 }
 
@@ -966,7 +1062,8 @@ impl PreviewSubscription {
         }
     }
 
-    /// 取得本订阅读取的 JPEG 所对应的原帧。旧代及其他采集会话的帧返回 `FrameExpired`。
+    /// 取得本订阅读取的 JPEG 所对应的原帧。旧代及其他采集会话的帧返回 `FrameExpired`；
+    /// 延迟 MJPG 物化失败返回 `InvalidFrame`。
     pub fn raw_frame(&self, frame: &JpegFrame) -> Result<Arc<RawFrame>, VideoError> {
         if frame.key.video_generation != self.generation
             || self.hub.generation() != self.generation
@@ -974,7 +1071,12 @@ impl PreviewSubscription {
         {
             return Err(VideoError::FrameExpired);
         }
-        Ok(frame.raw.clone())
+        match &frame.backing {
+            PreviewBacking::Raw(raw) => Ok(raw.clone()),
+            PreviewBacking::Pending(pending) => {
+                pending.materialize().ok_or(VideoError::InvalidFrame)
+            }
+        }
     }
 
     /// 保存这张预览对应的原始帧。即使最新帧已更新，仍可定格当前显示的原图。
@@ -998,7 +1100,7 @@ impl Drop for PreviewSubscription {
 
 fn encode_preview(hub: Weak<LatestFrameHub>, preview: Arc<Preview>, period: Duration, quality: u8) {
     let mut buffer = PreviewBuffer::default();
-    let mut seen = None;
+    let mut seen: Option<(u64, u64)> = None;
     let mut next_encode = Instant::now();
     while !preview.closed.load(Ordering::Acquire) {
         let Some(hub) = hub.upgrade() else { break };
@@ -1018,8 +1120,9 @@ fn encode_preview(hub: Weak<LatestFrameHub>, preview: Arc<Preview>, period: Dura
             thread::park_timeout(remaining);
             continue;
         }
-        if let Ok(frame) = hub.latest(generation)
-            && seen != Some(frame.key())
+        // 同代按 frame_seq 严格递增去重，避免损坏 pending 回退到旧 current 时把预览画面倒退。
+        if let Ok(source) = hub.latest_source(generation)
+            && seen.is_none_or(|(seen_gen, seq)| seen_gen != generation || source.frame_seq() > seq)
         {
             let Some(max_edge) = ({
                 let readers = preview.readers.lock().unwrap();
@@ -1033,21 +1136,48 @@ fn encode_preview(hub: Weak<LatestFrameHub>, preview: Arc<Preview>, period: Dura
             }) else {
                 continue;
             };
-            seen = Some(frame.key());
+            let key = source.key();
+            let frame_seq = source.frame_seq();
+            let captured_at_ms = source.captured_at_ms();
+            let (source_width, source_height) = source.source_size();
+            seen = Some((generation, frame_seq));
             next_encode = Instant::now() + period;
-            if let Ok((bytes, width, height)) =
-                preview_jpeg_sized(&frame, max_edge, quality, &mut buffer)
-            {
+            let encoded = match source {
+                PreviewBacking::Raw(frame) => {
+                    preview_jpeg_sized(&frame, max_edge, quality, &mut buffer)
+                        .ok()
+                        .map(|(bytes, width, height)| {
+                            (bytes, width, height, PreviewBacking::Raw(frame))
+                        })
+                }
+                PreviewBacking::Pending(pending) => {
+                    match preview_jpeg_from_pending(&pending, max_edge, quality, &mut buffer) {
+                        Ok((bytes, width, height)) => {
+                            Some((bytes, width, height, PreviewBacking::Pending(pending)))
+                        }
+                        Err(_) => pending.materialize().and_then(|raw| {
+                            preview_jpeg_sized(&raw, max_edge, quality, &mut buffer)
+                                .ok()
+                                .map(|(bytes, width, height)| {
+                                    (bytes, width, height, PreviewBacking::Raw(raw))
+                                })
+                        }),
+                    }
+                }
+            };
+            if let Some((bytes, width, height, backing)) = encoded {
                 let readers = preview.readers.lock().unwrap();
                 if readers.generation == generation && hub.generation() == generation {
                     preview.latest.store(Some(Arc::new(JpegFrame {
-                        key: frame.key(),
-                        frame_seq: frame.frame_seq,
-                        captured_at_ms: frame.captured_at_ms,
+                        key,
+                        frame_seq,
+                        captured_at_ms,
                         width,
                         height,
+                        source_width,
+                        source_height,
                         bytes,
-                        raw: frame,
+                        backing,
                         owner: Arc::downgrade(&hub),
                     })));
                     preview.ready.notify_all();
@@ -1999,6 +2129,228 @@ mod tests {
     }
 
     #[test]
+    fn pending_mjpg_scaled_preview_matches_full_decode_dimensions_psnr_and_fallback() {
+        use image::{ExtendedColorType, ImageFormat, codecs::jpeg::JpegEncoder};
+
+        // 合成 1080p 平滑渐变 JPEG，检验各档位缩小解码与全解码+缩放的尺寸一致性和 PSNR >= 30 dB。
+        let jpeg_1080p: Arc<[u8]> = {
+            let mut rgb = Vec::with_capacity(1920 * 1080 * 3);
+            for y in 0..1080_u32 {
+                for x in 0..1920_u32 {
+                    rgb.push(((x * 255) / 1919) as u8);
+                    rgb.push(((y * 255) / 1079) as u8);
+                    rgb.push((((x + y) * 255) / (1919 + 1079)) as u8);
+                }
+            }
+            let mut out = Vec::new();
+            JpegEncoder::new_with_quality(&mut out, 85)
+                .encode(&rgb, 1920, 1080, ExtendedColorType::Rgb8)
+                .unwrap();
+            Arc::from(out)
+        };
+
+        let mut fast_buf = PreviewBuffer::default();
+        let mut ref_buf = PreviewBuffer::default();
+        for max_edge in PREVIEW_MAX_EDGE_TIERS {
+            let counter = Arc::new(AtomicU64::new(0));
+            let mut pending = PendingJpeg::new(
+                "scaled-test",
+                1,
+                1,
+                100,
+                1920,
+                1080,
+                jpeg_1080p.clone(),
+            );
+            pending.decode_counter = Some(counter.clone());
+
+            #[cfg(windows)]
+            {
+                let (fast_bytes, fast_w, fast_h) =
+                    preview_jpeg_from_pending(&pending, max_edge, 80, &mut fast_buf).unwrap();
+                // 缩小解码路径不应触发全尺寸 materialize。
+                assert_eq!(counter.load(Ordering::Relaxed), 0);
+
+                let raw = pending.materialize().unwrap();
+                assert_eq!(counter.load(Ordering::Relaxed), 1);
+                let (ref_bytes, ref_w, ref_h) =
+                    preview_jpeg_sized(&raw, max_edge, 80, &mut ref_buf).unwrap();
+                assert_eq!((fast_w, fast_h), (ref_w, ref_h));
+
+                let fast_img = image::load_from_memory_with_format(&fast_bytes, ImageFormat::Jpeg)
+                    .unwrap()
+                    .to_rgb8();
+                let ref_img = image::load_from_memory_with_format(&ref_bytes, ImageFormat::Jpeg)
+                    .unwrap()
+                    .to_rgb8();
+                assert_eq!(fast_img.dimensions(), (ref_w, ref_h));
+                assert_eq!(ref_img.dimensions(), (ref_w, ref_h));
+
+                let mse: f64 = fast_img
+                    .as_raw()
+                    .iter()
+                    .zip(ref_img.as_raw())
+                    .map(|(&a, &b)| {
+                        let d = f64::from(a) - f64::from(b);
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / fast_img.as_raw().len() as f64;
+                let psnr = if mse <= 1e-12 {
+                    100.0
+                } else {
+                    10.0 * (255.0_f64 * 255.0 / mse).log10()
+                };
+                assert!(
+                    psnr >= 30.0,
+                    "max_edge={max_edge} PSNR={psnr:.2} dB < 30 dB"
+                );
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (max_edge, &mut fast_buf, &mut ref_buf, pending);
+            }
+        }
+
+        // 端到端预览线程验证：纯预览不触发全尺寸解码，损坏帧保留上一张 JPEG，编辑会话 raw_frame 对齐 frame_id。
+        // 使用轻量 320x180 避免 debug 模式首帧物化超过 250ms 存活探查窗口。
+        let jpeg_small = encode_test_jpeg(320, 180, 17);
+        let mut capture = VideoCapture::new(NonZeroUsize::new(2).unwrap(), 60, 80).unwrap();
+        let hub = capture.hub();
+        let generation = hub.generation();
+        let sub = capture.subscribe_preview_with_max_edge(800);
+
+        let counter_1 = Arc::new(AtomicU64::new(0));
+        hub.publish_pending_jpeg_for_test(
+            generation,
+            1,
+            320,
+            180,
+            jpeg_small.clone(),
+            Some(counter_1.clone()),
+        )
+        .unwrap();
+        let first = sub
+            .wait_at_least(1, Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.key.frame_id, 1);
+        assert_eq!((first.source_width, first.source_height), (320, 180));
+        assert_eq!((first.width, first.height), (320, 180));
+
+        // 连续发布第 2 帧有效 pending（250ms 存活探查窗口内不触发全尺寸物化）。
+        let counter_2 = Arc::new(AtomicU64::new(0));
+        hub.publish_pending_jpeg_for_test(
+            generation,
+            2,
+            1920,
+            1080,
+            jpeg_1080p,
+            Some(counter_2.clone()),
+        )
+        .unwrap();
+        let second = sub
+            .wait_at_least(2, Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.key.frame_id, 2);
+        assert_eq!((second.source_width, second.source_height), (1920, 1080));
+        assert_eq!((second.width, second.height), (800, 450));
+        #[cfg(windows)]
+        assert_eq!(
+            counter_2.load(Ordering::Relaxed),
+            0,
+            "纯预览路径不应触发第 2 帧全尺寸解码"
+        );
+
+        // 发布损坏的第 3 帧 pending：不应覆盖第 2 帧预览。
+        let corrupt: Arc<[u8]> = Arc::from([0xff, 0xd8, 0xff, 0xd9, 0x00, 0x01]);
+        hub.publish_pending_jpeg_for_test(generation, 3, 1920, 1080, corrupt, None)
+            .unwrap();
+        assert!(
+            sub.wait_at_least(3, Duration::from_millis(80))
+                .unwrap()
+                .is_none()
+        );
+        let retained = sub
+            .wait_at_least(2, Duration::from_millis(50))
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.key.frame_id, 2);
+
+        // 编辑会话通过 raw_frame 按需取得原图，frame_id 必须与 JPEG 一致。
+        let raw = sub.raw_frame(&second).unwrap();
+        assert_eq!(raw.frame_id, second.key.frame_id);
+        assert_eq!((raw.width, raw.height), (1920, 1080));
+        #[cfg(windows)]
+        assert_eq!(counter_2.load(Ordering::Relaxed), 1);
+
+        drop(sub);
+        capture.stop(2_000).unwrap();
+    }
+
+    #[test]
+    #[ignore = "1080p MJPG 单帧缩小解码+编码 vs 全解码+原缩放基准，请以 --release --ignored --nocapture 运行"]
+    fn bench_mjpg_scaled_decode_single_frame() {
+        use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
+
+        let jpeg: Arc<[u8]> = {
+            let rgb: Vec<u8> = (0..1920 * 1080 * 3)
+                .map(|i| (i / 23 + i / 5760) as u8)
+                .collect();
+            let mut out = Vec::new();
+            JpegEncoder::new_with_quality(&mut out, 80)
+                .encode(&rgb, 1920, 1080, ExtendedColorType::Rgb8)
+                .unwrap();
+            Arc::from(out)
+        };
+
+        let rounds = 41_usize;
+        let mut fast_buf = PreviewBuffer::default();
+        let mut ref_buf = PreviewBuffer::default();
+        for max_edge in [800_u32, 1280] {
+            let mut fast_us = Vec::with_capacity(rounds);
+            let mut ref_us = Vec::with_capacity(rounds);
+            for round in 0..rounds {
+                for first_fast in [round % 2 == 0, round % 2 != 0] {
+                    let pending = PendingJpeg::new(
+                        "bench-single",
+                        round as u64 + 1,
+                        1,
+                        0,
+                        1920,
+                        1080,
+                        jpeg.clone(),
+                    );
+                    if first_fast {
+                        let start = Instant::now();
+                        let (bytes, w, h) =
+                            preview_jpeg_from_pending(&pending, max_edge, 80, &mut fast_buf)
+                                .unwrap();
+                        std::hint::black_box((bytes.len(), w, h));
+                        fast_us.push(start.elapsed().as_micros());
+                    } else {
+                        let start = Instant::now();
+                        let raw = pending.materialize().unwrap();
+                        let (bytes, w, h) =
+                            preview_jpeg_sized(&raw, max_edge, 80, &mut ref_buf).unwrap();
+                        std::hint::black_box((bytes.len(), w, h));
+                        ref_us.push(start.elapsed().as_micros());
+                    }
+                }
+            }
+            fast_us.sort_unstable();
+            ref_us.sort_unstable();
+            let fast_med = fast_us[rounds / 2];
+            let ref_med = ref_us[rounds / 2];
+            println!(
+                "mjpg_single_frame max_edge={max_edge} n={rounds} scaled_decode_median_us={fast_med} full_decode_median_us={ref_med} speedup={:.2}x",
+                ref_med as f64 / fast_med.max(1) as f64
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "30/60 FPS 合成 1080p MJPG 按需解码基准，请以 --release --ignored --nocapture 运行"]
     fn bench_mjpg_demand() {
         #[cfg(windows)]
@@ -2095,7 +2447,8 @@ mod tests {
                 "no_reader",
                 "status_poll_16ms",
                 "latest_poll_16ms",
-                "preview_30fps",
+                "preview_30fps_800",
+                "preview_30fps_1280",
                 "with_hook",
             ] {
                 let mut capture = VideoCapture::new(NonZeroUsize::new(2).unwrap(), 30, 80).unwrap();
@@ -2103,7 +2456,11 @@ mod tests {
                 let generation = hub.generation();
                 let counter = Arc::new(AtomicU64::new(0));
                 let hooked = Arc::new(AtomicU64::new(0));
-                let _preview = (mode == "preview_30fps").then(|| capture.subscribe_preview());
+                let _preview = match mode {
+                    "preview_30fps_800" => Some(capture.subscribe_preview_with_max_edge(800)),
+                    "preview_30fps_1280" => Some(capture.subscribe_preview_with_max_edge(1280)),
+                    _ => None,
+                };
                 let _hook = if mode == "with_hook" {
                     let hooked = hooked.clone();
                     hub.on_publish(

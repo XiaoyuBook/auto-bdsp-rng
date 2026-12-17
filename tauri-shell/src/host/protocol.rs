@@ -301,25 +301,36 @@ impl ProtocolState {
         // 等待期间源仍可能断开或进入无帧状态，即使超时也应返回对应的故障。
         self.require_live(generation)?;
         let frame = ready.ok_or(ProtocolError::NoFrames)?;
-        let raw = subscription
-            .raw_frame(&frame)
-            .map_err(|_| ProtocolError::Expired)?;
-        drop(subscription);
+        // 仅编辑会话需要保留全分辨率原图，纯预览路径不触发 MJPG 全尺寸解码。
         if let Some((gateway, edit)) = editor {
-            gateway
-                .retain_live_frame(window, edit.session, edit.request, raw.clone())
+            let raw = subscription
+                .raw_frame(&frame)
                 .map_err(|_| ProtocolError::Expired)?;
+            drop(subscription);
+            gateway
+                .retain_live_frame(window, edit.session, edit.request, raw)
+                .map_err(|_| ProtocolError::Expired)?;
+        } else {
+            drop(subscription);
         }
         #[cfg(test)]
         LIVE_COPY_BYTES.set(LIVE_COPY_BYTES.get() + frame.bytes.len());
-        let mut response = self.frame_response(&raw, "image/jpeg", frame.bytes.to_vec())?;
+        let mut response = self.stamped_frame_response(
+            FrameStamp {
+                generation: frame.key.video_generation,
+                id: frame.key.frame_id,
+                seq: frame.frame_seq,
+            },
+            "image/jpeg",
+            frame.bytes.to_vec(),
+        )?;
         // SPEC-15/27：WGC 同代可变尺寸，坐标必须取自对应原图，JPEG 和设备通知都可能与之不同。
         response
             .headers_mut()
-            .insert("x-source-width", raw.width.into());
+            .insert("x-source-width", frame.source_width.into());
         response
             .headers_mut()
-            .insert("x-source-height", raw.height.into());
+            .insert("x-source-height", frame.source_height.into());
         Ok(response)
     }
 
@@ -349,17 +360,26 @@ impl ProtocolState {
         mime: &'static str,
         bytes: Vec<u8>,
     ) -> Result<Response<Vec<u8>>, ProtocolError> {
-        // 编码期间允许切换源。若代数已改变，丢弃编码结果并提示前端重新取帧。
-        self.require_current(frame.video_generation)?;
-        Ok(image_response(
-            mime,
-            Some(FrameStamp {
+        self.stamped_frame_response(
+            FrameStamp {
                 generation: frame.video_generation,
                 id: frame.frame_id,
                 seq: frame.frame_seq,
-            }),
+            },
+            mime,
             bytes,
-        ))
+        )
+    }
+
+    fn stamped_frame_response(
+        &self,
+        stamp: FrameStamp,
+        mime: &'static str,
+        bytes: Vec<u8>,
+    ) -> Result<Response<Vec<u8>>, ProtocolError> {
+        // 编码期间允许切换源。若代数已改变，丢弃编码结果并提示前端重新取帧。
+        self.require_current(stamp.generation)?;
+        Ok(image_response(mime, Some(stamp), bytes))
     }
 }
 
