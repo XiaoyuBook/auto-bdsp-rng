@@ -199,6 +199,41 @@ fn spec21_prefilter_keeps_all_matching_groups_and_draws() {
                 generate_static(&request, &filters, None),
                 "{request:?} {filters:?}"
             );
+            // 轻量键扫描与完整行扫描在有无附加判定下均逐帧一致。
+            let expected_rows = super::generate_static(&request, &filters, None).unwrap();
+            let expected_keys: Vec<StaticKey> = expected_rows
+                .iter()
+                .map(|r| StaticKey {
+                    advances: r.advances,
+                    ec: r.ec,
+                    pid: r.pid,
+                })
+                .collect();
+            let actual_keys =
+                super::generate_static_keys(&request, &filters, false, |_, _, _| true, None)
+                    .unwrap();
+            assert_eq!(actual_keys, expected_keys, "keys no-extra {request:?} {filters:?}");
+            if !filters.is_empty() {
+                let extra = |group: usize, ability: u8, gender: u8| {
+                    ((group + usize::from(ability) + usize::from(gender)) & 1) == 0
+                };
+                let expected_extra: Vec<StaticKey> = expected_rows
+                    .iter()
+                    .filter(|r| {
+                        r.matched_groups
+                            .iter()
+                            .any(|g| extra(g, r.ability, r.gender))
+                    })
+                    .map(|r| StaticKey {
+                        advances: r.advances,
+                        ec: r.ec,
+                        pid: r.pid,
+                    })
+                    .collect();
+                let actual_extra =
+                    super::generate_static_keys(&request, &filters, true, extra, None).unwrap();
+                assert_eq!(actual_extra, expected_extra, "keys extra {request:?} {filters:?}");
+            }
         }
     }
 }

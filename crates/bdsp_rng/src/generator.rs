@@ -109,6 +109,17 @@ pub struct StaticRow {
     pub matched_groups: MatchedGroups,
 }
 
+/// 轻量静态扫描产出的帧键，只保留排序、同步去重与索引所需字段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticKey {
+    /// 相对于起始种子的报告帧号，不含偏移。
+    pub advances: u64,
+    /// 加密常量。
+    pub ec: u32,
+    /// 按玩家训练家 ID 调整后的 PID。
+    pub pid: u32,
+}
+
 /// 训练家 ID 生成的一行候选。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdRow {
@@ -397,6 +408,212 @@ pub fn generate_static(
         row.matched_groups = matching_groups(&row, filters);
         (filters.is_empty() || !row.matched_groups.is_empty()).then_some(row)
     })
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KeyScanNeeds {
+    accepted_shiny: [bool; 3],
+    /// 某闪光类别可直接命中（无附加条件，且空组或存在仅限闪光的组）。
+    unconditional_shiny: [bool; 3],
+    need_ivs: bool,
+    need_ability: bool,
+    need_gender: bool,
+    need_nature: bool,
+    need_body: bool,
+    need_char: bool,
+    need_stats: bool,
+}
+
+/// 轻量扫描静态、御三家或漫游候选的 `(advances, ec, pid)` 键，不构造完整 `StaticRow`。
+///
+/// 组间按 OR 筛选，至少一个组同时通过 `filters[i]` 与 `extra(i, ability, gender)` 时保留；
+/// `filters` 为空时保留全部帧。`needs_extra` 为 `false` 时跳过 `extra` 调用及未用到的特性/性别抽取。
+/// 结果严格按 Adv 升序，取消检查频率与 `generate_static` 一致（SPEC-21）。
+pub fn generate_static_keys(
+    request: &StaticRequest,
+    filters: &[TargetFilter],
+    needs_extra: bool,
+    extra: impl Fn(usize, u8, u8) -> bool + Sync,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<StaticKey>, ScanError> {
+    let entry = request.encounter;
+    if !(1..=100).contains(&entry.level)
+        || entry.iv_count > 6
+        || !matches!(entry.ability, 0..=2 | 255)
+        || matches!(request.lead, Lead::Synchronize(25..))
+    {
+        return Err(ScanError::InvalidRequest);
+    }
+    let info = personal(entry.species, entry.form).ok_or(ScanError::InvalidRequest)?;
+    let sampling = GeneratorPersonal {
+        gender_ratio: info.gender_ratio,
+        ability_slots: 2,
+    };
+    let accepted_shiny = [0, 1, 2]
+        .map(|code| filters.is_empty() || filters.iter().any(|filter| filter.shiny.matches(code)));
+    let unconditional_shiny = [0, 1, 2].map(|code| {
+        !needs_extra
+            && (filters.is_empty()
+                || filters
+                    .iter()
+                    .any(|filter| filter.is_shiny_only() && filter.shiny.matches(code)))
+    });
+    let need_stats = filters
+        .iter()
+        .any(|f| f.stat_min.iter().any(Option::is_some) || f.stat_max.iter().any(Option::is_some));
+    let need_char = filters.iter().any(|f| !f.characteristics.is_empty());
+    let need_body = filters
+        .iter()
+        .any(|f| f.height.is_some() || f.weight.is_some());
+    let need_nature = need_stats || filters.iter().any(|f| !f.natures.is_empty());
+    let need_gender = needs_extra;
+    let need_ability = needs_extra;
+    let need_ivs = need_stats
+        || need_char
+        || filters
+            .iter()
+            .any(|f| f.iv_min.is_some() || f.iv_max.is_some());
+    let needs = KeyScanNeeds {
+        accepted_shiny,
+        unconditional_shiny,
+        need_ivs,
+        need_ability,
+        need_gender,
+        need_nature,
+        need_body,
+        need_char,
+        need_stats,
+    };
+    scan(request.seed, request.range, cancel, |advances, rng| {
+        draw_static_key(advances, rng, request, info, sampling, filters, needs, needs_extra, &extra)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_static_key(
+    advances: u64,
+    mut rng: Xorshift128,
+    request: &StaticRequest,
+    info: PersonalInfo,
+    sampling: GeneratorPersonal,
+    filters: &[TargetFilter],
+    needs: KeyScanNeeds,
+    needs_extra: bool,
+    extra: &(impl Fn(usize, u8, u8) -> bool + Sync),
+) -> Option<StaticKey> {
+    let entry = request.encounter;
+    let ec = static_draw(&mut rng);
+    let mut roamer = Xoroshiro128Plus::from_bdsp_seed(u64::from(ec));
+    let mut draw = || {
+        if entry.roamer {
+            roamer.next_high_u32()
+        } else {
+            static_draw(&mut rng)
+        }
+    };
+    let sidtid = if entry.roamer {
+        draw() % u32::MAX
+    } else {
+        draw()
+    };
+    let original_pid = if entry.roamer {
+        draw() % u32::MAX
+    } else {
+        draw()
+    };
+    let mut shiny = shiny_code(original_pid, xor_halves(sidtid));
+    if !entry.roamer {
+        if entry.shiny == 1 {
+            shiny = 0;
+        } else if entry.fateful && shiny != 0 {
+            shiny = 2;
+        }
+    }
+    if !needs.accepted_shiny[usize::from(shiny)] {
+        return None;
+    }
+    let pid = adjust_pid(
+        original_pid,
+        request.profile.tid ^ request.profile.sid,
+        shiny,
+    );
+    // SPEC-21：无附加筛选且存在仅限闪光的组命中时，当前帧必中，跳过后续抽取与能力值计算。
+    if needs.unconditional_shiny[usize::from(shiny)] {
+        return Some(StaticKey { advances, ec, pid });
+    }
+    let mut next = |bound| {
+        let value = draw();
+        if bound == 0 { value } else { value % bound }
+    };
+    let draw_after_ivs =
+        needs.need_ability || needs.need_gender || needs.need_nature || needs.need_body;
+    let ivs = if needs.need_ivs || draw_after_ivs {
+        ivs(&mut next, if entry.roamer { 3 } else { entry.iv_count })
+    } else {
+        [0; 6]
+    };
+    let draw_after_ability = needs.need_gender || needs.need_nature || needs.need_body;
+    let ability = if needs.need_ability || draw_after_ability {
+        if entry.roamer {
+            next(2) as u8
+        } else {
+            match entry.ability {
+                fixed @ (0 | 1) => fixed,
+                2 => {
+                    next(0);
+                    2
+                }
+                _ => next(u32::from(sampling.ability_slots)) as u8,
+            }
+        }
+    } else {
+        0
+    };
+    let draw_after_gender = needs.need_nature || needs.need_body;
+    let gender = if needs.need_gender || draw_after_gender {
+        if entry.roamer {
+            if entry.species == 488 { 1 } else { 2 }
+        } else {
+            gender(&mut next, request.lead, sampling.gender_ratio)
+        }
+    } else {
+        0
+    };
+    let nature = if needs.need_nature || needs.need_body {
+        nature(&mut next, request.lead)
+    } else {
+        0
+    };
+    let (height, weight) = if needs.need_body {
+        (
+            (next(129) + next(128)) as u8,
+            (next(129) + next(128)) as u8,
+        )
+    } else {
+        (0, 0)
+    };
+    let char_id = if needs.need_char {
+        characteristic(ec, ivs)
+    } else {
+        0
+    };
+    let stats = if needs.need_stats {
+        compute_stats(
+            entry.species,
+            info.base_stats,
+            entry.level,
+            nature,
+            ivs,
+            [0; 6],
+        )
+    } else {
+        [0; 6]
+    };
+    let matched = filters.iter().enumerate().any(|(i, filter)| {
+        filter.matches_parts(shiny, nature, char_id, ivs, stats, height, weight)
+            && (!needs_extra || extra(i, ability, gender))
+    });
+    matched.then_some(StaticKey { advances, ec, pid })
 }
 
 fn generate_static_with(

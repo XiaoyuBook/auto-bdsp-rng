@@ -2,7 +2,7 @@ mod reachability;
 
 use super::{
     HuntRound, Position, Selection,
-    candidate::{candidate_row, matches_extra, rng_filter, search_candidate_row},
+    candidate::{candidate_row, has_extra_filter, matches_extra, matches_extra_fields, rng_filter, search_candidate_row},
 };
 use crate::{
     ports::{SearchSnapshotKind, SearchSnapshotWire, WorkflowEvent, WorkflowFailure},
@@ -13,7 +13,7 @@ use bdsp_rng::{
     SeedPair64,
     blink::{TimelineClock, project_adv},
     filter::TargetFilter as RngFilter,
-    generator::{Lead, ScanRange, StaticRequest, StaticRow, generate_static},
+    generator::{Lead, ScanRange, StaticRequest, StaticRow, generate_static, generate_static_keys},
 };
 use std::{
     collections::{BTreeSet, HashMap},
@@ -107,7 +107,7 @@ impl HuntRound<'_, '_, '_> {
     }
 
     /// 扫描单块 `[from, through]` 闭区间内的全部命中行；双队首时按 Adv 升序线性归并。
-    fn scan_search_chunk(
+    pub(super) fn scan_search_chunk(
         &self,
         position: &Position,
         batch: &SearchBatch,
@@ -217,52 +217,30 @@ impl HuntRound<'_, '_, '_> {
         let mut rows = Vec::new();
         let mut from = 0;
         loop {
-            let chunk = self.scan_search_chunk(position, &batch, from, batch.chunk_end(from))?;
-            // SPEC-19 / SPEC-21: 晚候选的存在与实时触发帧无关，统计包括溢出块与同步表。
-            if let Some((row, _)) = chunk.last() {
-                batch.last_adv = Some(row.advances);
-            }
-            // SPEC-21: 保留原轻量键预算；普通时钟的溢出块只需记录步长余数计数。
-            let key_count = batch.keys.len() + chunk.len();
-            if batch.tail.is_empty() && key_count <= MAX_SEARCH_MATCH_KEYS {
-                // SPEC-21：只有实际命中需要扩容且翻倍会超预算时，才预留剩下的键空间。
-                let capacity = batch.keys.capacity();
-                if key_count > capacity && capacity > MAX_SEARCH_MATCH_KEYS / 2 {
-                    batch
-                        .keys
-                        .reserve_exact(MAX_SEARCH_MATCH_KEYS - batch.keys.len());
-                }
-                batch.keys.extend(
+            let to = batch.chunk_end(from);
+            // SPEC-21: 展示名额满后改走轻量键扫描，跳过未用到的抽取、个性与能力值计算。
+            if rows.len() < MAX_CANDIDATES {
+                let chunk = self.scan_search_chunk(position, &batch, from, to)?;
+                record_search_keys(
+                    &mut batch,
+                    steps,
+                    from,
                     chunk
                         .iter()
                         .map(|(row, lead)| SearchBatch::match_key(row, *lead)),
                 );
-                rows.extend(
-                    chunk
-                        .into_iter()
-                        .take(MAX_CANDIDATES - rows.len())
-                        .map(|(row, _)| row),
-                );
+                if batch.tail.is_empty() {
+                    rows.extend(
+                        chunk
+                            .into_iter()
+                            .take(MAX_CANDIDATES - rows.len())
+                            .map(|(row, _)| row),
+                    );
+                }
             } else {
-                let residues = steps.map(|step| {
-                    let Some(step) = step else { return Vec::new() };
-                    let mut residues = vec![0; step];
-                    for (row, _) in &chunk {
-                        residues[(row.advances % step as u64) as usize] += 1;
-                    }
-                    residues
-                });
-                batch.tail.push(SearchBlock {
-                    base: batch
-                        .tail
-                        .last()
-                        .map_or(batch.keys.len(), |block| block.base + block.count),
-                    start: from,
-                    count: chunk.len(),
-                    residues,
-                });
+                let keys = self.scan_search_keys_chunk(position, &batch, from, to)?;
+                record_search_keys(&mut batch, steps, from, keys.into_iter());
             }
-            let to = batch.chunk_end(from);
             if to == end {
                 break;
             }
@@ -335,22 +313,21 @@ impl HuntRound<'_, '_, '_> {
                 self.ctx.check()?;
                 continue;
             }
-            for (i, (row, lead)) in self
-                .scan_search_chunk(
+            for (i, key) in self
+                .scan_search_keys_chunk(
                     position,
                     batch,
                     block.start,
                     to.min(batch.chunk_end(block.start)),
                 )?
-                .iter()
+                .into_iter()
                 .enumerate()
             {
-                if row.advances > to {
+                let adv = u64::from(key.0);
+                if adv > to {
                     return Ok(());
                 }
-                if row.advances >= from
-                    && !visit(block.base + i, SearchBatch::match_key(row, *lead))?
-                {
+                if adv >= from && !visit(block.base + i, key)? {
                     return Ok(());
                 }
             }
@@ -541,6 +518,111 @@ impl HuntRound<'_, '_, '_> {
             }
         }
         Ok(out)
+    }
+
+    /// 轻量扫描单块 `[from, through]` 闭区间内的全部命中键；取消检查频率与 `scan_search_chunk` 一致（SPEC-21）。
+    pub(super) fn scan_search_keys_chunk(
+        &self,
+        position: &Position,
+        batch: &SearchBatch,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<SearchKey>, WorkflowFailure> {
+        self.ctx.check()?;
+        let range = ScanRange {
+            initial_adv: from,
+            extra_adv: through - from,
+            offset: 0,
+        };
+        match batch.leads.as_slice() {
+            [] => Ok(Vec::new()),
+            [(lead, filters)] => self.scan_lead_keys_chunk(position.seed, range, *lead, filters),
+            [(first_lead, first_filters), rest @ ..] => {
+                let mut keys =
+                    self.scan_lead_keys_chunk(position.seed, range, *first_lead, first_filters)?;
+                for (lead, filters) in rest {
+                    let secondary =
+                        self.scan_lead_keys_chunk(position.seed, range, *lead, filters)?;
+                    keys = merge_sorted_by_adv(keys, secondary, |&(adv, _, _, _)| u64::from(adv));
+                }
+                Ok(keys)
+            }
+        }
+    }
+
+    fn scan_lead_keys_chunk(
+        &self,
+        seed: SeedPair64,
+        range: ScanRange,
+        lead: Lead,
+        filters: &[RngFilter],
+    ) -> Result<Vec<SearchKey>, WorkflowFailure> {
+        let target = self.frozen.target.as_ref().expect("目标已验证");
+        let needs_extra = target.groups.iter().any(has_extra_filter);
+        let keys = generate_static_keys(
+            &self.request(seed, range, lead),
+            filters,
+            needs_extra,
+            |i, ability, gender| matches_extra_fields(&target.groups[i], ability, gender),
+            None,
+        )
+        .map_err(|error| WorkflowFailure::script(format!("定点搜索失败：{error:?}")))?;
+        Ok(keys
+            .into_iter()
+            .map(|key| (key.advances as u32, lead, key.pid, key.ec))
+            .collect())
+    }
+}
+
+/// 将单块命中键写入 `batch.keys` 或溢出尾块 `batch.tail`，并更新 `last_adv` 与步长余数计数。
+fn record_search_keys(
+    batch: &mut SearchBatch,
+    steps: [Option<usize>; 2],
+    from: u64,
+    keys: impl ExactSizeIterator<Item = SearchKey>,
+) {
+    let chunk_len = keys.len();
+    // SPEC-21: 保留原轻量键预算；普通时钟的溢出块只需记录步长余数计数。
+    let key_count = batch.keys.len() + chunk_len;
+    if batch.tail.is_empty() && key_count <= MAX_SEARCH_MATCH_KEYS {
+        // SPEC-21：只有实际命中需要扩容且翻倍会超预算时，才预留剩下的键空间。
+        let capacity = batch.keys.capacity();
+        if key_count > capacity && capacity > MAX_SEARCH_MATCH_KEYS / 2 {
+            batch
+                .keys
+                .reserve_exact(MAX_SEARCH_MATCH_KEYS - batch.keys.len());
+        }
+        batch.keys.extend(keys);
+        // SPEC-19 / SPEC-21: 晚候选的存在与实时触发帧无关，统计包括溢出块与同步表。
+        if chunk_len > 0
+            && let Some(&(adv, _, _, _)) = batch.keys.last()
+        {
+            batch.last_adv = Some(u64::from(adv));
+        }
+    } else {
+        let mut residues = steps.map(|step| step.map_or_else(Vec::new, |s| vec![0; s]));
+        let mut last_adv = None;
+        for (adv, _, _, _) in keys {
+            let adv_u64 = u64::from(adv);
+            last_adv = Some(adv_u64);
+            for (step, counts) in steps.iter().zip(&mut residues) {
+                if let Some(step) = *step {
+                    counts[(adv_u64 % step as u64) as usize] += 1;
+                }
+            }
+        }
+        if let Some(adv) = last_adv {
+            batch.last_adv = Some(adv);
+        }
+        batch.tail.push(SearchBlock {
+            base: batch
+                .tail
+                .last()
+                .map_or(batch.keys.len(), |block| block.base + block.count),
+            start: from,
+            count: chunk_len,
+            residues,
+        });
     }
 }
 

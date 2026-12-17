@@ -51,18 +51,27 @@ pub(super) fn rng_filter(filter: &TargetFilter) -> Result<RngFilter, WorkflowFai
     })
 }
 
-pub(super) fn matches_extra(filter: &TargetFilter, row: &StaticRow) -> bool {
+pub(super) fn has_extra_filter(filter: &TargetFilter) -> bool {
+    matches!(filter.ability, Some(AbilityFilter::Index(_)))
+        || !matches!(filter.gender.unwrap_or(GenderFilter::Any), GenderFilter::Any)
+}
+
+pub(super) fn matches_extra_fields(filter: &TargetFilter, ability: u8, gender: u8) -> bool {
     let ability_ok = match filter.ability {
-        Some(AbilityFilter::Index(index)) => row.ability == index,
+        Some(AbilityFilter::Index(index)) => ability == index,
         _ => true,
     };
     ability_ok
         && match filter.gender.unwrap_or(GenderFilter::Any) {
             GenderFilter::Any => true,
-            GenderFilter::Male => row.gender == 0,
-            GenderFilter::Female => row.gender == 1,
-            GenderFilter::Genderless => row.gender == 2,
+            GenderFilter::Male => gender == 0,
+            GenderFilter::Female => gender == 1,
+            GenderFilter::Genderless => gender == 2,
         }
+}
+
+pub(super) fn matches_extra(filter: &TargetFilter, row: &StaticRow) -> bool {
+    matches_extra_fields(filter, row.ability, row.gender)
 }
 
 pub(super) fn search_candidate_row<'a>(

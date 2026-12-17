@@ -307,24 +307,58 @@ pub struct TargetFilter {
 }
 
 impl TargetFilter {
-    /// 检查候选的全部条件。若条件有上、下界，则边界值均可命中。
-    pub fn matches(&self, row: &StaticRow) -> bool {
-        self.shiny.matches(row.shiny)
-            && (self.natures.is_empty() || self.natures.contains(&row.nature))
-            && (self.characteristics.is_empty()
-                || self.characteristics.contains(&row.characteristic))
+    /// 仅包含闪光条件、其余字段均不限。
+    pub(crate) fn is_shiny_only(&self) -> bool {
+        self.natures.is_empty()
+            && self.characteristics.is_empty()
+            && self.iv_min.is_none()
+            && self.iv_max.is_none()
+            && self.stat_min == [None; 6]
+            && self.stat_max == [None; 6]
+            && self.height.is_none()
+            && self.weight.is_none()
+    }
+
+    /// 供完整行与轻量键扫描共用的单一条件判定实现。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matches_parts(
+        &self,
+        shiny: u8,
+        nature: u8,
+        characteristic: u8,
+        ivs: [u8; 6],
+        stats: [u16; 6],
+        height: u8,
+        weight: u8,
+    ) -> bool {
+        self.shiny.matches(shiny)
+            && (self.natures.is_empty() || self.natures.contains(&nature))
+            && (self.characteristics.is_empty() || self.characteristics.contains(&characteristic))
             && self
                 .height
-                .is_none_or(|[lo, hi]| (lo..=hi).contains(&row.height))
+                .is_none_or(|[lo, hi]| (lo..=hi).contains(&height))
             && self
                 .weight
-                .is_none_or(|[lo, hi]| (lo..=hi).contains(&row.weight))
+                .is_none_or(|[lo, hi]| (lo..=hi).contains(&weight))
             && (0..6).all(|i| {
-                self.iv_min.is_none_or(|min| row.ivs[i] >= min[i])
-                    && self.iv_max.is_none_or(|max| row.ivs[i] <= max[i])
-                    && self.stat_min[i].is_none_or(|min| row.stats[i] >= min)
-                    && self.stat_max[i].is_none_or(|max| row.stats[i] <= max)
+                self.iv_min.is_none_or(|min| ivs[i] >= min[i])
+                    && self.iv_max.is_none_or(|max| ivs[i] <= max[i])
+                    && self.stat_min[i].is_none_or(|min| stats[i] >= min)
+                    && self.stat_max[i].is_none_or(|max| stats[i] <= max)
             })
+    }
+
+    /// 检查候选的全部条件。若条件有上、下界，则边界值均可命中。
+    pub fn matches(&self, row: &StaticRow) -> bool {
+        self.matches_parts(
+            row.shiny,
+            row.nature,
+            row.characteristic,
+            row.ivs,
+            row.stats,
+            row.height,
+            row.weight,
+        )
     }
 }
 

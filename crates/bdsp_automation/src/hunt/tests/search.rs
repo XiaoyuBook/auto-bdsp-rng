@@ -1109,3 +1109,106 @@ fn spec09_merge_sorted_by_adv_matches_stable_sort_with_ties() {
         assert_eq!(actual, expected);
     }
 }
+
+#[test]
+fn spec21_lightweight_key_scan_matches_full_scan_and_residues() {
+    use bdsp_ledger::{AbilityFilter, GenderFilter, ShinyFilter, TargetFilter};
+    use bdsp_rng::Xorshift128;
+
+    let mut rng = Xorshift128::new(SeedPair64(0xfeed_face_0123_4567, 0x89ab_cdef_7654_3210));
+    for case in 0..12 {
+        let h = Harness::new();
+        let sleep = |duration, _: &arbiter::CancelToken| {
+            h.now.advance_by(duration);
+        };
+        let ctx = h.context(&sleep);
+        let mut run = fixture_run(
+            ctx.expected_video_gen,
+            ctx.expected_controller_gen,
+            LoopMode::Once,
+        );
+        run.config.range = 511;
+        run.prepared.first_round.delay = 0;
+        let dual_sync = case % 2 == 1;
+        run.sync_lead = dual_sync.then(|| Lead::Synchronize((rng.next_u32() % 25) as u8));
+
+        let group_count = 1 + (rng.next_u32() % 4) as usize;
+        let mut groups = Vec::with_capacity(group_count);
+        for g in 0..group_count {
+            let mut f = TargetFilter {
+                shiny: Some(match rng.next_u32() % 4 {
+                    0 => ShinyFilter::Any,
+                    1 => ShinyFilter::None,
+                    2 => ShinyFilter::Either,
+                    _ => ShinyFilter::Any,
+                }),
+                ..TargetFilter::default()
+            };
+            if dual_sync && g == 0 {
+                // 启用体型筛选以触发同步双表。
+                f.height = Some([0, 200]);
+            } else if rng.next_u32() % 2 == 0 {
+                f.height = Some([10, 240]);
+            }
+            if rng.next_u32() % 3 == 0 {
+                f.natures = vec![NATURES[(rng.next_u32() % 25) as usize].into()];
+            }
+            if rng.next_u32() % 3 == 0 {
+                f.ability = Some(AbilityFilter::Index((rng.next_u32() % 2) as u8));
+            }
+            if rng.next_u32() % 3 == 0 {
+                f.gender = Some(match rng.next_u32() % 3 {
+                    0 => GenderFilter::Male,
+                    1 => GenderFilter::Female,
+                    _ => GenderFilter::Any,
+                });
+            }
+            if rng.next_u32() % 3 == 0 {
+                f.iv_min = Some([5, 0, 0, 0, 0, 0]);
+            }
+            groups.push(f);
+        }
+        run.prepared.first_round.target.as_mut().unwrap().groups = groups;
+
+        let provider = Provider::default();
+        let runner = HuntRunner::new(run, &provider);
+        let key = RoundKey::new(ctx.permit.run_id(), 1);
+        let mut round = start_search(&runner, &ctx, &key);
+        let seed = SeedPair64(
+            u64::from(rng.next_u32()) << 32 | u64::from(rng.next_u32()),
+            u64::from(rng.next_u32()) << 32 | u64::from(rng.next_u32()),
+        );
+        let position = Position {
+            seed,
+            anchor: AdvAnchor {
+                state: seed.into(),
+                advances: 0,
+                measured_at_sec: 0.0,
+                mode: AdvanceMode::Tracking { npc: 0 },
+            },
+        };
+        let batch = round.prepare_search(&position, None).unwrap();
+        let full_chunk = round.scan_search_chunk(&position, &batch, 0, 511).unwrap();
+        let full_keys: Vec<_> = full_chunk
+            .iter()
+            .map(|(row, lead)| (row.advances as u32, *lead, row.pid, row.ec))
+            .collect();
+        let light_keys = round
+            .scan_search_keys_chunk(&position, &batch, 0, 511)
+            .unwrap();
+        assert_eq!(light_keys, full_keys, "case={case} dual_sync={dual_sync}");
+
+        // 核对任意步长下的余数统计与完整扫描一致。
+        for step in [1usize, 2, 3, 7] {
+            let mut full_res = vec![0u16; step];
+            for &(adv, _, _, _) in &full_keys {
+                full_res[(u64::from(adv) % step as u64) as usize] += 1;
+            }
+            let mut light_res = vec![0u16; step];
+            for &(adv, _, _, _) in &light_keys {
+                light_res[(u64::from(adv) % step as u64) as usize] += 1;
+            }
+            assert_eq!(light_res, full_res, "case={case} step={step}");
+        }
+    }
+}
