@@ -7,7 +7,7 @@ use std::{
 
 use crate::VideoError;
 #[cfg(windows)]
-use crate::{CaptureSource, RawFrame};
+use crate::{CaptureSource, CapturedFrame, RawFrame, pixels::Captured};
 #[cfg(windows)]
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -176,7 +176,7 @@ pub(crate) const TICK: Duration = Duration::from_millis(5);
 #[cfg(windows)]
 #[derive(Default)]
 pub(crate) struct Inbox {
-    frame: arc_swap::ArcSwapOption<RawFrame>,
+    frame: arc_swap::ArcSwapOption<Captured>,
     fault: arc_swap::ArcSwapOption<VideoError>,
     exited: AtomicBool,
     cancel: CaptureCancellation,
@@ -185,15 +185,19 @@ pub(crate) struct Inbox {
 #[cfg(windows)]
 impl Inbox {
     pub(crate) fn publish(&self, frame: Arc<RawFrame>) {
+        self.publish_captured(Captured::Raw(frame));
+    }
+
+    pub(crate) fn publish_captured(&self, frame: Captured) {
         // DirectShow 可并发回调，先取序号的慢回调不能覆盖更新的单槽。
-        let newer = |latest: &Option<Arc<RawFrame>>| {
-            latest
-                .as_ref()
-                .is_none_or(|old| old.frame_seq < frame.frame_seq)
+        let seq = frame.frame_seq();
+        let entry = Arc::new(frame);
+        let newer = |latest: &Option<Arc<Captured>>| {
+            latest.as_ref().is_none_or(|old| old.frame_seq() < seq)
         };
         let previous = self.frame.rcu(|latest| {
             if newer(latest) {
-                Some(frame.clone())
+                Some(entry.clone())
             } else {
                 latest.clone()
             }
@@ -287,6 +291,38 @@ impl NativeSource {
             }
         }
     }
+
+    fn next_captured_duration(&mut self, timeout: Duration) -> Result<Captured, VideoError> {
+        let inbox = &self.inbox;
+        let next = inbox.cancel.wait_for(timeout, |cancelled, interval| {
+            if cancelled {
+                return Some(Err(VideoError::SourceLost));
+            }
+            // SPEC-06：先观察退出，再取帧和故障，确保退出前写入的末帧或具体故障可见。
+            // 同时就绪时故障优先于帧，未交付的新帧优先于正常退出。
+            let exited = inbox.exited.load(Ordering::Acquire);
+            let latest = inbox.frame.load();
+            if let Some(error) = inbox.fault.load().as_ref() {
+                self.fault_delivered = true;
+                return Some(Err((**error).clone()));
+            }
+            if let Some(frame) = latest.as_ref().filter(|f| f.frame_seq() > self.delivered) {
+                return Some(Ok((**frame).clone()));
+            }
+            if exited {
+                // SPEC-06：守卫通知时线程还可能在收尾。确认已结束，读方随后 stop(0) 才能拿到回执。
+                // JoinHandle 完成时没有第二次通知，放锁短等后复查，仍受本次取帧期限约束。
+                if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
+                    return Some(Err(VideoError::SourceLost));
+                }
+                *interval = TICK;
+            }
+            None
+        });
+        let frame = next.unwrap_or(Err(VideoError::NoFrames))?;
+        self.delivered = frame.frame_seq();
+        Ok(frame)
+    }
 }
 
 #[cfg(windows)]
@@ -301,35 +337,28 @@ impl CaptureSource for NativeSource {
 
     fn next_frame(&mut self, timeout_ms: u64) -> Result<Arc<RawFrame>, VideoError> {
         let timeout = Duration::from_millis(timeout_ms);
-        let inbox = &self.inbox;
-        let next = inbox.cancel.wait_for(timeout, |cancelled, interval| {
-            if cancelled {
-                return Some(Err(VideoError::SourceLost));
-            }
-            // SPEC-06：先观察退出，再取帧和故障，确保退出前写入的末帧或具体故障可见。
-            // 同时就绪时故障优先于帧，未交付的新帧优先于正常退出。
-            let exited = inbox.exited.load(Ordering::Acquire);
-            let latest = inbox.frame.load();
-            if let Some(error) = inbox.fault.load().as_ref() {
-                self.fault_delivered = true;
-                return Some(Err((**error).clone()));
-            }
-            if let Some(frame) = latest.as_ref().filter(|f| f.frame_seq > self.delivered) {
-                return Some(Ok(frame.clone()));
-            }
-            if exited {
-                // SPEC-06：守卫通知时线程还可能在收尾。确认已结束，读方随后 stop(0) 才能拿到回执。
-                // JoinHandle 完成时没有第二次通知，放锁短等后复查，仍受本次取帧期限约束。
-                if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
-                    return Some(Err(VideoError::SourceLost));
+        let started = Instant::now();
+        let mut budget = timeout;
+        loop {
+            match self.next_captured_duration(budget)? {
+                Captured::Raw(frame) => return Ok(frame),
+                Captured::Jpeg(pending) => {
+                    if let Some(frame) = pending.materialize() {
+                        return Ok(frame);
+                    }
+                    // 解码失败与采集端丢帧保持一致：不向调用方返回损坏帧，在剩余预算内继续等待下一帧。
+                    budget = timeout.saturating_sub(started.elapsed());
+                    if budget.is_zero() {
+                        return Err(VideoError::NoFrames);
+                    }
                 }
-                *interval = TICK;
             }
-            None
-        });
-        let frame = next.unwrap_or(Err(VideoError::NoFrames))?;
-        self.delivered = frame.frame_seq;
-        Ok(frame)
+        }
+    }
+
+    fn next_captured(&mut self, timeout_ms: u64) -> Result<CapturedFrame, VideoError> {
+        self.next_captured_duration(Duration::from_millis(timeout_ms))
+            .map(CapturedFrame)
     }
 
     fn stop(&mut self, timeout_ms: u64) -> Result<(), VideoError> {

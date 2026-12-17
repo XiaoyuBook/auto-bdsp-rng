@@ -52,7 +52,7 @@ export type LogLevel = "debug" | "info" | "warn" | "error";
  */
 export type ManualChannelState = "closed" | "enabled" | "standby";
 
-/**  解码后的内存像素格式。MJPEG 等压缩数据由采集端先解码。 */
+/**  解码后的内存像素格式。MJPEG 压缩帧在采集端仅校验帧头并保存压缩字节，读取像素或存活判定到期时按需解码为 `Rgba8`。 */
 export type PixelFormat = "bgra8" | "rgba8" | "gray8" |
 /**  每两个水平像素共享色度，按 Y0 U Y1 V 排列。宽度为偶数。 */
 "yuy2" |

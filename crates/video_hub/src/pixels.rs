@@ -1,4 +1,7 @@
-use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use image::{ExtendedColorType, ImageFormat, codecs::jpeg::JpegEncoder};
 use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
@@ -9,6 +12,143 @@ use crate::{PixelFormat, PlaneLayout, RawFrame, VideoError, worker::backend};
 mod reference;
 #[cfg(windows)]
 mod wic;
+
+/// 待按需解码的 MJPG 帧。采集端仅校验帧头宽高并保存压缩字节，读者真正需要像素或存活判定到期时才物化。
+/// 延迟解码失败的帧会被丢弃而不进入当前帧，因此可见帧的诊断序号 `frame_seq` 可能出现空洞。
+pub(crate) struct PendingJpeg {
+    pub(crate) source_id: String,
+    pub(crate) frame_id: u64,
+    pub(crate) frame_seq: u64,
+    pub(crate) video_generation: u64,
+    pub(crate) captured_at_ms: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) data: Arc<[u8]>,
+    pub(crate) received: OnceLock<Instant>,
+    pub(crate) decoded: OnceLock<Option<Arc<RawFrame>>>,
+    #[cfg(test)]
+    pub(crate) decode_counter: Option<Arc<AtomicU64>>,
+}
+
+impl PendingJpeg {
+    #[cfg(any(windows, test))]
+    pub(crate) fn new(
+        source_id: &str,
+        seq: u64,
+        generation: u64,
+        at_ms: u64,
+        width: u32,
+        height: u32,
+        data: Arc<[u8]>,
+    ) -> Self {
+        Self {
+            source_id: source_id.into(),
+            frame_id: seq,
+            frame_seq: seq,
+            video_generation: generation,
+            captured_at_ms: at_ms,
+            width,
+            height,
+            data,
+            received: OnceLock::new(),
+            decoded: OnceLock::new(),
+            #[cfg(test)]
+            decode_counter: None,
+        }
+    }
+
+    /// 复用同一份压缩字节重新绑定连接代数，供会话接入源时对齐代数。
+    pub(crate) fn with_generation(&self, generation: u64) -> Self {
+        Self {
+            source_id: self.source_id.clone(),
+            frame_id: self.frame_id,
+            frame_seq: self.frame_seq,
+            video_generation: generation,
+            captured_at_ms: self.captured_at_ms,
+            width: self.width,
+            height: self.height,
+            data: self.data.clone(),
+            received: OnceLock::new(),
+            decoded: OnceLock::new(),
+            #[cfg(test)]
+            decode_counter: self.decode_counter.clone(),
+        }
+    }
+
+    /// 按需解码为 `RawFrame` 并校验布局。`OnceLock` 保证并发读者对同一帧只解码一次。
+    pub(crate) fn materialize(&self) -> Option<Arc<RawFrame>> {
+        self.decoded
+            .get_or_init(|| {
+                #[cfg(test)]
+                if let Some(counter) = &self.decode_counter {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                let pixels = Pixels::from_image(&self.data, Some(ImageFormat::Jpeg)).ok()?;
+                let mut frame = pixels.frame(
+                    &self.source_id,
+                    self.frame_seq,
+                    self.video_generation,
+                    self.captured_at_ms,
+                );
+                frame.frame_id = self.frame_id;
+                frame.validate_layout().ok()?;
+                Some(Arc::new(frame))
+            })
+            .clone()
+    }
+}
+
+/// 内部采集单槽与发布链路承载的帧形态：已解码的原始帧，或待按需解码的 MJPG 帧。
+#[derive(Clone)]
+pub(crate) enum Captured {
+    Raw(Arc<RawFrame>),
+    Jpeg(Arc<PendingJpeg>),
+}
+
+impl Captured {
+    #[cfg(windows)]
+    pub(crate) fn frame_seq(&self) -> u64 {
+        match self {
+            Self::Raw(frame) => frame.frame_seq,
+            Self::Jpeg(pending) => pending.frame_seq,
+        }
+    }
+}
+
+/// 采集回调解包后的像素形态。非 MJPG 直接得到像素，MJPG 默认仅保存帧头尺寸与压缩字节。
+#[cfg(any(windows, test))]
+pub(crate) enum CapturedPixels {
+    Raw(Pixels),
+    Jpeg {
+        width: u32,
+        height: u32,
+        data: Arc<[u8]>,
+    },
+}
+
+#[cfg(any(windows, test))]
+impl CapturedPixels {
+    pub(crate) fn into_captured(
+        self,
+        source_id: &str,
+        seq: u64,
+        generation: u64,
+        at_ms: u64,
+    ) -> Captured {
+        match self {
+            Self::Raw(pixels) => {
+                Captured::Raw(Arc::new(pixels.frame(source_id, seq, generation, at_ms)))
+            }
+            Self::Jpeg {
+                width,
+                height,
+                data,
+            } => Captured::Jpeg(Arc::new(PendingJpeg::new(
+                source_id, seq, generation, at_ms, width, height, data,
+            ))),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Pixels {
@@ -73,16 +213,42 @@ impl Pixels {
     }
 }
 
+fn jpeg_decoder_options() -> DecoderOptions {
+    DecoderOptions::default()
+        .set_strict_mode(true)
+        .set_max_width(usize::MAX)
+        .set_max_height(usize::MAX)
+        .jpeg_set_out_colorspace(ColorSpace::RGBA)
+}
+
+/// 采集回调路径处理 MJPG：先用 `zune-jpeg` 只解析帧头获取宽高并复制压缩字节，避免无人读像素时每帧解码。
+/// 帧头解析失败时调用原 `Pixels::from_image` 路径，保留完全一致的容错行为与错误值。
+#[cfg(any(windows, test))]
+pub(crate) fn parse_mjpg(bytes: &[u8]) -> Result<CapturedPixels, VideoError> {
+    let mut decoder =
+        zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), jpeg_decoder_options());
+    if decoder.decode_headers().is_ok()
+        && let Some((width, height)) = decoder.dimensions()
+        && let Ok(width) = u32::try_from(width)
+        && let Ok(height) = u32::try_from(height)
+        && width > 0
+        && height > 0
+    {
+        return Ok(CapturedPixels::Jpeg {
+            width,
+            height,
+            data: Arc::from(bytes),
+        });
+    }
+    Pixels::from_image(bytes, Some(ImageFormat::Jpeg)).map(CapturedPixels::Raw)
+}
+
 /// `image 0.25.10` 内部使用同一版 `zune-jpeg`，标准完整的 YCbCr 流直接解出 RGBA 与先解 RGB
 /// 再补 `alpha=255` 逐字节一致；非严格/截断流、其余色彩空间或任何解码失败均返回 `None`，
 /// 退回 `image` 路径以保留完全一致的容错填充与原错误。
 fn decode_jpeg_rgba(data: &[u8]) -> Option<Pixels> {
-    let options = DecoderOptions::default()
-        .set_strict_mode(true)
-        .set_max_width(usize::MAX)
-        .set_max_height(usize::MAX)
-        .jpeg_set_out_colorspace(ColorSpace::RGBA);
-    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options);
+    let mut decoder =
+        zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), jpeg_decoder_options());
     decoder.decode_headers().ok()?;
     if decoder.input_colorspace()? != ColorSpace::YCbCr {
         return None;

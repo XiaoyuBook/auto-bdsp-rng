@@ -30,7 +30,7 @@ use windows_core::interface;
 use crate::{
     CaptureCancellation, CaptureDevice, CaptureSource, DeviceMode, PixelFormat, PlaneLayout,
     VideoError, mode_rank, monotonic_ms,
-    pixels::Pixels,
+    pixels::{CapturedPixels, Pixels, parse_mjpg},
     worker::{Apartment, Inbox, NativeSource, Ready, TICK, backend, enumerate},
 };
 
@@ -370,16 +370,17 @@ impl ISampleGrabberCB_Impl for GrabberCallback_Impl {
                 if let Ok(data) = sample.GetPointer()
                     && !data.is_null()
                     && length > 0
-                    && let Ok(pixels) = unpack(format, slice::from_raw_parts(data, length as usize))
+                    && let Ok(captured) =
+                        unpack_captured(format, slice::from_raw_parts(data, length as usize))
                     && !self.cancel.is_cancelled()
                 {
                     let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-                    self.inbox.publish(Arc::new(pixels.frame(
+                    self.inbox.publish_captured(captured.into_captured(
                         &self.id,
                         sequence,
                         self.generation,
                         captured_at,
-                    )));
+                    ));
                 }
             }
         }
@@ -510,6 +511,14 @@ fn run(
             .map_err(backend);
         result.and(release).and(unregister)
     }
+}
+
+/// 生产采集回调入口：MJPG 只解帧头获取宽高并复制压缩字节，其余格式与 `unpack` 一致。
+fn unpack_captured(format: Format, bytes: &[u8]) -> Result<CapturedPixels, VideoError> {
+    if format.subtype == MEDIASUBTYPE_MJPG {
+        return parse_mjpg(bytes);
+    }
+    unpack(format, bytes).map(CapturedPixels::Raw)
 }
 
 fn unpack(format: Format, bytes: &[u8]) -> Result<Pixels, VideoError> {
@@ -769,6 +778,38 @@ mod tests {
                 size_image: input.len() as u32,
             };
             unpack(format, input)
+        });
+    }
+
+    #[test]
+    fn mjpg_deferred_capture_preserves_decoded_bytes_and_errors() {
+        crate::capture_bench::check_mjpg(|input| {
+            let format = Format {
+                subtype: MEDIASUBTYPE_MJPG,
+                width: 1,
+                height: 1,
+                bottom_up: false,
+                size_image: input.len() as u32,
+            };
+            match unpack_captured(format, input)? {
+                CapturedPixels::Raw(pixels) => Ok(pixels),
+                CapturedPixels::Jpeg {
+                    width,
+                    height,
+                    data,
+                } => {
+                    let pending =
+                        crate::pixels::PendingJpeg::new("test", 1, 2, 3, width, height, data);
+                    let frame = pending.materialize().ok_or(VideoError::InvalidFrame)?;
+                    Ok(Pixels {
+                        width: frame.width,
+                        height: frame.height,
+                        format: frame.pixel_format,
+                        planes: frame.planes.clone(),
+                        bytes: frame.bytes.clone(),
+                    })
+                }
+            }
         });
     }
 }

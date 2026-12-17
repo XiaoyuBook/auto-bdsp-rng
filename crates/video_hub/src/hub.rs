@@ -15,17 +15,20 @@ use std::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 
 use crate::{
-    CaptureCancellation, CaptureSource, FrameHub, FrameKey, PinnedFrames, PublishHook, RawFrame,
-    VideoError,
+    CaptureCancellation, CaptureSource, CapturedFrame, FrameHub, FrameKey, PinnedFrames,
+    PublishHook, RawFrame, VideoError,
     pixels::{
-        DEFAULT_PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE_TIERS, PreviewBuffer, preview_jpeg_sized,
-        preview_tier_index,
+        Captured, DEFAULT_PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE_TIERS, PendingJpeg, PreviewBuffer,
+        preview_jpeg_sized, preview_tier_index,
     },
     worker::{Worker, join_until, spawn},
 };
 
 const RUNNING_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
 const RUNNING_FRAME_FAULT: Duration = Duration::from_secs(5);
+// SPEC-06: 仅挂入未解码 MJPG 时不推进 updated；存活判定入口按 250ms 节流物化最新帧，
+// 连续出帧时每秒最多解码约 4 次且 updated 滞后 < 1s，断流后末帧按原 received 精确落入 1s/5s 边界。
+const PENDING_PROBE_INTERVAL: Duration = Duration::from_millis(250);
 const CAPTURE_POLL_MS: u64 = 20;
 const FALLBACK_STOP_MS: u64 = 1500;
 
@@ -44,6 +47,7 @@ pub enum CaptureStatus {
 struct Snapshot {
     generation: u64,
     current: Option<Arc<RawFrame>>,
+    pending: Option<Arc<PendingJpeg>>,
     updated: Instant,
     phase: Phase,
 }
@@ -224,6 +228,7 @@ impl LatestFrameHub {
             snapshot: ArcSwap::from_pointee(Snapshot {
                 generation: 1,
                 current: None,
+                pending: None,
                 updated: Instant::now(),
                 phase: Phase::Idle,
             }),
@@ -252,6 +257,7 @@ impl LatestFrameHub {
             Arc::new(Snapshot {
                 generation: old.generation.checked_add(1).expect("视频连接代数耗尽"),
                 current: None,
+                pending: None,
                 updated: Instant::now(),
                 phase: Phase::Idle,
             })
@@ -270,23 +276,34 @@ impl LatestFrameHub {
 
     /// 读取给定代数的当前状态。首次等待与无帧时限均由单调时钟计算。
     pub fn status(&self, generation: u64) -> Result<CaptureStatus, VideoError> {
-        let state = self.snapshot.load();
+        self.status_at(generation, Instant::now())
+    }
+
+    pub(crate) fn status_at(
+        &self,
+        generation: u64,
+        now: Instant,
+    ) -> Result<CaptureStatus, VideoError> {
+        // 首帧尚未物化时 status 也须先确认首帧有效，避免首帧已到仍报 WaitingForFirstFrame 或误触短首帧超时。
+        let state = self.ensure_materialized(generation, now, false, true);
         if state.generation != generation {
             return Err(VideoError::FrameExpired);
         }
-        if let Some(error) = self.hard_fault_for(&state, Instant::now()) {
+        if let Some(error) = self.hard_fault_for(&state, now) {
             return Ok(CaptureStatus::Failed(error));
         }
         Ok(match &state.phase {
             Phase::Idle if state.current.is_none() => CaptureStatus::Idle,
             Phase::Active(first_timeout) if state.current.is_none() => {
-                if state.updated.elapsed() >= *first_timeout {
+                if now.saturating_duration_since(state.updated) >= *first_timeout {
                     CaptureStatus::NoFrames
                 } else {
                     CaptureStatus::WaitingForFirstFrame
                 }
             }
-            _ if state.updated.elapsed() >= RUNNING_FRAME_TIMEOUT => CaptureStatus::NoFrames,
+            _ if now.saturating_duration_since(state.updated) >= RUNNING_FRAME_TIMEOUT => {
+                CaptureStatus::NoFrames
+            }
             _ => CaptureStatus::Live,
         })
     }
@@ -349,54 +366,235 @@ impl LatestFrameHub {
         }
         state.hard_fault_at(now)
     }
+
+    pub(crate) fn hard_fault_at_time(&self, expected_gen: u64, now: Instant) -> Option<VideoError> {
+        let state = self.ensure_materialized(expected_gen, now, false, false);
+        if state.generation != expected_gen {
+            return None;
+        }
+        self.hard_fault_for(&state, now)
+    }
+
+    /// 按需物化当前代待解码 MJPG 并以 CAS 写回快照。
+    /// `force` 为 true 用于像素读取入口；为 false 用于 SPEC-06 存活判定，仅在距上次有效帧满 250ms
+    /// （或 `probe_first_frame` 为 true 且尚无首帧）时物化。
+    fn ensure_materialized(
+        &self,
+        expected_gen: u64,
+        now: Instant,
+        force: bool,
+        probe_first_frame: bool,
+    ) -> Arc<Snapshot> {
+        loop {
+            let state = self.snapshot.load_full();
+            if state.generation != expected_gen {
+                return state;
+            }
+            let Some(pending) = state.pending.as_ref() else {
+                return state;
+            };
+            // SPEC-06: 距 updated 不足 250ms 时跳过存活探查解码，保证无读者每秒最多约 4 次解码；
+            // 满 250ms 后必须先物化，确保连续出帧时 updated 滞后 < 1s 且断流末帧按原 received 精确进入 1s/5s 判定。
+            let need_first = probe_first_frame && state.current.is_none();
+            if !force
+                && !need_first
+                && now.saturating_duration_since(state.updated) < PENDING_PROBE_INTERVAL
+            {
+                return state;
+            }
+            let decoded = pending.materialize();
+            let pending_received = pending.received.get().copied().unwrap_or(now);
+            loop {
+                let current = self.snapshot.load();
+                if current.generation != expected_gen {
+                    return Arc::clone(&current);
+                }
+                let same_pending = current
+                    .pending
+                    .as_ref()
+                    .is_some_and(|entry| Arc::ptr_eq(entry, pending));
+                let next = match &decoded {
+                    Some(frame) => {
+                        let can_promote = current.current.as_ref().is_none_or(|old| {
+                            old.frame_seq < frame.frame_seq && old.frame_id < frame.frame_id
+                        });
+                        if !can_promote && !same_pending {
+                            break;
+                        }
+                        Arc::new(Snapshot {
+                            current: if can_promote {
+                                Some(frame.clone())
+                            } else {
+                                current.current.clone()
+                            },
+                            updated: if can_promote {
+                                pending_received
+                            } else {
+                                current.updated
+                            },
+                            // 仅清除本次物化的 pending；若期间已有更新的 pending 到来则保留更新的。
+                            pending: if same_pending {
+                                None
+                            } else {
+                                current.pending.clone()
+                            },
+                            ..(**current).clone()
+                        })
+                    }
+                    None => {
+                        if !same_pending {
+                            break;
+                        }
+                        // 解码失败时仅清掉损坏的 pending，current 与 updated 保持不变，序号可能留下诊断空洞。
+                        Arc::new(Snapshot {
+                            pending: None,
+                            ..(**current).clone()
+                        })
+                    }
+                };
+                let previous = self.snapshot.compare_and_swap(&current, next.clone());
+                if Arc::ptr_eq(&previous, &current) {
+                    return next;
+                }
+            }
+            if decoded.is_some() {
+                return self.snapshot.load_full();
+            }
+        }
+    }
+
+    fn needs_liveness_probe(state: &Snapshot, now: Instant) -> bool {
+        state.pending.is_some()
+            && now.saturating_duration_since(state.updated) >= PENDING_PROBE_INTERVAL
+    }
+
+    fn is_stale(state: &Snapshot, frame_seq: u64, frame_id: u64) -> bool {
+        state
+            .current
+            .as_ref()
+            .is_some_and(|old| old.frame_seq >= frame_seq || old.frame_id >= frame_id)
+            || state
+                .pending
+                .as_ref()
+                .is_some_and(|old| old.frame_seq >= frame_seq || old.frame_id >= frame_id)
+    }
+
+    #[cfg(all(windows, feature = "capture-bench"))]
+    fn record_publication(&self, generation: u64, frame_seq: u64, received: Instant) {
+        if let Some(log) = self.publications.get()
+            && log.generation == generation
+            && (1..=log.times.len() as u64).contains(&frame_seq)
+        {
+            // 成功发布后记录该次快照的入口时刻。慢读者跳过的帧也要计入发布延迟。
+            log.times[frame_seq as usize - 1].set(received).unwrap();
+        }
+    }
+
+    fn publish_raw_at(&self, frame: Arc<RawFrame>, received: Instant) -> Result<(), VideoError> {
+        frame.validate_layout()?;
+        'outer: loop {
+            let pre = self.snapshot.load();
+            if pre.generation == frame.video_generation
+                && Self::needs_liveness_probe(&pre, received)
+            {
+                self.ensure_materialized(frame.video_generation, received, false, false);
+            }
+            // 注册首帧、快照替换和回调交付使用同一把锁，多发布者也只能按序交付一次。
+            let hooks = self.hooks.lock().unwrap();
+            loop {
+                let current = self.snapshot.load();
+                if frame.video_generation != current.generation {
+                    return Err(VideoError::FrameExpired);
+                }
+                if Self::needs_liveness_probe(&current, received) {
+                    drop(hooks);
+                    self.ensure_materialized(frame.video_generation, received, false, false);
+                    continue 'outer;
+                }
+                // SPEC-06: 超时后即使后端迟到一帧也不能重开放行，缓存末帧必须留给保护动作。
+                if self.hard_fault_for(&current, received).is_some() {
+                    return Err(VideoError::FrameExpired);
+                }
+                if Self::is_stale(&current, frame.frame_seq, frame.frame_id) {
+                    return Err(VideoError::StaleFrame);
+                }
+                let next = Arc::new(Snapshot {
+                    current: Some(frame.clone()),
+                    pending: None,
+                    updated: received,
+                    ..(**current).clone()
+                });
+                let previous = self.snapshot.compare_and_swap(&current, next);
+                if Arc::ptr_eq(&previous, &current) {
+                    #[cfg(all(windows, feature = "capture-bench"))]
+                    self.record_publication(frame.video_generation, frame.frame_seq, received);
+                    for hook in hooks.iter() {
+                        if hook.generation == frame.video_generation {
+                            (hook.run)(&frame);
+                        }
+                    }
+                    drop(hooks);
+                    self.wake.notify();
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    /// 发布尚未解码的 MJPG 帧：当前代存在发布钩子时立即解码走常规发布；否则挂入 `pending` 按需解码。
+    pub(crate) fn publish_pending(&self, pending: Arc<PendingJpeg>) -> Result<(), VideoError> {
+        let received = *pending.received.get_or_init(Instant::now);
+        'outer: loop {
+            let hooks = self.hooks.lock().unwrap();
+            if hooks
+                .iter()
+                .any(|hook| hook.generation == pending.video_generation)
+            {
+                drop(hooks);
+                // 存在同步发布钩子时立即解码；失败则静默丢弃，与采集端解码失败不发布一致（可能留下诊断序号空洞）。
+                return match pending.materialize() {
+                    Some(frame) => self.publish_raw_at(frame, received),
+                    None => Ok(()),
+                };
+            }
+            loop {
+                let current = self.snapshot.load();
+                if pending.video_generation != current.generation {
+                    return Err(VideoError::FrameExpired);
+                }
+                if Self::needs_liveness_probe(&current, received) {
+                    drop(hooks);
+                    self.ensure_materialized(pending.video_generation, received, false, false);
+                    continue 'outer;
+                }
+                // SPEC-06: 超时后即使后端迟到一帧也不能重开放行，缓存末帧必须留给保护动作。
+                if self.hard_fault_for(&current, received).is_some() {
+                    return Err(VideoError::FrameExpired);
+                }
+                if Self::is_stale(&current, pending.frame_seq, pending.frame_id) {
+                    return Err(VideoError::StaleFrame);
+                }
+                // SPEC-06: 仅挂入待解码帧时不推进 updated，避免无法解码的坏帧掩盖真实断流。
+                let next = Arc::new(Snapshot {
+                    pending: Some(pending.clone()),
+                    ..(**current).clone()
+                });
+                let previous = self.snapshot.compare_and_swap(&current, next);
+                if Arc::ptr_eq(&previous, &current) {
+                    #[cfg(all(windows, feature = "capture-bench"))]
+                    self.record_publication(pending.video_generation, pending.frame_seq, received);
+                    drop(hooks);
+                    self.wake.notify();
+                    return Ok(());
+                }
+            }
+        }
+    }
 }
 
 impl FrameHub for LatestFrameHub {
     fn publish(&self, frame: Arc<RawFrame>) -> Result<(), VideoError> {
-        let received = Instant::now();
-        frame.validate_layout()?;
-        // 注册首帧、快照替换和回调交付使用同一把锁，多发布者也只能按序交付一次。
-        let hooks = self.hooks.lock().unwrap();
-        loop {
-            let current = self.snapshot.load();
-            // SPEC-06: 超时后即使后端迟到一帧也不能重开放行，缓存末帧必须留给保护动作。
-            if frame.video_generation != current.generation
-                || self.hard_fault_for(&current, received).is_some()
-            {
-                return Err(VideoError::FrameExpired);
-            }
-            if current.current.as_ref().is_some_and(|old| {
-                old.frame_seq >= frame.frame_seq || old.frame_id >= frame.frame_id
-            }) {
-                return Err(VideoError::StaleFrame);
-            }
-            let next = Arc::new(Snapshot {
-                current: Some(frame.clone()),
-                updated: received,
-                ..(**current).clone()
-            });
-            let previous = self.snapshot.compare_and_swap(&current, next);
-            if Arc::ptr_eq(&previous, &current) {
-                #[cfg(all(windows, feature = "capture-bench"))]
-                if let Some(log) = self.publications.get()
-                    && log.generation == frame.video_generation
-                    && (1..=log.times.len() as u64).contains(&frame.frame_seq)
-                {
-                    // 成功发布后记录该次快照的入口时刻。慢读者跳过的帧也要计入发布延迟。
-                    log.times[frame.frame_seq as usize - 1]
-                        .set(received)
-                        .unwrap();
-                }
-                for hook in hooks.iter() {
-                    if hook.generation == frame.video_generation {
-                        (hook.run)(&frame);
-                    }
-                }
-                drop(hooks);
-                self.wake.notify();
-                return Ok(());
-            }
-        }
+        self.publish_raw_at(frame, Instant::now())
     }
 
     fn frame_wake(&self) -> Option<&FrameWake> {
@@ -425,23 +623,28 @@ impl FrameHub for LatestFrameHub {
         if state.generation != generation {
             return Err(VideoError::FrameExpired);
         }
+        // SPEC-06: 后端已明确进入硬故障时直接返回故障，避免无意义的延迟解码。
+        if let Phase::Failed(error) = &state.phase {
+            return Err(error.clone());
+        }
+        let now = Instant::now();
+        let state = self.ensure_materialized(generation, now, true, true);
+        if state.generation != generation {
+            return Err(VideoError::FrameExpired);
+        }
         // SPEC-06: 采集卡掉线或窗口关闭后不能把缓存帧交给实时流程，避免误以为只是取帧超时。
-        if let Some(error) = self.hard_fault_for(&state, Instant::now()) {
+        if let Some(error) = self.hard_fault_for(&state, now) {
             return Err(error);
         }
         state.current.clone().ok_or(VideoError::NoFrames)
     }
 
     fn hard_fault(&self, expected_gen: u64) -> Option<VideoError> {
-        let state = self.snapshot.load();
-        if state.generation != expected_gen {
-            return None;
-        }
-        self.hard_fault_for(&state, Instant::now())
+        self.hard_fault_at_time(expected_gen, Instant::now())
     }
 
     fn last_valid_frame(&self, expected_gen: u64) -> Option<Arc<RawFrame>> {
-        let state = self.snapshot.load();
+        let state = self.ensure_materialized(expected_gen, Instant::now(), true, true);
         if state.generation == expected_gen {
             state.current.clone()
         } else {
@@ -802,22 +1005,35 @@ impl VideoCapture {
                 if virtual_source && hub.generation() != generation {
                     break;
                 }
-                let result = source.next_frame(CAPTURE_POLL_MS);
+                let result = source.next_captured(CAPTURE_POLL_MS);
                 // SPEC-06: 长时间阻塞的读取也由快照时钟封住，线程返回时不得覆盖超时原因。
                 if run_cancel.is_cancelled() || hub.hard_fault(generation).is_some() {
                     break;
                 }
                 match result {
-                    Ok(frame) => {
-                        // 保留源的单调时间与序号。改代时仅复制帧头，共用像素缓冲区。
-                        let frame = if frame.video_generation == generation {
-                            frame
-                        } else {
-                            let mut header = Arc::unwrap_or_clone(frame);
-                            header.video_generation = generation;
-                            Arc::new(header)
+                    Ok(CapturedFrame(captured)) => {
+                        let publish_result = match captured {
+                            Captured::Raw(frame) => {
+                                // 保留源的单调时间与序号。改代时仅复制帧头，共用像素缓冲区。
+                                let frame = if frame.video_generation == generation {
+                                    frame
+                                } else {
+                                    let mut header = Arc::unwrap_or_clone(frame);
+                                    header.video_generation = generation;
+                                    Arc::new(header)
+                                };
+                                hub.publish(frame)
+                            }
+                            Captured::Jpeg(pending) => {
+                                let pending = if pending.video_generation == generation {
+                                    pending
+                                } else {
+                                    Arc::new(pending.with_generation(generation))
+                                };
+                                hub.publish_pending(pending)
+                            }
                         };
-                        if hub.publish(frame) == Err(VideoError::FrameExpired) {
+                        if publish_result == Err(VideoError::FrameExpired) {
                             break;
                         }
                     }
@@ -1167,6 +1383,7 @@ mod tests {
         let mut state = Snapshot {
             generation: 1,
             current: Some(source.next_frame(100).unwrap()),
+            pending: None,
             updated: now,
             phase: Phase::Active(Duration::from_secs(1)),
         };
@@ -1188,6 +1405,474 @@ mod tests {
         state.phase = Phase::Active(Duration::from_secs(1));
         state.current = None;
         assert!(state.hard_fault_at(now + Duration::from_secs(6)).is_none());
+    }
+
+    fn encode_test_jpeg(width: u32, height: u32, seed: u8) -> Arc<[u8]> {
+        use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
+        let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                rgb.push((x.wrapping_mul(13) as u8).wrapping_add(seed));
+                rgb.push((y.wrapping_mul(29) as u8).wrapping_add(seed));
+                rgb.push(((x ^ y) as u8).wrapping_add(seed));
+            }
+        }
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 80)
+            .encode(&rgb, width, height, ExtendedColorType::Rgb8)
+            .unwrap();
+        Arc::from(jpeg)
+    }
+
+    fn make_pending_jpeg(
+        seq: u64,
+        generation: u64,
+        width: u32,
+        height: u32,
+        data: Arc<[u8]>,
+        received: Option<Instant>,
+        counter: Arc<AtomicU64>,
+    ) -> Arc<PendingJpeg> {
+        let mut pending =
+            PendingJpeg::new("mjpg-test", seq, generation, seq * 16, width, height, data);
+        if let Some(at) = received {
+            pending.received.set(at).unwrap();
+        }
+        pending.decode_counter = Some(counter);
+        Arc::new(pending)
+    }
+
+    #[test]
+    fn pending_mjpg_decodes_only_on_demand_and_once_across_concurrent_readers() {
+        let jpeg = encode_test_jpeg(16, 12, 7);
+        let counter = Arc::new(AtomicU64::new(0));
+        let hub = Arc::new(LatestFrameHub::new(NonZeroUsize::MIN));
+        // 连续发布 60 帧 pending 且无钩子、无读者时，不触发任何像素解码。
+        for seq in 1..=60 {
+            let pending = make_pending_jpeg(seq, 1, 16, 12, jpeg.clone(), None, counter.clone());
+            hub.publish_pending(pending).unwrap();
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+
+        // 8 个读者并发调用 latest，只解码最新第 60 帧且全局仅解码 1 次。
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let frames: Vec<Arc<RawFrame>> = thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let hub = hub.clone();
+                let barrier = barrier.clone();
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    hub.latest(1).unwrap()
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        for frame in &frames {
+            assert_eq!(frame.frame_seq, 60);
+            assert!(Arc::ptr_eq(frame, &frames[0]));
+        }
+    }
+
+    #[test]
+    fn pending_mjpg_with_hook_decodes_every_frame_matching_eager_bytes() {
+        use crate::pixels::Pixels;
+        use image::ImageFormat;
+        use std::sync::mpsc;
+
+        let hub = LatestFrameHub::new(NonZeroUsize::MIN);
+        let counter = Arc::new(AtomicU64::new(0));
+        let first_jpeg = encode_test_jpeg(16, 12, 1);
+        // 注册钩子前挂入的 pending，在 on_publish 注册时也须物化并同步交付首帧。
+        hub.publish_pending(make_pending_jpeg(
+            1,
+            1,
+            16,
+            12,
+            first_jpeg.clone(),
+            None,
+            counter.clone(),
+        ))
+        .unwrap();
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+
+        let (tx, rx) = mpsc::channel();
+        let _guard = hub
+            .on_publish(
+                1,
+                Box::new(move |f| tx.send((f.frame_seq, f.bytes.as_ref().clone())).unwrap()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+
+        let mut expected = vec![(
+            1_u64,
+            Pixels::from_image(&first_jpeg, Some(ImageFormat::Jpeg))
+                .unwrap()
+                .bytes
+                .as_ref()
+                .clone(),
+        )];
+        for seq in 2..=6 {
+            let jpeg = encode_test_jpeg(16, 12, seq as u8 * 17);
+            expected.push((
+                seq,
+                Pixels::from_image(&jpeg, Some(ImageFormat::Jpeg))
+                    .unwrap()
+                    .bytes
+                    .as_ref()
+                    .clone(),
+            ));
+            hub.publish_pending(make_pending_jpeg(
+                seq,
+                1,
+                16,
+                12,
+                jpeg,
+                None,
+                counter.clone(),
+            ))
+            .unwrap();
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 6);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn undecodable_pending_mjpg_preserves_previous_frame_and_updated_time() {
+        let good_1 = encode_test_jpeg(16, 12, 3);
+        let good_3 = encode_test_jpeg(16, 12, 9);
+        let corrupt: Arc<[u8]> = Arc::from([0xff, 0xd8, 0xff, 0xd9, 0x00, 0x01]);
+        let counter = Arc::new(AtomicU64::new(0));
+        let hub = LatestFrameHub::new(NonZeroUsize::MIN);
+        let t0 = Instant::now();
+        hub.set_phase(1, Phase::Active(Duration::from_secs(1)), t0);
+
+        hub.publish_pending(make_pending_jpeg(
+            1,
+            1,
+            16,
+            12,
+            good_1,
+            Some(t0 + Duration::from_millis(20)),
+            counter.clone(),
+        ))
+        .unwrap();
+        let first = hub.latest(1).unwrap();
+        assert_eq!(first.frame_seq, 1);
+        let updated_after_first = hub.snapshot.load().updated;
+        assert_eq!(updated_after_first, t0 + Duration::from_millis(20));
+
+        // 挂入损坏的 MJPG：latest 尝试物化失败后清除 pending，保留上一帧与原 updated。
+        hub.publish_pending(make_pending_jpeg(
+            2,
+            1,
+            16,
+            12,
+            corrupt,
+            Some(t0 + Duration::from_millis(120)),
+            counter.clone(),
+        ))
+        .unwrap();
+        let still_first = hub.latest(1).unwrap();
+        assert!(Arc::ptr_eq(&first, &still_first));
+        assert_eq!(hub.snapshot.load().updated, updated_after_first);
+        assert!(hub.snapshot.load().pending.is_none());
+
+        // 后续有效帧正常发布，诊断序号出现 1 -> 3 空洞。
+        hub.publish_pending(make_pending_jpeg(
+            3,
+            1,
+            16,
+            12,
+            good_3,
+            Some(t0 + Duration::from_millis(200)),
+            counter.clone(),
+        ))
+        .unwrap();
+        assert_eq!(hub.latest(1).unwrap().frame_seq, 3);
+    }
+
+    #[test]
+    fn spec06_continuous_pending_with_status_polling_stays_live_and_throttles_decodes() {
+        let jpeg = encode_test_jpeg(16, 12, 5);
+        for (fps, duration_ms) in [(30_u64, 2_000_u64), (60, 2_000), (60, 1_000)] {
+            let counter = Arc::new(AtomicU64::new(0));
+            let hub = LatestFrameHub::new(NonZeroUsize::MIN);
+            let t0 = Instant::now();
+            hub.set_phase(1, Phase::Active(Duration::from_secs(1)), t0);
+
+            let step_ms = 1_000 / fps;
+            let total_frames = duration_ms / step_ms;
+            for seq in 1..=total_frames {
+                let at = t0 + Duration::from_millis(seq * step_ms);
+                hub.publish_pending(make_pending_jpeg(
+                    seq,
+                    1,
+                    16,
+                    12,
+                    jpeg.clone(),
+                    Some(at),
+                    counter.clone(),
+                ))
+                .unwrap();
+                assert_eq!(hub.status_at(1, at), Ok(CaptureStatus::Live));
+            }
+            let max_decodes = duration_ms.div_ceil(250) + 1;
+            let actual = counter.load(Ordering::Relaxed);
+            assert!(
+                actual <= max_decodes,
+                "fps={fps} duration={duration_ms}ms actual={actual} > max={max_decodes}"
+            );
+        }
+    }
+
+    #[test]
+    fn spec06_pending_stall_boundaries_match_eager_decoding_for_valid_and_corrupt_tail() {
+        let good = encode_test_jpeg(16, 12, 11);
+        let corrupt: Arc<[u8]> = Arc::from([0xff, 0xd8, 0xff, 0xd9, 0x00, 0x01]);
+        let t0 = Instant::now();
+
+        for tail_corrupt in [false, true] {
+            let eager = LatestFrameHub::new(NonZeroUsize::MIN);
+            let lazy = LatestFrameHub::new(NonZeroUsize::MIN);
+            eager.set_phase(1, Phase::Active(Duration::from_secs(1)), t0);
+            lazy.set_phase(1, Phase::Active(Duration::from_secs(1)), t0);
+
+            let counter = Arc::new(AtomicU64::new(0));
+            let t_prev = t0 + Duration::from_millis(50);
+            let t_last = t0 + Duration::from_millis(120);
+
+            // 第 1 帧有效。
+            let p1 = make_pending_jpeg(1, 1, 16, 12, good.clone(), Some(t_prev), counter.clone());
+            eager
+                .publish_raw_at(p1.materialize().unwrap(), t_prev)
+                .unwrap();
+            lazy.publish_pending(make_pending_jpeg(
+                1,
+                1,
+                16,
+                12,
+                good.clone(),
+                Some(t_prev),
+                counter.clone(),
+            ))
+            .unwrap();
+            // 先让两边都物化第 1 帧，再挂入未物化的第 2 帧（末帧）模拟断流。
+            assert_eq!(lazy.latest(1).unwrap().frame_seq, 1);
+
+            let tail_bytes = if tail_corrupt {
+                corrupt.clone()
+            } else {
+                good.clone()
+            };
+            let p2_eager = make_pending_jpeg(
+                2,
+                1,
+                16,
+                12,
+                tail_bytes.clone(),
+                Some(t_last),
+                counter.clone(),
+            );
+            if let Some(frame) = p2_eager.materialize() {
+                eager.publish_raw_at(frame, t_last).unwrap();
+            }
+            lazy.publish_pending(make_pending_jpeg(
+                2,
+                1,
+                16,
+                12,
+                tail_bytes,
+                Some(t_last),
+                counter.clone(),
+            ))
+            .unwrap();
+
+            let anchor = if tail_corrupt { t_prev } else { t_last };
+            for offset_ms in [0, 100, 249, 250, 999, 1_000, 4_999, 5_000, 6_100] {
+                let check_at = anchor + Duration::from_millis(offset_ms);
+                assert_eq!(
+                    lazy.status_at(1, check_at),
+                    eager.status_at(1, check_at),
+                    "tail_corrupt={tail_corrupt} offset={offset_ms}ms status mismatch"
+                );
+                assert_eq!(
+                    lazy.hard_fault_at_time(1, check_at),
+                    eager.hard_fault_at_time(1, check_at),
+                    "tail_corrupt={tail_corrupt} offset={offset_ms}ms hard_fault mismatch"
+                );
+            }
+        }
+
+        // 后端明确故障后，last_valid_frame 仍须物化断流前挂入的末帧供停机保护使用。
+        let hub = LatestFrameHub::new(NonZeroUsize::MIN);
+        let counter = Arc::new(AtomicU64::new(0));
+        hub.set_phase(1, Phase::Active(Duration::from_secs(1)), t0);
+        hub.publish_pending(make_pending_jpeg(
+            1,
+            1,
+            16,
+            12,
+            good,
+            Some(t0 + Duration::from_millis(30)),
+            counter,
+        ))
+        .unwrap();
+        hub.set_phase(
+            1,
+            Phase::Failed(VideoError::SourceLost),
+            t0 + Duration::from_millis(40),
+        );
+        assert_eq!(hub.latest(1).unwrap_err(), VideoError::SourceLost);
+        assert_eq!(hub.last_valid_frame(1).unwrap().frame_seq, 1);
+    }
+
+    #[test]
+    #[ignore = "30/60 FPS 合成 1080p MJPG 按需解码基准，请以 --release --ignored --nocapture 运行"]
+    fn bench_mjpg_demand() {
+        #[cfg(windows)]
+        use crate::capture_bench::process_metrics;
+        #[cfg(not(windows))]
+        fn process_metrics() -> (u64, usize, usize) {
+            (0, 0, 0)
+        }
+
+        struct PacedMjpgSource {
+            jpeg: Arc<[u8]>,
+            period: Duration,
+            next_due: Instant,
+            seq: u64,
+            generation: u64,
+            counter: Arc<AtomicU64>,
+            cancel: CaptureCancellation,
+        }
+
+        impl CaptureSource for PacedMjpgSource {
+            fn cancellation(&self) -> Option<CaptureCancellation> {
+                Some(self.cancel.clone())
+            }
+
+            fn waits_on_no_frames(&self) -> bool {
+                true
+            }
+
+            fn next_frame(&mut self, timeout_ms: u64) -> Result<Arc<RawFrame>, VideoError> {
+                match self.next_captured(timeout_ms)?.0 {
+                    Captured::Raw(frame) => Ok(frame),
+                    Captured::Jpeg(pending) => {
+                        pending.materialize().ok_or(VideoError::InvalidFrame)
+                    }
+                }
+            }
+
+            fn next_captured(&mut self, timeout_ms: u64) -> Result<CapturedFrame, VideoError> {
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                loop {
+                    if self.cancel.is_cancelled() {
+                        return Err(VideoError::SourceLost);
+                    }
+                    let now = Instant::now();
+                    if now >= self.next_due {
+                        self.seq += 1;
+                        self.next_due += self.period;
+                        if self.next_due < now {
+                            self.next_due = now + self.period;
+                        }
+                        let mut pending = PendingJpeg::new(
+                            "bench-mjpg",
+                            self.seq,
+                            self.generation,
+                            crate::monotonic_ms(),
+                            1920,
+                            1080,
+                            self.jpeg.clone(),
+                        );
+                        pending.decode_counter = Some(self.counter.clone());
+                        return Ok(CapturedFrame(Captured::Jpeg(Arc::new(pending))));
+                    }
+                    let wait = self.next_due.min(deadline).saturating_duration_since(now);
+                    if wait.is_zero() {
+                        return Err(VideoError::NoFrames);
+                    }
+                    if self.cancel.wait(wait) {
+                        return Err(VideoError::SourceLost);
+                    }
+                }
+            }
+
+            fn stop(&mut self, _: u64) -> Result<(), VideoError> {
+                self.cancel.cancel();
+                Ok(())
+            }
+        }
+
+        // 与 bench_dshow_capture_1080p 同口径的平滑渐变 1080p 画面，避免高频噪点扭曲 JPEG 解码吞吐。
+        let jpeg: Arc<[u8]> = {
+            use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
+            let rgb: Vec<u8> = (0..1920 * 1080 * 3)
+                .map(|i| (i / 23 + i / 5760) as u8)
+                .collect();
+            let mut out = Vec::new();
+            JpegEncoder::new_with_quality(&mut out, 80)
+                .encode(&rgb, 1920, 1080, ExtendedColorType::Rgb8)
+                .unwrap();
+            Arc::from(out)
+        };
+        let duration = Duration::from_secs(2);
+        for fps in [30_u32, 60] {
+            for mode in ["no_reader", "preview_30fps", "with_hook"] {
+                let mut capture = VideoCapture::new(NonZeroUsize::new(2).unwrap(), 30, 80).unwrap();
+                let hub = capture.hub();
+                let generation = hub.generation();
+                let counter = Arc::new(AtomicU64::new(0));
+                let hooked = Arc::new(AtomicU64::new(0));
+                let _preview = (mode == "preview_30fps").then(|| capture.subscribe_preview());
+                let _hook = if mode == "with_hook" {
+                    let hooked = hooked.clone();
+                    hub.on_publish(
+                        generation,
+                        Box::new(move |_| {
+                            hooked.fetch_add(1, Ordering::Relaxed);
+                        }),
+                    )
+                    .unwrap()
+                } else {
+                    None
+                };
+                let source = PacedMjpgSource {
+                    jpeg: jpeg.clone(),
+                    period: Duration::from_secs_f64(1.0 / f64::from(fps)),
+                    next_due: Instant::now(),
+                    seq: 0,
+                    generation,
+                    counter: counter.clone(),
+                    cancel: CaptureCancellation::default(),
+                };
+                let (cpu_before, _, _) = process_metrics();
+                let started = Instant::now();
+                capture.start(source, 5_000).unwrap();
+                while started.elapsed() < duration {
+                    if mode == "no_reader" {
+                        let _ = hub.status(generation);
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let elapsed = started.elapsed().as_secs_f64();
+                let decodes = counter.load(Ordering::Relaxed);
+                let (cpu_after, _, _) = process_metrics();
+                let cpu_ms = cpu_after.saturating_sub(cpu_before) as f64 / 10_000.0;
+                capture.stop(2_000).unwrap();
+                println!(
+                    "mjpg_demand fps={fps} mode={mode} elapsed={elapsed:.2}s decodes={decodes} decodes_per_sec={:.2} cpu_ms={cpu_ms:.1} preview_encodes={} hook_frames={}",
+                    decodes as f64 / elapsed,
+                    capture.preview_encodes(),
+                    hooked.load(Ordering::Relaxed),
+                );
+            }
+        }
     }
 
     #[cfg(all(windows, feature = "capture-bench"))]

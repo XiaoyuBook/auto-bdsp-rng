@@ -80,7 +80,7 @@ pub fn monotonic_us() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-/// 解码后的内存像素格式。MJPEG 等压缩数据由采集端先解码。
+/// 解码后的内存像素格式。MJPEG 压缩帧在采集端仅校验帧头并保存压缩字节，读取像素或存活判定到期时按需解码为 `Rgba8`。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "lowercase")]
@@ -202,6 +202,10 @@ impl RawFrame {
     }
 }
 
+/// 内部使用：在采集源与总线之间传递已解码原始帧或待按需解码的 MJPG 帧。
+#[doc(hidden)]
+pub struct CapturedFrame(pub(crate) pixels::Captured);
+
 /// 单一已打开的视频源。调用者驱动采集，并在源切换或重连时重新分配代数。
 pub trait CaptureSource: Send {
     /// 可选的跨线程取消句柄，用于唤醒正等待帧的读取。默认源依靠 `next_frame` 的超时退出。
@@ -232,6 +236,13 @@ pub trait CaptureSource: Send {
     /// 原生源因工作线程退出而报告 `SourceLost` 时，线程已结束，可用 `stop(0)` 收取回执。
     fn next_frame(&mut self, timeout_ms: u64) -> Result<Arc<RawFrame>, VideoError>;
 
+    /// 内部使用：读取下一帧，原生 MJPG 源可返回尚未解码的压缩帧，其余源默认沿用 `next_frame`。
+    #[doc(hidden)]
+    fn next_captured(&mut self, timeout_ms: u64) -> Result<CapturedFrame, VideoError> {
+        self.next_frame(timeout_ms)
+            .map(|frame| CapturedFrame(pixels::Captured::Raw(frame)))
+    }
+
     /// 请求停止并释放源，等待上限为 `timeout_ms` 毫秒。已收取的释放结果可重复读取。
     /// 原生源已向读方交付具体故障而线程仍在收尾时，超时后可再次限时收取回执。
     /// 其余情况下停止到期即分离线程，重复调用返回 `StopTimedOut`。
@@ -257,6 +268,10 @@ impl<T: CaptureSource + ?Sized> CaptureSource for Box<T> {
 
     fn next_frame(&mut self, timeout_ms: u64) -> Result<Arc<RawFrame>, VideoError> {
         (**self).next_frame(timeout_ms)
+    }
+
+    fn next_captured(&mut self, timeout_ms: u64) -> Result<CapturedFrame, VideoError> {
+        (**self).next_captured(timeout_ms)
     }
 
     fn stop(&mut self, timeout_ms: u64) -> Result<(), VideoError> {

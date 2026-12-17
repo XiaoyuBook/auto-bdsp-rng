@@ -17,7 +17,7 @@ use windows::{
 use crate::{
     CaptureCancellation, CaptureDevice, CaptureSource, DeviceMode, PixelFormat, PlaneLayout,
     VideoError, mode_rank, monotonic_ms,
-    pixels::Pixels,
+    pixels::{CapturedPixels, Pixels, parse_mjpg},
     worker::{Apartment, Inbox, NativeSource, Ready, TICK, backend, enumerate},
 };
 
@@ -259,16 +259,16 @@ impl IMFSourceReaderCallback_Impl for ReaderCallback_Impl {
                 self.state.format_changed.store(true, Ordering::Release);
             } else if let Some(sample) = sample.as_ref()
                 && let Some(format) = *self.state.format.read().unwrap()
-                && let Ok(pixels) = sample_pixels(sample, format)
+                && let Ok(captured) = sample_captured(sample, format)
                 && !self.cancel.is_cancelled()
             {
                 let sequence = self.state.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-                self.inbox.publish(Arc::new(pixels.frame(
+                self.inbox.publish_captured(captured.into_captured(
                     &self.id,
                     sequence,
                     self.generation,
                     received,
-                )));
+                ));
             }
         }
         self.state.read_complete.store(true, Ordering::Release);
@@ -361,7 +361,7 @@ fn run(
     Ok(())
 }
 
-fn sample_pixels(sample: &IMFSample, format: Format) -> Result<Pixels, VideoError> {
+fn sample_captured(sample: &IMFSample, format: Format) -> Result<CapturedPixels, VideoError> {
     unsafe {
         let buffer = if sample.GetBufferCount().map_err(backend)? == 1 {
             sample.GetBufferByIndex(0).map_err(backend)?
@@ -384,7 +384,8 @@ fn sample_pixels(sample: &IMFSample, format: Format) -> Result<Pixels, VideoErro
                     )
                     .is_ok()
                 {
-                    let result = copy_pixels(format, top, pitch, Some((base, size as usize)));
+                    let result = copy_pixels(format, top, pitch, Some((base, size as usize)))
+                        .map(CapturedPixels::Raw);
                     let unlocked = two.Unlock2D().map_err(backend);
                     unlocked?;
                     return result;
@@ -394,7 +395,7 @@ fn sample_pixels(sample: &IMFSample, format: Format) -> Result<Pixels, VideoErro
                 && two.Lock2D(&mut top, &mut pitch).is_ok()
             {
                 // 旧接口只承诺按 pitch 读取每行的有效像素，不提供物理区间。
-                let result = copy_pixels(format, top, pitch, None);
+                let result = copy_pixels(format, top, pitch, None).map(CapturedPixels::Raw);
                 two.Unlock2D().map_err(backend)?;
                 return result;
             }
@@ -403,10 +404,25 @@ fn sample_pixels(sample: &IMFSample, format: Format) -> Result<Pixels, VideoErro
         buffer
             .Lock(&mut top, None, Some(&mut length))
             .map_err(backend)?;
-        let result = locked_pixels(format, top, length as usize);
+        let result = locked_captured(format, top, length as usize);
         buffer.Unlock().map_err(backend)?;
         result
     }
+}
+
+/// 生产采集回调入口：MJPG 只解帧头获取宽高并复制压缩字节，其余格式与 `locked_pixels` 一致。
+fn locked_captured(
+    format: Format,
+    base: *mut u8,
+    length: usize,
+) -> Result<CapturedPixels, VideoError> {
+    if base.is_null() || length == 0 {
+        return Err(VideoError::InvalidFrame);
+    }
+    if format.subtype == MFVideoFormat_MJPG {
+        return parse_mjpg(unsafe { slice::from_raw_parts(base, length) });
+    }
+    locked_pixels(format, base, length).map(CapturedPixels::Raw)
 }
 
 fn locked_pixels(format: Format, base: *mut u8, length: usize) -> Result<Pixels, VideoError> {
@@ -681,6 +697,37 @@ mod tests {
         };
         crate::capture_bench::check_mjpg(|input| {
             locked_pixels(format, input.as_mut_ptr(), input.len())
+        });
+    }
+
+    #[test]
+    fn locked_mjpg_deferred_capture_preserves_decoded_bytes_and_errors() {
+        let format = Format {
+            subtype: MFVideoFormat_MJPG,
+            width: 1,
+            height: 1,
+            pitch: 0,
+        };
+        crate::capture_bench::check_mjpg(|input| {
+            match locked_captured(format, input.as_mut_ptr(), input.len())? {
+                CapturedPixels::Raw(pixels) => Ok(pixels),
+                CapturedPixels::Jpeg {
+                    width,
+                    height,
+                    data,
+                } => {
+                    let pending =
+                        crate::pixels::PendingJpeg::new("test", 1, 2, 3, width, height, data);
+                    let frame = pending.materialize().ok_or(VideoError::InvalidFrame)?;
+                    Ok(Pixels {
+                        width: frame.width,
+                        height: frame.height,
+                        format: frame.pixel_format,
+                        planes: frame.planes.clone(),
+                        bytes: frame.bytes.clone(),
+                    })
+                }
+            }
         });
     }
 }
