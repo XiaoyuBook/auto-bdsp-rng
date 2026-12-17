@@ -24,4 +24,5 @@
 | [NCC_FFT_PERF.md](NCC_FFT_PERF.md) | 12-17 NCC 精确 FFT 点积与模板频谱缓存 |
 | [PERF_ROUND2_1217.md](PERF_ROUND2_1217.md) | 12-17 第二轮性能优化（MJPG 直接解码、实数打包 FFT、密集候选分块建列） |
 | [PERF_ROUND3_1217.md](PERF_ROUND3_1217.md) | 12-17 第三轮性能优化（20 眨并行、预览按档位编码、MJPG 按需解码） |
+| [PERF_ROUND4_1217.md](PERF_ROUND4_1217.md) | 12-17 第四轮性能优化（帧元数据接口、WIC 缩小解码与复用、候选列延迟格式化、轻量扫描与预筛、前端缓存与异步解码） |
 | [RUST_TAURI_OVERNIGHT_PROMPT.md](RUST_TAURI_OVERNIGHT_PROMPT.md) | Tauri 迁移早期的夜间开发指令 |
