@@ -240,6 +240,7 @@ fn bench_integral_paired() {
         let new_bytes = new().entries.capacity() * size_of::<Stats<1>>();
         assert_eq!(old_bytes, 2 * new_bytes);
         let mut times = [[0.0; 15]; 2];
+        #[allow(clippy::needless_range_loop)]
         for i in 0..15 {
             for index in [i % 2, 1 - i % 2] {
                 let start = Instant::now();
@@ -267,7 +268,7 @@ fn bench_integral_paired() {
 }
 
 #[test]
-#[ignore = "同进程交替运行完整参照和当前灰度 NCC，使用 release 运行"]
+#[ignore = "同进程交替运行参照、直接点积和当前自动灰度 NCC，使用 release 运行"]
 fn bench_ncc_paired() {
     let input = bytes(42, (1920 * 4 + 16) * 1080);
     let frame = ImageView::new(
@@ -282,25 +283,58 @@ fn bench_ncc_paired() {
         None,
     )
     .unwrap();
-    let target = frame
-        .crop_gray(Rect {
-            x: 884,
-            y: 426,
-            width: 156,
-            height: 63,
-        })
-        .unwrap();
-    let template = NccTemplate::new(target).unwrap();
-    for (width, height) in [(250, 128), (384, 216)] {
-        let image = frame
-            .crop_gray(Rect {
+    let cases = [
+        (
+            "small",
+            Rect {
+                x: 487,
+                y: 446,
+                width: 32,
+                height: 44,
+            },
+            Rect {
+                x: 495,
+                y: 460,
+                width: 13,
+                height: 9,
+            },
+        ),
+        (
+            "regular",
+            Rect {
                 x: 840,
                 y: 392,
-                width,
-                height,
-            })
-            .unwrap();
-        let old = || {
+                width: 250,
+                height: 128,
+            },
+            Rect {
+                x: 884,
+                y: 426,
+                width: 156,
+                height: 63,
+            },
+        ),
+        (
+            "large",
+            Rect {
+                x: 840,
+                y: 392,
+                width: 384,
+                height: 216,
+            },
+            Rect {
+                x: 884,
+                y: 426,
+                width: 156,
+                height: 63,
+            },
+        ),
+    ];
+    for (label, search_rect, tpl_rect) in cases {
+        let target = frame.crop_gray(tpl_rect).unwrap();
+        let template = NccTemplate::new(target).unwrap();
+        let image = frame.crop_gray(search_rect).unwrap();
+        let ref_run = || {
             reference::find(
                 RawImage::gray(black_box(&image)),
                 RawImage::gray(&template.image),
@@ -310,28 +344,67 @@ fn bench_ncc_paired() {
             )
             .unwrap()
         };
-        let new = || template.find(black_box(&image)).unwrap();
-        assert_eq!(old(), new());
-        let mut times = [[0.0; 15]; 2];
-        let runners: [&dyn Fn() -> Match; 2] = [&old, &new];
+        let direct_run = || {
+            find_with(
+                RawImage::gray(black_box(&image)),
+                RawImage::gray(&template.image),
+                template.stats,
+                Method::CcoeffNormed,
+                Precision::Full,
+                DotStrategy::Direct,
+                None,
+            )
+            .unwrap()
+        };
+        let fft_run = || {
+            find_with(
+                RawImage::gray(black_box(&image)),
+                RawImage::gray(&template.image),
+                template.stats,
+                Method::CcoeffNormed,
+                Precision::Full,
+                DotStrategy::Fft,
+                Some(&template.spectrum),
+            )
+            .unwrap()
+        };
+        let auto_run = || template.find(black_box(&image)).unwrap();
+        let bits = |h: Match| (h.x, h.y, h.score.to_bits());
+        let expected = bits(ref_run());
+        assert_eq!(bits(direct_run()), expected);
+        assert_eq!(bits(fft_run()), expected);
+        assert_eq!(bits(auto_run()), expected);
+        // 预热 FFT 计划与模板频谱缓存后再交替计时。
+        let mut times: [Vec<f64>; 4] = std::array::from_fn(|_| Vec::with_capacity(15));
+        let runners: [&dyn Fn() -> Match; 4] = [&ref_run, &direct_run, &fft_run, &auto_run];
         for i in 0..15 {
-            for index in [i % 2, 1 - i % 2] {
+            for offset in 0..4 {
+                let index = (i + offset) % 4;
                 let start = Instant::now();
                 black_box(runners[index]());
-                times[index][i] = start.elapsed().as_secs_f64() * 1000.0;
+                times[index].push(start.elapsed().as_secs_f64() * 1000.0);
             }
         }
         for values in &mut times {
             values.sort_by(f64::total_cmp);
         }
-        let [old, new] = times;
+        let [ref_t, direct_t, fft_t, auto_t] = times;
         println!(
-            "NCC {width}x{height} / 156x63 n=15 median/max ms old={:.3}/{:.3} new={:.3}/{:.3} speedup={:.2}x",
-            old[7],
-            old[14],
-            new[7],
-            new[14],
-            old[7] / new[7]
+            "NCC {label} {}x{} / {}x{} n=15 median/max ms ref={:.3}/{:.3} direct={:.3}/{:.3} fft={:.3}/{:.3} auto={:.3}/{:.3} direct->auto={:.2}x ref->auto={:.2}x",
+            search_rect.width,
+            search_rect.height,
+            tpl_rect.width,
+            tpl_rect.height,
+            ref_t[7],
+            ref_t[14],
+            direct_t[7],
+            direct_t[14],
+            fft_t[7],
+            fft_t[14],
+            auto_t[7],
+            auto_t[14],
+            direct_t[7] / auto_t[7],
+            ref_t[7] / auto_t[7],
         );
     }
 }

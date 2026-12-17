@@ -1,7 +1,12 @@
 //! 零均值归一化互相关与重复帧判定。
 
+use std::sync::{Arc, Mutex};
+
 use crate::pixel::GrayImage;
 
+mod fft;
+#[cfg(test)]
+mod fft_tests;
 #[cfg(test)]
 mod reference;
 #[cfg(test)]
@@ -43,11 +48,54 @@ pub enum FrameMatch {
     Matched(Match),
 }
 
+/// 模板频谱单槽缓存。`NccTemplate` 构造后像素不可变，频谱内记录 `(fw, fh, tw, th, channels)`，
+/// 尺寸不符时替换；删除缓存只损失时间不影响结果（R.1）。
+// shortcut: 单槽，按最近一次搜索尺寸缓存；同一模板交替多种尺寸时再改为小型多槽
+pub(crate) struct SpectrumCache(Mutex<Option<Arc<fft::Spectrum>>>);
+
+impl SpectrumCache {
+    fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn get(&self, fw: usize, fh: usize, template: RawImage<'_>) -> Option<Arc<fft::Spectrum>> {
+        let guard = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        guard
+            .as_ref()
+            .filter(|spec| spec.matches(fw, fh, template))
+            .map(Arc::clone)
+    }
+
+    fn get_or_build(&self, fw: usize, fh: usize, template: RawImage<'_>) -> Arc<fft::Spectrum> {
+        if let Some(spec) = self.get(fw, fh, template) {
+            return spec;
+        }
+        let built = Arc::new(fft::Spectrum::new(template, fw, fh));
+        let mut guard = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        *guard = Some(Arc::clone(&built));
+        built
+    }
+}
+
+impl Clone for SpectrumCache {
+    fn clone(&self) -> Self {
+        let guard = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        Self(Mutex::new(guard.as_ref().map(Arc::clone)))
+    }
+}
+
+impl std::fmt::Debug for SpectrumCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpectrumCache")
+    }
+}
+
 /// 已通过纹理校验的灰度模板，可以为同一组连续帧重复使用。
 #[derive(Clone, Debug)]
 pub struct NccTemplate {
     image: GrayImage,
     stats: Stats,
+    spectrum: SpectrumCache,
 }
 
 impl NccTemplate {
@@ -59,18 +107,24 @@ impl NccTemplate {
         if variance < 1.0 {
             return Err(TemplateError::LowTexture { variance });
         }
-        Ok(Self { image, stats })
+        Ok(Self {
+            image,
+            stats,
+            spectrum: SpectrumCache::new(),
+        })
     }
 
     /// 搜索整张灰度图。并列时取逐行扫描最先出现的位置。恒定窗口得分为 0。
     /// 搜索区域小于模板时返回 `TemplateTooLarge`。
     pub fn find(&self, search: &GrayImage) -> Result<Match, TemplateError> {
-        find(
+        find_with(
             RawImage::gray(search),
             RawImage::gray(&self.image),
             self.stats,
             Method::CcoeffNormed,
             Precision::Full,
+            DotStrategy::Auto,
+            Some(&self.spectrum),
         )
     }
 
@@ -231,7 +285,7 @@ impl<const CHANNELS: usize> Integral<CHANNELS> {
 }
 
 /// `.IL` 的旧结果矩阵为 CV_32F。独立 NCC API 保留 f64，避免阈值附近丢失精度。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Precision {
     Full,
     OpenCv32,
@@ -266,6 +320,35 @@ fn gray_dot(left: &[u8], right: &[u8]) -> u64 {
         .sum()
 }
 
+/// 互相关点积计算策略。`Auto` 按尺寸与缓存状态自动选择，`Fft` 在误差超限时仍退回直接计算。
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DotStrategy {
+    Auto,
+    Direct,
+    Fft,
+}
+
+/// 估算直接点积与 FFT 互相关成本，FFT 更省时返回 `true`。
+fn prefer_fft(search: RawImage<'_>, template: RawImage<'_>, has_cached_spectrum: bool) -> bool {
+    const K: f64 = 4.0;
+    let out_w = (search.width - template.width + 1) as f64;
+    let out_h = (search.height - template.height + 1) as f64;
+    let channels = template.channels as f64;
+    let direct_cost = out_w * out_h * template.width as f64 * template.height as f64 * channels;
+
+    let fw = fft::fft_len(search.width);
+    let fh = fft::fft_len(search.height);
+    let Some(total) = fw.checked_mul(fh) else {
+        return false;
+    };
+    let n = total as f64;
+    let log2_n = n.log2().max(1.0);
+    let transforms = channels + 1.0 + if has_cached_spectrum { 0.0 } else { channels };
+    let fft_cost = K * transforms * n * log2_n;
+    fft_cost < direct_cost
+}
+
 pub(crate) fn find(
     search: RawImage<'_>,
     template: RawImage<'_>,
@@ -273,11 +356,47 @@ pub(crate) fn find(
     method: Method,
     precision: Precision,
 ) -> Result<Match, TemplateError> {
+    find_with(
+        search,
+        template,
+        template_stats,
+        method,
+        precision,
+        DotStrategy::Auto,
+        None,
+    )
+}
+
+pub(crate) fn find_with(
+    search: RawImage<'_>,
+    template: RawImage<'_>,
+    template_stats: Stats,
+    method: Method,
+    precision: Precision,
+    strategy: DotStrategy,
+    cache: Option<&SpectrumCache>,
+) -> Result<Match, TemplateError> {
     // 灰度积分图只存一个通道和及平方和。RGBA 标签仅前三通道参与匹配。
     if search.channels == 1 {
-        find_channels::<1>(search, template, template_stats, method, precision)
+        find_channels::<1>(
+            search,
+            template,
+            template_stats,
+            method,
+            precision,
+            strategy,
+            cache,
+        )
     } else {
-        find_channels::<3>(search, template, template_stats, method, precision)
+        find_channels::<3>(
+            search,
+            template,
+            template_stats,
+            method,
+            precision,
+            strategy,
+            cache,
+        )
     }
 }
 
@@ -287,6 +406,8 @@ fn find_channels<const CHANNELS: usize>(
     template_stats: Stats,
     method: Method,
     precision: Precision,
+    strategy: DotStrategy,
+    cache: Option<&SpectrumCache>,
 ) -> Result<Match, TemplateError> {
     if template.width > search.width || template.height > search.height {
         return Err(TemplateError::TemplateTooLarge);
@@ -306,6 +427,27 @@ fn find_channels<const CHANNELS: usize>(
         });
     }
     let integral = Integral::<CHANNELS>::new(search)?;
+    let dots = match strategy {
+        DotStrategy::Direct => None,
+        DotStrategy::Fft => {
+            let fw = fft::fft_len(search.width);
+            let fh = fft::fft_len(search.height);
+            let cached = cache.map(|c| c.get_or_build(fw, fh, template));
+            fft::correlate(search, template, cached.as_deref())
+        }
+        DotStrategy::Auto => {
+            let fw = fft::fft_len(search.width);
+            let fh = fft::fft_len(search.height);
+            let existing = cache.and_then(|c| c.get(fw, fh, template));
+            if prefer_fft(search, template, existing.is_some()) {
+                let cached = existing.or_else(|| cache.map(|c| c.get_or_build(fw, fh, template)));
+                fft::correlate(search, template, cached.as_deref())
+            } else {
+                None
+            }
+        }
+    };
+    let out_w = search.width - template.width + 1;
     let minimize = matches!(method, Method::SqDiff | Method::SqDiffNormed);
     let mut best = Match {
         x: 0,
@@ -319,25 +461,30 @@ fn find_channels<const CHANNELS: usize>(
     for y in 0..=search.height - template.height {
         for x in 0..=search.width - template.width {
             let window = integral.rect(x, y, template.width, template.height);
-            let mut dot = 0u64;
-            for (j, row) in template
-                .bytes
-                .chunks_exact(template.width * template.step)
-                .enumerate()
-            {
-                let start = ((y + j) * search.width + x) * search.step;
-                let image_row = &search.bytes[start..start + template.width * search.step];
-                if template.channels == template.step {
-                    dot += gray_dot(row, image_row);
-                } else {
-                    dot += row
-                        .chunks_exact(template.step)
-                        .zip(image_row.chunks_exact(search.step))
-                        .flat_map(|(a, b)| a[..template.channels].iter().zip(b))
-                        .map(|(&a, &b)| u64::from(a) * u64::from(b))
-                        .sum::<u64>();
+            let dot = if let Some(ref precomputed) = dots {
+                precomputed[y * out_w + x]
+            } else {
+                let mut dot = 0u64;
+                for (j, row) in template
+                    .bytes
+                    .chunks_exact(template.width * template.step)
+                    .enumerate()
+                {
+                    let start = ((y + j) * search.width + x) * search.step;
+                    let image_row = &search.bytes[start..start + template.width * search.step];
+                    if template.channels == template.step {
+                        dot += gray_dot(row, image_row);
+                    } else {
+                        dot += row
+                            .chunks_exact(template.step)
+                            .zip(image_row.chunks_exact(search.step))
+                            .flat_map(|(a, b)| a[..template.channels].iter().zip(b))
+                            .map(|(&a, &b)| u64::from(a) * u64::from(b))
+                            .sum::<u64>();
+                    }
                 }
-            }
+                dot
+            };
             // 精确累加原始点积，再用 f64 去均值。代数上等价于逐元素中心化。
             let dot = precision.apply(dot as f64);
             let centered = || dot - template_stats.mean_term(window, count);

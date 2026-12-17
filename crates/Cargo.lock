@@ -3095,6 +3095,7 @@ dependencies = [
  "image",
  "oar-ocr",
  "ort",
+ "rustfft",
  "serde",
  "specta",
  "yuv",
