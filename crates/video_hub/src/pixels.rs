@@ -279,15 +279,33 @@ fn yuv(y: u8, u: u8, v: u8) -> [u8; 3] {
     [y + 409 * v, y - 100 * u - 208 * v, y + 516 * u].map(|c| ((c + 128) >> 8).clamp(0, 255) as u8)
 }
 
-/// 编码线程独占。列偏移仅依赖源和目标尺寸、格式，平面及行距取自当前帧。
+/// 编码线程独占。缓存目标尺寸的采样列偏移与像素缓冲，以及 Windows 下的可复用 WIC 上下文。
 #[derive(Default)]
 pub(crate) struct PreviewBuffer {
+    sampler: SampleBuffer,
+    #[cfg(windows)]
+    wic: Option<wic::WicContext>,
+}
+
+#[derive(Default)]
+struct SampleBuffer {
     layout: Option<(PixelFormat, u32, u32, u32, u32)>,
     columns: Vec<(usize, usize)>,
     pixels: Vec<[u8; 3]>,
 }
 
 impl PreviewBuffer {
+    fn rgb_at_size(
+        &mut self,
+        frame: &RawFrame,
+        out_width: u32,
+        out_height: u32,
+    ) -> Result<&[u8], VideoError> {
+        self.sampler.rgb_at_size(frame, out_width, out_height)
+    }
+}
+
+impl SampleBuffer {
     fn rgb_at_size(
         &mut self,
         frame: &RawFrame,
@@ -421,8 +439,8 @@ pub(crate) fn preview_jpeg_sized(
     frame.validate_layout()?;
     let (width, height) = preview_size_for(frame.width, frame.height, max_edge);
     #[cfg(windows)]
-    if let Ok(bytes) = wic::encode(frame, width, height, quality, || {
-        buffer.rgb_at_size(frame, width, height)
+    if let Ok(bytes) = wic::encode(&mut buffer.wic, frame, width, height, quality, || {
+        buffer.sampler.rgb_at_size(frame, width, height)
     }) {
         return Ok((bytes, width, height));
     }
@@ -547,10 +565,10 @@ mod tests {
                 }
             };
             let mut buffer = PreviewBuffer::default();
-            let rgb = buffer.rgb_at_size(&frame, w, h).unwrap();
-            check(portable_jpeg(rgb, w, h, 85).unwrap());
+            let rgb = buffer.rgb_at_size(&frame, w, h).unwrap().to_vec();
+            check(portable_jpeg(&rgb, w, h, 85).unwrap());
             #[cfg(windows)]
-            check(wic::encode(&frame, w, h, 85, || Ok(rgb)).unwrap());
+            check(wic::encode(&mut buffer.wic, &frame, w, h, 85, || Ok(&rgb)).unwrap());
         }
     }
 
@@ -679,7 +697,10 @@ mod tests {
             });
             #[cfg(windows)]
             measure(format, "WIC preview", || {
-                Ok(wic::encode(&frame, w, h, 80, || buffer.rgb_at_size(&frame, w, h))?.len())
+                Ok(wic::encode(&mut buffer.wic, &frame, w, h, 80, || {
+                    buffer.sampler.rgb_at_size(&frame, w, h)
+                })?
+                .len())
             });
             for max_edge in [960_u32, 800] {
                 let (tw, th) = preview_size_for(frame.width, frame.height, max_edge);
@@ -691,10 +712,10 @@ mod tests {
                 {
                     let wic_label = format!("WIC preview {max_edge}");
                     measure(format, &wic_label, || {
-                        Ok(
-                            wic::encode(&frame, tw, th, 80, || buffer.rgb_at_size(&frame, tw, th))?
-                                .len(),
-                        )
+                        Ok(wic::encode(&mut buffer.wic, &frame, tw, th, 80, || {
+                            buffer.sampler.rgb_at_size(&frame, tw, th)
+                        })?
+                        .len())
                     });
                 }
             }

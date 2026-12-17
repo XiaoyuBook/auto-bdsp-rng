@@ -80,7 +80,7 @@ fn jpeg_bytes_match_across_format_orientation_and_size_changes() {
             let frame = generated_frame(format, w, h, 42);
             let (width, height) = preview_size(frame.width, frame.height);
             let old = reference::rgb_at_size(&frame, width, height).unwrap();
-            let new = buffer.rgb_at_size(&frame, width, height).unwrap();
+            let new = buffer.sampler.rgb_at_size(&frame, width, height).unwrap();
             let check = |before: Arc<[u8]>, after: Arc<[u8]>| {
                 // JPEG 逐字节一致时解码像素误差为零，强于 PSNR ≥ 40 dB。
                 assert!(before == after, "种子 42，{format:?} {w}×{h}");
@@ -93,10 +93,37 @@ fn jpeg_bytes_match_across_format_orientation_and_size_changes() {
             );
             #[cfg(windows)]
             check(
-                wic::encode(&frame, width, height, 80, || Ok(&old)).unwrap(),
-                wic::encode(&frame, width, height, 80, || Ok(new)).unwrap(),
+                wic::encode_uncached_via_read(&frame, width, height, 80, || Ok(&old)).unwrap(),
+                wic::encode(&mut buffer.wic, &frame, width, height, 80, || Ok(new)).unwrap(),
             );
         }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn wic_reused_context_and_hglobal_bytes_match_uncached_across_all_formats_and_tiers() {
+    let mut buffer = PreviewBuffer::default();
+    for (seed, (w, h)) in [(11, (1920, 1080)), (23, (1080, 1920)), (37, (640, 360))] {
+        for format in FORMATS {
+            let frame = generated_frame(format, w, h, seed);
+            for max_edge in PREVIEW_MAX_EDGE_TIERS {
+                let (tw, th) = preview_size_for(frame.width, frame.height, max_edge);
+                let expected = wic::encode_uncached_via_read(&frame, tw, th, 80, || {
+                    reference::rgb_at_size(&frame, tw, th)
+                })
+                .unwrap();
+                let (actual, aw, ah) =
+                    preview_jpeg_sized(&frame, max_edge, 80, &mut buffer).unwrap();
+                assert_eq!((aw, ah), (tw, th));
+                assert!(
+                    actual == expected,
+                    "{format:?} {w}x{h} max_edge={max_edge}: 复用 WIC 输出与旧路径字节不一致"
+                );
+            }
+        }
+        // 模拟无订阅休眠时重置 PreviewBuffer（释放 COM 工厂并退出 MTA）后再次编码。
+        buffer = PreviewBuffer::default();
     }
 }
 
@@ -111,8 +138,14 @@ fn bench_wic_paired() {
         let frame = sample_frame(format, 1920, 1080);
         let (w, h) = preview_size(frame.width, frame.height);
         let mut buffer = PreviewBuffer::default();
-        let old = || wic::encode(&frame, w, h, 80, || reference::rgb_at_size(&frame, w, h));
-        let mut new = || wic::encode(&frame, w, h, 80, || buffer.rgb_at_size(&frame, w, h));
+        let old = || {
+            wic::encode_uncached_via_read(&frame, w, h, 80, || reference::rgb_at_size(&frame, w, h))
+        };
+        let mut new = || {
+            wic::encode(&mut buffer.wic, &frame, w, h, 80, || {
+                buffer.sampler.rgb_at_size(&frame, w, h)
+            })
+        };
         assert!(old().unwrap() == new().unwrap());
         let (_, old_calls, old_bytes) = allocations(|| old().unwrap());
         let (_, new_calls, new_bytes) = allocations(|| new().unwrap());
