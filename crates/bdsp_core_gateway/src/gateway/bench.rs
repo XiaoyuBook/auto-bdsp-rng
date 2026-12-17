@@ -19,6 +19,71 @@ pub(super) fn count_status(event: &Value) {
 }
 
 #[test]
+#[ignore = "已连接设备稳态下 device.status 复用与参照重建对照（1001 轮）"]
+fn bench_connected_device_status_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = GatewayOptions::new(dir.path(), dir.path());
+    options.synthetic.enabled = true;
+    options.live_preview = true;
+    options.ocr = Some(Arc::new(vision_ops::ocr::MockOcrEngine::fixed("", 1.0)));
+    let gateway = CoreGateway::new(options).unwrap();
+    gateway.set_opening_video_for_test(None);
+    let generation = gateway.frames.generation();
+    let frame = Arc::new(video_hub::RawFrame {
+        source_id: generation.to_string(),
+        video_generation: generation,
+        frame_id: 1,
+        frame_seq: 1,
+        captured_at_ms: video_hub::monotonic_ms(),
+        width: 1920,
+        height: 1080,
+        pixel_format: video_hub::PixelFormat::Bgra8,
+        planes: vec![video_hub::PlaneLayout {
+            offset: 0,
+            stride: 1920 * 4,
+        }],
+        bytes: vec![0; 1920 * 1080 * 4].into(),
+    });
+    gateway.frames.publish(frame).unwrap();
+    gateway
+        .request(
+            "devices.connectEasyCon",
+            json!({"port":crate::synthetic::VIRTUAL_EASYCON_PORT}),
+        )
+        .unwrap();
+    // 预热一次使稳态缓存就绪，统计稳态 1001 轮的 JSON 构造次数与耗时。
+    gateway.scan_devices_for_test();
+
+    let mut builds = [0; 2];
+    let mut times: [Vec<u128>; 2] = [Vec::with_capacity(1001), Vec::with_capacity(1001)];
+    for round in 0..1001 {
+        for index in [round % 2, 1 - round % 2] {
+            REFERENCE.set(index == 0);
+            STATUS_BUILDS.set(0);
+            let start = Instant::now();
+            gateway.scan_devices_for_test();
+            times[index].push(start.elapsed().as_nanos());
+            builds[index] += STATUS_BUILDS.get();
+        }
+    }
+    REFERENCE.set(false);
+    assert_eq!(builds, [1001, 0]);
+    let stats = |mut samples: Vec<u128>| {
+        samples.sort_unstable();
+        [samples[500], samples[950], samples[990], samples[1000]]
+    };
+    for (index, samples) in times.into_iter().enumerate() {
+        println!(
+            "connected_device_status reference={} n=1001 status_json={} ns(median/p95/p99/max)={:?}",
+            index == 0,
+            builds[index],
+            stats(samples)
+        );
+    }
+    gateway.shutdown_drain().unwrap();
+}
+
+#[test]
 #[ignore = "分段计时一次空闲扫描，记录真正构造的状态事件数"]
 fn bench_observer_scan() {
     let dir = tempfile::tempdir().unwrap();

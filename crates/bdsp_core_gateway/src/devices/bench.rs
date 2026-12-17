@@ -201,6 +201,181 @@ fn frame(generation: u64, seq: u64) -> Arc<RawFrame> {
 }
 
 #[test]
+fn connected_device_status_reuse_matches_fresh_build_across_random_mutations() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = GatewayOptions::new(dir.path(), dir.path());
+    options.synthetic.enabled = true;
+    options.live_preview = true;
+    options.ocr = Some(Arc::new(vision_ops::ocr::MockOcrEngine::fixed("", 1.0)));
+    let gateway = CoreGateway::new(options).unwrap();
+    let transition = gateway.devices.transition.lock().unwrap();
+
+    let latest_device_status = || {
+        gateway
+            .snapshot_bundle()
+            .events
+            .into_iter()
+            .find(|event| event["type"] == "device.status")
+            .unwrap()
+    };
+
+    let mut rng = 0x51a9_c0de_u64;
+    let mut next_u64 = || {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        rng
+    };
+
+    let mut seq = 0_u64;
+    let mut connected_easycon = false;
+    for step in 0..80 {
+        let generation = gateway.frames.generation();
+        match (next_u64() as usize) % 10 {
+            // 切换 current_video 与 video_error
+            0 => {
+                let mut state = gateway.devices.state.lock().unwrap();
+                state.current_video = match (next_u64() as usize) % 3 {
+                    0 => None,
+                    1 => Some(VideoPreference {
+                        device: "Cap A".into(),
+                        id: "cap-a".into(),
+                        api: VideoApi::Mf,
+                    }),
+                    _ => Some(VideoPreference {
+                        device: "Cap B".into(),
+                        id: "cap-b".into(),
+                        api: VideoApi::Dshow,
+                    }),
+                };
+            }
+            1 => {
+                let mut state = gateway.devices.state.lock().unwrap();
+                state.video_error = match (next_u64() as usize) % 3 {
+                    0 => None,
+                    1 => Some("NO_DEVICE".into()),
+                    _ => Some("BUSY".into()),
+                };
+            }
+            // 发布不同分辨率帧或换代
+            2..=3 => {
+                seq += 1;
+                let (w, h) = match (next_u64() as usize) % 3 {
+                    0 => (1280, 720),
+                    1 => (1920, 1080),
+                    _ => (640, 360),
+                };
+                let frame = Arc::new(RawFrame {
+                    source_id: generation.to_string(),
+                    video_generation: generation,
+                    frame_id: seq,
+                    frame_seq: seq,
+                    captured_at_ms: video_hub::monotonic_ms(),
+                    width: w,
+                    height: h,
+                    pixel_format: PixelFormat::Bgra8,
+                    planes: vec![PlaneLayout {
+                        offset: 0,
+                        stride: w as usize * 4,
+                    }],
+                    bytes: vec![0; w as usize * h as usize * 4].into(),
+                });
+                let _ = gateway.frames.publish(frame);
+            }
+            4 => {
+                gateway.frames.advance_generation();
+                seq = 0;
+            }
+            // 变更串口字段与端口列表
+            5 => {
+                let mut state = gateway.devices.state.lock().unwrap();
+                state.port = match (next_u64() as usize) % 3 {
+                    0 => None,
+                    1 => Some("COM3".into()),
+                    _ => Some("COM7".into()),
+                };
+                state.port_error = ((next_u64() & 1) == 0).then(|| "PORT_BUSY".into());
+                state.port_opening = (next_u64() & 1) == 0;
+            }
+            6 => {
+                let mut state = gateway.devices.state.lock().unwrap();
+                state.ports = match (next_u64() as usize) % 3 {
+                    0 => vec![],
+                    1 => vec!["COM3".into()],
+                    _ => vec!["COM3".into(), "COM7".into()],
+                };
+            }
+            // 变更摄像头列表与偏好
+            7 => {
+                let mut state = gateway.devices.state.lock().unwrap();
+                state.cameras = match (next_u64() as usize) % 3 {
+                    0 => vec![],
+                    1 => vec![Camera {
+                        id: "c1".into(),
+                        name: "Cam 1".into(),
+                        #[cfg(windows)]
+                        api: VideoApi::Mf,
+                        #[cfg(windows)]
+                        window: None,
+                    }],
+                    _ => vec![
+                        Camera {
+                            id: "c1".into(),
+                            name: "Cam 1".into(),
+                            #[cfg(windows)]
+                            api: VideoApi::Mf,
+                            #[cfg(windows)]
+                            window: None,
+                        },
+                        Camera {
+                            id: "c2".into(),
+                            name: "Cam 2".into(),
+                            #[cfg(windows)]
+                            api: VideoApi::Dshow,
+                            #[cfg(windows)]
+                            window: None,
+                        },
+                    ],
+                };
+                state.preference = ((next_u64() & 1) == 0).then(|| VideoPreference {
+                    device: "Pref Cam".into(),
+                    id: "pref-1".into(),
+                    api: VideoApi::Obs,
+                });
+            }
+            // 切换虚拟 EasyCon 连接状态
+            8 => {
+                if connected_easycon {
+                    let _ = gateway.controller.disconnect_neutral();
+                    connected_easycon = false;
+                } else if gateway.controller.connect(VIRTUAL_EASYCON_PORT).is_ok() {
+                    connected_easycon = true;
+                }
+            }
+            // 稳态重复调用（不改输入）
+            _ => {}
+        }
+
+        // 连续扫描两次（首次可能重建，第二次必走复用），两次结果均须与参照逐字节一致。
+        for pass in 0..2 {
+            gateway.sync_devices_locked();
+            let actual = serde_json::to_vec(&latest_device_status()).unwrap();
+            let expected = serde_json::to_vec(
+                &json!({"type":"device.status","devices":gateway.reference_devices()}),
+            )
+            .unwrap();
+            assert_eq!(
+                actual, expected,
+                "step={step} pass={pass} device.status 复用正文与参照不一致"
+            );
+        }
+    }
+
+    drop(transition);
+    gateway.shutdown_drain().unwrap();
+}
+
+#[test]
 fn sync_devices_does_not_force_decode_every_pending_mjpg_frame() {
     use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -691,6 +691,38 @@ impl CoreGateway {
         );
     }
 
+    /// 复用已按输入键校验过的状态正文；测试基准参照模式下强制重建并走参照路径。
+    pub(crate) fn emit_cached(
+        &self,
+        cached: Option<&Value>,
+        build: impl FnOnce() -> Value,
+        store: impl FnOnce(Value),
+    ) {
+        #[cfg(all(test, windows))]
+        if bench::REFERENCE.get() {
+            let event = build();
+            bench::count_status(&event);
+            self.events
+                .emit_reference(event, self.ledger.snapshot().epoch());
+            return;
+        }
+        if let Some(event) = cached {
+            self.events.emit_event(
+                std::borrow::Cow::Borrowed(event),
+                self.ledger.snapshot().epoch(),
+            );
+            return;
+        }
+        let event = build();
+        #[cfg(all(test, windows))]
+        bench::count_status(&event);
+        self.events.emit_event(
+            std::borrow::Cow::Borrowed(&event),
+            self.ledger.snapshot().epoch(),
+        );
+        store(event);
+    }
+
     pub(crate) fn spawn(
         &self,
         name: &str,

@@ -50,8 +50,8 @@ impl DeviceState {
 
 #[derive(Default)]
 struct Devices {
-    // 仅在未打开视频、控制器未连接且未占用时使用。设备清单、偏好、端口和错误由设备请求统一作废。
-    idle_event: OnceLock<Value>,
+    // 缓存上次构造的 `device.status` 正文及其完整输入键；键命中时借用复用，免去稳态每 tick 重建 JSON。
+    status_cache: Option<(DeviceStatusKey, Value)>,
     preference: Option<VideoPreference>,
     current_video: Option<VideoPreference>,
     video_error: Option<String>,
@@ -105,11 +105,122 @@ impl Devices {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 struct VideoPreference {
     device: String,
     id: String,
     api: VideoApi,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum VideoWireState {
+    Disconnected,
+    Error(String),
+    Connecting,
+    Connected {
+        generation: u64,
+        width: u32,
+        height: u32,
+    },
+    /// 总线处于 Live 但元数据暂不可用时，保持与原实现一致的字段输出。
+    LiveWithoutMeta,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EasyConWireStatus {
+    Connecting,
+    Connected,
+    Error,
+    Disconnected,
+}
+
+impl EasyConWireStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+            Self::Error => "error",
+            Self::Disconnected => "disconnected",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BusyByWire {
+    Tid,
+    Hunt,
+    Editor,
+    Ocr,
+}
+
+impl BusyByWire {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Tid => "tid",
+            Self::Hunt => "hunt",
+            Self::Editor => "editor",
+            Self::Ocr => "ocr",
+        }
+    }
+}
+
+/// 每次同步从帧总线、控制器和任务账本采集的动态状态输入。
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DynamicDeviceStatus {
+    video: VideoWireState,
+    easycon: EasyConWireStatus,
+    busy_by: Option<BusyByWire>,
+}
+
+/// 决定 `device.status` 正文的完整输入键；包含所有会影响输出 JSON 的字段。
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DeviceStatusKey {
+    dynamic: DynamicDeviceStatus,
+    current_video: Option<VideoPreference>,
+    video_error: Option<String>,
+    port: Option<String>,
+    port_error: Option<String>,
+    port_opening: bool,
+    ports: Vec<String>,
+    camera_names: Vec<String>,
+    preference: Option<VideoPreference>,
+}
+
+impl DeviceStatusKey {
+    fn matches(&self, state: &Devices, dynamic: &DynamicDeviceStatus) -> bool {
+        self.dynamic == *dynamic
+            && self.current_video == state.current_video
+            && self.video_error == state.video_error
+            && self.port == state.port
+            && self.port_error == state.port_error
+            && self.port_opening == state.port_opening
+            && self.ports == state.ports
+            && self.camera_names.len() == state.cameras.len()
+            && self
+                .camera_names
+                .iter()
+                .zip(&state.cameras)
+                .all(|(cached, camera)| cached == &camera.name)
+            && self.preference == state.preference
+    }
+
+    fn capture(state: &Devices, dynamic: DynamicDeviceStatus) -> Self {
+        Self {
+            dynamic,
+            current_video: state.current_video.clone(),
+            video_error: state.video_error.clone(),
+            port: state.port.clone(),
+            port_error: state.port_error.clone(),
+            port_opening: state.port_opening,
+            ports: state.ports.clone(),
+            camera_names: state
+                .cameras
+                .iter()
+                .map(|camera| camera.name.clone())
+                .collect(),
+            preference: state.preference.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -317,8 +428,8 @@ impl CoreGateway {
         if self.closing() {
             return Err(GatewayError::coded("SHUTTING_DOWN", "正在关闭设备"));
         }
-        // 连接或枚举在返回错误前也可能已更改状态，必须在进入请求前失效。
-        self.devices.state.lock().unwrap().idle_event.take();
+        // 连接或枚举在返回错误前也可能已更改状态，必须在进入请求前失效缓存。
+        self.devices.state.lock().unwrap().status_cache = None;
         let result = match command {
             "devices.list" => {
                 let req: VideoRequest = decode(payload)?;
@@ -695,20 +806,19 @@ impl CoreGateway {
         {
             state.clear_snapshot(self.frames.as_ref());
         }
-        // 无视频时先读一次控制器，判定复用与构造正文使用同一份输出。有视频时仍先取视频状态。
-        let controller = state
-            .current_video
-            .is_none()
-            .then(|| self.controller.output());
-        let idle = controller
+        let dynamic = self.device_status_dynamic(&state, None);
+        let hit = state
+            .status_cache
             .as_ref()
-            .is_some_and(|output| output.baud_rate.is_none() && !output.input_locked());
-        let build =
-            || json!({"type":"device.status", "devices":self.devices_wire(&state, controller)});
-        if idle {
-            self.emit_stable(&state.idle_event, build);
-        } else {
-            self.emit(build());
+            .is_some_and(|(key, _)| key.matches(&state, &dynamic));
+        let mut rebuilt = None;
+        self.emit_cached(
+            hit.then(|| &state.status_cache.as_ref().unwrap().1),
+            || json!({"type":"device.status", "devices":build_devices_wire(&state, &dynamic)}),
+            |event| rebuilt = Some(event),
+        );
+        if let Some(event) = rebuilt {
+            state.status_cache = Some((DeviceStatusKey::capture(&state, dynamic), event));
         }
         // SPEC-06：按公告帧键独立处理换代和清帧，断流末帧仍由总线留给停机保护。
         let Some(meta) = latest else {
@@ -767,79 +877,90 @@ impl CoreGateway {
         }
     }
 
-    fn devices_wire(&self, state: &Devices, controller: Option<ControllerOutput>) -> Value {
+    fn device_status_dynamic(
+        &self,
+        state: &Devices,
+        controller: Option<ControllerOutput>,
+    ) -> DynamicDeviceStatus {
         let generation = self.frames.generation();
-        let mut video = json!({"status":"disconnected"});
-        if let Some(current) = &state.current_video {
-            video["device"] = json!(current.device);
-            video["api"] = json!(current.api);
-            if let Some(error) = &state.video_error {
-                video["status"] = json!("error");
-                video["error"] = json!(error);
-            } else {
-                let error = match self.frames.status(generation) {
-                    Ok(CaptureStatus::WaitingForFirstFrame | CaptureStatus::Idle) => {
-                        video["status"] = json!("connecting");
-                        None
-                    }
-                    Ok(CaptureStatus::Live) => {
-                        if let Ok(frame) = self.frames.latest_meta(generation) {
-                            video["status"] = json!("connected");
-                            video["sourceId"] = json!(generation.to_string());
-                            video["sourceWidth"] = json!(frame.width);
-                            video["sourceHeight"] = json!(frame.height);
-                            video["previewUrl"] =
-                                json!(format!("{PREVIEW_ORIGIN}/live/{generation}"));
-                        }
-                        None
-                    }
-                    Ok(CaptureStatus::NoFrames) => Some("NO_FRAMES".to_owned()),
-                    Ok(CaptureStatus::Failed(error)) | Err(error) => Some(error.to_string()),
-                };
-                if let Some(error) = error {
-                    video["status"] = json!("error");
-                    video["error"] = json!(error);
+        let video = if state.current_video.is_none() {
+            VideoWireState::Disconnected
+        } else if let Some(error) = &state.video_error {
+            VideoWireState::Error(error.clone())
+        } else {
+            match self.frames.status(generation) {
+                Ok(CaptureStatus::WaitingForFirstFrame | CaptureStatus::Idle) => {
+                    VideoWireState::Connecting
+                }
+                Ok(CaptureStatus::Live) => match self.frames.latest_meta(generation) {
+                    Ok(frame) => VideoWireState::Connected {
+                        generation,
+                        width: frame.width,
+                        height: frame.height,
+                    },
+                    Err(_) => VideoWireState::LiveWithoutMeta,
+                },
+                Ok(CaptureStatus::NoFrames) => VideoWireState::Error("NO_FRAMES".to_owned()),
+                Ok(CaptureStatus::Failed(error)) | Err(error) => {
+                    VideoWireState::Error(error.to_string())
                 }
             }
-        }
+        };
         let controller = controller.unwrap_or_else(|| self.controller.output());
-        let mut easycon = json!({"status": if state.port_opening { "connecting" } else if controller.baud_rate.is_some() { "connected" } else if state.port.is_some() { "error" } else { "disconnected" }});
-        if let Some(port) = &state.port {
-            easycon["port"] = json!(port);
-        }
-        if let Some(error) = &state.port_error {
-            easycon["error"] = json!(error);
-        }
+        let easycon = if state.port_opening {
+            EasyConWireStatus::Connecting
+        } else if controller.baud_rate.is_some() {
+            EasyConWireStatus::Connected
+        } else if state.port.is_some() {
+            EasyConWireStatus::Error
+        } else {
+            EasyConWireStatus::Disconnected
+        };
         // SPEC-LOCK: 倒计时可能无动作租约，设备状态仍要显示自动任务占用。
-        if controller.automation_reserved {
-            if let Some(kind) = self.automation_kind() {
-                easycon["busyBy"] = json!(if kind == bdsp_ledger::TaskKind::Tid {
-                    "tid"
+        let busy_by = if controller.automation_reserved {
+            self.automation_kind().map(|kind| {
+                if kind == bdsp_ledger::TaskKind::Tid {
+                    BusyByWire::Tid
                 } else {
-                    "hunt"
-                });
-            }
+                    BusyByWire::Hunt
+                }
+            })
         } else if controller.lease_active {
-            easycon["busyBy"] = self.activity_controller_owner();
+            Some(self.activity_controller_owner_kind())
+        } else {
+            None
+        };
+        DynamicDeviceStatus {
+            video,
+            easycon,
+            busy_by,
         }
-        let mut value = json!({ "video":video, "easycon":easycon, "ports":state.ports, "cameras":state.cameras.iter().map(|camera| &camera.name).collect::<Vec<_>>() });
-        if let Some(preference) = &state.preference {
-            value["videoPreference"] = json!(preference);
-        }
-        value
     }
 
-    fn activity_controller_owner(&self) -> Value {
+    fn devices_wire(&self, state: &Devices, controller: Option<ControllerOutput>) -> Value {
+        let dynamic = self.device_status_dynamic(state, controller);
+        build_devices_wire(state, &dynamic)
+    }
+
+    fn activity_controller_owner_kind(&self) -> BusyByWire {
         let ledger = self.ledger.snapshot();
         if let Some(round) = ledger.active() {
-            let kind = json!(round.summary.kind);
-            return if kind == "tid" { kind } else { json!("hunt") };
+            return if round.summary.kind == bdsp_ledger::TaskKind::Tid {
+                BusyByWire::Tid
+            } else {
+                BusyByWire::Hunt
+            };
         }
         if self.script_runtime_state().status != ecs_runtime::ScriptStatus::Idle {
-            json!("editor")
+            BusyByWire::Editor
         } else {
-            json!("ocr")
+            BusyByWire::Ocr
         }
+    }
+
+    #[cfg(test)]
+    fn activity_controller_owner(&self) -> Value {
+        json!(self.activity_controller_owner_kind().as_str())
     }
 
     /// 显式帧按当前帧、定格、编辑清单和兼容公告依次查找。未命中返回 FRAME_EXPIRED。
@@ -991,6 +1112,50 @@ impl CoreGateway {
             _ => Ok(()),
         }
     }
+}
+
+fn build_devices_wire(state: &Devices, dynamic: &DynamicDeviceStatus) -> Value {
+    let mut video = json!({"status":"disconnected"});
+    if let Some(current) = &state.current_video {
+        video["device"] = json!(current.device);
+        video["api"] = json!(current.api);
+        match &dynamic.video {
+            VideoWireState::Disconnected | VideoWireState::LiveWithoutMeta => {}
+            VideoWireState::Connecting => {
+                video["status"] = json!("connecting");
+            }
+            VideoWireState::Connected {
+                generation,
+                width,
+                height,
+            } => {
+                video["status"] = json!("connected");
+                video["sourceId"] = json!(generation.to_string());
+                video["sourceWidth"] = json!(width);
+                video["sourceHeight"] = json!(height);
+                video["previewUrl"] = json!(format!("{PREVIEW_ORIGIN}/live/{generation}"));
+            }
+            VideoWireState::Error(error) => {
+                video["status"] = json!("error");
+                video["error"] = json!(error);
+            }
+        }
+    }
+    let mut easycon = json!({"status": dynamic.easycon.as_str()});
+    if let Some(port) = &state.port {
+        easycon["port"] = json!(port);
+    }
+    if let Some(error) = &state.port_error {
+        easycon["error"] = json!(error);
+    }
+    if let Some(busy_by) = dynamic.busy_by {
+        easycon["busyBy"] = json!(busy_by.as_str());
+    }
+    let mut value = json!({ "video":video, "easycon":easycon, "ports":state.ports, "cameras":state.cameras.iter().map(|camera| &camera.name).collect::<Vec<_>>() });
+    if let Some(preference) = &state.preference {
+        value["videoPreference"] = json!(preference);
+    }
+    value
 }
 
 fn frame_wire(frame: FrameMeta, route: &str) -> Value {
