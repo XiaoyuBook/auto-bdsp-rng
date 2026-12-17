@@ -77,19 +77,82 @@ export function previewMaxEdgeForSize(
   return PREVIEW_MAX_EDGE_TIERS[PREVIEW_MAX_EDGE_TIERS.length - 1];
 }
 
-/** 读取当前非编辑实时预览容器的 CSS 尺寸，无法获取或尺寸为 0 时返回 undefined。 */
-export function measurePreviewSurface(surface: PreviewSurface): { width: number; height: number } | undefined {
+type PreviewSurfaceSize = { width: number; height: number };
+
+type PreviewSurfaceCacheEntry = {
+  el: Element;
+  size: PreviewSurfaceSize | undefined;
+  observer: ResizeObserver;
+};
+
+// 仅作性能缓存（R.1 例外）：按预览面由本模块唯一写入，元素替换、移除或预览停止时断开并作废。
+const surfaceSizeCache = new Map<'monitor' | 'preview', PreviewSurfaceCacheEntry>();
+
+function normalizeSurfaceSize(width: number, height: number): PreviewSurfaceSize | undefined {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return undefined;
+  }
+  return { width, height };
+}
+
+function readElementSize(el: Element): PreviewSurfaceSize | undefined {
+  if (typeof el.getBoundingClientRect !== 'function') return undefined;
+  const rect = el.getBoundingClientRect();
+  return normalizeSurfaceSize(rect.width, rect.height);
+}
+
+/** 优先读取 ResizeObserverEntry.borderBoxSize；未提供时返回 null，由调用方回退到 getBoundingClientRect。 */
+function readBorderBoxSize(entry: ResizeObserverEntry): PreviewSurfaceSize | undefined | null {
+  const raw = entry.borderBoxSize as ResizeObserverSize | readonly ResizeObserverSize[] | undefined;
+  const box = Array.isArray(raw) ? raw[0] : raw;
+  if (!box || typeof box.inlineSize !== 'number' || typeof box.blockSize !== 'number') return null;
+  return normalizeSurfaceSize(box.inlineSize, box.blockSize);
+}
+
+function clearSurfaceSizeCache(surface: PreviewSurface) {
+  if (surface !== 'monitor' && surface !== 'preview') return;
+  const cached = surfaceSizeCache.get(surface);
+  if (!cached) return;
+  cached.observer.disconnect();
+  surfaceSizeCache.delete(surface);
+}
+
+/** 读取当前非编辑实时预览容器的 CSS 尺寸（像素）。支持 ResizeObserver 时按元素缓存，无法获取或尺寸为 0 时返回 undefined。 */
+export function measurePreviewSurface(surface: PreviewSurface): PreviewSurfaceSize | undefined {
   if (surface !== 'monitor' && surface !== 'preview') return undefined;
-  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return undefined;
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') {
+    clearSurfaceSizeCache(surface);
+    return undefined;
+  }
   const el = surface === 'monitor'
     ? (document.querySelector('.mon-video .stage') ?? document.querySelector('.mon-video'))
     : document.querySelector('.stage');
-  if (!el || typeof el.getBoundingClientRect !== 'function') return undefined;
-  const rect = el.getBoundingClientRect();
-  if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width <= 0 || rect.height <= 0) {
+  if (!el || typeof el.getBoundingClientRect !== 'function') {
+    clearSurfaceSizeCache(surface);
     return undefined;
   }
-  return { width: rect.width, height: rect.height };
+  if (typeof ResizeObserver !== 'function') {
+    clearSurfaceSizeCache(surface);
+    return readElementSize(el);
+  }
+  const existing = surfaceSizeCache.get(surface);
+  if (existing && existing.el === el) return existing.size;
+  clearSurfaceSizeCache(surface);
+  const entry: PreviewSurfaceCacheEntry = {
+    el,
+    size: readElementSize(el),
+    observer: null as unknown as ResizeObserver,
+  };
+  const observer = new ResizeObserver((entries) => {
+    const matched = entries.find((item) => item.target === el) ?? entries[entries.length - 1];
+    if (!matched) return;
+    const fromBox = readBorderBoxSize(matched);
+    entry.size = fromBox === null ? readElementSize(el) : fromBox;
+  });
+  entry.observer = observer;
+  surfaceSizeCache.set(surface, entry);
+  observer.observe(el);
+  return entry.size;
 }
 
 /** 主窗口同一时刻只有一个实时画布，切换编辑页也需要重新取得受保护的首帧。 */
@@ -176,6 +239,7 @@ export function startLivePreview(surface: PreviewSurface, video: VideoState) {
   if (edit && getState().frame) setState(() => ({ frame: null }));
   let shownUrl: string | undefined;
   const clear = () => {
+    clearSurfaceSizeCache(surface);
     edit?.close();
     if (!shownUrl) return;
     if (getState().frame?.url === shownUrl) setState(() => ({ frame: null }));

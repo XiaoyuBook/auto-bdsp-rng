@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { editSession, liveFrameIdentity, pollVisiblePreview, previewMaxEdgeForSize, startLivePreview } from './live-preview';
+import { editSession, liveFrameIdentity, measurePreviewSurface, pollVisiblePreview, previewMaxEdgeForSize, startLivePreview } from './live-preview';
 import { frameIdentity } from '../lib/frames';
 import { connectBackend, getState, setState } from '../store';
 import type { Backend } from '../contract/types';
@@ -267,6 +267,104 @@ it('实时预览按画布尺寸与 DPR 附加 maxEdge，编辑页与无画布尺
       stopEdit?.();
       await vi.advanceTimersByTimeAsync(0);
     }
+  } finally {
+    stopBackend();
+    setState(() => initial);
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
+
+it('E1：尺寸不变时连续轮询只测量一次，resize 与元素替换后更新取档，无 ResizeObserver 时直接测量', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const initial = getState();
+  const source = {
+    status: 'connected' as const,
+    sourceId: '7',
+    sourceWidth: 1920,
+    sourceHeight: 1080,
+    previewUrl: 'http://bdsp-preview.localhost/live/7',
+  };
+  const stopBackend = connectBackend({ request: vi.fn(), subscribe: () => () => {} } as Backend);
+  const fetchFrame = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }));
+  vi.stubGlobal('fetch', fetchFrame);
+  vi.stubGlobal('window', Object.assign(Object.create(globalThis), { devicePixelRatio: 1 }));
+
+  type FakeObserver = {
+    callback: (entries: Array<{ target?: unknown; borderBoxSize?: Array<{ inlineSize: number; blockSize: number }> }>) => void;
+    observed: unknown[];
+    disconnected: boolean;
+  };
+  const observers: FakeObserver[] = [];
+  class FakeResizeObserver {
+    private state: FakeObserver;
+    constructor(callback: FakeObserver['callback']) {
+      this.state = { callback, observed: [], disconnected: false };
+      observers.push(this.state);
+    }
+    observe(target: unknown) { this.state.observed.push(target); }
+    disconnect() { this.state.disconnected = true; }
+  }
+  vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+
+  let rect1 = { width: 480, height: 270 };
+  const getRect1 = vi.fn(() => rect1);
+  const el1 = { getBoundingClientRect: getRect1 };
+  let rect2 = { width: 960, height: 540 };
+  const getRect2 = vi.fn(() => rect2);
+  const el2 = { getBoundingClientRect: getRect2 };
+  let activeEl: unknown = el1;
+  const doc = Object.assign(new EventTarget(), {
+    hidden: false,
+    querySelector: vi.fn(() => activeEl),
+  });
+  vi.stubGlobal('document', doc);
+
+  try {
+    setState(s => ({ ...s, connected: true, devices: { ...s.devices, video: source }, frame: null }));
+    const stop = startLivePreview('monitor', source);
+    // 连续 4 次轮询：尺寸不变时只调用一次 getBoundingClientRect
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(34);
+    await vi.advanceTimersByTimeAsync(34);
+    await vi.advanceTimersByTimeAsync(34);
+    expect(fetchFrame).toHaveBeenCalledTimes(4);
+    expect(getRect1).toHaveBeenCalledTimes(1);
+    expect(new URL(String(fetchFrame.mock.lastCall![0])).searchParams.get('maxEdge')).toBe('480');
+
+    // 通过 borderBoxSize 触发 resize：不额外调用 getBoundingClientRect，取档随之变化
+    observers[0].callback([{ target: el1, borderBoxSize: [{ inlineSize: 700, blockSize: 394 }] }]);
+    await vi.advanceTimersByTimeAsync(34);
+    expect(getRect1).toHaveBeenCalledTimes(1);
+    expect(new URL(String(fetchFrame.mock.lastCall![0])).searchParams.get('maxEdge')).toBe('800');
+
+    // 无 borderBoxSize 的 ResizeObserver 回调：退回在回调里重测一次
+    rect1 = { width: 900, height: 506 };
+    observers[0].callback([{ target: el1 }]);
+    await vi.advanceTimersByTimeAsync(34);
+    expect(getRect1).toHaveBeenCalledTimes(2);
+    expect(new URL(String(fetchFrame.mock.lastCall![0])).searchParams.get('maxEdge')).toBe('960');
+
+    // 元素被替换时断开旧观察器并对新元素重建缓存
+    activeEl = el2;
+    await vi.advanceTimersByTimeAsync(34);
+    await vi.advanceTimersByTimeAsync(34);
+    expect(observers[0].disconnected).toBe(true);
+    expect(observers).toHaveLength(2);
+    expect(getRect2).toHaveBeenCalledTimes(1);
+    expect(new URL(String(fetchFrame.mock.lastCall![0])).searchParams.get('maxEdge')).toBe('960');
+
+    // 停止预览后断开当前观察器
+    stop?.();
+    expect(observers[1].disconnected).toBe(true);
+
+    // 运行环境没有 ResizeObserver 时退回直接测量，每次读取反映最新尺寸
+    vi.stubGlobal('ResizeObserver', undefined);
+    rect2 = { width: 500, height: 281 };
+    expect(measurePreviewSurface('monitor')).toEqual({ width: 500, height: 281 });
+    rect2 = { width: 1100, height: 618 };
+    expect(measurePreviewSurface('monitor')).toEqual({ width: 1100, height: 618 });
+    expect(getRect2).toHaveBeenCalledTimes(3);
   } finally {
     stopBackend();
     setState(() => initial);
