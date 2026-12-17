@@ -271,12 +271,16 @@ fn decode_jpeg_rgba(data: &[u8]) -> Option<Pixels> {
     })
 }
 
-fn yuv(y: u8, u: u8, v: u8) -> [u8; 3] {
+fn yuv<const BGR: bool>(y: u8, u: u8, v: u8) -> [u8; 3] {
     // 视频范围 BT.601。精度与一阶取整足以用于预览，原始帧字节保持原样。
     let y = (i32::from(y) - 16) * 298;
     let u = i32::from(u) - 128;
     let v = i32::from(v) - 128;
-    [y + 409 * v, y - 100 * u - 208 * v, y + 516 * u].map(|c| ((c + 128) >> 8).clamp(0, 255) as u8)
+    let clamp = |c: i32| ((c + 128) >> 8).clamp(0, 255) as u8;
+    let r = clamp(y + 409 * v);
+    let g = clamp(y - 100 * u - 208 * v);
+    let b = clamp(y + 516 * u);
+    if BGR { [b, g, r] } else { [r, g, b] }
 }
 
 /// 编码线程独占。缓存目标尺寸的采样列偏移与像素缓冲，以及 Windows 下的可复用 WIC 上下文。
@@ -291,6 +295,10 @@ pub(crate) struct PreviewBuffer {
 struct SampleBuffer {
     layout: Option<(PixelFormat, u32, u32, u32, u32)>,
     columns: Vec<(usize, usize)>,
+    #[cfg(windows)]
+    bilinear_layout: Option<(u32, u32, u32, u32)>,
+    #[cfg(windows)]
+    bilinear_cols: Vec<(usize, usize, u64)>,
     pixels: Vec<[u8; 3]>,
 }
 
@@ -307,6 +315,177 @@ impl PreviewBuffer {
 
 impl SampleBuffer {
     fn rgb_at_size(
+        &mut self,
+        frame: &RawFrame,
+        out_width: u32,
+        out_height: u32,
+    ) -> Result<&[u8], VideoError> {
+        self.sample_at_size::<false>(frame, out_width, out_height)
+    }
+
+    #[cfg(windows)]
+    fn bgr_for_wic(
+        &mut self,
+        frame: &RawFrame,
+        out_width: u32,
+        out_height: u32,
+    ) -> Result<&[u8], VideoError> {
+        if frame.pixel_format == PixelFormat::Rgba8 {
+            self.bgr_bilinear_at_size(frame, out_width, out_height)
+        } else {
+            self.bgr_at_size(frame, out_width, out_height)
+        }
+    }
+
+    #[cfg(windows)]
+    fn bgr_at_size(
+        &mut self,
+        frame: &RawFrame,
+        out_width: u32,
+        out_height: u32,
+    ) -> Result<&[u8], VideoError> {
+        self.sample_at_size::<true>(frame, out_width, out_height)
+    }
+
+    /// 精确 2x2 定点双线性插值输出 BGR24（6 位小数权重 + u64 SWAR 三通道并行，与 WIC Linear 口径一致）。
+    #[cfg(windows)]
+    fn bgr_bilinear_at_size(
+        &mut self,
+        frame: &RawFrame,
+        out_width: u32,
+        out_height: u32,
+    ) -> Result<&[u8], VideoError> {
+        frame.validate_layout()?;
+        if frame.width == out_width && frame.height == out_height {
+            return self.bgr_at_size(frame, out_width, out_height);
+        }
+        let width = out_width as usize;
+        let height = out_height as usize;
+        let len = width.checked_mul(height).ok_or(VideoError::InvalidFrame)?;
+        len.checked_mul(3).ok_or(VideoError::InvalidFrame)?;
+        let src_w = frame.width as usize;
+        let src_h = frame.height as usize;
+
+        // 将目标像素中心映射到源像素坐标（6 位小数定点，范围 [0, src - 1]）。
+        let coord = |i: usize, src: usize, dst: usize| -> (usize, usize, u64) {
+            let num = (2 * i as u64 + 1) * src as u64 * 64;
+            let den = 2 * dst as u64;
+            let fixed = (num + den / 2) / den;
+            if fixed <= 32 {
+                return (0, 0, 0);
+            }
+            let pos = fixed - 32;
+            let x0 = (pos >> 6) as usize;
+            if x0 >= src - 1 {
+                (src - 1, src - 1, 0)
+            } else {
+                (x0, x0 + 1, pos & 0x3f)
+            }
+        };
+
+        let key = (frame.width, frame.height, out_width, out_height);
+        if self.bilinear_layout != Some(key) {
+            self.pixels
+                .try_reserve_exact(len.saturating_sub(self.pixels.len()))
+                .map_err(backend)?;
+            self.bilinear_cols
+                .try_reserve_exact(width.saturating_sub(self.bilinear_cols.len()))
+                .map_err(backend)?;
+            self.pixels.resize(len, [0; 3]);
+            self.bilinear_cols.clear();
+            self.bilinear_cols.extend((0..width).map(|i| {
+                let (x0, x1, wx) = coord(i, src_w, width);
+                (x0 * 4, x1 * 4, wx)
+            }));
+            self.bilinear_layout = Some(key);
+        } else if self.pixels.len() != len {
+            self.pixels
+                .try_reserve_exact(len.saturating_sub(self.pixels.len()))
+                .map_err(backend)?;
+            self.pixels.resize(len, [0; 3]);
+        }
+
+        #[inline(always)]
+        fn pack<const IS_BGRA: bool>(row: &[u8], x: usize) -> u64 {
+            let p = &row[x..x + 3];
+            let (b, r) = if IS_BGRA { (p[0], p[2]) } else { (p[2], p[0]) };
+            u64::from(b) | (u64::from(p[1]) << 21) | (u64::from(r) << 42)
+        }
+
+        fn run<const IS_BGRA: bool>(
+            pixels: &mut [[u8; 3]],
+            bytes: &[u8],
+            offset: usize,
+            stride: usize,
+            src_w: usize,
+            src_h: usize,
+            width: usize,
+            height: usize,
+            cols: &[(usize, usize, u64)],
+            coord: impl Fn(usize, usize, usize) -> (usize, usize, u64),
+        ) {
+            // 每通道占 21 位：最大 255 * 4096 + 2048 = 1,046,528 < 2^20，绝不跨通道进位。
+            const ROUND_2D: u64 = 2048 | (2048 << 21) | (2048 << 42);
+            const ROUND_1D: u64 = 32 | (32 << 21) | (32 << 42);
+            let row_bytes = src_w * 4;
+            for (i, output) in pixels.chunks_exact_mut(width).enumerate() {
+                let (y0, y1, wy) = coord(i, src_h, height);
+                let r0 = &bytes[offset + y0 * stride..offset + y0 * stride + row_bytes];
+                if wy == 0 {
+                    for (pixel, &(x0, x1, wx)) in output.iter_mut().zip(cols) {
+                        let acc = pack::<IS_BGRA>(r0, x0) * (64 - wx)
+                            + pack::<IS_BGRA>(r0, x1) * wx
+                            + ROUND_1D;
+                        *pixel = [(acc >> 6) as u8, (acc >> 27) as u8, (acc >> 48) as u8];
+                    }
+                    continue;
+                }
+                let r1 = &bytes[offset + y1 * stride..offset + y1 * stride + row_bytes];
+                let wy0 = 64 - wy;
+                for (pixel, &(x0, x1, wx)) in output.iter_mut().zip(cols) {
+                    let wx0 = 64 - wx;
+                    let acc = pack::<IS_BGRA>(r0, x0) * (wx0 * wy0)
+                        + pack::<IS_BGRA>(r0, x1) * (wx * wy0)
+                        + pack::<IS_BGRA>(r1, x0) * (wx0 * wy)
+                        + pack::<IS_BGRA>(r1, x1) * (wx * wy)
+                        + ROUND_2D;
+                    *pixel = [(acc >> 12) as u8, (acc >> 33) as u8, (acc >> 54) as u8];
+                }
+            }
+        }
+
+        let plane = frame.planes[0];
+        if frame.pixel_format == PixelFormat::Bgra8 {
+            run::<true>(
+                &mut self.pixels,
+                &frame.bytes,
+                plane.offset,
+                plane.stride,
+                src_w,
+                src_h,
+                width,
+                height,
+                &self.bilinear_cols,
+                coord,
+            );
+        } else {
+            run::<false>(
+                &mut self.pixels,
+                &frame.bytes,
+                plane.offset,
+                plane.stride,
+                src_w,
+                src_h,
+                width,
+                height,
+                &self.bilinear_cols,
+                coord,
+            );
+        }
+        Ok(self.pixels.as_flattened())
+    }
+
+    fn sample_at_size<const BGR: bool>(
         &mut self,
         frame: &RawFrame,
         out_width: u32,
@@ -355,22 +534,30 @@ impl SampleBuffer {
                 PixelFormat::Nv12 => {
                     let chroma = row(1, y / 2);
                     for (pixel, &(x, uv)) in pixels {
-                        *pixel = yuv(data[x], chroma[uv], chroma[uv + 1]);
+                        *pixel = yuv::<BGR>(data[x], chroma[uv], chroma[uv + 1]);
                     }
                 }
                 PixelFormat::Yuy2 => {
                     for (pixel, &(x, uv)) in pixels {
-                        *pixel = yuv(data[x], data[uv], data[uv + 2]);
+                        *pixel = yuv::<BGR>(data[x], data[uv], data[uv + 2]);
                     }
                 }
                 PixelFormat::Bgra8 => {
                     for (pixel, &(x, _)) in pixels {
-                        *pixel = [data[x + 2], data[x + 1], data[x]];
+                        *pixel = if BGR {
+                            [data[x], data[x + 1], data[x + 2]]
+                        } else {
+                            [data[x + 2], data[x + 1], data[x]]
+                        };
                     }
                 }
                 PixelFormat::Rgba8 => {
                     for (pixel, &(x, _)) in pixels {
-                        *pixel = [data[x], data[x + 1], data[x + 2]];
+                        *pixel = if BGR {
+                            [data[x + 2], data[x + 1], data[x]]
+                        } else {
+                            [data[x], data[x + 1], data[x + 2]]
+                        };
                     }
                 }
                 PixelFormat::Gray8 => {
@@ -440,7 +627,7 @@ pub(crate) fn preview_jpeg_sized(
     let (width, height) = preview_size_for(frame.width, frame.height, max_edge);
     #[cfg(windows)]
     if let Ok(bytes) = wic::encode(&mut buffer.wic, frame, width, height, quality, || {
-        buffer.sampler.rgb_at_size(frame, width, height)
+        buffer.sampler.bgr_for_wic(frame, width, height)
     }) {
         return Ok((bytes, width, height));
     }
@@ -568,7 +755,10 @@ mod tests {
             let rgb = buffer.rgb_at_size(&frame, w, h).unwrap().to_vec();
             check(portable_jpeg(&rgb, w, h, 85).unwrap());
             #[cfg(windows)]
-            check(wic::encode(&mut buffer.wic, &frame, w, h, 85, || Ok(&rgb)).unwrap());
+            {
+                let bgr = buffer.sampler.bgr_for_wic(&frame, w, h).unwrap().to_vec();
+                check(wic::encode(&mut buffer.wic, &frame, w, h, 85, || Ok(&bgr)).unwrap());
+            }
         }
     }
 
@@ -698,7 +888,7 @@ mod tests {
             #[cfg(windows)]
             measure(format, "WIC preview", || {
                 Ok(wic::encode(&mut buffer.wic, &frame, w, h, 80, || {
-                    buffer.sampler.rgb_at_size(&frame, w, h)
+                    buffer.sampler.bgr_for_wic(&frame, w, h)
                 })?
                 .len())
             });
@@ -713,7 +903,7 @@ mod tests {
                     let wic_label = format!("WIC preview {max_edge}");
                     measure(format, &wic_label, || {
                         Ok(wic::encode(&mut buffer.wic, &frame, tw, th, 80, || {
-                            buffer.sampler.rgb_at_size(&frame, tw, th)
+                            buffer.sampler.bgr_for_wic(&frame, tw, th)
                         })?
                         .len())
                     });

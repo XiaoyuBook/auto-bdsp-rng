@@ -54,13 +54,13 @@ impl Drop for GlobalLockGuard {
     }
 }
 
-pub(super) fn encode<Rgb: AsRef<[u8]>>(
+pub(super) fn encode<Bgr: AsRef<[u8]>>(
     context: &mut Option<WicContext>,
     frame: &RawFrame,
     width: u32,
     height: u32,
     quality: u8,
-    sample_rgb: impl FnOnce() -> Result<Rgb, VideoError>,
+    sample_bgr: impl FnOnce() -> Result<Bgr, VideoError>,
 ) -> Result<Arc<[u8]>, VideoError> {
     let ctx = match context {
         Some(ctx) => ctx,
@@ -69,11 +69,10 @@ pub(super) fn encode<Rgb: AsRef<[u8]>>(
     let factory = &ctx.factory;
     unsafe {
         let source: IWICBitmapSource = match frame.pixel_format {
-            PixelFormat::Bgra8 | PixelFormat::Rgba8 | PixelFormat::Gray8 => {
+            PixelFormat::Bgra8 | PixelFormat::Gray8 => {
                 let (format, channels) = match frame.pixel_format {
                     // 采集侧可能填入任意 alpha；JPEG 忽略该字节，避免缩放时混合成黑色。
                     PixelFormat::Bgra8 => (GUID_WICPixelFormat32bppBGR, 4),
-                    PixelFormat::Rgba8 => (GUID_WICPixelFormat32bppRGB, 4),
                     _ => (GUID_WICPixelFormat8bppGray, 1),
                 };
                 let plane = frame.planes[0];
@@ -100,15 +99,17 @@ pub(super) fn encode<Rgb: AsRef<[u8]>>(
                     scaler.cast().map_err(backend)?
                 }
             }
-            PixelFormat::Yuy2 | PixelFormat::Nv12 => {
-                let rgb = sample_rgb()?;
+            // NV12/YUY2 按目标像素中心直接输出 BGR24，Rgba8 经定点双线性直接输出 BGR24，
+            // 省去 WIC 的 24bppRGB/32bppRGB -> 24bppBGR 转换。
+            PixelFormat::Yuy2 | PixelFormat::Nv12 | PixelFormat::Rgba8 => {
+                let bgr = sample_bgr()?;
                 factory
                     .CreateBitmapFromMemory(
                         width,
                         height,
-                        &GUID_WICPixelFormat24bppRGB,
+                        &GUID_WICPixelFormat24bppBGR,
                         width * 3,
-                        rgb.as_ref(),
+                        bgr.as_ref(),
                     )
                     .map_err(backend)?
                     .cast()
@@ -144,10 +145,16 @@ pub(super) fn encode<Rgb: AsRef<[u8]>>(
             GUID_WICPixelFormat24bppBGR
         };
         target.SetPixelFormat(&mut format).map_err(backend)?;
-        let converted = WICConvertBitmapSource(&format, &source).map_err(backend)?;
-        target
-            .WriteSource(&converted, ptr::null())
-            .map_err(backend)?;
+        // YUV 路径已直接输出 24bppBGR、Gray8 已是 8bppGray，格式一致时省去额外转换包装。
+        let source_format = source.GetPixelFormat().map_err(backend)?;
+        if source_format == format {
+            target.WriteSource(&source, ptr::null()).map_err(backend)?;
+        } else {
+            let converted = WICConvertBitmapSource(&format, &source).map_err(backend)?;
+            target
+                .WriteSource(&converted, ptr::null())
+                .map_err(backend)?;
+        }
         target.Commit().map_err(backend)?;
         encoder.Commit().map_err(backend)?;
         let mut size = 0;

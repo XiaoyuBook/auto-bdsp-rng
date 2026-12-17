@@ -92,11 +92,48 @@ fn jpeg_bytes_match_across_format_orientation_and_size_changes() {
                 portable_jpeg(new, width, height, 80).unwrap(),
             );
             #[cfg(windows)]
-            check(
-                wic::encode_uncached_via_read(&frame, width, height, 80, || Ok(&old)).unwrap(),
-                wic::encode(&mut buffer.wic, &frame, width, height, 80, || Ok(new)).unwrap(),
-            );
+            {
+                let before =
+                    wic::encode_uncached_via_read(&frame, width, height, 80, || Ok(&old)).unwrap();
+                let bgr = buffer.sampler.bgr_for_wic(&frame, width, height).unwrap();
+                let after =
+                    wic::encode(&mut buffer.wic, &frame, width, height, 80, || Ok(bgr)).unwrap();
+                if format == PixelFormat::Rgba8 && (frame.width, frame.height) != (width, height) {
+                    // Rgba8 缩小采用 6 位定点双线性直出 BGR24，与 WIC Linear 存在末位取整差异，校验 PSNR ≥ 30 dB。
+                    let decoded = image::load_from_memory(&after).unwrap();
+                    assert_eq!((decoded.width(), decoded.height()), (width, height));
+                    let psnr = jpeg_psnr_db(&before, &after);
+                    assert!(
+                        psnr >= 30.0,
+                        "Rgba8 {w}×{h} -> {width}×{height}: PSNR={psnr:.2}dB < 30 dB"
+                    );
+                } else {
+                    check(before, after);
+                }
+            }
         }
+    }
+}
+
+#[cfg(windows)]
+fn jpeg_psnr_db(reference: &[u8], candidate: &[u8]) -> f64 {
+    let a = image::load_from_memory(reference).unwrap().to_rgb8();
+    let b = image::load_from_memory(candidate).unwrap().to_rgb8();
+    assert_eq!(a.dimensions(), b.dimensions());
+    let mse: f64 = a
+        .as_raw()
+        .iter()
+        .zip(b.as_raw())
+        .map(|(&x, &y)| {
+            let d = f64::from(x) - f64::from(y);
+            d * d
+        })
+        .sum::<f64>()
+        / a.as_raw().len() as f64;
+    if mse == 0.0 {
+        f64::INFINITY
+    } else {
+        10.0 * (255.0 * 255.0 / mse).log10()
     }
 }
 
@@ -116,14 +153,53 @@ fn wic_reused_context_and_hglobal_bytes_match_uncached_across_all_formats_and_ti
                 let (actual, aw, ah) =
                     preview_jpeg_sized(&frame, max_edge, 80, &mut buffer).unwrap();
                 assert_eq!((aw, ah), (tw, th));
-                assert!(
-                    actual == expected,
-                    "{format:?} {w}x{h} max_edge={max_edge}: 复用 WIC 输出与旧路径字节不一致"
-                );
+                if format == PixelFormat::Rgba8 && (frame.width, frame.height) != (tw, th) {
+                    let psnr = jpeg_psnr_db(&expected, &actual);
+                    assert!(
+                        psnr >= 30.0,
+                        "{format:?} {w}x{h} max_edge={max_edge}: PSNR={psnr:.2}dB < 30 dB"
+                    );
+                } else {
+                    assert!(
+                        actual == expected,
+                        "{format:?} {w}x{h} max_edge={max_edge}: 复用 WIC 输出与旧路径字节不一致"
+                    );
+                }
             }
         }
         // 模拟无订阅休眠时重置 PreviewBuffer（释放 COM 工厂并退出 MTA）后再次编码。
         buffer = PreviewBuffer::default();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn rgba_bilinear_bgr24_preserves_channels_and_matches_exact_at_same_size() {
+    let mut sampler = SampleBuffer::default();
+    for (seed, (w, h)) in [(5, (1, 1)), (9, (7, 5)), (17, (32, 18)), (29, (64, 48))] {
+        let frame = generated_frame(PixelFormat::Rgba8, w, h, seed);
+        // 同尺寸时与逐像素 BGR 采样完全逐字节一致（同时验证 R/B 通道未颠倒）。
+        let exact_bgr = sampler.bgr_at_size(&frame, w as u32, h as u32).unwrap().to_vec();
+        let lin_same = sampler
+            .bgr_bilinear_at_size(&frame, w as u32, h as u32)
+            .unwrap();
+        assert_eq!(lin_same, exact_bgr.as_slice());
+        // 缩小到任意子尺寸均保持有效字节长度，且纯色画面输出精确不变。
+        let solid = Pixels {
+            width: w as u32,
+            height: h as u32,
+            format: PixelFormat::Rgba8,
+            planes: vec![PlaneLayout {
+                offset: 0,
+                stride: w * 4,
+            }],
+            bytes: Arc::new([12_u8, 134, 245, 77].repeat(w * h)),
+        }
+        .frame("solid", 1, 1, 0);
+        for (tw, th) in [(1, 1), ((w as u32).div_ceil(2), (h as u32).div_ceil(2))] {
+            let out = sampler.bgr_bilinear_at_size(&solid, tw, th).unwrap();
+            assert_eq!(out, [245_u8, 134, 12].repeat((tw * th) as usize));
+        }
     }
 }
 
@@ -143,7 +219,7 @@ fn bench_wic_paired() {
         };
         let mut new = || {
             wic::encode(&mut buffer.wic, &frame, w, h, 80, || {
-                buffer.sampler.rgb_at_size(&frame, w, h)
+                buffer.sampler.bgr_at_size(&frame, w, h)
             })
         };
         assert!(old().unwrap() == new().unwrap());
