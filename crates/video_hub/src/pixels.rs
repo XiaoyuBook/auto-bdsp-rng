@@ -77,13 +77,23 @@ impl PendingJpeg {
 
     /// 按需解码为 `RawFrame` 并校验布局。`OnceLock` 保证并发读者对同一帧只解码一次。
     pub(crate) fn materialize(&self) -> Option<Arc<RawFrame>> {
+        self.materialize_with_reuse(|| None)
+    }
+
+    /// 按需解码为 `RawFrame`，仅在当前调用首次触发解码时向调用方申请可复用的像素缓冲。
+    pub(crate) fn materialize_with_reuse(
+        &self,
+        take_buf: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Option<Arc<RawFrame>> {
         self.decoded
             .get_or_init(|| {
                 #[cfg(test)]
                 if let Some(counter) = &self.decode_counter {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
-                let pixels = Pixels::from_image(&self.data, Some(ImageFormat::Jpeg)).ok()?;
+                let pixels =
+                    Pixels::from_image_with_buf(&self.data, Some(ImageFormat::Jpeg), take_buf())
+                        .ok()?;
                 let mut frame = pixels.frame(
                     &self.source_id,
                     self.frame_seq,
@@ -188,8 +198,16 @@ impl Pixels {
     }
 
     pub(crate) fn from_image(data: &[u8], format: Option<ImageFormat>) -> Result<Self, VideoError> {
+        Self::from_image_with_buf(data, format, None)
+    }
+
+    pub(crate) fn from_image_with_buf(
+        data: &[u8],
+        format: Option<ImageFormat>,
+        reuse: Option<Vec<u8>>,
+    ) -> Result<Self, VideoError> {
         if format == Some(ImageFormat::Jpeg)
-            && let Some(pixels) = decode_jpeg_rgba(data)
+            && let Some(pixels) = decode_jpeg_rgba_with_buf(data, reuse)
         {
             return Ok(pixels);
         }
@@ -246,7 +264,12 @@ pub(crate) fn parse_mjpg(bytes: &[u8]) -> Result<CapturedPixels, VideoError> {
 /// `image 0.25.10` 内部使用同一版 `zune-jpeg`，标准完整的 YCbCr 流直接解出 RGBA 与先解 RGB
 /// 再补 `alpha=255` 逐字节一致；非严格/截断流、其余色彩空间或任何解码失败均返回 `None`，
 /// 退回 `image` 路径以保留完全一致的容错填充与原错误。
+#[cfg(test)]
 fn decode_jpeg_rgba(data: &[u8]) -> Option<Pixels> {
+    decode_jpeg_rgba_with_buf(data, None)
+}
+
+fn decode_jpeg_rgba_with_buf(data: &[u8], reuse: Option<Vec<u8>>) -> Option<Pixels> {
     let mut decoder =
         zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), jpeg_decoder_options());
     decoder.decode_headers().ok()?;
@@ -258,9 +281,20 @@ fn decode_jpeg_rgba(data: &[u8]) -> Option<Pixels> {
     let height_u32 = u32::try_from(height).ok()?;
     let stride = width.checked_mul(4)?;
     let total = stride.checked_mul(height)?;
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(total).ok()?;
-    buf.resize(total, 0);
+    let mut buf = match reuse {
+        // 复用等长缓冲时跳过重新分配与零填充，zune-jpeg 严格模式解码成功后会全量覆写目标像素。
+        Some(buf) if buf.len() == total => buf,
+        Some(mut buf) if buf.capacity() >= total => {
+            buf.resize(total, 0);
+            buf
+        }
+        _ => {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(total).ok()?;
+            buf.resize(total, 0);
+            buf
+        }
+    };
     decoder.decode_into(&mut buf).ok()?;
     Some(Pixels {
         width: width_u32,
@@ -414,23 +448,21 @@ impl SampleBuffer {
 
         fn run<const IS_BGRA: bool>(
             pixels: &mut [[u8; 3]],
-            bytes: &[u8],
-            offset: usize,
-            stride: usize,
-            src_w: usize,
-            src_h: usize,
-            width: usize,
-            height: usize,
+            frame: &RawFrame,
+            out_size: (usize, usize),
             cols: &[(usize, usize, u64)],
             coord: impl Fn(usize, usize, usize) -> (usize, usize, u64),
         ) {
             // 每通道占 21 位：最大 255 * 4096 + 2048 = 1,046,528 < 2^20，绝不跨通道进位。
             const ROUND_2D: u64 = 2048 | (2048 << 21) | (2048 << 42);
             const ROUND_1D: u64 = 32 | (32 << 21) | (32 << 42);
-            let row_bytes = src_w * 4;
+            let plane = frame.planes[0];
+            let (width, height) = out_size;
+            let row_bytes = frame.width as usize * 4;
+            let src_h = frame.height as usize;
             for (i, output) in pixels.chunks_exact_mut(width).enumerate() {
                 let (y0, y1, wy) = coord(i, src_h, height);
-                let r0 = &bytes[offset + y0 * stride..offset + y0 * stride + row_bytes];
+                let r0 = &frame.bytes[plane.offset + y0 * plane.stride..][..row_bytes];
                 if wy == 0 {
                     for (pixel, &(x0, x1, wx)) in output.iter_mut().zip(cols) {
                         let acc = pack::<IS_BGRA>(r0, x0) * (64 - wx)
@@ -440,7 +472,7 @@ impl SampleBuffer {
                     }
                     continue;
                 }
-                let r1 = &bytes[offset + y1 * stride..offset + y1 * stride + row_bytes];
+                let r1 = &frame.bytes[plane.offset + y1 * plane.stride..][..row_bytes];
                 let wy0 = 64 - wy;
                 for (pixel, &(x0, x1, wx)) in output.iter_mut().zip(cols) {
                     let wx0 = 64 - wx;
@@ -454,30 +486,19 @@ impl SampleBuffer {
             }
         }
 
-        let plane = frame.planes[0];
         if frame.pixel_format == PixelFormat::Bgra8 {
             run::<true>(
                 &mut self.pixels,
-                &frame.bytes,
-                plane.offset,
-                plane.stride,
-                src_w,
-                src_h,
-                width,
-                height,
+                frame,
+                (width, height),
                 &self.bilinear_cols,
                 coord,
             );
         } else {
             run::<false>(
                 &mut self.pixels,
-                &frame.bytes,
-                plane.offset,
-                plane.stride,
-                src_w,
-                src_h,
-                width,
-                height,
+                frame,
+                (width, height),
                 &self.bilinear_cols,
                 coord,
             );

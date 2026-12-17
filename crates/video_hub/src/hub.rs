@@ -16,7 +16,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 
 use crate::{
     CaptureCancellation, CaptureSource, CapturedFrame, FrameHub, FrameKey, PinnedFrames,
-    PublishHook, RawFrame, VideoError,
+    PixelFormat, PublishHook, RawFrame, VideoError,
     pixels::{
         Captured, DEFAULT_PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE_TIERS, PendingJpeg, PreviewBuffer,
         preview_jpeg_sized, preview_tier_index,
@@ -31,6 +31,8 @@ const RUNNING_FRAME_FAULT: Duration = Duration::from_secs(5);
 const PENDING_PROBE_INTERVAL: Duration = Duration::from_millis(250);
 const CAPTURE_POLL_MS: u64 = 20;
 const FALLBACK_STOP_MS: u64 = 1500;
+/// MJPG 解码缓冲回收池上限：仅保留最多 2 帧被替换下来的 RGBA 帧，避免空闲时常驻过多大缓冲。
+const RECYCLE_POOL_LIMIT: usize = 2;
 
 /// 发布源的实时可读状态。`NoFrames` 可恢复，`Failed` 需要换代。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -216,6 +218,8 @@ pub struct LatestFrameHub {
     hooks: Mutex<Vec<Arc<Hook>>>,
     pin_capacity: NonZeroUsize,
     pins: Mutex<PinState>,
+    /// 被替换下来的 RGBA 帧回收池，仅在无任何读者持有时回收其 `Vec<u8>` 供下次 MJPG 解码复用。
+    recycled: Mutex<VecDeque<Arc<RawFrame>>>,
     virtual_generation: AtomicU64,
     #[cfg(all(windows, feature = "capture-bench"))]
     publications: OnceLock<PublicationLog>,
@@ -240,6 +244,7 @@ impl LatestFrameHub {
                 expired_through: 0,
                 frames: VecDeque::new(),
             }),
+            recycled: Mutex::new(VecDeque::with_capacity(RECYCLE_POOL_LIMIT)),
             virtual_generation: AtomicU64::new(0),
             #[cfg(all(windows, feature = "capture-bench"))]
             publications: OnceLock::new(),
@@ -271,7 +276,36 @@ impl LatestFrameHub {
             pins.expired_through = 0;
             pins.frames.clear();
         }
+        drop(pins);
+        self.recycled.lock().unwrap().clear();
         generation
+    }
+
+    /// 回收被新快照替换下来的 RGBA 帧（上限 `RECYCLE_POOL_LIMIT`），供后续 MJPG 解码复用其像素缓冲。
+    fn recycle_frame(&self, frame: Arc<RawFrame>) {
+        if frame.pixel_format != PixelFormat::Rgba8 {
+            return;
+        }
+        let mut pool = self.recycled.lock().unwrap();
+        while pool.len() >= RECYCLE_POOL_LIMIT {
+            pool.pop_front();
+        }
+        pool.push_back(frame);
+    }
+
+    /// 从回收池取出一个完全无读者持有的 `Vec<u8>`。
+    /// 必须同时满足 `Arc::strong_count(frame) == 1` 且 `Arc::strong_count(&frame.bytes) == 1`，
+    /// 并以 `Arc::try_unwrap` 原子确认独占所有权，绝不改写仍被任何读者持有的缓冲。
+    fn take_reusable_buffer(&self) -> Option<Vec<u8>> {
+        let candidate = {
+            let mut pool = self.recycled.lock().unwrap();
+            let pos = pool
+                .iter()
+                .position(|frame| Arc::strong_count(frame) == 1 && Arc::strong_count(&frame.bytes) == 1)?;
+            pool.remove(pos)
+        }?;
+        let raw = Arc::try_unwrap(candidate).ok()?;
+        Arc::try_unwrap(raw.bytes).ok()
     }
 
     /// 读取给定代数的当前状态。首次等待与无帧时限均由单调时钟计算。
@@ -402,7 +436,7 @@ impl LatestFrameHub {
             {
                 return state;
             }
-            let decoded = pending.materialize();
+            let decoded = pending.materialize_with_reuse(|| self.take_reusable_buffer());
             let pending_received = pending.received.get().copied().unwrap_or(now);
             loop {
                 let current = self.snapshot.load();
@@ -413,6 +447,7 @@ impl LatestFrameHub {
                     .pending
                     .as_ref()
                     .is_some_and(|entry| Arc::ptr_eq(entry, pending));
+                let mut replaced = None;
                 let next = match &decoded {
                     Some(frame) => {
                         let can_promote = current.current.as_ref().is_none_or(|old| {
@@ -420,6 +455,9 @@ impl LatestFrameHub {
                         });
                         if !can_promote && !same_pending {
                             break;
+                        }
+                        if can_promote {
+                            replaced = current.current.clone();
                         }
                         Arc::new(Snapshot {
                             current: if can_promote {
@@ -454,6 +492,9 @@ impl LatestFrameHub {
                 };
                 let previous = self.snapshot.compare_and_swap(&current, next.clone());
                 if Arc::ptr_eq(&previous, &current) {
+                    if let Some(old) = replaced {
+                        self.recycle_frame(old);
+                    }
                     return next;
                 }
             }
@@ -526,6 +567,9 @@ impl LatestFrameHub {
                 });
                 let previous = self.snapshot.compare_and_swap(&current, next);
                 if Arc::ptr_eq(&previous, &current) {
+                    if let Some(old) = &previous.current {
+                        self.recycle_frame(old.clone());
+                    }
                     #[cfg(all(windows, feature = "capture-bench"))]
                     self.record_publication(frame.video_generation, frame.frame_seq, received);
                     for hook in hooks.iter() {
@@ -552,7 +596,7 @@ impl LatestFrameHub {
             {
                 drop(hooks);
                 // 存在同步发布钩子时立即解码；失败则静默丢弃，与采集端解码失败不发布一致（可能留下诊断序号空洞）。
-                return match pending.materialize() {
+                return match pending.materialize_with_reuse(|| self.take_reusable_buffer()) {
                     Some(frame) => self.publish_raw_at(frame, received),
                     None => Ok(()),
                 };
@@ -581,6 +625,9 @@ impl LatestFrameHub {
                 });
                 let previous = self.snapshot.compare_and_swap(&current, next);
                 if Arc::ptr_eq(&previous, &current) {
+                    if let Some(old) = &previous.current {
+                        self.recycle_frame(old.clone());
+                    }
                     #[cfg(all(windows, feature = "capture-bench"))]
                     self.record_publication(pending.video_generation, pending.frame_seq, received);
                     drop(hooks);
@@ -1873,6 +1920,188 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mjpg_recycle_pool_never_mutates_held_frames_and_matches_fresh_decode() {
+        use crate::pixels::Pixels;
+        use image::{ExtendedColorType, ImageFormat, codecs::jpeg::JpegEncoder};
+
+        // 构造 6 张不同像素内容的 JPEG，用于检验复用覆写不会污染任何被持有的历史帧。
+        let jpegs: Vec<(Arc<[u8]>, Vec<u8>)> = (0u32..6)
+            .map(|seed| {
+                let w = 64u32;
+                let h = 48u32;
+                let rgb: Vec<u8> = (0..(w * h * 3) as usize)
+                    .map(|i| ((i as u32 * (seed + 3) + seed * 41) & 0xff) as u8)
+                    .collect();
+                let mut encoded = Vec::new();
+                JpegEncoder::new_with_quality(&mut encoded, 80)
+                    .encode(&rgb, w, h, ExtendedColorType::Rgb8)
+                    .unwrap();
+                let expected = Pixels::from_image(&encoded, Some(ImageFormat::Jpeg))
+                    .unwrap()
+                    .bytes
+                    .as_ref()
+                    .clone();
+                (Arc::from(encoded), expected)
+            })
+            .collect();
+
+        let hub = LatestFrameHub::new(NonZeroUsize::new(2).unwrap());
+        let generation = hub.generation();
+        let mut held_frames: Vec<(Arc<RawFrame>, Vec<u8>)> = Vec::new();
+        let mut held_bytes: Vec<(Arc<Vec<u8>>, Vec<u8>)> = Vec::new();
+        let mut state = 0x1234_5678_u32;
+        let mut next_u32 = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        };
+
+        for seq in 1u64..=60 {
+            let idx = (next_u32() as usize) % jpegs.len();
+            let (jpeg, expected) = &jpegs[idx];
+            let pending = Arc::new(PendingJpeg::new(
+                "mjpg-test",
+                seq,
+                generation,
+                seq * 16,
+                64,
+                48,
+                jpeg.clone(),
+            ));
+            hub.publish_pending(pending).unwrap();
+            let frame = hub.latest(generation).unwrap();
+            assert_eq!(frame.bytes.as_slice(), expected.as_slice());
+
+            // 随机决定是否保留整帧引用、仅保留 bytes 引用或立即释放。
+            match next_u32() % 4 {
+                0 => held_frames.push((frame, expected.clone())),
+                1 => held_bytes.push((frame.bytes.clone(), expected.clone())),
+                _ => drop(frame),
+            }
+            // 随机释放部分历史引用。
+            if !held_frames.is_empty() && next_u32() % 3 == 0 {
+                let i = (next_u32() as usize) % held_frames.len();
+                held_frames.swap_remove(i);
+            }
+            if !held_bytes.is_empty() && next_u32() % 3 == 0 {
+                let i = (next_u32() as usize) % held_bytes.len();
+                held_bytes.swap_remove(i);
+            }
+            // 每步均断言所有仍被持有的历史帧与字节缓冲未被改写。
+            for (kept, snapshot) in &held_frames {
+                assert_eq!(kept.bytes.as_slice(), snapshot.as_slice());
+            }
+            for (kept, snapshot) in &held_bytes {
+                assert_eq!(kept.as_slice(), snapshot.as_slice());
+            }
+        }
+
+        // 清空所有读者引用后，连续发布并解码应复用回收池中的同一像素缓冲地址。
+        held_frames.clear();
+        held_bytes.clear();
+        let mut seen_ptrs = Vec::new();
+        for seq in 61u64..=66 {
+            let (jpeg, expected) = &jpegs[(seq as usize) % jpegs.len()];
+            let pending = Arc::new(PendingJpeg::new(
+                "mjpg-test",
+                seq,
+                generation,
+                seq * 16,
+                64,
+                48,
+                jpeg.clone(),
+            ));
+            hub.publish_pending(pending).unwrap();
+            let frame = hub.latest(generation).unwrap();
+            assert_eq!(frame.bytes.as_slice(), expected.as_slice());
+            seen_ptrs.push(frame.bytes.as_ptr());
+        }
+        let reused = seen_ptrs
+            .iter()
+            .enumerate()
+            .any(|(i, p)| seen_ptrs[..i].contains(p));
+        assert!(reused, "无读者持有时后续 MJPG 解码应复用已回收的缓冲");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "对比 1080p MJPG 无复用新分配与 LatestFrameHub 缓冲复用解码的耗时及堆申请，使用 release 运行"]
+    fn bench_hub_mjpg_recycle_1080p() {
+        use crate::{capture_bench::allocations, pixels::Pixels};
+        use image::{ExtendedColorType, ImageFormat, codecs::jpeg::JpegEncoder};
+        use std::hint::black_box;
+
+        // 与 bench_dshow_capture_1080p 同口径的 1080p 平滑渐变 JPEG。
+        let pixels = 1920 * 1080;
+        let rgb: Vec<u8> = (0..pixels * 3).map(|i| (i / 23 + i / 5760) as u8).collect();
+        let mut encoded = Vec::new();
+        JpegEncoder::new_with_quality(&mut encoded, 80)
+            .encode(&rgb, 1920, 1080, ExtendedColorType::Rgb8)
+            .unwrap();
+        let jpeg: Arc<[u8]> = Arc::from(encoded);
+
+        let hub = LatestFrameHub::new(NonZeroUsize::new(2).unwrap());
+        let generation = hub.generation();
+        let mut seq = 0u64;
+        let mut decode_reused = || {
+            seq += 1;
+            let pending = Arc::new(PendingJpeg::new(
+                "bench-mjpg",
+                seq,
+                generation,
+                seq * 16,
+                1920,
+                1080,
+                jpeg.clone(),
+            ));
+            hub.publish_pending(pending).unwrap();
+            hub.latest(generation).unwrap()
+        };
+        // 预热两帧使回收池稳定。
+        let _ = decode_reused();
+        let _ = decode_reused();
+
+        let (_, fresh_calls, fresh_bytes) = allocations(|| {
+            Arc::new(
+                Pixels::from_image(&jpeg, Some(ImageFormat::Jpeg))
+                    .unwrap()
+                    .frame("bench", 1, 1, 0),
+            )
+        });
+        let (_, reuse_calls, reuse_bytes) = allocations(&mut decode_reused);
+
+        let mut fresh = [0.0; 15];
+        let mut reused = [0.0; 15];
+        for i in 0..15 {
+            for idx in [i % 2, 1 - i % 2] {
+                let start = Instant::now();
+                if idx == 0 {
+                    let f = Arc::new(
+                        Pixels::from_image(&jpeg, Some(ImageFormat::Jpeg))
+                            .unwrap()
+                            .frame("bench", 1, 1, 0),
+                    );
+                    black_box(f);
+                    fresh[i] = start.elapsed().as_secs_f64() * 1000.0;
+                } else {
+                    let f = decode_reused();
+                    black_box(f);
+                    reused[i] = start.elapsed().as_secs_f64() * 1000.0;
+                }
+            }
+        }
+        fresh.sort_by(f64::total_cmp);
+        reused.sort_by(f64::total_cmp);
+        println!(
+            "hub DS/MJPG 1080p n=15 median/max ms fresh={:.3}/{:.3} reused={:.3}/{:.3} speedup={:.2}x allocs={fresh_calls}->{reuse_calls} alloc_B={fresh_bytes}->{reuse_bytes}",
+            fresh[7],
+            fresh[14],
+            reused[7],
+            reused[14],
+            fresh[7] / reused[7],
+        );
     }
 
     #[cfg(all(windows, feature = "capture-bench"))]
