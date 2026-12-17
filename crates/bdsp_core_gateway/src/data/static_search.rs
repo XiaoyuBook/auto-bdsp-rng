@@ -251,6 +251,19 @@ impl StaticScan {
         })
     }
 
+    fn prefilter(&self) -> generator::StaticPrefilter {
+        // 仅当公共条件和全部附加组都否定某闪光类别时才在生成早期跳过，保证不漏行。
+        let accepted_shiny = [0u8, 1, 2].map(|code| {
+            self.common.0.shiny.matches(code)
+                && (self.groups.is_empty()
+                    || self.groups.iter().any(|group| group.0.shiny.matches(code)))
+        });
+        generator::StaticPrefilter {
+            accepted_shiny,
+            exact_pid: self.pid,
+        }
+    }
+
     fn group_mask(&self, row: &StaticRow) -> Option<u32> {
         if self.pid.is_some_and(|pid| row.pid != pid) || !self.common.matches(row) {
             return None;
@@ -499,6 +512,7 @@ impl CoreGateway {
             species: scan.request.encounter.species,
             ..Default::default()
         };
+        let prefilter = scan.prefilter();
         let mut scanned = 0;
         let mut last_progress = Instant::now();
         let mut failure = None;
@@ -514,7 +528,7 @@ impl CoreGateway {
                 },
                 ..scan.request
             };
-            let rows = match generator::generate_static(&request, &[], None) {
+            let rows = match generator::generate_static_prefiltered(&request, prefilter, None) {
                 Ok(rows) => rows,
                 Err(error) => {
                     failure = Some(format!("定点查询失败：{error:?}"));
@@ -724,5 +738,161 @@ mod tests {
         assert_eq!(output["ec"], format!("{:08X}", row.ec));
         assert_eq!(output["nature"], NATURES[row.nature as usize]);
         assert_eq!(output["matchedGroups"], json!([0, 1]));
+    }
+
+    #[test]
+    fn static_prefilter_matches_unfiltered_scan_row_for_row() {
+        use bdsp_rng::{SeedPair64, Xorshift128};
+
+        const SHINY_OPTIONS: [&str; 5] = ["any", "none", "star", "square", "either"];
+        let mut rng = Xorshift128::new(SeedPair64(0xabcd_1234_5678_ef01, 0x10fe_dcba_9876_5432));
+        let species_pool = [387u16, 483, 488, 493];
+
+        for case in 0..32 {
+            let seed0 = u64::from(rng.next_u32()) << 32 | u64::from(rng.next_u32());
+            let seed1 = u64::from(rng.next_u32()) << 32 | u64::from(rng.next_u32());
+            let species = species_pool[case % species_pool.len()];
+            let initial_adv = u64::from(rng.next_u32() % 500);
+            let extra_adv = [0u64, 15, 127, 511][case % 4];
+            let offset = u64::from(rng.next_u32() % 32);
+
+            let common_shiny = SHINY_OPTIONS[(rng.next_u32() % 5) as usize];
+            let group_count = (rng.next_u32() % 5) as usize;
+            let mut groups = Vec::with_capacity(group_count);
+            for _ in 0..group_count {
+                let mut g = json!({"shiny": SHINY_OPTIONS[(rng.next_u32() % 5) as usize]});
+                if rng.next_u32() % 3 == 0 {
+                    g["natures"] = json!([NATURES[(rng.next_u32() % 25) as usize]]);
+                }
+                if rng.next_u32() % 3 == 0 {
+                    g["ability"] = json!(rng.next_u32() % 2);
+                }
+                groups.push(g);
+            }
+
+            let mut query = json!({
+                "seed0": format!("{seed0:016X}"),
+                "seed1": format!("{seed1:016X}"),
+                "initialAdv": initial_adv,
+                "extraAdv": extra_adv,
+                "offset": offset,
+                "species": species,
+                "lead": match case % 3 {
+                    0 => "none",
+                    1 => "synchronize",
+                    _ => "cuteCharm",
+                },
+                "syncNature": NATURES[case % 25],
+                "leadGender": if case % 2 == 0 { "female" } else { "male" },
+                "filter": {"shiny": common_shiny},
+                "groups": groups,
+            });
+
+            // 每 4 组取一条真实 PID 做精确 PID 筛选，另测不存在的精确 PID。
+            let base_scan = StaticScan::new(decode(query.clone()).unwrap()).unwrap();
+            let all_rows = generator::generate_static(&base_scan.request, &[], None).unwrap();
+            if case % 4 == 0 && !all_rows.is_empty() {
+                let target_pid = all_rows[case % all_rows.len()].pid;
+                query["pid"] = json!(format!("{target_pid:08X}"));
+            } else if case % 4 == 1 {
+                query["pid"] = json!("DEADBEEF");
+            }
+
+            let scan = StaticScan::new(decode(query).unwrap()).unwrap();
+            let expected: Vec<_> = all_rows
+                .into_iter()
+                .filter_map(|row| scan.group_mask(&row).map(|mask| (row, mask)))
+                .collect();
+            let actual: Vec<_> =
+                generator::generate_static_prefiltered(&scan.request, scan.prefilter(), None)
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|row| scan.group_mask(&row).map(|mask| (row, mask)))
+                    .collect();
+            assert_eq!(actual, expected, "case={case}");
+        }
+    }
+
+    #[test]
+    #[ignore = "Release 手动定点 500 万帧仅闪光预筛前后对比基准"]
+    fn bench_static_search_prefilter() {
+        use std::{hint::black_box, time::Instant};
+
+        let query = json!({
+            "seed0": "123456789ABCDEF0",
+            "seed1": "1111111122222222",
+            "initialAdv": 0,
+            "extraAdv": 4_999_999,
+            "offset": 0,
+            "species": 493,
+            "lead": "none",
+            "filter": {"shiny": "either"},
+            "groups": []
+        });
+        let scan = StaticScan::new(decode(query).unwrap()).unwrap();
+        let prefilter = scan.prefilter();
+        let range = scan.request.range.extra_adv + 1;
+
+        let run = |use_prefilter: bool| {
+            let start = Instant::now();
+            let mut matched = Vec::new();
+            let mut scanned = 0u64;
+            while scanned < range {
+                let count = (range - scanned).min(CHUNK);
+                let request = StaticRequest {
+                    range: ScanRange {
+                        initial_adv: scan.request.range.initial_adv + scanned,
+                        extra_adv: count - 1,
+                        offset: scan.request.range.offset,
+                    },
+                    ..scan.request
+                };
+                let rows = if use_prefilter {
+                    generator::generate_static_prefiltered(&request, prefilter, None).unwrap()
+                } else {
+                    generator::generate_static(&request, &[], None).unwrap()
+                };
+                for row in rows {
+                    if let Some(mask) = scan.group_mask(&row) {
+                        matched.push((row.advances, row.pid, mask));
+                    }
+                }
+                scanned += count;
+            }
+            (start.elapsed(), black_box(matched))
+        };
+
+        let (_, expected) = run(false);
+        let (_, actual) = run(true);
+        assert_eq!(actual, expected);
+
+        let mut old_times = Vec::new();
+        let mut new_times = Vec::new();
+        for i in 0..3 {
+            if i % 2 == 0 {
+                let (t_old, r_old) = run(false);
+                let (t_new, r_new) = run(true);
+                assert_eq!(r_old.len(), expected.len());
+                assert_eq!(r_new.len(), expected.len());
+                old_times.push(t_old);
+                new_times.push(t_new);
+            } else {
+                let (t_new, r_new) = run(true);
+                let (t_old, r_old) = run(false);
+                assert_eq!(r_old.len(), expected.len());
+                assert_eq!(r_new.len(), expected.len());
+                old_times.push(t_old);
+                new_times.push(t_new);
+            }
+        }
+        old_times.sort_unstable();
+        new_times.sort_unstable();
+        println!(
+            "static_search_prefilter frames=5000000 hits={} n=3 old_median={:?} new_median={:?} speedup={:.2}x",
+            expected.len(),
+            old_times[1],
+            new_times[1],
+            old_times[1].as_secs_f64() / new_times[1].as_secs_f64()
+        );
     }
 }

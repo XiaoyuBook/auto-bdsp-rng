@@ -120,6 +120,25 @@ pub struct StaticKey {
     pub pid: u32,
 }
 
+/// 静态生成早期预筛：在算出最终闪光类别与调整后 PID 后立即判定，
+/// 不满足时跳过该帧后续的 IV、特性、性别、性格、体型、个性与能力值计算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticPrefilter {
+    /// 允许保留的闪光类别（0 普通、1 星闪、2 方闪）。
+    pub accepted_shiny: [bool; 3],
+    /// 若为 `Some(pid)`，仅保留调整后 PID 精确相等的帧。
+    pub exact_pid: Option<u32>,
+}
+
+impl Default for StaticPrefilter {
+    fn default() -> Self {
+        Self {
+            accepted_shiny: [true; 3],
+            exact_pid: None,
+        }
+    }
+}
+
 /// 训练家 ID 生成的一行候选。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdRow {
@@ -305,7 +324,7 @@ fn draw_static(
     request: &StaticRequest,
     info: PersonalInfo,
     sampling: GeneratorPersonal,
-    accepted_shiny: [bool; 3],
+    prefilter: StaticPrefilter,
 ) -> Option<StaticRow> {
     let entry = request.encounter;
     let ec = static_draw(&mut rng);
@@ -337,7 +356,7 @@ fn draw_static(
     }
     // SPEC-09/21：锁闪、命运相遇及漫游规则确定最终类别后，才可排除所有组均拒绝的帧。
     // 当前帧使用 RNG 副本，外层仍逐帧推进并在原分块和 64 帧边界检查取消。
-    if !accepted_shiny[usize::from(shiny)] {
+    if !prefilter.accepted_shiny[usize::from(shiny)] {
         return None;
     }
     let pid = adjust_pid(
@@ -345,6 +364,9 @@ fn draw_static(
         request.profile.tid ^ request.profile.sid,
         shiny,
     );
+    if prefilter.exact_pid.is_some_and(|target| pid != target) {
+        return None;
+    }
     let mut next = |bound| {
         let value = draw();
         if bound == 0 { value } else { value % bound }
@@ -616,9 +638,40 @@ fn draw_static_key(
     matched.then_some(StaticKey { advances, ec, pid })
 }
 
+/// 按早期预筛条件扫描静态、御三家或漫游候选，不填充 `matched_groups`（始终为空）。
+///
+/// 仅跳过 `prefilter` 明确拒绝的帧；结果按 Adv 升序，请求校验与取消语义与 `generate_static` 一致。
+pub fn generate_static_prefiltered(
+    request: &StaticRequest,
+    prefilter: StaticPrefilter,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<StaticRow>, ScanError> {
+    generate_static_with_prefilter(request, prefilter, cancel, Some)
+}
+
 fn generate_static_with(
     request: &StaticRequest,
     filters: &[TargetFilter],
+    cancel: Option<&AtomicBool>,
+    accept: impl Fn(StaticRow) -> Option<StaticRow> + Sync,
+) -> Result<Vec<StaticRow>, ScanError> {
+    // 空组用于全表和反查，三类都要保留。命中后仍按原组序收集所有匹配下标。
+    let accepted_shiny = [0, 1, 2]
+        .map(|code| filters.is_empty() || filters.iter().any(|filter| filter.shiny.matches(code)));
+    generate_static_with_prefilter(
+        request,
+        StaticPrefilter {
+            accepted_shiny,
+            exact_pid: None,
+        },
+        cancel,
+        accept,
+    )
+}
+
+fn generate_static_with_prefilter(
+    request: &StaticRequest,
+    prefilter: StaticPrefilter,
     cancel: Option<&AtomicBool>,
     accept: impl Fn(StaticRow) -> Option<StaticRow> + Sync,
 ) -> Result<Vec<StaticRow>, ScanError> {
@@ -636,17 +689,30 @@ fn generate_static_with(
         gender_ratio: info.gender_ratio,
         ability_slots: 2,
     };
-    // 空组用于全表和反查，三类都要保留。命中后仍按原组序收集所有匹配下标。
-    let accepted_shiny = [0, 1, 2]
-        .map(|code| filters.is_empty() || filters.iter().any(|filter| filter.shiny.matches(code)));
+    if prefilter.accepted_shiny == [false; 3] {
+        // 仍执行范围、零种子与取消校验，保持错误语义与完整扫描一致。
+        check_cancel(cancel)?;
+        request
+            .range
+            .extra_adv
+            .checked_add(1)
+            .ok_or(ScanError::InvalidRequest)?;
+        let start = request
+            .range
+            .initial_adv
+            .checked_add(request.range.offset)
+            .ok_or(ScanError::InvalidRequest)?;
+        start
+            .checked_add(request.range.extra_adv)
+            .ok_or(ScanError::InvalidRequest)?;
+        if SeedState32::from(request.seed).0 == [0; 4] {
+            return Err(ScanError::InvalidRequest);
+        }
+        return Ok(Vec::new());
+    }
     scan(request.seed, request.range, cancel, |advances, rng| {
         accept(draw_static(
-            advances,
-            rng,
-            request,
-            info,
-            sampling,
-            accepted_shiny,
+            advances, rng, request, info, sampling, prefilter,
         )?)
     })
 }

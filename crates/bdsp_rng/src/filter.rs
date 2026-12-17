@@ -270,8 +270,9 @@ pub enum ShinyFilter {
 }
 
 impl ShinyFilter {
-    // SPEC-21：逐帧预筛和完整组匹配共用同一套闪光编码。
-    pub(crate) fn matches(self, shiny: u8) -> bool {
+    /// 判断闪光编码（0 普通、1 星闪、2 方闪）是否满足本条件。
+    // SPEC-21：逐帧预筛、独立表预筛与完整组匹配共用同一套闪光编码。
+    pub fn matches(self, shiny: u8) -> bool {
         match self {
             Self::Any => true,
             Self::None => shiny == 0,

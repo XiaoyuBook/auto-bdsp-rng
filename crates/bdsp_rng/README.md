@@ -13,7 +13,7 @@ cargo clippy -p bdsp_rng --all-features -- -D warnings
 - `BlinkTracker` 接收 `(timestamp_sec, match_score)`，调用方负责帧去重。手动/试测保留首眨。自动定点和 TID 入口可配置丢弃开始后最多 1 秒内的首眨。主角最后一眨计入进度后，等待从首次闭眼起超过 0.7 秒再提交分类，两次闭眼之间短暂睁眼仍可识别为双眨。重复 ROI 可通过 `finish_player_window` 推进结束时钟。`offset_time` 始终取末眨的首次闭眼时刻。
 - `recover_player_seed` 定位在末次主角眨眼对应调用之前。`recover_munchlax_seed` 定位在末次间隔完成之后。普通校正的结果保留原 Seed 和匹配 Adv，噪声校正遵守归档窗口长度与最少跳步规则。`AdvAnchor` 使用测量时刻。跟踪采用 1.018 秒，Timeline 采用 1.017 秒并可插入独立宝可梦眨眼。手动测种把新状态作为 Adv 0，校正则使用匹配后的状态和匹配 Adv。
 - `species::filter_characteristic_ids` 解析 PokeFinder 原始个性编号，速度为 15–19。编号为空才使用名称，兼容前端的八种旧译名。未知的生效编号或名称返回错误。
-- `ScanRange.extra_adv` 的首尾都纳入生成。归档 ID 示例的 `max_advances` 为排他帧数，换算为本接口时减一。`offset` 仅影响 RNG。筛选与取消在生成期间执行，候选按 Adv 排序。`StaticRow.matched_groups` 与 `matching_groups` 使用内联小容器 `MatchedGroups`（不超过 4 组时不分配堆内存，超出后自动转为堆上存储）；只需要帧键时可调用 `generate_static_keys` 跳过完整行构造与未用到的抽取/能力值计算。`reverse_lookup` 使用指定的等级、努力值和面板，并按版本展开玫瑰公园同组。
+- `ScanRange.extra_adv` 的首尾都纳入生成。归档 ID 示例的 `max_advances` 为排他帧数，换算为本接口时减一。`offset` 仅影响 RNG。筛选与取消在生成期间执行，候选按 Adv 排序。`StaticRow.matched_groups` 与 `matching_groups` 使用内联小容器 `MatchedGroups`（不超过 4 组时不分配堆内存，超出后自动转为堆上存储）；只需要帧键时可调用 `generate_static_keys` 跳过完整行构造与未用到的抽取/能力值计算；手动查询可通过 `generate_static_prefiltered` 与 `StaticPrefilter` 在早期按闪光类别和精确 PID 预筛。`reverse_lookup` 使用指定的等级、努力值和面板，并按版本展开玫瑰公园同组。
 - `generate_ids` 支持精确筛选，返回含前导零的六位展示文本。自动取名用 `generate_numeric_ids` 获取全量数值行，两个入口共用原始 ID 为零时的帧内重抽规则。
 - 性格与个性使用从零开始的索引。面板、种族值和 IV 数组均按 HP / 攻击 / 防御 / 特攻 / 特防 / 速度。个性词条按游戏的 HP / 攻击 / 防御 / 速度 / 特攻 / 特防 扫描顺序编号。
 - Delay 的候选为非负整数帧，同轮重复候选先去重。加权模式把每轮权重均分给候选，使用有理数保留同权判断和半帧舍入。
