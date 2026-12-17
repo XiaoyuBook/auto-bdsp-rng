@@ -173,6 +173,169 @@ fn spec03_noisy_windows_match_every_state_bit() {
 }
 
 #[test]
+fn spec03_and_25_parallel_noisy_match_matches_serial_property() {
+    // 固定种子生成 256 组随机与边界构造用例，覆盖小于块大小、块大小整数倍、多块、
+    // 跨块平局、跨块零跳过与 min_adv / 溢出边界。
+    let mut rng = Xorshift128::new(SeedState32([
+        0x1234_5678,
+        0x9abc_def0,
+        0x2468_ace0,
+        0x1357_9bdf,
+    ]));
+    let chunk = NOISY_MATCH_CHUNK;
+    let start_counts = [
+        0usize,
+        1,
+        chunk - 1,
+        chunk,
+        chunk + 1,
+        chunk * 2,
+        chunk * 2 + 137,
+        chunk * 3,
+        chunk * 3 + 521,
+    ];
+
+    for case in 0..256usize {
+        let pattern_len = 6 + (rng.next_u32() as usize % 19);
+        let mut pattern = vec![false; pattern_len];
+        pattern[0] = true;
+        pattern[pattern_len - 1] = true;
+        for slot in &mut pattern[1..pattern_len - 1] {
+            *slot = rng.next_u32() % 5 == 0;
+        }
+        let possible_len = pattern_len * 4 / 3;
+        let starts = start_counts[case % start_counts.len()];
+        let extra = possible_len + (rng.next_u32() as usize % 32);
+        let window = starts.saturating_add(extra).max(pattern_len);
+
+        let mut stream = Vec::with_capacity(window);
+        // 低密度眨眼，避免随机流里到处都是零跳过，从而有效覆盖跨块平局与非零最优。
+        for _ in 0..window {
+            stream.push(rng.next_u32() % 16 == 0);
+        }
+
+        // 在多块场景下定向注入跨块平局（非零跳过）或跨块零跳过，检验归约字典序 (skipped, i)。
+        if starts > chunk + possible_len {
+            let mode = case % 4;
+            if mode == 0 || mode == 1 {
+                // 在第 0 块与第 1 块注入完全相同的匹配（mode 0 零跳过，mode 1 插入 1 个噪声帧）。
+                let noise = mode;
+                let pos0 = 17 + (rng.next_u32() as usize % (chunk / 2));
+                let pos1 =
+                    chunk + 23 + (rng.next_u32() as usize % (starts - chunk - possible_len).max(1));
+                for pos in [pos0, pos1] {
+                    if pos + pattern_len + noise <= window {
+                        stream[pos] = pattern[0];
+                        for n in 0..noise {
+                            stream[pos + 1 + n] = !pattern[1];
+                        }
+                        stream[pos + 1 + noise..pos + pattern_len + noise]
+                            .copy_from_slice(&pattern[1..]);
+                    }
+                }
+            } else if mode == 2 && starts > chunk * 2 + possible_len {
+                // 仅在靠后块注入零跳过，检验原子早停不误伤更早块。
+                let pos2 = chunk * 2 + 11;
+                if pos2 + pattern_len <= window {
+                    stream[pos2..pos2 + pattern_len].copy_from_slice(&pattern);
+                }
+            }
+        }
+
+        let start = match case % 8 {
+            7 => u64::MAX - window as u64 + 1,
+            _ => u64::from(rng.next_u32() % 10_000),
+        };
+        let min_adv = match case % 5 {
+            0 => None,
+            1 => Some(start),
+            2 => Some(start.saturating_add((chunk / 2) as u64)),
+            3 => Some(start.saturating_add((starts / 2) as u64)),
+            _ => Some(start.saturating_add(window as u64)),
+        };
+
+        let expected = reference_match(&stream, &pattern, starts, start, min_adv);
+        let actual = noisy_match(&stream, &pattern, starts, start, min_adv);
+        assert_eq!(
+            actual, expected,
+            "case={case} starts={starts} window={window} pattern_len={pattern_len} start={start} min_adv={min_adv:?}"
+        );
+    }
+
+    // 端到端检验 20 眨观测在多块窗口、不同提示与 min_adv 下与串行参照逐字段一致。
+    let (golden_seed, golden_obs) = golden();
+    for (case, &(window_len, shift, hint_offset, min_offset)) in [
+        (chunk as u64 - 17, 120u64, Some(500u64), Some(0u64)),
+        (chunk as u64, 5_000, None, Some(100)),
+        (chunk as u64 * 2, 12_000, Some(12_000), Some(0)),
+        (chunk as u64 * 3 + 333, 20_000, Some(1_000), Some(5_000)),
+        (chunk as u64 * 3 + 777, 0, Some(22_000), None),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut s = Xorshift128::new(golden_seed);
+        s.rewind(shift);
+        let seed = s.state();
+        let start = u64::from((case as u32) * 37);
+        let min_adv = min_offset.map(|off| start + off);
+        let expected = reference_window(seed, &golden_obs, start, window_len, min_adv);
+        let actual = reidentify_noisy_window(seed, &golden_obs, start, window_len, min_adv);
+        assert_eq!(actual, expected, "e2e case={case}");
+        assert_eq!(
+            actual.map(|r| r.measured_at_sec.to_bits()),
+            expected.map(|r| r.measured_at_sec.to_bits())
+        );
+
+        let max_adv = start + window_len;
+        let actual_limit = reidentify_with_limit(
+            seed,
+            &golden_obs,
+            hint_offset.map(|h| start + h),
+            ReidentifyMode::OnePokemonNpc,
+            start,
+            max_adv,
+        );
+        let gaps = observation_gaps(&golden_obs, 20).unwrap();
+        let span = (gaps.iter().sum::<u64>() + 1) * 4 / 3;
+        let full_start = start.saturating_sub(span);
+        let expected_full = reference_window(
+            seed,
+            &golden_obs,
+            full_start,
+            max_adv - full_start,
+            Some(start),
+        );
+        if let Some(hint) = hint_offset.map(|h| start + h) {
+            let h_start = hint.saturating_sub(10_000).max(start);
+            let h_end = hint.saturating_add(20_000).min(max_adv + 1);
+            let w_start = h_start.saturating_sub(span);
+            let expected_hint = if h_start < h_end && (h_start..h_end) != (start..max_adv + 1) {
+                reference_window(
+                    seed,
+                    &golden_obs,
+                    w_start,
+                    h_end - 1 - w_start,
+                    Some(h_start),
+                )
+            } else {
+                None
+            };
+            assert_eq!(
+                actual_limit,
+                expected_hint.or(expected_full),
+                "reidentify_with_limit case={case}"
+            );
+        } else {
+            assert_eq!(
+                actual_limit, expected_full,
+                "reidentify_with_limit case={case}"
+            );
+        }
+    }
+}
+
+#[test]
 #[ignore = "Release 噪声校正配对基准"]
 fn bench_noisy_windows() {
     let (seed, obs) = golden();

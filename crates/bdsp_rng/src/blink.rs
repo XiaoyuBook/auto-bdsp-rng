@@ -2,9 +2,11 @@
 
 use crate::munchlax::MunchlaxAdvanceCounter;
 use crate::prng::{SeedState32, SymbolicXorshift, Xorshift128, unpack};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 主角观测量化和 Timeline 的周期，单位为秒。
 pub const PLAYER_PERIOD_SEC: f64 = 1.017;
@@ -469,7 +471,9 @@ fn reidentify_noisy_window(
     Some(located(seed, advances, observation))
 }
 
-fn noisy_match(
+const NOISY_MATCH_CHUNK: usize = 8_192;
+
+fn noisy_match_serial(
     stream: &[bool],
     pattern: &[bool],
     starts: usize,
@@ -479,6 +483,7 @@ fn noisy_match(
     let window = stream.len();
     let pattern_len = pattern.len();
     let possible_len = pattern_len * 4 / 3;
+    let lower = min_adv.unwrap_or(start);
     let mut best: Option<(usize, usize)> = None;
     for i in 0..starts {
         // SPEC-03/25：首项必为眨眼。共用首次眨眼的起点贪心结束位置相同，最右起点
@@ -494,7 +499,7 @@ fn noisy_match(
                 matched += 1;
                 if matched == pattern_len {
                     let skipped = consumed - pattern_len;
-                    if start.checked_add((i + consumed) as u64)? >= min_adv.unwrap_or(start)
+                    if start.checked_add((i + consumed) as u64)? >= lower
                         && best.is_none_or(|(old, _)| skipped < old)
                     {
                         best = Some((skipped, i + consumed));
@@ -511,6 +516,146 @@ fn noisy_match(
         }
     }
     best
+}
+
+fn noisy_match_block(
+    stream: &[bool],
+    pattern: &[bool],
+    starts: usize,
+    start: u64,
+    lower: u64,
+    block_start: usize,
+    block_end: usize,
+    // 严格上界：本块只需寻找 skipped < strict_limit 的解（来自首块或本块内更早起点）。
+    mut strict_limit: usize,
+    shared: Option<(usize, &AtomicUsize, &AtomicUsize)>,
+) -> Option<(usize, usize, usize)> {
+    let window = stream.len();
+    let pattern_len = pattern.len();
+    let possible_len = pattern_len * 4 / 3;
+    let mut best: Option<(usize, usize, usize)> = None;
+    let mut global_cap = shared
+        .map(|(_, best_skipped, _)| best_skipped.load(Ordering::Relaxed))
+        .unwrap_or(usize::MAX);
+    for i in block_start..block_end {
+        if let Some((block_idx, best_skipped, zero_block)) = shared
+            && (i & 255) == 0
+        {
+            if block_idx >= zero_block.load(Ordering::Relaxed) {
+                return None;
+            }
+            global_cap = best_skipped.load(Ordering::Relaxed);
+        }
+        // SPEC-03/25：首项必为眨眼。共用首次眨眼的起点贪心结束位置相同，最右起点
+        // 跳过最少且能容纳最长后缀。首眨可能在合法起点区间外，仍须试最后一个起点。
+        if !stream[i] && i + 1 < starts {
+            continue;
+        }
+        // 严格上界来自更小起点（平局必败）；全局上界可能来自更靠后块（平局需保留供归约）。
+        let prune_at = strict_limit.min(global_cap.saturating_add(1));
+        let mut consumed = 0;
+        let mut matched = 0;
+        for &next in &stream[i..][..possible_len.min(window - i)] {
+            consumed += 1;
+            if next == pattern[matched] {
+                matched += 1;
+                if matched == pattern_len {
+                    let skipped = consumed - pattern_len;
+                    if start + (i + consumed) as u64 >= lower && skipped < strict_limit {
+                        best = Some((skipped, i, i + consumed));
+                        strict_limit = skipped;
+                        if let Some((_, best_skipped, _)) = shared {
+                            best_skipped.fetch_min(skipped, Ordering::Relaxed);
+                        }
+                    }
+                    break;
+                }
+            }
+            if consumed - matched >= prune_at {
+                break;
+            }
+        }
+        if strict_limit == 0 {
+            if let Some((block_idx, _, zero_block)) = shared {
+                zero_block.fetch_min(block_idx, Ordering::Relaxed);
+            }
+            break;
+        }
+    }
+    best
+}
+
+fn noisy_match(
+    stream: &[bool],
+    pattern: &[bool],
+    starts: usize,
+    start: u64,
+    min_adv: Option<u64>,
+) -> Option<(usize, usize)> {
+    let window = stream.len();
+    // 窗口未超过单块或 start + window 可能溢出 u64::MAX 时退回串行，保持溢出提前返回 None 的语义。
+    if starts <= NOISY_MATCH_CHUNK || start.checked_add(window as u64).is_none() {
+        return noisy_match_serial(stream, pattern, starts, start, min_adv);
+    }
+    let lower = min_adv.unwrap_or(start);
+    // 先在主线程扫描首块：早命中跳过零帧可直接返回，非零早命中也能立刻提供剪枝上界。
+    let first = noisy_match_block(
+        stream,
+        pattern,
+        starts,
+        start,
+        lower,
+        0,
+        NOISY_MATCH_CHUNK,
+        usize::MAX,
+        None,
+    );
+    if let Some((0, _, end)) = first {
+        return Some((0, end));
+    }
+    let first_limit = first.map_or(usize::MAX, |(skipped, _, _)| skipped);
+    let chunks = starts.div_ceil(NOISY_MATCH_CHUNK);
+    // 共享已发现的最小跳过数与零跳过最小块号，加速后续块剪枝并跳过更靠后的块。
+    let best_skipped = AtomicUsize::new(first_limit);
+    let zero_block = AtomicUsize::new(usize::MAX);
+    // SPEC-03/25: 并行只改变求解顺序，结果按 (跳过数, 起点) 字典序与串行一致。
+    let rest = (1..chunks)
+        .into_par_iter()
+        .map(|block_idx| {
+            if block_idx >= zero_block.load(Ordering::Relaxed) {
+                return None;
+            }
+            let block_start = block_idx * NOISY_MATCH_CHUNK;
+            let block_end = (block_start + NOISY_MATCH_CHUNK).min(starts);
+            noisy_match_block(
+                stream,
+                pattern,
+                starts,
+                start,
+                lower,
+                block_start,
+                block_end,
+                first_limit,
+                Some((block_idx, &best_skipped, &zero_block)),
+            )
+        })
+        .reduce(
+            || None,
+            |a, b| match (a, b) {
+                (Some(x), Some(y)) => Some(if (x.0, x.1) <= (y.0, y.1) { x } else { y }),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            },
+        );
+    match (first, rest) {
+        (Some(x), Some(y)) => Some(if (x.0, x.1) <= (y.0, y.1) {
+            (x.0, x.2)
+        } else {
+            (y.0, y.2)
+        }),
+        (Some(x), None) | (None, Some(x)) => Some((x.0, x.2)),
+        (None, None) => None,
+    }
 }
 
 #[cfg(test)]
