@@ -1064,3 +1064,48 @@ fn prop_lazy_candidate_columns_match_legacy_serialization_and_lookup() {
         }
     }
 }
+
+#[test]
+fn spec09_merge_sorted_by_adv_matches_stable_sort_with_ties() {
+    use super::super::search::merge_sorted_by_adv;
+    use bdsp_rng::Xorshift128;
+
+    let mut rng = Xorshift128::new(SeedPair64(0x1357_2468_9ace_bdf0, 0x2468_1357_feca_db90));
+    // 固定边界用例：空表、单元素、全同 Adv、交错同 Adv。
+    let fixed: Vec<(Vec<(u64, u8, u32)>, Vec<(u64, u8, u32)>)> = vec![
+        (vec![], vec![]),
+        (vec![(0, 0, 1)], vec![]),
+        (vec![], vec![(0, 1, 2)]),
+        (
+            vec![(5, 0, 1), (5, 0, 2), (10, 0, 3)],
+            vec![(5, 1, 4), (5, 1, 5), (10, 1, 6)],
+        ),
+    ];
+    let mut cases = fixed;
+    for _ in 0..200 {
+        let len_a = (rng.next_u32() % 64) as usize;
+        let len_b = (rng.next_u32() % 64) as usize;
+        let mut a = Vec::with_capacity(len_a);
+        let mut b = Vec::with_capacity(len_b);
+        let mut adv_a = 0u64;
+        for i in 0..len_a {
+            // 高概率产生相同 Adv，充分验证稳定次序。
+            adv_a += u64::from(rng.next_u32() % 3);
+            a.push((adv_a, 0u8, i as u32));
+        }
+        let mut adv_b = 0u64;
+        for i in 0..len_b {
+            adv_b += u64::from(rng.next_u32() % 3);
+            b.push((adv_b, 1u8, i as u32));
+        }
+        cases.push((a, b));
+    }
+
+    for (primary, secondary) in cases {
+        let mut expected = primary.clone();
+        expected.extend(secondary.iter().copied());
+        expected.sort_by_key(|&(adv, _, _)| adv);
+        let actual = merge_sorted_by_adv(primary, secondary, |&(adv, _, _)| adv);
+        assert_eq!(actual, expected);
+    }
+}

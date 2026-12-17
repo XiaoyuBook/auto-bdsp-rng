@@ -106,6 +106,7 @@ impl HuntRound<'_, '_, '_> {
             .map(|(selection, view)| (selection, view.reachable_count))
     }
 
+    /// 扫描单块 `[from, through]` 闭区间内的全部命中行；双队首时按 Adv 升序线性归并。
     fn scan_search_chunk(
         &self,
         position: &Position,
@@ -120,25 +121,25 @@ impl HuntRound<'_, '_, '_> {
             extra_adv: through - from,
             offset: 0,
         };
-        let target = self.frozen.target.as_ref().expect("目标已验证");
-        let mut chunk = Vec::new();
-        for (lead, filters) in &batch.leads {
-            let rows =
-                generate_static(&self.request(position.seed, range, *lead), filters, None)
-                    .map_err(|error| WorkflowFailure::script(format!("定点搜索失败：{error:?}")))?;
-            for mut row in rows {
-                let mut groups = std::mem::take(&mut row.matched_groups);
-                groups.retain(|&i| matches_extra(&target.groups[i], &row));
-                row.matched_groups = groups;
-                if !row.matched_groups.is_empty() {
-                    chunk.push((row, *lead));
+        // SPEC-09: 各队首扫描结果各自按 Adv 升序；单队首直接返回，双队首线性归并，
+        // 同 Adv 时保持主表（batch.leads[0]）在前。
+        match batch.leads.as_slice() {
+            [] => Ok(Vec::new()),
+            [(lead, filters)] => self.scan_lead_chunk(position.seed, range, *lead, filters),
+            [(first_lead, first_filters), rest @ ..] => {
+                let mut chunk = self.scan_lead_chunk(
+                    position.seed,
+                    range,
+                    *first_lead,
+                    first_filters,
+                )?;
+                for (lead, filters) in rest {
+                    let secondary = self.scan_lead_chunk(position.seed, range, *lead, filters)?;
+                    chunk = merge_sorted_by_adv(chunk, secondary, |(row, _)| row.advances);
                 }
+                Ok(chunk)
             }
         }
-        if batch.leads.len() > 1 {
-            chunk.sort_by_key(|(row, _)| row.advances);
-        }
-        Ok(chunk)
     }
 
     pub(super) fn begin_search_snapshot(&mut self) {
@@ -519,10 +520,61 @@ impl HuntRound<'_, '_, '_> {
         });
         Ok((None, result))
     }
+
+    fn scan_lead_chunk(
+        &self,
+        seed: SeedPair64,
+        range: ScanRange,
+        lead: Lead,
+        filters: &[RngFilter],
+    ) -> Result<Vec<(StaticRow, Lead)>, WorkflowFailure> {
+        let target = self.frozen.target.as_ref().expect("目标已验证");
+        let rows = generate_static(&self.request(seed, range, lead), filters, None)
+            .map_err(|error| WorkflowFailure::script(format!("定点搜索失败：{error:?}")))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            let mut groups = std::mem::take(&mut row.matched_groups);
+            groups.retain(|&i| matches_extra(&target.groups[i], &row));
+            row.matched_groups = groups;
+            if !row.matched_groups.is_empty() {
+                out.push((row, lead));
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
 mod reference;
+
+/// 将两段各自按 Adv 升序排列的序列线性归并；同 Adv 时主表行优先，
+/// 与两表拼接后按 Adv 稳定排序的结果逐项一致。
+pub(super) fn merge_sorted_by_adv<T>(
+    primary: Vec<T>,
+    secondary: Vec<T>,
+    adv: impl Fn(&T) -> u64,
+) -> Vec<T> {
+    if secondary.is_empty() {
+        return primary;
+    }
+    if primary.is_empty() {
+        return secondary;
+    }
+    let mut merged = Vec::with_capacity(primary.len() + secondary.len());
+    let mut left = primary.into_iter().peekable();
+    let mut right = secondary.into_iter().peekable();
+    while let (Some(l), Some(r)) = (left.peek(), right.peek()) {
+        // SPEC-09：同 Adv 时主表（batch.leads[0]）必须排在副表之前，与稳定排序一致。
+        if adv(l) <= adv(r) {
+            merged.push(left.next().unwrap());
+        } else {
+            merged.push(right.next().unwrap());
+        }
+    }
+    merged.extend(left);
+    merged.extend(right);
+    merged
+}
 
 /// 按展示顺序写入紧凑候选列，不提前格式化字符串，并在每行写入后释放其 `matched_groups`。
 pub(super) fn build_candidate_columns(
