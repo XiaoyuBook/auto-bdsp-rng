@@ -23,4 +23,5 @@
 | [RELEASE_PROFILE_LTO.md](RELEASE_PROFILE_LTO.md) | 12-16 Release 链接期优化评估，结论为不启用 |
 | [NCC_FFT_PERF.md](NCC_FFT_PERF.md) | 12-17 NCC 精确 FFT 点积与模板频谱缓存 |
 | [PERF_ROUND2_1217.md](PERF_ROUND2_1217.md) | 12-17 第二轮性能优化（MJPG 直接解码、实数打包 FFT、密集候选分块建列） |
+| [PERF_ROUND3_1217.md](PERF_ROUND3_1217.md) | 12-17 第三轮性能优化（20 眨并行、预览按档位编码、MJPG 按需解码） |
 | [RUST_TAURI_OVERNIGHT_PROMPT.md](RUST_TAURI_OVERNIGHT_PROMPT.md) | Tauri 迁移早期的夜间开发指令 |
