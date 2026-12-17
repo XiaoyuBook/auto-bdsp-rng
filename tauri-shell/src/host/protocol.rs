@@ -271,11 +271,11 @@ impl ProtocolState {
             // 与启停使用同一短锁，旧代请求不能唤醒新代的编码器。
             let capture = self.capture.lock().map_err(|_| ProtocolError::Internal)?;
             self.require_live(generation)?;
-            let raw = self
+            let meta = self
                 .hub
-                .latest(generation)
+                .latest_meta(generation)
                 .map_err(|_| ProtocolError::Expired)?;
-            if after == Some(raw.frame_seq) {
+            if after == Some(meta.frame_seq) {
                 return Ok(Response::builder()
                     .status(StatusCode::NO_CONTENT)
                     .header(header::CACHE_CONTROL, "no-store")
@@ -286,7 +286,7 @@ impl ProtocolState {
             LIVE_SUBSCRIPTIONS.set(LIVE_SUBSCRIPTIONS.get() + 1);
             (
                 capture.subscribe_preview_with_max_edge(max_edge),
-                raw.frame_seq,
+                meta.frame_seq,
             )
         };
         // 其他窗口可能已取得同帧，也可能正在编码。请求只等待一份共享结果。

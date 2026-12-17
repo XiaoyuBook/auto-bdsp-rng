@@ -15,7 +15,7 @@ use std::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 
 use crate::{
-    CaptureCancellation, CaptureSource, CapturedFrame, FrameHub, FrameKey, PinnedFrames,
+    CaptureCancellation, CaptureSource, CapturedFrame, FrameHub, FrameKey, FrameMeta, PinnedFrames,
     PixelFormat, PublishHook, RawFrame, VideoError,
     pixels::{
         Captured, DEFAULT_PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE_TIERS, PendingJpeg, PreviewBuffer,
@@ -585,6 +585,44 @@ impl LatestFrameHub {
         }
     }
 
+    /// 内部测试辅助：发布一帧待按需解码的 MJPG，并可附带解码计数器。
+    #[doc(hidden)]
+    pub fn publish_pending_jpeg_for_test(
+        &self,
+        generation: u64,
+        seq: u64,
+        width: u32,
+        height: u32,
+        jpeg: Arc<[u8]>,
+        decode_counter: Option<Arc<AtomicU64>>,
+    ) -> Result<(), VideoError> {
+        let mut pending = PendingJpeg::new(
+            "test-mjpg",
+            seq,
+            generation,
+            crate::monotonic_ms(),
+            width,
+            height,
+            jpeg,
+        );
+        pending.decode_counter = decode_counter;
+        self.publish_pending(Arc::new(pending))
+    }
+
+    /// 内部测试辅助：编码一张最小有效 RGB8 JPEG，供跨包 MJPG 按需解码回归使用。
+    #[doc(hidden)]
+    pub fn encode_test_jpeg(width: u32, height: u32, seed: u8) -> Arc<[u8]> {
+        use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
+        let rgb: Vec<u8> = (0..(width as usize * height as usize * 3))
+            .map(|i| seed.wrapping_add((i % 251) as u8))
+            .collect();
+        let mut out = Vec::new();
+        JpegEncoder::new_with_quality(&mut out, 80)
+            .encode(&rgb, width, height, ExtendedColorType::Rgb8)
+            .unwrap();
+        Arc::from(out)
+    }
+
     /// 发布尚未解码的 MJPG 帧：当前代存在发布钩子时立即解码走常规发布；否则挂入 `pending` 按需解码。
     pub(crate) fn publish_pending(&self, pending: Arc<PendingJpeg>) -> Result<(), VideoError> {
         let received = *pending.received.get_or_init(Instant::now);
@@ -637,6 +675,72 @@ impl LatestFrameHub {
             }
         }
     }
+    fn latest_at(&self, generation: u64, now: Instant) -> Result<Arc<RawFrame>, VideoError> {
+        let state = self.snapshot.load();
+        if state.generation != generation {
+            return Err(VideoError::FrameExpired);
+        }
+        // SPEC-06: 后端已明确进入硬故障时直接返回故障，避免无意义的延迟解码。
+        if let Phase::Failed(error) = &state.phase {
+            return Err(error.clone());
+        }
+        let state = self.ensure_materialized(generation, now, true, true);
+        if state.generation != generation {
+            return Err(VideoError::FrameExpired);
+        }
+        // SPEC-06: 采集卡掉线或窗口关闭后不能把缓存帧交给实时流程，避免误以为只是取帧超时。
+        if let Some(error) = self.hard_fault_for(&state, now) {
+            return Err(error);
+        }
+        state.current.clone().ok_or(VideoError::NoFrames)
+    }
+
+    pub(crate) fn latest_meta_at(
+        &self,
+        generation: u64,
+        now: Instant,
+    ) -> Result<FrameMeta, VideoError> {
+        let state = self.snapshot.load();
+        if state.generation != generation {
+            return Err(VideoError::FrameExpired);
+        }
+        // SPEC-06: 后端已明确进入硬故障时直接返回故障，避免无意义的延迟解码。
+        if let Phase::Failed(error) = &state.phase {
+            return Err(error.clone());
+        }
+        // SPEC-06: 仅执行与 status_at 相同的 250ms 节流存活探查，避免每 16ms 轮询都强制解码 MJPG。
+        let state = self.ensure_materialized(generation, now, false, true);
+        if state.generation != generation {
+            return Err(VideoError::FrameExpired);
+        }
+        if let Some(error) = self.hard_fault_for(&state, now) {
+            return Err(error);
+        }
+        // 损坏的 pending 可能在尚未解码时先被公告、随后物化失败被丢弃；`/live` 仍按实际编码成功的帧返回。
+        if let Some(pending) = state.pending.as_ref()
+            && state
+                .current
+                .as_ref()
+                .is_none_or(|cur| pending.frame_seq > cur.frame_seq)
+            && !matches!(pending.decoded.get(), Some(None))
+        {
+            return Ok(FrameMeta {
+                key: FrameKey {
+                    video_generation: pending.video_generation,
+                    frame_id: pending.frame_id,
+                },
+                frame_seq: pending.frame_seq,
+                captured_at_ms: pending.captured_at_ms,
+                width: pending.width,
+                height: pending.height,
+            });
+        }
+        state
+            .current
+            .as_deref()
+            .map(FrameMeta::of)
+            .ok_or(VideoError::NoFrames)
+    }
 }
 
 impl FrameHub for LatestFrameHub {
@@ -666,24 +770,11 @@ impl FrameHub for LatestFrameHub {
     }
 
     fn latest(&self, generation: u64) -> Result<Arc<RawFrame>, VideoError> {
-        let state = self.snapshot.load();
-        if state.generation != generation {
-            return Err(VideoError::FrameExpired);
-        }
-        // SPEC-06: 后端已明确进入硬故障时直接返回故障，避免无意义的延迟解码。
-        if let Phase::Failed(error) = &state.phase {
-            return Err(error.clone());
-        }
-        let now = Instant::now();
-        let state = self.ensure_materialized(generation, now, true, true);
-        if state.generation != generation {
-            return Err(VideoError::FrameExpired);
-        }
-        // SPEC-06: 采集卡掉线或窗口关闭后不能把缓存帧交给实时流程，避免误以为只是取帧超时。
-        if let Some(error) = self.hard_fault_for(&state, now) {
-            return Err(error);
-        }
-        state.current.clone().ok_or(VideoError::NoFrames)
+        self.latest_at(generation, Instant::now())
+    }
+
+    fn latest_meta(&self, generation: u64) -> Result<FrameMeta, VideoError> {
+        self.latest_meta_at(generation, Instant::now())
     }
 
     fn hard_fault(&self, expected_gen: u64) -> Option<VideoError> {
@@ -1778,6 +1869,136 @@ mod tests {
     }
 
     #[test]
+    fn latest_meta_matches_latest_on_valid_frames_and_throttles_like_status() {
+        let jpeg_a = encode_test_jpeg(16, 12, 5);
+        let jpeg_b = encode_test_jpeg(24, 16, 19);
+        let raw_of = |seq: u64, generation: u64, at_ms: u64, w: u32, h: u32| {
+            Arc::new(RawFrame {
+                source_id: "raw".into(),
+                frame_id: seq,
+                frame_seq: seq,
+                video_generation: generation,
+                captured_at_ms: at_ms,
+                width: w,
+                height: h,
+                pixel_format: crate::PixelFormat::Rgba8,
+                planes: vec![crate::PlaneLayout {
+                    offset: 0,
+                    stride: w as usize * 4,
+                }],
+                bytes: Arc::new(vec![seq as u8; w as usize * h as usize * 4]),
+            })
+        };
+
+        for seed in 1_u64..=12 {
+            let mut rng = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mut next_u64 = || {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                rng
+            };
+
+            let meta_hub = LatestFrameHub::new(NonZeroUsize::MIN);
+            let eager_hub = LatestFrameHub::new(NonZeroUsize::MIN);
+            let status_hub = LatestFrameHub::new(NonZeroUsize::MIN);
+            let meta_decodes = Arc::new(AtomicU64::new(0));
+            let eager_decodes = Arc::new(AtomicU64::new(0));
+            let status_decodes = Arc::new(AtomicU64::new(0));
+
+            let mut now = Instant::now();
+            let mut generation = 1_u64;
+            let mut seq = 0_u64;
+            let mut at_ms = 1_000_u64;
+            for hub in [&meta_hub, &eager_hub, &status_hub] {
+                hub.set_phase(generation, Phase::Active(Duration::from_secs(1)), now);
+            }
+
+            for step in 0..80 {
+                let dt_ms = [0_u64, 16, 33, 120, 260, 1_100, 5_100][(next_u64() as usize) % 7];
+                now += Duration::from_millis(dt_ms);
+                at_ms += dt_ms;
+
+                match (next_u64() as usize) % 10 {
+                    // 发布有效 raw 帧
+                    0..=2 => {
+                        seq += 1;
+                        let (w, h) = if step % 2 == 0 { (16, 12) } else { (24, 16) };
+                        let frame = raw_of(seq, generation, at_ms, w, h);
+                        let _ = meta_hub.publish_raw_at(frame.clone(), now);
+                        let _ = eager_hub.publish_raw_at(frame.clone(), now);
+                        let _ = status_hub.publish_raw_at(frame, now);
+                    }
+                    // 发布有效 pending MJPG 帧
+                    3..=6 => {
+                        seq += 1;
+                        let (w, h, bytes) = if step % 2 == 0 {
+                            (16, 12, jpeg_a.clone())
+                        } else {
+                            (24, 16, jpeg_b.clone())
+                        };
+                        let make = |counter: &Arc<AtomicU64>| {
+                            let mut p = PendingJpeg::new(
+                                "mjpg",
+                                seq,
+                                generation,
+                                at_ms,
+                                w,
+                                h,
+                                bytes.clone(),
+                            );
+                            let _ = p.received.set(now);
+                            p.decode_counter = Some(counter.clone());
+                            Arc::new(p)
+                        };
+                        let _ = meta_hub.publish_pending(make(&meta_decodes));
+                        let _ = eager_hub.publish_pending(make(&eager_decodes));
+                        let _ = status_hub.publish_pending(make(&status_decodes));
+                    }
+                    // 换代并重新激活
+                    7 => {
+                        generation = meta_hub.advance_generation();
+                        assert_eq!(eager_hub.advance_generation(), generation);
+                        assert_eq!(status_hub.advance_generation(), generation);
+                        seq = 0;
+                        for hub in [&meta_hub, &eager_hub, &status_hub] {
+                            hub.set_phase(generation, Phase::Active(Duration::from_secs(1)), now);
+                        }
+                    }
+                    // 置 Failed
+                    8 => {
+                        for hub in [&meta_hub, &eager_hub, &status_hub] {
+                            hub.set_phase(generation, Phase::Failed(VideoError::SourceLost), now);
+                        }
+                    }
+                    // 仅推进时间不发布
+                    _ => {}
+                }
+
+                // 同时验证当前代与旧代的查询结果完全一致。
+                for query_gen in [generation, generation.saturating_sub(1)] {
+                    let meta_res = meta_hub.latest_meta_at(query_gen, now);
+                    let eager_res = eager_hub
+                        .latest_at(query_gen, now)
+                        .map(|frame| FrameMeta::of(&frame));
+                    let _ = status_hub.status_at(query_gen, now);
+                    assert_eq!(
+                        meta_res, eager_res,
+                        "seed={seed} step={step} query_gen={query_gen} latest_meta 与 latest 不一致"
+                    );
+                }
+            }
+
+            assert!(
+                meta_decodes.load(Ordering::Relaxed) <= status_decodes.load(Ordering::Relaxed),
+                "seed={seed} latest_meta 解码次数 ({}) 超过 status ({})",
+                meta_decodes.load(Ordering::Relaxed),
+                status_decodes.load(Ordering::Relaxed),
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "30/60 FPS 合成 1080p MJPG 按需解码基准，请以 --release --ignored --nocapture 运行"]
     fn bench_mjpg_demand() {
         #[cfg(windows)]
@@ -1870,7 +2091,13 @@ mod tests {
         };
         let duration = Duration::from_secs(2);
         for fps in [30_u32, 60] {
-            for mode in ["no_reader", "preview_30fps", "with_hook"] {
+            for mode in [
+                "no_reader",
+                "status_poll_16ms",
+                "latest_poll_16ms",
+                "preview_30fps",
+                "with_hook",
+            ] {
                 let mut capture = VideoCapture::new(NonZeroUsize::new(2).unwrap(), 30, 80).unwrap();
                 let hub = capture.hub();
                 let generation = hub.generation();
@@ -1901,11 +2128,26 @@ mod tests {
                 let (cpu_before, _, _) = process_metrics();
                 let started = Instant::now();
                 capture.start(source, 5_000).unwrap();
+                let poll_step = match mode {
+                    "status_poll_16ms" | "latest_poll_16ms" => Duration::from_millis(16),
+                    _ => Duration::from_millis(50),
+                };
                 while started.elapsed() < duration {
-                    if mode == "no_reader" {
-                        let _ = hub.status(generation);
+                    match mode {
+                        "no_reader" => {
+                            let _ = hub.status(generation);
+                        }
+                        "status_poll_16ms" => {
+                            let _ = hub.latest_meta(generation);
+                            let _ = hub.status(generation);
+                        }
+                        "latest_poll_16ms" => {
+                            let _ = hub.latest(generation);
+                            let _ = hub.status(generation);
+                        }
+                        _ => {}
                     }
-                    thread::sleep(Duration::from_millis(50));
+                    thread::sleep(poll_step);
                 }
                 let elapsed = started.elapsed().as_secs_f64();
                 let decodes = counter.load(Ordering::Relaxed);

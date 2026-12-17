@@ -1,4 +1,3 @@
-#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -26,12 +25,10 @@ pub(crate) struct PendingJpeg {
     pub(crate) data: Arc<[u8]>,
     pub(crate) received: OnceLock<Instant>,
     pub(crate) decoded: OnceLock<Option<Arc<RawFrame>>>,
-    #[cfg(test)]
     pub(crate) decode_counter: Option<Arc<AtomicU64>>,
 }
 
 impl PendingJpeg {
-    #[cfg(any(windows, test))]
     pub(crate) fn new(
         source_id: &str,
         seq: u64,
@@ -52,7 +49,6 @@ impl PendingJpeg {
             data,
             received: OnceLock::new(),
             decoded: OnceLock::new(),
-            #[cfg(test)]
             decode_counter: None,
         }
     }
@@ -70,7 +66,6 @@ impl PendingJpeg {
             data: self.data.clone(),
             received: OnceLock::new(),
             decoded: OnceLock::new(),
-            #[cfg(test)]
             decode_counter: self.decode_counter.clone(),
         }
     }
@@ -87,7 +82,6 @@ impl PendingJpeg {
     ) -> Option<Arc<RawFrame>> {
         self.decoded
             .get_or_init(|| {
-                #[cfg(test)]
                 if let Some(counter) = &self.decode_counter {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }

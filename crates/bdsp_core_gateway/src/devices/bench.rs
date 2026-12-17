@@ -201,6 +201,45 @@ fn frame(generation: u64, seq: u64) -> Arc<RawFrame> {
 }
 
 #[test]
+fn sync_devices_does_not_force_decode_every_pending_mjpg_frame() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = GatewayOptions::new(dir.path(), dir.path());
+    options.live_preview = true;
+    options.ocr = Some(Arc::new(vision_ops::ocr::MockOcrEngine::fixed("", 1.0)));
+    let gateway = CoreGateway::new(options).unwrap();
+    let transition = gateway.devices.transition.lock().unwrap();
+    let generation = gateway.frames.generation();
+    gateway.set_opening_video_for_test(None);
+
+    let jpeg = video_hub::LatestFrameHub::encode_test_jpeg(64, 48, 7);
+    let counter = Arc::new(AtomicU64::new(0));
+    for seq in 1..=60 {
+        gateway
+            .frames
+            .publish_pending_jpeg_for_test(
+                generation,
+                seq,
+                64,
+                48,
+                jpeg.clone(),
+                Some(counter.clone()),
+            )
+            .unwrap();
+        gateway.sync_devices_locked();
+    }
+    let decodes = counter.load(Ordering::Relaxed);
+    drop(transition);
+    gateway.shutdown_drain().unwrap();
+    // 60 帧短时间内连续发布且无像素消费者时，仅应受 250ms 存活探查节流，远低于逐帧解码（60 次）。
+    assert!(
+        (1..=5).contains(&decodes),
+        "sync_devices 触发了过度解码：decodes={decodes}，预期 <= 5"
+    );
+}
+
+#[test]
 fn repeated_device_status_still_announces_latest_frame_and_drops_last_owner() {
     let dir = tempfile::tempdir().unwrap();
     let mut options = GatewayOptions::new(dir.path(), dir.path());
@@ -214,7 +253,7 @@ fn repeated_device_status_still_announces_latest_frame_and_drops_last_owner() {
     gateway.sync_devices_locked();
     assert_eq!(
         events.try_recv().unwrap().event["frame"],
-        frame_wire(&first, "frame")
+        frame_wire(FrameMeta::of(&first), "frame")
     );
 
     // 固定上次公告的时间锚点，先关闭公告窗口，再让它经过 125 ms。观察线程不会并发刷新该锚点。
@@ -228,7 +267,7 @@ fn repeated_device_status_still_announces_latest_frame_and_drops_last_owner() {
     gateway.sync_devices_locked();
     assert_eq!(
         events.try_recv().unwrap().event["frame"],
-        frame_wire(&next, "frame")
+        frame_wire(FrameMeta::of(&next), "frame")
     );
     gateway.devices.state.lock().unwrap().last_emit = None;
     gateway.sync_devices_locked();

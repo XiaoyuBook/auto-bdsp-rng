@@ -129,6 +129,29 @@ pub struct FrameKey {
     pub frame_id: u64,
 }
 
+/// 帧的轻量元数据（不含像素缓冲）。读取它不会触发待解码 MJPG 的强制物化。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameMeta {
+    pub key: FrameKey,
+    pub frame_seq: u64,
+    pub captured_at_ms: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl FrameMeta {
+    /// 从已物化的原始帧提取元数据。
+    pub fn of(frame: &RawFrame) -> Self {
+        Self {
+            key: frame.key(),
+            frame_seq: frame.frame_seq,
+            captured_at_ms: frame.captured_at_ms,
+            width: frame.width,
+            height: frame.height,
+        }
+    }
+}
+
 /// 多读者共享的不可变原始帧。帧号用于定位原图，帧序号用于判断是否有新帧。
 #[derive(Clone, Debug)]
 pub struct RawFrame {
@@ -290,6 +313,12 @@ pub trait FrameHub: Send + Sync {
 
     /// 非阻塞地读该代的最新帧。尚无帧返回 `NoFrames`，非当前代返回 `FrameExpired`，硬故障返回原始错误。
     fn latest(&self, video_generation: u64) -> Result<Arc<RawFrame>, VideoError>;
+
+    /// 非阻塞地读该代最新帧的元数据（不含像素）。默认退回 `latest()`；支持按需解码的总线应覆盖它，避免为轮询状态或去重而强制解码。
+    fn latest_meta(&self, video_generation: u64) -> Result<FrameMeta, VideoError> {
+        self.latest(video_generation)
+            .map(|frame| FrameMeta::of(&frame))
+    }
 
     /// 帧、代数和硬故障的只读通知。由读操作驱动的回放源默认沿用调用方的时钟。
     fn frame_wake(&self) -> Option<&FrameWake> {

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use table_and_logs::{LogLevel, LogMessage};
 use video_hub::{
-    CaptureSource, CaptureStatus, FrameHub, FrameKey, PinnedFrames, RawFrame, VideoError,
+    CaptureSource, CaptureStatus, FrameHub, FrameKey, FrameMeta, PinnedFrames, RawFrame, VideoError,
 };
 
 use crate::{
@@ -362,7 +362,7 @@ impl CoreGateway {
                 if let Some(old) = old.filter(|old| old.key != key) {
                     self.frames.release(old.key);
                 }
-                let mut wire = frame_wire(&frame, "pinned");
+                let mut wire = frame_wire(FrameMeta::of(&frame), "pinned");
                 wire["snapshotId"] = json!(id.to_string());
                 Ok(wire)
             }
@@ -681,7 +681,8 @@ impl CoreGateway {
 
     fn sync_devices_locked(&self) {
         let generation = self.frames.generation();
-        let latest = self.frames.latest(generation).ok();
+        // 仅读帧元数据用于去重与公告，避免无像素消费者时每 16ms 强制解码 MJPG。
+        let latest = self.frames.latest_meta(generation).ok();
         let mut state = self.devices.state.lock().unwrap();
         state.edits.retain(|_, sessions| {
             sessions.retain(|edit| edit.generation == generation);
@@ -710,7 +711,7 @@ impl CoreGateway {
             self.emit(build());
         }
         // SPEC-06：按公告帧键独立处理换代和清帧，断流末帧仍由总线留给停机保护。
-        let Some(frame) = latest else {
+        let Some(meta) = latest else {
             let announced = state.last_frame_key.is_some();
             if self.frames.hard_fault(generation).is_some() {
                 state.clear_preview(self.frames.as_ref());
@@ -729,25 +730,40 @@ impl CoreGateway {
             state.clear_announcement();
         }
         // SPEC-15：实时窗口按协议读取画面，匹配覆盖层和重放元数据仍按 125 ms 节流并按帧去重。
-        if state.last_frame_key == Some(frame.key())
+        if state.last_frame_key == Some(meta.key)
             || state
                 .last_emit
                 .is_some_and(|at| at.elapsed() < PREVIEW_INTERVAL)
         {
             return;
         }
-        if !self.devices.live_preview {
+        let mut raw_frame = None;
+        if !self.devices.live_preview
+            && let Ok(frame) = self.frames.latest(generation)
+            && frame.key() == meta.key
+        {
             if state.advertised.len() == RECENT_FRAMES {
                 state.advertised.pop_front();
             }
             state.advertised.push_back(frame.clone());
+            raw_frame = Some(frame);
         }
-        state.last_frame_key = Some(frame.key());
+        state.last_frame_key = Some(meta.key);
         state.last_emit = Some(Instant::now());
-        self.emit(json!({"type":"frame", "frame":frame_wire(&frame, "frame")}));
+        self.emit(json!({"type":"frame", "frame":frame_wire(meta, "frame")}));
         drop(state);
-        if let Some(overlay) = self.frame_overlay(&frame) {
-            self.emit(overlay);
+        if self.overlay_wanted(generation) {
+            let frame = raw_frame.or_else(|| {
+                self.frames
+                    .latest(generation)
+                    .ok()
+                    .filter(|frame| frame.key() == meta.key)
+            });
+            if let Some(frame) = frame
+                && let Some(overlay) = self.frame_overlay(&frame)
+            {
+                self.emit(overlay);
+            }
         }
     }
 
@@ -767,7 +783,7 @@ impl CoreGateway {
                         None
                     }
                     Ok(CaptureStatus::Live) => {
-                        if let Ok(frame) = self.frames.latest(generation) {
+                        if let Ok(frame) = self.frames.latest_meta(generation) {
                             video["status"] = json!("connected");
                             video["sourceId"] = json!(generation.to_string());
                             video["sourceWidth"] = json!(frame.width);
@@ -977,9 +993,9 @@ impl CoreGateway {
     }
 }
 
-fn frame_wire(frame: &RawFrame, route: &str) -> Value {
-    let generation = frame.video_generation;
-    let id = frame.frame_id;
+fn frame_wire(frame: FrameMeta, route: &str) -> Value {
+    let generation = frame.key.video_generation;
+    let id = frame.key.frame_id;
     json!({"frameId":id.to_string(), "sourceId":generation.to_string(), "ts":frame.captured_at_ms,
         "sourceWidth":frame.width, "sourceHeight":frame.height, "url":format!("{PREVIEW_ORIGIN}/{route}/{generation}/{id}")})
 }

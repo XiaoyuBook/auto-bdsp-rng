@@ -399,6 +399,23 @@ impl CoreGateway {
         self.emit(event);
     }
 
+    /// 判断指定视频代当前是否需要计算眼睛匹配覆盖层，避免无覆盖层时提前物化待解码帧。
+    pub(crate) fn overlay_wanted(&self, generation: u64) -> bool {
+        let session = self.seed.0.lock().unwrap();
+        if session
+            .live_sample
+            .as_ref()
+            .is_some_and(|live| live.generation == generation)
+        {
+            return false;
+        }
+        session
+            .active
+            .as_ref()
+            .is_some_and(|(active_gen, _)| *active_gen == generation)
+            || session.preview.is_some()
+    }
+
     /// 为指定原始帧生成眼睛匹配事件。采集期间优先由 `publish_blink_sample` 直接驱动，空闲时显示编辑草稿。
     pub(crate) fn frame_overlay(&self, frame: &RawFrame) -> Option<Value> {
         let (preview, editing) = {

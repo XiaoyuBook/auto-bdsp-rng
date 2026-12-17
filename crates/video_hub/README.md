@@ -1,6 +1,6 @@
 # 视频采集与帧共享
 
-`CaptureSource` 提供统一的读取、取消和限时释放接口。`VideoCapture` 管理一条连接，对外提供 `LatestFrameHub`。消费者通过 `FrameHub` 读最新原始帧，通过 `PinnedFrames` 锁定并查找原始帧。
+`CaptureSource` 提供统一的读取、取消和限时释放接口。`VideoCapture` 管理一条连接，对外提供 `LatestFrameHub`。消费者通过 `FrameHub::latest` 读最新原始帧，通过 `FrameHub::latest_meta` 读取不含像素的 `FrameMeta`（仅做与 `status` 相同的 250 ms 节流存活探查，避免状态轮询或去重触发逐帧 MJPG 解码），通过 `PinnedFrames` 锁定并查找原始帧。
 
 | 来源 | 打开方式 | 原始画面 |
 | --- | --- | --- |
