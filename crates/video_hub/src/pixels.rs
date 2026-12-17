@@ -392,7 +392,6 @@ impl SampleBuffer {
         let len = width.checked_mul(height).ok_or(VideoError::InvalidFrame)?;
         len.checked_mul(3).ok_or(VideoError::InvalidFrame)?;
         let src_w = frame.width as usize;
-        let src_h = frame.height as usize;
 
         // 将目标像素中心映射到源像素坐标（6 位小数定点，范围 [0, src - 1]）。
         let coord = |i: usize, src: usize, dst: usize| -> (usize, usize, u64) {
