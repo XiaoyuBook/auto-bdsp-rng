@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use image::{ExtendedColorType, ImageFormat, codecs::jpeg::JpegEncoder};
+use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
 
 use crate::{PixelFormat, PlaneLayout, RawFrame, VideoError, worker::backend};
 
@@ -47,6 +48,11 @@ impl Pixels {
     }
 
     pub(crate) fn from_image(data: &[u8], format: Option<ImageFormat>) -> Result<Self, VideoError> {
+        if format == Some(ImageFormat::Jpeg)
+            && let Some(pixels) = decode_jpeg_rgba(data)
+        {
+            return Ok(pixels);
+        }
         let rgba = match format {
             Some(format) => image::load_from_memory_with_format(data, format),
             None => image::load_from_memory(data),
@@ -65,6 +71,38 @@ impl Pixels {
             bytes: share(rgba.into_raw()),
         })
     }
+}
+
+/// `image 0.25.10` 内部使用同一版 `zune-jpeg`，标准完整的 YCbCr 流直接解出 RGBA 与先解 RGB
+/// 再补 `alpha=255` 逐字节一致；非严格/截断流、其余色彩空间或任何解码失败均返回 `None`，
+/// 退回 `image` 路径以保留完全一致的容错填充与原错误。
+fn decode_jpeg_rgba(data: &[u8]) -> Option<Pixels> {
+    let options = DecoderOptions::default()
+        .set_strict_mode(true)
+        .set_max_width(usize::MAX)
+        .set_max_height(usize::MAX)
+        .jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options);
+    decoder.decode_headers().ok()?;
+    if decoder.input_colorspace()? != ColorSpace::YCbCr {
+        return None;
+    }
+    let (width, height) = decoder.dimensions()?;
+    let width_u32 = u32::try_from(width).ok()?;
+    let height_u32 = u32::try_from(height).ok()?;
+    let stride = width.checked_mul(4)?;
+    let total = stride.checked_mul(height)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(total).ok()?;
+    buf.resize(total, 0);
+    decoder.decode_into(&mut buf).ok()?;
+    Some(Pixels {
+        width: width_u32,
+        height: height_u32,
+        format: PixelFormat::Rgba8,
+        planes: vec![PlaneLayout { offset: 0, stride }],
+        bytes: share(buf),
+    })
 }
 
 fn yuv(y: u8, u: u8, v: u8) -> [u8; 3] {
@@ -215,6 +253,7 @@ fn portable_jpeg(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod jpeg;
     mod sampling;
 
     /// 带非零偏移、行填充和缺省末行填充的测试帧；图案含渐变及清晰边界。

@@ -17,6 +17,8 @@ arc-swap = "1.9.5"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
 serde.workspace = true
 specta = { workspace = true, optional = true }
+zune-core = "0.5.4"
+zune-jpeg = "0.5.15"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "=0.62.2"

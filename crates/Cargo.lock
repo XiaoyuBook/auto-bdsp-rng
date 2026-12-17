@@ -3085,6 +3085,8 @@ dependencies = [
  "specta",
  "windows",
  "windows-core",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
