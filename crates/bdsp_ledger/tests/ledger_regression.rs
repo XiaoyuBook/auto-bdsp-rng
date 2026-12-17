@@ -718,3 +718,216 @@ fn compact_candidate_columns_roundtrip_arbitrary_and_search_rows() {
     assert_eq!(prepared_mat.commit().unwrap().rows, 12);
     assert_eq!(fs::read(&path_view).unwrap(), fs::read(&path_mat).unwrap());
 }
+
+#[test]
+fn prop_find_id_fast_path_matches_linear_reference_across_variants() {
+    fn sample_row(round: u32, adv: u64, synced: bool, snap: &str) -> SearchCandidateRow<'_> {
+        SearchCandidateRow {
+            round,
+            synced,
+            snapshot_id: Some(snap),
+            source: Some(if synced {
+                CandidateSource::Sync
+            } else {
+                CandidateSource::Normal
+            }),
+            reachable: None,
+            adv,
+            species: 493,
+            shiny: Shiny::Star,
+            nature: "固执",
+            characteristic: Some("喜欢打架"),
+            characteristic_id: Some(1),
+            ivs: [31; 6],
+            ability: 0,
+            gender: Gender::Genderless,
+            ec: adv as u32,
+            pid: (adv as u32).rotate_left(5),
+            height: 128,
+            weight: 128,
+            tags: None,
+            sync_source: Some(if synced {
+                SyncSource::Sync
+            } else {
+                SyncSource::NoSync
+            }),
+        }
+    }
+
+    fn verify_table(table: &CandidateTable, extra_queries: &[&str]) {
+        let rows: Vec<Candidate> = table.table().rows().collect();
+        for row in &rows {
+            let expected_id = rows.iter().position(|r| r.id == row.id);
+            assert_eq!(table.find_id(&row.id), expected_id, "id={}", row.id);
+            if let Some(row_id) = row.row_id.as_deref() {
+                let expected_row = rows
+                    .iter()
+                    .position(|r| r.row_id.as_deref() == Some(row_id));
+                assert_eq!(table.find_row(None, row_id), expected_row, "row_id={row_id}");
+                if let Some(snap) = row.snapshot_id.as_deref() {
+                    let expected_scoped = rows.iter().position(|r| {
+                        r.row_id.as_deref() == Some(row_id)
+                            && r.snapshot_id.as_deref() == Some(snap)
+                    });
+                    assert_eq!(
+                        table.find_row(Some(snap), row_id),
+                        expected_scoped,
+                        "snap={snap} row_id={row_id}"
+                    );
+                }
+            }
+        }
+        for &query in extra_queries {
+            let expected_id = rows.iter().position(|r| r.id.as_ref() == query);
+            assert_eq!(table.find_id(query), expected_id, "missing id={query}");
+            let expected_row = rows.iter().position(|r| r.row_id.as_deref() == Some(query));
+            assert_eq!(table.find_row(None, query), expected_row, "missing row_id={query}");
+        }
+    }
+
+    let missing = [
+        "",
+        "0:0",
+        "1:999999",
+        "1:0:sync",
+        "01:0",
+        "1:00",
+        "1:5:other",
+        "9:reverse:0:5",
+        "not-an-id",
+    ];
+
+    // 1. 双表同 Adv + 重复 ID（含普通/同步交错）
+    let mut cols = CandidateColumns::with_capacity(60);
+    for adv in 0..20u64 {
+        cols.push_search_row(sample_row(2, adv, false, "run:2:1"), Some([0]));
+        cols.push_search_row(sample_row(2, adv, true, "run:2:1"), Some([1]));
+        if adv % 5 == 0 {
+            // 故意注入同 adv 同 synced 的重复 ID，必须返回最早物理行。
+            cols.push_search_row(sample_row(2, adv, false, "run:2:1"), Some([0]));
+        }
+    }
+    let plain = CandidateTable::new(cols).unwrap();
+    verify_table(&plain, &missing);
+
+    // 2. 跨轮 search_view + 替换行（含 removed < inserted、removed > inserted 与替换重复 ID）
+    for (removed, inserted, rep_adv, rep_synced) in [
+        (43usize, 3usize, 999u64, false),
+        (2, 30, 5, false),
+        (10, 0, 0, false),
+    ] {
+        let rep = sample_row(2, rep_adv, rep_synced, "run:2:1").into_candidate(Some([0]));
+        let view = plain.table().columns().search_view(
+            vec![true; plain.table().len()],
+            Some(inserted),
+            Some((removed, inserted, rep)),
+            (2, 7, "run:7:1"),
+        );
+        let view_table = CandidateTable::new(view).unwrap();
+        verify_table(&view_table, &missing);
+
+        // 3. 在 search_view 上增量追加反查行（含同 Adv 反查行与与前段重复的 ID）
+        let mut rev0 = sample_row(7, 5, false, "run:7:1").into_candidate(Some([0]));
+        rev0.id = "7:reverse:0:5".into();
+        rev0.row_id = Some("reverse:0:5".into());
+        rev0.source = Some(CandidateSource::Reverse);
+        let dup_tail = sample_row(7, 0, false, "run:7:1").into_candidate(Some([0]));
+        let merged = CandidateTable::new(
+            view_table
+                .table()
+                .columns()
+                .append_rows([rev0, dup_tail]),
+        )
+        .unwrap();
+        verify_table(&merged, &missing);
+    }
+
+    // 4. 非排序 / 非常规 ID 表自动回退原排序索引
+    let mut unsorted = CandidateColumns::with_capacity(6);
+    unsorted.push_search_row(sample_row(1, 20, false, "s"), Some([0]));
+    unsorted.push_search_row(sample_row(1, 5, false, "s"), Some([0]));
+    unsorted.push_search_row(sample_row(1, 5, false, "s"), Some([0]));
+    let unsorted_table = CandidateTable::new(unsorted).unwrap();
+    verify_table(&unsorted_table, &missing);
+}
+
+#[test]
+#[ignore = "Release 二十万候选表首次 find_id 数值二分与全表排序耗时对比"]
+fn bench_find_id_first_lookup_200k() {
+    use std::time::Instant;
+
+    let count = 200_000usize;
+    let build_cols = |with_raw_last: bool| {
+        let mut cols = CandidateColumns::with_capacity(count);
+        for i in 0..count {
+            let adv = (i / 2) as u64;
+            let synced = (i & 1) == 1;
+            let row = SearchCandidateRow {
+                round: 1,
+                synced,
+                snapshot_id: Some("run:1:1"),
+                source: Some(if synced {
+                    CandidateSource::Sync
+                } else {
+                    CandidateSource::Normal
+                }),
+                reachable: None,
+                adv,
+                species: 493,
+                shiny: Shiny::None,
+                nature: "固执",
+                characteristic: Some("喜欢打架"),
+                characteristic_id: Some(1),
+                ivs: [31; 6],
+                ability: 0,
+                gender: Gender::Genderless,
+                ec: i as u32,
+                pid: (i as u32).rotate_left(3),
+                height: 128,
+                weight: 128,
+                tags: None,
+                sync_source: Some(if synced {
+                    SyncSource::Sync
+                } else {
+                    SyncSource::NoSync
+                }),
+            };
+            if with_raw_last && i + 1 == count {
+                let mut raw = row.into_candidate(Some([0]));
+                raw.id = "raw-trigger-fallback".into();
+                cols.push(raw);
+            } else {
+                cols.push_search_row(row, Some([0]));
+            }
+        }
+        cols.search_view(vec![true; count], Some(0), None, (1, 1, "run:1:1"))
+    };
+
+    let fallback_view = build_cols(true);
+    let fast_view = build_cols(false);
+    let target = "1:75000:sync";
+
+    let mut old_us = [0u128; 5];
+    let mut new_us = [0u128; 5];
+    for sample in 0..5 {
+        let fallback_table =
+            CandidateTable::new(fallback_view.append_rows(std::iter::empty())).unwrap();
+        let t0 = Instant::now();
+        let old_idx = fallback_table.find_id(target);
+        old_us[sample] = t0.elapsed().as_micros();
+
+        let fast_table = CandidateTable::new(fast_view.append_rows(std::iter::empty())).unwrap();
+        let t1 = Instant::now();
+        let new_idx = fast_table.find_id(target);
+        new_us[sample] = t1.elapsed().as_micros();
+
+        assert_eq!(new_idx, old_idx);
+        assert_eq!(new_idx, Some(150_001));
+    }
+    old_us.sort_unstable();
+    new_us.sort_unstable();
+    println!(
+        "find_id_first_200k n=5 us(median,max) old_sort=({}, {}) new_bsearch=({}, {})",
+        old_us[2], old_us[4], new_us[2], new_us[4]
+    );
+}

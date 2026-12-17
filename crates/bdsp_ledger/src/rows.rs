@@ -341,15 +341,21 @@ fn parse_canonical_u64(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
-/// 仅当文本可由 `format_search_id(round, adv, synced)` 逐字节往返时返回 `(round, synced)`。
-fn parse_search_id_for_adv(id: &str, adv: u64) -> Option<(u32, bool)> {
+/// 仅当文本可由 `format_search_id(round, adv, synced)` 逐字节往返时返回 `(round, adv, synced)`。
+fn parse_search_id(id: &str) -> Option<(u32, u64, bool)> {
     let (body, synced) = match id.strip_suffix(":sync") {
         Some(rest) => (rest, true),
         None => (id, false),
     };
     let (round_str, adv_str) = body.split_once(':')?;
     let round = parse_canonical_u32(round_str)?;
-    let parsed_adv = parse_canonical_u64(adv_str)?;
+    let adv = parse_canonical_u64(adv_str)?;
+    Some((round, adv, synced))
+}
+
+/// 仅当文本可由 `format_search_id(round, adv, synced)` 逐字节往返且 Adv 匹配时返回 `(round, synced)`。
+fn parse_search_id_for_adv(id: &str, adv: u64) -> Option<(u32, bool)> {
+    let (round, parsed_adv, synced) = parse_search_id(id)?;
     (parsed_adv == adv).then_some((round, synced))
 }
 
@@ -572,6 +578,8 @@ impl SparseTagsColumn {
 pub struct CandidateDataColumns {
     id: Vec<StoredId>,
     raw_ids: Vec<(Box<str>, Option<Box<str>>)>,
+    /// 只要出现非标准搜索 ID 或 `adv` 降序即置真，用于判断是否可走 `find_id` 数值二分快路径。
+    has_unsorted_or_raw_id: bool,
     snapshot_id: Vec<Option<NonZeroU32>>,
     /// 相邻相同的 `snapshot_id` 共享同一份 `Arc<str>`，避免每行原子引用计数与堆分配。
     snapshots: Vec<Arc<str>>,
@@ -603,6 +611,7 @@ impl CandidateDataColumns {
         Self {
             id: Vec::with_capacity(capacity),
             raw_ids: Vec::new(),
+            has_unsorted_or_raw_id: false,
             snapshot_id: Vec::with_capacity(capacity),
             snapshots: Vec::new(),
             source: Vec::with_capacity(capacity),
@@ -662,6 +671,9 @@ impl CandidateDataColumns {
         matched_groups: Option<impl IntoIterator<Item = u32>>,
     ) {
         let row_index = self.id.len();
+        if self.adv.last().is_some_and(|&prev| row.adv < prev) {
+            self.has_unsorted_or_raw_id = true;
+        }
         self.id.push(StoredId::Search {
             round: row.round,
             synced: row.synced,
@@ -697,8 +709,12 @@ impl CandidateDataColumns {
         let stored_id = if row.row_id.as_deref() == Some(row.id.as_ref())
             && let Some((round, synced)) = parse_search_id_for_adv(&row.id, row.adv)
         {
+            if self.adv.last().is_some_and(|&prev| row.adv < prev) {
+                self.has_unsorted_or_raw_id = true;
+            }
             StoredId::Search { round, synced }
         } else {
+            self.has_unsorted_or_raw_id = true;
             if self.raw_ids.is_empty() {
                 self.raw_ids.reserve(32);
             }
@@ -977,6 +993,68 @@ impl CandidateColumns {
             raw
         }
     }
+
+    /// 静态列全为 `StoredId::Search` 且 `adv` 非递减时的 O(log N) 数值定位快路径。
+    /// 保留与原逻辑一致的最早物理行语义（综合静态列、替换行与反查尾部）。
+    fn find_id_sorted_search(&self, id: &str) -> Option<usize> {
+        let base_len = self.data.len();
+        let state = self.search.as_deref();
+        let replacement = state.and_then(|s| s.replacement.as_ref());
+
+        let mut best: Option<usize> = None;
+
+        // 1. 静态列仅包含规范搜索 ID；无法解析时不可能命中静态列，直接跳过二分。
+        if let Some((target_round, target_adv, target_synced)) = parse_search_id(id) {
+            let first = self.data.adv.partition_point(|&adv| adv < target_adv);
+            let mut base = first;
+            while base < base_len && self.data.adv[base] == target_adv {
+                if replacement.is_some_and(|&(removed, _, _)| base == removed) {
+                    base += 1;
+                    continue;
+                }
+                if let StoredId::Search { round, synced } = self.data.id[base] {
+                    let visible_round = match state {
+                        Some(s) if round == s.origin_round => s.round,
+                        _ => round,
+                    };
+                    if visible_round == target_round && synced == target_synced {
+                        let view_index = match replacement {
+                            Some(&(removed, inserted, _)) => {
+                                let t = base - usize::from(base > removed);
+                                t + usize::from(t >= inserted)
+                            }
+                            None => base,
+                        };
+                        best = Some(view_index);
+                        // 静态列映射到视图下标严格保序，首个命中即静态段内最早物理行。
+                        break;
+                    }
+                }
+                base += 1;
+            }
+        }
+
+        // 2. 替换行可能位于静态段命中之前或之后，取较小物理下标。
+        if let Some(&(_, inserted, _)) = replacement
+            && self.effective_id_ref(inserted).as_str() == id
+        {
+            best = Some(best.map_or(inserted, |prev| prev.min(inserted)));
+        }
+
+        if best.is_some() {
+            return best;
+        }
+
+        // 3. 尾部反查行物理下标均 >= base_len，仅在前段无命中时按顺序检索。
+        if let Some(tail) = self.tail.as_deref() {
+            for j in 0..tail.len() {
+                if tail.id_ref(j).as_str() == id {
+                    return Some(base_len + j);
+                }
+            }
+        }
+        None
+    }
 }
 
 impl ColumnStore for CandidateColumns {
@@ -1038,7 +1116,15 @@ impl CandidateTable {
 
     /// 精确二分定位候选标识，找不到时返回 `None`。偏移从 0 开始。
     pub fn find_id(&self, id: &str) -> Option<usize> {
-        // SPEC-07: ID 索引在按 ID 查询时才排序，避免发键前排序大表。
+        // SPEC-07: 标准搜索列按 Adv 升序存放，优先解析数值 ID 直接在 Adv 列二分，
+        // 避免首次查询就对整张 20 万行大表做字符串排序；非搜索列或超大尾部回退原排序索引。
+        let columns = self.table.columns();
+        const MAX_LINEAR_TAIL: usize = 256;
+        if !columns.data.has_unsorted_or_raw_id
+            && columns.tail.as_deref().is_none_or(|t| t.len() <= MAX_LINEAR_TAIL)
+        {
+            return columns.find_id_sorted_search(id);
+        }
         let by_id = self.by_id.get_or_init(|| {
             self.table.sorted(&[SortKey {
                 direction: SortDirection::Ascending,
