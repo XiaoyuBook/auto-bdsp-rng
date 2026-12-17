@@ -91,7 +91,7 @@ fn draw_static(
             ivs,
             [0; 6],
         ),
-        matched_groups: Vec::new(),
+        matched_groups: MatchedGroups::new(),
     }
 }
 

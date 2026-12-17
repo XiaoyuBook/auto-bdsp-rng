@@ -125,7 +125,7 @@ pub(super) fn candidate_row(
     locked: bool,
 ) -> Candidate {
     search_candidate_row(row, round, snapshot, lead, source, reachable, locked)
-        .into_candidate(Some(row.matched_groups.iter().map(|&group| group as u32)))
+        .into_candidate(Some(row.matched_groups.iter().map(|group| group as u32)))
 }
 
 // SPEC-19/21：复用已有静态列与搜索快照视图状态，仅将反查行增量追加到尾部，

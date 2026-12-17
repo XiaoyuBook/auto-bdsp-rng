@@ -4,6 +4,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub use crate::filter::MatchedGroups;
 use crate::filter::{TargetFilter, matching_groups};
 use crate::iv_calc::{ObservedPanel, characteristic, compute_stats};
 use crate::prng::{SeedPair64, SeedState32, Xoroshiro128Plus, Xorshift128};
@@ -105,7 +106,7 @@ pub struct StaticRow {
     /// 0 努力值条件下的面板能力值，顺序与 IV 相同。
     pub stats: [u16; 6],
     /// 零基命中组索引；无筛选条件时为空。
-    pub matched_groups: Vec<usize>,
+    pub matched_groups: MatchedGroups,
 }
 
 /// 训练家 ID 生成的一行候选。
@@ -381,7 +382,7 @@ fn draw_static(
             ivs,
             [0; 6],
         ),
-        matched_groups: Vec::new(),
+        matched_groups: MatchedGroups::new(),
     })
 }
 

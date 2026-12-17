@@ -545,7 +545,7 @@ pub(super) fn build_candidate_columns(
                 None,
                 false,
             ),
-            Some(row.matched_groups.iter().map(|&group| group as u32)),
+            Some(row.matched_groups.iter().map(|group| group as u32)),
         );
         drop(std::mem::take(&mut row.matched_groups));
     }

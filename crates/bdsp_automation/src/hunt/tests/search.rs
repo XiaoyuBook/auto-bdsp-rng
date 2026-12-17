@@ -847,7 +847,7 @@ fn spec07_and_21_chunked_parallel_columns_match_sequential_from_rows() {
                 gender: (v % 3) as u8,
                 height: (v & 255) as u8,
                 weight: ((v >> 8) & 255) as u8,
-                matched_groups: vec![(v % 4) as usize],
+                matched_groups: [(v % 4) as usize].into_iter().collect(),
             });
             display.push((i, adv, lead, None));
         }
@@ -944,7 +944,7 @@ fn prop_lazy_candidate_columns_match_legacy_serialization_and_lookup() {
             } else {
                 SyncSource::NoSync
             }),
-            matched_groups: Some(row.matched_groups.iter().map(|&g| g as u32).collect()),
+            matched_groups: Some(row.matched_groups.iter().map(|g| g as u32).collect()),
         }
     }
 
@@ -1022,7 +1022,7 @@ fn prop_lazy_candidate_columns_match_legacy_serialization_and_lookup() {
                     reachable,
                     locked,
                 ),
-                Some(static_row.matched_groups.iter().map(|&g| g as u32)),
+                Some(static_row.matched_groups.iter().map(|g| g as u32)),
             );
         }
 
