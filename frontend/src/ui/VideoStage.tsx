@@ -134,7 +134,7 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [size.w, size.h, sw, sh, focus]);
 
-  // 同源的新图在 image.onload 后再绘制，避免更换 URL 时先重画上一帧。
+  // 同源的新图在解码就绪后再绘制，避免更换 URL 时先重画上一帧。
   const hasFrame = frame !== null;
   const frameSource = frame?.sourceId;
   const draw = useCallback(() => {
@@ -284,16 +284,56 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
     }
     if (!frame) return;
     const image = new Image();
-    image.onload = () => {
-      // 即使旧回调已经入队，在新候选提交或画布卸载后也不能再绘制。
-      if (!image.onload || drawTarget.current?.frame !== frame || !canPaint(frame)) return;
+    let cancelled = false;
+    let settled = false;
+    let loaded = false;
+    let errored = false;
+    let useFallback = typeof image.decode !== 'function';
+    const commit = () => {
+      // SPEC-27/30：即使旧回调或异步 decode 晚到，在新候选提交或画布卸载后也不能覆盖当前帧。
+      if (cancelled || settled || drawTarget.current?.frame !== frame || !canPaint(frame)) return;
+      settled = true;
+      image.onload = image.onerror = null;
       finishDecode(frame, true);
       decoded.current = { frame, image };
       drawTarget.current.draw();
     };
-    image.onerror = () => { if (image.onerror) finishDecode(frame, false); };
+    const fail = () => {
+      if (cancelled || settled) return;
+      settled = true;
+      image.onload = image.onerror = null;
+      finishDecode(frame, false);
+    };
+    image.onload = () => {
+      if (cancelled || !image.onload) return;
+      loaded = true;
+      if (useFallback) commit();
+    };
+    image.onerror = () => {
+      if (cancelled || !image.onerror) return;
+      errored = true;
+      if (useFallback) fail();
+    };
     image.src = frame.url;
+    if (!useFallback) {
+      // 优先通过 image.decode() 在后台完成图像解码，避免 drawImage 时阻塞主线程。
+      void image.decode().then(
+        () => { commit(); },
+        () => {
+          if (cancelled || settled) return;
+          // decode 被拒时回退到 onload/onerror 路径；若加载事件已先到达则立即落定。
+          useFallback = true;
+          if (loaded) commit();
+          else if (errored) fail();
+          else if (image.complete) {
+            if (image.naturalWidth > 0) commit();
+            else fail();
+          }
+        },
+      );
+    }
     return () => {
+      cancelled = true;
       image.onload = image.onerror = null;
       decoded.current = null;
     };

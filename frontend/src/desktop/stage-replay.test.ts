@@ -1,6 +1,7 @@
 import { act, createElement, createRef, useCallback, useEffect, useRef, useState } from 'react';
 import { expect, it, vi } from 'vitest';
 import type { PreviewFrame } from '../contract/types';
+import { FrameEdit } from '../lib/frame-edit';
 import { VideoStage, type StageFocus, type StageHandle, type StageRect } from '../ui/VideoStage';
 import { mountSurface } from './tests/surface';
 
@@ -239,6 +240,163 @@ it('SPEC-27：drawImage 失败时不能把没有画出的候选交给业务按�
     drawImage.mockImplementationOnce(() => { throw new Error('绘制失败'); });
     expect(() => images[0].onload!(new Event('load'))).toThrow('绘制失败');
     expect(displayed()).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+type DecodeControl = {
+  image: HTMLImageElement & { complete: boolean; naturalWidth: number };
+  resolve: () => void;
+  reject: (reason?: unknown) => void;
+};
+
+function installDecodeImage(images: HTMLImageElement[]) {
+  const controls: DecodeControl[] = [];
+  vi.stubGlobal('Image', class {
+    src = '';
+    complete = false;
+    naturalWidth = 0;
+    onload: ((event: Event) => void) | null = null;
+    onerror: ((event: Event) => void) | null = null;
+    private readonly pending: Promise<void>;
+    constructor() {
+      let resolve!: () => void;
+      let reject!: (reason?: unknown) => void;
+      this.pending = new Promise<void>((res, rej) => { resolve = res; reject = rej; });
+      const image = this as unknown as HTMLImageElement & { complete: boolean; naturalWidth: number };
+      images.push(image);
+      controls.push({ image, resolve, reject });
+    }
+    decode() { return this.pending; }
+  });
+  return controls;
+}
+
+it('E2：穷举三张图片异步 decode 的六种乱序完成，只绘制最新帧且取消后不覆盖', async () => {
+  const { root, render, displayed, images, drawImage } = setup();
+  const controls = installDecodeImage(images);
+  try {
+    for (const a of [0, 1, 2]) for (const b of [0, 1, 2]) {
+      if (a === b) continue;
+      const order = [a, b, 3 - a - b];
+      const frames = [frame(1), frame(2), frame(3)];
+      images.length = 0;
+      controls.length = 0;
+      for (const f of frames) await render(f);
+      expect(images[0].onload).toBeNull();
+      expect(images[1].onload).toBeNull();
+      drawImage.mockClear();
+
+      // decode 尚未完成时，即使 onload 先到达也不得提前绘制
+      await act(async () => { images[2].onload?.(new Event('load')); });
+      expect(drawImage).not.toHaveBeenCalled();
+      expect(displayed()).toBeNull();
+
+      let expected: PreviewFrame | null = null;
+      for (const index of order) {
+        await act(async () => {
+          controls[index].resolve();
+          await Promise.resolve();
+        });
+        if (index === 2) expected = frames[2];
+        expect(displayed(), `decode 顺序 ${order}，步骤 ${index}`).toBe(expected);
+      }
+      expect(drawImage).toHaveBeenCalledOnce();
+      expect(drawImage.mock.calls[0][0]).toBe(images[2]);
+
+      // 换源与清帧后，旧帧迟到的 decode 不得绘制或覆盖当前状态
+      await render(frame(4));
+      const stale = controls.at(-1)!;
+      await render(null);
+      drawImage.mockClear();
+      await act(async () => {
+        stale.resolve();
+        await Promise.resolve();
+      });
+      expect(drawImage).not.toHaveBeenCalled();
+      expect(displayed()).toBeNull();
+    }
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it('E2：decode 被拒时回退到 onload/onerror 且不会泄漏旧图', async () => {
+  const { root, render, displayed, images, drawImage } = setup();
+  const controls = installDecodeImage(images);
+  try {
+    // 1. decode 被拒后等待 onload 触发再绘制
+    const f1 = frame(1);
+    await render(f1);
+    drawImage.mockClear();
+    await act(async () => {
+      controls[0].reject(new Error('decode failed'));
+      await Promise.resolve();
+    });
+    expect(drawImage).not.toHaveBeenCalled();
+    expect(displayed()).toBeNull();
+    await act(async () => { images[0].onload?.(new Event('load')); });
+    expect(drawImage).toHaveBeenCalledOnce();
+    expect(drawImage.mock.calls[0][0]).toBe(images[0]);
+    expect(displayed()).toBe(f1);
+
+    // 2. onload 早于 decode 被拒到达时，回退立即提交绘制
+    const f2 = frame(2);
+    await render(f2);
+    drawImage.mockClear();
+    await act(async () => { images[1].onload?.(new Event('load')); });
+    expect(drawImage).not.toHaveBeenCalled();
+    await act(async () => {
+      controls[1].reject(new Error('decode failed'));
+      await Promise.resolve();
+    });
+    expect(drawImage).toHaveBeenCalledOnce();
+    expect(drawImage.mock.calls[0][0]).toBe(images[1]);
+    expect(displayed()).toBe(f2);
+
+    // 3. decode 被拒后 onerror 触发：释放 FrameEdit 解码锁且不绘制损坏图
+    const edit = new FrameEdit();
+    const f3 = frame(3);
+    edit.accept(f3);
+    await render(f3);
+    drawImage.mockClear();
+    await act(async () => {
+      controls[2].reject(new Error('decode failed'));
+      await Promise.resolve();
+    });
+    await act(async () => { images[2].onerror?.(new Event('error')); });
+    expect(edit.decoding).toBe(false);
+    expect(edit.candidate).toBeUndefined();
+    expect(drawImage).not.toHaveBeenCalled();
+
+    // 4. 旧帧 decode 被拒发生在已被新帧替换之后：不得覆盖新帧或泄漏旧图
+    const f4 = frame(4);
+    const f5 = frame(5);
+    await render(f4);
+    const staleCtrl = controls.at(-1)!;
+    const staleOnload = staleCtrl.image.onload!.bind(staleCtrl.image);
+    await render(f5);
+    const latestCtrl = controls.at(-1)!;
+    expect(staleCtrl.image.onload).toBeNull();
+    drawImage.mockClear();
+    await act(async () => {
+      latestCtrl.resolve();
+      await Promise.resolve();
+    });
+    expect(displayed()).toBe(f5);
+    expect(drawImage).toHaveBeenCalledOnce();
+    expect(drawImage.mock.calls[0][0]).toBe(latestCtrl.image);
+
+    await act(async () => {
+      staleCtrl.reject(new Error('stale decode failed'));
+      await Promise.resolve();
+      staleOnload(new Event('load'));
+    });
+    expect(displayed()).toBe(f5);
+    expect(drawImage).toHaveBeenCalledOnce();
   } finally {
     await act(async () => root.unmount());
     vi.unstubAllGlobals();
