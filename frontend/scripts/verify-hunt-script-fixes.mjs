@@ -32,8 +32,10 @@ try {
     const target = page.locator(`[data-slot=${slot}]`);
     const search = target.getByPlaceholder('输入脚本名称关键词');
     const row = page.locator(`[data-fix=${slot}]`);
+    // 补齐按钮在启动检查浮层里，点之前先悬停按钮让浮层出现。
+    const openChecks = () => page.getByTestId('launch-check').hover();
     // 停机建议也会在配置页挂载前发起补齐，须等到正确的槽挂载后再消费。
-    await row.waitFor();
+    await row.waitFor({ state: 'attached' });
     await page.evaluate((slot) => {
       const report = { runId: 'repair', round: 1, phase: 'idle', code: 'scriptError', title: '脚本失效', detail: '脚本文件不存在',
         evidence: [], candidateIds: [], suggestions: [{ label: '重选脚本', action: { kind: 'pickScript', slot } }] };
@@ -45,6 +47,7 @@ try {
     await advanced.click();
     for (const entry of [row, page.getByTestId('blocker-fix')]) {
       assert.equal(await advanced.getAttribute('aria-expanded'), 'false');
+      await openChecks();
       await entry.click();
       await search.waitFor();
       assert.equal(await search.evaluate((input) => input === document.activeElement), true);
@@ -57,13 +60,16 @@ try {
       assert.equal(await search.count(), 0, '手动展开不能重放已取消的补齐');
       await advanced.click();
     }
+    await openChecks();
     await row.click();
     await search.fill('上次取消的搜索');
     await search.press('Escape');
+    await openChecks();
     await row.click();
     assert.equal(await search.inputValue(), '');
     await target.getByRole('option').filter({ hasText: path }).click();
-    await row.waitFor({ state: 'hidden' });
+    // 浮层收起后补齐按钮仍在文档里，要等预检回执把这一项移除。
+    await row.waitFor({ state: 'detached' });
     assert.equal(await search.count(), 0);
     assert.equal(await page.getByTestId('start').isEnabled(), true);
     assert.equal(await page.evaluate((slot) => window.__backend.hunt.scripts[slot], slot), '已移走.txt');
@@ -76,6 +82,7 @@ try {
       await page.locator('[data-nav=hunt]').click();
       const select = page.getByRole('combobox', { name: '过场校正配置' });
       for (const entry of [page.locator('[data-fix=transitionConfig]'), page.getByTestId('blocker-fix')]) {
+        await openChecks();
         await entry.click();
         assert.equal(await select.inputValue(), '');
         assert.equal(await select.evaluate((node) => node === document.activeElement), true);

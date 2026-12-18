@@ -5,6 +5,7 @@ import type { HuntSyncMode, TargetFilter } from '../contract/types';
 import { HuntConfigView, TransitionConfigSlot } from '../pages/Hunt';
 import { DEFAULT_HUNT_DELAY, DEFAULT_HUNT_PROFILE, huntTransitionHint, normalizeHuntConfig } from './hunt';
 import { activeFields, groupParts, normalizeSizeRange, normalizeTargetFilter } from './target';
+import { fmtInt } from './format';
 
 type HuntConfigInput = Parameters<typeof normalizeHuntConfig>[0];
 const base: HuntConfigInput = {
@@ -104,11 +105,12 @@ describe('定点配置行为规格', () => {
     expect(html).toContain('出闪自动录像');
   });
 
-  // SPEC-21: 上限值和第 0 帧都参与搜索，校正沿用原候选表。
-  it.each([0, 1, 100_000, 1_000_000_000])('搜索上限 %i 从 Seed 第 0 帧起算', (range) => {
+  // SPEC-21: 搜索上限收在「搜索与校正」折叠区，折叠时摘要直接给出上限值。展开后的标签与说明见 hunt-review.test.ts。
+  it.each([0, 1, 100_000, 1_000_000_000])('搜索上限 %i 在折叠摘要中显示', (range) => {
     const html = renderConfig({ range });
-    expect(html).toContain('搜索上限（从 Seed 第 0 帧起算）');
-    expect(html).toContain('包含第 0 帧和上限帧。校正后继续使用这张候选表。');
+    expect(html).toContain('搜索与校正');
+    expect(html).toContain(`${fmtInt(range)} 帧`);
+    expect(html).not.toContain('id="hunt-search-range"');
   });
 
   // SPEC-09: 全范围 0–255 的身高/体重不算体型筛选，规范化后应与界面摘要和有效字段保持一致。

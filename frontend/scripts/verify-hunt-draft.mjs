@@ -58,6 +58,7 @@ try {
   await delay(71);
   await page.getByTestId('pick-reverse').click();
   await page.getByRole('option').filter({ hasText: 'reverse.txt' }).click();
+  await page.getByTestId('launch-check').hover();
   await page.locator('[data-fix=reverseOcr]').click();
   const stage = page.getByLabel('OCR 框选画面');
   await page.getByRole('button', { name: '重置性格', exact: true }).waitFor();
@@ -105,7 +106,12 @@ try {
   assert.equal((await back()).config.shinyThresholdSec, 1.44);
   assert.equal(await dirty.count(), 0);
   // SPEC-03/05/10：按实际焦点顺序修改原版允许的 0、11、6，取消不动草稿，确认后保存并重开。
-  const openCorrection = () => page.getByRole('button', { name: /^上限 / }).click();
+  // 校正与补救收在「搜索与校正」里，重开页面后折叠会复位。
+  const openCorrection = async () => {
+    const fold = page.getByTestId('search-fold');
+    if (await fold.getAttribute('aria-expanded') !== 'true') await fold.click();
+    await page.getByRole('button', { name: /^上限 / }).click();
+  };
   const dialog = page.getByRole('dialog');
   const fields = dialog.locator('input');
   for (const action of ['取消', '确定']) {

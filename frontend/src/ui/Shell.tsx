@@ -5,6 +5,7 @@ import type { Commands, ControllerStick, LinkStatus, LogEntry, LogSource, VideoS
 import { api, closeVirtualPad, controllerOccupied, etaNow, handleVirtualPadShortcut, isBlinkPhase, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, toggleVirtualPad, usePreviewFrame, useStore, getState, setState, type AppState } from '../store';
 import { I, Spinner } from './icons';
 import { Popover, Seed, useNow, Modal, Seg } from './common';
+import { applyHintMode, saveHintMode, type HintMode } from '../lib/hints';
 import { QqNotifyPanel } from './QqNotifyPanel';
 import { VideoStage, type StageRect } from './VideoStage';
 import { FramingWorkspace } from './Framing';
@@ -449,6 +450,12 @@ function DesktopNotifyPanel() {
 
 function HelpMenu() {
   const unseen = useStore((s) => s.unseenWarn);
+  const hints = useStore((s) => s.ui.hints);
+  const setHints = (mode: HintMode) => {
+    applyHintMode(mode);
+    saveHintMode(mode);
+    setUi({ hints: mode });
+  };
   return (
     <div className="menu">
       <button onClick={() => openLog()}><I.log s={15} />完整日志{unseen > 0 && <span className="tag warn" style={{ marginLeft: 'auto' }}>{unseen} 条警告</span>}</button>
@@ -460,6 +467,10 @@ function HelpMenu() {
       <hr />
       <button onClick={() => setUi({ modal: 'update', popover: null })}><I.update s={15} />检查更新…</button>
       <button onClick={() => setUi({ modal: 'scale', popover: null })}><I.fit s={15} />界面缩放<small>Ctrl ± / 0</small></button>
+      <div className="menu-row" data-testid="hint-mode">
+        <I.info s={15} />说明文字
+        <Seg size="sm" label="说明文字" value={hints} onChange={setHints} options={[{ v: 'concise', l: '简洁', title: '说明收进标签旁的图标，悬停查看' }, { v: 'detailed', l: '详细', title: '说明直接显示在每项下方' }]} />
+      </div>
       <hr />
       <button onClick={() => {
         if (isTauri) api().request('app.openGuide', {}).catch((err: unknown) => toast(errorText(err), 'error'));

@@ -67,6 +67,8 @@ function nodes(tree: ReactNode): Node[] {
 const find = (tree: ReactNode, name: string) => nodes(tree).find((node) => node.props['data-testid'] === name)!;
 const text = (tree: ReactNode): string => Children.toArray(tree).map((node) => isValidElement<{ children?: ReactNode }>(node) ? text(node.props.children) : String(node)).join('');
 const button = (tree: ReactNode, name: string) => nodes(tree).find((node) => node.type === 'button' && text(node.props.children) === name)!;
+// 折叠行右侧带当前摘要，按标题开头查找。
+const fold = (tree: ReactNode, name: string) => nodes(tree).find((node) => node.type === 'button' && node.props['aria-expanded'] !== undefined && text(node.props.children).startsWith(name))!;
 const initial = getState();
 let disconnect: (() => void) | undefined;
 
@@ -114,6 +116,8 @@ it.each([
   cfg.correction = { maxAdv: original[0], attempts: original[1], onFail: 'reseed', reseedAttempts: original[2] };
   const setCfg = vi.fn();
   const view = mount(() => HuntConfigView({ cfg, savedConfig: cfg, setCfg, dirty: false, applySaved: vi.fn() }));
+  // 校正与补救收在「搜索与校正」折叠区里，先展开。
+  fold(view(), '搜索与校正').props.onClick();
   nodes(view()).find((node) => node.type === 'button' && text(node).startsWith('上限 '))!.props.onClick();
   const dialog = nodes(view()).find(({ props }) => props.cfg === cfg && props.onClose && props.onChange)!;
   const render = mount(() => (dialog.type as (props: Node['props']) => ReactNode)(dialog.props));
@@ -176,17 +180,17 @@ it.each(['shiny', 'transition', 'escape'] as const)('从两个入口重复补齐
   expect(find(view(), 'start').props.disabled).toBe(true);
   let seq = 0;
   for (const entry of ['row', 'blocker']) {
-    expect(button(view(), '过场与逃跑续搜').props['aria-expanded']).toBe(false);
+    expect(fold(view(), '过场与逃跑续搜').props['aria-expanded']).toBe(false);
     const fix = entry === 'row' ? nodes(view()).find((node) => node.props['data-fix'] === slot)! : find(view(), 'blocker-fix');
     fix.props.onClick();
     view();
-    expect(button(view(), '过场与逃跑续搜').props['aria-expanded']).toBe(slot !== 'shiny');
+    expect(fold(view(), '过场与逃跑续搜').props['aria-expanded']).toBe(slot !== 'shiny');
     const pickers = nodes(view()).filter(({ props }) => props.autoOpen);
     expect(pickers.map(({ props }) => props.category)).toEqual([slot]);
     expect(pickers[0].props.autoOpen).toBeGreaterThan(seq);
     seq = pickers[0].props.autoOpen;
     expect(getState().fixRequest).toBeNull();
-    if (slot !== 'shiny') button(view(), '过场与逃跑续搜').props.onClick();
+    if (slot !== 'shiny') fold(view(), '过场与逃跑续搜').props.onClick();
   }
   expect(setCfg).not.toHaveBeenCalled();
 });
@@ -575,7 +579,7 @@ it.each(['direct', 'preflight'] as const)('通过 %s 编辑、取消并重开普
   const setCfg = (next: HuntConfig) => { config = next; };
   const request = vi.spyOn(backend, 'request');
   const view = mount(() => HuntConfigView({ cfg: config, savedConfig: initialConfig, setCfg, dirty: true, applySaved: vi.fn() }));
-  button(view(), '过场与逃跑续搜').props.onClick();
+  fold(view(), '过场与逃跑续搜').props.onClick();
   const renderSlot = (component: typeof SeedConfigField | typeof TransitionConfigSlot) =>
     mount(() => component(nodes(view()).find((node) => node.type === component)!.props as never));
   const normal = renderSlot(SeedConfigField);
@@ -588,7 +592,7 @@ it.each(['direct', 'preflight'] as const)('通过 %s 编辑、取消并重开普
   await vi.advanceTimersByTimeAsync(300);
 
   for (const [slot, id, other, check] of [[normal, normalId, transition, 'seedConfig'], [transition, transitionId, normal, 'transitionConfig']] as const) {
-    if (entry === 'preflight' && check === 'transitionConfig') button(view(), '过场与逃跑续搜').props.onClick();
+    if (entry === 'preflight' && check === 'transitionConfig') fold(view(), '过场与逃跑续搜').props.onClick();
     const open = () => entry === 'preflight'
       ? nodes(view()).find((node) => node.props['data-fix'] === check)!.props.onClick()
       : check === 'seedConfig' ? find(slot(), 'seed-config-edit').props.onClick() : button(slot(), '编辑此配置').props.onClick();
@@ -646,13 +650,44 @@ it.each(['empty', 'explicit', 'legacy'] as const)('同传旧托管表时按显�
   expect(config.starterDelaysBySpecies?.[387]?.base).toBe(mode === 'legacy' ? 70 : mode === 'empty' ? 72 : 74);
 });
 
+// SPEC-21：搜索上限在「搜索与校正」里，展开后注明从 Seed 第 0 帧起算、含两端。
+it.each([0, 1, 100_000, 1_000_000_000])('搜索上限 %i 从 Seed 第 0 帧起算', (range) => {
+  const cfg = { ...readyHunt(new SampleBackend()), range };
+  const view = mount(() => HuntConfigView({ cfg, savedConfig: cfg, setCfg: vi.fn(), dirty: false, applySaved: vi.fn() }));
+  expect(nodes(view()).some((node) => node.props.id === 'hunt-search-range')).toBe(false);
+  fold(view(), '搜索与校正').props.onClick();
+  const tree = view();
+  expect(fold(tree, '搜索与校正').props['aria-expanded']).toBe(true);
+  expect(nodes(tree).find((node) => node.props.id === 'hunt-search-range')!.props.value).toBe(range);
+  expect(text(tree)).toContain('搜索上限');
+  expect(text(tree)).toContain('从 Seed 第 0 帧起算，包含第 0 帧和上限帧。校正后继续使用这张候选表。');
+});
+
+// 运行参数有误时「搜索与校正」自动展开；参数恢复后回到玩家上次的折叠状态。
+it.each([
+  { status: 'missing' as const, open: true },
+  { status: 'ok' as const, open: false },
+])('运行参数 $status 时搜索与校正展开 $open', async ({ status, open }) => {
+  const backend = new SampleBackend();
+  replayHuntChecks(backend, () => [{ id: 'parameters', label: '运行参数', group: 'target', required: true, status, why: '请检查起点、范围、循环次数或判闪阈值' }]);
+  disconnect = connectBackend(backend);
+  setState(() => ({ connected: true, seedConfigs: backend.seedConfigs }));
+  const cfg = readyHunt(backend);
+  const view = mount(() => HuntConfigView({ cfg, savedConfig: cfg, setCfg: vi.fn(), dirty: false, applySaved: vi.fn() }));
+  view();
+  await vi.advanceTimersByTimeAsync(300);
+  const tree = view();
+  expect(fold(tree, '搜索与校正').props['aria-expanded']).toBe(open);
+  expect(nodes(tree).some((node) => node.props.id === 'hunt-search-range')).toBe(open);
+});
+
 // SPEC-19: 正式网关没有为未选逃跑脚本返回必需项，表单也应提示按反查配置收尾。
 it.each([false, true])('空逃跑槽不标为必需，反查脚本已选 %s', (reverse) => {
   const cfg = readyHunt(new SampleBackend());
   cfg.escapeContinue = true;
   cfg.scripts.reverse = reverse ? '捕捉反查脚本.txt' : null;
   const view = mount(() => HuntConfigView({ cfg, savedConfig: cfg, setCfg: vi.fn(), dirty: false, applySaved: vi.fn() }));
-  button(view(), '过场与逃跑续搜').props.onClick();
+  fold(view(), '过场与逃跑续搜').props.onClick();
   expect(text(view())).toContain('逃跑续搜可选');
   expect(text(view())).toContain('未选择逃跑脚本时按反查配置收尾');
 });

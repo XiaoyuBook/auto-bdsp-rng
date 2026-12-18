@@ -43,15 +43,35 @@ export function IvCell({ v }: { v: number }) {
   return <span className={v === 31 ? 'iv31' : v === 0 ? 'iv0' : ''}>{v}</span>;
 }
 
-export function Seg<T extends string | number>({ value, options, onChange, size }: { value: T; options: Array<{ v: T; l: ReactNode; title?: string }>; onChange: (v: T) => void; size?: 'sm' }) {
+export function Seg<T extends string | number>({ value, options, onChange, size, label }: { value: T; options: Array<{ v: T; l: ReactNode; title?: string; tip?: string; attrs?: Record<string, string> }>; onChange: (v: T) => void; size?: 'sm'; label?: string }) {
   return (
-    <div className="seg" role="tablist" style={size === 'sm' ? { fontSize: 12 } : undefined}>
+    <div className="seg" role="tablist" aria-label={label} style={size === 'sm' ? { fontSize: 12 } : undefined}>
       {options.map((o) => (
-        <button key={String(o.v)} role="tab" aria-selected={o.v === value} className={o.v === value ? 'on' : ''} title={o.title} onClick={() => onChange(o.v)}>
+        <button key={String(o.v)} role="tab" aria-selected={o.v === value} className={(o.v === value ? 'on' : '') + (o.tip ? ' tipped' : '')} title={o.title} data-tip={o.tip} aria-description={o.tip} onClick={() => onChange(o.v)} {...o.attrs}>
           {o.l}
         </button>
       ))}
     </div>
+  );
+}
+
+/** 说明图标：简洁模式下悬停或键盘聚焦时浮出说明，详细模式由 CSS 隐藏，改为行内显示。 */
+export function HintIcon({ children, label = '说明' }: { children: ReactNode; label?: string }) {
+  return (
+    <span className="hint-i" tabIndex={0} aria-label={label} role="img">
+      <I.info s={13} />
+      <span className="hint-tip" role="tooltip">{children}</span>
+    </span>
+  );
+}
+
+/** 分组列表的行标题：标签旁带说明图标，详细模式下说明显示在标签下方。按函数调用，元素直接展开在所在行里。 */
+export function rowKey(label: ReactNode, hint?: ReactNode) {
+  return (
+    <span className="lrow-k">
+      <span className="lrow-l">{label}{hint ? <HintIcon>{hint}</HintIcon> : null}</span>
+      {hint ? <small className="hint-d">{hint}</small> : null}
+    </span>
   );
 }
 

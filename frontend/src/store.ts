@@ -1,4 +1,5 @@
 import { useSyncExternalStore, useRef, useCallback } from 'react';
+import type { HintMode } from './lib/hints';
 import { errorText } from './lib/frames';
 import { appendLog, LOG_LIMIT } from './lib/logs';
 import type {
@@ -152,6 +153,8 @@ export interface AppState {
     showBoxes: boolean;
     /** 制作视频：由地址参数 ?mode=record 打开，隐藏开发用的「样例数据」标记及规划中的游戏。 */
     record: boolean;
+    /** 说明文字显示方式，默认简洁（只在标签旁放说明图标）。 */
+    hints: HintMode;
   };
   toasts: Toast[];
   notify: { enabled: boolean; qqEnabled?: boolean };
@@ -195,7 +198,7 @@ const initial: AppState = {
   seedEdit: null,
   seedSaved: null,
   fixRequest: null,
-  ui: { videoOpen: false, popover: null, modal: null, pad: false, showBoxes: true, record: false },
+  ui: { videoOpen: false, popover: null, modal: null, pad: false, showBoxes: true, record: false, hints: 'concise' },
   toasts: [],
   notify: { enabled: false },
   keymap: null,

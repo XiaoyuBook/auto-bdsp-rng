@@ -90,6 +90,8 @@ async function noHScroll(p, label) {
   check('配置页：明确指出唯一缺项', blocker.includes('还差 1 项') && blocker.includes('撞闪脚本'), blocker.split('\n')[0]);
   check('缺项时开始按钮禁用', await p.locator('[data-testid=start]').isDisabled());
   await shot(p, '02a-setup-missing-one');
+  // 补齐按钮在启动检查浮层里，悬停按钮后浮层出现。
+  await p.hover('[data-testid=launch-check]');
   await p.click('[data-testid=blocker-fix]');
   await p.waitForSelector('.picker input');
   await p.waitForTimeout(400);

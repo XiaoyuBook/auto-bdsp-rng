@@ -444,6 +444,30 @@ label.lrow { cursor: pointer; }
 .lrow-btn:hover { background-color: var(--hover); }
 .lrow-btn:last-child { border-radius: 0 0 var(--r-3) var(--r-3); }
 .lrow-chev { flex: none; color: var(--tx-3); transition: transform var(--motion-fast) var(--ease); }
+.lrow-v { flex: none; color: var(--tx-2); font-size: 12.5px; white-space: nowrap; }
+.lrow-l { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+/* 折叠区内的子行：略深的底色表示从属 */
+.grp-sub { background: rgba(0, 0, 0, 0.12); }
+.grp-sub > * + * { background-image: linear-gradient(var(--line), var(--line)); background-repeat: no-repeat; background-size: calc(100% - 14px) 1px; background-position: 14px 0; }
+.grp-sub:last-child { border-radius: 0 0 var(--r-3) var(--r-3); }
+
+/* 说明文字：默认简洁，说明收进标签旁的图标，悬停或聚焦时浮出；根元素 data-hints=detailed 时改为在标签下方显示 */
+.hint-i { position: relative; display: inline-flex; flex: none; color: var(--tx-3); cursor: help; border-radius: 50%; outline: none; }
+.hint-i:hover, .hint-i:focus-visible { color: var(--tx-1); }
+.hint-i:focus-visible { box-shadow: 0 0 0 2px var(--sig-line); }
+.hint-tip, .tipped[data-tip]::after {
+  position: absolute; z-index: 40; left: 50%; bottom: calc(100% + 8px); width: max-content; max-width: 280px; padding: 8px 10px; border-radius: 8px;
+  background: var(--bg-4); box-shadow: var(--sh-pop); color: var(--tx-1); font-size: 12px; line-height: 1.55; font-weight: 400; white-space: normal; text-align: left;
+  opacity: 0; visibility: hidden; transform: translate(-50%, 4px); pointer-events: none;
+  transition: opacity var(--motion-fast) var(--ease), transform var(--motion-fast) var(--ease), visibility 0s linear var(--motion-fast);
+}
+.hint-i:hover .hint-tip, .hint-i:focus-visible .hint-tip, .tipped[data-tip]:hover::after, .tipped[data-tip]:focus-visible::after {
+  opacity: 1; visibility: visible; transform: translate(-50%, 0); transition-delay: 150ms, 150ms, 0s;
+}
+.tipped { position: relative; }
+.tipped[data-tip]::after { content: attr(data-tip); bottom: calc(100% + 10px); max-width: 260px; }
+:root:not([data-hints='detailed']) .hint-d { display: none; }
+:root[data-hints='detailed'] .hint-i { display: none; }
 
 /* 行内控件：静默的凹陷底，聚焦时才显出主色边框 */
 .inp.soft, .sel.soft { background-color: rgba(0, 0, 0, 0.2); border-color: transparent; }
@@ -521,6 +545,47 @@ input.switch:disabled { opacity: 0.4; cursor: not-allowed; }
 .ab-t b { font-weight: 500; color: var(--tx-1); }
 .ab-t small { font-size: 12px; color: var(--tx-3); }
 .ab-loop { display: flex; align-items: center; gap: 8px; }
+
+/* 定点配置的操作栏：左边是起点和运行次数，右边是启动检查与开始 */
+.hunt-bar .ab-opts { display: flex; align-items: center; gap: 10px 12px; flex-wrap: wrap; min-width: 0; }
+.ab-check { position: relative; min-width: 0; }
+/* 指针从按钮移到浮层要穿过间隙，打开时用透明区域接住 */
+.ab-check.open::after { content: ''; position: absolute; left: 0; right: 0; bottom: 100%; height: 14px; }
+.ab-check-btn { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; padding: 5px 8px 5px 5px; border: 0; border-radius: 10px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; transition: background-color var(--motion-fast) var(--ease); }
+.ab-check-btn:hover, .ab-check.open .ab-check-btn { background-color: var(--hover); }
+.ab-check-btn.on { background-color: var(--fill); }
+.ab-check-btn:focus-visible { outline: 2px solid var(--sig-line); outline-offset: 1px; }
+.ab-check-chev { flex: none; color: var(--tx-3); transform: rotate(-90deg); transition: transform var(--motion-fast) var(--ease); }
+.ab-check.open .ab-check-chev { transform: rotate(90deg); }
+.ab-pop { position: absolute; right: 0; bottom: calc(100% + 10px); z-index: 30; width: 380px; max-width: calc(100vw - 48px); max-height: min(60vh, 520px); overflow: auto; padding: 4px 0 6px; border-radius: 12px; border: 1px solid var(--line-2); background: var(--bg-3); box-shadow: var(--sh-pop); }
+.ab-pop[hidden] { display: none; }
+.ab-pop-h { display: flex; align-items: baseline; gap: 8px; padding: 8px 14px 6px; font-size: 13px; }
+.ab-pop-h b { font-weight: 600; }
+.ab-pop-h .dim { margin-left: auto; font-size: 12px; }
+.ab-pop .callout { margin: 2px 14px 8px; }
+.ab-pop .check { padding: 8px 14px; border-bottom: 0; align-items: center; min-height: 38px; }
+.ab-pop .checks > * + * { background-image: linear-gradient(var(--line), var(--line)); background-repeat: no-repeat; background-size: calc(100% - 14px) 1px; background-position: 14px 0; }
+.ab-pop .check .ic { margin-top: 0; display: inline-flex; }
+.ab-pop .check .t { display: flex; align-items: baseline; gap: 12px; }
+.ab-pop .check .t small { margin-left: auto; text-align: right; max-width: 62%; }
+.ab-pop .check .ck-l { flex: none; white-space: nowrap; }
+.ab-pop .check[data-status='ok'] .ck-l { color: var(--tx-2); }
+/* 操作栏左侧的悬停说明靠按钮左缘展开，避免越出页面左边被裁掉 */
+.ab-opts .tipped[data-tip]::after { left: 0; transform: translateY(4px); }
+.ab-opts .tipped[data-tip]:hover::after, .ab-opts .tipped[data-tip]:focus-visible::after { transform: none; }
+@container (max-width: 760px) { .hunt-bar .ab-opts { width: 100%; } }
+
+/* 定点配置：右侧取值控件统一宽度，左缘与右缘都对齐 */
+.hunt-cfg .lrow > .inp.soft, .hunt-cfg .lrow > .sel.soft, .hunt-cfg .lrow > button.sel.soft { width: 196px; min-width: 0; max-width: 50%; }
+.hunt-cfg .grp .slot { grid-template-columns: minmax(0, 1fr) min(196px, 50%); }
+.seedf-rows .seed-sum.compact { flex: 1; min-width: 0; flex-wrap: nowrap; overflow: hidden; white-space: nowrap; }
+.seedf-rows .seedf-fixed { width: 196px; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.seedf-rows > * + * { background-image: linear-gradient(var(--line), var(--line)); background-repeat: no-repeat; background-size: calc(100% - 14px) 1px; background-position: 14px 0; }
+.seedf-rows .btn.ghost { color: var(--tx-3); }
+.seedf-rows .btn.ghost:hover:not(:disabled) { color: var(--tx-1); }
+.menu-row { display: flex; align-items: center; gap: 9px; height: 36px; padding: 0 4px 0 10px; color: var(--tx-1); white-space: nowrap; }
+.menu-row .seg { margin-left: auto; }
+.menu .menu-row .seg button { height: 24px; padding: 0 10px; border-radius: 6px; }
 
 /* ───────── 任务页：运行 ───────── */
 .run { display: flex; flex-direction: column; gap: 20px; }

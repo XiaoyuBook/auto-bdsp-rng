@@ -3,6 +3,7 @@ import './styles.css';
 import { App } from './App';
 import { readVideoParams } from './lib/video';
 import { setState } from './store';
+import { applyHintMode, readHintMode } from './lib/hints';
 
 // 悬浮手柄独立窗口在首帧渲染前即启用透明根节点样式，避免首帧闪现主界面暗色底。
 if (window.location.hash === '#/pad') {
@@ -13,5 +14,9 @@ if (window.location.hash === '#/pad') {
 const video = readVideoParams(window.location.search);
 if (video.motion !== undefined) document.documentElement.style.setProperty('--motion-scale', String(video.motion));
 if (video.record) setState((s) => ({ ui: { ...s.ui, record: true } }));
+
+const hints = readHintMode();
+applyHintMode(hints);
+setState((s) => ({ ui: { ...s.ui, hints } }));
 
 createRoot(document.getElementById('root')!).render(<App />);

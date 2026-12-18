@@ -34,6 +34,12 @@ const reopen = async () => {
   await page.locator('[data-nav=hunt]').click();
   await summary.waitFor();
 };
+// 搜索上限和反查窗口收在「搜索与校正」里，重新进入页面后需要再展开一次。
+const expandSearch = async () => {
+  const fold = page.getByTestId('search-fold');
+  if (await fold.getAttribute('aria-expanded') !== 'true') await fold.click();
+  await page.locator('#hunt-search-range').waitFor();
+};
 
 try {
   await page.goto(`${url}?scene=setup&page=hunt`);
@@ -63,12 +69,14 @@ try {
   await delayText(72);
 
   await toggle.uncheck();
+  await expandSearch();
   await page.locator('#hunt-search-range').fill('1000000000');
   await page.locator('#hunt-search-range').press('Tab');
   await page.locator('#hunt-reverse-window').fill('10000');
   await page.locator('#hunt-reverse-window').press('Tab');
   await save();
   await reopen();
+  await expandSearch();
   assert.equal(await page.locator('#hunt-search-range').inputValue(), '1000000000');
   assert.equal(await page.locator('#hunt-reverse-window').inputValue(), '10000');
 

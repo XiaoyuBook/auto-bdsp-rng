@@ -28,7 +28,7 @@ export function useSeedConfigs() {
  * 结果先进入草稿；「保存配置」才提交。
  */
 export function SeedConfigField({
-  value, onChange, kinds, scope, fixedId, label = 'Seed 配置（眼睛识别）', testId = 'seed-config',
+  value, onChange, kinds, scope, fixedId, label = 'Seed 配置（眼睛识别）', testId = 'seed-config', layout = 'field',
 }: {
   value: string;
   onChange?: (id: string) => void;
@@ -39,6 +39,8 @@ export function SeedConfigField({
   fixedId?: string;
   label?: string;
   testId?: string;
+  /** rows：放进分组列表，选择一行、摘要与操作一行 */
+  layout?: 'field' | 'rows';
 }) {
   const list = useSeedConfigs();
   const id = fixedId ?? value;
@@ -47,6 +49,46 @@ export function SeedConfigField({
   const options = list.filter((c) => !kinds || kinds.includes(c.kind));
   const lockedCfg = !!cfg?.locked?.length;
 
+  const select = fixedId ? null : (
+    <select className={layout === 'rows' ? 'sel soft' : 'sel grow'} style={layout === 'rows' ? undefined : { minWidth: 160 }} value={value} disabled={editingHere} onChange={(e) => onChange?.(e.target.value)} data-testid={testId + '-select'} aria-label={label}>
+      {options.map((c) => (
+        <option key={c.id} value={c.id}>{c.id}{!kinds || kinds.length > 1 ? `（${KIND_TEXT[c.kind]}）` : ''}</option>
+      ))}
+      {!options.some((c) => c.id === value) && <option value={value}>{value}（未找到）</option>}
+    </select>
+  );
+  const newButton = (cls: string) => (
+    <button
+      className={cls}
+      disabled={!cfg || lockedCfg || editingHere}
+      title={lockedCfg ? '御三家专用配置不能作为新配置的起点' : '以当前配置的值为起点，另存为新的配置文件'}
+      onClick={() => beginSeedEdit('create', id, scope)}
+      data-testid={testId + '-new'}
+    >
+      <I.plus s={cls.includes('xs') ? 12 : 14} />{cls.includes('xs') ? '新增' : '新增配置'}
+    </button>
+  );
+  const editButton = (cls: string) => (
+    <button className={cls} disabled={!cfg || editingHere} onClick={() => beginSeedEdit('edit', id, scope)} data-testid={testId + '-edit'}>
+      <I.sliders s={cls.includes('xs') ? 12 : 14} />{cls.includes('xs') ? '编辑' : '编辑配置'}
+    </button>
+  );
+  if (layout === 'rows') {
+    return (
+      <div className="seedf-rows" data-testid={testId}>
+        <div className="lrow">
+          <span className="lrow-k"><span className="lrow-l">{label}{fixedId && <span className="tag warn"><I.lock s={10} />固定</span>}</span></span>
+          {select ?? <span className="inp soft mono seedf-fixed">{fixedId}</span>}
+        </div>
+        <div className="lrow">
+          {cfg ? <SeedSummary c={cfg} compact /> : <span className="lrow-k dim">未找到这份配置</span>}
+          {editButton('btn ghost xs')}
+          {newButton('btn ghost xs')}
+        </div>
+        {editingHere && <div className="grp-pad"><SeedEditCard testId={testId} /></div>}
+      </div>
+    );
+  }
   return (
     <div className="field seedf" data-testid={testId}>
       <label>
@@ -54,29 +96,10 @@ export function SeedConfigField({
         {fixedId && <span className="tag warn"><I.lock s={10} />固定</span>}
       </label>
       <div className="row wrap seedf-row">
-        {fixedId ? (
-          <div className="inp grow row mono" style={{ background: 'var(--bg-1)', minWidth: 160 }}>{fixedId}</div>
-        ) : (
-          <select className="sel grow" style={{ minWidth: 160 }} value={value} disabled={editingHere} onChange={(e) => onChange?.(e.target.value)} data-testid={testId + '-select'}>
-            {options.map((c) => (
-              <option key={c.id} value={c.id}>{c.id}{!kinds || kinds.length > 1 ? `（${KIND_TEXT[c.kind]}）` : ''}</option>
-            ))}
-            {!options.some((c) => c.id === value) && <option value={value}>{value}（未找到）</option>}
-          </select>
-        )}
+        {select ?? <div className="inp grow row mono" style={{ background: 'var(--bg-1)', minWidth: 160 }}>{fixedId}</div>}
         <span className="row" style={{ gap: 6 }}>
-          <button
-            className="btn"
-            disabled={!cfg || lockedCfg || editingHere}
-            title={lockedCfg ? '御三家专用配置不能作为新配置的起点' : '以当前配置的值为起点，另存为新的配置文件'}
-            onClick={() => beginSeedEdit('create', id, scope)}
-            data-testid={testId + '-new'}
-          >
-            <I.plus s={14} />新增配置
-          </button>
-          <button className="btn" disabled={!cfg || editingHere} onClick={() => beginSeedEdit('edit', id, scope)} data-testid={testId + '-edit'}>
-            <I.sliders s={14} />编辑配置
-          </button>
+          {newButton('btn')}
+          {editButton('btn')}
         </span>
       </div>
       {cfg && !editingHere && <SeedSummary c={cfg} />}
@@ -104,15 +127,17 @@ function TplThumb({ url, size, h = 26 }: { url?: string; size?: { w: number; h: 
 }
 
 /** 只读摘要：玩家无需打开编辑就能看到这份配置在用什么参数 */
-function SeedSummary({ c }: { c: SeedConfig }) {
+function SeedSummary({ c, compact }: { c: SeedConfig; compact?: boolean }) {
   const a = c.advanced;
+  const timing = `Time ${a.timeDelay} · Adv ${a.advanceDelay}/${a.advanceDelay2} · Timeline ${a.timelineNpc} · PK ${a.pokemonNpc}${c.onePkNpc ? ' · 1 PK NPC' : ''}`;
+  // 紧凑摘要只留模板、ROI 和阈值，NPC 与时序参数在悬停提示和编辑卡里。
   return (
-    <div className="seed-sum" data-testid="seed-summary">
+    <div className={'seed-sum' + (compact ? ' compact' : '')} data-testid="seed-summary" title={compact ? `NPC ${c.npc} · ${timing}` : undefined}>
       <TplThumb url={c.templateUrl} size={c.templateSize} />
       <span>ROI <b className="num">{c.roi.w}×{c.roi.h}</b></span>
       <span>阈值 <b className="num">{c.threshold.toFixed(2)}</b></span>
-      <span>NPC <b className="num">{c.npc}</b></span>
-      <span className="dim">Time {a.timeDelay} · Adv {a.advanceDelay}/{a.advanceDelay2} · Timeline {a.timelineNpc} · PK {a.pokemonNpc}{c.onePkNpc ? ' · 1 PK NPC' : ''}</span>
+      {!compact && <span>NPC <b className="num">{c.npc}</b></span>}
+      {!compact && <span className="dim">{timing}</span>}
       {c.locked?.length ? <span className="tag warn"><I.lock s={10} />{KIND_TEXT[c.kind]}</span> : null}
     </div>
   );
