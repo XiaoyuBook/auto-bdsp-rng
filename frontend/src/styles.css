@@ -1145,9 +1145,11 @@ small.fm-hint { margin-top: -4px; }
 .tgt-p.bad, .grp .tgt-p.bad { color: var(--tx-3); text-decoration: line-through; text-decoration-color: var(--warn); }
 
 /* 玩家存档：侧栏入口与管理框。 */
-.save-ver { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 4px; font-size: 10.5px; font-weight: 600; line-height: 1; }
-.save-ver.BD { background: rgba(94, 164, 255, 0.16); color: var(--link-tx); }
-.save-ver.SP { background: rgba(255, 140, 190, 0.16); color: #ffb3d4; }
+.ver-mark { flex: none; display: inline-block; object-fit: contain; user-select: none; }
+.seg .ver-mark { margin-right: 5px; vertical-align: -3px; }
+.ver-txt { display: inline-grid; place-items: center; border-radius: 4px; font-weight: 600; line-height: 1; background: var(--fill); color: var(--tx-2); }
+.ver-txt.BD { background: rgba(94, 164, 255, 0.16); color: var(--link-tx); }
+.ver-txt.SP { background: rgba(255, 140, 190, 0.16); color: #ffb3d4; }
 .save-note { display: block; margin: -2px 0 12px; font-size: 12px; color: var(--tx-3); }
 .save-loading { display: grid; place-items: center; padding: 28px 0; }
 .save-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; border-radius: var(--r-3); background: var(--bg-2); overflow: hidden; }

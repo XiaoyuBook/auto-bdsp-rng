@@ -3,7 +3,7 @@ import type { TrainerSave, TrainerSaves } from '../contract/types';
 import { errorText } from '../lib/frames';
 import { activeSave, newSave, normalizeSaves, SAVE_LIMIT, SAVE_NAME_MAX, saveError, savesError, VERSION_LABELS } from '../lib/saves';
 import { getState, refreshSaves, saveSaves, setUi, toast, useStore } from '../store';
-import { HintIcon, Modal, NumInput, Seg } from './common';
+import { HintIcon, Modal, NumInput, Seg, VersionMark } from './common';
 import { I, Spinner } from './icons';
 
 /** 读取一次存档列表并在重连后重读。读取失败由调用方通过 savesError 提示。 */
@@ -39,7 +39,7 @@ export function SavesDock() {
     >
       <span className="dock-k"><I.user s={15} /><span className="dock-l">存档</span></span>
       <span className="dock-v">
-        {current && <span className={'save-ver ' + current.version}>{current.version === 'BD' ? '钻' : '珠'}</span>}
+        {current && <VersionMark v={current.version} size={18} />}
         <b className="dock-s">{value}</b>
       </span>
     </button>
@@ -62,7 +62,7 @@ export function SaveForm({ draft, onChange, onDone, onCancel, busy, isNew }: {
       <div className="save-form-row">
         <span className="save-form-l">版本</span>
         <Seg size="sm" label="游戏版本" value={draft.version} disabled={busy} onChange={(version) => onChange({ ...draft, version })}
-          options={(['BD', 'SP'] as const).map((v) => ({ v, l: VERSION_LABELS[v] }))} />
+          options={(['BD', 'SP'] as const).map((v) => ({ v, l: <><VersionMark v={v} size={15} />{VERSION_LABELS[v]}</> }))} />
       </div>
       <div className="save-form-row">
         <label htmlFor="save-tid">表 ID</label>
@@ -155,6 +155,7 @@ export function SavesModal() {
                 <button className="save-pick" aria-pressed={active} disabled={busy || !!editing}
                   onClick={() => { if (!active) commit({ ...saves, active: save.id }); }} title={active ? '当前存档' : '切换到这个存档'}>
                   <span className="save-radio" aria-hidden="true">{active && <I.check s={12} />}</span>
+                  <VersionMark v={save.version} size={24} />
                   <span className="save-main">
                     <b>{save.name}</b>
                     <small className="num">{VERSION_LABELS[save.version]} · TID {pad5(save.tid)} · SID {pad5(save.sid)}</small>

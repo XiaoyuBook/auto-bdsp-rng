@@ -3,13 +3,14 @@
  * 校验规则与 Rust `ConfigStore::save_trainer_saves` 一致，样例后端和编辑框共用。
  */
 import type { TrainerProfile, TrainerSave, TrainerSaves } from '../contract/types';
+import { VERSIONS } from '../data/versions';
 import { speciesById } from '../data/game';
 import { MAX_HUNT_TRAINER_ID } from './hunt';
 
 export const SAVE_LIMIT = 20;
 export const SAVE_NAME_MAX = 20;
 const SAVE_ID_MAX = 40;
-export const VERSION_LABELS: Record<TrainerProfile['version'], string> = { BD: '晶灿钻石', SP: '明亮珍珠' };
+export const VERSION_LABELS: Record<TrainerProfile['version'], string> = { BD: VERSIONS.BD.name, SP: VERSIONS.SP.name };
 
 export const DEFAULT_SAVES: Readonly<TrainerSaves> = {
   active: '1',

@@ -8,6 +8,9 @@ public/fonts/
 public/icon.png
 public/sprites/
 
+# 游戏版本图标（Pokémon HOME 图标）不入库，本机自行放入；缺图时界面显示单字标记
+public/versions/
+
 public/sample/iv-species-bdsp.json
 public/sample/frame-cave.jpg
 

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { VERSIONS, type VersionId } from '../data/versions';
 import { seedGroups, copyText, fmtInt } from '../lib/format';
 import { toast } from '../store';
 import { I } from './icons';
@@ -53,6 +54,16 @@ export function Seg<T extends string | number>({ value, options, onChange, size,
       ))}
     </div>
   );
+}
+
+/** 游戏版本图标。图标不入库，缺图时改用单字标记。旁边已有版本文字或按钮已带版本说明时只作装饰，不重复朗读。 */
+export function VersionMark({ v, size = 16, label }: { v: VersionId; size?: number; label?: boolean }) {
+  const { name, short, icon } = VERSIONS[v];
+  const [failed, setFailed] = useState('');
+  if (failed === icon) {
+    return <span className={'ver-mark ver-txt ' + v} style={{ width: size, height: size, fontSize: Math.round(size * 0.62) }} role={label ? 'img' : undefined} aria-label={label ? name : undefined} aria-hidden={label ? undefined : true}>{short}</span>;
+  }
+  return <img className="ver-mark" src={icon} width={size} height={size} alt={label ? name : ''} draggable={false} onError={() => setFailed(icon)} />;
 }
 
 /** 说明图标：简洁模式下悬停或键盘聚焦时浮出说明，详细模式由 CSS 隐藏，改为行内显示。 */
