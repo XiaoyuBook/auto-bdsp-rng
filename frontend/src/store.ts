@@ -150,7 +150,7 @@ export interface AppState {
     logContext?: { runId?: string; round?: number; source?: string };
     pad: boolean;
     showBoxes: boolean;
-    /** 干净模式（录制视频）：隐藏样例标记、只显示路径文件名。只在本次会话有效，不保存。 */
+    /** 制作视频：由地址参数 ?mode=record 打开，隐藏开发用的「样例数据」标记。 */
     record: boolean;
   };
   toasts: Toast[];

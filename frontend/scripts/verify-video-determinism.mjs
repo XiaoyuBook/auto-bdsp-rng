@@ -1,4 +1,4 @@
-// 录制视频的可复现校验：同一场景在相同的固定时钟下截图两次，字节必须一致。
+// 视频画面的可复现校验：同一场景在相同的固定时钟下截图两次，字节必须一致。
 // 先运行 npm run dev，再执行 npm run verify:video；地址可由参数或 BASE 指定，EDGE 指定 Chromium 路径，
 // 不一致时两张截图写入 SCREENSHOT_DIR（默认 screenshots/）下的 video-determinism/。
 // 时钟由 Playwright 的 page.clock 从外部冻结（Date、performance.now、定时器与动画帧），应用内不做虚拟时钟。
@@ -110,7 +110,7 @@ try {
   for (const scene of SCENES) {
     const a = await capture(scene);
     const b = await capture(scene);
-    check(`${scene} 录制模式生效（隐藏样例标记、动效倍率 0）`, a.state.badge === 0 && a.state.motion === '0', JSON.stringify(a.state));
+    check(`${scene} 视频参数生效（隐藏样例标记、动效倍率 0）`, a.state.badge === 0 && a.state.motion === '0', JSON.stringify(a.state));
     check(`${scene} 无页面脚本错误，资源全部加载`, !a.errors.length && !b.errors.length, [...a.errors, ...b.errors].join(' | '));
     if (a.shot.equals(b.shot)) {
       check(`${scene} 两次截图一致`, true, `字节相同，${a.shot.length} 字节`);

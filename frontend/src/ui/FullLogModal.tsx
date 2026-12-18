@@ -5,7 +5,7 @@ import { isTauri } from '../desktop/backend';
 import { copyText, downloadText, fmtDateTime, fmtInt } from '../lib/format';
 import { errorText } from '../lib/frames';
 import { I } from './icons';
-import { Modal, useMask } from './common';
+import { Modal } from './common';
 import './fullLogModal.css';
 
 const LOG_LIMIT = 10_000;
@@ -25,7 +25,6 @@ export function LogModal() {
 }
 
 function LogView({ initialRun, initialRound, initialSource }: { initialRun?: string; initialRound?: number; initialSource?: LogSource }) {
-  const mask = useMask();
   const liveId = useStore((s) => s.logs.at(-1)?.id ?? 0);
   const liveIdRef = useRef(liveId);
   const [liveRevision, setLiveRevision] = useState(liveId);
@@ -215,7 +214,7 @@ function LogView({ initialRun, initialRound, initialSource }: { initialRun?: str
           <label className="chk" title="所有会话合计最多保留最近 8 段，另行保留旧版 session-*.jsonl 文件。">
             <input type="checkbox" checked={settings?.autoSave ?? false} disabled={!settings || savingSettings}
               onChange={(event) => void saveAuto(event.target.checked)} />自动保存（保留最近 8 段，每段 32 MiB）</label>
-          <button className="btn sm" title={settings?.logDirectory && mask(settings.logDirectory)} onClick={() => {
+          <button className="btn sm" title={settings?.logDirectory} onClick={() => {
             setError('');
             api().request('logs.openFolder', {}).catch((err: unknown) => setError(errorText(err)));
           }}><I.folder s={13} />打开日志目录</button>
@@ -246,7 +245,6 @@ function LogView({ initialRun, initialRound, initialSource }: { initialRun?: str
 }
 
 function FullLogLine({ entry }: { entry: LogEntry }) {
-  const mask = useMask();
   const timestamp = fmtDateTime(entry.ts);
   const source = SOURCES[entry.source] ?? entry.source;
   return <div className={`log-li ${entry.level}`}>
@@ -254,7 +252,7 @@ function FullLogLine({ entry }: { entry: LogEntry }) {
     <span className="src">{LEVELS[entry.level] ?? entry.level} · {source}</span>
     <span className="txt">
       {entry.runId && <span className="dim mono">[{entry.runId}{entry.round !== undefined && ` #${entry.round}`}] </span>}
-      <span>{mask(entry.text)}</span>
+      <span>{entry.text}</span>
     </span>
   </div>;
 }

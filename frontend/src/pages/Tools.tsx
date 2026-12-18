@@ -3,7 +3,7 @@ import type { Commands, OcrRegion, PreviewFrame, Rect, ScriptFile } from '../con
 import { isStarter } from '../data/game';
 import { api, controllerOccupied, getState, navigate, openVirtualPad, setState, showRecordingPad, setUi, takeRecordedLines, toast, usePreviewFrame, useStore, shallow } from '../store';
 import { I, Spinner } from '../ui/icons';
-import { Modal, Seed, Seg, useMask } from '../ui/common';
+import { Modal, Seed, Seg } from '../ui/common';
 import { VideoStage, type StageHandle } from '../ui/VideoStage';
 import { SeedConfigField, useSeedConfigs } from '../ui/SeedConfigEditor';
 import { scoreView } from '../ui/MatchScore';
@@ -146,7 +146,6 @@ export function CapturePage() {
 
 // ════════════════ 脚本 ════════════════
 export function ScriptPage() {
-  const mask = useMask();
   const st = useStore((s) => s.script);
   const recSeq = useStore((s) => s.recordedSeq);
   const easycon = useStore((s) => s.devices.easycon);
@@ -280,7 +279,7 @@ export function ScriptPage() {
           <div className="list" style={{ overflow: 'auto', padding: 6 }}>
             {shown.map((file) => (
               <button key={file.path} type="button" className={'list-i script-file ' + (file.path === path ? 'on' : '')} disabled={busy} onClick={() => selectFile(file.path)}>
-                <I.code s={14} className="dim" /><span className="ellipsis" style={{ fontSize: 12.5 }}>{mask(file.path)}</span>
+                <I.code s={14} className="dim" /><span className="ellipsis" style={{ fontSize: 12.5 }}>{file.path}</span>
               </button>
             ))}
             {!shown.length && <div className="empty">没有脚本</div>}
@@ -288,7 +287,7 @@ export function ScriptPage() {
         </div>
         <div className="col" style={{ minHeight: 0 }}>
           <div className="row wrap">
-            <b className="mono">{path ? mask(path) : '选择脚本'}</b>{dirty && <span className="tag link">未保存</span>}
+            <b className="mono">{path || '选择脚本'}</b>{dirty && <span className="tag link">未保存</span>}
             <span className="sp" />
             {recording === 'off' ? <button className="btn sm" disabled={busy || !loaded || recordBlocked} onClick={() => record('start')}><I.rec s={11} className="bad-t" />开始录制</button> : <>
               <span className="tag bad"><I.rec s={9} />{recording === 'on' ? '录制中' : '录制已暂停'}</span>
@@ -311,7 +310,7 @@ export function ScriptPage() {
           {paused && <div className="callout" role="status"><I.info s={14} />
             已暂停{location ? ` · ${location}` : ''}{waitTime ? ` · ${waitTime}（已冻结）` : ''}。可以编辑尚未执行的代码，再用当前草稿继续运行。游戏中的 RNG 会继续推进。
           </div>}
-          {(error || (paused && resumeError) || st.error) && <div className="callout warn" role="alert"><I.warn s={14} />{mask(error || (paused && resumeError) || (st.error && `${st.error.file}${st.error.line ? `（第 ${st.error.line} 行）` : ''}：${st.error.message}`) || '')}</div>}
+          {(error || (paused && resumeError) || st.error) && <div className="callout warn" role="alert"><I.warn s={14} />{error || (paused && resumeError) || (st.error && `${st.error.file}${st.error.line ? `（第 ${st.error.line} 行）` : ''}：${st.error.message}`)}</div>}
           <div className="editor" style={{ flex: 1 }}>
             <div className="gutter">
               {lines.map((_, index) => <div key={index} className={execLine === index + 1 ? 'exec' : paused && execLine && index + 1 < execLine ? 'locked' : st.error?.file === path && st.error.line === index + 1 ? 'err' : ''}>{index + 1}</div>)}

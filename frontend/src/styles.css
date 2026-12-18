@@ -54,7 +54,7 @@
   --video-bg: #000;
   --overlay-bg: rgba(10, 11, 13, 0.84);   /* 视频画面上的标签底，不用模糊 */
 
-  /* 动效：时长统一乘 --motion-scale，录制教学视频时可整体放慢；减少动效时归零 */
+  /* 动效：时长统一乘 --motion-scale，制作教学视频时可整体放慢；减少动效时归零 */
   --motion-scale: 1;
   --motion-fast: calc(120ms * var(--motion-scale));
   --motion-std: calc(200ms * var(--motion-scale));

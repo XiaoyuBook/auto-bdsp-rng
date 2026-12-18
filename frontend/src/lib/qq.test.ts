@@ -11,7 +11,7 @@ const { effect, request } = vi.hoisted(() => ({
 }));
 
 vi.mock('react', async (original) => ({ ...(await original<typeof import('react')>()), useEffect: effect }));
-vi.mock('../store', () => ({ api: () => ({ request }), setState: vi.fn(), setUi: vi.fn(), useStore: (select: (s: { ui: { record: boolean } }) => unknown) => select({ ui: { record: false } }) }));
+vi.mock('../store', () => ({ api: () => ({ request }), setState: vi.fn(), setUi: vi.fn() }));
 
 beforeEach(() => {
   effect.mockClear();

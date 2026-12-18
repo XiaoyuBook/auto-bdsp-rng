@@ -31,10 +31,7 @@ function openPreview() {
       toast(`无法打开独立预览：${error instanceof Error ? error.message : String(error)}`, 'error'),
     );
   } else {
-    // 浏览器预览窗沿用主窗地址参数；菜单里打开的录制模式也带过去。
-    const url = new URL(location.href.split('#')[0]);
-    if (getState().ui.record) url.searchParams.set('mode', 'record');
-    window.open(`${url}#/preview`, 'preview', 'width=800,height=480');
+    window.open(location.href.split('#')[0] + '#/preview', 'preview', 'width=800,height=480');
   }
 }
 
