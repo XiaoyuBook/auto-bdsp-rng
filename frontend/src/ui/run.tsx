@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { Candidate, ControllerNeutral, Phase, StopReport, TimelineItem } from '../contract/types';
-import { api, etaNow, navigate, openLog, taskStopping, type TaskView } from '../store';
+import { api, etaNow, navigate, openLog, stopTask, taskStopping, type TaskView } from '../store';
 import { errorText } from '../lib/frames';
 import { fmtClock, fmtDuration, fmtElapsed, fmtInt, tid6 } from '../lib/format';
 import { I, Spinner } from './icons';
@@ -136,22 +136,16 @@ export function Timeline({ items, nowText, emptyText = '本轮尚无事件' }: {
 // ───────── 候选卡 ─────────
 export function CandidateCard({ c, title, note }: { c: Candidate; title: string; note?: string }) {
   return (
-    <div className="card">
-      <div className="card-h">
-        <h3>{title}</h3>
+    <section className="gsec" data-tour="run-locked">
+      <h2 className="gsec-t">
+        {title}
         {note && <span className="tag link">{note}</span>}
-        <span className="sp" />
-        <Shiny v={c.shiny} />
-      </div>
-      <div className="card-b col" style={{ gap: 10 }}>
+        <span className="gsec-aside"><Shiny v={c.shiny} /></span>
+      </h2>
+      <div className="grp">
         <div className="cand">
-          <Sprite id={c.species} size="lg" />
-          <div className="col" style={{ gap: 2 }}>
-            <div style={{ fontSize: 16, fontWeight: 500 }}>{spName(c.species)}</div>
-            <div className="dim" style={{ fontSize: 12 }}>
-              Adv <b className="num" style={{ color: 'var(--tx-1)' }}>{fmtInt(c.adv)}</b> · {c.nature} · {c.characteristic}
-            </div>
-          </div>
+          <b>{spName(c.species)}</b>
+          <small>Adv <b className="num">{fmtInt(c.adv)}</b> · {c.nature} · {c.characteristic}</small>
         </div>
         <div className="ivs">
           {c.ivs.map((v, i) => (
@@ -162,7 +156,7 @@ export function CandidateCard({ c, title, note }: { c: Candidate; title: string;
           ))}
         </div>
       </div>
-    </div>
+    </section>
   );
 }
 
@@ -171,11 +165,12 @@ export function FrozenCard({ task, nextEstimate, nextReason, onOpenDelay }: { ta
   const s = task.summary;
   if (!s) return null;
   return (
-    <div className="card" data-testid="frozen">
-      <div className="card-h">
-        <h3>本轮 delay</h3>
-        <span className="tag"><I.lock s={11} />轮次开始时冻结</span>
-      </div>
+    <section className="gsec" data-testid="frozen">
+      <h2 className="gsec-t">
+        本轮 delay
+        <span className="gsec-aside"><I.lock s={11} /> 轮次开始时冻结</span>
+      </h2>
+      <div className="grp">
       <div className="freeze">
         <div>
           <dt>本轮使用</dt>
@@ -193,11 +188,13 @@ export function FrozenCard({ task, nextEstimate, nextReason, onOpenDelay }: { ta
         </div>
       </div>
       {onOpenDelay && (
-        <div style={{ padding: '0 14px 10px' }}>
-          <button className="btn link sm" onClick={onOpenDelay}>调整 delay 策略（下轮生效）</button>
-        </div>
+        <button className="lrow lrow-btn" onClick={onOpenDelay}>
+          <span className="lrow-k">调整 delay 策略（下轮生效）</span>
+          <I.chevron s={14} className="lrow-chev" />
+        </button>
       )}
-    </div>
+      </div>
+    </section>
   );
 }
 
@@ -225,14 +222,12 @@ export function RecentRounds({ task }: { task: TaskView }) {
   const all = [...task.history, ...(task.summary ? [task.summary] : [])].slice(-8);
   if (!all.length) return null;
   return (
-    <div className="card">
-      <div className="card-h">
-        <h3>本次运行</h3>
-        <span className="dim" style={{ fontSize: 12 }}>已运行 {fmtElapsed(Date.now() - task.startedAt)}</span>
-        <span className="sp" />
-        <button className="btn link sm" onClick={() => navigate('records', { runId: task.runId })}>全部记录</button>
-      </div>
-      <div className="card-b hist">
+    <section className="gsec">
+      <h2 className="gsec-t">
+        本次运行
+        <button className="btn link sm gsec-act" onClick={() => navigate('records', { runId: task.runId })}>全部记录</button>
+      </h2>
+      <div className="grp grp-pad hist">
         {all.map((r) => {
           const o = OUTCOME[r.outcome];
           return (
@@ -243,6 +238,28 @@ export function RecentRounds({ task }: { task: TaskView }) {
           );
         })}
       </div>
+    </section>
+  );
+}
+
+// ───────── 底部操作栏 ─────────
+/** 运行中常驻在页底：左侧是当前状态或停止进度，右侧是停止按钮，滚到哪里都能停。 */
+export function RunBar({ task, status }: { task: TaskView; status: string }) {
+  if (task.status === 'stopped') return null;
+  const stopping = taskStopping(task);
+  return (
+    <div className="actionbar" data-tour="run-actionbar">
+      {stopping || task.status === 'preparing' ? <StoppingNote task={task} /> : (
+        <div className="ab-status">
+          <span className="dot sig live" />
+          <span className="ab-t"><b>运行中：{status}</b><small>第 {task.round} 轮，已运行 {fmtElapsed(Date.now() - task.startedAt)}</small></span>
+        </div>
+      )}
+      <span className="sp" />
+      <button className="btn danger lg" onClick={stopTask} disabled={stopping} data-testid="stop">
+        {stopping ? <Spinner /> : <I.stop s={13} />}
+        {stopping ? '正在停止…' : task.status === 'preparing' ? '取消准备' : '停止'}
+      </button>
     </div>
   );
 }
