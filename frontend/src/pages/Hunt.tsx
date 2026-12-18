@@ -349,7 +349,54 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
               <p className="gnote hint-d">你已知道 Seed 并推进过一段。程序先校正当前位置再搜索。</p>
             </section>
           )}
+        </div>
 
+        <div className="cfg-col">
+          {/* 队首同步 SPEC-09：两种初始队首状态共用原版脚本槽 */}
+          {!starter && (
+            <section className="gsec" data-tour="hunt-group-sync">
+              <h2 className="gsec-t">队首</h2>
+              <div className="grp">
+                <div className="lrow">
+                  {rowKey(<label htmlFor="hunt-sync-mode">队首同步</label>, syncEnabled ? '选择存档中的队首状态，重开后以此为准。' : undefined)}
+                  <select className="sel soft" id="hunt-sync-mode" value={syncMode} onChange={(e) => set({ syncMode: e.target.value as HuntSyncMode })}>
+                    <option value="off">关闭</option>
+                    <option value="noSync">首位普通精灵（双表）</option>
+                    <option value="sync">首位同步精灵（双表）</option>
+                  </select>
+                </div>
+                {syncEnabled && (
+                  <div className="lrow">
+                    {rowKey(<label htmlFor="hunt-sync-nature">同步性格</label>, '同步表按队首同步精灵的性格筛选，非同步表继续使用目标筛选中的性格。')}
+                    <select className="sel soft" id="hunt-sync-nature" value={cfg.syncNature ?? ''} onChange={(e) => set({ syncNature: e.target.value })}>
+                      <option value="">选择同步性格</option>
+                      {natureOptions().map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                    </select>
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+
+          {/* 眼睛识别 */}
+          <section className="gsec" data-tour="hunt-group-eye">
+            <h2 className="gsec-t">眼睛识别</h2>
+            <div className={'grp' + (eyeState === 'miss' ? ' missing' : '')}>
+              <SeedConfigField
+                layout="rows"
+                scope="hunt.seed"
+                label="Seed 配置"
+                value={cfg.seedConfigId}
+                fixedId={starter ? 'config_starter.json' : undefined}
+                kinds={['normal']}
+                onChange={(id) => set({ seedConfigId: id })}
+              />
+            </div>
+          </section>
+        </div>
+
+        {/* 第二排与上一排左右对齐：时序与判闪、脚本 */}
+        <div className="cfg-col">
           {/* 时序与判闪 */}
           <section className="gsec" data-tour="hunt-group-timing">
             <h2 className="gsec-t">时序与判闪</h2>
@@ -404,48 +451,6 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
         </div>
 
         <div className="cfg-col">
-          {/* 队首同步 SPEC-09：两种初始队首状态共用原版脚本槽 */}
-          {!starter && (
-            <section className="gsec" data-tour="hunt-group-sync">
-              <h2 className="gsec-t">队首</h2>
-              <div className="grp">
-                <div className="lrow">
-                  {rowKey(<label htmlFor="hunt-sync-mode">队首同步</label>, syncEnabled ? '选择存档中的队首状态，重开后以此为准。' : undefined)}
-                  <select className="sel soft" id="hunt-sync-mode" value={syncMode} onChange={(e) => set({ syncMode: e.target.value as HuntSyncMode })}>
-                    <option value="off">关闭</option>
-                    <option value="noSync">首位普通精灵（双表）</option>
-                    <option value="sync">首位同步精灵（双表）</option>
-                  </select>
-                </div>
-                {syncEnabled && (
-                  <div className="lrow">
-                    {rowKey(<label htmlFor="hunt-sync-nature">同步性格</label>, '同步表按队首同步精灵的性格筛选，非同步表继续使用目标筛选中的性格。')}
-                    <select className="sel soft" id="hunt-sync-nature" value={cfg.syncNature ?? ''} onChange={(e) => set({ syncNature: e.target.value })}>
-                      <option value="">选择同步性格</option>
-                      {natureOptions().map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-                    </select>
-                  </div>
-                )}
-              </div>
-            </section>
-          )}
-
-          {/* 眼睛识别 */}
-          <section className="gsec" data-tour="hunt-group-eye">
-            <h2 className="gsec-t">眼睛识别</h2>
-            <div className={'grp' + (eyeState === 'miss' ? ' missing' : '')}>
-              <SeedConfigField
-                layout="rows"
-                scope="hunt.seed"
-                label="Seed 配置"
-                value={cfg.seedConfigId}
-                fixedId={starter ? 'config_starter.json' : undefined}
-                kinds={['normal']}
-                onChange={(id) => set({ seedConfigId: id })}
-              />
-            </div>
-          </section>
-
           {/* 脚本 */}
           <section className="gsec" data-tour="hunt-group-scripts">
             <h2 className="gsec-t">脚本</h2>
@@ -574,8 +579,8 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
   );
 }
 
-/** 控件统一宽度，右侧取值列对齐。 */
-const CTL_W = 196;
+/** 控件统一宽度，右侧取值列对齐。宽度由样式变量 --ctl-w 决定，选择框与数字框共用。 */
+const CTL_W = 'var(--ctl-w)';
 
 /** 悬停浮出、点击固定的浮层状态：移开时稍等再收起，让指针能穿过按钮与浮层之间的间隙。 */
 function useHoverPin() {

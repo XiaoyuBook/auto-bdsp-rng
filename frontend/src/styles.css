@@ -573,13 +573,28 @@ input.switch:disabled { opacity: 0.4; cursor: not-allowed; }
 /* 操作栏左侧的悬停说明靠按钮左缘展开，避免越出页面左边被裁掉 */
 .ab-opts .tipped[data-tip]::after { left: 0; transform: translateY(4px); }
 .ab-opts .tipped[data-tip]:hover::after, .ab-opts .tipped[data-tip]:focus-visible::after { transform: none; }
-@container (max-width: 760px) { .hunt-bar .ab-opts { width: 100%; } }
+/* 宽度够时操作栏保持一行：起点与次数不压缩，启动检查的文字先省略，开始按钮始终在最右。 */
+.hunt-bar { flex-wrap: nowrap; }
+.hunt-bar .ab-opts { flex: none; }
+.hunt-bar .ab-check { flex: 0 1 auto; }
+.hunt-bar .ab-check .ab-t b, .hunt-bar .ab-check .ab-t small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.hunt-bar > .btn { flex: none; }
+@container (max-width: 760px) { .hunt-bar { flex-wrap: wrap; } .hunt-bar .ab-opts { width: 100%; } }
 
 /* 定点配置：右侧取值控件统一宽度，左缘与右缘都对齐 */
-.hunt-cfg .lrow > .inp.soft, .hunt-cfg .lrow > .sel.soft, .hunt-cfg .lrow > button.sel.soft { width: 196px; min-width: 0; max-width: 50%; }
-.hunt-cfg .grp .slot { grid-template-columns: minmax(0, 1fr) min(196px, 50%); }
+.hunt-cfg { --ctl-w: min(196px, 50%); }
+/* 宽屏时标题行、两列卡片和底部操作栏内容同宽，保存与开始按钮的右缘对齐卡片右缘。 */
+.hunt-cfg > .page-hero { max-width: 1180px; }
+.hunt-cfg > .hunt-bar { padding-right: calc(var(--page-px) + max(0px, 100% - 1180px)); }
+.hunt-cfg .lrow > .inp.soft, .hunt-cfg .lrow > .sel.soft, .hunt-cfg .lrow > button.sel.soft { width: var(--ctl-w); min-width: 0; max-width: none; flex: none; }
+.hunt-cfg .grp .slot { grid-template-columns: minmax(0, 1fr) var(--ctl-w); }
+.hunt-cfg .lrow > .row { flex: none; }
+/* 行尾的文字按钮让文字右缘落在内容线上，与选择框、开关和箭头对齐。 */
+.hunt-cfg .grp .tgt-sp, .hunt-cfg .grp .tgt-g { padding-right: 14px; }
+.hunt-cfg .grp .tgt-sp > .btn.ghost.sm:last-child { margin-right: -9px; }
+.hunt-cfg .grp .tgt-g > .btn.ghost.xs:last-child, .hunt-cfg .seedf-rows .lrow > .btn.ghost.xs:last-child { margin-right: -7px; }
 .seedf-rows .seed-sum.compact { flex: 1; min-width: 0; flex-wrap: nowrap; overflow: hidden; white-space: nowrap; }
-.seedf-rows .seedf-fixed { width: 196px; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.seedf-rows .seedf-fixed { width: var(--ctl-w, 196px); max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .seedf-rows > * + * { background-image: linear-gradient(var(--line), var(--line)); background-repeat: no-repeat; background-size: calc(100% - 14px) 1px; background-position: 14px 0; }
 .seedf-rows .btn.ghost { color: var(--tx-3); }
 .seedf-rows .btn.ghost:hover:not(:disabled) { color: var(--tx-1); }

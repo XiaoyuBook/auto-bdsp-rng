@@ -7,6 +7,37 @@ import { Popover } from './common';
 const CAT: Record<string, string> = { seed: '测种', advance: '过帧', transition: '过场', shiny: '撞闪', reverse: '捕捉反查', escape: '逃跑', record: '录像', naming: '取名', misc: '其他' };
 
 let cache: ScriptFile[] | null = null;
+
+export const POP_W = 300;
+const POP_H = 360;
+export const POP_GAP = 4;
+export type Place = { end: boolean; up: boolean; maxH: number };
+type Rect = { left: number; right: number; top: number; bottom: number };
+const DOWN: Place = { end: false, up: false, maxH: POP_H };
+
+/**
+ * 浮层只能显示在可见区域 box 内（页面滚动区、底部操作栏之上）。默认在按钮下方左对齐；
+ * 右侧放不下时与按钮右缘对齐向左展开，下方放不下且上方更宽时向上展开，高度不超过所在一侧的空间。
+ */
+export function placePopover(r: Rect, box: Rect): Place {
+  const below = box.bottom - r.bottom - POP_GAP;
+  const above = r.top - box.top - POP_GAP;
+  const up = below < 240 && above > below;
+  return { end: r.left + Math.max(r.right - r.left, POP_W) > box.right, up, maxH: Math.max(160, Math.min(POP_H, up ? above : below)) };
+}
+
+function placement(el: HTMLElement | null): Place {
+  if (!el) return DOWN;
+  const box = { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    if (getComputedStyle(p).overflowY === 'visible') continue;
+    const b = p.getBoundingClientRect();
+    Object.assign(box, { left: Math.max(box.left, b.left), top: Math.max(box.top, b.top), right: Math.min(box.right, b.right), bottom: Math.min(box.bottom, b.bottom) });
+  }
+  const bar = el.closest('.page')?.querySelector(':scope > .actionbar');
+  if (bar) box.bottom = Math.min(box.bottom, bar.getBoundingClientRect().top);
+  return placePopover(el.getBoundingClientRect(), box);
+}
 export async function listScripts(force = false) {
   if (!cache || force) cache = await api().request('scripts.list', {});
   return cache;
@@ -20,6 +51,7 @@ export function ScriptPicker({ value, onChange, category, placeholder = '选择�
   const [list, setList] = useState<ScriptFile[]>([]);
   const [q, setQ] = useState('');
   const [act, setAct] = useState(0);
+  const [place, setPlace] = useState<Place>(DOWN);
   const btn = useRef<HTMLButtonElement>(null);
   const connected = useStore((s) => s.connected);
   useEffect(() => {
@@ -31,6 +63,7 @@ export function ScriptPicker({ value, onChange, category, placeholder = '选择�
       // SPEC-03/19：取消后重新补齐时从完整文件列表开始，旧搜索和键盘选中行都不能带入。
       setQ('');
       setAct(0);
+      setPlace(placement(btn.current));
       setOpen(true);
       btn.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
     }
@@ -55,6 +88,7 @@ export function ScriptPicker({ value, onChange, category, placeholder = '选择�
         className={'sel ' + (missing ? 'bad' : '')}
         style={{ width: '100%', textAlign: 'left', display: 'flex', alignItems: 'center', gap: 6, borderColor: missing ? 'var(--warn-line)' : undefined }}
         onClick={() => {
+          setPlace(placement(btn.current));
           setOpen((o) => !o);
           listScripts(true).then(setList);
         }}
@@ -64,7 +98,7 @@ export function ScriptPicker({ value, onChange, category, placeholder = '选择�
         {value ? <span className="ellipsis">{value}</span> : <span className={missing ? 'warn-t' : 'dim'}>{placeholder}</span>}
         {cur && cur.params._闪帧 !== undefined && <span className="tag gold" style={{ marginLeft: 'auto' }}>_闪帧 {cur.params._闪帧}</span>}
       </button>
-      <Popover open={open} onClose={() => setOpen(false)} anchorRef={btn} className="picker" style={{ top: 34, left: 0, width: 'max(100%, 300px)' }}>
+      <Popover open={open} onClose={() => setOpen(false)} anchorRef={btn} className="picker" style={{ ...(place.up ? { bottom: `calc(100% + ${POP_GAP}px)` } : { top: `calc(100% + ${POP_GAP}px)` }), ...(place.end ? { right: 0 } : { left: 0 }), width: `max(100%, ${POP_W}px)`, maxHeight: place.maxH }}>
         <div style={{ padding: 8, borderBottom: '1px solid var(--line)' }}>
           <div className="row" style={{ position: 'relative' }}>
             <I.search s={14} className="dim" style={{ position: 'absolute', left: 9 }} />

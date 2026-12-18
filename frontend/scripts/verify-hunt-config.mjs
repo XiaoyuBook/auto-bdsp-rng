@@ -109,6 +109,35 @@ try {
   await toggle(run).check();
   await openDelay(run, 72);
   await run.close();
+  // 对齐：原反例为 1411 宽（实机 150% 缩放）时数字框比选择框宽、两列第二排标题错开、开始按钮被挤到下一行。
+  for (const width of [900, 1150, 1411, 2000, 2600]) {
+    const view = await browser.newPage({ viewport: { width, height: 900 } });
+    await view.goto(`${base}?scene=setup&page=hunt`);
+    await view.getByTestId('target-name').waitFor();
+    const layout = await view.evaluate(() => {
+      const box = (el) => el.getBoundingClientRect();
+      const cards = [...document.querySelectorAll('.hunt-cfg .cfg-cols .grp')].map((grp) => ({
+        line: Math.round(box(grp).right - 14),
+        controls: [...grp.querySelectorAll('.lrow > .sel, .lrow > .inp, .lrow > .row, .slot > :last-child')].map((el) => [Math.round(box(el).left), Math.round(box(el).right)]),
+        ends: [...grp.querySelectorAll('.lrow > .switch, .lrow-chev')].map((el) => Math.round(box(el).right)),
+      }));
+      const heads = Object.fromEntries([...document.querySelectorAll('.hunt-cfg .gsec-t')].map((el) => [el.textContent.replace(/[^\u4e00-\u9fa5]/g, '').slice(0, 5), [Math.round(box(el).left), Math.round(box(el).top)]]));
+      const start = box(document.querySelector('[data-testid=start]'));
+      const seg = box(document.querySelector('.hunt-bar .ab-opts'));
+      return { cards, heads, start: [Math.round(start.right), Math.round(start.top), Math.round(start.bottom)], seg: [Math.round(seg.top), Math.round(seg.bottom)], save: Math.round(box(document.querySelector('.hunt-cfg .page-hero .btn:last-child')).right), cols: Math.round(box(document.querySelector('.hunt-cfg .cfg-cols')).right) };
+    });
+    for (const card of layout.cards) {
+      for (const [, right] of card.controls) assert.ok(Math.abs(right - card.line) <= 1, `${width}: 控件右缘 ${right} 应在 ${card.line}`);
+      assert.equal(new Set(card.controls.map(([left]) => left)).size <= 1, true, `${width}: 同一卡片控件左缘 ${JSON.stringify(card.controls)}`);
+      for (const right of card.ends) assert.ok(Math.abs(right - card.line) <= 1, `${width}: 开关或箭头右缘 ${right} 应在 ${card.line}`);
+    }
+    const [timing, scripts] = [layout.heads['时序与判闪'], layout.heads['脚本']];
+    if (timing[0] !== scripts[0]) assert.equal(timing[1], scripts[1], `${width}: 两列第二排标题应同高`);
+    assert.equal(layout.start[0], layout.cols, `${width}: 开始按钮右缘对齐卡片`);
+    assert.equal(layout.save, layout.cols, `${width}: 保存按钮右缘对齐卡片`);
+    if (timing[0] !== scripts[0]) assert.ok(layout.start[1] < layout.seg[1] && layout.start[2] > layout.seg[0], `${width}: 开始按钮与起点在同一行`);
+    await view.close();
+  }
   console.log('Hunt UI checks passed.');
 } finally {
   await browser.close();
