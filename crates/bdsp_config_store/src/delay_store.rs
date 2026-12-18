@@ -163,43 +163,9 @@ struct Document {
     modes: BTreeMap<u32, BTreeMap<String, Vec<DelaySample>>>,
 }
 
-// SPEC-9C：备份工具可恢复 LastWriteTime，长度和写入时间相同也不能复用已替换的校准库。
-// 查询文件系统变更时间，避免每次估算都读取完整历史。
-#[derive(Clone, Copy, PartialEq)]
-struct FileStamp {
-    modified: std::time::SystemTime,
-    len: u64,
-    change: (i64, i64),
-}
-
-#[cfg(windows)]
-fn change_time(file: &std::fs::File) -> std::io::Result<(i64, i64)> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
-    };
-    let mut info = FILE_BASIC_INFO::default();
-    // SAFETY：借用的文件句柄在同步调用内有效，缓冲区类型及长度与 FileBasicInfo 一致。
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileBasicInfo,
-            std::ptr::from_mut(&mut info).cast(),
-            size_of::<FILE_BASIC_INFO>() as u32,
-        )
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok((info.CreationTime, info.ChangeTime))
-}
-
-#[cfg(unix)]
-fn change_time(file: &std::fs::File) -> std::io::Result<(i64, i64)> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = file.metadata()?;
-    Ok((meta.ctime(), meta.ctime_nsec()))
-}
+// SPEC-9C：备份工具可恢复 LastWriteTime，且 Windows NTFS ChangeTime 受系统时钟 tick 粒度（约 15.6ms）限制；
+// 仅靠元数据无法可靠识别同长度、同时间窗口内的原地替换，直接比对文件字节以杜绝漏检，同时在未变更时跳过 JSON 解析与全量校验。
+type FileStamp = Vec<u8>;
 
 /// 持久化 Delay 样本仓库。宿主应在单一实例上串行提交，避免同目录多写入者覆盖快照。
 pub struct DelayStore {
@@ -222,15 +188,8 @@ impl DelayStore {
     }
 
     fn stamp(path: &Path) -> Result<Option<FileStamp>, StoreError> {
-        match std::fs::File::open(path) {
-            Ok(file) => {
-                let m = file.metadata()?;
-                Ok(Some(FileStamp {
-                    modified: m.modified()?,
-                    len: m.len(),
-                    change: change_time(&file)?,
-                }))
-            }
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -655,6 +614,40 @@ mod mutation_tests {
             let reopened = DelayStore::open(dir.path()).unwrap();
             assert_eq!(reopened.mode_samples(487, "property")[0], sample);
             std::fs::remove_file(dir.path().join("automation/delay-samples-v1.json")).unwrap();
+        }
+    }
+
+    #[test]
+    fn same_tick_in_place_replacement_with_restored_mtime_is_never_hidden() {
+        // SPEC-9C：同一系统时钟 tick 内原地覆写同长度内容并恢复 LastWriteTime 时，
+        // refresh 也必须识别文件内容变化并拒绝损坏版本，不能复用旧缓存。
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = DelayStore::open(dir.path()).unwrap();
+        store.append(387, "normal", vec![72], None, false).unwrap();
+        let path = dir.path().join("automation/delay-samples-v1.json");
+        let original = std::fs::read_to_string(&path).unwrap();
+
+        for version in 2..=9u32 {
+            // 先恢复为合法原件并刷新缓存，再紧邻原地覆写为同长度非法版本并恢复 mtime，
+            // 连续执行以覆盖 Windows NTFS ChangeTime 处于同一 15.6ms 时钟 tick 的场景。
+            std::fs::write(&path, &original).unwrap();
+            store.refresh().unwrap();
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let broken = original.replacen("\"version\": 1", &format!("\"version\": {version}"), 1);
+            assert_eq!(broken.len(), original.len());
+            std::fs::write(&path, &broken).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+
+            let err = store
+                .refresh()
+                .expect_err("同长度且恢复 mtime 的损坏替换必须被 refresh 拒绝");
+            assert!(err.to_string().contains("备份原文件"), "{err}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
         }
     }
 }

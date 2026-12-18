@@ -42,7 +42,7 @@ impl DelayStore {
             .push(sample.clone());
         let pending = Self {
             path: self.path.clone(),
-            stamp: self.stamp,
+            stamp: self.stamp.clone(),
             document: next,
             revision: self.revision,
         };
@@ -149,7 +149,7 @@ fn verify_retry(species: u32, mode: &str, fail: impl FnOnce(&mut DelayStore)) {
     let (_dir, mut store) = fixture();
     let bytes = fs::read(&store.path).unwrap();
     let document = serde_json::to_vec(&store.document).unwrap();
-    let stamp = store.stamp;
+    let stamp = store.stamp.clone();
     let revision = store.revision();
     fail(&mut store);
     assert_eq!(fs::read(&store.path).unwrap(), bytes);
