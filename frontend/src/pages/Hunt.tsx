@@ -523,6 +523,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
                   {p.status !== 'ok' && (p.fix || p.id === 'transitionConfig') && <button className={'btn xs ' + (p.required ? 'fix' : 'ghost')} onClick={() => fixItem(p)} data-fix={p.id}>{p.required ? '去补齐' : '设置'}</button>}
                 </div>
               ))}
+              {!shownChecks.length && <div className="check"><span className="ic">{checkedConfig !== cfg && !preflightError && profileValid ? <Spinner s={14} /> : <I.info s={14} className="dim" />}</span><span className="t dim">{idleStatus}</span></div>}
             </div>
           </section>
         </div>
@@ -537,7 +538,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
               <b>{miss.length === 1 ? `还差 1 项：${miss[0].label}` : `还差 ${miss.length} 项`}</b>
               <small>{miss.length === 1 && miss[0].detail && miss[0].why && miss[0].why !== miss[0].detail ? miss[0].why : readyCount > 0 ? `其余 ${readyCount} 项已就绪` : '补齐后即可开始'}</small>
             </span>
-            {miss.length === 1 && (miss[0].fix || miss[0].id === 'transitionConfig') && <button className="btn link" onClick={() => fixItem(miss[0])} data-testid="blocker-fix">去补齐</button>}
+            {miss.length === 1 && (miss[0].fix || miss[0].id === 'transitionConfig') && <button className="btn link" onClick={() => fixItem(miss[0])} aria-label={`去补齐：${miss[0].label}`} data-testid="blocker-fix">去补齐</button>}
           </div>
         ) : (
           <div className="ab-status">
@@ -582,7 +583,7 @@ function TargetEditor({ cfg, set, missing }: { cfg: HuntConfig; set: (p: Partial
                 value={t.species}
                 options={opts}
                 autoOpen
-                width={220}
+                width="100%"
                 ariaLabel="更换目标精灵"
                 placeholder="名称片段或图鉴号"
                 testId="species-search"
@@ -594,7 +595,7 @@ function TargetEditor({ cfg, set, missing }: { cfg: HuntConfig; set: (p: Partial
             )}
             <small className="num">#{String(t.species).padStart(3, '0')}{sp ? ` · Lv.${sp.level} · ${sp.flawless ? `保底 ${sp.flawless}V` : '无保底 V'}` : ''}</small>
           </div>
-          <button className="btn ghost sm" onClick={() => setPicking(true)} disabled={picking} data-testid="change-species">更换<I.chevron s={13} /></button>
+          <button className="btn ghost sm" onClick={() => setPicking(true)} disabled={picking} aria-label="更换精灵" data-testid="change-species">更换<I.chevron s={13} /></button>
         </div>
         <ol className="tgt-groups" data-testid="target-groups">
           {t.groups.map((g, i) => (

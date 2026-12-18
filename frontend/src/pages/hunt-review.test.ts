@@ -1043,3 +1043,43 @@ it('定点条件编辑显示实际生效的旧名称，未编辑时保留原值'
     expect(onChange).toHaveBeenCalledWith(value);
   }
 });
+
+// 审查反例（b4411bb6）：网关返回空检查项时启动检查区空着、空分组被样式隐藏；补齐与更换按钮的无障碍名称丢了对象。
+// 用固定种子生成检查项组合，失败时按 seed/case 重放；第 0 例固定为空列表。
+const CHECK_CASES = [5, 17, 20261218].flatMap((seed) => {
+  let x = seed;
+  const r = () => (x = (Math.imul(x, 1664525) + 1013904223) >>> 0) / 2 ** 32;
+  const labels = ['撞闪脚本', 'Seed 配置', '画面', '伊机控', '测种脚本'];
+  return Array.from({ length: 8 }, (_, i) => ({
+    seed, i,
+    checks: Array.from({ length: i === 0 ? 0 : Math.floor(r() * 5) }, (_, k): PreflightItem => {
+      const status = (['ok', 'missing', 'warn'] as const)[Math.floor(r() * 3)];
+      return { id: `c${k}`, label: labels[k], group: 'device', required: r() < 0.7, status, why: `原因 ${k}`,
+        ...(status === 'missing' ? { fix: { kind: 'editSeedConfig' as const, configId: 'cfg' } } : {}) };
+    }),
+  }));
+});
+it.each(CHECK_CASES)('启动检查区始终有行，按钮名称含可见文字与对象 seed=$seed case=$i', async ({ checks }) => {
+  const backend = new SampleBackend();
+  replayHuntChecks(backend, () => checks);
+  disconnect = connectBackend(backend);
+  setState(() => ({ connected: true, seedConfigs: backend.seedConfigs }));
+  const cfg = readyHunt(backend);
+  const view = mount(() => HuntConfigView({ cfg, savedConfig: cfg, dirty: false, setCfg: vi.fn(), applySaved: vi.fn() }));
+  view();
+  await vi.advanceTimersByTimeAsync(300);
+  const tree = view();
+  const rows = nodes(find(tree, 'preflight')).filter((node) => node.props.className === 'check');
+  const shown = checks.filter((item) => item.required || item.status !== 'ok');
+  expect(rows.length).toBe(Math.max(1, shown.length));
+  if (!shown.length) expect(text(rows[0]).length).toBeGreaterThan(0);
+  const editorNode = nodes(tree).find((node) => typeof node.type === 'function' && node.type.name === 'TargetEditor')!;
+  const editor = mount(() => (editorNode.type as (p: Node['props']) => ReactNode)(editorNode.props));
+  expect(find(editor(), 'change-species').props['aria-label']).toBe('更换精灵');
+  const miss = missingRequired(checks);
+  const fix = find(tree, 'blocker-fix');
+  if (miss.length === 1) {
+    expect(fix.props['aria-label']).toBe(`去补齐：${miss[0].label}`);
+    expect(fix.props['aria-label']).toContain(text(fix.props.children));
+  } else expect(fix).toBeUndefined();
+});

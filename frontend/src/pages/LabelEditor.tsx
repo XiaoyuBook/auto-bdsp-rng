@@ -17,7 +17,7 @@ import { PALETTE } from '../ui/palette';
 type EditTarget = 'target' | 'range';
 /** 列表中的新建条目 */
 const NEW = '\u0000new';
-const COLORS = { target: PALETTE.sig, range: PALETTE.warn, match: '#7ee787' };
+const COLORS = { target: PALETTE.sig, range: PALETTE.warn, match: PALETTE.good };
 const hasArea = (r: Rect) => r.w > 0 && r.h > 0;
 const sameRect = (a: Rect, b: Rect) => a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
 
