@@ -1,17 +1,17 @@
 import { errorText } from '../lib/frames';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { HuntConfig, HuntDelayUpdate, HuntScriptSlot, HuntSyncMode, PreflightItem, ScriptFile, SeedConfig, StartPoint, TargetFilter, TrainerProfile } from '../contract/types';
 import { applyHuntDelayUpdates, DEFAULT_HUNT_PROFILE, huntDelay, huntDelayUpdates, huntShinyThreshold, huntTransitionHint, HUNT_PROFILE_ERROR, HUNT_VERSION_LABELS, MAX_HUNT_REVERSE_WINDOW, MAX_HUNT_SEARCH_RANGE, MAX_HUNT_TRAINER_ID, normalizeHuntConfig, shinyThresholdText, STRATEGY, validHuntProfile } from '../lib/hunt';
 import { HuntDelayModal } from './HuntDelayModal';
 import { api, beginSeedEdit, clearFix, dismissTask, isBlinkPhase, missingRequired, preflightItems, taskStopping, requestFix, setState, shallow, toast, useStore, getState } from '../store';
 import { I, Spinner } from '../ui/icons';
-import { Modal, NumInput, Seg, Sprite, rowKey } from '../ui/common';
+import { HintIcon, Modal, NumInput, Seg, Sprite, rowKey } from '../ui/common';
 import { ScriptPicker } from '../ui/ScriptPicker';
-import { STATS, isStarter, spName, speciesById } from '../data/game';
+import { STATS, STATS_SHORT, isStarter, spName, speciesById } from '../data/game';
 import { DESKTOP_CHARACTERISTICS } from '../desktop/characteristics';
 import { SearchMulti, SearchSelect, natureOptions, speciesOptions } from '../ui/SearchSelect';
 import { SeedConfigField, SeedEditCard, useScopedSeedEditor, useSeedConfigs } from '../ui/SeedConfigEditor';
-import { ABILITY_TEXT, GENDER_TEXT, IV_RANGE, RULE_TEXT, SHINY_TEXT, SIZE_RANGE, STAT_RANGE, characteristicName, characteristicOptions, emptyGroup, filterCharacteristicIds, groupParts, isShinyFilter, normalizeSizeRange, normalizeTargetFilter, targetSummary } from '../lib/target';
+import { ABILITY_TEXT, FILTER_KEYS, GENDER_TEXT, IV_RANGE, RULE_TEXT, SHINY_TEXT, SIZE_RANGE, STAT_RANGE, activeFields, characteristicName, characteristicOptions, clearFilterField, emptyGroup, filterCharacteristicIds, fixedReason, groupConflicts, groupParts, isShinyFilter, normalizeSizeRange, normalizeTargetFilter, possibleValues, seedFilterField, targetSummary, type FilterKey } from '../lib/target';
 import { fmtInt, normSeed } from '../lib/format';
 import {
   AdvAxis, CandidateCard, Countdown, FrozenCard, HUNT_PHASES, PhaseStrip, RecentRounds, RunBar, STARTER_PHASES, SeedLine, StopReportCard, Timeline, phaseName,
@@ -641,16 +641,21 @@ function TargetEditor({ cfg, set, missing }: { cfg: HuntConfig; set: (p: Partial
           <button className="btn ghost sm" onClick={() => setPicking(true)} disabled={picking} aria-label="更换精灵" data-testid="change-species">更换<I.chevron s={13} /></button>
         </div>
         <ol className="tgt-groups" data-testid="target-groups">
-          {t.groups.map((g, i) => (
+          {t.groups.map((g, i) => {
+            // 换精灵后保留的旧条件可能永远满足不了，在摘要里标出来。
+            const bad = groupConflicts(t.species, g);
+            return (
             <li key={i} className="lrow tgt-g" data-testid="target-group">
               <span className="tgt-n">条件组 {i + 1}</span>
               <span className="tgt-parts">
                 {groupParts(g).map((p) => (
-                  <span key={p.k} className={'tgt-p ' + (p.k === 'shiny' && isShinyFilter(g.shiny) ? 'gold' : '')}>
+                  <span key={p.k} className={'tgt-p ' + (bad.includes(p.k as FilterKey) ? 'bad' : p.k === 'shiny' && isShinyFilter(g.shiny) ? 'gold' : '')}
+                    title={bad.includes(p.k as FilterKey) ? `${spName(t.species)}不会满足这项` : undefined}>
                     {p.k !== 'shiny' && p.k !== 'natures' && <em>{p.label}</em>}
                     {p.text}
                   </span>
                 ))}
+                {bad.length > 0 && <span className="tag warn" data-testid="group-conflict">不会命中</span>}
               </span>
               <button className="btn ghost xs" onClick={() => setEditing({ index: i, value: g })} data-testid="edit-group"><I.sliders s={12} />编辑</button>
               <button
@@ -663,10 +668,11 @@ function TargetEditor({ cfg, set, missing }: { cfg: HuntConfig; set: (p: Partial
                 <I.x s={12} />删除
               </button>
             </li>
-          ))}
+            );
+          })}
         </ol>
         <div className="lrow">
-          <button className="btn link" onClick={() => setEditing({ index: null, value: emptyGroup() })} data-testid="add-group"><I.plus s={14} />添加条件组</button>
+          <button className="btn link" onClick={() => setEditing({ index: null, value: emptyGroup(t.species) })} data-testid="add-group"><I.plus s={14} />添加条件组</button>
         </div>
       </div>
       <p className="gnote">{RULE_TEXT}。一次任务只刷一种宝可梦；换精灵时保留已有条件组。</p>
@@ -722,7 +728,11 @@ export function FilterModal({ species, index, isNew, value, onChange, onClose, c
   characteristics?: string[][];
 }) {
   const [f, setF] = useState<TargetFilter>(value);
+  // 打开的条件项。多选和范围项打开后可以先不选，确认时没选的按不限保存。
+  const [on, setOn] = useState<FilterKey[]>(() => activeFields(value) as FilterKey[]);
   const sp = speciesById.get(species);
+  const can = possibleValues(species);
+  const bad = groupConflicts(species, f);
   const ivMin = f.ivMin ?? [0, 0, 0, 0, 0, 0];
   const ivMax = f.ivMax ?? [31, 31, 31, 31, 31, 31];
   const stMin = f.statMin ?? [null, null, null, null, null, null];
@@ -730,16 +740,90 @@ export function FilterModal({ species, index, isNew, value, onChange, onClose, c
   const height = f.height ?? [SIZE_RANGE.min, SIZE_RANGE.max];
   const weight = f.weight ?? [SIZE_RANGE.min, SIZE_RANGE.max];
   const natOpts = useMemo(() => natureOptions().map((o) => ({ value: o.value, label: o.label })), []);
-  const chOpts = useMemo(() => characteristicOptions(characteristics).map(({ id, label, stat }) => ({
-    value: String(id), label, group: `最高项：${STATS[stat]}`,
-  })), [characteristics]);
+  const chosenIds = filterCharacteristicIds(f);
+  // 保底 V 的精灵只剩 6 种个性，直接平铺；已选但不可能出现的保留在末尾，方便取消。
+  const fewChars = can.characteristicIds.length <= 6;
+  const chOpts = characteristicOptions(characteristics)
+    .filter(({ id }) => can.characteristicIds.includes(id) || chosenIds.includes(id))
+    .map(({ id, label, stat }) => ({
+      value: String(id), label: fewChars ? `${STATS_SHORT[stat]} · ${label}` : label,
+      group: fewChars ? undefined : STATS[stat],
+      warn: can.characteristicIds.includes(id) ? undefined : `${spName(species)}不会出现这种个性`,
+    }));
   const setAt = <T,>(arr: T[], i: number, v: T) => arr.map((x, j) => (j === i ? v : x));
+  const toggle = (k: FilterKey) => {
+    if (on.includes(k)) {
+      setOn(on.filter((x) => x !== k));
+      setF(clearFilterField(f, k));
+    } else {
+      setOn([...on, k]);
+      setF(seedFilterField(f, k, species));
+    }
+  };
+  // 单选项：只列该精灵可能出现的值；已选的不可能值单独列出并标红，方便改掉。
+  const single = <T extends string | number>(current: T | undefined, values: readonly T[], text: (v: T) => string, set: (v: T) => void) => (
+    <Seg value={current as T} onChange={set} options={[...values, ...(current !== undefined && !values.includes(current) ? [current] : [])].map((v) => ({
+      v, l: text(v), ...(values.includes(v) ? {} : { title: `${spName(species)}不会出现`, attrs: { 'data-bad': '' } }),
+    }))} />
+  );
+  const sections: Record<FilterKey, () => ReactNode> = {
+    shiny: () => single(
+      can.shiny.includes('square') && !can.shiny.includes('either') && f.shiny === 'either' ? 'square' : f.shiny,
+      can.shiny, (v) => SHINY_TEXT[v], (v) => setF({ ...f, shiny: v })),
+    ability: () => single(f.ability === 'any' ? undefined : f.ability, can.ability, (v) => ABILITY_TEXT[v], (v) => setF({ ...f, ability: v })),
+    gender: () => single(f.gender === 'any' ? undefined : f.gender, can.gender, (v) => GENDER_TEXT[v], (v) => setF({ ...f, gender: v })),
+    natures: () => (
+      // SPEC-21：与自动搜索按相同的性格名勾选，未改动该项时保留旧档原文。
+      <SearchMulti value={f.natures?.map((name) => name.trim()) ?? []} options={natOpts} onChange={(v) => setF({ ...f, natures: v })} placeholder="输入性格片段，例如「胆」" emptyLabel="未选" testId="nature-multi" />
+    ),
+    characteristics: () => (
+      <SearchMulti value={chosenIds.map(String)} options={chOpts} searchable={!fewChars} emptyLabel="未选" onChange={(values) => {
+        const ids = values.map(Number);
+        setF({ ...f, characteristicIds: ids, characteristics: ids.flatMap((id) => characteristicName(id) ?? []) });
+      }} placeholder="输入个性片段，例如「喜欢」" testId="char-multi" />
+    ),
+    iv: () => (
+      <div className="statgrid">
+        {STATS.map((n, i) => (
+          <label key={n}>
+            <span>{n}</span>
+            <RangePair label={`${n} IV`} lo={ivMin[i]} hi={ivMax[i]} min={IV_RANGE.min} max={IV_RANGE.max} onChange={(lo, hi) => setF({ ...f, ivMin: setAt(ivMin, i, lo ?? 0), ivMax: setAt(ivMax, i, hi ?? 31) })} />
+          </label>
+        ))}
+      </div>
+    ),
+    stat: () => (
+      <div className="statgrid">
+        {STATS.map((n, i) => (
+          <label key={n}>
+            <span>{n}</span>
+            <RangePair label={`${n} 能力值`} nullable lo={stMin[i]} hi={stMax[i]} min={STAT_RANGE.min} max={STAT_RANGE.max} onChange={(lo, hi) => setF({ ...f, statMin: setAt(stMin, i, lo), statMax: setAt(stMax, i, hi) })} />
+          </label>
+        ))}
+      </div>
+    ),
+    // SPEC-09: 回到 0–255 全范围时移除字段，避免误触发同步体型双表筛选。
+    height: () => <RangePair label="身高" lo={height[0]} hi={height[1]} min={SIZE_RANGE.min} max={SIZE_RANGE.max} onChange={(lo, hi) => setF(normalizeTargetFilter({ ...f, height: normalizeSizeRange(lo, hi) }))} />,
+    weight: () => <RangePair label="体重" lo={weight[0]} hi={weight[1]} min={SIZE_RANGE.min} max={SIZE_RANGE.max} onChange={(lo, hi) => setF(normalizeTargetFilter({ ...f, weight: normalizeSizeRange(lo, hi) }))} />,
+  };
+  // range 是取值范围，始终显示；hint 是解释，跟随「说明文字」设置。
+  const ranges: Partial<Record<FilterKey, string>> = {
+    iv: `每项 ${IV_RANGE.min}–${IV_RANGE.max}`, stat: `${STAT_RANGE.min}–${STAT_RANGE.max}`,
+    height: `${SIZE_RANGE.min}–${SIZE_RANGE.max}`, weight: `${SIZE_RANGE.min}–${SIZE_RANGE.max}`,
+  };
+  const hints: Partial<Record<FilterKey, string>> = {
+    shiny: sp?.shinyRule === 'fateful' ? '命运相遇的精灵出闪时一律为方闪。' : undefined,
+    natures: '选中任一即可。',
+    characteristics: can.flawless > 0 ? `保底 ${can.flawless}V 的精灵最高个体值为 31，只会出现这 6 种个性。选中任一即可。` : '由最高个体值决定，选中任一即可。',
+    iv: can.flawless > 0 ? `保底 ${can.flawless}V：至少 ${can.flawless} 项为 31。` : undefined,
+    stat: `按 Lv.${sp?.level ?? '?'}、努力值 0 和性格修正计算实际数值；留空表示不限。`,
+  };
   const preview = groupParts(f);
   return (
     <Modal
       title={`${isNew ? '添加' : '编辑'}第 ${index + 1} 组条件 · ${spName(species)}`}
       onClose={onClose}
-      width={640}
+      width={680}
       footer={
         <>
           <span className="dim ellipsis" style={{ marginRight: 'auto', fontSize: 12, minWidth: 0 }} title={preview.map((p) => p.text).join(' · ')}>同组全部满足：{preview.map((p) => p.text).join(' · ')}</span>
@@ -749,73 +833,32 @@ export function FilterModal({ species, index, isNew, value, onChange, onClose, c
         </>
       }
     >
-      <div className="col fm" style={{ gap: 16 }} data-testid="filter-modal">
-        <div className="field">
-          <label>异色</label>
-          <Seg value={f.shiny ?? 'any'} onChange={(v) => setF({ ...f, shiny: v })}
-            options={(['either', 'star', 'square', 'none', 'any'] as const).map((v) => ({ v, l: v === 'any' ? '不限' : SHINY_TEXT[v] }))} />
+      <div className="fm" data-testid="filter-modal">
+        <div className="fm-keys" role="group" aria-label="筛选项">
+          {FILTER_KEYS.map(({ k, label }) => {
+            const active = on.includes(k);
+            const fixed = fixedReason(species, k);
+            return (
+              <button key={k} type="button" className={'fm-key' + (active ? ' on' : '') + (bad.includes(k) ? ' bad' : '')} aria-pressed={active}
+                disabled={!active && !!fixed} title={fixed ?? (bad.includes(k) ? `${spName(species)}不会满足这项` : undefined)} onClick={() => toggle(k)} data-filter={k}>
+                {active ? <I.check s={12} /> : <I.plus s={12} />}{label}
+              </button>
+            );
+          })}
         </div>
-        <div className="fields">
-          <div className="field">
-            <label htmlFor="hunt-filter-ability">特性</label>
-            <select id="hunt-filter-ability" className="sel" value={f.ability ?? 'any'}
-              onChange={(event) => setF({ ...f, ability: event.target.value === 'any' ? 'any' : Number(event.target.value) as 0 | 1 | 2 })}>
-              {(['any', 0, 1, 2] as const).map((value) => <option key={value} value={value}>{ABILITY_TEXT[value]}</option>)}
-            </select>
+        {on.length === 0 && <p className="fm-empty">还没有启用条件，这组会命中每一帧。点上方的条件开始筛选。</p>}
+        {FILTER_KEYS.filter(({ k }) => on.includes(k)).map(({ k, label }) => (
+          <div key={k} className={'fm-sec' + (bad.includes(k) ? ' bad' : '')} data-sec={k}>
+            <div className="fm-sec-h">
+              <b>{k === 'iv' ? '个体值 IV' : label}</b>
+              {ranges[k] && <span className="fm-hint num">{ranges[k]}</span>}
+              {hints[k] && <HintIcon>{hints[k]}</HintIcon>}
+              {bad.includes(k) && <span className="tag warn">{spName(species)}不会满足</span>}
+            </div>
+            {hints[k] && <small className="hint-d fm-hint">{hints[k]}</small>}
+            {sections[k]()}
           </div>
-          <div className="field">
-            <label htmlFor="hunt-filter-gender">性别</label>
-            <select id="hunt-filter-gender" className="sel" value={f.gender ?? 'any'}
-              onChange={(event) => setF({ ...f, gender: event.target.value as TargetFilter['gender'] })}>
-              {(['any', 'male', 'female', 'genderless'] as const).map((value) => <option key={value} value={value}>{GENDER_TEXT[value]}</option>)}
-            </select>
-          </div>
-        </div>
-        <div className="field">
-          <label>性格 <span className="dim">选中任一即可；不选表示不限</span></label>
-          {/* SPEC-21：与自动搜索按相同的性格名勾选，未改动该项时保留旧档原文。 */}
-          <SearchMulti value={f.natures?.map((name) => name.trim()) ?? []} options={natOpts} onChange={(v) => setF({ ...f, natures: v })} placeholder="输入性格片段，例如「胆」" testId="nature-multi" />
-        </div>
-        <div className="field">
-          <label>个性 <span className="dim">由最高个体值决定；选中任一即可</span></label>
-          <SearchMulti value={filterCharacteristicIds(f).map(String)} options={chOpts} onChange={(values) => {
-            const ids = values.map(Number);
-            setF({ ...f, characteristicIds: ids, characteristics: ids.flatMap((id) => characteristicName(id) ?? []) });
-          }} placeholder="输入个性片段，例如「喜欢」" testId="char-multi" />
-        </div>
-        <div className="field">
-          <label>个体值 IV <span className="dim">每项 {IV_RANGE.min}–{IV_RANGE.max}</span><span className="sp" /><button className="btn ghost xs" onClick={() => setF({ ...f, ivMin: undefined, ivMax: undefined })}>重置</button></label>
-          <div className="statgrid">
-            {STATS.map((n, i) => (
-              <label key={n}>
-                <span>{n}</span>
-                <RangePair label={`${n} IV`} lo={ivMin[i]} hi={ivMax[i]} min={IV_RANGE.min} max={IV_RANGE.max} onChange={(lo, hi) => setF({ ...f, ivMin: setAt(ivMin, i, lo ?? 0), ivMax: setAt(ivMax, i, hi ?? 31) })} />
-              </label>
-            ))}
-          </div>
-        </div>
-        <div className="field">
-          <label>能力值 <span className="dim">实际数值 {STAT_RANGE.min}–{STAT_RANGE.max}，按 Lv.{sp?.level ?? '?'}、努力值 0 和性格修正计算；留空表示不限</span><span className="sp" /><button className="btn ghost xs" onClick={() => setF({ ...f, statMin: undefined, statMax: undefined })}>重置</button></label>
-          <div className="statgrid">
-            {STATS.map((n, i) => (
-              <label key={n}>
-                <span>{n}</span>
-                <RangePair label={`${n} 能力值`} nullable lo={stMin[i]} hi={stMax[i]} min={STAT_RANGE.min} max={STAT_RANGE.max} onChange={(lo, hi) => setF({ ...f, statMin: setAt(stMin, i, lo), statMax: setAt(stMax, i, hi) })} />
-              </label>
-            ))}
-          </div>
-        </div>
-        <div className="fields">
-          <div className="field">
-            <label>身高 <span className="dim">{SIZE_RANGE.min}–{SIZE_RANGE.max}</span></label>
-            {/* SPEC-09: 回到 0–255 全范围时移除字段，避免误触发同步体型双表筛选。 */}
-            <RangePair label="身高" lo={height[0]} hi={height[1]} min={SIZE_RANGE.min} max={SIZE_RANGE.max} onChange={(lo, hi) => setF(normalizeTargetFilter({ ...f, height: normalizeSizeRange(lo, hi) }))} />
-          </div>
-          <div className="field">
-            <label>体重 <span className="dim">{SIZE_RANGE.min}–{SIZE_RANGE.max}</span></label>
-            <RangePair label="体重" lo={weight[0]} hi={weight[1]} min={SIZE_RANGE.min} max={SIZE_RANGE.max} onChange={(lo, hi) => setF(normalizeTargetFilter({ ...f, weight: normalizeSizeRange(lo, hi) }))} />
-          </div>
-        </div>
+        ))}
       </div>
     </Modal>
   );

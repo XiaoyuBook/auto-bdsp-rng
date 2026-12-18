@@ -149,8 +149,12 @@ try {
 
   await page.getByTestId('edit-group').first().click();
   await dialog.getByRole('tab', { name: '非闪', exact: true }).click();
-  await page.getByLabel('特性', { exact: true }).selectOption('2');
-  await page.getByLabel('性别', { exact: true }).selectOption('genderless');
+  // 特性、性别、个性默认未启用。波加曼没有隐藏特性和无性别，只列出它能出现的取值。
+  for (const key of ['ability', 'gender', 'characteristics']) await dialog.locator(`[data-filter=${key}]`).click();
+  assert.equal(await dialog.getByRole('tab', { name: '隐藏特性', exact: true }).count(), 0);
+  assert.equal(await dialog.getByRole('tab', { name: '无性别', exact: true }).count(), 0);
+  await dialog.getByRole('tab', { name: '特性 2', exact: true }).click();
+  await dialog.getByRole('tab', { name: '雌性', exact: true }).click();
   const characteristics = page.getByTestId('char-multi');
   await characteristics.getByRole('textbox').fill('爱慕虚荣');
   await characteristics.getByRole('button', { name: '有一点点爱慕虚荣', exact: true }).click();
@@ -158,8 +162,8 @@ try {
   await save();
   const group = await page.evaluate(async () => (await window.__backend.request('hunt.getConfig', {})).target.groups[0]);
   assert.equal(group.shiny, 'none');
-  assert.equal(group.ability, 2);
-  assert.equal(group.gender, 'genderless');
+  assert.equal(group.ability, 1);
+  assert.equal(group.gender, 'female');
   assert.deepEqual(group.characteristicIds, [26]);
   assert.deepEqual(group.characteristics, ['有一点点爱慕虚荣']);
   console.log('Hunt compatibility UI checks passed.');

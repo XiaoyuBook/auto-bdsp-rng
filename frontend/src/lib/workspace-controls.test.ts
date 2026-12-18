@@ -549,7 +549,9 @@ it.each(['waiting', 'ocr', 'guard'] as const)('%s 的候选与闪光、性格条
   backend.applyScene(scene);
   const candidate = events.find((event) => event.type === 'target.locked')!.candidate;
   const group = backend.hunt.target.groups[candidate.matchedGroups![0]];
-  expect(candidate.shiny).toBe(group.shiny);
+  // 「星闪或方闪」同时接受两种闪光，按条件组的匹配口径核对。
+  const accepts = { any: ['none', 'star', 'square'], none: ['none'], star: ['star'], square: ['square'], either: ['star', 'square'] };
+  expect(accepts[group.shiny ?? 'any']).toContain(candidate.shiny);
   expect(group.natures).toContain(candidate.nature);
 });
 

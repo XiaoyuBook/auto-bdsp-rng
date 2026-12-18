@@ -114,7 +114,7 @@ export class SampleBackend implements Backend {
   private draftSeq = 1;
 
   hunt: HuntConfig = {
-    target: { species: 493, groups: [{ shiny: 'star', natures: ['胆小'] }, { shiny: 'square', natures: ['内敛'] }] },
+    target: { species: 493, groups: [{ shiny: 'either', natures: ['胆小'] }, { shiny: 'square', natures: ['内敛'] }] },
     seedConfigId: 'config_cave.json',
     transitionConfigId: 'config_transition.json',
     range: 1_000_000,
@@ -1326,7 +1326,7 @@ export class SampleBackend implements Backend {
     const starter = scene === 'starter' || scene === 'starterUnknown';
     this.hunt = starter
       ? { ...this.hunt, target: { species: 387, groups: [{ shiny: 'either' }] }, starterAuto: true }
-      : { ...this.hunt, target: { species: 493, groups: [{ shiny: 'star', natures: ['胆小'] }, { shiny: 'square', natures: ['内敛'] }] }, starterAuto: false, shinyThresholdSec: 5, scripts: { ...this.hunt.scripts, shiny: '阿尔宙斯.txt' } };
+      : { ...this.hunt, target: { species: 493, groups: [{ shiny: 'either', natures: ['胆小'] }, { shiny: 'square', natures: ['内敛'] }] }, starterAuto: false, shinyThresholdSec: 5, scripts: { ...this.hunt.scripts, shiny: '阿尔宙斯.txt' } };
     const species = this.hunt.target.species;
     const kind: TaskKind = starter ? 'starter' : 'hunt';
     const runId = starter ? 'R5S8K' : 'R3M9A';

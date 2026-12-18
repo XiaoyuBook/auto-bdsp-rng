@@ -1,0 +1,131 @@
+import { expect, it } from 'vitest';
+import type { TargetFilter } from '../contract/types';
+import { SPECIES } from '../data/game';
+import rust from '../../../crates/bdsp_rng/src/species_data.rs?raw';
+import { FILTER_KEYS, activeFields, clearFilterField, emptyGroup, fixedReason, groupConflicts, possibleValues, seedFilterField } from './target';
+
+// 条件编辑只列出定点模板能生成的取值。取值来源以 Rust 生成器为准：
+// species_data.rs 的模板字段，以及 generator.rs / iv_calc.rs 的抽取规则（下面按原样移植）。
+const encounters = [...rust.matchAll(/Encounter\s*\{([^}]*)\}/g)].map(([, body]) => {
+  const field = (name: string) => new RegExp(`\\b${name}:\\s*([^,\\n]+),`).exec(body)?.[1].trim();
+  return {
+    key: field('key'), species: Number(field('species')), level: Number(field('level')), ability: Number(field('ability')),
+    shiny: Number(field('shiny')), ivCount: Number(field('iv_count')), fateful: field('fateful') === 'true', roamer: field('roamer') === 'true',
+  };
+});
+
+/** 固定种子的线性同余数列，失败时按 seed 重放。取高位，低位周期太短。 */
+function rng(seed: number) {
+  let x = seed >>> 0;
+  return (n: number) => Math.floor(((x = (Math.imul(x, 1664525) + 1013904223) >>> 0) / 2 ** 32) * n);
+}
+
+// iv_calc.rs::characteristic：从 EC % 6 起按 HP、攻、防、速、特攻、特防找第一个最高项。
+const CHARACTERISTIC_ORDER = [0, 1, 2, 5, 3, 4];
+function characteristic(ec: number, ivs: number[]) {
+  const maximum = Math.max(...ivs);
+  for (let offset = 0; offset < 6; offset++) {
+    const i = (ec % 6 + offset) % 6;
+    if (ivs[CHARACTERISTIC_ORDER[i]] === maximum) return i * 5 + maximum % 5;
+  }
+  throw new Error('unreachable');
+}
+
+it('前端物种表的等级、保底 V、固定特性和闪光规则与 Rust 定点模板一致', () => {
+  expect(encounters).toHaveLength(SPECIES.length);
+  for (const sp of SPECIES) {
+    const e = encounters.find((item) => item.species === sp.id);
+    expect(e, `#${sp.id}`).toBeDefined();
+    expect({ id: sp.id, level: sp.level, flawless: sp.flawless, ability: sp.ability ?? 255, shinyRule: sp.shinyRule })
+      .toEqual({ id: sp.id, level: e!.level, flawless: e!.ivCount, ability: e!.ability,
+        shinyRule: e!.shiny === 1 ? 'locked' : e!.fateful ? 'fateful' : undefined });
+  }
+});
+
+it.each([7, 20261218, 99])('按 Rust 公式抽取的个性都在可选列表里，可选列表也都能抽到（种子 %i）', (seed) => {
+  const next = rng(seed);
+  for (const sp of SPECIES) {
+    const allowed = possibleValues(sp.id).characteristicIds;
+    const seen = new Set<number>();
+    const outside: string[] = [];
+    for (let n = 0; n < 3000; n++) {
+      // generator.rs::ivs：先随机挑出保底槽位设为 31，其余 0–31 随机。
+      const ivs = Array.from({ length: 6 }, () => next(32));
+      const slots = new Set<number>();
+      while (slots.size < sp.flawless) slots.add(next(6));
+      for (const slot of slots) ivs[slot] = 31;
+      const id = characteristic(next(2 ** 31), ivs);
+      if (!allowed.includes(id)) outside.push(`ivs=${ivs} id=${id}`);
+      seen.add(id);
+    }
+    expect(outside, `#${sp.id}`).toEqual([]);
+    expect([...seen].sort((a, b) => a - b), `#${sp.id}`).toEqual([...allowed].sort((a, b) => a - b));
+  }
+});
+
+it('异色、特性、性别冲突与 Rust 的最终闪光、特性槽和性别规则一致', () => {
+  const codes = ['none', 'star', 'square'] as const;
+  const filterCodes = { any: codes, none: ['none'], star: ['star'], square: ['square'], either: ['star', 'square'] } as const;
+  for (const sp of SPECIES) {
+    const e = encounters.find((item) => item.species === sp.id)!;
+    // generator.rs：锁闪一律非闪，命运相遇出闪一律方闪（漫游不受这两条影响，本表漫游都不带）。
+    const finals = new Set(codes.map((raw) => (e.shiny === 1 ? 'none' : e.fateful && raw !== 'none' ? 'square' : raw)));
+    for (const shiny of Object.keys(filterCodes) as Array<keyof typeof filterCodes>) {
+      const reachable = filterCodes[shiny].some((code) => finals.has(code));
+      expect(groupConflicts(sp.id, { shiny }).includes('shiny'), `#${sp.id} ${shiny}`).toBe(!reachable);
+    }
+    // 特性槽：0/1 固定，2 为隐藏，255 在两个普通槽里抽；漫游也只抽两个普通槽。
+    const slots = e.roamer || e.ability === 255 ? [0, 1] : [e.ability];
+    for (const ability of [0, 1, 2] as const) {
+      expect(groupConflicts(sp.id, { ability }).includes('ability'), `#${sp.id} 特性 ${ability}`).toBe(!slots.includes(ability));
+    }
+    const genders = sp.genderRatio === 255 ? ['genderless'] : sp.genderRatio === 254 ? ['female'] : sp.genderRatio === 0 ? ['male'] : ['male', 'female'];
+    for (const gender of ['male', 'female', 'genderless'] as const) {
+      expect(groupConflicts(sp.id, { gender }).includes('gender'), `#${sp.id} ${gender}`).toBe(!genders.includes(gender));
+    }
+  }
+});
+
+it('保底 V 数决定最多几项个体值可以低于 31', () => {
+  for (const sp of SPECIES) {
+    for (let capped = 0; capped <= 6; capped++) {
+      const ivMax = Array.from({ length: 6 }, (_, i) => (i < capped ? 30 : 31));
+      expect(groupConflicts(sp.id, { ivMax }).includes('iv'), `#${sp.id} ${capped} 项`).toBe(capped > 6 - sp.flawless);
+    }
+  }
+});
+
+it('每只精灵的默认条件组都能命中，锁闪的精灵默认不筛异色', () => {
+  for (const sp of SPECIES) {
+    expect(groupConflicts(sp.id, emptyGroup(sp.id)), `#${sp.id}`).toEqual([]);
+  }
+  expect(emptyGroup(151)).toEqual({});
+  expect(emptyGroup(493)).toEqual({ shiny: 'either' });
+});
+
+// 随机条件组上逐项开关：打开后不引入冲突，关闭后该项回到不限，其余字段不变。
+it.each([3, 41, 20261218])('条件项开关只影响自己那一项（种子 %i）', (seed) => {
+  const next = rng(seed);
+  const pick = <T,>(list: readonly T[]) => list[next(list.length)];
+  for (let n = 0; n < 400; n++) {
+    const sp = pick(SPECIES);
+    const f: TargetFilter = {};
+    if (next(2)) f.shiny = pick(['any', 'none', 'star', 'square', 'either'] as const);
+    if (next(2)) f.ability = pick(['any', 0, 1, 2] as const);
+    if (next(2)) f.gender = pick(['any', 'male', 'female', 'genderless'] as const);
+    if (next(2)) f.natures = ['胆小'];
+    if (next(2)) f.characteristicIds = [next(30)];
+    if (next(2)) f.ivMax = [31, 31, 31, 31, 31, next(32)];
+    if (next(2)) f.height = [next(100), 200];
+    const { k } = pick(FILTER_KEYS);
+    const before = groupConflicts(sp.id, f);
+    const cleared = clearFilterField(f, k);
+    expect(activeFields(cleared), `#${sp.id} ${k}`).not.toContain(k);
+    expect(groupConflicts(sp.id, cleared)).toEqual(before.filter((item) => item !== k));
+    const seeded = seedFilterField(cleared, k, sp.id);
+    if (!fixedReason(sp.id, k)) expect(groupConflicts(sp.id, seeded), `#${sp.id} ${k}`).not.toContain(k);
+    for (const other of FILTER_KEYS.filter((item) => item.k !== k)) {
+      expect(activeFields(seeded).includes(other.k)).toBe(activeFields(f).includes(other.k));
+    }
+  }
+});

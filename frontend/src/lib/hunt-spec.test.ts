@@ -4,7 +4,8 @@ import { describe, expect, it } from 'vitest';
 import type { HuntSyncMode, TargetFilter } from '../contract/types';
 import { HuntConfigView, TransitionConfigSlot } from '../pages/Hunt';
 import { DEFAULT_HUNT_DELAY, DEFAULT_HUNT_PROFILE, huntTransitionHint, normalizeHuntConfig } from './hunt';
-import { activeFields, groupParts, normalizeSizeRange, normalizeTargetFilter } from './target';
+import { activeFields, emptyGroup, groupConflicts, groupParts, normalizeSizeRange, normalizeTargetFilter } from './target';
+import { SPECIES } from '../data/game';
 import { fmtInt } from './format';
 
 type HuntConfigInput = Parameters<typeof normalizeHuntConfig>[0];
@@ -204,6 +205,15 @@ describe('定点配置行为规格', () => {
 });
 
 // SPEC-21/32：原版 5d926c9 的 _STATIC_TEMPLATE_ROWS 独立列出保底数。目标提示必须与生成预设一致。
+it('目标卡片只在条件组不可能满足时提示不会命中', () => {
+  for (const sp of SPECIES) {
+    for (const group of [emptyGroup(sp.id), { shiny: 'star' as const }, { gender: 'genderless' as const }]) {
+      const html = renderConfig({ target: { species: sp.id, groups: [group] } });
+      expect(html.includes('不会命中'), `#${sp.id} ${JSON.stringify(group)}`).toBe(groupConflicts(sp.id, group).length > 0);
+    }
+  }
+});
+
 it('原版全部定点预设在目标卡片显示正确的保底 V 数', () => {
   const none = [133, 387, 390, 393, 440, 442, 447, 479];
   const three = [138, 140, 142, 144, 145, 146, 150, 151, 243, 244, 245, 249, 250, 345, 347, 377, 378, 379, 380, 381,

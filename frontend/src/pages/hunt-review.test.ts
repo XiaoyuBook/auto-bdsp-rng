@@ -5,7 +5,9 @@ import preflight from '../../../crates/core_scenarios/tests/fixtures/sample-pref
 import { SampleBackend } from '../sample/backend';
 import { beginSeedEdit, cancelSeedEdit, connectBackend, getState, missingRequired, navigate, saveSeedEdit, setState, updateSeedEdit } from '../store';
 import { SeedConfigField, SeedEditCard } from '../ui/SeedConfigEditor';
-import { NumInput } from '../ui/common';
+import { NumInput, Seg } from '../ui/common';
+import { SearchMulti } from '../ui/SearchSelect';
+import { fixedReason } from '../lib/target';
 import { OUTCOME } from '../ui/run';
 import { FilterModal, HuntConfigView, HuntPage, HuntRun, TransitionConfigSlot } from './Hunt';
 import { applyHuntDelayUpdates, huntDelayUpdates } from '../lib/hunt';
@@ -1077,6 +1079,50 @@ it('定点条件编辑显示实际生效的旧名称，未编辑时保留原值'
     find((tree as Node).props.footer, 'group-ok').props.onClick();
     expect(onChange).toHaveBeenCalledWith(value);
   }
+});
+
+// 条件组编辑：每项条件是一个开关，未启用时不显示选项；关闭后该项回到不限。
+const filterKey = (tree: ReactNode, k: string) => nodes(tree).find((node) => node.props['data-filter'] === k)!;
+const filterSection = (tree: ReactNode, k: string) => nodes(tree).find((node) => node.props['data-sec'] === k);
+const inside = (node: Node | undefined, type: unknown) => node && nodes(node.props.children).find((child) => child.type === type);
+it('条件项打开后显示选项，关闭后确认结果里没有这一项', () => {
+  const onChange = vi.fn();
+  const render = mount(() => FilterModal({ species: 393, index: 0, isNew: true, value: { shiny: 'either', natures: ['胆小'] }, onChange, onClose: vi.fn() }));
+  let tree = render();
+  expect(filterKey(tree, 'shiny').props['aria-pressed']).toBe(true);
+  expect(filterKey(tree, 'gender').props['aria-pressed']).toBe(false);
+  expect(filterSection(tree, 'gender')).toBeUndefined();
+  filterKey(tree, 'gender').props.onClick();
+  tree = render();
+  // 波加曼雄雌都有，没有无性别。
+  expect(inside(filterSection(tree, 'gender'), Seg)!.props.options.map((o: { v: string }) => o.v)).toEqual(['male', 'female']);
+  filterKey(tree, 'shiny').props.onClick();
+  tree = render();
+  expect(filterSection(tree, 'shiny')).toBeUndefined();
+  find((tree as Node).props.footer, 'group-ok').props.onClick();
+  expect(onChange).toHaveBeenCalledWith({ natures: ['胆小'], gender: 'male' });
+});
+
+it.each([
+  [493, 'gender'], [380, 'gender'], [144, 'ability'], [151, 'ability'], [151, 'shiny'],
+] as const)('#%i 的%s只有一种可能，开关置灰并说明原因', (species, k) => {
+  const tree = mount(() => FilterModal({ species, index: 0, isNew: true, value: {}, onChange: vi.fn(), onClose: vi.fn() }))();
+  expect(filterKey(tree, k).props.disabled).toBe(true);
+  expect(filterKey(tree, k).props.title).toBe(fixedReason(species, k));
+});
+
+it('换精灵后留下的不可能取值仍然显示并标出，可以取消', () => {
+  // 达克莱伊保底 3V，只剩 6 种个性；旧条件里的 15（喜欢比谁跑得快）不可能出现。梦幻锁闪，星闪不会满足。
+  const tree = mount(() => FilterModal({ species: 491, index: 0, isNew: false, value: { characteristicIds: [15] }, onChange: vi.fn(), onClose: vi.fn() }))();
+  const multi = inside(filterSection(tree, 'characteristics'), SearchMulti)!;
+  expect(multi.props.searchable).toBe(false);
+  expect(multi.props.options.map((o: { value: string }) => o.value)).toEqual(['1', '6', '11', '21', '26', '15', '16']);
+  expect(multi.props.options.filter((o: { warn?: string }) => o.warn).map((o: { value: string }) => o.value)).toEqual(['15']);
+  expect(filterKey(tree, 'characteristics').props.className).toContain('bad');
+  const mew = mount(() => FilterModal({ species: 151, index: 0, isNew: false, value: { shiny: 'star' }, onChange: vi.fn(), onClose: vi.fn() }))();
+  expect(filterKey(mew, 'shiny').props.disabled).toBe(false);
+  const seg = inside(filterSection(mew, 'shiny'), Seg)!;
+  expect(seg.props.options.map((o: { v: string; attrs?: object }) => [o.v, !!o.attrs])).toEqual([['none', false], ['star', true]]);
 });
 
 // 审查反例（b4411bb6）：网关返回空检查项时启动检查区空着、空分组被样式隐藏；补齐与更换按钮的无障碍名称丢了对象。

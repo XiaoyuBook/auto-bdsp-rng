@@ -4,7 +4,7 @@
  *   组内所有已填写字段同时满足（AND），任一组满足即可（OR）。
  */
 import type { HuntTarget, TargetFilter } from '../contract/types';
-import { spName, STATS_SHORT } from '../data/game';
+import { spName, speciesById, STATS_SHORT } from '../data/game';
 import { DESKTOP_CHARACTERISTICS } from '../desktop/characteristics';
 
 export const IV_RANGE = { min: 0, max: 31 } as const;
@@ -52,8 +52,83 @@ export function filterCharacteristicIds(filter: TargetFilter) {
 
 export const isShinyFilter = (shiny: TargetFilter['shiny']) => shiny === 'star' || shiny === 'square' || shiny === 'either';
 
-export function emptyGroup(): TargetFilter {
-  return { shiny: 'either' };
+/** 新条件组默认筛异色；锁闪的精灵不会出闪，默认不设条件。 */
+export function emptyGroup(species?: number): TargetFilter {
+  return species !== undefined && speciesById.get(species)?.shinyRule === 'locked' ? {} : { shiny: 'either' };
+}
+
+export type FilterKey = 'shiny' | 'ability' | 'gender' | 'natures' | 'characteristics' | 'iv' | 'stat' | 'height' | 'weight';
+export const FILTER_KEYS: ReadonlyArray<{ k: FilterKey; label: string }> = [
+  { k: 'shiny', label: '异色' }, { k: 'ability', label: '特性' }, { k: 'gender', label: '性别' },
+  { k: 'natures', label: '性格' }, { k: 'characteristics', label: '个性' }, { k: 'iv', label: '个体值' },
+  { k: 'stat', label: '能力值' }, { k: 'height', label: '身高' }, { k: 'weight', label: '体重' },
+];
+
+type Shiny = NonNullable<TargetFilter['shiny']>;
+type ShinyCode = 'none' | 'star' | 'square';
+const SHINY_CODES: Record<Shiny, ShinyCode[]> = { any: ['none', 'star', 'square'], none: ['none'], star: ['star'], square: ['square'], either: ['star', 'square'] };
+// 个性编号 = 最高项起点 + 最高个体值 % 5。最高个体值为 31 时每项能力只剩第 2 种描述。
+const MAX_IV_CHARACTERISTICS = [0, 5, 10, 20, 25, 15].map((start) => start + 31 % 5);
+
+/**
+ * 定点模板实际能生成的取值，与 Rust 生成器（species_data.rs）一致：
+ * 锁闪只出非闪，命运相遇出闪时一律方闪；特性固定时只有一种；性别按物种比例；
+ * 保底 V 的精灵最高个体值必为 31，个性只剩每项能力各一种。
+ */
+export function possibleValues(species: number) {
+  const sp = speciesById.get(species);
+  const codes: ShinyCode[] = sp?.shinyRule === 'locked' ? ['none'] : sp?.shinyRule === 'fateful' ? ['none', 'square'] : ['none', 'star', 'square'];
+  const shiny: Shiny[] = sp?.shinyRule === 'locked' ? ['none'] : sp?.shinyRule === 'fateful' ? ['square', 'none'] : ['either', 'star', 'square', 'none'];
+  const ability: Array<0 | 1 | 2> = sp?.ability !== undefined ? [sp.ability] : [0, 1];
+  const ratio = sp?.genderRatio;
+  const gender: Array<'male' | 'female' | 'genderless'> = ratio === 255 ? ['genderless'] : ratio === 254 ? ['female'] : ratio === 0 ? ['male'] : ['male', 'female'];
+  const characteristicIds = sp && sp.flawless > 0 ? MAX_IV_CHARACTERISTICS : characteristicOptions().map(({ id }) => id);
+  return { codes, shiny, ability, gender, characteristicIds, flawless: sp?.flawless ?? 0 };
+}
+
+/** 只有一种可能取值的条件筛了也没有意义，按钮置灰并给出原因。 */
+export function fixedReason(species: number, k: FilterKey): string | undefined {
+  const sp = speciesById.get(species);
+  const can = possibleValues(species);
+  if (k === 'shiny' && sp?.shinyRule === 'locked') return '这只精灵锁闪，只会是非闪';
+  if (k === 'ability' && can.ability.length === 1) return `这只精灵的特性固定为${ABILITY_TEXT[can.ability[0]]}`;
+  if (k === 'gender' && can.gender.length === 1) return `这只精灵只会是${GENDER_TEXT[can.gender[0]]}`;
+  return undefined;
+}
+
+/** 当前精灵永远满足不了的条件项。换精灵后保留的旧条件组也用它提示。 */
+export function groupConflicts(species: number, f: TargetFilter): FilterKey[] {
+  const can = possibleValues(species);
+  const out: FilterKey[] = [];
+  if (f.shiny && !SHINY_CODES[f.shiny].some((code) => can.codes.includes(code))) out.push('shiny');
+  if (f.ability !== undefined && f.ability !== 'any' && !can.ability.includes(f.ability)) out.push('ability');
+  if (f.gender && f.gender !== 'any' && !can.gender.includes(f.gender)) out.push('gender');
+  const ids = filterCharacteristicIds(f);
+  if (ids.length && !ids.some((id) => can.characteristicIds.includes(id))) out.push('characteristics');
+  // 保底 n V 至少 n 项为 31，上限低于 31 的项多于 6 - n 时无解。
+  if ((f.ivMax ?? []).filter((v) => v < IV_RANGE.max).length > 6 - can.flawless) out.push('iv');
+  return out;
+}
+
+/** 关闭一项条件：移除对应字段，回到不限。 */
+export function clearFilterField(f: TargetFilter, k: FilterKey): TargetFilter {
+  const next: TargetFilter = { ...f };
+  const keys: Record<FilterKey, Array<keyof TargetFilter>> = {
+    shiny: ['shiny'], ability: ['ability'], gender: ['gender'], natures: ['natures'],
+    characteristics: ['characteristics', 'characteristicIds'], iv: ['ivMin', 'ivMax'], stat: ['statMin', 'statMax'],
+    height: ['height'], weight: ['weight'],
+  };
+  for (const key of keys[k]) delete next[key];
+  return next;
+}
+
+/** 打开一项条件：单选项填入该精灵的第一个可能取值，多选和范围留空，等用户选择。 */
+export function seedFilterField(f: TargetFilter, k: FilterKey, species: number): TargetFilter {
+  const can = possibleValues(species);
+  if (k === 'shiny' && (!f.shiny || f.shiny === 'any')) return { ...f, shiny: can.shiny[0] };
+  if (k === 'ability' && (f.ability === undefined || f.ability === 'any')) return { ...f, ability: can.ability[0] };
+  if (k === 'gender' && (!f.gender || f.gender === 'any')) return { ...f, gender: can.gender[0] };
+  return f;
 }
 
 /** SPEC-09: 身高/体重覆盖 0–255 全范围时视为不限，返回 undefined，避免与后端体型双表筛选口径不一致。 */

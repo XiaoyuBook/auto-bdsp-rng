@@ -200,14 +200,14 @@ export function SearchSelect<V extends string | number>({
 }
 
 /** 多选：搜索框 + 可点选的标签网格（用于条件组的性格、个性） */
-export function SearchMulti({ value, options, onChange, placeholder, testId, emptyLabel = '不限' }: { value: string[]; options: Array<{ value: string; label?: string; group?: string }>; onChange: (v: string[]) => void; placeholder?: string; testId?: string; emptyLabel?: string }) {
+export function SearchMulti({ value, options, onChange, placeholder, testId, emptyLabel = '不限', searchable = true }: { value: string[]; options: Array<{ value: string; label?: string; group?: string; warn?: string }>; onChange: (v: string[]) => void; placeholder?: string; testId?: string; emptyLabel?: string; searchable?: boolean }) {
   const [q, setQ] = useState('');
   const shown = options.filter((o) => !q.trim() || (o.label ?? o.value).includes(q.trim()));
   const toggle = (v: string) => onChange(value.includes(v) ? value.filter((x) => x !== v) : [...value, v]);
   const groups = [...new Set(shown.map((o) => o.group))];
   return (
     <div className="smulti" data-testid={testId}>
-      <div className="row" style={{ gap: 6 }}>
+      {searchable && <div className="row" style={{ gap: 6 }}>
         <span className="ss grow">
           <input
             className="inp sm"
@@ -230,13 +230,13 @@ export function SearchMulti({ value, options, onChange, placeholder, testId, emp
         </span>
         <span className="dim nowrap" style={{ fontSize: 12 }}>{value.length ? `已选 ${value.length}` : emptyLabel}</span>
         {value.length > 0 && <button className="btn ghost xs" onClick={() => onChange([])}>清空</button>}
-      </div>
+      </div>}
       {groups.map((g) => (
         <div key={g ?? '-'} className="smulti-g">
           {g && <span className="smulti-gl">{g}</span>}
           <div className="row wrap" style={{ gap: 4 }}>
             {shown.filter((o) => o.group === g).map((o) => (
-              <button key={o.value} type="button" className={'btn xs ' + (value.includes(o.value) ? 'on' : '')} aria-pressed={value.includes(o.value)} onClick={() => toggle(o.value)}>{o.label ?? o.value}</button>
+              <button key={o.value} type="button" className={'btn xs ' + (value.includes(o.value) ? 'on' : '') + (o.warn ? ' warn' : '')} title={o.warn} aria-pressed={value.includes(o.value)} onClick={() => toggle(o.value)}>{o.label ?? o.value}</button>
             ))}
           </div>
         </div>

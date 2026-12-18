@@ -1106,3 +1106,25 @@ body.resizing iframe, body.resizing canvas { pointer-events: none; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 }
+
+/* 条件组编辑：顶部是条件开关，未启用为虚线；启用后在下方展开对应选项。 */
+.fm { display: flex; flex-direction: column; gap: 14px; }
+.fm-keys { display: flex; flex-wrap: wrap; gap: 6px; }
+.fm-key { display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 11px 0 9px; border-radius: 14px; border: 1px dashed var(--line-2); background: transparent; color: var(--tx-3); font: inherit; font-size: 12.5px; cursor: pointer; transition: background var(--motion-fast), color var(--motion-fast), border-color var(--motion-fast); }
+.fm-key:hover:not(:disabled) { color: var(--tx-1); border-color: var(--tx-4); background: var(--hover); }
+.fm-key.on { border-style: solid; border-color: var(--sig-line); background: var(--sig-bg); color: var(--sig-hi); }
+.fm-key.bad { border-style: solid; border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn-tx); }
+.fm-key:disabled { opacity: 0.4; cursor: not-allowed; }
+.fm-key:focus-visible { outline: 2px solid var(--sig-line); outline-offset: 1px; }
+.fm-empty { margin: 0; padding: 18px 12px; text-align: center; color: var(--tx-3); font-size: 12.5px; border-radius: var(--r-2); background: var(--bg-0); }
+.fm-sec { display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); }
+.fm-sec-h { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 18px; }
+.fm-sec-h b { font-size: 13px; font-weight: 600; color: var(--tx-1); }
+.fm-hint { font-size: 11.5px; color: var(--tx-3); }
+small.fm-hint { margin-top: -4px; }
+.fm-sec > .seg { align-self: flex-start; }
+.fm .smulti-g { flex-direction: row; align-items: center; gap: 10px; }
+.fm .smulti-gl { width: 2.6em; flex: none; font-size: 12px; }
+.seg button[data-bad] { color: var(--warn-tx); }
+.smulti .btn.xs.warn { color: var(--warn-tx); box-shadow: inset 0 0 0 1px var(--warn-line); }
+.tgt-p.bad, .grp .tgt-p.bad { color: var(--tx-3); text-decoration: line-through; text-decoration-color: var(--warn); }

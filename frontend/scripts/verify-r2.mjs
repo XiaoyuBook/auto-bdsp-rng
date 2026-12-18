@@ -46,6 +46,9 @@ const state = (p, f) => p.evaluate(f);
   await p.locator('[data-testid=edit-group]').first().click();
   await p.waitForTimeout(200);
   const modal = p.locator('[data-testid=filter-modal]');
+  // 个体值和能力值默认未启用，先打开这两项。
+  await p.locator('[data-filter=iv]').click();
+  await p.locator('[data-filter=stat]').click();
   check('条件编辑区分 IV 与能力值范围', (await modal.innerText()).includes('个体值 IV') && (await modal.innerText()).includes('每项 0–31') && (await modal.innerText()).includes('1–999'));
   await p.getByLabel('速度 IV最小').fill('31');
   await p.getByLabel('速度 能力值最小').fill('300');
