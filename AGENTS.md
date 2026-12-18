@@ -5,7 +5,7 @@
 - 玩家可见流程、时序、重试、兜底与停机规则以[行为规格](docs/BEHAVIOR_SPEC.md)为权威契约。改动玩家可见行为或重构相关代码前，先核对对应 `SPEC-xx` 条款，不得擅自更改、删减或引入未约定的隐藏限制。
 - 写代码前读[编码规则](docs/CODING_RULES.md)（R.1～R.7），完成前对照本次改动逐条检查。评审和提交说明按编号引用。
 - 改配置持久化或自动流程前，按[防御性模式](docs/defensive-patterns/README.md)的路由表读对应页，评审时逐条回答其中的问题。
-- 项目实现以实际代码和现行文档为准。`docs/records/` 是历史记录，不作为现行依据。不再使用、创建或维护 `AGENT_PROJECT_CONTEXT.md` 交接笔记。
+- 项目实现以实际代码和现行文档为准。`docs/records/` 是历史记录，不作为现行依据。不使用、创建或维护 `AGENT_PROJECT_CONTEXT.md` 交接笔记。
 
 ## 双重保险（规格注释 + 属性测试）
 
@@ -45,4 +45,4 @@
 - 修改包含中文的文件前，确认并保留 UTF-8 编码，避免引入乱码。
 - `main` 维护 Rust + Tauri 桌面入口与 React 界面，沿用 Project_Xs、EasyCon、PokeFinder 兼容行为。Electron 与专用 C++ 构建链归档在 `archive/electron-cpp`，主线需要的脚本、数据和许可随主线维护。
 - 实机行为以 `archive/pyside6` 为基准。Electron 用例仅作离线参考。Tauri 实机结果按设备、候选提交和操作记录，见[验收安排](docs/RUST_TAURI_ARCHITECTURE.md)。
-- Rust / Tauri 编译与测试缓存禁止写入系统盘（`C:`）的 `brain/<id>/scratch/` 或临时 worktree 内：默认复用本机 Cargo 配置或 `CLAUDE.local.md` 指定的共享目标目录（如 `F:\_build_cache\cargo-target`）；多 Worker 或子代理需并行隔离编译时，将 `CARGO_TARGET_DIR` 及临时构建目录设在同一非系统盘的 `_build_cache\workers\<任务名>` 下，并在任务或验证完成后立即删除自己创建的临时子目录。
+- Rust / Tauri 编译与测试缓存禁止写入系统盘（`C:`）的 `brain/<id>/scratch/` 或临时 worktree 内：默认复用本机 Cargo 配置或 `CLAUDE.local.md` 指定的共享目标目录；多 Worker 或子代理需并行隔离编译时，将 `CARGO_TARGET_DIR` 及临时构建目录设在同一非系统盘的 `_build_cache\workers\<任务名>` 下，并在任务或验证完成后立即删除自己创建的临时子目录。
