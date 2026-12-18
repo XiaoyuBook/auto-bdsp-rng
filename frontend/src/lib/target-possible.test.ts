@@ -2,6 +2,7 @@ import { expect, it } from 'vitest';
 import type { TargetFilter } from '../contract/types';
 import { SPECIES } from '../data/game';
 import rust from '../../../crates/bdsp_rng/src/species_data.rs?raw';
+import filterNames from '../../../crates/filter_names.rs?raw';
 import { FILTER_KEYS, activeFields, clearFilterField, emptyGroup, fixedReason, groupConflicts, possibleValues, seedFilterField } from './target';
 
 // 条件编辑只列出定点模板能生成的取值。取值来源以 Rust 生成器为准：
@@ -127,5 +128,49 @@ it.each([3, 41, 20261218])('条件项开关只影响自己那一项（种子 %i�
     for (const other of FILTER_KEYS.filter((item) => item.k !== k)) {
       expect(activeFields(seeded).includes(other.k)).toBe(activeFields(f).includes(other.k));
     }
+  }
+});
+
+it('前端物种表的性别比例与 Rust 物种资料 personal_bdsp.bin 一致', async () => {
+  // 资料按 0x44 字节一条，性别比例在 0x12（species.rs::personal）。模块名拼接后按任意类型导入，测试不依赖 Node 类型声明。
+  const fs = await import(['node', 'fs'].join(':'));
+  const data: Uint8Array = fs.readFileSync(new URL('../../../crates/bdsp_rng/src/personal_bdsp.bin', import.meta.url));
+  for (const sp of SPECIES) expect(sp.genderRatio, `#${sp.id}`).toBe(data[sp.id * 0x44 + 0x12]);
+});
+
+// filter_names.rs：桌面端只认这里的性格、个性名称和个性旧译名，认不出的读档和保存都会拒绝。
+const rustNames = (name: string) => [...new RegExp(`pub const ${name}[^=]*=\\s*\\[([^\\]]*)\\]`).exec(filterNames)![1].matchAll(/"([^"]+)"/g)].map(([, v]) => v);
+const RUST_NATURES = rustNames('NATURES');
+const RUST_CHARACTERISTIC_IDS = new Map<string, number>([
+  ...rustNames('CHARACTERISTICS').map((name, id) => [name, id] as const),
+  ...[...filterNames.matchAll(/"([^"]+)" => (\d+),/g)].map(([, name, id]) => [name, Number(id)] as const),
+]);
+
+// 原反例：个性或性格写成认不出的名称时，条件组按不限显示，没有任何提示。
+it.each([5, 20261218, 77])('认不出的性格或个性名称标为不会命中，桌面端认得的名称按同一编号判定（种子 %i）', (seed) => {
+  expect(RUST_NATURES).toHaveLength(25);
+  expect(RUST_CHARACTERISTIC_IDS.size).toBe(38);
+  expect(groupConflicts(493, { characteristics: ['不存在的个性'] })).toEqual(['characteristics']);
+  expect(groupConflicts(493, { natures: ['不存在的性格'] })).toEqual(['natures']);
+  const next = rng(seed);
+  const pick = <T,>(list: readonly T[]) => list[next(list.length)];
+  const chars = [...RUST_CHARACTERISTIC_IDS.keys()];
+  for (let n = 0; n < 600; n++) {
+    const sp = pick(SPECIES);
+    const can = possibleValues(sp.id);
+    const strange = () => pick(['', '未知', '胆小 ', '喜欢跑步!']) + next(100);
+    const natureBad = next(3) === 0;
+    const charBad = next(3) === 0;
+    const natures = [...Array.from({ length: next(3) }, () => pick(RUST_NATURES) + pick(['', ' '])), ...(natureBad ? [strange()] : [])];
+    const characteristics = [...Array.from({ length: next(3) }, () => pick(['', ' ']) + pick(chars)), ...(charBad ? [strange()] : [])];
+    const f: TargetFilter = { natures, characteristics };
+    const known = characteristics.flatMap((name) => RUST_CHARACTERISTIC_IDS.get(name.trim()) ?? []);
+    const conflicts = groupConflicts(sp.id, f);
+    const label = `#${sp.id} ${natures.join('/')} | ${characteristics.join('/')}`;
+    expect(conflicts.includes('natures'), label).toBe(natureBad);
+    expect(conflicts.includes('characteristics'), label).toBe(charBad || (known.length > 0 && !known.some((id) => can.characteristicIds.includes(id))));
+    // 有个性编号时桌面端以编号为准，残留的旧文字不再参与判定。
+    const withIds = { ...f, characteristicIds: [pick(can.characteristicIds)] };
+    expect(groupConflicts(sp.id, withIds).includes('characteristics'), label).toBe(false);
   }
 });

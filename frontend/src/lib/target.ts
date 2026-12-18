@@ -4,7 +4,7 @@
  *   组内所有已填写字段同时满足（AND），任一组满足即可（OR）。
  */
 import type { HuntTarget, TargetFilter } from '../contract/types';
-import { spName, speciesById, STATS_SHORT } from '../data/game';
+import { NATURES, spName, speciesById, STATS_SHORT } from '../data/game';
 import { DESKTOP_CHARACTERISTICS } from '../desktop/characteristics';
 
 export const IV_RANGE = { min: 0, max: 31 } as const;
@@ -103,8 +103,11 @@ export function groupConflicts(species: number, f: TargetFilter): FilterKey[] {
   if (f.shiny && !SHINY_CODES[f.shiny].some((code) => can.codes.includes(code))) out.push('shiny');
   if (f.ability !== undefined && f.ability !== 'any' && !can.ability.includes(f.ability)) out.push('ability');
   if (f.gender && f.gender !== 'any' && !can.gender.includes(f.gender)) out.push('gender');
+  // 认不出的性格、个性名称桌面端读档和保存都会拒绝（filter_names.rs），不能当作不限。有个性编号时以编号为准。
+  if (f.natures?.some((name) => !NATURES.includes(name.trim()))) out.push('natures');
   const ids = filterCharacteristicIds(f);
-  if (ids.length && !ids.some((id) => can.characteristicIds.includes(id))) out.push('characteristics');
+  const unknownName = !f.characteristicIds?.length && ids.length < (f.characteristics?.length ?? 0);
+  if (unknownName || (ids.length && !ids.some((id) => can.characteristicIds.includes(id)))) out.push('characteristics');
   // 保底 n V 至少 n 项为 31，上限低于 31 的项多于 6 - n 时无解。
   if ((f.ivMax ?? []).filter((v) => v < IV_RANGE.max).length > 6 - can.flawless) out.push('iv');
   return out;
