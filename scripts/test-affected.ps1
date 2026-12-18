@@ -28,6 +28,8 @@ $contracts = [ordered]@{
     bdsp_ledger = @{ Consumers = @('bdsp_automation', 'bdsp_core_gateway'); Scenarios = @('hunt', 'tid') }
     bdsp_core_gateway = @{ Consumers = @(); Scenarios = @('a_core', 'advance_parameters', 'blink', 'hunt', 'ocr_readiness', 'script', 'spec_lock', 'starter', 'tid') }
     core_scenarios = @{ Consumers = @(); Scenarios = @() }
+    # 火红叶绿计算库尚未接入网关，只测本身。
+    frlg_rng = @{ Consumers = @(); Scenarios = @() }
 }
 # SPEC-05/09/31：过帧参数与撞闪副本通过生产网关验证。文件匹配和生成命令共用同一张 Cargo 目标表。
 $names = [ordered]@{

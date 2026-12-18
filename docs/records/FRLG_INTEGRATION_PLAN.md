@@ -1,0 +1,49 @@
+# 火红叶绿接入计划
+
+2026-12-18 起草。本仓库此时只接入了晶灿钻石／明亮珍珠（BDSP）。本文对照 BDSP 的接入方式，规划火红／叶绿（FRLG，Switch 移植版）如何接进同一个桌面程序，并记录第一步 `frlg_rng` 的实现范围。计划执行完毕后冻结，后续进展另写记录。
+
+## 参考来源
+
+| 来源 | 内容 | 许可与用法 |
+| --- | --- | --- |
+| [auto-poke-rng](https://github.com/XiaoyuBook/auto-poke-rng/tree/8bf1096139337c0c22f8225f33e451c9cd1f8b53) | Electron + C++20 运行时，FRLG 已完整实现：搜索与 planner、校准、BINGO、投票、主反查、孵蛋反查、OCR 名称、音频实验、预校准、生成 ECS 工程；另有冻结的 Python 参考 `runtime/python/frlg_planner` 和大量黄金夹具 | 运行时 GPL-3。以它的冻结 Python 和夹具为“行为答案”，按 Rust 重写，不链接 C++ |
+| [frlg-auto-rng](https://github.com/axechaso/frlg-auto-rng/tree/c99cba4e3e8bd8b54cd2e3e18cc60402a10f9a72) | PySide6 原版，EasyCon 1.18／2.0 脚本、`rng/` 中的 Ten Lines 移植 | `rng/` 明确为 GPL-3，可移植。仓库主体“沿用原项目许可证”但没有许可文件，外部 EasyCon 和 2.0 脚本包不随之授权，暂不复制 `rng/` 以外的代码和脚本 |
+
+两个参考中的 FRLG 算法同源；auto-poke-rng 已对旧 Python 做过逐函数差分，所以优先以它的冻结参考和夹具对拍。
+
+## BDSP 现在怎么接的
+
+- 通用底座 8 个 crate（视频、手柄、视觉、脚本资源、脚本运行时、并发槽位、表格日志、通知）不含任何游戏概念。架构检查脚本用词表禁止 BDSP 和 FRLG 词汇进入这些 crate。
+- BDSP 专属 6 个 crate：`bdsp_rng`（纯计算）→ `bdsp_config_store`（配置与样本库）→ `bdsp_actions`（判眼、OCR 面板、判闪等动作）→ `bdsp_automation`（定点、TID、御三家流程）→ `bdsp_ledger`（会话账本）→ `bdsp_core_gateway`（聚合成快照与命令，导出 TypeScript 契约）。
+- `tauri-shell` 只连网关；`frontend` 的页面（定点、TID、IV 工具、标签编辑、记录等）通过 IPC 调网关。
+- `core_scenarios` 在模块之间回放整条流程；`test-affected.ps1` 按改动选测。
+
+## 火红叶绿的接法
+
+沿用同一模式：新增与 `bdsp_*` 平行的 `frlg_*` 领域 crate，通用底座不改或只补通用能力。
+
+| 阶段 | 模块 | 内容 | 对拍依据 |
+| --- | --- | --- | --- |
+| 1（本次） | `frlg_rng` | LCRNG、IV 反推、定点／野生／游走搜索、启动 Seed 表、初始 Seed 路线 | 243 项计算夹具、1,464 项路线夹具，已全部一致 |
+| 2 | `frlg_rng` 的 planner 部分或独立 `frlg_planner` | 目标档位完整搜索、平手排序、Seed 模式选择、路线选优、`planner-data.json` 与野生表 | 夹具中其余 224 项、auto-poke-rng 的大嘴蝠与御三家 planner 用例 |
+| 3 | `frlg_config_store` | 存档（ROM 语言、Switch 机型、TID/SID）、运行设置、预校准记录 | auto-poke-rng 的 104 项预校准存储用例 |
+| 4 | `frlg_actions` | 战斗文字 OCR 与名称匹配、能力页读数、闪光判定；FRLG 不需要判眼 | 名称会话 25,997 项；视觉部分复用 `vision_ops` |
+| 5 | `frlg_automation` | 生成 ECS 工程、计算类 EXTERN、主反查与细分、投票、BINGO、孵蛋反查、Seed／帧校准 | auto-poke-rng 冻结的 26 个完整入口回放和各 EXTERN 差分 |
+| 6 | 网关与界面 | 网关加游戏切换或另建 `frlg_core_gateway`；前端加游戏选择、FRLG 搜索页和自动流程页 | 前端测试、宿主集成测试、实机 |
+
+`ecs_runtime` 已支持 `EXTERN FUNC` 交给宿主绑定，FRLG 脚本的计算和查表回调可以按 Rust 实现后注册，不需要 Python。
+
+## 本次实现
+
+- 新增 `crates/frlg_rng`，无工作区依赖，`#![forbid(unsafe_code)]`。说明和来源见[模块说明](../../crates/frlg_rng/README.md)。
+- 工作区成员从 15 个增为 16 个；`check-rust-architecture.ps1` 把 `frlg_rng` 列为领域 crate，并把 `frlg`、`ten lines` 加入通用底座禁用词；`test-affected.ps1` 让它只测自身。
+- 网关、前端和 `core_scenarios` 都还没有引用它，所以现有 BDSP 行为不受影响。
+
+## 风险与待定
+
+- `frlg-auto-rng` 除 `rng/` 外的许可未写明。要复用它的 ECS 脚本包或界面逻辑，需要原作者授权或确认沿用 GPL-3。
+- 原版依赖 EasyCon 1.18／2.0 的扩展语法，需要逐项确认 `ecs_runtime` 能编译这些脚本；auto-poke-rng 的 409 份冻结语料可直接拿来测。
+- 校准、主反查、BINGO 等模块在 C++ 中合计数千行，按阶段移植、逐项对拍，工作量最大。
+- 遭遇音频判定需要新增音频采集，这是通用能力，应放进通用底座而不是 `frlg_*`；原版中它只写日志，可以放到最后。
+- 所有自动流程都还没有实机验证，接入后要按[实机记录](../HARDWARE_VALIDATION.md)补测。
+- 需要确认先做哪条流程（野生、定点、御三家、孵蛋），以及是否只支持 Switch 版。

@@ -1,0 +1,39 @@
+# 火红叶绿 RNG 纯计算库
+
+本库是火红／叶绿（第三世代，Switch 移植版）接入的第一块：只做确定性的随机数计算，无工作区路径依赖，也不含设备、脚本或界面概念。网关、配置与自动流程尚未接入，后续模块见[接入计划](../../docs/records/FRLG_INTEGRATION_PLAN.md)。
+
+```powershell
+Set-Location crates
+cargo test -p frlg_rng --release
+cargo clippy -p frlg_rng --all-targets --all-features -- -D warnings
+```
+
+调试构建也能通过，但两份黄金对拍要逐条重跑搜索，约 25 秒；Release 约 2 秒。
+
+## 模块与调用约定
+
+- `lcrng`：第三世代 PokeRNG（乘数 `0x41C64E6D`、增量 `0x6073`）的步进、回退、按 2 的幂跳表跳跃和两状态间距离。
+- `ivs`：IV 数组顺序为 HP / 攻击 / 防御 / 特攻 / 特防 / 速度。`each_iv` 无总和时按字典序升序枚举；给定总和时前五项降序，末项由余数决定，与参考实现的遍历顺序一致。
+- `reverse::recover_iv_seeds` 按 Method 1/2/4 由 IV 反推 Seed。返回值是“高 16 位等于第一段 IV 字”的状态，每个命中连同最高位翻转的状态一起返回。
+- `search`：`search_static`、`search_wild`、`search_roamer` 与参考的 `tenlines.py` 一一对应，候选顺序、筛选和错误一致。旧版游走 Bug 只允许 Method 1 且必须带闪光筛选，否则返回 `SearchError`。取消回调在每个 IV 组合前检查。
+- `seed_table`：解析 Switch 启动 Seed 表（`.bin`），NX 格式的时间偏移为 5737，去掉相邻重复和无效项。`SeedTable::bundled` 内置英文、日文两种语言的火红和叶绿表，`nx2` 与 `nx` 共用同一表。
+- `initial_seed`：`frlg_seeds` 按目标状态找可达的启动 Seed 路线，含按键保持偏移和按键模式筛选。取消时返回 `InitialSeedError::Cancelled`，不像参考实现那样返回已得到的部分结果。
+
+## 来源与许可
+
+- 算法移植自 [Ten Lines](https://github.com/lincoln-lm/ten-lines)（GPL-3.0）的 Python 版本，取自 [frlg-auto-rng](https://github.com/axechaso/frlg-auto-rng/tree/c99cba4e3e8bd8b54cd2e3e18cc60402a10f9a72/rng) 的 `rng/` 目录，以及 [auto-poke-rng](https://github.com/XiaoyuBook/auto-poke-rng/tree/8bf1096139337c0c22f8225f33e451c9cd1f8b53/runtime/python/frlg_planner) 中冻结的同源实现。IV 反推规则同 PokéFinder 的 `LCRNGReverse`（GPL-3.0）。本仓库同为 GPL-3.0-or-later，未引入新的许可类别。`frlg-auto-rng` 中 `rng/` 以外的代码许可未写明，本库没有使用。
+- `resources/` 下四份启动 Seed 表与两个参考仓库中的文件逐字节相同：
+
+| 文件 | SHA-256 |
+| --- | --- |
+| `fr_eng_nx.bin` | `5f7e5230670a018651c72a2e41d5ab37763245eba49ce92c29b33f9742da798e` |
+| `lg_eng_nx.bin` | `a1e2050147f7f8e0b7b237235879af13d3e6684041e01b591f7e42b10244cfea` |
+| `fr_jpn_nx.bin` | `d2ba1518112d0fb384e41db01f2b6587c12e19fdea36095d7860a009fc8bc764` |
+| `lg_jpn_nx.bin` | `8c9e582dc7602891c48af34d4d3e943bd3e6629e83b5c010adaf9511695026bf` |
+
+## 黄金对拍
+
+`tests/compute_reference.rs` 把结果按参考实现的 JSON 格式序列化后比较 SHA-256，不留浮点容差。
+
+- `fixtures/frlg-compute-reference.json` 来自 auto-poke-rng 的同名夹具（最初由 frlg-auto-rng 提交 `5a5383ff2260` 生成），本库核对其中 243 项：IV 反推、定点、野生、旧版游走、游走、觉醒力量、初始 Seed 索引和 IV 档位计数。其余 224 项属于路线选优，待 planner 层移植后再核对。`fixtures/iv-samples-731.json` 是生成该夹具时用的 512 组随机 IV。
+- `fixtures/initial-seed-routes-reference.json` 用 auto-poke-rng 冻结的 Python `frlg_seeds` 生成，覆盖 4 张表 × 2 种格式，每张表 180 组目标、偏移、数量与按键筛选组合，再加最少跳步边界，共 1,464 项。
