@@ -282,11 +282,12 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
       : !profileValid ? '玩家档案有误'
         : checkedConfig !== cfg ? '正在检查启动条件…' : '启动条件已就绪';
 
+  // 托管不支持从校正开始。万一配置里留着这个起点，仍把它列出来让玩家看到并改掉，预检会说明原因。
   const startOptions = ([
     ['script', '测种脚本', '从测种脚本开始：游戏停在任意可运行测种脚本的位置。程序先运行测种脚本再捕获。'],
     ['capture', '直接捕获', starter ? '直接捕获 Seed：停在「怎么回事？刚才那两人……」的放大对话，眼睛可见。' : '直接捕获 Seed：角色已站在测种位置，眼睛清晰可见。'],
     ['correction', '从校正开始', '已有 Seed，从校正开始：你已知道 Seed 并推进过一段。程序先校正当前位置再搜索。'],
-  ] as Array<[StartPoint, string, string]>).filter(([k]) => !(starter && k === 'correction'));
+  ] as Array<[StartPoint, string, string]>).filter(([k]) => !(starter && k === 'correction' && cfg.start !== 'correction'));
   // 运行参数有误时展开折叠的搜索与校正，玩家不用先找到它在哪。
   const searchShown = searchOpen || stepState(['parameters']) === 'miss';
   const rank = (p: PreflightItem) => (p.required && p.status === 'missing' ? 0 : p.status !== 'ok' ? 1 : 2);
@@ -310,7 +311,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
         <div className="cfg-col">
           {/* 目标 */}
           <section className="gsec" ref={targetsRef} data-tour="hunt-group-target">
-            <h2 className="gsec-t">目标</h2>
+            <h2 className="gsec-t">目标<HintIcon>{RULE_TEXT}。一次任务只刷一种宝可梦；换精灵时保留已有条件组。</HintIcon></h2>
             <TargetEditor cfg={cfg} set={set} missing={stepState(['target']) === 'miss'} />
             {canStarter && (
               <div className="grp gsec-more">
@@ -491,13 +492,13 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
                   <div data-slot="transition" className={'slot ' + (slotMissing('transition') ? 'missing ' : '') + (focusSlot?.slot === 'transition' ? 'focus' : '')}>
                     <div className="lbl"><b>过场脚本</b>{slotMissing('transition') ? <span className="tag warn">缺少</span> : !byId('transition')?.required && <span className="tag req">可选</span>}</div>
                     <ScriptPicker value={cfg.scripts.transition} onChange={(v) => setScript('transition', v)} category="transition" autoOpen={focusSlot?.slot === 'transition' ? focusSlot.seq : undefined} missing={slotMissing('transition')} />
-                    <span className="why">{huntTransitionHint(cfg.transitionReserve)}</span>
+                    <span className="why hint-d">{huntTransitionHint(cfg.transitionReserve)}</span>
                   </div>
                   <div data-slot="escape" className={'slot ' + (slotMissing('escape') ? 'missing ' : '') + (focusSlot?.slot === 'escape' ? 'focus' : '')}>
                     {/* SPEC-19: 未选脚本不触发逃跑，选中后才由正式预检校验脚本。 */}
                     <div className="lbl"><label className="chk"><input type="checkbox" checked={cfg.escapeContinue} onChange={(e) => set({ escapeContinue: e.target.checked })} /><b>逃跑续搜</b></label>{cfg.escapeContinue && (slotMissing('escape') ? <span className="tag warn">缺少</span> : !byId('escape')?.required && <span className="tag req">可选</span>)}</div>
                     {cfg.escapeContinue && <ScriptPicker value={cfg.scripts.escape} onChange={(v) => setScript('escape', v)} category="escape" autoOpen={focusSlot?.slot === 'escape' ? focusSlot.seq : undefined} missing={slotMissing('escape')} />}
-                    <span className="why">{threshold === 0 ? '开启逃跑续搜需要将判闪阈值设为大于 0。' : cfg.escapeContinue && !cfg.scripts.escape ? '未选择逃跑脚本时按反查配置收尾。' : '明确未出闪且还有后续候选时，逃跑并在本轮继续搜索'}</span>
+                    <span className={'why' + (threshold === 0 || (cfg.escapeContinue && !cfg.scripts.escape) ? '' : ' hint-d')}>{threshold === 0 ? '开启逃跑续搜需要将判闪阈值设为大于 0。' : cfg.escapeContinue && !cfg.scripts.escape ? '未选择逃跑脚本时按反查配置收尾。' : '明确未出闪且还有后续候选时，逃跑并在本轮继续搜索'}</span>
                   </div>
                   <TransitionConfigSlot id={cfg.transitionConfigId} configs={seedCfgs} focusSeq={focusSlot?.slot === 'transitionConfig' ? focusSlot.seq : undefined} onSelect={(id) => set({ transitionConfigId: id || undefined })} />
                 </div>
@@ -593,11 +594,12 @@ function useHoverPin() {
   useEffect(() => () => clearTimeout(timer.current), []);
   const close = () => { clearTimeout(timer.current); setPinned(false); setHover(false); };
   useEffect(() => {
-    if (!pinned) return;
+    // 悬停展开或点击固定时，Esc 都能收起浮层。
+    if (!hover && !pinned) return;
     const key = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
     document.addEventListener('keydown', key);
     return () => document.removeEventListener('keydown', key);
-  }, [pinned]);
+  }, [hover, pinned]);
   return {
     open: hover || pinned,
     pinned,
@@ -675,7 +677,7 @@ function TargetEditor({ cfg, set, missing }: { cfg: HuntConfig; set: (p: Partial
           <button className="btn link" onClick={() => setEditing({ index: null, value: emptyGroup(t.species) })} data-testid="add-group"><I.plus s={14} />添加条件组</button>
         </div>
       </div>
-      <p className="gnote">{RULE_TEXT}。一次任务只刷一种宝可梦；换精灵时保留已有条件组。</p>
+      <p className="gnote hint-d">{RULE_TEXT}。一次任务只刷一种宝可梦；换精灵时保留已有条件组。</p>
       {editing && (
         <FilterModal
           species={t.species}

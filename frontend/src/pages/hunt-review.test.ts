@@ -8,6 +8,7 @@ import { SeedConfigField, SeedEditCard } from '../ui/SeedConfigEditor';
 import { NumInput, Seg } from '../ui/common';
 import { SearchMulti } from '../ui/SearchSelect';
 import { fixedReason } from '../lib/target';
+import { SPECIES, isStarter } from '../data/game';
 import { OUTCOME } from '../ui/run';
 import { FilterModal, HuntConfigView, HuntPage, HuntRun, TransitionConfigSlot } from './Hunt';
 import { applyHuntDelayUpdates, huntDelayUpdates } from '../lib/hunt';
@@ -1163,4 +1164,34 @@ it.each(CHECK_CASES)('启动检查区始终有行，按钮名称含可见文字�
     expect(fix.props['aria-label']).toBe(`去补齐：${miss[0].label}`);
     expect(fix.props['aria-label']).toContain(text(fix.props.children));
   } else expect(fix).toBeUndefined();
+});
+
+// SPEC-08/9C：托管不能从校正开始，但配置里已经留着这个起点时仍要列出，玩家才看得到当前选择并改掉。
+// 原反例：御三家开启托管、起点为「从校正开始」时，起点按钮组没有任何选中项。
+it('起点按钮组总包含当前起点，托管时只在已选中时列出「从校正开始」', () => {
+  for (const sp of SPECIES) for (const starterAuto of [false, true]) for (const start of ['script', 'capture', 'correction'] as const) {
+    const cfg = readyHunt(new SampleBackend());
+    Object.assign(cfg, { target: { ...cfg.target, species: sp.id }, starterAuto, start });
+    const view = mount(() => HuntConfigView({ cfg, savedConfig: cfg, setCfg: vi.fn(), dirty: false, applySaved: vi.fn() }));
+    const seg = nodes(view()).find((node) => node.type === Seg && node.props.label === '起点')!;
+    const values = seg.props.options.map((option: { v: string }) => option.v);
+    const managed = starterAuto && isStarter(sp.id);
+    expect(seg.props.value, `#${sp.id} ${starterAuto} ${start}`).toBe(start);
+    expect(values, `#${sp.id} ${starterAuto} ${start}`).toEqual(['script', 'capture', ...(!managed || start === 'correction' ? ['correction'] : [])]);
+  }
+});
+
+// 启动检查浮层无论悬停展开还是点击固定，Esc 都能收起。原反例：只靠悬停展开时按 Esc 没有反应。
+it.each([{ ways: ['hover'] }, { ways: ['pin'] }, { ways: ['hover', 'pin'] }])('启动检查浮层经 $ways 展开后按 Esc 收起', ({ ways }) => {
+  const doc = new EventTarget();
+  vi.stubGlobal('document', doc);
+  const cfg = readyHunt(new SampleBackend());
+  const view = mount(() => HuntConfigView({ cfg, savedConfig: cfg, setCfg: vi.fn(), dirty: false, applySaved: vi.fn() }));
+  const check = () => find(view(), 'launch-check').props;
+  if (ways.includes('hover')) nodes(view()).find((node) => node.props.onPointerEnter && String(node.props.className).startsWith('ab-check'))!.props.onPointerEnter();
+  if (ways.includes('pin')) check().onClick();
+  expect(check()['aria-expanded']).toBe(true);
+  doc.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' }));
+  expect(check()['aria-expanded']).toBe(false);
+  expect(check()['aria-pressed']).toBe(false);
 });

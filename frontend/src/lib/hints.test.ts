@@ -7,13 +7,26 @@ describe('说明文字显示方式', () => {
       expect(readHintMode({ getItem: () => saved })).toBe('concise');
     }
     expect(readHintMode({ getItem: () => 'detailed' })).toBe('detailed');
-    expect(readHintMode(undefined)).toBe('concise');
+    expect(readHintMode(null)).toBe('concise');
   });
 
   it('本机存储不可用时读写都不打断界面', () => {
     const broken = { getItem: () => { throw new Error('denied'); }, setItem: () => { throw new Error('quota'); } };
     expect(readHintMode(broken)).toBe('concise');
     expect(() => saveHintMode('detailed', broken)).not.toThrow();
+  });
+
+  // 审查反例：浏览器禁止访问 localStorage 时，取缺省存储这一步就抛错，启动随之中断。
+  it.each(['SecurityError', 'TypeError'])('读取 localStorage 本身抛出 %s 时启动仍按简洁模式', (name) => {
+    const before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw Object.assign(new Error('denied'), { name }); } });
+    try {
+      expect(readHintMode()).toBe('concise');
+      expect(() => saveHintMode('detailed')).not.toThrow();
+    } finally {
+      if (before) Object.defineProperty(globalThis, 'localStorage', before);
+      else delete (globalThis as { localStorage?: Storage }).localStorage;
+    }
   });
 
   it('保存后再读取得到同一模式，并写到根元素上', () => {

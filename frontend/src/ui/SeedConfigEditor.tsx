@@ -263,7 +263,7 @@ export function SeedEditCard({ testId }: { testId: string }) {
         </div>}
         <div className="eye-rows">
           <div className="eye-row">
-            <div className="eye-k">眼睛范围 ROI<small>程序搜索眼睛的区域</small></div>
+            <div className="eye-k">眼睛范围 ROI<small className="hint-d">程序搜索眼睛的区域</small></div>
             <div className="eye-v">
               <b className="num" data-testid="seed-roi">{c.roi.w}×{c.roi.h}</b>
               <span className="dim mono" style={{ fontSize: 11.5 }}>@ {c.roi.x},{c.roi.y}</span>
@@ -272,7 +272,7 @@ export function SeedEditCard({ testId }: { testId: string }) {
             <button className={'btn' + (framing?.mode === 'roi' ? ' on' : '')} onClick={() => openEyeCanvas('roi')} data-testid="open-roi"><I.crop s={14} />框选眼睛范围</button>
           </div>
           <div className="eye-row">
-            <div className="eye-k">眼睛模板<small>用于匹配的单只眼睛小图</small></div>
+            <div className="eye-k">眼睛模板<small className="hint-d">用于匹配的单只眼睛小图</small></div>
             <div className="eye-v">
               <TplThumb url={tplUrl} size={tplSize} h={32} />
               {tplSize && <span className="num dim" style={{ fontSize: 12 }}>{tplSize.w}×{tplSize.h}</span>}
@@ -286,7 +286,7 @@ export function SeedEditCard({ testId }: { testId: string }) {
             )}
           </div>
           <div className="eye-row">
-            <div className="eye-k">匹配阈值<small>分数不低于它才算看到眼睛</small></div>
+            <div className="eye-k">匹配阈值<small className="hint-d">分数不低于它才算看到眼睛</small></div>
             <div className="eye-v grow">
               {/* SPEC-15: 两种控件均允许完整配置范围，闭眼检测的下界不会限制阈值编辑。 */}
             <input type="range" min={0} max={1} step={0.01} value={c.threshold} onChange={(ev) => updateSeedEdit({ threshold: +ev.target.value })} aria-label="匹配阈值滑块" style={{ flex: 1, minWidth: 80 }} />

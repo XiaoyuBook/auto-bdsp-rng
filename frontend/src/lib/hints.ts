@@ -3,18 +3,19 @@ export type HintMode = 'concise' | 'detailed';
 
 const KEY = 'ui.hints';
 
-export function readHintMode(storage: Pick<Storage, 'getItem'> | undefined = globalThis.localStorage): HintMode {
+// 访问 localStorage 本身就可能被浏览器拒绝而抛错，缺省存储放到 try 里再取。
+export function readHintMode(storage?: Pick<Storage, 'getItem'> | null): HintMode {
   try {
-    return storage?.getItem(KEY) === 'detailed' ? 'detailed' : 'concise';
+    return (storage === undefined ? globalThis.localStorage : storage)?.getItem(KEY) === 'detailed' ? 'detailed' : 'concise';
   } catch {
     // 无法读取本机存储时按默认的简洁模式显示，不影响任何配置。
     return 'concise';
   }
 }
 
-export function saveHintMode(mode: HintMode, storage: Pick<Storage, 'setItem'> | undefined = globalThis.localStorage) {
+export function saveHintMode(mode: HintMode, storage?: Pick<Storage, 'setItem'> | null) {
   try {
-    storage?.setItem(KEY, mode);
+    (storage === undefined ? globalThis.localStorage : storage)?.setItem(KEY, mode);
   } catch {
     // 写入失败只影响下次启动的显示方式，本次切换仍然生效。
   }
