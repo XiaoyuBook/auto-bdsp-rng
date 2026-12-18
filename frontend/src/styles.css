@@ -580,7 +580,7 @@ input.switch:disabled { opacity: 0.4; cursor: not-allowed; }
 
 .axis { position: relative; padding: 30px 6px 40px; }
 .axis-track { position: relative; height: 10px; border-radius: 5px; background: var(--bg-3); }
-.axis-fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 5px; background: linear-gradient(90deg, var(--sig-d), var(--sig)); transition: width 0.9s linear; }
+.axis-fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 5px; background: linear-gradient(90deg, var(--sig-d), var(--sig)); transition: width calc(0.9s * var(--motion-scale)) linear; }
 .axis-seg { position: absolute; top: 0; bottom: 0; }
 .axis-seg.delay { background: rgba(94, 164, 255, 0.6); border-radius: 0 5px 5px 0; }
 .axis-seg.wait { background: rgba(242, 193, 78, 0.6); }
@@ -662,7 +662,7 @@ input.switch:disabled { opacity: 0.4; cursor: not-allowed; }
 /* 顶部运行信标 */
 .beacon { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px 0 12px; border-radius: 14px; background: var(--sig-bg); border: 1px solid var(--sig-line); cursor: pointer; min-width: 0; max-width: min(460px, 46vw); position: relative; overflow: hidden; transition: border-color var(--motion-fast) var(--ease), background var(--motion-fast) var(--ease); }
 .beacon:hover { border-color: var(--sig); background: rgba(46, 196, 176, 0.18); }
-.beacon .bfill { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--sig); transition: width 0.9s linear; }
+.beacon .bfill { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--sig); transition: width calc(0.9s * var(--motion-scale)) linear; }
 .beacon .ph-t { color: var(--tx-1); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .beacon .cd { font-weight: 500; font-size: 12.5px; color: var(--sig); white-space: nowrap; }
 .beacon.stopping { background: var(--warn-bg); border-color: var(--warn-line); }
@@ -702,7 +702,7 @@ input.switch:disabled { opacity: 0.4; cursor: not-allowed; }
 .gauge { position: relative; height: 34px; }
 .gauge .g-bar { position: absolute; left: 0; right: 0; top: 14px; height: 8px; border-radius: 4px; background: linear-gradient(90deg, rgba(255, 105, 97, 0.25), rgba(255, 105, 97, 0.25) var(--th), rgba(50, 209, 88, 0.3) var(--th)); }
 .gauge .g-th { position: absolute; top: 6px; width: 2px; height: 24px; background: var(--tx-1); left: var(--th); }
-.gauge .g-me { position: absolute; top: 10px; width: 16px; height: 16px; margin-left: -8px; border-radius: 50%; border: 2px solid var(--bg-1); left: var(--me); transition: left 0.25s; }
+.gauge .g-me { position: absolute; top: 10px; width: 16px; height: 16px; margin-left: -8px; border-radius: 50%; border: 2px solid var(--bg-1); left: var(--me); transition: left calc(0.25s * var(--motion-scale)); }
 .verdict { border-radius: 8px; padding: 9px 11px; display: flex; gap: 9px; align-items: flex-start; font-size: 12.5px; }
 .verdict.ok { background: var(--good-bg); color: var(--good-tx); }
 .verdict.bad { background: var(--bad-bg); color: var(--bad-tx); }

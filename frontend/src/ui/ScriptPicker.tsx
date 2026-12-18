@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ScriptFile } from '../contract/types';
 import { api, useStore } from '../store';
 import { I } from './icons';
-import { Popover } from './common';
+import { Popover, useMask } from './common';
 
 const CAT: Record<string, string> = { seed: '测种', advance: '过帧', transition: '过场', shiny: '撞闪', reverse: '捕捉反查', escape: '逃跑', record: '录像', naming: '取名', misc: '其他' };
 
@@ -48,6 +48,7 @@ export function ScriptPicker({ value, onChange, category, placeholder = '选择�
     setQ('');
   };
   const cur = list.find((s) => s.path === value);
+  const mask = useMask();
   return (
     <div style={{ position: 'relative', minWidth: 0 }}>
       <button
@@ -61,7 +62,7 @@ export function ScriptPicker({ value, onChange, category, placeholder = '选择�
         data-testid={testId}
         type="button"
       >
-        {value ? <span className="ellipsis">{value}</span> : <span className={missing ? 'warn-t' : 'dim'}>{placeholder}</span>}
+        {value ? <span className="ellipsis">{mask(value)}</span> : <span className={missing ? 'warn-t' : 'dim'}>{placeholder}</span>}
         {cur && cur.params._闪帧 !== undefined && <span className="tag gold" style={{ marginLeft: 'auto' }}>_闪帧 {cur.params._闪帧}</span>}
       </button>
       <Popover open={open} onClose={() => setOpen(false)} anchorRef={btn} className="picker" style={{ top: 34, left: 0, width: 'max(100%, 300px)' }}>
@@ -108,10 +109,11 @@ export function ScriptPicker({ value, onChange, category, placeholder = '选择�
 }
 
 function Item({ s, act, cur, onPick }: { s: ScriptFile; act: boolean; cur: boolean; onPick: (s: ScriptFile) => void }) {
+  const mask = useMask();
   return (
     <div className={'picker-item ' + (act ? 'act' : '')} onMouseDown={(e) => e.preventDefault()} onClick={() => onPick(s)} role="option" aria-selected={cur}>
       {cur ? <I.check s={14} className="sig" /> : <span style={{ width: 14 }} />}
-      <span className="ellipsis">{s.path}</span>
+      <span className="ellipsis">{mask(s.path)}</span>
       {s.params._闪帧 !== undefined && <span className="tag gold" style={{ height: 18 }}>_闪帧 {s.params._闪帧}</span>}
       <small>{s.builtin ? '内置' : '我的'}</small>
     </div>

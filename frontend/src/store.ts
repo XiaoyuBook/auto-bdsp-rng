@@ -150,6 +150,8 @@ export interface AppState {
     logContext?: { runId?: string; round?: number; source?: string };
     pad: boolean;
     showBoxes: boolean;
+    /** 干净模式（录制视频）：隐藏样例标记、只显示路径文件名。只在本次会话有效，不保存。 */
+    record: boolean;
   };
   toasts: Toast[];
   notify: { enabled: boolean; qqEnabled?: boolean };
@@ -193,7 +195,7 @@ const initial: AppState = {
   seedEdit: null,
   seedSaved: null,
   fixRequest: null,
-  ui: { videoOpen: false, popover: null, modal: null, pad: false, showBoxes: true },
+  ui: { videoOpen: false, popover: null, modal: null, pad: false, showBoxes: true, record: false },
   toasts: [],
   notify: { enabled: false },
   keymap: null,

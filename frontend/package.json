@@ -11,6 +11,7 @@
     "test": "node --test scripts/assets.test.mjs scripts/framing-check.test.mjs && vitest run",
     "shots": "node scripts/shots.mjs",
     "verify:r2": "node scripts/verify-r2.mjs",
+    "verify:video": "node scripts/verify-video-determinism.mjs",
     "verify:build-order": "node scripts/verify-build-order.mjs"
   },
   "dependencies": {

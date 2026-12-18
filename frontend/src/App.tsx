@@ -31,7 +31,10 @@ function openPreview() {
       toast(`无法打开独立预览：${error instanceof Error ? error.message : String(error)}`, 'error'),
     );
   } else {
-    window.open(location.href.split('#')[0] + '#/preview', 'preview', 'width=800,height=480');
+    // 浏览器预览窗沿用主窗地址参数；菜单里打开的录制模式也带过去。
+    const url = new URL(location.href.split('#')[0]);
+    if (getState().ui.record) url.searchParams.set('mode', 'record');
+    window.open(`${url}#/preview`, 'preview', 'width=800,height=480');
   }
 }
 
@@ -309,6 +312,7 @@ function PadOverlayWindow() {
 function PreviewWindow() {
   useTauriPreview('preview');
   const sample = useStore((s) => s.sample);
+  const record = useStore((s) => s.ui.record);
   const frame = usePreviewFrame();
   const video = useStore((s) => s.devices.video);
   const o = useStore((s) => s.overlay);
@@ -350,7 +354,7 @@ function PreviewWindow() {
     <div style={{ position: 'fixed', inset: 0 }}>
       <VideoStage frame={frame} sourceWidth={video.sourceWidth} sourceHeight={video.sourceHeight} rects={matchRects} interactive={false}>
         <div className="ovl tl"><span className="pill">Adv <b className="num">{live?.adv ?? o.adv ?? '—'}</b></span></div>
-        <div className="ovl tr"><span className="pill" title={sv.title}><span className={sv.cls}>{sv.text}</span> / {o.threshold !== undefined ? o.threshold.toFixed(2) : '—'}</span> {sample && !isTauri && <span className="sample-badge" style={{ height: 20 }}>样例数据</span>}</div>
+        <div className="ovl tr"><span className="pill" title={sv.title}><span className={sv.cls}>{sv.text}</span> / {o.threshold !== undefined ? o.threshold.toFixed(2) : '—'}</span> {sample && !isTauri && !record && <span className="sample-badge" style={{ height: 20 }}>样例数据</span>}</div>
       </VideoStage>
       <div className="preview-controls row wrap">
         <button className="btn sm" disabled={!preferences || saving} aria-pressed={preferences?.alwaysOnTop ?? false} onClick={() => void togglePreference('alwaysOnTop')}>置顶</button>

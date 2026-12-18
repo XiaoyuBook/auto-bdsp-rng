@@ -3,7 +3,7 @@ import type { QqBinding, QqRecipient, QqSettings, QqSettingsInput } from '../con
 import { errorText } from '../lib/frames';
 import { copyText } from '../lib/format';
 import { qqBindingCode, qqRecipientLabel, qqResultText } from '../lib/qq';
-import { api, setState, setUi } from '../store';
+import { api, setState, setUi, useStore } from '../store';
 import { Spinner } from './icons';
 
 const recipientKinds = ['user', 'group'] as const;
@@ -16,6 +16,8 @@ function updateIndicator(settings: QqSettings) {
 export function QqNotifyPanel({ desktop }: { desktop: boolean }) {
   const [saved, setSaved] = useState<QqSettings | null>(null);
   const [draft, setDraft] = useState<QqSettingsInput | null>(null);
+  // 干净模式只遮住显示：AppID 按密码框显示，绑定码换成圆点，复制仍取真实值。
+  const record = useStore((s) => s.ui.record);
   const [binding, setBinding] = useState<QqBinding | null>(null);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
@@ -114,7 +116,7 @@ export function QqNotifyPanel({ desktop }: { desktop: boolean }) {
     <div className="pop-b col" style={{ gap: 10 }} data-testid="qq-notify-panel">
       {draft && saved ? <>
         <label className="chk"><input type="checkbox" checked={draft.enabled} disabled={busy || pendingBinding} onChange={(e) => set({ enabled: e.target.checked })} />启用 QQ 远程通知</label>
-        <div className="field"><label htmlFor="qq-app-id">机器人 AppID</label><input className="inp" id="qq-app-id" autoComplete="off" value={draft.appId} onChange={(e) => set({ appId: e.target.value })} disabled={busy || pendingBinding} /></div>
+        <div className="field"><label htmlFor="qq-app-id">机器人 AppID</label><input className="inp" id="qq-app-id" type={record ? 'password' : 'text'} autoComplete="off" value={draft.appId} onChange={(e) => set({ appId: e.target.value })} disabled={busy || pendingBinding} /></div>
         <div className="field"><label htmlFor="qq-app-secret">机器人 AppSecret</label><input className="inp" id="qq-app-secret" type="password" autoComplete="new-password" value={draft.secret ?? ''} placeholder={saved.hasSecret ? '已设置，留空保留' : '填写机器人密钥'} onChange={(e) => set({ secret: e.target.value })} disabled={busy || pendingBinding} /></div>
         <label className="chk"><input type="checkbox" checked={draft.rememberSecret} disabled={busy || pendingBinding} onChange={(e) => set({ rememberSecret: e.target.checked })} />记住密钥</label>
         <div className="row wrap">
@@ -142,7 +144,7 @@ export function QqNotifyPanel({ desktop }: { desktop: boolean }) {
           {bindingCode ? <>
             <span>{bindingCode.kind === 'group' ? '在目标群中 @ 机器人并发送绑定码。' : '向机器人私聊发送绑定码。'}</span>
             {bindingCode.renewed && <span className="hint">绑定码已更新，请发送当前绑定码。</span>}
-            <div className="row wrap"><strong className="mono">{bindingCode.code}</strong><span className="dim">剩余 {bindingCode.remainingSeconds} 秒</span>
+            <div className="row wrap"><strong className="mono">{record ? '••••••' : bindingCode.code}</strong><span className="dim">剩余 {bindingCode.remainingSeconds} 秒</span>
               <button className="btn sm" disabled={busy} onClick={() => void act(async () => {
                 if (!await copyText(bindingCode.code)) throw new Error('无法复制绑定码，请手动选择复制。');
                 setFeedback({ ok: true, text: '已复制绑定码。' });

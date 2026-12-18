@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { Candidate, RecordScope, ReverseEvidence, RoundSummary, SearchSnapshot, StopReport, TimelineItem } from '../contract/types';
 import { api, getState, openLog, toast, useStore } from '../store';
 import { I } from '../ui/icons';
-import { IvCell, Seed, Seg, Shiny, Sprite } from '../ui/common';
+import { IvCell, Seed, Seg, Shiny, Sprite, useMask } from '../ui/common';
 import { ControllerNeutralInfo, OUTCOME, Timeline, phaseName } from '../ui/run';
 import { fmtClock, fmtInt } from '../lib/format';
 import { errorText } from '../lib/frames';
@@ -414,15 +414,16 @@ function RoundDetails({ round, taskStatus, activeSummary, activeSnapshot, initia
 }
 
 function RecordStopEvidence({ report, showCandidate }: { report: StopReport; showCandidate: (id: string, snapshotId?: string) => void }) {
+  const mask = useMask();
   return <section className="callout records-stop" data-testid="record-report">
     <I.info s={14} />
     <div className="col" style={{ gap: 5 }}>
       <b>{report.title}</b>
-      <div>{report.detail}</div>
+      <div>{mask(report.detail)}</div>
       <dl className="kv" style={{ margin: 0 }}>
         <dt>停止阶段</dt><dd>{phaseName(report.phase)}</dd>
         <dt>后续输入</dt><dd>{report.inputsStopped === true ? '已停止后续输入' : report.inputsStopped === false ? '停止未确认' : '无确认记录'}</dd>
-        <dt>停机帧</dt><dd>{report.framePath ? <>已保存 <span className="mono">{report.framePath}</span></> : '无保存记录'}</dd>
+        <dt>停机帧</dt><dd>{report.framePath ? <>已保存 <span className="mono">{mask(report.framePath)}</span></> : '无保存记录'}</dd>
         {report.evidence.map((item, index) => <EvidencePair key={index} label={item.label} value={item.value} />)}
       </dl>
       <ControllerNeutralInfo receipt={report.controllerNeutral} />

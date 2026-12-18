@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { seedGroups, copyText, fmtInt } from '../lib/format';
-import { toast } from '../store';
+import { toast, useStore } from '../store';
+import { maskPaths } from '../lib/video';
 import { I } from './icons';
 import { spName, spriteUrl, SHINY_LABEL } from '../data/game';
 
@@ -181,4 +182,10 @@ export function NumInput({ value, onChange, min, max, step = 1, className, suffi
       {suffix && <span className="dim" style={{ position: 'absolute', right: 9, fontSize: 12, pointerEvents: 'none' }}>{suffix}</span>}
     </span>
   );
+}
+
+const keepText = (text: string) => text;
+/** 干净模式下返回显示层脱敏函数（绝对路径只留文件名），关闭时原样返回。只用于显示文本和 title。 */
+export function useMask() {
+  return useStore((s) => s.ui.record) ? maskPaths : keepText;
 }

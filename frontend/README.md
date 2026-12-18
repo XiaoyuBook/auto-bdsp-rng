@@ -20,6 +20,7 @@ npm.cmd run dev      # http://127.0.0.1:5173/
 | `npm run verify:build-order` | 在临时目录检查干净构建、开发后构建、构建后开发再构建及重复构建的所有产物路径和 SHA-256 |
 | `npm run shots` | 验收走查：用本机 Edge 无头浏览器走通关键情形，断言并截图到 `screenshots/`（需先 `npm run dev`；可用 `EDGE=` 指定浏览器路径） |
 | `npm run verify:r2` | 第二轮整改验收：条件组、Seed 配置新增/编辑与眼睛画布、搜索选择器、表单对齐、监看栏，截图到 `screenshots/r2/` |
+| `npm run verify:video` | 录制可复现校验：固定时钟下每个场景截图两次并比较，见下文「录制视频」 |
 
 开发资源由 `node scripts/copy-assets.mjs --dev` 准备，遇到 `public/sample` 中内容不同的同名文件时提示备份。正式构建按清单直接读取 `docs/assets` 中的字体和图标，保留 `public` 中的用户文件。`npm test` 包含用户文件保护及多分块污染反例，仓库根目录的 `.\scripts\test-affected.ps1 -Full` 还会执行四次隔离构建，并检查替换开发图标后发布包内容仍然一致。
 
@@ -87,6 +88,24 @@ T26 接入后，在合成设备模式连接 `synthetic:live-blink` 与 `VIRTUAL-
 | `#/preview` | 独立视频预览窗口 |
 
 `Ctrl+K` 打开命令面板，可跳转到任意页面或工具。
+
+## 录制视频
+
+宣传和教学视频在浏览器样例中录制，用地址参数控制呈现。
+
+| 参数 | 作用 |
+| --- | --- |
+| `&mode=record` | 干净模式：隐藏「样例数据」标记；日志、时间线、停机报告、轮次记录、脚本页和脚本选择器中的绝对路径只显示文件名；QQ 通知的 AppID 和绑定码显示为圆点。只改显示，复制、打开目录和日志查询仍用原值。帮助菜单的「录制模式」可随时开关，只在本次运行有效，不保存 |
+| `&motion=<倍率>` | 缩放全部动效时长，`0` 关闭动效，`2` 放慢一倍，取值 0–10 |
+
+讲解时可用 `data-tour` 属性定位界面元素：侧栏 `shell-game-switcher`、`nav-<页面>`、`device-dock`；监看栏 `monitor-video`、`monitor-log`；定点配置页 `hunt-group-target`、`hunt-group-start`、`hunt-group-timing`、`hunt-group-profile`、`hunt-group-eye`、`hunt-group-scripts`、`hunt-group-checks`、`hunt-actionbar`、`hunt-start`；运行页 `run-hero`、`run-timeline`、`run-locked`、`run-actionbar`。
+
+时间由 Playwright 的 `page.clock` 在页面外冻结和推进，应用内没有虚拟时钟。`install` 之后时间仍按真实流速走，必须再 `pauseAt` 冻结，之后只用 `runFor` 推进。`npm run verify:video` 在固定时钟下把 6 个场景各截图两次并比较，录制脚本可沿用它的做法：
+
+- 中文字体分片、懒加载模块和样例帧图按真实网络到达。每推进一小段虚拟时间，先等在途请求结束，再继续推进。
+- React 在定时器回调之后另起任务渲染。最后 200 ms 按 1 ms 推进，倒计时的渲染时刻才固定。
+- 画面上的匹配分数画在 canvas 上，不会触发网页字体加载。没有 Cascadia Mono、Consolas 的系统会回退到 MiSans，要先加载它，帧图解码后再重发一次叠加层。
+- 顶栏信标倒计时的末位偶尔落在不同的亚像素位置，约 18 个像素相差不到 16 个色阶，校验按一致处理。
 
 ## 目录
 

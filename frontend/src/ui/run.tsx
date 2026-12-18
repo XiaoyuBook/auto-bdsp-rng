@@ -4,7 +4,7 @@ import { api, etaNow, navigate, openLog, stopTask, taskStopping, type TaskView }
 import { errorText } from '../lib/frames';
 import { fmtClock, fmtDuration, fmtElapsed, fmtInt, tid6 } from '../lib/format';
 import { I, Spinner } from './icons';
-import { IvCell, Seed, Shiny, Sprite, useNow } from './common';
+import { IvCell, Seed, Shiny, Sprite, useMask, useNow } from './common';
 import { NATURES, STATS_SHORT, spName } from '../data/game';
 import { PALETTE } from './palette';
 
@@ -108,6 +108,7 @@ export function Countdown({ task, label }: { task: TaskView; label: string }) {
 
 // ───────── 时间线 ─────────
 export function Timeline({ items, nowText, emptyText = '本轮尚无事件' }: { items: TimelineItem[]; nowText?: string; emptyText?: string }) {
+  const mask = useMask();
   const [el, setEl] = useState<HTMLUListElement | null>(null);
   useEffect(() => {
     if (el) el.scrollTop = el.scrollHeight;
@@ -118,7 +119,7 @@ export function Timeline({ items, nowText, emptyText = '本轮尚无事件' }: {
         <li key={t.id} className={t.kind}>
           <time>{fmtClock(t.ts)}</time>
           <span className="bul" />
-          <span>{t.text}</span>
+          <span>{mask(t.text)}</span>
         </li>
       ))}
       {nowText && (
@@ -280,6 +281,7 @@ export function ControllerNeutralInfo({ receipt }: { receipt?: ControllerNeutral
 }
 
 export function StopReportCard({ report, onBackToConfig, onFix }: { report: StopReport; onBackToConfig: () => void; onFix?: (a: StopReport['suggestions'][number]['action']) => void }) {
+  const mask = useMask();
   const [cands, setCands] = useState<Candidate[]>([]);
   const [error, setError] = useState('');
   useEffect(() => {
@@ -305,10 +307,10 @@ export function StopReportCard({ report, onBackToConfig, onFix }: { report: Stop
           <div className="dim" style={{ fontSize: 12, marginBottom: 2 }}>
             运行 <span className="mono">{report.runId}</span> · 第 {report.round} 轮 · 停在「{phaseName(report.phase)}」
             {report.inputsStopped === true && <> · <span>已停止后续输入</span></>}
-            {report.framePath && <> · <span className="gold" title={report.framePath}>已保存停机帧</span></>}
+            {report.framePath && <> · <span className="gold" title={mask(report.framePath)}>已保存停机帧</span></>}
           </div>
           <h2>{report.title}</h2>
-          <p>{report.detail}</p>
+          <p>{mask(report.detail)}</p>
         </div>
       </div>
       <ControllerNeutralInfo receipt={report.controllerNeutral} />

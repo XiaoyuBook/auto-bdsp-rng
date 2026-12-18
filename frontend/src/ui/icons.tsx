@@ -54,7 +54,7 @@ export const I = {
 
 export function Spinner({ s = 14 }: { s?: number }) {
   return (
-    <svg width={s} height={s} viewBox="0 0 24 24" style={{ animation: 'spin 0.9s linear infinite' }}>
+    <svg width={s} height={s} viewBox="0 0 24 24" style={{ animation: 'spin calc(0.9s * var(--motion-scale)) linear infinite' }}>
       <style>{'@keyframes spin{to{transform:rotate(360deg)}}'}</style>
       <circle cx="12" cy="12" r="9" stroke="currentColor" strokeOpacity="0.25" strokeWidth="3" fill="none" />
       <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" strokeWidth="3" fill="none" strokeLinecap="round" />

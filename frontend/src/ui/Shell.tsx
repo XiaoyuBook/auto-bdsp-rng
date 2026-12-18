@@ -4,7 +4,7 @@ import { recentLogs } from '../lib/logs';
 import type { Commands, ControllerStick, LinkStatus, LogEntry, LogSource, VideoState } from '../contract/types';
 import { api, closeVirtualPad, controllerOccupied, etaNow, handleVirtualPadShortcut, isBlinkPhase, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, toggleVirtualPad, usePreviewFrame, useStore, getState, setState, type AppState } from '../store';
 import { I, Spinner } from './icons';
-import { Popover, Seed, useNow, Modal, Seg } from './common';
+import { Popover, Seed, useNow, useMask, Modal, Seg } from './common';
 import { QqNotifyPanel } from './QqNotifyPanel';
 import { VideoStage, type StageRect } from './VideoStage';
 import { FramingWorkspace } from './Framing';
@@ -64,8 +64,8 @@ function GameSwitcher() {
 }
 
 export function Rail({ onScene, onPreview }: { onScene?: (id: string) => void; onPreview: () => void }) {
-  const { page, sample, version, devices, popover } = useStore(
-    (s) => ({ page: s.nav.page, sample: s.sample, version: s.version, devices: s.devices, popover: s.ui.popover }),
+  const { page, sample, version, devices, popover, record } = useStore(
+    (s) => ({ page: s.nav.page, sample: s.sample, version: s.version, devices: s.devices, popover: s.ui.popover, record: s.ui.record }),
     shallow,
   );
   const task = useStore((s) => (s.task ? { kind: s.task.kind, status: s.task.status, code: s.task.report?.code } : null), (a, b) => JSON.stringify(a) === JSON.stringify(b));
@@ -151,7 +151,7 @@ export function Rail({ onScene, onPreview }: { onScene?: (id: string) => void; o
         </Popover>
       </div>
       <div className="rail-foot">
-        {import.meta.env.DEV && sample && onScene && (
+        {import.meta.env.DEV && sample && onScene && !record && (
           <div className="rail-sample">
             <button ref={sRef} className="sample-badge" onClick={() => setUi({ popover: popover === 'sample' ? null : 'sample' })} title="当前为开发预览：所有数据来自本地样例与事件回放" data-testid="sample-badge">
               样例数据
@@ -258,7 +258,7 @@ function RunBeacon() {
   const label = taskStopping(task) ? '正在停止…' : task.status === 'preparing' ? '正在准备…' : task.status === 'stopped' ? task.report?.title ?? '已停止' : `第 ${task.round} 轮 · ${task.phaseLabel}`;
   return (
     <button className={'beacon ' + cls} onClick={() => navigate(pageOfTask)} title="回到任务" data-testid="beacon">
-      {task.status === 'running' ? <span className="dot sig" style={{ animation: 'blink 1.4s infinite' }} /> : taskStopping(task) || task.status === 'preparing' ? <Spinner s={12} /> : <I.warn s={14} className="gold" />}
+      {task.status === 'running' ? <span className="dot sig" style={{ animation: 'blink calc(1.4s * var(--motion-scale)) infinite' }} /> : taskStopping(task) || task.status === 'preparing' ? <Spinner s={12} /> : <I.warn s={14} className="gold" />}
       <span className="ph-t">{task.kind === 'tid' ? 'TID' : task.kind === 'starter' ? '御三家' : '定点'} · {label}</span>
       {p && task.status === 'running' && <span className="cd mono">{fmtDuration(eta)}</span>}
       {task.status === 'running' && task.capture && isBlinkPhase(task.phase) && <span className="cd mono">{task.capture.done}/{task.capture.total}</span>}
@@ -448,6 +448,7 @@ function DesktopNotifyPanel() {
 
 function HelpMenu() {
   const unseen = useStore((s) => s.unseenWarn);
+  const record = useStore((s) => s.ui.record);
   return (
     <div className="menu">
       <button onClick={() => openLog()}><I.log s={15} />完整日志{unseen > 0 && <span className="tag warn" style={{ marginLeft: 'auto' }}>{unseen} 条警告</span>}</button>
@@ -459,6 +460,9 @@ function HelpMenu() {
       <hr />
       <button onClick={() => setUi({ modal: 'update', popover: null })}><I.update s={15} />检查更新…</button>
       <button onClick={() => setUi({ modal: 'scale', popover: null })}><I.fit s={15} />界面缩放<small>Ctrl ± / 0</small></button>
+      <button role="menuitemcheckbox" aria-checked={record} onClick={() => setUi({ record: !record })} title="录屏时隐藏样例标记和路径中的目录，只在本次运行有效" data-testid="record-mode">
+        <I.rec s={15} />录制模式{record && <I.check s={14} className="sig" style={{ marginLeft: 'auto' }} />}
+      </button>
       <hr />
       <button onClick={() => {
         if (isTauri) api().request('app.openGuide', {}).catch((err: unknown) => toast(errorText(err), 'error'));
@@ -601,12 +605,13 @@ function LiveLog({ trailing, banner }: { trailing?: ReactNode; banner?: ReactNod
 const LiveLogLine = memo<{ l: LogEntry; offsetMinutes: number }>(LogLine);
 
 export function LogLine({ l, withRound }: { l: LogEntry; withRound?: boolean }) {
+  const mask = useMask();
   const srcText = SRC_LABEL[l.source] ?? EXTRA_SRC_LABEL[l.source] ?? l.source;
   return (
     <div className={'log-li ' + l.level}>
       <time>{fmtClock(l.ts)}</time>
       <span className="src">{srcText}{withRound && l.round ? ` #${l.round}` : ''}</span>
-      <span className="txt">{l.text}</span>
+      <span className="txt">{mask(l.text)}</span>
     </div>
   );
 }
