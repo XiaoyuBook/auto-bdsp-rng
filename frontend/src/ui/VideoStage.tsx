@@ -3,6 +3,9 @@ import type { PreviewFrame, Rect } from '../contract/types';
 import { canPaint, clearPaint, confirmPaint, finishDecode, holdFrame } from '../lib/frame-edit';
 import { clampPan, fitContain, hitHandle, moveRect, rectFromPoints, rectToScreen, resizeRect, toSource, zoomAt, type Handle, type Pt, type View } from '../lib/geometry';
 
+// 服务端渲染（测试中的 renderToStaticMarkup）不执行布局副作用，改用 useEffect 避免 React 刷屏警告；浏览器中仍是同步布局副作用。
+const useStageLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect;
+
 export interface StageRect {
   id: string;
   rect: Rect;
@@ -85,7 +88,7 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
   const sw = frame?.sourceWidth ?? sourceWidth ?? 1920;
   const sh = frame?.sourceHeight ?? sourceHeight ?? 1080;
 
-  useLayoutEffect(() => () => { drag.current?.release?.(); }, []);
+  useStageLayoutEffect(() => () => { drag.current?.release?.(); }, []);
 
   // 尺寸
   useEffect(() => {
@@ -111,7 +114,7 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
   const appliedFocus = useRef<StageFocus>();
   // SPEC-15/27：先提交视图和对应尺寸，再开放指针与缩放操作。否则首帧聚焦后还会按旧的
   // 零尺寸平移半幅。后续调整窗口只保持当前中心的源像素，不重复执行已消费的聚焦请求。
-  useLayoutEffect(() => {
+  useStageLayoutEffect(() => {
     if (!size.w || !size.h) return;
     const v = view.current;
     const requested = focus && focus !== appliedFocus.current;
@@ -270,8 +273,8 @@ export const VideoStage = forwardRef<StageHandle, Props>(function VideoStage(
   }, [size.w, size.h, hasFrame, frameSource, sw, sh, dim, interactive]);
 
   // 解码期间可能调整视图。只向回调暴露已提交的帧与绘制函数，拖拽时仍由 draw 优先使用定格图。
-  useLayoutEffect(() => { drawTarget.current = { frame, draw }; }, [frame, draw]);
-  useLayoutEffect(() => {
+  useStageLayoutEffect(() => { drawTarget.current = { frame, draw }; }, [frame, draw]);
+  useStageLayoutEffect(() => {
     // SPEC-15/27：换源或尺寸改变后原坐标系失效，即使松手前恢复原尺寸也不得提交。
     const d = drag.current;
     const origin = d?.pinned?.frame;
