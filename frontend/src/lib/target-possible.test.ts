@@ -12,6 +12,7 @@ const encounters = [...rust.matchAll(/Encounter\s*\{([^}]*)\}/g)].map(([, body])
   return {
     key: field('key'), species: Number(field('species')), level: Number(field('level')), ability: Number(field('ability')),
     shiny: Number(field('shiny')), ivCount: Number(field('iv_count')), fateful: field('fateful') === 'true', roamer: field('roamer') === 'true',
+    version: field('version'),
   };
 });
 
@@ -32,14 +33,15 @@ function characteristic(ec: number, ivs: number[]) {
   throw new Error('unreachable');
 }
 
-it('前端物种表的等级、保底 V、固定特性和闪光规则与 Rust 定点模板一致', () => {
+it('前端物种表的等级、保底 V、固定特性、闪光规则和版本独占与 Rust 定点模板一致', () => {
   expect(encounters).toHaveLength(SPECIES.length);
   for (const sp of SPECIES) {
     const e = encounters.find((item) => item.species === sp.id);
     expect(e, `#${sp.id}`).toBeDefined();
-    expect({ id: sp.id, level: sp.level, flawless: sp.flawless, ability: sp.ability ?? 255, shinyRule: sp.shinyRule })
+    expect({ id: sp.id, level: sp.level, flawless: sp.flawless, ability: sp.ability ?? 255, shinyRule: sp.shinyRule, only: sp.only })
       .toEqual({ id: sp.id, level: e!.level, flawless: e!.ivCount, ability: e!.ability,
-        shinyRule: e!.shiny === 1 ? 'locked' : e!.fateful ? 'fateful' : undefined });
+        shinyRule: e!.shiny === 1 ? 'locked' : e!.fateful ? 'fateful' : undefined,
+        only: e!.version === 'GameVersion::Bd' ? 'BD' : e!.version === 'GameVersion::Sp' ? 'SP' : undefined });
   }
 });
 

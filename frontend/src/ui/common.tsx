@@ -43,11 +43,11 @@ export function IvCell({ v }: { v: number }) {
   return <span className={v === 31 ? 'iv31' : v === 0 ? 'iv0' : ''}>{v}</span>;
 }
 
-export function Seg<T extends string | number>({ value, options, onChange, size, label }: { value: T; options: Array<{ v: T; l: ReactNode; title?: string; tip?: string; attrs?: Record<string, string> }>; onChange: (v: T) => void; size?: 'sm'; label?: string }) {
+export function Seg<T extends string | number>({ value, options, onChange, size, label, disabled }: { value: T; options: Array<{ v: T; l: ReactNode; title?: string; tip?: string; attrs?: Record<string, string> }>; onChange: (v: T) => void; size?: 'sm'; label?: string; disabled?: boolean }) {
   return (
     <div className="seg" role="tablist" aria-label={label} style={size === 'sm' ? { fontSize: 12 } : undefined}>
       {options.map((o) => (
-        <button key={String(o.v)} role="tab" aria-selected={o.v === value} className={(o.v === value ? 'on' : '') + (o.tip ? ' tipped' : '')} title={o.title} data-tip={o.tip} aria-description={o.tip} onClick={() => onChange(o.v)} {...o.attrs}>
+        <button key={String(o.v)} role="tab" aria-selected={o.v === value} className={(o.v === value ? 'on' : '') + (o.tip ? ' tipped' : '')} title={o.title} data-tip={o.tip} aria-description={o.tip} disabled={disabled} onClick={() => onChange(o.v)} {...o.attrs}>
           {o.l}
         </button>
       ))}

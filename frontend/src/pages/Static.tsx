@@ -7,6 +7,8 @@ import { I, Spinner } from '../ui/icons';
 import { IvCell, NumInput, Seg, Shiny, Sprite } from '../ui/common';
 import { spName } from '../data/game';
 import { SearchSelect, natureOptions, speciesOptions } from '../ui/SearchSelect';
+import { openSaves, useSaves } from '../ui/Saves';
+import { activeSave, profileOf, versionConflict } from '../lib/saves';
 import { fmtInt, normSeed } from '../lib/format';
 import './static-table.css';
 
@@ -102,7 +104,10 @@ export function StaticPage() {
   const s0ok = SEED_RE.test(q.seed0);
   const s1ok = SEED_RE.test(q.seed1);
   const validRange = inRange(q.initialAdv, ADV_MAX) && inRange(q.extraAdv, EXTRA_MAX) && inRange(q.offset, OFFSET_MAX);
-  const ready = s0ok && s1ok && validRange;
+  // 玩家存档决定版本与展示 PID 用的 TID/SID；另一版本的独占目标不能生成。
+  const current = activeSave(useSaves());
+  const versionNote = current ? versionConflict(q.species, current.version) : null;
+  const ready = s0ok && s1ok && validRange && !!current && !versionNote;
 
   // 粘贴整段：支持 "Seed0 Seed1"、Seed[0-3] 四段 32 位
   const applyPaste = (txt: string) => {
@@ -146,7 +151,7 @@ export function StaticPage() {
     setStarting(true);
     setActionError('');
     try {
-      const query = { ...q, seed0: normSeed(q.seed0), seed1: normSeed(q.seed1) };
+      const query = { ...q, seed0: normSeed(q.seed0), seed1: normSeed(q.seed1), profile: current ? profileOf(current) : undefined };
       if (queryJob && !getState().staticProgress[queryJob]?.done) await requestCancel(queryJob);
       if (!mounted.current) return;
       const response = await api().request('static.generate', { query });
@@ -367,6 +372,7 @@ export function StaticPage() {
               <div className="field" style={{ flex: '1.3 1 160px' }}>
                 <label>目标宝可梦</label>
                 <SearchSelect value={q.species} options={spOpts} onChange={(v) => setQ({ ...q, species: v })} placeholder="名称片段或图鉴号" testId="static-species" ariaLabel="目标宝可梦" />
+                {versionNote && <span className="hint warn-t" role="alert" data-testid="version-conflict">{versionNote}<button className="btn link xs" onClick={openSaves}>切换存档</button></span>}
               </div>
               <div className="field" style={{ width: 104 }}><label>初始帧</label><NumInput value={q.initialAdv} min={0} max={ADV_MAX} aria-label="初始帧" onChange={(v) => setQ({ ...q, initialAdv: v })} /></div>
               <div className="field" style={{ width: 116 }}><label>追加帧数</label><NumInput value={q.extraAdv} min={0} max={EXTRA_MAX} step={10000} aria-label="追加帧数" onChange={(v) => setQ({ ...q, extraAdv: v })} /></div>

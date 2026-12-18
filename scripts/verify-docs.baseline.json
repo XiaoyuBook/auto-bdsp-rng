@@ -54,7 +54,6 @@
     "docs/BEHAVIOR_SPEC.md -> frontend/src/lib/qq.test.ts :: 重新打开面板显示已落盘接收方",
     "docs/BEHAVIOR_SPEC.md -> frontend/src/lib/seedConfig.ts :: 延迟校验工具",
     "docs/BEHAVIOR_SPEC.md -> frontend/src/lib/virtual-pad.test.ts :: Tauri 录制入口提交开窗意图并显示宿主回执",
-    "docs/BEHAVIOR_SPEC.md -> frontend/src/pages/Hunt.tsx :: 界面档案编辑",
     "docs/BEHAVIOR_SPEC.md -> frontend/src/pages/Hunt.tsx :: 过场槽与提示",
     "docs/BEHAVIOR_SPEC.md -> frontend/src/ui/SeedConfigEditor.tsx :: 编辑器范围与延迟校验",
     "docs/BEHAVIOR_SPEC.md -> frontend/src/ui/run.tsx :: 历史文案",

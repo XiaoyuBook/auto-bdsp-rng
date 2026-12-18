@@ -8,6 +8,7 @@ import { mainPreviewSurface, useTauriPreview } from './desktop/live-preview';
 import { CommandPalette, GuideModal, KeymapModal, Monitor, Rail, ScaleModal, TopBar, UpdateModal, VirtualPad } from './ui/Shell';
 import { JoyConPad } from './ui/JoyConPad';
 import { LogModal } from './ui/FullLogModal';
+import { SavesModal } from './ui/Saves';
 import { buildEyeOverlayRects, scoreView } from './ui/MatchScore';
 import { I } from './ui/icons';
 import { ControllerNeutralInfo } from './ui/run';
@@ -245,6 +246,7 @@ function Shell({ onScene }: { onScene?: (id: string) => void }) {
       {modal === 'scale' && <ScaleModal />}
       {modal === 'keymap' && <KeymapModal />}
       {modal === 'guide' && <GuideModal />}
+      {modal === 'saves' && <SavesModal />}
       {deviceFault && <Modal title="设备故障，自动化已停止" onClose={() => setState(() => ({ deviceFault: null }))}>
         {/* SPEC-06: 保留网关故障及 HOME 清理原文，归中状态以回执为准。 */}
         <p role="alert" className="bad-t" style={{ whiteSpace: 'pre-wrap' }}>{deviceFault.detail}</p>

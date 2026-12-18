@@ -32,7 +32,7 @@ use bdsp_automation::{
 use bdsp_config_store::{
     configs::{
         ConfigStore, DraftDelays, HUNT_REQUEST_REJECTED, HuntConfig, HuntDelay, HuntDelayUpdate,
-        PendingHunt, TidConfig, validate_hunt_species,
+        PendingHunt, TidConfig, TrainerSaves, validate_hunt_species,
     },
     delay_store::DelayStore,
     seed_config::SeedKind,
@@ -142,6 +142,12 @@ struct DelayClearRequest {
     species: u32,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveTrainerSavesRequest {
+    saves: TrainerSaves,
+}
+
 struct HuntAssets {
     scripts: FrozenScripts,
     script_errors: BTreeMap<String, String>,
@@ -172,6 +178,39 @@ impl CoreGateway {
         payload: Value,
     ) -> Result<Value, GatewayError> {
         match command {
+            "saves.get" => {
+                let _edit = self.automation.edit.lock().unwrap();
+                if !payload.as_object().is_some_and(|object| object.is_empty()) {
+                    return Err(GatewayError::coded(
+                        "CONFIG_INVALID",
+                        "saves.get 不接受请求参数。",
+                    ));
+                }
+                self.config
+                    .trainer_saves()
+                    .map_err(|error| {
+                        GatewayError::coded("CONFIG_INVALID", format!("读取玩家存档失败：{error}"))
+                    })
+                    .and_then(encode)
+            }
+            "saves.save" => {
+                let _edit = self.automation.edit.lock().unwrap();
+                let request: SaveTrainerSavesRequest = decode(payload).map_err(|error| {
+                    GatewayError::coded(
+                        "CONFIG_INVALID",
+                        format!("玩家存档提交失败，原配置未修改。{error}"),
+                    )
+                })?;
+                self.config
+                    .save_trainer_saves(request.saves)
+                    .map_err(|error| {
+                        GatewayError::coded(
+                            "CONFIG_INVALID",
+                            format!("玩家存档提交失败，原配置未修改。{error}"),
+                        )
+                    })
+                    .and_then(encode)
+            }
             // SPEC-9C: 配置文件拒绝时透出备份与重配提示，前端不得看到裸 Serde 错误。
             "hunt.getConfig" => {
                 let _edit = self.automation.edit.lock().unwrap();
@@ -684,8 +723,7 @@ impl CoreGateway {
             version: match config.profile.version.as_str() {
                 "BD" => GameVersion::Bd,
                 "SP" => GameVersion::Sp,
-                "BDSP" => GameVersion::Bdsp,
-                _ => return Err(GatewayError::new("玩家档案版本须为 BD、SP 或 BDSP。")),
+                _ => return Err(GatewayError::new("玩家档案版本须为 BD 或 SP。")),
             },
             tid: config.profile.tid,
             sid: config.profile.sid,
@@ -1200,7 +1238,7 @@ fn config_error(cause: impl std::fmt::Display) -> GatewayError {
         code: Some("CONFIG_INVALID".into()),
         limit: None,
         view_total: None,
-        guidance: Some("请备份原配置文件后重新配置，再重试。".into()),
+        guidance: None,
     }
 }
 

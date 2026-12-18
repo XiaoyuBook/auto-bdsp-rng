@@ -256,8 +256,8 @@ impl HuntConfig {
         }
         self.delay.strategy_config()?;
         // SPEC-32: 保存无效版本会误放行跨版本独占目标，拒绝后保留已保存档案。
-        if !matches!(self.profile.version.as_str(), "BD" | "SP" | "BDSP") {
-            return Err(invalid("玩家档案版本须为 BD、SP 或 BDSP。"));
+        if !matches!(self.profile.version.as_str(), "BD" | "SP") {
+            return Err(invalid("玩家档案版本须为 BD 或 SP。"));
         }
         // SPEC-09/10/9C：错误选项不能被存成有效配置，尤其不能把未知的补救策略静默当作重开。
         if !matches!(self.sync_mode.as_str(), "off" | "sync" | "noSync") {

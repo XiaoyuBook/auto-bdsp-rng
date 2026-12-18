@@ -1,9 +1,11 @@
 import { errorText } from '../lib/frames';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { HuntConfig, HuntDelayUpdate, HuntScriptSlot, HuntSyncMode, PreflightItem, ScriptFile, SeedConfig, StartPoint, TargetFilter, TrainerProfile } from '../contract/types';
-import { applyHuntDelayUpdates, DEFAULT_HUNT_PROFILE, huntDelay, huntDelayUpdates, huntShinyThreshold, huntTransitionHint, HUNT_PROFILE_ERROR, HUNT_VERSION_LABELS, MAX_HUNT_REVERSE_WINDOW, MAX_HUNT_SEARCH_RANGE, MAX_HUNT_TRAINER_ID, normalizeHuntConfig, shinyThresholdText, STRATEGY, validHuntProfile } from '../lib/hunt';
+import type { HuntConfig, HuntDelayUpdate, HuntScriptSlot, HuntSyncMode, PreflightItem, ScriptFile, SeedConfig, StartPoint, TargetFilter, TrainerSave } from '../contract/types';
+import { applyHuntDelayUpdates, DEFAULT_HUNT_PROFILE, huntDelay, huntDelayUpdates, huntShinyThreshold, huntTransitionHint, MAX_HUNT_REVERSE_WINDOW, MAX_HUNT_SEARCH_RANGE, normalizeHuntConfig, shinyThresholdText, STRATEGY, validHuntProfile } from '../lib/hunt';
+import { activeSave, profileOf, sameProfile, VERSION_LABELS, versionConflict } from '../lib/saves';
+import { openSaves, useSaves } from '../ui/Saves';
 import { HuntDelayModal } from './HuntDelayModal';
-import { api, beginSeedEdit, clearFix, dismissTask, isBlinkPhase, missingRequired, preflightItems, taskStopping, requestFix, setState, shallow, toast, useStore, getState } from '../store';
+import { api, beginSeedEdit, clearFix, dismissTask, isBlinkPhase, missingRequired, preflightItems, taskStopping, refreshSaves, requestFix, setState, shallow, toast, useStore, getState } from '../store';
 import { I, Spinner } from '../ui/icons';
 import { HintIcon, Modal, NumInput, Seg, Sprite, rowKey } from '../ui/common';
 import { ScriptPicker } from '../ui/ScriptPicker';
@@ -90,6 +92,13 @@ export function HuntPage() {
   const connected = useStore((s) => s.connected);
   const [loadError, setLoadError] = useState('');
   const [attempt, setAttempt] = useState(0);
+  // SPEC-32：玩家档案来自 BDSP 共享存档。页面把当前存档写进展示与提交的配置，
+  // 已保存版本也按同一存档比较，切换存档不会被当成未保存的修改。
+  const saves = useSaves();
+  const savesFailed = useStore((s) => s.savesError);
+  const current = activeSave(saves);
+  const viewSaved = useMemo(() => savedConfig && withProfile(savedConfig, current), [savedConfig, current]);
+  const viewCfg = useMemo(() => draft?.cfg && withProfile(draft.cfg, current), [draft?.cfg, current]);
   useEffect(() => {
     if (!connected) { setSavedConfig(null); return; }
     let active = true;
@@ -112,10 +121,11 @@ export function HuntPage() {
     return () => { active = false; };
   }, [connected, attempt]);
   if (loadError) return <div className="page"><div className="callout warn" role="alert">{loadError}<button className="btn sm" onClick={() => { setLoadError(''); setAttempt((value) => value + 1); }}>重试</button></div></div>;
-  if (!savedConfig) return <div className="page"><Spinner /></div>;
+  if (!saves && savesFailed) return <div className="page"><div className="callout warn" role="alert">玩家存档读取失败：{savesFailed}<button className="btn sm" onClick={() => refreshSaves().catch(() => undefined)}>重试</button></div></div>;
+  if (!savedConfig || !viewSaved || !saves) return <div className="page"><Spinner /></div>;
 
   // SPEC-9C：只有显式放弃时交回当前保存对象。保存回执到达前手动改回旧值仍是一次新编辑。
-  const setCfg = (cfg: HuntConfig) => setState(() => ({ huntDraft: cfg === savedConfig ? null : { saved: savedConfig, cfg } }));
+  const setCfg = (cfg: HuntConfig) => setState(() => ({ huntDraft: cfg === viewSaved ? null : { saved: savedConfig, cfg } }));
   const applySaved = (submitted: HuntConfig, raw: HuntConfig) => {
     const saved = normalizeHuntConfig(raw);
     setSavedConfig(saved);
@@ -129,8 +139,13 @@ export function HuntPage() {
     return applySaved(savedConfig, saved);
   };
   if (showRun) return <HuntRun key={task.runId} cfg={savedConfig} saveDelay={saveDelay} />;
-  const cfg = draft?.cfg ?? savedConfig;
-  return <HuntConfigView cfg={cfg} savedConfig={savedConfig} setCfg={setCfg} dirty={JSON.stringify(cfg) !== JSON.stringify(savedConfig)} applySaved={applySaved} />;
+  const cfg = viewCfg ?? viewSaved;
+  return <HuntConfigView cfg={cfg} savedConfig={viewSaved} setCfg={setCfg} dirty={JSON.stringify(cfg) !== JSON.stringify(viewSaved)} applySaved={applySaved} />;
+}
+
+/** 用当前存档替换配置里的档案副本；已一致时返回原对象，避免触发重复预检。 */
+function withProfile(config: HuntConfig, save: TrainerSave | undefined): HuntConfig {
+  return !save || sameProfile(config.profile, save) ? config : { ...config, profile: profileOf(save) };
 }
 
 // ════════════════════════════ 配置 ════════════════════════════
@@ -218,7 +233,6 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
     setFocusSlot(null);
     setCfg({ ...cfg, ...p });
   };
-  const setProfile = (patch: Partial<TrainerProfile>) => set({ profile: { ...profile, ...patch } });
   const setScript = (slot: HuntScriptSlot, v: string | null) => set({ scripts: { ...cfg.scripts, [slot]: v } });
   const miss = missingRequired(preflight);
   const byId = (id: string) => preflight.find((p) => p.id === id);
@@ -390,29 +404,6 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
         </div>
 
         <div className="cfg-col">
-          {/* 玩家档案 SPEC-32: 启动时冻结任务档案，版本用于预检，两类 ID 用于结果的展示 PID。 */}
-          <section className="gsec" role="group" aria-labelledby="hunt-profile-title" data-tour="hunt-group-profile">
-            <h2 className="gsec-t" id="hunt-profile-title">玩家档案</h2>
-            <div className={'grp' + (profileValid ? '' : ' missing')}>
-              <div className="lrow">
-                {rowKey(<label htmlFor="hunt-profile-version">游戏版本</label>, '版本会拦截跨版本独占定点。')}
-                <select id="hunt-profile-version" className="sel soft"
-                  onChange={(e) => setProfile({ version: e.currentTarget.value as TrainerProfile['version'] })} value={profile.version}>
-                  {Object.entries(HUNT_VERSION_LABELS).map(([version, label]) => <option key={version} value={version}>{label}</option>)}
-                </select>
-              </div>
-              {(['tid', 'sid'] as const).map((key) => (
-                <div className="lrow" key={key}>
-                  {rowKey(<label htmlFor={`hunt-profile-${key}`}>{key === 'tid' ? '表 ID（TID）' : '里 ID（SID）'}</label>, key === 'tid' ? 'TID/SID 仅影响展示 PID，不改变定点个体与闪光判定。' : undefined)}
-                  <input id={`hunt-profile-${key}`} className="inp num soft" type="number" min={0} max={MAX_HUNT_TRAINER_ID} step={1}
-                    value={Number.isFinite(profile[key]) ? profile[key] : ''} aria-describedby="hunt-profile-hint"
-                    onChange={(e) => setProfile({ [key]: e.currentTarget.valueAsNumber })} />
-                </div>
-              ))}
-            </div>
-            {!profileValid && <p id="hunt-profile-hint" className="gnote warn-t">{HUNT_PROFILE_ERROR}</p>}
-          </section>
-
           {/* 队首同步 SPEC-09：两种初始队首状态共用原版脚本槽 */}
           {!starter && (
             <section className="gsec" data-tour="hunt-group-sync">
@@ -617,6 +608,7 @@ function TargetEditor({ cfg, set, missing }: { cfg: HuntConfig; set: (p: Partial
   const sp = speciesById.get(t.species);
   const opts = useMemo(() => speciesOptions(), []);
   const setGroups = (groups: TargetFilter[]) => set({ target: { ...t, groups } });
+  const versionNote = versionConflict(t.species, (cfg.profile ?? DEFAULT_HUNT_PROFILE).version);
   return (
     <>
       <div className={'grp tgt' + (missing ? ' missing' : '')} data-testid="target-editor">
@@ -638,10 +630,17 @@ function TargetEditor({ cfg, set, missing }: { cfg: HuntConfig; set: (p: Partial
             ) : (
               <b className="tgt-name" data-testid="target-name">{targetSummary(t)}</b>
             )}
-            <small className="num">#{String(t.species).padStart(3, '0')}{sp ? ` · Lv.${sp.level} · ${sp.flawless ? `保底 ${sp.flawless}V` : '无保底 V'}` : ''}</small>
+            <small className="num">#{String(t.species).padStart(3, '0')}{sp ? ` · Lv.${sp.level} · ${sp.flawless ? `保底 ${sp.flawless}V` : '无保底 V'}` : ''}{sp?.only ? ` · 仅${VERSION_LABELS[sp.only]}` : ''}</small>
           </div>
           <button className="btn ghost sm" onClick={() => setPicking(true)} disabled={picking} aria-label="更换精灵" data-testid="change-species">更换<I.chevron s={13} /></button>
         </div>
+        {/* SPEC-32：版本独占目标与当前存档不符时，启动检查会拦下，这里直接给出切换存档的入口。 */}
+        {versionNote && (
+          <div className="lrow tgt-version" role="alert" data-testid="version-conflict">
+            <span className="warn-t"><I.warn s={13} />{versionNote}</span>
+            <button className="btn ghost xs" onClick={openSaves}>切换存档</button>
+          </div>
+        )}
         <ol className="tgt-groups" data-testid="target-groups">
           {t.groups.map((g, i) => {
             // 换精灵后保留的旧条件可能永远满足不了，在摘要里标出来。

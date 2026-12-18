@@ -392,6 +392,7 @@ impl CoreGateway {
         let result = match group {
             "devices" | "controller" => self.request_device(command, payload),
             "config" => self.request_seed(command, payload),
+            "saves" => self.request_automation(command, payload),
             "scripts" => self.request_script(command, payload),
             "labels" => self.request_labels(command, payload),
             "capture" => self.request_capture(command, payload),

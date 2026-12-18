@@ -530,7 +530,7 @@ fn hunt_profile_rejects_exclusive_targets_before_any_input() {
     fixture.request("scripts.save", json!({"path":"profile.txt","text":"A 20"}));
     // SPEC-05/32：等待覆盖搜索上限，隔离版本限制。仅版本不匹配时也须在脚本首键前拒绝。
     for species in [483, 243, 244, 245, 250, 484, 144, 145, 146, 249, 493] {
-        for version in [None, Some("SP"), Some("BD"), Some("BDSP")] {
+        for version in [None, Some("SP"), Some("BD")] {
             let mut payload = json!({"config":{
                 "seedConfigId":SEED_CONFIG_ID,"start":"script","shinyThresholdSec":0,
                 "range":100000,"maxWait":100000,
@@ -542,11 +542,12 @@ fn hunt_profile_rejects_exclusive_targets_before_any_input() {
             let check = fixture.request("hunt.preflight", payload.clone());
             let items = check["items"].as_array().unwrap();
             let target = items.iter().find(|item| item["id"] == "target").unwrap();
-            // SPEC-32：双版本和未提供档案的旧请求可以选择两版物种，493 在两版均可选。
+            // SPEC-32：未提供档案时使用 BD，493 在两版均可选。
             let allowed = match version {
                 Some("SP") => !matches!(species, 483 | 243 | 244 | 245 | 250),
                 Some("BD") => !matches!(species, 484 | 144 | 145 | 146 | 249),
-                _ => true,
+                None => !matches!(species, 484 | 144 | 145 | 146 | 249),
+                Some(_) => false,
             };
             let expected = if allowed { "ok" } else { "missing" };
             assert_eq!(target["status"], expected, "{payload}: {check}");
@@ -562,6 +563,17 @@ fn hunt_profile_rejects_exclusive_targets_before_any_input() {
             }
         }
     }
+
+    let payload = json!({"config":{
+        "seedConfigId":SEED_CONFIG_ID,"start":"script","shinyThresholdSec":0,
+        "range":100000,"maxWait":100000,
+        "target":{"species":493,"groups":[{}]},"scripts":{"seed":"profile.txt","shiny":"profile.txt"},
+        "profile":{"version":"BDSP","tid":0,"sid":65535}
+    }});
+    let error = fixture.core.request("hunt.preflight", payload).unwrap_err();
+    assert_eq!(error.code.as_deref(), Some("CONFIG_INVALID"));
+    assert!(error.message.contains("BD 或 SP"), "{error}");
+    assert_eq!(mock.reports(), reports_before);
 }
 
 #[test]

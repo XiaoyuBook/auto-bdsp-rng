@@ -1,6 +1,9 @@
 //! SPEC-08/09/26/32/9C：所有请求都经过真实 Gateway，只在独立临时目录中验证提交边界。
 use bdsp_automation::hunt::{RoundConfigProvider, StoreRoundConfigProvider};
-use bdsp_config_store::{configs::ConfigStore, delay_store::DelayStore};
+use bdsp_config_store::{
+    configs::{ConfigStore, HuntConfig},
+    delay_store::DelayStore,
+};
 use bdsp_core_gateway::{CoreGateway, GatewayOptions};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Mutex};
@@ -1031,7 +1034,7 @@ fn without(config: &Value, fields: &[&str]) -> Value {
 #[test]
 fn empty_or_truncated_full_requests_cannot_reset_saved_player_settings() {
     // SPEC-32/9C：已确认反例 `{"config":{},"delayUpdates":[]}` 曾把 493/SP/444/555/7.5/p.ecs
-    // 重置为 387/BDSP/12345/54321/4.0/空。三个提交入口都必须拒绝，两个文件逐字节不变。
+    // 重置为 387/BD/12345/54321/4.0/空。三个提交入口都必须拒绝，两个文件逐字节不变。
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     DelayStore::open(root)
@@ -1229,7 +1232,7 @@ fn empty_or_truncated_full_requests_cannot_reset_saved_player_settings() {
         .unwrap();
     assert_eq!(
         created["profile"],
-        json!({"version":"BDSP","tid":12345,"sid":54321})
+        json!({"version":"BD","tid":12345,"sid":54321})
     );
     assert_eq!(read(&gateway(fresh.path())), created);
 }
@@ -1984,5 +1987,89 @@ fn spec9c_editing_one_preset_preserves_other_raw_filters() {
         assert_eq!(wire[0], view);
         assert_eq!(disk[0], saved, "{cmd}");
         assert_eq!(g.request("static.presets", json!({})).unwrap(), wire);
+    }
+}
+
+#[test]
+fn trainer_saves_gateway_roundtrip_and_rejection_preserve_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = gateway(dir.path());
+    let initial = g.request("saves.get", json!({})).unwrap();
+    assert_eq!(initial["active"], "1");
+    assert_eq!(initial["saves"][0]["version"], "BD");
+
+    let saved = g
+        .request(
+            "saves.save",
+            json!({
+                "saves": {
+                    "active": " main ",
+                    "saves": [{"id":" main ","name":" 主存档 ","version":"SP","tid":0,"sid":65535}]
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        saved,
+        json!({
+            "active":"main",
+            "saves":[{"id":"main","name":"主存档","version":"SP","tid":0,"sid":65535}]
+        })
+    );
+    assert_eq!(g.request("saves.get", json!({})).unwrap(), saved);
+
+    let path = dir.path().join("automation/trainer-saves.json");
+    let before = fs::read(&path).unwrap();
+    for payload in [
+        json!({"saves":{"active":"missing","saves":[{"id":"main","name":"主存档","version":"SP","tid":0,"sid":65535}]}}),
+        json!({"saves":{"active":"main","saves":[{"id":"main","name":"主存档","version":"BDSP","tid":0,"sid":65535}]}}),
+        json!({"saves":[]}),
+        json!({"unexpected":{}}),
+    ] {
+        let error = g.request("saves.save", payload).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("CONFIG_INVALID"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+    let error = g.request("saves.get", json!({"extra":true})).unwrap_err();
+    assert_eq!(error.code.as_deref(), Some("CONFIG_INVALID"));
+}
+
+#[test]
+fn saved_hunt_errors_do_not_duplicate_reconfigure_guidance() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = gateway(dir.path());
+    let path = dir.path().join("automation/hunt.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let valid = serde_json::to_value(HuntConfig::default()).unwrap();
+    let mut invalid_version = valid.clone();
+    invalid_version["profile"]["version"] = json!("XY");
+    let mut missing_field = valid;
+    missing_field
+        .as_object_mut()
+        .unwrap()
+        .remove("starterShinyThresholdSec");
+    let cases = [
+        ("损坏 JSON", b"{\"profile\":".to_vec()),
+        ("非法版本", serde_json::to_vec(&invalid_version).unwrap()),
+        ("缺少必填字段", serde_json::to_vec(&missing_field).unwrap()),
+    ];
+    for (label, bytes) in cases {
+        fs::write(&path, bytes).unwrap();
+        let error = g.request("hunt.getConfig", json!({})).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("CONFIG_INVALID"), "{label}");
+        assert!(
+            error.message.contains("备份") && error.message.contains("重新配置"),
+            "{label}: {error:?}"
+        );
+        let combined = format!(
+            "{}{}",
+            error.message,
+            error.guidance.as_deref().unwrap_or_default()
+        );
+        assert_eq!(
+            combined.matches("重新配置").count(),
+            1,
+            "{label}: {combined}"
+        );
     }
 }

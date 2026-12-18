@@ -14,6 +14,7 @@ import { SampleMatcher, type Template } from './match';
 import { copyText, downloadText, fmtInt, tid6 } from '../lib/format';
 import { migrateTarget, targetSummary } from '../lib/target';
 import { applyHuntDelayUpdates, huntDelay, huntShinyThreshold, normalizeHuntConfig } from '../lib/hunt';
+import { DEFAULT_SAVES, normalizeSaves, savesError } from '../lib/saves';
 import { labelProblems, methodInfo, OCR_METHOD } from '../lib/labels';
 import { validSeedTimeDelay } from '../lib/seedConfig';
 
@@ -188,6 +189,7 @@ export class SampleBackend implements Backend {
   private updateSettings = { autoCheck: true };
   private updateStatus: Commands['app.getUpdateStatus']['res'] = { phase: 'idle' };
   private presets: Commands['static.presets']['res'] = [];
+  saves: Commands['saves.get']['res'] = structuredClone(DEFAULT_SAVES) as Commands['saves.get']['res'];
   private independentTables = new Map<string, { rows: TidRow[]; targets: Set<number> }>();
   // SPEC-09/LOOP：样例也要区分轮次记录与反查样本的生命周期，不能按时间戳跨模式划除。
   private delaySamples: { species: number; starter: boolean; round: number; value: number; excluded?: boolean }[] = [];
@@ -837,6 +839,17 @@ export class SampleBackend implements Backend {
         const path = '样例日志.txt';
         downloadText(path, rows.map((row) => `${new Date(row.ts).toISOString()} [${row.level}] [${row.source}] ${row.text}`).join('\n'), 'text/plain;charset=utf-8');
         return r({ path, rows: rows.length });
+      }
+      case 'saves.get': return r(structuredClone(this.saves));
+      case 'saves.save': {
+        // 与桌面一致：整份列表校验通过才替换，失败时原存档不变。
+        const next = (payload as Partial<Commands['saves.save']['req']>).saves;
+        const error = isObject(next) && Array.isArray(next.saves) && typeof next.active === 'string'
+          && next.saves.every((save) => isObject(save) && typeof save.id === 'string' && typeof save.name === 'string')
+          ? savesError(next) : '存档格式无效。';
+        if (error) throw new Error(`${error}原存档未修改。`);
+        this.saves = normalizeSaves(structuredClone(next!));
+        return r(structuredClone(this.saves));
       }
       case 'static.presets': return r(structuredClone(this.presets));
       case 'static.savePreset': {

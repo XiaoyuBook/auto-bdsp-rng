@@ -7,10 +7,8 @@ type HuntConfigInput = Omit<HuntConfig, 'autoRecordOnShiny' | 'scripts'> & {
   scripts: HuntConfig['scripts'] & { record?: unknown };
 };
 
-export const DEFAULT_HUNT_PROFILE: Readonly<TrainerProfile> = { version: 'BDSP', tid: 12345, sid: 54321 };
-export const HUNT_VERSION_LABELS: Record<TrainerProfile['version'], string> = {
-  BDSP: '双版本通用（BDSP）', BD: '晶灿钻石（BD）', SP: '明亮珍珠（SP）',
-};
+export const DEFAULT_HUNT_PROFILE: Readonly<TrainerProfile> = { version: 'BD', tid: 12345, sid: 54321 };
+export const HUNT_VERSION_LABELS: Record<TrainerProfile['version'], string> = { BD: '晶灿钻石', SP: '明亮珍珠' };
 export const MAX_HUNT_TRAINER_ID = 65535;
 export const HUNT_PROFILE_ERROR = '请选择有效游戏版本，表 ID 和里 ID 须为 0–65535 的整数。';
 
@@ -26,7 +24,7 @@ export function normalizeHuntConfig(config: HuntConfigInput): HuntConfig {
   const { record: _legacyRecord, ...scripts } = config.scripts;
   // SPEC-09: 清除覆盖 0–255 全范围的残留身高/体重字段，与原版及后端体型筛选判定保持一致。
   const target = { ...config.target, groups: config.target.groups.map(normalizeTargetFilter) };
-  // SPEC-32: 旧任务维持原样搜索时用的双版本和默认训练家 ID。
+  // SPEC-32: 缺少档案的配置按晶灿钻石和默认训练家 ID 读取，页面随后用当前存档覆盖。
   return { ...config, target, autoRecordOnShiny: config.autoRecordOnShiny ?? true, scripts, profile: config.profile ?? { ...DEFAULT_HUNT_PROFILE } };
 }
 

@@ -4,7 +4,7 @@ import { errorText } from './lib/frames';
 import { appendLog, LOG_LIMIT } from './lib/logs';
 import type {
   ActivitySnapshot, LogSettings, SearchSnapshot, PreflightResult, AcceptedCapture, LastSuccessfulSeed, CaptureLive, CaptureMode, CaptureResult, ControllerKeyboard, ControllerOutput, Preferences, UpdateStatus, Backend, BackendEvent, Candidate, Devices, FixAction, LogEntry, LoopMode, NamingResult, Phase, PreflightItem,
-  HuntConfig, PreviewFrame, Progress, Rect, RoundSummary, ScriptRunState, SeedConfig, StartPoint, VideoState, StopReport, TaskKind, TemplateDraft, TimelineItem, VideoOverlay,
+  HuntConfig, PreviewFrame, Progress, Rect, RoundSummary, ScriptRunState, SeedConfig, StartPoint, VideoState, StopReport, TaskKind, TemplateDraft, TimelineItem, TrainerSaves, VideoOverlay,
 } from './contract/types';
 
 // ───────────────────────── 状态形状 ─────────────────────────
@@ -139,6 +139,11 @@ export interface AppState {
   huntDraft: { saved: HuntConfig; cfg: HuntConfig } | null;
   /** 已保存的 Seed 配置（所有选择器共用同一份） */
   seedConfigs: SeedConfig[];
+  /** BDSP 玩家存档；未读取时为 null，读取失败时记录原因 */
+  saves: TrainerSaves | null;
+  savesError: string;
+  /** 存档整表提交进行中。全局只允许一次，关掉再打开编辑框也保持只读，避免两次整表提交互相覆盖。 */
+  savesBusy: boolean;
   seedEdit: SeedEdit | null;
   /** 最近一次保存的配置，发起编辑的选择器据此选中新项 */
   seedSaved: { scope: string; baseId: string; id: string; seq: number } | null;
@@ -147,7 +152,7 @@ export interface AppState {
   ui: {
     videoOpen: boolean;
     popover: null | 'video' | 'easycon' | 'notify' | 'help' | 'sample' | 'beacon' | 'game';
-    modal: null | 'log' | 'update' | 'save' | 'scale' | 'guide' | 'keymap' | 'command';
+    modal: null | 'log' | 'update' | 'save' | 'saves' | 'scale' | 'guide' | 'keymap' | 'command';
     logContext?: { runId?: string; round?: number; source?: string };
     pad: boolean;
     showBoxes: boolean;
@@ -195,6 +200,9 @@ const initial: AppState = {
   framing: null,
   huntDraft: null,
   seedConfigs: [],
+  saves: null,
+  savesError: '',
+  savesBusy: false,
   seedEdit: null,
   seedSaved: null,
   fixRequest: null,
@@ -225,6 +233,9 @@ let eyeSnapshot: {
 let deviceRevision = 0;
 let padClosedRevision = 0;
 let seedConfigRequest: Promise<SeedConfig[]> | null = null;
+let savesRequest: Promise<TrainerSaves> | null = null;
+/** 当前存档提交的序号；换后端或新提交后，旧提交结束时不再改动只读状态。 */
+let savesSaveSeq = 0;
 // SPEC-15/18：试测由整个窗口共享，编辑卡可能在启动 IPC 返回前卸载。用对象身份区分连续两次试测。
 let seedTest: { accepted: boolean; cancelled: boolean; stopping: boolean } | null = null;
 
@@ -446,6 +457,36 @@ export function requestFix(action: FixAction, itemId?: string) {
 }
 export function clearFix() {
   setState(() => ({ fixRequest: null }));
+}
+
+// ───────────── 玩家存档：BDSP 页面共用 ─────────────
+/** 读取存档列表。并发调用共用一次请求，失败时记录原因供页面提示重试。 */
+export function refreshSaves() {
+  if (savesRequest) return savesRequest;
+  const from = api();
+  const pending: Promise<TrainerSaves> = from.request('saves.get', {}).then((saves) => {
+    if (backend === from) setState(() => ({ saves, savesError: '' }));
+    return saves;
+  }, (error: unknown) => {
+    if (backend === from) setState(() => ({ savesError: errorText(error) }));
+    throw error;
+  }).finally(() => { if (savesRequest === pending) savesRequest = null; });
+  savesRequest = pending;
+  return pending;
+}
+/** 提交整份存档列表。后端校验通过才替换，失败时保留原列表并抛出原因。 */
+export async function saveSaves(next: TrainerSaves) {
+  if (state.savesBusy) throw new Error('上一次存档修改还在保存，请稍候再试。');
+  const from = api();
+  const seq = ++savesSaveSeq;
+  setState(() => ({ savesBusy: true }));
+  try {
+    const saves = await from.request('saves.save', { saves: next });
+    if (backend === from) setState(() => ({ saves, savesError: '' }));
+    return saves;
+  } finally {
+    if (seq === savesSaveSeq) setState(() => ({ savesBusy: false }));
+  }
 }
 
 // ───────────── Seed 配置：共享列表、编辑草稿、眼睛画布 ─────────────
@@ -952,6 +993,12 @@ export async function refreshCaptureState(active: () => boolean) {
 export function connectBackend(b: Backend, { mainTauriWindow = false } = {}) {
   // SPEC-9C：同一宿主重连可以重新核对草稿；切换样例或换宿主不能把旧窗口的编辑带入另一份配置。
   if (backend !== b && state.huntDraft) setState(() => ({ huntDraft: null }));
+  // SPEC-32：存档属于后端。换宿主或样例后重新读取，旧后端迟到的结果不再写入。
+  if (backend !== b) {
+    savesRequest = null;
+    savesSaveSeq++;
+    if (state.saves || state.savesError || state.savesBusy) setState(() => ({ saves: null, savesError: '', savesBusy: false }));
+  }
   backend = b;
   tauriPadBackend = mainTauriWindow ? b : null;
   const stopBackend = b.subscribe((e) => {

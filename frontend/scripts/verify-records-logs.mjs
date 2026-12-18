@@ -65,6 +65,7 @@ try {
         app.calls.push({ command, payload });
         switch (command) {
           case 'prefs.get': return { monitorCollapsed: true, zoomFactor: 1 };
+          case 'saves.get': return { active: '1', saves: [{ id: '1', name: '存档 1', version: 'BD', tid: 12345, sid: 54321 }] };
           case 'scripts.list':
           case 'static.presets': return [];
           case 'records.rounds': return rounds;

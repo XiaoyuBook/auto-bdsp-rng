@@ -220,10 +220,13 @@ export interface DelaySample {
 export type StarterDelaysBySpecies = Partial<Record<number, HuntDelay>>;
 export interface HuntDelayUpdate { species: number; starter: boolean; delay: HuntDelay }
 /** SPEC-32: 游戏版本和两个独立的 16 位训练家 ID，单位均为整数 ID。 */
-export interface TrainerProfile { version: 'BD' | 'SP' | 'BDSP'; tid: number; sid: number }
+export interface TrainerProfile { version: 'BD' | 'SP'; tid: number; sid: number }
+/** BDSP 模块共享的玩家存档。定点配置的 profile 是提交时当前存档的副本。 */
+export interface TrainerSave extends TrainerProfile { id: string; name: string }
+export interface TrainerSaves { active: string; saves: TrainerSave[] }
 export interface HuntConfig {
   target: HuntTarget;
-  /** 历史任务可省略，加载时使用双版本及兼容 ID。 */
+  /** 当前存档的副本，保存和启动时随配置提交并冻结。历史任务可省略。 */
   profile?: TrainerProfile;
   seedConfigId: string;
   transitionConfigId?: string;
@@ -694,6 +697,8 @@ export interface Commands {
   /** SPEC-08: 新调用方传当前弹窗的模式，兼容旧调用时允许省略。 */
   'hunt.setDelaySampleExcluded': { req: { species: number; starter?: boolean; round: number; excluded: boolean }; res: { ok: true } };
   'hunt.clearDelaySamples': { req: { species: number }; res: { ok: true } };
+  'saves.get': { req: {}; res: TrainerSaves };
+  'saves.save': { req: { saves: TrainerSaves }; res: TrainerSaves };
   'hunt.getConfig': { req: {}; res: HuntConfig };
   /** SPEC-26：校准只传秒数，网关按最新已保存模式更新对应阈值并返回完整配置，失败保留原件。 */
   'hunt.saveConfig': { req: { config: HuntConfig; starterDelayUpdates?: StarterDelaysBySpecies; delayUpdates?: HuntDelayUpdate[] } | { delayUpdate: HuntDelayUpdate } | { calibrationThresholdSec: number }; res: HuntConfig };

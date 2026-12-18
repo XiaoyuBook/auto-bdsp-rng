@@ -252,7 +252,7 @@ export function speciesOptions(filter?: (s: (typeof SPECIES)[number]) => boolean
     value: s.id,
     label: s.name,
     group: s.group,
-    hint: `#${String(s.id).padStart(3, '0')} · Lv.${s.level}`,
+    hint: `#${String(s.id).padStart(3, '0')} · Lv.${s.level}${s.only ? ` · 仅${s.only === 'BD' ? '晶灿钻石' : '明亮珍珠'}` : ''}`,
     keywords: `${s.id} #${s.id} ${String(s.id).padStart(3, '0')} ${s.group}`,
     icon: <Sprite id={s.id} size="sm" />,
   }));

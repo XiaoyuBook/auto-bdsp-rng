@@ -121,12 +121,12 @@ fn hunt_profile_defaults_round_trips_and_rejects_invalid_records() {
     let old = serde_json::to_value(store.hunt().unwrap()).unwrap();
     assert_eq!(
         old["profile"],
-        json!({"version":"BDSP","tid":12345,"sid":54321})
+        json!({"version":"BD","tid":12345,"sid":54321})
     );
 
-    // SPEC-32: 配置存储接受所有版本以及 TID/SID 的 16 位边界值，重载后等于保存值。
+    // SPEC-32: 配置存储接受 BD/SP 以及 TID/SID 的 16 位边界值，重载后等于保存值。
     let mut config = old;
-    for version in ["BD", "SP", "BDSP"] {
+    for version in ["BD", "SP"] {
         for (tid, sid) in [(0, 65535), (65535, 0), (17, 519)] {
             let profile = json!({"version":version,"tid":tid,"sid":sid});
             config["profile"] = profile.clone();
@@ -141,7 +141,7 @@ fn hunt_profile_defaults_round_trips_and_rejects_invalid_records() {
         }
     }
     let before = fs::read(&path).unwrap();
-    for invalid in ["", "bd", "Platinum"] {
+    for invalid in ["", "bd", "BDSP", "Platinum"] {
         config["profile"]["version"] = json!(invalid);
         let parsed = serde_json::from_value::<HuntConfig>(config.clone()).unwrap();
         assert!(store.save_hunt(parsed, &BTreeMap::new()).is_err());
@@ -155,6 +155,152 @@ fn hunt_profile_defaults_round_trips_and_rejects_invalid_records() {
             assert!(serde_json::from_value::<HuntConfig>(invalid).is_err());
         }
     }
+}
+
+#[test]
+fn persisted_hunt_profile_migrates_only_legacy_bdsp_without_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("automation/hunt.json");
+    let versions = ["BDSP", "BD", "SP", "bdsp", "BDSP ", "XY", ""];
+    for version in versions {
+        for (tid, sid) in [(0, 65535), (65535, 0), (12345, 54321)] {
+            let mut raw = serde_json::to_value(HuntConfig::default()).unwrap();
+            raw["profile"] = json!({"version": version, "tid": tid, "sid": sid});
+            write_json(&path, &raw);
+            let before = fs::read(&path).unwrap();
+            let result = ConfigStore::new(dir.path()).hunt();
+            assert_eq!(fs::read(&path).unwrap(), before, "{version}/{tid}/{sid}");
+            match version {
+                // 原始反例：旧版完整文件使用 BDSP/12345/54321，读取迁移为 BD 且不回写。
+                "BDSP" => {
+                    let profile = result.unwrap().profile;
+                    assert_eq!(profile.version, "BD");
+                    assert_eq!((profile.tid, profile.sid), (tid, sid));
+                }
+                "BD" | "SP" => {
+                    let profile = result.unwrap().profile;
+                    assert_eq!(profile.version, version);
+                    assert_eq!((profile.tid, profile.sid), (tid, sid));
+                }
+                _ => {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("玩家档案版本须为 BD 或 SP"), "{error}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn trainer_saves_property_roundtrip_and_rejects_each_rule_without_rewrite() {
+    use bdsp_config_store::configs::{TrainerSave, TrainerSaves};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigStore::new(dir.path());
+    assert_eq!(store.trainer_saves().unwrap(), TrainerSaves::default());
+
+    // 固定种子生成多组合法列表，覆盖规范化后的 Unicode 名称和 BD/SP 版本。
+    let mut seed = 0x4D595DF4D0F33173_u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        seed
+    };
+    for case in 0..64 {
+        let count = (next() as usize % 20) + 1;
+        let saves = (0..count)
+            .map(|index| TrainerSave {
+                id: format!(" id-{case}-{index} "),
+                name: format!(" 存档 {case}-{index} "),
+                version: if next() & 1 == 0 { "BD" } else { "SP" }.into(),
+                tid: next() as u16,
+                sid: next() as u16,
+            })
+            .collect::<Vec<_>>();
+        let active = saves[count / 2].id.trim().to_owned();
+        let saved = store
+            .save_trainer_saves(TrainerSaves { active, saves })
+            .unwrap();
+        assert_eq!(store.trainer_saves().unwrap(), saved, "seed={seed}");
+    }
+
+    let path = dir.path().join("automation/trainer-saves.json");
+    let before = fs::read(&path).unwrap();
+    let valid = store.trainer_saves().unwrap();
+    let mut invalid_cases = Vec::new();
+    let mut empty = valid.clone();
+    empty.saves.clear();
+    invalid_cases.push(("empty saves", empty));
+    let mut too_many = valid.clone();
+    too_many.saves = (0..21)
+        .map(|index| TrainerSave {
+            id: index.to_string(),
+            name: index.to_string(),
+            version: "BD".into(),
+            tid: 0,
+            sid: 0,
+        })
+        .collect();
+    too_many.active = "0".into();
+    invalid_cases.push(("too many saves", too_many));
+    for (label, bad) in [
+        ("blank id", {
+            let mut x = valid.clone();
+            x.saves[0].id = "  ".into();
+            x
+        }),
+        ("long id", {
+            let mut x = valid.clone();
+            x.saves[0].id = "x".repeat(41);
+            x
+        }),
+        ("blank name", {
+            let mut x = valid.clone();
+            x.saves[0].name = "  ".into();
+            x
+        }),
+        ("long name", {
+            let mut x = valid.clone();
+            x.saves[0].name = "名".repeat(21);
+            x
+        }),
+        ("bad version", {
+            let mut x = valid.clone();
+            x.saves[0].version = "BDSP".into();
+            x
+        }),
+        ("duplicate id", {
+            let mut x = valid.clone();
+            if x.saves.len() == 1 {
+                let duplicate = x.saves[0].clone();
+                x.saves.push(duplicate);
+            } else {
+                x.saves[1].id = x.saves[0].id.clone();
+            }
+            x
+        }),
+    ] {
+        invalid_cases.push((label, bad));
+    }
+    let mut bad_active = valid;
+    bad_active.active = "missing".into();
+    invalid_cases.push(("missing active", bad_active));
+    for (label, bad) in invalid_cases {
+        let error = store.save_trainer_saves(bad).unwrap_err();
+        assert!(!error.to_string().is_empty(), "{label}");
+        assert_eq!(fs::read(&path).unwrap(), before, "{label}");
+    }
+
+    fs::write(&path, b"{\"active\":\"1\",\"saves\":[").unwrap();
+    let damaged = fs::read(&path).unwrap();
+    let error = store.trainer_saves().unwrap_err().to_string();
+    assert!(error.contains("备份") && error.contains("重新配置"));
+    assert_eq!(fs::read(&path).unwrap(), damaged);
+    let error = store
+        .save_trainer_saves(TrainerSaves::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("备份") && error.contains("重新配置"));
+    assert_eq!(fs::read(&path).unwrap(), damaged);
 }
 
 #[test]

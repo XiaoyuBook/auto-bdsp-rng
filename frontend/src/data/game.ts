@@ -9,6 +9,8 @@ export interface Species {
   ability?: 1 | 2;
   /** locked 为锁闪；fateful 为命运相遇，出闪时一律为方闪。 */
   shinyRule?: 'locked' | 'fateful';
+  /** 版本独占：只在晶灿钻石（BD）或明亮珍珠（SP）出现。 */
+  only?: 'BD' | 'SP';
   kind: 'legend' | 'starter' | 'fossil' | 'gift' | 'roamer' | 'static';
   group: string;
 }
@@ -19,8 +21,8 @@ export const SPECIES: Species[] = [
   { id: 390, name: '小火焰猴', level: 5, flawless: 0, genderRatio: 31, kind: 'starter', group: '御三家' },
   { id: 393, name: '波加曼', level: 5, flawless: 0, genderRatio: 31, kind: 'starter', group: '御三家' },
   { id: 493, name: '阿尔宙斯', level: 80, flawless: 3, genderRatio: 255, shinyRule: 'fateful', kind: 'legend', group: '神奥传说' },
-  { id: 483, name: '帝牙卢卡', level: 47, flawless: 3, genderRatio: 255, kind: 'legend', group: '神奥传说' },
-  { id: 484, name: '帕路奇亚', level: 47, flawless: 3, genderRatio: 255, kind: 'legend', group: '神奥传说' },
+  { id: 483, name: '帝牙卢卡', level: 47, flawless: 3, genderRatio: 255, only: 'BD', kind: 'legend', group: '神奥传说' },
+  { id: 484, name: '帕路奇亚', level: 47, flawless: 3, genderRatio: 255, only: 'SP', kind: 'legend', group: '神奥传说' },
   { id: 487, name: '骑拉帝纳', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '神奥传说' },
   { id: 491, name: '达克莱伊', level: 50, flawless: 3, genderRatio: 255, shinyRule: 'fateful', kind: 'legend', group: '神奥传说' },
   { id: 492, name: '谢米', level: 30, flawless: 3, genderRatio: 255, shinyRule: 'fateful', kind: 'legend', group: '神奥传说' },
@@ -30,15 +32,15 @@ export const SPECIES: Species[] = [
   { id: 482, name: '亚克诺姆', level: 50, flawless: 3, genderRatio: 255, kind: 'legend', group: '湖之三神' },
   { id: 481, name: '艾姆利多', level: 50, flawless: 3, genderRatio: 255, kind: 'roamer', group: '游走' },
   { id: 488, name: '克雷色利亚', level: 50, flawless: 3, genderRatio: 254, kind: 'roamer', group: '游走' },
-  { id: 144, name: '急冻鸟', level: 70, flawless: 3, genderRatio: 255, ability: 2, kind: 'legend', group: '玫瑰公园' },
-  { id: 145, name: '闪电鸟', level: 70, flawless: 3, genderRatio: 255, ability: 2, kind: 'legend', group: '玫瑰公园' },
-  { id: 146, name: '火焰鸟', level: 70, flawless: 3, genderRatio: 255, ability: 2, kind: 'legend', group: '玫瑰公园' },
+  { id: 144, name: '急冻鸟', level: 70, flawless: 3, genderRatio: 255, only: 'SP', ability: 2, kind: 'legend', group: '玫瑰公园' },
+  { id: 145, name: '闪电鸟', level: 70, flawless: 3, genderRatio: 255, only: 'SP', ability: 2, kind: 'legend', group: '玫瑰公园' },
+  { id: 146, name: '火焰鸟', level: 70, flawless: 3, genderRatio: 255, only: 'SP', ability: 2, kind: 'legend', group: '玫瑰公园' },
   { id: 150, name: '超梦', level: 70, flawless: 3, genderRatio: 255, ability: 2, kind: 'legend', group: '玫瑰公园' },
-  { id: 243, name: '雷公', level: 70, flawless: 3, genderRatio: 255, ability: 2, kind: 'legend', group: '玫瑰公园' },
-  { id: 244, name: '炎帝', level: 70, flawless: 3, genderRatio: 255, ability: 2, kind: 'legend', group: '玫瑰公园' },
-  { id: 245, name: '水君', level: 70, flawless: 3, genderRatio: 255, ability: 2, kind: 'legend', group: '玫瑰公园' },
-  { id: 249, name: '洛奇亚', level: 70, flawless: 3, genderRatio: 255, ability: 2, kind: 'legend', group: '玫瑰公园' },
-  { id: 250, name: '凤王', level: 70, flawless: 3, genderRatio: 255, ability: 2, kind: 'legend', group: '玫瑰公园' },
+  { id: 243, name: '雷公', level: 70, flawless: 3, genderRatio: 255, only: 'BD', ability: 2, kind: 'legend', group: '玫瑰公园' },
+  { id: 244, name: '炎帝', level: 70, flawless: 3, genderRatio: 255, only: 'BD', ability: 2, kind: 'legend', group: '玫瑰公园' },
+  { id: 245, name: '水君', level: 70, flawless: 3, genderRatio: 255, only: 'BD', ability: 2, kind: 'legend', group: '玫瑰公园' },
+  { id: 249, name: '洛奇亚', level: 70, flawless: 3, genderRatio: 255, only: 'SP', ability: 2, kind: 'legend', group: '玫瑰公园' },
+  { id: 250, name: '凤王', level: 70, flawless: 3, genderRatio: 255, only: 'BD', ability: 2, kind: 'legend', group: '玫瑰公园' },
   { id: 380, name: '拉帝亚斯', level: 70, flawless: 3, genderRatio: 254, kind: 'legend', group: '玫瑰公园' },
   { id: 381, name: '拉帝欧斯', level: 70, flawless: 3, genderRatio: 0, kind: 'legend', group: '玫瑰公园' },
   { id: 382, name: '盖欧卡', level: 70, flawless: 3, genderRatio: 255, kind: 'legend', group: '玫瑰公园' },

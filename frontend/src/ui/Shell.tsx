@@ -18,6 +18,7 @@ import { CURRENT_GAME, GAMES, findNavMeta } from '../data/games';
 import { isTauri } from '../desktop/backend';
 import { windowDragStart } from '../desktop/window-chrome';
 import { errorText } from '../lib/frames';
+import { SavesDock } from './Saves';
 
 const SRC_LABEL: Record<LogSource, string> = { app: '应用', hunt: '定点', tid: 'TID', capture: '捕捉', ocr: 'OCR', easycon: '伊机控', script: '脚本' };
 /** 后端内部模块日志（如 Delay 基线迁移）不在筛选枚举内，但实时日志行需显示可读中文来源。 */
@@ -115,6 +116,7 @@ export function Rail({ onScene, onPreview }: { onScene?: (id: string) => void; o
         ))}
       </nav>
       <div className="rail-dock" data-tour="device-dock">
+        <SavesDock />
         <button
           ref={vRef}
           className={'dock-row ' + (popover === 'video' ? 'open ' : '') + statusTone(v.status)}

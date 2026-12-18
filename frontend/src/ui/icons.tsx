@@ -39,6 +39,7 @@ export const I = {
   target: ({ s, ...p }: P) => (<svg {...base(s, p)}><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="3.5" /><path d="M12 1.5v4M12 18.5v4M1.5 12h4M18.5 12h4" /></svg>),
   log: ({ s, ...p }: P) => (<svg {...base(s, p)}><path d="M5 4.5h14v15H5zM8.5 9h7M8.5 12h7M8.5 15h4" /></svg>),
   folder: ({ s, ...p }: P) => (<svg {...base(s, p)}><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4.4l2 2h8.6A1.5 1.5 0 0 1 21 9.5v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" /></svg>),
+  user: ({ s, ...p }: P) => (<svg {...base(s, p)}><circle cx="12" cy="8.5" r="3.8" /><path d="M4.5 20c1.2-3.6 4-5.5 7.5-5.5s6.3 1.9 7.5 5.5" /></svg>),
   save: ({ s, ...p }: P) => (<svg {...base(s, p)}><path d="M5 4h11l3 3v13H5z" /><path d="M8 4v5h7V4M8 20v-6h8v6" /></svg>),
   rec: ({ s, ...p }: P) => (<svg {...base(s, p)}><circle cx="12" cy="12" r="6" fill="currentColor" stroke="none" /></svg>),
   refresh: ({ s, ...p }: P) => (<svg {...base(s, p)}><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4.5V11h-6.5" /></svg>),

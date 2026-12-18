@@ -181,11 +181,11 @@ impl Default for HuntCorrection {
     }
 }
 
-/// 玩家游戏版本与训练家 ID 档案。旧配置缺省时使用双版本通用和 `12345 / 54321`。
+/// 玩家游戏版本与训练家 ID 档案。缺省时使用晶灿钻石和 `12345 / 54321`。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct HuntTrainerProfile {
-    /// `BD` 为晶灿钻石，`SP` 为明亮珍珠，`BDSP` 为双版本通用。
+    /// `BD` 为晶灿钻石，`SP` 为明亮珍珠。
     pub version: String,
     /// 玩家 16 位表 ID，范围 `0..=65535`。
     pub tid: u16,
@@ -195,11 +195,52 @@ pub struct HuntTrainerProfile {
 
 impl Default for HuntTrainerProfile {
     fn default() -> Self {
-        // SPEC-32: 缺少档案的旧配置继续使用原来的候选版本及 PID 展示规则。
+        // SPEC-32: 缺少档案时使用 BD，候选版本和 PID 展示规则保持确定。
         Self {
-            version: "BDSP".into(),
+            version: "BD".into(),
             tid: 12345,
             sid: 54321,
+        }
+    }
+}
+
+/// BDSP 模块共享的玩家存档条目。`tid` 与 `sid` 的单位为 16 位游戏 ID。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct TrainerSave {
+    /// 存档标识，保存时会去除首尾空白。
+    pub id: String,
+    /// 玩家可见的存档名称，保存时会去除首尾空白。
+    pub name: String,
+    /// 游戏版本，只接受 `BD` 或 `SP`。
+    pub version: String,
+    /// 玩家表 ID，范围为 `0..=65535`。
+    pub tid: u16,
+    /// 玩家里 ID，范围为 `0..=65535`。
+    pub sid: u16,
+}
+
+/// BDSP 模块共享的存档列表及当前活动存档。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct TrainerSaves {
+    /// 当前活动存档的 `id`。
+    pub active: String,
+    /// 共享存档列表，保存时校验为 1–20 项。
+    pub saves: Vec<TrainerSave>,
+}
+
+impl Default for TrainerSaves {
+    fn default() -> Self {
+        Self {
+            active: "1".into(),
+            saves: vec![TrainerSave {
+                id: "1".into(),
+                name: "存档 1".into(),
+                version: "BD".into(),
+                tid: 12345,
+                sid: 54321,
+            }],
         }
     }
 }

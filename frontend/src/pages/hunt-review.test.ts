@@ -3,8 +3,10 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { BackendEvent, Commands, HuntConfig, PreflightItem, RoundSummary } from '../contract/types';
 import preflight from '../../../crates/core_scenarios/tests/fixtures/sample-preflight.json';
 import { SampleBackend } from '../sample/backend';
-import { beginSeedEdit, cancelSeedEdit, connectBackend, getState, missingRequired, navigate, saveSeedEdit, setState, updateSeedEdit } from '../store';
+import { beginSeedEdit, cancelSeedEdit, connectBackend, getState, missingRequired, navigate, saveSaves, saveSeedEdit, setState, updateSeedEdit } from '../store';
+import { DEFAULT_SAVES } from '../lib/saves';
 import { SeedConfigField, SeedEditCard } from '../ui/SeedConfigEditor';
+import { SavesModal } from '../ui/Saves';
 import { NumInput, Seg } from '../ui/common';
 import { SearchMulti } from '../ui/SearchSelect';
 import { fixedReason } from '../lib/target';
@@ -792,58 +794,33 @@ it.each([-1, -0.01, 0, 0.25, 1000, Number.NaN, Number.POSITIVE_INFINITY])('时�
   await check;
 });
 
-// SPEC-32: 历史缺省档案默认双版本，界面保存经过用户编辑的 16 位 ID。
+// SPEC-32：档案取自 BDSP 共享存档。磁盘上的档案只是副本，页面按当前存档展示和提交；
+// 切换存档立即生效，不算定点配置的未保存修改。
 it.each([
   { version: 'BD', tid: 0, sid: 65535 },
   { version: 'SP', tid: 65535, sid: 0 },
-  { version: 'BDSP', tid: 32123, sid: 54321 },
-] as const)('加载旧档案、保存并重开 $version/$tid/$sid', async (profile) => {
+  { version: 'SP', tid: 32123, sid: 54321 },
+] as const)('切换到存档 $version/$tid/$sid 后预检、保存都提交该档案', async (profile) => {
   const backend = new SampleBackend();
+  backend.hunt = { ...readyHunt(backend), profile: { version: 'SP', tid: 1, sid: 2 } };
   disconnect = connectBackend(backend);
-  const initialConfig = readyHunt(backend);
-  delete initialConfig.profile;
-  backend.hunt = initialConfig;
-  let config = await settle(backend.request('hunt.getConfig', {}));
-  setState(() => ({ seedConfigs: backend.seedConfigs, connected: true, devices: backend.devices }));
-  const view = mount(() => HuntConfigView({ cfg: config, savedConfig: initialConfig, setCfg: (next) => { config = next; },
-    dirty: true, applySaved: vi.fn() }));
-  const field = (key: string) => nodes(view()).find(({ props }) => props.id === `hunt-profile-${key}`)!;
-  expect(config.profile).toEqual({ version: 'BDSP', tid: 12345, sid: 54321 });
-  expect(field('version').props.value).toBe('BDSP');
-  expect(field('tid').props.value).toBe(12345);
-  expect(field('sid').props.value).toBe(54321);
-  field('version').props.onChange({ currentTarget: { value: profile.version } });
-  for (const key of ['tid', 'sid'] as const) {
-    expect(field(key).props).toMatchObject({ min: 0, max: 65535, step: 1 });
-    field(key).props.onChange({ currentTarget: { valueAsNumber: profile[key] } });
-  }
+  setState(() => ({ connected: true, seedConfigs: backend.seedConfigs, devices: backend.devices }));
+  const request = vi.spyOn(backend, 'request');
+  const page = await reopenHunt();
+  expect(page().cfg.profile).toEqual({ version: 'BD', tid: 12345, sid: 54321 });
+  expect(page().dirty).toBe(false);
+  await settle(saveSaves({ active: '2', saves: [...DEFAULT_SAVES.saves, { id: '2', name: '新存档', ...profile }] }));
+  expect(page().cfg.profile).toEqual(profile);
+  expect(page().dirty).toBe(false);
+  const view = mount(() => HuntConfigView(page()));
+  view();
+  await vi.advanceTimersByTimeAsync(300);
+  expect(request).toHaveBeenCalledWith('hunt.preflight', expect.objectContaining({ config: expect.objectContaining({ profile }) }));
+  page().setCfg({ ...page().cfg, range: 54321 });
   await settle(button(view(), '保存配置').props.onClick());
-  config = await settle(backend.request('hunt.getConfig', {}));
-  expect(config.profile).toEqual(profile);
-  expect(Object.fromEntries(['version', 'tid', 'sid'].map((key) => [key, field(key).props.value]))).toEqual(profile);
+  expect(backend.hunt.profile).toEqual(profile);
+  expect(page().dirty).toBe(false);
 });
-
-// SPEC-32: 无效 ID 不得保存、启动或覆盖已保存档案。
-it.each((['tid', 'sid'] as const).flatMap((key) => [-1, 65536, 0.5, NaN, Infinity].map((id) => ({ key, id }))))(
-  '拒绝越界或非整数 $key=$id', async ({ key, id }) => {
-    const backend = new SampleBackend();
-    disconnect = connectBackend(backend);
-    const initialConfig = readyHunt(backend);
-    let config = initialConfig;
-    setState(() => ({ seedConfigs: backend.seedConfigs, connected: true, devices: backend.devices }));
-    const view = mount(() => HuntConfigView({ cfg: config, savedConfig: initialConfig, setCfg: (next) => { config = next; },
-      dirty: true, applySaved: vi.fn() }));
-    nodes(view()).find(({ props }) => props.id === `hunt-profile-${key}`)?.props.onChange({ currentTarget: { valueAsNumber: id } });
-    expect(button(view(), '保存配置').props.disabled).toBe(true);
-    expect(find(view(), 'start').props.disabled).toBe(true);
-    const request = vi.spyOn(backend, 'request');
-    await button(view(), '保存配置').props.onClick();
-    await find(view(), 'start').props.onClick();
-    expect(request.mock.calls.map(([command]) => command)).not.toContain('hunt.saveConfig');
-    expect(request.mock.calls.map(([command]) => command)).not.toContain('hunt.start');
-    expect((await settle(backend.request('hunt.getConfig', {}))).profile).toEqual({ version: 'BDSP', tid: 12345, sid: 54321 });
-  },
-);
 
 // SPEC-08: 同物种两个桶可有相同轮号，未保存的物种/模式草稿必须随操作明确传输。
 it.each([387, 390, 393].flatMap((species) => [true, false].map((starter) => ({ species, starter }))))(
@@ -961,17 +938,17 @@ it.each([false, true].flatMap((starter) => [false, true].map((conflict) => ({ st
     const update = (id: number, base: number) => ({ species: id, starter, delay: { ...cfg.delay, base, nextEstimate: base } });
     const updates = [update(species, 71), update(390, 70)];
     await backend.request('scripts.save', { path: 'reverse.txt', text: 'A 1' });
-    setCfg(applyHuntDelayUpdates({ ...cfg, [threshold]: 7.5, profile: { ...cfg.profile!, tid: 789 },
-      scripts: { ...cfg.scripts, reverse: 'reverse.txt' } }, updates));
+    setCfg(applyHuntDelayUpdates({ ...cfg, [threshold]: 7.5, scripts: { ...cfg.scripts, reverse: 'reverse.txt' } }, updates));
     expect(request.mock.calls.some(([cmd]) => cmd === 'hunt.saveConfig')).toBe(false);
-    // 另一处改了不同脚本和档案字段。只有同一字段及同一物种/模式的策略发生冲突时，以最新保存为准。
+    // 另一处改了不同脚本和档案副本。只有同一字段及同一物种/模式的策略发生冲突时，以最新保存为准；
+    // 档案始终跟随当前存档（SPEC-32）。
     backend.hunt = applyHuntDelayUpdates({ ...cfg, [threshold]: conflict ? 4.8 : cfg[threshold], range: 54321,
       scripts: { ...cfg.scripts, shiny: '达克莱伊.txt' }, profile: { ...cfg.profile!, sid: 111 } },
     [{ ...update(387, 73), starter: !starter }, ...(conflict ? [update(species, 74)] : [])]);
     const restored = await reopenHunt();
     const view = mount(() => HuntConfigView(restored()));
     expect(restored().dirty).toBe(true);
-    expect(restored().cfg).toMatchObject({ [threshold]: conflict ? 4.8 : 7.5, range: 54321, profile: { tid: 789, sid: 111 },
+    expect(restored().cfg).toMatchObject({ [threshold]: conflict ? 4.8 : 7.5, range: 54321, profile: { version: 'BD', tid: 12345, sid: 54321 },
       scripts: { shiny: '达克莱伊.txt', reverse: 'reverse.txt' } });
     const expected = applyHuntDelayUpdates(restored().savedConfig, conflict ? updates.slice(1) : updates);
     expect(restored().cfg.delaysBySpecies).toEqual(expected.delaysBySpecies);
@@ -1030,6 +1007,7 @@ it.each([387, 390, 393, 493].flatMap((species) => [false, true].flatMap((accept)
     const accepted = applyHuntDelayUpdates({ ...baseline, shinyThresholdSec: 7.5, range: 12345 }, updates);
     const request = vi.fn(async (command: string, payload: Record<string, any>) => {
       if (command === 'hunt.getConfig') return structuredClone(persisted);
+      if (command === 'saves.get') return structuredClone(DEFAULT_SAVES);
       if (command === 'hunt.preflight') return { items: [], configRevision: payload.configRevision, requestId: payload.requestId };
       if (command === 'hunt.saveConfig') { persisted = structuredClone(payload.config); return persisted; }
       if (command === 'hunt.start') {
@@ -1194,4 +1172,49 @@ it.each([{ ways: ['hover'] }, { ways: ['pin'] }, { ways: ['hover', 'pin'] }])('�
   doc.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' }));
   expect(check()['aria-expanded']).toBe(false);
   expect(check()['aria-pressed']).toBe(false);
+});
+
+// 原反例：切换存档的提交还没返回就关掉编辑框，提交失败后界面没有任何提示，玩家以为已经切换。
+it.each([true, false])('存档提交失败时无论编辑框是否已关闭（%s）都能看到原因，当前存档不变', async (closed) => {
+  const backend = new SampleBackend();
+  const request = backend.request.bind(backend);
+  let fail!: (error: Error) => void;
+  vi.spyOn(backend, 'request').mockImplementation(async (command, payload) =>
+    command === 'saves.save' ? new Promise<never>((_, reject) => { fail = reject; }) : request(command, payload));
+  disconnect = connectBackend(backend);
+  const two = { active: '1', saves: [...DEFAULT_SAVES.saves, { id: '2', name: '珍珠存档', version: 'SP' as const, tid: 1, sid: 2 }] };
+  setState((s) => ({ connected: true, saves: two, ui: { ...s.ui, modal: 'saves' } }));
+  const view = mount(() => SavesModal());
+  nodes(view()).find((node) => node.props.className === 'save-pick' && !node.props['aria-pressed'])!.props.onClick();
+  if (closed) setState((s) => ({ ui: { ...s.ui, modal: null } }));
+  fail(new Error('磁盘已满'));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(getState().saves?.active).toBe('1');
+  expect(getState().toasts.some((item) => item.text.includes('磁盘已满'))).toBe(closed);
+  if (!closed) expect(text(view())).toContain('磁盘已满');
+});
+
+// 原反例：切换存档的提交还没返回时关掉编辑框再打开，新编辑框可以立刻再提交一次整表，后返回的一次覆盖前一次。
+it.each([0, 1, 2])('存档提交进行中关闭再打开编辑框，第 %i 个存档的操作都不可用，直到提交结束', async (index) => {
+  const backend = new SampleBackend();
+  const request = backend.request.bind(backend);
+  let done!: (value: unknown) => void;
+  const save = vi.fn((payload: unknown) => new Promise((resolve) => { done = () => resolve(request('saves.save', payload as never)); }));
+  vi.spyOn(backend, 'request').mockImplementation(async (command, payload) => (command === 'saves.save' ? save(payload) : request(command, payload)) as never);
+  disconnect = connectBackend(backend);
+  const three = { active: '0', saves: [0, 1, 2].map((i) => ({ id: String(i), name: `存档 ${i}`, version: 'BD' as const, tid: i, sid: i })) };
+  await request('saves.save', { saves: three });
+  setState((s) => ({ connected: true, saves: three, ui: { ...s.ui, modal: 'saves' } }));
+  const first = mount(() => SavesModal());
+  nodes(first()).find((node) => node.props.className === 'save-pick' && !node.props['aria-pressed'])!.props.onClick();
+  first.unmount();
+  const reopened = mount(() => SavesModal());
+  const row = nodes(reopened()).filter((node) => node.props['data-save'] !== undefined)[index];
+  for (const control of nodes(row.props.children).filter((node) => node.type === 'button')) expect(control.props.disabled, `${index} ${text(control)}`).toBe(true);
+  expect(find((reopened() as Node).props.footer, 'save-add').props.disabled).toBe(true);
+  done(undefined);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(getState().saves?.active).toBe('1');
+  expect(nodes(reopened()).find((node) => node.props.className === 'save-pick' && !node.props['aria-pressed'])!.props.disabled).toBe(false);
 });

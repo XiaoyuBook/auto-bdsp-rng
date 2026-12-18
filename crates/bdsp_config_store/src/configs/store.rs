@@ -1,6 +1,6 @@
 use super::{
     DraftDelays, HuntConfig, HuntDelay, HuntDelayUpdate, OcrRegion, PendingHunt, PendingTid,
-    ResolvedOcrRegion, TidConfig,
+    ResolvedOcrRegion, TidConfig, TrainerSaves,
     compat::{JsonObject, deserialize_regions},
     validate::{request_error, validate_persisted_hunt_format, validate_region, validate_size},
     validate_hunt_species,
@@ -140,9 +140,20 @@ impl ConfigStore {
             }
             Err(error) => return Err(error),
         };
-        let Some(value) = value else {
+        let Some(mut value) = value else {
             return Ok(None);
         };
+        // SPEC-32：旧版完整配置的默认档案是 BDSP，读取时只在内存中迁移为 BD，保留原文件供下次保存更新。
+        if value
+            .get("profile")
+            .and_then(Value::as_object)
+            .and_then(|profile| profile.get("version"))
+            .and_then(Value::as_str)
+            == Some("BDSP")
+            && let Some(profile) = value.get_mut("profile").and_then(Value::as_object_mut)
+        {
+            profile.insert("version".into(), Value::String("BD".into()));
+        }
         validate_persisted_hunt_format(&value)?;
         HuntConfig::normalize(value).map(Some)
     }
@@ -272,6 +283,38 @@ impl ConfigStore {
         Ok(Self::saved_tid(&self.automation_path("tid.json"))?.unwrap_or_default())
     }
 
+    /// 读取 BDSP 模块共享的存档列表。文件缺失返回默认存档，不写入磁盘。
+    /// 文件损坏或不符合存档契约时提示备份原文件后重新配置。
+    pub fn trainer_saves(&self) -> Result<TrainerSaves, StoreError> {
+        let path = self.automation_path("trainer-saves.json");
+        let value = atomic::read_with_keys::<TrainerSaves>(&path, Some(atomic::Keys::All))
+            .map_err(|error| match error {
+                StoreError::Io(_) => error,
+                _ => invalid(format!(
+                    "玩家存档列表损坏，请先备份原文件后重新配置：{error}"
+                )),
+            })?
+            .unwrap_or_default();
+        normalize_trainer_saves(value).map_err(|error| {
+            invalid(format!(
+                "玩家存档列表无效，请先备份原文件后重新配置：{error}"
+            ))
+        })
+    }
+
+    /// 校验、规范化并原子保存 BDSP 模块共享的存档列表。失败时原文件保持不变。
+    pub fn save_trainer_saves(&self, saves: TrainerSaves) -> Result<TrainerSaves, StoreError> {
+        let normalized = normalize_trainer_saves(saves)?;
+        // SPEC-9C：保存前先核对现有原件，损坏文件不能被一次合法提交静默覆盖。
+        self.trainer_saves()?;
+        atomic::write_json(
+            &self.automation_path("trainer-saves.json"),
+            &normalized,
+            false,
+        )?;
+        Ok(normalized)
+    }
+
     // SPEC-22/9C：页面可跨页缓存草稿。提交前按读取时的同一规则检查现有文件，避免
     // 完整草稿覆盖后来损坏的原件。旧版缺省字段仍可读取，只有文件不存在才按首次建档处理。
     pub(super) fn saved_tid(path: &Path) -> Result<Option<TidConfig>, StoreError> {
@@ -389,6 +432,34 @@ impl ConfigStore {
             "notifications.json"
         })
     }
+}
+
+fn normalize_trainer_saves(mut value: TrainerSaves) -> Result<TrainerSaves, StoreError> {
+    if !(1..=20).contains(&value.saves.len()) {
+        return Err(invalid("玩家存档数量须为 1–20 个。"));
+    }
+    let mut ids = BTreeSet::new();
+    for save in &mut value.saves {
+        save.id = save.id.trim().to_owned();
+        if save.id.is_empty() || save.id.chars().count() > 40 {
+            return Err(invalid("存档 ID 去首尾空白后须为 1–40 个字符。"));
+        }
+        if !ids.insert(save.id.clone()) {
+            return Err(invalid("存档 ID 不能重复。"));
+        }
+        save.name = save.name.trim().to_owned();
+        if save.name.is_empty() || save.name.chars().count() > 20 {
+            return Err(invalid("存档名称去首尾空白后须为 1–20 个字符。"));
+        }
+        if !matches!(save.version.as_str(), "BD" | "SP") {
+            return Err(invalid("存档版本须为 BD 或 SP。"));
+        }
+    }
+    value.active = value.active.trim().to_owned();
+    if !ids.contains(&value.active) {
+        return Err(invalid("当前存档必须对应存档列表中的 ID。"));
+    }
+    Ok(value)
 }
 
 fn resolve_region(
