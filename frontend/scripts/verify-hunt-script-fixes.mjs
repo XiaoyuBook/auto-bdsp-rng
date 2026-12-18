@@ -5,7 +5,7 @@ import { chromium } from 'playwright-core';
 
 const base = process.argv[2] ?? 'http://127.0.0.1:5173/';
 const preflight = JSON.parse(readFileSync(new URL('../../crates/core_scenarios/tests/fixtures/sample-preflight.json', import.meta.url), 'utf8'));
-const browser = await chromium.launch({ channel: 'msedge' });
+const browser = await chromium.launch(process.env.EDGE ? { executablePath: process.env.EDGE } : { channel: 'msedge' });
 try {
   for (const [slot, path] of [['transition', '达克莱伊过场.txt'], ['escape', '我的/逃跑.txt']]) {
     const page = await browser.newPage({ viewport: { width: 1150, height: 900 } });

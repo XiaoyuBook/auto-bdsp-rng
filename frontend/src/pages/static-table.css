@@ -42,7 +42,7 @@
   font-size: 11.5px;
   line-height: 1;
   cursor: pointer;
-  transition: color 0.12s;
+  transition: color var(--motion-fast);
 }
 
 .static-iv-reset:hover {
@@ -63,7 +63,7 @@
   border: 1px solid var(--line-2);
   background: var(--bg-0);
   overflow: hidden;
-  transition: border-color 0.12s, box-shadow 0.12s;
+  transition: border-color var(--motion-fast), box-shadow var(--motion-fast);
 }
 
 .iv-range-bar:focus-within {
@@ -79,7 +79,7 @@
   height: 28px;
   padding: 0 8px;
   min-width: 0;
-  transition: background 0.12s;
+  transition: background var(--motion-fast);
 }
 
 .iv-range-cell + .iv-range-cell {
@@ -100,7 +100,7 @@
   line-height: 1;
   flex: none;
   user-select: none;
-  transition: color 0.12s;
+  transition: color var(--motion-fast);
 }
 
 .iv-range-cell:hover .iv-range-k,
@@ -181,11 +181,11 @@
 }
 
 .iv-range-cell.max .iv-range-sep {
-  color: rgba(79, 216, 196, 0.6);
+  color: rgba(46, 196, 176, 0.6);
 }
 
 .iv-range-cell.zero .iv-range-sep {
-  color: rgba(255, 107, 107, 0.6);
+  color: rgba(255, 105, 97, 0.6);
 }
 
 /* 窄容器自动折为 3×2 / 2×3 网格，保证六项上下限输入框不挤压截断 */

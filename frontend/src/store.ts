@@ -145,7 +145,7 @@ export interface AppState {
   fixRequest: { action: FixAction; seq: number } | null;
   ui: {
     videoOpen: boolean;
-    popover: null | 'video' | 'easycon' | 'notify' | 'help' | 'sample' | 'beacon';
+    popover: null | 'video' | 'easycon' | 'notify' | 'help' | 'sample' | 'beacon' | 'game';
     modal: null | 'log' | 'update' | 'save' | 'scale' | 'guide' | 'keymap' | 'command';
     logContext?: { runId?: string; round?: number; source?: string };
     pad: boolean;

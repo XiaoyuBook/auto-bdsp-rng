@@ -318,7 +318,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
                 </span>
               </div>
               {canStarter && (
-                <label className={'chk ' + (starter ? 'sig' : '')} style={{ padding: '8px 10px', borderRadius: 8, background: starter ? 'var(--sig-bg)' : 'var(--bg-0)', border: '1px solid ' + (starter ? 'rgba(79,216,196,0.4)' : 'var(--line)'), whiteSpace: 'normal', alignItems: 'flex-start' }} data-testid="starter-toggle">
+                <label className={'chk ' + (starter ? 'sig' : '')} style={{ padding: '8px 10px', borderRadius: 8, background: starter ? 'var(--sig-bg)' : 'var(--bg-0)', border: '1px solid ' + (starter ? 'var(--sig-line)' : 'var(--line)'), whiteSpace: 'normal', alignItems: 'flex-start' }} data-testid="starter-toggle">
                   <input type="checkbox" checked={cfg.starterAuto} onChange={(e) => set({ starterAuto: e.target.checked, ...(e.target.checked && cfg.start === 'correction' ? { start: 'capture' } : {}) })} style={{ marginTop: 2 }} />
                   <span>
                     <b style={{ fontWeight: 500, color: 'var(--tx-1)' }}>御三家全自动</b>

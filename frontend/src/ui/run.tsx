@@ -6,6 +6,7 @@ import { fmtClock, fmtDuration, fmtElapsed, fmtInt, tid6 } from '../lib/format';
 import { I, Spinner } from './icons';
 import { IvCell, Seed, Shiny, Sprite, useNow } from './common';
 import { NATURES, STATS_SHORT, spName } from '../data/game';
+import { PALETTE } from './palette';
 
 // ───────── 阶段条 ─────────
 export const HUNT_PHASES: Array<{ k: Phase[]; l: string }> = [
@@ -84,8 +85,8 @@ export function AdvAxis({ p, delay, waitFrames, delayLabel = '按键到遭遇的
       </div>
       <div className="axis-legend">
         <span><i style={{ background: 'var(--sig)' }} />已推进</span>
-        {waitFrames > 0 && <span><i style={{ background: 'rgba(244,196,82,0.6)' }} />_闪帧 {waitFrames}（脚本内部等待）</span>}
-        <span><i style={{ background: 'rgba(132,189,255,0.6)' }} />delay {delay}（{delayLabel}）</span>
+        {waitFrames > 0 && <span><i style={{ background: 'rgba(242, 193, 78, 0.6)' }} />_闪帧 {waitFrames}（脚本内部等待）</span>}
+        <span><i style={{ background: PALETTE.linkSoft }} />delay {delay}（{delayLabel}）</span>
         {lead > 0 && tail > 0 && trigger !== share && <span className="dim">· {trigger > share ? '等待段' : '末段'}已放大显示</span>}
       </div>
     </div>
@@ -311,7 +312,7 @@ export function StopReportCard({ report, onBackToConfig, onFix }: { report: Stop
         <div style={{ padding: '12px 16px 0' }}>
           <div className="sec-t">触发保护的候选</div>
           {cands.map((c) => (
-            <div key={c.id} className="row wrap" style={{ gap: 14, padding: '8px 10px', borderRadius: 8, background: 'var(--gold-bg)', border: '1px solid rgba(244,196,82,0.35)' }} data-testid="guard-candidate">
+            <div key={c.id} className="row wrap" style={{ gap: 14, padding: '8px 10px', borderRadius: 8, background: 'var(--gold-bg)', border: '1px solid var(--gold-line)' }} data-testid="guard-candidate">
               <Sprite id={c.species} />
               <span>Adv <b className="num">{fmtInt(c.adv)}</b></span>
               <Shiny v={c.shiny} />

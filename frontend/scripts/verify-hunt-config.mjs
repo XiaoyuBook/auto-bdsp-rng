@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
 
-const browser = await chromium.launch({ channel: 'msedge' });
+const browser = await chromium.launch(process.env.EDGE ? { executablePath: process.env.EDGE } : { channel: 'msedge' });
 const base = process.argv[2] ?? 'http://127.0.0.1:5173/';
 const open = async () => {
   const page = await browser.newPage({ viewport: { width: 1150, height: 900 } });

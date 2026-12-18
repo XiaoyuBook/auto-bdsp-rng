@@ -12,6 +12,7 @@ import { listScripts } from '../ui/ScriptPicker';
 import { errorText, frameError, frameIdentity } from '../lib/frames';
 import { holdFrame } from '../lib/frame-edit';
 import { isTauri } from '../desktop/backend';
+import { PALETTE } from '../ui/palette';
 
 // ════════════════ 测种与校正 ════════════════
 export function CapturePage() {
@@ -459,7 +460,7 @@ export function OcrPage() {
   const cancel = () => api().request('ocr.cancel', {}).catch((err: unknown) => setError(errorText(err)));
   const rects = list.filter((r) => r.id === sel || hasArea(r.rect)).map((r) => ({
     id: r.id, rect: draft?.id === r.id ? draft.rect : r.rect,
-    color: r.id === sel ? '#4fd8c4' : 'rgba(132,189,255,0.6)',
+    color: r.id === sel ? PALETTE.sig : PALETTE.linkSoft,
     label: (hasArea(r.rect) || draft?.id === r.id) ? r.label : undefined,
     editable: r.id === sel && !busy, dashed: r.id !== sel,
   }));

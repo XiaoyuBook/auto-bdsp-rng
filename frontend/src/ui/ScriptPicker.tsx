@@ -53,7 +53,7 @@ export function ScriptPicker({ value, onChange, category, placeholder = '选择�
       <button
         ref={btn}
         className={'sel ' + (missing ? 'bad' : '')}
-        style={{ width: '100%', textAlign: 'left', display: 'flex', alignItems: 'center', gap: 6, borderColor: missing ? 'rgba(242,163,58,0.7)' : undefined }}
+        style={{ width: '100%', textAlign: 'left', display: 'flex', alignItems: 'center', gap: 6, borderColor: missing ? 'var(--warn-line)' : undefined }}
         onClick={() => {
           setOpen((o) => !o);
           listScripts(true).then(setList);

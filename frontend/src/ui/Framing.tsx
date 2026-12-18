@@ -11,6 +11,7 @@ import { coverage } from '../lib/geometry';
 import type { Pt } from '../lib/geometry';
 import { scoreView } from './MatchScore';
 import { errorText, frameError, frameIdentity } from '../lib/frames';
+import { PALETTE } from './palette';
 
 const TITLE = { roi: '框选眼睛范围', template: '截取眼睛模板' } as const;
 
@@ -206,10 +207,10 @@ export function FramingWorkspace({ onCollapse }: { onCollapse?: () => void }) {
   // 框选期间不在画布内绘制遮挡眼睛的大色块标签或实时匹配绿框
   const rects =
     mode === 'roi'
-      ? [{ id: 'roi', rect: f.roi, color: '#4fd8c4', editable: true }]
+      ? [{ id: 'roi', rect: f.roi, color: PALETTE.sig, editable: true }]
       : [
-          { id: 'roi', rect: f.roi, color: 'rgba(79,216,196,0.55)', dashed: true },
-          { id: 'tpl', rect: f.tplRect ?? { x: 0, y: 0, w: 0, h: 0 }, color: '#f4c452', editable: true },
+          { id: 'roi', rect: f.roi, color: PALETTE.sigSoft, dashed: true },
+          { id: 'tpl', rect: f.tplRect ?? { x: 0, y: 0, w: 0, h: 0 }, color: PALETTE.gold, editable: true },
         ];
 
   const activeRect = mode === 'roi' ? f.roi : (f.tplRect ?? { x: 0, y: 0, w: 0, h: 0 });

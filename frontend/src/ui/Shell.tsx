@@ -2,7 +2,7 @@ import { buildEyeOverlayRects, scoreView } from './MatchScore';
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { recentLogs } from '../lib/logs';
 import type { Commands, ControllerStick, LinkStatus, LogEntry, LogSource, VideoState } from '../contract/types';
-import { api, closeVirtualPad, controllerOccupied, etaNow, handleVirtualPadShortcut, isBlinkPhase, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, toggleVirtualPad, usePreviewFrame, useStore, getState, setState, type AppState, type Page } from '../store';
+import { api, closeVirtualPad, controllerOccupied, etaNow, handleVirtualPadShortcut, isBlinkPhase, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, toggleVirtualPad, usePreviewFrame, useStore, getState, setState, type AppState } from '../store';
 import { I, Spinner } from './icons';
 import { Popover, Seed, useNow, Modal, Seg } from './common';
 import { QqNotifyPanel } from './QqNotifyPanel';
@@ -13,6 +13,7 @@ import { usePadGestures } from '../lib/pad-gestures';
 import controllerDiagram from '../assets/vpad/controller_bg.png';
 import { fmtClock, fmtDuration, fmtInt, tid6 } from '../lib/format';
 import { spName } from '../data/game';
+import { CURRENT_GAME, GAMES, findNavMeta } from '../data/games';
 import { isTauri } from '../desktop/backend';
 import { windowDragStart } from '../desktop/window-chrome';
 import { errorText } from '../lib/frames';
@@ -22,26 +23,44 @@ const SRC_LABEL: Record<LogSource, string> = { app: '应用', hunt: '定点', ti
 const EXTRA_SRC_LABEL: Record<string, string> = { delay: '校准' };
 
 // ───────────────────────── 左侧导航 ─────────────────────────
-const NAV: Array<{ g: string; items: Array<{ p: Page; l: string; ic: keyof typeof I; offline?: boolean }> }> = [
-  { g: '自动任务', items: [{ p: 'hunt', l: '定点乱数', ic: 'hunt' }, { p: 'tid', l: 'TID 乱数', ic: 'tid' }] },
-  { g: '单项工具', items: [
-    { p: 'static', l: '定点数据', ic: 'table', offline: true },
-    { p: 'capture', l: '测种与校正', ic: 'eye' },
-    { p: 'iv', l: '个体值计算', ic: 'calc', offline: true },
-    { p: 'script', l: '脚本', ic: 'code' },
-    { p: 'ocr', l: 'OCR 区域', ic: 'ocr' },
-    { p: 'label', l: '搜图标签', ic: 'label' },
-  ] },
-  { g: '记录', items: [{ p: 'records', l: '轮次记录', ic: 'history', offline: true }] },
-];
-
-function findNavMeta(page: Page) {
-  for (const g of NAV) {
-    for (const it of g.items) {
-      if (it.p === page) return { group: g.g, ...it };
-    }
-  }
-  return { group: '单项工具', p: page, l: '定点数据', ic: 'table' as keyof typeof I, offline: true };
+/** 侧栏顶部的游戏切换器。规划中的游戏只展示，按钮原生禁用。 */
+function GameSwitcher() {
+  const open = useStore((s) => s.ui.popover === 'game');
+  const ref = useRef<HTMLButtonElement>(null);
+  const close = () => setUi({ popover: null });
+  return (
+    <div className="rail-brand" onMouseDown={windowDragStart}>
+      <button
+        ref={ref}
+        type="button"
+        className={'game-switch' + (open ? ' open' : '')}
+        onClick={() => setUi({ popover: open ? null : 'game' })}
+        aria-label={`切换游戏，当前：${CURRENT_GAME.name}`}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        title={`切换游戏，当前：${CURRENT_GAME.name}`}
+        data-testid="game-switcher"
+        data-tour="shell-game-switcher"
+      >
+        <img src="./icon.png" alt="" />
+        <span className="t">{CURRENT_GAME.name}</span>
+        <svg className="game-switch-chev" width="9" height="12" viewBox="0 0 9 12" aria-hidden="true"><path d="m1 4.5 3.5-3.5L8 4.5M1 7.5 4.5 11 8 7.5" stroke="currentColor" strokeWidth="1.4" fill="none" /></svg>
+      </button>
+      <Popover open={open} onClose={close} anchorRef={ref} className="game-pop">
+        <div className="menu game-menu" role="dialog" aria-label="切换游戏" data-testid="game-menu">
+          {GAMES.map((game) => {
+            const current = game.id === CURRENT_GAME.id;
+            return (
+              <button key={game.id} type="button" className={current ? 'on' : ''} disabled={!game.available} aria-current={current ? 'true' : undefined} onClick={close} data-game={game.id}>
+                <span className="game-l"><b>{game.name}</b><small>{game.sub}</small></span>
+                {current ? <I.check s={15} className="sig" /> : !game.available && <span className="game-soon">规划中</span>}
+              </button>
+            );
+          })}
+        </div>
+      </Popover>
+    </div>
+  );
 }
 
 export function Rail({ onScene, onPreview }: { onScene?: (id: string) => void; onPreview: () => void }) {
@@ -73,46 +92,16 @@ export function Rail({ onScene, onPreview }: { onScene?: (id: string) => void; o
   );
   return (
     <aside className="rail" aria-label="主导航">
-      <div className="rail-brand" onMouseDown={windowDragStart}>
-        <img src="./icon.png" alt="" />
-        <span className="t">珍钻复刻自动乱数</span>
-      </div>
-      {import.meta.env.DEV && sample && onScene && (
-        <div className="rail-sample">
-          <button ref={sRef} className="sample-badge" onClick={() => setUi({ popover: popover === 'sample' ? null : 'sample' })} title="当前为开发预览：所有数据来自本地样例与事件回放" data-testid="sample-badge">
-            样例数据
-          </button>
-          <Popover open={popover === 'sample'} onClose={close} anchorRef={sRef} className="sample-pop">
-            <div className="pop-h">开发预览 · 场景回放</div>
-            <div className="menu">
-              {[
-                ['setup', '配置任务：缺一个撞闪脚本'],
-                ['capture', '定点：捕获 Seed'],
-                ['waiting', '定点：等待触发帧（第 4 轮）'],
-                ['ocr', '定点：OCR 判闪'],
-                ['guard', '定点：反查保护停机'],
-                ['starter', '御三家全自动：对话推进中'],
-                ['starterUnknown', '御三家：判定未知停机'],
-                ['tid', 'TID：等待取名触发帧'],
-                ['tidDone', 'TID：取名脚本已执行'],
-                ['fresh', '首次使用：设备未连接'],
-              ].map(([id, l]) => (
-                <button key={id} onClick={() => { close(); onScene(id); }} data-scene={id}>{l}</button>
-              ))}
-            </div>
-            <div className="pop-b dim" style={{ fontSize: 11.5, borderTop: '1px solid var(--line)' }}>真实后端接入后此标记与菜单消失；业务结果以实际事件为准。</div>
-          </Popover>
-        </div>
-      )}
+      <GameSwitcher />
       <nav className="rail-nav" aria-label="功能导航">
-        {NAV.map((g) => (
+        {CURRENT_GAME.nav.map((g) => (
           <div key={g.g} style={{ display: 'contents' }}>
             <h6>{g.g}</h6>
             {g.items.map((it) => {
               const Ic = I[it.ic];
               const live = task && ((it.p === 'hunt' && task.kind !== 'tid') || (it.p === 'tid' && task.kind === 'tid'));
               return (
-                <button key={it.p} className={'nav ' + (page === it.p ? 'on' : '')} onClick={() => navigate(it.p)} title={it.l} data-nav={it.p}>
+                <button key={it.p} className={'nav ' + (page === it.p ? 'on' : '')} onClick={() => navigate(it.p)} title={it.l} data-nav={it.p} data-tour={`nav-${it.p}`}>
                   <Ic s={16} />
                   <span className="lbl-t">{it.l}</span>
                   {live && <i className={'live ' + (task!.status === 'stopped' ? (task!.code === 'user' || task!.code === 'completed' ? 'stopped' : 'bad') : '')} />}
@@ -123,43 +112,37 @@ export function Rail({ onScene, onPreview }: { onScene?: (id: string) => void; o
           </div>
         ))}
       </nav>
-      <div className="rail-dock">
-        <div className="dock-card">
-          <div className="dock-h">
-            <span>硬件连接</span>
-            {version && <small className="mono">v{version.split('-')[0]}</small>}
-          </div>
-          <button
-            ref={vRef}
-            className={'dock-row ' + (popover === 'video' ? 'open ' : '') + statusTone(v.status)}
-            onClick={() => setUi({ popover: popover === 'video' ? null : 'video' })}
-            data-testid="chip-video"
-            aria-label="视频源"
-            aria-expanded={popover === 'video'}
-            title={v.error || `视频源：${v.status === 'connected' ? (v.sourceHeight ? `${v.sourceHeight}p` : '已连接') : LINK_LABEL[v.status]}`}
-          >
-            <span className="dock-k"><I.video s={14} /><span className="dock-l">视频源</span></span>
-            <span className="dock-v">
-              <span className={'dot ' + dotCls(v.status)} />
-              <b className="dock-s">{v.status === 'connected' ? (v.sourceHeight ? `${v.sourceHeight}p` : '已连接') : LINK_LABEL[v.status]}</b>
-            </span>
-          </button>
-          <button
-            ref={eRef}
-            className={'dock-row ' + (popover === 'easycon' ? 'open ' : '') + statusTone(e.status)}
-            onClick={() => setUi({ popover: popover === 'easycon' ? null : 'easycon' })}
-            data-testid="chip-easycon"
-            aria-label="伊机控"
-            aria-expanded={popover === 'easycon'}
-            title={e.error || `伊机控：${e.status === 'connected' && e.port ? e.port : LINK_LABEL[e.status]}`}
-          >
-            <span className="dock-k"><I.pad s={14} /><span className="dock-l">伊机控</span></span>
-            <span className="dock-v">
-              <span className={'dot ' + dotCls(e.status)} />
-              <b className="dock-s">{e.status === 'connected' && e.port ? e.port : LINK_LABEL[e.status]}</b>
-            </span>
-          </button>
-        </div>
+      <div className="rail-dock" data-tour="device-dock">
+        <button
+          ref={vRef}
+          className={'dock-row ' + (popover === 'video' ? 'open ' : '') + statusTone(v.status)}
+          onClick={() => setUi({ popover: popover === 'video' ? null : 'video' })}
+          data-testid="chip-video"
+          aria-label="视频源"
+          aria-expanded={popover === 'video'}
+          title={v.error || `视频源：${v.status === 'connected' ? (v.sourceHeight ? `${v.sourceHeight}p` : '已连接') : LINK_LABEL[v.status]}`}
+        >
+          <span className="dock-k"><I.video s={15} /><span className="dock-l">视频源</span></span>
+          <span className="dock-v">
+            <span className={'dot ' + dotCls(v.status)} />
+            <b className="dock-s">{v.status === 'connected' ? (v.sourceHeight ? `${v.sourceHeight}p` : '已连接') : LINK_LABEL[v.status]}</b>
+          </span>
+        </button>
+        <button
+          ref={eRef}
+          className={'dock-row ' + (popover === 'easycon' ? 'open ' : '') + statusTone(e.status)}
+          onClick={() => setUi({ popover: popover === 'easycon' ? null : 'easycon' })}
+          data-testid="chip-easycon"
+          aria-label="伊机控"
+          aria-expanded={popover === 'easycon'}
+          title={e.error || `伊机控：${e.status === 'connected' && e.port ? e.port : LINK_LABEL[e.status]}`}
+        >
+          <span className="dock-k"><I.pad s={15} /><span className="dock-l">伊机控</span></span>
+          <span className="dock-v">
+            <span className={'dot ' + dotCls(e.status)} />
+            <b className="dock-s">{e.status === 'connected' && e.port ? e.port : LINK_LABEL[e.status]}</b>
+          </span>
+        </button>
         <Popover open={popover === 'video'} onClose={close} anchorRef={vRef} className="dock-pop" style={{ width: 'min(340px, calc(100vw - 24px))' }}>
           <VideoPanel onPreview={onPreview} />
         </Popover>
@@ -167,28 +150,51 @@ export function Rail({ onScene, onPreview }: { onScene?: (id: string) => void; o
           <EasyConPanel />
         </Popover>
       </div>
+      <div className="rail-foot">
+        {import.meta.env.DEV && sample && onScene && (
+          <div className="rail-sample">
+            <button ref={sRef} className="sample-badge" onClick={() => setUi({ popover: popover === 'sample' ? null : 'sample' })} title="当前为开发预览：所有数据来自本地样例与事件回放" data-testid="sample-badge">
+              样例数据
+            </button>
+            <Popover open={popover === 'sample'} onClose={close} anchorRef={sRef} className="sample-pop">
+              <div className="pop-h">开发预览 · 场景回放</div>
+              <div className="menu">
+                {[
+                  ['setup', '配置任务：缺一个撞闪脚本'],
+                  ['capture', '定点：捕获 Seed'],
+                  ['waiting', '定点：等待触发帧（第 4 轮）'],
+                  ['ocr', '定点：OCR 判闪'],
+                  ['guard', '定点：反查保护停机'],
+                  ['starter', '御三家全自动：对话推进中'],
+                  ['starterUnknown', '御三家：判定未知停机'],
+                  ['tid', 'TID：等待取名触发帧'],
+                  ['tidDone', 'TID：取名脚本已执行'],
+                  ['fresh', '首次使用：设备未连接'],
+                ].map(([id, l]) => (
+                  <button key={id} onClick={() => { close(); onScene(id); }} data-scene={id}>{l}</button>
+                ))}
+              </div>
+              <div className="pop-b dim" style={{ fontSize: 11.5, borderTop: '1px solid var(--line)' }}>真实后端接入后此标记与菜单消失；业务结果以实际事件为准。</div>
+            </Popover>
+          </div>
+        )}
+        {version && <span className="rail-ver">v{version.split('-')[0]}</span>}
+      </div>
     </aside>
   );
 }
 
 // ───────────────────────── 顶部 ─────────────────────────
 export function TopBar({ onPreview, monitorOpen, onToggleMonitor }: { onPreview: () => void; monitorOpen: boolean; onToggleMonitor: () => void }) {
-  const { page, task, popover, unseenWarn, notify } = useStore(
-    (s) => ({ page: s.nav.page, task: s.task, popover: s.ui.popover, unseenWarn: s.unseenWarn, notify: s.notify }),
+  const { task, popover, unseenWarn, notify } = useStore(
+    (s) => ({ task: s.task, popover: s.ui.popover, unseenWarn: s.unseenWarn, notify: s.notify }),
     shallow,
   );
   const nRef = useRef<HTMLButtonElement>(null);
   const hRef = useRef<HTMLButtonElement>(null);
   const close = () => setUi({ popover: null });
-  const meta = findNavMeta(page);
   return (
     <header className="top" onMouseDown={windowDragStart}>
-      <div className="top-crumb" aria-label="当前位置">
-        <span className="g">{meta.group}</span>
-        <span className="slash">/</span>
-        <span className="cur">{meta.l}</span>
-      </div>
-
       <div className="top-center">
         {task ? (
           <RunBeacon />
@@ -201,7 +207,7 @@ export function TopBar({ onPreview, monitorOpen, onToggleMonitor }: { onPreview:
           >
             <span className="cmd-l">
               <I.search s={13} />
-              <span className="ellipsis">跳转页面、设备或快捷操作…</span>
+              <span className="ellipsis">搜索页面和操作</span>
             </span>
             <kbd>Ctrl K</kbd>
           </button>
@@ -497,7 +503,6 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
     return (
       <aside className="mon log-only" aria-label="日志" data-testid="mon-log-only">
         <LiveLog
-          topBar
           trailing={collapse}
           banner={(
             <div className="mon-canvas-note" data-testid="mon-canvas-note">
@@ -520,17 +525,7 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
   }
   return (
     <aside className="mon" aria-label="视频与日志" data-testid="monitor">
-      <div className="mon-h">
-        <I.video s={15} className="dim" />
-        <b>画面</b>
-        {connected && <span className="dim num" style={{ fontSize: 11.5 }}>{devices.video.sourceWidth}×{devices.video.sourceHeight}</span>}
-        {stoppedPreserved && <span className="tag gold">已保存停机帧</span>}
-        <span className="sp" />
-        <label className="chk" style={{ fontSize: 12 }}><input type="checkbox" checked={showBoxes} onChange={(e) => setUi({ showBoxes: e.target.checked })} />识别框</label>
-        <button className="btn ghost xs" title="独立预览窗口" onClick={onPreview}><I.ext s={13} /></button>
-        {collapse}
-      </div>
-      <div className="mon-video" style={{ aspectRatio: '16 / 9' }}>
+      <div className="mon-video" style={{ aspectRatio: '16 / 9' }} data-tour="monitor-video">
         {connected ? (
           <VideoStage frame={frame} sourceWidth={devices.video.sourceWidth} sourceHeight={devices.video.sourceHeight} rects={rects} interactive={false}>
             <div className="ovl tl">
@@ -551,12 +546,20 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
           <div className="stage"><div className="no-video"><I.video s={28} /><span>视频源未连接</span><button className="btn sm" onClick={() => setUi({ popover: 'video' })}>连接视频源</button></div></div>
         )}
       </div>
+      <div className="mon-h mon-bar">
+        {connected ? <span className="dim num">{devices.video.sourceWidth}×{devices.video.sourceHeight}</span> : <span className="dim">画面</span>}
+        {stoppedPreserved && <span className="tag gold">已保存停机帧</span>}
+        <span className="sp" />
+        <label className="chk" style={{ fontSize: 12 }}><input type="checkbox" checked={showBoxes} onChange={(e) => setUi({ showBoxes: e.target.checked })} />识别框</label>
+        <button className="btn ghost xs" title="独立预览窗口" aria-label="独立预览窗口" onClick={onPreview}><I.ext s={13} /></button>
+        {collapse}
+      </div>
       <LiveLog />
     </aside>
   );
 }
 
-function LiveLog({ topBar = false, trailing, banner }: { topBar?: boolean; trailing?: ReactNode; banner?: ReactNode } = {}) {
+function LiveLog({ trailing, banner }: { trailing?: ReactNode; banner?: ReactNode } = {}) {
   const logs = useStore((s) => s.logs);
   const task = useStore((s) => (s.task ? { runId: s.task.runId, round: s.task.round } : null), (a, b) => a?.runId === b?.runId && a?.round === b?.round);
   const [src, setSrc] = useState<'all' | LogSource>('all');
@@ -567,8 +570,8 @@ function LiveLog({ topBar = false, trailing, banner }: { topBar?: boolean; trail
     if (follow && list.current) list.current.scrollTop = list.current.scrollHeight;
   }, [shown, follow]);
   return (
-    <div className="mon-log">
-      <div className="mon-h mon-log-h" style={topBar ? undefined : { borderTop: '1px solid var(--line)' }}>
+    <div className="mon-log" data-tour="monitor-log">
+      <div className="mon-h mon-log-h">
         <I.log s={15} className="dim mon-log-ic" />
         <b>实时日志</b>
         <select className="sel sm mon-log-sel" aria-label="日志来源" value={src} onChange={(e) => setSrc(e.target.value as any)}>
@@ -1033,7 +1036,7 @@ export function CommandPalette() {
     return () => document.removeEventListener('keydown', k);
   }, []);
   const items: Array<{ l: string; k: string; go: () => void }> = [
-    ...NAV.flatMap((g) => g.items.map((it) => ({ l: it.l, k: g.g, go: () => navigate(it.p) }))),
+    ...CURRENT_GAME.nav.flatMap((g) => g.items.map((it) => ({ l: it.l, k: g.g, go: () => navigate(it.p) }))),
     { l: '连接视频源', k: '设备', go: () => setUi({ popover: 'video' }) },
     { l: '连接伊机控', k: '设备', go: () => setUi({ popover: 'easycon' }) },
     { l: '虚拟手柄', k: '设备', go: toggleVirtualPad },

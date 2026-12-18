@@ -1,14 +1,15 @@
 import type { VideoOverlay } from '../contract/types';
 import type { StageRect } from './VideoStage';
+import { PALETTE } from './palette';
 
 /** 与 styles.css 夜间观测台语义色对齐的眼睛识别框配色。 */
 export const EYE_OVERLAY_COLORS = {
   /** 外框（搜索区 ROI）常态蓝色，兼顾暗/亮游戏场景可读性 */
   roi: '#58a6ff',
   /** 正常（非闭眼）状态：眼睛内框与左上角置信度标签均为绿色（--good） */
-  normal: '#63d68e',
+  normal: PALETTE.good,
   /** 闭眼状态：外框高亮与左上角置信度标签均为红色（--bad） */
-  blink: '#ff6b6b',
+  blink: PALETTE.bad,
 } as const;
 
 /**
