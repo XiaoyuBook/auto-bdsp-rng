@@ -491,6 +491,20 @@ input.switch:disabled { opacity: 0.4; cursor: not-allowed; }
 .cfg-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px 24px; align-items: start; max-width: 1180px; margin-bottom: 24px; }
 .cfg-col { display: flex; flex-direction: column; gap: 22px; min-width: 0; }
 @container (max-width: 720px) { .cfg-cols { grid-template-columns: minmax(0, 1fr); } }
+.cfg-wide { grid-column: 1 / -1; }
+/* 横排字段不是列表行，不画行间线 */
+.grp.fields > * + * { background-image: none; }
+/* 目标横幅：上半按下方两列切开（同样的列宽与 24px 间距），右半控件与右列卡片对齐；分隔线落在间距正中 */
+.tgt-band.split { position: relative; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 24px; }
+.tgt-band.split::after { content: ''; position: absolute; top: 14px; bottom: 14px; left: 50%; width: 1px; background: var(--line); }
+.tgt-band .tgt-sp { align-self: center; }
+.tgt-side { display: flex; flex-direction: column; justify-content: center; min-width: 0; }
+.tgt-side > * + * { background-image: linear-gradient(var(--line), var(--line)); background-repeat: no-repeat; background-size: calc(100% - 14px) 1px; background-position: 14px 0; }
+@container (max-width: 720px) {
+  .tgt-band.split { grid-template-columns: minmax(0, 1fr); }
+  .tgt-band.split::after { display: none; }
+  .tgt-side { background-image: linear-gradient(var(--line), var(--line)); background-repeat: no-repeat; background-size: calc(100% - 14px) 1px; background-position: 14px 0; }
+}
 
 .grp.tgt { gap: 0; }
 .grp .tgt-sp { border: 0; border-radius: 0; background-color: transparent; padding: 12px 10px 12px 14px; flex-wrap: nowrap; }
@@ -544,7 +558,18 @@ input.switch:disabled { opacity: 0.4; cursor: not-allowed; }
 .ab-t { display: flex; flex-direction: column; min-width: 0; line-height: 1.45; }
 .ab-t b { font-weight: 500; color: var(--tx-1); }
 .ab-t small { font-size: 12px; color: var(--tx-3); }
-.ab-loop { display: flex; align-items: center; gap: 8px; }
+.starter-v { display: inline-flex; align-items: center; gap: 5px; }
+.ab-loop { position: relative; display: flex; align-items: center; }
+.ab-loop-btn { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 9px 0 10px; border-radius: var(--r-2); border: 1px solid var(--line); background: var(--bg-0); color: var(--tx-1); font: inherit; font-size: 12.5px; white-space: nowrap; cursor: pointer; transition: background-color var(--motion-fast) var(--ease); }
+.ab-loop-btn:hover, .ab-loop-btn.on { background-color: var(--hover); }
+.ab-loop-btn b { font-weight: 600; }
+.ab-loop-ic { color: var(--tx-3); }
+.ab-loop-btn.on .ab-check-chev { transform: rotate(90deg); }
+.ab-pop.ab-loop-pop { left: 0; right: auto; width: 236px; padding: 4px; }
+.ab-loop-opt { display: flex; align-items: center; gap: 6px; min-height: 36px; padding-right: 4px; border-radius: 8px; }
+.ab-loop-opt > button { flex: 1; display: flex; align-items: center; gap: 6px; height: 36px; padding: 0 8px; border: 0; border-radius: 8px; background: none; color: var(--tx-1); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.ab-loop-opt > button:hover { background: var(--hover); }
+.ab-loop-ck { display: inline-grid; place-items: center; width: 16px; color: var(--sig); }
 
 /* 定点配置的操作栏：左边是起点和运行次数，右边是启动检查与开始 */
 .hunt-bar .ab-opts { display: flex; align-items: center; gap: 10px 12px; flex-wrap: wrap; min-width: 0; }
@@ -594,7 +619,7 @@ input.switch:disabled { opacity: 0.4; cursor: not-allowed; }
 .hunt-cfg .grp .tgt-sp > .btn.ghost.sm:last-child { margin-right: -9px; }
 .hunt-cfg .grp .tgt-g > .btn.ghost.xs:last-child, .hunt-cfg .seedf-rows .lrow > .btn.ghost.xs:last-child { margin-right: -7px; }
 .seedf-rows .seed-sum.compact { flex: 1; min-width: 0; flex-wrap: nowrap; overflow: hidden; white-space: nowrap; }
-.seedf-rows .seedf-fixed { width: var(--ctl-w, 196px); max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.seedf-rows .seedf-fixed { display: block; width: var(--ctl-w, 196px); max-width: 50%; line-height: 28px; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .seedf-rows > * + * { background-image: linear-gradient(var(--line), var(--line)); background-repeat: no-repeat; background-size: calc(100% - 14px) 1px; background-position: 14px 0; }
 .seedf-rows .btn.ghost { color: var(--tx-3); }
 .seedf-rows .btn.ghost:hover:not(:disabled) { color: var(--tx-1); }

@@ -165,7 +165,6 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
   const seedCfgs = useSeedConfigs();
   const [delayOpen, setDelayOpen] = useState(false);
   const [corrOpen, setCorrOpen] = useState(false);
-  const [adv, setAdv] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const checks = useHoverPin();
   const targetsRef = useRef<HTMLDivElement>(null);
@@ -218,8 +217,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
     if (!fix) return;
     const a = fix.action;
     if (a.kind === 'pickScript') {
-      // SPEC-03/19：预检行、唯一阻塞项和停机建议共用这条路径。折叠时选择器尚未挂载，须一起展开并传递本次序号。
-      if (a.slot === 'transition' || a.slot === 'escape') setAdv(true);
+      // SPEC-03/19：预检行、唯一阻塞项和停机建议共用这条路径，传递本次序号让选择器重新展开。
       setFocusSlot({ slot: a.slot, seq: fix.seq });
     }
     if (a.kind === 'addTarget') targetsRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
@@ -237,9 +235,8 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
   const miss = missingRequired(preflight);
   const byId = (id: string) => preflight.find((p) => p.id === id);
   const fixItem = (item: PreflightItem) => {
-    // SPEC-03: 过场槽平时折叠，补齐时先展示；没有有效文件时留给玩家显式选取。
+    // SPEC-03: 选了过场脚本时过场配置槽常显，补齐时定位到它；没有有效文件时留给玩家显式选取。
     if (item.id === 'transitionConfig') {
-      setAdv(true);
       setFocusSlot((previous) => ({ slot: item.id, seq: (previous?.seq ?? 0) + 1 }));
       if (item.fix?.kind === 'editSeedConfig') {
         const configId = item.fix.configId;
@@ -322,24 +319,42 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
         <button className="btn sm" onClick={save} disabled={!dirty || saving || starting || !profileValid}><I.save s={13} />保存配置</button>
       </div>
       <div className="cfg-cols">
-        <div className="cfg-col">
-          {/* 目标 */}
-          <section className="gsec" ref={targetsRef} data-tour="hunt-group-target">
-            <h2 className="gsec-t">目标<HintIcon>{RULE_TEXT}。一次任务只刷一种宝可梦；换精灵时保留已有条件组。</HintIcon></h2>
-            <TargetEditor cfg={cfg} set={set} missing={stepState(['target']) === 'miss'} />
+        {/* 第一排：目标横幅占满整行，右半与下方右列同宽，放怎么遇到它的设置 */}
+        <section className="gsec cfg-wide" ref={targetsRef} data-tour="hunt-group-target">
+          <h2 className="gsec-t">目标<HintIcon>{RULE_TEXT}。一次任务只刷一种宝可梦；换精灵时保留已有条件组。</HintIcon></h2>
+          <TargetEditor cfg={cfg} set={set} missing={stepState(['target']) === 'miss'}>
             {canStarter && (
-              <div className="grp gsec-more">
-                <label className="lrow" data-testid="starter-toggle">
-                  {rowKey(<b>御三家全自动</b>, '程序接管固定对话、光标和精灵选择，自动绑定内置测种与反查脚本；你只需调整眼睛 ROI、匹配阈值、delay 和判闪阈值。')}
-                  <input className="switch" type="checkbox" checked={cfg.starterAuto} onChange={(e) => set({ starterAuto: e.target.checked, ...(e.target.checked && cfg.start === 'correction' ? { start: 'capture' } : {}) })} />
-                </label>
+              <label className="lrow" data-testid="starter-toggle">
+                {rowKey('御三家全自动', '程序接管固定对话、光标和精灵选择，自动绑定内置测种与反查脚本；你只需调整眼睛 ROI、匹配阈值、delay 和判闪阈值。')}
+                <input className="switch" type="checkbox" checked={cfg.starterAuto} onChange={(e) => set({ starterAuto: e.target.checked, ...(e.target.checked && cfg.start === 'correction' ? { start: 'capture' } : {}) })} />
+              </label>
+            )}
+            {/* 队首同步 SPEC-09：两种初始队首状态共用原版脚本槽；御三家托管时程序固定队首 */}
+            {!starter && (
+              <div className="lrow">
+                {rowKey(<label htmlFor="hunt-sync-mode">队首同步</label>, syncEnabled ? '选择存档中的队首状态，重开后以此为准。' : undefined)}
+                <select className="sel soft" id="hunt-sync-mode" value={syncMode} onChange={(e) => set({ syncMode: e.target.value as HuntSyncMode })}>
+                  <option value="off">关闭</option>
+                  <option value="noSync">首位普通精灵（双表）</option>
+                  <option value="sync">首位同步精灵（双表）</option>
+                </select>
               </div>
             )}
-          </section>
+            {syncEnabled && (
+              <div className="lrow">
+                {rowKey(<label htmlFor="hunt-sync-nature">同步性格</label>, '同步表按队首同步精灵的性格筛选，非同步表继续使用目标筛选中的性格。')}
+                <select className="sel soft" id="hunt-sync-nature" value={cfg.syncNature ?? ''} onChange={(e) => set({ syncNature: e.target.value })}>
+                  <option value="">选择同步性格</option>
+                  {natureOptions().map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                </select>
+              </div>
+            )}
+          </TargetEditor>
+        </section>
 
           {/* 起点在底部操作栏选择；从校正开始时在这里填写已知的 Seed */}
           {cfg.start === 'correction' && (
-            <section className="gsec" ref={seedRef} data-tour="hunt-group-start">
+            <section className="gsec cfg-wide" ref={seedRef} data-tour="hunt-group-start">
               <h2 className="gsec-t">已有 Seed</h2>
               <div className={'grp grp-pad fields' + (startState === 'miss' ? ' missing' : '')}>
                 <div className="field grow"><label>Seed0</label><input className={'inp mono ' + (slotMissing('existingSeed') ? 'bad' : '')} placeholder="16 位十六进制" value={cfg.existingSeed?.seed0 ?? ''} onChange={(e) => set({ existingSeed: { seed0: e.target.value.toUpperCase(), seed1: cfg.existingSeed?.seed1 ?? '', adv: cfg.existingSeed?.adv ?? 0 } })} /></div>
@@ -349,53 +364,8 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
               <p className="gnote hint-d">你已知道 Seed 并推进过一段。程序先校正当前位置再搜索。</p>
             </section>
           )}
-        </div>
 
-        <div className="cfg-col">
-          {/* 队首同步 SPEC-09：两种初始队首状态共用原版脚本槽 */}
-          {!starter && (
-            <section className="gsec" data-tour="hunt-group-sync">
-              <h2 className="gsec-t">队首</h2>
-              <div className="grp">
-                <div className="lrow">
-                  {rowKey(<label htmlFor="hunt-sync-mode">队首同步</label>, syncEnabled ? '选择存档中的队首状态，重开后以此为准。' : undefined)}
-                  <select className="sel soft" id="hunt-sync-mode" value={syncMode} onChange={(e) => set({ syncMode: e.target.value as HuntSyncMode })}>
-                    <option value="off">关闭</option>
-                    <option value="noSync">首位普通精灵（双表）</option>
-                    <option value="sync">首位同步精灵（双表）</option>
-                  </select>
-                </div>
-                {syncEnabled && (
-                  <div className="lrow">
-                    {rowKey(<label htmlFor="hunt-sync-nature">同步性格</label>, '同步表按队首同步精灵的性格筛选，非同步表继续使用目标筛选中的性格。')}
-                    <select className="sel soft" id="hunt-sync-nature" value={cfg.syncNature ?? ''} onChange={(e) => set({ syncNature: e.target.value })}>
-                      <option value="">选择同步性格</option>
-                      {natureOptions().map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-                    </select>
-                  </div>
-                )}
-              </div>
-            </section>
-          )}
-
-          {/* 眼睛识别 */}
-          <section className="gsec" data-tour="hunt-group-eye">
-            <h2 className="gsec-t">眼睛识别</h2>
-            <div className={'grp' + (eyeState === 'miss' ? ' missing' : '')}>
-              <SeedConfigField
-                layout="rows"
-                scope="hunt.seed"
-                label="Seed 配置"
-                value={cfg.seedConfigId}
-                fixedId={starter ? 'config_starter.json' : undefined}
-                kinds={['normal']}
-                onChange={(id) => set({ seedConfigId: id })}
-              />
-            </div>
-          </section>
-        </div>
-
-        {/* 第二排与上一排左右对齐：时序与判闪、脚本 */}
+        {/* 下方两列逐行对齐：时序与判闪对脚本（各 4 行），眼睛识别对过场与续搜（各 2 行） */}
         <div className="cfg-col">
           {/* 时序与判闪 */}
           <section className="gsec" data-tour="hunt-group-timing">
@@ -448,15 +418,36 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
               )}
             </div>
           </section>
+
+          {/* 眼睛识别 */}
+          <section className="gsec" data-tour="hunt-group-eye">
+            <h2 className="gsec-t">眼睛识别</h2>
+            <div className={'grp' + (eyeState === 'miss' ? ' missing' : '')}>
+              <SeedConfigField
+                layout="rows"
+                scope="hunt.seed"
+                label="Seed 配置"
+                value={cfg.seedConfigId}
+                fixedId={starter ? 'config_starter.json' : undefined}
+                kinds={['normal']}
+                onChange={(id) => set({ seedConfigId: id })}
+              />
+            </div>
+          </section>
         </div>
 
         <div className="cfg-col">
           {/* 脚本 */}
           <section className="gsec" data-tour="hunt-group-scripts">
-            <h2 className="gsec-t">脚本</h2>
+            <h2 className="gsec-t">脚本{starter && <HintIcon>{STARTER_SCRIPTS}</HintIcon>}</h2>
             <div className={'grp' + (scriptStep === 'miss' ? ' missing' : '')}>
               {starter ? (
-                <div className="grp-pad"><div className="callout"><I.lock s={15} /><span>已绑定内置御三家测种与反查脚本（与脚本库 bdsp-starter-reverse 0.0.5 一致），无需过帧或撞闪脚本。在目标前固定 200 帧启用 Timeline，在目标前 delay 帧按 A → 上 → A 选择。</span></div></div>
+                <>
+                  {/* 御三家托管：内置脚本只读展示，逐行与左侧时序与判闪对齐，完整说明在标题的说明图标里 */}
+                  <div className="lrow">{rowKey('测种脚本')}<span className="lrow-v starter-v"><I.lock s={12} />内置</span></div>
+                  <div className="lrow">{rowKey('捕捉反查脚本')}<span className="lrow-v starter-v"><I.lock s={12} />内置</span></div>
+                  <div className="lrow">{rowKey('过帧与撞闪脚本')}<span className="lrow-v dim">不需要</span></div>
+                </>
               ) : (
                 <div className="slots">
                   {scriptSlots.map(([slot, label, cat]) => {
@@ -478,32 +469,44 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
                   })}
                 </div>
               )}
-              {!starter && <button className="lrow lrow-btn" onClick={() => { setFocusSlot(null); setAdv(!adv); }} aria-expanded={adv}>
-                <span className="lrow-k">过场与逃跑续搜</span>
-                {!adv && <span className="lrow-v">{[cfg.scripts.transition && '过场', cfg.escapeContinue && '逃跑续搜'].filter(Boolean).join('、') || '未启用'}</span>}
-                <I.chevron s={14} className="lrow-chev" style={{ transform: adv ? 'rotate(90deg)' : undefined }} />
-              </button>}
-              {adv && !starter && (
+            </div>
+          </section>
+
+          {/* 过场与续搜：低频设置，和左侧眼睛识别逐行对齐。选了过场脚本才需要过场校正配置，开了逃跑续搜才选逃跑脚本。 */}
+          {!starter && (
+            <section className="gsec" data-tour="hunt-group-extra">
+              <h2 className="gsec-t">过场与续搜</h2>
+              <div className="grp">
                 <div className="slots">
                   <div data-slot="transition" className={'slot ' + (slotMissing('transition') ? 'missing ' : '') + (focusSlot?.slot === 'transition' ? 'focus' : '')}>
                     <div className="lbl"><b>过场脚本</b>{slotMissing('transition') ? <span className="tag warn">缺少</span> : !byId('transition')?.required && <span className="tag req">可选</span>}</div>
                     <ScriptPicker value={cfg.scripts.transition} onChange={(v) => setScript('transition', v)} category="transition" autoOpen={focusSlot?.slot === 'transition' ? focusSlot.seq : undefined} missing={slotMissing('transition')} />
                     <span className="why hint-d">{huntTransitionHint(cfg.transitionReserve)}</span>
                   </div>
-                  <div data-slot="escape" className={'slot ' + (slotMissing('escape') ? 'missing ' : '') + (focusSlot?.slot === 'escape' ? 'focus' : '')}>
-                    {/* SPEC-19: 未选脚本不触发逃跑，选中后才由正式预检校验脚本。 */}
-                    <div className="lbl"><label className="chk"><input type="checkbox" checked={cfg.escapeContinue} onChange={(e) => set({ escapeContinue: e.target.checked })} /><b>逃跑续搜</b></label>{cfg.escapeContinue && (slotMissing('escape') ? <span className="tag warn">缺少</span> : !byId('escape')?.required && <span className="tag req">可选</span>)}</div>
-                    {cfg.escapeContinue && <ScriptPicker value={cfg.scripts.escape} onChange={(v) => setScript('escape', v)} category="escape" autoOpen={focusSlot?.slot === 'escape' ? focusSlot.seq : undefined} missing={slotMissing('escape')} />}
-                    <span className={'why' + (threshold === 0 || (cfg.escapeContinue && !cfg.scripts.escape) ? '' : ' hint-d')}>{threshold === 0 ? '开启逃跑续搜需要将判闪阈值设为大于 0。' : cfg.escapeContinue && !cfg.scripts.escape ? '未选择逃跑脚本时按反查配置收尾。' : '明确未出闪且还有后续候选时，逃跑并在本轮继续搜索'}</span>
-                  </div>
-                  <TransitionConfigSlot id={cfg.transitionConfigId} configs={seedCfgs} focusSeq={focusSlot?.slot === 'transitionConfig' ? focusSlot.seq : undefined} onSelect={(id) => set({ transitionConfigId: id || undefined })} />
+                  {cfg.scripts.transition && <TransitionConfigSlot id={cfg.transitionConfigId} configs={seedCfgs} focusSeq={focusSlot?.slot === 'transitionConfig' ? focusSlot.seq : undefined} onSelect={(id) => set({ transitionConfigId: id || undefined })} />}
+                  {/* SPEC-19: 未选脚本不触发逃跑，选中后才由正式预检校验脚本。 */}
+                  <label className="lrow">
+                    <span className="lrow-k">
+                      <span className="lrow-l">逃跑续搜<HintIcon>{ESCAPE_HINT}</HintIcon></span>
+                      {threshold === 0 ? <small className="warn-t">开启逃跑续搜需要将判闪阈值设为大于 0。</small> : <small className="hint-d">{ESCAPE_HINT}</small>}
+                    </span>
+                    <input className="switch" type="checkbox" checked={cfg.escapeContinue} onChange={(e) => set({ escapeContinue: e.target.checked })} />
+                  </label>
+                  {cfg.escapeContinue && (
+                    <div data-slot="escape" className={'slot ' + (slotMissing('escape') ? 'missing ' : '') + (focusSlot?.slot === 'escape' ? 'focus' : '')}>
+                      <div className="lbl"><b>逃跑脚本</b>{slotMissing('escape') ? <span className="tag warn">缺少</span> : !byId('escape')?.required && <span className="tag req">可选</span>}</div>
+                      <ScriptPicker value={cfg.scripts.escape} onChange={(v) => setScript('escape', v)} category="escape" autoOpen={focusSlot?.slot === 'escape' ? focusSlot.seq : undefined} missing={slotMissing('escape')} />
+                      {!cfg.scripts.escape && <span className="why">未选择逃跑脚本时按反查配置收尾。</span>}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-            {/* SPEC-09: 同步切换与特殊遭遇沿用原版槽位和调用参数。 */}
-            {syncEnabled && <p className="gnote hint-d">切换队首时复用过帧脚本并注入 <code>$精灵切换开关 = 1</code>。红圣菇／美梦神共用撞闪脚本，自动注入 <code>_瞬移精灵槽位</code>。</p>}
-            {!starter && hasLegacySyncSlots && <p className="gnote">旧同步槽已保留在配置文件中，运行时使用过帧和撞闪槽。</p>}
-          </section>
+              </div>
+            </section>
+          )}
+          {starter && <p className="gnote hint-d">{STARTER_SCRIPTS}</p>}
+          {/* SPEC-09: 同步切换与特殊遭遇沿用原版槽位和调用参数。 */}
+          {syncEnabled && <p className="gnote hint-d">切换队首时复用过帧脚本并注入 <code>$精灵切换开关 = 1</code>。红圣菇／美梦神共用撞闪脚本，自动注入 <code>_瞬移精灵槽位</code>。</p>}
+          {!starter && hasLegacySyncSlots && <p className="gnote">旧同步槽已保留在配置文件中，运行时使用过帧和撞闪槽。</p>}
         </div>
       </div>
 
@@ -513,10 +516,7 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
           {/* SPEC-08/9C：御三家托管不能从校正开始。选项只写怎么进入，完整说明在悬停时显示。 */}
           <Seg label="起点" value={cfg.start} onChange={(k) => set({ start: k })}
             options={startOptions.map(([v, l, tip]) => ({ v, l, tip, attrs: { 'data-start': v } }))} />
-          <div className="ab-loop" role="group" aria-label="运行次数">
-            <Seg label="运行次数" value={cfg.loop.kind} onChange={(k) => set({ loop: k === 'count' ? { kind: 'count', count: (cfg.loop as any).count ?? 10 } : { kind: k } as any })} options={[{ v: 'once', l: '单次' }, { v: 'count', l: '指定次数' }, { v: 'infinite', l: '无限循环' }]} />
-            {cfg.loop.kind === 'count' && <NumInput width={88} value={cfg.loop.count} min={1} max={9999} suffix="轮" onChange={(v) => set({ loop: { kind: 'count', count: v } })} />}
-          </div>
+          <LoopPicker loop={cfg.loop} onChange={(loop) => set({ loop })} />
         </div>
         <span className="sp" />
         <div className={'ab-check' + (checks.open ? ' open' : '')} onPointerEnter={checks.show} onPointerLeave={checks.hide}
@@ -606,7 +606,64 @@ function useHoverPin() {
   };
 }
 
-function TargetEditor({ cfg, set, missing }: { cfg: HuntConfig; set: (p: Partial<HuntConfig>) => void; missing?: boolean }) {
+const STARTER_SCRIPTS = '已绑定内置御三家测种与反查脚本（与脚本库 bdsp-starter-reverse 0.0.5 一致），无需过帧或撞闪脚本。在目标前固定 200 帧启用 Timeline，在目标前 delay 帧按 A → 上 → A 选择。';
+
+const LOOP_TEXT = { once: '单次', count: '指定次数', infinite: '无限循环' } as const;
+
+/** 运行次数：底栏只放一个按钮，点开后选单次、指定次数或无限循环，指定次数在选项里直接输入轮数。 */
+function LoopPicker({ loop, onChange }: { loop: HuntConfig['loop']; onChange: (loop: HuntConfig['loop']) => void }) {
+  const [open, setOpen] = useState(false);
+  // 切到单次或无限循环后再切回来，沿用上次填的轮数。
+  const [count, setCount] = useState(loop.kind === 'count' ? loop.count : 10);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (loop.kind === 'count') setCount(loop.count); }, [loop]);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('pointerdown', away);
+    document.addEventListener('keydown', key);
+    return () => { document.removeEventListener('pointerdown', away); document.removeEventListener('keydown', key); };
+  }, [open]);
+  // 轮数框随浮层一起挂载，选中「指定次数」时直接把焦点交给它。
+  const focusCount = () => document.querySelector<HTMLInputElement>('#hunt-loop-count')?.select();
+  return (
+    <div className="ab-loop" ref={box}>
+      <button type="button" className={'ab-loop-btn' + (open ? ' on' : '')} aria-haspopup="dialog" aria-expanded={open} aria-label={`运行次数：${loop.kind === 'count' ? `${loop.count} 轮` : LOOP_TEXT[loop.kind]}`}
+        onClick={() => setOpen(!open)} data-testid="loop-btn">
+        <I.repeat s={14} className="ab-loop-ic" />
+        <span>{loop.kind === 'count' ? <><b className="num">{loop.count}</b> 轮</> : LOOP_TEXT[loop.kind]}</span>
+        <I.chevron s={12} className="ab-check-chev" />
+      </button>
+      {open && (
+        <div className="ab-pop ab-loop-pop" role="dialog" aria-label="运行次数">
+          <div role="radiogroup" aria-label="运行次数">
+            {(['once', 'count', 'infinite'] as const).map((kind) => (
+              <div key={kind} className={'ab-loop-opt' + (loop.kind === kind ? ' on' : '')}>
+                <button type="button" role="radio" aria-checked={loop.kind === kind} data-loop={kind}
+                  onClick={() => { if (kind === 'count') { onChange({ kind, count }); focusCount(); } else { onChange({ kind }); setOpen(false); } }}>
+                  <span className="ab-loop-ck">{loop.kind === kind && <I.check s={13} />}</span>{LOOP_TEXT[kind]}
+                </button>
+                {kind === 'count' && (
+                  <NumInput id="hunt-loop-count" aria-label="运行轮数" width={84} value={count} min={1} max={9999} suffix="轮"
+                    onFocus={() => { if (loop.kind !== 'count') onChange({ kind: 'count', count }); }}
+                    onChange={(v) => { setCount(v); onChange({ kind: 'count', count: v }); }}
+                    onKeyDown={(e) => { if (e.key === 'Enter') setOpen(false); }} />
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** 逃跑续搜的说明：行内图标与详细模式共用。 */
+const ESCAPE_HINT = '明确未出闪且还有后续候选时，逃跑并在本轮继续搜索';
+
+/** 目标横幅：左半是精灵，右半（children）与下方右列同宽，放御三家托管与队首同步；条件组占满整行。 */
+function TargetEditor({ cfg, set, missing, children }: { cfg: HuntConfig; set: (p: Partial<HuntConfig>) => void; missing?: boolean; children?: ReactNode }) {
   const [picking, setPicking] = useState(false);
   const [editing, setEditing] = useState<{ index: number | null; value: TargetFilter } | null>(null);
   const t = cfg.target;
@@ -617,27 +674,30 @@ function TargetEditor({ cfg, set, missing }: { cfg: HuntConfig; set: (p: Partial
   return (
     <>
       <div className={'grp tgt' + (missing ? ' missing' : '')} data-testid="target-editor">
-        <div className="lrow tgt-sp">
-          <span className="tgt-tile"><Sprite id={t.species} /></span>
-          <div className="lrow-k">
-            {picking ? (
-              <SearchSelect
-                value={t.species}
-                options={opts}
-                autoOpen
-                width="100%"
-                ariaLabel="更换目标精灵"
-                placeholder="名称片段或图鉴号"
-                testId="species-search"
-                onChange={(v) => set({ target: { species: v, groups: t.groups }, starterAuto: isStarter(v) ? cfg.starterAuto : false })}
-                onClose={() => setPicking(false)}
-              />
-            ) : (
-              <b className="tgt-name" data-testid="target-name">{targetSummary(t)}</b>
-            )}
-            <small className="num">#{String(t.species).padStart(3, '0')}{sp ? ` · Lv.${sp.level} · ${sp.flawless ? `保底 ${sp.flawless}V` : '无保底 V'}` : ''}{sp?.only ? ` · 仅${VERSION_LABELS[sp.only]}` : ''}</small>
+        <div className={'tgt-band' + (children ? ' split' : '')}>
+          <div className="lrow tgt-sp">
+            <span className="tgt-tile"><Sprite id={t.species} /></span>
+            <div className="lrow-k">
+              {picking ? (
+                <SearchSelect
+                  value={t.species}
+                  options={opts}
+                  autoOpen
+                  width="100%"
+                  ariaLabel="更换目标精灵"
+                  placeholder="名称片段或图鉴号"
+                  testId="species-search"
+                  onChange={(v) => set({ target: { species: v, groups: t.groups }, starterAuto: isStarter(v) ? cfg.starterAuto : false })}
+                  onClose={() => setPicking(false)}
+                />
+              ) : (
+                <b className="tgt-name" data-testid="target-name">{targetSummary(t)}</b>
+              )}
+              <small className="num">#{String(t.species).padStart(3, '0')}{sp ? ` · Lv.${sp.level} · ${sp.flawless ? `保底 ${sp.flawless}V` : '无保底 V'}` : ''}{sp?.only ? ` · 仅${VERSION_LABELS[sp.only]}` : ''}</small>
+            </div>
+            <button className="btn ghost sm" onClick={() => setPicking(true)} disabled={picking} aria-label="更换精灵" data-testid="change-species">更换<I.chevron s={13} /></button>
           </div>
-          <button className="btn ghost sm" onClick={() => setPicking(true)} disabled={picking} aria-label="更换精灵" data-testid="change-species">更换<I.chevron s={13} /></button>
+          {children && <div className="tgt-side" data-tour="hunt-group-sync">{children}</div>}
         </div>
         {/* SPEC-32：版本独占目标与当前存档不符时，启动检查会拦下，这里直接给出切换存档的入口。 */}
         {versionNote && (

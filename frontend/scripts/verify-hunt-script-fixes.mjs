@@ -28,7 +28,8 @@ try {
       };
     }, { slot, path, issue: preflight[slot] });
     await page.locator('[data-nav=hunt]').click();
-    const advanced = page.getByRole('button', { name: '过场与逃跑续搜' });
+    // 过场与逃跑槽常显；展开再收起「搜索与校正」会让配置区整体重绘，用来确认已取消的补齐不会重放。
+    const rerender = page.getByTestId('search-fold');
     const target = page.locator(`[data-slot=${slot}]`);
     const search = target.getByPlaceholder('输入脚本名称关键词');
     const row = page.locator(`[data-fix=${slot}]`);
@@ -44,9 +45,8 @@ try {
     }, slot);
     await page.getByRole('button', { name: '重选脚本' }).click();
     await search.press('Escape');
-    await advanced.click();
     for (const entry of [row, page.getByTestId('blocker-fix')]) {
-      assert.equal(await advanced.getAttribute('aria-expanded'), 'false');
+      assert.equal(await target.isVisible(), true);
       await openChecks();
       await entry.click();
       await search.waitFor();
@@ -55,10 +55,9 @@ try {
       await search.press('Escape');
       await search.waitFor({ state: 'hidden' });
       assert.equal(await target.getByText('已移走.txt').isVisible(), true);
-      await advanced.click();
-      await advanced.click();
-      assert.equal(await search.count(), 0, '手动展开不能重放已取消的补齐');
-      await advanced.click();
+      await rerender.click();
+      await rerender.click();
+      assert.equal(await search.count(), 0, '重绘不能重放已取消的补齐');
     }
     await openChecks();
     await row.click();
@@ -87,11 +86,12 @@ try {
         assert.equal(await select.inputValue(), '');
         assert.equal(await select.evaluate((node) => node === document.activeElement), true);
         assert.equal(await search.count(), 0);
-        await advanced.click();
+        // 先移开焦点，第二个入口要重新定位到选择框
+        await select.evaluate((node) => node.blur());
       }
     }
     await page.close();
-    console.log(`PASS ${slot} 从折叠区重新补齐、取消及选择`);
+    console.log(`PASS ${slot} 从过场与续搜重新补齐、取消及选择`);
   }
 } finally {
   await browser.close();

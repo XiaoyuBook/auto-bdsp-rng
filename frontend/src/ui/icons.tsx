@@ -42,6 +42,7 @@ export const I = {
   user: ({ s, ...p }: P) => (<svg {...base(s, p)}><circle cx="12" cy="8.5" r="3.8" /><path d="M4.5 20c1.2-3.6 4-5.5 7.5-5.5s6.3 1.9 7.5 5.5" /></svg>),
   save: ({ s, ...p }: P) => (<svg {...base(s, p)}><path d="M5 4h11l3 3v13H5z" /><path d="M8 4v5h7V4M8 20v-6h8v6" /></svg>),
   rec: ({ s, ...p }: P) => (<svg {...base(s, p)}><circle cx="12" cy="12" r="6" fill="currentColor" stroke="none" /></svg>),
+  repeat: ({ s, ...p }: P) => (<svg {...base(s, p)}><path d="m17 3 3 3-3 3M4 12v-1a5 5 0 0 1 5-5h11M7 21l-3-3 3-3M20 12v1a5 5 0 0 1-5 5H4" /></svg>),
   refresh: ({ s, ...p }: P) => (<svg {...base(s, p)}><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4.5V11h-6.5" /></svg>),
   zoomin: ({ s, ...p }: P) => (<svg {...base(s, p)}><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4.5 4.5M8.5 11h5M11 8.5v5" /></svg>),
   zoomout: ({ s, ...p }: P) => (<svg {...base(s, p)}><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4.5 4.5M8.5 11h5" /></svg>),

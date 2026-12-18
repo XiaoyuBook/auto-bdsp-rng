@@ -166,7 +166,7 @@ it.each(['宽度', '高度'].flatMap((axis) => [true, false].map((more) => ({ ax
     expect(find(tree, 'start').props.disabled).toBe(true);
   });
 
-// SPEC-03/05/19：缺撞闪和已移走的脚本均能从两处补齐，仅过场、逃跑需要先展开折叠区。
+// SPEC-03/05/19：缺撞闪和已移走的脚本均能从两处补齐。过场、逃跑槽在过场与续搜分组里常显，补齐时直接展开对应选择器。
 it.each(['shiny', 'transition', 'escape'] as const)('从两个入口重复补齐 %s 脚本', async (slot) => {
   const backend = new SampleBackend();
   const row = preflight[slot];
@@ -185,17 +185,15 @@ it.each(['shiny', 'transition', 'escape'] as const)('从两个入口重复补齐
   expect(find(view(), 'start').props.disabled).toBe(true);
   let seq = 0;
   for (const entry of ['row', 'blocker']) {
-    expect(fold(view(), '过场与逃跑续搜').props['aria-expanded']).toBe(false);
+    expect(nodes(view()).some((node) => node.props['data-slot'] === slot)).toBe(true);
     const fix = entry === 'row' ? nodes(view()).find((node) => node.props['data-fix'] === slot)! : find(view(), 'blocker-fix');
     fix.props.onClick();
     view();
-    expect(fold(view(), '过场与逃跑续搜').props['aria-expanded']).toBe(slot !== 'shiny');
     const pickers = nodes(view()).filter(({ props }) => props.autoOpen);
     expect(pickers.map(({ props }) => props.category)).toEqual([slot]);
     expect(pickers[0].props.autoOpen).toBeGreaterThan(seq);
     seq = pickers[0].props.autoOpen;
     expect(getState().fixRequest).toBeNull();
-    if (slot !== 'shiny') fold(view(), '过场与逃跑续搜').props.onClick();
   }
   expect(setCfg).not.toHaveBeenCalled();
 });
@@ -584,7 +582,6 @@ it.each(['direct', 'preflight'] as const)('通过 %s 编辑、取消并重开普
   const setCfg = (next: HuntConfig) => { config = next; };
   const request = vi.spyOn(backend, 'request');
   const view = mount(() => HuntConfigView({ cfg: config, savedConfig: initialConfig, setCfg, dirty: true, applySaved: vi.fn() }));
-  fold(view(), '过场与逃跑续搜').props.onClick();
   const renderSlot = (component: typeof SeedConfigField | typeof TransitionConfigSlot) =>
     mount(() => component(nodes(view()).find((node) => node.type === component)!.props as never));
   const normal = renderSlot(SeedConfigField);
@@ -597,7 +594,6 @@ it.each(['direct', 'preflight'] as const)('通过 %s 编辑、取消并重开普
   await vi.advanceTimersByTimeAsync(300);
 
   for (const [slot, id, other, check] of [[normal, normalId, transition, 'seedConfig'], [transition, transitionId, normal, 'transitionConfig']] as const) {
-    if (entry === 'preflight' && check === 'transitionConfig') fold(view(), '过场与逃跑续搜').props.onClick();
     const open = () => entry === 'preflight'
       ? nodes(view()).find((node) => node.props['data-fix'] === check)!.props.onClick()
       : check === 'seedConfig' ? find(slot(), 'seed-config-edit').props.onClick() : button(slot(), '编辑此配置').props.onClick();
@@ -692,8 +688,7 @@ it.each([false, true])('空逃跑槽不标为必需，反查脚本已选 %s', (r
   cfg.escapeContinue = true;
   cfg.scripts.reverse = reverse ? '捕捉反查脚本.txt' : null;
   const view = mount(() => HuntConfigView({ cfg, savedConfig: cfg, setCfg: vi.fn(), dirty: false, applySaved: vi.fn() }));
-  fold(view(), '过场与逃跑续搜').props.onClick();
-  expect(text(view())).toContain('逃跑续搜可选');
+  expect(text(view())).toContain('逃跑脚本可选');
   expect(text(view())).toContain('未选择逃跑脚本时按反查配置收尾');
 });
 
