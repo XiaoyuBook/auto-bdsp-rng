@@ -150,7 +150,7 @@ export interface AppState {
     logContext?: { runId?: string; round?: number; source?: string };
     pad: boolean;
     showBoxes: boolean;
-    /** 制作视频：由地址参数 ?mode=record 打开，隐藏开发用的「样例数据」标记。 */
+    /** 制作视频：由地址参数 ?mode=record 打开，隐藏开发用的「样例数据」标记及规划中的游戏。 */
     record: boolean;
   };
   toasts: Toast[];

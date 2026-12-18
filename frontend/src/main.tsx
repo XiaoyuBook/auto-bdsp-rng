@@ -9,7 +9,7 @@ if (window.location.hash === '#/pad') {
   document.documentElement.classList.add('pad-window-root');
 }
 
-// 制作视频：?mode=record 隐藏开发用的样例标记，?motion=<倍率> 缩放全部动效时长。
+// 制作视频：?mode=record 隐藏开发用的样例标记及规划中的游戏，?motion=<倍率> 缩放全部动效时长。
 const video = readVideoParams(window.location.search);
 if (video.motion !== undefined) document.documentElement.style.setProperty('--motion-scale', String(video.motion));
 if (video.record) setState((s) => ({ ui: { ...s.ui, record: true } }));

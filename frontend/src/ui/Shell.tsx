@@ -23,9 +23,10 @@ const SRC_LABEL: Record<LogSource, string> = { app: '应用', hunt: '定点', ti
 const EXTRA_SRC_LABEL: Record<string, string> = { delay: '校准' };
 
 // ───────────────────────── 左侧导航 ─────────────────────────
-/** 侧栏顶部的游戏切换器。规划中的游戏只展示，按钮原生禁用。 */
+/** 侧栏顶部的游戏切换器。规划中的游戏只展示、按钮原生禁用；制作视频（?mode=record）时不显示规划中的游戏，避免成片预告未上线内容。 */
 function GameSwitcher() {
   const open = useStore((s) => s.ui.popover === 'game');
+  const record = useStore((s) => s.ui.record);
   const ref = useRef<HTMLButtonElement>(null);
   const close = () => setUi({ popover: null });
   return (
@@ -48,7 +49,7 @@ function GameSwitcher() {
       </button>
       <Popover open={open} onClose={close} anchorRef={ref} className="game-pop">
         <div className="menu game-menu" role="dialog" aria-label="切换游戏" data-testid="game-menu">
-          {GAMES.map((game) => {
+          {GAMES.filter((game) => !record || game.available).map((game) => {
             const current = game.id === CURRENT_GAME.id;
             return (
               <button key={game.id} type="button" className={current ? 'on' : ''} disabled={!game.available} aria-current={current ? 'true' : undefined} onClick={close} data-game={game.id}>

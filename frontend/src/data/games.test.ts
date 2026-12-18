@@ -44,4 +44,19 @@ describe('游戏注册表', () => {
       expect(/\sdisabled=""/.test(button), game.id).toBe(!game.available);
     }
   });
+
+  it('制作视频模式下游戏切换器隐藏规划中的游戏，正常模式全部展示', () => {
+    setState((s) => ({ ui: { ...s.ui, popover: 'game', record: true } }));
+    const recordRail = renderToStaticMarkup(createElement(Rail, { onPreview: () => {} }));
+    for (const game of GAMES) {
+      expect(recordRail.includes(`data-game="${game.id}"`), game.id).toBe(game.available);
+    }
+    expect(recordRail).not.toContain('规划中');
+
+    setState((s) => ({ ui: { ...s.ui, popover: 'game', record: false } }));
+    const normalRail = renderToStaticMarkup(createElement(Rail, { onPreview: () => {} }));
+    for (const game of GAMES) {
+      expect(normalRail.includes(`data-game="${game.id}"`), game.id).toBe(true);
+    }
+  });
 });
