@@ -1327,6 +1327,49 @@ fn spec19_and_21_replay_escape_then_relock_or_reverse_in_the_last_battle() {
                 WorkflowEvent::ProgressUpdated { progress } if progress.target_adv == second && progress.base_adv == corrected)));
         }
         assert_eq!(steps, expected);
+        if !timeout {
+            let ocr = events
+                .iter()
+                .position(|event| {
+                    matches!(
+                        event,
+                        WorkflowEvent::PhaseChanged {
+                            phase: Phase::Ocr,
+                            ..
+                        }
+                    )
+                })
+                .unwrap();
+            let next_action = events
+                .iter()
+                .enumerate()
+                .skip(ocr + 1)
+                .find_map(|(index, event)| match event {
+                    WorkflowEvent::PhaseChanged {
+                        phase: Phase::Escape | Phase::Reverse,
+                        ..
+                    } => Some(index),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                events[ocr..next_action]
+                    .iter()
+                    .filter(|event| matches!(event, WorkflowEvent::ProgressCleared { .. }))
+                    .count(),
+                1
+            );
+        }
+        for progress in events.iter().filter_map(|event| match event {
+            WorkflowEvent::ProgressUpdated { progress } => Some(progress),
+            _ => None,
+        }) {
+            assert!(
+                progress
+                    .target_eta_ms
+                    .is_some_and(|target_eta| { target_eta + 1e-6 >= progress.eta_ms })
+            );
+        }
         let fired = h
             .transport
             .reports()
@@ -1525,6 +1568,54 @@ fn spec19_only_runs_reverse_ocr_when_escape_is_unavailable_and_slot_exists() {
             usize::from(should_reverse)
         );
     }
+}
+
+#[test]
+fn custom_missed_hit_clears_progress_before_research() {
+    // SPEC-07/11：撞闪脚本在触发帧前已无法满足固定闪帧时，landed=false 也必须清空进度。
+    let h = Harness::new();
+    let sleep = |duration, _: &arbiter::CancelToken| {
+        h.now.advance_by(duration);
+    };
+    let ctx = h.context(&sleep);
+    let mut run = fixture_run(
+        ctx.expected_video_gen,
+        ctx.expected_controller_gen,
+        LoopMode::Once,
+    );
+    run.config.range = 0;
+    run.prepared.first_round.delay = 0;
+    run.prepared.first_round.script_wait_frames = 0;
+    run.prepared.scripts.insert(
+        "shiny".into(),
+        FrozenScript::compile(&ScriptBundle::standalone("撞闪.ecs", "_闪帧 = 60\nA 1")).unwrap(),
+    );
+    let provider = Provider::default();
+    let runner = HuntRunner::new(run, &provider);
+    let key = RoundKey::new(ctx.permit.run_id(), 1);
+    let mut round = start_search(&runner, &ctx, &key);
+    let seed = SeedPair64(1, 2);
+    let flow = round
+        .hunt(
+            Position {
+                seed,
+                anchor: AdvAnchor {
+                    state: seed.into(),
+                    advances: 0,
+                    measured_at_sec: 0.0,
+                    mode: AdvanceMode::Tracking { npc: 0 },
+                },
+            },
+            &mut HuntGuard::default(),
+        )
+        .unwrap();
+    assert!(matches!(flow, RoundFlow::Next(_) | RoundFlow::Stop(_)));
+    let events = h.sink.0.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, WorkflowEvent::ProgressCleared { .. }))
+    );
 }
 
 #[test]

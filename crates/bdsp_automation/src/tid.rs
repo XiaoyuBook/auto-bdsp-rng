@@ -595,6 +595,7 @@ fn wait_and_name(
             target_adv: target.adv,
             trigger_adv: target.trigger as i64,
             eta_ms: eta_ms.max(0.0),
+            target_eta_ms: None,
             adv_per_sec: None,
         };
         ctx.ledger.set_progress(progress.clone())?;

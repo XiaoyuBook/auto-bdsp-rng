@@ -2329,6 +2329,7 @@ mod tests {
                             target_adv: 100,
                             trigger_adv: 80,
                             eta_ms: 1000.0,
+                            target_eta_ms: None,
                             adv_per_sec: None,
                         };
                         context.ledger.set_progress(progress.clone())?;
