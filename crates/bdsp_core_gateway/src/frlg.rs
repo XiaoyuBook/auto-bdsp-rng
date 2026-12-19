@@ -2217,6 +2217,18 @@ mod tests {
             "Esc 依赖的锁定"
         );
         assert_eq!(rig.gateway.frlg_busy(), Some("preparing"));
+        // FR-34：前端凭这一项在准备期锁住游戏切换。
+        let activity = rig.gateway.request("app.activity", json!({})).unwrap();
+        assert!(
+            activity["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["kind"] == "script"
+                    && item["stage"] == "preparing"
+                    && item["cancellable"] == true),
+            "{activity}"
+        );
         assert!(
             rig.gateway
                 .request("scripts.run", json!({"path": "p.ecs", "text": "A 30\n"}))

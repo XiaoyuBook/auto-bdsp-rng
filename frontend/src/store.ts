@@ -131,6 +131,8 @@ export interface AppState {
   controllerOutput: ControllerOutput | null;
   updateStatus: UpdateStatus;
   activity: ActivitySnapshot;
+  /** 火红叶绿「生成并运行」的请求已发出、后端尚未登记准备期的那一小段（FR-34）。 */
+  frlgStarting: boolean;
   logSettings?: LogSettings;
   staticProgress: Record<string, Extract<BackendEvent, { type: 'static.progress' }>>;
   nav: Nav;
@@ -225,6 +227,7 @@ const initial: AppState = {
   controllerOutput: null,
   updateStatus: { phase: 'idle' },
   activity: { busy: false, mode: 'normal', blockers: [] },
+  frlgStarting: false,
   staticProgress: {},
   nav: { page: 'hunt', seq: 0 },
   framing: null,
@@ -380,6 +383,16 @@ export function controllerOccupied(s: AppState) {
   return (s.task !== null && s.task.status !== 'stopped')
     || ['running', 'paused', 'pausing', 'stopping'].includes(s.script.status)
     || !!s.devices.easycon.busyBy;
+}
+
+/** 火红叶绿正在生成工程或交接（后端准备期，或本窗口刚发出启动请求）。 */
+export function frlgPreparing(s: AppState) {
+  return s.frlgStarting || s.activity.blockers.some((item) => item.kind === 'script' && item.stage === 'preparing');
+}
+
+/** 控制器被占用或火红叶绿正在准备时不能切换游戏，否则会卸载唯一的停止入口（FR-34）。 */
+export function gameSwitchLocked(s: AppState) {
+  return controllerOccupied(s) || frlgPreparing(s);
 }
 
 export function closeVirtualPad() {

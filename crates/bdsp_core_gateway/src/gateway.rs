@@ -812,7 +812,9 @@ impl CoreGateway {
         }
         if self.arbiter.interactive_tools().is_occupied() {
             let script = self.script_runtime_state();
-            let (kind, label) = if frlg == Some("preparing") {
+            // 火红叶绿准备期单独标为 preparing，前端据此在生成工程期间锁住游戏切换（FR-34）。
+            let preparing = frlg == Some("preparing");
+            let (kind, label) = if preparing {
                 ("script", "火红叶绿准备中")
             } else if !matches!(
                 script.status,
@@ -826,7 +828,8 @@ impl CoreGateway {
             } else {
                 ("ocr", "交互操作")
             };
-            blockers.push(json!({"id":"interactive", "kind":kind, "label":label, "stage":"running", "cancellable":true}));
+            let stage = if preparing { "preparing" } else { "running" };
+            blockers.push(json!({"id":"interactive", "kind":kind, "label":label, "stage":stage, "cancellable":true}));
         }
         for job in self.arbiter.background_jobs().snapshots() {
             let name = job.kind.to_ascii_lowercase();

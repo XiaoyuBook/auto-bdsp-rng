@@ -14,7 +14,7 @@
 export type Rect = { x: number; y: number; w: number; h: number };
 export type Level = 'debug' | 'info' | 'warn' | 'error';
 /** 日志来源。`video` 是自动流程中的视频故障与停机保护。 */
-export type LogSource = 'app' | 'hunt' | 'tid' | 'capture' | 'ocr' | 'video' | 'easycon' | 'script';
+export type LogSource = 'app' | 'hunt' | 'tid' | 'capture' | 'ocr' | 'video' | 'easycon' | 'script' | 'frlg';
 
 export interface LogEntry {
   id: number; // 会话内单调递增

@@ -2,7 +2,7 @@ import { buildEyeOverlayRects, scoreView } from './MatchScore';
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { recentLogs } from '../lib/logs';
 import type { Commands, ControllerStick, LinkStatus, LogEntry, LogSource, VideoState } from '../contract/types';
-import { switchGame, api, closeVirtualPad, controllerOccupied, etaNow, handleVirtualPadShortcut, isBlinkPhase, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, toggleVirtualPad, useEyePreview, usePreviewFrame, useStore, getState, setState, type AppState } from '../store';
+import { switchGame, api, closeVirtualPad, controllerOccupied, etaNow, gameSwitchLocked, handleVirtualPadShortcut, isBlinkPhase, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, toggleVirtualPad, useEyePreview, usePreviewFrame, useStore, getState, setState, type AppState } from '../store';
 import { I, Spinner } from './icons';
 import { Popover, Seed, useNow, Modal, Seg } from './common';
 import { applyHintMode, saveHintMode, type HintMode } from '../lib/hints';
@@ -22,9 +22,9 @@ import { SavesDock } from './Saves';
 import { EYE_INFO_KEY, saveFlag } from '../lib/ui-prefs';
 import { probeEasyCon, probeFailureText, quickConnect, quickConnectSummary } from '../lib/device-connect';
 
-const SRC_LABEL: Record<LogSource, string> = { app: '应用', hunt: '定点', tid: 'TID', capture: '捕捉', ocr: 'OCR', video: '视频', easycon: '伊机控', script: '脚本' };
+const SRC_LABEL: Record<LogSource, string> = { app: '应用', hunt: '定点', tid: 'TID', capture: '捕捉', ocr: 'OCR', video: '视频', easycon: '伊机控', script: '脚本', frlg: '火叶' };
 /** 后端内部模块日志（如 Delay 基线迁移）不在筛选枚举内，但实时日志行需显示可读中文来源。 */
-const EXTRA_SRC_LABEL: Record<string, string> = { delay: '校准', frlg: '火叶' };
+const EXTRA_SRC_LABEL: Record<string, string> = { delay: '校准' };
 
 // ───────────────────────── 左侧导航 ─────────────────────────
 /** 侧栏顶部的游戏切换器。规划中的游戏只展示、按钮原生禁用；制作视频（?mode=record）时不显示规划中的游戏，避免成片预告未上线内容。 */
@@ -32,8 +32,8 @@ function GameSwitcher() {
   const open = useStore((s) => s.ui.popover === 'game');
   const record = useStore((s) => s.ui.record);
   const currentGame = gameById(useStore((s) => s.ui.game));
-  // 任务或脚本运行时不切换游戏，避免离开正在使用控制器的页面。
-  const busy = useStore((s) => !!s.task && s.task.status !== 'stopped' || s.script.status === 'running' || s.script.status === 'paused');
+  // 任务、脚本（含暂停、停止中）或火红叶绿准备期间不切换游戏，避免离开唯一的停止入口。
+  const busy = useStore(gameSwitchLocked);
   const ref = useRef<HTMLButtonElement>(null);
   const close = () => setUi({ popover: null });
   return (
@@ -56,6 +56,7 @@ function GameSwitcher() {
       </button>
       <Popover open={open} onClose={close} anchorRef={ref} className="game-pop">
         <div className="menu game-menu" role="dialog" aria-label="切换游戏" data-testid="game-menu">
+          {busy && <div className="dim game-lock" role="status" data-testid="game-locked">正在运行或准备，停止后才能切换游戏</div>}
           {GAMES.filter((game) => !record || game.available).map((game) => {
             const current = game.id === currentGame.id;
             const pick = () => {
@@ -63,7 +64,7 @@ function GameSwitcher() {
               switchGame(game.id, game.nav[0].items[0].p);
             };
             return (
-              <button key={game.id} type="button" className={current ? 'on' : ''} disabled={!game.available} aria-current={current ? 'true' : undefined} onClick={pick} title={!current && busy && game.available ? '运行中不能切换游戏' : undefined} data-game={game.id}>
+              <button key={game.id} type="button" className={current ? 'on' : ''} disabled={!game.available || (busy && !current)} aria-current={current ? 'true' : undefined} onClick={pick} title={!current && busy && game.available ? '运行中不能切换游戏' : undefined} data-game={game.id}>
                 <span className="game-l"><b>{game.name}</b><small>{game.sub}</small></span>
                 {current ? <I.check s={15} className="sig" /> : !game.available && <span className="game-soon">规划中</span>}
               </button>
@@ -126,7 +127,8 @@ export function Rail({ onScene, onPreview }: { onScene?: (id: string) => void; o
         ))}
       </nav>
       <div className="rail-dock" data-tour="device-dock">
-        <SavesDock />
+        {/* 玩家存档只支持珍钻复刻（BD/SP 与 BDSP 脚本布局），其他游戏不显示。 */}
+        {game.id === 'bdsp' && <SavesDock />}
         <button
           ref={vRef}
           className={'dock-row ' + (popover === 'video' ? 'open ' : '') + statusTone(v.status)}
@@ -537,7 +539,8 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
       <I.chevron s={13} />
     </button>
   );
-  const { overlay, devices, eyeInfo, task, live, framing } = useStore((s) => ({ overlay: s.overlay, devices: s.devices, eyeInfo: s.ui.eyeInfo, task: s.task, live: s.captureLive, framing: s.framing }), shallow);
+  // 眼睛识别只属于珍钻复刻：其他游戏不显示开关，也不画 ROI 与分数（FR-34）。
+  const { overlay, devices, eyeInfo, eyeAvailable, task, live, framing } = useStore((s) => ({ overlay: s.overlay, devices: s.devices, eyeInfo: s.ui.eyeInfo && s.ui.game === 'bdsp', eyeAvailable: s.ui.game === 'bdsp', task: s.task, live: s.captureLive, framing: s.framing }), shallow);
   const frame = usePreviewFrame(!logOnly && !framing);
   useEyePreview(!logOnly && !framing);
   const rng = task?.status === 'running' || !live?.active ? overlay : live;
@@ -602,7 +605,7 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
               ) : eyeInfo && (
                 <span className="pill" title={sv.title} data-testid="mon-score"><span className={sv.cls}>{sv.text}</span><span className="dim">/ {overlay.threshold !== undefined ? overlay.threshold.toFixed(2) : '—'}</span></span>
               )}
-              <button
+              {eyeAvailable && <button
                 type="button"
                 className={'stage-eye' + (eyeInfo ? ' on' : '')}
                 aria-pressed={eyeInfo}
@@ -612,7 +615,7 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
                 onClick={() => { saveFlag(EYE_INFO_KEY, !eyeInfo); setUi({ eyeInfo: !eyeInfo }); }}
               >
                 {eyeInfo ? <I.eye s={14} /> : <I.eyeOff s={14} />}
-              </button>
+              </button>}
             </div>
           </VideoStage>
         ) : (

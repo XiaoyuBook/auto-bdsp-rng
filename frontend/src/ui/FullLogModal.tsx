@@ -11,7 +11,7 @@ import './fullLogModal.css';
 const LOG_LIMIT = 10_000;
 const PAGE_SIZE = 200;
 const SOURCES: Record<LogSource, string> = {
-  app: '应用', hunt: '定点', tid: 'TID', capture: '捕捉', ocr: 'OCR', video: '视频', easycon: '伊机控', script: '脚本',
+  app: '应用', hunt: '定点', tid: 'TID', capture: '捕捉', ocr: 'OCR', video: '视频', easycon: '伊机控', script: '脚本', frlg: '火叶',
 };
 const LEVELS: Record<Level, string> = { debug: '调试', info: '信息', warn: '警告', error: '错误' };
 
