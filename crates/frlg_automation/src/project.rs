@@ -631,12 +631,12 @@ pub fn write_project_with(
     let mut configured = configured_main(package_dir, entry, plan, options, precalibration)?;
     let mut after_summary = Vec::new();
     let mut target_shiny = None;
-    if let Some((context, scope, _)) = precalibration {
-        if target_shiny_enabled(context, options.item_rng_mode) {
-            configured = apply_target_shiny_text(&configured, context, scope, plan.species_id)?;
-            after_summary.push(TARGET_SHINY_SUMMARY_CALL.to_owned());
-            target_shiny = Some(plan.species_id);
-        }
+    if let Some((context, scope, _)) = precalibration
+        && target_shiny_enabled(context, options.item_rng_mode)
+    {
+        configured = apply_target_shiny_text(&configured, context, scope, plan.species_id)?;
+        after_summary.push(TARGET_SHINY_SUMMARY_CALL.to_owned());
+        target_shiny = Some(plan.species_id);
     }
     configured = shiny_policy::add_summary_shiny_actions(&configured, &after_summary)?;
     // 野生路线：三处出闪证据共用 20 号库的闪光策略（FR-14、FR-19）。

@@ -781,7 +781,12 @@ pub fn parse_marker(text: &str) -> Option<Marker> {
     let version = int("V").filter(|v| [LEGACY_SCHEMA_VERSION, SCHEMA_VERSION].contains(v))?;
     let evidence = match fields.get("EVIDENCE") {
         None => None,
-        Some(value) if value.as_str() == Some("TARGET_SHINY") && version == SCHEMA_VERSION => {
+        Some(value)
+            if value.as_str() == Some("TARGET_SHINY")
+                && version == SCHEMA_VERSION
+                && int("SHINY_END") == Some(1)
+                && matches!(text("KIND").as_deref(), Some("WILD" | "STATIC")) =>
+        {
             Some(TargetShiny {
                 target_dex: int("TARGET_DEX")
                     .filter(|n| (1..=386).contains(n))
@@ -791,8 +796,6 @@ pub fn parse_marker(text: &str) -> Option<Marker> {
                     .filter(|n| matches!(n, 0 | 1))
                     .and_then(|n| u8::try_from(n).ok())?,
             })
-            .filter(|_| int("SHINY_END") == Some(1))
-            .filter(|_| matches!(text("KIND").as_deref(), Some("WILD" | "STATIC")))
         }
         Some(_) => return None,
     };
