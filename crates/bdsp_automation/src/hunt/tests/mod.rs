@@ -130,6 +130,8 @@ fn fixture_run(
             ..StoreTarget::default()
         },
         loop_mode,
+        // 回合夹具按“入口即采集”的时序排帧，采集前唤醒由 bdsp_actions 的 blink_wake 覆盖。
+        wake_before_capture: false,
         ..HuntConfig::default()
     };
     let script = |slot, body| FrozenScript::compile(&ScriptBundle::standalone(slot, body)).unwrap();

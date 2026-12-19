@@ -173,7 +173,7 @@ fn real_snapshot_seeds_tauri_watermarks_and_replays_task_in_causal_order() {
     let started = request(
         &gateway,
         "tid.start",
-        json!({"config":{"targets":[1],"seedConfigId":"config_replay.json","start":"script","scripts":{"seed":"准备.ecs","naming":"取名.ecs"}}}),
+        json!({"config":{"targets":[1],"wakeBeforeCapture":false,"seedConfigId":"config_replay.json","start":"script","scripts":{"seed":"准备.ecs","naming":"取名.ecs"}}}),
     );
     let live_round = wait_for(&rx, "round.started", |_| true);
     // 让停止发生在准备脚本已发送第一个输入之后，固定可回放的轮次阶段。

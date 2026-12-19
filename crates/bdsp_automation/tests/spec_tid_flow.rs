@@ -11,7 +11,7 @@ use arbiter::{
     AutomationRunSlot, CancelToken, Clock, ReadinessChecker, RunSlotState, StopPlan, VirtualClock,
 };
 use bdsp_actions::{
-    blink::{BlinkCaptureConfig, BlinkEntryMode, EyeTemplate},
+    blink::{BLINK_WAKE_SETTLE_MS, BlinkCaptureConfig, BlinkEntryMode, EyeTemplate},
     controller_port::{ControllerPort, MockEasyConTransport, SwitchButton, SwitchReport},
     video_hub::{FrameHub, PixelFormat, PlaneLayout, RawFrame, VideoError},
     vision_ops::{
@@ -40,6 +40,7 @@ const SEED: SeedPair64 = SeedPair64(0x1111111122222222, 0x3333333344444444);
 const OPEN: [u8; 4] = [0, 0, 255, 255];
 const CLOSED: [u8; 4] = [0, 128, 128, 255];
 const KEEPALIVE_WRITE_ERROR: &str = "模拟保活串口写入失败";
+const WAKE_OFFSET_MS: u64 = 100 + BLINK_WAKE_SETTLE_MS;
 
 #[derive(Clone, Copy)]
 enum Capture {
@@ -69,7 +70,7 @@ fn frames(mode: Capture) -> Vec<(u64, bool)> {
     rng.rewind(63);
     let mut time = 2.0_f64;
     for index in 0..64 {
-        let at = (time * 1000.0).round() as u64;
+        let at = WAKE_OFFSET_MS + (time * 1000.0).round() as u64;
         frames.push((at, true));
         if index != 63 {
             frames.push((at + 710, false));
@@ -569,7 +570,7 @@ fn every_scheduled_tid_keepalive_reports_failure_and_final_blink_sends_no_keepal
     for blink in (10..64).step_by(10) {
         assert_keepalive_failure_is_reported(blink);
     }
-    // 无故障时收满 64 眨且只有六次 L，末眨不补按。
+    // 无故障时收满 64 眨，包含采集前唤醒和十至六十眨保活，末眨不补按。
     let mut settings = config(ids(4, 0));
     settings.delay = 4;
     let result = run(settings, false, &[Capture::Good], Lag::default());
@@ -580,7 +581,7 @@ fn every_scheduled_tid_keepalive_reports_failure_and_final_blink_sends_no_keepal
             .iter()
             .any(|event| matches!(event, WorkflowEvent::CaptureProgress { done: 64, .. }))
     );
-    assert_eq!(result.keepalive_writes, 6);
+    assert_eq!(result.keepalive_writes, 7);
 }
 
 fn assert_keepalive_failure_is_reported(blink: u32) {
@@ -607,7 +608,7 @@ fn assert_keepalive_failure_is_reported(blink: u32) {
         })
         .next_back();
     assert_eq!(last_blink, Some(blink));
-    assert_eq!(result.keepalive_writes, (blink / 10 - 1) as usize);
+    assert_eq!(result.keepalive_writes, (blink / 10) as usize);
 }
 
 // SPEC-18: 日志与停机前的警告时间线都应携带当前轮次及底层失败原因，且各出现一次。
@@ -1002,7 +1003,7 @@ fn sparse_search_checks_stop_and_video_before_publishing_a_hit() {
                 .any(|event| matches!(event, WorkflowEvent::TidRowsPublished { .. }))
         );
         assert!(!result.entered_naming() && !result.naming_started);
-        assert_eq!(result.keepalive_writes, 6);
+        assert_eq!(result.keepalive_writes, 7);
     }
 }
 

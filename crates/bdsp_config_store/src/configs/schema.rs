@@ -284,6 +284,9 @@ pub struct HuntConfig {
     /// 命中闪光时由独占手柄长按截图键 5000 毫秒。
     #[serde(default = "HuntConfig::default_true")]
     pub auto_record_on_shiny: bool,
+    /// 自动测种与校正前先按 L 唤醒暗屏，等画面恢复后再开始识别眼睛。
+    #[serde(default = "HuntConfig::default_true")]
+    pub wake_before_capture: bool,
     /// 是否使用御三家托管配方。
     pub starter_auto: bool,
     /// 普通定点判闪阈值（秒），`0` 关闭自动 OCR 判闪。
@@ -323,6 +326,7 @@ impl Default for HuntConfig {
             reverse_window: 500,
             scripts: BTreeMap::new(),
             auto_record_on_shiny: true,
+            wake_before_capture: true,
             starter_auto: false,
             shiny_threshold_sec: DEFAULT_SHINY_THRESHOLD,
             starter_shiny_threshold_sec: DEFAULT_STARTER_SHINY_THRESHOLD,
@@ -360,6 +364,8 @@ pub struct TidConfig {
     pub scripts: BTreeMap<String, Option<String>>,
     /// 测种失败后可重试的次数（0–99）。
     pub capture_retries: u32,
+    /// 自动测种前先按 L 唤醒暗屏，等画面恢复后再开始识别眼睛。缺省为开启。
+    pub wake_before_capture: bool,
 }
 
 impl Default for TidConfig {
@@ -373,6 +379,7 @@ impl Default for TidConfig {
             loop_mode: LoopMode::Once,
             scripts: BTreeMap::from([("seed".into(), None), ("naming".into(), None)]),
             capture_retries: 0,
+            wake_before_capture: true,
         }
     }
 }

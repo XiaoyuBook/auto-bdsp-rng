@@ -11,7 +11,7 @@ use arbiter::{
     AutomationRunSlot, CancelToken, Clock, ReadinessChecker, RunSlotState, StopPlan, VirtualClock,
 };
 use bdsp_actions::{
-    blink::{BlinkCaptureConfig, BlinkEntryMode, EyeTemplate},
+    blink::{BLINK_WAKE_SETTLE_MS, BlinkCaptureConfig, BlinkEntryMode, EyeTemplate},
     controller_port::{ControllerPort, MockEasyConTransport, SwitchButton},
     video_hub::{
         CaptureSource, FrameHub, LatestFrameHub, PixelFormat, PlaneLayout, RawFrame, VideoError,
@@ -32,6 +32,7 @@ use serde_json::Value;
 
 const SEED: SeedPair64 = SeedPair64(0x1111111122222222, 0x3333333344444444);
 const OPEN: [u8; 4] = [0, 0, 255, 255];
+const WAKE_OFFSET_MS: u64 = 100 + BLINK_WAKE_SETTLE_MS;
 
 fn golden() -> Value {
     serde_json::from_str(include_str!(
@@ -48,7 +49,7 @@ fn blink_frames() -> Vec<(u64, bool)> {
     // 首眨暖机样本应被自动入口丢弃。
     let mut frames = vec![(0, false), (100, true), (850, false)];
     for index in 0..64 {
-        let at = (time * 1000.0_f64).round() as u64;
+        let at = WAKE_OFFSET_MS + (time * 1000.0_f64).round() as u64;
         frames.extend([(at, true), (at + if index == 63 { 10 } else { 710 }, false)]);
         time += rng.rangefloat(100.0, 370.0) / 30.0 - 0.048;
     }
@@ -266,7 +267,7 @@ fn run(options: &Value, config: TidConfig) -> ReplayResult {
             .iter()
             .filter(|r| r.buttons == [SwitchButton::L])
             .count(),
-        6 * report.key.round as usize
+        7 * report.key.round as usize
     );
     let naming = sink
         .events

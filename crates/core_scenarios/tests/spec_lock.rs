@@ -47,7 +47,7 @@ fn future_target_group(corpus: &Value) -> Value {
 
 fn hunt_config(groups: Vec<Value>) -> Value {
     json!({
-        "target":{"species":483,"groups":groups},"seedConfigId":"config_hunt_replay.json",
+        "target":{"species":483,"groups":groups},"wakeBeforeCapture":false,"seedConfigId":"config_hunt_replay.json",
         "range":256,"maxWait":100000,"start":"capture","loop":{"kind":"once"},
         "delay":{"strategy":"fixed","base":0,"nextEstimate":0,"window":5},
         "shinyThresholdSec":0,"scripts":{"shiny":"shiny.txt"}
