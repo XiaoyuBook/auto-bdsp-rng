@@ -1,0 +1,9468 @@
+[
+ {
+  "id": "golden/starter",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "41FFBDDB",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "EE2F781E",
+    "shiny": "Star",
+    "nature": "Hardy",
+    "ability": "Overgrow",
+    "ivs": {
+     "hp": 30,
+     "attack": 28,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 30
+    },
+    "hidden_type": "Psychic",
+    "hidden_power": 68,
+    "gender": "F"
+   },
+   "initial_seed": {
+    "seed": "7422",
+    "advances": 25359,
+    "total_frames": 29391,
+    "total_time": "00:08:12.082",
+    "seed_time": 64509,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 181,
+    "iv_average": 30.17,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 0；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 4,
+    "reachable_outcomes": 4,
+    "feasible_routes": 1
+   }
+  }
+ },
+ {
+  "id": "golden/golbat",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "All Wild Methods",
+   "category": "Grass",
+   "location": "Cerulean Cave 1F",
+   "pokemon": "Golbat",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "95594272",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 46,
+    "pid": "EE2F781E",
+    "shiny": "Star",
+    "nature": "Hardy",
+    "ability": "Inner Focus",
+    "ivs": {
+     "hp": 30,
+     "attack": 28,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 30
+    },
+    "hidden_type": "Psychic",
+    "hidden_power": 68,
+    "gender": "F"
+   },
+   "initial_seed": {
+    "seed": "7422",
+    "advances": 25296,
+    "total_frames": 29328,
+    "total_time": "00:08:11.027",
+    "seed_time": 64509,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 181,
+    "iv_average": 30.17,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 0；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 3,
+    "reachable_outcomes": 3,
+    "feasible_routes": 2
+   }
+  }
+ },
+ {
+  "id": "slow/golbat",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "All Wild Methods",
+   "category": "Grass",
+   "location": "Cerulean Cave 1F",
+   "pokemon": "Golbat",
+   "max_advances": 10000,
+   "min_advances": 0,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 10000,
+    "min_advances": 0,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "1054FF81",
+    "method": "Wild 4",
+    "pokemon": "Golbat",
+    "level": 46,
+    "pid": "0C319A01",
+    "shiny": "Square",
+    "nature": "Docile",
+    "ability": "Inner Focus",
+    "ivs": {
+     "hp": 28,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 26,
+     "sp_defense": 25,
+     "speed": 24
+    },
+    "hidden_type": "Water",
+    "hidden_power": 43,
+    "gender": "F"
+   },
+   "initial_seed": {
+    "seed": "BFBD",
+    "advances": 212,
+    "total_frames": 2987,
+    "total_time": "00:00:50.003",
+    "seed_time": 44393,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 165,
+    "iv_average": 27.5,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 8,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 8；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 68,
+    "reachable_outcomes": 68,
+    "feasible_routes": 1
+   }
+  }
+ },
+ {
+  "id": "direct/fr_nx/None",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0000",
+    "direct_advances": 0,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0000",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0000",
+    "advances": 0,
+    "total_frames": 3898,
+    "total_time": "00:01:05.270",
+    "seed_time": 62375,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 4 个模式中可达；已按启动等待最短选择 Seed 模式 4（62375 ms）。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 1,
+    "reachable_outcomes": 1,
+    "feasible_routes": 1
+   }
+  }
+ },
+ {
+  "id": "direct/fr_nx/0",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 0,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 0000 不在 fr_nx 的 Seed 表/模式 0 中"
+  }
+ },
+ {
+  "id": "direct/fr_nx/4",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 4,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": 4,
+    "direct_mode": true,
+    "direct_seed": "0000",
+    "direct_advances": 0,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0000",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0000",
+    "advances": 0,
+    "total_frames": 3898,
+    "total_time": "00:01:05.270",
+    "seed_time": 62375,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 1,
+    "reachable_outcomes": 1,
+    "feasible_routes": 1
+   }
+  }
+ },
+ {
+  "id": "direct/fr_nx/6",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 6,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 0000 不在 fr_nx 的 Seed 表/模式 6 中"
+  }
+ },
+ {
+  "id": "direct/lg_nx/None",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "lg_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0000",
+    "direct_advances": 0,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0000",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0000",
+    "advances": 0,
+    "total_frames": 3906,
+    "total_time": "00:01:05.390",
+    "seed_time": 62489,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 4（62489 ms）。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 1,
+    "reachable_outcomes": 1,
+    "feasible_routes": 1
+   }
+  }
+ },
+ {
+  "id": "direct/lg_nx/0",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 0,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 0000 不在 lg_nx 的 Seed 表/模式 0 中"
+  }
+ },
+ {
+  "id": "direct/lg_nx/4",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 4,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "lg_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": 4,
+    "direct_mode": true,
+    "direct_seed": "0000",
+    "direct_advances": 0,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0000",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0000",
+    "advances": 0,
+    "total_frames": 3906,
+    "total_time": "00:01:05.390",
+    "seed_time": 62489,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 1,
+    "reachable_outcomes": 1,
+    "feasible_routes": 1
+   }
+  }
+ },
+ {
+  "id": "direct/lg_nx/6",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 6,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 0000 不在 lg_nx 的 Seed 表/模式 6 中"
+  }
+ },
+ {
+  "id": "direct/fr_nx2/None",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx2",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0000",
+    "direct_advances": 0,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0000",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0000",
+    "advances": 0,
+    "total_frames": 3898,
+    "total_time": "00:01:04.520",
+    "seed_time": 62375,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 4 个模式中可达；已按启动等待最短选择 Seed 模式 4（62375 ms）。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 1,
+    "reachable_outcomes": 1,
+    "feasible_routes": 1
+   }
+  }
+ },
+ {
+  "id": "direct/fr_nx2/0",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx2",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 0,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 0000 不在 fr_nx2 的 Seed 表/模式 0 中"
+  }
+ },
+ {
+  "id": "direct/fr_nx2/4",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx2",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 4,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": 4,
+    "direct_mode": true,
+    "direct_seed": "0000",
+    "direct_advances": 0,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0000",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0000",
+    "advances": 0,
+    "total_frames": 3898,
+    "total_time": "00:01:04.520",
+    "seed_time": 62375,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 1,
+    "reachable_outcomes": 1,
+    "feasible_routes": 1
+   }
+  }
+ },
+ {
+  "id": "direct/fr_nx2/6",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx2",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 6,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 0000 不在 fr_nx2 的 Seed 表/模式 6 中"
+  }
+ },
+ {
+  "id": "direct/lg_nx2/None",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_nx2",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "lg_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0000",
+    "direct_advances": 0,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0000",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0000",
+    "advances": 0,
+    "total_frames": 3906,
+    "total_time": "00:01:04.640",
+    "seed_time": 62489,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 4（62489 ms）。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 1,
+    "reachable_outcomes": 1,
+    "feasible_routes": 1
+   }
+  }
+ },
+ {
+  "id": "direct/lg_nx2/0",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_nx2",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 0,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 0000 不在 lg_nx2 的 Seed 表/模式 0 中"
+  }
+ },
+ {
+  "id": "direct/lg_nx2/4",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_nx2",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 4,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "lg_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": 4,
+    "direct_mode": true,
+    "direct_seed": "0000",
+    "direct_advances": 0,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0000",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0000",
+    "advances": 0,
+    "total_frames": 3906,
+    "total_time": "00:01:04.640",
+    "seed_time": 62489,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 1,
+    "reachable_outcomes": 1,
+    "feasible_routes": 1
+   }
+  }
+ },
+ {
+  "id": "direct/lg_nx2/6",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_nx2",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 6,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 0000 不在 lg_nx2 的 Seed 表/模式 6 中"
+  }
+ },
+ {
+  "id": "direct/fr_jpn_nx/None",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_jpn_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 0000 在 fr_jpn_nx 的所有可用 Seed 模式中均不可达"
+  }
+ },
+ {
+  "id": "direct/fr_jpn_nx/0",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_jpn_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 0,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 0000 不在 fr_jpn_nx 的 Seed 表/模式 0 中"
+  }
+ },
+ {
+  "id": "direct/fr_jpn_nx/4",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_jpn_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 4,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "日版御三家当前只有 mono_h_a Seed 表，请选择自动或模式 0"
+  }
+ },
+ {
+  "id": "direct/fr_jpn_nx/6",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_jpn_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 6,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "日版御三家当前只有 mono_h_a Seed 表，请选择自动或模式 0"
+  }
+ },
+ {
+  "id": "direct/lg_jpn_nx/None",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_jpn_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 0000 在 lg_jpn_nx 的所有可用 Seed 模式中均不可达"
+  }
+ },
+ {
+  "id": "direct/lg_jpn_nx/0",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_jpn_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 0,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 0000 不在 lg_jpn_nx 的 Seed 表/模式 0 中"
+  }
+ },
+ {
+  "id": "direct/lg_jpn_nx/4",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_jpn_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 4,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "日版御三家当前只有 mono_h_a Seed 表，请选择自动或模式 0"
+  }
+ },
+ {
+  "id": "direct/lg_jpn_nx/6",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_jpn_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 6,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "日版御三家当前只有 mono_h_a Seed 表，请选择自动或模式 0"
+  }
+ },
+ {
+  "id": "direct/fr_jpn_nx2/None",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_jpn_nx2",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 0000 在 fr_jpn_nx2 的所有可用 Seed 模式中均不可达"
+  }
+ },
+ {
+  "id": "direct/fr_jpn_nx2/0",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_jpn_nx2",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 0,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 0000 不在 fr_jpn_nx2 的 Seed 表/模式 0 中"
+  }
+ },
+ {
+  "id": "direct/fr_jpn_nx2/4",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_jpn_nx2",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 4,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "日版御三家当前只有 mono_h_a Seed 表，请选择自动或模式 0"
+  }
+ },
+ {
+  "id": "direct/fr_jpn_nx2/6",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_jpn_nx2",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 6,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "日版御三家当前只有 mono_h_a Seed 表，请选择自动或模式 0"
+  }
+ },
+ {
+  "id": "direct/lg_jpn_nx2/None",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_jpn_nx2",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 0000 在 lg_jpn_nx2 的所有可用 Seed 模式中均不可达"
+  }
+ },
+ {
+  "id": "direct/lg_jpn_nx2/0",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_jpn_nx2",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 0,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 0000 不在 lg_jpn_nx2 的 Seed 表/模式 0 中"
+  }
+ },
+ {
+  "id": "direct/lg_jpn_nx2/4",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_jpn_nx2",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 4,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "日版御三家当前只有 mono_h_a Seed 表，请选择自动或模式 0"
+  }
+ },
+ {
+  "id": "direct/lg_jpn_nx2/6",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_jpn_nx2",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 6,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 0,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "日版御三家当前只有 mono_h_a Seed 表，请选择自动或模式 0"
+  }
+ },
+ {
+  "id": "static/fr_nx/Static 1",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    30,
+    30,
+    30,
+    30,
+    30,
+    30
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     30,
+     30,
+     30,
+     30,
+     30,
+     30
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "7B0448D1",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "685011A9",
+    "shiny": "None",
+    "nature": "Modest",
+    "ability": "Overgrow",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "9E2E",
+    "advances": 170537,
+    "total_frames": 172899,
+    "total_time": "00:48:14.803",
+    "seed_time": 37798,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 4；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 6,
+    "reachable_outcomes": 6,
+    "feasible_routes": 6
+   }
+  }
+ },
+ {
+  "id": "static/lg_nx/Static 1",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    30,
+    30,
+    30,
+    30,
+    30,
+    30
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "lg_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     30,
+     30,
+     30,
+     30,
+     30,
+     30
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "FB0448D1",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "E85091A9",
+    "shiny": "None",
+    "nature": "Docile",
+    "ability": "Overgrow",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "9A22",
+    "advances": 2421,
+    "total_frames": 4805,
+    "total_time": "00:01:20.442",
+    "seed_time": 38138,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 2,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 2；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 6,
+    "reachable_outcomes": 6,
+    "feasible_routes": 6
+   }
+  }
+ },
+ {
+  "id": "static/fr_nx/Static 2",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 2",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    30,
+    30,
+    30,
+    30,
+    30,
+    30
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 2",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     30,
+     30,
+     30,
+     30,
+     30,
+     30
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "6EC6F716",
+    "method": "Static 2",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "11A97B04",
+    "shiny": "None",
+    "nature": "Careful",
+    "ability": "Overgrow",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "F"
+   },
+   "initial_seed": {
+    "seed": "9E2E",
+    "advances": 170536,
+    "total_frames": 172898,
+    "total_time": "00:48:14.787",
+    "seed_time": 37798,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 4；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 6,
+    "reachable_outcomes": 6,
+    "feasible_routes": 6
+   }
+  }
+ },
+ {
+  "id": "static/lg_nx/Static 2",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 2",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    30,
+    30,
+    30,
+    30,
+    30,
+    30
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "lg_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 2",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     30,
+     30,
+     30,
+     30,
+     30,
+     30
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "EEC6F716",
+    "method": "Static 2",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "91A9FB04",
+    "shiny": "None",
+    "nature": "Naive",
+    "ability": "Overgrow",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "F"
+   },
+   "initial_seed": {
+    "seed": "9A22",
+    "advances": 2420,
+    "total_frames": 4804,
+    "total_time": "00:01:20.426",
+    "seed_time": 38138,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 2,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 2；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 6,
+    "reachable_outcomes": 6,
+    "feasible_routes": 6
+   }
+  }
+ },
+ {
+  "id": "static/fr_nx/Static 4",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 4",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    30,
+    30,
+    30,
+    30,
+    30,
+    30
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 4",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     30,
+     30,
+     30,
+     30,
+     30,
+     30
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "33597310",
+    "method": "Static 4",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "B8862C85",
+    "shiny": "None",
+    "nature": "Modest",
+    "ability": "Overgrow",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "4097",
+    "advances": 260027,
+    "total_frames": 262786,
+    "total_time": "01:13:19.743",
+    "seed_time": 44138,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 0；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 4,
+    "reachable_outcomes": 4,
+    "feasible_routes": 4
+   }
+  }
+ },
+ {
+  "id": "static/lg_nx/Static 4",
+  "method": "frlg.search",
+  "input": {
+   "game": "lg_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 4",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    30,
+    30,
+    30,
+    30,
+    30,
+    30
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "lg_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 4",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     30,
+     30,
+     30,
+     30,
+     30,
+     30
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "2AE8B215",
+    "method": "Static 4",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "195A3C94",
+    "shiny": "None",
+    "nature": "Careful",
+    "ability": "Overgrow",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "E840",
+    "advances": 8003,
+    "total_frames": 12175,
+    "total_time": "00:03:23.848",
+    "seed_time": 66757,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 4；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 4,
+    "reachable_outcomes": 4,
+    "feasible_routes": 4
+   }
+  }
+ },
+ {
+  "id": "wild/Wild 1/Grass",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Wild 1",
+   "category": "Grass",
+   "location": "Seven Island Tanoby Ruins Monean Chamber",
+   "pokemon": "Unown",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Wild 1",
+    "category": "Grass",
+    "location": "Seven Island Tanoby Ruins Monean Chamber",
+    "pokemon": "Unown",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "935EFF9E",
+    "method": "Wild 1",
+    "pokemon": "Unown",
+    "level": 25,
+    "pid": "685011A9",
+    "shiny": "None",
+    "nature": "Modest",
+    "ability": "Levitate",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "-"
+   },
+   "initial_seed": {
+    "seed": "9E2E",
+    "advances": 170480,
+    "total_frames": 172842,
+    "total_time": "00:48:13.849",
+    "seed_time": 37798,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 4；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 20,
+    "reachable_outcomes": 20,
+    "feasible_routes": 20
+   }
+  }
+ },
+ {
+  "id": "wild/Wild 1/Surfing",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Wild 1",
+   "category": "Surfing",
+   "location": "S.S Anne Exterior",
+   "pokemon": "Tentacool",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Wild 1",
+    "category": "Surfing",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Tentacool",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "935EFF9E",
+    "method": "Wild 1",
+    "pokemon": "Tentacool",
+    "level": 15,
+    "pid": "685011A9",
+    "shiny": "None",
+    "nature": "Modest",
+    "ability": "Liquid Ooze",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "9E2E",
+    "advances": 170480,
+    "total_frames": 172842,
+    "total_time": "00:48:13.849",
+    "seed_time": 37798,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 4；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 20,
+    "reachable_outcomes": 20,
+    "feasible_routes": 20
+   }
+  }
+ },
+ {
+  "id": "wild/Wild 1/OldRod",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Wild 1",
+   "category": "OldRod",
+   "location": "S.S Anne Exterior",
+   "pokemon": "Magikarp",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Wild 1",
+    "category": "OldRod",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Magikarp",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "935EFF9E",
+    "method": "Wild 1",
+    "pokemon": "Magikarp",
+    "level": 5,
+    "pid": "685011A9",
+    "shiny": "None",
+    "nature": "Modest",
+    "ability": "Swift Swim",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "9E2E",
+    "advances": 170480,
+    "total_frames": 172842,
+    "total_time": "00:48:13.849",
+    "seed_time": 37798,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 4；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。",
+    "钓鱼TV路线固定由背包重要道具第一格打开Teachy TV，并用Y快捷键抛竿；启动前确认两项位置。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 20,
+    "reachable_outcomes": 20,
+    "feasible_routes": 20
+   }
+  }
+ },
+ {
+  "id": "wild/Wild 1/GoodRod",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Wild 1",
+   "category": "GoodRod",
+   "location": "S.S Anne Exterior",
+   "pokemon": "Horsea",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Wild 1",
+    "category": "GoodRod",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Horsea",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "BEAF9C34",
+    "method": "Wild 1",
+    "pokemon": "Horsea",
+    "level": 7,
+    "pid": "E85091A9",
+    "shiny": "None",
+    "nature": "Docile",
+    "ability": "Swift Swim",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "2DC2",
+    "advances": 301242,
+    "total_frames": 305026,
+    "total_time": "01:25:06.961",
+    "seed_time": 60544,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 8,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 8；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。",
+    "钓鱼TV路线固定由背包重要道具第一格打开Teachy TV，并用Y快捷键抛竿；启动前确认两项位置。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 13,
+    "reachable_outcomes": 13,
+    "feasible_routes": 13
+   }
+  }
+ },
+ {
+  "id": "wild/Wild 1/SuperRod",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Wild 1",
+   "category": "SuperRod",
+   "location": "S.S Anne Exterior",
+   "pokemon": "Horsea",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Wild 1",
+    "category": "SuperRod",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Horsea",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "9015DF57",
+    "method": "Wild 1",
+    "pokemon": "Horsea",
+    "level": 15,
+    "pid": "E9375A48",
+    "shiny": "None",
+    "nature": "Calm",
+    "ability": "Swift Swim",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "F"
+   },
+   "initial_seed": {
+    "seed": "3482",
+    "advances": 338875,
+    "total_frames": 342967,
+    "total_time": "01:35:42.188",
+    "seed_time": 65465,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 8,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 8；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。",
+    "钓鱼TV路线固定由背包重要道具第一格打开Teachy TV，并用Y快捷键抛竿；启动前确认两项位置。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 7,
+    "reachable_outcomes": 7,
+    "feasible_routes": 7
+   }
+  }
+ },
+ {
+  "id": "wild/Wild 1/RockSmash",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Wild 1",
+   "category": "RockSmash",
+   "location": "Cerulean Cave 1F",
+   "pokemon": "Geodude",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Wild 1",
+    "category": "RockSmash",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Geodude",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "BEAF9C34",
+    "method": "Wild 1",
+    "pokemon": "Geodude",
+    "level": 32,
+    "pid": "E85091A9",
+    "shiny": "None",
+    "nature": "Docile",
+    "ability": "Sturdy",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "2DC2",
+    "advances": 301242,
+    "total_frames": 305026,
+    "total_time": "01:25:06.961",
+    "seed_time": 60544,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 8,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "unsupported",
+    "summary": "2.0 主脚本明确暂不支持碎岩；只允许搜索，不开放自动运行。",
+    "can_start": false
+   },
+   "warnings": [
+    "2.0 主脚本明确暂不支持碎岩；只允许搜索，不开放自动运行。",
+    "已自动选择 Seed 模式 8；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 13,
+    "reachable_outcomes": 13,
+    "feasible_routes": 13
+   }
+  }
+ },
+ {
+  "id": "wild/Wild 2/Grass",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Wild 2",
+   "category": "Grass",
+   "location": "Seven Island Tanoby Ruins Monean Chamber",
+   "pokemon": "Unown",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Wild 2",
+    "category": "Grass",
+    "location": "Seven Island Tanoby Ruins Monean Chamber",
+    "pokemon": "Unown",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "4ED8B89C",
+    "method": "Wild 2",
+    "pokemon": "Unown",
+    "level": 25,
+    "pid": "5A48D694",
+    "shiny": "None",
+    "nature": "Naive",
+    "ability": "Levitate",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "-"
+   },
+   "initial_seed": {
+    "seed": "3482",
+    "advances": 338914,
+    "total_frames": 343006,
+    "total_time": "01:35:42.841",
+    "seed_time": 65465,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 8,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 8；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 3,
+    "reachable_outcomes": 3,
+    "feasible_routes": 3
+   }
+  }
+ },
+ {
+  "id": "wild/Wild 2/Surfing",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Wild 2",
+   "category": "Surfing",
+   "location": "S.S Anne Exterior",
+   "pokemon": "Tentacool",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Wild 2",
+    "category": "Surfing",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Tentacool",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "4ED8B89C",
+    "method": "Wild 2",
+    "pokemon": "Tentacool",
+    "level": 5,
+    "pid": "5A48D694",
+    "shiny": "None",
+    "nature": "Naive",
+    "ability": "Clear Body",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "3482",
+    "advances": 338914,
+    "total_frames": 343006,
+    "total_time": "01:35:42.841",
+    "seed_time": 65465,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 8,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 8；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 3,
+    "reachable_outcomes": 3,
+    "feasible_routes": 3
+   }
+  }
+ },
+ {
+  "id": "wild/Wild 2/OldRod",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Wild 2",
+   "category": "OldRod",
+   "location": "S.S Anne Exterior",
+   "pokemon": "Magikarp",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Wild 2",
+    "category": "OldRod",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Magikarp",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "4ED8B89C",
+    "method": "Wild 2",
+    "pokemon": "Magikarp",
+    "level": 5,
+    "pid": "5A48D694",
+    "shiny": "None",
+    "nature": "Naive",
+    "ability": "Swift Swim",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "3482",
+    "advances": 338914,
+    "total_frames": 343006,
+    "total_time": "01:35:42.841",
+    "seed_time": 65465,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 8,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 8；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。",
+    "钓鱼TV路线固定由背包重要道具第一格打开Teachy TV，并用Y快捷键抛竿；启动前确认两项位置。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 3,
+    "reachable_outcomes": 3,
+    "feasible_routes": 3
+   }
+  }
+ },
+ {
+  "id": "wild/Wild 2/GoodRod",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Wild 2",
+   "category": "GoodRod",
+   "location": "S.S Anne Exterior",
+   "pokemon": "Horsea",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Wild 2",
+    "category": "GoodRod",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Horsea",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "4ED8B89C",
+    "method": "Wild 2",
+    "pokemon": "Horsea",
+    "level": 5,
+    "pid": "5A48D694",
+    "shiny": "None",
+    "nature": "Naive",
+    "ability": "Swift Swim",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "3482",
+    "advances": 338914,
+    "total_frames": 343006,
+    "total_time": "01:35:42.841",
+    "seed_time": 65465,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 8,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 8；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。",
+    "钓鱼TV路线固定由背包重要道具第一格打开Teachy TV，并用Y快捷键抛竿；启动前确认两项位置。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 3,
+    "reachable_outcomes": 3,
+    "feasible_routes": 3
+   }
+  }
+ },
+ {
+  "id": "wild/Wild 2/SuperRod",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Wild 2",
+   "category": "SuperRod",
+   "location": "S.S Anne Exterior",
+   "pokemon": "Horsea",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Wild 2",
+    "category": "SuperRod",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Horsea",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "4ED8B89C",
+    "method": "Wild 2",
+    "pokemon": "Horsea",
+    "level": 15,
+    "pid": "5A48D694",
+    "shiny": "None",
+    "nature": "Naive",
+    "ability": "Swift Swim",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "3482",
+    "advances": 338914,
+    "total_frames": 343006,
+    "total_time": "01:35:42.841",
+    "seed_time": 65465,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 8,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 8；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。",
+    "钓鱼TV路线固定由背包重要道具第一格打开Teachy TV，并用Y快捷键抛竿；启动前确认两项位置。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 3,
+    "reachable_outcomes": 3,
+    "feasible_routes": 3
+   }
+  }
+ },
+ {
+  "id": "wild/Wild 2/RockSmash",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Wild 2",
+   "category": "RockSmash",
+   "location": "Cerulean Cave 1F",
+   "pokemon": "Geodude",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Wild 2",
+    "category": "RockSmash",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Geodude",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "4ED8B89C",
+    "method": "Wild 2",
+    "pokemon": "Geodude",
+    "level": 30,
+    "pid": "5A48D694",
+    "shiny": "None",
+    "nature": "Naive",
+    "ability": "Rock Head",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "3482",
+    "advances": 338914,
+    "total_frames": 343006,
+    "total_time": "01:35:42.841",
+    "seed_time": 65465,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 8,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "unsupported",
+    "summary": "2.0 主脚本明确暂不支持碎岩；只允许搜索，不开放自动运行。",
+    "can_start": false
+   },
+   "warnings": [
+    "2.0 主脚本明确暂不支持碎岩；只允许搜索，不开放自动运行。",
+    "已自动选择 Seed 模式 8；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 3,
+    "reachable_outcomes": 3,
+    "feasible_routes": 3
+   }
+  }
+ },
+ {
+  "id": "wild/Wild 4/Grass",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Wild 4",
+   "category": "Grass",
+   "location": "Seven Island Tanoby Ruins Monean Chamber",
+   "pokemon": "Unown",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Wild 4",
+    "category": "Grass",
+    "location": "Seven Island Tanoby Ruins Monean Chamber",
+    "pokemon": "Unown",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "9FBD6887",
+    "method": "Wild 4",
+    "pokemon": "Unown",
+    "level": 25,
+    "pid": "B8862C85",
+    "shiny": "None",
+    "nature": "Modest",
+    "ability": "Levitate",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "-"
+   },
+   "initial_seed": {
+    "seed": "4097",
+    "advances": 260016,
+    "total_frames": 262775,
+    "total_time": "01:13:19.558",
+    "seed_time": 44138,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 0；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 6,
+    "reachable_outcomes": 6,
+    "feasible_routes": 6
+   }
+  }
+ },
+ {
+  "id": "wild/Wild 4/Surfing",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Wild 4",
+   "category": "Surfing",
+   "location": "S.S Anne Exterior",
+   "pokemon": "Tentacool",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Wild 4",
+    "category": "Surfing",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Tentacool",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "9FBD6887",
+    "method": "Wild 4",
+    "pokemon": "Tentacool",
+    "level": 10,
+    "pid": "B8862C85",
+    "shiny": "None",
+    "nature": "Modest",
+    "ability": "Liquid Ooze",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "4097",
+    "advances": 260016,
+    "total_frames": 262775,
+    "total_time": "01:13:19.558",
+    "seed_time": 44138,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 0；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 6,
+    "reachable_outcomes": 6,
+    "feasible_routes": 6
+   }
+  }
+ },
+ {
+  "id": "wild/Wild 4/OldRod",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Wild 4",
+   "category": "OldRod",
+   "location": "S.S Anne Exterior",
+   "pokemon": "Magikarp",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Wild 4",
+    "category": "OldRod",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Magikarp",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "9FBD6887",
+    "method": "Wild 4",
+    "pokemon": "Magikarp",
+    "level": 5,
+    "pid": "B8862C85",
+    "shiny": "None",
+    "nature": "Modest",
+    "ability": "Swift Swim",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "4097",
+    "advances": 260016,
+    "total_frames": 262775,
+    "total_time": "01:13:19.558",
+    "seed_time": 44138,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 0；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。",
+    "钓鱼TV路线固定由背包重要道具第一格打开Teachy TV，并用Y快捷键抛竿；启动前确认两项位置。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 6,
+    "reachable_outcomes": 6,
+    "feasible_routes": 6
+   }
+  }
+ },
+ {
+  "id": "wild/Wild 4/GoodRod",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Wild 4",
+   "category": "GoodRod",
+   "location": "S.S Anne Exterior",
+   "pokemon": "Horsea",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Wild 4",
+    "category": "GoodRod",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Horsea",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "9FBD6887",
+    "method": "Wild 4",
+    "pokemon": "Horsea",
+    "level": 12,
+    "pid": "B8862C85",
+    "shiny": "None",
+    "nature": "Modest",
+    "ability": "Swift Swim",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "4097",
+    "advances": 260016,
+    "total_frames": 262775,
+    "total_time": "01:13:19.558",
+    "seed_time": 44138,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 0；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。",
+    "钓鱼TV路线固定由背包重要道具第一格打开Teachy TV，并用Y快捷键抛竿；启动前确认两项位置。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 5,
+    "reachable_outcomes": 5,
+    "feasible_routes": 5
+   }
+  }
+ },
+ {
+  "id": "wild/Wild 4/SuperRod",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Wild 4",
+   "category": "SuperRod",
+   "location": "S.S Anne Exterior",
+   "pokemon": "Horsea",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Wild 4",
+    "category": "SuperRod",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Horsea",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "9FBD6887",
+    "method": "Wild 4",
+    "pokemon": "Horsea",
+    "level": 22,
+    "pid": "B8862C85",
+    "shiny": "None",
+    "nature": "Modest",
+    "ability": "Swift Swim",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "4097",
+    "advances": 260016,
+    "total_frames": 262775,
+    "total_time": "01:13:19.558",
+    "seed_time": 44138,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 0；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。",
+    "钓鱼TV路线固定由背包重要道具第一格打开Teachy TV，并用Y快捷键抛竿；启动前确认两项位置。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 4,
+    "reachable_outcomes": 4,
+    "feasible_routes": 4
+   }
+  }
+ },
+ {
+  "id": "wild/Wild 4/RockSmash",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Wild 4",
+   "category": "RockSmash",
+   "location": "Cerulean Cave 1F",
+   "pokemon": "Geodude",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Wild 4",
+    "category": "RockSmash",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Geodude",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "9FBD6887",
+    "method": "Wild 4",
+    "pokemon": "Geodude",
+    "level": 37,
+    "pid": "B8862C85",
+    "shiny": "None",
+    "nature": "Modest",
+    "ability": "Sturdy",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "4097",
+    "advances": 260016,
+    "total_frames": 262775,
+    "total_time": "01:13:19.558",
+    "seed_time": 44138,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "unsupported",
+    "summary": "2.0 主脚本明确暂不支持碎岩；只允许搜索，不开放自动运行。",
+    "can_start": false
+   },
+   "warnings": [
+    "2.0 主脚本明确暂不支持碎岩；只允许搜索，不开放自动运行。",
+    "已自动选择 Seed 模式 0；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 5,
+    "reachable_outcomes": 5,
+    "feasible_routes": 5
+   }
+  }
+ },
+ {
+  "id": "wild/All Wild Methods/Grass",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "All Wild Methods",
+   "category": "Grass",
+   "location": "Seven Island Tanoby Ruins Monean Chamber",
+   "pokemon": "Unown",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Seven Island Tanoby Ruins Monean Chamber",
+    "pokemon": "Unown",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "935EFF9E",
+    "method": "Wild 1",
+    "pokemon": "Unown",
+    "level": 25,
+    "pid": "685011A9",
+    "shiny": "None",
+    "nature": "Modest",
+    "ability": "Levitate",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "-"
+   },
+   "initial_seed": {
+    "seed": "9E2E",
+    "advances": 170480,
+    "total_frames": 172842,
+    "total_time": "00:48:13.849",
+    "seed_time": 37798,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 4；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 29,
+    "reachable_outcomes": 29,
+    "feasible_routes": 29
+   }
+  }
+ },
+ {
+  "id": "wild/All Wild Methods/Surfing",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "All Wild Methods",
+   "category": "Surfing",
+   "location": "S.S Anne Exterior",
+   "pokemon": "Tentacool",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Surfing",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Tentacool",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "935EFF9E",
+    "method": "Wild 1",
+    "pokemon": "Tentacool",
+    "level": 15,
+    "pid": "685011A9",
+    "shiny": "None",
+    "nature": "Modest",
+    "ability": "Liquid Ooze",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "9E2E",
+    "advances": 170480,
+    "total_frames": 172842,
+    "total_time": "00:48:13.849",
+    "seed_time": 37798,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 4；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 29,
+    "reachable_outcomes": 29,
+    "feasible_routes": 29
+   }
+  }
+ },
+ {
+  "id": "wild/All Wild Methods/OldRod",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "All Wild Methods",
+   "category": "OldRod",
+   "location": "S.S Anne Exterior",
+   "pokemon": "Magikarp",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "OldRod",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Magikarp",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "935EFF9E",
+    "method": "Wild 1",
+    "pokemon": "Magikarp",
+    "level": 5,
+    "pid": "685011A9",
+    "shiny": "None",
+    "nature": "Modest",
+    "ability": "Swift Swim",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "9E2E",
+    "advances": 170480,
+    "total_frames": 172842,
+    "total_time": "00:48:13.849",
+    "seed_time": 37798,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 4；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。",
+    "钓鱼TV路线固定由背包重要道具第一格打开Teachy TV，并用Y快捷键抛竿；启动前确认两项位置。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 29,
+    "reachable_outcomes": 29,
+    "feasible_routes": 29
+   }
+  }
+ },
+ {
+  "id": "wild/All Wild Methods/GoodRod",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "All Wild Methods",
+   "category": "GoodRod",
+   "location": "S.S Anne Exterior",
+   "pokemon": "Horsea",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "GoodRod",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Horsea",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "9FBD6887",
+    "method": "Wild 4",
+    "pokemon": "Horsea",
+    "level": 12,
+    "pid": "B8862C85",
+    "shiny": "None",
+    "nature": "Modest",
+    "ability": "Swift Swim",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "4097",
+    "advances": 260016,
+    "total_frames": 262775,
+    "total_time": "01:13:19.558",
+    "seed_time": 44138,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 0；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。",
+    "钓鱼TV路线固定由背包重要道具第一格打开Teachy TV，并用Y快捷键抛竿；启动前确认两项位置。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 21,
+    "reachable_outcomes": 21,
+    "feasible_routes": 21
+   }
+  }
+ },
+ {
+  "id": "wild/All Wild Methods/SuperRod",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "All Wild Methods",
+   "category": "SuperRod",
+   "location": "S.S Anne Exterior",
+   "pokemon": "Horsea",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "SuperRod",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Horsea",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "9FBD6887",
+    "method": "Wild 4",
+    "pokemon": "Horsea",
+    "level": 22,
+    "pid": "B8862C85",
+    "shiny": "None",
+    "nature": "Modest",
+    "ability": "Swift Swim",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "4097",
+    "advances": 260016,
+    "total_frames": 262775,
+    "total_time": "01:13:19.558",
+    "seed_time": 44138,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；自动路线按现有支持白名单判定。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 0；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。",
+    "钓鱼TV路线固定由背包重要道具第一格打开Teachy TV，并用Y快捷键抛竿；启动前确认两项位置。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 14,
+    "reachable_outcomes": 14,
+    "feasible_routes": 14
+   }
+  }
+ },
+ {
+  "id": "wild/All Wild Methods/RockSmash",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "All Wild Methods",
+   "category": "RockSmash",
+   "location": "Cerulean Cave 1F",
+   "pokemon": "Geodude",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Any",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "RockSmash",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Geodude",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Any",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "9FBD6887",
+    "method": "Wild 4",
+    "pokemon": "Geodude",
+    "level": 37,
+    "pid": "B8862C85",
+    "shiny": "None",
+    "nature": "Modest",
+    "ability": "Sturdy",
+    "ivs": {
+     "hp": 31,
+     "attack": 31,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 31
+    },
+    "hidden_type": "Dark",
+    "hidden_power": 70,
+    "gender": "M"
+   },
+   "initial_seed": {
+    "seed": "4097",
+    "advances": 260016,
+    "total_frames": 262775,
+    "total_time": "01:13:19.558",
+    "seed_time": 44138,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 186,
+    "iv_average": 31.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "unsupported",
+    "summary": "2.0 主脚本明确暂不支持碎岩；只允许搜索，不开放自动运行。",
+    "can_start": false
+   },
+   "warnings": [
+    "2.0 主脚本明确暂不支持碎岩；只允许搜索，不开放自动运行。",
+    "已自动选择 Seed 模式 0；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 21,
+    "reachable_outcomes": 21,
+    "feasible_routes": 21
+   }
+  }
+ },
+ {
+  "id": "roamer/Static 1",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Roaming",
+   "location": "",
+   "pokemon": "Entei",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    28,
+    6,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    7,
+    0,
+    0,
+    0,
+    0
+   ],
+   "shiny": "Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Roaming",
+    "location": "",
+    "pokemon": "Entei",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     28,
+     6,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     7,
+     0,
+     0,
+     0,
+     0
+    ],
+    "shiny": "Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "AADFCEDE",
+    "method": "Static 1",
+    "pokemon": "Entei",
+    "level": 0,
+    "pid": "5007C637",
+    "shiny": "Square",
+    "nature": "Hardy",
+    "ability": "Pressure",
+    "ivs": {
+     "hp": 31,
+     "attack": 7,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Fighting",
+    "hidden_power": 31,
+    "gender": "-"
+   },
+   "initial_seed": {
+    "seed": "8397",
+    "advances": 33,
+    "total_frames": 4154,
+    "total_time": "00:01:09.541",
+    "seed_time": 65928,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 38,
+    "iv_average": 6.33,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 2,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 游走流程；按截断 IV 规则搜索，运行前确认存档的御三家对应所选游走兽。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 2；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 264,
+    "reachable_outcomes": 264,
+    "feasible_routes": 264
+   }
+  }
+ },
+ {
+  "id": "roamer/Static 4",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 4",
+   "category": "Roaming",
+   "location": "",
+   "pokemon": "Entei",
+   "max_advances": 4294967295,
+   "min_advances": 0,
+   "iv_min": [
+    28,
+    6,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    7,
+    0,
+    0,
+    0,
+    0
+   ],
+   "shiny": "Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 4",
+    "category": "Roaming",
+    "location": "",
+    "pokemon": "Entei",
+    "max_advances": 4294967295,
+    "min_advances": 0,
+    "iv_min": [
+     28,
+     6,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     7,
+     0,
+     0,
+     0,
+     0
+    ],
+    "shiny": "Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "FD70ED58",
+    "method": "Static 4",
+    "pokemon": "Entei",
+    "level": 0,
+    "pid": "3B76AD46",
+    "shiny": "Square",
+    "nature": "Hardy",
+    "ability": "Pressure",
+    "ivs": {
+     "hp": 31,
+     "attack": 7,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Fighting",
+    "hidden_power": 31,
+    "gender": "-"
+   },
+   "initial_seed": {
+    "seed": "3A58",
+    "advances": 768,
+    "total_frames": 4475,
+    "total_time": "00:01:14.931",
+    "seed_time": 59319,
+    "settings": {
+     "sound": "stereo",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 38,
+    "iv_average": 6.33,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 6,
+    "game_settings": {
+     "sound": "stereo",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 游走流程；按截断 IV 规则搜索，运行前确认存档的御三家对应所选游走兽。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 6；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 248,
+    "reachable_outcomes": 248,
+    "feasible_routes": 248
+   }
+  }
+ },
+ {
+  "id": "empty",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "All Wild Methods",
+   "category": "Grass",
+   "location": "Cerulean Cave 1F",
+   "pokemon": "Golbat",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "NoMatchingTargetError",
+   "message": "Ten Lines 没有找到满足宝可梦、闪光、性格、个体值条件的结果"
+  }
+ },
+ {
+  "id": "no-route",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "All Wild Methods",
+   "category": "Grass",
+   "location": "Cerulean Cave 1F",
+   "pokemon": "Golbat",
+   "max_advances": 0,
+   "min_advances": 0,
+   "iv_min": [
+    30,
+    28,
+    31,
+    31,
+    31,
+    30
+   ],
+   "iv_max": [
+    30,
+    28,
+    31,
+    31,
+    31,
+    30
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "NoReachablePlanError",
+   "message": "找到了 3 个个体结果，但没有初始 Seed 方案落在 Advance 0-0"
+  }
+ },
+ {
+  "id": "work-limit",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "All Wild Methods",
+   "category": "Grass",
+   "location": "Cerulean Cave 1F",
+   "pokemon": "Golbat",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 1,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "SearchWorkLimitError",
+   "message": "搜索已达到首版安全工作量上限，搜索尚未完成，不能判定为无结果。请收紧 IV 范围、选择单一 RNG 方法、提高最大 Advance，或通过命令行显式提高搜索上限。"
+  }
+ },
+ {
+  "id": "invalid/game/invalid",
+  "method": "frlg.validate",
+  "input": {
+   "game": "invalid",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "首版只支持火红/叶绿 Switch 1/2，当前游戏为 'invalid'"
+  }
+ },
+ {
+  "id": "invalid/tid/-1",
+  "method": "frlg.validate",
+  "input": {
+   "game": "fr_nx",
+   "tid": -1,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "TID 必须在 0-65535 之间"
+  }
+ },
+ {
+  "id": "invalid/sid/65536",
+  "method": "frlg.validate",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 65536,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "SID 必须在 0-65535 之间"
+  }
+ },
+ {
+  "id": "invalid/min_advances/-1",
+  "method": "frlg.validate",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": -1,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "最小 Advance 不能为负数"
+  }
+ },
+ {
+  "id": "invalid/max_advances/-1",
+  "method": "frlg.validate",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": -1,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "最大 Advance 不能为负数"
+  }
+ },
+ {
+  "id": "invalid/initial_seed_result_count/0",
+  "method": "frlg.validate",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 0,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "初始 Seed 候选数必须大于 0"
+  }
+ },
+ {
+  "id": "invalid/max_iv_combinations/0",
+  "method": "frlg.validate",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 0,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "搜索工作量上限必须大于 0"
+  }
+ },
+ {
+  "id": "invalid/seed_mode/10",
+  "method": "frlg.validate",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": 10,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "Seed 模式必须在 0-9 之间"
+  }
+ },
+ {
+  "id": "invalid/iv_min/[1]",
+  "method": "frlg.validate",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    1
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "个体值范围必须各包含 6 项"
+  }
+ },
+ {
+  "id": "invalid/iv_max/[32, 32, 32, 32, 32, 32]",
+  "method": "frlg.validate",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    32,
+    32,
+    32,
+    32,
+    32,
+    32
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "每项个体值必须满足 0 <= 最小值 <= 最大值 <= 31"
+  }
+ },
+ {
+  "id": "invalid/pokemon/Missing",
+  "method": "frlg.validate",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Missing",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "Unknown species: Missing"
+  }
+ },
+ {
+  "id": "invalid/pokemon/387",
+  "method": "frlg.validate",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "387",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "全国图鉴编号必须在 1-386 之间"
+  }
+ },
+ {
+  "id": "invalid/dunsparce_three_segment/1",
+  "method": "frlg.validate",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": 1
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "土龙弟弟三节形态筛选必须是布尔值"
+  }
+ },
+ {
+  "id": "invalid/method/missing",
+  "method": "frlg.validate",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "missing",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "不支持的 Ten Lines 方法: missing"
+  }
+ },
+ {
+  "id": "invalid/shiny/missing",
+  "method": "frlg.validate",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "missing",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "不支持的闪光筛选: missing"
+  }
+ },
+ {
+  "id": "invalid/nature/missing",
+  "method": "frlg.validate",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "missing",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "不支持的性格筛选: missing"
+  }
+ },
+ {
+  "id": "invalid/gender/missing",
+  "method": "frlg.validate",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "missing",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "不支持的性别筛选: missing"
+  }
+ },
+ {
+  "id": "invalid/hidden_type/missing",
+  "method": "frlg.validate",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "missing",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": false,
+   "direct_seed": null,
+   "direct_advances": null,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "不支持的隐藏属性筛选: missing"
+  }
+ },
+ {
+  "id": "direct/seed/",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "",
+   "direct_advances": 1,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 必须是十六进制数"
+  }
+ },
+ {
+  "id": "direct/seed/0x10000",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "0x10000",
+   "direct_advances": 1,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 必须在 0000-FFFF 范围内"
+  }
+ },
+ {
+  "id": "direct/seed/XYZ",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "XYZ",
+   "direct_advances": 1,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 必须是十六进制数"
+  }
+ },
+ {
+  "id": "direct/seed/ 0x00aF ",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": " 0x00aF ",
+   "direct_advances": 1,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 00AF 在 fr_nx 的所有可用 Seed 模式中均不可达"
+  }
+ },
+ {
+  "id": "direct/seed/FFFFFFFF",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "FFFFFFFF",
+   "direct_advances": 1,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 必须在 0000-FFFF 范围内"
+  }
+ },
+ {
+  "id": "direct/seed-boundary/00000000",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "00000000",
+   "direct_advances": 1,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 必须是 0000-FFFF 的十六进制数"
+  }
+ },
+ {
+  "id": "direct/seed-boundary/00_F",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "00_F",
+   "direct_advances": 1,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 000F 在 fr_nx 的所有可用 Seed 模式中均不可达"
+  }
+ },
+ {
+  "id": "direct/seed-boundary/+001",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "+001",
+   "direct_advances": 1,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 0001 在 fr_nx 的所有可用 Seed 模式中均不可达"
+  }
+ },
+ {
+  "id": "direct/seed-boundary/-000",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "-000",
+   "direct_advances": 1,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "-000",
+    "direct_advances": 1,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0000",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0000",
+    "advances": 1,
+    "total_frames": 3899,
+    "total_time": "00:01:05.287",
+    "seed_time": 62375,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 4 个模式中可达；已按启动等待最短选择 Seed 模式 4（62375 ms）。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 1,
+    "reachable_outcomes": 1,
+    "feasible_routes": 1
+   }
+  }
+ },
+ {
+  "id": "direct/seed-boundary/0x_F",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "0x_F",
+   "direct_advances": 1,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 必须是十六进制数"
+  }
+ },
+ {
+  "id": "direct/seed-boundary/0x00AF",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "0x00AF",
+   "direct_advances": 1,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 00AF 在 fr_nx 的所有可用 Seed 模式中均不可达"
+  }
+ },
+ {
+  "id": "direct/seed-boundary/0x00000000",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "0x00000000",
+   "direct_advances": 1,
+   "dunsparce_three_segment": false
+  },
+  "error": {
+   "type": "ValueError",
+   "message": "指定 Seed 必须是 0000-FFFF 的十六进制数"
+  }
+ },
+ {
+  "id": "direct/advance-boundary/4294967295",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 4294967295,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0000",
+    "direct_advances": 4294967295,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0000",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0000",
+    "advances": 4294967295,
+    "total_frames": 4294971193,
+    "total_time": "19974:50:41.254",
+    "seed_time": 62375,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 4 个模式中可达；已按启动等待最短选择 Seed 模式 4（62375 ms）。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 1,
+    "reachable_outcomes": 1,
+    "feasible_routes": 1
+   }
+  }
+ },
+ {
+  "id": "direct/advance-boundary/4294967296",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 4294967296,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0000",
+    "direct_advances": 4294967296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0000",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0000",
+    "advances": 4294967296,
+    "total_frames": 4294971194,
+    "total_time": "19974:50:41.270",
+    "seed_time": 62375,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 4 个模式中可达；已按启动等待最短选择 Seed 模式 4（62375 ms）。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 1,
+    "reachable_outcomes": 1,
+    "feasible_routes": 1
+   }
+  }
+ },
+ {
+  "id": "direct/advance-boundary/4294967297",
+  "method": "frlg.search",
+  "input": {
+   "game": "fr_nx",
+   "tid": 0,
+   "sid": 38448,
+   "method": "Static 1",
+   "category": "Starter",
+   "location": "",
+   "pokemon": "Bulbasaur",
+   "max_advances": 100000,
+   "min_advances": 3000,
+   "iv_min": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "iv_max": [
+    31,
+    31,
+    31,
+    31,
+    31,
+    31
+   ],
+   "shiny": "Star/Square",
+   "nature": "Any",
+   "gender": "Any",
+   "ability": "Any",
+   "hidden_type": "Any",
+   "initial_seed_result_count": 1,
+   "max_iv_combinations": 25000000,
+   "seed_mode": null,
+   "direct_mode": true,
+   "direct_seed": "0000",
+   "direct_advances": 4294967297,
+   "dunsparce_three_segment": false
+  },
+  "result": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0000",
+    "direct_advances": 4294967297,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0000",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0000",
+    "advances": 4294967297,
+    "total_frames": 4294971195,
+    "total_time": "19974:50:41.287",
+    "seed_time": 62375,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 4,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 4 个模式中可达；已按启动等待最短选择 Seed 模式 4（62375 ms）。"
+   ],
+   "search_summary": {
+    "matching_outcomes": 1,
+    "reachable_outcomes": 1,
+    "feasible_routes": 1
+   }
+  }
+ }
+]

@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 
 use crate::{
+    data::python_int,
     initial_seed::{InitialSeedError, frlg_seeds, held_button_offsets},
     seed_table::SeedTable,
 };
@@ -154,7 +155,8 @@ pub fn ms_to_time_str(ms: f64) -> String {
 pub struct InitialSeedResult {
     /// 四位大写十六进制初始 Seed。
     pub seed: String,
-    pub advances: u32,
+    /// 指定 Seed 模式下可由用户输入，可能超过 32 位。
+    pub advances: u64,
     /// 启动等待折算的帧数加上前进帧数，四舍六入五成双。
     pub total_frames: i64,
     pub total_time: String,
@@ -199,7 +201,7 @@ pub fn initial_seed_results(
             };
             InitialSeedResult {
                 seed: format!("{:04X}", route.initial_seed),
-                advances: route.advances,
+                advances: u64::from(route.advances),
                 total_frames: frames.round_ties_even() as i64,
                 total_time: ms_to_time_str(frame_to_ms(frames, console)),
                 seed_time: route.seed_time,
@@ -300,14 +302,28 @@ impl std::fmt::Display for SeedModeError {
 
 impl std::error::Error for SeedModeError {}
 
-/// 解析用户输入的初始 Seed：去掉首尾空白和 `0x` 前缀，1–4 位十六进制。
+/// 解析用户输入的初始 Seed：去掉首尾空白和 `0x` 前缀，1–4 位十六进制，其余按 Python `int(..., 16)`。
 pub fn parse_seed_text(text: &str) -> Result<u16, SeedModeError> {
-    let upper = text.trim().to_ascii_uppercase();
+    let upper = text.trim().to_uppercase();
     let digits = upper.strip_prefix("0X").unwrap_or(&upper);
-    if digits.is_empty() || digits.len() > 4 {
+    if digits.is_empty() || digits.chars().count() > 4 {
         return Err(SeedModeError::InvalidSeed);
     }
-    u16::from_str_radix(digits, 16).map_err(|_| SeedModeError::InvalidSeed)
+    python_int(digits, 16)
+        .and_then(|value| u16::try_from(value).ok())
+        .ok_or(SeedModeError::InvalidSeed)
+}
+
+/// 与 [`select_seed_mode`] 相同，但 Seed 为用户输入的文本，检查顺序与原版一致：版本、Seed、模式。
+pub fn select_seed_mode_text(
+    game: &str,
+    seed: &str,
+    requested_mode: Option<u8>,
+) -> Result<SeedModeSelection, SeedModeError> {
+    if SeedTable::bundled(game).is_none() {
+        return Err(SeedModeError::UnsupportedGame(game.to_owned()));
+    }
+    select_seed_mode(game, parse_seed_text(seed)?, requested_mode)
 }
 
 /// 为指定初始 Seed 选出启动等待最短的可达模式（参考 `select_seed_mode_for_seed`）。
@@ -399,5 +415,9 @@ mod tests {
         assert_eq!(parse_seed_text(""), Err(SeedModeError::InvalidSeed));
         assert_eq!(parse_seed_text("12345"), Err(SeedModeError::InvalidSeed));
         assert_eq!(parse_seed_text("XYZ"), Err(SeedModeError::InvalidSeed));
+        assert_eq!(parse_seed_text("00_F"), Ok(0xF));
+        assert_eq!(parse_seed_text("+001"), Ok(1));
+        assert_eq!(parse_seed_text("-000"), Ok(0));
+        assert_eq!(parse_seed_text("-001"), Err(SeedModeError::InvalidSeed));
     }
 }

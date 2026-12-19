@@ -8,14 +8,18 @@
 
 #![forbid(unsafe_code)]
 
+pub mod data;
 pub mod initial_seed;
 pub mod ivs;
 pub mod lcrng;
+pub mod planner;
 pub mod pokemon;
 pub mod reverse;
 pub mod search;
 pub mod seed_mode;
 pub mod seed_table;
+pub mod stats;
+pub mod target;
 
 pub use ivs::Ivs;
 pub use reverse::Method;
