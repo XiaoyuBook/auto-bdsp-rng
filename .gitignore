@@ -33,3 +33,9 @@ start_latest_app.cmd
 /desktop/runtime-stage-*/
 /desktop/.runtime-build/
 /desktop/.test-output/
+
+# 本地验收产物与历史归档，仅限仓库根目录
+/work/
+/.local-archive/
+/.tmp_*
+/font-test*.png
