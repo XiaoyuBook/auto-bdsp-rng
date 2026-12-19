@@ -177,7 +177,13 @@ impl GamepadSink for EditorGamepad<'_> {
         if self.cancel.is_cancelled() {
             return Ok(());
         }
-        (self.guard)()?;
+        // 松键与摇杆回中只会让手柄更安全：故障收尾的清理不能被同一个故障拦下，
+        // 否则错误信息会多出误导性的“释放失败”（FR-40）。
+        let release = matches!(input, ScriptInput::Button { pressed: false, .. })
+            || matches!(input, ScriptInput::Stick { x: 128, y: 128, .. });
+        if !release {
+            (self.guard)()?;
+        }
         self.pad.apply(input)
     }
 
@@ -780,7 +786,9 @@ impl CoreGateway {
             state.error = None;
         }
         if let Some(mut session) = supervisor.into_inner() {
-            let end = session.end(finished_cleanly, clock.now_ms());
+            let cancelled = cancel.is_cancelled()
+                || self.controller.output().connection_generation != controller_generation;
+            let end = session.end(finished_cleanly, cancelled, clock.now_ms());
             if let crate::frlg::FrlgEnd::Fault(reason) | crate::frlg::FrlgEnd::Video(reason) = &end
             {
                 // FR-28：阶段故障与视频问题都是错误收尾，状态与原因一起发布。

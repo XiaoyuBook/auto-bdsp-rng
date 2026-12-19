@@ -129,6 +129,12 @@ impl StageSupervisor {
         for marker in parse_markers(line) {
             match marker {
                 Marker::Begin(marker) => {
+                    // 换到另一组时，未 END 的旧组不再计时，否则它的起点会一直留到下次同组 BEGIN（FR-40）。
+                    if let Some(previous) = self.active.take()
+                        && previous.marker.retry_group != marker.retry_group
+                    {
+                        self.group_starts.remove(&previous.marker.retry_group);
+                    }
                     let start = *self
                         .group_starts
                         .entry(marker.retry_group.clone())
@@ -137,6 +143,10 @@ impl StageSupervisor {
                         marker,
                         last_progress_ms: start,
                     });
+                    // 同组重试沿用的起点可能已经超出预算：立即结算，同行后续标记不能清除它。
+                    if self.fault(now_ms).is_some() {
+                        break;
+                    }
                 }
                 Marker::End(id) => {
                     if self
@@ -168,6 +178,8 @@ impl StageSupervisor {
                         self.fault =
                             Some(reason.unwrap_or_else(|| format!("阶段 {id} 达到脚本内失败出口")));
                         self.failed = true;
+                        // 登记故障后同行后续标记不再处理（FR-40）。
+                        break;
                     }
                 }
             }
@@ -231,6 +243,59 @@ mod tests {
         assert!(parse_markers("FRLG_STAGE|BEGIN|a|a|-1|f|d|p|q|OR;x.IL:>=:1|!").is_empty());
         assert!(parse_markers("FRLG_STAGE|BEGIN|a|a|10|f|d|p|q|OR;|!").is_empty());
         assert!(parse_markers("FRLG_STAGE|END|a").is_empty());
+    }
+
+    /// FR-40：同一行里 FAIL 之后的标记不再改变状态；第二个 FAIL 不覆盖原因。
+    #[test]
+    fn fail_stops_processing_the_rest_of_the_line() {
+        const B: &str = "FRLG_STAGE|BEGIN|s|g|1000|f|d|p|q|OR;x.IL:>:1|!";
+        for tail in [
+            " FRLG_STAGE|END|s|!",
+            " FRLG_STAGE|FAIL|s|第二个|!",
+            " FRLG_STAGE|BEGIN|t|h|1000|f|e|p|q|OR;y.IL:>:1|!",
+            " FRLG_STAGE|PROGRESS|g|!",
+        ] {
+            let mut supervisor = StageSupervisor::new(true);
+            supervisor.observe(B, 0);
+            supervisor.observe(&format!("FRLG_STAGE|FAIL|s|第一个|!{tail}"), 10);
+            assert_eq!(supervisor.fault(10), Some("第一个"), "{tail}");
+            assert_eq!(
+                supervisor.current_stage().map(|s| s.stage_id.as_str()),
+                Some("s"),
+                "{tail}"
+            );
+        }
+    }
+
+    /// FR-40：同组重试的 BEGIN 沿用已超出预算的起点时立即登记超时，同行的 END/PROGRESS 不能清除；
+    /// 换组时未 END 的旧组起点被丢弃，之后再进入该组重新计时。
+    #[test]
+    fn begin_settles_an_expired_group_and_switching_groups_drops_the_old_start() {
+        const B1: &str = "FRLG_STAGE|BEGIN|s1|g|1000|f|d|p|q|OR;x.IL:>:1|!";
+        const B2: &str = "FRLG_STAGE|BEGIN|s2|g|1000|f|d|p|q|OR;x.IL:>:1|!";
+        const OTHER: &str = "FRLG_STAGE|BEGIN|o|h|1000|f|d|p|q|OR;x.IL:>:1|!";
+        for tail in ["", " FRLG_STAGE|END|s2|!", " FRLG_STAGE|PROGRESS|g|!"] {
+            // 组 g 在 0 时刻有过进度但没有阶段在计时；1500 ms 时进入 g 的阶段沿用 0 时刻的起点。
+            let mut supervisor = StageSupervisor::new(true);
+            supervisor.observe("FRLG_STAGE|PROGRESS|g|!", 0);
+            supervisor.observe(&format!("{B2}{tail}"), 1500);
+            assert!(supervisor.faulted(), "{tail}");
+            assert!(supervisor.fault(1500).unwrap().contains("s2"), "{tail}");
+            // 未超出时照常：同行的 END 结束本阶段。
+            let mut early = StageSupervisor::new(true);
+            early.observe("FRLG_STAGE|PROGRESS|g|!", 0);
+            early.observe(&format!("{B2}{tail}"), 999);
+            assert_eq!(early.fault(999), None, "{tail}");
+        }
+        // 换组：旧组 g 未 END，切到 h 后丢弃 g 的起点；之后回到 g 从新时刻计时。
+        let mut supervisor = StageSupervisor::new(true);
+        supervisor.observe(B1, 0);
+        supervisor.observe(OTHER, 900);
+        supervisor.observe("FRLG_STAGE|END|o|!", 950);
+        assert!(!supervisor.group_starts.contains_key("g"));
+        supervisor.observe(B1, 5000);
+        assert_eq!(supervisor.fault(5999), None);
+        assert!(supervisor.fault(6000).is_some());
     }
 
     #[test]

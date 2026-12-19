@@ -204,8 +204,12 @@ impl FrlgSession {
 
     /// 唯一结束原因：先登记的阶段故障或视频问题；都没有时看脚本是否正常跑完。
     /// 有故障时即使脚本随后自然结束也不算完成，避免保存失败尝试的命中。
-    pub(crate) fn end(&mut self, finished_cleanly: bool, now_ms: u64) -> FrlgEnd {
-        self.fault(now_ms);
+    /// `cancelled`：玩家停止或控制器断开。此时只沿用已登记的故障，不再按收尾时刻补判超时，
+    /// 否则停止后的归中耗时会把手动停止误报为阶段超时（FR-40）。
+    pub(crate) fn end(&mut self, finished_cleanly: bool, cancelled: bool, now_ms: u64) -> FrlgEnd {
+        if !cancelled {
+            self.fault(now_ms);
+        }
         match &self.first {
             Some(end) => end.clone(),
             None if finished_cleanly => FrlgEnd::Completed,
@@ -1427,7 +1431,7 @@ mod tests {
         // 中途停止的运行不保存，即使已经输出过标记。
         let mut stopped = hooks.session();
         assert!(stopped.observe(marker, 0));
-        let end = stopped.end(false, 0);
+        let end = stopped.end(false, true, 0);
         assert_eq!(end, FrlgEnd::Stopped);
         stopped.finish(&gateway, &end);
         assert_eq!(store.read(&context, &scope).unwrap(), None);
@@ -1435,7 +1439,7 @@ mod tests {
         let mut session = hooks.session();
         session.observe("已命中目标，脚本停止", 0);
         session.observe(marker, 1);
-        let end = session.end(true, 2);
+        let end = session.end(true, false, 2);
         assert_eq!(end, FrlgEnd::Completed);
         session.finish(&gateway, &end);
         let saved = store.read(&context, &scope).unwrap().unwrap();
@@ -1452,37 +1456,43 @@ mod tests {
             for timeout in [false, true] {
                 for video in [false, true] {
                     for clean in [false, true] {
-                        let hooks = FrlgRunHooks {
-                            supervision: true,
-                            precalibration: None,
-                        };
-                        let mut session = hooks.session();
-                        session.observe(BEGIN, 0);
-                        if fail {
-                            assert!(!session.observe("FRLG_STAGE|FAIL|s|坏了|!", 1));
-                        }
-                        if video {
-                            session.video_lost("断开".into());
-                            session.video_lost("第二次".into());
-                        }
-                        let now = if timeout { 1000 } else { 999 };
-                        let end = session.end(clean, now);
-                        // 先登记的原因胜出：FAIL（时刻 1）→ 视频（随后）→ 收尾时才发现的超时。
-                        let expected = if fail {
-                            FrlgEnd::Fault("坏了".into())
-                        } else if video {
-                            FrlgEnd::Video("断开".into())
-                        } else if timeout {
-                            FrlgEnd::Fault("阶段 s（d）超过 1000 ms 未推进".into())
-                        } else if clean {
-                            FrlgEnd::Completed
-                        } else {
-                            FrlgEnd::Stopped
-                        };
-                        assert_eq!(end, expected, "{fail} {timeout} {video} {clean}");
-                        // 已登记的故障与视频问题不随时间改变，收尾时再问仍是同一原因。
-                        if matches!(end, FrlgEnd::Fault(_) | FrlgEnd::Video(_)) {
-                            assert_eq!(session.end(clean, now + 5000), end);
+                        for cancelled in [false, true] {
+                            let hooks = FrlgRunHooks {
+                                supervision: true,
+                                precalibration: None,
+                            };
+                            let mut session = hooks.session();
+                            session.observe(BEGIN, 0);
+                            if fail {
+                                assert!(!session.observe("FRLG_STAGE|FAIL|s|坏了|!", 1));
+                            }
+                            if video {
+                                session.video_lost("断开".into());
+                                session.video_lost("第二次".into());
+                            }
+                            let now = if timeout { 1000 } else { 999 };
+                            let end = session.end(clean, cancelled, now);
+                            // 先登记的原因胜出：FAIL（时刻 1）→ 视频（随后）→ 收尾时才发现的超时。
+                            // 玩家停止时不再补判收尾时刻的超时（FR-40）。
+                            let expected = if fail {
+                                FrlgEnd::Fault("坏了".into())
+                            } else if video {
+                                FrlgEnd::Video("断开".into())
+                            } else if timeout && !cancelled {
+                                FrlgEnd::Fault("阶段 s（d）超过 1000 ms 未推进".into())
+                            } else if clean {
+                                FrlgEnd::Completed
+                            } else {
+                                FrlgEnd::Stopped
+                            };
+                            assert_eq!(
+                                end, expected,
+                                "{fail} {timeout} {video} {clean} {cancelled}"
+                            );
+                            // 已登记的故障与视频问题不随时间改变，收尾时再问仍是同一原因。
+                            if matches!(end, FrlgEnd::Fault(_) | FrlgEnd::Video(_)) {
+                                assert_eq!(session.end(clean, cancelled, now + 5000), end);
+                            }
                         }
                     }
                 }
@@ -1710,6 +1720,35 @@ mod tests {
                 .find(|row| row.starts_with("VIRTUAL-EASYCON:"))
                 .unwrap();
             assert!(last.ends_with(NEUTRAL), "{command}: {last}");
+        }
+    }
+
+    /// FR-40：按住键时阶段故障停机，清理松键不被同一故障拦下：错误信息只有故障原因，
+    /// 不再拼入“释放失败”，按住的键确实松开（最后一帧是中立）。
+    #[test]
+    fn fault_while_holding_a_key_releases_it_without_a_release_error() {
+        const BEGIN: &str = "FRLG_STAGE|BEGIN|s|g|0|f|d|p|q|OR;x.IL:>=:90|!";
+        for (hold, release) in [("A DOWN", "A UP"), ("LS DOWN", "LS RESET")] {
+            let rig = Rig::new("fr40-hold", Some(None));
+            rig.start(
+                &format!(
+                    "PRINT {BEGIN}\n{hold}\nWAIT 30\nPRINT FRLG_STAGE|FAIL|s|快捷登记失败|!\n{release}\n"
+                ),
+                hooks(true),
+            )
+            .unwrap();
+            let state = rig.wait_idle();
+            assert_eq!(state["status"], "error", "{hold}: {state}");
+            let message = state["error"]["message"].as_str().unwrap();
+            assert!(message.ends_with("快捷登记失败"), "{hold}: {message}");
+            assert!(!message.contains("释放"), "{hold}: {message}");
+            let trail = rig.trail();
+            let last = trail
+                .iter()
+                .rev()
+                .find(|row| row.starts_with("VIRTUAL-EASYCON:"))
+                .unwrap();
+            assert!(last.ends_with(NEUTRAL), "{hold}: {trail:?}");
         }
     }
 
@@ -1988,7 +2027,7 @@ mod tests {
                 assert!(session.observe(line, 0));
             }
             assert!(session.observe(HIT, 1));
-            let end = session.end(true, 2);
+            let end = session.end(true, false, 2);
             session.finish(&rig.gateway, &end);
             let context = hooks.precalibration.as_ref().unwrap();
             let saved = store
@@ -2003,7 +2042,7 @@ mod tests {
         let mut session = hooks.session();
         session.observe(HIT, 0);
         session.observe(&HIT.replace("SEED_INDEX=-3", "SEED_INDEX=5"), 1);
-        let end = session.end(true, 2);
+        let end = session.end(true, false, 2);
         session.finish(&rig.gateway, &end);
         let context = hooks.precalibration.as_ref().unwrap();
         assert_eq!(store.read(&context.context, &context.scope).unwrap(), None);
