@@ -309,3 +309,75 @@ fn run_support_follows_the_target_and_clears_hidden_options() {
         (false, Some("路线说明"))
     );
 }
+
+fn golbat_summary() -> PlanSummary {
+    PlanSummary {
+        game: "fr_nx".into(),
+        method: "All Wild Methods".into(),
+        category: "Grass".into(),
+        location: "Cerulean Cave 1F".into(),
+        species_id: 42,
+        seed: "7422".into(),
+        advances: 25296,
+        seed_mode: 0,
+        can_start: true,
+        route_summary: String::new(),
+    }
+}
+
+/// FR-36：写进脚本的整数不能超出 32 位有符号范围（脚本按该范围解析，更大的值回绕成负数），
+/// 文字不能含换行等控制字符（否则会断开赋值、注入新语句）。用户参数与进阶参数共用这一检查。
+#[test]
+fn ecs_values_reject_wrapping_integers_and_control_characters() {
+    use frlg_automation::project::{EcsLiteral, ReverseExpansion};
+    // 属性：整数恰在 ±i32::MAX 处由接受变为拒绝。
+    for (n, ok) in [
+        (0i64, true),
+        (i64::from(i32::MAX), true),
+        (-i64::from(i32::MAX), true),
+        (i64::from(i32::MAX) + 1, false),
+        (3_000_000_000, false),
+        (5_000_000_000, false),
+        (i64::MIN, false),
+    ] {
+        assert_eq!(EcsLiteral::Int(n).check("x").is_ok(), ok, "{n}");
+    }
+    // 属性：任一控制字符都拒绝，普通文字（含引号与反斜杠，渲染时转义）接受。
+    for ch in ['\n', '\r', '\t', '\0', '\u{7f}', '\u{85}'] {
+        let text = format!("x{ch}$出闪录像 = 1");
+        assert!(EcsLiteral::Text(text).check("x").is_err(), "{ch:?}");
+    }
+    assert!(EcsLiteral::Text("尼比\"道馆\\".into()).check("x").is_ok());
+
+    // 评审反例 1：直接指定的野生地点带换行。
+    let mut summary = golbat_summary();
+    summary.location = "x\n$出闪录像 = 1".into();
+    let error = user_values(&summary, &RunOptions::default()).unwrap_err();
+    assert!(error.contains("控制字符"), "{error}");
+    // 评审反例 2：目标帧数与扩窗参数超过 i32::MAX，eligibility 与 run 都在这里拒绝。
+    let mut summary = golbat_summary();
+    summary.advances = 3_000_000_000;
+    assert!(
+        user_values(&summary, &RunOptions::default())
+            .unwrap_err()
+            .contains("整数范围")
+    );
+    let options = RunOptions {
+        reverse_expansion: Some(ReverseExpansion {
+            layers: 1,
+            seed_tolerances: [5_000_000_000, 1, 1],
+            frame_half_widths: [1, 1, 1],
+        }),
+        ..RunOptions::default()
+    };
+    assert!(
+        advanced_values(&golbat_summary(), &options)
+            .unwrap_err()
+            .contains("整数范围")
+    );
+    let options = RunOptions {
+        togepi_seed_reverse_frame_half_width: Some(i64::from(i32::MAX) + 1),
+        ..RunOptions::default()
+    };
+    assert!(advanced_values(&golbat_summary(), &options).is_err());
+}

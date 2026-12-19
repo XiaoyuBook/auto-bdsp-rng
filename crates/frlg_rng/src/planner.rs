@@ -31,7 +31,7 @@ pub const SUPPORTED_GAMES: [&str; 8] = [
 /// 自动搜索请求。数值字段保留原版允许的整数范围，由 [`PlanRequest::validate`] 检查。
 /// JSON 字段为驼峰命名，缺省项取 [`PlanRequest::default`]。
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct PlanRequest {
     pub game: String,
     pub tid: i64,
@@ -357,18 +357,16 @@ impl PlanRequest {
     /// 与目标无关的格式与范围检查（TID/SID、帧数、候选数、Seed 模式、个体值向量），
     /// 是 [`Self::validate`] 的一部分，供保存尚未选定目标的搜索条件时使用。
     pub fn validate_basic(&self) -> Result<(), PlanError> {
+        self.check_game()?;
         self.check_ids()?;
-        self.check_ranges()
+        self.check_ranges()?;
+        self.check_filters()?;
+        self.check_direct(self.direct_mode)
     }
 
     /// 原版 `AutoSearchRequest.validate()`：逐项检查，返回第一处错误。
     pub fn validate(&self) -> Result<(), PlanError> {
-        if !SUPPORTED_GAMES.contains(&self.game.as_str()) {
-            return Err(value_error(format!(
-                "首版只支持火红/叶绿 Switch 1/2，当前游戏为 {}",
-                python_repr(&self.game)
-            )));
-        }
+        self.check_game()?;
         self.check_ids()?;
         if self.game.contains("_jpn_") {
             if self.method != "Static 1"
@@ -390,57 +388,9 @@ impl PlanRequest {
         if !(1..=386).contains(&species) {
             return Err(value_error("全国图鉴编号必须在 1-386 之间"));
         }
-        let methods = [
-            "Static",
-            "Static 1",
-            "Static 2",
-            "Static 4",
-            "Wild",
-            "Wild 1",
-            "Wild 2",
-            "Wild 4",
-            "All Wild Methods",
-        ];
-        if !methods.contains(&self.method.as_str()) {
-            return Err(value_error(format!(
-                "不支持的 Ten Lines 方法: {}",
-                self.method
-            )));
-        }
-        if self.shiny != "Any" && !SHININESS.contains(&self.shiny.as_str()) {
-            return Err(value_error(format!("不支持的闪光筛选: {}", self.shiny)));
-        }
-        if self.nature != "Any" && !NATURES.contains(&self.nature.as_str()) {
-            return Err(value_error(format!("不支持的性格筛选: {}", self.nature)));
-        }
-        if !["Any", "M", "F", "-"].contains(&self.gender.as_str()) {
-            return Err(value_error(format!("不支持的性别筛选: {}", self.gender)));
-        }
-        if self.hidden_type != "Any" && !TYPES.contains(&self.hidden_type.as_str()) {
-            return Err(value_error(format!(
-                "不支持的隐藏属性筛选: {}",
-                self.hidden_type
-            )));
-        }
+        self.check_filters()?;
         if self.direct_mode {
-            let upper = self
-                .direct_seed
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .to_uppercase();
-            let raw = upper.strip_prefix("0X").unwrap_or(&upper);
-            if raw.is_empty() || raw.chars().count() > 8 || !raw.is_ascii() {
-                return Err(value_error("指定 Seed 必须是十六进制数"));
-            }
-            let value =
-                python_int(raw, 16).ok_or_else(|| value_error("指定 Seed 必须是十六进制数"))?;
-            if !(0..=0xFFFF).contains(&value) {
-                return Err(value_error("指定 Seed 必须在 0000-FFFF 范围内"));
-            }
-            if self.direct_advances.is_none_or(|advances| advances < 0) {
-                return Err(value_error("指定消耗帧必须为非负整数"));
-            }
+            self.check_direct(true)?;
         }
         let wild = self.method.contains("Wild");
         if wild && self.location.is_empty() {
@@ -485,6 +435,100 @@ impl PlanRequest {
                 "2.0 不支持该版本的静态组合: {} / {}",
                 self.category, self.pokemon
             )));
+        }
+        // 以下两项原版没有检查（FR-38）：直接指定的野生方案不经遭遇表，地点和方式会原样写进脚本；
+        // 特性名不属于该物种时，搜索在枚举目标时才报错。
+        if wild && self.direct_mode {
+            let species = species as u16;
+            if !data::encounter_species(&self.location, &self.category, &self.game)
+                .contains(&species)
+            {
+                return Err(value_error(format!(
+                    "野生遭遇不存在：{} / {} 没有 {}",
+                    self.location, self.category, self.pokemon
+                )));
+            }
+        }
+        crate::target::resolve_ability(&self.ability, species as u16)
+            .map_err(|error| value_error(error.to_string()))?;
+        Ok(())
+    }
+
+    fn check_game(&self) -> Result<(), PlanError> {
+        if !SUPPORTED_GAMES.contains(&self.game.as_str()) {
+            return Err(value_error(format!(
+                "首版只支持火红/叶绿 Switch 1/2，当前游戏为 {}",
+                python_repr(&self.game)
+            )));
+        }
+        Ok(())
+    }
+
+    /// 方法与各项筛选只能取原版的固定文字。
+    fn check_filters(&self) -> Result<(), PlanError> {
+        let methods = [
+            "Static",
+            "Static 1",
+            "Static 2",
+            "Static 4",
+            "Wild",
+            "Wild 1",
+            "Wild 2",
+            "Wild 4",
+            "All Wild Methods",
+        ];
+        if !methods.contains(&self.method.as_str()) {
+            return Err(value_error(format!(
+                "不支持的 Ten Lines 方法: {}",
+                self.method
+            )));
+        }
+        if self.shiny != "Any" && !SHININESS.contains(&self.shiny.as_str()) {
+            return Err(value_error(format!("不支持的闪光筛选: {}", self.shiny)));
+        }
+        if self.nature != "Any" && !NATURES.contains(&self.nature.as_str()) {
+            return Err(value_error(format!("不支持的性格筛选: {}", self.nature)));
+        }
+        if !["Any", "M", "F", "-"].contains(&self.gender.as_str()) {
+            return Err(value_error(format!("不支持的性别筛选: {}", self.gender)));
+        }
+        if self.hidden_type != "Any" && !TYPES.contains(&self.hidden_type.as_str()) {
+            return Err(value_error(format!(
+                "不支持的隐藏属性筛选: {}",
+                self.hidden_type
+            )));
+        }
+        Ok(())
+    }
+
+    /// 指定 Seed 与帧数。`required` 为假时只检查已填写的值（保存尚未启用的指定模式）。
+    fn check_direct(&self, required: bool) -> Result<(), PlanError> {
+        if required
+            || self
+                .direct_seed
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            let upper = self
+                .direct_seed
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_uppercase();
+            let raw = upper.strip_prefix("0X").unwrap_or(&upper);
+            if raw.is_empty() || raw.chars().count() > 8 || !raw.is_ascii() {
+                return Err(value_error("指定 Seed 必须是十六进制数"));
+            }
+            let value =
+                python_int(raw, 16).ok_or_else(|| value_error("指定 Seed 必须是十六进制数"))?;
+            if !(0..=0xFFFF).contains(&value) {
+                return Err(value_error("指定 Seed 必须在 0000-FFFF 范围内"));
+            }
+        }
+        if (required || self.direct_advances.is_some())
+            && self.direct_advances.is_none_or(|advances| advances < 0)
+        {
+            return Err(value_error("指定消耗帧必须为非负整数"));
         }
         Ok(())
     }

@@ -159,7 +159,7 @@ pub fn resolve_ability(ability: &str, species: u16) -> Result<Option<u8>, Target
     let matching: Vec<u8> = (0..2u8)
         .filter(|&slot| {
             data::ability_name(abilities[usize::from(slot)]).to_lowercase()
-                == ability.to_lowercase()
+                == trimmed.to_lowercase()
         })
         .collect();
     match matching.as_slice() {

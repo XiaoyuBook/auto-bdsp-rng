@@ -42,7 +42,7 @@ impl Entry {
 
 /// 反查扩窗：层数与三层的 Seed 容差、帧半宽。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReverseExpansion {
     pub layers: i64,
     pub seed_tolerances: [i64; 3],
@@ -52,7 +52,7 @@ pub struct ReverseExpansion {
 /// 运行选项（原版 `EasyCon118Options` 中静态／野生入口用到的部分）。
 /// JSON 字段为驼峰命名，缺省项取 [`RunOptions::default`]。
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct RunOptions {
     /// 1 = Switch，2 = Switch 2；`None` 按游戏版本名推断。
     pub nx_model: Option<i64>,
@@ -208,7 +208,8 @@ impl RunOptions {
             return Err("当前存档开启神秘礼物，生成计划的有效帧奇偶必须为方案 1".into());
         }
         reverse_expansion_values(self)?;
-        if self.item_rng_mode && !(1..=5).contains(&self.party_empty_slots) {
+        // 关闭道具乱数时该值不写进脚本，但保存后会在重新开启时生效，所以同样检查（FR-38）。
+        if !(1..=5).contains(&self.party_empty_slots) {
             return Err("队伍空位数量必须在 1-5 之间".into());
         }
         Ok(())
@@ -239,6 +240,21 @@ pub enum EcsLiteral {
 }
 
 impl EcsLiteral {
+    /// 能否原样写进 ECS 的一行赋值（FR-36）：整数须在脚本整数范围内（运行时按 32 位有符号数解析，
+    /// 更大的值会回绕成负数），字符串不能含换行等控制字符（否则会断开赋值、注入新语句）。
+    pub fn check(&self, name: &str) -> Result<(), String> {
+        match self {
+            Self::Int(n) if n.unsigned_abs() > i32::MAX as u64 => Err(format!(
+                "参数 ${name} 的值 {n} 超出脚本整数范围（绝对值不超过 {}）",
+                i32::MAX
+            )),
+            Self::Text(text) if text.chars().any(char::is_control) => {
+                Err(format!("参数 ${name} 的文字含换行或其他控制字符"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// 原版 `_ecs_literal`：字符串加双引号并转义反斜杠和双引号。
     pub fn render(&self) -> String {
         match self {
@@ -386,7 +402,7 @@ pub fn user_values(plan: &PlanSummary, options: &RunOptions) -> Result<Values, S
     } else {
         i64::from(plan.seed_mode)
     };
-    Ok(vec![
+    checked(vec![
         ("游戏版本文本", text(game_text(&plan.game)?)),
         ("Seed模式", int(seed_mode)),
         ("NX机型", int(nx_model)),
@@ -424,6 +440,14 @@ pub fn user_values(plan: &PlanSummary, options: &RunOptions) -> Result<Values, S
     ])
 }
 
+/// 写进脚本前逐项复核（FR-36）：生成、`frlg.eligibility` 与清单都经过这里，结论一致。
+fn checked(values: Values) -> Result<Values, String> {
+    for (name, value) in &values {
+        value.check(name)?;
+    }
+    Ok(values)
+}
+
 /// 进阶设置区的参数：反查扩窗、出闪录像与非目标闪光停止。
 pub fn advanced_values(plan: &PlanSummary, options: &RunOptions) -> Result<Values, String> {
     let mut values = reverse_expansion_values(options)?;
@@ -432,7 +456,7 @@ pub fn advanced_values(plan: &PlanSummary, options: &RunOptions) -> Result<Value
         "非目标闪光停止",
         int(plan.is_wild() && options.stop_on_non_target_shiny),
     ));
-    Ok(values)
+    checked(values)
 }
 
 const ADVANCED_MARKER: &str = "# ============================进阶设置";
@@ -452,6 +476,7 @@ fn replace_assignment(
         regex::escape(name)
     ))
     .expect("变量名已转义");
+    literal.check(name)?;
     let count = pattern.find_iter(text).count();
     if count == 0 && optional {
         return Ok(text.to_owned());

@@ -1088,3 +1088,139 @@ fn plans_report_run_support_and_hidden_options_never_reach_the_script() {
     }
     core.shutdown_drain().unwrap();
 }
+
+/// FR-38：界面提交的设置与 `frlg.*` 命令统一校验未知键（含嵌套）、纯文字枚举、具名对象与取值范围；
+/// 空设置局部保存搜索条件时以界面缺省的最小帧 3000 为底；原件里新版本写入的嵌套扩展字段可读且保留。
+#[test]
+fn settings_and_commands_validate_nested_keys_enums_and_ranges() {
+    let dir = Temp::new();
+    let core = CoreGateway::new(GatewayOptions::new(&dir.0, dir.0.join("scripts"))).unwrap();
+    let path = dir.0.join("frlg").join("settings.json");
+
+    // 空设置只提交 TID：最小帧取界面缺省 3000，而不是 API 缺省 0。
+    request(
+        &core,
+        "frlg.saveSettings",
+        json!({"settings": {"request": {"tid": 1}}}),
+    );
+    assert_eq!(
+        request(&core, "frlg.settings", json!({}))["request"]["minAdvances"],
+        3000
+    );
+
+    let before = fs::read(&path).unwrap();
+    for patch in [
+        json!({"options": {"reverseExpansion": {"layers": 1, "seedTolerances": [1, 2, 3], "frameHalfWidths": [1, 2, 3], "extra": 1}}}),
+        json!({"request": {"game": "ruby"}}),
+        json!({"request": {"method": "Fishing"}}),
+        json!({"request": {"shiny": "Rainbow"}}),
+        json!({"request": {"nature": "Brave!"}}),
+        json!({"request": {"gender": "X"}}),
+        json!({"request": {"hiddenType": "Sound"}}),
+        json!({"request": {"directSeed": "GGGG"}}),
+        json!({"request": {"directSeed": "10000"}}),
+        json!({"request": {"directAdvances": -1}}),
+        json!({"request": {"directMode": true}}),
+        json!({"request": {"maxIvCombinations": 25_000_001}}),
+        json!({"options": {"partyEmptySlots": 9}}),
+        json!({"options": {"japaneseStarter": true}}),
+    ] {
+        assert_eq!(
+            error_code(&core, "frlg.saveSettings", json!({"settings": patch})),
+            "INVALID_PAYLOAD",
+            "{patch}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before, "{patch}");
+    }
+
+    // 原件里本版不认识的嵌套字段：读取不报错，保存其他子字段时原样保留（CFG.4）。
+    let mut original: Value = serde_json::from_slice(&before).unwrap();
+    original["options"] = json!({
+        "falseSwipe": false,
+        "future": {"x": 1},
+        "reverseExpansion": {"layers": 1, "seedTolerances": [1, 2, 3], "frameHalfWidths": [4, 5, 6], "future": true},
+    });
+    original["request"]["future"] = json!("v2");
+    fs::write(&path, original.to_string()).unwrap();
+    let read = request(&core, "frlg.settings", json!({}));
+    assert_eq!(read["options"]["future"], json!({"x": 1}));
+    request(
+        &core,
+        "frlg.saveSettings",
+        json!({"settings": {"options": {"falseSwipe": true}, "request": {"tid": 2}}}),
+    );
+    let saved = request(&core, "frlg.settings", json!({}));
+    assert_eq!(saved["options"]["falseSwipe"], true);
+    assert_eq!(saved["options"]["future"], json!({"x": 1}));
+    assert_eq!(saved["options"]["reverseExpansion"]["future"], true);
+    assert_eq!(
+        saved["options"]["reverseExpansion"]["frameHalfWidths"],
+        json!([4, 5, 6])
+    );
+    assert_eq!(saved["request"]["future"], "v2");
+    assert_eq!(saved["request"]["tid"], 2);
+
+    // 命令：外部标记枚举、按位置写的结构体、子对象未知键都拒绝。
+    let mut golbat = golbat();
+    golbat["directMode"] = json!(true);
+    golbat["directSeed"] = json!("7422");
+    golbat["directAdvances"] = json!(25296);
+    let command = |patch: Value| {
+        let mut command = json!({"packageDir": dir.0.join("无包").to_string_lossy(), "entry": "formal", "request": golbat.clone(), "options": {}});
+        for (key, value) in patch.as_object().unwrap() {
+            command[key] = value.clone();
+        }
+        command
+    };
+    for name in ["frlg.eligibility", "frlg.run"] {
+        for patch in [
+            json!({"entry": {"timeline": null}}),
+            json!({"request": ["fr_nx", 0, 38448]}),
+            json!({"options": [false, true]}),
+            json!({"options": {"reverseExpansion": [1, [1, 2, 3], [1, 2, 3]]}}),
+            json!({"options": {"reverseExpansion": {"layers": 1, "seedTolerances": [1, 2, 3], "frameHalfWidths": [1, 2, 3], "x": 0}}}),
+            json!({"options": {"unknownOption": 1}}),
+        ] {
+            assert_eq!(
+                error_code(&core, name, command(patch.clone())),
+                "INVALID_PAYLOAD",
+                "{name} {patch}"
+            );
+        }
+    }
+    let mut extra = golbat.clone();
+    extra["unknownKey"] = json!(1);
+    assert_eq!(
+        error_code(&core, "frlg.plan", json!({"request": extra})),
+        "INVALID_PAYLOAD"
+    );
+    assert_eq!(
+        error_code(&core, "frlg.plan", json!({"request": ["fr_nx"]})),
+        "INVALID_PAYLOAD"
+    );
+
+    // validate()：特性名不属于该物种、直接指定的野生遭遇不存在，都在规划时拒绝，不会写进脚本。
+    let mut wrong = golbat.clone();
+    wrong["ability"] = json!("Levitate");
+    assert_eq!(
+        error_code(&core, "frlg.plan", json!({"request": wrong})),
+        "INVALID_REQUEST"
+    );
+    let mut ability = golbat.clone();
+    ability["ability"] = json!(" Inner Focus ");
+    request(&core, "frlg.plan", json!({"request": ability}));
+    for (location, category) in [
+        ("x\n$出闪录像 = 1", "Grass"),
+        ("Cerulean Cave 1F", "Surfing"),
+        ("Pallet Town", "Grass"),
+    ] {
+        let mut wild = golbat.clone();
+        wild["location"] = json!(location);
+        wild["category"] = json!(category);
+        assert_eq!(
+            error_code(&core, "frlg.plan", json!({"request": wild})),
+            "INVALID_REQUEST",
+            "{location} {category}"
+        );
+    }
+}

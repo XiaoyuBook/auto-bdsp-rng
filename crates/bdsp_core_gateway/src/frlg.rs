@@ -652,12 +652,78 @@ struct SettingsCommand {
 /// 设置文件中由本应用解释的字段。其他字段原样保留（CFG.4）。
 const SETTINGS_FIELDS: [&str; 5] = ["packageDir", "request", "options", "entry", "supervision"];
 
+/// 界面的最小帧数缺省值（原版 GUI/CLI 显式使用的 3000，见 FR-04）。设置里还没有搜索条件时，
+/// 局部保存以它为底，而不是 API 缺省的 0。
+const GUI_MIN_ADVANCES: i64 = 3000;
+
+/// 设置值的来源：界面提交的补丁必须完全符合当前契约；磁盘原件可能由更新的版本写入，
+/// 其中本版不认识的嵌套字段原样保留、不参与校验（CFG.4）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Client,
+    Disk,
+}
+
+/// `request` / `options` 的字段模板：顶层与嵌套对象的已知键。
+fn template(name: &str) -> Value {
+    match name {
+        "request" => serde_json::to_value(PlanRequest::default()).expect("可序列化"),
+        _ => serde_json::to_value(RunOptions {
+            reverse_expansion: Some(frlg_automation::project::ReverseExpansion {
+                layers: 0,
+                seed_tolerances: [0; 3],
+                frame_half_widths: [0; 3],
+            }),
+            ..RunOptions::default()
+        })
+        .expect("可序列化"),
+    }
+}
+
+/// 模板没有的一个键：顶层键、嵌套键（顶层时为 `None`）与原值。
+type Unknown = (String, Option<String>, Value);
+
+/// 拆出模板没有的键（含嵌套对象里的），返回去掉它们后的对象与被拆出的部分。
+fn split_unknown(
+    fields: &Map<String, Value>,
+    template: &Value,
+) -> (Map<String, Value>, Vec<Unknown>) {
+    let mut known = Map::new();
+    let mut unknown = Vec::new();
+    for (key, value) in fields {
+        let Some(slot) = template.get(key) else {
+            unknown.push((key.clone(), None, value.clone()));
+            continue;
+        };
+        if let (Some(object), Some(_)) = (value.as_object(), slot.as_object()) {
+            let mut inner = Map::new();
+            for (k, v) in object {
+                if slot.get(k).is_some() {
+                    inner.insert(k.clone(), v.clone());
+                } else {
+                    unknown.push((key.clone(), Some(k.clone()), v.clone()));
+                }
+            }
+            known.insert(key.clone(), Value::Object(inner));
+        } else {
+            known.insert(key.clone(), value.clone());
+        }
+    }
+    (known, unknown)
+}
+
 /// 按字段名解析一项设置；类型不符、为 `null` 或超出范围时返回原因（CFG.3）。返回规范化后的值。
 ///
 /// `request`、`options` 是对象：先把请求里出现的字段并入 `base`（已保存的同名对象），
 /// 再整体校验合并结果，未提交的字段保持原值（FR-21）。校验与规划、生成共用
 /// （`PlanRequest::validate_basic`、`RunOptions::validate`）；嵌套对象只按字段名读取，枚举只收文字。
-fn settings_field(name: &str, value: &Value, base: Option<&Value>) -> Result<Value, String> {
+/// 界面提交的未知字段（含嵌套）一律拒绝；原件里本版不认识的字段保留（FR-38、CFG.4）。
+fn settings_field(
+    name: &str,
+    value: &Value,
+    base: Option<&Value>,
+    origin: Origin,
+) -> Result<Value, String> {
     fn merged(value: &Value, base: Option<&Value>) -> Result<Map<String, Value>, String> {
         let Some(patch) = value.as_object() else {
             return Err("应为对象".into());
@@ -667,17 +733,44 @@ fn settings_field(name: &str, value: &Value, base: Option<&Value>) -> Result<Val
         Ok(merged)
     }
     fn strict<T: serde::de::DeserializeOwned + serde::Serialize>(
+        name: &str,
+        value: &Value,
         fields: &Map<String, Value>,
+        origin: Origin,
     ) -> Result<(T, Value), String> {
-        let parsed: T =
-            serde_json::from_value(Value::Object(fields.clone())).map_err(|e| e.to_string())?;
-        let normalized = serde_json::to_value(&parsed).expect("可序列化");
-        // 未知字段说明前后端契约不一致，拒绝而不是静默丢弃。
-        if let Some(unknown) = fields
-            .keys()
-            .find(|key| normalized.get(key.as_str()).is_none())
+        let template = template(name);
+        // serde 允许按位置用数组表示结构体，这里要求嵌套结构按字段名写。
+        for (key, slot) in template.as_object().expect("模板是对象") {
+            if slot.is_object()
+                && let Some(nested) = fields.get(key)
+                && !(nested.is_null() || nested.is_object())
+            {
+                return Err(format!("{key} 应为对象或 null"));
+            }
+        }
+        if origin == Origin::Client
+            && let Some(patch) = value.as_object()
+            && let Some((key, nested, _)) = split_unknown(patch, &template).1.first()
         {
-            return Err(format!("未知字段 {unknown}"));
+            // 未知字段说明前后端契约不一致，拒绝而不是静默丢弃。
+            return Err(match nested {
+                Some(nested) => format!("未知字段 {key}.{nested}"),
+                None => format!("未知字段 {key}"),
+            });
+        }
+        let (known, unknown) = split_unknown(fields, &template);
+        let parsed: T = serde_json::from_value(Value::Object(known)).map_err(|e| e.to_string())?;
+        let mut normalized = serde_json::to_value(&parsed).expect("可序列化");
+        for (key, nested, value) in unknown {
+            match nested {
+                None => {
+                    normalized[key.as_str()] = value;
+                }
+                Some(nested) if normalized[key.as_str()].is_object() => {
+                    normalized[key.as_str()][nested.as_str()] = value;
+                }
+                Some(_) => {}
+            }
         }
         Ok((parsed, normalized))
     }
@@ -695,27 +788,54 @@ fn settings_field(name: &str, value: &Value, base: Option<&Value>) -> Result<Val
             Some("formal" | "timeline") => Ok(value.clone()),
             _ => Err("应为 formal 或 timeline".to_owned()),
         },
-        "request" => merged(value, base).and_then(|fields| {
-            let (request, normalized) = strict::<PlanRequest>(&fields)?;
-            request
-                .validate_basic()
-                .map_err(|error| error.to_string())?;
-            Ok(normalized)
-        }),
+        "request" => {
+            let gui = json!({"minAdvances": GUI_MIN_ADVANCES});
+            merged(value, base.or(Some(&gui))).and_then(|fields| {
+                let (request, normalized) = strict::<PlanRequest>(name, value, &fields, origin)?;
+                request
+                    .validate_basic()
+                    .map_err(|error| error.to_string())?;
+                Ok(normalized)
+            })
+        }
         "options" => merged(value, base).and_then(|fields| {
-            // serde 允许按位置用数组表示结构体，这里要求按字段名写。
-            if let Some(expansion) = fields.get("reverseExpansion")
-                && !(expansion.is_null() || expansion.is_object())
-            {
-                return Err("reverseExpansion 应为对象或 null".into());
-            }
-            let (options, normalized) = strict::<RunOptions>(&fields)?;
+            let (options, normalized) = strict::<RunOptions>(name, value, &fields, origin)?;
             options.validate()?;
+            // 日版御三家模式 10 尚未接入：保存后也无法运行，界面提交时不接受开启。
+            if origin == Origin::Client && options.japanese_starter {
+                return Err("日版御三家临时模式 10 尚未接入，不能开启".into());
+            }
             Ok(normalized)
         }),
         _ => unreachable!("只解析已知字段"),
     };
     result.map_err(|reason| format!("{name}：{reason}"))
+}
+
+/// `frlg.plan` / `frlg.eligibility` / `frlg.run` 的请求形状（FR-38）：serde 会接受按位置写的结构体
+/// 和 `{"timeline": null}` 式的枚举，这里先要求具名对象与纯文字枚举；未知键由结构体自身拒绝。
+fn check_command_shape(payload: &Value) -> Result<(), GatewayError> {
+    let invalid = |reason: &str| GatewayError::coded("INVALID_PAYLOAD", reason.to_owned());
+    if let Some(entry) = payload.get("entry")
+        && !matches!(entry.as_str(), Some("formal" | "timeline"))
+    {
+        return Err(invalid("entry 应为 formal 或 timeline"));
+    }
+    if payload.get("request").is_some_and(|v| !v.is_object()) {
+        return Err(invalid("request 应为对象"));
+    }
+    if let Some(options) = payload.get("options") {
+        if !options.is_object() {
+            return Err(invalid("options 应为对象"));
+        }
+        if options
+            .get("reverseExpansion")
+            .is_some_and(|v| !(v.is_null() || v.is_object()))
+        {
+            return Err(invalid("options.reverseExpansion 应为对象或 null"));
+        }
+    }
+    Ok(())
 }
 
 /// 自动搜索按启动等待最短选路线，之后才要求它能对应 2.0 的 Seed 模式 0–9（原版共有的行为，
@@ -776,6 +896,7 @@ impl CoreGateway {
                 Ok(check_package(Path::new(&request.package_dir)).to_json())
             }
             "frlg.plan" => {
+                check_command_shape(&payload)?;
                 let request: PlanCommand = decode(payload)?;
                 self.frlg_plan(&request.request)
             }
@@ -785,8 +906,14 @@ impl CoreGateway {
                 }
                 Ok(Value::Null)
             }
-            "frlg.eligibility" => self.frlg_eligibility(decode(payload)?),
-            "frlg.run" => self.frlg_run(decode(payload)?),
+            "frlg.eligibility" => {
+                check_command_shape(&payload)?;
+                self.frlg_eligibility(decode(payload)?)
+            }
+            "frlg.run" => {
+                check_command_shape(&payload)?;
+                self.frlg_run(decode(payload)?)
+            }
             _ => Err(Self::unknown(command)),
         }
     }
@@ -815,7 +942,7 @@ impl CoreGateway {
         };
         for name in SETTINGS_FIELDS {
             if let Some(value) = settings.get(name) {
-                settings_field(name, value, None).map_err(invalid)?;
+                settings_field(name, value, None, Origin::Disk).map_err(invalid)?;
             }
         }
         Ok(settings)
@@ -843,9 +970,9 @@ impl CoreGateway {
         // 对象字段按字段合并到原值后整体校验；任一项无效则整次不写（FR-21）。
         let mut normalized = Map::new();
         for (name, value) in &patch {
-            let value = settings_field(name, value, settings.get(name)).map_err(|reason| {
-                GatewayError::coded("INVALID_PAYLOAD", format!("设置无效：{reason}"))
-            })?;
+            let value = settings_field(name, value, settings.get(name), Origin::Client).map_err(
+                |reason| GatewayError::coded("INVALID_PAYLOAD", format!("设置无效：{reason}")),
+            )?;
             normalized.insert(name.clone(), value);
         }
         settings.extend(normalized);
