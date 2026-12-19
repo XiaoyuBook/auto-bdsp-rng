@@ -153,6 +153,10 @@ kbd { font: 11px var(--mono); padding: 0 5px; border: 1px solid var(--line-2); b
 .dock-row.connected .dock-s { color: var(--tx-1); }
 .dock-row.warn .dock-s { color: var(--warn); }
 .dock-row.bad .dock-s { color: var(--bad); }
+/* 一键连接上次设备：只在有设备未连接时出现，文字式按钮，不抢状态行的视觉。 */
+.dock-row.dock-quick { height: 28px; color: var(--sig-hi); font-size: 12.5px; }
+.dock-row.dock-quick:hover { color: var(--sig-hi); }
+.dock-row.dock-quick:disabled { color: var(--tx-3); cursor: default; background: transparent; }
 .pop.dock-pop { position: fixed; left: 10px; bottom: 104px; max-height: calc(100vh - 124px); overflow-y: auto; }
 .rail-foot { flex: none; display: flex; align-items: center; gap: 8px; min-height: 26px; padding: 6px 10px 0; font-size: 11px; color: var(--tx-3); }
 .rail-sample { position: relative; }
@@ -783,6 +787,11 @@ input.switch:disabled { opacity: 0.4; cursor: not-allowed; }
 .stage .ovl.tr { right: 8px; top: 8px; text-align: right; }
 /* 去掉视频画布上的 backdrop-filter 模糊，避免窗口缩放和视频帧合成时触发 GPU 回读。 */
 .stage .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 6px; background: var(--overlay-bg); border: 1px solid rgba(255, 255, 255, 0.08); pointer-events: auto; }
+/* 监看画面右上角的眼睛按钮：开关 Adv 与眼睛匹配标签。平时半透明，悬停或打开时才清晰。 */
+.stage .stage-eye { vertical-align: top; margin-left: 6px; width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; padding: 0; border-radius: 6px; border: 1px solid rgba(255, 255, 255, 0.08); background: var(--overlay-bg); color: var(--tx-2); cursor: pointer; pointer-events: auto; opacity: 0.55; transition: opacity var(--motion-fast) var(--ease), color var(--motion-fast) var(--ease); }
+.stage:hover .stage-eye, .stage .stage-eye:focus-visible, .stage .stage-eye.on { opacity: 1; }
+.stage .stage-eye:hover { color: var(--tx-1); }
+.stage .stage-eye.on { color: var(--sig-hi); }
 .stage .no-video { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--tx-3); }
 
 /* 眼睛选取：直接复用右侧监视栏视频区域 */
