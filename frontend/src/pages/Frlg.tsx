@@ -38,7 +38,7 @@ const DEFAULT_REQUEST: FrlgPlanRequest = {
 const DEFAULT_OPTIONS: FrlgRunOptions = {
   paralysis: false, falseSwipe: false, continueCaptureAfterShiny: false, homeBufferAdaptiveThreshold: false,
   seedStartupScheme: 0, seedCalibrationScheme: 0, itemRngMode: false, partyEmptySlots: 1, debugLogOutput: 1,
-  frameParityScheme: 1, recordShinyVideo: false, stopOnNonTargetShiny: true, japaneseStarter: false,
+  frameParityScheme: 1, recordShinyVideo: false, stopOnNonTargetShiny: true, updatePrecalibration: false,
 };
 
 const isWild = (method: string) => method.includes('Wild');
@@ -380,7 +380,7 @@ export function FrlgPage() {
             <Switch label="非目标闪光时停止" checked={runOptions.stopOnNonTargetShiny ?? true} onChange={(stopOnNonTargetShiny) => opt({ stopOnNonTargetShiny })} />
             <Switch label="出闪自动录像" checked={!!runOptions.recordShinyVideo} onChange={(recordShinyVideo) => opt({ recordShinyVideo })} />
             <Switch label="HOME_BUFFER 低分自适应" hint="只接受连续稳定的唯一最高分，默认关闭。" checked={!!runOptions.homeBufferAdaptiveThreshold} onChange={(homeBufferAdaptiveThreshold) => opt({ homeBufferAdaptiveThreshold })} />
-            {japanese(request.game) && request.category === 'Starter' && <Switch label="日版御三家" checked={!!runOptions.japaneseStarter} onChange={(japaneseStarter) => opt({ japaneseStarter })} />}
+            <Switch label="命中后更新预校准" hint="只在完整命中目标后保存，按版本、机型、Seed 模式、启动方案、入口和流程分开记录。" checked={!!runOptions.updatePrecalibration} onChange={(updatePrecalibration) => opt({ updatePrecalibration })} />
             <Switch label="完整调试日志" checked={(runOptions.debugLogOutput ?? 1) === 1} onChange={(on) => opt({ debugLogOutput: on ? 1 : 0 })} />
             <Switch label="标签故障保护" hint="识图阶段超时或脚本报告失败时立即停止并归中，默认关闭。" checked={supervision} onChange={setSupervision} />
             <div className="row wrap">

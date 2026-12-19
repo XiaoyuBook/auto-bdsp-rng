@@ -18,7 +18,8 @@ use bdsp_actions::timing::frame_image;
 use ecs_runtime::{AdapterError, ScriptExternal, ScriptLocation, ScriptValue, compile_bundle};
 use frlg_automation::{
     package::{inspect_package, load_bundle},
-    project::{Entry, PlanSummary, RunOptions, write_project},
+    precalibration::{Context, MARKER_PREFIX as PRECALIBRATION_PREFIX, Store},
+    project::{Entry, PlanSummary, RunOptions, write_project_with},
     supervisor::StageSupervisor,
 };
 use frlg_rng::{
@@ -55,11 +56,71 @@ pub(crate) struct FrlgState {
 /// 运行火红叶绿工程时的附加能力。
 pub(crate) struct FrlgRunHooks {
     supervision: bool,
+    /// 开启“命中后更新预校准”时的记录文件与本次上下文。
+    precalibration: Option<(Store, Context)>,
 }
 
 impl FrlgRunHooks {
-    pub(crate) fn supervisor(&self) -> StageSupervisor {
-        StageSupervisor::new(self.supervision)
+    pub(crate) fn session(&self) -> FrlgSession {
+        FrlgSession {
+            supervisor: StageSupervisor::new(self.supervision),
+            precalibration: self.precalibration.clone(),
+            marker: None,
+        }
+    }
+}
+
+/// 一次运行中观察到的脚本输出：阶段监督与预校准命中标记。
+pub(crate) struct FrlgSession {
+    supervisor: StageSupervisor,
+    precalibration: Option<(Store, Context)>,
+    marker: Option<String>,
+}
+
+impl FrlgSession {
+    pub(crate) fn observe(&mut self, message: &str, now_ms: u64) {
+        self.supervisor.observe(message, now_ms);
+        if self.precalibration.is_some()
+            && self.marker.is_none()
+            && message.contains(PRECALIBRATION_PREFIX)
+        {
+            self.marker = Some(message.to_owned());
+        }
+    }
+
+    pub(crate) fn check(&mut self, now_ms: u64) -> Option<String> {
+        self.supervisor.check(now_ms)
+    }
+
+    /// 运行结束后的收尾。与原版一样，只有脚本正常跑完才保存预校准。
+    pub(crate) fn finish(self, gateway: &CoreGateway, completed: bool) {
+        let Some((store, context)) = self.precalibration else {
+            return;
+        };
+        if !completed {
+            return;
+        }
+        let (level, text) = match self.marker {
+            None => (
+                LogLevel::Info,
+                "没有完整命中记录，预校准未更新。".to_owned(),
+            ),
+            Some(marker) => match store.update_from_output(&context, &marker) {
+                Ok(Some(_)) => (LogLevel::Info, "预校准已更新。".to_owned()),
+                Ok(None) => (
+                    LogLevel::Info,
+                    "没有完整命中记录，预校准未更新。".to_owned(),
+                ),
+                Err(reason) => (
+                    LogLevel::Warn,
+                    format!("预校准更新失败，原记录保留：{reason}"),
+                ),
+            },
+        };
+        gateway
+            .logs
+            .publish(LogMessage::new(crate::wall_ms(), level, "frlg", text));
+        gateway.sync_logs();
     }
 }
 
@@ -317,15 +378,29 @@ impl CoreGateway {
             ));
         }
         let plan_json = plan.to_json().map_err(plan_error)?;
+        let precalibration = if command.options.update_precalibration {
+            let context = Context::for_run(&summary, &command.options, command.entry)
+                .map_err(|reason| GatewayError::coded("INVALID_REQUEST", reason))?;
+            let store = Store::new(self.frlg_dir().join("precalibration.json"));
+            let loaded = store
+                .read(&context)
+                .map_err(|reason| GatewayError::coded("PRECALIBRATION_INVALID", reason))?;
+            Some((store, context, loaded))
+        } else {
+            None
+        };
         let runs = self.frlg_dir().join("runs");
         let out = runs.join(crate::wall_ms().to_string());
-        let project = write_project(
+        let project = write_project_with(
             &package,
             &out,
             command.entry,
             &summary,
             &command.options,
             plan_json.clone(),
+            precalibration
+                .as_ref()
+                .map(|(_, context, loaded)| (context, loaded.as_ref())),
         )
         .map_err(|reason| GatewayError::coded("PROJECT_FAILED", reason))?;
         prune_runs(&runs, KEPT_RUNS);
@@ -360,6 +435,7 @@ impl CoreGateway {
             program,
             Some(FrlgRunHooks {
                 supervision: command.supervision,
+                precalibration: precalibration.map(|(store, context, _)| (store, context)),
             }),
         )?;
         Ok(json!({
@@ -445,4 +521,48 @@ fn frlg_options() -> Value {
             {"id": "timeline", "file": Entry::Timeline.file_name()},
         ],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GatewayOptions;
+    use frlg_automation::{precalibration::Kind, project::Entry};
+
+    #[test]
+    fn completed_run_saves_the_hit_marker_into_the_precalibration_store() {
+        let dir = std::env::temp_dir().join(format!("frlg-session-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        let gateway = CoreGateway::new(GatewayOptions::new(&dir, dir.join("scripts"))).unwrap();
+        let context = Context {
+            game: "fr",
+            nx_model: 1,
+            seed_mode: 0,
+            entry: Entry::Formal,
+            kind: Kind::Wild,
+            seed_startup_scheme: 0,
+        };
+        let store = Store::new(dir.join("precalibration.json"));
+        let hooks = FrlgRunHooks {
+            supervision: false,
+            precalibration: Some((store.clone(), context.clone())),
+        };
+        let marker = "PRECALIBRATION_UPDATE|V=1|GAME=FR|NX=1|MODE=0|STARTUP=0|ENTRY=FORMAL|KIND=WILD|SEED_INDEX=-3|FRAME_PRE=12|FRAME_ENABLED=1";
+
+        // 中途停止的运行不保存，即使已经输出过标记。
+        let mut stopped = hooks.session();
+        stopped.observe(marker, 0);
+        stopped.finish(&gateway, false);
+        assert_eq!(store.read(&context).unwrap(), None);
+
+        let mut session = hooks.session();
+        session.observe("已命中目标，脚本停止", 0);
+        session.observe(marker, 1);
+        session.finish(&gateway, true);
+        let saved = store.read(&context).unwrap().unwrap();
+        assert_eq!((saved.seed_ns1, saved.frame_ns1), (Some(-3), Some(12)));
+        gateway.shutdown_drain().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -349,7 +349,8 @@ impl CoreGateway {
         };
         let hot_edit = frlg.is_none();
         let budget = frlg.as_ref().map_or(1, |_| crate::frlg::POLL_BUDGET);
-        let supervisor = std::cell::RefCell::new(frlg.as_ref().map(|hooks| hooks.supervisor()));
+        let supervisor = std::cell::RefCell::new(frlg.as_ref().map(|hooks| hooks.session()));
+        let mut completed = false;
         let mut builtins = frlg.as_ref().map(|_| {
             crate::frlg::FrlgBuiltins::new(
                 self.frames.as_ref(),
@@ -449,12 +450,19 @@ impl CoreGateway {
                 Ok(ScriptProgress::Runnable) => continue,
                 Ok(ScriptProgress::Waiting(ms)) => u64::from(ms.clamp(1, 25)),
                 Ok(ScriptProgress::Paused) => 25,
-                Ok(ScriptProgress::Finished) | Err(_) => break,
+                Ok(ScriptProgress::Finished) => {
+                    completed = !cancel.is_cancelled() && runtime.state().error.is_none();
+                    break;
+                }
+                Err(_) => break,
             };
             pending = commands.recv_timeout(Duration::from_millis(delay)).ok();
         }
         let state = runtime.state();
         drop(runtime);
+        if let Some(session) = supervisor.into_inner() {
+            session.finish(self, completed);
+        }
         let mut session = self.script.0.lock().unwrap();
         session.active = None;
         session.runtime = state;

@@ -10,6 +10,8 @@ use std::{
 };
 
 use frlg_rng::{data, planner::PlanResult};
+
+use crate::precalibration::{Context, Record, apply_runtime_text};
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -464,10 +466,30 @@ pub fn write_project(
     options: &RunOptions,
     plan_json: Value,
 ) -> Result<Project, String> {
+    write_project_with(package_dir, out_dir, entry, plan, options, plan_json, None)
+}
+
+/// 同 [`write_project`]，`precalibration` 为开启“命中后更新预校准”时的上下文与已存记录。
+pub fn write_project_with(
+    package_dir: &Path,
+    out_dir: &Path,
+    entry: Entry,
+    plan: &PlanSummary,
+    options: &RunOptions,
+    plan_json: Value,
+    precalibration: Option<(&Context, Option<&Record>)>,
+) -> Result<Project, String> {
+    if options.japanese_starter {
+        return Err("日版御三家临时模式 10 尚未接入，请关闭该选项".into());
+    }
     let template_path = package_dir.join(entry.file_name());
     let template = fs::read_to_string(&template_path)
         .map_err(|e| format!("2.0 脚本包缺少所选入口 {}: {e}", template_path.display()))?;
-    let configured = configure_template(template.trim_start_matches('\u{feff}'), plan, options)?;
+    let mut configured =
+        configure_template(template.trim_start_matches('\u{feff}'), plan, options)?;
+    if let Some((context, loaded)) = precalibration {
+        configured = apply_runtime_text(&configured, context, loaded)?;
+    }
     fs::create_dir_all(out_dir).map_err(|e| format!("无法创建运行工程目录: {e}"))?;
     let main = out_dir.join("main.ecs");
     fs::write(&main, configured).map_err(|e| format!("无法写入 main.ecs: {e}"))?;
@@ -488,6 +510,14 @@ pub fn write_project(
         "plan": plan_json,
         "user_values": users.iter().map(|(k, v)| (k.to_string(), v.to_json())).collect::<serde_json::Map<_, _>>(),
         "advanced_values": advanced.iter().map(|(k, v)| (k.to_string(), v.to_json())).collect::<serde_json::Map<_, _>>(),
+        "precalibration": {
+            "enabled": precalibration.is_some(),
+            "context_key": precalibration.map(|(context, _)| context.key()),
+            "frame_enabled": precalibration.map(|(context, _)| context.frame_enabled()),
+            "loaded": precalibration.and_then(|(_, loaded)| loaded).map(|r| json!({
+                "seed_ns1": r.seed_ns1, "seed_ns2": r.seed_ns2, "frame_ns1": r.frame_ns1, "frame_ns2": r.frame_ns2,
+            })),
+        },
     });
     fs::write(
         out_dir.join("plan.json"),

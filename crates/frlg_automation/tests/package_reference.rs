@@ -124,3 +124,108 @@ fn generated_main_matches_original_generator() {
         let _ = std::fs::remove_dir_all(&out);
     }
 }
+
+/// 开启“命中后更新预校准”时，生成结果与原版 `write_configured_project` 读同一份记录后的输出相同。
+#[test]
+fn precalibration_matches_original_generator() {
+    use frlg_automation::precalibration::{Context, Store};
+    let Some(package) = package() else {
+        eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过预校准对拍");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("frlg-precal-ref-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let golbat = || {
+        request(
+            "fr_nx",
+            "All Wild Methods",
+            "Grass",
+            "Cerulean Cave 1F",
+            "Golbat",
+            "7422",
+            25296,
+            None,
+        )
+    };
+    type Case = (
+        PlanRequest,
+        RunOptions,
+        Entry,
+        &'static [(&'static str, i64)],
+        &'static str,
+    );
+    let cases: [Case; 4] = [
+        (
+            golbat(),
+            RunOptions::default(),
+            Entry::Formal,
+            &[("seed_ns1", -2), ("frame_ns1", 15), ("seed_ns2", 9)],
+            "48882d2e763030a7e73c16becebc301147c5cdd728e5b234c8dfc987ba595376",
+        ),
+        (
+            request(
+                "lg_nx2",
+                "Static 1",
+                "Starter",
+                "",
+                "Charmander",
+                "F493",
+                5000,
+                Some(0),
+            ),
+            RunOptions::default(),
+            Entry::Timeline,
+            &[("seed_ns2", 3), ("frame_ns2", -7)],
+            "c4da45568722766e8c7e7f6391a0df33498fcc249663e850e7d18c983aa46c70",
+        ),
+        (
+            request(
+                "fr_nx", "Static 1", "Legend", "", "Mewtwo", "7422", 20000, None,
+            ),
+            RunOptions {
+                seed_startup_scheme: 1,
+                ..RunOptions::default()
+            },
+            Entry::Formal,
+            // 正式版普通定点不沿用帧修正，只写 Seed。
+            &[("seed_ns1", 5), ("frame_ns1", 99)],
+            "997be56498270f6a528e87d457dad9a0bc623729841d73ad2cd172888fa682cf",
+        ),
+        (
+            golbat(),
+            RunOptions::default(),
+            Entry::Formal,
+            &[],
+            "c6f0996836681006f4019bb22c96e87b8901b464eecd91bfba72f45576423545",
+        ),
+    ];
+    for (index, (req, mut options, entry, values, expected)) in cases.into_iter().enumerate() {
+        options.update_precalibration = true;
+        let plan = search_best_plan(&req, &|| false).unwrap();
+        let summary = PlanSummary::from_plan(&plan).unwrap();
+        let context = Context::for_run(&summary, &options, entry).unwrap();
+        let store = Store::new(dir.join(format!("store-{index}.json")));
+        if !values.is_empty() {
+            store.update(&context, values).unwrap();
+        }
+        let loaded = store.read(&context).unwrap();
+        let out = dir.join(index.to_string());
+        let project = frlg_automation::project::write_project_with(
+            &package,
+            &out,
+            entry,
+            &summary,
+            &options,
+            json!({}),
+            Some((&context, loaded.as_ref())),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&project.main).unwrap();
+        let digest: String = Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(digest, expected, "预校准第 {index} 组");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

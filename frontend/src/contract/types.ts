@@ -904,8 +904,11 @@ export interface FrlgRunOptions {
   continueCaptureAfterShiny?: boolean;
   homeBufferAdaptiveThreshold?: boolean;
   seedStartupScheme?: number;
+  /** 日版御三家临时模式 10，尚未接入，后端拒绝开启。 */
   japaneseStarter?: boolean;
   seedCalibrationScheme?: number;
+  /** 命中后更新预校准，记录存于配置目录的 `frlg/precalibration.json`，格式同原版。 */
+  updatePrecalibration?: boolean;
   itemRngMode?: boolean;
   partyEmptySlots?: number;
   debugLogOutput?: number;
