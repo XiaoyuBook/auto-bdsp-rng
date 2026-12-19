@@ -13,7 +13,8 @@ use ecs_runtime::{
 use video_hub::{FrameHub, RawFrame, VideoError};
 use vision_ops::{
     image_label::{
-        ExtendedMode, LabelDialect, SearchMethod, match_image_label_in, score_text_label,
+        ExtendedMode, LabelDialect, SearchMethod, match_image_label_in, method_executable,
+        score_text_label,
     },
     ocr::{OcrConstraint, OcrEngine, OcrError, OcrPath},
     pixel::{ImageView, PixelError, Rect, RgbaImage, decode_image, image_has_alpha},
@@ -173,6 +174,56 @@ fn controller_error(error: ControllerError) -> AdapterError {
     adapter_error(code, error.to_string())
 }
 
+/// 标签在给定运行器版本、扩展模式与画面尺寸下能否执行（FR-23）。检查与运行时共用：
+/// 方法须有算子（见 [`method_executable`]），实际读取的区域须在画面内——图像方法读搜索范围，
+/// 方法 107 按目标矩形裁剪，目标还不能大于搜索范围。模板本身（Base64、透明通道、尺寸）另由调用方检查。
+pub fn check_label_executable(
+    label: &ImageLabel,
+    dialect: LabelDialect,
+    mode: ExtendedMode,
+    frame_width: u32,
+    frame_height: u32,
+) -> Result<(), String> {
+    let method = u16::try_from(label.search_method)
+        .ok()
+        .and_then(|method| SearchMethod::try_from(method).ok())
+        .ok_or_else(|| format!("未知标签方法 {}", label.search_method))?;
+    if !method_executable(method, mode, dialect) {
+        return Err(format!(
+            "方法 {} 在当前运行器中没有算子，只会得零分",
+            label.search_method
+        ));
+    }
+    let range = rect(
+        label.range_x,
+        label.range_y,
+        label.range_width,
+        label.range_height,
+    )
+    .map_err(|error| error.message)?;
+    if !range.fits(frame_width, frame_height) {
+        return Err(format!("搜索范围超出 {frame_width}×{frame_height} 画面"));
+    }
+    if method == SearchMethod::TesserDetect {
+        let target = rect(
+            label.target_x,
+            label.target_y,
+            label.target_width,
+            label.target_height,
+        )
+        .map_err(|error| error.message)?;
+        if target.width > range.width || target.height > range.height {
+            return Err("OCR 目标尺寸大于搜索范围".into());
+        }
+        if !target.fits(frame_width, frame_height) {
+            return Err(format!(
+                "OCR 目标区域超出 {frame_width}×{frame_height} 画面"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 按需从固定视频代数读取最新帧，计算 `.IL` 搜图及文字标签的脚本得分。
 /// 构造和配置阶段不读取帧。实际求值时读取一次，不缓存或跨代沿用原始帧。
 pub struct VisionLabelEvaluator<'a> {
@@ -228,6 +279,16 @@ impl<'a> VisionLabelEvaluator<'a> {
             .labels
             .get_key_value(name)
             .ok_or_else(|| adapter_error("LABEL_NOT_FOUND", "脚本包中没有该标签"))?;
+        // 伊机控 1.6.4a 脚本（火红叶绿）：恒为零分或无法裁剪的组合直接报错，与运行前检查一致。
+        // 经典编号的编辑器脚本保持原来的零分行为。
+        if self.dialect == LabelDialect::EasyCon164a {
+            let frame = self
+                .hub
+                .latest_meta(self.video_generation)
+                .map_err(video_error)?;
+            check_label_executable(label, self.dialect, self.mode, frame.width, frame.height)
+                .map_err(|reason| adapter_error("LABEL_INVALID", reason))?;
+        }
         let method = u16::try_from(label.search_method)
             .ok()
             .and_then(|method| SearchMethod::try_from(method).ok())
@@ -366,5 +427,86 @@ fn adapter_error(code: &str, message: impl Into<String>) -> AdapterError {
     AdapterError {
         code: code.into(),
         message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroUsize;
+    use video_hub::{LatestFrameHub, PixelFormat, PlaneLayout};
+
+    fn label(method: i32, target_x: i32) -> ImageLabel {
+        serde_json::from_value(serde_json::json!({
+            "name": "x", "searchMethod": method, "ImgBase64": "",
+            "RangeX": 100, "RangeY": 100, "RangeWidth": 200, "RangeHeight": 100,
+            "TargetX": target_x, "TargetY": 120, "TargetWidth": 50, "TargetHeight": 20,
+        }))
+        .unwrap()
+    }
+
+    /// FR-23 属性：检查结论与算子是否存在一致，覆盖全部编号、两种运行器版本与两种扩展模式；
+    /// 方法 107 另按目标矩形判断。
+    #[test]
+    fn executability_matches_the_operator_table() {
+        let modes = [
+            ExtendedMode::Compatible,
+            ExtendedMode::Enabled { random_seed: 7 },
+        ];
+        for number in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 107] {
+            let method = SearchMethod::try_from(number as u16).unwrap();
+            for dialect in [LabelDialect::Classic, LabelDialect::EasyCon164a] {
+                for mode in modes {
+                    let result =
+                        check_label_executable(&label(number, 120), dialect, mode, 1920, 1080);
+                    assert_eq!(
+                        result.is_ok(),
+                        method_executable(method, mode, dialect),
+                        "{number} {dialect:?} {mode:?}: {result:?}"
+                    );
+                }
+            }
+        }
+        // 方法 107：目标从 1919 起越出画面；目标大于搜索范围；未知编号。
+        let dialect = LabelDialect::EasyCon164a;
+        let mode = ExtendedMode::Compatible;
+        assert!(check_label_executable(&label(107, 1919), dialect, mode, 1920, 1080).is_err());
+        let mut wide = label(107, 120);
+        wide.target_width = 201;
+        assert!(check_label_executable(&wide, dialect, mode, 1920, 1080).is_err());
+        assert!(check_label_executable(&label(10, 120), dialect, mode, 1920, 1080).is_err());
+    }
+
+    /// 运行时与检查一致：伊机控 1.6.4a 下方法 6 报 `LABEL_INVALID`，经典编号仍为零分。
+    #[test]
+    fn easycon164a_evaluator_rejects_methods_without_an_operator() {
+        let hub = LatestFrameHub::new(NonZeroUsize::MIN);
+        hub.publish(Arc::new(RawFrame {
+            source_id: "t".into(),
+            frame_id: 1,
+            frame_seq: 1,
+            video_generation: hub.generation(),
+            captured_at_ms: 0,
+            width: 1920,
+            height: 1080,
+            pixel_format: PixelFormat::Rgba8,
+            planes: vec![PlaneLayout {
+                offset: 0,
+                stride: 1920 * 4,
+            }],
+            bytes: Arc::new(vec![0; 1920 * 1080 * 4]),
+        }))
+        .unwrap();
+        // 1×1 PNG 模板。
+        let mut entry = label(6, 120);
+        entry.image_base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==".into();
+        let labels = BTreeMap::from([("x".to_owned(), entry)]);
+        let mut classic = VisionLabelEvaluator::new(&hub, hub.generation(), &labels);
+        assert_eq!(classic.score("x").unwrap(), 0);
+        let mut frlg = VisionLabelEvaluator::new(&hub, hub.generation(), &labels)
+            .with_dialect(LabelDialect::EasyCon164a);
+        let error = frlg.score("x").unwrap_err();
+        assert_eq!(error.code, "LABEL_INVALID");
+        assert!(error.message.contains("没有算子"), "{}", error.message);
     }
 }

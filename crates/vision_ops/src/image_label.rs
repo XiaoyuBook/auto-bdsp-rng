@@ -159,6 +159,19 @@ pub fn match_image_label(
 }
 
 /// 按指定运行器版本计算标签。除方法 14 外与 [`match_image_label`] 相同。
+/// 该编号在给定扩展模式与运行器版本下是否有算子。没有算子时 [`match_image_label_in`] 恒给零分，
+/// 调用方可据此在运行前拒绝（FR-23）。方法 107 是文字标签，算子由 OCR 提供，这里视为可执行。
+pub fn method_executable(method: SearchMethod, mode: ExtendedMode, dialect: LabelDialect) -> bool {
+    use SearchMethod::*;
+    match method {
+        Reserved14 => dialect == LabelDialect::EasyCon164a,
+        StrictMatch | StrictMatchRandom | OpacityDiff | SimilarMatch | EdgeDetectCanny => {
+            mode != ExtendedMode::Compatible
+        }
+        _ => true,
+    }
+}
+
 pub fn match_image_label_in(
     frame: ImageView<'_>,
     range: Rect,
@@ -185,7 +198,7 @@ pub fn match_image_label_in(
         }
         return Ok(masked_sqdiff_normed(&frame.crop_rgba(range)?, template));
     }
-    if method == Reserved14 || (extended && mode == ExtendedMode::Compatible) {
+    if !method_executable(method, mode, dialect) {
         return Ok(NO_MATCH);
     }
     if template.width() > range.width || template.height() > range.height {

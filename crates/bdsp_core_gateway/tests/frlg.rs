@@ -533,6 +533,19 @@ fn installed_package_check_and_run_share_one_compatibility_rule() {
             label["RangeX"] = json!(1900);
             write_label(root, &label);
         }
+        "无算子方法" => {
+            // 方法 6 在运行时的兼容模式下恒为零分（FR-23）。
+            let mut label = read(masked);
+            label["searchMethod"] = json!(6);
+            write_label(root, &label);
+        }
+        "OCR目标越界" => {
+            // 方法 107 按目标矩形裁剪；搜索范围合法，目标从 1919 起越出画面。
+            let mut label = read(masked);
+            label["searchMethod"] = json!(107);
+            label["TargetX"] = json!(1919);
+            write_label(root, &label);
+        }
         "缺标签" => {
             fs::remove_file(root.join("ImgLabel").join(format!("{masked}.IL"))).unwrap();
         }
@@ -549,6 +562,8 @@ fn installed_package_check_and_run_share_one_compatibility_rule() {
     let cases = [
         ("缺透明通道", "模板缺少透明通道"),
         ("坐标越界", "超出 1920×1080"),
+        ("无算子方法", "方法 6 在当前运行器中没有算子"),
+        ("OCR目标越界", "OCR 目标"),
         ("缺标签", "缺少标签"),
         ("参数重复", "应出现 1 次"),
         ("文件数不符", "应为 33 个"),

@@ -395,24 +395,6 @@ impl PackageReport {
     }
 }
 
-/// 搜索范围必须落在 1920×1080 画面内（脚本包按这个尺寸编写坐标）。
-fn check_label_range(name: &str, label: &ecs_assets::ImageLabel) -> Result<(), String> {
-    let range = label.range_rect();
-    let fits = range.x >= 0
-        && range.y >= 0
-        && range.width > 0
-        && range.height > 0
-        && i64::from(range.x) + i64::from(range.width) <= i64::from(FRAME_WIDTH)
-        && i64::from(range.y) + i64::from(range.height) <= i64::from(FRAME_HEIGHT);
-    if fits {
-        Ok(())
-    } else {
-        Err(format!(
-            "标签 {name} 的搜索范围超出 {FRAME_WIDTH}×{FRAME_HEIGHT} 画面"
-        ))
-    }
-}
-
 /// 检查入口引用的一个标签能否在 1920×1080 画面上按伊机控 1.6.4a 规则匹配：
 /// 方法已知、范围在画面内、模板可解码且不大于范围、方法 14 的模板带透明通道。
 fn check_label(name: &str, label: &ecs_assets::ImageLabel) -> Result<(), String> {
@@ -423,11 +405,20 @@ fn check_label(name: &str, label: &ecs_assets::ImageLabel) -> Result<(), String>
     if known.is_none() {
         return Err(format!("标签 {name} 使用未知方法 {}", label.search_method));
     }
+    // 与运行时同一判定（FR-23）：按伊机控 1.6.4a 编号、运行时的兼容模式和 1920×1080 画面，
+    // 方法须有算子，实际读取的区域（图像方法为搜索范围，方法 107 为目标矩形）须在画面内。
+    bdsp_actions::script_bridge::check_label_executable(
+        label,
+        vision_ops::image_label::LabelDialect::EasyCon164a,
+        vision_ops::image_label::ExtendedMode::Compatible,
+        FRAME_WIDTH,
+        FRAME_HEIGHT,
+    )
+    .map_err(|reason| format!("标签 {name} 的{reason}"))?;
     if label.search_method == 107 {
-        // OCR 标签只校验区域，模板字段保存的是待匹配原文。
-        return check_label_range(name, label);
+        // OCR 标签的模板字段保存的是待匹配原文。
+        return Ok(());
     }
-    check_label_range(name, label)?;
     let range = label.range_rect();
     let encoded: String = label
         .image_base64
