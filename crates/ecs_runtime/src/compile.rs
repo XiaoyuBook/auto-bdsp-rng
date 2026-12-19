@@ -1253,6 +1253,13 @@ impl Unit<'_, '_> {
         if !valid_function_name(name) {
             return Err(self.err(loc, "无效函数名"));
         }
+        // 与内建函数或表达式关键字同名的函数永远调不到（调用先落到内建或运算符），定义时就拒绝（FR-43）。
+        if RESERVED_FUNCTION_NAMES
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(name))
+        {
+            return Err(self.err(loc, format!("函数名 {name} 与内建函数或关键字同名")));
+        }
         let mut tail = header[split..].trim();
         let mut parameters = Vec::new();
         if let Some(raw) = tail.strip_prefix('(') {
@@ -1720,6 +1727,12 @@ fn split_keyword<'a>(text: &'a str, keyword: &str) -> Option<(&'a str, &'a str)>
     }
     None
 }
+
+/// 调用时优先于用户函数解析的名字：内建函数与表达式里的关键字。
+const RESERVED_FUNCTION_NAMES: &[&str] = &[
+    "WAIT", "PRINT", "RAND", "TIME", "ALERT", "LEN", "AMIIBO", "APPEND", "BEEP", "OCR", "IN",
+    "AND", "OR", "NOT", "TRUE", "FALSE",
+];
 
 fn valid_function_name(name: &str) -> bool {
     name.chars().next().is_some_and(char::is_alphabetic) && name.chars().all(expr::name_char)

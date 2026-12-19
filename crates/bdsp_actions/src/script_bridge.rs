@@ -17,7 +17,7 @@ use vision_ops::{
         score_text_label,
     },
     ocr::{OcrConstraint, OcrEngine, OcrError, OcrPath},
-    pixel::{ImageView, PixelError, Rect, RgbaImage, decode_image, image_has_alpha},
+    pixel::{ImageView, PixelError, Rect, RgbaImage, decode_image_with_alpha},
 };
 
 use crate::timing::frame_image;
@@ -354,18 +354,17 @@ impl<'a> VisionLabelEvaluator<'a> {
                 let bytes = STANDARD.decode(encoded).map_err(|error| {
                     adapter_error("LABEL_INVALID", format!("模板 Base64 无效：{error}"))
                 })?;
+                // 解码一次，同时得到是否带透明通道。
+                let (template, alpha) = decode_image_with_alpha(&bytes)
+                    .map_err(|error| adapter_error("LABEL_INVALID", error.to_string()))?;
                 // 1.6.4a 的方法 14 以透明通道为遮罩；没有透明通道的模板在原运行器中直接报错。
                 if self.dialect == LabelDialect::EasyCon164a
                     && method == SearchMethod::Reserved14
-                    && !image_has_alpha(&bytes)
-                        .map_err(|error| adapter_error("LABEL_INVALID", error.to_string()))?
+                    && !alpha
                 {
                     return Err(adapter_error("LABEL_INVALID", "方法 14 的模板缺少透明通道"));
                 }
-                entry.insert(
-                    decode_image(&bytes)
-                        .map_err(|error| adapter_error("LABEL_INVALID", error.to_string()))?,
-                )
+                entry.insert(template)
             }
         };
         let frame = self

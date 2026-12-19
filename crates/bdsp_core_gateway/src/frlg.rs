@@ -521,14 +521,12 @@ fn check_label(name: &str, label: &ecs_assets::ImageLabel) -> Result<(), String>
     let bytes = STANDARD
         .decode(encoded)
         .map_err(|_| format!("标签 {name} 的模板不是有效的 Base64"))?;
-    if label.search_method == 14
-        && !vision_ops::pixel::image_has_alpha(&bytes)
-            .map_err(|error| format!("标签 {name} 的模板无法读取：{error}"))?
-    {
+    // 解码一次，同时得到是否带透明通道（FR-43）。
+    let (template, alpha) = vision_ops::pixel::decode_image_with_alpha(&bytes)
+        .map_err(|error| format!("标签 {name} 的模板无法读取：{error}"))?;
+    if label.search_method == 14 && !alpha {
         return Err(format!("标签 {name} 使用方法 14，但模板缺少透明通道"));
     }
-    let template = vision_ops::pixel::decode_image(&bytes)
-        .map_err(|error| format!("标签 {name} 的模板无法读取：{error}"))?;
     if i64::from(template.width()) > i64::from(range.width)
         || i64::from(template.height()) > i64::from(range.height)
     {

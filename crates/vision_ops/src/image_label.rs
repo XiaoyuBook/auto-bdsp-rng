@@ -235,6 +235,9 @@ pub fn match_image_label_in(
 /// 伊机控 1.6.4a 方法 14（OpenCV `TM_SQDIFF_NORMED` 带遮罩）。8 位遮罩按 OpenCV 约定二值化：
 /// 透明度非零的像素以权重 1 参与，三通道合计 `Σ(I-T)² / sqrt(ΣT²·ΣI²)`。整数累加精确求值，
 /// 分母为零时该位置按最差值 1 处理；取最小值的首个位置（逐行扫描）。
+///
+/// shortcut: 逐位置暴力滑窗，代价为（搜索窗位置数 × 不透明像素数）。现有标签的搜索窗只比模板大几像素，
+/// 用不到 FFT 或积分图；公共接口若接到很大的搜索窗，需要改成分块或频域实现。
 fn masked_sqdiff_normed(search: &RgbaImage, template: &RgbaImage) -> ImageLabelMatch {
     let (sw, tw, th) = (
         search.width() as usize,
@@ -252,6 +255,13 @@ fn masked_sqdiff_normed(search: &RgbaImage, template: &RgbaImage) -> ImageLabelM
                 .map(|&v| u64::from(v) * u64::from(v))
                 .sum::<u64>();
         }
+    }
+    // 全透明模板没有参与比较的像素，每个位置都按最差值处理，结果固定为左上角、0 分，不必扫描。
+    if points.is_empty() {
+        return ImageLabelMatch {
+            location: (0, 0),
+            score: 0.0,
+        };
     }
     let bytes = search.bytes();
     let mut best = (f64::INFINITY, (0i64, 0i64));

@@ -3752,3 +3752,114 @@ fn fr25_property_chain_length_boundary() {
         }
     });
 }
+
+fn run_prints(code: &str) -> Result<Vec<String>, String> {
+    let program = compile_text("取值.ecs", code).map_err(|error| error.message)?;
+    let (events, clock, mut pad, mut labels, mut output) = fixtures();
+    {
+        let mut run = ScriptRuntime::new("取值", program, clock.clone(), &mut pad, &mut labels)
+            .with_output(&mut output);
+        drain(&mut run, &clock).map_err(|error| error.message)?;
+    }
+    Ok(prints(&events))
+}
+
+/// FR-43：与内建函数或表达式关键字同名的函数永远调不到，定义时就报错；只是前缀相同的名字照常可用。
+#[test]
+fn fr43_functions_named_like_builtins_or_keywords_are_rejected() {
+    for name in [
+        "OCR", "ocr", "In", "IN", "Wait", "PRINT", "len", "and", "True",
+    ] {
+        for code in [
+            format!("FUNC {name}(): INT\nRETURN 1\nENDFUNC\nA 30"),
+            format!("EXTERN FUNC {name}(): INT FROM \"宿主\"\nA 30"),
+        ] {
+            let error = compile_text("同名.ecs", &code).unwrap_err();
+            assert!(error.message.contains("同名"), "{code}: {}", error.message);
+        }
+    }
+    // 修复前的最小反例：定义了 OCR 却被内建 OCR 劫持；现在定义即报错。
+    assert!(
+        compile_text(
+            "x.ecs",
+            "FUNC OCR($a: INT): INT\nRETURN 7\nENDFUNC\nPRINT OCR(1)"
+        )
+        .is_err()
+    );
+    assert_eq!(
+        run_prints("FUNC OCR名称(): INT\nRETURN 7\nENDFUNC\n$v = OCR名称()\nPRINT $v").unwrap(),
+        ["7"]
+    );
+}
+
+/// FR-43 性质：`$表[$i]`、`$表[常量]` 只取一项的快路径与一般求值（`$表[$i * 1]`）结果与报错逐一相同，
+/// 主脚本与函数局部变量都一样。
+#[test]
+fn fr43_property_plain_index_reads_match_general_evaluation() {
+    let mut seed = 0x51_u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as i64
+    };
+    for trial in 0..120 {
+        let n = (next() % 6) as usize;
+        let items: Vec<String> = (0..n).map(|_| (next() % 1000).to_string()).collect();
+        let table = format!("[{}]", items.join(", "));
+        let k = next() % (n as i64 + 4) - 2;
+        let index = match trial % 4 {
+            0 => format!("{k}"),
+            1 => "$i".to_owned(),
+            2 => "$未赋值".to_owned(),
+            _ => "$文字".to_owned(),
+        };
+        let general = match trial % 4 {
+            0 => format!("{k} * 1"),
+            _ => format!("{index} * 1"),
+        };
+        let wrap = |expr: &str, in_function: bool| {
+            let body =
+                format!("$表 = {table}\n$i = {k}\n$文字 = \"x\"\n$v = $表[{expr}]\nPRINT $v");
+            if in_function {
+                format!("FUNC 取(): INT\n{body}\nRETURN 0\nENDFUNC\n$r = 取()")
+            } else {
+                body
+            }
+        };
+        for in_function in [false, true] {
+            let fast = run_prints(&wrap(&index, in_function));
+            let slow = run_prints(&wrap(&general, in_function));
+            let fast_ok = fast.as_ref().ok();
+            if trial % 4 == 3 {
+                // 文字下标两条路都报错；乘法先报类型错，这里只比较是否成功。
+                assert_eq!(fast.is_ok(), slow.is_ok(), "{trial} {fast:?} {slow:?}");
+            } else {
+                assert_eq!(fast, slow, "{trial} {in_function}");
+            }
+            if (0..n as i64).contains(&k) && trial % 4 < 2 {
+                assert_eq!(fast_ok, Some(&vec![items[k as usize].clone()]), "{trial}");
+            }
+        }
+    }
+}
+
+/// FR-43：遍历大表不再随表长平方增长（修复前每次 `$表[$i]` 都复制整表）。
+#[test]
+fn fr43_walking_a_large_table_is_linear() {
+    let elapsed = |n: usize, index: &str| {
+        let items: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        let code = format!(
+            "$表 = [{}]\n$和 = 0\nFOR $i = 0 TO {}\n$和 += $表[{index}]\nNEXT\nPRINT $和",
+            items.join(","),
+            n - 1
+        );
+        let start = std::time::Instant::now();
+        let out = run_prints(&code).unwrap();
+        (start.elapsed(), out)
+    };
+    let (fast, sum) = elapsed(8_000, "$i");
+    let (slow, general) = elapsed(8_000, "$i * 1");
+    assert_eq!(sum, general);
+    assert!(fast * 4 < slow, "只取一项 {fast:?}，整表复制 {slow:?}");
+}

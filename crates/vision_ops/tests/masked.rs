@@ -206,3 +206,56 @@ fn alpha_presence_follows_the_encoded_file() {
     assert!(!image_has_alpha(&encode_jpeg(&image, 90).unwrap()).unwrap());
     assert!(image_has_alpha(b"not an image").is_err());
 }
+
+/// FR-43：一次解码同时给出像素与透明通道，与分开调用的结果相同；截断的 JPEG 不再只凭文件头当作“无透明”。
+#[test]
+fn single_decode_reports_the_same_pixels_and_alpha_and_rejects_truncated_jpeg() {
+    let mut g = Lcg(43);
+    for trial in 0..40 {
+        let (w, h) = (1 + u32::from(g.next() % 9), 1 + u32::from(g.next() % 9));
+        let pixels: Vec<u8> = (0..w * h * 4)
+            .map(|i| {
+                if i % 4 == 3 && trial % 2 == 0 {
+                    255
+                } else {
+                    g.next()
+                }
+            })
+            .collect();
+        let image = RgbaImage::new(w, h, pixels).unwrap();
+        for bytes in [
+            encode_png(&image).unwrap(),
+            encode_jpeg(&image, 90).unwrap(),
+        ] {
+            let (decoded, alpha) = decode_image_with_alpha(&bytes).unwrap();
+            assert_eq!(decoded, decode_image(&bytes).unwrap(), "{trial}");
+            assert_eq!(alpha, image_has_alpha(&bytes).unwrap(), "{trial}");
+        }
+    }
+    let image = RgbaImage::new(8, 8, vec![7; 256]).unwrap();
+    let jpeg = encode_jpeg(&image, 90).unwrap();
+    // 修复前：只看文件头，截断的 JPEG 返回 Ok(false)。
+    let truncated = &jpeg[..jpeg.len() / 2];
+    assert!(image_has_alpha(truncated).is_err());
+    assert!(decode_image_with_alpha(truncated).is_err());
+}
+
+/// FR-43：全透明模板直接给出左上角、0 分，与逐位置计算的结果相同（每个位置都按最差值）。
+#[test]
+fn fully_transparent_template_scores_zero_at_the_origin() {
+    let mut g = Lcg(14);
+    for (sw, sh, tw, th) in [(3, 3, 1, 1), (40, 30, 5, 4), (1920, 1080, 64, 64)] {
+        let case = Case {
+            template: (0..tw * th * 4)
+                .map(|i| if i % 4 == 3 { 0 } else { g.next() })
+                .collect(),
+            search: (0..sw * sh * 4).map(|_| g.next()).collect(),
+            tw,
+            th,
+            sw,
+            sh,
+        };
+        let hit = run(&case, LabelDialect::EasyCon164a);
+        assert_eq!((hit.location, hit.score), ((0, 0), 0.0), "{sw}x{sh}");
+    }
+}
