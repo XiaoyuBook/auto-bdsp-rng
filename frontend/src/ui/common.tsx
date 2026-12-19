@@ -4,6 +4,7 @@ import { seedGroups, copyText, fmtInt } from '../lib/format';
 import { toast } from '../store';
 import { I } from './icons';
 import { spName, spriteUrl, SHINY_LABEL } from '../data/game';
+import { alphaBounds, fitPixelArt, type Bounds } from '../lib/pixel-sprite';
 
 export function Seed({ v, label }: { v?: string; label?: string }) {
   const g = seedGroups(v);
@@ -24,10 +25,79 @@ export function Num({ v, className }: { v?: number | null; className?: string })
   return <span className={'num ' + (className ?? '')}>{fmtInt(v)}</span>;
 }
 
+// 同一张精灵图只解码、扫描一次。失败的结果也缓存，避免列表里反复请求缺失的图。
+const spriteCache = new Map<string, Promise<{ image: HTMLImageElement; bounds: Bounds } | null>>();
+
+function loadSprite(url: string) {
+  let entry = spriteCache.get(url);
+  if (!entry) {
+    entry = new Promise((resolve) => {
+      const image = new Image();
+      image.onload = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = image.naturalWidth;
+        canvas.height = image.naturalHeight;
+        const whole = { x: 0, y: 0, w: image.naturalWidth, h: image.naturalHeight };
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        // 读不到像素（不支持或跨源受限）时不裁边，整张图照常整数倍放大居中。
+        if (!ctx || typeof ctx.getImageData !== 'function') return resolve({ image, bounds: whole });
+        ctx.drawImage(image, 0, 0);
+        let pixels: ImageData;
+        try {
+          pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        } catch (error) {
+          console.warn('精灵图标无法读取像素，按整张图显示', url, error);
+          return resolve({ image, bounds: whole });
+        }
+        const bounds = alphaBounds(pixels.data, canvas.width, canvas.height);
+        resolve(bounds ? { image, bounds } : null);
+      };
+      image.onerror = () => resolve(null);
+      image.src = url;
+    });
+    spriteCache.set(url, entry);
+  }
+  return entry;
+}
+
+/** 精灵图标：裁掉透明边后按整数倍放大并居中，保持像素清晰。 */
 export function Sprite({ id, size }: { id: number; size?: 'sm' | 'lg' }) {
+  const canvas = useRef<HTMLCanvasElement>(null);
   const [err, setErr] = useState(false);
+  useEffect(() => {
+    const el = canvas.current;
+    if (!el) return;
+    let alive = true;
+    let sprite: { image: HTMLImageElement; bounds: Bounds } | null = null;
+    const draw = () => {
+      const rect = el.getBoundingClientRect();
+      if (!sprite || !rect.width || !rect.height) return;
+      const dpr = window.devicePixelRatio || 1;
+      const w = Math.round(rect.width * dpr);
+      const h = Math.round(rect.height * dpr);
+      if (el.width !== w) el.width = w;
+      if (el.height !== h) el.height = h;
+      const ctx = el.getContext('2d');
+      if (!ctx) return;
+      ctx.clearRect(0, 0, w, h);
+      ctx.imageSmoothingEnabled = false;
+      const { bounds } = sprite;
+      const fit = fitPixelArt(bounds, w, h, 0.92);
+      ctx.drawImage(sprite.image, bounds.x, bounds.y, bounds.w, bounds.h, fit.dx, fit.dy, fit.dw, fit.dh);
+    };
+    setErr(false);
+    void loadSprite(spriteUrl(id)).then((loaded) => {
+      if (!alive) return;
+      if (!loaded) return setErr(true);
+      sprite = loaded;
+      draw();
+    });
+    const ro = new ResizeObserver(draw);
+    ro.observe(el);
+    return () => { alive = false; ro.disconnect(); };
+  }, [id]);
   if (err) return <span className={'sprite ' + (size ?? '')} style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: 'var(--tx-4)' }}><I.target s={16} /></span>;
-  return <img className={'sprite ' + (size ?? '')} src={spriteUrl(id)} alt={spName(id)} onError={() => setErr(true)} />;
+  return <canvas ref={canvas} className={'sprite ' + (size ?? '')} role="img" aria-label={spName(id)} />;
 }
 
 export function Shiny({ v }: { v: string }) {
