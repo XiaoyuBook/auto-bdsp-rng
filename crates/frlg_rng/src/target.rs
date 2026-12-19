@@ -141,6 +141,14 @@ fn index_of(list: &[&str], value: &str) -> Option<u8> {
     list.iter().position(|item| *item == value).map(|i| i as u8)
 }
 
+/// 闪光筛选文字转筛选值。`Any` 不筛选；`None` 只要非闪；其余按结果分类（`Star/Square` 为任一闪光）。
+/// 原版界面只提供 `Any`、`Star`、`Square`、`Star/Square`。
+pub(crate) fn shiny_filter(text: &str) -> Option<u8> {
+    (!is_any(text))
+        .then(|| index_of(&SHININESS, text))
+        .flatten()
+}
+
 /// 特性名转 PID 特性位。两个特性位同名或未指定时不筛选；名称不属于该物种时报错。
 pub fn resolve_ability(ability: &str, species: u16) -> Result<Option<u8>, TargetError> {
     let trimmed = ability.trim();
@@ -204,9 +212,7 @@ pub fn each_target(
             .then(|| index_of(&NATURES, &title_case(&query.nature)))
             .flatten()
             .map(|n| vec![n]),
-        shiny: (!is_any(&query.shiny))
-            .then(|| index_of(&SHININESS, &query.shiny))
-            .flatten(),
+        shiny: shiny_filter(&query.shiny),
         gender: (!is_any(&query.gender))
             .then(|| index_of(&GENDERS, &query.gender))
             .flatten(),
@@ -366,4 +372,35 @@ pub fn tier_plan(query: &TargetQuery) -> Vec<(u32, u64)> {
             (total, work * method_count)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod shiny_filter_tests {
+    use super::*;
+    use crate::search::SearcherFilter;
+
+    /// FR-12：固定的三种个体结果（非闪、星闪、方闪）。“不限”包含全部，`None` 只要非闪。
+    #[test]
+    fn any_keeps_every_result_and_none_keeps_only_non_shiny() {
+        let results = [(0u8, "None"), (1, "Star"), (2, "Square")];
+        for (filter, expected) in [
+            ("Any", vec!["None", "Star", "Square"]),
+            ("", vec!["None", "Star", "Square"]),
+            ("None", vec!["None"]),
+            ("Star", vec!["Star"]),
+            ("Square", vec!["Square"]),
+            ("Star/Square", vec!["Star", "Square"]),
+        ] {
+            let searcher = SearcherFilter {
+                shiny: shiny_filter(filter),
+                ..SearcherFilter::default()
+            };
+            let kept: Vec<&str> = results
+                .iter()
+                .filter(|(value, _)| searcher.shiny_ok(*value))
+                .map(|(_, name)| *name)
+                .collect();
+            assert_eq!(kept, expected, "{filter:?}");
+        }
+    }
 }

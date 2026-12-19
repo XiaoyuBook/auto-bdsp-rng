@@ -153,7 +153,11 @@ fn transparent_pixels_never_change_the_score() {
                     pixel[..3].copy_from_slice(&[g.next(), g.next(), g.next()]);
                 }
             }
-            assert_eq!(run(&noisy, LabelDialect::EasyCon164a), before, "第 {index} 组");
+            assert_eq!(
+                run(&noisy, LabelDialect::EasyCon164a),
+                before,
+                "第 {index} 组"
+            );
         }
     }
 }

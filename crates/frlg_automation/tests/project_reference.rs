@@ -241,3 +241,71 @@ fn search_window_follows_the_package_lower_bound() {
     // 其他写法不检查。
     check_search_window("$最小消耗帧 = 0\n", 0).unwrap();
 }
+
+/// FR-11：按目标决定哪些运行选项有效，无效的旧值在生成前清掉；日版只开放搜索。
+#[test]
+fn run_support_follows_the_target_and_clears_hidden_options() {
+    use frlg_automation::project::{CAPTURE_REQUIREMENT_SPECIES, run_support};
+    let base = PlanSummary {
+        game: "fr_nx".into(),
+        method: "All Wild Methods".into(),
+        category: "Grass".into(),
+        location: "Cerulean Cave 1F".into(),
+        species_id: 42,
+        seed: "7422".into(),
+        advances: 25296,
+        seed_mode: 0,
+        can_start: true,
+        route_summary: String::new(),
+    };
+    let stale = RunOptions {
+        paralysis: true,
+        false_swipe: true,
+        item_rng_mode: true,
+        party_empty_slots: 3,
+        ..RunOptions::default()
+    };
+    let wild = run_support(&base);
+    assert!(wild.can_run && wild.capture_options && wild.item_rng_mode);
+    assert_eq!(stale.applicable(&wild), stale);
+    for species in 1..=386u16 {
+        let plan = PlanSummary {
+            method: "Static 1".into(),
+            category: "Legend".into(),
+            location: String::new(),
+            species_id: species,
+            ..base.clone()
+        };
+        let support = run_support(&plan);
+        let capture = CAPTURE_REQUIREMENT_SPECIES.contains(&species);
+        assert_eq!(support.capture_options, capture, "{species}");
+        assert!(!support.item_rng_mode);
+        let options = stale.applicable(&support);
+        assert_eq!((options.paralysis, options.false_swipe), (capture, capture));
+        assert_eq!(
+            (options.item_rng_mode, options.party_empty_slots),
+            (false, 1)
+        );
+        // 清理后的选项对定点目标总能通过生成器的检查。
+        frlg_automation::project::user_values(&plan, &options).unwrap();
+    }
+    // 野生 → 定点 → 野生：清掉的只是本次生成用的副本，原选项不变。
+    assert!(stale.item_rng_mode);
+    for game in ["fr_jpn_nx", "lg_jpn_nx2"] {
+        let support = run_support(&PlanSummary {
+            game: game.into(),
+            ..base.clone()
+        });
+        assert!(!support.can_run);
+        assert!(support.reason.unwrap().contains("日版目前只支持搜索"));
+    }
+    let blocked = run_support(&PlanSummary {
+        can_start: false,
+        route_summary: "路线说明".into(),
+        ..base
+    });
+    assert_eq!(
+        (blocked.can_run, blocked.reason.as_deref()),
+        (false, Some("路线说明"))
+    );
+}

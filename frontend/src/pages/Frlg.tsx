@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { FrlgEntry, FrlgOptions, FrlgPackageInfo, FrlgPlan, FrlgPlanRequest, FrlgRunOptions, FrlgSettings } from '../contract/types';
+import type { FrlgEntry, FrlgOptions, FrlgPackageInfo, FrlgPlan, FrlgPlanRequest, FrlgRunOptions, FrlgRunSupport, FrlgSettings } from '../contract/types';
 import { errorText } from '../lib/frames';
 import { api, toast, useStore } from '../store';
 import { NumInput, rowKey, Seg } from '../ui/common';
@@ -26,7 +26,9 @@ const STATIC_LABEL: Record<string, string> = {
 const WILD_LABEL: Record<string, string> = {
   Grass: '草丛', Surfing: '冲浪', OldRod: '破旧钓竿', GoodRod: '好钓竿', SuperRod: '厉害钓竿', RockSmash: '碎岩',
 };
-const SHINY_LABEL: Record<string, string> = { Any: '不限', Star: '星闪', Square: '方闪', 'Star/Square': '星闪或方闪' };
+/** 闪光筛选的中文含义（原版界面文字）。个体结果的分类另见 SHINY_RESULT_LABEL。 */
+const SHINY_FILTER_LABEL: Record<string, string> = { Any: '不限', Star: '星形闪光', Square: '方形闪光', 'Star/Square': '星形或方形闪光' };
+const SHINY_RESULT_LABEL: Record<string, string> = { None: '不闪', Star: '星闪', Square: '方闪' };
 const ANY = { value: 'Any', label: '不限' };
 
 const DEFAULT_REQUEST: FrlgPlanRequest = {
@@ -38,22 +40,35 @@ const DEFAULT_REQUEST: FrlgPlanRequest = {
 const DEFAULT_OPTIONS: FrlgRunOptions = {
   paralysis: false, falseSwipe: false, continueCaptureAfterShiny: false, homeBufferAdaptiveThreshold: false,
   seedStartupScheme: 0, seedCalibrationScheme: 0, itemRngMode: false, partyEmptySlots: 1, debugLogOutput: 1,
-  frameParityScheme: 1, recordShinyVideo: false, stopOnNonTargetShiny: true, updatePrecalibration: false,
+  frameParityScheme: 1, mysteryGiftEnabled: false, recordShinyVideo: false, stopOnNonTargetShiny: true, updatePrecalibration: false,
 };
 
 const isWild = (method: string) => method.includes('Wild');
 const version = (game: string): 'fr' | 'lg' => (game.startsWith('lg') ? 'lg' : 'fr');
 const japanese = (game: string) => game.includes('_jpn_');
 
-/** 运行用的请求：沿用方案选中的 Seed、帧数和模式，后端直接生成工程，不再重新搜索。 */
-export function runRequest(request: FrlgPlanRequest, plan: FrlgPlan): FrlgPlanRequest {
-  return {
-    ...request,
-    directMode: true,
-    directSeed: plan.initial_seed.seed,
-    directAdvances: plan.initial_seed.advances,
-    seedMode: plan.seedMode,
-  };
+/** 日版只有模式 0；切到日版时清掉其他模式，避免隐藏的非零模式进入搜索。 */
+export function withGame(request: FrlgPlanRequest, game: string): FrlgPlanRequest {
+  const seedMode = japanese(game) && request.seedMode !== 0 ? null : request.seedMode;
+  return { ...request, game, seedMode };
+}
+
+/** 搜索前按目标预判有效选项（与后端 `run_support` 一致）；搜到方案后以方案返回的为准。 */
+export function localRunSupport(request: FrlgPlanRequest, catalog: Pick<FrlgOptions, 'species' | 'captureSpecies'>): FrlgRunSupport {
+  const wild = isWild(request.method);
+  const id = catalog.species.indexOf(request.pokemon);
+  const reason = japanese(request.game) ? '日版目前只支持搜索方案，自动运行（日版御三家模式 10）尚未接入' : null;
+  return { canRun: reason === null, reason, captureOptions: wild || catalog.captureSpecies.includes(id), itemRngMode: wild };
+}
+
+/** 去掉对该方案无效的选项，界面隐藏的旧值不随运行提交。 */
+export function applicableOptions(options: FrlgRunOptions, support: FrlgRunSupport): FrlgRunOptions {
+  const next = { ...options };
+  if (!support.captureOptions) { next.paralysis = false; next.falseSwipe = false; }
+  if (!support.itemRngMode) next.itemRngMode = false;
+  if (!next.itemRngMode) next.partyEmptySlots = 1;
+  if (next.mysteryGiftEnabled) next.frameParityScheme = 1;
+  return next;
 }
 
 function Switch({ label, hint, checked, onChange, testId }: { label: string; hint?: string; checked: boolean; onChange: (v: boolean) => void; testId?: string }) {
@@ -84,6 +99,7 @@ export function FrlgPage() {
   const [runError, setRunError] = useState('');
   const [project, setProject] = useState('');
   const revision = useRef(0);
+  const packageCheck = useRef(0);
 
   useEffect(() => {
     if (!connected) return;
@@ -92,7 +108,12 @@ export function FrlgPage() {
       if (!active) return;
       setOptions(loaded);
       setLoadError('');
-      if (settings.request) setRequest({ ...DEFAULT_REQUEST, ...settings.request });
+      if (settings.request) {
+        const saved = { ...DEFAULT_REQUEST, ...settings.request };
+        // 旧版页面曾把结果分类 None（只要非闪）当作筛选项，现只提供原版的四项。
+        if (!loaded.shinyFilters.includes(saved.shiny)) saved.shiny = 'Any';
+        setRequest(saved);
+      }
       if (settings.options) setRunOptions({ ...DEFAULT_OPTIONS, ...settings.options });
       if (settings.entry) setEntry(settings.entry);
       if (settings.supervision !== undefined) setSupervision(settings.supervision);
@@ -104,16 +125,23 @@ export function FrlgPage() {
     return () => { active = false; };
   }, [connected]);
 
-  const settings = (): FrlgSettings => ({ packageDir, request, options: runOptions, entry, supervision });
-  const save = () => { void api().request('frlg.saveSettings', { settings: settings() }).catch(() => {}); };
+  // 只在明确的操作之后保存：成功启动后保存本次启动用的配置，检查通过后保存脚本包目录。失败要让玩家看到。
+  const save = (patch: FrlgSettings) => {
+    void api().request('frlg.saveSettings', { settings: patch }).catch((error: unknown) => toast(`设置未保存：${errorText(error)}`, 'error', 6000));
+  };
 
-  async function checkPackage(dir: string, alive: () => boolean = () => true) {
+  async function checkPackage(dir: string, alive: () => boolean = () => true, remember = false) {
+    // 换目录或重复检查时，丢弃迟到的旧结果。
+    const at = ++packageCheck.current;
+    const current = () => alive() && packageCheck.current === at;
     if (!dir.trim()) { setPkg(null); return; }
     try {
       const info = await api().request('frlg.package', { packageDir: dir.trim() });
-      if (alive()) setPkg(info);
+      if (!current()) return;
+      setPkg(info);
+      if (remember && !info.problem) save({ packageDir: dir.trim() });
     } catch (error) {
-      if (alive()) setPkg({ dir, formal: false, timeline: false, libraries: 0, labels: 0, problem: errorText(error) });
+      if (current()) setPkg({ dir, formal: false, timeline: false, libraries: 0, labels: 0, problem: errorText(error) });
     }
   }
 
@@ -141,37 +169,43 @@ export function FrlgPage() {
   const pokemonOptions = (wild ? wildSpecies.map((id) => options?.species[id] ?? String(id)) : staticTargets)
     .map((name) => ({ value: name, label: zhSpecies(name), hint: name, keywords: name }));
   const natureOptions = [ANY, ...(options?.natures ?? []).map((name) => ({ value: name, label: name }))];
+  const speciesId = options ? options.species.indexOf(request.pokemon) : -1;
+  const abilityOptions = speciesId > 0 ? options?.abilities[speciesId] ?? [] : [];
+  const support = plan?.runSupport ?? (options ? localRunSupport(request, options) : null);
 
   const setKind = (kind: 'static' | 'wild') => {
     if (kind === 'wild') {
       const row = wildRows[0];
-      edit({ method: 'All Wild Methods', location: row?.location ?? '', category: row?.category ?? 'Grass', pokemon: row ? options?.species[row.species[0]] ?? '' : '' });
+      edit({ method: 'All Wild Methods', location: row?.location ?? '', category: row?.category ?? 'Grass', pokemon: row ? options?.species[row.species[0]] ?? '' : '', ability: 'Any', dunsparceThreeSegment: false });
     } else {
       const category = 'Legend';
-      edit({ method: 'Static 1', location: '', category, pokemon: options?.statics[ver][category]?.[0] ?? '' });
+      edit({ method: 'Static 1', location: '', category, pokemon: options?.statics[ver][category]?.[0] ?? '', ability: 'Any', dunsparceThreeSegment: false });
     }
   };
   const setGame = (game: string) => {
     const next = version(game);
-    if (next === ver) return edit({ game });
+    const seedMode = withGame(request, game).seedMode;
+    if (next === ver) return edit({ game, seedMode });
     // 换版本后目标与地点可能不存在，回到该版本的第一个可选项。
     if (wild) {
       const row = options?.wild[next][0];
-      edit({ game, location: row?.location ?? '', category: row?.category ?? 'Grass', pokemon: row ? options?.species[row.species[0]] ?? '' : '' });
+      edit({ game, seedMode, location: row?.location ?? '', category: row?.category ?? 'Grass', pokemon: row ? options?.species[row.species[0]] ?? '' : '', ability: 'Any', dunsparceThreeSegment: false });
     } else {
-      edit({ game, pokemon: options?.statics[next][request.category]?.[0] ?? '' });
+      edit({ game, seedMode, pokemon: options?.statics[next][request.category]?.[0] ?? '', ability: 'Any', dunsparceThreeSegment: false });
     }
   };
+  // 换目标后特性与三节形态筛选不再适用。
+  const setPokemon = (pokemon: string) => edit({ pokemon, ability: 'Any', dunsparceThreeSegment: false });
   const setLocation = (location: string) => {
     const row = wildRows.find((item) => item.location === location);
-    edit({ location, category: row?.category ?? '', pokemon: row ? options?.species[row.species[0]] ?? '' : '' });
+    edit({ location, category: row?.category ?? '', pokemon: row ? options?.species[row.species[0]] ?? '' : '', ability: 'Any', dunsparceThreeSegment: false });
   };
   const setCategory = (category: string) => {
     if (wild) {
       const row = categoryRows.find((item) => item.category === category);
-      edit({ category, pokemon: row ? options?.species[row.species[0]] ?? '' : '' });
+      edit({ category, pokemon: row ? options?.species[row.species[0]] ?? '' : '', ability: 'Any', dunsparceThreeSegment: false });
     } else {
-      edit({ category, pokemon: options?.statics[ver][category]?.[0] ?? '' });
+      edit({ category, pokemon: options?.statics[ver][category]?.[0] ?? '', ability: 'Any', dunsparceThreeSegment: false });
     }
   };
 
@@ -180,7 +214,6 @@ export function FrlgPage() {
     setPlanning(true);
     setPlanError('');
     setPlan(null);
-    save();
     try {
       const result = await api().request('frlg.plan', { request });
       if (revision.current === at) setPlan(result);
@@ -195,7 +228,7 @@ export function FrlgPage() {
   const running = script.status !== 'idle' && script.status !== 'error';
   const devicesReady = devices.easycon.status === 'connected' && devices.video.status === 'connected';
   const blocker = !plan ? '先搜索方案'
-    : !plan.route_support.can_start ? plan.route_support.summary
+    : !plan.runSupport.canRun ? (plan.runSupport.reason ?? plan.route_support.summary)
       : !pkg || pkg.problem ? (pkg?.problem ?? '先填写并检查脚本包目录')
         : entry === 'formal' && !pkg.formal ? '脚本包缺少正式版入口'
           : entry === 'timeline' && !pkg.timeline ? '脚本包缺少时间轴版入口'
@@ -205,13 +238,15 @@ export function FrlgPage() {
     if (!plan || blocker) return;
     setStarting(true);
     setRunError('');
-    save();
+    const options = applicableOptions(runOptions, plan.runSupport);
     try {
+      // 运行沿用搜索得到的方案（按编号），不改写成指定 Seed 重新规划。
       const result = await api().request('frlg.run', {
-        packageDir: packageDir.trim(), entry, request: runRequest(request, plan), options: runOptions, supervision,
+        packageDir: packageDir.trim(), entry, request, planId: plan.planId, options, supervision,
       });
       setProject(result.project);
       toast('已生成工程并开始运行', 'good');
+      save({ packageDir: packageDir.trim(), request, options, entry, supervision });
     } catch (error) {
       setRunError(errorText(error));
     } finally {
@@ -260,7 +295,7 @@ export function FrlgPage() {
               </div>
             )}
             <div className="lrow">{rowKey('宝可梦')}
-              <SearchSelect value={request.pokemon} options={pokemonOptions} onChange={(pokemon) => edit({ pokemon })} placeholder="名称" testId="frlg-pokemon" ariaLabel="宝可梦" />
+              <SearchSelect value={request.pokemon} options={pokemonOptions} onChange={setPokemon} placeholder="名称" testId="frlg-pokemon" ariaLabel="宝可梦" />
             </div>
             <div className="lrow">{rowKey('表 ID / 里 ID', '存档的 TID 和 SID，决定是否闪光。')}
               <span className="row">
@@ -282,7 +317,7 @@ export function FrlgPage() {
             </div>
             <div className="lrow">{rowKey('闪光')}
               <select className="sel soft" aria-label="闪光" value={request.shiny} onChange={(e) => edit({ shiny: e.target.value })}>
-                {options.shininess.map((value) => <option key={value} value={value}>{SHINY_LABEL[value] ?? value}</option>)}
+                {options.shinyFilters.map((value) => <option key={value} value={value}>{SHINY_FILTER_LABEL[value] ?? value}</option>)}
               </select>
             </div>
             <div className="lrow">{rowKey('性格')}
@@ -293,6 +328,14 @@ export function FrlgPage() {
                 {['Any', ...options.genders].map((value) => <option key={value} value={value}>{{ Any: '不限', M: '雄', F: '雌', '-': '无性别' }[value] ?? value}</option>)}
               </select>
             </div>
+            <div className="lrow">{rowKey('特性')}
+              <select className="sel soft" aria-label="特性" value={request.ability} disabled={abilityOptions.length === 0} onChange={(e) => edit({ ability: e.target.value })}>
+                {['Any', ...abilityOptions].map((value) => <option key={value} value={value}>{value === 'Any' ? '不限' : options.abilityZh[value] ?? value}</option>)}
+              </select>
+            </div>
+            {wild && request.pokemon === 'Dunsparce' && !request.directMode && (
+              <Switch label="可进化为三节形态" hint="只保留 PID 为 100 的倍数的土龙弟弟。" checked={!!request.dunsparceThreeSegment} onChange={(dunsparceThreeSegment) => edit({ dunsparceThreeSegment })} />
+            )}
             <div className="lrow">{rowKey('觉醒力量')}
               <select className="sel soft" aria-label="觉醒力量" value={request.hiddenType} onChange={(e) => edit({ hiddenType: e.target.value })}>
                 {['Any', ...options.hiddenTypes].map((value) => <option key={value} value={value}>{value === 'Any' ? '不限' : value}</option>)}
@@ -340,11 +383,12 @@ export function FrlgPage() {
                 {target?.pid && (
                   <>
                     <div className="frlg-kv"><span>PID</span><b className="mono">{target.pid}</b></div>
-                    <div className="frlg-kv"><span>性格 / 闪光</span><b>{target.nature} / {target.shiny}</b></div>
+                    <div className="frlg-kv"><span>性格 / 闪光</span><b>{target.nature} / {SHINY_RESULT_LABEL[target.shiny] ?? target.shiny}</b></div>
                     <div className="frlg-kv"><span>个体值</span><b className="mono">{ivs.join(' / ')}</b></div>
                   </>
                 )}
                 <div className={'callout ' + (plan.route_support.can_start ? '' : 'warn')}>{plan.route_support.summary}</div>
+                {!plan.runSupport.canRun && plan.runSupport.reason && plan.runSupport.reason !== plan.route_support.summary && <div className="callout warn">{plan.runSupport.reason}</div>}
                 {plan.warnings.map((warning) => <div key={warning} className="dim">{warning}</div>)}
               </div>
             )}
@@ -352,13 +396,14 @@ export function FrlgPage() {
             <h2 className="gsec-t">运行</h2>
             <div className="lrow">{rowKey('脚本包目录', '原版 2.0 脚本包（含两个入口、lib 和 ImgLabel）所在目录。')}
               <span className="row grow">
-                <input className="inp grow" aria-label="脚本包目录" value={packageDir} onChange={(e) => setPackageDir(e.target.value)} onBlur={() => void checkPackage(packageDir)} placeholder="例如 D:\NS火叶全自动一键乱数2.0" />
-                <button className="btn sm" onClick={() => { void checkPackage(packageDir); save(); }}>检查</button>
+                <input className="inp grow" aria-label="脚本包目录" value={packageDir} onChange={(e) => { setPackageDir(e.target.value); packageCheck.current += 1; setPkg(null); }} onBlur={() => void checkPackage(packageDir)} placeholder="例如 D:\NS火叶全自动一键乱数2.0" />
+                <button className="btn sm" onClick={() => void checkPackage(packageDir, () => true, true)}>检查</button>
               </span>
             </div>
             {pkg && (pkg.problem
               ? <div className="callout warn" role="alert">{pkg.problem}</div>
-              : <div className="dim">脚本包可用：{pkg.libraries} 个库，{pkg.labels} 个标签。</div>)}
+              : <div className="dim">脚本包可用{pkg.version ? `（${pkg.version}）` : ''}：{pkg.libraries} 个库，{pkg.labels} 个标签。</div>)}
+            {pkg && !pkg.problem && (pkg.warnings ?? []).map((warning) => <div key={warning} className="callout warn">{warning}</div>)}
             <div className="lrow">{rowKey('入口')}
               <Seg value={entry} onChange={setEntry} options={[{ v: 'formal', l: '正式版' }, { v: 'timeline', l: '时间轴版' }]} label="入口" />
             </div>
@@ -368,17 +413,23 @@ export function FrlgPage() {
             <div className="lrow">{rowKey('Seed 启动方案')}
               <Seg value={runOptions.seedStartupScheme ?? 0} onChange={(seedStartupScheme) => opt({ seedStartupScheme })} options={[{ v: 0, l: 'HOME_BUFFER' }, { v: 1, l: '固定 HOME' }]} label="Seed 启动方案" />
             </div>
+            <Switch label="存档已开启神秘礼物" hint="开启后帧奇偶修正只能用菜单方案，预校准的帧修正也单独记录。" checked={!!runOptions.mysteryGiftEnabled} onChange={(mysteryGiftEnabled) => opt(mysteryGiftEnabled ? { mysteryGiftEnabled, frameParityScheme: 1 } : { mysteryGiftEnabled })} />
             <div className="lrow">{rowKey('帧奇偶修正')}
-              <Seg value={runOptions.frameParityScheme ?? 1} onChange={(frameParityScheme) => opt({ frameParityScheme })} options={[{ v: 0, l: 'F1/F2' }, { v: 1, l: '菜单' }]} label="帧奇偶修正" />
+              <Seg value={runOptions.mysteryGiftEnabled ? 1 : runOptions.frameParityScheme ?? 1} disabled={!!runOptions.mysteryGiftEnabled} onChange={(frameParityScheme) => opt({ frameParityScheme })} options={[{ v: 0, l: 'F1/F2' }, { v: 1, l: '菜单' }]} label="帧奇偶修正" />
             </div>
-            {wild && <Switch label="麻痹" checked={!!runOptions.paralysis} onChange={(paralysis) => opt({ paralysis })} />}
-            {wild && <Switch label="点到为止" checked={!!runOptions.falseSwipe} onChange={(falseSwipe) => opt({ falseSwipe })} />}
-            {wild && <Switch label="道具乱数模式" checked={!!runOptions.itemRngMode} onChange={(itemRngMode) => opt({ itemRngMode })} />}
+            {support?.captureOptions && <Switch label="麻痹" checked={!!runOptions.paralysis} onChange={(paralysis) => opt({ paralysis })} />}
+            {support?.captureOptions && <Switch label="点到为止" checked={!!runOptions.falseSwipe} onChange={(falseSwipe) => opt({ falseSwipe })} />}
+            {support?.itemRngMode && <Switch label="道具乱数模式" checked={!!runOptions.itemRngMode} onChange={(itemRngMode) => opt({ itemRngMode })} />}
+            {support?.itemRngMode && runOptions.itemRngMode && (
+              <div className="lrow">{rowKey('队伍空位', '脚本会保存同样数量的携带道具目标。')}
+                <NumInput aria-label="队伍空位" value={runOptions.partyEmptySlots ?? 1} min={1} max={5} width={64} onChange={(partyEmptySlots) => opt({ partyEmptySlots })} />
+              </div>
+            )}
             <Switch label="出闪后继续抓捕" checked={!!runOptions.continueCaptureAfterShiny} onChange={(continueCaptureAfterShiny) => opt({ continueCaptureAfterShiny })} />
             <Switch label="非目标闪光时停止" checked={runOptions.stopOnNonTargetShiny ?? true} onChange={(stopOnNonTargetShiny) => opt({ stopOnNonTargetShiny })} />
             <Switch label="出闪自动录像" checked={!!runOptions.recordShinyVideo} onChange={(recordShinyVideo) => opt({ recordShinyVideo })} />
             <Switch label="HOME_BUFFER 低分自适应" hint="只接受连续稳定的唯一最高分，默认关闭。" checked={!!runOptions.homeBufferAdaptiveThreshold} onChange={(homeBufferAdaptiveThreshold) => opt({ homeBufferAdaptiveThreshold })} />
-            <Switch label="命中后更新预校准" hint="只在完整命中目标后保存，按版本、机型、Seed 模式、启动方案、入口和流程分开记录。" checked={!!runOptions.updatePrecalibration} onChange={(updatePrecalibration) => opt({ updatePrecalibration })} />
+            <Switch label="命中后更新预校准" hint="只在完整命中目标后保存，按版本、机型、Seed 模式、启动方案、入口和流程分开记录；帧修正另按帧奇偶方案和神秘礼物分开。" checked={!!runOptions.updatePrecalibration} onChange={(updatePrecalibration) => opt({ updatePrecalibration })} />
             <Switch label="完整调试日志" checked={(runOptions.debugLogOutput ?? 1) === 1} onChange={(on) => opt({ debugLogOutput: on ? 1 : 0 })} />
             <Switch label="标签故障保护" hint="识图阶段超时或脚本报告失败时立即停止并归中，默认关闭。" checked={supervision} onChange={setSupervision} />
             <div className="row wrap">

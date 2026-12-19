@@ -27,7 +27,7 @@ cargo clippy -p frlg_rng --all-targets --all-features -- -D warnings
 ## 来源与许可
 
 - 算法移植自 [Ten Lines](https://github.com/lincoln-lm/ten-lines)（GPL-3.0）的 Python 版本，取自 [frlg-auto-rng](https://github.com/axechaso/frlg-auto-rng/tree/c99cba4e3e8bd8b54cd2e3e18cc60402a10f9a72/rng) 的 `rng/` 目录，以及 [auto-poke-rng-archive](https://github.com/XiaoyuBook/auto-poke-rng-archive/tree/8bf1096139337c0c22f8225f33e451c9cd1f8b53/runtime/python/frlg_planner) 中冻结的同源实现。IV 反推规则同 PokéFinder 的 `LCRNGReverse`（GPL-3.0）。本仓库同为 GPL-3.0-or-later，未引入新的许可类别。`frlg-auto-rng` 中 `rng/` 以外的代码许可未写明，本库没有使用。
-- `resources/data/` 的个体数据、名称和遭遇表取自 frlg-auto-rng `rng/resources/`（Ten Lines，GPL-3.0），`game_text.json` 取自其 `assets/`（复用依据见接入计划）。
+- `resources/data/` 的个体数据、名称和遭遇表取自 frlg-auto-rng `rng/resources/`（Ten Lines，GPL-3.0），`game_text.json` 取自其 `assets/`，`ability_en_to_zh.json` 是其 `assets/game_text.py` 中 `ABILITY_EN_TO_ZH` 的 JSON 形式（复用依据见接入计划）。
 - `resources/` 下四份启动 Seed 表与两个参考仓库中的文件逐字节相同：
 
 | 文件 | SHA-256 |

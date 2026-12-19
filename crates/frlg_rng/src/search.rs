@@ -89,7 +89,7 @@ impl SearcherFilter {
             .is_none_or(|natures| natures.contains(&nature))
     }
 
-    fn shiny_ok(&self, value: u8) -> bool {
+    pub(crate) fn shiny_ok(&self, value: u8) -> bool {
         match self.shiny {
             None | Some(255) => true,
             Some(3) => value == 1 || value == 2,

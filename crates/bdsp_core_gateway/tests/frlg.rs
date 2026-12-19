@@ -885,3 +885,97 @@ fn unmappable_auto_settings_explain_how_to_pick_a_mode() {
     assert_eq!(plan["seedMode"], 2);
     core.shutdown_drain().unwrap();
 }
+
+/// FR-11 / FR-12：方案带出有效选项与能否运行；隐藏的旧选项不写进脚本；闪光筛选给出原版的四项。
+#[test]
+fn plans_report_run_support_and_hidden_options_never_reach_the_script() {
+    let dir = Temp::new();
+    let mut options = GatewayOptions::new(&dir.0, dir.0.join("scripts"));
+    options.synthetic.enabled = true;
+    let core = CoreGateway::new(options).unwrap();
+    let catalog = request(&core, "frlg.options", json!({}));
+    assert_eq!(
+        catalog["shinyFilters"],
+        json!(["Any", "Star", "Square", "Star/Square"])
+    );
+    assert_eq!(catalog["abilities"][42], json!(["Inner Focus"]));
+    assert_eq!(catalog["abilityZh"]["Inner Focus"], "精神力");
+    assert_eq!(catalog["captureSpecies"][3], 150);
+
+    let support =
+        |req: Value| request(&core, "frlg.plan", json!({"request": req}))["runSupport"].clone();
+    let wild = support(golbat());
+    assert_eq!(
+        wild,
+        json!({"canRun": true, "reason": null, "captureOptions": true, "itemRngMode": true})
+    );
+    let starter = json!({"game":"fr_nx","sid":38448,"method":"Static 1","category":"Starter",
+        "pokemon":"Charmander","minAdvances":3000,"directMode":true,"directSeed":"7422","directAdvances":25296});
+    assert_eq!(
+        support(starter.clone()),
+        json!({"canRun": true, "reason": null, "captureOptions": false, "itemRngMode": false})
+    );
+    let mewtwo = json!({"game":"fr_nx","sid":38448,"method":"Static 1","category":"Legend",
+        "pokemon":"Mewtwo","minAdvances":3000,"directMode":true,"directSeed":"7422","directAdvances":25296});
+    assert_eq!(support(mewtwo)["captureOptions"], true);
+    let japanese = json!({"game":"fr_jpn_nx","sid":38448,"method":"Static 1","category":"Starter",
+        "pokemon":"Bulbasaur","minAdvances":3000,"maxAdvances":100000});
+    let jp = support(japanese.clone());
+    assert_eq!(jp["canRun"], false);
+    assert!(
+        jp["reason"]
+            .as_str()
+            .unwrap()
+            .contains("日版目前只支持搜索")
+    );
+
+    let Some(package) = std::env::var_os("FRLG_SCRIPT_PACKAGE") else {
+        eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过生成核对");
+        core.shutdown_drain().unwrap();
+        return;
+    };
+    let package = PathBuf::from(package).display().to_string();
+    let rx = core.subscribe_events();
+    request(
+        &core,
+        "devices.connectEasyCon",
+        json!({"port":VIRTUAL_EASYCON_PORT}),
+    );
+    request(
+        &core,
+        "devices.connectVideo",
+        json!({"api":"auto", "device":SYNTHETIC_VIDEO_ID}),
+    );
+    assert_eq!(
+        error_code(
+            &core,
+            "frlg.run",
+            json!({"packageDir": package, "request": japanese})
+        ),
+        "ROUTE_UNSUPPORTED"
+    );
+    // 从野生切到御三家后，页面隐藏的麻痹、点到为止和道具乱数仍是开的。
+    let started = request(
+        &core,
+        "frlg.run",
+        json!({"packageDir": package, "request": starter,
+               "options": {"paralysis": true, "falseSwipe": true, "itemRngMode": true, "partyEmptySlots": 3}}),
+    );
+    request(&core, "scripts.stop", json!({}));
+    wait_for(&rx, |event| {
+        event["type"] == "script.state"
+            && (event["state"]["status"] == "idle" || event["state"]["status"] == "error")
+    });
+    let main =
+        fs::read_to_string(PathBuf::from(started["project"].as_str().unwrap()).join("main.ecs"))
+            .unwrap();
+    for line in [
+        "$麻痹 = 0",
+        "$点到为止 = 0",
+        "$道具乱数模式 = 0",
+        "$队伍空位数量 = 1",
+    ] {
+        assert!(main.lines().any(|l| l == line), "{line}");
+    }
+    core.shutdown_drain().unwrap();
+}

@@ -385,6 +385,27 @@ pub fn game_text() -> &'static serde_json::Value {
     })
 }
 
+/// 特性的中文名，来自 frlg-auto-rng `assets/game_text.py` 的 `ABILITY_EN_TO_ZH`（原版界面的特性筛选文字）。
+pub fn ability_text() -> &'static serde_json::Value {
+    static TEXT: OnceLock<serde_json::Value> = OnceLock::new();
+    TEXT.get_or_init(|| {
+        serde_json::from_str(include_str!("../resources/data/ability_en_to_zh.json"))
+            .expect("内置 ability_en_to_zh.json 必须是合法 JSON")
+    })
+}
+
+/// 物种可有的特性英文名（去重，按特性槽顺序）。原版界面的特性筛选按这个列表给选项。
+pub fn species_abilities(species: u16) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for slot in personal(species, None).abilities {
+        let name = ability_name(slot);
+        if slot != 0 && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 /// 中文或英文地点名转为 Ten Lines 规范英文名，不区分大小写；不认识的名称原样（去首尾空白）返回。
 pub fn location_to_en(name: &str) -> String {
     static INPUTS: OnceLock<HashMap<String, String>> = OnceLock::new();

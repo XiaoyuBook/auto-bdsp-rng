@@ -146,6 +146,59 @@ impl PlanSummary {
     }
 }
 
+/// 定点目标中需要捕捉准备（麻痹、点到为止）的物种，同原版界面 `_CAPTURE_REQUIREMENT_SPECIES`。
+pub const CAPTURE_REQUIREMENT_SPECIES: [u16; 11] =
+    [97, 101, 143, 150, 175, 243, 244, 245, 249, 250, 386];
+
+/// 某个方案能否运行、哪些运行选项对它有效（FR-11）。界面按它显示选项，生成前按它清掉无效项。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSupport {
+    pub can_run: bool,
+    /// 不能运行的原因。
+    pub reason: Option<String>,
+    /// 麻痹、点到为止：野生目标，或需要捕捉准备的定点目标。
+    pub capture_options: bool,
+    /// 道具乱数模式与队伍空位：仅野生目标。
+    pub item_rng_mode: bool,
+}
+
+/// 按方案判断能否运行与有效选项。日版御三家的模式 10 尚未接入，日版方案只开放搜索。
+pub fn run_support(plan: &PlanSummary) -> RunSupport {
+    let wild = plan.is_wild();
+    let reason = if plan.game.contains("_jpn_") {
+        Some("日版目前只支持搜索方案，自动运行（日版御三家模式 10）尚未接入".to_owned())
+    } else if !plan.can_start {
+        Some(plan.route_summary.clone())
+    } else {
+        None
+    };
+    RunSupport {
+        can_run: reason.is_none(),
+        reason,
+        capture_options: wild || CAPTURE_REQUIREMENT_SPECIES.contains(&plan.species_id),
+        item_rng_mode: wild,
+    }
+}
+
+impl RunOptions {
+    /// 去掉对该方案无效的选项，避免界面隐藏的旧值仍写进脚本。
+    pub fn applicable(&self, support: &RunSupport) -> Self {
+        let mut options = self.clone();
+        if !support.capture_options {
+            options.paralysis = false;
+            options.false_swipe = false;
+        }
+        if !support.item_rng_mode {
+            options.item_rng_mode = false;
+        }
+        if !options.item_rng_mode {
+            options.party_empty_slots = 1;
+        }
+        options
+    }
+}
+
 /// 写入 ECS 的字面值。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EcsLiteral {

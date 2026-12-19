@@ -38,11 +38,14 @@
 
 ## 火红叶绿
 
-- `frlg.options` 返回版本、性格、定点目标、野生地点与中文名称。`frlg.settings` 和 `frlg.saveSettings` 读写配置目录下的 `frlg/settings.json`，内容为界面自定的对象，上限 64 KB。
-- `frlg.plan` 接收 `request`（字段同原版 `AutoSearchRequest`，驼峰命名），返回原版 `to_dict()` 结构并附 `seedMode`。新的搜索开始时取消旧的，`frlg.cancelPlan` 取消正在进行的搜索。错误码为 `INVALID_REQUEST`、`NO_MATCHING_TARGET`、`NO_REACHABLE_PLAN`、`WORK_LIMIT` 或 `CANCELLED`。
-- `frlg.package` 检查用户安装的 2.0 脚本包。`frlg.run` 生成运行工程到 `frlg/runs/<毫秒>/`（保留最近 3 个），按伊机控 1.6.4a 规则加载 `lib/` 与 `ImgLabel/`，在脚本槽运行。运行态、暂停、停止和 `PRINT` 输出与编辑器脚本相同；恢复时不接受编辑器文本。每次调度最多执行 512 条字节码，等待剩余 16 ms 以内改用高精度线程休眠。
-- 运行时提供 `OCR(x, y, w, h, 模型)` 内建函数，按源像素裁剪最新帧并用应用 OCR 识别；没有 OCR 引擎时返回 `OCR NOT SUPPORT`，参数无效返回 `OCR ARGS ERR!`。`supervision` 为真时开启原版的标签故障保护：阶段超出预算未推进或脚本报告失败，立即停止并写一条 `frlg` 警告日志。
-- `options.updatePrecalibration` 为真时，生成前读取 `frlg/precalibration.json` 中同一上下文的记录写进脚本；脚本正常跑完且输出了完整命中标记才保存，结果写一条 `frlg` 日志。中途停止或出错不更新。
+- `frlg.options` 返回版本、性格、闪光筛选（`shinyFilters`：不限、星形、方形、星形或方形）、各物种特性与中文名、需要捕捉准备的定点目标、定点目标、野生地点与中文名称。
+- `frlg.settings` 和 `frlg.saveSettings` 读写配置目录下的 `frlg/settings.json`，上限 64 KB。`packageDir`、`request`、`options`、`entry`、`supervision` 按字段解析；保存只改请求里出现的字段，原件中的其他字段原样保留。原件损坏、有重复字段或已知字段类型不符时，读取和保存都返回 `CONFIG_INVALID`，原件不变。写入串行进行，写独立临时文件后原子替换。
+- `frlg.plan` 接收 `request`（字段同原版 `AutoSearchRequest`，驼峰命名），返回原版 `to_dict()` 结构，另附 `seedMode`、方案编号 `planId` 和 `runSupport`（能否运行及原因、麻痹与点到为止是否有效、道具乱数是否有效）。新的搜索开始时取消旧的，`frlg.cancelPlan` 取消正在进行的搜索。自动选中的启动设置没有对应的 Seed 模式时返回 `SEED_MODE_UNSUPPORTED`，并说明改为手选模式。其他错误码为 `INVALID_REQUEST`、`NO_MATCHING_TARGET`、`NO_REACHABLE_PLAN`、`WORK_LIMIT` 或 `CANCELLED`。
+- `frlg.package` 与 `frlg.run` 共用一套脚本包检查：入口与库齐全、主脚本与库共 33 个文件、入口参数各出现一次、入口引用的标签都存在且方法已知、搜索范围在 1920×1080 内、模板可读且不大于范围、方法 14 的模板带透明通道。结果附脚本指纹和已核对的版本，未登记的指纹只给警告。
+- `frlg.run` 传回 `planId` 时沿用该方案，请求与搜索时不同返回 `PLAN_STALE`，编号失效返回 `PLAN_EXPIRED`。首键前依次检查脚本包、视频（当前代有 1920×1080 画面，否则 `VIDEO_UNAVAILABLE`）、方案能否运行（日版只开放搜索，`ROUTE_UNSUPPORTED`）和脚本自己的搜索下界（目标帧低于下界时 `PROJECT_FAILED`）。对目标无效的选项在生成前清掉。工程目录在 `frlg/runs/` 下独占创建，启动失败即删除，成功启动后才清理到最近 3 个。
+- 运行在脚本槽里，运行态、停止和 `PRINT` 输出与编辑器脚本相同，但不能暂停（`canPause` 为假，`scripts.pause` 返回 `NOT_PAUSABLE`）。标签按伊机控 1.6.4a 的编号求值，方法 14 为透明遮罩的归一化平方差。每次调度最多执行 512 条字节码，等待剩余 16 ms 以内改用高精度线程休眠。每次发键前和每轮调度都复核视频与阶段故障；视频断开、换源或分辨率改变时停止，只留归中，并写一条 `frlg` 警告。
+- 运行时提供 `OCR(x, y, w, h, 模型)` 内建函数，按源像素裁剪最新帧并用应用 OCR 识别；没有 OCR 引擎时返回 `OCR NOT SUPPORT`，参数无效返回 `OCR ARGS ERR!`。`supervision` 为真时开启原版的标签故障保护：阶段超出预算未推进时立即停止；脚本报告失败时在这条输出处中断，同批后续指令不再执行。故障只在收尾时报告一次。
+- `options.updatePrecalibration` 为真时，生成前读取 `frlg/precalibration.json`：Seed 值按上下文，帧值按有效帧奇偶方案与神秘礼物（`options.mysteryGiftEnabled`）所在的作用域。脚本自然跑完、没有阶段故障或视频问题、且输出了完整命中标记才保存，结果写一条 `frlg` 日志。
 
 ## 无硬件验证
 

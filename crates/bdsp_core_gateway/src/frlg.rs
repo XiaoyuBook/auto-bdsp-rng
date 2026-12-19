@@ -22,7 +22,9 @@ use frlg_automation::{
         script_corpus,
     },
     precalibration::{Context, FrameScope, MARKER_PREFIX as PRECALIBRATION_PREFIX, Store},
-    project::{Entry, PlanSummary, RunOptions, configure_template, write_project_with},
+    project::{
+        Entry, PlanSummary, RunOptions, configure_template, run_support, write_project_with,
+    },
     supervisor::StageSupervisor,
 };
 use frlg_rng::{
@@ -804,6 +806,9 @@ impl CoreGateway {
         check_seed_mode(&plan)?;
         let mut value = plan.to_json().map_err(plan_error)?;
         value["seedMode"] = json!(plan.seed_mode());
+        let summary = PlanSummary::from_plan(&plan)
+            .map_err(|reason| GatewayError::coded("INVALID_REQUEST", reason))?;
+        value["runSupport"] = json!(run_support(&summary));
         value["planId"] = json!(
             self.frlg
                 .plans
@@ -840,17 +845,17 @@ impl CoreGateway {
         }
         let summary = PlanSummary::from_plan(&plan)
             .map_err(|reason| GatewayError::coded("INVALID_REQUEST", reason))?;
-        if !summary.can_start {
-            return Err(GatewayError::coded(
-                "ROUTE_UNSUPPORTED",
-                summary.route_summary.clone(),
-            ));
+        let support = run_support(&summary);
+        if let Some(reason) = support.reason.clone() {
+            return Err(GatewayError::coded("ROUTE_UNSUPPORTED", reason));
         }
+        // 界面隐藏的选项不参与生成（FR-11）。
+        let options = command.options.applicable(&support);
         let plan_json = plan.to_json().map_err(plan_error)?;
-        let precalibration = if command.options.update_precalibration {
-            let context = Context::for_run(&summary, &command.options, command.entry)
+        let precalibration = if options.update_precalibration {
+            let context = Context::for_run(&summary, &options, command.entry)
                 .map_err(|reason| GatewayError::coded("INVALID_REQUEST", reason))?;
-            let scope = FrameScope::for_run(&command.options)
+            let scope = FrameScope::for_run(&options)
                 .map_err(|reason| GatewayError::coded("INVALID_REQUEST", reason))?;
             let store = Store::new(self.frlg_dir().join("precalibration.json"));
             let loaded = store
@@ -868,7 +873,7 @@ impl CoreGateway {
                 &out,
                 command.entry,
                 &summary,
-                &command.options,
+                &options,
                 plan_json.clone(),
                 precalibration
                     .as_ref()
@@ -1009,11 +1014,20 @@ fn frlg_options() -> Value {
         statics.insert(game.into(), Value::Object(categories));
     }
     let species: Vec<&str> = data::species_names().to_vec();
+    // 按图鉴编号排列，与 `species` 对齐。
+    let abilities: Vec<Vec<String>> = (0..species.len())
+        .map(|id| data::species_abilities(id as u16))
+        .collect();
     json!({
         "games": SUPPORTED_GAMES,
         "methods": ["Static 1", "All Wild Methods", "Wild 1", "Wild 2", "Wild 4"],
         "natures": data::NATURES,
+        // 闪光筛选与原版界面相同：不限、星形、方形、星形或方形。个体结果的分类另见 `shininess`（FR-12）。
+        "shinyFilters": ["Any", "Star", "Square", "Star/Square"],
         "shininess": data::SHININESS,
+        "abilities": abilities,
+        "abilityZh": data::ability_text(),
+        "captureSpecies": frlg_automation::project::CAPTURE_REQUIREMENT_SPECIES,
         "genders": data::GENDERS,
         "hiddenTypes": data::TYPES,
         "statics": statics,

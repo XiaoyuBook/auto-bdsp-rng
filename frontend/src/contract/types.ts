@@ -819,13 +819,15 @@ export interface Commands {
 
   'frlg.options': { req: {}; res: FrlgOptions };
   'frlg.settings': { req: {}; res: FrlgSettings };
+  /** 只改请求里出现的字段，其他已保存的字段保留；原件无效时返回 `CONFIG_INVALID` 且不改动。 */
   'frlg.saveSettings': { req: { settings: FrlgSettings }; res: null };
   'frlg.package': { req: { packageDir: string }; res: FrlgPackageInfo };
   /** 新的搜索开始时取消旧的；`frlg.cancelPlan` 取消正在进行的搜索。 */
   'frlg.plan': { req: { request: FrlgPlanRequest }; res: FrlgPlan };
   'frlg.cancelPlan': { req: {}; res: null };
   /** 生成工程并在脚本槽运行，运行态与停止沿用 `script.state` 和 `scripts.stop`。 */
-  'frlg.run': { req: { packageDir: string; entry: FrlgEntry; request: FrlgPlanRequest; options: FrlgRunOptions; supervision: boolean }; res: { project: string; plan: unknown; seedMode: number } };
+  /** `planId` 为 `frlg.plan` 的方案编号，运行沿用该方案；请求须与搜索时相同，否则返回 `PLAN_STALE`。 */
+  'frlg.run': { req: { packageDir: string; entry: FrlgEntry; request: FrlgPlanRequest; planId?: number; options: FrlgRunOptions; supervision: boolean }; res: { project: string; plan: unknown; seedMode: number } };
 }
 
 /**
@@ -913,6 +915,8 @@ export interface FrlgRunOptions {
   partyEmptySlots?: number;
   debugLogOutput?: number;
   frameParityScheme?: number;
+  /** 当前存档已开启神秘礼物：帧奇偶只能用方案 1，预校准帧值单独记录。 */
+  mysteryGiftEnabled?: boolean;
   recordShinyVideo?: boolean;
   stopOnNonTargetShiny?: boolean;
 }
@@ -932,13 +936,34 @@ export interface FrlgPlan {
   warnings: string[];
   search_summary: { matching_outcomes: number; reachable_outcomes: number; feasible_routes: number };
   seedMode: number | null;
+  /** 方案编号，运行时传回。 */
+  planId: number;
+  runSupport: FrlgRunSupport;
+}
+
+/** 方案能否运行、哪些运行选项对它有效。 */
+export interface FrlgRunSupport {
+  canRun: boolean;
+  reason: string | null;
+  /** 麻痹、点到为止 */
+  captureOptions: boolean;
+  /** 道具乱数模式与队伍空位 */
+  itemRngMode: boolean;
 }
 
 export interface FrlgOptions {
   games: string[];
   methods: string[];
   natures: string[];
+  /** 闪光筛选：Any、Star、Square、Star/Square */
+  shinyFilters: string[];
+  /** 个体结果的闪光分类 */
   shininess: string[];
+  /** 按全国图鉴号排列，每个物种可有的特性英文名 */
+  abilities: string[][];
+  abilityZh: Record<string, string>;
+  /** 需要捕捉准备的定点目标图鉴号 */
+  captureSpecies: number[];
   genders: string[];
   hiddenTypes: string[];
   /** 版本（fr/lg）→ 定点类别 → 目标英文名 */
@@ -950,7 +975,14 @@ export interface FrlgOptions {
   locationZh: Record<string, string>;
 }
 
-export interface FrlgPackageInfo { dir: string; formal: boolean; timeline: boolean; libraries: number; labels: number; problem: string | null }
+export interface FrlgPackageInfo {
+  dir: string; formal: boolean; timeline: boolean; libraries: number; labels: number; problem: string | null;
+  /** 主脚本与 lib 的指纹；检查未通过时为空 */
+  fingerprint?: string | null;
+  /** 已核对的脚本包版本，未登记的指纹为空 */
+  version?: string | null;
+  warnings?: string[];
+}
 
 /** 火红叶绿页面保存的设置，由前端自定结构。 */
 export interface FrlgSettings {
