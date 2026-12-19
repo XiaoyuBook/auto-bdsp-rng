@@ -119,7 +119,7 @@ it('独立表按总和跨页定位，复制与导出使用同一份查询结果'
 });
 
 // SPEC-05/09/22/31：正文仅供编辑。各场景只回显本次选择和修订，预检不能保存草稿或启动任务。
-it.each(['setup', 'fresh', 'capture', 'waiting', 'ocr', 'guard', 'starter', 'starterUnknown', 'tid', 'tidDone'] as const)(
+it.each(['setup', 'fresh', 'capture', 'waiting', 'shiny', 'ocr', 'guard', 'starter', 'starterUnknown', 'tid', 'tidDone'] as const)(
   '%s 预检关联本次请求，脚本内容不改变回执', async (scene) => {
     const backend = new SampleBackend();
     backend.boot(scene);

@@ -33,7 +33,7 @@ function scriptSelection(id: HuntScriptSlot | 'tidSeed' | 'tidNaming', label: st
 
 type Listener = (e: BackendEvent) => void;
 
-export type SceneId = 'setup' | 'capture' | 'waiting' | 'ocr' | 'guard' | 'starter' | 'starterUnknown' | 'tid' | 'tidDone' | 'fresh';
+export type SceneId = 'setup' | 'capture' | 'waiting' | 'shiny' | 'ocr' | 'guard' | 'starter' | 'starterUnknown' | 'tid' | 'tidDone' | 'fresh';
 
 const PREVIEW_PREFERENCES_KEY = 'auto-bdsp-rng.sample.preview';
 const SAMPLE_WORKSPACE_PREFERENCES_KEY = 'auto-bdsp-rng.sample.workspace';
@@ -1204,7 +1204,7 @@ export class SampleBackend implements Backend {
   /** SPEC-02: 仅在定点等待场景手动回放下一条固定进度，Adv 单位为帧，剩余时间以毫秒计。 */
   replayWaitingProgress() {
     if (this.run?.kind === 'hunt' && this.run.phase === 'waitTrigger') {
-      this.showProgress({ currentAdv: 2260, baseAdv: 0, targetAdv: 2485, triggerAdv: 2369, etaMs: 54000 });
+      this.showProgress({ currentAdv: 2260, baseAdv: 0, targetAdv: 2485, triggerAdv: 2369, etaMs: 54000, targetEtaMs: 111700 });
     }
   }
   private finishRun(report: StopReport) {
@@ -1374,8 +1374,12 @@ export class SampleBackend implements Backend {
     this.emit({ type: 'target.locked', runId, round: 4, candidate: rows[5], researched: !starter });
     if (scene === 'waiting') {
       this.setPhase('waitTrigger');
-      this.showProgress({ currentAdv: 2180, baseAdv: 0, targetAdv: 2485, triggerAdv: 2369, etaMs: 94000 });
+      this.showProgress({ currentAdv: 2180, baseAdv: 0, targetAdv: 2485, triggerAdv: 2369, etaMs: 94000, targetEtaMs: 151700 });
       this.tl('info', '同轮重新搜索完成', { reason: '静态样例回放' });
+    } else if (scene === 'shiny') {
+      // 过了触发帧：撞闪脚本运行期间只保留到达触发帧时的最后一份进度，由前端倒数到目标。
+      this.setPhase('shiny');
+      this.showProgress({ currentAdv: 2369, baseAdv: 0, targetAdv: 2485, triggerAdv: 2369, etaMs: 0, targetEtaMs: 57700 });
     } else if (scene === 'ocr') {
       this.setPhase('ocr');
     } else if (scene === 'guard') {

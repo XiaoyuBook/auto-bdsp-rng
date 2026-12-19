@@ -514,7 +514,7 @@ it('清空轮次与候选分页后，可以读取下一次运行的新候选', a
 
 // 属性回归：任一浏览器场景都只回放固定事件，不能启动前端计时器或 RNG 推进。
 it.each([
-  ['setup', null], ['fresh', null], ['capture', 'capture'], ['waiting', 'waitTrigger'], ['ocr', 'ocr'],
+  ['setup', null], ['fresh', null], ['capture', 'capture'], ['waiting', 'waitTrigger'], ['shiny', 'shiny'], ['ocr', 'ocr'],
   ['guard', 'reverseGuard'], ['starter', 'starterDialog'], ['starterUnknown', 'starterUnknown'],
   ['tid', 'waitTrigger'], ['tidDone', 'completed'],
 ] as const)('场景 %s 只发固定快照，经过时间不产生新进度', async (scene, expected) => {
@@ -527,13 +527,16 @@ it.each([
   const phase = events.filter((event) => event.type === 'phase').at(-1);
   expect(stop?.report.code ?? phase?.phase ?? null).toBe(expected);
   const snapshots = events.filter((event) => event.type === 'progress');
-  expect(snapshots).toHaveLength(expected === 'waitTrigger' || expected === 'starterDialog' ? 1 : 0);
+  expect(snapshots).toHaveLength(expected === 'waitTrigger' || expected === 'starterDialog' || expected === 'shiny' ? 1 : 0);
   if (snapshots.length) {
     const round = events.filter((event) => event.type === 'round.updated').at(-1)!.summary;
     const { progress } = snapshots[0];
     expect(progress).toMatchObject({ runId: round.runId, round: round.round, targetAdv: round.lockedAdv,
       triggerAdv: round.lockedAdv! - round.frozen.delay - round.frozen.scriptWaitFrames });
-    expect(progress.currentAdv).toBeLessThan(progress.triggerAdv);
+    // 撞闪场景停在刚到触发帧的最后一份采样，其余场景仍在等待。
+    if (expected === 'shiny') expect(progress.currentAdv).toBe(progress.triggerAdv);
+    else expect(progress.currentAdv).toBeLessThan(progress.triggerAdv);
+    if (progress.targetEtaMs !== undefined) expect(progress.targetEtaMs).toBeGreaterThanOrEqual(progress.etaMs);
   }
   expect(backend['timers'].size).toBe(0);
   const first = structuredClone(events);
