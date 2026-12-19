@@ -207,7 +207,7 @@ fn check_starter_dialog(
         };
         let mut config = full_hunt_config(json!({
             "target":{"species":species,"groups":[{"ivMin":target.ivs,"ivMax":target.ivs}]},
-            "seedConfigId":"config_hunt_replay.json","range":64,"maxWait":1000,
+            "wakeBeforeCapture":false,"seedConfigId":"config_hunt_replay.json","range":64,"maxWait":1000,
             "start":"capture","loop":{"kind":"once"},"starterAuto":sample["starterAuto"],
             "delay":{"strategy":"fixed","base":0,"nextEstimate":0,"window":5},
             "scripts":{"shiny":"shiny.txt"},"autoRecordOnShiny":false

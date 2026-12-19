@@ -58,13 +58,13 @@ fn fixture(mode: &str, ocr: bool) -> (Replay, Value, PathBuf) {
     let config = if mode == "hunt" {
         // SPEC-19：关闭判闪且没有反查槽，隔离脚本本身对引擎的需求。
         full_hunt_config(json!({
-            "target":{"species":491,"groups":[{}]},"seedConfigId":"config_hunt_replay.json",
+            "target":{"species":491,"groups":[{}]},"wakeBeforeCapture":false,"seedConfigId":"config_hunt_replay.json",
             "start":"script","range":295,"maxWait":295,"shinyThresholdSec":0,
             "scripts":{"seed":"seed.txt","shiny":"shiny.txt"}
         }))
     } else {
         save_template(&mut replay, "config_m2_tid.json", "tid");
-        json!({"targets":[573924],"seedConfigId":"config_m2_tid.json","range":13,"delay":2,
+        json!({"targets":[573924],"wakeBeforeCapture":false,"seedConfigId":"config_m2_tid.json","range":13,"delay":2,
             "start":"script","loop":{"kind":"once"},"scripts":{"seed":"seed.txt","naming":"shiny.txt"}})
     };
     (replay, config, file)

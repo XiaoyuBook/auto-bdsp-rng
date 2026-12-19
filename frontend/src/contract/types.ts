@@ -247,6 +247,8 @@ export interface HuntConfig {
   starterAuto: boolean;
   /** SPEC-20: 判闪成功后由后端使用内建长按录像。 */
   autoRecordOnShiny: boolean;
+  /** 自动测种与校正前先按 L 唤醒暗屏，等画面恢复后再识别眼睛；缺省视为开启。 */
+  wakeBeforeCapture?: boolean;
   /** 普通定点判闪阈值。0 表示关闭自动 OCR 判闪。 */
   shinyThresholdSec: number;
   /** 御三家独立判闪阈值，缺省为 5 秒。 */
@@ -267,6 +269,8 @@ export interface TidConfig {
   start: Exclude<StartPoint, 'correction'>;
   loop: LoopMode;
   scripts: { seed?: string | null; naming?: string | null };
+  /** 自动测种前先按 L 唤醒暗屏，等画面恢复后再识别眼睛；缺省视为开启。 */
+  wakeBeforeCapture?: boolean;
 }
 
 /** 启动前检查项，由后端根据起点和配置给出；前端负责呈现与“就地补齐”入口 */

@@ -126,6 +126,7 @@ export class SampleBackend implements Backend {
     scripts: { seed: 'BDSP测种.txt', advance: 'bdsp过帧.txt', shiny: null, reverse: '捕捉反查脚本.txt' },
     starterAuto: false,
     autoRecordOnShiny: true,
+    wakeBeforeCapture: true,
     starterShinyThresholdSec: 5,
     syncMode: 'off',
     shinyThresholdSec: 4,
@@ -142,6 +143,7 @@ export class SampleBackend implements Backend {
     start: 'script',
     loop: { kind: 'infinite' },
     scripts: { seed: 'id测种.txt', naming: '取名.txt' },
+    wakeBeforeCapture: true,
   };
 
   ocrRegions: OcrRegion[] = [

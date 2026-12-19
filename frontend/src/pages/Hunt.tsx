@@ -16,7 +16,7 @@ import { SeedConfigField, SeedEditCard, useScopedSeedEditor, useSeedConfigs } fr
 import { ABILITY_TEXT, FILTER_KEYS, GENDER_TEXT, IV_RANGE, RULE_TEXT, SHINY_TEXT, SIZE_RANGE, STAT_RANGE, activeFields, characteristicName, characteristicOptions, clearFilterField, emptyGroup, filterCharacteristicIds, fixedReason, groupConflicts, groupParts, isShinyFilter, normalizeSizeRange, normalizeTargetFilter, possibleValues, seedFilterField, targetSummary, type FilterKey } from '../lib/target';
 import { fmtInt, normSeed } from '../lib/format';
 import {
-  AdvAxis, CandidateCard, Countdown, FrozenCard, HUNT_PHASES, PhaseStrip, RecentRounds, RunBar, STARTER_PHASES, SeedLine, StopReportCard, Timeline, phaseName,
+  AdvAxis, CandidateCard, Countdown, FrozenCard, HUNT_PHASES, PhaseStrip, RecentRounds, RunBar, STARTER_PHASES, SeedLine, StopReportCard, Timeline, phaseName, phaseProgress,
 } from '../ui/run';
 
 /** 过场校正配置槽按已保存的 ID 选择。每次补齐序号变化时定位到该槽，缺失的 ID 留给玩家选择。 */
@@ -432,6 +432,10 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
                 kinds={['normal']}
                 onChange={(id) => set({ seedConfigId: id })}
               />
+              <div className="lrow">
+                {rowKey(<label htmlFor="hunt-wake-before-capture">采集前唤醒画面</label>, '自动测种和校正前先按一次 L，等 1 秒画面变亮后再识别眼睛，避免暗屏被误判成闭眼。')}
+                <input id="hunt-wake-before-capture" className="switch" type="checkbox" checked={cfg.wakeBeforeCapture !== false} onChange={(e) => set({ wakeBeforeCapture: e.target.checked })} />
+              </div>
             </div>
           </section>
         </div>
@@ -1056,7 +1060,7 @@ export function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (updat
             {p ? <Countdown task={task} label={starter ? '距选择精灵 · 预计' : '距撞闪脚本启动 · 预计'} /> : task.capture && isBlinkPhase(task.phase) ? <div className="big mono"><small>眨眼</small>{task.capture.done}/{task.capture.total}</div> : null}
           </div>
           <div className="run-hero-b">
-            <PhaseStrip phases={phases} phase={task.phase} startSkip={task.startPoint === 'capture' ? 1 : task.startPoint === 'correction' ? 4 : undefined} />
+            <PhaseStrip phases={phases} phase={task.phase} progress={phaseProgress(task)} startSkip={task.startPoint === 'capture' ? 1 : task.startPoint === 'correction' ? 4 : undefined} />
             {p && s && <AdvAxis p={p} delay={s.frozen.delay} waitFrames={s.frozen.scriptWaitFrames} triggerLabel={starter ? '按 A 选择' : '启动撞闪脚本'} />}
           </div>
           <dl className="metrics">

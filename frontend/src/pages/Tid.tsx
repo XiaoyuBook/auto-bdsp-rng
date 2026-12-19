@@ -8,7 +8,7 @@ import { NumInput, Seg } from '../ui/common';
 import { ScriptPicker } from '../ui/ScriptPicker';
 import { SeedConfigField } from '../ui/SeedConfigEditor';
 import { fmtDateTime, fmtDuration, fmtInt, tid6 } from '../lib/format';
-import { AdvAxis, ControllerNeutralInfo, Countdown, PhaseStrip, RunBar, SeedLine, StopReportCard, TID_PHASES, Timeline, RecentRounds } from '../ui/run';
+import { AdvAxis, ControllerNeutralInfo, Countdown, PhaseStrip, phaseProgress, RunBar, SeedLine, StopReportCard, TID_PHASES, Timeline, RecentRounds } from '../ui/run';
 
 type TidView = 'run' | 'config' | 'id-table';
 // SPEC-22: Adv 范围含上限，和自动流程预检一致；六位目标号码另有自己的上限。
@@ -219,6 +219,11 @@ function TidConfigView({ cfg, setCfg, tabs, submit, saving, dirty, onStarted }: 
               </div>
               <span className="hint">完成取名后，请查看游戏内的训练家卡片并人工核对 ID。</span>
               <SeedConfigField scope="tid.seed" label="TID Seed 配置（眼睛识别）" value={cfg.seedConfigId} kinds={['tid']} onChange={(id) => set({ seedConfigId: id })} testId="tid-config" />
+              <label className="chk" title="自动测种前先按一次 L，等 1 秒画面变亮后再识别眼睛，避免暗屏被误判成闭眼。">
+                <input type="checkbox" checked={cfg.wakeBeforeCapture !== false} onChange={(e) => set({ wakeBeforeCapture: e.target.checked })} data-testid="tid-wake-before-capture" />
+                采集前唤醒画面
+                <span className="hint">先按一次 L，等画面变亮再识别眼睛</span>
+              </label>
             </div>
           </section>
           <section className={'step ' + (miss.some((m) => m.group === 'script') ? 'missing' : '')}>
@@ -343,7 +348,7 @@ function TidRun({ tabs, onBack }: { tabs: ReactNode; onBack: () => void }) {
             {p ? <Countdown task={task} label="距取名启动 · 预计" /> : task.capture ? <div className="big mono"><small>眨眼</small>{task.capture.done}/{task.capture.total}</div> : null}
           </div>
           <div className="run-hero-b">
-            <PhaseStrip phases={TID_PHASES} phase={task.phase} />
+            <PhaseStrip phases={TID_PHASES} phase={task.phase} progress={phaseProgress(task)} />
             {p && <AdvAxis p={p} delay={task.summary?.frozen.delay ?? 0} waitFrames={0} triggerLabel="运行取名脚本" delayLabel="取名脚本提前触发的帧数" />}
           </div>
           <dl className="metrics">

@@ -8,6 +8,7 @@ export const I = {
   tid: ({ s, ...p }: P) => (<svg {...base(s, p)}><rect x="3" y="5" width="18" height="14" rx="2" /><circle cx="9" cy="11" r="2.2" /><path d="M6 16c.8-1.6 2-2.3 3-2.3s2.2.7 3 2.3M14.5 10h4M14.5 13.5h3" /></svg>),
   table: ({ s, ...p }: P) => (<svg {...base(s, p)}><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 9.5h18M3 15h18M9 4v16" /></svg>),
   eye: ({ s, ...p }: P) => (<svg {...base(s, p)}><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z" /><circle cx="12" cy="12" r="2.8" /></svg>),
+  eyeOff: ({ s, ...p }: P) => (<svg {...base(s, p)}><path d="M6.5 7.2C3.7 8.9 2 12 2 12s3.6 6.5 10 6.5c1.9 0 3.6-.6 5-1.4M10 5.7c.6-.1 1.3-.2 2-.2 6.4 0 10 6.5 10 6.5s-.9 1.6-2.6 3.3" /><path d="M9.9 10a2.8 2.8 0 0 0 4 4" /><path d="M3 3l18 18" /></svg>),
   calc: ({ s, ...p }: P) => (<svg {...base(s, p)}><rect x="5" y="3" width="14" height="18" rx="2" /><path d="M8.5 7.5h7M8.5 12h.01M12 12h.01M15.5 12h.01M8.5 15.5h.01M12 15.5h.01M15.5 15.5h.01" /></svg>),
   code: ({ s, ...p }: P) => (<svg {...base(s, p)}><path d="M8.5 7 3.5 12l5 5M15.5 7l5 5-5 5M13.5 4.5l-3 15" /></svg>),
   ocr: ({ s, ...p }: P) => (<svg {...base(s, p)}><path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16M8 9.5h8M8 12h8M8 14.5h5" /></svg>),

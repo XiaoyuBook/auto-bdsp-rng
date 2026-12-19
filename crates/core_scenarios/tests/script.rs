@@ -711,6 +711,7 @@ fn cancel_tid_during_capture(boundary: &str) {
     config["seedConfigId"] = saved["id"].clone();
     config["scripts"] = json!({"naming":"取名 回放.ecs"});
     config["targets"] = json!([123456]);
+    config["wakeBeforeCapture"] = json!(false);
     config["start"] = json!("capture");
     config["loop"] = json!({"kind":"once"});
 
