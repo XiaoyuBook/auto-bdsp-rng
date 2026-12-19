@@ -3344,7 +3344,7 @@ $小数 = [1.5]
 $小数[0] = 2
 $结果 = $表[0] & \",\" & $表[1] & \",\" & $表[2] & \",\" & $格[1][0] & \",\" & $小数[0]
 PRINT $结果
-IF \"ZUBAT\" IN OCR(310, 141, 360, 53, \"frlg_battle\")
+IF \"ZUBAT\" IN OCR(310, 141, 360, 53, \"battle_names\")
 $有 = 2 in [1, 2]
 $无 = '3' in ['1']
 PRINT 命中 & $有 & $无
@@ -3381,7 +3381,7 @@ PRINT 不会执行";
             ScriptValue::Int(141),
             ScriptValue::Int(360),
             ScriptValue::Int(53),
-            ScriptValue::Text("frlg_battle".into()),
+            ScriptValue::Text("battle_names".into()),
         ]]
     );
 
