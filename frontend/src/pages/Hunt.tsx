@@ -5,9 +5,9 @@ import { applyHuntDelayUpdates, DEFAULT_HUNT_PROFILE, huntDelay, huntDelayUpdate
 import { activeSave, profileOf, sameProfile, VERSION_LABELS, versionConflict } from '../lib/saves';
 import { openSaves, useSaves } from '../ui/Saves';
 import { HuntDelayModal } from './HuntDelayModal';
-import { api, beginSeedEdit, clearFix, dismissTask, isBlinkPhase, missingRequired, preflightItems, taskStopping, refreshSaves, requestFix, setState, shallow, toast, useStore, getState } from '../store';
+import { api, beginSeedEdit, clearFix, dismissTask, isBlinkPhase, missingRequired, pastTrigger, preflightItems, projectedAdv, taskStopping, refreshSaves, requestFix, setState, shallow, toast, useStore, getState } from '../store';
 import { I, Spinner } from '../ui/icons';
-import { HintIcon, Modal, NumInput, Seg, Sprite, rowKey } from '../ui/common';
+import { HintIcon, Modal, NumInput, Seg, Sprite, rowKey, useNow } from '../ui/common';
 import { ScriptPicker } from '../ui/ScriptPicker';
 import { STATS, STATS_SHORT, isStarter, spName, speciesById } from '../data/game';
 import { DESKTOP_CHARACTERISTICS } from '../desktop/characteristics';
@@ -994,9 +994,12 @@ export function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (updat
   const nextEstimate = current?.value ?? est?.nextEstimate ?? s?.frozen.delay ?? profile.nextEstimate;
   const nextReason = current?.reason ?? (est ? '已按最新设置和样本估算，下轮生效' : undefined);
   const delay = { ...profile, nextEstimate };
-  const p = task.progress;
-  const loopText = task.loop.kind === 'infinite' ? '无限循环' : task.loop.kind === 'count' ? `共 ${task.loop.count} 轮` : '单次';
   const stopped = task.status === 'stopped';
+  // 过了触发帧后脚本独占流程、后端不再采样：按距目标的预计时间推算当前 Adv，直到判闪结束。
+  const past = !stopped && pastTrigger(task);
+  useNow(100, past && task.status === 'running');
+  const p = task.progress && past ? { ...task.progress, currentAdv: projectedAdv(task.progress) } : task.progress;
+  const loopText = task.loop.kind === 'infinite' ? '无限循环' : task.loop.kind === 'count' ? `共 ${task.loop.count} 轮` : '单次';
 
   const nowText = useMemo(() => {
     if (stopped) return undefined;
@@ -1057,7 +1060,7 @@ export function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (updat
               </div>
               <div className="what" data-testid="headline">{headline.what}<small>{headline.sub}</small></div>
             </div>
-            {p ? <Countdown task={task} label={starter ? '距选择精灵 · 预计' : '距撞闪脚本启动 · 预计'} /> : task.capture && isBlinkPhase(task.phase) ? <div className="big mono"><small>眨眼</small>{task.capture.done}/{task.capture.total}</div> : null}
+            {p ? <Countdown task={task} toTarget={past} label={past ? '距目标 · 预计' : starter ? '距选择精灵 · 预计' : '距撞闪脚本启动 · 预计'} /> : task.capture && isBlinkPhase(task.phase) ? <div className="big mono"><small>眨眼</small>{task.capture.done}/{task.capture.total}</div> : null}
           </div>
           <div className="run-hero-b">
             <PhaseStrip phases={phases} phase={task.phase} progress={phaseProgress(task)} startSkip={task.startPoint === 'capture' ? 1 : task.startPoint === 'correction' ? 4 : undefined} />
@@ -1067,7 +1070,9 @@ export function HuntRun({ cfg, saveDelay }: { cfg: HuntConfig; saveDelay: (updat
             <div className="metric"><dt>当前 Adv</dt><dd className="num sig">{fmtInt(p?.currentAdv)}</dd></div>
             <div className="metric"><dt>触发帧 <span title="目标 Adv − 本轮 delay − _闪帧" className="dim"><I.info s={11} /></span></dt><dd className="num" style={{ color: 'var(--link)' }}>{fmtInt(p?.triggerAdv)}</dd></div>
             <div className="metric"><dt>目标 Adv</dt><dd className="num gold">{fmtInt(p?.targetAdv ?? task.locked?.adv)}</dd></div>
-            <div className="metric"><dt>距触发</dt><dd className="num">{p ? fmtInt(Math.max(0, p.triggerAdv - p.currentAdv)) : '—'}<small>帧</small></dd></div>
+            {past && p
+              ? <div className="metric"><dt>距目标 <span title="脚本运行期间无法观测眨眼，按时间线预计" className="dim"><I.info s={11} /></span></dt><dd className="num">{fmtInt(Math.max(0, p.targetAdv - p.currentAdv))}<small>帧</small></dd></div>
+              : <div className="metric"><dt>距触发</dt><dd className="num">{p ? fmtInt(Math.max(0, p.triggerAdv - p.currentAdv)) : '—'}<small>帧</small></dd></div>}
           </dl>
         </section>
       )}

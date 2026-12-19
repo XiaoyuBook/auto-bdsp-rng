@@ -274,6 +274,7 @@ fn terminal_event_has_identical_frozen_round_frame_and_stop_evidence() {
             target_adv: 208,
             trigger_adv: 28,
             eta_ms: -100.0,
+            target_eta_ms: None,
             adv_per_sec: Some(60.0),
         })
         .unwrap();
@@ -445,6 +446,40 @@ fn terminal_event_has_identical_frozen_round_frame_and_stop_evidence() {
         ),
         Err(LedgerError::InvalidRoundSequence)
     );
+}
+
+#[test]
+fn progress_target_eta_is_optional_and_legacy_json_is_accepted() {
+    let key = RoundKey::new("progress-compat", 1);
+    let progress = Progress {
+        key: key.clone(),
+        at: 1,
+        current_adv: 10,
+        base_adv: 0,
+        target_adv: 20,
+        trigger_adv: 15,
+        eta_ms: 100.0,
+        target_eta_ms: None,
+        adv_per_sec: Some(60.0),
+    };
+    let value = serde_json::to_value(&progress).unwrap();
+    assert!(!value.as_object().unwrap().contains_key("targetEtaMs"));
+    let restored: Progress = serde_json::from_value(value).unwrap();
+    assert_eq!(restored, progress);
+
+    let legacy = serde_json::json!({
+        "runId": key.run_id,
+        "round": key.round,
+        "at": 1,
+        "currentAdv": 10,
+        "baseAdv": 0,
+        "targetAdv": 20,
+        "triggerAdv": 15,
+        "etaMs": 100.0,
+        "advPerSec": 60.0
+    });
+    let restored: Progress = serde_json::from_value(legacy).unwrap();
+    assert_eq!(restored.target_eta_ms, None);
 }
 
 #[test]

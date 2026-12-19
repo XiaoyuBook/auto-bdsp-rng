@@ -1076,6 +1076,29 @@ export function etaNow(p: TaskView['progress'], now?: number) {
   return Math.max(0, p.etaMs - age - Math.max(0, elapsed));
 }
 
+/** 距目标 Adv 的剩余毫秒，按 etaNow 的同一套收件时刻插值；后端未给出时返回 NaN。 */
+export function targetEtaNow(p: TaskView['progress'], now?: number) {
+  if (p?.targetEtaMs === undefined) return NaN;
+  return etaNow({ ...p, etaMs: p.targetEtaMs }, now);
+}
+
+/**
+ * 过了触发帧后撞闪脚本独占流程，后端不再采样。按最后一份进度在采样帧与目标 Adv 之间
+ * 随剩余时间线性推算当前 Adv，结果落在 [采样帧, 目标] 内且随时间不减；缺 targetEtaMs 时原样返回采样帧。
+ */
+export function projectedAdv(p: NonNullable<TaskView['progress']>, now?: number) {
+  const span = p.targetAdv - p.currentAdv;
+  if (p.targetEtaMs === undefined || span <= 0) return p.currentAdv;
+  if (!(p.targetEtaMs > 0)) return p.targetAdv;
+  const left = Math.min(1, targetEtaNow(p, now) / p.targetEtaMs);
+  return p.targetAdv - Math.ceil(span * left);
+}
+
+/** 定点已过触发帧、撞闪脚本或判闪在跑，且后端给出了距目标的预计时间。 */
+export function pastTrigger(task: Pick<TaskView, 'phase' | 'progress'>) {
+  return (task.phase === 'shiny' || task.phase === 'ocr') && task.progress?.targetEtaMs !== undefined;
+}
+
 /** 属于眨眼观测的自动流程阶段：捕获 Seed、校正推进和补救重测均会推送 capture.progress。 */
 export function isBlinkPhase(phase?: Phase): boolean {
   return phase === 'capture' || phase === 'correction' || phase === 'reseed';

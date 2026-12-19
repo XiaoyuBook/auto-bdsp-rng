@@ -152,7 +152,8 @@ impl HuntRound<'_, '_, '_> {
         match timing {
             FinalTiming::Missed => return Ok(false),
             FinalTiming::Wait => {
-                if !self.wait_hit_trigger(position, selection)? {
+                let target_due_sec = due_sec(self.ctx, &position.anchor, selection.candidate.adv)?;
+                if !self.wait_hit_trigger(position, selection, target_due_sec)? {
                     return Ok(false);
                 }
             }
@@ -164,7 +165,41 @@ impl HuntRound<'_, '_, '_> {
                 flash_frames = Some(frames);
             }
         }
+        let (target_due_sec, trigger_due_sec) = if timing == FinalTiming::Wait {
+            (None, None)
+        } else {
+            (
+                due_sec(self.ctx, &position.anchor, selection.candidate.adv)?,
+                due_sec(self.ctx, &position.anchor, selection.trigger)?,
+            )
+        };
         self.phase(Phase::Shiny, "运行撞闪脚本")?;
+        if timing != FinalTiming::Wait {
+            // SPEC-11/31：校准和缩短路径没有等待循环，进入撞闪脚本前补一条目标进度，
+            // 让判闪阶段仍能显示当前 Adv、目标帧和倒计时。
+            let now = self.ctx.now_sec();
+            let progress = Progress {
+                key: self.key.clone(),
+                at: (self.ctx.wall_now_ms)(),
+                current_adv: current,
+                base_adv: position.anchor.advances,
+                target_adv: selection.candidate.adv,
+                trigger_adv: selection.trigger as i64,
+                eta_ms: trigger_due_sec.map_or(0.0, |due_sec| (due_sec - now) * 1000.0),
+                // 展示估计失败时保留旧字段并让前端回退，不新增停机路径。
+                target_eta_ms: target_due_sec.map(|due_sec| (due_sec - now) * 1000.0),
+                adv_per_sec: match position.anchor.mode {
+                    AdvanceMode::Tracking { npc } | AdvanceMode::Player { npc } => {
+                        Some((u64::from(npc) + 1) as f64 / TRACKING_PERIOD_SEC)
+                    }
+                    _ => None,
+                },
+            };
+            self.ctx.ledger.set_progress(progress.clone())?;
+            self.ctx
+                .sink
+                .on_event(WorkflowEvent::ProgressUpdated { progress });
+        }
         // SPEC-07 / SPEC-11: 解释器准备后复核触发帧；敲首键前启动普通监看，游走等进战信号。
         let roamer = self.runner.frozen.encounter.roamer;
         let ctx = self.ctx;
@@ -248,6 +283,7 @@ impl HuntRound<'_, '_, '_> {
         &mut self,
         position: &Position,
         selection: &Selection,
+        target_due_sec: Option<f64>,
     ) -> Result<bool, WorkflowFailure> {
         self.phase(Phase::WaitTrigger, "等待撞闪触发帧")?;
         // SPEC-03: 时间线的推进包含野生宝可梦随机跳帧，必须共用时间线反解而非线性估计。
@@ -286,6 +322,8 @@ impl HuntRound<'_, '_, '_> {
                     target_adv: selection.candidate.adv,
                     trigger_adv: selection.trigger as i64,
                     eta_ms,
+                    // SPEC-11：目标 ETA 仅用于展示，无法估计时交给前端回退旧显示。
+                    target_eta_ms: target_due_sec.map(|due_sec| (due_sec - now) * 1000.0),
                     adv_per_sec,
                 };
                 self.ctx.ledger.set_progress(progress.clone())?;
@@ -295,9 +333,6 @@ impl HuntRound<'_, '_, '_> {
                 sample_at_sec = now + 0.5;
             }
             if current >= selection.trigger {
-                self.ctx.sink.on_event(WorkflowEvent::ProgressCleared {
-                    run_id: self.key.run_id.clone(),
-                });
                 if current > selection.trigger {
                     return Ok(false);
                 }
@@ -309,6 +344,21 @@ impl HuntRound<'_, '_, '_> {
         }
         Ok(true)
     }
+}
+
+/// 计算展示用的目标时刻。时钟无法反解只让目标 ETA 为 None，不新增停机路径；
+/// 反解期间的取消和设备故障照常上抛。
+pub(super) fn due_sec(
+    ctx: &AutomationContext<'_>,
+    anchor: &bdsp_rng::blink::AdvAnchor,
+    target: u64,
+) -> Result<Option<f64>, WorkflowFailure> {
+    Ok(match TimelineClock::new(anchor) {
+        Some(mut clock) if target > anchor.advances => {
+            clock.seek(target, || ctx.check())?.map(|(at, _)| at)
+        }
+        _ => time_to_adv_sec(anchor, target),
+    })
 }
 
 #[cfg(test)]

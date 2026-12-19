@@ -385,6 +385,8 @@ export interface Progress {
   triggerAdv: number;
   /** 距触发帧的预计剩余时间（后端按活帧模型计算） */
   etaMs: number;
+  /** 距目标 Adv 的预计剩余时间；定点撞闪会给出，供过了触发帧后继续倒数（后端按活帧模型计算） */
+  targetEtaMs?: number;
   /** 后端认为的当前帧速率（帧/秒），仅用于展示 */
   advPerSec?: number;
 }

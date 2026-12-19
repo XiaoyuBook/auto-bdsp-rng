@@ -162,6 +162,9 @@ pub struct Progress {
     pub trigger_adv: i64,
     /// 估计距触发位置的毫秒数，负值表示预计已迟到。
     pub eta_ms: f64,
+    /// 估计距锁定目标位置的毫秒数，负值表示预计已过目标。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_eta_ms: Option<f64>,
     /// 估计推进速率，单位为帧/秒。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adv_per_sec: Option<f64>,

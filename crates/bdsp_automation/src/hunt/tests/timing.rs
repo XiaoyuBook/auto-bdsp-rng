@@ -1,4 +1,5 @@
 use super::*;
+use crate::hunt::timing::due_sec;
 
 #[test]
 fn one_frozen_advance_script_gets_current_frames_and_selects_the_recovery_route() {
@@ -784,8 +785,182 @@ fn spec31_original_final_adjust_and_fixed_wait_boundaries() {
             u64::from(defined && (6..60).contains(&remaining))
         );
         assert_eq!(round.get_script("shiny").unwrap().script_wait_frames, fixed);
+        if expected_ms.is_some() {
+            let has_target_eta = {
+                let events = h.sink.0.lock().unwrap();
+                events.iter().rev().find_map(|event| match event {
+                    WorkflowEvent::ProgressUpdated { progress } => Some(
+                        progress
+                            .target_eta_ms
+                            .is_some_and(|target_eta| target_eta + 1e-6 >= progress.eta_ms),
+                    ),
+                    _ => None,
+                })
+            };
+            assert_eq!(has_target_eta, Some(true));
+        }
     }
     assert!(text.starts_with("_闪帧 = 60"));
+}
+
+#[test]
+fn custom_hit_keeps_progress_at_exact_trigger_until_shiny_script_finishes() {
+    // SPEC-11：撞闪脚本开始后仍保留当前进度，判闪阶段结束前不能清空玩家可见的目标信息。
+    let h = Harness::new();
+    let sleep = |duration, _: &arbiter::CancelToken| {
+        h.now.advance_by(duration);
+    };
+    let ctx = h.context(&sleep);
+    let mut run = fixture_run(
+        ctx.expected_video_gen,
+        ctx.expected_controller_gen,
+        LoopMode::Once,
+    );
+    run.prepared.scripts.insert(
+        "shiny".into(),
+        FrozenScript::compile(&ScriptBundle::standalone("撞闪.ecs", "HOME 1")).unwrap(),
+    );
+    run.prepared.first_round.delay = 0;
+    run.prepared.first_round.script_wait_frames = 0;
+    let provider = Provider::default();
+    let runner = HuntRunner::new(run, &provider);
+    let key = RoundKey::new(ctx.permit.run_id(), 1);
+    let mut round = start_search(&runner, &ctx, &key);
+    let seed = SeedPair64(1, 2);
+    let mut position = Position {
+        seed,
+        anchor: AdvAnchor {
+            state: seed.into(),
+            advances: 0,
+            measured_at_sec: 0.0,
+            mode: AdvanceMode::Tracking { npc: 0 },
+        },
+    };
+    let mut candidate = test_candidate(&round, seed);
+    candidate.adv = 3;
+    let selection = Selection {
+        trigger: 2,
+        candidate,
+    };
+
+    assert!(
+        round
+            .hit(
+                &mut position,
+                &selection,
+                &mut || {},
+                &ctx.permit.cancel_token(),
+            )
+            .unwrap()
+    );
+    let events = h.sink.0.lock().unwrap();
+    let progress = events.iter().rev().find_map(|event| match event {
+        WorkflowEvent::ProgressUpdated { progress } => Some(progress),
+        _ => None,
+    });
+    assert!(progress.is_some_and(|progress| {
+        progress
+            .target_eta_ms
+            .is_some_and(|target_eta| target_eta >= progress.eta_ms)
+    }));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, WorkflowEvent::ProgressCleared { .. }))
+    );
+}
+
+#[test]
+fn custom_hit_target_eta_leads_trigger_eta_by_the_remaining_frames() {
+    // SPEC-11：线性走表下，距目标与距触发的预计时间恰好相差 (目标 − 触发) 个推进周期，
+    // 且到达触发帧后直到脚本结束都不清空进度。穷举小范围的触发帧与跨度。
+    for trigger in 1..=5u64 {
+        for span in 0..=8u64 {
+            let h = Harness::new();
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                h.now.advance_by(duration);
+            };
+            let ctx = h.context(&sleep);
+            let mut run = fixture_run(
+                ctx.expected_video_gen,
+                ctx.expected_controller_gen,
+                LoopMode::Once,
+            );
+            run.prepared.scripts.insert(
+                "shiny".into(),
+                FrozenScript::compile(&ScriptBundle::standalone("撞闪.ecs", "HOME 1")).unwrap(),
+            );
+            let provider = Provider::default();
+            let runner = HuntRunner::new(run, &provider);
+            let key = RoundKey::new(ctx.permit.run_id(), 1);
+            let mut round = start_search(&runner, &ctx, &key);
+            let seed = SeedPair64(1, 2);
+            let mut position = Position {
+                seed,
+                anchor: AdvAnchor {
+                    state: seed.into(),
+                    advances: 0,
+                    measured_at_sec: 0.0,
+                    mode: AdvanceMode::Tracking { npc: 0 },
+                },
+            };
+            let mut candidate = test_candidate(&round, seed);
+            candidate.adv = trigger + span;
+            let selection = Selection { trigger, candidate };
+            let case = format!("trigger {trigger} span {span}");
+            assert!(
+                round
+                    .hit(
+                        &mut position,
+                        &selection,
+                        &mut || {},
+                        &ctx.permit.cancel_token()
+                    )
+                    .unwrap(),
+                "{case}"
+            );
+            let events = h.sink.0.lock().unwrap();
+            let samples: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    WorkflowEvent::ProgressUpdated { progress } => Some(progress),
+                    _ => None,
+                })
+                .collect();
+            assert!(!samples.is_empty(), "{case}");
+            let expected = span as f64 * bdsp_rng::blink::TRACKING_PERIOD_SEC * 1000.0;
+            for progress in samples {
+                let lead = progress.target_eta_ms.expect(&case) - progress.eta_ms;
+                assert!(
+                    (lead - expected).abs() < 1e-3,
+                    "{case}: lead {lead} expected {expected}"
+                );
+            }
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, WorkflowEvent::ProgressCleared { .. })),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn target_eta_estimate_failure_uses_none_fallback() {
+    // SPEC-11：目标 ETA 只是展示估计，时钟无法反解时用 None 让前端回退旧显示。
+    let h = Harness::new();
+    let sleep = |duration, _: &arbiter::CancelToken| {
+        h.now.advance_by(duration);
+    };
+    let ctx = h.context(&sleep);
+    let anchor = AdvAnchor {
+        state: SeedPair64(1, 2).into(),
+        advances: 0,
+        measured_at_sec: f64::NAN,
+        mode: AdvanceMode::Tracking { npc: 0 },
+    };
+    assert_eq!(due_sec(&ctx, &anchor, 10).unwrap(), None);
 }
 
 #[test]

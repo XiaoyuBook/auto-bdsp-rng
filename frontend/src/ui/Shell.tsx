@@ -2,7 +2,7 @@ import { buildEyeOverlayRects, scoreView } from './MatchScore';
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { recentLogs } from '../lib/logs';
 import type { Commands, ControllerStick, LinkStatus, LogEntry, LogSource, VideoState } from '../contract/types';
-import { switchGame, api, closeVirtualPad, controllerOccupied, etaNow, gameSwitchLocked, handleVirtualPadShortcut, isBlinkPhase, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, toggleVirtualPad, useEyePreview, usePreviewFrame, useStore, getState, setState, type AppState } from '../store';
+import { switchGame, api, closeVirtualPad, controllerOccupied, etaNow, gameSwitchLocked, handleVirtualPadShortcut, isBlinkPhase, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, toggleVirtualPad, useEyePreview, usePreviewFrame, useStore, getState, setState, type AppState, pastTrigger, targetEtaNow } from '../store';
 import { I, Spinner } from './icons';
 import { Popover, Seed, useNow, Modal, Seg } from './common';
 import { applyHintMode, saveHintMode, type HintMode } from '../lib/hints';
@@ -180,6 +180,7 @@ export function Rail({ onScene, onPreview }: { onScene?: (id: string) => void; o
                   ['setup', '配置任务：缺一个撞闪脚本'],
                   ['capture', '定点：捕获 Seed'],
                   ['waiting', '定点：等待触发帧（第 4 轮）'],
+                  ['shiny', '定点：撞闪脚本运行中'],
                   ['ocr', '定点：OCR 判闪'],
                   ['guard', '定点：反查保护停机'],
                   ['starter', '御三家全自动：对话推进中'],
@@ -267,10 +268,12 @@ function RunBeacon() {
   useNow(200, !!task?.progress);
   if (!task) return null;
   const p = task.progress;
-  const eta = etaNow(p);
+  // 过了触发帧改为倒数到目标 Adv；进度条表示等待触发，此时保持已满。
+  const past = pastTrigger(task);
+  const eta = past ? targetEtaNow(p) : etaNow(p);
   const pageOfTask = task.kind === 'tid' ? 'tid' : 'hunt';
   const total = p ? Math.max(1, p.triggerAdv - p.waitStartAdv) : 1;
-  const done = p ? Math.min(1, Math.max(0, (p.currentAdv - p.waitStartAdv) / total)) : 0;
+  const done = past ? 1 : p ? Math.min(1, Math.max(0, (p.currentAdv - p.waitStartAdv) / total)) : 0;
   const cls = taskStopping(task) ? 'stopping' : task.status === 'stopped' ? 'stopped' : '';
   const label = taskStopping(task) ? '正在停止…' : task.status === 'preparing' ? '正在准备…' : task.status === 'stopped' ? task.report?.title ?? '已停止' : `第 ${task.round} 轮 · ${task.phaseLabel}`;
   return (

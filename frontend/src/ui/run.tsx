@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { Candidate, ControllerNeutral, Phase, StopReport, TimelineItem } from '../contract/types';
-import { api, etaNow, isBlinkPhase, navigate, openLog, stopTask, taskStopping, type TaskView } from '../store';
+import { api, etaNow, isBlinkPhase, navigate, openLog, pastTrigger, projectedAdv, stopTask, targetEtaNow, taskStopping, type TaskView } from '../store';
 import { errorText } from '../lib/frames';
 import { fmtClock, fmtDuration, fmtElapsed, fmtInt, tid6 } from '../lib/format';
 import { I, Spinner } from './icons';
@@ -37,10 +37,14 @@ export const TID_PHASES: Array<{ k: Phase[]; l: string }> = [
   { k: ['naming'], l: '取名' },
 ];
 
-/** 当前阶段的推进比例：眨眼阶段按已计眨眼，等待触发按已推进的帧；其余阶段没有可量化的进度。 */
-export function phaseProgress(task: Pick<TaskView, 'phase' | 'capture' | 'progress'>): number | undefined {
+/** 当前阶段的推进比例：眨眼阶段按已计眨眼，等待触发按已推进的帧，撞闪按触发帧到目标的预计推进；其余阶段没有可量化的进度。 */
+export function phaseProgress(task: Pick<TaskView, 'phase' | 'capture' | 'progress'>, now?: number): number | undefined {
   if (isBlinkPhase(task.phase) && task.capture && task.capture.total > 0) return task.capture.done / task.capture.total;
   const p = task.progress;
+  if (task.phase === 'shiny' && p && pastTrigger(task)) {
+    const span = p.targetAdv - p.triggerAdv;
+    return span > 0 ? (projectedAdv(p, now) - p.triggerAdv) / span : 1;
+  }
   if ((task.phase === 'waitTrigger' || task.phase === 'starterDialog') && p) {
     const span = p.triggerAdv - p.waitStartAdv;
     return span > 0 ? (p.currentAdv - p.waitStartAdv) / span : 1;
@@ -125,10 +129,10 @@ export function AdvAxis({ p, delay, waitFrames, delayLabel = '按键到遭遇的
 }
 
 // ───────── 倒计时 ─────────
-export function Countdown({ task, label }: { task: TaskView; label: string }) {
+export function Countdown({ task, label, toTarget }: { task: TaskView; label: string; toTarget?: boolean }) {
   // SPEC-03/14：定时器只触发重绘，首份进度和后续采样都要在渲染时读钟。
   useNow(100, !!task.progress && task.status === 'running');
-  const eta = etaNow(task.progress);
+  const eta = toTarget ? targetEtaNow(task.progress) : etaNow(task.progress);
   return (
     <div className="big mono" data-testid="countdown">
       <small>{label}</small>

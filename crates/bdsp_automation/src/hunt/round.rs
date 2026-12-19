@@ -561,6 +561,12 @@ impl HuntRound<'_, '_, '_> {
                 }
                 other => other?,
             };
+            if matches!(run.recipe, HuntRecipe::Custom) {
+                // SPEC-07/11：无论撞闪成功或错过，判定返回后都清空当前目标，避免旧快照带入校正阶段。
+                self.ctx.sink.on_event(WorkflowEvent::ProgressCleared {
+                    run_id: self.key.run_id.clone(),
+                });
+            }
             if !landed {
                 // SPEC-07 / SPEC-31: 末段余量不足时当前帧还可能被旧候选视图选中，显式顺延。
                 self.mark_missed(&selection)?;
