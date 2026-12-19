@@ -1276,3 +1276,146 @@ fn spec05_bundled_scripts_match_the_frozen_execution_baseline() {
         assert_eq!(trace, expected, "{name}");
     }
 }
+
+#[test]
+fn save_layout_injection_runs_all_real_layout_scripts() {
+    use bdsp_actions::{
+        controller_port::{HatDir, SwitchButton},
+        vision_ops::ocr::{MockOcrEngine, OcrEngine},
+    };
+    use std::{fs, path::Path};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../script");
+    // 游走脚本先在「尝试右侧水域」轮询水域 50 次，再在轮询点轮询 202 路 50 次，
+    // 之后才轮询水域并骑自行车。前 100 次读数都不命中，才能走到真实的单车分支；
+    // 之后读数不是「宝可表」，等待水域遭遇时立即判定进入战斗并结束。
+    let roamer_ocr = || -> Arc<dyn OcrEngine> {
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        Arc::new(MockOcrEngine::new(move |_, _| {
+            let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let text = if n < 100 {
+                "无"
+            } else {
+                "艾姆利多在水域"
+            };
+            Ok((text.into(), 1.0))
+        }))
+    };
+
+    fn direction_after_plus(
+        reports: &[bdsp_actions::controller_port::SwitchReport],
+    ) -> Option<HatDir> {
+        let last_plus = reports
+            .iter()
+            .rposition(|report| report.buttons.contains(&SwitchButton::Plus))?;
+        reports[last_plus + 1..]
+            .iter()
+            .map(|report| report.hat)
+            .find(|hat| *hat != HatDir::Center)
+    }
+
+    fn master_ball_rights(reports: &[bdsp_actions::controller_port::SwitchReport]) -> usize {
+        let throw = reports
+            .iter()
+            .position(|report| report.buttons.contains(&SwitchButton::A))
+            .expect("脚本应按 A 扔球");
+        reports[..throw]
+            .iter()
+            .filter(|report| report.hat == HatDir::Right)
+            .count()
+    }
+
+    let directions = [HatDir::Up, HatDir::Right, HatDir::Down, HatDir::Left];
+    for (name, slot, parameter, default, run_kind) in [
+        ("BDSP测种.txt", "seed", "_钓竿方向", 2, 0),
+        ("bdsp过帧.txt", "advance", "_钓竿方向", 2, 1),
+        ("bdsp过帧(优化）.txt", "advance", "_钓竿方向", 2, 1),
+        ("神奥图鉴过帧.txt", "advance", "_钓竿方向", 3, 1),
+        ("红圣菇.txt", "shiny", "_单车方向", 1, 2),
+        ("美梦神.txt", "shiny", "_单车方向", 1, 2),
+    ] {
+        let text = fs::read_to_string(root.join(name)).unwrap();
+        for value in 0..=4 {
+            let mut bundle = ScriptBundle::standalone(name, &text);
+            if matches!(name, "红圣菇.txt" | "美梦神.txt") {
+                for key in ["艾姆利多在水域", "艾姆利多在202路", "喷雾消失了", "宝可表"]
+                {
+                    let mut label =
+                        ecs_runtime::ImageLabel::read(root.join(format!("ImgLabel/{key}.IL")))
+                            .unwrap();
+                    label.search_method =
+                        bdsp_actions::vision_ops::image_label::SearchMethod::TesserDetect as i32;
+                    label.image_base64 = key.into();
+                    label.target_x = 0;
+                    label.target_y = 0;
+                    label.target_width = 2;
+                    label.target_height = 2;
+                    label.range_x = 0;
+                    label.range_y = 0;
+                    label.range_width = 2;
+                    label.range_height = 2;
+                    bundle.labels.insert(key.into(), label);
+                }
+            }
+            let base = FrozenScript::compile_for_slot(&bundle, slot).unwrap();
+            let frozen = if value == 0 {
+                base
+            } else {
+                base.with_save_layout(&[(parameter, value)])
+            };
+            let h = Harness::new();
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                h.now.advance_by(duration);
+            };
+            let mut ctx = h.context(&sleep);
+            let ocr = roamer_ocr();
+            if matches!(name, "红圣菇.txt" | "美梦神.txt") {
+                ctx.ocr = Some(&ocr);
+            }
+            match run_kind {
+                0 => frozen.run(&ctx, None).unwrap(),
+                1 => frozen.run_hunt_advance(&ctx, 1_120, true, false).unwrap(),
+                _ => {
+                    frozen.run(&ctx, None).unwrap();
+                }
+            }
+            let expected_index = if value == 0 { default - 1 } else { value - 1 };
+            let expected = directions[expected_index as usize];
+            assert_eq!(
+                direction_after_plus(&h.transport.reports()),
+                Some(expected),
+                "{name} value={value}"
+            );
+        }
+    }
+
+    for (name, default) in [
+        ("捕捉反查脚本.txt", 3),
+        ("捕捉反查脚本 游走.txt", 3),
+        ("玫瑰公园捕捉反查脚本.txt", 3),
+        ("达克莱伊捕捉反查.txt", 2),
+    ] {
+        let text = fs::read_to_string(root.join(name)).unwrap();
+        for value in 0..=30 {
+            let bundle = ScriptBundle::standalone(name, &text);
+            let base = FrozenScript::compile_for_slot(&bundle, "reverse").unwrap();
+            let frozen = if value == 0 {
+                base
+            } else {
+                base.with_save_layout(&[("_大师球位置", value)])
+            };
+            let h = Harness::new();
+            let sleep = |duration, _: &arbiter::CancelToken| {
+                h.now.advance_by(duration);
+            };
+            let ctx = h.context(&sleep);
+            frozen.run(&ctx, None).unwrap();
+            let expected = if value == 0 { default } else { value };
+            assert_eq!(
+                master_ball_rights(&h.transport.reports()),
+                (expected - 1) as usize,
+                "{name} value={value}"
+            );
+        }
+    }
+}

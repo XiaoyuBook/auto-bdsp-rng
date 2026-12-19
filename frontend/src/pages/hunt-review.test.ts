@@ -804,7 +804,7 @@ it.each([
   const page = await reopenHunt();
   expect(page().cfg.profile).toEqual({ version: 'BD', tid: 12345, sid: 54321 });
   expect(page().dirty).toBe(false);
-  await settle(saveSaves({ active: '2', saves: [...DEFAULT_SAVES.saves, { id: '2', name: '新存档', ...profile }] }));
+  await settle(saveSaves({ active: '2', saves: [...DEFAULT_SAVES.saves, { id: '2', name: '新存档', ...profile, layout: {} }] }));
   expect(page().cfg.profile).toEqual(profile);
   expect(page().dirty).toBe(false);
   const view = mount(() => HuntConfigView(page()));
@@ -1177,7 +1177,7 @@ it.each([true, false])('存档提交失败时无论编辑框是否已关闭（%s
   vi.spyOn(backend, 'request').mockImplementation(async (command, payload) =>
     command === 'saves.save' ? new Promise<never>((_, reject) => { fail = reject; }) : request(command, payload));
   disconnect = connectBackend(backend);
-  const two = { active: '1', saves: [...DEFAULT_SAVES.saves, { id: '2', name: '珍珠存档', version: 'SP' as const, tid: 1, sid: 2 }] };
+  const two = { active: '1', saves: [...DEFAULT_SAVES.saves, { id: '2', name: '珍珠存档', version: 'SP' as const, tid: 1, sid: 2, layout: {} }] };
   setState((s) => ({ connected: true, saves: two, ui: { ...s.ui, modal: 'saves' } }));
   const view = mount(() => SavesModal());
   nodes(view()).find((node) => node.props.className === 'save-pick' && !node.props['aria-pressed'])!.props.onClick();
@@ -1197,7 +1197,7 @@ it.each([0, 1, 2])('存档提交进行中关闭再打开编辑框，第 %i 个�
   const save = vi.fn((payload: unknown) => new Promise((resolve) => { done = () => resolve(request('saves.save', payload as never)); }));
   vi.spyOn(backend, 'request').mockImplementation(async (command, payload) => (command === 'saves.save' ? save(payload) : request(command, payload)) as never);
   disconnect = connectBackend(backend);
-  const three = { active: '0', saves: [0, 1, 2].map((i) => ({ id: String(i), name: `存档 ${i}`, version: 'BD' as const, tid: i, sid: i })) };
+  const three = { active: '0', saves: [0, 1, 2].map((i) => ({ id: String(i), name: `存档 ${i}`, version: 'BD' as const, tid: i, sid: i, layout: {} })) };
   await request('saves.save', { saves: three });
   setState((s) => ({ connected: true, saves: three, ui: { ...s.ui, modal: 'saves' } }));
   const first = mount(() => SavesModal());

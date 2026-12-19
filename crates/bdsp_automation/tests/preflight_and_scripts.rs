@@ -8,11 +8,12 @@ use std::{
 };
 
 use arbiter::{
-    AutomationRunSlot, CancelToken, Clock, ReadinessCheckStatus, StopPlan, VirtualClock,
+    AutomationRunSlot, CancelToken, Clock, ReadinessCheckStatus, ReadinessChecker, StopPlan,
+    VirtualClock,
 };
 use bdsp_actions::{
     blink::{BlinkCaptureConfig, BlinkEntryMode, EyeTemplate},
-    controller_port::{ControllerPort, HatDir, MockEasyConTransport},
+    controller_port::{ControllerPort, HatDir, MockEasyConTransport, SwitchButton},
     video_hub::{
         CaptureSource, FrameHub, LatestFrameHub, RawFrame, VideoError,
         synthetic::{Fault, SyntheticSource},
@@ -414,6 +415,63 @@ fn advance_integer_declarations_match_the_executed_controller_inputs() {
         }
         ctx.abort_run(StopCode::UserStopped);
     }
+}
+
+#[test]
+fn save_layout_replacement_changes_declared_direction_and_keeps_unset_default() {
+    let controller = ControllerPort::new();
+    let transport = MockEasyConTransport::new();
+    let controller_gen = controller
+        .connect_with("COM17", Box::new(transport.clone()))
+        .unwrap();
+    let hub: Arc<dyn FrameHub> = Arc::new(LatestFrameHub::new(NonZeroUsize::MIN));
+    let now = Arc::new(VirtualClock::default());
+    let clock: Arc<dyn Clock> = now.clone();
+    let sleeper = |duration: Duration, _: &CancelToken| {
+        now.advance_by(duration);
+    };
+    let script_text = "_钓竿方向 = 1\nIF _钓竿方向 == 1\n A 1\nELIF _钓竿方向 == 2\n B 1\nELIF _钓竿方向 == 3\n X 1\nELSE\n Y 1\nENDIF";
+    let layout_script =
+        FrozenScript::compile(&ScriptBundle::standalone("布局.ecs", script_text)).unwrap();
+    let slot = AutomationRunSlot::default();
+    let permit = ReadinessChecker::default()
+        .check_and_prepare(&(), &slot, StopPlan::default())
+        .admission
+        .unwrap();
+    let ctx = AutomationContext {
+        permit: &permit,
+        slot: &slot,
+        clock: &clock,
+        wall_now_ms: &|| 1_000,
+        frame_hub: &hub,
+        video_generation: &|| GEN.video,
+        expected_video_gen: GEN.video,
+        controller: &controller,
+        expected_controller_gen: controller_gen,
+        ocr: None,
+        ledger: &RunLedger::new(),
+        sink: &Sink::default(),
+        sleeper: Some(&sleeper),
+    };
+    layout_script
+        .with_save_layout(&[("_钓竿方向", 2)])
+        .run(&ctx, None)
+        .unwrap();
+    assert!(
+        transport
+            .reports()
+            .iter()
+            .any(|report| report.buttons == [SwitchButton::B])
+    );
+
+    let before = transport.reports().len();
+    layout_script.run(&ctx, None).unwrap();
+    assert!(
+        transport.reports()[before..]
+            .iter()
+            .any(|report| report.buttons == [SwitchButton::A])
+    );
+    ctx.abort_run(StopCode::UserStopped);
 }
 
 #[test]

@@ -222,7 +222,21 @@ export interface HuntDelayUpdate { species: number; starter: boolean; delay: Hun
 /** SPEC-32: 游戏版本和两个独立的 16 位训练家 ID，单位均为整数 ID。 */
 export interface TrainerProfile { version: 'BD' | 'SP'; tid: number; sid: number }
 /** BDSP 模块共享的玩家存档。定点配置的 profile 是提交时当前存档的副本。 */
-export interface TrainerSave extends TrainerProfile { id: string; name: string }
+/** 游戏内快捷道具的方向。注入脚本时依次为 1 至 4。 */
+export type ShortcutDirection = 'up' | 'right' | 'down' | 'left';
+/**
+ * 存档里会被脚本用到的游戏内布局。省略的项按脚本里写的默认值运行。
+ * 运行前替换脚本入口的 `_钓竿方向`、`_单车方向`、`_大师球位置`。
+ */
+export interface SaveLayout {
+  /** 快捷道具里钓鱼竿的方向。 */
+  rod?: ShortcutDirection;
+  /** 快捷道具里自行车的方向。 */
+  bike?: ShortcutDirection;
+  /** 大师球在扔球界面是第几个，从 1 数，最大 30。 */
+  masterBall?: number;
+}
+export interface TrainerSave extends TrainerProfile { id: string; name: string; layout: SaveLayout }
 export interface TrainerSaves { active: string; saves: TrainerSave[] }
 export interface HuntConfig {
   target: HuntTarget;

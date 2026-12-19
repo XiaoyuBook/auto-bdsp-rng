@@ -1,3 +1,5 @@
+# 快捷道具中钓鱼竿的方向：1上 2右 3下 4左。软件会用当前玩家存档里的设置覆盖这里的值，存档未设置时用此默认值
+_钓竿方向 = 2
 FOR 5
     LCLICK 120
     100
@@ -21,7 +23,7 @@ PLUS DOWN
 WAIT 100
 PLUS UP
 WAIT 1000
-RIGHT # 根据快捷道具位置修改
+CALL 按快捷道具方向(_钓竿方向) # 使用钓鱼竿
 WAIT 1000
 A
 WAIT 1000
@@ -33,3 +35,18 @@ HOME DOWN
 WAIT 100
 HOME UP
 WAIT 1000
+
+# 按快捷道具方向参数按下对应方向键：1上 2右 3下 4左
+FUNC 按快捷道具方向($方向)
+IF $方向 == 1
+    UP
+ELIF $方向 == 2
+    RIGHT
+ELIF $方向 == 3
+    DOWN
+ELIF $方向 == 4
+    LEFT
+ELSE
+    PRINT 快捷道具方向只能是 1 至 4，当前为 & $方向
+ENDIF
+ENDFUNC

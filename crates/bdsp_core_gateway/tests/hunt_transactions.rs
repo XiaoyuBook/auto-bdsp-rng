@@ -2004,7 +2004,7 @@ fn trainer_saves_gateway_roundtrip_and_rejection_preserve_file() {
             json!({
                 "saves": {
                     "active": " main ",
-                    "saves": [{"id":" main ","name":" 主存档 ","version":"SP","tid":0,"sid":65535}]
+                    "saves": [{"id":" main ","name":" 主存档 ","version":"SP","tid":0,"sid":65535,"layout":{}}]
                 }
             }),
         )
@@ -2013,7 +2013,7 @@ fn trainer_saves_gateway_roundtrip_and_rejection_preserve_file() {
         saved,
         json!({
             "active":"main",
-            "saves":[{"id":"main","name":"主存档","version":"SP","tid":0,"sid":65535}]
+            "saves":[{"id":"main","name":"主存档","version":"SP","tid":0,"sid":65535,"layout":{}}]
         })
     );
     assert_eq!(g.request("saves.get", json!({})).unwrap(), saved);
@@ -2021,8 +2021,11 @@ fn trainer_saves_gateway_roundtrip_and_rejection_preserve_file() {
     let path = dir.path().join("automation/trainer-saves.json");
     let before = fs::read(&path).unwrap();
     for payload in [
-        json!({"saves":{"active":"missing","saves":[{"id":"main","name":"主存档","version":"SP","tid":0,"sid":65535}]}}),
-        json!({"saves":{"active":"main","saves":[{"id":"main","name":"主存档","version":"BDSP","tid":0,"sid":65535}]}}),
+        json!({"saves":{"active":"missing","saves":[{"id":"main","name":"主存档","version":"SP","tid":0,"sid":65535,"layout":{}}]}}),
+        json!({"saves":{"active":"main","saves":[{"id":"main","name":"主存档","version":"BDSP","tid":0,"sid":65535,"layout":{}}]}}),
+        json!({"saves":{"active":"main","saves":[{"id":"main","name":"主存档","version":"SP","tid":0,"sid":65535}]}}),
+        json!({"saves":{"active":"main","saves":[{"id":"main","name":"主存档","version":"SP","tid":0,"sid":65535,"layout":null}]}}),
+        json!({"saves":{"active":"main","saves":[{"id":"main","name":"主存档","version":"SP","tid":0,"sid":65535,"layout":{"masterBall":31}}]}}),
         json!({"saves":[]}),
         json!({"unexpected":{}}),
     ] {

@@ -1224,6 +1224,9 @@ small.fm-hint { margin-top: -4px; }
 .save-form-row > .save-form-l2 { width: auto; margin-left: 8px; }
 .save-form-row > .inp { flex: 1; min-width: 0; }
 .save-form-f { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.save-form-sec { display: flex; align-items: center; gap: 6px; margin-top: 2px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12px; color: var(--tx-3); }
+.save-form-ball { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--tx-2); }
+.save-form-note { display: block; margin-top: -4px; font-size: 12px; color: var(--tx-3); }
 .save-problem { margin: 10px 2px 0; font-size: 12.5px; }
 .tgt-version { justify-content: space-between; gap: 10px; background: var(--warn-bg); }
 .tgt-version .warn-t { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; }
