@@ -318,11 +318,22 @@ impl PlanRequest {
         if !self.direct_mode && self.min_advances > self.max_advances {
             return Err(value_error("最小 Advance 不能大于最大 Advance"));
         }
+        // 下界与原版报错相同；上界是本应用加的硬上限（FR-33）。
         if self.initial_seed_result_count <= 0 {
             return Err(value_error("初始 Seed 候选数必须大于 0"));
         }
+        if self.initial_seed_result_count > MAX_INITIAL_SEED_RESULTS {
+            return Err(value_error(format!(
+                "初始 Seed 候选数不能超过 {MAX_INITIAL_SEED_RESULTS}"
+            )));
+        }
         if self.max_iv_combinations <= 0 {
             return Err(value_error("搜索工作量上限必须大于 0"));
+        }
+        if self.max_iv_combinations > MAX_IV_COMBINATIONS {
+            return Err(value_error(format!(
+                "搜索工作量上限不能超过 {MAX_IV_COMBINATIONS}"
+            )));
         }
         if self.seed_mode.is_some_and(|mode| !(0..=9).contains(&mode)) {
             return Err(value_error("Seed 模式必须在 0-9 之间"));
@@ -696,10 +707,25 @@ pub fn is_three_segment_dunsparce_pid(pid: u32) -> bool {
     pid.is_multiple_of(100)
 }
 
+/// 搜索工作量的硬上限，与原版缺省值相同；只能调低（FR-33）。
+pub const MAX_IV_COMBINATIONS: i64 = 25_000_000;
+/// 每个目标取的初始 Seed 候选数上限（原版缺省 1）。
+pub const MAX_INITIAL_SEED_RESULTS: i64 = 100;
+/// 单层去重后的候选上限。超出时按工作量超限停止，避免内存随不可达条件无界增长（FR-33）。
+pub const MAX_TIER_CANDIDATES: usize = 1_000_000;
+
 /// 自动方案：个体值总和最高者优先，同层再选所需帧数最少的路线。
 pub fn search_best_plan(
     request: &PlanRequest,
     cancelled: &dyn Fn() -> bool,
+) -> Result<PlanResult, PlanError> {
+    search_with_tier_limit(request, cancelled, MAX_TIER_CANDIDATES)
+}
+
+fn search_with_tier_limit(
+    request: &PlanRequest,
+    cancelled: &dyn Fn() -> bool,
+    tier_limit: usize,
 ) -> Result<PlanResult, PlanError> {
     request.validate()?;
     if request.direct_mode {
@@ -720,7 +746,9 @@ pub fn search_best_plan(
             return Err(PlanError::WorkLimit);
         }
         searched_work += work;
-        let mut seen = std::collections::HashSet::new();
+        // 去重键用整数：Seed、PID、等级，方法与物种按本层出现顺序编号（FR-33）。
+        let mut seen = std::collections::HashSet::<(u32, u32, u8, u16, u16)>::new();
+        let mut names = std::collections::HashMap::<String, u16>::new();
         let mut tier_best: Option<Candidate> = None;
         let mut failure: Option<PlanError> = None;
         each_target(&query, Some(total), cancelled, |target| {
@@ -733,15 +761,23 @@ pub fn search_best_plan(
             {
                 return ControlFlow::Continue(());
             }
+            let mut id = |name: &str| {
+                let next = names.len() as u16;
+                *names.entry(name.to_owned()).or_insert(next)
+            };
             let key = (
-                target.target_seed.clone(),
-                target.method.clone(),
-                target.pid.clone(),
-                target.pokemon.clone(),
+                u32::from_str_radix(&target.target_seed, 16).expect("目标为十六进制"),
+                u32::from_str_radix(&target.pid, 16).expect("PID 为十六进制"),
                 target.level,
+                id(&target.method),
+                id(&target.pokemon),
             );
             if !seen.insert(key) {
                 return ControlFlow::Continue(());
+            }
+            if seen.len() > tier_limit {
+                failure = Some(PlanError::WorkLimit);
+                return ControlFlow::Break(());
             }
             matching += 1;
             let seed = u32::from_str_radix(&target.target_seed, 16).expect("目标为十六进制");
@@ -866,4 +902,62 @@ pub fn search_best_plan(
         reachable_outcomes: reachable,
         feasible_routes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// FR-33：两个工作量参数有硬上限，越界在搜索前就拒绝。
+    #[test]
+    fn work_parameters_have_hard_caps() {
+        for (iv, seeds, ok) in [
+            (1, 1, true),
+            (MAX_IV_COMBINATIONS, MAX_INITIAL_SEED_RESULTS, true),
+            (MAX_IV_COMBINATIONS + 1, 1, false),
+            (i64::MAX, 1, false),
+            (0, 1, false),
+            (1, MAX_INITIAL_SEED_RESULTS + 1, false),
+            (1, 100_000, false),
+            (1, 0, false),
+        ] {
+            let request = PlanRequest {
+                max_iv_combinations: iv,
+                initial_seed_result_count: seeds,
+                ..PlanRequest::default()
+            };
+            assert_eq!(request.validate_basic().is_ok(), ok, "{iv} {seeds}");
+        }
+    }
+
+    /// FR-33：单层去重后的候选数超过上限时按工作量超限停止，而不是无界增长。
+    /// 属性：上限从 1 增大时，结果只会从超限变为与不设限相同，不会出现第三种结果。
+    #[test]
+    fn tier_candidates_are_bounded() {
+        let request = PlanRequest {
+            method: "Static 1".into(),
+            category: "Legend".into(),
+            pokemon: "Mewtwo".into(),
+            shiny: "Any".into(),
+            min_advances: 0,
+            max_advances: 2000,
+            ..PlanRequest::default()
+        };
+        let unbounded = search_with_tier_limit(&request, &|| false, usize::MAX);
+        assert!(matches!(
+            search_with_tier_limit(&request, &|| false, 1),
+            Err(PlanError::WorkLimit)
+        ));
+        let mut switched = false;
+        for limit in [1, 2, 4, 16, 64, 256, 1024, 4096, 1 << 16] {
+            match search_with_tier_limit(&request, &|| false, limit) {
+                Err(PlanError::WorkLimit) => assert!(!switched, "{limit}"),
+                other => {
+                    switched = true;
+                    assert_eq!(format!("{other:?}"), format!("{unbounded:?}"), "{limit}");
+                }
+            }
+        }
+        assert!(switched);
+    }
 }

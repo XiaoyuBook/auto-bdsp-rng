@@ -901,7 +901,16 @@ impl CoreGateway {
     fn frlg_admission(&self, command: &RunCommand) -> Result<Admission, GatewayError> {
         let plan = match command.plan_id {
             Some(id) => self.frlg.plans.lock().unwrap().get(id, &command.request)?,
-            None => search_best_plan(&command.request, &|| false).map_err(plan_error)?,
+            // FR-33：没有 planId 时不能跑不可取消的完整搜索，只接受直接指定 Seed 与帧数的方案。
+            None if command.request.direct_mode => {
+                search_best_plan(&command.request, &|| false).map_err(plan_error)?
+            }
+            None => {
+                return Err(GatewayError::coded(
+                    "INVALID_REQUEST",
+                    "缺少 planId：请先用 frlg.plan 搜索方案，或使用直接指定模式。",
+                ));
+            }
         };
         check_seed_mode(&plan)?;
         let package = PathBuf::from(&command.package_dir);
@@ -2080,6 +2089,46 @@ mod tests {
             }
             assert!(lost.borrow()[0].contains("1280×720"), "{line}");
         }
+    }
+
+    /// FR-33：没有 planId 的非直接指定请求不跑不可取消的完整搜索，立即拒绝。
+    #[test]
+    fn requests_without_a_plan_id_must_use_direct_mode() {
+        let rig = Rig::new("fr33", None);
+        let command = |direct: bool| {
+            json!({
+                "packageDir": rig.dir.join("无包").to_string_lossy(),
+                "entry": "formal",
+                "request": {
+                    "game": "fr_nx", "sid": 38448, "method": "Static 1", "category": "Legend",
+                    "pokemon": "Mewtwo", "shiny": "Any", "minAdvances": 0, "maxAdvances": 2000,
+                    "directMode": direct, "directSeed": "7422", "directAdvances": 25296,
+                },
+                "options": {},
+            })
+        };
+        let started = std::time::Instant::now();
+        let eligibility = rig
+            .gateway
+            .request("frlg.eligibility", command(false))
+            .unwrap();
+        assert_eq!(eligibility["canRun"], false);
+        assert_eq!(eligibility["code"], "INVALID_REQUEST");
+        let error = rig.gateway.request("frlg.run", command(false)).unwrap_err();
+        assert_eq!(
+            serde_json::to_value(&error).unwrap()["code"],
+            "INVALID_REQUEST"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "不应先跑完整搜索"
+        );
+        // 直接指定模式照常通过方案这一步（这里停在缺少脚本包）。
+        let eligibility = rig
+            .gateway
+            .request("frlg.eligibility", command(true))
+            .unwrap();
+        assert_eq!(eligibility["code"], "PACKAGE_INVALID", "{eligibility}");
     }
 
     /// 识图时阻塞在屏障上的网关：返回「已进入」接收端和「放行」发送端。

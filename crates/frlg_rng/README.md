@@ -21,7 +21,7 @@ cargo clippy -p frlg_rng --all-targets --all-features -- -D warnings
 - `seed_mode`：启动设置与 2.0 脚本 `$Seed模式` 0–9 的换算；`initial_seed_results` 把路线换算成总帧数和 `时:分:秒.毫秒`（Switch 2 提前 750 毫秒）；`select_seed_mode` 为指定初始 Seed 选启动等待最短的可达模式，日文版只查模式 0。错误文字与参考实现相同。
 - `data`：内置个体数据、英文物种与特性名、野生遭遇表和原版界面文本；`location_to_en` 接受中文或英文地点名。遭遇表同名地点以先出现的地图为准，变幻洞窟只取默认表，与原版 `c99cba4` 一致。
 - `target`：按界面参数（`Static 1`、`All Wild Methods`、`Star/Square` 等原版字符串）逐个列出目标个体，`tier_plan` 给出按个体值总和分层的工作量。
-- `planner`：`PlanRequest::validate` 与原版逐项同序同文；`search_best_plan` 从个体值总和最高的一层起选所需帧数最少的路线，指定 Seed 模式直接生成方案；`route_support` 判断路线能否启动；`PlanResult::to_json` 与原版 `to_dict()` 结构相同。
+- `planner`：`PlanRequest::validate` 与原版逐项同序同文，另加两项硬上限：搜索工作量不超过原版缺省的 2500 万，初始 Seed 候选数不超过 100；`search_best_plan` 从个体值总和最高的一层起选所需帧数最少的路线，指定 Seed 模式直接生成方案；每层去重用整数键，单层候选超过 100 万时按工作量超限停止；`route_support` 判断路线能否启动；`PlanResult::to_json` 与原版 `to_dict()` 结构相同。
 - `stats`：由能力值反推个体值范围，支持逐次观察各自的努力值；不可能的读数使该项为空（下限 32、上限 0）。
 
 ## 来源与许可
