@@ -14,8 +14,11 @@ use std::{
     time::Duration,
 };
 
+use arbiter::CancelToken;
 use bdsp_actions::timing::frame_image;
-use ecs_runtime::{AdapterError, ScriptExternal, ScriptLocation, ScriptValue, compile_bundle};
+use ecs_runtime::{
+    AdapterError, LabelEvaluator, ScriptExternal, ScriptLocation, ScriptValue, compile_bundle,
+};
 use frlg_automation::{
     package::{
         EXPECTED_SCRIPT_FILE_COUNT, PackageInfo, ScriptCorpus, inspect_package, load_bundle,
@@ -271,6 +274,58 @@ pub(crate) fn check_video(hub: &dyn FrameHub, generation: u64) -> Result<(), Str
     }
 }
 
+/// 火红叶绿运行在每次识图与 OCR 前后的关卡（FR-30）：已停止时立即以错误中断当前这批指令，
+/// 否则复核阶段故障与视频（当前代、仍是 1920×1080，失败时登记视频问题）。
+pub(crate) struct RunGate<'a> {
+    cancel: &'a CancelToken,
+    guard: &'a dyn Fn() -> Result<(), AdapterError>,
+    interrupted: std::cell::Cell<bool>,
+}
+
+impl<'a> RunGate<'a> {
+    pub(crate) fn new(
+        cancel: &'a CancelToken,
+        guard: &'a dyn Fn() -> Result<(), AdapterError>,
+    ) -> Self {
+        Self {
+            cancel,
+            guard,
+            interrupted: std::cell::Cell::new(false),
+        }
+    }
+
+    pub(crate) fn pass(&self) -> Result<(), AdapterError> {
+        if self.cancel.is_cancelled() {
+            self.interrupted.set(true);
+            return Err(AdapterError {
+                code: "SCRIPT_STOPPED".into(),
+                message: "已停止".into(),
+            });
+        }
+        (self.guard)()
+    }
+
+    /// 是否因停止而中断过脚本。中断产生的运行错误在收尾时按停止处理。
+    pub(crate) fn interrupted(&self) -> bool {
+        self.interrupted.get()
+    }
+}
+
+/// 识图标签求值前后都过 [`RunGate`]：读帧失败时也先复核视频，换源或分辨率改变会被登记。
+pub(crate) struct GatedLabels<'a, E> {
+    pub(crate) inner: E,
+    pub(crate) gate: &'a RunGate<'a>,
+}
+
+impl<E: LabelEvaluator> LabelEvaluator for GatedLabels<'_, E> {
+    fn evaluate(&mut self, label: &str, location: &ScriptLocation) -> Result<i32, AdapterError> {
+        self.gate.pass()?;
+        let score = self.inner.evaluate(label, location);
+        self.gate.pass()?;
+        score
+    }
+}
+
 /// 原版伊机控 1.6.4a 的 `OCR` 内建函数：按源画面坐标裁剪最新帧并识别文字。
 /// 原版用 Tesseract 读取 `frlg_battle`、`FRLG_EN_ALL` 两套英文模型，这里统一用应用的 OCR 引擎，
 /// 与归档版做法相同；脚本的候选纠错和标签兜底保持不变。
@@ -278,6 +333,7 @@ pub(crate) struct FrlgBuiltins<'a> {
     hub: &'a dyn FrameHub,
     video_generation: u64,
     ocr: Option<&'a dyn OcrEngine>,
+    gate: &'a RunGate<'a>,
 }
 
 impl<'a> FrlgBuiltins<'a> {
@@ -285,11 +341,13 @@ impl<'a> FrlgBuiltins<'a> {
         hub: &'a dyn FrameHub,
         video_generation: u64,
         ocr: Option<&'a dyn OcrEngine>,
+        gate: &'a RunGate<'a>,
     ) -> Self {
         Self {
             hub,
             video_generation,
             ocr,
+            gate,
         }
     }
 
@@ -313,13 +371,29 @@ impl<'a> FrlgBuiltins<'a> {
         let Some(ocr) = self.ocr else {
             return Ok(UNSUPPORTED.into());
         };
-        let frame = self
-            .hub
-            .latest(self.video_generation)
-            .map_err(|error| AdapterError {
-                code: "OCR_VIDEO".into(),
-                message: error.to_string(),
-            })?;
+        // FR-30：取帧前后都复核停止与视频；读帧失败多半是视频断开，先让关卡登记原因。
+        self.gate.pass()?;
+        let frame = match self.hub.latest(self.video_generation) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.gate.pass()?;
+                return Err(AdapterError {
+                    code: "OCR_VIDEO".into(),
+                    message: error.to_string(),
+                });
+            }
+        };
+        // 同一视频代内也可能改成别的分辨率，坐标按 1920×1080 写死，不能在错位的像素上识别。
+        if (frame.width, frame.height) != (FRAME_WIDTH, FRAME_HEIGHT) {
+            self.gate.pass()?;
+            return Err(AdapterError {
+                code: "VIDEO_UNAVAILABLE".into(),
+                message: format!(
+                    "画面为 {}×{}，火红叶绿脚本只支持 {FRAME_WIDTH}×{FRAME_HEIGHT} 采集",
+                    frame.width, frame.height
+                ),
+            });
+        }
         let rect = Rect {
             x,
             y,
@@ -341,7 +415,10 @@ impl<'a> FrlgBuiltins<'a> {
             })?;
         // OCR 线程忙时短暂重试；脚本本身也在等待画面，不会因此错过时机。
         for _ in 0..40 {
-            match ocr.recognize(&image, OcrPath::DetRec, OcrConstraint::FreeText, 0.0) {
+            let result = ocr.recognize(&image, OcrPath::DetRec, OcrConstraint::FreeText, 0.0);
+            // 识别期间可能已停止或断开视频：结果不再交给脚本。
+            self.gate.pass()?;
+            match result {
                 Ok(reading) => return Ok(reading.text),
                 Err(OcrError::Unreadable) => return Ok(String::new()),
                 Err(OcrError::Busy) => std::thread::sleep(Duration::from_millis(25)),
@@ -1387,6 +1464,8 @@ mod tests {
                     .contains("视频"),
                 "{command}: {state}"
             );
+            // FR-28：故障收尾的状态是 error，不是带错误的 idle。
+            assert_eq!(state["status"], "error", "{command}: {state}");
             let trail = rig.trail();
             assert_eq!(
                 trail
@@ -1511,6 +1590,7 @@ mod tests {
                     .ends_with("快捷登记失败"),
                 "case {case}: {state}"
             );
+            assert_eq!(state["status"], "error", "case {case}: {state}");
             assert_eq!(store.read(&context, &scope).unwrap(), None, "case {case}");
         }
     }
@@ -1554,7 +1634,10 @@ mod tests {
     #[test]
     fn ocr_builtin_answers_like_easycon_when_it_cannot_read() {
         let hub = video_hub::LatestFrameHub::new(std::num::NonZeroUsize::new(1).unwrap());
-        let mut builtins = FrlgBuiltins::new(&hub, 0, None);
+        let cancel = arbiter::CancelSource::new().token();
+        let pass = || Ok(());
+        let gate = RunGate::new(&cancel, &pass);
+        let mut builtins = FrlgBuiltins::new(&hub, 0, None, &gate);
         let at = ScriptLocation {
             file: "main.ecs".into(),
             line: 1,
@@ -1691,6 +1774,7 @@ mod tests {
                             .unwrap()
                             .contains("阶段 s")
                     );
+                    assert_eq!(state["status"], "error", "{late}: {state}");
                     assert!(
                         !trail
                             .iter()
@@ -1743,6 +1827,7 @@ mod tests {
             let script = format!(
                 "$n = OCR(310, 141, 360, 53, \"frlg_battle\")\n{tail}PRINT {HIT}\nRETURN\n"
             );
+            let events = rig.gateway.subscribe_events();
             rig.start(&script, hooks).unwrap();
             seen_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             rig.gateway
@@ -1759,6 +1844,8 @@ mod tests {
                     .contains("视频"),
                 "{name}: {state}"
             );
+            // FR-28：故障收尾的状态是 error，不是带错误的 idle。
+            assert_eq!(state["status"], "error", "{name}: {state}");
             assert_eq!(
                 trail
                     .iter()
@@ -1769,6 +1856,229 @@ mod tests {
             );
             assert!(!trail.iter().any(|row| row == "预校准已更新。"), "{name}");
             assert!(!rig.dir.join("precalibration.json").exists(), "{name}");
+            // FR-28：收尾前不发布无错的空闲态（否则界面会先解锁启动按钮）。
+            let states: Vec<_> = events
+                .try_iter()
+                .map(|envelope| envelope.event)
+                .filter(|event| event["type"] == "script.state")
+                .map(|event| event["state"].clone())
+                .collect();
+            assert!(
+                !states
+                    .iter()
+                    .any(|state| state["status"] == "idle" && state["error"].is_null()),
+                "{name}: {states:?}"
+            );
+            assert_eq!(states.last().unwrap()["status"], "error", "{name}");
+        }
+    }
+
+    /// 串口写出的全部报告（含归中），用来确认被拒绝的交接没有碰串口。
+    fn serial_writes(rig: &Rig) -> usize {
+        rig.trail()
+            .iter()
+            .filter(|row| row.starts_with("VIRTUAL-EASYCON:"))
+            .count()
+    }
+
+    fn prepared_bundle(
+        rig: &Rig,
+        text: &str,
+    ) -> (ecs_runtime::ScriptBundle, ecs_runtime::ScriptProgram) {
+        let project = rig.dir.join(format!("prepared-{}", crate::wall_ms()));
+        fs::create_dir_all(project.join("lib")).unwrap();
+        fs::write(project.join("main.ecs"), text).unwrap();
+        let bundle = load_bundle(&project, "main.ecs").unwrap();
+        let program = compile_bundle(&bundle).unwrap();
+        (bundle, program)
+    }
+
+    /// FR-27：准备期占住交互工具槽并预留控制器：编辑器脚本与录制被拒，手动串口被封住
+    /// （宿主据此让 Esc 紧停生效）；紧停后交接被拒且不写串口，撤销后一切恢复。
+    #[test]
+    fn fr27_preparation_excludes_other_tools_and_esc_cancels_without_serial_writes() {
+        let rig = Rig::new("fr27-mutex", Some(None));
+        let ticket = rig.gateway.begin_frlg_run().unwrap();
+        assert!(
+            rig.gateway.controller.output().input_locked(),
+            "Esc 依赖的锁定"
+        );
+        assert_eq!(rig.gateway.frlg_busy(), Some("preparing"));
+        assert!(
+            rig.gateway
+                .request("scripts.run", json!({"path": "p.ecs", "text": "A 30\n"}))
+                .is_err()
+        );
+        assert!(
+            rig.gateway
+                .request("scripts.record", json!({"action": "start"}))
+                .is_err()
+        );
+        assert!(rig.gateway.begin_frlg_run().is_err(), "同时只能准备一次");
+        // 宿主 Esc 走 emergency_stop。
+        rig.gateway.emergency_stop();
+        let writes = serial_writes(&rig);
+        let (bundle, program) = prepared_bundle(&rig, "A 30\n");
+        let error = rig
+            .gateway
+            .start_script_bundle(bundle, program, Some((hooks(false), ticket)))
+            .unwrap_err();
+        assert_eq!(serde_json::to_value(&error).unwrap()["code"], "STOPPED");
+        assert_eq!(serial_writes(&rig), writes, "{:?}", rig.trail());
+        assert!(!rig.gateway.controller.output().input_locked());
+        assert_eq!(rig.gateway.frlg_busy(), None);
+        rig.gateway
+            .request("scripts.run", json!({"path": "p.ecs", "text": "A 30\n"}))
+            .unwrap();
+        rig.wait_idle();
+        assert_eq!(rig.presses(), 1);
+    }
+
+    /// FR-27：准备期间断开、重连伊机控（连接代变化）或关窗排空，交接都被拒绝，零按键。
+    #[test]
+    fn fr27_controller_change_or_shutdown_during_preparation_never_starts() {
+        for command in [
+            "devices.reconnectEasyCon",
+            "devices.disconnectEasyCon",
+            "shutdown",
+        ] {
+            let rig = Rig::new("fr27-gen", Some(None));
+            let ticket = rig.gateway.begin_frlg_run().unwrap();
+            let shutdown = if command == "shutdown" {
+                let gateway = rig.gateway.clone();
+                let handle = std::thread::spawn(move || gateway.shutdown_drain());
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !rig.gateway.closing() {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Some(handle)
+            } else {
+                rig.gateway
+                    .request(command, json!({"port": crate::VIRTUAL_EASYCON_PORT}))
+                    .unwrap();
+                None
+            };
+            let (bundle, program) = prepared_bundle(&rig, "A 30\nB 30\n");
+            let error = rig
+                .gateway
+                .start_script_bundle(bundle, program, Some((hooks(false), ticket)))
+                .unwrap_err();
+            let code = serde_json::to_value(&error).unwrap()["code"].clone();
+            assert!(
+                code == "STOPPED" || code == "CONTROLLER_LOST",
+                "{command}: {code}"
+            );
+            if let Some(handle) = shutdown {
+                // 凭据交还后排空能在预算内结束（排空后日志查询关闭，串口由排空自己归中）。
+                handle.join().unwrap().unwrap();
+                assert!(!rig.gateway.controller.output().input_locked());
+            } else {
+                assert_eq!(rig.presses(), 0, "{command}: {:?}", rig.trail());
+            }
+        }
+        // 连接代不同但未经取消（例如重连事件尚未传到）时，复核本身也拒绝。
+        let rig = Rig::new("fr27-check", Some(None));
+        let mut ticket = rig.gateway.begin_frlg_run().unwrap();
+        ticket.controller_generation += 1;
+        let (bundle, program) = prepared_bundle(&rig, "A 30\n");
+        let error = rig
+            .gateway
+            .start_script_bundle(bundle, program, Some((hooks(false), ticket)))
+            .unwrap_err();
+        assert_eq!(
+            serde_json::to_value(&error).unwrap()["code"],
+            "CONTROLLER_LOST"
+        );
+        assert_eq!(rig.presses(), 0);
+    }
+
+    /// FR-30：识图阻塞时停止，放行后同一批后续的 OCR、标签与 PRINT 都不再执行，按停止收尾。
+    #[test]
+    fn fr30_stop_interrupts_the_rest_of_the_batch_after_a_blocked_ocr() {
+        let (rig, seen, go) = blocking_ocr_rig("fr30-batch");
+        rig.start(
+            "$a = OCR(310, 141, 360, 53, \"frlg_battle\")\nPRINT 第二次之前\n\
+             $b = OCR(310, 141, 360, 53, \"frlg_battle\")\nPRINT 不应出现\nA 30\n",
+            hooks(false),
+        )
+        .unwrap();
+        seen.recv_timeout(Duration::from_secs(10)).unwrap();
+        rig.gateway.request("scripts.stop", json!({})).unwrap();
+        go.send(()).unwrap();
+        let state = rig.wait_idle();
+        let trail = rig.trail();
+        assert!(
+            !trail.iter().any(|row| row.contains("第二次之前")),
+            "{trail:?}"
+        );
+        assert!(
+            !trail.iter().any(|row| row.contains("不应出现")),
+            "{trail:?}"
+        );
+        assert_eq!(rig.presses(), 0);
+        // 停止不是错误。
+        assert_eq!(state["status"], "idle", "{state}");
+        assert!(state["error"].is_null(), "{state}");
+    }
+
+    /// FR-30：同一视频代改成 1280×720 时，OCR 与识图都按视频问题停止并登记，不在错位像素上识别。
+    #[test]
+    fn fr30_same_generation_resolution_change_stops_ocr_and_labels() {
+        for line in [
+            "$a = OCR(310, 141, 360, 53, \"frlg_battle\")",
+            "IF @闪光 > 90\nA 30\nENDIF",
+        ] {
+            let rig = Rig::new("fr30-720", Some(Some((1280, 720))));
+            let video_generation = rig.gateway.frames.generation();
+            let hub = rig.gateway.frames.as_ref();
+            // 同一视频代里的画面是 720p（WGC 同代改分辨率时的情形）。
+            assert!(check_video(hub, video_generation).is_err());
+            let cancel = arbiter::CancelSource::new().token();
+            let lost = std::cell::RefCell::new(Vec::new());
+            let guard = || {
+                check_video(hub, video_generation).map_err(|reason| {
+                    lost.borrow_mut().push(reason.clone());
+                    AdapterError {
+                        code: "VIDEO_UNAVAILABLE".into(),
+                        message: reason,
+                    }
+                })
+            };
+            let gate = RunGate::new(&cancel, &guard);
+            let at = ScriptLocation {
+                file: "main.ecs".into(),
+                line: 1,
+            };
+            if line.starts_with("$a") {
+                let ocr = vision_ops::ocr::MockOcrEngine::new(|_, _| Ok(("X".into(), 1.0)));
+                let mut builtins = FrlgBuiltins::new(hub, video_generation, Some(&ocr), &gate);
+                let args = [310, 141, 360, 53]
+                    .map(ScriptValue::Int)
+                    .into_iter()
+                    .chain([ScriptValue::Text("frlg_battle".into())])
+                    .collect::<Vec<_>>();
+                let error = builtins.call("@builtin", "OCR", &args, &at).unwrap_err();
+                assert_eq!(error.code, "VIDEO_UNAVAILABLE", "{line}");
+            } else {
+                struct Never;
+                impl LabelEvaluator for Never {
+                    fn evaluate(
+                        &mut self,
+                        _: &str,
+                        _: &ScriptLocation,
+                    ) -> Result<i32, AdapterError> {
+                        panic!("不应在 720p 画面上识图");
+                    }
+                }
+                let mut labels = GatedLabels {
+                    inner: Never,
+                    gate: &gate,
+                };
+                let error = labels.evaluate("闪光", &at).unwrap_err();
+                assert_eq!(error.code, "VIDEO_UNAVAILABLE", "{line}");
+            }
+            assert!(lost.borrow()[0].contains("1280×720"), "{line}");
         }
     }
 
