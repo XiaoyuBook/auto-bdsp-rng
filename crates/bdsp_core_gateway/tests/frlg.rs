@@ -862,6 +862,66 @@ fn settings_saves_merge_by_field_and_never_overwrite_a_broken_original() {
         assert_eq!(fs::read(&path).unwrap(), b"{\"packageDir\":\"D:/2.0\"}");
     }
 
+    // FR-21：对象字段只改提交的子字段，合并后整体校验。叶绿 Switch 2、SID 38448、最小帧 3000、
+    // 录像开、非目标停机关；只提交 TID 与点到为止，其余保持原值。空对象不改动任何子字段。
+    fs::write(&path, b"{}").unwrap();
+    request(
+        &core,
+        "frlg.saveSettings",
+        json!({"settings": {
+            "request": {"game": "lg_nx2", "sid": 38448, "minAdvances": 3000},
+            "options": {"recordShinyVideo": true, "stopOnNonTargetShiny": false},
+        }}),
+    );
+    for patch in [
+        json!({"request": {"tid": 17}, "options": {"falseSwipe": true}}),
+        json!({"request": {}, "options": {}}),
+    ] {
+        request(&core, "frlg.saveSettings", json!({"settings": patch}));
+        let saved = request(&core, "frlg.settings", json!({}));
+        let (request_, options) = (&saved["request"], &saved["options"]);
+        assert_eq!(
+            (
+                &request_["game"],
+                &request_["sid"],
+                &request_["minAdvances"],
+                &request_["tid"]
+            ),
+            (&json!("lg_nx2"), &json!(38448), &json!(3000), &json!(17)),
+            "{patch}"
+        );
+        assert_eq!(
+            (
+                &options["recordShinyVideo"],
+                &options["stopOnNonTargetShiny"],
+                &options["falseSwipe"]
+            ),
+            (&json!(true), &json!(false), &json!(true)),
+            "{patch}"
+        );
+    }
+    // 只收文字的枚举、按字段名的嵌套对象、与规划相同的范围：违反任一项整次拒绝，原件逐字节不变。
+    let before = fs::read(&path).unwrap();
+    for patch in [
+        json!({"entry": {"timeline": null}}),
+        json!({"options": {"reverseExpansion": [2, [1, 2, 3], [10, 20, 30]]}}),
+        json!({"options": {"reverseExpansion": {"layers": 4, "seedTolerances": [1, 2, 3], "frameHalfWidths": [1, 2, 3]}}}),
+        json!({"options": {"nxModel": 3}}),
+        json!({"options": {"framParityScheme": 1}}),
+        json!({"request": {"sid": 65536}}),
+        json!({"request": {"ivMin": [0]}}),
+        json!({"request": {"ivMax": [31, 31, 31, 31, 31, 32]}}),
+        json!({"request": {"seedMode": 10}}),
+        json!({"packageDir": "G:/ok", "request": {"tid": -1}}),
+    ] {
+        assert_eq!(
+            error_code(&core, "frlg.saveSettings", json!({"settings": patch})),
+            "INVALID_PAYLOAD",
+            "{patch}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before, "{patch}");
+    }
+
     // 并发保存不同字段：全部合并进最终文件，目录里只剩设置文件。
     std::thread::scope(|scope| {
         for index in 0..8 {

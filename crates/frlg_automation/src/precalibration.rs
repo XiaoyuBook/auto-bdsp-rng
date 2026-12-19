@@ -479,6 +479,27 @@ impl Stored {
     }
 }
 
+/// 原件的 schema、按键解析的记录、原件对象（写回时保留未触及的内容）。
+type Loaded = (Option<i64>, BTreeMap<String, Stored>, Map<String, Value>);
+
+/// 把记录的已知字段写到原记录对象上，保留其中的扩展字段（FR-22）。
+/// schema 1 原件的帧字段已转进 `legacy_frames`，旧位置的同名字段去掉。
+fn merge_record(original: Option<&Value>, stored: &Stored, schema: Option<i64>) -> Value {
+    let mut merged = original
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if schema == Some(LEGACY_SCHEMA_VERSION) {
+        for name in FRAME_FIELDS {
+            merged.remove(name);
+        }
+    }
+    if let Value::Object(known) = stored.to_json() {
+        merged.extend(known);
+    }
+    Value::Object(merged)
+}
+
 /// 记录文件。读写都不会覆盖无法解析的原文件。
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -490,15 +511,20 @@ impl Store {
         Self { path: path.into() }
     }
 
-    /// 读取全部记录并逐条校验（原版 `load_store`）。返回原件的 schema 与按键的记录。
-    fn load(&self) -> Result<(Option<i64>, BTreeMap<String, Stored>), String> {
+    /// 读取全部记录并逐条校验（原版 `load_store`）。返回原件的 schema、按键的记录与原件对象。
+    ///
+    /// 重复字段在原始字节上拒绝（与设置共用检查，FR-22）：原版 Python 取最后一项，
+    /// 后面的校验看不到被覆盖的值，这里不猜哪一项有效，整份文件保留不动。
+    fn load(&self) -> Result<Loaded, String> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok((None, BTreeMap::new()));
+                return Ok((None, BTreeMap::new(), Map::new()));
             }
             Err(error) => return Err(format!("预校准记录读取失败，原文件保留: {error}")),
         };
+        crate::json::reject_duplicate_keys(&bytes)
+            .map_err(|error| format!("预校准记录读取失败，原文件保留: {error}"))?;
         let payload: Value = serde_json::from_slice(&bytes)
             .map_err(|error| format!("预校准记录读取失败，原文件保留: {error}"))?;
         let schema = payload
@@ -516,7 +542,10 @@ impl Store {
                 .map_err(|error| format!("预校准记录格式无效，原文件保留: {error}"))?;
             parsed.insert(key.clone(), stored);
         }
-        Ok((Some(schema), parsed))
+        let Value::Object(raw) = payload else {
+            unreachable!("已读出 schema 与 records")
+        };
+        Ok((Some(schema), parsed, raw))
     }
 
     fn find<'a>(
@@ -535,7 +564,7 @@ impl Store {
 
     /// 读取上下文对应的记录，帧值只取 `scope` 下的（原版 `read_record`）。
     pub fn read(&self, context: &Context, scope: &FrameScope) -> Result<Option<Record>, String> {
-        let (_, records) = self.load()?;
+        let (_, records, _) = self.load()?;
         match Self::find(&records, context) {
             None => Ok(None),
             Some((_, stored)) if stored.context == *context => Ok(Some(stored.view(Some(scope)))),
@@ -561,9 +590,10 @@ impl Store {
         if has_frames && scope.is_none() {
             return Err("写入预校准帧值必须明确提供奇偶/礼物作用域".into());
         }
-        let (schema, mut records) = self.load()?;
+        let (schema, mut records, mut raw) = self.load()?;
         let key = context.key();
         let found = Self::find(&records, context).map(|(key, stored)| (key, stored.clone()));
+        let found_key = found.as_ref().map(|(old, _)| old.clone());
         let mut stored = match found {
             Some((_, stored)) if stored.context != *context => {
                 return Err("预校准记录与当前上下文不一致".into());
@@ -589,18 +619,29 @@ impl Store {
         }
         stored.updated_at = Some(utc_now_iso());
         let view = stored.view(scope);
-        records.insert(key, stored);
         if schema == Some(LEGACY_SCHEMA_VERSION) {
             backup_legacy(&self.path)
                 .map_err(|error| format!("预校准旧记录备份失败，原文件保留: {error}"))?;
         }
-        let payload = json!({
-            "schema": SCHEMA_VERSION,
-            "records": records
-                .iter()
-                .map(|(key, stored)| (key.clone(), stored.to_json()))
-                .collect::<Map<_, _>>(),
-        });
+        // 只改本上下文的那条记录；其他记录与顶层扩展字段原样保留。schema 1 升级时逐条转换。
+        let mut out = match raw.remove("records") {
+            Some(Value::Object(records)) => records,
+            _ => Map::new(),
+        };
+        if schema == Some(LEGACY_SCHEMA_VERSION) {
+            for (other, record) in &records {
+                let merged = merge_record(out.get(other), record, schema);
+                out.insert(other.clone(), merged);
+            }
+        }
+        let original = found_key
+            .as_ref()
+            .and_then(|old| out.remove(old))
+            .or_else(|| out.remove(&key));
+        out.insert(key, merge_record(original.as_ref(), &stored, schema));
+        raw.insert("schema".into(), Value::from(SCHEMA_VERSION));
+        raw.insert("records".into(), Value::Object(out));
+        let payload = Value::Object(raw);
         let mut text = serde_json::to_string_pretty(&payload).expect("JSON 可序列化");
         text.push('\n');
         if let Some(dir) = self.path.parent() {
@@ -1185,6 +1226,62 @@ mod tests {
                 .update_from_output(&context(), &MENU, Some(132), &frame_off)
                 .is_err()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// FR-22：重复字段在原始字节上拒绝，读取和更新都不改原件；未知扩展字段与其他记录在更新后保留。
+    #[test]
+    fn duplicate_keys_are_rejected_and_extensions_survive_updates() {
+        let dir = temp("dup");
+        let path = dir.join("store.json");
+        let store = Store::new(&path);
+        let other = Context {
+            nx_model: 2,
+            ..context()
+        };
+        store
+            .update(
+                &context(),
+                Some(&MENU),
+                &[("seed_ns1", 4), ("frame_ns1", 7)],
+            )
+            .unwrap();
+        store.update(&other, None, &[("seed_ns2", 9)]).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let key = context().key();
+        // 同一记录里两个 seed_ns1（5000000 与 −3），或顶层两个 records。
+        let in_record = text.replacen(
+            "\"seed_ns1\": 4,",
+            "\"seed_ns1\": 5000000,\n      \"seed_ns1\": -3,",
+            1,
+        );
+        assert_ne!(in_record, text);
+        let top = text.replacen("\"records\": {", "\"records\": {},\n  \"records\": {", 1);
+        for broken in [in_record, top] {
+            fs::write(&path, &broken).unwrap();
+            assert!(store.read(&context(), &MENU).is_err());
+            assert!(
+                store
+                    .update(&context(), Some(&MENU), &[("seed_ns1", 1)])
+                    .is_err()
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), broken, "原件逐字节不变");
+        }
+
+        // 记录与顶层的扩展字段：只更新 Seed 后仍在，另一条记录原样保留。
+        let mut payload: Value = serde_json::from_str(&text).unwrap();
+        payload["future"] = json!({"keep": [1, 2]});
+        payload["records"][&key]["note"] = json!("用户备注");
+        payload["records"][&key]["frames"][MENU.key()]["frame_ns1"] = json!(7);
+        let other_record = payload["records"][other.key()].clone();
+        fs::write(&path, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+        store.update(&context(), None, &[("seed_ns1", -2)]).unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["future"], json!({"keep": [1, 2]}));
+        assert_eq!(saved["records"][&key]["note"], "用户备注");
+        assert_eq!(saved["records"][&key]["seed_ns1"], -2);
+        assert_eq!(saved["records"][&key]["frames"][MENU.key()]["frame_ns1"], 7);
+        assert_eq!(saved["records"][other.key()], other_record);
         let _ = fs::remove_dir_all(&dir);
     }
 

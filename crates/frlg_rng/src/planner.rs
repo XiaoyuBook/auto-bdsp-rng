@@ -298,35 +298,17 @@ impl PlanRequest {
         Ok(u16::try_from(id).unwrap_or(0))
     }
 
-    /// 原版 `AutoSearchRequest.validate()`：逐项检查，返回第一处错误。
-    pub fn validate(&self) -> Result<(), PlanError> {
-        if !SUPPORTED_GAMES.contains(&self.game.as_str()) {
-            return Err(value_error(format!(
-                "首版只支持火红/叶绿 Switch 1/2，当前游戏为 {}",
-                python_repr(&self.game)
-            )));
-        }
+    fn check_ids(&self) -> Result<(), PlanError> {
         if !(0..=65535).contains(&self.tid) {
             return Err(value_error("TID 必须在 0-65535 之间"));
         }
         if !(0..=65535).contains(&self.sid) {
             return Err(value_error("SID 必须在 0-65535 之间"));
         }
-        if self.game.contains("_jpn_") {
-            if self.method != "Static 1"
-                || self.category != "Starter"
-                || !["Bulbasaur", "Charmander", "Squirtle"].contains(&self.pokemon.as_str())
-            {
-                return Err(value_error(
-                    "日版当前只支持静态御三家（妙蛙种子/小火龙/杰尼龟）",
-                ));
-            }
-            if !matches!(self.seed_mode, None | Some(0)) {
-                return Err(value_error(
-                    "日版御三家当前只有 mono_h_a Seed 表，请选择自动或模式 0",
-                ));
-            }
-        }
+        Ok(())
+    }
+
+    fn check_ranges(&self) -> Result<(), PlanError> {
         if self.min_advances < 0 {
             return Err(value_error("最小 Advance 不能为负数"));
         }
@@ -358,6 +340,41 @@ impl PlanRequest {
                 "每项个体值必须满足 0 <= 最小值 <= 最大值 <= 31",
             ));
         }
+        Ok(())
+    }
+
+    /// 与目标无关的格式与范围检查（TID/SID、帧数、候选数、Seed 模式、个体值向量），
+    /// 是 [`Self::validate`] 的一部分，供保存尚未选定目标的搜索条件时使用。
+    pub fn validate_basic(&self) -> Result<(), PlanError> {
+        self.check_ids()?;
+        self.check_ranges()
+    }
+
+    /// 原版 `AutoSearchRequest.validate()`：逐项检查，返回第一处错误。
+    pub fn validate(&self) -> Result<(), PlanError> {
+        if !SUPPORTED_GAMES.contains(&self.game.as_str()) {
+            return Err(value_error(format!(
+                "首版只支持火红/叶绿 Switch 1/2，当前游戏为 {}",
+                python_repr(&self.game)
+            )));
+        }
+        self.check_ids()?;
+        if self.game.contains("_jpn_") {
+            if self.method != "Static 1"
+                || self.category != "Starter"
+                || !["Bulbasaur", "Charmander", "Squirtle"].contains(&self.pokemon.as_str())
+            {
+                return Err(value_error(
+                    "日版当前只支持静态御三家（妙蛙种子/小火龙/杰尼龟）",
+                ));
+            }
+            if !matches!(self.seed_mode, None | Some(0)) {
+                return Err(value_error(
+                    "日版御三家当前只有 mono_h_a Seed 表，请选择自动或模式 0",
+                ));
+            }
+        }
+        self.check_ranges()?;
         let species = data::species_id(&self.pokemon).map_err(PlanError::Value)?;
         if !(1..=386).contains(&species) {
             return Err(value_error("全国图鉴编号必须在 1-386 之间"));

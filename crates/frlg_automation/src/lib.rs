@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod json;
 pub mod package;
 pub mod precalibration;
 pub mod project;

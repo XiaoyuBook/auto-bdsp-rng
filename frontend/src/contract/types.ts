@@ -837,7 +837,7 @@ export interface Commands {
 
   'frlg.options': { req: {}; res: FrlgOptions };
   'frlg.settings': { req: {}; res: FrlgSettings };
-  /** 只改请求里出现的字段，其他已保存的字段保留；原件无效时返回 `CONFIG_INVALID` 且不改动。 */
+  /** 只改请求里出现的字段，其他已保存的字段保留；`request`、`options` 按子字段合并后整体校验（范围与规划、生成相同）。原件无效时返回 `CONFIG_INVALID`，请求无效时返回 `INVALID_PAYLOAD`，都不改动原件。 */
   'frlg.saveSettings': { req: { settings: FrlgSettings }; res: null };
   'frlg.package': { req: { packageDir: string }; res: FrlgPackageInfo };
   /** 新的搜索开始时取消旧的；`frlg.cancelPlan` 取消正在进行的搜索。 */

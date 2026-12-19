@@ -581,16 +581,26 @@ struct SettingsCommand {
 /// 设置文件中由本应用解释的字段。其他字段原样保留（CFG.4）。
 const SETTINGS_FIELDS: [&str; 5] = ["packageDir", "request", "options", "entry", "supervision"];
 
-/// 按字段名解析一项设置；类型不符或为 `null` 时返回原因（CFG.3）。返回规范化后的值。
-fn settings_field(name: &str, value: &Value) -> Result<Value, String> {
-    fn strict<T: serde::de::DeserializeOwned + serde::Serialize>(
-        value: &Value,
-    ) -> Result<Value, String> {
-        let Some(fields) = value.as_object() else {
+/// 按字段名解析一项设置；类型不符、为 `null` 或超出范围时返回原因（CFG.3）。返回规范化后的值。
+///
+/// `request`、`options` 是对象：先把请求里出现的字段并入 `base`（已保存的同名对象），
+/// 再整体校验合并结果，未提交的字段保持原值（FR-21）。校验与规划、生成共用
+/// （`PlanRequest::validate_basic`、`RunOptions::validate`）；嵌套对象只按字段名读取，枚举只收文字。
+fn settings_field(name: &str, value: &Value, base: Option<&Value>) -> Result<Value, String> {
+    fn merged(value: &Value, base: Option<&Value>) -> Result<Map<String, Value>, String> {
+        let Some(patch) = value.as_object() else {
             return Err("应为对象".into());
         };
-        let parsed: T = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-        let normalized = serde_json::to_value(parsed).expect("可序列化");
+        let mut merged = base.and_then(Value::as_object).cloned().unwrap_or_default();
+        merged.extend(patch.clone());
+        Ok(merged)
+    }
+    fn strict<T: serde::de::DeserializeOwned + serde::Serialize>(
+        fields: &Map<String, Value>,
+    ) -> Result<(T, Value), String> {
+        let parsed: T =
+            serde_json::from_value(Value::Object(fields.clone())).map_err(|e| e.to_string())?;
+        let normalized = serde_json::to_value(&parsed).expect("可序列化");
         // 未知字段说明前后端契约不一致，拒绝而不是静默丢弃。
         if let Some(unknown) = fields
             .keys()
@@ -598,7 +608,7 @@ fn settings_field(name: &str, value: &Value) -> Result<Value, String> {
         {
             return Err(format!("未知字段 {unknown}"));
         }
-        Ok(normalized)
+        Ok((parsed, normalized))
     }
     let result = match name {
         "packageDir" => value
@@ -609,69 +619,32 @@ fn settings_field(name: &str, value: &Value) -> Result<Value, String> {
             .as_bool()
             .map(|_| value.clone())
             .ok_or_else(|| "应为开关".to_owned()),
-        "entry" => serde_json::from_value::<Entry>(value.clone())
-            .map(|_| value.clone())
-            .map_err(|_| "应为 formal 或 timeline".to_owned()),
-        "request" => strict::<PlanRequest>(value),
-        "options" => strict::<RunOptions>(value),
+        // serde 也接受 `{"timeline": null}` 这类外部标记写法，这里只收文字。
+        "entry" => match value.as_str() {
+            Some("formal" | "timeline") => Ok(value.clone()),
+            _ => Err("应为 formal 或 timeline".to_owned()),
+        },
+        "request" => merged(value, base).and_then(|fields| {
+            let (request, normalized) = strict::<PlanRequest>(&fields)?;
+            request
+                .validate_basic()
+                .map_err(|error| error.to_string())?;
+            Ok(normalized)
+        }),
+        "options" => merged(value, base).and_then(|fields| {
+            // serde 允许按位置用数组表示结构体，这里要求按字段名写。
+            if let Some(expansion) = fields.get("reverseExpansion")
+                && !(expansion.is_null() || expansion.is_object())
+            {
+                return Err("reverseExpansion 应为对象或 null".into());
+            }
+            let (options, normalized) = strict::<RunOptions>(&fields)?;
+            options.validate()?;
+            Ok(normalized)
+        }),
         _ => unreachable!("只解析已知字段"),
     };
     result.map_err(|reason| format!("{name}：{reason}"))
-}
-
-/// 检查 JSON 文本各层对象没有重复字段（`Value` 会静默保留最后一个）。
-fn reject_duplicate_keys(bytes: &[u8]) -> Result<(), String> {
-    use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
-    struct Unique;
-    impl<'de> DeserializeSeed<'de> for Unique {
-        type Value = ();
-        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-            d.deserialize_any(self)
-        }
-    }
-    impl<'de> Visitor<'de> for Unique {
-        type Value = ();
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("JSON")
-        }
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-            let mut seen = std::collections::BTreeSet::new();
-            while let Some(key) = map.next_key::<String>()? {
-                if !seen.insert(key.clone()) {
-                    return Err(serde::de::Error::custom(format!("字段 {key} 重复")));
-                }
-                map.next_value_seed(Unique)?;
-            }
-            Ok(())
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-            while seq.next_element_seed(Unique)?.is_some() {}
-            Ok(())
-        }
-        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_str<E>(self, _: &str) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_unit<E>(self) -> Result<(), E> {
-            Ok(())
-        }
-    }
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    Unique
-        .deserialize(&mut deserializer)
-        .and_then(|()| deserializer.end())
-        .map_err(|error| error.to_string())
 }
 
 /// 自动搜索按启动等待最短选路线，之后才要求它能对应 2.0 的 Seed 模式 0–9（原版共有的行为，
@@ -763,7 +736,7 @@ impl CoreGateway {
             Err(error) => return Err(GatewayError::from_error(error)),
         };
         let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-        reject_duplicate_keys(bytes).map_err(invalid)?;
+        frlg_automation::json::reject_duplicate_keys(bytes).map_err(invalid)?;
         let Value::Object(settings) =
             serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?
         else {
@@ -771,7 +744,7 @@ impl CoreGateway {
         };
         for name in SETTINGS_FIELDS {
             if let Some(value) = settings.get(name) {
-                settings_field(name, value).map_err(invalid)?;
+                settings_field(name, value, None).map_err(invalid)?;
             }
         }
         Ok(settings)
@@ -785,21 +758,25 @@ impl CoreGateway {
     /// 合并保存：只改请求里出现的已知字段，原件中的其他字段原样保留；原件无效时拒绝且不改动。
     /// 串行执行、写独立临时文件后原子替换（CFG.1–CFG.4）。
     fn save_frlg_settings(&self, patch: Map<String, Value>) -> Result<(), GatewayError> {
+        if let Some(name) = patch
+            .keys()
+            .find(|name| !SETTINGS_FIELDS.contains(&name.as_str()))
+        {
+            return Err(GatewayError::coded(
+                "INVALID_PAYLOAD",
+                format!("未知的设置字段 {name}，请刷新页面后重试。"),
+            ));
+        }
+        let _guard = self.frlg.settings.lock().unwrap();
+        let mut settings = self.read_frlg_settings()?;
+        // 对象字段按字段合并到原值后整体校验；任一项无效则整次不写（FR-21）。
         let mut normalized = Map::new();
         for (name, value) in &patch {
-            if !SETTINGS_FIELDS.contains(&name.as_str()) {
-                return Err(GatewayError::coded(
-                    "INVALID_PAYLOAD",
-                    format!("未知的设置字段 {name}，请刷新页面后重试。"),
-                ));
-            }
-            let value = settings_field(name, value).map_err(|reason| {
+            let value = settings_field(name, value, settings.get(name)).map_err(|reason| {
                 GatewayError::coded("INVALID_PAYLOAD", format!("设置无效：{reason}"))
             })?;
             normalized.insert(name.clone(), value);
         }
-        let _guard = self.frlg.settings.lock().unwrap();
-        let mut settings = self.read_frlg_settings()?;
         settings.extend(normalized);
         let mut text = serde_json::to_string_pretty(&Value::Object(settings))
             .map_err(GatewayError::from_error)?;

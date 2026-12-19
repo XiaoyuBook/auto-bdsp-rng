@@ -187,6 +187,33 @@ pub fn run_support(plan: &PlanSummary) -> RunSupport {
 }
 
 impl RunOptions {
+    /// 与方案无关的取值范围检查，生成工程（[`user_values`]）与保存设置共用。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.nx_model.is_some_and(|n| !(1..=2).contains(&n)) {
+            return Err("NX 机型必须是 1 (Switch1) 或 2 (Switch2)".into());
+        }
+        if !(0..=1).contains(&self.seed_startup_scheme) {
+            return Err("Seed启动方案只能是0（当前HOME_BUFFER）或1（固定用户界面HOME）".into());
+        }
+        if !(0..=1).contains(&self.seed_calibration_scheme) {
+            return Err("正式版 Seed校准方案只能是0（原始12轮众数）或1（实验锁定细调）".into());
+        }
+        if !(0..=1).contains(&self.debug_log_output) {
+            return Err("输出日志模式只能是0（精简）或1（完整调试）".into());
+        }
+        if !(0..=1).contains(&self.frame_parity_scheme) {
+            return Err("奇偶调整方案只能是0（F1/F2）或1（菜单）".into());
+        }
+        if self.mystery_gift_enabled && self.frame_parity_scheme != 1 {
+            return Err("当前存档开启神秘礼物，生成计划的有效帧奇偶必须为方案 1".into());
+        }
+        reverse_expansion_values(self)?;
+        if self.item_rng_mode && !(1..=5).contains(&self.party_empty_slots) {
+            return Err("队伍空位数量必须在 1-5 之间".into());
+        }
+        Ok(())
+    }
+
     /// 去掉对该方案无效的选项，避免界面隐藏的旧值仍写进脚本。
     pub fn applicable(&self, support: &RunSupport) -> Self {
         let mut options = self.clone();
@@ -301,6 +328,7 @@ pub fn reverse_expansion_values(options: &RunOptions) -> Result<Values, String> 
 
 /// 入口顶部的用户参数（原版 `plan_to_user_values`），按原版顺序。
 pub fn user_values(plan: &PlanSummary, options: &RunOptions) -> Result<Values, String> {
+    options.validate()?;
     let expected_nx = if plan.game.ends_with("nx2") { 2 } else { 1 };
     let nx_model = options.nx_model.unwrap_or(expected_nx);
     if !(1..=2).contains(&nx_model) {
