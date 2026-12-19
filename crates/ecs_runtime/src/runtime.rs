@@ -756,6 +756,14 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
                 let item = index_value(value, offset).map_err(script)?;
                 self.values.push(item);
             }
+            Op::SetIndex { depth, op } => {
+                let value = self.pop();
+                let indices = self.args(depth);
+                let container = self.pop();
+                let replaced =
+                    set_index(container, &indices, value, op.as_deref()).map_err(script)?;
+                self.values.push(replaced);
+            }
             Op::Slice => {
                 let end = self.pop();
                 let start = self.pop();
@@ -946,6 +954,20 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
                 })
             }
             "LEN" => length_value(&args[0]).map_err(script)?,
+            // 文字识别交给宿主的外部函数表，模块名固定为 `@builtin`。
+            "OCR" => {
+                let provider = self
+                    .external
+                    .as_mut()
+                    .ok_or_else(|| script("OCR 没有宿主实现".into()))?;
+                let value = provider
+                    .call("@builtin", "OCR", &args, loc)
+                    .map_err(|err| adapter(err, loc))?;
+                match value {
+                    Value::Text(_) => value,
+                    _ => return Err(script("OCR 必须返回字符串".into())),
+                }
+            }
             "APPEND" => {
                 let value = args.pop().expect("已验证参数数量");
                 append_value(args.pop().expect("已验证参数数量"), value).map_err(script)?
@@ -1106,6 +1128,43 @@ pub(crate) fn append_value(array: Value, value: Value) -> Result<Value, String> 
     }
     values.push(value);
     Ok(Value::Array(values))
+}
+
+/// 替换数组元素（可多级）。新值与原元素类型不同时，整数可升为小数，其余报错。
+pub(crate) fn set_index(
+    container: Value,
+    indices: &[Value],
+    value: Value,
+    op: Option<&str>,
+) -> Result<Value, String> {
+    let Some((first, rest)) = indices.split_first() else {
+        return Ok(value);
+    };
+    let Value::Array(mut items) = container else {
+        return Err("数组元素赋值要求数组变量".into());
+    };
+    let index = usize::try_from(first.int()?)
+        .ok()
+        .filter(|&i| i < items.len())
+        .ok_or("数组下标越界")?;
+    let old = std::mem::replace(&mut items[index], Value::Void);
+    let new = if rest.is_empty() {
+        let mut new = match op {
+            Some(op) => crate::expr::binary(op, old.clone(), value)?,
+            None => value,
+        };
+        if let (Value::Double(_), Value::Int(n)) = (&old, &new) {
+            new = Value::Double(f64::from(*n));
+        }
+        if std::mem::discriminant(&old) != std::mem::discriminant(&new) {
+            return Err("数组元素类型必须一致".into());
+        }
+        new
+    } else {
+        set_index(old, rest, value, op)?
+    };
+    items[index] = new;
+    Ok(Value::Array(items))
 }
 
 pub(crate) fn index_value(value: Value, index: i32) -> Result<Value, String> {

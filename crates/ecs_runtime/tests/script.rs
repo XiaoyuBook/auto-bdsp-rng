@@ -3313,3 +3313,95 @@ fn spec05_declarations_ignore_comments_strings_and_similar_names() {
         }
     }
 }
+
+/// 新版伊机控脚本的写法：数组元素赋值、IN、未闭合引号的 PRINT 片段、函数外 RETURN、OCR。
+#[test]
+fn newer_easycon_syntax_runs_with_the_same_results() {
+    use ecs_runtime::{ScriptExternal, ScriptValue};
+
+    struct Ocr(Vec<Vec<ScriptValue>>);
+    impl ScriptExternal for Ocr {
+        fn call(
+            &mut self,
+            module: &str,
+            name: &str,
+            args: &[ScriptValue],
+            _: &ScriptLocation,
+        ) -> Result<ScriptValue, AdapterError> {
+            assert_eq!((module, name), ("@builtin", "OCR"));
+            self.0.push(args.to_vec());
+            Ok(ScriptValue::Text("Wild ZUBAT appeared!".into()))
+        }
+    }
+
+    let code = "\
+$表 = [1, 2, 3]
+$表[1] = 20
+$表[2] += 5
+$格 = [[1, 2], [3, 4]]
+$格[1][0] = 30
+$小数 = [1.5]
+$小数[0] = 2
+$结果 = $表[0] & \",\" & $表[1] & \",\" & $表[2] & \",\" & $格[1][0] & \",\" & $小数[0]
+PRINT $结果
+IF \"ZUBAT\" IN OCR(310, 141, 360, 53, \"frlg_battle\")
+$有 = 2 in [1, 2]
+$无 = '3' in ['1']
+PRINT 命中 & $有 & $无
+ENDIF
+PRINT 还差 & 3 & \" 帧，才能完成
+RETURN
+PRINT 不会执行";
+    let program = compile_text("新语法.ecs", code).unwrap();
+    let (events, clock, mut pad, mut labels, mut output) = fixtures();
+    let mut ocr = Ocr(Vec::new());
+    {
+        let mut runtime =
+            ScriptRuntime::new("新语法", program, clock.clone(), &mut pad, &mut labels)
+                .with_output(&mut output)
+                .with_external(&mut ocr);
+        drain(&mut runtime, &clock).unwrap();
+    }
+    let prints: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|e| match e {
+            Event::Print(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        prints,
+        ["1,20,8,30,2", "命中truefalse", "还差3\" 帧，才能完成"]
+    );
+    assert_eq!(
+        ocr.0,
+        [vec![
+            ScriptValue::Int(310),
+            ScriptValue::Int(141),
+            ScriptValue::Int(360),
+            ScriptValue::Int(53),
+            ScriptValue::Text("frlg_battle".into()),
+        ]]
+    );
+
+    for (code, error) in [
+        ("$表 = [1]\n$表[1] = 2", "数组下标越界"),
+        ("$表 = [1]\n$表[0] = 'a'", "数组元素类型必须一致"),
+        ("$表 = 1\n$表[0] = 2", "数组元素赋值要求数组变量"),
+        ("$a = 1 IN 2", "IN 需要字符串或同类型数组"),
+        ("$a = OCR(1, 2, 3, 4, 'x')", "OCR 没有宿主实现"),
+    ] {
+        let program = compile_text("错误.ecs", code).unwrap();
+        let (_, clock, mut pad, mut labels, _) = fixtures();
+        let mut runtime = ScriptRuntime::new("错误", program, clock.clone(), &mut pad, &mut labels);
+        let message = drain(&mut runtime, &clock).unwrap_err().to_string();
+        assert!(message.contains(error), "{code}: {message}");
+    }
+    assert!(
+        compile_text("返回.ecs", "RETURN 1")
+            .unwrap_err()
+            .to_string()
+            .contains("函数外的 RETURN")
+    );
+}

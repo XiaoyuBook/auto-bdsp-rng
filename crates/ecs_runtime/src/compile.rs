@@ -62,6 +62,11 @@ pub(crate) enum Op {
     Array(usize),
     Concat(usize),
     Index,
+    /// 栈上依次为数组、`depth` 个下标和新值，替换元素后压回整个数组；复合赋值携带运算符。
+    SetIndex {
+        depth: usize,
+        op: Option<String>,
+    },
     Slice,
     Pop,
     Wait,
@@ -739,6 +744,7 @@ pub fn compile_bundle(bundle: &ScriptBundle) -> Result<ScriptProgram, ScriptErro
                 // SPEC-30: 旧脚本的函数调用形式也要明确报不支持，并保留原始位置。
                 "AMIIBO" => return Err(unsupported_amiibo(&ins.location)),
                 "APPEND" | "BEEP" => Some((2, 2)),
+                "OCR" => Some((5, 5)),
                 _ => builder
                     .program
                     .functions
@@ -1304,6 +1310,24 @@ impl Unit<'_, '_> {
         rest: &str,
         text: &str,
     ) -> Result<(), ScriptError> {
+        if let Some((name, indices, assign, value)) = indexed_assignment(text) {
+            self.emit(addr, loc, Op::Read(name.to_owned()));
+            for index in &indices {
+                self.expression(addr, loc, index)?;
+            }
+            self.expression(addr, loc, value)?;
+            let op = (assign != "=").then(|| assign.trim_end_matches('=').to_owned());
+            self.emit(
+                addr,
+                loc,
+                Op::SetIndex {
+                    depth: indices.len(),
+                    op,
+                },
+            );
+            self.emit(addr, loc, Op::Set(name.into()));
+            return Ok(());
+        }
         if let Some((name, assign, value)) = assignment(text) {
             if assign != "=" {
                 self.emit(addr, loc, Op::Read(name.to_owned()));
@@ -1322,7 +1346,12 @@ impl Unit<'_, '_> {
             "WAIT" => return self.wait(addr, loc, rest),
             "RETURN" => {
                 if !self.in_function {
-                    return Err(self.err(loc, "RETURN 只能用于函数内"));
+                    // 函数外的 RETURN 结束整个脚本（新版伊机控脚本用它提前退出）。
+                    if !rest.is_empty() {
+                        return Err(self.err(loc, "函数外的 RETURN 不能带返回值"));
+                    }
+                    self.emit(addr, loc, Op::Halt);
+                    return Ok(());
                 }
                 if rest.is_empty() {
                     self.emit(addr, loc, Op::Push(Value::Void));
@@ -1362,7 +1391,11 @@ impl Unit<'_, '_> {
             "PRINT" | "ALERT" => {
                 let parts = expr::split(rest, '&');
                 for part in parts {
-                    let value = if expr::variable(part) || part.starts_with(['\'', '"', '(']) {
+                    // 引号未闭合的片段按原文输出，与伊机控一致。
+                    let quoted = part.len() >= 2
+                        && part.starts_with(['\'', '"'])
+                        && part.ends_with(&part[..1]);
+                    let value = if expr::variable(part) || quoted || part.starts_with('(') {
                         expr::parse(part).map_err(|msg| self.err(loc, msg))?
                     } else {
                         Expr::Value(Value::Text(part.into()))
@@ -1542,6 +1575,53 @@ impl Unit<'_, '_> {
         );
         Ok(())
     }
+}
+
+const ASSIGN_OPS: [&str; 12] = [
+    "<<=", ">>=", "+=", "-=", "*=", "/=", "\\=", "%=", "&=", "|=", "^=", "=",
+];
+
+/// `$数组[下标]... 运算符= 值`：返回变量名、各级下标原文、运算符和右值。
+fn indexed_assignment(text: &str) -> Option<(&str, Vec<&str>, &str, &str)> {
+    let end = text.find(|c: char| !expr::name_char(c) && c != '$')?;
+    let name = &text[..end];
+    if !name.starts_with(['$', '_']) || !expr::variable(name) {
+        return None;
+    }
+    let mut rest = text[end..].trim_start();
+    let mut indices = Vec::new();
+    while let Some(inner) = rest.strip_prefix('[') {
+        let mut depth = 1usize;
+        let mut quote: Option<char> = None;
+        let mut close = None;
+        for (i, ch) in inner.char_indices() {
+            match quote {
+                Some(q) if ch == q => quote = None,
+                Some(_) => {}
+                None if matches!(ch, '\'' | '"') => quote = Some(ch),
+                None if ch == '[' => depth += 1,
+                None if ch == ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(i);
+                        break;
+                    }
+                }
+                None => {}
+            }
+        }
+        let close = close?;
+        indices.push(inner[..close].trim());
+        rest = inner[close + 1..].trim_start();
+    }
+    if indices.is_empty() {
+        return None;
+    }
+    let op = ASSIGN_OPS.into_iter().find(|op| rest.starts_with(op))?;
+    if op == "=" && rest.starts_with("==") {
+        return None;
+    }
+    Some((name, indices, op, rest[op.len()..].trim()))
 }
 
 fn assignment(text: &str) -> Option<(&str, &str, &str)> {

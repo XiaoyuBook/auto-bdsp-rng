@@ -14,4 +14,6 @@
 
 `with_before_first_input` 注册首个物理输入前的复核，拒绝时适配器应归还未使用的租约并保持串口零报文。`with_parameter_overrides` 接受本次执行的只读 `_` 参数，其类型与脚本声明一致。`with_output` 供宿主挂接带原始文件及行号的日志、告警和蜂鸣。图像标签返回有符号整数评分，文字方法使用 0–100 百分制。`EXTERN FUNC` 通过 `with_external` 交给宿主的已注册绑定，`FROM` 字符串用于选择绑定。缺帧由 `LabelEvaluator` 返回错误，运行时报告实际表达式所在行，再清理输入。`ScriptRecorder` 接收手动输入边沿和单调毫秒值，输出可立即追加到编辑器中的录制行。
 
+新版伊机控脚本（火红叶绿 2.0 包）另用到五种写法，运行时一并支持：`$数组[下标] = 值` 及多级下标和复合赋值（元素类型须一致，整数可写入小数元素）；`IN` 判断子串或同类型数组成员；`PRINT` 中引号未闭合的片段按原文输出；函数外的 `RETURN` 结束脚本；`OCR(x, y, 宽, 高, "语言")` 交给 `ScriptExternal`，模块名固定为 `@builtin`，必须返回字符串。
+
 从工作区运行 `cargo test -p ecs_assets -p ecs_runtime --all-features` 和 `cargo clippy -p ecs_assets -p ecs_runtime --all-features -- -D warnings`。测试运行二十三份随包脚本，并核对五个归档玩家入口的输入动作与等待时序。虚拟时钟回归覆盖暂停热改、视觉分支和首键复核。实体手柄租约与采集帧由宿主联调验收。

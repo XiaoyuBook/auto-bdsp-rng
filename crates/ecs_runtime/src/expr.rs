@@ -188,7 +188,7 @@ fn lex(mut text: &str) -> Result<Vec<Token>, String> {
             let token = match word.to_ascii_lowercase().as_str() {
                 "true" => Token::Lit(Value::Bool(true)),
                 "false" => Token::Lit(Value::Bool(false)),
-                "and" | "or" | "not" => Token::Symbol(word.to_ascii_lowercase()),
+                "and" | "or" | "not" | "in" => Token::Symbol(word.to_ascii_lowercase()),
                 _ => Token::Name(word.to_owned()),
             };
             (token, end)
@@ -301,7 +301,7 @@ impl Parser {
             let precedence = match op {
                 "or" => 1,
                 "and" => 2,
-                "==" | "!=" | "<" | "<=" | ">" | ">=" => 3,
+                "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" => 3,
                 "+" | "-" | "|" | "^" => 4,
                 "*" | "/" | "\\" | "%" | "&" | "<<" | ">>" => 5,
                 _ => break,
@@ -375,6 +375,16 @@ pub(crate) fn unary(op: &str, value: Value) -> Result<Value, String> {
 
 pub(crate) fn binary(op: &str, left: Value, right: Value) -> Result<Value, String> {
     match op {
+        // 成员判断：文本按子串，数组按同类型元素相等。
+        "in" => {
+            return match (&left, &right) {
+                (Value::Text(a), Value::Text(b)) => Ok(Value::Bool(b.contains(a.as_str()))),
+                (_, Value::Array(items)) => Ok(Value::Bool(items.iter().any(|item| {
+                    std::mem::discriminant(item) == std::mem::discriminant(&left) && *item == left
+                }))),
+                _ => Err("IN 需要字符串或同类型数组".into()),
+            };
+        }
         "==" => return Ok(Value::Bool(left == right)),
         "!=" => return Ok(Value::Bool(left != right)),
         "+" => match (&left, &right) {
