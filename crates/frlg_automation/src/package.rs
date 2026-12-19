@@ -66,14 +66,23 @@ pub struct PackageInfo {
 
 /// 检查脚本包目录。只读取文件名，不解析脚本。
 pub fn inspect_package(dir: &Path) -> PackageInfo {
-    let count = |name: &str, ext: &str| -> io::Result<usize> {
+    // 只数真正的文件（同名目录不算）；目录不存在记 0，其他读取错误如实报告，不当成“缺少”（FR-42）。
+    let count = |name: &str, ext: &str| -> Result<usize, String> {
+        let read = |error: io::Error| format!("读取 {name} 目录失败：{error}");
+        let entries = match fs::read_dir(dir.join(name)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(read(error)),
+        };
         let mut n = 0;
-        for entry in fs::read_dir(dir.join(name))? {
-            let path = entry?.path();
+        for entry in entries {
+            let entry = entry.map_err(read)?;
+            let path = entry.path();
             if path
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+                && fs::symlink_metadata(&path).map_err(read)?.is_file()
             {
                 n += 1;
             }
@@ -82,8 +91,14 @@ pub fn inspect_package(dir: &Path) -> PackageInfo {
     };
     let formal = dir.join(Entry::Formal.file_name()).is_file();
     let timeline = dir.join(Entry::Timeline.file_name()).is_file();
-    let libraries = count("lib", "ecs").unwrap_or(0);
-    let labels = count("ImgLabel", "IL").unwrap_or(0);
+    let (libraries, library_error) = match count("lib", "ecs") {
+        Ok(n) => (n, None),
+        Err(error) => (0, Some(error)),
+    };
+    let (labels, label_error) = match count("ImgLabel", "IL") {
+        Ok(n) => (n, None),
+        Err(error) => (0, Some(error)),
+    };
     let link = [
         dir.join("lib"),
         dir.join("ImgLabel"),
@@ -97,6 +112,8 @@ pub fn inspect_package(dir: &Path) -> PackageInfo {
         Some("脚本包目录不存在".to_owned())
     } else if let Some(link) = link {
         Some(format!("脚本包含符号链接或目录联接点：{}", link.display()))
+    } else if let Some(error) = library_error.or(label_error) {
+        Some(error)
     } else if !formal && !timeline {
         Some("目录中没有 2.0 入口脚本".to_owned())
     } else if libraries == 0 {
@@ -119,6 +136,9 @@ pub fn inspect_package(dir: &Path) -> PackageInfo {
 /// 原版生成器要求的主脚本与 `lib` 文件数（两个入口加 31 个库，见 frlg-auto-rng `5a5383f`
 /// `EXPECTED_SCRIPT_FILE_COUNT`）。数量不符说明不是本应用对齐的 2.0 版本，拒绝生成。
 pub const EXPECTED_SCRIPT_FILE_COUNT: usize = 33;
+
+/// 计入指纹的单个文件上限。0.0.3 最大的文件不到 1 MB；超过上限说明不是脚本包，不再读下去。
+pub const MAX_SCRIPT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// 已核对的脚本指纹与对应脚本包版本。未登记的指纹与原版一样只警告、仍可运行。
 pub const KNOWN_SCRIPT_CORPORA: &[(&str, &str)] = &[(
@@ -162,12 +182,36 @@ pub fn script_corpus(dir: &Path) -> io::Result<ScriptCorpus> {
     let mut digest = Sha256::new();
     let mut bytes = 0u64;
     for (name, path) in &files {
-        let data = fs::read(path)?;
+        // 边读边算，不把整个文件读进内存；长度先写入，读到的字节数须与之相同（FR-42）。
+        let mut file = fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        if len > MAX_SCRIPT_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("脚本文件过大（{len} 字节）：{name}"),
+            ));
+        }
         digest.update((name.len() as u32).to_be_bytes());
         digest.update(name.as_bytes());
-        digest.update((data.len() as u64).to_be_bytes());
-        digest.update(&data);
-        bytes += data.len() as u64;
+        digest.update(len.to_be_bytes());
+        let mut read = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut limited = io::Read::take(&mut file, len);
+        loop {
+            let n = io::Read::read(&mut limited, &mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buffer[..n]);
+            read += n as u64;
+        }
+        if read != len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("脚本文件在读取时发生变化：{name}"),
+            ));
+        }
+        bytes += len;
     }
     let sha256: String = digest
         .finalize()
@@ -232,14 +276,20 @@ pub fn load_bundle(project_dir: &Path, entry: &str) -> io::Result<ScriptBundle> 
             .unwrap_or_default()
     });
     for path in libraries {
-        let text = fs::read_to_string(&path)?;
         let name = format!(
             "lib/{}",
             path.file_name().expect("目录项有文件名").to_string_lossy()
         );
-        bundle
+        // `IMPORT` 已经载入的库不再追加，否则同一份库加载两次（FR-42）。
+        if bundle
             .libraries
-            .push((name, TextDocument::new(text.trim_start_matches('\u{feff}'))));
+            .iter()
+            .any(|(loaded, _)| loaded.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        // 与主脚本相同的编码检测（UTF-8 或 GB18030，去掉 BOM）。
+        bundle.libraries.push((name, TextDocument::read(&path)?));
     }
     Ok(bundle)
 }

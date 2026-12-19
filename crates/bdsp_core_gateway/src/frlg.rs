@@ -1255,7 +1255,7 @@ impl CoreGateway {
                 return Err(error);
             }
         };
-        prune_runs(&runs, KEPT_RUNS);
+        prune_runs(&runs, KEPT_RUNS, &out);
         let mut entry = LogMessage::new(
             crate::wall_ms(),
             LogLevel::Info,
@@ -1320,8 +1320,9 @@ fn run_dir_order(name: &str) -> Option<(u64, u32)> {
     }
 }
 
-/// 删除较早的运行工程，只保留最近 `keep` 个。只在新运行成功启动后调用。
-fn prune_runs(runs: &Path, keep: usize) {
+/// 删除较早的运行工程，连同正在运行的 `current` 在内只保留 `keep` 个。只在新运行成功启动后调用。
+/// 系统时间回拨时新目录的时间戳可能比旧的小，所以按名字排序之外始终保住 `current`（FR-42）。
+fn prune_runs(runs: &Path, keep: usize, current: &Path) {
     let Ok(entries) = fs::read_dir(runs) else {
         return;
     };
@@ -1331,9 +1332,10 @@ fn prune_runs(runs: &Path, keep: usize) {
             let order = run_dir_order(e.file_name().to_str()?)?;
             e.file_type().ok()?.is_dir().then(|| (order, e.path()))
         })
+        .filter(|(_, path)| path.as_path() != current)
         .collect();
     dirs.sort_unstable();
-    let excess = dirs.len().saturating_sub(keep);
+    let excess = dirs.len().saturating_sub(keep.saturating_sub(1));
     for (_, dir) in dirs.into_iter().take(excess) {
         let _ = fs::remove_dir_all(dir);
     }
@@ -1397,6 +1399,61 @@ fn frlg_options() -> Value {
 
 #[cfg(test)]
 mod tests {
+    /// FR-42：系统时间回拨后新目录的时间戳更小，清理也不能删掉正在运行的工程；性质：任意已有目录与任意新目录，
+    /// 清理后新目录仍在、总数不超过上限，留下的旧目录是名字最新的那几个，非本模块的目录不动。
+    #[test]
+    fn fr42_pruning_keeps_the_current_run_even_after_the_clock_goes_back() {
+        let root = std::env::temp_dir().join(format!("frlg-prune-{}", std::process::id()));
+        let mut seed = 0x2545_f491_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for trial in 0..200 {
+            let runs = root.join(trial.to_string());
+            fs::create_dir_all(runs.join("用户的笔记")).unwrap();
+            // 最小反例（第 0 次）：已有 3 个旧目录时时间回拨，新目录名比它们都小。
+            let (mut names, current): (Vec<String>, _) = if trial == 0 {
+                (
+                    vec!["9001".into(), "9002".into(), "9003".into()],
+                    runs.join("5"),
+                )
+            } else {
+                let old = (next() % 6) as usize;
+                let names = (0..old)
+                    .map(|_| format!("{}", 9_000 + next() % 100))
+                    .collect();
+                (names, runs.join(format!("{}-1", next() % 9_200)))
+            };
+            names.sort();
+            names.dedup();
+            for name in &names {
+                fs::create_dir_all(runs.join(name)).unwrap();
+            }
+            fs::create_dir_all(&current).unwrap();
+            prune_runs(&runs, 3, &current);
+            assert!(current.is_dir(), "{trial}: 正在运行的工程被删");
+            assert!(runs.join("用户的笔记").is_dir());
+            let mut others: Vec<_> = names
+                .iter()
+                .filter(|name| runs.join(name) != current)
+                .map(|name| (run_dir_order(name).unwrap(), name.clone()))
+                .collect();
+            others.sort();
+            let kept = others.len().min(2);
+            for (index, (_, name)) in others.iter().enumerate() {
+                assert_eq!(
+                    runs.join(name).is_dir(),
+                    index >= others.len() - kept,
+                    "{trial}: {name}"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
     use super::*;
     use crate::GatewayOptions;
     use frlg_automation::{precalibration::Kind, project::Entry};
