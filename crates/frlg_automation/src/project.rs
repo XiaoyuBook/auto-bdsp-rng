@@ -671,20 +671,30 @@ pub fn configured_main(
     Ok(configured)
 }
 
-/// 同 [`write_project`]，`precalibration` 为开启“命中后更新预校准”时的上下文与已存记录。
+/// 生成工程的全部文字，未写盘：入口与本应用改写的库（FR-37 的包检与运行资格也用它）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectTexts {
+    pub main: String,
+    /// 改写过的库文件（相对工程目录）与全文。
+    pub overrides: Vec<(&'static str, String)>,
+    /// 开启目标出闪证据时的图鉴编号。
+    pub target_shiny: Option<u16>,
+    /// 闪光策略适用的路线：`wild` 或 `static_capture`。
+    pub policy_routes: Option<&'static str>,
+}
+
+/// 按 [`write_project_with`] 的顺序得到入口与改写后的库，不写盘。
 ///
 /// 入口脚本先由 [`configured_main`] 生成，再按顺序加上：开启预校准且为野生／定点、非道具模式时的
 /// 目标出闪证据（FR-20），能力页出闪处理，野生路线的闪光策略（同时改写 17、18、20 号库，FR-14、FR-19），
 /// 定点可抓捕目标的抓捕时差判闪与选球补丁（改写 18、20 号库，FR-26）。
-pub fn write_project_with(
+pub fn project_texts(
     package_dir: &Path,
-    out_dir: &Path,
     entry: Entry,
     plan: &PlanSummary,
     options: &RunOptions,
-    plan_json: Value,
     precalibration: Option<(&Context, &FrameScope, Option<&Record>)>,
-) -> Result<Project, String> {
+) -> Result<ProjectTexts, String> {
     let mut configured = configured_main(package_dir, entry, plan, options, precalibration)?;
     let mut after_summary = Vec::new();
     let mut target_shiny = None;
@@ -699,7 +709,9 @@ pub fn write_project_with(
     // 野生路线：三处出闪证据共用 20 号库的闪光策略（FR-14、FR-19）。
     // 定点可抓捕目标同样经 18 号库投球，时差判闪与选球补丁一并生效（FR-26）。
     let read_lib = |name: &str| {
-        fs::read_to_string(package_dir.join(name))
+        crate::package::no_link(&package_dir.join(name))
+            .and_then(|_| ecs_assets::TextDocument::read(package_dir.join(name)))
+            .map(|doc| doc.text().to_owned())
             .map_err(|e| format!("2.0 脚本包缺少 {name}: {e}"))
     };
     let mut overrides = Vec::new();
@@ -723,6 +735,31 @@ pub fn write_project_with(
             .collect();
         policy_routes = Some("static_capture");
     }
+    Ok(ProjectTexts {
+        main: configured,
+        overrides,
+        target_shiny,
+        policy_routes,
+    })
+}
+
+/// 同 [`write_project`]，`precalibration` 为开启“命中后更新预校准”时的上下文与已存记录。
+/// 文字由 [`project_texts`] 生成。
+pub fn write_project_with(
+    package_dir: &Path,
+    out_dir: &Path,
+    entry: Entry,
+    plan: &PlanSummary,
+    options: &RunOptions,
+    plan_json: Value,
+    precalibration: Option<(&Context, &FrameScope, Option<&Record>)>,
+) -> Result<Project, String> {
+    let ProjectTexts {
+        main: configured,
+        overrides,
+        target_shiny,
+        policy_routes,
+    } = project_texts(package_dir, entry, plan, options, precalibration)?;
     fs::create_dir_all(out_dir).map_err(|e| format!("无法创建运行工程目录: {e}"))?;
     let main = out_dir.join("main.ecs");
     fs::write(&main, &configured).map_err(|e| format!("无法写入 main.ecs: {e}"))?;

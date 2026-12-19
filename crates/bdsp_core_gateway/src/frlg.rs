@@ -26,8 +26,8 @@ use frlg_automation::{
     },
     precalibration::{Context, FrameScope, MARKER_PREFIX as PRECALIBRATION_PREFIX, Store},
     project::{
-        Entry, PlanSummary, RunOptions, configure_template, configured_main, run_support,
-        write_project_with,
+        Entry, PlanSummary, ProjectTexts, RunOptions, configure_template, project_texts,
+        run_support, write_project_with,
     },
     supervisor::StageSupervisor,
 };
@@ -537,6 +537,17 @@ fn sample_summary() -> PlanSummary {
     }
 }
 
+/// 包检用的定点可抓捕方案（超梦），覆盖定点路线的抓捕补丁。
+fn sample_static_capture() -> PlanSummary {
+    PlanSummary {
+        method: "Static 1".into(),
+        category: "Legend".into(),
+        location: String::new(),
+        species_id: 150,
+        ..sample_summary()
+    }
+}
+
 fn check_package_deeply(dir: &Path, info: &PackageInfo) -> Result<ScriptCorpus, String> {
     let corpus = script_corpus(dir).map_err(|error| format!("无法读取脚本包：{error}"))?;
     if corpus.count != EXPECTED_SCRIPT_FILE_COUNT {
@@ -562,9 +573,34 @@ fn check_package_deeply(dir: &Path, info: &PackageInfo) -> Result<ScriptCorpus, 
             &RunOptions::default(),
         )
         .map_err(|reason| format!("入口 {file} 与生成器不匹配：{reason}"))?;
-        let bundle = load_bundle(dir, file).map_err(|error| format!("无法读取 {file}：{error}"))?;
-        let program =
-            compile_bundle(&bundle).map_err(|error| format!("入口 {file} 无法编译：{error}"))?;
+        // FR-37：野生与定点可抓捕两类方案、开启预校准时的全部补丁锚点都要在，补丁后还能编译。
+        // 定点可抓捕改写的 18、20 号库与野生相同，只需核对锚点；编译与标签检查用野生工程。
+        let mut compiled = None;
+        for summary in [sample_summary(), sample_static_capture()] {
+            let options = RunOptions {
+                update_precalibration: true,
+                ..RunOptions::default()
+            };
+            let context = Context::for_run(&summary, &options, entry)
+                .map_err(|reason| format!("入口 {file} 无法生成预校准上下文：{reason}"))?;
+            let scope = FrameScope::for_run(&options)
+                .map_err(|reason| format!("入口 {file} 无法生成预校准作用域：{reason}"))?;
+            let texts = project_texts(
+                dir,
+                entry,
+                &summary,
+                &options,
+                Some((&context, &scope, None)),
+            )
+            .map_err(|reason| format!("入口 {file} 与本应用的补丁不匹配：{reason}"))?;
+            if compiled.is_none() {
+                compiled = Some(
+                    compile_project(dir, entry, &texts)
+                        .map_err(|reason| format!("入口 {file}：{reason}"))?,
+                );
+            }
+        }
+        let (bundle, program) = compiled.expect("野生样例已编译");
         for name in program.label_references() {
             if !checked.insert(name.clone()) {
                 continue;
@@ -624,6 +660,37 @@ struct Admission {
     report: PackageReport,
     summary: PlanSummary,
     options: RunOptions,
+    /// 开启“命中后更新预校准”时的记录文件、上下文、作用域与已存记录。
+    precalibration: Option<LoadedPrecalibration>,
+}
+
+type LoadedPrecalibration = (
+    Store,
+    Context,
+    FrameScope,
+    Option<frlg_automation::precalibration::Record>,
+);
+
+/// 在内存里组装生成后的工程（入口与改写过的库，库与标签取自脚本包）并编译（FR-37）。
+fn compile_project(
+    package: &Path,
+    entry: Entry,
+    texts: &ProjectTexts,
+) -> Result<(ecs_runtime::ScriptBundle, ecs_runtime::ScriptProgram), String> {
+    let mut bundle = load_bundle(package, entry.file_name())
+        .map_err(|error| format!("无法读取脚本包：{error}"))?;
+    bundle.main = ecs_assets::TextDocument::new(texts.main.clone());
+    for (name, text) in &texts.overrides {
+        let library = bundle
+            .libraries
+            .iter_mut()
+            .find(|(path, _)| path == name)
+            .ok_or_else(|| format!("脚本包缺少 {name}"))?;
+        library.1 = ecs_assets::TextDocument::new(text.clone());
+    }
+    let program =
+        compile_bundle(&bundle).map_err(|error| format!("补丁后的工程无法编译：{error}"))?;
+    Ok((bundle, program))
 }
 
 #[derive(Deserialize)]
@@ -1063,8 +1130,32 @@ impl CoreGateway {
         }
         // 界面隐藏的选项不参与生成（FR-11）。
         let options = command.options.applicable(&support);
-        // 所选脚本包对该方案的运行资格（如搜索下界）：按脚本包自己的写法生成一次入口，不写盘。
-        configured_main(&package, command.entry, &summary, &options, None)
+        let precalibration = if options.update_precalibration {
+            let context = Context::for_run(&summary, &options, command.entry)
+                .map_err(|reason| GatewayError::coded("INVALID_REQUEST", reason))?;
+            let scope = FrameScope::for_run(&options)
+                .map_err(|reason| GatewayError::coded("INVALID_REQUEST", reason))?;
+            let store = Store::new(self.frlg_dir().join("precalibration.json"));
+            let loaded = store
+                .read(&context, &scope)
+                .map_err(|reason| GatewayError::coded("PRECALIBRATION_INVALID", reason))?;
+            Some((store, context, scope, loaded))
+        } else {
+            None
+        };
+        // 所选脚本包对该方案的运行资格（FR-37）：按运行时完全相同的步骤在内存里生成工程
+        // （参数、搜索下界、预校准与闪光策略的全部锚点），再编译补丁后的工程，不写盘。
+        let texts = project_texts(
+            &package,
+            command.entry,
+            &summary,
+            &options,
+            precalibration
+                .as_ref()
+                .map(|(_, context, scope, loaded)| (context, scope, loaded.as_ref())),
+        )
+        .map_err(|reason| GatewayError::coded("PROJECT_FAILED", reason))?;
+        compile_project(&package, command.entry, &texts)
             .map_err(|reason| GatewayError::coded("PROJECT_FAILED", reason))?;
         Ok(Admission {
             plan,
@@ -1072,6 +1163,7 @@ impl CoreGateway {
             report,
             summary,
             options,
+            precalibration,
         })
     }
 
@@ -1093,21 +1185,9 @@ impl CoreGateway {
             report,
             summary,
             options,
+            precalibration,
         } = self.frlg_admission(&command)?;
         let plan_json = plan.to_json().map_err(plan_error)?;
-        let precalibration = if options.update_precalibration {
-            let context = Context::for_run(&summary, &options, command.entry)
-                .map_err(|reason| GatewayError::coded("INVALID_REQUEST", reason))?;
-            let scope = FrameScope::for_run(&options)
-                .map_err(|reason| GatewayError::coded("INVALID_REQUEST", reason))?;
-            let store = Store::new(self.frlg_dir().join("precalibration.json"));
-            let loaded = store
-                .read(&context, &scope)
-                .map_err(|reason| GatewayError::coded("PRECALIBRATION_INVALID", reason))?;
-            Some((store, context, scope, loaded))
-        } else {
-            None
-        };
         // 登记准备阶段：视频代、取消标志保留到交接，准备期间可停止（FR-16）。
         let ticket = self.begin_frlg_run()?;
         let runs = self.frlg_dir().join("runs");

@@ -557,6 +557,18 @@ fn installed_package_check_and_run_share_one_compatibility_rule() {
         "文件数不符" => {
             fs::write(root.join("lib").join("99_多余.ecs"), "# 空\n").unwrap();
         }
+        "补丁锚点" => {
+            // FR-37：语义不变地改写 18 号库的选球判断，未登记指纹仍“可运行”，但本应用的补丁锚点不在了。
+            let path = root.join("lib").join("18_获取_抓捕流程.ecs");
+            let text = fs::read_to_string(&path).unwrap();
+            let changed = text.replacen(
+                "IF $移动到抓捕球种 == 1 and $出闪检测结果 == 0",
+                "IF $移动到抓捕球种 == 1 and $出闪检测结果 != 1",
+                1,
+            );
+            assert_ne!(changed, text);
+            fs::write(&path, changed).unwrap();
+        }
         _ => unreachable!(),
     };
     let cases = [
@@ -567,6 +579,7 @@ fn installed_package_check_and_run_share_one_compatibility_rule() {
         ("缺标签", "缺少标签"),
         ("参数重复", "应出现 1 次"),
         ("文件数不符", "应为 33 个"),
+        ("补丁锚点", "与本应用的补丁不匹配"),
     ];
     for (name, reason) in cases {
         let copy = dir.0.join(format!("pkg-{name}"));
@@ -589,6 +602,26 @@ fn installed_package_check_and_run_share_one_compatibility_rule() {
         assert_eq!(wire["code"], "PACKAGE_INVALID", "{name}");
         assert_eq!(wire["message"], problem.as_str(), "{name}");
     }
+    // FR-37：开启预校准而记录文件损坏时，运行资格与启动给出同一原因，不再先报“可运行”。
+    fs::create_dir_all(dir.0.join("frlg")).unwrap();
+    fs::write(
+        dir.0.join("frlg").join("precalibration.json"),
+        b"{\"schema\":",
+    )
+    .unwrap();
+    let command = json!({"packageDir": package.display().to_string(), "request": golbat(),
+                         "options": {"updatePrecalibration": true}});
+    let eligibility = request(&core, "frlg.eligibility", command.clone());
+    assert_eq!(eligibility["canRun"], false, "{eligibility}");
+    assert_eq!(
+        eligibility["code"], "PRECALIBRATION_INVALID",
+        "{eligibility}"
+    );
+    assert_eq!(
+        error_code(&core, "frlg.run", command),
+        "PRECALIBRATION_INVALID"
+    );
+    fs::remove_file(dir.0.join("frlg").join("precalibration.json")).unwrap();
     // 只改注释：仍可运行，但指纹未登记，给出警告。
     let edited = dir.0.join("pkg-edited");
     copy_tree(&package, &edited);
@@ -671,7 +704,7 @@ fn low_advance_plans_are_rejected_before_the_first_key() {
         let eligibility = request(
             &core,
             "frlg.eligibility",
-            json!({"packageDir": package, "entry": entry, "request": mewtwo(0)}),
+            json!({"packageDir": package, "entry": entry, "request": mewtwo(0), "planId": low["planId"]}),
         );
         assert_eq!(eligibility["canRun"], false, "{eligibility}");
         assert_eq!(eligibility["code"], "PROJECT_FAILED", "{eligibility}");
@@ -685,13 +718,13 @@ fn low_advance_plans_are_rejected_before_the_first_key() {
         let fine = request(
             &core,
             "frlg.eligibility",
-            json!({"packageDir": package, "entry": entry, "request": mewtwo(3000)}),
+            json!({"packageDir": package, "entry": entry, "request": mewtwo(3000), "planId": default["planId"]}),
         );
         assert_eq!(fine, json!({"canRun": true, "reason": null}));
         let error = core
             .request(
                 "frlg.run",
-                json!({"packageDir": package, "entry": entry, "request": mewtwo(0)}),
+                json!({"packageDir": package, "entry": entry, "request": mewtwo(0), "planId": low["planId"]}),
             )
             .expect_err(entry);
         let wire = serde_json::to_value(&error).unwrap();
@@ -1029,7 +1062,8 @@ fn plans_report_run_support_and_hidden_options_never_reach_the_script() {
     assert_eq!(support(mewtwo)["captureOptions"], true);
     let japanese = json!({"game":"fr_jpn_nx","sid":38448,"method":"Static 1","category":"Starter",
         "pokemon":"Bulbasaur","minAdvances":3000,"maxAdvances":100000});
-    let jp = support(japanese.clone());
+    let jp_plan = request(&core, "frlg.plan", json!({"request": japanese.clone()}));
+    let jp = jp_plan["runSupport"].clone();
     assert_eq!(jp["canRun"], false);
     assert!(
         jp["reason"]
@@ -1059,7 +1093,7 @@ fn plans_report_run_support_and_hidden_options_never_reach_the_script() {
         error_code(
             &core,
             "frlg.run",
-            json!({"packageDir": package, "request": japanese})
+            json!({"packageDir": package, "request": japanese, "planId": jp_plan["planId"]})
         ),
         "ROUTE_UNSUPPORTED"
     );
