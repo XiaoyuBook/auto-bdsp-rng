@@ -568,4 +568,60 @@ mod tests {
         gateway.shutdown_drain().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn ocr_builtin_answers_like_easycon_when_it_cannot_read() {
+        let hub = video_hub::LatestFrameHub::new(std::num::NonZeroUsize::new(1).unwrap());
+        let mut builtins = FrlgBuiltins::new(&hub, 0, None);
+        let at = ScriptLocation {
+            file: "main.ecs".into(),
+            line: 1,
+        };
+        let call = |builtins: &mut FrlgBuiltins, args: Vec<ScriptValue>| {
+            builtins.call("@builtin", "OCR", &args, &at).unwrap()
+        };
+        let text = |s: &str| ScriptValue::Text(s.into());
+        let model = text("FRLG_EN_ALL");
+        // 没有 OCR 引擎时与伊机控相同，脚本据此回退到标签识别。
+        assert_eq!(
+            call(
+                &mut builtins,
+                vec![
+                    ScriptValue::Int(272),
+                    ScriptValue::Int(783),
+                    ScriptValue::Int(274),
+                    ScriptValue::Int(96),
+                    model.clone()
+                ]
+            ),
+            text("OCR NOT SUPPORT")
+        );
+        assert_eq!(
+            call(
+                &mut builtins,
+                vec![
+                    ScriptValue::Int(-1),
+                    ScriptValue::Int(0),
+                    ScriptValue::Int(1),
+                    ScriptValue::Int(1),
+                    model.clone()
+                ]
+            ),
+            text("OCR ARGS ERR!")
+        );
+        assert_eq!(
+            call(
+                &mut builtins,
+                vec![
+                    ScriptValue::Int(0),
+                    ScriptValue::Int(0),
+                    ScriptValue::Int(0),
+                    ScriptValue::Int(1),
+                    model
+                ]
+            ),
+            text("OCR ARGS ERR!")
+        );
+        assert!(builtins.call("python", "frlg_x", &[], &at).is_err());
+    }
 }
