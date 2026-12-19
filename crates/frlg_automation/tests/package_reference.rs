@@ -2,11 +2,15 @@
 //! 设置环境变量 `FRLG_SCRIPT_PACKAGE` 指向包内 `files` 目录后才会执行，否则跳过。
 //!
 //! 期望值是原版 frlg-auto-rng 提交 `5a5383ff2260` 的 `write_configured_project`
-//! 生成的 `main.ecs`（换行统一为 LF）的 SHA-256。
+//! 生成的 `main.ecs`（换行统一为 LF）的 SHA-256，由 [`configured_main`] 对拍。
+//! 完整工程另与归档版 auto-poke-rng `8bf1096` 在同一份原版输出上套用
+//! `add_summary_shiny_actions`、`configure_shiny_policy` 的结果逐文件对拍。
 
 use std::path::PathBuf;
 
-use frlg_automation::project::{Entry, PlanSummary, ReverseExpansion, RunOptions, write_project};
+use frlg_automation::project::{
+    Entry, PlanSummary, ReverseExpansion, RunOptions, configured_main, write_project,
+};
 use frlg_rng::planner::{PlanRequest, search_best_plan};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -112,15 +116,137 @@ fn generated_main_matches_original_generator() {
     for (index, (req, options, entry, expected)) in cases.into_iter().enumerate() {
         let plan = search_best_plan(&req, &|| false).unwrap();
         let summary = PlanSummary::from_plan(&plan).unwrap();
-        let out =
-            std::env::temp_dir().join(format!("frlg-project-test-{}-{index}", std::process::id()));
+        let text = configured_main(&package, entry, &summary, &options, None).unwrap();
+        assert_eq!(sha(text.as_bytes()), expected, "第 {index} 项");
+    }
+}
+
+fn sha(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// FR-14、FR-19：完整工程的入口与 17、18、20 号库，与归档版 `8bf1096` 在原版 `5a5383f` 输出上
+/// 套用能力页出闪处理和野生闪光策略后的文件逐字节相同。定点路线只改入口，库保持原样（CRLF）。
+#[test]
+fn generated_project_matches_archive_shiny_policy() {
+    let Some(package) = package() else {
+        eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过闪光策略对拍");
+        return;
+    };
+    let golbat = || {
+        request(
+            "fr_nx",
+            "All Wild Methods",
+            "Grass",
+            "Cerulean Cave 1F",
+            "Golbat",
+            "7422",
+            25296,
+            None,
+        )
+    };
+    const WILD_LIBS: [&str; 3] = [
+        "ad07211c9d93854aa2b9036cdaaa67e71ffc29c855236608fb080f4ac1875e8a",
+        "54f23a4f57bd57b1ab46b30d0d342ce1ddab3571f064a9a776b6656696a8ceb0",
+        "89f59989dff2319f4d0e064ffb7b63e774e24e3230c6b2449bb9302e29dfe4c0",
+    ];
+    const PACKAGE_LIBS: [&str; 3] = [
+        "12255947c499b75c78d5ac1622e4769267a1e3b4b88f5b292e3c51a7efdc2a93",
+        "695119eff055742f371f7a2c4f4449a1c107b1a26d513dfc30ff531dc6ccb795",
+        "0c16e5a4ffc39cb90769bdff2f537dea11d5fcba542490f7560fb9ba759ae22f",
+    ];
+    let cases = [
+        (
+            golbat(),
+            RunOptions::default(),
+            Entry::Formal,
+            "69b33ffdbd80935d94c8dcde5bdf4219e007fa262481bcf34e6e18344880445e",
+            WILD_LIBS,
+        ),
+        (
+            golbat(),
+            RunOptions::default(),
+            Entry::Timeline,
+            "002692e8771a96416600f77031ed79fbc27bccc5c7b4d6765a11d0d684a20028",
+            WILD_LIBS,
+        ),
+        (
+            request(
+                "lg_nx2",
+                "Static 1",
+                "Starter",
+                "",
+                "Charmander",
+                "F493",
+                5000,
+                Some(0),
+            ),
+            RunOptions {
+                paralysis: true,
+                record_shiny_video: true,
+                debug_log_output: 0,
+                ..RunOptions::default()
+            },
+            Entry::Timeline,
+            "284f724d566dbc8b527c0f42066fb2f3c006c4bad6adc0a81ae1cc15c42d1962",
+            PACKAGE_LIBS,
+        ),
+        (
+            request(
+                "fr_nx",
+                "All Wild Methods",
+                "SuperRod",
+                "Safari Zone Center",
+                "Dratini",
+                "7422",
+                20000,
+                None,
+            ),
+            RunOptions {
+                item_rng_mode: true,
+                party_empty_slots: 2,
+                reverse_expansion: Some(ReverseExpansion {
+                    layers: 2,
+                    seed_tolerances: [1, 2, 3],
+                    frame_half_widths: [10, 20, 30],
+                }),
+                ..RunOptions::default()
+            },
+            Entry::Formal,
+            "47f3b48b415eb50bacaf5daa4f8dee4a78418c98f61eccb6c9a2f2df09ceffb3",
+            WILD_LIBS,
+        ),
+    ];
+    for (index, (req, options, entry, main, libs)) in cases.into_iter().enumerate() {
+        let plan = search_best_plan(&req, &|| false).unwrap();
+        let summary = PlanSummary::from_plan(&plan).unwrap();
+        let out = std::env::temp_dir().join(format!(
+            "frlg-shiny-policy-test-{}-{index}",
+            std::process::id()
+        ));
         let project = write_project(&package, &out, entry, &summary, &options, json!({})).unwrap();
-        let text = std::fs::read_to_string(&project.main).unwrap();
-        let digest: String = Sha256::digest(text.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(digest, expected, "第 {index} 项");
+        assert_eq!(
+            sha(&std::fs::read(&project.main).unwrap()),
+            main,
+            "第 {index} 项入口"
+        );
+        for (name, expected) in frlg_automation::shiny_policy::LIB_FILES.iter().zip(libs) {
+            assert_eq!(
+                sha(&std::fs::read(out.join(name)).unwrap()),
+                expected,
+                "第 {index} 项 {name}"
+            );
+        }
+        let overrides = &project.manifest["runtime_overrides"]["non_target_shiny"];
+        if summary.is_wild() {
+            assert_eq!(overrides["policy"], "GUI_NON_TARGET_SHINY_POLICY_V2");
+            assert_eq!(overrides["files"]["main.ecs"], main);
+        } else {
+            assert!(overrides.is_null());
+        }
         let _ = std::fs::remove_dir_all(&out);
     }
 }
@@ -226,23 +352,15 @@ fn precalibration_matches_original_generator() {
             store.update(&context, Some(&written_by), values).unwrap();
         }
         let loaded = store.read(&context, &scope).unwrap();
-        let out = dir.join(index.to_string());
-        let project = frlg_automation::project::write_project_with(
+        let text = configured_main(
             &package,
-            &out,
             entry,
             &summary,
             &options,
-            json!({}),
             Some((&context, &scope, loaded.as_ref())),
         )
         .unwrap();
-        let text = std::fs::read_to_string(&project.main).unwrap();
-        let digest: String = Sha256::digest(text.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(digest, expected, "预校准第 {index} 组");
+        assert_eq!(sha(text.as_bytes()), expected, "预校准第 {index} 组");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -297,18 +415,8 @@ fn home_buffer_adaptive_switch_matches_original_generator() {
             home_buffer_adaptive_threshold: enabled,
             ..RunOptions::default()
         };
-        let out = std::env::temp_dir().join(format!(
-            "frlg-home-buffer-test-{}-{index}",
-            std::process::id()
-        ));
-        let project = write_project(&package, &out, entry, &summary, &options, json!({})).unwrap();
-        let text = std::fs::read_to_string(&project.main).unwrap();
-        let digest: String = Sha256::digest(text.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(digest, expected, "第 {index} 项");
-        let _ = std::fs::remove_dir_all(&out);
+        let text = configured_main(&package, entry, &summary, &options, None).unwrap();
+        assert_eq!(sha(text.as_bytes()), expected, "第 {index} 项");
     }
 }
 

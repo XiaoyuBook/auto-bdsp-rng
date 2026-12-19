@@ -613,16 +613,25 @@ impl Store {
 
     /// 从一次运行的输出中取完整命中标记并保存。没有标记返回 `Ok(None)`。
     /// `scope` 是生成时写进脚本的帧作用域；V=2 标记的作用域必须与之相同（原版 `update_from_manifest`）。
+    /// `target_shiny` 是生成时冻结的目标出闪保存目标；为 `None` 时拒绝目标出闪证据，
+    /// 有值时证据的目标与帧开关都必须与本次生成一致。
     pub fn update_from_output(
         &self,
         context: &Context,
         scope: &FrameScope,
+        target_shiny: Option<u16>,
         output: &str,
     ) -> Result<Option<Record>, String> {
         if !output.contains(MARKER_PREFIX) {
             return Ok(None);
         }
         let marker = parse_marker(output).ok_or("预校准成功标记不完整或格式无效，未更新记录")?;
+        if let Some(evidence) = marker.evidence
+            && (target_shiny != Some(evidence.target_dex)
+                || marker.frame_enabled != i64::from(context.frame_enabled()))
+        {
+            return Err("目标出闪预校准标记与本次配置目标或保存范围不一致，未更新记录".into());
+        }
         if marker.scope.is_some_and(|marked| marked != *scope) {
             return Err("预校准成功标记的帧作用域与生成清单不一致，未更新记录".into());
         }
@@ -712,10 +721,24 @@ pub struct Marker {
     pickup_pre: Option<i64>,
     /// V=2 标记携带的帧作用域。
     scope: Option<FrameScope>,
+    /// 目标出闪证据（原版 c99cba4 `EVIDENCE=TARGET_SHINY`，FR-20）。
+    evidence: Option<TargetShiny>,
+}
+
+/// 确认配置目标出闪后提前结束时，脚本输出的证据。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetShiny {
+    /// 生成时冻结的配置目标图鉴编号。
+    pub target_dex: u16,
+    /// 出闪所在轮次，大于 0（第 0 轮是固定延迟检测）。
+    pub round: i64,
+    /// 0 = 战斗中判闪后停止，1 = 能力页判闪后停止。
+    pub stage: u8,
 }
 
 /// 解析输出中第一个完整标记（原版 `parse_marker`）。V=1 与 V=2 都接受；
-/// V=2 必须带 `PARITY`、`GIFT`。原版另有目标出闪证据（`EVIDENCE`），本应用生成的工程不输出，见到即拒绝。
+/// V=2 必须带 `PARITY`、`GIFT`。带 `EVIDENCE` 时必须是 V=2 的野生／定点目标出闪证据，
+/// 并带合法的 `TARGET_DEX`、`ROUND`、`SHINY_STAGE` 与 `SHINY_END=1`（原版 c99cba4）。
 pub fn parse_marker(text: &str) -> Option<Marker> {
     let start = text.find(MARKER_PREFIX)?;
     let line = text[start..].lines().next()?;
@@ -756,7 +779,24 @@ pub fn parse_marker(text: &str) -> Option<Marker> {
     let int = |key: &str| fields.get(key).and_then(Value::as_i64);
     let text = |key: &str| fields.get(key).and_then(Value::as_str).map(str::to_owned);
     let version = int("V").filter(|v| [LEGACY_SCHEMA_VERSION, SCHEMA_VERSION].contains(v))?;
-    if fields.contains_key("EVIDENCE") {
+    let evidence = match fields.get("EVIDENCE") {
+        None => None,
+        Some(value) if value.as_str() == Some("TARGET_SHINY") && version == SCHEMA_VERSION => {
+            Some(TargetShiny {
+                target_dex: int("TARGET_DEX")
+                    .filter(|n| (1..=386).contains(n))
+                    .and_then(|n| u16::try_from(n).ok())?,
+                round: int("ROUND").filter(|n| *n > 0)?,
+                stage: int("SHINY_STAGE")
+                    .filter(|n| matches!(n, 0 | 1))
+                    .and_then(|n| u8::try_from(n).ok())?,
+            })
+            .filter(|_| int("SHINY_END") == Some(1))
+            .filter(|_| matches!(text("KIND").as_deref(), Some("WILD" | "STATIC")))
+        }
+        Some(_) => return None,
+    };
+    if fields.contains_key("EVIDENCE") && evidence.is_none() {
         return None;
     }
     let scope = if version == SCHEMA_VERSION {
@@ -781,6 +821,7 @@ pub fn parse_marker(text: &str) -> Option<Marker> {
         held_pre: int("HELD_PRE"),
         pickup_pre: int("PICKUP_PRE"),
         scope,
+        evidence,
     };
     if !matches!(marker.startup, 0 | 1) {
         return None;
@@ -861,6 +902,98 @@ fn insert_in_function(
     Ok(format!("{}{}{}", &text[..start], block, &text[end..]))
 }
 
+/// 原版 c99cba4 `_precalibration_marker_head`：V=2，带帧作用域，到 `SEED_INDEX=` 为止。
+fn marker_head(context: &Context, scope: &FrameScope) -> String {
+    format!(
+        "{MARKER_PREFIX}|V={SCHEMA_VERSION}|GAME={}|NX={}|MODE={}|STARTUP={}|ENTRY={}|KIND={}|PARITY={}|GIFT={}|SEED_INDEX=",
+        context.game.to_uppercase(),
+        context.nx_model,
+        context.seed_mode,
+        context.seed_startup_scheme,
+        entry_str(context.entry),
+        context.kind.as_str(),
+        scope.effective_parity_scheme,
+        u8::from(scope.mystery_gift_enabled),
+    )
+}
+
+/// 目标出闪也保存本轮预校准的条件（原版 c99cba4 `target_shiny_success.enabled`）：
+/// 已开启更新预校准、野生或定点目标、未开道具乱数模式。原版另要求没有 SID/PID 身份验证，0.0.3 没有该功能。
+pub fn target_shiny_enabled(context: &Context, item_rng_mode: bool) -> bool {
+    matches!(context.kind, Kind::Wild | Kind::Static) && !item_rng_mode
+}
+
+/// 能力页确认目标出闪时在 `处理能力页出闪` 末尾调用的语句。
+pub const TARGET_SHINY_SUMMARY_CALL: &str = "$预校准目标出闪写回结果 = 记录目标出闪预校准(1)";
+
+/// 确认配置目标出闪后提前结束时也输出本轮实际使用的修正（FR-20）。须在 [`apply_runtime_text`] 之后调用。
+///
+/// 证据格式、条件与原版 c99cba4 `_apply_regular_precalibration_runtime_text` 相同：
+/// `V=2|EVIDENCE=TARGET_SHINY|…|TARGET_DEX|ROUND|SHINY_STAGE|SHINY_END=1`，只在第 1 轮起、
+/// 未开道具乱数模式、本轮出闪图鉴等于冻结的配置目标时输出。
+/// 位置不同：c99cba4 的轮次起点与能力页停止锚点在 0.0.3 中不存在，战斗停止处用 c99cba4 的锚点
+/// （0.0.3 中唯一），能力页改在归档版 8bf1096 的 `处理能力页出闪` 末尾调用 [`TARGET_SHINY_SUMMARY_CALL`]。
+/// 0.0.3 的 17 号库没有 `读取获取结果识图失败`，这项检查省略；仍检查获取结果的图鉴编号。
+pub fn apply_target_shiny_text(
+    text: &str,
+    context: &Context,
+    scope: &FrameScope,
+    species_id: u16,
+) -> Result<String, String> {
+    if !text.contains(RUNTIME_MARKER) {
+        return Err("目标出闪预校准须在预校准运行时覆盖之后注入".into());
+    }
+    if !(1..=386).contains(&species_id) {
+        return Err(format!("目标出闪预校准的图鉴编号无效: {species_id}"));
+    }
+    let battle_stop = "        IF $本轮流程结果 == -1\n            PRINT \"\"\n            PRINT 目标获取流程结束，停止脚本";
+    if text.matches(battle_stop).count() != 1 {
+        return Err("2.0 目标出闪预校准缺少唯一的当轮停止分支".into());
+    }
+    if text.contains("\nFUNC 记录目标出闪预校准(") {
+        return Err("生成脚本已经包含目标出闪预校准，拒绝重复注入".into());
+    }
+    let text = text.replacen(
+        battle_stop,
+        &battle_stop.replacen(
+            "            PRINT \"\"",
+            "            $预校准目标出闪写回结果 = 记录目标出闪预校准(0)\n            PRINT \"\"",
+            1,
+        ),
+        1,
+    );
+    let head = marker_head(context, scope).replacen("|V=2|", "|V=2|EVIDENCE=TARGET_SHINY|", 1);
+    let frame = u8::from(context.frame_enabled());
+    Ok(format!(
+        "{}\n
+# GUI_TARGET_SHINY_PRECALIBRATION_V1
+FUNC 记录目标出闪预校准($来源: INT): INT
+    IF $更新预校准 != 1 or $道具乱数模式 != 0 or $循环计数 <= 0
+        RETURN 0
+    ENDIF
+    IF $来源 == 0
+        IF 读取最近出闪检测结果() != 1 or 读取最近出闪检测图鉴编号() != {species_id}
+            RETURN 0
+        ENDIF
+    ELIF $来源 == 1
+        IF $本轮物种命中 != 1 or $目标全国图鉴编号 != {species_id}
+            RETURN 0
+        ENDIF
+    ELSE
+        RETURN 0
+    ENDIF
+    IF 读取获取结果图鉴编号() > 0 and 读取获取结果图鉴编号() != {species_id}
+        RETURN 0
+    ENDIF
+    PRINT \"{head}\" & $Seed累计修正索引 & \"|FRAME_PRE=\" & $消耗帧实际执行修正量 & \"|FRAME_ENABLED={frame}|TARGET_DEX={species_id}|ROUND=\" & $循环计数 & \"|SHINY_STAGE=\" & $来源 & \"|SHINY_END=1\"
+    PRINT 已确认配置目标出闪，记录本轮实际使用的预校准修正
+    RETURN 1
+ENDFUNC
+",
+        text.trim_end()
+    ))
+}
+
 /// 把预校准写进已配置的入口脚本（原版 `_apply_regular_precalibration_runtime_text`，开启时调用）。
 pub fn apply_runtime_text(
     text: &str,
@@ -936,17 +1069,9 @@ pub fn apply_runtime_text(
         "    $消耗帧实际执行修正量 += $消耗帧预校准修正\n    $消耗帧本次新增修正量 += $消耗帧预校准修正\n",
         "2.0 固定延迟函数缺少唯一的等待参数重算入口",
     )?;
-    // 原版 c99cba4 `_precalibration_marker_head`：V=2，带帧作用域。
     let marker = format!(
-        "        PRINT \"{MARKER_PREFIX}|V={SCHEMA_VERSION}|GAME={}|NX={}|MODE={}|STARTUP={}|ENTRY={}|KIND={}|PARITY={}|GIFT={}|SEED_INDEX=\" & $Seed累计修正索引 & \"|FRAME_PRE=\" & $消耗帧实际执行修正量 & \"|FRAME_ENABLED={}\"\n",
-        context.game.to_uppercase(),
-        context.nx_model,
-        context.seed_mode,
-        context.seed_startup_scheme,
-        entry_str(context.entry),
-        context.kind.as_str(),
-        scope.effective_parity_scheme,
-        u8::from(scope.mystery_gift_enabled),
+        "        PRINT \"{}\" & $Seed累计修正索引 & \"|FRAME_PRE=\" & $消耗帧实际执行修正量 & \"|FRAME_ENABLED={}\"\n",
+        marker_head(context, scope),
         u8::from(context.frame_enabled()),
     );
     insert_in_function(
@@ -997,6 +1122,67 @@ mod tests {
             "8c574fc4eeb71cac3ebcc1ba56c132590cf51dde2dd141ad6fa4302c3cb7e812"
         );
         assert_eq!(MENU.key(), "parity=1;gift=0");
+    }
+
+    /// FR-20：原版 c99cba4 `update_from_manifest` 对这两条正式版证据都保存 Seed −3、帧 +12（本地已用原版模块核对），
+    /// 配置目标不一致时拒绝；这里结果相同。
+    #[test]
+    fn target_shiny_evidence_matches_the_original_validation() {
+        let evidence = |stage: u8, tail: &str| {
+            format!(
+                "{MARKER_PREFIX}|V=2|EVIDENCE=TARGET_SHINY|GAME=FR|NX=1|MODE=0|STARTUP=0|ENTRY=FORMAL|KIND=WILD|PARITY=1|GIFT=0|SEED_INDEX=-3|FRAME_PRE=12|FRAME_ENABLED=1|TARGET_DEX=132|ROUND=1|SHINY_STAGE={stage}{tail}"
+            )
+        };
+        let dir = temp("evidence");
+        let store = Store::new(dir.join("store.json"));
+        for stage in [0, 1] {
+            let marker = evidence(stage, "|SHINY_END=1");
+            assert_eq!(
+                parse_marker(&marker).unwrap().evidence,
+                Some(TargetShiny {
+                    target_dex: 132,
+                    round: 1,
+                    stage,
+                })
+            );
+            for expected in [None, Some(42)] {
+                assert!(
+                    store
+                        .update_from_output(&context(), &MENU, expected, &marker)
+                        .is_err()
+                );
+                assert!(!dir.join("store.json").exists(), "拒绝时不写文件");
+            }
+            let saved = store
+                .update_from_output(&context(), &MENU, Some(132), &marker)
+                .unwrap()
+                .unwrap();
+            assert_eq!((saved.seed_ns1, saved.frame_ns1), (Some(-3), Some(12)));
+            fs::remove_file(dir.join("store.json")).unwrap();
+        }
+        // 证据字段不全或越界都按格式无效拒绝，与原版 parse_marker 相同。
+        let bad = [
+            evidence(0, ""),
+            evidence(0, "|SHINY_END=0"),
+            evidence(2, "|SHINY_END=1"),
+            evidence(0, "|SHINY_END=1").replace("ROUND=1", "ROUND=0"),
+            evidence(0, "|SHINY_END=1").replace("TARGET_DEX=132", "TARGET_DEX=387"),
+            evidence(0, "|SHINY_END=1").replace("TARGET_DEX=132|", ""),
+            evidence(0, "|SHINY_END=1").replace("EVIDENCE=TARGET_SHINY", "EVIDENCE=OTHER"),
+            evidence(0, "|SHINY_END=1").replace("V=2", "V=1"),
+            evidence(0, "|SHINY_END=1").replace("KIND=WILD", "KIND=EGG"),
+        ];
+        for marker in bad {
+            assert_eq!(parse_marker(&marker), None, "{marker}");
+        }
+        // 帧开关与本次上下文不一致：拒绝。
+        let frame_off = evidence(0, "|SHINY_END=1").replace("FRAME_ENABLED=1", "FRAME_ENABLED=0");
+        assert!(
+            store
+                .update_from_output(&context(), &MENU, Some(132), &frame_off)
+                .is_err()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

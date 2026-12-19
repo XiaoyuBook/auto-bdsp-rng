@@ -344,10 +344,11 @@ fn installed_shiny_check_records_and_stops_on_a_non_target_shiny() {
         }
     }
     let run = |label: &str, target: i32, stop: i32, record: i32| {
+        let dex: i32 = label[..3].parse().unwrap();
         fs::write(
             dir.0.join("main.ecs"),
             format!(
-                "$p = 设置普通闪光策略({target}, {stop}, {record}, 1000)\n$c = OCR名称闪光匹配度确认(42, 95)\n$s = CheckCaptureShiny(42, 95)\nPRINT \"RESULT|\" & $c & \"|\" & $s\n"
+                "$p = 设置普通闪光策略({target}, {stop}, {record}, 1000)\n$c = OCR名称闪光匹配度确认({dex}, 95)\n$s = CheckCaptureShiny({dex}, 95)\nPRINT \"RESULT|\" & $c & \"|\" & $s\n"
             ),
         )
         .unwrap();
@@ -410,7 +411,9 @@ fn installed_shiny_check_records_and_stops_on_a_non_target_shiny() {
     };
     // 闪光、目标是超梦：非目标闪光，录像后返回 2（停机）。
     assert_eq!(run("042_大嘴蝠_闪", 150, 1, 1), ("RESULT|1|2".into(), true));
-    // 关闭非目标停止即继续捕获，返回 1；关闭录像不发截图键。
+    // 关闭非目标停止：20 号库只报告「闪光、按策略不停机」（返回 1），是否继续抓捕由调用方决定。
+    // 0.0.3 的调用方还要求「出闪后继续抓捕」开启，非目标闪光仍会退出；生成的工程用
+    // `普通闪光继续抓捕` 补上这一判断，完整流程见 `tests/frlg_shiny_replay.rs`（FR-19）。关闭录像不发截图键。
     assert_eq!(
         run("042_大嘴蝠_闪", 150, 0, 0),
         ("RESULT|1|1".into(), false)
@@ -419,6 +422,14 @@ fn installed_shiny_check_records_and_stops_on_a_non_target_shiny() {
     assert_eq!(run("042_大嘴蝠_闪", 42, 1, 1), ("RESULT|1|1".into(), true));
     // 普通个体：名称确认通过，不判闪、不录像。
     assert_eq!(run("042_大嘴蝠", 150, 1, 1), ("RESULT|1|0".into(), false));
+    // 保留样本：嘎啦嘎啦普通与闪光模板对彼此的帧都得 100 分（原版 Python 约 99.02 / 100.00，取整后同分）。
+    // 两套参考都用严格大于判闪，同分判为普通、不误报普通个体；这里保持原版行为，不改为大于等于。
+    // 精灵图漏判的闪光仍由 18 号库的时差检测与能力页「出闪」标签复核（见 HARDWARE_VALIDATION FRLG-01）。
+    assert_eq!(run("105_嘎啦嘎啦", 150, 1, 1), ("RESULT|1|0".into(), false));
+    assert_eq!(
+        run("105_嘎啦嘎啦_闪", 150, 1, 1),
+        ("RESULT|1|0".into(), false)
+    );
 }
 
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) {

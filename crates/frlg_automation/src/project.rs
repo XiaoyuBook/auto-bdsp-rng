@@ -11,9 +11,14 @@ use std::{
 
 use frlg_rng::{data, planner::PlanResult};
 
-use crate::precalibration::{Context, FrameScope, Record, apply_runtime_text};
+use crate::precalibration::{
+    Context, FrameScope, Record, TARGET_SHINY_SUMMARY_CALL, apply_runtime_text,
+    apply_target_shiny_text, target_shiny_enabled,
+};
+use crate::shiny_policy;
 use regex::Regex;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 /// 原版的两个 2.0 入口。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -587,16 +592,15 @@ pub fn write_project(
     write_project_with(package_dir, out_dir, entry, plan, options, plan_json, None)
 }
 
-/// 同 [`write_project`]，`precalibration` 为开启“命中后更新预校准”时的上下文与已存记录。
-pub fn write_project_with(
+/// 入口脚本中与原版 `5a5383f` 生成器逐字节相同的部分：写入参数，开启预校准时再写入已存值与
+/// V=2 命中标记。[`write_project_with`] 随后加上本应用的出闪处理（见 [`shiny_policy`]）。
+pub fn configured_main(
     package_dir: &Path,
-    out_dir: &Path,
     entry: Entry,
     plan: &PlanSummary,
     options: &RunOptions,
-    plan_json: Value,
     precalibration: Option<(&Context, &FrameScope, Option<&Record>)>,
-) -> Result<Project, String> {
+) -> Result<String, String> {
     if options.japanese_starter {
         return Err("日版御三家临时模式 10 尚未接入，请关闭该选项".into());
     }
@@ -608,9 +612,54 @@ pub fn write_project_with(
     if let Some((context, scope, loaded)) = precalibration {
         configured = apply_runtime_text(&configured, context, scope, loaded)?;
     }
+    Ok(configured)
+}
+
+/// 同 [`write_project`]，`precalibration` 为开启“命中后更新预校准”时的上下文与已存记录。
+///
+/// 入口脚本先由 [`configured_main`] 生成，再按顺序加上：开启预校准且为野生／定点、非道具模式时的
+/// 目标出闪证据（FR-20），能力页出闪处理，野生路线的闪光策略（同时改写 17、18、20 号库，FR-14、FR-19）。
+pub fn write_project_with(
+    package_dir: &Path,
+    out_dir: &Path,
+    entry: Entry,
+    plan: &PlanSummary,
+    options: &RunOptions,
+    plan_json: Value,
+    precalibration: Option<(&Context, &FrameScope, Option<&Record>)>,
+) -> Result<Project, String> {
+    let mut configured = configured_main(package_dir, entry, plan, options, precalibration)?;
+    let mut after_summary = Vec::new();
+    let mut target_shiny = None;
+    if let Some((context, scope, _)) = precalibration {
+        if target_shiny_enabled(context, options.item_rng_mode) {
+            configured = apply_target_shiny_text(&configured, context, scope, plan.species_id)?;
+            after_summary.push(TARGET_SHINY_SUMMARY_CALL.to_owned());
+            target_shiny = Some(plan.species_id);
+        }
+    }
+    configured = shiny_policy::add_summary_shiny_actions(&configured, &after_summary)?;
+    // 野生路线：三处出闪证据共用 20 号库的闪光策略（FR-14、FR-19）。
+    let mut overrides = Vec::new();
+    if plan.is_wild() {
+        let mut libs = Vec::new();
+        for name in shiny_policy::LIB_FILES {
+            let path = package_dir.join(name);
+            libs.push(
+                fs::read_to_string(&path).map_err(|e| format!("2.0 脚本包缺少 {name}: {e}"))?,
+            );
+        }
+        let patched = shiny_policy::configure_wild(&configured, [&libs[0], &libs[1], &libs[2]])?;
+        configured = patched.main;
+        overrides = shiny_policy::LIB_FILES
+            .iter()
+            .zip(patched.libs)
+            .map(|(name, text)| (*name, text))
+            .collect();
+    }
     fs::create_dir_all(out_dir).map_err(|e| format!("无法创建运行工程目录: {e}"))?;
     let main = out_dir.join("main.ecs");
-    fs::write(&main, configured).map_err(|e| format!("无法写入 main.ecs: {e}"))?;
+    fs::write(&main, &configured).map_err(|e| format!("无法写入 main.ecs: {e}"))?;
     for directory in ["lib", "ImgLabel"] {
         let source = package_dir.join(directory);
         if !source.is_dir() {
@@ -619,6 +668,23 @@ pub fn write_project_with(
         copy_tree(&source, &out_dir.join(directory))
             .map_err(|e| format!("复制 {directory} 失败: {e}"))?;
     }
+    for (name, text) in &overrides {
+        fs::write(out_dir.join(name), text).map_err(|e| format!("无法写入 {name}: {e}"))?;
+    }
+    let sha = |text: &str| -> String {
+        Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let non_target_shiny = (!overrides.is_empty()).then(|| {
+        let mut files = serde_json::Map::new();
+        files.insert("main.ecs".into(), json!(sha(&configured)));
+        for (name, text) in &overrides {
+            files.insert((*name).into(), json!(sha(text)));
+        }
+        json!({"policy": shiny_policy::POLICY, "origin": "application_authored", "files": files})
+    });
     let users = user_values(plan, options)?;
     let advanced = advanced_values(plan, options)?;
     let manifest = json!({
@@ -636,7 +702,12 @@ pub fn write_project_with(
             "loaded": precalibration.and_then(|(_, _, loaded)| loaded).map(|r| json!({
                 "seed_ns1": r.seed_ns1, "seed_ns2": r.seed_ns2, "frame_ns1": r.frame_ns1, "frame_ns2": r.frame_ns2,
             })),
+            "target_shiny_success": {
+                "enabled": target_shiny.is_some(),
+                "species_id": plan.species_id,
+            },
         },
+        "runtime_overrides": {"non_target_shiny": non_target_shiny},
     });
     fs::write(
         out_dir.join("plan.json"),

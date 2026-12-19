@@ -76,7 +76,7 @@ fn files_written_by_the_python_store_read_the_same_in_rust() {
     };
     let marker = fixture["marker"].as_str().unwrap();
     store
-        .update_from_output(&wild, &menu, &format!("x\n{marker}\n已命中目标"))
+        .update_from_output(&wild, &menu, None, &format!("x\n{marker}\n已命中目标"))
         .unwrap()
         .unwrap();
     check(&store);
@@ -106,7 +106,7 @@ fn files_written_by_the_python_store_read_the_same_in_rust() {
     let before = std::fs::read(&path).unwrap();
     assert!(
         store
-            .update_from_output(&wild, &f1f2, marker)
+            .update_from_output(&wild, &f1f2, None, marker)
             .unwrap_err()
             .contains("帧作用域")
     );

@@ -109,7 +109,16 @@ impl PlanStore {
 pub(crate) struct FrlgRunHooks {
     supervision: bool,
     /// 开启“命中后更新预校准”时的记录文件与本次上下文。
-    precalibration: Option<(Store, Context, FrameScope)>,
+    precalibration: Option<Precalibration>,
+}
+
+/// 一次运行冻结的预校准保存条件：记录文件、上下文、帧作用域，以及目标出闪也保存时的配置目标（FR-20）。
+#[derive(Clone)]
+pub(crate) struct Precalibration {
+    pub(crate) store: Store,
+    pub(crate) context: Context,
+    pub(crate) scope: FrameScope,
+    pub(crate) target_shiny: Option<u16>,
 }
 
 impl FrlgRunHooks {
@@ -126,7 +135,7 @@ impl FrlgRunHooks {
 /// 一次运行中观察到的脚本输出：阶段监督与预校准命中标记。
 pub(crate) struct FrlgSession {
     supervisor: StageSupervisor,
-    precalibration: Option<(Store, Context, FrameScope)>,
+    precalibration: Option<Precalibration>,
     marker: Option<String>,
     /// 首个登记的停止原因（阶段故障或视频问题），之后不再改变。
     first: Option<FrlgEnd>,
@@ -196,7 +205,7 @@ impl FrlgSession {
             }
             FrlgEnd::Completed | FrlgEnd::Stopped => {}
         }
-        let Some((store, context, scope)) = self.precalibration else {
+        let Some(precalibration) = self.precalibration else {
             return;
         };
         if *end != FrlgEnd::Completed {
@@ -207,7 +216,12 @@ impl FrlgSession {
                 LogLevel::Info,
                 "没有完整命中记录，预校准未更新。".to_owned(),
             ),
-            Some(marker) => match store.update_from_output(&context, &scope, &marker) {
+            Some(marker) => match precalibration.store.update_from_output(
+                &precalibration.context,
+                &precalibration.scope,
+                precalibration.target_shiny,
+                &marker,
+            ) {
                 Ok(Some(_)) => (LogLevel::Info, "预校准已更新。".to_owned()),
                 Ok(None) => (
                     LogLevel::Info,
@@ -887,9 +901,19 @@ impl CoreGateway {
                 program,
                 Some(FrlgRunHooks {
                     supervision: command.supervision,
-                    precalibration: precalibration
-                        .clone()
-                        .map(|(store, context, scope, _)| (store, context, scope)),
+                    precalibration: precalibration.clone().map(|(store, context, scope, _)| {
+                        Precalibration {
+                            store,
+                            context,
+                            scope,
+                            // 与生成清单一致：只在工程注入了目标出闪证据时接受该证据。
+                            target_shiny: project.manifest["precalibration"]
+                                ["target_shiny_success"]["enabled"]
+                                .as_bool()
+                                .unwrap_or(false)
+                                .then_some(summary.species_id),
+                        }
+                    }),
                 }),
             )?;
             Ok(project)
@@ -1066,7 +1090,12 @@ mod tests {
         let scope = FrameScope::for_run(&RunOptions::default()).unwrap();
         let hooks = FrlgRunHooks {
             supervision: false,
-            precalibration: Some((store.clone(), context.clone(), scope)),
+            precalibration: Some(Precalibration {
+                store: store.clone(),
+                context: context.clone(),
+                scope,
+                target_shiny: None,
+            }),
         };
         let marker = "PRECALIBRATION_UPDATE|V=2|GAME=FR|NX=1|MODE=0|STARTUP=0|ENTRY=FORMAL|KIND=WILD|PARITY=1|GIFT=0|SEED_INDEX=-3|FRAME_PRE=12|FRAME_ENABLED=1";
 
@@ -1419,7 +1448,12 @@ mod tests {
                 &text,
                 FrlgRunHooks {
                     supervision: true,
-                    precalibration: Some((store.clone(), context.clone(), scope)),
+                    precalibration: Some(Precalibration {
+                        store: store.clone(),
+                        context: context.clone(),
+                        scope,
+                        target_shiny: None,
+                    }),
                 },
             )
             .unwrap();
