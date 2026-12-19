@@ -177,7 +177,15 @@ impl AutomationSink for Events {
         self.events.lock().unwrap().push(event);
     }
 
-    fn on_log(&self, _: Phase, _: &'static str, _: Option<&RoundKey>, _: String) {}
+    fn on_log(
+        &self,
+        _: Phase,
+        _: &'static str,
+        _: Option<&RoundKey>,
+        _: bdsp_automation::ports::AutomationLogLevel,
+        _: String,
+    ) {
+    }
 }
 
 struct ReplayResult {

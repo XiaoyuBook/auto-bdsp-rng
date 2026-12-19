@@ -22,7 +22,7 @@ import { SavesDock } from './Saves';
 import { EYE_INFO_KEY, saveFlag } from '../lib/ui-prefs';
 import { probeEasyCon, probeFailureText, quickConnect, quickConnectSummary } from '../lib/device-connect';
 
-const SRC_LABEL: Record<LogSource, string> = { app: '应用', hunt: '定点', tid: 'TID', capture: '捕捉', ocr: 'OCR', easycon: '伊机控', script: '脚本' };
+const SRC_LABEL: Record<LogSource, string> = { app: '应用', hunt: '定点', tid: 'TID', capture: '捕捉', ocr: 'OCR', video: '视频', easycon: '伊机控', script: '脚本' };
 /** 后端内部模块日志（如 Delay 基线迁移）不在筛选枚举内，但实时日志行需显示可读中文来源。 */
 const EXTRA_SRC_LABEL: Record<string, string> = { delay: '校准' };
 

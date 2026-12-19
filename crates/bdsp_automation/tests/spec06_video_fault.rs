@@ -18,7 +18,9 @@ use bdsp_actions::{
     },
     vision_ops::ocr::{MockOcrEngine, OcrEngine},
 };
-use bdsp_automation::ports::{AutomationContext, AutomationSink, WorkflowEvent};
+use bdsp_automation::ports::{
+    AutomationContext, AutomationLogLevel, AutomationSink, WorkflowEvent,
+};
 use bdsp_ledger::{
     DelayStrategy, NeutralStatus, Phase, RoundFrozen, RoundKey, RoundOutcome, RunLedger, StopCode,
     StopReport, TaskKind,
@@ -82,7 +84,7 @@ fn overlay_frame(at: u64, zoomed: bool) -> Arc<RawFrame> {
 #[derive(Default)]
 struct Sink {
     events: Mutex<Vec<WorkflowEvent>>,
-    logs: Mutex<Vec<String>>,
+    logs: Mutex<Vec<(String, AutomationLogLevel)>>,
 }
 
 impl AutomationSink for Sink {
@@ -90,8 +92,15 @@ impl AutomationSink for Sink {
         self.events.lock().unwrap().push(event);
     }
 
-    fn on_log(&self, _: Phase, _: &'static str, _: Option<&RoundKey>, message: String) {
-        self.logs.lock().unwrap().push(message);
+    fn on_log(
+        &self,
+        _: Phase,
+        _: &'static str,
+        _: Option<&RoundKey>,
+        level: AutomationLogLevel,
+        message: String,
+    ) {
+        self.logs.lock().unwrap().push((message, level));
     }
 }
 
@@ -428,13 +437,9 @@ fn fault_during_wait(
         }
         assert_eq!(sent[baseline..], expected);
     }
-    assert!(
-        sink.logs
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|message| message.contains(&diagnostic))
-    );
+    assert!(sink.logs.lock().unwrap().iter().any(
+        |(message, level)| message.contains(&diagnostic) && *level == AutomationLogLevel::Warn
+    ));
     assert!(
         matches!(sink.events.lock().unwrap().last(), Some(WorkflowEvent::RunStopped { report: event }) if Arc::ptr_eq(event, &report))
     );

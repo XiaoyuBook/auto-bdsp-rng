@@ -701,7 +701,15 @@ mod hunt_combinations {
                 _ => {}
             }
         }
-        fn on_log(&self, _: Phase, _: &'static str, _: Option<&RoundKey>, _: String) {}
+        fn on_log(
+            &self,
+            _: Phase,
+            _: &'static str,
+            _: Option<&RoundKey>,
+            _: bdsp_automation::ports::AutomationLogLevel,
+            _: String,
+        ) {
+        }
     }
 
     impl RoundConfigProvider for Replay {

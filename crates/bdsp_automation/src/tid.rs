@@ -26,8 +26,8 @@ use ecs_runtime::AdapterError;
 use crate::{
     loop_policy::allows_next,
     ports::{
-        AutomationContext, BlinkOverlayGuard, CaptureWireMode, NamingResultWire, NamingStatus,
-        RunInfo, WorkflowEvent, WorkflowFailure,
+        AutomationContext, AutomationLogLevel, BlinkOverlayGuard, CaptureWireMode,
+        NamingResultWire, NamingStatus, RunInfo, WorkflowEvent, WorkflowFailure,
     },
     scripts::FrozenScript,
 };
@@ -321,8 +321,13 @@ fn capture(
 ) -> Result<MunchlaxSeedCapture, WorkflowFailure> {
     ctx.phase(key, Phase::Capture, "TID/SID 测种")?;
     let warn_keepalive = |text: String| {
-        ctx.sink
-            .on_log(Phase::Capture, "tid", Some(key), text.clone());
+        ctx.sink.on_log(
+            Phase::Capture,
+            "tid",
+            Some(key),
+            AutomationLogLevel::Warn,
+            text.clone(),
+        );
         let _ = note(ctx, key, TimelineKind::Warn, text, BTreeMap::new());
     };
     // SPEC-13: 单轮只执行一次 64 眨采集并求解，旧 captureRetries 不参与轮次策略。
@@ -356,6 +361,7 @@ fn capture(
             Phase::Capture,
             "tid",
             Some(key),
+            AutomationLogLevel::Debug,
             format!("眨眼采集跳帧 {skipped_frames}，环溢出 {ring_overflows}"),
         ),
         BlinkEvent::Progress(value) => progress(value.done as u32),

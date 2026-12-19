@@ -806,7 +806,15 @@ fn spec31_prepare_keeps_the_original_event_phase_and_one_compensation() {
                 self.0.advance_by(Duration::from_millis(self.1));
             }
         }
-        fn on_log(&self, _: Phase, _: &'static str, _: Option<&RoundKey>, _: String) {}
+        fn on_log(
+            &self,
+            _: Phase,
+            _: &'static str,
+            _: Option<&RoundKey>,
+            _: crate::ports::AutomationLogLevel,
+            _: String,
+        ) {
+        }
     }
 
     // SPEC-03：每拍主角和 3 个固定 NPC，第三拍越过第 11 事件，早于任意宝可梦的首次眨眼。

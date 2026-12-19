@@ -101,7 +101,15 @@ impl crate::ports::AutomationSink for Sink {
     fn on_event(&self, event: WorkflowEvent) {
         self.0.lock().unwrap().push(event);
     }
-    fn on_log(&self, _: Phase, _: &'static str, _: Option<&RoundKey>, _: String) {}
+    fn on_log(
+        &self,
+        _: Phase,
+        _: &'static str,
+        _: Option<&RoundKey>,
+        _: crate::ports::AutomationLogLevel,
+        _: String,
+    ) {
+    }
 }
 
 fn frozen_round(delay: i64) -> RoundFrozen {

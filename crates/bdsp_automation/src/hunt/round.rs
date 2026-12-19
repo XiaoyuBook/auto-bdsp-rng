@@ -652,9 +652,13 @@ impl HuntRound<'_, '_, '_> {
     }
 
     pub(super) fn warning(&self, text: String) -> Result<(), WorkflowFailure> {
-        self.ctx
-            .sink
-            .on_log(self.phase, "hunt", Some(self.key), text.clone());
+        self.ctx.sink.on_log(
+            self.phase,
+            "hunt",
+            Some(self.key),
+            crate::ports::AutomationLogLevel::Warn,
+            text.clone(),
+        );
         self.ctx.ledger.observe(
             self.key,
             RoundObservation {

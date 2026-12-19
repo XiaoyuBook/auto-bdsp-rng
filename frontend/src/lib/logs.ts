@@ -10,12 +10,15 @@ export function appendLog(logs: LogEntry[], entry: LogEntry): LogEntry[] {
   return result;
 }
 
-/** 取指定来源的最近 300 条，返回顺序与会话中的追加顺序一致。 */
+/**
+ * 实时日志面板：取指定来源最近 300 条信息及以上的日志，顺序与会话中的追加顺序一致。
+ * 调试日志只给开发者定位问题，仍保留在完整日志和日志文件里，这里不显示。
+ */
 export function recentLogs(logs: LogEntry[], source: 'all' | LogSource): LogEntry[] {
-  if (source === 'all') return logs.slice(-VISIBLE_LIMIT);
   const rows: LogEntry[] = [];
   for (let i = logs.length - 1; i >= 0 && rows.length < VISIBLE_LIMIT; i--) {
-    if (logs[i].source === source) rows.push(logs[i]);
+    const row = logs[i];
+    if (row.level !== 'debug' && (source === 'all' || row.source === source)) rows.push(row);
   }
   return rows.reverse();
 }

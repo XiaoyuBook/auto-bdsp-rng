@@ -528,6 +528,9 @@ mod tests {
             std::env::temp_dir().join(format!("bdsp-history-regression-{}", std::process::id()));
         let core = CoreGateway::new(crate::GatewayOptions::new(&dir, &dir)).unwrap();
         let rpc = |command, payload| core.request(command, payload).unwrap();
+        // 日志默认落盘，排空后仍持有当前日志段以便退出确认时重试；Windows 不能删除打开的文件。
+        // 本用例只验证归档水位，关闭自动保存以便最后清理临时目录。
+        rpc("logs.saveSettings", json!({"autoSave": false}));
         let events = core.subscribe_events();
         let start = |run, round| start_tid_round(&core, run, round);
         let finish = |key: &RoundKey| {
