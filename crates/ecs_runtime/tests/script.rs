@@ -3405,3 +3405,11 @@ PRINT 不会执行";
             .contains("函数外的 RETURN")
     );
 }
+
+/// 新版脚本把数千项 Seed 表写成一行数组字面量。
+#[test]
+fn long_array_literals_compile() {
+    let items: Vec<String> = (0..5000).map(|i| i.to_string()).collect();
+    let code = format!("$表 = [{}]\n$末 = $表[4999]", items.join(","));
+    assert!(compile_text("长表.ecs", &code).is_ok());
+}

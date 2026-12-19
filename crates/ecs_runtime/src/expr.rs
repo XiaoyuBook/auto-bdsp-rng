@@ -127,7 +127,8 @@ fn lex(mut text: &str) -> Result<Vec<Token>, String> {
     loop {
         text = text.trim_start();
         let Some(ch) = text.chars().next() else { break };
-        if result.len() >= 512 {
+        // 新版脚本把数千项 Seed 表写成一行数组字面量，上限只防止异常输入。
+        if result.len() >= 1 << 16 {
             return Err("表达式过长".into());
         }
         let (token, end) = if matches!(ch, '\'' | '"') {
