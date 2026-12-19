@@ -1,6 +1,6 @@
 # BDSP 业务网关
 
-`CoreGateway` 组装视频、伊机控、配置、测种与 OCR、脚本、自动流程、账本、表格及通知。宿主管理窗口、权限、全局键盘和更新。
+`CoreGateway` 组装视频、伊机控、配置、测种与 OCR、脚本、自动流程、账本、表格及通知，并接入火红叶绿的方案与 2.0 脚本运行。宿主管理窗口、权限、全局键盘和更新。
 
 ## 宿主接入
 
@@ -35,6 +35,13 @@
 - 采集硬故障以 `run.stopped.report.detail` 传递精确原因，配置的 Toast 与 QQ 通知复用该原因。准备阶段停止时 `report.round` 为 0。
 - `ocr.calibrateShiny` 返回 `suggestedThresholdSec`，等于实测间隔乘以 `1.2`，单位为秒。QQ 绑定状态含 `status`、`generation`、`remainingSeconds`，监听期间提供 `code`、`expiresAt`。
 - OCR 检查入口把调用方取消 token 透传到图像识别，识别期间停止请求不会写入过期结果。
+
+## 火红叶绿
+
+- `frlg.options` 返回版本、性格、定点目标、野生地点与中文名称。`frlg.settings` 和 `frlg.saveSettings` 读写配置目录下的 `frlg/settings.json`，内容为界面自定的对象，上限 64 KB。
+- `frlg.plan` 接收 `request`（字段同原版 `AutoSearchRequest`，驼峰命名），返回原版 `to_dict()` 结构并附 `seedMode`。新的搜索开始时取消旧的，`frlg.cancelPlan` 取消正在进行的搜索。错误码为 `INVALID_REQUEST`、`NO_MATCHING_TARGET`、`NO_REACHABLE_PLAN`、`WORK_LIMIT` 或 `CANCELLED`。
+- `frlg.package` 检查用户安装的 2.0 脚本包。`frlg.run` 生成运行工程到 `frlg/runs/<毫秒>/`（保留最近 3 个），按伊机控 1.6.4a 规则加载 `lib/` 与 `ImgLabel/`，在脚本槽运行。运行态、暂停、停止和 `PRINT` 输出与编辑器脚本相同；恢复时不接受编辑器文本。
+- 运行时提供 `OCR(x, y, w, h, 模型)` 内建函数，按源像素裁剪最新帧并用应用 OCR 识别；没有 OCR 引擎时返回 `OCR NOT SUPPORT`，参数无效返回 `OCR ARGS ERR!`。`supervision` 为真时开启原版的标签故障保护：阶段超出预算未推进或脚本报告失败，立即停止并写一条 `frlg` 警告日志。
 
 ## 无硬件验证
 

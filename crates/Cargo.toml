@@ -17,6 +17,7 @@ members = [
     "bdsp_core_gateway",
     "core_scenarios",
     "frlg_rng",
+    "frlg_automation",
 ]
 
 [workspace.package]

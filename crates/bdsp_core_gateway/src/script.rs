@@ -274,6 +274,17 @@ impl CoreGateway {
                 .map_err(GatewayError::from_error)?
         };
         let program = compile_bundle(&bundle).map_err(GatewayError::from_error)?;
+        self.start_script_bundle(bundle, program, None)
+    }
+
+    /// 在交互工具槽中运行已编译的脚本包。`frlg` 为火红叶绿流程的附加能力：
+    /// `OCR` 内建函数、阶段标记监督，以及不接受热改的恢复。
+    pub(crate) fn start_script_bundle(
+        &self,
+        bundle: ScriptBundle,
+        program: ecs_runtime::ScriptProgram,
+        frlg: Option<crate::frlg::FrlgRunHooks>,
+    ) -> Result<(), GatewayError> {
         let permit = self
             .arbiter
             .interactive_tools()
@@ -292,10 +303,15 @@ impl CoreGateway {
         let (commands, receiver) = mpsc::channel();
         let gateway = self.clone();
         let mut session = self.script.0.lock().unwrap();
-        self.spawn("editor-script", move || {
+        let name = if frlg.is_some() {
+            "frlg-script"
+        } else {
+            "editor-script"
+        };
+        self.spawn(name, move || {
             // 入口先发布初始运行态，再允许第一条指令写手柄。
             drop(gateway.script.0.lock().unwrap());
-            gateway.run_editor_script(permit, lease, bundle, program, generation, receiver)
+            gateway.run_editor_script(permit, lease, bundle, program, generation, receiver, frlg)
         })?;
         session.runtime = ScriptRunState {
             status: ScriptStatus::Running,
@@ -317,6 +333,7 @@ impl CoreGateway {
         program: ecs_runtime::ScriptProgram,
         video_generation: u64,
         commands: mpsc::Receiver<Control>,
+        frlg: Option<crate::frlg::FrlgRunHooks>,
     ) {
         let cancel = permit.cancel_token();
         let controller_generation = lease.token().connection_generation;
@@ -330,18 +347,35 @@ impl CoreGateway {
             cancel: &cancel,
             pad: LeaseGamepadSink::new(lease),
         };
+        let hot_edit = frlg.is_none();
+        let budget = frlg.as_ref().map_or(1, |_| crate::frlg::POLL_BUDGET);
+        let supervisor = std::cell::RefCell::new(frlg.as_ref().map(|hooks| hooks.supervisor()));
+        let mut builtins = frlg.as_ref().map(|_| {
+            crate::frlg::FrlgBuiltins::new(
+                self.frames.as_ref(),
+                video_generation,
+                self.ocr.as_deref(),
+            )
+        });
+        let clock = self.clock.as_ref();
         let mut output = |alert, message: &str, location: &ecs_runtime::ScriptLocation| {
             self.publish_script_output(alert, message, location, None);
+            if let Some(supervisor) = supervisor.borrow_mut().as_mut() {
+                supervisor.observe(message, clock.now_ms());
+            }
             Ok(())
         };
         let mut runtime = ScriptRuntime::new(
-            "editor",
+            if hot_edit { "editor" } else { "frlg" },
             program,
             ScriptClock(self.clock.as_ref()),
             &mut sink,
             &mut evaluator,
         )
         .with_output(&mut output);
+        if let Some(builtins) = builtins.as_mut() {
+            runtime = runtime.with_external(builtins);
+        }
         let mut pending = None;
         loop {
             if cancel.is_cancelled()
@@ -350,10 +384,33 @@ impl CoreGateway {
                 let _ = runtime.stop();
                 break;
             }
+            let fault = supervisor
+                .borrow_mut()
+                .as_mut()
+                .and_then(|supervisor| supervisor.check(clock.now_ms()));
+            if let Some(reason) = fault {
+                // 与原版“标签故障保护”一致：立即停止并归中，保留原因供排查。
+                let _ = runtime.stop();
+                self.publish_frlg_fault(&reason);
+                break;
+            }
             if let Some(command) = pending.take().or_else(|| commands.try_recv().ok()) {
                 match command {
                     Control::Pause => {
                         let _ = runtime.pause();
+                    }
+                    Control::Resume(_, reply) if !hot_edit => {
+                        // 火红叶绿工程由方案生成，恢复时沿用原工程，不接受编辑器文本。
+                        let result = if cancel.is_cancelled() {
+                            Err(resume_failure("脚本已停止。"))
+                        } else {
+                            runtime
+                                .resume()
+                                .map(|_| json!({"ok":true}))
+                                .map_err(|error| resume_failure(error.to_string()))
+                        };
+                        self.publish_script_state(runtime.state());
+                        let _ = reply.send(result.unwrap_or_else(|wire| wire));
                     }
                     Control::Resume(text, reply) => {
                         // 热改沿用启动时冻结的依赖、标签和租约。解释器拒绝已执行语句的变化。
@@ -386,7 +443,7 @@ impl CoreGateway {
                     }
                 }
             }
-            let progress = runtime.poll(1);
+            let progress = runtime.poll(budget);
             self.publish_script_state(runtime.state());
             let delay = match progress {
                 Ok(ScriptProgress::Runnable) => continue,

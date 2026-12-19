@@ -1,0 +1,258 @@
+//! 阶段标记监督（原版“标签故障保护”，见 frlg-auto-rng `tools/patches/easycon164a-label-supervision*.patch`）。
+//!
+//! 2.0 脚本在识图等待前后输出 `FRLG_STAGE|BEGIN|…|!`、`END`、`PROGRESS`、`THRESHOLD`、`FAIL` 标记。
+//! 开启监督时，阶段超出预算仍未结束或推进、或脚本主动报告失败，运行立即停止。
+//! 原版另在停止时保存故障截图并监视采集卡是否停帧，这里只给出原因，截图与采集状态由宿主负责。
+
+use std::collections::HashMap;
+
+const PREFIX: &str = "FRLG_STAGE|";
+const TERMINATOR: &str = "|!";
+/// 原版对预算的上限：24 小时。
+const MAX_TIMEOUT_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// 一次阶段登记。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageMarker {
+    pub stage_id: String,
+    pub retry_group: String,
+    /// 0 表示只登记不计时。
+    pub timeout_ms: u64,
+    pub description: String,
+}
+
+/// 从脚本输出解析出的一个标记。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Marker {
+    Begin(StageMarker),
+    End(String),
+    Progress(String),
+    Threshold(String, i64),
+    Fail(String, Option<String>),
+}
+
+/// 解析一条 `PRINT` 文字中的所有完整标记。格式无效的 `BEGIN` 与原版一样忽略。
+pub fn parse_markers(line: &str) -> Vec<Marker> {
+    let mut markers = Vec::new();
+    let mut rest = line;
+    while let Some(start) = rest.find(PREFIX) {
+        let body = &rest[start + PREFIX.len()..];
+        let Some(end) = body.find(TERMINATOR) else {
+            break;
+        };
+        if let Some(marker) = parse_marker(&body[..end]) {
+            markers.push(marker);
+        }
+        rest = &body[end + TERMINATOR.len()..];
+    }
+    markers
+}
+
+fn parse_marker(text: &str) -> Option<Marker> {
+    let parts: Vec<&str> = text.split('|').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    match parts[0] {
+        "END" => Some(Marker::End(parts[1].to_owned())),
+        "PROGRESS" => Some(Marker::Progress(parts[1].to_owned())),
+        "THRESHOLD" if parts.len() >= 3 => parts[2]
+            .trim()
+            .parse()
+            .ok()
+            .map(|value| Marker::Threshold(parts[1].to_owned(), value)),
+        "FAIL" => Some(Marker::Fail(
+            parts[1].to_owned(),
+            parts.get(2).map(|reason| (*reason).to_owned()),
+        )),
+        "BEGIN" if parts.len() >= 9 => {
+            let timeout: i64 = parts[3].trim().parse().ok()?;
+            let labels = parts[8]
+                .split_once(';')
+                .filter(|(op, _)| matches!(*op, "OR" | "AND"))
+                .map_or(parts[8], |(_, labels)| labels);
+            if !(0..=MAX_TIMEOUT_MS).contains(&timeout)
+                || !labels.split(',').any(|label| !label.is_empty())
+            {
+                return None;
+            }
+            Some(Marker::Begin(StageMarker {
+                stage_id: parts[1].to_owned(),
+                retry_group: parts[2].to_owned(),
+                timeout_ms: timeout as u64,
+                description: parts[5].to_owned(),
+            }))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+struct Active {
+    marker: StageMarker,
+    last_progress_ms: u64,
+}
+
+/// 运行中的监督状态。时间为宿主的单调毫秒。
+#[derive(Debug, Default)]
+pub struct StageSupervisor {
+    enabled: bool,
+    active: Option<Active>,
+    group_starts: HashMap<String, u64>,
+    fault: Option<String>,
+    reported: bool,
+}
+
+impl StageSupervisor {
+    /// `enabled` 为假时只解析标记，不会停止运行（原版默认关闭）。
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ..Self::default()
+        }
+    }
+
+    /// 当前登记的阶段说明，供界面显示进度。
+    pub fn current_stage(&self) -> Option<&StageMarker> {
+        self.active.as_ref().map(|a| &a.marker)
+    }
+
+    /// 处理一条脚本输出。
+    pub fn observe(&mut self, line: &str, now_ms: u64) {
+        if self.fault.is_some() {
+            return;
+        }
+        for marker in parse_markers(line) {
+            match marker {
+                Marker::Begin(marker) => {
+                    let start = *self
+                        .group_starts
+                        .entry(marker.retry_group.clone())
+                        .or_insert(now_ms);
+                    self.active = Some(Active {
+                        marker,
+                        last_progress_ms: start,
+                    });
+                }
+                Marker::End(id) => {
+                    if self
+                        .active
+                        .as_ref()
+                        .is_some_and(|a| a.marker.stage_id == id)
+                    {
+                        let active = self.active.take().expect("已确认存在");
+                        self.group_starts.remove(&active.marker.retry_group);
+                    }
+                }
+                Marker::Progress(group) => {
+                    self.group_starts.insert(group.clone(), now_ms);
+                    if let Some(active) = &mut self.active
+                        && active.marker.retry_group == group
+                    {
+                        active.last_progress_ms = now_ms;
+                    }
+                }
+                // 阈值只影响原版故障报告中的标签判定，这里无须记录。
+                Marker::Threshold(..) => {}
+                Marker::Fail(id, reason) => {
+                    if self.enabled
+                        && self
+                            .active
+                            .as_ref()
+                            .is_some_and(|a| a.marker.stage_id == id)
+                    {
+                        self.fault =
+                            Some(reason.unwrap_or_else(|| format!("阶段 {id} 达到脚本内失败出口")));
+                    }
+                }
+            }
+        }
+    }
+
+    /// 返回首次触发的故障原因。之后不再重复返回。
+    pub fn check(&mut self, now_ms: u64) -> Option<String> {
+        if !self.enabled || self.reported {
+            return None;
+        }
+        if self.fault.is_none()
+            && let Some(active) = &self.active
+            && active.marker.timeout_ms > 0
+            && now_ms.saturating_sub(active.last_progress_ms) >= active.marker.timeout_ms
+        {
+            self.fault = Some(format!(
+                "阶段 {}（{}）超过 {} ms 未推进",
+                active.marker.stage_id, active.marker.description, active.marker.timeout_ms
+            ));
+        }
+        self.reported = self.fault.is_some();
+        self.fault.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BEGIN: &str = "FRLG_STAGE|BEGIN|settings.shortcut|settings.shortcut|20000|NS火叶全自动一键乱数2.0.ecs|检查并校正快捷登记|main.settings.shortcut|manual_prepare_then_restart|OR;快捷第一位.IL:>=:95,快捷第二位.IL:>=:95|!";
+
+    #[test]
+    fn markers_are_parsed_like_the_original_supervisor() {
+        assert_eq!(
+            parse_markers(BEGIN),
+            vec![Marker::Begin(StageMarker {
+                stage_id: "settings.shortcut".into(),
+                retry_group: "settings.shortcut".into(),
+                timeout_ms: 20000,
+                description: "检查并校正快捷登记".into(),
+            })]
+        );
+        assert_eq!(
+            parse_markers("x FRLG_STAGE|END|a|! FRLG_STAGE|FAIL|a|原因|!"),
+            vec![
+                Marker::End("a".into()),
+                Marker::Fail("a".into(), Some("原因".into()))
+            ]
+        );
+        // 预算为负、缺少标签或未结束的标记都不登记。
+        assert!(parse_markers("FRLG_STAGE|BEGIN|a|a|-1|f|d|p|q|OR;x.IL:>=:1|!").is_empty());
+        assert!(parse_markers("FRLG_STAGE|BEGIN|a|a|10|f|d|p|q|OR;|!").is_empty());
+        assert!(parse_markers("FRLG_STAGE|END|a").is_empty());
+    }
+
+    #[test]
+    fn timeout_counts_from_the_last_progress_of_the_retry_group() {
+        let mut supervisor = StageSupervisor::new(true);
+        supervisor.observe(BEGIN, 1000);
+        assert_eq!(supervisor.check(20_999), None);
+        supervisor.observe("FRLG_STAGE|PROGRESS|settings.shortcut|!", 15_000);
+        assert_eq!(supervisor.check(34_999), None);
+        let reason = supervisor.check(35_000).unwrap();
+        assert!(reason.contains("settings.shortcut"), "{reason}");
+        assert_eq!(supervisor.check(40_000), None);
+    }
+
+    #[test]
+    fn ending_the_stage_clears_its_budget_and_fail_stops_only_the_active_stage() {
+        let mut supervisor = StageSupervisor::new(true);
+        supervisor.observe(BEGIN, 0);
+        supervisor.observe("FRLG_STAGE|END|settings.shortcut|!", 100);
+        assert_eq!(supervisor.check(100_000), None);
+        supervisor.observe("FRLG_STAGE|FAIL|settings.shortcut|快捷登记失败|!", 100_001);
+        assert_eq!(supervisor.check(100_002), None);
+        supervisor.observe(BEGIN, 200_000);
+        supervisor.observe("FRLG_STAGE|FAIL|settings.shortcut|快捷登记失败|!", 200_001);
+        assert_eq!(supervisor.check(200_002).as_deref(), Some("快捷登记失败"));
+    }
+
+    #[test]
+    fn disabled_supervisor_never_stops_the_run() {
+        let mut supervisor = StageSupervisor::new(false);
+        supervisor.observe(BEGIN, 0);
+        supervisor.observe("FRLG_STAGE|FAIL|settings.shortcut|x|!", 1);
+        assert_eq!(supervisor.check(10_000_000), None);
+        assert_eq!(
+            supervisor.current_stage().map(|s| s.stage_id.as_str()),
+            Some("settings.shortcut")
+        );
+    }
+}

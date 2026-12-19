@@ -264,6 +264,7 @@ pub struct GatewayInner {
     pub(crate) labels: LabelState,
     pub(crate) capture: CaptureState,
     pub(crate) ocr_state: OcrState,
+    pub(crate) frlg: crate::frlg::FrlgState,
     events: EventHub,
     workers: Mutex<Vec<JoinHandle<()>>>,
     shutdown: Mutex<Option<ShutdownState>>,
@@ -348,6 +349,7 @@ impl CoreGateway {
                 labels: LabelState::default(),
                 capture: CaptureState::default(),
                 ocr_state: OcrState::default(),
+                frlg: crate::frlg::FrlgState::default(),
                 events: EventHub::new()?,
                 workers: Mutex::default(),
                 shutdown: Mutex::default(),
@@ -405,6 +407,7 @@ impl CoreGateway {
             }
             "hunt" | "tid" | "task" => self.request_automation(command, payload),
             "notify" => self.request_notifications(command, payload),
+            "frlg" => self.request_frlg(command, payload),
             "app" if command == "app.activity" => Ok(self.activity()),
             _ => Err(Self::unknown(command)),
         };

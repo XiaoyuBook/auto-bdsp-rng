@@ -1,0 +1,10 @@
+//! 火红／叶绿自动流程：由方案生成 2.0 运行工程，并在通用脚本运行时中执行。
+//!
+//! 流程逻辑沿用原版 frlg-auto-rng 的 2.0 ECS 脚本包（由用户安装，不随仓库分发），
+//! 本模块只负责写入参数、组装工程和解析脚本输出，不改写原版流程。
+
+#![forbid(unsafe_code)]
+
+pub mod package;
+pub mod project;
+pub mod supervisor;

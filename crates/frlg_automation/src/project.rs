@@ -1,0 +1,502 @@
+//! 由自动方案生成可运行的 2.0 工程（原版 frlg-auto-rng `automation/easycon118.py` 的
+//! `plan_to_user_values`、`configure_template_text` 与 `write_configured_project`）。
+//!
+//! 脚本包由用户安装，本仓库不附带原脚本。原版 `5a5383f` 物化后的脚本包已经包含原版补丁，
+//! 生成时只改写入口文件顶部的用户参数与几项进阶参数，`lib/` 和标签原样复制。
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use frlg_rng::{data, planner::PlanResult};
+use regex::Regex;
+use serde_json::{Value, json};
+
+/// 原版的两个 2.0 入口。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Entry {
+    #[default]
+    /// `NS火叶全自动一键乱数2.0.ecs`，按等待执行。
+    Formal,
+    /// `NS火叶全自动一键乱数2.0-时间轴.ecs`，按绝对时间轴执行。
+    Timeline,
+}
+
+impl Entry {
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Formal => "NS火叶全自动一键乱数2.0.ecs",
+            Self::Timeline => "NS火叶全自动一键乱数2.0-时间轴.ecs",
+        }
+    }
+}
+
+/// 反查扩窗：层数与三层的 Seed 容差、帧半宽。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReverseExpansion {
+    pub layers: i64,
+    pub seed_tolerances: [i64; 3],
+    pub frame_half_widths: [i64; 3],
+}
+
+/// 运行选项（原版 `EasyCon118Options` 中静态／野生入口用到的部分）。
+/// JSON 字段为驼峰命名，缺省项取 [`RunOptions::default`]。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RunOptions {
+    /// 1 = Switch，2 = Switch 2；`None` 按游戏版本名推断。
+    pub nx_model: Option<i64>,
+    pub paralysis: bool,
+    pub false_swipe: bool,
+    pub continue_capture_after_shiny: bool,
+    pub home_buffer_adaptive_threshold: bool,
+    /// 0 = HOME_BUFFER，1 = 固定用户界面 HOME。
+    pub seed_startup_scheme: i64,
+    /// 日版御三家临时分支，只在 ROM 为日文时开启。
+    pub japanese_starter: bool,
+    /// 0 = 原始 12 轮众数，1 = 实验锁定细调。
+    pub seed_calibration_scheme: i64,
+    pub item_rng_mode: bool,
+    pub party_empty_slots: i64,
+    pub update_precalibration: bool,
+    /// 0 = 精简，1 = 完整调试。
+    pub debug_log_output: i64,
+    /// 0 = F1/F2，1 = 菜单。
+    pub frame_parity_scheme: i64,
+    pub reverse_expansion: Option<ReverseExpansion>,
+    pub togepi_seed_reverse_frame_half_width: Option<i64>,
+    pub record_shiny_video: bool,
+    pub stop_on_non_target_shiny: bool,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            nx_model: None,
+            paralysis: false,
+            false_swipe: false,
+            continue_capture_after_shiny: false,
+            home_buffer_adaptive_threshold: false,
+            seed_startup_scheme: 0,
+            japanese_starter: false,
+            seed_calibration_scheme: 0,
+            item_rng_mode: false,
+            party_empty_slots: 1,
+            update_precalibration: false,
+            debug_log_output: 1,
+            frame_parity_scheme: 1,
+            reverse_expansion: None,
+            togepi_seed_reverse_frame_half_width: None,
+            record_shiny_video: false,
+            stop_on_non_target_shiny: true,
+        }
+    }
+}
+
+/// 生成工程需要的方案要点，可由 [`PlanResult`] 得到，也可由已保存的方案还原。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanSummary {
+    pub game: String,
+    pub method: String,
+    pub category: String,
+    pub location: String,
+    pub species_id: u16,
+    /// 四位十六进制初始 Seed。
+    pub seed: String,
+    pub advances: u64,
+    pub seed_mode: u8,
+    pub can_start: bool,
+    pub route_summary: String,
+}
+
+impl PlanSummary {
+    pub fn from_plan(plan: &PlanResult) -> Result<Self, String> {
+        let species = data::species_id(&plan.request.pokemon)?;
+        Ok(Self {
+            game: plan.request.game.clone(),
+            method: if plan.request.method.is_empty() {
+                plan.target.method.clone()
+            } else {
+                plan.request.method.clone()
+            },
+            category: plan.request.category.clone(),
+            location: plan.request.location.clone(),
+            species_id: u16::try_from(species).map_err(|_| "图鉴编号超出范围".to_owned())?,
+            seed: plan.initial_seed.seed.clone(),
+            advances: plan.initial_seed.advances,
+            seed_mode: plan
+                .seed_mode()
+                .ok_or("选中的初始 Seed 设置无法映射到 2.0 Seed 模式")?,
+            can_start: plan.route_support.can_start,
+            route_summary: plan.route_support.summary.to_owned(),
+        })
+    }
+
+    pub fn is_wild(&self) -> bool {
+        self.method.to_lowercase().contains("wild")
+    }
+}
+
+/// 写入 ECS 的字面值。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EcsLiteral {
+    Int(i64),
+    Text(String),
+}
+
+impl EcsLiteral {
+    /// 原版 `_ecs_literal`：字符串加双引号并转义反斜杠和双引号。
+    pub fn render(&self) -> String {
+        match self {
+            Self::Int(n) => n.to_string(),
+            Self::Text(text) => format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Int(n) => json!(n),
+            Self::Text(text) => json!(text),
+        }
+    }
+}
+
+type Values = Vec<(&'static str, EcsLiteral)>;
+
+fn int(value: impl Into<i64>) -> EcsLiteral {
+    EcsLiteral::Int(value.into())
+}
+
+fn text(value: impl Into<String>) -> EcsLiteral {
+    EcsLiteral::Text(value.into())
+}
+
+fn category_to_zh(category: &str) -> String {
+    data::game_text()["category_zh_to_en"]
+        .as_object()
+        .and_then(|map| {
+            map.iter()
+                .find(|(_, en)| en.as_str() == Some(category))
+                .map(|(zh, _)| zh.clone())
+        })
+        .unwrap_or_else(|| category.to_owned())
+}
+
+fn location_to_zh(location: &str) -> String {
+    data::game_text()["location_en_to_zh"][location]
+        .as_str()
+        .map_or_else(|| location.to_owned(), str::to_owned)
+}
+
+fn game_text(game: &str) -> Result<&'static str, String> {
+    if game.starts_with("fr") {
+        Ok("火红")
+    } else if game.starts_with("lg") {
+        Ok("叶绿")
+    } else {
+        Err(format!("2.0 只支持火红/叶绿，当前游戏为 '{game}'"))
+    }
+}
+
+/// 反查扩窗与波克比窗口的进阶参数（原版 `reverse_expansion_to_ecs_values`）。
+pub fn reverse_expansion_values(options: &RunOptions) -> Result<Values, String> {
+    let mut values = Values::new();
+    if let Some(expansion) = options.reverse_expansion {
+        if !(0..=3).contains(&expansion.layers) {
+            return Err("反查扩窗层数必须在0-3之间".into());
+        }
+        if expansion.seed_tolerances.iter().any(|&v| v < 0) {
+            return Err("反查扩窗 Seed 容差不能为负数".into());
+        }
+        if expansion.frame_half_widths.iter().any(|&v| v < 0) {
+            return Err("反查扩窗帧半宽不能为负数".into());
+        }
+        values.push(("扩窗层数上限", int(expansion.layers)));
+        const SEED: [&str; 3] = [
+            "扩窗第1层Seed容差",
+            "扩窗第2层Seed容差",
+            "扩窗第3层Seed容差",
+        ];
+        const FRAME: [&str; 3] = ["扩窗第1层帧半宽", "扩窗第2层帧半宽", "扩窗第3层帧半宽"];
+        for i in 0..3 {
+            values.push((SEED[i], int(expansion.seed_tolerances[i])));
+            values.push((FRAME[i], int(expansion.frame_half_widths[i])));
+        }
+    }
+    if let Some(width) = options.togepi_seed_reverse_frame_half_width {
+        if width < 0 {
+            return Err("波克比 Seed 反查帧半宽不能为负数".into());
+        }
+        values.push(("波克比野生反查帧半宽", int(width)));
+    }
+    Ok(values)
+}
+
+/// 入口顶部的用户参数（原版 `plan_to_user_values`），按原版顺序。
+pub fn user_values(plan: &PlanSummary, options: &RunOptions) -> Result<Values, String> {
+    let expected_nx = if plan.game.ends_with("nx2") { 2 } else { 1 };
+    let nx_model = options.nx_model.unwrap_or(expected_nx);
+    if !(1..=2).contains(&nx_model) {
+        return Err("NX 机型必须是 1 (Switch1) 或 2 (Switch2)".into());
+    }
+    if nx_model != expected_nx {
+        return Err(format!(
+            "搜索游戏 {} 必须使用 NX 机型 {expected_nx}，不能写入 {nx_model}",
+            plan.game
+        ));
+    }
+    if plan.game.contains("_jpn_") != options.japanese_starter {
+        return Err(
+            "日版御三家生成标志与搜索使用的 ROM 语言不一致；拒绝生成可能调用英文 Seed 表或英文标签的脚本"
+                .into(),
+        );
+    }
+    if !(0..=1).contains(&options.seed_startup_scheme) {
+        return Err("Seed启动方案只能是0（当前HOME_BUFFER）或1（固定用户界面HOME）".into());
+    }
+    if !(0..=1).contains(&options.seed_calibration_scheme) {
+        return Err("正式版 Seed校准方案只能是0（原始12轮众数）或1（实验锁定细调）".into());
+    }
+    if !(0..=1).contains(&options.debug_log_output) {
+        return Err("输出日志模式只能是0（精简）或1（完整调试）".into());
+    }
+    if !(0..=1).contains(&options.frame_parity_scheme) {
+        return Err("奇偶调整方案只能是0（F1/F2）或1（菜单）".into());
+    }
+    reverse_expansion_values(options)?;
+    let wild = plan.is_wild();
+    if options.item_rng_mode && !wild {
+        return Err("道具乱数模式当前仅支持野生目标".into());
+    }
+    let item = options.item_rng_mode && wild;
+    let party_empty_slots = if item {
+        if !(1..=5).contains(&options.party_empty_slots) {
+            return Err("队伍空位数量必须在 1-5 之间".into());
+        }
+        options.party_empty_slots
+    } else {
+        1
+    };
+    if options.japanese_starter
+        && (plan.category != "Starter" || ![1, 4, 7].contains(&plan.species_id))
+    {
+        return Err("日版御三家临时分支仅支持静态图鉴1/4/7".into());
+    }
+    // 日版 NX 表只有 mono_h_a：方案保持模式 0，生成工程写成专用的模式 10。
+    let seed_mode = if options.japanese_starter {
+        10
+    } else {
+        i64::from(plan.seed_mode)
+    };
+    Ok(vec![
+        ("游戏版本文本", text(game_text(&plan.game)?)),
+        ("Seed模式", int(seed_mode)),
+        ("NX机型", int(nx_model)),
+        ("Seed校准方案", int(options.seed_calibration_scheme)),
+        ("Seed启动方案", int(options.seed_startup_scheme)),
+        ("调试日志输出", int(options.debug_log_output)),
+        ("帧奇偶修正方案", int(options.frame_parity_scheme)),
+        ("目标Seed", text(plan.seed.to_uppercase())),
+        ("目标消耗帧", int(plan.advances as i64)),
+        // 生成的方案以图鉴编号为准，清空模板里可能残留的名称。
+        ("目标宝可梦名称", text("")),
+        ("目标全国图鉴编号", int(plan.species_id)),
+        ("静态或野生", text(if wild { "野生" } else { "静态" })),
+        (
+            "宝可梦遭遇方法",
+            text(if wild {
+                category_to_zh(&plan.category)
+            } else {
+                "草丛".into()
+            }),
+        ),
+        (
+            "宝可梦遭遇地点",
+            text(if wild {
+                location_to_zh(&plan.location)
+            } else {
+                String::new()
+            }),
+        ),
+        ("麻痹", int(options.paralysis)),
+        ("点到为止", int(options.false_swipe)),
+        ("出闪后继续抓捕", int(options.continue_capture_after_shiny)),
+        ("道具乱数模式", int(item)),
+        ("队伍空位数量", int(party_empty_slots)),
+    ])
+}
+
+/// 进阶设置区的参数：反查扩窗、出闪录像与非目标闪光停止。
+pub fn advanced_values(plan: &PlanSummary, options: &RunOptions) -> Result<Values, String> {
+    let mut values = reverse_expansion_values(options)?;
+    values.push(("出闪录像", int(options.record_shiny_video)));
+    values.push((
+        "非目标闪光停止",
+        int(plan.is_wild() && options.stop_on_non_target_shiny),
+    ));
+    Ok(values)
+}
+
+const ADVANCED_MARKER: &str = "# ============================进阶设置";
+const OPTIONAL_USER_VALUES: [&str; 3] = ["Seed校准方案", "调试日志输出", "帧奇偶修正方案"];
+
+/// 按原版正则替换唯一一处赋值。原版 `^\s*` 会吞掉前面的空行，这里保持一致。
+fn replace_assignment(
+    text: &str,
+    name: &str,
+    literal: &EcsLiteral,
+    optional: bool,
+) -> Result<String, String> {
+    let pattern = Regex::new(&format!(
+        r"(?m)^\s*\${}\s*=\s*[^\r\n]*$",
+        regex::escape(name)
+    ))
+    .expect("变量名已转义");
+    let count = pattern.find_iter(text).count();
+    if count == 0 && optional {
+        return Ok(text.to_owned());
+    }
+    if count != 1 {
+        return Err(format!(
+            "2.0 模板字段 ${name} 应出现 1 次，实际为 {count} 次"
+        ));
+    }
+    let replacement = format!("${name} = {}", literal.render());
+    Ok(pattern
+        .replace(text, regex::NoExpand(&replacement))
+        .into_owned())
+}
+
+/// 原版 `_apply_seed_mode3_help_start_text`：模式 3 改为 STEREO/HELP/START（手柄 X）。
+fn apply_seed_mode3_help_start(text: &str) -> String {
+    let header = Regex::new(r"(?m)^(#\s+3\s*=\s*)stereo_r_a\b").expect("固定正则");
+    let mut text = header.replace_all(text, "${1}stereo_h_start").into_owned();
+    text = text.replace(
+        "# Seed模式名称中的mono/stereo和h/r分别对应Sound与Button Mode。",
+        "# 模式0-9均使用HELP；mono/stereo决定Sound，模式3为STEREO/HELP/START。",
+    );
+    for variable in ["游戏设置目标按键", "孵蛋库_目标按键"] {
+        let block = Regex::new(&format!(
+            r"(?m)^    IF \$Seed模式 == 3\r?\n        \${variable} = 1\r?\n    ENDIF\r?\n"
+        ))
+        .expect("固定正则");
+        text = block.replace_all(&text, "").into_owned();
+    }
+    text = text.replace(
+        "$Seed模式 == 0 or $Seed模式 == 1 or $Seed模式 == 3 or $Seed模式 == 4",
+        "$Seed模式 == 0 or $Seed模式 == 1 or $Seed模式 == 4",
+    );
+    text.replace(
+        "$Seed模式 == 2 or $Seed模式 == 8 or $Seed模式 == 9",
+        "$Seed模式 == 2 or $Seed模式 == 3 or $Seed模式 == 8 or $Seed模式 == 9",
+    )
+}
+
+/// 写入用户参数与进阶参数（原版 `configure_template_text`）。换行统一为 LF。
+pub fn configure_template(
+    template: &str,
+    plan: &PlanSummary,
+    options: &RunOptions,
+) -> Result<String, String> {
+    if !plan.can_start {
+        return Err(format!(
+            "该路线只允许搜索/生成计划，不能生成可启动的 2.0 正式脚本: {}",
+            plan.route_summary
+        ));
+    }
+    let users = user_values(plan, options)?;
+    let template = apply_seed_mode3_help_start(&template.replace("\r\n", "\n"));
+    let Some((user_section, remainder)) = template.split_once(ADVANCED_MARKER) else {
+        return Err("2.0 模板缺少进阶设置分界标记，拒绝在未知版本中替换参数".into());
+    };
+    let mut configured = user_section.to_owned();
+    for (name, value) in &users {
+        configured = replace_assignment(
+            &configured,
+            name,
+            value,
+            OPTIONAL_USER_VALUES.contains(name),
+        )?;
+    }
+    let mut configured = format!("{configured}{ADVANCED_MARKER}{remainder}");
+    for (name, value) in advanced_values(plan, options)? {
+        configured = replace_assignment(&configured, name, &value, false)?;
+    }
+    Ok(configured)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    if to.exists() {
+        fs::remove_dir_all(to)?;
+    }
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+/// 运行工程的位置与清单。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Project {
+    pub dir: PathBuf,
+    pub main: PathBuf,
+    pub manifest: Value,
+}
+
+/// 生成独立运行工程：`main.ecs`、`lib/`、`ImgLabel/` 与 `plan.json`。
+///
+/// `package_dir` 是用户安装的 2.0 脚本包目录；`out_dir` 若已存在会先清空其中的 `lib` 与 `ImgLabel`。
+pub fn write_project(
+    package_dir: &Path,
+    out_dir: &Path,
+    entry: Entry,
+    plan: &PlanSummary,
+    options: &RunOptions,
+    plan_json: Value,
+) -> Result<Project, String> {
+    let template_path = package_dir.join(entry.file_name());
+    let template = fs::read_to_string(&template_path)
+        .map_err(|e| format!("2.0 脚本包缺少所选入口 {}: {e}", template_path.display()))?;
+    let configured = configure_template(template.trim_start_matches('\u{feff}'), plan, options)?;
+    fs::create_dir_all(out_dir).map_err(|e| format!("无法创建运行工程目录: {e}"))?;
+    let main = out_dir.join("main.ecs");
+    fs::write(&main, configured).map_err(|e| format!("无法写入 main.ecs: {e}"))?;
+    for directory in ["lib", "ImgLabel"] {
+        let source = package_dir.join(directory);
+        if !source.is_dir() {
+            return Err(format!("2.0 脚本包缺少 {directory} 目录"));
+        }
+        copy_tree(&source, &out_dir.join(directory))
+            .map_err(|e| format!("复制 {directory} 失败: {e}"))?;
+    }
+    let users = user_values(plan, options)?;
+    let advanced = advanced_values(plan, options)?;
+    let manifest = json!({
+        "schema": "frlg-run-project/v1",
+        "source": package_dir.display().to_string(),
+        "template": entry.file_name(),
+        "plan": plan_json,
+        "user_values": users.iter().map(|(k, v)| (k.to_string(), v.to_json())).collect::<serde_json::Map<_, _>>(),
+        "advanced_values": advanced.iter().map(|(k, v)| (k.to_string(), v.to_json())).collect::<serde_json::Map<_, _>>(),
+    });
+    fs::write(
+        out_dir.join("plan.json"),
+        serde_json::to_string_pretty(&manifest).expect("JSON 可序列化"),
+    )
+    .map_err(|e| format!("无法写入 plan.json: {e}"))?;
+    Ok(Project {
+        dir: out_dir.to_owned(),
+        main,
+        manifest,
+    })
+}

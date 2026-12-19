@@ -29,7 +29,9 @@ pub const SUPPORTED_GAMES: [&str; 8] = [
 ];
 
 /// 自动搜索请求。数值字段保留原版允许的整数范围，由 [`PlanRequest::validate`] 检查。
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// JSON 字段为驼峰命名，缺省项取 [`PlanRequest::default`]。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct PlanRequest {
     pub game: String,
     pub tid: i64,

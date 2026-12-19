@@ -10,14 +10,15 @@ if ($Offline) { $cargoArgs += '--offline' }
 $generic = @('video_hub', 'controller_port', 'vision_ops', 'ecs_assets', 'table_and_logs', 'arbiter', 'ecs_runtime', 'notifier')
 $domain = @('bdsp_rng', 'bdsp_config_store', 'bdsp_actions', 'bdsp_automation', 'bdsp_ledger')
 $production = $generic + $domain
-# 火红叶绿领域模块与 BDSP 领域并列，只依赖通用底座，网关接入前不被 BDSP 模块依赖。
-$frlgDomain = @('frlg_rng')
+# 火红叶绿领域模块与 BDSP 领域并列，只依赖通用底座，只由网关接入，不被 BDSP 模块依赖。
+$frlgDomain = @('frlg_rng', 'frlg_automation')
 $expected = @{
     ecs_runtime = @('ecs_assets')
     bdsp_ledger = @('table_and_logs')
     bdsp_actions = @('bdsp_rng', 'vision_ops', 'video_hub', 'controller_port', 'ecs_runtime')
     bdsp_automation = @('bdsp_actions', 'bdsp_rng', 'bdsp_config_store', 'bdsp_ledger', 'ecs_runtime', 'arbiter')
-    bdsp_core_gateway = $production
+    bdsp_core_gateway = $production + $frlgDomain
+    frlg_automation = @('frlg_rng', 'ecs_assets')
     core_scenarios = $production + 'bdsp_core_gateway'
 }
 
@@ -28,7 +29,7 @@ $metadata = ($json -join "`n") | ConvertFrom-Json
 $members = @($metadata.packages | Where-Object { $_.id -in $metadata.workspace_members })
 $expectedMembers = $production + @('bdsp_core_gateway', 'core_scenarios') + $frlgDomain
 if ((@($members.name | Sort-Object) -join ',') -ne (($expectedMembers | Sort-Object) -join ',')) {
-    throw 'The Rust workspace must contain the 16 architecture members.'
+    throw 'The Rust workspace must contain the 17 architecture members.'
 }
 foreach ($member in $members) {
     $local = @($member.dependencies | Where-Object { $_.path } | ForEach-Object name | Sort-Object -Unique)
@@ -62,4 +63,4 @@ if ($matchesFound) {
     $matchesFound | ForEach-Object { Write-Host "${_}" }
     throw 'Game-specific vocabulary found in a generic crate.'
 }
-Write-Host 'Architecture OK (16 workspace members, 8 generic crates, approved Cargo topology, no GUI dependencies or forbidden vocabulary).'
+Write-Host 'Architecture OK (17 workspace members, 8 generic crates, approved Cargo topology, no GUI dependencies or forbidden vocabulary).'
