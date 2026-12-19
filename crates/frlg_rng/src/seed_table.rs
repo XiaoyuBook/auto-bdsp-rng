@@ -80,6 +80,7 @@ impl SeedTable {
             }
         }
         let mut table = Self::default();
+        let mut seen = std::collections::HashSet::new();
         while reader.pos < data.len() {
             let rest = &data[reader.pos..];
             let key_len = rest
@@ -92,6 +93,10 @@ impl SeedTable {
                 .ok_or(SeedTableError("设置名不是 ASCII"))?
                 .to_owned();
             reader.pos += key_len + 1;
+            // 同名设置重复出现说明文件有误；按位置覆盖会让按 Seed 查到的旧条目与连续表不一致（FR-44）。
+            if !seen.insert(key.clone()) {
+                return Err(SeedTableError("设置名重复"));
+            }
             let button_mode = key.split('_').nth(1).unwrap_or("a").to_owned();
             let (starting_frame, frame_size) = if nx_format {
                 (0u32, 1u32)
@@ -102,6 +107,9 @@ impl SeedTable {
                 return Err(SeedTableError("每帧条目数为 0"));
             }
             let count = reader.u32()?;
+            if nx_format && count as usize > seed_times.len() {
+                return Err(SeedTableError("条目数超过时刻表长度"));
+            }
             let mut entries = Vec::new();
             let mut previous = None;
             for index in 0..count {
@@ -112,11 +120,11 @@ impl SeedTable {
                 }
                 previous = Some(seed);
                 let seed_time = if nx_format {
-                    seed_times
-                        .get(index as usize)
-                        .map_or(0, |t| u32::from(*t) + NX_TIME_OFFSET)
+                    u32::from(seed_times[index as usize]) + NX_TIME_OFFSET
                 } else {
-                    (starting_frame + index / frame_size) * 16
+                    (starting_frame + index / frame_size)
+                        .checked_mul(16)
+                        .ok_or(SeedTableError("启动帧超出范围"))?
                 };
                 let entry = SeedEntry {
                     key: key.clone(),
@@ -179,6 +187,38 @@ mod tests {
             let table = SeedTable::bundled(game).expect(game);
             assert!(!table.contiguous().is_empty(), "{game}");
         }
+    }
+
+    /// FR-44：Switch 表的条目多于时刻表、同名设置重复都报错，不再补 0 或让按 Seed 查询留下旧条目。
+    #[test]
+    fn malformed_tables_are_rejected() {
+        let nx = |times: u32, keys: &[&str], count: u32| {
+            let mut data = times.to_le_bytes().to_vec();
+            for t in 0..times {
+                data.extend((t as u16).to_le_bytes());
+            }
+            for key in keys {
+                data.extend(key.as_bytes());
+                data.push(0);
+                data.extend(count.to_le_bytes());
+                for i in 0..count {
+                    data.extend((i as u16 + 1).to_le_bytes());
+                    data.push(0);
+                }
+            }
+            SeedTable::parse(&data, true)
+        };
+        let table = nx(3, &["mono_h_a"], 3).unwrap();
+        assert_eq!(table.entries_for(1)[0].seed_time, 5737);
+        assert_eq!(
+            nx(2, &["mono_h_a"], 3).unwrap_err().0,
+            "条目数超过时刻表长度"
+        );
+        assert_eq!(
+            nx(3, &["mono_h_a", "mono_h_a"], 3).unwrap_err().0,
+            "设置名重复"
+        );
+        assert!(nx(3, &["mono_h_a", "stereo_h_a"], 3).is_ok());
     }
 
     #[test]

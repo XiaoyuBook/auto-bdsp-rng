@@ -14,6 +14,7 @@ use crate::{
         Console, GameSettings, InitialSeedResult, frame_to_ms, initial_seed_results,
         ms_to_time_str, seed_mode_settings, select_seed_mode_text, settings_seed_mode,
     },
+    seed_table::SeedTable,
     target::{SearcherResult, TargetError, TargetQuery, each_target, python_repr, tier_plan},
 };
 
@@ -383,6 +384,21 @@ impl PlanRequest {
                 ));
             }
         }
+        // 内置 Seed 表没有这个模式的启动设置时（如四份 Switch 表都没有模式 3 的 stereo_h_start），
+        // 搜索注定落空，在跑个体值与 65536 个 Seed 之前就说明（FR-44）。
+        if let Some(mode) = self.seed_mode
+            && let Some(settings) = seed_mode_settings(mode as u8)
+            && let Some(table) = SeedTable::bundled(&self.game)
+            && !table
+                .contiguous()
+                .iter()
+                .any(|(key, entries)| *key == settings.setting_key() && !entries.is_empty())
+        {
+            return Err(value_error(format!(
+                "Seed 模式 {mode}（{}）在这个版本的 Seed 表里没有记录，请改选其他模式或自动",
+                settings.setting_key()
+            )));
+        }
         self.check_ranges()?;
         let species = data::species_id(&self.pokemon).map_err(PlanError::Value)?;
         if !(1..=386).contains(&species) {
@@ -515,12 +531,12 @@ impl PlanRequest {
                 .unwrap_or("")
                 .trim()
                 .to_uppercase();
-            let raw = upper.strip_prefix("0X").unwrap_or(&upper);
-            if raw.is_empty() || raw.chars().count() > 8 || !raw.is_ascii() {
+            let raw = crate::seed_mode::strip_hex_prefix(&upper);
+            if raw.is_none_or(|raw| raw.is_empty() || raw.chars().count() > 8 || !raw.is_ascii()) {
                 return Err(value_error("指定 Seed 必须是十六进制数"));
             }
-            let value =
-                python_int(raw, 16).ok_or_else(|| value_error("指定 Seed 必须是十六进制数"))?;
+            let value = python_int(raw.expect("已检查"), 16)
+                .ok_or_else(|| value_error("指定 Seed 必须是十六进制数"))?;
             if !(0..=0xFFFF).contains(&value) {
                 return Err(value_error("指定 Seed 必须在 0000-FFFF 范围内"));
             }
@@ -971,6 +987,60 @@ mod tests {
                 ..PlanRequest::default()
             };
             assert_eq!(request.validate_basic().is_ok(), ok, "{iv} {seeds}");
+        }
+    }
+
+    /// FR-44：所选 Seed 模式在内置表里没有记录时，校验就拒绝并说明，不再先空跑整轮搜索。
+    /// 属性：每个版本、每个模式，校验通过当且仅当表里有该模式的启动设置。
+    #[test]
+    fn seed_modes_missing_from_the_table_are_rejected_before_searching() {
+        // 最小反例：四份内置 Switch 表都没有模式 3（stereo_h_start）。
+        let request = PlanRequest {
+            category: "Legend".into(),
+            pokemon: "Mewtwo".into(),
+            seed_mode: Some(3),
+            ..PlanRequest::default()
+        };
+        let PlanError::Value(message) = request.validate().unwrap_err() else {
+            panic!("应为校验错误");
+        };
+        assert!(message.contains("Seed 模式 3"), "{message}");
+        for game in ["fr_nx", "lg_nx", "fr_nx2", "lg_nx2"] {
+            let table = SeedTable::bundled(game).unwrap();
+            for mode in 0..=9u8 {
+                let key = seed_mode_settings(mode).unwrap().setting_key();
+                let present = table
+                    .contiguous()
+                    .iter()
+                    .any(|(k, e)| *k == key && !e.is_empty());
+                let request = PlanRequest {
+                    game: game.into(),
+                    seed_mode: Some(i64::from(mode)),
+                    ..request.clone()
+                };
+                assert_eq!(request.validate().is_ok(), present, "{game} {mode} {key}");
+            }
+        }
+    }
+
+    /// FR-44：指定 Seed 的 `0x` 前缀只剥一层，前缀后不能再有前缀或正负号；原版接受的其他写法不变。
+    #[test]
+    fn direct_seed_prefix_is_stripped_once() {
+        let check = |seed: &str| {
+            PlanRequest {
+                direct_mode: true,
+                direct_seed: Some(seed.into()),
+                direct_advances: Some(5000),
+                ..PlanRequest::default()
+            }
+            .validate_basic()
+            .is_ok()
+        };
+        for seed in ["0x0x74", "0X0X74", "0x+74", "0x-0"] {
+            assert!(!check(seed), "{seed}");
+        }
+        for seed in ["0x74", " 0x00aF ", "74", "+001", "-000", "00_F"] {
+            assert!(check(seed), "{seed}");
         }
     }
 

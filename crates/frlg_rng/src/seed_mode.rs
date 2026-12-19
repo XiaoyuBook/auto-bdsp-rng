@@ -302,10 +302,20 @@ impl std::fmt::Display for SeedModeError {
 
 impl std::error::Error for SeedModeError {}
 
-/// 解析用户输入的初始 Seed：去掉首尾空白和 `0x` 前缀，1–4 位十六进制，其余按 Python `int(..., 16)`。
+/// 去掉一层 `0X` 前缀（输入已转大写）。前缀之后再出现 `0X` 或正负号（如 `0x0x74`、`0x+74`、`0x-0`）
+/// 返回 `None`：原版会交给 `int(..., 16)` 再剥一次，这里不接受（FR-44）。不带前缀的 `+001` 等仍按原版处理。
+pub(crate) fn strip_hex_prefix(upper: &str) -> Option<&str> {
+    match upper.strip_prefix("0X") {
+        Some(rest) if rest.starts_with(['+', '-']) || rest.starts_with("0X") => None,
+        Some(rest) => Some(rest),
+        None => Some(upper),
+    }
+}
+
+/// 解析用户输入的初始 Seed：去掉首尾空白和一层 `0x` 前缀，1–4 位十六进制，其余按 Python `int(..., 16)`。
 pub fn parse_seed_text(text: &str) -> Result<u16, SeedModeError> {
     let upper = text.trim().to_uppercase();
-    let digits = upper.strip_prefix("0X").unwrap_or(&upper);
+    let digits = strip_hex_prefix(&upper).ok_or(SeedModeError::InvalidSeed)?;
     if digits.is_empty() || digits.chars().count() > 4 {
         return Err(SeedModeError::InvalidSeed);
     }
@@ -419,5 +429,13 @@ mod tests {
         assert_eq!(parse_seed_text("+001"), Ok(1));
         assert_eq!(parse_seed_text("-000"), Ok(0));
         assert_eq!(parse_seed_text("-001"), Err(SeedModeError::InvalidSeed));
+        // FR-44：前缀只剥一层，前缀后不能再有前缀或正负号。
+        for text in ["0x0x74", "0X0X74", "0x+74", "0x-0", "0x-74"] {
+            assert_eq!(
+                parse_seed_text(text),
+                Err(SeedModeError::InvalidSeed),
+                "{text}"
+            );
+        }
     }
 }

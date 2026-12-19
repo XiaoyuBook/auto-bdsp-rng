@@ -58,10 +58,13 @@ pub fn stat_value(
         return (core + level + 10.0) as u16;
     }
     let mut value = core + 5.0;
-    if let Some(n) = nature {
-        if NATURE_BOOST[n] == stat as i8 {
+    // 性格编号超出 0–24 时按无修正处理，与认不出性格名时相同，不越界（FR-44）。
+    if let Some((boost, reduce)) =
+        nature.and_then(|n| Some((*NATURE_BOOST.get(n)?, *NATURE_REDUCE.get(n)?)))
+    {
+        if boost == stat as i8 {
             value = (value * 1.1).floor();
-        } else if NATURE_REDUCE[n] == stat as i8 {
+        } else if reduce == stat as i8 {
             value = (value * 0.9).floor();
         }
     }
@@ -124,4 +127,20 @@ pub fn iv_range_from_stats(
         }
     }
     Ok((lower, upper))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// FR-44：性格编号超出 0–24 不再越界，按无修正计算（与认不出性格名时相同）。
+    #[test]
+    fn out_of_range_natures_count_as_neutral() {
+        for stat in 0..6 {
+            let neutral = stat_value(stat, 100, 31, 0, 50, None);
+            for nature in [25, 26, 1000, usize::MAX] {
+                assert_eq!(stat_value(stat, 100, 31, 0, 50, Some(nature)), neutral);
+            }
+        }
+    }
 }

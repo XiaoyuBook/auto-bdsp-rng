@@ -16,13 +16,13 @@ cargo clippy -p frlg_rng --all-targets --all-features -- -D warnings
 - `ivs`：IV 数组顺序为 HP / 攻击 / 防御 / 特攻 / 特防 / 速度。`each_iv` 无总和时按字典序升序枚举；给定总和时前五项降序，末项由余数决定，与参考实现的遍历顺序一致。
 - `reverse::recover_iv_seeds` 按 Method 1/2/4 由 IV 反推 Seed。返回值是“高 16 位等于第一段 IV 字”的状态，每个命中连同最高位翻转的状态一起返回。
 - `search`：`search_static`、`search_wild`、`search_roamer` 与参考的 `tenlines.py` 一一对应，候选顺序、筛选和错误一致。旧版游走 Bug 只允许 Method 1 且必须带闪光筛选，否则返回 `SearchError`。取消回调在每个 IV 组合前检查。
-- `seed_table`：解析 Switch 启动 Seed 表（`.bin`），NX 格式的时间偏移为 5737，去掉相邻重复和无效项。`SeedTable::bundled` 内置英文、日文两种语言的火红和叶绿表，`nx2` 与 `nx` 共用同一表。
+- `seed_table`：解析 Switch 启动 Seed 表（`.bin`），NX 格式的时间偏移为 5737，去掉相邻重复和无效项；Switch 表条目多于时刻表或同名设置重复时报错。`SeedTable::bundled` 内置英文、日文两种语言的火红和叶绿表，`nx2` 与 `nx` 共用同一表。
 - `initial_seed`：`frlg_seeds` 按目标状态找可达的启动 Seed 路线，含按键保持偏移和按键模式筛选。取消时返回 `InitialSeedError::Cancelled`，不像参考实现那样返回已得到的部分结果。
 - `seed_mode`：启动设置与 2.0 脚本 `$Seed模式` 0–9 的换算；`initial_seed_results` 把路线换算成总帧数和 `时:分:秒.毫秒`（Switch 2 提前 750 毫秒）；`select_seed_mode` 为指定初始 Seed 选启动等待最短的可达模式，日文版只查模式 0。错误文字与参考实现相同。
 - `data`：内置个体数据、英文物种与特性名、野生遭遇表和原版界面文本；`location_to_en` 接受中文或英文地点名。遭遇表同名地点以先出现的地图为准，变幻洞窟只取默认表，与原版 `c99cba4` 一致。
 - `target`：按界面参数（`Static 1`、`All Wild Methods`、`Star/Square` 等原版字符串）逐个列出目标个体，`tier_plan` 给出按个体值总和分层的工作量。
-- `planner`：`PlanRequest::validate` 与原版逐项同序同文，另加两项硬上限：搜索工作量不超过原版缺省的 2500 万，初始 Seed 候选数不超过 100；`search_best_plan` 从个体值总和最高的一层起选所需帧数最少的路线，指定 Seed 模式直接生成方案；每层去重用整数键，单层候选超过 100 万时按工作量超限停止；`route_support` 判断路线能否启动；`PlanResult::to_json` 与原版 `to_dict()` 结构相同。
-- `stats`：由能力值反推个体值范围，支持逐次观察各自的努力值；不可能的读数使该项为空（下限 32、上限 0）。
+- `planner`：`PlanRequest::validate` 与原版逐项同序同文，另加两项硬上限：搜索工作量不超过原版缺省的 2500 万，初始 Seed 候选数不超过 100；`search_best_plan` 从个体值总和最高的一层起选所需帧数最少的路线，指定 Seed 模式直接生成方案；每层去重用整数键，单层候选超过 100 万时按工作量超限停止；所选 Seed 模式在内置表里没有记录时（四份 Switch 表都没有模式 3），校验即拒绝；指定 Seed 的 `0x` 前缀只剥一层；`route_support` 判断路线能否启动；`PlanResult::to_json` 与原版 `to_dict()` 结构相同。
+- `stats`：由能力值反推个体值范围，支持逐次观察各自的努力值；不可能的读数使该项为空（下限 32、上限 0）。性格编号超出 0–24 按无修正计算。
 
 ## 来源与许可
 
