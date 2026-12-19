@@ -8,11 +8,47 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ecs_assets::{ScriptBundle, ScriptRepository, TextDocument};
+use ecs_assets::{ScriptBundle, ScriptRepository, TextDocument, is_link};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::project::Entry;
+
+/// 读取不跟随链接的元数据；符号链接或目录联接点直接拒绝（FR-29）。
+///
+/// 指纹、文件数与生成、加载必须看同一批真实文件。跟随链接复制或加载会让包外文件绕过
+/// 33 文件与 0.0.3 指纹校验，所以检查、复制与加载共用这一处判断。
+pub(crate) fn no_link(path: &Path) -> io::Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    if is_link(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("脚本包含符号链接或目录联接点：{}", path.display()),
+        ));
+    }
+    Ok(meta)
+}
+
+/// 目录下（含子目录）第一个符号链接或目录联接点。
+fn find_link(dir: &Path) -> io::Result<Option<PathBuf>> {
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        if is_link(&fs::symlink_metadata(&dir)?) {
+            return Ok(Some(dir));
+        }
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if is_link(&meta) {
+                return Ok(Some(path));
+            }
+            if meta.is_dir() {
+                pending.push(path);
+            }
+        }
+    }
+    Ok(None)
+}
 
 /// 脚本包检查结果，供界面在生成前提示缺失项。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -48,8 +84,19 @@ pub fn inspect_package(dir: &Path) -> PackageInfo {
     let timeline = dir.join(Entry::Timeline.file_name()).is_file();
     let libraries = count("lib", "ecs").unwrap_or(0);
     let labels = count("ImgLabel", "IL").unwrap_or(0);
+    let link = [
+        dir.join("lib"),
+        dir.join("ImgLabel"),
+        dir.join(Entry::Formal.file_name()),
+        dir.join(Entry::Timeline.file_name()),
+    ]
+    .iter()
+    .filter(|path| fs::symlink_metadata(path).is_ok())
+    .find_map(|path| find_link(path).ok().flatten());
     let problem = if !dir.is_dir() {
         Some("脚本包目录不存在".to_owned())
+    } else if let Some(link) = link {
+        Some(format!("脚本包含符号链接或目录联接点：{}", link.display()))
     } else if !formal && !timeline {
         Some("目录中没有 2.0 入口脚本".to_owned())
     } else if libraries == 0 {
@@ -97,7 +144,11 @@ pub fn script_corpus(dir: &Path) -> io::Result<ScriptCorpus> {
         .iter()
         .map(|entry| (entry.file_name().to_owned(), dir.join(entry.file_name())))
         .collect();
+    for (_, path) in &files {
+        no_link(path)?;
+    }
     let lib = dir.join("lib");
+    no_link(&lib)?;
     let mut libraries = Vec::new();
     collect_files(&lib, &lib, &mut libraries)?;
     libraries.retain(|(parts, _)| parts.first().is_none_or(|first| first != "seed_backup"));
@@ -137,11 +188,11 @@ pub fn script_corpus(dir: &Path) -> io::Result<ScriptCorpus> {
 
 fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(Vec<String>, PathBuf)>) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if entry.file_type()?.is_dir() {
+        let path = entry?.path();
+        let meta = no_link(&path)?;
+        if meta.is_dir() {
             collect_files(root, &path, out)?;
-        } else if entry.file_type()?.is_file() {
+        } else if meta.is_file() {
             let parts = path
                 .strip_prefix(root)
                 .expect("目录项在根目录下")
@@ -160,15 +211,21 @@ pub fn load_bundle(project_dir: &Path, entry: &str) -> io::Result<ScriptBundle> 
     // 生成的工程不提供覆盖层；指向不存在的目录即只读原工程。
     let repository = ScriptRepository::new(project_dir, project_dir.join(".no-overrides"));
     let mut bundle = repository.bundle(entry)?;
-    let mut libraries: Vec<PathBuf> = fs::read_dir(project_dir.join("lib"))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("ecs"))
-        })
-        .collect();
+    let lib = project_dir.join("lib");
+    no_link(&lib)?;
+    let mut libraries = Vec::new();
+    for entry in fs::read_dir(&lib)? {
+        let path = entry?.path();
+        // 链接一律拒绝，不能借它加载未经指纹校验的包外脚本（FR-29）。
+        if no_link(&path)?.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ecs"))
+        {
+            libraries.push(path);
+        }
+    }
     libraries.sort_by_key(|p| {
         p.file_name()
             .map(|n| n.to_string_lossy().to_lowercase())

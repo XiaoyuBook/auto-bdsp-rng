@@ -586,12 +586,15 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
         fs::remove_dir_all(to)?;
     }
     fs::create_dir_all(to)?;
+    crate::package::no_link(from)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
+        // 不跟随链接：链接会把包外文件复制成普通文件，绕过脚本包校验（FR-29）。
+        let meta = crate::package::no_link(&entry.path())?;
+        if meta.is_dir() {
             copy_tree(&entry.path(), &target)?;
-        } else {
+        } else if meta.is_file() {
             fs::copy(entry.path(), target)?;
         }
     }

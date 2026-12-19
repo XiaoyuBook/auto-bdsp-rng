@@ -8,7 +8,7 @@ mod text;
 
 pub use label::{ImageLabel, LabelRect};
 pub use repository::{
-    ScriptBundle, ScriptRepository, atomic_write_bytes, atomic_write_text, import_path,
+    ScriptBundle, ScriptRepository, atomic_write_bytes, atomic_write_text, import_path, is_link,
     validate_asset_path,
 };
 pub use text::{LineEnding, ScriptParameter, TextDocument, TextEncoding, closes, strip_comment};

@@ -83,7 +83,9 @@ pub fn validate_asset_path(name: &str) -> io::Result<String> {
     Ok(name.replace('\\', "/"))
 }
 
-fn is_link(meta: &fs::Metadata) -> bool {
+/// 元数据（须由 `symlink_metadata` 取得）是否为符号链接或 Windows 重解析点（目录联接点等）。
+/// 资产与脚本包都拒绝这类路径，避免跳出根目录读入未校验的文件。
+pub fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
