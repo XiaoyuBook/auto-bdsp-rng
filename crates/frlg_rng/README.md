@@ -34,7 +34,7 @@ cargo clippy -p frlg_rng --all-targets --all-features -- -D warnings
 
 ## 黄金对拍
 
-`tests/compute_reference.rs` 把结果按参考实现的 JSON 格式序列化后比较 SHA-256，不留浮点容差。
+`tests/compute_reference.rs` 把结果按参考实现的 JSON 格式序列化后比较 SHA-256，不留浮点容差。两份夹具都可以用原版 frlg-auto-rng 提交 `c99cba4e3e8b` 的代码原样重新生成，结果与归档版逐项相同。
 
 - `fixtures/frlg-compute-reference.json` 来自 auto-poke-rng-archive 的同名夹具（最初由 frlg-auto-rng 提交 `5a5383ff2260` 生成），467 项全部核对：IV 反推、定点、野生、旧版游走、游走、觉醒力量、初始 Seed 索引、IV 档位计数、路线时间显示和指定 Seed 的模式选择。`fixtures/iv-samples-731.json` 是生成该夹具时用的 512 组随机 IV。
 - `fixtures/initial-seed-routes-reference.json` 用 auto-poke-rng-archive 冻结的 Python `frlg_seeds` 生成，覆盖 4 张表 × 2 种格式，每张表 180 组目标、偏移、数量与按键筛选组合，再加最少跳步边界，共 1,464 项。
