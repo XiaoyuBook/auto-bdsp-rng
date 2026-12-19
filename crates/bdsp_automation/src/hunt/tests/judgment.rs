@@ -144,7 +144,15 @@ fn spec11_ordinary_hit_uses_two_timeout_origins() {
                 self.0.send(()).unwrap();
             }
         }
-        fn on_log(&self, _: Phase, _: &'static str, _: Option<&RoundKey>, _: String) {}
+        fn on_log(
+            &self,
+            _: Phase,
+            _: &'static str,
+            _: Option<&RoundKey>,
+            _: crate::ports::AutomationLogLevel,
+            _: String,
+        ) {
+        }
     }
 
     // SPEC-11：画面在期限内到达但推理耗时跨界，不能据此判未闪并离开现场。

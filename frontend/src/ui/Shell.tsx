@@ -2,7 +2,7 @@ import { buildEyeOverlayRects, scoreView } from './MatchScore';
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { recentLogs } from '../lib/logs';
 import type { Commands, ControllerStick, LinkStatus, LogEntry, LogSource, VideoState } from '../contract/types';
-import { switchGame, api, closeVirtualPad, controllerOccupied, etaNow, handleVirtualPadShortcut, isBlinkPhase, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, toggleVirtualPad, usePreviewFrame, useStore, getState, setState, type AppState } from '../store';
+import { switchGame, api, closeVirtualPad, controllerOccupied, etaNow, handleVirtualPadShortcut, isBlinkPhase, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, toggleVirtualPad, useEyePreview, usePreviewFrame, useStore, getState, setState, type AppState } from '../store';
 import { I, Spinner } from './icons';
 import { Popover, Seed, useNow, Modal, Seg } from './common';
 import { applyHintMode, saveHintMode, type HintMode } from '../lib/hints';
@@ -22,7 +22,7 @@ import { SavesDock } from './Saves';
 import { EYE_INFO_KEY, saveFlag } from '../lib/ui-prefs';
 import { probeEasyCon, probeFailureText, quickConnect, quickConnectSummary } from '../lib/device-connect';
 
-const SRC_LABEL: Record<LogSource, string> = { app: '应用', hunt: '定点', tid: 'TID', capture: '捕捉', ocr: 'OCR', easycon: '伊机控', script: '脚本' };
+const SRC_LABEL: Record<LogSource, string> = { app: '应用', hunt: '定点', tid: 'TID', capture: '捕捉', ocr: 'OCR', video: '视频', easycon: '伊机控', script: '脚本' };
 /** 后端内部模块日志（如 Delay 基线迁移）不在筛选枚举内，但实时日志行需显示可读中文来源。 */
 const EXTRA_SRC_LABEL: Record<string, string> = { delay: '校准', frlg: '火叶' };
 
@@ -537,8 +537,9 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
       <I.chevron s={13} />
     </button>
   );
-  const { overlay, devices, showBoxes, eyeInfo, task, live, framing } = useStore((s) => ({ overlay: s.overlay, devices: s.devices, showBoxes: s.ui.showBoxes, eyeInfo: s.ui.eyeInfo, task: s.task, live: s.captureLive, framing: s.framing }), shallow);
+  const { overlay, devices, eyeInfo, task, live, framing } = useStore((s) => ({ overlay: s.overlay, devices: s.devices, eyeInfo: s.ui.eyeInfo, task: s.task, live: s.captureLive, framing: s.framing }), shallow);
   const frame = usePreviewFrame(!logOnly && !framing);
+  useEyePreview(!logOnly && !framing);
   const rng = task?.status === 'running' || !live?.active ? overlay : live;
   const video = devices.video;
   const connected = video.status === 'connected';
@@ -546,9 +547,9 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
   const sv = scoreView(overlay.matchScore, overlay.threshold, overlay.matchReason);
   // 保持 rects 引用稳定，避免无关状态刷新触发 VideoStage 重复重绘整张画布。
   const rects = useMemo(() => {
-    if (!showBoxes || !connected || (!overlay.matchRoi && !overlay.matchAt)) return EMPTY_STAGE_RECTS;
+    if (!eyeInfo || !connected || (!overlay.matchRoi && !overlay.matchAt)) return EMPTY_STAGE_RECTS;
     return buildEyeOverlayRects(overlay);
-  }, [showBoxes, connected, overlay.matchRoi, overlay.matchAt, overlay.matchScore, overlay.threshold, overlay.blinking]);
+  }, [eyeInfo, connected, overlay.matchRoi, overlay.matchAt, overlay.matchScore, overlay.threshold, overlay.blinking]);
   if (logOnly) {
     const dotTone = connected ? 'ok' : video.status === 'connecting' ? 'busy' : video.status === 'error' ? 'bad' : '';
     const resText = connected && video.sourceWidth && video.sourceHeight ? ` · ${video.sourceWidth}×${video.sourceHeight}` : '';
@@ -605,8 +606,8 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
                 type="button"
                 className={'stage-eye' + (eyeInfo ? ' on' : '')}
                 aria-pressed={eyeInfo}
-                aria-label={eyeInfo ? '隐藏 Adv 与眼睛匹配信息' : '显示 Adv 与眼睛匹配信息'}
-                title={eyeInfo ? '隐藏 Adv 与眼睛匹配信息' : '显示 Adv 与眼睛匹配信息'}
+                aria-label={eyeInfo ? '隐藏眼睛识别信息' : '显示眼睛识别信息'}
+                title={eyeInfo ? '隐藏眼睛识别信息' : '显示眼睛识别信息：ROI 外框、匹配框、分数与 Adv。空闲时按当前页面的 Seed 配置预览'}
                 data-testid="mon-eye-info"
                 onClick={() => { saveFlag(EYE_INFO_KEY, !eyeInfo); setUi({ eyeInfo: !eyeInfo }); }}
               >
@@ -622,7 +623,6 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
         {connected ? <span className="dim num">{devices.video.sourceWidth}×{devices.video.sourceHeight}</span> : <span className="dim">画面</span>}
         {stoppedPreserved && <span className="tag gold">已保存停机帧</span>}
         <span className="sp" />
-        <label className="chk" style={{ fontSize: 12 }}><input type="checkbox" checked={showBoxes} onChange={(e) => setUi({ showBoxes: e.target.checked })} />识别框</label>
         <button className="btn ghost xs" title="独立预览窗口" aria-label="独立预览窗口" onClick={onPreview}><I.ext s={13} /></button>
         {collapse}
       </div>

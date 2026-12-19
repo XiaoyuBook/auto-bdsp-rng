@@ -471,16 +471,67 @@ fn pad_log_records_first_written_report_once_per_window() {
             if event == "pad.input" {
                 assert_eq!(ctx["stage"], "hookAccepted");
                 assert_eq!(row["text"], "虚拟手柄已收到映射键");
+                assert_eq!(row["level"], "debug");
             }
             if event == "pad.open" {
                 assert_eq!(ctx["manualState"], "enabled");
                 assert_eq!(ctx["baudRate"], 115_200);
                 assert_eq!(ctx["leaseActive"], false);
+                assert_eq!(row["level"], "debug");
+            }
+            if event == "pad.firstWrite" {
+                assert_eq!(row["level"], "debug");
             }
             (ctx["padGeneration"].as_str().unwrap().to_owned(), event)
         })
         .collect();
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn pad_input_stage_levels_cover_all_known_stages_and_ignore_unknown() {
+    let dir = Temp::new();
+    let mut options = GatewayOptions::new(&dir.0, dir.0.join("scripts"));
+    options.synthetic.enabled = true;
+    let core = CoreGateway::new(options).unwrap();
+    request(
+        &core,
+        "devices.connectEasyCon",
+        json!({"port":VIRTUAL_EASYCON_PORT}),
+    );
+    core.gamepad_opened(1);
+    let stages = [
+        ("hookAccepted", "debug"),
+        ("hookBlockedUi", "info"),
+        ("hookStandby", "info"),
+        ("hookInjected", "debug"),
+        ("hookHeld", "debug"),
+        ("shortcutAccepted", "debug"),
+        ("shortcutPassed", "debug"),
+        ("hookQueueReset", "debug"),
+        ("dispatchStale", "warn"),
+        ("dispatchFenced", "debug"),
+        ("submitAccepted", "debug"),
+        ("submitRejected", "warn"),
+    ];
+    for (stage, _) in stages {
+        core.gamepad_input(1, stage);
+    }
+    core.gamepad_input(1, "unknown-stage");
+    let rows = request(&core, "logs.query", json!({"sources":["easycon"]}));
+    let rows = rows.as_array().unwrap();
+    for (stage, level) in stages {
+        let row = rows
+            .iter()
+            .find(|row| row["context"]["stage"] == stage)
+            .unwrap_or_else(|| panic!("缺少阶段日志 {stage}"));
+        assert_eq!(row["level"], level, "阶段 {stage}");
+    }
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row["context"]["stage"] == "unknown-stage")
+    );
 }
 
 #[test]

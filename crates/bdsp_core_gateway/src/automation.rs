@@ -18,8 +18,8 @@ use bdsp_automation::{
         StoreRoundConfigProvider, delay_bucket_for_species, delay_policy, estimate_delay,
     },
     ports::{
-        AutomationContext, AutomationSink, CaptureWireMode, NamingStatus, RunInfo,
-        SearchSnapshotKind, WorkflowEvent, WorkflowFailure,
+        AutomationContext, AutomationLogLevel, AutomationSink, CaptureWireMode, NamingStatus,
+        RunInfo, SearchSnapshotKind, WorkflowEvent, WorkflowFailure,
     },
     preflight::{
         self, DeviceGeneration, HuntPreflight, PreflightDevices, PreflightRequest, PreflightResult,
@@ -1655,8 +1655,20 @@ impl AutomationSink for CoreGateway {
         self.publish_script_output(alert, message, location, key);
     }
 
-    fn on_log(&self, _phase: Phase, source: &'static str, key: Option<&RoundKey>, text: String) {
-        let mut message = LogMessage::new(wall_ms(), LogLevel::Info, source, text);
+    fn on_log(
+        &self,
+        _phase: Phase,
+        source: &'static str,
+        key: Option<&RoundKey>,
+        level: AutomationLogLevel,
+        text: String,
+    ) {
+        let level = match level {
+            AutomationLogLevel::Debug => LogLevel::Debug,
+            AutomationLogLevel::Info => LogLevel::Info,
+            AutomationLogLevel::Warn => LogLevel::Warn,
+        };
+        let mut message = LogMessage::new(wall_ms(), level, source, text);
         if let Some(key) = key {
             message.run_id = Some(key.run_id.clone());
             message.round = Some(key.round);

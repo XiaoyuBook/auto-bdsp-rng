@@ -21,8 +21,8 @@ use bdsp_actions::{
 };
 use bdsp_automation::{
     ports::{
-        AutomationContext, AutomationSink, NamingResultWire, NamingStatus, VideoClock,
-        WorkflowEvent, WorkflowFailure,
+        AutomationContext, AutomationLogLevel, AutomationSink, NamingResultWire, NamingStatus,
+        VideoClock, WorkflowEvent, WorkflowFailure,
     },
     scripts::FrozenScript,
     tid::{TidRunFrozen, TidRunner},
@@ -146,7 +146,13 @@ struct Lag {
 }
 
 // 记录阶段、事件码、轮次和玩家可见说明，供回放比较失败顺序。
-type ReplayLog = (Phase, &'static str, Option<RoundKey>, String);
+type ReplayLog = (
+    Phase,
+    &'static str,
+    Option<RoundKey>,
+    AutomationLogLevel,
+    String,
+);
 
 struct Events<'a> {
     replay: &'a Replay,
@@ -229,11 +235,18 @@ impl AutomationSink for Events<'_> {
         self.observed.lock().unwrap().push(event);
     }
 
-    fn on_log(&self, phase: Phase, source: &'static str, key: Option<&RoundKey>, text: String) {
+    fn on_log(
+        &self,
+        phase: Phase,
+        source: &'static str,
+        key: Option<&RoundKey>,
+        level: AutomationLogLevel,
+        text: String,
+    ) {
         self.logs
             .lock()
             .unwrap()
-            .push((phase, source, key.cloned(), text));
+            .push((phase, source, key.cloned(), level, text));
     }
 
     fn on_script_output(
@@ -293,7 +306,7 @@ fn freeze(
 struct ResultWire {
     report: Arc<StopReport>,
     events: Vec<WorkflowEvent>,
-    logs: Vec<(Phase, &'static str, Option<RoundKey>, String)>,
+    logs: Vec<ReplayLog>,
     zoom_at_capture: Vec<usize>,
     seed_runs: usize,
     reads_after_search: usize,
@@ -549,7 +562,7 @@ fn cancellation_or_video_change_during_takeover_has_no_keepalive_warning() {
             !result
                 .logs
                 .iter()
-                .any(|(_, _, _, text)| text.contains("保活"))
+                .any(|(_, _, _, _, text)| text.contains("保活"))
         );
         assert!(!result.events.iter().any(|event| {
             matches!(event, WorkflowEvent::TimelineAppended { item }
@@ -630,13 +643,20 @@ fn assert_keepalive_warning(result: &ResultWire, prefix: &str, reason: &str) {
     let log = result
         .logs
         .iter()
-        .filter(|(phase, source, key, text)| {
+        .filter(|(phase, source, key, _level, text)| {
             *phase == Phase::Capture
                 && *source == "tid"
                 && key.as_ref() == Some(&result.report.key)
                 && matches_warning(text)
         })
         .count();
+    assert!(result.logs.iter().any(|(phase, source, key, level, text)| {
+        *phase == Phase::Capture
+            && *source == "tid"
+            && key.as_ref() == Some(&result.report.key)
+            && *level == AutomationLogLevel::Warn
+            && matches_warning(text)
+    }));
     assert_eq!(
         (timeline, log),
         (1, 1),

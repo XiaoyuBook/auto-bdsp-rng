@@ -184,7 +184,14 @@ pub trait AutomationSink: Send + Sync {
     fn on_seed_captured(&self, _seed: SeedPair64, _kind: TaskKind) {}
     /// 上报自动测种或校正期间的实时眼睛识别状态；传 `None` 表示当前采集阶段已结束、清除识别框。
     fn on_blink_sample(&self, _video_gen: u64, _sample: Option<BlinkSample>) {}
-    fn on_log(&self, phase: Phase, source: &'static str, key: Option<&RoundKey>, text: String);
+    fn on_log(
+        &self,
+        phase: Phase,
+        source: &'static str,
+        key: Option<&RoundKey>,
+        level: AutomationLogLevel,
+        text: String,
+    );
     /// 转发脚本输出及原始位置。自动化调用附带对应轮次。
     fn on_script_output(
         &self,
@@ -194,6 +201,14 @@ pub trait AutomationSink: Send + Sync {
         _key: Option<&RoundKey>,
     ) {
     }
+}
+
+/// 自动流程日志等级。网关在边界映射为结构化日志等级。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AutomationLogLevel {
+    Debug,
+    Info,
+    Warn,
 }
 
 /// 保证任意退出路径（成功、失败、取消、提前返回）均清除测种/校正阶段的实时眼睛识别框。
@@ -656,7 +671,13 @@ impl AutomationContext<'_> {
         error: &VideoError,
     ) -> (String, ControllerNeutral) {
         let mut detail = video_fault_detail(error);
-        self.sink.on_log(phase, "video", key, detail.clone());
+        self.sink.on_log(
+            phase,
+            "video",
+            key,
+            AutomationLogLevel::Warn,
+            detail.clone(),
+        );
         let token = self.permit.cancel_token();
         let operation = || -> Result<_, ControllerError> {
             // SPEC-LOCK / SPEC-06: 保持运行槽独占，HOME 只允许发给运行绑定的控制器，禁止对重连后的控制器发键。
@@ -725,7 +746,13 @@ impl AutomationContext<'_> {
             }
         };
         if let Some(warning) = warning {
-            self.sink.on_log(phase, "video", key, warning.clone());
+            self.sink.on_log(
+                phase,
+                "video",
+                key,
+                AutomationLogLevel::Warn,
+                warning.clone(),
+            );
             detail.push('\n');
             detail.push_str(&warning);
         }

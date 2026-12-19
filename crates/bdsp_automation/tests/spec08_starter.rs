@@ -99,7 +99,15 @@ fn zoom_recovery_failure_stops_before_starter_dialogue() {
     struct Sink;
     impl AutomationSink for Sink {
         fn on_event(&self, _: WorkflowEvent) {}
-        fn on_log(&self, _: Phase, _: &'static str, _: Option<&RoundKey>, _: String) {}
+        fn on_log(
+            &self,
+            _: Phase,
+            _: &'static str,
+            _: Option<&RoundKey>,
+            _: bdsp_automation::ports::AutomationLogLevel,
+            _: String,
+        ) {
+        }
     }
 
     let controller = ControllerPort::new();

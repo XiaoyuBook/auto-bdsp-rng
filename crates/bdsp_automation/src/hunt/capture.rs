@@ -176,6 +176,7 @@ impl HuntRound<'_, '_, '_> {
                 self.phase,
                 "hunt",
                 Some(self.key),
+                crate::ports::AutomationLogLevel::Debug,
                 format!("眨眼采集跳帧 {skipped_frames}，环溢出 {ring_overflows}"),
             ),
             BlinkEvent::Progress(progress) => {

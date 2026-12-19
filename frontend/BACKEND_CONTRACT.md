@@ -16,6 +16,7 @@ interface Backend {
 - 桌面将条件组应用于原生定点行，保留命中的所有组。自动定点最多展示 20 万条，展示外的候选仍参与锁定。`search.snapshot` 的 `rawCount` 为完整窗口命中的原始行数，`reachableCount` 为发布前按最新时钟、已错过帧及换队首能力筛选后的可达数。启用同步时按来源、PID 和 EC 去重。同批顺延更新行状态与锁定，沿用原 `snapshotId`。每轮冻结 delay，唯一反查匹配为星闪或方闪时结束整个任务。反查保护保留当前游戏画面，并将该候选附在停机记录上。
 - 自动 TID 使用原生 64 次眨眼测种，按六位 Display TID 匹配最早的 Adv。取名在 `targetAdv − delay` 触发，错过后记录原因并执行所选循环策略。搜索范围最高 1,000,000,000 帧。取名后结果为 `done`，保留现场供玩家人工核对（SPEC-22、SPEC-24）。
 - 窗口重载会恢复当前任务和最近轮次。记录与日志缓存在桌面会话内，可按运行和轮次查询并导出日志。
+- `logs.settings {}` 返回 `autoSave` 和日志目录。首次运行或缺少 `logs.json` 时 `autoSave` 默认为 `true`，会话日志按 JSONL 保存全部 `debug`、`info`、`warn`、`error` 等级及 context。玩家显式保存 `false` 后保持关闭，设置文件损坏或读取失败时保持关闭并返回 `error`，不会覆盖原文件。
 
 - `static.generate` 返回 `jobId`，扫描范围包含首尾，因此 `extraAdv = 0` 仍扫描一帧。Offset 只作用于 RNG 起点。公共 `filter` 使用 AND，额外 `groups` 非空时还需命中至少一组。
 - `static.progress` 在终态发出 `done`，可用 `error` 或 `cancelled` 区分失败和主动取消。`static.page` 对完成任务进行全量排序、分页与前缀定位。结果上限为 500 万条，超过上限会返回失败终态。
@@ -161,6 +162,7 @@ Adv 轴按开始等待、触发、目标三处读数定位。若两段都非空�
 - `scripts.run` 需要连接伊机控并取得脚本专用控制权。编辑器启动时编译脚本及引用的资源，实际执行到搜图或 OCR 表达式时才读取画面。跳过该分支不会读帧。执行时缺帧会在对应行报错并释放控制权。自动任务按启用槽静态检查主脚本及 `IMPORT` 引用的标签，含条件分支。引用方法 107 且无 OCR 引擎时，在对应槽的 `why` 中给出标签名。必需槽报 `missing` 并拒绝启动。现场起步的 `seed` 或 `tidSeed` 报 `warn`，只从运行副本移除重开脚本。未引用的标签不影响预检。这与取名后的人工核对相互独立。
 - 桌面编辑器使用同一套 Rust 解释器。含搜图、OCR 或扩展语法的脚本也通过 `script.state` 报告 `canPause: true`。前端按回执显示暂停入口。暂停后手柄归中，脚本保留租约、执行位置、调用栈、循环进度和剩余等待。停止时先结算已交给串口的写入，再按实际状态归中。恢复过程中收到停止时，`scripts.resume` 返回 `ok: false`，不再发下一键。编辑后无法恢复当前位置时，`scripts.resume` 返回原因并保持暂停。
 - 录制由 `scripts.record` 管理。后端独占检查 `input_locked()` 覆盖自动任务预留期间没有动作租约的间隙，禁止开始或恢复录制，既有录制仍可暂停或结束。`script.recorded` 推送实际发送的手动输入与等待。
+- 日志条目的 `level` 为 `debug`、`info`、`warn` 或 `error`。实时日志可按等级筛选，落盘保留全部等级。自动流程的跳帧和环溢出诊断、虚拟手柄观察类事件使用 `debug`，流程告警、输入丢弃和视频故障使用 `warn`，其余普通运行信息使用 `info`。
 - `capture.start` 使用已保存的识别配置。Seed 捕获需观测 40 次，小卡比兽测种需 64 次。`capture.correct` 使用输入 Seed 校正当前 Adv，手动范围固定为 0～1,000,000 帧，通常需观测 7 次，1 PK NPC 模式需 20 次。通过 `capture.progress` 报告进度，通过 `capture.result` 报告结果或停止原因。每次手动采集或试测都独立推送零进度和终态，保活失败逐次告警。重连时只恢复当前进度或最后一次终态，最近成功 Seed 和手动走表锚点独立保留。
 - `capture.stop { test }` 只停止同类采集，`true` 为试测，`false` 为手动，旧调用 `{}` 停止当前采集。配置编辑器需先保存，再发送 `test: true` 的 `capture.start` 或 `capture.correct`。`capture.state` 和 `capture.lastSuccessfulSeed` 提供 `{ seed0, seed1, source }` 供过场试测及手动校正回填。`accepted` 继续表示手动走表锚点。`capture.warning` 上报保活告警（SPEC-15、SPEC-18、SPEC-25）。
 - `ocr.regions` 返回现有区域，未设置且没有默认位置的区域以零尺寸表示。`ocr.setRegion` 与 `ocr.test` 应传入画布显示的 `frameId` 和 `sourceId`。OCR 结果来自对应的原始像素裁剪，视频源变更时要刷新区域和测试结果。`regions-v1.json`、区域及矩形都要求命名字段。除退役的 `displayTid` 外，版本、结构或坐标错误会阻止覆盖原件。

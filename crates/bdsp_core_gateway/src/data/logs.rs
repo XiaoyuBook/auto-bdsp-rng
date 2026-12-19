@@ -140,7 +140,10 @@ impl SessionLog {
                 Ok(prefs) => (prefs, None),
                 Err(err) => (LogPreference::default(), Some(err.to_string())),
             },
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (LogPreference::default(), None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // 缺少玩家设置时默认保存完整会话日志，显式 false 仍由 logs.json 覆盖。
+                (LogPreference { auto_save: true }, None)
+            }
             Err(err) => (LogPreference::default(), Some(err.to_string())),
         };
         Self {
@@ -513,6 +516,8 @@ mod tests {
 
         for (number, ts) in [(108, 100), (109, 100), (110, 50)] {
             let core = CoreGateway::new(crate::GatewayOptions::new(root, root)).unwrap();
+            core.request("logs.saveSettings", json!({"autoSave": false}))
+                .unwrap();
             core.request("logs.saveSettings", json!({"autoSave": true}))
                 .unwrap();
             let entry = core
@@ -784,6 +789,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let core = CoreGateway::new(crate::GatewayOptions::new(root, root)).unwrap();
+        core.request("logs.saveSettings", json!({"autoSave": false}))
+            .unwrap();
         core.request("logs.saveSettings", json!({"autoSave": true}))
             .unwrap();
         let first = core
@@ -833,6 +840,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             let core = CoreGateway::new(crate::GatewayOptions::new(root, root)).unwrap();
+            core.request("logs.saveSettings", json!({"autoSave": false}))
+                .unwrap();
             core.request("logs.saveSettings", json!({"autoSave": true}))
                 .unwrap();
             let first = core
@@ -891,6 +900,8 @@ mod tests {
                 fs::write(segment(root, id), b"other").unwrap();
             }
             let core = CoreGateway::new(crate::GatewayOptions::new(root, root)).unwrap();
+            core.request("logs.saveSettings", json!({"autoSave": false}))
+                .unwrap();
             core.request("logs.saveSettings", json!({"autoSave": true}))
                 .unwrap();
             let previous = {
@@ -929,6 +940,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let core = CoreGateway::new(crate::GatewayOptions::new(root, root)).unwrap();
+        core.request("logs.saveSettings", json!({"autoSave": false}))
+            .unwrap();
         core.request("logs.saveSettings", json!({"autoSave": true}))
             .unwrap();
         // 排空后观察线程已经退出，只能靠本次 flush_logs 写出换段时新产生的告警。
@@ -972,6 +985,8 @@ mod tests {
             .open(segment(root, 1))
             .unwrap();
         let core = CoreGateway::new(crate::GatewayOptions::new(root, root)).unwrap();
+        core.request("logs.saveSettings", json!({"autoSave": false}))
+            .unwrap();
         core.request("logs.saveSettings", json!({"autoSave": true}))
             .unwrap();
         let first = core
@@ -1013,7 +1028,7 @@ mod tests {
         let mut core = open();
         assert_eq!(
             core.request("logs.settings", json!({})).unwrap()["autoSave"],
-            false
+            true
         );
         assert!(!path.exists());
 
@@ -1031,6 +1046,54 @@ mod tests {
             core = open();
             assert_eq!(core.request("logs.settings", json!({})).unwrap(), saved);
         }
+    }
+
+    #[test]
+    fn missing_log_settings_enable_default_jsonl_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreGateway::new(crate::GatewayOptions::new(dir.path(), dir.path())).unwrap();
+        let entry = core
+            .logs
+            .publish(LogMessage::new(1, LogLevel::Debug, "app", "默认落盘"))
+            .entry;
+        core.flush_logs().unwrap();
+        let path = segment(dir.path(), 1);
+        let bytes = fs::read(path).unwrap();
+        assert!(
+            bytes
+                .windows(saved_line(&entry).len())
+                .any(|window| window == saved_line(&entry))
+        );
+    }
+
+    #[test]
+    fn explicit_false_log_settings_disable_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreGateway::new(crate::GatewayOptions::new(dir.path(), dir.path())).unwrap();
+        core.request("logs.saveSettings", json!({"autoSave": false}))
+            .unwrap();
+        core.logs
+            .publish(LogMessage::new(1, LogLevel::Info, "app", "关闭落盘"));
+        core.flush_logs().unwrap();
+        assert!(!dir.path().join("logs").exists());
+    }
+
+    #[test]
+    fn corrupt_log_settings_keep_bytes_and_disable_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.json");
+        let original = b"{\"autoSave\":";
+        fs::write(&path, original).unwrap();
+        let core = CoreGateway::new(crate::GatewayOptions::new(dir.path(), dir.path())).unwrap();
+        assert_eq!(
+            core.request("logs.settings", json!({})).unwrap()["autoSave"],
+            false
+        );
+        core.logs
+            .publish(LogMessage::new(1, LogLevel::Info, "app", "损坏设置"));
+        core.flush_logs().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(!dir.path().join("logs").exists());
     }
 
     #[test]
@@ -1202,6 +1265,8 @@ mod tests {
         const BATCH: usize = 1_000;
         let dir = tempfile::tempdir().unwrap();
         let core = CoreGateway::new(crate::GatewayOptions::new(dir.path(), dir.path())).unwrap();
+        core.request("logs.saveSettings", json!({"autoSave": false}))
+            .unwrap();
         core.request("logs.saveSettings", json!({"autoSave": true}))
             .unwrap();
         let message = bench_message();

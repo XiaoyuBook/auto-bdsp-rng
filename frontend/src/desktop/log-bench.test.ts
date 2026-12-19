@@ -16,8 +16,9 @@ function originalAppend(logs: LogEntry[], next: LogEntry) {
   return [...(logs.length >= 10_000 ? logs.slice(-9_999) : logs), next];
 }
 
+// 参考模型：实时面板不显示调试日志，其余按来源取最近 300 条。
 function originalShown(logs: LogEntry[], src: 'all' | LogSource) {
-  return (src === 'all' ? logs : logs.filter(l => l.source === src)).slice(-300);
+  return logs.filter(l => l.level !== 'debug' && (src === 'all' || l.source === src)).slice(-300);
 }
 
 function listen() {

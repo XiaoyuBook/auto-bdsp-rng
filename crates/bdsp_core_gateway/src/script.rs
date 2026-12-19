@@ -895,6 +895,7 @@ impl CoreGateway {
             generation,
             output.connection_generation,
             "pad.open",
+            LogLevel::Debug,
             "虚拟手柄已打开",
         );
         entry.context.extend([
@@ -907,19 +908,19 @@ impl CoreGateway {
 
     /// 将分发线程汇总的映射键处理结果写入所属浮窗的日志。阶段只含处理结果，不含键值。
     pub fn gamepad_input(&self, generation: u64, stage: &'static str) {
-        let summary = match stage {
-            "hookAccepted" => "虚拟手柄已收到映射键",
-            "hookBlockedUi" => "虚拟手柄映射键被当前菜单或对话框暂停",
-            "hookStandby" => "虚拟手柄收到映射键时键盘控制未启用",
-            "hookInjected" => "虚拟手柄已透传软件注入的映射键",
-            "hookHeld" => "虚拟手柄正在等先前按住的映射键松开",
-            "shortcutAccepted" => "虚拟手柄已接收关闭快捷键",
-            "shortcutPassed" => "虚拟手柄已透传关闭快捷键",
-            "hookQueueReset" => "虚拟手柄输入队列正在归中",
-            "dispatchStale" => "虚拟手柄映射键在分发前已超时，已请求归中",
-            "dispatchFenced" => "虚拟手柄映射键因输入状态切换而取消",
-            "submitAccepted" => "虚拟手柄映射输入已进入串口队列",
-            "submitRejected" => "虚拟手柄映射输入未获串口队列接收",
+        let (summary, level) = match stage {
+            "hookAccepted" => ("虚拟手柄已收到映射键", LogLevel::Debug),
+            "hookBlockedUi" => ("虚拟手柄映射键被当前菜单或对话框暂停", LogLevel::Info),
+            "hookStandby" => ("虚拟手柄收到映射键时键盘控制未启用", LogLevel::Info),
+            "hookInjected" => ("虚拟手柄已透传软件注入的映射键", LogLevel::Debug),
+            "hookHeld" => ("虚拟手柄正在等先前按住的映射键松开", LogLevel::Debug),
+            "shortcutAccepted" => ("虚拟手柄已接收关闭快捷键", LogLevel::Debug),
+            "shortcutPassed" => ("虚拟手柄已透传关闭快捷键", LogLevel::Debug),
+            "hookQueueReset" => ("虚拟手柄输入队列正在归中", LogLevel::Debug),
+            "dispatchStale" => ("虚拟手柄映射键在分发前已超时，已请求归中", LogLevel::Warn),
+            "dispatchFenced" => ("虚拟手柄映射键因输入状态切换而取消", LogLevel::Debug),
+            "submitAccepted" => ("虚拟手柄映射输入已进入串口队列", LogLevel::Debug),
+            "submitRejected" => ("虚拟手柄映射输入未获串口队列接收", LogLevel::Warn),
             _ => return,
         };
         let session = self.script.0.lock().unwrap();
@@ -928,6 +929,7 @@ impl CoreGateway {
                 generation,
                 self.controller.output().connection_generation,
                 "pad.input",
+                level,
                 summary,
             );
             entry.context.insert("stage".into(), json!(stage));
@@ -948,6 +950,7 @@ impl CoreGateway {
                 generation,
                 self.controller.output().connection_generation,
                 "pad.hook",
+                LogLevel::Debug,
                 "虚拟手柄原生键盘回调观察",
             );
             entry.context.extend([
@@ -977,6 +980,7 @@ impl CoreGateway {
             generation,
             self.controller.output().connection_generation,
             "pad.dom",
+            LogLevel::Debug,
             "虚拟手柄 WebView 键盘消息计数",
         );
         entry.context.extend([
@@ -1116,6 +1120,7 @@ impl CoreGateway {
                     session.pad_generation,
                     tap.edge.connection_generation,
                     "pad.firstWrite",
+                    LogLevel::Debug,
                     "虚拟手柄首个非中立手动报告已写入串口",
                 ));
             }
@@ -1190,8 +1195,14 @@ impl CoreGateway {
     }
 }
 
-fn pad_log(generation: u64, connection: u64, event: &str, summary: &str) -> LogMessage {
-    let mut entry = LogMessage::new(crate::wall_ms(), LogLevel::Info, "easycon", summary);
+fn pad_log(
+    generation: u64,
+    connection: u64,
+    event: &str,
+    level: LogLevel,
+    summary: &str,
+) -> LogMessage {
+    let mut entry = LogMessage::new(crate::wall_ms(), level, "easycon", summary);
     entry.context.extend([
         ("event".into(), json!(event)),
         ("padGeneration".into(), json!(generation.to_string())),
