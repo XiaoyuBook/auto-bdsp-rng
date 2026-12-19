@@ -574,6 +574,12 @@ pub fn connected_components(
 
 /// 按文件头自动解码 PNG/JPEG/BMP，返回紧密 RGBA 像素。其他格式和坏数据返回 `Codec`。
 pub fn decode_image(bytes: &[u8]) -> Result<RgbaImage, PixelError> {
+    decode_image_with_alpha(bytes).map(|(image, _)| image)
+}
+
+/// 解码一次，同时给出原文件是否自带透明通道（PNG 的 RGBA、灰度透明或调色板透明为真，JPEG 与无透明的 BMP 为假）。
+/// 需要按透明通道校验的调用方用它代替先 [`image_has_alpha`] 再 [`decode_image`] 的两次解码。
+pub fn decode_image_with_alpha(bytes: &[u8]) -> Result<(RgbaImage, bool), PixelError> {
     let error = |message: String| PixelError::Codec(message);
     match image::guess_format(bytes).map_err(|err| error(err.to_string()))? {
         image::ImageFormat::Jpeg => {
@@ -592,16 +598,27 @@ pub fn decode_image(bytes: &[u8]) -> Result<RgbaImage, PixelError> {
             if data.len() == image_len(width, height, 1)? {
                 data = data.into_iter().flat_map(|v| [v, v, v, 255]).collect();
             }
-            RgbaImage::new(width, height, data)
+            Ok((RgbaImage::new(width, height, data)?, false))
         }
         format @ (image::ImageFormat::Png | image::ImageFormat::Bmp) => {
             let img = image::load_from_memory_with_format(bytes, format)
-                .map_err(|err| error(err.to_string()))?
-                .into_rgba8();
-            RgbaImage::new(img.width(), img.height(), img.into_raw())
+                .map_err(|err| error(err.to_string()))?;
+            let alpha = img.color().has_alpha();
+            let img = img.into_rgba8();
+            Ok((
+                RgbaImage::new(img.width(), img.height(), img.into_raw())?,
+                alpha,
+            ))
         }
         _ => Err(error("仅支持 PNG、JPEG 或 BMP".into())),
     }
+}
+
+/// 编码后的图像是否自带透明通道（PNG 的 RGBA、灰度透明或调色板透明）。JPEG 与无透明的 BMP 为假。
+/// 无法识别的数据返回 `Codec`。
+pub fn image_has_alpha(bytes: &[u8]) -> Result<bool, PixelError> {
+    // 完整解码：截断或损坏的 JPEG 也报 `Codec`，不只看文件头。
+    decode_image_with_alpha(bytes).map(|(_, alpha)| alpha)
 }
 
 /// 将 RGBA 图像无损编码成 PNG，保留透明度。编码失败返回 `Codec`。

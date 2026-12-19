@@ -1,6 +1,6 @@
 # BDSP 业务网关
 
-`CoreGateway` 组装视频、伊机控、配置、测种与 OCR、脚本、自动流程、账本、表格及通知。宿主管理窗口、权限、全局键盘和更新。
+`CoreGateway` 组装视频、伊机控、配置、测种与 OCR、脚本、自动流程、账本、表格及通知，并接入火红叶绿的方案与 2.0 脚本运行。宿主管理窗口、权限、全局键盘和更新。
 
 ## 宿主接入
 
@@ -13,7 +13,7 @@
 - `GatewayOptions.live_preview` 默认关闭，直连事件消费者可读最近四张公告原图。Tauri 开启此选项，帧键与公告时刻负责去重和 125 ms 节流，通知只带元数据。实时监看和独窗交付 JPEG 时无需登记原图。
 - 宿主调用 `begin_frame_edit` 和 `end_frame_edit` 管理各窗会话。`confirm_frame_edit` 在等待编码前按请求号确认保留清单，`retain_live_frame` 在交付前复核会话及请求号。每窗稳态最多三张，按钮在途期间可另持旧帧。超过六张时保护本次送出帧并淘汰其余最小帧号。换代、硬故障扫描、窗口销毁或排空清理相应引用。眼睛单槽由 `devices.captureSnapshot`、`devices.releaseSnapshot` 管理，详见[视频和坐标](../../frontend/BACKEND_CONTRACT.md#4-视频和坐标框选精度依赖此约定)。
 - `controller_port()` 提供共享手柄。宿主和页面使用 `next_manual_edge()` 分配同一手动输入序号。`GatewayHostPorts::takeover()` 将宿主键盘切至待机，网关结束录制。
-- `emergency_stop()` 请求停止当前自动化，`gamepad_opened(generation)` 与 `gamepad_closed(generation)` 绑定浮窗的录制生命周期。`shutdown_drain()` 在 5 秒真实单调时间内关闭准入、取消任务、核对归中回执、刷新日志并停止采集。失败返回 `DRAIN_FAILED`。用户再次关窗时，宿主可在资源已经释放后调用 `confirm_shutdown_exit()`，期间仅重试可恢复的日志写盘。
+- `emergency_stop()` 请求停止当前自动化和此刻登记的火红叶绿运行，`gamepad_opened(generation)` 与 `gamepad_closed(generation)` 绑定浮窗的录制生命周期。`shutdown_drain()` 在 5 秒真实单调时间内关闭准入、取消任务、核对归中回执、刷新日志并停止采集。失败返回 `DRAIN_FAILED`。用户再次关窗时，宿主可在资源已经释放后调用 `confirm_shutdown_exit()`，期间仅重试可恢复的日志写盘。
 
 ## 兼容行为
 
@@ -35,6 +35,20 @@
 - 采集硬故障以 `run.stopped.report.detail` 传递精确原因，配置的 Toast 与 QQ 通知复用该原因。准备阶段停止时 `report.round` 为 0。
 - `ocr.calibrateShiny` 返回 `suggestedThresholdSec`，等于实测间隔乘以 `1.2`，单位为秒。QQ 绑定状态含 `status`、`generation`、`remainingSeconds`，监听期间提供 `code`、`expiresAt`。
 - OCR 检查入口把调用方取消 token 透传到图像识别，识别期间停止请求不会写入过期结果。
+
+## 火红叶绿
+
+- `frlg.options` 返回版本、性格、闪光筛选（`shinyFilters`：不限、星形、方形、星形或方形）、各物种特性与中文名、需要捕捉准备的定点目标、定点目标、野生地点与中文名称。
+- `frlg.settings` 和 `frlg.saveSettings` 读写配置目录下的 `frlg/settings.json`，上限 64 KB。`packageDir`、`request`、`options`、`entry`、`supervision` 按字段解析；保存只改请求里出现的字段，`request`、`options` 再按子字段并入原值后整体校验，未提交的子字段保持原值。`entry` 只收文字，嵌套对象（如 `reverseExpansion`）只按字段名写；范围检查与规划、生成共用（`PlanRequest::validate_basic`、`RunOptions::validate`，例如 SID 0–65535、个体值各 6 项，版本、方法与各项筛选只收原版文字，已填写的指定 Seed 与帧数也检查，队伍空位不论是否开启道具乱数都须在 1–5），日版御三家开关不能开启。界面提交的未知字段（含 `reverseExpansion` 等嵌套对象里的）一律拒绝；原件中的其他字段，包括新版本写在 `request`、`options` 及其嵌套对象里的字段，读取时不参与校验并原样保留。还没有搜索条件时局部保存以界面缺省的最小帧 3000 为底。`frlg.plan`、`frlg.eligibility`、`frlg.run` 同样拒绝未知键、`{"timeline": null}` 式枚举和按位置写的对象（`INVALID_PAYLOAD`）；规划另外检查特性名属于该物种，直接指定的野生方案须是该地点该方式真实出现的物种。写进脚本的整数须在 ±2147483647 以内、文字不能含换行等控制字符，`frlg.eligibility` 与 `frlg.run` 结论一致。原件损坏、有重复字段或已知字段无效时，读取和保存都返回 `CONFIG_INVALID`；请求无效返回 `INVALID_PAYLOAD`；两种情况原件都不变。写入串行进行，写独立临时文件后原子替换。
+- `frlg.plan` 接收 `request`（字段同原版 `AutoSearchRequest`，驼峰命名），返回原版 `to_dict()` 结构，另附 `seedMode`、方案编号 `planId` 和 `runSupport`（路线能否运行及原因、麻痹与点到为止是否有效、道具乱数是否有效）。新的搜索开始时取消旧的，`frlg.cancelPlan` 取消正在进行的搜索。自动选中的启动设置没有对应的 Seed 模式时返回 `SEED_MODE_UNSUPPORTED`，并说明改为手选模式。其他错误码为 `INVALID_REQUEST`、`NO_MATCHING_TARGET`、`NO_REACHABLE_PLAN`、`WORK_LIMIT` 或 `CANCELLED`。
+- `frlg.package` 与 `frlg.run` 共用一套脚本包检查：入口与库齐全、主脚本与库共 33 个文件、入口参数各出现一次、入口引用的标签都存在、模板可读且不大于范围、方法 14 的模板带透明通道；两个入口分别以野生与定点可抓捕的样例方案、开启预校准，走一遍本应用的全部补丁（预校准、目标出闪证据、能力页出闪处理、闪光策略），锚点缺失即不可用，补丁后的野生工程须能编译（标签检查也基于它）。标签按运行时的同一判定（`check_label_executable`）检查：方法在伊机控 1.6.4a 编号与兼容模式下须有算子（方法 6–9、13 没有），实际读取的区域在 1920×1080 内（方法 107 按目标矩形，且不大于搜索范围）；运行时遇到同样的组合报 `LABEL_INVALID`。结果附脚本指纹和已核对的版本，未登记的指纹只给警告。
+- `frlg.eligibility` 接收与 `frlg.run` 相同的参数（不含 `supervision`），返回 `canRun`、`reason` 与失败时的 `code`：脚本包、入口、路线和所选脚本包对该方案的运行资格：开启预校准时读取 `frlg/precalibration.json`（损坏为 `PRECALIBRATION_INVALID`），再按启动完全相同的步骤在内存里生成工程（脚本自己的搜索下界、全部补丁锚点）并编译补丁后的工程，失败为 `PROJECT_FAILED`。与启动的首键前检查是同一判定，不写盘。页面把它与路线支持分开显示。
+- `frlg.run` 与 `frlg.eligibility` 传回 `planId` 时沿用该方案，请求与搜索时不同返回 `PLAN_STALE`，编号失效返回 `PLAN_EXPIRED`；不带 `planId` 时只接受直接指定 Seed 与帧数（`directMode`），否则返回 `INVALID_REQUEST`，不在这里跑不可取消的完整搜索。首键前依次检查脚本包、方案能否运行（日版只开放搜索，`ROUTE_UNSUPPORTED`）、脚本自己的搜索下界（目标帧低于下界时 `PROJECT_FAILED`）和视频（当前代有 1920×1080 画面，否则 `VIDEO_UNAVAILABLE`）。对目标无效的选项在生成前清掉。
+- 准备阶段：检查通过（伊机控已连接、视频当前代有 1920×1080 画面）后才占住交互工具槽、交出手动输入，并按当前连接代预留控制器，再登记本次运行的编号、取消标志、视频代和控制器连接代，直到交给工作线程为止。准备期间编辑器脚本、录制、测种与 OCR 被工具槽挡住，手动串口被预留封住，`app.activity` 显示「火红叶绿准备中」（`kind: script`，`stage: preparing`，前端据此锁住游戏切换），宿主的 Esc 因此可紧停。`scripts.stop`、宿主紧停、断开或重连伊机控、关窗排空都会取消本次运行；交接时在停止命令共用的锁内先复核同一次请求，复核通过才从预留取得动作租约：已停止返回 `STOPPED`，伊机控换代返回 `CONTROLLER_LOST`，视频断开或换代返回 `VIDEO_UNAVAILABLE`，都不写串口。已有脚本在运行或准备时返回 `SCRIPT_BUSY`。工程目录在 `frlg/runs/` 下独占创建，未启动即删除，成功启动后才清理到最近 3 个，正在运行的这一个始终保留（系统时间回拨时它的名字可能最小）。
+- 运行在脚本槽里，运行态、停止和 `PRINT` 输出与编辑器脚本相同，但不能暂停（`canPause` 为假，`scripts.pause` 返回 `NOT_PAUSABLE`）。`emergency_stop()` 也会取消此刻登记的火红叶绿运行（准备中或运行中），之后的新运行不受影响。标签按伊机控 1.6.4a 的编号求值，方法 14 为透明遮罩的归一化平方差。每次调度最多执行 512 条字节码，等待剩余 16 ms 以内改用高精度线程休眠。每次发键前、每轮调度和认定正常结束前都复核取消、控制器、阶段故障与视频（请求时那一代仍有 1920×1080 画面）；`OCR` 与识图标签前后也过同一关卡：已停止时立即中断同一批后续指令并按停止收尾，读帧失败、同一视频代改成别的分辨率时登记视频问题。视频断开、换源或分辨率改变时停止，只留归中，并写一条 `frlg` 警告。阶段故障与视频问题的收尾状态为 `error` 并带原因，结束前不先发布无错的空闲态；松键与摇杆回中不受这道检查拦截，故障收尾不会多出“释放失败”；玩家停止或断开伊机控时不再按收尾时刻补判阶段超时。
+- 运行时提供 `OCR(x, y, w, h, 模型)` 内建函数，按源像素裁剪最新帧并用应用 OCR 识别；没有 OCR 引擎时返回 `OCR NOT SUPPORT`，参数无效返回 `OCR ARGS ERR!`。`supervision` 为真时开启原版的标签故障保护：每条输出先按输出时刻结算当前阶段的期限（等于预算即超时，与原版相同），再处理其中的标记，迟到的 `END`、`PROGRESS` 或新的 `BEGIN` 不能清除已经超时的阶段；登记任何故障（超时或脚本报告失败）后在这条输出处中断，同批后续指令不再执行。故障只在收尾时报告一次。
+- 生成的工程由 `frlg_automation::project::write_project_with` 写出，含归档版的能力页出闪处理与野生闪光策略，见[本库说明](../frlg_automation/README.md#模块)。
+- `options.updatePrecalibration` 为真时，生成前读取 `frlg/precalibration.json`：Seed 值按上下文，帧值按有效帧奇偶方案与神秘礼物（`options.mysteryGiftEnabled`）所在的作用域。脚本自然跑完、没有阶段故障或视频问题、且输出了完整命中标记才保存，结果写一条 `frlg` 日志。只采纳能完整解析的标记，前面带同样前缀的调试或截断行不会占位；同一次运行输出多条不一致的完整标记时不保存并警告。V=2 标记的帧开关须与本次上下文一致。野生和定点（非道具模式）确认配置目标出闪后提前结束也会输出带 `EVIDENCE=TARGET_SHINY` 的证据，目标与帧开关须与本次生成冻结的一致才保存。记录文件有重复字段时读取和更新都拒绝，原件不变；更新只改本上下文的记录，其他记录和扩展字段原样保留。
 
 ## 无硬件验证
 

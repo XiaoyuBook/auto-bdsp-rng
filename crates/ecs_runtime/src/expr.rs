@@ -87,6 +87,9 @@ enum Token {
     Symbol(String),
 }
 
+/// 字符串缺少右引号时的报错原文，PRINT 据此回退为按原文输出。
+pub(crate) const UNTERMINATED: &str = "字符串未结束";
+
 fn quoted(text: &str) -> Result<(String, usize), String> {
     let mut chars = text.char_indices();
     let (_, quote) = chars.next().expect("有起始引号");
@@ -108,7 +111,7 @@ fn quoted(text: &str) -> Result<(String, usize), String> {
             value.push(ch);
         }
     }
-    Err("字符串未结束".into())
+    Err(UNTERMINATED.into())
 }
 
 pub(crate) fn name_char(ch: char) -> bool {
@@ -127,7 +130,8 @@ fn lex(mut text: &str) -> Result<Vec<Token>, String> {
     loop {
         text = text.trim_start();
         let Some(ch) = text.chars().next() else { break };
-        if result.len() >= 512 {
+        // 新版脚本把数千项 Seed 表写成一行数组字面量，上限只防止异常输入。
+        if result.len() >= 1 << 16 {
             return Err("表达式过长".into());
         }
         let (token, end) = if matches!(ch, '\'' | '"') {
@@ -188,7 +192,7 @@ fn lex(mut text: &str) -> Result<Vec<Token>, String> {
             let token = match word.to_ascii_lowercase().as_str() {
                 "true" => Token::Lit(Value::Bool(true)),
                 "false" => Token::Lit(Value::Bool(false)),
-                "and" | "or" | "not" => Token::Symbol(word.to_ascii_lowercase()),
+                "and" | "or" | "not" | "in" => Token::Symbol(word.to_ascii_lowercase()),
                 _ => Token::Name(word.to_owned()),
             };
             (token, end)
@@ -244,56 +248,78 @@ impl Parser {
             Err(format!("缺少 {expected}"))
         }
     }
-    fn list(&mut self, close: &str, depth: usize) -> Result<Vec<Expr>, String> {
+    fn list(&mut self, close: &str, depth: usize) -> Result<(Vec<Expr>, usize), String> {
         let mut values = Vec::new();
+        let mut height = 0;
         if !self.take(close) {
             loop {
-                values.push(self.expression(1, depth + 1)?);
+                let (value, h) = self.expression(1, depth + 1)?;
+                values.push(value);
+                height = height.max(h);
                 if self.take(close) {
                     break;
                 }
                 self.require(",")?;
             }
         }
-        Ok(values)
+        Ok((values, height))
     }
-    fn expression(&mut self, min: u8, depth: usize) -> Result<Expr, String> {
+    /// 返回表达式及其语法树高度。左结合的长运算链与连续下标不经递归即可变高，
+    /// 必须按实际高度限制，编译、求值与析构的递归深度才有上界（FR-25）。
+    fn expression(&mut self, min: u8, depth: usize) -> Result<(Expr, usize), String> {
         if depth > 64 {
             return Err("表达式嵌套过深".into());
         }
-        let mut left = match self.tokens.next().ok_or("缺少表达式")? {
-            Token::Lit(v) => Expr::Value(v),
-            Token::Name(name) if self.take("(") => Expr::Call(name, self.list(")", depth)?),
-            Token::Name(name) if variable(&name) => Expr::Read(name),
+        let grow = |height: usize| {
+            let height = height + 1;
+            if height > MAX_HEIGHT {
+                Err(String::from("表达式嵌套过深"))
+            } else {
+                Ok(height)
+            }
+        };
+        let (mut left, mut height) = match self.tokens.next().ok_or("缺少表达式")? {
+            Token::Lit(v) => (Expr::Value(v), 1),
+            Token::Name(name) if self.take("(") => {
+                let (args, h) = self.list(")", depth)?;
+                (Expr::Call(name, args), grow(h)?)
+            }
+            Token::Name(name) if variable(&name) => (Expr::Read(name), 1),
             Token::Name(name) => return Err(format!("未识别的表达式名称 {name}")),
             Token::Symbol(op) if matches!(op.as_str(), "-" | "+" | "~" | "not") => {
-                Expr::Unary(op, Box::new(self.expression(6, depth + 1)?))
+                let (value, h) = self.expression(6, depth + 1)?;
+                (Expr::Unary(op, Box::new(value)), grow(h)?)
             }
             Token::Symbol(op) if op == "(" => {
                 let expr = self.expression(1, depth + 1)?;
                 self.require(")")?;
                 expr
             }
-            Token::Symbol(op) if op == "[" => Expr::Array(self.list("]", depth)?),
+            Token::Symbol(op) if op == "[" => {
+                let (items, h) = self.list("]", depth)?;
+                (Expr::Array(items), grow(h)?)
+            }
             _ => return Err("缺少表达式值".into()),
         };
         loop {
             if self.take("[") {
-                let low = if self.symbol() == Some(":") {
-                    None
-                } else {
-                    Some(Box::new(self.expression(1, depth + 1)?))
+                let mut part = |parser: &mut Self| -> Result<Option<Box<Expr>>, String> {
+                    if matches!(parser.symbol(), Some(":" | "]")) {
+                        return Ok(None);
+                    }
+                    let (value, h) = parser.expression(1, depth + 1)?;
+                    height = height.max(h);
+                    Ok(Some(Box::new(value)))
                 };
+                let low = part(self)?;
                 if self.take(":") {
-                    let high = if self.symbol() == Some("]") {
-                        None
-                    } else {
-                        Some(Box::new(self.expression(1, depth + 1)?))
-                    };
+                    let high = part(self)?;
                     left = Expr::Slice(Box::new(left), low, high);
                 } else {
-                    left = Expr::Index(Box::new(left), low.expect("非切片含索引"));
+                    let index = low.ok_or("缺少下标")?;
+                    left = Expr::Index(Box::new(left), index);
                 }
+                height = grow(height)?;
                 self.require("]")?;
                 continue;
             }
@@ -301,7 +327,7 @@ impl Parser {
             let precedence = match op {
                 "or" => 1,
                 "and" => 2,
-                "==" | "!=" | "<" | "<=" | ">" | ">=" => 3,
+                "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" => 3,
                 "+" | "-" | "|" | "^" => 4,
                 "*" | "/" | "\\" | "%" | "&" | "<<" | ">>" => 5,
                 _ => break,
@@ -311,29 +337,35 @@ impl Parser {
             }
             let op = op.to_owned();
             self.tokens.next();
-            let right = self.expression(precedence + 1, depth + 1)?;
+            let (right, h) = self.expression(precedence + 1, depth + 1)?;
             left = Expr::Binary(op, Box::new(left), Box::new(right));
+            height = grow(height.max(h))?;
         }
-        Ok(left)
+        Ok((left, height))
     }
 }
+
+/// 语法树最大高度，与记号上限仍为 512 时左结合链可达的高度一致。
+const MAX_HEIGHT: usize = 256;
 
 pub(crate) fn parse(text: &str) -> Result<Expr, String> {
     let mut parser = Parser {
         tokens: lex(text)?.into_iter(),
     };
-    let value = parser.expression(1, 0)?;
+    let (value, _) = parser.expression(1, 0)?;
     if !parser.tokens.as_slice().is_empty() {
         return Err("表达式后有多余内容".into());
     }
     Ok(value)
 }
 
-/// 分隔引号及括号之外的字段，保留每一项的原始内容。
+/// 分隔引号及括号之外的字段，保留每一项的原始内容。没有配对的引号按普通字符处理，
+/// 其后的分隔符仍然生效（如 `PRINT it's & $n`）。
 pub(crate) fn split(text: &str, separator: char) -> Vec<&str> {
     let mut depth = 0i32;
     let mut quote = None;
     let mut escape = false;
+    let mut unclosed = [false; 2];
     let mut start = 0;
     let mut fields = Vec::new();
     for (i, ch) in text.char_indices() {
@@ -349,7 +381,14 @@ pub(crate) fn split(text: &str, separator: char) -> Vec<&str> {
                 fields.push(text[start..i].trim());
                 start = i + ch.len_utf8();
             }
-            None if matches!(ch, '\'' | '"') => quote = Some(ch),
+            None if matches!(ch, '\'' | '"') => {
+                let slot = usize::from(ch == '"');
+                if !unclosed[slot] && ecs_assets::closes(&text[i + 1..], ch) {
+                    quote = Some(ch);
+                } else {
+                    unclosed[slot] = true;
+                }
+            }
             None if matches!(ch, '(' | '[') => depth += 1,
             None if matches!(ch, ')' | ']') => depth -= 1,
             None => {}
@@ -375,6 +414,16 @@ pub(crate) fn unary(op: &str, value: Value) -> Result<Value, String> {
 
 pub(crate) fn binary(op: &str, left: Value, right: Value) -> Result<Value, String> {
     match op {
+        // 成员判断：文本按子串，数组按同类型元素相等。
+        "in" => {
+            return match (&left, &right) {
+                (Value::Text(a), Value::Text(b)) => Ok(Value::Bool(b.contains(a.as_str()))),
+                (_, Value::Array(items)) => Ok(Value::Bool(items.iter().any(|item| {
+                    std::mem::discriminant(item) == std::mem::discriminant(&left) && *item == left
+                }))),
+                _ => Err("IN 需要字符串或同类型数组".into()),
+            };
+        }
         "==" => return Ok(Value::Bool(left == right)),
         "!=" => return Ok(Value::Bool(left != right)),
         "+" => match (&left, &right) {

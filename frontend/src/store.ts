@@ -8,7 +8,7 @@ import type {
 } from './contract/types';
 
 // ───────────────────────── 状态形状 ─────────────────────────
-export type Page = 'hunt' | 'tid' | 'static' | 'capture' | 'iv' | 'script' | 'ocr' | 'label' | 'records';
+export type Page = 'hunt' | 'tid' | 'static' | 'capture' | 'iv' | 'script' | 'ocr' | 'label' | 'records' | 'frlg';
 export interface Nav {
   page: Page;
   /** 页面参数（例如轮次记录要定位的运行/轮次/候选） */
@@ -131,6 +131,8 @@ export interface AppState {
   controllerOutput: ControllerOutput | null;
   updateStatus: UpdateStatus;
   activity: ActivitySnapshot;
+  /** 火红叶绿「生成并运行」的请求已发出、后端尚未登记准备期的那一小段（FR-34）。 */
+  frlgStarting: boolean;
   logSettings?: LogSettings;
   staticProgress: Record<string, Extract<BackendEvent, { type: 'static.progress' }>>;
   nav: Nav;
@@ -163,10 +165,37 @@ export interface AppState {
     record: boolean;
     /** 说明文字显示方式，默认简洁（只在标签旁放说明图标）。 */
     hints: HintMode;
+    /** 当前游戏，侧栏和命令面板只显示它的导航。 */
+    game: 'bdsp' | 'frlg' | 'swsh';
   };
   toasts: Toast[];
   notify: { enabled: boolean; qqEnabled?: boolean };
   keymap: Record<string, string> | null;
+}
+
+const GAME_KEY = 'auto-poke.game';
+/** 上次选择的游戏。读不到或不可用时回到珍钻复刻。 */
+function savedGame(): AppState['ui']['game'] {
+  try {
+    return globalThis.localStorage?.getItem(GAME_KEY) === 'frlg' ? 'frlg' : 'bdsp';
+  } catch {
+    return 'bdsp';
+  }
+}
+
+/** 切换游戏并记住选择，跳到该游戏的第一个页面。 */
+export function switchGame(game: AppState['ui']['game'], firstPage: Page) {
+  try {
+    globalThis.localStorage?.setItem(GAME_KEY, game);
+  } catch {
+    // 无法持久化时仍切换本次会话。
+  }
+  // 眼睛预览与存档弹窗只属于珍钻复刻：离开时撤下选中的 Seed 配置并关闭存档窗。
+  setState((s) => ({
+    eyeSeed: game === 'bdsp' ? s.eyeSeed : null,
+    ui: { ...s.ui, game, popover: null, modal: game !== 'bdsp' && s.ui.modal === 'saves' ? null : s.ui.modal },
+  }));
+  navigate(firstPage);
 }
 
 const initial: AppState = {
@@ -198,6 +227,7 @@ const initial: AppState = {
   controllerOutput: null,
   updateStatus: { phase: 'idle' },
   activity: { busy: false, mode: 'normal', blockers: [] },
+  frlgStarting: false,
   staticProgress: {},
   nav: { page: 'hunt', seq: 0 },
   framing: null,
@@ -210,7 +240,7 @@ const initial: AppState = {
   seedSaved: null,
   eyeSeed: null,
   fixRequest: null,
-  ui: { videoOpen: false, popover: null, modal: null, pad: false, eyeInfo: false, record: false, hints: 'concise' },
+  ui: { videoOpen: false, popover: null, modal: null, pad: false, eyeInfo: false, record: false, hints: 'concise', game: savedGame() },
   toasts: [],
   notify: { enabled: false },
   keymap: null,
@@ -353,6 +383,16 @@ export function controllerOccupied(s: AppState) {
   return (s.task !== null && s.task.status !== 'stopped')
     || ['running', 'paused', 'pausing', 'stopping'].includes(s.script.status)
     || !!s.devices.easycon.busyBy;
+}
+
+/** 火红叶绿正在生成工程或交接（后端准备期，或本窗口刚发出启动请求）。 */
+export function frlgPreparing(s: AppState) {
+  return s.frlgStarting || s.activity.blockers.some((item) => item.kind === 'script' && item.stage === 'preparing');
+}
+
+/** 控制器被占用或火红叶绿正在准备时不能切换游戏，否则会卸载唯一的停止入口（FR-34）。 */
+export function gameSwitchLocked(s: AppState) {
+  return controllerOccupied(s) || frlgPreparing(s);
 }
 
 export function closeVirtualPad() {
@@ -1088,6 +1128,7 @@ export function clearEyeSeed(scope: string) {
  * 预览只用已保存的 ROI、阈值和模板，与正式采集一致（SPEC-15）。
  */
 export function eyePreviewTarget(s: Pick<AppState, 'ui' | 'connected' | 'devices' | 'seedEdit' | 'framing' | 'task' | 'eyeSeed' | 'seedConfigs'>): { configId: string; roi: Rect; threshold: number } | null {
+  if (s.ui.game !== 'bdsp') return null;
   if (!s.ui.eyeInfo || !s.connected || s.devices.video.status !== 'connected') return null;
   if (s.seedEdit || s.framing || s.task?.status === 'running' || !s.eyeSeed) return null;
   const cfg = s.seedConfigs.find((c) => c.id === s.eyeSeed!.id);

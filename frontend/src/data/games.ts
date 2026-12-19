@@ -1,8 +1,8 @@
 /**
  * 游戏注册表：侧栏切换器、导航分组和命令面板共用的唯一来源。
  *
- * 目前只有珍钻复刻可用；规划中的游戏只在切换器里展示，不能切换，也不出现在导航和命令面板中。
- * 后端契约不感知游戏，接入新游戏时再为它补页面与后端命令。
+ * 珍钻复刻与火红·叶绿可用；规划中的游戏只在切换器里展示，不能切换，也不出现在导航和命令面板中。
+ * 当前游戏保存在界面状态 `ui.game`，侧栏和命令面板只显示该游戏的导航。
  */
 import type { Page } from '../store';
 import type { I } from '../ui/icons';
@@ -52,17 +52,34 @@ export const GAMES: readonly Game[] = [
       ] },
     ],
   },
-  { id: 'frlg', name: '火红·叶绿', sub: '宝可梦 火红　叶绿', available: false, nav: [] },
+  {
+    id: 'frlg',
+    name: '火红·叶绿',
+    sub: '宝可梦 火红　叶绿',
+    available: true,
+    nav: [
+      { g: '自动任务', items: [{ p: 'frlg', l: '一键乱数', ic: 'hunt' }] },
+      { g: '通用', items: [{ p: 'script', l: '脚本', ic: 'code' }] },
+    ],
+  },
   { id: 'swsh', name: '剑·盾', sub: '宝可梦 剑　盾', available: false, nav: [] },
 ];
 
-/** 当前游戏。只有一个可用游戏时固定为它，不进 store。 */
+/** 默认游戏（珍钻复刻）。实际的当前游戏见界面状态 `ui.game`。 */
 export const CURRENT_GAME: Game = GAMES[0];
 
+/** 按编号取游戏；未知或不可用的编号回到默认游戏。 */
+export function gameById(id: GameId | undefined): Game {
+  return GAMES.find((game) => game.id === id && game.available) ?? CURRENT_GAME;
+}
+
+/** 页面的导航元数据。先查给定游戏，再查其他可用游戏，便于共用页面（如脚本）沿用同一份标记。 */
 export function findNavMeta(page: Page, game: Game = CURRENT_GAME): NavItem & { group: string } {
-  for (const g of game.nav) {
-    for (const it of g.items) {
-      if (it.p === page) return { group: g.g, ...it };
+  for (const candidate of [game, ...GAMES.filter((other) => other !== game && other.available)]) {
+    for (const g of candidate.nav) {
+      for (const it of g.items) {
+        if (it.p === page) return { group: g.g, ...it };
+      }
     }
   }
   return { group: '工具', p: page, l: '定点数据', ic: 'table', offline: true };

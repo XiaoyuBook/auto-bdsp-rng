@@ -5,6 +5,7 @@ mod capture;
 mod data;
 mod devices;
 mod events;
+mod frlg;
 mod gateway;
 mod labels;
 mod notifications;

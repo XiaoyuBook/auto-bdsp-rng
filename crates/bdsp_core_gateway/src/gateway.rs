@@ -264,6 +264,7 @@ pub struct GatewayInner {
     pub(crate) labels: LabelState,
     pub(crate) capture: CaptureState,
     pub(crate) ocr_state: OcrState,
+    pub(crate) frlg: crate::frlg::FrlgState,
     events: EventHub,
     workers: Mutex<Vec<JoinHandle<()>>>,
     shutdown: Mutex<Option<ShutdownState>>,
@@ -348,6 +349,7 @@ impl CoreGateway {
                 labels: LabelState::default(),
                 capture: CaptureState::default(),
                 ocr_state: OcrState::default(),
+                frlg: crate::frlg::FrlgState::default(),
                 events: EventHub::new()?,
                 workers: Mutex::default(),
                 shutdown: Mutex::default(),
@@ -405,6 +407,7 @@ impl CoreGateway {
             }
             "hunt" | "tid" | "task" => self.request_automation(command, payload),
             "notify" => self.request_notifications(command, payload),
+            "frlg" => self.request_frlg(command, payload),
             "app" if command == "app.activity" => Ok(self.activity()),
             _ => Err(Self::unknown(command)),
         };
@@ -503,9 +506,10 @@ impl CoreGateway {
         }
     }
 
-    /// 请求活动自动化取消。活动运行的归中由其持有的租约负责。
+    /// 请求活动自动化与火红叶绿运行（准备中或运行中）取消。活动运行的归中由其持有的租约负责。
     pub fn emergency_stop(&self) {
         self.stop_automation_current();
+        self.stop_frlg_current();
     }
     /// 浮窗关闭时停止手动录制。调用可重复，归中由改变键盘通道状态的宿主负责。
     pub fn gamepad_closed(&self, generation: u64) {
@@ -542,6 +546,8 @@ impl CoreGateway {
         }
         self.closing.store(true, Ordering::Release);
         self.sync_activity();
+        // FR-27：准备中的火红叶绿运行也要取消，否则它占着工具槽与控制器预留直到排空超时。
+        self.stop_frlg_current();
         let _device_fence = self.devices.transition.lock().unwrap();
         self.stop_recording();
         self.stop_capture_live();
@@ -792,10 +798,12 @@ impl CoreGateway {
 
     fn activity_blockers(&self) -> Vec<Value> {
         let mut blockers = Vec::new();
+        let frlg = self.frlg_busy();
         match self.arbiter.state() {
             RunSlotState::Idle => {
                 // SPEC-LOCK: 紧急停止会先令槽位空闲，在收尾保护真正释放任务预留前仍应保持忙碌状态。
-                if self.controller.output().automation_reserved {
+                // 火红叶绿的控制器预留归脚本项显示（FR-27）。
+                if self.controller.output().automation_reserved && frlg.is_none() {
                     blockers.push(json!({"id":"automation", "kind":"run", "label":"自动化任务", "stage":"saving", "cancellable":false}));
                 }
             }
@@ -804,7 +812,11 @@ impl CoreGateway {
         }
         if self.arbiter.interactive_tools().is_occupied() {
             let script = self.script_runtime_state();
-            let (kind, label) = if !matches!(
+            // 火红叶绿准备期单独标为 preparing，前端据此在生成工程期间锁住游戏切换（FR-34）。
+            let preparing = frlg == Some("preparing");
+            let (kind, label) = if preparing {
+                ("script", "火红叶绿准备中")
+            } else if !matches!(
                 script.status,
                 ecs_runtime::ScriptStatus::Idle | ecs_runtime::ScriptStatus::Error
             ) {
@@ -816,7 +828,8 @@ impl CoreGateway {
             } else {
                 ("ocr", "交互操作")
             };
-            blockers.push(json!({"id":"interactive", "kind":kind, "label":label, "stage":"running", "cancellable":true}));
+            let stage = if preparing { "preparing" } else { "running" };
+            blockers.push(json!({"id":"interactive", "kind":kind, "label":label, "stage":stage, "cancellable":true}));
         }
         for job in self.arbiter.background_jobs().snapshots() {
             let name = job.kind.to_ascii_lowercase();

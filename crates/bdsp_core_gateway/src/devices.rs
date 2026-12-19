@@ -917,7 +917,10 @@ impl CoreGateway {
             EasyConWireStatus::Disconnected
         };
         // SPEC-LOCK: 倒计时可能无动作租约，设备状态仍要显示自动任务占用。
-        let busy_by = if controller.automation_reserved {
+        // 火红叶绿准备期也预留控制器（FR-27），按脚本占用显示。
+        let busy_by = if controller.automation_reserved && self.frlg_busy().is_some() {
+            Some(BusyByWire::Editor)
+        } else if controller.automation_reserved {
             self.automation_kind().map(|kind| {
                 if kind == bdsp_ledger::TaskKind::Tid {
                     BusyByWire::Tid

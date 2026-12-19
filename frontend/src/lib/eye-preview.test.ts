@@ -95,3 +95,25 @@ it.each([7, 20261219])('眼睛预览 hook：目标变化先撤后发，编辑卡
   await act(async () => root.unmount());
   off();
 });
+
+// 合并主线后：眼睛预览与存档只属于珍钻复刻。切到火红叶绿时撤下 Seed 配置并关闭存档窗，预览目标恒为空。
+it('切换到火红叶绿时撤下眼睛预览与存档弹窗，切回珍钻复刻不受影响', async () => {
+  const { switchGame } = await import('../store');
+  setState((s) => ({
+    connected: true,
+    devices: { ...s.devices, video: { status: 'connected' } },
+    seedConfigs: CONFIGS,
+    eyeSeed: { scope: 'hunt.seed', id: 'a.json' },
+    ui: { ...s.ui, eyeInfo: true, modal: 'saves', game: 'bdsp' },
+  }));
+  expect(eyePreviewTarget(getState())).not.toBeNull();
+  // 即使残留了选中配置，非珍钻复刻也不预览。
+  expect(eyePreviewTarget({ ...getState(), ui: { ...getState().ui, game: 'frlg' } })).toBeNull();
+  switchGame('frlg', 'frlg');
+  expect(getState().eyeSeed).toBeNull();
+  expect(getState().ui.modal).toBeNull();
+  expect(getState().ui.game).toBe('frlg');
+  setState((s) => ({ ui: { ...s.ui, modal: 'log' } }));
+  switchGame('bdsp', 'hunt');
+  expect(getState().ui.modal).toBe('log');
+});

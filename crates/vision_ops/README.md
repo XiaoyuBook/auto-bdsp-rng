@@ -6,6 +6,8 @@
 
 `image_label::match_image_label` 使用已解码模板，返回相对搜索范围的像素坐标与评分点。图像方法按归档原生适配器向上取整，非归一化方法可超出 0–100。方法 6–9 和 13 需要 `ExtendedMode::Enabled`，方法 7 使用调用方提供的随机种子以便重放。方法 107 使用 `score_text_label`，乘以识别置信度后向零截断。
 
+方法 14 的含义取决于运行器版本。`match_image_label` 按经典伊机控求值，没有这个算子，返回零分。`match_image_label_in` 传 `LabelDialect::EasyCon164a` 时按伊机控 1.6.4a 求值：模板的透明通道非零处为遮罩，三通道整数求和得到归一化平方差，取光栅顺序上的首个最小值，分数为 `(1 − 最小值) × 100` 向上取整，不钳位；非有限值按 1 处理。合成样本与 OpenCV 4.12 `TM_SQDIFF_NORMED` 带遮罩的结果对拍，见 `tests/masked.rs`。全透明模板没有参与比较的像素，直接返回左上角、0 分。`pixel::decode_image_with_alpha` 解码一次，同时给出编码文件本身是否带透明通道；`pixel::image_has_alpha` 只要后者，同样完整解码，截断的 JPEG 报 `Codec`。
+
 ## OCR 接入
 
 用 `OrtPaddleOcrEngine::open(model_dir, runtime_library, preferred_backend)` 打开 `det.onnx`、`rec.onnx` 及同版本 UTF-8 字典 `dict.txt`。`ort` 动态加载 ONNX Runtime API 24，Windows x64 的 `onnxruntime.dll` 应支持该 API。启用 DirectML 时提供支持 DirectML 的运行时和配套 `DirectML.dll`。工作线程串行接收 ROI，DirectML 探测或推理失败时切换到 CPU。读数中的 `backend` 显示选用的执行提供程序，`timing` 分别记录排队及推理时间。`RecOnly` 适用于已定位的单行，`DetRec` 处理多行区域。第一次 `DetRec` 推理包含管线初始化时间。

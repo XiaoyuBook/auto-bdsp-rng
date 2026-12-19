@@ -253,6 +253,8 @@ dependencies = [
  "controller_port",
  "ecs_assets",
  "ecs_runtime",
+ "frlg_automation",
+ "frlg_rng",
  "getrandom 0.4.3",
  "notifier",
  "png",
@@ -993,6 +995,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "frlg_automation"
+version = "0.1.0"
+dependencies = [
+ "ecs_assets",
+ "frlg_rng",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "frlg_rng"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -3100,6 +3123,7 @@ dependencies = [
  "ort",
  "rustfft",
  "serde",
+ "serde_json",
  "specta",
  "yuv",
  "zune-jpeg",

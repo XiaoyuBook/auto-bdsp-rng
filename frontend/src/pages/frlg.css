@@ -1,0 +1,36 @@
+.frlg-cols {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.frlg .lrow {
+  padding: 4px 0;
+  min-height: 36px;
+}
+
+.frlg .gsec-t {
+  margin: 4px 0 0;
+}
+
+.frlg-ivs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+
+.frlg-kv {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.frlg-kv > span {
+  color: var(--tx-3);
+}
+
+.frlg-project {
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}

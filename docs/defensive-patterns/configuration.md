@@ -17,7 +17,7 @@
 
 **验证**：对每个写入口，把原件改成残缺 JSON、重复键、位置数组或错误类型，断言请求失败且原件逐字节不变。有阻塞步骤的，在准备之后、提交之前改坏原件。
 **依据**：R.2、R.3、`SPEC-9C`、`SPEC-22`
-**现有回归**：[`corrupt_tid_file_blocks_cached_drafts_but_readable_legacy_files_still_work`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`prepared_tid_preserves_damage_during_takeover`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`prepared_hunt_and_starter_configs_preserve_damage_during_takeover`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`invalid_documents_cannot_be_hidden_or_replaced_by_any_entry`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`append_checked_revalidates_changed_original_before_commit`](../../crates/bdsp_config_store/src/delay_store.rs)、[`restored_write_time_cannot_hide_replaced_sample_library`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)
+**现有回归**：[`corrupt_tid_file_blocks_cached_drafts_but_readable_legacy_files_still_work`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`prepared_tid_preserves_damage_during_takeover`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`prepared_hunt_and_starter_configs_preserve_damage_during_takeover`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`invalid_documents_cannot_be_hidden_or_replaced_by_any_entry`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`append_checked_revalidates_changed_original_before_commit`](../../crates/bdsp_config_store/src/delay_store.rs)、[`restored_write_time_cannot_hide_replaced_sample_library`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`settings_saves_merge_by_field_and_never_overwrite_a_broken_original`](../../crates/bdsp_core_gateway/tests/frlg.rs)
 
 ## CFG.2：所有可失败步骤成功之后才写盘，且只写一次
 
@@ -62,7 +62,7 @@
 
 **验证**：原件中放入未知的顶层、嵌套和条目级字段，编辑另一项后重读，断言这些字段原样保留。
 **依据**：R.2、`SPEC-9C`、`SPEC-21`
-**现有回归**：[`unrelated_edits_preserve_nested_extensions`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`spec9c_editing_one_preset_preserves_other_raw_filters`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)
+**现有回归**：[`unrelated_edits_preserve_nested_extensions`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`spec9c_editing_one_preset_preserves_other_raw_filters`](../../crates/bdsp_core_gateway/tests/hunt_transactions.rs)、[`settings_saves_merge_by_field_and_never_overwrite_a_broken_original`](../../crates/bdsp_core_gateway/tests/frlg.rs)
 
 ## CFG.5：预检、保存和启动共有的草稿校验结论一致
 

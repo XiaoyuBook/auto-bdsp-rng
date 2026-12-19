@@ -215,3 +215,20 @@ fn rejects_import_cycles_and_links_and_atomically_replaces() -> io::Result<()> {
     );
     Ok(())
 }
+
+/// FR-31：配对的引号内 `#` 属于字符串；没有右引号的引号按普通字符处理，其后 `#` 仍是注释。
+#[test]
+fn strip_comment_treats_unpaired_quotes_as_text() {
+    use ecs_assets::strip_comment;
+    for (line, code) in [
+        ("A 1 # 注释", "A 1 "),
+        ("PRINT \"a#b\" # 说明", "PRINT \"a#b\" "),
+        ("PRINT \"a\\\"#b\" # 说明", "PRINT \"a\\\"#b\" "),
+        ("PRINT 还差 & 3 & \" 帧 # 注释", "PRINT 还差 & 3 & \" 帧 "),
+        ("PRINT it's # 注释", "PRINT it's "),
+        ("PRINT \"abc\\\" # 注释", "PRINT \"abc\\\" "),
+        ("PRINT '它\"' # 注释 \"", "PRINT '它\"' "),
+    ] {
+        assert_eq!(strip_comment(line), code, "{line}");
+    }
+}

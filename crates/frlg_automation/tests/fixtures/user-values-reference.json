@@ -1,0 +1,8416 @@
+[
+ {
+  "id": "static/fr_nx/default",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 4000,
+    "total_frames": 5923,
+    "total_time": "00:01:39.174",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {},
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "0C02",
+   "目标消耗帧": 4000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 1,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "static/fr_nx/all-on",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 4000,
+    "total_frames": 5923,
+    "total_time": "00:01:39.174",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {
+   "paralysis": true,
+   "false_swipe": true,
+   "continue_capture_after_shiny": true,
+   "record_shiny_video": true,
+   "stop_on_non_target_shiny": false,
+   "debug_log_output": 0,
+   "frame_parity_scheme": 0,
+   "seed_calibration_scheme": 1,
+   "seed_startup_scheme": 1
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 1,
+   "Seed启动方案": 1,
+   "调试日志输出": 0,
+   "帧奇偶修正方案": 0,
+   "目标Seed": "0C02",
+   "目标消耗帧": 4000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 1,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 1,
+   "点到为止": 1,
+   "出闪后继续抓捕": 1,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 1,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "static/fr_nx/item",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 4000,
+    "total_frames": 5923,
+    "total_time": "00:01:39.174",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {
+   "item_rng_mode": true,
+   "party_empty_slots": 3
+  },
+  "error": "道具乱数模式当前仅支持野生目标"
+ },
+ {
+  "id": "static/fr_nx/expansion",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 4000,
+    "total_frames": 5923,
+    "total_time": "00:01:39.174",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {
+   "reverse_expansion_layers": 2,
+   "reverse_expansion_seed_tolerances": [
+    1,
+    2,
+    3
+   ],
+   "reverse_expansion_frame_half_widths": [
+    10,
+    20,
+    30
+   ],
+   "togepi_seed_reverse_frame_half_width": 40
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "0C02",
+   "目标消耗帧": 4000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 1,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "扩窗层数上限": 2,
+   "扩窗第1层Seed容差": 1,
+   "扩窗第1层帧半宽": 10,
+   "扩窗第2层Seed容差": 2,
+   "扩窗第2层帧半宽": 20,
+   "扩窗第3层Seed容差": 3,
+   "扩窗第3层帧半宽": 30,
+   "波克比野生反查帧半宽": 40,
+   "出闪录像": 0,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "static/fr_nx/bad-nx",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 4000,
+    "total_frames": 5923,
+    "total_time": "00:01:39.174",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {
+   "nx_model": 2
+  },
+  "error": "搜索游戏 fr_nx 必须使用 NX 机型 1，不能写入 2"
+ },
+ {
+  "id": "wild/fr_nx/default",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 25296,
+    "total_frames": 27219,
+    "total_time": "00:07:35.727",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {},
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "0C02",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "wild/fr_nx/all-on",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 25296,
+    "total_frames": 27219,
+    "total_time": "00:07:35.727",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {
+   "paralysis": true,
+   "false_swipe": true,
+   "continue_capture_after_shiny": true,
+   "record_shiny_video": true,
+   "stop_on_non_target_shiny": false,
+   "debug_log_output": 0,
+   "frame_parity_scheme": 0,
+   "seed_calibration_scheme": 1,
+   "seed_startup_scheme": 1
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 1,
+   "Seed启动方案": 1,
+   "调试日志输出": 0,
+   "帧奇偶修正方案": 0,
+   "目标Seed": "0C02",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 1,
+   "点到为止": 1,
+   "出闪后继续抓捕": 1,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 1,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "wild/fr_nx/item",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 25296,
+    "total_frames": 27219,
+    "total_time": "00:07:35.727",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {
+   "item_rng_mode": true,
+   "party_empty_slots": 3
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "0C02",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 1,
+   "队伍空位数量": 3
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "wild/fr_nx/expansion",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 25296,
+    "total_frames": 27219,
+    "total_time": "00:07:35.727",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {
+   "reverse_expansion_layers": 2,
+   "reverse_expansion_seed_tolerances": [
+    1,
+    2,
+    3
+   ],
+   "reverse_expansion_frame_half_widths": [
+    10,
+    20,
+    30
+   ],
+   "togepi_seed_reverse_frame_half_width": 40
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "0C02",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "扩窗层数上限": 2,
+   "扩窗第1层Seed容差": 1,
+   "扩窗第1层帧半宽": 10,
+   "扩窗第2层Seed容差": 2,
+   "扩窗第2层帧半宽": 20,
+   "扩窗第3层Seed容差": 3,
+   "扩窗第3层帧半宽": 30,
+   "波克比野生反查帧半宽": 40,
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "wild/fr_nx/bad-nx",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 25296,
+    "total_frames": 27219,
+    "total_time": "00:07:35.727",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {
+   "nx_model": 2
+  },
+  "error": "搜索游戏 fr_nx 必须使用 NX 机型 1，不能写入 2"
+ },
+ {
+  "id": "static/lg_nx/default",
+  "plan": {
+   "request": {
+    "game": "lg_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 4000,
+    "total_frames": 5920,
+    "total_time": "00:01:39.111",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {},
+  "user": {
+   "游戏版本文本": "叶绿",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "564F",
+   "目标消耗帧": 4000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 1,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "static/lg_nx/all-on",
+  "plan": {
+   "request": {
+    "game": "lg_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 4000,
+    "total_frames": 5920,
+    "total_time": "00:01:39.111",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {
+   "paralysis": true,
+   "false_swipe": true,
+   "continue_capture_after_shiny": true,
+   "record_shiny_video": true,
+   "stop_on_non_target_shiny": false,
+   "debug_log_output": 0,
+   "frame_parity_scheme": 0,
+   "seed_calibration_scheme": 1,
+   "seed_startup_scheme": 1
+  },
+  "user": {
+   "游戏版本文本": "叶绿",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 1,
+   "Seed启动方案": 1,
+   "调试日志输出": 0,
+   "帧奇偶修正方案": 0,
+   "目标Seed": "564F",
+   "目标消耗帧": 4000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 1,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 1,
+   "点到为止": 1,
+   "出闪后继续抓捕": 1,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 1,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "static/lg_nx/item",
+  "plan": {
+   "request": {
+    "game": "lg_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 4000,
+    "total_frames": 5920,
+    "total_time": "00:01:39.111",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {
+   "item_rng_mode": true,
+   "party_empty_slots": 3
+  },
+  "error": "道具乱数模式当前仅支持野生目标"
+ },
+ {
+  "id": "static/lg_nx/expansion",
+  "plan": {
+   "request": {
+    "game": "lg_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 4000,
+    "total_frames": 5920,
+    "total_time": "00:01:39.111",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {
+   "reverse_expansion_layers": 2,
+   "reverse_expansion_seed_tolerances": [
+    1,
+    2,
+    3
+   ],
+   "reverse_expansion_frame_half_widths": [
+    10,
+    20,
+    30
+   ],
+   "togepi_seed_reverse_frame_half_width": 40
+  },
+  "user": {
+   "游戏版本文本": "叶绿",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "564F",
+   "目标消耗帧": 4000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 1,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "扩窗层数上限": 2,
+   "扩窗第1层Seed容差": 1,
+   "扩窗第1层帧半宽": 10,
+   "扩窗第2层Seed容差": 2,
+   "扩窗第2层帧半宽": 20,
+   "扩窗第3层Seed容差": 3,
+   "扩窗第3层帧半宽": 30,
+   "波克比野生反查帧半宽": 40,
+   "出闪录像": 0,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "static/lg_nx/bad-nx",
+  "plan": {
+   "request": {
+    "game": "lg_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 4000,
+    "total_frames": 5920,
+    "total_time": "00:01:39.111",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {
+   "nx_model": 2
+  },
+  "error": "搜索游戏 lg_nx 必须使用 NX 机型 1，不能写入 2"
+ },
+ {
+  "id": "wild/lg_nx/default",
+  "plan": {
+   "request": {
+    "game": "lg_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 25296,
+    "total_frames": 27216,
+    "total_time": "00:07:35.663",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {},
+  "user": {
+   "游戏版本文本": "叶绿",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "564F",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "wild/lg_nx/all-on",
+  "plan": {
+   "request": {
+    "game": "lg_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 25296,
+    "total_frames": 27216,
+    "total_time": "00:07:35.663",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {
+   "paralysis": true,
+   "false_swipe": true,
+   "continue_capture_after_shiny": true,
+   "record_shiny_video": true,
+   "stop_on_non_target_shiny": false,
+   "debug_log_output": 0,
+   "frame_parity_scheme": 0,
+   "seed_calibration_scheme": 1,
+   "seed_startup_scheme": 1
+  },
+  "user": {
+   "游戏版本文本": "叶绿",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 1,
+   "Seed启动方案": 1,
+   "调试日志输出": 0,
+   "帧奇偶修正方案": 0,
+   "目标Seed": "564F",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 1,
+   "点到为止": 1,
+   "出闪后继续抓捕": 1,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 1,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "wild/lg_nx/item",
+  "plan": {
+   "request": {
+    "game": "lg_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 25296,
+    "total_frames": 27216,
+    "total_time": "00:07:35.663",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {
+   "item_rng_mode": true,
+   "party_empty_slots": 3
+  },
+  "user": {
+   "游戏版本文本": "叶绿",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "564F",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 1,
+   "队伍空位数量": 3
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "wild/lg_nx/expansion",
+  "plan": {
+   "request": {
+    "game": "lg_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 25296,
+    "total_frames": 27216,
+    "total_time": "00:07:35.663",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {
+   "reverse_expansion_layers": 2,
+   "reverse_expansion_seed_tolerances": [
+    1,
+    2,
+    3
+   ],
+   "reverse_expansion_frame_half_widths": [
+    10,
+    20,
+    30
+   ],
+   "togepi_seed_reverse_frame_half_width": 40
+  },
+  "user": {
+   "游戏版本文本": "叶绿",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "564F",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "扩窗层数上限": 2,
+   "扩窗第1层Seed容差": 1,
+   "扩窗第1层帧半宽": 10,
+   "扩窗第2层Seed容差": 2,
+   "扩窗第2层帧半宽": 20,
+   "扩窗第3层Seed容差": 3,
+   "扩窗第3层帧半宽": 30,
+   "波克比野生反查帧半宽": 40,
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "wild/lg_nx/bad-nx",
+  "plan": {
+   "request": {
+    "game": "lg_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 25296,
+    "total_frames": 27216,
+    "total_time": "00:07:35.663",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {
+   "nx_model": 2
+  },
+  "error": "搜索游戏 lg_nx 必须使用 NX 机型 1，不能写入 2"
+ },
+ {
+  "id": "static/fr_nx2/default",
+  "plan": {
+   "request": {
+    "game": "fr_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 4000,
+    "total_frames": 5923,
+    "total_time": "00:01:38.424",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {},
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 2,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "0C02",
+   "目标消耗帧": 4000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 1,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "static/fr_nx2/all-on",
+  "plan": {
+   "request": {
+    "game": "fr_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 4000,
+    "total_frames": 5923,
+    "total_time": "00:01:38.424",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {
+   "paralysis": true,
+   "false_swipe": true,
+   "continue_capture_after_shiny": true,
+   "record_shiny_video": true,
+   "stop_on_non_target_shiny": false,
+   "debug_log_output": 0,
+   "frame_parity_scheme": 0,
+   "seed_calibration_scheme": 1,
+   "seed_startup_scheme": 1
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 2,
+   "Seed校准方案": 1,
+   "Seed启动方案": 1,
+   "调试日志输出": 0,
+   "帧奇偶修正方案": 0,
+   "目标Seed": "0C02",
+   "目标消耗帧": 4000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 1,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 1,
+   "点到为止": 1,
+   "出闪后继续抓捕": 1,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 1,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "static/fr_nx2/item",
+  "plan": {
+   "request": {
+    "game": "fr_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 4000,
+    "total_frames": 5923,
+    "total_time": "00:01:38.424",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {
+   "item_rng_mode": true,
+   "party_empty_slots": 3
+  },
+  "error": "道具乱数模式当前仅支持野生目标"
+ },
+ {
+  "id": "static/fr_nx2/expansion",
+  "plan": {
+   "request": {
+    "game": "fr_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 4000,
+    "total_frames": 5923,
+    "total_time": "00:01:38.424",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {
+   "reverse_expansion_layers": 2,
+   "reverse_expansion_seed_tolerances": [
+    1,
+    2,
+    3
+   ],
+   "reverse_expansion_frame_half_widths": [
+    10,
+    20,
+    30
+   ],
+   "togepi_seed_reverse_frame_half_width": 40
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 2,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "0C02",
+   "目标消耗帧": 4000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 1,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "扩窗层数上限": 2,
+   "扩窗第1层Seed容差": 1,
+   "扩窗第1层帧半宽": 10,
+   "扩窗第2层Seed容差": 2,
+   "扩窗第2层帧半宽": 20,
+   "扩窗第3层Seed容差": 3,
+   "扩窗第3层帧半宽": 30,
+   "波克比野生反查帧半宽": 40,
+   "出闪录像": 0,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "static/fr_nx2/bad-nx",
+  "plan": {
+   "request": {
+    "game": "fr_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 4000,
+    "total_frames": 5923,
+    "total_time": "00:01:38.424",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {
+   "nx_model": 2
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 2,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "0C02",
+   "目标消耗帧": 4000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 1,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "wild/fr_nx2/default",
+  "plan": {
+   "request": {
+    "game": "fr_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 25296,
+    "total_frames": 27219,
+    "total_time": "00:07:34.977",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {},
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 2,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "0C02",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "wild/fr_nx2/all-on",
+  "plan": {
+   "request": {
+    "game": "fr_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 25296,
+    "total_frames": 27219,
+    "total_time": "00:07:34.977",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {
+   "paralysis": true,
+   "false_swipe": true,
+   "continue_capture_after_shiny": true,
+   "record_shiny_video": true,
+   "stop_on_non_target_shiny": false,
+   "debug_log_output": 0,
+   "frame_parity_scheme": 0,
+   "seed_calibration_scheme": 1,
+   "seed_startup_scheme": 1
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 2,
+   "Seed校准方案": 1,
+   "Seed启动方案": 1,
+   "调试日志输出": 0,
+   "帧奇偶修正方案": 0,
+   "目标Seed": "0C02",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 1,
+   "点到为止": 1,
+   "出闪后继续抓捕": 1,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 1,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "wild/fr_nx2/item",
+  "plan": {
+   "request": {
+    "game": "fr_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 25296,
+    "total_frames": 27219,
+    "total_time": "00:07:34.977",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {
+   "item_rng_mode": true,
+   "party_empty_slots": 3
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 2,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "0C02",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 1,
+   "队伍空位数量": 3
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "wild/fr_nx2/expansion",
+  "plan": {
+   "request": {
+    "game": "fr_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 25296,
+    "total_frames": 27219,
+    "total_time": "00:07:34.977",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {
+   "reverse_expansion_layers": 2,
+   "reverse_expansion_seed_tolerances": [
+    1,
+    2,
+    3
+   ],
+   "reverse_expansion_frame_half_widths": [
+    10,
+    20,
+    30
+   ],
+   "togepi_seed_reverse_frame_half_width": 40
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 2,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "0C02",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "扩窗层数上限": 2,
+   "扩窗第1层Seed容差": 1,
+   "扩窗第1层帧半宽": 10,
+   "扩窗第2层Seed容差": 2,
+   "扩窗第2层帧半宽": 20,
+   "扩窗第3层Seed容差": 3,
+   "扩窗第3层帧半宽": 30,
+   "波克比野生反查帧半宽": 40,
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "wild/fr_nx2/bad-nx",
+  "plan": {
+   "request": {
+    "game": "fr_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 25296,
+    "total_frames": 27219,
+    "total_time": "00:07:34.977",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 2 个模式中可达；已按启动等待最短选择 Seed 模式 0（30775 ms）。"
+   ]
+  },
+  "options": {
+   "nx_model": 2
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 2,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "0C02",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "static/lg_nx2/default",
+  "plan": {
+   "request": {
+    "game": "lg_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 4000,
+    "total_frames": 5920,
+    "total_time": "00:01:38.361",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {},
+  "user": {
+   "游戏版本文本": "叶绿",
+   "Seed模式": 0,
+   "NX机型": 2,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "564F",
+   "目标消耗帧": 4000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 1,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "static/lg_nx2/all-on",
+  "plan": {
+   "request": {
+    "game": "lg_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 4000,
+    "total_frames": 5920,
+    "total_time": "00:01:38.361",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {
+   "paralysis": true,
+   "false_swipe": true,
+   "continue_capture_after_shiny": true,
+   "record_shiny_video": true,
+   "stop_on_non_target_shiny": false,
+   "debug_log_output": 0,
+   "frame_parity_scheme": 0,
+   "seed_calibration_scheme": 1,
+   "seed_startup_scheme": 1
+  },
+  "user": {
+   "游戏版本文本": "叶绿",
+   "Seed模式": 0,
+   "NX机型": 2,
+   "Seed校准方案": 1,
+   "Seed启动方案": 1,
+   "调试日志输出": 0,
+   "帧奇偶修正方案": 0,
+   "目标Seed": "564F",
+   "目标消耗帧": 4000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 1,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 1,
+   "点到为止": 1,
+   "出闪后继续抓捕": 1,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 1,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "static/lg_nx2/item",
+  "plan": {
+   "request": {
+    "game": "lg_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 4000,
+    "total_frames": 5920,
+    "total_time": "00:01:38.361",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {
+   "item_rng_mode": true,
+   "party_empty_slots": 3
+  },
+  "error": "道具乱数模式当前仅支持野生目标"
+ },
+ {
+  "id": "static/lg_nx2/expansion",
+  "plan": {
+   "request": {
+    "game": "lg_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 4000,
+    "total_frames": 5920,
+    "total_time": "00:01:38.361",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {
+   "reverse_expansion_layers": 2,
+   "reverse_expansion_seed_tolerances": [
+    1,
+    2,
+    3
+   ],
+   "reverse_expansion_frame_half_widths": [
+    10,
+    20,
+    30
+   ],
+   "togepi_seed_reverse_frame_half_width": 40
+  },
+  "user": {
+   "游戏版本文本": "叶绿",
+   "Seed模式": 0,
+   "NX机型": 2,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "564F",
+   "目标消耗帧": 4000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 1,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "扩窗层数上限": 2,
+   "扩窗第1层Seed容差": 1,
+   "扩窗第1层帧半宽": 10,
+   "扩窗第2层Seed容差": 2,
+   "扩窗第2层帧半宽": 20,
+   "扩窗第3层Seed容差": 3,
+   "扩窗第3层帧半宽": 30,
+   "波克比野生反查帧半宽": 40,
+   "出闪录像": 0,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "static/lg_nx2/bad-nx",
+  "plan": {
+   "request": {
+    "game": "lg_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Bulbasaur",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 4000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Static 1",
+    "pokemon": "Bulbasaur",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 4000,
+    "total_frames": 5920,
+    "total_time": "00:01:38.361",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {
+   "nx_model": 2
+  },
+  "user": {
+   "游戏版本文本": "叶绿",
+   "Seed模式": 0,
+   "NX机型": 2,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "564F",
+   "目标消耗帧": 4000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 1,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "wild/lg_nx2/default",
+  "plan": {
+   "request": {
+    "game": "lg_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 25296,
+    "total_frames": 27216,
+    "total_time": "00:07:34.913",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {},
+  "user": {
+   "游戏版本文本": "叶绿",
+   "Seed模式": 0,
+   "NX机型": 2,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "564F",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "wild/lg_nx2/all-on",
+  "plan": {
+   "request": {
+    "game": "lg_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 25296,
+    "total_frames": 27216,
+    "total_time": "00:07:34.913",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {
+   "paralysis": true,
+   "false_swipe": true,
+   "continue_capture_after_shiny": true,
+   "record_shiny_video": true,
+   "stop_on_non_target_shiny": false,
+   "debug_log_output": 0,
+   "frame_parity_scheme": 0,
+   "seed_calibration_scheme": 1,
+   "seed_startup_scheme": 1
+  },
+  "user": {
+   "游戏版本文本": "叶绿",
+   "Seed模式": 0,
+   "NX机型": 2,
+   "Seed校准方案": 1,
+   "Seed启动方案": 1,
+   "调试日志输出": 0,
+   "帧奇偶修正方案": 0,
+   "目标Seed": "564F",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 1,
+   "点到为止": 1,
+   "出闪后继续抓捕": 1,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 1,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "wild/lg_nx2/item",
+  "plan": {
+   "request": {
+    "game": "lg_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 25296,
+    "total_frames": 27216,
+    "total_time": "00:07:34.913",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {
+   "item_rng_mode": true,
+   "party_empty_slots": 3
+  },
+  "user": {
+   "游戏版本文本": "叶绿",
+   "Seed模式": 0,
+   "NX机型": 2,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "564F",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 1,
+   "队伍空位数量": 3
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "wild/lg_nx2/expansion",
+  "plan": {
+   "request": {
+    "game": "lg_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 25296,
+    "total_frames": 27216,
+    "total_time": "00:07:34.913",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {
+   "reverse_expansion_layers": 2,
+   "reverse_expansion_seed_tolerances": [
+    1,
+    2,
+    3
+   ],
+   "reverse_expansion_frame_half_widths": [
+    10,
+    20,
+    30
+   ],
+   "togepi_seed_reverse_frame_half_width": 40
+  },
+  "user": {
+   "游戏版本文本": "叶绿",
+   "Seed模式": 0,
+   "NX机型": 2,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "564F",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "扩窗层数上限": 2,
+   "扩窗第1层Seed容差": 1,
+   "扩窗第1层帧半宽": 10,
+   "扩窗第2层Seed容差": 2,
+   "扩窗第2层帧半宽": 20,
+   "扩窗第3层Seed容差": 3,
+   "扩窗第3层帧半宽": 30,
+   "波克比野生反查帧半宽": 40,
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "wild/lg_nx2/bad-nx",
+  "plan": {
+   "request": {
+    "game": "lg_nx2",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "564F",
+    "direct_advances": 25296,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "564F",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "564F",
+    "advances": 25296,
+    "total_frames": 27216,
+    "total_time": "00:07:34.913",
+    "seed_time": 30714,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（30714 ms）。"
+   ]
+  },
+  "options": {
+   "nx_model": 2
+  },
+  "user": {
+   "游戏版本文本": "叶绿",
+   "Seed模式": 0,
+   "NX机型": 2,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "564F",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "roamer/default",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Roaming",
+    "location": "",
+    "pokemon": "Entei",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "8397",
+    "direct_advances": 33,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "8397",
+    "method": "Static 1",
+    "pokemon": "Entei",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "8397",
+    "advances": 33,
+    "total_frames": 3433,
+    "total_time": "00:00:57.475",
+    "seed_time": 54397,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 8,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 游走流程；按截断 IV 规则搜索，运行前确认存档的御三家对应所选游走兽。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 3 个模式中可达；已按启动等待最短选择 Seed 模式 8（54397 ms）。"
+   ]
+  },
+  "options": {},
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 8,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "8397",
+   "目标消耗帧": 33,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 244,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "roamer/all-on",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Roaming",
+    "location": "",
+    "pokemon": "Entei",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "8397",
+    "direct_advances": 33,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "8397",
+    "method": "Static 1",
+    "pokemon": "Entei",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "8397",
+    "advances": 33,
+    "total_frames": 3433,
+    "total_time": "00:00:57.475",
+    "seed_time": 54397,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 8,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 游走流程；按截断 IV 规则搜索，运行前确认存档的御三家对应所选游走兽。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 3 个模式中可达；已按启动等待最短选择 Seed 模式 8（54397 ms）。"
+   ]
+  },
+  "options": {
+   "paralysis": true,
+   "false_swipe": true,
+   "continue_capture_after_shiny": true,
+   "record_shiny_video": true,
+   "stop_on_non_target_shiny": false,
+   "debug_log_output": 0,
+   "frame_parity_scheme": 0,
+   "seed_calibration_scheme": 1,
+   "seed_startup_scheme": 1
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 8,
+   "NX机型": 1,
+   "Seed校准方案": 1,
+   "Seed启动方案": 1,
+   "调试日志输出": 0,
+   "帧奇偶修正方案": 0,
+   "目标Seed": "8397",
+   "目标消耗帧": 33,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 244,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 1,
+   "点到为止": 1,
+   "出闪后继续抓捕": 1,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 1,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "roamer/item",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Roaming",
+    "location": "",
+    "pokemon": "Entei",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "8397",
+    "direct_advances": 33,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "8397",
+    "method": "Static 1",
+    "pokemon": "Entei",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "8397",
+    "advances": 33,
+    "total_frames": 3433,
+    "total_time": "00:00:57.475",
+    "seed_time": 54397,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 8,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 游走流程；按截断 IV 规则搜索，运行前确认存档的御三家对应所选游走兽。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 3 个模式中可达；已按启动等待最短选择 Seed 模式 8（54397 ms）。"
+   ]
+  },
+  "options": {
+   "item_rng_mode": true,
+   "party_empty_slots": 3
+  },
+  "error": "道具乱数模式当前仅支持野生目标"
+ },
+ {
+  "id": "roamer/expansion",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Roaming",
+    "location": "",
+    "pokemon": "Entei",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "8397",
+    "direct_advances": 33,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "8397",
+    "method": "Static 1",
+    "pokemon": "Entei",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "8397",
+    "advances": 33,
+    "total_frames": 3433,
+    "total_time": "00:00:57.475",
+    "seed_time": 54397,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 8,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 游走流程；按截断 IV 规则搜索，运行前确认存档的御三家对应所选游走兽。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 3 个模式中可达；已按启动等待最短选择 Seed 模式 8（54397 ms）。"
+   ]
+  },
+  "options": {
+   "reverse_expansion_layers": 2,
+   "reverse_expansion_seed_tolerances": [
+    1,
+    2,
+    3
+   ],
+   "reverse_expansion_frame_half_widths": [
+    10,
+    20,
+    30
+   ],
+   "togepi_seed_reverse_frame_half_width": 40
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 8,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "8397",
+   "目标消耗帧": 33,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 244,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "扩窗层数上限": 2,
+   "扩窗第1层Seed容差": 1,
+   "扩窗第1层帧半宽": 10,
+   "扩窗第2层Seed容差": 2,
+   "扩窗第2层帧半宽": 20,
+   "扩窗第3层Seed容差": 3,
+   "扩窗第3层帧半宽": 30,
+   "波克比野生反查帧半宽": 40,
+   "出闪录像": 0,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "roamer/bad-nx",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Roaming",
+    "location": "",
+    "pokemon": "Entei",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "8397",
+    "direct_advances": 33,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "8397",
+    "method": "Static 1",
+    "pokemon": "Entei",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "8397",
+    "advances": 33,
+    "total_frames": 3433,
+    "total_time": "00:00:57.475",
+    "seed_time": 54397,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 8,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "start",
+     "extra_button": "blackout_r"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 游走流程；按截断 IV 规则搜索，运行前确认存档的御三家对应所选游走兽。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 3 个模式中可达；已按启动等待最短选择 Seed 模式 8（54397 ms）。"
+   ]
+  },
+  "options": {
+   "nx_model": 2
+  },
+  "error": "搜索游戏 fr_nx 必须使用 NX 机型 1，不能写入 2"
+ },
+ {
+  "id": "surf/default",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Surfing",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Tentacool",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "7422",
+    "direct_advances": 9000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "7422",
+    "method": "Wild 1",
+    "pokemon": "Tentacool",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "7422",
+    "advances": 9000,
+    "total_frames": 13032,
+    "total_time": "00:03:38.188",
+    "seed_time": 64509,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（64509 ms）。"
+   ]
+  },
+  "options": {},
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "7422",
+   "目标消耗帧": 9000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 72,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "冲浪",
+   "宝可梦遭遇地点": "圣特安努号",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "surf/all-on",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Surfing",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Tentacool",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "7422",
+    "direct_advances": 9000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "7422",
+    "method": "Wild 1",
+    "pokemon": "Tentacool",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "7422",
+    "advances": 9000,
+    "total_frames": 13032,
+    "total_time": "00:03:38.188",
+    "seed_time": 64509,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（64509 ms）。"
+   ]
+  },
+  "options": {
+   "paralysis": true,
+   "false_swipe": true,
+   "continue_capture_after_shiny": true,
+   "record_shiny_video": true,
+   "stop_on_non_target_shiny": false,
+   "debug_log_output": 0,
+   "frame_parity_scheme": 0,
+   "seed_calibration_scheme": 1,
+   "seed_startup_scheme": 1
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 1,
+   "Seed启动方案": 1,
+   "调试日志输出": 0,
+   "帧奇偶修正方案": 0,
+   "目标Seed": "7422",
+   "目标消耗帧": 9000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 72,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "冲浪",
+   "宝可梦遭遇地点": "圣特安努号",
+   "麻痹": 1,
+   "点到为止": 1,
+   "出闪后继续抓捕": 1,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 1,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "surf/item",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Surfing",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Tentacool",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "7422",
+    "direct_advances": 9000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "7422",
+    "method": "Wild 1",
+    "pokemon": "Tentacool",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "7422",
+    "advances": 9000,
+    "total_frames": 13032,
+    "total_time": "00:03:38.188",
+    "seed_time": 64509,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（64509 ms）。"
+   ]
+  },
+  "options": {
+   "item_rng_mode": true,
+   "party_empty_slots": 3
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "7422",
+   "目标消耗帧": 9000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 72,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "冲浪",
+   "宝可梦遭遇地点": "圣特安努号",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 1,
+   "队伍空位数量": 3
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "surf/expansion",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Surfing",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Tentacool",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "7422",
+    "direct_advances": 9000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "7422",
+    "method": "Wild 1",
+    "pokemon": "Tentacool",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "7422",
+    "advances": 9000,
+    "total_frames": 13032,
+    "total_time": "00:03:38.188",
+    "seed_time": 64509,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（64509 ms）。"
+   ]
+  },
+  "options": {
+   "reverse_expansion_layers": 2,
+   "reverse_expansion_seed_tolerances": [
+    1,
+    2,
+    3
+   ],
+   "reverse_expansion_frame_half_widths": [
+    10,
+    20,
+    30
+   ],
+   "togepi_seed_reverse_frame_half_width": 40
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "7422",
+   "目标消耗帧": 9000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 72,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "冲浪",
+   "宝可梦遭遇地点": "圣特安努号",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "扩窗层数上限": 2,
+   "扩窗第1层Seed容差": 1,
+   "扩窗第1层帧半宽": 10,
+   "扩窗第2层Seed容差": 2,
+   "扩窗第2层帧半宽": 20,
+   "扩窗第3层Seed容差": 3,
+   "扩窗第3层帧半宽": 30,
+   "波克比野生反查帧半宽": 40,
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "surf/bad-nx",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Surfing",
+    "location": "S.S Anne Exterior",
+    "pokemon": "Tentacool",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "7422",
+    "direct_advances": 9000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "7422",
+    "method": "Wild 1",
+    "pokemon": "Tentacool",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "7422",
+    "advances": 9000,
+    "total_frames": 13032,
+    "total_time": "00:03:38.188",
+    "seed_time": 64509,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（64509 ms）。"
+   ]
+  },
+  "options": {
+   "nx_model": 2
+  },
+  "error": "搜索游戏 fr_nx 必须使用 NX 机型 1，不能写入 2"
+ },
+ {
+  "id": "superrod/default",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "SuperRod",
+    "location": "Safari Zone Center",
+    "pokemon": "Dratini",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "7422",
+    "direct_advances": 20000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "7422",
+    "method": "Wild 1",
+    "pokemon": "Dratini",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "7422",
+    "advances": 20000,
+    "total_frames": 24032,
+    "total_time": "00:06:42.358",
+    "seed_time": 64509,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 已实现狩猎区三种钓竿路线，可生成并启动。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（64509 ms）。"
+   ]
+  },
+  "options": {},
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "7422",
+   "目标消耗帧": 20000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 147,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "厉害钓竿",
+   "宝可梦遭遇地点": "狩猎地带（入口）",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "superrod/all-on",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "SuperRod",
+    "location": "Safari Zone Center",
+    "pokemon": "Dratini",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "7422",
+    "direct_advances": 20000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "7422",
+    "method": "Wild 1",
+    "pokemon": "Dratini",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "7422",
+    "advances": 20000,
+    "total_frames": 24032,
+    "total_time": "00:06:42.358",
+    "seed_time": 64509,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 已实现狩猎区三种钓竿路线，可生成并启动。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（64509 ms）。"
+   ]
+  },
+  "options": {
+   "paralysis": true,
+   "false_swipe": true,
+   "continue_capture_after_shiny": true,
+   "record_shiny_video": true,
+   "stop_on_non_target_shiny": false,
+   "debug_log_output": 0,
+   "frame_parity_scheme": 0,
+   "seed_calibration_scheme": 1,
+   "seed_startup_scheme": 1
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 1,
+   "Seed启动方案": 1,
+   "调试日志输出": 0,
+   "帧奇偶修正方案": 0,
+   "目标Seed": "7422",
+   "目标消耗帧": 20000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 147,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "厉害钓竿",
+   "宝可梦遭遇地点": "狩猎地带（入口）",
+   "麻痹": 1,
+   "点到为止": 1,
+   "出闪后继续抓捕": 1,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 1,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "superrod/item",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "SuperRod",
+    "location": "Safari Zone Center",
+    "pokemon": "Dratini",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "7422",
+    "direct_advances": 20000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "7422",
+    "method": "Wild 1",
+    "pokemon": "Dratini",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "7422",
+    "advances": 20000,
+    "total_frames": 24032,
+    "total_time": "00:06:42.358",
+    "seed_time": 64509,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 已实现狩猎区三种钓竿路线，可生成并启动。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（64509 ms）。"
+   ]
+  },
+  "options": {
+   "item_rng_mode": true,
+   "party_empty_slots": 3
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "7422",
+   "目标消耗帧": 20000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 147,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "厉害钓竿",
+   "宝可梦遭遇地点": "狩猎地带（入口）",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 1,
+   "队伍空位数量": 3
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "superrod/expansion",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "SuperRod",
+    "location": "Safari Zone Center",
+    "pokemon": "Dratini",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "7422",
+    "direct_advances": 20000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "7422",
+    "method": "Wild 1",
+    "pokemon": "Dratini",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "7422",
+    "advances": 20000,
+    "total_frames": 24032,
+    "total_time": "00:06:42.358",
+    "seed_time": 64509,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 已实现狩猎区三种钓竿路线，可生成并启动。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（64509 ms）。"
+   ]
+  },
+  "options": {
+   "reverse_expansion_layers": 2,
+   "reverse_expansion_seed_tolerances": [
+    1,
+    2,
+    3
+   ],
+   "reverse_expansion_frame_half_widths": [
+    10,
+    20,
+    30
+   ],
+   "togepi_seed_reverse_frame_half_width": 40
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "7422",
+   "目标消耗帧": 20000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 147,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "厉害钓竿",
+   "宝可梦遭遇地点": "狩猎地带（入口）",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "扩窗层数上限": 2,
+   "扩窗第1层Seed容差": 1,
+   "扩窗第1层帧半宽": 10,
+   "扩窗第2层Seed容差": 2,
+   "扩窗第2层帧半宽": 20,
+   "扩窗第3层Seed容差": 3,
+   "扩窗第3层帧半宽": 30,
+   "波克比野生反查帧半宽": 40,
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "superrod/bad-nx",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "SuperRod",
+    "location": "Safari Zone Center",
+    "pokemon": "Dratini",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "7422",
+    "direct_advances": 20000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "7422",
+    "method": "Wild 1",
+    "pokemon": "Dratini",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "7422",
+    "advances": 20000,
+    "total_frames": 24032,
+    "total_time": "00:06:42.358",
+    "seed_time": 64509,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 已实现狩猎区三种钓竿路线，可生成并启动。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 0（64509 ms）。"
+   ]
+  },
+  "options": {
+   "nx_model": 2
+  },
+  "error": "搜索游戏 fr_nx 必须使用 NX 机型 1，不能写入 2"
+ },
+ {
+  "id": "jpn/default",
+  "plan": {
+   "request": {
+    "game": "fr_jpn_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Squirtle",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 3000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Static 1",
+    "pokemon": "Squirtle",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 3000,
+    "total_frames": 4923,
+    "total_time": "00:01:22.432",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 10（日版 mono_h_a）（30775 ms）。"
+   ]
+  },
+  "options": {
+   "japanese_starter": true
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 10,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "0C02",
+   "目标消耗帧": 3000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 7,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "jpn/all-on",
+  "plan": {
+   "request": {
+    "game": "fr_jpn_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Squirtle",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 3000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Static 1",
+    "pokemon": "Squirtle",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 3000,
+    "total_frames": 4923,
+    "total_time": "00:01:22.432",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 10（日版 mono_h_a）（30775 ms）。"
+   ]
+  },
+  "options": {
+   "paralysis": true,
+   "false_swipe": true,
+   "continue_capture_after_shiny": true,
+   "record_shiny_video": true,
+   "stop_on_non_target_shiny": false,
+   "debug_log_output": 0,
+   "frame_parity_scheme": 0,
+   "seed_calibration_scheme": 1,
+   "seed_startup_scheme": 1,
+   "japanese_starter": true
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 10,
+   "NX机型": 1,
+   "Seed校准方案": 1,
+   "Seed启动方案": 1,
+   "调试日志输出": 0,
+   "帧奇偶修正方案": 0,
+   "目标Seed": "0C02",
+   "目标消耗帧": 3000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 7,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 1,
+   "点到为止": 1,
+   "出闪后继续抓捕": 1,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 1,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "jpn/item",
+  "plan": {
+   "request": {
+    "game": "fr_jpn_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Squirtle",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 3000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Static 1",
+    "pokemon": "Squirtle",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 3000,
+    "total_frames": 4923,
+    "total_time": "00:01:22.432",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 10（日版 mono_h_a）（30775 ms）。"
+   ]
+  },
+  "options": {
+   "item_rng_mode": true,
+   "party_empty_slots": 3,
+   "japanese_starter": true
+  },
+  "error": "道具乱数模式当前仅支持野生目标"
+ },
+ {
+  "id": "jpn/expansion",
+  "plan": {
+   "request": {
+    "game": "fr_jpn_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Squirtle",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 3000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Static 1",
+    "pokemon": "Squirtle",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 3000,
+    "total_frames": 4923,
+    "total_time": "00:01:22.432",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 10（日版 mono_h_a）（30775 ms）。"
+   ]
+  },
+  "options": {
+   "reverse_expansion_layers": 2,
+   "reverse_expansion_seed_tolerances": [
+    1,
+    2,
+    3
+   ],
+   "reverse_expansion_frame_half_widths": [
+    10,
+    20,
+    30
+   ],
+   "togepi_seed_reverse_frame_half_width": 40,
+   "japanese_starter": true
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 10,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "0C02",
+   "目标消耗帧": 3000,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 7,
+   "静态或野生": "静态",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "扩窗层数上限": 2,
+   "扩窗第1层Seed容差": 1,
+   "扩窗第1层帧半宽": 10,
+   "扩窗第2层Seed容差": 2,
+   "扩窗第2层帧半宽": 20,
+   "扩窗第3层Seed容差": 3,
+   "扩窗第3层帧半宽": 30,
+   "波克比野生反查帧半宽": 40,
+   "出闪录像": 0,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "jpn/bad-nx",
+  "plan": {
+   "request": {
+    "game": "fr_jpn_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "Static 1",
+    "category": "Starter",
+    "location": "",
+    "pokemon": "Squirtle",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": true,
+    "direct_seed": "0C02",
+    "direct_advances": 3000,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "0C02",
+    "method": "Static 1",
+    "pokemon": "Squirtle",
+    "level": 0,
+    "pid": "",
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "ability": "Any",
+    "ivs": {
+     "hp": 0,
+     "attack": 0,
+     "defense": 0,
+     "sp_attack": 0,
+     "sp_defense": 0,
+     "speed": 0
+    },
+    "hidden_type": "Any",
+    "hidden_power": 0,
+    "gender": "Any"
+   },
+   "initial_seed": {
+    "seed": "0C02",
+    "advances": 3000,
+    "total_frames": 4923,
+    "total_time": "00:01:22.432",
+    "seed_time": 30775,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 0,
+    "iv_average": 0.0,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 定点流程基线；仍需按具体目标完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "指定 Seed/帧数模式未执行筛选搜索，直接使用用户输入的目标参数。",
+    "指定 Seed 在 1 个模式中可达；已按启动等待最短选择 Seed 模式 10（日版 mono_h_a）（30775 ms）。"
+   ]
+  },
+  "options": {
+   "nx_model": 2,
+   "japanese_starter": true
+  },
+  "error": "搜索游戏 fr_jpn_nx 必须使用 NX 机型 1，不能写入 2"
+ },
+ {
+  "id": "searched-golbat/default",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "95594272",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 46,
+    "pid": "EE2F781E",
+    "shiny": "Star",
+    "nature": "Hardy",
+    "ability": "Inner Focus",
+    "ivs": {
+     "hp": 30,
+     "attack": 28,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 30
+    },
+    "hidden_type": "Psychic",
+    "hidden_power": 68,
+    "gender": "F"
+   },
+   "initial_seed": {
+    "seed": "7422",
+    "advances": 25296,
+    "total_frames": 29328,
+    "total_time": "00:08:11.027",
+    "seed_time": 64509,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 181,
+    "iv_average": 30.17,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 0；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ]
+  },
+  "options": {},
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "7422",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "searched-golbat/all-on",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "95594272",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 46,
+    "pid": "EE2F781E",
+    "shiny": "Star",
+    "nature": "Hardy",
+    "ability": "Inner Focus",
+    "ivs": {
+     "hp": 30,
+     "attack": 28,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 30
+    },
+    "hidden_type": "Psychic",
+    "hidden_power": 68,
+    "gender": "F"
+   },
+   "initial_seed": {
+    "seed": "7422",
+    "advances": 25296,
+    "total_frames": 29328,
+    "total_time": "00:08:11.027",
+    "seed_time": 64509,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 181,
+    "iv_average": 30.17,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 0；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ]
+  },
+  "options": {
+   "paralysis": true,
+   "false_swipe": true,
+   "continue_capture_after_shiny": true,
+   "record_shiny_video": true,
+   "stop_on_non_target_shiny": false,
+   "debug_log_output": 0,
+   "frame_parity_scheme": 0,
+   "seed_calibration_scheme": 1,
+   "seed_startup_scheme": 1
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 1,
+   "Seed启动方案": 1,
+   "调试日志输出": 0,
+   "帧奇偶修正方案": 0,
+   "目标Seed": "7422",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 1,
+   "点到为止": 1,
+   "出闪后继续抓捕": 1,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "出闪录像": 1,
+   "非目标闪光停止": 0
+  },
+  "can_start": true
+ },
+ {
+  "id": "searched-golbat/item",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "95594272",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 46,
+    "pid": "EE2F781E",
+    "shiny": "Star",
+    "nature": "Hardy",
+    "ability": "Inner Focus",
+    "ivs": {
+     "hp": 30,
+     "attack": 28,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 30
+    },
+    "hidden_type": "Psychic",
+    "hidden_power": 68,
+    "gender": "F"
+   },
+   "initial_seed": {
+    "seed": "7422",
+    "advances": 25296,
+    "total_frames": 29328,
+    "total_time": "00:08:11.027",
+    "seed_time": 64509,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 181,
+    "iv_average": 30.17,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 0；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ]
+  },
+  "options": {
+   "item_rng_mode": true,
+   "party_empty_slots": 3
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "7422",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 1,
+   "队伍空位数量": 3
+  },
+  "advanced": {
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "searched-golbat/expansion",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "95594272",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 46,
+    "pid": "EE2F781E",
+    "shiny": "Star",
+    "nature": "Hardy",
+    "ability": "Inner Focus",
+    "ivs": {
+     "hp": 30,
+     "attack": 28,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 30
+    },
+    "hidden_type": "Psychic",
+    "hidden_power": 68,
+    "gender": "F"
+   },
+   "initial_seed": {
+    "seed": "7422",
+    "advances": 25296,
+    "total_frames": 29328,
+    "total_time": "00:08:11.027",
+    "seed_time": 64509,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 181,
+    "iv_average": 30.17,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 0；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ]
+  },
+  "options": {
+   "reverse_expansion_layers": 2,
+   "reverse_expansion_seed_tolerances": [
+    1,
+    2,
+    3
+   ],
+   "reverse_expansion_frame_half_widths": [
+    10,
+    20,
+    30
+   ],
+   "togepi_seed_reverse_frame_half_width": 40
+  },
+  "user": {
+   "游戏版本文本": "火红",
+   "Seed模式": 0,
+   "NX机型": 1,
+   "Seed校准方案": 0,
+   "Seed启动方案": 0,
+   "调试日志输出": 1,
+   "帧奇偶修正方案": 1,
+   "目标Seed": "7422",
+   "目标消耗帧": 25296,
+   "目标宝可梦名称": "",
+   "目标全国图鉴编号": 42,
+   "静态或野生": "野生",
+   "宝可梦遭遇方法": "草丛",
+   "宝可梦遭遇地点": "华蓝洞窟1F",
+   "麻痹": 0,
+   "点到为止": 0,
+   "出闪后继续抓捕": 0,
+   "道具乱数模式": 0,
+   "队伍空位数量": 1
+  },
+  "advanced": {
+   "扩窗层数上限": 2,
+   "扩窗第1层Seed容差": 1,
+   "扩窗第1层帧半宽": 10,
+   "扩窗第2层Seed容差": 2,
+   "扩窗第2层帧半宽": 20,
+   "扩窗第3层Seed容差": 3,
+   "扩窗第3层帧半宽": 30,
+   "波克比野生反查帧半宽": 40,
+   "出闪录像": 0,
+   "非目标闪光停止": 1
+  },
+  "can_start": true
+ },
+ {
+  "id": "searched-golbat/bad-nx",
+  "plan": {
+   "request": {
+    "game": "fr_nx",
+    "tid": 0,
+    "sid": 38448,
+    "method": "All Wild Methods",
+    "category": "Grass",
+    "location": "Cerulean Cave 1F",
+    "pokemon": "Golbat",
+    "max_advances": 100000,
+    "min_advances": 3000,
+    "iv_min": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "iv_max": [
+     31,
+     31,
+     31,
+     31,
+     31,
+     31
+    ],
+    "shiny": "Star/Square",
+    "nature": "Any",
+    "gender": "Any",
+    "ability": "Any",
+    "hidden_type": "Any",
+    "initial_seed_result_count": 1,
+    "max_iv_combinations": 25000000,
+    "seed_mode": null,
+    "direct_mode": false,
+    "direct_seed": null,
+    "direct_advances": null,
+    "dunsparce_three_segment": false
+   },
+   "target": {
+    "target_seed": "95594272",
+    "method": "Wild 1",
+    "pokemon": "Golbat",
+    "level": 46,
+    "pid": "EE2F781E",
+    "shiny": "Star",
+    "nature": "Hardy",
+    "ability": "Inner Focus",
+    "ivs": {
+     "hp": 30,
+     "attack": 28,
+     "defense": 31,
+     "sp_attack": 31,
+     "sp_defense": 31,
+     "speed": 30
+    },
+    "hidden_type": "Psychic",
+    "hidden_power": 68,
+    "gender": "F"
+   },
+   "initial_seed": {
+    "seed": "7422",
+    "advances": 25296,
+    "total_frames": 29328,
+    "total_time": "00:08:11.027",
+    "seed_time": 64509,
+    "settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "selection": {
+    "iv_total": 181,
+    "iv_average": 30.17,
+    "rule": "highest_iv_total_then_lowest_advances"
+   },
+   "execution": {
+    "seed_mode": 0,
+    "game_settings": {
+     "sound": "mono",
+     "button_mode": "h",
+     "seed_button": "a",
+     "extra_button": "none"
+    }
+   },
+   "route_support": {
+    "level": "baseline_118",
+    "summary": "2.0 普通野生流程基线；仍需按地点完成实机验收。",
+    "can_start": true
+   },
+   "warnings": [
+    "已自动选择 Seed 模式 0；运行前必须确认游戏内 SOUND/BUTTON MODE 与该模式一致。"
+   ]
+  },
+  "options": {
+   "nx_model": 2
+  },
+  "error": "搜索游戏 fr_nx 必须使用 NX 机型 1，不能写入 2"
+ }
+]

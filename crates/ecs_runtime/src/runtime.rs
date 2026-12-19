@@ -603,6 +603,50 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
         });
     }
 
+    /// 变量在当前作用域的键，以及它是否在当前调用帧里。
+    /// SPEC-30：库函数只查当前调用帧和库内声明的变量，不能取到入口的同名时长。
+    fn variable(&self, address: &Address, name: &str) -> Result<((bool, String), bool), String> {
+        let key = self.program.variable_key(address, name.to_owned());
+        let local = self.frames.last().expect("有主帧").vars.contains_key(&key);
+        let present = local || self.frames[0].vars.contains_key(&key);
+        if !present
+            && self.frames.len() > 1
+            && !self.program.import_globals.contains(&key)
+            && self
+                .program
+                .import_globals
+                .contains(&(!key.0, key.1.clone()))
+        {
+            // 原版在未进入 WHILE 时，函数内局部变量未赋值，不能串用对方的值或按 0 发键。
+            return Err(format!("变量 {} 尚未赋值", key.1));
+        }
+        Ok((key, local))
+    }
+
+    /// `Read` 之后紧跟「常量或普通变量 + Index」时，返回那个下标的值。
+    fn plain_index(&self, pc: usize) -> Result<Option<Value>, ScriptError> {
+        let (Some(next), Some(Instruction { op: Op::Index, .. })) =
+            (self.program.code.get(pc + 1), self.program.code.get(pc + 2))
+        else {
+            return Ok(None);
+        };
+        match &next.op {
+            Op::Push(value) => Ok(Some(value.clone())),
+            Op::Read(name) if !name.starts_with('@') && !name.eq_ignore_ascii_case("$$TIME") => {
+                let (key, local) = self.variable(&next.address, name).map_err(|message| {
+                    ScriptError::new("SCRIPT_RUNTIME", message, &next.location)
+                })?;
+                let frame = if local {
+                    self.frames.last().expect("有主帧")
+                } else {
+                    &self.frames[0]
+                };
+                Ok(Some(frame.vars.get(&key).cloned().unwrap_or(Value::Int(0))))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn pop(&mut self) -> Value {
         self.values.pop().expect("编译器保证操作数栈平衡")
     }
@@ -643,27 +687,47 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
                 } else if name.eq_ignore_ascii_case("$$TIME") {
                     Value::Int(self.clock.now_ms().saturating_sub(self.started_at) as i32)
                 } else {
-                    // SPEC-30：库函数只查当前调用帧和库内声明的变量，不能取到入口的同名时长。
-                    let key = self.program.variable_key(&address, name);
-                    let value = self
-                        .frames
-                        .last()
-                        .expect("有主帧")
-                        .vars
-                        .get(&key)
-                        .or_else(|| self.frames[0].vars.get(&key));
-                    if value.is_none()
-                        && self.frames.len() > 1
-                        && !self.program.import_globals.contains(&key)
-                        && self
-                            .program
-                            .import_globals
-                            .contains(&(!key.0, key.1.clone()))
+                    let (key, local) = self.variable(&address, &name).map_err(script)?;
+                    let value = if local {
+                        self.frames.last().expect("有主帧").vars.get(&key)
+                    } else {
+                        self.frames[0].vars.get(&key)
+                    };
+                    // `$表[$i]`、`$表[3]`：紧随其后的是常量或变量下标再取元素时只取那一项，
+                    // 不复制整表，遍历大表不再是平方级（FR-43）。下标没有副作用，先后求值结果相同。
+                    if let Some(Value::Array(items)) = value
+                        && let Some(index) = self.plain_index(pc)?
                     {
-                        // 原版在未进入 WHILE 时，函数内局部变量未赋值，不能串用对方的值或按 0 发键。
-                        return Err(script(format!("变量 {} 尚未赋值", key.1)));
+                        let offset = index.int().map_err(script)?;
+                        let offset =
+                            usize::try_from(offset).map_err(|_| script("索引超出范围".into()))?;
+                        let item = items
+                            .get(offset)
+                            .cloned()
+                            .ok_or_else(|| script("索引超出范围或不能索引该类型".into()))?;
+                        self.values.push(item);
+                        self.cursor = Cursor::After(pc + 2);
+                        return Ok(());
                     }
-                    value.cloned().unwrap_or(Value::Int(0))
+                    // 紧随其后的元素赋值会立即把整表写回同一变量，直接取出避免每次整表复制。
+                    let in_place = matches!(
+                        self.program.code.get(pc + 1).map(|ins| &ins.op),
+                        Some(Op::SetIndex { .. })
+                    );
+                    match value {
+                        // 占位仍是数组，紧接的 Set 检查类型时与原值一致。
+                        Some(Value::Array(_)) if in_place => {
+                            let frame = if local {
+                                self.frames.last_mut().expect("有主帧")
+                            } else {
+                                &mut self.frames[0]
+                            };
+                            let slot = frame.vars.get_mut(&key).expect("已确认存在");
+                            std::mem::replace(slot, Value::Array(Vec::new()))
+                        }
+                        Some(value) => value.clone(),
+                        None => Value::Int(0),
+                    }
                 };
                 self.values.push(value);
             }
@@ -755,6 +819,15 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
                 let value = self.pop();
                 let item = index_value(value, offset).map_err(script)?;
                 self.values.push(item);
+            }
+            Op::SetIndex { depth, op } => {
+                // 下标与右值先求值，最后才读取数组，函数调用对同一数组的修改不会被旧快照覆盖。
+                let container = self.pop();
+                let value = self.pop();
+                let indices = self.args(depth);
+                let replaced =
+                    set_index(container, &indices, value, op.as_deref()).map_err(script)?;
+                self.values.push(replaced);
             }
             Op::Slice => {
                 let end = self.pop();
@@ -946,6 +1019,27 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
                 })
             }
             "LEN" => length_value(&args[0]).map_err(script)?,
+            // 文字识别交给宿主的外部函数表，模块名固定为 `@builtin`。
+            "OCR" => {
+                // 与自动任务预检一致：前四参为整数坐标，第五参为语言名。
+                for arg in &args[..4] {
+                    arg.int().map_err(script)?;
+                }
+                if !matches!(args[4], Value::Text(_)) {
+                    return Err(script("OCR 的第 5 个参数必须是字符串".into()));
+                }
+                let provider = self
+                    .external
+                    .as_mut()
+                    .ok_or_else(|| script("OCR 没有宿主实现".into()))?;
+                let value = provider
+                    .call("@builtin", "OCR", &args, loc)
+                    .map_err(|err| adapter(err, loc))?;
+                match value {
+                    Value::Text(_) => value,
+                    _ => return Err(script("OCR 必须返回字符串".into())),
+                }
+            }
             "APPEND" => {
                 let value = args.pop().expect("已验证参数数量");
                 append_value(args.pop().expect("已验证参数数量"), value).map_err(script)?
@@ -1108,10 +1202,48 @@ pub(crate) fn append_value(array: Value, value: Value) -> Result<Value, String> 
     Ok(Value::Array(values))
 }
 
+/// 替换数组元素（可多级）。新值与原元素类型不同时，整数可升为小数，其余报错。
+pub(crate) fn set_index(
+    container: Value,
+    indices: &[Value],
+    value: Value,
+    op: Option<&str>,
+) -> Result<Value, String> {
+    let Some((first, rest)) = indices.split_first() else {
+        return Ok(value);
+    };
+    let Value::Array(mut items) = container else {
+        return Err("数组元素赋值要求数组变量".into());
+    };
+    let index = usize::try_from(first.int()?)
+        .ok()
+        .filter(|&i| i < items.len())
+        .ok_or("数组下标越界")?;
+    let old = std::mem::replace(&mut items[index], Value::Void);
+    let new = if rest.is_empty() {
+        let mut new = match op {
+            Some(op) => crate::expr::binary(op, old.clone(), value)?,
+            None => value,
+        };
+        if let (Value::Double(_), Value::Int(n)) = (&old, &new) {
+            new = Value::Double(f64::from(*n));
+        }
+        if std::mem::discriminant(&old) != std::mem::discriminant(&new) {
+            return Err("数组元素类型必须一致".into());
+        }
+        new
+    } else {
+        set_index(old, rest, value, op)?
+    };
+    items[index] = new;
+    Ok(Value::Array(items))
+}
+
 pub(crate) fn index_value(value: Value, index: i32) -> Result<Value, String> {
     let index = usize::try_from(index).map_err(|_| "索引超出范围")?;
     match value {
-        Value::Array(mut v) if index < v.len() => Ok(v.remove(index)),
+        // 数组在这里被丢弃，取走元素不必挪动后面的项。
+        Value::Array(mut v) if index < v.len() => Ok(v.swap_remove(index)),
         Value::Text(v) => v
             .chars()
             .nth(index)

@@ -14,7 +14,7 @@
 export type Rect = { x: number; y: number; w: number; h: number };
 export type Level = 'debug' | 'info' | 'warn' | 'error';
 /** 日志来源。`video` 是自动流程中的视频故障与停机保护。 */
-export type LogSource = 'app' | 'hunt' | 'tid' | 'capture' | 'ocr' | 'video' | 'easycon' | 'script';
+export type LogSource = 'app' | 'hunt' | 'tid' | 'capture' | 'ocr' | 'video' | 'easycon' | 'script' | 'frlg';
 
 export interface LogEntry {
   id: number; // 会话内单调递增
@@ -837,6 +837,20 @@ export interface Commands {
   'notify.getQqBinding': { req: {}; res: QqBinding };
   'notify.cancelQqBinding': { req: {}; res: QqBinding };
   'notify.openQqGuide': { req: {}; res: { ok: boolean; error?: string } };
+
+  'frlg.options': { req: {}; res: FrlgOptions };
+  'frlg.settings': { req: {}; res: FrlgSettings };
+  /** 只改请求里出现的字段，其他已保存的字段保留；`request`、`options` 按子字段合并后整体校验（范围与规划、生成相同）。原件无效时返回 `CONFIG_INVALID`，请求无效时返回 `INVALID_PAYLOAD`，都不改动原件。 */
+  'frlg.saveSettings': { req: { settings: FrlgSettings }; res: null };
+  'frlg.package': { req: { packageDir: string }; res: FrlgPackageInfo };
+  /** 新的搜索开始时取消旧的；`frlg.cancelPlan` 取消正在进行的搜索。 */
+  'frlg.plan': { req: { request: FrlgPlanRequest }; res: FrlgPlan };
+  'frlg.cancelPlan': { req: {}; res: null };
+  /** 方案在所选脚本包、入口和选项下能否运行（与 `frlg.run` 首键前检查相同，不写盘）。路线支持见 `FrlgPlan.runSupport`。 */
+  'frlg.eligibility': { req: { packageDir: string; entry: FrlgEntry; request: FrlgPlanRequest; planId?: number; options: FrlgRunOptions }; res: { canRun: boolean; code?: string; reason: string | null } };
+  /** 生成工程并在脚本槽运行，运行态与停止沿用 `script.state` 和 `scripts.stop`；准备期间 `scripts.stop` 也会取消本次运行，返回 `STOPPED`。 */
+  /** `planId` 为 `frlg.plan` 的方案编号，运行沿用该方案；请求须与搜索时相同，否则返回 `PLAN_STALE`。 */
+  'frlg.run': { req: { packageDir: string; entry: FrlgEntry; request: FrlgPlanRequest; planId?: number; options: FrlgRunOptions; supervision: boolean }; res: { project: string; plan: unknown; seedMode: number } };
 }
 
 /**
@@ -879,6 +893,128 @@ export interface LabelTestResult {
 }
 
 export interface OcrRegion { id: string; label: string; group: 'pokemon' | 'shiny'; rect: Rect; isDefault: boolean; lastResult?: string }
+
+// ───────────────────────── 火红叶绿 ─────────────────────────
+/** 自动方案请求，字段与原版 `AutoSearchRequest` 相同（驼峰命名），缺省项由后端补齐。 */
+export interface FrlgPlanRequest {
+  game: string;
+  tid: number;
+  sid: number;
+  /** `Static 1` 或 `All Wild Methods` 等原版方法名 */
+  method: string;
+  category: string;
+  location: string;
+  pokemon: string;
+  maxAdvances: number;
+  minAdvances: number;
+  ivMin: number[];
+  ivMax: number[];
+  shiny: string;
+  nature: string;
+  gender: string;
+  ability: string;
+  hiddenType: string;
+  seedMode?: number | null;
+  directMode?: boolean;
+  directSeed?: string | null;
+  directAdvances?: number | null;
+  dunsparceThreeSegment?: boolean;
+}
+
+/** 2.0 运行选项，缺省值与原版 `EasyCon118Options` 相同。 */
+export interface FrlgRunOptions {
+  nxModel?: number | null;
+  paralysis?: boolean;
+  falseSwipe?: boolean;
+  continueCaptureAfterShiny?: boolean;
+  homeBufferAdaptiveThreshold?: boolean;
+  seedStartupScheme?: number;
+  /** 日版御三家临时模式 10，尚未接入，后端拒绝开启。 */
+  japaneseStarter?: boolean;
+  seedCalibrationScheme?: number;
+  /** 命中后更新预校准，记录存于配置目录的 `frlg/precalibration.json`，格式同原版。 */
+  updatePrecalibration?: boolean;
+  itemRngMode?: boolean;
+  partyEmptySlots?: number;
+  debugLogOutput?: number;
+  frameParityScheme?: number;
+  /** 当前存档已开启神秘礼物：帧奇偶只能用方案 1，预校准帧值单独记录。 */
+  mysteryGiftEnabled?: boolean;
+  recordShinyVideo?: boolean;
+  stopOnNonTargetShiny?: boolean;
+}
+
+export type FrlgEntry = 'formal' | 'timeline';
+
+/** 原版 `PlanSearchResult.to_dict()`，另附 `seedMode`。 */
+export interface FrlgPlan {
+  target: {
+    target_seed: string; method: string; pokemon: string; level: number; pid: string; shiny: string; nature: string; ability: string;
+    ivs: { hp: number; attack: number; defense: number; sp_attack: number; sp_defense: number; speed: number };
+    hidden_type: string; hidden_power: number; gender: string;
+  };
+  initial_seed: { seed: string; advances: number; total_frames: number; total_time: string; seed_time: number; settings: Record<string, unknown> };
+  selection: { iv_total: number; iv_average: number };
+  route_support: { level: string; summary: string; can_start: boolean };
+  warnings: string[];
+  search_summary: { matching_outcomes: number; reachable_outcomes: number; feasible_routes: number };
+  seedMode: number | null;
+  /** 方案编号，运行时传回。 */
+  planId: number;
+  runSupport: FrlgRunSupport;
+}
+
+/** 方案能否运行、哪些运行选项对它有效。 */
+export interface FrlgRunSupport {
+  canRun: boolean;
+  reason: string | null;
+  /** 麻痹、点到为止 */
+  captureOptions: boolean;
+  /** 道具乱数模式与队伍空位 */
+  itemRngMode: boolean;
+}
+
+export interface FrlgOptions {
+  games: string[];
+  methods: string[];
+  natures: string[];
+  /** 闪光筛选：Any、Star、Square、Star/Square */
+  shinyFilters: string[];
+  /** 个体结果的闪光分类 */
+  shininess: string[];
+  /** 按全国图鉴号排列，每个物种可有的特性英文名 */
+  abilities: string[][];
+  abilityZh: Record<string, string>;
+  /** 需要捕捉准备的定点目标图鉴号 */
+  captureSpecies: number[];
+  genders: string[];
+  hiddenTypes: string[];
+  /** 版本（fr/lg）→ 定点类别 → 目标英文名 */
+  statics: Record<'fr' | 'lg', Record<string, string[]>>;
+  wild: Record<'fr' | 'lg', Array<{ location: string; category: string; species: number[] }>>;
+  /** 按全国图鉴号排列的英文名，下标 0 为占位 */
+  species: string[];
+  speciesZh: Record<string, string>;
+  locationZh: Record<string, string>;
+}
+
+export interface FrlgPackageInfo {
+  dir: string; formal: boolean; timeline: boolean; libraries: number; labels: number; problem: string | null;
+  /** 主脚本与 lib 的指纹；检查未通过时为空 */
+  fingerprint?: string | null;
+  /** 已核对的脚本包版本，未登记的指纹为空 */
+  version?: string | null;
+  warnings?: string[];
+}
+
+/** 火红叶绿页面保存的设置，由前端自定结构。 */
+export interface FrlgSettings {
+  packageDir?: string;
+  request?: Partial<FrlgPlanRequest>;
+  options?: FrlgRunOptions;
+  entry?: FrlgEntry;
+  supervision?: boolean;
+}
 
 export interface Backend {
   request<K extends keyof Commands>(cmd: K, payload: Commands[K]['req']): Promise<Commands[K]['res']>;

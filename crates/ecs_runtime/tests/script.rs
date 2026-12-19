@@ -3313,3 +3313,562 @@ fn spec05_declarations_ignore_comments_strings_and_similar_names() {
         }
     }
 }
+
+/// 新版伊机控脚本的写法：数组元素赋值、IN、未闭合引号的 PRINT 片段、函数外 RETURN、OCR。
+#[test]
+fn newer_easycon_syntax_runs_with_the_same_results() {
+    use ecs_runtime::{ScriptExternal, ScriptValue};
+
+    struct Ocr(Vec<Vec<ScriptValue>>);
+    impl ScriptExternal for Ocr {
+        fn call(
+            &mut self,
+            module: &str,
+            name: &str,
+            args: &[ScriptValue],
+            _: &ScriptLocation,
+        ) -> Result<ScriptValue, AdapterError> {
+            assert_eq!((module, name), ("@builtin", "OCR"));
+            self.0.push(args.to_vec());
+            Ok(ScriptValue::Text("Wild ZUBAT appeared!".into()))
+        }
+    }
+
+    let code = "\
+$表 = [1, 2, 3]
+$表[1] = 20
+$表[2] += 5
+$格 = [[1, 2], [3, 4]]
+$格[1][0] = 30
+$小数 = [1.5]
+$小数[0] = 2
+$结果 = $表[0] & \",\" & $表[1] & \",\" & $表[2] & \",\" & $格[1][0] & \",\" & $小数[0]
+PRINT $结果
+IF \"ZUBAT\" IN OCR(310, 141, 360, 53, \"battle_names\")
+$有 = 2 in [1, 2]
+$无 = '3' in ['1']
+PRINT 命中 & $有 & $无
+ENDIF
+PRINT 还差 & 3 & \" 帧，才能完成
+RETURN
+PRINT 不会执行";
+    let program = compile_text("新语法.ecs", code).unwrap();
+    let (events, clock, mut pad, mut labels, mut output) = fixtures();
+    let mut ocr = Ocr(Vec::new());
+    {
+        let mut runtime =
+            ScriptRuntime::new("新语法", program, clock.clone(), &mut pad, &mut labels)
+                .with_output(&mut output)
+                .with_external(&mut ocr);
+        drain(&mut runtime, &clock).unwrap();
+    }
+    let prints: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|e| match e {
+            Event::Print(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        prints,
+        ["1,20,8,30,2", "命中truefalse", "还差3\" 帧，才能完成"]
+    );
+    assert_eq!(
+        ocr.0,
+        [vec![
+            ScriptValue::Int(310),
+            ScriptValue::Int(141),
+            ScriptValue::Int(360),
+            ScriptValue::Int(53),
+            ScriptValue::Text("battle_names".into()),
+        ]]
+    );
+
+    for (code, error) in [
+        ("$表 = [1]\n$表[1] = 2", "数组下标越界"),
+        ("$表 = [1]\n$表[0] = 'a'", "数组元素类型必须一致"),
+        ("$表 = 1\n$表[0] = 2", "数组元素赋值要求数组变量"),
+        ("$a = 1 IN 2", "IN 需要字符串或同类型数组"),
+        ("$a = OCR(1, 2, 3, 4, 'x')", "OCR 没有宿主实现"),
+    ] {
+        let program = compile_text("错误.ecs", code).unwrap();
+        let (_, clock, mut pad, mut labels, _) = fixtures();
+        let mut runtime = ScriptRuntime::new("错误", program, clock.clone(), &mut pad, &mut labels);
+        let message = drain(&mut runtime, &clock).unwrap_err().to_string();
+        assert!(message.contains(error), "{code}: {message}");
+    }
+    assert!(
+        compile_text("返回.ecs", "RETURN 1")
+            .unwrap_err()
+            .to_string()
+            .contains("函数外的 RETURN")
+    );
+}
+
+/// 新版脚本把数千项 Seed 表写成一行数组字面量。
+#[test]
+fn long_array_literals_compile() {
+    let items: Vec<String> = (0..5000).map(|i| i.to_string()).collect();
+    let code = format!("$表 = [{}]\n$末 = $表[4999]", items.join(","));
+    assert!(compile_text("长表.ecs", &code).is_ok());
+}
+
+/// 运行脚本（OCR 固定返回一段文本），返回执行结果与是否发出 A 键。
+fn run_with_ocr(code: &str) -> (Result<(), ecs_runtime::ScriptError>, bool) {
+    use ecs_runtime::{ScriptExternal, ScriptValue};
+    struct Ocr;
+    impl ScriptExternal for Ocr {
+        fn call(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &[ScriptValue],
+            _: &ScriptLocation,
+        ) -> Result<ScriptValue, AdapterError> {
+            Ok(ScriptValue::Text("Wild ZUBAT".into()))
+        }
+    }
+    let program = compile_text("预检.ecs", code).unwrap();
+    let (events, clock, mut pad, mut labels, mut output) = fixtures();
+    let mut ocr = Ocr;
+    let result = {
+        let mut run = ScriptRuntime::new("预检", program, clock.clone(), &mut pad, &mut labels)
+            .with_output(&mut output)
+            .with_external(&mut ocr);
+        drain(&mut run, &clock)
+    };
+    let pressed = events
+        .borrow()
+        .iter()
+        .any(|e| matches!(e, Event::Input(_, input) if *input == button("A", false)));
+    (result, pressed)
+}
+
+/// FR-24：自动任务的类型预检必须认识新版语法，不能 panic，也不能放过必然失败的写法。
+#[test]
+fn fr24_automation_precheck_understands_newer_syntax() {
+    for (code, ok) in [
+        // 评审最小反例：OCR 曾直接 panic（no entry found for key）。
+        ("$s = OCR(0, 0, 10, 10, \"eng\")\nPRINT $s", true),
+        (
+            "IF \"ZUBAT\" IN OCR(1, 2, 3, 4, \"eng\")\nA 37\nENDIF",
+            true,
+        ),
+        ("$s = OCR(\"x\", 0, 10, 10, \"eng\")", false),
+        ("A OCR(0, 0, 1, 1, \"eng\")", false),
+        // 元素赋值：合法写法曾被误报“不能把 INT 赋给 ARRAY”，字符串下标曾逃过预检。
+        ("$a = [1, 2]\n$a[0] = 3\nA $a[0]", true),
+        ("$a = [1, 2]\n$a[1] += 35\nA $a[1]", true),
+        ("$g = [[1], [2]]\n$g[1][0] = 37\nA $g[1][0]", true),
+        ("$d = [1.5]\n$d[0] = 2", true),
+        ("$g = [[1]]\n$g[\"坏\"] = [2]", false),
+        ("$a = [1]\n$a[0] = 'x'", false),
+        ("$a = [true]\n$a[0] = 37", false),
+        ("$s = 'ab'\n$s[0] = 'c'", false),
+        ("$a = 5\n$a[0] = 1", false),
+        // 覆盖后的元素不能沿用旧值决定分支。
+        ("$a = [0]\n$a[0] = 1\nIF $a[0]\nA 37\nENDIF", true),
+        // IN：合法成员判断曾被拒，整数 IN 整数曾被当作 DynamicInt 放过。
+        ("$b = \"a\" IN \"abc\"\nIF $b\nA 37\nENDIF", true),
+        ("$c = 1 IN [1, 2]\nIF $c\nA 37\nENDIF", true),
+        ("WAIT (1 IN 2)", false),
+        ("$x = 1 IN 'abc'", false),
+        ("A (\"a\" IN \"abc\")", false),
+        // 顶层 RETURN 之后的不可达下标不能被当作已执行的读取。
+        (
+            "$t = [37] + [true]\nFOR $i = 0 TO 1\nIF $i == 1\nRETURN\nENDIF\nA $t[$i]\nNEXT",
+            true,
+        ),
+        (
+            "$t = [37] + [true]\nFOR $i = 0 TO 1\nIF $i == 1\nBREAK\nENDIF\nA $t[$i]\nNEXT",
+            true,
+        ),
+        ("$t = [37] + [true]\nFOR $i = 0 TO 1\nA $t[$i]\nNEXT", false),
+    ] {
+        let program = compile_text("预检.ecs", code).unwrap();
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            program.validate_automation_types(&[])
+        }))
+        .unwrap_or_else(|_| panic!("预检 panic：{code}"));
+        let (executed, _) = run_with_ocr(code);
+        assert_eq!(checked.is_ok(), ok, "预检 {code}: {checked:?}");
+        assert_eq!(executed.is_ok(), ok, "运行 {code}: {executed:?}");
+    }
+}
+
+/// FR-24 属性：枚举元素类型、下标形式、赋值运算与右值类型的组合，预检从不 panic，
+/// 也从不拒绝实际能运行的脚本；下标和类型都确定时，必然失败的写法须被预检拦下。
+#[test]
+fn fr24_property_set_index_precheck_never_rejects_a_running_script() {
+    let arrays = [
+        ("[1, 2]", "INT"),
+        ("[true, false]", "BOOL"),
+        ("[1.5, 2.5]", "DOUBLE"),
+        ("['a', 'b']", "STRING"),
+        ("[[1], [2]]", "ARRAY"),
+        ("[1] + [true]", "MIXED"),
+    ];
+    let indices = ["0", "1", "2", "-1", "'x'", "LEN($a) - 1", "RAND(1)"];
+    let values = ["3", "true", "2.5", "'c'", "[9]", "OCR(0, 0, 1, 1, 'e')"];
+    let mut checked = 0;
+    for (array, element) in arrays {
+        for index in indices {
+            for value in values {
+                for op in ["=", "+=", "&="] {
+                    let code = format!("$a = {array}\n$a[{index}] {op} {value}\nPRINT $a");
+                    let program = compile_text("属性.ecs", &code).unwrap();
+                    let pre = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        program.validate_automation_types(&[])
+                    }))
+                    .unwrap_or_else(|_| panic!("预检 panic：{code}"));
+                    let (run, _) = run_with_ocr(&code);
+                    if run.is_ok() {
+                        assert!(pre.is_ok(), "预检误拒：{code}: {pre:?}");
+                    }
+                    // 下标是字面字符串、或纯赋值的类型确定冲突时，运行必然失败，预检须拦下。
+                    let value_kind = match value {
+                        "3" => "INT",
+                        "true" => "BOOL",
+                        "2.5" => "DOUBLE",
+                        "[9]" => "ARRAY",
+                        _ => "STRING",
+                    };
+                    let certain = index == "'x'"
+                        || op == "="
+                            && element != "MIXED"
+                            && element != value_kind
+                            && !(element == "DOUBLE" && value_kind == "INT");
+                    if certain {
+                        assert!(run.is_err(), "应运行失败：{code}");
+                        assert!(pre.is_err(), "预检漏检：{code}");
+                    }
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 6 * 7 * 6 * 3);
+}
+
+fn prints(events: &Events) -> Vec<String> {
+    events
+        .borrow()
+        .iter()
+        .filter_map(|e| match e {
+            Event::Print(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// FR-32：元素赋值在下标与右值求值完成后才取数组，函数对同一数组的改写不会被旧快照覆盖。
+/// 属性：遍历函数改写位置、被赋值位置以及副作用位于下标还是右值，结果与引用语义模型一致。
+#[test]
+fn fr32_set_index_keeps_writes_made_while_evaluating_index_and_value() {
+    // 评审最小反例：修复前输出 10,1（$a[0] = 99 被覆盖）。
+    let code = "$a = [10, 20]\nFUNC f(): INT\n$a[0] = 99\nRETURN 1\nENDFUNC\n$a[1] = f()\n\
+                $s = $a[0] & \",\" & $a[1]\nPRINT $s";
+    let program = compile_text("快照.ecs", code).unwrap();
+    program.validate_automation_types(&[]).unwrap();
+    let (events, clock, mut pad, mut labels, mut output) = fixtures();
+    {
+        let mut run = ScriptRuntime::new("快照", program, clock.clone(), &mut pad, &mut labels)
+            .with_output(&mut output);
+        drain(&mut run, &clock).unwrap();
+    }
+    assert_eq!(prints(&events), ["99,1"]);
+
+    for touched in 0..3 {
+        for target in 0..3 {
+            for in_index in [false, true] {
+                let assign = if in_index {
+                    format!("$a[f() - 1 + {target}] = 7")
+                } else {
+                    format!("$a[{target}] = f() + 6")
+                };
+                let code = format!(
+                    "$a = [1, 2, 3]\nFUNC f(): INT\n$a[{touched}] += 100\nRETURN 1\nENDFUNC\n\
+                     {assign}\n$s = $a[0] & \",\" & $a[1] & \",\" & $a[2]\nPRINT $s"
+                );
+                let mut model = [1, 2, 3];
+                model[touched] += 100;
+                model[target] = 7;
+                let expected = format!("{},{},{}", model[0], model[1], model[2]);
+                let program = compile_text("快照.ecs", &code).unwrap();
+                program.validate_automation_types(&[]).unwrap();
+                let (events, clock, mut pad, mut labels, mut output) = fixtures();
+                {
+                    let mut run =
+                        ScriptRuntime::new("快照", program, clock.clone(), &mut pad, &mut labels)
+                            .with_output(&mut output);
+                    drain(&mut run, &clock).unwrap();
+                }
+                assert_eq!(prints(&events), [expected], "{code}");
+            }
+        }
+    }
+}
+
+fn print_output(code: &str) -> Result<Vec<String>, String> {
+    let program = compile_text("打印.ecs", code).map_err(|e| e.to_string())?;
+    let (events, clock, mut pad, mut labels, mut output) = fixtures();
+    {
+        let mut run = ScriptRuntime::new("打印", program, clock.clone(), &mut pad, &mut labels)
+            .with_output(&mut output);
+        drain(&mut run, &clock).map_err(|e| e.to_string())?;
+    }
+    Ok(prints(&events))
+}
+
+/// FR-31：引号开头的合法表达式照常求值，只有未闭合引号回退原文；`#` 注释与后续 `&` 照常生效。
+#[test]
+fn fr31_print_evaluates_quoted_expressions_and_keeps_comments_and_joins() {
+    for (code, expected) in [
+        // 评审最小反例：修复前原样输出表达式文本。
+        ("$s = \"A\"\nPRINT \"hi \" + $s", "hi A"),
+        ("PRINT \"ab\"[0]", "a"),
+        ("$s = \"AB\"\nPRINT \"A\" IN $s", "true"),
+        ("PRINT (1 + 2) & 个", "3个"),
+        // 转义后的右引号不算闭合，按原文输出。
+        ("PRINT \"abc\\\"", "\"abc\\\""),
+        // 未闭合引号之后的注释与 & 插值照常处理。
+        ("PRINT 还差 & 3 & \" 帧 # 注释", "还差3\" 帧"),
+        ("$n = 5\nPRINT \"还差 & $n & 帧", "\"还差5帧"),
+        ("$n = 5\nPRINT it's & $n", "it's5"),
+        ("PRINT 还差 & 3 & \" 帧，才能完成", "还差3\" 帧，才能完成"),
+        // 闭合字符串里的 # 与 & 仍属于字符串。
+        ("PRINT \"a#b & c\" # 说明", "a#b & c"),
+    ] {
+        assert_eq!(print_output(code).unwrap(), [expected], "{code}");
+    }
+    // 引号开头但并非未闭合的错误仍在编译期报告，不能悄悄打印原文。
+    assert!(print_output("PRINT \"a\" +").is_err());
+}
+
+/// FR-31 属性：由变量、闭合字符串、未闭合引号片段和普通文本任意组合（可带行尾注释），
+/// 输出等于逐段求值后的拼接。
+#[test]
+fn fr31_property_print_fragments_follow_the_reference_model() {
+    let fragments: [(&str, &str); 7] = [
+        ("$n", "5"),
+        ("\"闭合\"", "闭合"),
+        ("'单引'", "单引"),
+        ("文本", "文本"),
+        ("it's", "it's"),
+        ("\"未闭合", "\"未闭合"),
+        ("(2 * 3)", "6"),
+    ];
+    let mut checked = 0;
+    for a in 0..fragments.len() {
+        for b in 0..fragments.len() {
+            for c in 0..fragments.len() {
+                for comment in ["", " # 注释 & $n"] {
+                    let picked = [fragments[a], fragments[b], fragments[c]];
+                    // 未闭合引号之后再出现同种引号时两者会配对，不属于本属性的输入。
+                    let text: Vec<_> = picked.iter().map(|f| f.0).collect();
+                    let line = text.join(" & ");
+                    let crosses = |q: char| {
+                        picked.iter().enumerate().any(|(i, f)| {
+                            f.0.matches(q).count() % 2 == 1
+                                && picked[i + 1..].iter().any(|g| g.0.contains(q))
+                        })
+                    };
+                    if crosses('"') || crosses('\'') {
+                        continue;
+                    }
+                    let expected: String = picked.iter().map(|f| f.1).collect();
+                    let code = format!("$n = 5\nPRINT {line}{comment}");
+                    assert_eq!(print_output(&code).unwrap(), [expected], "{code}");
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 500, "{checked}");
+}
+
+/// 在与 Windows 主线程相同的 1 MB 栈上运行，复现评审所述的栈溢出终止。
+fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// FR-25：记号上限放宽后，左结合长链和连续下标仍受语法树高度上限约束，
+/// 1 MB 栈上编译、预检、执行与析构均不会溢出。
+#[test]
+fn fr25_long_left_chains_are_rejected_without_overflowing_the_stack() {
+    on_small_stack(|| {
+        // 评审最小反例：60,001 个记号的加法链与 20,000 级连续下标。
+        for code in [
+            format!("$x = 1{}", " + 1".repeat(30_000)),
+            format!("$a = [0]\n$x = $a{}", "[0]".repeat(20_000)),
+            format!("$x = 1{}", " and 1".repeat(30_000)),
+        ] {
+            let error = compile_text("长链.ecs", &code).unwrap_err();
+            assert!(error.to_string().contains("表达式嵌套过深"), "{error}");
+        }
+        // 扁平的长数组字面量不受影响。
+        let items: Vec<String> = (0..20_000).map(|i| i.to_string()).collect();
+        let code = format!(
+            "$表 = [{}]\n$末 = $表[19999]\nA $末 - 19962",
+            items.join(",")
+        );
+        let program = compile_text("长表.ecs", &code).unwrap();
+        program.validate_automation_types(&[]).unwrap();
+    });
+}
+
+/// FR-25 属性：长度为 n 的加法链在高度上限内可编译、预检并算出 n + 1，超出时统一报错。
+#[test]
+fn fr25_property_chain_length_boundary() {
+    on_small_stack(|| {
+        for n in (0..=300).step_by(17).chain([254, 255, 256]) {
+            let code = format!("$x = 1{}\n$y = $x - {n}\nA $y + 36", " + 1".repeat(n));
+            match compile_text("链.ecs", &code) {
+                Ok(program) => {
+                    assert!(n < 256, "{n}");
+                    program.validate_automation_types(&[]).unwrap();
+                    let (events, clock, mut pad, mut labels, _) = fixtures();
+                    let mut run =
+                        ScriptRuntime::new("链", program, clock.clone(), &mut pad, &mut labels);
+                    drain(&mut run, &clock).unwrap();
+                    assert!(
+                        events
+                            .borrow()
+                            .contains(&Event::Input(37, button("A", false))),
+                        "{n}"
+                    );
+                }
+                Err(error) => {
+                    assert!(n >= 256, "{n}: {error}");
+                    assert!(error.to_string().contains("表达式嵌套过深"));
+                }
+            }
+        }
+    });
+}
+
+fn run_prints(code: &str) -> Result<Vec<String>, String> {
+    let program = compile_text("取值.ecs", code).map_err(|error| error.message)?;
+    let (events, clock, mut pad, mut labels, mut output) = fixtures();
+    {
+        let mut run = ScriptRuntime::new("取值", program, clock.clone(), &mut pad, &mut labels)
+            .with_output(&mut output);
+        drain(&mut run, &clock).map_err(|error| error.message)?;
+    }
+    Ok(prints(&events))
+}
+
+/// FR-43：与内建函数或表达式关键字同名的函数永远调不到，定义时就报错；只是前缀相同的名字照常可用。
+#[test]
+fn fr43_functions_named_like_builtins_or_keywords_are_rejected() {
+    for name in [
+        "OCR", "ocr", "In", "IN", "Wait", "PRINT", "len", "and", "True",
+    ] {
+        for code in [
+            format!("FUNC {name}(): INT\nRETURN 1\nENDFUNC\nA 30"),
+            format!("EXTERN FUNC {name}(): INT FROM \"宿主\"\nA 30"),
+        ] {
+            let error = compile_text("同名.ecs", &code).unwrap_err();
+            assert!(error.message.contains("同名"), "{code}: {}", error.message);
+        }
+    }
+    // 修复前的最小反例：定义了 OCR 却被内建 OCR 劫持；现在定义即报错。
+    assert!(
+        compile_text(
+            "x.ecs",
+            "FUNC OCR($a: INT): INT\nRETURN 7\nENDFUNC\nPRINT OCR(1)"
+        )
+        .is_err()
+    );
+    assert_eq!(
+        run_prints("FUNC OCR名称(): INT\nRETURN 7\nENDFUNC\n$v = OCR名称()\nPRINT $v").unwrap(),
+        ["7"]
+    );
+}
+
+/// FR-43 性质：`$表[$i]`、`$表[常量]` 只取一项的快路径与一般求值（`$表[$i * 1]`）结果与报错逐一相同，
+/// 主脚本与函数局部变量都一样。
+#[test]
+fn fr43_property_plain_index_reads_match_general_evaluation() {
+    let mut seed = 0x51_u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as i64
+    };
+    for trial in 0..120 {
+        let n = (next() % 6) as usize;
+        let items: Vec<String> = (0..n).map(|_| (next() % 1000).to_string()).collect();
+        let table = format!("[{}]", items.join(", "));
+        let k = next() % (n as i64 + 4) - 2;
+        let index = match trial % 4 {
+            0 => format!("{k}"),
+            1 => "$i".to_owned(),
+            2 => "$未赋值".to_owned(),
+            _ => "$文字".to_owned(),
+        };
+        let general = match trial % 4 {
+            0 => format!("{k} * 1"),
+            _ => format!("{index} * 1"),
+        };
+        let wrap = |expr: &str, in_function: bool| {
+            let body =
+                format!("$表 = {table}\n$i = {k}\n$文字 = \"x\"\n$v = $表[{expr}]\nPRINT $v");
+            if in_function {
+                format!("FUNC 取(): INT\n{body}\nRETURN 0\nENDFUNC\n$r = 取()")
+            } else {
+                body
+            }
+        };
+        for in_function in [false, true] {
+            let fast = run_prints(&wrap(&index, in_function));
+            let slow = run_prints(&wrap(&general, in_function));
+            let fast_ok = fast.as_ref().ok();
+            if trial % 4 == 3 {
+                // 文字下标两条路都报错；乘法先报类型错，这里只比较是否成功。
+                assert_eq!(fast.is_ok(), slow.is_ok(), "{trial} {fast:?} {slow:?}");
+            } else {
+                assert_eq!(fast, slow, "{trial} {in_function}");
+            }
+            if (0..n as i64).contains(&k) && trial % 4 < 2 {
+                assert_eq!(fast_ok, Some(&vec![items[k as usize].clone()]), "{trial}");
+            }
+        }
+    }
+}
+
+/// FR-43：遍历大表不再随表长平方增长（修复前每次 `$表[$i]` 都复制整表）。
+#[test]
+fn fr43_walking_a_large_table_is_linear() {
+    let elapsed = |n: usize, index: &str| {
+        let items: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        let code = format!(
+            "$表 = [{}]\n$和 = 0\nFOR $i = 0 TO {}\n$和 += $表[{index}]\nNEXT\nPRINT $和",
+            items.join(","),
+            n - 1
+        );
+        let start = std::time::Instant::now();
+        let out = run_prints(&code).unwrap();
+        (start.elapsed(), out)
+    };
+    let (fast, sum) = elapsed(8_000, "$i");
+    let (slow, general) = elapsed(8_000, "$i * 1");
+    assert_eq!(sum, general);
+    assert!(fast * 4 < slow, "只取一项 {fast:?}，整表复制 {slow:?}");
+}
+
+/// P3：元素赋值的下标里有带转义引号的字符串时，`\"` 与 `\]` 不提前结束引号或下标。
+#[test]
+fn indexed_assignment_skips_escaped_quotes_inside_the_index() {
+    assert_eq!(
+        run_prints("$a = [0, 0, 0]\n$a[LEN(\"\\\"]\")] = 5\n$v = $a[2]\nPRINT $v").unwrap(),
+        ["5"]
+    );
+}

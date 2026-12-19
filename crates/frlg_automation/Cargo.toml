@@ -1,0 +1,20 @@
+[package]
+name = "frlg_automation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ecs_assets = { path = "../ecs_assets" }
+frlg_rng = { path = "../frlg_rng" }
+regex = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.11.3"
+
+[features]
+# 测试用的合成 2.0 脚本包，供本库和网关在没有用户脚本包时跑完整的生成、包检与准备期用例（FR-45）。
+testkit = []
+

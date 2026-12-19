@@ -120,6 +120,22 @@ Assert-Plan 'shared filter names' @{ ChangedFiles = @('crates/filter_names.rs') 
     "$coreTest -p core_scenarios --test starter"
     "$coreTest -p core_scenarios --test tid"
 )
+# 火红叶绿模块只由网关接入：公开入口变化测自身、下游与网关，内部实现只测自身，均无无头场景。
+Assert-Plan 'FRLG RNG public API' @{ ChangedFiles = @('crates/frlg_rng/src/lib.rs') } @(
+    $architecture
+    "$coreTest -p bdsp_core_gateway --features specta"
+    "$coreTest -p frlg_rng"
+    "$coreTest -p frlg_automation"
+)
+Assert-Plan 'FRLG automation public API' @{ ChangedFiles = @('crates/frlg_automation/src/lib.rs') } @(
+    $architecture
+    "$coreTest -p bdsp_core_gateway --features specta"
+    "$coreTest -p frlg_automation"
+)
+Assert-Plan 'FRLG automation implementation' @{ ChangedFiles = @('crates/frlg_automation/src/project.rs') } @(
+    $architecture
+    "$coreTest -p frlg_automation"
+)
 Assert-Plan 'gateway implementation' @{ ChangedFiles = @('crates/bdsp_core_gateway/src/gateway.rs') } @(
     $frontendAndShell[0]
     $frontendAndShell[1]

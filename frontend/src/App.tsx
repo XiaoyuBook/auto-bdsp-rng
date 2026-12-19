@@ -19,6 +19,7 @@ import { RecordsPage } from './pages/Records';
 import { CapturePage, OcrPage, ScriptPage } from './pages/Tools';
 import { LabelPage } from './pages/LabelEditor';
 import { IvPage } from './pages/IvTool';
+import { FrlgPage } from './pages/Frlg';
 import { Modal, useMedia } from './ui/common';
 import { VideoStage } from './ui/VideoStage';
 import type { PreviewPreferences } from './contract/types';
@@ -50,7 +51,7 @@ export function App() {
     let active = true;
     let unsubscribe: (() => void) | undefined;
     if (desktopBackend) {
-      if (!secondary) setState(() => ({ nav: { page: 'static', seq: 0 } }));
+      if (!secondary) setState((s) => ({ nav: { page: s.ui.game === 'frlg' ? 'frlg' : 'static', seq: 0 } }));
       try {
         unsubscribe = connectBackend(desktopBackend, { mainTauriWindow: !secondary && isTauri });
       } catch (error) {
@@ -74,7 +75,7 @@ export function App() {
       unsubscribe = connectBackend(sample);
       const params = new URLSearchParams(location.search);
       const scene = secondary ? 'setup' : selected?.id ?? ((params.get('scene') as SceneId) || 'setup');
-      setState(() => ({ nav: { page: 'hunt', seq: 0 } }));
+      setState((s) => ({ nav: { page: s.ui.game === 'frlg' ? 'frlg' : 'hunt', seq: 0 } }));
       sample.boot(scene);
       if (!secondary) {
         const page = selected ? null : params.get('page');
@@ -218,6 +219,7 @@ function Shell({ onScene }: { onScene?: (id: string) => void }) {
                 {page === 'ocr' && <OcrPage />}
                 {page === 'label' && <LabelPage />}
                 {page === 'records' && <RecordsPage />}
+                {page === 'frlg' && <FrlgPage />}
               </div>
             </div>
           </main>

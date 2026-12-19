@@ -40,7 +40,7 @@ cargo build --locked --manifest-path tauri-shell/Cargo.toml --release
 - `Cargo.toml`、`src/lib.rs` 和 `src/api`、`src/contract`、`src/types` 等契约文件默认联动测试调用方。若在实现文件改动时间单位、排队顺序、失败或重试语义，用 `-PublicContract <crate>` 显式扩测。
 - `core_scenarios` 的测试目标与 [tests](core_scenarios/tests/) 下的 Rust 文件同名。定点过帧、补救校正和 TID 回放可运行 `cargo test --locked --manifest-path crates/Cargo.toml -p core_scenarios --test advance_parameters --test hunt --test blink --test tid`。`ecs_runtime`、`bdsp_automation` 和 `bdsp_core_gateway` 公开契约的选测都包含 `advance_parameters`。检查脚本文字识别依赖运行 `cargo test --locked --manifest-path crates/Cargo.toml -p core_scenarios --test ocr_readiness`。上述三个模块和 `ecs_assets`、`vision_ops`、`bdsp_actions` 的公开契约变化会选中该场景。配置文件保护由 `bdsp_core_gateway` 的 `hunt_transactions` 覆盖。实机验收见[设备复测安排](../docs/HARDWARE_VALIDATION.md)。
 - 每次都先运行文档门禁 `node scripts/verify-docs.mjs`，改到门禁本身或全量验收时再跑 `node --test scripts/verify-docs.test.mjs`。规则见[编码规则](../docs/CODING_RULES.md)的 R.6、R.7。
-- Rust 内核改动会运行 `check-rust-architecture.ps1`。它检查 15 个成员、单向依赖、通用底座的可选特性、工作区 GUI 依赖及 8 个底座的领域词表。
+- Rust 内核改动会运行 `check-rust-architecture.ps1`。它检查 17 个成员、单向依赖、通用底座的可选特性、工作区 GUI 依赖及 8 个底座的领域词表。
 
 Windows CI 先运行选测脚本的回归断言，再运行 `-Full`。发布候选也用同一命令，Rust 测试离线执行。新环境先准备子模块、安装前端依赖，并填充两份 Cargo 锁文件对应的依赖缓存。
 
