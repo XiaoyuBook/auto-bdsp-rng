@@ -234,7 +234,10 @@ fn masked_sqdiff_normed(search: &RgbaImage, template: &RgbaImage) -> ImageLabelM
     for (i, pixel) in template.bytes().chunks_exact(4).enumerate() {
         if pixel[3] != 0 {
             points.push((i % tw, i / tw, [pixel[0], pixel[1], pixel[2]]));
-            templ2 += pixel[..3].iter().map(|&v| u64::from(v) * u64::from(v)).sum::<u64>();
+            templ2 += pixel[..3]
+                .iter()
+                .map(|&v| u64::from(v) * u64::from(v))
+                .sum::<u64>();
         }
     }
     let bytes = search.bytes();

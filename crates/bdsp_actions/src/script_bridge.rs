@@ -12,7 +12,9 @@ use ecs_runtime::{
 };
 use video_hub::{FrameHub, RawFrame, VideoError};
 use vision_ops::{
-    image_label::{ExtendedMode, LabelDialect, SearchMethod, match_image_label_in, score_text_label},
+    image_label::{
+        ExtendedMode, LabelDialect, SearchMethod, match_image_label_in, score_text_label,
+    },
     ocr::{OcrConstraint, OcrEngine, OcrError, OcrPath},
     pixel::{ImageView, PixelError, Rect, RgbaImage, decode_image, image_has_alpha},
 };
@@ -317,7 +319,7 @@ impl<'a> VisionLabelEvaluator<'a> {
             self.mode,
             self.dialect,
         )
-            .map_err(|error| adapter_error("LABEL_INVALID", error.to_string()))?;
+        .map_err(|error| adapter_error("LABEL_INVALID", error.to_string()))?;
         score
             .ecs_value(method)
             .map_err(|_| adapter_error("LABEL_INVALID", "图像标签分数超出 ECS 有符号整数范围"))

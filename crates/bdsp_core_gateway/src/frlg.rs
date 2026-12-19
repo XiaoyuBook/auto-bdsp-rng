@@ -17,9 +17,12 @@ use std::{
 use bdsp_actions::timing::frame_image;
 use ecs_runtime::{AdapterError, ScriptExternal, ScriptLocation, ScriptValue, compile_bundle};
 use frlg_automation::{
-    package::{inspect_package, load_bundle},
+    package::{
+        EXPECTED_SCRIPT_FILE_COUNT, PackageInfo, ScriptCorpus, inspect_package, load_bundle,
+        script_corpus,
+    },
     precalibration::{Context, MARKER_PREFIX as PRECALIBRATION_PREFIX, Store},
-    project::{Entry, PlanSummary, RunOptions, write_project_with},
+    project::{Entry, PlanSummary, RunOptions, configure_template, write_project_with},
     supervisor::StageSupervisor,
 };
 use frlg_rng::{
@@ -69,6 +72,7 @@ impl FrlgRunHooks {
             supervisor: StageSupervisor::new(self.supervision),
             precalibration: self.precalibration.clone(),
             marker: None,
+            first: None,
         }
     }
 }
@@ -78,10 +82,26 @@ pub(crate) struct FrlgSession {
     supervisor: StageSupervisor,
     precalibration: Option<(Store, Context)>,
     marker: Option<String>,
+    /// 首个登记的停止原因（阶段故障或视频问题），之后不再改变。
+    first: Option<FrlgEnd>,
+}
+
+/// 一次运行的唯一结束原因。只有 `Completed` 会保存预校准命中。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FrlgEnd {
+    /// 脚本自然结束，未取消、未出错、无故障。
+    Completed,
+    /// 阶段监督登记的故障（脚本 FAIL 或阶段超时）。
+    Fault(String),
+    /// 视频失效或不再是 1920×1080。
+    Video(String),
+    /// 玩家停止、控制器断开或脚本报错。
+    Stopped,
 }
 
 impl FrlgSession {
-    pub(crate) fn observe(&mut self, message: &str, now_ms: u64) {
+    /// 处理一条脚本输出。返回 `false` 表示脚本已主动报告失败，调用方应在这条输出处中断本批指令。
+    pub(crate) fn observe(&mut self, message: &str, now_ms: u64) -> bool {
         self.supervisor.observe(message, now_ms);
         if self.precalibration.is_some()
             && self.marker.is_none()
@@ -89,18 +109,51 @@ impl FrlgSession {
         {
             self.marker = Some(message.to_owned());
         }
+        if self.supervisor.failed() {
+            self.fault(now_ms);
+            return false;
+        }
+        true
     }
 
-    pub(crate) fn check(&mut self, now_ms: u64) -> Option<String> {
-        self.supervisor.check(now_ms)
+    /// 已登记的阶段故障；阶段超时在此登记。
+    pub(crate) fn fault(&mut self, now_ms: u64) -> Option<String> {
+        let reason = self.supervisor.fault(now_ms)?.to_owned();
+        self.first.get_or_insert(FrlgEnd::Fault(reason.clone()));
+        Some(reason)
     }
 
-    /// 运行结束后的收尾。与原版一样，只有脚本正常跑完才保存预校准。
-    pub(crate) fn finish(self, gateway: &CoreGateway, completed: bool) {
+    /// 记录视频问题。只有先于阶段故障发生时才成为结束原因。
+    pub(crate) fn video_lost(&mut self, reason: String) {
+        self.first.get_or_insert(FrlgEnd::Video(reason));
+    }
+
+    /// 唯一结束原因：先登记的阶段故障或视频问题；都没有时看脚本是否正常跑完。
+    /// 有故障时即使脚本随后自然结束也不算完成，避免保存失败尝试的命中。
+    pub(crate) fn end(&mut self, finished_cleanly: bool, now_ms: u64) -> FrlgEnd {
+        self.fault(now_ms);
+        match &self.first {
+            Some(end) => end.clone(),
+            None if finished_cleanly => FrlgEnd::Completed,
+            None => FrlgEnd::Stopped,
+        }
+    }
+
+    /// 运行结束后的收尾：故障只在这里报告一次；与原版一样只有正常跑完才保存预校准。
+    pub(crate) fn finish(self, gateway: &CoreGateway, end: &FrlgEnd) {
+        match end {
+            FrlgEnd::Fault(reason) => {
+                gateway.publish_frlg_warning(format!("标签故障保护已停止运行：{reason}"))
+            }
+            FrlgEnd::Video(reason) => {
+                gateway.publish_frlg_warning(format!("视频不可用，已停止运行：{reason}"))
+            }
+            FrlgEnd::Completed | FrlgEnd::Stopped => {}
+        }
         let Some((store, context)) = self.precalibration else {
             return;
         };
-        if !completed {
+        if *end != FrlgEnd::Completed {
             return;
         }
         let (level, text) = match self.marker {
@@ -124,6 +177,29 @@ impl FrlgSession {
             .logs
             .publish(LogMessage::new(crate::wall_ms(), level, "frlg", text));
         gateway.sync_logs();
+    }
+}
+
+/// 火红叶绿脚本包的识图和 OCR 坐标都按 1920×1080 画面编写（原版匹配器把 16:9 输入缩放到这个尺寸）。
+pub(crate) const FRAME_WIDTH: u32 = 1920;
+pub(crate) const FRAME_HEIGHT: u32 = 1080;
+
+/// 检查视频的当前代仍有 1920×1080 的帧。运行前准入与运行中每次发键前都用它。
+pub(crate) fn check_video(hub: &dyn FrameHub, generation: u64) -> Result<(), String> {
+    if let Some(error) = hub.hard_fault(generation) {
+        return Err(format!("视频故障：{error}"));
+    }
+    match hub.latest_meta(generation) {
+        Ok(meta) if (meta.width, meta.height) == (FRAME_WIDTH, FRAME_HEIGHT) => Ok(()),
+        Ok(meta) => Err(format!(
+            "画面为 {}×{}，火红叶绿脚本只支持 {FRAME_WIDTH}×{FRAME_HEIGHT} 采集",
+            meta.width, meta.height
+        )),
+        Err(video_hub::VideoError::NoFrames) => Err("视频还没有画面".into()),
+        Err(video_hub::VideoError::FrameExpired | video_hub::VideoError::SourceLost) => {
+            Err("视频已断开或换源".into())
+        }
+        Err(error) => Err(format!("视频不可用：{error}")),
     }
 }
 
@@ -234,6 +310,165 @@ impl ScriptExternal for FrlgBuiltins<'_> {
     }
 }
 
+/// 脚本包兼容性检查，`frlg.package` 与 `frlg.run` 共用同一判定（R.3）。
+pub(crate) struct PackageReport {
+    info: PackageInfo,
+    corpus: Option<ScriptCorpus>,
+    warnings: Vec<String>,
+}
+
+impl PackageReport {
+    fn to_json(&self) -> Value {
+        let mut value = serde_json::to_value(&self.info).expect("检查结果可序列化");
+        value["fingerprint"] = json!(self.corpus.as_ref().map(|c| c.sha256.clone()));
+        value["version"] = json!(self.corpus.as_ref().and_then(|c| c.version));
+        value["warnings"] = json!(self.warnings);
+        value
+    }
+}
+
+/// 搜索范围必须落在 1920×1080 画面内（脚本包按这个尺寸编写坐标）。
+fn check_label_range(name: &str, label: &ecs_assets::ImageLabel) -> Result<(), String> {
+    let range = label.range_rect();
+    let fits = range.x >= 0
+        && range.y >= 0
+        && range.width > 0
+        && range.height > 0
+        && i64::from(range.x) + i64::from(range.width) <= i64::from(FRAME_WIDTH)
+        && i64::from(range.y) + i64::from(range.height) <= i64::from(FRAME_HEIGHT);
+    if fits {
+        Ok(())
+    } else {
+        Err(format!(
+            "标签 {name} 的搜索范围超出 {FRAME_WIDTH}×{FRAME_HEIGHT} 画面"
+        ))
+    }
+}
+
+/// 检查入口引用的一个标签能否在 1920×1080 画面上按伊机控 1.6.4a 规则匹配：
+/// 方法已知、范围在画面内、模板可解码且不大于范围、方法 14 的模板带透明通道。
+fn check_label(name: &str, label: &ecs_assets::ImageLabel) -> Result<(), String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let known = u16::try_from(label.search_method)
+        .ok()
+        .and_then(|method| vision_ops::image_label::SearchMethod::try_from(method).ok());
+    if known.is_none() {
+        return Err(format!("标签 {name} 使用未知方法 {}", label.search_method));
+    }
+    if label.search_method == 107 {
+        // OCR 标签只校验区域，模板字段保存的是待匹配原文。
+        return check_label_range(name, label);
+    }
+    check_label_range(name, label)?;
+    let range = label.range_rect();
+    let encoded: String = label
+        .image_base64
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace())
+        .collect();
+    let bytes = STANDARD
+        .decode(encoded)
+        .map_err(|_| format!("标签 {name} 的模板不是有效的 Base64"))?;
+    if label.search_method == 14
+        && !vision_ops::pixel::image_has_alpha(&bytes)
+            .map_err(|error| format!("标签 {name} 的模板无法读取：{error}"))?
+    {
+        return Err(format!("标签 {name} 使用方法 14，但模板缺少透明通道"));
+    }
+    let template = vision_ops::pixel::decode_image(&bytes)
+        .map_err(|error| format!("标签 {name} 的模板无法读取：{error}"))?;
+    if i64::from(template.width()) > i64::from(range.width)
+        || i64::from(template.height()) > i64::from(range.height)
+    {
+        return Err(format!("标签 {name} 的模板大于搜索范围"));
+    }
+    Ok(())
+}
+
+/// 生成前确认入口里的用户参数与进阶参数都只出现一次（用一份示例方案试写，不落盘）。
+fn sample_summary() -> PlanSummary {
+    PlanSummary {
+        game: "fr_nx".into(),
+        method: "All Wild Methods".into(),
+        category: "Grass".into(),
+        location: "Cerulean Cave 1F".into(),
+        species_id: 42,
+        seed: "7422".into(),
+        advances: 25296,
+        seed_mode: 0,
+        can_start: true,
+        route_summary: String::new(),
+    }
+}
+
+fn check_package_deeply(dir: &Path, info: &PackageInfo) -> Result<ScriptCorpus, String> {
+    let corpus = script_corpus(dir).map_err(|error| format!("无法读取脚本包：{error}"))?;
+    if corpus.count != EXPECTED_SCRIPT_FILE_COUNT {
+        return Err(format!(
+            "主脚本与 lib 共有 {} 个文件，2.0 脚本包应为 {EXPECTED_SCRIPT_FILE_COUNT} 个",
+            corpus.count
+        ));
+    }
+    let mut checked = std::collections::BTreeSet::new();
+    for (entry, present) in [
+        (Entry::Formal, info.formal),
+        (Entry::Timeline, info.timeline),
+    ] {
+        if !present {
+            continue;
+        }
+        let file = entry.file_name();
+        let template = fs::read_to_string(dir.join(file))
+            .map_err(|error| format!("无法读取入口 {file}：{error}"))?;
+        configure_template(
+            template.trim_start_matches('\u{feff}'),
+            &sample_summary(),
+            &RunOptions::default(),
+        )
+        .map_err(|reason| format!("入口 {file} 与生成器不匹配：{reason}"))?;
+        let bundle = load_bundle(dir, file).map_err(|error| format!("无法读取 {file}：{error}"))?;
+        let program =
+            compile_bundle(&bundle).map_err(|error| format!("入口 {file} 无法编译：{error}"))?;
+        for name in program.label_references() {
+            if !checked.insert(name.clone()) {
+                continue;
+            }
+            let label = bundle
+                .labels
+                .get(name.as_str())
+                .ok_or_else(|| format!("脚本包缺少标签 {name}"))?;
+            check_label(name, label)?;
+        }
+    }
+    Ok(corpus)
+}
+
+/// 检查脚本包：文件齐全、文件数、入口参数、引用标签的方法与坐标，并给出指纹。
+pub(crate) fn check_package(dir: &Path) -> PackageReport {
+    let mut info = inspect_package(dir);
+    let mut corpus = None;
+    let mut warnings = Vec::new();
+    if info.problem.is_none() {
+        match check_package_deeply(dir, &info) {
+            Ok(found) => {
+                if found.version.is_none() {
+                    warnings.push(format!(
+                        "脚本指纹未登记（{}），与已核对的 0.0.3 不同，仍可运行",
+                        &found.sha256[..12]
+                    ));
+                }
+                corpus = Some(found);
+            }
+            Err(problem) => info.problem = Some(problem),
+        }
+    }
+    PackageReport {
+        info,
+        corpus,
+        warnings,
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PlanCommand {
@@ -297,8 +532,7 @@ impl CoreGateway {
             }
             "frlg.package" => {
                 let request: PackageCommand = decode(payload)?;
-                serde_json::to_value(inspect_package(Path::new(&request.package_dir)))
-                    .map_err(GatewayError::from_error)
+                Ok(check_package(Path::new(&request.package_dir)).to_json())
             }
             "frlg.plan" => {
                 let request: PlanCommand = decode(payload)?;
@@ -366,10 +600,23 @@ impl CoreGateway {
     }
 
     fn frlg_run(&self, command: RunCommand) -> Result<Value, GatewayError> {
+        // 首键前的全部检查：视频、脚本包兼容性、方案可启动。任一失败都不写盘、不占手柄。
         let package = PathBuf::from(&command.package_dir);
-        let info = inspect_package(&package);
-        if let Some(problem) = info.problem {
+        let report = check_package(&package);
+        if let Some(problem) = report.info.problem {
             return Err(GatewayError::coded("PACKAGE_INVALID", problem));
+        }
+        check_video(self.frames.as_ref(), self.frames.generation())
+            .map_err(|reason| GatewayError::coded("VIDEO_UNAVAILABLE", reason))?;
+        let present = match command.entry {
+            Entry::Formal => report.info.formal,
+            Entry::Timeline => report.info.timeline,
+        };
+        if !present {
+            return Err(GatewayError::coded(
+                "PACKAGE_INVALID",
+                format!("脚本包缺少所选入口 {}", command.entry.file_name()),
+            ));
         }
         let plan = search_best_plan(&command.request, &|| false).map_err(plan_error)?;
         let summary = PlanSummary::from_plan(&plan)
@@ -393,32 +640,43 @@ impl CoreGateway {
             None
         };
         let runs = self.frlg_dir().join("runs");
-        let out = runs.join(crate::wall_ms().to_string());
-        let project = write_project_with(
-            &package,
-            &out,
-            command.entry,
-            &summary,
-            &command.options,
-            plan_json.clone(),
-            precalibration
-                .as_ref()
-                .map(|(_, context, loaded)| (context, loaded.as_ref())),
-        )
-        .map_err(|reason| GatewayError::coded("PROJECT_FAILED", reason))?;
+        let out = create_run_dir(&runs).map_err(GatewayError::from_error)?;
+        let started = (|| {
+            let project = write_project_with(
+                &package,
+                &out,
+                command.entry,
+                &summary,
+                &command.options,
+                plan_json.clone(),
+                precalibration
+                    .as_ref()
+                    .map(|(_, context, loaded)| (context, loaded.as_ref())),
+            )
+            .map_err(|reason| GatewayError::coded("PROJECT_FAILED", reason))?;
+            let bundle = load_bundle(&project.dir, "main.ecs").map_err(GatewayError::from_error)?;
+            let program = compile_bundle(&bundle).map_err(GatewayError::from_error)?;
+            self.start_script_bundle(
+                bundle,
+                program,
+                Some(FrlgRunHooks {
+                    supervision: command.supervision,
+                    precalibration: precalibration
+                        .clone()
+                        .map(|(store, context, _)| (store, context)),
+                }),
+            )?;
+            Ok(project)
+        })();
+        let project = match started {
+            Ok(project) => project,
+            Err(error) => {
+                // 未能启动的尝试不留工程，也不挤掉历史运行。
+                let _ = fs::remove_dir_all(&out);
+                return Err(error);
+            }
+        };
         prune_runs(&runs, KEPT_RUNS);
-        let bundle = load_bundle(&project.dir, "main.ecs").map_err(GatewayError::from_error)?;
-        let program = compile_bundle(&bundle).map_err(GatewayError::from_error)?;
-        if let Some(missing) = program
-            .label_references()
-            .iter()
-            .find(|label| !bundle.labels.contains_key(label.as_str()))
-        {
-            return Err(GatewayError::coded(
-                "PACKAGE_INVALID",
-                format!("脚本包缺少标签 {missing}"),
-            ));
-        }
         let mut entry = LogMessage::new(
             crate::wall_ms(),
             LogLevel::Info,
@@ -431,16 +689,16 @@ impl CoreGateway {
         entry
             .context
             .insert("project".into(), json!(project.dir.display().to_string()));
+        if let Some(corpus) = &report.corpus {
+            entry
+                .context
+                .insert("packageFingerprint".into(), json!(corpus.sha256));
+        }
         self.logs.publish(entry);
+        for warning in report.warnings {
+            self.publish_frlg_warning(warning);
+        }
         self.sync_logs();
-        self.start_script_bundle(
-            bundle,
-            program,
-            Some(FrlgRunHooks {
-                supervision: command.supervision,
-                precalibration: precalibration.map(|(store, context, _)| (store, context)),
-            }),
-        )?;
         Ok(json!({
             "project": project.dir.display().to_string(),
             "plan": plan_json,
@@ -448,28 +706,51 @@ impl CoreGateway {
         }))
     }
 
-    pub(crate) fn publish_frlg_fault(&self, reason: &str) {
-        let entry = LogMessage::new(
-            crate::wall_ms(),
-            LogLevel::Warn,
-            "frlg",
-            format!("标签故障保护已停止运行：{reason}"),
-        );
+    pub(crate) fn publish_frlg_warning(&self, text: String) {
+        let entry = LogMessage::new(crate::wall_ms(), LogLevel::Warn, "frlg", text);
         self.logs.publish(entry);
         self.sync_logs();
     }
 }
 
-/// 删除较早的运行工程，只保留最近 `keep` 个。名称为生成时的毫秒时间戳。
+/// 独占创建本次运行的工程目录，名称为毫秒时间戳，同一毫秒再追加序号。
+fn create_run_dir(runs: &Path) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(runs)?;
+    let stamp = crate::wall_ms();
+    for attempt in 0u32.. {
+        let name = if attempt == 0 {
+            stamp.to_string()
+        } else {
+            format!("{stamp}-{attempt}")
+        };
+        let dir = runs.join(name);
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("序号不会耗尽")
+}
+
+/// 运行工程目录名中的时间戳与序号。不是本模块创建的目录返回 `None`，不会被清理。
+fn run_dir_order(name: &str) -> Option<(u64, u32)> {
+    match name.split_once('-') {
+        Some((stamp, attempt)) => Some((stamp.parse().ok()?, attempt.parse().ok()?)),
+        None => Some((name.parse().ok()?, 0)),
+    }
+}
+
+/// 删除较早的运行工程，只保留最近 `keep` 个。只在新运行成功启动后调用。
 fn prune_runs(runs: &Path, keep: usize) {
     let Ok(entries) = fs::read_dir(runs) else {
         return;
     };
-    let mut dirs: Vec<(u64, PathBuf)> = entries
+    let mut dirs: Vec<((u64, u32), PathBuf)> = entries
         .filter_map(|e| e.ok())
         .filter_map(|e| {
-            let stamp = e.file_name().to_str()?.parse().ok()?;
-            e.file_type().ok()?.is_dir().then(|| (stamp, e.path()))
+            let order = run_dir_order(e.file_name().to_str()?)?;
+            e.file_type().ok()?.is_dir().then(|| (order, e.path()))
         })
         .collect();
     dirs.sort_unstable();
@@ -555,18 +836,417 @@ mod tests {
 
         // 中途停止的运行不保存，即使已经输出过标记。
         let mut stopped = hooks.session();
-        stopped.observe(marker, 0);
-        stopped.finish(&gateway, false);
+        assert!(stopped.observe(marker, 0));
+        let end = stopped.end(false, 0);
+        assert_eq!(end, FrlgEnd::Stopped);
+        stopped.finish(&gateway, &end);
         assert_eq!(store.read(&context).unwrap(), None);
 
         let mut session = hooks.session();
         session.observe("已命中目标，脚本停止", 0);
         session.observe(marker, 1);
-        session.finish(&gateway, true);
+        let end = session.end(true, 2);
+        assert_eq!(end, FrlgEnd::Completed);
+        session.finish(&gateway, &end);
         let saved = store.read(&context).unwrap().unwrap();
         assert_eq!((saved.seed_ns1, saved.frame_ns1), (Some(-3), Some(12)));
         gateway.shutdown_drain().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// FR-03：结束原因唯一，先登记的阶段故障或视频问题优先于“脚本自然结束”，都不保存命中。
+    #[test]
+    fn end_reason_prefers_faults_over_a_clean_finish() {
+        const BEGIN: &str = "FRLG_STAGE|BEGIN|s|g|1000|f|d|p|q|OR;x.IL:>=:90|!";
+        for fail in [false, true] {
+            for timeout in [false, true] {
+                for video in [false, true] {
+                    for clean in [false, true] {
+                        let hooks = FrlgRunHooks {
+                            supervision: true,
+                            precalibration: None,
+                        };
+                        let mut session = hooks.session();
+                        session.observe(BEGIN, 0);
+                        if fail {
+                            assert!(!session.observe("FRLG_STAGE|FAIL|s|坏了|!", 1));
+                        }
+                        if video {
+                            session.video_lost("断开".into());
+                            session.video_lost("第二次".into());
+                        }
+                        let now = if timeout { 1000 } else { 999 };
+                        let end = session.end(clean, now);
+                        // 先登记的原因胜出：FAIL（时刻 1）→ 视频（随后）→ 收尾时才发现的超时。
+                        let expected = if fail {
+                            FrlgEnd::Fault("坏了".into())
+                        } else if video {
+                            FrlgEnd::Video("断开".into())
+                        } else if timeout {
+                            FrlgEnd::Fault("阶段 s（d）超过 1000 ms 未推进".into())
+                        } else if clean {
+                            FrlgEnd::Completed
+                        } else {
+                            FrlgEnd::Stopped
+                        };
+                        assert_eq!(end, expected, "{fail} {timeout} {video} {clean}");
+                        // 已登记的故障与视频问题不随时间改变，收尾时再问仍是同一原因。
+                        if matches!(end, FrlgEnd::Fault(_) | FrlgEnd::Video(_)) {
+                            assert_eq!(session.end(clean, now + 5000), end);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 带虚拟伊机控（及可选视频）的网关，用来以火红叶绿附加能力运行最小脚本。
+    struct Rig {
+        dir: PathBuf,
+        gateway: CoreGateway,
+    }
+
+    impl Rig {
+        /// `video`：`None` 不连视频；`Some(None)` 连 1080p 合成画面；`Some(Some((w, h)))` 连该尺寸的回放画面。
+        fn new(name: &str, video: Option<Option<(u32, u32)>>) -> Self {
+            let mut bytes = [0; 8];
+            getrandom::fill(&mut bytes).unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "frlg-rig-{name}-{:016X}",
+                u64::from_ne_bytes(bytes)
+            ));
+            fs::create_dir_all(dir.join("scripts")).unwrap();
+            let mut options = GatewayOptions::new(&dir, dir.join("scripts"));
+            options.synthetic.enabled = true;
+            if let Some(Some((width, height))) = video {
+                fs::write(
+                    dir.join("frame.raw"),
+                    vec![0u8; (width * height * 4) as usize],
+                )
+                .unwrap();
+                let manifest = json!({"fps": 30, "frames": [{"path": "frame.raw", "raw": {
+                    "width": width, "height": height, "pixelFormat": "bgra8",
+                    "planes": [{"offset": 0, "stride": width * 4}]}}]});
+                fs::write(dir.join("replay.json"), manifest.to_string()).unwrap();
+                options.synthetic.replay_manifest = Some(dir.join("replay.json"));
+            }
+            let gateway = CoreGateway::new(options).unwrap();
+            gateway
+                .request(
+                    "devices.connectEasyCon",
+                    json!({"port": crate::VIRTUAL_EASYCON_PORT}),
+                )
+                .unwrap();
+            if video.is_some() {
+                gateway
+                    .request(
+                        "devices.connectVideo",
+                        json!({"api": "auto", "device": crate::SYNTHETIC_VIDEO_ID}),
+                    )
+                    .unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while gateway
+                    .frames
+                    .latest_meta(gateway.frames.generation())
+                    .is_err()
+                {
+                    assert!(std::time::Instant::now() < deadline, "视频没有画面");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Self { dir, gateway }
+        }
+
+        fn start(&self, text: &str, hooks: FrlgRunHooks) -> Result<(), GatewayError> {
+            let project = self.dir.join(format!("p{}", crate::wall_ms()));
+            fs::create_dir_all(project.join("lib")).unwrap();
+            fs::write(project.join("main.ecs"), text).unwrap();
+            let bundle = load_bundle(&project, "main.ecs").unwrap();
+            let program = compile_bundle(&bundle).unwrap();
+            self.gateway
+                .start_script_bundle(bundle, program, Some(hooks))
+        }
+
+        /// 等工作线程收尾完毕，返回最终运行态（正常结束为 idle，出错为 error）。
+        fn wait_idle(&self) -> Value {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let state = self.gateway.script_snapshot_event()["state"].clone();
+                if !self.gateway.script_active() {
+                    return state;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "脚本没有结束：{state}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// 按时间顺序的串口报告与脚本输出、火红叶绿告警。
+        fn trail(&self) -> Vec<String> {
+            let logs = self
+                .gateway
+                .request(
+                    "logs.query",
+                    json!({"sources": ["easycon", "script", "frlg"], "limit": 2000}),
+                )
+                .unwrap();
+            let mut rows: Vec<(u64, String)> = logs
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row["id"].as_u64().unwrap(),
+                        row["text"].as_str().unwrap_or_default().to_owned(),
+                    )
+                })
+                .collect();
+            rows.sort_unstable();
+            rows.into_iter().map(|(_, text)| text).collect()
+        }
+
+        /// 非归中的串口报告数，即实际写出的按键。
+        fn presses(&self) -> usize {
+            self.trail()
+                .iter()
+                .filter(|row| row.starts_with("VIRTUAL-EASYCON:") && !row.ends_with(NEUTRAL))
+                .count()
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = self.gateway.shutdown_drain();
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn hooks(supervision: bool) -> FrlgRunHooks {
+        FrlgRunHooks {
+            supervision,
+            precalibration: None,
+        }
+    }
+
+    const NEUTRAL: &str = "00 00 01 08 04 02 01 80";
+
+    /// FR-02 / FR-07：没有视频、或画面不是 1920×1080 时在首键前拒绝；纯编辑器脚本不受影响。
+    #[test]
+    fn frlg_runs_need_1080p_video_before_the_first_key() {
+        let script = "A 30\nWAIT 30\n";
+        for (name, video, rejected) in [
+            ("none", None, Some("视频还没有画面")),
+            ("720p", Some(Some((1280, 720))), Some("1280×720")),
+            ("1080p", Some(None), None),
+        ] {
+            let rig = Rig::new(name, video);
+            match (rig.start(script, hooks(false)), rejected) {
+                (Err(error), Some(reason)) => {
+                    let wire = serde_json::to_value(&error).unwrap();
+                    assert_eq!(wire["code"], "VIDEO_UNAVAILABLE", "{name}");
+                    assert!(wire["message"].as_str().unwrap().contains(reason), "{wire}");
+                    assert_eq!(rig.presses(), 0, "{name}");
+                    // 同样的脚本走编辑器不要求视频。
+                    rig.gateway
+                        .request("scripts.run", json!({"path": "probe.ecs", "text": script}))
+                        .unwrap();
+                    rig.wait_idle();
+                    assert_eq!(rig.presses(), 1, "{name}");
+                }
+                (Ok(()), None) => {
+                    rig.wait_idle();
+                    assert_eq!(rig.presses(), 1);
+                }
+                (result, _) => panic!("{name}: {:?}", result.err()),
+            }
+        }
+    }
+
+    /// FR-02：运行中视频断开或换源，下一次发键前停止，只留归中，并报告一次原因。
+    #[test]
+    fn video_loss_stops_the_run_before_the_next_key() {
+        for command in ["devices.disconnectVideo", "devices.reconnectVideo"] {
+            let rig = Rig::new("loss", Some(None));
+            rig.start("A 30\nWAIT 600\nX 30\nWAIT 600\nY 30\n", hooks(false))
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while rig.presses() == 0 {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let payload = if command == "devices.reconnectVideo" {
+                json!({"api": "auto", "device": crate::SYNTHETIC_VIDEO_ID})
+            } else {
+                json!({})
+            };
+            rig.gateway.request(command, payload).unwrap();
+            let state = rig.wait_idle();
+            assert_eq!(rig.presses(), 1, "{command}: {:?}", rig.trail());
+            assert!(
+                state["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("视频"),
+                "{command}: {state}"
+            );
+            let trail = rig.trail();
+            assert_eq!(
+                trail
+                    .iter()
+                    .filter(|row| row.starts_with("视频不可用，已停止运行"))
+                    .count(),
+                1,
+                "{command}: {trail:?}"
+            );
+            // 停止后最后一份串口报告是归中。
+            let last = trail
+                .iter()
+                .rev()
+                .find(|row| row.starts_with("VIRTUAL-EASYCON:"))
+                .unwrap();
+            assert!(last.ends_with(NEUTRAL), "{command}: {last}");
+        }
+    }
+
+    /// FR-03 属性：FAIL 之后同批或后续的发键、成功标记、RETURN 都不执行；故障恰好报告一次；
+    /// FAIL 之前出现的预校准命中不保存。
+    #[test]
+    fn stage_fail_stops_at_the_print_whatever_follows() {
+        const BEGIN: &str = "FRLG_STAGE|BEGIN|s|g|0|f|d|p|q|OR;x.IL:>=:90|!";
+        const MARKER: &str = "PRECALIBRATION_UPDATE|V=1|GAME=FR|NX=1|MODE=0|STARTUP=0|ENTRY=FORMAL|KIND=WILD|SEED_INDEX=-3|FRAME_PRE=12|FRAME_ENABLED=1";
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % n
+        };
+        let rig = Rig::new("fail", Some(None));
+        let context = Context {
+            game: "fr",
+            nx_model: 1,
+            seed_mode: 0,
+            entry: Entry::Formal,
+            kind: Kind::Wild,
+            seed_startup_scheme: 0,
+        };
+        let store = Store::new(rig.dir.join("precalibration.json"));
+        for case in 0..16 {
+            let mut lines = Vec::new();
+            let mut expected = 0;
+            for _ in 0..next(3) {
+                lines.push("A 20".to_owned());
+                lines.push(format!("WAIT {}", next(20)));
+                expected += 1;
+            }
+            lines.push(format!("PRINT {MARKER}"));
+            lines.push(format!("PRINT {BEGIN}"));
+            for _ in 0..next(4) {
+                match next(4) {
+                    0 => lines.push(format!("WAIT {}", next(30))),
+                    1 => lines.push("PRINT FRLG_STAGE|PROGRESS|g|!".into()),
+                    2 => {
+                        lines.push("LCLICK 20".into());
+                        expected += 1;
+                    }
+                    _ => lines.push("PRINT 进行中".into()),
+                }
+            }
+            lines.push(match next(2) {
+                0 => "PRINT FRLG_STAGE|FAIL|s|快捷登记失败|!".into(),
+                _ => "PRINT 前缀 FRLG_STAGE|FAIL|s|快捷登记失败|! 后缀".into(),
+            });
+            for _ in 0..1 + next(4) {
+                lines.push(
+                    match next(5) {
+                        0 => "B 30",
+                        1 => "WAIT 0",
+                        2 => "PRINT FRLG_STAGE|END|s|!",
+                        3 => "RETURN",
+                        _ => "X 30",
+                    }
+                    .into(),
+                );
+            }
+            lines.push("Y 30".into());
+            let text = lines.join("\n") + "\n";
+            let before = rig.presses();
+            let before_faults = rig
+                .trail()
+                .iter()
+                .filter(|row| row.starts_with("标签故障保护已停止运行"))
+                .count();
+            rig.start(
+                &text,
+                FrlgRunHooks {
+                    supervision: true,
+                    precalibration: Some((store.clone(), context.clone())),
+                },
+            )
+            .unwrap();
+            let state = rig.wait_idle();
+            let trail = rig.trail();
+            assert_eq!(
+                rig.presses() - before,
+                expected,
+                "case {case}:\n{text}\n{trail:?}"
+            );
+            assert_eq!(
+                trail
+                    .iter()
+                    .filter(|row| row.starts_with("标签故障保护已停止运行"))
+                    .count()
+                    - before_faults,
+                1,
+                "case {case}"
+            );
+            assert!(
+                state["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("快捷登记失败"),
+                "case {case}: {state}"
+            );
+            assert_eq!(store.read(&context).unwrap(), None, "case {case}");
+        }
+    }
+
+    /// FR-13：火红叶绿运行不可暂停，界面据此隐藏暂停按钮；监督计时因此不会在“暂停”中误判超时。
+    #[test]
+    fn frlg_runs_cannot_be_paused() {
+        let rig = Rig::new("pause", Some(None));
+        rig.start("WAIT 5000\n", hooks(true)).unwrap();
+        assert_eq!(
+            rig.gateway.script_snapshot_event()["state"]["canPause"],
+            false
+        );
+        let error = rig.gateway.request("scripts.pause", json!({})).unwrap_err();
+        assert_eq!(
+            serde_json::to_value(&error).unwrap()["code"],
+            "NOT_PAUSABLE"
+        );
+        assert_eq!(
+            rig.gateway.script_snapshot_event()["state"]["status"],
+            "running"
+        );
+        rig.gateway.request("scripts.stop", json!({})).unwrap();
+        rig.wait_idle();
+        // 编辑器脚本仍可暂停。
+        rig.gateway
+            .request(
+                "scripts.run",
+                json!({"path": "p.ecs", "text": "WAIT 5000\n"}),
+            )
+            .unwrap();
+        assert_eq!(
+            rig.gateway.script_snapshot_event()["state"]["canPause"],
+            true
+        );
+        rig.gateway.request("scripts.pause", json!({})).unwrap();
+        rig.gateway.request("scripts.stop", json!({})).unwrap();
+        rig.wait_idle();
     }
 
     #[test]

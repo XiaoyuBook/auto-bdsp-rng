@@ -229,3 +229,87 @@ fn precalibration_matches_original_generator() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// FR-08：两个入口 × HOME_BUFFER 稳定低分自适应开关，与原版生成结果逐字节相同。
+/// 原版对母本开关为 1 的变体给出同样的四个摘要，开关值只取决于选项。
+#[test]
+fn home_buffer_adaptive_switch_matches_original_generator() {
+    let Some(package) = package() else {
+        eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过整份文件对拍");
+        return;
+    };
+    let plan = search_best_plan(
+        &request(
+            "fr_nx",
+            "All Wild Methods",
+            "Grass",
+            "Cerulean Cave 1F",
+            "Golbat",
+            "7422",
+            25296,
+            None,
+        ),
+        &|| false,
+    )
+    .unwrap();
+    let summary = PlanSummary::from_plan(&plan).unwrap();
+    let cases = [
+        (
+            Entry::Formal,
+            false,
+            "a27385208696cf5ac2aa4794a8d3e8e265590dec62a94f80326c09488d951169",
+        ),
+        (
+            Entry::Formal,
+            true,
+            "10aef4c2a309c43604b4a2b10c505d96e913f0d2a0eccbb66cee02598a8f61d5",
+        ),
+        (
+            Entry::Timeline,
+            false,
+            "18e8b99e1c9a7154ed8bf262e5d0ddf2cf0da88f8580d1628ba4f72e7b44f335",
+        ),
+        (
+            Entry::Timeline,
+            true,
+            "543a7b26ac6f886becfd61b08998fcc92d1a042e6f7fd3f378adb013fbe8afd5",
+        ),
+    ];
+    for (index, (entry, enabled, expected)) in cases.into_iter().enumerate() {
+        let options = RunOptions {
+            home_buffer_adaptive_threshold: enabled,
+            ..RunOptions::default()
+        };
+        let out = std::env::temp_dir().join(format!(
+            "frlg-home-buffer-test-{}-{index}",
+            std::process::id()
+        ));
+        let project = write_project(&package, &out, entry, &summary, &options, json!({})).unwrap();
+        let text = std::fs::read_to_string(&project.main).unwrap();
+        let digest: String = Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(digest, expected, "第 {index} 项");
+        let _ = std::fs::remove_dir_all(&out);
+    }
+}
+
+/// 指纹与原版 `inspect_script_corpus` 相同：0.0.3 包为 33 个文件、已登记。
+#[test]
+fn script_corpus_matches_original_fingerprint() {
+    let Some(package) = package() else {
+        eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过指纹对拍");
+        return;
+    };
+    let corpus = frlg_automation::package::script_corpus(&package).unwrap();
+    assert_eq!(
+        corpus.count,
+        frlg_automation::package::EXPECTED_SCRIPT_FILE_COUNT
+    );
+    assert_eq!(
+        corpus.sha256,
+        "b4bef3a3fe178bb37eb6b66adada6bd1113a8f81d4efb8248143b1a62062f2e7"
+    );
+    assert_eq!(corpus.version, Some("0.0.3"));
+}

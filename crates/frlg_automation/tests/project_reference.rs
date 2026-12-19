@@ -116,6 +116,8 @@ $队伍空位数量 = 3
 $出闪录像 = 1
 $非目标闪光停止 = 0
 $目标消耗帧 = 99
+
+$HOME_BUFFER稳定低分自适应 = 1
 ";
     let plan = PlanSummary {
         game: "fr_nx".into(),
@@ -144,4 +146,66 @@ $目标消耗帧 = 99
             .unwrap_err()
             .ends_with("原因")
     );
+}
+
+/// FR-08：HOME_BUFFER 稳定低分自适应开关总是按选项写入唯一一处赋值，与母本原值无关；
+/// 缺失或重复时拒绝生成。
+#[test]
+fn home_buffer_adaptive_switch_is_written_from_the_option() {
+    let base = "\
+$游戏版本文本 = \"火红\"
+$Seed模式 = 0
+$NX机型 = 1
+$Seed启动方案 = 0
+$目标Seed = \"0000\"
+$目标消耗帧 = 1
+$目标宝可梦名称 = \"\"
+$目标全国图鉴编号 = 1
+$静态或野生 = \"静态\"
+$宝可梦遭遇方法 = \"草丛\"
+$宝可梦遭遇地点 = \"\"
+$麻痹 = 0
+$点到为止 = 0
+$出闪后继续抓捕 = 0
+$道具乱数模式 = 0
+$队伍空位数量 = 1
+# ============================进阶设置
+$出闪录像 = 0
+$非目标闪光停止 = 0
+";
+    let plan = PlanSummary {
+        game: "fr_nx".into(),
+        method: "Static 1".into(),
+        category: "Starter".into(),
+        location: String::new(),
+        species_id: 4,
+        seed: "7422".into(),
+        advances: 25296,
+        seed_mode: 0,
+        can_start: true,
+        route_summary: String::new(),
+    };
+    for mother in [0, 1] {
+        for enabled in [false, true] {
+            let template = format!("{base}\n$HOME_BUFFER稳定低分自适应 = {mother}\n# 尾\n");
+            let options = RunOptions {
+                home_buffer_adaptive_threshold: enabled,
+                ..RunOptions::default()
+            };
+            let configured = configure_template(&template, &plan, &options).unwrap();
+            // 只改这一行，前面的空行保留。
+            assert!(
+                configured.ends_with(&format!(
+                    "\n\n$HOME_BUFFER稳定低分自适应 = {}\n# 尾\n",
+                    u8::from(enabled)
+                )),
+                "母本 {mother} 开关 {enabled}"
+            );
+        }
+    }
+    let missing = configure_template(base, &plan, &RunOptions::default()).unwrap_err();
+    assert!(missing.contains("实际为 0 次"), "{missing}");
+    let twice = format!("{base}$HOME_BUFFER稳定低分自适应 = 0\n$HOME_BUFFER稳定低分自适应 = 0\n");
+    let duplicated = configure_template(&twice, &plan, &RunOptions::default()).unwrap_err();
+    assert!(duplicated.contains("实际为 2 次"), "{duplicated}");
 }

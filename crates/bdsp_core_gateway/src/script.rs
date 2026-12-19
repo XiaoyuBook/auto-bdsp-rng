@@ -58,13 +58,18 @@ struct ScriptSession {
 struct ScriptWorker {
     cancel: CancelToken,
     commands: mpsc::Sender<Control>,
+    /// 火红叶绿流程按毫秒定 Seed，阶段监督也按宿主时钟计时，运行中只能停止不能暂停。
+    pausable: bool,
 }
 
 // SPEC-LOCK：一次 poll 可先松开到期按键再执行下一条，恢复时也会连续重发按键。
 // 每次实际输出前检查本次运行的停止信号。被抑制的抬键由真实租约在释放时统一归中。
+// `guard` 是运行附加的发键前提（火红叶绿：视频仍可用、无阶段故障）。不满足时以适配器错误
+// 终止脚本，之后只剩租约释放时的归中清理。
 struct EditorGamepad<'a> {
     cancel: &'a CancelToken,
     pad: LeaseGamepadSink,
+    guard: &'a dyn Fn() -> Result<(), AdapterError>,
 }
 
 impl GamepadSink for EditorGamepad<'_> {
@@ -72,6 +77,7 @@ impl GamepadSink for EditorGamepad<'_> {
         if self.cancel.is_cancelled() {
             return Ok(());
         }
+        (self.guard)()?;
         self.pad.apply(input)
     }
 
@@ -201,6 +207,16 @@ impl CoreGateway {
             "scripts.run" => self.start_editor_script(decode(payload)?)?,
             "scripts.pause" => {
                 let mut session = self.script.0.lock().unwrap();
+                if session
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| !active.pausable)
+                {
+                    return Err(GatewayError::coded(
+                        "NOT_PAUSABLE",
+                        "火红叶绿流程按毫秒定 Seed，运行中不能暂停，只能停止。",
+                    ));
+                }
                 if session.runtime.status == ScriptStatus::Running
                     && let Some(active) = &session.active
                 {
@@ -258,6 +274,12 @@ impl CoreGateway {
         self.script.0.lock().unwrap().runtime.clone()
     }
 
+    /// 交互脚本的工作线程是否仍在运行（收尾完成前为真）。
+    #[cfg(test)]
+    pub(crate) fn script_active(&self) -> bool {
+        self.script.0.lock().unwrap().active.is_some()
+    }
+
     pub(crate) fn script_snapshot_event(&self) -> Value {
         self.script.0.lock().unwrap().event()
     }
@@ -293,13 +315,19 @@ impl CoreGateway {
         if self.controller.output().baud_rate.is_none() {
             return Err(GatewayError::new("请先连接伊机控。"));
         }
+        let generation = self.frames.generation();
+        if frlg.is_some() {
+            // 火红叶绿脚本靠识图推进；无视频或分辨率不符时在首键前拒绝，纯编辑器脚本不受此限。
+            crate::frlg::check_video(self.frames.as_ref(), generation)
+                .map_err(|reason| GatewayError::coded("VIDEO_UNAVAILABLE", reason))?;
+        }
         self.takeover()?;
         let lease = self
             .controller
             .acquire()
             .map_err(GatewayError::from_error)?;
         let cancel = permit.cancel_token();
-        let generation = self.frames.generation();
+        let pausable = frlg.is_none();
         let (commands, receiver) = mpsc::channel();
         let gateway = self.clone();
         let mut session = self.script.0.lock().unwrap();
@@ -317,7 +345,11 @@ impl CoreGateway {
             status: ScriptStatus::Running,
             ..ScriptRunState::default()
         };
-        session.active = Some(ScriptWorker { cancel, commands });
+        session.active = Some(ScriptWorker {
+            cancel,
+            commands,
+            pausable,
+        });
         self.emit(session.event());
         drop(session);
         self.sync_activity();
@@ -347,14 +379,40 @@ impl CoreGateway {
             // 火红叶绿 2.0 脚本按伊机控 1.6.4a 编号，方法 14 为透明遮罩匹配（判闪与名称识别都依赖它）。
             evaluator = evaluator.with_dialect(vision_ops::image_label::LabelDialect::EasyCon164a);
         }
-        let mut sink = EditorGamepad {
-            cancel: &cancel,
-            pad: LeaseGamepadSink::new(lease),
-        };
         let hot_edit = frlg.is_none();
         let budget = frlg.as_ref().map_or(1, |_| crate::frlg::POLL_BUDGET);
         let supervisor = std::cell::RefCell::new(frlg.as_ref().map(|hooks| hooks.session()));
-        let mut completed = false;
+        let clock = self.clock.as_ref();
+        let frames = self.frames.as_ref();
+        // 火红叶绿：每次发键前与每轮调度都复核阶段故障和视频（当前代、仍有 1920×1080 帧）。
+        let guard = || -> Result<(), AdapterError> {
+            let Ok(mut slot) = supervisor.try_borrow_mut() else {
+                return Ok(());
+            };
+            let Some(session) = slot.as_mut() else {
+                return Ok(());
+            };
+            if let Some(reason) = session.fault(clock.now_ms()) {
+                return Err(AdapterError {
+                    code: "FRLG_STAGE_FAULT".into(),
+                    message: reason,
+                });
+            }
+            if let Err(reason) = crate::frlg::check_video(frames, video_generation) {
+                session.video_lost(reason.clone());
+                return Err(AdapterError {
+                    code: "VIDEO_UNAVAILABLE".into(),
+                    message: reason,
+                });
+            }
+            Ok(())
+        };
+        let mut sink = EditorGamepad {
+            cancel: &cancel,
+            pad: LeaseGamepadSink::new(lease),
+            guard: &guard,
+        };
+        let mut finished_cleanly = false;
         let mut builtins = frlg.as_ref().map(|_| {
             crate::frlg::FrlgBuiltins::new(
                 self.frames.as_ref(),
@@ -362,11 +420,16 @@ impl CoreGateway {
                 self.ocr.as_deref(),
             )
         });
-        let clock = self.clock.as_ref();
         let mut output = |alert, message: &str, location: &ecs_runtime::ScriptLocation| {
             self.publish_script_output(alert, message, location, None);
-            if let Some(supervisor) = supervisor.borrow_mut().as_mut() {
-                supervisor.observe(message, clock.now_ms());
+            if let Some(session) = supervisor.borrow_mut().as_mut()
+                && !session.observe(message, clock.now_ms())
+            {
+                // 脚本主动报告失败：在这条输出处中断，同批后续指令（含发键）不再执行。
+                return Err(AdapterError {
+                    code: "FRLG_STAGE_FAULT".into(),
+                    message: session.fault(clock.now_ms()).unwrap_or_default(),
+                });
             }
             Ok(())
         };
@@ -389,18 +452,14 @@ impl CoreGateway {
                 let _ = runtime.stop();
                 break;
             }
-            let fault = supervisor
-                .borrow_mut()
-                .as_mut()
-                .and_then(|supervisor| supervisor.check(clock.now_ms()));
-            if let Some(reason) = fault {
-                // 与原版“标签故障保护”一致：立即停止并归中，保留原因供排查。
+            if guard().is_err() {
+                // 与原版“标签故障保护”一致：立即停止并归中。原因在收尾时报告一次。
                 let _ = runtime.stop();
-                self.publish_frlg_fault(&reason);
                 break;
             }
             if let Some(command) = pending.take().or_else(|| commands.try_recv().ok()) {
                 match command {
+                    Control::Pause if !hot_edit => {}
                     Control::Pause => {
                         let _ = runtime.pause();
                     }
@@ -466,17 +525,23 @@ impl CoreGateway {
                 Ok(ScriptProgress::Waiting(ms)) => u64::from(ms.clamp(1, 25)),
                 Ok(ScriptProgress::Paused) => 25,
                 Ok(ScriptProgress::Finished) => {
-                    completed = !cancel.is_cancelled() && runtime.state().error.is_none();
+                    finished_cleanly = !cancel.is_cancelled() && runtime.state().error.is_none();
                     break;
                 }
                 Err(_) => break,
             };
             pending = commands.recv_timeout(Duration::from_millis(delay)).ok();
         }
-        let state = runtime.state();
+        let mut state = runtime.state();
         drop(runtime);
-        if let Some(session) = supervisor.into_inner() {
-            session.finish(self, completed);
+        drop(sink);
+        if let Some(mut session) = supervisor.into_inner() {
+            let end = session.end(finished_cleanly, clock.now_ms());
+            if let crate::frlg::FrlgEnd::Fault(reason) | crate::frlg::FrlgEnd::Video(reason) = &end
+            {
+                state.error.get_or_insert_with(|| reason.clone());
+            }
+            session.finish(self, &end);
         }
         let mut session = self.script.0.lock().unwrap();
         session.active = None;
@@ -886,7 +951,8 @@ fn pad_log(generation: u64, connection: u64, event: &str, summary: &str) -> LogM
 
 impl ScriptSession {
     fn event(&self) -> Value {
-        let mut state = json!({"status":self.runtime.status,"canPause":true,"recording":match self.recording {
+        let can_pause = self.active.as_ref().is_none_or(|active| active.pausable);
+        let mut state = json!({"status":self.runtime.status,"canPause":can_pause,"recording":match self.recording {
             Recording::Off => "off",
             Recording::On(_) => "on",
             Recording::Paused => "paused",

@@ -343,6 +343,8 @@ pub fn advanced_values(plan: &PlanSummary, options: &RunOptions) -> Result<Value
 }
 
 const ADVANCED_MARKER: &str = "# ============================进阶设置";
+/// 原版 `HOME_BUFFER_ADAPTIVE_SWITCH`：HOME_BUFFER 稳定低分自适应开关。
+const HOME_BUFFER_ADAPTIVE_SWITCH: &str = "HOME_BUFFER稳定低分自适应";
 const OPTIONAL_USER_VALUES: [&str; 3] = ["Seed校准方案", "调试日志输出", "帧奇偶修正方案"];
 
 /// 按原版正则替换唯一一处赋值。原版 `^\s*` 会吞掉前面的空行，这里保持一致。
@@ -427,7 +429,28 @@ pub fn configure_template(
     for (name, value) in advanced_values(plan, options)? {
         configured = replace_assignment(&configured, name, &value, false)?;
     }
-    Ok(configured)
+    set_home_buffer_adaptive(&configured, options.home_buffer_adaptive_threshold)
+}
+
+/// 原版 `_apply_home_buffer_adaptive_classifier_text` 的开关部分：0.0.3 母本已内置分类器，
+/// 只需把唯一一处 `$HOME_BUFFER稳定低分自适应` 显式写成 0 或 1，不沿用母本里的值。
+/// 原版这里的正则没有 `^\s*`，不会吞掉前面的空行。
+fn set_home_buffer_adaptive(text: &str, enabled: bool) -> Result<String, String> {
+    let pattern = Regex::new(&format!(
+        r"(?m)^\${}\s*=\s*[^\r\n]*$",
+        regex::escape(HOME_BUFFER_ADAPTIVE_SWITCH)
+    ))
+    .expect("变量名已转义");
+    let count = pattern.find_iter(text).count();
+    if count != 1 {
+        return Err(format!(
+            "HOME_BUFFER 稳定低分自适应开关应出现 1 次，实际为 {count} 次"
+        ));
+    }
+    let replacement = format!("${HOME_BUFFER_ADAPTIVE_SWITCH} = {}", u8::from(enabled));
+    Ok(pattern
+        .replace(text, regex::NoExpand(&replacement))
+        .into_owned())
 }
 
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {

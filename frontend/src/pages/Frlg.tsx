@@ -219,8 +219,6 @@ export function FrlgPage() {
     }
   };
   const stop = () => { void api().request('scripts.stop', {}).catch((error: unknown) => toast(errorText(error), 'error')); };
-  const pause = () => { void api().request('scripts.pause', {}).catch((error: unknown) => toast(errorText(error), 'error')); };
-  const resume = () => { void api().request('scripts.resume', { text: '' }).catch((error: unknown) => toast(errorText(error), 'error')); };
   const opt = (patch: Partial<FrlgRunOptions>) => setRunOptions((current) => ({ ...current, ...patch }));
 
   if (loadError) return <div className="page frlg"><div className="callout warn" role="alert">读取火红叶绿选项失败：{loadError}</div></div>;
@@ -385,12 +383,10 @@ export function FrlgPage() {
             <Switch label="标签故障保护" hint="识图阶段超时或脚本报告失败时立即停止并归中，默认关闭。" checked={supervision} onChange={setSupervision} />
             <div className="row wrap">
               {!running && <button className="btn primary" data-testid="frlg-run" disabled={starting || !!blocker} title={blocker || undefined} onClick={start}>{starting ? <Spinner /> : <I.play s={13} />}生成并运行</button>}
-              {script.status === 'running' && <button className="btn" onClick={pause}>暂停</button>}
-              {script.status === 'paused' && <button className="btn" onClick={resume}><I.play s={13} />继续</button>}
               {running && <button className="btn danger" onClick={stop}><I.stop s={12} />停止</button>}
               {!running && blocker && <span className="dim">{blocker}</span>}
             </div>
-            {running && <div className="dim">运行中{script.line ? `：第 ${script.line} 行` : ''}{script.file ? `（${script.file}）` : ''}。日志里可看到脚本的阶段输出。</div>}
+            {running && <div className="dim">运行中{script.line ? `：第 ${script.line} 行` : ''}{script.file ? `（${script.file}）` : ''}。流程按毫秒定 Seed，只能停止不能暂停；日志里可看到脚本的阶段输出。</div>}
             {script.error && <div className="callout warn" role="alert">{script.error.file}:{script.error.line} {script.error.message}</div>}
             {runError && <div className="callout warn" role="alert">{runError}</div>}
             {project && <div className="dim mono frlg-project">工程：{project}</div>}

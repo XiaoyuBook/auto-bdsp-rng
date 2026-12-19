@@ -100,7 +100,8 @@ pub struct StageSupervisor {
     active: Option<Active>,
     group_starts: HashMap<String, u64>,
     fault: Option<String>,
-    reported: bool,
+    /// 故障来自脚本的 `FAIL` 标记（而非宿主计时）。
+    failed: bool,
 }
 
 impl StageSupervisor {
@@ -163,15 +164,21 @@ impl StageSupervisor {
                     {
                         self.fault =
                             Some(reason.unwrap_or_else(|| format!("阶段 {id} 达到脚本内失败出口")));
+                        self.failed = true;
                     }
                 }
             }
         }
     }
 
-    /// 返回首次触发的故障原因。之后不再重复返回。
-    pub fn check(&mut self, now_ms: u64) -> Option<String> {
-        if !self.enabled || self.reported {
+    /// 脚本已主动报告失败（`FAIL`）。输出回调据此在输出点立即中断本批指令。
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    /// 返回已登记的故障原因；阶段超出预算时在此登记。结果幂等，由调用方在收尾时报告一次。
+    pub fn fault(&mut self, now_ms: u64) -> Option<&str> {
+        if !self.enabled {
             return None;
         }
         if self.fault.is_none()
@@ -184,8 +191,7 @@ impl StageSupervisor {
                 active.marker.stage_id, active.marker.description, active.marker.timeout_ms
             ));
         }
-        self.reported = self.fault.is_some();
-        self.fault.clone()
+        self.fault.as_deref()
     }
 }
 
@@ -223,12 +229,14 @@ mod tests {
     fn timeout_counts_from_the_last_progress_of_the_retry_group() {
         let mut supervisor = StageSupervisor::new(true);
         supervisor.observe(BEGIN, 1000);
-        assert_eq!(supervisor.check(20_999), None);
+        assert_eq!(supervisor.fault(20_999), None);
         supervisor.observe("FRLG_STAGE|PROGRESS|settings.shortcut|!", 15_000);
-        assert_eq!(supervisor.check(34_999), None);
-        let reason = supervisor.check(35_000).unwrap();
+        assert_eq!(supervisor.fault(34_999), None);
+        let reason = supervisor.fault(35_000).unwrap().to_owned();
         assert!(reason.contains("settings.shortcut"), "{reason}");
-        assert_eq!(supervisor.check(40_000), None);
+        // 登记后结果不变，由收尾统一报告一次；超时登记不算脚本主动失败。
+        assert_eq!(supervisor.fault(40_000), Some(reason.as_str()));
+        assert!(!supervisor.failed());
     }
 
     #[test]
@@ -236,12 +244,14 @@ mod tests {
         let mut supervisor = StageSupervisor::new(true);
         supervisor.observe(BEGIN, 0);
         supervisor.observe("FRLG_STAGE|END|settings.shortcut|!", 100);
-        assert_eq!(supervisor.check(100_000), None);
+        assert_eq!(supervisor.fault(100_000), None);
         supervisor.observe("FRLG_STAGE|FAIL|settings.shortcut|快捷登记失败|!", 100_001);
-        assert_eq!(supervisor.check(100_002), None);
+        assert_eq!(supervisor.fault(100_002), None);
+        assert!(!supervisor.failed());
         supervisor.observe(BEGIN, 200_000);
         supervisor.observe("FRLG_STAGE|FAIL|settings.shortcut|快捷登记失败|!", 200_001);
-        assert_eq!(supervisor.check(200_002).as_deref(), Some("快捷登记失败"));
+        assert!(supervisor.failed());
+        assert_eq!(supervisor.fault(200_002), Some("快捷登记失败"));
     }
 
     #[test]
@@ -249,7 +259,8 @@ mod tests {
         let mut supervisor = StageSupervisor::new(false);
         supervisor.observe(BEGIN, 0);
         supervisor.observe("FRLG_STAGE|FAIL|settings.shortcut|x|!", 1);
-        assert_eq!(supervisor.check(10_000_000), None);
+        assert_eq!(supervisor.fault(10_000_000), None);
+        assert!(!supervisor.failed());
         assert_eq!(
             supervisor.current_stage().map(|s| s.stage_id.as_str()),
             Some("settings.shortcut")

@@ -216,8 +216,8 @@ fn installed_method_14_labels_score_like_the_original_matcher() {
         eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过方法 14 标签对拍");
         return;
     };
-    let fixture: Value = serde_json::from_str(include_str!("fixtures/frlg-method14-original.json"))
-        .unwrap();
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/frlg-method14-original.json")).unwrap();
     let dir = PathBuf::from(package).join("ImgLabel");
     let mut labels = BTreeMap::new();
     for row in fixture["rows"].as_array().unwrap() {
@@ -379,8 +379,9 @@ fn installed_shiny_check_records_and_stops_on_a_non_target_shiny() {
         let mut labels = VisionLabelEvaluator::new(&hub, hub.generation(), &bundle.labels)
             .with_dialect(LabelDialect::EasyCon164a);
         let (mut pad, mut out, clock) = (Pad(Vec::new()), Out(Vec::new()), VirtualClock::default());
-        let mut runtime = ScriptRuntime::new("shiny", program, clock.clone(), &mut pad, &mut labels)
-            .with_output(&mut out);
+        let mut runtime =
+            ScriptRuntime::new("shiny", program, clock.clone(), &mut pad, &mut labels)
+                .with_output(&mut out);
         loop {
             match runtime.poll(10_000).unwrap() {
                 ScriptProgress::Waiting(ms) => {
@@ -391,7 +392,12 @@ fn installed_shiny_check_records_and_stops_on_a_non_target_shiny() {
             }
         }
         drop(runtime);
-        let result = out.0.iter().find(|l| l.starts_with("RESULT|")).unwrap().clone();
+        let result = out
+            .0
+            .iter()
+            .find(|l| l.starts_with("RESULT|"))
+            .unwrap()
+            .clone();
         let captured = pad
             .0
             .iter()
@@ -401,9 +407,182 @@ fn installed_shiny_check_records_and_stops_on_a_non_target_shiny() {
     // 闪光、目标是超梦：非目标闪光，录像后返回 2（停机）。
     assert_eq!(run("042_大嘴蝠_闪", 150, 1, 1), ("RESULT|1|2".into(), true));
     // 关闭非目标停止即继续捕获，返回 1；关闭录像不发截图键。
-    assert_eq!(run("042_大嘴蝠_闪", 150, 0, 0), ("RESULT|1|1".into(), false));
+    assert_eq!(
+        run("042_大嘴蝠_闪", 150, 0, 0),
+        ("RESULT|1|1".into(), false)
+    );
     // 目标就是大嘴蝠时同样返回 1。
     assert_eq!(run("042_大嘴蝠_闪", 42, 1, 1), ("RESULT|1|1".into(), true));
     // 普通个体：名称确认通过，不判闪、不录像。
     assert_eq!(run("042_大嘴蝠", 150, 1, 1), ("RESULT|1|0".into(), false));
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// 架构（R.3）：脚本包检查与启动共用一套兼容性判定。已安装的 0.0.3 包通过且指纹已登记；
+/// 逐项破坏后两者给出同一个原因，启动在首键前拒绝且不留工程目录。
+#[test]
+fn installed_package_check_and_run_share_one_compatibility_rule() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let Some(package) = std::env::var_os("FRLG_SCRIPT_PACKAGE") else {
+        eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过脚本包兼容性检查");
+        return;
+    };
+    let package = PathBuf::from(package);
+    let dir = Temp::new();
+    let mut options = GatewayOptions::new(&dir.0, dir.0.join("scripts"));
+    options.synthetic.enabled = true;
+    let core = CoreGateway::new(options).unwrap();
+    request(
+        &core,
+        "devices.connectEasyCon",
+        json!({"port":VIRTUAL_EASYCON_PORT}),
+    );
+    request(
+        &core,
+        "devices.connectVideo",
+        json!({"api":"auto", "device":SYNTHETIC_VIDEO_ID}),
+    );
+    let began = Instant::now();
+    let info = request(
+        &core,
+        "frlg.package",
+        json!({"packageDir": package.display().to_string()}),
+    );
+    eprintln!("脚本包检查耗时 {:?}", began.elapsed());
+    assert_eq!(info["problem"], Value::Null, "{info}");
+    assert_eq!(info["version"], "0.0.3");
+    assert_eq!(
+        info["fingerprint"],
+        "b4bef3a3fe178bb37eb6b66adada6bd1113a8f81d4efb8248143b1a62062f2e7"
+    );
+    assert_eq!(info["warnings"], json!([]));
+
+    // 取一个被引用的方法 14 标签与一个方法 5 标签来破坏。
+    let masked = "042_大嘴蝠_闪";
+    let original: Value = {
+        let text =
+            fs::read_to_string(package.join("ImgLabel").join(format!("{masked}.IL"))).unwrap();
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap()
+    };
+    assert_eq!(original["searchMethod"], 14);
+    let read = move |_: &str| original.clone();
+    let opaque_png = {
+        let bytes = STANDARD
+            .decode(read(masked)["ImgBase64"].as_str().unwrap())
+            .unwrap();
+        let image = vision_ops::pixel::decode_image(&bytes).unwrap();
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, image.width(), image.height());
+        encoder.set_color(png::ColorType::Rgb);
+        let rgb: Vec<u8> = image
+            .bytes()
+            .chunks(4)
+            .flat_map(|px| [px[0], px[1], px[2]])
+            .collect();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&rgb)
+            .unwrap();
+        STANDARD.encode(out)
+    };
+    let formal = "NS火叶全自动一键乱数2.0.ecs";
+    let write_label = |root: &std::path::Path, label: &Value| {
+        fs::write(
+            root.join("ImgLabel").join(format!("{masked}.IL")),
+            label.to_string(),
+        )
+        .unwrap();
+    };
+    let mutate = |name: &str, root: &std::path::Path| match name {
+        "缺透明通道" => {
+            let mut label = read(masked);
+            label["ImgBase64"] = json!(opaque_png);
+            write_label(root, &label);
+        }
+        "坐标越界" => {
+            let mut label = read(masked);
+            label["RangeX"] = json!(1900);
+            write_label(root, &label);
+        }
+        "缺标签" => {
+            fs::remove_file(root.join("ImgLabel").join(format!("{masked}.IL"))).unwrap();
+        }
+        "参数重复" => {
+            let path = root.join(formal);
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(&path, text.replacen("$麻痹 = 0", "$麻痹 = 0\n$麻痹 = 0", 1)).unwrap();
+        }
+        "文件数不符" => {
+            fs::write(root.join("lib").join("99_多余.ecs"), "# 空\n").unwrap();
+        }
+        _ => unreachable!(),
+    };
+    let cases = [
+        ("缺透明通道", "模板缺少透明通道"),
+        ("坐标越界", "超出 1920×1080"),
+        ("缺标签", "缺少标签"),
+        ("参数重复", "应出现 1 次"),
+        ("文件数不符", "应为 33 个"),
+    ];
+    for (name, reason) in cases {
+        let copy = dir.0.join(format!("pkg-{name}"));
+        copy_tree(&package, &copy);
+        mutate(name, &copy);
+        let info = request(
+            &core,
+            "frlg.package",
+            json!({"packageDir": copy.display().to_string()}),
+        );
+        let problem = info["problem"].as_str().unwrap_or_default().to_owned();
+        assert!(problem.contains(reason), "{name}: {info}");
+        let error = core
+            .request(
+                "frlg.run",
+                json!({"packageDir": copy.display().to_string(), "request": golbat()}),
+            )
+            .expect_err(name);
+        let wire = serde_json::to_value(&error).unwrap();
+        assert_eq!(wire["code"], "PACKAGE_INVALID", "{name}");
+        assert_eq!(wire["message"], problem.as_str(), "{name}");
+    }
+    // 只改注释：仍可运行，但指纹未登记，给出警告。
+    let edited = dir.0.join("pkg-edited");
+    copy_tree(&package, &edited);
+    let lib = fs::read_dir(edited.join("lib"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, format!("{text}\n# 本地注释\n")).unwrap();
+    let info = request(
+        &core,
+        "frlg.package",
+        json!({"packageDir": edited.display().to_string()}),
+    );
+    assert_eq!(info["problem"], Value::Null, "{info}");
+    assert_eq!(info["version"], Value::Null);
+    assert!(
+        info["warnings"][0].as_str().unwrap().contains("指纹未登记"),
+        "{info}"
+    );
+    // 所有被拒绝的启动都没有留下运行工程。
+    let runs = dir.0.join("frlg").join("runs");
+    assert!(!runs.exists() || fs::read_dir(&runs).unwrap().next().is_none());
+    core.shutdown_drain().unwrap();
 }

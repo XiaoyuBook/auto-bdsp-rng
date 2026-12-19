@@ -10,6 +10,7 @@ use std::{
 
 use ecs_assets::{ScriptBundle, ScriptRepository, TextDocument};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::project::Entry;
 
@@ -66,6 +67,91 @@ pub fn inspect_package(dir: &Path) -> PackageInfo {
         labels,
         problem,
     }
+}
+
+/// 原版生成器要求的主脚本与 `lib` 文件数（两个入口加 31 个库，见 frlg-auto-rng `5a5383f`
+/// `EXPECTED_SCRIPT_FILE_COUNT`）。数量不符说明不是本应用对齐的 2.0 版本，拒绝生成。
+pub const EXPECTED_SCRIPT_FILE_COUNT: usize = 33;
+
+/// 已核对的脚本指纹与对应脚本包版本。未登记的指纹与原版一样只警告、仍可运行。
+pub const KNOWN_SCRIPT_CORPORA: &[(&str, &str)] = &[(
+    "b4bef3a3fe178bb37eb6b66adada6bd1113a8f81d4efb8248143b1a62062f2e7",
+    "0.0.3",
+)];
+
+/// 主脚本与 `lib` 的指纹（原版 `inspect_script_corpus`）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptCorpus {
+    pub count: usize,
+    pub bytes: u64,
+    pub sha256: String,
+    /// 指纹已登记时的脚本包版本。
+    pub version: Option<&'static str>,
+}
+
+/// 按原版规则计算指纹：先是两个入口，再是 `lib` 下除 `seed_backup` 以外的全部文件
+/// （按相对路径排序）；每个文件依次写入名称长度（4 字节大端）、名称、内容长度（8 字节大端）、内容。
+pub fn script_corpus(dir: &Path) -> io::Result<ScriptCorpus> {
+    let mut files: Vec<(String, PathBuf)> = [Entry::Formal, Entry::Timeline]
+        .iter()
+        .map(|entry| (entry.file_name().to_owned(), dir.join(entry.file_name())))
+        .collect();
+    let lib = dir.join("lib");
+    let mut libraries = Vec::new();
+    collect_files(&lib, &lib, &mut libraries)?;
+    libraries.retain(|(parts, _)| parts.first().is_none_or(|first| first != "seed_backup"));
+    // Python 的 Path 排序逐段比较。
+    libraries.sort();
+    files.extend(
+        libraries
+            .into_iter()
+            .map(|(parts, path)| (format!("lib/{}", parts.join("/")), path)),
+    );
+    let mut digest = Sha256::new();
+    let mut bytes = 0u64;
+    for (name, path) in &files {
+        let data = fs::read(path)?;
+        digest.update((name.len() as u32).to_be_bytes());
+        digest.update(name.as_bytes());
+        digest.update((data.len() as u64).to_be_bytes());
+        digest.update(&data);
+        bytes += data.len() as u64;
+    }
+    let sha256: String = digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let version = KNOWN_SCRIPT_CORPORA
+        .iter()
+        .find(|(known, _)| *known == sha256)
+        .map(|(_, version)| *version);
+    Ok(ScriptCorpus {
+        count: files.len(),
+        bytes,
+        sha256,
+        version,
+    })
+}
+
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(Vec<String>, PathBuf)>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            collect_files(root, &path, out)?;
+        } else if entry.file_type()?.is_file() {
+            let parts = path
+                .strip_prefix(root)
+                .expect("目录项在根目录下")
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            out.push((parts, path));
+        }
+    }
+    Ok(())
 }
 
 /// 按伊机控 1.6.4a 的加载规则把工程目录组装为脚本包：入口为 `main.ecs`，
