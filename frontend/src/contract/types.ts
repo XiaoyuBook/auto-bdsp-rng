@@ -222,7 +222,21 @@ export interface HuntDelayUpdate { species: number; starter: boolean; delay: Hun
 /** SPEC-32: 游戏版本和两个独立的 16 位训练家 ID，单位均为整数 ID。 */
 export interface TrainerProfile { version: 'BD' | 'SP'; tid: number; sid: number }
 /** BDSP 模块共享的玩家存档。定点配置的 profile 是提交时当前存档的副本。 */
-export interface TrainerSave extends TrainerProfile { id: string; name: string }
+/** 游戏内快捷道具的方向。注入脚本时依次为 1 至 4。 */
+export type ShortcutDirection = 'up' | 'right' | 'down' | 'left';
+/**
+ * 存档里会被脚本用到的游戏内布局。省略的项按脚本里写的默认值运行。
+ * 运行前替换脚本入口的 `_钓竿方向`、`_单车方向`、`_大师球位置`。
+ */
+export interface SaveLayout {
+  /** 快捷道具里钓鱼竿的方向。 */
+  rod?: ShortcutDirection;
+  /** 快捷道具里自行车的方向。 */
+  bike?: ShortcutDirection;
+  /** 大师球在扔球界面是第几个，从 1 数，最大 30。 */
+  masterBall?: number;
+}
+export interface TrainerSave extends TrainerProfile { id: string; name: string; layout: SaveLayout }
 export interface TrainerSaves { active: string; saves: TrainerSave[] }
 export interface HuntConfig {
   target: HuntTarget;
@@ -247,6 +261,8 @@ export interface HuntConfig {
   starterAuto: boolean;
   /** SPEC-20: 判闪成功后由后端使用内建长按录像。 */
   autoRecordOnShiny: boolean;
+  /** 自动测种与校正前先按 L 唤醒暗屏，等画面恢复后再识别眼睛；缺省视为开启。 */
+  wakeBeforeCapture?: boolean;
   /** 普通定点判闪阈值。0 表示关闭自动 OCR 判闪。 */
   shinyThresholdSec: number;
   /** 御三家独立判闪阈值，缺省为 5 秒。 */
@@ -267,6 +283,8 @@ export interface TidConfig {
   start: Exclude<StartPoint, 'correction'>;
   loop: LoopMode;
   scripts: { seed?: string | null; naming?: string | null };
+  /** 自动测种前先按 L 唤醒暗屏，等画面恢复后再识别眼睛；缺省视为开启。 */
+  wakeBeforeCapture?: boolean;
 }
 
 /** 启动前检查项，由后端根据起点和配置给出；前端负责呈现与“就地补齐”入口 */

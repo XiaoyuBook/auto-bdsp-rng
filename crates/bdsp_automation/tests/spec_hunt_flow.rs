@@ -727,6 +727,8 @@ mod hunt_combinations {
         let ivs = [31, 22, 31, 25, 27, 31];
         let delay = 15 - case.flash.unwrap_or(0);
         let config = HuntConfig::normalize(json!({
+            // 本组合用例按“入口即采集”的时序排帧，采集前唤醒由 bdsp_actions 的 blink_wake 覆盖。
+            "wakeBeforeCapture": false,
             "target":{"species":491,"groups":[{"ivMin":ivs,"ivMax":ivs}]},
             "start":case.start,"loop":case.rounds,"range":295,"maxWait":if case.advance {140} else {295},
             "transitionReserve":if case.transition {280} else {0},"shinyThresholdSec":0,

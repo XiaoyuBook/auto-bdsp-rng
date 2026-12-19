@@ -79,6 +79,8 @@ it.each(['', '#/preview'])('bench 预览逐帧计数，窗口 "%s"', async (hash
     await act(async () => {
       root.render(createElement(Profiler, { id: 'app', onRender: () => { counts.commits++; } }, createElement(App)));
     });
+    // 挂载时页面图标（精灵等）各解码一次，不属于逐帧预览。逐帧计数从空列表开始。
+    images.length = 0;
     const stringify = vi.spyOn(JSON, 'stringify');
     const readCounts = () => ({
       ...counts, stringify: stringify.mock.calls.length,

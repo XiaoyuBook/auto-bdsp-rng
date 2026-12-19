@@ -153,6 +153,10 @@ kbd { font: 11px var(--mono); padding: 0 5px; border: 1px solid var(--line-2); b
 .dock-row.connected .dock-s { color: var(--tx-1); }
 .dock-row.warn .dock-s { color: var(--warn); }
 .dock-row.bad .dock-s { color: var(--bad); }
+/* 一键连接上次设备：只在有设备未连接时出现，文字式按钮，不抢状态行的视觉。 */
+.dock-row.dock-quick { height: 28px; color: var(--sig-hi); font-size: 12.5px; }
+.dock-row.dock-quick:hover { color: var(--sig-hi); }
+.dock-row.dock-quick:disabled { color: var(--tx-3); cursor: default; background: transparent; }
 .pop.dock-pop { position: fixed; left: 10px; bottom: 104px; max-height: calc(100vh - 124px); overflow-y: auto; }
 .rail-foot { flex: none; display: flex; align-items: center; gap: 8px; min-height: 26px; padding: 6px 10px 0; font-size: 11px; color: var(--tx-3); }
 .rail-sample { position: relative; }
@@ -318,6 +322,8 @@ input[type='range'] { accent-color: var(--sig); }
 .sprite { image-rendering: pixelated; width: 46px; height: 38px; object-fit: contain; flex: none; }
 .sprite.lg { width: 80px; height: 66px; }
 .sprite.sm { width: 30px; height: 25px; }
+/* 图标格子里的精灵铺满格子，由 Sprite 裁边、整数倍放大并居中。 */
+.run-tile .sprite, .tgt-tile .sprite { width: 100%; height: 100%; }
 
 /* ───────── 弹出层：淡入并从 0.97 放大，不用模糊 ───────── */
 .pop { position: absolute; z-index: 60; background: var(--bg-2); border-radius: 12px; box-shadow: var(--sh-pop); min-width: 240px; animation: pop-in var(--motion-std) var(--ease); }
@@ -672,16 +678,31 @@ input.switch:disabled { opacity: 0.4; cursor: not-allowed; }
 .run-hero .what small:empty { display: none; }
 .run-hero .big { font-size: 52px; }
 
-.phases { display: flex; gap: 2px; overflow-x: auto; padding-bottom: 2px; }
-.ph { flex: 1 1 0; min-width: 52px; display: flex; flex-direction: column; gap: 5px; font-size: 11.5px; color: var(--tx-3); white-space: nowrap; }
-.ph i { height: 4px; border-radius: 2px; background: var(--bg-3); display: block; }
+/* 流程阶段条：节点 + 连线。每列中间放节点，.ph::before 画通往上一列节点的连线（lead-done 实线、lead-skip 虚线）。 */
+.phases { display: grid; overflow-x: auto; padding: 4px 0 2px; }
+.ph { position: relative; display: flex; flex-direction: column; align-items: center; gap: 8px; min-width: 0; font-size: 11.5px; color: var(--tx-3); white-space: nowrap; }
+.ph::before { content: ''; position: absolute; top: 11px; right: 50%; width: 100%; height: 2px; background: var(--bg-3); }
+.ph:first-child::before { display: none; }
+.ph.lead-done::before { background: var(--sig-d); }
+.ph.lead-skip::before { background: repeating-linear-gradient(90deg, var(--bg-4) 0 4px, transparent 4px 8px); }
+.ph-dot { position: relative; z-index: 1; width: 24px; height: 24px; display: grid; place-items: center; flex: none; }
+/* 未到的阶段：空心小圆 */
+.ph-dot::after { content: ''; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--bg-4); background: var(--bg-2); box-sizing: border-box; }
+.ph.done .ph-dot::after, .ph.cur .ph-dot::after, .ph.stop .ph-dot::after { display: none; }
+/* 已完成：实心圆加勾 */
 .ph.done { color: var(--tx-2); }
-.ph.done i { background: var(--sig-d); }
-.ph.cur { color: var(--sig); font-weight: 500; }
-.ph.cur i { background: var(--sig); }
-.ph.skip { opacity: 0.4; }
-.ph.stop i { background: var(--warn); }
-.ph.stop { color: var(--warn); }
+.ph.done .ph-dot > svg { width: 16px; height: 16px; padding: 3px; box-sizing: border-box; border-radius: 50%; background: var(--sig-d); color: var(--sig-hi); stroke-width: 3.2; }
+/* 当前：放大的节点，实心圆心、淡色轨道与柔和光晕；有进度时轨道上画进度弧 */
+.ph.cur { color: var(--tx-1); font-weight: 500; }
+.ph.cur .ph-dot { border-radius: 50%; background: radial-gradient(circle, var(--sig) 0 4.5px, transparent 5px), linear-gradient(var(--sig-bg), var(--sig-bg)), var(--bg-2); box-shadow: 0 0 0 4px rgba(46, 196, 176, 0.07), inset 0 0 0 2px rgba(46, 196, 176, 0.28); }
+.ph-ring { position: absolute; inset: 0; width: 24px; height: 24px; transform: rotate(-90deg); fill: none; stroke-width: 2.5; }
+.ph-ring circle { stroke: transparent; }
+.ph-ring .ph-ring-v { stroke: var(--sig-hi); stroke-linecap: round; transition: stroke-dashoffset var(--motion-fast) var(--ease); }
+/* 跳过的起点阶段 */
+.ph.skip { opacity: 0.45; }
+/* 停在此阶段 */
+.ph.stop { color: var(--warn); font-weight: 500; }
+.ph.stop .ph-dot > svg { width: 18px; height: 18px; padding: 3.5px; box-sizing: border-box; border-radius: 50%; background: var(--warn-bg); color: var(--warn); box-shadow: inset 0 0 0 1.5px var(--warn-line); stroke-width: 3; }
 
 .axis { position: relative; padding: 30px 6px 40px; }
 .axis-track { position: relative; height: 10px; border-radius: 5px; background: var(--bg-3); }
@@ -783,6 +804,11 @@ input.switch:disabled { opacity: 0.4; cursor: not-allowed; }
 .stage .ovl.tr { right: 8px; top: 8px; text-align: right; }
 /* 去掉视频画布上的 backdrop-filter 模糊，避免窗口缩放和视频帧合成时触发 GPU 回读。 */
 .stage .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 6px; background: var(--overlay-bg); border: 1px solid rgba(255, 255, 255, 0.08); pointer-events: auto; }
+/* 监看画面右上角的眼睛按钮：开关 Adv 与眼睛匹配标签。平时半透明，悬停或打开时才清晰。 */
+.stage .stage-eye { vertical-align: top; margin-left: 6px; width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; padding: 0; border-radius: 6px; border: 1px solid rgba(255, 255, 255, 0.08); background: var(--overlay-bg); color: var(--tx-2); cursor: pointer; pointer-events: auto; opacity: 0.55; transition: opacity var(--motion-fast) var(--ease), color var(--motion-fast) var(--ease); }
+.stage:hover .stage-eye, .stage .stage-eye:focus-visible, .stage .stage-eye.on { opacity: 1; }
+.stage .stage-eye:hover { color: var(--tx-1); }
+.stage .stage-eye.on { color: var(--sig-hi); }
 .stage .no-video { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--tx-3); }
 
 /* 眼睛选取：直接复用右侧监视栏视频区域 */
@@ -1198,6 +1224,9 @@ small.fm-hint { margin-top: -4px; }
 .save-form-row > .save-form-l2 { width: auto; margin-left: 8px; }
 .save-form-row > .inp { flex: 1; min-width: 0; }
 .save-form-f { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.save-form-sec { display: flex; align-items: center; gap: 6px; margin-top: 2px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12px; color: var(--tx-3); }
+.save-form-ball { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--tx-2); }
+.save-form-note { display: block; margin-top: -4px; font-size: 12px; color: var(--tx-3); }
 .save-problem { margin: 10px 2px 0; font-size: 12.5px; }
 .tgt-version { justify-content: space-between; gap: 10px; background: var(--warn-bg); }
 .tgt-version .warn-t { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; }

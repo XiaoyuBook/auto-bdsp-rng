@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import type { TrainerSave, TrainerSaves } from '../contract/types';
+import type { SaveLayout, ShortcutDirection, TrainerSave, TrainerSaves } from '../contract/types';
 import { errorText } from '../lib/frames';
-import { activeSave, newSave, normalizeSaves, SAVE_LIMIT, SAVE_NAME_MAX, saveError, savesError, VERSION_LABELS } from '../lib/saves';
+import { activeSave, MASTER_BALL_MAX, newSave, normalizeLayout, normalizeSaves, SAVE_LIMIT, SAVE_NAME_MAX, saveError, savesError, SHORTCUT_DIRECTIONS, VERSION_LABELS } from '../lib/saves';
 import { getState, refreshSaves, saveSaves, setUi, toast, useStore } from '../store';
 import { HintIcon, Modal, NumInput, Seg, VersionMark } from './common';
 import { I, Spinner } from './icons';
@@ -46,11 +46,30 @@ export function SavesDock() {
   );
 }
 
+const SCRIPT_DEFAULT = 'script';
+const DIRECTION_OPTIONS = [{ v: SCRIPT_DEFAULT, l: '按脚本' }, ...SHORTCUT_DIRECTIONS] as const;
+
+/** 快捷道具方向的一行。选「按脚本」时清除该项，运行时沿用脚本里写的默认值。 */
+function DirectionRow({ label, name, value, onChange, disabled }: {
+  label: string; name: string; value: ShortcutDirection | undefined; onChange: (value: ShortcutDirection | undefined) => void; disabled: boolean;
+}) {
+  return (
+    <div className="save-form-row">
+      <span className="save-form-l">{label}</span>
+      <Seg<string> size="sm" label={`快捷道具里${name}的方向`} value={value ?? SCRIPT_DEFAULT} disabled={disabled}
+        onChange={(v) => onChange(v === SCRIPT_DEFAULT ? undefined : (v as ShortcutDirection))}
+        options={DIRECTION_OPTIONS.map(({ v, l }) => ({ v, l }))} />
+    </div>
+  );
+}
+
 /** 单个存档的编辑表单。提交期间整张表单只读，提交结果与界面上的内容一致；ID 原样保留，小数和越界由校验提示。 */
 export function SaveForm({ draft, onChange, onDone, onCancel, busy, isNew }: {
   draft: TrainerSave; onChange: (save: TrainerSave) => void; onDone: () => void; onCancel: () => void; busy: boolean; isNew: boolean;
 }) {
   const problem = saveError(draft);
+  const setLayout = (patch: Partial<SaveLayout>) => onChange({ ...draft, layout: normalizeLayout({ ...draft.layout, ...patch }) });
+  const ball = draft.layout.masterBall;
   return (
     <div className="save-form" data-testid="save-form">
       <div className="save-form-row">
@@ -70,6 +89,25 @@ export function SaveForm({ draft, onChange, onDone, onCancel, busy, isNew }: {
         <label htmlFor="save-sid" className="save-form-l2">里 ID</label>
         <NumInput id="save-sid" className="sm" width={120} value={draft.sid} min={0} max={65535} disabled={busy} onChange={(sid) => onChange({ ...draft, sid })} />
       </div>
+      <div className="save-form-sec">
+        <span>脚本设置</span>
+        <HintIcon>运行脚本前，用这里的设置替换脚本里的 _钓竿方向、_单车方向、_大师球位置。选「按脚本」时沿用脚本自己写的值；脚本没有用到的项不起作用。</HintIcon>
+      </div>
+      <DirectionRow label="钓鱼竿" name="钓鱼竿" value={draft.layout.rod} disabled={busy} onChange={(rod) => setLayout({ rod })} />
+      <DirectionRow label="自行车" name="自行车" value={draft.layout.bike} disabled={busy} onChange={(bike) => setLayout({ bike })} />
+      <div className="save-form-row">
+        <span className="save-form-l">大师球</span>
+        <Seg<string> size="sm" label="大师球在扔球界面的位置" value={ball === undefined ? SCRIPT_DEFAULT : 'set'} disabled={busy}
+          onChange={(v) => setLayout({ masterBall: v === SCRIPT_DEFAULT ? undefined : ball ?? 1 })}
+          options={[{ v: SCRIPT_DEFAULT, l: '按脚本' }, { v: 'set', l: '指定' }]} />
+        {ball !== undefined && (
+          <span className="save-form-ball">
+            第<NumInput className="sm" width={56} value={ball} min={1} max={MASTER_BALL_MAX} disabled={busy}
+              aria-label="大师球是扔球界面的第几个" onChange={(masterBall) => setLayout({ masterBall })} />个
+          </span>
+        )}
+      </div>
+      <small className="hint-d save-form-note">运行脚本前，用这里的设置替换脚本里的 _钓竿方向、_单车方向、_大师球位置。选「按脚本」时沿用脚本自己写的值；脚本没有用到的项不起作用。</small>
       <div className="save-form-f">
         {problem && <span className="bad-t">{problem}</span>}
         <span className="sp" />

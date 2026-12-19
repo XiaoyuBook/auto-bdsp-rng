@@ -43,6 +43,28 @@ const ADVANCE_PARAMETER: &str = "_目标帧数";
 const SWITCH_LOCAL: &str = "$精灵切换开关";
 const UNDERGROUND_LOCAL: &str = "$地下过帧";
 const TELEPORT_PARAMETER: &str = "_瞬移精灵槽位";
+const ROD_PARAMETER: &str = "_钓竿方向";
+const BIKE_PARAMETER: &str = "_单车方向";
+const MASTER_BALL_PARAMETER: &str = "_大师球位置";
+
+/// 判断脚本入口是否声明了玩家存档布局参数。
+pub fn uses_save_layout(program: &ScriptProgram) -> bool {
+    [ROD_PARAMETER, BIKE_PARAMETER, MASTER_BALL_PARAMETER]
+        .into_iter()
+        .any(|name| {
+            program
+                .assignments(name)
+                .any(|assignment| assignment.in_entry)
+        })
+}
+
+/// 把玩家存档布局值替换到入口直接赋值，值的单位为方向编码或大师球位置。
+/// SPEC-05：只替换入口直接赋值，脚本函数和导入库中的同名局部变量保持原行为。
+pub fn replace_save_layout(program: &mut ScriptProgram, values: &[(&'static str, i32)]) {
+    for &(name, value) in values {
+        program.replace_entry_integer(name, value);
+    }
+}
 
 /// 运行期保持不变的脚本、导入与标签。编译失败时不得进入自动流程。
 #[derive(Clone, Debug)]
@@ -124,6 +146,21 @@ impl FrozenScript {
             script_wait_frames: declared_flash_frames.unwrap_or_default(),
             declared_flash_frames,
         })
+    }
+
+    /// 返回按玩家存档布局替换入口参数后的冻结副本。原冻结脚本保持可复用。
+    /// SPEC-05：布局在冻结时注入，运行期间不再读取存档文件。
+    pub fn with_save_layout(&self, values: &[(&'static str, i32)]) -> Self {
+        let mut copy = self.clone();
+        let mut program = (*self.program).clone();
+        replace_save_layout(&mut program, values);
+        copy.program = Arc::new(program);
+        copy
+    }
+
+    /// 判断冻结脚本入口是否声明了玩家存档布局参数。
+    pub fn uses_save_layout(&self) -> bool {
+        uses_save_layout(&self.program)
     }
 
     /// SPEC-24/30：自动任务在首键前检查入口及 IMPORT 的静态引用，含条件分支。

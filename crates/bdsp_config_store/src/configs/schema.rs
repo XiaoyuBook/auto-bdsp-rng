@@ -3,7 +3,7 @@ use crate::{
     Rect, StoreError,
     delay_store::{DelayStrategy, DelayStrategyConfig, MultiCandidatePolicy},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -193,6 +193,66 @@ pub struct HuntTrainerProfile {
     pub sid: u16,
 }
 
+/// 快捷道具方向。方向值按游戏手柄的上、右、下、左编码保存。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SaveLayoutDirection {
+    /// 上方向，注入值为 1。
+    Up,
+    /// 右方向，注入值为 2。
+    Right,
+    /// 下方向，注入值为 3。
+    Down,
+    /// 左方向，注入值为 4。
+    Left,
+}
+
+/// 玩家存档中的快捷道具布局。省略字段表示沿用脚本默认值。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct SaveLayout {
+    /// 钓竿方向，按上、右、下、左编码为 1–4。
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_optional"
+    )]
+    pub rod: Option<SaveLayoutDirection>,
+    /// 单车方向，按上、右、下、左编码为 1–4。
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_optional"
+    )]
+    pub bike: Option<SaveLayoutDirection>,
+    /// 大师球在扔球界面中的位置，范围为 1–30。
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_optional"
+    )]
+    pub master_ball: Option<u8>,
+}
+
+fn deserialize_save_layout<'de, D>(deserializer: D) -> Result<SaveLayout, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let object = Map::<String, Value>::deserialize(deserializer)?;
+    serde_json::from_value(Value::Object(object)).map_err(serde::de::Error::custom)
+}
+
+fn deserialize_non_null_optional<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Err(serde::de::Error::custom("布局字段不能为 null"));
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
 impl Default for HuntTrainerProfile {
     fn default() -> Self {
         // SPEC-32: 缺少档案时使用 BD，候选版本和 PID 展示规则保持确定。
@@ -218,6 +278,9 @@ pub struct TrainerSave {
     pub tid: u16,
     /// 玩家里 ID，范围为 `0..=65535`。
     pub sid: u16,
+    /// 玩家快捷道具布局。旧版文件缺少此字段时视为空布局。
+    #[serde(default, deserialize_with = "deserialize_save_layout")]
+    pub layout: SaveLayout,
 }
 
 /// BDSP 模块共享的存档列表及当前活动存档。
@@ -240,6 +303,7 @@ impl Default for TrainerSaves {
                 version: "BD".into(),
                 tid: 12345,
                 sid: 54321,
+                layout: SaveLayout::default(),
             }],
         }
     }
@@ -284,6 +348,9 @@ pub struct HuntConfig {
     /// 命中闪光时由独占手柄长按截图键 5000 毫秒。
     #[serde(default = "HuntConfig::default_true")]
     pub auto_record_on_shiny: bool,
+    /// 自动测种与校正前先按 L 唤醒暗屏，等画面恢复后再开始识别眼睛。
+    #[serde(default = "HuntConfig::default_true")]
+    pub wake_before_capture: bool,
     /// 是否使用御三家托管配方。
     pub starter_auto: bool,
     /// 普通定点判闪阈值（秒），`0` 关闭自动 OCR 判闪。
@@ -323,6 +390,7 @@ impl Default for HuntConfig {
             reverse_window: 500,
             scripts: BTreeMap::new(),
             auto_record_on_shiny: true,
+            wake_before_capture: true,
             starter_auto: false,
             shiny_threshold_sec: DEFAULT_SHINY_THRESHOLD,
             starter_shiny_threshold_sec: DEFAULT_STARTER_SHINY_THRESHOLD,
@@ -360,6 +428,8 @@ pub struct TidConfig {
     pub scripts: BTreeMap<String, Option<String>>,
     /// 测种失败后可重试的次数（0–99）。
     pub capture_retries: u32,
+    /// 自动测种前先按 L 唤醒暗屏，等画面恢复后再开始识别眼睛。缺省为开启。
+    pub wake_before_capture: bool,
 }
 
 impl Default for TidConfig {
@@ -373,6 +443,7 @@ impl Default for TidConfig {
             loop_mode: LoopMode::Once,
             scripts: BTreeMap::from([("seed".into(), None), ("naming".into(), None)]),
             capture_retries: 0,
+            wake_before_capture: true,
         }
     }
 }

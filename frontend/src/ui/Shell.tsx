@@ -19,6 +19,8 @@ import { isTauri } from '../desktop/backend';
 import { windowDragStart } from '../desktop/window-chrome';
 import { errorText } from '../lib/frames';
 import { SavesDock } from './Saves';
+import { EYE_INFO_KEY, saveFlag } from '../lib/ui-prefs';
+import { probeEasyCon, probeFailureText, quickConnect, quickConnectSummary } from '../lib/device-connect';
 
 const SRC_LABEL: Record<LogSource, string> = { app: '应用', hunt: '定点', tid: 'TID', capture: '捕捉', ocr: 'OCR', easycon: '伊机控', script: '脚本' };
 /** 后端内部模块日志（如 Delay 基线迁移）不在筛选枚举内，但实时日志行需显示可读中文来源。 */
@@ -155,6 +157,7 @@ export function Rail({ onScene, onPreview }: { onScene?: (id: string) => void; o
             <b className="dock-s">{e.status === 'connected' && e.port ? e.port : LINK_LABEL[e.status]}</b>
           </span>
         </button>
+        {(v.status !== 'connected' || e.status !== 'connected') && <QuickConnectRow />}
         <Popover open={popover === 'video'} onClose={close} anchorRef={vRef} className="dock-pop" style={{ width: 'min(340px, calc(100vw - 24px))' }}>
           <VideoPanel onPreview={onPreview} />
         </Popover>
@@ -322,6 +325,32 @@ function WindowControls() {
   );
 }
 
+async function runQuickConnect() {
+  const result = await quickConnect(api(), getState().devices, () => refreshDevices());
+  const summary = quickConnectSummary(result);
+  if (summary.text) toast(summary.text, summary.ok ? 'good' : 'error', summary.ok ? 3600 : 6000);
+}
+
+/** 一键连接上次使用的视频源和伊机控；伊机控上次端口连不上时自动逐个串口查找。 */
+function QuickConnectRow() {
+  const connecting = useStore((s) => s.devices.video.status === 'connecting' || s.devices.easycon.status === 'connecting');
+  const { pending, act } = useDeviceAction();
+  const busy = pending || connecting;
+  return (
+    <button
+      type="button"
+      className="dock-row dock-quick"
+      disabled={busy}
+      data-testid="dock-quick-connect"
+      title="连接上次使用的视频源和伊机控；上次的串口连不上时自动查找伊机控"
+      aria-label="连接上次设备"
+      onClick={() => act(runQuickConnect)}
+    >
+      <span className="dock-k">{busy ? <Spinner /> : <I.refresh s={15} />}<span className="dock-l">{busy ? '正在连接…' : '连接上次设备'}</span></span>
+    </button>
+  );
+}
+
 function useDeviceAction() {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
@@ -415,6 +444,14 @@ function EasyConPanel() {
           {connected ? <button className="btn danger" disabled={pending} onClick={() => act(() => api().request('devices.disconnectEasyCon', {}))}>断开</button>
             : <button className="btn primary" disabled={busy || !port} onClick={() => act(() => api().request('devices.connectEasyCon', { port }))}>{busy && <Spinner />}连接</button>}
           {(connected || easycon.port || easycon.status === 'error') && <button className="btn" disabled={busy || (!port && !easycon.port)} onClick={() => act(() => api().request('devices.reconnectEasyCon', port && changed ? { port } : {}))}>{connected && changed && port ? '切换串口' : '重连'}</button>}
+          {!connected && (
+            <button className="btn" disabled={busy || !ports.length} title="不知道哪个是伊机控时用：逐个串口尝试握手，连上第一个应答的" onClick={() => act(async () => {
+              const latest = await refreshDevices();
+              const result = await probeEasyCon(api(), latest.ports, latest.easycon.port);
+              if (!result.port) throw new Error(probeFailureText(result));
+              toast(`已自动连接伊机控：${result.port}`, 'good');
+            })}>自动连接</button>
+          )}
         </div>
         {isTauri && connected && <small className="dim">启用后，其他软件中的映射键也会控制手柄。左键点浮窗可暂停，按 Esc 可退出控制。</small>}
         {easycon.busyBy && <div className="callout"><I.info s={14} />正在运行{easycon.busyBy === 'editor' ? '脚本页的脚本' : easycon.busyBy === 'hunt' ? '定点任务脚本' : '任务脚本'}</div>}
@@ -500,7 +537,7 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
       <I.chevron s={13} />
     </button>
   );
-  const { overlay, devices, showBoxes, task, live, framing } = useStore((s) => ({ overlay: s.overlay, devices: s.devices, showBoxes: s.ui.showBoxes, task: s.task, live: s.captureLive, framing: s.framing }), shallow);
+  const { overlay, devices, showBoxes, eyeInfo, task, live, framing } = useStore((s) => ({ overlay: s.overlay, devices: s.devices, showBoxes: s.ui.showBoxes, eyeInfo: s.ui.eyeInfo, task: s.task, live: s.captureLive, framing: s.framing }), shallow);
   const frame = usePreviewFrame(!logOnly && !framing);
   const rng = task?.status === 'running' || !live?.active ? overlay : live;
   const video = devices.video;
@@ -550,18 +587,31 @@ export function Monitor({ logOnly, onCollapse, onPreview }: { logOnly?: boolean;
       <div className="mon-video" style={{ aspectRatio: '16 / 9' }} data-tour="monitor-video">
         {connected ? (
           <VideoStage frame={frame} sourceWidth={devices.video.sourceWidth} sourceHeight={devices.video.sourceHeight} rects={rects} interactive={false}>
-            <div className="ovl tl">
-              <span className="pill"><span className="dim">Adv</span> <b className="num">{fmtInt(rng.adv)}</b></span>
-              {rng.seed0 && !(task?.phase === 'capture') && (
-                <div style={{ marginTop: 4 }}><span className="pill" style={{ fontSize: 11 }}><Seed v={rng.seed0} label="Seed0" /></span><br /><span className="pill" style={{ fontSize: 11, marginTop: 2 }}><Seed v={rng.seed1} label="Seed1" /></span></div>
-              )}
-            </div>
+            {eyeInfo && (
+              <div className="ovl tl">
+                <span className="pill"><span className="dim">Adv</span> <b className="num">{fmtInt(rng.adv)}</b></span>
+                {rng.seed0 && !(task?.phase === 'capture') && (
+                  <div style={{ marginTop: 4 }}><span className="pill" style={{ fontSize: 11 }}><Seed v={rng.seed0} label="Seed0" /></span><br /><span className="pill" style={{ fontSize: 11, marginTop: 2 }}><Seed v={rng.seed1} label="Seed1" /></span></div>
+                )}
+              </div>
+            )}
             <div className="ovl tr">
               {isBlinkPhase(task?.phase) && task?.capture ? (
                 <span className="pill">眨眼 <b className="num">{task.capture.done}/{task.capture.total}</b></span>
-              ) : (
+              ) : eyeInfo && (
                 <span className="pill" title={sv.title} data-testid="mon-score"><span className={sv.cls}>{sv.text}</span><span className="dim">/ {overlay.threshold !== undefined ? overlay.threshold.toFixed(2) : '—'}</span></span>
               )}
+              <button
+                type="button"
+                className={'stage-eye' + (eyeInfo ? ' on' : '')}
+                aria-pressed={eyeInfo}
+                aria-label={eyeInfo ? '隐藏 Adv 与眼睛匹配信息' : '显示 Adv 与眼睛匹配信息'}
+                title={eyeInfo ? '隐藏 Adv 与眼睛匹配信息' : '显示 Adv 与眼睛匹配信息'}
+                data-testid="mon-eye-info"
+                onClick={() => { saveFlag(EYE_INFO_KEY, !eyeInfo); setUi({ eyeInfo: !eyeInfo }); }}
+              >
+                {eyeInfo ? <I.eye s={14} /> : <I.eyeOff s={14} />}
+              </button>
             </div>
           </VideoStage>
         ) : (
@@ -1062,6 +1112,7 @@ export function CommandPalette() {
     ...game.nav.flatMap((g) => g.items.map((it) => ({ l: it.l, k: g.g, go: () => navigate(it.p) }))),
     { l: '连接视频源', k: '设备', go: () => setUi({ popover: 'video' }) },
     { l: '连接伊机控', k: '设备', go: () => setUi({ popover: 'easycon' }) },
+    { l: '连接上次设备', k: '设备', go: () => { void runQuickConnect().catch((err: unknown) => toast(errorText(err), 'error')); } },
     { l: '虚拟手柄', k: '设备', go: toggleVirtualPad },
     { l: '完整日志', k: '帮助', go: () => openLog() },
     { l: '检查更新', k: '帮助', go: () => setUi({ modal: 'update' }) },

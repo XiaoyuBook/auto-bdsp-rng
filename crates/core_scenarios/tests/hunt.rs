@@ -14,7 +14,7 @@ const SPECIES: u32 = 483;
 
 fn config(groups: Vec<Value>) -> Value {
     full_hunt_config(
-        json!({"target":{"species":SPECIES,"groups":groups},"seedConfigId":"config_hunt_replay.json",
+        json!({"target":{"species":SPECIES,"groups":groups},"wakeBeforeCapture":false,"seedConfigId":"config_hunt_replay.json",
         "range":64,"maxWait":100000,"start":"capture","loop":{"kind":"infinite"},
         "delay":{"strategy":"last","base":8,"nextEstimate":8,"window":5},
         "shinyThresholdSec":0,"reverseWindow":4,
@@ -236,7 +236,7 @@ fn spec09_only_an_otherwise_reachable_lead_switch_explains_the_empty_search() {
         let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
         let setup = full_hunt_config(json!({
             "target":{"species":491,"groups":[{"natures":["冷静"],"height":[0,254]}]},
-            "seedConfigId":"config_hunt_replay.json","start":"capture","range":1,"maxWait":500,
+            "wakeBeforeCapture":false,"seedConfigId":"config_hunt_replay.json","start":"capture","range":1,"maxWait":500,
             "syncMode":mode,"syncNature":"固执","loop":{"kind":"once"},
             "delay":{"strategy":"fixed","base":delay,"nextEstimate":delay,"window":5},"shinyThresholdSec":0,
             "scripts":{"shiny":"shiny.txt"}
@@ -269,7 +269,7 @@ fn spec09_new_body_filter_reuses_only_the_frozen_scripts_executable_paths() {
     replay.request("scripts.save", json!({"path":"advance.txt","text":text}));
     let mut setup = full_hunt_config(json!({
         "target":{"species":491,"groups":[{"natures":["冷静"]}]},
-        "seedConfigId":"config_hunt_replay.json","start":"capture","range":250,"maxWait":500,
+        "wakeBeforeCapture":false,"seedConfigId":"config_hunt_replay.json","start":"capture","range":250,"maxWait":500,
         "syncMode":"noSync","syncNature":"固执","loop":{"kind":"count","count":2},
         "delay":{"strategy":"fixed","base":0,"nextEstimate":0,"window":5},"shinyThresholdSec":0,
         "scripts":{"advance":"advance.txt","seed":"seed.txt","shiny":"shiny.txt"}
@@ -318,7 +318,7 @@ fn spec09_empty_slot_preserves_the_executable_candidate_in_the_current_table() {
         let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
         let setup = full_hunt_config(json!({
             "target":{"species":491,"groups":[{"natures":["冷静"],"height":[0,254]}]},
-            "seedConfigId":"config_hunt_replay.json","start":"capture","range":250,"maxWait":500,
+            "wakeBeforeCapture":false,"seedConfigId":"config_hunt_replay.json","start":"capture","range":250,"maxWait":500,
             "syncMode":mode,"syncNature":"固执","loop":{"kind":"once"},
             "delay":{"strategy":"fixed","base":0,"nextEstimate":0,"window":5},"shinyThresholdSec":0,
             "scripts":{"shiny":"shiny.txt"}
@@ -411,7 +411,7 @@ fn rescue_until_trigger(replay: &mut Replay) -> (Value, u64) {
     let ivs = [31, 22, 31, 25, 27, 31];
     let mut setup = full_hunt_config(json!({
         "target":{"species":491,"groups":[{"ivMin":ivs,"ivMax":ivs}]},
-        "seedConfigId":"config_hunt_replay.json","start":"capture","range":295,"maxWait":295,
+        "wakeBeforeCapture":false,"seedConfigId":"config_hunt_replay.json","start":"capture","range":295,"maxWait":295,
         "transitionReserve":0,"shinyThresholdSec":0,"scripts":{"shiny":"shiny.txt"},
         "delay":{"strategy":"fixed","base":15,"nextEstimate":15,"window":5}
     }));
@@ -1736,7 +1736,7 @@ fn spec31_darkrai_adjusts_once_on_the_measured_timeline() {
         let ivs = [31, 22, 31, 25, 27, 31];
         let setup = full_hunt_config(json!({
             "target":{"species":491,"groups":[{"ivMin":ivs,"ivMax":ivs,"height":[143,143],"weight":[70,70]}]},
-            "seedConfigId":"config_hunt_replay.json","transitionConfigId":transition["id"],
+            "wakeBeforeCapture":false,"seedConfigId":"config_hunt_replay.json","transitionConfigId":transition["id"],
             "start":"capture","range":295,"maxWait":295,"transitionReserve":295,
             "delay":{"strategy":"fixed","base":0,"nextEstimate":0,"window":5},"shinyThresholdSec":0,
             "scripts":{"transition":"transition.txt","shiny":"达克莱伊.txt"}
@@ -1952,7 +1952,7 @@ fn spec21_characteristic_ids_win_in_both_searches_and_on_the_wire() {
     ] {
         let mut replay = Replay::new(|_, _, _| String::new(), |_| {});
         let setup = full_hunt_config(json!({
-            "target":{"species":493,"groups":[group]},"seedConfigId":"config_hunt_replay.json",
+            "target":{"species":493,"groups":[group]},"wakeBeforeCapture":false,"seedConfigId":"config_hunt_replay.json",
             "start":"capture","range":102,"maxWait":102,"loop":{"kind":"once"},"shinyThresholdSec":0,
             "delay":{"strategy":"fixed","base":100,"nextEstimate":100,"window":5},"scripts":{"shiny":"shiny.txt"}
         }));
@@ -2002,7 +2002,7 @@ fn spec21_stat_bounds_block_before_seed_and_do_not_drop_other_groups() {
     let replay = Replay::new(|_, _, _| String::new(), |_| {});
     let mut cfg = full_hunt_config(json!({
         "target":{"species":493,"groups":[{}, {"statMin":[1,null,null,null,null,null],"statMax":[999,null,null,null,null,null]}]},
-        "seedConfigId":"config_hunt_replay.json","range":102,"maxWait":102,"start":"script","shinyThresholdSec":0,
+        "wakeBeforeCapture":false,"seedConfigId":"config_hunt_replay.json","range":102,"maxWait":102,"start":"script","shinyThresholdSec":0,
         "scripts":{"seed":"seed.txt","shiny":"shiny.txt"}
     }));
     let checks = replay.request("hunt.preflight", json!({"config":cfg}));
@@ -2047,7 +2047,7 @@ fn spec21_hunt_keeps_late_and_overlapping_indices_beyond_the_twentieth_group() {
         let mut groups = vec![json!({"characteristicIds":[if all {26} else {0}]}); n];
         groups[n - 1] = json!({"characteristicIds":[26]});
         let setup = full_hunt_config(json!({
-            "target":{"species":493,"groups":groups},"seedConfigId":"config_hunt_replay.json",
+            "target":{"species":493,"groups":groups},"wakeBeforeCapture":false,"seedConfigId":"config_hunt_replay.json",
             "start":"capture","range":100,"maxWait":100,"loop":{"kind":"once"},"shinyThresholdSec":0,
             "delay":{"strategy":"fixed","base":100,"nextEstimate":100,"window":5},"scripts":{"shiny":"shiny.txt"}
         }));
@@ -2110,7 +2110,7 @@ fn spec05_post_transition_resets_signed_underground_before_the_first_advance_pre
         let ivs = [31, 22, 31, 25, 27, 31];
         let setup = full_hunt_config(json!({
             "target":{"species":491,"groups":[{"ivMin":ivs,"ivMax":ivs,"height":[143,143],"weight":[70,70]}]},
-            "seedConfigId":"config_hunt_replay.json","start":"capture","range":295,"maxWait":1,
+            "wakeBeforeCapture":false,"seedConfigId":"config_hunt_replay.json","start":"capture","range":295,"maxWait":1,
             "transitionConfigId":transition["id"],"transitionReserve":295,
             "delay":{"strategy":"fixed","base":0,"nextEstimate":0,"window":5},"shinyThresholdSec":0,
             "scripts":{"transition":"transition.txt","advance":"advance.txt","shiny":"shiny.txt"}

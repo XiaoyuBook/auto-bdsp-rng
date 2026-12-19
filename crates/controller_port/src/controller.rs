@@ -1114,7 +1114,30 @@ impl Shared {
                     {
                         (state, _) = self.changed.wait_timeout(state, wakeup - now).unwrap();
                     } else if state.jobs.is_empty() && !state.shutdown {
-                        state = self.changed.wait(state).unwrap();
+                        let Some(transport) = active.as_ref() else {
+                            state = self.changed.wait(state).unwrap();
+                            continue;
+                        };
+                        // 空闲拔线没有读写错误可触发失联。任务入队立即唤醒，探测不占仲裁锁。
+                        let timeout;
+                        (state, timeout) = self
+                            .changed
+                            .wait_timeout_while(state, Duration::from_millis(500), |s| {
+                                s.jobs.is_empty() && !s.shutdown
+                            })
+                            .unwrap();
+                        if timeout.timed_out() && state.jobs.is_empty() && !state.shutdown {
+                            let generation = state.output.connection_generation;
+                            drop(state);
+                            let connected = transport.is_connected();
+                            state = self.state.lock().unwrap();
+                            // SPEC-LOCK：只撤销探测时的旧连接，保留任务预留和并发换代的交接作业。
+                            if !connected && state.output.connection_generation == generation {
+                                state.invalidate();
+                                self.changed.notify_all();
+                                break Some(Job::Close);
+                            }
+                        }
                     } else {
                         // 出队即提交给串口线程。接管或换代仍可取消在 30 ms 窗口内等待的键盘动作。
                         break state.next_job(now);

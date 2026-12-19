@@ -22,6 +22,9 @@ use vision_ops::{
 
 use crate::timing::{ActionContext, ActionError, FrameCursor, frame_image};
 
+/// 自动眨眼采集发送唤醒键后等待画面恢复亮度的时长，单位为毫秒。
+pub const BLINK_WAKE_SETTLE_MS: u64 = 1_000;
+
 /// 捕获的发起入口决定是否略过暖机眨眼。
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum BlinkEntryMode {
@@ -29,13 +32,24 @@ pub enum BlinkEntryMode {
     ManualOrConfigTest,
     /// 自动定点、校正及自动 TID，跳过入口后 `<= 1.0s` 内的首眨。
     Automated,
+    /// 同 `Automated`，且持有手柄租约时先按 L 唤醒暗屏、等待画面恢复后再开始采集。
+    AutomatedWake,
 }
 
 impl BlinkEntryMode {
     fn discard_within_sec(self) -> Option<f64> {
         match self {
             Self::ManualOrConfigTest => None,
-            Self::Automated => Some(1.0),
+            Self::Automated | Self::AutomatedWake => Some(1.0),
+        }
+    }
+
+    /// 自动流程的入口；`wake` 对应定点与 TID 配置中的「采集前唤醒画面」。
+    pub fn automated(wake: bool) -> Self {
+        if wake {
+            Self::AutomatedWake
+        } else {
+            Self::Automated
         }
     }
 }
@@ -236,7 +250,31 @@ impl BlinkCapture<'_> {
             return Err(BlinkActionError::InvalidConfig);
         }
         self.ctx.check()?;
-        let start = self.ctx.now_ms();
+        // SPEC-18：自动入口在已有租约时先唤醒暗屏，等待完成后再创建帧环，避免暗屏帧进入计眨。
+        let mut wake_end = None;
+        if self.config.entry == BlinkEntryMode::AutomatedWake
+            && let Some(lease) = self.keepalive
+        {
+            let pressed = SwitchReport {
+                buttons: vec![SwitchButton::L],
+                ..SwitchReport::NEUTRAL
+            };
+            match self.ctx.tap_report(lease, pressed, 100) {
+                Ok(()) => {}
+                Err(ActionError::Controller(error)) => {
+                    // SPEC-18：唤醒写入失败只告警并继续采集，取消、换代和其他动作错误仍须返回。
+                    on_event(BlinkEvent::KeepAliveFailed { blink: 0, error });
+                    self.ctx.check()?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            let due = self.ctx.now_ms().saturating_add(BLINK_WAKE_SETTLE_MS);
+            self.ctx.wait_until(due)?;
+            wake_end = Some(due);
+        }
+        // 采集起点取唤醒等待的预定结束时刻，而不是醒来后再读时钟：调度迟到不会把
+        // 起点后移，起点之后的帧和首眨暖机窗都按同一时刻计算。
+        let start = wake_end.unwrap_or_else(|| self.ctx.now_ms());
         let mut frames = frames::EyeFrames::new(self, start, &mut on_event)?;
         let mut tracker = BlinkTracker::new(
             mode,

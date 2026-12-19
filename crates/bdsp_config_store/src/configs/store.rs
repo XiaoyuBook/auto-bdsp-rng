@@ -454,6 +454,11 @@ fn normalize_trainer_saves(mut value: TrainerSaves) -> Result<TrainerSaves, Stor
         if !matches!(save.version.as_str(), "BD" | "SP") {
             return Err(invalid("存档版本须为 BD 或 SP。"));
         }
+        if let Some(master_ball) = save.layout.master_ball
+            && !(1..=30).contains(&master_ball)
+        {
+            return Err(invalid("大师球位置须为 1–30。"));
+        }
     }
     value.active = value.active.trim().to_owned();
     if !ids.contains(&value.active) {

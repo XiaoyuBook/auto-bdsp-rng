@@ -307,6 +307,10 @@ impl SerialTransport for MockEasyConTransport {
         Ok(())
     }
 
+    fn is_connected(&self) -> bool {
+        self.baud_rate.is_some() && !self.shared.state.lock().unwrap().disconnected
+    }
+
     fn close(&mut self) {
         self.baud_rate = None;
         self.replies.clear();

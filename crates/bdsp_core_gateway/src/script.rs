@@ -8,6 +8,7 @@ use std::{
 
 use arbiter::{CancelToken, InteractivePermit};
 use bdsp_actions::script_bridge::{LeaseGamepadSink, VisionLabelEvaluator};
+use bdsp_automation::scripts::{replace_save_layout, uses_save_layout};
 use controller_port::{
     ControllerLease, ControllerPort, HatDir, ManualInputChange, ManualTap, NeutralReceipt,
     SwitchButton, SwitchReport,
@@ -295,7 +296,11 @@ impl CoreGateway {
                 .bundle_document(&request.path, TextDocument::new(request.text))
                 .map_err(GatewayError::from_error)?
         };
-        let program = compile_bundle(&bundle).map_err(GatewayError::from_error)?;
+        let mut program = compile_bundle(&bundle).map_err(GatewayError::from_error)?;
+        if uses_save_layout(&program) {
+            let layout = self.active_save_layout()?;
+            replace_save_layout(&mut program, &layout);
+        }
         self.start_script_bundle(bundle, program, None)
     }
 

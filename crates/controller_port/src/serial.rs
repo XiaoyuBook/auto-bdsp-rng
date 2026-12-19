@@ -25,6 +25,11 @@ pub trait SerialTransport: Send + 'static {
     /// 丢弃已缓存的输入字节。握手和槽位指令发送前调用，防止上一条命令的残留字节被当成本次应答。
     fn clear_input(&mut self, deadline: Instant) -> io::Result<()>;
 
+    /// 空闲时快速查询当前句柄，不收发字节。返回 false 使连接失效；不支持探测时沿用读写判错。
+    fn is_connected(&self) -> bool {
+        true
+    }
+
     /// 关闭当前端口并丢弃残留数据。可在打开失败后调用，须能在短时间内完成。
     fn close(&mut self);
 }
@@ -139,6 +144,13 @@ impl SerialTransport for SystemSerialTransport {
         self.port(deadline)?
             .clear(serialport::ClearBuffer::Input)
             .map_err(|error| io::Error::new(io::ErrorKind::NotConnected, error))
+    }
+
+    fn is_connected(&self) -> bool {
+        // Windows 通过 ClearCommError 查询原句柄，空队列有效，同名端口重插不能替代旧句柄。
+        self.port
+            .as_ref()
+            .is_some_and(|port| port.bytes_to_read().is_ok())
     }
 
     fn close(&mut self) {

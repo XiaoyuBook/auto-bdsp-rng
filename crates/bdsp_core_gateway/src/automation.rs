@@ -32,7 +32,7 @@ use bdsp_automation::{
 use bdsp_config_store::{
     configs::{
         ConfigStore, DraftDelays, HUNT_REQUEST_REJECTED, HuntConfig, HuntDelay, HuntDelayUpdate,
-        PendingHunt, TidConfig, TrainerSaves, validate_hunt_species,
+        PendingHunt, SaveLayoutDirection, TidConfig, TrainerSaves, validate_hunt_species,
     },
     delay_store::DelayStore,
     seed_config::SeedKind,
@@ -195,6 +195,12 @@ impl CoreGateway {
             }
             "saves.save" => {
                 let _edit = self.automation.edit.lock().unwrap();
+                validate_trainer_save_layout_request(&payload).map_err(|error| {
+                    GatewayError::coded(
+                        "CONFIG_INVALID",
+                        format!("玩家存档提交失败，原配置未修改。{error}"),
+                    )
+                })?;
                 let request: SaveTrainerSavesRequest = decode(payload).map_err(|error| {
                     GatewayError::coded(
                         "CONFIG_INVALID",
@@ -552,6 +558,7 @@ impl CoreGateway {
         let repo = self.script_repository();
         let mut scripts = FrozenScripts::new();
         let mut errors = BTreeMap::new();
+        let mut layout = None;
         for (slot, path) in paths.iter().filter_map(|(slot, path)| {
             path.as_deref()
                 .filter(|path| !path.is_empty())
@@ -576,7 +583,22 @@ impl CoreGateway {
                 .and_then(|bundle| FrozenScript::compile_for_slot(&bundle, slot).map_err(error))
             {
                 Ok(script) => {
-                    scripts.insert(slot.clone(), script);
+                    if script.uses_save_layout() {
+                        let values = layout.get_or_insert_with(|| {
+                            self.active_save_layout()
+                                .map_err(|error| error.message.clone())
+                        });
+                        match values {
+                            Ok(values) => {
+                                scripts.insert(slot.clone(), script.with_save_layout(values));
+                            }
+                            Err(reason) => {
+                                errors.insert(slot.clone(), reason.clone());
+                            }
+                        }
+                    } else {
+                        scripts.insert(slot.clone(), script);
+                    }
                 }
                 Err(reason) => {
                     errors.insert(slot.clone(), reason.message);
@@ -584,6 +606,37 @@ impl CoreGateway {
             }
         }
         (scripts, errors)
+    }
+
+    /// 读取当前活动玩家存档并映射为脚本入口整数。读取在脚本冻结时完成。
+    /// SPEC-05：存档损坏只影响声明布局参数的脚本，未声明参数的脚本继续冻结。
+    pub(crate) fn active_save_layout(&self) -> Result<Vec<(&'static str, i32)>, GatewayError> {
+        let saves = self
+            .config
+            .trainer_saves()
+            .map_err(|error| GatewayError::new(format!("读取玩家存档失败：{error}")))?;
+        let active = saves
+            .saves
+            .iter()
+            .find(|save| save.id == saves.active)
+            .ok_or_else(|| GatewayError::new("读取玩家存档失败：当前存档不存在。"))?;
+        let mut values = Vec::new();
+        let direction = |value: SaveLayoutDirection| match value {
+            SaveLayoutDirection::Up => 1,
+            SaveLayoutDirection::Right => 2,
+            SaveLayoutDirection::Down => 3,
+            SaveLayoutDirection::Left => 4,
+        };
+        if let Some(value) = active.layout.rod {
+            values.push(("_钓竿方向", direction(value)));
+        }
+        if let Some(value) = active.layout.bike {
+            values.push(("_单车方向", direction(value)));
+        }
+        if let Some(value) = active.layout.master_ball {
+            values.push(("_大师球位置", i32::from(value)));
+        }
+        Ok(values)
     }
 
     fn freeze_hunt_scripts(
@@ -1193,6 +1246,26 @@ impl CoreGateway {
             self.sync_activity();
         }
     }
+}
+
+fn validate_trainer_save_layout_request(payload: &Value) -> Result<(), GatewayError> {
+    let Some(saves) = payload.get("saves").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let Some(entries) = saves.get("saves").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let Some(entry) = entry.as_object() else {
+            continue;
+        };
+        match entry.get("layout") {
+            Some(Value::Object(_)) => {}
+            Some(_) => return Err(GatewayError::new("每个玩家存档的 layout 必须是对象。")),
+            None => return Err(GatewayError::new("每个玩家存档都必须提供 layout。")),
+        }
+    }
+    Ok(())
 }
 
 fn decode_hunt(payload: Value) -> Result<HuntRequest, GatewayError> {

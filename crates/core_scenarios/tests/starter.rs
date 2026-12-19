@@ -514,7 +514,7 @@ fn run(case: Case, preparation_elapsed_us: u64, species: u16) {
     });
     let request = json!({
         "config": {
-            "starterAuto": true, "start": "capture", "loop": {"kind": "once"},
+            "starterAuto": true, "start": "capture", "loop": {"kind": "once"}, "wakeBeforeCapture": false,
             "target": {"species": species, "groups": [{"shiny": "any"}]}, "range": 400, "maxWait": 400,
             "starterDelaysBySpecies": {(species.to_string()): {"strategy": "fixed", "base": DELAY, "nextEstimate": DELAY, "window": 5}},
 

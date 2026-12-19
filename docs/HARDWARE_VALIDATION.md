@@ -100,11 +100,11 @@ PAD-01 在当晚多次复现，12 月 8 日 00:07 玩家确认修复版实机通
 
 **2026-12-09 代码审查，提交 `d4b8ab2`。** 用户确认 `SPEC-LOCK` 要求自动定点、御三家托管、自动 TID 从任务获准启动到停机收尾完成，全程锁住玩家的虚拟手柄。准备、搜索、倒计时等暂时不向伊机控发键的阶段也在锁定范围内。当前状态为待修复、待实机复测。
 
-**最小反例。** 连接伊机控，保持虚拟手柄关闭，启动自动定点。进入撞闪倒计时后，从主窗「伊机控 → 打开虚拟手柄」，轻按默认键盘 `L`（Switch 的 A 键）。开窗入口只检查设备已连接，宿主启用键盘时只检查连接及当前动作租约。倒计时没有动作持有租约时，这条路径允许手动 A 送往串口。[主窗入口](../frontend/src/ui/Shell.tsx#L405)、[`openVirtualPad`](../frontend/src/store.ts#L425)、[`set_keyboard`](../tauri-shell/src/host/host_commands.rs#L760)、[键盘租约检查](../tauri-shell/src/host/keyboard_hook.rs#L1161)、[手动通道](../crates/controller_port/src/controller.rs#L478)
+**最小反例。** 连接伊机控，保持虚拟手柄关闭，启动自动定点。进入撞闪倒计时后，从主窗「伊机控 → 打开虚拟手柄」，轻按默认键盘 `L`（Switch 的 A 键）。开窗入口只检查设备已连接，宿主启用键盘时只检查连接及当前动作租约。倒计时没有动作持有租约时，这条路径允许手动 A 送往串口。[主窗入口](../frontend/src/ui/Shell.tsx#L452)、[`openVirtualPad`](../frontend/src/store.ts#L428)、[`set_keyboard`](../tauri-shell/src/host/host_commands.rs#L760)、[键盘租约检查](../tauri-shell/src/host/keyboard_hook.rs#L1161)、[手动通道](../crates/controller_port/src/controller.rs#L478)
 
 **修复验收。** 保留上述反例，模拟串口应收到 **0 次手动 A**。三类自动任务都应覆盖启动前浮窗已启用、运行中打开或重新启用浮窗的情况。从任务启动到正常结束、取消或故障的收尾完成，手动输入始终无效，自动流程自身的保活及停机保护仍可发键。收尾完成后，玩家主动启用虚拟手柄，再轻按一次 `L` 应发出一次 A。
 
-**2026-12-09 代码修复与离线回归（待实机复测）。** 在 `controller_port` 新增任务级预留 `AutomationReservation`（[预留入口](../crates/controller_port/src/controller.rs#L249)、[`input_locked`](../crates/controller_port/src/controller.rs#L45)），由[`launch_automation`](../crates/bdsp_core_gateway/src/automation.rs#L978)在自动定点、御三家托管、自动 TID 获准启动时持有，直至正常结束、取消或故障归中收尾完成后释放；[`open_pad_with`](../tauri-shell/src/host/host_commands.rs#L535)及[键盘钩子](../tauri-shell/src/host/keyboard_hook.rs#L991)统一按 `input_locked()` 拦截手动启用和输入。修复前撞闪倒计时重开反例收到 1 次手动 A；修复后离线回归全部通过（[串口与间隙属性](../crates/controller_port/tests/easycon.rs#L620)、[三类任务接管](../crates/bdsp_core_gateway/tests/support/synthetic_tasks.rs#L136)、[`automation_reservation_blocks_open_and_resume_until_explicit_takeover`](../tauri-shell/src/host/host_commands.rs#L1591)、[倒计时反例与故障收尾回放](../crates/core_scenarios/tests/spec_lock.rs#L70)），**待实机复测（HW-05）**。
+**2026-12-09 代码修复与离线回归（待实机复测）。** 在 `controller_port` 新增任务级预留 `AutomationReservation`（[预留入口](../crates/controller_port/src/controller.rs#L249)、[`input_locked`](../crates/controller_port/src/controller.rs#L45)），由[`launch_automation`](../crates/bdsp_core_gateway/src/automation.rs#L1031)在自动定点、御三家托管、自动 TID 获准启动时持有，直至正常结束、取消或故障归中收尾完成后释放；[`open_pad_with`](../tauri-shell/src/host/host_commands.rs#L535)及[键盘钩子](../tauri-shell/src/host/keyboard_hook.rs#L991)统一按 `input_locked()` 拦截手动启用和输入。修复前撞闪倒计时重开反例收到 1 次手动 A；修复后离线回归全部通过（[串口与间隙属性](../crates/controller_port/tests/easycon.rs#L620)、[三类任务接管](../crates/bdsp_core_gateway/tests/support/synthetic_tasks.rs#L136)、[`automation_reservation_blocks_open_and_resume_until_explicit_takeover`](../tauri-shell/src/host/host_commands.rs#L1591)、[倒计时反例与故障收尾回放](../crates/core_scenarios/tests/spec_lock.rs#L70)），**待实机复测（HW-05）**。
 
 ## 自动定点 · 首轮直接捕获 Seed（HUNT-01）
 
@@ -120,7 +120,7 @@ PAD-01 在当晚多次复现，12 月 8 日 00:07 玩家确认修复版实机通
 
 **最小反例。** 启用过场流程，选择未勾选的模板并直接启动。审查版本 `ffd369f` 的选择框只说明失败后的重试规则，首次过场校正仍强制采 20 眨。验收时应能看到提示并启动，从首校到再校正均采 7 眨。用可解的 7 眨观测回放验证校正成功后按线性时钟撞闪。[过场配置选择入口](../frontend/src/pages/Hunt.tsx#L486)、[`CorrectionKind::settings`](../crates/bdsp_automation/src/hunt/capture.rs#L30)
 
-**勾选后的对照。** 勾选并保存，再分别把「宝可梦 NPC 数」设为 0、1、2 启动。首校、再校正均采 20 眨，成功后的撞闪时间线分别按 0、1、2 只计算。白屏等待、固定 NPC 和两段推进补偿均取本次启动时保存的配置。[配置字段](../frontend/src/ui/SeedConfigEditor.tsx#L312)、[`freeze_seed`](../crates/bdsp_core_gateway/src/automation.rs#L604)、[时间线事件](../crates/bdsp_rng/src/blink.rs#L705)
+**勾选后的对照。** 勾选并保存，再分别把「宝可梦 NPC 数」设为 0、1、2 启动。首校、再校正均采 20 眨，成功后的撞闪时间线分别按 0、1、2 只计算。白屏等待、固定 NPC 和两段推进补偿均取本次启动时保存的配置。[配置字段](../frontend/src/ui/SeedConfigEditor.tsx#L312)、[`freeze_seed`](../crates/bdsp_core_gateway/src/automation.rs#L657)、[时间线事件](../crates/bdsp_rng/src/blink.rs#L705)
 
 **2026-12-09 代码修复与离线回归（待实机复测）。** 在[过场配置选择槽](../frontend/src/pages/Hunt.tsx#L21)的「编辑此配置」旁为未勾「1 PK NPC 校正」的配置展示 7 眨/20 眨提示且允许直接启动；[`CorrectionKind::settings`](../crates/bdsp_automation/src/hunt/capture.rs#L30)统一按启动时冻结的 `one_pk_npc` 决定 7 眨 + 线性时钟或 20 眨 + `Timeline`，首校保持 `0..=1,000,000` 全域搜索，`pokemon_npc`（0/1/2）独立控制 `Timeline` 模拟数量。修复前首校强制走 20 眨且界面缺提示；修复后离线回归全部通过（[前端提示属性](../frontend/src/lib/hunt-spec.test.ts#L39)、[`spec03_transition_uses_full_first_search_then_the_template_mode`](../crates/bdsp_automation/src/hunt/tests/timing.rs#L104)、[7 眨线性与 0/1/2 只宝可梦 Timeline 端到端回放](../crates/core_scenarios/tests/hunt.rs#L1612)），**待实机复测（HW-03）**。
 
@@ -202,6 +202,7 @@ PAD-01 在当晚多次复现，12 月 8 日 00:07 玩家确认修复版实机通
 | HW-11 · `SPEC-16` | 桌面通知设置和 QQ 官方机器人的私聊、测试群 | 验证凭据后分别发私聊码、群内 @ 机器人发码。让一枚码经过换码后再发，比较当前码。重开软件检查接收方，发送测试消息及启用附图的真实出闪通知。 | 两种接收方正确保存，旧码无效，重开后绑定仍可见。测试消息含 Logo，真实出闪通知携带可用现场画面。 | — / — / 待实机 |
 | HW-12 · `SPEC-15` / `SPEC-25` / `SPEC-27` / `SPEC-28` | 主角或小卡比兽眼部、训练家笔记页；准备能力页和独立 ID 表 | 修改 Seed 配置后尝试试测，再保存并按[匹配阈值用例](#seed-match-threshold)比较试测、手动和自动采集。用眼部静止的无损或低噪视频核对单眨、双眨与下一次独立闭眼，区分连续新帧和断流。手动测种后试走线性与 20 眨校正，用 Seed 生成 ID 表。笔记地点换行时测个性兜底；只保存 HP 框运行「测试全部」；反查时复核 6 项均读出但初次无候选的重拍。 | 未保存不可试测，各入口成功后刷新最近成功 Seed。线性节拍 1.018 s，20 眨切 Timeline。ID 表从 Adv 0 起并沿用目标池。笔记页等 1.0 s，RIGHT 200 ms 后等 2.0 s 读能力页。部分框只测已选项，查无匹配时等满 0.5 s 后取新帧，按 0%／+12%／+24% 的顺序读取。 | — / — / 待实机 |
 | HW-13 · `SPEC-29` / `SPEC-30` | Switch 在可观察按住与归中的界面，Windows 浮窗分别在控制态和待机态 | 开录后先空等，轻按马上暂停。继续后按住方向或键并直接停止，末次松键后空等再停一次。另对照空录、主动重开浮窗及活动 Esc。 | 暂停和停止先排空已写边沿，补写未松控件释放并立即向 Switch 发归中。首尾空等和空录无 WAIT，动作间等待保留。录制自动开窗保留原状态，主动重开即控制，活动 Esc 关闭。 | — / — / 待实机 |
+| HW-14 · X95 | 12-19 玩家截图，Windows，构建未知 | 连接 COM7 后拔掉单片机，不发键，反馈仍显示绿色 COM7。插回后手动重连 | 驱动报告失联后绿灯熄灭，无需再按键，重新握手成功才恢复 | 模拟通过，待实机 |
 
 <a id="records-snapshot-black-screen"></a>
 
@@ -209,9 +210,9 @@ PAD-01 在当晚多次复现，12 月 8 日 00:07 玩家确认修复版实机通
 
 **2026-12-10 玩家反馈。** 运行自动定点（如红圣菇艾姆利多）产生搜索快照后，无论任务仍在运行还是已停止，点击侧栏「轮次记录」整个窗口立即黑屏（仅剩深色背景，界面全部消失）。
 
-**根因与最小反例。** 网关推送与缓存 `WorkflowEvent::SearchSnapshotPublished` 时（[`on_event`](../crates/bdsp_core_gateway/src/automation.rs#L1419)）仅写入顶层 `seed0` / `seed1`，未写入 `SearchSnapshot` 契约要求的嵌套 `seed: { seed0, seed1 }` 对象；「轮次记录」页（[Records.tsx](../frontend/src/pages/Records.tsx#L360)）渲染快照时直接访问 `snapshot.seed.seed0`，抛出未捕获 `TypeError: Cannot read properties of undefined (reading 'seed0')` 导致整棵 React 树卸载。
+**根因与最小反例。** 网关推送与缓存 `WorkflowEvent::SearchSnapshotPublished` 时（[`on_event`](../crates/bdsp_core_gateway/src/automation.rs#L1492)）仅写入顶层 `seed0` / `seed1`，未写入 `SearchSnapshot` 契约要求的嵌套 `seed: { seed0, seed1 }` 对象；「轮次记录」页（[Records.tsx](../frontend/src/pages/Records.tsx#L360)）渲染快照时直接访问 `snapshot.seed.seed0`，抛出未捕获 `TypeError: Cannot read properties of undefined (reading 'seed0')` 导致整棵 React 树卸载。
 
-**2026-12-10 代码修复与离线回归（待实机复测）。** 网关发布并缓存搜索快照时补齐规范化大写的 `seed: { seed0, seed1 }` 与 `searchId`（同时保留顶层 `seed0`/`seed1` 兼容既有消费者），前端「轮次记录」同步兼容嵌套 `seed` 与顶层/缺省回退；修复前属性测试在后端快照断言与前端 `Records.tsx:350` 均精确复现崩溃，修复后离线回归全部通过（[`search_snapshot_wire_and_records_snapshots_always_include_seed_object`](../crates/bdsp_core_gateway/src/automation.rs#L1951)、[`轮次记录在 $outcome / 快照形态 $shape 下安全渲染不崩溃`](../frontend/src/pages/wave3-tools.test.ts#L508)），**待实机复测**。
+**2026-12-10 代码修复与离线回归（待实机复测）。** 网关发布并缓存搜索快照时补齐规范化大写的 `seed: { seed0, seed1 }` 与 `searchId`（同时保留顶层 `seed0`/`seed1` 兼容既有消费者），前端「轮次记录」同步兼容嵌套 `seed` 与顶层/缺省回退；修复前属性测试在后端快照断言与前端 `Records.tsx:350` 均精确复现崩溃，修复后离线回归全部通过（[`search_snapshot_wire_and_records_snapshots_always_include_seed_object`](../crates/bdsp_core_gateway/src/automation.rs#L2024)、[`轮次记录在 $outcome / 快照形态 $shape 下安全渲染不崩溃`](../frontend/src/pages/wave3-tools.test.ts#L508)），**待实机复测**。
 
 ## 2026-12-13 第三轮候选复测安排
 

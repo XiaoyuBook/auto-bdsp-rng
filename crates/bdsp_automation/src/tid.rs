@@ -86,7 +86,7 @@ impl TidRunFrozen {
         for &target in &config.targets {
             target_pool[target as usize] = true;
         }
-        capture.entry = BlinkEntryMode::Automated;
+        capture.entry = BlinkEntryMode::automated(config.wake_before_capture);
         Ok(Self {
             config,
             template,
@@ -365,7 +365,11 @@ fn capture(
         }
         BlinkEvent::KeepAliveFailed { blink, error } => {
             // SPEC-18: 先保留失败眨次和串口原因，再由设备检查决定继续采集或停机。
-            warn_keepalive(format!("第 {blink} 眨保活失败：{error}"));
+            if blink == 0 {
+                warn_keepalive(format!("采集前唤醒画面失败：{error}"));
+            } else {
+                warn_keepalive(format!("第 {blink} 眨保活失败：{error}"));
+            }
         }
     });
     drop(_overlay);

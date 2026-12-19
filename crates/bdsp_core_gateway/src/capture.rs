@@ -624,6 +624,7 @@ impl CoreGateway {
         error: &controller_port::ControllerError,
     ) {
         let message = match blink {
+            Some(0) => format!("采集前唤醒画面失败：{error}"),
             Some(blink) => format!("第 {blink} 眨保活失败：{error}"),
             None => format!("保活无法占用控制器：{error}"),
         };

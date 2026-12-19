@@ -1007,3 +1007,27 @@ fn release_neutral_releases_without_extra_packet_when_already_neutral_and_reject
     assert!(!port.output().lease_active);
     assert_eq!(mock.writes().len(), writes_after_neutral);
 }
+
+// COM7 空闲拔线必须主动公告失联，不能靠下一次按键触发。
+#[test]
+fn idle_unplug_invalidates_only_the_current_connection() {
+    for leased in [false, true] {
+        let port = ControllerPort::new();
+        let mock = MockEasyConTransport::new();
+        let generation = port.connect_with("COM7", Box::new(mock.clone())).unwrap();
+        let lease = leased.then(|| port.acquire().unwrap());
+        let mut events = port.subscribe_output();
+        assert!(events.next_until(limit()).unwrap().baud_rate.is_some());
+        let writes = mock.writes();
+        mock.set_disconnected(true);
+        let lost = events.next_until(limit()).expect("空闲拔线未公告");
+        assert_eq!(lost.baud_rate, None);
+        assert_eq!(lost.connection_generation, generation + 1);
+        assert!(!lost.lease_active);
+        assert_eq!(mock.writes(), writes);
+        mock.set_disconnected(false);
+        port.connect_with("COM7", Box::new(mock.clone())).unwrap();
+        drop(lease);
+        assert!(port.output().baud_rate.is_some());
+    }
+}

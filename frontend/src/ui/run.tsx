@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { Candidate, ControllerNeutral, Phase, StopReport, TimelineItem } from '../contract/types';
-import { api, etaNow, navigate, openLog, stopTask, taskStopping, type TaskView } from '../store';
+import { api, etaNow, isBlinkPhase, navigate, openLog, stopTask, taskStopping, type TaskView } from '../store';
 import { errorText } from '../lib/frames';
 import { fmtClock, fmtDuration, fmtElapsed, fmtInt, tid6 } from '../lib/format';
 import { I, Spinner } from './icons';
@@ -37,16 +37,47 @@ export const TID_PHASES: Array<{ k: Phase[]; l: string }> = [
   { k: ['naming'], l: '取名' },
 ];
 
-export function PhaseStrip({ phases, phase, stopped, startSkip }: { phases: Array<{ k: Phase[]; l: string }>; phase: Phase; stopped?: Phase; startSkip?: number }) {
+/** 当前阶段的推进比例：眨眼阶段按已计眨眼，等待触发按已推进的帧；其余阶段没有可量化的进度。 */
+export function phaseProgress(task: Pick<TaskView, 'phase' | 'capture' | 'progress'>): number | undefined {
+  if (isBlinkPhase(task.phase) && task.capture && task.capture.total > 0) return task.capture.done / task.capture.total;
+  const p = task.progress;
+  if ((task.phase === 'waitTrigger' || task.phase === 'starterDialog') && p) {
+    const span = p.triggerAdv - p.waitStartAdv;
+    return span > 0 ? (p.currentAdv - p.waitStartAdv) / span : 1;
+  }
+  return undefined;
+}
+
+/** 当前阶段进度环的周长（r = 10.5 的圆）。 */
+const RING = 2 * Math.PI * 10.5;
+
+/**
+ * 流程阶段条：节点由连线串起，已完成为实心勾，当前阶段放大并带光晕，
+ * `progress`（0–1）给出时用进度环显示本阶段的推进（眨眼计数、等待触发的帧进度）。
+ */
+export function PhaseStrip({ phases, phase, stopped, startSkip, progress }: { phases: Array<{ k: Phase[]; l: string }>; phase: Phase; stopped?: Phase; startSkip?: number; progress?: number }) {
   const cur = phases.findIndex((p) => p.k.includes(stopped ?? phase));
+  const ratio = progress === undefined || !Number.isFinite(progress) ? undefined : Math.min(1, Math.max(0, progress));
   return (
-    <div className="phases" role="list" aria-label="流程阶段">
+    <div className="phases" role="list" aria-label="流程阶段" style={{ gridTemplateColumns: `repeat(${phases.length}, minmax(52px, 1fr))` }}>
       {phases.map((p, i) => {
-        const cls = i < cur ? 'done' : i === cur ? (stopped ? 'stop' : 'cur') : startSkip !== undefined && i < startSkip ? 'skip' : '';
+        const skip = startSkip !== undefined && i < startSkip && i !== cur;
+        const cls = i === cur ? (stopped ? 'stop' : 'cur') : skip ? 'skip' : i < cur ? 'done' : '';
+        // 连线状态跟随左侧节点：通往已走过阶段的线为实线，跳过的起点为虚线。
+        const lead = i === 0 ? '' : skip || (startSkip !== undefined && i === startSkip && i <= cur) ? 'skip' : i <= cur ? 'done' : '';
         return (
-          <div key={p.l} className={'ph ' + cls} role="listitem" aria-current={i === cur}>
-            <i />
-            <span>{p.l}</span>
+          <div key={p.l} className={'ph ' + cls + (lead ? ' lead-' + lead : '')} role="listitem" aria-current={i === cur ? 'step' : undefined}>
+            <span className="ph-dot">
+              {cls === 'done' && <I.check s={10} />}
+              {cls === 'stop' && <I.x s={9} />}
+              {cls === 'cur' && ratio !== undefined && (
+                <svg className="ph-ring" viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10.5" />
+                  {ratio > 0 && <circle cx="12" cy="12" r="10.5" className="ph-ring-v" strokeDasharray={RING} strokeDashoffset={RING * (1 - ratio)} />}
+                </svg>
+              )}
+            </span>
+            <span className="ph-l">{p.l}</span>
           </div>
         );
       })}

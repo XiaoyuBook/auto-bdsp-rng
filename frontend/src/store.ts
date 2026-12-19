@@ -156,6 +156,8 @@ export interface AppState {
     logContext?: { runId?: string; round?: number; source?: string };
     pad: boolean;
     showBoxes: boolean;
+    /** 监看画面上的 Adv 与眼睛匹配分数标签（本机偏好，默认隐藏）。 */
+    eyeInfo: boolean;
     /** 制作视频：由地址参数 ?mode=record 打开，隐藏开发用的「样例数据」标记及规划中的游戏。 */
     record: boolean;
     /** 说明文字显示方式，默认简洁（只在标签旁放说明图标）。 */
@@ -229,7 +231,7 @@ const initial: AppState = {
   seedEdit: null,
   seedSaved: null,
   fixRequest: null,
-  ui: { videoOpen: false, popover: null, modal: null, pad: false, showBoxes: true, record: false, hints: 'concise', game: savedGame() },
+  ui: { videoOpen: false, popover: null, modal: null, pad: false, showBoxes: true, eyeInfo: false, record: false, hints: 'concise', game: savedGame() },
   toasts: [],
   notify: { enabled: false },
   keymap: null,
@@ -325,6 +327,7 @@ export async function refreshDevices(captureApi?: VideoState['api']) {
   const revision = deviceRevision;
   const devices = await api().request('devices.list', { api: captureApi });
   if (deviceRevision === revision) setState((s) => updateDevices(s, devices));
+  return devices;
 }
 
 export async function syncControllerKeyboard(enabled?: boolean | 'toggle') {

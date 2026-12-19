@@ -12,7 +12,8 @@ mod validate;
 pub use pending::{DraftDelays, HuntDelayUpdate, PendingHunt, PendingTid};
 pub use schema::{
     HuntConfig, HuntCorrection, HuntDelay, HuntTarget, HuntTrainerProfile, LoopMode, OcrRegion,
-    ResolvedOcrRegion, StartPoint, TidConfig, TrainerSave, TrainerSaves,
+    ResolvedOcrRegion, SaveLayout, SaveLayoutDirection, StartPoint, TidConfig, TrainerSave,
+    TrainerSaves,
 };
 pub use store::ConfigStore;
 pub use validate::{

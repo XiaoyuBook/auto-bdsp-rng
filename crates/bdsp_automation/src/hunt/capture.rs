@@ -151,7 +151,7 @@ impl HuntRound<'_, '_, '_> {
             video_generation: self.ctx.expected_video_gen,
             template: &template.template,
             config: BlinkCaptureConfig {
-                entry: BlinkEntryMode::Automated,
+                entry: BlinkEntryMode::automated(self.runner.frozen.config.wake_before_capture),
                 ..template.capture
             },
             keepalive,
@@ -188,7 +188,12 @@ impl HuntRound<'_, '_, '_> {
             }
             // SPEC-18: 保活失败不会打断采集，但用户必须看到日志和账本告警。
             BlinkEvent::KeepAliveFailed { blink, error } => {
-                let _ = self.warning(format!("第 {blink} 眨保活失败：{error}"));
+                let message = if blink == 0 {
+                    format!("采集前唤醒画面失败：{error}")
+                } else {
+                    format!("第 {blink} 眨保活失败：{error}")
+                };
+                let _ = self.warning(message);
             }
         }
     }

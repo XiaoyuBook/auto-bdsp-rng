@@ -536,7 +536,7 @@ A 100
 
     fn start(&self, scenario: Scenario) -> String {
         let mut config = json!({
-            "targets":[573924], "seedConfigId":"config_m2_tid.json", "range":13, "delay":2,
+            "targets":[573924], "wakeBeforeCapture":false,"seedConfigId":"config_m2_tid.json", "range":13, "delay":2,
             "start":"capture", "loop":{"kind":"count", "count":2}, "ocrEnabled":true, "scripts":{"seed":"seed.ecs", "naming":"naming.ecs"}
         });
         if matches!(
@@ -634,7 +634,7 @@ fn tid_start_commits_only_after_takeover_and_worker_admission() {
             }),
         );
         let core = &fixture.core;
-        let mut draft = json!({"targets":[123456], "seedConfigId":"config_m2_tid.json", "range":13,
+        let mut draft = json!({"targets":[123456], "wakeBeforeCapture":false,"seedConfigId":"config_m2_tid.json", "range":13,
             "delay":2, "start":"capture", "loop":{"kind":"once"},
             "scripts":{"seed":"seed.ecs", "naming":"naming.ecs"}});
         request(core, "tid.saveConfig", json!({"config":draft}));

@@ -193,7 +193,7 @@ fn persisted_hunt_profile_migrates_only_legacy_bdsp_without_rewrite() {
 
 #[test]
 fn trainer_saves_property_roundtrip_and_rejects_each_rule_without_rewrite() {
-    use bdsp_config_store::configs::{TrainerSave, TrainerSaves};
+    use bdsp_config_store::configs::{SaveLayout, SaveLayoutDirection, TrainerSave, TrainerSaves};
 
     let dir = tempfile::tempdir().unwrap();
     let store = ConfigStore::new(dir.path());
@@ -214,6 +214,27 @@ fn trainer_saves_property_roundtrip_and_rejects_each_rule_without_rewrite() {
                 version: if next() & 1 == 0 { "BD" } else { "SP" }.into(),
                 tid: next() as u16,
                 sid: next() as u16,
+                layout: SaveLayout {
+                    rod: [
+                        None,
+                        Some(SaveLayoutDirection::Up),
+                        Some(SaveLayoutDirection::Right),
+                        Some(SaveLayoutDirection::Down),
+                        Some(SaveLayoutDirection::Left),
+                    ][(next() as usize) % 5],
+                    bike: [
+                        None,
+                        Some(SaveLayoutDirection::Up),
+                        Some(SaveLayoutDirection::Right),
+                        Some(SaveLayoutDirection::Down),
+                        Some(SaveLayoutDirection::Left),
+                    ][(next() as usize) % 5],
+                    master_ball: if next() & 1 == 0 {
+                        None
+                    } else {
+                        Some((next() as u8 % 30) + 1)
+                    },
+                },
             })
             .collect::<Vec<_>>();
         let active = saves[count / 2].id.trim().to_owned();
@@ -238,6 +259,7 @@ fn trainer_saves_property_roundtrip_and_rejects_each_rule_without_rewrite() {
             version: "BD".into(),
             tid: 0,
             sid: 0,
+            layout: SaveLayout::default(),
         })
         .collect();
     too_many.active = "0".into();
@@ -301,6 +323,37 @@ fn trainer_saves_property_roundtrip_and_rejects_each_rule_without_rewrite() {
         .to_string();
     assert!(error.contains("备份") && error.contains("重新配置"));
     assert_eq!(fs::read(&path).unwrap(), damaged);
+
+    // 旧版文件缺少 layout 时按空布局读取，不把默认值写回磁盘。
+    fs::write(
+        &path,
+        r#"{"active":"1","saves":[{"id":"1","name":"旧版","version":"BD","tid":1,"sid":2}]}"#
+            .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        store.trainer_saves().unwrap().saves[0].layout,
+        SaveLayout::default()
+    );
+
+    let valid_json = r#"{"active":"1","saves":[{"id":"1","name":"旧版","version":"BD","tid":1,"sid":2,"layout":{"rod":null}}]}"#;
+    fs::write(&path, valid_json).unwrap();
+    let before = fs::read(&path).unwrap();
+    assert!(store.trainer_saves().is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    for raw in [
+        r#"{"active":"1","saves":[{"id":"1","name":"旧版","version":"BD","tid":1,"sid":2,"layout":{"rod":"side"}}]}"#,
+        r#"{"active":"1","saves":[{"id":"1","name":"旧版","version":"BD","tid":1,"sid":2,"layout":[]}]}"#,
+        r#"{"active":"1","saves":[{"id":"1","name":"旧版","version":"BD","tid":1,"sid":2,"layout":{"masterBall":0}}]}"#,
+        r#"{"active":"1","saves":[{"id":"1","name":"旧版","version":"BD","tid":1,"sid":2,"layout":{"masterBall":31}}]}"#,
+        r#"{"active":"1","saves":[{"id":"1","name":"旧版","version":"BD","tid":1,"sid":2,"layout":{"rod":"up","rod":"right"}}]}"#,
+    ] {
+        fs::write(&path, raw).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(store.trainer_saves().is_err(), "{raw}");
+        assert_eq!(fs::read(&path).unwrap(), before, "{raw}");
+    }
 }
 
 #[test]
