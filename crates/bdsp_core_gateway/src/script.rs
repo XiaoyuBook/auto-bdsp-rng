@@ -530,7 +530,12 @@ impl CoreGateway {
                 Ok(ScriptProgress::Waiting(ms)) => u64::from(ms.clamp(1, 25)),
                 Ok(ScriptProgress::Paused) => 25,
                 Ok(ScriptProgress::Finished) => {
-                    finished_cleanly = !cancel.is_cancelled() && runtime.state().error.is_none();
+                    // FR-18：最后一批没有发键、也不再进入下一次调度时，发键保护没有机会执行。
+                    // 认定正常结束前复核同一组条件：未取消、控制器未换代、无阶段故障、原视频代仍有 1080p 画面。
+                    finished_cleanly = !cancel.is_cancelled()
+                        && runtime.state().error.is_none()
+                        && self.controller.output().connection_generation == controller_generation
+                        && guard().is_ok();
                     break;
                 }
                 Err(_) => break,

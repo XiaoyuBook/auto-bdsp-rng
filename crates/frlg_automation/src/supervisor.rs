@@ -118,9 +118,12 @@ impl StageSupervisor {
         self.active.as_ref().map(|a| &a.marker)
     }
 
-    /// 处理一条脚本输出。
+    /// 处理一条脚本输出。`now_ms` 是输出时刻，即上一步识图或等待完成之后。
+    ///
+    /// 先按此刻结算当前阶段的期限，再让标记改变状态（FR-17）：已经超出预算的阶段不会被迟到的
+    /// `END`、`PROGRESS` 或新的 `BEGIN` 清除。登记故障后不再处理后续标记。
     pub fn observe(&mut self, line: &str, now_ms: u64) {
-        if self.fault.is_some() {
+        if self.fault(now_ms).is_some() || self.fault.is_some() {
             return;
         }
         for marker in parse_markers(line) {
@@ -171,9 +174,14 @@ impl StageSupervisor {
         }
     }
 
-    /// 脚本已主动报告失败（`FAIL`）。输出回调据此在输出点立即中断本批指令。
+    /// 脚本已主动报告失败（`FAIL`），区别于宿主计时登记的超时。
     pub fn failed(&self) -> bool {
         self.failed
+    }
+
+    /// 已登记任何故障（`FAIL` 或超时）。输出回调据此在输出点立即中断本批指令。
+    pub fn faulted(&self) -> bool {
+        self.fault.is_some()
     }
 
     /// 返回已登记的故障原因；阶段超出预算时在此登记。结果幂等，由调用方在收尾时报告一次。
@@ -252,6 +260,51 @@ mod tests {
         supervisor.observe("FRLG_STAGE|FAIL|settings.shortcut|快捷登记失败|!", 200_001);
         assert!(supervisor.failed());
         assert_eq!(supervisor.fault(200_002), Some("快捷登记失败"));
+    }
+
+    /// FR-17 属性：同一条输出里迟到的 `END`、`PROGRESS` 或新的 `BEGIN`，不能清除输出时刻已经超出预算的阶段。
+    /// 预算前 1 ms 不登记、等于预算与超出 1 ms 都登记（原版 `ElapsedMs >= TimeoutMs`）；零预算只登记不计时。
+    #[test]
+    fn late_markers_cannot_clear_an_expired_stage() {
+        const BUDGET: &str = "FRLG_STAGE|BEGIN|s|g|15000|f|d|p|q|OR;x.IL:>:95|!";
+        const NEXT: &str = "FRLG_STAGE|BEGIN|t|h|15000|f|e|p|q|OR;y.IL:>:95|!";
+        const ZERO: &str = "FRLG_STAGE|BEGIN|z|z|0|f|零|p|q|OR;y.IL:>:95|!";
+        for late in [
+            "FRLG_STAGE|END|s|!",
+            "FRLG_STAGE|PROGRESS|g|!",
+            NEXT,
+            "FRLG_STAGE|END|s|! FRLG_STAGE|BEGIN|t|h|15000|f|e|p|q|OR;y.IL:>:95|!",
+            "普通输出",
+        ] {
+            for (elapsed, expired) in [(14_999, false), (15_000, true), (15_001, true)] {
+                let mut supervisor = StageSupervisor::new(true);
+                supervisor.observe(BUDGET, 1_000);
+                supervisor.observe(late, 1_000 + elapsed);
+                assert_eq!(supervisor.faulted(), expired, "{late} {elapsed}");
+                if expired {
+                    let reason = supervisor.fault(1_000 + elapsed).unwrap();
+                    assert!(reason.contains("阶段 s"), "{reason}");
+                    // 登记后的标记不再改变状态。
+                    supervisor.observe(ZERO, 100_000);
+                    assert_eq!(
+                        supervisor.current_stage().map(|s| s.stage_id.as_str()),
+                        Some("s")
+                    );
+                } else {
+                    // 未超时：标记照常生效，新阶段从此刻计时。
+                    assert_eq!(supervisor.fault(1_000 + elapsed), None);
+                }
+            }
+        }
+        // 零预算阶段永不超时；切到零预算阶段后旧阶段不再计时。
+        let mut supervisor = StageSupervisor::new(true);
+        supervisor.observe(BUDGET, 0);
+        supervisor.observe(ZERO, 14_999);
+        assert_eq!(supervisor.fault(10_000_000), None);
+        let mut supervisor = StageSupervisor::new(true);
+        supervisor.observe(ZERO, 0);
+        supervisor.observe("x", 10_000_000);
+        assert!(!supervisor.faulted());
     }
 
     #[test]

@@ -155,18 +155,19 @@ pub(crate) enum FrlgEnd {
 }
 
 impl FrlgSession {
-    /// 处理一条脚本输出。返回 `false` 表示脚本已主动报告失败，调用方应在这条输出处中断本批指令。
+    /// 处理一条脚本输出。返回 `false` 表示已登记故障（脚本 FAIL，或输出时刻当前阶段已超出预算），
+    /// 调用方应在这条输出处中断本批指令（FR-17）。故障之后的输出不再记作命中标记。
     pub(crate) fn observe(&mut self, message: &str, now_ms: u64) -> bool {
         self.supervisor.observe(message, now_ms);
+        if self.supervisor.faulted() {
+            self.fault(now_ms);
+            return false;
+        }
         if self.precalibration.is_some()
             && self.marker.is_none()
             && message.contains(PRECALIBRATION_PREFIX)
         {
             self.marker = Some(message.to_owned());
-        }
-        if self.supervisor.failed() {
-            self.fault(now_ms);
-            return false;
         }
         true
     }
@@ -1174,6 +1175,15 @@ mod tests {
     impl Rig {
         /// `video`：`None` 不连视频；`Some(None)` 连 1080p 合成画面；`Some(Some((w, h)))` 连该尺寸的回放画面。
         fn new(name: &str, video: Option<Option<(u32, u32)>>) -> Self {
+            Self::with(name, video, |_| {})
+        }
+
+        /// 同 [`Rig::new`]，`configure` 可再注入时钟或 OCR。
+        fn with(
+            name: &str,
+            video: Option<Option<(u32, u32)>>,
+            configure: impl FnOnce(&mut GatewayOptions),
+        ) -> Self {
             let mut bytes = [0; 8];
             getrandom::fill(&mut bytes).unwrap();
             let dir = std::env::temp_dir().join(format!(
@@ -1195,6 +1205,7 @@ mod tests {
                 fs::write(dir.join("replay.json"), manifest.to_string()).unwrap();
                 options.synthetic.replay_manifest = Some(dir.join("replay.json"));
             }
+            configure(&mut options);
             let gateway = CoreGateway::new(options).unwrap();
             gateway
                 .request(
@@ -1574,5 +1585,170 @@ mod tests {
             text("OCR ARGS ERR!")
         );
         assert!(builtins.call("python", "frlg_x", &[], &at).is_err());
+    }
+
+    /// 真实单调时间加上测试注入的偏移；`OCR` 每次调用把偏移推进 `step` 毫秒，模拟一次耗时的识别。
+    struct SlowOcr {
+        offset: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl arbiter::Clock for SlowOcr {
+        fn now_ms(&self) -> u64 {
+            bdsp_actions::video_hub::monotonic_ms()
+                + self.offset.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    fn slow_ocr_rig(name: &str, step: u64) -> Rig {
+        let offset = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let clock = SlowOcr {
+            offset: offset.clone(),
+        };
+        Rig::with(name, Some(None), move |options| {
+            options.clock = Some(std::sync::Arc::new(clock));
+            options.ocr = Some(std::sync::Arc::new(vision_ops::ocr::MockOcrEngine::new(
+                move |_, _| {
+                    offset.fetch_add(step, std::sync::atomic::Ordering::SeqCst);
+                    Ok(("GOLBAT".into(), 1.0))
+                },
+            )));
+        })
+    }
+
+    fn precalibration_hooks(rig: &Rig, supervision: bool) -> (FrlgRunHooks, Store) {
+        let store = Store::new(rig.dir.join("precalibration.json"));
+        let context = Context {
+            game: "fr",
+            nx_model: 1,
+            seed_mode: 0,
+            entry: Entry::Formal,
+            kind: Kind::Wild,
+            seed_startup_scheme: 0,
+        };
+        let hooks = FrlgRunHooks {
+            supervision,
+            precalibration: Some(Precalibration {
+                store: store.clone(),
+                context,
+                scope: FrameScope::for_run(&RunOptions::default()).unwrap(),
+                target_shiny: None,
+            }),
+        };
+        (hooks, store)
+    }
+
+    const HIT: &str = "PRECALIBRATION_UPDATE|V=2|GAME=FR|NX=1|MODE=0|STARTUP=0|ENTRY=FORMAL|KIND=WILD|PARITY=1|GIFT=0|SEED_INDEX=-3|FRAME_PRE=12|FRAME_ENABLED=1";
+
+    /// FR-17：识图让时钟越过 15 000 ms 预算后，同一批里迟到的 END／PROGRESS／新 BEGIN 不能清除超时；
+    /// 之后的 B、命中标记与 RETURN 都不执行，故障报告一次，不保存。预算前 1 ms 照常完成并保存。
+    #[test]
+    fn late_stage_markers_cannot_rescue_an_expired_budget() {
+        const BEGIN: &str = "FRLG_STAGE|BEGIN|s|g|15000|f|d|p|q|OR;x.IL:>:95|!";
+        for late in [
+            "FRLG_STAGE|END|s|!",
+            "FRLG_STAGE|PROGRESS|g|!",
+            "FRLG_STAGE|BEGIN|t|h|15000|f|e|p|q|OR;y.IL:>:95|!",
+        ] {
+            for (step, expired) in [(14_990, false), (15_001, true)] {
+                let rig = slow_ocr_rig("late", step);
+                let (hooks, store) = precalibration_hooks(&rig, true);
+                let script = format!(
+                    "PRINT {BEGIN}\n$n = OCR(310, 141, 360, 53, \"frlg_battle\")\nPRINT {late}\nB 30\nPRINT {HIT}\nRETURN\n"
+                );
+                rig.start(&script, hooks).unwrap();
+                let state = rig.wait_idle();
+                let trail = rig.trail();
+                let faults = trail
+                    .iter()
+                    .filter(|row| row.starts_with("标签故障保护已停止运行"))
+                    .count();
+                if expired {
+                    assert_eq!(rig.presses(), 0, "{late}: {trail:?}");
+                    assert_eq!(faults, 1, "{late}: {trail:?}");
+                    assert!(
+                        state["error"]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("阶段 s")
+                    );
+                    assert!(
+                        !trail
+                            .iter()
+                            .any(|row| row.starts_with("PRECALIBRATION_UPDATE"))
+                    );
+                    assert!(!rig.dir.join("precalibration.json").exists());
+                } else {
+                    assert_eq!(rig.presses(), 1, "{late}: {trail:?}");
+                    assert_eq!(faults, 0, "{late}: {trail:?}");
+                    assert!(
+                        store
+                            .read(
+                                &Context {
+                                    game: "fr",
+                                    nx_model: 1,
+                                    seed_mode: 0,
+                                    entry: Entry::Formal,
+                                    kind: Kind::Wild,
+                                    seed_startup_scheme: 0,
+                                },
+                                &FrameScope::for_run(&RunOptions::default()).unwrap()
+                            )
+                            .unwrap()
+                            .is_some()
+                    );
+                }
+            }
+        }
+    }
+
+    /// FR-18：最后一批识图期间断开视频，之后不发键直接输出命中标记并 RETURN，也不算正常结束：
+    /// 报告一次视频原因，不保存预校准。对照组在同样位置多一条 B，由发键保护拦下，结果相同。
+    #[test]
+    fn video_lost_during_the_last_batch_is_not_a_completed_run() {
+        for (name, tail) in [("return", ""), ("press", "B 30\n")] {
+            let (seen_tx, seen_rx) = std::sync::mpsc::channel::<()>();
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            let gate = std::sync::Mutex::new((seen_tx, go_rx));
+            let rig = Rig::with(name, Some(None), move |options| {
+                options.ocr = Some(std::sync::Arc::new(vision_ops::ocr::MockOcrEngine::new(
+                    move |_, _| {
+                        let gate = gate.lock().unwrap();
+                        gate.0.send(()).unwrap();
+                        gate.1.recv().unwrap();
+                        Ok(("GOLBAT".into(), 1.0))
+                    },
+                )));
+            });
+            let (hooks, _) = precalibration_hooks(&rig, false);
+            let script = format!(
+                "$n = OCR(310, 141, 360, 53, \"frlg_battle\")\n{tail}PRINT {HIT}\nRETURN\n"
+            );
+            rig.start(&script, hooks).unwrap();
+            seen_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            rig.gateway
+                .request("devices.disconnectVideo", json!({}))
+                .unwrap();
+            go_tx.send(()).unwrap();
+            let state = rig.wait_idle();
+            let trail = rig.trail();
+            assert_eq!(rig.presses(), 0, "{name}: {trail:?}");
+            assert!(
+                state["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("视频"),
+                "{name}: {state}"
+            );
+            assert_eq!(
+                trail
+                    .iter()
+                    .filter(|row| row.starts_with("视频不可用，已停止运行"))
+                    .count(),
+                1,
+                "{name}: {trail:?}"
+            );
+            assert!(!trail.iter().any(|row| row == "预校准已更新。"), "{name}");
+            assert!(!rig.dir.join("precalibration.json").exists(), "{name}");
+        }
     }
 }
