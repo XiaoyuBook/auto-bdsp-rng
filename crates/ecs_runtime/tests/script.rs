@@ -3863,3 +3863,12 @@ fn fr43_walking_a_large_table_is_linear() {
     assert_eq!(sum, general);
     assert!(fast * 4 < slow, "只取一项 {fast:?}，整表复制 {slow:?}");
 }
+
+/// P3：元素赋值的下标里有带转义引号的字符串时，`\"` 与 `\]` 不提前结束引号或下标。
+#[test]
+fn indexed_assignment_skips_escaped_quotes_inside_the_index() {
+    assert_eq!(
+        run_prints("$a = [0, 0, 0]\n$a[LEN(\"\\\"]\")] = 5\n$v = $a[2]\nPRINT $v").unwrap(),
+        ["5"]
+    );
+}

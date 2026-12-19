@@ -128,11 +128,11 @@ PAD-01 在当晚多次复现，12 月 8 日 00:07 玩家确认修复版实机通
 
 ## 判闪校准 · 自定义脚本刷御三家时建议阈值写入托管设置（TOOL-N02）
 
-**2026-12-09 代码审查，待修复及实机复测。** 选择草苗龟，关闭「御三家全自动」，将普通定点判闪阈值设为 4.000 秒。在「OCR 区域 → 判闪计时」用御三家关键词测得 4.000 秒，点击「应用建议阈值」。审查版本 `81ba071` 将建议值 4.800 秒写入托管设置。随后启动自定义脚本，任务仍读取 4.000 秒，遇到 4.500 秒的对话间隔就会以疑似闪光停机。[`applyCalibration`](../frontend/src/pages/Tools.tsx#L443)、[`StoreRoundConfigProvider::freeze`](../crates/bdsp_automation/src/hunt/provider.rs#L55)
+**2026-12-09 代码审查，待修复及实机复测。** 选择草苗龟，关闭「御三家全自动」，将普通定点判闪阈值设为 4.000 秒。在「OCR 区域 → 判闪计时」用御三家关键词测得 4.000 秒，点击「应用建议阈值」。审查版本 `81ba071` 将建议值 4.800 秒写入托管设置。随后启动自定义脚本，任务仍读取 4.000 秒，遇到 4.500 秒的对话间隔就会以疑似闪光停机。[`applyCalibration`](../frontend/src/pages/Tools.tsx#L447)、[`StoreRoundConfigProvider::freeze`](../crates/bdsp_automation/src/hunt/provider.rs#L55)
 
 **修复验收。** 自定义任务应读到 4.800 秒，测得 4.500 秒时按未闪处理。再开启托管，应用另一组校准值并启动，托管任务应读到该值。分别对照默认关键词和手动切换关键词，检查每次只更新当前任务模式使用的阈值。
 
-**2026-12-09 代码修复与离线回归（待实机复测）。** 修正[`applyCalibration`](../frontend/src/pages/Tools.tsx#L443)：校准关键词仍按物种默认并允许手动切换，点击「应用建议阈值」时改为按当前最新「御三家全自动」开关（`starterAuto`）决定写入 `shinyThresholdSec` 或 `starterShinyThresholdSec`，且仅更新对应字段。修复前草苗龟自定义脚本点击应用后普通阈值仍停在 `4.000 s`；修复后通过共享载荷夹具（[校准载荷](../crates/core_scenarios/tests/fixtures/shiny-calibration.json)）贯穿前端点击到后端任务读取与判闪决策，离线回归全部通过（[`托管 $starterAuto / 手动切换 $manual 时按应用时的任务配置写回`](../frontend/src/pages/wave3-tools.test.ts#L269)、[自定义脚本读值判未闪与托管冻结阈值回放](../crates/core_scenarios/tests/spec26_calibration.rs#L18)），**待实机复测（HW-08）**。
+**2026-12-09 代码修复与离线回归（待实机复测）。** 修正[`applyCalibration`](../frontend/src/pages/Tools.tsx#L447)：校准关键词仍按物种默认并允许手动切换，点击「应用建议阈值」时改为按当前最新「御三家全自动」开关（`starterAuto`）决定写入 `shinyThresholdSec` 或 `starterShinyThresholdSec`，且仅更新对应字段。修复前草苗龟自定义脚本点击应用后普通阈值仍停在 `4.000 s`；修复后通过共享载荷夹具（[校准载荷](../crates/core_scenarios/tests/fixtures/shiny-calibration.json)）贯穿前端点击到后端任务读取与判闪决策，离线回归全部通过（[`托管 $starterAuto / 手动切换 $manual 时按应用时的任务配置写回`](../frontend/src/pages/wave3-tools.test.ts#L269)、[自定义脚本读值判未闪与托管冻结阈值回放](../crates/core_scenarios/tests/spec26_calibration.rs#L18)），**待实机复测（HW-08）**。
 
 <a id="hunt-first-dialog-timeout"></a>
 

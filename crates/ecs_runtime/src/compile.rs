@@ -1645,10 +1645,17 @@ fn indexed_assignment(text: &str) -> Option<(&str, Vec<&str>, &str, &str)> {
     while let Some(inner) = rest.strip_prefix('[') {
         let mut depth = 1usize;
         let mut quote: Option<char> = None;
+        let mut escape = false;
         let mut close = None;
         for (i, ch) in inner.char_indices() {
+            // 引号内的 `\]`、`\"` 等转义与表达式解析一致，不当作下标结束或引号结束。
+            if escape {
+                escape = false;
+                continue;
+            }
             match quote {
                 Some(q) if ch == q => quote = None,
+                Some(_) if ch == '\\' => escape = true,
                 Some(_) => {}
                 None if matches!(ch, '\'' | '"') => quote = Some(ch),
                 None if ch == '[' => depth += 1,

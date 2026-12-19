@@ -18,7 +18,6 @@ use std::{
 
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::project::{Entry, PlanSummary, RunOptions};
 
@@ -281,10 +280,7 @@ impl Context {
 }
 
 fn sha_hex(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    crate::sha256_hex(text)
 }
 
 fn check_value(name: &str, value: i64) -> Result<(), String> {
@@ -523,9 +519,11 @@ impl Store {
             }
             Err(error) => return Err(format!("预校准记录读取失败，原文件保留: {error}")),
         };
-        crate::json::reject_duplicate_keys(&bytes)
+        // 记事本另存的 UTF-8 带 BOM，JSON 解析前去掉。
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        crate::json::reject_duplicate_keys(bytes)
             .map_err(|error| format!("预校准记录读取失败，原文件保留: {error}"))?;
-        let payload: Value = serde_json::from_slice(&bytes)
+        let payload: Value = serde_json::from_slice(bytes)
             .map_err(|error| format!("预校准记录读取失败，原文件保留: {error}"))?;
         let schema = payload
             .get("schema")
@@ -644,7 +642,8 @@ impl Store {
         let payload = Value::Object(raw);
         let mut text = serde_json::to_string_pretty(&payload).expect("JSON 可序列化");
         text.push('\n');
-        if let Some(dir) = self.path.parent() {
+        // 只给了文件名时父目录为空串，不必创建。
+        if let Some(dir) = self.path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             fs::create_dir_all(dir).map_err(|error| format!("预校准记录写入失败: {error}"))?;
         }
         ecs_assets::atomic_write_bytes(&self.path, text.as_bytes())
@@ -1290,6 +1289,36 @@ mod tests {
         assert_eq!(saved["records"][&key]["seed_ns1"], -2);
         assert_eq!(saved["records"][&key]["frames"][MENU.key()]["frame_ns1"], 7);
         assert_eq!(saved["records"][other.key()], other_record);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// P3：记事本另存带 BOM 的记录照常读取；只给文件名（父目录为空）时也能写入。
+    #[test]
+    fn bom_files_are_read_and_bare_file_names_can_be_written() {
+        let dir = temp("bom");
+        let path = dir.join("store.json");
+        let store = Store::new(&path);
+        store
+            .update(&context(), Some(&MENU), &[("seed_ns1", 4)])
+            .unwrap();
+        let mut bytes = b"\xef\xbb\xbf".to_vec();
+        bytes.extend(fs::read(&path).unwrap());
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            store.read(&context(), &MENU).unwrap().unwrap().seed_ns1,
+            Some(4)
+        );
+        store
+            .update(&context(), Some(&MENU), &[("seed_ns1", 5)])
+            .unwrap();
+
+        let bare = format!("frlg-bare-{}.json", std::process::id());
+        let _ = fs::remove_file(&bare);
+        Store::new(&bare)
+            .update(&context(), Some(&MENU), &[("seed_ns1", 1)])
+            .unwrap();
+        assert!(Path::new(&bare).is_file());
+        let _ = fs::remove_file(&bare);
         let _ = fs::remove_dir_all(&dir);
     }
 

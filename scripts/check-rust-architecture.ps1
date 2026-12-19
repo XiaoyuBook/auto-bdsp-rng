@@ -47,7 +47,7 @@ $gui = @($metadata.packages.name | Where-Object {
 if ($gui.Count -ne 0) { throw "GUI crates in the Rust workspace: $($gui -join ', ')" }
 
 # 词表只列领域专用标识。协议、脚本语法和视觉算法可由通用模块实现。
-$forbidden = '(?:bdsp|frlg|ten[_ -]?lines|seed_?[01]|munchlax|pokefinder|project[_ -]?xs|reverse_?guard|delay_?sample|hunt_?runner|tid_?runner|493\s*\u56fe\u9274|\u6027\u683c\u8bcd\u8868|\u5c0f\u5361\u6bd4\u517d)'
+$forbidden = '(?:bdsp|frlg|ten[_ -]?lines|seed_?[01]|munchlax|pokefinder|project[_ -]?xs|reverse_?guard|delay_?sample|hunt_?runner|tid_?runner|493\s*\u56fe\u9274|\u6027\u683c\u8bcd\u8868|\u5c0f\u5361\u6bd4\u517d|\u706b\u7ea2|\u53f6\u7eff)'
 $paths = @($generic | ForEach-Object { "crates/$_/" })
 $files = & git -C $root -c core.quotepath=false ls-files --cached --others --exclude-standard -- @paths
 if ($LASTEXITCODE -ne 0) { throw 'Git could not list generic crate files.' }

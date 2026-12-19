@@ -18,7 +18,6 @@ use crate::precalibration::{
 use crate::shiny_policy;
 use regex::Regex;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 /// 原版的两个 2.0 入口。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -344,12 +343,10 @@ pub fn reverse_expansion_values(options: &RunOptions) -> Result<Values, String> 
 
 /// 入口顶部的用户参数（原版 `plan_to_user_values`），按原版顺序。
 pub fn user_values(plan: &PlanSummary, options: &RunOptions) -> Result<Values, String> {
+    // 取值范围（机型、各方案、神秘礼物、反查扩窗、队伍空位）由 `validate` 检查，这里只查与方案相关的。
     options.validate()?;
     let expected_nx = if plan.game.ends_with("nx2") { 2 } else { 1 };
     let nx_model = options.nx_model.unwrap_or(expected_nx);
-    if !(1..=2).contains(&nx_model) {
-        return Err("NX 机型必须是 1 (Switch1) 或 2 (Switch2)".into());
-    }
     if nx_model != expected_nx {
         return Err(format!(
             "搜索游戏 {} 必须使用 NX 机型 {expected_nx}，不能写入 {nx_model}",
@@ -362,35 +359,12 @@ pub fn user_values(plan: &PlanSummary, options: &RunOptions) -> Result<Values, S
                 .into(),
         );
     }
-    if !(0..=1).contains(&options.seed_startup_scheme) {
-        return Err("Seed启动方案只能是0（当前HOME_BUFFER）或1（固定用户界面HOME）".into());
-    }
-    if !(0..=1).contains(&options.seed_calibration_scheme) {
-        return Err("正式版 Seed校准方案只能是0（原始12轮众数）或1（实验锁定细调）".into());
-    }
-    if !(0..=1).contains(&options.debug_log_output) {
-        return Err("输出日志模式只能是0（精简）或1（完整调试）".into());
-    }
-    if !(0..=1).contains(&options.frame_parity_scheme) {
-        return Err("奇偶调整方案只能是0（F1/F2）或1（菜单）".into());
-    }
-    if options.mystery_gift_enabled && options.frame_parity_scheme != 1 {
-        return Err("当前存档开启神秘礼物，生成计划的有效帧奇偶必须为方案 1".into());
-    }
-    reverse_expansion_values(options)?;
     let wild = plan.is_wild();
     if options.item_rng_mode && !wild {
         return Err("道具乱数模式当前仅支持野生目标".into());
     }
     let item = options.item_rng_mode && wild;
-    let party_empty_slots = if item {
-        if !(1..=5).contains(&options.party_empty_slots) {
-            return Err("队伍空位数量必须在 1-5 之间".into());
-        }
-        options.party_empty_slots
-    } else {
-        1
-    };
+    let party_empty_slots = if item { options.party_empty_slots } else { 1 };
     if options.japanese_starter
         && (plan.category != "Starter" || ![1, 4, 7].contains(&plan.species_id))
     {
@@ -774,12 +748,7 @@ pub fn write_project_with(
     for (name, text) in &overrides {
         fs::write(out_dir.join(name), text).map_err(|e| format!("无法写入 {name}: {e}"))?;
     }
-    let sha = |text: &str| -> String {
-        Sha256::digest(text.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    };
+    let sha = crate::sha256_hex;
     let non_target_shiny = (!overrides.is_empty()).then(|| {
         let mut files = serde_json::Map::new();
         files.insert("main.ecs".into(), json!(sha(&configured)));

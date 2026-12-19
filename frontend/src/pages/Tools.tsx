@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Commands, OcrRegion, PreviewFrame, Rect, ScriptFile } from '../contract/types';
 import { isStarter } from '../data/game';
+import { gameById } from '../data/games';
 import { api, controllerOccupied, getState, navigate, openVirtualPad, setState, showRecordingPad, setUi, takeRecordedLines, toast, usePreviewFrame, useStore, shallow } from '../store';
 import { I, Spinner } from '../ui/icons';
 import { Modal, Seed, Seg } from '../ui/common';
@@ -149,6 +150,8 @@ export function ScriptPage() {
   const st = useStore((s) => s.script);
   const recSeq = useStore((s) => s.recordedSeq);
   const easycon = useStore((s) => s.devices.easycon);
+  // 搜图标签页只在导航里有它的游戏（珍钻复刻）提供入口，火红叶绿不跳到别的游戏的页面。
+  const hasLabels = useStore((s) => gameById(s.ui.game).nav.some((group) => group.items.some((item) => item.p === 'label')));
   // SPEC-LOCK/29：准备和收尾可能只有活动广播，倒计时也可能没有动作租约。
   // 占用期间禁用开始和继续录制，保留暂停、停止入口以结算已有按键。
   const recordBlocked = useStore((s) => controllerOccupied(s) || s.devices.easycon.status !== 'connected'
@@ -265,7 +268,7 @@ export function ScriptPage() {
   return (
     <div className="page wide" style={{ height: '100%', display: 'flex', flexDirection: 'column', paddingBottom: 12 }}
       onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); if (canSave) save(); } }}>
-      <div className="page-h"><h1>脚本</h1><span className="sub">编辑并运行伊机控脚本。纯按键脚本只需要连接伊机控。</span><span className="sp" /><button className="btn sm" onClick={() => navigate('label')} title="管理脚本中 @名称 引用的搜图标签（.IL）"><I.label s={14} />搜图标签</button></div>
+      <div className="page-h"><h1>脚本</h1><span className="sub">编辑并运行伊机控脚本。纯按键脚本只需要连接伊机控。</span><span className="sp" />{hasLabels && <button className="btn sm" data-testid="script-labels" onClick={() => navigate('label')} title="管理脚本中 @名称 引用的搜图标签（.IL）"><I.label s={14} />搜图标签</button>}</div>
       <div className="split" style={{ flex: 1, minHeight: 0, gridTemplateColumns: '220px minmax(0,1fr)' }}>
         <div className="card" style={{ display: 'flex', flexDirection: 'column', minHeight: 0 }}>
           <div className="row" style={{ padding: 8, borderBottom: '1px solid var(--line)' }}>

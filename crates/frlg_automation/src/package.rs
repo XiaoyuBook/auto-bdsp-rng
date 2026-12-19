@@ -213,11 +213,7 @@ pub fn script_corpus(dir: &Path) -> io::Result<ScriptCorpus> {
         }
         bytes += len;
     }
-    let sha256: String = digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let sha256 = crate::hex(&digest.finalize());
     let version = KNOWN_SCRIPT_CORPORA
         .iter()
         .find(|(known, _)| *known == sha256)

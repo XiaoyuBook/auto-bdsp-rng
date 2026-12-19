@@ -158,7 +158,6 @@ pub fn match_image_label(
     match_image_label_in(frame, range, template, method, mode, LabelDialect::Classic)
 }
 
-/// 按指定运行器版本计算标签。除方法 14 外与 [`match_image_label`] 相同。
 /// 该编号在给定扩展模式与运行器版本下是否有算子。没有算子时 [`match_image_label_in`] 恒给零分，
 /// 调用方可据此在运行前拒绝（FR-23）。方法 107 是文字标签，算子由 OCR 提供，这里视为可执行。
 pub fn method_executable(method: SearchMethod, mode: ExtendedMode, dialect: LabelDialect) -> bool {
@@ -172,6 +171,7 @@ pub fn method_executable(method: SearchMethod, mode: ExtendedMode, dialect: Labe
     }
 }
 
+/// 按指定运行器版本计算标签。除方法 14 外与 [`match_image_label`] 相同。
 pub fn match_image_label_in(
     frame: ImageView<'_>,
     range: Rect,

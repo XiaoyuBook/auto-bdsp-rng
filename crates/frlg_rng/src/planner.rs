@@ -946,7 +946,9 @@ fn search_with_tier_limit(
         warnings.push(
             "钓鱼TV路线固定由背包重要道具第一格打开Teachy TV，并用Y快捷键抛竿；启动前确认两项位置。".into(),
         );
-    } else if request.location.contains("Safari Zone") && route.advances > 14_400 {
+    } else if data::location_to_en(&request.location).contains("Safari Zone")
+        && route.advances > 14_400
+    {
         warnings.push(
             "该狩猎区路线会进入 Teachy TV 长流程；启动前确认游戏内钓竿/道具快捷键设置。".into(),
         );

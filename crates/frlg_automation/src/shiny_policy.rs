@@ -59,10 +59,11 @@ fn replace_audited(
 /// 战斗中已记录同一只时不再重复录像。`extra` 是额外要调用的成功动作（每行一条完整语句，
 /// 不带缩进），例如目标出闪预校准；`after` 在去重判断之外执行，不论战斗中是否已记录。
 pub fn add_summary_shiny_actions(text: &str, after: &[String]) -> Result<String, String> {
+    let text = normalize(text);
     if text.matches(ATTEMPT).count() != 1 {
         return Err("火叶模板缺少唯一目标获取入口，无法重置能力页出闪证据".into());
     }
-    let mut text = text.to_owned();
+    let mut text = text;
     if !text.contains(&format!("{RESET}{ATTEMPT}")) {
         text = text.replacen(ATTEMPT, &format!("{RESET}{ATTEMPT}"), 1);
     }
@@ -73,15 +74,9 @@ pub fn add_summary_shiny_actions(text: &str, after: &[String]) -> Result<String,
         SUMMARY_SHINY,
         &format!("{SUMMARY_SHINY}        CALL {SUMMARY_ACTION}\n"),
     );
-    // 归档版另会调用图鉴登记的成功动作；本应用不生成该函数，存在才调用的规则保持不变。
-    let actions: String = ["记录图鉴目标出闪"]
-        .iter()
-        .filter(|name| text.contains(&format!("\nFUNC {name}\n")))
-        .map(|name| format!("        CALL {name}\n"))
-        .collect();
     let after: String = after.iter().map(|line| format!("    {line}\n")).collect();
     text.push_str(&format!(
-        "\n\nFUNC {SUMMARY_ACTION}\n    IF 读取最近出闪检测结果() != 1 or 读取最近出闪检测图鉴编号() != $目标全国图鉴编号\n        $能力页出闪记录 = 记录最近出闪检测($目标全国图鉴编号)\n        $能力页闪光策略 = 应用普通闪光策略($目标全国图鉴编号)\n{actions}    ENDIF\n{after}ENDFUNC\n"
+        "\n\nFUNC {SUMMARY_ACTION}\n    IF 读取最近出闪检测结果() != 1 or 读取最近出闪检测图鉴编号() != $目标全国图鉴编号\n        $能力页出闪记录 = 记录最近出闪检测($目标全国图鉴编号)\n        $能力页闪光策略 = 应用普通闪光策略($目标全国图鉴编号)\n    ENDIF\n{after}ENDFUNC\n"
     ));
     Ok(text)
 }

@@ -72,3 +72,14 @@ describe('火红叶绿的侧栏与监视器（FR-34）', () => {
     expect(renderToStaticMarkup(createElement(LogModal))).toContain('<option value="frlg">火叶</option>');
   });
 });
+
+describe('脚本页的搜图标签入口（P3）', () => {
+  it('只在导航里有搜图标签页的游戏显示', async () => {
+    const { ScriptPage } = await import('../pages/Tools');
+    for (const game of ['bdsp', 'frlg'] as const) {
+      setState((s) => ({ ui: { ...s.ui, game } }));
+      const html = renderToStaticMarkup(createElement(ScriptPage));
+      expect(html.includes('data-testid="script-labels"'), game).toBe(game === 'bdsp');
+    }
+  });
+});
