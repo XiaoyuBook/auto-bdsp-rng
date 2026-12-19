@@ -3445,7 +3445,7 @@ fn run_with_ocr(code: &str) -> (Result<(), ecs_runtime::ScriptError>, bool) {
     (result, pressed)
 }
 
-/// FR-24：BDSP 自动任务预检必须认识 PR5 新语法，不能 panic，也不能放过必然失败的写法。
+/// FR-24：自动任务的类型预检必须认识新版语法，不能 panic，也不能放过必然失败的写法。
 #[test]
 fn fr24_automation_precheck_understands_newer_syntax() {
     for (code, ok) in [
