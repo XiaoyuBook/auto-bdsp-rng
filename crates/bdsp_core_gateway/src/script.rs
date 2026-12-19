@@ -448,6 +448,17 @@ impl CoreGateway {
             self.publish_script_state(runtime.state());
             let delay = match progress {
                 Ok(ScriptProgress::Runnable) => continue,
+                // 火红叶绿的启动时机按毫秒定 Seed。通道等待的精度受系统计时器粒度限制，
+                // 最后一段改用高精度的线程休眠，期间不处理控制消息。
+                Ok(ScriptProgress::Waiting(ms))
+                    if !hot_edit && ms <= crate::frlg::PRECISE_WAIT_MS =>
+                {
+                    std::thread::sleep(Duration::from_millis(u64::from(ms)));
+                    continue;
+                }
+                Ok(ScriptProgress::Waiting(ms)) if !hot_edit => {
+                    u64::from(ms - crate::frlg::PRECISE_WAIT_MS).clamp(1, 25)
+                }
                 Ok(ScriptProgress::Waiting(ms)) => u64::from(ms.clamp(1, 25)),
                 Ok(ScriptProgress::Paused) => 25,
                 Ok(ScriptProgress::Finished) => {

@@ -43,6 +43,9 @@ use crate::{CoreGateway, GatewayError, decode};
 /// 火红叶绿流程每次调度执行的字节码上限。2.0 脚本有大段纯计算，逐条调度会被状态发布拖慢；
 /// 等待指令仍立即返回，控制消息最多延后这么多条指令。
 pub(crate) const POLL_BUDGET: usize = 512;
+/// 等待剩余不超过这么多毫秒时改用线程休眠。Windows 的通道和条件变量等待按系统计时器粒度
+/// （默认约 15.6 ms）唤醒，标准库的线程休眠使用高精度计时器。
+pub(crate) const PRECISE_WAIT_MS: u32 = 16;
 /// 保留最近几次生成的运行工程，便于对照日志排查。
 const KEPT_RUNS: usize = 3;
 /// 设置文件大小上限。

@@ -40,7 +40,7 @@
 
 - `frlg.options` 返回版本、性格、定点目标、野生地点与中文名称。`frlg.settings` 和 `frlg.saveSettings` 读写配置目录下的 `frlg/settings.json`，内容为界面自定的对象，上限 64 KB。
 - `frlg.plan` 接收 `request`（字段同原版 `AutoSearchRequest`，驼峰命名），返回原版 `to_dict()` 结构并附 `seedMode`。新的搜索开始时取消旧的，`frlg.cancelPlan` 取消正在进行的搜索。错误码为 `INVALID_REQUEST`、`NO_MATCHING_TARGET`、`NO_REACHABLE_PLAN`、`WORK_LIMIT` 或 `CANCELLED`。
-- `frlg.package` 检查用户安装的 2.0 脚本包。`frlg.run` 生成运行工程到 `frlg/runs/<毫秒>/`（保留最近 3 个），按伊机控 1.6.4a 规则加载 `lib/` 与 `ImgLabel/`，在脚本槽运行。运行态、暂停、停止和 `PRINT` 输出与编辑器脚本相同；恢复时不接受编辑器文本。
+- `frlg.package` 检查用户安装的 2.0 脚本包。`frlg.run` 生成运行工程到 `frlg/runs/<毫秒>/`（保留最近 3 个），按伊机控 1.6.4a 规则加载 `lib/` 与 `ImgLabel/`，在脚本槽运行。运行态、暂停、停止和 `PRINT` 输出与编辑器脚本相同；恢复时不接受编辑器文本。每次调度最多执行 512 条字节码，等待剩余 16 ms 以内改用高精度线程休眠。
 - 运行时提供 `OCR(x, y, w, h, 模型)` 内建函数，按源像素裁剪最新帧并用应用 OCR 识别；没有 OCR 引擎时返回 `OCR NOT SUPPORT`，参数无效返回 `OCR ARGS ERR!`。`supervision` 为真时开启原版的标签故障保护：阶段超出预算未推进或脚本报告失败，立即停止并写一条 `frlg` 警告日志。
 - `options.updatePrecalibration` 为真时，生成前读取 `frlg/precalibration.json` 中同一上下文的记录写进脚本；脚本正常跑完且输出了完整命中标记才保存，结果写一条 `frlg` 日志。中途停止或出错不更新。
 

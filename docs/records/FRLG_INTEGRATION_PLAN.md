@@ -28,24 +28,32 @@
 | --- | --- | --- | --- |
 | 1（已完成） | `frlg_rng` | LCRNG、IV 反推、定点／野生／游走搜索、启动 Seed 表、初始 Seed 路线、Seed 模式换算与指定 Seed 选模式 | 计算夹具 467 项、路线夹具 1,464 项，已全部一致 |
 | 2（已完成） | `frlg_rng` 的 `data`、`target`、`planner`、`stats` | 目标档位完整搜索、平手排序、路线选优、指定 Seed 方案、路线支持判断、按能力值算 IV、遭遇表 | 原版 103 个方案请求、400 组能力值观察，全部一致 |
-| 3 | `frlg_config_store` | 存档（ROM 语言、Switch 机型、TID/SID）、运行设置、预校准记录 | auto-poke-rng-archive 的 104 项预校准存储用例 |
-| 4 | `frlg_actions` | 战斗文字 OCR 与名称匹配、能力页读数、闪光判定；FRLG 不需要判眼 | 名称会话 25,997 项；视觉部分复用 `vision_ops` |
-| 5 | `frlg_automation` | 生成 ECS 工程、计算类 EXTERN、主反查与细分、投票、BINGO、孵蛋反查、Seed／帧校准 | auto-poke-rng-archive 冻结的 26 个完整入口回放和各 EXTERN 差分 |
-| 6 | 网关与界面 | 网关加游戏切换或另建 `frlg_core_gateway`；前端加游戏选择、FRLG 搜索页和自动流程页 | 前端测试、宿主集成测试、实机 |
+| 3（已完成，并入 `frlg_automation`） | `frlg_automation::precalibration` | 命中后更新的预校准记录与写入；存档和运行设置由界面保存在 `frlg/settings.json` | 四组开启预校准的工程与原版生成器逐字节一致 |
+| 4（不需要） | — | 原版的 OCR、识图和闪光判定都在 2.0 ECS 里，运行时补 `OCR` 内建函数即可 | — |
+| 5（已完成） | `frlg_automation` | 生成 2.0 工程、按伊机控 1.6.4a 规则加载、阶段标记监督；流程直接跑原版 ECS，不迁移成 EXTERN | 65 组用户参数、三组整份 `main.ecs` 与原版生成器一致；真实脚本包在网关里跑到 Seed 表查找 |
+| 6（已完成） | 网关与界面 | 网关加 `frlg.*` 命令，运行沿用脚本槽；前端游戏切换开放火红·叶绿，新增一键乱数页 | 网关集成测试、前端测试；实机待验收 |
 
 `ecs_runtime` 已支持 `EXTERN FUNC` 交给宿主绑定，FRLG 脚本的计算和查表回调可以按 Rust 实现后注册，不需要 Python。
 
 ## 本次实现
 
-- 新增 `crates/frlg_rng`，无工作区依赖，`#![forbid(unsafe_code)]`。说明和来源见[模块说明](../../crates/frlg_rng/README.md)。
-- 工作区成员从 15 个增为 16 个；`check-rust-architecture.ps1` 把 `frlg_rng` 列为领域 crate，并把 `frlg`、`ten lines` 加入通用底座禁用词；`test-affected.ps1` 让它只测自身。
-- 网关、前端和 `core_scenarios` 都还没有引用它，所以现有 BDSP 行为不受影响。
+- 新增 `crates/frlg_rng` 与 `crates/frlg_automation`，都是 `#![forbid(unsafe_code)]`。说明和来源见[计算库说明](../../crates/frlg_rng/README.md)。
+- 工作区成员增为 17 个；`check-rust-architecture.ps1` 把两者列为领域 crate，只允许网关依赖，并把 `frlg`、`ten lines` 加入通用底座禁用词。
+- `core_scenarios` 没有引用它们，现有 BDSP 流程不受影响；网关的脚本槽改为接受附加能力，编辑器脚本行为不变。
 
 ## 脚本与代码的分工
 
 - 原版：流程和大部分判断（按键、识图、校准、投票、共同区、可信门槛）都在 ECS 里，扩展脚本约 3,600 行；`easycon118.py`（约 6,100 行）用 40 多个文本补丁函数改写脚本；重计算通过 EXTERN 调脚本包的 Python 库。
 - 归档版：EXTERN 回调全部改为 C++ 原生，不再启动 Python；V2 校准的决策移到原生，生成时把 ECS 中的校准函数整段换成 EXTERN 调用；按键、等待、识图和外层流程仍是冻结的原版 ECS，生成器改写为 C++ 但仍是文本补丁。原版 314 控制器仍是 ECS。
-- 本仓库：ECS 只保留操作游戏的部分（按键、等待、识图、菜单导航）；计算和决策写成 Rust，通过 `ecs_runtime` 的 EXTERN 提供；参数用入口变量覆盖，尽量不做文本补丁。原版 314 控制器先保持 ECS 写法配 Rust 计算回调，V2 再把校准决策换成 Rust。
+- 本仓库最初计划把计算和决策写成 Rust 再经 EXTERN 回调。12-19 核对后改为直接运行原版 2.0 ECS：原版 `5a5383f` 物化后的脚本包（0.0.3）已含全部补丁，生成器只改入口顶部的参数；`lib/` 由伊机控 1.6.4a 全部自动加载，全局量互不干扰。`ecs_runtime` 补齐五种新语法和 `OCR` 内建函数后，整包可编译运行。314 控制器因此完全按原版 ECS 执行，V2 校准留待后续。
+
+## 12-19 落地情况
+
+- `frlg_automation`：用户参数、进阶参数、模板改写、工程目录、脚本包加载、阶段监督、预校准，见[模块说明](../../crates/frlg_automation/README.md)。
+- 网关：`frlg.options`、`frlg.settings`、`frlg.saveSettings`、`frlg.package`、`frlg.plan`、`frlg.cancelPlan`、`frlg.run`，见[网关说明](../../crates/bdsp_core_gateway/README.md#火红叶绿)。运行在脚本槽，暂停、停止和日志与编辑器脚本相同；字节码按每次 512 条调度，等待仍立即返回。
+- 界面：游戏切换器开放火红·叶绿，导航只有一键乱数和共用的脚本页。
+- 未接入：孵蛋流程、TID/SID 流程、日版御三家临时模式 10、归档版 V2 校准与 BINGO 版本 2；原版故障保护的截图与采集停帧检测。
+- 运行风险：解释器速度与伊机控不同，纯计算段的耗时没有实测；原版用 Tesseract 读 `frlg_battle`、`FRLG_EN_ALL`，这里用应用的 PP-OCR，脚本的完全匹配可能因空格或标点落空，此时回退到原版自带的标签识别。
 
 ## 已定决定
 
