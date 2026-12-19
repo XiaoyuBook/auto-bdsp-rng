@@ -14,3 +14,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.11.3"
 
+[features]
+# 测试用的合成 2.0 脚本包，供本库和网关在没有用户脚本包时跑完整的生成、包检与准备期用例（FR-45）。
+testkit = []
+

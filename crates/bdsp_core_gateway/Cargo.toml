@@ -48,6 +48,8 @@ specta-serde = { workspace = true, optional = true }
 specta-typescript = { workspace = true, optional = true }
 
 [dev-dependencies]
+# 合成脚本包：没有用户脚本包时也跑生成、包检与准备期用例（FR-45）。
+frlg_automation = { path = "../frlg_automation", features = ["testkit"] }
 tempfile = "3"
 
 [[bin]]

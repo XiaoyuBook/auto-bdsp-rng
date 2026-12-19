@@ -1074,4 +1074,44 @@ mod tests {
         }
         assert!(switched);
     }
+
+    /// FR-45 性质：搜索途中任一次检查时取消，结果只会是“已取消”或与不取消完全相同，不会给出半截方案。
+    #[test]
+    fn cancelling_at_any_check_gives_cancelled_or_the_full_result() {
+        use std::cell::Cell;
+        let request = PlanRequest {
+            method: "Static 1".into(),
+            category: "Legend".into(),
+            pokemon: "Mewtwo".into(),
+            shiny: "Any".into(),
+            min_advances: 0,
+            max_advances: 2000,
+            ..PlanRequest::default()
+        };
+        let calls = Cell::new(0u64);
+        let full = search_best_plan(&request, &|| {
+            calls.set(calls.get() + 1);
+            false
+        });
+        let total = calls.get();
+        assert!(total > 2, "检查次数 {total}");
+        let full = format!("{full:?}");
+        let points: Vec<u64> = (0..=total)
+            .step_by(((total / 40).max(1)) as usize)
+            .chain([total])
+            .collect();
+        let mut cancelled_any = false;
+        for stop_at in points {
+            let seen = Cell::new(0u64);
+            let result = search_best_plan(&request, &|| {
+                seen.set(seen.get() + 1);
+                seen.get() > stop_at
+            });
+            match result {
+                Err(PlanError::Cancelled) => cancelled_any = true,
+                other => assert_eq!(format!("{other:?}"), full, "{stop_at}"),
+            }
+        }
+        assert!(cancelled_any);
+    }
 }

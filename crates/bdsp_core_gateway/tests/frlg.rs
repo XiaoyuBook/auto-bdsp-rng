@@ -146,6 +146,19 @@ fn wait_for(
     }
 }
 
+/// 用户安装的脚本包；没有设置 `FRLG_SCRIPT_PACKAGE` 时在 `dir` 下写一份合成包（FR-45），
+/// 第二项表示是否为真实包。只核对原版行为的断言（版本、指纹、具体标签）才需要真实包。
+fn package_or_synthetic(dir: &std::path::Path) -> (PathBuf, bool) {
+    match std::env::var_os("FRLG_SCRIPT_PACKAGE") {
+        Some(package) => (PathBuf::from(package), true),
+        None => {
+            let package = dir.join("synthetic-package");
+            frlg_automation::testkit::write_synthetic_package(&package).unwrap();
+            (package, false)
+        }
+    }
+}
+
 #[test]
 fn installed_package_runs_on_the_script_runtime_until_stopped() {
     let Some(package) = std::env::var_os("FRLG_SCRIPT_PACKAGE") else {
@@ -451,12 +464,8 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
 fn installed_package_check_and_run_share_one_compatibility_rule() {
     use base64::{Engine, engine::general_purpose::STANDARD};
 
-    let Some(package) = std::env::var_os("FRLG_SCRIPT_PACKAGE") else {
-        eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过脚本包兼容性检查");
-        return;
-    };
-    let package = PathBuf::from(package);
     let dir = Temp::new();
+    let (package, real) = package_or_synthetic(&dir.0);
     let mut options = GatewayOptions::new(&dir.0, dir.0.join("scripts"));
     options.synthetic.enabled = true;
     let core = CoreGateway::new(options).unwrap();
@@ -478,15 +487,28 @@ fn installed_package_check_and_run_share_one_compatibility_rule() {
     );
     eprintln!("脚本包检查耗时 {:?}", began.elapsed());
     assert_eq!(info["problem"], Value::Null, "{info}");
-    assert_eq!(info["version"], "0.0.3");
-    assert_eq!(
-        info["fingerprint"],
-        "b4bef3a3fe178bb37eb6b66adada6bd1113a8f81d4efb8248143b1a62062f2e7"
-    );
-    assert_eq!(info["warnings"], json!([]));
+    if real {
+        assert_eq!(info["version"], "0.0.3");
+        assert_eq!(
+            info["fingerprint"],
+            "b4bef3a3fe178bb37eb6b66adada6bd1113a8f81d4efb8248143b1a62062f2e7"
+        );
+        assert_eq!(info["warnings"], json!([]));
+    } else {
+        // 合成包的指纹没有登记，与原版一样只警告、仍可运行。
+        assert_eq!(info["version"], Value::Null);
+        assert!(
+            info["warnings"][0].as_str().unwrap().contains("指纹未登记"),
+            "{info}"
+        );
+    }
 
-    // 取一个被引用的方法 14 标签与一个方法 5 标签来破坏。
-    let masked = "042_大嘴蝠_闪";
+    // 取一个被引用的方法 14 标签来破坏。
+    let masked = if real {
+        "042_大嘴蝠_闪"
+    } else {
+        "出闪遮罩"
+    };
     let original: Value = {
         let text =
             fs::read_to_string(package.join("ImgLabel").join(format!("{masked}.IL"))).unwrap();
@@ -683,11 +705,7 @@ fn low_advance_plans_are_rejected_before_the_first_key() {
         (&json!("F478"), &json!(32325), &json!(2)),
         "{default}"
     );
-    let Some(package) = std::env::var_os("FRLG_SCRIPT_PACKAGE") else {
-        eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过启动拒绝");
-        core.shutdown_drain().unwrap();
-        return;
-    };
+    let (package, _) = package_or_synthetic(&dir.0);
     request(
         &core,
         "devices.connectEasyCon",
@@ -698,7 +716,7 @@ fn low_advance_plans_are_rejected_before_the_first_key() {
         "devices.connectVideo",
         json!({"api":"auto", "device":SYNTHETIC_VIDEO_ID}),
     );
-    let package = PathBuf::from(package).display().to_string();
+    let package = package.display().to_string();
     for entry in ["formal", "timeline"] {
         // 运行资格与启动用同一判定，页面据此在点击前显示原因。
         let eligibility = request(
@@ -793,11 +811,7 @@ fn runs_use_the_searched_plan_by_id() {
         ),
         "PACKAGE_INVALID"
     );
-    let Some(package) = std::env::var_os("FRLG_SCRIPT_PACKAGE") else {
-        eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过运行清单核对");
-        core.shutdown_drain().unwrap();
-        return;
-    };
+    let (package, _) = package_or_synthetic(&dir.0);
     let rx = core.subscribe_events();
     request(
         &core,
@@ -812,7 +826,7 @@ fn runs_use_the_searched_plan_by_id() {
     let started = request(
         &core,
         "frlg.run",
-        json!({"packageDir": PathBuf::from(package).display().to_string(),
+        json!({"packageDir": package.display().to_string(),
                "request": bulbasaur, "planId": id}),
     );
     request(&core, "scripts.stop", json!({}));
@@ -826,8 +840,10 @@ fn runs_use_the_searched_plan_by_id() {
     for (field, value) in [
         ("pid", plan["target"]["pid"].clone()),
         ("ivs", plan["target"]["ivs"].clone()),
-        ("seed", plan["target"]["seed"].clone()),
+        ("target_seed", plan["target"]["target_seed"].clone()),
     ] {
+        // FR-45：键名写错时两边都是 null，断言形同虚设；先确认搜索结果里真有这一项。
+        assert!(!value.is_null(), "{field}");
         assert_eq!(manifest["plan"]["target"][field], value, "{field}");
     }
     assert_eq!(manifest["plan"]["target"]["pid"], "EE2F781E");
@@ -1072,12 +1088,8 @@ fn plans_report_run_support_and_hidden_options_never_reach_the_script() {
             .contains("日版目前只支持搜索")
     );
 
-    let Some(package) = std::env::var_os("FRLG_SCRIPT_PACKAGE") else {
-        eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过生成核对");
-        core.shutdown_drain().unwrap();
-        return;
-    };
-    let package = PathBuf::from(package).display().to_string();
+    let (package, _) = package_or_synthetic(&dir.0);
+    let package = package.display().to_string();
     let rx = core.subscribe_events();
     request(
         &core,

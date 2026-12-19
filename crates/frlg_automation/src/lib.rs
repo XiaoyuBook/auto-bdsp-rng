@@ -12,3 +12,5 @@ pub mod precalibration;
 pub mod project;
 pub mod shiny_policy;
 pub mod supervisor;
+#[cfg(any(test, feature = "testkit"))]
+pub mod testkit;

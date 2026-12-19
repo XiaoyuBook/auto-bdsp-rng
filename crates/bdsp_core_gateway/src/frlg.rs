@@ -2584,12 +2584,18 @@ mod tests {
     }
 
     /// FR-16：工程已写好、`frlg.run` 尚未返回时停止或换源：零按键、回收未启动的工程目录，
-    /// 之后的新请求仍可启动。需要用户安装的 2.0 脚本包。
+    /// 之后的新请求仍可启动。没有设置 `FRLG_SCRIPT_PACKAGE` 时用合成脚本包（FR-45）。
     #[test]
     fn stop_or_new_video_during_preparation_never_starts_the_run() {
-        let Some(package) = std::env::var_os("FRLG_SCRIPT_PACKAGE") else {
-            eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过准备阶段停止");
-            return;
+        let synthetic =
+            std::env::temp_dir().join(format!("frlg-prepare-pkg-{}", std::process::id()));
+        let package = match std::env::var_os("FRLG_SCRIPT_PACKAGE") {
+            Some(package) => PathBuf::from(package),
+            None => {
+                let _ = fs::remove_dir_all(&synthetic);
+                frlg_automation::testkit::write_synthetic_package(&synthetic).unwrap();
+                synthetic.clone()
+            }
         };
         let run = |rig: &Rig| {
             rig.gateway.request(
@@ -2656,5 +2662,6 @@ mod tests {
             rig.gateway.request("scripts.stop", json!({})).unwrap();
             rig.wait_idle();
         }
+        let _ = fs::remove_dir_all(&synthetic);
     }
 }
