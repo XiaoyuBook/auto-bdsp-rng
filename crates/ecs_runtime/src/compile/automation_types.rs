@@ -84,7 +84,7 @@ fn binary(op: &str, a: Operand, b: Operand) -> Result<Operand, String> {
     let (left, right) = (kind(&a), kind(&b));
     let numeric = matches!(left, "INT" | "DOUBLE") && matches!(right, "INT" | "DOUBLE");
     // SPEC-05：保留纯常量比较结果。收到设备读数或待注入参数时只能判断类型。
-    if matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=")
+    if matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=" | "in")
         && let (Some(Known(x)), Some(Known(y))) = (&a, &b)
         && let Ok(v) = expr::binary(op, x.clone(), y.clone())
     {
@@ -92,6 +92,13 @@ fn binary(op: &str, a: Operand, b: Operand) -> Result<Operand, String> {
     }
     Ok(Some(match op {
         "==" | "!=" => DynamicBool,
+        // FR-24：成员判断只接受文本子串或数组成员，结果恒为布尔，不能当作整数时长。
+        "in" if matches!(right, "ARRAY" | UNKNOWN)
+            || right == "STRING" && matches!(left, "STRING" | UNKNOWN) =>
+        {
+            DynamicBool
+        }
+        "in" => return Err(format!("IN 需要字符串或数组，实际为 {left} 和 {right}")),
         "&" if left == "STRING" || right == "STRING" => Text(None),
         _ if a.is_none() || b.is_none() => return Ok(None),
         "<" | "<=" | ">" | ">=" if numeric || left == "STRING" && right == left => DynamicBool,
@@ -507,7 +514,7 @@ impl ScriptProgram {
         for pc in start..end - 3 {
             let ins = &self.code[pc];
             match ins.op {
-                Op::LoopInit(_) | Op::Return => return,
+                Op::LoopInit(_) | Op::Return | Op::Halt => return,
                 Op::Jump(to) if to <= pc => return,
                 Op::Branch { target, .. } => {
                     // 未知值、短路和其它计数器不可直接代入。保留常规的确定分支检查。
@@ -1158,6 +1165,14 @@ impl ScriptProgram {
                             _ => DynamicInt,
                         }),
                         "TIME" => Some(DynamicInt),
+                        // FR-24：OCR 由宿主识别，前四参是整数坐标，第五参为语言名，返回文本。
+                        "OCR" => {
+                            for arg in &args[..4] {
+                                integer(arg.integer_kind())?;
+                            }
+                            check("STRING", &args[4].value)?;
+                            Some(Text(None))
+                        }
                         "PRINT" | "ALERT" => Some(Known(Value::Void)),
                         "APPEND" => match (&args[0].value, &args[1].value) {
                             (Some(a @ Array(Some(_), _)), Some(v)) => Some(
@@ -1353,6 +1368,54 @@ impl ScriptProgram {
                         common
                     }
                 }
+                Op::SetIndex { depth, op } => {
+                    // FR-24：栈上依次为下标、新值和最后读取的数组。只在类型确定时报错，
+                    // 结果保留长度与共同元素类型，不沿用被覆盖元素的旧值。
+                    let container = stack.pop().unwrap().value;
+                    let value = stack.pop().unwrap();
+                    let indices = stack.split_off(stack.len() - depth);
+                    for index in &indices {
+                        integer(index.integer_kind())?;
+                    }
+                    let mut element = container.clone();
+                    for index in &indices {
+                        if !matches!(kind(&element), "ARRAY" | UNKNOWN) {
+                            return Err(error("数组元素赋值要求数组变量".into()));
+                        }
+                        element = match (&element, &index.value) {
+                            (Some(array), Some(Known(Value::Int(i)))) => usize::try_from(*i)
+                                .ok()
+                                .and_then(|n| array.element(n))
+                                .or_else(|| common_element(array)),
+                            (Some(array), _) => common_element(array),
+                            (None, _) => None,
+                        };
+                    }
+                    let mut new = value.value.clone();
+                    if let Some(op) = op {
+                        new = binary(op, element.clone(), new).map_err(error)?;
+                    }
+                    let (old, new_kind) = (kind(&element), kind(&new));
+                    if old != UNKNOWN
+                        && new_kind != UNKNOWN
+                        && old != new_kind
+                        && !(old == "DOUBLE" && new_kind == "INT")
+                    {
+                        return Err(error("数组元素类型必须一致".into()));
+                    }
+                    Some(match container {
+                        Some(array @ (Array(..) | Known(Value::Array(_)))) => {
+                            let len = match &array {
+                                Array(len, _) => *len,
+                                Known(Value::Array(items)) => Some(items.len()),
+                                _ => None,
+                            };
+                            // 共同元素只保留类型，被覆盖元素的旧值不能再决定分支或下标。
+                            Array(len, Rc::new(Elements::Dynamic(common_element(&array))))
+                        }
+                        _ => declared("ARRAY"),
+                    })
+                }
                 Op::Return if body => {
                     let ty = &frame.function.unwrap().returns;
                     let slot = stack.pop().unwrap();
@@ -1435,7 +1498,7 @@ impl ScriptProgram {
                                         complete = false;
                                         guarded = true;
                                     }
-                                    Op::Return => {
+                                    Op::Return | Op::Halt => {
                                         complete = false;
                                         guarded = false;
                                         break;

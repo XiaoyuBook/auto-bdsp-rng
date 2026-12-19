@@ -645,13 +645,12 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
                 } else {
                     // SPEC-30：库函数只查当前调用帧和库内声明的变量，不能取到入口的同名时长。
                     let key = self.program.variable_key(&address, name);
-                    let value = self
-                        .frames
-                        .last()
-                        .expect("有主帧")
-                        .vars
-                        .get(&key)
-                        .or_else(|| self.frames[0].vars.get(&key));
+                    let local = self.frames.last().expect("有主帧").vars.contains_key(&key);
+                    let value = if local {
+                        self.frames.last().expect("有主帧").vars.get(&key)
+                    } else {
+                        self.frames[0].vars.get(&key)
+                    };
                     if value.is_none()
                         && self.frames.len() > 1
                         && !self.program.import_globals.contains(&key)
@@ -663,7 +662,25 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
                         // 原版在未进入 WHILE 时，函数内局部变量未赋值，不能串用对方的值或按 0 发键。
                         return Err(script(format!("变量 {} 尚未赋值", key.1)));
                     }
-                    value.cloned().unwrap_or(Value::Int(0))
+                    // 紧随其后的元素赋值会立即把整表写回同一变量，直接取出避免每次整表复制。
+                    let in_place = matches!(
+                        self.program.code.get(pc + 1).map(|ins| &ins.op),
+                        Some(Op::SetIndex { .. })
+                    );
+                    match value {
+                        // 占位仍是数组，紧接的 Set 检查类型时与原值一致。
+                        Some(Value::Array(_)) if in_place => {
+                            let frame = if local {
+                                self.frames.last_mut().expect("有主帧")
+                            } else {
+                                &mut self.frames[0]
+                            };
+                            let slot = frame.vars.get_mut(&key).expect("已确认存在");
+                            std::mem::replace(slot, Value::Array(Vec::new()))
+                        }
+                        Some(value) => value.clone(),
+                        None => Value::Int(0),
+                    }
                 };
                 self.values.push(value);
             }
@@ -757,9 +774,10 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
                 self.values.push(item);
             }
             Op::SetIndex { depth, op } => {
+                // 下标与右值先求值，最后才读取数组，函数调用对同一数组的修改不会被旧快照覆盖。
+                let container = self.pop();
                 let value = self.pop();
                 let indices = self.args(depth);
-                let container = self.pop();
                 let replaced =
                     set_index(container, &indices, value, op.as_deref()).map_err(script)?;
                 self.values.push(replaced);
@@ -956,6 +974,13 @@ impl<'a, C: RuntimeClock> ScriptRuntime<'a, C> {
             "LEN" => length_value(&args[0]).map_err(script)?,
             // 文字识别交给宿主的外部函数表，模块名固定为 `@builtin`。
             "OCR" => {
+                // 与自动任务预检一致：前四参为整数坐标，第五参为语言名。
+                for arg in &args[..4] {
+                    arg.int().map_err(script)?;
+                }
+                if !matches!(args[4], Value::Text(_)) {
+                    return Err(script("OCR 的第 5 个参数必须是字符串".into()));
+                }
                 let provider = self
                     .external
                     .as_mut()

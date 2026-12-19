@@ -62,7 +62,8 @@ pub(crate) enum Op {
     Array(usize),
     Concat(usize),
     Index,
-    /// 栈上依次为数组、`depth` 个下标和新值，替换元素后压回整个数组；复合赋值携带运算符。
+    /// 栈上依次为 `depth` 个下标、新值和数组（下标与新值先求值，数组最后读取），
+    /// 替换元素后压回整个数组；复合赋值携带运算符。
     SetIndex {
         depth: usize,
         op: Option<String>,
@@ -373,6 +374,16 @@ impl ScriptProgram {
                         DynamicInt
                     }
                     "TIME" => DynamicInt,
+                    // FR-24：宿主文字识别不能当成脚本函数查找，坐标须为整数，结果只知是文本。
+                    "OCR" => {
+                        for arg in args.by_ref().take(4) {
+                            if !evaluate(arg)?.integer() {
+                                return None;
+                            }
+                        }
+                        evaluate(args.next()?)?;
+                        Text(None)
+                    }
                     _ => {
                         // SPEC-05：编译器已核对参数个数。与真实调用共用形参类型转换，不能因返回
                         // INT 就跳过必然失败的实参，也不能为预检执行带按键的函数体。
@@ -622,6 +633,10 @@ impl Initial {
         match (left, right) {
             (Self::Known(a), Self::Known(b)) => Some(Self::Known(expr::binary(op, a, b).ok()?)),
             _ if matches!(op, "==" | "!=") => Some(Self::DynamicBool),
+            // FR-24：成员判断只对文本子串和数组成立，结果是布尔，不能落入整数运算。
+            (a, b) if op == "in" => (a.text() && b.text()
+                || matches!(b, Self::Array(..) | Self::Known(Value::Array(_))))
+            .then_some(Self::DynamicBool),
             // SPEC-05：有动态值时也须遵守解释器的比较类型，NOT 的布尔结果不能与整数比大小。
             (a, b) if matches!(op, "<" | "<=" | ">" | ">=") => {
                 let number = |v: &Self| {
@@ -926,64 +941,89 @@ impl Unit<'_, '_> {
         self.cursor += 1;
         Ok(())
     }
+    /// 按后序发出指令。用显式工作栈代替递归，深表达式不会占用调用栈（FR-25）。
     fn lower(&mut self, addr: &Address, loc: &ScriptLocation, expr: Expr) {
-        let op = match expr {
-            Expr::Value(v) => Op::Push(v),
-            Expr::Read(name) => {
-                if let Some(label) = name.strip_prefix('@') {
-                    self.builder.program.labels.insert(label.into());
+        enum Task {
+            Lower(Expr),
+            Emit(Op),
+            // 短路右侧之前：发出待回填的分支。
+            ShortStart(bool),
+            // 短路右侧之后：转布尔、跳过常量并回填两处跳转。
+            ShortEnd(bool),
+        }
+        let mut tasks = vec![Task::Lower(expr)];
+        let mut branches = Vec::new();
+        while let Some(task) = tasks.pop() {
+            let expr = match task {
+                Task::Lower(expr) => expr,
+                Task::Emit(op) => {
+                    self.emit(addr, loc, op);
+                    continue;
                 }
-                Op::Read(name)
-            }
-            Expr::Unary(op, value) => {
-                self.lower(addr, loc, *value);
-                Op::Unary(op)
-            }
-            Expr::Binary(op, left, right) => {
-                self.lower(addr, loc, *left);
-                if matches!(op.as_str(), "and" | "or") {
-                    let truth = op == "or";
-                    let branch = self.emit(addr, loc, Op::Branch { truth, target: 0 });
-                    self.lower(addr, loc, *right);
+                Task::ShortStart(truth) => {
+                    branches.push(self.emit(addr, loc, Op::Branch { truth, target: 0 }));
+                    continue;
+                }
+                Task::ShortEnd(truth) => {
+                    let branch = branches.pop().expect("短路分支成对出现");
                     self.emit(addr, loc, Op::Bool);
                     let jump = self.emit(addr, loc, Op::Jump(0));
                     let skip = self.emit(addr, loc, Op::Push(Value::Bool(truth)));
                     self.patch(branch, skip);
                     let end = self.emit(addr, loc, Op::Mark);
                     self.patch(jump, end);
-                    return;
+                    continue;
                 }
-                self.lower(addr, loc, *right);
-                Op::Binary(op)
-            }
-            Expr::Call(name, values) => {
-                let n = values.len();
-                for value in values {
-                    self.lower(addr, loc, value);
+            };
+            // 子任务逆序压栈，弹出时即为源码求值顺序。
+            match expr {
+                Expr::Value(v) => tasks.push(Task::Emit(Op::Push(v))),
+                Expr::Read(name) => {
+                    if let Some(label) = name.strip_prefix('@') {
+                        self.builder.program.labels.insert(label.into());
+                    }
+                    tasks.push(Task::Emit(Op::Read(name)));
                 }
-                Op::Call(name, n)
-            }
-            Expr::Array(values) => {
-                let n = values.len();
-                for value in values {
-                    self.lower(addr, loc, value);
+                Expr::Unary(op, value) => {
+                    tasks.push(Task::Emit(Op::Unary(op)));
+                    tasks.push(Task::Lower(*value));
                 }
-                Op::Array(n)
-            }
-            Expr::Index(value, index) => {
-                self.lower(addr, loc, *value);
-                self.lower(addr, loc, *index);
-                Op::Index
-            }
-            Expr::Slice(value, start, end) => {
-                self.lower(addr, loc, *value);
-                for boundary in [start, end] {
-                    self.lower(addr, loc, boundary.map_or(Expr::Value(Value::Void), |e| *e));
+                Expr::Binary(op, left, right) if matches!(op.as_str(), "and" | "or") => {
+                    let truth = op == "or";
+                    tasks.push(Task::ShortEnd(truth));
+                    tasks.push(Task::Lower(*right));
+                    tasks.push(Task::ShortStart(truth));
+                    tasks.push(Task::Lower(*left));
                 }
-                Op::Slice
+                Expr::Binary(op, left, right) => {
+                    tasks.push(Task::Emit(Op::Binary(op)));
+                    tasks.push(Task::Lower(*right));
+                    tasks.push(Task::Lower(*left));
+                }
+                Expr::Call(name, values) => {
+                    tasks.push(Task::Emit(Op::Call(name, values.len())));
+                    tasks.extend(values.into_iter().rev().map(Task::Lower));
+                }
+                Expr::Array(values) => {
+                    tasks.push(Task::Emit(Op::Array(values.len())));
+                    tasks.extend(values.into_iter().rev().map(Task::Lower));
+                }
+                Expr::Index(value, index) => {
+                    tasks.push(Task::Emit(Op::Index));
+                    tasks.push(Task::Lower(*index));
+                    tasks.push(Task::Lower(*value));
+                }
+                Expr::Slice(value, start, end) => {
+                    tasks.push(Task::Emit(Op::Slice));
+                    for boundary in [end, start] {
+                        tasks.push(Task::Lower(
+                            boundary.map_or(Expr::Value(Value::Void), |e| *e),
+                        ));
+                    }
+                    tasks.push(Task::Lower(*value));
+                }
             }
-        };
-        self.emit(addr, loc, op);
+        }
     }
     fn expression(
         &mut self,
@@ -1311,11 +1351,12 @@ impl Unit<'_, '_> {
         text: &str,
     ) -> Result<(), ScriptError> {
         if let Some((name, indices, assign, value)) = indexed_assignment(text) {
-            self.emit(addr, loc, Op::Read(name.to_owned()));
             for index in &indices {
                 self.expression(addr, loc, index)?;
             }
             self.expression(addr, loc, value)?;
+            // FR-32：下标与右值可能调用函数改写同一数组，求值完成后才读取当前数组。
+            self.emit(addr, loc, Op::Read(name.to_owned()));
             let op = (assign != "=").then(|| assign.trim_end_matches('=').to_owned());
             self.emit(
                 addr,
@@ -1390,20 +1431,24 @@ impl Unit<'_, '_> {
             }
             "PRINT" | "ALERT" => {
                 let parts = expr::split(rest, '&');
-                for part in parts {
-                    // 引号未闭合的片段按原文输出，与伊机控一致。
-                    let quoted = part.len() >= 2
-                        && part.starts_with(['\'', '"'])
-                        && part.ends_with(&part[..1]);
-                    let value = if expr::variable(part) || quoted || part.starts_with('(') {
-                        expr::parse(part).map_err(|msg| self.err(loc, msg))?
+                for part in &parts {
+                    // FR-31：引号或括号开头的片段先按表达式求值（如 "hi "+$s、"ab"[0]），
+                    // 只有字符串未闭合时按原文输出，与伊机控一致。
+                    let value = if expr::variable(part) || part.starts_with(['\'', '"', '(']) {
+                        match expr::parse(part) {
+                            Ok(value) => value,
+                            Err(msg) if msg == expr::UNTERMINATED => {
+                                Expr::Value(Value::Text((*part).into()))
+                            }
+                            Err(msg) => return Err(self.err(loc, msg)),
+                        }
                     } else {
-                        Expr::Value(Value::Text(part.into()))
+                        Expr::Value(Value::Text((*part).into()))
                     };
                     self.lower(addr, loc, value);
                 }
                 // 前置空串强制 PRINT 的 & 按文本拼接；变量为数字时也保留十进制表示。
-                self.emit(addr, loc, Op::Concat(expr::split(rest, '&').len()));
+                self.emit(addr, loc, Op::Concat(parts.len()));
                 self.emit(
                     addr,
                     loc,

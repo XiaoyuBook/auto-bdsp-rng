@@ -248,10 +248,12 @@ pub struct ScriptParameter {
     pub line: u32,
 }
 
-/// 去除首个字符串字面量之外的 `#` 注释。保留原有前导与尾随空白。
+/// 去除字符串字面量之外的 `#` 注释。保留原有前导与尾随空白。
+/// 行内没有配对的引号按普通字符处理，其后的 `#` 仍是注释（如 `PRINT 还差 & " 帧 # 说明`）。
 pub fn strip_comment(line: &str) -> &str {
     let mut quote = None;
     let mut escape = false;
+    let mut unclosed = [false; 2];
     for (offset, ch) in line.char_indices() {
         if escape {
             escape = false;
@@ -260,10 +262,33 @@ pub fn strip_comment(line: &str) -> &str {
         match quote {
             Some(q) if q == ch => quote = None,
             Some(_) if ch == '\\' => escape = true,
-            None if matches!(ch, '\'' | '"') => quote = Some(ch),
+            Some(_) => {}
+            None if matches!(ch, '\'' | '"') => {
+                let slot = usize::from(ch == '"');
+                if !unclosed[slot] && closes(&line[offset + 1..], ch) {
+                    quote = Some(ch);
+                } else {
+                    unclosed[slot] = true;
+                }
+            }
             None if ch == '#' => return &line[..offset],
-            _ => {}
+            None => {}
         }
     }
     line
+}
+
+/// `rest` 中是否有未被反斜杠转义的 `quote`，即左侧引号能否配对。
+pub fn closes(rest: &str, quote: char) -> bool {
+    let mut escape = false;
+    for ch in rest.chars() {
+        if escape {
+            escape = false;
+        } else if ch == '\\' {
+            escape = true;
+        } else if ch == quote {
+            return true;
+        }
+    }
+    false
 }
