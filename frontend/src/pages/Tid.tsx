@@ -219,6 +219,11 @@ function TidConfigView({ cfg, setCfg, tabs, submit, saving, dirty, onStarted }: 
               </div>
               <span className="hint">完成取名后，请查看游戏内的训练家卡片并人工核对 ID。</span>
               <SeedConfigField scope="tid.seed" label="TID Seed 配置（眼睛识别）" value={cfg.seedConfigId} kinds={['tid']} onChange={(id) => set({ seedConfigId: id })} testId="tid-config" />
+              <label className="chk" title="自动测种前先按一次 L，等 1 秒画面变亮后再识别眼睛，避免暗屏被误判成闭眼。">
+                <input type="checkbox" checked={cfg.wakeBeforeCapture !== false} onChange={(e) => set({ wakeBeforeCapture: e.target.checked })} data-testid="tid-wake-before-capture" />
+                采集前唤醒画面
+                <span className="hint">先按一次 L，等画面变亮再识别眼睛</span>
+              </label>
             </div>
           </section>
           <section className={'step ' + (miss.some((m) => m.group === 'script') ? 'missing' : '')}>

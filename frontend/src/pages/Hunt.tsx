@@ -432,6 +432,10 @@ export function HuntConfigView({ cfg, savedConfig, setCfg, dirty, applySaved }: 
                 kinds={['normal']}
                 onChange={(id) => set({ seedConfigId: id })}
               />
+              <div className="lrow">
+                {rowKey(<label htmlFor="hunt-wake-before-capture">采集前唤醒画面</label>, '自动测种和校正前先按一次 L，等 1 秒画面变亮后再识别眼睛，避免暗屏被误判成闭眼。')}
+                <input id="hunt-wake-before-capture" className="switch" type="checkbox" checked={cfg.wakeBeforeCapture !== false} onChange={(e) => set({ wakeBeforeCapture: e.target.checked })} />
+              </div>
             </div>
           </section>
         </div>
