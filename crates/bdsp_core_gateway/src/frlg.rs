@@ -68,8 +68,11 @@ pub(crate) struct FrlgState {
     settings: Mutex<()>,
     /// 测试用：工程写好、交接之前调用一次，模拟准备期间的停止与换源。
     #[cfg(test)]
-    pub(crate) prepared_hook: Mutex<Option<Box<dyn FnOnce(&CoreGateway) + Send>>>,
+    pub(crate) prepared_hook: Mutex<Option<PreparedHook>>,
 }
+
+#[cfg(test)]
+pub(crate) type PreparedHook = Box<dyn FnOnce(&CoreGateway) + Send>;
 
 /// 搜索结果按编号保存，内容不再改变。运行时按编号取出并核对请求，避免把自动结果改写成
 /// 手工指定后重新规划而丢失目标个体（FR-09）。
