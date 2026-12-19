@@ -26,5 +26,4 @@
 | [PERF_ROUND3_1217.md](PERF_ROUND3_1217.md) | 12-17 第三轮性能优化（20 眨并行、预览按档位编码、MJPG 按需解码） |
 | [PERF_ROUND4_1217.md](PERF_ROUND4_1217.md) | 12-17 第四轮性能优化（帧元数据接口、WIC 缩小解码与复用、候选列延迟格式化、轻量扫描与预筛、前端缓存与异步解码） |
 | [FRLG_INTEGRATION_PLAN.md](FRLG_INTEGRATION_PLAN.md) | 12-18 火红叶绿接入计划与第一步纯计算库 |
-| [FRLG_PARITY_REVIEW.md](FRLG_PARITY_REVIEW.md) | 12-19 火红叶绿双基线评审、13 项返工清单与离线复验 |
 | [RUST_TAURI_OVERNIGHT_PROMPT.md](RUST_TAURI_OVERNIGHT_PROMPT.md) | Tauri 迁移早期的夜间开发指令 |
