@@ -2,11 +2,11 @@
 //!
 //! - `fixtures/frlg-compute-reference.json`：原版 `frlg-auto-rng` 提交 `5a5383ff2260` 的
 //!   Ten Lines Python 搜索结果摘要（结果数与按键排序 JSON 的 SHA-256，保留列表顺序），
-//!   复制自 auto-poke-rng 的 `tests/fixtures/`，用例构造见其 `tests/frlg-compute-cases.py`。
+//!   复制自 auto-poke-rng-archive 的 `tests/fixtures/`，用例构造见其 `tests/frlg-compute-cases.py`。
 //!   本测试覆盖其中的反推、定点、野生、游走、觉醒力量、初始 Seed 距离表和个体值分层；
 //!   依赖规划层显示格式的 `initial/*`、`exact-seed/*` 留给规划模块。
 //! - `fixtures/iv-samples-731.json`：上述用例用 `random.Random(731)` 抽取的 512 组个体值。
-//! - `fixtures/initial-seed-routes-reference.json`：auto-poke-rng `runtime/python/frlg_planner`
+//! - `fixtures/initial-seed-routes-reference.json`：auto-poke-rng-archive `runtime/python/frlg_planner`
 //!   中 `tenlines.frlg_seeds` 对四份内置 Seed 表的输出摘要。
 //!
 //! 摘要按 Python `json.dumps(sort_keys=True, separators=(',', ':'))` 计算，因此结果重新排序也会失败。

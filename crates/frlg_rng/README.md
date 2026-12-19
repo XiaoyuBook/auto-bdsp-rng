@@ -21,7 +21,7 @@ cargo clippy -p frlg_rng --all-targets --all-features -- -D warnings
 
 ## 来源与许可
 
-- 算法移植自 [Ten Lines](https://github.com/lincoln-lm/ten-lines)（GPL-3.0）的 Python 版本，取自 [frlg-auto-rng](https://github.com/axechaso/frlg-auto-rng/tree/c99cba4e3e8bd8b54cd2e3e18cc60402a10f9a72/rng) 的 `rng/` 目录，以及 [auto-poke-rng](https://github.com/XiaoyuBook/auto-poke-rng/tree/8bf1096139337c0c22f8225f33e451c9cd1f8b53/runtime/python/frlg_planner) 中冻结的同源实现。IV 反推规则同 PokéFinder 的 `LCRNGReverse`（GPL-3.0）。本仓库同为 GPL-3.0-or-later，未引入新的许可类别。`frlg-auto-rng` 中 `rng/` 以外的代码许可未写明，本库没有使用。
+- 算法移植自 [Ten Lines](https://github.com/lincoln-lm/ten-lines)（GPL-3.0）的 Python 版本，取自 [frlg-auto-rng](https://github.com/axechaso/frlg-auto-rng/tree/c99cba4e3e8bd8b54cd2e3e18cc60402a10f9a72/rng) 的 `rng/` 目录，以及 [auto-poke-rng-archive](https://github.com/XiaoyuBook/auto-poke-rng-archive/tree/8bf1096139337c0c22f8225f33e451c9cd1f8b53/runtime/python/frlg_planner) 中冻结的同源实现。IV 反推规则同 PokéFinder 的 `LCRNGReverse`（GPL-3.0）。本仓库同为 GPL-3.0-or-later，未引入新的许可类别。`frlg-auto-rng` 中 `rng/` 以外的代码许可未写明，本库没有使用。
 - `resources/` 下四份启动 Seed 表与两个参考仓库中的文件逐字节相同：
 
 | 文件 | SHA-256 |
@@ -35,5 +35,5 @@ cargo clippy -p frlg_rng --all-targets --all-features -- -D warnings
 
 `tests/compute_reference.rs` 把结果按参考实现的 JSON 格式序列化后比较 SHA-256，不留浮点容差。
 
-- `fixtures/frlg-compute-reference.json` 来自 auto-poke-rng 的同名夹具（最初由 frlg-auto-rng 提交 `5a5383ff2260` 生成），本库核对其中 243 项：IV 反推、定点、野生、旧版游走、游走、觉醒力量、初始 Seed 索引和 IV 档位计数。其余 224 项属于路线选优，待 planner 层移植后再核对。`fixtures/iv-samples-731.json` 是生成该夹具时用的 512 组随机 IV。
-- `fixtures/initial-seed-routes-reference.json` 用 auto-poke-rng 冻结的 Python `frlg_seeds` 生成，覆盖 4 张表 × 2 种格式，每张表 180 组目标、偏移、数量与按键筛选组合，再加最少跳步边界，共 1,464 项。
+- `fixtures/frlg-compute-reference.json` 来自 auto-poke-rng-archive 的同名夹具（最初由 frlg-auto-rng 提交 `5a5383ff2260` 生成），本库核对其中 243 项：IV 反推、定点、野生、旧版游走、游走、觉醒力量、初始 Seed 索引和 IV 档位计数。其余 224 项属于路线选优，待 planner 层移植后再核对。`fixtures/iv-samples-731.json` 是生成该夹具时用的 512 组随机 IV。
+- `fixtures/initial-seed-routes-reference.json` 用 auto-poke-rng-archive 冻结的 Python `frlg_seeds` 生成，覆盖 4 张表 × 2 种格式，每张表 180 组目标、偏移、数量与按键筛选组合，再加最少跳步边界，共 1,464 项。

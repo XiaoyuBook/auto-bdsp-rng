@@ -2,14 +2,16 @@
 
 2026-12-18 起草。本仓库此时只接入了晶灿钻石／明亮珍珠（BDSP）。本文对照 BDSP 的接入方式，规划火红／叶绿（FRLG，Switch 移植版）如何接进同一个桌面程序，并记录第一步 `frlg_rng` 的实现范围。计划执行完毕后冻结，后续进展另写记录。
 
+12-19 本仓库由 auto-bdsp-rng 改名为 auto-poke-rng，原先的 C++ 版 auto-poke-rng 归档为 auto-poke-rng-archive。下文的 auto-poke-rng-archive 指那个归档的参考仓库。
+
 ## 参考来源
 
 | 来源 | 内容 | 许可与用法 |
 | --- | --- | --- |
-| [auto-poke-rng](https://github.com/XiaoyuBook/auto-poke-rng/tree/8bf1096139337c0c22f8225f33e451c9cd1f8b53) | Electron + C++20 运行时，FRLG 已完整实现：搜索与 planner、校准、BINGO、投票、主反查、孵蛋反查、OCR 名称、音频实验、预校准、生成 ECS 工程；另有冻结的 Python 参考 `runtime/python/frlg_planner` 和大量黄金夹具 | 运行时 GPL-3。以它的冻结 Python 和夹具为“行为答案”，按 Rust 重写，不链接 C++ |
+| [auto-poke-rng-archive](https://github.com/XiaoyuBook/auto-poke-rng-archive/tree/8bf1096139337c0c22f8225f33e451c9cd1f8b53) | Electron + C++20 运行时，FRLG 已完整实现：搜索与 planner、校准、BINGO、投票、主反查、孵蛋反查、OCR 名称、音频实验、预校准、生成 ECS 工程；另有冻结的 Python 参考 `runtime/python/frlg_planner` 和大量黄金夹具 | 运行时 GPL-3。以它的冻结 Python 和夹具为“行为答案”，按 Rust 重写，不链接 C++ |
 | [frlg-auto-rng](https://github.com/axechaso/frlg-auto-rng/tree/c99cba4e3e8bd8b54cd2e3e18cc60402a10f9a72) | PySide6 原版，EasyCon 1.18／2.0 脚本、`rng/` 中的 Ten Lines 移植 | `rng/` 明确为 GPL-3。仓库仍没有许可文件，但用户（XiaoyuBook）是该仓库的协作者，12-19 确认其余代码和脚本可以放心复用；GitHub 显示该账号对仓库有推送权限。复用时逐文件写明来源，外部 EasyCon 程序本身不在此列 |
 
-两个参考中的 FRLG 算法同源；auto-poke-rng 已对旧 Python 做过逐函数差分，所以优先以它的冻结参考和夹具对拍。
+两个参考中的 FRLG 算法同源；auto-poke-rng-archive 已对旧 Python 做过逐函数差分，所以优先以它的冻结参考和夹具对拍。
 
 ## BDSP 现在怎么接的
 
@@ -25,10 +27,10 @@
 | 阶段 | 模块 | 内容 | 对拍依据 |
 | --- | --- | --- | --- |
 | 1（本次） | `frlg_rng` | LCRNG、IV 反推、定点／野生／游走搜索、启动 Seed 表、初始 Seed 路线 | 243 项计算夹具、1,464 项路线夹具，已全部一致 |
-| 2 | `frlg_rng` 的 planner 部分或独立 `frlg_planner` | 目标档位完整搜索、平手排序、Seed 模式选择、路线选优、`planner-data.json` 与野生表 | 夹具中其余 224 项、auto-poke-rng 的大嘴蝠与御三家 planner 用例 |
-| 3 | `frlg_config_store` | 存档（ROM 语言、Switch 机型、TID/SID）、运行设置、预校准记录 | auto-poke-rng 的 104 项预校准存储用例 |
+| 2 | `frlg_rng` 的 planner 部分或独立 `frlg_planner` | 目标档位完整搜索、平手排序、Seed 模式选择、路线选优、`planner-data.json` 与野生表 | 夹具中其余 224 项、auto-poke-rng-archive 的大嘴蝠与御三家 planner 用例 |
+| 3 | `frlg_config_store` | 存档（ROM 语言、Switch 机型、TID/SID）、运行设置、预校准记录 | auto-poke-rng-archive 的 104 项预校准存储用例 |
 | 4 | `frlg_actions` | 战斗文字 OCR 与名称匹配、能力页读数、闪光判定；FRLG 不需要判眼 | 名称会话 25,997 项；视觉部分复用 `vision_ops` |
-| 5 | `frlg_automation` | 生成 ECS 工程、计算类 EXTERN、主反查与细分、投票、BINGO、孵蛋反查、Seed／帧校准 | auto-poke-rng 冻结的 26 个完整入口回放和各 EXTERN 差分 |
+| 5 | `frlg_automation` | 生成 ECS 工程、计算类 EXTERN、主反查与细分、投票、BINGO、孵蛋反查、Seed／帧校准 | auto-poke-rng-archive 冻结的 26 个完整入口回放和各 EXTERN 差分 |
 | 6 | 网关与界面 | 网关加游戏切换或另建 `frlg_core_gateway`；前端加游戏选择、FRLG 搜索页和自动流程页 | 前端测试、宿主集成测试、实机 |
 
 `ecs_runtime` 已支持 `EXTERN FUNC` 交给宿主绑定，FRLG 脚本的计算和查表回调可以按 Rust 实现后注册，不需要 Python。
@@ -42,7 +44,7 @@
 ## 风险与待定
 
 - `frlg-auto-rng` 除 `rng/` 外的复用依据是用户作为协作者的确认，而不是许可文件。复用的脚本、界面逻辑在提交说明和模块 README 中写明来源；若原作者日后补上许可文件，以该文件为准。
-- 原版依赖 EasyCon 1.18／2.0 的扩展语法，需要逐项确认 `ecs_runtime` 能编译这些脚本；auto-poke-rng 的 409 份冻结语料可直接拿来测。
+- 原版依赖 EasyCon 1.18／2.0 的扩展语法，需要逐项确认 `ecs_runtime` 能编译这些脚本；auto-poke-rng-archive 的 409 份冻结语料可直接拿来测。
 - 校准、主反查、BINGO 等模块在 C++ 中合计数千行，按阶段移植、逐项对拍，工作量最大。
 - 遭遇音频判定需要新增音频采集，这是通用能力，应放进通用底座而不是 `frlg_*`；原版中它只写日志，可以放到最后。
 - 所有自动流程都还没有实机验证，接入后要按[实机记录](../HARDWARE_VALIDATION.md)补测。
