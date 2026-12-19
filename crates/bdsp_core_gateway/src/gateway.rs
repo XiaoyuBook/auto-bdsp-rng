@@ -506,9 +506,10 @@ impl CoreGateway {
         }
     }
 
-    /// 请求活动自动化取消。活动运行的归中由其持有的租约负责。
+    /// 请求活动自动化与火红叶绿运行（准备中或运行中）取消。活动运行的归中由其持有的租约负责。
     pub fn emergency_stop(&self) {
         self.stop_automation_current();
+        self.stop_frlg_current();
     }
     /// 浮窗关闭时停止手动录制。调用可重复，归中由改变键盘通道状态的宿主负责。
     pub fn gamepad_closed(&self, generation: u64) {

@@ -623,6 +623,8 @@ fn low_advance_plans_are_rejected_before_the_first_key() {
         (&json!("06FF"), &json!(19), &json!(8)),
         "{low}"
     );
+    // 路线本身可启动；所选脚本包能否执行由 `frlg.eligibility` 另行给出（见下方）。
+    assert_eq!(low["runSupport"]["canRun"], true, "{low}");
     let default = request(&core, "frlg.plan", json!({"request": mewtwo(3000)}));
     assert_eq!(
         (
@@ -650,6 +652,27 @@ fn low_advance_plans_are_rejected_before_the_first_key() {
     );
     let package = PathBuf::from(package).display().to_string();
     for entry in ["formal", "timeline"] {
+        // 运行资格与启动用同一判定，页面据此在点击前显示原因。
+        let eligibility = request(
+            &core,
+            "frlg.eligibility",
+            json!({"packageDir": package, "entry": entry, "request": mewtwo(0)}),
+        );
+        assert_eq!(eligibility["canRun"], false, "{eligibility}");
+        assert_eq!(eligibility["code"], "PROJECT_FAILED", "{eligibility}");
+        assert!(
+            eligibility["reason"]
+                .as_str()
+                .unwrap()
+                .contains("目标帧数 19 小于 100"),
+            "{eligibility}"
+        );
+        let fine = request(
+            &core,
+            "frlg.eligibility",
+            json!({"packageDir": package, "entry": entry, "request": mewtwo(3000)}),
+        );
+        assert_eq!(fine, json!({"canRun": true, "reason": null}));
         let error = core
             .request(
                 "frlg.run",

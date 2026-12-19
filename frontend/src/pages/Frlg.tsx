@@ -98,6 +98,7 @@ export function FrlgPage() {
   const [starting, setStarting] = useState(false);
   const [runError, setRunError] = useState('');
   const [project, setProject] = useState('');
+  const [eligibility, setEligibility] = useState<{ key: string; reason: string | null } | null>(null);
   const revision = useRef(0);
   const packageCheck = useRef(0);
 
@@ -227,13 +228,27 @@ export function FrlgPage() {
 
   const running = script.status !== 'idle' && script.status !== 'error';
   const devicesReady = devices.easycon.status === 'connected' && devices.video.status === 'connected';
+  // 路线支持来自方案；所选脚本包对该方案的运行资格（如脚本自己的搜索下界）另行检查，与启动用同一判定。
+  const eligibilityKey = plan && pkg && !pkg.problem
+    ? JSON.stringify([plan.planId, packageDir.trim(), entry, applicableOptions(runOptions, plan.runSupport)]) : '';
+  useEffect(() => {
+    if (!eligibilityKey || !plan) return;
+    let active = true;
+    api().request('frlg.eligibility', {
+      packageDir: packageDir.trim(), entry, request, planId: plan.planId, options: applicableOptions(runOptions, plan.runSupport),
+    }).then((result) => { if (active) setEligibility({ key: eligibilityKey, reason: result.canRun ? null : result.reason }); })
+      .catch((error: unknown) => { if (active) setEligibility({ key: eligibilityKey, reason: errorText(error) }); });
+    return () => { active = false; };
+  }, [eligibilityKey]);
+  const packageReason = eligibility?.key === eligibilityKey ? eligibility.reason : null;
   const blocker = !plan ? '先搜索方案'
     : !plan.runSupport.canRun ? (plan.runSupport.reason ?? plan.route_support.summary)
       : !pkg || pkg.problem ? (pkg?.problem ?? '先填写并检查脚本包目录')
         : entry === 'formal' && !pkg.formal ? '脚本包缺少正式版入口'
           : entry === 'timeline' && !pkg.timeline ? '脚本包缺少时间轴版入口'
-            : !devicesReady ? '先连接视频源和伊机控'
-              : running ? '已有脚本在运行' : '';
+            : packageReason ? `所选脚本包不能运行此方案：${packageReason}`
+              : !devicesReady ? '先连接视频源和伊机控'
+                : running ? '已有脚本在运行' : '';
   const start = async () => {
     if (!plan || blocker) return;
     setStarting(true);
@@ -434,9 +449,10 @@ export function FrlgPage() {
             <Switch label="标签故障保护" hint="识图阶段超时或脚本报告失败时立即停止并归中，默认关闭。" checked={supervision} onChange={setSupervision} />
             <div className="row wrap">
               {!running && <button className="btn primary" data-testid="frlg-run" disabled={starting || !!blocker} title={blocker || undefined} onClick={start}>{starting ? <Spinner /> : <I.play s={13} />}生成并运行</button>}
-              {running && <button className="btn danger" onClick={stop}><I.stop s={12} />停止</button>}
+              {(running || starting) && <button className="btn danger" data-testid="frlg-stop" onClick={stop}><I.stop s={12} />停止</button>}
               {!running && blocker && <span className="dim">{blocker}</span>}
             </div>
+            {starting && !running && <div className="dim">正在生成工程，停止后不会启动。</div>}
             {running && <div className="dim">运行中{script.line ? `：第 ${script.line} 行` : ''}{script.file ? `（${script.file}）` : ''}。流程按毫秒定 Seed，只能停止不能暂停；日志里可看到脚本的阶段输出。</div>}
             {script.error && <div className="callout warn" role="alert">{script.error.file}:{script.error.line} {script.error.message}</div>}
             {runError && <div className="callout warn" role="alert">{runError}</div>}

@@ -23,7 +23,8 @@ use frlg_automation::{
     },
     precalibration::{Context, FrameScope, MARKER_PREFIX as PRECALIBRATION_PREFIX, Store},
     project::{
-        Entry, PlanSummary, RunOptions, configure_template, run_support, write_project_with,
+        Entry, PlanSummary, RunOptions, configure_template, configured_main, run_support,
+        write_project_with,
     },
     supervisor::StageSupervisor,
 };
@@ -65,6 +66,9 @@ pub(crate) struct FrlgState {
     plans: Mutex<PlanStore>,
     /// 串行化设置文件的读改写。
     settings: Mutex<()>,
+    /// 测试用：工程写好、交接之前调用一次，模拟准备期间的停止与换源。
+    #[cfg(test)]
+    pub(crate) prepared_hook: Mutex<Option<Box<dyn FnOnce(&CoreGateway) + Send>>>,
 }
 
 /// 搜索结果按编号保存，内容不再改变。运行时按编号取出并核对请求，避免把自动结果改写成
@@ -542,6 +546,15 @@ struct PackageCommand {
     package_dir: String,
 }
 
+/// 通过首键前检查的一次请求。
+struct Admission {
+    plan: frlg_rng::planner::PlanResult,
+    package: PathBuf,
+    report: PackageReport,
+    summary: PlanSummary,
+    options: RunOptions,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RunCommand {
@@ -728,6 +741,7 @@ impl CoreGateway {
                 }
                 Ok(Value::Null)
             }
+            "frlg.eligibility" => self.frlg_eligibility(decode(payload)?),
             "frlg.run" => self.frlg_run(decode(payload)?),
             _ => Err(Self::unknown(command)),
         }
@@ -834,8 +848,9 @@ impl CoreGateway {
         Ok(value)
     }
 
-    fn frlg_run(&self, command: RunCommand) -> Result<Value, GatewayError> {
-        // 首键前的全部检查：视频、脚本包兼容性、方案可启动。任一失败都不写盘、不占手柄。
+    /// 首键前的全部检查：脚本包兼容性、所选入口、方案可启动、所选脚本包能执行该方案。
+    /// `frlg.eligibility` 与 `frlg.run` 共用，任一失败都不写盘、不占手柄。
+    fn frlg_admission(&self, command: &RunCommand) -> Result<Admission, GatewayError> {
         let plan = match command.plan_id {
             Some(id) => self.frlg.plans.lock().unwrap().get(id, &command.request)?,
             None => search_best_plan(&command.request, &|| false).map_err(plan_error)?,
@@ -843,11 +858,9 @@ impl CoreGateway {
         check_seed_mode(&plan)?;
         let package = PathBuf::from(&command.package_dir);
         let report = check_package(&package);
-        if let Some(problem) = report.info.problem {
+        if let Some(problem) = report.info.problem.clone() {
             return Err(GatewayError::coded("PACKAGE_INVALID", problem));
         }
-        check_video(self.frames.as_ref(), self.frames.generation())
-            .map_err(|reason| GatewayError::coded("VIDEO_UNAVAILABLE", reason))?;
         let present = match command.entry {
             Entry::Formal => report.info.formal,
             Entry::Timeline => report.info.timeline,
@@ -866,6 +879,37 @@ impl CoreGateway {
         }
         // 界面隐藏的选项不参与生成（FR-11）。
         let options = command.options.applicable(&support);
+        // 所选脚本包对该方案的运行资格（如搜索下界）：按脚本包自己的写法生成一次入口，不写盘。
+        configured_main(&package, command.entry, &summary, &options, None)
+            .map_err(|reason| GatewayError::coded("PROJECT_FAILED", reason))?;
+        Ok(Admission {
+            plan,
+            package,
+            report,
+            summary,
+            options,
+        })
+    }
+
+    /// 方案在所选脚本包、入口和选项下能否运行。路线支持见 `frlg.plan` 的 `runSupport`。
+    fn frlg_eligibility(&self, command: RunCommand) -> Result<Value, GatewayError> {
+        Ok(match self.frlg_admission(&command) {
+            Ok(_) => json!({"canRun": true, "reason": null}),
+            Err(error) => {
+                let wire = serde_json::to_value(&error).unwrap_or_default();
+                json!({"canRun": false, "code": wire["code"], "reason": wire["message"]})
+            }
+        })
+    }
+
+    fn frlg_run(&self, command: RunCommand) -> Result<Value, GatewayError> {
+        let Admission {
+            plan,
+            package,
+            report,
+            summary,
+            options,
+        } = self.frlg_admission(&command)?;
         let plan_json = plan.to_json().map_err(plan_error)?;
         let precalibration = if options.update_precalibration {
             let context = Context::for_run(&summary, &options, command.entry)
@@ -880,6 +924,8 @@ impl CoreGateway {
         } else {
             None
         };
+        // 登记准备阶段：视频代、取消标志保留到交接，准备期间可停止（FR-16）。
+        let ticket = self.begin_frlg_run()?;
         let runs = self.frlg_dir().join("runs");
         let out = create_run_dir(&runs).map_err(GatewayError::from_error)?;
         let started = (|| {
@@ -895,28 +941,30 @@ impl CoreGateway {
                     .map(|(_, context, scope, loaded)| (context, scope, loaded.as_ref())),
             )
             .map_err(|reason| GatewayError::coded("PROJECT_FAILED", reason))?;
+            #[cfg(test)]
+            if let Some(hook) = self.frlg.prepared_hook.lock().unwrap().take() {
+                hook(self);
+            }
+            ticket.check()?;
             let bundle = load_bundle(&project.dir, "main.ecs").map_err(GatewayError::from_error)?;
             let program = compile_bundle(&bundle).map_err(GatewayError::from_error)?;
-            self.start_script_bundle(
-                bundle,
-                program,
-                Some(FrlgRunHooks {
-                    supervision: command.supervision,
-                    precalibration: precalibration.clone().map(|(store, context, scope, _)| {
-                        Precalibration {
-                            store,
-                            context,
-                            scope,
-                            // 与生成清单一致：只在工程注入了目标出闪证据时接受该证据。
-                            target_shiny: project.manifest["precalibration"]
-                                ["target_shiny_success"]["enabled"]
+            let hooks = FrlgRunHooks {
+                supervision: command.supervision,
+                precalibration: precalibration.clone().map(|(store, context, scope, _)| {
+                    Precalibration {
+                        store,
+                        context,
+                        scope,
+                        // 与生成清单一致：只在工程注入了目标出闪证据时接受该证据。
+                        target_shiny:
+                            project.manifest["precalibration"]["target_shiny_success"]["enabled"]
                                 .as_bool()
                                 .unwrap_or(false)
                                 .then_some(summary.species_id),
-                        }
-                    }),
+                    }
                 }),
-            )?;
+            };
+            self.start_script_bundle(bundle, program, Some((hooks, ticket)))?;
             Ok(project)
         })();
         let project = match started {
@@ -1239,8 +1287,9 @@ mod tests {
             fs::write(project.join("main.ecs"), text).unwrap();
             let bundle = load_bundle(&project, "main.ecs").unwrap();
             let program = compile_bundle(&bundle).unwrap();
+            let ticket = self.gateway.begin_frlg_run()?;
             self.gateway
-                .start_script_bundle(bundle, program, Some(hooks))
+                .start_script_bundle(bundle, program, Some((hooks, ticket)))
         }
 
         /// 等工作线程收尾完毕，返回最终运行态（正常结束为 idle，出错为 error）。
@@ -1749,6 +1798,162 @@ mod tests {
             );
             assert!(!trail.iter().any(|row| row == "预校准已更新。"), "{name}");
             assert!(!rig.dir.join("precalibration.json").exists(), "{name}");
+        }
+    }
+
+    /// 识图时阻塞在屏障上的网关：返回「已进入」接收端和「放行」发送端。
+    fn blocking_ocr_rig(
+        name: &str,
+    ) -> (
+        Rig,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new((seen_tx, go_rx));
+        let rig = Rig::with(name, Some(None), move |options| {
+            options.ocr = Some(std::sync::Arc::new(vision_ops::ocr::MockOcrEngine::new(
+                move |_, _| {
+                    let gate = gate.lock().unwrap();
+                    let _ = gate.0.send(());
+                    let _ = gate.1.recv();
+                    Ok(("GOLBAT".into(), 1.0))
+                },
+            )));
+        });
+        (rig, seen_rx, go_tx)
+    }
+
+    /// FR-15：宿主紧停（与 Esc 同一入口 `emergency_stop`）取消发起时的火红叶绿运行：
+    /// 阻塞识图后不再发 B、不保存命中；准备中的请求不再启动；运行中的下一键不再发出。
+    /// 旧会话的停止不影响随后的新运行。
+    #[test]
+    fn emergency_stop_cancels_the_frlg_run_it_finds() {
+        // 阻塞识图：放行后 B 与命中标记都不生效。
+        let (rig, seen, go) = blocking_ocr_rig("esc-ocr");
+        let (precal, _) = precalibration_hooks(&rig, false);
+        rig.start(
+            &format!("$n = OCR(310, 141, 360, 53, \"frlg_battle\")\nB 30\nPRINT {HIT}\nRETURN\n"),
+            precal,
+        )
+        .unwrap();
+        seen.recv_timeout(Duration::from_secs(10)).unwrap();
+        rig.gateway.emergency_stop();
+        go.send(()).unwrap();
+        rig.wait_idle();
+        assert_eq!(rig.presses(), 0, "{:?}", rig.trail());
+        assert!(!rig.dir.join("precalibration.json").exists());
+        // 同一网关上的下一次运行不受旧停止影响。
+        let _ = go.send(());
+        rig.start("A 30\nWAIT 30\n", hooks(false)).unwrap();
+        rig.wait_idle();
+        assert_eq!(rig.presses(), 1);
+
+        // 准备中：紧停之后交接被拒绝，零按键；准备登记撤销后可以重新开始。
+        let rig = Rig::new("esc-prepare", Some(None));
+        let ticket = rig.gateway.begin_frlg_run().unwrap();
+        rig.gateway.emergency_stop();
+        let project = rig.dir.join("prepared");
+        fs::create_dir_all(project.join("lib")).unwrap();
+        fs::write(project.join("main.ecs"), "A 30\n").unwrap();
+        let bundle = load_bundle(&project, "main.ecs").unwrap();
+        let program = compile_bundle(&bundle).unwrap();
+        let error = rig
+            .gateway
+            .start_script_bundle(bundle, program, Some((hooks(false), ticket)))
+            .unwrap_err();
+        assert_eq!(serde_json::to_value(&error).unwrap()["code"], "STOPPED");
+        assert_eq!(rig.presses(), 0);
+        rig.start("A 30\nWAIT 30\n", hooks(false)).unwrap();
+        rig.wait_idle();
+        assert_eq!(rig.presses(), 1);
+
+        // 运行中：第一键之后紧停，第二键不再发出。
+        let rig = Rig::new("esc-run", Some(None));
+        rig.start("A 30\nWAIT 600\nB 30\n", hooks(false)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while rig.presses() == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        rig.gateway.emergency_stop();
+        rig.wait_idle();
+        assert_eq!(rig.presses(), 1, "{:?}", rig.trail());
+    }
+
+    /// FR-16：工程已写好、`frlg.run` 尚未返回时停止或换源：零按键、回收未启动的工程目录，
+    /// 之后的新请求仍可启动。需要用户安装的 2.0 脚本包。
+    #[test]
+    fn stop_or_new_video_during_preparation_never_starts_the_run() {
+        let Some(package) = std::env::var_os("FRLG_SCRIPT_PACKAGE") else {
+            eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过准备阶段停止");
+            return;
+        };
+        let run = |rig: &Rig| {
+            rig.gateway.request(
+                "frlg.run",
+                json!({
+                    "packageDir": package.to_string_lossy(),
+                    "entry": "formal",
+                    "request": {
+                        "game": "fr_nx", "sid": 38448, "method": "All Wild Methods",
+                        "category": "Grass", "location": "Cerulean Cave 1F", "pokemon": "Golbat",
+                        "minAdvances": 3000, "directMode": true, "directSeed": "7422",
+                        "directAdvances": 25296,
+                    },
+                    "options": {},
+                }),
+            )
+        };
+        let projects = |rig: &Rig| {
+            fs::read_dir(rig.dir.join("frlg").join("runs"))
+                .map(|entries| entries.count())
+                .unwrap_or(0)
+        };
+        for (command, code) in [
+            ("scripts.stop", "STOPPED"),
+            ("devices.reconnectVideo", "VIDEO_UNAVAILABLE"),
+        ] {
+            let rig = Rig::new("prepare", Some(None));
+            let observed = std::sync::Arc::new(std::sync::Mutex::new(false));
+            let seen = observed.clone();
+            *rig.gateway.frlg.prepared_hook.lock().unwrap() =
+                Some(Box::new(move |gateway: &CoreGateway| {
+                    // 工程已写好：停止或换源都要得到成功响应。
+                    let payload = if command == "devices.reconnectVideo" {
+                        json!({"api": "auto", "device": crate::SYNTHETIC_VIDEO_ID})
+                    } else {
+                        json!({})
+                    };
+                    gateway.request(command, payload).unwrap();
+                    *seen.lock().unwrap() = true;
+                }));
+            let error = run(&rig).unwrap_err();
+            assert!(*observed.lock().unwrap(), "{command}");
+            assert_eq!(
+                serde_json::to_value(&error).unwrap()["code"],
+                code,
+                "{command}"
+            );
+            assert_eq!(rig.presses(), 0, "{command}: {:?}", rig.trail());
+            assert_eq!(projects(&rig), 0, "{command}：未启动的工程应回收");
+            assert!(!rig.gateway.script_active());
+            // 换源后等新一代出画面，再发起新请求。
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while rig
+                .gateway
+                .frames
+                .latest_meta(rig.gateway.frames.generation())
+                .is_err()
+            {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            run(&rig).unwrap();
+            assert_eq!(projects(&rig), 1, "{command}");
+            rig.gateway.request("scripts.stop", json!({})).unwrap();
+            rig.wait_idle();
         }
     }
 }

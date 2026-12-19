@@ -843,7 +843,9 @@ export interface Commands {
   /** 新的搜索开始时取消旧的；`frlg.cancelPlan` 取消正在进行的搜索。 */
   'frlg.plan': { req: { request: FrlgPlanRequest }; res: FrlgPlan };
   'frlg.cancelPlan': { req: {}; res: null };
-  /** 生成工程并在脚本槽运行，运行态与停止沿用 `script.state` 和 `scripts.stop`。 */
+  /** 方案在所选脚本包、入口和选项下能否运行（与 `frlg.run` 首键前检查相同，不写盘）。路线支持见 `FrlgPlan.runSupport`。 */
+  'frlg.eligibility': { req: { packageDir: string; entry: FrlgEntry; request: FrlgPlanRequest; planId?: number; options: FrlgRunOptions }; res: { canRun: boolean; code?: string; reason: string | null } };
+  /** 生成工程并在脚本槽运行，运行态与停止沿用 `script.state` 和 `scripts.stop`；准备期间 `scripts.stop` 也会取消本次运行，返回 `STOPPED`。 */
   /** `planId` 为 `frlg.plan` 的方案编号，运行沿用该方案；请求须与搜索时相同，否则返回 `PLAN_STALE`。 */
   'frlg.run': { req: { packageDir: string; entry: FrlgEntry; request: FrlgPlanRequest; planId?: number; options: FrlgRunOptions; supervision: boolean }; res: { project: string; plan: unknown; seedMode: number } };
 }
