@@ -183,6 +183,24 @@ Adv 轴按开始等待、触发、目标三处读数定位。若两段都非空�
 
 Tauri 将编辑写入 `<数据目录>/script-overrides/ImgLabel/`。删除或改名内置标签会在覆盖层记录 `.IL.deleted` 标记。已经启动的脚本使用其打包快照，后续运行读取更新后的标签。
 
+## 5e. 火红叶绿一键乱数（`frlg.*`）
+
+火红叶绿页搜方案，再用玩家安装的原版 2.0 ECS 脚本包生成工程，在脚本槽运行。逐字段的校验与检查步骤见[网关说明](../crates/bdsp_core_gateway/README.md#火红叶绿)，类型见 `types.ts` 的 `Frlg*`。
+
+| 请求 | 约定 |
+| --- | --- |
+| `frlg.options {}` | 版本、性格、闪光筛选、各物种特性与中文名、定点与野生目标、需要捕捉准备的定点目标 |
+| `frlg.settings {}` / `frlg.saveSettings { settings }` | 读写 `frlg/settings.json`。保存只改出现的字段，`request`、`options` 按子字段合并后整体校验。界面提交的未知字段拒绝；原件有误返回 `CONFIG_INVALID`，请求有误返回 `INVALID_PAYLOAD`，原件都不变。前端按调用顺序逐个保存，保存的是玩家完整的运行选项（不裁剪当前方案隐藏的项） |
+| `frlg.package { packageDir }` | 检查脚本包并按本应用的补丁在内存里生成、编译样例工程，返回 `FrlgPackageInfo`；不可用时 `problem` 给出原因，未登记的脚本指纹只给 `warnings` |
+| `frlg.plan { request }` / `frlg.cancelPlan {}` | 返回原版结构的方案，另附 `planId`、`seedMode` 与 `runSupport`。新的搜索会取消旧的。错误码 `INVALID_REQUEST`、`INVALID_PAYLOAD`、`SEED_MODE_UNSUPPORTED`、`NO_MATCHING_TARGET`、`NO_REACHABLE_PLAN`、`WORK_LIMIT`、`CANCELLED` |
+| `frlg.eligibility { packageDir, entry, request, planId?, options }` | 与 `frlg.run` 首键前相同的判定，不写盘：`{ canRun, code?, reason }`。返回之前前端不放行启动 |
+| `frlg.run { …同上, supervision }` | 生成工程并在脚本槽运行，返回 `{ project, plan, seedMode }`。带 `planId` 时沿用该方案（请求不同 `PLAN_STALE`，编号失效 `PLAN_EXPIRED`）；不带时只接受 `directMode`。其他错误码：`PACKAGE_INVALID`、`ROUTE_UNSUPPORTED`、`PRECALIBRATION_INVALID`、`PROJECT_FAILED`、`VIDEO_UNAVAILABLE`、`CONTROLLER_LOST`、`SCRIPT_BUSY`、`STOPPED` |
+
+- **准备期**：请求受理到交给工作线程之间，`app.activity` 有一项 `{ kind: 'script', stage: 'preparing', label: '火红叶绿准备中', cancellable: true }`，控制器显示被编辑器占用。前端在这段时间和本窗口刚发出 `frlg.run` 时锁住游戏切换。`scripts.stop`、宿主紧停、伊机控断开或换代、关窗排空都会取消本次运行，不写串口。
+- **运行态**：与编辑器脚本共用 `script.state` 和 `scripts.stop`，但不能暂停：`canPause` 为 `false`，`scripts.pause` 返回 `NOT_PAUSABLE`。视频须为当前代的 1920×1080 画面，断开、换源或改分辨率时停止。阶段故障与视频问题以 `status: 'error'` 收尾，错误码 `FRLG_STAGE_FAULT` 或视频原因。
+- **日志**：运行中的阶段输出、预校准结果与视频停止原因使用日志来源 `frlg`（界面显示「火叶」），`logs.query` 的 `sources` 可按它筛选。
+- 玩家存档（`saves.*`）与眼睛识别只属于珍钻复刻，火红叶绿页不显示，切到火红叶绿时关闭存档窗。
+
 ## 6. 其余后端能力说明
 
 现有资料里没有下面这些数据，但新界面需要它们：

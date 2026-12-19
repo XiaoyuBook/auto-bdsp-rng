@@ -50,7 +50,7 @@
 ## 12-19 落地情况
 
 - `frlg_automation`：用户参数、进阶参数、模板改写、工程目录、脚本包加载、阶段监督、预校准，见[模块说明](../../crates/frlg_automation/README.md)。
-- 网关：`frlg.options`、`frlg.settings`、`frlg.saveSettings`、`frlg.package`、`frlg.plan`、`frlg.cancelPlan`、`frlg.eligibility`、`frlg.run`，见[网关说明](../../crates/bdsp_core_gateway/README.md#火红叶绿)。运行在脚本槽，暂停、停止和日志与编辑器脚本相同；字节码按每次 512 条调度，等待仍立即返回。
+- 网关：`frlg.options`、`frlg.settings`、`frlg.saveSettings`、`frlg.package`、`frlg.plan`、`frlg.cancelPlan`、`frlg.eligibility`、`frlg.run`，见[网关说明](../../crates/bdsp_core_gateway/README.md#火红叶绿)。运行在脚本槽，停止、运行态和日志与编辑器脚本相同，但按毫秒定 Seed，不能暂停（`scripts.pause` 返回 `NOT_PAUSABLE`）；字节码按每次 512 条调度，等待仍立即返回。
 - 界面：游戏切换器开放火红·叶绿，导航只有一键乱数和共用的脚本页。
 - 未接入：孵蛋流程、TID/SID 流程、日版御三家临时模式 10、归档版 V2 校准与 BINGO 版本 2；原版故障保护的截图与采集停帧检测。
 - 运行风险：解释器速度与伊机控不同，纯计算段的耗时没有实测；原版用 Tesseract 读 `frlg_battle`、`FRLG_EN_ALL`，这里用应用的 PP-OCR，脚本的完全匹配可能因空格或标点落空，此时回退到原版自带的标签识别。

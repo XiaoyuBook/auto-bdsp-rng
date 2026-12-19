@@ -1,6 +1,6 @@
 # 火红叶绿 RNG 纯计算库
 
-本库是火红／叶绿（第三世代，Switch 移植版）接入的第一块：只做确定性的随机数计算，无工作区路径依赖，也不含设备、脚本或界面概念。网关、配置与自动流程尚未接入，后续模块见[接入计划](../../docs/records/FRLG_INTEGRATION_PLAN.md)。
+本库只做火红／叶绿（第三世代，Switch 移植版）确定性的随机数计算与方案搜索，无工作区路径依赖，也不含设备、脚本或界面概念。方案由[运行工程库](../frlg_automation/README.md)生成 2.0 工程，网关的 `frlg.*` 命令见[网关说明](../bdsp_core_gateway/README.md#火红叶绿)，接入过程见[接入记录](../../docs/records/FRLG_INTEGRATION_PLAN.md)。
 
 ```powershell
 Set-Location crates
@@ -26,7 +26,7 @@ cargo clippy -p frlg_rng --all-targets --all-features -- -D warnings
 
 ## 来源与许可
 
-- 算法移植自 [Ten Lines](https://github.com/lincoln-lm/ten-lines)（GPL-3.0）的 Python 版本，取自 [frlg-auto-rng](https://github.com/axechaso/frlg-auto-rng/tree/c99cba4e3e8bd8b54cd2e3e18cc60402a10f9a72/rng) 的 `rng/` 目录，以及 [auto-poke-rng-archive](https://github.com/XiaoyuBook/auto-poke-rng-archive/tree/8bf1096139337c0c22f8225f33e451c9cd1f8b53/runtime/python/frlg_planner) 中冻结的同源实现。IV 反推规则同 PokéFinder 的 `LCRNGReverse`（GPL-3.0）。本仓库同为 GPL-3.0-or-later，未引入新的许可类别。`frlg-auto-rng` 中 `rng/` 以外的代码许可未写明，本库没有使用。
+- 算法移植自 [Ten Lines](https://github.com/lincoln-lm/ten-lines)（GPL-3.0）的 Python 版本，取自 [frlg-auto-rng](https://github.com/axechaso/frlg-auto-rng/tree/c99cba4e3e8bd8b54cd2e3e18cc60402a10f9a72/rng) 的 `rng/` 目录，以及 [auto-poke-rng-archive](https://github.com/XiaoyuBook/auto-poke-rng-archive/tree/8bf1096139337c0c22f8225f33e451c9cd1f8b53/runtime/python/frlg_planner) 中冻结的同源实现。IV 反推规则同 PokéFinder 的 `LCRNGReverse`（GPL-3.0）。本仓库同为 GPL-3.0-or-later，未引入新的许可类别。`frlg-auto-rng` 的 `rng/` 以外没有单独的许可文件；本库除下一条列出的 `assets/` 两份文本数据外，没有使用 `rng/` 以外的代码，这两份数据的复用依据见接入计划，书面许可仍待上游确认。
 - `resources/data/` 的个体数据、名称和遭遇表取自 frlg-auto-rng `rng/resources/`（Ten Lines，GPL-3.0），`game_text.json` 取自其 `assets/`，`ability_en_to_zh.json` 是其 `assets/game_text.py` 中 `ABILITY_EN_TO_ZH` 的 JSON 形式（复用依据见接入计划）。
 - `resources/` 下四份启动 Seed 表与两个参考仓库中的文件逐字节相同：
 

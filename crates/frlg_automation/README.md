@@ -5,7 +5,7 @@
 ```powershell
 Set-Location crates
 cargo test -p frlg_automation
-$env:FRLG_SCRIPT_PACKAGE = 'D:\auto-poke-rng-scripts\bundles\frlg-automation\files'
+$env:FRLG_SCRIPT_PACKAGE = '<auto-poke-rng-scripts 检出目录>\bundles\frlg-automation\files'
 cargo test -p frlg_automation --test package_reference
 ```
 

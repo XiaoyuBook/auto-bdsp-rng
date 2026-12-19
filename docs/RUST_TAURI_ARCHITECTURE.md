@@ -80,6 +80,11 @@ flowchart TD
         RNG["bdsp_rng (Xorshift / Xoroshiro / 眨眼时序还原 / 静态生成 / IV 反推 / Delay 算法)"]
     end
 
+    subgraph FRLG_Domain["火红叶绿专属领域 Crates (仅含 FRLG 规则)"]
+        FRNG["frlg_rng (第三世代 LCRNG / 初始 Seed 表 / 自动方案搜索)"]
+        FAUTO["frlg_automation (原版 2.0 脚本包检查 / 工程生成与补丁 / 预校准 / 阶段监督)"]
+    end
+
     subgraph Generic_Base["跨游戏通用基础 Crates (零 BDSP 概念，可直接复用于火红叶绿/绿宝石)"]
         ARB["arbiter (四维并发槽位 / Readiness 预检门禁 / DrainGate 安全停机排空)"]
         ECS["ecs_runtime (全语法统一 .ecs 编译与可暂停/热改解释器 + 录制器)"]
@@ -110,6 +115,11 @@ flowchart TD
     GW --> CTRL
     GW --> TBL
     GW --> NTF
+    GW --> FAUTO
+    GW --> FRNG
+
+    FAUTO --> FRNG
+    FAUTO --> ASSET
 
     AUTO --> ACT
     AUTO --> RNG
@@ -154,6 +164,8 @@ flowchart TD
 | **14** | `bdsp_ledger` | L3 同源事实账本 | BDSP 专属 | 纯内存会话级实时进度/历史轮次、`StopReport` 结构化对比证据与现场锁帧快照的唯一事实源 |
 | **15** | `notifier` | L3 旁路异步通知 | **跨游戏通用** | 接收终态通知事件，QQ 官方机器人 WSS 绑定与 HTTPS 带图推送，系统 Toast 与凭据加解密经窄 Trait 由宿主注入 |
 | **16** | `bdsp_core_gateway` | L4 无状态门面 | BDSP 专属 | 聚合各模块水位线 `State Slices`、桥接 `bdsp_ledger -> notifier` 终态事件、`specta` 自动生成前端 TS 契约 |
+| **17** | `frlg_rng` | L0 纯数学计算 | 火红叶绿专属 | 第三世代 LCRNG、Switch 移植版初始 Seed 表与自动方案搜索（对齐原版 frlg-auto-rng 的请求与输出结构），无 IO |
+| **18** | `frlg_automation` | L3 工程生成 | 火红叶绿专属 | 检查用户安装的原版 2.0 ECS 脚本包，按方案写入参数和本应用补丁生成工程，预校准记录与阶段监督；只依赖 `frlg_rng` 与 `ecs_assets`，编译与运行由网关经 `ecs_runtime` 完成 |
 | **T1** | `core_scenarios` | 顶层集成测试 | 测试套件 | 中间层零 Mock 的端到端固定业务剧本回放与全挂起点（Await-Point）故障/取消注入测试套件 |
 
 ---
