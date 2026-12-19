@@ -41,6 +41,11 @@
 - 工作区成员从 15 个增为 16 个；`check-rust-architecture.ps1` 把 `frlg_rng` 列为领域 crate，并把 `frlg`、`ten lines` 加入通用底座禁用词；`test-affected.ps1` 让它只测自身。
 - 网关、前端和 `core_scenarios` 都还没有引用它，所以现有 BDSP 行为不受影响。
 
+## 已定决定
+
+- 12-19：校准先移植原版控制器（每圈 TV 按 314 ADV），跑通后再加归档版的抗波动 V2（313 ADV，policy 3）。V2 目前只有日志回放验证，没有实机成功率证据。
+- 归档版相对原版的其余改动（候选细分、非目标闪光开关、BINGO 版本 2、按地点限定 OCR 名称、Switch 2 Blackout R 提前按键）逐项评估后再决定是否带入；原版 10-01 之后新增的 TID/SID、EonTimer 计时和 2.0 脚本直接以 frlg-auto-rng 为准。
+
 ## 风险与待定
 
 - `frlg-auto-rng` 除 `rng/` 外的复用依据是用户作为协作者的确认，而不是许可文件。复用的脚本、界面逻辑在提交说明和模块 README 中写明来源；若原作者日后补上许可文件，以该文件为准。
