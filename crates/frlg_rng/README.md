@@ -18,6 +18,7 @@ cargo clippy -p frlg_rng --all-targets --all-features -- -D warnings
 - `search`：`search_static`、`search_wild`、`search_roamer` 与参考的 `tenlines.py` 一一对应，候选顺序、筛选和错误一致。旧版游走 Bug 只允许 Method 1 且必须带闪光筛选，否则返回 `SearchError`。取消回调在每个 IV 组合前检查。
 - `seed_table`：解析 Switch 启动 Seed 表（`.bin`），NX 格式的时间偏移为 5737，去掉相邻重复和无效项。`SeedTable::bundled` 内置英文、日文两种语言的火红和叶绿表，`nx2` 与 `nx` 共用同一表。
 - `initial_seed`：`frlg_seeds` 按目标状态找可达的启动 Seed 路线，含按键保持偏移和按键模式筛选。取消时返回 `InitialSeedError::Cancelled`，不像参考实现那样返回已得到的部分结果。
+- `seed_mode`：启动设置与 2.0 脚本 `$Seed模式` 0–9 的换算；`initial_seed_results` 把路线换算成总帧数和 `时:分:秒.毫秒`（Switch 2 提前 750 毫秒）；`select_seed_mode` 为指定初始 Seed 选启动等待最短的可达模式，日文版只查模式 0。错误文字与参考实现相同。
 
 ## 来源与许可
 
@@ -35,5 +36,5 @@ cargo clippy -p frlg_rng --all-targets --all-features -- -D warnings
 
 `tests/compute_reference.rs` 把结果按参考实现的 JSON 格式序列化后比较 SHA-256，不留浮点容差。
 
-- `fixtures/frlg-compute-reference.json` 来自 auto-poke-rng-archive 的同名夹具（最初由 frlg-auto-rng 提交 `5a5383ff2260` 生成），本库核对其中 243 项：IV 反推、定点、野生、旧版游走、游走、觉醒力量、初始 Seed 索引和 IV 档位计数。其余 224 项属于路线选优，待 planner 层移植后再核对。`fixtures/iv-samples-731.json` 是生成该夹具时用的 512 组随机 IV。
+- `fixtures/frlg-compute-reference.json` 来自 auto-poke-rng-archive 的同名夹具（最初由 frlg-auto-rng 提交 `5a5383ff2260` 生成），467 项全部核对：IV 反推、定点、野生、旧版游走、游走、觉醒力量、初始 Seed 索引、IV 档位计数、路线时间显示和指定 Seed 的模式选择。`fixtures/iv-samples-731.json` 是生成该夹具时用的 512 组随机 IV。
 - `fixtures/initial-seed-routes-reference.json` 用 auto-poke-rng-archive 冻结的 Python `frlg_seeds` 生成，覆盖 4 张表 × 2 种格式，每张表 180 组目标、偏移、数量与按键筛选组合，再加最少跳步边界，共 1,464 项。

@@ -4,7 +4,7 @@
 //!   Ten Lines Python 搜索结果摘要（结果数与按键排序 JSON 的 SHA-256，保留列表顺序），
 //!   复制自 auto-poke-rng-archive 的 `tests/fixtures/`，用例构造见其 `tests/frlg-compute-cases.py`。
 //!   本测试覆盖其中的反推、定点、野生、游走、觉醒力量、初始 Seed 距离表和个体值分层；
-//!   依赖规划层显示格式的 `initial/*`、`exact-seed/*` 留给规划模块。
+//!   `initial/*`、`exact-seed/*` 由 `seed_modes_match_planner_reference` 核对。
 //! - `fixtures/iv-samples-731.json`：上述用例用 `random.Random(731)` 抽取的 512 组个体值。
 //! - `fixtures/initial-seed-routes-reference.json`：auto-poke-rng-archive `runtime/python/frlg_planner`
 //!   中 `tenlines.frlg_seeds` 对四份内置 Seed 表的输出摘要。
@@ -20,6 +20,7 @@ use frlg_rng::{
     pokemon::{EncounterType, hidden_power},
     reverse::recover_iv_seeds,
     search::{IvRange, search_roamer, search_static, search_wild},
+    seed_mode::{GameSettings, initial_seed_results, seed_mode_settings, select_seed_mode},
     seed_table::SeedTable,
 };
 use serde_json::{Value, json};
@@ -36,7 +37,7 @@ fn canonical(value: &Value, out: &mut String) {
                 if i > 0 {
                     out.push(',');
                 }
-                out.push_str(&serde_json::to_string(key).unwrap());
+                python_string(key, out);
                 out.push(':');
                 canonical(&map[*key], out);
             }
@@ -52,8 +53,33 @@ fn canonical(value: &Value, out: &mut String) {
             }
             out.push(']');
         }
+        Value::String(text) => python_string(text, out),
         other => out.push_str(&other.to_string()),
     }
+}
+
+/// Python `json.dumps` 默认 `ensure_ascii=True` 的字符串转义。
+fn python_string(text: &str, out: &mut String) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            ' '..='~' => out.push(ch),
+            _ => {
+                let mut units = [0u16; 2];
+                for unit in ch.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+        }
+    }
+    out.push('"');
 }
 
 fn digest(value: &Value) -> String {
@@ -412,4 +438,89 @@ fn cancellation_stops_before_any_result() {
         |_| panic!("取消后不应产生结果"),
     );
     assert_eq!(error, Err(frlg_rng::SearchError::Cancelled));
+}
+
+fn settings_json(settings: &GameSettings) -> Value {
+    json!({
+        "sound": settings.sound, "button_mode": settings.button_mode,
+        "seed_button": settings.seed_button, "extra_button": settings.extra_button,
+    })
+}
+
+fn python_value_error(message: String) -> Value {
+    json!({ "error": "ValueError", "message": message })
+}
+
+/// `initial/*` 与 `exact-seed/*`：路线的时间显示和指定 Seed 的模式选择。
+#[test]
+fn seed_modes_match_planner_reference() {
+    let mut reference = Reference::load("frlg-compute-reference.json");
+    let games = [
+        "fr_nx",
+        "lg_nx",
+        "fr_nx2",
+        "lg_nx2",
+        "fr_jpn_nx",
+        "lg_jpn_nx",
+        "fr_jpn_nx2",
+        "lg_jpn_nx2",
+    ];
+    let modes: [Option<u8>; 4] = [None, Some(0), Some(4), Some(6)];
+    let mode_name = |mode: Option<u8>| mode.map_or("None".to_owned(), |m| m.to_string());
+    for game in games {
+        for offset in [0_i64, 37, -8192] {
+            for mode in modes {
+                let settings = mode.map(|m| seed_mode_settings(m).unwrap());
+                let value = match initial_seed_results(
+                    game,
+                    0x9559_4272,
+                    8,
+                    offset,
+                    settings.as_ref(),
+                    NEVER,
+                )
+                .expect("内置表")
+                {
+                    Ok(results) => Value::Array(
+                        results
+                            .iter()
+                            .map(|r| {
+                                json!({
+                                    "seed": r.seed, "advances": r.advances,
+                                    "total_frames": r.total_frames, "total_time": r.total_time,
+                                    "seed_time": r.seed_time, "settings": settings_json(&r.settings),
+                                })
+                            })
+                            .collect(),
+                    ),
+                    Err(InitialSeedError::NoReachableSeed { game }) => python_value_error(format!(
+                        "No reachable initial seed for game/settings: {game}"
+                    )),
+                    Err(error) => panic!("{error}"),
+                };
+                reference.check(
+                    &format!("initial/{game}/{offset}/{}", mode_name(mode)),
+                    value,
+                );
+            }
+        }
+        for seed in [0x0000_u16, 0x7422, 0xBFBD, 0xFFFF] {
+            for mode in modes {
+                let value = match select_seed_mode(game, seed, mode) {
+                    Ok(selection) => json!({
+                        "seed": selection.seed, "seed_mode": selection.seed_mode,
+                        "seed_time": selection.seed_time,
+                        "settings": settings_json(&selection.settings),
+                        "reachable_mode_count": selection.reachable_mode_count,
+                    }),
+                    Err(error) => python_value_error(error.to_string()),
+                };
+                reference.check(
+                    &format!("exact-seed/{game}/{seed:04X}/{}", mode_name(mode)),
+                    value,
+                );
+            }
+        }
+    }
+    reference.finish(8 * (12 + 16));
 }

@@ -26,8 +26,8 @@
 
 | 阶段 | 模块 | 内容 | 对拍依据 |
 | --- | --- | --- | --- |
-| 1（本次） | `frlg_rng` | LCRNG、IV 反推、定点／野生／游走搜索、启动 Seed 表、初始 Seed 路线 | 243 项计算夹具、1,464 项路线夹具，已全部一致 |
-| 2 | `frlg_rng` 的 planner 部分或独立 `frlg_planner` | 目标档位完整搜索、平手排序、Seed 模式选择、路线选优、`planner-data.json` 与野生表 | 夹具中其余 224 项、auto-poke-rng-archive 的大嘴蝠与御三家 planner 用例 |
+| 1（已完成） | `frlg_rng` | LCRNG、IV 反推、定点／野生／游走搜索、启动 Seed 表、初始 Seed 路线、Seed 模式换算与指定 Seed 选模式 | 计算夹具 467 项、路线夹具 1,464 项，已全部一致 |
+| 2 | `frlg_rng` 的 planner 部分或独立 `frlg_planner` | 目标档位完整搜索、平手排序、路线选优、按能力值算 IV、`planner-data.json` 与野生表 | auto-poke-rng-archive 的大嘴蝠与御三家 planner 用例 |
 | 3 | `frlg_config_store` | 存档（ROM 语言、Switch 机型、TID/SID）、运行设置、预校准记录 | auto-poke-rng-archive 的 104 项预校准存储用例 |
 | 4 | `frlg_actions` | 战斗文字 OCR 与名称匹配、能力页读数、闪光判定；FRLG 不需要判眼 | 名称会话 25,997 项；视觉部分复用 `vision_ops` |
 | 5 | `frlg_automation` | 生成 ECS 工程、计算类 EXTERN、主反查与细分、投票、BINGO、孵蛋反查、Seed／帧校准 | auto-poke-rng-archive 冻结的 26 个完整入口回放和各 EXTERN 差分 |

@@ -59,7 +59,7 @@ pub fn closest_initial_seed_index(target_seed: u32) -> usize {
 }
 
 /// 启动时按住某按键对初始 Seed 的固定偏移：`(按键模式, 按住按键名, 偏移)`。
-fn held_button_offsets(game: &str) -> &'static [(&'static str, &'static str, i32)] {
+pub(crate) fn held_button_offsets(game: &str) -> &'static [(&'static str, &'static str, i32)] {
     const ENG_GBA: &[(&str, &str, i32)] = &[
         ("a", "startup_select", -1),
         ("a", "startup_a", -8),
