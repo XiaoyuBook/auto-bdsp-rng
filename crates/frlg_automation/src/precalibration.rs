@@ -673,6 +673,12 @@ impl Store {
         {
             return Err("目标出闪预校准标记与本次配置目标或保存范围不一致，未更新记录".into());
         }
+        // FR-39：普通 V=2 命中也须与生成时的帧开关一致；否则帧修正会写进不该保存帧值的上下文。
+        if marker.version == SCHEMA_VERSION
+            && marker.frame_enabled != i64::from(context.frame_enabled())
+        {
+            return Err("预校准成功标记的帧开关与本次生成上下文不一致，未更新记录".into());
+        }
         if marker.scope.is_some_and(|marked| marked != *scope) {
             return Err("预校准成功标记的帧作用域与生成清单不一致，未更新记录".into());
         }
@@ -1087,7 +1093,9 @@ pub fn apply_runtime_text(
         return Err("生成脚本已经包含预校准运行时覆盖，拒绝重复注入".into());
     }
     let ns2 = Regex::new(r"(?m)^(\$Seed预校准索引_NS2\s*=\s*[^\r\n]*)$").expect("正则有效");
-    let Some(found) = ns2.find(&text) else {
+    // FR-39：只在唯一的一处插入，重复字段说明模板不是已审计的版本。
+    let mut found = ns2.find_iter(&text);
+    let (Some(found), None) = (found.next(), found.next()) else {
         return Err("2.0 模板缺少唯一的 NS2 Seed 预校准字段".into());
     };
     let globals = format!(
@@ -1313,6 +1321,50 @@ mod tests {
         ] {
             assert!(parse_marker(&bad).is_none(), "{bad}");
         }
+    }
+
+    /// FR-39：普通 V=2 命中也核对帧开关。正式版定点不保存帧值，标记却称帧已启用时拒绝；
+    /// 属性：四种入口与路线组合下，只有标记的帧开关与上下文一致才更新。
+    #[test]
+    fn plain_v2_markers_must_match_the_frame_switch() {
+        let dir = temp("frame-switch");
+        let store = Store::new(dir.join("precalibration.json"));
+        for (entry, kind, word) in [
+            (Entry::Formal, Kind::Static, "FORMAL|KIND=STATIC"),
+            (Entry::Formal, Kind::Wild, "FORMAL|KIND=WILD"),
+            (Entry::Timeline, Kind::Static, "TIMELINE|KIND=STATIC"),
+            (Entry::Timeline, Kind::Wild, "TIMELINE|KIND=WILD"),
+        ] {
+            let context = Context {
+                entry,
+                kind,
+                ..context()
+            };
+            for flag in [0, 1] {
+                let marker = format!(
+                    "PRECALIBRATION_UPDATE|V=2|GAME=FR|NX=1|MODE=0|STARTUP=0|ENTRY={word}|PARITY=1|GIFT=0|SEED_INDEX=-3|FRAME_PRE=12|FRAME_ENABLED={flag}"
+                );
+                let _ = fs::remove_file(dir.join("precalibration.json"));
+                let result = store.update_from_output(&context, &MENU, None, &marker);
+                let matches = flag == i64::from(context.frame_enabled());
+                assert_eq!(
+                    result.is_ok(),
+                    matches,
+                    "{entry:?} {kind:?} {flag}: {result:?}"
+                );
+                if !matches {
+                    assert!(!dir.join("precalibration.json").exists());
+                }
+            }
+        }
+    }
+
+    /// FR-39：NS2 Seed 预校准字段必须唯一，重复时不猜插入位置。
+    #[test]
+    fn duplicate_ns2_fields_are_rejected() {
+        let text = "$Seed预校准索引_NS1 = 0\n$Seed预校准索引_NS2 = 0\n$Seed预校准索引_NS2 = 0\n";
+        let error = apply_runtime_text(text, &context(), &MENU, None).unwrap_err();
+        assert!(error.contains("NS2"), "{error}");
     }
 
     /// FR-05：Seed 按上下文共享，帧值按奇偶方案与神秘礼物分开；方案 0 写的帧不会被方案 1 读到。

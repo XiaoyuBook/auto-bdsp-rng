@@ -137,6 +137,7 @@ impl FrlgRunHooks {
             supervisor: StageSupervisor::new(self.supervision),
             precalibration: self.precalibration.clone(),
             marker: None,
+            marker_conflict: false,
             first: None,
         }
     }
@@ -147,6 +148,8 @@ pub(crate) struct FrlgSession {
     supervisor: StageSupervisor,
     precalibration: Option<Precalibration>,
     marker: Option<String>,
+    /// 运行中出现过与首条不同的完整命中标记。
+    marker_conflict: bool,
     /// 首个登记的停止原因（阶段故障或视频问题），之后不再改变。
     first: Option<FrlgEnd>,
 }
@@ -173,11 +176,16 @@ impl FrlgSession {
             self.fault(now_ms);
             return false;
         }
+        // FR-39：只采纳完整的命中标记；前面的调试或截断行不能占位。多条完整标记不一致时不保存。
         if self.precalibration.is_some()
-            && self.marker.is_none()
             && message.contains(PRECALIBRATION_PREFIX)
+            && frlg_automation::precalibration::parse_marker(message).is_some()
         {
-            self.marker = Some(message.to_owned());
+            match &self.marker {
+                None => self.marker = Some(message.to_owned()),
+                Some(first) if first != message => self.marker_conflict = true,
+                Some(_) => {}
+            }
         }
         true
     }
@@ -223,6 +231,10 @@ impl FrlgSession {
             return;
         }
         let (level, text) = match self.marker {
+            Some(_) if self.marker_conflict => (
+                LogLevel::Warn,
+                "预校准更新失败，原记录保留：本次运行输出了多条不一致的命中标记".to_owned(),
+            ),
             None => (
                 LogLevel::Info,
                 "没有完整命中记录，预校准未更新。".to_owned(),
@@ -1957,6 +1969,52 @@ mod tests {
     }
 
     const HIT: &str = "PRECALIBRATION_UPDATE|V=2|GAME=FR|NX=1|MODE=0|STARTUP=0|ENTRY=FORMAL|KIND=WILD|PARITY=1|GIFT=0|SEED_INDEX=-3|FRAME_PRE=12|FRAME_ENABLED=1";
+
+    /// FR-39：前面含前缀的调试或截断行不能占住命中标记；多条完整标记不一致时不保存。
+    /// 属性：在合法标记前插入任意条不完整的前缀行，结果都与只输出合法标记相同。
+    #[test]
+    fn only_complete_markers_are_kept_and_conflicting_ones_are_not_saved() {
+        let rig = Rig::new("fr39-marker", None);
+        let junk = [
+            "PRECALIBRATION_UPDATE|调试",
+            "PRECALIBRATION_UPDATE|V=2|GAME=FR",
+            "前缀 PRECALIBRATION_UPDATE|V=9|x",
+        ];
+        for count in 0..=junk.len() {
+            let _ = fs::remove_file(rig.dir.join("precalibration.json"));
+            let (hooks, store) = precalibration_hooks(&rig, false);
+            let mut session = hooks.session();
+            for line in &junk[..count] {
+                assert!(session.observe(line, 0));
+            }
+            assert!(session.observe(HIT, 1));
+            let end = session.end(true, 2);
+            session.finish(&rig.gateway, &end);
+            let context = hooks.precalibration.as_ref().unwrap();
+            let saved = store
+                .read(&context.context, &context.scope)
+                .unwrap()
+                .unwrap_or_else(|| panic!("前置 {count} 条不完整行后应保存"));
+            assert_eq!(saved.seed_ns1, Some(-3), "{count}");
+        }
+        // 两条完整但不一致的标记：不保存，给出警告。
+        let _ = fs::remove_file(rig.dir.join("precalibration.json"));
+        let (hooks, store) = precalibration_hooks(&rig, false);
+        let mut session = hooks.session();
+        session.observe(HIT, 0);
+        session.observe(&HIT.replace("SEED_INDEX=-3", "SEED_INDEX=5"), 1);
+        let end = session.end(true, 2);
+        session.finish(&rig.gateway, &end);
+        let context = hooks.precalibration.as_ref().unwrap();
+        assert_eq!(store.read(&context.context, &context.scope).unwrap(), None);
+        assert!(
+            rig.trail()
+                .iter()
+                .any(|row| row.contains("多条不一致的命中标记")),
+            "{:?}",
+            rig.trail()
+        );
+    }
 
     /// FR-17：识图让时钟越过 15 000 ms 预算后，同一批里迟到的 END／PROGRESS／新 BEGIN 不能清除超时；
     /// 之后的 B、命中标记与 RETURN 都不执行，故障报告一次，不保存。预算前 1 ms 照常完成并保存。

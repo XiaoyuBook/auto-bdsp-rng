@@ -609,3 +609,91 @@ fn target_shiny_stop_saves_the_round_precalibration() {
             .contains("记录目标出闪预校准")
     );
 }
+
+/// FR-39：目标出闪证据在时间轴入口与定点路线也成立：完整工程能编译；定点能力页的
+/// `$本轮物种命中` 来自入口的全局初值 1，只有野生识别同步会改成 0；回放得到的证据能按定点上下文保存。
+#[test]
+fn target_shiny_evidence_compiles_and_saves_for_timeline_and_static_routes() {
+    let Some(package) = package() else {
+        eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过时间轴与定点的目标出闪预校准");
+        return;
+    };
+    let options = RunOptions {
+        update_precalibration: true,
+        ..RunOptions::default()
+    };
+    let scope = FrameScope::for_run(&options).unwrap();
+    for (entry, plan) in [
+        (Entry::Timeline, golbat_plan()),
+        (Entry::Formal, mewtwo_plan()),
+        (Entry::Timeline, mewtwo_plan()),
+    ] {
+        let species = plan.species_id;
+        let context = Context::for_run(&plan, &options, entry).unwrap();
+        let dir = Temp::new("precal-routes");
+        let generated = write_project_with(
+            &package,
+            &dir.0.join("project"),
+            entry,
+            &plan,
+            &options,
+            json!({}),
+            Some((&context, &scope, None)),
+        )
+        .unwrap();
+        assert_eq!(
+            generated.manifest["precalibration"]["target_shiny_success"],
+            json!({"enabled": true, "species_id": species}),
+            "{entry:?} {species}"
+        );
+        // 补丁后的完整工程能编译。
+        let bundle = frlg_automation::package::load_bundle(&generated.dir, "main.ecs").unwrap();
+        compile_bundle(&bundle).unwrap_or_else(|e| panic!("{entry:?} {species}: {e}"));
+        let main = fs::read_to_string(&generated.main).unwrap();
+        assert!(
+            main.contains("\n$本轮物种命中 = 1\n"),
+            "{entry:?} 缺少全局初值"
+        );
+        let sync = function(&main, "FUNC 同步野生目标识别结果");
+        assert_eq!(
+            main.matches("$本轮物种命中 = 0").count(),
+            sync.matches("$本轮物种命中 = 0").count(),
+            "{entry:?}：只有野生识别同步会清除命中"
+        );
+        let record = function(&main, "FUNC 记录目标出闪预校准");
+        let action = function(&main, "FUNC 处理能力页出闪");
+        let store = Store::new(dir.0.join("store.json"));
+        for stage in [0u8, 1] {
+            let evidence = if stage == 0 {
+                format!("$x = 记录最近出闪检测({species})\n$r = 记录目标出闪预校准(0)\n")
+            } else {
+                format!("$目标全国图鉴编号 = {species}\nCALL 处理能力页出闪\n$r = 0\n")
+            };
+            let driver = format!(
+                "$更新预校准 = 1\n$道具乱数模式 = 0\n$循环计数 = 2\n$Seed累计修正索引 = 4\n$消耗帧实际执行修正量 = -6\n$本轮物种命中 = 1\n$目标全国图鉴编号 = {species}\n$p = 设置普通闪光策略({species}, 1, 0, 1000)\n{evidence}PRINT \"RESULT|\" & $r\n{record}{action}"
+            );
+            let project = if plan.is_wild() {
+                project(&package, true, &driver)
+            } else {
+                static_project(&package, true, &driver)
+            };
+            let marker = replay(&project.0, |_| 0, "")
+                .out
+                .into_iter()
+                .find(|line| line.starts_with("PRECALIBRATION_UPDATE"))
+                .unwrap_or_else(|| panic!("{entry:?} {species} {stage}：应输出证据"));
+            assert!(
+                marker.ends_with(&format!(
+                    "|TARGET_DEX={species}|ROUND=2|SHINY_STAGE={stage}|SHINY_END=1"
+                )),
+                "{marker}"
+            );
+            let saved = store
+                .update_from_output(&context, &scope, Some(species), &marker)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.seed_ns1, Some(4), "{entry:?} {species} {stage}");
+            fs::remove_file(dir.0.join("store.json")).unwrap();
+        }
+    }
+}
