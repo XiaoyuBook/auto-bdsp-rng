@@ -8,7 +8,7 @@ import type {
 } from './contract/types';
 
 // ───────────────────────── 状态形状 ─────────────────────────
-export type Page = 'hunt' | 'tid' | 'static' | 'capture' | 'iv' | 'script' | 'ocr' | 'label' | 'records';
+export type Page = 'hunt' | 'tid' | 'static' | 'capture' | 'iv' | 'script' | 'ocr' | 'label' | 'records' | 'frlg';
 export interface Nav {
   page: Page;
   /** 页面参数（例如轮次记录要定位的运行/轮次/候选） */
@@ -160,10 +160,33 @@ export interface AppState {
     record: boolean;
     /** 说明文字显示方式，默认简洁（只在标签旁放说明图标）。 */
     hints: HintMode;
+    /** 当前游戏，侧栏和命令面板只显示它的导航。 */
+    game: 'bdsp' | 'frlg' | 'swsh';
   };
   toasts: Toast[];
   notify: { enabled: boolean; qqEnabled?: boolean };
   keymap: Record<string, string> | null;
+}
+
+const GAME_KEY = 'auto-poke.game';
+/** 上次选择的游戏。读不到或不可用时回到珍钻复刻。 */
+function savedGame(): AppState['ui']['game'] {
+  try {
+    return globalThis.localStorage?.getItem(GAME_KEY) === 'frlg' ? 'frlg' : 'bdsp';
+  } catch {
+    return 'bdsp';
+  }
+}
+
+/** 切换游戏并记住选择，跳到该游戏的第一个页面。 */
+export function switchGame(game: AppState['ui']['game'], firstPage: Page) {
+  try {
+    globalThis.localStorage?.setItem(GAME_KEY, game);
+  } catch {
+    // 无法持久化时仍切换本次会话。
+  }
+  setUi({ game, popover: null });
+  navigate(firstPage);
 }
 
 const initial: AppState = {
@@ -206,7 +229,7 @@ const initial: AppState = {
   seedEdit: null,
   seedSaved: null,
   fixRequest: null,
-  ui: { videoOpen: false, popover: null, modal: null, pad: false, showBoxes: true, record: false, hints: 'concise' },
+  ui: { videoOpen: false, popover: null, modal: null, pad: false, showBoxes: true, record: false, hints: 'concise', game: savedGame() },
   toasts: [],
   notify: { enabled: false },
   keymap: null,

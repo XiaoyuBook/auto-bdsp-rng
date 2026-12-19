@@ -816,6 +816,16 @@ export interface Commands {
   'notify.getQqBinding': { req: {}; res: QqBinding };
   'notify.cancelQqBinding': { req: {}; res: QqBinding };
   'notify.openQqGuide': { req: {}; res: { ok: boolean; error?: string } };
+
+  'frlg.options': { req: {}; res: FrlgOptions };
+  'frlg.settings': { req: {}; res: FrlgSettings };
+  'frlg.saveSettings': { req: { settings: FrlgSettings }; res: null };
+  'frlg.package': { req: { packageDir: string }; res: FrlgPackageInfo };
+  /** 新的搜索开始时取消旧的；`frlg.cancelPlan` 取消正在进行的搜索。 */
+  'frlg.plan': { req: { request: FrlgPlanRequest }; res: FrlgPlan };
+  'frlg.cancelPlan': { req: {}; res: null };
+  /** 生成工程并在脚本槽运行，运行态与停止沿用 `script.state` 和 `scripts.stop`。 */
+  'frlg.run': { req: { packageDir: string; entry: FrlgEntry; request: FrlgPlanRequest; options: FrlgRunOptions; supervision: boolean }; res: { project: string; plan: unknown; seedMode: number } };
 }
 
 /**
@@ -858,6 +868,95 @@ export interface LabelTestResult {
 }
 
 export interface OcrRegion { id: string; label: string; group: 'pokemon' | 'shiny'; rect: Rect; isDefault: boolean; lastResult?: string }
+
+// ───────────────────────── 火红叶绿 ─────────────────────────
+/** 自动方案请求，字段与原版 `AutoSearchRequest` 相同（驼峰命名），缺省项由后端补齐。 */
+export interface FrlgPlanRequest {
+  game: string;
+  tid: number;
+  sid: number;
+  /** `Static 1` 或 `All Wild Methods` 等原版方法名 */
+  method: string;
+  category: string;
+  location: string;
+  pokemon: string;
+  maxAdvances: number;
+  minAdvances: number;
+  ivMin: number[];
+  ivMax: number[];
+  shiny: string;
+  nature: string;
+  gender: string;
+  ability: string;
+  hiddenType: string;
+  seedMode?: number | null;
+  directMode?: boolean;
+  directSeed?: string | null;
+  directAdvances?: number | null;
+  dunsparceThreeSegment?: boolean;
+}
+
+/** 2.0 运行选项，缺省值与原版 `EasyCon118Options` 相同。 */
+export interface FrlgRunOptions {
+  nxModel?: number | null;
+  paralysis?: boolean;
+  falseSwipe?: boolean;
+  continueCaptureAfterShiny?: boolean;
+  homeBufferAdaptiveThreshold?: boolean;
+  seedStartupScheme?: number;
+  japaneseStarter?: boolean;
+  seedCalibrationScheme?: number;
+  itemRngMode?: boolean;
+  partyEmptySlots?: number;
+  debugLogOutput?: number;
+  frameParityScheme?: number;
+  recordShinyVideo?: boolean;
+  stopOnNonTargetShiny?: boolean;
+}
+
+export type FrlgEntry = 'formal' | 'timeline';
+
+/** 原版 `PlanSearchResult.to_dict()`，另附 `seedMode`。 */
+export interface FrlgPlan {
+  target: {
+    target_seed: string; method: string; pokemon: string; level: number; pid: string; shiny: string; nature: string; ability: string;
+    ivs: { hp: number; attack: number; defense: number; sp_attack: number; sp_defense: number; speed: number };
+    hidden_type: string; hidden_power: number; gender: string;
+  };
+  initial_seed: { seed: string; advances: number; total_frames: number; total_time: string; seed_time: number; settings: Record<string, unknown> };
+  selection: { iv_total: number; iv_average: number };
+  route_support: { level: string; summary: string; can_start: boolean };
+  warnings: string[];
+  search_summary: { matching_outcomes: number; reachable_outcomes: number; feasible_routes: number };
+  seedMode: number | null;
+}
+
+export interface FrlgOptions {
+  games: string[];
+  methods: string[];
+  natures: string[];
+  shininess: string[];
+  genders: string[];
+  hiddenTypes: string[];
+  /** 版本（fr/lg）→ 定点类别 → 目标英文名 */
+  statics: Record<'fr' | 'lg', Record<string, string[]>>;
+  wild: Record<'fr' | 'lg', Array<{ location: string; category: string; species: number[] }>>;
+  /** 按全国图鉴号排列的英文名，下标 0 为占位 */
+  species: string[];
+  speciesZh: Record<string, string>;
+  locationZh: Record<string, string>;
+}
+
+export interface FrlgPackageInfo { dir: string; formal: boolean; timeline: boolean; libraries: number; labels: number; problem: string | null }
+
+/** 火红叶绿页面保存的设置，由前端自定结构。 */
+export interface FrlgSettings {
+  packageDir?: string;
+  request?: Partial<FrlgPlanRequest>;
+  options?: FrlgRunOptions;
+  entry?: FrlgEntry;
+  supervision?: boolean;
+}
 
 export interface Backend {
   request<K extends keyof Commands>(cmd: K, payload: Commands[K]['req']): Promise<Commands[K]['res']>;

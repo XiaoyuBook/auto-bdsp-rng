@@ -2,7 +2,7 @@ import { buildEyeOverlayRects, scoreView } from './MatchScore';
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { recentLogs } from '../lib/logs';
 import type { Commands, ControllerStick, LinkStatus, LogEntry, LogSource, VideoState } from '../contract/types';
-import { api, closeVirtualPad, controllerOccupied, etaNow, handleVirtualPadShortcut, isBlinkPhase, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, toggleVirtualPad, usePreviewFrame, useStore, getState, setState, type AppState } from '../store';
+import { switchGame, api, closeVirtualPad, controllerOccupied, etaNow, handleVirtualPadShortcut, isBlinkPhase, navigate, openLog, refreshDevices, savePreferences, setUi, syncControllerKeyboard, taskStopping, shallow, toast, toggleVirtualPad, usePreviewFrame, useStore, getState, setState, type AppState } from '../store';
 import { I, Spinner } from './icons';
 import { Popover, Seed, useNow, Modal, Seg } from './common';
 import { applyHintMode, saveHintMode, type HintMode } from '../lib/hints';
@@ -14,7 +14,7 @@ import { usePadGestures } from '../lib/pad-gestures';
 import controllerDiagram from '../assets/vpad/controller_bg.png';
 import { fmtClock, fmtDuration, fmtInt, tid6 } from '../lib/format';
 import { spName } from '../data/game';
-import { CURRENT_GAME, GAMES, findNavMeta } from '../data/games';
+import { GAMES, findNavMeta, gameById } from '../data/games';
 import { isTauri } from '../desktop/backend';
 import { windowDragStart } from '../desktop/window-chrome';
 import { errorText } from '../lib/frames';
@@ -22,13 +22,16 @@ import { SavesDock } from './Saves';
 
 const SRC_LABEL: Record<LogSource, string> = { app: '应用', hunt: '定点', tid: 'TID', capture: '捕捉', ocr: 'OCR', easycon: '伊机控', script: '脚本' };
 /** 后端内部模块日志（如 Delay 基线迁移）不在筛选枚举内，但实时日志行需显示可读中文来源。 */
-const EXTRA_SRC_LABEL: Record<string, string> = { delay: '校准' };
+const EXTRA_SRC_LABEL: Record<string, string> = { delay: '校准', frlg: '火叶' };
 
 // ───────────────────────── 左侧导航 ─────────────────────────
 /** 侧栏顶部的游戏切换器。规划中的游戏只展示、按钮原生禁用；制作视频（?mode=record）时不显示规划中的游戏，避免成片预告未上线内容。 */
 function GameSwitcher() {
   const open = useStore((s) => s.ui.popover === 'game');
   const record = useStore((s) => s.ui.record);
+  const currentGame = gameById(useStore((s) => s.ui.game));
+  // 任务或脚本运行时不切换游戏，避免离开正在使用控制器的页面。
+  const busy = useStore((s) => !!s.task && s.task.status !== 'stopped' || s.script.status === 'running' || s.script.status === 'paused');
   const ref = useRef<HTMLButtonElement>(null);
   const close = () => setUi({ popover: null });
   return (
@@ -38,23 +41,27 @@ function GameSwitcher() {
         type="button"
         className={'game-switch' + (open ? ' open' : '')}
         onClick={() => setUi({ popover: open ? null : 'game' })}
-        aria-label={`切换游戏，当前：${CURRENT_GAME.name}`}
+        aria-label={`切换游戏，当前：${currentGame.name}`}
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={`切换游戏，当前：${CURRENT_GAME.name}`}
+        title={`切换游戏，当前：${currentGame.name}`}
         data-testid="game-switcher"
         data-tour="shell-game-switcher"
       >
         <img src="./icon.png" alt="" />
-        <span className="t">{CURRENT_GAME.name}</span>
+        <span className="t">{currentGame.name}</span>
         <svg className="game-switch-chev" width="9" height="12" viewBox="0 0 9 12" aria-hidden="true"><path d="m1 4.5 3.5-3.5L8 4.5M1 7.5 4.5 11 8 7.5" stroke="currentColor" strokeWidth="1.4" fill="none" /></svg>
       </button>
       <Popover open={open} onClose={close} anchorRef={ref} className="game-pop">
         <div className="menu game-menu" role="dialog" aria-label="切换游戏" data-testid="game-menu">
           {GAMES.filter((game) => !record || game.available).map((game) => {
-            const current = game.id === CURRENT_GAME.id;
+            const current = game.id === currentGame.id;
+            const pick = () => {
+              if (current || busy) return close();
+              switchGame(game.id, game.nav[0].items[0].p);
+            };
             return (
-              <button key={game.id} type="button" className={current ? 'on' : ''} disabled={!game.available} aria-current={current ? 'true' : undefined} onClick={close} data-game={game.id}>
+              <button key={game.id} type="button" className={current ? 'on' : ''} disabled={!game.available} aria-current={current ? 'true' : undefined} onClick={pick} title={!current && busy && game.available ? '运行中不能切换游戏' : undefined} data-game={game.id}>
                 <span className="game-l"><b>{game.name}</b><small>{game.sub}</small></span>
                 {current ? <I.check s={15} className="sig" /> : !game.available && <span className="game-soon">规划中</span>}
               </button>
@@ -79,7 +86,8 @@ export function Rail({ onScene, onPreview }: { onScene?: (id: string) => void; o
   const close = () => setUi({ popover: null });
   const v = devices.video;
   const e = devices.easycon;
-  const meta = findNavMeta(page);
+  const game = gameById(useStore((s) => s.ui.game));
+  const meta = findNavMeta(page, game);
   const warnDisconnected = !meta.offline;
   const dotCls = (st: LinkStatus) => (
     st === 'connected' ? 'ok'
@@ -97,7 +105,7 @@ export function Rail({ onScene, onPreview }: { onScene?: (id: string) => void; o
     <aside className="rail" aria-label="主导航">
       <GameSwitcher />
       <nav className="rail-nav" aria-label="功能导航">
-        {CURRENT_GAME.nav.map((g) => (
+        {game.nav.map((g) => (
           <div key={g.g} style={{ display: 'contents' }}>
             <h6>{g.g}</h6>
             {g.items.map((it) => {
@@ -1033,6 +1041,7 @@ export function VirtualPad() {
 /** Ctrl+K 快速跳转 */
 export function CommandPalette() {
   const open = useStore((s) => s.ui.modal === 'command');
+  const game = gameById(useStore((s) => s.ui.game));
   const [q, setQ] = useState('');
   const [i, setI] = useState(0);
   const close = () => setUi({ modal: null });
@@ -1050,7 +1059,7 @@ export function CommandPalette() {
     return () => document.removeEventListener('keydown', k);
   }, []);
   const items: Array<{ l: string; k: string; go: () => void }> = [
-    ...CURRENT_GAME.nav.flatMap((g) => g.items.map((it) => ({ l: it.l, k: g.g, go: () => navigate(it.p) }))),
+    ...game.nav.flatMap((g) => g.items.map((it) => ({ l: it.l, k: g.g, go: () => navigate(it.p) }))),
     { l: '连接视频源', k: '设备', go: () => setUi({ popover: 'video' }) },
     { l: '连接伊机控', k: '设备', go: () => setUi({ popover: 'easycon' }) },
     { l: '虚拟手柄', k: '设备', go: toggleVirtualPad },
