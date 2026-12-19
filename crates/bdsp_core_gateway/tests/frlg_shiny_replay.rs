@@ -1,4 +1,4 @@
-//! 野生闪光策略与目标出闪预校准的按键级回放（FR-14、FR-19、FR-20）。
+//! 野生／定点可抓捕闪光策略与目标出闪预校准的按键级回放（FR-14、FR-19、FR-20、FR-26）。
 //!
 //! 用本应用生成的工程（17、18、20 号库为补丁后的真实文件），在通用脚本运行时上执行真实的
 //! `甜甜香气`、`扔球抓捕` 与能力页出闪分支，按标签名给出可控分数，断言最终按键序列与返回值。
@@ -297,6 +297,104 @@ fn timing_shiny_uses_the_same_stop_video_and_ball_policy() {
     assert_eq!(fixed.result(), "1|1");
     assert_eq!(fixed.throw_keys(), ["A", "A"]);
     assert!(!fixed.pressed("CAPTURE"));
+}
+
+fn mewtwo_plan() -> PlanSummary {
+    let request = PlanRequest {
+        game: "fr_nx".into(),
+        sid: 38448,
+        method: "Static 1".into(),
+        category: "Legend".into(),
+        pokemon: "Mewtwo".into(),
+        min_advances: 3000,
+        direct_mode: true,
+        direct_seed: Some("7422".into()),
+        direct_advances: Some(25296),
+        ..PlanRequest::default()
+    };
+    PlanSummary::from_plan(&search_best_plan(&request, &|| false).unwrap()).unwrap()
+}
+
+/// 定点超梦（150）的工程：`patched` 为真时由本应用生成，否则是脚本包原样的库。
+fn static_project(package: &Path, patched: bool, driver: &str) -> Temp {
+    let dir = Temp::new(if patched { "static" } else { "static-package" });
+    if patched {
+        let project = write_project(
+            package,
+            &dir.0,
+            Entry::Formal,
+            &mewtwo_plan(),
+            &RunOptions {
+                record_shiny_video: true,
+                ..RunOptions::default()
+            },
+            json!({}),
+        )
+        .unwrap();
+        let policy = &project.manifest["runtime_overrides"]["non_target_shiny"];
+        assert_eq!(policy["routes"], "static_capture");
+        assert!(policy["files"]["lib/17_获取_野生目标.ecs"].is_null());
+    } else {
+        copy_tree(&package.join("lib"), &dir.0.join("lib"));
+        copy_tree(&package.join("ImgLabel"), &dir.0.join("ImgLabel"));
+    }
+    fs::write(dir.0.join("main.ecs"), driver).unwrap();
+    dir
+}
+
+/// 仅「时差检测」判闪的超梦：精灵图普通 68、闪光 0。
+fn mewtwo_timing_only() -> impl FnMut(&str) -> i32 {
+    let mut timing = false;
+    move |label| match label {
+        "时差检测" if !timing => {
+            timing = true;
+            100
+        }
+        "抓捕就绪" if timing => 100,
+        "我方HP" | "抓获成功" => 100,
+        "150_超梦" => 68,
+        _ => 0,
+    }
+}
+
+/// FR-26：定点可抓捕目标（超梦）开启录像与「出闪后继续抓捕」，精灵图漏判、只有时差检测命中时，
+/// 补丁后录像并只按 DOWN 选抓捕球；0.0.3 原样不录像且 DOWN 后立刻 UP 回到大师球。
+#[test]
+fn static_capture_target_timing_shiny_records_and_keeps_the_capture_ball() {
+    let Some(package) = package() else {
+        eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过定点闪光策略回放");
+        return;
+    };
+    let driver = |keep: u8| {
+        format!(
+            "$p = 设置普通闪光策略(150, 1, 1, 1000)\n$q = 麻痹点到为止配置(0, 0)\n$r = 扔球抓捕(150, {keep}, 0)\n$e = 读取最近出闪检测结果()\nPRINT \"RESULT|\" & $r & \"|\" & $e\n"
+        )
+    };
+    let original = replay(
+        &static_project(&package, false, &driver(1)).0,
+        mewtwo_timing_only(),
+        "",
+    );
+    assert_eq!(original.result(), "1|1");
+    assert_eq!(original.throw_keys(), ["DOWN", "UP", "A", "A"]);
+    assert!(!original.pressed("CAPTURE"));
+
+    let fixed = replay(
+        &static_project(&package, true, &driver(1)).0,
+        mewtwo_timing_only(),
+        "",
+    );
+    assert_eq!(fixed.result(), "1|1");
+    assert_eq!(fixed.throw_keys(), ["DOWN", "A", "A"]);
+    assert!(fixed.pressed("CAPTURE"));
+    // 不继续抓捕：录像后返回 −1 停机，保留闪光个体。
+    let fixed = replay(
+        &static_project(&package, true, &driver(0)).0,
+        mewtwo_timing_only(),
+        "",
+    );
+    assert_eq!(fixed.result(), "-1|1");
+    assert!(fixed.pressed("CAPTURE") && !fixed.pressed("A"));
 }
 
 /// 17 号库 `甜甜香气` 的真实遭遇流程：OCR 读出名称，精灵图判闪后按两个开关决定是否抓捕。

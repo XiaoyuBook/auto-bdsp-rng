@@ -646,7 +646,8 @@ pub fn configured_main(
 /// 同 [`write_project`]，`precalibration` 为开启“命中后更新预校准”时的上下文与已存记录。
 ///
 /// 入口脚本先由 [`configured_main`] 生成，再按顺序加上：开启预校准且为野生／定点、非道具模式时的
-/// 目标出闪证据（FR-20），能力页出闪处理，野生路线的闪光策略（同时改写 17、18、20 号库，FR-14、FR-19）。
+/// 目标出闪证据（FR-20），能力页出闪处理，野生路线的闪光策略（同时改写 17、18、20 号库，FR-14、FR-19），
+/// 定点可抓捕目标的抓捕时差判闪与选球补丁（改写 18、20 号库，FR-26）。
 pub fn write_project_with(
     package_dir: &Path,
     out_dir: &Path,
@@ -668,22 +669,31 @@ pub fn write_project_with(
     }
     configured = shiny_policy::add_summary_shiny_actions(&configured, &after_summary)?;
     // 野生路线：三处出闪证据共用 20 号库的闪光策略（FR-14、FR-19）。
+    // 定点可抓捕目标同样经 18 号库投球，时差判闪与选球补丁一并生效（FR-26）。
+    let read_lib = |name: &str| {
+        fs::read_to_string(package_dir.join(name))
+            .map_err(|e| format!("2.0 脚本包缺少 {name}: {e}"))
+    };
     let mut overrides = Vec::new();
+    let mut policy_routes = None;
     if plan.is_wild() {
-        let mut libs = Vec::new();
-        for name in shiny_policy::LIB_FILES {
-            let path = package_dir.join(name);
-            libs.push(
-                fs::read_to_string(&path).map_err(|e| format!("2.0 脚本包缺少 {name}: {e}"))?,
-            );
-        }
-        let patched = shiny_policy::configure_wild(&configured, [&libs[0], &libs[1], &libs[2]])?;
+        let libs = shiny_policy::LIB_FILES.map(read_lib);
+        let [wild, capture, detector] = libs;
+        let patched = shiny_policy::configure_wild(&configured, [&wild?, &capture?, &detector?])?;
         configured = patched.main;
         overrides = shiny_policy::LIB_FILES
-            .iter()
+            .into_iter()
             .zip(patched.libs)
-            .map(|(name, text)| (*name, text))
             .collect();
+        policy_routes = Some("wild");
+    } else if CAPTURE_REQUIREMENT_SPECIES.contains(&plan.species_id) {
+        let [capture, detector] = shiny_policy::CAPTURE_LIB_FILES.map(read_lib);
+        let patched = shiny_policy::configure_capture([&capture?, &detector?])?;
+        overrides = shiny_policy::CAPTURE_LIB_FILES
+            .into_iter()
+            .zip(patched)
+            .collect();
+        policy_routes = Some("static_capture");
     }
     fs::create_dir_all(out_dir).map_err(|e| format!("无法创建运行工程目录: {e}"))?;
     let main = out_dir.join("main.ecs");
@@ -711,7 +721,12 @@ pub fn write_project_with(
         for (name, text) in &overrides {
             files.insert((*name).into(), json!(sha(text)));
         }
-        json!({"policy": shiny_policy::POLICY, "origin": "application_authored", "files": files})
+        json!({
+            "policy": shiny_policy::POLICY,
+            "routes": policy_routes,
+            "origin": "application_authored",
+            "files": files,
+        })
     });
     let users = user_values(plan, options)?;
     let advanced = advanced_values(plan, options)?;

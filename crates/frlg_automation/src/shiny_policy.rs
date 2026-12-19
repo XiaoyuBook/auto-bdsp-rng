@@ -145,38 +145,16 @@ pub struct Patched {
     pub libs: [String; 3],
 }
 
-/// 归档版 `configure_shiny_policy`，只用于野生路线；定点与孵蛋保留各自的停止规则。
-///
-/// `main` 须已经过 [`add_summary_shiny_actions`]；`libs` 为脚本包原样的 17、18、20 号库。
-pub fn configure_wild(main: &str, libs: [&str; 3]) -> Result<Patched, String> {
-    let [wild, capture, detector] = libs.map(normalize);
-    let mut summary = normalize(main);
-    let detector = detector + DETECTOR_FUNCS;
+/// 定点可抓捕路线（超梦等 [`crate::project::CAPTURE_REQUIREMENT_SPECIES`]）只改写的两个库文件。
+pub const CAPTURE_LIB_FILES: [&str; 2] = [LIB_FILES[1], LIB_FILES[2]];
 
-    let encounter = "    $出闪检测结果 = CheckCaptureShiny($当前全国图鉴编号, $识图阈值)\n";
-    let mut wild = replace_audited(
-        &wild,
-        encounter,
-        &format!(
-            "{encounter}    $出闪后继续抓捕 = 普通闪光继续抓捕($当前全国图鉴编号, $出闪后继续抓捕)\n"
-        ),
-        4,
-        "野生出闪检测入口",
-    )?;
-    wild = replace_audited(
-        &wild,
-        "        IF $出闪检测结果 == 1\n            PRINT 狩猎区闪光抓获成功，脚本停止",
-        "        IF $出闪检测结果 == 1 and $当前全国图鉴编号 == $目标全国图鉴编号\n            PRINT 狩猎区闪光抓获成功，脚本停止",
-        1,
-        "狩猎区抓获后分支",
-    )?;
-    wild = replace_audited(
-        &wild,
-        "        PRINT 狩猎区闪光已确认，继续投球；仅在抓获成功后停止",
-        "        IF $当前全国图鉴编号 == $目标全国图鉴编号\n            PRINT 狩猎区闪光已确认，继续投球；仅在抓获成功后停止\n        ELSE\n            PRINT 非目标闪光，按配置继续投球和后续流程\n        ENDIF",
-        1,
-        "狩猎区闪光提示",
-    )?;
+/// 18 号库 `扔球抓捕` 的时差判闪与选球补丁，以及它依赖的 20 号库判断函数（FR-14、FR-26）。
+///
+/// 野生与定点可抓捕路线都经 `扔球抓捕` 投球，补丁对两者相同：时差证据同样走录像与
+/// 非目标停机判断，选球只算一次。`libs` 为脚本包原样的 18、20 号库，返回 LF、无 BOM 的两份文本。
+pub fn configure_capture(libs: [&str; 2]) -> Result<[String; 2], String> {
+    let [capture, detector] = libs.map(normalize);
+    let detector = detector + DETECTOR_FUNCS;
 
     // 时差检测可能补上精灵图漏判的闪光（麻痹、点到为止时也一样），对实际抓到的图鉴套用两个开关。
     let timing =
@@ -226,6 +204,42 @@ pub fn configure_wild(main: &str, libs: [&str; 3]) -> Result<Patched, String> {
         "                IF $移动到抓捕球种 == 1 and $本次抓捕球种 == 0",
         1,
         "抓捕选球恢复入口",
+    )?;
+
+    Ok([capture, detector])
+}
+
+/// 归档版 `configure_shiny_policy`，用于野生路线：在 [`configure_capture`] 之外再改写
+/// 17 号库的遭遇判断和入口的能力页分支。孵蛋保留自己的停止规则。
+///
+/// `main` 须已经过 [`add_summary_shiny_actions`]；`libs` 为脚本包原样的 17、18、20 号库。
+pub fn configure_wild(main: &str, libs: [&str; 3]) -> Result<Patched, String> {
+    let [capture, detector] = configure_capture([libs[1], libs[2]])?;
+    let wild = normalize(libs[0]);
+    let mut summary = normalize(main);
+    let encounter = "    $出闪检测结果 = CheckCaptureShiny($当前全国图鉴编号, $识图阈值)\n";
+    let mut wild = replace_audited(
+        &wild,
+        encounter,
+        &format!(
+            "{encounter}    $出闪后继续抓捕 = 普通闪光继续抓捕($当前全国图鉴编号, $出闪后继续抓捕)\n"
+        ),
+        4,
+        "野生出闪检测入口",
+    )?;
+    wild = replace_audited(
+        &wild,
+        "        IF $出闪检测结果 == 1\n            PRINT 狩猎区闪光抓获成功，脚本停止",
+        "        IF $出闪检测结果 == 1 and $当前全国图鉴编号 == $目标全国图鉴编号\n            PRINT 狩猎区闪光抓获成功，脚本停止",
+        1,
+        "狩猎区抓获后分支",
+    )?;
+    wild = replace_audited(
+        &wild,
+        "        PRINT 狩猎区闪光已确认，继续投球；仅在抓获成功后停止",
+        "        IF $当前全国图鉴编号 == $目标全国图鉴编号\n            PRINT 狩猎区闪光已确认，继续投球；仅在抓获成功后停止\n        ELSE\n            PRINT 非目标闪光，按配置继续投球和后续流程\n        ENDIF",
+        1,
+        "狩猎区闪光提示",
     )?;
 
     // 为校准抓下的非目标闪光，在能力页也按开关继续；目标命中标记不随图鉴同步改变。

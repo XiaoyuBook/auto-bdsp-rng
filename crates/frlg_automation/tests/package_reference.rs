@@ -129,7 +129,8 @@ fn sha(bytes: &[u8]) -> String {
 }
 
 /// FR-14、FR-19：完整工程的入口与 17、18、20 号库，与归档版 `8bf1096` 在原版 `5a5383f` 输出上
-/// 套用能力页出闪处理和野生闪光策略后的文件逐字节相同。定点路线只改入口，库保持原样（CRLF）。
+/// 套用能力页出闪处理和野生闪光策略后的文件逐字节相同。定点路线只改入口；定点可抓捕目标
+/// 另把 18、20 号库换成与野生相同的抓捕补丁（FR-26），其余库保持原样（CRLF）。
 #[test]
 fn generated_project_matches_archive_shiny_policy() {
     let Some(package) = package() else {
@@ -194,6 +195,19 @@ fn generated_project_matches_archive_shiny_policy() {
             "284f724d566dbc8b527c0f42066fb2f3c006c4bad6adc0a81ae1cc15c42d1962",
             PACKAGE_LIBS,
         ),
+        // FR-26：定点超梦经 18 号库投球，18、20 号库与野生补丁逐字节相同，17 号库与入口不变。
+        (
+            request(
+                "fr_nx", "Static 1", "Legend", "", "Mewtwo", "7422", 25296, None,
+            ),
+            RunOptions {
+                record_shiny_video: true,
+                ..RunOptions::default()
+            },
+            Entry::Formal,
+            "9789494cad6220677bfbf16f3b68c55954b7dcf57bc7c175d2a2873d486144b9",
+            [PACKAGE_LIBS[0], WILD_LIBS[1], WILD_LIBS[2]],
+        ),
         (
             request(
                 "fr_nx",
@@ -243,7 +257,11 @@ fn generated_project_matches_archive_shiny_policy() {
         let overrides = &project.manifest["runtime_overrides"]["non_target_shiny"];
         if summary.is_wild() {
             assert_eq!(overrides["policy"], "GUI_NON_TARGET_SHINY_POLICY_V2");
+            assert_eq!(overrides["routes"], "wild");
             assert_eq!(overrides["files"]["main.ecs"], main);
+        } else if summary.species_id == 150 {
+            assert_eq!(overrides["routes"], "static_capture");
+            assert!(overrides["files"]["lib/17_获取_野生目标.ecs"].is_null());
         } else {
             assert!(overrides.is_null());
         }
