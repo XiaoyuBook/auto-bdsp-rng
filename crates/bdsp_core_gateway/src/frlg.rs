@@ -21,7 +21,7 @@ use frlg_automation::{
         EXPECTED_SCRIPT_FILE_COUNT, PackageInfo, ScriptCorpus, inspect_package, load_bundle,
         script_corpus,
     },
-    precalibration::{Context, MARKER_PREFIX as PRECALIBRATION_PREFIX, Store},
+    precalibration::{Context, FrameScope, MARKER_PREFIX as PRECALIBRATION_PREFIX, Store},
     project::{Entry, PlanSummary, RunOptions, configure_template, write_project_with},
     supervisor::StageSupervisor,
 };
@@ -54,16 +54,60 @@ const KEPT_RUNS: usize = 3;
 /// 设置文件大小上限。
 const MAX_SETTINGS_BYTES: usize = 64 * 1024;
 
+/// 保留最近几次搜索出的方案，供运行按编号取用。
+const KEPT_PLANS: usize = 16;
+
 #[derive(Default)]
 pub(crate) struct FrlgState {
     plan_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    plans: Mutex<PlanStore>,
+    /// 串行化设置文件的读改写。
+    settings: Mutex<()>,
+}
+
+/// 搜索结果按编号保存，内容不再改变。运行时按编号取出并核对请求，避免把自动结果改写成
+/// 手工指定后重新规划而丢失目标个体（FR-09）。
+#[derive(Default)]
+struct PlanStore {
+    next: u64,
+    kept: std::collections::VecDeque<(u64, PlanRequest, frlg_rng::planner::PlanResult)>,
+}
+
+impl PlanStore {
+    fn insert(&mut self, request: PlanRequest, plan: frlg_rng::planner::PlanResult) -> u64 {
+        self.next += 1;
+        self.kept.push_back((self.next, request, plan));
+        while self.kept.len() > KEPT_PLANS {
+            self.kept.pop_front();
+        }
+        self.next
+    }
+
+    fn get(
+        &self,
+        id: u64,
+        request: &PlanRequest,
+    ) -> Result<frlg_rng::planner::PlanResult, GatewayError> {
+        let (_, stored, plan) = self
+            .kept
+            .iter()
+            .find(|(kept, _, _)| *kept == id)
+            .ok_or_else(|| GatewayError::coded("PLAN_EXPIRED", "方案已过期，请重新搜索。"))?;
+        if stored != request {
+            return Err(GatewayError::coded(
+                "PLAN_STALE",
+                "搜索条件已改变，与所选方案不一致，请重新搜索。",
+            ));
+        }
+        Ok(plan.clone())
+    }
 }
 
 /// 运行火红叶绿工程时的附加能力。
 pub(crate) struct FrlgRunHooks {
     supervision: bool,
     /// 开启“命中后更新预校准”时的记录文件与本次上下文。
-    precalibration: Option<(Store, Context)>,
+    precalibration: Option<(Store, Context, FrameScope)>,
 }
 
 impl FrlgRunHooks {
@@ -80,7 +124,7 @@ impl FrlgRunHooks {
 /// 一次运行中观察到的脚本输出：阶段监督与预校准命中标记。
 pub(crate) struct FrlgSession {
     supervisor: StageSupervisor,
-    precalibration: Option<(Store, Context)>,
+    precalibration: Option<(Store, Context, FrameScope)>,
     marker: Option<String>,
     /// 首个登记的停止原因（阶段故障或视频问题），之后不再改变。
     first: Option<FrlgEnd>,
@@ -150,7 +194,7 @@ impl FrlgSession {
             }
             FrlgEnd::Completed | FrlgEnd::Stopped => {}
         }
-        let Some((store, context)) = self.precalibration else {
+        let Some((store, context, scope)) = self.precalibration else {
             return;
         };
         if *end != FrlgEnd::Completed {
@@ -161,7 +205,7 @@ impl FrlgSession {
                 LogLevel::Info,
                 "没有完整命中记录，预校准未更新。".to_owned(),
             ),
-            Some(marker) => match store.update_from_output(&context, &marker) {
+            Some(marker) => match store.update_from_output(&context, &scope, &marker) {
                 Ok(Some(_)) => (LogLevel::Info, "预校准已更新。".to_owned()),
                 Ok(None) => (
                     LogLevel::Info,
@@ -488,6 +532,9 @@ struct RunCommand {
     #[serde(default)]
     entry: Entry,
     request: PlanRequest,
+    /// `frlg.plan` 返回的方案编号。缺省时按请求重新规划（仅用于玩家明确选择的指定模式与测试）。
+    #[serde(default)]
+    plan_id: Option<u64>,
     #[serde(default)]
     options: RunOptions,
     /// 原版“标签故障保护”，默认关闭。
@@ -498,7 +545,127 @@ struct RunCommand {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SettingsCommand {
-    settings: Value,
+    settings: Map<String, Value>,
+}
+
+/// 设置文件中由本应用解释的字段。其他字段原样保留（CFG.4）。
+const SETTINGS_FIELDS: [&str; 5] = ["packageDir", "request", "options", "entry", "supervision"];
+
+/// 按字段名解析一项设置；类型不符或为 `null` 时返回原因（CFG.3）。返回规范化后的值。
+fn settings_field(name: &str, value: &Value) -> Result<Value, String> {
+    fn strict<T: serde::de::DeserializeOwned + serde::Serialize>(
+        value: &Value,
+    ) -> Result<Value, String> {
+        let Some(fields) = value.as_object() else {
+            return Err("应为对象".into());
+        };
+        let parsed: T = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+        let normalized = serde_json::to_value(parsed).expect("可序列化");
+        // 未知字段说明前后端契约不一致，拒绝而不是静默丢弃。
+        if let Some(unknown) = fields
+            .keys()
+            .find(|key| normalized.get(key.as_str()).is_none())
+        {
+            return Err(format!("未知字段 {unknown}"));
+        }
+        Ok(normalized)
+    }
+    let result = match name {
+        "packageDir" => value
+            .as_str()
+            .map(|_| value.clone())
+            .ok_or_else(|| "应为文字".to_owned()),
+        "supervision" => value
+            .as_bool()
+            .map(|_| value.clone())
+            .ok_or_else(|| "应为开关".to_owned()),
+        "entry" => serde_json::from_value::<Entry>(value.clone())
+            .map(|_| value.clone())
+            .map_err(|_| "应为 formal 或 timeline".to_owned()),
+        "request" => strict::<PlanRequest>(value),
+        "options" => strict::<RunOptions>(value),
+        _ => unreachable!("只解析已知字段"),
+    };
+    result.map_err(|reason| format!("{name}：{reason}"))
+}
+
+/// 检查 JSON 文本各层对象没有重复字段（`Value` 会静默保留最后一个）。
+fn reject_duplicate_keys(bytes: &[u8]) -> Result<(), String> {
+    use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+    struct Unique;
+    impl<'de> DeserializeSeed<'de> for Unique {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Unique {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("JSON")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut seen = std::collections::BTreeSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !seen.insert(key.clone()) {
+                    return Err(serde::de::Error::custom(format!("字段 {key} 重复")));
+                }
+                map.next_value_seed(Unique)?;
+            }
+            Ok(())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while seq.next_element_seed(Unique)?.is_some() {}
+            Ok(())
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+    }
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    Unique
+        .deserialize(&mut deserializer)
+        .and_then(|()| deserializer.end())
+        .map_err(|error| error.to_string())
+}
+
+/// 自动搜索按启动等待最短选路线，之后才要求它能对应 2.0 的 Seed 模式 0–9（原版共有的行为，
+/// 例如叶绿英文版的 stereo / R=A / 无附加键没有对应模式）。保持原版排序，给出准确原因和改法（FR-10）。
+fn check_seed_mode(plan: &frlg_rng::planner::PlanResult) -> Result<(), GatewayError> {
+    if plan.seed_mode().is_some() {
+        return Ok(());
+    }
+    let settings = &plan.initial_seed.settings;
+    let mut message = format!(
+        "自动搜索选中的启动设置（声音 {}、按键模式 {}、Seed 按键 {}、附加键 {}，Seed {} 帧数 {}）没有对应的 2.0 Seed 模式，脚本无法执行。",
+        settings.sound,
+        settings.button_mode,
+        settings.seed_button,
+        settings.extra_button,
+        plan.initial_seed.seed,
+        plan.initial_seed.advances
+    );
+    if plan.request.seed_mode.is_none() {
+        message.push_str(
+            "这是原版自动搜索也有的限制。请在“Seed 模式”里手动选择 0–9 中的一个模式后重新搜索。",
+        );
+    }
+    Err(GatewayError::coded("SEED_MODE_UNSUPPORTED", message))
 }
 
 fn plan_error(error: PlanError) -> GatewayError {
@@ -549,30 +716,70 @@ impl CoreGateway {
         }
     }
 
-    fn frlg_settings(&self) -> Result<Value, GatewayError> {
-        match fs::read(self.frlg_dir().join("settings.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
-                GatewayError::coded("CONFIG_INVALID", format!("火红叶绿设置无法读取：{error}"))
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
-            Err(error) => Err(GatewayError::from_error(error)),
+    /// 读取并校验设置原件。文件不存在返回空对象；损坏、重复字段或已知字段类型不符时拒绝（CFG.1、CFG.3）。
+    fn read_frlg_settings(&self) -> Result<Map<String, Value>, GatewayError> {
+        let invalid = |reason: String| {
+            GatewayError::coded(
+                "CONFIG_INVALID",
+                format!(
+                    "火红叶绿设置文件无效（{reason}）。请先备份 frlg/settings.json，再删除或修复后重新保存。"
+                ),
+            )
+        };
+        let bytes = match fs::read(self.frlg_dir().join("settings.json")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+            Err(error) => return Err(GatewayError::from_error(error)),
+        };
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        reject_duplicate_keys(bytes).map_err(invalid)?;
+        let Value::Object(settings) =
+            serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?
+        else {
+            return Err(invalid("不是对象".into()));
+        };
+        for name in SETTINGS_FIELDS {
+            if let Some(value) = settings.get(name) {
+                settings_field(name, value).map_err(invalid)?;
+            }
         }
+        Ok(settings)
     }
 
-    fn save_frlg_settings(&self, settings: Value) -> Result<(), GatewayError> {
-        if !settings.is_object() {
-            return Err(GatewayError::coded("INVALID_PAYLOAD", "设置必须是对象。"));
+    fn frlg_settings(&self) -> Result<Value, GatewayError> {
+        let _guard = self.frlg.settings.lock().unwrap();
+        self.read_frlg_settings().map(Value::Object)
+    }
+
+    /// 合并保存：只改请求里出现的已知字段，原件中的其他字段原样保留；原件无效时拒绝且不改动。
+    /// 串行执行、写独立临时文件后原子替换（CFG.1–CFG.4）。
+    fn save_frlg_settings(&self, patch: Map<String, Value>) -> Result<(), GatewayError> {
+        let mut normalized = Map::new();
+        for (name, value) in &patch {
+            if !SETTINGS_FIELDS.contains(&name.as_str()) {
+                return Err(GatewayError::coded(
+                    "INVALID_PAYLOAD",
+                    format!("未知的设置字段 {name}，请刷新页面后重试。"),
+                ));
+            }
+            let value = settings_field(name, value).map_err(|reason| {
+                GatewayError::coded("INVALID_PAYLOAD", format!("设置无效：{reason}"))
+            })?;
+            normalized.insert(name.clone(), value);
         }
-        let text = serde_json::to_string_pretty(&settings).map_err(GatewayError::from_error)?;
+        let _guard = self.frlg.settings.lock().unwrap();
+        let mut settings = self.read_frlg_settings()?;
+        settings.extend(normalized);
+        let mut text = serde_json::to_string_pretty(&Value::Object(settings))
+            .map_err(GatewayError::from_error)?;
+        text.push('\n');
         if text.len() > MAX_SETTINGS_BYTES {
             return Err(GatewayError::coded("INVALID_PAYLOAD", "设置内容过大。"));
         }
         let dir = self.frlg_dir();
         fs::create_dir_all(&dir).map_err(GatewayError::from_error)?;
-        // 先写临时文件再替换，避免中途失败留下半个文件。
-        let temp = dir.join("settings.json.tmp");
-        fs::write(&temp, text).map_err(GatewayError::from_error)?;
-        fs::rename(&temp, dir.join("settings.json")).map_err(GatewayError::from_error)
+        ecs_assets::atomic_write_bytes(dir.join("settings.json"), text.as_bytes())
+            .map_err(GatewayError::from_error)
     }
 
     fn frlg_plan(&self, request: &PlanRequest) -> Result<Value, GatewayError> {
@@ -594,13 +801,26 @@ impl CoreGateway {
         }
         drop(slot);
         let plan = result.map_err(plan_error)?;
+        check_seed_mode(&plan)?;
         let mut value = plan.to_json().map_err(plan_error)?;
         value["seedMode"] = json!(plan.seed_mode());
+        value["planId"] = json!(
+            self.frlg
+                .plans
+                .lock()
+                .unwrap()
+                .insert(request.clone(), plan)
+        );
         Ok(value)
     }
 
     fn frlg_run(&self, command: RunCommand) -> Result<Value, GatewayError> {
         // 首键前的全部检查：视频、脚本包兼容性、方案可启动。任一失败都不写盘、不占手柄。
+        let plan = match command.plan_id {
+            Some(id) => self.frlg.plans.lock().unwrap().get(id, &command.request)?,
+            None => search_best_plan(&command.request, &|| false).map_err(plan_error)?,
+        };
+        check_seed_mode(&plan)?;
         let package = PathBuf::from(&command.package_dir);
         let report = check_package(&package);
         if let Some(problem) = report.info.problem {
@@ -618,7 +838,6 @@ impl CoreGateway {
                 format!("脚本包缺少所选入口 {}", command.entry.file_name()),
             ));
         }
-        let plan = search_best_plan(&command.request, &|| false).map_err(plan_error)?;
         let summary = PlanSummary::from_plan(&plan)
             .map_err(|reason| GatewayError::coded("INVALID_REQUEST", reason))?;
         if !summary.can_start {
@@ -631,11 +850,13 @@ impl CoreGateway {
         let precalibration = if command.options.update_precalibration {
             let context = Context::for_run(&summary, &command.options, command.entry)
                 .map_err(|reason| GatewayError::coded("INVALID_REQUEST", reason))?;
+            let scope = FrameScope::for_run(&command.options)
+                .map_err(|reason| GatewayError::coded("INVALID_REQUEST", reason))?;
             let store = Store::new(self.frlg_dir().join("precalibration.json"));
             let loaded = store
-                .read(&context)
+                .read(&context, &scope)
                 .map_err(|reason| GatewayError::coded("PRECALIBRATION_INVALID", reason))?;
-            Some((store, context, loaded))
+            Some((store, context, scope, loaded))
         } else {
             None
         };
@@ -651,7 +872,7 @@ impl CoreGateway {
                 plan_json.clone(),
                 precalibration
                     .as_ref()
-                    .map(|(_, context, loaded)| (context, loaded.as_ref())),
+                    .map(|(_, context, scope, loaded)| (context, scope, loaded.as_ref())),
             )
             .map_err(|reason| GatewayError::coded("PROJECT_FAILED", reason))?;
             let bundle = load_bundle(&project.dir, "main.ecs").map_err(GatewayError::from_error)?;
@@ -663,7 +884,7 @@ impl CoreGateway {
                     supervision: command.supervision,
                     precalibration: precalibration
                         .clone()
-                        .map(|(store, context, _)| (store, context)),
+                        .map(|(store, context, scope, _)| (store, context, scope)),
                 }),
             )?;
             Ok(project)
@@ -828,11 +1049,12 @@ mod tests {
             seed_startup_scheme: 0,
         };
         let store = Store::new(dir.join("precalibration.json"));
+        let scope = FrameScope::for_run(&RunOptions::default()).unwrap();
         let hooks = FrlgRunHooks {
             supervision: false,
-            precalibration: Some((store.clone(), context.clone())),
+            precalibration: Some((store.clone(), context.clone(), scope)),
         };
-        let marker = "PRECALIBRATION_UPDATE|V=1|GAME=FR|NX=1|MODE=0|STARTUP=0|ENTRY=FORMAL|KIND=WILD|SEED_INDEX=-3|FRAME_PRE=12|FRAME_ENABLED=1";
+        let marker = "PRECALIBRATION_UPDATE|V=2|GAME=FR|NX=1|MODE=0|STARTUP=0|ENTRY=FORMAL|KIND=WILD|PARITY=1|GIFT=0|SEED_INDEX=-3|FRAME_PRE=12|FRAME_ENABLED=1";
 
         // 中途停止的运行不保存，即使已经输出过标记。
         let mut stopped = hooks.session();
@@ -840,7 +1062,7 @@ mod tests {
         let end = stopped.end(false, 0);
         assert_eq!(end, FrlgEnd::Stopped);
         stopped.finish(&gateway, &end);
-        assert_eq!(store.read(&context).unwrap(), None);
+        assert_eq!(store.read(&context, &scope).unwrap(), None);
 
         let mut session = hooks.session();
         session.observe("已命中目标，脚本停止", 0);
@@ -848,7 +1070,7 @@ mod tests {
         let end = session.end(true, 2);
         assert_eq!(end, FrlgEnd::Completed);
         session.finish(&gateway, &end);
-        let saved = store.read(&context).unwrap().unwrap();
+        let saved = store.read(&context, &scope).unwrap().unwrap();
         assert_eq!((saved.seed_ns1, saved.frame_ns1), (Some(-3), Some(12)));
         gateway.shutdown_drain().unwrap();
         let _ = fs::remove_dir_all(&dir);
@@ -1115,7 +1337,7 @@ mod tests {
     #[test]
     fn stage_fail_stops_at_the_print_whatever_follows() {
         const BEGIN: &str = "FRLG_STAGE|BEGIN|s|g|0|f|d|p|q|OR;x.IL:>=:90|!";
-        const MARKER: &str = "PRECALIBRATION_UPDATE|V=1|GAME=FR|NX=1|MODE=0|STARTUP=0|ENTRY=FORMAL|KIND=WILD|SEED_INDEX=-3|FRAME_PRE=12|FRAME_ENABLED=1";
+        const MARKER: &str = "PRECALIBRATION_UPDATE|V=2|GAME=FR|NX=1|MODE=0|STARTUP=0|ENTRY=FORMAL|KIND=WILD|PARITY=1|GIFT=0|SEED_INDEX=-3|FRAME_PRE=12|FRAME_ENABLED=1";
         let mut state = 0x2545_F491_4F6C_DD1Du64;
         let mut next = |n: u64| {
             state = state
@@ -1133,6 +1355,7 @@ mod tests {
             seed_startup_scheme: 0,
         };
         let store = Store::new(rig.dir.join("precalibration.json"));
+        let scope = FrameScope::for_run(&RunOptions::default()).unwrap();
         for case in 0..16 {
             let mut lines = Vec::new();
             let mut expected = 0;
@@ -1182,7 +1405,7 @@ mod tests {
                 &text,
                 FrlgRunHooks {
                     supervision: true,
-                    precalibration: Some((store.clone(), context.clone())),
+                    precalibration: Some((store.clone(), context.clone(), scope)),
                 },
             )
             .unwrap();
@@ -1209,7 +1432,7 @@ mod tests {
                     .ends_with("快捷登记失败"),
                 "case {case}: {state}"
             );
-            assert_eq!(store.read(&context).unwrap(), None, "case {case}");
+            assert_eq!(store.read(&context, &scope).unwrap(), None, "case {case}");
         }
     }
 

@@ -125,10 +125,12 @@ fn generated_main_matches_original_generator() {
     }
 }
 
-/// 开启“命中后更新预校准”时，生成结果与原版 `write_configured_project` 读同一份记录后的输出相同。
+/// 开启“命中后更新预校准”时，生成结果与原版 `5a5383f` 的 `write_configured_project` 读同一份记录后的
+/// 输出相同，只是完整命中标记换成 `c99cba4` 的 V=2 标记头（带 `PARITY`、`GIFT`，见 FR-05）。
+/// 记录都由方案 1 的运行写入；方案 0 的运行只沿用 Seed，不读方案 1 的帧值。
 #[test]
 fn precalibration_matches_original_generator() {
-    use frlg_automation::precalibration::{Context, Store};
+    use frlg_automation::precalibration::{Context, FrameScope, Store};
     let Some(package) = package() else {
         eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过预校准对拍");
         return;
@@ -154,13 +156,13 @@ fn precalibration_matches_original_generator() {
         &'static [(&'static str, i64)],
         &'static str,
     );
-    let cases: [Case; 4] = [
+    let cases: [Case; 5] = [
         (
             golbat(),
             RunOptions::default(),
             Entry::Formal,
             &[("seed_ns1", -2), ("frame_ns1", 15), ("seed_ns2", 9)],
-            "48882d2e763030a7e73c16becebc301147c5cdd728e5b234c8dfc987ba595376",
+            "94a9e0210dfd2515b4eb37900a5fb0a261c0ac5bce9fe9ec6af37d08f4a29f7b",
         ),
         (
             request(
@@ -176,7 +178,7 @@ fn precalibration_matches_original_generator() {
             RunOptions::default(),
             Entry::Timeline,
             &[("seed_ns2", 3), ("frame_ns2", -7)],
-            "c4da45568722766e8c7e7f6391a0df33498fcc249663e850e7d18c983aa46c70",
+            "f177ef8231a14d0cd35bd1c558976fced43ef61d3f412f5a73f7dca1e07701ab",
         ),
         (
             request(
@@ -189,26 +191,41 @@ fn precalibration_matches_original_generator() {
             Entry::Formal,
             // 正式版普通定点不沿用帧修正，只写 Seed。
             &[("seed_ns1", 5), ("frame_ns1", 99)],
-            "997be56498270f6a528e87d457dad9a0bc623729841d73ad2cd172888fa682cf",
+            "ef5c918d203142aacc289e1a5c438cdf81669582091533cbc1c903e5632b7f09",
         ),
         (
             golbat(),
             RunOptions::default(),
             Entry::Formal,
             &[],
-            "c6f0996836681006f4019bb22c96e87b8901b464eecd91bfba72f45576423545",
+            "0e5ff10cd98f3c4295ab548136cdde4c5a67aa5a4ff3034d01ab641fb2daeed5",
+        ),
+        (
+            golbat(),
+            RunOptions {
+                frame_parity_scheme: 0,
+                ..RunOptions::default()
+            },
+            Entry::Formal,
+            &[("seed_ns1", -2), ("frame_ns1", 15)],
+            "8193d22f6e1a80aa47e8319eedaf24c56ebffd4f9442ed6e70f016613d3a4956",
         ),
     ];
+    let written_by = FrameScope {
+        effective_parity_scheme: 1,
+        mystery_gift_enabled: false,
+    };
     for (index, (req, mut options, entry, values, expected)) in cases.into_iter().enumerate() {
         options.update_precalibration = true;
         let plan = search_best_plan(&req, &|| false).unwrap();
         let summary = PlanSummary::from_plan(&plan).unwrap();
         let context = Context::for_run(&summary, &options, entry).unwrap();
+        let scope = FrameScope::for_run(&options).unwrap();
         let store = Store::new(dir.join(format!("store-{index}.json")));
         if !values.is_empty() {
-            store.update(&context, values).unwrap();
+            store.update(&context, Some(&written_by), values).unwrap();
         }
-        let loaded = store.read(&context).unwrap();
+        let loaded = store.read(&context, &scope).unwrap();
         let out = dir.join(index.to_string());
         let project = frlg_automation::project::write_project_with(
             &package,
@@ -217,7 +234,7 @@ fn precalibration_matches_original_generator() {
             &summary,
             &options,
             json!({}),
-            Some((&context, loaded.as_ref())),
+            Some((&context, &scope, loaded.as_ref())),
         )
         .unwrap();
         let text = std::fs::read_to_string(&project.main).unwrap();

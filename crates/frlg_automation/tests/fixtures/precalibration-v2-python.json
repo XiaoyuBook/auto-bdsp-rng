@@ -1,0 +1,174 @@
+{
+ "marker": "PRECALIBRATION_UPDATE|V=2|GAME=FR|NX=1|MODE=0|STARTUP=0|ENTRY=FORMAL|KIND=WILD|SEED_INDEX=-1|FRAME_PRE=5|FRAME_ENABLED=1|PARITY=1|GIFT=0",
+ "store": {
+  "schema": 2,
+  "records": {
+   "8c574fc4eeb71cac3ebcc1ba56c132590cf51dde2dd141ad6fa4302c3cb7e812": {
+    "context": {
+     "game": "fr",
+     "nx_model": 1,
+     "seed_mode": 0,
+     "entry": "FORMAL",
+     "kind": "WILD",
+     "seed_startup_scheme": 0
+    },
+    "seed_ns2": null,
+    "seed_ns1": -1,
+    "frames": {
+     "parity=0;gift=0": {
+      "frame_ns1": 12
+     },
+     "parity=1;gift=1": {
+      "frame_ns1": 40
+     },
+     "parity=1;gift=0": {
+      "frame_ns1": 5
+     }
+    },
+    "legacy_frames": {},
+    "updated_at": "2026-12-19T08:39:22.632610+00:00"
+   },
+   "4d2bd5516d0bcf0b0b0463f8d48f9db642715222e2c50bfc3835e89bcbc9cda1": {
+    "context": {
+     "game": "lg",
+     "nx_model": 2,
+     "seed_mode": 3,
+     "entry": "TIMELINE",
+     "kind": "STATIC",
+     "seed_startup_scheme": 1
+    },
+    "seed_ns2": 7,
+    "seed_ns1": null,
+    "frames": {
+     "parity=1;gift=0": {
+      "frame_ns2": -9
+     }
+    },
+    "legacy_frames": {},
+    "updated_at": "2026-12-19T08:39:22.631630+00:00"
+   }
+  }
+ },
+ "reads": [
+  {
+   "context": {
+    "game": "fr",
+    "nx_model": 1,
+    "seed_mode": 0,
+    "entry": "FORMAL",
+    "kind": "WILD",
+    "seed_startup_scheme": 0
+   },
+   "scope": {
+    "parity": 0,
+    "gift": false
+   },
+   "record": {
+    "seed_ns1": -1,
+    "seed_ns2": null,
+    "frame_ns1": 12,
+    "frame_ns2": null
+   }
+  },
+  {
+   "context": {
+    "game": "fr",
+    "nx_model": 1,
+    "seed_mode": 0,
+    "entry": "FORMAL",
+    "kind": "WILD",
+    "seed_startup_scheme": 0
+   },
+   "scope": {
+    "parity": 1,
+    "gift": false
+   },
+   "record": {
+    "seed_ns1": -1,
+    "seed_ns2": null,
+    "frame_ns1": 5,
+    "frame_ns2": null
+   }
+  },
+  {
+   "context": {
+    "game": "fr",
+    "nx_model": 1,
+    "seed_mode": 0,
+    "entry": "FORMAL",
+    "kind": "WILD",
+    "seed_startup_scheme": 0
+   },
+   "scope": {
+    "parity": 1,
+    "gift": true
+   },
+   "record": {
+    "seed_ns1": -1,
+    "seed_ns2": null,
+    "frame_ns1": 40,
+    "frame_ns2": null
+   }
+  },
+  {
+   "context": {
+    "game": "lg",
+    "nx_model": 2,
+    "seed_mode": 3,
+    "entry": "TIMELINE",
+    "kind": "STATIC",
+    "seed_startup_scheme": 1
+   },
+   "scope": {
+    "parity": 0,
+    "gift": false
+   },
+   "record": {
+    "seed_ns1": null,
+    "seed_ns2": 7,
+    "frame_ns1": null,
+    "frame_ns2": null
+   }
+  },
+  {
+   "context": {
+    "game": "lg",
+    "nx_model": 2,
+    "seed_mode": 3,
+    "entry": "TIMELINE",
+    "kind": "STATIC",
+    "seed_startup_scheme": 1
+   },
+   "scope": {
+    "parity": 1,
+    "gift": false
+   },
+   "record": {
+    "seed_ns1": null,
+    "seed_ns2": 7,
+    "frame_ns1": null,
+    "frame_ns2": -9
+   }
+  },
+  {
+   "context": {
+    "game": "lg",
+    "nx_model": 2,
+    "seed_mode": 3,
+    "entry": "TIMELINE",
+    "kind": "STATIC",
+    "seed_startup_scheme": 1
+   },
+   "scope": {
+    "parity": 1,
+    "gift": true
+   },
+   "record": {
+    "seed_ns1": null,
+    "seed_ns2": 7,
+    "frame_ns1": null,
+    "frame_ns2": null
+   }
+  }
+ ]
+}

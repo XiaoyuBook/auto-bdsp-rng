@@ -209,3 +209,35 @@ $非目标闪光停止 = 0
     let duplicated = configure_template(&twice, &plan, &RunOptions::default()).unwrap_err();
     assert!(duplicated.contains("实际为 2 次"), "{duplicated}");
 }
+
+/// FR-04：按脚本自己的“目标帧 − N”下界判断能否执行。0.0.3 的 N 为 100：0 与 99 拒绝，100 通过；
+/// 超过 TV 阈值时改看 TV 下界。
+#[test]
+fn search_window_follows_the_package_lower_bound() {
+    use frlg_automation::project::check_search_window;
+    let script = "$最小消耗帧 = $目标消耗帧 - 100\n$最小TV消耗帧 = $目标消耗帧 - 1000\n$TV进入阈值 = 14400\n";
+    for advances in [0, 1, 50, 99] {
+        let error = check_search_window(script, advances).unwrap_err();
+        assert!(error.contains("小于 100"), "{error}");
+    }
+    for advances in [100, 101, 3000, 14400, 14401, 100_000] {
+        check_search_window(script, advances).unwrap();
+    }
+    // 属性：下界 N 任取，恰好在 N 处由拒绝变为通过。
+    for margin in [1u64, 7, 100, 500, 999] {
+        let script = format!("$最小消耗帧 = $目标消耗帧 - {margin}\n");
+        assert!(check_search_window(&script, margin - 1).is_err());
+        check_search_window(&script, margin).unwrap();
+    }
+    // TV 阈值较低时，超过阈值的目标按 TV 下界判断。
+    let tv =
+        "$最小消耗帧 = $目标消耗帧 - 100\n$最小TV消耗帧 = $目标消耗帧 - 1000\n$TV进入阈值 = 500\n";
+    assert!(
+        check_search_window(tv, 900)
+            .unwrap_err()
+            .contains("TV 路线")
+    );
+    check_search_window(tv, 1000).unwrap();
+    // 其他写法不检查。
+    check_search_window("$最小消耗帧 = 0\n", 0).unwrap();
+}

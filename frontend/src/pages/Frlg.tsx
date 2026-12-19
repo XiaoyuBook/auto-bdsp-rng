@@ -31,7 +31,7 @@ const ANY = { value: 'Any', label: '不限' };
 
 const DEFAULT_REQUEST: FrlgPlanRequest = {
   game: 'fr_nx', tid: 0, sid: 0, method: 'Static 1', category: 'Legend', location: '', pokemon: 'Mewtwo',
-  maxAdvances: 100000, minAdvances: 0, ivMin: [0, 0, 0, 0, 0, 0], ivMax: [31, 31, 31, 31, 31, 31],
+  maxAdvances: 100000, minAdvances: 3000, ivMin: [0, 0, 0, 0, 0, 0], ivMax: [31, 31, 31, 31, 31, 31],
   shiny: 'Star/Square', nature: 'Any', gender: 'Any', ability: 'Any', hiddenType: 'Any', seedMode: null,
   directMode: false, directSeed: null, directAdvances: null,
 };
@@ -298,7 +298,7 @@ export function FrlgPage() {
                 {['Any', ...options.hiddenTypes].map((value) => <option key={value} value={value}>{value === 'Any' ? '不限' : value}</option>)}
               </select>
             </div>
-            <div className="lrow">{rowKey('帧数范围', '原版默认 0 至 100000。')}
+            <div className="lrow">{rowKey('帧数范围', '原版默认 3000 至 100000。2.0 脚本以目标帧减 100 作为搜索下界，目标帧低于 100 时无法运行。')}
               <span className="row">
                 <NumInput aria-label="最小帧数" value={request.minAdvances} min={0} max={10000000} width={96} onChange={(minAdvances) => edit({ minAdvances })} />
                 <NumInput aria-label="最大帧数" value={request.maxAdvances} min={0} max={10000000} width={96} onChange={(maxAdvances) => edit({ maxAdvances })} />

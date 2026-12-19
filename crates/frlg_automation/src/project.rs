@@ -11,7 +11,7 @@ use std::{
 
 use frlg_rng::{data, planner::PlanResult};
 
-use crate::precalibration::{Context, Record, apply_runtime_text};
+use crate::precalibration::{Context, FrameScope, Record, apply_runtime_text};
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -68,6 +68,9 @@ pub struct RunOptions {
     pub debug_log_output: i64,
     /// 0 = F1/F2，1 = 菜单。
     pub frame_parity_scheme: i64,
+    /// 当前存档已开启神秘礼物。开启时帧奇偶只能用方案 1，预校准帧值按此分开记录
+    /// （原版 c99cba4 `mystery_gift_enabled`）。
+    pub mystery_gift_enabled: bool,
     pub reverse_expansion: Option<ReverseExpansion>,
     pub togepi_seed_reverse_frame_half_width: Option<i64>,
     pub record_shiny_video: bool,
@@ -90,6 +93,7 @@ impl Default for RunOptions {
             update_precalibration: false,
             debug_log_output: 1,
             frame_parity_scheme: 1,
+            mystery_gift_enabled: false,
             reverse_expansion: None,
             togepi_seed_reverse_frame_half_width: None,
             record_shiny_video: false,
@@ -268,6 +272,9 @@ pub fn user_values(plan: &PlanSummary, options: &RunOptions) -> Result<Values, S
     if !(0..=1).contains(&options.frame_parity_scheme) {
         return Err("奇偶调整方案只能是0（F1/F2）或1（菜单）".into());
     }
+    if options.mystery_gift_enabled && options.frame_parity_scheme != 1 {
+        return Err("当前存档开启神秘礼物，生成计划的有效帧奇偶必须为方案 1".into());
+    }
     reverse_expansion_values(options)?;
     let wild = plan.is_wild();
     if options.item_rng_mode && !wild {
@@ -429,7 +436,42 @@ pub fn configure_template(
     for (name, value) in advanced_values(plan, options)? {
         configured = replace_assignment(&configured, name, &value, false)?;
     }
-    set_home_buffer_adaptive(&configured, options.home_buffer_adaptive_threshold)
+    let configured = set_home_buffer_adaptive(&configured, options.home_buffer_adaptive_threshold)?;
+    check_search_window(&configured, plan.advances)?;
+    Ok(configured)
+}
+
+/// 2.0 脚本以 `$目标消耗帧 - N` 作为消耗帧搜索下界（0.0.3 为 100，TV 路线为 1000），
+/// 下界为负时会在唤醒游戏之后才报错退出。这里按所选脚本自己的写法在生成时拒绝，
+/// 不把界面默认值当作强制下限。脚本改用其他写法时不做此项检查。
+pub fn check_search_window(configured: &str, advances: u64) -> Result<(), String> {
+    let margin = |name: &str| -> Option<u64> {
+        let pattern = Regex::new(&format!(
+            r"(?m)^\${}\s*=\s*\$目标消耗帧\s*-\s*(\d+)\s*$",
+            regex::escape(name)
+        ))
+        .expect("变量名已转义");
+        pattern.captures(configured)?[1].parse().ok()
+    };
+    let threshold = Regex::new(r"(?m)^\$TV进入阈值\s*=\s*(\d+)\s*$")
+        .expect("固定正则")
+        .captures(configured)
+        .and_then(|caps| caps[1].parse::<u64>().ok());
+    let tv = threshold.is_some_and(|threshold| advances > threshold);
+    let (name, label) = if tv {
+        ("最小TV消耗帧", "TV 路线")
+    } else {
+        ("最小消耗帧", "普通路线")
+    };
+    if let Some(margin) = margin(name)
+        && advances < margin
+    {
+        return Err(format!(
+            "目标帧数 {advances} 小于 {margin}：2.0 脚本{label}以“目标帧数 − {margin}”作为搜索下界，\
+             下界为负会在唤醒游戏后拒绝运行。请把最小帧数调到 {margin} 以上（原版界面默认 3000）后重新搜索"
+        ));
+    }
+    Ok(())
 }
 
 /// 原版 `_apply_home_buffer_adaptive_classifier_text` 的开关部分：0.0.3 母本已内置分类器，
@@ -500,7 +542,7 @@ pub fn write_project_with(
     plan: &PlanSummary,
     options: &RunOptions,
     plan_json: Value,
-    precalibration: Option<(&Context, Option<&Record>)>,
+    precalibration: Option<(&Context, &FrameScope, Option<&Record>)>,
 ) -> Result<Project, String> {
     if options.japanese_starter {
         return Err("日版御三家临时模式 10 尚未接入，请关闭该选项".into());
@@ -510,8 +552,8 @@ pub fn write_project_with(
         .map_err(|e| format!("2.0 脚本包缺少所选入口 {}: {e}", template_path.display()))?;
     let mut configured =
         configure_template(template.trim_start_matches('\u{feff}'), plan, options)?;
-    if let Some((context, loaded)) = precalibration {
-        configured = apply_runtime_text(&configured, context, loaded)?;
+    if let Some((context, scope, loaded)) = precalibration {
+        configured = apply_runtime_text(&configured, context, scope, loaded)?;
     }
     fs::create_dir_all(out_dir).map_err(|e| format!("无法创建运行工程目录: {e}"))?;
     let main = out_dir.join("main.ecs");
@@ -535,9 +577,10 @@ pub fn write_project_with(
         "advanced_values": advanced.iter().map(|(k, v)| (k.to_string(), v.to_json())).collect::<serde_json::Map<_, _>>(),
         "precalibration": {
             "enabled": precalibration.is_some(),
-            "context_key": precalibration.map(|(context, _)| context.key()),
-            "frame_enabled": precalibration.map(|(context, _)| context.frame_enabled()),
-            "loaded": precalibration.and_then(|(_, loaded)| loaded).map(|r| json!({
+            "context_key": precalibration.map(|(context, _, _)| context.key()),
+            "frame_scope": precalibration.map(|(_, scope, _)| scope.to_json()),
+            "frame_enabled": precalibration.map(|(context, _, _)| context.frame_enabled()),
+            "loaded": precalibration.and_then(|(_, _, loaded)| loaded).map(|r| json!({
                 "seed_ns1": r.seed_ns1, "seed_ns2": r.seed_ns2, "frame_ns1": r.frame_ns1, "frame_ns2": r.frame_ns2,
             })),
         },

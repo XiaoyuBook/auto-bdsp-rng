@@ -2,10 +2,15 @@
 //! `_apply_regular_precalibration_runtime_text`）。
 //!
 //! 开启后，生成工程时读出同一上下文（版本、机型、Seed 模式、启动方案、入口、流程类型）上次完整命中时的
-//! Seed 累计修正索引与消耗帧修正，写进脚本；脚本在完整命中目标时输出 `PRECALIBRATION_UPDATE|…`，
-//! 宿主在运行正常结束后把它存回记录。记录文件格式与原版相同，可直接沿用原版的 `precalibration.json`。
+//! Seed 累计修正索引，以及同一帧作用域（有效帧奇偶方案、神秘礼物状态）下的消耗帧修正，写进脚本；
+//! 脚本在完整命中目标时输出 `PRECALIBRATION_UPDATE|…`，宿主在运行正常结束后把它存回记录。
+//!
+//! 记录文件与原版 frlg-auto-rng `c99cba4` 的 schema 2 相同：Seed 值按上下文共享，帧值按作用域分开存放
+//! （FR-05）。schema 1 文件可读；其中的帧值作用域未知，只作为历史保留、不再自动沿用。首次写入时先把
+//! schema 1 原件逐字节备份到不覆盖的 `*.schema1-*.bak`，再整体升级为 schema 2。
 
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -17,17 +22,12 @@ use sha2::{Digest, Sha256};
 
 use crate::project::{Entry, PlanSummary, RunOptions};
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
+pub const LEGACY_SCHEMA_VERSION: i64 = 1;
 pub const MARKER_PREFIX: &str = "PRECALIBRATION_UPDATE";
 const RUNTIME_MARKER: &str = "# GUI_PRECALIBRATION_V1";
-const RECORD_FIELDS: [&str; 6] = [
-    "seed_ns1",
-    "seed_ns2",
-    "frame_ns1",
-    "frame_ns2",
-    "held_pre",
-    "pickup_pre",
-];
+const SEED_FIELDS: [&str; 2] = ["seed_ns1", "seed_ns2"];
+const FRAME_FIELDS: [&str; 4] = ["frame_ns1", "frame_ns2", "held_pre", "pickup_pre"];
 
 /// 流程类型。普通运行只有定点与野生，御三家和孵蛋由各自流程使用。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,12 +47,89 @@ impl Kind {
             Self::Starter => "STARTER",
         }
     }
+
+    /// 原版 `normalize_kind` 接受的写法。
+    fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_uppercase().as_str() {
+            "STATIC" | "定点" => Some(Self::Static),
+            "WILD" | "野生" => Some(Self::Wild),
+            "EGG" | "孵蛋" => Some(Self::Egg),
+            "STARTER" | "御三家" => Some(Self::Starter),
+            _ => None,
+        }
+    }
 }
 
 fn entry_str(entry: Entry) -> &'static str {
     match entry {
         Entry::Formal => "FORMAL",
         Entry::Timeline => "TIMELINE",
+    }
+}
+
+/// 原版 `normalize_entry`。
+fn parse_entry(text: &str) -> Option<Entry> {
+    match text.trim().to_uppercase().as_str() {
+        "FORMAL" | "正式" | "正式版" | "WAIT" => Some(Entry::Formal),
+        "TIMELINE" | "时间轴" | "时间轴版" | "TV" => Some(Entry::Timeline),
+        _ => None,
+    }
+}
+
+/// 原版 `normalize_game`。
+fn parse_game(text: &str) -> Option<&'static str> {
+    let text = text.trim().to_lowercase();
+    if ["fr", "火红", "firered", "fire red", "fire_red"].contains(&text.as_str())
+        || text.starts_with("fr_")
+    {
+        Some("fr")
+    } else if ["lg", "叶绿", "leafgreen", "leaf green", "leaf_green"].contains(&text.as_str())
+        || text.starts_with("lg_")
+    {
+        Some("lg")
+    } else {
+        None
+    }
+}
+
+/// 帧值的作用域：有效帧奇偶方案与神秘礼物状态（原版 `PrecalibrationFrameScope`）。
+/// 两种方案的帧修正含义不同，只能在相同作用域内沿用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameScope {
+    pub effective_parity_scheme: u8,
+    pub mystery_gift_enabled: bool,
+}
+
+impl FrameScope {
+    /// 普通运行的作用域（原版 `resolve_frame_parity`，非孵蛋）。神秘礼物开启时只能用方案 1。
+    pub fn for_run(options: &RunOptions) -> Result<Self, String> {
+        let requested = match options.frame_parity_scheme {
+            n @ (0 | 1) => n as u8,
+            _ => return Err("帧奇偶方案必须是整数 0 或 1".into()),
+        };
+        if options.mystery_gift_enabled && requested != 1 {
+            return Err("当前存档开启神秘礼物，生成计划的有效帧奇偶必须为方案 1".into());
+        }
+        Ok(Self {
+            effective_parity_scheme: requested,
+            mystery_gift_enabled: options.mystery_gift_enabled,
+        })
+    }
+
+    /// 原版 `frame_scope_key`。
+    pub fn key(&self) -> String {
+        format!(
+            "parity={};gift={}",
+            self.effective_parity_scheme,
+            u8::from(self.mystery_gift_enabled)
+        )
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "effective_parity_scheme": self.effective_parity_scheme,
+            "mystery_gift_enabled": self.mystery_gift_enabled,
+        })
     }
 }
 
@@ -71,14 +148,8 @@ pub struct Context {
 impl Context {
     /// 普通 2.0 运行的上下文（原版 `_plan_precalibration_context`）。
     pub fn for_run(plan: &PlanSummary, options: &RunOptions, entry: Entry) -> Result<Self, String> {
-        let game = plan.game.to_lowercase();
-        let game = if game.starts_with("fr") {
-            "fr"
-        } else if game.starts_with("lg") {
-            "lg"
-        } else {
-            return Err(format!("预校准上下文的游戏无效: {:?}", plan.game));
-        };
+        let game = parse_game(&plan.game)
+            .ok_or_else(|| format!("预校准上下文的游戏无效: {:?}", plan.game))?;
         let nx_model = match options.nx_model {
             Some(n @ (1 | 2)) => n as u8,
             Some(_) => return Err("预校准上下文的NX机型必须是1或2".into()),
@@ -104,6 +175,50 @@ impl Context {
                 Kind::Static
             },
             seed_startup_scheme,
+        })
+    }
+
+    /// 原版 `normalize_context`：记录中的上下文对象。缺 `seed_startup_scheme` 视为 0。
+    fn from_json(value: &Value) -> Result<Self, String> {
+        let map = value.as_object().ok_or("预校准上下文必须是对象")?;
+        let field = |key: &str| {
+            map.get(key)
+                .ok_or_else(|| format!("预校准上下文缺少字段: {key}"))
+        };
+        let text = |key: &str| -> Result<String, String> {
+            Ok(match field(key)? {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+        };
+        let int = |value: &Value| -> Option<i64> {
+            match value {
+                Value::Number(n) => n.as_i64(),
+                Value::Bool(b) => Some(i64::from(*b)),
+                Value::String(s) => s.trim().parse().ok(),
+                _ => None,
+            }
+        };
+        let game = parse_game(&text("game")?).ok_or("预校准上下文的游戏无效")?;
+        let nx_model = int(field("nx_model")?)
+            .filter(|n| matches!(n, 1 | 2))
+            .ok_or("预校准上下文的NX机型必须是1或2")?;
+        let seed_mode = int(field("seed_mode")?)
+            .filter(|n| (0..=10).contains(n))
+            .ok_or("预校准上下文的Seed模式必须在0-10之间")?;
+        let startup = match map.get("seed_startup_scheme") {
+            None => 0,
+            Some(value) => int(value)
+                .filter(|n| matches!(n, 0 | 1))
+                .ok_or("预校准上下文的Seed启动方案必须是0或1")?,
+        };
+        Ok(Self {
+            game,
+            nx_model: nx_model as u8,
+            seed_mode: seed_mode as u8,
+            entry: parse_entry(&text("entry")?).ok_or("预校准上下文的脚本入口无效")?,
+            kind: Kind::parse(&text("kind")?).ok_or("预校准上下文的流程类型无效")?,
+            seed_startup_scheme: startup as u8,
         })
     }
 
@@ -163,20 +278,6 @@ impl Context {
             "frame_ns2"
         }
     }
-
-    fn matches(&self, value: &Value) -> bool {
-        let Some(map) = value.as_object() else {
-            return false;
-        };
-        let text = |key: &str| map.get(key).and_then(Value::as_str);
-        let int = |key: &str| map.get(key).and_then(Value::as_i64);
-        text("game") == Some(self.game)
-            && int("nx_model") == Some(i64::from(self.nx_model))
-            && int("seed_mode") == Some(i64::from(self.seed_mode))
-            && text("entry") == Some(entry_str(self.entry))
-            && text("kind") == Some(self.kind.as_str())
-            && int("seed_startup_scheme").unwrap_or(0) == i64::from(self.seed_startup_scheme)
-    }
 }
 
 fn sha_hex(text: &str) -> String {
@@ -199,7 +300,20 @@ fn check_value(name: &str, value: i64) -> Result<(), String> {
     }
 }
 
-/// 一条记录中已保存的值。
+/// 解析一个可为空的整数值（原版只接受真正的整数，布尔值不算）。
+fn optional_int(name: &str, value: Option<&Value>) -> Result<Option<i64>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) if n.is_i64() => {
+            let value = n.as_i64().expect("已检查");
+            check_value(name, value)?;
+            Ok(Some(value))
+        }
+        Some(_) => Err(format!("预校准值{name}必须是整数")),
+    }
+}
+
+/// 按作用域取出的、可直接用于本次运行的值。帧值只来自当前作用域。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Record {
     pub seed_ns1: Option<i64>,
@@ -224,7 +338,7 @@ impl Record {
         }
     }
 
-    fn set(&mut self, name: &str, value: i64) {
+    fn set(&mut self, name: &str, value: Option<i64>) {
         let slot = match name {
             "seed_ns1" => &mut self.seed_ns1,
             "seed_ns2" => &mut self.seed_ns2,
@@ -233,44 +347,135 @@ impl Record {
             "held_pre" => &mut self.held_pre,
             _ => &mut self.pickup_pre,
         };
-        *slot = Some(value);
+        *slot = value;
+    }
+}
+
+/// 文件中的一条记录（schema 2 形式）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stored {
+    context: Context,
+    seeds: BTreeMap<&'static str, Option<i64>>,
+    /// 作用域键 → 帧字段 → 值。
+    frames: BTreeMap<String, BTreeMap<String, Option<i64>>>,
+    /// schema 1 留下的、作用域未知的帧值。只保留，不沿用。
+    legacy_frames: BTreeMap<String, Option<i64>>,
+    updated_at: Option<String>,
+}
+
+impl Stored {
+    fn empty(context: &Context) -> Self {
+        Self {
+            context: context.clone(),
+            seeds: SEED_FIELDS.iter().map(|name| (*name, None)).collect(),
+            frames: BTreeMap::new(),
+            legacy_frames: BTreeMap::new(),
+            updated_at: None,
+        }
     }
 
-    fn from_json(value: &Value, context: &Context) -> Result<Self, String> {
-        let map = value.as_object().ok_or("预校准记录与当前上下文不一致")?;
-        if !map.get("context").is_some_and(|c| context.matches(c)) {
-            return Err("预校准记录与当前上下文不一致".into());
+    /// 原版 `_normalize_storage_record` 加 `_validate_storage_record`。
+    fn parse(value: &Value, schema: i64) -> Result<Self, String> {
+        let map = value.as_object().ok_or("预校准记录不是对象，原文件保留")?;
+        let context = Context::from_json(map.get("context").unwrap_or(&Value::Null))?;
+        let mut stored = Self::empty(&context);
+        for name in SEED_FIELDS {
+            stored
+                .seeds
+                .insert(name, optional_int(name, map.get(name))?);
         }
-        let mut record = Self::default();
-        for name in RECORD_FIELDS {
-            match map.get(name) {
-                None | Some(Value::Null) => {}
-                Some(Value::Number(n)) if n.is_i64() => {
-                    let v = n.as_i64().expect("已检查");
-                    check_value(name, v)?;
-                    record.set(name, v);
+        let frame_values =
+            |values: &Map<String, Value>| -> Result<BTreeMap<String, Option<i64>>, String> {
+                values
+                    .iter()
+                    .map(|(name, value)| {
+                        if !FRAME_FIELDS.contains(&name.as_str()) {
+                            return Err(format!("预校准帧作用域包含未知字段{name}"));
+                        }
+                        Ok((name.clone(), optional_int(name, Some(value))?))
+                    })
+                    .collect()
+            };
+        if schema == LEGACY_SCHEMA_VERSION {
+            for name in FRAME_FIELDS {
+                if let Some(value) = map.get(name) {
+                    stored
+                        .legacy_frames
+                        .insert(name.to_owned(), optional_int(name, Some(value))?);
                 }
-                Some(_) => return Err(format!("预校准记录字段{name}必须是整数")),
+            }
+        } else {
+            let empty = Map::new();
+            let frames = match map.get("frames") {
+                None => &empty,
+                Some(Value::Object(frames)) => frames,
+                Some(_) => return Err("预校准记录帧作用域格式无效，原文件保留".into()),
+            };
+            for (scope, values) in frames {
+                let values = values.as_object().ok_or("预校准帧作用域记录格式无效")?;
+                stored.frames.insert(scope.clone(), frame_values(values)?);
+            }
+            match map.get("legacy_frames") {
+                None => {}
+                Some(Value::Object(values)) => stored.legacy_frames = frame_values(values)?,
+                Some(_) => return Err("预校准记录帧作用域格式无效，原文件保留".into()),
             }
         }
         match map.get("updated_at") {
             None => {}
-            Some(Value::String(s)) => record.updated_at = Some(s.clone()),
+            Some(Value::String(at)) => stored.updated_at = Some(at.clone()),
             Some(_) => return Err("预校准记录更新时间格式无效".into()),
         }
-        Ok(record)
+        Ok(stored)
     }
 
-    fn to_json(&self, context: &Context) -> Value {
+    fn to_json(&self) -> Value {
         let mut map = Map::new();
-        map.insert("context".into(), context.to_json());
-        for name in RECORD_FIELDS {
-            map.insert(name.into(), self.get(name).map_or(Value::Null, Value::from));
+        map.insert("context".into(), self.context.to_json());
+        for (name, value) in &self.seeds {
+            map.insert((*name).into(), value.map_or(Value::Null, Value::from));
         }
+        let values = |values: &BTreeMap<String, Option<i64>>| -> Value {
+            Value::Object(
+                values
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.map_or(Value::Null, Value::from)))
+                    .collect(),
+            )
+        };
+        map.insert(
+            "frames".into(),
+            Value::Object(
+                self.frames
+                    .iter()
+                    .map(|(scope, entries)| (scope.clone(), values(entries)))
+                    .collect(),
+            ),
+        );
+        map.insert("legacy_frames".into(), values(&self.legacy_frames));
         if let Some(at) = &self.updated_at {
             map.insert("updated_at".into(), Value::String(at.clone()));
         }
         Value::Object(map)
+    }
+
+    /// 本次运行可用的值：Seed 按上下文，帧值只取 `scope` 下的。
+    fn view(&self, scope: Option<&FrameScope>) -> Record {
+        let mut record = Record {
+            updated_at: self.updated_at.clone(),
+            ..Record::default()
+        };
+        for (name, value) in &self.seeds {
+            record.set(name, *value);
+        }
+        if let Some(values) = scope.and_then(|scope| self.frames.get(&scope.key())) {
+            for (name, value) in values {
+                if value.is_some() {
+                    record.set(name, *value);
+                }
+            }
+        }
+        record
     }
 }
 
@@ -285,95 +490,183 @@ impl Store {
         Self { path: path.into() }
     }
 
-    fn load(&self) -> Result<Map<String, Value>, String> {
+    /// 读取全部记录并逐条校验（原版 `load_store`）。返回原件的 schema 与按键的记录。
+    fn load(&self) -> Result<(Option<i64>, BTreeMap<String, Stored>), String> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok((None, BTreeMap::new()));
+            }
             Err(error) => return Err(format!("预校准记录读取失败，原文件保留: {error}")),
         };
         let payload: Value = serde_json::from_slice(&bytes)
             .map_err(|error| format!("预校准记录读取失败，原文件保留: {error}"))?;
-        if payload.get("schema").and_then(Value::as_i64) != Some(SCHEMA_VERSION) {
-            return Err("预校准记录格式或版本不支持，原文件保留".into());
-        }
-        payload
+        let schema = payload
+            .get("schema")
+            .and_then(Value::as_i64)
+            .filter(|schema| [LEGACY_SCHEMA_VERSION, SCHEMA_VERSION].contains(schema))
+            .ok_or("预校准记录格式或版本不支持，原文件保留")?;
+        let records = payload
             .get("records")
             .and_then(Value::as_object)
-            .cloned()
-            .ok_or_else(|| "预校准记录缺少records对象，原文件保留".into())
-    }
-
-    /// 读取上下文对应的记录。方案 0 兼容启动方案分开前的旧键。
-    pub fn read(&self, context: &Context) -> Result<Option<Record>, String> {
-        let records = self.load()?;
-        let raw = records.get(&context.key()).or_else(|| {
-            (context.seed_startup_scheme == 0)
-                .then(|| records.get(&context.legacy_key()))
-                .flatten()
-        });
-        raw.map(|raw| Record::from_json(raw, context)).transpose()
-    }
-
-    /// 合并新值并原子写回。
-    pub fn update(&self, context: &Context, updates: &[(&str, i64)]) -> Result<Record, String> {
-        let mut records = self.load()?;
-        let key = context.key();
-        let mut legacy = None;
-        let mut old = records.get(&key).cloned();
-        if old.is_none() && context.seed_startup_scheme == 0 {
-            let legacy_key = context.legacy_key();
-            old = records.get(&legacy_key).cloned();
-            legacy = Some(legacy_key);
+            .ok_or("预校准记录缺少records对象，原文件保留")?;
+        let mut parsed = BTreeMap::new();
+        for (key, record) in records {
+            let stored = Stored::parse(record, schema)
+                .map_err(|error| format!("预校准记录格式无效，原文件保留: {error}"))?;
+            parsed.insert(key.clone(), stored);
         }
-        let mut record = match old {
-            Some(old) => Record::from_json(&old, context)?,
-            None => Record::default(),
-        };
+        Ok((Some(schema), parsed))
+    }
+
+    fn find<'a>(
+        records: &'a BTreeMap<String, Stored>,
+        context: &Context,
+    ) -> Option<(String, &'a Stored)> {
+        let key = context.key();
+        if let Some(stored) = records.get(&key) {
+            return Some((key, stored));
+        }
+        // 启动方案分开记录之前的旧键只能当作方案 0 读取。
+        (context.seed_startup_scheme == 0)
+            .then(|| context.legacy_key())
+            .and_then(|key| records.get(&key).map(|stored| (key, stored)))
+    }
+
+    /// 读取上下文对应的记录，帧值只取 `scope` 下的（原版 `read_record`）。
+    pub fn read(&self, context: &Context, scope: &FrameScope) -> Result<Option<Record>, String> {
+        let (_, records) = self.load()?;
+        match Self::find(&records, context) {
+            None => Ok(None),
+            Some((_, stored)) if stored.context == *context => Ok(Some(stored.view(Some(scope)))),
+            Some(_) => Err("预校准记录与当前上下文不一致".into()),
+        }
+    }
+
+    /// 合并 Seed 值和一个明确作用域下的帧值，原子写回（原版 `update_record`）。
+    /// 写帧值必须给出作用域；schema 1 原件先逐字节备份再升级。
+    pub fn update(
+        &self,
+        context: &Context,
+        scope: Option<&FrameScope>,
+        updates: &[(&str, i64)],
+    ) -> Result<Record, String> {
         for (name, value) in updates {
-            if !RECORD_FIELDS.contains(name) {
+            if !SEED_FIELDS.contains(name) && !FRAME_FIELDS.contains(name) {
                 return Err(format!("预校准更新包含未知字段: {name}"));
             }
             check_value(name, *value)?;
-            record.set(name, *value);
         }
-        record.updated_at = Some(utc_now_iso());
-        records.insert(key.clone(), record.to_json(context));
-        if let Some(legacy) = legacy.filter(|legacy| *legacy != key) {
-            records.remove(&legacy);
+        let has_frames = updates.iter().any(|(name, _)| FRAME_FIELDS.contains(name));
+        if has_frames && scope.is_none() {
+            return Err("写入预校准帧值必须明确提供奇偶/礼物作用域".into());
         }
-        let payload = json!({"schema": SCHEMA_VERSION, "records": records});
-        write_atomic(&self.path, &payload)
+        let (schema, mut records) = self.load()?;
+        let key = context.key();
+        let found = Self::find(&records, context).map(|(key, stored)| (key, stored.clone()));
+        let mut stored = match found {
+            Some((_, stored)) if stored.context != *context => {
+                return Err("预校准记录与当前上下文不一致".into());
+            }
+            Some((old_key, stored)) => {
+                if old_key != key {
+                    records.remove(&old_key);
+                }
+                stored
+            }
+            None => Stored::empty(context),
+        };
+        for (name, value) in updates {
+            if let Some(seed) = SEED_FIELDS.iter().find(|seed| *seed == name) {
+                stored.seeds.insert(seed, Some(*value));
+            } else if let Some(scope) = scope {
+                stored
+                    .frames
+                    .entry(scope.key())
+                    .or_default()
+                    .insert((*name).to_owned(), Some(*value));
+            }
+        }
+        stored.updated_at = Some(utc_now_iso());
+        let view = stored.view(scope);
+        records.insert(key, stored);
+        if schema == Some(LEGACY_SCHEMA_VERSION) {
+            backup_legacy(&self.path)
+                .map_err(|error| format!("预校准旧记录备份失败，原文件保留: {error}"))?;
+        }
+        let payload = json!({
+            "schema": SCHEMA_VERSION,
+            "records": records
+                .iter()
+                .map(|(key, stored)| (key.clone(), stored.to_json()))
+                .collect::<Map<_, _>>(),
+        });
+        let mut text = serde_json::to_string_pretty(&payload).expect("JSON 可序列化");
+        text.push('\n');
+        if let Some(dir) = self.path.parent() {
+            fs::create_dir_all(dir).map_err(|error| format!("预校准记录写入失败: {error}"))?;
+        }
+        ecs_assets::atomic_write_bytes(&self.path, text.as_bytes())
             .map_err(|error| format!("预校准记录写入失败: {error}"))?;
-        Ok(record)
+        Ok(view)
     }
 
     /// 从一次运行的输出中取完整命中标记并保存。没有标记返回 `Ok(None)`。
+    /// `scope` 是生成时写进脚本的帧作用域；V=2 标记的作用域必须与之相同（原版 `update_from_manifest`）。
     pub fn update_from_output(
         &self,
         context: &Context,
+        scope: &FrameScope,
         output: &str,
     ) -> Result<Option<Record>, String> {
         if !output.contains(MARKER_PREFIX) {
             return Ok(None);
         }
         let marker = parse_marker(output).ok_or("预校准成功标记不完整或格式无效，未更新记录")?;
+        if marker.scope.is_some_and(|marked| marked != *scope) {
+            return Err("预校准成功标记的帧作用域与生成清单不一致，未更新记录".into());
+        }
         let updates = marker
             .updates(context)
             .ok_or("预校准成功标记与本次生成上下文不一致，未更新记录")?;
         let pairs: Vec<(&str, i64)> = updates.iter().map(|(k, v)| (*k, *v)).collect();
-        self.update(context, &pairs).map(Some)
+        self.update(context, marker.scope.as_ref(), &pairs)
+            .map(Some)
     }
 }
 
-fn write_atomic(path: &Path, payload: &Value) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+/// 把 schema 1 原件逐字节复制到不覆盖已有文件的唯一备份名。
+fn backup_legacy(path: &Path) -> io::Result<PathBuf> {
+    use std::io::Write;
+    let bytes = fs::read(path)?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for attempt in 0u32.. {
+        let backup = path.with_file_name(format!(
+            "{name}.schema1-{stamp:x}{:04x}{attempt:x}.bak",
+            std::process::id() & 0xFFFF
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup)
+        {
+            Ok(mut file) => {
+                file.write_all(&bytes)?;
+                file.sync_all()?;
+                return Ok(backup);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
     }
-    let temp = path.with_extension("json.tmp");
-    let mut text = serde_json::to_string_pretty(payload).map_err(io::Error::other)?;
-    text.push('\n');
-    fs::write(&temp, text)?;
-    fs::rename(&temp, path)
+    unreachable!("序号不会耗尽")
 }
 
 /// 与 Python `datetime.now(timezone.utc).isoformat()` 相同的格式。
@@ -405,6 +698,7 @@ fn utc_now_iso() -> String {
 /// 脚本输出的完整命中标记。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Marker {
+    version: i64,
     game: String,
     nx: i64,
     mode: i64,
@@ -416,9 +710,12 @@ pub struct Marker {
     frame_enabled: i64,
     held_pre: Option<i64>,
     pickup_pre: Option<i64>,
+    /// V=2 标记携带的帧作用域。
+    scope: Option<FrameScope>,
 }
 
-/// 解析输出中第一个完整标记（原版 `parse_marker`）。
+/// 解析输出中第一个完整标记（原版 `parse_marker`）。V=1 与 V=2 都接受；
+/// V=2 必须带 `PARITY`、`GIFT`。原版另有目标出闪证据（`EVIDENCE`），本应用生成的工程不输出，见到即拒绝。
 pub fn parse_marker(text: &str) -> Option<Marker> {
     let start = text.find(MARKER_PREFIX)?;
     let line = text[start..].lines().next()?;
@@ -442,6 +739,12 @@ pub fn parse_marker(text: &str) -> Option<Marker> {
                 | "FRAME_ENABLED"
                 | "HELD_PRE"
                 | "PICKUP_PRE"
+                | "PARITY"
+                | "GIFT"
+                | "TARGET_DEX"
+                | "ROUND"
+                | "SHINY_STAGE"
+                | "SHINY_END"
         );
         let value = if int_field {
             Value::from(python_int(value)?)
@@ -452,10 +755,20 @@ pub fn parse_marker(text: &str) -> Option<Marker> {
     }
     let int = |key: &str| fields.get(key).and_then(Value::as_i64);
     let text = |key: &str| fields.get(key).and_then(Value::as_str).map(str::to_owned);
-    if int("V")? != SCHEMA_VERSION {
+    let version = int("V").filter(|v| [LEGACY_SCHEMA_VERSION, SCHEMA_VERSION].contains(v))?;
+    if fields.contains_key("EVIDENCE") {
         return None;
     }
+    let scope = if version == SCHEMA_VERSION {
+        Some(FrameScope {
+            effective_parity_scheme: int("PARITY").filter(|n| matches!(n, 0 | 1))? as u8,
+            mystery_gift_enabled: int("GIFT").filter(|n| matches!(n, 0 | 1))? == 1,
+        })
+    } else {
+        None
+    };
     let marker = Marker {
+        version,
         game: text("GAME")?,
         nx: int("NX").filter(|n| matches!(n, 1 | 2))?,
         mode: int("MODE").filter(|n| (0..=10).contains(n))?,
@@ -467,6 +780,7 @@ pub fn parse_marker(text: &str) -> Option<Marker> {
         frame_enabled: int("FRAME_ENABLED").filter(|n| matches!(n, 0 | 1))?,
         held_pre: int("HELD_PRE"),
         pickup_pre: int("PICKUP_PRE"),
+        scope,
     };
     if !matches!(marker.startup, 0 | 1) {
         return None;
@@ -487,17 +801,14 @@ fn python_int(text: &str) -> Option<i64> {
 
 impl Marker {
     /// 与上下文完全一致时返回要保存的字段（原版 `marker_updates`）。
+    /// V=1 标记没有帧作用域，只保存 Seed。
     pub fn updates(&self, context: &Context) -> Option<Vec<(&'static str, i64)>> {
-        let game = self.game.to_lowercase();
-        let game_ok = (game == "fr" || game == "火红" || game.starts_with("fr_"))
-            && context.game == "fr"
-            || (game == "lg" || game == "叶绿" || game.starts_with("lg_")) && context.game == "lg";
-        if !game_ok
+        if parse_game(&self.game) != Some(context.game)
             || self.nx != i64::from(context.nx_model)
             || self.mode != i64::from(context.seed_mode)
             || self.startup != i64::from(context.seed_startup_scheme)
-            || self.entry.to_uppercase() != entry_str(context.entry)
-            || self.kind.to_uppercase() != context.kind.as_str()
+            || parse_entry(&self.entry) != Some(context.entry)
+            || Kind::parse(&self.kind) != Some(context.kind)
         {
             return None;
         }
@@ -507,12 +818,14 @@ impl Marker {
             let (held, pickup) = (self.held_pre?, self.pickup_pre?);
             check_value("held_pre", held).ok()?;
             check_value("pickup_pre", pickup).ok()?;
-            updates.extend([("held_pre", held), ("pickup_pre", pickup)]);
+            if self.version == SCHEMA_VERSION {
+                updates.extend([("held_pre", held), ("pickup_pre", pickup)]);
+            }
             return Some(updates);
         }
         let frame = self.frame_pre?;
         check_value(context.frame_field(), frame).ok()?;
-        if self.frame_enabled == 1 {
+        if self.version == SCHEMA_VERSION && self.frame_enabled == 1 {
             updates.push((context.frame_field(), frame));
         }
         Some(updates)
@@ -552,6 +865,7 @@ fn insert_in_function(
 pub fn apply_runtime_text(
     text: &str,
     context: &Context,
+    scope: &FrameScope,
     loaded: Option<&Record>,
 ) -> Result<String, String> {
     let mut text = text.to_owned();
@@ -622,14 +936,17 @@ pub fn apply_runtime_text(
         "    $消耗帧实际执行修正量 += $消耗帧预校准修正\n    $消耗帧本次新增修正量 += $消耗帧预校准修正\n",
         "2.0 固定延迟函数缺少唯一的等待参数重算入口",
     )?;
+    // 原版 c99cba4 `_precalibration_marker_head`：V=2，带帧作用域。
     let marker = format!(
-        "        PRINT \"{MARKER_PREFIX}|V=1|GAME={}|NX={}|MODE={}|STARTUP={}|ENTRY={}|KIND={}|SEED_INDEX=\" & $Seed累计修正索引 & \"|FRAME_PRE=\" & $消耗帧实际执行修正量 & \"|FRAME_ENABLED={}\"\n",
+        "        PRINT \"{MARKER_PREFIX}|V={SCHEMA_VERSION}|GAME={}|NX={}|MODE={}|STARTUP={}|ENTRY={}|KIND={}|PARITY={}|GIFT={}|SEED_INDEX=\" & $Seed累计修正索引 & \"|FRAME_PRE=\" & $消耗帧实际执行修正量 & \"|FRAME_ENABLED={}\"\n",
         context.game.to_uppercase(),
         context.nx_model,
         context.seed_mode,
         context.seed_startup_scheme,
         entry_str(context.entry),
         context.kind.as_str(),
+        scope.effective_parity_scheme,
+        u8::from(scope.mystery_gift_enabled),
         u8::from(context.frame_enabled()),
     );
     insert_in_function(
@@ -656,6 +973,22 @@ mod tests {
         }
     }
 
+    const MENU: FrameScope = FrameScope {
+        effective_parity_scheme: 1,
+        mystery_gift_enabled: false,
+    };
+    const F1F2: FrameScope = FrameScope {
+        effective_parity_scheme: 0,
+        mystery_gift_enabled: false,
+    };
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("frlg-precal-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn key_matches_the_original_store() {
         // 原版 update_record 为该上下文写入的键。
@@ -663,12 +996,14 @@ mod tests {
             context().key(),
             "8c574fc4eeb71cac3ebcc1ba56c132590cf51dde2dd141ad6fa4302c3cb7e812"
         );
+        assert_eq!(MENU.key(), "parity=1;gift=0");
     }
 
     #[test]
-    fn marker_round_trip_updates_only_the_running_console() {
-        let line = "PRECALIBRATION_UPDATE|V=1|GAME=FR|NX=1|MODE=0|STARTUP=0|ENTRY=FORMAL|KIND=WILD|SEED_INDEX=-3|FRAME_PRE=12|FRAME_ENABLED=1";
-        let marker = parse_marker(&format!("前文\n{line}\n已命中目标")).unwrap();
+    fn marker_versions_decide_what_is_saved() {
+        let v2 = "PRECALIBRATION_UPDATE|V=2|GAME=FR|NX=1|MODE=0|STARTUP=0|ENTRY=FORMAL|KIND=WILD|PARITY=0|GIFT=0|SEED_INDEX=-3|FRAME_PRE=12|FRAME_ENABLED=1";
+        let marker = parse_marker(&format!("前文\n{v2}\n已命中目标")).unwrap();
+        assert_eq!(marker.scope, Some(F1F2));
         assert_eq!(
             marker.updates(&context()),
             Some(vec![("seed_ns1", -3), ("frame_ns1", 12)])
@@ -676,31 +1011,151 @@ mod tests {
         let mut other = context();
         other.nx_model = 2;
         assert_eq!(marker.updates(&other), None);
-        assert!(parse_marker("PRECALIBRATION_UPDATE|V=2|GAME=FR").is_none());
-        assert!(parse_marker("PRECALIBRATION_UPDATE|V=1|GAME=FR|NX=1|MODE=0|ENTRY=FORMAL|KIND=WILD|SEED_INDEX=1|FRAME_ENABLED=1").is_none());
+        // V=1 没有作用域，只保存 Seed。
+        let v1 = "PRECALIBRATION_UPDATE|V=1|GAME=FR|NX=1|MODE=0|STARTUP=0|ENTRY=FORMAL|KIND=WILD|SEED_INDEX=-3|FRAME_PRE=12|FRAME_ENABLED=1";
+        assert_eq!(
+            parse_marker(v1).unwrap().updates(&context()),
+            Some(vec![("seed_ns1", -3)])
+        );
+        // V=2 缺作用域、作用域越界、未知版本或带出闪证据都不接受。
+        for bad in [
+            v2.replace("|PARITY=0|GIFT=0", ""),
+            v2.replace("PARITY=0", "PARITY=2"),
+            v2.replace("V=2", "V=3"),
+            format!("{v2}|EVIDENCE=TARGET_SHINY"),
+            "PRECALIBRATION_UPDATE|V=1|GAME=FR|NX=1|MODE=0|ENTRY=FORMAL|KIND=WILD|SEED_INDEX=1|FRAME_ENABLED=1".into(),
+        ] {
+            assert!(parse_marker(&bad).is_none(), "{bad}");
+        }
     }
 
+    /// FR-05：Seed 按上下文共享，帧值按奇偶方案与神秘礼物分开；方案 0 写的帧不会被方案 1 读到。
     #[test]
-    fn store_keeps_values_per_context_and_refuses_bad_files() {
-        let dir = std::env::temp_dir().join(format!("frlg-precal-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+    fn frame_values_are_isolated_by_scope_while_seed_is_shared() {
+        let dir = temp("scope");
         let store = Store::new(dir.join("precalibration.json"));
-        assert_eq!(store.read(&context()).unwrap(), None);
+        assert_eq!(store.read(&context(), &MENU).unwrap(), None);
         store
-            .update(&context(), &[("seed_ns1", -2), ("frame_ns1", 15)])
+            .update(
+                &context(),
+                Some(&F1F2),
+                &[("seed_ns1", -3), ("frame_ns1", 12)],
+            )
             .unwrap();
-        let saved = store.read(&context()).unwrap().unwrap();
+        let f1f2 = store.read(&context(), &F1F2).unwrap().unwrap();
+        assert_eq!((f1f2.seed_ns1, f1f2.frame_ns1), (Some(-3), Some(12)));
+        let menu = store.read(&context(), &MENU).unwrap().unwrap();
+        assert_eq!((menu.seed_ns1, menu.frame_ns1), (Some(-3), None));
+        let gift = FrameScope {
+            effective_parity_scheme: 1,
+            mystery_gift_enabled: true,
+        };
+        store
+            .update(&context(), Some(&gift), &[("frame_ns1", -5)])
+            .unwrap();
         assert_eq!(
-            (saved.seed_ns1, saved.frame_ns1, saved.seed_ns2),
-            (Some(-2), Some(15), None)
+            store.read(&context(), &gift).unwrap().unwrap().frame_ns1,
+            Some(-5)
         );
-        assert!(saved.updated_at.unwrap().ends_with("+00:00"));
+        assert_eq!(
+            store.read(&context(), &MENU).unwrap().unwrap().frame_ns1,
+            None
+        );
+        assert_eq!(
+            store.read(&context(), &F1F2).unwrap().unwrap().frame_ns1,
+            Some(12)
+        );
+        // 不给作用域不能写帧值。
+        assert!(store.update(&context(), None, &[("frame_ns1", 1)]).is_err());
         let mut timeline = context();
         timeline.entry = Entry::Timeline;
-        assert_eq!(store.read(&timeline).unwrap(), None);
-        assert!(store.update(&context(), &[("seed_ns1", 10_001)]).is_err());
+        assert_eq!(store.read(&timeline, &MENU).unwrap(), None);
+        assert!(
+            store
+                .update(&context(), None, &[("seed_ns1", 10_001)])
+                .is_err()
+        );
         fs::write(dir.join("precalibration.json"), "{").unwrap();
-        assert!(store.read(&context()).unwrap_err().contains("原文件保留"));
+        assert!(
+            store
+                .read(&context(), &MENU)
+                .unwrap_err()
+                .contains("原文件保留")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// schema 1 原件：Seed 照常沿用，作用域未知的帧值不沿用；首次写入先逐字节备份再升级。
+    #[test]
+    fn schema_one_files_are_read_backed_up_and_upgraded() {
+        let dir = temp("legacy");
+        let path = dir.join("precalibration.json");
+        let legacy = format!(
+            r#"{{"schema":1,"records":{{"{}":{{"context":{{"game":"fr","nx_model":1,"seed_mode":0,"entry":"FORMAL","kind":"WILD","seed_startup_scheme":0}},"seed_ns1":-4,"seed_ns2":null,"frame_ns1":20,"frame_ns2":null,"held_pre":null,"pickup_pre":null}}}}}}"#,
+            context().key()
+        );
+        fs::write(&path, &legacy).unwrap();
+        let store = Store::new(&path);
+        for scope in [MENU, F1F2] {
+            let record = store.read(&context(), &scope).unwrap().unwrap();
+            assert_eq!((record.seed_ns1, record.frame_ns1), (Some(-4), None));
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy, "读取不改原件");
+        store
+            .update(&context(), Some(&MENU), &[("frame_ns1", 7)])
+            .unwrap();
+        let backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains(".schema1-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), legacy);
+        let upgraded: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(upgraded["schema"], 2);
+        let record = &upgraded["records"][context().key()];
+        assert_eq!(record["seed_ns1"], -4);
+        assert_eq!(record["frames"]["parity=1;gift=0"]["frame_ns1"], 7);
+        assert_eq!(record["legacy_frames"]["frame_ns1"], 20);
+        // 已是 schema 2，不再备份。
+        store
+            .update(&context(), Some(&MENU), &[("seed_ns1", 1)])
+            .unwrap();
+        assert_eq!(
+            fs::read_dir(&dir)
+                .unwrap()
+                .filter(|e| e
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".schema1-"))
+                .count(),
+            1
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 任何一条记录无效时整份拒绝，原件不变（原版 load_store 的逐条校验）。
+    #[test]
+    fn any_invalid_record_rejects_the_whole_file() {
+        let dir = temp("invalid");
+        let path = dir.join("precalibration.json");
+        let valid = r#"{"context":{"game":"fr","nx_model":1,"seed_mode":0,"entry":"FORMAL","kind":"WILD"},"seed_ns1":1,"frames":{},"legacy_frames":{}}"#;
+        for bad in [
+            r#"{"schema":3,"records":{}}"#.to_owned(),
+            r#"{"schema":2}"#.to_owned(),
+            format!(r#"{{"schema":2,"records":{{"a":{valid},"b":{{"context":{{"game":"emerald","nx_model":1,"seed_mode":0,"entry":"FORMAL","kind":"WILD"}}}}}}}}"#),
+            r#"{"schema":2,"records":{"a":{"context":{"game":"fr","nx_model":1,"seed_mode":0,"entry":"FORMAL","kind":"WILD"},"frames":{"parity=1;gift=0":{"frame_ns9":1}}}}}"#.to_owned(),
+            r#"{"schema":2,"records":{"a":{"context":{"game":"fr","nx_model":1,"seed_mode":0,"entry":"FORMAL","kind":"WILD"},"seed_ns1":"1"}}}"#.to_owned(),
+            r#"{"schema":2,"records":{"a":{"context":{"game":"fr","nx_model":1,"seed_mode":0,"entry":"FORMAL","kind":"WILD"},"seed_ns1":10001}}}"#.to_owned(),
+        ] {
+            fs::write(&path, &bad).unwrap();
+            let store = Store::new(&path);
+            assert!(store.read(&context(), &MENU).is_err(), "{bad}");
+            assert!(store.update(&context(), Some(&MENU), &[("seed_ns1", 1)]).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

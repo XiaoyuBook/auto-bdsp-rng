@@ -80,7 +80,11 @@ fn options_settings_plan_and_package_checks() {
     assert_eq!(request(&core, "frlg.settings", json!({})), json!({}));
     let settings = json!({"packageDir":"D:/2.0", "request":{"game":"lg_nx2"}});
     request(&core, "frlg.saveSettings", json!({"settings":settings}));
-    assert_eq!(request(&core, "frlg.settings", json!({})), settings);
+    let saved = request(&core, "frlg.settings", json!({}));
+    assert_eq!(saved["packageDir"], "D:/2.0");
+    // 请求按字段解析后保存完整形式。
+    assert_eq!(saved["request"]["game"], "lg_nx2");
+    assert_eq!(saved["request"]["maxAdvances"], 100000);
     assert_eq!(
         error_code(&core, "frlg.saveSettings", json!({"settings":[1]})),
         "INVALID_PAYLOAD"
@@ -584,5 +588,300 @@ fn installed_package_check_and_run_share_one_compatibility_rule() {
     // 所有被拒绝的启动都没有留下运行工程。
     let runs = dir.0.join("frlg").join("runs");
     assert!(!runs.exists() || fs::read_dir(&runs).unwrap().next().is_none());
+    core.shutdown_drain().unwrap();
+}
+
+/// FR-04：下限 0 时自动方案选出 19 帧，启动在首键前以具体原因拒绝；默认下限 3000 与原版一致选 F478 / 32325 / 模式 2。
+#[test]
+fn low_advance_plans_are_rejected_before_the_first_key() {
+    let dir = Temp::new();
+    let mut options = GatewayOptions::new(&dir.0, dir.0.join("scripts"));
+    options.synthetic.enabled = true;
+    let core = CoreGateway::new(options).unwrap();
+    let mewtwo = |min: i64| {
+        json!({"game":"fr_nx","tid":0,"sid":368,"method":"Static 1","category":"Legend",
+               "pokemon":"Mewtwo","minAdvances":min,"maxAdvances":100000})
+    };
+    let low = request(&core, "frlg.plan", json!({"request": mewtwo(0)}));
+    assert_eq!(
+        (
+            &low["initial_seed"]["seed"],
+            &low["initial_seed"]["advances"],
+            &low["seedMode"]
+        ),
+        (&json!("06FF"), &json!(19), &json!(8)),
+        "{low}"
+    );
+    let default = request(&core, "frlg.plan", json!({"request": mewtwo(3000)}));
+    assert_eq!(
+        (
+            &default["initial_seed"]["seed"],
+            &default["initial_seed"]["advances"],
+            &default["seedMode"]
+        ),
+        (&json!("F478"), &json!(32325), &json!(2)),
+        "{default}"
+    );
+    let Some(package) = std::env::var_os("FRLG_SCRIPT_PACKAGE") else {
+        eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过启动拒绝");
+        core.shutdown_drain().unwrap();
+        return;
+    };
+    request(
+        &core,
+        "devices.connectEasyCon",
+        json!({"port":VIRTUAL_EASYCON_PORT}),
+    );
+    request(
+        &core,
+        "devices.connectVideo",
+        json!({"api":"auto", "device":SYNTHETIC_VIDEO_ID}),
+    );
+    let package = PathBuf::from(package).display().to_string();
+    for entry in ["formal", "timeline"] {
+        let error = core
+            .request(
+                "frlg.run",
+                json!({"packageDir": package, "entry": entry, "request": mewtwo(0)}),
+            )
+            .expect_err(entry);
+        let wire = serde_json::to_value(&error).unwrap();
+        assert_eq!(wire["code"], "PROJECT_FAILED", "{wire}");
+        assert!(
+            wire["message"]
+                .as_str()
+                .unwrap()
+                .contains("目标帧数 19 小于 100"),
+            "{wire}"
+        );
+    }
+    let runs = dir.0.join("frlg").join("runs");
+    assert!(!runs.exists() || fs::read_dir(&runs).unwrap().next().is_none());
+    let presses = request(&core, "logs.query", json!({"sources":["easycon"]}));
+    assert!(
+        presses.as_array().unwrap().iter().all(|row| row["text"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("00 00 01 08 04 02 01 80")),
+        "{presses}"
+    );
+    core.shutdown_drain().unwrap();
+}
+
+/// FR-09：运行按方案编号取用搜索结果，清单里的目标个体与页面所见一致；条件改动或编号失效时拒绝。
+#[test]
+fn runs_use_the_searched_plan_by_id() {
+    let dir = Temp::new();
+    let mut options = GatewayOptions::new(&dir.0, dir.0.join("scripts"));
+    options.synthetic.enabled = true;
+    let core = CoreGateway::new(options).unwrap();
+    let bulbasaur = json!({"game":"fr_nx","tid":0,"sid":38448,"method":"Static 1",
+        "category":"Starter","pokemon":"Bulbasaur","minAdvances":3000,"maxAdvances":100000});
+    let plan = request(&core, "frlg.plan", json!({"request": bulbasaur}));
+    assert_eq!(plan["initial_seed"]["seed"], "7422", "{plan}");
+    assert_eq!(plan["initial_seed"]["advances"], 25359);
+    assert_eq!(plan["target"]["pid"], "EE2F781E");
+    let id = plan["planId"].as_u64().unwrap();
+    let empty = dir.0.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let mut changed = bulbasaur.clone();
+    changed["sid"] = json!(38449);
+    assert_eq!(
+        error_code(
+            &core,
+            "frlg.run",
+            json!({"packageDir": empty.display().to_string(), "request": changed, "planId": id})
+        ),
+        "PLAN_STALE"
+    );
+    assert_eq!(
+        error_code(
+            &core,
+            "frlg.run",
+            json!({"packageDir": empty.display().to_string(), "request": bulbasaur, "planId": id + 99})
+        ),
+        "PLAN_EXPIRED"
+    );
+    // 编号有效时进入后续检查（这里是空目录）。
+    assert_eq!(
+        error_code(
+            &core,
+            "frlg.run",
+            json!({"packageDir": empty.display().to_string(), "request": bulbasaur, "planId": id})
+        ),
+        "PACKAGE_INVALID"
+    );
+    let Some(package) = std::env::var_os("FRLG_SCRIPT_PACKAGE") else {
+        eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过运行清单核对");
+        core.shutdown_drain().unwrap();
+        return;
+    };
+    let rx = core.subscribe_events();
+    request(
+        &core,
+        "devices.connectEasyCon",
+        json!({"port":VIRTUAL_EASYCON_PORT}),
+    );
+    request(
+        &core,
+        "devices.connectVideo",
+        json!({"api":"auto", "device":SYNTHETIC_VIDEO_ID}),
+    );
+    let started = request(
+        &core,
+        "frlg.run",
+        json!({"packageDir": PathBuf::from(package).display().to_string(),
+               "request": bulbasaur, "planId": id}),
+    );
+    request(&core, "scripts.stop", json!({}));
+    wait_for(&rx, |event| {
+        event["type"] == "script.state"
+            && (event["state"]["status"] == "idle" || event["state"]["status"] == "error")
+    });
+    let project = PathBuf::from(started["project"].as_str().unwrap());
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(project.join("plan.json")).unwrap()).unwrap();
+    for (field, value) in [
+        ("pid", plan["target"]["pid"].clone()),
+        ("ivs", plan["target"]["ivs"].clone()),
+        ("seed", plan["target"]["seed"].clone()),
+    ] {
+        assert_eq!(manifest["plan"]["target"][field], value, "{field}");
+    }
+    assert_eq!(manifest["plan"]["target"]["pid"], "EE2F781E");
+    assert_eq!(manifest["plan"]["initial_seed"], plan["initial_seed"]);
+    assert_eq!(started["plan"]["target"], plan["target"]);
+    core.shutdown_drain().unwrap();
+}
+
+/// FR-06 / CFG.1–4：原件损坏、重复字段或类型错误时，读取和保存都拒绝，原件逐字节不变；
+/// 保存只改请求里的已知字段，其他字段（含未知扩展）原样保留；并发保存串行合并，不留临时文件。
+#[test]
+fn settings_saves_merge_by_field_and_never_overwrite_a_broken_original() {
+    let dir = Temp::new();
+    let core = CoreGateway::new(GatewayOptions::new(&dir.0, dir.0.join("scripts"))).unwrap();
+    let path = dir.0.join("frlg").join("settings.json");
+    request(
+        &core,
+        "frlg.saveSettings",
+        json!({"settings": {"packageDir": "D:/2.0", "entry": "timeline", "supervision": true}}),
+    );
+    // 原件带未知扩展字段：保存另一项后保留。
+    let mut original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    original["future"] = json!({"nested": [1, {"x": null}]});
+    fs::write(&path, original.to_string()).unwrap();
+    request(
+        &core,
+        "frlg.saveSettings",
+        json!({"settings": {"packageDir": "E:/pkg"}}),
+    );
+    let saved = request(&core, "frlg.settings", json!({}));
+    assert_eq!(saved["packageDir"], "E:/pkg");
+    assert_eq!(saved["entry"], "timeline");
+    assert_eq!(saved["supervision"], true);
+    assert_eq!(saved["future"], json!({"nested": [1, {"x": null}]}));
+
+    let broken: [&[u8]; 9] = [
+        b"{\"packageDir\":",
+        b"[1,2]",
+        b"{\"entry\":\"formal\",\"entry\":\"timeline\"}",
+        b"{\"request\":{\"sid\":1,\"sid\":2}}",
+        b"{\"packageDir\":1}",
+        b"{\"supervision\":\"yes\"}",
+        b"{\"entry\":\"other\"}",
+        b"{\"request\":[\"fr_nx\"]}",
+        b"{\"options\":{\"paralysis\":\"yes\"}}",
+    ];
+    for bytes in broken {
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            error_code(&core, "frlg.settings", json!({})),
+            "CONFIG_INVALID",
+            "{}",
+            String::from_utf8_lossy(bytes)
+        );
+        for patch in [json!({}), json!({"packageDir": "F:/x"})] {
+            assert_eq!(
+                error_code(&core, "frlg.saveSettings", json!({"settings": patch})),
+                "CONFIG_INVALID",
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    // 请求本身无效：未知字段、null、类型错误都拒绝，原件不变。
+    fs::write(&path, b"{\"packageDir\":\"D:/2.0\"}").unwrap();
+    for patch in [
+        json!({"unknown": 1}),
+        json!({"packageDir": null}),
+        json!({"entry": 3}),
+        json!({"request": {"game": "fr_nx", "extra": 1}}),
+        json!({"options": {"partyEmptySlots": "two"}}),
+    ] {
+        assert_eq!(
+            error_code(&core, "frlg.saveSettings", json!({"settings": patch})),
+            "INVALID_PAYLOAD",
+            "{patch}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"{\"packageDir\":\"D:/2.0\"}");
+    }
+
+    // 并发保存不同字段：全部合并进最终文件，目录里只剩设置文件。
+    std::thread::scope(|scope| {
+        for index in 0..8 {
+            let core = &core;
+            scope.spawn(move || {
+                let patch = match index % 4 {
+                    0 => json!({"packageDir": format!("P{index}")}),
+                    1 => json!({"entry": "formal"}),
+                    2 => json!({"supervision": false}),
+                    _ => json!({"options": {"paralysis": true}}),
+                };
+                request(core, "frlg.saveSettings", json!({"settings": patch}));
+            });
+        }
+    });
+    let saved = request(&core, "frlg.settings", json!({}));
+    assert!(saved["packageDir"].as_str().unwrap().starts_with('P'));
+    assert_eq!(saved["entry"], "formal");
+    assert_eq!(saved["supervision"], false);
+    assert_eq!(saved["options"]["paralysis"], true);
+    let files: Vec<_> = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(files, ["settings.json"]);
+    core.shutdown_drain().unwrap();
+}
+
+/// FR-10：叶绿英文 Switch、超梦、TID 0 / SID 257、0–100000 帧，自动搜索得到 AF80 / 1249，
+/// 这组启动设置没有对应的 Seed 模式。保持原版排序，搜索直接给出原因与改法；手选模式 2 可得 9F12 / 46493。
+#[test]
+fn unmappable_auto_settings_explain_how_to_pick_a_mode() {
+    let dir = Temp::new();
+    let core = CoreGateway::new(GatewayOptions::new(&dir.0, dir.0.join("scripts"))).unwrap();
+    let mewtwo = json!({"game":"lg_nx","tid":0,"sid":257,"method":"Static 1","category":"Legend",
+        "pokemon":"Mewtwo","minAdvances":0,"maxAdvances":100000});
+    let error = core
+        .request("frlg.plan", json!({"request": mewtwo}))
+        .expect_err("自动模式");
+    let wire = serde_json::to_value(&error).unwrap();
+    assert_eq!(wire["code"], "SEED_MODE_UNSUPPORTED");
+    let message = wire["message"].as_str().unwrap();
+    assert!(message.contains("Seed AF80 帧数 1249"), "{message}");
+    assert!(message.contains("手动选择"), "{message}");
+    let mut manual = mewtwo.clone();
+    manual["seedMode"] = json!(2);
+    let plan = request(&core, "frlg.plan", json!({"request": manual}));
+    assert_eq!(
+        (
+            &plan["initial_seed"]["seed"],
+            &plan["initial_seed"]["advances"]
+        ),
+        (&json!("9F12"), &json!(46493))
+    );
+    assert_eq!(plan["seedMode"], 2);
     core.shutdown_drain().unwrap();
 }
