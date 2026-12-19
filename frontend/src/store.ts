@@ -1,4 +1,4 @@
-import { useSyncExternalStore, useRef, useCallback } from 'react';
+import { useSyncExternalStore, useRef, useCallback, useEffect } from 'react';
 import type { HintMode } from './lib/hints';
 import { errorText } from './lib/frames';
 import { appendLog, LOG_LIMIT } from './lib/logs';
@@ -147,6 +147,8 @@ export interface AppState {
   seedEdit: SeedEdit | null;
   /** 最近一次保存的配置，发起编辑的选择器据此选中新项 */
   seedSaved: { scope: string; baseId: string; id: string; seq: number } | null;
+  /** 当前页面 Seed 配置选择器选中的配置，监看画面的眼睛按钮按它预览 ROI；没有选择器的页面为 null。 */
+  eyeSeed: { scope: string; id: string } | null;
   /** 需要“就地补齐”的配置项，页面据此打开对应控件并高亮 */
   fixRequest: { action: FixAction; seq: number } | null;
   ui: {
@@ -155,8 +157,7 @@ export interface AppState {
     modal: null | 'log' | 'update' | 'save' | 'saves' | 'scale' | 'guide' | 'keymap' | 'command';
     logContext?: { runId?: string; round?: number; source?: string };
     pad: boolean;
-    showBoxes: boolean;
-    /** 监看画面上的 Adv 与眼睛匹配分数标签（本机偏好，默认隐藏）。 */
+    /** 监看画面上的眼睛识别信息：ROI 外框、匹配框、分数与 Adv（本机偏好，默认隐藏）。 */
     eyeInfo: boolean;
     /** 制作视频：由地址参数 ?mode=record 打开，隐藏开发用的「样例数据」标记及规划中的游戏。 */
     record: boolean;
@@ -207,8 +208,9 @@ const initial: AppState = {
   savesBusy: false,
   seedEdit: null,
   seedSaved: null,
+  eyeSeed: null,
   fixRequest: null,
-  ui: { videoOpen: false, popover: null, modal: null, pad: false, showBoxes: true, eyeInfo: false, record: false, hints: 'concise' },
+  ui: { videoOpen: false, popover: null, modal: null, pad: false, eyeInfo: false, record: false, hints: 'concise' },
   toasts: [],
   notify: { enabled: false },
   keymap: null,
@@ -1041,4 +1043,50 @@ export function isBlinkPhase(phase?: Phase): boolean {
 
 export function missingRequired(items: PreflightItem[]) {
   return items.filter((i) => i.required && i.status === 'missing');
+}
+
+// ───────────────────────── 眼睛按钮的 ROI 预览 ─────────────────────────
+
+/** 选择器挂载或改选时登记当前页面的 Seed 配置。 */
+export function setEyeSeed(scope: string, id: string) {
+  if (state.eyeSeed?.scope === scope && state.eyeSeed.id === id) return;
+  setState(() => ({ eyeSeed: { scope, id } }));
+}
+
+/** 选择器卸载时撤销登记；已被其他选择器接管时保持不变。 */
+export function clearEyeSeed(scope: string) {
+  if (state.eyeSeed?.scope === scope) setState(() => ({ eyeSeed: null }));
+}
+
+/**
+ * 眼睛按钮在空闲时要预览的配置。返回 null 表示不由眼睛按钮发起预览：
+ * 编辑卡（含临时隐藏）和框选画布自己管理预览，且切换配置会清掉它们的模板草稿；
+ * 自动任务运行时由采集阶段推送实时匹配，其他阶段不额外占用识别计算。
+ * 预览只用已保存的 ROI、阈值和模板，与正式采集一致（SPEC-15）。
+ */
+export function eyePreviewTarget(s: Pick<AppState, 'ui' | 'connected' | 'devices' | 'seedEdit' | 'framing' | 'task' | 'eyeSeed' | 'seedConfigs'>): { configId: string; roi: Rect; threshold: number } | null {
+  if (!s.ui.eyeInfo || !s.connected || s.devices.video.status !== 'connected') return null;
+  if (s.seedEdit || s.framing || s.task?.status === 'running' || !s.eyeSeed) return null;
+  const cfg = s.seedConfigs.find((c) => c.id === s.eyeSeed!.id);
+  return cfg ? { configId: cfg.id, roi: cfg.roi, threshold: cfg.threshold } : null;
+}
+
+/**
+ * 在监看画面可见时按 eyePreviewTarget 请求或撤下 ROI 预览。目标变化先撤旧再发新；
+ * 撤下时若编辑卡或画布已接管预览则不发清除，避免抹掉它们刚发出的草稿预览。
+ */
+export function useEyePreview(enabled: boolean) {
+  const key = useStore((s) => {
+    const target = enabled ? eyePreviewTarget(s) : null;
+    return target ? JSON.stringify(target) : '';
+  });
+  useEffect(() => {
+    if (!key) return;
+    const from = backend;
+    from?.request('config.previewRoi', JSON.parse(key)).catch((error: unknown) => toast(`眼睛识别预览失败：${errorText(error)}`, 'error'));
+    return () => {
+      if (backend !== from || state.seedEdit || state.framing) return;
+      from?.request('config.previewRoi', { clear: true, keepDrafts: true }).catch(() => {});
+    };
+  }, [key]);
 }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { SeedConfig, SeedConfigKind } from '../contract/types';
 import {
-  api, beginSeedEdit, cancelSeedEdit, hideSeedEditor, openEyeCanvas, refreshSeedConfigs, saveSeedEdit, shallow, startSeedTest, stopSeedTest, toast, updateSeedEdit, useStore,
+  api, beginSeedEdit, cancelSeedEdit, clearEyeSeed, hideSeedEditor, openEyeCanvas, refreshSeedConfigs, saveSeedEdit, setEyeSeed, shallow, startSeedTest, stopSeedTest, toast, updateSeedEdit, useStore,
 } from '../store';
 import { I, Spinner } from './icons';
 import { NumInput, Seed } from './common';
@@ -46,6 +46,11 @@ export function SeedConfigField({
   const id = fixedId ?? value;
   const cfg = list.find((c) => c.id === id);
   const editingHere = useScopedSeedEditor(scope, id, fixedId ? undefined : onChange);
+  // 本页的眼睛识别配置，监看画面的眼睛按钮按它预览已保存的 ROI。
+  useEffect(() => {
+    setEyeSeed(scope, id);
+    return () => clearEyeSeed(scope);
+  }, [scope, id]);
   const options = list.filter((c) => !kinds || kinds.includes(c.kind));
   const lockedCfg = !!cfg?.locked?.length;
 
