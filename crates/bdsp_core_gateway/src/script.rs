@@ -343,6 +343,10 @@ impl CoreGateway {
         if let Some(ocr) = &self.ocr {
             evaluator = evaluator.with_ocr(ocr.as_ref());
         }
+        if frlg.is_some() {
+            // 火红叶绿 2.0 脚本按伊机控 1.6.4a 编号，方法 14 为透明遮罩匹配（判闪与名称识别都依赖它）。
+            evaluator = evaluator.with_dialect(vision_ops::image_label::LabelDialect::EasyCon164a);
+        }
         let mut sink = EditorGamepad {
             cancel: &cancel,
             pad: LeaseGamepadSink::new(lease),

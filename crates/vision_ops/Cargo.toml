@@ -29,3 +29,6 @@ workspace = true
 [dependencies.specta]
 workspace = true
 optional = true
+
+[dev-dependencies]
+serde_json.workspace = true

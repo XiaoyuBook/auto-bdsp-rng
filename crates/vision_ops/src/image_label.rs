@@ -25,7 +25,8 @@ pub enum SearchMethod {
     EdgeDetectXy = 11,
     EdgeDetectLaplacian = 12,
     EdgeDetectCanny = 13,
-    /// 旧标签可保存此编号，当前没有对应的可用算子。
+    /// 经典伊机控没有此编号的算子，返回零分；伊机控 1.6.4a 为按透明通道遮罩的归一化平方差，
+    /// 见 [`LabelDialect::EasyCon164a`]。
     Reserved14 = 14,
     TesserDetect = 107,
 }
@@ -64,6 +65,18 @@ pub enum ExtendedMode {
     Compatible,
     /// 开启 6–9 和 13。调用方给方法 7 提供 64 位随机种子，相同输入和种子可重放。
     Enabled { random_seed: u64 },
+}
+
+/// 标签方法编号的解释版本。同一编号在不同伊机控版本中含义不同，由脚本所属的运行器决定。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LabelDialect {
+    /// 本应用既有脚本使用的经典编号：方法 14 没有算子，返回零分。
+    #[default]
+    Classic,
+    /// 伊机控 1.6.4a：方法 14 以模板透明通道（非零即参与）为遮罩，三通道归一化平方差，
+    /// 分数为 `(1 - 最小值) * 100`，不截断；无法计算的位置按最差值 1 处理。
+    /// 调用方须确认模板文件自带透明通道，见 [`crate::pixel::image_has_alpha`]。
+    EasyCon164a,
 }
 
 /// 图像标签结果。位置以搜索范围左上角为原点，单位为像素；未命中为 `(-1, -1)`。
@@ -142,6 +155,18 @@ pub fn match_image_label(
     method: SearchMethod,
     mode: ExtendedMode,
 ) -> Result<ImageLabelMatch, LabelError> {
+    match_image_label_in(frame, range, template, method, mode, LabelDialect::Classic)
+}
+
+/// 按指定运行器版本计算标签。除方法 14 外与 [`match_image_label`] 相同。
+pub fn match_image_label_in(
+    frame: ImageView<'_>,
+    range: Rect,
+    template: &RgbaImage,
+    method: SearchMethod,
+    mode: ExtendedMode,
+    dialect: LabelDialect,
+) -> Result<ImageLabelMatch, LabelError> {
     use SearchMethod::*;
     if method == TesserDetect {
         return Err(LabelError::TextMethod);
@@ -154,6 +179,12 @@ pub fn match_image_label(
         method,
         StrictMatch | StrictMatchRandom | OpacityDiff | SimilarMatch | EdgeDetectCanny
     );
+    if method == Reserved14 && dialect == LabelDialect::EasyCon164a {
+        if template.width() > range.width || template.height() > range.height {
+            return Err(TemplateError::TemplateTooLarge.into());
+        }
+        return Ok(masked_sqdiff_normed(&frame.crop_rgba(range)?, template));
+    }
     if method == Reserved14 || (extended && mode == ExtendedMode::Compatible) {
         return Ok(NO_MATCH);
     }
@@ -186,6 +217,51 @@ pub fn match_image_label(
         _ => unreachable!("扩展与文字分支已处理"),
     };
     cv_match(rgb(&search), rgb(template), cv_method)
+}
+
+/// 伊机控 1.6.4a 方法 14（OpenCV `TM_SQDIFF_NORMED` 带遮罩）。8 位遮罩按 OpenCV 约定二值化：
+/// 透明度非零的像素以权重 1 参与，三通道合计 `Σ(I-T)² / sqrt(ΣT²·ΣI²)`。整数累加精确求值，
+/// 分母为零时该位置按最差值 1 处理；取最小值的首个位置（逐行扫描）。
+fn masked_sqdiff_normed(search: &RgbaImage, template: &RgbaImage) -> ImageLabelMatch {
+    let (sw, tw, th) = (
+        search.width() as usize,
+        template.width() as usize,
+        template.height() as usize,
+    );
+    let sh = search.height() as usize;
+    let mut points = Vec::new();
+    let mut templ2 = 0u64;
+    for (i, pixel) in template.bytes().chunks_exact(4).enumerate() {
+        if pixel[3] != 0 {
+            points.push((i % tw, i / tw, [pixel[0], pixel[1], pixel[2]]));
+            templ2 += pixel[..3].iter().map(|&v| u64::from(v) * u64::from(v)).sum::<u64>();
+        }
+    }
+    let bytes = search.bytes();
+    let mut best = (f64::INFINITY, (0i64, 0i64));
+    for y in 0..=sh - th {
+        for x in 0..=sw - tw {
+            let (mut img2, mut cross) = (0u64, 0u64);
+            for &(dx, dy, t) in &points {
+                let at = ((y + dy) * sw + x + dx) * 4;
+                for c in 0..3 {
+                    let v = u64::from(bytes[at + c]);
+                    img2 += v * v;
+                    cross += v * u64::from(t[c]);
+                }
+            }
+            let numerator = (img2 + templ2) as f64 - 2.0 * cross as f64;
+            let value = numerator / (templ2 as f64 * img2 as f64).sqrt();
+            let value = if value.is_finite() { value } else { 1.0 };
+            if value < best.0 {
+                best = (value, (x as i64, y as i64));
+            }
+        }
+    }
+    ImageLabelMatch {
+        location: best.1,
+        score: (1.0 - best.0) * 100.0,
+    }
 }
 
 // 共享四字节步长、前三通道参与匹配的布局，供算子差分覆盖真实标签输入。

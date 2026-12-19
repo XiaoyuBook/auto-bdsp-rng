@@ -604,6 +604,21 @@ pub fn decode_image(bytes: &[u8]) -> Result<RgbaImage, PixelError> {
     }
 }
 
+/// 编码后的图像是否自带透明通道（PNG 的 RGBA、灰度透明或调色板透明）。JPEG 与无透明的 BMP 为假。
+/// 无法识别的数据返回 `Codec`。
+pub fn image_has_alpha(bytes: &[u8]) -> Result<bool, PixelError> {
+    let error = |message: String| PixelError::Codec(message);
+    match image::guess_format(bytes).map_err(|err| error(err.to_string()))? {
+        image::ImageFormat::Jpeg => Ok(false),
+        format @ (image::ImageFormat::Png | image::ImageFormat::Bmp) => {
+            let img = image::load_from_memory_with_format(bytes, format)
+                .map_err(|err| error(err.to_string()))?;
+            Ok(img.color().has_alpha())
+        }
+        _ => Err(error("仅支持 PNG、JPEG 或 BMP".into())),
+    }
+}
+
 /// 将 RGBA 图像无损编码成 PNG，保留透明度。编码失败返回 `Codec`。
 pub fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, PixelError> {
     use image::ImageEncoder;

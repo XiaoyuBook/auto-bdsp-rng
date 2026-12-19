@@ -12,9 +12,9 @@ use ecs_runtime::{
 };
 use video_hub::{FrameHub, RawFrame, VideoError};
 use vision_ops::{
-    image_label::{ExtendedMode, SearchMethod, match_image_label, score_text_label},
+    image_label::{ExtendedMode, LabelDialect, SearchMethod, match_image_label_in, score_text_label},
     ocr::{OcrConstraint, OcrEngine, OcrError, OcrPath},
-    pixel::{ImageView, PixelError, Rect, RgbaImage, decode_image},
+    pixel::{ImageView, PixelError, Rect, RgbaImage, decode_image, image_has_alpha},
 };
 
 use crate::timing::frame_image;
@@ -180,6 +180,7 @@ pub struct VisionLabelEvaluator<'a> {
     templates: BTreeMap<&'a str, RgbaImage>,
     ocr: Option<&'a dyn OcrEngine>,
     mode: ExtendedMode,
+    dialect: LabelDialect,
 }
 
 impl<'a> VisionLabelEvaluator<'a> {
@@ -197,12 +198,20 @@ impl<'a> VisionLabelEvaluator<'a> {
             templates: BTreeMap::new(),
             ocr: None,
             mode: ExtendedMode::Compatible,
+            dialect: LabelDialect::Classic,
         }
     }
 
     /// 配置方法 107 的 OCR 引擎。未读到文字返回零分，其他 OCR 错误由运行时在标签所在行报告。
     pub fn with_ocr(mut self, ocr: &'a dyn OcrEngine) -> Self {
         self.ocr = Some(ocr);
+        self
+    }
+
+    /// 配置方法编号的运行器版本。伊机控 1.6.4a 的方法 14 要求模板文件自带透明通道，
+    /// 缺少时该标签报 `LABEL_INVALID`，不会当作零分继续。
+    pub fn with_dialect(mut self, dialect: LabelDialect) -> Self {
+        self.dialect = dialect;
         self
     }
 
@@ -282,6 +291,14 @@ impl<'a> VisionLabelEvaluator<'a> {
                 let bytes = STANDARD.decode(encoded).map_err(|error| {
                     adapter_error("LABEL_INVALID", format!("模板 Base64 无效：{error}"))
                 })?;
+                // 1.6.4a 的方法 14 以透明通道为遮罩；没有透明通道的模板在原运行器中直接报错。
+                if self.dialect == LabelDialect::EasyCon164a
+                    && method == SearchMethod::Reserved14
+                    && !image_has_alpha(&bytes)
+                        .map_err(|error| adapter_error("LABEL_INVALID", error.to_string()))?
+                {
+                    return Err(adapter_error("LABEL_INVALID", "方法 14 的模板缺少透明通道"));
+                }
                 entry.insert(
                     decode_image(&bytes)
                         .map_err(|error| adapter_error("LABEL_INVALID", error.to_string()))?,
@@ -292,7 +309,14 @@ impl<'a> VisionLabelEvaluator<'a> {
             .hub
             .latest(self.video_generation)
             .map_err(video_error)?;
-        let score = match_image_label(frame_view(&frame)?, range, template, method, self.mode)
+        let score = match_image_label_in(
+            frame_view(&frame)?,
+            range,
+            template,
+            method,
+            self.mode,
+            self.dialect,
+        )
             .map_err(|error| adapter_error("LABEL_INVALID", error.to_string()))?;
         score
             .ecs_value(method)

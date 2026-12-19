@@ -200,3 +200,210 @@ fn installed_package_runs_on_the_script_runtime_until_stopped() {
     });
     core.shutdown_drain().unwrap();
 }
+
+/// FR-01：0.0.3 包中全部方法 14 标签回贴到 1080p 黑底帧，本标签与普通／闪光配对标签的分数
+/// 和原版 `label_matcher.py`（OpenCV 4.12）逐个一致。夹具只含分数，标签图像来自用户安装的脚本包。
+#[test]
+fn installed_method_14_labels_score_like_the_original_matcher() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use bdsp_actions::script_bridge::VisionLabelEvaluator;
+    use ecs_runtime::{ImageLabel, LabelEvaluator, ScriptLocation};
+    use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
+    use video_hub::{FrameHub, LatestFrameHub, PixelFormat, PlaneLayout, RawFrame};
+    use vision_ops::{image_label::LabelDialect, pixel::decode_image};
+
+    let Some(package) = std::env::var_os("FRLG_SCRIPT_PACKAGE") else {
+        eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过方法 14 标签对拍");
+        return;
+    };
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/frlg-method14-original.json"))
+        .unwrap();
+    let dir = PathBuf::from(package).join("ImgLabel");
+    let mut labels = BTreeMap::new();
+    for row in fixture["rows"].as_array().unwrap() {
+        let name = row["label"].as_str().unwrap();
+        let mut label = ImageLabel::read(dir.join(format!("{name}.IL"))).unwrap();
+        label.name = name.to_owned();
+        labels.insert(name.to_owned(), label);
+    }
+    let hub = LatestFrameHub::new(NonZeroUsize::MIN);
+    let at = ScriptLocation {
+        file: "lib/20.ecs".into(),
+        line: 1,
+    };
+    let (mut checked, mut swapped) = (0, 0);
+    for (index, row) in fixture["rows"].as_array().unwrap().iter().enumerate() {
+        let name = row["label"].as_str().unwrap();
+        let label = &labels[name];
+        let template = decode_image(&STANDARD.decode(&label.image_base64).unwrap()).unwrap();
+        // 原图连同透明处的颜色一起贴回，其余为黑色。
+        let mut bytes = vec![0u8; 1920 * 1080 * 4];
+        bytes.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        for y in 0..template.height() as usize {
+            for x in 0..template.width() as usize {
+                let s = ((label.target_y as usize + y) * 1920 + label.target_x as usize + x) * 4;
+                let t = (y * template.width() as usize + x) * 4;
+                bytes[s..s + 3].copy_from_slice(&template.bytes()[t..t + 3]);
+            }
+        }
+        hub.publish(Arc::new(RawFrame {
+            source_id: "method14".into(),
+            frame_id: index as u64 + 1,
+            frame_seq: index as u64 + 1,
+            video_generation: hub.generation(),
+            captured_at_ms: index as u64,
+            width: 1920,
+            height: 1080,
+            pixel_format: PixelFormat::Rgba8,
+            planes: vec![PlaneLayout {
+                offset: 0,
+                stride: 1920 * 4,
+            }],
+            bytes: Arc::new(bytes),
+        }))
+        .unwrap();
+        let mut evaluator = VisionLabelEvaluator::new(&hub, hub.generation(), &labels)
+            .with_dialect(LabelDialect::EasyCon164a);
+        let own = evaluator.evaluate(name, &at).unwrap();
+        let expected = row["self"].as_f64().unwrap();
+        // OpenCV 单精度累加会把完全吻合算成 100.000003 再向上取整为 101；整数精确求值恰为 100。
+        assert!(
+            own == expected.ceil() as i32 || (own == 100 && expected > 99.99),
+            "{name}: {own} 对原版 {expected}"
+        );
+        checked += 1;
+        if let Some(pair) = row["pair"].as_str() {
+            let score = evaluator.evaluate(pair, &at).unwrap();
+            let expected = row["pair_score"].as_f64().unwrap();
+            assert!(
+                (f64::from(score) - expected.ceil()).abs() <= 1.0 && score <= own,
+                "{name} 的配对 {pair}: {score} 对原版 {expected}"
+            );
+            swapped += 1;
+        }
+        // 经典编号保持零分，证明 1.6.4a 语义只由运行器选择开启。
+        let mut classic = VisionLabelEvaluator::new(&hub, hub.generation(), &labels);
+        assert_eq!(classic.evaluate(name, &at).unwrap(), 0);
+    }
+    assert_eq!(checked, 354);
+    assert!(swapped > 300, "配对标签 {swapped}");
+}
+
+/// FR-01：原版 20 号库的名称确认与判闪函数在回贴的普通／闪光大嘴蝠帧上走对分支：
+/// 闪光时记录出闪、按配置长按截图录像并对非目标闪光返回停止；普通个体不录像、不判闪。
+#[test]
+fn installed_shiny_check_records_and_stops_on_a_non_target_shiny() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use bdsp_actions::script_bridge::VisionLabelEvaluator;
+    use ecs_runtime::{
+        AdapterError, GamepadSink, ScriptInput, ScriptLocation, ScriptOutput, ScriptProgress,
+        ScriptRuntime, VirtualClock, compile_bundle,
+    };
+    use std::{num::NonZeroUsize, sync::Arc};
+    use video_hub::{FrameHub, LatestFrameHub, PixelFormat, PlaneLayout, RawFrame};
+    use vision_ops::{image_label::LabelDialect, pixel::decode_image};
+
+    let Some(package) = std::env::var_os("FRLG_SCRIPT_PACKAGE") else {
+        eprintln!("未设置 FRLG_SCRIPT_PACKAGE，跳过判闪分支");
+        return;
+    };
+    let package = PathBuf::from(package);
+    let dir = Temp::new();
+    for sub in ["lib", "ImgLabel"] {
+        fs::create_dir_all(dir.0.join(sub)).unwrap();
+        for entry in fs::read_dir(package.join(sub)).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), dir.0.join(sub).join(entry.file_name())).unwrap();
+        }
+    }
+    struct Pad(Vec<ScriptInput>);
+    impl GamepadSink for Pad {
+        fn apply(&mut self, input: &ScriptInput) -> Result<(), AdapterError> {
+            self.0.push(input.clone());
+            Ok(())
+        }
+        fn neutral_for_pause(&mut self) -> Result<(), AdapterError> {
+            Ok(())
+        }
+        fn release_after_run(&mut self, _: bool, _: bool) -> Result<(), AdapterError> {
+            Ok(())
+        }
+    }
+    struct Out(Vec<String>);
+    impl ScriptOutput for Out {
+        fn print(&mut self, m: &str, _: &ScriptLocation) -> Result<(), AdapterError> {
+            self.0.push(m.to_owned());
+            Ok(())
+        }
+        fn alert(&mut self, _: &str, _: &ScriptLocation) -> Result<(), AdapterError> {
+            Ok(())
+        }
+    }
+    let run = |label: &str, target: i32, stop: i32, record: i32| {
+        fs::write(
+            dir.0.join("main.ecs"),
+            format!(
+                "$p = 设置普通闪光策略({target}, {stop}, {record}, 1000)\n$c = OCR名称闪光匹配度确认(42, 95)\n$s = CheckCaptureShiny(42, 95)\nPRINT \"RESULT|\" & $c & \"|\" & $s\n"
+            ),
+        )
+        .unwrap();
+        let bundle = frlg_automation::package::load_bundle(&dir.0, "main.ecs").unwrap();
+        let program = compile_bundle(&bundle).unwrap();
+        let il = &bundle.labels[label];
+        let template = decode_image(&STANDARD.decode(&il.image_base64).unwrap()).unwrap();
+        let mut bytes = vec![0u8; 1920 * 1080 * 4];
+        for y in 0..template.height() as usize {
+            for x in 0..template.width() as usize {
+                let s = ((il.target_y as usize + y) * 1920 + il.target_x as usize + x) * 4;
+                let t = (y * template.width() as usize + x) * 4;
+                bytes[s..s + 3].copy_from_slice(&template.bytes()[t..t + 3]);
+            }
+        }
+        let hub = LatestFrameHub::new(NonZeroUsize::MIN);
+        hub.publish(Arc::new(RawFrame {
+            source_id: "shiny".into(),
+            frame_id: 1,
+            frame_seq: 1,
+            video_generation: hub.generation(),
+            captured_at_ms: 0,
+            width: 1920,
+            height: 1080,
+            pixel_format: PixelFormat::Rgba8,
+            planes: vec![PlaneLayout {
+                offset: 0,
+                stride: 1920 * 4,
+            }],
+            bytes: Arc::new(bytes),
+        }))
+        .unwrap();
+        let mut labels = VisionLabelEvaluator::new(&hub, hub.generation(), &bundle.labels)
+            .with_dialect(LabelDialect::EasyCon164a);
+        let (mut pad, mut out, clock) = (Pad(Vec::new()), Out(Vec::new()), VirtualClock::default());
+        let mut runtime = ScriptRuntime::new("shiny", program, clock.clone(), &mut pad, &mut labels)
+            .with_output(&mut out);
+        loop {
+            match runtime.poll(10_000).unwrap() {
+                ScriptProgress::Waiting(ms) => {
+                    clock.advance(u64::from(ms));
+                }
+                ScriptProgress::Finished => break,
+                _ => {}
+            }
+        }
+        drop(runtime);
+        let result = out.0.iter().find(|l| l.starts_with("RESULT|")).unwrap().clone();
+        let captured = pad
+            .0
+            .iter()
+            .any(|i| matches!(i, ScriptInput::Button { key, pressed: true } if key == "CAPTURE"));
+        (result, captured)
+    };
+    // 闪光、目标是超梦：非目标闪光，录像后返回 2（停机）。
+    assert_eq!(run("042_大嘴蝠_闪", 150, 1, 1), ("RESULT|1|2".into(), true));
+    // 关闭非目标停止即继续捕获，返回 1；关闭录像不发截图键。
+    assert_eq!(run("042_大嘴蝠_闪", 150, 0, 0), ("RESULT|1|1".into(), false));
+    // 目标就是大嘴蝠时同样返回 1。
+    assert_eq!(run("042_大嘴蝠_闪", 42, 1, 1), ("RESULT|1|1".into(), true));
+    // 普通个体：名称确认通过，不判闪、不录像。
+    assert_eq!(run("042_大嘴蝠", 150, 1, 1), ("RESULT|1|0".into(), false));
+}
